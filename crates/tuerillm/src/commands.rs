@@ -1,7 +1,7 @@
 //! serve, pull, list, rm, show, plan, gpus, run.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -14,7 +14,7 @@ use tllm_core::planner::{self, PlanInput, Strategy};
 use tllm_gguf::Gguf;
 use tllm_hub::{Hub, HubConfig, ModelRef};
 
-use crate::{PlanArgs, PullArgs, RunArgs, ServeArgs};
+use crate::{PlanArgs, PullArgs, RunArgs, SearchArgs, ServeArgs};
 
 const GIB: f64 = (1u64 << 30) as f64;
 
@@ -46,6 +46,22 @@ fn human(bytes: u64) -> String {
     } else {
         format!("{:.0} MiB", b / (1u64 << 20) as f64)
     }
+}
+
+/// Compact count: 1234567 -> "1.2M", 3400 -> "3.4k".
+fn human_count(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_999 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
+/// A short, friendly model name from a repo id: `unsloth/Muse-Glimmer-1.5-30B-GGUF` -> `muse-glimmer-1.5-30b`.
+fn short_model_name(repo: &str) -> String {
+    let name = repo.rsplit('/').next().unwrap_or(repo);
+    let name = name.strip_suffix("-GGUF").or_else(|| name.strip_suffix("-gguf")).unwrap_or(name);
+    name.to_ascii_lowercase()
 }
 
 pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
@@ -103,6 +119,12 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     if a.backend == "cuda" || a.pull_only {
         let h = hub(&c, false)?;
         for m in &c.models {
+            // Safetensors embed models (e.g. Mistral Embed) are served from a local dir,
+            // not pulled as GGUF; keep `locals` aligned with `c.models`.
+            if let Some(dir) = embed_model_dir(m) {
+                locals.push(dir.join("model.safetensors"));
+                continue;
+            }
             locals.push(ensure_local(&h, &c, m).await?);
         }
     }
@@ -127,6 +149,10 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     } else {
         let gpus_all = tllm_cuda::discover()?;
         for (m, path) in c.models.iter().zip(&locals) {
+            if let Some(dir) = embed_model_dir(m) {
+                runtimes.push(embed_runtime(&c, m, &dir, &gpus_all)?);
+                continue;
+            }
             let g = Gguf::open(path)?;
             let spec = ModelSpec::from_gguf(&g)?;
             if !spec.supported() {
@@ -181,6 +207,63 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     };
     let state = tllm_server::build_state(c, runtimes, mcp)?;
     tllm_server::run(state).await
+}
+
+/// If a model's source is a local directory holding a safetensors embed model (model
+/// weights + `tokenizer.json`), return that directory. Such models are served directly
+/// rather than pulled/opened as GGUF.
+fn embed_model_dir(m: &ModelEntry) -> Option<PathBuf> {
+    let dir = PathBuf::from(&m.source);
+    (dir.is_dir() && dir.join("model.safetensors").exists() && dir.join("tokenizer.json").exists()).then_some(dir)
+}
+
+/// Build a servable runtime for a safetensors embed model (Mistral Embed text tower):
+/// load `tokenizer.json`, load the weights onto a GPU, and spawn the embed engine.
+fn embed_runtime(
+    c: &Config,
+    m: &ModelEntry,
+    dir: &Path,
+    gpus_all: &[GpuInfo],
+) -> Result<tllm_server::ModelRuntime> {
+    use tllm_core::engine::{spawn, EngineOptions};
+    let tok_json: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.join("tokenizer.json")).with_context(|| format!("read {}/tokenizer.json", dir.display()))?,
+    )
+    .context("parse tokenizer.json")?;
+    let tok = tllm_core::tokenizer::Tokenizer::from_hf_json(&tok_json)?;
+    let eos = tok.eos;
+
+    let sel = gpu::select(gpus_all, if m.gpus.is_empty() { &c.engine.gpus } else { &m.gpus });
+    let ordinal = sel.first().map(|g| g.ordinal as usize).unwrap_or(0);
+    let be = tllm_cuda::embed::EmbedBackend::load(
+        dir.join("model.safetensors"),
+        ordinal,
+        tllm_cuda::embed::EmbedConfig::default(),
+    )
+    .with_context(|| format!("load embed model {}", m.name))?;
+    tracing::info!("{}: Mistral Embed text tower on GPU {ordinal}", m.name);
+
+    let replica = spawn(
+        Box::new(be),
+        EngineOptions {
+            max_batch_tokens: c.engine.max_batch_tokens as usize,
+            max_seqs: c.engine.max_seqs as usize,
+            prefix_cache: false,
+        },
+        &m.name,
+    );
+    Ok(tllm_server::ModelRuntime {
+        name: m.name.clone(),
+        arch: tllm_core::arch::Arch::MistralContrastive,
+        kind: ModelKind::Embedding,
+        tokenizer: Arc::new(tok),
+        template: None,
+        replicas: vec![replica],
+        stop_ids: eos.into_iter().collect(),
+        max_context: 8192,
+        created: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        source: m.source.clone(),
+    })
 }
 
 /// Wire a loaded backend (one per data-parallel replica) into a servable runtime.
@@ -326,6 +409,83 @@ pub async fn pull(explicit: Option<&Path>, a: PullArgs) -> Result<()> {
     let l = h.pull_resolved(&res, progress_printer()).await?;
     println!("ready: {}", l.main.display());
     Ok(())
+}
+
+/// `tuerillm search <query>` — find GGUF repos on Hugging Face, then optionally pull one.
+pub async fn search(explicit: Option<&Path>, a: SearchArgs) -> Result<()> {
+    use std::io::IsTerminal;
+
+    let c = Config::load(explicit)?.config;
+    if c.hub.offline {
+        bail!("hub.offline is set; search needs network access");
+    }
+    let h = hub(&c, true)?;
+    let query = a.query.join(" ");
+    let hits = h.search(&query, a.limit).await?;
+    if hits.is_empty() {
+        println!("no GGUF models found for {query:?}");
+        println!("tip: try different words, or paste a link: tuerillm pull hf.co/owner/repo:QUANT");
+        return Ok(());
+    }
+    println!("{:>3}  {:<54} {:>8} {:>6}", "#", "REPO", "PULLS", "LIKES");
+    for (i, hit) in hits.iter().enumerate() {
+        println!(
+            "{:>3}  {:<54} {:>8} {:>6}{}",
+            i + 1,
+            hit.repo,
+            human_count(hit.downloads),
+            human_count(hit.likes),
+            if hit.gated { "  (gated)" } else { "" },
+        );
+    }
+
+    // Which one to pull? Explicit --pull N, else prompt on a terminal, else just print a hint.
+    let interactive = a.pull.is_none() && std::io::stdin().is_terminal();
+    let choice: Option<usize> = match a.pull {
+        Some(n) => Some(n),
+        None if interactive => prompt(&format!("\nPull which number? [1-{}, Enter to skip]: ", hits.len()))?
+            .map(|t| t.parse::<usize>().with_context(|| format!("{t:?} is not a number")))
+            .transpose()?,
+        None => {
+            println!("\npull one with:  tuerillm pull <repo>[:QUANT]     (list quants: tuerillm show <repo>)");
+            None
+        }
+    };
+    let Some(n) = choice else { return Ok(()) };
+    let hit = hits.get(n.wrapping_sub(1)).with_context(|| format!("no result #{n}"))?;
+
+    // Resolve the repo; on a terminal, let the user pick a quant from the available variants.
+    let r = ModelRef::parse(&hit.repo)?;
+    let mut res = h.resolve(&r).await?;
+    if interactive && res.variants.len() > 1 {
+        println!("\nquants for {}:", hit.repo);
+        for (i, v) in res.variants.iter().enumerate() {
+            println!("  {:>2}  {}{}", i + 1, v, if *v == res.quant { "  (default)" } else { "" });
+        }
+        if let Some(t) = prompt(&format!("Which quant? [1-{}, Enter for {}]: ", res.variants.len(), res.quant))? {
+            let i: usize = t.parse().with_context(|| format!("{t:?} is not a number"))?;
+            let v = res.variants.get(i.wrapping_sub(1)).with_context(|| format!("no quant #{i}"))?.clone();
+            let mut chosen = r.clone();
+            chosen.quant = Some(v);
+            res = h.resolve(&chosen).await?;
+        }
+    }
+
+    println!("\npulling {}  quant {}  ({} file(s), {})", res.model_ref, res.quant, res.files.len(), human(res.total_bytes()));
+    let l = h.pull_resolved(&res, progress_printer()).await?;
+    println!("ready: {}", l.main.display());
+    println!("serve it:  tuerillm serve --model {}={}", short_model_name(&hit.repo), res.model_ref);
+    Ok(())
+}
+
+/// Print a prompt and read one trimmed line; `None` if the user just pressed Enter.
+fn prompt(msg: &str) -> Result<Option<String>> {
+    print!("{msg}");
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let t = line.trim();
+    Ok((!t.is_empty()).then(|| t.to_string()))
 }
 
 pub fn list(explicit: Option<&Path>) -> Result<()> {

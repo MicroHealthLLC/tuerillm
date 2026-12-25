@@ -136,13 +136,22 @@ impl EmbedBackend {
         seqs.iter().map(|s| self.embed_one(s)).collect()
     }
 
-    fn embed_one(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+    fn embed_one(&self, input_tokens: &[u32]) -> Result<Vec<f32>> {
         let cfg = self.cfg;
         let (h, nh, hd) = (cfg.hidden, cfg.n_heads, cfg.head_dim);
-        let seq = tokens.len();
-        if seq == 0 {
+        if input_tokens.is_empty() {
             bail!("empty input sequence");
         }
+        // The model pools the hidden state at the EOS token (its post-processor wraps every
+        // text as `<s> … </s>`). The server prepends `<s>` via add_bos; ensure the trailing
+        // `</s>` is present so pooling matches the reference.
+        let tokens: Vec<u32> = if input_tokens.last() == Some(&cfg.eos_id) {
+            input_tokens.to_vec()
+        } else {
+            input_tokens.iter().copied().chain(std::iter::once(cfg.eos_id)).collect()
+        };
+        let tokens = tokens.as_slice();
+        let seq = tokens.len();
         let k = &self.kernels;
         let s = &self.stream;
         let scale = 1.0f32 / (hd as f32).sqrt();
