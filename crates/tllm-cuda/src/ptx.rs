@@ -21,6 +21,11 @@ use cudarc::nvrtc::Ptx;
 /// Common-ops PTX, embedded at build time. One virtual-arch module, JIT-specialized per GPU.
 pub const KERNELS_PTX: &str = include_str!("../../tllm-kernels/ptx/kernels.sm_75.ptx");
 
+/// sm_80 PTX: a superset that also carries the bf16 tensor-core GEMM (`mma.sync`), which
+/// is illegal under `.target sm_75`. Loaded as a second module only on Ampere+ (CC ≥ 8.0);
+/// older GPUs keep running the universal [`KERNELS_PTX`] alone.
+pub const KERNELS_PTX_SM80: &str = include_str!("../../tllm-kernels/ptx/kernels.sm_80.ptx");
+
 const THREADS: u32 = 256;
 
 fn grid(n: u32) -> LaunchConfig {
@@ -45,6 +50,11 @@ fn grid_rows(n_rows: u32) -> LaunchConfig {
     LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }
 }
 
+/// Launch config for the tensor-core GEMM: one warp per 16×8 output tile.
+fn grid_gemm_mma(m: u32, n_out: u32) -> LaunchConfig {
+    LaunchConfig { grid_dim: (n_out.div_ceil(8), m.div_ceil(16), 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }
+}
+
 /// Loaded common-ops kernels bound to one device/stream.
 pub struct Kernels {
     stream: Arc<CudaStream>,
@@ -65,6 +75,8 @@ pub struct Kernels {
     gemm_bf16: CudaFunction,
     gemm_bf16_tiled: CudaFunction,
     gemm_bf16_reg: CudaFunction,
+    /// bf16 tensor-core GEMM — present only when the GPU is Ampere+ (`mma.sync`).
+    gemm_bf16_mma: Option<CudaFunction>,
     gemm_f32: CudaFunction,
     rope: CudaFunction,
     rope_neox: CudaFunction,
@@ -84,6 +96,20 @@ impl Kernels {
         let module: Arc<CudaModule> =
             ctx.load_module(Ptx::from_src(KERNELS_PTX)).context("JIT-load common-ops PTX")?;
         let f = |name: &str| module.load_function(name).with_context(|| format!("kernel `{name}` missing from PTX"));
+
+        // Ampere+ (CC ≥ 8.0) additionally gets the bf16 tensor-core GEMM from the sm_80
+        // module. On Turing we skip it entirely — its PTX would fail to JIT — and callers
+        // fall back to the register-blocked path. A load failure here is non-fatal.
+        let (cc_major, _cc_minor) = ctx.compute_capability().unwrap_or((0, 0));
+        let gemm_bf16_mma = if cc_major >= 8 {
+            match ctx.load_module(Ptx::from_src(KERNELS_PTX_SM80)) {
+                Ok(m80) => m80.load_function("gemm_bf16_f32_mma").ok(),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             stream: ctx.default_stream(),
             add: f("add_f32")?,
@@ -103,6 +129,7 @@ impl Kernels {
             gemm_bf16: f("gemm_bf16_f32")?,
             gemm_bf16_tiled: f("gemm_bf16_f32_tiled")?,
             gemm_bf16_reg: f("gemm_bf16_f32_reg")?,
+            gemm_bf16_mma,
             gemm_f32: f("gemm_f32_f32")?,
             rope: f("rope_interleaved_f32")?,
             rope_neox: f("rope_neox_f32")?,
@@ -285,6 +312,34 @@ impl Kernels {
         let mut lb = self.stream.launch_builder(&self.gemm_bf16_reg);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
         unsafe { lb.launch(grid_gemm_reg(m, n_out)) }?;
+        Ok(())
+    }
+
+    /// Is the bf16 tensor-core GEMM available (GPU is Ampere+)?
+    pub fn has_mma(&self) -> bool {
+        self.gemm_bf16_mma.is_some()
+    }
+
+    /// bf16 tensor-core GEMM (`y[m,n_out] = x[m,n_in]·Wᵀ`, same ABI as [`Self::gemm_bf16`]).
+    /// Runs `mma.sync` on the bf16 tensor cores: activations are rounded to bf16, weights
+    /// are already bf16, accumulation is f32. Errors on Turing, where the kernel is absent;
+    /// call [`Self::has_mma`] first, or just use [`Self::gemm_bf16`] for a portable path.
+    pub fn gemm_bf16_mma(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<()> {
+        let func = self
+            .gemm_bf16_mma
+            .as_ref()
+            .context("gemm_bf16_mma unavailable: this GPU is pre-Ampere (no bf16 tensor cores)")?;
+        let mut lb = self.stream.launch_builder(func);
+        lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
+        unsafe { lb.launch(grid_gemm_mma(m, n_out)) }?;
         Ok(())
     }
 
@@ -715,6 +770,25 @@ mod gpu_tests {
                 let gq = gotq[r * gn + o];
                 // Q8_0 adds quantization error; looser tolerance.
                 assert!((gq - want).abs() <= 2e-2 * (1.0 + want.abs()) + 0.02, "q8 gemm [{r},{o}] gpu {gq} vs {want}");
+            }
+        }
+
+        // Tensor-core GEMM (Ampere+ only). Same dims — gm=70, gn=100, gk=160 cross the
+        // 16-row / 8-col output tile and the 16-wide K step with ragged remainders. The
+        // kernel rounds activations to bf16, so the reference rounds x AND W to bf16 too
+        // (the register-blocked path above kept x in f32, hence its own reference differs).
+        if k.has_mma() {
+            let mut dymm = s.alloc_zeros::<f32>(gm * gn)?;
+            k.gemm_bf16_mma(&mut dymm, &dwm, &dxm, gm as u32, gk as u32, gn as u32)?;
+            s.synchronize()?;
+            let gotm = s.clone_dtoh(&dymm)?;
+            let bf = |v: f32| half::bf16::from_f32(v).to_f32();
+            for r in 0..gm {
+                for o in 0..gn {
+                    let want: f32 = (0..gk).map(|j| bf(wmf[o * gk + j]) * bf(xm[r * gk + j])).sum();
+                    let g = gotm[r * gn + o];
+                    assert!((g - want).abs() <= 1e-2 * (1.0 + want.abs()), "mma gemm [{r},{o}] gpu {g} vs {want}");
+                }
             }
         }
 

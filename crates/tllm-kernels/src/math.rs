@@ -69,6 +69,21 @@ pub fn f16_to_f32(lo: u8, hi: u8) -> f32 {
     f16::from_le_bytes([lo, hi]).to_f32()
 }
 
+/// Round an f32 to a BF16 bit pattern, round-to-nearest-even — the exact conversion the
+/// tensor-core GEMM feeds its `mma.sync` A operand (activations arrive as f32 and must be
+/// narrowed to bf16 for the tensor cores). Shared with the host reference so the on-GPU
+/// equivalence test rounds its inputs the same way the kernel does. NaN maps to a quiet
+/// NaN; everything else uses the standard `+ 0x7fff + odd-bit` RNE bias.
+#[inline]
+pub fn f32_to_bf16_bits(f: f32) -> u16 {
+    let x = f.to_bits();
+    if (x & 0x7fff_ffff) > 0x7f80_0000 {
+        return 0x7fc0; // NaN
+    }
+    let bias = 0x7fff + ((x >> 16) & 1);
+    ((x.wrapping_add(bias)) >> 16) as u16
+}
+
 // --- GEMV row dot products (in-register dequant) -----------------------------
 //
 // A Linear `y = W x` computes, per output row `o`, the dot of the input vector `x`
