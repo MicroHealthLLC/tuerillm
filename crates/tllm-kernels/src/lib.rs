@@ -39,14 +39,15 @@ mod kernels {
     }
 
     /// Pointer to this block's static shared-memory scratch (generic address space).
-    /// 4096 bytes — enough for two 16×16 f32 tiles (the tiled GEMM) with room to spare.
-    /// Call once per kernel: the inline asm declares the `.shared` buffer in the kernel
-    /// body, so a second inlined call would redeclare it.
+    /// 8192 bytes = 2048 f32 — the register-blocked GEMM's two 64×16 staging tiles, and
+    /// a superset of the 16×16 tiled GEMM's needs. Call once per kernel: the inline asm
+    /// declares the `.shared` buffer in the kernel body, so a second inlined call would
+    /// redeclare the symbol (a PTX error).
     #[inline(always)]
     unsafe fn smem_f32() -> *mut f32 {
         let p: u64;
         core::arch::asm!(
-            ".shared .align 8 .b8 tllm_smem[4096];",
+            ".shared .align 8 .b8 tllm_smem[8192];",
             "cvta.shared.u64 {0}, tllm_smem;",
             out(reg64) p,
         );
@@ -107,6 +108,170 @@ mod kernels {
         if row < m && col < n_out {
             *y.add((row * n_out + col) as usize) = acc;
         }
+    }
+
+    // --- Register-blocked GEMM (the fast path) ----------------------------------------
+    //
+    // `y[m,n_out] = x[m,n_in] · Wᵀ`. A 64×64 output tile per block; a 16×16 thread grid
+    // where each thread owns a 4×4 micro-tile held in registers. Per K-step the block
+    // stages a 64×16 slab of x and a 16×64 slab of (dequantized) W into shared memory,
+    // then each thread does 4×4×16 MACs out of shared — so every value loaded from
+    // global memory feeds many FMAs (high arithmetic intensity), unlike the scalar and
+    // 16×16-tiled paths. Launch: block = (16,16,1), grid = (ceil(n_out/64), ceil(m/64)).
+    const RB_BM: u32 = 64;
+    const RB_BN: u32 = 64;
+    const RB_BK: u32 = 16;
+    const RB_TM: u32 = 4;
+    const RB_TN: u32 = 4;
+
+    /// Shared-memory staging + micro-tile accumulation common to every register-blocked
+    /// GEMM; `load_b(sb, tid, k0, block_col)` fills the 16×64 weight slab (its dequant is
+    /// the only thing that differs by weight format). Returns nothing; writes `y`.
+    #[inline(always)]
+    unsafe fn gemm_reg_core(
+        y: *mut f32,
+        x: *const f32,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+        load_b: impl Fn(*mut f32, u32, u32, u32),
+    ) {
+        let tx = _thread_idx_x() as u32;
+        let ty = _thread_idx_y() as u32;
+        let tid = ty * 16 + tx;
+        let block_row = _block_idx_y() as u32 * RB_BM;
+        let block_col = _block_idx_x() as u32 * RB_BN;
+
+        let sa = smem_f32(); // As[r*RB_BK + kk], 64×16
+        let sb = sa.add((RB_BM * RB_BK) as usize); // Bs[kk*RB_BN + c], 16×64
+
+        let mut acc = [[0.0f32; RB_TN as usize]; RB_TM as usize];
+        let n_tiles = (n_in + RB_BK - 1) / RB_BK;
+        let mut kt = 0u32;
+        while kt < n_tiles {
+            let k0 = kt * RB_BK;
+            // Stage x: 64×16 = 1024 elems over 256 threads, 4 each.
+            let mut i = 0u32;
+            while i < 4 {
+                let idx = tid + i * 256;
+                let r = idx / RB_BK;
+                let kk = idx % RB_BK;
+                let gr = block_row + r;
+                let gk = k0 + kk;
+                *sa.add(idx as usize) =
+                    if gr < m && gk < n_in { *x.add((gr * n_in + gk) as usize) } else { 0.0 };
+                i += 1;
+            }
+            // Stage W (format-specific dequant).
+            load_b(sb, tid, k0, block_col);
+            _syncthreads();
+            // Accumulate the 4×4 micro-tile from shared.
+            let mut kk = 0u32;
+            while kk < RB_BK {
+                let mut areg = [0.0f32; RB_TM as usize];
+                let mut breg = [0.0f32; RB_TN as usize];
+                let mut ii = 0u32;
+                while ii < RB_TM {
+                    areg[ii as usize] = *sa.add(((ty * RB_TM + ii) * RB_BK + kk) as usize);
+                    ii += 1;
+                }
+                let mut jj = 0u32;
+                while jj < RB_TN {
+                    breg[jj as usize] = *sb.add((kk * RB_BN + tx * RB_TN + jj) as usize);
+                    jj += 1;
+                }
+                let mut ii = 0u32;
+                while ii < RB_TM {
+                    let mut jj = 0u32;
+                    while jj < RB_TN {
+                        acc[ii as usize][jj as usize] += areg[ii as usize] * breg[jj as usize];
+                        jj += 1;
+                    }
+                    ii += 1;
+                }
+                kk += 1;
+            }
+            _syncthreads();
+            kt += 1;
+        }
+        let mut ii = 0u32;
+        while ii < RB_TM {
+            let gr = block_row + ty * RB_TM + ii;
+            if gr < m {
+                let mut jj = 0u32;
+                while jj < RB_TN {
+                    let gc = block_col + tx * RB_TN + jj;
+                    if gc < n_out {
+                        *y.add((gr * n_out + gc) as usize) = acc[ii as usize][jj as usize];
+                    }
+                    jj += 1;
+                }
+            }
+            ii += 1;
+        }
+    }
+
+    /// Register-blocked BF16 GEMM (`w` = `[n_out, n_in]` row-major, 2 bytes/elem).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemm_bf16_f32_reg(
+        y: *mut f32,
+        w: *const u8,
+        x: *const f32,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        gemm_reg_core(y, x, m, n_in, n_out, |sb, tid, k0, block_col| {
+            let mut i = 0u32;
+            while i < 4 {
+                let idx = tid + i * 256;
+                let kk = idx / RB_BN;
+                let c = idx % RB_BN;
+                let gc = block_col + c;
+                let gk = k0 + kk;
+                *sb.add(idx as usize) = if gc < n_out && gk < n_in {
+                    let off = ((gc * n_in + gk) as usize) * 2;
+                    math::bf16_bits_to_f32(*w.add(off) as u16 | ((*w.add(off + 1) as u16) << 8))
+                } else {
+                    0.0
+                };
+                i += 1;
+            }
+        })
+    }
+
+    /// Register-blocked Q8_0 GEMM (`w` = `[n_out, n_in]`, row stride `(n_in/32)*34` bytes;
+    /// each 32-value block is an f16 scale then 32 i8 quants). The scale is re-read per
+    /// element (L1 absorbs it), keeping the dequant branch-free in the staging loop.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemm_q8_0_f32_reg(
+        y: *mut f32,
+        w: *const u8,
+        x: *const f32,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        let row_bytes = (n_in as usize / 32) * 34;
+        gemm_reg_core(y, x, m, n_in, n_out, |sb, tid, k0, block_col| {
+            let mut i = 0u32;
+            while i < 4 {
+                let idx = tid + i * 256;
+                let kk = idx / RB_BN;
+                let c = idx % RB_BN;
+                let gc = block_col + c;
+                let gk = k0 + kk;
+                *sb.add(idx as usize) = if gc < n_out && gk < n_in {
+                    let base = gc as usize * row_bytes + (gk as usize / 32) * 34;
+                    let scale = math::f16_to_f32(*w.add(base), *w.add(base + 1));
+                    let q = *w.add(base + 2 + (gk as usize % 32)) as i8 as f32;
+                    scale * q
+                } else {
+                    0.0
+                };
+                i += 1;
+            }
+        })
     }
 
     /// `out[i] = a[i] + b[i]`

@@ -27,6 +27,18 @@ fn grid(n: u32) -> LaunchConfig {
     LaunchConfig { grid_dim: (n.div_ceil(THREADS).max(1), 1, 1), block_dim: (THREADS, 1, 1), shared_mem_bytes: 0 }
 }
 
+/// Launch config for the register-blocked GEMMs: a 64×64 output tile per block, computed
+/// by a 16×16 thread grid (each thread owns a 4×4 micro-tile). Static `.shared` in the
+/// kernel, so `shared_mem_bytes` stays 0.
+fn grid_gemm_reg(m: u32, n_out: u32) -> LaunchConfig {
+    const TILE: u32 = 64;
+    LaunchConfig {
+        grid_dim: (n_out.div_ceil(TILE), m.div_ceil(TILE), 1),
+        block_dim: (16, 16, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
 /// Loaded common-ops kernels bound to one device/stream.
 pub struct Kernels {
     stream: Arc<CudaStream>,
@@ -42,9 +54,11 @@ pub struct Kernels {
     dequant_q8_0: CudaFunction,
     dequant_mxfp4: CudaFunction,
     gemm_q8_0: CudaFunction,
+    gemm_q8_0_reg: CudaFunction,
     gemm_mxfp4: CudaFunction,
     gemm_bf16: CudaFunction,
     gemm_bf16_tiled: CudaFunction,
+    gemm_bf16_reg: CudaFunction,
     rope: CudaFunction,
     attn_causal: CudaFunction,
     l2norm_rows: CudaFunction,
@@ -71,9 +85,11 @@ impl Kernels {
             dequant_q8_0: f("dequant_q8_0_f32")?,
             dequant_mxfp4: f("dequant_mxfp4_f32")?,
             gemm_q8_0: f("gemm_q8_0_f32")?,
+            gemm_q8_0_reg: f("gemm_q8_0_f32_reg")?,
             gemm_mxfp4: f("gemm_mxfp4_f32")?,
             gemm_bf16: f("gemm_bf16_f32")?,
             gemm_bf16_tiled: f("gemm_bf16_f32_tiled")?,
+            gemm_bf16_reg: f("gemm_bf16_f32_reg")?,
             rope: f("rope_interleaved_f32")?,
             attn_causal: f("attn_causal_f32")?,
             l2norm_rows: f("l2norm_rows_f32")?,
@@ -198,9 +214,9 @@ impl Kernels {
         n_in: u32,
         n_out: u32,
     ) -> Result<()> {
-        let mut lb = self.stream.launch_builder(&self.gemm_q8_0);
+        let mut lb = self.stream.launch_builder(&self.gemm_q8_0_reg);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
-        unsafe { lb.launch(grid(m * n_out)) }?;
+        unsafe { lb.launch(grid_gemm_reg(m, n_out)) }?;
         Ok(())
     }
 
@@ -230,12 +246,29 @@ impl Kernels {
         n_in: u32,
         n_out: u32,
     ) -> Result<()> {
-        // Shared-memory tiled: 16×16 block, one output per thread, grid over (n_out, m).
+        // Register-blocked: 64×64 output tile per block, 4×4 micro-tile per thread.
+        let mut lb = self.stream.launch_builder(&self.gemm_bf16_reg);
+        lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
+        unsafe { lb.launch(grid_gemm_reg(m, n_out)) }?;
+        Ok(())
+    }
+
+    /// 16×16 shared-memory tiled BF16 GEMM (one output/thread) — the intermediate step
+    /// kept for A/B comparison; [`Self::gemm_bf16`] uses the faster register-blocked path.
+    pub fn gemm_bf16_tiled(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<()> {
         const T: u32 = 16;
         let cfg = LaunchConfig {
             grid_dim: (n_out.div_ceil(T), m.div_ceil(T), 1),
             block_dim: (T, T, 1),
-            shared_mem_bytes: 0, // static .shared declared in the kernel
+            shared_mem_bytes: 0,
         };
         let mut lb = self.stream.launch_builder(&self.gemm_bf16_tiled);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
@@ -411,6 +444,48 @@ mod gpu_tests {
             ops::bf16_to_f32(&wb[o * n_in * 2..(o + 1) * n_in * 2], &mut wrow);
             let want: f32 = wrow.iter().zip(&xv).map(|(a, b)| a * b).sum();
             assert!((got[o] - want).abs() <= 1e-2 * (1.0 + want.abs()), "gemv gpu {} vs cpu {want}", got[o]);
+        }
+
+        // GEMM prefill path with m>1 crossing the 64×64 tile and 16-wide K tiles, both
+        // formats: exercises the register-blocked micro-tile and the Q8_0 staging dequant.
+        let (gm, gk, gn) = (70usize, 160usize, 100usize); // not multiples of the tile
+        let xm: Vec<f32> = (0..gm * gk).map(|i| ((i % 17) as f32 * 0.05 - 0.4).tanh()).collect();
+        let wmf: Vec<f32> = (0..gn * gk).map(|i| (i as f32 * 0.0007).sin() * 0.5).collect();
+        let dxm = s.clone_htod(&xm)?;
+        // BF16
+        let wmb: Vec<u8> = wmf.iter().flat_map(|&v| half::bf16::from_f32(v).to_le_bytes()).collect();
+        let dwm = s.clone_htod(&wmb)?;
+        let mut dym = s.alloc_zeros::<f32>(gm * gn)?;
+        k.gemm_bf16(&mut dym, &dwm, &dxm, gm as u32, gk as u32, gn as u32)?;
+        // Q8_0 (gk divisible by 32): quantize each weight row in 32-blocks.
+        assert!(gk % 32 == 0);
+        let mut q8: Vec<u8> = Vec::with_capacity(gn * (gk / 32) * 34);
+        for o in 0..gn {
+            for b in 0..gk / 32 {
+                let blk = &wmf[o * gk + b * 32..o * gk + b * 32 + 32];
+                let amax = blk.iter().fold(0f32, |m, &v| m.max(v.abs())).max(1e-9);
+                let scale = amax / 127.0;
+                q8.extend_from_slice(&half::f16::from_f32(scale).to_le_bytes());
+                for &v in blk {
+                    q8.push((v / scale).round().clamp(-127.0, 127.0) as i8 as u8);
+                }
+            }
+        }
+        let dq8 = s.clone_htod(&q8)?;
+        let mut dyq = s.alloc_zeros::<f32>(gm * gn)?;
+        k.gemm_q8_0(&mut dyq, &dq8, &dxm, gm as u32, gk as u32, gn as u32)?;
+        s.synchronize()?;
+        let gotb = s.clone_dtoh(&dym)?;
+        let gotq = s.clone_dtoh(&dyq)?;
+        for r in 0..gm {
+            for o in 0..gn {
+                let want: f32 = (0..gk).map(|j| wmf[o * gk + j] * xm[r * gk + j]).sum();
+                let g = gotb[r * gn + o];
+                assert!((g - want).abs() <= 1e-2 * (1.0 + want.abs()), "bf16 gemm [{r},{o}] gpu {g} vs {want}");
+                let gq = gotq[r * gn + o];
+                // Q8_0 adds quantization error; looser tolerance.
+                assert!((gq - want).abs() <= 2e-2 * (1.0 + want.abs()) + 0.02, "q8 gemm [{r},{o}] gpu {gq} vs {want}");
+            }
         }
 
         // Causal attention: 6 tokens, 2 heads, head_dim 16, vs full-softmax CPU reference.

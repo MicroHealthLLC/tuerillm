@@ -63,6 +63,12 @@ pub fn bf16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
+/// One F16 element from 2 little-endian bytes (used for Q8_0/Q*_K block scales).
+#[inline]
+pub fn f16_to_f32(lo: u8, hi: u8) -> f32 {
+    f16::from_le_bytes([lo, hi]).to_f32()
+}
+
 // --- GEMV row dot products (in-register dequant) -----------------------------
 //
 // A Linear `y = W x` computes, per output row `o`, the dot of the input vector `x`
