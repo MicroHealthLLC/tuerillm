@@ -187,6 +187,7 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
                 gguf: &g,
                 plan: &plan,
                 gpus: &sel,
+                path: path.as_path(),
             })?;
             runtimes.push(runtime_from(&c, m, &g, &spec, vec![backend])?);
         }
@@ -285,11 +286,17 @@ fn runtime_from(
     };
     // End-of-turn markers per family, plus EOS.
     let mut stop_ids: Vec<u32> = tok.eos.into_iter().collect();
-    for s in ["<|eot|>", "<|call|>", "<|end|>"] {
+    for s in ["<|eot|>", "<|call|>", "<|end|>", "<end_of_turn>", "<eos>"] {
         if let Some(id) = tid(s) {
             stop_ids.push(id);
         }
     }
+    stop_ids.sort_unstable();
+    stop_ids.dedup();
+    // The Gemma backend recomputes the full prefix each step and keeps no paged KV, so it
+    // must receive every token: prefix caching (which skips cached prefixes) would corrupt
+    // its history. Disable it for that family until the persistent KV cache lands.
+    let prefix_cache = c.engine.prefix_cache && !matches!(spec.arch, tllm_core::arch::Arch::Gemma4);
     let replicas = backends
         .into_iter()
         .enumerate()
@@ -299,7 +306,7 @@ fn runtime_from(
                 EngineOptions {
                     max_batch_tokens: c.engine.max_batch_tokens as usize,
                     max_seqs: c.engine.max_seqs as usize,
-                    prefix_cache: c.engine.prefix_cache,
+                    prefix_cache,
                 },
                 &format!("{}-{i}", m.name),
             )

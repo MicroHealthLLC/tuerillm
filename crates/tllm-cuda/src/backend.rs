@@ -32,13 +32,16 @@ pub struct LoadRequest<'a> {
     pub gguf: &'a tllm_core::GgufHandle,
     pub plan: &'a Plan,
     pub gpus: &'a [GpuInfo],
+    /// Path to the GGUF on disk (backends that mmap host-side tables reopen it).
+    pub path: &'a std::path::Path,
 }
 
 /// Which families have a complete, validated kernel set in this build.
 pub fn kernels_ready(arch: &Arch) -> bool {
     match arch {
-        // Gemma4: arch detected and spec'd (docs/GEMMA4.md), forward kernels not yet landed.
-        Arch::NemoChonk | Arch::MuseGlimmer | Arch::MistralContrastive | Arch::Gemma4 => false,
+        // Gemma 4: forward validated vs the llama.cpp oracle; served via GemmaBackend.
+        Arch::Gemma4 => true,
+        Arch::NemoChonk | Arch::MuseGlimmer | Arch::MistralContrastive => false,
         Arch::Unknown(_) => false,
     }
 }
@@ -56,5 +59,13 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
             req.plan.strategy
         );
     }
-    unreachable!()
+    let ordinal = req.gpus.first().map(|g| g.ordinal as usize).unwrap_or(0);
+    match req.spec.arch {
+        Arch::Gemma4 => {
+            let cfg = crate::gemma::GemmaConfig::from_gguf(req.gguf)?;
+            let be = crate::gemma::GemmaBackend::load(req.path, ordinal, cfg)?;
+            Ok(Box::new(be))
+        }
+        _ => bail!("{}: no backend constructor for {:?}", req.spec.name, req.spec.arch),
+    }
 }

@@ -123,6 +123,11 @@ pub struct GemmaBackend {
     // host-side tables (mmap kept alive) for embedding gather + PLE:
     g: Gguf,
     per_layer_proj_norm: Vec<f32>, // [n_ple]
+    // Per-sequence token history for the engine's incremental forward. Correctness-first:
+    // each step recomputes the full prefix (no persistent KV yet), so this holds every
+    // token the engine has committed to a sequence. See the `Backend` impl.
+    history: std::collections::HashMap<tllm_core::kv::SeqId, Vec<u32>>,
+    max_context: usize,
 }
 
 /// Dequantize `n` values of a Q8_0 row from raw bytes (34 B/block: f16 scale + 32 i8).
@@ -193,8 +198,23 @@ impl GemmaBackend {
         let output_norm = f32t("output_norm.weight")?.0;
         let token_embd_gpu = q8("token_embd.weight")?;
         let per_layer_proj_norm = f32t("per_layer_proj_norm.weight")?.1;
+        let max_context = g
+            .arch_key("context_length")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(8192) as usize;
 
-        Ok(GemmaBackend { cfg, k, s, layers, output_norm, token_embd_gpu, g, per_layer_proj_norm })
+        Ok(GemmaBackend {
+            cfg,
+            k,
+            s,
+            layers,
+            output_norm,
+            token_embd_gpu,
+            g,
+            per_layer_proj_norm,
+            history: std::collections::HashMap::new(),
+            max_context,
+        })
     }
 
     /// Logits for the final token of `tokens` (prefill). Shape `[vocab]`.
@@ -400,5 +420,47 @@ impl GemmaBackend {
             }
         }
         per_layer.iter().map(|v| Ok(s.clone_htod(v)?)).collect()
+    }
+}
+
+impl tllm_core::engine::Backend for GemmaBackend {
+    fn info(&self) -> tllm_core::engine::BackendInfo {
+        // Correctness-first recompute backend: it keeps no paged KV of its own, but the
+        // scheduler still uses these for admission control. block_size 16; size the pool so
+        // several full-context sequences can be admitted concurrently.
+        let block_size = 16;
+        let num_kv_blocks = (self.max_context / block_size + 1) * 16;
+        tllm_core::engine::BackendInfo { num_kv_blocks, block_size, vocab: self.cfg.vocab, max_context: self.max_context }
+    }
+
+    fn forward(&mut self, items: &[tllm_core::engine::ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let mut out = Vec::new();
+        for it in items {
+            // Update this sequence's token history: place `it.tokens` at [start_pos, ..).
+            // With prefix caching off and in-order chunks, hist.len() == start_pos here;
+            // truncate defensively in case a sequence is replayed.
+            {
+                let hist = self.history.entry(it.seq).or_default();
+                if hist.len() > it.start_pos {
+                    hist.truncate(it.start_pos);
+                }
+                hist.extend_from_slice(&it.tokens);
+            }
+            if it.need_logits {
+                // Recompute the full prefix and take the last token's logits. O(n^2) over a
+                // generation; a persistent KV cache is the immediate follow-up optimization.
+                let toks = self.history[&it.seq].clone();
+                out.push(self.prefill_last_logits(&toks)?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn embed(&mut self, _inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+        bail!("Gemma is a chat model; use /v1/chat/completions, not /v1/embeddings")
+    }
+
+    fn release(&mut self, seq: tllm_core::kv::SeqId) {
+        self.history.remove(&seq);
     }
 }

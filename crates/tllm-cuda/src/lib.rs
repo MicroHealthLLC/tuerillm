@@ -28,6 +28,13 @@ pub fn discover() -> Result<Vec<GpuInfo>> {
     if !driver_present() {
         return Ok(vec![]);
     }
+    // Make CUDA ordinals follow PCI bus order, so our `ordinal` matches `nvidia-smi` and a
+    // user's `CUDA_VISIBLE_DEVICES=5` selects GPU 5 — not CUDA's default FASTEST_FIRST
+    // order, which silently lands on a different (often busy) card. Must be set before the
+    // first CUDA call (this is it).
+    if std::env::var_os("CUDA_DEVICE_ORDER").is_none() {
+        std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+    }
     result::init().context("cuInit failed (driver present but unusable?)")?;
     let n = result::device::get_count()?;
     let mut out = Vec::with_capacity(n as usize);
