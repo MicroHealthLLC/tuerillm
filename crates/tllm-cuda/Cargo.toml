@@ -11,3 +11,7 @@ tllm-core.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 cudarc.workspace = true
+
+[dev-dependencies]
+# GPU-gated equivalence tests (ptx::gpu_tests) compare against tllm_core::ops.
+half.workspace = true

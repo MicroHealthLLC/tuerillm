@@ -1,0 +1,167 @@
+//! Golden tests: the host face of `tllm-kernels::math` must agree with the CPU
+//! reference ops in `tllm_core::ops` that define every kernel's expected output. These
+//! run without a GPU, so CI and the dev box catch numeric drift before PTX ever reaches
+//! hardware. On-device equivalence (that the PTX computes the same thing) is checked by
+//! `tllm-cuda`'s GPU-gated tests on the DSC.
+
+use half::f16;
+use tllm_core::ops;
+use tllm_kernels::math;
+
+fn approx(a: &[f32], b: &[f32], tol: f32, what: &str) {
+    assert_eq!(a.len(), b.len(), "{what}: length");
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        if tol == 0.0 || !y.is_finite() {
+            // Bit-exact intent (dequant) and all non-finite values: identical bits.
+            assert_eq!(x.to_bits(), y.to_bits(), "{what}[{i}]: kernel {x} vs ref {y}");
+        } else {
+            assert!((x - y).abs() <= tol + tol * y.abs(), "{what}[{i}]: kernel {x} vs ref {y}");
+        }
+    }
+}
+
+#[test]
+fn dequant_q8_0_matches_ops() {
+    // A few blocks of varied scales and signed quants.
+    let mut blocks = Vec::new();
+    for s in 0..5u32 {
+        let d = f16::from_f32(0.01 + s as f32 * 0.3);
+        blocks.extend_from_slice(&d.to_le_bytes());
+        for j in 0..32 {
+            blocks.push(((j as i32 * 7 - 100 - s as i32 * 13) as i8) as u8);
+        }
+    }
+    let n = blocks.len() / 34;
+    let mut reference = vec![0f32; n * 32];
+    ops::dequant_q8_0(&blocks, &mut reference);
+
+    let mut got = vec![0f32; n * 32];
+    for b in 0..n {
+        let raw: [u8; 34] = blocks[b * 34..b * 34 + 34].try_into().unwrap();
+        got[b * 32..b * 32 + 32].copy_from_slice(&math::q8_0_block(&raw));
+    }
+    approx(&got, &reference, 0.0, "q8_0"); // must be bit-exact
+}
+
+#[test]
+fn dequant_mxfp4_matches_ops() {
+    let mut blocks = Vec::new();
+    for e in [0u8, 120, 127, 128, 134, 255] {
+        blocks.push(e);
+        for j in 0..16 {
+            blocks.push(((j * 17 + e as usize) & 0xff) as u8);
+        }
+    }
+    let n = blocks.len() / 17;
+    let mut reference = vec![0f32; n * 32];
+    ops::dequant_mxfp4(&blocks, &mut reference);
+
+    let mut got = vec![0f32; n * 32];
+    for b in 0..n {
+        let raw: [u8; 17] = blocks[b * 17..b * 17 + 17].try_into().unwrap();
+        got[b * 32..b * 32 + 32].copy_from_slice(&math::mxfp4_block(&raw));
+    }
+    approx(&got, &reference, 0.0, "mxfp4"); // bit-exact
+}
+
+#[test]
+fn rms_norm_matches_ops() {
+    let dim = 320usize;
+    let mut x: Vec<f32> = (0..dim).map(|i| ((i as f32 * 0.37).sin()) * 3.0 - 1.0).collect();
+    let w: Vec<f32> = (0..dim).map(|i| 0.5 + (i as f32 * 0.01)).collect();
+    let eps = 1e-6f32;
+
+    let mut reference = x.clone();
+    ops::rms_norm(&mut reference, &w, eps);
+
+    // Kernel form: scale from rms_scale(), then x*scale*w per element.
+    let ss: f32 = x.iter().map(|v| v * v).sum();
+    let scale = math::rms_scale(ss, dim as f32, eps);
+    for (v, g) in x.iter_mut().zip(&w) {
+        *v *= scale * g;
+    }
+    approx(&x, &reference, 1e-4, "rms_norm");
+}
+
+#[test]
+fn softcap_matches_ops() {
+    let mut reference: Vec<f32> = (-50..50).map(|i| i as f32 * 1.3).collect();
+    let cap = 20.0f32;
+    ops::softcap(&mut reference, cap);
+    let got: Vec<f32> = (-50..50).map(|i| math::softcap_one(i as f32 * 1.3, cap)).collect();
+    approx(&got, &reference, 1e-4, "softcap");
+}
+
+#[test]
+fn squared_relu_matches_ops() {
+    for &clamp in &[0.0f32, 8.0] {
+        let mut reference: Vec<f32> = (-30..30).map(|i| i as f32 * 0.5).collect();
+        ops::squared_relu_clamped(&mut reference, clamp);
+        let got: Vec<f32> =
+            (-30..30).map(|i| math::squared_relu_clamped_one(i as f32 * 0.5, clamp)).collect();
+        approx(&got, &reference, 1e-3, "sqrelu");
+    }
+}
+
+#[test]
+fn silu_matches_ops() {
+    let reference: Vec<f32> = (-60..60).map(|i| ops::silu(i as f32 * 0.4)).collect();
+    let got: Vec<f32> = (-60..60).map(|i| math::silu_one(i as f32 * 0.4)).collect();
+    approx(&got, &reference, 1e-4, "silu");
+}
+
+// --- GEMV row dots: the matmul inner loop vs dequant-then-dot in f32 ----------
+
+fn dot_ref(weights: &[f32], x: &[f32]) -> f32 {
+    weights.iter().zip(x).map(|(w, v)| w * v).sum()
+}
+
+#[test]
+fn dot_q8_0_matches_ops() {
+    let n_in = 256usize; // 8 blocks
+    let x: Vec<f32> = (0..n_in).map(|i| (i as f32 * 0.021).cos()).collect();
+    let mut row = Vec::new();
+    for _ in 0..n_in / 32 {
+        row.extend_from_slice(&f16::from_f32(0.037).to_le_bytes());
+        for j in 0..32 {
+            row.push(((j as i32 * 3 - 40) as i8) as u8);
+        }
+    }
+    let mut deq = vec![0f32; n_in];
+    ops::dequant_q8_0(&row, &mut deq);
+    let want = dot_ref(&deq, &x);
+    let got = math::dot_q8_0_row(&row, &x);
+    assert!((got - want).abs() <= 1e-3 * (1.0 + want.abs()), "q8_0 dot {got} vs {want}");
+}
+
+#[test]
+fn dot_mxfp4_matches_ops() {
+    let n_in = 320usize; // 10 blocks
+    let x: Vec<f32> = (0..n_in).map(|i| (i as f32 * 0.017).sin() * 2.0).collect();
+    let mut row = Vec::new();
+    for b in 0..n_in / 32 {
+        row.push(127u8 + b as u8); // benign E8M0 scales
+        for j in 0..16 {
+            row.push(((j * 11 + b) & 0xff) as u8);
+        }
+    }
+    let mut deq = vec![0f32; n_in];
+    ops::dequant_mxfp4(&row, &mut deq);
+    let want = dot_ref(&deq, &x);
+    let got = math::dot_mxfp4_row(&row, &x);
+    assert!((got - want).abs() <= 1e-3 * (1.0 + want.abs()), "mxfp4 dot {got} vs {want}");
+}
+
+#[test]
+fn dot_bf16_matches_ops() {
+    let n_in = 300usize;
+    let x: Vec<f32> = (0..n_in).map(|i| (i as f32 * 0.03).sin()).collect();
+    let weights: Vec<f32> = (0..n_in).map(|i| (i as f32 * 0.005) - 0.7).collect();
+    let bytes: Vec<u8> = weights.iter().flat_map(|&w| half::bf16::from_f32(w).to_le_bytes()).collect();
+    // Reference dequant via ops.
+    let mut deq = vec![0f32; n_in];
+    ops::bf16_to_f32(&bytes, &mut deq);
+    let want = dot_ref(&deq, &x);
+    let got = math::dot_bf16_row(&bytes, &x);
+    assert!((got - want).abs() <= 1e-3 * (1.0 + want.abs()), "bf16 dot {got} vs {want}");
+}

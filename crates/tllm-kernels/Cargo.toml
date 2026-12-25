@@ -1,0 +1,23 @@
+[package]
+name = "tllm-kernels"
+description = "TueriLLM GPU kernels in Rust, compiled to PTX for nvptx64 (host build exposes the per-element math for golden tests)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+# cdylib is what the nvptx64 build turns into PTX; rlib lets the host golden tests link.
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+# default-features = false keeps f16 conversion available under no_std on nvptx64.
+half = { version = "2", default-features = false }
+
+[dev-dependencies]
+tllm-core = { workspace = true }
+
+[package.metadata.tllm]
+# Virtual arch the committed PTX targets; the driver JITs it up to any newer GPU.
+# Pointwise/norm/dequant kernels use no tensor cores, so one sm_75 PTX runs Turing→Blackwell.
+ptx_arch = "sm_75"

@@ -2191,6 +2191,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cudarc",
+ "half",
  "tllm-core",
  "tracing",
 ]
@@ -2216,6 +2217,14 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "tllm-kernels"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "tllm-core",
 ]
 
 [[package]]
