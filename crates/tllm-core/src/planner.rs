@@ -345,6 +345,7 @@ mod tests {
                         window: None,
                         sparse_topk: Some(2048),
                         indexer_dim: 128,
+                        shares_kv: false,
                     }
                 } else {
                     Mixer::Linear { state_bytes: 900_000 }
@@ -380,6 +381,7 @@ mod tests {
                     window: if i % 4 != 3 { Some(2048) } else { None },
                     sparse_topk: None,
                     indexer_dim: 0,
+                    shares_kv: false,
                 },
                 ffn: Ffn::Dense,
             })

@@ -19,6 +19,10 @@ pub enum Arch {
     NemoChonk,
     MuseGlimmer,
     MistralContrastive,
+    /// Google Gemma 4 E2B (and family): per-layer-embedding transformer with qk/v-norm,
+    /// 4:1 sliding/global attention with distinct head dims (256/512), NEOX RoPE, KV
+    /// sharing on the deep layers, and a final logit softcap. See docs/GEMMA4.md.
+    Gemma4,
     Unknown(String),
 }
 
@@ -28,6 +32,7 @@ impl Arch {
             "nemochonk" => Arch::NemoChonk,
             "muse-glimmer" | "muse_glimmer" => Arch::MuseGlimmer,
             "mistral-contrastive" | "mistral_contrastive" | "clipstral" => Arch::MistralContrastive,
+            "gemma4" => Arch::Gemma4,
             o => Arch::Unknown(o.to_string()),
         }
     }
@@ -36,6 +41,7 @@ impl Arch {
             Arch::NemoChonk => "nemochonk",
             Arch::MuseGlimmer => "muse-glimmer",
             Arch::MistralContrastive => "mistral-contrastive",
+            Arch::Gemma4 => "gemma4",
             Arch::Unknown(s) => s,
         }
     }
@@ -50,7 +56,16 @@ pub enum ModelKind {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Mixer {
     /// Softmax attention. `window` = sliding window size; `sparse_topk` = DSA top-k.
-    Attention { kv_heads: u32, head_dim: u32, window: Option<u32>, sparse_topk: Option<u32>, indexer_dim: u32 },
+    /// `shares_kv` = this layer reuses an earlier layer's KV cache (Gemma 4 deep layers),
+    /// so it adds no KV of its own.
+    Attention {
+        kv_heads: u32,
+        head_dim: u32,
+        window: Option<u32>,
+        sparse_topk: Option<u32>,
+        indexer_dim: u32,
+        shares_kv: bool,
+    },
     /// Gated delta / linear attention: constant per-sequence state, no KV growth.
     Linear { state_bytes: u64 },
 }
@@ -109,6 +124,8 @@ impl ModelSpec {
         self.layers
             .iter()
             .map(|l| match &l.mixer {
+                // KV-shared layers reuse an earlier layer's cache: no storage of their own.
+                Mixer::Attention { shares_kv: true, .. } => 0,
                 Mixer::Attention { kv_heads, head_dim, window, indexer_dim, .. } => {
                     let t = window.map_or(tokens, |w| tokens.min(w as u64));
                     let kv = 2 * *kv_heads as u64 * *head_dim as u64 * kv_dtype_bytes;
@@ -125,6 +142,7 @@ impl ModelSpec {
         self.layers
             .iter()
             .map(|l| match &l.mixer {
+                Mixer::Attention { shares_kv: true, .. } => 0,
                 Mixer::Attention { kv_heads, head_dim, window: None, indexer_dim, .. } => {
                     2 * *kv_heads as u64 * *head_dim as u64 * kv_dtype_bytes + *indexer_dim as u64
                 }
@@ -163,6 +181,12 @@ impl ModelSpec {
         };
         let topk = u("attention.indexer.top_k").map(|v| v as u32);
         let indexer_dim = u("attention.indexer.key_length").unwrap_or(0) as u32;
+        // Gemma 4: sliding layers use a smaller head dim than global layers, and the deepest
+        // `shared_kv_layers` reuse earlier layers' KV. See docs/GEMMA4.md.
+        let head_dim_swa = u("attention.key_length_swa").unwrap_or(head_dim as u64) as u32;
+        let own_kv_layers = u("attention.shared_kv_layers")
+            .map(|shared| n_layers.saturating_sub(shared as usize))
+            .unwrap_or(n_layers);
         // Linear-attention state: heads x state x head_v, fp32, plus a small conv state.
         let ssm_heads = u("ssm.time_step_rank").or(u("ssm.group_count")).unwrap_or(0);
         let ssm_state = u("ssm.state_size").unwrap_or(0);
@@ -174,15 +198,17 @@ impl ModelSpec {
 
         let mut layers = Vec::with_capacity(n_layers);
         for i in 0..n_layers {
+            let is_swa = swa_pattern.get(i).copied().unwrap_or(false);
             let mixer = if arch == Arch::NemoChonk && kv_heads[i] == 0 {
                 Mixer::Linear { state_bytes: linear_state }
             } else {
                 Mixer::Attention {
                     kv_heads: kv_heads[i].max(1) as u32,
-                    head_dim,
-                    window: if swa_pattern.get(i).copied().unwrap_or(false) { window } else { None },
+                    head_dim: if arch == Arch::Gemma4 && is_swa { head_dim_swa } else { head_dim },
+                    window: if is_swa { window } else { None },
                     sparse_topk: if arch == Arch::NemoChonk { topk } else { None },
                     indexer_dim: if arch == Arch::NemoChonk { indexer_dim } else { 0 },
+                    shares_kv: arch == Arch::Gemma4 && i >= own_kv_layers,
                 }
             };
             let ffn = if expert_ff[i] > 0 && experts > 0 {
@@ -265,6 +291,7 @@ impl ModelSpec {
                 window: None,
                 sparse_topk: None,
                 indexer_dim: 0,
+                shares_kv: false,
             },
             ffn: Ffn::Dense,
         };
@@ -323,6 +350,74 @@ mod tests {
         let p = dir.join("n.gguf");
         std::fs::write(&p, bytes).unwrap();
         Gguf::open(&p).unwrap()
+    }
+
+    fn gemma4_like() -> Gguf {
+        // 6 layers, 4:1 sliding/global pattern (global at il=4), shared_kv_layers=1 (only il=5 reuses KV).
+        let n = 6u32;
+        let arr = |v: Vec<i32>| Value::Array(v.into_iter().map(Value::I32).collect());
+        let bytes = Builder::new()
+            .kv("general.architecture", Value::String("gemma4".into()))
+            .kv("gemma4.block_count", Value::U32(n))
+            .kv("gemma4.embedding_length", Value::U32(1536))
+            .kv("gemma4.embedding_length_per_layer_input", Value::U32(256))
+            .kv("gemma4.attention.head_count", Value::U32(8))
+            .kv("gemma4.attention.head_count_kv", arr(vec![1; 6]))
+            .kv("gemma4.attention.key_length", Value::U32(512))
+            .kv("gemma4.attention.key_length_swa", Value::U32(256))
+            .kv("gemma4.attention.sliding_window", Value::U32(512))
+            .kv("gemma4.attention.sliding_window_pattern", arr(vec![1, 1, 1, 1, 0, 1]))
+            .kv("gemma4.attention.shared_kv_layers", Value::U32(1))
+            .kv("gemma4.feed_forward_length", arr(vec![6144; 6]))
+            .kv("gemma4.final_logit_softcapping", Value::F32(30.0))
+            .kv("gemma4.vocab_size", Value::U32(32))
+            .tensor("token_embd.weight", &[1536, 32], GgmlType::Q8_0, vec![0; 1536 * 32 / 32 * 34])
+            .build();
+        let dir = std::env::temp_dir().join(format!("tllm-arch-g4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("g.gguf");
+        std::fs::write(&p, bytes).unwrap();
+        Gguf::open(&p).unwrap()
+    }
+
+    #[test]
+    fn gemma4_detection_heads_and_kv_sharing() {
+        let s = ModelSpec::from_gguf(&gemma4_like()).unwrap();
+        assert_eq!(s.arch, Arch::Gemma4);
+        assert!(s.supported());
+        assert_eq!(s.kind, ModelKind::Chat);
+        assert_eq!(s.final_logit_softcap, Some(30.0));
+        // Sliding layers get head_dim 256 + a window; the global layer (il=4) gets 512, no window.
+        match s.layers[0].mixer {
+            Mixer::Attention { head_dim, window, shares_kv, .. } => {
+                assert_eq!(head_dim, 256);
+                assert_eq!(window, Some(512));
+                assert!(!shares_kv);
+            }
+            _ => panic!("expected attention"),
+        }
+        match s.layers[4].mixer {
+            Mixer::Attention { head_dim, window, shares_kv, .. } => {
+                assert_eq!(head_dim, 512);
+                assert_eq!(window, None);
+                assert!(!shares_kv);
+            }
+            _ => panic!("expected attention"),
+        }
+        // shared_kv_layers=1 -> only the last layer (il=5) reuses KV and adds no cache.
+        assert!(matches!(s.layers[5].mixer, Mixer::Attention { shares_kv: true, .. }));
+        assert!(matches!(s.layers[4].mixer, Mixer::Attention { shares_kv: false, .. }));
+        // Only layers 0..5 (own KV) count toward the cache; il 5 is free.
+        let own: u64 = (0..5)
+            .map(|i| match s.layers[i].mixer {
+                Mixer::Attention { kv_heads, head_dim, window, .. } => {
+                    let t = window.map_or(100, |w| 100u64.min(w as u64));
+                    t * 2 * kv_heads as u64 * head_dim as u64 * 2
+                }
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(s.seq_cache_bytes(100, 2), own);
     }
 
     #[test]
