@@ -39,7 +39,16 @@ pub struct Tokenizer {
     pub eos: Option<u32>,
     pub add_bos: bool,
     cache: Mutex<HashMap<String, Vec<u32>>>,
+    // --- SentencePiece (SPM / unigram) path, used by Gemma (`tokenizer.ggml.model` =
+    // "gemma"/"gemma4"/"llama"). Empty/false for the byte-level BPE path above. ---
+    spm: bool,
+    scores: Vec<f32>,         // unigram log-prob per id; merge priority
+    byte_fallback: Vec<i32>,  // 256 entries: id of the `<0xXX>` token, or -1
+    add_space_prefix: bool,   // SPM prepends a leading space (→ `▁`)
 }
+
+/// The SentencePiece whitespace marker `▁` (U+2581), used by Gemma/Llama SPM vocabs.
+const SPM_SPACE: char = '\u{2581}';
 
 /// GPT-2 byte <-> unicode mapping.
 fn byte_unicode() -> ([char; 256], HashMap<char, u8>) {
@@ -66,8 +75,11 @@ fn byte_unicode() -> ([char; 256], HashMap<char, u8>) {
 impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> Result<Tokenizer> {
         let model = g.get_str("tokenizer.ggml.model").unwrap_or("gpt2");
-        if model != "gpt2" {
-            bail!("tokenizer model {model:?} not supported yet (gpt2 byte-level BPE only)");
+        match model {
+            "gpt2" => {}
+            // SentencePiece families (scores + byte fallback): Gemma and Llama.
+            "gemma" | "gemma4" | "llama" => return Self::from_gguf_spm(g),
+            other => bail!("tokenizer model {other:?} not supported yet (gpt2 BPE or gemma/llama SPM)"),
         }
         let toks: Vec<String> = g
             .get("tokenizer.ggml.tokens")
@@ -92,6 +104,216 @@ impl Tokenizer {
         t.eos = g.get_u64("tokenizer.ggml.eos_token_id").map(|v| v as u32);
         t.add_bos = g.get("tokenizer.ggml.add_bos_token").and_then(Value::as_bool).unwrap_or(false);
         Ok(t)
+    }
+
+    /// Build a SentencePiece (SPM / unigram) tokenizer from GGUF metadata, as used by
+    /// Gemma (`tokenizer.ggml.model` = "gemma4") and Llama. Unlike byte-level BPE, pieces
+    /// are literal UTF-8 with the whitespace marker `▁` (U+2581); segmentation is the
+    /// score-ranked symbol-bigram merge from `llama.cpp`'s `llm_tokenizer_spm`, with
+    /// `<0xXX>` byte-fallback for anything outside the vocab. Matching llama.cpp's ids is a
+    /// hard requirement (OpenAI compatibility + oracle validation).
+    pub fn from_gguf_spm(g: &Gguf) -> Result<Tokenizer> {
+        let toks: Vec<String> = g
+            .get("tokenizer.ggml.tokens")
+            .and_then(Value::as_array)
+            .context("GGUF has no tokenizer.ggml.tokens")?
+            .iter()
+            .map(|v| v.as_str().unwrap_or_default().to_string())
+            .collect();
+        let types: Vec<u64> = g
+            .get("tokenizer.ggml.token_type")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(1)).collect())
+            .unwrap_or_default();
+        let scores: Vec<f32> = g
+            .get("tokenizer.ggml.scores")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect())
+            .unwrap_or_else(|| vec![0.0; toks.len()]);
+
+        let n = toks.len();
+        let mut tokens: Vec<Vec<u8>> = Vec::with_capacity(n);
+        let mut vocab: HashMap<Vec<u8>, u32> = HashMap::with_capacity(n);
+        let mut specials: Vec<(String, u32)> = vec![];
+        let mut special_ids = vec![false; n];
+        let mut byte_fallback = vec![-1i32; 256];
+
+        for (i, s) in toks.iter().enumerate() {
+            let ty = types.get(i).copied().unwrap_or(1); // 1 normal,2 unk,3 control,4 user,6 byte
+            match ty {
+                6 => {
+                    // BYTE token "<0xXX>": decode target is the raw byte; never a merge piece.
+                    if let Some(b) = parse_byte_token(s) {
+                        byte_fallback[b as usize] = i as i32;
+                        tokens.push(vec![b]);
+                    } else {
+                        tokens.push(s.as_bytes().to_vec());
+                    }
+                }
+                3 | 4 => {
+                    // control / user-defined: matched literally in templated text.
+                    if !s.is_empty() {
+                        specials.push((s.clone(), i as u32));
+                        special_ids[i] = true;
+                    }
+                    tokens.push(s.as_bytes().to_vec());
+                }
+                _ => {
+                    let b = s.as_bytes().to_vec();
+                    vocab.entry(b.clone()).or_insert(i as u32);
+                    tokens.push(b);
+                }
+            }
+        }
+        specials.sort_by_key(|s| std::cmp::Reverse(s.0.len()));
+
+        let mut t = Tokenizer {
+            tokens,
+            vocab,
+            merges: HashMap::new(),
+            specials,
+            special_ids,
+            pre: Regex::new(GPT2)?, // unused on the SPM path
+            bos: g.get_u64("tokenizer.ggml.bos_token_id").map(|v| v as u32),
+            eos: g.get_u64("tokenizer.ggml.eos_token_id").map(|v| v as u32),
+            add_bos: g.get("tokenizer.ggml.add_bos_token").and_then(Value::as_bool).unwrap_or(true),
+            cache: Mutex::new(HashMap::new()),
+            spm: true,
+            scores,
+            byte_fallback,
+            add_space_prefix: g
+                .get("tokenizer.ggml.add_space_prefix")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        };
+        t.scores.resize(t.tokens.len(), 0.0);
+        Ok(t)
+    }
+
+    /// SentencePiece segmentation of one plain fragment (no special tokens): escape
+    /// whitespace to `▁`, then greedily merge adjacent symbols by vocab score, emitting
+    /// byte-fallback tokens for anything the vocab can't cover.
+    fn encode_spm(&self, text: &str, out: &mut Vec<u32>) {
+        if text.is_empty() {
+            return;
+        }
+        // Escape every ' ' → '▁'. The leading-space prefix (add_space_prefix) is applied
+        // once to the whole text in `encode`, before special-token splitting, so it is not
+        // re-added per fragment here. Gemma keeps other whitespace as-is; byte-fallback
+        // covers '\n' etc. via the byte tokens.
+        let mut norm = String::new();
+        for ch in text.chars() {
+            if ch == ' ' {
+                norm.push(SPM_SPACE);
+            } else {
+                norm.push(ch);
+            }
+        }
+        let b = norm.as_bytes();
+
+        // Symbols: one UTF-8 char each, as a doubly linked list over byte offsets.
+        struct Sym {
+            start: usize,
+            len: usize,
+            prev: i32,
+            next: i32,
+        }
+        let mut syms: Vec<Sym> = Vec::new();
+        {
+            let mut i = 0usize;
+            while i < b.len() {
+                let clen = utf8_len(b[i]);
+                let len = clen.min(b.len() - i);
+                let idx = syms.len() as i32;
+                syms.push(Sym { start: i, len, prev: idx - 1, next: idx + 1 });
+                i += len;
+            }
+            if let Some(last) = syms.last_mut() {
+                last.next = -1;
+            }
+        }
+
+        // Max-heap of mergeable bigrams, ranked by score then earliest position.
+        #[derive(PartialEq)]
+        struct Bigram {
+            left: i32,
+            right: i32,
+            score: f32,
+            size: usize,
+        }
+        impl Eq for Bigram {}
+        impl Ord for Bigram {
+            fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+                // Higher score first; tie → lower left index first.
+                self.score
+                    .partial_cmp(&o.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(o.left.cmp(&self.left))
+            }
+        }
+        impl PartialOrd for Bigram {
+            fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(o))
+            }
+        }
+        type Heap = std::collections::BinaryHeap<Bigram>;
+        fn try_bigram(
+            heap: &mut Heap,
+            syms: &[Sym],
+            b: &[u8],
+            vocab: &HashMap<Vec<u8>, u32>,
+            scores: &[f32],
+            l: i32,
+            r: i32,
+        ) {
+            if l < 0 || r < 0 {
+                return;
+            }
+            let (ls, rs) = (&syms[l as usize], &syms[r as usize]);
+            let piece = &b[ls.start..rs.start + rs.len];
+            if let Some(&id) = vocab.get(piece) {
+                heap.push(Bigram { left: l, right: r, score: scores[id as usize], size: piece.len() });
+            }
+        }
+        let mut heap: Heap = std::collections::BinaryHeap::new();
+        for i in 1..syms.len() as i32 {
+            try_bigram(&mut heap, &syms, b, &self.vocab, &self.scores, i - 1, i);
+        }
+        while let Some(bg) = heap.pop() {
+            let (l, r) = (bg.left as usize, bg.right as usize);
+            // Skip if either symbol was already merged away or the pair changed size.
+            if syms[l].len == 0 || syms[r].len == 0 || syms[l].len + syms[r].len != bg.size {
+                continue;
+            }
+            syms[l].len += syms[r].len;
+            syms[r].len = 0;
+            let rnext = syms[r].next;
+            syms[l].next = rnext;
+            if rnext >= 0 {
+                syms[rnext as usize].prev = bg.left;
+            }
+            let (lp, ln) = (syms[l].prev, syms[l].next);
+            try_bigram(&mut heap, &syms, b, &self.vocab, &self.scores, lp, bg.left);
+            try_bigram(&mut heap, &syms, b, &self.vocab, &self.scores, bg.left, ln);
+        }
+
+        // Emit: whole-piece id if in vocab, else per-byte fallback.
+        let mut i = 0i32;
+        while i >= 0 {
+            let s = &syms[i as usize];
+            let piece = &b[s.start..s.start + s.len];
+            if let Some(&id) = self.vocab.get(piece) {
+                out.push(id);
+            } else {
+                for &byte in piece {
+                    let fb = self.byte_fallback[byte as usize];
+                    if fb >= 0 {
+                        out.push(fb as u32);
+                    }
+                }
+            }
+            i = s.next;
+        }
     }
 
     /// Build from a Hugging Face `tokenizer.json` (byte-level BPE), for models that ship
@@ -222,6 +444,10 @@ impl Tokenizer {
             eos: None,
             add_bos: false,
             cache: Mutex::new(HashMap::new()),
+            spm: false,
+            scores: vec![],
+            byte_fallback: vec![-1; 256],
+            add_space_prefix: false,
         })
     }
 
@@ -259,6 +485,17 @@ impl Tokenizer {
                 out.push(b);
             }
         }
+        // SPM applies the leading-space prefix once to the whole text (before special-token
+        // splitting), so a leading space attaches to the first fragment only — matching
+        // llama.cpp. For a text that starts with a special token this space becomes an empty
+        // fragment and is dropped.
+        let prefixed;
+        let text = if self.spm && self.add_space_prefix {
+            prefixed = format!(" {text}");
+            prefixed.as_str()
+        } else {
+            text
+        };
         let mut rest = text;
         while !rest.is_empty() {
             let next_special = if parse_special {
@@ -271,16 +508,26 @@ impl Tokenizer {
             };
             let (plain, after) = match next_special {
                 Some((pos, len, id)) => {
-                    self.encode_plain(&rest[..pos], &mut out)?;
+                    self.encode_fragment(&rest[..pos], &mut out)?;
                     out.push(id);
                     ("", &rest[pos + len..])
                 }
                 None => (rest, ""),
             };
-            self.encode_plain(plain, &mut out)?;
+            self.encode_fragment(plain, &mut out)?;
             rest = after;
         }
         Ok(out)
+    }
+
+    /// Encode one fragment with no special tokens, via SPM or byte-level BPE.
+    fn encode_fragment(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
+        if self.spm {
+            self.encode_spm(text, out);
+            Ok(())
+        } else {
+            self.encode_plain(text, out)
+        }
     }
 
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
@@ -339,7 +586,57 @@ impl Tokenizer {
             }
             b.extend_from_slice(self.token_bytes(id));
         }
-        String::from_utf8_lossy(&b).into_owned()
+        if self.spm {
+            // `▁` (U+2581) → space; drop the single leading space the prefix added.
+            let mut s = replace_spm_space(&b);
+            if self.add_space_prefix && s.starts_with(' ') {
+                s.remove(0);
+            }
+            s
+        } else {
+            String::from_utf8_lossy(&b).into_owned()
+        }
+    }
+
+    /// True for a SentencePiece (Gemma/Llama) vocab. Callers that detokenize incrementally
+    /// (streaming) use it to apply `▁`→space.
+    pub fn is_spm(&self) -> bool {
+        self.spm
+    }
+}
+
+/// Replace the SentencePiece space marker `▁` (UTF-8 `E2 96 81`) with an ASCII space in a
+/// raw byte stream, then lossily decode to UTF-8. Done on bytes so byte-fallback tokens
+/// (raw bytes that may combine into a multi-byte char) reassemble correctly.
+fn replace_spm_space(b: &[u8]) -> String {
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if i + 3 <= b.len() && b[i] == 0xE2 && b[i + 1] == 0x96 && b[i + 2] == 0x81 {
+            out.push(b' ');
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse a SentencePiece byte token `<0xXX>` to its byte value.
+fn parse_byte_token(s: &str) -> Option<u8> {
+    let hex = s.strip_prefix("<0x")?.strip_suffix('>')?;
+    u8::from_str_radix(hex, 16).ok()
+}
+
+/// Length in bytes of the UTF-8 sequence that starts with lead byte `b`.
+fn utf8_len(b: u8) -> usize {
+    match b {
+        0x00..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => 1, // continuation or invalid: treat as a single byte
     }
 }
 
@@ -352,7 +649,7 @@ pub struct StreamDecoder {
 impl StreamDecoder {
     pub fn push(&mut self, tok: &Tokenizer, id: u32) -> String {
         self.pending.extend_from_slice(tok.token_bytes(id));
-        match std::str::from_utf8(&self.pending) {
+        let out = match std::str::from_utf8(&self.pending) {
             Ok(s) => {
                 let s = s.to_string();
                 self.pending.clear();
@@ -364,12 +661,19 @@ impl StreamDecoder {
                     // Truly invalid bytes: flush lossily.
                     let s = String::from_utf8_lossy(&self.pending).into_owned();
                     self.pending.clear();
-                    return s;
+                    s
+                } else {
+                    let s = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
+                    self.pending.drain(..valid);
+                    s
                 }
-                let s = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
-                self.pending.drain(..valid);
-                s
             }
+        };
+        // SPM: `▁` is a complete 3-byte char once flushed, so a plain replace is safe.
+        if tok.is_spm() {
+            out.replace(SPM_SPACE, " ")
+        } else {
+            out
         }
     }
     pub fn flush(&mut self) -> String {
