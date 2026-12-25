@@ -334,6 +334,26 @@ mod kernels {
         }
     }
 
+    /// `x[i] *= s` in place (Gemma per-layer `layer_output_scale`).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn scale_f32(x: *mut f32, s: f32, n: u32) {
+        let i = gid();
+        if i < n {
+            let i = i as isize;
+            *x.offset(i) = *x.offset(i) * s;
+        }
+    }
+
+    /// `out[i] = gelu_tanh(x[i])` (tanh-approx GELU; Gemma GeGLU + per-layer gate).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gelu_tanh_f32(out: *mut f32, x: *const f32, n: u32) {
+        let i = gid();
+        if i < n {
+            let i = i as isize;
+            *out.offset(i) = math::gelu_tanh_one(*x.offset(i));
+        }
+    }
+
     /// `out[i] = relu(x[i])^2` with optional tanh clamp (NemoChonk FFN).
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn sqrelu_f32(out: *mut f32, x: *const f32, clamp: f32, n: u32) {
@@ -527,6 +547,29 @@ mod kernels {
         *y.add(r * n_out as usize + o) = math::dot_bf16_row(w_row, x_row);
     }
 
+    /// `y[m, n_out] = x[m, n_in] · Wᵀ` with F32 weights `w = [n_out, n_in]` row-major.
+    /// One thread per output element. Used for Gemma's PLE gate/proj (stored F32).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemm_f32_f32(
+        y: *mut f32,
+        w: *const f32,
+        x: *const f32,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        let Some((r, o)) = gemm_dims(m, n_out) else { return };
+        let w_row = core::slice::from_raw_parts(w.add(o * n_in as usize), n_in as usize);
+        let x_row = core::slice::from_raw_parts(x.add(r * n_in as usize), n_in as usize);
+        let mut acc = 0f32;
+        let mut k = 0usize;
+        while k < n_in as usize {
+            acc += w_row[k] * x_row[k];
+            k += 1;
+        }
+        *y.add(r * n_out as usize + o) = acc;
+    }
+
     // --- RoPE + attention (roadmap step 4, dense/prefill form) ------------------------
     //
     // Correctness-first and single-sequence (no paged KV / GQA / sliding window yet — those
@@ -644,7 +687,6 @@ mod kernels {
         if t >= n_tokens || h >= n_heads || d >= head_dim {
             return;
         }
-        let hd = head_dim as usize;
         let stride = (n_heads * head_dim) as usize;
         let q_off = t as usize * stride + h as usize * head_dim as usize;
         let qv = *q.add(q_off + d as usize);
@@ -679,6 +721,108 @@ mod kernels {
             j += 1;
         }
         *out.add(q_off + d as usize) = acc / l;
+    }
+
+    /// In-place NEOX ("rotate-halves") RoPE on `[n_tokens, n_heads, head_dim]`: pairs dim
+    /// `kk` with `kk + head_dim/2` (unlike [`rope_interleaved_f32`], which pairs `2kk`,
+    /// `2kk+1`). `cos`/`sin` are `[n_tokens, head_dim/2]`, precomputed on the host (they
+    /// already fold in the per-dim frequency, base, and any proportional-rope scaling, so
+    /// this kernel is the same for sliding and global layers). One thread per rotated pair.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn rope_neox_f32(
+        x: *mut f32,
+        cos: *const f32,
+        sin: *const f32,
+        n_tokens: u32,
+        n_heads: u32,
+        head_dim: u32,
+    ) {
+        let i = gid();
+        let half = head_dim / 2;
+        if i >= n_tokens * n_heads * half {
+            return;
+        }
+        let per_tok = n_heads * half;
+        let t = i / per_tok;
+        let rem = i % per_tok;
+        let h = rem / half;
+        let kk = rem % half;
+        let base = (t * n_heads * head_dim + h * head_dim) as isize;
+        let cs = (t * half + kk) as isize;
+        let c = *cos.offset(cs);
+        let s = *sin.offset(cs);
+        let a = *x.offset(base + kk as isize);
+        let b = *x.offset(base + (kk + half) as isize);
+        let (y0, y1) = math::rope_pair(a, b, c, s);
+        *x.offset(base + kk as isize) = y0;
+        *x.offset(base + (kk + half) as isize) = y1;
+    }
+
+    /// Causal GQA/MQA attention for one sequence, with an optional sliding window and a
+    /// caller-supplied softmax `scale` (Gemma 4 uses 1.0). `q` is `[n_tokens, n_q_heads,
+    /// head_dim]`; `k`/`v` are `[n_tokens, n_kv_heads, head_dim]` (query head `h` reads kv
+    /// head `h * n_kv_heads / n_q_heads`). `window = 0` means full causal; otherwise a query
+    /// at position `t` attends to keys in `[t+1-window, t]`. KV sharing is expressed by the
+    /// caller passing an earlier layer's `k`/`v`. `head_dim <= 512`. One thread per (query
+    /// token, query head); online (stable) softmax.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn attn_gqa_window_f32(
+        out: *mut f32,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        n_tokens: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        window: u32,
+    ) {
+        let i = gid();
+        if i >= n_tokens * n_q_heads {
+            return;
+        }
+        let t = i / n_q_heads;
+        let h = i % n_q_heads;
+        let hd = head_dim as usize;
+        let q_stride = (n_q_heads * head_dim) as usize;
+        let kv_stride = (n_kv_heads * head_dim) as usize;
+        let kv_h = h * n_kv_heads / n_q_heads; // GQA group → kv head
+        let q_off = t as usize * q_stride + h as usize * hd;
+        let kv_base = kv_h as usize * hd;
+
+        let mut acc = [0.0f32; 512];
+        let mut m = f32::NEG_INFINITY;
+        let mut l = 0.0f32;
+        let start = if window > 0 && t + 1 > window { t + 1 - window } else { 0 };
+        let mut j = start;
+        while j <= t {
+            let kv_off = j as usize * kv_stride + kv_base;
+            let mut dot = 0.0f32;
+            let mut d = 0usize;
+            while d < hd {
+                dot += *q.add(q_off + d) * *k.add(kv_off + d);
+                d += 1;
+            }
+            let s = dot * scale;
+            let m_new = if s > m { s } else { m };
+            let corr = math::expf(m - m_new);
+            let p = math::expf(s - m_new);
+            l = l * corr + p;
+            let mut d = 0usize;
+            while d < hd {
+                acc[d] = acc[d] * corr + p * *v.add(kv_off + d);
+                d += 1;
+            }
+            m = m_new;
+            j += 1;
+        }
+        let inv = 1.0 / l;
+        let mut d = 0usize;
+        while d < hd {
+            *out.add(q_off + d) = acc[d] * inv;
+            d += 1;
+        }
     }
 
     /// L2-normalize each row of `x` (`n_rows × dim`) in place, one thread per row.
