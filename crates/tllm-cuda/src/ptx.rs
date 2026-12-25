@@ -39,6 +39,12 @@ fn grid_gemm_reg(m: u32, n_out: u32) -> LaunchConfig {
     }
 }
 
+/// One block per row with a shared-memory reduction (rms_norm / l2norm). 256 (power-of-two)
+/// threads cooperate over `dim`; the kernels stride, so `dim` need not be a multiple of it.
+fn grid_rows(n_rows: u32) -> LaunchConfig {
+    LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }
+}
+
 /// Loaded common-ops kernels bound to one device/stream.
 pub struct Kernels {
     stream: Arc<CudaStream>,
@@ -170,7 +176,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.rms_norm);
         lb.arg(out).arg(x).arg(w).arg(&eps).arg(&n_rows).arg(&dim);
-        unsafe { lb.launch(grid(n_rows)) }?;
+        unsafe { lb.launch(grid_rows(n_rows)) }?;
         Ok(())
     }
 
@@ -341,7 +347,7 @@ impl Kernels {
     pub fn l2norm_rows(&self, x: &mut CudaSlice<f32>, n_rows: u32, dim: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.l2norm_rows);
         lb.arg(x).arg(&n_rows).arg(&dim);
-        unsafe { lb.launch(grid(n_rows)) }?;
+        unsafe { lb.launch(grid_rows(n_rows)) }?;
         Ok(())
     }
 }

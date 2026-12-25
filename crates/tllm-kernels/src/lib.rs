@@ -356,23 +356,39 @@ mod kernels {
         n_rows: u32,
         dim: u32,
     ) {
-        let row = gid();
+        // One block per row, blockDim (power-of-two) threads cooperating: a strided
+        // sum-of-squares reduced in shared memory, vs the old one-thread-per-row serial
+        // scan (which launched only n_rows threads — e.g. one per token).
+        let row = _block_idx_x() as u32;
         if row >= n_rows {
             return;
         }
-        let base = (row * dim) as isize;
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let base = (row * dim) as usize;
         let mut ss = 0.0f32;
-        let mut j = 0isize;
-        while (j as u32) < dim {
-            let v = *x.offset(base + j);
+        let mut j = t;
+        while j < dim {
+            let v = *x.add(base + j as usize);
             ss += v * v;
-            j += 1;
+            j += bd;
         }
-        let scale = math::rms_scale(ss, dim as f32, eps);
-        let mut j = 0isize;
-        while (j as u32) < dim {
-            *out.offset(base + j) = *x.offset(base + j) * scale * *w.offset(j);
-            j += 1;
+        let red = smem_f32();
+        *red.add(t as usize) = ss;
+        _syncthreads();
+        let mut step = bd >> 1;
+        while step > 0 {
+            if t < step {
+                *red.add(t as usize) += *red.add((t + step) as usize);
+            }
+            _syncthreads();
+            step >>= 1;
+        }
+        let scale = math::rms_scale(*red.add(0), dim as f32, eps);
+        let mut j = t;
+        while j < dim {
+            *out.add(base + j as usize) = *x.add(base + j as usize) * scale * *w.add(j as usize);
+            j += bd;
         }
     }
 
@@ -668,24 +684,38 @@ mod kernels {
     /// L2-normalize each row of `x` (`n_rows × dim`) in place, one thread per row.
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn l2norm_rows_f32(x: *mut f32, n_rows: u32, dim: u32) {
-        let r = gid();
+        // One block per row with a shared-memory reduction (see rms_norm_f32).
+        let r = _block_idx_x() as u32;
         if r >= n_rows {
             return;
         }
-        let base = (r * dim) as isize;
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let base = (r * dim) as usize;
         let mut ss = 0.0f32;
-        let mut j = 0isize;
-        while (j as u32) < dim {
-            let v = *x.offset(base + j);
+        let mut j = t;
+        while j < dim {
+            let v = *x.add(base + j as usize);
             ss += v * v;
-            j += 1;
+            j += bd;
         }
-        let norm = math::sqrtf(ss);
+        let red = smem_f32();
+        *red.add(t as usize) = ss;
+        _syncthreads();
+        let mut step = bd >> 1;
+        while step > 0 {
+            if t < step {
+                *red.add(t as usize) += *red.add((t + step) as usize);
+            }
+            _syncthreads();
+            step >>= 1;
+        }
+        let norm = math::sqrtf(*red.add(0));
         let inv = 1.0 / if norm > 1e-12 { norm } else { 1e-12 };
-        let mut j = 0isize;
-        while (j as u32) < dim {
-            *x.offset(base + j) *= inv;
-            j += 1;
+        let mut j = t;
+        while j < dim {
+            *x.add(base + j as usize) *= inv;
+            j += bd;
         }
     }
 }

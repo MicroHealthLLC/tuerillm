@@ -155,6 +155,8 @@ impl EmbedBackend {
         let k = &self.kernels;
         let s = &self.stream;
         let scale = 1.0f32 / (hd as f32).sqrt();
+        let prof = std::env::var_os("TLLM_PROFILE").is_some();
+        let t0 = std::time::Instant::now();
 
         // Host-side embedding gather (table stays mmap'd on the host), convert to f32.
         let table = self.st.tensor("text_model.embed_tokens.weight")?;
@@ -186,6 +188,12 @@ impl EmbedBackend {
         let mut act = s.alloc_zeros::<f32>(seq * cfg.intermediate)?;
         let mut down = s.alloc_zeros::<f32>(seq * h)?;
 
+        if prof {
+            s.synchronize()?;
+            eprintln!("[prof] host prep + uploads + allocs: {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
+        }
+        let t_k = std::time::Instant::now();
+
         let (m, hu, iu) = (seq as u32, h as u32, cfg.intermediate as u32);
         for layer in &self.layers {
             // --- attention block ---
@@ -209,6 +217,12 @@ impl EmbedBackend {
             k.add_assign(&mut x, &down, (seq * h) as u32)?; // residual
         }
 
+        if prof {
+            s.synchronize()?;
+            eprintln!("[prof] layer kernels (x{}): {:.2} ms", self.layers.len(), t_k.elapsed().as_secs_f64() * 1e3);
+        }
+        let t_tail = std::time::Instant::now();
+
         k.rms_norm(&mut normed, &x, &self.final_norm, cfg.eps, m, hu)?;
 
         // EOS pooling: hidden state at the first eos token (fall back to the last token).
@@ -221,6 +235,9 @@ impl EmbedBackend {
         k.gemm_bf16(&mut emb, &self.projection, &pooled, 1, hu, cfg.proj_dim as u32)?;
         k.l2norm_rows(&mut emb, 1, cfg.proj_dim as u32)?;
         s.synchronize()?;
+        if prof {
+            eprintln!("[prof] tail (final norm + pool dtoh/htod + proj): {:.2} ms", t_tail.elapsed().as_secs_f64() * 1e3);
+        }
         Ok(s.clone_dtoh(&emb)?)
     }
 }
