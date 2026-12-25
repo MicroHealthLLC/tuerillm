@@ -383,7 +383,9 @@ impl Kernels {
         let xr: &CudaSlice<f32> = x; // one reborrow to a shared (Copy) ref, used as both out and in
         let mut lb = self.stream.launch_builder(&self.rms_norm);
         lb.arg(xr).arg(xr).arg(w).arg(&eps).arg(&n_rows).arg(&dim);
-        unsafe { lb.launch(grid(n_rows)) }?;
+        // Block-per-row (same as rms_norm); in-place is safe — each thread reads then writes
+        // its own strided elements after the shared-memory reduction has consumed all of x.
+        unsafe { lb.launch(grid_rows(n_rows)) }?;
         Ok(())
     }
 
