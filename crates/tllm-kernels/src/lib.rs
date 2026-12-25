@@ -274,6 +274,117 @@ mod kernels {
         })
     }
 
+    // --- Tensor-core GEMM (mma.sync, sm_80+) ------------------------------------------
+    //
+    // `y[m,n_out] = x[m,n_in] · Wᵀ` on the bf16 tensor cores. One warp owns one 16×8
+    // output tile and walks K in steps of 16, issuing `mma.sync.m16n8k16.f32.bf16.bf16`
+    // per step with the 16×8 f32 accumulator live in registers. Activations `x` arrive
+    // f32 and are rounded to bf16 (RNE) per element; `W` is already bf16 and stored
+    // `[n_out,n_in]` row-major — which *is* the column-major B operand mma wants, so no
+    // transpose. Turing (sm_75) has no bf16 tensor core, so this ships only in the sm_80
+    // PTX; the host loads that artifact on Ampere+ (see `tllm-cuda::ptx`).
+
+    /// One `m16n8k16` bf16 tensor-core multiply-accumulate. `a` packs 8 bf16 (2 per u32),
+    /// `b` packs 4 bf16; `c` is the per-lane 16×8 f32 accumulator as raw bits (4 lanes'
+    /// worth). nvptx inline asm has no f32 register class, so the `.f32` mma operands live
+    /// in a `{ }`-scoped block (scoping lets loop-unrolled copies coexist without
+    /// redeclaring the temporaries) bridged to the `reg32` carriers by `mov.b32`.
+    #[cfg(feature = "mma")]
+    #[inline(always)]
+    unsafe fn mma_m16n8k16_bf16(c: &mut [u32; 4], a: [u32; 4], b: [u32; 2]) {
+        core::arch::asm!(
+            "{{",
+            ".reg .f32 cf0,cf1,cf2,cf3;",
+            "mov.b32 cf0, {c0};",
+            "mov.b32 cf1, {c1};",
+            "mov.b32 cf2, {c2};",
+            "mov.b32 cf3, {c3};",
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {{cf0,cf1,cf2,cf3}}, {{{a0},{a1},{a2},{a3}}}, {{{b0},{b1}}}, {{cf0,cf1,cf2,cf3}};",
+            "mov.b32 {c0}, cf0;",
+            "mov.b32 {c1}, cf1;",
+            "mov.b32 {c2}, cf2;",
+            "mov.b32 {c3}, cf3;",
+            "}}",
+            c0 = inout(reg32) c[0], c1 = inout(reg32) c[1],
+            c2 = inout(reg32) c[2], c3 = inout(reg32) c[3],
+            a0 = in(reg32) a[0], a1 = in(reg32) a[1], a2 = in(reg32) a[2], a3 = in(reg32) a[3],
+            b0 = in(reg32) b[0], b1 = in(reg32) b[1],
+        );
+    }
+
+    /// Register-blocked tensor-core BF16 GEMM. Launch: block = (32,1,1) (one warp),
+    /// grid = (ceil(n_out/8), ceil(m/16), 1). sm_80+ only.
+    #[cfg(feature = "mma")]
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemm_bf16_f32_mma(
+        y: *mut f32,
+        w: *const u8,
+        x: *const f32,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        let lane = _thread_idx_x() as u32 & 31;
+        let group = lane >> 2; // 0..7
+        let tig = lane & 3; // 0..3
+        let block_row = _block_idx_y() as u32 * 16;
+        let block_col = _block_idx_x() as u32 * 8;
+
+        // Fetch one A activation as bf16 bits (row within the 16-row tile, absolute k),
+        // zero-padded past the matrix edge so partial tiles sum correctly.
+        let a_bits = |r: u32, k: u32| -> u16 {
+            let gr = block_row + r;
+            if gr < m && k < n_in {
+                math::f32_to_bf16_bits(*x.add((gr * n_in + k) as usize))
+            } else {
+                0
+            }
+        };
+        // Fetch one W weight (bf16 bits) for output col `c` within the 8-col tile, abs k.
+        let b_bits = |c: u32, k: u32| -> u16 {
+            let gc = block_col + c;
+            if gc < n_out && k < n_in {
+                let off = ((gc * n_in + k) as usize) * 2;
+                (*w.add(off) as u16) | ((*w.add(off + 1) as u16) << 8)
+            } else {
+                0
+            }
+        };
+        let pack = |lo: u16, hi: u16| -> u32 { (lo as u32) | ((hi as u32) << 16) };
+
+        let mut c = [0u32; 4];
+        let kbase = tig * 2;
+        let n_tiles = (n_in + 15) / 16;
+        let mut kt = 0u32;
+        while kt < n_tiles {
+            let k0 = kt * 16;
+            let a = [
+                pack(a_bits(group, k0 + kbase), a_bits(group, k0 + kbase + 1)),
+                pack(a_bits(group + 8, k0 + kbase), a_bits(group + 8, k0 + kbase + 1)),
+                pack(a_bits(group, k0 + kbase + 8), a_bits(group, k0 + kbase + 9)),
+                pack(a_bits(group + 8, k0 + kbase + 8), a_bits(group + 8, k0 + kbase + 9)),
+            ];
+            let b = [
+                pack(b_bits(group, k0 + kbase), b_bits(group, k0 + kbase + 1)),
+                pack(b_bits(group, k0 + kbase + 8), b_bits(group, k0 + kbase + 9)),
+            ];
+            mma_m16n8k16_bf16(&mut c, a, b);
+            kt += 1;
+        }
+
+        let store = |ci: u32, r: u32, cc: u32| {
+            let gr = block_row + r;
+            let gc = block_col + cc;
+            if gr < m && gc < n_out {
+                *y.add((gr * n_out + gc) as usize) = f32::from_bits(ci);
+            }
+        };
+        store(c[0], group, kbase);
+        store(c[1], group, kbase + 1);
+        store(c[2], group + 8, kbase);
+        store(c[3], group + 8, kbase + 1);
+    }
+
     /// `out[i] = a[i] + b[i]`
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn add_f32(out: *mut f32, a: *const f32, b: *const f32, n: u32) {

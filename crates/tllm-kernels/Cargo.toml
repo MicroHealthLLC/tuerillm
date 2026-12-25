@@ -10,6 +10,13 @@ repository.workspace = true
 # cdylib is what the nvptx64 build turns into PTX; rlib lets the host golden tests link.
 crate-type = ["rlib", "cdylib"]
 
+[features]
+# The bf16 tensor-core GEMM uses `mma.sync`, which is illegal under `.target sm_75`
+# (Turing has no bf16 tensor core). Gate it behind this feature so only the sm_80 PTX
+# build (`--features mma`) carries it; the universal sm_75 artifact stays JIT-loadable
+# on every GPU. build-ptx.sh enables it automatically for the sm_80 target.
+mma = []
+
 [dependencies]
 # default-features = false keeps f16 conversion available under no_std on nvptx64.
 half = { version = "2", default-features = false }
