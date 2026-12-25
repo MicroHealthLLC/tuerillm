@@ -825,6 +825,80 @@ mod kernels {
         }
     }
 
+    /// Cached-KV causal GQA attention, for incremental decode/prefill against a persistent
+    /// KV cache. `q` is `[n_q_tokens, n_q_heads, head_dim]` for the NEW tokens, whose
+    /// absolute positions are `q_pos0 + i`; `k`/`v` are the full cache
+    /// `[n_kv_tokens, n_kv_heads, head_dim]` (positions `0..n_kv_tokens`, with
+    /// `n_kv_tokens == q_pos0 + n_q_tokens`). Query `i` (absolute `p = q_pos0 + i`) attends
+    /// keys `j` in `[max(0, p+1-window), p]` (`window = 0` = full causal). Generalizes
+    /// [`attn_gqa_window_f32`] (the `q_pos0 = 0`, `n_q_tokens == n_kv_tokens` case). One
+    /// thread per (new query token, query head); online (stable) softmax; `head_dim <= 512`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn attn_gqa_window_kv_f32(
+        out: *mut f32,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        n_q_tokens: u32,
+        n_kv_tokens: u32,
+        q_pos0: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        window: u32,
+    ) {
+        let i = gid();
+        if i >= n_q_tokens * n_q_heads {
+            return;
+        }
+        let ti = i / n_q_heads;
+        let h = i % n_q_heads;
+        let p = q_pos0 + ti; // absolute position of this query
+        if p >= n_kv_tokens {
+            return;
+        }
+        let hd = head_dim as usize;
+        let q_stride = (n_q_heads * head_dim) as usize;
+        let kv_stride = (n_kv_heads * head_dim) as usize;
+        let kv_h = h * n_kv_heads / n_q_heads; // GQA group → kv head
+        let q_off = ti as usize * q_stride + h as usize * hd;
+        let kv_base = kv_h as usize * hd;
+
+        let mut acc = [0.0f32; 512];
+        let mut m = f32::NEG_INFINITY;
+        let mut l = 0.0f32;
+        let start = if window > 0 && p + 1 > window { p + 1 - window } else { 0 };
+        let mut j = start;
+        while j <= p {
+            let kv_off = j as usize * kv_stride + kv_base;
+            let mut dot = 0.0f32;
+            let mut d = 0usize;
+            while d < hd {
+                dot += *q.add(q_off + d) * *k.add(kv_off + d);
+                d += 1;
+            }
+            let s = dot * scale;
+            let m_new = if s > m { s } else { m };
+            let corr = math::expf(m - m_new);
+            let pe = math::expf(s - m_new);
+            l = l * corr + pe;
+            let mut d = 0usize;
+            while d < hd {
+                acc[d] = acc[d] * corr + pe * *v.add(kv_off + d);
+                d += 1;
+            }
+            m = m_new;
+            j += 1;
+        }
+        let inv = 1.0 / l;
+        let mut d = 0usize;
+        while d < hd {
+            *out.add(q_off + d) = acc[d] * inv;
+            d += 1;
+        }
+    }
+
     /// L2-normalize each row of `x` (`n_rows × dim`) in place, one thread per row.
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn l2norm_rows_f32(x: *mut f32, n_rows: u32, dim: u32) {

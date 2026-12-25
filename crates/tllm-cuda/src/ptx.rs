@@ -73,6 +73,7 @@ pub struct Kernels {
     attn_causal: CudaFunction,
     attn_online: CudaFunction,
     attn_gqa_window: CudaFunction,
+    attn_gqa_window_kv: CudaFunction,
     l2norm_rows: CudaFunction,
 }
 
@@ -110,6 +111,7 @@ impl Kernels {
             attn_causal: f("attn_causal_f32")?,
             attn_online: f("attn_online_f32")?,
             attn_gqa_window: f("attn_gqa_window_f32")?,
+            attn_gqa_window_kv: f("attn_gqa_window_kv_f32")?,
             l2norm_rows: f("l2norm_rows_f32")?,
         })
     }
@@ -439,6 +441,42 @@ impl Kernels {
         Ok(())
     }
 
+    /// Cached-KV causal GQA attention (incremental decode/prefill). `q`/`out` are the NEW
+    /// tokens `[n_q_tokens, n_q_heads, head_dim]` at absolute positions `q_pos0 + i`;
+    /// `k`/`v` are the full cache `[n_kv_tokens, n_kv_heads, head_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_gqa_window_kv(
+        &self,
+        out: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        k: &CudaSlice<f32>,
+        v: &CudaSlice<f32>,
+        n_q_tokens: u32,
+        n_kv_tokens: u32,
+        q_pos0: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        window: u32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.attn_gqa_window_kv);
+        lb.arg(out)
+            .arg(q)
+            .arg(k)
+            .arg(v)
+            .arg(&n_q_tokens)
+            .arg(&n_kv_tokens)
+            .arg(&q_pos0)
+            .arg(&n_q_heads)
+            .arg(&n_kv_heads)
+            .arg(&head_dim)
+            .arg(&scale)
+            .arg(&window);
+        unsafe { lb.launch(grid(n_q_tokens * n_q_heads)) }?;
+        Ok(())
+    }
+
     /// Causal MHA for one sequence. `q`/`k`/`v`/`out` are `[n_tokens, n_heads, head_dim]`,
     /// `head_dim <= 128`.
     pub fn attn_causal(
@@ -486,18 +524,32 @@ pub fn rope_neox_tables(
     base: f64,
     freq_factors: Option<&[f32]>,
 ) -> (Vec<f32>, Vec<f32>) {
+    rope_neox_tables_range(0, n_tokens, head_dim, base, freq_factors)
+}
+
+/// NEOX RoPE cos/sin for absolute positions `pos0 .. pos0 + n_tokens` (row `i` is for
+/// position `pos0 + i`). Used by the KV-cache decode path, where the new tokens sit at an
+/// offset in the sequence. `pos0 = 0` reproduces [`rope_neox_tables`].
+pub fn rope_neox_tables_range(
+    pos0: usize,
+    n_tokens: usize,
+    head_dim: usize,
+    base: f64,
+    freq_factors: Option<&[f32]>,
+) -> (Vec<f32>, Vec<f32>) {
     let half = head_dim / 2;
     let mut cos = vec![0f32; n_tokens * half];
     let mut sin = vec![0f32; n_tokens * half];
-    for t in 0..n_tokens {
+    for i in 0..n_tokens {
+        let t = pos0 + i;
         for k in 0..half {
             let mut inv = 1.0 / base.powf((2 * k) as f64 / head_dim as f64);
             if let Some(ff) = freq_factors {
                 inv /= ff[k] as f64;
             }
             let ang = t as f64 * inv;
-            cos[t * half + k] = ang.cos() as f32;
-            sin[t * half + k] = ang.sin() as f32;
+            cos[i * half + k] = ang.cos() as f32;
+            sin[i * half + k] = ang.sin() as f32;
         }
     }
     (cos, sin)
