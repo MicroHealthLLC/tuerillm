@@ -1,0 +1,11 @@
+[package]
+name = "tllm-gguf"
+description = "Zero-copy, memory-mapped GGUF reader for TueriLLM (multi-shard aware)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+memmap2.workspace = true
+thiserror.workspace = true

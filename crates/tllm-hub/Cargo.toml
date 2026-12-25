@@ -1,0 +1,21 @@
+[package]
+name = "tllm-hub"
+description = "Hugging Face GGUF model puller for TueriLLM (resumable, verified, concurrent)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+reqwest.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

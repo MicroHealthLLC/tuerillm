@@ -1,0 +1,33 @@
+# VM / bare-metal install:
+#   sudo install -m 0755 tuerillm /usr/local/bin/
+#   sudo useradd --system --home /var/lib/tuerillm --create-home tuerillm
+#   sudo tuerillm -c /etc/tuerillm/config.toml setup      # or: config init
+#   sudo cp tuerillm.service /etc/systemd/system/ && sudo systemctl enable --now tuerillm
+# Rotate API keys in server.api_keys_file, then: sudo systemctl reload tuerillm
+[Unit]
+Description=TueriLLM inference server
+After=network-online.target nvidia-persistenced.service
+Wants=network-online.target
+
+[Service]
+User=tuerillm
+Group=tuerillm
+Environment=TLLM_CONFIG=/etc/tuerillm/config.toml
+Environment=TLLM_MODELS=/var/lib/tuerillm/models
+EnvironmentFile=-/etc/tuerillm/env
+ExecStart=/usr/local/bin/tuerillm serve
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGTERM
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=5
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/tuerillm
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

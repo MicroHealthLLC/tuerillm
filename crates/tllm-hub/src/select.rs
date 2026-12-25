@@ -1,0 +1,447 @@
+//! Pure (network-free) logic: quant-tag extraction, file classification, variant grouping and
+//! default / draft / mmproj selection.
+
+use crate::{HubError, ModelRef, RemoteFile, Resolved, Result};
+
+/// Default quant preference when the user did not ask for one.
+pub const DEFAULT_PREFERENCE: &[&str] =
+    &["Q8_0", "UD-Q8_K_XL", "Q8_K_XL", "UD-Q6_K_XL", "Q6_K", "UD-Q5_K_XL", "Q5_K_M", "BF16", "F16"];
+
+const LOW_BIT_MARKERS: &[&str] = &["IQ1", "IQ2", "IQ3", "Q2_K", "Q3_K", "TQ1", "TQ2"];
+
+pub(crate) fn basename(p: &str) -> &str {
+    p.rsplit('/').next().unwrap_or(p)
+}
+
+pub(crate) fn parent(p: &str) -> &str {
+    p.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
+}
+
+fn strip_gguf(name: &str) -> &str {
+    let n = name.len();
+    match name.get(n.saturating_sub(5)..) {
+        Some(ext) if n >= 5 && ext.eq_ignore_ascii_case(".gguf") => &name[..n - 5],
+        _ => name,
+    }
+}
+
+/// Split a `-00001-of-00002` shard suffix off a file stem.
+pub(crate) fn split_shard(stem: &str) -> (&str, Option<(u32, u32)>) {
+    let n = stem.len();
+    if n < 15 {
+        return (stem, None);
+    }
+    let Some(tail) = stem.get(n - 15..) else {
+        return (stem, None);
+    };
+    let b = tail.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+    if b[0] == b'-' && digits(1..6) && &tail[6..10] == "-of-" && digits(10..15) {
+        let idx = tail[1..6].parse().unwrap_or(0);
+        let total = tail[10..15].parse().unwrap_or(0);
+        (&stem[..n - 15], Some((idx, total)))
+    } else {
+        (stem, None)
+    }
+}
+
+fn is_quant_token(t: &str) -> bool {
+    let u = t.to_ascii_uppercase();
+    const EXACT: &[&str] = &["BF16", "F16", "F32", "FP16", "FP32", "F64", "FP8", "F8", "NVFP4", "MXFP4", "FP4"];
+    if EXACT.contains(&u.as_str()) {
+        return true;
+    }
+    let b = u.as_bytes();
+    let digit_at = |i: usize| b.len() > i && b[i].is_ascii_digit();
+    (u.starts_with('Q') && digit_at(1)) || ((u.starts_with("IQ") || u.starts_with("TQ")) && digit_at(2))
+}
+
+/// Extract the quant tag (e.g. `UD-Q4_K_XL`, `Q8_0`, `BF16`) from a repo path, if any.
+pub fn quant_tag(path: &str) -> Option<String> {
+    let (stem, _) = split_shard(strip_gguf(basename(path)));
+    let toks: Vec<&str> = stem.split(['-', '.']).collect();
+    for i in (0..toks.len()).rev() {
+        if is_quant_token(toks[i]) {
+            if i > 0 && toks[i - 1].eq_ignore_ascii_case("UD") {
+                return Some(format!("UD-{}", toks[i]));
+            }
+            return Some(toks[i].to_string());
+        }
+    }
+    None
+}
+
+fn strip_ud(tag: &str) -> String {
+    let u = tag.to_ascii_uppercase();
+    u.strip_prefix("UD-").map(str::to_string).unwrap_or(u)
+}
+
+/// Case-insensitive quant equality; `Q8_K_XL` also matches `UD-Q8_K_XL`.
+pub(crate) fn quant_eq(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || strip_ud(a) == strip_ud(b)
+}
+
+/// Approximate bits per weight of a quant tag (0 if unknown).
+pub fn quant_bits(tag: &str) -> u32 {
+    let u = strip_ud(tag);
+    match u.as_str() {
+        "F32" | "FP32" => 32,
+        "BF16" | "F16" | "FP16" => 16,
+        "FP8" | "F8" => 8,
+        "NVFP4" | "MXFP4" | "FP4" => 4,
+        _ => u
+            .strip_prefix("IQ")
+            .or_else(|| u.strip_prefix("TQ"))
+            .or_else(|| u.strip_prefix('Q'))
+            .and_then(|r| r.chars().next())
+            .and_then(|c| c.to_digit(10))
+            .unwrap_or(0),
+    }
+}
+
+/// True for 1–3-bit quants that are refused unless `allow_low_bit` is set.
+pub fn is_low_bit(tag: &str) -> bool {
+    let u = tag.to_ascii_uppercase();
+    LOW_BIT_MARKERS.iter().any(|m| u.contains(m)) || (1..=3).contains(&quant_bits(tag))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Main,
+    Mmproj,
+    Mtp,
+    Dflash,
+    Ignore,
+}
+
+fn classify(path: &str) -> Kind {
+    let lower = path.to_ascii_lowercase();
+    let base = basename(&lower);
+    if !base.ends_with(".gguf") || base.starts_with("imatrix") {
+        return Kind::Ignore;
+    }
+    let dirs: Vec<&str> = parent(&lower).split('/').collect();
+    let has = |prefix: &str| {
+        base.starts_with(&format!("{prefix}-")) || base.starts_with(&format!("{prefix}_")) || dirs.contains(&prefix)
+    };
+    if base.starts_with("mmproj") || dirs.contains(&"mmproj") {
+        Kind::Mmproj
+    } else if has("mtp") {
+        Kind::Mtp
+    } else if has("dflash") {
+        Kind::Dflash
+    } else {
+        Kind::Main
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Layout {
+    /// (quant tag, ordered shards), sorted best-first.
+    pub variants: Vec<(String, Vec<RemoteFile>)>,
+    pub mmproj: Vec<RemoteFile>,
+    /// (0 = mtp, 1 = dflash, file)
+    pub drafts: Vec<(u8, RemoteFile)>,
+}
+
+pub(crate) fn analyze(files: &[RemoteFile]) -> Layout {
+    let mut layout = Layout::default();
+    for f in files {
+        match classify(&f.path) {
+            Kind::Ignore => {}
+            Kind::Mmproj => layout.mmproj.push(f.clone()),
+            Kind::Mtp => layout.drafts.push((0, f.clone())),
+            Kind::Dflash => layout.drafts.push((1, f.clone())),
+            Kind::Main => {
+                let tag =
+                    quant_tag(&f.path).unwrap_or_else(|| split_shard(strip_gguf(basename(&f.path))).0.to_string());
+                match layout.variants.iter_mut().find(|(t, _)| t.eq_ignore_ascii_case(&tag)) {
+                    Some((_, v)) => v.push(f.clone()),
+                    None => layout.variants.push((tag, vec![f.clone()])),
+                }
+            }
+        }
+    }
+    for (tag, v) in &mut layout.variants {
+        v.sort_by(|a, b| a.path.cmp(&b.path));
+        if let Some((_, total)) = split_shard(strip_gguf(basename(&v[0].path))).1 {
+            if v.len() != total as usize {
+                tracing::warn!(quant = %tag, have = v.len(), total, "incomplete split GGUF in repo listing");
+            }
+        }
+    }
+    layout.variants.sort_by(|(a, _), (b, _)| {
+        quant_bits(b).cmp(&quant_bits(a)).then_with(|| a.to_ascii_uppercase().cmp(&b.to_ascii_uppercase()))
+    });
+    layout
+}
+
+fn allowed_variants(layout: &Layout) -> Vec<String> {
+    layout.variants.iter().filter(|(t, _)| !is_low_bit(t)).map(|(t, _)| t.clone()).collect()
+}
+
+pub(crate) fn select_variant(layout: &Layout, requested: Option<&str>, allow_low_bit: bool) -> Result<usize> {
+    let all: Vec<String> = layout.variants.iter().map(|(t, _)| t.clone()).collect();
+    if let Some(req) = requested {
+        let idx = layout
+            .variants
+            .iter()
+            .position(|(t, _)| t.eq_ignore_ascii_case(req))
+            .or_else(|| {
+                let m: Vec<usize> = (0..all.len()).filter(|&i| quant_eq(&all[i], req)).collect();
+                (m.len() == 1).then(|| m[0])
+            })
+            .ok_or_else(|| HubError::NoVariant { requested: req.to_string(), available: all.clone() })?;
+        if !allow_low_bit && is_low_bit(&all[idx]) {
+            return Err(HubError::LowBit { quant: all[idx].clone(), allowed: allowed_variants(layout) });
+        }
+        return Ok(idx);
+    }
+    for pref in DEFAULT_PREFERENCE {
+        if let Some(i) = all.iter().position(|t| t.eq_ignore_ascii_case(pref)) {
+            return Ok(i);
+        }
+    }
+    // Anything meeting the quality floor (variants are sorted best-first).
+    if let Some(i) = all.iter().position(|t| !is_low_bit(t)) {
+        return Ok(i);
+    }
+    if allow_low_bit && !all.is_empty() {
+        return Ok(0);
+    }
+    Err(HubError::LowBit { quant: all.join(", "), allowed: Vec::new() })
+}
+
+fn quality_rank(tag: Option<&str>, order: &[&str]) -> u32 {
+    let Some(tag) = tag else { return 500 };
+    if let Some(i) = order.iter().position(|o| quant_eq(o, tag)) {
+        return i as u32;
+    }
+    if is_low_bit(tag) {
+        1000
+    } else {
+        100 - quant_bits(tag).min(99)
+    }
+}
+
+pub(crate) fn choose_mmproj(layout: &Layout) -> Option<RemoteFile> {
+    layout
+        .mmproj
+        .iter()
+        .min_by_key(|f| {
+            let t = quant_tag(&f.path);
+            (quality_rank(t.as_deref(), &["BF16", "F16", "F32", "Q8_0"]), f.path.clone())
+        })
+        .cloned()
+}
+
+pub(crate) fn choose_draft(layout: &Layout) -> Option<RemoteFile> {
+    layout
+        .drafts
+        .iter()
+        .min_by_key(|(kind, f)| {
+            let t = quant_tag(&f.path);
+            let rank = quality_rank(t.as_deref(), &["Q8_0", "BF16", "F16", "F32"]);
+            // High quality (Q8_0/BF16/F16/F32) first; within that prefer mtp over dflash.
+            (rank >= 10, *kind, rank, f.path.clone())
+        })
+        .map(|(_, f)| f.clone())
+}
+
+/// Resolve a reference against a repo listing (no network).
+pub(crate) fn resolve_listing(r: &ModelRef, files: &[RemoteFile], allow_low_bit: bool) -> Result<Resolved> {
+    let layout = analyze(files);
+    let variants: Vec<String> = layout.variants.iter().map(|(t, _)| t.clone()).collect();
+
+    let (quant, main_files) = if let Some(want) = &r.file {
+        let f = files
+            .iter()
+            .find(|f| f.path == *want)
+            .or_else(|| files.iter().find(|f| f.path.eq_ignore_ascii_case(want)))
+            .ok_or_else(|| HubError::NotFound(format!("file `{want}` not found in {}", r.repo)))?;
+        let (base, shard) = split_shard(strip_gguf(basename(&f.path)));
+        let dir = parent(&f.path);
+        let mut group: Vec<RemoteFile> = match shard {
+            Some((_, total)) => files
+                .iter()
+                .filter(|g| {
+                    let (b, s) = split_shard(strip_gguf(basename(&g.path)));
+                    parent(&g.path) == dir && b == base && s.map(|x| x.1) == Some(total)
+                })
+                .cloned()
+                .collect(),
+            None => vec![f.clone()],
+        };
+        group.sort_by(|a, b| a.path.cmp(&b.path));
+        let quant = quant_tag(&f.path).unwrap_or_else(|| base.to_string());
+        if !allow_low_bit && is_low_bit(&quant) {
+            return Err(HubError::LowBit { quant, allowed: allowed_variants(&layout) });
+        }
+        (quant, group)
+    } else {
+        if layout.variants.is_empty() {
+            return Err(HubError::NotFound(format!("no GGUF model files found in {}@{}", r.repo, r.revision)));
+        }
+        let idx = select_variant(&layout, r.quant.as_deref(), allow_low_bit)?;
+        layout.variants[idx].clone()
+    };
+
+    Ok(Resolved {
+        model_ref: r.clone(),
+        quant,
+        files: main_files,
+        mmproj: choose_mmproj(&layout),
+        draft: choose_draft(&layout),
+        variants,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listing(paths: &[&str]) -> Vec<RemoteFile> {
+        paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| RemoteFile { path: p.to_string(), size: 1000 + i as u64, sha256: Some(format!("{i:064x}")) })
+            .collect()
+    }
+
+    const N: &str = "NemoChonk-Nano-95B-A7B-Preview";
+    fn nano() -> Vec<RemoteFile> {
+        let p = [
+            format!("{N}-UD-IQ2_XXS.gguf"),
+            format!("{N}-UD-IQ3_XXS.gguf"),
+            format!("{N}-UD-Q2_K_XL.gguf"),
+            format!("{N}-UD-Q3_K_XL.gguf"),
+            format!("UD-Q4_K_XL/{N}-UD-Q4_K_XL-00001-of-00002.gguf"),
+            format!("UD-Q4_K_XL/{N}-UD-Q4_K_XL-00002-of-00002.gguf"),
+            format!("UD-Q8_K_XL/{N}-UD-Q8_K_XL-00002-of-00002.gguf"),
+            format!("UD-Q8_K_XL/{N}-UD-Q8_K_XL-00001-of-00002.gguf"),
+            "imatrix_unsloth.gguf_file".to_string(),
+            "mmproj-BF16.gguf".to_string(),
+            "mmproj-F16.gguf".to_string(),
+            format!("mtp-{N}-Q8_0.gguf"),
+            format!("mtp/mtp-{N}-BF16.gguf"),
+            "README.md".to_string(),
+            ".gitattributes".to_string(),
+        ];
+        listing(&p.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    const G: &str = "Muse-Glimmer-1.5-30B";
+    fn glimmer() -> Vec<RemoteFile> {
+        let p = [
+            format!("{G}-BF16.gguf"),
+            format!("{G}-NVFP4.gguf"),
+            format!("{G}-Q8_0.gguf"),
+            format!("{G}-UD-IQ2_M.gguf"),
+            format!("{G}-UD-Q4_K_XL.gguf"),
+            format!("{G}-UD-Q5_K_XL.gguf"),
+            format!("{G}-UD-Q6_K_XL.gguf"),
+            format!("dflash-{G}-Q4_K_M.gguf"),
+            format!("dflash/dflash-{G}-BF16.gguf"),
+            format!("dflash/dflash-{G}-Q8_0.gguf"),
+            format!("mmproj-{G}-BF16.gguf"),
+            format!("mmproj-{G}-Q8_0.gguf"),
+        ];
+        listing(&p.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn quant_tags() {
+        assert_eq!(quant_tag(&format!("{N}-UD-Q8_K_XL.gguf")).unwrap(), "UD-Q8_K_XL");
+        assert_eq!(quant_tag(&format!("UD-Q4_K_XL/{N}-UD-Q4_K_XL-00001-of-00002.gguf")).unwrap(), "UD-Q4_K_XL");
+        assert_eq!(quant_tag(&format!("{N}-Q8_0.gguf")).unwrap(), "Q8_0");
+        assert_eq!(quant_tag(&format!("{G}-BF16.gguf")).unwrap(), "BF16");
+        assert_eq!(quant_tag("llama-2-7b.Q4_K_M.gguf").unwrap(), "Q4_K_M");
+        assert_eq!(quant_tag("mmproj-F16.gguf").unwrap(), "F16");
+        assert_eq!(quant_tag("model.gguf"), None);
+        assert!(is_low_bit("UD-IQ2_XXS"));
+        assert!(is_low_bit("ud-q3_k_xl"));
+        assert!(is_low_bit("TQ1_0"));
+        assert!(!is_low_bit("UD-Q4_K_XL"));
+        assert!(!is_low_bit("NVFP4"));
+        assert!(!is_low_bit("BF16"));
+    }
+
+    #[test]
+    fn nano_default() {
+        let r = ModelRef::parse("unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF").unwrap();
+        let res = resolve_listing(&r, &nano(), false).unwrap();
+        assert_eq!(res.quant, "UD-Q8_K_XL");
+        assert_eq!(res.files.len(), 2);
+        assert!(res.files[0].path.ends_with("-00001-of-00002.gguf"));
+        assert!(res.files[1].path.ends_with("-00002-of-00002.gguf"));
+        assert!(res.files.iter().all(|f| f.path.starts_with("UD-Q8_K_XL/")));
+        assert_eq!(res.draft.unwrap().path, format!("mtp-{N}-Q8_0.gguf"));
+        assert_eq!(res.mmproj.unwrap().path, "mmproj-BF16.gguf");
+        for v in ["UD-IQ2_XXS", "UD-IQ3_XXS", "UD-Q2_K_XL", "UD-Q3_K_XL", "UD-Q4_K_XL", "UD-Q8_K_XL"] {
+            assert!(res.variants.iter().any(|x| x == v), "missing {v}: {:?}", res.variants);
+        }
+        assert_eq!(res.variants.len(), 6, "{:?}", res.variants);
+        assert_eq!(res.variants[0], "UD-Q8_K_XL");
+    }
+
+    #[test]
+    fn nano_explicit_and_low_bit() {
+        let r = ModelRef::parse("unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:ud-q4_k_xl").unwrap();
+        let res = resolve_listing(&r, &nano(), false).unwrap();
+        assert_eq!(res.quant, "UD-Q4_K_XL");
+        assert_eq!(res.files.len(), 2);
+
+        // Without the UD- prefix.
+        let r = ModelRef::parse("unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:Q8_K_XL").unwrap();
+        assert_eq!(resolve_listing(&r, &nano(), false).unwrap().quant, "UD-Q8_K_XL");
+
+        let r = ModelRef::parse("unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS").unwrap();
+        let err = resolve_listing(&r, &nano(), false).unwrap_err();
+        match &err {
+            HubError::LowBit { quant, allowed } => {
+                assert_eq!(quant, "UD-IQ2_XXS");
+                assert_eq!(allowed, &vec!["UD-Q8_K_XL".to_string(), "UD-Q4_K_XL".to_string()]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(err.to_string().contains("UD-Q4_K_XL"));
+        let res = resolve_listing(&r, &nano(), true).unwrap();
+        assert_eq!(res.quant, "UD-IQ2_XXS");
+
+        let r = ModelRef::parse("unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:Q5_K_M").unwrap();
+        assert!(matches!(resolve_listing(&r, &nano(), false), Err(HubError::NoVariant { .. })));
+    }
+
+    #[test]
+    fn glimmer_default() {
+        let r = ModelRef::parse("unsloth/Muse-Glimmer-1.5-30B-GGUF").unwrap();
+        let res = resolve_listing(&r, &glimmer(), false).unwrap();
+        assert_eq!(res.quant, "Q8_0");
+        assert_eq!(res.files.len(), 1);
+        assert_eq!(res.files[0].path, format!("{G}-Q8_0.gguf"));
+        assert_eq!(res.draft.unwrap().path, format!("dflash/dflash-{G}-Q8_0.gguf"));
+        assert_eq!(res.mmproj.unwrap().path, format!("mmproj-{G}-BF16.gguf"));
+        assert_eq!(res.variants.len(), 7, "{:?}", res.variants);
+        assert_eq!(res.variants[0], "BF16");
+    }
+
+    #[test]
+    fn explicit_file_shards() {
+        let r = ModelRef::parse(&format!("unsloth/x/UD-Q4_K_XL/{N}-UD-Q4_K_XL-00002-of-00002.gguf")).unwrap();
+        let res = resolve_listing(&r, &nano(), false).unwrap();
+        assert_eq!(res.quant, "UD-Q4_K_XL");
+        assert_eq!(res.files.len(), 2);
+        assert!(res.files[0].path.ends_with("00001-of-00002.gguf"));
+    }
+
+    #[test]
+    fn default_falls_back_to_best_allowed() {
+        let files = listing(&["M-UD-IQ2_M.gguf", "M-Q4_K_M.gguf", "M-NVFP4.gguf", "M-Q3_K_M.gguf"]);
+        let r = ModelRef::new("a/b");
+        let res = resolve_listing(&r, &files, false).unwrap();
+        assert!(res.quant == "Q4_K_M" || res.quant == "NVFP4", "{}", res.quant);
+        let only_low = listing(&["M-UD-IQ2_M.gguf"]);
+        assert!(matches!(resolve_listing(&r, &only_low, false), Err(HubError::LowBit { .. })));
+        assert_eq!(resolve_listing(&r, &only_low, true).unwrap().quant, "UD-IQ2_M");
+    }
+}

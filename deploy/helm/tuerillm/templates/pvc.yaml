@@ -1,0 +1,15 @@
+{{- if and .Values.models.persistence.enabled (not .Values.models.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "tuerillm.pvc" . }}
+  labels: {{- include "tuerillm.labels" . | nindent 4 }}
+spec:
+  accessModes: [{{ .Values.models.persistence.accessMode }}]
+  {{- with .Values.models.persistence.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.models.persistence.size }}
+{{- end }}

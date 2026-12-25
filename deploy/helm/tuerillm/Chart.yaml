@@ -1,0 +1,6 @@
+apiVersion: v2
+name: tuerillm
+description: TueriLLM — fast, multi-user, OpenAI-compatible LLM inference on NVIDIA GPUs
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

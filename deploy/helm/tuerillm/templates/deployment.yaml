@@ -1,0 +1,109 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "tuerillm.fullname" . }}
+  labels: {{- include "tuerillm.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: {{ if eq .Values.models.persistence.accessMode "ReadWriteOnce" }}Recreate{{ else }}RollingUpdate{{ end }}
+  selector:
+    matchLabels: {{- include "tuerillm.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "tuerillm.selector" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ .Values.config | sha256sum }}
+    spec:
+      {{- with .Values.runtimeClassName }}
+      runtimeClassName: {{ . }}
+      {{- end }}
+      securityContext: {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- if .Values.models.pullOnStart }}
+      initContainers:
+        - name: pull-models
+          image: "{{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve", "--pull-only"]
+          env:
+            - name: TLLM_CONFIG
+              value: /etc/tuerillm/config.toml
+            {{- if .Values.hfTokenSecret }}
+            - name: HF_TOKEN
+              valueFrom: { secretKeyRef: { name: {{ .Values.hfTokenSecret }}, key: token } }
+            {{- end }}
+            {{- with .Values.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - { name: config, mountPath: /etc/tuerillm/config.toml, subPath: config.toml }
+            - { name: models, mountPath: /models }
+            {{- if or .Values.apiKeys .Values.existingKeySecret }}
+            - { name: keys, mountPath: /etc/tuerillm/keys, readOnly: true }
+            {{- end }}
+      {{- end }}
+      containers:
+        - name: tuerillm
+          image: "{{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve"]
+          env:
+            - name: TLLM_CONFIG
+              value: /etc/tuerillm/config.toml
+            {{- if .Values.hfTokenSecret }}
+            - name: HF_TOKEN
+              valueFrom: { secretKeyRef: { name: {{ .Values.hfTokenSecret }}, key: token } }
+            {{- end }}
+            {{- with .Values.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - { name: http, containerPort: 8080 }
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            failureThreshold: 180   # large models take minutes to load
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 20
+          resources:
+            requests: {{- toYaml .Values.resources.requests | nindent 14 }}
+              nvidia.com/gpu: {{ .Values.gpus }}
+            limits:
+              {{- with .Values.resources.limits }}{{ toYaml . | nindent 14 }}{{ end }}
+              nvidia.com/gpu: {{ .Values.gpus }}
+          volumeMounts:
+            - { name: config, mountPath: /etc/tuerillm/config.toml, subPath: config.toml }
+            - { name: models, mountPath: /models }
+            - { name: shm, mountPath: /dev/shm }
+            {{- if or .Values.apiKeys .Values.existingKeySecret }}
+            - { name: keys, mountPath: /etc/tuerillm/keys, readOnly: true }
+            {{- end }}
+      volumes:
+        - name: config
+          configMap: { name: {{ include "tuerillm.fullname" . }} }
+        - name: models
+          {{- if .Values.models.persistence.enabled }}
+          persistentVolumeClaim: { claimName: {{ include "tuerillm.pvc" . }} }
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: shm
+          emptyDir: { medium: Memory, sizeLimit: 8Gi }
+        {{- if or .Values.apiKeys .Values.existingKeySecret }}
+        - name: keys
+          secret: { secretName: {{ include "tuerillm.keySecret" . }} }
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}

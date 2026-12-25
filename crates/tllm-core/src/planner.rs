@@ -1,0 +1,473 @@
+//! Placement planner: decides how a model spreads over the GPUs it was given, how much
+//! KV cache is left for users, and roughly how fast it will decode.
+//!
+//! Policy (auto), tuned for PCIe-only cards (L4, L40S, T4, RTX) where NVLink is absent
+//! and all-reduce traffic is expensive:
+//! 1. Fits on one GPU with room for KV → data-parallel replicas on every GPU. Best
+//!    multi-user throughput, zero inter-GPU traffic.
+//! 2. MoE that fits across k GPUs → expert parallel: attention/dense weights replicated,
+//!    routed experts sharded. Only token activations cross PCIe (all-to-all), which is
+//!    far cheaper than tensor-parallel all-reduce on every layer.
+//! 3. Dense that fits across k GPUs → tensor parallel over the smallest k that fits.
+//! 4. MoE that doesn't fit in VRAM at all → Strata-style tiered experts: attention, dense
+//!    layers, shared experts and the hottest routed experts stay in VRAM, the rest live in
+//!    pinned host RAM and are prefetched over PCIe ahead of need.
+
+use serde::Serialize;
+
+use crate::arch::{ModelKind, ModelSpec};
+use crate::gpu::GpuInfo;
+
+const GIB: u64 = 1 << 30;
+/// Usable host DRAM bandwidth for expert streaming (dual-channel DDR5 desktop ~60,
+/// servers more; stay conservative).
+const HOST_DRAM_GBS: f64 = 60.0;
+/// One small all-reduce / all-to-all across PCIe GPUs during decode.
+const PCIE_COLLECTIVE_SECS: f64 = 10e-6;
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub enum Strategy {
+    /// `replicas` full copies, one per GPU.
+    DataParallel {
+        replicas: usize,
+    },
+    TensorParallel {
+        degree: usize,
+    },
+    ExpertParallel {
+        degree: usize,
+    },
+    PipelineParallel {
+        stages: usize,
+    },
+    /// Experts split between VRAM (hot) and pinned host RAM (cold).
+    TieredExperts {
+        gpus: usize,
+        vram_expert_bytes: u64,
+        host_expert_bytes: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PlanInput<'a> {
+    pub spec: &'a ModelSpec,
+    pub gpus: &'a [GpuInfo],
+    pub memory_fraction: f64,
+    /// auto | tp | dp | ep | pp
+    pub parallel: &'a str,
+    /// auto | on | off
+    pub expert_offload: &'a str,
+    pub host_memory_bytes: u64,
+    pub context: u64,
+    pub kv_dtype_bytes: u64,
+    pub max_seqs: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Plan {
+    pub strategy: Strategy,
+    pub gpus_used: Vec<u32>,
+    /// Independent copies of the GPU group (leftover GPUs become extra replicas).
+    pub replicas: usize,
+    /// Weight bytes resident on each used GPU.
+    pub weights_per_gpu: Vec<u64>,
+    /// KV/state bytes available per replica.
+    pub kv_bytes: u64,
+    pub context: u64,
+    /// Sequences of full `context` length that fit at once (per replica for DP).
+    pub max_full_context_seqs: u64,
+    /// Sequences that fit at a typical 4k-token working length.
+    pub seqs_at_4k: u64,
+    /// Single-stream decode estimate, tokens/s, without speculative decoding.
+    pub est_decode_tps: f64,
+    /// Same with MTP / draft speculation (typical acceptance).
+    pub est_decode_tps_spec: f64,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PlanError {
+    #[error("no supported NVIDIA GPU (Turing sm_75 or newer) available")]
+    NoGpu,
+    #[error("model needs {need_gib:.1} GiB but the selected GPUs offer {have_gib:.1} GiB and expert offload can't help ({why})")]
+    DoesNotFit { need_gib: f64, have_gib: f64, why: String },
+    #[error("parallel = {0:?} is not possible here: {1}")]
+    Forced(String, String),
+}
+
+fn reserve_bytes(spec: &ModelSpec) -> u64 {
+    // Activations, CUDA graphs, workspace, sampler buffers. Scales with hidden size.
+    let base = if spec.weight_bytes > 40 * GIB { 3 * GIB } else { (3 * GIB) / 2 };
+    base + spec.vocab as u64 * 4 * 256 // fp32 logits for a 256-seq batch
+}
+
+pub fn plan(inp: &PlanInput) -> Result<Plan, PlanError> {
+    let gpus: Vec<&GpuInfo> = inp.gpus.iter().filter(|g| g.supported()).collect();
+    if gpus.is_empty() {
+        return Err(PlanError::NoGpu);
+    }
+    let spec = inp.spec;
+    let reserve = reserve_bytes(spec);
+    let budget = |g: &GpuInfo| ((g.free_bytes as f64 * inp.memory_fraction) as u64).saturating_sub(reserve);
+    let min_budget = gpus.iter().map(|g| budget(g)).min().unwrap();
+    let one_seq = spec.seq_cache_bytes(inp.context, inp.kv_dtype_bytes).max(1);
+    let dense_bytes = spec.weight_bytes - spec.routed_expert_bytes;
+    let is_moe = spec.moe.is_some() && spec.routed_expert_bytes > 0;
+    let mut notes = vec![];
+
+    let n = gpus.len();
+    let fits_one = spec.weight_bytes + one_seq <= min_budget;
+    let fits_k = |k: usize, per_gpu: u64| per_gpu + one_seq / k as u64 <= min_budget;
+    // Group sizes are powers of two so heads, KV heads and experts split evenly.
+    let smallest = |f: &dyn Fn(usize) -> bool| [1usize, 2, 4, 8, 16].into_iter().filter(|&k| k <= n).find(|&k| f(k));
+
+    let forced = inp.parallel;
+    let strategy = match forced {
+        "dp" => {
+            if !fits_one {
+                return Err(PlanError::Forced("dp".into(), "model does not fit on one GPU".into()));
+            }
+            Strategy::DataParallel { replicas: n }
+        }
+        "tp" => {
+            let k = smallest(&|k| fits_k(k, spec.weight_bytes / k as u64))
+                .ok_or_else(|| PlanError::Forced("tp".into(), "does not fit even across all GPUs".into()))?;
+            Strategy::TensorParallel { degree: k }
+        }
+        "pp" => {
+            let k = smallest(&|k| fits_k(k, spec.weight_bytes / k as u64))
+                .ok_or_else(|| PlanError::Forced("pp".into(), "does not fit even across all GPUs".into()))?;
+            Strategy::PipelineParallel { stages: k }
+        }
+        "ep" if !is_moe => return Err(PlanError::Forced("ep".into(), "model is not MoE".into())),
+        "ep" => match smallest(&|k| fits_k(k, spec.weight_bytes / k as u64)) {
+            Some(k) => Strategy::ExpertParallel { degree: k.max(2.min(n)) },
+            None => tiered(inp, &gpus, budget, dense_bytes, one_seq, &mut notes)?,
+        },
+        _ => {
+            if spec.kind == ModelKind::Embedding || fits_one {
+                Strategy::DataParallel { replicas: n }
+            } else if is_moe {
+                match smallest(&|k| fits_k(k, spec.weight_bytes / k as u64)) {
+                    Some(k) => Strategy::ExpertParallel { degree: k },
+                    None => tiered(inp, &gpus, budget, dense_bytes, one_seq, &mut notes)?,
+                }
+            } else {
+                match smallest(&|k| fits_k(k, spec.weight_bytes / k as u64)) {
+                    Some(k) => Strategy::TensorParallel { degree: k },
+                    None => {
+                        return Err(PlanError::DoesNotFit {
+                            need_gib: (spec.weight_bytes + one_seq) as f64 / GIB as f64,
+                            have_gib: gpus.iter().map(|g| budget(g)).sum::<u64>() as f64 / GIB as f64,
+                            why: "dense model; offload would be too slow to call fast".into(),
+                        })
+                    }
+                }
+            }
+        }
+    };
+
+    let (used, weights_per_gpu): (usize, Vec<u64>) = match &strategy {
+        Strategy::DataParallel { replicas } => (*replicas, vec![spec.weight_bytes; *replicas]),
+        Strategy::TensorParallel { degree } | Strategy::PipelineParallel { stages: degree } => {
+            (*degree, vec![spec.weight_bytes / *degree as u64; *degree])
+        }
+        Strategy::ExpertParallel { degree } => (*degree, vec![spec.weight_bytes / *degree as u64; *degree]),
+        Strategy::TieredExperts { gpus, vram_expert_bytes, .. } => {
+            (*gpus, vec![dense_bytes + vram_expert_bytes / *gpus as u64; *gpus])
+        }
+    };
+    let replicas = match &strategy {
+        Strategy::DataParallel { replicas } => *replicas,
+        Strategy::TieredExperts { .. } => 1,
+        _ => (n / used).max(1),
+    };
+    let all_used = if matches!(strategy, Strategy::DataParallel { .. }) { used } else { used * replicas };
+    let used_gpus = &gpus[..used];
+    let kv_bytes: u64 = match strategy {
+        Strategy::DataParallel { .. } => budget(used_gpus[0]).saturating_sub(spec.weight_bytes),
+        _ => used_gpus.iter().zip(&weights_per_gpu).map(|(g, w)| budget(g).saturating_sub(*w)).sum(),
+    };
+    let seq_full = (kv_bytes / one_seq).min(inp.max_seqs);
+    let seq_4k = (kv_bytes / spec.seq_cache_bytes(4096.min(inp.context), inp.kv_dtype_bytes).max(1)).min(inp.max_seqs);
+
+    // Decode speed model: bytes per token / effective bandwidth (~75% of peak).
+    let bw = used_gpus.iter().map(|g| g.mem_bw_gbs).fold(f64::INFINITY, f64::min) * 1e9 * 0.75;
+    let active = spec.active_bytes_per_token.max(1) as f64;
+    let mut tps = match &strategy {
+        Strategy::DataParallel { .. } => bw / active,
+        Strategy::TensorParallel { degree } => bw * *degree as f64 / active * 0.80,
+        Strategy::ExpertParallel { degree } => bw * *degree as f64 / active * 0.80,
+        Strategy::PipelineParallel { .. } => bw / active * 0.95,
+        Strategy::TieredExperts { gpus: k, vram_expert_bytes, host_expert_bytes } => {
+            let hot = *vram_expert_bytes as f64 / (*vram_expert_bytes + *host_expert_bytes).max(1) as f64;
+            // Expert popularity is skewed and predictive prefetch (Strata) lifts the hit
+            // rate above the VRAM share. Conservative model: hit = sqrt(hot share).
+            let hit = hot.powf(0.5).min(0.97);
+            // Each GPU has its own link, but all of them pull from the same host DRAM.
+            let pcie = (used_gpus.iter().map(|g| pcie_gbs(g)).fold(f64::INFINITY, f64::min) * *k as f64)
+                .min(HOST_DRAM_GBS)
+                * 1e9;
+            let miss_bytes = routed_active(spec) * (1.0 - hit);
+            let gpu_t = active / (bw * *k as f64) / 0.85;
+            let pcie_t = miss_bytes / pcie * 0.6; // ~40% hidden behind compute by prefetch
+            notes.push(format!(
+                "tiered experts: {:.0}% of expert bytes in VRAM, est. hit rate {:.0}% with prefetch",
+                hot * 100.0,
+                hit * 100.0
+            ));
+            1.0 / (gpu_t + pcie_t)
+        }
+    };
+    // Inter-GPU latency per decode step: ~2 collectives per layer over PCIe (no NVLink on
+    // L4/L40S/T4/RTX). This, not bandwidth, caps multi-GPU single-stream speed.
+    let group = match &strategy {
+        Strategy::TensorParallel { degree } | Strategy::ExpertParallel { degree } => *degree,
+        Strategy::TieredExperts { gpus, .. } => *gpus,
+        _ => 1,
+    };
+    if group > 1 && tps > 0.0 {
+        // One-shot P2P collective: latency grows ~log2(group); older links are slower.
+        let gen = used_gpus.iter().map(|g| g.pcie_gen).min().unwrap_or(4);
+        let base = match gen {
+            0..=3 => 15e-6,
+            4 => PCIE_COLLECTIVE_SECS,
+            _ => 7e-6,
+        };
+        let per = base * (1.0 + (group as f64).log2());
+        tps = 1.0 / (1.0 / tps + 2.0 * spec.layers.len() as f64 * per);
+    }
+    if !tps.is_finite() {
+        tps = 0.0;
+    }
+    let spec_gain = if spec.arch == crate::arch::Arch::NemoChonk { 1.8 } else { 1.6 };
+    if all_used < gpus.len() {
+        notes.push(format!("{} GPU(s) left free for other models", gpus.len() - all_used));
+    }
+    if gpus.iter().any(|g| g.cc.major == 7) {
+        notes.push("Turing: BF16 weights load as FP16 and FP8/MXFP4 dequantize in registers (same results, lower prefill peak)".into());
+    }
+    Ok(Plan {
+        strategy,
+        gpus_used: gpus[..all_used].iter().map(|g| g.ordinal).collect(),
+        replicas,
+        weights_per_gpu,
+        kv_bytes,
+        context: inp.context,
+        max_full_context_seqs: seq_full,
+        seqs_at_4k: seq_4k,
+        est_decode_tps: tps,
+        est_decode_tps_spec: tps * spec_gain,
+        notes,
+    })
+}
+
+fn routed_active(spec: &ModelSpec) -> f64 {
+    spec.moe.as_ref().map_or(0.0, |m| spec.routed_expert_bytes as f64 * m.used as f64 / m.experts.max(1) as f64)
+}
+
+fn pcie_gbs(g: &GpuInfo) -> f64 {
+    let per_lane = match g.pcie_gen {
+        0..=3 => 0.985,
+        4 => 1.97,
+        _ => 3.94,
+    };
+    per_lane * g.pcie_width.max(1) as f64 * 0.8
+}
+
+fn tiered(
+    inp: &PlanInput,
+    gpus: &[&GpuInfo],
+    budget: impl Fn(&GpuInfo) -> u64,
+    dense: u64,
+    one_seq: u64,
+    notes: &mut Vec<String>,
+) -> Result<Strategy, PlanError> {
+    let spec = inp.spec;
+    let have: u64 = gpus.iter().map(|g| budget(g)).sum();
+    let fail = |why: &str| PlanError::DoesNotFit {
+        need_gib: (spec.weight_bytes + one_seq) as f64 / GIB as f64,
+        have_gib: have as f64 / GIB as f64,
+        why: why.into(),
+    };
+    if inp.expert_offload == "off" {
+        return Err(fail("engine.expert_offload = off"));
+    }
+    let k = gpus.len() as u64;
+    // Leave room for at least 4 full-context sequences so multi-user still works.
+    let kv_keep = one_seq * 4 / k;
+    let per_gpu_experts = gpus.iter().map(|g| budget(g).saturating_sub(dense + kv_keep)).min().unwrap_or(0);
+    if per_gpu_experts == 0 {
+        return Err(fail("attention + dense layers alone don't fit each GPU"));
+    }
+    let vram = (per_gpu_experts * k).min(spec.routed_expert_bytes);
+    let host = spec.routed_expert_bytes - vram;
+    if host > inp.host_memory_bytes {
+        return Err(fail(&format!(
+            "needs {:.1} GiB pinned host RAM for cold experts, {:.1} GiB allowed (engine.host_memory_gb)",
+            host as f64 / GIB as f64,
+            inp.host_memory_bytes as f64 / GIB as f64
+        )));
+    }
+    notes.push("weights exceed VRAM: using tiered expert offload (Strata-style)".into());
+    Ok(Strategy::TieredExperts { gpus: gpus.len(), vram_expert_bytes: vram, host_expert_bytes: host })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::*;
+    use crate::gpu::ComputeCap;
+
+    fn gpu(i: u32, name: &str, gib: u64, cc: (u32, u32), bw: f64) -> GpuInfo {
+        GpuInfo {
+            ordinal: i,
+            name: name.into(),
+            cc: ComputeCap::new(cc.0, cc.1),
+            total_bytes: gib * GIB,
+            free_bytes: gib * GIB - GIB / 2,
+            mem_bw_gbs: bw,
+            pcie_gen: 4,
+            pcie_width: 16,
+        }
+    }
+
+    /// NemoChonk Nano at UD-Q8_K_XL: ~58 GB, ~40 GB of it MXFP4 routed experts.
+    fn nano() -> ModelSpec {
+        let mut layers = vec![];
+        for i in 0..40 {
+            let attn = i % 5 == 3;
+            layers.push(Layer {
+                mixer: if attn {
+                    Mixer::Attention {
+                        kv_heads: 1,
+                        head_dim: 256,
+                        window: None,
+                        sparse_topk: Some(2048),
+                        indexer_dim: 128,
+                    }
+                } else {
+                    Mixer::Linear { state_bytes: 900_000 }
+                },
+                ffn: if i % 2 == 1 { Ffn::Moe } else { Ffn::Dense },
+            });
+        }
+        ModelSpec {
+            arch: Arch::NemoChonk,
+            kind: ModelKind::Chat,
+            name: "nano".into(),
+            hidden: 3072,
+            vocab: 262144,
+            n_heads: 16,
+            max_context: 1 << 20,
+            layers,
+            moe: Some(MoeSpec { experts: 512, used: 10, shared: 1 }),
+            final_logit_softcap: None,
+            weight_bytes: 58 * GIB,
+            routed_expert_bytes: 40 * GIB,
+            active_bytes_per_token: 18 * GIB + 40 * GIB * 10 / 512,
+            weight_types: vec![],
+            below_quality_floor: vec![],
+        }
+    }
+
+    fn glimmer_q8() -> ModelSpec {
+        let layers = (0..52)
+            .map(|i| Layer {
+                mixer: Mixer::Attention {
+                    kv_heads: 2,
+                    head_dim: 128,
+                    window: if i % 4 != 3 { Some(2048) } else { None },
+                    sparse_topk: None,
+                    indexer_dim: 0,
+                },
+                ffn: Ffn::Dense,
+            })
+            .collect();
+        ModelSpec {
+            arch: Arch::MuseGlimmer,
+            kind: ModelKind::Chat,
+            name: "glimmer".into(),
+            hidden: 6656,
+            vocab: 202048,
+            n_heads: 32,
+            max_context: 1 << 20,
+            layers,
+            moe: None,
+            final_logit_softcap: Some(20.0),
+            weight_bytes: 30 * GIB,
+            routed_expert_bytes: 0,
+            active_bytes_per_token: 30 * GIB,
+            weight_types: vec![],
+            below_quality_floor: vec![],
+        }
+    }
+
+    fn input<'a>(spec: &'a ModelSpec, gpus: &'a [GpuInfo]) -> PlanInput<'a> {
+        PlanInput {
+            spec,
+            gpus,
+            memory_fraction: 0.92,
+            parallel: "auto",
+            expert_offload: "auto",
+            host_memory_bytes: 128 * GIB,
+            context: 131072,
+            kv_dtype_bytes: 2,
+            max_seqs: 256,
+        }
+    }
+
+    #[test]
+    fn glimmer_single_l40s_is_dp() {
+        let g = vec![gpu(0, "NVIDIA L40S", 48, (8, 9), 864.0), gpu(1, "NVIDIA L40S", 48, (8, 9), 864.0)];
+        let s = glimmer_q8();
+        let p = plan(&input(&s, &g)).unwrap();
+        assert_eq!(p.strategy, Strategy::DataParallel { replicas: 2 });
+        assert!(p.est_decode_tps > 15.0 && p.est_decode_tps < 30.0, "{}", p.est_decode_tps);
+        assert!(p.seqs_at_4k > 16);
+    }
+
+    #[test]
+    fn glimmer_on_l4s_needs_tp2() {
+        let g: Vec<_> = (0..4).map(|i| gpu(i, "NVIDIA L4", 24, (8, 9), 300.0)).collect();
+        let s = glimmer_q8();
+        let p = plan(&input(&s, &g)).unwrap();
+        assert_eq!(p.strategy, Strategy::TensorParallel { degree: 2 });
+    }
+
+    #[test]
+    fn glimmer_on_t4s() {
+        let g: Vec<_> = (0..4).map(|i| gpu(i, "Tesla T4", 16, (7, 5), 320.0)).collect();
+        let s = glimmer_q8();
+        let p = plan(&input(&s, &g)).unwrap();
+        assert!(matches!(p.strategy, Strategy::TensorParallel { degree: 3 | 4 }), "{:?}", p.strategy);
+        assert!(p.notes.iter().any(|n| n.contains("Turing")));
+    }
+
+    #[test]
+    fn nano_expert_parallel_on_two_l40s() {
+        let g = vec![gpu(0, "NVIDIA L40S", 48, (8, 9), 864.0), gpu(1, "NVIDIA L40S", 48, (8, 9), 864.0)];
+        let s = nano();
+        let p = plan(&input(&s, &g)).unwrap();
+        assert_eq!(p.strategy, Strategy::ExpertParallel { degree: 2 });
+    }
+
+    #[test]
+    fn nano_tiered_on_one_l40s() {
+        let g = vec![gpu(0, "NVIDIA L40S", 48, (8, 9), 864.0)];
+        let s = nano();
+        let p = plan(&input(&s, &g)).unwrap();
+        assert!(matches!(p.strategy, Strategy::TieredExperts { .. }), "{:?}", p.strategy);
+        let mut inp = input(&s, &g);
+        inp.expert_offload = "off";
+        assert!(plan(&inp).is_err());
+    }
+
+    #[test]
+    fn no_gpu() {
+        let s = nano();
+        assert!(matches!(plan(&input(&s, &[])), Err(PlanError::NoGpu)));
+        let volta = vec![gpu(0, "V100", 32, (7, 0), 900.0)];
+        assert!(matches!(plan(&input(&s, &volta)), Err(PlanError::NoGpu)));
+    }
+}

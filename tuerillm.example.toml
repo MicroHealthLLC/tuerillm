@@ -1,0 +1,119 @@
+# TueriLLM configuration. Every key can also be set as an environment variable:
+# server.port -> TLLM_SERVER_PORT. `tuerillm config keys` lists them all.
+
+[engine]
+# Allow quantizations under ~4.5 bits/weight (lower quality)
+allow_low_bit = false
+# Capture decode steps as CUDA graphs (lower CPU overhead)
+cuda_graphs = true
+# Context length when a model entry sets none
+default_context = 32768
+# Keep cold MoE experts in host RAM when VRAM is short: auto, on, off
+expert_offload = "auto"
+# Share of each GPU's free memory to claim (0.1-0.99)
+gpu_memory_fraction = 0.92
+# GPUs to use: "all" or a list like "0,1"
+gpus = "all"
+# Pinned host RAM for offloaded experts in GiB (0 = auto)
+host_memory_gb = 0
+# Tokens per KV cache page
+kv_block_size = 16
+# KV cache precision: auto, f16, bf16, fp8
+kv_cache_dtype = "auto"
+# Tokens processed per engine step (bigger = more throughput, more latency)
+max_batch_tokens = 8192
+# Max sequences generating at the same time
+max_seqs = 256
+# Multi-GPU layout: auto, tp, dp, ep, pp
+parallel = "auto"
+# Reuse KV cache for shared prompt prefixes (system prompts, tools)
+prefix_cache = true
+# Tokens drafted per speculative step
+spec_tokens = 3
+# Speculative decoding: auto, off, mtp, draft
+speculative = "auto"
+
+[hub]
+# Where models are stored; empty = $TLLM_MODELS or ~/.tuerillm/models (mount a volume here in containers)
+cache_dir = ""
+# Parallel downloads
+concurrency = 4
+# Hugging Face endpoint (change for a mirror)
+endpoint = "https://huggingface.co"
+# Air-gapped: never contact the hub, only use cached models
+offline = false
+# Hugging Face token (prefer HF_TOKEN or hub.token_file)
+token = ""
+# File holding the Hugging Face token
+token_file = ""
+
+[limits]
+# Per-key concurrent request limit (0 = unlimited)
+max_concurrent_per_key = 0
+# Requests allowed to wait before the server answers 429
+max_queue = 1024
+# Largest max_tokens a client may request
+max_tokens_cap = 65536
+# Per-key request rate limit (0 = unlimited)
+requests_per_minute = 0
+
+[log]
+# Log format: text or json (json for Kubernetes)
+format = "text"
+# Log level: error, warn, info, debug, trace
+level = "info"
+
+[ptc]
+# Offer the run_code tool for programmatic tool calls
+enabled = true
+# Max console/result size a script may return
+max_output_kb = 64
+# Max tool calls one script may make
+max_tool_calls = 50
+# Max run time of one run_code script
+timeout_ms = 30000
+
+[server]
+# Separate port for /metrics, /healthz, /readyz (0 = API port)
+admin_port = 0
+# Optional API keys clients must send as Bearer tokens ("name:key" or "key")
+api_keys = []
+# Optional file of keys, one per line (mount a Kubernetes Secret here)
+api_keys_file = ""
+# Browser origins allowed to call the API (empty = none)
+cors_origins = []
+# Model used when a request names none
+default_model = ""
+# Address to listen on (0.0.0.0 in containers, 127.0.0.1 for local only)
+host = "0.0.0.0"
+# Max request body size in MiB (images make bodies large)
+max_request_mb = 64
+# Serve Prometheus metrics at /metrics
+metrics = true
+# HTTP port for the OpenAI-compatible API
+port = 8080
+# Max seconds for one request
+request_timeout_secs = 900
+# Seconds to finish in-flight requests after SIGTERM
+shutdown_grace_secs = 30
+
+# Models. source = Hugging Face GGUF ref or local path.
+# [[models]]
+# name = "glimmer"
+# source = "unsloth/Muse-Glimmer-1.5-30B-GGUF:Q8_0"
+# default = true
+#
+# [[models]]
+# name = "nemochonk-nano"
+# source = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q8_K_XL"
+#
+# [[models]]
+# name = "embed"
+# source = "AtomicChat/Mistral-Multimodal-Embed-1B-GGUF:Q8_0"
+
+# MCP tool servers, offered to models when a request includes {"type":"mcp","server_label":"fs"}.
+# [[mcp]]
+# name = "fs"
+# type = "stdio"
+# command = "mcp-server-filesystem"
+# args = ["/data"]

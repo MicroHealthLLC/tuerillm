@@ -1,0 +1,19 @@
+//! TueriLLM core.
+//!
+//! Everything here is pure Rust and runs without a GPU, so the scheduling, memory
+//! planning, tokenization and parsing logic is unit-tested on any machine. The CUDA
+//! backend (`tllm-cuda`) plugs in through [`engine::Backend`].
+
+pub mod arch;
+pub mod config;
+pub mod engine;
+pub mod gpu;
+pub mod kv;
+pub mod ops;
+pub mod planner;
+pub mod sampler;
+pub mod scheduler;
+pub mod template;
+pub mod tokenizer;
+pub mod toolparse;
+pub use tllm_gguf::{self, Gguf as GgufHandle};

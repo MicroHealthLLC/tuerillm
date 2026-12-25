@@ -1,0 +1,22 @@
+[package]
+name = "tllm-core"
+description = "TueriLLM core: config, model specs, GPU capability matrix, placement planner, paged KV cache, scheduler, sampler, tokenizer, chat templates, tool-call parsers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tllm-gguf.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+half.workspace = true
+minijinja.workspace = true
+minijinja-contrib.workspace = true
+fancy-regex.workspace = true
+uuid.workspace = true

@@ -1,0 +1,36 @@
+[package]
+name = "tuerillm"
+description = "TueriLLM: fast, lean, multi-user LLM inference server for NVIDIA GPUs (Turing to Blackwell). Pure Rust."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "tuerillm"
+path = "src/main.rs"
+
+[features]
+default = ["ptc"]
+ptc = ["tllm-server/ptc", "tllm-tools/ptc"]
+
+[dependencies]
+tllm-gguf.workspace = true
+tllm-core.workspace = true
+tllm-hub.workspace = true
+tllm-cuda.workspace = true
+tllm-tools.workspace = true
+tllm-server.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+clap_complete = "4.5"
+dialoguer = { version = "0.12", default-features = false, features = ["editor"] }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+reqwest.workspace = true
+futures-util.workspace = true
+uuid.workspace = true

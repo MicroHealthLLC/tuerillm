@@ -1,0 +1,66 @@
+//! NVIDIA backend.
+//!
+//! `libcuda.so` is loaded at runtime (cudarc `dynamic-loading`), so the same binary
+//! builds anywhere, runs on CPU-only machines for `pull`/`config`/`plan`, and picks up
+//! the driver that the NVIDIA Container Toolkit or the host provides. No CUDA toolkit,
+//! nvcc, cuBLAS or NCCL is needed at build or run time: kernels are TueriLLM's own,
+//! shipped as PTX and JIT-compiled by the driver for the exact GPU (sm_75 … sm_120),
+//! and multi-GPU collectives use peer-to-peer copies through the driver API.
+
+use anyhow::{Context, Result};
+use cudarc::driver::{result, sys};
+use tllm_core::gpu::{bandwidth_gbs, ComputeCap, GpuInfo};
+
+pub mod backend;
+
+/// Is an NVIDIA driver present on this machine/container?
+pub fn driver_present() -> bool {
+    // SAFETY: only probes for the shared library.
+    unsafe { sys::is_culib_present() }
+}
+
+/// Enumerate visible GPUs (after CUDA_VISIBLE_DEVICES / NVIDIA_VISIBLE_DEVICES).
+/// Returns an empty list, not an error, when there is no driver.
+pub fn discover() -> Result<Vec<GpuInfo>> {
+    if !driver_present() {
+        return Ok(vec![]);
+    }
+    result::init().context("cuInit failed (driver present but unusable?)")?;
+    let n = result::device::get_count()?;
+    let mut out = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let dev = result::device::get(i)?;
+        let name = result::device::get_name(dev)?;
+        // SAFETY: valid device handle from cuDeviceGet.
+        let (major, minor, total) = unsafe {
+            (
+                result::device::get_attribute(
+                    dev,
+                    sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                )?,
+                result::device::get_attribute(
+                    dev,
+                    sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                )?,
+                result::device::total_mem(dev)?,
+            )
+        };
+        let cc = ComputeCap::new(major as u32, minor as u32);
+        let free = cudarc::driver::CudaContext::new(i as usize)
+            .and_then(|ctx| ctx.mem_get_info())
+            .map(|(free, _)| free as u64)
+            .unwrap_or(total as u64);
+        out.push(GpuInfo {
+            ordinal: i as u32,
+            mem_bw_gbs: bandwidth_gbs(&name, cc),
+            name,
+            cc,
+            total_bytes: total as u64,
+            free_bytes: free,
+            // The driver API doesn't expose the PCIe link; assume Gen4 x16 unless told.
+            pcie_gen: std::env::var("TLLM_PCIE_GEN").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
+            pcie_width: 16,
+        });
+    }
+    Ok(out)
+}

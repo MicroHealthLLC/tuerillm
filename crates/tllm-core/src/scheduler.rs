@@ -1,0 +1,300 @@
+//! Continuous-batching scheduler with chunked prefill and per-tenant fairness.
+//!
+//! Every engine step gets a token budget (`max_batch_tokens`). Running sequences decode
+//! first (latency of streams already in flight matters most), then partially prefilled
+//! prompts continue, then new requests are admitted round-robin across tenants (API
+//! keys), so one client with 500 queued requests can't starve everyone else. When KV
+//! blocks run out mid-decode, the most recently admitted sequence is preempted
+//! (recompute: its blocks are freed, and it goes back to the front of its queue with the
+//! tokens it already produced, so the prefix cache usually restores most of it).
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use crate::kv::{BlockManager, KvError, SeqId};
+
+#[derive(Debug, Clone)]
+pub struct SchedConfig {
+    pub max_batch_tokens: usize,
+    pub max_seqs: usize,
+    /// Extra KV slots each decoding sequence needs per step for speculative tokens.
+    pub spec_tokens: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewSeq {
+    pub id: SeqId,
+    pub tenant: Arc<str>,
+    pub prompt: Vec<u32>,
+    pub max_new_tokens: usize,
+}
+
+#[derive(Debug)]
+struct Running {
+    id: SeqId,
+    tenant: Arc<str>,
+    tokens: Vec<u32>,
+    prompt_len: usize,
+    /// Tokens whose KV is computed.
+    computed: usize,
+    max_new_tokens: usize,
+    admitted_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chunk {
+    pub seq: SeqId,
+    pub start: usize,
+    pub len: usize,
+    /// True when this chunk finishes the prompt (logits are needed).
+    pub last: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub prefill: Vec<Chunk>,
+    pub decode: Vec<SeqId>,
+    pub preempted: Vec<SeqId>,
+}
+
+impl Step {
+    pub fn is_empty(&self) -> bool {
+        self.prefill.is_empty() && self.decode.is_empty()
+    }
+    pub fn n_tokens(&self) -> usize {
+        self.prefill.iter().map(|c| c.len).sum::<usize>() + self.decode.len()
+    }
+}
+
+pub struct Scheduler {
+    cfg: SchedConfig,
+    pub kv: BlockManager,
+    queues: HashMap<Arc<str>, VecDeque<NewSeq>>,
+    rr: VecDeque<Arc<str>>,
+    running: Vec<Running>,
+    clock: u64,
+}
+
+impl Scheduler {
+    pub fn new(cfg: SchedConfig, kv: BlockManager) -> Self {
+        Self { cfg, kv, queues: HashMap::new(), rr: VecDeque::new(), running: vec![], clock: 0 }
+    }
+
+    pub fn add(&mut self, s: NewSeq) {
+        let q = self.queues.entry(s.tenant.clone()).or_default();
+        if q.is_empty() && !self.rr.contains(&s.tenant) {
+            self.rr.push_back(s.tenant.clone());
+        }
+        q.push_back(s);
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.queues.values().map(VecDeque::len).sum()
+    }
+    pub fn running(&self) -> usize {
+        self.running.len()
+    }
+    pub fn has_work(&self) -> bool {
+        !self.running.is_empty() || self.waiting() > 0
+    }
+
+    /// Remove a sequence (finished, cancelled, or client disconnected).
+    pub fn finish(&mut self, id: SeqId) {
+        self.running.retain(|r| r.id != id);
+        for q in self.queues.values_mut() {
+            q.retain(|s| s.id != id);
+        }
+        self.kv.free(id);
+    }
+
+    /// Record the KV for a prefill chunk as computed.
+    pub fn prefill_done(&mut self, c: &Chunk) {
+        if let Some(r) = self.running.iter_mut().find(|r| r.id == c.seq) {
+            r.computed = r.computed.max(c.start + c.len);
+        }
+    }
+
+    /// Record sampled tokens (1, or several with accepted speculation). Returns true if
+    /// the sequence hit its max_new_tokens.
+    pub fn commit(&mut self, id: SeqId, toks: &[u32]) -> Result<bool, KvError> {
+        let r = self.running.iter_mut().find(|r| r.id == id).ok_or(KvError::UnknownSeq(id))?;
+        self.kv.append(id, toks)?;
+        r.tokens.extend_from_slice(toks);
+        r.computed = r.tokens.len() - 1; // newest token's KV is written on the next step
+        Ok(r.tokens.len() - r.prompt_len >= r.max_new_tokens)
+    }
+
+    pub fn schedule(&mut self) -> Step {
+        let mut step = Step::default();
+        let mut budget = self.cfg.max_batch_tokens;
+        let slots = 1 + self.cfg.spec_tokens;
+
+        // 1. Decodes, oldest first; preempt newest when KV is short.
+        self.running.sort_by_key(|r| r.admitted_at);
+        let mut i = 0;
+        while i < self.running.len() {
+            let r = &self.running[i];
+            let decoding = r.computed + 1 >= r.tokens.len() && r.tokens.len() > r.prompt_len;
+            if !decoding {
+                i += 1;
+                continue;
+            }
+            if budget < slots {
+                break;
+            }
+            let id = r.id;
+            if self.kv.can_append(id, slots) {
+                step.decode.push(id);
+                budget -= slots;
+                i += 1;
+            } else {
+                let victim = self.running.len() - 1;
+                let v = self.running.remove(victim);
+                self.kv.free(v.id);
+                step.preempted.push(v.id);
+                step.decode.retain(|&d| d != v.id);
+                self.requeue_front(v);
+                // Retry the same index (it may have been the victim).
+            }
+        }
+
+        // 2. Continue partially prefilled prompts.
+        for r in &self.running {
+            if budget == 0 {
+                break;
+            }
+            if r.tokens.len() == r.prompt_len && r.computed < r.prompt_len {
+                let remaining = r.prompt_len - r.computed;
+                let len = remaining.min(budget);
+                step.prefill.push(Chunk { seq: r.id, start: r.computed, len, last: len == remaining });
+                budget -= len;
+            }
+        }
+
+        // 3. Admit new sequences, round-robin over tenants.
+        // Never admit in a step that had to preempt: the freed blocks belong to the
+        // sequences still decoding, otherwise we thrash.
+        while step.preempted.is_empty() && budget > 0 && self.running.len() < self.cfg.max_seqs {
+            let Some(tenant) = self.rr.pop_front() else { break };
+            let q = self.queues.get_mut(&tenant).unwrap();
+            let Some(s) = q.front() else {
+                continue;
+            };
+            match self.kv.allocate(s.id, &s.prompt) {
+                Ok(cached) => {
+                    let s = q.pop_front().unwrap();
+                    if !q.is_empty() {
+                        self.rr.push_back(tenant);
+                    }
+                    let remaining = s.prompt.len() - cached;
+                    let len = remaining.min(budget);
+                    step.prefill.push(Chunk { seq: s.id, start: cached, len, last: len == remaining });
+                    budget -= len;
+                    self.clock += 1;
+                    self.running.push(Running {
+                        id: s.id,
+                        tenant: s.tenant,
+                        prompt_len: s.prompt.len(),
+                        tokens: s.prompt,
+                        computed: cached,
+                        max_new_tokens: s.max_new_tokens,
+                        admitted_at: self.clock,
+                    });
+                }
+                Err(_) => {
+                    // No room: keep its turn, stop admitting this step.
+                    self.rr.push_front(tenant);
+                    break;
+                }
+            }
+        }
+        step
+    }
+
+    fn requeue_front(&mut self, r: Running) {
+        let generated = r.tokens.len() - r.prompt_len;
+        let s = NewSeq {
+            id: r.id,
+            tenant: r.tenant.clone(),
+            prompt: r.tokens,
+            max_new_tokens: r.max_new_tokens.saturating_sub(generated),
+        };
+        let q = self.queues.entry(r.tenant.clone()).or_default();
+        q.push_front(s);
+        if let Some(p) = self.rr.iter().position(|t| *t == r.tenant) {
+            self.rr.remove(p);
+        }
+        self.rr.push_front(r.tenant);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sched(blocks: usize, budget: usize) -> Scheduler {
+        Scheduler::new(
+            SchedConfig { max_batch_tokens: budget, max_seqs: 64, spec_tokens: 0 },
+            BlockManager::new(blocks, 4, true),
+        )
+    }
+
+    fn seq(id: u64, tenant: &str, n: usize) -> NewSeq {
+        NewSeq {
+            id,
+            tenant: tenant.into(),
+            prompt: (0..n as u32).map(|x| x + id as u32 * 1000).collect(),
+            max_new_tokens: 4,
+        }
+    }
+
+    #[test]
+    fn chunked_prefill_then_decode() {
+        let mut s = sched(64, 8);
+        s.add(seq(1, "a", 20));
+        let st = s.schedule();
+        assert_eq!(st.prefill, vec![Chunk { seq: 1, start: 0, len: 8, last: false }]);
+        s.prefill_done(&st.prefill[0]);
+        let st = s.schedule();
+        assert_eq!(st.prefill[0], Chunk { seq: 1, start: 8, len: 8, last: false });
+        s.prefill_done(&st.prefill[0]);
+        let st = s.schedule();
+        assert_eq!(st.prefill[0], Chunk { seq: 1, start: 16, len: 4, last: true });
+        s.prefill_done(&st.prefill[0]);
+        assert!(!s.commit(1, &[42]).unwrap());
+        let st = s.schedule();
+        assert_eq!(st.decode, vec![1]);
+        assert!(st.prefill.is_empty());
+    }
+
+    #[test]
+    fn tenants_are_round_robin() {
+        let mut s = sched(256, 1000);
+        for i in 0..5 {
+            s.add(seq(i, "greedy", 4));
+        }
+        s.add(seq(100, "polite", 4));
+        let st = s.schedule();
+        let order: Vec<u64> = st.prefill.iter().map(|c| c.seq).collect();
+        assert_eq!(order[..2], [0, 100], "second tenant gets the 2nd slot, not the 6th: {order:?}");
+    }
+
+    #[test]
+    fn preempts_newest_when_kv_full() {
+        // 4 blocks of 4 tokens; two 8-token prompts fill it exactly.
+        let mut s = sched(4, 100);
+        s.add(seq(1, "a", 7));
+        s.add(seq(2, "b", 7));
+        let st = s.schedule();
+        for c in &st.prefill {
+            s.prefill_done(c);
+        }
+        s.commit(1, &[1]).unwrap();
+        s.commit(2, &[2]).unwrap();
+        // Each now has 8 tokens in 2 blocks; the next decode needs a 3rd block each.
+        let st = s.schedule();
+        assert_eq!(st.preempted, vec![2]);
+        assert_eq!(st.decode, vec![1]);
+        assert_eq!(s.waiting(), 1);
+    }
+}
