@@ -511,8 +511,15 @@ impl GemmaBackend {
                 x_host[ti * h + j] = d[j] * embd_scale;
             }
         }
+        let prof = std::env::var_os("TLLM_PROFILE").is_some();
+        let tp = std::time::Instant::now();
         let mut x = s.clone_htod(&x_host)?;
         let ple_layers = self.build_ple(new_tokens, &x)?;
+        if prof {
+            s.synchronize().ok();
+            eprintln!("[step] embed+ple {:.2}ms", tp.elapsed().as_secs_f64() * 1e3);
+        }
+        let tl = std::time::Instant::now();
 
         // RoPE tables for the new tokens' absolute positions.
         let rope_freqs = self.rope_freqs_global()?;
@@ -606,6 +613,11 @@ impl GemmaBackend {
         }
 
         cache.len = total;
+        if prof {
+            s.synchronize().ok();
+            eprintln!("[step] {} layers {:.2}ms", c.n_layers, tl.elapsed().as_secs_f64() * 1e3);
+        }
+        let th = std::time::Instant::now();
         if !need_logits {
             s.synchronize()?;
             return Ok(None);
@@ -618,6 +630,9 @@ impl GemmaBackend {
         }
         s.synchronize()?;
         let all = s.clone_dtoh(&logits)?;
+        if prof {
+            eprintln!("[step] head(lm) {:.2}ms", th.elapsed().as_secs_f64() * 1e3);
+        }
         let last = t_n - 1;
         Ok(Some(all[last * c.vocab..(last + 1) * c.vocab].to_vec()))
     }

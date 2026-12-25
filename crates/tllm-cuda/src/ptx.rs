@@ -234,6 +234,14 @@ impl Kernels {
         n_in: u32,
         n_out: u32,
     ) -> Result<()> {
+        // Decode (m=1) is a GEMV: the 64×64-tile register kernel would waste 63/64 of its
+        // work, so use the scalar one-thread-per-output kernel (reads each weight row once).
+        if m == 1 {
+            let mut lb = self.stream.launch_builder(&self.gemm_q8_0);
+            lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
+            unsafe { lb.launch(grid(n_out)) }?;
+            return Ok(());
+        }
         let mut lb = self.stream.launch_builder(&self.gemm_q8_0_reg);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
         unsafe { lb.launch(grid_gemm_reg(m, n_out)) }?;
@@ -266,6 +274,13 @@ impl Kernels {
         n_in: u32,
         n_out: u32,
     ) -> Result<()> {
+        // Decode (m=1) is a GEMV: use the scalar one-thread-per-output kernel.
+        if m == 1 {
+            let mut lb = self.stream.launch_builder(&self.gemm_bf16);
+            lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
+            unsafe { lb.launch(grid(n_out)) }?;
+            return Ok(());
+        }
         // Register-blocked: 64×64 output tile per block, 4×4 micro-tile per thread.
         let mut lb = self.stream.launch_builder(&self.gemm_bf16_reg);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
