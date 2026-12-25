@@ -286,7 +286,7 @@ fn runtime_from(
     };
     // End-of-turn markers per family, plus EOS.
     let mut stop_ids: Vec<u32> = tok.eos.into_iter().collect();
-    for s in ["<|eot|>", "<|call|>", "<|end|>", "<end_of_turn>", "<eos>"] {
+    for s in ["<|eot|>", "<|call|>", "<|end|>", "<end_of_turn>", "<eos>", "<|tool_response>"] {
         if let Some(id) = tid(s) {
             stop_ids.push(id);
         }

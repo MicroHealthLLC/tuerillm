@@ -26,6 +26,7 @@ pub trait OutputParser: Send {
 pub fn parser_for(arch: &crate::arch::Arch, tools: Option<&Value>) -> Box<dyn OutputParser> {
     match arch {
         crate::arch::Arch::MuseGlimmer => Box::new(GlimmerParser::new(tools.cloned())),
+        crate::arch::Arch::Gemma4 => Box::new(GemmaParser::new(tools.cloned())),
         _ => Box::new(MistralParser::default()),
     }
 }
@@ -367,6 +368,230 @@ impl OutputParser for GlimmerParser {
     }
 }
 
+// ---------------------------------------------------------------- Gemma
+
+/// Parser for Gemma's native tool-call DSL (from its chat template):
+///   `<|tool_call>call:NAME{key:<|"|>value<|"|>,k2:123}<tool_call|>`
+/// where `<|"|>` wraps string keys/values. Converts a call to an OpenAI `tool_calls`
+/// entry; plain text becomes content, and the model's thought channel becomes reasoning.
+pub struct GemmaParser {
+    buf: String,
+    calls: usize,
+    tools: Option<Value>,
+    reasoning: bool,
+}
+
+const GM_START: &str = "<|tool_call>";
+const GM_END: &str = "<tool_call|>";
+const GM_QUOTE: &str = "<|\"|>";
+const GM_THOUGHT: &str = "<|channel>thought";
+const GM_CHAN_END: &str = "<channel|>";
+const GM_CHAN: &str = "<|channel>";
+// Scaffolding tokens that may leak into generation but are never user-visible content.
+const GM_DROP: [&str; 7] =
+    ["<|tool_response>", "<tool_response|>", "<|tool>", "<|turn>", "<|think|>", "<|image|>", "<|audio|>"];
+
+impl GemmaParser {
+    pub fn new(tools: Option<Value>) -> Self {
+        Self { buf: String::new(), calls: 0, tools, reasoning: false }
+    }
+
+    fn param_is_string(&self, func: &str, param: &str) -> bool {
+        let Some(tools) = self.tools.as_ref().and_then(Value::as_array) else { return false };
+        tools.iter().any(|t| {
+            let f = t.get("function").unwrap_or(t);
+            f.get("name").and_then(Value::as_str) == Some(func)
+                && f.pointer(&format!("/parameters/properties/{param}/type")).and_then(Value::as_str)
+                    == Some("string")
+        })
+    }
+
+    /// Emit a run of non-tool-call text as content/reasoning, dropping scaffolding tokens
+    /// and routing the thought channel to reasoning.
+    fn emit_text(&mut self, mut s: String, out: &mut Vec<Delta>) {
+        // Thought channel: `<|channel>thought ... <channel|>` → reasoning.
+        while let Some(p) = s.find(GM_THOUGHT) {
+            let before = s[..p].to_string();
+            if !before.is_empty() {
+                push_text(out, self.reasoning, &self.clean(&before));
+            }
+            match s[p..].find(GM_CHAN_END) {
+                Some(e) => {
+                    let thought = &s[p + GM_THOUGHT.len()..p + e];
+                    push_text(out, true, &self.clean(thought));
+                    s = s[p + e + GM_CHAN_END.len()..].to_string();
+                }
+                None => {
+                    // open thought: rest is reasoning
+                    let thought = s[p + GM_THOUGHT.len()..].to_string();
+                    push_text(out, true, &self.clean(&thought));
+                    return;
+                }
+            }
+        }
+        let c = self.clean(&s);
+        if !c.is_empty() {
+            push_text(out, self.reasoning, &c);
+        }
+    }
+
+    /// Strip scaffolding/channel tokens from a text run.
+    fn clean(&self, s: &str) -> String {
+        let mut t = s.to_string();
+        for m in GM_DROP.iter().chain([GM_CHAN, GM_CHAN_END, GM_QUOTE].iter()) {
+            if t.contains(m) {
+                t = t.replace(m, "");
+            }
+        }
+        t
+    }
+
+    fn parse_call(&mut self, body: &str, out: &mut Vec<Delta>) {
+        // body = `call:NAME{ARGS}` (possibly with surrounding whitespace).
+        let body = body.trim();
+        let after = body.strip_prefix("call:").unwrap_or(body);
+        let (name, argstr) = match after.find('{') {
+            Some(b) => {
+                let name = after[..b].trim().to_string();
+                let close = after.rfind('}').unwrap_or(after.len());
+                (name, after.get(b + 1..close).unwrap_or("").to_string())
+            }
+            None => (after.trim().to_string(), String::new()),
+        };
+        let mut args = Map::new();
+        for pair in split_top(&argstr, ',') {
+            if pair.trim().is_empty() {
+                continue;
+            }
+            let kv = split_top(&pair, ':');
+            if kv.len() < 2 {
+                continue;
+            }
+            let key = strip_quotes(kv[0].trim());
+            let raw = kv[1..].join(":");
+            args.insert(key.clone(), self.value(&name, &key, raw.trim()));
+        }
+        out.push(Delta::ToolCall {
+            index: self.calls,
+            id: call_id(),
+            name,
+            arguments: Value::Object(args).to_string(),
+        });
+        self.calls += 1;
+    }
+
+    fn value(&self, func: &str, key: &str, v: &str) -> Value {
+        if v.starts_with(GM_QUOTE) {
+            Value::String(strip_quotes(v))
+        } else if v.starts_with('{') {
+            let inner = &v[1..v.rfind('}').unwrap_or(v.len())];
+            let mut m = Map::new();
+            for pair in split_top(inner, ',') {
+                let kv = split_top(&pair, ':');
+                if kv.len() >= 2 {
+                    let k = strip_quotes(kv[0].trim());
+                    m.insert(k.clone(), self.value(func, &k, kv[1..].join(":").trim()));
+                }
+            }
+            Value::Object(m)
+        } else if self.param_is_string(func, key) {
+            Value::String(v.to_string())
+        } else {
+            serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.to_string()))
+        }
+    }
+
+    fn run(&mut self, out: &mut Vec<Delta>, eof: bool) {
+        loop {
+            match self.buf.find(GM_START) {
+                Some(p) => {
+                    let before = self.buf[..p].to_string();
+                    self.emit_text(before, out);
+                    match self.buf[p..].find(GM_END) {
+                        Some(e) => {
+                            let body = self.buf[p + GM_START.len()..p + e].to_string();
+                            self.parse_call(&body, out);
+                            self.buf.drain(..p + e + GM_END.len());
+                        }
+                        None => {
+                            // Incomplete call: hold it until the end marker arrives.
+                            self.buf.drain(..p);
+                            if eof {
+                                self.buf.clear();
+                            }
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    // No start marker: emit all but a possible partial start suffix.
+                    let hold = if eof { 0 } else { held_suffix(&self.buf, &[GM_START, GM_THOUGHT, GM_CHAN]) };
+                    let upto = self.buf.len() - hold;
+                    if self.buf.is_char_boundary(upto) {
+                        let text = self.buf[..upto].to_string();
+                        self.emit_text(text, out);
+                        self.buf.drain(..upto);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl OutputParser for GemmaParser {
+    fn push(&mut self, text: &str) -> Vec<Delta> {
+        self.buf.push_str(text);
+        let mut out = vec![];
+        self.run(&mut out, false);
+        out
+    }
+    fn finish(&mut self) -> Vec<Delta> {
+        let mut out = vec![];
+        self.run(&mut out, true);
+        out
+    }
+}
+
+/// Split `s` on top-level `delim` — not inside a `<|"|>…<|"|>` quote or `{}`/`[]` nesting.
+fn split_top(s: &str, delim: char) -> Vec<String> {
+    let mut parts = vec![];
+    let mut depth = 0i32;
+    let mut inq = false;
+    let mut start = 0;
+    let mut i = 0;
+    while i < s.len() {
+        if s[i..].starts_with(GM_QUOTE) {
+            inq = !inq;
+            i += GM_QUOTE.len();
+            continue;
+        }
+        let c = s[i..].chars().next().unwrap();
+        if !inq {
+            match c {
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth -= 1,
+                _ if c == delim && depth == 0 => {
+                    parts.push(s[start..i].to_string());
+                    i += c.len_utf8();
+                    start = i;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        i += c.len_utf8();
+    }
+    parts.push(s[start..].to_string());
+    parts
+}
+
+/// Remove `<|"|>` wrappers (and surrounding whitespace) from a key/value.
+fn strip_quotes(s: &str) -> String {
+    let t = s.trim();
+    t.strip_prefix(GM_QUOTE).and_then(|t| t.strip_suffix(GM_QUOTE)).unwrap_or(t).replace(GM_QUOTE, "")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,6 +617,21 @@ mod tests {
             }
         }
         (c, r, t)
+    }
+
+    #[test]
+    fn gemma_tool_call_any_chunking() {
+        let tools = json!([{"type":"function","function":{"name":"get_weather",
+            "parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}}]);
+        let s = "Sure.<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>,days:3}<tool_call|>";
+        for chunk in [1, 2, 3, 5, 100] {
+            let mut p = GemmaParser::new(Some(tools.clone()));
+            let (content, _r, calls) = collapse(feed(&mut p, s, chunk));
+            assert_eq!(content, "Sure.", "chunk={chunk}");
+            assert_eq!(calls.len(), 1, "chunk={chunk}");
+            assert_eq!(calls[0].0, "get_weather");
+            assert_eq!(calls[0].1, json!({"city": "Paris", "days": 3}), "chunk={chunk}");
+        }
     }
 
     #[test]
