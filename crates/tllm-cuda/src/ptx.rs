@@ -46,7 +46,11 @@ pub struct Kernels {
     gemm_bf16: CudaFunction,
     gemm_bf16_tiled: CudaFunction,
     rope: CudaFunction,
+    rope_neox: CudaFunction,
+    gelu_tanh: CudaFunction,
+    scale: CudaFunction,
     attn_causal: CudaFunction,
+    attn_gqa_window: CudaFunction,
     l2norm_rows: CudaFunction,
 }
 
@@ -75,7 +79,11 @@ impl Kernels {
             gemm_bf16: f("gemm_bf16_f32")?,
             gemm_bf16_tiled: f("gemm_bf16_f32_tiled")?,
             rope: f("rope_interleaved_f32")?,
+            rope_neox: f("rope_neox_f32")?,
+            gelu_tanh: f("gelu_tanh_f32")?,
+            scale: f("scale_f32")?,
             attn_causal: f("attn_causal_f32")?,
+            attn_gqa_window: f("attn_gqa_window_f32")?,
             l2norm_rows: f("l2norm_rows_f32")?,
         })
     }
@@ -277,6 +285,98 @@ impl Kernels {
         Ok(())
     }
 
+    /// In-place NEOX RoPE on `x` (`[n_tokens, n_heads, head_dim]`), pairing dim `kk` with
+    /// `kk + head_dim/2`. `cos`/`sin` are `[n_tokens, head_dim/2]` (build with
+    /// [`rope_neox_tables`]).
+    pub fn rope_neox(
+        &self,
+        x: &mut CudaSlice<f32>,
+        cos: &CudaSlice<f32>,
+        sin: &CudaSlice<f32>,
+        n_tokens: u32,
+        n_heads: u32,
+        head_dim: u32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.rope_neox);
+        lb.arg(x).arg(cos).arg(sin).arg(&n_tokens).arg(&n_heads).arg(&head_dim);
+        unsafe { lb.launch(grid(n_tokens * n_heads * (head_dim / 2))) }?;
+        Ok(())
+    }
+
+    /// `out[i] = gelu_tanh(x[i])`.
+    pub fn gelu_tanh(&self, out: &mut CudaSlice<f32>, x: &CudaSlice<f32>, n: u32) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.gelu_tanh);
+        lb.arg(out).arg(x).arg(&n);
+        unsafe { lb.launch(grid(n)) }?;
+        Ok(())
+    }
+
+    /// In-place `x = rms_norm(x) * w` (safe: each thread reads then writes its own row/elem).
+    pub fn rms_norm_inplace(
+        &self,
+        x: &mut CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        eps: f32,
+        n_rows: u32,
+        dim: u32,
+    ) -> Result<()> {
+        let xr: &CudaSlice<f32> = x; // one reborrow to a shared (Copy) ref, used as both out and in
+        let mut lb = self.stream.launch_builder(&self.rms_norm);
+        lb.arg(xr).arg(xr).arg(w).arg(&eps).arg(&n_rows).arg(&dim);
+        unsafe { lb.launch(grid(n_rows)) }?;
+        Ok(())
+    }
+
+    /// In-place `x[i] = gelu_tanh(x[i])`.
+    pub fn gelu_tanh_inplace(&self, x: &mut CudaSlice<f32>, n: u32) -> Result<()> {
+        let xr: &CudaSlice<f32> = x;
+        let mut lb = self.stream.launch_builder(&self.gelu_tanh);
+        lb.arg(xr).arg(xr).arg(&n);
+        unsafe { lb.launch(grid(n)) }?;
+        Ok(())
+    }
+
+    /// `x[i] *= s` in place.
+    pub fn scale(&self, x: &mut CudaSlice<f32>, s: f32, n: u32) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.scale);
+        lb.arg(x).arg(&s).arg(&n);
+        unsafe { lb.launch(grid(n)) }?;
+        Ok(())
+    }
+
+    /// Causal GQA/MQA attention with an optional sliding `window` (0 = full) and a
+    /// caller-supplied `scale`. `q` is `[n_tokens, n_q_heads, head_dim]`; `k`/`v` are
+    /// `[n_tokens, n_kv_heads, head_dim]` (pass an earlier layer's k/v for KV sharing).
+    /// `head_dim <= 512`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_gqa_window(
+        &self,
+        out: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        k: &CudaSlice<f32>,
+        v: &CudaSlice<f32>,
+        n_tokens: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        window: u32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.attn_gqa_window);
+        lb.arg(out)
+            .arg(q)
+            .arg(k)
+            .arg(v)
+            .arg(&n_tokens)
+            .arg(&n_q_heads)
+            .arg(&n_kv_heads)
+            .arg(&head_dim)
+            .arg(&scale)
+            .arg(&window);
+        unsafe { lb.launch(grid(n_tokens * n_q_heads)) }?;
+        Ok(())
+    }
+
     /// Causal MHA for one sequence. `q`/`k`/`v`/`out` are `[n_tokens, n_heads, head_dim]`,
     /// `head_dim <= 128`.
     pub fn attn_causal(
@@ -307,6 +407,34 @@ impl Kernels {
 
 /// Build interleaved-RoPE cos/sin tables `[n_tokens, head_dim/2]` on the host (f64 trig),
 /// row-major by token. `head_dim` must be even. Matches `precompute_freqs_cis_1d`.
+/// Build NEOX-RoPE cos/sin tables `[n_tokens, head_dim/2]` on the host (f64 trig). Pairs
+/// dim `k` with `k + head_dim/2`; the angle for pair `k` at position `t` is
+/// `t / base^(2k/head_dim) / freq_factors[k]`. `freq_factors` (the GGUF `rope_freqs`
+/// tensor) implements Gemma's proportional/partial rope on global layers; pass `None`
+/// (standard NEOX) for the sliding layers.
+pub fn rope_neox_tables(
+    n_tokens: usize,
+    head_dim: usize,
+    base: f64,
+    freq_factors: Option<&[f32]>,
+) -> (Vec<f32>, Vec<f32>) {
+    let half = head_dim / 2;
+    let mut cos = vec![0f32; n_tokens * half];
+    let mut sin = vec![0f32; n_tokens * half];
+    for t in 0..n_tokens {
+        for k in 0..half {
+            let mut inv = 1.0 / base.powf((2 * k) as f64 / head_dim as f64);
+            if let Some(ff) = freq_factors {
+                inv /= ff[k] as f64;
+            }
+            let ang = t as f64 * inv;
+            cos[t * half + k] = ang.cos() as f32;
+            sin[t * half + k] = ang.sin() as f32;
+        }
+    }
+    (cos, sin)
+}
+
 pub fn rope_tables(n_tokens: usize, head_dim: usize, theta: f64) -> (Vec<f32>, Vec<f32>) {
     let half = head_dim / 2;
     let mut cos = vec![0f32; n_tokens * half];

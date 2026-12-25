@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 tllm-core.workspace = true
+tllm-gguf.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 cudarc.workspace = true

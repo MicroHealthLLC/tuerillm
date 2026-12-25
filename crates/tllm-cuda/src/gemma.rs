@@ -1,0 +1,401 @@
+//! Gemma 4 E2B — prefill forward pass on the GPU, from a Q8_0 GGUF.
+//!
+//! TueriLLM's first GGUF chat model. Unlike the embed tower this is NOT a vanilla
+//! transformer: it has Per-Layer Embeddings (PLE), qk/v-norm, 4:1 sliding/global attention
+//! with distinct head dims (256/512), NEOX RoPE (proportional on global layers), KV sharing
+//! on the deep layers, Gemma "sandwich" double-norms, and a final logit softcap. The exact
+//! forward (with sources) is docs/GEMMA4.md; this file implements it correctness-first,
+//! reusing the committed kernels (Q8_0 GEMM, rms_norm, softcap) plus the new additive ones
+//! (rope_neox, gelu_tanh, attn_gqa_window, scale).
+//!
+//! Correctness-first: one sequence at a time, full (unpruned) attention, logits for the last
+//! token. Validated against a llama.cpp logit oracle (scripts/gemma_reference.sh).
+
+use std::sync::Arc;
+
+use anyhow::{bail, Context, Result};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use half::f16;
+use tllm_gguf::{GgmlType, Gguf};
+
+use crate::ptx::{rope_neox_tables, Kernels};
+
+#[derive(Debug, Clone)]
+pub struct GemmaConfig {
+    pub hidden: usize,
+    pub n_layers: usize,
+    pub n_ple: usize, // per-layer-input embedding dim (256)
+    pub n_q_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim_global: usize,
+    pub head_dim_swa: usize,
+    pub intermediate: usize,
+    pub vocab: usize,
+    pub sliding_window: u32,
+    pub rope_base_global: f64,
+    pub rope_base_swa: f64,
+    pub eps: f32,
+    pub final_softcap: f32,
+    pub own_kv_layers: usize, // layers [0, own_kv_layers) keep their own KV
+    pub is_swa: Vec<bool>,    // per-layer: true = sliding, false = global
+}
+
+impl GemmaConfig {
+    /// Read the E2B shape from the GGUF metadata (keys documented in docs/GEMMA4.md).
+    pub fn from_gguf(g: &Gguf) -> Result<GemmaConfig> {
+        let u = |k: &str| g.arch_key(k).and_then(|v| v.as_u64());
+        let f = |k: &str| g.arch_key(k).and_then(|v| v.as_f64());
+        let n_layers = u("block_count").context("block_count")? as usize;
+        let is_swa: Vec<bool> = match g.arch_key("attention.sliding_window_pattern") {
+            Some(tllm_gguf::Value::Array(a)) => a.iter().map(|v| v.as_bool().unwrap_or(false)).collect(),
+            _ => bail!("gemma4: missing sliding_window_pattern"),
+        };
+        let shared = u("attention.shared_kv_layers").unwrap_or(0) as usize;
+        Ok(GemmaConfig {
+            hidden: u("embedding_length").context("embedding_length")? as usize,
+            n_layers,
+            n_ple: u("embedding_length_per_layer_input").unwrap_or(256) as usize,
+            n_q_heads: u("attention.head_count").context("head_count")? as usize,
+            n_kv_heads: g
+                .arch_key("attention.head_count_kv")
+                .and_then(|v| match v {
+                    tllm_gguf::Value::Array(a) => a.first().and_then(|x| x.as_u64()),
+                    v => v.as_u64(),
+                })
+                .unwrap_or(1) as usize,
+            head_dim_global: u("attention.key_length").context("key_length")? as usize,
+            head_dim_swa: u("attention.key_length_swa").context("key_length_swa")? as usize,
+            intermediate: match g.arch_key("feed_forward_length") {
+                Some(tllm_gguf::Value::Array(a)) => a.first().and_then(|x| x.as_u64()).unwrap_or(0),
+                Some(v) => v.as_u64().unwrap_or(0),
+                None => 0,
+            } as usize,
+            vocab: u("vocab_size")
+                .or_else(|| g.get("tokenizer.ggml.tokens").and_then(|v| v.as_array()).map(|a| a.len() as u64))
+                .context("vocab_size")? as usize,
+            sliding_window: u("attention.sliding_window").unwrap_or(512) as u32,
+            rope_base_global: f("rope.freq_base").unwrap_or(1_000_000.0),
+            rope_base_swa: f("rope.freq_base_swa").unwrap_or(10_000.0),
+            eps: f("attention.layer_norm_rms_epsilon").unwrap_or(1e-6) as f32,
+            final_softcap: f("final_logit_softcapping").unwrap_or(0.0) as f32,
+            own_kv_layers: n_layers.saturating_sub(shared),
+            is_swa,
+        })
+    }
+
+    fn head_dim(&self, il: usize) -> usize {
+        if self.is_swa[il] {
+            self.head_dim_swa
+        } else {
+            self.head_dim_global
+        }
+    }
+}
+
+struct LayerWeights {
+    attn_norm: CudaSlice<f32>,
+    wq: CudaSlice<u8>,
+    wk: CudaSlice<u8>,
+    wv: CudaSlice<u8>,
+    wo: CudaSlice<u8>,
+    q_norm: CudaSlice<f32>,
+    k_norm: CudaSlice<f32>,
+    post_attn_norm: CudaSlice<f32>,
+    ffn_norm: CudaSlice<f32>,
+    ffn_gate: CudaSlice<u8>,
+    ffn_up: CudaSlice<u8>,
+    ffn_down: CudaSlice<u8>,
+    post_ffw_norm: CudaSlice<f32>,
+    ple_inp_gate: CudaSlice<u8>,
+    ple_proj: CudaSlice<u8>,
+    ple_post_norm: CudaSlice<f32>,
+    out_scale: f32,
+}
+
+/// Loaded Gemma 4 model, bound to one GPU.
+pub struct GemmaBackend {
+    cfg: GemmaConfig,
+    k: Kernels,
+    s: Arc<CudaStream>,
+    layers: Vec<LayerWeights>,
+    output_norm: CudaSlice<f32>,
+    token_embd_gpu: CudaSlice<u8>, // Q8_0 [vocab, hidden] for the tied LM head
+    // host-side tables (mmap kept alive) for embedding gather + PLE:
+    g: Gguf,
+    per_layer_proj_norm: Vec<f32>, // [n_ple]
+}
+
+/// Dequantize `n` values of a Q8_0 row from raw bytes (34 B/block: f16 scale + 32 i8).
+fn dequant_q8_0_row(bytes: &[u8], n: usize) -> Vec<f32> {
+    let mut out = vec![0f32; n];
+    let nb = n / 32;
+    for b in 0..nb {
+        let blk = &bytes[b * 34..b * 34 + 34];
+        let scale = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        for i in 0..32 {
+            out[b * 32 + i] = scale * (blk[2 + i] as i8 as f32);
+        }
+    }
+    out
+}
+
+impl GemmaBackend {
+    pub fn load(path: impl AsRef<std::path::Path>, ordinal: usize, cfg: GemmaConfig) -> Result<GemmaBackend> {
+        let ctx = CudaContext::new(ordinal).context("create CUDA context")?;
+        let k = Kernels::load(&ctx)?;
+        let s = ctx.default_stream();
+        let g = Gguf::open(&path)?;
+
+        // Upload a Q8_0 weight tensor's raw bytes; verify it's Q8_0 and 2-D [n_in, n_out].
+        let q8 = |name: &str| -> Result<CudaSlice<u8>> {
+            let t = g.tensor(name)?;
+            if t.ty != GgmlType::Q8_0 {
+                bail!("{name}: expected Q8_0, got {:?}", t.ty);
+            }
+            Ok(s.clone_htod(g.tensor_bytes(t)?)?)
+        };
+        // Upload an F32 norm/scalar tensor.
+        let f32t = |name: &str| -> Result<(CudaSlice<f32>, Vec<f32>)> {
+            let t = g.tensor(name)?;
+            if t.ty != GgmlType::F32 {
+                bail!("{name}: expected F32, got {:?}", t.ty);
+            }
+            let v: Vec<f32> =
+                g.tensor_bytes(t)?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            Ok((s.clone_htod(&v)?, v))
+        };
+
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        for i in 0..cfg.n_layers {
+            let p = format!("blk.{i}");
+            let out_scale = f32t(&format!("{p}.layer_output_scale.weight")).map(|(_, v)| v.first().copied().unwrap_or(1.0)).unwrap_or(1.0);
+            layers.push(LayerWeights {
+                attn_norm: f32t(&format!("{p}.attn_norm.weight"))?.0,
+                wq: q8(&format!("{p}.attn_q.weight"))?,
+                wk: q8(&format!("{p}.attn_k.weight"))?,
+                wv: q8(&format!("{p}.attn_v.weight"))?,
+                wo: q8(&format!("{p}.attn_output.weight"))?,
+                q_norm: f32t(&format!("{p}.attn_q_norm.weight"))?.0,
+                k_norm: f32t(&format!("{p}.attn_k_norm.weight"))?.0,
+                post_attn_norm: f32t(&format!("{p}.post_attention_norm.weight"))?.0,
+                ffn_norm: f32t(&format!("{p}.ffn_norm.weight"))?.0,
+                ffn_gate: q8(&format!("{p}.ffn_gate.weight"))?,
+                ffn_up: q8(&format!("{p}.ffn_up.weight"))?,
+                ffn_down: q8(&format!("{p}.ffn_down.weight"))?,
+                post_ffw_norm: f32t(&format!("{p}.post_ffw_norm.weight"))?.0,
+                ple_inp_gate: q8(&format!("{p}.inp_gate.weight"))?,
+                ple_proj: q8(&format!("{p}.proj.weight"))?,
+                ple_post_norm: f32t(&format!("{p}.per_layer_post_norm.weight")).or_else(|_| f32t(&format!("{p}.post_norm.weight")))?.0,
+                out_scale,
+            });
+        }
+
+        let output_norm = f32t("output_norm.weight")?.0;
+        let token_embd_gpu = q8("token_embd.weight")?;
+        let per_layer_proj_norm = f32t("per_layer_proj_norm.weight")?.1;
+
+        Ok(GemmaBackend { cfg, k, s, layers, output_norm, token_embd_gpu, g, per_layer_proj_norm })
+    }
+
+    /// Logits for the final token of `tokens` (prefill). Shape `[vocab]`.
+    pub fn prefill_last_logits(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let all = self.prefill_logits(tokens)?;
+        let t = tokens.len() - 1;
+        Ok(all[t * self.cfg.vocab..(t + 1) * self.cfg.vocab].to_vec())
+    }
+
+    /// Logits for every token (`[n_tokens, vocab]`, row-major).
+    pub fn prefill_logits(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let c = &self.cfg;
+        if tokens.is_empty() {
+            bail!("empty input");
+        }
+        let (h, nql, nkv) = (c.hidden, c.n_q_heads, c.n_kv_heads);
+        let t_n = tokens.len();
+        let s = &self.s;
+        let k = &self.k;
+        let (m, hu, iu) = (t_n as u32, h as u32, c.intermediate as u32);
+
+        // --- 1. input embedding: host-gather token_embd (Q8_0), * sqrt(hidden) ---
+        let embd = self.g.tensor("token_embd.weight")?;
+        let embd_bytes = self.g.tensor_bytes(embd)?;
+        let row_q8 = (h / 32) * 34;
+        let embd_scale = (h as f32).sqrt();
+        let mut x_host = vec![0f32; t_n * h];
+        for (ti, &tok) in tokens.iter().enumerate() {
+            if tok as usize >= c.vocab {
+                bail!("token {tok} >= vocab {}", c.vocab);
+            }
+            let row = &embd_bytes[tok as usize * row_q8..(tok as usize + 1) * row_q8];
+            let d = dequant_q8_0_row(row, h);
+            for j in 0..h {
+                x_host[ti * h + j] = d[j] * embd_scale;
+            }
+        }
+        let mut x = s.clone_htod(&x_host)?;
+
+        // --- 0. Per-Layer Embeddings precompute → one [t_n, n_ple] buffer per layer ---
+        let ple_layers = self.build_ple(tokens, &x)?;
+
+        // --- RoPE tables per layer type ---
+        let rope_freqs = self.rope_freqs_global()?;
+        let (cos_g, sin_g) = rope_neox_tables(t_n, c.head_dim_global, c.rope_base_global, Some(&rope_freqs));
+        let (cos_s, sin_s) = rope_neox_tables(t_n, c.head_dim_swa, c.rope_base_swa, None);
+        let (cos_g, sin_g) = (s.clone_htod(&cos_g)?, s.clone_htod(&sin_g)?);
+        let (cos_s, sin_s) = (s.clone_htod(&cos_s)?, s.clone_htod(&sin_s)?);
+
+        let ones = s.clone_htod(&vec![1f32; c.head_dim_global.max(c.head_dim_swa)])?;
+
+        // scratch (sized to the max head dim / intermediate)
+        let hd_max = c.head_dim_global;
+        let mut normed = s.alloc_zeros::<f32>(t_n * h)?;
+        let mut q = s.alloc_zeros::<f32>(t_n * nql * hd_max)?;
+        let mut kbuf = s.alloc_zeros::<f32>(t_n * nkv * hd_max)?;
+        let mut vbuf = s.alloc_zeros::<f32>(t_n * nkv * hd_max)?;
+        let mut attn = s.alloc_zeros::<f32>(t_n * nql * hd_max)?;
+        let mut o = s.alloc_zeros::<f32>(t_n * h)?;
+        let mut gate = s.alloc_zeros::<f32>(t_n * c.intermediate)?;
+        let mut up = s.alloc_zeros::<f32>(t_n * c.intermediate)?;
+        let mut down = s.alloc_zeros::<f32>(t_n * h)?;
+        let mut pe = s.alloc_zeros::<f32>(t_n * c.n_ple)?;
+        let mut pe_proj = s.alloc_zeros::<f32>(t_n * h)?;
+
+        // KV of layers that shared layers read (source is always own_kv_layers-2 (swa) or -1 (global)).
+        let src_swa = c.own_kv_layers - 2;
+        let src_global = c.own_kv_layers - 1;
+        let mut saved_kv: Vec<Option<(CudaSlice<f32>, CudaSlice<f32>)>> = (0..c.n_layers).map(|_| None).collect();
+
+        for il in 0..c.n_layers {
+            let hd = c.head_dim(il);
+            let swa = c.is_swa[il];
+            let (cos, sin) = if swa { (&cos_s, &sin_s) } else { (&cos_g, &sin_g) };
+            let window = if swa { c.sliding_window } else { 0 };
+            let lw = &self.layers[il];
+            let q_cols = (nql * hd) as u32;
+            let kv_cols = (nkv * hd) as u32;
+
+            // --- attention ---
+            k.rms_norm(&mut normed, &x, &lw.attn_norm, c.eps, m, hu)?;
+            k.gemm_q8_0(&mut q, &lw.wq, &normed, m, hu, q_cols)?;
+            // qk-norm over head_dim: treat Q as [t_n*nql, hd] rows.
+            k.rms_norm_inplace(&mut q, &lw.q_norm, c.eps, (t_n * nql) as u32, hd as u32)?;
+            k.rope_neox(&mut q, cos, sin, m, nql as u32, hd as u32)?;
+
+            if il < c.own_kv_layers {
+                k.gemm_q8_0(&mut kbuf, &lw.wk, &normed, m, hu, kv_cols)?;
+                k.gemm_q8_0(&mut vbuf, &lw.wv, &normed, m, hu, kv_cols)?;
+                k.rms_norm_inplace(&mut kbuf, &lw.k_norm, c.eps, (t_n * nkv) as u32, hd as u32)?;
+                k.rms_norm_inplace(&mut vbuf, &ones, c.eps, (t_n * nkv) as u32, hd as u32)?; // v-norm, no weight
+                k.rope_neox(&mut kbuf, cos, sin, m, nkv as u32, hd as u32)?;
+                if il == src_swa || il == src_global {
+                    // Persist exactly this layer's valid KV range (kbuf/vbuf are max-head-dim sized).
+                    let n = t_n * nkv * hd;
+                    let kh = s.clone_dtoh(&kbuf)?;
+                    let vh = s.clone_dtoh(&vbuf)?;
+                    saved_kv[il] = Some((s.clone_htod(&kh[..n])?, s.clone_htod(&vh[..n])?));
+                }
+                k.attn_gqa_window(&mut attn, &q, &kbuf, &vbuf, m, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+            } else {
+                let src = if swa { src_swa } else { src_global };
+                let (ks, vs) = saved_kv[src].as_ref().context("missing shared KV source")?;
+                k.attn_gqa_window(&mut attn, &q, ks, vs, m, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+            }
+            k.gemm_q8_0(&mut o, &lw.wo, &attn, m, q_cols, hu)?; // wo: n_in = nql*hd
+            k.rms_norm_inplace(&mut o, &lw.post_attn_norm, c.eps, m, hu)?; // post-attn norm before residual
+            k.add_assign(&mut x, &o, (t_n * h) as u32)?; // attn_out = o + x; x now holds attn_out
+
+            // --- FFN (GeGLU, tanh gelu) ---
+            k.rms_norm(&mut normed, &x, &lw.ffn_norm, c.eps, m, hu)?;
+            k.gemm_q8_0(&mut gate, &lw.ffn_gate, &normed, m, hu, iu)?;
+            k.gemm_q8_0(&mut up, &lw.ffn_up, &normed, m, hu, iu)?;
+            k.gelu_tanh_inplace(&mut gate, (t_n * c.intermediate) as u32)?;
+            k.mul_assign(&mut gate, &up, (t_n * c.intermediate) as u32)?;
+            k.gemm_q8_0(&mut down, &lw.ffn_down, &gate, m, iu, hu)?;
+            k.rms_norm_inplace(&mut down, &lw.post_ffw_norm, c.eps, m, hu)?; // post-ffn norm before residual
+            k.add_assign(&mut x, &down, (t_n * h) as u32)?; // cur = down + attn_out
+
+            // --- per-layer embedding injection ---
+            // pe = gelu(inp_gate @ cur) * ple_layers[il]; cur += proj_norm(ple_proj @ pe)
+            k.gemm_q8_0(&mut pe, &lw.ple_inp_gate, &x, m, hu, c.n_ple as u32)?;
+            k.gelu_tanh_inplace(&mut pe, (t_n * c.n_ple) as u32)?;
+            k.mul_assign(&mut pe, &ple_layers[il], (t_n * c.n_ple) as u32)?;
+            k.gemm_q8_0(&mut pe_proj, &lw.ple_proj, &pe, m, c.n_ple as u32, hu)?;
+            k.rms_norm_inplace(&mut pe_proj, &lw.ple_post_norm, c.eps, m, hu)?;
+            k.add_assign(&mut x, &pe_proj, (t_n * h) as u32)?; // cur = pe_in + proj
+
+            // --- per-layer output scale ---
+            if (lw.out_scale - 1.0).abs() > f32::EPSILON {
+                k.scale(&mut x, lw.out_scale, (t_n * h) as u32)?;
+            }
+        }
+
+        // --- head: output_norm, tied LM head, final softcap ---
+        k.rms_norm(&mut normed, &x, &self.output_norm, c.eps, m, hu)?;
+        let mut logits = s.alloc_zeros::<f32>(t_n * c.vocab)?;
+        k.gemm_q8_0(&mut logits, &self.token_embd_gpu, &normed, m, hu, c.vocab as u32)?;
+        if c.final_softcap > 0.0 {
+            k.softcap(&mut logits, c.final_softcap, (t_n * c.vocab) as u32)?;
+        }
+        s.synchronize()?;
+        Ok(s.clone_dtoh(&logits)?)
+    }
+
+    /// Load `rope_freqs.weight` (proportional-rope per-dim factors for global layers). The
+    /// tensor is duplicated across global layers; take the first one present.
+    fn rope_freqs_global(&self) -> Result<Vec<f32>> {
+        for il in 0..self.cfg.n_layers {
+            let name = format!("blk.{il}.rope_freqs.weight");
+            if self.g.has_tensor(&name) {
+                let t = self.g.tensor(&name)?;
+                return Ok(self.g.tensor_bytes(t)?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect());
+            }
+        }
+        // no proportional rope → neutral factors
+        Ok(vec![1.0; self.cfg.head_dim_global / 2])
+    }
+
+    /// Build the per-layer-input embeddings, one `[t_n, n_ple]` device buffer per layer.
+    /// ple[t, il, :] = rms_norm(model_proj @ x)[t,il] * (proj_norm/√2) + sqrt(n_ple)/√2 * tok_ple[t,il].
+    fn build_ple(&self, tokens: &[u32], x: &CudaSlice<f32>) -> Result<Vec<CudaSlice<f32>>> {
+        let c = &self.cfg;
+        let (h, np, nl) = (c.hidden, c.n_ple, c.n_layers);
+        let t_n = tokens.len();
+        let s = &self.s;
+
+        // proj = per_layer_model_proj @ x  → [t_n, np*nl]
+        let proj_w = self.g.tensor("per_layer_model_proj.weight")?;
+        if proj_w.ty != GgmlType::Q8_0 {
+            bail!("per_layer_model_proj must be Q8_0");
+        }
+        let proj_w_gpu = s.clone_htod(self.g.tensor_bytes(proj_w)?)?;
+        let mut proj = s.alloc_zeros::<f32>(t_n * np * nl)?;
+        self.k.gemm_q8_0(&mut proj, &proj_w_gpu, x, t_n as u32, h as u32, (np * nl) as u32)?;
+        // RMS-norm over the np dim with eps*hidden, weight = proj_norm/√2 (folded scales; see GEMMA4.md).
+        let proj_norm_scaled: Vec<f32> = self.per_layer_proj_norm.iter().map(|w| w / 2f32.sqrt()).collect();
+        let pn = s.clone_htod(&proj_norm_scaled)?;
+        self.k.rms_norm_inplace(&mut proj, &pn, c.eps * h as f32, (t_n * nl) as u32, np as u32)?;
+        let proj_host = s.clone_dtoh(&proj)?;
+
+        // tok_ple = per_layer_token_embd[tokens] (host Q8 dequant), * sqrt(np)/√2
+        let tok_ple_w = self.g.tensor("per_layer_token_embd.weight")?;
+        let tok_bytes = self.g.tensor_bytes(tok_ple_w)?;
+        let row_q8 = (np * nl / 32) * 34;
+        let tok_scale = (np as f32).sqrt() / 2f32.sqrt();
+
+        // Combine and split into per-layer [t_n, np] buffers.
+        // proj_host layout: [t_n, nl, np] (row = token, then nl*np). tok row: [nl, np] contiguous.
+        let mut per_layer: Vec<Vec<f32>> = (0..nl).map(|_| vec![0f32; t_n * np]).collect();
+        for (ti, &tok) in tokens.iter().enumerate() {
+            let row = &tok_bytes[tok as usize * row_q8..(tok as usize + 1) * row_q8];
+            let tok_ple = dequant_q8_0_row(row, np * nl);
+            for il in 0..nl {
+                for d in 0..np {
+                    let projv = proj_host[ti * nl * np + il * np + d];
+                    let tokv = tok_ple[il * np + d] * tok_scale;
+                    per_layer[il][ti * np + d] = projv + tokv;
+                }
+            }
+        }
+        per_layer.iter().map(|v| Ok(s.clone_htod(v)?)).collect()
+    }
+}

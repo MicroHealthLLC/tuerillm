@@ -137,6 +137,15 @@ pub fn silu_one(x: f32) -> f32 {
     x / (1.0 + expf(-x))
 }
 
+/// Tanh-approximation GELU (`gelu_pytorch_tanh`), matching ggml's `ggml_gelu`. Used by
+/// Gemma's GeGLU FFN and its per-layer-embedding gate.
+#[inline]
+pub fn gelu_tanh_one(x: f32) -> f32 {
+    const SQRT_2_OVER_PI: f32 = 0.797_884_560_803_015_1;
+    const COEF: f32 = 0.044_715;
+    0.5 * x * (1.0 + libm_tanhf(SQRT_2_OVER_PI * (x + COEF * x * x * x)))
+}
+
 /// NemoChonk FFN activation: `relu(x)^2`, with an optional tanh clamp.
 #[inline]
 pub fn squared_relu_clamped_one(x: f32, clamp: f32) -> f32 {

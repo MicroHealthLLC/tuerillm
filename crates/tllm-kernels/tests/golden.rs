@@ -241,3 +241,15 @@ fn dot_bf16_matches_ops() {
     let got = math::dot_bf16_row(&bytes, &x);
     assert!((got - want).abs() <= 1e-3 * (1.0 + want.abs()), "bf16 dot {got} vs {want}");
 }
+
+#[test]
+fn gelu_tanh_matches_reference() {
+    // tanh-approx GELU (ggml_gelu / gelu_pytorch_tanh), against an f64 reference.
+    let gelu_ref = |x: f64| 0.5 * x * (1.0 + (0.797_884_560_803_015_1 * (x + 0.044_715 * x * x * x)).tanh());
+    for i in -50..=50 {
+        let x = i as f32 * 0.2;
+        let got = math::gelu_tanh_one(x);
+        let want = gelu_ref(x as f64) as f32;
+        assert!((got - want).abs() <= 1e-4 * (1.0 + want.abs()), "gelu({x}): {got} vs {want}");
+    }
+}
