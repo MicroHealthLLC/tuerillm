@@ -44,6 +44,7 @@ pub struct Kernels {
     gemm_q8_0: CudaFunction,
     gemm_mxfp4: CudaFunction,
     gemm_bf16: CudaFunction,
+    gemm_bf16_tiled: CudaFunction,
     rope: CudaFunction,
     attn_causal: CudaFunction,
     l2norm_rows: CudaFunction,
@@ -72,6 +73,7 @@ impl Kernels {
             gemm_q8_0: f("gemm_q8_0_f32")?,
             gemm_mxfp4: f("gemm_mxfp4_f32")?,
             gemm_bf16: f("gemm_bf16_f32")?,
+            gemm_bf16_tiled: f("gemm_bf16_f32_tiled")?,
             rope: f("rope_interleaved_f32")?,
             attn_causal: f("attn_causal_f32")?,
             l2norm_rows: f("l2norm_rows_f32")?,
@@ -220,6 +222,30 @@ impl Kernels {
 
     /// Same as [`gemm_q8_0`](Self::gemm_q8_0) with BF16 weights (row stride `n_in*2`).
     pub fn gemm_bf16(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<()> {
+        // Shared-memory tiled: 16×16 block, one output per thread, grid over (n_out, m).
+        const T: u32 = 16;
+        let cfg = LaunchConfig {
+            grid_dim: (n_out.div_ceil(T), m.div_ceil(T), 1),
+            block_dim: (T, T, 1),
+            shared_mem_bytes: 0, // static .shared declared in the kernel
+        };
+        let mut lb = self.stream.launch_builder(&self.gemm_bf16_tiled);
+        lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Scalar one-thread-per-output BF16 GEMM (reference; the fast path is the tiled
+    /// kernel used by [`Self::gemm_bf16`]).
+    pub fn gemm_bf16_scalar(
         &self,
         y: &mut CudaSlice<f32>,
         w: &CudaSlice<u8>,

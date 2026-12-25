@@ -12,7 +12,7 @@
 //! norm / dequant ops. GEMV/GEMM and attention land next; they reuse [`math`] for their
 //! in-register dequant so the same golden tests cover them.
 #![cfg_attr(target_arch = "nvptx64", no_std)]
-#![cfg_attr(target_arch = "nvptx64", feature(abi_ptx, stdarch_nvptx))]
+#![cfg_attr(target_arch = "nvptx64", feature(abi_ptx, stdarch_nvptx, asm_experimental_arch))]
 
 pub mod math;
 
@@ -36,6 +36,77 @@ mod kernels {
     #[inline(always)]
     unsafe fn gid() -> u32 {
         _block_idx_x() as u32 * _block_dim_x() as u32 + _thread_idx_x() as u32
+    }
+
+    /// Pointer to this block's static shared-memory scratch (generic address space).
+    /// 4096 bytes — enough for two 16×16 f32 tiles (the tiled GEMM) with room to spare.
+    /// Call once per kernel: the inline asm declares the `.shared` buffer in the kernel
+    /// body, so a second inlined call would redeclare it.
+    #[inline(always)]
+    unsafe fn smem_f32() -> *mut f32 {
+        let p: u64;
+        core::arch::asm!(
+            ".shared .align 8 .b8 tllm_smem[4096];",
+            "cvta.shared.u64 {0}, tllm_smem;",
+            out(reg64) p,
+        );
+        p as *mut f32
+    }
+
+    /// Tile edge for [`gemm_bf16_f32_tiled`]; launch with a 16×16 block.
+    const GEMM_TILE: u32 = 16;
+
+    /// Shared-memory tiled `y[m,n_out] = x[m,n_in] · Wᵀ` with BF16 weights
+    /// (`w` is `[n_out, n_in]` row-major, 2 bytes/elem). Launch: block = (16,16,1),
+    /// grid = (ceil(n_out/16), ceil(m/16), 1). Each thread computes one output; each
+    /// 16×16 tile reuses every loaded value 16× from shared memory and loads coalesced,
+    /// versus the one-thread-per-output scalar path in [`gemm_bf16_f32`].
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemm_bf16_f32_tiled(
+        y: *mut f32,
+        w: *const u8,
+        x: *const f32,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        let t = GEMM_TILE;
+        let tx = _thread_idx_x() as u32;
+        let ty = _thread_idx_y() as u32;
+        let col = _block_idx_x() as u32 * t + tx; // output column (0..n_out)
+        let row = _block_idx_y() as u32 * t + ty; // output row (0..m)
+
+        let a_tile = smem_f32(); // As[ty*t + k_local] = x[row][k0+k_local]
+        let b_tile = a_tile.add((t * t) as usize); // Bs[k_local*t + tx] = W[col][k0+k_local]
+
+        let mut acc = 0.0f32;
+        let n_tiles = (n_in + t - 1) / t;
+        let mut kt = 0u32;
+        while kt < n_tiles {
+            let k0 = kt * t;
+            // Stage one A element (x[row][k0+tx]) and one B element (W[col][k0+ty]).
+            let a_k = k0 + tx;
+            *a_tile.add((ty * t + tx) as usize) =
+                if row < m && a_k < n_in { *x.add((row * n_in + a_k) as usize) } else { 0.0 };
+            let b_k = k0 + ty;
+            *b_tile.add((ty * t + tx) as usize) = if col < n_out && b_k < n_in {
+                let off = ((col * n_in + b_k) as usize) * 2;
+                math::bf16_bits_to_f32(*w.add(off) as u16 | ((*w.add(off + 1) as u16) << 8))
+            } else {
+                0.0
+            };
+            _syncthreads();
+            let mut kk = 0u32;
+            while kk < t {
+                acc += *a_tile.add((ty * t + kk) as usize) * *b_tile.add((kk * t + tx) as usize);
+                kk += 1;
+            }
+            _syncthreads();
+            kt += 1;
+        }
+        if row < m && col < n_out {
+            *y.add((row * n_out + col) as usize) = acc;
+        }
     }
 
     /// `out[i] = a[i] + b[i]`

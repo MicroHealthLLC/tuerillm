@@ -55,6 +55,14 @@ pub fn bf16_to_f32(lo: u8, hi: u8) -> f32 {
     bf16::from_le_bytes([lo, hi]).to_f32()
 }
 
+/// BF16 (as a raw 16-bit pattern) -> f32, exactly: bf16 is just the top 16 bits of an
+/// f32, so widen by 16 low zero bits. Faster than the `half` path and the same value
+/// (bf16 has no subnormals/NaN cases that differ here), which the golden test checks.
+#[inline]
+pub fn bf16_bits_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
 // --- GEMV row dot products (in-register dequant) -----------------------------
 //
 // A Linear `y = W x` computes, per output row `o`, the dot of the input vector `x`
