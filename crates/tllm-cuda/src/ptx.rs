@@ -61,6 +61,7 @@ pub struct Kernels {
     gemm_bf16_reg: CudaFunction,
     rope: CudaFunction,
     attn_causal: CudaFunction,
+    attn_online: CudaFunction,
     l2norm_rows: CudaFunction,
 }
 
@@ -92,6 +93,7 @@ impl Kernels {
             gemm_bf16_reg: f("gemm_bf16_f32_reg")?,
             rope: f("rope_interleaved_f32")?,
             attn_causal: f("attn_causal_f32")?,
+            attn_online: f("attn_online_f32")?,
             l2norm_rows: f("l2norm_rows_f32")?,
         })
     }
@@ -323,9 +325,15 @@ impl Kernels {
         head_dim: u32,
         scale: f32,
     ) -> Result<()> {
-        let mut lb = self.stream.launch_builder(&self.attn_causal);
+        // Parallel online-softmax: one block per (query, head), head_dim threads.
+        let cfg = LaunchConfig {
+            grid_dim: (n_tokens, n_heads, 1),
+            block_dim: (head_dim, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut lb = self.stream.launch_builder(&self.attn_online);
         lb.arg(out).arg(q).arg(k).arg(v).arg(&n_tokens).arg(&n_heads).arg(&head_dim).arg(&scale);
-        unsafe { lb.launch(grid(n_tokens * n_heads)) }?;
+        unsafe { lb.launch(cfg) }?;
         Ok(())
     }
 

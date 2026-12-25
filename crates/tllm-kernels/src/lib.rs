@@ -604,6 +604,67 @@ mod kernels {
         }
     }
 
+    /// Parallel causal attention, one **block** per (query token, head) with `head_dim`
+    /// threads (thread `d` owns output dim `d`), vs the one-thread-per-query scalar
+    /// [`attn_causal_f32`]. Online (numerically stable) softmax: for each key `j ≤ t` the
+    /// block reduces the q·k dot in shared memory, then every thread rescales its running
+    /// accumulator — so the head_dim dot and the per-dim V accumulation are parallel and
+    /// the many queries run as concurrent blocks. `head_dim` must be a power of two ≤ 1024
+    /// and is the block width. Layout `[n_tokens, n_heads, head_dim]`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn attn_online_f32(
+        out: *mut f32,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        n_tokens: u32,
+        n_heads: u32,
+        head_dim: u32,
+        scale: f32,
+    ) {
+        let t = _block_idx_x() as u32; // query token
+        let h = _block_idx_y() as u32; // head
+        let d = _thread_idx_x() as u32; // dim within head
+        if t >= n_tokens || h >= n_heads || d >= head_dim {
+            return;
+        }
+        let hd = head_dim as usize;
+        let stride = (n_heads * head_dim) as usize;
+        let q_off = t as usize * stride + h as usize * head_dim as usize;
+        let qv = *q.add(q_off + d as usize);
+
+        let red = smem_f32(); // head_dim-wide reduction scratch
+        let mut acc = 0.0f32; // this thread's output dim
+        let mut m = f32::NEG_INFINITY;
+        let mut l = 0.0f32;
+
+        let mut j = 0u32;
+        while j <= t {
+            let kv_off = j as usize * stride + h as usize * head_dim as usize;
+            *red.add(d as usize) = qv * *k.add(kv_off + d as usize);
+            _syncthreads();
+            // tree-reduce the dot into red[0] (head_dim is a power of two)
+            let mut step = head_dim >> 1;
+            while step > 0 {
+                if d < step {
+                    *red.add(d as usize) += *red.add((d + step) as usize);
+                }
+                _syncthreads();
+                step >>= 1;
+            }
+            let s = *red.add(0) * scale;
+            let m_new = if s > m { s } else { m };
+            let corr = math::expf(m - m_new);
+            let p = math::expf(s - m_new);
+            l = l * corr + p;
+            acc = acc * corr + p * *v.add(kv_off + d as usize);
+            m = m_new;
+            _syncthreads(); // before the next key overwrites red[d]
+            j += 1;
+        }
+        *out.add(q_off + d as usize) = acc / l;
+    }
+
     /// L2-normalize each row of `x` (`n_rows × dim`) in place, one thread per row.
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn l2norm_rows_f32(x: *mut f32, n_rows: u32, dim: u32) {
