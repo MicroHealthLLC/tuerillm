@@ -1,0 +1,233 @@
+//! Minimal zero-copy safetensors reader.
+//!
+//! Some models TueriLLM serves ship as safetensors rather than GGUF — the Mistral
+//! Multimodal Embed tower, for one (small enough that quantizing to GGUF buys nothing,
+//! so it stays BF16). The format is simple and we only need to *read* it:
+//!
+//! ```text
+//! [u64 LE header_len][header_len bytes of JSON][tensor data]
+//! ```
+//!
+//! The JSON maps `name -> { dtype, shape, data_offsets: [begin, end] }`, with offsets
+//! relative to the start of the data section. A `__metadata__` string map may also be
+//! present. We mmap the file and hand out byte slices into it — no copies, like the GGUF
+//! reader.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use memmap2::Mmap;
+use serde::Deserialize;
+
+/// safetensors dtypes we understand (the ones that actually appear in the weights we load).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dtype {
+    F64,
+    F32,
+    F16,
+    BF16,
+    I64,
+    I32,
+    I16,
+    I8,
+    U8,
+    Bool,
+}
+
+impl Dtype {
+    fn parse(s: &str) -> Result<Dtype> {
+        Ok(match s {
+            "F64" => Dtype::F64,
+            "F32" => Dtype::F32,
+            "F16" => Dtype::F16,
+            "BF16" => Dtype::BF16,
+            "I64" => Dtype::I64,
+            "I32" => Dtype::I32,
+            "I16" => Dtype::I16,
+            "I8" => Dtype::I8,
+            "U8" => Dtype::U8,
+            "BOOL" => Dtype::Bool,
+            o => bail!("unsupported safetensors dtype {o}"),
+        })
+    }
+
+    /// Bytes per element.
+    pub fn size(self) -> usize {
+        match self {
+            Dtype::F64 | Dtype::I64 => 8,
+            Dtype::F32 | Dtype::I32 => 4,
+            Dtype::F16 | Dtype::BF16 | Dtype::I16 => 2,
+            Dtype::I8 | Dtype::U8 | Dtype::Bool => 1,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawEntry {
+    dtype: String,
+    shape: Vec<usize>,
+    data_offsets: [usize; 2],
+}
+
+/// One tensor: its dtype, shape, and a slice of the mmap holding its bytes.
+pub struct TensorView<'a> {
+    pub dtype: Dtype,
+    pub shape: Vec<usize>,
+    pub data: &'a [u8],
+}
+
+impl TensorView<'_> {
+    /// Number of elements (product of the shape).
+    pub fn numel(&self) -> usize {
+        self.shape.iter().product()
+    }
+}
+
+struct Entry {
+    dtype: Dtype,
+    shape: Vec<usize>,
+    begin: usize,
+    end: usize,
+}
+
+/// A memory-mapped safetensors file.
+pub struct SafeTensors {
+    _mmap: Mmap,
+    data: *const u8,
+    data_len: usize,
+    entries: BTreeMap<String, Entry>,
+    pub metadata: BTreeMap<String, String>,
+}
+
+// The raw pointer is into the owned mmap, which lives as long as the struct; access is
+// read-only and the mmap is not moved.
+unsafe impl Send for SafeTensors {}
+unsafe impl Sync for SafeTensors {}
+
+impl SafeTensors {
+    pub fn open(path: impl AsRef<Path>) -> Result<SafeTensors> {
+        let path = path.as_ref();
+        let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+        // SAFETY: we only read the mapping, and keep it alive in the returned struct.
+        let mmap = unsafe { Mmap::map(&file) }.with_context(|| format!("mmap {}", path.display()))?;
+        Self::from_mmap(mmap)
+    }
+
+    fn from_mmap(mmap: Mmap) -> Result<SafeTensors> {
+        let bytes: &[u8] = &mmap;
+        if bytes.len() < 8 {
+            bail!("file too small to be safetensors");
+        }
+        let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        let header_end = 8usize.checked_add(header_len).context("header length overflow")?;
+        if header_end > bytes.len() {
+            bail!("safetensors header ({header_len} B) exceeds file size");
+        }
+        let header: BTreeMap<String, serde_json::Value> =
+            serde_json::from_slice(&bytes[8..header_end]).context("parse safetensors header JSON")?;
+
+        let data_len = bytes.len() - header_end;
+        let mut entries = BTreeMap::new();
+        let mut metadata = BTreeMap::new();
+        for (name, val) in header {
+            if name == "__metadata__" {
+                if let Ok(m) = serde_json::from_value::<BTreeMap<String, String>>(val) {
+                    metadata = m;
+                }
+                continue;
+            }
+            let e: RawEntry = serde_json::from_value(val).with_context(|| format!("tensor entry {name}"))?;
+            let dtype = Dtype::parse(&e.dtype)?;
+            let [begin, end] = e.data_offsets;
+            if begin > end || end > data_len {
+                bail!("tensor {name} offsets [{begin},{end}] out of range (data {data_len} B)");
+            }
+            let expected = e.shape.iter().product::<usize>() * dtype.size();
+            if end - begin != expected {
+                bail!("tensor {name}: {} bytes for shape {:?}/{:?}, expected {expected}", end - begin, e.shape, dtype);
+            }
+            entries.insert(name, Entry { dtype, shape: e.shape, begin, end });
+        }
+
+        // SAFETY: data region is within the mapping; pointer stays valid while mmap is held.
+        let data = unsafe { bytes.as_ptr().add(header_end) };
+        Ok(SafeTensors { _mmap: mmap, data, data_len, entries, metadata })
+    }
+
+    /// Tensor names, sorted.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+
+    /// A view of one tensor, or an error naming the missing tensor.
+    pub fn tensor(&self, name: &str) -> Result<TensorView<'_>> {
+        let e = self.entries.get(name).with_context(|| format!("tensor {name} not in safetensors"))?;
+        debug_assert!(e.end <= self.data_len);
+        // SAFETY: [begin,end] was bounds-checked against data_len at open().
+        let data = unsafe { std::slice::from_raw_parts(self.data.add(e.begin), e.end - e.begin) };
+        Ok(TensorView { dtype: e.dtype, shape: e.shape.clone(), data })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use half::bf16;
+
+    fn write_tmp(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("tllm-st-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.safetensors"));
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    #[test]
+    fn reads_bf16_and_shapes() {
+        // Two tensors: w [2,3] BF16, b [3] F32.
+        let w: Vec<f32> = vec![1.0, -2.0, 0.5, 3.0, 4.0, -1.0];
+        let wb: Vec<u8> = w.iter().flat_map(|&x| bf16::from_f32(x).to_le_bytes()).collect();
+        let bb: Vec<u8> = [10.0f32, 20.0, 30.0].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let header = format!(
+            r#"{{"__metadata__":{{"format":"pt"}},"w":{{"dtype":"BF16","shape":[2,3],"data_offsets":[0,{}]}},"b":{{"dtype":"F32","shape":[3],"data_offsets":[{},{}]}}}}"#,
+            wb.len(),
+            wb.len(),
+            wb.len() + bb.len()
+        );
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.extend_from_slice(&wb);
+        file.extend_from_slice(&bb);
+
+        let st = SafeTensors::open(write_tmp("good", &file)).unwrap();
+        assert_eq!(st.names().collect::<Vec<_>>(), vec!["b", "w"]);
+        assert_eq!(st.metadata.get("format").map(String::as_str), Some("pt"));
+
+        let tw = st.tensor("w").unwrap();
+        assert_eq!(tw.dtype, Dtype::BF16);
+        assert_eq!(tw.shape, vec![2, 3]);
+        assert_eq!(tw.numel(), 6);
+        let back: Vec<f32> =
+            tw.data.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect();
+        assert_eq!(back, w);
+
+        let tb = st.tensor("b").unwrap();
+        assert_eq!(tb.dtype, Dtype::F32);
+        assert_eq!(tb.data.len(), 12);
+        assert!(st.tensor("missing").is_err());
+    }
+
+    #[test]
+    fn rejects_bad_offsets() {
+        let header = r#"{"x":{"dtype":"F32","shape":[4],"data_offsets":[0,999]}}"#;
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.extend_from_slice(&[0u8; 16]);
+        assert!(SafeTensors::open(write_tmp("bad", &file)).is_err());
+    }
+}

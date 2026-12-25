@@ -32,6 +32,8 @@ pub struct Kernels {
     stream: Arc<CudaStream>,
     add: CudaFunction,
     mul: CudaFunction,
+    add_assign: CudaFunction,
+    mul_assign: CudaFunction,
     softcap: CudaFunction,
     silu: CudaFunction,
     sqrelu: CudaFunction,
@@ -58,6 +60,8 @@ impl Kernels {
             stream: ctx.default_stream(),
             add: f("add_f32")?,
             mul: f("mul_f32")?,
+            add_assign: f("add_assign_f32")?,
+            mul_assign: f("mul_assign_f32")?,
             softcap: f("softcap_f32")?,
             silu: f("silu_f32")?,
             sqrelu: f("sqrelu_f32")?,
@@ -90,6 +94,22 @@ impl Kernels {
     pub fn mul(&self, out: &mut CudaSlice<f32>, a: &CudaSlice<f32>, b: &CudaSlice<f32>, n: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.mul);
         lb.arg(out).arg(a).arg(b).arg(&n);
+        unsafe { lb.launch(grid(n)) }?;
+        Ok(())
+    }
+
+    /// `x += y`, in place (residual add).
+    pub fn add_assign(&self, x: &mut CudaSlice<f32>, y: &CudaSlice<f32>, n: u32) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.add_assign);
+        lb.arg(x).arg(y).arg(&n);
+        unsafe { lb.launch(grid(n)) }?;
+        Ok(())
+    }
+
+    /// `x *= y`, in place (SwiGLU gate·up).
+    pub fn mul_assign(&self, x: &mut CudaSlice<f32>, y: &CudaSlice<f32>, n: u32) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.mul_assign);
+        lb.arg(x).arg(y).arg(&n);
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }

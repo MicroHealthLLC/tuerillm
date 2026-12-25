@@ -58,6 +58,26 @@ mod kernels {
         }
     }
 
+    /// `x[i] += y[i]` (residual add, in place).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn add_assign_f32(x: *mut f32, y: *const f32, n: u32) {
+        let i = gid();
+        if i < n {
+            let i = i as isize;
+            *x.offset(i) += *y.offset(i);
+        }
+    }
+
+    /// `x[i] *= y[i]` (SwiGLU gate·up, in place).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn mul_assign_f32(x: *mut f32, y: *const f32, n: u32) {
+        let i = gid();
+        if i < n {
+            let i = i as isize;
+            *x.offset(i) *= *y.offset(i);
+        }
+    }
+
     /// In-place logit/attention soft-cap `cap * tanh(x/cap)`.
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn softcap_f32(x: *mut f32, cap: f32, n: u32) {

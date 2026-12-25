@@ -11,6 +11,7 @@ pub mod gpu;
 pub mod kv;
 pub mod ops;
 pub mod planner;
+pub mod safetensors;
 pub mod sampler;
 pub mod scheduler;
 pub mod template;

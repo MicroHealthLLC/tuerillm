@@ -11,7 +11,8 @@ tllm-core.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 cudarc.workspace = true
+half.workspace = true
 
 [dev-dependencies]
-# GPU-gated equivalence tests (ptx::gpu_tests) compare against tllm_core::ops.
-half.workspace = true
+# examples/embed_run.rs reads/writes token-id and embedding JSON
+serde_json.workspace = true

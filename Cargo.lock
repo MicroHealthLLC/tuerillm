@@ -2173,6 +2173,7 @@ dependencies = [
  "anyhow",
  "fancy-regex",
  "half",
+ "memmap2",
  "minijinja",
  "minijinja-contrib",
  "serde",
@@ -2192,6 +2193,7 @@ dependencies = [
  "anyhow",
  "cudarc",
  "half",
+ "serde_json",
  "tllm-core",
  "tracing",
 ]
