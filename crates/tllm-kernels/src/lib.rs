@@ -254,4 +254,121 @@ mod kernels {
         let x_row = core::slice::from_raw_parts(x.add(r * n_in as usize), n_in as usize);
         *y.add(r * n_out as usize + o) = math::dot_bf16_row(w_row, x_row);
     }
+
+    // --- RoPE + attention (roadmap step 4, dense/prefill form) ------------------------
+    //
+    // Correctness-first and single-sequence (no paged KV / GQA / sliding window yet — those
+    // generalize this for the chat models). `x`, `q`, `k`, `v`, `out` are laid out
+    // `[n_tokens, n_heads, head_dim]`, row-major. Interleaved RoPE matches the Mistral
+    // family. Attention is causal with an online (numerically stable) softmax.
+
+    /// In-place interleaved RoPE on a `[n_tokens, n_heads, head_dim]` tensor. `cos`/`sin`
+    /// are `[n_tokens, head_dim/2]`, precomputed on the host. One thread per rotated pair.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn rope_interleaved_f32(
+        x: *mut f32,
+        cos: *const f32,
+        sin: *const f32,
+        n_tokens: u32,
+        n_heads: u32,
+        head_dim: u32,
+    ) {
+        let i = gid();
+        let half = head_dim / 2;
+        if i >= n_tokens * n_heads * half {
+            return;
+        }
+        let per_tok = n_heads * half;
+        let t = i / per_tok;
+        let rem = i % per_tok;
+        let h = rem / half;
+        let kk = rem % half;
+        let base = (t * n_heads * head_dim + h * head_dim + 2 * kk) as isize;
+        let cs = (t * half + kk) as isize;
+        let c = *cos.offset(cs);
+        let s = *sin.offset(cs);
+        let (y0, y1) = math::rope_pair(*x.offset(base), *x.offset(base + 1), c, s);
+        *x.offset(base) = y0;
+        *x.offset(base + 1) = y1;
+    }
+
+    /// Causal multi-head attention for one sequence: `out[t,h] = softmax(q_t·K≤t * scale) V`.
+    /// One thread per (query token, head). `head_dim <= 128`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn attn_causal_f32(
+        out: *mut f32,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        n_tokens: u32,
+        n_heads: u32,
+        head_dim: u32,
+        scale: f32,
+    ) {
+        let i = gid();
+        if i >= n_tokens * n_heads {
+            return;
+        }
+        let t = i / n_heads;
+        let h = i % n_heads;
+        let hd = head_dim as usize;
+        let stride = (n_heads * head_dim) as usize;
+        let q_off = t as usize * stride + h as usize * head_dim as usize;
+
+        let mut acc = [0.0f32; 128];
+        let mut m = f32::NEG_INFINITY;
+        let mut l = 0.0f32;
+        let mut j = 0u32;
+        while j <= t {
+            let kv_off = j as usize * stride + h as usize * head_dim as usize;
+            let mut dot = 0.0f32;
+            let mut d = 0usize;
+            while d < hd {
+                dot += *q.add(q_off + d) * *k.add(kv_off + d);
+                d += 1;
+            }
+            let s = dot * scale;
+            let m_new = if s > m { s } else { m };
+            let corr = math::expf(m - m_new);
+            let p = math::expf(s - m_new);
+            l = l * corr + p;
+            let mut d = 0usize;
+            while d < hd {
+                acc[d] = acc[d] * corr + p * *v.add(kv_off + d);
+                d += 1;
+            }
+            m = m_new;
+            j += 1;
+        }
+        let inv = 1.0 / l;
+        let mut d = 0usize;
+        while d < hd {
+            *out.add(q_off + d) = acc[d] * inv;
+            d += 1;
+        }
+    }
+
+    /// L2-normalize each row of `x` (`n_rows × dim`) in place, one thread per row.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn l2norm_rows_f32(x: *mut f32, n_rows: u32, dim: u32) {
+        let r = gid();
+        if r >= n_rows {
+            return;
+        }
+        let base = (r * dim) as isize;
+        let mut ss = 0.0f32;
+        let mut j = 0isize;
+        while (j as u32) < dim {
+            let v = *x.offset(base + j);
+            ss += v * v;
+            j += 1;
+        }
+        let norm = math::sqrtf(ss);
+        let inv = 1.0 / if norm > 1e-12 { norm } else { 1e-12 };
+        let mut j = 0isize;
+        while (j as u32) < dim {
+            *x.offset(base + j) *= inv;
+            j += 1;
+        }
+    }
 }

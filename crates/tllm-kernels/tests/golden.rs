@@ -153,6 +153,82 @@ fn dot_mxfp4_matches_ops() {
 }
 
 #[test]
+fn rope_interleaved_matches_reference() {
+    // Mirror modeling_mistral_contrastive.precompute_freqs_cis_1d + apply_rotary_emb.
+    let head_dim = 128usize;
+    let theta = 1_000_000.0f64;
+    let n = 5usize; // positions
+    let half = head_dim / 2;
+    // one head, one token at a time
+    for pos in 0..n {
+        let x: Vec<f32> = (0..head_dim).map(|i| ((i + pos) as f32 * 0.1).sin()).collect();
+        // reference: complex multiply of pair (x[2k], x[2k+1]) by e^{i*pos*freq_k}
+        let mut want = x.clone();
+        for k in 0..half {
+            let freq = 1.0f64 / theta.powf((2 * k) as f64 / head_dim as f64);
+            let ang = pos as f64 * freq;
+            let (c, s) = (ang.cos() as f32, ang.sin() as f32);
+            let (a, b) = (x[2 * k], x[2 * k + 1]);
+            want[2 * k] = a * c - b * s;
+            want[2 * k + 1] = a * s + b * c;
+        }
+        // math::rope_pair with host-built cos/sin (same tables the launcher uploads)
+        let mut got = x.clone();
+        for k in 0..half {
+            let freq = 1.0f64 / theta.powf((2 * k) as f64 / head_dim as f64);
+            let ang = pos as f64 * freq;
+            let (yc, ys) = math::rope_pair(got[2 * k], got[2 * k + 1], ang.cos() as f32, ang.sin() as f32);
+            got[2 * k] = yc;
+            got[2 * k + 1] = ys;
+        }
+        approx(&got, &want, 1e-5, "rope");
+    }
+}
+
+#[test]
+fn attn_causal_matches_reference() {
+    // Single-head causal attention reference vs the kernel's online-softmax math.
+    let n = 6usize;
+    let hd = 16usize;
+    let scale = 1.0 / (hd as f32).sqrt();
+    let q: Vec<Vec<f32>> = (0..n).map(|t| (0..hd).map(|d| ((t * 7 + d) as f32 * 0.05).sin()).collect()).collect();
+    let k: Vec<Vec<f32>> = (0..n).map(|t| (0..hd).map(|d| ((t * 3 + d) as f32 * 0.04).cos()).collect()).collect();
+    let v: Vec<Vec<f32>> = (0..n).map(|t| (0..hd).map(|d| ((t + d) as f32 * 0.02)).collect()).collect();
+
+    for t in 0..n {
+        // reference: full softmax over j=0..=t
+        let scores: Vec<f32> =
+            (0..=t).map(|j| q[t].iter().zip(&k[j]).map(|(a, b)| a * b).sum::<f32>() * scale).collect();
+        let mx = scores.iter().cloned().fold(f32::MIN, f32::max);
+        let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        let mut want = vec![0f32; hd];
+        for (j, e) in exps.iter().enumerate() {
+            for d in 0..hd {
+                want[d] += e / sum * v[j][d];
+            }
+        }
+        // online-softmax (what the kernel computes), using math::expf for the exp
+        let mut acc = vec![0f32; hd];
+        let mut m = f32::NEG_INFINITY;
+        let mut l = 0f32;
+        for j in 0..=t {
+            let s = q[t].iter().zip(&k[j]).map(|(a, b)| a * b).sum::<f32>() * scale;
+            let m_new = if s > m { s } else { m };
+            let corr = math::expf(m - m_new);
+            let p = math::expf(s - m_new);
+            l = l * corr + p;
+            for d in 0..hd {
+                acc[d] = acc[d] * corr + p * v[j][d];
+            }
+            m = m_new;
+        }
+        let got: Vec<f32> = acc.iter().map(|a| a / l).collect();
+        approx(&got, &want, 1e-4, "attn");
+    }
+}
+
+#[test]
 fn dot_bf16_matches_ops() {
     let n_in = 300usize;
     let x: Vec<f32> = (0..n_in).map(|i| (i as f32 * 0.03).sin()).collect();

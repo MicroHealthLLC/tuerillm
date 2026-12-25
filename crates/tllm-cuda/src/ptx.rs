@@ -42,6 +42,9 @@ pub struct Kernels {
     gemm_q8_0: CudaFunction,
     gemm_mxfp4: CudaFunction,
     gemm_bf16: CudaFunction,
+    rope: CudaFunction,
+    attn_causal: CudaFunction,
+    l2norm_rows: CudaFunction,
 }
 
 impl Kernels {
@@ -65,6 +68,9 @@ impl Kernels {
             gemm_q8_0: f("gemm_q8_0_f32")?,
             gemm_mxfp4: f("gemm_mxfp4_f32")?,
             gemm_bf16: f("gemm_bf16_f32")?,
+            rope: f("rope_interleaved_f32")?,
+            attn_causal: f("attn_causal_f32")?,
+            l2norm_rows: f("l2norm_rows_f32")?,
         })
     }
 
@@ -207,6 +213,67 @@ impl Kernels {
         unsafe { lb.launch(grid(m * n_out)) }?;
         Ok(())
     }
+
+    /// In-place interleaved RoPE on `x` (`[n_tokens, n_heads, head_dim]`). `cos`/`sin` are
+    /// `[n_tokens, head_dim/2]` (build with [`rope_tables`]).
+    pub fn rope(
+        &self,
+        x: &mut CudaSlice<f32>,
+        cos: &CudaSlice<f32>,
+        sin: &CudaSlice<f32>,
+        n_tokens: u32,
+        n_heads: u32,
+        head_dim: u32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.rope);
+        lb.arg(x).arg(cos).arg(sin).arg(&n_tokens).arg(&n_heads).arg(&head_dim);
+        unsafe { lb.launch(grid(n_tokens * n_heads * (head_dim / 2))) }?;
+        Ok(())
+    }
+
+    /// Causal MHA for one sequence. `q`/`k`/`v`/`out` are `[n_tokens, n_heads, head_dim]`,
+    /// `head_dim <= 128`.
+    pub fn attn_causal(
+        &self,
+        out: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        k: &CudaSlice<f32>,
+        v: &CudaSlice<f32>,
+        n_tokens: u32,
+        n_heads: u32,
+        head_dim: u32,
+        scale: f32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.attn_causal);
+        lb.arg(out).arg(q).arg(k).arg(v).arg(&n_tokens).arg(&n_heads).arg(&head_dim).arg(&scale);
+        unsafe { lb.launch(grid(n_tokens * n_heads)) }?;
+        Ok(())
+    }
+
+    /// L2-normalize each row of `x` (`n_rows × dim`) in place.
+    pub fn l2norm_rows(&self, x: &mut CudaSlice<f32>, n_rows: u32, dim: u32) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.l2norm_rows);
+        lb.arg(x).arg(&n_rows).arg(&dim);
+        unsafe { lb.launch(grid(n_rows)) }?;
+        Ok(())
+    }
+}
+
+/// Build interleaved-RoPE cos/sin tables `[n_tokens, head_dim/2]` on the host (f64 trig),
+/// row-major by token. `head_dim` must be even. Matches `precompute_freqs_cis_1d`.
+pub fn rope_tables(n_tokens: usize, head_dim: usize, theta: f64) -> (Vec<f32>, Vec<f32>) {
+    let half = head_dim / 2;
+    let mut cos = vec![0f32; n_tokens * half];
+    let mut sin = vec![0f32; n_tokens * half];
+    for t in 0..n_tokens {
+        for k in 0..half {
+            let freq = 1.0 / theta.powf((2 * k) as f64 / head_dim as f64);
+            let ang = t as f64 * freq;
+            cos[t * half + k] = ang.cos() as f32;
+            sin[t * half + k] = ang.sin() as f32;
+        }
+    }
+    (cos, sin)
 }
 
 #[cfg(test)]
@@ -299,6 +366,45 @@ mod gpu_tests {
             let want: f32 = wrow.iter().zip(&xv).map(|(a, b)| a * b).sum();
             assert!((got[o] - want).abs() <= 1e-2 * (1.0 + want.abs()), "gemv gpu {} vs cpu {want}", got[o]);
         }
+
+        // Causal attention: 6 tokens, 2 heads, head_dim 16, vs full-softmax CPU reference.
+        let nt = 6usize;
+        let nh = 2usize;
+        let hd = 16usize;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mk = |salt: f32| -> Vec<f32> {
+            (0..nt * nh * hd).map(|i| ((i as f32) * 0.01 + salt).sin()).collect()
+        };
+        let (qh, kh, vh) = (mk(0.1), mk(0.2), mk(0.3));
+        let dq = s.clone_htod(&qh)?;
+        let dk = s.clone_htod(&kh)?;
+        let dv = s.clone_htod(&vh)?;
+        let mut dao = s.alloc_zeros::<f32>(nt * nh * hd)?;
+        k.attn_causal(&mut dao, &dq, &dk, &dv, nt as u32, nh as u32, hd as u32, scale)?;
+        s.synchronize()?;
+        let gao = s.clone_dtoh(&dao)?;
+        let idx = |t: usize, h: usize, d: usize| t * nh * hd + h * hd + d;
+        for t in 0..nt {
+            for h in 0..nh {
+                let scores: Vec<f32> = (0..=t)
+                    .map(|j| (0..hd).map(|d| qh[idx(t, h, d)] * kh[idx(j, h, d)]).sum::<f32>() * scale)
+                    .collect();
+                let mx = scores.iter().cloned().fold(f32::MIN, f32::max);
+                let exps: Vec<f32> = scores.iter().map(|x| (x - mx).exp()).collect();
+                let sum: f32 = exps.iter().sum();
+                for d in 0..hd {
+                    let want: f32 = (0..=t).map(|j| exps[j] / sum * vh[idx(j, h, d)]).sum();
+                    assert!((gao[idx(t, h, d)] - want).abs() < 1e-3, "attn gpu vs cpu");
+                }
+            }
+        }
+
+        // L2-normalize a row: [3,4,0] → [0.6,0.8,0].
+        let mut dn = s.clone_htod(&[3.0f32, 4.0, 0.0])?;
+        k.l2norm_rows(&mut dn, 1, 3)?;
+        s.synchronize()?;
+        let gn = s.clone_dtoh(&dn)?;
+        assert!((gn[0] - 0.6).abs() < 1e-5 && (gn[1] - 0.8).abs() < 1e-5 && gn[2].abs() < 1e-6, "l2norm");
         Ok(())
     }
 }

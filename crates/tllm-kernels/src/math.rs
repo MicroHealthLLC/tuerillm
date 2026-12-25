@@ -107,6 +107,16 @@ pub fn dot_bf16_row(w: &[u8], x: &[f32]) -> f32 {
     acc
 }
 
+/// Apply one interleaved-RoPE rotation to a complex pair `(x0, x1)` given precomputed
+/// `cos`/`sin` for that (position, frequency). This is the `view_as_complex` convention
+/// used by Mistral/Llama GGUF models and the Mistral Embed text tower: consecutive pairs
+/// `(x[2k], x[2k+1])` rotate by angle `pos * theta^(-2k/head_dim)`. cos/sin tables are
+/// built on the host (f64 trig) and uploaded, so the kernel needs no GPU sin/cos.
+#[inline]
+pub fn rope_pair(x0: f32, x1: f32, cos: f32, sin: f32) -> (f32, f32) {
+    (x0 * cos - x1 * sin, x0 * sin + x1 * cos)
+}
+
 /// Final-logit / attention soft-cap: `cap * tanh(x / cap)` (Gemma/Glimmer).
 #[inline]
 pub fn softcap_one(x: f32, cap: f32) -> f32 {
