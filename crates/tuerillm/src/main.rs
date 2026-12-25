@@ -45,6 +45,9 @@ enum Cmd {
     /// View and change configuration without menus
     #[command(subcommand)]
     Config(cfgcmd::ConfigCmd),
+    /// Search Hugging Face for GGUF models (then pull one)
+    #[command(visible_alias = "find")]
+    Search(SearchArgs),
     /// Download a GGUF model from Hugging Face (owner/repo[:QUANT])
     Pull(PullArgs),
     /// List downloaded models
@@ -118,6 +121,19 @@ pub struct PullArgs {
 }
 
 #[derive(Args)]
+pub struct SearchArgs {
+    /// Words to search for, e.g. `glimmer` or `qwen 30b`
+    #[arg(required = true, num_args = 1..)]
+    pub query: Vec<String>,
+    /// Maximum results to show
+    #[arg(long, short = 'n', default_value_t = 20)]
+    pub limit: usize,
+    /// Pull a result by its number without prompting (e.g. --pull 1)
+    #[arg(long)]
+    pub pull: Option<usize>,
+}
+
+#[derive(Args)]
 pub struct PlanArgs {
     /// Path to a .gguf, or a Hugging Face reference (only headers are fetched)
     pub model: String,
@@ -175,6 +191,7 @@ fn main() -> Result<()> {
             Cmd::Serve(a) => commands::serve(cfg_path.as_deref(), a).await,
             Cmd::Setup => wizard::run(cfg_path.as_deref()).await,
             Cmd::Config(c) => cfgcmd::run(cfg_path.as_deref(), c),
+            Cmd::Search(a) => commands::search(cfg_path.as_deref(), a).await,
             Cmd::Pull(a) => commands::pull(cfg_path.as_deref(), a).await,
             Cmd::List => commands::list(cfg_path.as_deref()),
             Cmd::Rm { model } => commands::rm(cfg_path.as_deref(), &model),

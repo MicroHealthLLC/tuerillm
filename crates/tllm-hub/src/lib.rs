@@ -169,6 +169,33 @@ impl Resolved {
     }
 }
 
+/// A model repository matched by [`Hub::search`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    /// `owner/repo`.
+    pub repo: String,
+    pub downloads: u64,
+    pub likes: u64,
+    /// Whether the repo is gated (needs a token and an accepted license).
+    pub gated: bool,
+    /// Last-modified timestamp (ISO 8601), if the Hub reported one.
+    pub updated: Option<String>,
+}
+
+/// Subset of a Hub `/api/models` entry.
+#[derive(Deserialize)]
+struct ApiModel {
+    id: String,
+    #[serde(default)]
+    downloads: u64,
+    #[serde(default)]
+    likes: u64,
+    #[serde(default)]
+    gated: serde_json::Value,
+    #[serde(default, rename = "lastModified")]
+    last_modified: Option<String>,
+}
+
 /// Download progress for one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Progress {
@@ -321,6 +348,35 @@ impl Hub {
             }
         }
         Ok(out)
+    }
+
+    /// Search the Hub for GGUF model repositories matching `query`, most-downloaded first.
+    pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let limit = limit.clamp(1, 100).to_string();
+        let url = reqwest::Url::parse_with_params(
+            &format!("{}/api/models", self.endpoint()),
+            &[
+                ("search", query),
+                ("filter", "gguf"),
+                ("sort", "downloads"),
+                ("direction", "-1"),
+                ("limit", &limit),
+            ],
+        )
+        .map_err(|e| HubError::Http { msg: e.to_string(), transient: false })?;
+        let resp = self.get_with_retry(url.as_str()).await?;
+        let raw: Vec<ApiModel> = resp.json().await.map_err(HubError::from_reqwest)?;
+        Ok(raw
+            .into_iter()
+            .map(|m| SearchHit {
+                repo: m.id,
+                downloads: m.downloads,
+                likes: m.likes,
+                // `gated` is `false` or a string ("auto"/"manual").
+                gated: matches!(m.gated, serde_json::Value::String(_)),
+                updated: m.last_modified,
+            })
+            .collect())
     }
 
     /// Resolve a reference to concrete files (shards, mmproj, draft).
