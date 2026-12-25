@@ -2195,6 +2195,7 @@ dependencies = [
  "half",
  "serde_json",
  "tllm-core",
+ "tllm-gguf",
  "tracing",
 ]
 

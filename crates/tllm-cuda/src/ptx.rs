@@ -45,6 +45,7 @@ pub struct Kernels {
     gemm_mxfp4: CudaFunction,
     gemm_bf16: CudaFunction,
     gemm_bf16_tiled: CudaFunction,
+    gemm_f32: CudaFunction,
     rope: CudaFunction,
     rope_neox: CudaFunction,
     gelu_tanh: CudaFunction,
@@ -78,6 +79,7 @@ impl Kernels {
             gemm_mxfp4: f("gemm_mxfp4_f32")?,
             gemm_bf16: f("gemm_bf16_f32")?,
             gemm_bf16_tiled: f("gemm_bf16_f32_tiled")?,
+            gemm_f32: f("gemm_f32_f32")?,
             rope: f("rope_interleaved_f32")?,
             rope_neox: f("rope_neox_f32")?,
             gelu_tanh: f("gelu_tanh_f32")?,
@@ -263,6 +265,23 @@ impl Kernels {
         n_out: u32,
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemm_bf16);
+        lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
+        unsafe { lb.launch(grid(m * n_out)) }?;
+        Ok(())
+    }
+
+    /// `y[m, n_out] = x[m, n_in] · Wᵀ` with F32 weights (`w = [n_out, n_in]` row-major,
+    /// 4 bytes/elem). One thread per output. Used for Gemma's PLE gate/proj.
+    pub fn gemm_f32(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.gemm_f32);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
         unsafe { lb.launch(grid(m * n_out)) }?;
         Ok(())

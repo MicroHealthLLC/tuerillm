@@ -29,7 +29,7 @@ pub struct GemmaConfig {
     pub n_kv_heads: usize,
     pub head_dim_global: usize,
     pub head_dim_swa: usize,
-    pub intermediate: usize,
+    pub intermediate: Vec<usize>, // per layer (MatFormer: E2B is 6144 for layers 0..15, 12288 after)
     pub vocab: usize,
     pub sliding_window: u32,
     pub rope_base_global: f64,
@@ -65,11 +65,11 @@ impl GemmaConfig {
                 .unwrap_or(1) as usize,
             head_dim_global: u("attention.key_length").context("key_length")? as usize,
             head_dim_swa: u("attention.key_length_swa").context("key_length_swa")? as usize,
-            intermediate: match g.arch_key("feed_forward_length") {
-                Some(tllm_gguf::Value::Array(a)) => a.first().and_then(|x| x.as_u64()).unwrap_or(0),
-                Some(v) => v.as_u64().unwrap_or(0),
-                None => 0,
-            } as usize,
+            // Per-layer, from each ffn_up tensor (ne1 = n_out). E2B is MatFormer: 6144 for the
+            // first 15 layers, 12288 after. The tensor shape is authoritative.
+            intermediate: (0..n_layers)
+                .map(|i| g.tensor(&format!("blk.{i}.ffn_up.weight")).ok().and_then(|t| t.dims.get(1).copied()).map(|x| x as usize).context("ffn_up dims"))
+                .collect::<Result<Vec<_>>>()?,
             vocab: u("vocab_size")
                 .or_else(|| g.get("tokenizer.ggml.tokens").and_then(|v| v.as_array()).map(|a| a.len() as u64))
                 .context("vocab_size")? as usize,
@@ -106,8 +106,8 @@ struct LayerWeights {
     ffn_up: CudaSlice<u8>,
     ffn_down: CudaSlice<u8>,
     post_ffw_norm: CudaSlice<f32>,
-    ple_inp_gate: CudaSlice<u8>,
-    ple_proj: CudaSlice<u8>,
+    ple_inp_gate: CudaSlice<f32>, // F32 in the GGUF
+    ple_proj: CudaSlice<f32>,     // F32 in the GGUF
     ple_post_norm: CudaSlice<f32>,
     out_scale: f32,
 }
@@ -183,8 +183,8 @@ impl GemmaBackend {
                 ffn_up: q8(&format!("{p}.ffn_up.weight"))?,
                 ffn_down: q8(&format!("{p}.ffn_down.weight"))?,
                 post_ffw_norm: f32t(&format!("{p}.post_ffw_norm.weight"))?.0,
-                ple_inp_gate: q8(&format!("{p}.inp_gate.weight"))?,
-                ple_proj: q8(&format!("{p}.proj.weight"))?,
+                ple_inp_gate: f32t(&format!("{p}.inp_gate.weight"))?.0,
+                ple_proj: f32t(&format!("{p}.proj.weight"))?.0,
                 ple_post_norm: f32t(&format!("{p}.per_layer_post_norm.weight")).or_else(|_| f32t(&format!("{p}.post_norm.weight")))?.0,
                 out_scale,
             });
@@ -214,7 +214,7 @@ impl GemmaBackend {
         let t_n = tokens.len();
         let s = &self.s;
         let k = &self.k;
-        let (m, hu, iu) = (t_n as u32, h as u32, c.intermediate as u32);
+        let (m, hu) = (t_n as u32, h as u32);
 
         // --- 1. input embedding: host-gather token_embd (Q8_0), * sqrt(hidden) ---
         let embd = self.g.tensor("token_embd.weight")?;
@@ -254,8 +254,9 @@ impl GemmaBackend {
         let mut vbuf = s.alloc_zeros::<f32>(t_n * nkv * hd_max)?;
         let mut attn = s.alloc_zeros::<f32>(t_n * nql * hd_max)?;
         let mut o = s.alloc_zeros::<f32>(t_n * h)?;
-        let mut gate = s.alloc_zeros::<f32>(t_n * c.intermediate)?;
-        let mut up = s.alloc_zeros::<f32>(t_n * c.intermediate)?;
+        let imax = *c.intermediate.iter().max().unwrap();
+        let mut gate = s.alloc_zeros::<f32>(t_n * imax)?;
+        let mut up = s.alloc_zeros::<f32>(t_n * imax)?;
         let mut down = s.alloc_zeros::<f32>(t_n * h)?;
         let mut pe = s.alloc_zeros::<f32>(t_n * c.n_ple)?;
         let mut pe_proj = s.alloc_zeros::<f32>(t_n * h)?;
@@ -304,22 +305,24 @@ impl GemmaBackend {
             k.rms_norm_inplace(&mut o, &lw.post_attn_norm, c.eps, m, hu)?; // post-attn norm before residual
             k.add_assign(&mut x, &o, (t_n * h) as u32)?; // attn_out = o + x; x now holds attn_out
 
-            // --- FFN (GeGLU, tanh gelu) ---
+            // --- FFN (GeGLU, tanh gelu) — per-layer intermediate (MatFormer) ---
+            let iu = c.intermediate[il] as u32;
+            let i_n = (t_n * c.intermediate[il]) as u32;
             k.rms_norm(&mut normed, &x, &lw.ffn_norm, c.eps, m, hu)?;
             k.gemm_q8_0(&mut gate, &lw.ffn_gate, &normed, m, hu, iu)?;
             k.gemm_q8_0(&mut up, &lw.ffn_up, &normed, m, hu, iu)?;
-            k.gelu_tanh_inplace(&mut gate, (t_n * c.intermediate) as u32)?;
-            k.mul_assign(&mut gate, &up, (t_n * c.intermediate) as u32)?;
+            k.gelu_tanh_inplace(&mut gate, i_n)?;
+            k.mul_assign(&mut gate, &up, i_n)?;
             k.gemm_q8_0(&mut down, &lw.ffn_down, &gate, m, iu, hu)?;
             k.rms_norm_inplace(&mut down, &lw.post_ffw_norm, c.eps, m, hu)?; // post-ffn norm before residual
             k.add_assign(&mut x, &down, (t_n * h) as u32)?; // cur = down + attn_out
 
             // --- per-layer embedding injection ---
             // pe = gelu(inp_gate @ cur) * ple_layers[il]; cur += proj_norm(ple_proj @ pe)
-            k.gemm_q8_0(&mut pe, &lw.ple_inp_gate, &x, m, hu, c.n_ple as u32)?;
+            k.gemm_f32(&mut pe, &lw.ple_inp_gate, &x, m, hu, c.n_ple as u32)?;
             k.gelu_tanh_inplace(&mut pe, (t_n * c.n_ple) as u32)?;
             k.mul_assign(&mut pe, &ple_layers[il], (t_n * c.n_ple) as u32)?;
-            k.gemm_q8_0(&mut pe_proj, &lw.ple_proj, &pe, m, c.n_ple as u32, hu)?;
+            k.gemm_f32(&mut pe_proj, &lw.ple_proj, &pe, m, c.n_ple as u32, hu)?;
             k.rms_norm_inplace(&mut pe_proj, &lw.ple_post_norm, c.eps, m, hu)?;
             k.add_assign(&mut x, &pe_proj, (t_n * h) as u32)?; // cur = pe_in + proj
 
@@ -362,14 +365,14 @@ impl GemmaBackend {
         let t_n = tokens.len();
         let s = &self.s;
 
-        // proj = per_layer_model_proj @ x  → [t_n, np*nl]
+        // proj = per_layer_model_proj @ x  → [t_n, np*nl]  (weight is BF16 in the GGUF)
         let proj_w = self.g.tensor("per_layer_model_proj.weight")?;
-        if proj_w.ty != GgmlType::Q8_0 {
-            bail!("per_layer_model_proj must be Q8_0");
+        if proj_w.ty != GgmlType::BF16 {
+            bail!("per_layer_model_proj: expected BF16, got {:?}", proj_w.ty);
         }
         let proj_w_gpu = s.clone_htod(self.g.tensor_bytes(proj_w)?)?;
         let mut proj = s.alloc_zeros::<f32>(t_n * np * nl)?;
-        self.k.gemm_q8_0(&mut proj, &proj_w_gpu, x, t_n as u32, h as u32, (np * nl) as u32)?;
+        self.k.gemm_bf16(&mut proj, &proj_w_gpu, x, t_n as u32, h as u32, (np * nl) as u32)?;
         // RMS-norm over the np dim with eps*hidden, weight = proj_norm/√2 (folded scales; see GEMMA4.md).
         let proj_norm_scaled: Vec<f32> = self.per_layer_proj_norm.iter().map(|w| w / 2f32.sqrt()).collect();
         let pn = s.clone_htod(&proj_norm_scaled)?;

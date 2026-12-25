@@ -366,6 +366,29 @@ mod kernels {
         *y.add(r * n_out as usize + o) = math::dot_bf16_row(w_row, x_row);
     }
 
+    /// `y[m, n_out] = x[m, n_in] · Wᵀ` with F32 weights `w = [n_out, n_in]` row-major.
+    /// One thread per output element. Used for Gemma's PLE gate/proj (stored F32).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemm_f32_f32(
+        y: *mut f32,
+        w: *const f32,
+        x: *const f32,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        let Some((r, o)) = gemm_dims(m, n_out) else { return };
+        let w_row = core::slice::from_raw_parts(w.add(o * n_in as usize), n_in as usize);
+        let x_row = core::slice::from_raw_parts(x.add(r * n_in as usize), n_in as usize);
+        let mut acc = 0f32;
+        let mut k = 0usize;
+        while k < n_in as usize {
+            acc += w_row[k] * x_row[k];
+            k += 1;
+        }
+        *y.add(r * n_out as usize + o) = acc;
+    }
+
     // --- RoPE + attention (roadmap step 4, dense/prefill form) ------------------------
     //
     // Correctness-first and single-sequence (no paged KV / GQA / sliding window yet — those

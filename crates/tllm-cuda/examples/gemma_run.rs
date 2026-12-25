@@ -19,7 +19,8 @@ fn main() -> Result<()> {
     eprintln!(
         "[gemma] layers {} hidden {} heads {}q/{}kv hd {}/{} ffn {} vocab {} own_kv {} softcap {}",
         cfg.n_layers, cfg.hidden, cfg.n_q_heads, cfg.n_kv_heads, cfg.head_dim_global, cfg.head_dim_swa,
-        cfg.intermediate, cfg.vocab, cfg.own_kv_layers, cfg.final_softcap
+        format!("{}..{}", cfg.intermediate.iter().min().unwrap(), cfg.intermediate.iter().max().unwrap()),
+        cfg.vocab, cfg.own_kv_layers, cfg.final_softcap
     );
     let be = GemmaBackend::load(&path, ordinal, cfg)?;
 
