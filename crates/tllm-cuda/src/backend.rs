@@ -37,7 +37,8 @@ pub struct LoadRequest<'a> {
 /// Which families have a complete, validated kernel set in this build.
 pub fn kernels_ready(arch: &Arch) -> bool {
     match arch {
-        Arch::NemoChonk | Arch::MuseGlimmer | Arch::MistralContrastive => false,
+        // Gemma4: arch detected and spec'd (docs/GEMMA4.md), forward kernels not yet landed.
+        Arch::NemoChonk | Arch::MuseGlimmer | Arch::MistralContrastive | Arch::Gemma4 => false,
         Arch::Unknown(_) => false,
     }
 }
