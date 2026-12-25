@@ -215,3 +215,24 @@ impl EmbedBackend {
         Ok(s.clone_dtoh(&emb)?)
     }
 }
+
+impl tllm_core::engine::Backend for EmbedBackend {
+    fn info(&self) -> tllm_core::engine::BackendInfo {
+        // Embedding-only: no KV cache or generation. The engine routes embed requests
+        // straight to `embed`; these fields exist only to satisfy the trait.
+        tllm_core::engine::BackendInfo {
+            num_kv_blocks: 1,
+            block_size: 1,
+            vocab: self.cfg.vocab,
+            max_context: 8192,
+        }
+    }
+
+    fn forward(&mut self, _items: &[tllm_core::engine::ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        bail!("{} is an embedding model; it has no token generation (use /v1/embeddings)", "mistral-contrastive")
+    }
+
+    fn embed(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+        self.embed_token_ids(inputs)
+    }
+}

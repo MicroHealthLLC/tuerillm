@@ -94,6 +94,87 @@ impl Tokenizer {
         Ok(t)
     }
 
+    /// Build from a Hugging Face `tokenizer.json` (byte-level BPE), for models that ship
+    /// as safetensors rather than GGUF (e.g. the Mistral Embed tower). Reuses the same
+    /// byte-level BPE engine as [`Self::from_gguf`]; `ignore_merges` (tekken/tiktoken) is
+    /// already how `bpe()` works — a whole piece that is itself a vocab token is emitted
+    /// directly. The pretokenizer regex is taken from the file (falling back to tekken).
+    /// bos/eos are set from the vocab; `add_bos` is on when the post-processor prepends
+    /// `<s>` to a single sequence (Mistral's does). The post-processor's trailing `</s>`
+    /// is applied by the caller (the embeddings path) since `encode` adds only bos.
+    pub fn from_hf_json(v: &serde_json::Value) -> Result<Tokenizer> {
+        use serde_json::Value as J;
+        let model = v.get("model").context("tokenizer.json: no `model`")?;
+        let vocab = model.get("vocab").and_then(J::as_object).context("tokenizer.json: no model.vocab")?;
+        let added = v.get("added_tokens").and_then(J::as_array);
+
+        let mut max_id = vocab.values().filter_map(J::as_u64).max().unwrap_or(0);
+        if let Some(a) = added {
+            for t in a {
+                if let Some(id) = t.get("id").and_then(J::as_u64) {
+                    max_id = max_id.max(id);
+                }
+            }
+        }
+        let n = max_id as usize + 1;
+        let mut tokens = vec![String::new(); n];
+        let mut types = vec![1u64; n];
+        for (tok, id) in vocab {
+            if let Some(id) = id.as_u64() {
+                tokens[id as usize] = tok.clone();
+            }
+        }
+        // Mark special added tokens as control (type 3): matched literally, not byte-decoded.
+        if let Some(a) = added {
+            for t in a {
+                let (Some(id), Some(content)) =
+                    (t.get("id").and_then(J::as_u64), t.get("content").and_then(J::as_str))
+                else {
+                    continue;
+                };
+                tokens[id as usize] = content.to_string();
+                if t.get("special").and_then(J::as_bool).unwrap_or(false) {
+                    types[id as usize] = 3;
+                }
+            }
+        }
+
+        // merges: either ["a b", ...] or [["a","b"], ...] depending on the file version.
+        let merges: Vec<String> = model
+            .get("merges")
+            .and_then(J::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|m| match m {
+                        J::String(s) => Some(s.clone()),
+                        J::Array(p) if p.len() == 2 => Some(format!("{} {}", p[0].as_str()?, p[1].as_str()?)),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Pretokenizer regex: Sequence[Split{Regex}, ByteLevel] or a bare Split.
+        let pre = v
+            .pointer("/pre_tokenizer/pretokenizers/0/pattern/Regex")
+            .or_else(|| v.pointer("/pre_tokenizer/pattern/Regex"))
+            .and_then(J::as_str)
+            .unwrap_or(TEKKEN)
+            .to_string();
+
+        let mut t = Self::new(&tokens, &types, &merges, &pre)?;
+        let find = |s: &str| vocab.get(s).and_then(J::as_u64).map(|v| v as u32);
+        t.bos = find("<s>");
+        t.eos = find("</s>");
+        // Single-sequence template prepends <s>.
+        t.add_bos = v
+            .pointer("/post_processor/single/0/SpecialToken/id")
+            .and_then(J::as_str)
+            .map(|s| s == "<s>")
+            .unwrap_or(t.bos.is_some());
+        Ok(t)
+    }
+
     /// `types`: 1 normal, 3 control, 4 user-defined (both 3 and 4 are matched literally).
     pub fn new(tokens: &[String], types: &[u64], merges: &[String], pre: &str) -> Result<Tokenizer> {
         let (_, inv) = byte_unicode();
