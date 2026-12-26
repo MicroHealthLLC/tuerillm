@@ -89,6 +89,8 @@ pub struct Kernels {
     attn_gqa_window: CudaFunction,
     attn_gqa_window_kv: CudaFunction,
     attn_gqa_window_kv_dyn: CudaFunction,
+    attn_decode: CudaFunction,
+    attn_decode_dyn: CudaFunction,
     kv_append_dyn: CudaFunction,
     l2norm_rows: CudaFunction,
 }
@@ -146,6 +148,8 @@ impl Kernels {
             attn_gqa_window: f("attn_gqa_window_f32")?,
             attn_gqa_window_kv: f("attn_gqa_window_kv_f32")?,
             attn_gqa_window_kv_dyn: f("attn_gqa_window_kv_dyn_f32")?,
+            attn_decode: f("attn_decode_f32")?,
+            attn_decode_dyn: f("attn_decode_dyn_f32")?,
             kv_append_dyn: f("kv_append_dyn_f32")?,
             l2norm_rows: f("l2norm_rows_f32")?,
         })
@@ -603,6 +607,54 @@ impl Kernels {
         lb.arg(out).arg(q).arg(k).arg(v).arg(meta)
             .arg(&n_q_tokens).arg(&n_q_heads).arg(&n_kv_heads).arg(&head_dim).arg(&scale).arg(&window);
         unsafe { lb.launch(grid(n_q_tokens * n_q_heads)) }?;
+        Ok(())
+    }
+
+    /// Flash-style parallel decode attention (one query token): one block per query head, 128
+    /// threads split the KV range with a shared-memory online softmax. `q_pos0` is the query's
+    /// absolute position. Much higher parallelism than the one-thread-per-head scan.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_decode(
+        &self,
+        out: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        k: &CudaSlice<f32>,
+        v: &CudaSlice<f32>,
+        q_pos0: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        window: u32,
+    ) -> Result<()> {
+        let cfg = LaunchConfig { grid_dim: (n_q_heads, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.attn_decode);
+        lb.arg(out).arg(q).arg(k).arg(v).arg(&q_pos0)
+            .arg(&n_q_heads).arg(&n_kv_heads).arg(&head_dim).arg(&scale).arg(&window);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Flash decode attention with the position read from device `meta[1]` (CUDA-graph path).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_decode_dyn(
+        &self,
+        out: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        k: &CudaSlice<f32>,
+        v: &CudaSlice<f32>,
+        meta: &CudaSlice<u32>,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        window: u32,
+    ) -> Result<()> {
+        let cfg = LaunchConfig { grid_dim: (n_q_heads, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.attn_decode_dyn);
+        lb.arg(out).arg(q).arg(k).arg(v).arg(meta)
+            .arg(&n_q_heads).arg(&n_kv_heads).arg(&head_dim).arg(&scale).arg(&window);
+        unsafe { lb.launch(cfg) }?;
         Ok(())
     }
 

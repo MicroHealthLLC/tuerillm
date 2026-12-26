@@ -581,16 +581,18 @@ impl GemmaBackend {
                 let n = t_n * per;
                 s.memcpy_dtod(&kbuf.slice(0..n), &mut cache.k[il].slice_mut(off..off + n))?;
                 s.memcpy_dtod(&vbuf.slice(0..n), &mut cache.v[il].slice_mut(off..off + n))?;
-                k.attn_gqa_window_kv(
-                    &mut attn, &q, &cache.k[il], &cache.v[il], m, n_kv_tokens, pos0 as u32,
-                    nql as u32, nkv as u32, hd as u32, 1.0, window,
-                )?;
+                if m == 1 {
+                    k.attn_decode(&mut attn, &q, &cache.k[il], &cache.v[il], pos0 as u32, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+                } else {
+                    k.attn_gqa_window_kv(&mut attn, &q, &cache.k[il], &cache.v[il], m, n_kv_tokens, pos0 as u32, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+                }
             } else {
                 let src = if swa { src_swa } else { src_global };
-                k.attn_gqa_window_kv(
-                    &mut attn, &q, &cache.k[src], &cache.v[src], m, n_kv_tokens, pos0 as u32,
-                    nql as u32, nkv as u32, hd as u32, 1.0, window,
-                )?;
+                if m == 1 {
+                    k.attn_decode(&mut attn, &q, &cache.k[src], &cache.v[src], pos0 as u32, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+                } else {
+                    k.attn_gqa_window_kv(&mut attn, &q, &cache.k[src], &cache.v[src], m, n_kv_tokens, pos0 as u32, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+                }
             }
             k.gemm_q8_0(&mut o, &lw.wo, &attn, m, q_cols, hu)?;
             k.rms_norm_inplace(&mut o, &lw.post_attn_norm, c.eps, m, hu)?;
@@ -872,10 +874,10 @@ impl GemmaBackend {
                 k.rope_neox(&mut gd.kbuf, cos, sin, m, nkv as u32, hd as u32)?;
                 k.kv_append_dyn(&mut gd.kcache[il], &gd.kbuf, &gd.meta, per)?;
                 k.kv_append_dyn(&mut gd.vcache[il], &gd.vbuf, &gd.meta, per)?;
-                k.attn_gqa_window_kv_dyn(&mut gd.attn, &gd.q, &gd.kcache[il], &gd.vcache[il], &gd.meta, m, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+                k.attn_decode_dyn(&mut gd.attn, &gd.q, &gd.kcache[il], &gd.vcache[il], &gd.meta, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
             } else {
                 let src = if swa { src_swa } else { src_global };
-                k.attn_gqa_window_kv_dyn(&mut gd.attn, &gd.q, &gd.kcache[src], &gd.vcache[src], &gd.meta, m, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+                k.attn_decode_dyn(&mut gd.attn, &gd.q, &gd.kcache[src], &gd.vcache[src], &gd.meta, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
             }
             k.gemm_q8_0(&mut gd.o, &lw.wo, &gd.attn, m, q_cols, hu)?;
             k.rms_norm_inplace(&mut gd.o, &lw.post_attn_norm, c.eps, m, hu)?;

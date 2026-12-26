@@ -1142,6 +1142,167 @@ mod kernels {
         }
     }
 
+    /// Flash-style parallel decode attention for ONE query token (`n_q_tokens = 1`). One block
+    /// per query head; `blockDim` (power-of-two, launch 128) threads split the KV range and
+    /// cooperate through a shared-memory online softmax, instead of one thread per head scanning
+    /// all KV serially. `p` is the query's absolute position (attends KV `[start..=p]`, windowed).
+    /// Shared layout: acc[head_dim] ‖ red[bd] ‖ wbuf[bd] ‖ m ‖ l  (≤ 2048 f32).
+    #[inline(always)]
+    unsafe fn attn_decode_core(
+        out: *mut f32,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        p: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        window: u32,
+    ) {
+        let h = _block_idx_x() as u32;
+        if h >= n_q_heads {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let hd = head_dim as usize;
+        let q_stride = (n_q_heads * head_dim) as usize;
+        let kv_stride = (n_kv_heads * head_dim) as usize;
+        let kv_h = h * n_kv_heads / n_q_heads;
+        let q_off = h as usize * hd; // single query token (ti = 0)
+        let kv_base = kv_h as usize * hd;
+        let start = if window > 0 && p + 1 > window { p + 1 - window } else { 0 };
+
+        let sm = smem_f32();
+        let acc = sm;
+        let red = sm.add(hd);
+        let wbuf = sm.add(hd + bd as usize);
+        let mstate = sm.add(hd + 2 * bd as usize);
+        let lstate = sm.add(hd + 2 * bd as usize + 1);
+        let mut d = t as usize;
+        while d < hd {
+            *acc.add(d) = 0.0;
+            d += bd as usize;
+        }
+        if t == 0 {
+            *mstate = f32::NEG_INFINITY;
+            *lstate = 0.0;
+        }
+        _syncthreads();
+
+        let mut tile = start;
+        while tile <= p {
+            let j = tile + t;
+            // score for this thread's KV token (−inf if out of range)
+            let s = if j <= p {
+                let kv_off = j as usize * kv_stride + kv_base;
+                let mut dot = 0.0f32;
+                let mut d = 0usize;
+                while d < hd {
+                    dot += *q.add(q_off + d) * *k.add(kv_off + d);
+                    d += 1;
+                }
+                dot * scale
+            } else {
+                f32::NEG_INFINITY
+            };
+            // tile max
+            *red.add(t as usize) = s;
+            _syncthreads();
+            let mut step = bd >> 1;
+            while step > 0 {
+                if t < step {
+                    let a = *red.add(t as usize);
+                    let b = *red.add((t + step) as usize);
+                    *red.add(t as usize) = if a > b { a } else { b };
+                }
+                _syncthreads();
+                step >>= 1;
+            }
+            let tile_max = *red.add(0);
+            _syncthreads();
+            let m_old = *mstate;
+            let new_m = if m_old > tile_max { m_old } else { tile_max };
+            let corr = math::expf(m_old - new_m);
+            let w = if j <= p { math::expf(s - new_m) } else { 0.0 };
+            *wbuf.add(t as usize) = w;
+            *red.add(t as usize) = w;
+            _syncthreads();
+            let mut step = bd >> 1;
+            while step > 0 {
+                if t < step {
+                    *red.add(t as usize) += *red.add((t + step) as usize);
+                }
+                _syncthreads();
+                step >>= 1;
+            }
+            let tile_l = *red.add(0);
+            _syncthreads();
+            // acc[d] = acc[d]*corr + Σ_tt wbuf[tt] * v[(tile+tt)][d]
+            let mut d = t as usize;
+            while d < hd {
+                let mut a = *acc.add(d) * corr;
+                let mut tt = 0u32;
+                while tile + tt <= p && tt < bd {
+                    let jj = tile + tt;
+                    a += *wbuf.add(tt as usize) * *v.add(jj as usize * kv_stride + kv_base + d);
+                    tt += 1;
+                }
+                *acc.add(d) = a;
+                d += bd as usize;
+            }
+            if t == 0 {
+                *lstate = *lstate * corr + tile_l;
+                *mstate = new_m;
+            }
+            _syncthreads();
+            tile += bd;
+        }
+
+        let linv = 1.0 / *lstate;
+        let mut d = t as usize;
+        while d < hd {
+            *out.add(q_off + d) = *acc.add(d) * linv;
+            d += bd as usize;
+        }
+    }
+
+    /// Flash decode attention, position as a launch arg (regular m=1 path). Launch grid=(n_q_heads),
+    /// block=128.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn attn_decode_f32(
+        out: *mut f32,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        q_pos0: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        window: u32,
+    ) {
+        attn_decode_core(out, q, k, v, q_pos0, n_q_heads, n_kv_heads, head_dim, scale, window);
+    }
+
+    /// Flash decode attention, position from device `meta[1]` (CUDA-graph path).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn attn_decode_dyn_f32(
+        out: *mut f32,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        meta: *const u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        window: u32,
+    ) {
+        attn_decode_core(out, q, k, v, *meta.add(1), n_q_heads, n_kv_heads, head_dim, scale, window);
+    }
+
     /// Append one new token's K (or V) row into the KV cache at a device-supplied position, for
     /// CUDA-graph decode: writes `src[0..per]` to `cache[meta[1]*per ..]`. `per = n_kv_heads *
     /// head_dim`. The destination offset is computed on-device from `meta` so the captured graph
