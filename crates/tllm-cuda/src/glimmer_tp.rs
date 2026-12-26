@@ -11,12 +11,12 @@
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use cudarc::driver::{CudaSlice, CudaStream};
+use cudarc::driver::{CudaSlice, CudaStream, DevicePtr};
 use half::f16;
 use tllm_gguf::{GgmlType, Gguf};
 
 use crate::glimmer::GlimmerConfig;
-use crate::ptx::{rope_neox_tables_range, Kernels};
+use crate::ptx::{rope_neox_tables_at, rope_neox_tables_range, Kernels};
 use crate::tp::TpGroup;
 
 /// Per-GPU shard of one layer's weights.
@@ -210,6 +210,62 @@ impl PhaseCtx<'_> {
         Ok(())
     }
 
+    /// Batched (continuous-batching) attention for one GPU: `b_n` sequences each decode one token,
+    /// each attending ITS OWN per-sequence KV cache (`kptr[bi]`/`vptr[bi]`) at its own position
+    /// (`pos_dev[bi]`). Same math/op-order as the single-stream `attn`, but the GEMMs run at m=B
+    /// (weights read once, amortized across B users) and the KV append + flash decode use the
+    /// batched kernels. For `b_n == 1` every kernel reduces to its single-stream counterpart
+    /// bit-for-bit, so a sequence decoded in a batch matches the same sequence decoded alone.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_batched(
+        &self,
+        b_n: usize,
+        b: &mut GpuBufs,
+        o_part: &mut CudaSlice<f32>,
+        pos_dev: &CudaSlice<u32>,
+        kptr: &CudaSlice<u64>,
+        vptr: &CudaSlice<u64>,
+    ) -> Result<()> {
+        let c = self.cfg;
+        let hd = c.head_dim;
+        let (m, hu) = (b_n as u32, c.hidden as u32);
+        let q_cols = (self.nqh_sh * hd) as u32;
+        let kv_cols = (self.nkvh_sh * hd) as u32;
+        let per = self.nkvh_sh * hd;
+        let qsz = (b_n * self.nqh_sh * hd) as u32;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let window = if c.is_swa[self.il] { c.sliding_window } else { 0 };
+        let (k, lw) = (self.k, self.layer);
+        k.rms_norm(&mut b.normed, &b.x, &lw.attn_norm, c.eps, m, hu)?;
+        k.gemm_q8_0(&mut b.q, &lw.wq, &b.normed, m, hu, q_cols)?;
+        k.gemm_q8_0(&mut b.kbuf, &lw.wk, &b.normed, m, hu, kv_cols)?;
+        k.gemm_q8_0(&mut b.vbuf, &lw.wv, &b.normed, m, hu, kv_cols)?;
+        k.rms_norm_inplace(&mut b.q, &lw.q_norm, c.eps, (b_n * self.nqh_sh) as u32, hd as u32)?;
+        k.rms_norm_inplace(&mut b.kbuf, &lw.k_norm, c.eps, (b_n * self.nkvh_sh) as u32, hd as u32)?;
+        k.rope_neox(&mut b.q, &b.cos, &b.sin, m, self.nqh_sh as u32, hd as u32)?;
+        k.rope_neox(&mut b.kbuf, &b.cos, &b.sin, m, self.nkvh_sh as u32, hd as u32)?;
+        // Append each sequence's new K/V row into its own cache at its own position (one launch).
+        k.kv_append_batched(kptr, vptr, &b.kbuf, &b.vbuf, pos_dev, m, per as u32)?;
+        k.attn_decode_batched(
+            &mut b.attn,
+            &b.q,
+            kptr,
+            vptr,
+            pos_dev,
+            m,
+            self.nqh_sh as u32,
+            self.nkvh_sh as u32,
+            hd as u32,
+            scale,
+            window,
+        )?;
+        k.gemm_q8_0(&mut b.gatev, &lw.attn_gate, &b.normed, m, hu, q_cols)?;
+        k.sigmoid_inplace(&mut b.gatev, qsz)?;
+        k.mul_assign(&mut b.attn, &b.gatev, qsz)?;
+        k.gemm_q8_0(o_part, &lw.wo, &b.attn, m, q_cols, hu)?;
+        Ok(())
+    }
+
     /// Post-attn norm + residual (on the all-reduced `o_part`) then FFN for one GPU, into
     /// `down_part`. Identical math/op-order to the serial version.
     fn ffn(
@@ -255,6 +311,13 @@ pub struct MuseGlimmerTpBackend {
     g: Gguf,
     max_context: usize,
     caches: std::collections::HashMap<tllm_core::kv::SeqId, Vec<KvCache>>, // per gpu
+}
+
+/// Device base address (as u64) of a slice, for building per-sequence KV pointer arrays
+/// consumed by the batched append / flash-decode kernels.
+fn dev_addr(s: &CudaStream, sl: &CudaSlice<f32>) -> u64 {
+    let (p, _g) = sl.device_ptr(s);
+    p
 }
 
 fn dequant_q8_0_row(bytes: &[u8], n: usize) -> Vec<f32> {
@@ -668,6 +731,237 @@ impl MuseGlimmerTpBackend {
         Ok(Some(full))
     }
 
+    /// **Continuous-batching decode**: `B` sequences each decode one token this step. Every weight
+    /// GEMM runs at m=B so each weight matrix is read ONCE and amortized across all B users' tokens
+    /// (single-stream TP4 decode is memory-bandwidth-bound down a 52-deep serial chain of tiny m=1
+    /// kernels + 2 cross-GPU all-reduces per layer — batching is the multi-user throughput lever:
+    /// the m=1 kernels become m=B and do real work, and each all-reduce now carries [B, hidden]
+    /// instead of [1, hidden] for the same collective cost). Each sequence keeps its own per-GPU KV
+    /// cache; the batched append + flash-decode kernels keep every user's attention over its own KV
+    /// range. For `b_n == 1` the path is bit-for-bit the single-stream `step` decode.
+    #[allow(non_snake_case)]
+    fn step_batched(
+        &self,
+        seq_caches: &mut [Vec<KvCache>],
+        positions: &[u32],
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        let c = &self.cfg;
+        let b_n = tokens.len();
+        let (h, hd) = (c.hidden, c.head_dim);
+        let (m, hu) = (b_n as u32, h as u32);
+        let W = self.world;
+
+        // input embedding (host Q8 gather + RMS-norm with ones), replicated to every gpu
+        let embd = self.g.tensor("token_embd.weight")?;
+        let embd_bytes = self.g.tensor_bytes(embd)?;
+        let row_q8 = (h / 32) * 34;
+        let mut x_host = vec![0f32; b_n * h];
+        for (bi, &tok) in tokens.iter().enumerate() {
+            if tok as usize >= c.vocab {
+                bail!("token {tok} >= vocab {}", c.vocab);
+            }
+            let d = dequant_q8_0_row(&embd_bytes[tok as usize * row_q8..(tok as usize + 1) * row_q8], h);
+            x_host[bi * h..(bi + 1) * h].copy_from_slice(&d);
+        }
+        // Per-sequence rope tables: each sequence's token sits at its own absolute position.
+        let (cos_h, sin_h) = rope_neox_tables_at(positions, hd, c.rope_base, None);
+
+        // Per-GPU buffers sized m=B, allocated ONCE and reused across all 52 layers. Plus the
+        // per-GPU per-layer per-sequence KV base-address arrays and per-GPU positions, uploaded
+        // once (base addresses are stable — `ensure_cap` already ran, no realloc this step).
+        let qsz = b_n * self.nqh_sh * hd;
+        let kvsz = b_n * self.nkvh_sh * hd;
+        let ffsz = b_n * self.nff_sh;
+        let mut bufs: Vec<GpuBufs> = Vec::with_capacity(W);
+        let mut o_cells: Vec<SyncCell> = Vec::with_capacity(W);
+        let mut d_cells: Vec<SyncCell> = Vec::with_capacity(W);
+        let mut kptr_dev: Vec<Vec<CudaSlice<u64>>> = Vec::with_capacity(W);
+        let mut vptr_dev: Vec<Vec<CudaSlice<u64>>> = Vec::with_capacity(W);
+        let mut pos_dev: Vec<CudaSlice<u32>> = Vec::with_capacity(W);
+        for gi in 0..W {
+            let s = &self.tp.streams[gi];
+            let mut xi = s.clone_htod(&x_host)?;
+            self.tp.kernels[gi].rms_norm_inplace(&mut xi, &self.ones_hidden[gi], c.eps, m, hu)?;
+            bufs.push(GpuBufs {
+                x: xi,
+                cos: s.clone_htod(&cos_h)?,
+                sin: s.clone_htod(&sin_h)?,
+                normed: s.alloc_zeros::<f32>(b_n * h)?,
+                q: s.alloc_zeros::<f32>(qsz)?,
+                kbuf: s.alloc_zeros::<f32>(kvsz)?,
+                vbuf: s.alloc_zeros::<f32>(kvsz)?,
+                attn: s.alloc_zeros::<f32>(qsz)?,
+                gatev: s.alloc_zeros::<f32>(qsz)?,
+                gatef: s.alloc_zeros::<f32>(ffsz)?,
+                up: s.alloc_zeros::<f32>(ffsz)?,
+                acc: s.alloc_zeros::<f32>(b_n * h)?,
+                recv: s.alloc_zeros::<f32>(b_n * h)?,
+            });
+            o_cells.push(SyncCell::new(s.alloc_zeros::<f32>(b_n * h)?));
+            d_cells.push(SyncCell::new(s.alloc_zeros::<f32>(b_n * h)?));
+            pos_dev.push(s.clone_htod(positions)?);
+            let mut kl = Vec::with_capacity(c.n_layers);
+            let mut vl = Vec::with_capacity(c.n_layers);
+            for il in 0..c.n_layers {
+                let kps: Vec<u64> = (0..b_n).map(|bi| dev_addr(s, &seq_caches[bi][gi].k[il])).collect();
+                let vps: Vec<u64> = (0..b_n).map(|bi| dev_addr(s, &seq_caches[bi][gi].v[il])).collect();
+                kl.push(s.clone_htod(&kps)?);
+                vl.push(s.clone_htod(&vps)?);
+            }
+            kptr_dev.push(kl);
+            vptr_dev.push(vl);
+        }
+
+        // One persistent host thread per GPU for the whole layer stack (same architecture as the
+        // single-stream `step`): the two per-layer all-reduces are cooperative, now reducing
+        // [B, hidden] per GPU. The worker drives the batched kernels via the per-GPU device
+        // pointer arrays built above; `seq_caches` stays alive (and untouched by the host) for the
+        // whole scope, so the on-device writes through those pointers are sound.
+        let o_cells = &o_cells;
+        let d_cells = &d_cells;
+        let len = (b_n * h) as u32;
+        let barrier = std::sync::Barrier::new(W);
+        let barrier = &barrier;
+        let kptr_dev = &kptr_dev;
+        let vptr_dev = &vptr_dev;
+        let pos_dev = &pos_dev;
+        std::thread::scope(|sc| -> Result<()> {
+            let handles: Vec<_> = bufs
+                .iter_mut()
+                .enumerate()
+                .map(|(gi, b)| {
+                    let kernels_g = &self.tp.kernels[gi];
+                    let stream_g = &self.tp.streams[gi];
+                    let layers_g = &self.layers[gi];
+                    let cfg = c;
+                    let (nqh, nkvh, nff) = (self.nqh_sh, self.nkvh_sh, self.nff_sh);
+                    let kptr_g = &kptr_dev[gi];
+                    let vptr_g = &vptr_dev[gi];
+                    let pos_g = &pos_dev[gi];
+                    sc.spawn(move || -> Result<()> {
+                        for il in 0..cfg.n_layers {
+                            let ctx = PhaseCtx {
+                                k: kernels_g,
+                                s: stream_g,
+                                layer: &layers_g[il],
+                                cfg,
+                                il,
+                                nqh_sh: nqh,
+                                nkvh_sh: nkvh,
+                                nff_sh: nff,
+                            };
+                            // attention -> own o-partial
+                            let o = unsafe { &mut *o_cells[gi].get() };
+                            ctx.attn_batched(b_n, b, o, pos_g, &kptr_g[il], &vptr_g[il])?;
+                            stream_g.synchronize()?;
+                            barrier.wait();
+                            all_reduce_coop(
+                                gi,
+                                W,
+                                kernels_g,
+                                stream_g,
+                                o_cells,
+                                &mut b.acc,
+                                &mut b.recv,
+                                len,
+                                barrier,
+                            )?;
+                            // post-attn norm + residual + FFN -> own down-partial
+                            let o = unsafe { &mut *o_cells[gi].get() };
+                            let d = unsafe { &mut *d_cells[gi].get() };
+                            ctx.ffn(b_n, b, o, d)?;
+                            stream_g.synchronize()?;
+                            barrier.wait();
+                            all_reduce_coop(
+                                gi,
+                                W,
+                                kernels_g,
+                                stream_g,
+                                d_cells,
+                                &mut b.acc,
+                                &mut b.recv,
+                                len,
+                                barrier,
+                            )?;
+                            // post-ffn norm + residual (own GPU, no cross-GPU dependency)
+                            let d = unsafe { &mut *d_cells[gi].get() };
+                            kernels_g.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m, hu)?;
+                            kernels_g.add_assign(&mut b.x, d, len)?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for hdl in handles {
+                hdl.join().map_err(|_| anyhow!("batched decode worker thread panicked"))??;
+            }
+            Ok(())
+        })?;
+
+        // --- head: output_norm (replicated), col-parallel LM head, per-sequence logits ---
+        let mut full: Vec<Vec<f32>> = (0..b_n).map(|_| vec![0f32; c.vocab]).collect();
+        for gi in 0..W {
+            let s = &self.tp.streams[gi];
+            let k = &self.tp.kernels[gi];
+            let mut normed = s.alloc_zeros::<f32>(b_n * h)?;
+            k.rms_norm(&mut normed, &bufs[gi].x, &self.output_norm[gi], c.eps, m, hu)?;
+            let mut logits = s.alloc_zeros::<f32>(b_n * self.vocab_sh)?;
+            k.gemm_q8_0(&mut logits, &self.output[gi], &normed, m, hu, self.vocab_sh as u32)?;
+            if (c.logit_scale - 1.0).abs() > f32::EPSILON {
+                k.scale(&mut logits, c.logit_scale, (b_n * self.vocab_sh) as u32)?;
+            }
+            if c.final_softcap > 0.0 {
+                k.softcap(&mut logits, c.final_softcap, (b_n * self.vocab_sh) as u32)?;
+            }
+            s.synchronize()?;
+            let part = s.clone_dtoh(&logits)?;
+            // this gpu owns vocab slice [gi*vocab_sh, (gi+1)*vocab_sh) for every sequence row
+            for (bi, fv) in full.iter_mut().enumerate() {
+                fv[gi * self.vocab_sh..(gi + 1) * self.vocab_sh]
+                    .copy_from_slice(&part[bi * self.vocab_sh..(bi + 1) * self.vocab_sh]);
+            }
+        }
+        Ok(full)
+    }
+
+    /// Continuous-batching entry: pull each sequence's per-GPU KV caches, decode one token for all
+    /// B sequences together at m=B, then reinsert the (one-token-longer) caches. One logit vector
+    /// per input item, in order. Every item must be a single-token decode with logits requested.
+    fn forward_batched(&mut self, items: &[tllm_core::engine::ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let b_n = items.len();
+        let mut seq_caches: Vec<Vec<KvCache>> = Vec::with_capacity(b_n);
+        let mut positions: Vec<u32> = Vec::with_capacity(b_n);
+        let mut tokens: Vec<u32> = Vec::with_capacity(b_n);
+        for it in items {
+            let pos0 = it.start_pos;
+            let mut caches = match self.caches.remove(&it.seq) {
+                Some(cc) => cc,
+                None => self.alloc_caches((pos0 + 1).max(256))?,
+            };
+            if pos0 < caches[0].len {
+                for cc in caches.iter_mut() {
+                    cc.len = pos0;
+                }
+            } else if pos0 > caches[0].len {
+                bail!("kv cache gap: pos0 {pos0} > len {} (prefix caching must be off)", caches[0].len);
+            }
+            self.ensure_cap(&mut caches, pos0 + 1)?;
+            seq_caches.push(caches);
+            positions.push(pos0 as u32);
+            tokens.push(it.tokens[0]);
+        }
+        let out = self.step_batched(&mut seq_caches, &positions, &tokens)?;
+        for (it, mut caches) in items.iter().zip(seq_caches) {
+            let newlen = it.start_pos + 1;
+            for cc in caches.iter_mut() {
+                cc.len = newlen;
+            }
+            self.caches.insert(it.seq, caches);
+        }
+        Ok(out)
+    }
+
     fn forward_cached(
         &mut self,
         seq: tllm_core::kv::SeqId,
@@ -698,6 +992,14 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
     }
 
     fn forward(&mut self, items: &[tllm_core::engine::ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        // Continuous batching: when several sequences each decode one token this step, run them
+        // together at m=B (weights read once, amortized across all users) via forward_batched —
+        // the multi-user aggregate-throughput lever. Each sequence attends its own KV cache.
+        let all_single_decode =
+            items.len() > 1 && items.iter().all(|it| it.tokens.len() == 1 && it.start_pos > 0 && it.need_logits);
+        if all_single_decode {
+            return self.forward_batched(items);
+        }
         let mut out = Vec::new();
         for it in items {
             let logits = self.forward_cached(it.seq, it.start_pos, &it.tokens, it.need_logits)?;
