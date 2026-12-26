@@ -168,8 +168,9 @@ impl PhaseCtx<'_> {
         k.gemm_q8_0(&mut b.vbuf, &lw.wv, &b.normed, m, hu, kv_cols)?;
         k.rms_norm_inplace(&mut b.q, &lw.q_norm, c.eps, (t_n * self.nqh_sh) as u32, hd as u32)?;
         k.rms_norm_inplace(&mut b.kbuf, &lw.k_norm, c.eps, (t_n * self.nkvh_sh) as u32, hd as u32)?;
-        k.rope_neox(&mut b.q, &b.cos, &b.sin, m, self.nqh_sh as u32, hd as u32)?;
-        k.rope_neox(&mut b.kbuf, &b.cos, &b.sin, m, self.nkvh_sh as u32, hd as u32)?;
+        // Muse-Glimmer uses NORM (interleaved 2i,2i+1) RoPE, not split-half NEOX.
+        k.rope(&mut b.q, &b.cos, &b.sin, m, self.nqh_sh as u32, hd as u32)?;
+        k.rope(&mut b.kbuf, &b.cos, &b.sin, m, self.nkvh_sh as u32, hd as u32)?;
         let off = pos0 * per;
         let n = t_n * per;
         s.memcpy_dtod(&b.kbuf.slice(0..n), &mut cache.k[il].slice_mut(off..off + n))?;
@@ -242,8 +243,8 @@ impl PhaseCtx<'_> {
         k.gemm_q8_0(&mut b.vbuf, &lw.wv, &b.normed, m, hu, kv_cols)?;
         k.rms_norm_inplace(&mut b.q, &lw.q_norm, c.eps, (b_n * self.nqh_sh) as u32, hd as u32)?;
         k.rms_norm_inplace(&mut b.kbuf, &lw.k_norm, c.eps, (b_n * self.nkvh_sh) as u32, hd as u32)?;
-        k.rope_neox(&mut b.q, &b.cos, &b.sin, m, self.nqh_sh as u32, hd as u32)?;
-        k.rope_neox(&mut b.kbuf, &b.cos, &b.sin, m, self.nkvh_sh as u32, hd as u32)?;
+        k.rope(&mut b.q, &b.cos, &b.sin, m, self.nqh_sh as u32, hd as u32)?;
+        k.rope(&mut b.kbuf, &b.cos, &b.sin, m, self.nkvh_sh as u32, hd as u32)?;
         // Append each sequence's new K/V row into its own cache at its own position (one launch).
         k.kv_append_batched(kptr, vptr, &b.kbuf, &b.vbuf, pos_dev, m, per as u32)?;
         k.attn_decode_batched(

@@ -318,8 +318,9 @@ impl MuseGlimmerBackend {
             k.gemm_q8_0(&mut vbuf, &lw.wv, &normed, m, hu, kv_cols)?;
             k.rms_norm_inplace(&mut q, &lw.q_norm, c.eps, (t_n * nql) as u32, hd as u32)?;
             k.rms_norm_inplace(&mut kbuf, &lw.k_norm, c.eps, (t_n * nkv) as u32, hd as u32)?;
-            k.rope_neox(&mut q, &cos, &sin, m, nql as u32, hd as u32)?;
-            k.rope_neox(&mut kbuf, &cos, &sin, m, nkv as u32, hd as u32)?;
+            // Muse-Glimmer uses NORM (interleaved 2i,2i+1) RoPE, not split-half NEOX.
+            k.rope(&mut q, &cos, &sin, m, nql as u32, hd as u32)?;
+            k.rope(&mut kbuf, &cos, &sin, m, nkv as u32, hd as u32)?;
 
             // append K/V into the cache at [pos0, total), then attend over the whole cache
             let off = pos0 * per;

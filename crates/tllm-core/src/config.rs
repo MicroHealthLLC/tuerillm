@@ -331,8 +331,22 @@ impl Config {
         if !["auto", "off", "mtp", "draft"].contains(&e.speculative.as_str()) {
             p.push("engine.speculative must be auto, off, mtp or draft".into());
         }
-        if !["auto", "tp", "dp", "ep", "pp"].contains(&e.parallel.as_str()) {
-            p.push("engine.parallel must be auto, tp, dp, ep or pp".into());
+        {
+            // Accept an optional explicit degree the planner understands: `tp4` or `tp:4`
+            // pins the strategy to that degree (must be a positive power of two). A bare
+            // base keeps the auto-chosen degree.
+            let pv = e.parallel.as_str();
+            let base = pv.trim_end_matches(|c: char| c.is_ascii_digit());
+            let base = base.strip_suffix(':').unwrap_or(base);
+            let degree_str = pv[base.len()..].strip_prefix(':').unwrap_or(&pv[base.len()..]);
+            let degree_ok = degree_str.is_empty()
+                || degree_str.parse::<usize>().map(|d| d > 0 && d.is_power_of_two()).unwrap_or(false);
+            if !["auto", "tp", "dp", "ep", "pp"].contains(&base) || !degree_ok {
+                p.push(
+                    "engine.parallel must be auto, tp, dp, ep or pp, optionally with a power-of-two degree (e.g. tp4)"
+                        .into(),
+                );
+            }
         }
         if !["auto", "on", "off"].contains(&e.expert_offload.as_str()) {
             p.push("engine.expert_offload must be auto, on or off".into());
