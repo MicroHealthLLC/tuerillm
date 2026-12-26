@@ -15,7 +15,7 @@
 
 use serde::Serialize;
 
-use crate::arch::{ModelKind, ModelSpec};
+use crate::arch::ModelSpec;
 use crate::gpu::GpuInfo;
 
 const GIB: u64 = 1 << 30;
@@ -175,12 +175,15 @@ pub fn plan(inp: &PlanInput) -> Result<Plan, PlanError> {
             Strategy::PipelineParallel { stages: k }
         }
         "ep" if !is_moe => return Err(PlanError::Forced("ep".into(), "model is not MoE".into())),
-        "ep" => match smallest(&|k| fits_k(k, spec.weight_bytes / k as u64)) {
-            Some(k) => Strategy::ExpertParallel { degree: k.max(2.min(n)) },
-            None => tiered(inp, &gpus, budget, dense_bytes, one_seq, &mut notes)?,
+        "ep" => match pinned("ep")? {
+            0 => match smallest(&|k| fits_k(k, spec.weight_bytes / k as u64)) {
+                Some(k) => Strategy::ExpertParallel { degree: k.max(2.min(n)) },
+                None => tiered(inp, &gpus, budget, dense_bytes, one_seq, &mut notes)?,
+            },
+            d => Strategy::ExpertParallel { degree: d },
         },
         _ => {
-            if spec.kind == ModelKind::Embedding || fits_one {
+            if !spec.kind.is_chat_compatible() || fits_one {
                 Strategy::DataParallel { replicas: n }
             } else if is_moe {
                 match smallest(&|k| fits_k(k, spec.weight_bytes / k as u64)) {

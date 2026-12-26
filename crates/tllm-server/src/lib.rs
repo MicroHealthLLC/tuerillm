@@ -6,24 +6,26 @@
 
 pub mod api;
 pub mod gen;
+pub mod mcp_admin;
+pub mod media_api;
 pub mod vision;
 
-use std::collections::{BTreeMap, HashMap};
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use tllm_core::arch::{Arch, ModelKind};
-use tllm_core::config::Config;
+use tllm_core::config::{verify_api_key, Config, ResolvedKeyPolicy};
 use tllm_core::engine::EngineHandle;
 use tllm_core::template::ChatTemplate;
 use tllm_core::tokenizer::Tokenizer;
@@ -35,6 +37,8 @@ pub struct ModelRuntime {
     pub arch: Arch,
     pub kind: ModelKind,
     pub tokenizer: Arc<Tokenizer>,
+    pub grammar_pieces: Arc<Vec<Vec<u8>>>,
+    pub special_mask: Arc<Vec<bool>>,
     pub template: Option<ChatTemplate>,
     pub replicas: Vec<EngineHandle>,
     /// EOS / end-of-turn ids that end generation.
@@ -56,15 +60,18 @@ impl ModelRuntime {
 
 pub struct AppState {
     pub config: Config,
-    pub models: BTreeMap<String, Arc<ModelRuntime>>,
+    pub config_file: Option<std::path::PathBuf>,
+    pub gpus: Vec<tllm_core::gpu::GpuInfo>,
+    pub models: std::collections::BTreeMap<String, Arc<ModelRuntime>>,
     pub default_model: Option<String>,
-    /// key -> tenant name. Empty = auth disabled.
-    pub keys: RwLock<BTreeMap<String, String>>,
+    /// Resolved tenant key policies (plaintext or `sha256:` hashed). Empty = auth disabled.
+    pub keys: RwLock<Vec<ResolvedKeyPolicy>>,
     pub mcp: Option<Arc<McpHub>>,
     pub ready: AtomicBool,
     pub limiter: Mutex<HashMap<String, TenantUsage>>,
     pub http_requests: AtomicU64,
     pub http_errors: AtomicU64,
+    pub auth_failures: AtomicU64,
     pub started: Instant,
 }
 
@@ -72,11 +79,29 @@ pub struct AppState {
 pub struct TenantUsage {
     window_start: Option<Instant>,
     in_window: u32,
+    tok_window_start: Option<Instant>,
+    tokens_in_window: u64,
+    day_start: Option<Instant>,
+    tokens_in_day: u64,
     in_flight: u32,
 }
 
 #[derive(Clone)]
 pub struct Tenant(pub Arc<str>);
+
+#[derive(Clone, Debug)]
+pub struct TenantAuth {
+    pub name: Arc<str>,
+    pub role: String,
+    pub models: Vec<String>,
+    pub allow_mcp: bool,
+}
+
+impl TenantAuth {
+    pub fn can_use_model(&self, model: &str) -> bool {
+        self.models.is_empty() || self.models.iter().any(|m| m == "*" || m == model)
+    }
+}
 
 impl AppState {
     pub fn model(&self, name: Option<&str>) -> Result<Arc<ModelRuntime>, api::ApiError> {
@@ -92,14 +117,102 @@ impl AppState {
             None => Err(api::ApiError::bad_request("no model given and no default model configured")),
         }
     }
+
+    pub fn record_tokens(&self, tenant: &str, tokens: u64) {
+        if tokens == 0 {
+            return;
+        }
+        let mut map = self.limiter.lock().unwrap();
+        let u = map.entry(tenant.to_string()).or_default();
+        let now = Instant::now();
+        if u.tok_window_start.is_none_or(|s| now.duration_since(s) >= Duration::from_secs(60)) {
+            u.tok_window_start = Some(now);
+            u.tokens_in_window = 0;
+        }
+        if u.day_start.is_none_or(|s| now.duration_since(s) >= Duration::from_secs(86_400)) {
+            u.day_start = Some(now);
+            u.tokens_in_day = 0;
+        }
+        u.tokens_in_window = u.tokens_in_window.saturating_add(tokens);
+        u.tokens_in_day = u.tokens_in_day.saturating_add(tokens);
+    }
+}
+
+struct TlsListener {
+    tcp: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+}
+
+impl axum::serve::Listener for TlsListener {
+    type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (stream, addr) = match self.tcp.accept().await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    tracing::warn!("tcp accept error: {e}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
+                }
+            };
+            match self.acceptor.accept(stream).await {
+                Ok(tls) => return (tls, addr),
+                Err(e) => tracing::debug!(peer = %addr, "TLS handshake failed: {e}"),
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.tcp.local_addr()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PeerAddr(pub SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>> for PeerAddr {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        PeerAddr(*stream.remote_addr())
+    }
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>> for PeerAddr {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, TlsListener>) -> Self {
+        PeerAddr(*stream.remote_addr())
+    }
+}
+
+#[allow(deprecated)]
+fn load_tls_acceptor(cert_path: &str, key_path: &str) -> Result<tokio_rustls::TlsAcceptor> {
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+        .with_context(|| format!("opening TLS cert {cert_path}"))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("parsing PEM certificates from {cert_path}"))?;
+    let key =
+        PrivateKeyDer::from_pem_file(key_path).with_context(|| format!("reading TLS private key from {key_path}"))?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("invalid TLS certificate / key pair")?;
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(cfg)))
 }
 
 pub async fn run(state: Arc<AppState>) -> Result<()> {
     let cfg = &state.config.server;
-    let app = router(state.clone());
+    let use_tls = !cfg.tls_cert.is_empty() && !cfg.tls_key.is_empty();
+    let tls_acceptor = if use_tls { Some(load_tls_acceptor(&cfg.tls_cert, &cfg.tls_key)?) } else { None };
+    let app = router(state.clone()).into_make_service_with_connect_info::<PeerAddr>();
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("TueriLLM listening on http://{addr} ({} model(s))", state.models.len());
+    let scheme = if use_tls { "https" } else { "http" };
+    tracing::info!("TueriLLM listening on {scheme}://{addr} ({} model(s))", state.models.len());
 
     if cfg.admin_port != 0 {
         let admin = Router::new()
@@ -120,9 +233,9 @@ pub async fn run(state: Arc<AppState>) -> Result<()> {
         tokio::spawn(async move {
             let Ok(mut hup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) else { return };
             while hup.recv().await.is_some() {
-                match st.config.api_keys() {
+                match st.config.resolved_key_policies() {
                     Ok(k) => {
-                        tracing::info!("reloaded {} API key(s)", k.len());
+                        tracing::info!("reloaded {} API key policy/policies", k.len());
                         *st.keys.write().unwrap() = k;
                     }
                     Err(e) => tracing::error!("API key reload failed: {e:#}"),
@@ -133,20 +246,37 @@ pub async fn run(state: Arc<AppState>) -> Result<()> {
 
     let grace = Duration::from_secs(cfg.shutdown_grace_secs);
     let st = state.clone();
-    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        // Fail readiness first so load balancers stop sending traffic, then drain.
-        st.ready.store(false, Ordering::SeqCst);
-        tracing::info!("shutdown requested: draining for up to {}s", grace.as_secs());
-    });
     let st2 = state.clone();
-    tokio::select! {
-        r = server => r?,
-        _ = async {
+    if let Some(acceptor) = tls_acceptor {
+        let tls_listener = TlsListener { tcp: listener, acceptor };
+        let server = axum::serve(tls_listener, app).with_graceful_shutdown(async move {
             shutdown_signal().await;
-            tokio::time::sleep(grace + Duration::from_secs(1)).await;
-        } => {
-            tracing::warn!("grace period over; exiting with {} request(s) in flight", in_flight(&st2));
+            st.ready.store(false, Ordering::SeqCst);
+            tracing::info!("shutdown requested: draining for up to {}s", grace.as_secs());
+        });
+        tokio::select! {
+            r = server => r?,
+            _ = async {
+                shutdown_signal().await;
+                tokio::time::sleep(grace + Duration::from_secs(1)).await;
+            } => {
+                tracing::warn!("grace period over; exiting with {} request(s) in flight", in_flight(&st2));
+            }
+        }
+    } else {
+        let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            st.ready.store(false, Ordering::SeqCst);
+            tracing::info!("shutdown requested: draining for up to {}s", grace.as_secs());
+        });
+        tokio::select! {
+            r = server => r?,
+            _ = async {
+                shutdown_signal().await;
+                tokio::time::sleep(grace + Duration::from_secs(1)).await;
+            } => {
+                tracing::warn!("grace period over; exiting with {} request(s) in flight", in_flight(&st2));
+            }
         }
     }
     Ok(())
@@ -178,13 +308,31 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/models/{id}", get(api::get_model))
         .route("/v1/chat/completions", post(api::chat_completions))
         .route("/v1/completions", post(api::completions))
+        .route("/v1/responses", post(api::responses))
         .route("/v1/embeddings", post(api::embeddings))
+        .route("/v1/rerank", post(media_api::rerank))
+        .route("/rerank", post(media_api::rerank))
+        .route("/v1/classify", post(media_api::classify))
+        .route("/classify", post(media_api::classify))
+        .route("/v1/audio/transcriptions", post(media_api::audio_transcriptions))
+        .route("/v1/audio/translations", post(media_api::audio_translations))
+        .route("/v1/audio/speech", post(media_api::audio_speech))
+        .route("/v1/audio/generations", post(media_api::music_generations))
+        .route("/v1/music/generations", post(media_api::music_generations))
+        .route("/v1/videos/generations", post(media_api::video_generations))
+        .route("/v1/tokenize", post(api::tokenize))
+        .route("/tokenize", post(api::tokenize))
+        .route("/v1/detokenize", post(api::detokenize))
+        .route("/detokenize", post(api::detokenize))
         .route("/v1/tuerillm/status", get(api::status))
+        .route("/mcp", post(mcp_admin::http_handler))
         .layer(middleware::from_fn_with_state(state.clone(), auth_and_limits))
         .layer(axum::extract::DefaultBodyLimit::max(max_body));
     Router::new()
         .merge(v1)
+        .route("/version", get(api::version))
         .route("/healthz", get(healthz))
+        .route("/health", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .layer(middleware::from_fn_with_state(state.clone(), cors_and_count))
@@ -218,6 +366,11 @@ async fn metrics(State(st): State<Arc<AppState>>) -> Response {
         o,
         "# TYPE tuerillm_http_errors_total counter\ntuerillm_http_errors_total {}",
         st.http_errors.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        o,
+        "# TYPE tuerillm_auth_failures_total counter\ntuerillm_auth_failures_total {}",
+        st.auth_failures.load(Ordering::Relaxed)
     );
     let _ =
         writeln!(o, "# TYPE tuerillm_uptime_seconds gauge\ntuerillm_uptime_seconds {}", st.started.elapsed().as_secs());
@@ -271,6 +424,8 @@ async fn cors_and_count(State(st): State<Arc<AppState>>, req: Request, next: Nex
     if let Ok(v) = HeaderValue::from_str(&rid) {
         h.insert("x-request-id", v);
     }
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if allowed {
         if let Some(o) = origin {
             h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
@@ -284,12 +439,56 @@ async fn cors_and_count(State(st): State<Arc<AppState>>, req: Request, next: Nex
     resp
 }
 
-/// API key check, per-key request rate and concurrency limits.
+fn ip_matches_rule(ip: IpAddr, rule: &str) -> bool {
+    let rule = rule.trim();
+    if rule == "*" {
+        return true;
+    }
+    if let Ok(exact) = rule.parse::<IpAddr>() {
+        return exact == ip;
+    }
+    if let Some((net_s, mask_s)) = rule.split_once('/') {
+        if let (Ok(IpAddr::V4(net)), Ok(prefix), IpAddr::V4(v4)) = (net_s.parse::<IpAddr>(), mask_s.parse::<u32>(), ip)
+        {
+            if prefix <= 32 {
+                let mask = if prefix == 0 { 0 } else { !0u32 << (32 - prefix) };
+                return (u32::from(v4) & mask) == (u32::from(net) & mask);
+            }
+        }
+    }
+    false
+}
+
+/// Optional IP allowlist, constant-time API key check (raw + `sha256:`), per-key ACLs, RPM, TPM & daily token quotas.
 async fn auth_and_limits(State(st): State<Arc<AppState>>, mut req: Request, next: Next) -> Response {
-    let tenant: String = {
+    if !st.config.security.ip_allowlist.is_empty() {
+        let peer_ip = req.extensions().get::<ConnectInfo<PeerAddr>>().map(|ci| ci.0 .0.ip());
+        if let Some(ip) = peer_ip {
+            if !st.config.security.ip_allowlist.iter().any(|r| ip_matches_rule(ip, r)) {
+                st.auth_failures.fetch_add(1, Ordering::Relaxed);
+                if st.config.security.audit_log {
+                    tracing::warn!(%ip, path = %req.uri().path(), "audit: ip_allowlist_denied");
+                }
+                return api::ApiError::new(StatusCode::FORBIDDEN, "ip_not_allowed", "client IP is not in ip_allowlist")
+                    .into_response();
+            }
+        }
+    }
+
+    let pol: ResolvedKeyPolicy = {
         let keys = st.keys.read().unwrap();
         if keys.is_empty() {
-            "anonymous".into()
+            ResolvedKeyPolicy {
+                name: "anonymous".into(),
+                secret_or_hash: String::new(),
+                role: "admin".into(),
+                models: vec![],
+                allow_mcp: true,
+                requests_per_minute: st.config.limits.requests_per_minute,
+                tokens_per_minute: st.config.limits.tokens_per_minute,
+                daily_token_budget: st.config.limits.daily_token_budget,
+                max_concurrent: st.config.limits.max_concurrent_per_key,
+            }
         } else {
             let presented = req
                 .headers()
@@ -298,9 +497,13 @@ async fn auth_and_limits(State(st): State<Arc<AppState>>, mut req: Request, next
                 .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
                 .map(str::trim)
                 .or_else(|| req.headers().get("x-api-key").and_then(|v| v.to_str().ok()));
-            match presented.and_then(|k| constant_time_lookup(&keys, k)) {
-                Some(t) => t,
+            match presented.and_then(|k| verify_api_key(&keys, k)) {
+                Some(p) => p,
                 None => {
+                    st.auth_failures.fetch_add(1, Ordering::Relaxed);
+                    if st.config.security.audit_log {
+                        tracing::warn!(path = %req.uri().path(), "audit: invalid_api_key");
+                    }
                     return api::ApiError::new(
                         StatusCode::UNAUTHORIZED,
                         "invalid_api_key",
@@ -311,6 +514,8 @@ async fn auth_and_limits(State(st): State<Arc<AppState>>, mut req: Request, next
             }
         }
     };
+
+    let tenant = pol.name.clone();
     let lim = &st.config.limits;
     {
         let mut map = st.limiter.lock().unwrap();
@@ -320,7 +525,15 @@ async fn auth_and_limits(State(st): State<Arc<AppState>>, mut req: Request, next
             u.window_start = Some(now);
             u.in_window = 0;
         }
-        if lim.requests_per_minute > 0 && u.in_window >= lim.requests_per_minute {
+        if u.tok_window_start.is_none_or(|s| now.duration_since(s) >= Duration::from_secs(60)) {
+            u.tok_window_start = Some(now);
+            u.tokens_in_window = 0;
+        }
+        if u.day_start.is_none_or(|s| now.duration_since(s) >= Duration::from_secs(86_400)) {
+            u.day_start = Some(now);
+            u.tokens_in_day = 0;
+        }
+        if pol.requests_per_minute > 0 && u.in_window >= pol.requests_per_minute {
             let retry = 60 - now.duration_since(u.window_start.unwrap()).as_secs();
             let mut r = api::ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -331,7 +544,26 @@ async fn auth_and_limits(State(st): State<Arc<AppState>>, mut req: Request, next
             r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(retry.max(1)));
             return r;
         }
-        if lim.max_concurrent_per_key > 0 && u.in_flight >= lim.max_concurrent_per_key {
+        if pol.tokens_per_minute > 0 && u.tokens_in_window >= pol.tokens_per_minute as u64 {
+            let retry = 60 - now.duration_since(u.tok_window_start.unwrap()).as_secs();
+            let mut r = api::ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "tokens_per_minute_exceeded",
+                "tokens per minute limit reached for this key",
+            )
+            .into_response();
+            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(retry.max(1)));
+            return r;
+        }
+        if pol.daily_token_budget > 0 && u.tokens_in_day >= pol.daily_token_budget {
+            return api::ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "quota_exceeded",
+                "daily token budget exhausted for this key",
+            )
+            .into_response();
+        }
+        if pol.max_concurrent > 0 && u.in_flight >= pol.max_concurrent {
             return api::ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_exceeded",
@@ -352,29 +584,22 @@ async fn auth_and_limits(State(st): State<Arc<AppState>>, mut req: Request, next
         u.in_window += 1;
         u.in_flight += 1;
     }
+    if st.config.security.audit_log {
+        tracing::info!(tenant = %tenant, role = %pol.role, path = %req.uri().path(), "audit: request_authorized");
+    }
     req.extensions_mut().insert(Tenant(tenant.as_str().into()));
+    req.extensions_mut().insert(TenantAuth {
+        name: tenant.as_str().into(),
+        role: pol.role,
+        models: pol.models,
+        allow_mcp: pol.allow_mcp,
+    });
     let guard = InFlight { st: st.clone(), tenant };
     let resp = next.run(req).await;
     // Streaming bodies outlive this point; tie the guard to the body.
     let (parts, body) = resp.into_parts();
     let body = Body::new(GuardedBody { inner: body, _guard: guard });
     Response::from_parts(parts, body)
-}
-
-fn constant_time_lookup(keys: &BTreeMap<String, String>, presented: &str) -> Option<String> {
-    let mut found = None;
-    for (k, t) in keys {
-        let a = k.as_bytes();
-        let b = presented.as_bytes();
-        let mut diff = (a.len() ^ b.len()) as u8;
-        for i in 0..a.len().max(b.len()) {
-            diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
-        }
-        if diff == 0 {
-            found = Some(t.clone());
-        }
-    }
-    found
 }
 
 struct InFlight {
@@ -416,11 +641,19 @@ impl http_body::Body for GuardedBody {
 pub fn mock_runtime(name: &str, kind: ModelKind, replicas: usize) -> ModelRuntime {
     use tllm_core::engine::{spawn, EngineOptions, MockBackend};
     let tok = Tokenizer::bytes_only();
+    let grammar_pieces = Arc::new(tok.grammar_pieces());
+    let special_mask = Arc::new(tok.special_mask().to_vec());
     let reps = (0..replicas.max(1))
         .map(|i| {
             spawn(
                 Box::new(MockBackend::new(tok.vocab_size())),
-                EngineOptions { max_batch_tokens: 8192, max_seqs: 256, prefix_cache: true },
+                EngineOptions {
+                    max_batch_tokens: 8192,
+                    max_seqs: 256,
+                    prefix_cache: true,
+                    ngram_spec_tokens: 0,
+                    model_spec_tokens: 0,
+                },
                 &format!("{name}-{i}"),
             )
         })
@@ -432,6 +665,8 @@ pub fn mock_runtime(name: &str, kind: ModelKind, replicas: usize) -> ModelRuntim
         kind,
         stop_ids: tok.eos.into_iter().collect(),
         tokenizer: Arc::new(tok),
+        grammar_pieces,
+        special_mask,
         template: None,
         replicas: reps,
         max_context,
@@ -442,7 +677,18 @@ pub fn mock_runtime(name: &str, kind: ModelKind, replicas: usize) -> ModelRuntim
 
 /// Build the shared state from a config and loaded models.
 pub fn build_state(config: Config, models: Vec<ModelRuntime>, mcp: Option<Arc<McpHub>>) -> Result<Arc<AppState>> {
-    let keys = config.api_keys()?;
+    build_state_with_meta(config, None, vec![], models, mcp)
+}
+
+/// Build the shared state with optional config file path and discovered GPU info (for `/mcp` AutoTune).
+pub fn build_state_with_meta(
+    config: Config,
+    config_file: Option<std::path::PathBuf>,
+    gpus: Vec<tllm_core::gpu::GpuInfo>,
+    models: Vec<ModelRuntime>,
+    mcp: Option<Arc<McpHub>>,
+) -> Result<Arc<AppState>> {
+    let keys = config.resolved_key_policies()?;
     let mut default_model = (!config.server.default_model.is_empty()).then(|| config.server.default_model.clone());
     if default_model.is_none() {
         let flagged = config.models.iter().find(|m| m.default).map(|m| m.name.clone());
@@ -450,6 +696,8 @@ pub fn build_state(config: Config, models: Vec<ModelRuntime>, mcp: Option<Arc<Mc
     }
     Ok(Arc::new(AppState {
         config,
+        config_file,
+        gpus,
         models: models.into_iter().map(|m| (m.name.clone(), Arc::new(m))).collect(),
         default_model,
         keys: RwLock::new(keys),
@@ -458,6 +706,7 @@ pub fn build_state(config: Config, models: Vec<ModelRuntime>, mcp: Option<Arc<Mc
         limiter: Mutex::new(HashMap::new()),
         http_requests: AtomicU64::new(0),
         http_errors: AtomicU64::new(0),
+        auth_failures: AtomicU64::new(0),
         started: Instant::now(),
     }))
 }

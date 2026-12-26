@@ -47,6 +47,7 @@ fn main() -> Result<()> {
                 start_pos: 0,
                 block_table: vec![],
                 need_logits: true,
+                embed_overrides: vec![],
             }])?
             .pop()
             .unwrap();
@@ -66,6 +67,7 @@ fn main() -> Result<()> {
                 start_pos: pos[bi],
                 block_table: vec![],
                 need_logits: true,
+                embed_overrides: vec![],
             })
             .collect();
         let outs = be.forward(&items)?;

@@ -98,6 +98,9 @@ pub enum KeyCmd {
         /// Tenant name used in logs, limits and metrics
         #[arg(long, default_value = "default")]
         name: String,
+        /// Store only `sha256:<hex>` in the config file instead of the raw secret
+        #[arg(long)]
+        hash: bool,
     },
     /// Add a key you already have
     Add { name: String, key: String },
@@ -450,11 +453,17 @@ fn key_cmd(p: &Path, cmd: KeyCmd) -> Result<()> {
             }
             return Ok(());
         }
-        KeyCmd::Generate { name } => {
+        KeyCmd::Generate { name, hash } => {
             check_name(&name, keys)?;
             let k = generate_key();
-            keys.push(format!("{name}:{k}"));
-            println!("{k}\n(store it now; `config key list` only shows it masked)");
+            if hash {
+                let digest = config::hash_api_key(&k);
+                keys.push(format!("{name}:{digest}"));
+                println!("{k}\n(save it now — only {digest} is stored in the config file!)");
+            } else {
+                keys.push(format!("{name}:{k}"));
+                println!("{k}\n(store it now; `config key list` only shows it masked)");
+            }
         }
         KeyCmd::Add { name, key } => {
             check_name(&name, keys)?;
@@ -545,14 +554,17 @@ mod tests {
             }
         )
         .is_err());
-        key_cmd(&p, KeyCmd::Generate { name: "ops".into() }).unwrap();
+        key_cmd(&p, KeyCmd::Generate { name: "ops".into(), hash: false }).unwrap();
+        key_cmd(&p, KeyCmd::Generate { name: "hashed-ops".into(), hash: true }).unwrap();
         mcp_cmd(&p, McpCmd::AddStdio { name: "fs".into(), command: "mcp-fs".into(), args: vec!["/d".into()] }).unwrap();
         let c = Config::load(Some(&p)).unwrap().config;
         assert_eq!(c.models[0].name, "g");
         assert!(c.models[0].default);
         assert!(c.server.api_keys[0].starts_with("ops:tllm-"));
+        assert!(c.server.api_keys[1].starts_with("hashed-ops:sha256:"));
         assert_eq!(c.mcp[0].command, "mcp-fs");
         key_cmd(&p, KeyCmd::Rm { name: "ops".into() }).unwrap();
+        key_cmd(&p, KeyCmd::Rm { name: "hashed-ops".into() }).unwrap();
         model_cmd(&p, ModelCmd::Rm { name: "g".into() }).unwrap();
         assert!(Config::load(Some(&p)).unwrap().config.models.is_empty());
         std::fs::remove_dir_all(dir).ok();

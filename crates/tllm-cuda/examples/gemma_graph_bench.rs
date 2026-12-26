@@ -28,7 +28,14 @@ fn main() -> Result<()> {
     // Reference: regular per-launch greedy decode.
     let mut be_ref = GemmaBackend::load(&path, gpu, cfg.clone())?;
     let mut cur = be_ref
-        .forward(&[ForwardItem { seq: 1, tokens: ids.clone(), start_pos: 0, block_table: vec![], need_logits: true }])?
+        .forward(&[ForwardItem {
+            seq: 1,
+            tokens: ids.clone(),
+            start_pos: 0,
+            block_table: vec![],
+            need_logits: true,
+            embed_overrides: vec![],
+        }])?
         .pop()
         .unwrap();
     let mut ref_toks = Vec::with_capacity(n);
@@ -44,6 +51,7 @@ fn main() -> Result<()> {
                 start_pos: toks.len() - 1,
                 block_table: vec![],
                 need_logits: true,
+                embed_overrides: vec![],
             }])?
             .pop()
             .unwrap();

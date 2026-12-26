@@ -28,7 +28,14 @@ fn main() -> Result<()> {
     eprintln!("[bench] prompt {} tokens, {n} decode steps", ids.len());
 
     // --- cached path (through the Backend/KV-cache) ---
-    let item = ForwardItem { seq: 1, tokens: ids.clone(), start_pos: 0, block_table: vec![], need_logits: true };
+    let item = ForwardItem {
+        seq: 1,
+        tokens: ids.clone(),
+        start_pos: 0,
+        block_table: vec![],
+        need_logits: true,
+        embed_overrides: vec![],
+    };
     let mut cur = be.forward(&[item])?.pop().unwrap();
     let mut toks = ids.clone();
     let t0 = Instant::now();
@@ -41,6 +48,7 @@ fn main() -> Result<()> {
             start_pos: toks.len() - 1,
             block_table: vec![],
             need_logits: true,
+            embed_overrides: vec![],
         };
         cur = be.forward(&[it])?.pop().unwrap();
     }

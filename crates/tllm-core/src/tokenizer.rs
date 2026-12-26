@@ -18,12 +18,19 @@ const TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}
 const TEKKEN_NUM3: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const O200K: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const GPT2: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
+const LLAMA3: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const QWEN2: &str =
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const STARCODER: &str = r"\p{N}|'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 
 pub fn pretokenizer_regex(pre: &str) -> &'static str {
     match pre {
         "tekken" => TEKKEN,
         "tekken-num3" => TEKKEN_NUM3,
         "inkling2" | "llama4" | "o200k" | "gpt-4o" => O200K,
+        "llama3" | "llama-bpe" | "llama-v3" | "falcon3" | "smollm" | "dbrx" => LLAMA3,
+        "qwen2" | "qwen3" | "deepseek-llm" | "deepseek-r1-qwen" | "yi" | "command-r" => QWEN2,
+        "starcoder" | "deepseek-coder" | "refact" => STARCODER,
         _ => GPT2,
     }
 }
@@ -40,11 +47,16 @@ pub struct Tokenizer {
     pub add_bos: bool,
     cache: Mutex<HashMap<String, Vec<u32>>>,
     // --- SentencePiece (SPM / unigram) path, used by Gemma (`tokenizer.ggml.model` =
-    // "gemma"/"gemma4"/"llama"). Empty/false for the byte-level BPE path above. ---
+    // "gemma"/"gemma4"/"llama") and XLM-RoBERTa / BGE-M3. ---
     spm: bool,
     scores: Vec<f32>,        // unigram log-prob per id; merge priority
     byte_fallback: Vec<i32>, // 256 entries: id of the `<0xXX>` token, or -1
     add_space_prefix: bool,  // SPM prepends a leading space (→ `▁`)
+    // --- WordPiece path, used by BERT / ModernBERT / Electra / DistilBERT / BGE. ---
+    wordpiece: bool,
+    wp_prefix: String,
+    wp_lowercase: bool,
+    unk_id: u32,
 }
 
 /// The SentencePiece whitespace marker `▁` (U+2581), used by Gemma/Llama SPM vocabs.
@@ -77,9 +89,9 @@ impl Tokenizer {
         let model = g.get_str("tokenizer.ggml.model").unwrap_or("gpt2");
         match model {
             "gpt2" => {}
-            // SentencePiece families (scores + byte fallback): Gemma and Llama.
-            "gemma" | "gemma4" | "llama" => return Self::from_gguf_spm(g),
-            other => bail!("tokenizer model {other:?} not supported yet (gpt2 BPE or gemma/llama SPM)"),
+            // SentencePiece / WordPiece families: Gemma, Llama, BERT/Nomic/BGE.
+            "gemma" | "gemma4" | "llama" | "bert" | "wp" | "wpm" => return Self::from_gguf_spm(g),
+            other => bail!("tokenizer model {other:?} not supported yet (gpt2 BPE, gemma/llama SPM, or bert WPM)"),
         }
         let toks: Vec<String> = g
             .get("tokenizer.ggml.tokens")
@@ -182,6 +194,10 @@ impl Tokenizer {
             scores,
             byte_fallback,
             add_space_prefix: g.get("tokenizer.ggml.add_space_prefix").and_then(Value::as_bool).unwrap_or(true),
+            wordpiece: false,
+            wp_prefix: String::new(),
+            wp_lowercase: false,
+            unk_id: 0,
         };
         t.scores.resize(t.tokens.len(), 0.0);
         Ok(t)
@@ -310,21 +326,96 @@ impl Tokenizer {
         }
     }
 
-    /// Build from a Hugging Face `tokenizer.json` (byte-level BPE), for models that ship
-    /// as safetensors rather than GGUF (e.g. the Mistral Embed tower). Reuses the same
-    /// byte-level BPE engine as [`Self::from_gguf`]; `ignore_merges` (tekken/tiktoken) is
-    /// already how `bpe()` works — a whole piece that is itself a vocab token is emitted
-    /// directly. The pretokenizer regex is taken from the file (falling back to tekken).
-    /// bos/eos are set from the vocab; `add_bos` is on when the post-processor prepends
-    /// `<s>` to a single sequence (Mistral's does). The post-processor's trailing `</s>`
-    /// is applied by the caller (the embeddings path) since `encode` adds only bos.
+    /// Build from a Hugging Face `tokenizer.json` (supporting **BPE**, **WordPiece** BERT,
+    /// and **Unigram** SentencePiece / XLM-RoBERTa / BGE-M3 / DeBERTa).
     pub fn from_hf_json(v: &serde_json::Value) -> Result<Tokenizer> {
         use serde_json::Value as J;
         let model = v.get("model").context("tokenizer.json: no `model`")?;
-        let vocab = model.get("vocab").and_then(J::as_object).context("tokenizer.json: no model.vocab")?;
+        let model_type = model.get("type").and_then(J::as_str).unwrap_or("");
         let added = v.get("added_tokens").and_then(J::as_array);
 
-        let mut max_id = vocab.values().filter_map(J::as_u64).max().unwrap_or(0);
+        // 1. Unigram (`model.vocab` is an array of `[piece, score]`, e.g. XLM-RoBERTa, BGE-M3, DeBERTa, T5)
+        if model_type == "Unigram" || model.get("vocab").and_then(J::as_array).is_some() {
+            let arr = model.get("vocab").and_then(J::as_array).context("Unigram vocab array")?;
+            let mut max_id = arr.len().saturating_sub(1);
+            if let Some(a) = added {
+                for t in a {
+                    if let Some(id) = t.get("id").and_then(J::as_u64) {
+                        max_id = max_id.max(id as usize);
+                    }
+                }
+            }
+            let n = max_id + 1;
+            let mut tokens: Vec<Vec<u8>> = vec![Vec::new(); n];
+            let mut vocab: HashMap<Vec<u8>, u32> = HashMap::with_capacity(n);
+            let mut scores = vec![-100.0f32; n];
+            let mut specials = Vec::new();
+            let mut special_ids = vec![false; n];
+            let mut byte_fallback = vec![-1i32; 256];
+
+            for (i, item) in arr.iter().enumerate() {
+                if let Some(pair) = item.as_array() {
+                    let piece = pair.first().and_then(J::as_str).unwrap_or("");
+                    let sc = pair.get(1).and_then(J::as_f64).unwrap_or(0.0) as f32;
+                    scores[i] = sc;
+                    if let Some(b) = parse_byte_token(piece) {
+                        byte_fallback[b as usize] = i as i32;
+                        tokens[i] = vec![b];
+                    } else {
+                        let bytes = piece.as_bytes().to_vec();
+                        vocab.entry(bytes.clone()).or_insert(i as u32);
+                        tokens[i] = bytes;
+                    }
+                }
+            }
+            if let Some(a) = added {
+                for t in a {
+                    let (Some(id), Some(content)) =
+                        (t.get("id").and_then(J::as_u64), t.get("content").and_then(J::as_str))
+                    else {
+                        continue;
+                    };
+                    let idx = id as usize;
+                    tokens[idx] = content.as_bytes().to_vec();
+                    if t.get("special").and_then(J::as_bool).unwrap_or(false) && !content.is_empty() {
+                        specials.push((content.to_string(), id as u32));
+                        special_ids[idx] = true;
+                    } else {
+                        vocab.entry(content.as_bytes().to_vec()).or_insert(id as u32);
+                    }
+                }
+            }
+            specials.sort_by_key(|s| std::cmp::Reverse(s.0.len()));
+            let find_sp = |s: &str| {
+                specials.iter().find(|(t, _)| t == s).map(|x| x.1).or_else(|| vocab.get(s.as_bytes()).copied())
+            };
+            let bos = find_sp("<s>").or_else(|| find_sp("[CLS]"));
+            let eos = find_sp("</s>").or_else(|| find_sp("[SEP]")).or_else(|| find_sp("<|endoftext|>"));
+            let unk_id = model.get("unk_id").and_then(J::as_u64).unwrap_or(0) as u32;
+            return Ok(Tokenizer {
+                tokens,
+                vocab,
+                merges: HashMap::new(),
+                specials,
+                special_ids,
+                pre: Regex::new(GPT2)?,
+                bos,
+                eos,
+                add_bos: bos.is_some(),
+                cache: Mutex::new(HashMap::new()),
+                spm: true,
+                scores,
+                byte_fallback,
+                add_space_prefix: true,
+                wordpiece: false,
+                wp_prefix: String::new(),
+                wp_lowercase: false,
+                unk_id,
+            });
+        }
+
+        let vocab_obj = model.get("vocab").and_then(J::as_object).context("tokenizer.json: no model.vocab")?;
+        let mut max_id = vocab_obj.values().filter_map(J::as_u64).max().unwrap_or(0);
         if let Some(a) = added {
             for t in a {
                 if let Some(id) = t.get("id").and_then(J::as_u64) {
@@ -333,14 +424,83 @@ impl Tokenizer {
             }
         }
         let n = max_id as usize + 1;
+
+        // 2. WordPiece (`model.type == "WordPiece"` or `continuing_subword_prefix` present, e.g. BERT, BGE, Electra)
+        if model_type == "WordPiece" || model.get("continuing_subword_prefix").is_some() {
+            let wp_prefix = model.get("continuing_subword_prefix").and_then(J::as_str).unwrap_or("##").to_string();
+            let unk_tok = model.get("unk_token").and_then(J::as_str).unwrap_or("[UNK]");
+            let wp_lowercase = v
+                .get("normalizer")
+                .and_then(|norm| {
+                    norm.get("lowercase")
+                        .and_then(J::as_bool)
+                        .or_else(|| norm.pointer("/normalizers/0/lowercase").and_then(J::as_bool))
+                })
+                .unwrap_or(false);
+
+            let mut tokens: Vec<Vec<u8>> = vec![Vec::new(); n];
+            let mut vocab: HashMap<Vec<u8>, u32> = HashMap::with_capacity(n);
+            let mut specials = Vec::new();
+            let mut special_ids = vec![false; n];
+            for (tok, id_val) in vocab_obj {
+                if let Some(id) = id_val.as_u64() {
+                    let idx = id as usize;
+                    let clean = tok.strip_prefix(&wp_prefix).unwrap_or(tok);
+                    tokens[idx] = clean.as_bytes().to_vec();
+                    vocab.insert(tok.as_bytes().to_vec(), id as u32);
+                }
+            }
+            if let Some(a) = added {
+                for t in a {
+                    let (Some(id), Some(content)) =
+                        (t.get("id").and_then(J::as_u64), t.get("content").and_then(J::as_str))
+                    else {
+                        continue;
+                    };
+                    let idx = id as usize;
+                    tokens[idx] = content.as_bytes().to_vec();
+                    vocab.entry(content.as_bytes().to_vec()).or_insert(id as u32);
+                    if t.get("special").and_then(J::as_bool).unwrap_or(false) && !content.is_empty() {
+                        specials.push((content.to_string(), id as u32));
+                        special_ids[idx] = true;
+                    }
+                }
+            }
+            specials.sort_by_key(|s| std::cmp::Reverse(s.0.len()));
+            let find = |s: &str| vocab.get(s.as_bytes()).copied();
+            let bos = find("[CLS]").or_else(|| find("<s>"));
+            let eos = find("[SEP]").or_else(|| find("</s>"));
+            let unk_id = find(unk_tok).unwrap_or(100);
+            return Ok(Tokenizer {
+                tokens,
+                vocab,
+                merges: HashMap::new(),
+                specials,
+                special_ids,
+                pre: Regex::new(GPT2)?,
+                bos,
+                eos,
+                add_bos: bos.is_some(),
+                cache: Mutex::new(HashMap::new()),
+                spm: false,
+                scores: vec![],
+                byte_fallback: vec![-1; 256],
+                add_space_prefix: false,
+                wordpiece: true,
+                wp_prefix,
+                wp_lowercase,
+                unk_id,
+            });
+        }
+
+        // 3. Byte-level BPE (Mistral, RoBERTa, ModernBERT, Qwen, Whisper, Llama-3, Orpheus)
         let mut tokens = vec![String::new(); n];
         let mut types = vec![1u64; n];
-        for (tok, id) in vocab {
+        for (tok, id) in vocab_obj {
             if let Some(id) = id.as_u64() {
                 tokens[id as usize] = tok.clone();
             }
         }
-        // Mark special added tokens as control (type 3): matched literally, not byte-decoded.
         if let Some(a) = added {
             for t in a {
                 let (Some(id), Some(content)) = (t.get("id").and_then(J::as_u64), t.get("content").and_then(J::as_str))
@@ -354,7 +514,6 @@ impl Tokenizer {
             }
         }
 
-        // merges: either ["a b", ...] or [["a","b"], ...] depending on the file version.
         let merges: Vec<String> = model
             .get("merges")
             .and_then(J::as_array)
@@ -369,7 +528,6 @@ impl Tokenizer {
             })
             .unwrap_or_default();
 
-        // Pretokenizer regex: Sequence[Split{Regex}, ByteLevel] or a bare Split.
         let pre = v
             .pointer("/pre_tokenizer/pretokenizers/0/pattern/Regex")
             .or_else(|| v.pointer("/pre_tokenizer/pattern/Regex"))
@@ -378,16 +536,97 @@ impl Tokenizer {
             .to_string();
 
         let mut t = Self::new(&tokens, &types, &merges, &pre)?;
-        let find = |s: &str| vocab.get(s).and_then(J::as_u64).map(|v| v as u32);
-        t.bos = find("<s>");
-        t.eos = find("</s>");
-        // Single-sequence template prepends <s>.
+        let (bos, eos) = {
+            let find = |s: &str| t.token_id(s).or_else(|| vocab_obj.get(s).and_then(J::as_u64).map(|v| v as u32));
+            let bos = find("<s>").or_else(|| find("[CLS]")).or_else(|| find("<|bos|>"));
+            let eos = find("</s>")
+                .or_else(|| find("[SEP]"))
+                .or_else(|| find("<|endoftext|>"))
+                .or_else(|| find("<|im_end|>"))
+                .or_else(|| find("<|eot_id|>"));
+            (bos, eos)
+        };
+        t.bos = bos;
+        t.eos = eos;
         t.add_bos = v
             .pointer("/post_processor/single/0/SpecialToken/id")
             .and_then(J::as_str)
-            .map(|s| s == "<s>")
+            .map(|s| matches!(s, "<s>" | "[CLS]"))
             .unwrap_or(t.bos.is_some());
         Ok(t)
+    }
+
+    /// Build a WordPiece tokenizer from classic BERT `vocab.txt` (one token per line).
+    pub fn from_vocab_txt(txt: &str, lowercase: bool) -> Result<Tokenizer> {
+        let lines: Vec<&str> = txt.lines().collect();
+        let n = lines.len();
+        if n == 0 {
+            bail!("empty vocab.txt");
+        }
+        let mut tokens = Vec::with_capacity(n);
+        let mut vocab = HashMap::with_capacity(n);
+        let mut specials = Vec::new();
+        let mut special_ids = vec![false; n];
+        for (i, &tok) in lines.iter().enumerate() {
+            let clean = tok.strip_prefix("##").unwrap_or(tok);
+            tokens.push(clean.as_bytes().to_vec());
+            vocab.insert(tok.as_bytes().to_vec(), i as u32);
+            if tok.starts_with('[') && tok.ends_with(']') && tok.len() >= 3 {
+                specials.push((tok.to_string(), i as u32));
+                special_ids[i] = true;
+            }
+        }
+        specials.sort_by_key(|s| std::cmp::Reverse(s.0.len()));
+        let bos = vocab.get(b"[CLS]".as_slice()).copied();
+        let eos = vocab.get(b"[SEP]".as_slice()).copied();
+        let unk_id = vocab.get(b"[UNK]".as_slice()).copied().unwrap_or(100);
+        Ok(Tokenizer {
+            tokens,
+            vocab,
+            merges: HashMap::new(),
+            specials,
+            special_ids,
+            pre: Regex::new(GPT2)?,
+            bos,
+            eos,
+            add_bos: bos.is_some(),
+            cache: Mutex::new(HashMap::new()),
+            spm: false,
+            scores: vec![],
+            byte_fallback: vec![-1; 256],
+            add_space_prefix: false,
+            wordpiece: true,
+            wp_prefix: "##".into(),
+            wp_lowercase: lowercase,
+            unk_id,
+        })
+    }
+
+    /// Load a tokenizer from a Hugging Face model directory (`tokenizer.json`, `vocab.txt`,
+    /// or byte-level fallback for pure audio/video models without text vocab files).
+    pub fn from_hf_dir(dir: &std::path::Path) -> Result<Tokenizer> {
+        let dir = if dir.is_file() { dir.parent().unwrap_or(dir) } else { dir };
+        let tj = dir.join("tokenizer.json");
+        if tj.is_file() {
+            let v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&tj).with_context(|| format!("read {}", tj.display()))?)
+                    .context("parse tokenizer.json")?;
+            return Self::from_hf_json(&v);
+        }
+        let vt = dir.join("vocab.txt");
+        if vt.is_file() {
+            let txt = std::fs::read_to_string(&vt)?;
+            let lc = dir
+                .join("tokenizer_config.json")
+                .is_file()
+                .then(|| std::fs::read_to_string(dir.join("tokenizer_config.json")).ok())
+                .flatten()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v.get("do_lower_case").and_then(serde_json::Value::as_bool))
+                .unwrap_or(true);
+            return Self::from_vocab_txt(&txt, lc);
+        }
+        Ok(Self::bytes_only())
     }
 
     /// `types`: 1 normal, 3 control, 4 user-defined (both 3 and 4 are matched literally).
@@ -441,6 +680,10 @@ impl Tokenizer {
             scores: vec![],
             byte_fallback: vec![-1; 256],
             add_space_prefix: false,
+            wordpiece: false,
+            wp_prefix: String::new(),
+            wp_lowercase: false,
+            unk_id: 0,
         })
     }
 
@@ -513,13 +756,85 @@ impl Tokenizer {
         Ok(out)
     }
 
-    /// Encode one fragment with no special tokens, via SPM or byte-level BPE.
+    /// Encode one fragment with no special tokens, via WordPiece, SPM, or byte-level BPE.
     fn encode_fragment(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
-        if self.spm {
+        if self.wordpiece {
+            self.encode_wordpiece(text, out);
+            Ok(())
+        } else if self.spm {
             self.encode_spm(text, out);
             Ok(())
         } else {
             self.encode_plain(text, out)
+        }
+    }
+
+    fn encode_wordpiece(&self, text: &str, out: &mut Vec<u32>) {
+        let owned;
+        let src = if self.wp_lowercase {
+            owned = text.to_lowercase();
+            owned.as_str()
+        } else {
+            text
+        };
+        // Split on whitespace and isolate punctuation characters (standard BERT BasicTokenizer).
+        let mut words: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for ch in src.chars() {
+            if ch.is_whitespace() {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            } else if ch.is_ascii_punctuation() || (!ch.is_alphanumeric() && ch > '\x7f') {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+                words.push(ch.to_string());
+            } else {
+                cur.push(ch);
+            }
+        }
+        if !cur.is_empty() {
+            words.push(cur);
+        }
+
+        for w in words {
+            if w.chars().count() > 200 {
+                out.push(self.unk_id);
+                continue;
+            }
+            let mut sub_ids = Vec::new();
+            let mut start = 0usize;
+            let mut is_bad = false;
+            while start < w.len() {
+                let mut end = w.len();
+                let mut found = None;
+                while start < end {
+                    let sub = &w[start..end];
+                    let cand = if start == 0 { sub.to_string() } else { format!("{}{sub}", self.wp_prefix) };
+                    if let Some(&id) = self.vocab.get(cand.as_bytes()) {
+                        found = Some(id);
+                        break;
+                    }
+                    // Step back one UTF-8 character boundary.
+                    end -= 1;
+                    while end > start && !w.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                }
+                if let Some(id) = found {
+                    sub_ids.push(id);
+                    start = end;
+                } else {
+                    is_bad = true;
+                    break;
+                }
+            }
+            if is_bad {
+                out.push(self.unk_id);
+            } else {
+                out.extend_from_slice(&sub_ids);
+            }
         }
     }
 
@@ -595,6 +910,36 @@ impl Tokenizer {
     /// (streaming) use it to apply `▁`→space.
     pub fn is_spm(&self) -> bool {
         self.spm
+    }
+
+    /// Raw decoded byte piece per token ID (converting SentencePiece `▁` to ASCII space `' '`
+    /// so byte-level grammar constraints like JSON Schema work identically across BPE & SPM).
+    pub fn grammar_pieces(&self) -> Vec<Vec<u8>> {
+        if !self.spm {
+            return self.tokens.clone();
+        }
+        self.tokens
+            .iter()
+            .map(|b| {
+                let mut out = Vec::with_capacity(b.len());
+                let mut i = 0;
+                while i < b.len() {
+                    if i + 3 <= b.len() && b[i] == 0xE2 && b[i + 1] == 0x96 && b[i + 2] == 0x81 {
+                        out.push(b' ');
+                        i += 3;
+                    } else {
+                        out.push(b[i]);
+                        i += 1;
+                    }
+                }
+                out
+            })
+            .collect()
+    }
+
+    /// Per-token boolean mask indicating control/special tokens (`true` = special).
+    pub fn special_mask(&self) -> &[bool] {
+        &self.special_ids
     }
 }
 

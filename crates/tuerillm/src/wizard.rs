@@ -22,28 +22,46 @@ struct Preset {
 
 const PRESETS: &[Preset] = &[
     Preset {
-        label: "Muse Glimmer 1.5 30B (dense, vision, 1M ctx)",
+        label: "Qwen 3 8B Instruct (fast universal chat/coding/tools)",
+        name: "qwen3-8b",
+        source: "unsloth/Qwen3-8B-GGUF:UD-Q4_K_XL",
+        note: "~5.1 GB; fits any 8 GB+ RTX GPU",
+    },
+    Preset {
+        label: "Llama 3.3 70B Instruct (production general + tool use)",
+        name: "llama3-70b",
+        source: "unsloth/Llama-3.3-70B-Instruct-GGUF:Q4_K_M",
+        note: "~42 GB; one 48 GB card or 2 x 24 GB",
+    },
+    Preset {
+        label: "Gemma 4 E4B Instruct (multimodal vision + 128K ctx)",
+        name: "gemma4-e4b",
+        source: "unsloth/gemma-4-E4B-it-GGUF:Q8_0",
+        note: "~5.0 GB + mmproj; fast single-GPU multimodal",
+    },
+    Preset {
+        label: "DeepSeek R1 / V3 (MLA + MoE reasoning)",
+        name: "deepseek-r1",
+        source: "unsloth/DeepSeek-R1-Distill-Qwen-32B-GGUF:Q4_K_M",
+        note: "~19.8 GB; fits a single 24 GB GPU",
+    },
+    Preset {
+        label: "Muse Glimmer 1.5 30B (dense, vision, DFlash spec, 1M ctx)",
         name: "glimmer",
         source: "unsloth/Muse-Glimmer-1.5-30B-GGUF:Q8_0",
         note: "~31 GB; one 48 GB card, or 2 x 24 GB",
     },
     Preset {
-        label: "NemoChonk Nano 95B-A7B (MoE, MXFP4 experts)",
+        label: "NemoChonk Nano 95B-A7B (hybrid Gated-Delta + DSA + MXFP4 MoE)",
         name: "nemochonk-nano",
         source: "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q8_K_XL",
-        note: "~58 GB; 2 x 48 GB or 4 x 24 GB, or 1 card + host RAM",
+        note: "~58 GB; 2 x 48 GB, or 1 GPU + Strata pinned host RAM",
     },
     Preset {
-        label: "NemoChonk Flash 422B-A24B (MoE, MXFP4)",
-        name: "nemochonk-flash",
-        source: "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF:MXFP4",
-        note: "~240 GB; 8 x 48 GB, or fewer GPUs + lots of host RAM",
-    },
-    Preset {
-        label: "Mistral Multimodal Embed 1B (embeddings)",
+        label: "Nomic Embed Text v1.5 (GGUF embeddings)",
         name: "embed",
-        source: "AtomicChat/Mistral-Multimodal-Embed-1B-GGUF:Q8_0",
-        note: "~1.3 GB; shares a GPU with anything",
+        source: "nomic-ai/nomic-embed-text-v1.5-GGUF:Q8_0",
+        note: "~0.15 GB; shares a GPU with anything",
     },
 ];
 
@@ -99,7 +117,7 @@ fn quick(c: &mut Config) -> Result<()> {
     let picked = MultiSelect::with_theme(&t)
         .with_prompt("Which models? (Space to toggle, Enter to confirm)")
         .items(&labels)
-        .defaults(&[true, false, false, true])
+        .defaults(&[true, false, false, false, false, false, true])
         .interact()?;
     for i in picked {
         let p = &PRESETS[i];
@@ -118,19 +136,26 @@ fn quick(c: &mut Config) -> Result<()> {
     let keys = Select::with_theme(&t)
         .with_prompt("API keys")
         .items([
-            "Generate a key now",
+            "Generate a SHA-256 hashed key now (recommended: plaintext never stored on disk)",
+            "Generate a standard key now",
             "Use a key file (e.g. mounted Kubernetes Secret)",
-            "No keys (localhost or behind a gateway)",
+            "No keys (zero-friction local mode or behind an auth gateway)",
         ])
-        .default(if target == 2 { 1 } else { 0 })
+        .default(if target == 2 { 2 } else { 3 })
         .interact()?;
     match keys {
         0 => {
             let k = generate_key();
+            let digest = config::hash_api_key(&k);
+            c.server.api_keys.push(format!("default:{digest}"));
+            println!("\n  Your API key: {k}\n  (SAVE IT NOW — only `{digest}` is written to disk!)\n");
+        }
+        1 => {
+            let k = generate_key();
             c.server.api_keys.push(format!("default:{k}"));
             println!("\n  Your API key: {k}\n  (save it now; it is stored in the config file)\n");
         }
-        1 => {
+        2 => {
             c.server.api_keys_file = Input::with_theme(&t)
                 .with_prompt("Key file path")
                 .default("/etc/tuerillm/keys/api-keys".to_string())
@@ -333,6 +358,8 @@ fn server_menu(c: &mut Config) -> Result<()> {
                 &[
                     "server.host",
                     "server.port",
+                    "server.tls_cert",
+                    "server.tls_key",
                     "server.request_timeout_secs",
                     "server.max_request_mb",
                     "server.shutdown_grace_secs",
@@ -599,6 +626,8 @@ fn engine_menu(c: &mut Config) -> Result<()> {
             "engine.expert_offload",
             "engine.host_memory_gb",
             "engine.kv_block_size",
+            "engine.quant_policy",
+            "engine.isq",
             "engine.allow_low_bit",
         ],
     )
@@ -676,8 +705,15 @@ fn tools_menu(c: &mut Config) -> Result<()> {
 fn limits_menu(c: &mut Config) -> Result<()> {
     section_menu(
         c,
-        "Limits",
-        &["limits.requests_per_minute", "limits.max_concurrent_per_key", "limits.max_tokens_cap", "limits.max_queue"],
+        "Limits & Quotas",
+        &[
+            "limits.requests_per_minute",
+            "limits.tokens_per_minute",
+            "limits.daily_token_budget",
+            "limits.max_concurrent_per_key",
+            "limits.max_tokens_cap",
+            "limits.max_queue",
+        ],
     )
 }
 

@@ -5,10 +5,15 @@
 //! backend (`tllm-cuda`) plugs in through [`engine::Backend`].
 
 pub mod arch;
+pub mod autotune;
+pub mod catalog;
 pub mod config;
 pub mod engine;
 pub mod gpu;
+pub mod grammar;
 pub mod kv;
+pub mod media;
+pub mod ngram;
 pub mod ops;
 pub mod planner;
 pub mod safetensors;

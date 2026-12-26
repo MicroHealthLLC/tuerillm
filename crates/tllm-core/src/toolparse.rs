@@ -26,8 +26,9 @@ pub trait OutputParser: Send {
 pub fn parser_for(arch: &crate::arch::Arch, tools: Option<&Value>) -> Box<dyn OutputParser> {
     match arch {
         crate::arch::Arch::MuseGlimmer => Box::new(GlimmerParser::new(tools.cloned())),
-        crate::arch::Arch::Gemma4 => Box::new(GemmaParser::new(tools.cloned())),
-        _ => Box::new(MistralParser::default()),
+        crate::arch::Arch::Gemma4 | crate::arch::Arch::Gemma => Box::new(GemmaParser::new(tools.cloned())),
+        crate::arch::Arch::NemoChonk => Box::new(MistralParser::default()),
+        _ => Box::new(HermesQwenParser::default()),
     }
 }
 
@@ -591,6 +592,197 @@ fn strip_quotes(s: &str) -> String {
     t.strip_prefix(GM_QUOTE).and_then(|t| t.strip_suffix(GM_QUOTE)).unwrap_or(t).replace(GM_QUOTE, "")
 }
 
+// ---------------------------------------------------------------- Hermes / Qwen / Llama / Universal
+//
+// Handles:
+// - `<think>…</think>` AND `[THINK]…[/THINK]` reasoning blocks
+// - `<tool_call>{"name": "fn", "arguments": {...}}</tool_call>` (Qwen 2.5/3, Hermes, Solar, Yi)
+// - `[TOOL_CALLS]name[ARGS]{...}` (Mistral v0.3 / Nemo / Ministral)
+// - `<|python_tag|>{"name": "fn", "parameters": {...}}` (Llama 3.1/3.2/3.3/4)
+
+#[derive(Default)]
+pub struct HermesQwenParser {
+    buf: String,
+    in_think: Option<&'static str>, // closing tag `</think>` or `[/THINK]`
+    in_mistral_tool: bool,
+    mistral_name: String,
+    calls: usize,
+}
+
+const HQ_THINK: &str = "<think>";
+const HQ_END_THINK: &str = "</think>";
+const HQ_CALL_OPEN: &str = "<tool_call>";
+const HQ_CALL_CLOSE: &str = "</tool_call>";
+const HQ_PYTAG: &str = "<|python_tag|>";
+
+impl HermesQwenParser {
+    fn emit_json_tool(&mut self, raw: &str, out: &mut Vec<Delta>) -> bool {
+        let trimmed = raw.trim();
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            return false;
+        };
+        let Some(name) = v.get("name").and_then(Value::as_str) else {
+            return false;
+        };
+        let args_val =
+            v.get("arguments").or_else(|| v.get("parameters")).cloned().unwrap_or_else(|| Value::Object(Map::new()));
+        let arguments = match args_val {
+            Value::String(s) => s,
+            other => other.to_string(),
+        };
+        out.push(Delta::ToolCall { index: self.calls, id: call_id(), name: name.to_string(), arguments });
+        self.calls += 1;
+        true
+    }
+
+    fn run(&mut self, out: &mut Vec<Delta>, eof: bool) {
+        loop {
+            if let Some(close_tag) = self.in_think {
+                if let Some(p) = self.buf.find(close_tag) {
+                    let thought = self.buf[..p].to_string();
+                    push_text(out, true, &thought);
+                    self.buf.drain(..p + close_tag.len());
+                    self.in_think = None;
+                    continue;
+                }
+                let hold = if eof { 0 } else { held_suffix(&self.buf, &[close_tag]) };
+                let cut = self.buf.len() - hold;
+                if self.buf.is_char_boundary(cut) {
+                    let thought = self.buf[..cut].to_string();
+                    push_text(out, true, &thought);
+                    self.buf.drain(..cut);
+                }
+                return;
+            }
+
+            if self.in_mistral_tool {
+                if self.mistral_name.is_empty() {
+                    if let Some(p) = self.buf.find(M_ARGS) {
+                        self.mistral_name = self.buf[..p].trim().to_string();
+                        self.buf.drain(..p + M_ARGS.len());
+                    } else {
+                        if eof {
+                            let rem = std::mem::take(&mut self.buf);
+                            push_text(out, false, &rem);
+                            self.in_mistral_tool = false;
+                        }
+                        return;
+                    }
+                }
+                let trimmed = self.buf.trim_start();
+                let lead = self.buf.len() - trimmed.len();
+                let mut it = serde_json::Deserializer::from_str(trimmed).into_iter::<Value>();
+                match it.next() {
+                    Some(Ok(v)) => {
+                        let end = lead + it.byte_offset();
+                        out.push(Delta::ToolCall {
+                            index: self.calls,
+                            id: call_id(),
+                            name: std::mem::take(&mut self.mistral_name),
+                            arguments: v.to_string(),
+                        });
+                        self.calls += 1;
+                        self.buf.drain(..end);
+                        self.in_mistral_tool = false;
+                        continue;
+                    }
+                    _ => {
+                        if eof {
+                            self.in_mistral_tool = false;
+                            self.buf.clear();
+                        }
+                        return;
+                    }
+                }
+            }
+
+            let markers = &[HQ_THINK, M_THINK, HQ_CALL_OPEN, M_CALLS, HQ_PYTAG, M_EOS];
+            match find_marker(&self.buf, markers) {
+                Some((p, idx)) => {
+                    let before = self.buf[..p].to_string();
+                    push_text(out, false, &before);
+                    let m = markers[idx];
+                    match m {
+                        HQ_THINK => {
+                            self.buf.drain(..p + m.len());
+                            self.in_think = Some(HQ_END_THINK);
+                        }
+                        M_THINK => {
+                            self.buf.drain(..p + m.len());
+                            self.in_think = Some(M_ENDTHINK);
+                        }
+                        M_CALLS => {
+                            self.buf.drain(..p + m.len());
+                            self.in_mistral_tool = true;
+                        }
+                        HQ_CALL_OPEN => {
+                            let body_start = p + m.len();
+                            if let Some(rel_end) = self.buf[body_start..].find(HQ_CALL_CLOSE) {
+                                let body = self.buf[body_start..body_start + rel_end].to_string();
+                                let _ = self.emit_json_tool(&body, out);
+                                self.buf.drain(..body_start + rel_end + HQ_CALL_CLOSE.len());
+                            } else {
+                                self.buf.drain(..p);
+                                if eof {
+                                    let body = self.buf[m.len()..].to_string();
+                                    let _ = self.emit_json_tool(&body, out);
+                                    self.buf.clear();
+                                }
+                                return;
+                            }
+                        }
+                        HQ_PYTAG => {
+                            let body_start = p + m.len();
+                            let trimmed = self.buf[body_start..].trim_start();
+                            let lead = self.buf[body_start..].len() - trimmed.len();
+                            let mut it = serde_json::Deserializer::from_str(trimmed).into_iter::<Value>();
+                            if let Some(Ok(v)) = it.next() {
+                                let end = body_start + lead + it.byte_offset();
+                                let s = v.to_string();
+                                let _ = self.emit_json_tool(&s, out);
+                                self.buf.drain(..end);
+                            } else {
+                                self.buf.drain(..p);
+                                if eof {
+                                    self.buf.clear();
+                                }
+                                return;
+                            }
+                        }
+                        _ => {
+                            self.buf.drain(..p + m.len());
+                        }
+                    }
+                }
+                None => {
+                    let hold = if eof { 0 } else { held_suffix(&self.buf, markers) };
+                    let cut = self.buf.len() - hold;
+                    if self.buf.is_char_boundary(cut) {
+                        let text = self.buf[..cut].to_string();
+                        push_text(out, false, &text);
+                        self.buf.drain(..cut);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl OutputParser for HermesQwenParser {
+    fn push(&mut self, text: &str) -> Vec<Delta> {
+        self.buf.push_str(text);
+        let mut out = vec![];
+        self.run(&mut out, false);
+        out
+    }
+    fn finish(&mut self) -> Vec<Delta> {
+        let mut out = vec![];
+        self.run(&mut out, true);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,5 +860,17 @@ mod tests {
         let (c, r, _) = collapse(feed(&mut GlimmerParser::new(None), " to=user<|message|>Hello there.<|eot|>", 3));
         assert_eq!(c, "Hello there.");
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn hermes_qwen_think_and_tool_calls_any_chunking() {
+        let s = "<think>Check weather first.</think>Let me check.<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\"}}</tool_call>";
+        for chunk in [1, 2, 5, 19, 200] {
+            let mut p = HermesQwenParser::default();
+            let (c, r, t) = collapse(feed(&mut p, s, chunk));
+            assert_eq!(r, "Check weather first.", "chunk={chunk}");
+            assert_eq!(c, "Let me check.", "chunk={chunk}");
+            assert_eq!(t, vec![("get_weather".into(), json!({"city": "Tokyo"}))], "chunk={chunk}");
+        }
     }
 }

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Default)]
 pub struct Config {
     pub server: ServerConfig,
+    pub security: SecurityConfig,
     pub limits: LimitsConfig,
     pub engine: EngineConfig,
     pub hub: HubSettings,
@@ -25,6 +26,8 @@ pub struct Config {
     pub models: Vec<ModelEntry>,
     #[serde(rename = "mcp", skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<McpEntry>,
+    #[serde(rename = "key_policies", skip_serializing_if = "Vec::is_empty")]
+    pub key_policies: Vec<KeyPolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -33,21 +36,25 @@ pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     /// Optional. Empty = no auth (fine behind a gateway or for a lab box).
+    /// Supports `name:sk-...` OR hashed `name:sha256:<hex>`.
     pub api_keys: Vec<String>,
-    /// Optional file with one key per line (`key` or `name:key`), e.g. a mounted
-    /// Kubernetes Secret. Re-read on SIGHUP.
+    /// Optional file with one key per line (`key`, `name:key`, or `name:sha256:<hex>`).
+    /// Re-read on SIGHUP.
     pub api_keys_file: String,
     pub cors_origins: Vec<String>,
     pub request_timeout_secs: u64,
     pub max_request_mb: u64,
-    /// Seconds to drain in-flight requests on SIGTERM before exit (Kubernetes
-    /// terminationGracePeriodSeconds should be a bit higher).
+    /// Seconds to drain in-flight requests on SIGTERM before exit.
     pub shutdown_grace_secs: u64,
     /// Expose Prometheus metrics at /metrics.
     pub metrics: bool,
     /// Optional separate port for /metrics and health checks (0 = same port).
     pub admin_port: u16,
     pub default_model: String,
+    /// Optional PEM certificate chain path for native HTTPS/TLS.
+    pub tls_cert: String,
+    /// Optional PEM private key path for native HTTPS/TLS.
+    pub tls_key: String,
 }
 
 impl Default for ServerConfig {
@@ -64,8 +71,69 @@ impl Default for ServerConfig {
             metrics: true,
             admin_port: 0,
             default_model: String::new(),
+            tls_cert: String::new(),
+            tls_key: String::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct SecurityConfig {
+    /// Allowed client IPs or IPv4 CIDRs (e.g. `["127.0.0.1", "10.0.0.0/8"]`); empty = allow all.
+    pub ip_allowlist: Vec<String>,
+    /// Emit structured audit log events for authentication, ACL denials, and quota breaches.
+    pub audit_log: bool,
+    /// Allow multimodal `image_url` fetches to private/loopback/link-local IPs (default false = SSRF blocked).
+    pub allow_private_image_urls: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct KeyPolicy {
+    pub name: String,
+    /// Plaintext secret OR `sha256:<64-hex>` hash.
+    pub key: String,
+    /// `inference` (default) or `admin`.
+    pub role: String,
+    /// Allowed model names (`[]` or `["*"]` = all loaded models).
+    pub models: Vec<String>,
+    /// Allow server-side MCP and `run_code` sandbox tools for this tenant.
+    pub allow_mcp: bool,
+    pub requests_per_minute: u32,
+    pub tokens_per_minute: u32,
+    pub daily_token_budget: u64,
+    pub max_concurrent: u32,
+}
+
+impl Default for KeyPolicy {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            key: String::new(),
+            role: "inference".into(),
+            models: vec![],
+            allow_mcp: true,
+            requests_per_minute: 0,
+            tokens_per_minute: 0,
+            daily_token_budget: 0,
+            max_concurrent: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedKeyPolicy {
+    pub name: String,
+    /// Either raw key or `sha256:<lower-hex>`.
+    pub secret_or_hash: String,
+    pub role: String,
+    pub models: Vec<String>,
+    pub allow_mcp: bool,
+    pub requests_per_minute: u32,
+    pub tokens_per_minute: u32,
+    pub daily_token_budget: u64,
+    pub max_concurrent: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -73,6 +141,10 @@ impl Default for ServerConfig {
 pub struct LimitsConfig {
     /// Per API key; 0 = unlimited.
     pub requests_per_minute: u32,
+    /// Per API key token rate limit (prompt + completion tokens/min); 0 = unlimited.
+    pub tokens_per_minute: u32,
+    /// Per API key rolling 24-hour token budget; 0 = unlimited.
+    pub daily_token_budget: u64,
     /// Per API key; 0 = unlimited.
     pub max_concurrent_per_key: u32,
     /// Hard cap on `max_tokens` a client may ask for.
@@ -83,7 +155,14 @@ pub struct LimitsConfig {
 
 impl Default for LimitsConfig {
     fn default() -> Self {
-        Self { requests_per_minute: 0, max_concurrent_per_key: 0, max_tokens_cap: 65536, max_queue: 1024 }
+        Self {
+            requests_per_minute: 0,
+            tokens_per_minute: 0,
+            daily_token_budget: 0,
+            max_concurrent_per_key: 0,
+            max_tokens_cap: 65536,
+            max_queue: 1024,
+        }
     }
 }
 
@@ -120,8 +199,12 @@ pub struct EngineConfig {
     pub expert_offload: String,
     /// Pinned host memory budget for offloaded experts, GiB (0 = auto: half of RAM).
     pub host_memory_gb: u32,
-    /// Refuse quantizations under ~4.5 bits/weight unless true. Quality first.
+    /// Refuse quantizations under ~4.0 bits/weight when `quant_policy == "strict"` unless true.
     pub allow_low_bit: bool,
+    /// Quantization policy: `warn` (serve all GGUF bit sizes, warn on <4-bit), `strict` (refuse <4-bit unless allow_low_bit), or `allow`.
+    pub quant_policy: String,
+    /// Optional In-Situ Quantization for unquantized F32/BF16/F16 weights at load: `none`, `q8_0`, or `q4_0`.
+    pub isq: String,
     /// Tokens of context per sequence when a model doesn't set one.
     pub default_context: u32,
 }
@@ -135,7 +218,7 @@ impl Default for EngineConfig {
             kv_block_size: 16,
             max_batch_tokens: 8192,
             max_seqs: 256,
-            prefix_cache: false,
+            prefix_cache: true,
             speculative: "auto".into(),
             spec_tokens: 3,
             cuda_graphs: true,
@@ -143,6 +226,8 @@ impl Default for EngineConfig {
             expert_offload: "auto".into(),
             host_memory_gb: 0,
             allow_low_bit: false,
+            quant_policy: "warn".into(),
+            isq: "none".into(),
             default_context: 32768,
         }
     }
@@ -224,6 +309,9 @@ pub struct ModelEntry {
     pub draft: String,
     /// Load vision projector if the repo has one.
     pub vision: bool,
+    /// Optional explicit task/modality override (`chat`, `omni`, `embed`, `rerank`, `classify`, `stt`, `tts`, `music`, `video`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task: String,
     pub default: bool,
 }
 
@@ -332,8 +420,27 @@ impl Config {
         if !e.kv_block_size.is_power_of_two() || e.kv_block_size > 256 {
             p.push("engine.kv_block_size must be a power of two <= 256".into());
         }
-        if !["auto", "off", "mtp", "draft"].contains(&e.speculative.as_str()) {
-            p.push("engine.speculative must be auto, off, mtp or draft".into());
+        if !["auto", "off", "mtp", "draft", "ngram"].contains(&e.speculative.as_str()) {
+            p.push("engine.speculative must be auto, off, mtp, draft or ngram".into());
+        }
+        if !["warn", "strict", "allow"].contains(&e.quant_policy.as_str()) {
+            p.push("engine.quant_policy must be warn, strict or allow".into());
+        }
+        if !["none", "off", "auto", "q8_0", "q8", "q4_k", "q4k", "q4_k_m", "q4_k_s", "q4_0", "q4"]
+            .contains(&e.isq.to_ascii_lowercase().as_str())
+        {
+            p.push("engine.isq must be none, q8_0, q4_k or q4_0".into());
+        }
+        if self.server.tls_cert.is_empty() != self.server.tls_key.is_empty() {
+            p.push("server.tls_cert and server.tls_key must both be set or both be empty".into());
+        }
+        for kp in &self.key_policies {
+            if kp.name.is_empty() || kp.key.is_empty() {
+                p.push("every [[key_policies]] entry must set both name and key".into());
+            }
+            if !["inference", "admin"].contains(&kp.role.as_str()) {
+                p.push(format!("key_policies {:?}: role {:?} must be inference or admin", kp.name, kp.role));
+            }
         }
         {
             // Accept an optional explicit degree the planner understands: `tp4` or `tp:4`
@@ -387,7 +494,11 @@ impl Config {
                 k => p.push(format!("mcp {:?}: type {k:?} must be stdio or http", m.name)),
             }
         }
-        if self.server.api_keys.is_empty() && self.server.api_keys_file.is_empty() && self.server.host != "127.0.0.1" {
+        if self.server.api_keys.is_empty()
+            && self.server.api_keys_file.is_empty()
+            && self.key_policies.is_empty()
+            && self.server.host != "127.0.0.1"
+        {
             p.push(
                 "warning: no API keys set and the server listens beyond localhost; anyone who can reach it can use it"
                     .into(),
@@ -396,20 +507,70 @@ impl Config {
         p
     }
 
-    /// Resolve the full set of API keys (inline + file). Map: key -> tenant name.
+    /// Resolve the full set of API keys (inline + file + key_policies). Map: key_or_hash -> tenant name.
     pub fn api_keys(&self) -> Result<BTreeMap<String, String>> {
         let mut out = BTreeMap::new();
+        for pol in self.resolved_key_policies()? {
+            out.insert(pol.secret_or_hash, pol.name);
+        }
+        Ok(out)
+    }
+
+    /// Resolve all configured keys (`server.api_keys`, `server.api_keys_file`, and `[[key_policies]]`)
+    /// into full per-tenant authorization & quota records.
+    pub fn resolved_key_policies(&self) -> Result<Vec<ResolvedKeyPolicy>> {
+        let mut out: Vec<ResolvedKeyPolicy> = Vec::new();
+        let default_pol = |name: String, secret_or_hash: String, lim: &LimitsConfig| ResolvedKeyPolicy {
+            name,
+            secret_or_hash,
+            role: "inference".into(),
+            models: vec![],
+            allow_mcp: true,
+            requests_per_minute: lim.requests_per_minute,
+            tokens_per_minute: lim.tokens_per_minute,
+            daily_token_budget: lim.daily_token_budget,
+            max_concurrent: lim.max_concurrent_per_key,
+        };
         for (i, k) in self.server.api_keys.iter().enumerate() {
             let (name, key) = split_key(k).unwrap_or((format!("key{}", i + 1), k.clone()));
-            out.insert(key, name);
+            out.push(default_pol(name, key, &self.limits));
         }
         if !self.server.api_keys_file.is_empty() {
             let text = std::fs::read_to_string(&self.server.api_keys_file)
                 .with_context(|| format!("reading api_keys_file {}", self.server.api_keys_file))?;
             for (i, line) in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).enumerate() {
                 let (name, key) = split_key(line).unwrap_or((format!("file-key{}", i + 1), line.to_string()));
-                out.insert(key, name);
+                out.push(default_pol(name, key, &self.limits));
             }
+        }
+        for kp in &self.key_policies {
+            out.push(ResolvedKeyPolicy {
+                name: kp.name.clone(),
+                secret_or_hash: kp.key.clone(),
+                role: if kp.role.is_empty() { "inference".into() } else { kp.role.clone() },
+                models: kp.models.clone(),
+                allow_mcp: kp.allow_mcp,
+                requests_per_minute: if kp.requests_per_minute > 0 {
+                    kp.requests_per_minute
+                } else {
+                    self.limits.requests_per_minute
+                },
+                tokens_per_minute: if kp.tokens_per_minute > 0 {
+                    kp.tokens_per_minute
+                } else {
+                    self.limits.tokens_per_minute
+                },
+                daily_token_budget: if kp.daily_token_budget > 0 {
+                    kp.daily_token_budget
+                } else {
+                    self.limits.daily_token_budget
+                },
+                max_concurrent: if kp.max_concurrent > 0 {
+                    kp.max_concurrent
+                } else {
+                    self.limits.max_concurrent_per_key
+                },
+            });
         }
         Ok(out)
     }
@@ -437,8 +598,49 @@ impl Config {
 }
 
 fn split_key(s: &str) -> Option<(String, String)> {
+    // Support `tenant:sha256:<hex>` as well as `tenant:sk-...` (while bare `sha256:<hex>` has no tenant prefix).
+    if s.starts_with("sha256:") {
+        return None;
+    }
     let (n, k) = s.split_once(':')?;
     (!n.is_empty() && !k.is_empty() && !n.contains(char::is_whitespace)).then(|| (n.to_string(), k.to_string()))
+}
+
+/// Hash a raw API key into `sha256:<64-lower-hex>` so plaintext secrets never need to be stored on disk.
+pub fn hash_api_key(raw: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(raw.as_bytes());
+    format!("sha256:{}", hex::encode(digest))
+}
+
+/// Constant-time API key verification supporting both plaintext keys and `sha256:<hex>` digests.
+pub fn verify_api_key(policies: &[ResolvedKeyPolicy], presented: &str) -> Option<ResolvedKeyPolicy> {
+    use sha2::Digest;
+    let presented_hash = hex::encode(sha2::Sha256::digest(presented.as_bytes()));
+    let mut matched: Option<ResolvedKeyPolicy> = None;
+    for pol in policies {
+        let eq = if let Some(stored_hex) = pol.secret_or_hash.strip_prefix("sha256:") {
+            ct_eq(stored_hex.as_bytes(), presented_hash.as_bytes())
+                || ct_eq(stored_hex.to_ascii_lowercase().as_bytes(), presented_hash.as_bytes())
+        } else {
+            ct_eq(pol.secret_or_hash.as_bytes(), presented.as_bytes())
+        };
+        if eq {
+            matched = Some(pol.clone());
+        }
+    }
+    matched
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= (ba ^ bb) as usize;
+    }
+    diff == 0
 }
 
 pub fn parse_gpu_list(s: &str) -> Option<Vec<u32>> {
@@ -628,7 +830,14 @@ pub fn key_help(path: &str) -> &'static str {
         "server.metrics" => "Serve Prometheus metrics at /metrics",
         "server.admin_port" => "Separate port for /metrics, /healthz, /readyz (0 = API port)",
         "server.default_model" => "Model used when a request names none",
+        "server.tls_cert" => "PEM certificate chain file for native HTTPS/TLS (empty = plain HTTP)",
+        "server.tls_key" => "PEM private key file for native HTTPS/TLS (empty = plain HTTP)",
+        "security.ip_allowlist" => "Client IPs or IPv4 CIDRs allowed to connect (empty = allow all)",
+        "security.audit_log" => "Emit structured security audit logs for auth, ACLs, and quotas",
+        "security.allow_private_image_urls" => "Allow multimodal image_url fetches to private/loopback IPs",
         "limits.requests_per_minute" => "Per-key request rate limit (0 = unlimited)",
+        "limits.tokens_per_minute" => "Per-key prompt + completion token rate limit per minute (0 = unlimited)",
+        "limits.daily_token_budget" => "Per-key rolling 24-hour token budget (0 = unlimited)",
         "limits.max_concurrent_per_key" => "Per-key concurrent request limit (0 = unlimited)",
         "limits.max_tokens_cap" => "Largest max_tokens a client may request",
         "limits.max_queue" => "Requests allowed to wait before the server answers 429",
@@ -639,13 +848,15 @@ pub fn key_help(path: &str) -> &'static str {
         "engine.max_batch_tokens" => "Tokens processed per engine step (bigger = more throughput, more latency)",
         "engine.max_seqs" => "Max sequences generating at the same time",
         "engine.prefix_cache" => "Reuse KV cache for shared prompt prefixes (system prompts, tools)",
-        "engine.speculative" => "Speculative decoding: auto, off, mtp, draft",
+        "engine.speculative" => "Speculative decoding: auto, off, mtp, draft, ngram",
         "engine.spec_tokens" => "Tokens drafted per speculative step",
         "engine.cuda_graphs" => "Capture decode steps as CUDA graphs (lower CPU overhead)",
         "engine.parallel" => "Multi-GPU layout: auto, tp, dp, ep, pp",
         "engine.expert_offload" => "Keep cold MoE experts in host RAM when VRAM is short: auto, on, off",
         "engine.host_memory_gb" => "Pinned host RAM for offloaded experts in GiB (0 = auto)",
-        "engine.allow_low_bit" => "Allow quantizations under ~4.5 bits/weight (lower quality)",
+        "engine.allow_low_bit" => "Allow quantizations under ~4.0 bits/weight even when quant_policy is strict",
+        "engine.quant_policy" => "Quantization policy: warn (serve all, warn on <4-bit), strict, or allow",
+        "engine.isq" => "In-Situ Quantization for F32/BF16/F16 weights at load: none, q8_0, q4_0",
         "engine.default_context" => "Context length when a model entry sets none",
         "hub.endpoint" => "Hugging Face endpoint (change for a mirror)",
         "hub.token" => "Hugging Face token (prefer HF_TOKEN or hub.token_file)",

@@ -37,7 +37,14 @@ fn main() -> Result<()> {
     let ids: Vec<u32> = serde_json::from_str(input.trim())?;
     eprintln!("[glimmer] prompt {} tokens, {steps} decode steps", ids.len());
 
-    let item = ForwardItem { seq: 1, tokens: ids.clone(), start_pos: 0, block_table: vec![], need_logits: true };
+    let item = ForwardItem {
+        seq: 1,
+        tokens: ids.clone(),
+        start_pos: 0,
+        block_table: vec![],
+        need_logits: true,
+        embed_overrides: vec![],
+    };
     let mut cur = be.forward(&[item])?.pop().unwrap();
     let ref0 = be.prefill_last_logits(&ids)?;
     println!(
@@ -58,6 +65,7 @@ fn main() -> Result<()> {
             start_pos: toks.len() - 1,
             block_table: vec![],
             need_logits: true,
+            embed_overrides: vec![],
         };
         cur = be.forward(&[it])?.pop().unwrap();
         let refl = be.prefill_last_logits(&toks)?;

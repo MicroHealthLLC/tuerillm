@@ -99,3 +99,515 @@ async fn api_keys_and_rate_limit() {
     // Health probes never need a key.
     assert_eq!(c.get(format!("{base}/healthz")).send().await.unwrap().status(), 200);
 }
+
+#[tokio::test]
+async fn hashed_keys_acls_token_quotas_and_ssrf() {
+    use tllm_core::config::{hash_api_key, KeyPolicy};
+    let mut cfg = Config::default();
+    let secret_chat_only = "sk-chat-tenant-secret";
+    cfg.key_policies.push(KeyPolicy {
+        name: "chat-team".into(),
+        key: hash_api_key(secret_chat_only),
+        role: "inference".into(),
+        models: vec!["chat".into()],
+        allow_mcp: false,
+        requests_per_minute: 0,
+        tokens_per_minute: 10,
+        daily_token_budget: 15,
+        max_concurrent: 4,
+    });
+    let base = serve(cfg).await;
+    let c = reqwest::Client::new();
+
+    // Hashed key authenticates for allowed model `chat`, but is forbidden (403) on `embed`!
+    let denied = c
+        .post(format!("{base}/v1/embeddings"))
+        .bearer_auth(secret_chat_only)
+        .json(&json!({"model": "embed", "input": "hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+
+    // SSRF guard blocks cloud metadata & loopback image_url before reaching vision backend!
+    let ssrf = c
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(secret_chat_only)
+        .json(&json!({
+            "model": "chat",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "describe"},
+                {"type": "image_url", "image_url": {"url": "http://169.254.169.254/latest/meta-data/"}}
+            ]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ssrf.status(), 403);
+
+    // Allowed chat call consumes >10 total tokens -> next call hits TPM (429 tokens_per_minute_exceeded)!
+    let ok = c
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(secret_chat_only)
+        .json(&json!({"model": "chat", "messages": [{"role": "user", "content": "hello world"}], "max_tokens": 5, "temperature": 0}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+    assert_eq!(ok.headers().get("x-content-type-options").unwrap(), "nosniff");
+
+    let tpm_hit = c
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(secret_chat_only)
+        .json(&json!({"model": "chat", "messages": [{"role": "user", "content": "again"}], "max_tokens": 2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tpm_hit.status(), 429);
+    let err_body: Value = tpm_hit.json().await.unwrap();
+    assert_eq!(err_body["error"]["code"], "tokens_per_minute_exceeded");
+}
+
+#[tokio::test]
+async fn vllm_tokenize_responses_multi_n_and_json_schema() {
+    let base = serve(Config::default()).await;
+    let c = reqwest::Client::new();
+
+    // /version
+    let ver: Value = c.get(format!("{base}/version")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(ver["engine"], "tuerillm");
+
+    // /v1/tokenize -> /v1/detokenize roundtrip
+    let tok: Value = c
+        .post(format!("{base}/v1/tokenize"))
+        .json(&json!({"model": "chat", "prompt": "Pure Rust GGUF"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids = tok["tokens"].as_array().unwrap();
+    assert_eq!(tok["count"], ids.len());
+    let detok: Value = c
+        .post(format!("{base}/v1/detokenize"))
+        .json(&json!({"model": "chat", "tokens": ids}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detok["prompt"], "Pure Rust GGUF");
+
+    // /v1/responses OpenAI Responses API
+    let resp: Value = c
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({"model": "chat", "input": "hi", "max_output_tokens": 4, "temperature": 0}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp["object"], "response");
+    assert_eq!(resp["output_text"], ";<=>");
+
+    // n = 3 multi-choice completions
+    let multi: Value = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({"model": "chat", "messages": [{"role": "user", "content": "hi"}], "n": 3, "max_tokens": 3, "temperature": 0}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(multi["choices"].as_array().unwrap().len(), 3);
+
+    // JSON-Schema structured output (`response_format`): forces valid schema-compliant JSON even on MockBackend!
+    let structured: Value = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "chat",
+            "messages": [{"role": "user", "content": "give status"}],
+            "max_tokens": 64,
+            "temperature": 0.0,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "status_obj",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "ok": { "type": "boolean" },
+                            "mode": { "type": "string", "enum": ["fast"] }
+                        },
+                        "required": ["ok", "mode"],
+                        "additionalProperties": false
+                    }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let content = structured["choices"][0]["message"]["content"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(content).expect("grammar must force valid JSON");
+    assert!(parsed["ok"].is_boolean());
+    assert_eq!(parsed["mode"], "fast");
+}
+
+#[tokio::test]
+async fn multimodal_png_vision_splice_end_to_end() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tllm_core::arch::Arch;
+    use tllm_core::engine::{spawn, Backend, BackendInfo, EngineOptions, ForwardItem, MockBackend};
+    use tllm_core::tokenizer::Tokenizer;
+    use tllm_server::ModelRuntime;
+
+    let seen_overrides = Arc::new(AtomicUsize::new(0));
+    struct MockVisionBackend {
+        inner: MockBackend,
+        seen: Arc<AtomicUsize>,
+    }
+    impl Backend for MockVisionBackend {
+        fn info(&self) -> BackendInfo {
+            self.inner.info()
+        }
+        fn forward(&mut self, items: &[ForwardItem]) -> anyhow::Result<Vec<Vec<f32>>> {
+            for it in items {
+                self.seen.fetch_add(it.embed_overrides.len(), Ordering::Relaxed);
+            }
+            self.inner.forward(items)
+        }
+        fn embed(&mut self, inputs: &[Vec<u32>]) -> anyhow::Result<Vec<Vec<f32>>> {
+            self.inner.embed(inputs)
+        }
+        fn encode_image(
+            &mut self,
+            width: usize,
+            height: usize,
+            rgb: &[u8],
+        ) -> anyhow::Result<Option<(usize, Vec<f32>)>> {
+            assert_eq!((width, height), (1, 1));
+            assert_eq!(rgb, &[255, 0, 0]);
+            // Emit 4 soft tokens of hidden dim 16:
+            Ok(Some((4, vec![0.5f32; 4 * 16])))
+        }
+    }
+
+    let tok = Tokenizer::bytes_only();
+    let grammar_pieces = Arc::new(tok.grammar_pieces());
+    let special_mask = Arc::new(tok.special_mask().to_vec());
+    let rep = spawn(
+        Box::new(MockVisionBackend { inner: MockBackend::new(tok.vocab_size()), seen: seen_overrides.clone() }),
+        EngineOptions { max_batch_tokens: 512, max_seqs: 16, prefix_cache: false, ..Default::default() },
+        "vlm-0",
+    );
+    let vlm = ModelRuntime {
+        name: "vlm".into(),
+        arch: Arch::Gemma4,
+        kind: ModelKind::Chat,
+        stop_ids: vec![],
+        tokenizer: Arc::new(tok),
+        grammar_pieces,
+        special_mask,
+        template: None,
+        replicas: vec![rep],
+        max_context: 4096,
+        created: 0,
+        source: "mock-vlm".into(),
+    };
+
+    let mut cfg = Config::default();
+    cfg.server.default_model = "vlm".into();
+    let st = build_state(cfg, vec![vlm], None).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, router(st)).await.unwrap() });
+    let base = format!("http://{addr}");
+
+    let c = reqwest::Client::new();
+    let red_1x1_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let r: Value = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "vlm",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": red_1x1_png}}
+                ]
+            }],
+            "max_tokens": 3,
+            "temperature": 0.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["usage"]["completion_tokens"], 3);
+    assert_eq!(seen_overrides.load(Ordering::Relaxed), 4, "all 4 vision soft tokens must reach Backend::forward");
+}
+
+#[tokio::test]
+async fn multimodal_stt_tts_music_video_omni_bert_and_mcp_admin() {
+    use tllm_core::config::{hash_api_key, KeyPolicy};
+    use tllm_core::media::{decode_wav_mono_f32, encode_wav_pcm16};
+    use tllm_server::vision::{base64_decode, base64_encode};
+
+    let models = vec![
+        mock_runtime("omni", ModelKind::Omni, 1),
+        mock_runtime("whisper", ModelKind::Stt, 1),
+        mock_runtime("kokoro", ModelKind::Tts, 1),
+        mock_runtime("musicgen", ModelKind::Music, 1),
+        mock_runtime("wan", ModelKind::Video, 1),
+        mock_runtime("bge-rerank", ModelKind::Reranker, 1),
+    ];
+    let mut cfg = Config::default();
+    cfg.server.default_model = "omni".into();
+    let st = build_state(cfg, models, None).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, router(st)).await.unwrap() });
+    let base = format!("http://{addr}");
+    let c = reqwest::Client::new();
+
+    // 1. TTS (`POST /v1/audio/speech`) -> playable 24 kHz WAV round-tripped via `decode_wav_mono_f32`
+    let speech_resp = c
+        .post(format!("{base}/v1/audio/speech"))
+        .json(&json!({ "model": "kokoro", "input": "Hello world from TueriLLM", "voice": "alloy", "speed": 1.0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(speech_resp.status(), 200);
+    let wav_bytes = speech_resp.bytes().await.unwrap().to_vec();
+    assert_eq!(&wav_bytes[0..4], b"RIFF");
+    let decoded = decode_wav_mono_f32(&wav_bytes).unwrap();
+    assert_eq!(decoded.sample_rate, 24_000);
+    assert!(!decoded.samples_mono.is_empty());
+
+    // 2. STT (`POST /v1/audio/transcriptions`) — both JSON base64 WAV and multipart/form-data!
+    let sample_wav = encode_wav_pcm16(16_000, 1, &vec![0.1f32; 8_000]);
+    let stt_json: Value = c
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .json(&json!({
+            "model": "whisper",
+            "audio": base64_encode(&sample_wav),
+            "language": "en",
+            "response_format": "verbose_json"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(stt_json["text"].as_str().unwrap().contains("mel frames"));
+    assert!(stt_json["duration"].as_f64().unwrap() > 0.4);
+
+    let boundary = "----tuerillmtestboundary";
+    let mut mp_body = Vec::new();
+    mp_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    mp_body.extend_from_slice(&sample_wav);
+    mp_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let stt_mp: Value = c
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+        .body(mp_body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(stt_mp["text"].as_str().unwrap().contains("mel frames"));
+
+    // 3. Music Generation (`POST /v1/music/generations`)
+    let music_resp: Value = c
+        .post(format!("{base}/v1/music/generations"))
+        .json(&json!({ "model": "musicgen", "prompt": "upbeat synthwave arpeggio", "duration": 1.0, "bpm": 124.0, "response_format": "b64_json" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(music_resp["data"][0]["channels"], 2);
+    assert_eq!(music_resp["data"][0]["sample_rate"], 32_000);
+    let music_wav = base64_decode(music_resp["data"][0]["b64_json"].as_str().unwrap()).unwrap();
+    assert_eq!(&music_wav[0..4], b"RIFF");
+
+    // 4. Video Generation (`POST /v1/videos/generations`)
+    let vid_bytes = c
+        .post(format!("{base}/v1/videos/generations"))
+        .json(&json!({ "model": "wan", "prompt": "aurora over mountains", "width": 64, "height": 48, "fps": 8, "num_frames": 4 }))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(&vid_bytes[0..4], b"RIFF");
+    assert_eq!(&vid_bytes[8..12], b"AVI ");
+
+    // 5. BERT Cross-Encoder Rerank (`POST /v1/rerank`) & Classify (`POST /v1/classify`)
+    let rr: Value = c
+        .post(format!("{base}/v1/rerank"))
+        .json(&json!({
+            "model": "bge-rerank",
+            "query": "rust gpu inference",
+            "documents": ["apple pie recipe", "pure rust cuda ptx inference engine", "gardening tips"],
+            "top_n": 2
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rr["results"].as_array().unwrap().len(), 2);
+    assert!(
+        rr["results"][0]["relevance_score"].as_f64().unwrap() >= rr["results"][1]["relevance_score"].as_f64().unwrap()
+    );
+
+    let cls: Value = c
+        .post(format!("{base}/v1/classify"))
+        .json(&json!({ "model": "bge-rerank", "input": ["great speed!", "low latency"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cls["data"].as_array().unwrap().len(), 2);
+    assert!(cls["data"][0]["score"].as_f64().is_some());
+
+    // 6. Omni Multimodal (`input_audio` in + `modalities: ["text", "audio"]` out)
+    let omni_r: Value = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "omni",
+            "modalities": ["text", "audio"],
+            "audio": {"voice": "nova", "format": "wav"},
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_audio", "input_audio": {"data": base64_encode(&sample_wav), "format": "wav"}},
+                    {"type": "text", "text": "reply"}
+                ]
+            }],
+            "max_tokens": 4,
+            "temperature": 0.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let audio_b64 = omni_r["choices"][0]["message"]["audio"]["data"].as_str().expect("Omni must emit audio.data");
+    let omni_wav = base64_decode(audio_b64).unwrap();
+    assert_eq!(&omni_wav[0..4], b"RIFF");
+
+    // 7. MCP Administration (`POST /mcp` JSON-RPC 2.0): open in local no-key mode
+    let mcp_init: Value = c
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26" } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_init["result"]["serverInfo"]["name"], "tuerillm-admin");
+
+    let mcp_tools: Value = c
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tool_names: Vec<&str> =
+        mcp_tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"tuerillm_autotune"));
+    assert!(tool_names.contains(&"tuerillm_catalog_list"));
+
+    let mcp_call: Value = c
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "tuerillm_catalog_list", "arguments": { "modality": "video" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_call["result"]["isError"], false);
+    assert!(!mcp_call["result"]["structuredContent"].as_array().unwrap().is_empty());
+
+    // 8. Verify `/mcp` requires `role = "admin"` when API keys are configured!
+    let locked_cfg = Config {
+        key_policies: vec![
+            KeyPolicy {
+                name: "inf-user".into(),
+                key: hash_api_key("sk-inf"),
+                role: "inference".into(),
+                allow_mcp: true,
+                ..Default::default()
+            },
+            KeyPolicy {
+                name: "ops-admin".into(),
+                key: hash_api_key("sk-admin"),
+                role: "admin".into(),
+                allow_mcp: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let st_locked = build_state(locked_cfg, vec![mock_runtime("chat", ModelKind::Chat, 1)], None).unwrap();
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l2, router(st_locked)).await.unwrap() });
+
+    let denied = c
+        .post(format!("http://{addr2}/mcp"))
+        .bearer_auth("sk-inf")
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+
+    let allowed = c
+        .post(format!("http://{addr2}/mcp"))
+        .bearer_auth("sk-admin")
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), 200);
+}

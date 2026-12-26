@@ -2,9 +2,7 @@
 
 Fast, lean, multi-user LLM inference for NVIDIA GPUs, from Turing (T4, RTX 20xx) through Ada (L4, L40S, RTX 40xx) to Blackwell. One pure-Rust binary with an OpenAI-compatible API, tool calls, MCP, and programmatic tool calls. You configure it with flags, a config file, environment variables, or an interactive setup wizard.
 
-> **Status (v0.1, December 2026):** the serving stack works and is tested end to end. That covers the API, scheduler, paged KV cache, sampler, tokenizer, chat templates, tool parsing, MCP, the sandbox, model download, the planner, the CLI, the wizard, and the Docker, Helm and systemd packaging.
->
-> **The CUDA forward kernels for the three model families are the active milestone.** Until they land, `tuerillm serve` names the missing piece and stops; it never serves wrong output. `--backend mock` runs the whole API with a synthetic model for integration work. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status (v0.3, December 2026):** full pure-Rust multimodal & multi-format inference engine. Supports **20 GGUF bit sizes** (`F32`, `BF16`, `F16`, `FP8`, `Q8_0/1/K`, `Q6_K`, `Q5_K/0/1`, `Q4_K/0/1`, `IQ4_NL/XS`, `Q3_K`, `Q2_K`, `TQ1_0`, `TQ2_0`, lossless `MXFP4`) **plus Hugging Face `Safetensors`, `ONNX`, and `GGML` bundles** across **Chat/Reasoning LLMs**, **Omni Models** (text + vision + audio in/out), **Speech-to-Text (`Whisper`, `Parakeet`, `Moonshine`)**, **Text-to-Speech (`Kokoro`, `Orpheus`, `Parler-TTS`, `Bark`)**, **Music Generation (`ACE-Step`, `MusicGen`, `Stable Audio`)**, **Video Generation (`Wan 2.1`, `LTX-Video`, `CogVideoX`, `HunyuanVideo`)**, and **BERT Encoders** (`/v1/embeddings`, `/v1/rerank`, `/v1/classify`). Includes a novice-friendly **TUI Control Center** (`tuerillm`), **1-Step GPU + Model AutoTune** (`tuerillm tune`), and **MCP AI Administration** (`tuerillm mcp-serve` & `POST /mcp`). See [docs/VLLM_REPLACEMENT.md](docs/VLLM_REPLACEMENT.md).
 
 ## Why TueriLLM
 
@@ -47,18 +45,26 @@ NemoChonk-Nano-95B-A7B-Preview  on 2 x L40S
 
 These are bandwidth-model estimates. Measured numbers come once kernels land.
 
-## CLI
+## CLI & Novice-Friendly TUI Control Center
+
+Running `tuerillm` with no arguments on a terminal opens the **Interactive TUI Control Center** — browse popular models by modality, download from Hugging Face, run 1-step AutoTune, manage optional API keys, grab MCP snippets for AI assistants, and launch the server with zero flags memorized.
 
 ```
+tuerillm                               launch the interactive TUI Control Center (or `tuerillm ui`)
+tuerillm tune [MODEL] [--apply]        1-step GPU + model Detect & AutoTune (max context & max users)
+tuerillm catalog [-m chat|omni|stt|tts|music|video|bert] [--pull N]
+tuerillm mcp-serve                     stdio MCP server so AI agents can configure & manage TueriLLM
 tuerillm setup                         interactive wizard (quick start or full menu)
-tuerillm serve [--model NAME=SOURCE] [--port] [--api-key] [--gpus] [--backend cuda|mock] [--pull-only]
-tuerillm pull owner/repo[:QUANT]       resumable, sha256-verified, parallel shards, pulls MTP/draft + vision
-tuerillm list | rm | show <model>
+tuerillm serve [MODEL] [--autotune] [--tp N] [--dp N] [--gpu-memory-utilization F] [--max-model-len N] [--kv-cache-dtype fp8] [--isq q4_k] [--tls-cert C --tls-key K]
+tuerillm search <query> [--all] [--modality stt|tts|music|video|bert]
+tuerillm pull owner/repo[:QUANT]       resumable, sha256-verified, GGUF + Safetensors + ONNX + companion bundles
+tuerillm list | rm | show <model> | inspect <model>
 tuerillm plan <model> [--simulate 4xL4] [--context N] [--parallel tp|dp|ep|pp]
-tuerillm gpus                          detected GPUs and their capabilities
+tuerillm bench [-c 1,4,16]             concurrent SSE TTFT / ITL / tok/s benchmark
+tuerillm ps | top                      live replica, KV usage, prefix hit & tok/s monitor
+tuerillm gpus | doctor                 GPU capability check, PTX JIT verification & diagnostics
 tuerillm run [MODEL] [PROMPT]          chat with a running server (streams, --mcp, --show-reasoning)
 tuerillm config path|show|list|keys|get|set|unset|validate|edit|init
-tuerillm config model add|rm|list   config mcp add-stdio|add-http|rm|list   config key generate|add|rm|list
 tuerillm completions bash|zsh|fish|powershell
 ```
 
@@ -75,7 +81,13 @@ Run `tuerillm config keys` for the full list with descriptions, or `tuerillm con
 
 ## API
 
-OpenAI-compatible: `GET /v1/models`, `POST /v1/chat/completions` (streaming, tools, `tool_choice`, `reasoning_effort`, logprobs, `stop`, `seed`, plus `top_k`/`min_p`/`repetition_penalty`), `POST /v1/completions`, `POST /v1/embeddings`. Operations endpoints: `/healthz`, `/readyz`, `/metrics` (Prometheus), `/v1/tuerillm/status`.
+OpenAI & Multimodal compatible:
+- **Chat, Reasoning & Omni:** `POST /v1/chat/completions` (streaming, tools, MCP, `run_code`, `image_url`, `input_audio`, `modalities: ["text", "audio"]`, JSON-Schema grammar), `POST /v1/completions`, `POST /v1/responses`
+- **BERT Encoders:** `POST /v1/embeddings` (Matryoshka `dimensions`), `POST /v1/rerank` (cross-encoder document reranking), `POST /v1/classify` (sequence classification)
+- **Speech & Audio:** `POST /v1/audio/transcriptions` & `POST /v1/audio/translations` (multipart & JSON WAV), `POST /v1/audio/speech` (24 kHz WAV / PCM), `POST /v1/music/generations` & `POST /v1/audio/generations` (32 kHz stereo WAV)
+- **Video Generation:** `POST /v1/videos/generations` (RIFF `AVI` video stream or `b64_json`)
+- **AI Administration (MCP):** `POST /mcp` (Streamable HTTP JSON-RPC 2.0; open in local no-key mode, `role = "admin"` when API keys are configured)
+- **Operations:** `GET /v1/models`, `POST /v1/tokenize`, `POST /v1/detokenize`, `/healthz`, `/readyz`, `/metrics` (Prometheus), `/v1/tuerillm/status`.
 
 **Tool calls.** Client tools work like OpenAI's: the model's calls come back as `tool_calls`. Output parsing is model-native: NemoChonk's `[TOOL_CALLS]name[ARGS]{…}` and Glimmer's `<atem:invoke>` channels both map to OpenAI's shape.
 

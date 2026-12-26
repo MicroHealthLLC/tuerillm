@@ -55,6 +55,7 @@ fn main() -> Result<()> {
             start_pos: 0,
             block_table: vec![],
             need_logits: true,
+            embed_overrides: vec![],
         }])?
         .pop()
         .unwrap();
@@ -68,7 +69,14 @@ fn main() -> Result<()> {
         let seq = 100 + bi as u64;
         let p = &prompts[bi];
         let mut logits = be
-            .forward(&[ForwardItem { seq, tokens: p.clone(), start_pos: 0, block_table: vec![], need_logits: true }])?
+            .forward(&[ForwardItem {
+                seq,
+                tokens: p.clone(),
+                start_pos: 0,
+                block_table: vec![],
+                need_logits: true,
+                embed_overrides: vec![],
+            }])?
             .pop()
             .unwrap();
         let mut pos = p.len();
@@ -82,6 +90,7 @@ fn main() -> Result<()> {
                     start_pos: pos,
                     block_table: vec![],
                     need_logits: true,
+                    embed_overrides: vec![],
                 }])?
                 .pop()
                 .unwrap();
@@ -98,7 +107,14 @@ fn main() -> Result<()> {
         let seq = 1 + bi as u64;
         let p = &prompts[bi];
         let logits = be
-            .forward(&[ForwardItem { seq, tokens: p.clone(), start_pos: 0, block_table: vec![], need_logits: true }])?
+            .forward(&[ForwardItem {
+                seq,
+                tokens: p.clone(),
+                start_pos: 0,
+                block_table: vec![],
+                need_logits: true,
+                embed_overrides: vec![],
+            }])?
             .pop()
             .unwrap();
         cur.push(logits);
@@ -119,6 +135,7 @@ fn main() -> Result<()> {
                 start_pos: pos[bi],
                 block_table: vec![],
                 need_logits: true,
+                embed_overrides: vec![],
             });
         }
         let outs = be.forward(&items)?; // len > 1 -> forward_batched (m=B)

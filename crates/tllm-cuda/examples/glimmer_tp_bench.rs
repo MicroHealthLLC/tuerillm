@@ -34,7 +34,14 @@ fn main() -> Result<()> {
 
     // prefill
     let t_pf = Instant::now();
-    let item = ForwardItem { seq: 1, tokens: ids.clone(), start_pos: 0, block_table: vec![], need_logits: true };
+    let item = ForwardItem {
+        seq: 1,
+        tokens: ids.clone(),
+        start_pos: 0,
+        block_table: vec![],
+        need_logits: true,
+        embed_overrides: vec![],
+    };
     let mut cur = be.forward(&[item])?.pop().unwrap();
     let prefill_ms = t_pf.elapsed().as_secs_f64() * 1e3;
 
@@ -50,6 +57,7 @@ fn main() -> Result<()> {
             start_pos: toks.len() - 1,
             block_table: vec![],
             need_logits: true,
+            embed_overrides: vec![],
         };
         cur = be.forward(&[it])?.pop().unwrap();
     }

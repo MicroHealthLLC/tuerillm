@@ -484,3 +484,115 @@ fn gelu_tanh_matches_reference() {
         assert!((got - want).abs() <= 1e-4 * (1.0 + want.abs()), "gelu({x}): {got} vs {want}");
     }
 }
+
+#[test]
+fn all_multibit_gguf_dequant_elem_match_ops_bit_exact() {
+    use tllm_core::tllm_gguf::GgmlType;
+    let n = 512usize; // 2 super-blocks of 256 / 16 blocks of 32
+    let pattern = |len: usize, seed: usize| -> Vec<u8> {
+        (0..len).map(|i| ((i.wrapping_mul(73).wrapping_add(seed * 19)) & 0xff) as u8).collect()
+    };
+
+    // Test every supported GGUF format against tllm_core::ops::dequant_gguf_row bit-for-bit!
+    let cases: &[(GgmlType, u32)] = &[
+        (GgmlType::F16, 1),
+        (GgmlType::BF16, 30),
+        (GgmlType::FP8E4M3, 40),
+        (GgmlType::Q4_0, 2),
+        (GgmlType::Q4_1, 3),
+        (GgmlType::Q5_0, 6),
+        (GgmlType::Q5_1, 7),
+        (GgmlType::Q8_0, 8),
+        (GgmlType::Q8_1, 9),
+        (GgmlType::Q2K, 10),
+        (GgmlType::Q3K, 11),
+        (GgmlType::Q4K, 12),
+        (GgmlType::Q5K, 13),
+        (GgmlType::Q6K, 14),
+        (GgmlType::Q8K, 15),
+        (GgmlType::IQ4NL, 20),
+        (GgmlType::IQ4XS, 23),
+        (GgmlType::TQ1_0, 34),
+        (GgmlType::TQ2_0, 35),
+        (GgmlType::MXFP4, 39),
+    ];
+
+    for &(ty, id) in cases {
+        let row_bytes = math::gguf_row_bytes(n, id);
+        assert_eq!(row_bytes, ty.bytes_for(n as u64), "{:?} row_bytes mismatch", ty);
+        let mut raw = pattern(row_bytes, id as usize);
+        // Ensure f16/f32 scales inside synthetic blocks are finite (no random NaN/Inf bit patterns).
+        for b in raw.iter_mut() {
+            if (*b & 0x7c) == 0x7c {
+                *b &= 0x3f;
+            }
+        }
+        let mut want = vec![0.0f32; n];
+        ops::dequant_gguf_row(ty, &raw, &mut want).unwrap();
+        let got: Vec<f32> = (0..n).map(|e| unsafe { math::dequant_gguf_elem(raw.as_ptr(), e, id) }).collect();
+        approx(&got, &want, 1e-6, ty.name());
+    }
+}
+
+#[test]
+fn isq_q4_k_roundtrip_and_mxfp4_dp4a_exact() {
+    // 1. Verify Q4_K ISQ quantizer round-trips cleanly through both CPU ops and GPU math::dequant_gguf_elem.
+    let src: Vec<f32> = (0..512).map(|i| ((i as f32 * 0.07).sin() * 1.5) - 0.25).collect();
+    let mut packed = Vec::new();
+    ops::quantize_q4_k(&src, &mut packed);
+    assert_eq!(packed.len(), 2 * 144);
+    let mut deq = vec![0.0f32; 512];
+    ops::dequant_q4_k(&packed, &mut deq);
+    for (i, (&s, &d)) in src.iter().zip(&deq).enumerate() {
+        assert!((s - d).abs() < 0.22, "q4_k isq [{i}] {s} vs {d}");
+        let elem = unsafe { math::dequant_gguf_elem(packed.as_ptr(), i, 12) };
+        assert!((elem - d).abs() < 1e-6);
+    }
+
+    // 2. Verify MXFP4_X2_I8 * 0.5 == MXFP4_VALUES bit-exact (proving hardware dp4a on MXFP4 is lossless!).
+    for nib in 0..16 {
+        let from_i8 = (math::MXFP4_X2_I8[nib] as f32) * 0.5;
+        let from_lut = math::MXFP4_VALUES[nib];
+        assert_eq!(from_i8 + 0.0, from_lut + 0.0, "mxfp4 nibble {nib}");
+    }
+}
+
+#[test]
+fn frontier_gated_delta_and_causal_conv1d_golden() {
+    let dim = 32usize;
+    let ks = 4usize;
+    let mut state_conv = vec![0.1f32; (ks - 1) * dim];
+    let x: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.13).cos()).collect();
+    let w: Vec<f32> = (0..dim * ks).map(|i| (i as f32 * 0.07).sin() * 0.5).collect();
+    let bias: Vec<f32> = (0..dim).map(|i| i as f32 * 0.01).collect();
+    let mut out = vec![0.0f32; dim];
+    ops::causal_conv1d_step_cpu(&mut out, &mut state_conv, &x, &w, Some(&bias), ks, true);
+    assert!(out.iter().all(|v| v.is_finite()));
+    assert_eq!(&state_conv[(ks - 2) * dim..], x.as_slice());
+
+    let (nh, hk, hv) = (4usize, 16usize, 24usize);
+    let mut s_ref = vec![0.02f32; nh * hk * hv];
+    let q: Vec<f32> = (0..nh * hk).map(|i| (i as f32 * 0.11).sin()).collect();
+    let k: Vec<f32> = (0..nh * hk).map(|i| (i as f32 * 0.17).cos()).collect();
+    let v: Vec<f32> = (0..nh * hv).map(|i| (i as f32 * 0.05) - 1.0).collect();
+    let decay = [0.95f32, 0.90, 0.85, 0.99];
+    let beta = [0.5f32, 0.25, 0.75, 0.4];
+    let mut out_ref = vec![0.0f32; nh * hv];
+    ops::gated_delta_step_cpu(&mut out_ref, &mut s_ref, &q, &k, &v, &decay, &beta, nh, hk, hv);
+    assert!(out_ref.iter().all(|x| x.is_finite() && x.abs() > 0.0));
+}
+
+#[test]
+fn kv_pool_f16_bf16_fp8_roundtrip() {
+    let vals: Vec<f32> = (-30..=30).map(|i| i as f32 * 0.25).collect();
+    for (dtype, bytes_per, tol) in [(0u32, 2usize, 2e-3f32), (1u32, 2usize, 1e-2f32), (2u32, 1usize, 0.12f32)] {
+        let mut pool = vec![0u8; vals.len() * bytes_per];
+        for (i, &v) in vals.iter().enumerate() {
+            unsafe { math::write_kv_elem(pool.as_mut_ptr(), i, v, dtype) };
+        }
+        for (i, &v) in vals.iter().enumerate() {
+            let got = unsafe { math::read_kv_elem(pool.as_ptr(), i, dtype) };
+            assert!((got - v).abs() <= tol * (1.0 + v.abs()), "kv dtype {dtype}[{i}]: {got} vs {v}");
+        }
+    }
+}

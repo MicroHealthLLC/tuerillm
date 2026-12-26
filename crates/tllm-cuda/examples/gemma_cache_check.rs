@@ -37,7 +37,14 @@ fn main() -> Result<()> {
 
     // Cached prefill.
     let seq = 1u64;
-    let item = ForwardItem { seq, tokens: ids.clone(), start_pos: 0, block_table: vec![], need_logits: true };
+    let item = ForwardItem {
+        seq,
+        tokens: ids.clone(),
+        start_pos: 0,
+        block_table: vec![],
+        need_logits: true,
+        embed_overrides: vec![],
+    };
     let mut cur = be.forward(&[item])?.pop().unwrap();
     let ref0 = be.prefill_last_logits(&ids)?;
     println!(
@@ -53,8 +60,14 @@ fn main() -> Result<()> {
     for step in 0..steps {
         let next = argmax(&cur) as u32;
         toks.push(next);
-        let it =
-            ForwardItem { seq, tokens: vec![next], start_pos: toks.len() - 1, block_table: vec![], need_logits: true };
+        let it = ForwardItem {
+            seq,
+            tokens: vec![next],
+            start_pos: toks.len() - 1,
+            block_table: vec![],
+            need_logits: true,
+            embed_overrides: vec![],
+        };
         cur = be.forward(&[it])?.pop().unwrap();
         let refl = be.prefill_last_logits(&toks)?;
         let (ca, ra, md) = (argmax(&cur), argmax(&refl), maxdiff(&cur, &refl));

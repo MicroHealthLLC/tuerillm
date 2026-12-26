@@ -12,6 +12,8 @@ ptc = ["tllm-tools/ptc"]
 
 [dependencies]
 tllm-core.workspace = true
+tllm-gguf.workspace = true
+tllm-hub.workspace = true
 tllm-tools.workspace = true
 anyhow.workspace = true
 axum.workspace = true
@@ -20,9 +22,14 @@ tokio-stream.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 http-body = "1"
+reqwest.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [dev-dependencies]
 reqwest.workspace = true

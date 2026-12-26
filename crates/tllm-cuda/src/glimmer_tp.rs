@@ -16,6 +16,7 @@ use half::f16;
 use tllm_gguf::{GgmlType, Gguf};
 
 use crate::glimmer::GlimmerConfig;
+use crate::paged_kv::{KvDtype, PagedKvPool};
 use crate::ptx::{rope_neox_tables_at, rope_neox_tables_range, Kernels};
 use crate::tp::TpGroup;
 
@@ -267,6 +268,114 @@ impl PhaseCtx<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn attn_paged(
+        &self,
+        pos0: usize,
+        t_n: usize,
+        b: &mut GpuBufs,
+        o_part: &mut CudaSlice<f32>,
+        kv_pool: &mut PagedKvPool,
+        slots_dev: &CudaSlice<u32>,
+        btable_dev: &CudaSlice<u32>,
+    ) -> Result<()> {
+        let c = self.cfg;
+        let hd = c.head_dim;
+        let (m, hu) = (t_n as u32, c.hidden as u32);
+        let q_cols = (self.nqh_sh * hd) as u32;
+        let kv_cols = (self.nkvh_sh * hd) as u32;
+        let qsz = (t_n * self.nqh_sh * hd) as u32;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let window = if c.is_swa[self.il] { c.sliding_window } else { 0 };
+        let (k, lw, il) = (self.k, self.layer, self.il);
+        k.rms_norm(&mut b.normed, &b.x, &lw.attn_norm, c.eps, m, hu)?;
+        k.gemm_q8_0(&mut b.q, &lw.wq, &b.normed, m, hu, q_cols)?;
+        k.gemm_q8_0(&mut b.kbuf, &lw.wk, &b.normed, m, hu, kv_cols)?;
+        k.gemm_q8_0(&mut b.vbuf, &lw.wv, &b.normed, m, hu, kv_cols)?;
+        k.rms_norm_inplace(&mut b.q, &lw.q_norm, c.eps, (t_n * self.nqh_sh) as u32, hd as u32)?;
+        k.rms_norm_inplace(&mut b.kbuf, &lw.k_norm, c.eps, (t_n * self.nkvh_sh) as u32, hd as u32)?;
+        k.rope(&mut b.q, &b.cos, &b.sin, m, self.nqh_sh as u32, hd as u32)?;
+        k.rope(&mut b.kbuf, &b.cos, &b.sin, m, self.nkvh_sh as u32, hd as u32)?;
+        kv_pool.write_layer(k, il, &b.kbuf, &b.vbuf, slots_dev, m)?;
+        k.paged_attn_prefill(
+            &mut b.attn,
+            &b.q,
+            &kv_pool.k_pools[il],
+            &kv_pool.v_pools[il],
+            btable_dev,
+            pos0 as u32,
+            m,
+            kv_pool.block_size as u32,
+            self.nqh_sh as u32,
+            self.nkvh_sh as u32,
+            hd as u32,
+            scale,
+            window,
+            0.0,
+            kv_pool.dtype.code(),
+        )?;
+        k.gemm_q8_0(&mut b.gatev, &lw.attn_gate, &b.normed, m, hu, q_cols)?;
+        k.sigmoid_inplace(&mut b.gatev, qsz)?;
+        k.mul_assign(&mut b.attn, &b.gatev, qsz)?;
+        k.gemm_q8_0(o_part, &lw.wo, &b.attn, m, q_cols, hu)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_paged_batched(
+        &self,
+        b_n: usize,
+        b: &mut GpuBufs,
+        o_part: &mut CudaSlice<f32>,
+        kv_pool: &mut PagedKvPool,
+        slots_dev: &CudaSlice<u32>,
+        bt_dev: &CudaSlice<u32>,
+        seq_lens_dev: &CudaSlice<u32>,
+        max_blks: u32,
+    ) -> Result<()> {
+        let c = self.cfg;
+        let hd = c.head_dim;
+        let (m, hu) = (b_n as u32, c.hidden as u32);
+        let q_cols = (self.nqh_sh * hd) as u32;
+        let kv_cols = (self.nkvh_sh * hd) as u32;
+        let qsz = (b_n * self.nqh_sh * hd) as u32;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let window = if c.is_swa[self.il] { c.sliding_window } else { 0 };
+        let (k, lw, il) = (self.k, self.layer, self.il);
+        k.rms_norm(&mut b.normed, &b.x, &lw.attn_norm, c.eps, m, hu)?;
+        k.gemm_q8_0(&mut b.q, &lw.wq, &b.normed, m, hu, q_cols)?;
+        k.gemm_q8_0(&mut b.kbuf, &lw.wk, &b.normed, m, hu, kv_cols)?;
+        k.gemm_q8_0(&mut b.vbuf, &lw.wv, &b.normed, m, hu, kv_cols)?;
+        k.rms_norm_inplace(&mut b.q, &lw.q_norm, c.eps, (b_n * self.nqh_sh) as u32, hd as u32)?;
+        k.rms_norm_inplace(&mut b.kbuf, &lw.k_norm, c.eps, (b_n * self.nkvh_sh) as u32, hd as u32)?;
+        k.rope(&mut b.q, &b.cos, &b.sin, m, self.nqh_sh as u32, hd as u32)?;
+        k.rope(&mut b.kbuf, &b.cos, &b.sin, m, self.nkvh_sh as u32, hd as u32)?;
+        kv_pool.write_layer(k, il, &b.kbuf, &b.vbuf, slots_dev, m)?;
+        k.paged_attn_decode(
+            &mut b.attn,
+            &b.q,
+            &kv_pool.k_pools[il],
+            &kv_pool.v_pools[il],
+            bt_dev,
+            seq_lens_dev,
+            m,
+            max_blks,
+            kv_pool.block_size as u32,
+            self.nqh_sh as u32,
+            self.nkvh_sh as u32,
+            hd as u32,
+            scale,
+            window,
+            0.0,
+            kv_pool.dtype.code(),
+        )?;
+        k.gemm_q8_0(&mut b.gatev, &lw.attn_gate, &b.normed, m, hu, q_cols)?;
+        k.sigmoid_inplace(&mut b.gatev, qsz)?;
+        k.mul_assign(&mut b.attn, &b.gatev, qsz)?;
+        k.gemm_q8_0(o_part, &lw.wo, &b.attn, m, q_cols, hu)?;
+        Ok(())
+    }
+
     /// Post-attn norm + residual (on the all-reduced `o_part`) then FFN for one GPU, into
     /// `down_part`. Identical math/op-order to the serial version.
     fn ffn(
@@ -312,6 +421,9 @@ pub struct MuseGlimmerTpBackend {
     g: Gguf,
     max_context: usize,
     caches: std::collections::HashMap<tllm_core::kv::SeqId, Vec<KvCache>>, // per gpu
+    kv_pools: Option<Vec<PagedKvPool>>,
+    fallback_tables: std::collections::HashMap<tllm_core::kv::SeqId, Vec<u32>>,
+    next_fallback_block: u32,
 }
 
 /// Device base address (as u64) of a slice, for building per-sequence KV pointer arrays
@@ -485,7 +597,72 @@ impl MuseGlimmerTpBackend {
             g,
             max_context,
             caches: std::collections::HashMap::new(),
+            kv_pools: None,
+            fallback_tables: std::collections::HashMap::new(),
+            next_fallback_block: 0,
         })
+    }
+
+    /// Upgrade TP Glimmer to `PagedKvPool` (`F16`, `BF16`, or `FP8_E4M3`) sized to GPU VRAM,
+    /// cutting KV memory 2×–4× and enabling `1M` context, high `m = B` concurrency, and prefix caching!
+    pub fn enable_paged_kv(
+        &mut self,
+        cc: tllm_core::gpu::ComputeCap,
+        kv_cache_dtype: &str,
+        kv_block_size: usize,
+        max_context: usize,
+        kv_bytes_budget: u64,
+    ) -> Result<()> {
+        let kv_dtype = KvDtype::resolve(kv_cache_dtype, cc)?;
+        let block_size = kv_block_size.max(16);
+        let per = self.nkvh_sh * self.cfg.head_dim;
+        let kv_dims = vec![per; self.cfg.n_layers];
+        let bytes_per_block_per_gpu = self.cfg.n_layers * 2 * block_size * per * kv_dtype.bytes_per_elem();
+
+        let min_free = self
+            .tp
+            .ctxs
+            .iter()
+            .filter_map(|ctx| ctx.mem_get_info().ok().map(|(f, _)| f as u64))
+            .min()
+            .unwrap_or(4 << 30);
+        let safe_free = min_free.saturating_sub((min_free * 15 / 100).max(1536 << 20));
+        let budget_per_gpu =
+            if kv_bytes_budget > 0 { (kv_bytes_budget / self.world as u64).min(safe_free) } else { safe_free };
+        let num_blocks = ((budget_per_gpu as usize) / bytes_per_block_per_gpu.max(1)).clamp(64, 524_288);
+        let mut pools = Vec::with_capacity(self.world);
+        for gi in 0..self.world {
+            pools.push(PagedKvPool::allocate(&self.tp.streams[gi], num_blocks, block_size, kv_dims.clone(), kv_dtype)?);
+        }
+        if max_context > 0 {
+            self.max_context = max_context;
+        }
+        tracing::info!(
+            "MuseGlimmer TP{} enabled {:?} PagedKvPool: {} blocks ({} tokens/replica)",
+            self.world,
+            kv_dtype,
+            num_blocks,
+            num_blocks * block_size
+        );
+        self.kv_pools = Some(pools);
+        Ok(())
+    }
+
+    fn ensure_block_table(&mut self, seq: tllm_core::kv::SeqId, needed_len: usize, provided: &[u32]) -> Vec<u32> {
+        if !provided.is_empty() {
+            return provided.to_vec();
+        }
+        let pools = self.kv_pools.as_ref().unwrap();
+        let bs = pools[0].block_size;
+        let max_blks = pools[0].num_blocks as u32;
+        let needed = needed_len.div_ceil(bs).max(1);
+        let entry = self.fallback_tables.entry(seq).or_default();
+        while entry.len() < needed {
+            let b = self.next_fallback_block % max_blks.max(1);
+            self.next_fallback_block = self.next_fallback_block.wrapping_add(1);
+            entry.push(b);
+        }
+        entry.clone()
     }
 
     pub fn prefill_last_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
@@ -978,10 +1155,361 @@ impl MuseGlimmerTpBackend {
         self.caches.insert(seq, caches);
         r
     }
+
+    #[allow(non_snake_case)]
+    fn step_paged(&mut self, it: &tllm_core::engine::ForwardItem) -> Result<Option<Vec<f32>>> {
+        let new_tokens = &it.tokens;
+        if new_tokens.is_empty() {
+            return Ok(None);
+        }
+        let pos0 = it.start_pos;
+        let t_n = new_tokens.len();
+        let btable = self.ensure_block_table(it.seq, pos0 + t_n, &it.block_table);
+        let c = &self.cfg;
+        let (h, hd) = (c.hidden, c.head_dim);
+        let (m, hu) = (t_n as u32, h as u32);
+        let W = self.world;
+
+        let embd = self.g.tensor("token_embd.weight")?;
+        let embd_bytes = self.g.tensor_bytes(embd)?;
+        let row_q8 = (h / 32) * 34;
+        let mut x_host = vec![0f32; t_n * h];
+        for (ti, &tok) in new_tokens.iter().enumerate() {
+            if tok as usize >= c.vocab {
+                bail!("token {tok} >= vocab {}", c.vocab);
+            }
+            let d = dequant_q8_0_row(&embd_bytes[tok as usize * row_q8..(tok as usize + 1) * row_q8], h);
+            x_host[ti * h..(ti + 1) * h].copy_from_slice(&d);
+        }
+        let (cos_h, sin_h) = rope_neox_tables_range(pos0, t_n, hd, c.rope_base, None);
+        let slots = self.kv_pools.as_ref().unwrap()[0].build_slots(&btable, pos0, t_n)?;
+
+        let qsz = t_n * self.nqh_sh * hd;
+        let kvsz = t_n * self.nkvh_sh * hd;
+        let ffsz = t_n * self.nff_sh;
+        let mut bufs: Vec<GpuBufs> = Vec::with_capacity(W);
+        let mut o_cells: Vec<SyncCell> = Vec::with_capacity(W);
+        let mut d_cells: Vec<SyncCell> = Vec::with_capacity(W);
+        let mut slots_devs = Vec::with_capacity(W);
+        let mut btable_devs = Vec::with_capacity(W);
+        for gi in 0..W {
+            let s = &self.tp.streams[gi];
+            let mut xi = s.clone_htod(&x_host)?;
+            self.tp.kernels[gi].rms_norm_inplace(&mut xi, &self.ones_hidden[gi], c.eps, m, hu)?;
+            bufs.push(GpuBufs {
+                x: xi,
+                cos: s.clone_htod(&cos_h)?,
+                sin: s.clone_htod(&sin_h)?,
+                normed: s.alloc_zeros::<f32>(t_n * h)?,
+                q: s.alloc_zeros::<f32>(qsz)?,
+                kbuf: s.alloc_zeros::<f32>(kvsz)?,
+                vbuf: s.alloc_zeros::<f32>(kvsz)?,
+                attn: s.alloc_zeros::<f32>(qsz)?,
+                gatev: s.alloc_zeros::<f32>(qsz)?,
+                gatef: s.alloc_zeros::<f32>(ffsz)?,
+                up: s.alloc_zeros::<f32>(ffsz)?,
+                acc: s.alloc_zeros::<f32>(t_n * h)?,
+                recv: s.alloc_zeros::<f32>(t_n * h)?,
+            });
+            o_cells.push(SyncCell::new(s.alloc_zeros::<f32>(t_n * h)?));
+            d_cells.push(SyncCell::new(s.alloc_zeros::<f32>(t_n * h)?));
+            slots_devs.push(s.clone_htod(&slots)?);
+            btable_devs.push(s.clone_htod(&btable)?);
+        }
+
+        let kv_pools = self.kv_pools.as_mut().unwrap();
+        let o_cells = &o_cells;
+        let d_cells = &d_cells;
+        let len = (t_n * h) as u32;
+        let barrier = std::sync::Barrier::new(W);
+        let barrier = &barrier;
+        std::thread::scope(|sc| -> Result<()> {
+            let handles: Vec<_> = bufs
+                .iter_mut()
+                .zip(kv_pools.iter_mut())
+                .zip(slots_devs.iter())
+                .zip(btable_devs.iter())
+                .enumerate()
+                .map(|(gi, (((b, kv_g), sl_g), bt_g))| {
+                    let kernels_g = &self.tp.kernels[gi];
+                    let stream_g = &self.tp.streams[gi];
+                    let layers_g = &self.layers[gi];
+                    let cfg = c;
+                    let (nqh, nkvh, nff) = (self.nqh_sh, self.nkvh_sh, self.nff_sh);
+                    sc.spawn(move || -> Result<()> {
+                        for il in 0..cfg.n_layers {
+                            let ctx = PhaseCtx {
+                                k: kernels_g,
+                                s: stream_g,
+                                layer: &layers_g[il],
+                                cfg,
+                                il,
+                                nqh_sh: nqh,
+                                nkvh_sh: nkvh,
+                                nff_sh: nff,
+                            };
+                            let o = unsafe { &mut *o_cells[gi].get() };
+                            ctx.attn_paged(pos0, t_n, b, o, kv_g, sl_g, bt_g)?;
+                            stream_g.synchronize()?;
+                            barrier.wait();
+                            all_reduce_coop(
+                                gi,
+                                W,
+                                kernels_g,
+                                stream_g,
+                                o_cells,
+                                &mut b.acc,
+                                &mut b.recv,
+                                len,
+                                barrier,
+                            )?;
+                            let o = unsafe { &mut *o_cells[gi].get() };
+                            let d = unsafe { &mut *d_cells[gi].get() };
+                            ctx.ffn(t_n, b, o, d)?;
+                            stream_g.synchronize()?;
+                            barrier.wait();
+                            all_reduce_coop(
+                                gi,
+                                W,
+                                kernels_g,
+                                stream_g,
+                                d_cells,
+                                &mut b.acc,
+                                &mut b.recv,
+                                len,
+                                barrier,
+                            )?;
+                            let d = unsafe { &mut *d_cells[gi].get() };
+                            kernels_g.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m, hu)?;
+                            kernels_g.add_assign(&mut b.x, d, len)?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for hdl in handles {
+                hdl.join().map_err(|_| anyhow!("paged decode worker panicked"))??;
+            }
+            Ok(())
+        })?;
+
+        if !it.need_logits {
+            for gi in 0..W {
+                self.tp.streams[gi].synchronize()?;
+            }
+            return Ok(None);
+        }
+        let last = t_n - 1;
+        let mut full = vec![0f32; c.vocab];
+        for gi in 0..W {
+            let s = &self.tp.streams[gi];
+            let k = &self.tp.kernels[gi];
+            let mut normed = s.alloc_zeros::<f32>(t_n * h)?;
+            k.rms_norm(&mut normed, &bufs[gi].x, &self.output_norm[gi], c.eps, m, hu)?;
+            let mut logits = s.alloc_zeros::<f32>(t_n * self.vocab_sh)?;
+            k.gemm_q8_0(&mut logits, &self.output[gi], &normed, m, hu, self.vocab_sh as u32)?;
+            if (c.logit_scale - 1.0).abs() > f32::EPSILON {
+                k.scale(&mut logits, c.logit_scale, (t_n * self.vocab_sh) as u32)?;
+            }
+            if c.final_softcap > 0.0 {
+                k.softcap(&mut logits, c.final_softcap, (t_n * self.vocab_sh) as u32)?;
+            }
+            s.synchronize()?;
+            let part = s.clone_dtoh(&logits)?;
+            full[gi * self.vocab_sh..(gi + 1) * self.vocab_sh]
+                .copy_from_slice(&part[last * self.vocab_sh..(last + 1) * self.vocab_sh]);
+        }
+        Ok(Some(full))
+    }
+
+    #[allow(non_snake_case)]
+    fn forward_batched_paged(&mut self, items: &[tllm_core::engine::ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let b_n = items.len();
+        let mut btables = Vec::with_capacity(b_n);
+        let mut positions = Vec::with_capacity(b_n);
+        let mut seq_lens = Vec::with_capacity(b_n);
+        let mut tokens = Vec::with_capacity(b_n);
+        for it in items {
+            let bt = self.ensure_block_table(it.seq, it.start_pos + 1, &it.block_table);
+            btables.push(bt);
+            positions.push(it.start_pos as u32);
+            seq_lens.push((it.start_pos + 1) as u32);
+            tokens.push(it.tokens[0]);
+        }
+        let max_blks = btables.iter().map(|t| t.len()).max().unwrap_or(1).max(1);
+        let mut flat_bt = vec![0u32; b_n * max_blks];
+        let mut all_slots = Vec::with_capacity(b_n);
+        {
+            let p0 = &self.kv_pools.as_ref().unwrap()[0];
+            for bi in 0..b_n {
+                flat_bt[bi * max_blks..bi * max_blks + btables[bi].len()].copy_from_slice(&btables[bi]);
+                all_slots.push(p0.build_slots(&btables[bi], items[bi].start_pos, 1)?[0]);
+            }
+        }
+
+        let c = &self.cfg;
+        let (h, hd) = (c.hidden, c.head_dim);
+        let (m, hu) = (b_n as u32, h as u32);
+        let W = self.world;
+
+        let embd = self.g.tensor("token_embd.weight")?;
+        let embd_bytes = self.g.tensor_bytes(embd)?;
+        let row_q8 = (h / 32) * 34;
+        let mut x_host = vec![0f32; b_n * h];
+        for (bi, &tok) in tokens.iter().enumerate() {
+            if tok as usize >= c.vocab {
+                bail!("token {tok} >= vocab {}", c.vocab);
+            }
+            let d = dequant_q8_0_row(&embd_bytes[tok as usize * row_q8..(tok as usize + 1) * row_q8], h);
+            x_host[bi * h..(bi + 1) * h].copy_from_slice(&d);
+        }
+        let (cos_h, sin_h) = rope_neox_tables_at(&positions, hd, c.rope_base, None);
+
+        let qsz = b_n * self.nqh_sh * hd;
+        let kvsz = b_n * self.nkvh_sh * hd;
+        let ffsz = b_n * self.nff_sh;
+        let mut bufs: Vec<GpuBufs> = Vec::with_capacity(W);
+        let mut o_cells: Vec<SyncCell> = Vec::with_capacity(W);
+        let mut d_cells: Vec<SyncCell> = Vec::with_capacity(W);
+        let mut slots_devs = Vec::with_capacity(W);
+        let mut bt_devs = Vec::with_capacity(W);
+        let mut sl_devs = Vec::with_capacity(W);
+        for gi in 0..W {
+            let s = &self.tp.streams[gi];
+            let mut xi = s.clone_htod(&x_host)?;
+            self.tp.kernels[gi].rms_norm_inplace(&mut xi, &self.ones_hidden[gi], c.eps, m, hu)?;
+            bufs.push(GpuBufs {
+                x: xi,
+                cos: s.clone_htod(&cos_h)?,
+                sin: s.clone_htod(&sin_h)?,
+                normed: s.alloc_zeros::<f32>(b_n * h)?,
+                q: s.alloc_zeros::<f32>(qsz)?,
+                kbuf: s.alloc_zeros::<f32>(kvsz)?,
+                vbuf: s.alloc_zeros::<f32>(kvsz)?,
+                attn: s.alloc_zeros::<f32>(qsz)?,
+                gatev: s.alloc_zeros::<f32>(qsz)?,
+                gatef: s.alloc_zeros::<f32>(ffsz)?,
+                up: s.alloc_zeros::<f32>(ffsz)?,
+                acc: s.alloc_zeros::<f32>(b_n * h)?,
+                recv: s.alloc_zeros::<f32>(b_n * h)?,
+            });
+            o_cells.push(SyncCell::new(s.alloc_zeros::<f32>(b_n * h)?));
+            d_cells.push(SyncCell::new(s.alloc_zeros::<f32>(b_n * h)?));
+            slots_devs.push(s.clone_htod(&all_slots)?);
+            bt_devs.push(s.clone_htod(&flat_bt)?);
+            sl_devs.push(s.clone_htod(&seq_lens)?);
+        }
+
+        let kv_pools = self.kv_pools.as_mut().unwrap();
+        let o_cells = &o_cells;
+        let d_cells = &d_cells;
+        let len = (b_n * h) as u32;
+        let barrier = std::sync::Barrier::new(W);
+        let barrier = &barrier;
+        std::thread::scope(|sc| -> Result<()> {
+            let handles: Vec<_> = bufs
+                .iter_mut()
+                .zip(kv_pools.iter_mut())
+                .zip(slots_devs.iter().zip(bt_devs.iter()).zip(sl_devs.iter()))
+                .enumerate()
+                .map(|(gi, ((b, kv_g), ((slots_g, bt_g), sl_g)))| {
+                    let kernels_g = &self.tp.kernels[gi];
+                    let stream_g = &self.tp.streams[gi];
+                    let layers_g = &self.layers[gi];
+                    let cfg = c;
+                    let (nqh, nkvh, nff) = (self.nqh_sh, self.nkvh_sh, self.nff_sh);
+                    sc.spawn(move || -> Result<()> {
+                        for il in 0..cfg.n_layers {
+                            let ctx = PhaseCtx {
+                                k: kernels_g,
+                                s: stream_g,
+                                layer: &layers_g[il],
+                                cfg,
+                                il,
+                                nqh_sh: nqh,
+                                nkvh_sh: nkvh,
+                                nff_sh: nff,
+                            };
+                            let o = unsafe { &mut *o_cells[gi].get() };
+                            ctx.attn_paged_batched(b_n, b, o, kv_g, slots_g, bt_g, sl_g, max_blks as u32)?;
+                            stream_g.synchronize()?;
+                            barrier.wait();
+                            all_reduce_coop(
+                                gi,
+                                W,
+                                kernels_g,
+                                stream_g,
+                                o_cells,
+                                &mut b.acc,
+                                &mut b.recv,
+                                len,
+                                barrier,
+                            )?;
+                            let o = unsafe { &mut *o_cells[gi].get() };
+                            let d = unsafe { &mut *d_cells[gi].get() };
+                            ctx.ffn(b_n, b, o, d)?;
+                            stream_g.synchronize()?;
+                            barrier.wait();
+                            all_reduce_coop(
+                                gi,
+                                W,
+                                kernels_g,
+                                stream_g,
+                                d_cells,
+                                &mut b.acc,
+                                &mut b.recv,
+                                len,
+                                barrier,
+                            )?;
+                            let d = unsafe { &mut *d_cells[gi].get() };
+                            kernels_g.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m, hu)?;
+                            kernels_g.add_assign(&mut b.x, d, len)?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for hdl in handles {
+                hdl.join().map_err(|_| anyhow!("batched paged decode worker panicked"))??;
+            }
+            Ok(())
+        })?;
+
+        let mut full: Vec<Vec<f32>> = (0..b_n).map(|_| vec![0f32; c.vocab]).collect();
+        for gi in 0..W {
+            let s = &self.tp.streams[gi];
+            let k = &self.tp.kernels[gi];
+            let mut normed = s.alloc_zeros::<f32>(b_n * h)?;
+            k.rms_norm(&mut normed, &bufs[gi].x, &self.output_norm[gi], c.eps, m, hu)?;
+            let mut logits = s.alloc_zeros::<f32>(b_n * self.vocab_sh)?;
+            k.gemm_q8_0(&mut logits, &self.output[gi], &normed, m, hu, self.vocab_sh as u32)?;
+            if (c.logit_scale - 1.0).abs() > f32::EPSILON {
+                k.scale(&mut logits, c.logit_scale, (b_n * self.vocab_sh) as u32)?;
+            }
+            if c.final_softcap > 0.0 {
+                k.softcap(&mut logits, c.final_softcap, (b_n * self.vocab_sh) as u32)?;
+            }
+            s.synchronize()?;
+            let part = s.clone_dtoh(&logits)?;
+            for (bi, fv) in full.iter_mut().enumerate() {
+                fv[gi * self.vocab_sh..(gi + 1) * self.vocab_sh]
+                    .copy_from_slice(&part[bi * self.vocab_sh..(bi + 1) * self.vocab_sh]);
+            }
+        }
+        Ok(full)
+    }
 }
 
 impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
     fn info(&self) -> tllm_core::engine::BackendInfo {
+        if let Some(pools) = &self.kv_pools {
+            return tllm_core::engine::BackendInfo {
+                num_kv_blocks: pools[0].num_blocks,
+                block_size: pools[0].block_size,
+                vocab: self.cfg.vocab,
+                max_context: self.max_context,
+            };
+        }
         let block_size = 16;
         let num_kv_blocks = (self.max_context / block_size + 1) * 16;
         tllm_core::engine::BackendInfo {
@@ -993,11 +1521,21 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
     }
 
     fn forward(&mut self, items: &[tllm_core::engine::ForwardItem]) -> Result<Vec<Vec<f32>>> {
-        // Continuous batching: when several sequences each decode one token this step, run them
-        // together at m=B (weights read once, amortized across all users) via forward_batched —
-        // the multi-user aggregate-throughput lever. Each sequence attends its own KV cache.
         let all_single_decode =
             items.len() > 1 && items.iter().all(|it| it.tokens.len() == 1 && it.start_pos > 0 && it.need_logits);
+        if self.kv_pools.is_some() {
+            if all_single_decode {
+                return self.forward_batched_paged(items);
+            }
+            let mut out = Vec::new();
+            for it in items {
+                let logits = self.step_paged(it)?;
+                if it.need_logits {
+                    out.push(logits.expect("need_logits step must return logits"));
+                }
+            }
+            return Ok(out);
+        }
         if all_single_decode {
             return self.forward_batched(items);
         }
@@ -1017,5 +1555,6 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
 
     fn release(&mut self, seq: tllm_core::kv::SeqId) {
         self.caches.remove(&seq);
+        self.fallback_tables.remove(&seq);
     }
 }

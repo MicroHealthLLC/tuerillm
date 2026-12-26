@@ -63,10 +63,425 @@ pub fn bf16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
-/// One F16 element from 2 little-endian bytes (used for Q8_0/Q*_K block scales).
+/// One F16 element from 2 little-endian bytes (used for Q8_0/Q*_K block scales and F16 weights/KV).
 #[inline]
 pub fn f16_to_f32(lo: u8, hi: u8) -> f32 {
     f16::from_le_bytes([lo, hi]).to_f32()
+}
+
+/// Convert f32 to IEEE binary16 bit pattern (for F16 paged KV writes).
+#[inline]
+pub fn f32_to_f16_bits(v: f32) -> u16 {
+    f16::from_f32(v).to_bits()
+}
+
+/// OCP FP8 E4M3FN byte -> f32 (for FP8 weights & FP8 paged KV cache).
+#[inline]
+pub fn e4m3_to_f32(b: u8) -> f32 {
+    let sign = (b >> 7) & 1;
+    let exp = (b >> 3) & 0x0f;
+    let mant = b & 0x07;
+    if exp == 0x0f && mant == 0x07 {
+        return f32::NAN;
+    }
+    let mag = if exp == 0 {
+        (mant as f32) * (1.0 / 512.0)
+    } else {
+        let scale = f32::from_bits(((exp as i32 - 7 + 127) as u32) << 23);
+        scale * (1.0 + (mant as f32) * 0.125)
+    };
+    if sign != 0 {
+        -mag
+    } else {
+        mag
+    }
+}
+
+/// f32 -> OCP FP8 E4M3FN byte (saturating to max finite 448.0, RNE-ish mantissa).
+#[inline]
+#[allow(clippy::manual_clamp)]
+pub fn f32_to_e4m3(v: f32) -> u8 {
+    if v.is_nan() {
+        return 0x7f;
+    }
+    let sign = if v.to_bits() >> 31 != 0 { 0x80u8 } else { 0u8 };
+    let av = if v < 0.0 { -v } else { v };
+    let av = if av > 448.0 { 448.0 } else { av };
+    if av < 1.0 / 1024.0 {
+        return sign;
+    }
+    if av < 1.0 / 64.0 {
+        let m = (av * 512.0 + 0.5) as i32;
+        let m = if m > 7 {
+            7
+        } else if m < 0 {
+            0
+        } else {
+            m
+        };
+        return sign | (m as u8);
+    }
+    let bits = av.to_bits();
+    let f_exp = ((bits >> 23) & 0xff) as i32 - 127;
+    let mut e = f_exp + 7;
+    if e < 1 {
+        e = 1;
+    } else if e > 15 {
+        e = 15;
+    }
+    let base = f32::from_bits(((e - 7 + 127) as u32) << 23);
+    let mut m = ((av / base - 1.0) * 8.0 + 0.5) as i32;
+    if m >= 8 {
+        m = 0;
+        e += 1;
+    }
+    if e > 15 || (e == 15 && m >= 7) {
+        return sign | 0x7e;
+    }
+    sign | ((e as u8) << 3) | ((m as u8) & 0x07)
+}
+
+/// MXFP4 code points doubled into exact signed `i8` integers (`2 * MXFP4_VALUES[i]`).
+/// Enables 100% lossless hardware `dp4a.s32.s32` dot products on MXFP4 weights (`0.5 * e8m0` post-scale).
+pub const MXFP4_X2_I8: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// Powers of 3 for base-3 ternary `TQ1_0` unpacking.
+pub const TQ1_POW3: [u16; 5] = [1, 3, 9, 27, 81];
+/// Non-linear 4-bit lookup table shared by IQ4_NL and IQ4_XS (`kvalues_iq4nl` in ggml).
+pub const KVALUES_IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+/// Unpack 6-bit scale & min pair `j` (0..8) from a 12-byte K-quant scale array (`Q4_K`/`Q5_K`).
+///
+/// # Safety
+/// `scales` must point to at least 12 readable bytes and `j < 8`.
+#[inline]
+pub unsafe fn scale_min_k4_ptr(scales: *const u8, j: usize) -> (u8, u8) {
+    if j < 4 {
+        (*scales.add(j) & 63, *scales.add(j + 4) & 63)
+    } else {
+        (
+            (*scales.add(j + 4) & 0x0f) | ((*scales.add(j - 4) >> 6) << 4),
+            (*scales.add(j + 4) >> 4) | ((*scales.add(j) >> 6) << 4),
+        )
+    }
+}
+
+/// Unpack signed 6-bit scale `is` (0..16, already shifted by -32) from a 12-byte `Q3_K` scale array.
+///
+/// # Safety
+/// `sc` must point to at least 12 readable bytes and `is < 16`.
+#[inline]
+pub unsafe fn q3_k_scale_ptr(sc: *const u8, is: usize) -> i32 {
+    let low4 = if is < 8 { *sc.add(is) & 0x0f } else { *sc.add(is - 8) >> 4 };
+    let hi_shift = 2 * (is / 4);
+    let hi2 = (*sc.add(8 + (is & 3)) >> hi_shift) & 0x03;
+    ((low4 | (hi2 << 4)) as i32) - 32
+}
+
+/// Row byte stride for `n_in` elements of `ggml_type` (ids match `tllm_gguf::GgmlType`).
+#[inline]
+pub fn gguf_row_bytes(n_in: usize, ggml_type: u32) -> usize {
+    match ggml_type {
+        0 => n_in * 4,            // F32
+        1 | 30 => n_in * 2,       // F16 | BF16
+        40 => n_in,               // FP8_E4M3
+        2 | 20 => n_in / 32 * 18, // Q4_0 | IQ4_NL
+        3 => n_in / 32 * 20,      // Q4_1
+        6 => n_in / 32 * 22,      // Q5_0
+        7 => n_in / 32 * 24,      // Q5_1
+        8 => n_in / 32 * 34,      // Q8_0
+        9 => n_in / 32 * 36,      // Q8_1
+        10 => n_in / 256 * 84,    // Q2_K
+        11 => n_in / 256 * 110,   // Q3_K
+        12 => n_in / 256 * 144,   // Q4_K
+        13 => n_in / 256 * 176,   // Q5_K
+        14 => n_in / 256 * 210,   // Q6_K
+        15 => n_in / 256 * 292,   // Q8_K
+        23 => n_in / 256 * 136,   // IQ4_XS
+        34 => n_in / 256 * 54,    // TQ1_0
+        35 => n_in / 256 * 66,    // TQ2_0
+        39 => n_in / 32 * 17,     // MXFP4
+        _ => 0,
+    }
+}
+
+/// O(1) in-register dequantization of element `e` (`0..n_in`) from a compressed GGUF row `w`.
+/// Shared between GPU PTX kernels (`gemv_gguf`, `gemm_gguf_b8`, `gemm_gguf_reg`, `embed_gather_gguf`)
+/// and host golden tests so every single format is verified bit-for-bit against `tllm_core::ops`.
+///
+/// # Safety
+/// `w` must point to a valid GGUF row of type `ggml_type` containing at least `e + 1` elements.
+#[inline]
+pub unsafe fn dequant_gguf_elem(w: *const u8, e: usize, ggml_type: u32) -> f32 {
+    match ggml_type {
+        0 => {
+            let off = e * 4;
+            f32::from_le_bytes([*w.add(off), *w.add(off + 1), *w.add(off + 2), *w.add(off + 3)])
+        }
+        1 => {
+            let off = e * 2;
+            f16_to_f32(*w.add(off), *w.add(off + 1))
+        }
+        30 => {
+            let off = e * 2;
+            bf16_bits_to_f32((*w.add(off) as u16) | ((*w.add(off + 1) as u16) << 8))
+        }
+        40 => e4m3_to_f32(*w.add(e)),
+        2 => {
+            // Q4_0: 32 elems / 18 B
+            let base = (e / 32) * 18;
+            let j = e & 31;
+            let d = f16_to_f32(*w.add(base), *w.add(base + 1));
+            let qb = *w.add(base + 2 + (j & 15));
+            let q = if j < 16 { qb & 0x0f } else { qb >> 4 };
+            d * ((q as i32 - 8) as f32)
+        }
+        3 => {
+            // Q4_1: 32 elems / 20 B
+            let base = (e / 32) * 20;
+            let j = e & 31;
+            let d = f16_to_f32(*w.add(base), *w.add(base + 1));
+            let m = f16_to_f32(*w.add(base + 2), *w.add(base + 3));
+            let qb = *w.add(base + 4 + (j & 15));
+            let q = if j < 16 { qb & 0x0f } else { qb >> 4 };
+            d * (q as f32) + m
+        }
+        6 => {
+            // Q5_0: 32 elems / 22 B
+            let base = (e / 32) * 22;
+            let j = e & 31;
+            let d = f16_to_f32(*w.add(base), *w.add(base + 1));
+            let qh = u32::from_le_bytes([*w.add(base + 2), *w.add(base + 3), *w.add(base + 4), *w.add(base + 5)]);
+            let qb = *w.add(base + 6 + (j & 15));
+            let ql = if j < 16 { qb & 0x0f } else { qb >> 4 };
+            let hb = (((qh >> j) & 1) as u8) << 4;
+            d * (((ql | hb) as i32 - 16) as f32)
+        }
+        7 => {
+            // Q5_1: 32 elems / 24 B
+            let base = (e / 32) * 24;
+            let j = e & 31;
+            let d = f16_to_f32(*w.add(base), *w.add(base + 1));
+            let m = f16_to_f32(*w.add(base + 2), *w.add(base + 3));
+            let qh = u32::from_le_bytes([*w.add(base + 4), *w.add(base + 5), *w.add(base + 6), *w.add(base + 7)]);
+            let qb = *w.add(base + 8 + (j & 15));
+            let ql = if j < 16 { qb & 0x0f } else { qb >> 4 };
+            let hb = (((qh >> j) & 1) as u8) << 4;
+            d * ((ql | hb) as f32) + m
+        }
+        8 => {
+            // Q8_0: 32 elems / 34 B
+            let base = (e / 32) * 34;
+            let d = f16_to_f32(*w.add(base), *w.add(base + 1));
+            d * (*w.add(base + 2 + (e & 31)) as i8 as f32)
+        }
+        9 => {
+            // Q8_1: 32 elems / 36 B
+            let base = (e / 32) * 36;
+            let d = f16_to_f32(*w.add(base), *w.add(base + 1));
+            d * (*w.add(base + 4 + (e & 31)) as i8 as f32)
+        }
+        10 => {
+            // Q2_K: 256 elems / 84 B
+            let base = (e / 256) * 84;
+            let idx = e & 255;
+            let half_idx = idx >> 7;
+            let rem = idx & 127;
+            let j = rem >> 5;
+            let l = rem & 31;
+            let sc = *w.add(base + (idx >> 4));
+            let q = (*w.add(base + 16 + half_idx * 32 + l) >> (2 * j)) & 3;
+            let d = f16_to_f32(*w.add(base + 80), *w.add(base + 81));
+            let min = f16_to_f32(*w.add(base + 82), *w.add(base + 83));
+            d * ((sc & 0x0f) as f32) * (q as f32) - min * ((sc >> 4) as f32)
+        }
+        11 => {
+            // Q3_K: 256 elems / 110 B
+            let base = (e / 256) * 110;
+            let idx = e & 255;
+            let half_idx = idx >> 7;
+            let rem = idx & 127;
+            let j = rem >> 5;
+            let l = rem & 31;
+            let q2 = (*w.add(base + 32 + half_idx * 32 + l) >> (2 * j)) & 3;
+            let m_bit = 1u8 << (4 * half_idx + j);
+            let hm = if (*w.add(base + l) & m_bit) != 0 { 0i32 } else { 4i32 };
+            let sc = q3_k_scale_ptr(w.add(base + 96), idx >> 4);
+            let d = f16_to_f32(*w.add(base + 108), *w.add(base + 109));
+            d * (sc as f32) * ((q2 as i32 - hm) as f32)
+        }
+        12 => {
+            // Q4_K: 256 elems / 144 B
+            let base = (e / 256) * 144;
+            let idx = e & 255;
+            let chunk = idx >> 6;
+            let rem = idx & 63;
+            let high = rem >= 32;
+            let l = rem & 31;
+            let is = 2 * chunk + (high as usize);
+            let d = f16_to_f32(*w.add(base), *w.add(base + 1));
+            let dmin = f16_to_f32(*w.add(base + 2), *w.add(base + 3));
+            let (sc, m) = scale_min_k4_ptr(w.add(base + 4), is);
+            let qb = *w.add(base + 16 + chunk * 32 + l);
+            let q = if high { qb >> 4 } else { qb & 0x0f };
+            d * (sc as f32) * (q as f32) - dmin * (m as f32)
+        }
+        13 => {
+            // Q5_K: 256 elems / 176 B
+            let base = (e / 256) * 176;
+            let idx = e & 255;
+            let chunk = idx >> 6;
+            let rem = idx & 63;
+            let high = rem >= 32;
+            let l = rem & 31;
+            let is = 2 * chunk + (high as usize);
+            let d = f16_to_f32(*w.add(base), *w.add(base + 1));
+            let dmin = f16_to_f32(*w.add(base + 2), *w.add(base + 3));
+            let (sc, m) = scale_min_k4_ptr(w.add(base + 4), is);
+            let hb = ((*w.add(base + 16 + l) >> is) & 1) << 4;
+            let qb = *w.add(base + 48 + chunk * 32 + l);
+            let ql = if high { qb >> 4 } else { qb & 0x0f };
+            d * (sc as f32) * ((ql | hb) as f32) - dmin * (m as f32)
+        }
+        14 => {
+            // Q6_K: 256 elems / 210 B
+            let base = (e / 256) * 210;
+            let idx = e & 255;
+            let half_idx = idx >> 7;
+            let rem = idx & 127;
+            let q_grp = rem >> 5;
+            let l = rem & 31;
+            let ql_b = *w.add(base + half_idx * 64 + l + (q_grp & 1) * 32);
+            let low4 = if q_grp < 2 { ql_b & 0x0f } else { ql_b >> 4 };
+            let high2 = ((*w.add(base + 128 + half_idx * 32 + l) >> (2 * q_grp)) & 3) << 4;
+            let q = ((low4 | high2) as i32) - 32;
+            let sc = *w.add(base + 192 + (idx >> 4)) as i8;
+            let d = f16_to_f32(*w.add(base + 208), *w.add(base + 209));
+            d * (sc as f32) * (q as f32)
+        }
+        15 => {
+            // Q8_K: 256 elems / 292 B
+            let base = (e / 256) * 292;
+            let idx = e & 255;
+            let d = f32::from_le_bytes([*w.add(base), *w.add(base + 1), *w.add(base + 2), *w.add(base + 3)]);
+            d * (*w.add(base + 4 + idx) as i8 as f32)
+        }
+        20 => {
+            // IQ4_NL: 32 elems / 18 B
+            let base = (e / 32) * 18;
+            let j = e & 31;
+            let d = f16_to_f32(*w.add(base), *w.add(base + 1));
+            let qb = *w.add(base + 2 + (j & 15));
+            let nib = if j < 16 { qb & 0x0f } else { qb >> 4 };
+            d * (KVALUES_IQ4NL[nib as usize] as f32)
+        }
+        23 => {
+            // IQ4_XS: 256 elems / 136 B
+            let base = (e / 256) * 136;
+            let idx = e & 255;
+            let ib = idx >> 5;
+            let j = idx & 31;
+            let d = f16_to_f32(*w.add(base), *w.add(base + 1));
+            let scales_h = u16::from_le_bytes([*w.add(base + 2), *w.add(base + 3)]);
+            let ls =
+                ((*w.add(base + 4 + (ib >> 1)) >> (4 * (ib & 1))) & 0x0f) | ((((scales_h >> (2 * ib)) & 3) as u8) << 4);
+            let dl = d * ((ls as i32 - 32) as f32);
+            let qb = *w.add(base + 8 + ib * 16 + (j & 15));
+            let nib = if j < 16 { qb & 0x0f } else { qb >> 4 };
+            dl * (KVALUES_IQ4NL[nib as usize] as f32)
+        }
+        34 => {
+            // TQ1_0: 256 elems / 54 B
+            let base = (e / 256) * 54;
+            let idx = e & 255;
+            let d = f16_to_f32(*w.add(base + 52), *w.add(base + 53));
+            let q = if idx < 160 {
+                let m = idx / 32;
+                let l = idx & 31;
+                let xi = ((((*w.add(base + l) as u16) * TQ1_POW3[m]) & 0xff) * 3) >> 8;
+                xi as i32 - 1
+            } else if idx < 240 {
+                let idx2 = idx - 160;
+                let m = idx2 / 16;
+                let l = idx2 & 15;
+                let xi = ((((*w.add(base + 32 + l) as u16) * TQ1_POW3[m]) & 0xff) * 3) >> 8;
+                xi as i32 - 1
+            } else {
+                let idx3 = idx - 240;
+                let m = idx3 >> 2;
+                let l = idx3 & 3;
+                let xi = ((((*w.add(base + 48 + l) as u16) * TQ1_POW3[m]) & 0xff) * 3) >> 8;
+                xi as i32 - 1
+            };
+            d * (q as f32)
+        }
+        35 => {
+            // TQ2_0: 256 elems / 66 B
+            let base = (e / 256) * 66;
+            let idx = e & 255;
+            let half_idx = idx >> 7;
+            let rem = idx & 127;
+            let m = rem >> 5;
+            let l = rem & 31;
+            let d = f16_to_f32(*w.add(base + 64), *w.add(base + 65));
+            let q = ((*w.add(base + half_idx * 32 + l) >> (2 * m)) & 3) as i32 - 1;
+            d * (q as f32)
+        }
+        39 => {
+            // MXFP4: 32 elems / 17 B
+            let base = (e / 32) * 17;
+            let j = e & 31;
+            let d = e8m0_to_f32(*w.add(base));
+            let qb = *w.add(base + 1 + (j & 15));
+            let nib = if j < 16 { qb & 0x0f } else { qb >> 4 };
+            MXFP4_VALUES[nib as usize] * d
+        }
+        _ => 0.0,
+    }
+}
+
+/// Read one KV element from a physical paged KV pool (`kv_dtype`: 0 = F16, 1 = BF16, 2 = FP8_E4M3).
+///
+/// # Safety
+/// `pool` must point to at least `(idx + 1) * bytes_per_elem(kv_dtype)` readable bytes.
+#[inline]
+pub unsafe fn read_kv_elem(pool: *const u8, idx: usize, kv_dtype: u32) -> f32 {
+    match kv_dtype {
+        0 => {
+            let off = idx * 2;
+            f16_to_f32(*pool.add(off), *pool.add(off + 1))
+        }
+        1 => {
+            let off = idx * 2;
+            bf16_bits_to_f32((*pool.add(off) as u16) | ((*pool.add(off + 1) as u16) << 8))
+        }
+        _ => e4m3_to_f32(*pool.add(idx)),
+    }
+}
+
+/// Write one KV element into a physical paged KV pool (`kv_dtype`: 0 = F16, 1 = BF16, 2 = FP8_E4M3).
+///
+/// # Safety
+/// `pool` must point to at least `(idx + 1) * bytes_per_elem(kv_dtype)` writable bytes.
+#[inline]
+pub unsafe fn write_kv_elem(pool: *mut u8, idx: usize, val: f32, kv_dtype: u32) {
+    match kv_dtype {
+        0 => {
+            let bits = f32_to_f16_bits(val).to_le_bytes();
+            let off = idx * 2;
+            *pool.add(off) = bits[0];
+            *pool.add(off + 1) = bits[1];
+        }
+        1 => {
+            let bits = f32_to_bf16_bits(val).to_le_bytes();
+            let off = idx * 2;
+            *pool.add(off) = bits[0];
+            *pool.add(off + 1) = bits[1];
+        }
+        _ => {
+            *pool.add(idx) = f32_to_e4m3(val);
+        }
+    }
 }
 
 /// Round an f32 to a BF16 bit pattern, round-to-nearest-even — the exact conversion the

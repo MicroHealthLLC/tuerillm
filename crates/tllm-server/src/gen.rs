@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use tllm_core::engine::{FinishReason, GenEvent, GenRequest};
+use tllm_core::grammar::GrammarConstraint;
 use tllm_core::sampler::SamplingParams;
 use tllm_core::tokenizer::StreamDecoder;
 use tllm_core::toolparse::{parser_for, Delta};
@@ -34,6 +35,8 @@ pub struct GenSpec {
     pub max_tokens: usize,
     pub stop: Vec<String>,
     pub tools: Option<serde_json::Value>,
+    pub grammar: Option<GrammarConstraint>,
+    pub embed_overrides: Vec<(usize, Arc<Vec<f32>>)>,
     /// Raw text mode (/v1/completions): no tool/reasoning parsing.
     pub raw: bool,
 }
@@ -42,12 +45,17 @@ pub struct GenSpec {
 pub fn start(model: &Arc<ModelRuntime>, spec: GenSpec) -> mpsc::UnboundedReceiver<Out> {
     let (tx, rx) = mpsc::unbounded_channel();
     let engine = model.pick_replica();
+    let has_grammar = spec.grammar.is_some();
     let mut events = engine.generate(GenRequest {
         tenant: spec.tenant,
         prompt: spec.prompt,
         params: spec.params,
         max_tokens: spec.max_tokens,
         stop_token_ids: model.stop_ids.clone(),
+        grammar: spec.grammar,
+        vocab_pieces: has_grammar.then(|| model.grammar_pieces.clone()),
+        special_mask: has_grammar.then(|| model.special_mask.clone()),
+        embed_overrides: spec.embed_overrides,
     });
     let model = model.clone();
     tokio::spawn(async move {

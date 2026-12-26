@@ -16,10 +16,10 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
-use half::f16;
-use tllm_gguf::{GgmlType, Gguf};
+use tllm_gguf::Gguf;
 
 use crate::ptx::{rope_neox_tables_range, Kernels};
+use crate::quant::{load_f32_vec, IsqMode, QuantWeight};
 
 #[derive(Debug, Clone)]
 pub struct GlimmerConfig {
@@ -92,18 +92,18 @@ struct KvCache {
 
 struct LayerWeights {
     attn_norm: CudaSlice<f32>,
-    wq: CudaSlice<u8>,
-    wk: CudaSlice<u8>,
-    wv: CudaSlice<u8>,
-    wo: CudaSlice<u8>,
+    wq: QuantWeight,
+    wk: QuantWeight,
+    wv: QuantWeight,
+    wo: QuantWeight,
     q_norm: CudaSlice<f32>,
     k_norm: CudaSlice<f32>,
-    attn_gate: CudaSlice<u8>,
+    attn_gate: QuantWeight,
     post_attn_norm: CudaSlice<f32>,
     ffn_norm: CudaSlice<f32>,
-    ffn_gate: CudaSlice<u8>,
-    ffn_up: CudaSlice<u8>,
-    ffn_down: CudaSlice<u8>,
+    ffn_gate: QuantWeight,
+    ffn_up: QuantWeight,
+    ffn_down: QuantWeight,
     post_ffn_norm: CudaSlice<f32>,
 }
 
@@ -112,79 +112,61 @@ pub struct MuseGlimmerBackend {
     k: Kernels,
     s: Arc<CudaStream>,
     layers: Vec<LayerWeights>,
+    token_embd: QuantWeight,
     output_norm: CudaSlice<f32>,
-    output: CudaSlice<u8>, // untied LM head, Q8_0 [vocab, hidden]
+    output: QuantWeight, // LM head (untied or tied, any GGUF quant)
     ones_hidden: CudaSlice<f32>,
+    #[allow(dead_code)]
     g: Gguf,
     max_context: usize,
     caches: std::collections::HashMap<tllm_core::kv::SeqId, KvCache>,
-}
-
-fn dequant_q8_0_row(bytes: &[u8], n: usize) -> Vec<f32> {
-    let mut out = vec![0f32; n];
-    let nb = n / 32;
-    for b in 0..nb {
-        let blk = &bytes[b * 34..b * 34 + 34];
-        let scale = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
-        for i in 0..32 {
-            out[b * 32 + i] = scale * (blk[2 + i] as i8 as f32);
-        }
-    }
-    out
+    dflash: Option<crate::dflash::DflashDraft>,
+    fused_hiddens: std::collections::HashMap<tllm_core::kv::SeqId, CudaSlice<f32>>,
 }
 
 impl MuseGlimmerBackend {
     pub fn load(path: impl AsRef<std::path::Path>, ordinal: usize, cfg: GlimmerConfig) -> Result<MuseGlimmerBackend> {
+        Self::load_with_isq(path, ordinal, cfg, IsqMode::None)
+    }
+
+    pub fn load_with_isq(
+        path: impl AsRef<std::path::Path>,
+        ordinal: usize,
+        cfg: GlimmerConfig,
+        isq: IsqMode,
+    ) -> Result<MuseGlimmerBackend> {
         let ctx = CudaContext::new(ordinal).context("create CUDA context")?;
         let k = Kernels::load(&ctx)?;
         let s = ctx.default_stream();
         let g = Gguf::open(&path)?;
 
-        let q8 = |name: &str| -> Result<CudaSlice<u8>> {
-            let t = g.tensor(name)?;
-            if t.ty != GgmlType::Q8_0 {
-                bail!("{name}: expected Q8_0, got {:?}", t.ty);
-            }
-            Ok(s.clone_htod(g.tensor_bytes(t)?)?)
-        };
-        let f32t = |name: &str| -> Result<CudaSlice<f32>> {
-            let t = g.tensor(name)?;
-            if t.ty != GgmlType::F32 {
-                bail!("{name}: expected F32, got {:?}", t.ty);
-            }
-            let v: Vec<f32> = g
-                .tensor_bytes(t)?
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            Ok(s.clone_htod(&v)?)
-        };
+        let qw = |name: &str| -> Result<QuantWeight> { QuantWeight::load_2d(&g, &s, name, isq) };
+        let f32t = |name: &str| -> Result<CudaSlice<f32>> { Ok(load_f32_vec(&g, &s, name)?.0) };
 
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
             let p = format!("blk.{i}");
             layers.push(LayerWeights {
                 attn_norm: f32t(&format!("{p}.attn_norm.weight"))?,
-                wq: q8(&format!("{p}.attn_q.weight"))?,
-                wk: q8(&format!("{p}.attn_k.weight"))?,
-                wv: q8(&format!("{p}.attn_v.weight"))?,
-                wo: q8(&format!("{p}.attn_output.weight"))?,
+                wq: qw(&format!("{p}.attn_q.weight"))?,
+                wk: qw(&format!("{p}.attn_k.weight"))?,
+                wv: qw(&format!("{p}.attn_v.weight"))?,
+                wo: qw(&format!("{p}.attn_output.weight"))?,
                 q_norm: f32t(&format!("{p}.attn_q_norm.weight"))?,
                 k_norm: f32t(&format!("{p}.attn_k_norm.weight"))?,
-                attn_gate: q8(&format!("{p}.attn_gate.weight"))?,
+                attn_gate: qw(&format!("{p}.attn_gate.weight"))?,
                 post_attn_norm: f32t(&format!("{p}.post_attention_norm.weight"))?,
                 ffn_norm: f32t(&format!("{p}.ffn_norm.weight"))?,
-                ffn_gate: q8(&format!("{p}.ffn_gate.weight"))?,
-                ffn_up: q8(&format!("{p}.ffn_up.weight"))?,
-                ffn_down: q8(&format!("{p}.ffn_down.weight"))?,
+                ffn_gate: qw(&format!("{p}.ffn_gate.weight"))?,
+                ffn_up: qw(&format!("{p}.ffn_up.weight"))?,
+                ffn_down: qw(&format!("{p}.ffn_down.weight"))?,
                 post_ffn_norm: f32t(&format!("{p}.post_ffw_norm.weight"))?,
             });
         }
 
+        let token_embd = qw("token_embd.weight")?;
         let output_norm = f32t("output_norm.weight")?;
-        let output = q8("output.weight")?;
+        let output = if g.has_tensor("output.weight") { qw("output.weight")? } else { qw("token_embd.weight")? };
         let ones_hidden = s.clone_htod(&vec![1f32; cfg.hidden])?;
         let max_context = g.arch_key("context_length").and_then(|v| v.as_u64()).unwrap_or(8192) as usize;
 
@@ -193,19 +175,30 @@ impl MuseGlimmerBackend {
             k,
             s,
             layers,
+            token_embd,
             output_norm,
             output,
             ones_hidden,
             g,
             max_context,
             caches: std::collections::HashMap::new(),
+            dflash: None,
+            fused_hiddens: std::collections::HashMap::new(),
         })
+    }
+
+    /// Attach a companion `dflash-*.gguf` EAGLE-3 speculative draft model.
+    pub fn attach_dflash(&mut self, path: impl AsRef<std::path::Path>, ordinal: usize) -> Result<()> {
+        let df = crate::dflash::DflashDraft::load(path, ordinal)?;
+        self.dflash = Some(df);
+        Ok(())
     }
 
     /// Logits for the final token of `tokens` (full recompute oracle; the KV path is `step`).
     pub fn prefill_last_logits(&self, tokens: &[u32]) -> Result<Vec<f32>> {
         let mut cache = self.alloc_cache(tokens.len().max(16))?;
-        self.step(&mut cache, 0, tokens, true)?.context("need_logits")
+        let mut rows = self.step(&mut cache, None, 0, tokens, true, false)?;
+        rows.pop().context("need_logits")
     }
 
     fn alloc_cache(&self, cap: usize) -> Result<KvCache> {
@@ -243,18 +236,20 @@ impl MuseGlimmerBackend {
     }
 
     /// Incremental forward: run only `new_tokens` at absolute positions `pos0..`, append
-    /// their K/V to `cache`, attend over the whole cache. Returns the last token's logits
-    /// when `need_logits`.
+    /// their K/V to `cache`, attend over the whole cache, and optionally capture `target_layers`
+    /// hiddens for `DFlash` EAGLE-3 speculative drafting.
     fn step(
         &self,
         cache: &mut KvCache,
+        mut fused_capture: Option<&mut CudaSlice<f32>>,
         pos0: usize,
         new_tokens: &[u32],
         need_logits: bool,
-    ) -> Result<Option<Vec<f32>>> {
+        all_logits: bool,
+    ) -> Result<Vec<Vec<f32>>> {
         let c = &self.cfg;
         if new_tokens.is_empty() {
-            return Ok(None);
+            return Ok(vec![]);
         }
         if pos0 < cache.len {
             cache.len = pos0;
@@ -268,25 +263,18 @@ impl MuseGlimmerBackend {
         let s = &self.s;
         let k = &self.k;
         let (m, hu) = (t_n as u32, h as u32);
-        let q_cols = (nql * hd) as u32;
-        let kv_cols = (nkv * hd) as u32;
         let per = nkv * hd;
         let n_kv_tokens = total as u32;
 
-        // --- input embedding: host Q8 gather, then RMS-norm with no weight (ones) ---
-        let embd = self.g.tensor("token_embd.weight")?;
-        let embd_bytes = self.g.tensor_bytes(embd)?;
-        let row_q8 = (h / 32) * 34;
-        let mut x_host = vec![0f32; t_n * h];
-        for (ti, &tok) in new_tokens.iter().enumerate() {
+        // --- input embedding: GPU GGUF gather (any quant type!), then RMS-norm with no weight ---
+        for &tok in new_tokens {
             if tok as usize >= c.vocab {
                 bail!("token {tok} >= vocab {}", c.vocab);
             }
-            let row = &embd_bytes[tok as usize * row_q8..(tok as usize + 1) * row_q8];
-            let d = dequant_q8_0_row(row, h);
-            x_host[ti * h..(ti + 1) * h].copy_from_slice(&d);
         }
-        let mut x = s.clone_htod(&x_host)?;
+        let ids_dev = s.clone_htod(new_tokens)?;
+        let mut x = s.alloc_zeros::<f32>(t_n * h)?;
+        self.token_embd.gather(k, &mut x, &ids_dev, m)?;
         k.rms_norm_inplace(&mut x, &self.ones_hidden, c.eps, m, hu)?; // embd_norm (no weight)
 
         // RoPE tables for the new tokens' absolute positions (same base for swa & global).
@@ -304,6 +292,7 @@ impl MuseGlimmerBackend {
         let mut gatef = s.alloc_zeros::<f32>(t_n * c.n_ff)?;
         let mut up = s.alloc_zeros::<f32>(t_n * c.n_ff)?;
         let mut down = s.alloc_zeros::<f32>(t_n * h)?;
+        let mut x_act = (m == 1 && h % 32 == 0).then(|| s.alloc_zeros::<u8>((h / 32) * 40)).transpose()?;
 
         for il in 0..c.n_layers {
             let swa = c.is_swa[il];
@@ -313,9 +302,12 @@ impl MuseGlimmerBackend {
 
             // --- attention ---
             k.rms_norm(&mut normed, &x, &lw.attn_norm, c.eps, m, hu)?; // pre-attn norm (also gate input)
-            k.gemm_q8_0(&mut q, &lw.wq, &normed, m, hu, q_cols)?;
-            k.gemm_q8_0(&mut kbuf, &lw.wk, &normed, m, hu, kv_cols)?;
-            k.gemm_q8_0(&mut vbuf, &lw.wv, &normed, m, hu, kv_cols)?;
+            if let Some(act) = &mut x_act {
+                k.quantize_act_q8(act, &normed, (h / 32) as u32)?;
+            }
+            lw.wq.matmul(k, &mut q, &normed, x_act.as_ref(), m)?;
+            lw.wk.matmul(k, &mut kbuf, &normed, x_act.as_ref(), m)?;
+            lw.wv.matmul(k, &mut vbuf, &normed, x_act.as_ref(), m)?;
             k.rms_norm_inplace(&mut q, &lw.q_norm, c.eps, (t_n * nql) as u32, hd as u32)?;
             k.rms_norm_inplace(&mut kbuf, &lw.k_norm, c.eps, (t_n * nkv) as u32, hd as u32)?;
             // Muse-Glimmer uses NORM (interleaved 2i,2i+1) RoPE, not split-half NEOX.
@@ -358,11 +350,11 @@ impl MuseGlimmerBackend {
             }
 
             // attention output gate: attn *= sigmoid(attn_gate @ pre_attn_hidden)
-            k.gemm_q8_0(&mut gatev, &lw.attn_gate, &normed, m, hu, q_cols)?;
+            lw.attn_gate.matmul(k, &mut gatev, &normed, x_act.as_ref(), m)?;
             k.sigmoid_inplace(&mut gatev, (t_n * nql * hd) as u32)?;
             k.mul_assign(&mut attn, &gatev, (t_n * nql * hd) as u32)?;
 
-            k.gemm_q8_0(&mut o, &lw.wo, &attn, m, q_cols, hu)?;
+            lw.wo.matmul(k, &mut o, &attn, None, m)?;
             k.rms_norm_inplace(&mut o, &lw.post_attn_norm, c.post_eps, m, hu)?; // post-attn norm (eps 1e-8)
             k.add_assign(&mut x, &o, (t_n * h) as u32)?; // ffn_inp = attn_out + inpSA
 
@@ -371,28 +363,50 @@ impl MuseGlimmerBackend {
             let i_n = (t_n * c.n_ff) as u32;
             k.rms_norm(&mut normed, &x, &lw.ffn_norm, c.eps, m, hu)?;
             if m == 1 {
-                k.ffn_gate_up_silu_q8(&mut gatef, &lw.ffn_gate, &lw.ffn_up, &normed, hu, iu)?;
+                k.ffn_gate_up_gguf(
+                    &mut gatef,
+                    &lw.ffn_gate.bytes,
+                    lw.ffn_gate.ty,
+                    &lw.ffn_up.bytes,
+                    lw.ffn_up.ty,
+                    &normed,
+                    hu,
+                    iu,
+                    0,
+                )?;
             } else {
-                k.gemm_q8_0(&mut gatef, &lw.ffn_gate, &normed, m, hu, iu)?;
-                k.gemm_q8_0(&mut up, &lw.ffn_up, &normed, m, hu, iu)?;
+                lw.ffn_gate.matmul(k, &mut gatef, &normed, None, m)?;
+                lw.ffn_up.matmul(k, &mut up, &normed, None, m)?;
                 k.silu_inplace(&mut gatef, i_n)?;
                 k.mul_assign(&mut gatef, &up, i_n)?;
             }
-            k.gemm_q8_0(&mut down, &lw.ffn_down, &gatef, m, iu, hu)?;
+            lw.ffn_down.matmul(k, &mut down, &gatef, None, m)?;
             k.rms_norm_inplace(&mut down, &lw.post_ffn_norm, c.post_eps, m, hu)?; // post-ffn norm (eps 1e-8)
             k.add_assign(&mut x, &down, (t_n * h) as u32)?;
+
+            if let (Some(df), Some(cap_buf)) = (&self.dflash, fused_capture.as_deref_mut()) {
+                if let Some(slot_idx) = df.config().target_layers.iter().position(|&tl| tl == il) {
+                    s.memcpy_dtod(
+                        &x.slice((t_n - 1) * h..t_n * h),
+                        &mut cap_buf.slice_mut(slot_idx * h..(slot_idx + 1) * h),
+                    )?;
+                }
+            }
         }
 
         cache.len = total;
-        if !need_logits {
+        if !need_logits && !all_logits {
             s.synchronize()?;
-            return Ok(None);
+            return Ok(vec![]);
         }
 
         // --- head: output_norm, untied LM head, logit_scale, final softcap ---
         k.rms_norm(&mut normed, &x, &self.output_norm, c.eps, m, hu)?;
+        if let Some(act) = &mut x_act {
+            k.quantize_act_q8(act, &normed, (h / 32) as u32)?;
+        }
         let mut logits = s.alloc_zeros::<f32>(t_n * c.vocab)?;
-        k.gemm_q8_0(&mut logits, &self.output, &normed, m, hu, c.vocab as u32)?;
+        self.output.matmul(k, &mut logits, &normed, x_act.as_ref(), m)?;
         if (c.logit_scale - 1.0).abs() > f32::EPSILON {
             k.scale(&mut logits, c.logit_scale, (t_n * c.vocab) as u32)?;
         }
@@ -401,8 +415,11 @@ impl MuseGlimmerBackend {
         }
         s.synchronize()?;
         let all = s.clone_dtoh(&logits)?;
+        if all_logits {
+            return Ok((0..t_n).map(|i| all[i * c.vocab..(i + 1) * c.vocab].to_vec()).collect());
+        }
         let last = t_n - 1;
-        Ok(Some(all[last * c.vocab..(last + 1) * c.vocab].to_vec()))
+        Ok(vec![all[last * c.vocab..(last + 1) * c.vocab].to_vec()])
     }
 
     fn forward_cached(
@@ -411,13 +428,26 @@ impl MuseGlimmerBackend {
         pos0: usize,
         new_tokens: &[u32],
         need_logits: bool,
-    ) -> Result<Option<Vec<f32>>> {
+        all_logits: bool,
+    ) -> Result<Vec<Vec<f32>>> {
         let mut cache = match self.caches.remove(&seq) {
             Some(c) => c,
             None => self.alloc_cache((pos0 + new_tokens.len()).max(256))?,
         };
-        let r = self.step(&mut cache, pos0, new_tokens, need_logits);
+        let mut cap = if let Some(df) = &self.dflash {
+            let need_f = df.config().target_layers.len() * self.cfg.hidden;
+            Some(match self.fused_hiddens.remove(&seq) {
+                Some(b) if b.len() >= need_f => b,
+                _ => self.s.alloc_zeros::<f32>(need_f)?,
+            })
+        } else {
+            None
+        };
+        let r = self.step(&mut cache, cap.as_mut(), pos0, new_tokens, need_logits, all_logits);
         self.caches.insert(seq, cache);
+        if let Some(cb) = cap {
+            self.fused_hiddens.insert(seq, cb);
+        }
         r
     }
 }
@@ -437,12 +467,48 @@ impl tllm_core::engine::Backend for MuseGlimmerBackend {
     fn forward(&mut self, items: &[tllm_core::engine::ForwardItem]) -> Result<Vec<Vec<f32>>> {
         let mut out = Vec::new();
         for it in items {
-            let logits = self.forward_cached(it.seq, it.start_pos, &it.tokens, it.need_logits)?;
-            if it.need_logits {
-                out.push(logits.expect("need_logits step must return logits"));
-            }
+            let mut rows = self.forward_cached(it.seq, it.start_pos, &it.tokens, it.need_logits, false)?;
+            out.append(&mut rows);
         }
         Ok(out)
+    }
+
+    fn propose_draft(&mut self, seq: tllm_core::kv::SeqId, tokens: &[u32], max_draft: usize) -> Result<Vec<u32>> {
+        let (Some(df), Some(fh)) = (&self.dflash, self.fused_hiddens.get(&seq)) else {
+            return Ok(vec![]);
+        };
+        let Some(&prev_tok) = tokens.last() else {
+            return Ok(vec![]);
+        };
+        df.draft_with_main(
+            fh,
+            prev_tok,
+            max_draft,
+            &self.token_embd,
+            &self.ones_hidden,
+            &self.output_norm,
+            &self.output,
+            self.cfg.vocab,
+            self.cfg.logit_scale,
+            self.cfg.final_softcap,
+            tokens.len().saturating_sub(1),
+        )
+    }
+
+    fn verify_draft(
+        &mut self,
+        seq: tllm_core::kv::SeqId,
+        start_pos: usize,
+        tokens: &[u32],
+        _block_table: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        self.forward_cached(seq, start_pos, tokens, true, true)
+    }
+
+    fn truncate_seq(&mut self, seq: tllm_core::kv::SeqId, new_computed_len: usize) {
+        if let Some(c) = self.caches.get_mut(&seq) {
+            c.len = c.len.min(new_computed_len);
+        }
     }
 
     fn embed(&mut self, _inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
@@ -451,5 +517,6 @@ impl tllm_core::engine::Backend for MuseGlimmerBackend {
 
     fn release(&mut self, seq: tllm_core::kv::SeqId) {
         self.caches.remove(&seq);
+        self.fused_hiddens.remove(&seq);
     }
 }

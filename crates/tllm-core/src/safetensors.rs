@@ -172,6 +172,123 @@ impl SafeTensors {
         let data = unsafe { std::slice::from_raw_parts(self.data.add(e.begin), e.end - e.begin) };
         Ok(TensorView { dtype: e.dtype, shape: e.shape.clone(), data })
     }
+
+    /// Total bytes across all tensor payloads in this shard.
+    pub fn total_tensor_bytes(&self) -> u64 {
+        self.entries.values().map(|e| (e.end - e.begin) as u64).sum()
+    }
+}
+
+/// Multi-shard Safetensors bundle: opens either a single `.safetensors` file or a directory
+/// containing `model.safetensors` / sharded `*.safetensors` (`model.safetensors.index.json`).
+pub struct SafeTensorsBundle {
+    shards: Vec<SafeTensors>,
+    name_to_shard: BTreeMap<String, usize>,
+}
+
+impl SafeTensorsBundle {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let p = path.as_ref();
+        let shard_paths: Vec<std::path::PathBuf> = if p.is_file() {
+            if let Some(dir) = p.parent() {
+                let index = dir.join("model.safetensors.index.json");
+                if index.is_file() {
+                    collect_safetensor_files(dir)?
+                } else {
+                    vec![p.to_path_buf()]
+                }
+            } else {
+                vec![p.to_path_buf()]
+            }
+        } else if p.is_dir() {
+            collect_safetensor_files(p)?
+        } else {
+            bail!("safetensors path {} does not exist", p.display());
+        };
+        if shard_paths.is_empty() {
+            bail!("no .safetensors files found in {}", p.display());
+        }
+        let mut shards = Vec::with_capacity(shard_paths.len());
+        let mut name_to_shard = BTreeMap::new();
+        for (idx, sp) in shard_paths.into_iter().enumerate() {
+            let st = SafeTensors::open(&sp)?;
+            for name in st.names() {
+                name_to_shard.insert(name.to_string(), idx);
+            }
+            shards.push(st);
+        }
+        Ok(Self { shards, name_to_shard })
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.name_to_shard.contains_key(name)
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.name_to_shard.keys().map(String::as_str)
+    }
+
+    pub fn tensor(&self, name: &str) -> Result<TensorView<'_>> {
+        let &idx = self.name_to_shard.get(name).with_context(|| format!("tensor {name} not in safetensors bundle"))?;
+        self.shards[idx].tensor(name)
+    }
+
+    /// Decode any numeric tensor (`F32`, `F16`, `BF16`, `F64`, `I8`, `U8`) to host `Vec<f32>`.
+    pub fn tensor_f32(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
+        let tv = self.tensor(name)?;
+        let n = tv.numel();
+        let mut out = vec![0.0f32; n];
+        match tv.dtype {
+            Dtype::F32 => {
+                for (c, o) in tv.data.as_chunks::<4>().0.iter().zip(&mut out) {
+                    *o = f32::from_le_bytes(*c);
+                }
+            }
+            Dtype::F16 => {
+                for (c, o) in tv.data.as_chunks::<2>().0.iter().zip(&mut out) {
+                    *o = half::f16::from_le_bytes(*c).to_f32();
+                }
+            }
+            Dtype::BF16 => {
+                for (c, o) in tv.data.as_chunks::<2>().0.iter().zip(&mut out) {
+                    *o = half::bf16::from_le_bytes(*c).to_f32();
+                }
+            }
+            Dtype::F64 => {
+                for (c, o) in tv.data.as_chunks::<8>().0.iter().zip(&mut out) {
+                    *o = f64::from_le_bytes(*c) as f32;
+                }
+            }
+            Dtype::I8 => {
+                for (&b, o) in tv.data.iter().zip(&mut out) {
+                    *o = (b as i8) as f32;
+                }
+            }
+            Dtype::U8 => {
+                for (&b, o) in tv.data.iter().zip(&mut out) {
+                    *o = b as f32;
+                }
+            }
+            other => bail!("tensor {name}: cannot convert dtype {other:?} to f32"),
+        }
+        Ok((tv.shape, out))
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.shards.iter().map(SafeTensors::total_tensor_bytes).sum()
+    }
+}
+
+fn collect_safetensor_files(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
+        let p = entry?.path();
+        if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("safetensors") {
+            files.push(p);
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 #[cfg(test)]

@@ -73,6 +73,587 @@ pub fn bf16_to_f32(src: &[u8], out: &mut [f32]) {
     }
 }
 
+pub fn f16_to_f32(src: &[u8], out: &mut [f32]) {
+    for (c, o) in src.as_chunks::<2>().0.iter().zip(out) {
+        *o = f16::from_le_bytes([c[0], c[1]]).to_f32();
+    }
+}
+
+/// OCP FP8 E4M3FN byte -> f32.
+pub fn e4m3_to_f32_one(b: u8) -> f32 {
+    let sign = (b >> 7) & 1;
+    let exp = (b >> 3) & 0x0f;
+    let mant = b & 0x07;
+    if exp == 0x0f && mant == 0x07 {
+        return f32::NAN;
+    }
+    let mag = if exp == 0 {
+        (mant as f32) * (1.0 / 512.0) // 2^-6 * (mant / 8)
+    } else {
+        let scale = f32::from_bits(((exp as i32 - 7 + 127) as u32) << 23);
+        scale * (1.0 + (mant as f32) * 0.125)
+    };
+    if sign != 0 {
+        -mag
+    } else {
+        mag
+    }
+}
+
+/// f32 -> OCP FP8 E4M3FN byte (saturating to max finite 448.0).
+pub fn f32_to_e4m3_one(v: f32) -> u8 {
+    if v.is_nan() {
+        return 0x7f;
+    }
+    let sign = if v.is_sign_negative() { 0x80u8 } else { 0u8 };
+    let av = v.abs().min(448.0);
+    if av < 1.0 / 1024.0 {
+        return sign;
+    }
+    if av < 1.0 / 64.0 {
+        let m = (av * 512.0).round().clamp(0.0, 7.0) as u8;
+        return sign | m;
+    }
+    let bits = av.to_bits();
+    let f_exp = ((bits >> 23) & 0xff) as i32 - 127;
+    let mut e = (f_exp + 7).clamp(1, 15);
+    let base = f32::from_bits(((e - 7 + 127) as u32) << 23);
+    let mut m = ((av / base - 1.0) * 8.0).round() as i32;
+    if m >= 8 {
+        m = 0;
+        e += 1;
+    }
+    if e > 15 || (e == 15 && m >= 7) {
+        return sign | 0x7e; // 448.0 max finite
+    }
+    sign | ((e as u8) << 3) | (m as u8 & 0x07)
+}
+
+pub fn dequant_fp8_e4m3(src: &[u8], out: &mut [f32]) {
+    assert_eq!(src.len(), out.len());
+    for (&b, o) in src.iter().zip(out) {
+        *o = e4m3_to_f32_one(b);
+    }
+}
+
+/// Q4_0: f16 scale + 16 packed nibble bytes (low nibbles -> 0..16, high -> 16..32, -8 offset).
+pub fn dequant_q4_0(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 18 * 32, out.len());
+    for (b, o) in blocks.as_chunks::<18>().0.iter().zip(out.as_chunks_mut::<32>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        for j in 0..16 {
+            let x0 = (b[2 + j] & 0x0f) as i32 - 8;
+            let x1 = (b[2 + j] >> 4) as i32 - 8;
+            o[j] = d * x0 as f32;
+            o[j + 16] = d * x1 as f32;
+        }
+    }
+}
+
+/// Q4_1: f16 d + f16 m + 16 packed nibble bytes.
+pub fn dequant_q4_1(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 20 * 32, out.len());
+    for (b, o) in blocks.as_chunks::<20>().0.iter().zip(out.as_chunks_mut::<32>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let m = f16::from_le_bytes([b[2], b[3]]).to_f32();
+        for j in 0..16 {
+            o[j] = d * (b[4 + j] & 0x0f) as f32 + m;
+            o[j + 16] = d * (b[4 + j] >> 4) as f32 + m;
+        }
+    }
+}
+
+/// Q5_0: f16 d + u32 qh + 16 nibble bytes (-16 offset).
+pub fn dequant_q5_0(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 22 * 32, out.len());
+    for (b, o) in blocks.as_chunks::<22>().0.iter().zip(out.as_chunks_mut::<32>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let qh = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+        for j in 0..16 {
+            let xh0 = (((qh >> j) << 4) & 0x10) as u8;
+            let xh1 = ((qh >> (j + 12)) & 0x10) as u8;
+            let q0 = ((b[6 + j] & 0x0f) | xh0) as i32 - 16;
+            let q1 = ((b[6 + j] >> 4) | xh1) as i32 - 16;
+            o[j] = d * q0 as f32;
+            o[j + 16] = d * q1 as f32;
+        }
+    }
+}
+
+/// Q5_1: f16 d + f16 m + u32 qh + 16 nibble bytes.
+pub fn dequant_q5_1(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 24 * 32, out.len());
+    for (b, o) in blocks.as_chunks::<24>().0.iter().zip(out.as_chunks_mut::<32>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let m = f16::from_le_bytes([b[2], b[3]]).to_f32();
+        let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+        for j in 0..16 {
+            let xh0 = (((qh >> j) << 4) & 0x10) as u8;
+            let xh1 = ((qh >> (j + 12)) & 0x10) as u8;
+            let q0 = (b[8 + j] & 0x0f) | xh0;
+            let q1 = (b[8 + j] >> 4) | xh1;
+            o[j] = d * q0 as f32 + m;
+            o[j + 16] = d * q1 as f32 + m;
+        }
+    }
+}
+
+/// Q8_1: f16 d + f16 s + 32 x i8.
+pub fn dequant_q8_1(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 36 * 32, out.len());
+    for (b, o) in blocks.as_chunks::<36>().0.iter().zip(out.as_chunks_mut::<32>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        for j in 0..32 {
+            o[j] = d * (b[4 + j] as i8) as f32;
+        }
+    }
+}
+
+/// Q8_K: f32 d + 256 x i8 + 16 x i16 bsums (292 bytes).
+pub fn dequant_q8_k(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 292 * 256, out.len());
+    for (b, o) in blocks.as_chunks::<292>().0.iter().zip(out.as_chunks_mut::<256>().0.iter_mut()) {
+        let d = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        for j in 0..256 {
+            o[j] = d * (b[4 + j] as i8) as f32;
+        }
+    }
+}
+
+fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        ((q[j + 4] & 0x0f) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4))
+    }
+}
+
+/// Q4_K: 256 values per 144-byte super-block (f16 d, f16 dmin, scales[12], qs[128]).
+pub fn dequant_q4_k(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 144 * 256, out.len());
+    for (b, o) in blocks.as_chunks::<144>().0.iter().zip(out.as_chunks_mut::<256>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let min = f16::from_le_bytes([b[2], b[3]]).to_f32();
+        let scales = &b[4..16];
+        let qs = &b[16..144];
+        for chunk in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(2 * chunk, scales);
+            let (sc2, m2) = get_scale_min_k4(2 * chunk + 1, scales);
+            let d1 = d * sc1 as f32;
+            let min1 = min * m1 as f32;
+            let d2 = d * sc2 as f32;
+            let min2 = min * m2 as f32;
+            let q = &qs[chunk * 32..chunk * 32 + 32];
+            for l in 0..32 {
+                o[chunk * 64 + l] = d1 * (q[l] & 0x0f) as f32 - min1;
+                o[chunk * 64 + 32 + l] = d2 * (q[l] >> 4) as f32 - min2;
+            }
+        }
+    }
+}
+
+/// Q5_K: 256 values per 176-byte super-block (f16 d, f16 dmin, scales[12], qh[32], qs[128]).
+pub fn dequant_q5_k(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 176 * 256, out.len());
+    for (b, o) in blocks.as_chunks::<176>().0.iter().zip(out.as_chunks_mut::<256>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let min = f16::from_le_bytes([b[2], b[3]]).to_f32();
+        let scales = &b[4..16];
+        let qh = &b[16..48];
+        let qs = &b[48..176];
+        for chunk in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(2 * chunk, scales);
+            let (sc2, m2) = get_scale_min_k4(2 * chunk + 1, scales);
+            let d1 = d * sc1 as f32;
+            let min1 = min * m1 as f32;
+            let d2 = d * sc2 as f32;
+            let min2 = min * m2 as f32;
+            let u1 = 1u8 << (2 * chunk);
+            let u2 = 2u8 << (2 * chunk);
+            let q = &qs[chunk * 32..chunk * 32 + 32];
+            for l in 0..32 {
+                let b1 = if (qh[l] & u1) != 0 { 16 } else { 0 };
+                let b2 = if (qh[l] & u2) != 0 { 16 } else { 0 };
+                o[chunk * 64 + l] = d1 * ((q[l] & 0x0f) + b1) as f32 - min1;
+                o[chunk * 64 + 32 + l] = d2 * ((q[l] >> 4) + b2) as f32 - min2;
+            }
+        }
+    }
+}
+
+/// Q3_K: 256 values per 110-byte super-block (hmask[32], qs[64], scales[12], f16 d).
+pub fn dequant_q3_k(blocks: &[u8], out: &mut [f32]) {
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0f0f_0f0f;
+    assert_eq!(blocks.len() / 110 * 256, out.len());
+    for (b, o) in blocks.as_chunks::<110>().0.iter().zip(out.as_chunks_mut::<256>().0.iter_mut()) {
+        let hmask = &b[0..32];
+        let qs = &b[32..96];
+        let sc_raw = &b[96..108];
+        let d_all = f16::from_le_bytes([b[108], b[109]]).to_f32();
+        let a0 = u32::from_le_bytes([sc_raw[0], sc_raw[1], sc_raw[2], sc_raw[3]]);
+        let a1 = u32::from_le_bytes([sc_raw[4], sc_raw[5], sc_raw[6], sc_raw[7]]);
+        let tmp = u32::from_le_bytes([sc_raw[8], sc_raw[9], sc_raw[10], sc_raw[11]]);
+        let u0 = (a0 & KMASK2) | ((tmp & KMASK1) << 4);
+        let u1 = (a1 & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+        let u2 = ((a0 >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+        let u3 = ((a1 >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+        let mut scales = [0u8; 16];
+        scales[0..4].copy_from_slice(&u0.to_le_bytes());
+        scales[4..8].copy_from_slice(&u1.to_le_bytes());
+        scales[8..12].copy_from_slice(&u2.to_le_bytes());
+        scales[12..16].copy_from_slice(&u3.to_le_bytes());
+
+        let mut is = 0usize;
+        let mut m = 1u8;
+        for half_idx in 0..2 {
+            let q = &qs[half_idx * 32..half_idx * 32 + 32];
+            for j in 0..4 {
+                let shift = 2 * j;
+                let dl = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16 {
+                    let v = ((q[l] >> shift) & 3) as i32 - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                    o[half_idx * 128 + j * 32 + l] = dl * v as f32;
+                }
+                let dl = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 16..32 {
+                    let v = ((q[l] >> shift) & 3) as i32 - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                    o[half_idx * 128 + j * 32 + l] = dl * v as f32;
+                }
+                m = m.wrapping_shl(1);
+            }
+        }
+    }
+}
+
+/// Q2_K: 256 values per 84-byte super-block (scales[16], qs[64], f16 d, f16 dmin).
+pub fn dequant_q2_k(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 84 * 256, out.len());
+    for (b, o) in blocks.as_chunks::<84>().0.iter().zip(out.as_chunks_mut::<256>().0.iter_mut()) {
+        let scales = &b[0..16];
+        let qs = &b[16..80];
+        let d = f16::from_le_bytes([b[80], b[81]]).to_f32();
+        let min = f16::from_le_bytes([b[82], b[83]]).to_f32();
+        let mut is = 0usize;
+        for half_idx in 0..2 {
+            let q = &qs[half_idx * 32..half_idx * 32 + 32];
+            for j in 0..4 {
+                let shift = 2 * j;
+                let sc = scales[is];
+                is += 1;
+                let dl = d * (sc & 0x0f) as f32;
+                let ml = min * (sc >> 4) as f32;
+                for l in 0..16 {
+                    o[half_idx * 128 + j * 32 + l] = dl * ((q[l] >> shift) & 3) as f32 - ml;
+                }
+                let sc = scales[is];
+                is += 1;
+                let dl = d * (sc & 0x0f) as f32;
+                let ml = min * (sc >> 4) as f32;
+                for l in 16..32 {
+                    o[half_idx * 128 + j * 32 + l] = dl * ((q[l] >> shift) & 3) as f32 - ml;
+                }
+            }
+        }
+    }
+}
+
+/// Non-linear 4-bit lookup table shared by IQ4_NL and IQ4_XS (`kvalues_iq4nl` in ggml).
+pub const KVALUES_IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+/// IQ4_NL: 32 values per 18-byte block (f16 d + 16 nibble bytes).
+pub fn dequant_iq4_nl(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 18 * 32, out.len());
+    for (b, o) in blocks.as_chunks::<18>().0.iter().zip(out.as_chunks_mut::<32>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        for j in 0..16 {
+            o[j] = d * KVALUES_IQ4NL[(b[2 + j] & 0x0f) as usize] as f32;
+            o[j + 16] = d * KVALUES_IQ4NL[(b[2 + j] >> 4) as usize] as f32;
+        }
+    }
+}
+
+/// IQ4_XS: 256 values per 136-byte super-block (f16 d, u16 scales_h, scales_l[4], qs[128]).
+pub fn dequant_iq4_xs(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 136 * 256, out.len());
+    for (b, o) in blocks.as_chunks::<136>().0.iter().zip(out.as_chunks_mut::<256>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let scales_h = u16::from_le_bytes([b[2], b[3]]);
+        let scales_l = &b[4..8];
+        let qs = &b[8..136];
+        for ib in 0..8 {
+            let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0f) | ((((scales_h >> (2 * ib)) & 3) as u8) << 4);
+            let dl = d * (ls as i32 - 32) as f32;
+            let q = &qs[ib * 16..ib * 16 + 16];
+            for j in 0..16 {
+                o[ib * 32 + j] = dl * KVALUES_IQ4NL[(q[j] & 0x0f) as usize] as f32;
+                o[ib * 32 + 16 + j] = dl * KVALUES_IQ4NL[(q[j] >> 4) as usize] as f32;
+            }
+        }
+    }
+}
+
+/// TQ1_0: 256 ternary values per 54-byte block (qs[48], qh[4], f16 d).
+pub fn dequant_tq1_0(blocks: &[u8], out: &mut [f32]) {
+    const POW3: [u16; 5] = [1, 3, 9, 27, 81];
+    assert_eq!(blocks.len() / 54 * 256, out.len());
+    for (b, o) in blocks.as_chunks::<54>().0.iter().zip(out.as_chunks_mut::<256>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[52], b[53]]).to_f32();
+        for (idx, dst) in o.iter_mut().enumerate() {
+            let q = if idx < 160 {
+                let m = idx / 32;
+                let l = idx & 31;
+                let xi = ((((b[l] as u16) * POW3[m]) & 0xff) * 3) >> 8;
+                xi as i32 - 1
+            } else if idx < 240 {
+                let idx2 = idx - 160;
+                let m = idx2 / 16;
+                let l = idx2 & 15;
+                let xi = ((((b[32 + l] as u16) * POW3[m]) & 0xff) * 3) >> 8;
+                xi as i32 - 1
+            } else {
+                let idx3 = idx - 240;
+                let m = idx3 >> 2;
+                let l = idx3 & 3;
+                let xi = ((((b[48 + l] as u16) * POW3[m]) & 0xff) * 3) >> 8;
+                xi as i32 - 1
+            };
+            *dst = d * (q as f32);
+        }
+    }
+}
+
+/// TQ2_0: 256 2-bit ternary values per 66-byte block (qs[64], f16 d).
+pub fn dequant_tq2_0(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 66 * 256, out.len());
+    for (b, o) in blocks.as_chunks::<66>().0.iter().zip(out.as_chunks_mut::<256>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[64], b[65]]).to_f32();
+        for half_idx in 0..2 {
+            for m in 0..4 {
+                for l in 0..32 {
+                    let q = ((b[half_idx * 32 + l] >> (2 * m)) & 3) as i32 - 1;
+                    o[half_idx * 128 + m * 32 + l] = d * (q as f32);
+                }
+            }
+        }
+    }
+}
+
+/// Dequantize any supported `GgmlType` row (`n` elements) into `out` (CPU reference & fallback).
+pub fn dequant_gguf_row(ty: tllm_gguf::GgmlType, bytes: &[u8], out: &mut [f32]) -> anyhow::Result<()> {
+    use tllm_gguf::GgmlType::*;
+    match ty {
+        F32 => {
+            for (c, o) in bytes.as_chunks::<4>().0.iter().zip(out) {
+                *o = f32::from_le_bytes(*c);
+            }
+        }
+        F16 => f16_to_f32(bytes, out),
+        BF16 => bf16_to_f32(bytes, out),
+        FP8E4M3 => dequant_fp8_e4m3(bytes, out),
+        Q4_0 => dequant_q4_0(bytes, out),
+        Q4_1 => dequant_q4_1(bytes, out),
+        Q5_0 => dequant_q5_0(bytes, out),
+        Q5_1 => dequant_q5_1(bytes, out),
+        Q8_0 => dequant_q8_0(bytes, out),
+        Q8_1 => dequant_q8_1(bytes, out),
+        Q8K => dequant_q8_k(bytes, out),
+        Q6K => dequant_q6_k(bytes, out),
+        Q5K => dequant_q5_k(bytes, out),
+        Q4K => dequant_q4_k(bytes, out),
+        Q3K => dequant_q3_k(bytes, out),
+        Q2K => dequant_q2_k(bytes, out),
+        IQ4NL => dequant_iq4_nl(bytes, out),
+        IQ4XS => dequant_iq4_xs(bytes, out),
+        TQ1_0 => dequant_tq1_0(bytes, out),
+        TQ2_0 => dequant_tq2_0(bytes, out),
+        MXFP4 => dequant_mxfp4(bytes, out),
+        other => anyhow::bail!("unsupported GGUF weight type {:?}", other),
+    }
+    Ok(())
+}
+
+/// Quantize an f32 slice (multiple of 32) into Q8_0 blocks (for In-Situ Quantization `--isq q8_0`).
+pub fn quantize_q8_0(src: &[f32], out: &mut Vec<u8>) {
+    assert_eq!(src.len() % 32, 0);
+    out.reserve(src.len() / 32 * 34);
+    for blk in src.as_chunks::<32>().0 {
+        let amax = blk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+        let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+        out.extend_from_slice(&f16::from_f32(d).to_le_bytes());
+        for &v in blk {
+            out.push((v * id).round().clamp(-127.0, 127.0) as i8 as u8);
+        }
+    }
+}
+
+/// Quantize an f32 slice (multiple of 32) into Q4_0 blocks (for In-Situ Quantization `--isq q4_0`).
+pub fn quantize_q4_0(src: &[f32], out: &mut Vec<u8>) {
+    assert_eq!(src.len() % 32, 0);
+    out.reserve(src.len() / 32 * 18);
+    for blk in src.as_chunks::<32>().0 {
+        let mut max_val = 0.0f32;
+        let mut amax = 0.0f32;
+        for &v in blk {
+            if v.abs() > amax {
+                amax = v.abs();
+                max_val = v;
+            }
+        }
+        let d = max_val / -8.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        out.extend_from_slice(&f16::from_f32(d).to_le_bytes());
+        for j in 0..16 {
+            let l0 = ((blk[j] * id + 8.5) as i32).clamp(0, 15) as u8;
+            let l1 = ((blk[j + 16] * id + 8.5) as i32).clamp(0, 15) as u8;
+            out.push(l0 | (l1 << 4));
+        }
+    }
+}
+
+/// Quantize an f32 slice (multiple of 256) into `Q4_K` super-blocks (144 B per 256 weights,
+/// for In-Situ Quantization `--isq q4_k`).
+pub fn quantize_q4_k(src: &[f32], out: &mut Vec<u8>) {
+    assert_eq!(src.len() % 256, 0);
+    out.reserve(src.len() / 256 * 144);
+    for sb in src.as_chunks::<256>().0 {
+        let mut scales_f = [0.0f32; 8];
+        let mut mins_f = [0.0f32; 8];
+        let mut max_scale = 0.0f32;
+        let mut max_min = 0.0f32;
+        for j in 0..8 {
+            let sub = &sb[j * 32..(j + 1) * 32];
+            let mut vmin = 0.0f32;
+            let mut vmax = 0.0f32;
+            for &v in sub {
+                vmin = vmin.min(v);
+                vmax = vmax.max(v);
+            }
+            let m = -vmin;
+            let sc = (vmax - vmin) / 15.0;
+            scales_f[j] = sc;
+            mins_f[j] = m;
+            max_scale = max_scale.max(sc);
+            max_min = max_min.max(m);
+        }
+        let d_f = max_scale / 63.0;
+        let dmin_f = max_min / 63.0;
+        let d_h = f16::from_f32(d_f);
+        let dmin_h = f16::from_f32(dmin_f);
+        let d = d_h.to_f32();
+        let dmin = dmin_h.to_f32();
+
+        let mut ls = [0u8; 8];
+        let mut lm = [0u8; 8];
+        for j in 0..8 {
+            ls[j] = if d > 0.0 { (scales_f[j] / d).round().clamp(0.0, 63.0) as u8 } else { 0 };
+            lm[j] = if dmin > 0.0 { (mins_f[j] / dmin).round().clamp(0.0, 63.0) as u8 } else { 0 };
+        }
+        let mut packed_sc = [0u8; 12];
+        for j in 0..4 {
+            packed_sc[j] = (ls[j] & 63) | ((ls[j + 4] >> 4) << 6);
+            packed_sc[j + 4] = (lm[j] & 63) | ((lm[j + 4] >> 4) << 6);
+            packed_sc[j + 8] = (ls[j + 4] & 0x0f) | ((lm[j + 4] & 0x0f) << 4);
+        }
+
+        out.extend_from_slice(&d_h.to_le_bytes());
+        out.extend_from_slice(&dmin_h.to_le_bytes());
+        out.extend_from_slice(&packed_sc);
+        for chunk in 0..4 {
+            let is0 = 2 * chunk;
+            let is1 = 2 * chunk + 1;
+            let dl0 = d * (ls[is0] as f32);
+            let ml0 = dmin * (lm[is0] as f32);
+            let dl1 = d * (ls[is1] as f32);
+            let ml1 = dmin * (lm[is1] as f32);
+            for l in 0..32 {
+                let q0 = if dl0 > 0.0 { ((sb[chunk * 64 + l] + ml0) / dl0).round().clamp(0.0, 15.0) as u8 } else { 0 };
+                let q1 =
+                    if dl1 > 0.0 { ((sb[chunk * 64 + 32 + l] + ml1) / dl1).round().clamp(0.0, 15.0) as u8 } else { 0 };
+                out.push(q0 | (q1 << 4));
+            }
+        }
+    }
+}
+
+/// CPU reference for per-channel causal short convolution (`kernel_size >= 2`):
+/// `conv_state` holds `(kernel_size - 1) * dim` values (oldest tap first), `w` is `[dim, kernel_size]`.
+pub fn causal_conv1d_step_cpu(
+    out: &mut [f32],
+    conv_state: &mut [f32],
+    x: &[f32],
+    w: &[f32],
+    bias: Option<&[f32]>,
+    kernel_size: usize,
+    apply_silu: bool,
+) {
+    let dim = x.len();
+    let hist = kernel_size - 1;
+    for c in 0..dim {
+        let mut acc = bias.map_or(0.0, |b| b[c]);
+        for t in 0..hist {
+            acc += conv_state[t * dim + c] * w[c * kernel_size + t];
+        }
+        acc += x[c] * w[c * kernel_size + hist];
+        for t in 0..hist.saturating_sub(1) {
+            conv_state[t * dim + c] = conv_state[(t + 1) * dim + c];
+        }
+        if hist > 0 {
+            conv_state[(hist - 1) * dim + c] = x[c];
+        }
+        out[c] = if apply_silu { silu(acc) } else { acc };
+    }
+}
+
+/// CPU reference for Gated-DeltaNet / Mamba-2 recurrent linear-attention step (`NemoChonk`).
+/// `state` is `[n_heads, head_k, head_v]`, `q`/`k` are `[n_heads, head_k]`, `v`/`out` are `[n_heads, head_v]`.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_step_cpu(
+    out: &mut [f32],
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    decay: &[f32],
+    beta: &[f32],
+    n_heads: usize,
+    head_k: usize,
+    head_v: usize,
+) {
+    let scale = 1.0 / (head_k as f32).sqrt();
+    for h in 0..n_heads {
+        let qh = &q[h * head_k..(h + 1) * head_k];
+        let kh = &k[h * head_k..(h + 1) * head_k];
+        let vh = &v[h * head_v..(h + 1) * head_v];
+        let q_norm = qh.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+        let k_norm = kh.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+        let q_inv = scale / q_norm;
+        let k_inv = 1.0 / k_norm;
+        let alpha = decay[h];
+        let b = beta[h];
+        let s_base = h * head_k * head_v;
+        for (j, vj) in vh.iter().copied().enumerate() {
+            let mut pred = 0.0f32;
+            for (i, &ki) in kh.iter().enumerate() {
+                let idx = s_base + i * head_v + j;
+                state[idx] *= alpha;
+                pred += state[idx] * (ki * k_inv);
+            }
+            let delta = b * (vj - pred);
+            let mut o = 0.0f32;
+            for (i, (&ki, &qi)) in kh.iter().zip(qh.iter()).enumerate() {
+                let idx = s_base + i * head_v + j;
+                state[idx] += (ki * k_inv) * delta;
+                o += state[idx] * (qi * q_inv);
+            }
+            out[h * head_v + j] = o;
+        }
+    }
+}
+
 /// BF16 → FP16 for Turing. BF16 has 8 exponent bits, FP16 has 5, so values above 65504
 /// would overflow. Weights essentially never get there; we clamp and report how many
 /// were clamped so the loader can refuse a model where it matters.

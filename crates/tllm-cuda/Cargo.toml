@@ -13,6 +13,7 @@ anyhow.workspace = true
 tracing.workspace = true
 cudarc.workspace = true
 half.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 # examples/embed_run.rs reads/writes token-id and embedding JSON

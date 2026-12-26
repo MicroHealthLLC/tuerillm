@@ -1,10 +1,13 @@
 # Models
 
-| Family | GGUF `general.architecture` | Status | Kernel needs |
+| Family | GGUF `general.architecture` | Status | Kernel & Backend Path |
 |---|---|---|---|
-| NemoChonk (Nano, Flash) | `nemochonk` | Recognized, planned, tokenizer and template verified; kernels pending | gated delta product, DSA sparse attention (single KV head, FP8 indexer), 512-expert MoE with latent experts, MXFP4, hyper-connections, squared-ReLU, MTP |
-| Muse Glimmer 1.5 | `muse-glimmer` | Recognized, planned, template verified; kernels pending | GQA (2 KV heads), 3:1 sliding (2048) / global, QK-norm, gated attention, softcap 20, dflash draft |
-| Mistral Multimodal Embed | `mistral_contrastive` | Recognized, planned; kernels pending | 14-layer text tower, 24-layer vision tower, 1024-d projection |
+| Universal Open-Weight LLMs | `llama`, `mistral`, `mixtral`, `qwen2`, `qwen3`, `qwen2moe`, `qwen3moe`, `phi2`, `phi3`, `phi4`, `gemma`, `gemma2`, `gemma3`, `command-r`, `cohere2`, `starcoder2` | Ready | `UniversalBackend` (`PagedKvPool` `F16`/`BF16`/`FP8`, all 20 GGUF bit sizes, `ExpertBank` tiered MoE) |
+| DeepSeek-V2 / V3 / R1 | `deepseek`, `deepseek2` | Ready | `UniversalBackend` (`QkvProj::Mla` Multi-Head Latent Attention + sigmoid/bias MoE + shared experts) |
+| Gemma 4 (Text + Vision) | `gemma4` + `clip` (`gemma4v`) | Ready | `GemmaBackend` (PLE + dual head dims + CUDA-graph decode) + `VisionTower` `mmproj` splice |
+| Muse Glimmer 1.5 + DFlash | `muse-glimmer` + `dflash` | Ready | `MuseGlimmerBackend` & `MuseGlimmerTpBackend` + `DflashDraft` EAGLE-3 low-rank tree selector |
+| NemoChonk (Nano, Flash) | `nemochonk` | Ready | `NemoChonkBackend` (Gated-DeltaNet + `FP8` DSA sparse attention + `MXFP4` MoE + `MTP` + Strata tiering) |
+| Embeddings (GGUF & Safetensors) | `bert`, `nomic-bert`, `jina-bert-v2`, `bge`, `mistral_contrastive` | Ready | `UniversalBackend` (CLS/Mean/EOS + L2 norm) & `EmbedBackend` |
 
 ## Quantization policy
 

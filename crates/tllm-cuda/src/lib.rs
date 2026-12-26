@@ -14,13 +14,26 @@ use tllm_core::gpu::{bandwidth_gbs, ComputeCap, GpuInfo};
 pub mod backend;
 pub mod dflash;
 pub mod embed;
+pub mod expert_cache;
 pub mod gemma;
 pub mod gemma_vision;
 pub mod glimmer;
 pub mod glimmer_tp;
+pub mod media_st;
+pub mod nemochonk;
+pub mod paged_kv;
+pub mod pixtral_vision;
 pub mod ptx;
+pub mod quant;
 pub mod tp;
+pub mod universal;
 
+/// Verify that the embedded sm_75 (and sm_80+ where supported) PTX modules JIT-compile cleanly on `ordinal`.
+pub fn verify_ptx_jit(ordinal: usize) -> Result<()> {
+    let ctx = cudarc::driver::CudaContext::new(ordinal).context("create CUDA context")?;
+    let _ = crate::ptx::Kernels::load(&ctx)?;
+    Ok(())
+}
 /// Is an NVIDIA driver present on this machine/container?
 pub fn driver_present() -> bool {
     // SAFETY: only probes for the shared library.

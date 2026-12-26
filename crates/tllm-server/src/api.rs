@@ -22,7 +22,7 @@ use axum::{Extension, Json};
 use futures_util::stream::Stream;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use tllm_core::arch::ModelKind;
+use tllm_core::grammar::GrammarConstraint;
 use tllm_core::sampler::SamplingParams;
 use tllm_core::template::RenderOptions;
 use tllm_core::toolparse::Delta;
@@ -30,7 +30,7 @@ use tllm_tools::{ToolDef, ToolInvoker};
 use tokio::sync::mpsc;
 
 use crate::gen::{self, GenSpec, Out, Usage};
-use crate::{AppState, ModelRuntime, Tenant};
+use crate::{AppState, ModelRuntime, Tenant, TenantAuth};
 
 const MAX_TOOL_ROUNDS: usize = 16;
 const RUN_CODE: &str = "run_code";
@@ -48,6 +48,9 @@ impl ApiError {
     }
     pub fn bad_request(m: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "invalid_request_error", m)
+    }
+    pub fn forbidden(code: &'static str, m: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, code, m)
     }
     /// The named model exists but is not served on this endpoint (an embedding model addressed
     /// on /v1/chat/completions, or a chat model on /v1/embeddings). 404 `model_not_found`, the
@@ -85,8 +88,12 @@ pub async fn get_model(State(st): State<Arc<AppState>>, Path(id): Path<String>) 
 
 fn model_json(m: &ModelRuntime) -> Value {
     json!({"id": m.name, "object": "model", "created": m.created, "owned_by": "tuerillm",
-           "tuerillm": {"arch": m.arch.name(), "kind": if m.kind == ModelKind::Embedding {"embedding"} else {"chat"},
+           "tuerillm": {"arch": m.arch.name(), "kind": m.kind.as_str(),
                         "max_context": m.max_context, "replicas": m.replicas.len(), "source": m.source}})
+}
+
+pub async fn version() -> Json<Value> {
+    Json(json!({"version": env!("CARGO_PKG_VERSION"), "engine": "tuerillm"}))
 }
 
 pub async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
@@ -99,12 +106,19 @@ pub async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
                 .replicas
                 .iter()
                 .map(|r| {
-                    json!({"running": r.stats.running.load(Relaxed), "waiting": r.stats.waiting.load(Relaxed),
-                                "kv_usage": r.stats.kv_usage_permille.load(Relaxed) as f64 / 1000.0,
-                                "generated_tokens": r.stats.generated_tokens.load(Relaxed)})
+                    json!({
+                        "running": r.stats.running.load(Relaxed),
+                        "waiting": r.stats.waiting.load(Relaxed),
+                        "kv_usage": r.stats.kv_usage_permille.load(Relaxed) as f64 / 1000.0,
+                        "prompt_tokens": r.stats.prompt_tokens.load(Relaxed),
+                        "generated_tokens": r.stats.generated_tokens.load(Relaxed),
+                        "cached_prompt_tokens": r.stats.cached_prompt_tokens.load(Relaxed),
+                        "preemptions": r.stats.preemptions.load(Relaxed),
+                        "steps": r.stats.steps.load(Relaxed),
+                    })
                 })
                 .collect();
-            json!({"name": m.name, "replicas": reps})
+            json!({"name": m.name, "arch": m.arch.name(), "kind": m.kind.as_str(), "max_context": m.max_context, "replicas": reps})
         })
         .collect();
     let mcp: Vec<String> = st.mcp.as_ref().map(|h| h.servers()).unwrap_or_default();
@@ -163,6 +177,10 @@ pub struct ChatRequest {
     pub chat_template_kwargs: Option<Map<String, Value>>,
     pub user: Option<String>,
     pub parallel_tool_calls: Option<bool>,
+    /// OpenAI Omni output modalities, e.g. `["text", "audio"]`.
+    pub modalities: Option<Vec<String>>,
+    /// OpenAI Omni audio output options, e.g. `{"voice": "alloy", "format": "wav"}`.
+    pub audio: Option<Value>,
 }
 
 fn sampling(r: &ChatRequest) -> Result<SamplingParams, ApiError> {
@@ -364,26 +382,49 @@ async fn exec_server_call(server: &ServerTools, name: &str, args: &str, st: &App
 pub async fn chat_completions(
     State(st): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
+    Extension(auth): Extension<TenantAuth>,
     Json(req): Json<ChatRequest>,
 ) -> Result<Response, ApiError> {
     let model = st.model(req.model.as_deref())?;
-    if model.kind == ModelKind::Embedding {
-        return Err(ApiError::wrong_endpoint(format!("{} is an embedding model; use /v1/embeddings", model.name)));
+    if !auth.can_use_model(&model.name) {
+        return Err(ApiError::forbidden(
+            "model_access_denied",
+            format!("API key is not authorized for model {:?}", model.name),
+        ));
+    }
+    if !model.kind.is_chat_compatible() {
+        return Err(ApiError::wrong_endpoint(format!(
+            "{} is a {} model; use its modality endpoint (e.g. /v1/embeddings, /v1/rerank, /v1/audio/*, /v1/videos/*)",
+            model.name,
+            model.kind.as_str()
+        )));
     }
     if req.messages.is_empty() {
         return Err(ApiError::bad_request("messages must not be empty"));
     }
     let n = req.n.unwrap_or(1);
-    if n != 1 {
+    if n == 0 || n > 16 {
+        return Err(ApiError::bad_request("n must be between 1 and 16"));
+    }
+    if req.stream && n > 1 {
         return Err(ApiError::bad_request(
-            "n > 1 is not supported yet; send parallel requests (they batch on the GPU)",
+            "n > 1 with stream=true is not supported; use stream=false or parallel requests",
         ));
     }
     let params = sampling(&req)?;
     let stop = req.stop.map(StopField::into_vec).unwrap_or_default();
     let tool_none = req.tool_choice.as_ref().and_then(Value::as_str) == Some("none");
+    let has_mcp_req =
+        req.tools.as_ref().is_some_and(|ts| ts.iter().any(|t| t.get("type").and_then(Value::as_str) == Some("mcp")));
+    if has_mcp_req && !auth.allow_mcp {
+        return Err(ApiError::forbidden("mcp_access_denied", "API key is not permitted to invoke server MCP tools"));
+    }
     let (client_tools, server) = split_tools(&st, if tool_none { None } else { req.tools })?;
     let tools = template_tools(&client_tools, &server);
+    let grammar = match &req.response_format {
+        Some(rf) => GrammarConstraint::from_response_format(rf).map_err(|e| ApiError::bad_request(e.to_string()))?,
+        None => None,
+    };
     let mut extra = req.chat_template_kwargs.unwrap_or_default();
     if let Some(rf) = req.response_format {
         extra.insert("response_format".into(), rf);
@@ -391,18 +432,79 @@ pub async fn chat_completions(
     let cap = st.config.limits.max_tokens_cap as usize;
     let want = req.max_completion_tokens.or(req.max_tokens).map(|v| v as usize).unwrap_or(cap);
     let mut messages = req.messages;
-    // Multimodal: `image_url` content parts are parsed (and data-URIs decoded) here. Running
-    // the gemma4v vision tower and splicing its soft tokens happens in the GPU backend
-    // (tllm_cuda::gemma_vision + GemmaBackend::prefill_logits_multimodal); that wiring from
-    // this HTTP path through the engine is not yet connected, so an image request is refused
-    // with a clear message rather than silently dropping the image. Text-only requests skip
-    // this entirely and stay on the existing fast path.
-    if crate::vision::request_has_images(&messages) {
-        return Err(ApiError::bad_request(
-            "image input (image_url) is parsed but multimodal inference is not yet wired through \
-             this server path; see docs/GEMMA4_VISION.md",
-        ));
+    let want_audio_out = req.modalities.as_ref().is_some_and(|ms| ms.iter().any(|m| m.eq_ignore_ascii_case("audio")))
+        || req.audio.is_some();
+    let audio_voice =
+        req.audio.as_ref().and_then(|a| a.get("voice")).and_then(Value::as_str).unwrap_or("alloy").to_string();
+    let audio_fmt =
+        req.audio.as_ref().and_then(|a| a.get("format")).and_then(Value::as_str).unwrap_or("wav").to_string();
+
+    // Decode multimodal `input_audio` clips (Omni / Whisper-in-Chat) and splice transcripts into user context!
+    for m in &mut messages {
+        if let Some(c) = m.get("content").cloned() {
+            let parsed = crate::vision::parse_content(&c);
+            if !parsed.audios.is_empty() {
+                let mut parts_txt = Vec::new();
+                for wav_bytes in &parsed.audios {
+                    let ab = tllm_core::media::decode_wav_mono_f32(wav_bytes)
+                        .map_err(|e| ApiError::bad_request(format!("input_audio WAV decode failed: {e}")))?;
+                    let pcm_16k = tllm_core::media::resample_mono(&ab.samples_mono, ab.sample_rate, 16_000);
+                    let tr = model
+                        .pick_replica()
+                        .transcribe_audio(pcm_16k, false, None)
+                        .await
+                        .map_err(|e| ApiError::internal(format!("input_audio transcription failed: {e}")))?;
+                    parts_txt.push(format!("<audio_transcript>{tr}</audio_transcript>"));
+                }
+                if !parsed.text.is_empty() {
+                    parts_txt.push(parsed.text);
+                }
+                if parsed.images.is_empty() {
+                    m["content"] = Value::String(parts_txt.join("\n"));
+                }
+            }
+        }
     }
+
+    // Validate SSRF policy and encode multimodal `image_url` inputs if present.
+    let mut initial_embed_overrides: Vec<(usize, Arc<Vec<f32>>)> = Vec::new();
+    let mut vision_soft_groups: Vec<Vec<Arc<Vec<f32>>>> = Vec::new();
+    for m in &messages {
+        if let Some(c) = m.get("content") {
+            let parsed = crate::vision::parse_content(c);
+            for img in parsed.images {
+                let raw = crate::vision::resolve_image_bytes(&img, st.config.security.allow_private_image_urls)
+                    .await
+                    .map_err(|e| {
+                    if e.contains("SSRF") {
+                        ApiError::forbidden("ssrf_blocked", e)
+                    } else {
+                        ApiError::bad_request(e)
+                    }
+                })?;
+                let (iw, ih, rgb) = crate::vision::decode_image_rgb(&raw).map_err(ApiError::bad_request)?;
+                let encoded = model
+                    .pick_replica()
+                    .encode_image(iw, ih, rgb)
+                    .await
+                    .map_err(|e| ApiError::internal(format!("vision encode failed: {e}")))?;
+                let Some((n_soft, flat)) = encoded else {
+                    return Err(ApiError::bad_request(format!(
+                        "model {:?} does not have a multimodal vision projector (mmproj) loaded",
+                        model.name
+                    )));
+                };
+                if n_soft == 0 || flat.len() % n_soft != 0 {
+                    return Err(ApiError::internal("vision tower returned invalid soft-token buffer"));
+                }
+                let dim = flat.len() / n_soft;
+                let group: Vec<Arc<Vec<f32>>> =
+                    (0..n_soft).map(|si| Arc::new(flat[si * dim..(si + 1) * dim].to_vec())).collect();
+                vision_soft_groups.push(group);
+            }
+        }
+    }
+    let has_vision_groups = !vision_soft_groups.is_empty();
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
     let created = now();
     let model_name = model.name.clone();
@@ -412,6 +514,57 @@ pub async fn chat_completions(
         reasoning_effort: req.reasoning_effort,
         extra,
     };
+    if has_vision_groups {
+        // Splice `n_soft` image placeholder tokens per image into the user messages & record offsets!
+        let soft_tok_str = ["<image_soft_token>", "[IMG]", "<|image_pad|>", "<image>"]
+            .into_iter()
+            .find(|&s| model.tokenizer.token_id(s).is_some());
+        let mut group_iter = vision_soft_groups.iter();
+        for m in &mut messages {
+            if let Some(c) = m.get("content").cloned() {
+                let parsed = crate::vision::parse_content(&c);
+                if !parsed.images.is_empty() {
+                    let mut expanded = String::new();
+                    for _ in &parsed.images {
+                        if let Some(grp) = group_iter.next() {
+                            if let Some(st_lit) = soft_tok_str {
+                                if model.tokenizer.token_id("<start_of_image>").is_some() {
+                                    expanded.push_str("<start_of_image>");
+                                }
+                                for _ in 0..grp.len() {
+                                    expanded.push_str(st_lit);
+                                }
+                                if model.tokenizer.token_id("<end_of_image>").is_some() {
+                                    expanded.push_str("<end_of_image>");
+                                } else if st_lit == "[IMG]" && model.tokenizer.token_id("[IMG_END]").is_some() {
+                                    expanded.push_str("[IMG_END]");
+                                }
+                            }
+                        }
+                    }
+                    expanded.push_str(&parsed.text);
+                    m["content"] = Value::String(expanded);
+                }
+            }
+        }
+        let base_prompt = build_prompt(&model, &Value::Array(messages.clone()), &opts)?;
+        if let Some(st_id) = soft_tok_str.and_then(|s| model.tokenizer.token_id(s)) {
+            let mut flat_all = vision_soft_groups.into_iter().flatten();
+            for (pos, &tid) in base_prompt.iter().enumerate() {
+                if tid == st_id {
+                    if let Some(vec_arc) = flat_all.next() {
+                        initial_embed_overrides.push((pos, vec_arc));
+                    }
+                }
+            }
+        } else {
+            // Byte/mock tokenizer without a dedicated `<image_soft_token>` symbol: prepend soft-token slots!
+            let flat_all: Vec<Arc<Vec<f32>>> = vision_soft_groups.into_iter().flatten().collect();
+            for (pos, v) in flat_all.into_iter().enumerate() {
+                initial_embed_overrides.push((pos, v));
+            }
+        }
+    }
     let want_logprobs = req.logprobs == Some(true);
     let server = Arc::new(server);
 
@@ -431,14 +584,19 @@ pub async fn chat_completions(
             let _ = tx.send(mk_chunk(json!({"role": "assistant", "content": ""}), None));
             let mut total = Usage::default();
             let mut finish = "stop";
-            for _round in 0..MAX_TOOL_ROUNDS {
-                let prompt = match build_prompt(&model, &Value::Array(messages.clone()), &opts) {
+            for round in 0..MAX_TOOL_ROUNDS {
+                let mut prompt = match build_prompt(&model, &Value::Array(messages.clone()), &opts) {
                     Ok(p) => p,
                     Err(e) => {
                         let _ = tx.send(json!({"error": {"message": e.message}}));
                         return;
                     }
                 };
+                if round == 0 && !initial_embed_overrides.is_empty() && prompt.len() < initial_embed_overrides.len() {
+                    let mut pad = vec![0u32; initial_embed_overrides.len()];
+                    pad.append(&mut prompt);
+                    prompt = pad;
+                }
                 let max_tokens = want.min(cap).min(model.max_context.saturating_sub(prompt.len()));
                 let spec = GenSpec {
                     tenant: tenant.0.clone(),
@@ -447,6 +605,8 @@ pub async fn chat_completions(
                     max_tokens,
                     stop: stop.clone(),
                     tools: opts.tools.clone(),
+                    grammar: grammar.clone(),
+                    embed_overrides: if round == 0 { initial_embed_overrides.clone() } else { vec![] },
                     raw: false,
                 };
                 let srv = server.clone();
@@ -457,6 +617,7 @@ pub async fn chat_completions(
                         return;
                     }
                 };
+                st2.record_tokens(&tenant.0, turn.usage.total_tokens as u64);
                 add_usage(&mut total, &turn.usage);
                 finish = turn.finish;
                 if turn.calls.is_empty() || !turn.calls.iter().all(|c| server.handles(&c.1)) {
@@ -473,10 +634,62 @@ pub async fn chat_completions(
         return Ok(sse(rx).into_response());
     }
 
+    if n > 1 {
+        let prompt = build_prompt(&model, &Value::Array(messages.clone()), &opts)?;
+        let max_tokens = want.min(cap).min(model.max_context.saturating_sub(prompt.len()));
+        if max_tokens == 0 {
+            return Err(ApiError::bad_request("prompt fills the model context"));
+        }
+        let futs = (0..n).map(|idx| {
+            let mut p = params.clone();
+            p.seed = p.seed.map(|s| s.wrapping_add(idx as u64));
+            let spec = GenSpec {
+                tenant: tenant.0.clone(),
+                prompt: prompt.clone(),
+                params: p,
+                max_tokens,
+                stop: stop.clone(),
+                tools: opts.tools.clone(),
+                grammar: grammar.clone(),
+                embed_overrides: initial_embed_overrides.clone(),
+                raw: false,
+            };
+            run_turn(&model, spec, None, &mk_chunk, &|_| false)
+        });
+        let turns = futures_util::future::try_join_all(futs).await?;
+        let mut total = Usage::default();
+        let mut choices = Vec::with_capacity(turns.len());
+        for (idx, t) in turns.into_iter().enumerate() {
+            st.record_tokens(&tenant.0, t.usage.total_tokens as u64);
+            add_usage(&mut total, &t.usage);
+            let mut msg = json!({"role": "assistant", "content": if t.content.is_empty() && !t.calls.is_empty() { Value::Null } else { Value::String(t.content) }});
+            if !t.reasoning.is_empty() {
+                msg["reasoning_content"] = json!(t.reasoning);
+            }
+            if !t.calls.is_empty() {
+                msg["tool_calls"] = Value::Array(
+                    t.calls.iter().map(|(cid, name, args)| json!({"id": cid, "type": "function", "function": {"name": name, "arguments": args}})).collect(),
+                );
+            }
+            let lp = if want_logprobs { json!({"content": t.logprobs}) } else { Value::Null };
+            choices.push(json!({"index": idx, "message": msg, "finish_reason": t.finish, "logprobs": lp}));
+        }
+        return Ok(Json(json!({
+            "id": id, "object": "chat.completion", "created": created, "model": model_name,
+            "choices": choices, "usage": usage_json(&total),
+        }))
+        .into_response());
+    }
+
     let mut total = Usage::default();
     let mut last = None;
-    for _round in 0..MAX_TOOL_ROUNDS {
-        let prompt = build_prompt(&model, &Value::Array(messages.clone()), &opts)?;
+    for round in 0..MAX_TOOL_ROUNDS {
+        let mut prompt = build_prompt(&model, &Value::Array(messages.clone()), &opts)?;
+        if round == 0 && !initial_embed_overrides.is_empty() && prompt.len() < initial_embed_overrides.len() {
+            let mut pad = vec![0u32; initial_embed_overrides.len()];
+            pad.append(&mut prompt);
+            prompt = pad;
+        }
         let max_tokens = want.min(cap).min(model.max_context.saturating_sub(prompt.len()));
         if max_tokens == 0 {
             return Err(ApiError::bad_request(format!(
@@ -492,9 +705,12 @@ pub async fn chat_completions(
             max_tokens,
             stop: stop.clone(),
             tools: opts.tools.clone(),
+            grammar: grammar.clone(),
+            embed_overrides: if round == 0 { initial_embed_overrides.clone() } else { vec![] },
             raw: false,
         };
         let turn = run_turn(&model, spec, None, &mk_chunk, &|_| false).await?;
+        st.record_tokens(&tenant.0, turn.usage.total_tokens as u64);
         add_usage(&mut total, &turn.usage);
         let server_only = !turn.calls.is_empty() && turn.calls.iter().all(|c| server.handles(&c.1));
         if server_only {
@@ -514,6 +730,24 @@ pub async fn chat_completions(
         msg["tool_calls"] = Value::Array(
             t.calls.iter().map(|(id, name, args)| json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}})).collect(),
         );
+    }
+    if want_audio_out && !t.content.is_empty() {
+        let (sr, mono) = model
+            .pick_replica()
+            .synthesize_speech(t.content.clone(), audio_voice, 1.0)
+            .await
+            .map_err(|e| ApiError::internal(format!("Omni audio synthesis failed: {e}")))?;
+        let audio_bytes = if audio_fmt == "pcm" || audio_fmt == "pcm16" {
+            tllm_core::media::encode_pcm_s16le(&mono)
+        } else {
+            tllm_core::media::encode_wav_pcm16(sr, 1, &mono)
+        };
+        msg["audio"] = json!({
+            "id": format!("audio_{}", uuid::Uuid::new_v4().simple()),
+            "data": crate::vision::base64_encode(&audio_bytes),
+            "expires_at": created + 3600,
+            "transcript": t.content,
+        });
     }
     let logprobs = if want_logprobs { json!({"content": t.logprobs}) } else { Value::Null };
     Ok(Json(json!({
@@ -583,9 +817,16 @@ pub struct CompletionRequest {
 pub async fn completions(
     State(st): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
+    Extension(auth): Extension<TenantAuth>,
     Json(req): Json<CompletionRequest>,
 ) -> Result<Response, ApiError> {
     let model = st.model(req.model.as_deref())?;
+    if !auth.can_use_model(&model.name) {
+        return Err(ApiError::forbidden(
+            "model_access_denied",
+            format!("API key is not authorized for model {:?}", model.name),
+        ));
+    }
     let prompt = match req.prompt {
         PromptField::Text(s) => {
             model.tokenizer.encode(&s, model.tokenizer.add_bos, false).map_err(|e| ApiError::internal(e.to_string()))?
@@ -599,6 +840,10 @@ pub async fn completions(
         }
         PromptField::Tokens(t) => t,
     };
+    let grammar = match &req.rest.response_format {
+        Some(rf) => GrammarConstraint::from_response_format(rf).map_err(|e| ApiError::bad_request(e.to_string()))?,
+        None => None,
+    };
     let params = sampling(&req.rest)?;
     let cap = st.config.limits.max_tokens_cap as usize;
     let max_tokens = req
@@ -611,11 +856,23 @@ pub async fn completions(
     let stop = req.rest.stop.map(StopField::into_vec).unwrap_or_default();
     let id = format!("cmpl-{}", uuid::Uuid::new_v4().simple());
     let created = now();
-    let spec = GenSpec { tenant: tenant.0, prompt, params, max_tokens, stop, tools: None, raw: true };
+    let spec = GenSpec {
+        tenant: tenant.0.clone(),
+        prompt,
+        params,
+        max_tokens,
+        stop,
+        tools: None,
+        grammar,
+        embed_overrides: vec![],
+        raw: true,
+    };
     let mut rx = gen::start(&model, spec);
     if req.rest.stream {
         let (tx, out) = mpsc::unbounded_channel::<Value>();
         let name = model.name.clone();
+        let st2 = st.clone();
+        let tname = tenant.0.clone();
         tokio::spawn(async move {
             while let Some(o) = rx.recv().await {
                 let chunk = |text: &str, fin: Option<&str>| json!({"id": id, "object": "text_completion", "created": created, "model": name, "choices": [{"index": 0, "text": text, "finish_reason": fin, "logprobs": null}]});
@@ -623,7 +880,8 @@ pub async fn completions(
                     Out::Delta(Delta::Content(s)) => {
                         let _ = tx.send(chunk(&s, None));
                     }
-                    Out::Done(_, r) => {
+                    Out::Done(u, r) => {
+                        st2.record_tokens(&tname, u.total_tokens as u64);
                         let _ = tx.send(chunk("", Some(r)));
                     }
                     Out::Error(e) => {
@@ -649,6 +907,7 @@ pub async fn completions(
             _ => {}
         }
     }
+    st.record_tokens(&tenant.0, usage.total_tokens as u64);
     Ok(Json(json!({"id": id, "object": "text_completion", "created": created, "model": model.name,
                    "choices": [{"index": 0, "text": text, "finish_reason": finish, "logprobs": null}], "usage": usage_json(&usage)}))
     .into_response())
@@ -675,13 +934,22 @@ pub struct EmbeddingRequest {
 
 pub async fn embeddings(
     State(st): State<Arc<AppState>>,
+    Extension(tenant): Extension<Tenant>,
+    Extension(auth): Extension<TenantAuth>,
     Json(req): Json<EmbeddingRequest>,
 ) -> Result<Response, ApiError> {
     let model = st.model(req.model.as_deref())?;
-    if model.kind != ModelKind::Embedding {
+    if !auth.can_use_model(&model.name) {
+        return Err(ApiError::forbidden(
+            "model_access_denied",
+            format!("API key is not authorized for model {:?}", model.name),
+        ));
+    }
+    if !model.kind.is_bert_family() {
         return Err(ApiError::wrong_endpoint(format!(
-            "{} is a chat model; pick an embedding model from /v1/models",
-            model.name
+            "{} is a {} model; pick an embedding/BERT model from /v1/models",
+            model.name,
+            model.kind.as_str()
         )));
     }
     let enc = |s: &str| {
@@ -697,6 +965,7 @@ pub async fn embeddings(
         return Err(ApiError::bad_request("input must have between 1 and 2048 items"));
     }
     let n_tokens: usize = inputs.iter().map(Vec::len).sum();
+    st.record_tokens(&tenant.0, n_tokens as u64);
     let vecs = model.pick_replica().embed(inputs).await.map_err(|e| ApiError::internal(e.to_string()))?;
     let base64 = req.encoding_format.as_deref() == Some("base64");
     let data: Vec<Value> = vecs
@@ -719,6 +988,151 @@ pub async fn embeddings(
         })
         .collect();
     Ok(Json(json!({"object": "list", "data": data, "model": model.name, "usage": {"prompt_tokens": n_tokens, "total_tokens": n_tokens}})).into_response())
+}
+
+// --- vLLM & OpenAI Responses compatibility endpoints ---------------------------------
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct TokenizeRequest {
+    pub model: Option<String>,
+    pub prompt: Option<String>,
+    pub messages: Option<Vec<Value>>,
+    pub add_special_tokens: Option<bool>,
+}
+
+/// vLLM-compatible `/v1/tokenize` (and `/tokenize`) endpoint.
+pub async fn tokenize(
+    State(st): State<Arc<AppState>>,
+    Extension(auth): Extension<TenantAuth>,
+    Json(req): Json<TokenizeRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let model = st.model(req.model.as_deref())?;
+    if !auth.can_use_model(&model.name) {
+        return Err(ApiError::forbidden("model_access_denied", "API key not authorized for model"));
+    }
+    let tokens = if let Some(msgs) = req.messages {
+        build_prompt(&model, &Value::Array(msgs), &RenderOptions { add_generation_prompt: true, ..Default::default() })?
+    } else if let Some(p) = req.prompt {
+        let add_bos = req.add_special_tokens.unwrap_or(model.tokenizer.add_bos);
+        model.tokenizer.encode(&p, add_bos, false).map_err(|e| ApiError::internal(e.to_string()))?
+    } else {
+        return Err(ApiError::bad_request("tokenize requires either `prompt` or `messages`"));
+    };
+    Ok(Json(json!({
+        "count": tokens.len(),
+        "max_model_len": model.max_context,
+        "tokens": tokens,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DetokenizeRequest {
+    pub model: Option<String>,
+    pub tokens: Vec<u32>,
+}
+
+/// vLLM-compatible `/v1/detokenize` (and `/detokenize`) endpoint.
+pub async fn detokenize(
+    State(st): State<Arc<AppState>>,
+    Extension(auth): Extension<TenantAuth>,
+    Json(req): Json<DetokenizeRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let model = st.model(req.model.as_deref())?;
+    if !auth.can_use_model(&model.name) {
+        return Err(ApiError::forbidden("model_access_denied", "API key not authorized for model"));
+    }
+    let prompt = model.tokenizer.decode(&req.tokens, false);
+    Ok(Json(json!({ "prompt": prompt })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct ResponsesRequest {
+    pub model: Option<String>,
+    pub input: Value,
+    pub instructions: Option<String>,
+    pub max_output_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub text: Option<Value>,
+}
+
+/// OpenAI `/v1/responses` compatibility endpoint.
+pub async fn responses(
+    State(st): State<Arc<AppState>>,
+    Extension(tenant): Extension<Tenant>,
+    Extension(auth): Extension<TenantAuth>,
+    Json(req): Json<ResponsesRequest>,
+) -> Result<Response, ApiError> {
+    let model = st.model(req.model.as_deref())?;
+    if !auth.can_use_model(&model.name) {
+        return Err(ApiError::forbidden("model_access_denied", "API key not authorized for model"));
+    }
+    if !model.kind.is_chat_compatible() {
+        return Err(ApiError::wrong_endpoint(format!(
+            "{} is a {} model; use its modality endpoint",
+            model.name,
+            model.kind.as_str()
+        )));
+    }
+    let mut messages = Vec::new();
+    if let Some(sys) = req.instructions.filter(|s| !s.is_empty()) {
+        messages.push(json!({"role": "system", "content": sys}));
+    }
+    match req.input {
+        Value::String(s) => messages.push(json!({"role": "user", "content": s})),
+        Value::Array(arr) => messages.extend(arr),
+        _ => return Err(ApiError::bad_request("input must be a string or message array")),
+    }
+    let response_format = req.text.and_then(|t| t.get("format").cloned());
+    let grammar = match &response_format {
+        Some(rf) => GrammarConstraint::from_response_format(rf).map_err(|e| ApiError::bad_request(e.to_string()))?,
+        None => None,
+    };
+    let chat_like =
+        ChatRequest { model: req.model.clone(), temperature: req.temperature, top_p: req.top_p, ..Default::default() };
+    let params = sampling(&chat_like)?;
+    let opts = RenderOptions { add_generation_prompt: true, ..Default::default() };
+    let prompt = build_prompt(&model, &Value::Array(messages), &opts)?;
+    let cap = st.config.limits.max_tokens_cap as usize;
+    let want = req.max_output_tokens.map(|x| x as usize).unwrap_or(cap);
+    let max_tokens = want.min(cap).min(model.max_context.saturating_sub(prompt.len()));
+    let spec = GenSpec {
+        tenant: tenant.0.clone(),
+        prompt,
+        params,
+        max_tokens,
+        stop: vec![],
+        tools: None,
+        grammar,
+        embed_overrides: vec![],
+        raw: false,
+    };
+    let dummy_chunk = |_: Value, _: Option<&str>| Value::Null;
+    let t = run_turn(&model, spec, None, &dummy_chunk, &|_| false).await?;
+    st.record_tokens(&tenant.0, t.usage.total_tokens as u64);
+    let rid = format!("resp_{}", uuid::Uuid::new_v4().simple());
+    Ok(Json(json!({
+        "id": rid,
+        "object": "response",
+        "created_at": now(),
+        "status": "completed",
+        "model": model.name,
+        "output_text": t.content,
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": t.content, "annotations": []}]
+        }],
+        "usage": {
+            "input_tokens": t.usage.prompt_tokens,
+            "output_tokens": t.usage.completion_tokens,
+            "total_tokens": t.usage.total_tokens,
+        }
+    }))
+    .into_response())
 }
 
 fn b64(data: &[u8]) -> String {

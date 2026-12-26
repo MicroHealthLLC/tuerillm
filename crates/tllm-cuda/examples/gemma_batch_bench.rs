@@ -30,7 +30,14 @@ fn main() -> Result<()> {
     eprintln!("[batch] prompt {} tokens, B={bsz}, {n} decode steps", ids.len());
 
     // --- reference: single-stream (seq 0), N greedy tokens ---
-    let it = ForwardItem { seq: 0, tokens: ids.clone(), start_pos: 0, block_table: vec![], need_logits: true };
+    let it = ForwardItem {
+        seq: 0,
+        tokens: ids.clone(),
+        start_pos: 0,
+        block_table: vec![],
+        need_logits: true,
+        embed_overrides: vec![],
+    };
     let mut cur = be.forward(&[it])?.pop().unwrap();
     let mut ref_toks = Vec::new();
     let mut len = ids.len();
@@ -38,7 +45,14 @@ fn main() -> Result<()> {
     for _ in 0..n {
         let nx = argmax(&cur);
         ref_toks.push(nx);
-        let it = ForwardItem { seq: 0, tokens: vec![nx], start_pos: len, block_table: vec![], need_logits: true };
+        let it = ForwardItem {
+            seq: 0,
+            tokens: vec![nx],
+            start_pos: len,
+            block_table: vec![],
+            need_logits: true,
+            embed_overrides: vec![],
+        };
         cur = be.forward(&[it])?.pop().unwrap();
         len += 1;
     }
@@ -55,6 +69,7 @@ fn main() -> Result<()> {
             start_pos: 0,
             block_table: vec![],
             need_logits: true,
+            embed_overrides: vec![],
         };
         cur_b.push(be.forward(&[it])?.pop().unwrap());
     }
@@ -71,6 +86,7 @@ fn main() -> Result<()> {
                     start_pos: lens[sidx],
                     block_table: vec![],
                     need_logits: true,
+                    embed_overrides: vec![],
                 }
             })
             .collect();

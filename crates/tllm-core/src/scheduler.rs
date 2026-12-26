@@ -124,6 +124,14 @@ impl Scheduler {
         Ok(r.tokens.len() - r.prompt_len >= r.max_new_tokens)
     }
 
+    /// Synchronize KV blocks and running state after a batched `m = K + 1` speculative verification pass:
+    /// `kv` had `draft` tentatively appended before `verify_draft`; this truncates rejected draft blocks
+    /// back to `base_len` and commits the `accepted_and_next` tokens so `r.computed = r.tokens.len() - 1`.
+    pub fn sync_after_spec(&mut self, id: SeqId, base_len: usize, accepted_and_next: &[u32]) -> Result<bool, KvError> {
+        self.kv.truncate(id, base_len)?;
+        self.commit(id, accepted_and_next)
+    }
+
     pub fn schedule(&mut self) -> Step {
         let mut step = Step::default();
         let mut budget = self.cfg.max_batch_tokens;

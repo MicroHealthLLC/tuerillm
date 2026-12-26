@@ -1,0 +1,296 @@
+//! Multi-bit GGUF weight container (`QuantWeight`), per-tensor heterogeneous dispatch
+//! (`UD-*` / `*_K_M` / `*_K_XL`), and optional In-Situ Quantization (`--isq`).
+
+use std::sync::Arc;
+
+use anyhow::{bail, Context, Result};
+use cudarc::driver::{CudaSlice, CudaStream};
+use tllm_core::ops;
+use tllm_gguf::{GgmlType, Gguf, TensorInfo};
+
+use crate::ptx::Kernels;
+
+/// Optional In-Situ Quantization mode: converts unquantized (`F32`/`BF16`/`F16`) weights
+/// into a compact block format on the fly during model load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IsqMode {
+    #[default]
+    None,
+    Q8_0,
+    Q4K,
+    Q4_0,
+}
+
+impl IsqMode {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "off" | "auto" => Ok(Self::None),
+            "q8_0" | "q8" => Ok(Self::Q8_0),
+            "q4_k" | "q4k" | "q4_k_m" | "q4_k_s" => Ok(Self::Q4K),
+            "q4_0" | "q4" => Ok(Self::Q4_0),
+            other => bail!("unsupported ISQ format {other:?} (expected none, q8_0, q4_k, or q4_0)"),
+        }
+    }
+}
+
+/// Device-resident weight matrix `[n_out, n_in]` stored in its native compressed GGUF format.
+/// Supports mixed-precision GGUFs (e.g. Unsloth `UD-Q4_K_XL` where embeddings/attention are
+/// `Q8_0`/`BF16`/`Q6_K` while FFN tensors are `Q4_K`/`Q5_K`/`MXFP4`).
+pub struct QuantWeight {
+    pub bytes: CudaSlice<u8>,
+    pub ty: GgmlType,
+    pub n_in: usize,
+    pub n_out: usize,
+}
+
+impl QuantWeight {
+    /// Upload a 2-D GGUF weight tensor (`dims = [n_in, n_out]` in ggml order, allowing trailing `1`s)
+    /// onto `stream`, optionally applying In-Situ Quantization (`isq`) if the stored tensor is `F32`/`BF16`/`F16`.
+    pub fn load_2d(g: &Gguf, stream: &Arc<CudaStream>, name: &str, isq: IsqMode) -> Result<Self> {
+        let t = g.tensor(name)?;
+        if t.dims.len() < 2 || t.dims[2..].iter().any(|&d| d != 1) {
+            bail!("{name}: expected 2-D tensor, got dims {:?}", t.dims);
+        }
+        let n_in = t.dims[0] as usize;
+        let n_out = t.dims[1] as usize;
+        Self::from_raw_slice(t.ty, g.tensor_bytes(t)?, n_in, n_out, stream, isq)
+            .with_context(|| format!("uploading {name} ({:?} [{n_in}, {n_out}])", t.ty))
+    }
+
+    /// Upload a contiguous column-parallel output-row shard `[row_start .. row_start + row_count]`
+    /// of a 2-D GGUF weight tensor (`dims = [n_in, n_out]`) onto `stream`.
+    pub fn load_2d_col_shard(
+        g: &Gguf,
+        stream: &Arc<CudaStream>,
+        name: &str,
+        isq: IsqMode,
+        row_start: usize,
+        row_count: usize,
+    ) -> Result<Self> {
+        let t = g.tensor(name)?;
+        if t.dims.len() < 2 || t.dims[2..].iter().any(|&d| d != 1) {
+            bail!("{name}: expected 2-D tensor, got dims {:?}", t.dims);
+        }
+        let n_in = t.dims[0] as usize;
+        let n_out = t.dims[1] as usize;
+        if row_start + row_count > n_out {
+            bail!("{name}: col shard [{row_start}..{}] exceeds n_out {n_out}", row_start + row_count);
+        }
+        let row_bytes = t.ty.bytes_for(n_in as u64);
+        let raw = g.tensor_bytes(t)?;
+        let slice = &raw[row_start * row_bytes..(row_start + row_count) * row_bytes];
+        Self::from_raw_slice(t.ty, slice, n_in, row_count, stream, isq)
+            .with_context(|| format!("uploading col shard {name}[{row_start}..{}] ({:?})", row_start + row_count, t.ty))
+    }
+
+    /// Concatenate multiple output-row slices `(tensor_name, row_start, row_count)` that share the
+    /// same `n_in` and `GgmlType` into a single fused column-parallel `QuantWeight` on `stream`.
+    pub fn concat_2d_col_shards(
+        g: &Gguf,
+        stream: &Arc<CudaStream>,
+        parts: &[(&str, usize, usize)],
+        isq: IsqMode,
+    ) -> Result<Self> {
+        if parts.is_empty() {
+            bail!("concat_2d_col_shards: empty parts");
+        }
+        let first_t = g.tensor(parts[0].0)?;
+        if first_t.dims.len() < 2 || first_t.dims[2..].iter().any(|&d| d != 1) {
+            bail!("{}: expected 2-D tensor, got dims {:?}", parts[0].0, first_t.dims);
+        }
+        let n_in = first_t.dims[0] as usize;
+        let ty = first_t.ty;
+        let row_bytes = ty.bytes_for(n_in as u64);
+        let total_rows: usize = parts.iter().map(|p| p.2).sum();
+        let mut buf = Vec::with_capacity(total_rows * row_bytes);
+        for &(name, r_start, r_cnt) in parts {
+            let t = g.tensor(name)?;
+            if t.dims.len() < 2 || t.dims[2..].iter().any(|&d| d != 1) || t.dims[0] as usize != n_in {
+                bail!("{name}: incompatible dims {:?} for concat (expected n_in={n_in})", t.dims);
+            }
+            if t.ty != ty {
+                bail!("{name}: incompatible type {:?} for concat (expected {:?})", t.ty, ty);
+            }
+            let n_out = t.dims[1] as usize;
+            if r_start + r_cnt > n_out {
+                bail!("{name}: slice [{r_start}..{}] exceeds n_out {n_out}", r_start + r_cnt);
+            }
+            let raw = g.tensor_bytes(t)?;
+            buf.extend_from_slice(&raw[r_start * row_bytes..(r_start + r_cnt) * row_bytes]);
+        }
+        Self::from_raw_slice(ty, &buf, n_in, total_rows, stream, isq)
+    }
+
+    /// Upload a row-parallel input-column shard `[col_start .. col_start + col_count]`
+    /// of a 2-D GGUF weight tensor (`dims = [n_in, n_out]`) onto `stream`.
+    pub fn load_2d_row_shard(
+        g: &Gguf,
+        stream: &Arc<CudaStream>,
+        name: &str,
+        isq: IsqMode,
+        col_start: usize,
+        col_count: usize,
+    ) -> Result<Self> {
+        let t = g.tensor(name)?;
+        if t.dims.len() < 2 || t.dims[2..].iter().any(|&d| d != 1) {
+            bail!("{name}: expected 2-D tensor, got dims {:?}", t.dims);
+        }
+        let n_in = t.dims[0] as usize;
+        let n_out = t.dims[1] as usize;
+        if col_start + col_count > n_in {
+            bail!("{name}: row shard [{col_start}..{}] exceeds n_in {n_in}", col_start + col_count);
+        }
+        let raw = g.tensor_bytes(t)?;
+        let full_row_bytes = t.ty.bytes_for(n_in as u64);
+        let (blk_elems, blk_b) = t.ty.block();
+        let blk = blk_elems as usize;
+        if col_start.is_multiple_of(blk) && col_count.is_multiple_of(blk) {
+            let blk_bytes = blk_b as usize;
+            let off_bytes = (col_start / blk) * blk_bytes;
+            let sh_row_bytes = (col_count / blk) * blk_bytes;
+            let mut sliced = Vec::with_capacity(n_out * sh_row_bytes);
+            for r in 0..n_out {
+                let base = r * full_row_bytes + off_bytes;
+                sliced.extend_from_slice(&raw[base..base + sh_row_bytes]);
+            }
+            return Self::from_raw_slice(t.ty, &sliced, col_count, n_out, stream, isq)
+                .with_context(|| format!("uploading row shard {name}[..][{col_start}..{}]", col_start + col_count));
+        }
+        // Fallback when `col_start`/`col_count` splits a 256-elem K-quant super-block: dequantize row & repack as Q8_0.
+        if !col_count.is_multiple_of(32) {
+            bail!("{name}: row shard col_count {col_count} must be a multiple of 32");
+        }
+        let mut full_f32 = vec![0.0f32; n_in];
+        let mut packed = Vec::with_capacity(GgmlType::Q8_0.bytes_for((col_count * n_out) as u64));
+        for r in 0..n_out {
+            ops::dequant_gguf_row(t.ty, &raw[r * full_row_bytes..(r + 1) * full_row_bytes], &mut full_f32)?;
+            ops::quantize_q8_0(&full_f32[col_start..col_start + col_count], &mut packed);
+        }
+        Ok(Self { bytes: stream.clone_htod(&packed)?, ty: GgmlType::Q8_0, n_in: col_count, n_out })
+    }
+
+    /// Upload each expert slice `[n_in, n_out]` from a 3-D GGUF MoE tensor (`dims = [n_in, n_out, n_experts]`).
+    pub fn load_3d_experts(g: &Gguf, stream: &Arc<CudaStream>, name: &str, isq: IsqMode) -> Result<Vec<Self>> {
+        let t = g.tensor(name)?;
+        if t.dims.len() < 3 || t.dims[3..].iter().any(|&d| d != 1) {
+            bail!("{name}: expected 3-D expert tensor, got dims {:?}", t.dims);
+        }
+        let n_exp = t.dims[2] as usize;
+        Self::load_3d_expert_range(g, stream, name, isq, 0, n_exp)
+    }
+
+    /// Upload a contiguous subset `[exp_start .. exp_start + exp_count]` of experts from a 3-D GGUF MoE tensor.
+    pub fn load_3d_expert_range(
+        g: &Gguf,
+        stream: &Arc<CudaStream>,
+        name: &str,
+        isq: IsqMode,
+        exp_start: usize,
+        exp_count: usize,
+    ) -> Result<Vec<Self>> {
+        let t = g.tensor(name)?;
+        if t.dims.len() < 3 || t.dims[3..].iter().any(|&d| d != 1) {
+            bail!("{name}: expected 3-D expert tensor, got dims {:?}", t.dims);
+        }
+        let n_in = t.dims[0] as usize;
+        let n_out = t.dims[1] as usize;
+        let n_exp = t.dims[2] as usize;
+        if exp_start + exp_count > n_exp {
+            bail!("{name}: expert range [{exp_start}..{}] exceeds {n_exp}", exp_start + exp_count);
+        }
+        let raw = g.tensor_bytes(t)?;
+        let per_exp = t.ty.bytes_for((n_in * n_out) as u64);
+        if raw.len() != per_exp * n_exp {
+            bail!("{name}: byte size {} != {} * {n_exp}", raw.len(), per_exp);
+        }
+        let mut out = Vec::with_capacity(exp_count);
+        for e in exp_start..(exp_start + exp_count) {
+            let slice = &raw[e * per_exp..(e + 1) * per_exp];
+            out.push(Self::from_raw_slice(t.ty, slice, n_in, n_out, stream, isq)?);
+        }
+        Ok(out)
+    }
+
+    pub fn from_raw_slice(
+        ty: GgmlType,
+        raw: &[u8],
+        n_in: usize,
+        n_out: usize,
+        stream: &Arc<CudaStream>,
+        isq: IsqMode,
+    ) -> Result<Self> {
+        if !ty.has_gpu_kernel() {
+            bail!("GGUF tensor type {:?} does not have a GPU kernel yet", ty);
+        }
+        let can_isq =
+            isq != IsqMode::None && matches!(ty, GgmlType::F32 | GgmlType::BF16 | GgmlType::F16) && n_in % 32 == 0;
+        if can_isq {
+            let row_src = ty.bytes_for(n_in as u64);
+            let effective_isq = if isq == IsqMode::Q4K && n_in % 256 != 0 { IsqMode::Q4_0 } else { isq };
+            let target_ty = match effective_isq {
+                IsqMode::Q8_0 => GgmlType::Q8_0,
+                IsqMode::Q4K => GgmlType::Q4K,
+                IsqMode::Q4_0 => GgmlType::Q4_0,
+                IsqMode::None => unreachable!(),
+            };
+            let mut packed = Vec::with_capacity(target_ty.bytes_for((n_in * n_out) as u64));
+            let mut row_f32 = vec![0.0f32; n_in];
+            for r in 0..n_out {
+                ops::dequant_gguf_row(ty, &raw[r * row_src..(r + 1) * row_src], &mut row_f32)?;
+                match effective_isq {
+                    IsqMode::Q8_0 => ops::quantize_q8_0(&row_f32, &mut packed),
+                    IsqMode::Q4K => ops::quantize_q4_k(&row_f32, &mut packed),
+                    IsqMode::Q4_0 => ops::quantize_q4_0(&row_f32, &mut packed),
+                    IsqMode::None => unreachable!(),
+                }
+            }
+            return Ok(Self { bytes: stream.clone_htod(&packed)?, ty: target_ty, n_in, n_out });
+        }
+        Ok(Self { bytes: stream.clone_htod(raw)?, ty, n_in, n_out })
+    }
+
+    /// Execute `y[m, n_out] = x[m, n_in] · Wᵀ` using the optimal kernel for `(self.ty, m)`.
+    #[inline]
+    pub fn matmul(
+        &self,
+        k: &Kernels,
+        y: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        x_act: Option<&CudaSlice<u8>>,
+        m: u32,
+    ) -> Result<()> {
+        k.gemm_gguf(y, &self.bytes, x, x_act, m, self.n_in as u32, self.n_out as u32, self.ty)
+    }
+
+    /// Gather `n_ids` rows (`[n_ids, n_in]`) directly on GPU from an embedding `QuantWeight`.
+    #[inline]
+    pub fn gather(&self, k: &Kernels, out: &mut CudaSlice<f32>, ids: &CudaSlice<u32>, n_ids: u32) -> Result<()> {
+        k.embed_gather_gguf(out, &self.bytes, ids, self.n_in as u32, n_ids, self.ty)
+    }
+
+    /// True if `m == 1` matmul uses the `ActQ8` `dp4a` fast path when `x_act` is supplied.
+    #[inline]
+    pub fn uses_dp4a(&self) -> bool {
+        (self.n_in % 32 == 0 && matches!(self.ty, GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::MXFP4))
+            || (self.n_in % 256 == 0 && matches!(self.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K))
+    }
+}
+
+/// Load a 1-D norm / bias / scale vector from GGUF (`F32`, `F16`, or `BF16`) as device `CudaSlice<f32>`.
+pub fn load_f32_vec(g: &Gguf, stream: &Arc<CudaStream>, name: &str) -> Result<(CudaSlice<f32>, Vec<f32>)> {
+    let t: &TensorInfo = g.tensor(name)?;
+    let n: usize = t.dims.iter().product::<u64>() as usize;
+    let mut host = vec![0.0f32; n];
+    ops::dequant_gguf_row(t.ty, g.tensor_bytes(t)?, &mut host)
+        .with_context(|| format!("{name}: expected F32/F16/BF16 vector, got {:?}", t.ty))?;
+    let dev = stream.clone_htod(&host)?;
+    Ok((dev, host))
+}
+
+/// Optional 1-D vector loader (returns `Ok(None)` when the tensor is absent).
+pub fn load_opt_f32_vec(g: &Gguf, stream: &Arc<CudaStream>, name: &str) -> Result<Option<CudaSlice<f32>>> {
+    if !g.has_tensor(name) {
+        return Ok(None);
+    }
+    Ok(Some(load_f32_vec(g, stream, name)?.0))
+}

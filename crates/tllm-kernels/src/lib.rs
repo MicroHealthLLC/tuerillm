@@ -74,6 +74,87 @@ mod kernels {
         acc
     }
 
+    /// Max `v` across the 32 lanes of a warp (for activation quantization `amax`).
+    #[inline(always)]
+    unsafe fn warp_max_f32(v: f32) -> f32 {
+        let mut mx = v;
+        let mut off = 16u32;
+        while off > 0 {
+            let other_bits: u32;
+            core::arch::asm!(
+                "shfl.sync.bfly.b32 {o}, {a}, {d}, 0x1f, 0xffffffff;",
+                o = out(reg32) other_bits,
+                a = in(reg32) mx.to_bits(),
+                d = in(reg32) off,
+            );
+            let o = f32::from_bits(other_bits);
+            if o > mx {
+                mx = o;
+            }
+            off >>= 1;
+        }
+        mx
+    }
+
+    /// Sum `v` across the 32 lanes of a warp (i32).
+    #[inline(always)]
+    unsafe fn warp_sum_i32(v: i32) -> i32 {
+        let mut acc = v;
+        let mut off = 16u32;
+        while off > 0 {
+            let other: i32;
+            core::arch::asm!(
+                "shfl.sync.bfly.b32 {o}, {a}, {d}, 0x1f, 0xffffffff;",
+                o = out(reg32) other,
+                a = in(reg32) acc,
+                d = in(reg32) off,
+            );
+            acc += other;
+            off >>= 1;
+        }
+        acc
+    }
+
+    /// Sum `v` across an 8-lane sub-warp (`lane & 7` in `0..8`).
+    #[inline(always)]
+    unsafe fn subwarp8_sum_i32(v: i32) -> i32 {
+        let mut acc = v;
+        let mut off = 4u32;
+        while off > 0 {
+            let other: i32;
+            core::arch::asm!(
+                "shfl.sync.bfly.b32 {o}, {a}, {d}, 0x1f, 0xffffffff;",
+                o = out(reg32) other,
+                a = in(reg32) acc,
+                d = in(reg32) off,
+            );
+            acc += other;
+            off >>= 1;
+        }
+        acc
+    }
+
+    /// Hardware 4-way signed INT8 dot-product accumulate (`dp4a.s32.s32`, sm_61+ / Turing→Blackwell).
+    #[inline(always)]
+    unsafe fn dp4a_s32(a: u32, b: u32, c: i32) -> i32 {
+        let out: i32;
+        core::arch::asm!(
+            "dp4a.s32.s32 {d}, {a}, {b}, {c};",
+            d = out(reg32) out,
+            a = in(reg32) a,
+            b = in(reg32) b,
+            c = in(reg32) c,
+        );
+        out
+    }
+
+    /// Alignment-safe 4-byte little-endian pack (never triggers misaligned `ld.global.u32` on
+    /// 2-byte-aligned GGUF blocks such as 34-byte Q8_0 or 18-byte Q4_0).
+    #[inline(always)]
+    unsafe fn pack4_u8(p: *const u8) -> u32 {
+        (*p as u32) | ((*p.add(1) as u32) << 8) | ((*p.add(2) as u32) << 16) | ((*p.add(3) as u32) << 24)
+    }
+
     /// Tile edge for [`gemm_bf16_f32_tiled`]; launch with a 16×16 block.
     const GEMM_TILE: u32 = 16;
 
@@ -365,6 +446,81 @@ mod kernels {
             if gc < n_out && k < n_in {
                 let off = ((gc * n_in + k) as usize) * 2;
                 (*w.add(off) as u16) | ((*w.add(off + 1) as u16) << 8)
+            } else {
+                0
+            }
+        };
+        let pack = |lo: u16, hi: u16| -> u32 { (lo as u32) | ((hi as u32) << 16) };
+
+        let mut c = [0u32; 4];
+        let kbase = tig * 2;
+        let n_tiles = (n_in + 15) / 16;
+        let mut kt = 0u32;
+        while kt < n_tiles {
+            let k0 = kt * 16;
+            let a = [
+                pack(a_bits(group, k0 + kbase), a_bits(group, k0 + kbase + 1)),
+                pack(a_bits(group + 8, k0 + kbase), a_bits(group + 8, k0 + kbase + 1)),
+                pack(a_bits(group, k0 + kbase + 8), a_bits(group, k0 + kbase + 9)),
+                pack(a_bits(group + 8, k0 + kbase + 8), a_bits(group + 8, k0 + kbase + 9)),
+            ];
+            let b = [
+                pack(b_bits(group, k0 + kbase), b_bits(group, k0 + kbase + 1)),
+                pack(b_bits(group, k0 + kbase + 8), b_bits(group, k0 + kbase + 9)),
+            ];
+            mma_m16n8k16_bf16(&mut c, a, b);
+            kt += 1;
+        }
+
+        let store = |ci: u32, r: u32, cc: u32| {
+            let gr = block_row + r;
+            let gc = block_col + cc;
+            if gr < m && gc < n_out {
+                *y.add((gr * n_out + gc) as usize) = f32::from_bits(ci);
+            }
+        };
+        store(c[0], group, kbase);
+        store(c[1], group, kbase + 1);
+        store(c[2], group + 8, kbase);
+        store(c[3], group + 8, kbase + 1);
+    }
+
+    /// Marlin-style in-register weight-only dequantization Tensor-Core GEMM (`sm_80+`):
+    /// dequantizes ANY compressed GGUF weight format (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`,
+    /// `MXFP4`, `IQ4_NL`, `IQ4_XS`, `FP8`, `F16`, `TQ1_0`, `TQ2_0`, etc.) directly in registers
+    /// into BF16 operands and issues `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`!
+    /// Launch: `block = (32, 1, 1)`, `grid = (ceil(n_out / 8), ceil(m / 16), 1)`.
+    #[cfg(feature = "mma")]
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemm_gguf_mma_f32(
+        y: *mut f32,
+        w: *const u8,
+        x: *const f32,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+        ggml_type: u32,
+    ) {
+        let lane = _thread_idx_x() as u32 & 31;
+        let group = lane >> 2; // 0..7
+        let tig = lane & 3; // 0..3
+        let block_row = _block_idx_y() as u32 * 16;
+        let block_col = _block_idx_x() as u32 * 8;
+        let row_bytes = math::gguf_row_bytes(n_in as usize, ggml_type);
+
+        let a_bits = |r: u32, k: u32| -> u16 {
+            let gr = block_row + r;
+            if gr < m && k < n_in {
+                math::f32_to_bf16_bits(*x.add((gr * n_in + k) as usize))
+            } else {
+                0
+            }
+        };
+        let b_bits = |c: u32, k: u32| -> u16 {
+            let gc = block_col + c;
+            if gc < n_out && k < n_in {
+                let wv = math::dequant_gguf_elem(w.add(gc as usize * row_bytes), k as usize, ggml_type);
+                math::f32_to_bf16_bits(wv)
             } else {
                 0
             }
@@ -1624,7 +1780,6 @@ mod kernels {
         let t = _thread_idx_x() as u32;
         let bd = _block_dim_x() as u32;
         let hd = head_dim as usize;
-        let q_stride = (n_q_heads * head_dim) as usize;
         let kv_stride = (n_kv_heads * head_dim) as usize;
         let kv_h = h * n_kv_heads / n_q_heads;
         let q_off = h as usize * hd; // single query token (ti = 0)
@@ -2239,6 +2394,1559 @@ mod kernels {
         while d < hd {
             *out.add(q_off + d) = acc[d] * inv;
             d += 1;
+        }
+    }
+
+    // ==================================================================================
+    // Multi-bit GGUF Kernels (`dp4a` + universal GGUF GEMV / batched b8 / reg GEMM / gather)
+    // ==================================================================================
+
+    /// Quantize `n_blocks` 32-element slices of `x` into 40-byte `ActQ8` blocks:
+    /// `[d: f32 (0..4), sum_q: i32 (4..8), qs: [i8; 32] (8..40)]`.
+    /// Launch: `block = (256, 1, 1)` (8 warps = 8 blocks/CTA), `grid = (ceil(n_blocks/8), 1, 1)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn quantize_act_q8_f32(out_act: *mut u8, x: *const f32, n_blocks: u32) {
+        let t = _thread_idx_x() as u32;
+        let wid = t >> 5;
+        let lane = t & 31;
+        let blk = _block_idx_x() as u32 * 8 + wid;
+        if blk >= n_blocks {
+            return;
+        }
+        let v = *x.add((blk * 32 + lane) as usize);
+        let av = if v < 0.0 { -v } else { v };
+        let amax = warp_max_f32(av);
+        let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+        let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        let sc = v * id;
+        let mut qi = if sc >= 0.0 { (sc + 0.5) as i32 } else { (sc - 0.5) as i32 };
+        if qi > 127 {
+            qi = 127;
+        } else if qi < -127 {
+            qi = -127;
+        }
+        let sum_q = warp_sum_i32(qi);
+        let dst = out_act.add(blk as usize * 40);
+        if lane == 0 {
+            let db = d.to_le_bytes();
+            let sb = sum_q.to_le_bytes();
+            *dst = db[0];
+            *dst.add(1) = db[1];
+            *dst.add(2) = db[2];
+            *dst.add(3) = db[3];
+            *dst.add(4) = sb[0];
+            *dst.add(5) = sb[1];
+            *dst.add(6) = sb[2];
+            *dst.add(7) = sb[3];
+        }
+        *dst.add(8 + lane as usize) = (qi as i8) as u8;
+    }
+
+    /// Reduce 8 warp accumulators (`sub_lane == 0` holds per-subwarp sums on lanes 0,8,16,24)
+    /// into `y[o]`. Shared scratch `red` must have at least 8 `f32` slots.
+    #[inline(always)]
+    unsafe fn finish_dp4a_gemv_row(y: *mut f32, o: u32, t: u32, wid: u32, lane: u32, sub_lane: u32, acc: f32) {
+        let v = if sub_lane == 0 { acc } else { 0.0 };
+        let wsum = warp_sum_f32(v);
+        let red = smem_f32();
+        if lane == 0 {
+            *red.add(wid as usize) = wsum;
+        }
+        _syncthreads();
+        if t == 0 {
+            let mut tot = 0.0f32;
+            let mut i = 0usize;
+            while i < 8 {
+                tot += *red.add(i);
+                i += 1;
+            }
+            *y.add(o as usize) = tot;
+        }
+    }
+
+    /// Hardware `dp4a` Q8_0 GEMV against pre-quantized `ActQ8` (`x_act`): 8 lanes per 32-element
+    /// block (4 blocks = 128 weights per warp step, 1024 weights per CTA step). Launch `grid_rows(n_out)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemv_q8_0_dp4a_f32(
+        y: *mut f32,
+        w: *const u8,
+        x_act: *const u8,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        let o = _block_idx_x() as u32;
+        if o >= n_out {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let wid = t >> 5;
+        let lane = t & 31;
+        let sub = lane >> 3; // 0..4
+        let sub_lane = lane & 7; // 0..8
+        let nblk = n_in / 32;
+        let wrow = w.add(o as usize * nblk as usize * 34);
+        let mut acc = 0.0f32;
+        let mut base_blk = wid * 4;
+        while base_blk < nblk {
+            let blk = base_blk + sub;
+            let dp = if blk < nblk {
+                let wb = wrow.add(blk as usize * 34 + 2 + sub_lane as usize * 4);
+                let xb = x_act.add(blk as usize * 40 + 8 + sub_lane as usize * 4);
+                dp4a_s32(pack4_u8(wb), pack4_u8(xb), 0)
+            } else {
+                0
+            };
+            let dp_blk = subwarp8_sum_i32(dp);
+            if sub_lane == 0 && blk < nblk {
+                let wblk = wrow.add(blk as usize * 34);
+                let xblk = x_act.add(blk as usize * 40);
+                let dw = math::f16_to_f32(*wblk, *wblk.add(1));
+                let dx = f32::from_le_bytes([*xblk, *xblk.add(1), *xblk.add(2), *xblk.add(3)]);
+                acc += dw * dx * (dp_blk as f32);
+            }
+            base_blk += 32;
+        }
+        finish_dp4a_gemv_row(y, o, t, wid, lane, sub_lane, acc);
+    }
+
+    /// Hardware `dp4a` Q4_0 GEMV against `ActQ8` (`x_act`): 8 lanes per 32-element block,
+    /// exact `-8 * sum_q` zero-point compensation. Launch `grid_rows(n_out)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemv_q4_0_dp4a_f32(
+        y: *mut f32,
+        w: *const u8,
+        x_act: *const u8,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        let o = _block_idx_x() as u32;
+        if o >= n_out {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let wid = t >> 5;
+        let lane = t & 31;
+        let sub = lane >> 3;
+        let sub_lane = lane & 7;
+        let nblk = n_in / 32;
+        let wrow = w.add(o as usize * nblk as usize * 18);
+        let mut acc = 0.0f32;
+        let mut base_blk = wid * 4;
+        while base_blk < nblk {
+            let blk = base_blk + sub;
+            let dp = if blk < nblk {
+                let qs = wrow.add(blk as usize * 18 + 2);
+                let w4 = if sub_lane < 4 {
+                    pack4_u8(qs.add(sub_lane as usize * 4)) & 0x0f0f_0f0f
+                } else {
+                    (pack4_u8(qs.add((sub_lane as usize - 4) * 4)) >> 4) & 0x0f0f_0f0f
+                };
+                let xb = x_act.add(blk as usize * 40 + 8 + sub_lane as usize * 4);
+                dp4a_s32(w4, pack4_u8(xb), 0)
+            } else {
+                0
+            };
+            let dp_blk = subwarp8_sum_i32(dp);
+            if sub_lane == 0 && blk < nblk {
+                let wblk = wrow.add(blk as usize * 18);
+                let xblk = x_act.add(blk as usize * 40);
+                let dw = math::f16_to_f32(*wblk, *wblk.add(1));
+                let dx = f32::from_le_bytes([*xblk, *xblk.add(1), *xblk.add(2), *xblk.add(3)]);
+                let sum_q = i32::from_le_bytes([*xblk.add(4), *xblk.add(5), *xblk.add(6), *xblk.add(7)]);
+                acc += dw * dx * ((dp_blk - 8 * sum_q) as f32);
+            }
+            base_blk += 32;
+        }
+        finish_dp4a_gemv_row(y, o, t, wid, lane, sub_lane, acc);
+    }
+
+    /// Hardware `dp4a` Q4_K GEMV against `ActQ8` (`x_act`): 8 lanes per 32-element sub-block
+    /// (`n_in` multiple of 256), exact `-dmin * m * sum_q` asymmetric compensation.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemv_q4_k_dp4a_f32(
+        y: *mut f32,
+        w: *const u8,
+        x_act: *const u8,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        let o = _block_idx_x() as u32;
+        if o >= n_out {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let wid = t >> 5;
+        let lane = t & 31;
+        let sub = lane >> 3;
+        let sub_lane = lane & 7;
+        let nblk = n_in / 32; // 8 sub-blocks per 256-elem Q4_K super-block
+        let wrow = w.add(o as usize * (n_in as usize / 256) * 144);
+        let mut acc = 0.0f32;
+        let mut base_blk = wid * 4;
+        while base_blk < nblk {
+            let blk = base_blk + sub;
+            let dp = if blk < nblk {
+                let sb = (blk >> 3) as usize;
+                let is = (blk & 7) as usize;
+                let chunk = is >> 1;
+                let high = (is & 1) != 0;
+                let raw4 = pack4_u8(wrow.add(sb * 144 + 16 + chunk * 32 + sub_lane as usize * 4));
+                let w4 = if high { (raw4 >> 4) & 0x0f0f_0f0f } else { raw4 & 0x0f0f_0f0f };
+                let xb = x_act.add(blk as usize * 40 + 8 + sub_lane as usize * 4);
+                dp4a_s32(w4, pack4_u8(xb), 0)
+            } else {
+                0
+            };
+            let dp_blk = subwarp8_sum_i32(dp);
+            if sub_lane == 0 && blk < nblk {
+                let sb = (blk >> 3) as usize;
+                let is = (blk & 7) as usize;
+                let wsb = wrow.add(sb * 144);
+                let d = math::f16_to_f32(*wsb, *wsb.add(1));
+                let dmin = math::f16_to_f32(*wsb.add(2), *wsb.add(3));
+                let (sc, m) = math::scale_min_k4_ptr(wsb.add(4), is);
+                let xblk = x_act.add(blk as usize * 40);
+                let dx = f32::from_le_bytes([*xblk, *xblk.add(1), *xblk.add(2), *xblk.add(3)]);
+                let sum_q = i32::from_le_bytes([*xblk.add(4), *xblk.add(5), *xblk.add(6), *xblk.add(7)]);
+                acc += dx * (d * (sc as f32) * (dp_blk as f32) - dmin * (m as f32) * (sum_q as f32));
+            }
+            base_blk += 32;
+        }
+        finish_dp4a_gemv_row(y, o, t, wid, lane, sub_lane, acc);
+    }
+
+    #[inline(always)]
+    fn pack4_i8(b0: i8, b1: i8, b2: i8, b3: i8) -> u32 {
+        (b0 as u8 as u32) | ((b1 as u8 as u32) << 8) | ((b2 as u8 as u32) << 16) | ((b3 as u8 as u32) << 24)
+    }
+
+    /// Lossless hardware `dp4a` MXFP4 GEMV against `ActQ8` (`x_act`): scales E2M1 codepoints by 2
+    /// into exact `i8` integers (`[-12, +12]`), executes 4-way `dp4a.s32.s32`, and applies
+    /// `0.5 * e8m0` post-scale per 32-element block. Launch `grid_rows(n_out)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemv_mxfp4_dp4a_f32(
+        y: *mut f32,
+        w: *const u8,
+        x_act: *const u8,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        let o = _block_idx_x() as u32;
+        if o >= n_out {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let wid = t >> 5;
+        let lane = t & 31;
+        let sub = lane >> 3;
+        let sub_lane = lane & 7;
+        let nblk = n_in / 32;
+        let wrow = w.add(o as usize * nblk as usize * 17);
+        let mut acc = 0.0f32;
+        let mut base_blk = wid * 4;
+        while base_blk < nblk {
+            let blk = base_blk + sub;
+            let dp = if blk < nblk {
+                let qs = wrow.add(blk as usize * 17 + 1);
+                let w4 = if sub_lane < 4 {
+                    let off = sub_lane as usize * 4;
+                    pack4_i8(
+                        math::MXFP4_X2_I8[(*qs.add(off) & 0x0f) as usize],
+                        math::MXFP4_X2_I8[(*qs.add(off + 1) & 0x0f) as usize],
+                        math::MXFP4_X2_I8[(*qs.add(off + 2) & 0x0f) as usize],
+                        math::MXFP4_X2_I8[(*qs.add(off + 3) & 0x0f) as usize],
+                    )
+                } else {
+                    let off = (sub_lane as usize - 4) * 4;
+                    pack4_i8(
+                        math::MXFP4_X2_I8[(*qs.add(off) >> 4) as usize],
+                        math::MXFP4_X2_I8[(*qs.add(off + 1) >> 4) as usize],
+                        math::MXFP4_X2_I8[(*qs.add(off + 2) >> 4) as usize],
+                        math::MXFP4_X2_I8[(*qs.add(off + 3) >> 4) as usize],
+                    )
+                };
+                let xb = x_act.add(blk as usize * 40 + 8 + sub_lane as usize * 4);
+                dp4a_s32(w4, pack4_u8(xb), 0)
+            } else {
+                0
+            };
+            let dp_blk = subwarp8_sum_i32(dp);
+            if sub_lane == 0 && blk < nblk {
+                let dw = 0.5 * math::e8m0_to_f32(*wrow.add(blk as usize * 17));
+                let xblk = x_act.add(blk as usize * 40);
+                let dx = f32::from_le_bytes([*xblk, *xblk.add(1), *xblk.add(2), *xblk.add(3)]);
+                acc += dw * dx * (dp_blk as f32);
+            }
+            base_blk += 32;
+        }
+        finish_dp4a_gemv_row(y, o, t, wid, lane, sub_lane, acc);
+    }
+
+    /// Hardware `dp4a` Q5_0 GEMV against `ActQ8` (`x_act`). Launch `grid_rows(n_out)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemv_q5_0_dp4a_f32(
+        y: *mut f32,
+        w: *const u8,
+        x_act: *const u8,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        let o = _block_idx_x() as u32;
+        if o >= n_out {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let wid = t >> 5;
+        let lane = t & 31;
+        let sub = lane >> 3;
+        let sub_lane = lane & 7;
+        let nblk = n_in / 32;
+        let wrow = w.add(o as usize * nblk as usize * 22);
+        let mut acc = 0.0f32;
+        let mut base_blk = wid * 4;
+        while base_blk < nblk {
+            let blk = base_blk + sub;
+            let dp = if blk < nblk {
+                let wblk = wrow.add(blk as usize * 22);
+                let qh = u32::from_le_bytes([*wblk.add(2), *wblk.add(3), *wblk.add(4), *wblk.add(5)]);
+                let qs = wblk.add(6);
+                let j0 = (sub_lane * 4) as usize;
+                let mut q = [0i8; 4];
+                let mut k = 0usize;
+                while k < 4 {
+                    let j = j0 + k;
+                    let qb = *qs.add(j & 15);
+                    let ql = if j < 16 { qb & 0x0f } else { qb >> 4 };
+                    let hb = (((qh >> j) & 1) as u8) << 4;
+                    q[k] = ((ql | hb) as i32 - 16) as i8;
+                    k += 1;
+                }
+                let w4 = pack4_i8(q[0], q[1], q[2], q[3]);
+                let xb = x_act.add(blk as usize * 40 + 8 + j0);
+                dp4a_s32(w4, pack4_u8(xb), 0)
+            } else {
+                0
+            };
+            let dp_blk = subwarp8_sum_i32(dp);
+            if sub_lane == 0 && blk < nblk {
+                let wblk = wrow.add(blk as usize * 22);
+                let xblk = x_act.add(blk as usize * 40);
+                let dw = math::f16_to_f32(*wblk, *wblk.add(1));
+                let dx = f32::from_le_bytes([*xblk, *xblk.add(1), *xblk.add(2), *xblk.add(3)]);
+                acc += dw * dx * (dp_blk as f32);
+            }
+            base_blk += 32;
+        }
+        finish_dp4a_gemv_row(y, o, t, wid, lane, sub_lane, acc);
+    }
+
+    /// Hardware `dp4a` Q5_K GEMV against `ActQ8` (`x_act`, `n_in` multiple of 256).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemv_q5_k_dp4a_f32(
+        y: *mut f32,
+        w: *const u8,
+        x_act: *const u8,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        let o = _block_idx_x() as u32;
+        if o >= n_out {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let wid = t >> 5;
+        let lane = t & 31;
+        let sub = lane >> 3;
+        let sub_lane = lane & 7;
+        let nblk = n_in / 32;
+        let wrow = w.add(o as usize * (n_in as usize / 256) * 176);
+        let mut acc = 0.0f32;
+        let mut base_blk = wid * 4;
+        while base_blk < nblk {
+            let blk = base_blk + sub;
+            let dp = if blk < nblk {
+                let sb = (blk >> 3) as usize;
+                let is = (blk & 7) as usize;
+                let chunk = is >> 1;
+                let high = (is & 1) != 0;
+                let wsb = wrow.add(sb * 176);
+                let l0 = (sub_lane * 4) as usize;
+                let mut q = [0i8; 4];
+                let mut k = 0usize;
+                while k < 4 {
+                    let l = l0 + k;
+                    let hb = ((*wsb.add(16 + l) >> is) & 1) << 4;
+                    let qb = *wsb.add(48 + chunk * 32 + l);
+                    let ql = if high { qb >> 4 } else { qb & 0x0f };
+                    q[k] = (ql | hb) as i8;
+                    k += 1;
+                }
+                let w4 = pack4_i8(q[0], q[1], q[2], q[3]);
+                let xb = x_act.add(blk as usize * 40 + 8 + l0);
+                dp4a_s32(w4, pack4_u8(xb), 0)
+            } else {
+                0
+            };
+            let dp_blk = subwarp8_sum_i32(dp);
+            if sub_lane == 0 && blk < nblk {
+                let sb = (blk >> 3) as usize;
+                let is = (blk & 7) as usize;
+                let wsb = wrow.add(sb * 176);
+                let d = math::f16_to_f32(*wsb, *wsb.add(1));
+                let dmin = math::f16_to_f32(*wsb.add(2), *wsb.add(3));
+                let (sc, m) = math::scale_min_k4_ptr(wsb.add(4), is);
+                let xblk = x_act.add(blk as usize * 40);
+                let dx = f32::from_le_bytes([*xblk, *xblk.add(1), *xblk.add(2), *xblk.add(3)]);
+                let sum_q = i32::from_le_bytes([*xblk.add(4), *xblk.add(5), *xblk.add(6), *xblk.add(7)]);
+                acc += dx * (d * (sc as f32) * (dp_blk as f32) - dmin * (m as f32) * (sum_q as f32));
+            }
+            base_blk += 32;
+        }
+        finish_dp4a_gemv_row(y, o, t, wid, lane, sub_lane, acc);
+    }
+
+    /// Hardware `dp4a` Q6_K GEMV against `ActQ8` (`x_act`, `n_in` multiple of 256): folds the two
+    /// 16-element `i8` sub-scales inside each 32-element sub-warp before reducing.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemv_q6_k_dp4a_f32(
+        y: *mut f32,
+        w: *const u8,
+        x_act: *const u8,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        let o = _block_idx_x() as u32;
+        if o >= n_out {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let wid = t >> 5;
+        let lane = t & 31;
+        let sub = lane >> 3;
+        let sub_lane = lane & 7;
+        let nblk = n_in / 32;
+        let wrow = w.add(o as usize * (n_in as usize / 256) * 210);
+        let mut acc = 0.0f32;
+        let mut base_blk = wid * 4;
+        while base_blk < nblk {
+            let blk = base_blk + sub;
+            let dp_scaled = if blk < nblk {
+                let sb = (blk >> 3) as usize;
+                let is = (blk & 7) as usize;
+                let half_idx = is >> 2;
+                let q_grp = is & 3;
+                let wsb = wrow.add(sb * 210);
+                let l0 = (sub_lane * 4) as usize;
+                let mut q = [0i8; 4];
+                let mut k = 0usize;
+                while k < 4 {
+                    let l = l0 + k;
+                    let ql_b = *wsb.add(half_idx * 64 + (q_grp & 1) * 32 + l);
+                    let low4 = if q_grp < 2 { ql_b & 0x0f } else { ql_b >> 4 };
+                    let high2 = ((*wsb.add(128 + half_idx * 32 + l) >> (2 * q_grp)) & 3) << 4;
+                    q[k] = ((low4 | high2) as i32 - 32) as i8;
+                    k += 1;
+                }
+                let w4 = pack4_i8(q[0], q[1], q[2], q[3]);
+                let xb = x_act.add(blk as usize * 40 + 8 + l0);
+                let dp = dp4a_s32(w4, pack4_u8(xb), 0);
+                let sc_idx = 2 * is + if sub_lane < 4 { 0 } else { 1 };
+                let sc = *wsb.add(192 + sc_idx) as i8 as i32;
+                dp * sc
+            } else {
+                0
+            };
+            let dp_blk = subwarp8_sum_i32(dp_scaled);
+            if sub_lane == 0 && blk < nblk {
+                let sb = (blk >> 3) as usize;
+                let wsb = wrow.add(sb * 210);
+                let d = math::f16_to_f32(*wsb.add(208), *wsb.add(209));
+                let xblk = x_act.add(blk as usize * 40);
+                let dx = f32::from_le_bytes([*xblk, *xblk.add(1), *xblk.add(2), *xblk.add(3)]);
+                acc += d * dx * (dp_blk as f32);
+            }
+            base_blk += 32;
+        }
+        finish_dp4a_gemv_row(y, o, t, wid, lane, sub_lane, acc);
+    }
+
+    /// Universal multi-bit GGUF GEMV (`m = 1`): 256 threads cooperate per output row `o`
+    /// (`grid = n_out, block = 256`), dequantizing in registers for ANY `ggml_type`
+    /// (`F32`, `F16`, `BF16`, `FP8`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`,
+    /// `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`, `IQ4_NL`, `IQ4_XS`, `MXFP4`).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemv_gguf_f32(
+        y: *mut f32,
+        w: *const u8,
+        x: *const f32,
+        n_in: u32,
+        n_out: u32,
+        ggml_type: u32,
+    ) {
+        let o = _block_idx_x() as u32;
+        if o >= n_out {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let row_bytes = math::gguf_row_bytes(n_in as usize, ggml_type);
+        let wrow = w.add(o as usize * row_bytes);
+        let mut acc = 0.0f32;
+        let mut e = t;
+        while e < n_in {
+            acc += math::dequant_gguf_elem(wrow, e as usize, ggml_type) * *x.add(e as usize);
+            e += bd;
+        }
+        let lane = t & 31;
+        let wid = t >> 5;
+        let wsum = warp_sum_f32(acc);
+        let red = smem_f32();
+        if lane == 0 {
+            *red.add(wid as usize) = wsum;
+        }
+        _syncthreads();
+        if t == 0 {
+            let n_warps = (bd >> 5) as usize;
+            let mut tot = 0.0f32;
+            let mut i = 0usize;
+            while i < n_warps {
+                tot += *red.add(i);
+                i += 1;
+            }
+            *y.add(o as usize) = tot;
+        }
+    }
+
+    /// Universal continuous-batching small-m (`rows <= 8`) GGUF GEMM: reads each compressed
+    /// weight element ONCE and fans it across up to 8 active user sequences in registers.
+    /// Launch: `grid = n_out, block = 256`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemm_gguf_b8_f32(
+        y: *mut f32,
+        w: *const u8,
+        x: *const f32,
+        row_off: u32,
+        rows: u32,
+        n_in: u32,
+        n_out: u32,
+        ggml_type: u32,
+    ) {
+        const M: usize = 8;
+        let o = _block_idx_x() as u32;
+        if o >= n_out {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let row_bytes = math::gguf_row_bytes(n_in as usize, ggml_type);
+        let wrow = w.add(o as usize * row_bytes);
+        let ni = n_in as usize;
+        let xoff = row_off as usize * ni;
+        let mut acc = [0.0f32; M];
+        let mut e = t;
+        while e < n_in {
+            let wv = math::dequant_gguf_elem(wrow, e as usize, ggml_type);
+            let mut b = 0usize;
+            while b < M {
+                if (b as u32) < rows {
+                    acc[b] += wv * *x.add(xoff + b * ni + e as usize);
+                }
+                b += 1;
+            }
+            e += bd;
+        }
+        let red = smem_f32();
+        let bdu = bd as usize;
+        let yoff = row_off as usize * n_out as usize;
+        let mut b = 0usize;
+        while b < M {
+            *red.add(b * bdu + t as usize) = acc[b];
+            b += 1;
+        }
+        _syncthreads();
+        let mut step = bd >> 1;
+        while step > 0 {
+            if t < step {
+                let mut b = 0usize;
+                while b < M {
+                    *red.add(b * bdu + t as usize) += *red.add(b * bdu + (t + step) as usize);
+                    b += 1;
+                }
+            }
+            _syncthreads();
+            step >>= 1;
+        }
+        if t == 0 {
+            let mut b = 0usize;
+            while b < M {
+                if (b as u32) < rows {
+                    *y.add(yoff + b * n_out as usize + o as usize) = *red.add(b * bdu);
+                }
+                b += 1;
+            }
+        }
+    }
+
+    /// Universal 64×64 register-blocked prefill GEMM (`m > 8`) for ANY `ggml_type`: stages
+    /// compressed weights into shared memory via in-register dequant and computes 4×4 micro-tiles.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemm_gguf_reg_f32(
+        y: *mut f32,
+        w: *const u8,
+        x: *const f32,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+        ggml_type: u32,
+    ) {
+        let row_bytes = math::gguf_row_bytes(n_in as usize, ggml_type);
+        gemm_reg_core(y, x, m, n_in, n_out, |sb, tid, k0, block_col| {
+            let mut i = 0u32;
+            while i < 4 {
+                let idx = tid + i * 256;
+                let kk = idx / RB_BN;
+                let c = idx % RB_BN;
+                let gc = block_col + c;
+                let gk = k0 + kk;
+                *sb.add(idx as usize) = if gc < n_out && gk < n_in {
+                    math::dequant_gguf_elem(w.add(gc as usize * row_bytes), gk as usize, ggml_type)
+                } else {
+                    0.0
+                };
+                i += 1;
+            }
+        });
+    }
+
+    /// Gather `n_ids` token embedding rows (`dim` wide) directly from a compressed GGUF
+    /// `token_embd.weight` table of ANY `ggml_type`. Launch `grid(n_ids * dim)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn embed_gather_gguf_f32(
+        out: *mut f32,
+        table: *const u8,
+        ids: *const u32,
+        dim: u32,
+        n_ids: u32,
+        ggml_type: u32,
+    ) {
+        let i = gid();
+        if i >= n_ids * dim {
+            return;
+        }
+        let r = (i / dim) as usize;
+        let c = (i % dim) as usize;
+        let id = *ids.add(r) as usize;
+        let row_bytes = math::gguf_row_bytes(dim as usize, ggml_type);
+        *out.add(i as usize) = math::dequant_gguf_elem(table.add(id * row_bytes), c, ggml_type);
+    }
+
+    /// Fused decode (`m = 1`) gated FFN (`out[j] = act(<wgate[j], x>) * <wup[j], x>`) supporting
+    /// heterogeneous per-tensor GGUF quant types (`gate_type` and `up_type` may differ in `UD-*`!)
+    /// and activation `act_kind`: `0 = silu`, `1 = gelu_tanh`, `2 = sqrelu`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn ffn_gate_up_gguf_f32(
+        out: *mut f32,
+        wgate: *const u8,
+        wup: *const u8,
+        x: *const f32,
+        n_in: u32,
+        n_out: u32,
+        gate_type: u32,
+        up_type: u32,
+        act_kind: u32,
+    ) {
+        let j = _block_idx_x() as u32;
+        if j >= n_out {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let lane = t & 31;
+        let wid = t >> 5;
+        let g_row = wgate.add(j as usize * math::gguf_row_bytes(n_in as usize, gate_type));
+        let u_row = wup.add(j as usize * math::gguf_row_bytes(n_in as usize, up_type));
+        let mut ag = 0.0f32;
+        let mut au = 0.0f32;
+        let mut e = t;
+        while e < n_in {
+            let xv = *x.add(e as usize);
+            ag += math::dequant_gguf_elem(g_row, e as usize, gate_type) * xv;
+            au += math::dequant_gguf_elem(u_row, e as usize, up_type) * xv;
+            e += bd;
+        }
+        let sg = warp_sum_f32(ag);
+        let su = warp_sum_f32(au);
+        let red = smem_f32();
+        if lane == 0 {
+            *red.add(wid as usize) = sg;
+            *red.add(8 + wid as usize) = su;
+        }
+        _syncthreads();
+        if t == 0 {
+            let mut g = 0.0f32;
+            let mut u = 0.0f32;
+            let mut i = 0usize;
+            while i < 8 {
+                g += *red.add(i);
+                u += *red.add(8 + i);
+                i += 1;
+            }
+            let act_g = match act_kind {
+                1 => math::gelu_tanh_one(g),
+                2 => math::squared_relu_clamped_one(g, 0.0),
+                _ => math::silu_one(g),
+            };
+            *out.add(j as usize) = act_g * u;
+        }
+    }
+
+    // ==================================================================================
+    // Universal Architecture Kernels (Bias, LayerNorm, Partial NORM/NEOX RoPE, Argmax)
+    // ==================================================================================
+
+    /// Add 1-D bias `bias[0..dim]` across each of `n_rows` rows of `x[n_rows, dim]` in place.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn bias_add_rows_f32(x: *mut f32, bias: *const f32, n_rows: u32, dim: u32) {
+        let i = gid();
+        if i >= n_rows * dim {
+            return;
+        }
+        let c = (i % dim) as usize;
+        *x.add(i as usize) += *bias.add(c);
+    }
+
+    /// Standard mean+variance LayerNorm per row (`n_rows × dim`), with weight `w` and optional
+    /// bias `b` (pass null pointer if no bias). Launch `grid_rows(n_rows)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn layer_norm_f32(
+        out: *mut f32,
+        x: *const f32,
+        w: *const f32,
+        b: *const f32,
+        eps: f32,
+        n_rows: u32,
+        dim: u32,
+    ) {
+        let r = _block_idx_x() as u32;
+        if r >= n_rows {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let lane = t & 31;
+        let wid = t >> 5;
+        let base = (r * dim) as usize;
+        let mut sum = 0.0f32;
+        let mut j = t;
+        while j < dim {
+            sum += *x.add(base + j as usize);
+            j += bd;
+        }
+        let wsum = warp_sum_f32(sum);
+        let red = smem_f32();
+        if lane == 0 {
+            *red.add(wid as usize) = wsum;
+        }
+        _syncthreads();
+        if t == 0 {
+            let mut tot = 0.0f32;
+            let mut i = 0usize;
+            while i < 8 {
+                tot += *red.add(i);
+                i += 1;
+            }
+            *red.add(16) = tot / (dim as f32);
+        }
+        _syncthreads();
+        let mean = *red.add(16);
+        let mut vsum = 0.0f32;
+        let mut j = t;
+        while j < dim {
+            let d = *x.add(base + j as usize) - mean;
+            vsum += d * d;
+            j += bd;
+        }
+        let wvar = warp_sum_f32(vsum);
+        if lane == 0 {
+            *red.add(wid as usize) = wvar;
+        }
+        _syncthreads();
+        if t == 0 {
+            let mut tot = 0.0f32;
+            let mut i = 0usize;
+            while i < 8 {
+                tot += *red.add(i);
+                i += 1;
+            }
+            *red.add(17) = math::rms_scale(tot, dim as f32, eps);
+        }
+        _syncthreads();
+        let inv_std = *red.add(17);
+        let has_b = !(b as usize == 0);
+        let mut j = t;
+        while j < dim {
+            let ju = j as usize;
+            let bias_v = if has_b { *b.add(ju) } else { 0.0 };
+            *out.add(base + ju) = (*x.add(base + ju) - mean) * inv_std * *w.add(ju) + bias_v;
+            j += bd;
+        }
+    }
+
+    /// Unified in-place RoPE supporting partial rotary dimensions (`rope_dim <= head_dim`) and
+    /// both NORM (`neox == 0`, pairs `(2k, 2k+1)`) and NEOX (`neox != 0`, pairs `(k, k + rope_dim/2)`).
+    /// `cos`/`sin` have shape `[n_tokens, rope_dim/2]`. Launch `grid(n_tokens * n_heads * (rope_dim/2))`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn rope_partial_f32(
+        x: *mut f32,
+        cos: *const f32,
+        sin: *const f32,
+        n_tokens: u32,
+        n_heads: u32,
+        head_dim: u32,
+        rope_dim: u32,
+        neox: u32,
+    ) {
+        let half = rope_dim / 2;
+        let i = gid();
+        if i >= n_tokens * n_heads * half {
+            return;
+        }
+        let per_tok = n_heads * half;
+        let tok = i / per_tok;
+        let rem = i % per_tok;
+        let h = rem / half;
+        let k = rem % half;
+        let base = (tok * n_heads * head_dim + h * head_dim) as usize;
+        let (d0, d1) = if neox != 0 {
+            (base + k as usize, base + (k + half) as usize)
+        } else {
+            (base + (2 * k) as usize, base + (2 * k + 1) as usize)
+        };
+        let cs = (tok * half + k) as usize;
+        let (y0, y1) = math::rope_pair(*x.add(d0), *x.add(d1), *cos.add(cs), *sin.add(cs));
+        *x.add(d0) = y0;
+        *x.add(d1) = y1;
+    }
+
+    /// Parallel on-GPU greedy argmax per row (`logits` is `[n_rows, vocab]`, writes `out_ids[n_rows]`).
+    /// Eliminates multi-megabyte host logit transfers during greedy decoding. Launch `grid_rows(n_rows)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn argmax_rows_f32(out_ids: *mut u32, logits: *const f32, n_rows: u32, vocab: u32) {
+        let r = _block_idx_x() as u32;
+        if r >= n_rows {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let row = logits.add(r as usize * vocab as usize);
+        let mut best_v = f32::NEG_INFINITY;
+        let mut best_i = 0u32;
+        let mut j = t;
+        while j < vocab {
+            let v = *row.add(j as usize);
+            if v > best_v {
+                best_v = v;
+                best_i = j;
+            }
+            j += bd;
+        }
+        let sm = smem_f32();
+        let vals = sm;
+        let idxs = sm.add(bd as usize) as *mut u32;
+        *vals.add(t as usize) = best_v;
+        *idxs.add(t as usize) = best_i;
+        _syncthreads();
+        let mut step = bd >> 1;
+        while step > 0 {
+            if t < step {
+                let tu = t as usize;
+                let su = (t + step) as usize;
+                let va = *vals.add(tu);
+                let vb = *vals.add(su);
+                let ia = *idxs.add(tu);
+                let ib = *idxs.add(su);
+                if vb > va || (vb == va && ib < ia) {
+                    *vals.add(tu) = vb;
+                    *idxs.add(tu) = ib;
+                }
+            }
+            _syncthreads();
+            step >>= 1;
+        }
+        if t == 0 {
+            *out_ids.add(r as usize) = *idxs.add(0);
+        }
+    }
+
+    // ==================================================================================
+    // GPU Paged KV Cache Kernels (`F16` = 0, `BF16` = 1, `FP8_E4M3` = 2)
+    // ==================================================================================
+
+    /// Scatter `n_tokens` newly computed `K` and `V` rows (`[n_tokens, kv_dim]`, `kv_dim = n_kv_heads * head_dim`)
+    /// into physical paged KV pools `k_pool` / `v_pool` (`[num_blocks * block_size, kv_dim]`)
+    /// at physical token slot indices `slots[0..n_tokens] = block_id * block_size + offset`.
+    /// Launch `grid(n_tokens * kv_dim)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn paged_kv_write_f32(
+        k_pool: *mut u8,
+        v_pool: *mut u8,
+        src_k: *const f32,
+        src_v: *const f32,
+        slots: *const u32,
+        n_tokens: u32,
+        kv_dim: u32,
+        kv_dtype: u32,
+    ) {
+        let i = gid();
+        if i >= n_tokens * kv_dim {
+            return;
+        }
+        let tok = (i / kv_dim) as usize;
+        let d = (i % kv_dim) as usize;
+        let slot = *slots.add(tok) as usize;
+        let dst_idx = slot * kv_dim as usize + d;
+        math::write_kv_elem(k_pool, dst_idx, *src_k.add(i as usize), kv_dtype);
+        math::write_kv_elem(v_pool, dst_idx, *src_v.add(i as usize), kv_dtype);
+    }
+
+    /// Multi-sequence batched PagedAttention decode (`m = B` sequences, 1 query token each):
+    /// `block_tables` has shape `[B, max_blocks_per_seq]`, `seq_lens[b]` is total valid KV length
+    /// (including the new decode token at `pos = seq_lens[b] - 1`). Supports `F16`/`BF16`/`FP8` KV,
+    /// GQA/MQA, sliding `window` (`0` = global), and attention logit `softcap` (`0.0` = none).
+    /// Launch: `grid = (B * n_q_heads, 1, 1)`, `block = (128, 1, 1)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn paged_attn_decode_f32(
+        out: *mut f32,
+        q: *const f32,
+        k_pool: *const u8,
+        v_pool: *const u8,
+        block_tables: *const u32,
+        seq_lens: *const u32,
+        max_blocks_per_seq: u32,
+        block_size: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        window: u32,
+        softcap: f32,
+        kv_dtype: u32,
+    ) {
+        let g = _block_idx_x() as u32;
+        let b = g / n_q_heads;
+        let h = g % n_q_heads;
+        let seq_len = *seq_lens.add(b as usize);
+        if seq_len == 0 {
+            return;
+        }
+        let p = seq_len - 1;
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let hd = head_dim as usize;
+        let kv_stride = (n_kv_heads * head_dim) as usize;
+        let kv_h = h * n_kv_heads / n_q_heads;
+        let q_off = (b * n_q_heads + h) as usize * hd;
+        let kv_base = kv_h as usize * hd;
+        let btable = block_tables.add(b as usize * max_blocks_per_seq as usize);
+        let start = if window > 0 && seq_len > window { seq_len - window } else { 0 };
+
+        let sm = smem_f32();
+        let acc = sm;
+        let red = sm.add(hd);
+        let wbuf = sm.add(hd + bd as usize);
+        let mstate = sm.add(hd + 2 * bd as usize);
+        let lstate = sm.add(hd + 2 * bd as usize + 1);
+        let mut d = t as usize;
+        while d < hd {
+            *acc.add(d) = 0.0;
+            d += bd as usize;
+        }
+        if t == 0 {
+            *mstate = f32::NEG_INFINITY;
+            *lstate = 0.0;
+        }
+        _syncthreads();
+
+        let mut tile = start;
+        while tile <= p {
+            let j = tile + t;
+            let s = if j <= p {
+                let phys_blk = *btable.add((j / block_size) as usize) as usize;
+                let blk_off = (j % block_size) as usize;
+                let slot = phys_blk * block_size as usize + blk_off;
+                let kv_off = slot * kv_stride + kv_base;
+                let mut dot = 0.0f32;
+                let mut d = 0usize;
+                while d < hd {
+                    dot += *q.add(q_off + d) * math::read_kv_elem(k_pool, kv_off + d, kv_dtype);
+                    d += 1;
+                }
+                let raw = dot * scale;
+                if softcap > 0.0 {
+                    math::softcap_one(raw, softcap)
+                } else {
+                    raw
+                }
+            } else {
+                f32::NEG_INFINITY
+            };
+            *red.add(t as usize) = s;
+            _syncthreads();
+            let mut step = bd >> 1;
+            while step > 0 {
+                if t < step {
+                    let a = *red.add(t as usize);
+                    let b2 = *red.add((t + step) as usize);
+                    *red.add(t as usize) = if a > b2 { a } else { b2 };
+                }
+                _syncthreads();
+                step >>= 1;
+            }
+            let tile_max = *red.add(0);
+            _syncthreads();
+            let m_old = *mstate;
+            let new_m = if m_old > tile_max { m_old } else { tile_max };
+            let corr = math::expf(m_old - new_m);
+            let wv = if j <= p { math::expf(s - new_m) } else { 0.0 };
+            *wbuf.add(t as usize) = wv;
+            *red.add(t as usize) = wv;
+            _syncthreads();
+            let mut step = bd >> 1;
+            while step > 0 {
+                if t < step {
+                    *red.add(t as usize) += *red.add((t + step) as usize);
+                }
+                _syncthreads();
+                step >>= 1;
+            }
+            let tile_l = *red.add(0);
+            _syncthreads();
+            let mut d = t as usize;
+            while d < hd {
+                let mut a = *acc.add(d) * corr;
+                let mut tt = 0u32;
+                while tile + tt <= p && tt < bd {
+                    let jj = tile + tt;
+                    let phys_blk = *btable.add((jj / block_size) as usize) as usize;
+                    let blk_off = (jj % block_size) as usize;
+                    let slot = phys_blk * block_size as usize + blk_off;
+                    let v_idx = slot * kv_stride + kv_base + d;
+                    a += *wbuf.add(tt as usize) * math::read_kv_elem(v_pool, v_idx, kv_dtype);
+                    tt += 1;
+                }
+                *acc.add(d) = a;
+                d += bd as usize;
+            }
+            if t == 0 {
+                *lstate = *lstate * corr + tile_l;
+                *mstate = new_m;
+            }
+            _syncthreads();
+            tile += bd;
+        }
+        let linv = 1.0 / *lstate;
+        let mut d = t as usize;
+        while d < hd {
+            *out.add(q_off + d) = *acc.add(d) * linv;
+            d += bd as usize;
+        }
+    }
+
+    /// Chunked-prefill & prefix-cache-aware PagedAttention: `q` has `chunk_len` tokens starting
+    /// at absolute sequence position `start_pos`; token `i` (`pos = start_pos + i`) attends causally
+    /// over `0..=pos` in `block_table` (which seamlessly includes cached prefix blocks `0..start_pos`!).
+    /// Launch: `grid = (chunk_len * n_q_heads, 1, 1)`, `block = (128, 1, 1)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn paged_attn_prefill_f32(
+        out: *mut f32,
+        q: *const f32,
+        k_pool: *const u8,
+        v_pool: *const u8,
+        block_table: *const u32,
+        start_pos: u32,
+        chunk_len: u32,
+        block_size: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        window: u32,
+        softcap: f32,
+        kv_dtype: u32,
+    ) {
+        let g = _block_idx_x() as u32;
+        let qi = g / n_q_heads;
+        if qi >= chunk_len {
+            return;
+        }
+        let h = g % n_q_heads;
+        let p = start_pos + qi;
+        let seq_len = p + 1;
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let hd = head_dim as usize;
+        let kv_stride = (n_kv_heads * head_dim) as usize;
+        let kv_h = h * n_kv_heads / n_q_heads;
+        let q_off = (qi * n_q_heads + h) as usize * hd;
+        let kv_base = kv_h as usize * hd;
+        let start = if window > 0 && seq_len > window { seq_len - window } else { 0 };
+
+        let sm = smem_f32();
+        let acc = sm;
+        let red = sm.add(hd);
+        let wbuf = sm.add(hd + bd as usize);
+        let mstate = sm.add(hd + 2 * bd as usize);
+        let lstate = sm.add(hd + 2 * bd as usize + 1);
+        let mut d = t as usize;
+        while d < hd {
+            *acc.add(d) = 0.0;
+            d += bd as usize;
+        }
+        if t == 0 {
+            *mstate = f32::NEG_INFINITY;
+            *lstate = 0.0;
+        }
+        _syncthreads();
+
+        let mut tile = start;
+        while tile <= p {
+            let j = tile + t;
+            let s = if j <= p {
+                let phys_blk = *block_table.add((j / block_size) as usize) as usize;
+                let blk_off = (j % block_size) as usize;
+                let slot = phys_blk * block_size as usize + blk_off;
+                let kv_off = slot * kv_stride + kv_base;
+                let mut dot = 0.0f32;
+                let mut d = 0usize;
+                while d < hd {
+                    dot += *q.add(q_off + d) * math::read_kv_elem(k_pool, kv_off + d, kv_dtype);
+                    d += 1;
+                }
+                let raw = dot * scale;
+                if softcap > 0.0 {
+                    math::softcap_one(raw, softcap)
+                } else {
+                    raw
+                }
+            } else {
+                f32::NEG_INFINITY
+            };
+            *red.add(t as usize) = s;
+            _syncthreads();
+            let mut step = bd >> 1;
+            while step > 0 {
+                if t < step {
+                    let a = *red.add(t as usize);
+                    let b2 = *red.add((t + step) as usize);
+                    *red.add(t as usize) = if a > b2 { a } else { b2 };
+                }
+                _syncthreads();
+                step >>= 1;
+            }
+            let tile_max = *red.add(0);
+            _syncthreads();
+            let m_old = *mstate;
+            let new_m = if m_old > tile_max { m_old } else { tile_max };
+            let corr = math::expf(m_old - new_m);
+            let wv = if j <= p { math::expf(s - new_m) } else { 0.0 };
+            *wbuf.add(t as usize) = wv;
+            *red.add(t as usize) = wv;
+            _syncthreads();
+            let mut step = bd >> 1;
+            while step > 0 {
+                if t < step {
+                    *red.add(t as usize) += *red.add((t + step) as usize);
+                }
+                _syncthreads();
+                step >>= 1;
+            }
+            let tile_l = *red.add(0);
+            _syncthreads();
+            let mut d = t as usize;
+            while d < hd {
+                let mut a = *acc.add(d) * corr;
+                let mut tt = 0u32;
+                while tile + tt <= p && tt < bd {
+                    let jj = tile + tt;
+                    let phys_blk = *block_table.add((jj / block_size) as usize) as usize;
+                    let blk_off = (jj % block_size) as usize;
+                    let slot = phys_blk * block_size as usize + blk_off;
+                    let v_idx = slot * kv_stride + kv_base + d;
+                    a += *wbuf.add(tt as usize) * math::read_kv_elem(v_pool, v_idx, kv_dtype);
+                    tt += 1;
+                }
+                *acc.add(d) = a;
+                d += bd as usize;
+            }
+            if t == 0 {
+                *lstate = *lstate * corr + tile_l;
+                *mstate = new_m;
+            }
+            _syncthreads();
+            tile += bd;
+        }
+        let linv = 1.0 / *lstate;
+        let mut d = t as usize;
+        while d < hd {
+            *out.add(q_off + d) = *acc.add(d) * linv;
+            d += bd as usize;
+        }
+    }
+
+    // ==================================================================================
+    // Phase 5 Frontier Kernels: Causal Conv1D, Gated-DeltaNet Scan, DSA Sparse Attention,
+    // and Hyper-Connection Residual Mixing (`NemoChonk`, `DeepSeek`, `DFlash`)
+    // ==================================================================================
+
+    /// Single-step per-channel causal short convolution (`kernel_size >= 2`, e.g. 2 or 4):
+    /// `conv_state` holds `(kernel_size - 1) * dim` values (oldest tap first), `w` is `[dim, kernel_size]`,
+    /// `bias` is optional `[dim]` (null if none). Updates `conv_state` in place and optionally applies SiLU.
+    /// Launch `grid(dim)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn causal_conv1d_step_f32(
+        out: *mut f32,
+        conv_state: *mut f32,
+        x: *const f32,
+        w: *const f32,
+        bias: *const f32,
+        dim: u32,
+        kernel_size: u32,
+        apply_silu: u32,
+    ) {
+        let c = gid() as usize;
+        let d = dim as usize;
+        if c >= d {
+            return;
+        }
+        let ks = kernel_size as usize;
+        let hist = ks.saturating_sub(1);
+        let has_b = !(bias as usize == 0);
+        let mut acc = if has_b { *bias.add(c) } else { 0.0 };
+        let mut t = 0usize;
+        while t < hist {
+            acc += *conv_state.add(t * d + c) * *w.add(c * ks + t);
+            t += 1;
+        }
+        let xv = *x.add(c);
+        acc += xv * *w.add(c * ks + hist);
+        let mut s = 0usize;
+        while s + 1 < hist {
+            *conv_state.add(s * d + c) = *conv_state.add((s + 1) * d + c);
+            s += 1;
+        }
+        if hist > 0 {
+            *conv_state.add((hist - 1) * d + c) = xv;
+        }
+        *out.add(c) = if apply_silu != 0 { math::silu_one(acc) } else { acc };
+    }
+
+    /// Gated-DeltaNet / Mamba-2 recurrent linear-attention step (`NemoChonk`):
+    /// One CTA (`block = 128`) per head `h` (`grid = n_heads`). Updates `state[h, head_k, head_v]`
+    /// via Householder/Delta rank-1 rule `S = alpha * S + beta * k_hat ⊗ (v - S^T k_hat)` and
+    /// emits `out[h, :] = S^T q_hat`. Matches `tllm_core::ops::gated_delta_step_cpu`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gated_delta_step_f32(
+        out: *mut f32,
+        state: *mut f32,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        decay: *const f32,
+        beta: *const f32,
+        n_heads: u32,
+        head_k: u32,
+        head_v: u32,
+    ) {
+        let h = _block_idx_x() as usize;
+        if h >= n_heads as usize {
+            return;
+        }
+        let t = _thread_idx_x() as usize;
+        let bd = _block_dim_x() as usize;
+        let lane = t & 31;
+        let wid = t >> 5;
+        let hk = head_k as usize;
+        let hv = head_v as usize;
+
+        let qh = q.add(h * hk);
+        let kh = k.add(h * hk);
+        let vh = v.add(h * hv);
+
+        let mut qs = 0.0f32;
+        let mut ks = 0.0f32;
+        let mut i = t;
+        while i < hk {
+            let qv = *qh.add(i);
+            let kv = *kh.add(i);
+            qs += qv * qv;
+            ks += kv * kv;
+            i += bd;
+        }
+        let q_wsum = warp_sum_f32(qs);
+        let k_wsum = warp_sum_f32(ks);
+        let sm = smem_f32();
+        if lane == 0 {
+            *sm.add(wid) = q_wsum;
+            *sm.add(4 + wid) = k_wsum;
+        }
+        _syncthreads();
+        if t == 0 {
+            let n_warps = bd >> 5;
+            let mut qt = 0.0f32;
+            let mut kt = 0.0f32;
+            let mut w = 0usize;
+            while w < n_warps {
+                qt += *sm.add(w);
+                kt += *sm.add(4 + w);
+                w += 1;
+            }
+            let qn = math::sqrtf(qt);
+            let kn = math::sqrtf(kt);
+            let scale = 1.0 / math::sqrtf(hk as f32);
+            *sm.add(8) = scale / (if qn > 1e-6 { qn } else { 1e-6 });
+            *sm.add(9) = 1.0 / (if kn > 1e-6 { kn } else { 1e-6 });
+        }
+        _syncthreads();
+        let q_inv = *sm.add(8);
+        let k_inv = *sm.add(9);
+        let q_hat = sm.add(16);
+        let k_hat = sm.add(16 + hk);
+        let mut i = t;
+        while i < hk {
+            *q_hat.add(i) = *qh.add(i) * q_inv;
+            *k_hat.add(i) = *kh.add(i) * k_inv;
+            i += bd;
+        }
+        _syncthreads();
+
+        let alpha = *decay.add(h);
+        let b_val = *beta.add(h);
+        let s_base = h * hk * hv;
+        let mut j = t;
+        while j < hv {
+            let mut pred = 0.0f32;
+            let mut ii = 0usize;
+            while ii < hk {
+                let idx = s_base + ii * hv + j;
+                let sv = *state.add(idx) * alpha;
+                *state.add(idx) = sv;
+                pred += sv * *k_hat.add(ii);
+                ii += 1;
+            }
+            let delta = b_val * (*vh.add(j) - pred);
+            let mut o = 0.0f32;
+            let mut ii2 = 0usize;
+            while ii2 < hk {
+                let idx = s_base + ii2 * hv + j;
+                let sv = *state.add(idx) + *k_hat.add(ii2) * delta;
+                *state.add(idx) = sv;
+                o += sv * *q_hat.add(ii2);
+                ii2 += 1;
+            }
+            *out.add(h * hv + j) = o;
+            j += bd;
+        }
+    }
+
+    /// Scatter `n_tokens × idx_dim` DSA indexer keys into a physical paged `FP8_E4M3` pool (`1 B/elem`).
+    /// Launch `grid(n_tokens * idx_dim)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn dsa_index_write_fp8_f32(
+        idx_pool: *mut u8,
+        src_k_idx: *const f32,
+        slots: *const u32,
+        n_tokens: u32,
+        idx_dim: u32,
+    ) {
+        let i = gid();
+        if i >= n_tokens * idx_dim {
+            return;
+        }
+        let tok = (i / idx_dim) as usize;
+        let d = (i % idx_dim) as usize;
+        let slot = *slots.add(tok) as usize;
+        *idx_pool.add(slot * idx_dim as usize + d) = math::f32_to_e4m3(*src_k_idx.add(i as usize));
+    }
+
+    /// Score `seq_len` paged `FP8_E4M3` indexer keys against query indexer `q_idx[idx_dim]`.
+    /// Launch `grid(seq_len)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn dsa_index_score_fp8_f32(
+        scores: *mut f32,
+        q_idx: *const f32,
+        idx_pool: *const u8,
+        block_table: *const u32,
+        seq_len: u32,
+        block_size: u32,
+        idx_dim: u32,
+        scale: f32,
+    ) {
+        let j = gid();
+        if j >= seq_len {
+            return;
+        }
+        let phys_blk = *block_table.add((j / block_size) as usize) as usize;
+        let blk_off = (j % block_size) as usize;
+        let slot = phys_blk * block_size as usize + blk_off;
+        let base = slot * idx_dim as usize;
+        let mut dot = 0.0f32;
+        let mut d = 0usize;
+        while d < idx_dim as usize {
+            dot += *q_idx.add(d) * math::e4m3_to_f32(*idx_pool.add(base + d));
+            d += 1;
+        }
+        *scores.add(j as usize) = dot * scale;
+    }
+
+    /// DSA Sparse PagedAttention over `n_selected` top-k token indices `selected_pos[0..n_selected]`:
+    /// runs online softmax GQA/MQA over only the selected physical KV slots (`F16`/`BF16`/`FP8`).
+    /// Launch: `grid = (n_q_heads, 1, 1)`, `block = (128, 1, 1)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn paged_attn_dsa_sparse_f32(
+        out: *mut f32,
+        q: *const f32,
+        k_pool: *const u8,
+        v_pool: *const u8,
+        block_table: *const u32,
+        selected_pos: *const u32,
+        n_selected: u32,
+        block_size: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        softcap: f32,
+        kv_dtype: u32,
+    ) {
+        let h = _block_idx_x() as u32;
+        if h >= n_q_heads || n_selected == 0 {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let hd = head_dim as usize;
+        let kv_stride = (n_kv_heads * head_dim) as usize;
+        let kv_h = h * n_kv_heads / n_q_heads;
+        let q_off = h as usize * hd;
+        let kv_base = kv_h as usize * hd;
+
+        let sm = smem_f32();
+        let acc = sm;
+        let red = sm.add(hd);
+        let wbuf = sm.add(hd + bd as usize);
+        let mstate = sm.add(hd + 2 * bd as usize);
+        let lstate = sm.add(hd + 2 * bd as usize + 1);
+        let mut d = t as usize;
+        while d < hd {
+            *acc.add(d) = 0.0;
+            d += bd as usize;
+        }
+        if t == 0 {
+            *mstate = f32::NEG_INFINITY;
+            *lstate = 0.0;
+        }
+        _syncthreads();
+
+        let mut tile = 0u32;
+        while tile < n_selected {
+            let idx = tile + t;
+            let s = if idx < n_selected {
+                let j = *selected_pos.add(idx as usize);
+                let phys_blk = *block_table.add((j / block_size) as usize) as usize;
+                let blk_off = (j % block_size) as usize;
+                let slot = phys_blk * block_size as usize + blk_off;
+                let kv_off = slot * kv_stride + kv_base;
+                let mut dot = 0.0f32;
+                let mut d = 0usize;
+                while d < hd {
+                    dot += *q.add(q_off + d) * math::read_kv_elem(k_pool, kv_off + d, kv_dtype);
+                    d += 1;
+                }
+                let raw = dot * scale;
+                if softcap > 0.0 {
+                    math::softcap_one(raw, softcap)
+                } else {
+                    raw
+                }
+            } else {
+                f32::NEG_INFINITY
+            };
+            *red.add(t as usize) = s;
+            _syncthreads();
+            let mut step = bd >> 1;
+            while step > 0 {
+                if t < step {
+                    let a = *red.add(t as usize);
+                    let b2 = *red.add((t + step) as usize);
+                    *red.add(t as usize) = if a > b2 { a } else { b2 };
+                }
+                _syncthreads();
+                step >>= 1;
+            }
+            let tile_max = *red.add(0);
+            _syncthreads();
+            let m_old = *mstate;
+            let new_m = if m_old > tile_max { m_old } else { tile_max };
+            let corr = math::expf(m_old - new_m);
+            let wv = if idx < n_selected { math::expf(s - new_m) } else { 0.0 };
+            *wbuf.add(t as usize) = wv;
+            *red.add(t as usize) = wv;
+            _syncthreads();
+            let mut step = bd >> 1;
+            while step > 0 {
+                if t < step {
+                    *red.add(t as usize) += *red.add((t + step) as usize);
+                }
+                _syncthreads();
+                step >>= 1;
+            }
+            let tile_l = *red.add(0);
+            _syncthreads();
+            let mut d = t as usize;
+            while d < hd {
+                let mut a = *acc.add(d) * corr;
+                let mut tt = 0u32;
+                while tile + tt < n_selected && tt < bd {
+                    let j = *selected_pos.add((tile + tt) as usize);
+                    let phys_blk = *block_table.add((j / block_size) as usize) as usize;
+                    let blk_off = (j % block_size) as usize;
+                    let slot = phys_blk * block_size as usize + blk_off;
+                    let v_idx = slot * kv_stride + kv_base + d;
+                    a += *wbuf.add(tt as usize) * math::read_kv_elem(v_pool, v_idx, kv_dtype);
+                    tt += 1;
+                }
+                *acc.add(d) = a;
+                d += bd as usize;
+            }
+            if t == 0 {
+                *lstate = *lstate * corr + tile_l;
+                *mstate = new_m;
+            }
+            _syncthreads();
+            tile += bd;
+        }
+        let linv = 1.0 / *lstate;
+        let mut d = t as usize;
+        while d < hd {
+            *out.add(q_off + d) = *acc.add(d) * linv;
+            d += bd as usize;
+        }
+    }
+
+    /// Hyper-connection residual mixing (`NemoChonk`): `x[i] = alpha * x[i] + beta * branch[i]`.
+    /// Launch `grid(n)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn hyper_connect_mix_f32(
+        x: *mut f32,
+        branch: *const f32,
+        alpha: f32,
+        beta: f32,
+        n: u32,
+    ) {
+        let i = gid();
+        if i < n {
+            let idx = i as usize;
+            *x.add(idx) = alpha * *x.add(idx) + beta * *branch.add(idx);
         }
     }
 }

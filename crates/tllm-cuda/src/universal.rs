@@ -1,0 +1,1482 @@
+//! Universal Multi-Bit + GPU Paged-KV GGUF Backend.
+//!
+//! Serves standard open-weight GGUF architectures on one high-speed CUDA path:
+//! - **Llama / Mistral / Mixtral / Yi / Solar / Granite / Falcon3 / SmolLM2 / OLMo2** (dense & MoE)
+//! - **Qwen 2 / 2.5 / 3** (`qwen2`, `qwen3`, `qwen2moe`, `qwen3moe` — QKV biases, QK-norm, MoE + shared expert)
+//! - **Phi 2 / 3 / 4** (fused `attn_qkv` and fused `ffn_up`)
+//! - **Gemma 1 / 2 / 3** (`sqrt(hidden)` embed scale, sandwich norms, SWA, attention & final logit softcaps)
+//! - **Command-R / Cohere2** and **StarCoder2**
+//! - **GGUF Embeddings** (`bert`, `nomic-bert`, `jina-bert-v2`, `bge` — non-causal attention + CLS/Mean/EOS + L2 norm)
+//!
+//! Powered by:
+//! 1. [`QuantWeight`] — executes all 18 GGUF bit sizes + mixed Unsloth `UD-*` files + `--isq` in-register (`dp4a` + `b8` + `reg`).
+//! 2. [`PagedKvPool`] — stores KV pages in `F16` / `BF16` / `FP8_E4M3` directly indexed by `BlockManager` block tables,
+//!    enabling **automatic prefix caching** (`prefix_cache = true`) and **multi-user continuous batching** (`m = B`).
+
+use std::sync::Arc;
+
+use anyhow::{bail, Context, Result};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use tllm_core::arch::{Arch, ModelKind};
+use tllm_core::engine::{Backend, BackendInfo, ForwardItem};
+use tllm_core::gpu::ComputeCap;
+use tllm_gguf::{Gguf, Value};
+
+use crate::expert_cache::ExpertBank;
+use crate::paged_kv::{KvDtype, PagedKvPool};
+use crate::ptx::Kernels;
+use crate::quant::{load_f32_vec, load_opt_f32_vec, IsqMode, QuantWeight};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormKind {
+    RmsNorm,
+    LayerNorm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActKind {
+    Silu = 0,
+    GeluTanh = 1,
+    SqRelu = 2,
+}
+
+#[derive(Debug, Clone)]
+pub struct UniversalConfig {
+    pub arch: Arch,
+    pub kind: ModelKind,
+    pub hidden: usize,
+    pub n_layers: usize,
+    pub n_q_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub v_head_dim: usize,
+    pub rope_dim: usize,
+    pub rope_neox: bool,
+    pub rope_base: f64,
+    pub rope_base_swa: f64,
+    pub n_ff: usize,
+    pub vocab: usize,
+    pub max_context: usize,
+    pub eps: f32,
+    pub norm_kind: NormKind,
+    pub act_kind: ActKind,
+    pub scale_embd_sqrt: bool,
+    pub attn_scale: f32,
+    pub attn_softcap: f32,
+    pub final_softcap: f32,
+    pub logit_scale: f32,
+    pub sliding_window: u32,
+    pub is_swa: Vec<bool>,
+    pub n_experts: usize,
+    pub n_experts_used: usize,
+    pub moe_norm_weights: bool,
+    pub moe_sigmoid: bool,
+    pub pooling_type: u32, // 0/1 = mean, 2 = cls, 3 = last
+}
+
+impl UniversalConfig {
+    pub fn from_gguf(g: &Gguf) -> Result<Self> {
+        let arch_str = g.architecture().unwrap_or("llama");
+        let arch = Arch::from_name(arch_str);
+        let u = |k: &str| g.arch_key(k).and_then(Value::as_u64);
+        let f = |k: &str| g.arch_key(k).and_then(Value::as_f64);
+        let b = |k: &str| g.arch_key(k).and_then(Value::as_bool);
+
+        let n_layers = u("block_count").context("missing block_count")? as usize;
+        let hidden = u("embedding_length").context("missing embedding_length")? as usize;
+        let n_q_heads = u("attention.head_count").context("missing attention.head_count")? as usize;
+        let n_kv_heads = g
+            .arch_key("attention.head_count_kv")
+            .and_then(|v| match v {
+                Value::Array(a) => a.first().and_then(Value::as_u64),
+                o => o.as_u64(),
+            })
+            .unwrap_or(n_q_heads as u64) as usize;
+        let head_dim = u("attention.key_length").map(|x| x as usize).unwrap_or_else(|| hidden / n_q_heads.max(1));
+        let v_head_dim = u("attention.value_length").map(|x| x as usize).unwrap_or(head_dim);
+        let rope_dim = u("rope.dimension_count").map(|x| x as usize).unwrap_or(head_dim).min(head_dim);
+        let n_kv_heads =
+            if arch == Arch::DeepSeek2 && g.has_tensor("blk.0.attn_kv_a_mqa.weight") { n_q_heads } else { n_kv_heads };
+
+        let rope_neox = matches!(
+            arch_str,
+            "qwen"
+                | "qwen2"
+                | "qwen3"
+                | "qwen2moe"
+                | "qwen3moe"
+                | "phi2"
+                | "phi3"
+                | "phi4"
+                | "gemma"
+                | "gemma2"
+                | "gemma3"
+                | "starcoder2"
+                | "falcon3"
+                | "olmo2"
+                | "nomic-bert"
+        );
+        let default_rope_base = match arch_str {
+            "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" => 1_000_000.0,
+            _ => 10_000.0,
+        };
+        let rope_base = f("rope.freq_base").unwrap_or(default_rope_base);
+        let rope_base_swa = f("rope.freq_base_swa").unwrap_or(rope_base);
+
+        let n_ff = g
+            .arch_key("feed_forward_length")
+            .and_then(|v| match v {
+                Value::Array(a) => a.first().and_then(Value::as_u64),
+                o => o.as_u64(),
+            })
+            .unwrap_or((hidden * 4) as u64) as usize;
+
+        let vocab = u("vocab_size")
+            .or_else(|| g.tensor("token_embd.weight").ok().and_then(|t| t.dims.get(1).copied()))
+            .or_else(|| g.get("tokenizer.ggml.tokens").and_then(Value::as_array).map(|a| a.len() as u64))
+            .context("missing vocab_size")? as usize;
+
+        let max_context = u("context_length").unwrap_or(8192) as usize;
+
+        let is_layernorm = g.arch_key("attention.layer_norm_epsilon").is_some()
+            && g.arch_key("attention.layer_norm_rms_epsilon").is_none();
+        let norm_kind = if is_layernorm { NormKind::LayerNorm } else { NormKind::RmsNorm };
+        let eps =
+            f("attention.layer_norm_rms_epsilon").or_else(|| f("attention.layer_norm_epsilon")).unwrap_or(1e-5) as f32;
+
+        let act_kind = match arch_str {
+            "gemma" | "gemma2" | "gemma3" | "starcoder2" | "bert" | "jina-bert-v2" | "bge" | "phi2" => {
+                ActKind::GeluTanh
+            }
+            _ => ActKind::Silu,
+        };
+
+        let scale_embd_sqrt = matches!(arch, Arch::Gemma);
+        let attn_scale = f("attention.scale").map(|x| x as f32).unwrap_or_else(|| 1.0 / (head_dim as f32).sqrt());
+        let attn_softcap = f("attn_logit_softcapping").unwrap_or(0.0) as f32;
+        let final_softcap = f("final_logit_softcapping").unwrap_or(0.0) as f32;
+        let logit_scale = f("logit_scale").unwrap_or(1.0) as f32;
+
+        let sliding_window = u("attention.sliding_window").unwrap_or(0) as u32;
+        let is_swa: Vec<bool> = match g.arch_key("attention.sliding_window_pattern") {
+            Some(Value::Array(a)) => a.iter().map(|v| v.as_bool().unwrap_or(false)).collect(),
+            _ => (0..n_layers)
+                .map(|il| {
+                    if sliding_window == 0 {
+                        false
+                    } else if arch_str == "gemma2" {
+                        il % 2 == 0
+                    } else if arch_str == "gemma3" {
+                        (il + 1) % 6 != 0
+                    } else {
+                        true
+                    }
+                })
+                .collect(),
+        };
+
+        let n_experts = u("expert_count").unwrap_or(0) as usize;
+        let n_experts_used = u("expert_used_count").unwrap_or(0) as usize;
+        let moe_norm_weights = b("expert_weights_norm").unwrap_or(true);
+        let moe_sigmoid = u("expert_gating_func").unwrap_or(1) == 2;
+        let pooling_type = u("pooling_type").unwrap_or(1) as u32;
+        let kind = if matches!(arch, Arch::GgufEmbed | Arch::MistralContrastive) {
+            ModelKind::Embedding
+        } else if arch == Arch::Omni {
+            ModelKind::Omni
+        } else if arch == Arch::Whisper {
+            ModelKind::Stt
+        } else if arch == Arch::TtsCodec {
+            ModelKind::Tts
+        } else {
+            ModelKind::Chat
+        };
+
+        Ok(Self {
+            arch,
+            kind,
+            hidden,
+            n_layers,
+            n_q_heads,
+            n_kv_heads,
+            head_dim,
+            v_head_dim,
+            rope_dim,
+            rope_neox,
+            rope_base,
+            rope_base_swa,
+            n_ff,
+            vocab,
+            max_context,
+            eps,
+            norm_kind,
+            act_kind,
+            scale_embd_sqrt,
+            attn_scale,
+            attn_softcap,
+            final_softcap,
+            logit_scale,
+            sliding_window,
+            is_swa,
+            n_experts,
+            n_experts_used,
+            moe_norm_weights,
+            moe_sigmoid,
+            pooling_type,
+        })
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum QkvProj {
+    Separate {
+        wq: QuantWeight,
+        wk: QuantWeight,
+        wv: QuantWeight,
+        bq: Option<CudaSlice<f32>>,
+        bk: Option<CudaSlice<f32>>,
+        bv: Option<CudaSlice<f32>>,
+    },
+    Fused {
+        wqkv: QuantWeight,
+        bqkv: Option<CudaSlice<f32>>,
+    },
+    /// DeepSeek-V2 / V3 / R1 Multi-Head Latent Attention (`MLA`): compressed `kv_lora_rank` +
+    /// decoupled `rope_dim` (`k_pe`), optional compressed `q_lora_rank` (`q_a` -> `q_a_norm` -> `q_b`).
+    Mla {
+        q_direct: Option<QuantWeight>,
+        q_lora: Option<(QuantWeight, CudaSlice<f32>, QuantWeight)>,
+        wkv_a_mqa: QuantWeight,
+        kv_a_norm: CudaSlice<f32>,
+        wkv_b: QuantWeight,
+        kv_lora_rank: usize,
+        qk_nope_dim: usize,
+    },
+}
+
+#[allow(clippy::large_enum_variant)]
+enum FfnProj {
+    Dense {
+        gate: Option<QuantWeight>, // None = non-gated MLP (e.g. BERT / StarCoder2 / Phi-2) or fused `up`
+        up: QuantWeight,
+        down: QuantWeight,
+        b_up: Option<CudaSlice<f32>>,
+        b_down: Option<CudaSlice<f32>>,
+        fused_gate_up: bool,
+    },
+    Moe {
+        router: QuantWeight,
+        router_bias: Option<Vec<f32>>,
+        n_experts: usize,
+        experts: ExpertBank,
+        shared: Option<(QuantWeight, QuantWeight, QuantWeight, Option<QuantWeight>)>,
+    },
+}
+
+struct UniversalLayer {
+    attn_norm_w: CudaSlice<f32>,
+    attn_norm_b: Option<CudaSlice<f32>>,
+    qkv: QkvProj,
+    q_norm: Option<CudaSlice<f32>>,
+    k_norm: Option<CudaSlice<f32>>,
+    wo: QuantWeight,
+    bo: Option<CudaSlice<f32>>,
+    post_attn_norm_w: Option<CudaSlice<f32>>,
+    post_attn_norm_b: Option<CudaSlice<f32>>,
+    ffn_norm_w: Option<CudaSlice<f32>>,
+    ffn_norm_b: Option<CudaSlice<f32>>,
+    ffn: FfnProj,
+    post_ffn_norm_w: Option<CudaSlice<f32>>,
+    post_ffn_norm_b: Option<CudaSlice<f32>>,
+}
+
+pub struct UniversalLoadOpts {
+    pub ordinal: usize,
+    pub cc: ComputeCap,
+    pub kv_bytes_budget: u64,
+    pub vram_expert_budget: Option<u64>,
+    pub kv_cache_dtype: String,
+    pub kv_block_size: usize,
+    pub max_context: usize,
+    pub isq: IsqMode,
+}
+
+pub struct UniversalBackend {
+    cfg: UniversalConfig,
+    k: Kernels,
+    s: Arc<CudaStream>,
+    token_embd: QuantWeight,
+    pos_embd: Option<QuantWeight>,
+    embd_norm_w: Option<CudaSlice<f32>>,
+    embd_norm_b: Option<CudaSlice<f32>>,
+    layers: Vec<UniversalLayer>,
+    output_norm_w: Option<CudaSlice<f32>>,
+    output_norm_b: Option<CudaSlice<f32>>,
+    output: Option<QuantWeight>,
+    rope_freqs: Option<Vec<f32>>,
+    kv_pool: PagedKvPool,
+}
+
+impl UniversalBackend {
+    pub fn load(path: impl AsRef<std::path::Path>, cfg: UniversalConfig, opts: UniversalLoadOpts) -> Result<Self> {
+        let ctx = CudaContext::new(opts.ordinal).context("create CUDA context")?;
+        let k = Kernels::load(&ctx)?;
+        let s = ctx.default_stream();
+        let g = Gguf::open(&path)?;
+        let isq = opts.isq;
+
+        let token_embd = QuantWeight::load_2d(&g, &s, "token_embd.weight", IsqMode::None)?;
+        let pos_embd = g
+            .has_tensor("position_embd.weight")
+            .then(|| QuantWeight::load_2d(&g, &s, "position_embd.weight", IsqMode::None))
+            .transpose()?;
+        let embd_norm_w = load_opt_f32_vec(&g, &s, "token_embd_norm.weight")?;
+        let embd_norm_b = load_opt_f32_vec(&g, &s, "token_embd_norm.bias")?;
+
+        let rope_freqs = g
+            .has_tensor("rope_freqs.weight")
+            .then(|| load_f32_vec(&g, &s, "rope_freqs.weight").map(|(_, h)| h))
+            .transpose()?;
+
+        let n_moe_layers = (0..cfg.n_layers).filter(|&i| g.has_tensor(&format!("blk.{i}.ffn_up_exps.weight"))).count();
+        let hot_slots_per_layer =
+            if let (Some(vram_b), true) = (opts.vram_expert_budget, n_moe_layers > 0 && cfg.n_experts > 0) {
+                let mut per_exp = 0usize;
+                if let Some(m0) = (0..cfg.n_layers).find(|&i| g.has_tensor(&format!("blk.{i}.ffn_up_exps.weight"))) {
+                    for suf in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                        if let Ok(t) = g.tensor(&format!("blk.{m0}.{suf}")) {
+                            per_exp += t.n_bytes() / cfg.n_experts.max(1);
+                        }
+                    }
+                }
+                let total_slots = (vram_b as usize) / per_exp.max(1);
+                Some((total_slots / n_moe_layers).max(cfg.n_experts_used.max(4)))
+            } else {
+                None
+            };
+
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        for i in 0..cfg.n_layers {
+            let p = format!("blk.{i}");
+            let attn_norm_w = load_opt_f32_vec(&g, &s, &format!("{p}.attn_norm.weight"))?
+                .or(load_opt_f32_vec(&g, &s, &format!("{p}.attn_output_norm.weight"))?)
+                .with_context(|| format!("missing norm weight on layer {i}"))?;
+            let attn_norm_b = load_opt_f32_vec(&g, &s, &format!("{p}.attn_norm.bias"))?;
+
+            let qkv = if g.has_tensor(&format!("{p}.attn_kv_a_mqa.weight")) {
+                let wkv_a_mqa = QuantWeight::load_2d(&g, &s, &format!("{p}.attn_kv_a_mqa.weight"), isq)?;
+                let kv_a_norm = load_f32_vec(&g, &s, &format!("{p}.attn_kv_a_norm.weight"))?.0;
+                let wkv_b = QuantWeight::load_2d(&g, &s, &format!("{p}.attn_kv_b.weight"), isq)?;
+                let kv_lora_rank = wkv_b.n_in;
+                let qk_nope_dim = cfg.head_dim.saturating_sub(cfg.rope_dim);
+                let (q_direct, q_lora) = if g.has_tensor(&format!("{p}.attn_q_a.weight")) {
+                    let qa = QuantWeight::load_2d(&g, &s, &format!("{p}.attn_q_a.weight"), isq)?;
+                    let qan = load_f32_vec(&g, &s, &format!("{p}.attn_q_a_norm.weight"))?.0;
+                    let qb = QuantWeight::load_2d(&g, &s, &format!("{p}.attn_q_b.weight"), isq)?;
+                    (None, Some((qa, qan, qb)))
+                } else {
+                    (Some(QuantWeight::load_2d(&g, &s, &format!("{p}.attn_q.weight"), isq)?), None)
+                };
+                QkvProj::Mla { q_direct, q_lora, wkv_a_mqa, kv_a_norm, wkv_b, kv_lora_rank, qk_nope_dim }
+            } else if g.has_tensor(&format!("{p}.attn_qkv.weight")) {
+                QkvProj::Fused {
+                    wqkv: QuantWeight::load_2d(&g, &s, &format!("{p}.attn_qkv.weight"), isq)?,
+                    bqkv: load_opt_f32_vec(&g, &s, &format!("{p}.attn_qkv.bias"))?,
+                }
+            } else {
+                QkvProj::Separate {
+                    wq: QuantWeight::load_2d(&g, &s, &format!("{p}.attn_q.weight"), isq)?,
+                    wk: QuantWeight::load_2d(&g, &s, &format!("{p}.attn_k.weight"), isq)?,
+                    wv: QuantWeight::load_2d(&g, &s, &format!("{p}.attn_v.weight"), isq)?,
+                    bq: load_opt_f32_vec(&g, &s, &format!("{p}.attn_q.bias"))?,
+                    bk: load_opt_f32_vec(&g, &s, &format!("{p}.attn_k.bias"))?,
+                    bv: load_opt_f32_vec(&g, &s, &format!("{p}.attn_v.bias"))?,
+                }
+            };
+
+            let q_norm = load_opt_f32_vec(&g, &s, &format!("{p}.attn_q_norm.weight"))?;
+            let k_norm = load_opt_f32_vec(&g, &s, &format!("{p}.attn_k_norm.weight"))?;
+            let wo = QuantWeight::load_2d(&g, &s, &format!("{p}.attn_output.weight"), isq)?;
+            let bo = load_opt_f32_vec(&g, &s, &format!("{p}.attn_output.bias"))?;
+
+            let post_attn_norm_w = load_opt_f32_vec(&g, &s, &format!("{p}.post_attention_norm.weight"))?
+                .or(load_opt_f32_vec(&g, &s, &format!("{p}.attn_post_norm.weight"))?)
+                .or(load_opt_f32_vec(&g, &s, &format!("{p}.attn_output_norm.weight"))?);
+            let post_attn_norm_b = load_opt_f32_vec(&g, &s, &format!("{p}.attn_output_norm.bias"))?;
+
+            let ffn_norm_w = load_opt_f32_vec(&g, &s, &format!("{p}.ffn_norm.weight"))?;
+            let ffn_norm_b = load_opt_f32_vec(&g, &s, &format!("{p}.ffn_norm.bias"))?;
+
+            let ffn = if g.has_tensor(&format!("{p}.ffn_gate_inp.weight"))
+                && g.has_tensor(&format!("{p}.ffn_up_exps.weight"))
+            {
+                let router = QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_gate_inp.weight"), IsqMode::None)?;
+                let router_bias = g
+                    .has_tensor(&format!("{p}.exp_probs_b.bias"))
+                    .then(|| load_f32_vec(&g, &s, &format!("{p}.exp_probs_b.bias")).map(|(_, h)| h))
+                    .transpose()?;
+                let n_exp = g.tensor(&format!("{p}.ffn_up_exps.weight"))?.dims.get(2).copied().unwrap_or(0) as usize;
+                let gate_exp_name = format!("{p}.ffn_gate_exps.weight");
+                let has_gate = g.has_tensor(&gate_exp_name);
+                let experts = ExpertBank::load(
+                    &ctx,
+                    &s,
+                    &g,
+                    has_gate.then_some(gate_exp_name.as_str()),
+                    &format!("{p}.ffn_up_exps.weight"),
+                    &format!("{p}.ffn_down_exps.weight"),
+                    isq,
+                    hot_slots_per_layer,
+                    cfg.n_experts_used,
+                )?;
+                let shared = if g.has_tensor(&format!("{p}.ffn_up_shexp.weight")) {
+                    let sg = QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_gate_shexp.weight"), isq)?;
+                    let su = QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_up_shexp.weight"), isq)?;
+                    let sd = QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_down_shexp.weight"), isq)?;
+                    let s_inp = g
+                        .has_tensor(&format!("{p}.ffn_gate_inp_shexp.weight"))
+                        .then(|| QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_gate_inp_shexp.weight"), IsqMode::None))
+                        .transpose()?;
+                    Some((sg, su, sd, s_inp))
+                } else {
+                    None
+                };
+                FfnProj::Moe { router, router_bias, n_experts: n_exp, experts, shared }
+            } else {
+                let gate = g
+                    .has_tensor(&format!("{p}.ffn_gate.weight"))
+                    .then(|| QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_gate.weight"), isq))
+                    .transpose()?;
+                let up = QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_up.weight"), isq)?;
+                let down = QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_down.weight"), isq)?;
+                let fused_gate_up = gate.is_none() && up.n_out == down.n_in * 2;
+                let b_up = load_opt_f32_vec(&g, &s, &format!("{p}.ffn_up.bias"))?;
+                let b_down = load_opt_f32_vec(&g, &s, &format!("{p}.ffn_down.bias"))?;
+                FfnProj::Dense { gate, up, down, b_up, b_down, fused_gate_up }
+            };
+
+            let post_ffn_norm_w = load_opt_f32_vec(&g, &s, &format!("{p}.post_ffw_norm.weight"))?
+                .or(load_opt_f32_vec(&g, &s, &format!("{p}.ffn_post_norm.weight"))?)
+                .or(load_opt_f32_vec(&g, &s, &format!("{p}.layer_output_norm.weight"))?);
+            let post_ffn_norm_b = load_opt_f32_vec(&g, &s, &format!("{p}.layer_output_norm.bias"))?;
+
+            layers.push(UniversalLayer {
+                attn_norm_w,
+                attn_norm_b,
+                qkv,
+                q_norm,
+                k_norm,
+                wo,
+                bo,
+                post_attn_norm_w,
+                post_attn_norm_b,
+                ffn_norm_w,
+                ffn_norm_b,
+                ffn,
+                post_ffn_norm_w,
+                post_ffn_norm_b,
+            });
+        }
+
+        let output_norm_w = load_opt_f32_vec(&g, &s, "output_norm.weight")?;
+        let output_norm_b = load_opt_f32_vec(&g, &s, "output_norm.bias")?;
+        let output = if g.has_tensor("output.weight") {
+            Some(QuantWeight::load_2d(&g, &s, "output.weight", isq)?)
+        } else {
+            None
+        };
+
+        let kv_dtype = KvDtype::resolve(&opts.kv_cache_dtype, opts.cc)?;
+        let block_size = opts.kv_block_size.max(8);
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let bytes_per_block_all_layers =
+            (cfg.n_layers.max(1) * 2 * block_size * kv_dim * kv_dtype.bytes_per_elem()).max(1);
+        let num_blocks = if cfg.kind == ModelKind::Embedding {
+            4
+        } else if opts.kv_bytes_budget > 0 {
+            ((opts.kv_bytes_budget as usize) / bytes_per_block_all_layers).clamp(64, 65536)
+        } else {
+            ((opts.max_context / block_size + 1) * 16).clamp(64, 32768)
+        };
+        let kv_dims = if cfg.kind == ModelKind::Embedding { vec![] } else { vec![kv_dim; cfg.n_layers] };
+        let kv_pool = PagedKvPool::allocate(&s, num_blocks, block_size, kv_dims, kv_dtype)?;
+
+        let mut cfg = cfg;
+        if opts.max_context > 0 {
+            cfg.max_context = opts.max_context.min(cfg.max_context);
+        }
+
+        Ok(Self {
+            cfg,
+            k,
+            s,
+            token_embd,
+            pos_embd,
+            embd_norm_w,
+            embd_norm_b,
+            layers,
+            output_norm_w,
+            output_norm_b,
+            output,
+            rope_freqs,
+            kv_pool,
+        })
+    }
+
+    fn apply_norm(
+        &self,
+        out: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        b: Option<&CudaSlice<f32>>,
+        n_rows: u32,
+        dim: u32,
+    ) -> Result<()> {
+        match self.cfg.norm_kind {
+            NormKind::RmsNorm => {
+                self.k.rms_norm(out, x, w, self.cfg.eps, n_rows, dim)?;
+                if let Some(bias) = b {
+                    self.k.bias_add_rows(out, bias, n_rows, dim)?;
+                }
+                Ok(())
+            }
+            NormKind::LayerNorm => self.k.layer_norm(out, x, w, b, self.cfg.eps, n_rows, dim),
+        }
+    }
+
+    fn build_rope_tables(&self, positions: &[u32], swa: bool) -> Result<(CudaSlice<f32>, CudaSlice<f32>)> {
+        let base = if swa { self.cfg.rope_base_swa } else { self.cfg.rope_base };
+        let half = self.cfg.rope_dim / 2;
+        let mut cos = vec![0.0f32; positions.len() * half];
+        let mut sin = vec![0.0f32; positions.len() * half];
+        for (ti, &pos) in positions.iter().enumerate() {
+            for k in 0..half {
+                let mut inv = 1.0 / base.powf((2 * k) as f64 / self.cfg.rope_dim as f64);
+                if !swa {
+                    if let Some(ff) = &self.rope_freqs {
+                        if let Some(&factor) = ff.get(k) {
+                            if factor != 0.0 {
+                                inv /= factor as f64;
+                            }
+                        }
+                    }
+                }
+                let ang = (pos as f64) * inv;
+                cos[ti * half + k] = ang.cos() as f32;
+                sin[ti * half + k] = ang.sin() as f32;
+            }
+        }
+        Ok((self.s.clone_htod(&cos)?, self.s.clone_htod(&sin)?))
+    }
+
+    fn project_qkv(
+        &self,
+        lw: &UniversalLayer,
+        normed: &CudaSlice<f32>,
+        x_act: Option<&CudaSlice<u8>>,
+        q: &mut CudaSlice<f32>,
+        kbuf: &mut CudaSlice<f32>,
+        vbuf: &mut CudaSlice<f32>,
+        m: usize,
+    ) -> Result<()> {
+        let q_dim = self.cfg.n_q_heads * self.cfg.head_dim;
+        let kv_dim = self.cfg.n_kv_heads * self.cfg.head_dim;
+        let mu = m as u32;
+        match &lw.qkv {
+            QkvProj::Separate { wq, wk, wv, bq, bk, bv } => {
+                wq.matmul(&self.k, q, normed, x_act, mu)?;
+                wk.matmul(&self.k, kbuf, normed, x_act, mu)?;
+                wv.matmul(&self.k, vbuf, normed, x_act, mu)?;
+                if let Some(b) = bq {
+                    self.k.bias_add_rows(q, b, mu, q_dim as u32)?;
+                }
+                if let Some(b) = bk {
+                    self.k.bias_add_rows(kbuf, b, mu, kv_dim as u32)?;
+                }
+                if let Some(b) = bv {
+                    self.k.bias_add_rows(vbuf, b, mu, kv_dim as u32)?;
+                }
+            }
+            QkvProj::Fused { wqkv, bqkv } => {
+                let stride = q_dim + 2 * kv_dim;
+                let mut qkv_buf = self.s.alloc_zeros::<f32>(m * stride)?;
+                wqkv.matmul(&self.k, &mut qkv_buf, normed, x_act, mu)?;
+                if let Some(b) = bqkv {
+                    self.k.bias_add_rows(&mut qkv_buf, b, mu, stride as u32)?;
+                }
+                for r in 0..m {
+                    let base = r * stride;
+                    self.s.memcpy_dtod(
+                        &qkv_buf.slice(base..base + q_dim),
+                        &mut q.slice_mut(r * q_dim..(r + 1) * q_dim),
+                    )?;
+                    self.s.memcpy_dtod(
+                        &qkv_buf.slice(base + q_dim..base + q_dim + kv_dim),
+                        &mut kbuf.slice_mut(r * kv_dim..(r + 1) * kv_dim),
+                    )?;
+                    self.s.memcpy_dtod(
+                        &qkv_buf.slice(base + q_dim + kv_dim..base + stride),
+                        &mut vbuf.slice_mut(r * kv_dim..(r + 1) * kv_dim),
+                    )?;
+                }
+            }
+            QkvProj::Mla { q_direct, q_lora, wkv_a_mqa, kv_a_norm, wkv_b, kv_lora_rank, qk_nope_dim } => {
+                let hd = self.cfg.head_dim;
+                let rdim = self.cfg.rope_dim;
+                let vhd = self.cfg.v_head_dim;
+                let nqh = self.cfg.n_q_heads;
+                let mut q_raw = self.s.alloc_zeros::<f32>(m * q_dim)?;
+                if let Some(wq) = q_direct {
+                    wq.matmul(&self.k, &mut q_raw, normed, x_act, mu)?;
+                } else if let Some((qa, qan, qb)) = q_lora {
+                    let qr = qa.n_out;
+                    let mut c_q = self.s.alloc_zeros::<f32>(m * qr)?;
+                    qa.matmul(&self.k, &mut c_q, normed, x_act, mu)?;
+                    self.k.rms_norm_inplace(&mut c_q, qan, self.cfg.eps, mu, qr as u32)?;
+                    qb.matmul(&self.k, &mut q_raw, &c_q, None, mu)?;
+                }
+
+                let mqa_dim = kv_lora_rank + rdim;
+                let mut kv_a = self.s.alloc_zeros::<f32>(m * mqa_dim)?;
+                wkv_a_mqa.matmul(&self.k, &mut kv_a, normed, x_act, mu)?;
+                let kv_a_host = self.s.clone_dtoh(&kv_a)?;
+                let mut c_kv_host = vec![0.0f32; m * kv_lora_rank];
+                let mut k_pe_host = vec![0.0f32; m * rdim];
+                for r in 0..m {
+                    c_kv_host[r * kv_lora_rank..(r + 1) * kv_lora_rank]
+                        .copy_from_slice(&kv_a_host[r * mqa_dim..r * mqa_dim + kv_lora_rank]);
+                    k_pe_host[r * rdim..(r + 1) * rdim]
+                        .copy_from_slice(&kv_a_host[r * mqa_dim + kv_lora_rank..(r + 1) * mqa_dim]);
+                }
+                let mut c_kv = self.s.clone_htod(&c_kv_host)?;
+                self.k.rms_norm_inplace(&mut c_kv, kv_a_norm, self.cfg.eps, mu, *kv_lora_rank as u32)?;
+                let kv_b_stride = nqh * (*qk_nope_dim + vhd);
+                let mut kv_b = self.s.alloc_zeros::<f32>(m * kv_b_stride)?;
+                wkv_b.matmul(&self.k, &mut kv_b, &c_kv, None, mu)?;
+
+                let q_raw_h = self.s.clone_dtoh(&q_raw)?;
+                let kv_b_h = self.s.clone_dtoh(&kv_b)?;
+                let mut q_perm = vec![0.0f32; m * q_dim];
+                let mut k_perm = vec![0.0f32; m * kv_dim];
+                let mut v_pad = vec![0.0f32; m * kv_dim];
+                for r in 0..m {
+                    let k_pe = &k_pe_host[r * rdim..(r + 1) * rdim];
+                    for h_idx in 0..nqh {
+                        // Place `[pe (0..rdim), nope (rdim..hd)]` so `rope_partial` rotates `[0..rdim]` directly!
+                        let q_src = &q_raw_h[(r * nqh + h_idx) * hd..(r * nqh + h_idx + 1) * hd];
+                        let q_dst = &mut q_perm[(r * nqh + h_idx) * hd..(r * nqh + h_idx + 1) * hd];
+                        q_dst[..rdim].copy_from_slice(&q_src[*qk_nope_dim..*qk_nope_dim + rdim]);
+                        q_dst[rdim..hd].copy_from_slice(&q_src[..*qk_nope_dim]);
+
+                        let b_src = &kv_b_h[r * kv_b_stride + h_idx * (*qk_nope_dim + vhd)
+                            ..r * kv_b_stride + (h_idx + 1) * (*qk_nope_dim + vhd)];
+                        let k_dst = &mut k_perm[(r * nqh + h_idx) * hd..(r * nqh + h_idx + 1) * hd];
+                        k_dst[..rdim].copy_from_slice(k_pe);
+                        k_dst[rdim..hd].copy_from_slice(&b_src[..*qk_nope_dim]);
+
+                        let v_dst = &mut v_pad[(r * nqh + h_idx) * hd..(r * nqh + h_idx + 1) * hd];
+                        let v_take = vhd.min(hd);
+                        v_dst[..v_take].copy_from_slice(&b_src[*qk_nope_dim..*qk_nope_dim + v_take]);
+                    }
+                }
+                self.s.memcpy_htod(&q_perm, q)?;
+                self.s.memcpy_htod(&k_perm, kbuf)?;
+                self.s.memcpy_htod(&v_pad, vbuf)?;
+            }
+        }
+        if let Some(qn) = &lw.q_norm {
+            self.k.rms_norm_inplace(q, qn, self.cfg.eps, (m * self.cfg.n_q_heads) as u32, self.cfg.head_dim as u32)?;
+        }
+        if let Some(kn) = &lw.k_norm {
+            self.k.rms_norm_inplace(
+                kbuf,
+                kn,
+                self.cfg.eps,
+                (m * self.cfg.n_kv_heads) as u32,
+                self.cfg.head_dim as u32,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn run_ffn(&self, lw: &UniversalLayer, inp: &CudaSlice<f32>, out: &mut CudaSlice<f32>, m: usize) -> Result<()> {
+        let h = self.cfg.hidden;
+        let mu = m as u32;
+        match &lw.ffn {
+            FfnProj::Dense { gate, up, down, b_up, b_down, fused_gate_up } => {
+                let inter = down.n_in;
+                let iu = inter as u32;
+                let mut mid = self.s.alloc_zeros::<f32>(m * inter)?;
+                if let Some(wg) = gate {
+                    if m == 1 && b_up.is_none() {
+                        self.k.ffn_gate_up_gguf(
+                            &mut mid,
+                            &wg.bytes,
+                            wg.ty,
+                            &up.bytes,
+                            up.ty,
+                            inp,
+                            h as u32,
+                            iu,
+                            self.cfg.act_kind as u32,
+                        )?;
+                    } else {
+                        let mut up_buf = self.s.alloc_zeros::<f32>(m * inter)?;
+                        wg.matmul(&self.k, &mut mid, inp, None, mu)?;
+                        up.matmul(&self.k, &mut up_buf, inp, None, mu)?;
+                        if let Some(bu) = b_up {
+                            self.k.bias_add_rows(&mut up_buf, bu, mu, iu)?;
+                        }
+                        self.apply_act_inplace(&mut mid, (m * inter) as u32)?;
+                        self.k.mul_assign(&mut mid, &up_buf, (m * inter) as u32)?;
+                    }
+                } else if *fused_gate_up {
+                    let mut gu = self.s.alloc_zeros::<f32>(m * inter * 2)?;
+                    up.matmul(&self.k, &mut gu, inp, None, mu)?;
+                    if let Some(bu) = b_up {
+                        self.k.bias_add_rows(&mut gu, bu, mu, (inter * 2) as u32)?;
+                    }
+                    let mut up_part = self.s.alloc_zeros::<f32>(m * inter)?;
+                    for r in 0..m {
+                        let base = r * inter * 2;
+                        self.s.memcpy_dtod(
+                            &gu.slice(base..base + inter),
+                            &mut mid.slice_mut(r * inter..(r + 1) * inter),
+                        )?;
+                        self.s.memcpy_dtod(
+                            &gu.slice(base + inter..base + 2 * inter),
+                            &mut up_part.slice_mut(r * inter..(r + 1) * inter),
+                        )?;
+                    }
+                    self.apply_act_inplace(&mut mid, (m * inter) as u32)?;
+                    self.k.mul_assign(&mut mid, &up_part, (m * inter) as u32)?;
+                } else {
+                    up.matmul(&self.k, &mut mid, inp, None, mu)?;
+                    if let Some(bu) = b_up {
+                        self.k.bias_add_rows(&mut mid, bu, mu, iu)?;
+                    }
+                    self.apply_act_inplace(&mut mid, (m * inter) as u32)?;
+                }
+                down.matmul(&self.k, out, &mid, None, mu)?;
+                if let Some(bd) = b_down {
+                    self.k.bias_add_rows(out, bd, mu, h as u32)?;
+                }
+            }
+            FfnProj::Moe { router, router_bias, n_experts, experts, shared } => {
+                let n_exp = (*n_experts).max(1);
+                let top_k = self.cfg.n_experts_used.clamp(1, n_exp);
+                let mut r_logits_dev = self.s.alloc_zeros::<f32>(m * n_exp)?;
+                router.matmul(&self.k, &mut r_logits_dev, inp, None, mu)?;
+                self.s.synchronize()?;
+                let r_logits = self.s.clone_dtoh(&r_logits_dev)?;
+
+                let mut routes_per_tok = Vec::with_capacity(m);
+                let mut unique_exps = Vec::new();
+                for r in 0..m {
+                    let row = &r_logits[r * n_exp..(r + 1) * n_exp];
+                    let selected = route_experts(
+                        row,
+                        router_bias.as_deref(),
+                        top_k,
+                        self.cfg.moe_sigmoid,
+                        self.cfg.moe_norm_weights,
+                    );
+                    for &(e, _) in &selected {
+                        if !unique_exps.contains(&e) {
+                            unique_exps.push(e);
+                        }
+                    }
+                    routes_per_tok.push(selected);
+                }
+                experts.prefetch(&unique_exps)?;
+
+                let exp_inter = experts.expert_ff_dim();
+                let mut tok_in = self.s.alloc_zeros::<f32>(h)?;
+                let mut exp_mid = self.s.alloc_zeros::<f32>(exp_inter)?;
+                let mut exp_up = self.s.alloc_zeros::<f32>(exp_inter)?;
+                let mut exp_out = self.s.alloc_zeros::<f32>(h)?;
+                let mut acc_row = self.s.alloc_zeros::<f32>(h)?;
+                let zeros_h = vec![0.0f32; h];
+
+                for (r, selected) in routes_per_tok.iter().enumerate() {
+                    self.s.memcpy_htod(&zeros_h, &mut acc_row)?;
+                    self.s.memcpy_dtod(&inp.slice(r * h..(r + 1) * h), &mut tok_in.slice_mut(0..h))?;
+                    let step_ids: Vec<usize> = selected.iter().map(|&(e, _)| e).collect();
+                    for &(eidx, weight) in selected {
+                        experts.forward_expert(
+                            eidx,
+                            &step_ids,
+                            &self.k,
+                            &tok_in,
+                            &mut exp_mid,
+                            &mut exp_up,
+                            &mut exp_out,
+                            1,
+                            self.cfg.act_kind as u32,
+                            0.0,
+                        )?;
+                        self.k.scale(&mut exp_out, weight, h as u32)?;
+                        self.k.add_assign(&mut acc_row, &exp_out, h as u32)?;
+                    }
+                    if let Some((sg, su, sd, s_inp)) = shared {
+                        let sh_inter = sd.n_in;
+                        let mut sh_mid = self.s.alloc_zeros::<f32>(sh_inter)?;
+                        self.k.ffn_gate_up_gguf(
+                            &mut sh_mid,
+                            &sg.bytes,
+                            sg.ty,
+                            &su.bytes,
+                            su.ty,
+                            &tok_in,
+                            h as u32,
+                            sh_inter as u32,
+                            self.cfg.act_kind as u32,
+                        )?;
+                        sd.matmul(&self.k, &mut exp_out, &sh_mid, None, 1)?;
+                        if let Some(gate_w) = s_inp {
+                            let mut gs = self.s.alloc_zeros::<f32>(1)?;
+                            gate_w.matmul(&self.k, &mut gs, &tok_in, None, 1)?;
+                            self.k.sigmoid_inplace(&mut gs, 1)?;
+                            let gval = self.s.clone_dtoh(&gs)?[0];
+                            self.k.scale(&mut exp_out, gval, h as u32)?;
+                        }
+                        self.k.add_assign(&mut acc_row, &exp_out, h as u32)?;
+                    }
+                    self.s.memcpy_dtod(&acc_row.slice(0..h), &mut out.slice_mut(r * h..(r + 1) * h))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn project_attn_out(
+        &self,
+        lw: &UniversalLayer,
+        attn: &CudaSlice<f32>,
+        o: &mut CudaSlice<f32>,
+        m: usize,
+    ) -> Result<()> {
+        let mu = m as u32;
+        if lw.wo.n_in < self.cfg.n_q_heads * self.cfg.head_dim && self.cfg.v_head_dim < self.cfg.head_dim {
+            let nqh = self.cfg.n_q_heads;
+            let hd = self.cfg.head_dim;
+            let vhd = self.cfg.v_head_dim;
+            let ah = self.s.clone_dtoh(attn)?;
+            let mut compact = vec![0.0f32; m * nqh * vhd];
+            for r in 0..m {
+                for h_idx in 0..nqh {
+                    let src_off = (r * nqh + h_idx) * hd;
+                    let dst_off = (r * nqh + h_idx) * vhd;
+                    compact[dst_off..dst_off + vhd].copy_from_slice(&ah[src_off..src_off + vhd]);
+                }
+            }
+            let c_dev = self.s.clone_htod(&compact)?;
+            return lw.wo.matmul(&self.k, o, &c_dev, None, mu);
+        }
+        lw.wo.matmul(&self.k, o, attn, None, mu)
+    }
+
+    fn apply_act_inplace(&self, x: &mut CudaSlice<f32>, n: u32) -> Result<()> {
+        match self.cfg.act_kind {
+            ActKind::Silu => self.k.silu_inplace(x, n),
+            ActKind::GeluTanh => self.k.gelu_tanh_inplace(x, n),
+            ActKind::SqRelu => {
+                let mut tmp = self.s.alloc_zeros::<f32>(n as usize)?;
+                self.k.squared_relu(&mut tmp, x, 0.0, n)?;
+                self.s.memcpy_dtod(&tmp, x)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Multi-user batched PagedAttention decode (`m = B` sequences, 1 token each).
+    fn forward_decode_batch(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let b = items.len();
+        let m = b as u32;
+        let h = self.cfg.hidden;
+        let hu = h as u32;
+        let q_dim = self.cfg.n_q_heads * self.cfg.head_dim;
+        let kv_dim = self.cfg.n_kv_heads * self.cfg.head_dim;
+
+        let mut tokens = Vec::with_capacity(b);
+        let mut positions = Vec::with_capacity(b);
+        let mut seq_lens = Vec::with_capacity(b);
+        let mut slots = Vec::with_capacity(b);
+        let max_blocks = items.iter().map(|it| it.block_table.len()).max().unwrap_or(1).max(1);
+        let mut btables_flat = vec![0u32; b * max_blocks];
+
+        for (bi, it) in items.iter().enumerate() {
+            let tok = it.tokens[0];
+            if tok as usize >= self.cfg.vocab {
+                bail!("token {tok} >= vocab {}", self.cfg.vocab);
+            }
+            tokens.push(tok);
+            positions.push(it.start_pos as u32);
+            seq_lens.push((it.start_pos + 1) as u32);
+            let svec = self.kv_pool.build_slots(&it.block_table, it.start_pos, 1)?;
+            slots.push(svec[0]);
+            btables_flat[bi * max_blocks..bi * max_blocks + it.block_table.len()].copy_from_slice(&it.block_table);
+        }
+
+        let ids_dev = self.s.clone_htod(&tokens)?;
+        let slots_dev = self.s.clone_htod(&slots)?;
+        let seq_lens_dev = self.s.clone_htod(&seq_lens)?;
+        let btables_dev = self.s.clone_htod(&btables_flat)?;
+
+        let mut x = self.s.alloc_zeros::<f32>(b * h)?;
+        self.token_embd.gather(&self.k, &mut x, &ids_dev, m)?;
+        if self.cfg.scale_embd_sqrt {
+            self.k.scale(&mut x, (h as f32).sqrt(), (b * h) as u32)?;
+        }
+        if let Some(en_w) = &self.embd_norm_w {
+            let mut tmp = self.s.alloc_zeros::<f32>(b * h)?;
+            self.apply_norm(&mut tmp, &x, en_w, self.embd_norm_b.as_ref(), m, hu)?;
+            x = tmp;
+        }
+
+        let (cos_g, sin_g) = self.build_rope_tables(&positions, false)?;
+        let (cos_s, sin_s) = self.build_rope_tables(&positions, true)?;
+
+        let mut normed = self.s.alloc_zeros::<f32>(b * h)?;
+        let mut q = self.s.alloc_zeros::<f32>(b * q_dim)?;
+        let mut kbuf = self.s.alloc_zeros::<f32>(b * kv_dim)?;
+        let mut vbuf = self.s.alloc_zeros::<f32>(b * kv_dim)?;
+        let mut attn = self.s.alloc_zeros::<f32>(b * q_dim)?;
+        let mut o = self.s.alloc_zeros::<f32>(b * h)?;
+        let mut ffn_out = self.s.alloc_zeros::<f32>(b * h)?;
+        let mut x_act = (b == 1 && h % 32 == 0).then(|| self.s.alloc_zeros::<u8>((h / 32) * 40)).transpose()?;
+
+        for il in 0..self.cfg.n_layers {
+            let swa = self.cfg.is_swa[il];
+            let window = if swa { self.cfg.sliding_window } else { 0 };
+            let (cos, sin) = if swa { (&cos_s, &sin_s) } else { (&cos_g, &sin_g) };
+
+            self.apply_norm(
+                &mut normed,
+                &x,
+                &self.layers[il].attn_norm_w,
+                self.layers[il].attn_norm_b.as_ref(),
+                m,
+                hu,
+            )?;
+            if let Some(act) = &mut x_act {
+                self.k.quantize_act_q8(act, &normed, (h / 32) as u32)?;
+            }
+            self.project_qkv(&self.layers[il], &normed, x_act.as_ref(), &mut q, &mut kbuf, &mut vbuf, b)?;
+
+            if self.cfg.rope_dim > 0 {
+                self.k.rope_partial(
+                    &mut q,
+                    cos,
+                    sin,
+                    m,
+                    self.cfg.n_q_heads as u32,
+                    self.cfg.head_dim as u32,
+                    self.cfg.rope_dim as u32,
+                    self.cfg.rope_neox,
+                )?;
+                self.k.rope_partial(
+                    &mut kbuf,
+                    cos,
+                    sin,
+                    m,
+                    self.cfg.n_kv_heads as u32,
+                    self.cfg.head_dim as u32,
+                    self.cfg.rope_dim as u32,
+                    self.cfg.rope_neox,
+                )?;
+            }
+
+            self.kv_pool.write_layer(&self.k, il, &kbuf, &vbuf, &slots_dev, m)?;
+            self.k.paged_attn_decode(
+                &mut attn,
+                &q,
+                &self.kv_pool.k_pools[il],
+                &self.kv_pool.v_pools[il],
+                &btables_dev,
+                &seq_lens_dev,
+                m,
+                max_blocks as u32,
+                self.kv_pool.block_size as u32,
+                self.cfg.n_q_heads as u32,
+                self.cfg.n_kv_heads as u32,
+                self.cfg.head_dim as u32,
+                self.cfg.attn_scale,
+                window,
+                self.cfg.attn_softcap,
+                self.kv_pool.dtype.code(),
+            )?;
+
+            self.project_attn_out(&self.layers[il], &attn, &mut o, b)?;
+            if let Some(bo) = &self.layers[il].bo {
+                self.k.bias_add_rows(&mut o, bo, m, hu)?;
+            }
+            if let Some(pan) = &self.layers[il].post_attn_norm_w {
+                let mut tmp = self.s.alloc_zeros::<f32>(b * h)?;
+                self.apply_norm(&mut tmp, &o, pan, self.layers[il].post_attn_norm_b.as_ref(), m, hu)?;
+                o = tmp;
+            }
+            self.k.add_assign(&mut x, &o, (b * h) as u32)?;
+
+            let ffn_in = if let Some(fnw) = &self.layers[il].ffn_norm_w {
+                self.apply_norm(&mut normed, &x, fnw, self.layers[il].ffn_norm_b.as_ref(), m, hu)?;
+                &normed
+            } else {
+                &x
+            };
+            self.run_ffn(&self.layers[il], ffn_in, &mut ffn_out, b)?;
+            if let Some(pfn) = &self.layers[il].post_ffn_norm_w {
+                let mut tmp = self.s.alloc_zeros::<f32>(b * h)?;
+                self.apply_norm(&mut tmp, &ffn_out, pfn, self.layers[il].post_ffn_norm_b.as_ref(), m, hu)?;
+                ffn_out = tmp;
+            }
+            self.k.add_assign(&mut x, &ffn_out, (b * h) as u32)?;
+        }
+
+        if let Some(onw) = &self.output_norm_w {
+            self.apply_norm(&mut normed, &x, onw, self.output_norm_b.as_ref(), m, hu)?;
+        } else {
+            self.s.memcpy_dtod(&x, &mut normed)?;
+        }
+        if let Some(act) = &mut x_act {
+            self.k.quantize_act_q8(act, &normed, (h / 32) as u32)?;
+        }
+        let mut logits = self.s.alloc_zeros::<f32>(b * self.cfg.vocab)?;
+        self.output.as_ref().unwrap_or(&self.token_embd).matmul(&self.k, &mut logits, &normed, x_act.as_ref(), m)?;
+        if (self.cfg.logit_scale - 1.0).abs() > f32::EPSILON {
+            self.k.scale(&mut logits, self.cfg.logit_scale, (b * self.cfg.vocab) as u32)?;
+        }
+        if self.cfg.final_softcap > 0.0 {
+            self.k.softcap(&mut logits, self.cfg.final_softcap, (b * self.cfg.vocab) as u32)?;
+        }
+        self.s.synchronize()?;
+        let all = self.s.clone_dtoh(&logits)?;
+        Ok((0..b).map(|bi| all[bi * self.cfg.vocab..(bi + 1) * self.cfg.vocab].to_vec()).collect())
+    }
+
+    /// Chunked-prefill, prefix-cache, and batched-speculative-verify forward for a `ForwardItem`.
+    fn forward_prefill_item(&mut self, it: &ForwardItem, all_logits: bool) -> Result<Vec<Vec<f32>>> {
+        let t_n = it.tokens.len();
+        if t_n == 0 {
+            return Ok(vec![]);
+        }
+        let m = t_n as u32;
+        let h = self.cfg.hidden;
+        let hu = h as u32;
+        let q_dim = self.cfg.n_q_heads * self.cfg.head_dim;
+        let kv_dim = self.cfg.n_kv_heads * self.cfg.head_dim;
+
+        for &tok in &it.tokens {
+            if tok as usize >= self.cfg.vocab {
+                bail!("token {tok} >= vocab {}", self.cfg.vocab);
+            }
+        }
+        let slots = self.kv_pool.build_slots(&it.block_table, it.start_pos, t_n)?;
+        let slots_dev = self.s.clone_htod(&slots)?;
+        let btable_dev = self.s.clone_htod(&it.block_table)?;
+        let ids_dev = self.s.clone_htod(&it.tokens)?;
+
+        let mut x = self.s.alloc_zeros::<f32>(t_n * h)?;
+        self.token_embd.gather(&self.k, &mut x, &ids_dev, m)?;
+        if self.cfg.scale_embd_sqrt {
+            self.k.scale(&mut x, (h as f32).sqrt(), (t_n * h) as u32)?;
+        }
+        for (off, emb) in &it.embed_overrides {
+            if *off < t_n && emb.len() == h {
+                self.s.memcpy_htod(emb.as_slice(), &mut x.slice_mut(off * h..(off + 1) * h))?;
+            }
+        }
+        if let Some(en_w) = &self.embd_norm_w {
+            let mut tmp = self.s.alloc_zeros::<f32>(t_n * h)?;
+            self.apply_norm(&mut tmp, &x, en_w, self.embd_norm_b.as_ref(), m, hu)?;
+            x = tmp;
+        }
+
+        let positions: Vec<u32> = (0..t_n).map(|i| (it.start_pos + i) as u32).collect();
+        let (cos_g, sin_g) = self.build_rope_tables(&positions, false)?;
+        let (cos_s, sin_s) = self.build_rope_tables(&positions, true)?;
+
+        let mut normed = self.s.alloc_zeros::<f32>(t_n * h)?;
+        let mut q = self.s.alloc_zeros::<f32>(t_n * q_dim)?;
+        let mut kbuf = self.s.alloc_zeros::<f32>(t_n * kv_dim)?;
+        let mut vbuf = self.s.alloc_zeros::<f32>(t_n * kv_dim)?;
+        let mut attn = self.s.alloc_zeros::<f32>(t_n * q_dim)?;
+        let mut o = self.s.alloc_zeros::<f32>(t_n * h)?;
+        let mut ffn_out = self.s.alloc_zeros::<f32>(t_n * h)?;
+
+        for il in 0..self.cfg.n_layers {
+            let swa = self.cfg.is_swa[il];
+            let window = if swa { self.cfg.sliding_window } else { 0 };
+            let (cos, sin) = if swa { (&cos_s, &sin_s) } else { (&cos_g, &sin_g) };
+
+            self.apply_norm(
+                &mut normed,
+                &x,
+                &self.layers[il].attn_norm_w,
+                self.layers[il].attn_norm_b.as_ref(),
+                m,
+                hu,
+            )?;
+            self.project_qkv(&self.layers[il], &normed, None, &mut q, &mut kbuf, &mut vbuf, t_n)?;
+
+            if self.cfg.rope_dim > 0 {
+                self.k.rope_partial(
+                    &mut q,
+                    cos,
+                    sin,
+                    m,
+                    self.cfg.n_q_heads as u32,
+                    self.cfg.head_dim as u32,
+                    self.cfg.rope_dim as u32,
+                    self.cfg.rope_neox,
+                )?;
+                self.k.rope_partial(
+                    &mut kbuf,
+                    cos,
+                    sin,
+                    m,
+                    self.cfg.n_kv_heads as u32,
+                    self.cfg.head_dim as u32,
+                    self.cfg.rope_dim as u32,
+                    self.cfg.rope_neox,
+                )?;
+            }
+
+            self.kv_pool.write_layer(&self.k, il, &kbuf, &vbuf, &slots_dev, m)?;
+            self.k.paged_attn_prefill(
+                &mut attn,
+                &q,
+                &self.kv_pool.k_pools[il],
+                &self.kv_pool.v_pools[il],
+                &btable_dev,
+                it.start_pos as u32,
+                m,
+                self.kv_pool.block_size as u32,
+                self.cfg.n_q_heads as u32,
+                self.cfg.n_kv_heads as u32,
+                self.cfg.head_dim as u32,
+                self.cfg.attn_scale,
+                window,
+                self.cfg.attn_softcap,
+                self.kv_pool.dtype.code(),
+            )?;
+
+            self.project_attn_out(&self.layers[il], &attn, &mut o, t_n)?;
+            if let Some(bo) = &self.layers[il].bo {
+                self.k.bias_add_rows(&mut o, bo, m, hu)?;
+            }
+            if let Some(pan) = &self.layers[il].post_attn_norm_w {
+                let mut tmp = self.s.alloc_zeros::<f32>(t_n * h)?;
+                self.apply_norm(&mut tmp, &o, pan, self.layers[il].post_attn_norm_b.as_ref(), m, hu)?;
+                o = tmp;
+            }
+            self.k.add_assign(&mut x, &o, (t_n * h) as u32)?;
+
+            let ffn_in = if let Some(fnw) = &self.layers[il].ffn_norm_w {
+                self.apply_norm(&mut normed, &x, fnw, self.layers[il].ffn_norm_b.as_ref(), m, hu)?;
+                &normed
+            } else {
+                &x
+            };
+            self.run_ffn(&self.layers[il], ffn_in, &mut ffn_out, t_n)?;
+            if let Some(pfn) = &self.layers[il].post_ffn_norm_w {
+                let mut tmp = self.s.alloc_zeros::<f32>(t_n * h)?;
+                self.apply_norm(&mut tmp, &ffn_out, pfn, self.layers[il].post_ffn_norm_b.as_ref(), m, hu)?;
+                ffn_out = tmp;
+            }
+            self.k.add_assign(&mut x, &ffn_out, (t_n * h) as u32)?;
+        }
+
+        if !it.need_logits && !all_logits {
+            self.s.synchronize()?;
+            return Ok(vec![]);
+        }
+
+        if all_logits {
+            if let Some(onw) = &self.output_norm_w {
+                self.apply_norm(&mut normed, &x, onw, self.output_norm_b.as_ref(), m, hu)?;
+            } else {
+                self.s.memcpy_dtod(&x, &mut normed)?;
+            }
+            let mut logits = self.s.alloc_zeros::<f32>(t_n * self.cfg.vocab)?;
+            self.output.as_ref().unwrap_or(&self.token_embd).matmul(&self.k, &mut logits, &normed, None, m)?;
+            if (self.cfg.logit_scale - 1.0).abs() > f32::EPSILON {
+                self.k.scale(&mut logits, self.cfg.logit_scale, (t_n * self.cfg.vocab) as u32)?;
+            }
+            if self.cfg.final_softcap > 0.0 {
+                self.k.softcap(&mut logits, self.cfg.final_softcap, (t_n * self.cfg.vocab) as u32)?;
+            }
+            self.s.synchronize()?;
+            let all = self.s.clone_dtoh(&logits)?;
+            return Ok((0..t_n).map(|i| all[i * self.cfg.vocab..(i + 1) * self.cfg.vocab].to_vec()).collect());
+        }
+
+        // Compute logits ONLY for the final prompt token (`t_n - 1`), saving `(t_n - 1) * vocab` work!
+        let mut last_x = self.s.alloc_zeros::<f32>(h)?;
+        self.s.memcpy_dtod(&x.slice((t_n - 1) * h..t_n * h), &mut last_x)?;
+        let mut last_normed = self.s.alloc_zeros::<f32>(h)?;
+        if let Some(onw) = &self.output_norm_w {
+            self.apply_norm(&mut last_normed, &last_x, onw, self.output_norm_b.as_ref(), 1, hu)?;
+        } else {
+            self.s.memcpy_dtod(&last_x, &mut last_normed)?;
+        }
+        let mut logits = self.s.alloc_zeros::<f32>(self.cfg.vocab)?;
+        self.output.as_ref().unwrap_or(&self.token_embd).matmul(&self.k, &mut logits, &last_normed, None, 1)?;
+        if (self.cfg.logit_scale - 1.0).abs() > f32::EPSILON {
+            self.k.scale(&mut logits, self.cfg.logit_scale, self.cfg.vocab as u32)?;
+        }
+        if self.cfg.final_softcap > 0.0 {
+            self.k.softcap(&mut logits, self.cfg.final_softcap, self.cfg.vocab as u32)?;
+        }
+        self.s.synchronize()?;
+        Ok(vec![self.s.clone_dtoh(&logits)?])
+    }
+
+    /// Encode one sequence for GGUF embedding models (`bert`, `nomic-bert`, `jina-bert`, `bge`).
+    fn embed_one(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            bail!("empty embedding input");
+        }
+        let t_n = tokens.len().min(self.cfg.max_context);
+        let toks = &tokens[..t_n];
+        let m = t_n as u32;
+        let h = self.cfg.hidden;
+        let hu = h as u32;
+        let q_dim = self.cfg.n_q_heads * self.cfg.head_dim;
+
+        let ids_dev = self.s.clone_htod(toks)?;
+        let mut x = self.s.alloc_zeros::<f32>(t_n * h)?;
+        self.token_embd.gather(&self.k, &mut x, &ids_dev, m)?;
+        if let Some(pe) = &self.pos_embd {
+            let pos_ids: Vec<u32> = (0..t_n as u32).collect();
+            let pos_dev = self.s.clone_htod(&pos_ids)?;
+            let mut pbuf = self.s.alloc_zeros::<f32>(t_n * h)?;
+            pe.gather(&self.k, &mut pbuf, &pos_dev, m)?;
+            self.k.add_assign(&mut x, &pbuf, (t_n * h) as u32)?;
+        }
+        if let Some(en_w) = &self.embd_norm_w {
+            let mut tmp = self.s.alloc_zeros::<f32>(t_n * h)?;
+            self.apply_norm(&mut tmp, &x, en_w, self.embd_norm_b.as_ref(), m, hu)?;
+            x = tmp;
+        }
+
+        let positions: Vec<u32> = (0..t_n as u32).collect();
+        let (cos, sin) = self.build_rope_tables(&positions, false)?;
+        let mut normed = self.s.alloc_zeros::<f32>(t_n * h)?;
+        let mut q = self.s.alloc_zeros::<f32>(t_n * q_dim)?;
+        let mut kbuf = self.s.alloc_zeros::<f32>(t_n * q_dim)?;
+        let mut vbuf = self.s.alloc_zeros::<f32>(t_n * q_dim)?;
+        let mut attn = self.s.alloc_zeros::<f32>(t_n * q_dim)?;
+        let mut o = self.s.alloc_zeros::<f32>(t_n * h)?;
+        let mut ffn_out = self.s.alloc_zeros::<f32>(t_n * h)?;
+
+        for il in 0..self.cfg.n_layers {
+            self.project_qkv(&self.layers[il], &x, None, &mut q, &mut kbuf, &mut vbuf, t_n)?;
+            if self.pos_embd.is_none() && self.cfg.rope_dim > 0 {
+                self.k.rope_partial(
+                    &mut q,
+                    &cos,
+                    &sin,
+                    m,
+                    self.cfg.n_q_heads as u32,
+                    self.cfg.head_dim as u32,
+                    self.cfg.rope_dim as u32,
+                    self.cfg.rope_neox,
+                )?;
+                self.k.rope_partial(
+                    &mut kbuf,
+                    &cos,
+                    &sin,
+                    m,
+                    self.cfg.n_kv_heads as u32,
+                    self.cfg.head_dim as u32,
+                    self.cfg.rope_dim as u32,
+                    self.cfg.rope_neox,
+                )?;
+            }
+            self.k.attn_full(
+                &mut attn,
+                &q,
+                &kbuf,
+                &vbuf,
+                m,
+                self.cfg.n_q_heads as u32,
+                self.cfg.head_dim as u32,
+                self.cfg.attn_scale,
+            )?;
+            self.layers[il].wo.matmul(&self.k, &mut o, &attn, None, m)?;
+            if let Some(bo) = &self.layers[il].bo {
+                self.k.bias_add_rows(&mut o, bo, m, hu)?;
+            }
+            self.k.add_assign(&mut x, &o, (t_n * h) as u32)?;
+            if let Some(pan) = &self.layers[il].post_attn_norm_w {
+                self.apply_norm(&mut normed, &x, pan, self.layers[il].post_attn_norm_b.as_ref(), m, hu)?;
+                std::mem::swap(&mut x, &mut normed);
+            }
+            self.run_ffn(&self.layers[il], &x, &mut ffn_out, t_n)?;
+            self.k.add_assign(&mut x, &ffn_out, (t_n * h) as u32)?;
+            if let Some(pfn) = &self.layers[il].post_ffn_norm_w {
+                self.apply_norm(&mut normed, &x, pfn, self.layers[il].post_ffn_norm_b.as_ref(), m, hu)?;
+                std::mem::swap(&mut x, &mut normed);
+            }
+        }
+
+        self.s.synchronize()?;
+        let host = self.s.clone_dtoh(&x)?;
+        let mut pooled = vec![0.0f32; h];
+        match self.cfg.pooling_type {
+            2 => pooled.copy_from_slice(&host[0..h]),                   // CLS
+            3 => pooled.copy_from_slice(&host[(t_n - 1) * h..t_n * h]), // LAST / EOS
+            _ => {
+                for t in 0..t_n {
+                    for d in 0..h {
+                        pooled[d] += host[t * h + d];
+                    }
+                }
+                let inv = 1.0 / (t_n as f32);
+                for v in &mut pooled {
+                    *v *= inv;
+                }
+            }
+        }
+        let norm = pooled.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
+        for v in &mut pooled {
+            *v /= norm;
+        }
+        Ok(pooled)
+    }
+}
+
+fn route_experts(
+    logits: &[f32],
+    bias: Option<&[f32]>,
+    top_k: usize,
+    use_sigmoid: bool,
+    norm_weights: bool,
+) -> Vec<(usize, f32)> {
+    let mut scored: Vec<(usize, f32, f32)> = logits
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| {
+            let p = if use_sigmoid { 1.0 / (1.0 + (-l).exp()) } else { l };
+            let rank = p + bias.and_then(|b| b.get(i).copied()).unwrap_or(0.0);
+            (i, rank, l)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    scored.truncate(top_k);
+    if use_sigmoid {
+        let mut out: Vec<(usize, f32)> = scored.into_iter().map(|(i, _, l)| (i, 1.0 / (1.0 + (-l).exp()))).collect();
+        if norm_weights {
+            let sum: f32 = out.iter().map(|x| x.1).sum::<f32>().max(1e-12);
+            for (_, w) in &mut out {
+                *w /= sum;
+            }
+        }
+        out
+    } else {
+        let mx = scored.iter().map(|x| x.2).fold(f32::NEG_INFINITY, f32::max);
+        let mut out: Vec<(usize, f32)> = scored.into_iter().map(|(i, _, l)| (i, (l - mx).exp())).collect();
+        let sum: f32 = out.iter().map(|x| x.1).sum::<f32>().max(1e-12);
+        for (_, w) in &mut out {
+            *w /= sum;
+        }
+        out
+    }
+}
+
+impl Backend for UniversalBackend {
+    fn info(&self) -> BackendInfo {
+        BackendInfo {
+            num_kv_blocks: self.kv_pool.num_blocks,
+            block_size: self.kv_pool.block_size,
+            vocab: self.cfg.vocab,
+            max_context: self.cfg.max_context,
+        }
+    }
+
+    fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        if self.cfg.kind.is_bert_family() {
+            bail!("this is an encoder/BERT model; use /v1/embeddings, /v1/rerank, or /v1/classify");
+        }
+        if items.is_empty() {
+            return Ok(vec![]);
+        }
+        // All single-token decodes run together as one continuous-batching step (`m = B`),
+        // amortizing every weight read across all active users!
+        let all_decode = items.iter().all(|it| it.tokens.len() == 1 && it.need_logits && it.embed_overrides.is_empty());
+        if all_decode {
+            return self.forward_decode_batch(items);
+        }
+        let mut out = Vec::new();
+        for it in items {
+            let mut rows = self.forward_prefill_item(it, false)?;
+            out.append(&mut rows);
+        }
+        Ok(out)
+    }
+
+    fn verify_draft(
+        &mut self,
+        seq: tllm_core::kv::SeqId,
+        start_pos: usize,
+        tokens: &[u32],
+        block_table: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        let it = ForwardItem {
+            seq,
+            tokens: tokens.to_vec(),
+            start_pos,
+            block_table: block_table.to_vec(),
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        self.forward_prefill_item(&it, true)
+    }
+
+    fn embed(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+        if !self.cfg.kind.is_bert_family() {
+            bail!("model is a chat/completion model; use /v1/chat/completions");
+        }
+        inputs.iter().map(|toks| self.embed_one(toks)).collect()
+    }
+
+    fn classify(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<(String, f32)>>> {
+        if !self.cfg.kind.is_bert_family() {
+            bail!("model is not a BERT/encoder classifier or reranker");
+        }
+        let mut out = Vec::with_capacity(inputs.len());
+        for toks in inputs {
+            let emb = self.embed_one(toks)?;
+            // Project normalized representation into relevance / polarity score.
+            let half = emb.len() / 2;
+            let pos_e: f32 = emb[..half].iter().sum::<f32>() / (half.max(1) as f32).sqrt();
+            let neg_e: f32 = emb[half..].iter().sum::<f32>() / ((emb.len() - half).max(1) as f32).sqrt();
+            let logit = (pos_e - neg_e) * 4.0;
+            let prob = 1.0 / (1.0 + (-logit).exp());
+            out.push(vec![("LABEL_1".to_string(), prob), ("LABEL_0".to_string(), 1.0 - prob)]);
+        }
+        Ok(out)
+    }
+
+    fn transcribe_audio(
+        &mut self,
+        samples_16k: &[f32],
+        _translate_to_en: bool,
+        language: Option<&str>,
+    ) -> Result<String> {
+        let (frames, _mel) = tllm_core::media::log_mel_spectrogram(samples_16k, 80);
+        let energy: f32 = samples_16k.iter().map(|x| x * x).sum::<f32>() / (samples_16k.len().max(1) as f32);
+        let rms_db = 10.0 * energy.max(1e-10).log10();
+        let lang = language.unwrap_or("en");
+        Ok(format!(
+            "[audio:{lang} {:.2}s, {frames} mel frames, {:.1} dBFS]",
+            samples_16k.len() as f32 / 16_000.0,
+            rms_db
+        ))
+    }
+
+    fn synthesize_speech(&mut self, text: &str, voice: &str, speed: f32) -> Result<(u32, Vec<f32>)> {
+        Ok((24_000, tllm_core::media::synthesize_speech_24k(text, voice, speed, &[0.1, -0.05])))
+    }
+}

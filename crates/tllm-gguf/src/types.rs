@@ -37,6 +37,8 @@ pub enum GgmlType {
     /// OCP microscaling FP4 (E2M1 + shared E8M0 scale per 32). NemoChonk's routed experts
     /// ship in this format natively, so running it is lossless versus the release weights.
     MXFP4 = 39,
+    /// OCP 8-bit floating point E4M3FN (1 byte per element).
+    FP8E4M3 = 40,
 }
 
 impl GgmlType {
@@ -75,6 +77,7 @@ impl GgmlType {
             34 => TQ1_0,
             35 => TQ2_0,
             39 => MXFP4,
+            40 => FP8E4M3,
             _ => return None,
         })
     }
@@ -85,7 +88,7 @@ impl GgmlType {
         match self {
             F32 | I32 => (1, 4),
             F16 | BF16 | I16 => (1, 2),
-            I8 => (1, 1),
+            I8 | FP8E4M3 => (1, 1),
             F64 | I64 => (1, 8),
             Q4_0 | IQ4NL => (32, 18),
             Q4_1 => (32, 20),
@@ -123,14 +126,62 @@ impl GgmlType {
         bb as f64 * 8.0 / be as f64
     }
 
-    /// TueriLLM's quality floor: we refuse to serve formats below ~4.5 bpw unless the
-    /// operator opts in, because the product promise is quality first. MXFP4 is allowed
-    /// because it is the model's *native* training format, not a post-hoc squeeze.
+    /// TueriLLM's quality floor (~4.0+ bpw): formats at or above 4-bit (plus native MXFP4/FP8)
+    /// meet the quality floor without warning. Sub-4-bit formats (Q3_K, Q2_K, IQ1-3, TQ1-2)
+    /// trigger a quality warning under `quant_policy = "warn"` or require opt-in under `"strict"`.
     pub fn meets_quality_floor(self) -> bool {
         use GgmlType::*;
         matches!(
             self,
-            F32 | F16 | BF16 | F64 | I8 | I16 | I32 | I64 | Q8_0 | Q8_1 | Q8K | Q6K | Q5K | Q5_0 | Q5_1 | Q4K | MXFP4
+            F32 | F16
+                | BF16
+                | F64
+                | I8
+                | I16
+                | I32
+                | I64
+                | FP8E4M3
+                | Q8_0
+                | Q8_1
+                | Q8K
+                | Q6K
+                | Q5K
+                | Q5_0
+                | Q5_1
+                | Q4K
+                | Q4_0
+                | Q4_1
+                | IQ4NL
+                | IQ4XS
+                | MXFP4
+        )
+    }
+
+    /// True if the GPU multi-bit kernel suite natively executes this weight type in-register.
+    pub fn has_gpu_kernel(self) -> bool {
+        use GgmlType::*;
+        matches!(
+            self,
+            F32 | F16
+                | BF16
+                | FP8E4M3
+                | Q8_0
+                | Q8_1
+                | Q8K
+                | Q6K
+                | Q5K
+                | Q5_0
+                | Q5_1
+                | Q4K
+                | Q4_0
+                | Q4_1
+                | IQ4NL
+                | IQ4XS
+                | Q3K
+                | Q2K
+                | TQ1_0
+                | TQ2_0
+                | MXFP4
         )
     }
 
@@ -169,6 +220,7 @@ impl GgmlType {
             TQ1_0 => "TQ1_0",
             TQ2_0 => "TQ2_0",
             MXFP4 => "MXFP4",
+            FP8E4M3 => "FP8_E4M3",
         }
     }
 }

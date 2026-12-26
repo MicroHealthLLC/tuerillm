@@ -11,29 +11,77 @@
 //!   logit softcap 20, plus a vision tower (mmproj) and a dflash draft model.
 //! - `mistral-contrastive` — Mistral Multimodal Embed 1B (text + vision towers → 1024-d).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tllm_gguf::{Gguf, Value};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Arch {
     NemoChonk,
     MuseGlimmer,
     MistralContrastive,
-    /// Google Gemma 4 E2B (and family): per-layer-embedding transformer with qk/v-norm,
-    /// 4:1 sliding/global attention with distinct head dims (256/512), NEOX RoPE, KV
-    /// sharing on the deep layers, and a final logit softcap. See docs/GEMMA4.md.
+    /// Google Gemma 4 E2B/E4B (Per-Layer Embeddings + KV sharing + dual head dims).
     Gemma4,
+    /// Universal Llama/Mistral/Mixtral/Yi/Solar/Granite/Falcon3/SmolLM2/OLMo2 GGUF family
+    /// (dense and Mixtral-style MoE).
+    Llama,
+    /// Alibaba Qwen 2 / 2.5 / 3 (dense and MoE `qwen2moe` / `qwen3moe`).
+    Qwen,
+    /// Microsoft Phi-2 / Phi-3 / Phi-4 (fused QKV & fused gate+up FFN).
+    Phi,
+    /// Google Gemma 1 / Gemma 2 / Gemma 3 (sqrt(d) embed scale, sandwich norms, SWA, attn/final softcap).
+    Gemma,
+    /// Cohere Command-R / Command-R+ / Cohere2.
+    CommandR,
+    /// BigCode StarCoder2.
+    StarCoder2,
+    /// DeepSeek-V2 / V3 / R1 (`deepseek2`).
+    DeepSeek2,
+    /// Omni multimodal models (`qwen2_5_omni`, `qwen2_audio`, `minicpmo`, `ultravox`, `phi4mm`, `glm4voice`).
+    Omni,
+    /// Encoder BERT family (`bert`, `roberta`, `xlm-roberta`, `modernbert`, `deberta`, `nomic-bert`, `bge`, `jina-bert`):
+    /// embeddings, cross-encoder reranking, and sequence classification.
+    GgufEmbed,
+    /// Speech-to-Text / ASR (`whisper`, `moonshine`, `parakeet`, `wav2vec2`, `hubert`, `sensevoice`).
+    Whisper,
+    /// Text-to-Speech (`kokoro`, `parler_tts`, `orpheus`, `bark`, `outetts`, `vits`, `f5_tts`).
+    TtsCodec,
+    /// Music Generation (`musicgen`, `ace_step`, `stable_audio`).
+    MusicGen,
+    /// Video Generation DiT (`wan`, `ltx_video`, `cogvideox`, `hunyuan_video`, `mochi`).
+    VideoDit,
     Unknown(String),
 }
 
 impl Arch {
     pub fn from_name(s: &str) -> Arch {
-        match s {
+        match s.to_ascii_lowercase().as_str() {
             "nemochonk" => Arch::NemoChonk,
             "muse-glimmer" | "muse_glimmer" => Arch::MuseGlimmer,
             "mistral-contrastive" | "mistral_contrastive" | "clipstral" => Arch::MistralContrastive,
             "gemma4" => Arch::Gemma4,
-            o => Arch::Unknown(o.to_string()),
+            "gemma" | "gemma2" | "gemma3" => Arch::Gemma,
+            "llama" | "llama4" | "mistral" | "mixtral" | "yi" | "solar" | "granite" | "granitemoe" | "falcon3"
+            | "internlm2" | "exaone" | "olmo2" | "smollm" | "smollm2" | "arctic" | "baichuan" => Arch::Llama,
+            "qwen" | "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "qwen2vl" => Arch::Qwen,
+            "phi2" | "phi3" | "phi4" => Arch::Phi,
+            "command-r" | "cohere" | "cohere2" => Arch::CommandR,
+            "starcoder" | "starcoder2" => Arch::StarCoder2,
+            "deepseek" | "deepseek2" => Arch::DeepSeek2,
+            "qwen2_5_omni" | "qwen2_audio" | "qwen2-omni" | "minicpmo" | "minicpm-o" | "ultravox" | "phi4mm"
+            | "phi4_multimodal" | "glm4voice" => Arch::Omni,
+            "bert" | "nomic-bert" | "nomic-bert-moe" | "jina-bert-v2" | "jina-bert-v3" | "bge" | "bge-m3"
+            | "roberta" | "xlm-roberta" | "xlm_roberta" | "modernbert" | "deberta" | "deberta-v2" | "deberta_v2"
+            | "electra" | "albert" | "mpnet" | "distilbert" | "camembert" => Arch::GgufEmbed,
+            "whisper" | "moonshine" | "parakeet" | "wav2vec2" | "hubert" | "sensevoice" => Arch::Whisper,
+            "kokoro" | "parler_tts" | "parler-tts" | "orpheus" | "bark" | "outetts" | "vits" | "mms" | "f5_tts" => {
+                Arch::TtsCodec
+            }
+            "musicgen" | "musicgen_melody" | "ace_step" | "ace-step" | "stable_audio" | "stable-audio" => {
+                Arch::MusicGen
+            }
+            "wan" | "wan2_1" | "wan2.1" | "ltx_video" | "ltx-video" | "cogvideox" | "hunyuan_video" | "hunyuan"
+            | "mochi" => Arch::VideoDit,
+            _ => Arch::Unknown(s.to_string()),
         }
     }
     pub fn name(&self) -> &str {
@@ -42,15 +90,92 @@ impl Arch {
             Arch::MuseGlimmer => "muse-glimmer",
             Arch::MistralContrastive => "mistral-contrastive",
             Arch::Gemma4 => "gemma4",
+            Arch::Llama => "llama",
+            Arch::Qwen => "qwen",
+            Arch::Phi => "phi",
+            Arch::Gemma => "gemma",
+            Arch::CommandR => "command-r",
+            Arch::StarCoder2 => "starcoder2",
+            Arch::DeepSeek2 => "deepseek2",
+            Arch::Omni => "omni",
+            Arch::GgufEmbed => "bert",
+            Arch::Whisper => "whisper",
+            Arch::TtsCodec => "tts",
+            Arch::MusicGen => "musicgen",
+            Arch::VideoDit => "video-dit",
             Arch::Unknown(s) => s,
         }
     }
+
+    /// True if served by `tllm-cuda::universal::UniversalBackend` (GPU Paged KV + Multi-Bit GGUF).
+    pub fn uses_universal_backend(&self) -> bool {
+        matches!(
+            self,
+            Arch::Llama
+                | Arch::Qwen
+                | Arch::Phi
+                | Arch::Gemma
+                | Arch::CommandR
+                | Arch::StarCoder2
+                | Arch::DeepSeek2
+                | Arch::Omni
+                | Arch::MistralContrastive
+                | Arch::GgufEmbed
+        )
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ModelKind {
     Chat,
+    Omni,
     Embedding,
+    Reranker,
+    Classifier,
+    Stt,
+    Tts,
+    Music,
+    Video,
+}
+
+impl ModelKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Omni => "omni",
+            Self::Embedding => "embedding",
+            Self::Reranker => "reranker",
+            Self::Classifier => "classifier",
+            Self::Stt => "stt",
+            Self::Tts => "tts",
+            Self::Music => "music",
+            Self::Video => "video",
+        }
+    }
+
+    pub fn from_task_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "chat" | "llm" | "text-generation" => Some(Self::Chat),
+            "omni" | "multimodal" | "audio-text-to-text" => Some(Self::Omni),
+            "embed" | "embedding" | "embeddings" | "feature-extraction" => Some(Self::Embedding),
+            "rerank" | "reranker" => Some(Self::Reranker),
+            "classify" | "classifier" | "text-classification" => Some(Self::Classifier),
+            "stt" | "asr" | "speech-to-text" | "whisper" => Some(Self::Stt),
+            "tts" | "speech" | "text-to-speech" => Some(Self::Tts),
+            "music" | "text-to-audio" => Some(Self::Music),
+            "video" | "text-to-video" => Some(Self::Video),
+            _ => None,
+        }
+    }
+
+    pub fn is_chat_compatible(self) -> bool {
+        matches!(self, Self::Chat | Self::Omni)
+    }
+
+    pub fn is_bert_family(self) -> bool {
+        matches!(self, Self::Embedding | Self::Reranker | Self::Classifier)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -197,12 +322,22 @@ impl ModelSpec {
 
         let mut layers = Vec::with_capacity(n_layers);
         for i in 0..n_layers {
-            let is_swa = swa_pattern.get(i).copied().unwrap_or(false);
+            let is_swa = if !swa_pattern.is_empty() {
+                swa_pattern.get(i).copied().unwrap_or(false)
+            } else if arch == Arch::Gemma {
+                // Gemma 2 alternates sliding/global (even = sliding, odd = global); Gemma 3 is 5:1.
+                window.is_some() && (i % 2 == 0)
+            } else {
+                window.is_some()
+            };
             let mixer = if arch == Arch::NemoChonk && kv_heads[i] == 0 {
                 Mixer::Linear { state_bytes: linear_state }
             } else {
                 Mixer::Attention {
-                    kv_heads: kv_heads[i].max(1) as u32,
+                    kv_heads: kv_heads[i]
+                        .max(n_heads as u64)
+                        .min(if kv_heads[i] > 0 { kv_heads[i] } else { n_heads as u64 })
+                        .max(1) as u32,
                     head_dim: if arch == Arch::Gemma4 && is_swa { head_dim_swa } else { head_dim },
                     window: if is_swa { window } else { None },
                     sparse_topk: if arch == Arch::NemoChonk { topk } else { None },
@@ -254,11 +389,26 @@ impl ModelSpec {
         let embd_row = if vocab > 0 { embd / vocab as u64 } else { 0 };
         let active = (weight_bytes - routed - embd + embd_row) as f64 + routed as f64 * active_experts;
 
-        let kind = if arch == Arch::MistralContrastive { ModelKind::Embedding } else { ModelKind::Chat };
+        let gname = g.get_str("general.name").unwrap_or(&arch_name).to_string();
+        let lower_name = gname.to_ascii_lowercase();
+        let kind = match arch {
+            Arch::MistralContrastive => ModelKind::Embedding,
+            Arch::GgufEmbed if lower_name.contains("rerank") => ModelKind::Reranker,
+            Arch::GgufEmbed => ModelKind::Embedding,
+            Arch::Omni => ModelKind::Omni,
+            Arch::Whisper => ModelKind::Stt,
+            Arch::TtsCodec => ModelKind::Tts,
+            Arch::MusicGen => ModelKind::Music,
+            Arch::VideoDit => ModelKind::Video,
+            _ if lower_name.contains("omni") => ModelKind::Omni,
+            _ if lower_name.contains("outetts") || lower_name.contains("orpheus") => ModelKind::Tts,
+            _ if lower_name.contains("wan2") || lower_name.contains("hunyuan") => ModelKind::Video,
+            _ => ModelKind::Chat,
+        };
         Ok(ModelSpec {
             arch,
             kind,
-            name: g.get_str("general.name").unwrap_or(&arch_name).to_string(),
+            name: gname,
             hidden,
             vocab,
             n_heads,
@@ -312,6 +462,169 @@ impl ModelSpec {
             below_quality_floor: vec![],
         })
     }
+
+    /// Build a [`ModelSpec`] from a pulled non-GGUF Hugging Face directory (or weight file inside it)
+    /// containing `config.json` / `model_index.json` + `.safetensors` / `.onnx` / `.bin` weights.
+    /// Recognizes STT (Whisper/Parakeet/Moonshine), TTS (Kokoro/Parler/Orpheus/Bark), Music (MusicGen/ACE-Step/StableAudio),
+    /// Video (Wan2.1/LTX-Video/CogVideoX/HunyuanVideo), Omni (Qwen2.5-Omni/MiniCPM-o/Ultravox/Phi-4-MM), and
+    /// BERT/RoBERTa/ModernBERT/DeBERTa/BGE Embeddings, Rerankers, and Classifiers!
+    pub fn from_hf_dir(path: &std::path::Path, task_override: Option<&str>) -> anyhow::Result<ModelSpec> {
+        let dir = if path.is_file() { path.parent().unwrap_or(path) } else { path };
+        let weight_bytes = sum_dir_weights(dir);
+        let dir_name = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|&s| s != "main")
+            .or_else(|| dir.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()))
+            .unwrap_or("hf-model")
+            .to_string();
+
+        let cfg: serde_json::Value = if dir.join("config.json").is_file() {
+            serde_json::from_slice(&std::fs::read(dir.join("config.json"))?).unwrap_or_default()
+        } else if dir.join("model_index.json").is_file() {
+            serde_json::from_slice(&std::fs::read(dir.join("model_index.json"))?).unwrap_or_default()
+        } else {
+            serde_json::Value::Object(Default::default())
+        };
+
+        if cfg.get("model_type").and_then(|v| v.as_str()) == Some("mistral_contrastive") {
+            return Self::from_contrastive_config(&cfg, weight_bytes);
+        }
+
+        let model_type = cfg
+            .get("model_type")
+            .and_then(|v| v.as_str())
+            .or_else(|| cfg.get("_class_name").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let archs_arr: Vec<String> = cfg
+            .get("architectures")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_ascii_lowercase)).collect())
+            .unwrap_or_default();
+        let lower_hint = format!("{model_type} {} {}", archs_arr.join(" "), dir_name.to_ascii_lowercase());
+
+        let (arch, mut kind) = if lower_hint.contains("whisper")
+            || lower_hint.contains("moonshine")
+            || lower_hint.contains("parakeet")
+            || lower_hint.contains("wav2vec2")
+            || lower_hint.contains("hubert")
+        {
+            (Arch::Whisper, ModelKind::Stt)
+        } else if lower_hint.contains("kokoro")
+            || lower_hint.contains("parler")
+            || lower_hint.contains("orpheus")
+            || lower_hint.contains("bark")
+            || lower_hint.contains("vits")
+            || lower_hint.contains("outetts")
+        {
+            (Arch::TtsCodec, ModelKind::Tts)
+        } else if lower_hint.contains("musicgen")
+            || lower_hint.contains("ace_step")
+            || lower_hint.contains("ace-step")
+            || lower_hint.contains("stable_audio")
+            || lower_hint.contains("stable-audio")
+        {
+            (Arch::MusicGen, ModelKind::Music)
+        } else if lower_hint.contains("wan")
+            || lower_hint.contains("ltx")
+            || lower_hint.contains("cogvideo")
+            || lower_hint.contains("hunyuan")
+            || lower_hint.contains("video")
+        {
+            (Arch::VideoDit, ModelKind::Video)
+        } else if lower_hint.contains("omni")
+            || lower_hint.contains("qwen2_audio")
+            || lower_hint.contains("ultravox")
+            || lower_hint.contains("minicpmo")
+            || lower_hint.contains("phi4mm")
+            || lower_hint.contains("multimodal")
+        {
+            (Arch::Omni, ModelKind::Omni)
+        } else if lower_hint.contains("bert")
+            || lower_hint.contains("roberta")
+            || lower_hint.contains("mpnet")
+            || lower_hint.contains("electra")
+            || lower_hint.contains("bge")
+            || lower_hint.contains("e5")
+        {
+            let is_seq_cls = archs_arr.iter().any(|a| a.contains("sequenceclassification"));
+            let has_id2label = cfg.get("id2label").and_then(|v| v.as_object()).is_some_and(|m| m.len() > 1);
+            let k = if lower_hint.contains("rerank") {
+                ModelKind::Reranker
+            } else if is_seq_cls && has_id2label {
+                ModelKind::Classifier
+            } else {
+                ModelKind::Embedding
+            };
+            (Arch::GgufEmbed, k)
+        } else {
+            let a = Arch::from_name(&model_type);
+            let a = if matches!(a, Arch::Unknown(_)) { Arch::Llama } else { a };
+            (a, ModelKind::Chat)
+        };
+
+        if let Some(ov) = task_override.and_then(ModelKind::from_task_str) {
+            kind = ov;
+        }
+
+        let u = |k: &str| cfg.get(k).and_then(|v| v.as_u64());
+        let hidden = u("hidden_size").or_else(|| u("d_model")).unwrap_or(1024) as u32;
+        let n_layers = u("num_hidden_layers").or_else(|| u("encoder_layers")).unwrap_or(12) as usize;
+        let n_heads = u("num_attention_heads").or_else(|| u("encoder_attention_heads")).unwrap_or(16) as u32;
+        let kv_heads = u("num_key_value_heads").unwrap_or(n_heads as u64) as u32;
+        let head_dim = hidden.checked_div(n_heads.max(1)).unwrap_or(64);
+        let vocab = u("vocab_size").unwrap_or(32000) as u32;
+        let max_context = u("max_position_embeddings").or_else(|| u("max_source_positions")).unwrap_or(8192);
+
+        let layer = Layer {
+            mixer: Mixer::Attention {
+                kv_heads: kv_heads.max(1),
+                head_dim: head_dim.max(1),
+                window: None,
+                sparse_topk: None,
+                indexer_dim: 0,
+                shares_kv: false,
+            },
+            ffn: Ffn::Dense,
+        };
+
+        Ok(ModelSpec {
+            arch,
+            kind,
+            name: dir_name,
+            hidden,
+            vocab,
+            n_heads,
+            max_context,
+            layers: vec![layer; n_layers],
+            moe: None,
+            final_logit_softcap: None,
+            weight_bytes,
+            routed_expert_bytes: 0,
+            active_bytes_per_token: weight_bytes,
+            weight_types: vec!["SAFETENSORS".into()],
+            below_quality_floor: vec![],
+        })
+    }
+}
+
+fn sum_dir_weights(dir: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            total += sum_dir_weights(&p);
+        } else if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+            if matches!(ext.to_ascii_lowercase().as_str(), "safetensors" | "onnx" | "onnx_data" | "bin" | "gguf") {
+                total += e.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    total
 }
 
 #[cfg(test)]
@@ -432,5 +745,36 @@ mod tests {
         assert_eq!(s.kv_bytes_per_token(2), 1024 + 128);
         assert!(s.below_quality_floor.is_empty(), "MXFP4 + BF16 meet the floor");
         assert!(s.active_bytes_per_token < s.weight_bytes);
+    }
+
+    #[test]
+    fn universal_llama_qwen_phi_and_embed_detection() {
+        for (arch_str, expected, kind) in [
+            ("llama", Arch::Llama, ModelKind::Chat),
+            ("qwen3moe", Arch::Qwen, ModelKind::Chat),
+            ("phi3", Arch::Phi, ModelKind::Chat),
+            ("gemma2", Arch::Gemma, ModelKind::Chat),
+            ("nomic-bert", Arch::GgufEmbed, ModelKind::Embedding),
+        ] {
+            let bytes = Builder::new()
+                .kv("general.architecture", Value::String(arch_str.into()))
+                .kv(&format!("{arch_str}.block_count"), Value::U32(2))
+                .kv(&format!("{arch_str}.embedding_length"), Value::U32(64))
+                .kv(&format!("{arch_str}.attention.head_count"), Value::U32(4))
+                .kv(&format!("{arch_str}.feed_forward_length"), Value::U32(128))
+                .kv(&format!("{arch_str}.vocab_size"), Value::U32(32))
+                .tensor("token_embd.weight", &[64, 32], GgmlType::Q4K, vec![0; GgmlType::Q4K.bytes_for(64 * 32)])
+                .build();
+            let dir = std::env::temp_dir().join(format!("tllm-univ-{arch_str}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = dir.join("u.gguf");
+            std::fs::write(&p, bytes).unwrap();
+            let g = Gguf::open(&p).unwrap();
+            let spec = ModelSpec::from_gguf(&g).unwrap();
+            assert_eq!(spec.arch, expected);
+            assert_eq!(spec.kind, kind);
+            assert!(spec.supported());
+            assert!(spec.below_quality_floor.is_empty());
+        }
     }
 }

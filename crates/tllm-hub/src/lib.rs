@@ -352,12 +352,19 @@ impl Hub {
 
     /// Search the Hub for GGUF model repositories matching `query`, most-downloaded first.
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        self.search_filtered(query, Some("gguf"), limit).await
+    }
+
+    /// Search the Hub across any format or Hugging Face `pipeline_tag` / library filter
+    /// (pass `None` for all formats: GGUF, Safetensors, ONNX, STT, TTS, Music, Video, Omni, BERT).
+    pub async fn search_filtered(&self, query: &str, filter: Option<&str>, limit: usize) -> Result<Vec<SearchHit>> {
         let limit = limit.clamp(1, 100).to_string();
-        let url = reqwest::Url::parse_with_params(
-            &format!("{}/api/models", self.endpoint()),
-            [("search", query), ("filter", "gguf"), ("sort", "downloads"), ("direction", "-1"), ("limit", &limit)],
-        )
-        .map_err(|e| HubError::Http { msg: e.to_string(), transient: false })?;
+        let mut params = vec![("search", query), ("sort", "downloads"), ("direction", "-1"), ("limit", &limit)];
+        if let Some(f) = filter.filter(|s| !s.is_empty() && *s != "all") {
+            params.push(("filter", f));
+        }
+        let url = reqwest::Url::parse_with_params(&format!("{}/api/models", self.endpoint()), &params)
+            .map_err(|e| HubError::Http { msg: e.to_string(), transient: false })?;
         let resp = self.get_with_retry(url.as_str()).await?;
         let raw: Vec<ApiModel> = resp.json().await.map_err(HubError::from_reqwest)?;
         Ok(raw
@@ -394,8 +401,8 @@ impl Hub {
         let r = &resolved.model_ref;
         let dir = self.model_dir(&r.repo, &r.revision);
         tokio::fs::create_dir_all(&dir).await?;
-        let todo: Vec<&RemoteFile> =
-            resolved.files.iter().chain(resolved.mmproj.iter()).chain(resolved.draft.iter()).collect();
+        let todo: Vec<RemoteFile> =
+            resolved.files.iter().chain(resolved.mmproj.iter()).chain(resolved.draft.iter()).cloned().collect();
         tracing::info!(
             model = %r,
             quant = %resolved.quant,
@@ -406,7 +413,7 @@ impl Hub {
         let progress: &(dyn Fn(Progress) + Send + Sync) = &progress;
         let dir_ref = &dir;
         let _paths: Vec<PathBuf> = futures_util::stream::iter(
-            todo.iter().map(|f| self.fetch_file(&r.repo, &r.revision, f, dir_ref, progress)),
+            todo.into_iter().map(|f| async move { self.fetch_file(&r.repo, &r.revision, &f, dir_ref, progress).await }),
         )
         .buffered(self.cfg.concurrency)
         .try_collect()

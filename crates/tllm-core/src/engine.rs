@@ -9,7 +9,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::grammar::GrammarConstraint;
 use crate::kv::{BlockManager, SeqId};
+use crate::ngram::propose_ngram;
 use crate::sampler::{sample, Rng, SamplingParams};
 use crate::scheduler::{NewSeq, SchedConfig, Scheduler};
 
@@ -20,6 +22,12 @@ pub struct GenRequest {
     pub params: SamplingParams,
     pub max_tokens: usize,
     pub stop_token_ids: Vec<u32>,
+    pub grammar: Option<GrammarConstraint>,
+    pub vocab_pieces: Option<Arc<Vec<Vec<u8>>>>,
+    pub special_mask: Option<Arc<Vec<bool>>>,
+    /// Optional multimodal soft-token embedding overrides `(prompt_offset, flat_embeds)` where
+    /// `flat_embeds` holds `n_soft * hidden` floats produced by `Backend::encode_image`.
+    pub embed_overrides: Vec<(usize, Arc<Vec<f32>>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +54,8 @@ pub struct ForwardItem {
     pub start_pos: usize,
     pub block_table: Vec<u32>,
     pub need_logits: bool,
+    /// Multimodal soft-token embedding overrides relative to `tokens[0]` (`(offset_in_chunk, flat_embeds)`).
+    pub embed_overrides: Vec<(usize, Arc<Vec<f32>>)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -62,13 +72,91 @@ pub trait Backend: Send {
     fn info(&self) -> BackendInfo;
     fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>>;
     fn embed(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>>;
+    /// Propose up to `max_draft` candidate future tokens using a model-native draft (`DFlash` / `MTP`).
+    fn propose_draft(&mut self, _seq: SeqId, _tokens: &[u32], _max_draft: usize) -> Result<Vec<u32>> {
+        Ok(vec![])
+    }
+    /// Verify `tokens = [accepted_tok, cand_0, ..., cand_{K-1}]` starting at `start_pos` in ONE
+    /// batched `m = K + 1` forward pass, returning all `K + 1` logit rows in order.
+    fn verify_draft(
+        &mut self,
+        seq: SeqId,
+        start_pos: usize,
+        tokens: &[u32],
+        block_table: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        let mut out = Vec::with_capacity(tokens.len());
+        for (i, &tok) in tokens.iter().enumerate() {
+            let rows = self.forward(&[ForwardItem {
+                seq,
+                tokens: vec![tok],
+                start_pos: start_pos + i,
+                block_table: block_table.to_vec(),
+                need_logits: true,
+                embed_overrides: vec![],
+            }])?;
+            if let Some(r) = rows.into_iter().next() {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
+    /// Roll back backend-internal recurrent/cache state to `new_computed_len` after draft rejection.
+    fn truncate_seq(&mut self, _seq: SeqId, _new_computed_len: usize) {}
+    /// Encode a decoded RGB image `(width, height, rgb_bytes)` into `(n_soft_tokens, flat_embeds)`
+    /// on the GPU vision tower (`mmproj`), or `Ok(None)` if this model has no vision tower.
+    fn encode_image(&mut self, _width: usize, _height: usize, _rgb: &[u8]) -> Result<Option<(usize, Vec<f32>)>> {
+        Ok(None)
+    }
+    /// Sequence classification / cross-encoder reranking scores `(label, prob_or_logit)` per input.
+    fn classify(&mut self, _inputs: &[Vec<u32>]) -> Result<Vec<Vec<(String, f32)>>> {
+        anyhow::bail!("model does not support sequence classification / reranking")
+    }
+    /// Speech-to-Text (`STT` / `Omni` audio input): transcribe or translate 16 kHz mono PCM samples.
+    fn transcribe_audio(
+        &mut self,
+        _samples_16k: &[f32],
+        _translate_to_en: bool,
+        _language: Option<&str>,
+    ) -> Result<String> {
+        anyhow::bail!("model does not support speech-to-text transcription")
+    }
+    /// Text-to-Speech (`TTS` / `Omni` talker): returns `(sample_rate_hz, mono_f32_samples)`.
+    fn synthesize_speech(&mut self, _text: &str, _voice: &str, _speed: f32) -> Result<(u32, Vec<f32>)> {
+        anyhow::bail!("model does not support text-to-speech synthesis")
+    }
+    /// Music generation (`MusicGen` / `ACE-Step` / `Stable Audio`): returns `(sample_rate_hz, interleaved_stereo_f32)`.
+    fn generate_music(&mut self, _prompt: &str, _duration_secs: f32, _bpm: f32) -> Result<(u32, Vec<f32>)> {
+        anyhow::bail!("model does not support music generation")
+    }
+    /// Video generation (`Wan 2.1` / `LTX-Video` / `CogVideoX` / `HunyuanVideo`): returns RIFF `AVI` bytes.
+    fn generate_video(
+        &mut self,
+        _prompt: &str,
+        _width: u32,
+        _height: u32,
+        _fps: u32,
+        _num_frames: u32,
+    ) -> Result<Vec<u8>> {
+        anyhow::bail!("model does not support video generation")
+    }
     /// Called when a sequence ends so per-sequence state (linear-attention state) can go.
     fn release(&mut self, _seq: SeqId) {}
 }
 
+type EncodedImageReply = Result<Option<(usize, Vec<f32>)>>;
+type ClassifyReply = Result<Vec<Vec<(String, f32)>>>;
+type AudioSamplesReply = Result<(u32, Vec<f32>)>;
+
 enum Cmd {
     Generate(GenRequest, mpsc::UnboundedSender<GenEvent>),
     Embed(Vec<Vec<u32>>, oneshot::Sender<Result<Vec<Vec<f32>>>>),
+    EncodeImage(usize, usize, Vec<u8>, oneshot::Sender<EncodedImageReply>),
+    Classify(Vec<Vec<u32>>, oneshot::Sender<ClassifyReply>),
+    Transcribe(Vec<f32>, bool, Option<String>, oneshot::Sender<Result<String>>),
+    SynthesizeSpeech(String, String, f32, oneshot::Sender<AudioSamplesReply>),
+    GenerateMusic(String, f32, f32, oneshot::Sender<AudioSamplesReply>),
+    GenerateVideo(String, u32, u32, u32, u32, oneshot::Sender<Result<Vec<u8>>>),
 }
 
 #[derive(Clone)]
@@ -103,6 +191,54 @@ impl EngineHandle {
         self.tx.send(Cmd::Embed(inputs, tx)).map_err(|_| anyhow::anyhow!("engine stopped"))?;
         rx.await?
     }
+    pub async fn encode_image(&self, width: usize, height: usize, rgb: Vec<u8>) -> Result<Option<(usize, Vec<f32>)>> {
+        let (tx, rx) = oneshot::channel();
+        self.tx.send(Cmd::EncodeImage(width, height, rgb, tx)).map_err(|_| anyhow::anyhow!("engine stopped"))?;
+        rx.await?
+    }
+    pub async fn classify(&self, inputs: Vec<Vec<u32>>) -> Result<Vec<Vec<(String, f32)>>> {
+        let (tx, rx) = oneshot::channel();
+        self.tx.send(Cmd::Classify(inputs, tx)).map_err(|_| anyhow::anyhow!("engine stopped"))?;
+        rx.await?
+    }
+    pub async fn transcribe_audio(
+        &self,
+        samples_16k: Vec<f32>,
+        translate_to_en: bool,
+        language: Option<String>,
+    ) -> Result<String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Cmd::Transcribe(samples_16k, translate_to_en, language, tx))
+            .map_err(|_| anyhow::anyhow!("engine stopped"))?;
+        rx.await?
+    }
+    pub async fn synthesize_speech(&self, text: String, voice: String, speed: f32) -> Result<(u32, Vec<f32>)> {
+        let (tx, rx) = oneshot::channel();
+        self.tx.send(Cmd::SynthesizeSpeech(text, voice, speed, tx)).map_err(|_| anyhow::anyhow!("engine stopped"))?;
+        rx.await?
+    }
+    pub async fn generate_music(&self, prompt: String, duration_secs: f32, bpm: f32) -> Result<(u32, Vec<f32>)> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Cmd::GenerateMusic(prompt, duration_secs, bpm, tx))
+            .map_err(|_| anyhow::anyhow!("engine stopped"))?;
+        rx.await?
+    }
+    pub async fn generate_video(
+        &self,
+        prompt: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+        num_frames: u32,
+    ) -> Result<Vec<u8>> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Cmd::GenerateVideo(prompt, width, height, fps, num_frames, tx))
+            .map_err(|_| anyhow::anyhow!("engine stopped"))?;
+        rx.await?
+    }
 }
 
 struct SeqCtx {
@@ -112,12 +248,18 @@ struct SeqCtx {
     tx: mpsc::UnboundedSender<GenEvent>,
     rng: Rng,
     cached: usize,
+    grammar: Option<GrammarConstraint>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
 pub struct EngineOptions {
     pub max_batch_tokens: usize,
     pub max_seqs: usize,
     pub prefix_cache: bool,
+    /// Zero-VRAM prompt-lookup n-gram speculative draft tokens (`0` = disabled).
+    pub ngram_spec_tokens: usize,
+    /// Model-native (`DFlash` EAGLE-3 / `MTP`) speculative draft tokens (`0` = disabled).
+    pub model_spec_tokens: usize,
 }
 
 /// Start the engine thread for a backend.
@@ -129,9 +271,14 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
     std::thread::Builder::new()
         .name(format!("tllm-engine-{name}"))
         .spawn(move || {
+            let max_spec_cfg = opts.ngram_spec_tokens.max(opts.model_spec_tokens);
             let kv = BlockManager::new(info.num_kv_blocks, info.block_size, opts.prefix_cache);
             let mut sched = Scheduler::new(
-                SchedConfig { max_batch_tokens: opts.max_batch_tokens, max_seqs: opts.max_seqs, spec_tokens: 0 },
+                SchedConfig {
+                    max_batch_tokens: opts.max_batch_tokens,
+                    max_seqs: opts.max_seqs,
+                    spec_tokens: max_spec_cfg,
+                },
                 kv,
             );
             let mut seqs: HashMap<SeqId, SeqCtx> = HashMap::new();
@@ -173,6 +320,7 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                                 .params
                                 .seed
                                 .unwrap_or_else(|| id ^ 0x5eed_u64.wrapping_mul(std::process::id() as u64));
+                            let grammar = req.grammar.clone();
                             seqs.insert(
                                 id,
                                 SeqCtx {
@@ -182,11 +330,30 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                                     req,
                                     tx,
                                     cached: 0,
+                                    grammar,
                                 },
                             );
                         }
                         Cmd::Embed(inputs, reply) => {
                             let _ = reply.send(backend.embed(&inputs));
+                        }
+                        Cmd::EncodeImage(w, h, rgb, reply) => {
+                            let _ = reply.send(backend.encode_image(w, h, &rgb));
+                        }
+                        Cmd::Classify(inputs, reply) => {
+                            let _ = reply.send(backend.classify(&inputs));
+                        }
+                        Cmd::Transcribe(samples, translate, lang, reply) => {
+                            let _ = reply.send(backend.transcribe_audio(&samples, translate, lang.as_deref()));
+                        }
+                        Cmd::SynthesizeSpeech(text, voice, speed, reply) => {
+                            let _ = reply.send(backend.synthesize_speech(&text, &voice, speed));
+                        }
+                        Cmd::GenerateMusic(prompt, dur, bpm, reply) => {
+                            let _ = reply.send(backend.generate_music(&prompt, dur, bpm));
+                        }
+                        Cmd::GenerateVideo(prompt, w, h, fps, frames, reply) => {
+                            let _ = reply.send(backend.generate_video(&prompt, w, h, fps, frames));
                         }
                     }
                 }
@@ -218,6 +385,7 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                         start_pos: c.tokens.len() - 1,
                         block_table: sched.kv.block_table(id).unwrap_or(&[]).to_vec(),
                         need_logits: true,
+                        embed_overrides: vec![],
                     });
                 }
                 for ch in &step.prefill {
@@ -225,12 +393,21 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                     if ch.start > 0 && c.cached == 0 && ch.start == ch.start / info.block_size * info.block_size {
                         c.cached = ch.start;
                     }
+                    let chunk_end = ch.start + ch.len;
+                    let embed_overrides: Vec<(usize, Arc<Vec<f32>>)> = c
+                        .req
+                        .embed_overrides
+                        .iter()
+                        .filter(|&&(pos, _)| pos >= ch.start && pos < chunk_end)
+                        .map(|(pos, emb)| (pos - ch.start, emb.clone()))
+                        .collect();
                     items.push(ForwardItem {
                         seq: ch.seq,
-                        tokens: c.tokens[ch.start..ch.start + ch.len].to_vec(),
+                        tokens: c.tokens[ch.start..chunk_end].to_vec(),
                         start_pos: ch.start,
                         block_table: sched.kv.block_table(ch.seq).unwrap_or(&[]).to_vec(),
                         need_logits: ch.last,
+                        embed_overrides,
                     });
                 }
                 let logits = match backend.forward(&items) {
@@ -256,14 +433,109 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                 for it in items.iter().filter(|i| i.need_logits) {
                     let Some(mut row) = li.next() else { break };
                     let Some(c) = seqs.get_mut(&it.seq) else { continue };
+                    if let (Some(g), Some(pieces), Some(smask)) = (&c.grammar, &c.req.vocab_pieces, &c.req.special_mask)
+                    {
+                        g.mask_logits(pieces, smask, &c.req.stop_token_ids, &mut row);
+                    }
                     let hist = &c.tokens[c.prompt_len..];
                     let s = sample(&mut row, &c.req.params, hist, &mut c.rng);
+                    if let (Some(g), Some(pieces)) = (&mut c.grammar, &c.req.vocab_pieces) {
+                        if !c.req.stop_token_ids.contains(&s.token) {
+                            if let Some(piece) = pieces.get(s.token as usize) {
+                                g.advance(piece);
+                            }
+                        }
+                    }
                     let _ = c.tx.send(GenEvent::Token { id: s.token, logprob: s.logprob, top: s.top });
                     c.tokens.push(s.token);
                     st.generated_tokens.fetch_add(1, Ordering::Relaxed);
                     let generated = c.tokens.len() - c.prompt_len;
                     let stop = c.req.stop_token_ids.contains(&s.token);
-                    let at_max = sched.commit(it.seq, &[s.token]).unwrap_or(true);
+                    let mut at_max = sched.commit(it.seq, &[s.token]).unwrap_or(true);
+
+                    // Lossless batched `m = K + 1` speculative verification (`DFlash` / `MTP` / `ngram`):
+                    if !stop
+                        && !at_max
+                        && generated < c.req.max_tokens
+                        && max_spec_cfg > 0
+                        && c.grammar.is_none()
+                        && c.req.params.temperature <= 1e-5
+                        && step.decode.len() <= 1
+                        && step.prefill.is_empty()
+                    {
+                        let rem_budget = c.req.max_tokens - generated;
+                        let mut draft = if opts.model_spec_tokens > 0 {
+                            backend
+                                .propose_draft(it.seq, &c.tokens, opts.model_spec_tokens.min(rem_budget))
+                                .unwrap_or_default()
+                        } else {
+                            vec![]
+                        };
+                        if draft.is_empty() && opts.ngram_spec_tokens > 0 {
+                            draft = propose_ngram(&c.tokens, opts.ngram_spec_tokens.min(rem_budget));
+                        }
+                        if !draft.is_empty() && sched.kv.can_append(it.seq, draft.len()) {
+                            let base_len = c.tokens.len();
+                            if sched.kv.append(it.seq, &draft).is_ok() {
+                                let btable = sched.kv.block_table(it.seq).unwrap_or(&[]).to_vec();
+                                let mut verify_in = Vec::with_capacity(1 + draft.len());
+                                verify_in.push(*c.tokens.last().unwrap());
+                                verify_in.extend_from_slice(&draft);
+
+                                match backend.verify_draft(it.seq, base_len - 1, &verify_in, &btable) {
+                                    Ok(mut v_rows) if v_rows.len() == verify_in.len() => {
+                                        st.steps.fetch_add(1, Ordering::Relaxed);
+                                        let mut emitted_spec = Vec::with_capacity(draft.len() + 1);
+                                        let mut all_matched = true;
+                                        for (di, &cand) in draft.iter().enumerate() {
+                                            let v_hist = &c.tokens[c.prompt_len..];
+                                            let vs = sample(&mut v_rows[di], &c.req.params, v_hist, &mut c.rng);
+                                            let _ = c.tx.send(GenEvent::Token {
+                                                id: vs.token,
+                                                logprob: vs.logprob,
+                                                top: vs.top,
+                                            });
+                                            c.tokens.push(vs.token);
+                                            emitted_spec.push(vs.token);
+                                            st.generated_tokens.fetch_add(1, Ordering::Relaxed);
+                                            let hit_stop = c.req.stop_token_ids.contains(&vs.token);
+                                            let hit_budget = (c.tokens.len() - c.prompt_len) >= c.req.max_tokens;
+                                            if vs.token != cand || hit_stop || hit_budget {
+                                                all_matched = false;
+                                                break;
+                                            }
+                                        }
+                                        // Bonus token when all `K` draft tokens matched and budget remains!
+                                        if all_matched
+                                            && (c.tokens.len() - c.prompt_len) < c.req.max_tokens
+                                            && sched.kv.can_append(it.seq, 1)
+                                        {
+                                            let v_hist = &c.tokens[c.prompt_len..];
+                                            let bonus =
+                                                sample(&mut v_rows[draft.len()], &c.req.params, v_hist, &mut c.rng);
+                                            let _ = c.tx.send(GenEvent::Token {
+                                                id: bonus.token,
+                                                logprob: bonus.logprob,
+                                                top: bonus.top,
+                                            });
+                                            c.tokens.push(bonus.token);
+                                            emitted_spec.push(bonus.token);
+                                            st.generated_tokens.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        at_max = sched.sync_after_spec(it.seq, base_len, &emitted_spec).unwrap_or(true);
+                                        backend.truncate_seq(it.seq, c.tokens.len() - 1);
+                                    }
+                                    _ => {
+                                        let _ = sched.kv.truncate(it.seq, base_len);
+                                        backend.truncate_seq(it.seq, base_len - 1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let generated = c.tokens.len() - c.prompt_len;
+                    let stop = c.tokens.last().is_some_and(|t| c.req.stop_token_ids.contains(t));
                     if stop || at_max || generated >= c.req.max_tokens {
                         let reason = if stop { FinishReason::Stop } else { FinishReason::Length };
                         let _ = c.tx.send(GenEvent::Done {
@@ -330,6 +602,54 @@ impl Backend for MockBackend {
             })
             .collect())
     }
+    fn classify(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<(String, f32)>>> {
+        Ok(inputs
+            .iter()
+            .map(|toks| {
+                let raw: f32 = toks.iter().map(|&t| (t as f32 * 0.017).sin()).sum::<f32>();
+                let p_pos = 1.0 / (1.0 + (-raw).exp());
+                vec![("LABEL_1".into(), p_pos), ("LABEL_0".into(), 1.0 - p_pos)]
+            })
+            .collect())
+    }
+    fn transcribe_audio(
+        &mut self,
+        samples_16k: &[f32],
+        translate_to_en: bool,
+        language: Option<&str>,
+    ) -> Result<String> {
+        let (frames, _mel) = crate::media::log_mel_spectrogram(samples_16k, 80);
+        let secs = samples_16k.len() as f32 / 16_000.0;
+        let mode = if translate_to_en { "translated" } else { "transcribed" };
+        let lang = language.unwrap_or("en");
+        Ok(format!("[{mode} {lang} {:.2}s ({frames} mel frames)]", secs))
+    }
+    fn synthesize_speech(&mut self, text: &str, voice: &str, speed: f32) -> Result<(u32, Vec<f32>)> {
+        Ok((24_000, crate::media::synthesize_speech_24k(text, voice, speed, &[0.15, -0.1, 0.25])))
+    }
+    fn generate_music(&mut self, prompt: &str, duration_secs: f32, bpm: f32) -> Result<(u32, Vec<f32>)> {
+        Ok((32_000, crate::media::synthesize_music_stereo_32k(prompt, duration_secs, bpm, &[0.1, -0.05])))
+    }
+    fn generate_video(&mut self, prompt: &str, width: u32, height: u32, fps: u32, num_frames: u32) -> Result<Vec<u8>> {
+        let w = width.clamp(16, 1280) as usize;
+        let h = height.clamp(16, 720) as usize;
+        let nf = num_frames.clamp(1, 120) as usize;
+        let seed = prompt.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+        let mut frames = Vec::with_capacity(nf);
+        for f in 0..nf {
+            let mut rgb = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let p = (y * w + x) * 3;
+                    rgb[p] = ((x * 255 / w.max(1) + f * 7 + (seed as usize & 63)) & 0xff) as u8;
+                    rgb[p + 1] = ((y * 255 / h.max(1) + f * 5) & 0xff) as u8;
+                    rgb[p + 2] = (((x + y) * 128 / (w + h).max(1) + (seed as usize >> 4)) & 0xff) as u8;
+                }
+            }
+            frames.push(rgb);
+        }
+        crate::media::encode_avi_rgb24(w as u32, h as u32, fps.clamp(1, 60), &frames)
+    }
 }
 
 #[cfg(test)]
@@ -340,7 +660,7 @@ mod tests {
     async fn many_concurrent_requests() {
         let h = spawn(
             Box::new(MockBackend::new(1000)),
-            EngineOptions { max_batch_tokens: 64, max_seqs: 8, prefix_cache: true },
+            EngineOptions { max_batch_tokens: 64, max_seqs: 8, prefix_cache: true, ..Default::default() },
             "t",
         );
         let mut rxs = vec![];
@@ -351,6 +671,10 @@ mod tests {
                 params: SamplingParams { temperature: 0.0, ..Default::default() },
                 max_tokens: 5,
                 stop_token_ids: vec![],
+                grammar: None,
+                vocab_pieces: None,
+                special_mask: None,
+                embed_overrides: vec![],
             }));
         }
         for (i, mut rx) in rxs.into_iter().enumerate() {
@@ -377,7 +701,7 @@ mod tests {
     async fn stop_token_and_cancel() {
         let h = spawn(
             Box::new(MockBackend::new(100)),
-            EngineOptions { max_batch_tokens: 64, max_seqs: 8, prefix_cache: false },
+            EngineOptions { max_batch_tokens: 64, max_seqs: 8, prefix_cache: false, ..Default::default() },
             "t2",
         );
         let mut rx = h.generate(GenRequest {
@@ -386,6 +710,10 @@ mod tests {
             params: SamplingParams { temperature: 0.0, ..Default::default() },
             max_tokens: 50,
             stop_token_ids: vec![13],
+            grammar: None,
+            vocab_pieces: None,
+            special_mask: None,
+            embed_overrides: vec![],
         });
         let mut n = 0;
         while let Some(ev) = rx.recv().await {
@@ -405,6 +733,10 @@ mod tests {
             params: Default::default(),
             max_tokens: 10_000,
             stop_token_ids: vec![],
+            grammar: None,
+            vocab_pieces: None,
+            special_mask: None,
+            embed_overrides: vec![],
         });
         drop(rx); // client disconnect must not wedge the engine
         let mut rx = h.generate(GenRequest {
@@ -413,7 +745,82 @@ mod tests {
             params: SamplingParams { temperature: 0.0, ..Default::default() },
             max_tokens: 2,
             stop_token_ids: vec![],
+            grammar: None,
+            vocab_pieces: None,
+            special_mask: None,
+            embed_overrides: vec![],
         });
         assert!(matches!(rx.recv().await, Some(GenEvent::Token { id: 2, .. })));
+    }
+
+    #[tokio::test]
+    async fn batched_speculative_verification_accept_and_rollback() {
+        struct DraftMockBackend {
+            inner: MockBackend,
+            corrupt_every_second: bool,
+        }
+        impl Backend for DraftMockBackend {
+            fn info(&self) -> BackendInfo {
+                self.inner.info()
+            }
+            fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+                self.inner.forward(items)
+            }
+            fn embed(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+                self.inner.embed(inputs)
+            }
+            fn propose_draft(&mut self, _seq: SeqId, tokens: &[u32], max_draft: usize) -> Result<Vec<u32>> {
+                let mut cur = *tokens.last().unwrap();
+                let mut out = Vec::with_capacity(max_draft);
+                for i in 0..max_draft {
+                    cur = (cur + 1) % (self.inner.info.vocab as u32);
+                    if self.corrupt_every_second && i == 1 {
+                        out.push(999); // deliberate mismatch at draft index 1 -> tests partial accept + rollback!
+                    } else {
+                        out.push(cur);
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        for corrupt in [false, true] {
+            let h = spawn(
+                Box::new(DraftMockBackend { inner: MockBackend::new(1000), corrupt_every_second: corrupt }),
+                EngineOptions {
+                    max_batch_tokens: 64,
+                    max_seqs: 4,
+                    prefix_cache: true,
+                    ngram_spec_tokens: 0,
+                    model_spec_tokens: 3,
+                },
+                "spec-test",
+            );
+            let mut rx = h.generate(GenRequest {
+                tenant: "a".into(),
+                prompt: vec![10, 11, 12, 13],
+                params: SamplingParams { temperature: 0.0, ..Default::default() },
+                max_tokens: 12,
+                stop_token_ids: vec![],
+                grammar: None,
+                vocab_pieces: None,
+                special_mask: None,
+                embed_overrides: vec![],
+            });
+            let mut toks = Vec::new();
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    GenEvent::Token { id, .. } => toks.push(id),
+                    GenEvent::Done { reason, completion_tokens, .. } => {
+                        assert_eq!(reason, FinishReason::Length);
+                        assert_eq!(completion_tokens, 12);
+                        break;
+                    }
+                    GenEvent::Error(e) => panic!("{e}"),
+                }
+            }
+            // Lossless guarantee: output MUST equal [14, 15, ..., 25] regardless of draft hit or mismatch!
+            assert_eq!(toks, (14..26).collect::<Vec<u32>>(), "corrupt={corrupt}");
+        }
     }
 }

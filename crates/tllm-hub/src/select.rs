@@ -248,9 +248,160 @@ pub(crate) fn choose_draft(layout: &Layout) -> Option<RemoteFile> {
         .map(|(_, f)| f.clone())
 }
 
+fn is_companion_meta(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let base = basename(&lower);
+    matches!(
+        base,
+        "config.json"
+            | "generation_config.json"
+            | "preprocessor_config.json"
+            | "feature_extractor_config.json"
+            | "processor_config.json"
+            | "tokenizer.json"
+            | "tokenizer_config.json"
+            | "special_tokens_map.json"
+            | "vocab.json"
+            | "merges.txt"
+            | "added_tokens.json"
+            | "sentencepiece.bpe.model"
+            | "spiece.model"
+            | "model.safetensors.index.json"
+            | "diffusion_pytorch_model.safetensors.index.json"
+            | "model_index.json"
+            | "voices.json"
+    ) || (lower.starts_with("voices/") && (base.ends_with(".bin") || base.ends_with(".json")))
+        || (base.ends_with("/config.json")
+            || lower.ends_with("/config.json")
+            || lower.ends_with("/scheduler_config.json"))
+}
+
+/// Resolve a non-GGUF Hugging Face repository (`SAFETENSORS`, `ONNX`, or `GGML`/`BIN` bundle)
+/// for STT, TTS, Music, Video, Omni, and Safetensors BERT/Encoder models.
+fn resolve_non_gguf(r: &ModelRef, files: &[RemoteFile]) -> Result<Resolved> {
+    let mut safetensors: Vec<RemoteFile> =
+        files.iter().filter(|f| f.path.to_ascii_lowercase().ends_with(".safetensors")).cloned().collect();
+    let mut onnx: Vec<RemoteFile> = files
+        .iter()
+        .filter(|f| {
+            let l = f.path.to_ascii_lowercase();
+            l.ends_with(".onnx") || l.ends_with(".onnx_data")
+        })
+        .cloned()
+        .collect();
+    let mut ggml_bins: Vec<RemoteFile> = files
+        .iter()
+        .filter(|f| {
+            let b = basename(&f.path).to_ascii_lowercase();
+            b.ends_with(".bin") && (b.starts_with("ggml-") || b.starts_with("pytorch_model") || b == "model.bin")
+        })
+        .cloned()
+        .collect();
+
+    safetensors.sort_by(|a, b| a.path.cmp(&b.path));
+    onnx.sort_by(|a, b| a.path.cmp(&b.path));
+    ggml_bins.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let mut variants = Vec::new();
+    if !safetensors.is_empty() {
+        variants.push("SAFETENSORS".to_string());
+    }
+    if !onnx.is_empty() {
+        variants.push("ONNX".to_string());
+    }
+    if !ggml_bins.is_empty() {
+        variants.push("BIN".to_string());
+    }
+    if variants.is_empty() {
+        return Err(HubError::NotFound(format!(
+            "no GGUF, Safetensors, ONNX, or model.bin weights found in {}@{}",
+            r.repo, r.revision
+        )));
+    }
+
+    let req_upper = r.quant.as_deref().map(str::to_ascii_uppercase);
+    let chosen = match req_upper.as_deref() {
+        Some("ONNX") if !onnx.is_empty() => "ONNX",
+        Some("BIN" | "GGML") if !ggml_bins.is_empty() => "BIN",
+        Some("SAFETENSORS" | "BF16" | "FP16" | "F16" | "F32") if !safetensors.is_empty() => "SAFETENSORS",
+        Some(other) => {
+            // Check if `other` matches a specific filename stem (e.g. `ggml-large-v3-turbo` or `model_q8f16`).
+            let stem_hits: Vec<RemoteFile> = files
+                .iter()
+                .filter(|f| {
+                    let l = f.path.to_ascii_lowercase();
+                    (l.ends_with(".safetensors") || l.ends_with(".onnx") || l.ends_with(".bin"))
+                        && l.contains(&other.to_ascii_lowercase())
+                })
+                .cloned()
+                .collect();
+            if !stem_hits.is_empty() {
+                let mut bundle = stem_hits;
+                for f in files {
+                    if is_companion_meta(&f.path) && !bundle.iter().any(|x| x.path == f.path) {
+                        bundle.push(f.clone());
+                    }
+                }
+                return Ok(Resolved {
+                    model_ref: r.clone(),
+                    quant: other.to_string(),
+                    files: bundle,
+                    mmproj: None,
+                    draft: None,
+                    variants,
+                });
+            }
+            return Err(HubError::NoVariant { requested: other.to_string(), available: variants });
+        }
+        None => variants[0].as_str(),
+    };
+
+    let mut main_weights = match chosen {
+        "SAFETENSORS" => {
+            // Prefer root `model.safetensors` or sharded `model-00001-of-*.safetensors` first so `files[0]` is primary.
+            safetensors.sort_by_key(|f| {
+                let p = f.path.to_ascii_lowercase();
+                let rank = if p == "model.safetensors" || p.starts_with("model-00001-of-") {
+                    0
+                } else if !p.contains('/') {
+                    1
+                } else {
+                    2
+                };
+                (rank, p)
+            });
+            safetensors
+        }
+        "ONNX" => onnx,
+        _ => ggml_bins,
+    };
+
+    for f in files {
+        if is_companion_meta(&f.path) && !main_weights.iter().any(|x| x.path == f.path) {
+            main_weights.push(f.clone());
+        }
+    }
+
+    Ok(Resolved {
+        model_ref: r.clone(),
+        quant: chosen.to_string(),
+        files: main_weights,
+        mmproj: None,
+        draft: None,
+        variants,
+    })
+}
+
 /// Resolve a reference against a repo listing (no network).
 pub(crate) fn resolve_listing(r: &ModelRef, files: &[RemoteFile], allow_low_bit: bool) -> Result<Resolved> {
     let layout = analyze(files);
+    let force_non_gguf = matches!(
+        r.quant.as_deref().map(str::to_ascii_uppercase).as_deref(),
+        Some("SAFETENSORS" | "ONNX" | "BIN" | "GGML")
+    );
+    if (layout.variants.is_empty() && r.file.is_none()) || force_non_gguf {
+        return resolve_non_gguf(r, files);
+    }
     let variants: Vec<String> = layout.variants.iter().map(|(t, _)| t.clone()).collect();
 
     let (quant, main_files) = if let Some(want) = &r.file {
@@ -443,5 +594,24 @@ mod tests {
         let only_low = listing(&["M-UD-IQ2_M.gguf"]);
         assert!(matches!(resolve_listing(&r, &only_low, false), Err(HubError::LowBit { .. })));
         assert_eq!(resolve_listing(&r, &only_low, true).unwrap().quant, "UD-IQ2_M");
+    }
+
+    #[test]
+    fn resolves_safetensors_onnx_and_multicomponent_media_bundles() {
+        let whisper_files =
+            listing(&["README.md", "config.json", "preprocessor_config.json", "tokenizer.json", "model.safetensors"]);
+        let r = ModelRef::parse("openai/whisper-large-v3-turbo").unwrap();
+        let res = resolve_listing(&r, &whisper_files, false).unwrap();
+        assert_eq!(res.quant, "SAFETENSORS");
+        assert_eq!(res.files[0].path, "model.safetensors");
+        assert!(res.files.iter().any(|f| f.path == "config.json"));
+        assert!(res.files.iter().any(|f| f.path == "preprocessor_config.json"));
+
+        let kokoro_files = listing(&["config.json", "voices/af_heart.bin", "onnx/model.onnx"]);
+        let r2 = ModelRef::parse("onnx-community/Kokoro-82M-v1.0-ONNX").unwrap();
+        let res2 = resolve_listing(&r2, &kokoro_files, false).unwrap();
+        assert_eq!(res2.quant, "ONNX");
+        assert_eq!(res2.files[0].path, "onnx/model.onnx");
+        assert!(res2.files.iter().any(|f| f.path == "voices/af_heart.bin"));
     }
 }

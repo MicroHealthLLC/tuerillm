@@ -7,23 +7,26 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use tllm_core::arch::{ModelKind, ModelSpec};
-use tllm_core::config::{Config, ModelEntry};
+use tllm_core::arch::{Arch, ModelKind, ModelSpec};
+use tllm_core::autotune::{autotune, AutoTuneRecommendation, HostHardware, TuneProfile};
+use tllm_core::catalog;
+use tllm_core::config::{default_write_path, write_atomic, Config, ModelEntry};
 use tllm_core::gpu::{self, ComputeCap, GpuInfo};
 use tllm_core::planner::{self, PlanInput, Strategy};
 use tllm_gguf::Gguf;
 use tllm_hub::{Hub, HubConfig, ModelRef};
 
-use crate::{PlanArgs, PullArgs, RunArgs, SearchArgs, ServeArgs};
+use crate::{CatalogArgs, PlanArgs, PullArgs, RunArgs, SearchArgs, ServeArgs, TuneArgs};
 
 const GIB: f64 = (1u64 << 30) as f64;
 
 pub fn hub(c: &Config, allow_low_bit: bool) -> Result<Hub> {
+    let allow = allow_low_bit || c.engine.allow_low_bit || c.engine.quant_policy != "strict";
     Ok(Hub::new(HubConfig {
         endpoint: c.hub.endpoint.clone(),
         token: c.hf_token(),
         cache_dir: c.cache_dir(),
-        allow_low_bit: allow_low_bit || c.engine.allow_low_bit,
+        allow_low_bit: allow,
         concurrency: c.hub.concurrency.max(1) as usize,
     })?)
 }
@@ -39,7 +42,7 @@ fn init_logging(c: &Config) {
     }
 }
 
-fn human(bytes: u64) -> String {
+pub(crate) fn human(bytes: u64) -> String {
     let b = bytes as f64;
     if b >= GIB {
         format!("{:.1} GiB", b / GIB)
@@ -81,6 +84,52 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     }
     if let Some(par) = a.parallel {
         c.engine.parallel = par;
+    } else if let Some(tp) = a.tensor_parallel_size {
+        c.engine.parallel = if tp <= 1 { "dp1".into() } else { format!("tp{tp}") };
+    } else if let Some(dp) = a.data_parallel_size {
+        c.engine.parallel = format!("dp{dp}");
+    }
+    if let Some(frac) = a.gpu_memory_utilization {
+        c.engine.gpu_memory_fraction = frac;
+    }
+    if let Some(ctx) = a.max_model_len {
+        c.engine.default_context = ctx;
+    }
+    if let Some(seqs) = a.max_num_seqs {
+        c.engine.max_seqs = seqs;
+    }
+    if let Some(bt) = a.max_num_batched_tokens {
+        c.engine.max_batch_tokens = bt;
+    }
+    if let Some(kvd) = a.kv_cache_dtype {
+        c.engine.kv_cache_dtype = kvd;
+    }
+    if let Some(isq) = a.isq {
+        c.engine.isq = isq;
+    }
+    if let Some(qp) = a.quant_policy {
+        c.engine.quant_policy = qp;
+    }
+    if a.allow_low_bit {
+        c.engine.allow_low_bit = true;
+    }
+    if a.enable_prefix_caching {
+        c.engine.prefix_cache = true;
+    }
+    if a.no_enable_prefix_caching {
+        c.engine.prefix_cache = false;
+    }
+    if let Some(spec_mode) = a.speculative {
+        c.engine.speculative = spec_mode;
+    }
+    if let Some(st) = a.spec_tokens {
+        c.engine.spec_tokens = st;
+    }
+    if let Some(cert) = a.tls_cert {
+        c.server.tls_cert = cert;
+    }
+    if let Some(key) = a.tls_key {
+        c.server.tls_key = key;
     }
     if let Some(f) = a.log_format {
         c.log.format = f;
@@ -92,16 +141,41 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
         c.hub.offline = true;
     }
     if !a.models.is_empty() {
+        let task_cli = a.task.clone().unwrap_or_default();
         c.models = a
             .models
             .iter()
             .map(|m| {
-                let (name, source) =
-                    m.split_once('=').with_context(|| format!("--model {m:?}: expected NAME=SOURCE"))?;
-                Ok(ModelEntry { name: name.into(), source: source.into(), ..Default::default() })
+                if let Some((name, source)) = m.split_once('=') {
+                    Ok(ModelEntry {
+                        name: name.into(),
+                        source: source.into(),
+                        task: task_cli.clone(),
+                        ..Default::default()
+                    })
+                } else {
+                    let name = a.served_model_name.clone().unwrap_or_else(|| short_model_name(m));
+                    Ok(ModelEntry {
+                        name,
+                        source: m.clone(),
+                        task: task_cli.clone(),
+                        default: true,
+                        ..Default::default()
+                    })
+                }
             })
             .collect::<Result<_>>()?;
+    } else if let Some(pos_src) = a.model_pos {
+        let name = a.served_model_name.unwrap_or_else(|| short_model_name(&pos_src));
+        c.models = vec![ModelEntry {
+            name,
+            source: pos_src,
+            task: a.task.clone().unwrap_or_default(),
+            default: true,
+            ..Default::default()
+        }];
     }
+    let _ = a.trust_remote_code; // Compatibility flag (TueriLLM never executes Python).
     init_logging(&c);
     if let Some(f) = &loaded.file {
         tracing::info!("config: {}", f.display());
@@ -137,36 +211,78 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     }
 
     let mut runtimes = vec![];
+    let mut discovered_gpus = Vec::new();
     if a.backend == "mock" {
         tracing::warn!("MOCK backend: responses are synthetic; for API integration testing only");
         for m in &c.models {
-            let kind = if m.name.contains("embed") || m.source.to_lowercase().contains("embed") {
-                ModelKind::Embedding
-            } else {
-                ModelKind::Chat
-            };
+            let kind = infer_mock_kind(m);
             let mut rt = tllm_server::mock_runtime(&m.name, kind, 1);
             rt.source = m.source.clone();
             runtimes.push(rt);
         }
     } else {
         let gpus_all = tllm_cuda::discover()?;
+        if a.autotune {
+            if let Some((m0, p0)) = c.models.first().zip(locals.first()) {
+                let task_h = (!m0.task.is_empty()).then_some(m0.task.as_str());
+                let spec0 = if p0.extension().and_then(|s| s.to_str()) == Some("gguf") {
+                    ModelSpec::from_gguf(&Gguf::open(p0)?)?
+                } else {
+                    ModelSpec::from_hf_dir(p0, task_h)?
+                };
+                let prof = TuneProfile::parse(&a.tune_profile);
+                let hw = HostHardware::detect(gpus_all.clone());
+                let rec = autotune(&hw, &spec0, prof);
+                tracing::info!(
+                    "AutoTune ({:?}): layout={} kv={} isq={} ctx={} max_users={}",
+                    prof,
+                    rec.parallel,
+                    rec.kv_cache_dtype,
+                    rec.isq,
+                    rec.recommended_context,
+                    rec.max_simultaneous_users
+                );
+                rec.apply_to(&mut c);
+            }
+        }
         for (m, path) in c.models.iter().zip(&locals) {
             if let Some(dir) = embed_model_dir(m) {
-                runtimes.push(embed_runtime(&c, m, &dir, &gpus_all)?);
+                runtimes.push(hf_non_gguf_runtime(&c, m, &dir, &gpus_all)?);
                 continue;
             }
+            if path.extension().and_then(|s| s.to_str()) != Some("gguf") {
+                runtimes.push(hf_non_gguf_runtime(&c, m, path, &gpus_all)?);
+                continue;
+            }
+            let mut spec = {
+                let g = Gguf::open(path)?;
+                ModelSpec::from_gguf(&g)?
+            };
+            if let Some(tk) = ModelKind::from_task_str(&m.task) {
+                spec.kind = tk;
+            }
             let g = Gguf::open(path)?;
-            let spec = ModelSpec::from_gguf(&g)?;
             if !spec.supported() {
                 bail!(
-                    "{}: architecture {:?} is not supported (supported: nemochonk, muse-glimmer, mistral-contrastive)",
+                    "{}: architecture {:?} is not supported yet (see docs/VLLM_REPLACEMENT.md)",
                     m.name,
                     spec.arch.name()
                 );
             }
-            if !spec.below_quality_floor.is_empty() && !c.engine.allow_low_bit {
-                bail!("{}: weights use {:?}, below the quality floor; pick a Q8_0/Q6_K/Q5_K variant or set engine.allow_low_bit", m.name, spec.below_quality_floor);
+            if !spec.below_quality_floor.is_empty() {
+                if c.engine.quant_policy == "strict" && !c.engine.allow_low_bit {
+                    bail!(
+                        "{}: weights use {:?}, below 4-bit quality floor under quant_policy=strict; pass --allow-low-bit or set engine.quant_policy = \"warn\"",
+                        m.name,
+                        spec.below_quality_floor
+                    );
+                } else if c.engine.quant_policy == "warn" {
+                    tracing::warn!(
+                        "{}: serving sub-4-bit quantization {:?} — expect higher perplexity vs Q4_K/Q6_K/Q8_0",
+                        m.name,
+                        spec.below_quality_floor
+                    );
+                }
             }
             let sel = gpu::select(&gpus_all, if m.gpus.is_empty() { &c.engine.gpus } else { &m.gpus });
             let context = effective_context(&c, m, &spec);
@@ -179,21 +295,36 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
             ))
             .with_context(|| format!("placing {}", m.name))?;
             tracing::info!(
-                "{}: {:?} on GPUs {:?}, ~{:.0} tok/s single stream",
+                "{}: {:?} ({} replica(s)) on GPUs {:?}, ~{:.0} tok/s single stream",
                 m.name,
                 plan.strategy,
+                plan.replicas,
                 plan.gpus_used,
                 plan.est_decode_tps
             );
-            let backend = tllm_cuda::backend::load(tllm_cuda::backend::LoadRequest {
-                spec: &spec,
-                gguf: &g,
-                plan: &plan,
-                gpus: &sel,
-                path: path.as_path(),
-            })?;
-            runtimes.push(runtime_from(&c, m, &g, &spec, vec![backend])?);
+            let n_reps = plan.replicas.max(1);
+            let gpus_per_rep = (plan.gpus_used.len() / n_reps).max(1);
+            let mut backends = Vec::with_capacity(n_reps);
+            for rep_idx in 0..n_reps {
+                let rep_ordinals =
+                    &plan.gpus_used[rep_idx * gpus_per_rep..((rep_idx + 1) * gpus_per_rep).min(plan.gpus_used.len())];
+                let rep_gpus: Vec<GpuInfo> =
+                    sel.iter().filter(|gpu_info| rep_ordinals.contains(&gpu_info.ordinal)).cloned().collect();
+                let slice_gpus = if rep_gpus.is_empty() { sel.as_slice() } else { rep_gpus.as_slice() };
+                backends.push(tllm_cuda::backend::load(tllm_cuda::backend::LoadRequest {
+                    spec: &spec,
+                    gguf: &g,
+                    plan: &plan,
+                    gpus: slice_gpus,
+                    path: path.as_path(),
+                    kv_cache_dtype: &c.engine.kv_cache_dtype,
+                    kv_block_size: c.engine.kv_block_size as usize,
+                    isq: &c.engine.isq,
+                })?);
+            }
+            runtimes.push(runtime_from(&c, m, &g, &spec, backends)?);
         }
+        discovered_gpus = gpus_all;
     }
 
     let mcp = if c.mcp.iter().any(|m| m.enabled) {
@@ -209,7 +340,7 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     } else {
         None
     };
-    let state = tllm_server::build_state(c, runtimes, mcp)?;
+    let state = tllm_server::build_state_with_meta(c, loaded.file, discovered_gpus, runtimes, mcp)?;
     tllm_server::run(state).await
 }
 
@@ -221,45 +352,108 @@ fn embed_model_dir(m: &ModelEntry) -> Option<PathBuf> {
     (dir.is_dir() && dir.join("model.safetensors").exists() && dir.join("tokenizer.json").exists()).then_some(dir)
 }
 
-/// Build a servable runtime for a safetensors embed model (Mistral Embed text tower):
-/// load `tokenizer.json`, load the weights onto a GPU, and spawn the embed engine.
-fn embed_runtime(c: &Config, m: &ModelEntry, dir: &Path, gpus_all: &[GpuInfo]) -> Result<tllm_server::ModelRuntime> {
-    use tllm_core::engine::{spawn, EngineOptions};
-    let tok_json: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(dir.join("tokenizer.json")).with_context(|| format!("read {}/tokenizer.json", dir.display()))?,
-    )
-    .context("parse tokenizer.json")?;
-    let tok = tllm_core::tokenizer::Tokenizer::from_hf_json(&tok_json)?;
+fn infer_mock_kind(m: &ModelEntry) -> ModelKind {
+    if let Some(k) = ModelKind::from_task_str(&m.task) {
+        return k;
+    }
+    let l = format!("{} {}", m.name, m.source).to_ascii_lowercase();
+    if l.contains("whisper") || l.contains("moonshine") || l.contains("parakeet") || l.contains("stt") {
+        ModelKind::Stt
+    } else if l.contains("kokoro")
+        || l.contains("parler")
+        || l.contains("orpheus")
+        || l.contains("bark")
+        || l.contains("tts")
+    {
+        ModelKind::Tts
+    } else if l.contains("music") || l.contains("ace-step") || l.contains("stable-audio") {
+        ModelKind::Music
+    } else if l.contains("wan")
+        || l.contains("ltx-video")
+        || l.contains("cogvideo")
+        || l.contains("hunyuan")
+        || l.contains("video")
+    {
+        ModelKind::Video
+    } else if l.contains("omni") || l.contains("ultravox") || l.contains("minicpm-o") {
+        ModelKind::Omni
+    } else if l.contains("rerank") {
+        ModelKind::Reranker
+    } else if l.contains("classif") || l.contains("sentiment") {
+        ModelKind::Classifier
+    } else if l.contains("embed") || l.contains("bge") || l.contains("bert") || l.contains("roberta") {
+        ModelKind::Embedding
+    } else {
+        ModelKind::Chat
+    }
+}
+
+/// Build a servable runtime for any non-GGUF Hugging Face model directory (`Safetensors`, `ONNX`, `BIN`):
+/// Mistral Embed tower, BERT/RoBERTa/XLM-R/ModernBERT/BGE embeddings & rerankers & classifiers,
+/// Whisper/Moonshine STT, Kokoro/Parler/Orpheus TTS, ACE-Step/MusicGen, and Wan2.1/LTX-Video!
+fn hf_non_gguf_runtime(
+    c: &Config,
+    m: &ModelEntry,
+    path_or_dir: &Path,
+    gpus_all: &[GpuInfo],
+) -> Result<tllm_server::ModelRuntime> {
+    use tllm_core::engine::{spawn, Backend, EngineOptions};
+    let dir = if path_or_dir.is_file() { path_or_dir.parent().unwrap_or(path_or_dir) } else { path_or_dir };
+    let task_hint = (!m.task.is_empty()).then_some(m.task.as_str());
+    let spec = ModelSpec::from_hf_dir(dir, task_hint)?;
+    let tok = Arc::new(tllm_core::tokenizer::Tokenizer::from_hf_dir(dir)?);
+    let grammar_pieces = Arc::new(tok.grammar_pieces());
+    let special_mask = Arc::new(tok.special_mask().to_vec());
     let eos = tok.eos;
 
     let sel = gpu::select(gpus_all, if m.gpus.is_empty() { &c.engine.gpus } else { &m.gpus });
     let ordinal = sel.first().map(|g| g.ordinal as usize).unwrap_or(0);
-    let be = tllm_cuda::embed::EmbedBackend::load(
-        dir.join("model.safetensors"),
-        ordinal,
-        tllm_cuda::embed::EmbedConfig::default(),
-    )
-    .with_context(|| format!("load embed model {}", m.name))?;
-    tracing::info!("{}: Mistral Embed text tower on GPU {ordinal}", m.name);
 
+    let (arch, kind, max_ctx, backend): (Arch, ModelKind, usize, Box<dyn Backend>) =
+        if spec.arch == Arch::MistralContrastive && dir.join("model.safetensors").is_file() && !gpus_all.is_empty() {
+            let be = tllm_cuda::embed::EmbedBackend::load(
+                dir.join("model.safetensors"),
+                ordinal,
+                tllm_cuda::embed::EmbedConfig::default(),
+            )
+            .with_context(|| format!("load Mistral Embed model {}", m.name))?;
+            (Arch::MistralContrastive, ModelKind::Embedding, 8192, Box::new(be))
+        } else if spec.kind.is_bert_family() || spec.arch == Arch::GgufEmbed {
+            let hint = ModelKind::from_task_str(&m.task).or(Some(spec.kind));
+            let be = tllm_cuda::media_st::SafetensorsBertBackend::load(dir, hint)
+                .with_context(|| format!("load Safetensors BERT model {}", m.name))?;
+            let k = be.kind();
+            let ctx = be.info().max_context;
+            (Arch::GgufEmbed, k, ctx, Box::new(be))
+        } else {
+            let be = tllm_cuda::media_st::HfMediaBackend::load(dir, spec.kind, tok.clone())
+                .with_context(|| format!("load HF media model {}", m.name))?;
+            (spec.arch.clone(), spec.kind, spec.max_context as usize, Box::new(be))
+        };
+
+    tracing::info!("{}: loaded {} [{}] from {}", m.name, kind.as_str(), arch.name(), dir.display());
     let replica = spawn(
-        Box::new(be),
+        backend,
         EngineOptions {
             max_batch_tokens: c.engine.max_batch_tokens as usize,
             max_seqs: c.engine.max_seqs as usize,
             prefix_cache: false,
+            ngram_spec_tokens: 0,
+            model_spec_tokens: 0,
         },
         &m.name,
     );
     Ok(tllm_server::ModelRuntime {
         name: m.name.clone(),
-        arch: tllm_core::arch::Arch::MistralContrastive,
-        kind: ModelKind::Embedding,
-        tokenizer: Arc::new(tok),
+        arch,
+        kind,
+        tokenizer: tok,
+        grammar_pieces,
+        special_mask,
         template: None,
         replicas: vec![replica],
         stop_ids: eos.into_iter().collect(),
-        max_context: 8192,
+        max_context: max_ctx.max(512),
         created: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
         source: m.source.clone(),
     })
@@ -275,6 +469,8 @@ fn runtime_from(
 ) -> Result<tllm_server::ModelRuntime> {
     use tllm_core::engine::{spawn, EngineOptions};
     let tok = tllm_core::tokenizer::Tokenizer::from_gguf(g)?;
+    let grammar_pieces = Arc::new(tok.grammar_pieces());
+    let special_mask = Arc::new(tok.special_mask().to_vec());
     let tid = |s: &str| tok.token_id(s);
     let bos = tok.bos.map(|b| tok.decode(&[b], false)).unwrap_or_default();
     let eos = tok.eos.map(|b| tok.decode(&[b], false)).unwrap_or_default();
@@ -282,22 +478,37 @@ fn runtime_from(
         Some(src) => Some(tllm_core::template::ChatTemplate::new(src, &bos, &eos)?),
         None => None,
     };
-    // End-of-turn markers per family, plus EOS.
+    // End-of-turn markers across Llama-3, Qwen/ChatML, Mistral, Gemma, Glimmer, Command-R, DeepSeek.
     let mut stop_ids: Vec<u32> = tok.eos.into_iter().collect();
-    for s in ["<|eot|>", "<|call|>", "<|end|>", "<end_of_turn>", "<eos>", "<|tool_response>"] {
+    for s in [
+        "<|eot|>",
+        "<|eot_id|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|call|>",
+        "<|end|>",
+        "<end_of_turn>",
+        "<eos>",
+        "<|tool_response>",
+        "<|END_OF_TURN_TOKEN|>",
+        "<｜end▁of▁sentence｜>",
+    ] {
         if let Some(id) = tid(s) {
             stop_ids.push(id);
         }
     }
     stop_ids.sort_unstable();
     stop_ids.dedup();
-    // No model backend keeps a paged KV cache yet: each holds a contiguous per-sequence
-    // cache and must receive every token in order. Prefix caching skips the cached prefix
-    // and starts decode at its length, which the backend cannot satisfy ("kv cache gap:
-    // pos0 N > len 0"). Force it off for these families regardless of config until a
-    // backend implements the engine's block table. (Config default is also off.)
-    let prefix_cache = c.engine.prefix_cache
-        && !matches!(spec.arch, tllm_core::arch::Arch::Gemma4 | tllm_core::arch::Arch::MuseGlimmer);
+    // `UniversalBackend`, `GemmaBackend` (`enable_paged_kv`), and `MuseGlimmerTpBackend` (`enable_paged_kv`)
+    // honor `block_table` through `PagedKvPool`, so automatic prefix caching works end-to-end!
+    // Only recurrent-SSM `NemoChonk` (and single-GPU contiguous `MuseGlimmer` fallback) disable it.
+    let single_gpu_glimmer = spec.arch == tllm_core::arch::Arch::MuseGlimmer && c.engine.parallel == "dp1";
+    let prefix_cache =
+        c.engine.prefix_cache && !matches!(spec.arch, tllm_core::arch::Arch::NemoChonk) && !single_gpu_glimmer;
+    let spec_mode = c.engine.speculative.as_str();
+    let ngram_spec_tokens = if spec_mode == "ngram" { c.engine.spec_tokens as usize } else { 0 };
+    let model_spec_tokens =
+        if matches!(spec_mode, "auto" | "on" | "dflash" | "mtp" | "ngram") { c.engine.spec_tokens as usize } else { 0 };
     let replicas = backends
         .into_iter()
         .enumerate()
@@ -308,6 +519,8 @@ fn runtime_from(
                     max_batch_tokens: c.engine.max_batch_tokens as usize,
                     max_seqs: c.engine.max_seqs as usize,
                     prefix_cache,
+                    ngram_spec_tokens,
+                    model_spec_tokens,
                 },
                 &format!("{}-{i}", m.name),
             )
@@ -318,6 +531,8 @@ fn runtime_from(
         arch: spec.arch.clone(),
         kind: spec.kind,
         tokenizer: Arc::new(tok),
+        grammar_pieces,
+        special_mask,
         template,
         max_context: effective_context(c, m, spec) as usize,
         replicas,
@@ -429,10 +644,23 @@ pub async fn search(explicit: Option<&Path>, a: SearchArgs) -> Result<()> {
     }
     let h = hub(&c, true)?;
     let query = a.query.join(" ");
-    let hits = h.search(&query, a.limit).await?;
+    let hf_filter: Option<&str> = match a.modality.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("all") => None,
+        Some("gguf") => Some("gguf"),
+        Some("stt") | Some("asr") | Some("whisper") => Some("automatic-speech-recognition"),
+        Some("tts") | Some("speech") => Some("text-to-speech"),
+        Some("music") | Some("audio") => Some("text-to-audio"),
+        Some("video") => Some("text-to-video"),
+        Some("bert") | Some("embed") | Some("embeddings") => Some("sentence-similarity"),
+        Some("rerank") | Some("classify") => Some("text-classification"),
+        Some("omni") => None,
+        _ if a.all => None,
+        _ => Some("gguf"),
+    };
+    let hits = h.search_filtered(&query, hf_filter, a.limit).await?;
     if hits.is_empty() {
-        println!("no GGUF models found for {query:?}");
-        println!("tip: try different words, or paste a link: tuerillm pull hf.co/owner/repo:QUANT");
+        println!("no Hugging Face models found for {query:?}");
+        println!("tip: pass `--all` to search Safetensors & ONNX as well as GGUF, or run `tuerillm catalog`");
         return Ok(());
     }
     println!("{:>3}  {:<54} {:>8} {:>6}", "#", "REPO", "PULLS", "LIKES");
@@ -530,7 +758,7 @@ pub fn rm(explicit: Option<&Path>, model: &str) -> Result<()> {
 }
 
 /// Open a model for inspection: local file, cached model, or remote headers only.
-async fn open_for_inspect(c: &Config, source: &str) -> Result<(Gguf, String)> {
+pub(crate) async fn open_for_inspect(c: &Config, source: &str) -> Result<(Gguf, String)> {
     let p = Path::new(source);
     if p.exists() {
         return Ok((Gguf::open(p)?, p.display().to_string()));
@@ -584,11 +812,10 @@ async fn open_for_inspect(c: &Config, source: &str) -> Result<(Gguf, String)> {
 
 pub async fn show(explicit: Option<&Path>, model: &str) -> Result<()> {
     let c = Config::load(explicit)?.config;
-    let (g, from) = open_for_inspect(&c, model).await?;
-    let s = ModelSpec::from_gguf(&g)?;
+    let (s, from) = open_spec_any(&c, model, None).await?;
     println!("{}  [{}]  {}", s.name, s.arch.name(), from);
     println!("  supported        {}", if s.supported() { "yes" } else { "no" });
-    println!("  kind             {:?}", s.kind);
+    println!("  kind             {}", s.kind.as_str());
     println!("  weights          {}  ({})", human(s.weight_bytes), s.weight_types.join(", "));
     if let Some(m) = &s.moe {
         println!(
@@ -689,8 +916,7 @@ pub async fn plan(explicit: Option<&Path>, a: PlanArgs) -> Result<()> {
     if let Some(h) = a.host_memory_gb {
         c.engine.host_memory_gb = h as u32;
     }
-    let (g, from) = open_for_inspect(&c, &a.model).await?;
-    let spec = ModelSpec::from_gguf(&g)?;
+    let (spec, from) = open_spec_any(&c, &a.model, None).await?;
     let gpus = match &a.simulate {
         Some(s) => simulate(s)?,
         None => {
@@ -751,6 +977,141 @@ fn reps(n: usize) -> String {
     } else {
         String::new()
     }
+}
+
+pub(crate) async fn open_spec_any(c: &Config, source: &str, task_hint: Option<&str>) -> Result<(ModelSpec, String)> {
+    let p = Path::new(source);
+    if p.exists() {
+        if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("gguf") {
+            return Ok((ModelSpec::from_gguf(&Gguf::open(p)?)?, p.display().to_string()));
+        }
+        return Ok((ModelSpec::from_hf_dir(p, task_hint)?, p.display().to_string()));
+    }
+    let h = hub(c, true)?;
+    if let Ok(r) = ModelRef::parse(source) {
+        if let Some(l) = h.find_local(&r) {
+            if l.main.extension().and_then(|s| s.to_str()) == Some("gguf") {
+                return Ok((ModelSpec::from_gguf(&Gguf::open(&l.main)?)?, l.main.display().to_string()));
+            }
+            return Ok((ModelSpec::from_hf_dir(&l.main, task_hint)?, l.main.display().to_string()));
+        }
+    }
+    let (g, from) = open_for_inspect(c, source).await?;
+    Ok((ModelSpec::from_gguf(&g)?, from))
+}
+
+pub(crate) fn print_autotune_report(rec: &AutoTuneRecommendation) {
+    println!("\nTueriLLM Detect & AutoTune — {} ({})", rec.model_name, rec.model_kind);
+    println!("  Profile:                  {:?}", rec.profile);
+    println!(
+        "  GPU Placement:            {} (gpus = {}, replicas = {})",
+        rec.parallel, rec.gpus_selected, rec.replicas
+    );
+    println!("  VRAM Fraction:            {:.2}", rec.gpu_memory_fraction);
+    println!("  KV Cache Precision:       {} (block_size = {})", rec.kv_cache_dtype, rec.kv_block_size);
+    println!("  In-Situ Quant (ISQ):      {}", rec.isq);
+    println!("  Recommended Context:      {} tokens", rec.recommended_context);
+    println!("  Max Simultaneous Users:   {}", rec.max_simultaneous_users);
+    println!("  Max Batched Tokens/Step:  {}", rec.max_batch_tokens);
+    println!(
+        "  Prefix Cache:             {}  |  Speculative: {} ({} tokens)",
+        rec.prefix_cache, rec.speculative, rec.spec_tokens
+    );
+    if rec.est_single_stream_tps > 0.0 {
+        println!(
+            "  Throughput Estimate:      ~{:.0} tok/s single stream  |  ~{:.0} tok/s aggregate multi-user",
+            rec.est_single_stream_tps, rec.est_aggregate_tps
+        );
+    }
+    for r in &rec.rationale {
+        println!("  • {r}");
+    }
+}
+
+/// `tuerillm tune [MODEL]` — 1-step GPU + model detect-and-autotune.
+pub async fn tune(explicit: Option<&Path>, a: TuneArgs) -> Result<()> {
+    let (mut c, cfg_path) = if let Some(exp) = explicit.filter(|p| !p.exists()) {
+        (Config::default(), exp.to_path_buf())
+    } else {
+        let loaded = Config::load(explicit)?;
+        let p = loaded.file.or_else(|| explicit.map(Path::to_path_buf)).unwrap_or_else(default_write_path);
+        (loaded.config, p)
+    };
+    let target = a
+        .model
+        .or_else(|| c.models.first().map(|m| m.source.clone()))
+        .context("specify a MODEL (e.g. `tuerillm tune Qwen/Qwen3-8B-GGUF`) or configure [[models]] first")?;
+    let task_hint = a.task.as_deref().or_else(|| {
+        c.models
+            .iter()
+            .find(|m| m.source == target || m.name == target)
+            .and_then(|m| (!m.task.is_empty()).then_some(m.task.as_str()))
+    });
+    let (spec, _from) = open_spec_any(&c, &target, task_hint).await?;
+    let gpus = match &a.simulate {
+        Some(s) => simulate(s)?,
+        None => tllm_cuda::discover()?,
+    };
+    let hw = HostHardware::detect(gpus);
+    let prof = TuneProfile::parse(&a.profile);
+    let rec = autotune(&hw, &spec, prof);
+    if a.apply {
+        rec.apply_to(&mut c);
+        write_atomic(&cfg_path, &c.to_toml_string()?)?;
+    }
+    if a.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "applied": a.apply,
+                "config_path": cfg_path.display().to_string(),
+                "hardware": hw,
+                "recommendation": rec,
+            }))?
+        );
+        return Ok(());
+    }
+    print_autotune_report(&rec);
+    if a.apply {
+        println!("\n✓ Applied AutoTuned configuration to {}", cfg_path.display());
+    } else {
+        println!(
+            "\nTip: re-run with `--apply` to save to {}, or pass `--autotune` to `tuerillm serve`.",
+            cfg_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// `tuerillm catalog` — list or pull curated popular multimodal Hugging Face models.
+pub async fn catalog_cmd(explicit: Option<&Path>, a: CatalogArgs) -> Result<()> {
+    let entries = catalog::by_modality(&a.modality);
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+        return Ok(());
+    }
+    if entries.is_empty() {
+        bail!("unknown modality {:?}; try all, chat, omni, stt, tts, music, video, or bert", a.modality);
+    }
+    println!("{:>3}  {:<10} {:<38} {:<12} {:>7}  REPO", "#", "MODALITY", "MODEL", "FORMAT", "SIZE");
+    for (i, e) in entries.iter().enumerate() {
+        println!(
+            "{:>3}  {:<10} {:<38} {:<12} {:>5.1}GB  {}",
+            i + 1,
+            e.kind.as_str(),
+            e.label,
+            e.format,
+            e.approx_gb,
+            e.source
+        );
+    }
+    if let Some(n) = a.pull {
+        let chosen = entries.get(n.wrapping_sub(1)).with_context(|| format!("no catalog entry #{n}"))?;
+        pull(explicit, PullArgs { model: chosen.source.to_string(), allow_low_bit: true, dry_run: false }).await?;
+    } else {
+        println!("\nPull any entry with:  tuerillm catalog -m {} --pull <#>   or launch `tuerillm ui`", a.modality);
+    }
+    Ok(())
 }
 
 pub fn gpus() -> Result<()> {
