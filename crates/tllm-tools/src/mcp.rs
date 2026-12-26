@@ -976,8 +976,8 @@ mod tests {
         let b = fake_client("fs__x", "2025-06-18", Duration::from_secs(5)).await;
         let hub = McpHub::with_clients(vec![a, b]).await;
         let names: Vec<String> = hub.tools().into_iter().map(|t| t.name).collect();
-        assert!(names.contains(&"fs__echo".to_string()));
-        assert!(names.contains(&"fs__x__img".to_string()));
+        assert!(names.iter().any(|i| i == "fs__echo"));
+        assert!(names.iter().any(|i| i == "fs__x__img"));
         assert_eq!(names.len(), 6);
         let out = hub.call("fs__echo", json!({"text":"routed"})).await.unwrap();
         assert_eq!(out.content, "routed\ndone");
