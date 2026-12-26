@@ -54,6 +54,26 @@ mod kernels {
         p as *mut f32
     }
 
+    /// Sum `v` across the 32 lanes of a warp; every lane returns the total (butterfly shuffle,
+    /// sm_70+). The f32 bits ride a `b32` shuffle. All 32 lanes must call this converged.
+    #[inline(always)]
+    unsafe fn warp_sum_f32(v: f32) -> f32 {
+        let mut acc = v;
+        let mut off = 16u32;
+        while off > 0 {
+            let other_bits: u32;
+            core::arch::asm!(
+                "shfl.sync.bfly.b32 {o}, {a}, {d}, 0x1f, 0xffffffff;",
+                o = out(reg32) other_bits,
+                a = in(reg32) acc.to_bits(),
+                d = in(reg32) off,
+            );
+            acc += f32::from_bits(other_bits);
+            off >>= 1;
+        }
+        acc
+    }
+
     /// Tile edge for [`gemm_bf16_f32_tiled`]; launch with a 16×16 block.
     const GEMM_TILE: u32 = 16;
 
@@ -700,6 +720,113 @@ mod kernels {
         }
         if t == 0 {
             *y.add(o as usize) = *red.add(0);
+        }
+    }
+
+    /// Warp-per-block-group Q8_0 GEMV: one thread block per output row `o`, its 256 threads as
+    /// 8 warps. Warp `wid` strides the row's 32-element Q8 blocks (`blk = wid, wid+8, …`): the
+    /// 32 lanes read the block's 32 int8 (coalesced) and matching `x`, warp-sum the 32 products,
+    /// and the f16 scale is decoded ONCE per block (lane 0) instead of 32× as in
+    /// [`gemv_q8_0_f32`] — removing the redundant f16 decode that capped that kernel's effective
+    /// bandwidth. 8 warp partials combine through 8 shared slots. Launch block=256, grid=n_out.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemv_q8_0_warp_f32(
+        y: *mut f32,
+        w: *const u8,
+        x: *const f32,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        let o = _block_idx_x() as u32;
+        if o >= n_out {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let lane = t & 31;
+        let wid = t >> 5;
+        let nblk = n_in / 32;
+        let row = o as usize * nblk as usize * 34;
+        let mut acc = 0.0f32;
+        let mut blk = wid;
+        while blk < nblk {
+            let bb = row + blk as usize * 34;
+            let q = *w.add(bb + 2 + lane as usize) as i8 as f32;
+            let xv = *x.add(blk as usize * 32 + lane as usize);
+            let s = warp_sum_f32(q * xv);
+            if lane == 0 {
+                let scale = math::f16_to_f32(*w.add(bb), *w.add(bb + 1));
+                acc += scale * s;
+            }
+            blk += 8;
+        }
+        let red = smem_f32();
+        if lane == 0 {
+            *red.add(wid as usize) = acc;
+        }
+        _syncthreads();
+        if t == 0 {
+            let mut tot = 0.0f32;
+            let mut i = 0usize;
+            while i < 8 {
+                tot += *red.add(i);
+                i += 1;
+            }
+            *y.add(o as usize) = tot;
+        }
+    }
+
+    /// Fused gate+up+SiLU Q8_0 GEMV, warp-per-block (see [`gemv_q8_0_warp_f32`]). One block per
+    /// output `j`; reads `x` once and both weight rows coalesced, decodes each f16 scale once per
+    /// block, writes `silu(gate_j) * up_j`. 16 shared slots (8 gate + 8 up). block=256, grid=n_out.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn ffn_gate_up_silu_q8_warp_f32(
+        out: *mut f32,
+        wgate: *const u8,
+        wup: *const u8,
+        x: *const f32,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        let j = _block_idx_x() as u32;
+        if j >= n_out {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let lane = t & 31;
+        let wid = t >> 5;
+        let nblk = n_in / 32;
+        let row = j as usize * nblk as usize * 34;
+        let mut ag = 0.0f32;
+        let mut au = 0.0f32;
+        let mut blk = wid;
+        while blk < nblk {
+            let bb = row + blk as usize * 34;
+            let off = bb + 2 + lane as usize;
+            let xv = *x.add(blk as usize * 32 + lane as usize);
+            let sg = warp_sum_f32(*wgate.add(off) as i8 as f32 * xv);
+            let su = warp_sum_f32(*wup.add(off) as i8 as f32 * xv);
+            if lane == 0 {
+                ag += math::f16_to_f32(*wgate.add(bb), *wgate.add(bb + 1)) * sg;
+                au += math::f16_to_f32(*wup.add(bb), *wup.add(bb + 1)) * su;
+            }
+            blk += 8;
+        }
+        let red = smem_f32();
+        if lane == 0 {
+            *red.add(wid as usize) = ag;
+            *red.add(8 + wid as usize) = au;
+        }
+        _syncthreads();
+        if t == 0 {
+            let mut g = 0.0f32;
+            let mut u = 0.0f32;
+            let mut i = 0usize;
+            while i < 8 {
+                g += *red.add(i);
+                u += *red.add(8 + i);
+                i += 1;
+            }
+            *out.add(j as usize) = math::silu_one(g) * u;
         }
     }
 
