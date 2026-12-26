@@ -15,6 +15,7 @@ pub mod backend;
 pub mod embed;
 pub mod gemma;
 pub mod glimmer;
+pub mod glimmer_tp;
 pub mod ptx;
 pub mod tp;
 
