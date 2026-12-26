@@ -609,8 +609,12 @@ impl GemmaBackend {
                 }
             }
             k.gemm_q8_0(&mut o, &lw.wo, &attn, m, q_cols, hu)?;
-            k.rms_norm_inplace(&mut o, &lw.post_attn_norm, c.eps, m, hu)?;
-            k.add_assign(&mut x, &o, (t_n * h) as u32)?;
+            if m == 1 {
+                k.rms_norm_add(&mut x, &o, &lw.post_attn_norm, c.eps, hu)?;
+            } else {
+                k.rms_norm_inplace(&mut o, &lw.post_attn_norm, c.eps, m, hu)?;
+                k.add_assign(&mut x, &o, (t_n * h) as u32)?;
+            }
 
             let iu = c.intermediate[il] as u32;
             let i_n = (t_n * c.intermediate[il]) as u32;
@@ -625,8 +629,12 @@ impl GemmaBackend {
                 k.mul_assign(&mut gate, &up, i_n)?;
             }
             k.gemm_q8_0(&mut down, &lw.ffn_down, &gate, m, iu, hu)?;
-            k.rms_norm_inplace(&mut down, &lw.post_ffw_norm, c.eps, m, hu)?;
-            k.add_assign(&mut x, &down, (t_n * h) as u32)?;
+            if m == 1 {
+                k.rms_norm_add(&mut x, &down, &lw.post_ffw_norm, c.eps, hu)?;
+            } else {
+                k.rms_norm_inplace(&mut down, &lw.post_ffw_norm, c.eps, m, hu)?;
+                k.add_assign(&mut x, &down, (t_n * h) as u32)?;
+            }
 
             if std::env::var_os("TLLM_NO_PLE").is_none() {
                 if m == 1 {
@@ -908,16 +916,14 @@ impl GemmaBackend {
                 k.attn_decode_dyn(&mut gd.attn, &gd.q, &gd.kcache[src], &gd.vcache[src], &gd.meta, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
             }
             k.gemm_q8_0(&mut gd.o, &lw.wo, &gd.attn, m, q_cols, hu)?;
-            k.rms_norm_inplace(&mut gd.o, &lw.post_attn_norm, c.eps, m, hu)?;
-            k.add_assign(&mut gd.x, &gd.o, hu)?;
+            k.rms_norm_add(&mut gd.x, &gd.o, &lw.post_attn_norm, c.eps, hu)?;
 
             let iu = c.intermediate[il] as u32;
             k.rms_norm(&mut gd.normed, &gd.x, &lw.ffn_norm, c.eps, m, hu)?;
             // Decode graph is always m=1: fused FFN first half.
             k.ffn_gate_up_gelu_q8(&mut gd.gate, &lw.ffn_gate, &lw.ffn_up, &gd.normed, hu, iu)?;
             k.gemm_q8_0(&mut gd.down, &lw.ffn_down, &gd.gate, m, iu, hu)?;
-            k.rms_norm_inplace(&mut gd.down, &lw.post_ffw_norm, c.eps, m, hu)?;
-            k.add_assign(&mut gd.x, &gd.down, hu)?;
+            k.rms_norm_add(&mut gd.x, &gd.down, &lw.post_ffw_norm, c.eps, hu)?;
 
             // Fused PLE (graph is m=1).
             k.ple_gate(&mut gd.pe, &lw.ple_inp_gate, &gd.x, &gd.ple_layers[il], hu, c.n_ple as u32)?;
