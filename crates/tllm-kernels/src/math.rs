@@ -152,6 +152,20 @@ pub fn softcap_one(x: f32, cap: f32) -> f32 {
     cap * libm_tanhf(x / cap)
 }
 
+/// Elementwise clamp to `[lo, hi]` — the "Gemma4ClippableLinear" clip applied to a linear's
+/// input and output (gemma4v vision tower; see `docs/GEMMA4_VISION.md` §Clamp). `NaN`
+/// propagates (both comparisons are false, so the value is returned unchanged), matching a
+/// branch-free `min(max(x,lo),hi)` on finite inputs.
+#[inline]
+pub fn clamp_one(x: f32, lo: f32, hi: f32) -> f32 {
+    let x = if x < lo { lo } else { x };
+    if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
 /// SiLU / swish.
 #[inline]
 pub fn silu_one(x: f32) -> f32 {

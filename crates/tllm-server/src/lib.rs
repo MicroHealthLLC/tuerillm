@@ -6,6 +6,7 @@
 
 pub mod api;
 pub mod gen;
+pub mod vision;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;

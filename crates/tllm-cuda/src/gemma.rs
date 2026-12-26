@@ -268,6 +268,26 @@ impl GemmaBackend {
 
     /// Logits for every token (`[n_tokens, vocab]`, row-major).
     pub fn prefill_logits(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.prefill_logits_impl(tokens, &[])
+    }
+
+    /// **Multimodal prefill**: like [`Self::prefill_logits`], but the input embeddings at the
+    /// image-placeholder positions are **overwritten** with projected image soft tokens
+    /// (dim = `hidden`, already in text hidden space — NOT scaled by √hidden), per
+    /// `docs/GEMMA4_VISION.md`. `overrides` is `(position, &[hidden])`. Text-only callers use
+    /// the plain `prefill_logits` fast path (no overrides).
+    pub fn prefill_logits_multimodal(&self, tokens: &[u32], overrides: &[(usize, &[f32])]) -> Result<Vec<f32>> {
+        self.prefill_logits_impl(tokens, overrides)
+    }
+
+    /// Last token's logits for a text+image prompt. `[vocab]`.
+    pub fn prefill_last_logits_multimodal(&self, tokens: &[u32], overrides: &[(usize, &[f32])]) -> Result<Vec<f32>> {
+        let all = self.prefill_logits_impl(tokens, overrides)?;
+        let t = tokens.len() - 1;
+        Ok(all[t * self.cfg.vocab..(t + 1) * self.cfg.vocab].to_vec())
+    }
+
+    fn prefill_logits_impl(&self, tokens: &[u32], overrides: &[(usize, &[f32])]) -> Result<Vec<f32>> {
         let c = &self.cfg;
         if tokens.is_empty() {
             bail!("empty input");
@@ -293,6 +313,17 @@ impl GemmaBackend {
             for j in 0..h {
                 x_host[ti * h + j] = d[j] * embd_scale;
             }
+        }
+        // Multimodal: overwrite image-placeholder positions with projected soft tokens
+        // (already in text hidden space; no √hidden scaling — see docs/GEMMA4_VISION.md).
+        for &(pos, emb) in overrides {
+            if pos >= t_n {
+                bail!("image soft-token position {pos} >= prompt length {t_n}");
+            }
+            if emb.len() != h {
+                bail!("image soft-token dim {} != hidden {h}", emb.len());
+            }
+            x_host[pos * h..pos * h + h].copy_from_slice(emb);
         }
         let mut x = s.clone_htod(&x_host)?;
 
