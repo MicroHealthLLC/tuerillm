@@ -383,6 +383,18 @@ pub async fn chat_completions(
     let cap = st.config.limits.max_tokens_cap as usize;
     let want = req.max_completion_tokens.or(req.max_tokens).map(|v| v as usize).unwrap_or(cap);
     let mut messages = req.messages;
+    // Multimodal: `image_url` content parts are parsed (and data-URIs decoded) here. Running
+    // the gemma4v vision tower and splicing its soft tokens happens in the GPU backend
+    // (tllm_cuda::gemma_vision + GemmaBackend::prefill_logits_multimodal); that wiring from
+    // this HTTP path through the engine is not yet connected, so an image request is refused
+    // with a clear message rather than silently dropping the image. Text-only requests skip
+    // this entirely and stay on the existing fast path.
+    if crate::vision::request_has_images(&messages) {
+        return Err(ApiError::bad_request(
+            "image input (image_url) is parsed but multimodal inference is not yet wired through \
+             this server path; see docs/GEMMA4_VISION.md",
+        ));
+    }
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
     let created = now();
     let model_name = model.name.clone();

@@ -1921,4 +1921,197 @@ mod kernels {
             j += bd;
         }
     }
+
+    // --- Vision (gemma4v SigLIP-style ViT) kernels ------------------------------------
+    //
+    // See docs/GEMMA4_VISION.md. These add the few ops the text tower lacks: a 2-D NEOX
+    // RoPE (separate x/y position streams), a patch-embed im2col, 3×3 average pooling, an
+    // elementwise clamp (clippable linears), and a non-causal (full) attention. Everything
+    // else (gemm_bf16/gemm_f32, rms_norm, gelu_tanh, scale, add) is shared with the text path.
+
+    /// In-place **2-D NEOX RoPE** on `[n_tokens, n_heads, head_dim]` (gemma4v, theta=100).
+    /// `head_dim` is split into two equal sections: dims `[0, head_dim/2)` are rotated by the
+    /// x position and `[head_dim/2, head_dim)` by the y position. Within each section the
+    /// rotation is NEOX ("rotate halves"): local dim `k` pairs with `k + head_dim/4`. `cos`/
+    /// `sin` are `[n_tokens, head_dim/2]`, built on the host by [`rope_2d_tables`]: for a token
+    /// the first `head_dim/4` columns carry the x angles and the next `head_dim/4` the y angles,
+    /// so this kernel is position/theta-agnostic (the convention lives in the host table). One
+    /// thread per rotated pair (`n_tokens * n_heads * head_dim/2` of them).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn rope_2d_neox_f32(
+        x: *mut f32,
+        cos: *const f32,
+        sin: *const f32,
+        n_tokens: u32,
+        n_heads: u32,
+        head_dim: u32,
+    ) {
+        let i = gid();
+        let half = head_dim / 2; // pairs per (token, head)
+        if i >= n_tokens * n_heads * half {
+            return;
+        }
+        let sec_pairs = head_dim / 4; // pairs per section
+        let sec = head_dim / 2; // dims per section
+        let per_tok = n_heads * half;
+        let t = i / per_tok;
+        let rem = i % per_tok;
+        let h = rem / half;
+        let pp = rem % half; // pair index within the head
+        let section = pp / sec_pairs; // 0 = x, 1 = y
+        let k = pp % sec_pairs; // local pair within the section
+        let base = (t * n_heads * head_dim + h * head_dim) as isize;
+        let d0 = (section * sec + k) as isize;
+        let d1 = (section * sec + k + sec_pairs) as isize;
+        let cs = (t * half + pp) as isize;
+        let c = *cos.offset(cs);
+        let s = *sin.offset(cs);
+        let (y0, y1) = math::rope_pair(*x.offset(base + d0), *x.offset(base + d1), c, s);
+        *x.offset(base + d0) = y0;
+        *x.offset(base + d1) = y1;
+    }
+
+    /// Patch-embed **im2col**: flatten each non-overlapping `patch×patch` tile of an image
+    /// `inp[channels, h, w]` (row-major, channel-major) into a row of `cols[n_patches,
+    /// patch*patch*channels]`, ready for a GEMM against the patch-conv weight reshaped to
+    /// `[n_embd, patch*patch*channels]`. The flattened input index is `c*patch*patch +
+    /// kh*patch + kw` — the layout of `v.patch_embd.weight` [patch,patch,channels,n_embd]
+    /// read as `[n_embd, in]` (ne0=kw fastest). Patch `p` sits at grid `(px = p % n_px,
+    /// py = p / n_px)`. One thread per output element.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn im2col_patch_f32(
+        cols: *mut f32,
+        inp: *const f32,
+        channels: u32,
+        h: u32,
+        w: u32,
+        patch: u32,
+        n_px: u32,
+        n_py: u32,
+    ) {
+        let inner = patch * patch * channels; // per-patch flattened length
+        let n_patches = n_px * n_py;
+        let i = gid();
+        if i >= n_patches * inner {
+            return;
+        }
+        let p = i / inner;
+        let r = i % inner;
+        let c = r / (patch * patch);
+        let rem = r % (patch * patch);
+        let kh = rem / patch;
+        let kw = rem % patch;
+        let px = p % n_px;
+        let py = p / n_px;
+        let src_row = py * patch + kh;
+        let src_col = px * patch + kw;
+        let src = (c * h * w + src_row * w + src_col) as usize;
+        *cols.add(i as usize) = *inp.add(src);
+    }
+
+    /// **3×3 (n_merge) average pool** over a patch grid `x[n_py, n_px, dim]` (patch index
+    /// `py*n_px + px`, matching the im2col/position ordering): output `[n_py/merge,
+    /// n_px/merge, dim]`, each cell the mean of its `merge×merge` block of patches per channel
+    /// (gemma4v pooler). One thread per output element.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn avg_pool_2d_f32(
+        out: *mut f32,
+        x: *const f32,
+        n_px: u32,
+        n_py: u32,
+        dim: u32,
+        merge: u32,
+    ) {
+        let out_px = n_px / merge;
+        let out_py = n_py / merge;
+        let i = gid();
+        if i >= out_px * out_py * dim {
+            return;
+        }
+        let d = i % dim;
+        let cell = i / dim;
+        let ox = cell % out_px;
+        let oy = cell / out_px;
+        let mut acc = 0.0f32;
+        let mut dy = 0u32;
+        while dy < merge {
+            let py = oy * merge + dy;
+            let mut dx = 0u32;
+            while dx < merge {
+                let px = ox * merge + dx;
+                acc += *x.add(((py * n_px + px) * dim + d) as usize);
+                dx += 1;
+            }
+            dy += 1;
+        }
+        *out.add(i as usize) = acc / (merge * merge) as f32;
+    }
+
+    /// Elementwise `x[i] = clamp(x[i], lo, hi)` in place (gemma4v clippable linears).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn clamp_f32(x: *mut f32, lo: f32, hi: f32, n: u32) {
+        let i = gid();
+        if i < n {
+            let i = i as isize;
+            *x.offset(i) = math::clamp_one(*x.offset(i), lo, hi);
+        }
+    }
+
+    /// **Non-causal (full) attention** for one sequence: every query token attends every key
+    /// (`A = softmax(Qᵀ·K * scale) · V`), one thread per (query token, head). gemma4v's ViT
+    /// uses scale 1.0 with no mask/window/KV-sharing. Layout `[n_tokens, n_heads, head_dim]`,
+    /// `head_dim <= 128`; online (numerically stable) softmax.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn attn_full_f32(
+        out: *mut f32,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        n_tokens: u32,
+        n_heads: u32,
+        head_dim: u32,
+        scale: f32,
+    ) {
+        let i = gid();
+        if i >= n_tokens * n_heads {
+            return;
+        }
+        let t = i / n_heads;
+        let h = i % n_heads;
+        let hd = head_dim as usize;
+        let stride = (n_heads * head_dim) as usize;
+        let q_off = t as usize * stride + h as usize * head_dim as usize;
+
+        let mut acc = [0.0f32; 128];
+        let mut m = f32::NEG_INFINITY;
+        let mut l = 0.0f32;
+        let mut j = 0u32;
+        while j < n_tokens {
+            let kv_off = j as usize * stride + h as usize * head_dim as usize;
+            let mut dot = 0.0f32;
+            let mut d = 0usize;
+            while d < hd {
+                dot += *q.add(q_off + d) * *k.add(kv_off + d);
+                d += 1;
+            }
+            let s = dot * scale;
+            let m_new = if s > m { s } else { m };
+            let corr = math::expf(m - m_new);
+            let p = math::expf(s - m_new);
+            l = l * corr + p;
+            let mut d = 0usize;
+            while d < hd {
+                acc[d] = acc[d] * corr + p * *v.add(kv_off + d);
+                d += 1;
+            }
+            m = m_new;
+            j += 1;
+        }
+        let inv = 1.0 / l;
+        let mut d = 0usize;
+        while d < hd {
+            *out.add(q_off + d) = acc[d] * inv;
+            d += 1;
+        }
+    }
 }

@@ -107,6 +107,12 @@ pub struct Kernels {
     kv_append_batched: CudaFunction,
     kv_append_dyn: CudaFunction,
     l2norm_rows: CudaFunction,
+    // gemma4v vision tower (docs/GEMMA4_VISION.md)
+    rope_2d_neox: CudaFunction,
+    im2col_patch: CudaFunction,
+    avg_pool_2d: CudaFunction,
+    clamp: CudaFunction,
+    attn_full: CudaFunction,
 }
 
 impl Kernels {
@@ -182,6 +188,11 @@ impl Kernels {
             kv_append_batched: f("kv_append_batched_f32")?,
             kv_append_dyn: f("kv_append_dyn_f32")?,
             l2norm_rows: f("l2norm_rows_f32")?,
+            rope_2d_neox: f("rope_2d_neox_f32")?,
+            im2col_patch: f("im2col_patch_f32")?,
+            avg_pool_2d: f("avg_pool_2d_f32")?,
+            clamp: f("clamp_f32")?,
+            attn_full: f("attn_full_f32")?,
         })
     }
 
@@ -923,6 +934,91 @@ impl Kernels {
         unsafe { lb.launch(grid_rows(n_rows)) }?;
         Ok(())
     }
+
+    // --- gemma4v vision tower launchers (docs/GEMMA4_VISION.md) --------------------------
+
+    /// In-place 2-D NEOX RoPE on `x` (`[n_tokens, n_heads, head_dim]`). `cos`/`sin` are
+    /// `[n_tokens, head_dim/2]` (build with [`rope_2d_tables`]). See `rope_2d_neox_f32`.
+    pub fn rope_2d_neox(
+        &self,
+        x: &mut CudaSlice<f32>,
+        cos: &CudaSlice<f32>,
+        sin: &CudaSlice<f32>,
+        n_tokens: u32,
+        n_heads: u32,
+        head_dim: u32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.rope_2d_neox);
+        lb.arg(x).arg(cos).arg(sin).arg(&n_tokens).arg(&n_heads).arg(&head_dim);
+        unsafe { lb.launch(grid(n_tokens * n_heads * (head_dim / 2))) }?;
+        Ok(())
+    }
+
+    /// Patch-embed im2col: flatten `patch×patch` tiles of `inp[channels, h, w]` into
+    /// `cols[n_patches, patch*patch*channels]`. `n_patches = n_px*n_py`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn im2col_patch(
+        &self,
+        cols: &mut CudaSlice<f32>,
+        inp: &CudaSlice<f32>,
+        channels: u32,
+        h: u32,
+        w: u32,
+        patch: u32,
+        n_px: u32,
+        n_py: u32,
+    ) -> Result<()> {
+        let total = n_px * n_py * patch * patch * channels;
+        let mut lb = self.stream.launch_builder(&self.im2col_patch);
+        lb.arg(cols).arg(inp).arg(&channels).arg(&h).arg(&w).arg(&patch).arg(&n_px).arg(&n_py);
+        unsafe { lb.launch(grid(total)) }?;
+        Ok(())
+    }
+
+    /// 3×3 (`merge`) average pool over a patch grid `x[n_py, n_px, dim]` → `out[n_py/merge,
+    /// n_px/merge, dim]`.
+    pub fn avg_pool_2d(
+        &self,
+        out: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        n_px: u32,
+        n_py: u32,
+        dim: u32,
+        merge: u32,
+    ) -> Result<()> {
+        let total = (n_px / merge) * (n_py / merge) * dim;
+        let mut lb = self.stream.launch_builder(&self.avg_pool_2d);
+        lb.arg(out).arg(x).arg(&n_px).arg(&n_py).arg(&dim).arg(&merge);
+        unsafe { lb.launch(grid(total)) }?;
+        Ok(())
+    }
+
+    /// In-place elementwise clamp to `[lo, hi]` (clippable linears).
+    pub fn clamp(&self, x: &mut CudaSlice<f32>, lo: f32, hi: f32, n: u32) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.clamp);
+        lb.arg(x).arg(&lo).arg(&hi).arg(&n);
+        unsafe { lb.launch(grid(n)) }?;
+        Ok(())
+    }
+
+    /// Non-causal (full) attention for one sequence: every query attends every key, `scale`
+    /// supplied by the caller (gemma4v ViT uses 1.0). `[n_tokens, n_heads, head_dim]`.
+    pub fn attn_full(
+        &self,
+        out: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        k: &CudaSlice<f32>,
+        v: &CudaSlice<f32>,
+        n_tokens: u32,
+        n_heads: u32,
+        head_dim: u32,
+        scale: f32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.attn_full);
+        lb.arg(out).arg(q).arg(k).arg(v).arg(&n_tokens).arg(&n_heads).arg(&head_dim).arg(&scale);
+        unsafe { lb.launch(grid(n_tokens * n_heads)) }?;
+        Ok(())
+    }
 }
 
 /// Build interleaved-RoPE cos/sin tables `[n_tokens, head_dim/2]` on the host (f64 trig),
@@ -989,6 +1085,40 @@ pub fn rope_neox_tables_at(
             let ang = t as f64 * inv;
             cos[i * half + k] = ang.cos() as f32;
             sin[i * half + k] = ang.sin() as f32;
+        }
+    }
+    (cos, sin)
+}
+
+/// Build **2-D NEOX RoPE** cos/sin tables `[n_tokens, head_dim/2]` for gemma4v's ViT, one
+/// row per patch. `head_dim` splits into two sections of `head_dim/2`: the first `head_dim/4`
+/// columns carry the x-position angles (section rotating dims `[0, head_dim/2)`), the next
+/// `head_dim/4` the y-position angles (dims `[head_dim/2, head_dim)`). The per-section rope
+/// dimension is `head_dim/2`, so pair `k`'s inverse frequency is `base^(-2k/(head_dim/2))`.
+/// Consumed by [`Kernels::rope_2d_neox`]. `pos_x`/`pos_y` are the patch grid coordinates
+/// (`pos_x[i] = i % n_px`, `pos_y[i] = i / n_px`).
+///
+/// NOTE (validate on GPU4): the 2-D rope frequency/sectioning convention is the main gemma4v
+/// unknown. This uses section-dim = head_dim/2 for the denominator; if the oracle embeddings
+/// disagree, this one function is where to adjust (e.g. denominator head_dim, or interleaved
+/// frequencies) — the kernel is convention-agnostic.
+pub fn rope_2d_tables(pos_x: &[u32], pos_y: &[u32], head_dim: usize, base: f64) -> (Vec<f32>, Vec<f32>) {
+    assert_eq!(pos_x.len(), pos_y.len());
+    assert_eq!(head_dim % 4, 0, "2-D rope needs head_dim divisible by 4");
+    let half = head_dim / 2; // columns per token
+    let sec_pairs = head_dim / 4; // pairs per section
+    let sec = head_dim / 2; // rope dim of a section
+    let mut cos = vec![0f32; pos_x.len() * half];
+    let mut sin = vec![0f32; pos_x.len() * half];
+    for ti in 0..pos_x.len() {
+        for k in 0..sec_pairs {
+            let inv = 1.0 / base.powf((2 * k) as f64 / sec as f64);
+            let ax = pos_x[ti] as f64 * inv;
+            cos[ti * half + k] = ax.cos() as f32;
+            sin[ti * half + k] = ax.sin() as f32;
+            let ay = pos_y[ti] as f64 * inv;
+            cos[ti * half + sec_pairs + k] = ay.cos() as f32;
+            sin[ti * half + sec_pairs + k] = ay.sin() as f32;
         }
     }
     (cos, sin)

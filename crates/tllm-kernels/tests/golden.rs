@@ -268,6 +268,211 @@ fn conv2_causal_matches_reference() {
     approx(&got, &want, 0.0, "conv2_causal"); // exact FMA
 }
 
+// --- gemma4v vision kernels (docs/GEMMA4_VISION.md) ---------------------------
+
+#[test]
+fn clamp_matches_reference() {
+    // Elementwise clamp (clippable linear). Independent min/max reference.
+    let (lo, hi) = (-1.5f32, 2.25f32);
+    let xs: Vec<f32> = (-40..40).map(|i| i as f32 * 0.1).collect();
+    let want: Vec<f32> = xs.iter().map(|&x| x.max(lo).min(hi)).collect();
+    let got: Vec<f32> = xs.iter().map(|&x| math::clamp_one(x, lo, hi)).collect();
+    approx(&got, &want, 0.0, "clamp"); // exact
+}
+
+/// Host-built 2-D NEOX RoPE cos/sin tables `[n_tokens, head_dim/2]`, mirroring the
+/// `rope_2d_tables` launcher: first `head_dim/4` columns are the x angles, next `head_dim/4`
+/// the y angles. The per-section rope dimension is `head_dim/2`.
+fn rope_2d_tables(pos_x: &[u32], pos_y: &[u32], head_dim: usize, theta: f64) -> (Vec<f32>, Vec<f32>) {
+    let half = head_dim / 2; // columns per token
+    let sec_pairs = head_dim / 4; // pairs per section
+    let sec = head_dim / 2; // rope dim of a section
+    let mut cos = vec![0f32; pos_x.len() * half];
+    let mut sin = vec![0f32; pos_x.len() * half];
+    for ti in 0..pos_x.len() {
+        for k in 0..sec_pairs {
+            let inv = 1.0 / theta.powf((2 * k) as f64 / sec as f64);
+            let ax = pos_x[ti] as f64 * inv;
+            cos[ti * half + k] = ax.cos() as f32;
+            sin[ti * half + k] = ax.sin() as f32;
+            let ay = pos_y[ti] as f64 * inv;
+            cos[ti * half + sec_pairs + k] = ay.cos() as f32;
+            sin[ti * half + sec_pairs + k] = ay.sin() as f32;
+        }
+    }
+    (cos, sin)
+}
+
+#[test]
+fn rope_2d_matches_reference() {
+    // head_dim 64, theta 100, one head. Section 0 (dims [0,32)) rotates by pos_x, section 1
+    // (dims [32,64)) by pos_y; NEOX pairing k <-> k+16 within each 32-dim section.
+    let head_dim = 64usize;
+    let theta = 100.0f64;
+    let sec = head_dim / 2; // 32
+    let sec_pairs = head_dim / 4; // 16
+    let pos_x = [0u32, 1, 2, 5, 7];
+    let pos_y = [0u32, 3, 1, 4, 6];
+    let (cos, sin) = rope_2d_tables(&pos_x, &pos_y, head_dim, theta);
+    for ti in 0..pos_x.len() {
+        let x: Vec<f32> = (0..head_dim).map(|d| ((d + ti) as f32 * 0.07).sin()).collect();
+        // Independent reference: complex rotation per section/pair.
+        let mut want = x.clone();
+        for (section, &p) in [pos_x[ti], pos_y[ti]].iter().enumerate() {
+            for k in 0..sec_pairs {
+                let inv = 1.0f64 / theta.powf((2 * k) as f64 / sec as f64);
+                let ang = p as f64 * inv;
+                let (c, s) = (ang.cos() as f32, ang.sin() as f32);
+                let d0 = section * sec + k;
+                let d1 = section * sec + k + sec_pairs;
+                want[d0] = x[d0] * c - x[d1] * s;
+                want[d1] = x[d0] * s + x[d1] * c;
+            }
+        }
+        // Kernel form: math::rope_pair with the host tables, same decode as rope_2d_neox_f32.
+        let half = head_dim / 2;
+        let mut got = x.clone();
+        for pp in 0..half {
+            let section = pp / sec_pairs;
+            let k = pp % sec_pairs;
+            let d0 = section * sec + k;
+            let d1 = section * sec + k + sec_pairs;
+            let cs = ti * half + pp;
+            let (y0, y1) = math::rope_pair(got[d0], got[d1], cos[cs], sin[cs]);
+            got[d0] = y0;
+            got[d1] = y1;
+        }
+        approx(&got, &want, 1e-5, "rope_2d");
+    }
+}
+
+#[test]
+fn im2col_patch_matches_reference() {
+    // Flatten 2×2 patches of a [C=2, H=4, W=6] image, then confirm a GEMM against the conv
+    // weight equals a direct strided convolution.
+    let (channels, h, w, patch) = (2usize, 4usize, 6usize, 2usize);
+    let (n_px, n_py) = (w / patch, h / patch); // 3 × 2 = 6 patches
+    let inner = patch * patch * channels; // 8
+    let n_patches = n_px * n_py;
+    let inp: Vec<f32> = (0..channels * h * w).map(|i| (i as f32 * 0.013).sin()).collect();
+    // Port of im2col_patch_f32's indexing.
+    let mut cols = vec![0f32; n_patches * inner];
+    for p in 0..n_patches {
+        let (px, py) = (p % n_px, p / n_px);
+        for c in 0..channels {
+            for kh in 0..patch {
+                for kw in 0..patch {
+                    let r = c * patch * patch + kh * patch + kw;
+                    cols[p * inner + r] = inp[c * h * w + (py * patch + kh) * w + (px * patch + kw)];
+                }
+            }
+        }
+    }
+    // A conv weight [n_embd, inner]; direct conv reference vs cols·Wᵀ.
+    let n_embd = 3usize;
+    let wt: Vec<f32> = (0..n_embd * inner).map(|i| (i as f32 * 0.05 - 0.4).cos()).collect();
+    for p in 0..n_patches {
+        let (px, py) = (p % n_px, p / n_px);
+        for o in 0..n_embd {
+            // reference: direct dot over the patch window
+            let mut want = 0f32;
+            for c in 0..channels {
+                for kh in 0..patch {
+                    for kw in 0..patch {
+                        let win = inp[c * h * w + (py * patch + kh) * w + (px * patch + kw)];
+                        want += wt[o * inner + c * patch * patch + kh * patch + kw] * win;
+                    }
+                }
+            }
+            let got: f32 = (0..inner).map(|r| cols[p * inner + r] * wt[o * inner + r]).sum();
+            assert!((got - want).abs() <= 1e-5 * (1.0 + want.abs()), "im2col conv [{p},{o}] {got} vs {want}");
+        }
+    }
+}
+
+#[test]
+fn avg_pool_2d_matches_reference() {
+    // 3×3 average pool over a [n_py=3, n_px=6, dim=4] patch grid → [1, 2, 4].
+    let (n_px, n_py, dim, merge) = (6usize, 3usize, 4usize, 3usize);
+    let (out_px, out_py) = (n_px / merge, n_py / merge);
+    let x: Vec<f32> = (0..n_py * n_px * dim).map(|i| (i as f32 * 0.02).sin() + 0.1 * i as f32).collect();
+    // Port of avg_pool_2d_f32.
+    let mut got = vec![0f32; out_px * out_py * dim];
+    for i in 0..out_px * out_py * dim {
+        let d = i % dim;
+        let cell = i / dim;
+        let (ox, oy) = (cell % out_px, cell / out_px);
+        let mut acc = 0f32;
+        for dy in 0..merge {
+            for dx in 0..merge {
+                let (py, px) = (oy * merge + dy, ox * merge + dx);
+                acc += x[(py * n_px + px) * dim + d];
+            }
+        }
+        got[i] = acc / (merge * merge) as f32;
+    }
+    // Independent reference.
+    let mut want = vec![0f32; out_px * out_py * dim];
+    for oy in 0..out_py {
+        for ox in 0..out_px {
+            for d in 0..dim {
+                let mut s = 0f32;
+                let mut cnt = 0f32;
+                for py in oy * merge..oy * merge + merge {
+                    for px in ox * merge..ox * merge + merge {
+                        s += x[(py * n_px + px) * dim + d];
+                        cnt += 1.0;
+                    }
+                }
+                want[(oy * out_px + ox) * dim + d] = s / cnt;
+            }
+        }
+    }
+    approx(&got, &want, 1e-5, "avg_pool_2d");
+}
+
+#[test]
+fn attn_full_matches_reference() {
+    // Non-causal full attention (scale 1.0) vs a full-softmax reference over all tokens.
+    let n = 5usize;
+    let hd = 16usize;
+    let scale = 1.0f32;
+    let q: Vec<Vec<f32>> = (0..n).map(|t| (0..hd).map(|d| ((t * 5 + d) as f32 * 0.03).sin()).collect()).collect();
+    let k: Vec<Vec<f32>> = (0..n).map(|t| (0..hd).map(|d| ((t * 2 + d) as f32 * 0.05).cos()).collect()).collect();
+    let v: Vec<Vec<f32>> = (0..n).map(|t| (0..hd).map(|d| (t as f32 - d as f32) * 0.03).collect()).collect();
+    for t in 0..n {
+        // reference: softmax over ALL j (no causal mask)
+        let scores: Vec<f32> =
+            (0..n).map(|j| q[t].iter().zip(&k[j]).map(|(a, b)| a * b).sum::<f32>() * scale).collect();
+        let mx = scores.iter().cloned().fold(f32::MIN, f32::max);
+        let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        let mut want = vec![0f32; hd];
+        for (j, e) in exps.iter().enumerate() {
+            for d in 0..hd {
+                want[d] += e / sum * v[j][d];
+            }
+        }
+        // online-softmax (kernel math) over all j
+        let mut acc = vec![0f32; hd];
+        let mut m = f32::NEG_INFINITY;
+        let mut l = 0f32;
+        for j in 0..n {
+            let s = q[t].iter().zip(&k[j]).map(|(a, b)| a * b).sum::<f32>() * scale;
+            let m_new = if s > m { s } else { m };
+            let corr = math::expf(m - m_new);
+            let p = math::expf(s - m_new);
+            l = l * corr + p;
+            for d in 0..hd {
+                acc[d] = acc[d] * corr + p * v[j][d];
+            }
+            m = m_new;
+        }
+        let got: Vec<f32> = acc.iter().map(|a| a / l).collect();
+        approx(&got, &want, 1e-4, "attn_full");
+    }
+}
+
 #[test]
 fn gelu_tanh_matches_reference() {
     // tanh-approx GELU (ggml_gelu / gelu_pytorch_tanh), against an f64 reference.

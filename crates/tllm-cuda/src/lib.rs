@@ -15,6 +15,7 @@ pub mod backend;
 pub mod dflash;
 pub mod embed;
 pub mod gemma;
+pub mod gemma_vision;
 pub mod glimmer;
 pub mod glimmer_tp;
 pub mod ptx;
