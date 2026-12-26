@@ -27,6 +27,8 @@ pub struct TpGroup {
     /// Reusable per-GPU receive scratch for all_reduce, grown on demand (avoids a cudaMalloc
     /// per collective — 100+ per decode token).
     recv: std::cell::RefCell<Vec<CudaSlice<f32>>>,
+    /// Reusable per-GPU accumulator scratch for the N>2 on-device all_reduce.
+    acc: std::cell::RefCell<Vec<CudaSlice<f32>>>,
 }
 
 impl TpGroup {
@@ -46,7 +48,13 @@ impl TpGroup {
             kernels.push(k);
             ctxs.push(ctx);
         }
-        let grp = TpGroup { ctxs, streams, kernels, recv: std::cell::RefCell::new(Vec::new()) };
+        let grp = TpGroup {
+            ctxs,
+            streams,
+            kernels,
+            recv: std::cell::RefCell::new(Vec::new()),
+            acc: std::cell::RefCell::new(Vec::new()),
+        };
         grp.enable_peer_access();
         Ok(grp)
     }
@@ -102,20 +110,52 @@ impl TpGroup {
             self.streams[1].synchronize()?;
             return Ok(());
         }
-        // General N: naive all-to-all — each GPU pulls and adds every peer's buffer.
-        // (Correct but O(N^2) copies; TP>2 isn't a target yet. Kept simple on purpose.)
-        let snapshot: Vec<Vec<f32>> =
-            (0..self.world()).map(|g| self.streams[g].clone_dtoh(&bufs[g])).collect::<Result<_, _>>()?;
-        for g in 0..self.world() {
-            let mut acc = snapshot[g].clone();
-            for (p, snap) in snapshot.iter().enumerate() {
-                if p != g {
-                    for (a, b) in acc.iter_mut().zip(snap) {
-                        *a += *b;
-                    }
+        // General N (e.g. TP4): fully on-device all-reduce via P2P peer copies — no host
+        // staging. Each GPU g builds acc[g] = sum_p bufs[p] by pulling every peer's partial
+        // over cuMemcpyPeerAsync (direct PCIe/NVLink P2P) into reusable recv scratch, then
+        // writes the sum back into bufs[g]. Reads and write-back are separated by a barrier so
+        // no GPU observes a half-written peer buffer. The host-staged D2H+H2D path this
+        // replaces cost ~104 round-trips per decode token and was the TP4 bottleneck (~9 tok/s).
+        let w = self.world();
+        let n = len as usize;
+        {
+            let mut recv = self.recv.borrow_mut();
+            let mut acc = self.acc.borrow_mut();
+            if recv.len() < w || recv[0].len() < n {
+                recv.clear();
+                acc.clear();
+                for g in 0..w {
+                    recv.push(self.streams[g].alloc_zeros::<f32>(n)?);
+                    acc.push(self.streams[g].alloc_zeros::<f32>(n)?);
                 }
             }
-            bufs[g] = self.streams[g].clone_htod(&acc)?;
+        }
+        // Make sure every partial is materialized before any peer reads it.
+        for g in 0..w {
+            self.streams[g].synchronize()?;
+        }
+        let mut recv = self.recv.borrow_mut();
+        let mut acc = self.acc.borrow_mut();
+        // Phase 1: acc[g] = bufs[g] + sum_{p!=g} bufs[p]. recv[g] is reused per peer; the
+        // pull→add pair is serialized on stream[g], so the next pull can't clobber it early.
+        for g in 0..w {
+            self.streams[g].memcpy_dtod(&bufs[g].slice(0..n), &mut acc[g].slice_mut(0..n))?;
+            for p in 0..w {
+                if p == g {
+                    continue;
+                }
+                self.streams[g].memcpy_dtod(&bufs[p].slice(0..n), &mut recv[g].slice_mut(0..n))?;
+                self.kernels[g].add_assign(&mut acc[g], &recv[g], len)?;
+            }
+        }
+        // Barrier before write-back: no bufs[*] is mutated until every peer read has finished.
+        for g in 0..w {
+            self.streams[g].synchronize()?;
+        }
+        // Phase 2: bufs[g] <- acc[g] (local copy on each stream). No trailing host sync: the
+        // caller's next kernel on stream[g] is ordered after this same-stream copy.
+        for g in 0..w {
+            self.streams[g].memcpy_dtod(&acc[g].slice(0..n), &mut bufs[g].slice_mut(0..n))?;
         }
         Ok(())
     }

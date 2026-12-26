@@ -81,21 +81,33 @@ impl MuseGlimmerTpBackend {
         let tp = TpGroup::new(ordinals)?;
         let g = Gguf::open(&path)?;
         let hd = cfg.head_dim;
+        // GQA tensor-parallel: Q heads, FFN channels and vocab split evenly across the world.
+        // KV heads split too when world <= n_kv_heads; when world > n_kv_heads (e.g. TP4 with
+        // Glimmer's 2 KV heads) each KV head is *replicated* across a group of world/n_kv_heads
+        // GPUs — the standard GQA-TP layout (vLLM does the same). GPU gi then owns the single
+        // KV head `gi*n_kv_heads/world`, computed/cached redundantly within its group, while its
+        // n_q_heads/world query heads attend it. Requires world | n_kv_heads OR n_kv_heads | world.
+        let kv_ok = cfg.n_kv_heads.is_multiple_of(world) || world.is_multiple_of(cfg.n_kv_heads);
         if !cfg.n_q_heads.is_multiple_of(world)
-            || !cfg.n_kv_heads.is_multiple_of(world)
+            || !kv_ok
             || !cfg.n_ff.is_multiple_of(world)
             || !cfg.vocab.is_multiple_of(world)
         {
             bail!(
-                "world {world} must divide n_q_heads {}, n_kv_heads {}, n_ff {}, vocab {}",
+                "world {world}: need world | n_q_heads {} ({}), (world | n_kv_heads {} or n_kv_heads | world) ({}), \
+                 world | n_ff {} ({}), world | vocab {} ({})",
                 cfg.n_q_heads,
+                cfg.n_q_heads.is_multiple_of(world),
                 cfg.n_kv_heads,
+                kv_ok,
                 cfg.n_ff,
-                cfg.vocab
+                cfg.n_ff.is_multiple_of(world),
+                cfg.vocab,
+                cfg.vocab.is_multiple_of(world),
             );
         }
-        let (nqh_sh, nkvh_sh, nff_sh, vocab_sh) =
-            (cfg.n_q_heads / world, cfg.n_kv_heads / world, cfg.n_ff / world, cfg.vocab / world);
+        let nkvh_sh = (cfg.n_kv_heads / world).max(1);
+        let (nqh_sh, nff_sh, vocab_sh) = (cfg.n_q_heads / world, cfg.n_ff / world, cfg.vocab / world);
 
         // Raw Q8 tensor as bytes + its [n_out, n_in] (ne1, ne0) dims.
         let q8_raw = |name: &str| -> Result<(Vec<u8>, usize, usize)> {
@@ -114,6 +126,21 @@ impl MuseGlimmerTpBackend {
             let row_bytes = (n_in / 32) * 34;
             let rows = n_out / world;
             let start = gi * rows * row_bytes;
+            Ok(tp.streams[gi].clone_htod(&bytes[start..start + rows * row_bytes])?)
+        };
+        // KV column shard with replication: GPU gi owns `nkvh_sh` KV head(s) starting at head
+        // `gi*n_kv_heads/world`. When world>n_kv_heads this maps several GPUs to the same head
+        // (replicated); when world<=n_kv_heads it's the plain contiguous split. n_out = n_kv_heads*hd.
+        let kv_col = |name: &str, gi: usize| -> Result<CudaSlice<u8>> {
+            let (bytes, n_out, n_in) = q8_raw(name)?;
+            let row_bytes = (n_in / 32) * 34;
+            let head_start = gi * cfg.n_kv_heads / world;
+            let start_row = head_start * hd;
+            let rows = nkvh_sh * hd;
+            if start_row + rows > n_out {
+                bail!("{name}: kv shard [{start_row}..{}] exceeds n_out {n_out}", start_row + rows);
+            }
+            let start = start_row * row_bytes;
             Ok(tp.streams[gi].clone_htod(&bytes[start..start + rows * row_bytes])?)
         };
         // Row-parallel: input columns [g*n_in/W, ..) — per output row, take that block sub-range
@@ -160,8 +187,8 @@ impl MuseGlimmerTpBackend {
                 lv.push(LayerShard {
                     attn_norm: an[gi].clone(),
                     wq: col(&format!("{p}.attn_q.weight"), gi)?,
-                    wk: col(&format!("{p}.attn_k.weight"), gi)?,
-                    wv: col(&format!("{p}.attn_v.weight"), gi)?,
+                    wk: kv_col(&format!("{p}.attn_k.weight"), gi)?,
+                    wv: kv_col(&format!("{p}.attn_v.weight"), gi)?,
                     wo: row(&format!("{p}.attn_output.weight"), gi)?,
                     q_norm: qn[gi].clone(),
                     k_norm: kn[gi].clone(),
@@ -180,7 +207,6 @@ impl MuseGlimmerTpBackend {
         let ones_hidden: Vec<CudaSlice<f32>> =
             (0..world).map(|gi| Ok(tp.streams[gi].clone_htod(&vec![1f32; cfg.hidden])?)).collect::<Result<_>>()?;
         let max_context = g.arch_key("context_length").and_then(|v| v.as_u64()).unwrap_or(8192) as usize;
-        let _ = hd;
 
         Ok(MuseGlimmerTpBackend {
             cfg,

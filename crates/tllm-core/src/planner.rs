@@ -121,22 +121,57 @@ pub fn plan(inp: &PlanInput) -> Result<Plan, PlanError> {
     // Group sizes are powers of two so heads, KV heads and experts split evenly.
     let smallest = |f: &dyn Fn(usize) -> bool| [1usize, 2, 4, 8, 16].into_iter().filter(|&k| k <= n).find(|&k| f(k));
 
-    let forced = inp.parallel;
+    // `tp`/`pp`/`ep`/`dp` may carry an explicit degree: `tp4` or `tp:4` pins TensorParallel to
+    // exactly 4 GPUs (the deployment maps Glimmer onto its 4 origin cards even though the Q8
+    // weights would fit on TP2). An explicit degree must be a power of two, divide the GPU
+    // count available, and still fit; otherwise it's a hard error.
+    let (forced, forced_deg): (&str, Option<usize>) = {
+        let s = inp.parallel;
+        let base = s.trim_end_matches(|ch: char| ch.is_ascii_digit() || ch == ':');
+        let digits: String = s.chars().skip(base.len()).filter(|ch| ch.is_ascii_digit()).collect();
+        (base, digits.parse::<usize>().ok().filter(|&d| d > 0))
+    };
+    let pinned = |label: &str| -> Result<usize, PlanError> {
+        match forced_deg {
+            None => Ok(0),
+            Some(d) => {
+                if d > n {
+                    return Err(PlanError::Forced(
+                        format!("{label}{d}"),
+                        format!("needs {d} GPUs but only {n} available"),
+                    ));
+                }
+                if !d.is_power_of_two() {
+                    return Err(PlanError::Forced(format!("{label}{d}"), "degree must be a power of two".into()));
+                }
+                if !fits_k(d, spec.weight_bytes / d as u64) {
+                    return Err(PlanError::Forced(format!("{label}{d}"), "model does not fit at that degree".into()));
+                }
+                Ok(d)
+            }
+        }
+    };
     let strategy = match forced {
         "dp" => {
             if !fits_one {
                 return Err(PlanError::Forced("dp".into(), "model does not fit on one GPU".into()));
             }
-            Strategy::DataParallel { replicas: n }
+            Strategy::DataParallel { replicas: forced_deg.filter(|&d| d <= n).unwrap_or(n) }
         }
         "tp" => {
-            let k = smallest(&|k| fits_k(k, spec.weight_bytes / k as u64))
-                .ok_or_else(|| PlanError::Forced("tp".into(), "does not fit even across all GPUs".into()))?;
+            let k = match pinned("tp")? {
+                0 => smallest(&|k| fits_k(k, spec.weight_bytes / k as u64))
+                    .ok_or_else(|| PlanError::Forced("tp".into(), "does not fit even across all GPUs".into()))?,
+                d => d,
+            };
             Strategy::TensorParallel { degree: k }
         }
         "pp" => {
-            let k = smallest(&|k| fits_k(k, spec.weight_bytes / k as u64))
-                .ok_or_else(|| PlanError::Forced("pp".into(), "does not fit even across all GPUs".into()))?;
+            let k = match pinned("pp")? {
+                0 => smallest(&|k| fits_k(k, spec.weight_bytes / k as u64))
+                    .ok_or_else(|| PlanError::Forced("pp".into(), "does not fit even across all GPUs".into()))?,
+                d => d,
+            };
             Strategy::PipelineParallel { stages: k }
         }
         "ep" if !is_moe => return Err(PlanError::Forced("ep".into(), "model is not MoE".into())),

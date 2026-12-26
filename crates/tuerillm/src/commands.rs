@@ -79,6 +79,9 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     if let Some(g) = a.gpus {
         c.engine.gpus = g;
     }
+    if let Some(par) = a.parallel {
+        c.engine.parallel = par;
+    }
     if let Some(f) = a.log_format {
         c.log.format = f;
     }
