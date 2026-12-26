@@ -12,6 +12,7 @@ use cudarc::driver::{result, sys};
 use tllm_core::gpu::{bandwidth_gbs, ComputeCap, GpuInfo};
 
 pub mod backend;
+pub mod dflash;
 pub mod embed;
 pub mod gemma;
 pub mod glimmer;

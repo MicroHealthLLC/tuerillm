@@ -67,6 +67,7 @@ pub struct Kernels {
     softcap: CudaFunction,
     silu: CudaFunction,
     sigmoid: CudaFunction,
+    depthwise_conv2: CudaFunction,
     sqrelu: CudaFunction,
     rms_norm: CudaFunction,
     embed_gather: CudaFunction,
@@ -145,6 +146,7 @@ impl Kernels {
             softcap: f("softcap_f32")?,
             silu: f("silu_f32")?,
             sigmoid: f("sigmoid_f32")?,
+            depthwise_conv2: f("depthwise_conv2_f32")?,
             sqrelu: f("sqrelu_f32")?,
             rms_norm: f("rms_norm_f32")?,
             embed_gather: f("embed_gather_f32")?,
@@ -251,6 +253,23 @@ impl Kernels {
         let mut lb = self.stream.launch_builder(&self.sigmoid);
         lb.arg(xr).arg(xr).arg(&n);
         unsafe { lb.launch(grid(n)) }?;
+        Ok(())
+    }
+
+    /// Depthwise causal short conv (kernel 2) over `x[t_n, hidden]` with per-channel taps
+    /// `w[hidden, 2]` and carried state `prev[hidden]`; writes `y[t_n, hidden]`. DFlash short conv.
+    pub fn depthwise_conv2(
+        &self,
+        y: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        prev: &CudaSlice<f32>,
+        t_n: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.depthwise_conv2);
+        lb.arg(y).arg(x).arg(w).arg(prev).arg(&t_n).arg(&hidden);
+        unsafe { lb.launch(grid(t_n * hidden)) }?;
         Ok(())
     }
 

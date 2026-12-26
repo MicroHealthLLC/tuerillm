@@ -158,6 +158,16 @@ pub fn silu_one(x: f32) -> f32 {
     x / (1.0 + expf(-x))
 }
 
+/// One output of a depthwise **causal** short convolution with kernel size 2 (DFlash /
+/// Inkling-style short conv). For channel `c` at time `t`, with per-channel taps
+/// `w = [w_prev, w_cur]`: `y = w_prev * prev + w_cur * cur`, where `cur = x[t,c]` and
+/// `prev = x[t-1,c]` (or the carried conv state at `t==0`; zero if none). This is the
+/// numeric definition the `depthwise_conv2_f32` kernel must match.
+#[inline]
+pub fn conv2_causal(w_prev: f32, w_cur: f32, prev: f32, cur: f32) -> f32 {
+    w_prev * prev + w_cur * cur
+}
+
 /// Logistic sigmoid (Muse Glimmer's attention-output gate).
 #[inline]
 pub fn sigmoid_one(x: f32) -> f32 {

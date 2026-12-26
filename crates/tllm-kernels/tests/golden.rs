@@ -243,6 +243,33 @@ fn dot_bf16_matches_ops() {
 }
 
 #[test]
+fn conv2_causal_matches_reference() {
+    // Depthwise causal short conv, kernel 2, over a small sequence. Independent CPU
+    // reference (shifted FIR) vs the math helper the kernel calls, per channel.
+    let (t_n, hidden) = (5usize, 4usize);
+    let x: Vec<f32> = (0..t_n * hidden).map(|i| (i as f32 * 0.17).sin()).collect();
+    let w: Vec<f32> = (0..hidden * 2).map(|i| 0.3 - i as f32 * 0.11).collect(); // [w_prev,w_cur] per ch
+    let prev: Vec<f32> = (0..hidden).map(|c| 0.05 * c as f32).collect();
+    // Reference: y[t,c] = w[c,0]*x[t-1,c] + w[c,1]*x[t,c], x[-1,c]=prev[c].
+    let mut want = vec![0f32; t_n * hidden];
+    for t in 0..t_n {
+        for c in 0..hidden {
+            let p = if t == 0 { prev[c] } else { x[(t - 1) * hidden + c] };
+            want[t * hidden + c] = w[c * 2] * p + w[c * 2 + 1] * x[t * hidden + c];
+        }
+    }
+    let mut got = vec![0f32; t_n * hidden];
+    for t in 0..t_n {
+        for c in 0..hidden {
+            let cur = x[t * hidden + c];
+            let p = if t == 0 { prev[c] } else { x[(t - 1) * hidden + c] };
+            got[t * hidden + c] = math::conv2_causal(w[c * 2], w[c * 2 + 1], p, cur);
+        }
+    }
+    approx(&got, &want, 0.0, "conv2_causal"); // exact FMA
+}
+
+#[test]
 fn gelu_tanh_matches_reference() {
     // tanh-approx GELU (ggml_gelu / gelu_pytorch_tanh), against an f64 reference.
     let gelu_ref = |x: f64| 0.5 * x * (1.0 + (0.797_884_560_803_015_1 * (x + 0.044_715 * x * x * x)).tanh());

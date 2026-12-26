@@ -465,6 +465,36 @@ mod kernels {
         }
     }
 
+    /// Depthwise **causal** short conv, kernel size 2, over a sequence `x[t_n, hidden]`
+    /// (row-major, time-major) with per-channel taps `w[hidden, 2]` = `[w_prev, w_cur]`.
+    /// `prev[hidden]` is the carried conv state (the input at `t = -1`, e.g. the last token
+    /// of the previous step during decode); pass zeros for a fresh sequence. One thread per
+    /// `(t, c)` output element. DFlash attn/ffn short-conv (see `math::conv2_causal`).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn depthwise_conv2_f32(
+        y: *mut f32,
+        x: *const f32,
+        w: *const f32,
+        prev: *const f32,
+        t_n: u32,
+        hidden: u32,
+    ) {
+        let i = gid();
+        if i >= t_n * hidden {
+            return;
+        }
+        let t = i / hidden;
+        let c = i % hidden;
+        let cur = *x.add(i as usize);
+        let p = if t == 0 {
+            *prev.add(c as usize)
+        } else {
+            *x.add((i - hidden) as usize)
+        };
+        let wb = (c * 2) as usize;
+        *y.add(i as usize) = math::conv2_causal(*w.add(wb), *w.add(wb + 1), p, cur);
+    }
+
     /// `out[i] = gelu_tanh(x[i])` (tanh-approx GELU; Gemma GeGLU + per-layer gate).
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn gelu_tanh_f32(out: *mut f32, x: *const f32, n: u32) {
