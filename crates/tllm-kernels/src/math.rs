@@ -178,7 +178,7 @@ pub fn sigmoid_one(x: f32) -> f32 {
 /// Gemma's GeGLU FFN and its per-layer-embedding gate.
 #[inline]
 pub fn gelu_tanh_one(x: f32) -> f32 {
-    const SQRT_2_OVER_PI: f32 = 0.797_884_560_803_015_1;
+    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
     const COEF: f32 = 0.044_715;
     0.5 * x * (1.0 + libm_tanhf(SQRT_2_OVER_PI * (x + COEF * x * x * x)))
 }
@@ -225,8 +225,7 @@ pub fn expf(x: f32) -> f32 {
     let k = floorf(x * INV_LN2 + 0.5);
     let r = x - k * LN2;
     // e^r, r in [-ln2/2, ln2/2]
-    let p = 1.0
-        + r * (1.0 + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_67 + r * 0.008_333_33))));
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_67 + r * 0.008_333_33))));
     ldexpf(p, k as i32)
 }
 

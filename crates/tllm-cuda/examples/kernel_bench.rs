@@ -64,10 +64,10 @@ fn main() -> Result<()> {
 
     // Per-layer: q,k,v,o square gemms + gate+up (1792x4864) + down (4864x1792)
     //            + 2 rms_norm + 2 rope + attn + 2 add_assign + silu + mul(~silu).
-    let per_layer =
-        4.0 * g_sq + 2.0 * g_up + g_dn + 2.0 * rms + 2.0 * rope + attn_t + 2.0 * add + 2.0 * silu;
+    let per_layer = 4.0 * g_sq + 2.0 * g_up + g_dn + 2.0 * rms + 2.0 * rope + attn_t + 2.0 * add + 2.0 * silu;
     let gemm_share = (4.0 * g_sq + 2.0 * g_up + g_dn) / per_layer * 100.0;
-    println!("per-layer ~{:.2} ms (gemm {:.0}%, attn {:.0}%, norm+rope+pointwise {:.0}%)",
+    println!(
+        "per-layer ~{:.2} ms (gemm {:.0}%, attn {:.0}%, norm+rope+pointwise {:.0}%)",
         per_layer,
         gemm_share,
         attn_t / per_layer * 100.0,

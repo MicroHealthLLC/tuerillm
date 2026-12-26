@@ -152,8 +152,13 @@ impl MuseGlimmerBackend {
             if t.ty != GgmlType::F32 {
                 bail!("{name}: expected F32, got {:?}", t.ty);
             }
-            let v: Vec<f32> =
-                g.tensor_bytes(t)?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let v: Vec<f32> = g
+                .tensor_bytes(t)?
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
             Ok(s.clone_htod(&v)?)
         };
 
@@ -240,7 +245,13 @@ impl MuseGlimmerBackend {
     /// Incremental forward: run only `new_tokens` at absolute positions `pos0..`, append
     /// their K/V to `cache`, attend over the whole cache. Returns the last token's logits
     /// when `need_logits`.
-    fn step(&self, cache: &mut KvCache, pos0: usize, new_tokens: &[u32], need_logits: bool) -> Result<Option<Vec<f32>>> {
+    fn step(
+        &self,
+        cache: &mut KvCache,
+        pos0: usize,
+        new_tokens: &[u32],
+        need_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
         let c = &self.cfg;
         if new_tokens.is_empty() {
             return Ok(None);
@@ -316,11 +327,32 @@ impl MuseGlimmerBackend {
             s.memcpy_dtod(&kbuf.slice(0..n), &mut cache.k[il].slice_mut(off..off + n))?;
             s.memcpy_dtod(&vbuf.slice(0..n), &mut cache.v[il].slice_mut(off..off + n))?;
             if m == 1 {
-                k.attn_decode(&mut attn, &q, &cache.k[il], &cache.v[il], pos0 as u32, nql as u32, nkv as u32, hd as u32, scale, window)?;
+                k.attn_decode(
+                    &mut attn,
+                    &q,
+                    &cache.k[il],
+                    &cache.v[il],
+                    pos0 as u32,
+                    nql as u32,
+                    nkv as u32,
+                    hd as u32,
+                    scale,
+                    window,
+                )?;
             } else {
                 k.attn_gqa_window_kv(
-                    &mut attn, &q, &cache.k[il], &cache.v[il], m, n_kv_tokens, pos0 as u32,
-                    nql as u32, nkv as u32, hd as u32, scale, window,
+                    &mut attn,
+                    &q,
+                    &cache.k[il],
+                    &cache.v[il],
+                    m,
+                    n_kv_tokens,
+                    pos0 as u32,
+                    nql as u32,
+                    nkv as u32,
+                    hd as u32,
+                    scale,
+                    window,
                 )?;
             }
 
@@ -393,7 +425,12 @@ impl tllm_core::engine::Backend for MuseGlimmerBackend {
     fn info(&self) -> tllm_core::engine::BackendInfo {
         let block_size = 16;
         let num_kv_blocks = (self.max_context / block_size + 1) * 16;
-        tllm_core::engine::BackendInfo { num_kv_blocks, block_size, vocab: self.cfg.vocab, max_context: self.max_context }
+        tllm_core::engine::BackendInfo {
+            num_kv_blocks,
+            block_size,
+            vocab: self.cfg.vocab,
+            max_context: self.max_context,
+        }
     }
 
     fn forward(&mut self, items: &[tllm_core::engine::ForwardItem]) -> Result<Vec<Vec<f32>>> {

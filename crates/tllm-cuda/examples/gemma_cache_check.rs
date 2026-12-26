@@ -10,8 +10,8 @@
 use std::io::Read;
 
 use anyhow::{Context, Result};
-use tllm_cuda::gemma::{GemmaBackend, GemmaConfig};
 use tllm_core::engine::{Backend, ForwardItem};
+use tllm_cuda::gemma::{GemmaBackend, GemmaConfig};
 use tllm_gguf::Gguf;
 
 fn argmax(v: &[f32]) -> usize {
@@ -40,7 +40,12 @@ fn main() -> Result<()> {
     let item = ForwardItem { seq, tokens: ids.clone(), start_pos: 0, block_table: vec![], need_logits: true };
     let mut cur = be.forward(&[item])?.pop().unwrap();
     let ref0 = be.prefill_last_logits(&ids)?;
-    println!("prefill: cache_argmax={} recompute_argmax={} maxdiff={:.4}", argmax(&cur), argmax(&ref0), maxdiff(&cur, &ref0));
+    println!(
+        "prefill: cache_argmax={} recompute_argmax={} maxdiff={:.4}",
+        argmax(&cur),
+        argmax(&ref0),
+        maxdiff(&cur, &ref0)
+    );
 
     // Greedy decode, comparing cache vs recompute each step.
     let mut toks = ids.clone();
@@ -48,11 +53,15 @@ fn main() -> Result<()> {
     for step in 0..steps {
         let next = argmax(&cur) as u32;
         toks.push(next);
-        let it = ForwardItem { seq, tokens: vec![next], start_pos: toks.len() - 1, block_table: vec![], need_logits: true };
+        let it =
+            ForwardItem { seq, tokens: vec![next], start_pos: toks.len() - 1, block_table: vec![], need_logits: true };
         cur = be.forward(&[it])?.pop().unwrap();
         let refl = be.prefill_last_logits(&toks)?;
         let (ca, ra, md) = (argmax(&cur), argmax(&refl), maxdiff(&cur, &refl));
-        println!("step {step:2}: pushed={next:6} cache_argmax={ca} recompute_argmax={ra} maxdiff={md:.4}  {}", if ca == ra { "OK" } else { "MISMATCH" });
+        println!(
+            "step {step:2}: pushed={next:6} cache_argmax={ca} recompute_argmax={ra} maxdiff={md:.4}  {}",
+            if ca == ra { "OK" } else { "MISMATCH" }
+        );
         ok &= ca == ra;
     }
     println!("{}", if ok { "ALL ARGMAX MATCH ✓" } else { "ARGMAX MISMATCH ✗" });

@@ -39,11 +39,7 @@ fn grid(n: u32) -> LaunchConfig {
 /// kernel, so `shared_mem_bytes` stays 0.
 fn grid_gemm_reg(m: u32, n_out: u32) -> LaunchConfig {
     const TILE: u32 = 64;
-    LaunchConfig {
-        grid_dim: (n_out.div_ceil(TILE), m.div_ceil(TILE), 1),
-        block_dim: (16, 16, 1),
-        shared_mem_bytes: 0,
-    }
+    LaunchConfig { grid_dim: (n_out.div_ceil(TILE), m.div_ceil(TILE), 1), block_dim: (16, 16, 1), shared_mem_bytes: 0 }
 }
 
 /// One block per row with a shared-memory reduction (rms_norm / l2norm). 256 (power-of-two)
@@ -58,6 +54,9 @@ fn grid_gemm_mma(m: u32, n_out: u32) -> LaunchConfig {
 }
 
 /// Loaded common-ops kernels bound to one device/stream.
+// Some handles (older GEMM/GEMV/attn variants) are kept loaded but superseded by
+// faster paths on the hot routes; retained so every kernel stays reachable.
+#[allow(dead_code)]
 pub struct Kernels {
     stream: Arc<CudaStream>,
     add: CudaFunction,
@@ -114,8 +113,7 @@ impl Kernels {
     /// Load the module on `ctx` and resolve every entry point. Fails loudly if the PTX
     /// and this host code have drifted out of sync (a renamed/removed kernel).
     pub fn load(ctx: &Arc<CudaContext>) -> Result<Self> {
-        let module: Arc<CudaModule> =
-            ctx.load_module(Ptx::from_src(KERNELS_PTX)).context("JIT-load common-ops PTX")?;
+        let module: Arc<CudaModule> = ctx.load_module(Ptx::from_src(KERNELS_PTX)).context("JIT-load common-ops PTX")?;
         let f = |name: &str| module.load_function(name).with_context(|| format!("kernel `{name}` missing from PTX"));
 
         // Ampere+ (CC ≥ 8.0) additionally gets the bf16 tensor-core GEMM from the sm_80
@@ -459,11 +457,8 @@ impl Kernels {
         n_out: u32,
     ) -> Result<()> {
         const T: u32 = 16;
-        let cfg = LaunchConfig {
-            grid_dim: (n_out.div_ceil(T), m.div_ceil(T), 1),
-            block_dim: (T, T, 1),
-            shared_mem_bytes: 0,
-        };
+        let cfg =
+            LaunchConfig { grid_dim: (n_out.div_ceil(T), m.div_ceil(T), 1), block_dim: (T, T, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(&self.gemm_bf16_tiled);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
         unsafe { lb.launch(cfg) }?;
@@ -669,15 +664,31 @@ impl Kernels {
         window: u32,
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.attn_gqa_window_kv_dyn);
-        lb.arg(out).arg(q).arg(k).arg(v).arg(meta)
-            .arg(&n_q_tokens).arg(&n_q_heads).arg(&n_kv_heads).arg(&head_dim).arg(&scale).arg(&window);
+        lb.arg(out)
+            .arg(q)
+            .arg(k)
+            .arg(v)
+            .arg(meta)
+            .arg(&n_q_tokens)
+            .arg(&n_q_heads)
+            .arg(&n_kv_heads)
+            .arg(&head_dim)
+            .arg(&scale)
+            .arg(&window);
         unsafe { lb.launch(grid(n_q_tokens * n_q_heads)) }?;
         Ok(())
     }
 
     /// Fast parallel F32 GEMV (decode m=1): block-per-output shared-memory reduction. Replaces the
     /// serial one-thread-per-output `gemm_f32` for the PLE projection.
-    pub fn gemv_f32(&self, y: &mut CudaSlice<f32>, w: &CudaSlice<f32>, x: &CudaSlice<f32>, n_in: u32, n_out: u32) -> Result<()> {
+    pub fn gemv_f32(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemv_f32);
         lb.arg(y).arg(w).arg(x).arg(&n_in).arg(&n_out);
         unsafe { lb.launch(grid_rows(n_out)) }?;
@@ -686,7 +697,15 @@ impl Kernels {
 
     /// Fused PLE gate (decode m=1): `out[j] = gelu_tanh(<w[j],x>) * tok[j]`. Replaces F32 GEMV +
     /// gelu + multiply.
-    pub fn ple_gate(&self, out: &mut CudaSlice<f32>, w: &CudaSlice<f32>, x: &CudaSlice<f32>, tok: &CudaSlice<f32>, n_in: u32, n_out: u32) -> Result<()> {
+    pub fn ple_gate(
+        &self,
+        out: &mut CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        tok: &CudaSlice<f32>,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.ple_gate);
         lb.arg(out).arg(w).arg(x).arg(tok).arg(&n_in).arg(&n_out);
         unsafe { lb.launch(grid_rows(n_out)) }?;
@@ -694,7 +713,14 @@ impl Kernels {
     }
 
     /// Fused RMSNorm + residual add (decode m=1, single row): `x[i] += rms_norm(src)[i]*w[i]`.
-    pub fn rms_norm_add(&self, x: &mut CudaSlice<f32>, src: &CudaSlice<f32>, w: &CudaSlice<f32>, eps: f32, dim: u32) -> Result<()> {
+    pub fn rms_norm_add(
+        &self,
+        x: &mut CudaSlice<f32>,
+        src: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        eps: f32,
+        dim: u32,
+    ) -> Result<()> {
         let cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (THREADS, 1, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(&self.rms_norm_add);
         lb.arg(x).arg(src).arg(w).arg(&eps).arg(&dim);
@@ -756,8 +782,16 @@ impl Kernels {
     ) -> Result<()> {
         let cfg = LaunchConfig { grid_dim: (n_q_heads, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(&self.attn_decode);
-        lb.arg(out).arg(q).arg(k).arg(v).arg(&q_pos0)
-            .arg(&n_q_heads).arg(&n_kv_heads).arg(&head_dim).arg(&scale).arg(&window);
+        lb.arg(out)
+            .arg(q)
+            .arg(k)
+            .arg(v)
+            .arg(&q_pos0)
+            .arg(&n_q_heads)
+            .arg(&n_kv_heads)
+            .arg(&head_dim)
+            .arg(&scale)
+            .arg(&window);
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -802,8 +836,16 @@ impl Kernels {
     ) -> Result<()> {
         let cfg = LaunchConfig { grid_dim: (batch * n_q_heads, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(&self.attn_decode_batched);
-        lb.arg(out).arg(q).arg(k_ptrs).arg(v_ptrs).arg(pos)
-            .arg(&n_q_heads).arg(&n_kv_heads).arg(&head_dim).arg(&scale).arg(&window);
+        lb.arg(out)
+            .arg(q)
+            .arg(k_ptrs)
+            .arg(v_ptrs)
+            .arg(pos)
+            .arg(&n_q_heads)
+            .arg(&n_kv_heads)
+            .arg(&head_dim)
+            .arg(&scale)
+            .arg(&window);
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -825,8 +867,16 @@ impl Kernels {
     ) -> Result<()> {
         let cfg = LaunchConfig { grid_dim: (n_q_heads, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(&self.attn_decode_dyn);
-        lb.arg(out).arg(q).arg(k).arg(v).arg(meta)
-            .arg(&n_q_heads).arg(&n_kv_heads).arg(&head_dim).arg(&scale).arg(&window);
+        lb.arg(out)
+            .arg(q)
+            .arg(k)
+            .arg(v)
+            .arg(meta)
+            .arg(&n_q_heads)
+            .arg(&n_kv_heads)
+            .arg(&head_dim)
+            .arg(&scale)
+            .arg(&window);
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -859,11 +909,7 @@ impl Kernels {
         scale: f32,
     ) -> Result<()> {
         // Parallel online-softmax: one block per (query, head), head_dim threads.
-        let cfg = LaunchConfig {
-            grid_dim: (n_tokens, n_heads, 1),
-            block_dim: (head_dim, 1, 1),
-            shared_mem_bytes: 0,
-        };
+        let cfg = LaunchConfig { grid_dim: (n_tokens, n_heads, 1), block_dim: (head_dim, 1, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(&self.attn_online);
         lb.arg(out).arg(q).arg(k).arg(v).arg(&n_tokens).arg(&n_heads).arg(&head_dim).arg(&scale);
         unsafe { lb.launch(cfg) }?;
@@ -1019,7 +1065,7 @@ mod gpu_tests {
             let d = half::f16::from_f32(0.02 + sidx as f32 * 0.1);
             blocks.extend_from_slice(&d.to_le_bytes());
             for j in 0..32 {
-                blocks.push(((j as i32 * 5 - 64) as i8) as u8);
+                blocks.push(((j * 5 - 64) as i8) as u8);
             }
         }
         let nb = (blocks.len() / 34) as u32;
@@ -1120,9 +1166,7 @@ mod gpu_tests {
         let nh = 2usize;
         let hd = 16usize;
         let scale = 1.0 / (hd as f32).sqrt();
-        let mk = |salt: f32| -> Vec<f32> {
-            (0..nt * nh * hd).map(|i| ((i as f32) * 0.01 + salt).sin()).collect()
-        };
+        let mk = |salt: f32| -> Vec<f32> { (0..nt * nh * hd).map(|i| ((i as f32) * 0.01 + salt).sin()).collect() };
         let (qh, kh, vh) = (mk(0.1), mk(0.2), mk(0.3));
         let dq = s.clone_htod(&qh)?;
         let dk = s.clone_htod(&kh)?;

@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(tw.shape, vec![2, 3]);
         assert_eq!(tw.numel(), 6);
         let back: Vec<f32> =
-            tw.data.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect();
+            tw.data.as_chunks::<2>().0.iter().map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect();
         assert_eq!(back, w);
 
         let tb = st.tensor("b").unwrap();

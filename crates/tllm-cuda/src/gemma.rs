@@ -68,7 +68,13 @@ impl GemmaConfig {
             // Per-layer, from each ffn_up tensor (ne1 = n_out). E2B is MatFormer: 6144 for the
             // first 15 layers, 12288 after. The tensor shape is authoritative.
             intermediate: (0..n_layers)
-                .map(|i| g.tensor(&format!("blk.{i}.ffn_up.weight")).ok().and_then(|t| t.dims.get(1).copied()).map(|x| x as usize).context("ffn_up dims"))
+                .map(|i| {
+                    g.tensor(&format!("blk.{i}.ffn_up.weight"))
+                        .ok()
+                        .and_then(|t| t.dims.get(1).copied())
+                        .map(|x| x as usize)
+                        .context("ffn_up dims")
+                })
                 .collect::<Result<Vec<_>>>()?,
             vocab: u("vocab_size")
                 .or_else(|| g.get("tokenizer.ggml.tokens").and_then(|v| v.as_array()).map(|a| a.len() as u64))
@@ -185,15 +191,22 @@ impl GemmaBackend {
             if t.ty != GgmlType::F32 {
                 bail!("{name}: expected F32, got {:?}", t.ty);
             }
-            let v: Vec<f32> =
-                g.tensor_bytes(t)?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let v: Vec<f32> = g
+                .tensor_bytes(t)?
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
             Ok((s.clone_htod(&v)?, v))
         };
 
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
             let p = format!("blk.{i}");
-            let out_scale = f32t(&format!("{p}.layer_output_scale.weight")).map(|(_, v)| v.first().copied().unwrap_or(1.0)).unwrap_or(1.0);
+            let out_scale = f32t(&format!("{p}.layer_output_scale.weight"))
+                .map(|(_, v)| v.first().copied().unwrap_or(1.0))
+                .unwrap_or(1.0);
             layers.push(LayerWeights {
                 attn_norm: f32t(&format!("{p}.attn_norm.weight"))?.0,
                 wq: q8(&format!("{p}.attn_q.weight"))?,
@@ -210,7 +223,9 @@ impl GemmaBackend {
                 post_ffw_norm: f32t(&format!("{p}.post_ffw_norm.weight"))?.0,
                 ple_inp_gate: f32t(&format!("{p}.inp_gate.weight"))?.0,
                 ple_proj: f32t(&format!("{p}.proj.weight"))?.0,
-                ple_post_norm: f32t(&format!("{p}.per_layer_post_norm.weight")).or_else(|_| f32t(&format!("{p}.post_norm.weight")))?.0,
+                ple_post_norm: f32t(&format!("{p}.per_layer_post_norm.weight"))
+                    .or_else(|_| f32t(&format!("{p}.post_norm.weight")))?
+                    .0,
                 out_scale,
             });
         }
@@ -226,10 +241,7 @@ impl GemmaBackend {
             }
             s.clone_htod(g.tensor_bytes(t)?)?
         };
-        let max_context = g
-            .arch_key("context_length")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(8192) as usize;
+        let max_context = g.arch_key("context_length").and_then(|v| v.as_u64()).unwrap_or(8192) as usize;
 
         Ok(GemmaBackend {
             cfg,
@@ -414,7 +426,14 @@ impl GemmaBackend {
             let name = format!("blk.{il}.rope_freqs.weight");
             if self.g.has_tensor(&name) {
                 let t = self.g.tensor(&name)?;
-                return Ok(self.g.tensor_bytes(t)?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect());
+                return Ok(self
+                    .g
+                    .tensor_bytes(t)?
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect());
             }
         }
         // no proportional rope → neutral factors
@@ -610,16 +629,64 @@ impl GemmaBackend {
                 s.memcpy_dtod(&kbuf.slice(0..n), &mut cache.k[il].slice_mut(off..off + n))?;
                 s.memcpy_dtod(&vbuf.slice(0..n), &mut cache.v[il].slice_mut(off..off + n))?;
                 if m == 1 {
-                    k.attn_decode(&mut attn, &q, &cache.k[il], &cache.v[il], pos0 as u32, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+                    k.attn_decode(
+                        &mut attn,
+                        &q,
+                        &cache.k[il],
+                        &cache.v[il],
+                        pos0 as u32,
+                        nql as u32,
+                        nkv as u32,
+                        hd as u32,
+                        1.0,
+                        window,
+                    )?;
                 } else {
-                    k.attn_gqa_window_kv(&mut attn, &q, &cache.k[il], &cache.v[il], m, n_kv_tokens, pos0 as u32, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+                    k.attn_gqa_window_kv(
+                        &mut attn,
+                        &q,
+                        &cache.k[il],
+                        &cache.v[il],
+                        m,
+                        n_kv_tokens,
+                        pos0 as u32,
+                        nql as u32,
+                        nkv as u32,
+                        hd as u32,
+                        1.0,
+                        window,
+                    )?;
                 }
             } else {
                 let src = if swa { src_swa } else { src_global };
                 if m == 1 {
-                    k.attn_decode(&mut attn, &q, &cache.k[src], &cache.v[src], pos0 as u32, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+                    k.attn_decode(
+                        &mut attn,
+                        &q,
+                        &cache.k[src],
+                        &cache.v[src],
+                        pos0 as u32,
+                        nql as u32,
+                        nkv as u32,
+                        hd as u32,
+                        1.0,
+                        window,
+                    )?;
                 } else {
-                    k.attn_gqa_window_kv(&mut attn, &q, &cache.k[src], &cache.v[src], m, n_kv_tokens, pos0 as u32, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+                    k.attn_gqa_window_kv(
+                        &mut attn,
+                        &q,
+                        &cache.k[src],
+                        &cache.v[src],
+                        m,
+                        n_kv_tokens,
+                        pos0 as u32,
+                        nql as u32,
+                        nkv as u32,
+                        hd as u32,
+                        1.0,
+                        window,
+                    )?;
                 }
             }
             k.gemm_q8_0(&mut o, &lw.wo, &attn, m, q_cols, hu)?;
@@ -837,10 +904,34 @@ impl GemmaBackend {
                 k.rope_neox(&mut kbuf, cos, sin, m, nkv as u32, hd as u32)?;
                 // Append all B sequences' new K/V rows into their own caches in one launch.
                 k.kv_append_batched(&kptr_dev[il], &vptr_dev[il], &kbuf, &vbuf, &pos_dev, m, per as u32)?;
-                k.attn_decode_batched(&mut attn, &q, &kptr_dev[il], &vptr_dev[il], &pos_dev, m, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+                k.attn_decode_batched(
+                    &mut attn,
+                    &q,
+                    &kptr_dev[il],
+                    &vptr_dev[il],
+                    &pos_dev,
+                    m,
+                    nql as u32,
+                    nkv as u32,
+                    hd as u32,
+                    1.0,
+                    window,
+                )?;
             } else {
                 let src = if swa { src_swa } else { src_global };
-                k.attn_decode_batched(&mut attn, &q, &kptr_dev[src], &vptr_dev[src], &pos_dev, m, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+                k.attn_decode_batched(
+                    &mut attn,
+                    &q,
+                    &kptr_dev[src],
+                    &vptr_dev[src],
+                    &pos_dev,
+                    m,
+                    nql as u32,
+                    nkv as u32,
+                    hd as u32,
+                    1.0,
+                    window,
+                )?;
             }
             k.gemm_q8_0(&mut o, &lw.wo, &attn, m, q_cols, hu)?;
             k.rms_norm_inplace(&mut o, &lw.post_attn_norm, c.eps, m, hu)?;
@@ -899,6 +990,8 @@ impl GemmaBackend {
 /// (token embedding, PLE, RoPE tables, KV length/position) are written into them each step, and
 /// the captured graph — the whole 35-layer loop + LM head — is replayed with one launch instead
 /// of ~800 kernel launches. See the module docs; this is the Gemma-specific fast decode path.
+// Some scratch buffers (`up`, `kv_cap`) are retained for layout symmetry / future use.
+#[allow(dead_code)]
 struct GemmaGraphDecode {
     stream: Arc<CudaStream>,
     gk: Kernels,
@@ -1000,17 +1093,26 @@ impl GemmaBackend {
             generated.push(next);
             let a = std::time::Instant::now();
             self.gd_fill_inputs(&mut gd, next, pos)?;
-            if prof { gd.stream.synchronize()?; t_fill += a.elapsed().as_secs_f64(); }
+            if prof {
+                gd.stream.synchronize()?;
+                t_fill += a.elapsed().as_secs_f64();
+            }
             let b = std::time::Instant::now();
             gd.graph.as_ref().unwrap().launch()?;
             gd.stream.synchronize()?;
-            if prof { t_launch += b.elapsed().as_secs_f64(); }
+            if prof {
+                t_launch += b.elapsed().as_secs_f64();
+            }
             let logits = gd.stream.clone_dtoh(&gd.logits)?;
             next = argmax_u32(&logits);
         }
         let dt = t0.elapsed().as_secs_f64();
         if prof {
-            eprintln!("[graph] fill {:.2}ms/step  launch+sync {:.2}ms/step", t_fill / n_decode as f64 * 1e3, t_launch / n_decode as f64 * 1e3);
+            eprintln!(
+                "[graph] fill {:.2}ms/step  launch+sync {:.2}ms/step",
+                t_fill / n_decode as f64 * 1e3,
+                t_launch / n_decode as f64 * 1e3
+            );
         }
         Ok((generated, n_decode as f64 / dt))
     }
@@ -1105,10 +1207,32 @@ impl GemmaBackend {
                 k.rope_neox(&mut gd.kbuf, cos, sin, m, nkv as u32, hd as u32)?;
                 k.kv_append_dyn(&mut gd.kcache[il], &gd.kbuf, &gd.meta, per)?;
                 k.kv_append_dyn(&mut gd.vcache[il], &gd.vbuf, &gd.meta, per)?;
-                k.attn_decode_dyn(&mut gd.attn, &gd.q, &gd.kcache[il], &gd.vcache[il], &gd.meta, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+                k.attn_decode_dyn(
+                    &mut gd.attn,
+                    &gd.q,
+                    &gd.kcache[il],
+                    &gd.vcache[il],
+                    &gd.meta,
+                    nql as u32,
+                    nkv as u32,
+                    hd as u32,
+                    1.0,
+                    window,
+                )?;
             } else {
                 let src = if swa { src_swa } else { src_global };
-                k.attn_decode_dyn(&mut gd.attn, &gd.q, &gd.kcache[src], &gd.vcache[src], &gd.meta, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+                k.attn_decode_dyn(
+                    &mut gd.attn,
+                    &gd.q,
+                    &gd.kcache[src],
+                    &gd.vcache[src],
+                    &gd.meta,
+                    nql as u32,
+                    nkv as u32,
+                    hd as u32,
+                    1.0,
+                    window,
+                )?;
             }
             k.gemm_q8_0(&mut gd.o, &lw.wo, &gd.attn, m, q_cols, hu)?;
             k.rms_norm_add(&mut gd.x, &gd.o, &lw.post_attn_norm, c.eps, hu)?;
@@ -1149,14 +1273,19 @@ impl tllm_core::engine::Backend for GemmaBackend {
         // full-context sequences can be admitted concurrently.
         let block_size = 16;
         let num_kv_blocks = (self.max_context / block_size + 1) * 16;
-        tllm_core::engine::BackendInfo { num_kv_blocks, block_size, vocab: self.cfg.vocab, max_context: self.max_context }
+        tllm_core::engine::BackendInfo {
+            num_kv_blocks,
+            block_size,
+            vocab: self.cfg.vocab,
+            max_context: self.max_context,
+        }
     }
 
     fn forward(&mut self, items: &[tllm_core::engine::ForwardItem]) -> Result<Vec<Vec<f32>>> {
         // Continuous batching: when several sequences each decode one token this step, run them
         // together at m=B (weights read once, amortized across all users) via forward_batched.
-        let all_single_decode = items.len() > 1
-            && items.iter().all(|it| it.tokens.len() == 1 && it.start_pos > 0 && it.need_logits);
+        let all_single_decode =
+            items.len() > 1 && items.iter().all(|it| it.tokens.len() == 1 && it.start_pos > 0 && it.need_logits);
         if all_single_decode {
             return self.forward_batched(items);
         }

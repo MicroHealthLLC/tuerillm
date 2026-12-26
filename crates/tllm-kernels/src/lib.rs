@@ -158,8 +158,7 @@ mod kernels {
                 let kk = idx % RB_BK;
                 let gr = block_row + r;
                 let gk = k0 + kk;
-                *sa.add(idx as usize) =
-                    if gr < m && gk < n_in { *x.add((gr * n_in + gk) as usize) } else { 0.0 };
+                *sa.add(idx as usize) = if gr < m && gk < n_in { *x.add((gr * n_in + gk) as usize) } else { 0.0 };
                 i += 1;
             }
             // Stage W (format-specific dequant).
@@ -486,11 +485,7 @@ mod kernels {
         let t = i / hidden;
         let c = i % hidden;
         let cur = *x.add(i as usize);
-        let p = if t == 0 {
-            *prev.add(c as usize)
-        } else {
-            *x.add((i - hidden) as usize)
-        };
+        let p = if t == 0 { *prev.add(c as usize) } else { *x.add((i - hidden) as usize) };
         let wb = (c * 2) as usize;
         *y.add(i as usize) = math::conv2_causal(*w.add(wb), *w.add(wb + 1), p, cur);
     }
@@ -671,13 +666,7 @@ mod kernels {
     /// threads read neighbouring weight bytes and the work is parallel. Launch grid=(n_out),
     /// block=(256) (`grid_rows`). `x` is one activation row of length `n_in`.
     #[no_mangle]
-    pub unsafe extern "ptx-kernel" fn gemv_q8_0_f32(
-        y: *mut f32,
-        w: *const u8,
-        x: *const f32,
-        n_in: u32,
-        n_out: u32,
-    ) {
+    pub unsafe extern "ptx-kernel" fn gemv_q8_0_f32(y: *mut f32, w: *const u8, x: *const f32, n_in: u32, n_out: u32) {
         let o = _block_idx_x() as u32;
         if o >= n_out {
             return;
@@ -933,7 +922,14 @@ mod kernels {
     /// Fused PLE gate (decode m=1): `out[j] = gelu_tanh(<w[j], x>) * tok[j]`, one block per output.
     /// Replaces F32 GEMV + gelu + multiply (3 launches) for Gemma's per-layer input gate.
     #[no_mangle]
-    pub unsafe extern "ptx-kernel" fn ple_gate_f32(out: *mut f32, w: *const f32, x: *const f32, tok: *const f32, n_in: u32, n_out: u32) {
+    pub unsafe extern "ptx-kernel" fn ple_gate_f32(
+        out: *mut f32,
+        w: *const f32,
+        x: *const f32,
+        tok: *const f32,
+        n_in: u32,
+        n_out: u32,
+    ) {
         let j = _block_idx_x() as u32;
         if j >= n_out {
             return;
@@ -966,7 +962,13 @@ mod kernels {
     /// Fused RMSNorm + residual add (decode m=1, single row): `x[i] += rms_norm(src)[i] * w[i]`.
     /// Replaces rms_norm_inplace + add_assign (2 launches). One block, blockDim threads.
     #[no_mangle]
-    pub unsafe extern "ptx-kernel" fn rms_norm_add_f32(x: *mut f32, src: *const f32, w: *const f32, eps: f32, dim: u32) {
+    pub unsafe extern "ptx-kernel" fn rms_norm_add_f32(
+        x: *mut f32,
+        src: *const f32,
+        w: *const f32,
+        eps: f32,
+        dim: u32,
+    ) {
         let t = _thread_idx_x() as u32;
         let bd = _block_dim_x() as u32;
         let mut ss = 0.0f32;
@@ -1873,12 +1875,7 @@ mod kernels {
     /// head_dim`. The destination offset is computed on-device from `meta` so the captured graph
     /// stays valid as the position advances. Launch one thread per element (`grid(per)`).
     #[no_mangle]
-    pub unsafe extern "ptx-kernel" fn kv_append_dyn_f32(
-        cache: *mut f32,
-        src: *const f32,
-        meta: *const u32,
-        per: u32,
-    ) {
+    pub unsafe extern "ptx-kernel" fn kv_append_dyn_f32(cache: *mut f32, src: *const f32, meta: *const u32, per: u32) {
         let i = gid();
         if i >= per {
             return;

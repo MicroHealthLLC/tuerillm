@@ -5,8 +5,8 @@
 use std::io::Read;
 
 use anyhow::{Context, Result};
-use tllm_cuda::gemma::{GemmaBackend, GemmaConfig};
 use tllm_core::engine::{Backend, ForwardItem};
+use tllm_cuda::gemma::{GemmaBackend, GemmaConfig};
 use tllm_gguf::Gguf;
 
 fn argmax(v: &[f32]) -> u32 {
@@ -27,14 +27,26 @@ fn main() -> Result<()> {
 
     // Reference: regular per-launch greedy decode.
     let mut be_ref = GemmaBackend::load(&path, gpu, cfg.clone())?;
-    let mut cur = be_ref.forward(&[ForwardItem { seq: 1, tokens: ids.clone(), start_pos: 0, block_table: vec![], need_logits: true }])?.pop().unwrap();
+    let mut cur = be_ref
+        .forward(&[ForwardItem { seq: 1, tokens: ids.clone(), start_pos: 0, block_table: vec![], need_logits: true }])?
+        .pop()
+        .unwrap();
     let mut ref_toks = Vec::with_capacity(n);
     let mut toks = ids.clone();
     for _ in 0..n {
         let nx = argmax(&cur);
         ref_toks.push(nx);
         toks.push(nx);
-        cur = be_ref.forward(&[ForwardItem { seq: 1, tokens: vec![nx], start_pos: toks.len() - 1, block_table: vec![], need_logits: true }])?.pop().unwrap();
+        cur = be_ref
+            .forward(&[ForwardItem {
+                seq: 1,
+                tokens: vec![nx],
+                start_pos: toks.len() - 1,
+                block_table: vec![],
+                need_logits: true,
+            }])?
+            .pop()
+            .unwrap();
     }
     drop(be_ref);
 
@@ -45,7 +57,12 @@ fn main() -> Result<()> {
     let matches = graph_toks == ref_toks;
     println!("graph tokens : {:?}", &graph_toks[..graph_toks.len().min(12)]);
     println!("ref   tokens : {:?}", &ref_toks[..ref_toks.len().min(12)]);
-    println!("match: {}  ({}/{} identical)", matches, graph_toks.iter().zip(&ref_toks).filter(|(a, b)| a == b).count(), n);
+    println!(
+        "match: {}  ({}/{} identical)",
+        matches,
+        graph_toks.iter().zip(&ref_toks).filter(|(a, b)| a == b).count(),
+        n
+    );
     println!("graph decode: {:.1} tok/s", tps);
     if !matches {
         anyhow::bail!("graph decode diverged from reference");

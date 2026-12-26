@@ -37,14 +37,21 @@ fn main() -> Result<()> {
         let xin = if n_in == 12288 { &xbig } else { &x };
         let bytes = ((n_in / 32) * 34 * n_out) as f64;
         let iters = 40u32;
-        for _ in 0..5 { k.gemm_q8_0(&mut y, &w, xin, 1, n_in, n_out)?; }
+        for _ in 0..5 {
+            k.gemm_q8_0(&mut y, &w, xin, 1, n_in, n_out)?;
+        }
         s.synchronize()?;
         let t = Instant::now();
-        for _ in 0..iters { k.gemm_q8_0(&mut y, &w, xin, 1, n_in, n_out)?; }
+        for _ in 0..iters {
+            k.gemm_q8_0(&mut y, &w, xin, 1, n_in, n_out)?;
+        }
         s.synchronize()?;
         let ms = t.elapsed().as_secs_f64() * 1e3 / iters as f64;
         let gbs = bytes / (ms * 1e-3) / 1e9;
-        println!("  gemv {label:<16} n_in={n_in:<6} n_out={n_out:<7} {ms:7.4} ms  {gbs:6.0} GB/s  ({:.1} MB)", bytes / 1e6);
+        println!(
+            "  gemv {label:<16} n_in={n_in:<6} n_out={n_out:<7} {ms:7.4} ms  {gbs:6.0} GB/s  ({:.1} MB)",
+            bytes / 1e6
+        );
         Ok(())
     };
 
@@ -67,23 +74,34 @@ fn main() -> Result<()> {
     for m in [1u32, 2, 4, 8, 16, 32, 64, 128] {
         let xin = zeros(m * h)?;
         let mut yo = zeros(m * 12288)?;
-        for _ in 0..5 { k.gemm_q8_0(&mut yo, &wffn, &xin, m, h, 12288)?; }
+        for _ in 0..5 {
+            k.gemm_q8_0(&mut yo, &wffn, &xin, m, h, 12288)?;
+        }
         s.synchronize()?;
         let iters = 30u32;
         let t = Instant::now();
-        for _ in 0..iters { k.gemm_q8_0(&mut yo, &wffn, &xin, m, h, 12288)?; }
+        for _ in 0..iters {
+            k.gemm_q8_0(&mut yo, &wffn, &xin, m, h, 12288)?;
+        }
         s.synchronize()?;
         let ms = t.elapsed().as_secs_f64() * 1e3 / iters as f64;
         let gbs = bytes / (ms * 1e-3) / 1e9;
-        println!("  m={m:<4} {ms:7.3} ms  {gbs:6.0} GB/s  ({:.1} GFLOP/s)", 2.0 * m as f64 * h as f64 * 12288.0 / (ms * 1e-3) / 1e9);
+        println!(
+            "  m={m:<4} {ms:7.3} ms  {gbs:6.0} GB/s  ({:.1} GFLOP/s)",
+            2.0 * m as f64 * h as f64 * 12288.0 / (ms * 1e-3) / 1e9
+        );
     }
 
     // Small per-token kernels.
     let small = |label: &str, iters: u32, mut f: Box<dyn FnMut() -> Result<()> + '_>| -> Result<f64> {
-        for _ in 0..5 { f()?; }
+        for _ in 0..5 {
+            f()?;
+        }
         s.synchronize()?;
         let t = Instant::now();
-        for _ in 0..iters { f()?; }
+        for _ in 0..iters {
+            f()?;
+        }
         s.synchronize()?;
         let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
         println!("  {label:<22} {us:8.2} us");

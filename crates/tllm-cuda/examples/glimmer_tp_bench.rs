@@ -6,9 +6,9 @@ use std::io::Read;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use tllm_core::engine::{Backend, ForwardItem};
 use tllm_cuda::glimmer::GlimmerConfig;
 use tllm_cuda::glimmer_tp::MuseGlimmerTpBackend;
-use tllm_core::engine::{Backend, ForwardItem};
 use tllm_gguf::Gguf;
 
 fn argmax(v: &[f32]) -> u32 {
@@ -17,7 +17,11 @@ fn argmax(v: &[f32]) -> u32 {
 
 fn main() -> Result<()> {
     let path = std::env::args().nth(1).context("usage: glimmer_tp_bench <model.gguf> < ids.json")?;
-    let gpus: Vec<usize> = std::env::var("TP_GPUS").unwrap_or_else(|_| "0,1".into()).split(',').map(|s| s.trim().parse().unwrap()).collect();
+    let gpus: Vec<usize> = std::env::var("TP_GPUS")
+        .unwrap_or_else(|_| "0,1".into())
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
     let n: usize = std::env::var("N").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
 
     let g = Gguf::open(&path)?;
@@ -40,7 +44,13 @@ fn main() -> Result<()> {
     for _ in 0..n {
         let next = argmax(&cur);
         toks.push(next);
-        let it = ForwardItem { seq: 1, tokens: vec![next], start_pos: toks.len() - 1, block_table: vec![], need_logits: true };
+        let it = ForwardItem {
+            seq: 1,
+            tokens: vec![next],
+            start_pos: toks.len() - 1,
+            block_table: vec![],
+            need_logits: true,
+        };
         cur = be.forward(&[it])?.pop().unwrap();
     }
     let dec = t0.elapsed().as_secs_f64();

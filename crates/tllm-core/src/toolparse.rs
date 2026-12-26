@@ -401,8 +401,7 @@ impl GemmaParser {
         tools.iter().any(|t| {
             let f = t.get("function").unwrap_or(t);
             f.get("name").and_then(Value::as_str) == Some(func)
-                && f.pointer(&format!("/parameters/properties/{param}/type")).and_then(Value::as_str)
-                    == Some("string")
+                && f.pointer(&format!("/parameters/properties/{param}/type")).and_then(Value::as_str) == Some("string")
         })
     }
 

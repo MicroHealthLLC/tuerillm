@@ -28,7 +28,7 @@ fn dequant_q8_0_matches_ops() {
         let d = f16::from_f32(0.01 + s as f32 * 0.3);
         blocks.extend_from_slice(&d.to_le_bytes());
         for j in 0..32 {
-            blocks.push(((j as i32 * 7 - 100 - s as i32 * 13) as i8) as u8);
+            blocks.push(((j * 7 - 100 - s as i32 * 13) as i8) as u8);
         }
     }
     let n = blocks.len() / 34;
@@ -97,8 +97,7 @@ fn squared_relu_matches_ops() {
     for &clamp in &[0.0f32, 8.0] {
         let mut reference: Vec<f32> = (-30..30).map(|i| i as f32 * 0.5).collect();
         ops::squared_relu_clamped(&mut reference, clamp);
-        let got: Vec<f32> =
-            (-30..30).map(|i| math::squared_relu_clamped_one(i as f32 * 0.5, clamp)).collect();
+        let got: Vec<f32> = (-30..30).map(|i| math::squared_relu_clamped_one(i as f32 * 0.5, clamp)).collect();
         approx(&got, &reference, 1e-3, "sqrelu");
     }
 }
@@ -124,7 +123,7 @@ fn dot_q8_0_matches_ops() {
     for _ in 0..n_in / 32 {
         row.extend_from_slice(&f16::from_f32(0.037).to_le_bytes());
         for j in 0..32 {
-            row.push(((j as i32 * 3 - 40) as i8) as u8);
+            row.push(((j * 3 - 40) as i8) as u8);
         }
     }
     let mut deq = vec![0f32; n_in];
@@ -193,7 +192,7 @@ fn attn_causal_matches_reference() {
     let scale = 1.0 / (hd as f32).sqrt();
     let q: Vec<Vec<f32>> = (0..n).map(|t| (0..hd).map(|d| ((t * 7 + d) as f32 * 0.05).sin()).collect()).collect();
     let k: Vec<Vec<f32>> = (0..n).map(|t| (0..hd).map(|d| ((t * 3 + d) as f32 * 0.04).cos()).collect()).collect();
-    let v: Vec<Vec<f32>> = (0..n).map(|t| (0..hd).map(|d| ((t + d) as f32 * 0.02)).collect()).collect();
+    let v: Vec<Vec<f32>> = (0..n).map(|t| (0..hd).map(|d| (t + d) as f32 * 0.02).collect()).collect();
 
     for t in 0..n {
         // reference: full softmax over j=0..=t

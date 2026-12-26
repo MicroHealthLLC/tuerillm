@@ -19,19 +19,19 @@ use crate::tp::TpGroup;
 
 /// Per-GPU shard of one layer's weights.
 struct LayerShard {
-    attn_norm: CudaSlice<f32>,      // replicated
-    wq: CudaSlice<u8>,              // col-parallel [n_q_heads/W * hd, hidden]
-    wk: CudaSlice<u8>,              // col-parallel [n_kv_heads/W * hd, hidden]
+    attn_norm: CudaSlice<f32>, // replicated
+    wq: CudaSlice<u8>,         // col-parallel [n_q_heads/W * hd, hidden]
+    wk: CudaSlice<u8>,         // col-parallel [n_kv_heads/W * hd, hidden]
     wv: CudaSlice<u8>,
-    wo: CudaSlice<u8>,             // row-parallel [hidden, n_q_heads/W * hd]
-    q_norm: CudaSlice<f32>,        // replicated [hd]
-    k_norm: CudaSlice<f32>,        // replicated [hd]
-    attn_gate: CudaSlice<u8>,      // col-parallel [n_q_heads/W * hd, hidden]
+    wo: CudaSlice<u8>,        // row-parallel [hidden, n_q_heads/W * hd]
+    q_norm: CudaSlice<f32>,   // replicated [hd]
+    k_norm: CudaSlice<f32>,   // replicated [hd]
+    attn_gate: CudaSlice<u8>, // col-parallel [n_q_heads/W * hd, hidden]
     post_attn_norm: CudaSlice<f32>,
     ffn_norm: CudaSlice<f32>,
-    ffn_gate: CudaSlice<u8>,       // col-parallel [n_ff/W, hidden]
-    ffn_up: CudaSlice<u8>,         // col-parallel [n_ff/W, hidden]
-    ffn_down: CudaSlice<u8>,       // row-parallel [hidden, n_ff/W]
+    ffn_gate: CudaSlice<u8>, // col-parallel [n_ff/W, hidden]
+    ffn_up: CudaSlice<u8>,   // col-parallel [n_ff/W, hidden]
+    ffn_down: CudaSlice<u8>, // row-parallel [hidden, n_ff/W]
     post_ffn_norm: CudaSlice<f32>,
 }
 
@@ -46,11 +46,11 @@ pub struct MuseGlimmerTpBackend {
     cfg: GlimmerConfig,
     tp: TpGroup,
     world: usize,
-    nqh_sh: usize, // n_q_heads per GPU
-    nkvh_sh: usize, // n_kv_heads per GPU
-    nff_sh: usize, // n_ff per GPU
-    vocab_sh: usize, // vocab per GPU
-    layers: Vec<Vec<LayerShard>>, // [gpu][layer]
+    nqh_sh: usize,                    // n_q_heads per GPU
+    nkvh_sh: usize,                   // n_kv_heads per GPU
+    nff_sh: usize,                    // n_ff per GPU
+    vocab_sh: usize,                  // vocab per GPU
+    layers: Vec<Vec<LayerShard>>,     // [gpu][layer]
     output_norm: Vec<CudaSlice<f32>>, // replicated per gpu
     output: Vec<CudaSlice<u8>>,       // col-parallel LM head [vocab/W, hidden]
     ones_hidden: Vec<CudaSlice<f32>>,
@@ -72,15 +72,30 @@ fn dequant_q8_0_row(bytes: &[u8], n: usize) -> Vec<f32> {
 }
 
 impl MuseGlimmerTpBackend {
-    pub fn load(path: impl AsRef<std::path::Path>, ordinals: &[usize], cfg: GlimmerConfig) -> Result<MuseGlimmerTpBackend> {
+    pub fn load(
+        path: impl AsRef<std::path::Path>,
+        ordinals: &[usize],
+        cfg: GlimmerConfig,
+    ) -> Result<MuseGlimmerTpBackend> {
         let world = ordinals.len();
         let tp = TpGroup::new(ordinals)?;
         let g = Gguf::open(&path)?;
         let hd = cfg.head_dim;
-        if cfg.n_q_heads % world != 0 || cfg.n_kv_heads % world != 0 || cfg.n_ff % world != 0 || cfg.vocab % world != 0 {
-            bail!("world {world} must divide n_q_heads {}, n_kv_heads {}, n_ff {}, vocab {}", cfg.n_q_heads, cfg.n_kv_heads, cfg.n_ff, cfg.vocab);
+        if !cfg.n_q_heads.is_multiple_of(world)
+            || !cfg.n_kv_heads.is_multiple_of(world)
+            || !cfg.n_ff.is_multiple_of(world)
+            || !cfg.vocab.is_multiple_of(world)
+        {
+            bail!(
+                "world {world} must divide n_q_heads {}, n_kv_heads {}, n_ff {}, vocab {}",
+                cfg.n_q_heads,
+                cfg.n_kv_heads,
+                cfg.n_ff,
+                cfg.vocab
+            );
         }
-        let (nqh_sh, nkvh_sh, nff_sh, vocab_sh) = (cfg.n_q_heads / world, cfg.n_kv_heads / world, cfg.n_ff / world, cfg.vocab / world);
+        let (nqh_sh, nkvh_sh, nff_sh, vocab_sh) =
+            (cfg.n_q_heads / world, cfg.n_kv_heads / world, cfg.n_ff / world, cfg.vocab / world);
 
         // Raw Q8 tensor as bytes + its [n_out, n_in] (ne1, ne0) dims.
         let q8_raw = |name: &str| -> Result<(Vec<u8>, usize, usize)> {
@@ -122,7 +137,13 @@ impl MuseGlimmerTpBackend {
             if t.ty != GgmlType::F32 {
                 bail!("{name}: expected F32, got {:?}", t.ty);
             }
-            let v: Vec<f32> = g.tensor_bytes(t)?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let v: Vec<f32> = g
+                .tensor_bytes(t)?
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
             (0..world).map(|gi| Ok(tp.streams[gi].clone_htod(&v)?)).collect()
         };
 
@@ -156,13 +177,25 @@ impl MuseGlimmerTpBackend {
         }
         let output_norm = f32_rep("output_norm.weight")?;
         let output: Vec<CudaSlice<u8>> = (0..world).map(|gi| col("output.weight", gi)).collect::<Result<_>>()?;
-        let ones_hidden: Vec<CudaSlice<f32>> = (0..world).map(|gi| Ok(tp.streams[gi].clone_htod(&vec![1f32; cfg.hidden])?)).collect::<Result<_>>()?;
+        let ones_hidden: Vec<CudaSlice<f32>> =
+            (0..world).map(|gi| Ok(tp.streams[gi].clone_htod(&vec![1f32; cfg.hidden])?)).collect::<Result<_>>()?;
         let max_context = g.arch_key("context_length").and_then(|v| v.as_u64()).unwrap_or(8192) as usize;
         let _ = hd;
 
         Ok(MuseGlimmerTpBackend {
-            cfg, tp, world, nqh_sh, nkvh_sh, nff_sh, vocab_sh, layers,
-            output_norm, output, ones_hidden, g, max_context,
+            cfg,
+            tp,
+            world,
+            nqh_sh,
+            nkvh_sh,
+            nff_sh,
+            vocab_sh,
+            layers,
+            output_norm,
+            output,
+            ones_hidden,
+            g,
+            max_context,
             caches: std::collections::HashMap::new(),
         })
     }
@@ -213,13 +246,23 @@ impl MuseGlimmerTpBackend {
         Ok(())
     }
 
-    fn step(&self, caches: &mut [KvCache], pos0: usize, new_tokens: &[u32], need_logits: bool) -> Result<Option<Vec<f32>>> {
+    // `W` is the tensor-parallel world size, named to match the Megatron sharding math.
+    #[allow(non_snake_case)]
+    fn step(
+        &self,
+        caches: &mut [KvCache],
+        pos0: usize,
+        new_tokens: &[u32],
+        need_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
         let c = &self.cfg;
         if new_tokens.is_empty() {
             return Ok(None);
         }
         if pos0 < caches[0].len {
-            for cc in caches.iter_mut() { cc.len = pos0; }
+            for cc in caches.iter_mut() {
+                cc.len = pos0;
+            }
         } else if pos0 > caches[0].len {
             bail!("kv cache gap: pos0 {pos0} > len {}", caches[0].len);
         }
@@ -313,13 +356,31 @@ impl MuseGlimmerTpBackend {
                 if m == 1 {
                     // Flash-style parallel decode attention (replaces the serial per-head scan).
                     k.attn_decode(
-                        &mut attn_b[gi], &q_b[gi], &caches[gi].k[il], &caches[gi].v[il], pos0 as u32,
-                        self.nqh_sh as u32, self.nkvh_sh as u32, hd as u32, scale, window,
+                        &mut attn_b[gi],
+                        &q_b[gi],
+                        &caches[gi].k[il],
+                        &caches[gi].v[il],
+                        pos0 as u32,
+                        self.nqh_sh as u32,
+                        self.nkvh_sh as u32,
+                        hd as u32,
+                        scale,
+                        window,
                     )?;
                 } else {
                     k.attn_gqa_window_kv(
-                        &mut attn_b[gi], &q_b[gi], &caches[gi].k[il], &caches[gi].v[il], m, n_kv_tokens, pos0 as u32,
-                        self.nqh_sh as u32, self.nkvh_sh as u32, hd as u32, scale, window,
+                        &mut attn_b[gi],
+                        &q_b[gi],
+                        &caches[gi].k[il],
+                        &caches[gi].v[il],
+                        m,
+                        n_kv_tokens,
+                        pos0 as u32,
+                        self.nqh_sh as u32,
+                        self.nkvh_sh as u32,
+                        hd as u32,
+                        scale,
+                        window,
                     )?;
                 }
                 // gate = sigmoid(attn_gate @ normed) * attn
@@ -345,7 +406,14 @@ impl MuseGlimmerTpBackend {
                 k.rms_norm(&mut normed_b[gi], &x[gi], &lw.ffn_norm, c.eps, m, hu)?;
                 if m == 1 {
                     // Fused: ffn_gate GEMV + ffn_up GEMV + silu + mul -> one kernel.
-                    k.ffn_gate_up_silu_q8(&mut gatef_b[gi], &lw.ffn_gate, &lw.ffn_up, &normed_b[gi], hu, self.nff_sh as u32)?;
+                    k.ffn_gate_up_silu_q8(
+                        &mut gatef_b[gi],
+                        &lw.ffn_gate,
+                        &lw.ffn_up,
+                        &normed_b[gi],
+                        hu,
+                        self.nff_sh as u32,
+                    )?;
                 } else {
                     k.gemm_q8_0(&mut gatef_b[gi], &lw.ffn_gate, &normed_b[gi], m, hu, self.nff_sh as u32)?;
                     k.gemm_q8_0(&mut up_b[gi], &lw.ffn_up, &normed_b[gi], m, hu, self.nff_sh as u32)?;
@@ -362,9 +430,13 @@ impl MuseGlimmerTpBackend {
             }
         }
 
-        for cc in caches.iter_mut() { cc.len = total; }
+        for cc in caches.iter_mut() {
+            cc.len = total;
+        }
         if !need_logits {
-            for gi in 0..W { self.tp.streams[gi].synchronize()?; }
+            for gi in 0..W {
+                self.tp.streams[gi].synchronize()?;
+            }
             return Ok(None);
         }
 
@@ -387,12 +459,19 @@ impl MuseGlimmerTpBackend {
             s.synchronize()?;
             let part = s.clone_dtoh(&logits)?;
             // this gpu owns vocab slice [gi*vocab_sh, (gi+1)*vocab_sh)
-            full[gi * self.vocab_sh..(gi + 1) * self.vocab_sh].copy_from_slice(&part[last * self.vocab_sh..(last + 1) * self.vocab_sh]);
+            full[gi * self.vocab_sh..(gi + 1) * self.vocab_sh]
+                .copy_from_slice(&part[last * self.vocab_sh..(last + 1) * self.vocab_sh]);
         }
         Ok(Some(full))
     }
 
-    fn forward_cached(&mut self, seq: tllm_core::kv::SeqId, pos0: usize, new_tokens: &[u32], need_logits: bool) -> Result<Option<Vec<f32>>> {
+    fn forward_cached(
+        &mut self,
+        seq: tllm_core::kv::SeqId,
+        pos0: usize,
+        new_tokens: &[u32],
+        need_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
         let mut caches = match self.caches.remove(&seq) {
             Some(c) => c,
             None => self.alloc_caches((pos0 + new_tokens.len()).max(256))?,
@@ -407,7 +486,12 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
     fn info(&self) -> tllm_core::engine::BackendInfo {
         let block_size = 16;
         let num_kv_blocks = (self.max_context / block_size + 1) * 16;
-        tllm_core::engine::BackendInfo { num_kv_blocks, block_size, vocab: self.cfg.vocab, max_context: self.max_context }
+        tllm_core::engine::BackendInfo {
+            num_kv_blocks,
+            block_size,
+            vocab: self.cfg.vocab,
+            max_context: self.max_context,
+        }
     }
 
     fn forward(&mut self, items: &[tllm_core::engine::ForwardItem]) -> Result<Vec<Vec<f32>>> {

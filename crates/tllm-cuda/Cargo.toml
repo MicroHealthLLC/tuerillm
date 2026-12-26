@@ -17,3 +17,13 @@ half.workspace = true
 [dev-dependencies]
 # examples/embed_run.rs reads/writes token-id and embedding JSON
 serde_json.workspace = true
+
+# GPU/kernel code: a loop index is often a device ordinal or a shard id (not an
+# iterator), kernel-launch wrappers mirror the kernel's parameter list, and the
+# bench/example binaries favour explicit counters and nested format!. These
+# clippy style lints fight that shape, so allow them crate-wide.
+[lints.clippy]
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+explicit_counter_loop = "allow"
+format_in_format_args = "allow"

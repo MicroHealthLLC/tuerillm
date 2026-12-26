@@ -92,10 +92,10 @@ impl TpGroup {
             }
             let mut recv = self.recv.borrow_mut();
             let (left, right) = bufs.split_at_mut(1); // left=[g0], right=[g1]
-            // pull the peer's partial onto each GPU (cuMemcpyPeerAsync under the hood)
+                                                      // pull the peer's partial onto each GPU (cuMemcpyPeerAsync under the hood)
             self.streams[0].memcpy_dtod(&right[0], &mut recv[0])?; // g1 -> g0
             self.streams[1].memcpy_dtod(&left[0], &mut recv[1])?; // g0 -> g1
-            // local sum
+                                                                  // local sum
             self.kernels[0].add_assign(&mut left[0], &recv[0], len)?;
             self.kernels[1].add_assign(&mut right[0], &recv[1], len)?;
             self.streams[0].synchronize()?;
@@ -104,7 +104,8 @@ impl TpGroup {
         }
         // General N: naive all-to-all — each GPU pulls and adds every peer's buffer.
         // (Correct but O(N^2) copies; TP>2 isn't a target yet. Kept simple on purpose.)
-        let snapshot: Vec<Vec<f32>> = (0..self.world()).map(|g| self.streams[g].clone_dtoh(&bufs[g])).collect::<Result<_, _>>()?;
+        let snapshot: Vec<Vec<f32>> =
+            (0..self.world()).map(|g| self.streams[g].clone_dtoh(&bufs[g])).collect::<Result<_, _>>()?;
         for g in 0..self.world() {
             let mut acc = snapshot[g].clone();
             for (p, snap) in snapshot.iter().enumerate() {

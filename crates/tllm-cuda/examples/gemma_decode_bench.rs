@@ -6,8 +6,8 @@ use std::io::Read;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use tllm_cuda::gemma::{GemmaBackend, GemmaConfig};
 use tllm_core::engine::{Backend, ForwardItem};
+use tllm_cuda::gemma::{GemmaBackend, GemmaConfig};
 use tllm_gguf::Gguf;
 
 fn argmax(v: &[f32]) -> u32 {
@@ -35,7 +35,13 @@ fn main() -> Result<()> {
     for _ in 0..n {
         let next = argmax(&cur);
         toks.push(next);
-        let it = ForwardItem { seq: 1, tokens: vec![next], start_pos: toks.len() - 1, block_table: vec![], need_logits: true };
+        let it = ForwardItem {
+            seq: 1,
+            tokens: vec![next],
+            start_pos: toks.len() - 1,
+            block_table: vec![],
+            need_logits: true,
+        };
         cur = be.forward(&[it])?.pop().unwrap();
     }
     let cached = t0.elapsed();

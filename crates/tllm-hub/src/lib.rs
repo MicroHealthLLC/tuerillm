@@ -355,13 +355,7 @@ impl Hub {
         let limit = limit.clamp(1, 100).to_string();
         let url = reqwest::Url::parse_with_params(
             &format!("{}/api/models", self.endpoint()),
-            &[
-                ("search", query),
-                ("filter", "gguf"),
-                ("sort", "downloads"),
-                ("direction", "-1"),
-                ("limit", &limit),
-            ],
+            &[("search", query), ("filter", "gguf"), ("sort", "downloads"), ("direction", "-1"), ("limit", &limit)],
         )
         .map_err(|e| HubError::Http { msg: e.to_string(), transient: false })?;
         let resp = self.get_with_retry(url.as_str()).await?;

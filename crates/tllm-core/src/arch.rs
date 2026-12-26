@@ -184,9 +184,8 @@ impl ModelSpec {
         // Gemma 4: sliding layers use a smaller head dim than global layers, and the deepest
         // `shared_kv_layers` reuse earlier layers' KV. See docs/GEMMA4.md.
         let head_dim_swa = u("attention.key_length_swa").unwrap_or(head_dim as u64) as u32;
-        let own_kv_layers = u("attention.shared_kv_layers")
-            .map(|shared| n_layers.saturating_sub(shared as usize))
-            .unwrap_or(n_layers);
+        let own_kv_layers =
+            u("attention.shared_kv_layers").map(|shared| n_layers.saturating_sub(shared as usize)).unwrap_or(n_layers);
         // Linear-attention state: heads x state x head_v, fp32, plus a small conv state.
         let ssm_heads = u("ssm.time_step_rank").or(u("ssm.group_count")).unwrap_or(0);
         let ssm_state = u("ssm.state_size").unwrap_or(0);

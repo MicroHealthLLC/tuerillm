@@ -25,7 +25,7 @@ fn main() -> Result<()> {
     }
 
     // Deterministic pseudo-random inputs on the host so we can check agreement.
-    let mkx = |n: usize| -> Vec<f32> { (0..n).map(|i| ((i as f32 * 0.0007).sin() * 0.5)).collect() };
+    let mkx = |n: usize| -> Vec<f32> { (0..n).map(|i| (i as f32 * 0.0007).sin() * 0.5).collect() };
     let mkw = |n: usize| -> Vec<u8> {
         (0..n).flat_map(|i| half::bf16::from_f32(((i as f32 * 0.0011).cos()) * 0.4).to_le_bytes()).collect()
     };
@@ -46,7 +46,10 @@ fn main() -> Result<()> {
         Ok(t.elapsed().as_secs_f64() * 1e3 / iters as f64)
     };
 
-    println!("\nseq(m)={seq}\n{:<20} {:>10} {:>10} {:>8} {:>10} {:>10} {:>12}", "shape", "reg ms", "mma ms", "speedup", "reg GF/s", "mma GF/s", "max_rel_diff");
+    println!(
+        "\nseq(m)={seq}\n{:<20} {:>10} {:>10} {:>8} {:>10} {:>10} {:>12}",
+        "shape", "reg ms", "mma ms", "speedup", "reg GF/s", "mma GF/s", "max_rel_diff"
+    );
     for (name, n_in, n_out) in shapes {
         let x = mkx((seq * n_in) as usize);
         let w = mkw((n_out * n_in) as usize);

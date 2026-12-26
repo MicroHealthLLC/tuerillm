@@ -42,9 +42,9 @@ pub struct Tokenizer {
     // --- SentencePiece (SPM / unigram) path, used by Gemma (`tokenizer.ggml.model` =
     // "gemma"/"gemma4"/"llama"). Empty/false for the byte-level BPE path above. ---
     spm: bool,
-    scores: Vec<f32>,         // unigram log-prob per id; merge priority
-    byte_fallback: Vec<i32>,  // 256 entries: id of the `<0xXX>` token, or -1
-    add_space_prefix: bool,   // SPM prepends a leading space (→ `▁`)
+    scores: Vec<f32>,        // unigram log-prob per id; merge priority
+    byte_fallback: Vec<i32>, // 256 entries: id of the `<0xXX>` token, or -1
+    add_space_prefix: bool,  // SPM prepends a leading space (→ `▁`)
 }
 
 /// The SentencePiece whitespace marker `▁` (U+2581), used by Gemma/Llama SPM vocabs.
@@ -181,10 +181,7 @@ impl Tokenizer {
             spm: true,
             scores,
             byte_fallback,
-            add_space_prefix: g
-                .get("tokenizer.ggml.add_space_prefix")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
+            add_space_prefix: g.get("tokenizer.ggml.add_space_prefix").and_then(Value::as_bool).unwrap_or(true),
         };
         t.scores.resize(t.tokens.len(), 0.0);
         Ok(t)
@@ -245,10 +242,7 @@ impl Tokenizer {
         impl Ord for Bigram {
             fn cmp(&self, o: &Self) -> std::cmp::Ordering {
                 // Higher score first; tie → lower left index first.
-                self.score
-                    .partial_cmp(&o.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(o.left.cmp(&self.left))
+                self.score.partial_cmp(&o.score).unwrap_or(std::cmp::Ordering::Equal).then(o.left.cmp(&self.left))
             }
         }
         impl PartialOrd for Bigram {
@@ -349,8 +343,7 @@ impl Tokenizer {
         // Mark special added tokens as control (type 3): matched literally, not byte-decoded.
         if let Some(a) = added {
             for t in a {
-                let (Some(id), Some(content)) =
-                    (t.get("id").and_then(J::as_u64), t.get("content").and_then(J::as_str))
+                let (Some(id), Some(content)) = (t.get("id").and_then(J::as_u64), t.get("content").and_then(J::as_str))
                 else {
                     continue;
                 };

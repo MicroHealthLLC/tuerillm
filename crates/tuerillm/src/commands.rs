@@ -220,12 +220,7 @@ fn embed_model_dir(m: &ModelEntry) -> Option<PathBuf> {
 
 /// Build a servable runtime for a safetensors embed model (Mistral Embed text tower):
 /// load `tokenizer.json`, load the weights onto a GPU, and spawn the embed engine.
-fn embed_runtime(
-    c: &Config,
-    m: &ModelEntry,
-    dir: &Path,
-    gpus_all: &[GpuInfo],
-) -> Result<tllm_server::ModelRuntime> {
+fn embed_runtime(c: &Config, m: &ModelEntry, dir: &Path, gpus_all: &[GpuInfo]) -> Result<tllm_server::ModelRuntime> {
     use tllm_core::engine::{spawn, EngineOptions};
     let tok_json: serde_json::Value = serde_json::from_slice(
         &std::fs::read(dir.join("tokenizer.json")).with_context(|| format!("read {}/tokenizer.json", dir.display()))?,
@@ -478,7 +473,13 @@ pub async fn search(explicit: Option<&Path>, a: SearchArgs) -> Result<()> {
         }
     }
 
-    println!("\npulling {}  quant {}  ({} file(s), {})", res.model_ref, res.quant, res.files.len(), human(res.total_bytes()));
+    println!(
+        "\npulling {}  quant {}  ({} file(s), {})",
+        res.model_ref,
+        res.quant,
+        res.files.len(),
+        human(res.total_bytes())
+    );
     let l = h.pull_resolved(&res, progress_printer()).await?;
     println!("ready: {}", l.main.display());
     println!("serve it:  tuerillm serve --model {}={}", short_model_name(&hit.repo), res.model_ref);

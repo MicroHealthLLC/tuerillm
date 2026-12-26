@@ -7,8 +7,8 @@ use std::io::Read;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use tllm_cuda::gemma::{GemmaBackend, GemmaConfig};
 use tllm_core::engine::{Backend, ForwardItem};
+use tllm_cuda::gemma::{GemmaBackend, GemmaConfig};
 use tllm_gguf::Gguf;
 
 fn argmax(v: &[f32]) -> u32 {
@@ -49,7 +49,13 @@ fn main() -> Result<()> {
     let mut cur_b: Vec<Vec<f32>> = Vec::new();
     let mut lens = vec![ids.len(); bsz];
     for sidx in 0..bsz {
-        let it = ForwardItem { seq: (sidx + 1) as u64, tokens: ids.clone(), start_pos: 0, block_table: vec![], need_logits: true };
+        let it = ForwardItem {
+            seq: (sidx + 1) as u64,
+            tokens: ids.clone(),
+            start_pos: 0,
+            block_table: vec![],
+            need_logits: true,
+        };
         cur_b.push(be.forward(&[it])?.pop().unwrap());
     }
     let mut gen: Vec<Vec<u32>> = vec![Vec::new(); bsz];
@@ -59,10 +65,18 @@ fn main() -> Result<()> {
             .map(|sidx| {
                 let nx = argmax(&cur_b[sidx]);
                 gen[sidx].push(nx);
-                ForwardItem { seq: (sidx + 1) as u64, tokens: vec![nx], start_pos: lens[sidx], block_table: vec![], need_logits: true }
+                ForwardItem {
+                    seq: (sidx + 1) as u64,
+                    tokens: vec![nx],
+                    start_pos: lens[sidx],
+                    block_table: vec![],
+                    need_logits: true,
+                }
             })
             .collect();
-        for l in lens.iter_mut() { *l += 1; }
+        for l in lens.iter_mut() {
+            *l += 1;
+        }
         cur_b = be.forward(&items)?;
     }
     let elapsed = t_b.elapsed().as_secs_f64();
@@ -79,6 +93,10 @@ fn main() -> Result<()> {
     }
     println!("correctness: {}", if ok { "ALL BATCHED SEQS == SINGLE-STREAM ✓" } else { "MISMATCH ✗" });
     println!("single-stream (B=1): {ss_tps:.1} tok/s");
-    println!("batched    (B={bsz}): {agg_tps:.1} tok/s aggregate  ({:.1}x, {:.1} tok/s/user)", agg_tps / ss_tps, agg_tps / bsz as f64);
+    println!(
+        "batched    (B={bsz}): {agg_tps:.1} tok/s aggregate  ({:.1}x, {:.1} tok/s/user)",
+        agg_tps / ss_tps,
+        agg_tps / bsz as f64
+    );
     Ok(())
 }

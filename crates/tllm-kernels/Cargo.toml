@@ -28,3 +28,8 @@ tllm-core = { workspace = true }
 # Virtual arch the committed PTX targets; the driver JITs it up to any newer GPU.
 # Pointwise/norm/dequant kernels use no tensor cores, so one sm_75 PTX runs Turing→Blackwell.
 ptx_arch = "sm_75"
+
+# Golden tests index parallel host arrays by element position to mirror the
+# kernel's indexing; a range loop reads clearer there than an iterator zip.
+[lints.clippy]
+needless_range_loop = "allow"

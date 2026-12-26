@@ -78,7 +78,7 @@ pub struct EmbedBackend {
 }
 
 fn bf16_bytes_to_f32(data: &[u8]) -> Vec<f32> {
-    data.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect()
+    data.as_chunks::<2>().0.iter().map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect()
 }
 
 impl EmbedBackend {
@@ -167,7 +167,7 @@ impl EmbedBackend {
                 bail!("token id {tok} >= vocab {}", cfg.vocab);
             }
             let row = &table.data[tok * h * 2..(tok + 1) * h * 2];
-            for (j, c) in row.chunks_exact(2).enumerate() {
+            for (j, c) in row.as_chunks::<2>().0.iter().enumerate() {
                 x_host[t * h + j] = bf16::from_le_bytes([c[0], c[1]]).to_f32();
             }
         }
@@ -236,7 +236,10 @@ impl EmbedBackend {
         k.l2norm_rows(&mut emb, 1, cfg.proj_dim as u32)?;
         s.synchronize()?;
         if prof {
-            eprintln!("[prof] tail (final norm + pool dtoh/htod + proj): {:.2} ms", t_tail.elapsed().as_secs_f64() * 1e3);
+            eprintln!(
+                "[prof] tail (final norm + pool dtoh/htod + proj): {:.2} ms",
+                t_tail.elapsed().as_secs_f64() * 1e3
+            );
         }
         Ok(s.clone_dtoh(&emb)?)
     }
@@ -246,12 +249,7 @@ impl tllm_core::engine::Backend for EmbedBackend {
     fn info(&self) -> tllm_core::engine::BackendInfo {
         // Embedding-only: no KV cache or generation. The engine routes embed requests
         // straight to `embed`; these fields exist only to satisfy the trait.
-        tllm_core::engine::BackendInfo {
-            num_kv_blocks: 1,
-            block_size: 1,
-            vocab: self.cfg.vocab,
-            max_context: 8192,
-        }
+        tllm_core::engine::BackendInfo { num_kv_blocks: 1, block_size: 1, vocab: self.cfg.vocab, max_context: 8192 }
     }
 
     fn forward(&mut self, _items: &[tllm_core::engine::ForwardItem]) -> Result<Vec<Vec<f32>>> {
