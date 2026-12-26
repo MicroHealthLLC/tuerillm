@@ -216,7 +216,8 @@ pub async fn run(state: Arc<AppState>) -> Result<()> {
 
     if cfg.admin_port != 0 {
         let admin = Router::new()
-            .route("/healthz", get(healthz))
+            .route("/healthz", get(api::healthz))
+            .route("/health", get(api::healthz))
             .route("/readyz", get(readyz))
             .route("/metrics", get(metrics))
             .with_state(state.clone());
@@ -339,7 +340,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-async fn healthz() -> &'static str {
+pub async fn healthz() -> &'static str {
     "ok"
 }
 

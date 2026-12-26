@@ -199,7 +199,7 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
             // Safetensors embed models (e.g. Mistral Embed) are served from a local dir,
             // not pulled as GGUF; keep `locals` aligned with `c.models`.
             if let Some(dir) = embed_model_dir(m) {
-                locals.push(dir.join("model.safetensors"));
+                locals.push(HubResolvedPaths { main: dir.join("model.safetensors"), mmproj: None, draft: None });
                 continue;
             }
             locals.push(ensure_local(&h, &c, m).await?);
@@ -223,7 +223,8 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     } else {
         let gpus_all = tllm_cuda::discover()?;
         if a.autotune {
-            if let Some((m0, p0)) = c.models.first().zip(locals.first()) {
+            if let Some((m0, loc0)) = c.models.first().zip(locals.first()) {
+                let p0 = &loc0.main;
                 let task_h = (!m0.task.is_empty()).then_some(m0.task.as_str());
                 let spec0 = if p0.extension().and_then(|s| s.to_str()) == Some("gguf") {
                     ModelSpec::from_gguf(&Gguf::open(p0)?)?
@@ -245,7 +246,8 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
                 rec.apply_to(&mut c);
             }
         }
-        for (m, path) in c.models.iter().zip(&locals) {
+        for (m, loc) in c.models.iter().zip(&locals) {
+            let path = &loc.main;
             if let Some(dir) = embed_model_dir(m) {
                 runtimes.push(hf_non_gguf_runtime(&c, m, &dir, &gpus_all)?);
                 continue;
@@ -304,6 +306,11 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
             );
             let n_reps = plan.replicas.max(1);
             let gpus_per_rep = (plan.gpus_used.len() / n_reps).max(1);
+            let spec_mode_req = if m.draft.eq_ignore_ascii_case("off") || m.draft.eq_ignore_ascii_case("none") {
+                "off".to_string()
+            } else {
+                c.engine.speculative.clone()
+            };
             let mut backends = Vec::with_capacity(n_reps);
             for rep_idx in 0..n_reps {
                 let rep_ordinals =
@@ -320,6 +327,10 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
                     kv_cache_dtype: &c.engine.kv_cache_dtype,
                     kv_block_size: c.engine.kv_block_size as usize,
                     isq: &c.engine.isq,
+                    mmproj_override: loc.mmproj.clone(),
+                    draft_override: loc.draft.clone(),
+                    speculative: spec_mode_req.clone(),
+                    gpu_memory_fraction: c.engine.gpu_memory_fraction as f32,
                 })?);
             }
             runtimes.push(runtime_from(&c, m, &g, &spec, backends)?);
@@ -505,10 +516,14 @@ fn runtime_from(
     let single_gpu_glimmer = spec.arch == tllm_core::arch::Arch::MuseGlimmer && c.engine.parallel == "dp1";
     let prefix_cache =
         c.engine.prefix_cache && !matches!(spec.arch, tllm_core::arch::Arch::NemoChonk) && !single_gpu_glimmer;
-    let spec_mode = c.engine.speculative.as_str();
+    let spec_mode = if m.draft.eq_ignore_ascii_case("off") || m.draft.eq_ignore_ascii_case("none") {
+        "off"
+    } else {
+        c.engine.speculative.as_str()
+    };
     let ngram_spec_tokens = if spec_mode == "ngram" { c.engine.spec_tokens as usize } else { 0 };
     let model_spec_tokens =
-        if matches!(spec_mode, "auto" | "on" | "dflash" | "mtp" | "ngram") { c.engine.spec_tokens as usize } else { 0 };
+        if matches!(spec_mode, "auto" | "on" | "dflash" | "mtp" | "draft") { c.engine.spec_tokens as usize } else { 0 };
     let replicas = backends
         .into_iter()
         .enumerate()
@@ -582,22 +597,42 @@ fn host_ram_bytes() -> u64 {
         .unwrap_or(64 << 30)
 }
 
-async fn ensure_local(h: &Hub, c: &Config, m: &ModelEntry) -> Result<std::path::PathBuf> {
+struct HubResolvedPaths {
+    main: PathBuf,
+    mmproj: Option<PathBuf>,
+    draft: Option<PathBuf>,
+}
+
+async fn ensure_local(h: &Hub, c: &Config, m: &ModelEntry) -> Result<HubResolvedPaths> {
+    let apply_entry_draft = |manifest_draft: Option<PathBuf>| -> Option<PathBuf> {
+        if m.draft.is_empty() {
+            manifest_draft
+        } else if m.draft.eq_ignore_ascii_case("off") || m.draft.eq_ignore_ascii_case("none") {
+            None
+        } else {
+            let dp = Path::new(&m.draft);
+            if dp.is_file() {
+                Some(dp.to_path_buf())
+            } else {
+                manifest_draft
+            }
+        }
+    };
     let p = Path::new(&m.source);
     if p.exists() {
-        return Ok(p.to_path_buf());
+        return Ok(HubResolvedPaths { main: p.to_path_buf(), mmproj: None, draft: apply_entry_draft(None) });
     }
     let r = ModelRef::parse(&m.source)
         .with_context(|| format!("model {}: source {:?} is neither a file nor a Hugging Face ref", m.name, m.source))?;
     if let Some(l) = h.find_local(&r) {
-        return Ok(l.main);
+        return Ok(HubResolvedPaths { main: l.main, mmproj: l.mmproj, draft: apply_entry_draft(l.draft) });
     }
     if c.hub.offline {
         bail!("model {} ({}) is not in {} and hub.offline is set", m.name, m.source, c.cache_dir().display());
     }
     tracing::info!("pulling {} for model {}", m.source, m.name);
     let l = h.pull(&r, progress_printer()).await?;
-    Ok(l.main)
+    Ok(HubResolvedPaths { main: l.main, mmproj: l.mmproj, draft: apply_entry_draft(l.draft) })
 }
 
 fn progress_printer() -> impl Fn(tllm_hub::Progress) + Send + Sync {

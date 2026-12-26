@@ -712,12 +712,91 @@ fn ldexpf(x: f32, n: i32) -> f32 {
     x * scale
 }
 
+/// Natural logarithm `ln(x)` without libm, identical on host and `nvptx64` (`< 1 ULP` across
+/// all positive finite `f32`, including subnormals). Reduces `m` into `[1/sqrt(2), sqrt(2)]`
+/// and evaluates `2 * atanh((m - 1) / (m + 1))`.
+#[inline]
+pub fn lnf(x: f32) -> f32 {
+    if x.is_nan() || x < 0.0 {
+        return f32::NAN;
+    }
+    if x == 0.0 {
+        return f32::NEG_INFINITY;
+    }
+    if !x.is_finite() {
+        return f32::INFINITY;
+    }
+    let mut bits = x.to_bits();
+    let mut e_adj = 0i32;
+    if bits < 0x0080_0000 {
+        // Normalize subnormal by multiplying by 2^23.
+        bits = (x * f32::from_bits(0x4b00_0000)).to_bits();
+        e_adj = -23;
+    }
+    let mut e = ((bits >> 23) & 0xff) as i32 - 127 + e_adj;
+    let mut m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
+    if m > core::f32::consts::SQRT_2 {
+        m *= 0.5;
+        e += 1;
+    }
+    let u = (m - 1.0) / (m + 1.0);
+    let u2 = u * u;
+    let poly = 1.0 + u2 * (0.333_333_34 + u2 * (0.2 + u2 * (0.142_857_15 + u2 * 0.111_111_11)));
+    (e as f32) * core::f32::consts::LN_2 + 2.0 * u * poly
+}
+
+/// Numerically stable `softplus(x) = ln(1 + exp(x))` matching `NemoChonk` GDP decay.
+#[inline]
+pub fn softplus_one(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else if x < -20.0 {
+        expf(x)
+    } else {
+        lnf(1.0 + expf(x))
+    }
+}
+
+/// Exact `NemoChonk` Gated-DeltaProduct bounded log-decay:
+/// `clamp(exp(max(a_neg_exp * softplus(alpha + dt_bias), decay_min)), 0.0, 1.0)`.
+#[inline]
+pub fn compute_gdp_decay(a_neg_exp: f32, alpha: f32, dt_bias: f32, has_decay_min: bool, decay_min: f32) -> f32 {
+    let mut log_d = a_neg_exp * softplus_one(alpha + dt_bias);
+    if has_decay_min && log_d < decay_min {
+        log_d = decay_min;
+    }
+    clamp_one(expf(log_d), 0.0, 1.0)
+}
+
+/// Order-preserving map from `f32` to `u32` (canonicalizing `-0.0` to `+0.0` and mapping `NaN`
+/// to `0` below `-inf`), enabling exact 32-step integer binary search over GPU score buffers.
+#[inline]
+pub fn f32_to_ord_u32(v: f32) -> u32 {
+    if v.is_nan() {
+        return 0;
+    }
+    let v = if v == 0.0 { 0.0 } else { v };
+    let b = v.to_bits();
+    if (b & 0x8000_0000) != 0 {
+        !b
+    } else {
+        b ^ 0x8000_0000
+    }
+}
+
+/// Inverse of [`f32_to_ord_u32`] for non-NaN ordered `u32` keys.
+#[inline]
+pub fn ord_u32_to_f32(u: u32) -> f32 {
+    let b = if (u & 0x8000_0000) != 0 { u ^ 0x8000_0000 } else { !u };
+    f32::from_bits(b)
+}
+
 #[cfg(test)]
 mod selftest {
     use super::*;
 
     #[test]
-    fn exp_tanh_sqrt_accurate() {
+    fn exp_tanh_sqrt_ln_accurate() {
         for i in -400..=400 {
             let x = i as f32 * 0.1;
             let a = expf(x);
@@ -733,6 +812,21 @@ mod selftest {
             let s = sqrtf(x);
             let sb = (x as f64).sqrt() as f32;
             assert!((s - sb).abs() <= 1e-3 * (1.0 + sb), "sqrt({x}) = {s} vs {sb}");
+        }
+        for &x in &[1e-37f32, 1e-12, 0.01, 0.5, 0.75, 1.0, 1.5, 2.0, core::f32::consts::E, 10.0, 1e12, 1e37] {
+            let got = lnf(x);
+            let want = (x as f64).ln() as f32;
+            assert!((got - want).abs() <= 1e-5 * (1.0 + want.abs()), "ln({x}) = {got} vs {want}");
+        }
+        let ordered = [f32::NAN, f32::NEG_INFINITY, -1e30, -1.0, -1e-30, -0.0, 0.0, 1e-30, 1.0, 1e30, f32::INFINITY];
+        for w in ordered.windows(2) {
+            let u0 = f32_to_ord_u32(w[0]);
+            let u1 = f32_to_ord_u32(w[1]);
+            if w[0] == 0.0 && w[1] == 0.0 {
+                assert_eq!(u0, u1);
+            } else {
+                assert!(u0 < u1, "ord({:?})={u0} not < ord({:?})={u1}", w[0], w[1]);
+            }
         }
     }
 }

@@ -34,6 +34,7 @@ pub struct GenSpec {
     pub params: SamplingParams,
     pub max_tokens: usize,
     pub stop: Vec<String>,
+    pub ignore_eos: bool,
     pub tools: Option<serde_json::Value>,
     pub grammar: Option<GrammarConstraint>,
     pub embed_overrides: Vec<(usize, Arc<Vec<f32>>)>,
@@ -46,12 +47,16 @@ pub fn start(model: &Arc<ModelRuntime>, spec: GenSpec) -> mpsc::UnboundedReceive
     let (tx, rx) = mpsc::unbounded_channel();
     let engine = model.pick_replica();
     let has_grammar = spec.grammar.is_some();
+    let prompt_tokens = spec.prompt.len();
+    let want_logprobs = spec.params.logprobs;
+    let ignore_eos = spec.ignore_eos;
+    let stop_token_ids = if ignore_eos { Vec::new() } else { model.stop_ids.clone() };
     let mut events = engine.generate(GenRequest {
         tenant: spec.tenant,
         prompt: spec.prompt,
         params: spec.params,
         max_tokens: spec.max_tokens,
-        stop_token_ids: model.stop_ids.clone(),
+        stop_token_ids,
         grammar: spec.grammar,
         vocab_pieces: has_grammar.then(|| model.grammar_pieces.clone()),
         special_mask: has_grammar.then(|| model.special_mask.clone()),
@@ -64,6 +69,7 @@ pub fn start(model: &Arc<ModelRuntime>, spec: GenSpec) -> mpsc::UnboundedReceive
         let mut parser = (!spec.raw).then(|| parser_for(&model.arch, spec.tools.as_ref()));
         let mut stops = StopMatcher::new(spec.stop);
         let mut saw_tool = false;
+        let mut emitted_tokens = 0usize;
         let emit = |tx: &mpsc::UnboundedSender<Out>,
                     parser: &mut Option<Box<dyn tllm_core::toolparse::OutputParser>>,
                     text: &str,
@@ -87,23 +93,33 @@ pub fn start(model: &Arc<ModelRuntime>, spec: GenSpec) -> mpsc::UnboundedReceive
         while let Some(ev) = events.recv().await {
             match ev {
                 GenEvent::Token { id, logprob, top } => {
-                    // Stop/EOS tokens end the stream but are not shown.
-                    if model.stop_ids.contains(&id) {
+                    // Stop/EOS tokens end the stream and are not shown unless `ignore_eos` is enabled.
+                    if !ignore_eos && model.stop_ids.contains(&id) {
                         continue;
                     }
-                    if !top.is_empty() || logprob != 0.0 {
+                    emitted_tokens += 1;
+                    if want_logprobs || !top.is_empty() {
                         let _ = tx.send(Out::Logprob {
                             token: tok.decode(&[id], false),
                             logprob,
                             top: top.iter().map(|&(t, l)| (tok.decode(&[t], false), l)).collect(),
                         });
                     }
-                    let text = dec.push(tok, id);
+                    let mut text = dec.push(tok, id);
+                    if ignore_eos && model.stop_ids.contains(&id) && text.is_empty() {
+                        text.push(' ');
+                    }
                     let (safe, hit) = stops.push(&text);
                     emit(&tx, &mut parser, &safe, &mut saw_tool);
                     if hit {
                         drop(events);
-                        finish(&tx, &mut parser, &mut saw_tool, Usage::default(), "stop");
+                        let usage = Usage {
+                            prompt_tokens,
+                            completion_tokens: emitted_tokens,
+                            total_tokens: prompt_tokens + emitted_tokens,
+                            cached_tokens: 0,
+                        };
+                        finish(&tx, &mut parser, &mut saw_tool, usage, "stop");
                         return;
                     }
                 }

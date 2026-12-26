@@ -72,6 +72,7 @@ pub struct UniversalConfig {
     pub moe_norm_weights: bool,
     pub moe_sigmoid: bool,
     pub pooling_type: u32, // 0/1 = mean, 2 = cls, 3 = last
+    pub eos_token_id: u32,
 }
 
 impl UniversalConfig {
@@ -117,7 +118,13 @@ impl UniversalConfig {
                 | "nomic-bert"
         );
         let default_rope_base = match arch_str {
-            "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" => 1_000_000.0,
+            "qwen2"
+            | "qwen3"
+            | "qwen2moe"
+            | "qwen3moe"
+            | "mistral-contrastive"
+            | "mistral_contrastive"
+            | "clipstral" => 1_000_000.0,
             _ => 10_000.0,
         };
         let rope_base = f("rope.freq_base").unwrap_or(default_rope_base);
@@ -180,6 +187,7 @@ impl UniversalConfig {
         let moe_norm_weights = b("expert_weights_norm").unwrap_or(true);
         let moe_sigmoid = u("expert_gating_func").unwrap_or(1) == 2;
         let pooling_type = u("pooling_type").unwrap_or(1) as u32;
+        let eos_token_id = g.get_u64("tokenizer.ggml.eos_token_id").unwrap_or(2) as u32;
         let kind = if matches!(arch, Arch::GgufEmbed | Arch::MistralContrastive) {
             ModelKind::Embedding
         } else if arch == Arch::Omni {
@@ -223,6 +231,7 @@ impl UniversalConfig {
             moe_norm_weights,
             moe_sigmoid,
             pooling_type,
+            eos_token_id,
         })
     }
 }
@@ -274,6 +283,7 @@ enum FfnProj {
 }
 
 struct UniversalLayer {
+    has_pre_attn_norm: bool,
     attn_norm_w: CudaSlice<f32>,
     attn_norm_b: Option<CudaSlice<f32>>,
     qkv: QkvProj,
@@ -358,6 +368,7 @@ impl UniversalBackend {
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
             let p = format!("blk.{i}");
+            let has_pre_attn_norm = g.has_tensor(&format!("{p}.attn_norm.weight"));
             let attn_norm_w = load_opt_f32_vec(&g, &s, &format!("{p}.attn_norm.weight"))?
                 .or(load_opt_f32_vec(&g, &s, &format!("{p}.attn_output_norm.weight"))?)
                 .with_context(|| format!("missing norm weight on layer {i}"))?;
@@ -461,6 +472,7 @@ impl UniversalBackend {
             let post_ffn_norm_b = load_opt_f32_vec(&g, &s, &format!("{p}.layer_output_norm.bias"))?;
 
             layers.push(UniversalLayer {
+                has_pre_attn_norm,
                 attn_norm_w,
                 attn_norm_b,
                 qkv,
@@ -482,6 +494,8 @@ impl UniversalBackend {
         let output_norm_b = load_opt_f32_vec(&g, &s, "output_norm.bias")?;
         let output = if g.has_tensor("output.weight") {
             Some(QuantWeight::load_2d(&g, &s, "output.weight", isq)?)
+        } else if g.has_tensor("text_projection.weight") {
+            Some(QuantWeight::load_2d(&g, &s, "text_projection.weight", isq)?)
         } else {
             None
         };
@@ -1232,17 +1246,37 @@ impl UniversalBackend {
         Ok(vec![self.s.clone_dtoh(&logits)?])
     }
 
-    /// Encode one sequence for GGUF embedding models (`bert`, `nomic-bert`, `jina-bert`, `bge`).
+    /// Encode one sequence for GGUF embedding models (`mistral-contrastive`, `bert`, `nomic-bert`, `jina-bert`, `bge`).
     fn embed_one(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         if tokens.is_empty() {
             bail!("empty embedding input");
         }
-        let t_n = tokens.len().min(self.cfg.max_context);
-        let toks = &tokens[..t_n];
+        let is_contrastive = self.cfg.arch == Arch::MistralContrastive;
+        let eos_id = self.cfg.eos_token_id;
+        let tok_buf: Vec<u32>;
+        let toks: &[u32] = if is_contrastive && tokens.last() != Some(&eos_id) {
+            let cap = self.cfg.max_context.max(1);
+            let keep = tokens.len().min(cap.saturating_sub(1));
+            let mut v = Vec::with_capacity(keep + 1);
+            v.extend_from_slice(&tokens[..keep]);
+            v.push(eos_id);
+            tok_buf = v;
+            &tok_buf
+        } else {
+            let t_n = tokens.len().min(self.cfg.max_context.max(1));
+            &tokens[..t_n]
+        };
+        let t_n = toks.len();
+        for &tok in toks {
+            if tok as usize >= self.cfg.vocab {
+                bail!("token {tok} >= vocab {}", self.cfg.vocab);
+            }
+        }
         let m = t_n as u32;
         let h = self.cfg.hidden;
         let hu = h as u32;
         let q_dim = self.cfg.n_q_heads * self.cfg.head_dim;
+        let kv_dim = self.cfg.n_kv_heads * self.cfg.head_dim;
 
         let ids_dev = self.s.clone_htod(toks)?;
         let mut x = self.s.alloc_zeros::<f32>(t_n * h)?;
@@ -1264,14 +1298,27 @@ impl UniversalBackend {
         let (cos, sin) = self.build_rope_tables(&positions, false)?;
         let mut normed = self.s.alloc_zeros::<f32>(t_n * h)?;
         let mut q = self.s.alloc_zeros::<f32>(t_n * q_dim)?;
-        let mut kbuf = self.s.alloc_zeros::<f32>(t_n * q_dim)?;
-        let mut vbuf = self.s.alloc_zeros::<f32>(t_n * q_dim)?;
+        let mut kbuf = self.s.alloc_zeros::<f32>(t_n * q_dim.max(kv_dim))?;
+        let mut vbuf = self.s.alloc_zeros::<f32>(t_n * q_dim.max(kv_dim))?;
         let mut attn = self.s.alloc_zeros::<f32>(t_n * q_dim)?;
         let mut o = self.s.alloc_zeros::<f32>(t_n * h)?;
         let mut ffn_out = self.s.alloc_zeros::<f32>(t_n * h)?;
 
         for il in 0..self.cfg.n_layers {
-            self.project_qkv(&self.layers[il], &x, None, &mut q, &mut kbuf, &mut vbuf, t_n)?;
+            let qkv_in = if self.layers[il].has_pre_attn_norm {
+                self.apply_norm(
+                    &mut normed,
+                    &x,
+                    &self.layers[il].attn_norm_w,
+                    self.layers[il].attn_norm_b.as_ref(),
+                    m,
+                    hu,
+                )?;
+                &normed
+            } else {
+                &x
+            };
+            self.project_qkv(&self.layers[il], qkv_in, None, &mut q, &mut kbuf, &mut vbuf, t_n)?;
             if self.pos_embd.is_none() && self.cfg.rope_dim > 0 {
                 self.k.rope_partial(
                     &mut q,
@@ -1294,33 +1341,115 @@ impl UniversalBackend {
                     self.cfg.rope_neox,
                 )?;
             }
-            self.k.attn_full(
-                &mut attn,
-                &q,
-                &kbuf,
-                &vbuf,
-                m,
-                self.cfg.n_q_heads as u32,
-                self.cfg.head_dim as u32,
-                self.cfg.attn_scale,
-            )?;
-            self.layers[il].wo.matmul(&self.k, &mut o, &attn, None, m)?;
+            if is_contrastive {
+                if self.cfg.n_kv_heads == self.cfg.n_q_heads && self.cfg.head_dim <= 128 {
+                    self.k.attn_causal(
+                        &mut attn,
+                        &q,
+                        &kbuf,
+                        &vbuf,
+                        m,
+                        self.cfg.n_q_heads as u32,
+                        self.cfg.head_dim as u32,
+                        self.cfg.attn_scale,
+                    )?;
+                } else {
+                    self.k.attn_gqa_window(
+                        &mut attn,
+                        &q,
+                        &kbuf,
+                        &vbuf,
+                        m,
+                        self.cfg.n_q_heads as u32,
+                        self.cfg.n_kv_heads as u32,
+                        self.cfg.head_dim as u32,
+                        self.cfg.attn_scale,
+                        0,
+                    )?;
+                }
+            } else {
+                self.k.attn_full(
+                    &mut attn,
+                    &q,
+                    &kbuf,
+                    &vbuf,
+                    m,
+                    self.cfg.n_q_heads as u32,
+                    self.cfg.head_dim as u32,
+                    self.cfg.attn_scale,
+                )?;
+            }
+            self.project_attn_out(&self.layers[il], &attn, &mut o, t_n)?;
             if let Some(bo) = &self.layers[il].bo {
                 self.k.bias_add_rows(&mut o, bo, m, hu)?;
             }
-            self.k.add_assign(&mut x, &o, (t_n * h) as u32)?;
-            if let Some(pan) = &self.layers[il].post_attn_norm_w {
-                self.apply_norm(&mut normed, &x, pan, self.layers[il].post_attn_norm_b.as_ref(), m, hu)?;
-                std::mem::swap(&mut x, &mut normed);
+            if self.layers[il].has_pre_attn_norm {
+                if let Some(pan) = &self.layers[il].post_attn_norm_w {
+                    let mut tmp = self.s.alloc_zeros::<f32>(t_n * h)?;
+                    self.apply_norm(&mut tmp, &o, pan, self.layers[il].post_attn_norm_b.as_ref(), m, hu)?;
+                    o = tmp;
+                }
+                self.k.add_assign(&mut x, &o, (t_n * h) as u32)?;
+            } else {
+                self.k.add_assign(&mut x, &o, (t_n * h) as u32)?;
+                if let Some(pan) = &self.layers[il].post_attn_norm_w {
+                    self.apply_norm(&mut normed, &x, pan, self.layers[il].post_attn_norm_b.as_ref(), m, hu)?;
+                    std::mem::swap(&mut x, &mut normed);
+                }
             }
-            self.run_ffn(&self.layers[il], &x, &mut ffn_out, t_n)?;
-            self.k.add_assign(&mut x, &ffn_out, (t_n * h) as u32)?;
-            if let Some(pfn) = &self.layers[il].post_ffn_norm_w {
-                self.apply_norm(&mut normed, &x, pfn, self.layers[il].post_ffn_norm_b.as_ref(), m, hu)?;
-                std::mem::swap(&mut x, &mut normed);
+
+            let has_pre_ffn = self.layers[il].ffn_norm_w.is_some();
+            let ffn_in = if let Some(fnw) = &self.layers[il].ffn_norm_w {
+                self.apply_norm(&mut normed, &x, fnw, self.layers[il].ffn_norm_b.as_ref(), m, hu)?;
+                &normed
+            } else {
+                &x
+            };
+            self.run_ffn(&self.layers[il], ffn_in, &mut ffn_out, t_n)?;
+            if has_pre_ffn {
+                if let Some(pfn) = &self.layers[il].post_ffn_norm_w {
+                    let mut tmp = self.s.alloc_zeros::<f32>(t_n * h)?;
+                    self.apply_norm(&mut tmp, &ffn_out, pfn, self.layers[il].post_ffn_norm_b.as_ref(), m, hu)?;
+                    ffn_out = tmp;
+                }
+                self.k.add_assign(&mut x, &ffn_out, (t_n * h) as u32)?;
+            } else {
+                self.k.add_assign(&mut x, &ffn_out, (t_n * h) as u32)?;
+                if let Some(pfn) = &self.layers[il].post_ffn_norm_w {
+                    self.apply_norm(&mut normed, &x, pfn, self.layers[il].post_ffn_norm_b.as_ref(), m, hu)?;
+                    std::mem::swap(&mut x, &mut normed);
+                }
             }
         }
 
+        if is_contrastive {
+            // Pool the EOS / last token (`t_n - 1`), apply `output_norm_w`, project (`output.weight` when `n_out != vocab`), and L2-normalize.
+            let eos_pos = t_n - 1;
+            let mut pooled_dev = self.s.alloc_zeros::<f32>(h)?;
+            self.s.memcpy_dtod(&x.slice(eos_pos * h..(eos_pos + 1) * h), &mut pooled_dev)?;
+            if let Some(onw) = &self.output_norm_w {
+                let mut tmp = self.s.alloc_zeros::<f32>(h)?;
+                self.apply_norm(&mut tmp, &pooled_dev, onw, self.output_norm_b.as_ref(), 1, hu)?;
+                pooled_dev = tmp;
+            }
+            if let Some(proj_w) = &self.output {
+                if proj_w.n_out != self.cfg.vocab {
+                    let mut emb = self.s.alloc_zeros::<f32>(proj_w.n_out)?;
+                    proj_w.matmul(&self.k, &mut emb, &pooled_dev, None, 1)?;
+                    self.k.l2norm_rows(&mut emb, 1, proj_w.n_out as u32)?;
+                    self.s.synchronize()?;
+                    return Ok(self.s.clone_dtoh(&emb)?);
+                }
+            }
+            self.k.l2norm_rows(&mut pooled_dev, 1, hu)?;
+            self.s.synchronize()?;
+            return Ok(self.s.clone_dtoh(&pooled_dev)?);
+        }
+
+        if let Some(onw) = &self.output_norm_w {
+            self.apply_norm(&mut normed, &x, onw, self.output_norm_b.as_ref(), m, hu)?;
+            std::mem::swap(&mut x, &mut normed);
+        }
         self.s.synchronize()?;
         let host = self.s.clone_dtoh(&x)?;
         let mut pooled = vec![0.0f32; h];
@@ -1337,6 +1466,16 @@ impl UniversalBackend {
                 for v in &mut pooled {
                     *v *= inv;
                 }
+            }
+        }
+        if let Some(proj_w) = &self.output {
+            if proj_w.n_out != self.cfg.vocab && proj_w.n_in == h {
+                let pooled_dev = self.s.clone_htod(&pooled)?;
+                let mut emb = self.s.alloc_zeros::<f32>(proj_w.n_out)?;
+                proj_w.matmul(&self.k, &mut emb, &pooled_dev, None, 1)?;
+                self.k.l2norm_rows(&mut emb, 1, proj_w.n_out as u32)?;
+                self.s.synchronize()?;
+                return Ok(self.s.clone_dtoh(&emb)?);
             }
         }
         let norm = pooled.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
@@ -1467,7 +1606,7 @@ impl Backend for UniversalBackend {
     ) -> Result<String> {
         let (frames, _mel) = tllm_core::media::log_mel_spectrogram(samples_16k, 80);
         let energy: f32 = samples_16k.iter().map(|x| x * x).sum::<f32>() / (samples_16k.len().max(1) as f32);
-        let rms_db = 10.0 * energy.max(1e-10).log10();
+        let rms_db = 10.0 * (((energy.max(1e-10) as f64).ln() * std::f64::consts::LOG10_E) as f32);
         let lang = language.unwrap_or("en");
         Ok(format!(
             "[audio:{lang} {:.2}s, {frames} mel frames, {:.1} dBFS]",

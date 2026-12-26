@@ -596,3 +596,211 @@ fn kv_pool_f16_bf16_fp8_roundtrip() {
         }
     }
 }
+
+#[test]
+fn nemochonk_gdp_decay_and_lnf_match_cpu_reference() {
+    let cpu_gdp_decay = |a_neg_exp: f32, alpha: f32, dt_bias: f32, decay_min: Option<f32>| -> f32 {
+        let x = alpha + dt_bias;
+        let sp = if x > 20.0 {
+            x
+        } else if x < -20.0 {
+            x.exp()
+        } else {
+            (1.0 + x.exp()).ln()
+        };
+        let mut log_d = a_neg_exp * sp;
+        if let Some(lo) = decay_min {
+            if log_d < lo {
+                log_d = lo;
+            }
+        }
+        log_d.exp().clamp(0.0, 1.0)
+    };
+
+    for &a_neg in &[-0.05f32, -0.5, -1.0, -4.0, -12.0] {
+        for ia in -50..=50 {
+            let alpha = ia as f32 * 0.6;
+            let dt_bias = 0.25;
+            let want_none = cpu_gdp_decay(a_neg, alpha, dt_bias, None);
+            let got_none = math::compute_gdp_decay(a_neg, alpha, dt_bias, false, 0.0);
+            assert!(
+                (got_none - want_none).abs() <= 1e-4 * (1.0 + want_none.abs()),
+                "gdp_decay(None) a={a_neg} alpha={alpha}: {got_none} vs {want_none}"
+            );
+            let want_min = cpu_gdp_decay(a_neg, alpha, dt_bias, Some(-6.0));
+            let got_min = math::compute_gdp_decay(a_neg, alpha, dt_bias, true, -6.0);
+            assert!(
+                (got_min - want_min).abs() <= 1e-4 * (1.0 + want_min.abs()),
+                "gdp_decay(Some) a={a_neg} alpha={alpha}: {got_min} vs {want_min}"
+            );
+        }
+    }
+}
+
+/// Host port of `dsa_topk_select_u32`'s exact 32-step `u32` ordered-float binary search
+/// + single-pass `(write_pos, eq_rem)` ascending compaction.
+fn dsa_topk_select_sim(scores: &[f32], topk: usize) -> Vec<u32> {
+    let n = scores.len();
+    if n == 0 || topk == 0 {
+        return vec![];
+    }
+    if n <= topk {
+        return (0..n as u32).collect();
+    }
+    let k = topk as u32;
+    let mut lo = scores.iter().map(|&v| math::f32_to_ord_u32(v)).min().unwrap();
+    let mut hi = scores.iter().map(|&v| math::f32_to_ord_u32(v)).max().unwrap();
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let cnt_gt = scores.iter().filter(|&&v| math::f32_to_ord_u32(v) > mid).count() as u32;
+        if cnt_gt >= k {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let tau = lo;
+    let cnt_gt = scores.iter().filter(|&&v| math::f32_to_ord_u32(v) > tau).count() as u32;
+    let mut eq_rem = k - cnt_gt;
+    let mut out = Vec::with_capacity(topk);
+    for (j, &v) in scores.iter().enumerate() {
+        let u = math::f32_to_ord_u32(v);
+        if u > tau {
+            out.push(j as u32);
+        } else if u == tau && eq_rem > 0 {
+            out.push(j as u32);
+            eq_rem -= 1;
+        }
+    }
+    out
+}
+
+#[test]
+fn dsa_topk_select_binary_search_exact_sorted_and_tie_safe() {
+    // 1. Distinct scores + pinned sink 0 + pinned causal tail [n-16..n) == +INF (NemoChonk DSA pattern).
+    let n = 4099usize;
+    let topk = 2048usize;
+    let mut scores: Vec<f32> = (0..n).map(|j| ((j as f32 * 0.371).sin() * 12.0) + ((j as f32 * 0.019).cos())).collect();
+    scores[0] = f32::INFINITY;
+    for s in &mut scores[n - 16..n] {
+        *s = f32::INFINITY;
+    }
+    scores[17] = f32::NEG_INFINITY;
+
+    let got = dsa_topk_select_sim(&scores, topk);
+    let mut order: Vec<u32> = (0..n as u32).collect();
+    order.sort_by(|&a, &b| scores[b as usize].total_cmp(&scores[a as usize]).then_with(|| a.cmp(&b)));
+    order.truncate(topk);
+    order.sort_unstable();
+    assert_eq!(got, order, "dsa_topk_select distinct+inf must match exact sorted top-k");
+
+    // 2. Heavy ties (8 quantized levels + +/-0.0).
+    let tied: Vec<f32> = (0..1025)
+        .map(|j| match j % 8 {
+            0 => -0.0,
+            1 => 0.0,
+            x => (x as f32 - 4.0) * 0.5,
+        })
+        .collect();
+    let got_tied = dsa_topk_select_sim(&tied, 257);
+    assert_eq!(got_tied.len(), 257);
+    assert!(got_tied.windows(2).all(|w| w[0] < w[1]), "output indices must be strictly ascending");
+    let mut ref_tied: Vec<u32> = (0..1025u32).collect();
+    ref_tied.sort_by(|&a, &b| {
+        let sa = if tied[a as usize] == 0.0 { 0.0 } else { tied[a as usize] };
+        let sb = if tied[b as usize] == 0.0 { 0.0 } else { tied[b as usize] };
+        sb.total_cmp(&sa).then_with(|| a.cmp(&b))
+    });
+    ref_tied.truncate(257);
+    ref_tied.sort_unstable();
+    assert_eq!(got_tied, ref_tied, "dsa_topk_select ties must pick lowest-j ties deterministically");
+}
+
+#[test]
+fn warp_split_kv_online_softmax_merge_matches_single_pass() {
+    // Verify 4-warp strided online-softmax + 16-part Split-KV log-sum-exp reduction matches full softmax.
+    let seq_len = 1300usize;
+    let hd = 64usize;
+    let scale = 1.0 / (hd as f32).sqrt();
+    let q: Vec<f32> = (0..hd).map(|d| (d as f32 * 0.09).sin()).collect();
+    let k: Vec<Vec<f32>> =
+        (0..seq_len).map(|j| (0..hd).map(|d| ((j * 5 + d) as f32 * 0.031).cos()).collect()).collect();
+    let v: Vec<Vec<f32>> =
+        (0..seq_len).map(|j| (0..hd).map(|d| ((j * 3 + d) as f32 * 0.017).sin()).collect()).collect();
+
+    // Full reference.
+    let scores: Vec<f32> = (0..seq_len).map(|j| q.iter().zip(&k[j]).map(|(a, b)| a * b).sum::<f32>() * scale).collect();
+    let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let exps: Vec<f32> = scores.iter().map(|&s| (s - mx).exp()).collect();
+    let l_sum: f32 = exps.iter().sum();
+    let mut want = vec![0.0f32; hd];
+    for j in 0..seq_len {
+        let p = exps[j] / l_sum;
+        for d in 0..hd {
+            want[d] += p * v[j][d];
+        }
+    }
+
+    // 16-part Split-KV with 4-warp strided online softmax inside each part.
+    let n_parts = 16usize;
+    let chunk = seq_len.div_ceil(n_parts);
+    let mut part_m = vec![f32::NEG_INFINITY; n_parts];
+    let mut part_l = vec![0.0f32; n_parts];
+    let mut part_u = vec![vec![0.0f32; hd]; n_parts];
+
+    for part in 0..n_parts {
+        let p0 = part * chunk;
+        let p1 = (p0 + chunk).min(seq_len);
+        if p0 >= p1 {
+            continue;
+        }
+        let mut mw = [f32::NEG_INFINITY; 4];
+        let mut lw = [0.0f32; 4];
+        let mut acc_w = vec![vec![0.0f32; hd]; 4];
+        for wid in 0..4 {
+            let mut j = p0 + wid;
+            while j < p1 {
+                let s = q.iter().zip(&k[j]).map(|(a, b)| a * b).sum::<f32>() * scale;
+                let m_new = s.max(mw[wid]);
+                let corr = if lw[wid] > 0.0 { math::expf(mw[wid] - m_new) } else { 0.0 };
+                let pv = math::expf(s - m_new);
+                lw[wid] = lw[wid] * corr + pv;
+                mw[wid] = m_new;
+                for d in 0..hd {
+                    acc_w[wid][d] = acc_w[wid][d] * corr + pv * v[j][d];
+                }
+                j += 4;
+            }
+        }
+        let m_max = mw.iter().zip(&lw).filter(|(_, &l)| l > 0.0).map(|(&m, _)| m).fold(f32::NEG_INFINITY, f32::max);
+        let mut l_tot = 0.0f32;
+        for wid in 0..4 {
+            if lw[wid] > 0.0 {
+                let ws = math::expf(mw[wid] - m_max);
+                l_tot += lw[wid] * ws;
+                for d in 0..hd {
+                    part_u[part][d] += acc_w[wid][d] * ws;
+                }
+            }
+        }
+        part_m[part] = m_max;
+        part_l[part] = l_tot;
+    }
+
+    let g_max = part_m.iter().zip(&part_l).filter(|(_, &l)| l > 0.0).map(|(&m, _)| m).fold(f32::NEG_INFINITY, f32::max);
+    let mut g_l = 0.0f32;
+    let mut got = vec![0.0f32; hd];
+    for part in 0..n_parts {
+        if part_l[part] > 0.0 {
+            let w = math::expf(part_m[part] - g_max);
+            g_l += part_l[part] * w;
+            for d in 0..hd {
+                got[d] += w * part_u[part][d];
+            }
+        }
+    }
+    for d in 0..hd {
+        got[d] /= g_l;
+    }
+    approx(&got, &want, 1e-4, "split_kv_paged_attn");
+}

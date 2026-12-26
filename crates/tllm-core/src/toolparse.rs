@@ -217,6 +217,65 @@ const G_ENDS: [&str; 4] = ["<|eom|>", "<|eot|>", "<|call|>", "<|end|>"];
 const G_CALLS_OPEN: &str = "<atem:function_calls>";
 const G_CALLS_CLOSE: &str = "</atem:function_calls>";
 
+fn is_glimmer_role(w: &str) -> bool {
+    matches!(w, "assistant" | "user" | "system" | "developer" | "tool")
+}
+
+fn is_valid_glimmer_header(raw: &str) -> bool {
+    if raw.len() > 128 || raw.contains('\n') || G_ENDS.iter().any(|e| raw.contains(e)) {
+        return false;
+    }
+    let trimmed = raw.trim_start_matches([' ', '\t', '\r']);
+    let body = trimmed.strip_prefix(G_START).unwrap_or(trimmed);
+    if body.contains(G_START) {
+        return false;
+    }
+    body.split_whitespace().all(|w| is_glimmer_role(w) || w.contains('=') || w.starts_with("<|channel|>"))
+}
+
+fn is_glimmer_header_prefix(buf: &str) -> bool {
+    if buf.len() > 128 || buf.contains('\n') || G_ENDS.iter().any(|e| buf.contains(e)) {
+        return false;
+    }
+    let lead_ws = buf.bytes().take_while(|b| matches!(b, b' ' | b'\t' | b'\r')).count();
+    let trimmed = &buf[lead_ws..];
+    if trimmed.is_empty() {
+        return lead_ws <= 2;
+    }
+    if G_START.starts_with(trimmed) || G_MSG.starts_with(trimmed) {
+        return true;
+    }
+    let body = trimmed.strip_prefix(G_START).unwrap_or(trimmed);
+    if body.is_empty() {
+        return true;
+    }
+    // Strip a trailing partial `<|message|>` or `<|channel|>` prefix if present.
+    let hold = held_suffix(body, &[G_MSG, "<|channel|>"]);
+    let core = &body[..body.len() - hold];
+    if core.is_empty() {
+        return true;
+    }
+    let ends_ws = core.ends_with([' ', '\t', '\r']);
+    let words: Vec<&str> = core.split_whitespace().collect();
+    for (idx, &w) in words.iter().enumerate() {
+        let is_last_partial = idx + 1 == words.len() && !ends_ws;
+        let ok = if is_last_partial {
+            is_glimmer_role(w)
+                || w.contains('=')
+                || w.starts_with("<|channel|>")
+                || ["assistant", "user", "system", "developer", "tool", "to=", "channel=", "constrain=", "<|channel|>"]
+                    .iter()
+                    .any(|cand| cand.starts_with(w))
+        } else {
+            is_glimmer_role(w) || w.contains('=') || w.starts_with("<|channel|>")
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
 impl GlimmerParser {
     pub fn new(tools: Option<Value>) -> Self {
         // Generation begins right after the template's "<|start|>assistant".
@@ -281,25 +340,55 @@ impl GlimmerParser {
         loop {
             match self.state {
                 GState::Header => {
+                    // Strip any unexpected leading end-of-message / end-of-turn markers (e.g. `ignore_eos = true`).
+                    if let Some(&m) = G_ENDS.iter().find(|&&m| self.buf.starts_with(m)) {
+                        self.buf.drain(..m.len());
+                        continue;
+                    }
+                    // If an end marker appears before `<|message|>`, flush the plain text preceding it.
+                    let first_end = find_marker(&self.buf, &G_ENDS);
+                    let first_msg = self.buf.find(G_MSG);
+                    if let Some((pe, ei)) = first_end {
+                        if first_msg.is_none_or(|pm| pe < pm) {
+                            let before = self.buf[..pe].to_string();
+                            push_text(out, false, &before);
+                            self.buf.drain(..pe + G_ENDS[ei].len());
+                            continue;
+                        }
+                    }
                     // Tolerate a model that skips the header and writes text directly.
-                    match self.buf.find(G_MSG) {
+                    match first_msg {
                         Some(p) => {
-                            let header = self.buf[..p].replace(G_START, "");
-                            let recipient = header
-                                .split_whitespace()
-                                .find_map(|w| w.strip_prefix("to="))
-                                .unwrap_or("user")
-                                .to_string();
-                            self.buf.drain(..p + G_MSG.len());
-                            self.state = GState::Body { reasoning: recipient == "self" };
+                            if is_valid_glimmer_header(&self.buf[..p]) {
+                                let header = self.buf[..p].replace(G_START, "");
+                                let recipient = header
+                                    .split_whitespace()
+                                    .find_map(|w| w.strip_prefix("to="))
+                                    .unwrap_or("user")
+                                    .to_string();
+                                self.buf.drain(..p + G_MSG.len());
+                                self.state = GState::Body { reasoning: recipient == "self" };
+                            } else if let Some(gs) = self.buf[..p].find(G_START) {
+                                if gs > 0 {
+                                    let before = self.buf[..gs].to_string();
+                                    push_text(out, false, &before);
+                                    self.buf.drain(..gs);
+                                } else {
+                                    self.buf.drain(..G_START.len());
+                                    self.state = GState::Body { reasoning: false };
+                                }
+                            } else {
+                                let before = self.buf[..p].to_string();
+                                push_text(out, false, &before);
+                                self.buf.drain(..p + G_MSG.len());
+                                self.state = GState::Body { reasoning: false };
+                            }
                         }
                         None => {
-                            if eof
-                                || (self.buf.len() > 256
-                                    && !self.buf.contains(G_START)
-                                    && !self.buf.trim_start().starts_with("assistant")
-                                    && !self.buf.trim_start().starts_with("to="))
-                            {
+                            if eof || !is_glimmer_header_prefix(&self.buf) {
+                                if self.buf.starts_with(G_START) {
+                                    self.buf.drain(..G_START.len());
+                                }
                                 self.state = GState::Body { reasoning: false };
                                 continue;
                             }
@@ -860,6 +949,33 @@ mod tests {
         let (c, r, _) = collapse(feed(&mut GlimmerParser::new(None), " to=user<|message|>Hello there.<|eot|>", 3));
         assert_eq!(c, "Hello there.");
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn glimmer_ignore_eos_unexpected_eot_streams_without_swallowing() {
+        let tail = "Continuation text without a Glimmer header that exceeds 260 characters: ".repeat(5);
+        let s =
+            format!(" to=user<|message|>First answer.<|eot|><|eot|>{tail}<|start|>assistant to=user<|message|>Second.");
+        for chunk in [1, 3, 17, 1000] {
+            let mut p = GlimmerParser::new(None);
+            // Verify streaming emits chunks well before 256 chars after `<|eot|>`!
+            let mut streamed_before_finish = String::new();
+            let chars: Vec<char> = s.chars().collect();
+            for c in chars.chunks(chunk) {
+                for d in p.push(&c.iter().collect::<String>()) {
+                    if let Delta::Content(txt) = d {
+                        streamed_before_finish.push_str(&txt);
+                    }
+                }
+            }
+            assert!(streamed_before_finish.contains("Continuation text"), "chunk={chunk}");
+            for d in p.finish() {
+                if let Delta::Content(txt) = d {
+                    streamed_before_finish.push_str(&txt);
+                }
+            }
+            assert_eq!(streamed_before_finish, format!("First answer.{tail}Second."), "chunk={chunk}");
+        }
     }
 
     #[test]

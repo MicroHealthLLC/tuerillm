@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::grammar::GrammarConstraint;
 use crate::kv::{BlockManager, SeqId};
 use crate::ngram::propose_ngram;
-use crate::sampler::{sample, Rng, SamplingParams};
+use crate::sampler::{sample, Rng, Sampled, SamplingParams};
 use crate::scheduler::{NewSeq, SchedConfig, Scheduler};
 
 #[derive(Debug, Clone)]
@@ -58,6 +58,12 @@ pub struct ForwardItem {
     pub embed_overrides: Vec<(usize, Arc<Vec<f32>>)>,
 }
 
+#[derive(Debug, Clone)]
+pub enum StepLogits {
+    Full(Vec<f32>),
+    GreedyToken(u32),
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct BackendInfo {
     pub num_kv_blocks: usize,
@@ -71,6 +77,9 @@ pub struct BackendInfo {
 pub trait Backend: Send {
     fn info(&self) -> BackendInfo;
     fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>>;
+    fn forward_step(&mut self, items: &[ForwardItem], _fast_greedy: &[bool]) -> Result<Vec<StepLogits>> {
+        Ok(self.forward(items)?.into_iter().map(StepLogits::Full).collect())
+    }
     fn embed(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>>;
     /// Propose up to `max_draft` candidate future tokens using a model-native draft (`DFlash` / `MTP`).
     fn propose_draft(&mut self, _seq: SeqId, _tokens: &[u32], _max_draft: usize) -> Result<Vec<u32>> {
@@ -310,11 +319,13 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                             }
                             let id = next_id.fetch_add(1, Ordering::Relaxed);
                             let max_new = req.max_tokens.min(info.max_context - req.prompt.len());
+                            let prefix_limit = req.embed_overrides.iter().map(|&(pos, _)| pos).min();
                             sched.add(NewSeq {
                                 id,
                                 tenant: req.tenant.clone(),
                                 prompt: req.prompt.clone(),
                                 max_new_tokens: max_new,
+                                prefix_cache_limit: prefix_limit,
                             });
                             let seed = req
                                 .params
@@ -365,6 +376,9 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                     seqs.remove(&id);
                 }
                 let step = sched.schedule();
+                for &ev in &step.preempted {
+                    backend.release(ev);
+                }
                 st.preemptions.fetch_add(step.preempted.len() as u64, Ordering::Relaxed);
                 if step.is_empty() {
                     if sched.waiting() > 0 && sched.running() == 0 {
@@ -376,18 +390,34 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                     }
                     continue;
                 }
-                let mut items = Vec::with_capacity(step.decode.len() + step.prefill.len());
+                let is_fast_greedy = |need_logits: bool, c: &SeqCtx| -> bool {
+                    need_logits
+                        && c.grammar.is_none()
+                        && (c.req.params.temperature <= 1e-5 || c.req.params.top_k == 1)
+                        && !c.req.params.logprobs
+                        && c.req.params.top_logprobs == 0
+                        && c.req.params.presence_penalty == 0.0
+                        && c.req.params.frequency_penalty == 0.0
+                        && c.req.params.repetition_penalty == 1.0
+                        && c.req.params.logit_bias.is_empty()
+                };
+                let mut decode_items = Vec::with_capacity(step.decode.len());
+                let mut decode_greedy = Vec::with_capacity(step.decode.len());
                 for &id in &step.decode {
                     let c = &seqs[&id];
-                    items.push(ForwardItem {
+                    let it = ForwardItem {
                         seq: id,
                         tokens: vec![*c.tokens.last().unwrap()],
                         start_pos: c.tokens.len() - 1,
                         block_table: sched.kv.block_table(id).unwrap_or(&[]).to_vec(),
                         need_logits: true,
                         embed_overrides: vec![],
-                    });
+                    };
+                    decode_greedy.push(is_fast_greedy(it.need_logits, c));
+                    decode_items.push(it);
                 }
+                let mut prefill_items = Vec::with_capacity(step.prefill.len());
+                let mut prefill_greedy = Vec::with_capacity(step.prefill.len());
                 for ch in &step.prefill {
                     let c = seqs.get_mut(&ch.seq).unwrap();
                     if ch.start > 0 && c.cached == 0 && ch.start == ch.start / info.block_size * info.block_size {
@@ -401,44 +431,87 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                         .filter(|&&(pos, _)| pos >= ch.start && pos < chunk_end)
                         .map(|(pos, emb)| (pos - ch.start, emb.clone()))
                         .collect();
-                    items.push(ForwardItem {
+                    let it = ForwardItem {
                         seq: ch.seq,
                         tokens: c.tokens[ch.start..chunk_end].to_vec(),
                         start_pos: ch.start,
                         block_table: sched.kv.block_table(ch.seq).unwrap_or(&[]).to_vec(),
                         need_logits: ch.last,
                         embed_overrides,
-                    });
+                    };
+                    prefill_greedy.push(is_fast_greedy(it.need_logits, c));
+                    prefill_items.push(it);
                 }
-                let logits = match backend.forward(&items) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        tracing::error!("forward failed: {e:#}");
-                        for it in &items {
-                            if let Some(c) = seqs.remove(&it.seq) {
-                                let _ = c.tx.send(GenEvent::Error(format!("inference error: {e}")));
-                            }
-                            sched.finish(it.seq);
-                            backend.release(it.seq);
+                let mut ran_step = false;
+                let decode_logits = if !decode_items.is_empty() {
+                    match backend.forward_step(&decode_items, &decode_greedy) {
+                        Ok(l) => {
+                            ran_step = true;
+                            l
                         }
-                        continue;
+                        Err(e) => {
+                            tracing::error!("decode forward failed: {e:#}");
+                            for it in &decode_items {
+                                if let Some(c) = seqs.remove(&it.seq) {
+                                    let _ = c.tx.send(GenEvent::Error(format!("inference error: {e}")));
+                                }
+                                sched.finish(it.seq);
+                                backend.release(it.seq);
+                            }
+                            Vec::new()
+                        }
                     }
+                } else {
+                    Vec::new()
                 };
-                st.steps.fetch_add(1, Ordering::Relaxed);
-                for ch in &step.prefill {
-                    sched.prefill_done(ch);
-                    st.prompt_tokens.fetch_add(ch.len as u64, Ordering::Relaxed);
-                }
-                let mut li = logits.into_iter();
-                for it in items.iter().filter(|i| i.need_logits) {
-                    let Some(mut row) = li.next() else { break };
-                    let Some(c) = seqs.get_mut(&it.seq) else { continue };
-                    if let (Some(g), Some(pieces), Some(smask)) = (&c.grammar, &c.req.vocab_pieces, &c.req.special_mask)
-                    {
-                        g.mask_logits(pieces, smask, &c.req.stop_token_ids, &mut row);
+                let prefill_logits = if !prefill_items.is_empty() {
+                    match backend.forward_step(&prefill_items, &prefill_greedy) {
+                        Ok(l) => {
+                            ran_step = true;
+                            for ch in &step.prefill {
+                                sched.prefill_done(ch);
+                                st.prompt_tokens.fetch_add(ch.len as u64, Ordering::Relaxed);
+                            }
+                            l
+                        }
+                        Err(e) => {
+                            tracing::error!("prefill forward failed: {e:#}");
+                            for it in &prefill_items {
+                                if let Some(c) = seqs.remove(&it.seq) {
+                                    let _ = c.tx.send(GenEvent::Error(format!("inference error: {e}")));
+                                }
+                                sched.finish(it.seq);
+                                backend.release(it.seq);
+                            }
+                            Vec::new()
+                        }
                     }
-                    let hist = &c.tokens[c.prompt_len..];
-                    let s = sample(&mut row, &c.req.params, hist, &mut c.rng);
+                } else {
+                    Vec::new()
+                };
+                if !ran_step {
+                    continue;
+                }
+                st.steps.fetch_add(1, Ordering::Relaxed);
+                let emitted_pairs = decode_items
+                    .iter()
+                    .filter(|i| i.need_logits)
+                    .zip(decode_logits)
+                    .chain(prefill_items.iter().filter(|i| i.need_logits).zip(prefill_logits));
+                for (it, step_out) in emitted_pairs {
+                    let Some(c) = seqs.get_mut(&it.seq) else { continue };
+                    let s = match step_out {
+                        StepLogits::GreedyToken(tok) => Sampled { token: tok, logprob: 0.0, top: vec![] },
+                        StepLogits::Full(mut row) => {
+                            if let (Some(g), Some(pieces), Some(smask)) =
+                                (&c.grammar, &c.req.vocab_pieces, &c.req.special_mask)
+                            {
+                                g.mask_logits(pieces, smask, &c.req.stop_token_ids, &mut row);
+                            }
+                            let hist = &c.tokens[c.prompt_len..];
+                            sample(&mut row, &c.req.params, hist, &mut c.rng)
+                        }
+                    };
                     if let (Some(g), Some(pieces)) = (&mut c.grammar, &c.req.vocab_pieces) {
                         if !c.req.stop_token_ids.contains(&s.token) {
                             if let Some(piece) = pieces.get(s.token as usize) {
@@ -821,6 +894,127 @@ mod tests {
             }
             // Lossless guarantee: output MUST equal [14, 15, ..., 25] regardless of draft hit or mismatch!
             assert_eq!(toks, (14..26).collect::<Vec<u32>>(), "corrupt={corrupt}");
+        }
+    }
+
+    #[tokio::test]
+    async fn splits_decode_and_prefill_batches_and_uses_fast_greedy() {
+        use std::sync::Mutex;
+        type BatchTrace = Vec<(Vec<usize>, Vec<bool>)>;
+        let recorded: Arc<Mutex<BatchTrace>> = Arc::new(Mutex::new(Vec::new()));
+        let rec = recorded.clone();
+        struct SplitSpyBackend {
+            inner: MockBackend,
+            rec: Arc<Mutex<BatchTrace>>,
+        }
+        impl Backend for SplitSpyBackend {
+            fn info(&self) -> BackendInfo {
+                self.inner.info()
+            }
+            fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+                self.inner.forward(items)
+            }
+            fn forward_step(&mut self, items: &[ForwardItem], fast_greedy: &[bool]) -> Result<Vec<StepLogits>> {
+                assert_eq!(items.len(), fast_greedy.len());
+                // Decode items always have tokens.len() == 1 and start_pos > 0; never mix decode and multi-token prefill!
+                let lens: Vec<usize> = items.iter().map(|i| i.tokens.len()).collect();
+                let has_decode = items.iter().any(|i| i.tokens.len() == 1 && i.start_pos > 0 && i.need_logits);
+                let has_multi_prefill = items.iter().any(|i| i.tokens.len() > 1);
+                assert!(!(has_decode && has_multi_prefill), "mixed decode & prefill in one call: {lens:?}");
+                self.rec.lock().unwrap().push((lens, fast_greedy.to_vec()));
+                Ok(items
+                    .iter()
+                    .zip(fast_greedy.iter())
+                    .filter(|(it, _)| it.need_logits)
+                    .map(|(it, &fg)| {
+                        let next = (*it.tokens.last().unwrap() as usize + 1) % self.inner.info.vocab;
+                        if fg {
+                            StepLogits::GreedyToken(next as u32)
+                        } else {
+                            let mut row = vec![0.0f32; self.inner.info.vocab];
+                            row[next] = 20.0;
+                            StepLogits::Full(row)
+                        }
+                    })
+                    .collect())
+            }
+            fn embed(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+                self.inner.embed(inputs)
+            }
+        }
+
+        let h = spawn(
+            Box::new(SplitSpyBackend { inner: MockBackend::new(256), rec }),
+            EngineOptions { max_batch_tokens: 16, max_seqs: 8, prefix_cache: false, ..Default::default() },
+            "split-spy",
+        );
+        let mut rx1 = h.generate(GenRequest {
+            tenant: "a".into(),
+            prompt: vec![1, 2, 3, 4],
+            params: SamplingParams { temperature: 0.0, ..Default::default() },
+            max_tokens: 4,
+            stop_token_ids: vec![],
+            grammar: None,
+            vocab_pieces: None,
+            special_mask: None,
+            embed_overrides: vec![],
+        });
+        // Wait for rx1 to enter decode, then submit a multi-chunk prefill request concurrently!
+        let first_tok = rx1.recv().await.unwrap();
+        assert!(matches!(first_tok, GenEvent::Token { id: 5, logprob: lp, .. } if lp == 0.0));
+        let mut rx2 = h.generate(GenRequest {
+            tenant: "b".into(),
+            prompt: (10..40).collect(),
+            params: SamplingParams { temperature: 0.0, logprobs: true, ..Default::default() },
+            max_tokens: 2,
+            stop_token_ids: vec![],
+            grammar: None,
+            vocab_pieces: None,
+            special_mask: None,
+            embed_overrides: vec![],
+        });
+        while !matches!(rx1.recv().await.unwrap(), GenEvent::Done { .. }) {}
+        let mut saw_neg_lp = false;
+        while let Some(ev) = rx2.recv().await {
+            match ev {
+                GenEvent::Token { logprob, .. } => saw_neg_lp |= logprob < 0.0,
+                GenEvent::Done { .. } => break,
+                GenEvent::Error(e) => panic!("{e}"),
+            }
+        }
+        assert!(saw_neg_lp, "logprobs=true must take Full path and compute negative logprob");
+        let calls = recorded.lock().unwrap();
+        assert!(calls.iter().any(|(_, fg)| fg.iter().any(|&b| b)), "greedy request must set fast_greedy=true");
+    }
+
+    #[tokio::test]
+    async fn multimodal_embed_overrides_never_collide_in_prefix_cache() {
+        let h = spawn(
+            Box::new(MockBackend::new(256)),
+            EngineOptions { max_batch_tokens: 64, max_seqs: 4, prefix_cache: true, ..Default::default() },
+            "mm-cache",
+        );
+        // 32-token shared system prompt (2 blocks of 16) + 16 [IMG] tokens at 32..48 + 4 query tokens at 48..52.
+        let prompt: Vec<u32> = (0..52).collect();
+        let overrides: Vec<(usize, Arc<Vec<f32>>)> = (32..48).map(|p| (p, Arc::new(vec![1.0f32; 8]))).collect();
+        for expected_cached in [0usize, 32usize] {
+            let mut rx = h.generate(GenRequest {
+                tenant: "a".into(),
+                prompt: prompt.clone(),
+                params: SamplingParams { temperature: 0.0, ..Default::default() },
+                max_tokens: 1,
+                stop_token_ids: vec![],
+                grammar: None,
+                vocab_pieces: None,
+                special_mask: None,
+                embed_overrides: overrides.clone(),
+            });
+            while let Some(ev) = rx.recv().await {
+                if let GenEvent::Done { cached_tokens, .. } = ev {
+                    assert_eq!(cached_tokens, expected_cached, "only blocks strictly before pos=32 may cache");
+                    break;
+                }
+            }
         }
     }
 }

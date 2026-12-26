@@ -30,6 +30,7 @@ use tllm_tools::{ToolDef, ToolInvoker};
 use tokio::sync::mpsc;
 
 use crate::gen::{self, GenSpec, Out, Usage};
+pub use crate::healthz;
 use crate::{AppState, ModelRuntime, Tenant, TenantAuth};
 
 const MAX_TOOL_ROUNDS: usize = 16;
@@ -166,6 +167,7 @@ pub struct ChatRequest {
     pub repetition_penalty: Option<f32>,
     pub seed: Option<u64>,
     pub stop: Option<StopField>,
+    pub ignore_eos: Option<bool>,
     pub n: Option<u32>,
     pub tools: Option<Vec<Value>>,
     pub tool_choice: Option<Value>,
@@ -182,6 +184,9 @@ pub struct ChatRequest {
     /// OpenAI Omni audio output options, e.g. `{"voice": "alloy", "format": "wav"}`.
     pub audio: Option<Value>,
 }
+
+/// Shared generation request parameters across `/v1/chat/completions` and `/v1/completions`.
+pub type GenCommon = ChatRequest;
 
 fn sampling(r: &ChatRequest) -> Result<SamplingParams, ApiError> {
     let mut p = SamplingParams::default();
@@ -200,7 +205,8 @@ fn sampling(r: &ChatRequest) -> Result<SamplingParams, ApiError> {
     p.frequency_penalty = r.frequency_penalty.unwrap_or(0.0);
     p.repetition_penalty = r.repetition_penalty.unwrap_or(1.0);
     p.seed = r.seed;
-    if r.logprobs == Some(true) {
+    p.logprobs = r.logprobs.unwrap_or(false) || r.top_logprobs.unwrap_or(0) > 0;
+    if p.logprobs {
         p.top_logprobs = r.top_logprobs.unwrap_or(0).min(20);
     }
     if let Some(b) = &r.logit_bias {
@@ -412,6 +418,7 @@ pub async fn chat_completions(
         ));
     }
     let params = sampling(&req)?;
+    let ignore_eos = req.ignore_eos.unwrap_or(false);
     let stop = req.stop.map(StopField::into_vec).unwrap_or_default();
     let tool_none = req.tool_choice.as_ref().and_then(Value::as_str) == Some("none");
     let has_mcp_req =
@@ -565,7 +572,7 @@ pub async fn chat_completions(
             }
         }
     }
-    let want_logprobs = req.logprobs == Some(true);
+    let want_logprobs = params.logprobs;
     let server = Arc::new(server);
 
     let mk_chunk = {
@@ -604,6 +611,7 @@ pub async fn chat_completions(
                     params: params.clone(),
                     max_tokens,
                     stop: stop.clone(),
+                    ignore_eos,
                     tools: opts.tools.clone(),
                     grammar: grammar.clone(),
                     embed_overrides: if round == 0 { initial_embed_overrides.clone() } else { vec![] },
@@ -649,6 +657,7 @@ pub async fn chat_completions(
                 params: p,
                 max_tokens,
                 stop: stop.clone(),
+                ignore_eos,
                 tools: opts.tools.clone(),
                 grammar: grammar.clone(),
                 embed_overrides: initial_embed_overrides.clone(),
@@ -704,6 +713,7 @@ pub async fn chat_completions(
             params: params.clone(),
             max_tokens,
             stop: stop.clone(),
+            ignore_eos,
             tools: opts.tools.clone(),
             grammar: grammar.clone(),
             embed_overrides: if round == 0 { initial_embed_overrides.clone() } else { vec![] },
@@ -854,6 +864,7 @@ pub async fn completions(
         .min(cap)
         .min(model.max_context.saturating_sub(prompt.len()));
     let stop = req.rest.stop.map(StopField::into_vec).unwrap_or_default();
+    let ignore_eos = req.rest.ignore_eos.unwrap_or(false);
     let id = format!("cmpl-{}", uuid::Uuid::new_v4().simple());
     let created = now();
     let spec = GenSpec {
@@ -862,6 +873,7 @@ pub async fn completions(
         params,
         max_tokens,
         stop,
+        ignore_eos,
         tools: None,
         grammar,
         embed_overrides: vec![],
@@ -869,6 +881,7 @@ pub async fn completions(
     };
     let mut rx = gen::start(&model, spec);
     if req.rest.stream {
+        let include_usage = req.rest.stream_options.map(|o| o.include_usage).unwrap_or(false);
         let (tx, out) = mpsc::unbounded_channel::<Value>();
         let name = model.name.clone();
         let st2 = st.clone();
@@ -883,6 +896,9 @@ pub async fn completions(
                     Out::Done(u, r) => {
                         st2.record_tokens(&tname, u.total_tokens as u64);
                         let _ = tx.send(chunk("", Some(r)));
+                        if include_usage {
+                            let _ = tx.send(json!({"id": id, "object": "text_completion", "created": created, "model": name, "choices": [], "usage": usage_json(&u)}));
+                        }
                     }
                     Out::Error(e) => {
                         let _ = tx.send(json!({"error": {"message": e}}));
@@ -1055,6 +1071,7 @@ pub struct ResponsesRequest {
     pub max_output_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    pub ignore_eos: Option<bool>,
     pub text: Option<Value>,
 }
 
@@ -1104,6 +1121,7 @@ pub async fn responses(
         params,
         max_tokens,
         stop: vec![],
+        ignore_eos: req.ignore_eos.unwrap_or(false),
         tools: None,
         grammar,
         embed_overrides: vec![],

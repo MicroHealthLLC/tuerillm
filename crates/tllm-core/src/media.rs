@@ -209,7 +209,7 @@ pub fn log_mel_spectrogram(samples_16k: &[f32], n_mels: usize) -> (usize, Vec<f3
             for k in 0..N_FREQ {
                 energy += frow[k] * mag_sq[k];
             }
-            let lv = energy.max(1e-10).log10();
+            let lv = ((energy.max(1e-10) as f64).ln() * std::f64::consts::LOG10_E) as f32;
             if lv > max_log {
                 max_log = lv;
             }

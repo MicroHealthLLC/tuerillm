@@ -101,6 +101,37 @@ fn reserve_bytes(spec: &ModelSpec) -> u64 {
     base + spec.vocab as u64 * 4 * 256 // fp32 logits for a 256-seq batch
 }
 
+/// Per-GPU KV + recurrent state bytes required for one sequence of `tokens` across TP/EP degree `k`.
+/// For `Arch::NemoChonk` MQA (`kv_heads <= 1`), the single KV head and FP8 DSA Lightning Indexer
+/// keys are replicated on every GPU rather than divided by `k`.
+fn per_gpu_seq_kv(spec: &ModelSpec, tokens: u64, kv_dtype_bytes: u64, k: usize) -> u64 {
+    if k <= 1 {
+        return spec.seq_cache_bytes(tokens, kv_dtype_bytes).max(1);
+    }
+    if spec.arch == crate::arch::Arch::NemoChonk {
+        return spec
+            .layers
+            .iter()
+            .map(|l| match &l.mixer {
+                crate::arch::Mixer::Attention { shares_kv: true, .. } => 0,
+                crate::arch::Mixer::Attention { kv_heads, head_dim, window, indexer_dim, .. } => {
+                    let t = window.map_or(tokens, |w| tokens.min(w as u64));
+                    let kv = 2 * *kv_heads as u64 * *head_dim as u64 * kv_dtype_bytes;
+                    let idx = *indexer_dim as u64;
+                    if *kv_heads <= 1 {
+                        t * (kv + idx)
+                    } else {
+                        t * (kv / k as u64 + idx)
+                    }
+                }
+                crate::arch::Mixer::Linear { state_bytes } => *state_bytes / k as u64,
+            })
+            .sum::<u64>()
+            .max(1);
+    }
+    (spec.seq_cache_bytes(tokens, kv_dtype_bytes) / k as u64).max(1)
+}
+
 pub fn plan(inp: &PlanInput) -> Result<Plan, PlanError> {
     let gpus: Vec<&GpuInfo> = inp.gpus.iter().filter(|g| g.supported()).collect();
     if gpus.is_empty() {
@@ -113,11 +144,16 @@ pub fn plan(inp: &PlanInput) -> Result<Plan, PlanError> {
     let one_seq = spec.seq_cache_bytes(inp.context, inp.kv_dtype_bytes).max(1);
     let dense_bytes = spec.weight_bytes - spec.routed_expert_bytes;
     let is_moe = spec.moe.is_some() && spec.routed_expert_bytes > 0;
+    let replicated_mqa = spec.arch == crate::arch::Arch::NemoChonk
+        && spec.layers.iter().all(
+            |l| !matches!(l.mixer, crate::arch::Mixer::Attention { kv_heads, shares_kv: false, .. } if kv_heads > 1),
+        );
     let mut notes = vec![];
 
     let n = gpus.len();
     let fits_one = spec.weight_bytes + one_seq <= min_budget;
-    let fits_k = |k: usize, per_gpu: u64| per_gpu + one_seq / k as u64 <= min_budget;
+    let fits_k =
+        |k: usize, per_gpu: u64| per_gpu + per_gpu_seq_kv(spec, inp.context, inp.kv_dtype_bytes, k) <= min_budget;
     // Group sizes are powers of two so heads, KV heads and experts split evenly.
     let smallest = |f: &dyn Fn(usize) -> bool| [1usize, 2, 4, 8, 16].into_iter().filter(|&k| k <= n).find(|&k| f(k));
 
@@ -222,12 +258,19 @@ pub fn plan(inp: &PlanInput) -> Result<Plan, PlanError> {
     };
     let all_used = if matches!(strategy, Strategy::DataParallel { .. }) { used } else { used * replicas };
     let used_gpus = &gpus[..used];
-    let kv_bytes: u64 = match strategy {
+    let per_gpu_room: u64 = match strategy {
         Strategy::DataParallel { .. } => budget(used_gpus[0]).saturating_sub(spec.weight_bytes),
+        _ => used_gpus.iter().zip(&weights_per_gpu).map(|(g, w)| budget(g).saturating_sub(*w)).min().unwrap_or(0),
+    };
+    let kv_degree = if matches!(strategy, Strategy::DataParallel { .. }) { 1 } else { used };
+    let kv_bytes: u64 = match strategy {
+        Strategy::DataParallel { .. } => per_gpu_room,
+        _ if replicated_mqa => per_gpu_room,
         _ => used_gpus.iter().zip(&weights_per_gpu).map(|(g, w)| budget(g).saturating_sub(*w)).sum(),
     };
-    let seq_full = (kv_bytes / one_seq).min(inp.max_seqs);
-    let seq_4k = (kv_bytes / spec.seq_cache_bytes(4096.min(inp.context), inp.kv_dtype_bytes).max(1)).min(inp.max_seqs);
+    let seq_full = (per_gpu_room / per_gpu_seq_kv(spec, inp.context, inp.kv_dtype_bytes, kv_degree)).min(inp.max_seqs);
+    let seq_4k =
+        (per_gpu_room / per_gpu_seq_kv(spec, 4096.min(inp.context), inp.kv_dtype_bytes, kv_degree)).min(inp.max_seqs);
 
     // Decode speed model: bytes per token / effective bandwidth (~75% of peak).
     let bw = used_gpus.iter().map(|g| g.mem_bw_gbs).fold(f64::INFINITY, f64::min) * 1e9 * 0.75;
@@ -333,7 +376,7 @@ fn tiered(
     }
     let k = gpus.len() as u64;
     // Leave room for at least 4 full-context sequences so multi-user still works.
-    let kv_keep = one_seq * 4 / k;
+    let kv_keep = per_gpu_seq_kv(spec, inp.context, inp.kv_dtype_bytes, gpus.len()) * 4;
     let per_gpu_experts = gpus.iter().map(|g| budget(g).saturating_sub(dense + kv_keep)).min().unwrap_or(0);
     if per_gpu_experts == 0 {
         return Err(fail("attention + dense layers alone don't fit each GPU"));
@@ -490,6 +533,17 @@ mod tests {
         let s = nano();
         let p = plan(&input(&s, &g)).unwrap();
         assert_eq!(p.strategy, Strategy::ExpertParallel { degree: 2 });
+        // Replicated MQA (kv_heads == 1) + DSA indexer must NOT be divided by TP/EP degree!
+        let g8: Vec<_> = (0..8).map(|i| gpu(i, "NVIDIA L40S", 48, (8, 9), 864.0)).collect();
+        let mut inp_1m = input(&s, &g8);
+        inp_1m.parallel = "tp8";
+        inp_1m.context = 1_048_576;
+        inp_1m.kv_dtype_bytes = 1;
+        let p8 = plan(&inp_1m).unwrap();
+        assert_eq!(p8.strategy, Strategy::TensorParallel { degree: 8 });
+        let mqa_1m = 8 * 1_048_576 * (2 * 256 + 128);
+        assert!(per_gpu_seq_kv(&s, 1_048_576, 1, 8) >= mqa_1m);
+        assert!(p8.max_full_context_seqs <= p8.kv_bytes / mqa_1m);
     }
 
     #[test]

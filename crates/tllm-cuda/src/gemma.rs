@@ -20,6 +20,10 @@ use tllm_gguf::{GgmlType, Gguf};
 use crate::paged_kv::{KvDtype, PagedKvPool};
 use crate::ptx::{rope_neox_tables, rope_neox_tables_at, rope_neox_tables_range, Kernels};
 use crate::quant::{load_f32_vec, IsqMode, QuantWeight};
+use tllm_core::engine::StepLogits;
+
+const MAX_PREFILL_CHUNK: usize = 2048;
+const MAX_DECODE_BATCH: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct GemmaConfig {
@@ -97,6 +101,15 @@ impl GemmaConfig {
             self.head_dim_global
         }
     }
+
+    /// Exact reverse search matching `llama.cpp` `gemma4.cpp`: locate the deepest KV-owning
+    /// SWA layer and deepest KV-owning global layer in `0..own_kv_layers`.
+    fn shared_kv_sources(&self) -> (usize, usize) {
+        let src_swa = (0..self.own_kv_layers).rev().find(|&j| self.is_swa[j]).unwrap_or(0);
+        let src_global =
+            (0..self.own_kv_layers).rev().find(|&j| !self.is_swa[j]).unwrap_or(self.own_kv_layers.saturating_sub(1));
+        (src_swa, src_global)
+    }
 }
 
 /// Persistent per-sequence KV cache. Only the `own_kv_layers` keep storage; KV-shared
@@ -122,21 +135,104 @@ fn dev_addr(s: &CudaStream, sl: &CudaSlice<f32>) -> u64 {
 struct LayerWeights {
     attn_norm: CudaSlice<f32>,
     wq: QuantWeight,
-    wk: QuantWeight,
-    wv: QuantWeight,
+    wk: Option<QuantWeight>,
+    wv: Option<QuantWeight>,
+    n_q_heads: usize,
+    n_kv_heads: usize,
     wo: QuantWeight,
     q_norm: CudaSlice<f32>,
-    k_norm: CudaSlice<f32>,
+    k_norm: Option<CudaSlice<f32>>,
     post_attn_norm: CudaSlice<f32>,
     ffn_norm: CudaSlice<f32>,
     ffn_gate: QuantWeight,
     ffn_up: QuantWeight,
     ffn_down: QuantWeight,
     post_ffw_norm: CudaSlice<f32>,
-    ple_inp_gate: CudaSlice<f32>, // F32 in the GGUF
-    ple_proj: CudaSlice<f32>,     // F32 in the GGUF
+    ple_inp_gate: QuantWeight,
+    ple_proj: QuantWeight,
+    ple_inp_gate_f32: Option<CudaSlice<f32>>,
+    ple_proj_f32: Option<CudaSlice<f32>>,
     ple_post_norm: CudaSlice<f32>,
     out_scale: f32,
+}
+
+/// Persistent GPU scratch workspace sized for `m <= MAX_DECODE_BATCH` (`64`), eliminating
+/// `60+` `cudaMalloc`/`cuMemFree` calls per decode step (`m = 1`, `m = K + 1`, and `m = B`).
+struct GemmaDecodeWorkspace {
+    ids: CudaSlice<u32>,
+    cos_g: CudaSlice<f32>,
+    sin_g: CudaSlice<f32>,
+    cos_s: CudaSlice<f32>,
+    sin_s: CudaSlice<f32>,
+    slots: CudaSlice<u32>,
+    seq_lens: CudaSlice<u32>,
+    btable: CudaSlice<u32>,
+    x: CudaSlice<f32>,
+    last_x: CudaSlice<f32>,
+    normed: CudaSlice<f32>,
+    x_act: CudaSlice<u8>,
+    q: CudaSlice<f32>,
+    kbuf: CudaSlice<f32>,
+    vbuf: CudaSlice<f32>,
+    attn: CudaSlice<f32>,
+    o: CudaSlice<f32>,
+    gate: CudaSlice<f32>,
+    up: CudaSlice<f32>,
+    down: CudaSlice<f32>,
+    pe: CudaSlice<f32>,
+    pe_proj: CudaSlice<f32>,
+    ple_proj_full: CudaSlice<f32>,
+    ple_tok_full: CudaSlice<f32>,
+    ple_layers: Vec<CudaSlice<f32>>,
+    logits_1: CudaSlice<f32>,
+    logits_batch: CudaSlice<f32>,
+    argmax_ids: CudaSlice<u32>,
+}
+
+impl GemmaDecodeWorkspace {
+    fn allocate(
+        s: &Arc<CudaStream>,
+        cfg: &GemmaConfig,
+        max_q_dim: usize,
+        max_kv_dim: usize,
+        imax: usize,
+        max_act_dim: usize,
+    ) -> Result<Self> {
+        let b = MAX_DECODE_BATCH;
+        let h = cfg.hidden;
+        let np = cfg.n_ple;
+        let nl = cfg.n_layers;
+        Ok(Self {
+            ids: s.alloc_zeros::<u32>(b)?,
+            cos_g: s.alloc_zeros::<f32>(b * (cfg.head_dim_global / 2).max(1))?,
+            sin_g: s.alloc_zeros::<f32>(b * (cfg.head_dim_global / 2).max(1))?,
+            cos_s: s.alloc_zeros::<f32>(b * (cfg.head_dim_swa / 2).max(1))?,
+            sin_s: s.alloc_zeros::<f32>(b * (cfg.head_dim_swa / 2).max(1))?,
+            slots: s.alloc_zeros::<u32>(b)?,
+            seq_lens: s.alloc_zeros::<u32>(b)?,
+            btable: s.alloc_zeros::<u32>(b * 256)?,
+            x: s.alloc_zeros::<f32>(b * h)?,
+            last_x: s.alloc_zeros::<f32>(h)?,
+            normed: s.alloc_zeros::<f32>(b * h)?,
+            x_act: s.alloc_zeros::<u8>(max_act_dim.div_ceil(32).max(1) * 40)?,
+            q: s.alloc_zeros::<f32>(b * max_q_dim)?,
+            kbuf: s.alloc_zeros::<f32>(b * max_kv_dim)?,
+            vbuf: s.alloc_zeros::<f32>(b * max_kv_dim)?,
+            attn: s.alloc_zeros::<f32>(b * max_q_dim)?,
+            o: s.alloc_zeros::<f32>(b * h)?,
+            gate: s.alloc_zeros::<f32>(b * imax)?,
+            up: s.alloc_zeros::<f32>(b * imax)?,
+            down: s.alloc_zeros::<f32>(b * h)?,
+            pe: s.alloc_zeros::<f32>(b * np)?,
+            pe_proj: s.alloc_zeros::<f32>(b * h)?,
+            ple_proj_full: s.alloc_zeros::<f32>(b * nl * np)?,
+            ple_tok_full: s.alloc_zeros::<f32>(b * nl * np)?,
+            ple_layers: (0..nl).map(|_| Ok(s.alloc_zeros::<f32>(b * np)?)).collect::<Result<Vec<_>>>()?,
+            logits_1: s.alloc_zeros::<f32>(cfg.vocab)?,
+            logits_batch: s.alloc_zeros::<f32>(b * cfg.vocab)?,
+            argmax_ids: s.alloc_zeros::<u32>(b)?,
+        })
+    }
 }
 
 /// Loaded Gemma 4 model, bound to one GPU (supports all GGUF quantizations + mixed UD-*).
@@ -149,8 +245,17 @@ pub struct GemmaBackend {
     output_norm: CudaSlice<f32>,
     token_embd_gpu: QuantWeight, // [vocab, hidden] for GPU gather & tied/untied LM head
     output_gpu: Option<QuantWeight>,
-    ple_proj_w_gpu: QuantWeight, // per_layer_model_proj, uploaded once
-    // host-side tables (mmap kept alive) for PLE:
+    ple_proj_w_gpu: QuantWeight,             // per_layer_model_proj, uploaded once
+    ple_token_embd_gpu: Option<QuantWeight>, // per_layer_token_embd on GPU for zero-stall gather
+    pn_gpu: CudaSlice<f32>,                  // per_layer_proj_norm / √2 on GPU
+    ones_hd: CudaSlice<f32>,                 // [1.0; hd_max] on GPU
+    rope_freqs: Option<Vec<f32>>,            // cached global proportional-RoPE factors
+    no_ple: bool,
+    max_q_dim: usize,
+    max_kv_dim: usize,
+    max_act_dim: usize,
+    ws: GemmaDecodeWorkspace,
+    // host-side tables (mmap kept alive) for fallback / multimodal prefill:
     g: Gguf,
     per_layer_proj_norm: Vec<f32>, // [n_ple]
     max_context: usize,
@@ -168,6 +273,147 @@ fn dequant_any_row(ty: GgmlType, bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     let mut out = vec![0f32; n];
     tllm_core::ops::dequant_gguf_row(ty, bytes, &mut out)?;
     Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ple_layer(
+    k: &Kernels,
+    lw: &LayerWeights,
+    x: &mut CudaSlice<f32>,
+    ple_tok: &CudaSlice<f32>,
+    pe: &mut CudaSlice<f32>,
+    pe_proj: &mut CudaSlice<f32>,
+    mut x_act: Option<&mut CudaSlice<u8>>,
+    m: u32,
+    h: usize,
+    n_ple: usize,
+    eps: f32,
+) -> Result<()> {
+    let hu = h as u32;
+    let npu = n_ple as u32;
+    if m == 1 {
+        if let (Some(ig_f), Some(pr_f)) = (&lw.ple_inp_gate_f32, &lw.ple_proj_f32) {
+            k.ple_gate(pe, ig_f, x, ple_tok, hu, npu)?;
+            k.gemv_f32(pe_proj, pr_f, pe, npu, hu)?;
+            k.rms_norm_add(x, pe_proj, &lw.ple_post_norm, eps, hu)?;
+            return Ok(());
+        }
+        if let Some(act) = x_act.as_deref_mut() {
+            if h.is_multiple_of(32) {
+                k.quantize_act_q8(act, x, (h / 32) as u32)?;
+                lw.ple_inp_gate.matmul(k, pe, x, Some(act), 1)?;
+            } else {
+                lw.ple_inp_gate.matmul(k, pe, x, None, 1)?;
+            }
+        } else {
+            lw.ple_inp_gate.matmul(k, pe, x, None, 1)?;
+        }
+        k.gelu_tanh_inplace(pe, npu)?;
+        k.mul_assign(pe, ple_tok, npu)?;
+        if let Some(act) = x_act {
+            if n_ple.is_multiple_of(32) {
+                k.quantize_act_q8(act, pe, (n_ple / 32) as u32)?;
+                lw.ple_proj.matmul(k, pe_proj, pe, Some(act), 1)?;
+            } else {
+                lw.ple_proj.matmul(k, pe_proj, pe, None, 1)?;
+            }
+        } else {
+            lw.ple_proj.matmul(k, pe_proj, pe, None, 1)?;
+        }
+        k.rms_norm_add(x, pe_proj, &lw.ple_post_norm, eps, hu)?;
+        return Ok(());
+    }
+    let t_n = m as usize;
+    lw.ple_inp_gate.matmul(k, pe, x, None, m)?;
+    k.gelu_tanh_inplace(pe, (t_n * n_ple) as u32)?;
+    k.mul_assign(pe, ple_tok, (t_n * n_ple) as u32)?;
+    lw.ple_proj.matmul(k, pe_proj, pe, None, m)?;
+    k.rms_norm_inplace(pe_proj, &lw.ple_post_norm, eps, m, hu)?;
+    k.add_assign(x, pe_proj, (t_n * h) as u32)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_ple_into(
+    cfg: &GemmaConfig,
+    k: &Kernels,
+    s: &Arc<CudaStream>,
+    ple_proj_w_gpu: &QuantWeight,
+    ple_token_embd_gpu: Option<&QuantWeight>,
+    pn_gpu: &CudaSlice<f32>,
+    g: &Gguf,
+    tokens: &[u32],
+    ids_dev: &CudaSlice<u32>,
+    x: &CudaSlice<f32>,
+    x_act: Option<&mut CudaSlice<u8>>,
+    proj_buf: &mut CudaSlice<f32>,
+    tok_buf: &mut CudaSlice<f32>,
+    out_layers: &mut [CudaSlice<f32>],
+) -> Result<()> {
+    let (h, np, nl) = (cfg.hidden, cfg.n_ple, cfg.n_layers);
+    let t_n = tokens.len();
+    let m = t_n as u32;
+    let total_ple = t_n * nl * np;
+
+    if t_n == 1 && h.is_multiple_of(32) {
+        if let Some(act) = x_act {
+            k.quantize_act_q8(act, x, (h / 32) as u32)?;
+            ple_proj_w_gpu.matmul(k, proj_buf, x, Some(act), 1)?;
+        } else {
+            ple_proj_w_gpu.matmul(k, proj_buf, x, None, 1)?;
+        }
+    } else {
+        ple_proj_w_gpu.matmul(k, proj_buf, x, None, m)?;
+    }
+    k.rms_norm_inplace(proj_buf, pn_gpu, cfg.eps * (h as f32), (t_n * nl) as u32, np as u32)?;
+
+    let tok_scale = (np as f32).sqrt() / 2f32.sqrt();
+    if let Some(ple_embd) = ple_token_embd_gpu {
+        ple_embd.gather(k, tok_buf, ids_dev, m)?;
+        k.scale(tok_buf, tok_scale, total_ple as u32)?;
+        k.add_assign(proj_buf, tok_buf, total_ple as u32)?;
+        if t_n <= 16 {
+            for il in 0..nl {
+                for ti in 0..t_n {
+                    let src = (ti * nl + il) * np;
+                    s.memcpy_dtod(
+                        &proj_buf.slice(src..src + np),
+                        &mut out_layers[il].slice_mut(ti * np..(ti + 1) * np),
+                    )?;
+                }
+            }
+        } else {
+            let proj_host = s.clone_dtoh(proj_buf)?;
+            let mut layer_h = vec![0.0f32; t_n * np];
+            for il in 0..nl {
+                for ti in 0..t_n {
+                    let src = (ti * nl + il) * np;
+                    layer_h[ti * np..(ti + 1) * np].copy_from_slice(&proj_host[src..src + np]);
+                }
+                s.memcpy_htod(&layer_h, &mut out_layers[il].slice_mut(0..t_n * np))?;
+            }
+        }
+        return Ok(());
+    }
+
+    let proj_host = s.clone_dtoh(proj_buf)?;
+    let tok_ple_w = g.tensor("per_layer_token_embd.weight")?;
+    let tok_bytes = g.tensor_bytes(tok_ple_w)?;
+    let row_bytes = tok_ple_w.ty.bytes_for((np * nl) as u64);
+    let mut per_layer: Vec<Vec<f32>> = (0..nl).map(|_| vec![0.0f32; t_n * np]).collect();
+    for (ti, &tok) in tokens.iter().enumerate() {
+        let row = &tok_bytes[tok as usize * row_bytes..(tok as usize + 1) * row_bytes];
+        let tok_ple = dequant_any_row(tok_ple_w.ty, row, np * nl)?;
+        for il in 0..nl {
+            for d in 0..np {
+                per_layer[il][ti * np + d] = proj_host[(ti * nl + il) * np + d] + tok_ple[il * np + d] * tok_scale;
+            }
+        }
+    }
+    for il in 0..nl {
+        s.memcpy_htod(&per_layer[il], &mut out_layers[il].slice_mut(0..t_n * np))?;
+    }
+    Ok(())
 }
 
 impl GemmaBackend {
@@ -192,25 +438,50 @@ impl GemmaBackend {
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
             let p = format!("blk.{i}");
+            let hd = cfg.head_dim(i);
             let out_scale = f32t(&format!("{p}.layer_output_scale.weight"))
                 .map(|(_, v)| v.first().copied().unwrap_or(1.0))
                 .unwrap_or(1.0);
+            let wq = qw(&format!("{p}.attn_q.weight"))?;
+            let n_q_heads = (wq.n_out / hd.max(1)).max(1);
+            let (wk, wv, k_norm, n_kv_heads) = if i < cfg.own_kv_layers {
+                let wk_w = qw(&format!("{p}.attn_k.weight"))?;
+                let wv_w = qw(&format!("{p}.attn_v.weight"))?;
+                let kn = f32t(&format!("{p}.attn_k_norm.weight"))?.0;
+                let nkv = (wk_w.n_out / hd.max(1)).max(1);
+                (Some(wk_w), Some(wv_w), Some(kn), nkv)
+            } else {
+                (None, None, None, 0)
+            };
+            let ig_name = format!("{p}.inp_gate.weight");
+            let pr_name = format!("{p}.proj.weight");
+            let ple_inp_gate = qw(&ig_name)?;
+            let ple_proj = qw(&pr_name)?;
+            let ple_inp_gate_f32 =
+                (g.tensor(&ig_name)?.ty == GgmlType::F32).then(|| f32t(&ig_name).map(|x| x.0)).transpose()?;
+            let ple_proj_f32 =
+                (g.tensor(&pr_name)?.ty == GgmlType::F32).then(|| f32t(&pr_name).map(|x| x.0)).transpose()?;
+
             layers.push(LayerWeights {
                 attn_norm: f32t(&format!("{p}.attn_norm.weight"))?.0,
-                wq: qw(&format!("{p}.attn_q.weight"))?,
-                wk: qw(&format!("{p}.attn_k.weight"))?,
-                wv: qw(&format!("{p}.attn_v.weight"))?,
+                wq,
+                wk,
+                wv,
+                n_q_heads,
+                n_kv_heads,
                 wo: qw(&format!("{p}.attn_output.weight"))?,
                 q_norm: f32t(&format!("{p}.attn_q_norm.weight"))?.0,
-                k_norm: f32t(&format!("{p}.attn_k_norm.weight"))?.0,
+                k_norm,
                 post_attn_norm: f32t(&format!("{p}.post_attention_norm.weight"))?.0,
                 ffn_norm: f32t(&format!("{p}.ffn_norm.weight"))?.0,
                 ffn_gate: qw(&format!("{p}.ffn_gate.weight"))?,
                 ffn_up: qw(&format!("{p}.ffn_up.weight"))?,
                 ffn_down: qw(&format!("{p}.ffn_down.weight"))?,
                 post_ffw_norm: f32t(&format!("{p}.post_ffw_norm.weight"))?.0,
-                ple_inp_gate: f32t(&format!("{p}.inp_gate.weight"))?.0,
-                ple_proj: f32t(&format!("{p}.proj.weight"))?.0,
+                ple_inp_gate,
+                ple_proj,
+                ple_inp_gate_f32,
+                ple_proj_f32,
                 ple_post_norm: f32t(&format!("{p}.per_layer_post_norm.weight"))
                     .or_else(|_| f32t(&format!("{p}.post_norm.weight")))?
                     .0,
@@ -218,12 +489,59 @@ impl GemmaBackend {
             });
         }
 
+        let (src_swa, src_global) = cfg.shared_kv_sources();
+        for il in cfg.own_kv_layers..cfg.n_layers {
+            let src = if cfg.is_swa[il] { src_swa } else { src_global };
+            layers[il].n_kv_heads = layers[src].n_kv_heads;
+        }
+
         let output_norm = f32t("output_norm.weight")?.0;
-        let token_embd_gpu = qw("token_embd.weight")?;
+        let token_embd_gpu = QuantWeight::load_2d(&g, &s, "token_embd.weight", IsqMode::None)?;
         let output_gpu = g.has_tensor("output.weight").then(|| qw("output.weight")).transpose()?;
         let per_layer_proj_norm = f32t("per_layer_proj_norm.weight")?.1;
+        let pn_scaled: Vec<f32> = per_layer_proj_norm.iter().map(|w| w / 2f32.sqrt()).collect();
+        let pn_gpu = s.clone_htod(&pn_scaled)?;
+        let hd_max = cfg.head_dim_global.max(cfg.head_dim_swa);
+        let ones_hd = s.clone_htod(&vec![1.0f32; hd_max])?;
         let ple_proj_w_gpu = qw("per_layer_model_proj.weight")?;
+
+        let ple_tok_t = g.tensor("per_layer_token_embd.weight")?;
+        let ple_token_embd_gpu =
+            if ctx.mem_get_info().map(|(free, _)| free > ple_tok_t.n_bytes() + (1536 << 20)).unwrap_or(false) {
+                Some(QuantWeight::load_2d(&g, &s, "per_layer_token_embd.weight", IsqMode::None)?)
+            } else {
+                None
+            };
+
+        let mut rope_freqs = None;
+        if g.has_tensor("rope_freqs.weight") {
+            rope_freqs = Some(f32t("rope_freqs.weight")?.1);
+        } else {
+            for il in 0..cfg.n_layers {
+                let name = format!("blk.{il}.rope_freqs.weight");
+                if g.has_tensor(&name) {
+                    rope_freqs = Some(f32t(&name)?.1);
+                    break;
+                }
+            }
+        }
+
+        let max_q_dim = layers
+            .iter()
+            .enumerate()
+            .map(|(il, lw)| lw.n_q_heads * cfg.head_dim(il))
+            .max()
+            .unwrap_or(cfg.n_q_heads * hd_max);
+        let max_kv_dim = (0..cfg.own_kv_layers)
+            .map(|il| layers[il].n_kv_heads * cfg.head_dim(il))
+            .max()
+            .unwrap_or(cfg.n_kv_heads * hd_max);
+        let imax = cfg.intermediate.iter().copied().max().unwrap_or(cfg.hidden * 4);
+        let max_act_dim = cfg.hidden.max(max_q_dim).max(imax).max(cfg.n_ple);
+        let ws = GemmaDecodeWorkspace::allocate(&s, &cfg, max_q_dim, max_kv_dim, imax, max_act_dim)?;
+
         let max_context = g.arch_key("context_length").and_then(|v| v.as_u64()).unwrap_or(8192) as usize;
+        let no_ple = std::env::var_os("TLLM_NO_PLE").is_some();
 
         Ok(GemmaBackend {
             cfg,
@@ -235,6 +553,15 @@ impl GemmaBackend {
             token_embd_gpu,
             output_gpu,
             ple_proj_w_gpu,
+            ple_token_embd_gpu,
+            pn_gpu,
+            ones_hd,
+            rope_freqs,
+            no_ple,
+            max_q_dim,
+            max_kv_dim,
+            max_act_dim,
+            ws,
             g,
             per_layer_proj_norm,
             max_context,
@@ -260,15 +587,16 @@ impl GemmaBackend {
         let kv_dtype = KvDtype::resolve(kv_cache_dtype, cc)?;
         let block_size = kv_block_size.max(16);
         let kv_dims: Vec<usize> =
-            (0..self.cfg.own_kv_layers).map(|il| self.cfg.n_kv_heads * self.cfg.head_dim(il)).collect();
+            (0..self.cfg.own_kv_layers).map(|il| self.layers[il].n_kv_heads * self.cfg.head_dim(il)).collect();
         let bytes_per_block: usize =
             kv_dims.iter().map(|&d| 2 * block_size * d * kv_dtype.bytes_per_elem()).sum::<usize>().max(256);
 
         let free_vram = self.ctx.mem_get_info().map(|(f, _)| f as u64).unwrap_or(4 << 30);
-        // Leave room for optional vision tower (~1.1 GiB) and step activations (~1.4 GiB).
-        let vision_reserve = if self.vision.is_some() { 0 } else { 1200 << 20 };
-        let safe_free = free_vram.saturating_sub(vision_reserve + (free_vram * 12 / 100).max(1400 << 20));
-        let budget = if kv_bytes_budget > 0 { kv_bytes_budget.min(safe_free) } else { safe_free };
+        // Vision tower (if any) and persistent 64-seq decode workspace are already allocated;
+        // sub-chunked prefill (`<= 2048` tokens) peaks at `< 550 MiB`, so `1.25 GiB` reserve is ample.
+        let safe_free = free_vram.saturating_sub(1280 << 20);
+        let budget =
+            if kv_bytes_budget > 0 && kv_bytes_budget < (1 << 30) { kv_bytes_budget.min(safe_free) } else { safe_free };
         let num_blocks = ((budget as usize) / bytes_per_block).clamp(64, 524_288);
 
         let pool = PagedKvPool::allocate(&self.s, num_blocks, block_size, kv_dims, kv_dtype)?;
@@ -342,7 +670,7 @@ impl GemmaBackend {
         if tokens.is_empty() {
             bail!("empty input");
         }
-        let (h, nql, nkv) = (c.hidden, c.n_q_heads, c.n_kv_heads);
+        let h = c.hidden;
         let t_n = tokens.len();
         let s = &self.s;
         let k = &self.k;
@@ -376,26 +704,23 @@ impl GemmaBackend {
             x_host[pos * h..pos * h + h].copy_from_slice(emb);
         }
         let mut x = s.clone_htod(&x_host)?;
+        let ids_dev = s.clone_htod(tokens)?;
 
         // --- 0. Per-Layer Embeddings precompute → one [t_n, n_ple] buffer per layer ---
-        let ple_layers = self.build_ple(tokens, &x)?;
+        let ple_layers = self.build_ple(tokens, &ids_dev, &x)?;
 
         // --- RoPE tables per layer type ---
-        let rope_freqs = self.rope_freqs_global()?;
-        let (cos_g, sin_g) = rope_neox_tables(t_n, c.head_dim_global, c.rope_base_global, Some(&rope_freqs));
+        let (cos_g, sin_g) = rope_neox_tables(t_n, c.head_dim_global, c.rope_base_global, self.rope_freqs.as_deref());
         let (cos_s, sin_s) = rope_neox_tables(t_n, c.head_dim_swa, c.rope_base_swa, None);
         let (cos_g, sin_g) = (s.clone_htod(&cos_g)?, s.clone_htod(&sin_g)?);
         let (cos_s, sin_s) = (s.clone_htod(&cos_s)?, s.clone_htod(&sin_s)?);
 
-        let ones = s.clone_htod(&vec![1f32; c.head_dim_global.max(c.head_dim_swa)])?;
-
-        // scratch (sized to the max head dim / intermediate)
-        let hd_max = c.head_dim_global;
+        // scratch (sized to the max Q/KV dim & intermediate)
         let mut normed = s.alloc_zeros::<f32>(t_n * h)?;
-        let mut q = s.alloc_zeros::<f32>(t_n * nql * hd_max)?;
-        let mut kbuf = s.alloc_zeros::<f32>(t_n * nkv * hd_max)?;
-        let mut vbuf = s.alloc_zeros::<f32>(t_n * nkv * hd_max)?;
-        let mut attn = s.alloc_zeros::<f32>(t_n * nql * hd_max)?;
+        let mut q = s.alloc_zeros::<f32>(t_n * self.max_q_dim)?;
+        let mut kbuf = s.alloc_zeros::<f32>(t_n * self.max_kv_dim)?;
+        let mut vbuf = s.alloc_zeros::<f32>(t_n * self.max_kv_dim)?;
+        let mut attn = s.alloc_zeros::<f32>(t_n * self.max_q_dim)?;
         let mut o = s.alloc_zeros::<f32>(t_n * h)?;
         let imax = *c.intermediate.iter().max().unwrap();
         let mut gate = s.alloc_zeros::<f32>(t_n * imax)?;
@@ -404,9 +729,7 @@ impl GemmaBackend {
         let mut pe = s.alloc_zeros::<f32>(t_n * c.n_ple)?;
         let mut pe_proj = s.alloc_zeros::<f32>(t_n * h)?;
 
-        // KV of layers that shared layers read (source is always own_kv_layers-2 (swa) or -1 (global)).
-        let src_swa = c.own_kv_layers - 2;
-        let src_global = c.own_kv_layers - 1;
+        let (src_swa, src_global) = c.shared_kv_sources();
         let mut saved_kv: Vec<Option<(CudaSlice<f32>, CudaSlice<f32>)>> = (0..c.n_layers).map(|_| None).collect();
 
         for il in 0..c.n_layers {
@@ -415,26 +738,28 @@ impl GemmaBackend {
             let (cos, sin) = if swa { (&cos_s, &sin_s) } else { (&cos_g, &sin_g) };
             let window = if swa { c.sliding_window } else { 0 };
             let lw = &self.layers[il];
+            let nql = lw.n_q_heads;
+            let nkv = lw.n_kv_heads;
 
             // --- attention ---
             k.rms_norm(&mut normed, &x, &lw.attn_norm, c.eps, m, hu)?;
             lw.wq.matmul(k, &mut q, &normed, None, m)?;
-            // qk-norm over head_dim: treat Q as [t_n*nql, hd] rows.
             k.rms_norm_inplace(&mut q, &lw.q_norm, c.eps, (t_n * nql) as u32, hd as u32)?;
             k.rope_neox(&mut q, cos, sin, m, nql as u32, hd as u32)?;
 
             if il < c.own_kv_layers {
-                lw.wk.matmul(k, &mut kbuf, &normed, None, m)?;
-                lw.wv.matmul(k, &mut vbuf, &normed, None, m)?;
-                k.rms_norm_inplace(&mut kbuf, &lw.k_norm, c.eps, (t_n * nkv) as u32, hd as u32)?;
-                k.rms_norm_inplace(&mut vbuf, &ones, c.eps, (t_n * nkv) as u32, hd as u32)?; // v-norm, no weight
+                lw.wk.as_ref().unwrap().matmul(k, &mut kbuf, &normed, None, m)?;
+                lw.wv.as_ref().unwrap().matmul(k, &mut vbuf, &normed, None, m)?;
+                k.rms_norm_inplace(&mut kbuf, lw.k_norm.as_ref().unwrap(), c.eps, (t_n * nkv) as u32, hd as u32)?;
+                k.rms_norm_inplace(&mut vbuf, &self.ones_hd, c.eps, (t_n * nkv) as u32, hd as u32)?;
                 k.rope_neox(&mut kbuf, cos, sin, m, nkv as u32, hd as u32)?;
                 if il == src_swa || il == src_global {
-                    // Persist exactly this layer's valid KV range (kbuf/vbuf are max-head-dim sized).
                     let n = t_n * nkv * hd;
-                    let kh = s.clone_dtoh(&kbuf)?;
-                    let vh = s.clone_dtoh(&vbuf)?;
-                    saved_kv[il] = Some((s.clone_htod(&kh[..n])?, s.clone_htod(&vh[..n])?));
+                    let mut ks = s.alloc_zeros::<f32>(n)?;
+                    let mut vs = s.alloc_zeros::<f32>(n)?;
+                    s.memcpy_dtod(&kbuf.slice(0..n), &mut ks)?;
+                    s.memcpy_dtod(&vbuf.slice(0..n), &mut vs)?;
+                    saved_kv[il] = Some((ks, vs));
                 }
                 k.attn_gqa_window(&mut attn, &q, &kbuf, &vbuf, m, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
             } else {
@@ -442,9 +767,9 @@ impl GemmaBackend {
                 let (ks, vs) = saved_kv[src].as_ref().context("missing shared KV source")?;
                 k.attn_gqa_window(&mut attn, &q, ks, vs, m, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
             }
-            lw.wo.matmul(k, &mut o, &attn, None, m)?; // wo: n_in = nql*hd
-            k.rms_norm_inplace(&mut o, &lw.post_attn_norm, c.eps, m, hu)?; // post-attn norm before residual
-            k.add_assign(&mut x, &o, (t_n * h) as u32)?; // attn_out = o + x; x now holds attn_out
+            lw.wo.matmul(k, &mut o, &attn, None, m)?;
+            k.rms_norm_inplace(&mut o, &lw.post_attn_norm, c.eps, m, hu)?;
+            k.add_assign(&mut x, &o, (t_n * h) as u32)?;
 
             // --- FFN (GeGLU, tanh gelu) — per-layer intermediate (MatFormer) ---
             let iu = c.intermediate[il] as u32;
@@ -469,28 +794,13 @@ impl GemmaBackend {
                 k.mul_assign(&mut gate, &up, i_n)?;
             }
             lw.ffn_down.matmul(k, &mut down, &gate, None, m)?;
-            k.rms_norm_inplace(&mut down, &lw.post_ffw_norm, c.eps, m, hu)?; // post-ffn norm before residual
-            k.add_assign(&mut x, &down, (t_n * h) as u32)?; // cur = down + attn_out
+            k.rms_norm_inplace(&mut down, &lw.post_ffw_norm, c.eps, m, hu)?;
+            k.add_assign(&mut x, &down, (t_n * h) as u32)?;
 
-            // --- per-layer embedding injection ---
-            // pe = gelu(inp_gate @ cur) * ple_layers[il]; cur += proj_norm(ple_proj @ pe)
-            if std::env::var_os("TLLM_NO_PLE").is_none() {
-                if m == 1 {
-                    // Fused PLE: gate(gemv+gelu+mul) -> proj(fast f32 gemv) -> norm+add.
-                    k.ple_gate(&mut pe, &lw.ple_inp_gate, &x, &ple_layers[il], hu, c.n_ple as u32)?;
-                    k.gemv_f32(&mut pe_proj, &lw.ple_proj, &pe, c.n_ple as u32, hu)?;
-                    k.rms_norm_add(&mut x, &pe_proj, &lw.ple_post_norm, c.eps, hu)?;
-                } else {
-                    k.gemm_f32(&mut pe, &lw.ple_inp_gate, &x, m, hu, c.n_ple as u32)?;
-                    k.gelu_tanh_inplace(&mut pe, (t_n * c.n_ple) as u32)?;
-                    k.mul_assign(&mut pe, &ple_layers[il], (t_n * c.n_ple) as u32)?;
-                    k.gemm_f32(&mut pe_proj, &lw.ple_proj, &pe, m, c.n_ple as u32, hu)?;
-                    k.rms_norm_inplace(&mut pe_proj, &lw.ple_post_norm, c.eps, m, hu)?;
-                    k.add_assign(&mut x, &pe_proj, (t_n * h) as u32)?;
-                }
-            } // cur = pe_in + proj
+            if !self.no_ple {
+                run_ple_layer(k, lw, &mut x, &ple_layers[il], &mut pe, &mut pe_proj, None, m, h, c.n_ple, c.eps)?;
+            }
 
-            // --- per-layer output scale ---
             if (lw.out_scale - 1.0).abs() > f32::EPSILON {
                 k.scale(&mut x, lw.out_scale, (t_n * h) as u32)?;
             }
@@ -507,65 +817,34 @@ impl GemmaBackend {
         Ok(s.clone_dtoh(&logits)?)
     }
 
-    /// Load `rope_freqs.weight` (proportional-rope per-dim factors for global layers). The
-    /// tensor is duplicated across global layers; take the first one present.
-    fn rope_freqs_global(&self) -> Result<Vec<f32>> {
-        for il in 0..self.cfg.n_layers {
-            let name = format!("blk.{il}.rope_freqs.weight");
-            if self.g.has_tensor(&name) {
-                let t = self.g.tensor(&name)?;
-                return Ok(self
-                    .g
-                    .tensor_bytes(t)?
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                    .collect());
-            }
-        }
-        // no proportional rope → neutral factors
-        Ok(vec![1.0; self.cfg.head_dim_global / 2])
-    }
-
-    /// Build the per-layer-input embeddings, one `[t_n, n_ple]` device buffer per layer.
-    /// ple[t, il, :] = rms_norm(model_proj @ x)[t,il] * (proj_norm/√2) + sqrt(n_ple)/√2 * tok_ple[t,il].
-    fn build_ple(&self, tokens: &[u32], x: &CudaSlice<f32>) -> Result<Vec<CudaSlice<f32>>> {
+    /// Build the per-layer-input embeddings, one `[t_n, n_ple]` device buffer per layer,
+    /// gathering `per_layer_token_embd` directly on the GPU when resident.
+    fn build_ple(&self, tokens: &[u32], ids_dev: &CudaSlice<u32>, x: &CudaSlice<f32>) -> Result<Vec<CudaSlice<f32>>> {
         let c = &self.cfg;
-        let (h, np, nl) = (c.hidden, c.n_ple, c.n_layers);
+        let (np, nl) = (c.n_ple, c.n_layers);
         let t_n = tokens.len();
         let s = &self.s;
-
-        // proj = per_layer_model_proj @ x  → [t_n, np*nl]  (preloaded at load time).
         let mut proj = s.alloc_zeros::<f32>(t_n * np * nl)?;
-        self.ple_proj_w_gpu.matmul(&self.k, &mut proj, x, None, t_n as u32)?;
-        // RMS-norm over the np dim with eps*hidden, weight = proj_norm/√2 (folded scales; see GEMMA4.md).
-        let proj_norm_scaled: Vec<f32> = self.per_layer_proj_norm.iter().map(|w| w / 2f32.sqrt()).collect();
-        let pn = s.clone_htod(&proj_norm_scaled)?;
-        self.k.rms_norm_inplace(&mut proj, &pn, c.eps * h as f32, (t_n * nl) as u32, np as u32)?;
-        let proj_host = s.clone_dtoh(&proj)?;
-
-        // tok_ple = per_layer_token_embd[tokens] (host GGUF dequant), * sqrt(np)/√2
-        let tok_ple_w = self.g.tensor("per_layer_token_embd.weight")?;
-        let tok_bytes = self.g.tensor_bytes(tok_ple_w)?;
-        let row_bytes = tok_ple_w.ty.bytes_for((np * nl) as u64);
-        let tok_scale = (np as f32).sqrt() / 2f32.sqrt();
-
-        // Combine and split into per-layer [t_n, np] buffers.
-        // proj_host layout: [t_n, nl, np] (row = token, then nl*np). tok row: [nl, np] contiguous.
-        let mut per_layer: Vec<Vec<f32>> = (0..nl).map(|_| vec![0f32; t_n * np]).collect();
-        for (ti, &tok) in tokens.iter().enumerate() {
-            let row = &tok_bytes[tok as usize * row_bytes..(tok as usize + 1) * row_bytes];
-            let tok_ple = dequant_any_row(tok_ple_w.ty, row, np * nl)?;
-            for il in 0..nl {
-                for d in 0..np {
-                    let projv = proj_host[ti * nl * np + il * np + d];
-                    let tokv = tok_ple[il * np + d] * tok_scale;
-                    per_layer[il][ti * np + d] = projv + tokv;
-                }
-            }
-        }
-        per_layer.iter().map(|v| Ok(s.clone_htod(v)?)).collect()
+        let mut tok_buf = s.alloc_zeros::<f32>(t_n * np * nl)?;
+        let mut out_layers: Vec<CudaSlice<f32>> =
+            (0..nl).map(|_| Ok(s.alloc_zeros::<f32>(t_n * np)?)).collect::<Result<Vec<_>>>()?;
+        compute_ple_into(
+            c,
+            &self.k,
+            s,
+            &self.ple_proj_w_gpu,
+            self.ple_token_embd_gpu.as_ref(),
+            &self.pn_gpu,
+            &self.g,
+            tokens,
+            ids_dev,
+            x,
+            None,
+            &mut proj,
+            &mut tok_buf,
+            &mut out_layers,
+        )?;
+        Ok(out_layers)
     }
 
     /// Allocate an empty KV cache with room for `cap` tokens (own-kv layers only).
@@ -574,7 +853,7 @@ impl GemmaBackend {
         let mut k = Vec::with_capacity(c.own_kv_layers);
         let mut v = Vec::with_capacity(c.own_kv_layers);
         for il in 0..c.own_kv_layers {
-            let per = c.n_kv_heads * c.head_dim(il);
+            let per = self.layers[il].n_kv_heads * c.head_dim(il);
             k.push(self.s.alloc_zeros::<f32>(cap * per)?);
             v.push(self.s.alloc_zeros::<f32>(cap * per)?);
         }
@@ -591,7 +870,7 @@ impl GemmaBackend {
         let c = &self.cfg;
         let newcap = needed.next_power_of_two().max(256).min(self.max_context.max(needed));
         for il in 0..c.own_kv_layers {
-            let per = c.n_kv_heads * c.head_dim(il);
+            let per = self.layers[il].n_kv_heads * c.head_dim(il);
             let mut nk = self.s.alloc_zeros::<f32>(newcap * per)?;
             let mut nv = self.s.alloc_zeros::<f32>(newcap * per)?;
             if cache.len > 0 {
@@ -610,8 +889,7 @@ impl GemmaBackend {
 
     /// Incremental forward: run only the `new_tokens` (at absolute positions `pos0..`),
     /// append their K/V to `cache`, and attend over the whole cache. Returns the last
-    /// token's logits when `need_logits`. This is the fast decode/prefill path — the
-    /// per-step cost is O(context) (attention), not O(context²) like the recompute path.
+    /// token's logits when `need_logits`.
     fn step(
         &self,
         cache: &mut KvCache,
@@ -626,20 +904,18 @@ impl GemmaBackend {
             return Ok(vec![]);
         }
         if pos0 < cache.len {
-            cache.len = pos0; // replay: drop tokens from pos0 on
+            cache.len = pos0;
         } else if pos0 > cache.len {
             bail!("kv cache gap: pos0 {pos0} > cached len {} (prefix caching must be off)", cache.len);
         }
-        let (h, nql, nkv) = (c.hidden, c.n_q_heads, c.n_kv_heads);
+        let h = c.hidden;
         let t_n = new_tokens.len();
         let total = pos0 + t_n;
         self.ensure_cap(cache, total)?;
         let s = &self.s;
         let k = &self.k;
         let (m, hu) = (t_n as u32, h as u32);
-        let hd_max = c.head_dim_global;
 
-        // --- input embedding (GPU gather, * sqrt(hidden)) ---
         for &tok in new_tokens {
             if tok as usize >= c.vocab {
                 bail!("token {tok} >= vocab {}", c.vocab);
@@ -651,34 +927,30 @@ impl GemmaBackend {
         let mut x = s.alloc_zeros::<f32>(t_n * h)?;
         self.token_embd_gpu.gather(k, &mut x, &ids_dev, m)?;
         k.scale(&mut x, (h as f32).sqrt(), (t_n * h) as u32)?;
-        // Multimodal vision soft-token splice (must run BEFORE `build_ple`; see docs/GEMMA4_VISION.md).
         for (off, emb) in embed_overrides {
             if *off < t_n && emb.len() == h {
                 s.memcpy_htod(emb.as_slice(), &mut x.slice_mut(off * h..(off + 1) * h))?;
             }
         }
-        let ple_layers = self.build_ple(new_tokens, &x)?;
+        let ple_layers = self.build_ple(new_tokens, &ids_dev, &x)?;
         if prof {
             s.synchronize().ok();
             eprintln!("[step] embed+ple {:.2}ms", tp.elapsed().as_secs_f64() * 1e3);
         }
         let tl = std::time::Instant::now();
 
-        // RoPE tables for the new tokens' absolute positions.
-        let rope_freqs = self.rope_freqs_global()?;
         let (cos_g, sin_g) =
-            rope_neox_tables_range(pos0, t_n, c.head_dim_global, c.rope_base_global, Some(&rope_freqs));
+            rope_neox_tables_range(pos0, t_n, c.head_dim_global, c.rope_base_global, self.rope_freqs.as_deref());
         let (cos_s, sin_s) = rope_neox_tables_range(pos0, t_n, c.head_dim_swa, c.rope_base_swa, None);
         let (cos_g, sin_g) = (s.clone_htod(&cos_g)?, s.clone_htod(&sin_g)?);
         let (cos_s, sin_s) = (s.clone_htod(&cos_s)?, s.clone_htod(&sin_s)?);
-        let ones = s.clone_htod(&vec![1f32; hd_max])?;
 
-        // scratch
         let mut normed = s.alloc_zeros::<f32>(t_n * h)?;
-        let mut q = s.alloc_zeros::<f32>(t_n * nql * hd_max)?;
-        let mut kbuf = s.alloc_zeros::<f32>(t_n * nkv * hd_max)?;
-        let mut vbuf = s.alloc_zeros::<f32>(t_n * nkv * hd_max)?;
-        let mut attn = s.alloc_zeros::<f32>(t_n * nql * hd_max)?;
+        let mut x_act = (m == 1).then(|| s.alloc_zeros::<u8>(self.max_act_dim.div_ceil(32).max(1) * 40)).transpose()?;
+        let mut q = s.alloc_zeros::<f32>(t_n * self.max_q_dim)?;
+        let mut kbuf = s.alloc_zeros::<f32>(t_n * self.max_kv_dim)?;
+        let mut vbuf = s.alloc_zeros::<f32>(t_n * self.max_kv_dim)?;
+        let mut attn = s.alloc_zeros::<f32>(t_n * self.max_q_dim)?;
         let mut o = s.alloc_zeros::<f32>(t_n * h)?;
         let imax = *c.intermediate.iter().max().unwrap();
         let mut gate = s.alloc_zeros::<f32>(t_n * imax)?;
@@ -687,8 +959,7 @@ impl GemmaBackend {
         let mut pe = s.alloc_zeros::<f32>(t_n * c.n_ple)?;
         let mut pe_proj = s.alloc_zeros::<f32>(t_n * h)?;
 
-        let src_swa = c.own_kv_layers - 2;
-        let src_global = c.own_kv_layers - 1;
+        let (src_swa, src_global) = c.shared_kv_sources();
         let n_kv_tokens = total as u32;
 
         for il in 0..c.n_layers {
@@ -697,20 +968,28 @@ impl GemmaBackend {
             let (cos, sin) = if swa { (&cos_s, &sin_s) } else { (&cos_g, &sin_g) };
             let window = if swa { c.sliding_window } else { 0 };
             let lw = &self.layers[il];
+            let nql = lw.n_q_heads;
+            let nkv = lw.n_kv_heads;
             let per = nkv * hd;
+            let q_dim = nql * hd;
 
             k.rms_norm(&mut normed, &x, &lw.attn_norm, c.eps, m, hu)?;
-            lw.wq.matmul(k, &mut q, &normed, None, m)?;
+            if m == 1 && h.is_multiple_of(32) {
+                if let Some(act) = &mut x_act {
+                    k.quantize_act_q8(act, &normed, (h / 32) as u32)?;
+                }
+            }
+            let act_h = if m == 1 && h.is_multiple_of(32) { x_act.as_ref() } else { None };
+            lw.wq.matmul(k, &mut q, &normed, act_h, m)?;
             k.rms_norm_inplace(&mut q, &lw.q_norm, c.eps, (t_n * nql) as u32, hd as u32)?;
             k.rope_neox(&mut q, cos, sin, m, nql as u32, hd as u32)?;
 
             if il < c.own_kv_layers {
-                lw.wk.matmul(k, &mut kbuf, &normed, None, m)?;
-                lw.wv.matmul(k, &mut vbuf, &normed, None, m)?;
-                k.rms_norm_inplace(&mut kbuf, &lw.k_norm, c.eps, (t_n * nkv) as u32, hd as u32)?;
-                k.rms_norm_inplace(&mut vbuf, &ones, c.eps, (t_n * nkv) as u32, hd as u32)?;
+                lw.wk.as_ref().unwrap().matmul(k, &mut kbuf, &normed, act_h, m)?;
+                lw.wv.as_ref().unwrap().matmul(k, &mut vbuf, &normed, act_h, m)?;
+                k.rms_norm_inplace(&mut kbuf, lw.k_norm.as_ref().unwrap(), c.eps, (t_n * nkv) as u32, hd as u32)?;
+                k.rms_norm_inplace(&mut vbuf, &self.ones_hd, c.eps, (t_n * nkv) as u32, hd as u32)?;
                 k.rope_neox(&mut kbuf, cos, sin, m, nkv as u32, hd as u32)?;
-                // Append this step's K/V into the cache at [pos0, total).
                 let off = pos0 * per;
                 let n = t_n * per;
                 s.memcpy_dtod(&kbuf.slice(0..n), &mut cache.k[il].slice_mut(off..off + n))?;
@@ -776,7 +1055,14 @@ impl GemmaBackend {
                     )?;
                 }
             }
-            lw.wo.matmul(k, &mut o, &attn, None, m)?;
+            if m == 1 && q_dim.is_multiple_of(32) {
+                if let Some(act) = &mut x_act {
+                    k.quantize_act_q8(act, &attn, (q_dim / 32) as u32)?;
+                }
+                lw.wo.matmul(k, &mut o, &attn, x_act.as_ref(), 1)?;
+            } else {
+                lw.wo.matmul(k, &mut o, &attn, None, m)?;
+            }
             if m == 1 {
                 k.rms_norm_add(&mut x, &o, &lw.post_attn_norm, c.eps, hu)?;
             } else {
@@ -784,10 +1070,27 @@ impl GemmaBackend {
                 k.add_assign(&mut x, &o, (t_n * h) as u32)?;
             }
 
-            let iu = c.intermediate[il] as u32;
-            let i_n = (t_n * c.intermediate[il]) as u32;
+            let inter = c.intermediate[il];
+            let iu = inter as u32;
+            let i_n = (t_n * inter) as u32;
             k.rms_norm(&mut normed, &x, &lw.ffn_norm, c.eps, m, hu)?;
-            if m == 1 {
+            if m == 1 && h.is_multiple_of(32) {
+                if let Some(act) = &mut x_act {
+                    k.quantize_act_q8(act, &normed, (h / 32) as u32)?;
+                }
+                lw.ffn_gate.matmul(k, &mut gate, &normed, x_act.as_ref(), 1)?;
+                lw.ffn_up.matmul(k, &mut up, &normed, x_act.as_ref(), 1)?;
+                k.gelu_tanh_inplace(&mut gate, iu)?;
+                k.mul_assign(&mut gate, &up, iu)?;
+                if inter.is_multiple_of(32) {
+                    if let Some(act) = &mut x_act {
+                        k.quantize_act_q8(act, &gate, (inter / 32) as u32)?;
+                    }
+                    lw.ffn_down.matmul(k, &mut down, &gate, x_act.as_ref(), 1)?;
+                } else {
+                    lw.ffn_down.matmul(k, &mut down, &gate, None, 1)?;
+                }
+            } else if m == 1 {
                 k.ffn_gate_up_gguf(
                     &mut gate,
                     &lw.ffn_gate.bytes,
@@ -799,13 +1102,14 @@ impl GemmaBackend {
                     iu,
                     1,
                 )?;
+                lw.ffn_down.matmul(k, &mut down, &gate, None, 1)?;
             } else {
                 lw.ffn_gate.matmul(k, &mut gate, &normed, None, m)?;
                 lw.ffn_up.matmul(k, &mut up, &normed, None, m)?;
                 k.gelu_tanh_inplace(&mut gate, i_n)?;
                 k.mul_assign(&mut gate, &up, i_n)?;
+                lw.ffn_down.matmul(k, &mut down, &gate, None, m)?;
             }
-            lw.ffn_down.matmul(k, &mut down, &gate, None, m)?;
             if m == 1 {
                 k.rms_norm_add(&mut x, &down, &lw.post_ffw_norm, c.eps, hu)?;
             } else {
@@ -813,20 +1117,20 @@ impl GemmaBackend {
                 k.add_assign(&mut x, &down, (t_n * h) as u32)?;
             }
 
-            if std::env::var_os("TLLM_NO_PLE").is_none() {
-                if m == 1 {
-                    // Fused PLE: gate(gemv+gelu+mul) -> proj(fast f32 gemv) -> norm+add.
-                    k.ple_gate(&mut pe, &lw.ple_inp_gate, &x, &ple_layers[il], hu, c.n_ple as u32)?;
-                    k.gemv_f32(&mut pe_proj, &lw.ple_proj, &pe, c.n_ple as u32, hu)?;
-                    k.rms_norm_add(&mut x, &pe_proj, &lw.ple_post_norm, c.eps, hu)?;
-                } else {
-                    k.gemm_f32(&mut pe, &lw.ple_inp_gate, &x, m, hu, c.n_ple as u32)?;
-                    k.gelu_tanh_inplace(&mut pe, (t_n * c.n_ple) as u32)?;
-                    k.mul_assign(&mut pe, &ple_layers[il], (t_n * c.n_ple) as u32)?;
-                    k.gemm_f32(&mut pe_proj, &lw.ple_proj, &pe, m, c.n_ple as u32, hu)?;
-                    k.rms_norm_inplace(&mut pe_proj, &lw.ple_post_norm, c.eps, m, hu)?;
-                    k.add_assign(&mut x, &pe_proj, (t_n * h) as u32)?;
-                }
+            if !self.no_ple {
+                run_ple_layer(
+                    k,
+                    lw,
+                    &mut x,
+                    &ple_layers[il],
+                    &mut pe,
+                    &mut pe_proj,
+                    x_act.as_mut(),
+                    m,
+                    h,
+                    c.n_ple,
+                    c.eps,
+                )?;
             }
 
             if (lw.out_scale - 1.0).abs() > f32::EPSILON {
@@ -841,25 +1145,50 @@ impl GemmaBackend {
         }
         let th = std::time::Instant::now();
         if !need_logits && !all_logits {
-            s.synchronize()?;
             return Ok(vec![]);
         }
-        k.rms_norm(&mut normed, &x, &self.output_norm, c.eps, m, hu)?;
-        let mut logits = s.alloc_zeros::<f32>(t_n * c.vocab)?;
-        self.output_gpu.as_ref().unwrap_or(&self.token_embd_gpu).matmul(k, &mut logits, &normed, None, m)?;
+        if all_logits {
+            k.rms_norm(&mut normed, &x, &self.output_norm, c.eps, m, hu)?;
+            let mut logits = s.alloc_zeros::<f32>(t_n * c.vocab)?;
+            self.output_gpu.as_ref().unwrap_or(&self.token_embd_gpu).matmul(k, &mut logits, &normed, None, m)?;
+            if c.final_softcap > 0.0 {
+                k.softcap(&mut logits, c.final_softcap, (t_n * c.vocab) as u32)?;
+            }
+            s.synchronize()?;
+            let all = s.clone_dtoh(&logits)?;
+            if prof {
+                eprintln!("[step] head(lm) {:.2}ms", th.elapsed().as_secs_f64() * 1e3);
+            }
+            return Ok((0..t_n).map(|i| all[i * c.vocab..(i + 1) * c.vocab].to_vec()).collect());
+        }
+
+        // Only compute logits for the final row (`m = 1`), saving `(t_n - 1) * vocab` GEMM & VRAM!
+        let mut last_x = s.alloc_zeros::<f32>(h)?;
+        s.memcpy_dtod(&x.slice((t_n - 1) * h..t_n * h), &mut last_x)?;
+        let mut last_normed = s.alloc_zeros::<f32>(h)?;
+        k.rms_norm(&mut last_normed, &last_x, &self.output_norm, c.eps, 1, hu)?;
+        let lm_act = if h.is_multiple_of(32) {
+            if x_act.is_none() {
+                x_act = Some(s.alloc_zeros::<u8>((h / 32) * 40)?);
+            }
+            if let Some(act) = &mut x_act {
+                k.quantize_act_q8(act, &last_normed, (h / 32) as u32)?;
+            }
+            x_act.as_ref()
+        } else {
+            None
+        };
+        let mut logits = s.alloc_zeros::<f32>(c.vocab)?;
+        self.output_gpu.as_ref().unwrap_or(&self.token_embd_gpu).matmul(k, &mut logits, &last_normed, lm_act, 1)?;
         if c.final_softcap > 0.0 {
-            k.softcap(&mut logits, c.final_softcap, (t_n * c.vocab) as u32)?;
+            k.softcap(&mut logits, c.final_softcap, c.vocab as u32)?;
         }
         s.synchronize()?;
-        let all = s.clone_dtoh(&logits)?;
+        let row = s.clone_dtoh(&logits)?;
         if prof {
             eprintln!("[step] head(lm) {:.2}ms", th.elapsed().as_secs_f64() * 1e3);
         }
-        if all_logits {
-            return Ok((0..t_n).map(|i| all[i * c.vocab..(i + 1) * c.vocab].to_vec()).collect());
-        }
-        let last = t_n - 1;
-        Ok(vec![all[last * c.vocab..(last + 1) * c.vocab].to_vec()])
+        Ok(vec![row])
     }
 
     /// Incremental forward for one sequence, managing its persistent KV cache.
@@ -881,20 +1210,14 @@ impl GemmaBackend {
         r
     }
 
-    /// **Continuous-batching decode**: `B` sequences each decode one token this step. The GEMMs run
-    /// at m=B so every weight matrix is read ONCE and amortized across all B users' tokens
-    /// (memory-bound single-stream decode is why this is the multi-user throughput lever); the new
-    /// `attn_decode_batched` kernel keeps each user's attention over its own KV cache. Returns one
-    /// logit vector per input item, in order. All items must be single-token decodes.
+    /// **Continuous-batching decode**: `B` sequences each decode one token this step.
     fn forward_batched(&mut self, items: &[tllm_core::engine::ForwardItem]) -> Result<Vec<Vec<f32>>> {
         let c = &self.cfg;
         let b = items.len();
-        let (h, nql, nkv) = (c.hidden, c.n_q_heads, c.n_kv_heads);
-        let hd_max = c.head_dim_global;
+        let h = c.hidden;
         let m = b as u32;
         let hu = h as u32;
 
-        // Take each sequence's cache, ensure capacity for its new token's position.
         let mut caches: Vec<KvCache> = Vec::with_capacity(b);
         let mut positions: Vec<u32> = Vec::with_capacity(b);
         let mut tokens: Vec<u32> = Vec::with_capacity(b);
@@ -918,7 +1241,6 @@ impl GemmaBackend {
         let s = &self.s;
         let k = &self.k;
 
-        // --- embed gather (GPU gather, * sqrt(hidden)) ---
         for &tok in &tokens {
             if tok as usize >= c.vocab {
                 bail!("token {tok} >= vocab {}", c.vocab);
@@ -930,28 +1252,25 @@ impl GemmaBackend {
         let mut x = s.alloc_zeros::<f32>(b * h)?;
         self.token_embd_gpu.gather(k, &mut x, &ids_dev, m)?;
         k.scale(&mut x, (h as f32).sqrt(), (b * h) as u32)?;
-        let ple_layers = self.build_ple(&tokens, &x)?;
+        let ple_layers = self.build_ple(&tokens, &ids_dev, &x)?;
         if prof {
             s.synchronize().ok();
             eprintln!("[batch] embed+ple {:.2}ms", tp.elapsed().as_secs_f64() * 1e3);
         }
         let tl = std::time::Instant::now();
 
-        // Per-token RoPE tables (each sequence's token is at its own absolute position).
-        let rope_freqs = self.rope_freqs_global()?;
-        let (cos_g, sin_g) = rope_neox_tables_at(&positions, c.head_dim_global, c.rope_base_global, Some(&rope_freqs));
+        let (cos_g, sin_g) =
+            rope_neox_tables_at(&positions, c.head_dim_global, c.rope_base_global, self.rope_freqs.as_deref());
         let (cos_s, sin_s) = rope_neox_tables_at(&positions, c.head_dim_swa, c.rope_base_swa, None);
         let (cos_g, sin_g) = (s.clone_htod(&cos_g)?, s.clone_htod(&sin_g)?);
         let (cos_s, sin_s) = (s.clone_htod(&cos_s)?, s.clone_htod(&sin_s)?);
-        let ones = s.clone_htod(&vec![1f32; hd_max])?;
         let pos_dev = s.clone_htod(&positions)?;
 
-        // scratch (m=B rows)
         let mut normed = s.alloc_zeros::<f32>(b * h)?;
-        let mut q = s.alloc_zeros::<f32>(b * nql * hd_max)?;
-        let mut kbuf = s.alloc_zeros::<f32>(b * nkv * hd_max)?;
-        let mut vbuf = s.alloc_zeros::<f32>(b * nkv * hd_max)?;
-        let mut attn = s.alloc_zeros::<f32>(b * nql * hd_max)?;
+        let mut q = s.alloc_zeros::<f32>(b * self.max_q_dim)?;
+        let mut kbuf = s.alloc_zeros::<f32>(b * self.max_kv_dim)?;
+        let mut vbuf = s.alloc_zeros::<f32>(b * self.max_kv_dim)?;
+        let mut attn = s.alloc_zeros::<f32>(b * self.max_q_dim)?;
         let mut o = s.alloc_zeros::<f32>(b * h)?;
         let imax = *c.intermediate.iter().max().unwrap();
         let mut gate = s.alloc_zeros::<f32>(b * imax)?;
@@ -960,9 +1279,6 @@ impl GemmaBackend {
         let mut pe = s.alloc_zeros::<f32>(b * c.n_ple)?;
         let mut pe_proj = s.alloc_zeros::<f32>(b * h)?;
 
-        // Per-layer per-sequence cache pointer arrays, uploaded ONCE (base addresses are stable
-        // between reallocs, which don't happen in steady-state decode). One CudaSlice<u64> per
-        // own-KV layer, reused across the hot loop instead of rebuilt per layer.
         let mut kptr_dev: Vec<CudaSlice<u64>> = Vec::with_capacity(c.own_kv_layers);
         let mut vptr_dev: Vec<CudaSlice<u64>> = Vec::with_capacity(c.own_kv_layers);
         for il in 0..c.own_kv_layers {
@@ -972,8 +1288,7 @@ impl GemmaBackend {
             vptr_dev.push(s.clone_htod(&vps)?);
         }
 
-        let src_swa = c.own_kv_layers - 2;
-        let src_global = c.own_kv_layers - 1;
+        let (src_swa, src_global) = c.shared_kv_sources();
 
         for il in 0..c.n_layers {
             let hd = c.head_dim(il);
@@ -981,6 +1296,8 @@ impl GemmaBackend {
             let (cos, sin) = if swa { (&cos_s, &sin_s) } else { (&cos_g, &sin_g) };
             let window = if swa { c.sliding_window } else { 0 };
             let lw = &self.layers[il];
+            let nql = lw.n_q_heads;
+            let nkv = lw.n_kv_heads;
             let per = nkv * hd;
 
             k.rms_norm(&mut normed, &x, &lw.attn_norm, c.eps, m, hu)?;
@@ -989,12 +1306,11 @@ impl GemmaBackend {
             k.rope_neox(&mut q, cos, sin, m, nql as u32, hd as u32)?;
 
             if il < c.own_kv_layers {
-                lw.wk.matmul(k, &mut kbuf, &normed, None, m)?;
-                lw.wv.matmul(k, &mut vbuf, &normed, None, m)?;
-                k.rms_norm_inplace(&mut kbuf, &lw.k_norm, c.eps, (b * nkv) as u32, hd as u32)?;
-                k.rms_norm_inplace(&mut vbuf, &ones, c.eps, (b * nkv) as u32, hd as u32)?;
+                lw.wk.as_ref().unwrap().matmul(k, &mut kbuf, &normed, None, m)?;
+                lw.wv.as_ref().unwrap().matmul(k, &mut vbuf, &normed, None, m)?;
+                k.rms_norm_inplace(&mut kbuf, lw.k_norm.as_ref().unwrap(), c.eps, (b * nkv) as u32, hd as u32)?;
+                k.rms_norm_inplace(&mut vbuf, &self.ones_hd, c.eps, (b * nkv) as u32, hd as u32)?;
                 k.rope_neox(&mut kbuf, cos, sin, m, nkv as u32, hd as u32)?;
-                // Append all B sequences' new K/V rows into their own caches in one launch.
                 k.kv_append_batched(&kptr_dev[il], &vptr_dev[il], &kbuf, &vbuf, &pos_dev, m, per as u32)?;
                 k.attn_decode_batched(
                     &mut attn,
@@ -1039,12 +1355,9 @@ impl GemmaBackend {
             k.rms_norm_inplace(&mut down, &lw.post_ffw_norm, c.eps, m, hu)?;
             k.add_assign(&mut x, &down, (b * h) as u32)?;
 
-            k.gemm_f32(&mut pe, &lw.ple_inp_gate, &x, m, hu, c.n_ple as u32)?;
-            k.gelu_tanh_inplace(&mut pe, (b * c.n_ple) as u32)?;
-            k.mul_assign(&mut pe, &ple_layers[il], (b * c.n_ple) as u32)?;
-            k.gemm_f32(&mut pe_proj, &lw.ple_proj, &pe, m, c.n_ple as u32, hu)?;
-            k.rms_norm_inplace(&mut pe_proj, &lw.ple_post_norm, c.eps, m, hu)?;
-            k.add_assign(&mut x, &pe_proj, (b * h) as u32)?;
+            if !self.no_ple {
+                run_ple_layer(k, lw, &mut x, &ple_layers[il], &mut pe, &mut pe_proj, None, m, h, c.n_ple, c.eps)?;
+            }
 
             if (lw.out_scale - 1.0).abs() > f32::EPSILON {
                 k.scale(&mut x, lw.out_scale, (b * h) as u32)?;
@@ -1068,7 +1381,6 @@ impl GemmaBackend {
         }
         let all = s.clone_dtoh(&logits)?;
 
-        // Reinsert caches (now one token longer) and split out per-sequence logits.
         for (it, mut cache) in items.iter().zip(caches) {
             cache.len = it.start_pos + 1;
             self.caches.insert(it.seq, cache);
@@ -1076,53 +1388,352 @@ impl GemmaBackend {
         Ok((0..b).map(|bi| all[bi * c.vocab..(bi + 1) * c.vocab].to_vec()).collect())
     }
 
-    fn step_paged(&mut self, it: &tllm_core::engine::ForwardItem, all_logits: bool) -> Result<Vec<Vec<f32>>> {
-        let new_tokens = &it.tokens;
+    #[allow(clippy::too_many_arguments)]
+    fn step_paged(
+        &mut self,
+        seq: tllm_core::kv::SeqId,
+        pos0: usize,
+        new_tokens: &[u32],
+        embed_overrides: &[(usize, Arc<Vec<f32>>)],
+        block_table: &[u32],
+        need_logits: bool,
+        all_logits: bool,
+    ) -> Result<Vec<Vec<f32>>> {
+        let out =
+            self.step_paged_step(seq, pos0, new_tokens, embed_overrides, block_table, need_logits, all_logits, false)?;
+        Ok(out
+            .into_iter()
+            .map(|sl| match sl {
+                StepLogits::Full(r) => r,
+                StepLogits::GreedyToken(_) => unreachable!("fast_greedy=false"),
+            })
+            .collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_paged_step(
+        &mut self,
+        seq: tllm_core::kv::SeqId,
+        pos0: usize,
+        new_tokens: &[u32],
+        embed_overrides: &[(usize, Arc<Vec<f32>>)],
+        block_table: &[u32],
+        need_logits: bool,
+        all_logits: bool,
+        fast_greedy: bool,
+    ) -> Result<Vec<StepLogits>> {
         if new_tokens.is_empty() {
             return Ok(vec![]);
         }
-        let pos0 = it.start_pos;
         let t_n = new_tokens.len();
-        let btable = self.ensure_block_table(it.seq, pos0 + t_n, &it.block_table);
-        let rope_freqs = self.rope_freqs_global()?;
-
-        let c = &self.cfg;
-        let (h, nql, nkv) = (c.hidden, c.n_q_heads, c.n_kv_heads);
-        let (m, hu) = (t_n as u32, h as u32);
-        let hd_max = c.head_dim_global;
-
         for &tok in new_tokens {
-            if tok as usize >= c.vocab {
-                bail!("token {tok} >= vocab {}", c.vocab);
+            if tok as usize >= self.cfg.vocab {
+                bail!("token {tok} >= vocab {}", self.cfg.vocab);
             }
         }
+        let btable = self.ensure_block_table(seq, pos0 + t_n, block_table);
+        let slots = self.paged_kv.as_ref().unwrap().build_slots(&btable, pos0, t_n)?;
+
+        // Fast zero-allocation path for `t_n <= MAX_DECODE_BATCH` (`m = 1` decode, `m = K + 1` verify_draft, short prefills).
+        if t_n <= MAX_DECODE_BATCH {
+            let Self {
+                cfg: c,
+                k,
+                s,
+                layers,
+                output_norm,
+                token_embd_gpu,
+                output_gpu,
+                ple_proj_w_gpu,
+                ple_token_embd_gpu,
+                pn_gpu,
+                ones_hd,
+                rope_freqs,
+                no_ple,
+                ws,
+                g,
+                paged_kv,
+                ..
+            } = self;
+            let kv_pool = paged_kv.as_mut().unwrap();
+            let h = c.hidden;
+            let (m, hu) = (t_n as u32, h as u32);
+
+            if btable.len() > ws.btable.len() {
+                ws.btable = s.alloc_zeros::<u32>(btable.len().next_power_of_two())?;
+            }
+            s.memcpy_htod(new_tokens, &mut ws.ids.slice_mut(0..t_n))?;
+            s.memcpy_htod(&slots, &mut ws.slots.slice_mut(0..t_n))?;
+            s.memcpy_htod(&btable, &mut ws.btable.slice_mut(0..btable.len()))?;
+            if t_n == 1 {
+                let sl = [(pos0 + 1) as u32];
+                s.memcpy_htod(&sl, &mut ws.seq_lens.slice_mut(0..1))?;
+            }
+
+            token_embd_gpu.gather(k, &mut ws.x, &ws.ids, m)?;
+            k.scale(&mut ws.x, (h as f32).sqrt(), (t_n * h) as u32)?;
+            for (off, emb) in embed_overrides {
+                if *off < t_n && emb.len() == h {
+                    s.memcpy_htod(emb.as_slice(), &mut ws.x.slice_mut(off * h..(off + 1) * h))?;
+                }
+            }
+            if !*no_ple {
+                compute_ple_into(
+                    c,
+                    k,
+                    s,
+                    ple_proj_w_gpu,
+                    ple_token_embd_gpu.as_ref(),
+                    pn_gpu,
+                    g,
+                    new_tokens,
+                    &ws.ids,
+                    &ws.x,
+                    Some(&mut ws.x_act),
+                    &mut ws.ple_proj_full,
+                    &mut ws.ple_tok_full,
+                    &mut ws.ple_layers,
+                )?;
+            }
+
+            let (cg, sg) =
+                rope_neox_tables_range(pos0, t_n, c.head_dim_global, c.rope_base_global, rope_freqs.as_deref());
+            let (cs, ss) = rope_neox_tables_range(pos0, t_n, c.head_dim_swa, c.rope_base_swa, None);
+            s.memcpy_htod(&cg, &mut ws.cos_g.slice_mut(0..cg.len()))?;
+            s.memcpy_htod(&sg, &mut ws.sin_g.slice_mut(0..sg.len()))?;
+            s.memcpy_htod(&cs, &mut ws.cos_s.slice_mut(0..cs.len()))?;
+            s.memcpy_htod(&ss, &mut ws.sin_s.slice_mut(0..ss.len()))?;
+
+            let (src_swa, src_global) = c.shared_kv_sources();
+            let max_blks = btable.len() as u32;
+
+            for il in 0..c.n_layers {
+                let hd = c.head_dim(il);
+                let swa = c.is_swa[il];
+                let (cos, sin) = if swa { (&ws.cos_s, &ws.sin_s) } else { (&ws.cos_g, &ws.sin_g) };
+                let window = if swa { c.sliding_window } else { 0 };
+                let lw = &layers[il];
+                let nql = lw.n_q_heads;
+                let nkv = lw.n_kv_heads;
+                let q_dim = nql * hd;
+
+                k.rms_norm(&mut ws.normed, &ws.x, &lw.attn_norm, c.eps, m, hu)?;
+                let act_h = if m == 1 && h.is_multiple_of(32) {
+                    k.quantize_act_q8(&mut ws.x_act, &ws.normed, (h / 32) as u32)?;
+                    Some(&ws.x_act)
+                } else {
+                    None
+                };
+                lw.wq.matmul(k, &mut ws.q, &ws.normed, act_h, m)?;
+                k.rms_norm_inplace(&mut ws.q, &lw.q_norm, c.eps, (t_n * nql) as u32, hd as u32)?;
+                k.rope_neox(&mut ws.q, cos, sin, m, nql as u32, hd as u32)?;
+
+                if il < c.own_kv_layers {
+                    lw.wk.as_ref().unwrap().matmul(k, &mut ws.kbuf, &ws.normed, act_h, m)?;
+                    lw.wv.as_ref().unwrap().matmul(k, &mut ws.vbuf, &ws.normed, act_h, m)?;
+                    k.rms_norm_inplace(
+                        &mut ws.kbuf,
+                        lw.k_norm.as_ref().unwrap(),
+                        c.eps,
+                        (t_n * nkv) as u32,
+                        hd as u32,
+                    )?;
+                    k.rms_norm_inplace(&mut ws.vbuf, ones_hd, c.eps, (t_n * nkv) as u32, hd as u32)?;
+                    k.rope_neox(&mut ws.kbuf, cos, sin, m, nkv as u32, hd as u32)?;
+                    kv_pool.write_layer(k, il, &ws.kbuf, &ws.vbuf, &ws.slots, m)?;
+                }
+                let kv_il = if il < c.own_kv_layers {
+                    il
+                } else if swa {
+                    src_swa
+                } else {
+                    src_global
+                };
+                if m == 1 {
+                    k.paged_attn_decode(
+                        &mut ws.attn,
+                        &ws.q,
+                        &kv_pool.k_pools[kv_il],
+                        &kv_pool.v_pools[kv_il],
+                        &ws.btable,
+                        &ws.seq_lens,
+                        1,
+                        max_blks,
+                        kv_pool.block_size as u32,
+                        nql as u32,
+                        nkv as u32,
+                        hd as u32,
+                        1.0,
+                        window,
+                        0.0,
+                        kv_pool.dtype.code(),
+                    )?;
+                } else {
+                    k.paged_attn_prefill(
+                        &mut ws.attn,
+                        &ws.q,
+                        &kv_pool.k_pools[kv_il],
+                        &kv_pool.v_pools[kv_il],
+                        &ws.btable,
+                        pos0 as u32,
+                        m,
+                        kv_pool.block_size as u32,
+                        nql as u32,
+                        nkv as u32,
+                        hd as u32,
+                        1.0,
+                        window,
+                        0.0,
+                        kv_pool.dtype.code(),
+                    )?;
+                }
+
+                if m == 1 && q_dim.is_multiple_of(32) {
+                    k.quantize_act_q8(&mut ws.x_act, &ws.attn, (q_dim / 32) as u32)?;
+                    lw.wo.matmul(k, &mut ws.o, &ws.attn, Some(&ws.x_act), 1)?;
+                } else {
+                    lw.wo.matmul(k, &mut ws.o, &ws.attn, None, m)?;
+                }
+                if m == 1 {
+                    k.rms_norm_add(&mut ws.x, &ws.o, &lw.post_attn_norm, c.eps, hu)?;
+                } else {
+                    k.rms_norm_inplace(&mut ws.o, &lw.post_attn_norm, c.eps, m, hu)?;
+                    k.add_assign(&mut ws.x, &ws.o, (t_n * h) as u32)?;
+                }
+
+                let inter = c.intermediate[il];
+                let iu = inter as u32;
+                let i_n = (t_n * inter) as u32;
+                k.rms_norm(&mut ws.normed, &ws.x, &lw.ffn_norm, c.eps, m, hu)?;
+                if m == 1 && h.is_multiple_of(32) {
+                    k.quantize_act_q8(&mut ws.x_act, &ws.normed, (h / 32) as u32)?;
+                    lw.ffn_gate.matmul(k, &mut ws.gate, &ws.normed, Some(&ws.x_act), 1)?;
+                    lw.ffn_up.matmul(k, &mut ws.up, &ws.normed, Some(&ws.x_act), 1)?;
+                    k.gelu_tanh_inplace(&mut ws.gate, iu)?;
+                    k.mul_assign(&mut ws.gate, &ws.up, iu)?;
+                    if inter.is_multiple_of(32) {
+                        k.quantize_act_q8(&mut ws.x_act, &ws.gate, (inter / 32) as u32)?;
+                        lw.ffn_down.matmul(k, &mut ws.down, &ws.gate, Some(&ws.x_act), 1)?;
+                    } else {
+                        lw.ffn_down.matmul(k, &mut ws.down, &ws.gate, None, 1)?;
+                    }
+                } else if m == 1 {
+                    k.ffn_gate_up_gguf(
+                        &mut ws.gate,
+                        &lw.ffn_gate.bytes,
+                        lw.ffn_gate.ty,
+                        &lw.ffn_up.bytes,
+                        lw.ffn_up.ty,
+                        &ws.normed,
+                        hu,
+                        iu,
+                        1,
+                    )?;
+                    lw.ffn_down.matmul(k, &mut ws.down, &ws.gate, None, 1)?;
+                } else {
+                    lw.ffn_gate.matmul(k, &mut ws.gate, &ws.normed, None, m)?;
+                    lw.ffn_up.matmul(k, &mut ws.up, &ws.normed, None, m)?;
+                    k.gelu_tanh_inplace(&mut ws.gate, i_n)?;
+                    k.mul_assign(&mut ws.gate, &ws.up, i_n)?;
+                    lw.ffn_down.matmul(k, &mut ws.down, &ws.gate, None, m)?;
+                }
+                if m == 1 {
+                    k.rms_norm_add(&mut ws.x, &ws.down, &lw.post_ffw_norm, c.eps, hu)?;
+                } else {
+                    k.rms_norm_inplace(&mut ws.down, &lw.post_ffw_norm, c.eps, m, hu)?;
+                    k.add_assign(&mut ws.x, &ws.down, (t_n * h) as u32)?;
+                }
+
+                if !*no_ple {
+                    run_ple_layer(
+                        k,
+                        lw,
+                        &mut ws.x,
+                        &ws.ple_layers[il],
+                        &mut ws.pe,
+                        &mut ws.pe_proj,
+                        Some(&mut ws.x_act),
+                        m,
+                        h,
+                        c.n_ple,
+                        c.eps,
+                    )?;
+                }
+                if (lw.out_scale - 1.0).abs() > f32::EPSILON {
+                    k.scale(&mut ws.x, lw.out_scale, (t_n * h) as u32)?;
+                }
+            }
+
+            if !need_logits && !all_logits {
+                return Ok(vec![]);
+            }
+            let lm_w = output_gpu.as_ref().unwrap_or(token_embd_gpu);
+            if all_logits {
+                k.rms_norm(&mut ws.normed, &ws.x, output_norm, c.eps, m, hu)?;
+                let mut logits = s.alloc_zeros::<f32>(t_n * c.vocab)?;
+                lm_w.matmul(k, &mut logits, &ws.normed, None, m)?;
+                if c.final_softcap > 0.0 {
+                    k.softcap(&mut logits, c.final_softcap, (t_n * c.vocab) as u32)?;
+                }
+                s.synchronize()?;
+                let all = s.clone_dtoh(&logits)?;
+                return Ok((0..t_n).map(|i| StepLogits::Full(all[i * c.vocab..(i + 1) * c.vocab].to_vec())).collect());
+            }
+
+            if t_n == 1 {
+                k.rms_norm(&mut ws.normed, &ws.x, output_norm, c.eps, 1, hu)?;
+            } else {
+                s.memcpy_dtod(&ws.x.slice((t_n - 1) * h..t_n * h), &mut ws.last_x)?;
+                k.rms_norm(&mut ws.normed, &ws.last_x, output_norm, c.eps, 1, hu)?;
+            }
+            let lm_act = if h.is_multiple_of(32) {
+                k.quantize_act_q8(&mut ws.x_act, &ws.normed, (h / 32) as u32)?;
+                Some(&ws.x_act)
+            } else {
+                None
+            };
+            lm_w.matmul(k, &mut ws.logits_1, &ws.normed, lm_act, 1)?;
+            if c.final_softcap > 0.0 {
+                k.softcap(&mut ws.logits_1, c.final_softcap, c.vocab as u32)?;
+            }
+            if fast_greedy {
+                k.argmax_rows(&mut ws.argmax_ids, &ws.logits_1, 1, c.vocab as u32)?;
+                s.synchronize()?;
+                let id = s.clone_dtoh(&ws.argmax_ids)?[0];
+                return Ok(vec![StepLogits::GreedyToken(id)]);
+            }
+            s.synchronize()?;
+            return Ok(vec![StepLogits::Full(s.clone_dtoh(&ws.logits_1)?)]);
+        }
+
+        // Chunked prefill path (`64 < t_n <= MAX_PREFILL_CHUNK = 2048`): peak scratch < 550 MiB!
+        let h = self.cfg.hidden;
+        let (m, hu) = (t_n as u32, h as u32);
         let ids_dev = self.s.clone_htod(new_tokens)?;
         let mut x = self.s.alloc_zeros::<f32>(t_n * h)?;
         self.token_embd_gpu.gather(&self.k, &mut x, &ids_dev, m)?;
         self.k.scale(&mut x, (h as f32).sqrt(), (t_n * h) as u32)?;
-        for (off, emb) in &it.embed_overrides {
+        for (off, emb) in embed_overrides {
             if *off < t_n && emb.len() == h {
                 self.s.memcpy_htod(emb.as_slice(), &mut x.slice_mut(off * h..(off + 1) * h))?;
             }
         }
-        let ple_layers = self.build_ple(new_tokens, &x)?;
+        let ple_layers = if !self.no_ple { self.build_ple(new_tokens, &ids_dev, &x)? } else { Vec::new() };
 
+        let c = &self.cfg;
         let (cos_g, sin_g) =
-            rope_neox_tables_range(pos0, t_n, c.head_dim_global, c.rope_base_global, Some(&rope_freqs));
+            rope_neox_tables_range(pos0, t_n, c.head_dim_global, c.rope_base_global, self.rope_freqs.as_deref());
         let (cos_s, sin_s) = rope_neox_tables_range(pos0, t_n, c.head_dim_swa, c.rope_base_swa, None);
         let (cos_g, sin_g) = (self.s.clone_htod(&cos_g)?, self.s.clone_htod(&sin_g)?);
         let (cos_s, sin_s) = (self.s.clone_htod(&cos_s)?, self.s.clone_htod(&sin_s)?);
-        let ones = self.s.clone_htod(&vec![1f32; hd_max])?;
-
-        let slots = self.paged_kv.as_ref().unwrap().build_slots(&btable, pos0, t_n)?;
         let slots_dev = self.s.clone_htod(&slots)?;
         let btable_dev = self.s.clone_htod(&btable)?;
 
         let mut normed = self.s.alloc_zeros::<f32>(t_n * h)?;
-        let mut q = self.s.alloc_zeros::<f32>(t_n * nql * hd_max)?;
-        let mut kbuf = self.s.alloc_zeros::<f32>(t_n * nkv * hd_max)?;
-        let mut vbuf = self.s.alloc_zeros::<f32>(t_n * nkv * hd_max)?;
-        let mut attn = self.s.alloc_zeros::<f32>(t_n * nql * hd_max)?;
+        let mut q = self.s.alloc_zeros::<f32>(t_n * self.max_q_dim)?;
+        let mut kbuf = self.s.alloc_zeros::<f32>(t_n * self.max_kv_dim)?;
+        let mut vbuf = self.s.alloc_zeros::<f32>(t_n * self.max_kv_dim)?;
+        let mut attn = self.s.alloc_zeros::<f32>(t_n * self.max_q_dim)?;
         let mut o = self.s.alloc_zeros::<f32>(t_n * h)?;
         let imax = *c.intermediate.iter().max().unwrap();
         let mut gate = self.s.alloc_zeros::<f32>(t_n * imax)?;
@@ -1131,8 +1742,7 @@ impl GemmaBackend {
         let mut pe = self.s.alloc_zeros::<f32>(t_n * c.n_ple)?;
         let mut pe_proj = self.s.alloc_zeros::<f32>(t_n * h)?;
 
-        let src_swa = c.own_kv_layers - 2;
-        let src_global = c.own_kv_layers - 1;
+        let (src_swa, src_global) = c.shared_kv_sources();
         let kv_pool = self.paged_kv.as_mut().unwrap();
         let k = &self.k;
 
@@ -1142,6 +1752,8 @@ impl GemmaBackend {
             let (cos, sin) = if swa { (&cos_s, &sin_s) } else { (&cos_g, &sin_g) };
             let window = if swa { c.sliding_window } else { 0 };
             let lw = &self.layers[il];
+            let nql = lw.n_q_heads;
+            let nkv = lw.n_kv_heads;
 
             k.rms_norm(&mut normed, &x, &lw.attn_norm, c.eps, m, hu)?;
             lw.wq.matmul(k, &mut q, &normed, None, m)?;
@@ -1149,136 +1761,138 @@ impl GemmaBackend {
             k.rope_neox(&mut q, cos, sin, m, nql as u32, hd as u32)?;
 
             if il < c.own_kv_layers {
-                lw.wk.matmul(k, &mut kbuf, &normed, None, m)?;
-                lw.wv.matmul(k, &mut vbuf, &normed, None, m)?;
-                k.rms_norm_inplace(&mut kbuf, &lw.k_norm, c.eps, (t_n * nkv) as u32, hd as u32)?;
-                k.rms_norm_inplace(&mut vbuf, &ones, c.eps, (t_n * nkv) as u32, hd as u32)?;
+                lw.wk.as_ref().unwrap().matmul(k, &mut kbuf, &normed, None, m)?;
+                lw.wv.as_ref().unwrap().matmul(k, &mut vbuf, &normed, None, m)?;
+                k.rms_norm_inplace(&mut kbuf, lw.k_norm.as_ref().unwrap(), c.eps, (t_n * nkv) as u32, hd as u32)?;
+                k.rms_norm_inplace(&mut vbuf, &self.ones_hd, c.eps, (t_n * nkv) as u32, hd as u32)?;
                 k.rope_neox(&mut kbuf, cos, sin, m, nkv as u32, hd as u32)?;
                 kv_pool.write_layer(k, il, &kbuf, &vbuf, &slots_dev, m)?;
-                k.paged_attn_prefill(
-                    &mut attn,
-                    &q,
-                    &kv_pool.k_pools[il],
-                    &kv_pool.v_pools[il],
-                    &btable_dev,
-                    pos0 as u32,
-                    m,
-                    kv_pool.block_size as u32,
-                    nql as u32,
-                    nkv as u32,
-                    hd as u32,
-                    1.0,
-                    window,
-                    0.0,
-                    kv_pool.dtype.code(),
-                )?;
-            } else {
-                let src = if swa { src_swa } else { src_global };
-                k.paged_attn_prefill(
-                    &mut attn,
-                    &q,
-                    &kv_pool.k_pools[src],
-                    &kv_pool.v_pools[src],
-                    &btable_dev,
-                    pos0 as u32,
-                    m,
-                    kv_pool.block_size as u32,
-                    nql as u32,
-                    nkv as u32,
-                    hd as u32,
-                    1.0,
-                    window,
-                    0.0,
-                    kv_pool.dtype.code(),
-                )?;
             }
+            let kv_il = if il < c.own_kv_layers {
+                il
+            } else if swa {
+                src_swa
+            } else {
+                src_global
+            };
+            k.paged_attn_prefill(
+                &mut attn,
+                &q,
+                &kv_pool.k_pools[kv_il],
+                &kv_pool.v_pools[kv_il],
+                &btable_dev,
+                pos0 as u32,
+                m,
+                kv_pool.block_size as u32,
+                nql as u32,
+                nkv as u32,
+                hd as u32,
+                1.0,
+                window,
+                0.0,
+                kv_pool.dtype.code(),
+            )?;
             lw.wo.matmul(k, &mut o, &attn, None, m)?;
-            if m == 1 {
-                k.rms_norm_add(&mut x, &o, &lw.post_attn_norm, c.eps, hu)?;
-            } else {
-                k.rms_norm_inplace(&mut o, &lw.post_attn_norm, c.eps, m, hu)?;
-                k.add_assign(&mut x, &o, (t_n * h) as u32)?;
-            }
+            k.rms_norm_inplace(&mut o, &lw.post_attn_norm, c.eps, m, hu)?;
+            k.add_assign(&mut x, &o, (t_n * h) as u32)?;
 
-            let iu = c.intermediate[il] as u32;
             let i_n = (t_n * c.intermediate[il]) as u32;
             k.rms_norm(&mut normed, &x, &lw.ffn_norm, c.eps, m, hu)?;
-            if m == 1 {
-                k.ffn_gate_up_gguf(
-                    &mut gate,
-                    &lw.ffn_gate.bytes,
-                    lw.ffn_gate.ty,
-                    &lw.ffn_up.bytes,
-                    lw.ffn_up.ty,
-                    &normed,
-                    hu,
-                    iu,
-                    1,
-                )?;
-            } else {
-                lw.ffn_gate.matmul(k, &mut gate, &normed, None, m)?;
-                lw.ffn_up.matmul(k, &mut up, &normed, None, m)?;
-                k.gelu_tanh_inplace(&mut gate, i_n)?;
-                k.mul_assign(&mut gate, &up, i_n)?;
-            }
+            lw.ffn_gate.matmul(k, &mut gate, &normed, None, m)?;
+            lw.ffn_up.matmul(k, &mut up, &normed, None, m)?;
+            k.gelu_tanh_inplace(&mut gate, i_n)?;
+            k.mul_assign(&mut gate, &up, i_n)?;
             lw.ffn_down.matmul(k, &mut down, &gate, None, m)?;
-            if m == 1 {
-                k.rms_norm_add(&mut x, &down, &lw.post_ffw_norm, c.eps, hu)?;
-            } else {
-                k.rms_norm_inplace(&mut down, &lw.post_ffw_norm, c.eps, m, hu)?;
-                k.add_assign(&mut x, &down, (t_n * h) as u32)?;
-            }
+            k.rms_norm_inplace(&mut down, &lw.post_ffw_norm, c.eps, m, hu)?;
+            k.add_assign(&mut x, &down, (t_n * h) as u32)?;
 
-            if std::env::var_os("TLLM_NO_PLE").is_none() {
-                if m == 1 {
-                    k.ple_gate(&mut pe, &lw.ple_inp_gate, &x, &ple_layers[il], hu, c.n_ple as u32)?;
-                    k.gemv_f32(&mut pe_proj, &lw.ple_proj, &pe, c.n_ple as u32, hu)?;
-                    k.rms_norm_add(&mut x, &pe_proj, &lw.ple_post_norm, c.eps, hu)?;
-                } else {
-                    k.gemm_f32(&mut pe, &lw.ple_inp_gate, &x, m, hu, c.n_ple as u32)?;
-                    k.gelu_tanh_inplace(&mut pe, (t_n * c.n_ple) as u32)?;
-                    k.mul_assign(&mut pe, &ple_layers[il], (t_n * c.n_ple) as u32)?;
-                    k.gemm_f32(&mut pe_proj, &lw.ple_proj, &pe, m, c.n_ple as u32, hu)?;
-                    k.rms_norm_inplace(&mut pe_proj, &lw.ple_post_norm, c.eps, m, hu)?;
-                    k.add_assign(&mut x, &pe_proj, (t_n * h) as u32)?;
-                }
+            if !self.no_ple {
+                run_ple_layer(k, lw, &mut x, &ple_layers[il], &mut pe, &mut pe_proj, None, m, h, c.n_ple, c.eps)?;
             }
             if (lw.out_scale - 1.0).abs() > f32::EPSILON {
                 k.scale(&mut x, lw.out_scale, (t_n * h) as u32)?;
             }
         }
 
-        if !it.need_logits && !all_logits {
+        // Intermediate prefill sub-chunk: skip `output_norm`, `lm_head`, `softcap`, and D2H completely!
+        if !need_logits && !all_logits {
             self.s.synchronize()?;
             return Ok(vec![]);
         }
-        k.rms_norm(&mut normed, &x, &self.output_norm, c.eps, m, hu)?;
-        let mut logits = self.s.alloc_zeros::<f32>(t_n * c.vocab)?;
-        self.output_gpu.as_ref().unwrap_or(&self.token_embd_gpu).matmul(k, &mut logits, &normed, None, m)?;
+
+        let lm_w = self.output_gpu.as_ref().unwrap_or(&self.token_embd_gpu);
+        if all_logits {
+            k.rms_norm(&mut normed, &x, &self.output_norm, c.eps, m, hu)?;
+            let mut logits = self.s.alloc_zeros::<f32>(t_n * c.vocab)?;
+            lm_w.matmul(k, &mut logits, &normed, None, m)?;
+            if c.final_softcap > 0.0 {
+                k.softcap(&mut logits, c.final_softcap, (t_n * c.vocab) as u32)?;
+            }
+            self.s.synchronize()?;
+            let all = self.s.clone_dtoh(&logits)?;
+            return Ok((0..t_n).map(|i| StepLogits::Full(all[i * c.vocab..(i + 1) * c.vocab].to_vec())).collect());
+        }
+
+        // Final prefill sub-chunk (`t_n > 1`, `!all_logits`): slice ONLY row `t_n - 1` (`m = 1`),
+        // computing 1 MiB of logits instead of `t_n * vocab * 4` (8.00 GiB)!
+        self.s.memcpy_dtod(&x.slice((t_n - 1) * h..t_n * h), &mut self.ws.last_x)?;
+        k.rms_norm(&mut self.ws.normed, &self.ws.last_x, &self.output_norm, c.eps, 1, hu)?;
+        let lm_act = if h.is_multiple_of(32) {
+            k.quantize_act_q8(&mut self.ws.x_act, &self.ws.normed, (h / 32) as u32)?;
+            Some(&self.ws.x_act)
+        } else {
+            None
+        };
+        lm_w.matmul(k, &mut self.ws.logits_1, &self.ws.normed, lm_act, 1)?;
         if c.final_softcap > 0.0 {
-            k.softcap(&mut logits, c.final_softcap, (t_n * c.vocab) as u32)?;
+            k.softcap(&mut self.ws.logits_1, c.final_softcap, c.vocab as u32)?;
+        }
+        if fast_greedy {
+            k.argmax_rows(&mut self.ws.argmax_ids, &self.ws.logits_1, 1, c.vocab as u32)?;
+            self.s.synchronize()?;
+            let id = self.s.clone_dtoh(&self.ws.argmax_ids)?[0];
+            return Ok(vec![StepLogits::GreedyToken(id)]);
         }
         self.s.synchronize()?;
-        let all = self.s.clone_dtoh(&logits)?;
-        if all_logits {
-            return Ok((0..t_n).map(|i| all[i * c.vocab..(i + 1) * c.vocab].to_vec()).collect());
-        }
-        let last = t_n - 1;
-        Ok(vec![all[last * c.vocab..(last + 1) * c.vocab].to_vec()])
+        Ok(vec![StepLogits::Full(self.s.clone_dtoh(&self.ws.logits_1)?)])
     }
 
     fn forward_batched_paged(&mut self, items: &[tllm_core::engine::ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let out = self.forward_batched_paged_step(items, &[])?;
+        Ok(out
+            .into_iter()
+            .map(|sl| match sl {
+                StepLogits::Full(r) => r,
+                StepLogits::GreedyToken(_) => unreachable!("fast_greedy=[]"),
+            })
+            .collect())
+    }
+
+    fn forward_batched_paged_step(
+        &mut self,
+        items: &[tllm_core::engine::ForwardItem],
+        fast_greedy: &[bool],
+    ) -> Result<Vec<StepLogits>> {
         let b = items.len();
+        if b == 0 {
+            return Ok(vec![]);
+        }
+        let all_fast_greedy = fast_greedy.len() == b && fast_greedy.iter().all(|&fg| fg);
+
         let mut btables = Vec::with_capacity(b);
         let mut positions = Vec::with_capacity(b);
         let mut seq_lens = Vec::with_capacity(b);
         let mut tokens = Vec::with_capacity(b);
         for it in items {
+            let tok = it.tokens[0];
+            if tok as usize >= self.cfg.vocab {
+                bail!("token {tok} >= vocab {}", self.cfg.vocab);
+            }
             let bt = self.ensure_block_table(it.seq, it.start_pos + 1, &it.block_table);
             btables.push(bt);
             positions.push(it.start_pos as u32);
             seq_lens.push((it.start_pos + 1) as u32);
-            tokens.push(it.tokens[0]);
+            tokens.push(tok);
         }
         let max_blks = btables.iter().map(|t| t.len()).max().unwrap_or(1).max(1);
         let mut flat_bt = vec![0u32; b * max_blks];
@@ -1290,39 +1904,206 @@ impl GemmaBackend {
                 all_slots.push(pool.build_slots(&btables[bi], items[bi].start_pos, 1)?[0]);
             }
         }
-        let rope_freqs = self.rope_freqs_global()?;
 
-        let c = &self.cfg;
-        let (h, nql, nkv) = (c.hidden, c.n_q_heads, c.n_kv_heads);
-        let hd_max = c.head_dim_global;
+        // Fast persistent-workspace path for `b <= MAX_DECODE_BATCH` (`64` concurrent sequences): ZERO `alloc_zeros`!
+        if b <= MAX_DECODE_BATCH {
+            let Self {
+                cfg: c,
+                k,
+                s,
+                layers,
+                output_norm,
+                token_embd_gpu,
+                output_gpu,
+                ple_proj_w_gpu,
+                ple_token_embd_gpu,
+                pn_gpu,
+                ones_hd,
+                rope_freqs,
+                no_ple,
+                ws,
+                g,
+                paged_kv,
+                ..
+            } = self;
+            let kv_pool = paged_kv.as_mut().unwrap();
+            let h = c.hidden;
+            let m = b as u32;
+            let hu = h as u32;
+
+            if flat_bt.len() > ws.btable.len() {
+                ws.btable = s.alloc_zeros::<u32>(flat_bt.len().next_power_of_two())?;
+            }
+            s.memcpy_htod(&tokens, &mut ws.ids.slice_mut(0..b))?;
+            s.memcpy_htod(&all_slots, &mut ws.slots.slice_mut(0..b))?;
+            s.memcpy_htod(&seq_lens, &mut ws.seq_lens.slice_mut(0..b))?;
+            s.memcpy_htod(&flat_bt, &mut ws.btable.slice_mut(0..flat_bt.len()))?;
+
+            token_embd_gpu.gather(k, &mut ws.x, &ws.ids, m)?;
+            k.scale(&mut ws.x, (h as f32).sqrt(), (b * h) as u32)?;
+            if !*no_ple {
+                compute_ple_into(
+                    c,
+                    k,
+                    s,
+                    ple_proj_w_gpu,
+                    ple_token_embd_gpu.as_ref(),
+                    pn_gpu,
+                    g,
+                    &tokens,
+                    &ws.ids,
+                    &ws.x,
+                    None,
+                    &mut ws.ple_proj_full,
+                    &mut ws.ple_tok_full,
+                    &mut ws.ple_layers,
+                )?;
+            }
+
+            let (cg, sg) =
+                rope_neox_tables_at(&positions, c.head_dim_global, c.rope_base_global, rope_freqs.as_deref());
+            let (cs, ss) = rope_neox_tables_at(&positions, c.head_dim_swa, c.rope_base_swa, None);
+            s.memcpy_htod(&cg, &mut ws.cos_g.slice_mut(0..cg.len()))?;
+            s.memcpy_htod(&sg, &mut ws.sin_g.slice_mut(0..sg.len()))?;
+            s.memcpy_htod(&cs, &mut ws.cos_s.slice_mut(0..cs.len()))?;
+            s.memcpy_htod(&ss, &mut ws.sin_s.slice_mut(0..ss.len()))?;
+
+            let (src_swa, src_global) = c.shared_kv_sources();
+
+            for il in 0..c.n_layers {
+                let hd = c.head_dim(il);
+                let swa = c.is_swa[il];
+                let (cos, sin) = if swa { (&ws.cos_s, &ws.sin_s) } else { (&ws.cos_g, &ws.sin_g) };
+                let window = if swa { c.sliding_window } else { 0 };
+                let lw = &layers[il];
+                let nql = lw.n_q_heads;
+                let nkv = lw.n_kv_heads;
+
+                k.rms_norm(&mut ws.normed, &ws.x, &lw.attn_norm, c.eps, m, hu)?;
+                lw.wq.matmul(k, &mut ws.q, &ws.normed, None, m)?;
+                k.rms_norm_inplace(&mut ws.q, &lw.q_norm, c.eps, (b * nql) as u32, hd as u32)?;
+                k.rope_neox(&mut ws.q, cos, sin, m, nql as u32, hd as u32)?;
+
+                if il < c.own_kv_layers {
+                    lw.wk.as_ref().unwrap().matmul(k, &mut ws.kbuf, &ws.normed, None, m)?;
+                    lw.wv.as_ref().unwrap().matmul(k, &mut ws.vbuf, &ws.normed, None, m)?;
+                    k.rms_norm_inplace(&mut ws.kbuf, lw.k_norm.as_ref().unwrap(), c.eps, (b * nkv) as u32, hd as u32)?;
+                    k.rms_norm_inplace(&mut ws.vbuf, ones_hd, c.eps, (b * nkv) as u32, hd as u32)?;
+                    k.rope_neox(&mut ws.kbuf, cos, sin, m, nkv as u32, hd as u32)?;
+                    kv_pool.write_layer(k, il, &ws.kbuf, &ws.vbuf, &ws.slots, m)?;
+                }
+                let kv_il = if il < c.own_kv_layers {
+                    il
+                } else if swa {
+                    src_swa
+                } else {
+                    src_global
+                };
+                k.paged_attn_decode(
+                    &mut ws.attn,
+                    &ws.q,
+                    &kv_pool.k_pools[kv_il],
+                    &kv_pool.v_pools[kv_il],
+                    &ws.btable,
+                    &ws.seq_lens,
+                    m,
+                    max_blks as u32,
+                    kv_pool.block_size as u32,
+                    nql as u32,
+                    nkv as u32,
+                    hd as u32,
+                    1.0,
+                    window,
+                    0.0,
+                    kv_pool.dtype.code(),
+                )?;
+                lw.wo.matmul(k, &mut ws.o, &ws.attn, None, m)?;
+                k.rms_norm_inplace(&mut ws.o, &lw.post_attn_norm, c.eps, m, hu)?;
+                k.add_assign(&mut ws.x, &ws.o, (b * h) as u32)?;
+
+                let i_n = (b * c.intermediate[il]) as u32;
+                k.rms_norm(&mut ws.normed, &ws.x, &lw.ffn_norm, c.eps, m, hu)?;
+                lw.ffn_gate.matmul(k, &mut ws.gate, &ws.normed, None, m)?;
+                lw.ffn_up.matmul(k, &mut ws.up, &ws.normed, None, m)?;
+                k.gelu_tanh_inplace(&mut ws.gate, i_n)?;
+                k.mul_assign(&mut ws.gate, &ws.up, i_n)?;
+                lw.ffn_down.matmul(k, &mut ws.down, &ws.gate, None, m)?;
+                k.rms_norm_inplace(&mut ws.down, &lw.post_ffw_norm, c.eps, m, hu)?;
+                k.add_assign(&mut ws.x, &ws.down, (b * h) as u32)?;
+
+                if !*no_ple {
+                    run_ple_layer(
+                        k,
+                        lw,
+                        &mut ws.x,
+                        &ws.ple_layers[il],
+                        &mut ws.pe,
+                        &mut ws.pe_proj,
+                        None,
+                        m,
+                        h,
+                        c.n_ple,
+                        c.eps,
+                    )?;
+                }
+                if (lw.out_scale - 1.0).abs() > f32::EPSILON {
+                    k.scale(&mut ws.x, lw.out_scale, (b * h) as u32)?;
+                }
+            }
+
+            k.rms_norm(&mut ws.normed, &ws.x, output_norm, c.eps, m, hu)?;
+            let lm_w = output_gpu.as_ref().unwrap_or(token_embd_gpu);
+            lm_w.matmul(k, &mut ws.logits_batch, &ws.normed, None, m)?;
+            if c.final_softcap > 0.0 {
+                k.softcap(&mut ws.logits_batch, c.final_softcap, (b * c.vocab) as u32)?;
+            }
+            if all_fast_greedy {
+                k.argmax_rows(&mut ws.argmax_ids, &ws.logits_batch, m, c.vocab as u32)?;
+                s.synchronize()?;
+                let ids_h = s.clone_dtoh(&ws.argmax_ids)?;
+                return Ok((0..b).map(|bi| StepLogits::GreedyToken(ids_h[bi])).collect());
+            }
+            let mut out_logits = s.alloc_zeros::<f32>(b * c.vocab)?;
+            s.memcpy_dtod(&ws.logits_batch.slice(0..b * c.vocab), &mut out_logits)?;
+            s.synchronize()?;
+            let all = s.clone_dtoh(&out_logits)?;
+            return Ok((0..b)
+                .map(|bi| {
+                    let row = &all[bi * c.vocab..(bi + 1) * c.vocab];
+                    if fast_greedy.get(bi).copied().unwrap_or(false) {
+                        StepLogits::GreedyToken(argmax_u32(row))
+                    } else {
+                        StepLogits::Full(row.to_vec())
+                    }
+                })
+                .collect());
+        }
+
+        // Fallback for `b > MAX_DECODE_BATCH` (`b > 64`).
+        let h = self.cfg.hidden;
         let m = b as u32;
         let hu = h as u32;
-
-        for &tok in &tokens {
-            if tok as usize >= c.vocab {
-                bail!("token {tok} >= vocab {}", c.vocab);
-            }
-        }
         let ids_dev = self.s.clone_htod(&tokens)?;
         let mut x = self.s.alloc_zeros::<f32>(b * h)?;
         self.token_embd_gpu.gather(&self.k, &mut x, &ids_dev, m)?;
         self.k.scale(&mut x, (h as f32).sqrt(), (b * h) as u32)?;
-        let ple_layers = self.build_ple(&tokens, &x)?;
+        let ple_layers = if !self.no_ple { self.build_ple(&tokens, &ids_dev, &x)? } else { Vec::new() };
 
-        let (cos_g, sin_g) = rope_neox_tables_at(&positions, c.head_dim_global, c.rope_base_global, Some(&rope_freqs));
+        let c = &self.cfg;
+        let (cos_g, sin_g) =
+            rope_neox_tables_at(&positions, c.head_dim_global, c.rope_base_global, self.rope_freqs.as_deref());
         let (cos_s, sin_s) = rope_neox_tables_at(&positions, c.head_dim_swa, c.rope_base_swa, None);
         let (cos_g, sin_g) = (self.s.clone_htod(&cos_g)?, self.s.clone_htod(&sin_g)?);
         let (cos_s, sin_s) = (self.s.clone_htod(&cos_s)?, self.s.clone_htod(&sin_s)?);
-        let ones = self.s.clone_htod(&vec![1f32; hd_max])?;
         let slots_dev = self.s.clone_htod(&all_slots)?;
         let bt_dev = self.s.clone_htod(&flat_bt)?;
         let sl_dev = self.s.clone_htod(&seq_lens)?;
 
         let mut normed = self.s.alloc_zeros::<f32>(b * h)?;
-        let mut q = self.s.alloc_zeros::<f32>(b * nql * hd_max)?;
-        let mut kbuf = self.s.alloc_zeros::<f32>(b * nkv * hd_max)?;
-        let mut vbuf = self.s.alloc_zeros::<f32>(b * nkv * hd_max)?;
-        let mut attn = self.s.alloc_zeros::<f32>(b * nql * hd_max)?;
+        let mut q = self.s.alloc_zeros::<f32>(b * self.max_q_dim)?;
+        let mut kbuf = self.s.alloc_zeros::<f32>(b * self.max_kv_dim)?;
+        let mut vbuf = self.s.alloc_zeros::<f32>(b * self.max_kv_dim)?;
+        let mut attn = self.s.alloc_zeros::<f32>(b * self.max_q_dim)?;
         let mut o = self.s.alloc_zeros::<f32>(b * h)?;
         let imax = *c.intermediate.iter().max().unwrap();
         let mut gate = self.s.alloc_zeros::<f32>(b * imax)?;
@@ -1331,8 +2112,7 @@ impl GemmaBackend {
         let mut pe = self.s.alloc_zeros::<f32>(b * c.n_ple)?;
         let mut pe_proj = self.s.alloc_zeros::<f32>(b * h)?;
 
-        let src_swa = c.own_kv_layers - 2;
-        let src_global = c.own_kv_layers - 1;
+        let (src_swa, src_global) = c.shared_kv_sources();
         let kv_pool = self.paged_kv.as_mut().unwrap();
         let k = &self.k;
 
@@ -1342,6 +2122,8 @@ impl GemmaBackend {
             let (cos, sin) = if swa { (&cos_s, &sin_s) } else { (&cos_g, &sin_g) };
             let window = if swa { c.sliding_window } else { 0 };
             let lw = &self.layers[il];
+            let nql = lw.n_q_heads;
+            let nkv = lw.n_kv_heads;
 
             k.rms_norm(&mut normed, &x, &lw.attn_norm, c.eps, m, hu)?;
             lw.wq.matmul(k, &mut q, &normed, None, m)?;
@@ -1349,51 +2131,38 @@ impl GemmaBackend {
             k.rope_neox(&mut q, cos, sin, m, nql as u32, hd as u32)?;
 
             if il < c.own_kv_layers {
-                lw.wk.matmul(k, &mut kbuf, &normed, None, m)?;
-                lw.wv.matmul(k, &mut vbuf, &normed, None, m)?;
-                k.rms_norm_inplace(&mut kbuf, &lw.k_norm, c.eps, (b * nkv) as u32, hd as u32)?;
-                k.rms_norm_inplace(&mut vbuf, &ones, c.eps, (b * nkv) as u32, hd as u32)?;
+                lw.wk.as_ref().unwrap().matmul(k, &mut kbuf, &normed, None, m)?;
+                lw.wv.as_ref().unwrap().matmul(k, &mut vbuf, &normed, None, m)?;
+                k.rms_norm_inplace(&mut kbuf, lw.k_norm.as_ref().unwrap(), c.eps, (b * nkv) as u32, hd as u32)?;
+                k.rms_norm_inplace(&mut vbuf, &self.ones_hd, c.eps, (b * nkv) as u32, hd as u32)?;
                 k.rope_neox(&mut kbuf, cos, sin, m, nkv as u32, hd as u32)?;
                 kv_pool.write_layer(k, il, &kbuf, &vbuf, &slots_dev, m)?;
-                k.paged_attn_decode(
-                    &mut attn,
-                    &q,
-                    &kv_pool.k_pools[il],
-                    &kv_pool.v_pools[il],
-                    &bt_dev,
-                    &sl_dev,
-                    m,
-                    max_blks as u32,
-                    kv_pool.block_size as u32,
-                    nql as u32,
-                    nkv as u32,
-                    hd as u32,
-                    1.0,
-                    window,
-                    0.0,
-                    kv_pool.dtype.code(),
-                )?;
-            } else {
-                let src = if swa { src_swa } else { src_global };
-                k.paged_attn_decode(
-                    &mut attn,
-                    &q,
-                    &kv_pool.k_pools[src],
-                    &kv_pool.v_pools[src],
-                    &bt_dev,
-                    &sl_dev,
-                    m,
-                    max_blks as u32,
-                    kv_pool.block_size as u32,
-                    nql as u32,
-                    nkv as u32,
-                    hd as u32,
-                    1.0,
-                    window,
-                    0.0,
-                    kv_pool.dtype.code(),
-                )?;
             }
+            let kv_il = if il < c.own_kv_layers {
+                il
+            } else if swa {
+                src_swa
+            } else {
+                src_global
+            };
+            k.paged_attn_decode(
+                &mut attn,
+                &q,
+                &kv_pool.k_pools[kv_il],
+                &kv_pool.v_pools[kv_il],
+                &bt_dev,
+                &sl_dev,
+                m,
+                max_blks as u32,
+                kv_pool.block_size as u32,
+                nql as u32,
+                nkv as u32,
+                hd as u32,
+                1.0,
+                window,
+                0.0,
+                kv_pool.dtype.code(),
+            )?;
             lw.wo.matmul(k, &mut o, &attn, None, m)?;
             k.rms_norm_inplace(&mut o, &lw.post_attn_norm, c.eps, m, hu)?;
             k.add_assign(&mut x, &o, (b * h) as u32)?;
@@ -1408,13 +2177,9 @@ impl GemmaBackend {
             k.rms_norm_inplace(&mut down, &lw.post_ffw_norm, c.eps, m, hu)?;
             k.add_assign(&mut x, &down, (b * h) as u32)?;
 
-            k.gemm_f32(&mut pe, &lw.ple_inp_gate, &x, m, hu, c.n_ple as u32)?;
-            k.gelu_tanh_inplace(&mut pe, (b * c.n_ple) as u32)?;
-            k.mul_assign(&mut pe, &ple_layers[il], (b * c.n_ple) as u32)?;
-            k.gemm_f32(&mut pe_proj, &lw.ple_proj, &pe, m, c.n_ple as u32, hu)?;
-            k.rms_norm_inplace(&mut pe_proj, &lw.ple_post_norm, c.eps, m, hu)?;
-            k.add_assign(&mut x, &pe_proj, (b * h) as u32)?;
-
+            if !self.no_ple {
+                run_ple_layer(k, lw, &mut x, &ple_layers[il], &mut pe, &mut pe_proj, None, m, h, c.n_ple, c.eps)?;
+            }
             if (lw.out_scale - 1.0).abs() > f32::EPSILON {
                 k.scale(&mut x, lw.out_scale, (b * h) as u32)?;
             }
@@ -1426,23 +2191,39 @@ impl GemmaBackend {
         if c.final_softcap > 0.0 {
             k.softcap(&mut logits, c.final_softcap, (b * c.vocab) as u32)?;
         }
+        if all_fast_greedy {
+            let mut argmax_ids = self.s.alloc_zeros::<u32>(b)?;
+            k.argmax_rows(&mut argmax_ids, &logits, m, c.vocab as u32)?;
+            self.s.synchronize()?;
+            let ids_h = self.s.clone_dtoh(&argmax_ids)?;
+            return Ok((0..b).map(|bi| StepLogits::GreedyToken(ids_h[bi])).collect());
+        }
         self.s.synchronize()?;
         let all = self.s.clone_dtoh(&logits)?;
-        Ok((0..b).map(|bi| all[bi * c.vocab..(bi + 1) * c.vocab].to_vec()).collect())
+        Ok((0..b)
+            .map(|bi| {
+                let row = &all[bi * c.vocab..(bi + 1) * c.vocab];
+                if fast_greedy.get(bi).copied().unwrap_or(false) {
+                    StepLogits::GreedyToken(argmax_u32(row))
+                } else {
+                    StepLogits::Full(row.to_vec())
+                }
+            })
+            .collect())
     }
 }
 
 /// Persistent state for CUDA-graph decode: all buffers are allocated once, the per-step values
 /// (token embedding, PLE, RoPE tables, KV length/position) are written into them each step, and
-/// the captured graph — the whole 35-layer loop + LM head — is replayed with one launch instead
-/// of ~800 kernel launches. See the module docs; this is the Gemma-specific fast decode path.
-// Some scratch buffers (`up`, `kv_cap`) are retained for layout symmetry / future use.
+/// the captured graph — the whole layer loop + LM head — is replayed with one launch.
 #[allow(dead_code)]
 struct GemmaGraphDecode {
     stream: Arc<CudaStream>,
     gk: Kernels,
+    tok_id: CudaSlice<u32>,
     x: CudaSlice<f32>,
     normed: CudaSlice<f32>,
+    x_act: CudaSlice<u8>,
     q: CudaSlice<f32>,
     kbuf: CudaSlice<f32>,
     vbuf: CudaSlice<f32>,
@@ -1454,6 +2235,7 @@ struct GemmaGraphDecode {
     pe: CudaSlice<f32>,
     pe_proj: CudaSlice<f32>,
     proj_tmp: CudaSlice<f32>,
+    tok_ple_tmp: CudaSlice<f32>,
     logits: CudaSlice<f32>,
     cos_g: CudaSlice<f32>,
     sin_g: CudaSlice<f32>,
@@ -1474,30 +2256,30 @@ impl GemmaBackend {
     /// `n_decode` tokens via graph replay. Returns (generated tokens, decode tok/s).
     pub fn graph_decode_bench(&mut self, prompt: &[u32], n_decode: usize) -> Result<(Vec<u32>, f64)> {
         let c = &self.cfg;
-        let (h, nql, nkv, np, nl) = (c.hidden, c.n_q_heads, c.n_kv_heads, c.n_ple, c.n_layers);
+        let (h, np, nl) = (c.hidden, c.n_ple, c.n_layers);
         let hd_max = c.head_dim_global;
         let imax = *c.intermediate.iter().max().unwrap();
         let kv_cap = (prompt.len() + n_decode + 8).next_power_of_two();
 
-        // Prefill the prompt on the normal path into a cache sized for the whole run.
         let mut cache = self.alloc_cache(kv_cap)?;
         let pre = self.step(&mut cache, 0, prompt, &[], true, false)?.pop().context("prefill logits")?;
         let mut next = argmax_u32(&pre);
         self.s.synchronize()?;
 
-        // Dedicated capturable stream + kernels bound to it.
         let stream = self.ctx.new_stream()?;
         let mut gk = Kernels::load(&self.ctx)?;
         gk.set_stream(stream.clone());
         let z = |n: usize| stream.alloc_zeros::<f32>(n);
         let pn_host: Vec<f32> = self.per_layer_proj_norm.iter().map(|w| w / 2f32.sqrt()).collect();
         let mut gd = GemmaGraphDecode {
+            tok_id: stream.alloc_zeros::<u32>(1)?,
             x: z(h)?,
             normed: z(h)?,
-            q: z(nql * hd_max)?,
-            kbuf: z(nkv * hd_max)?,
-            vbuf: z(nkv * hd_max)?,
-            attn: z(nql * hd_max)?,
+            x_act: stream.alloc_zeros::<u8>(self.max_act_dim.div_ceil(32).max(1) * 40)?,
+            q: z(self.max_q_dim)?,
+            kbuf: z(self.max_kv_dim)?,
+            vbuf: z(self.max_kv_dim)?,
+            attn: z(self.max_q_dim)?,
             o: z(h)?,
             gate: z(imax)?,
             up: z(imax)?,
@@ -1505,6 +2287,7 @@ impl GemmaBackend {
             pe: z(np)?,
             pe_proj: z(h)?,
             proj_tmp: z(np * nl)?,
+            tok_ple_tmp: z(np * nl)?,
             logits: z(c.vocab)?,
             cos_g: z(hd_max)?,
             sin_g: z(hd_max)?,
@@ -1522,14 +2305,12 @@ impl GemmaBackend {
             stream: stream.clone(),
         };
 
-        // Capture the decode graph once (records ops + buffer pointers; data filled per step).
         unsafe { self.ctx.disable_event_tracking() };
         stream.synchronize()?;
         stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
         self.record_decode_layers(&mut gd)?;
         gd.graph = Some(stream.end_capture(sys::CUgraphInstantiate_flags(0))?.context("capture produced no graph")?);
 
-        // Greedy decode loop: fill per-step inputs, replay, read argmax.
         let mut generated = Vec::with_capacity(n_decode);
         let prof = std::env::var_os("TLLM_PROFILE").is_some();
         let (mut t_fill, mut t_launch) = (0.0f64, 0.0f64);
@@ -1566,82 +2347,59 @@ impl GemmaBackend {
     /// Fill the graph's per-step input buffers for decoding `token` at absolute `pos`.
     fn gd_fill_inputs(&self, gd: &mut GemmaGraphDecode, token: u32, pos: usize) -> Result<()> {
         let c = &self.cfg;
-        let (h, np, nl) = (c.hidden, c.n_ple, c.n_layers);
-        // input embedding (host gather * √hidden) -> gd.x
-        let embd = self.g.tensor("token_embd.weight")?;
-        let embd_bytes = self.g.tensor_bytes(embd)?;
-        let row_bytes = embd.ty.bytes_for(h as u64);
-        let scale = (h as f32).sqrt();
-        let mut xh =
-            dequant_any_row(embd.ty, &embd_bytes[token as usize * row_bytes..(token as usize + 1) * row_bytes], h)?;
-        for v in xh.iter_mut() {
-            *v *= scale;
-        }
-        gd.stream.memcpy_htod(&xh, &mut gd.x)?;
+        let h = c.hidden;
+        gd.stream.memcpy_htod(&[token], &mut gd.tok_id)?;
+        self.token_embd_gpu.gather(&gd.gk, &mut gd.x, &gd.tok_id, 1)?;
+        gd.gk.scale(&mut gd.x, (h as f32).sqrt(), h as u32)?;
 
-        // RoPE tables for this position -> gd.cos_*/sin_*
-        let rope_freqs = self.rope_freqs_global()?;
-        let (cg, sg) = rope_neox_tables_range(pos, 1, c.head_dim_global, c.rope_base_global, Some(&rope_freqs));
+        let (cg, sg) =
+            rope_neox_tables_range(pos, 1, c.head_dim_global, c.rope_base_global, self.rope_freqs.as_deref());
         let (cs, ss) = rope_neox_tables_range(pos, 1, c.head_dim_swa, c.rope_base_swa, None);
-        gd.stream.memcpy_htod(&cg, &mut gd.cos_g)?;
-        gd.stream.memcpy_htod(&sg, &mut gd.sin_g)?;
-        gd.stream.memcpy_htod(&cs, &mut gd.cos_s)?;
-        gd.stream.memcpy_htod(&ss, &mut gd.sin_s)?;
+        gd.stream.memcpy_htod(&cg, &mut gd.cos_g.slice_mut(0..cg.len()))?;
+        gd.stream.memcpy_htod(&sg, &mut gd.sin_g.slice_mut(0..sg.len()))?;
+        gd.stream.memcpy_htod(&cs, &mut gd.cos_s.slice_mut(0..cs.len()))?;
+        gd.stream.memcpy_htod(&ss, &mut gd.sin_s.slice_mut(0..ss.len()))?;
 
-        // KV length/position -> gd.meta
         gd.stream.memcpy_htod(&[(pos + 1) as u32, pos as u32], &mut gd.meta)?;
-
-        // PLE per-layer embeddings -> gd.ple_layers (GPU proj from gd.x, outside the graph).
         self.gk_build_ple(gd, token)?;
-        let _ = (np, nl);
         Ok(())
     }
 
-    /// Compute the per-layer PLE embeddings for `token` into gd.ple_layers (uses the capture
-    /// stream's kernels but runs OUTSIDE the captured graph, before replay).
+    /// Compute the per-layer PLE embeddings for `token` into `gd.ple_layers`.
     fn gk_build_ple(&self, gd: &mut GemmaGraphDecode, token: u32) -> Result<()> {
-        let c = &self.cfg;
-        let (h, np, nl) = (c.hidden, c.n_ple, c.n_layers);
-        // proj = per_layer_model_proj @ x -> [np*nl], then rms-norm over np with eps*h.
-        self.ple_proj_w_gpu.matmul(&gd.gk, &mut gd.proj_tmp, &gd.x, None, 1)?;
-        gd.gk.rms_norm_inplace(&mut gd.proj_tmp, &gd.pn, c.eps * h as f32, nl as u32, np as u32)?;
-        let proj_host = gd.stream.clone_dtoh(&gd.proj_tmp)?;
-        // tok_ple = per_layer_token_embd[token], * √np/√2; combine + upload per layer.
-        let tok_w = self.g.tensor("per_layer_token_embd.weight")?;
-        let tok_bytes = self.g.tensor_bytes(tok_w)?;
-        let row_bytes = tok_w.ty.bytes_for((np * nl) as u64);
-        let tok_scale = (np as f32).sqrt() / 2f32.sqrt();
-        let tok_ple = dequant_any_row(
-            tok_w.ty,
-            &tok_bytes[token as usize * row_bytes..(token as usize + 1) * row_bytes],
-            np * nl,
-        )?;
-        let mut buf = vec![0f32; np];
-        for il in 0..nl {
-            for d in 0..np {
-                buf[d] = proj_host[il * np + d] + tok_ple[il * np + d] * tok_scale;
-            }
-            gd.stream.memcpy_htod(&buf, &mut gd.ple_layers[il])?;
-        }
-        Ok(())
+        compute_ple_into(
+            &self.cfg,
+            &gd.gk,
+            &gd.stream,
+            &self.ple_proj_w_gpu,
+            self.ple_token_embd_gpu.as_ref(),
+            &gd.pn,
+            &self.g,
+            &[token],
+            &gd.tok_id,
+            &gd.x,
+            Some(&mut gd.x_act),
+            &mut gd.proj_tmp,
+            &mut gd.tok_ple_tmp,
+            &mut gd.ple_layers,
+        )
     }
 
-    /// Enqueue the full decode forward (35 layers + LM head) on the capture stream — this runs
-    /// inside begin/end_capture to build the replayable graph. Device-meta attention/append so
-    /// the same graph is valid as the sequence grows.
+    /// Enqueue the full decode forward (all layers + LM head) on the capture stream.
     fn record_decode_layers(&self, gd: &mut GemmaGraphDecode) -> Result<()> {
         let c = &self.cfg;
-        let (h, nql, nkv) = (c.hidden, c.n_q_heads, c.n_kv_heads);
+        let h = c.hidden;
         let (hu, m) = (h as u32, 1u32);
         let k = &gd.gk;
-        let src_swa = c.own_kv_layers - 2;
-        let src_global = c.own_kv_layers - 1;
+        let (src_swa, src_global) = c.shared_kv_sources();
         for il in 0..c.n_layers {
             let hd = c.head_dim(il);
             let swa = c.is_swa[il];
             let window = if swa { c.sliding_window } else { 0 };
             let (cos, sin) = if swa { (&gd.cos_s, &gd.sin_s) } else { (&gd.cos_g, &gd.sin_g) };
             let lw = &self.layers[il];
+            let nql = lw.n_q_heads;
+            let nkv = lw.n_kv_heads;
             let per = (nkv * hd) as u32;
 
             k.rms_norm(&mut gd.normed, &gd.x, &lw.attn_norm, c.eps, m, hu)?;
@@ -1649,9 +2407,9 @@ impl GemmaBackend {
             k.rms_norm_inplace(&mut gd.q, &lw.q_norm, c.eps, nql as u32, hd as u32)?;
             k.rope_neox(&mut gd.q, cos, sin, m, nql as u32, hd as u32)?;
             if il < c.own_kv_layers {
-                lw.wk.matmul(k, &mut gd.kbuf, &gd.normed, None, m)?;
-                lw.wv.matmul(k, &mut gd.vbuf, &gd.normed, None, m)?;
-                k.rms_norm_inplace(&mut gd.kbuf, &lw.k_norm, c.eps, nkv as u32, hd as u32)?;
+                lw.wk.as_ref().unwrap().matmul(k, &mut gd.kbuf, &gd.normed, None, m)?;
+                lw.wv.as_ref().unwrap().matmul(k, &mut gd.vbuf, &gd.normed, None, m)?;
+                k.rms_norm_inplace(&mut gd.kbuf, lw.k_norm.as_ref().unwrap(), c.eps, nkv as u32, hd as u32)?;
                 k.rms_norm_inplace(&mut gd.vbuf, &gd.ones, c.eps, nkv as u32, hd as u32)?;
                 k.rope_neox(&mut gd.kbuf, cos, sin, m, nkv as u32, hd as u32)?;
                 k.kv_append_dyn(&mut gd.kcache[il], &gd.kbuf, &gd.meta, per)?;
@@ -1702,10 +2460,21 @@ impl GemmaBackend {
             lw.ffn_down.matmul(k, &mut gd.down, &gd.gate, None, m)?;
             k.rms_norm_add(&mut gd.x, &gd.down, &lw.post_ffw_norm, c.eps, hu)?;
 
-            // Fused PLE (graph is m=1).
-            k.ple_gate(&mut gd.pe, &lw.ple_inp_gate, &gd.x, &gd.ple_layers[il], hu, c.n_ple as u32)?;
-            k.gemv_f32(&mut gd.pe_proj, &lw.ple_proj, &gd.pe, c.n_ple as u32, hu)?;
-            k.rms_norm_add(&mut gd.x, &gd.pe_proj, &lw.ple_post_norm, c.eps, hu)?;
+            if !self.no_ple {
+                run_ple_layer(
+                    k,
+                    lw,
+                    &mut gd.x,
+                    &gd.ple_layers[il],
+                    &mut gd.pe,
+                    &mut gd.pe_proj,
+                    Some(&mut gd.x_act),
+                    m,
+                    h,
+                    c.n_ple,
+                    c.eps,
+                )?;
+            }
 
             if (lw.out_scale - 1.0).abs() > f32::EPSILON {
                 k.scale(&mut gd.x, lw.out_scale, hu)?;
@@ -1722,6 +2491,10 @@ impl GemmaBackend {
 
 fn argmax_u32(v: &[f32]) -> u32 {
     v.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|(i, _)| i as u32).unwrap()
+}
+
+fn slice_chunk_overrides(overrides: &[(usize, Arc<Vec<f32>>)], off: usize, end: usize) -> Vec<(usize, Arc<Vec<f32>>)> {
+    overrides.iter().filter(|&&(pos, _)| pos >= off && pos < end).map(|(pos, emb)| (pos - off, emb.clone())).collect()
 }
 
 impl tllm_core::engine::Backend for GemmaBackend {
@@ -1745,6 +2518,9 @@ impl tllm_core::engine::Backend for GemmaBackend {
     }
 
     fn forward(&mut self, items: &[tllm_core::engine::ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        if items.is_empty() {
+            return Ok(vec![]);
+        }
         let all_single_decode = items.len() > 1
             && items
                 .iter()
@@ -1755,8 +2531,27 @@ impl tllm_core::engine::Backend for GemmaBackend {
             }
             let mut out = Vec::new();
             for it in items {
-                let mut rows = self.step_paged(it, false)?;
-                out.append(&mut rows);
+                let t_n = it.tokens.len();
+                if t_n == 0 {
+                    continue;
+                }
+                let mut off = 0usize;
+                while off < t_n {
+                    let end = (off + MAX_PREFILL_CHUNK).min(t_n);
+                    let is_last = end == t_n;
+                    let sub_ov = slice_chunk_overrides(&it.embed_overrides, off, end);
+                    let mut rows = self.step_paged(
+                        it.seq,
+                        it.start_pos + off,
+                        &it.tokens[off..end],
+                        &sub_ov,
+                        &it.block_table,
+                        is_last && it.need_logits,
+                        false,
+                    )?;
+                    out.append(&mut rows);
+                    off = end;
+                }
             }
             return Ok(out);
         }
@@ -1765,9 +2560,89 @@ impl tllm_core::engine::Backend for GemmaBackend {
         }
         let mut out = Vec::new();
         for it in items {
-            let mut rows =
-                self.forward_cached(it.seq, it.start_pos, &it.tokens, &it.embed_overrides, it.need_logits, false)?;
-            out.append(&mut rows);
+            let t_n = it.tokens.len();
+            if t_n == 0 {
+                continue;
+            }
+            let mut off = 0usize;
+            while off < t_n {
+                let end = (off + MAX_PREFILL_CHUNK).min(t_n);
+                let is_last = end == t_n;
+                let sub_ov = slice_chunk_overrides(&it.embed_overrides, off, end);
+                let mut rows = self.forward_cached(
+                    it.seq,
+                    it.start_pos + off,
+                    &it.tokens[off..end],
+                    &sub_ov,
+                    is_last && it.need_logits,
+                    false,
+                )?;
+                out.append(&mut rows);
+                off = end;
+            }
+        }
+        Ok(out)
+    }
+
+    fn forward_step(
+        &mut self,
+        items: &[tllm_core::engine::ForwardItem],
+        fast_greedy: &[bool],
+    ) -> Result<Vec<StepLogits>> {
+        if items.is_empty() {
+            return Ok(vec![]);
+        }
+        let all_single_decode = items.len() > 1
+            && items
+                .iter()
+                .all(|it| it.tokens.len() == 1 && it.start_pos > 0 && it.need_logits && it.embed_overrides.is_empty());
+        if self.paged_kv.is_some() {
+            if all_single_decode {
+                return self.forward_batched_paged_step(items, fast_greedy);
+            }
+            let mut out = Vec::new();
+            for (idx, it) in items.iter().enumerate() {
+                let t_n = it.tokens.len();
+                if t_n == 0 {
+                    continue;
+                }
+                let fg = fast_greedy.get(idx).copied().unwrap_or(false);
+                let mut off = 0usize;
+                while off < t_n {
+                    let end = (off + MAX_PREFILL_CHUNK).min(t_n);
+                    let is_last = end == t_n;
+                    let sub_need = is_last && it.need_logits;
+                    let sub_ov = slice_chunk_overrides(&it.embed_overrides, off, end);
+                    let mut rows = self.step_paged_step(
+                        it.seq,
+                        it.start_pos + off,
+                        &it.tokens[off..end],
+                        &sub_ov,
+                        &it.block_table,
+                        sub_need,
+                        false,
+                        sub_need && fg,
+                    )?;
+                    out.append(&mut rows);
+                    off = end;
+                }
+            }
+            return Ok(out);
+        }
+        let rows = self.forward(items)?;
+        let mut out = Vec::with_capacity(rows.len());
+        let mut r_iter = rows.into_iter();
+        for (idx, it) in items.iter().enumerate() {
+            if !it.need_logits {
+                continue;
+            }
+            if let Some(row) = r_iter.next() {
+                if fast_greedy.get(idx).copied().unwrap_or(false) {
+                    out.push(StepLogits::GreedyToken(argmax_u32(&row)));
+                } else {
+                    out.push(StepLogits::Full(row));
+                }
+            }
         }
         Ok(out)
     }
@@ -1780,15 +2655,7 @@ impl tllm_core::engine::Backend for GemmaBackend {
         block_table: &[u32],
     ) -> Result<Vec<Vec<f32>>> {
         if self.paged_kv.is_some() {
-            let it = tllm_core::engine::ForwardItem {
-                seq,
-                tokens: tokens.to_vec(),
-                start_pos,
-                block_table: block_table.to_vec(),
-                need_logits: true,
-                embed_overrides: vec![],
-            };
-            return self.step_paged(&it, true);
+            return self.step_paged(seq, start_pos, tokens, &[], block_table, true, true);
         }
         self.forward_cached(seq, start_pos, tokens, &[], true, true)
     }

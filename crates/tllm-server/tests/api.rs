@@ -611,3 +611,176 @@ async fn multimodal_stt_tts_music_video_omni_bert_and_mcp_admin() {
         .unwrap();
     assert_eq!(allowed.status(), 200);
 }
+
+#[tokio::test]
+async fn ignore_eos_stop_usage_completions_stream_usage_and_jpeg_vision() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tllm_core::arch::Arch;
+    use tllm_core::engine::{spawn, Backend, BackendInfo, EngineOptions, ForwardItem, MockBackend};
+    use tllm_core::tokenizer::Tokenizer;
+    use tllm_server::vision::base64_encode;
+    use tllm_server::ModelRuntime;
+
+    // Build a model whose stop_ids contains token 60 (`'<'`, emitted right after `';'` = 59)!
+    let mut rt = mock_runtime("eos-chat", ModelKind::Chat, 1);
+    rt.stop_ids = vec![b'<' as u32];
+    let seen_jpg = Arc::new(AtomicUsize::new(0));
+    struct MockJpegBackend {
+        inner: MockBackend,
+        seen: Arc<AtomicUsize>,
+    }
+    impl Backend for MockJpegBackend {
+        fn info(&self) -> BackendInfo {
+            self.inner.info()
+        }
+        fn forward(&mut self, items: &[ForwardItem]) -> anyhow::Result<Vec<Vec<f32>>> {
+            for it in items {
+                self.seen.fetch_add(it.embed_overrides.len(), Ordering::Relaxed);
+            }
+            self.inner.forward(items)
+        }
+        fn embed(&mut self, inputs: &[Vec<u32>]) -> anyhow::Result<Vec<Vec<f32>>> {
+            self.inner.embed(inputs)
+        }
+        fn encode_image(
+            &mut self,
+            width: usize,
+            height: usize,
+            rgb: &[u8],
+        ) -> anyhow::Result<Option<(usize, Vec<f32>)>> {
+            assert_eq!((width, height), (8, 8));
+            assert_eq!(&rgb[0..3], &[200, 200, 200]);
+            Ok(Some((2, vec![0.25f32; 2 * 16])))
+        }
+    }
+    let tok = Tokenizer::bytes_only();
+    let vlm = ModelRuntime {
+        name: "vlm-jpg".into(),
+        arch: Arch::NemoChonk,
+        kind: ModelKind::Chat,
+        stop_ids: vec![],
+        grammar_pieces: Arc::new(tok.grammar_pieces()),
+        special_mask: Arc::new(tok.special_mask().to_vec()),
+        tokenizer: Arc::new(tok),
+        template: None,
+        replicas: vec![spawn(
+            Box::new(MockJpegBackend { inner: MockBackend::new(256), seen: seen_jpg.clone() }),
+            EngineOptions { max_batch_tokens: 512, max_seqs: 8, prefix_cache: true, ..Default::default() },
+            "vlm-jpg-0",
+        )],
+        max_context: 4096,
+        created: 0,
+        source: "mock-vlm-jpg".into(),
+    };
+
+    let mut cfg = Config::default();
+    cfg.server.default_model = "eos-chat".into();
+    let st = build_state(cfg, vec![rt, vlm], None).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, router(st)).await.unwrap() });
+    let base = format!("http://{addr}");
+    let c = reqwest::Client::new();
+
+    assert_eq!(c.get(format!("{base}/health")).send().await.unwrap().status(), 200);
+
+    // 1. Without `ignore_eos`, generation stops at token `'<'` (1 visible char `";"`, finish_reason = "stop").
+    let normal: Value = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({"model": "eos-chat", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 6, "temperature": 0}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(normal["choices"][0]["finish_reason"], "stop");
+    assert_eq!(normal["choices"][0]["message"]["content"], ";");
+
+    // 2. With `ignore_eos: true`, generation ignores `'<'` and generates all 6 tokens (`";<=>?@"`), finish_reason = "length"!
+    let ignored: Value = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({"model": "eos-chat", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 6, "temperature": 0, "ignore_eos": true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ignored["choices"][0]["finish_reason"], "length");
+    assert_eq!(ignored["choices"][0]["message"]["content"], ";<=>?@");
+    assert_eq!(ignored["usage"]["completion_tokens"], 6);
+
+    // 3. String `stop` sequence reports accurate non-zero `usage`!
+    let stopped: Value = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({"model": "eos-chat", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 10, "temperature": 0, "ignore_eos": true, "stop": ["?@"]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stopped["choices"][0]["finish_reason"], "stop");
+    assert_eq!(stopped["choices"][0]["message"]["content"], ";<=>");
+    assert!(stopped["usage"]["prompt_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(stopped["usage"]["completion_tokens"], 6);
+    assert_eq!(stopped["usage"]["total_tokens"], stopped["usage"]["prompt_tokens"].as_u64().unwrap() + 6);
+
+    // 4. `/v1/completions` streaming with `stream_options: {"include_usage": true}` + `ignore_eos: true`!
+    let cmpl_sse = c
+        .post(format!("{base}/v1/completions"))
+        .json(&json!({
+            "model": "eos-chat",
+            "prompt": "user: hi\nassistant:",
+            "max_tokens": 4,
+            "temperature": 0,
+            "ignore_eos": true,
+            "stream": true,
+            "stream_options": {"include_usage": true}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let events: Vec<&str> = cmpl_sse.lines().filter_map(|l| l.strip_prefix("data: ")).collect();
+    assert_eq!(*events.last().unwrap(), "[DONE]");
+    let usage_chunk: Value = serde_json::from_str(events[events.len() - 2]).unwrap();
+    assert_eq!(usage_chunk["choices"], json!([]));
+    assert_eq!(usage_chunk["usage"]["completion_tokens"], 4);
+
+    // 5. Multimodal baseline JPEG (`data:image/jpeg;base64,...`) end-to-end through `/v1/chat/completions`!
+    // Minimal 8x8 grayscale JPEG (value = 200, DC = +576 -> s=10 `1010` + `1001000000` + EOB `0` + pad `1` = `0xA9, 0x01`):
+    let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 67, 0x00];
+    jpg.extend(std::iter::repeat_n(1u8, 64));
+    jpg.extend_from_slice(&[0xFF, 0xC4, 0x00, 31, 0x00, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    jpg.extend(0u8..12u8);
+    jpg.extend_from_slice(&[0xFF, 0xC4, 0x00, 21, 0x10, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x08]);
+    jpg.extend_from_slice(&[0xFF, 0xC0, 0x00, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+    jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0, 63, 0, 0xA9, 0x01, 0xFF, 0xD9]);
+    let jpg_uri = format!("data:image/jpeg;base64,{}", base64_encode(&jpg));
+    let vr: Value = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "vlm-jpg",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "what is this?"},
+                {"type": "image_url", "image_url": {"url": jpg_uri}}
+            ]}],
+            "max_tokens": 2,
+            "temperature": 0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vr["usage"]["completion_tokens"], 2);
+    assert_eq!(seen_jpg.load(Ordering::Relaxed), 2);
+}

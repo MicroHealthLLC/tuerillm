@@ -17,6 +17,9 @@ pub struct SamplingParams {
     pub repetition_penalty: f32,
     pub seed: Option<u64>,
     pub logit_bias: HashMap<u32, f32>,
+    /// Whether token logprobs were requested.
+    #[serde(default)]
+    pub logprobs: bool,
     /// Number of top logprobs to return per token (0 = none).
     pub top_logprobs: u32,
 }
@@ -33,6 +36,7 @@ impl Default for SamplingParams {
             repetition_penalty: 1.0,
             seed: None,
             logit_bias: HashMap::new(),
+            logprobs: false,
             top_logprobs: 0,
         }
     }
@@ -109,23 +113,29 @@ fn log_softmax_at(logits: &[f32], idx: usize, max: f32, lse: f32) -> f32 {
 
 pub fn sample(logits: &mut [f32], p: &SamplingParams, history: &[u32], rng: &mut Rng) -> Sampled {
     apply_penalties(logits, p, history);
+    let want_logprobs = p.logprobs || p.top_logprobs > 0;
     // Logprobs are reported from the penalized distribution at temperature 1, like OpenAI.
-    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let lse = logits.iter().map(|&l| (l - max).exp()).sum::<f32>().ln();
-    let top = if p.top_logprobs > 0 {
-        let k = p.top_logprobs as usize;
-        let mut idx: Vec<u32> = (0..logits.len() as u32).collect();
-        let k = k.min(idx.len());
-        idx.select_nth_unstable_by(k - 1, |a, b| logits[*b as usize].total_cmp(&logits[*a as usize]));
-        let mut v: Vec<(u32, f32)> =
-            idx[..k].iter().map(|&i| (i, log_softmax_at(logits, i as usize, max, lse))).collect();
-        v.sort_by(|a, b| b.1.total_cmp(&a.1));
-        v
+    let (max, lse, top) = if want_logprobs {
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let lse = logits.iter().map(|&l| (l - max).exp()).sum::<f32>().ln();
+        let top = if p.top_logprobs > 0 {
+            let k = p.top_logprobs as usize;
+            let mut idx: Vec<u32> = (0..logits.len() as u32).collect();
+            let k = k.min(idx.len());
+            idx.select_nth_unstable_by(k - 1, |a, b| logits[*b as usize].total_cmp(&logits[*a as usize]));
+            let mut v: Vec<(u32, f32)> =
+                idx[..k].iter().map(|&i| (i, log_softmax_at(logits, i as usize, max, lse))).collect();
+            v.sort_by(|a, b| b.1.total_cmp(&a.1));
+            v
+        } else {
+            vec![]
+        };
+        (max, lse, top)
     } else {
-        vec![]
+        (0.0, 0.0, vec![])
     };
 
-    let token = if p.temperature <= 1e-5 {
+    let token = if p.temperature <= 1e-5 || p.top_k == 1 {
         argmax(logits)
     } else {
         // Candidate set after top-k (partial select, not a full sort).
@@ -169,7 +179,8 @@ pub fn sample(logits: &mut [f32], p: &SamplingParams, history: &[u32], rng: &mut
         }
         chosen
     };
-    Sampled { token, logprob: log_softmax_at(logits, token as usize, max, lse), top }
+    let logprob = if want_logprobs { log_softmax_at(logits, token as usize, max, lse) } else { 0.0 };
+    Sampled { token, logprob, top }
 }
 
 pub fn argmax(x: &[f32]) -> u32 {
@@ -230,5 +241,24 @@ mod tests {
         let p = SamplingParams { presence_penalty: 0.5, frequency_penalty: 0.25, ..Default::default() };
         apply_penalties(&mut l, &p, &[0, 0]);
         assert_eq!(l, vec![1.0 - 0.5 - 0.5, 1.0]);
+    }
+
+    #[test]
+    fn greedy_skips_log_softmax_unless_requested() {
+        let mut l = vec![0.1, 3.0, 2.0];
+        let fast = sample(&mut l, &SamplingParams { temperature: 0.0, ..Default::default() }, &[], &mut Rng::new(1));
+        assert_eq!(fast.token, 1);
+        assert_eq!(fast.logprob, 0.0);
+        assert!(fast.top.is_empty());
+
+        let with_lp = sample(
+            &mut l,
+            &SamplingParams { temperature: 0.0, logprobs: true, top_logprobs: 0, ..Default::default() },
+            &[],
+            &mut Rng::new(1),
+        );
+        assert_eq!(with_lp.token, 1);
+        assert!(with_lp.logprob < 0.0);
+        assert!(with_lp.top.is_empty());
     }
 }

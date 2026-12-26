@@ -33,6 +33,69 @@ impl IsqMode {
     }
 }
 
+/// Host-staged (and optionally ISQ-quantized) 2-D weight buffer (`[n_out, n_in]`).
+/// Allows replicated tensors across multi-GPU TP groups (e.g. TP8) to be quantized ONCE
+/// on the CPU via [`QuantWeight::prepare_2d_host`] and uploaded per GPU via [`Self::upload`].
+#[derive(Debug, Clone)]
+pub struct PreQuantizedHost {
+    pub ty: GgmlType,
+    pub bytes: Vec<u8>,
+    pub n_in: usize,
+    pub n_out: usize,
+}
+
+impl PreQuantizedHost {
+    /// Prepare a host byte buffer from raw GGUF slice `raw`, applying `isq` once on CPU if applicable.
+    pub fn from_raw_slice(ty: GgmlType, raw: &[u8], n_in: usize, n_out: usize, isq: IsqMode) -> Result<Self> {
+        if !ty.has_gpu_kernel() {
+            bail!("GGUF tensor type {:?} does not have a GPU kernel yet", ty);
+        }
+        if let Some((target_ty, packed)) = quantize_host_if_isq(ty, raw, n_in, n_out, isq)? {
+            return Ok(Self { ty: target_ty, bytes: packed, n_in, n_out });
+        }
+        Ok(Self { ty, bytes: raw.to_vec(), n_in, n_out })
+    }
+
+    /// Upload the pre-quantized host buffer onto GPU stream `s`.
+    pub fn upload(&self, s: &Arc<CudaStream>) -> Result<QuantWeight> {
+        Ok(QuantWeight { bytes: s.clone_htod(&self.bytes)?, ty: self.ty, n_in: self.n_in, n_out: self.n_out })
+    }
+}
+
+fn quantize_host_if_isq(
+    ty: GgmlType,
+    raw: &[u8],
+    n_in: usize,
+    n_out: usize,
+    isq: IsqMode,
+) -> Result<Option<(GgmlType, Vec<u8>)>> {
+    let can_isq =
+        isq != IsqMode::None && matches!(ty, GgmlType::F32 | GgmlType::BF16 | GgmlType::F16) && n_in % 32 == 0;
+    if !can_isq {
+        return Ok(None);
+    }
+    let row_src = ty.bytes_for(n_in as u64);
+    let effective_isq = if isq == IsqMode::Q4K && n_in % 256 != 0 { IsqMode::Q4_0 } else { isq };
+    let target_ty = match effective_isq {
+        IsqMode::Q8_0 => GgmlType::Q8_0,
+        IsqMode::Q4K => GgmlType::Q4K,
+        IsqMode::Q4_0 => GgmlType::Q4_0,
+        IsqMode::None => unreachable!(),
+    };
+    let mut packed = Vec::with_capacity(target_ty.bytes_for((n_in * n_out) as u64));
+    let mut row_f32 = vec![0.0f32; n_in];
+    for r in 0..n_out {
+        ops::dequant_gguf_row(ty, &raw[r * row_src..(r + 1) * row_src], &mut row_f32)?;
+        match effective_isq {
+            IsqMode::Q8_0 => ops::quantize_q8_0(&row_f32, &mut packed),
+            IsqMode::Q4K => ops::quantize_q4_k(&row_f32, &mut packed),
+            IsqMode::Q4_0 => ops::quantize_q4_0(&row_f32, &mut packed),
+            IsqMode::None => unreachable!(),
+        }
+    }
+    Ok(Some((target_ty, packed)))
+}
+
 /// Device-resident weight matrix `[n_out, n_in]` stored in its native compressed GGUF format.
 /// Supports mixed-precision GGUFs (e.g. Unsloth `UD-Q4_K_XL` where embeddings/attention are
 /// `Q8_0`/`BF16`/`Q6_K` while FFN tensors are `Q4_K`/`Q5_K`/`MXFP4`).
@@ -44,6 +107,19 @@ pub struct QuantWeight {
 }
 
 impl QuantWeight {
+    /// Prepare (and optionally ISQ-quantize) a 2-D GGUF weight tensor once on the host CPU so it
+    /// can be uploaded across multiple TP GPU streams via [`PreQuantizedHost::upload`].
+    pub fn prepare_2d_host(g: &Gguf, name: &str, isq: IsqMode) -> Result<PreQuantizedHost> {
+        let t = g.tensor(name)?;
+        if t.dims.len() < 2 || t.dims[2..].iter().any(|&d| d != 1) {
+            bail!("{name}: expected 2-D tensor, got dims {:?}", t.dims);
+        }
+        let n_in = t.dims[0] as usize;
+        let n_out = t.dims[1] as usize;
+        PreQuantizedHost::from_raw_slice(t.ty, g.tensor_bytes(t)?, n_in, n_out, isq)
+            .with_context(|| format!("preparing host weight {name} ({:?} [{n_in}, {n_out}])", t.ty))
+    }
+
     /// Upload a 2-D GGUF weight tensor (`dims = [n_in, n_out]` in ggml order, allowing trailing `1`s)
     /// onto `stream`, optionally applying In-Situ Quantization (`isq`) if the stored tensor is `F32`/`BF16`/`F16`.
     pub fn load_2d(g: &Gguf, stream: &Arc<CudaStream>, name: &str, isq: IsqMode) -> Result<Self> {
@@ -222,28 +298,7 @@ impl QuantWeight {
         if !ty.has_gpu_kernel() {
             bail!("GGUF tensor type {:?} does not have a GPU kernel yet", ty);
         }
-        let can_isq =
-            isq != IsqMode::None && matches!(ty, GgmlType::F32 | GgmlType::BF16 | GgmlType::F16) && n_in % 32 == 0;
-        if can_isq {
-            let row_src = ty.bytes_for(n_in as u64);
-            let effective_isq = if isq == IsqMode::Q4K && n_in % 256 != 0 { IsqMode::Q4_0 } else { isq };
-            let target_ty = match effective_isq {
-                IsqMode::Q8_0 => GgmlType::Q8_0,
-                IsqMode::Q4K => GgmlType::Q4K,
-                IsqMode::Q4_0 => GgmlType::Q4_0,
-                IsqMode::None => unreachable!(),
-            };
-            let mut packed = Vec::with_capacity(target_ty.bytes_for((n_in * n_out) as u64));
-            let mut row_f32 = vec![0.0f32; n_in];
-            for r in 0..n_out {
-                ops::dequant_gguf_row(ty, &raw[r * row_src..(r + 1) * row_src], &mut row_f32)?;
-                match effective_isq {
-                    IsqMode::Q8_0 => ops::quantize_q8_0(&row_f32, &mut packed),
-                    IsqMode::Q4K => ops::quantize_q4_k(&row_f32, &mut packed),
-                    IsqMode::Q4_0 => ops::quantize_q4_0(&row_f32, &mut packed),
-                    IsqMode::None => unreachable!(),
-                }
-            }
+        if let Some((target_ty, packed)) = quantize_host_if_isq(ty, raw, n_in, n_out, isq)? {
             return Ok(Self { bytes: stream.clone_htod(&packed)?, ty: target_ty, n_in, n_out });
         }
         Ok(Self { bytes: stream.clone_htod(raw)?, ty, n_in, n_out })

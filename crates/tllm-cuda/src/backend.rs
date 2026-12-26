@@ -37,6 +37,10 @@ pub struct LoadRequest<'a> {
     pub kv_cache_dtype: &'a str,
     pub kv_block_size: usize,
     pub isq: &'a str,
+    pub mmproj_override: Option<std::path::PathBuf>,
+    pub draft_override: Option<std::path::PathBuf>,
+    pub speculative: String,
+    pub gpu_memory_fraction: f32,
 }
 
 /// Which families have a complete, validated kernel set in this build.
@@ -66,32 +70,54 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
         _ => None,
     };
     // Auto-discover companion multimodal `mmproj*.gguf` or `mtp*.gguf`/`dflash*.gguf` sidecars
-    // in the model directory OR parent repo-revision directory (for Unsloth `UD-*/` subfolder layouts!).
+    // in the model directory, parent repo-revision directory, and 1-level child folders (`mtp/`, `dflash/`, `mmproj/`).
     let parent_dir = req.path.parent();
     let find_sidecar = |prefix: &str| -> Option<std::path::PathBuf> {
         let dir = parent_dir?;
-        let mut search_dirs = vec![dir.to_path_buf()];
+        let mut base_dirs = vec![dir.to_path_buf()];
         if let Some(gp) = dir.parent() {
-            let has_manifest = std::fs::read_dir(gp)
+            let has_manifest_or_sub = std::fs::read_dir(gp)
                 .ok()
                 .map(|rd| {
                     rd.flatten().any(|e| {
                         let n = e.file_name().to_string_lossy().into_owned();
-                        n.starts_with("tuerillm-manifest-") && n.ends_with(".json")
+                        (n.starts_with("tuerillm-manifest-") && n.ends_with(".json")) || n.eq_ignore_ascii_case(prefix)
                     })
                 })
                 .unwrap_or(false);
-            if has_manifest {
-                search_dirs.push(gp.to_path_buf());
+            if has_manifest_or_sub {
+                base_dirs.push(gp.to_path_buf());
+            }
+        }
+        let mut search_dirs = Vec::new();
+        for b in &base_dirs {
+            if !search_dirs.contains(b) {
+                search_dirs.push(b.clone());
+            }
+            if let Ok(rd) = std::fs::read_dir(b) {
+                let mut child_dirs: Vec<std::path::PathBuf> = rd
+                    .flatten()
+                    .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                    .map(|e| e.path())
+                    .collect();
+                child_dirs.sort();
+                for cd in child_dirs {
+                    if !search_dirs.contains(&cd) {
+                        search_dirs.push(cd);
+                    }
+                }
             }
         }
         for d in search_dirs {
-            let mut matches: Vec<std::path::PathBuf> = std::fs::read_dir(&d)
-                .ok()?
+            let Ok(rd) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            let mut matches: Vec<std::path::PathBuf> = rd
                 .filter_map(|e| e.ok().map(|x| x.path()))
                 .filter(|p| {
                     p != req.path
-                        && p.extension().and_then(|s| s.to_str()) == Some("gguf")
+                        && p.is_file()
+                        && p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
                         && p.file_name()
                             .and_then(|s| s.to_str())
                             .is_some_and(|n| n.to_ascii_lowercase().contains(prefix))
@@ -105,11 +131,15 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
         None
     };
 
+    let spec_lower = req.speculative.trim().to_ascii_lowercase();
+    let allow_spec = !matches!(spec_lower.as_str(), "off" | "none" | "false" | "ngram");
+    let resolve_mmproj = || req.mmproj_override.clone().filter(|p| p.is_file()).or_else(|| find_sidecar("mmproj"));
+
     match &req.spec.arch {
         Arch::Gemma4 => {
             let cfg = crate::gemma::GemmaConfig::from_gguf(req.gguf)?;
             let mut be = crate::gemma::GemmaBackend::load_with_isq(req.path, ordinal, cfg, isq)?;
-            if let Some(mmproj) = find_sidecar("mmproj") {
+            if let Some(mmproj) = resolve_mmproj() {
                 if let Err(e) = be.attach_vision(&mmproj, ordinal) {
                     tracing::warn!("failed to load companion vision tower {}: {e:#}", mmproj.display());
                 } else {
@@ -128,7 +158,7 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
         Arch::MuseGlimmer => {
             let cfg = crate::glimmer::GlimmerConfig::from_gguf(req.gguf)?;
             let ords: Vec<usize> = req.gpus.iter().map(|g| g.ordinal as usize).collect();
-            if ords.len() > 1 && req.gguf.tensor("token_embd.weight").is_ok_and(|t| t.ty == tllm_gguf::GgmlType::Q8_0) {
+            if ords.len() > 1 {
                 let mut be = crate::glimmer_tp::MuseGlimmerTpBackend::load(req.path, &ords, cfg)?;
                 be.enable_paged_kv(
                     cc,
@@ -140,11 +170,14 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
                 Ok(Box::new(be))
             } else {
                 let mut be = crate::glimmer::MuseGlimmerBackend::load_with_isq(req.path, ordinal, cfg, isq)?;
-                if let Some(df_path) = find_sidecar("dflash") {
-                    if let Err(e) = be.attach_dflash(&df_path, ordinal) {
-                        tracing::warn!("failed to load companion DFlash draft {}: {e:#}", df_path.display());
-                    } else {
-                        tracing::info!("loaded DFlash speculative draft {}", df_path.display());
+                if allow_spec {
+                    let df_cand = req.draft_override.clone().filter(|p| p.is_file()).or_else(|| find_sidecar("dflash"));
+                    if let Some(df_path) = df_cand {
+                        if let Err(e) = be.attach_dflash(&df_path, ordinal) {
+                            tracing::warn!("failed to load companion DFlash draft {}: {e:#}", df_path.display());
+                        } else {
+                            tracing::info!("loaded DFlash speculative draft {}", df_path.display());
+                        }
                     }
                 }
                 Ok(Box::new(be))
@@ -152,36 +185,44 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
         }
         Arch::NemoChonk => {
             let cfg = crate::nemochonk::NemoChonkConfig::from_gguf(req.gguf)?;
+            let n_layers = cfg.n_layers;
             let ordinals: Vec<usize> =
                 if req.gpus.is_empty() { vec![ordinal] } else { req.gpus.iter().map(|g| g.ordinal as usize).collect() };
-            let mut be = crate::nemochonk::NemoChonkBackend::load(
-                req.path,
-                cfg,
-                crate::nemochonk::NemoChonkLoadOpts {
-                    ordinals,
-                    cc,
-                    kv_bytes_budget: req.plan.kv_bytes,
-                    vram_expert_budget,
-                    kv_cache_dtype: req.kv_cache_dtype.to_string(),
-                    kv_block_size: req.kv_block_size,
-                    max_context: req.plan.context as usize,
-                    isq,
-                },
-            )?;
-            if let Some(mmproj) = find_sidecar("mmproj") {
+            let opts = crate::nemochonk::NemoChonkLoadOpts {
+                ordinals,
+                cc,
+                kv_bytes_budget: req.plan.kv_bytes,
+                vram_expert_budget,
+                kv_cache_dtype: req.kv_cache_dtype.to_string(),
+                kv_block_size: req.kv_block_size,
+                max_context: req.plan.context as usize,
+                isq,
+                gpu_memory_fraction: req.gpu_memory_fraction,
+            };
+            let mut be = crate::nemochonk::NemoChonkBackend::load(req.path, cfg, opts.clone())?;
+            if let Some(mmproj) = resolve_mmproj() {
                 if let Err(e) = be.attach_vision(&mmproj, ordinal) {
                     tracing::warn!("failed to load companion Pixtral vision tower {}: {e:#}", mmproj.display());
                 } else {
                     tracing::info!("loaded NemoChonk Pixtral vision projector {}", mmproj.display());
                 }
             }
-            if let Some(mtp_path) = find_sidecar("mtp") {
-                if let Err(e) = be.attach_mtp(&mtp_path, isq) {
-                    tracing::warn!("failed to load companion MTP head {}: {e:#}", mtp_path.display());
-                } else {
-                    tracing::info!("loaded NemoChonk MTP head {}", mtp_path.display());
+            if allow_spec {
+                let mtp_cand =
+                    req.draft_override.clone().filter(|p| p.is_file()).or_else(|| find_sidecar("mtp")).or_else(|| {
+                        req.gguf
+                            .has_tensor(&format!("blk.{n_layers}.nextn.eh_proj.weight"))
+                            .then(|| req.path.to_path_buf())
+                    });
+                if let Some(mtp_path) = mtp_cand {
+                    if let Err(e) = be.attach_mtp(&mtp_path, isq) {
+                        tracing::warn!("failed to load companion MTP head {}: {e:#}", mtp_path.display());
+                    } else {
+                        tracing::info!("loaded NemoChonk MTP head {}", mtp_path.display());
+                    }
                 }
             }
+            be.allocate_kv_pools(&opts)?;
             Ok(Box::new(be))
         }
         a if a.uses_universal_backend() => {

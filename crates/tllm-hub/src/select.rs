@@ -48,7 +48,7 @@ pub(crate) fn split_shard(stem: &str) -> (&str, Option<(u32, u32)>) {
 fn is_quant_token(t: &str) -> bool {
     let u = t.to_ascii_uppercase();
     const EXACT: &[&str] = &["BF16", "F16", "F32", "FP16", "FP32", "F64", "FP8", "F8", "NVFP4", "MXFP4", "FP4"];
-    if EXACT.contains(&u.as_str()) {
+    if EXACT.contains(&u.as_str()) || u.starts_with("MXFP4_") || u.starts_with("NVFP4_") || u.starts_with("FP8_") {
         return true;
     }
     let b = u.as_bytes();
@@ -89,6 +89,8 @@ pub fn quant_bits(tag: &str) -> u32 {
         "BF16" | "F16" | "FP16" => 16,
         "FP8" | "F8" => 8,
         "NVFP4" | "MXFP4" | "FP4" => 4,
+        _ if u.starts_with("FP8_") => 8,
+        _ if u.starts_with("MXFP4_") || u.starts_with("NVFP4_") => 4,
         _ => u
             .strip_prefix("IQ")
             .or_else(|| u.strip_prefix("TQ"))
@@ -506,6 +508,10 @@ mod tests {
         assert_eq!(quant_tag(&format!("UD-Q4_K_XL/{N}-UD-Q4_K_XL-00001-of-00002.gguf")).unwrap(), "UD-Q4_K_XL");
         assert_eq!(quant_tag(&format!("{N}-Q8_0.gguf")).unwrap(), "Q8_0");
         assert_eq!(quant_tag(&format!("{G}-BF16.gguf")).unwrap(), "BF16");
+        assert_eq!(quant_tag("Model-MXFP4_MOE.gguf").unwrap(), "MXFP4_MOE");
+        assert_eq!(quant_tag("Model-UD-MXFP4_MOE.gguf").unwrap(), "UD-MXFP4_MOE");
+        assert_eq!(quant_tag("Model-NVFP4_Q8.gguf").unwrap(), "NVFP4_Q8");
+        assert_eq!(quant_tag("Model-FP8_E4M3.gguf").unwrap(), "FP8_E4M3");
         assert_eq!(quant_tag("llama-2-7b.Q4_K_M.gguf").unwrap(), "Q4_K_M");
         assert_eq!(quant_tag("mmproj-F16.gguf").unwrap(), "F16");
         assert_eq!(quant_tag("model.gguf"), None);
@@ -514,6 +520,8 @@ mod tests {
         assert!(is_low_bit("TQ1_0"));
         assert!(!is_low_bit("UD-Q4_K_XL"));
         assert!(!is_low_bit("NVFP4"));
+        assert!(!is_low_bit("MXFP4_MOE"));
+        assert!(!is_low_bit("FP8_E4M3"));
         assert!(!is_low_bit("BF16"));
     }
 

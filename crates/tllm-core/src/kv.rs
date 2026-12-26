@@ -35,6 +35,8 @@ struct SeqState {
     /// Hash of the last full block (chain head).
     last_hash: u64,
     hashed_blocks: usize,
+    /// Maximum token index eligible for content-addressed prefix caching (`None` = all full blocks).
+    prefix_cache_limit: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -143,15 +145,25 @@ impl BlockManager {
     /// Admit a new sequence with its prompt. Reuses cached prefix blocks and returns how
     /// many prompt tokens are already in cache (prefill can start there). At least one
     /// token is always left to compute so the model produces logits.
-    pub fn allocate(&mut self, seq: SeqId, prompt: &[u32]) -> Result<usize, KvError> {
+    /// `prefix_cache_limit` caps the max token index eligible for content-addressed prefix
+    /// caching (`None` = all full blocks, `Some(pos)` = only blocks strictly before `pos`,
+    /// i.e. `b * block_size + block_size <= pos`).
+    pub fn allocate(
+        &mut self,
+        seq: SeqId,
+        prompt: &[u32],
+        prefix_cache_limit: Option<usize>,
+    ) -> Result<usize, KvError> {
         let bs = self.block_size;
         let mut blocks = vec![];
         let mut prev = 0u64;
         let mut cached_tokens = 0;
         let mut hashed = 0;
         if self.prefix_cache {
-            // Never treat the very last token as cached.
-            let full = prompt.len().saturating_sub(1) / bs;
+            // Never treat the very last token as cached, and never cache at or past `prefix_cache_limit`.
+            let max_cached = prompt.len().saturating_sub(1);
+            let eligible = prefix_cache_limit.map_or(max_cached, |lim| lim.min(max_cached));
+            let full = eligible / bs;
             for i in 0..full {
                 let h = hash_block(prev, &prompt[i * bs..(i + 1) * bs]);
                 match self.by_hash.get(&h).copied() {
@@ -180,7 +192,8 @@ impl BlockManager {
             self.blocks[b as usize].refs = 1;
             blocks.push(b);
         }
-        let mut st = SeqState { blocks, tokens: prompt.to_vec(), last_hash: prev, hashed_blocks: hashed };
+        let mut st =
+            SeqState { blocks, tokens: prompt.to_vec(), last_hash: prev, hashed_blocks: hashed, prefix_cache_limit };
         self.seal_full_blocks(&mut st);
         self.seqs.insert(seq, st);
         Ok(cached_tokens)
@@ -192,7 +205,8 @@ impl BlockManager {
             return;
         }
         let bs = self.block_size;
-        while (st.hashed_blocks + 1) * bs <= st.tokens.len() {
+        let cap = st.prefix_cache_limit.map_or(st.tokens.len(), |lim| lim.min(st.tokens.len()));
+        while (st.hashed_blocks + 1) * bs <= cap {
             let i = st.hashed_blocks;
             let h = hash_block(st.last_hash, &st.tokens[i * bs..(i + 1) * bs]);
             let b = st.blocks[i];
@@ -240,13 +254,14 @@ impl BlockManager {
             let b = st.blocks.pop().unwrap();
             self.decref(b);
         }
-        if st.hashed_blocks > len / self.block_size {
+        let cap = st.prefix_cache_limit.map_or(len, |lim| lim.min(len));
+        if st.hashed_blocks > cap / self.block_size {
             // Re-derive the chain head for the shortened prefix.
             st.hashed_blocks = 0;
             st.last_hash = 0;
             let mut s2 = st;
             let bs = self.block_size;
-            while (s2.hashed_blocks + 1) * bs <= len {
+            while (s2.hashed_blocks + 1) * bs <= cap {
                 let i = s2.hashed_blocks;
                 s2.last_hash = hash_block(s2.last_hash, &s2.tokens[i * bs..(i + 1) * bs]);
                 s2.hashed_blocks += 1;
@@ -260,9 +275,9 @@ impl BlockManager {
     /// Fork `src` into `dst` sharing all blocks (n>1 sampling / beam). Copy-on-write of
     /// the partially filled last block is the backend's job; we give `dst` its own.
     pub fn fork(&mut self, src: SeqId, dst: SeqId) -> Result<(), KvError> {
-        let (blocks, tokens, last_hash, hashed) = {
+        let (blocks, tokens, last_hash, hashed, prefix_cache_limit) = {
             let s = self.seqs.get(&src).ok_or(KvError::UnknownSeq(src))?;
-            (s.blocks.clone(), s.tokens.clone(), s.last_hash, s.hashed_blocks)
+            (s.blocks.clone(), s.tokens.clone(), s.last_hash, s.hashed_blocks, s.prefix_cache_limit)
         };
         let partial = tokens.len() % self.block_size != 0;
         let mut new_blocks = Vec::with_capacity(blocks.len());
@@ -276,7 +291,8 @@ impl BlockManager {
                 new_blocks.push(b);
             }
         }
-        self.seqs.insert(dst, SeqState { blocks: new_blocks, tokens, last_hash, hashed_blocks: hashed });
+        self.seqs
+            .insert(dst, SeqState { blocks: new_blocks, tokens, last_hash, hashed_blocks: hashed, prefix_cache_limit });
         Ok(())
     }
 
@@ -303,45 +319,63 @@ mod tests {
         let sys: Vec<u32> = (0..12).collect();
         let mut a = sys.clone();
         a.extend([100, 101]);
-        assert_eq!(m.allocate(1, &a).unwrap(), 0);
+        assert_eq!(m.allocate(1, &a, None).unwrap(), 0);
         let mut b = sys.clone();
         b.extend([200, 201, 202]);
         // 3 full shared blocks = 12 cached tokens.
-        assert_eq!(m.allocate(2, &b).unwrap(), 12);
+        assert_eq!(m.allocate(2, &b, None).unwrap(), 12);
         assert_eq!(m.block_table(1).unwrap()[..3], m.block_table(2).unwrap()[..3]);
         m.free(1);
         m.free(2);
         // Cached blocks survive free and are reused by a third request.
         let mut c = sys.clone();
         c.push(7);
-        assert_eq!(m.allocate(3, &c).unwrap(), 12);
+        assert_eq!(m.allocate(3, &c, None).unwrap(), 12);
         assert!(m.stats.prefix_hit_tokens >= 24);
+    }
+
+    #[test]
+    fn multimodal_prefix_cache_limit_prevents_collision() {
+        let mut m = BlockManager::new(32, 4, true);
+        // System prompt (0..8 = 2 full blocks), then [IMG] placeholders at 8..16, then question at 16..20.
+        let prompt: Vec<u32> = (0..20).collect();
+        // Image A at offset 9 (inside block 2, which covers 8..12 -> only blocks 0 and 1 strictly before 9 are eligible!).
+        assert_eq!(m.allocate(1, &prompt, Some(9)).unwrap(), 0);
+        // Image B with IDENTICAL token IDs and offset 9: must reuse ONLY blocks 0..2 (8 tokens), NEVER block 2..4!
+        assert_eq!(m.allocate(2, &prompt, Some(9)).unwrap(), 8);
+        assert_eq!(m.block_table(1).unwrap()[..2], m.block_table(2).unwrap()[..2]);
+        assert_ne!(m.block_table(1).unwrap()[2], m.block_table(2).unwrap()[2]);
+        assert_ne!(m.block_table(1).unwrap()[3], m.block_table(2).unwrap()[3]);
+        m.free(1);
+        m.free(2);
+        // Even if a text-only sequence arrives with identical IDs, blocks >= 2 from image requests were never hashed!
+        assert_eq!(m.allocate(3, &prompt, None).unwrap(), 8);
     }
 
     #[test]
     fn last_token_never_cached() {
         let mut m = BlockManager::new(8, 4, true);
         let p: Vec<u32> = (0..8).collect();
-        m.allocate(1, &p).unwrap();
-        assert_eq!(m.allocate(2, &p).unwrap(), 4, "must leave the last block to compute");
+        m.allocate(1, &p, None).unwrap();
+        assert_eq!(m.allocate(2, &p, None).unwrap(), 4, "must leave the last block to compute");
     }
 
     #[test]
     fn oom_and_eviction() {
         let mut m = BlockManager::new(4, 4, true);
-        m.allocate(1, &(0..16).collect::<Vec<_>>()).unwrap();
-        assert_eq!(m.allocate(2, &[1, 2, 3]), Err(KvError::OutOfBlocks));
+        m.allocate(1, &(0..16).collect::<Vec<_>>(), None).unwrap();
+        assert_eq!(m.allocate(2, &[1, 2, 3], None), Err(KvError::OutOfBlocks));
         assert!(!m.can_append(1, 1));
         m.free(1);
         assert_eq!(m.available(), 4);
-        m.allocate(2, &(100..116).collect::<Vec<_>>()).unwrap();
+        m.allocate(2, &(100..116).collect::<Vec<_>>(), None).unwrap();
         assert!(m.stats.evictions > 0);
     }
 
     #[test]
     fn append_truncate_fork() {
         let mut m = BlockManager::new(32, 4, true);
-        m.allocate(1, &[1, 2, 3]).unwrap();
+        m.allocate(1, &[1, 2, 3], None).unwrap();
         m.append(1, &[4, 5, 6, 7, 8]).unwrap();
         assert_eq!(m.seq_len(1), 8);
         assert_eq!(m.block_table(1).unwrap().len(), 2);

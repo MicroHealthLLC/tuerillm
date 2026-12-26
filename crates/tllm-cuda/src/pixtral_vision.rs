@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use tllm_gguf::Gguf;
 
-use crate::ptx::{rope_2d_tables, Kernels};
+use crate::ptx::Kernels;
 use crate::quant::{load_f32_vec, load_opt_f32_vec, IsqMode, QuantWeight};
 
 struct PixtralBlock {
@@ -57,15 +57,20 @@ pub struct PixtralVisionTower {
 
 impl PixtralVisionTower {
     pub fn load(path: impl AsRef<Path>, ordinal: usize) -> Result<Self> {
+        let ctx = CudaContext::new(ordinal).context("create CUDA context (pixtral vision)")?;
+        let s = ctx.default_stream();
+        Self::load_with_context(path, ctx, s)
+    }
+
+    pub fn load_with_context(path: impl AsRef<Path>, ctx: Arc<CudaContext>, s: Arc<CudaStream>) -> Result<Self> {
         let g = Gguf::open(&path)?;
         let proj_ty =
             g.get_str("clip.projector_type").or_else(|| g.get_str("clip.vision.projector_type")).unwrap_or("pixtral");
         if proj_ty != "pixtral" {
             bail!("expected pixtral mmproj, got {proj_ty:?}");
         }
-        let ctx = CudaContext::new(ordinal).context("create CUDA context (pixtral vision)")?;
-        let k = Kernels::load(&ctx)?;
-        let s = ctx.default_stream();
+        let mut k = Kernels::load(&ctx)?;
+        k.set_stream(s.clone());
 
         let u = |key: &str| g.get_u64(key);
         let f = |key: &str| g.get_f64(key);
@@ -169,6 +174,14 @@ impl PixtralVisionTower {
         })
     }
 
+    /// Supply a fallback `[IMG_BREAK]` embedding (e.g. token 12 from the LLM embedding table)
+    /// when `v.token_embd.img_break` is omitted from the companion `mmproj-*.gguf`.
+    pub fn set_fallback_img_break(&mut self, emb: Vec<f32>) {
+        if self.img_break.is_none() {
+            self.img_break = Some(emb);
+        }
+    }
+
     /// Encode an RGB image (`width × height × 3`) into `(n_soft_tokens, flattened_embeddings)`.
     pub fn forward(&self, width: usize, height: usize, rgb: &[u8]) -> Result<(usize, Vec<f32>)> {
         if width == 0 || height == 0 || rgb.len() < width * height * 3 {
@@ -228,15 +241,7 @@ impl PixtralVisionTower {
             self.k.rms_norm_inplace(&mut x, pln, self.eps, m, du)?;
         }
 
-        let mut pos_x = Vec::with_capacity(n_tok);
-        let mut pos_y = Vec::with_capacity(n_tok);
-        for py in 0..n_py {
-            for px in 0..n_px {
-                pos_x.push(px as u32);
-                pos_y.push(py as u32);
-            }
-        }
-        let (cos_h, sin_h) = rope_2d_tables(&pos_x, &pos_y, self.head_dim, self.rope_theta);
+        let (cos_h, sin_h) = pixtral_rope_2d_tables(n_px, n_py, self.head_dim, self.rope_theta);
         let cos_d = self.s.clone_htod(&cos_h)?;
         let sin_d = self.s.clone_htod(&sin_h)?;
         let scale_attn = 1.0 / (self.head_dim as f32).sqrt();
@@ -255,8 +260,26 @@ impl PixtralVisionTower {
             blk.wq.matmul(&self.k, &mut q, &normed, None, m)?;
             blk.wk.matmul(&self.k, &mut kbuf, &normed, None, m)?;
             blk.wv.matmul(&self.k, &mut vbuf, &normed, None, m)?;
-            self.k.rope_2d_neox(&mut q, &cos_d, &sin_d, m, self.n_heads as u32, self.head_dim as u32)?;
-            self.k.rope_2d_neox(&mut kbuf, &cos_d, &sin_d, m, self.n_heads as u32, self.head_dim as u32)?;
+            self.k.rope_partial(
+                &mut q,
+                &cos_d,
+                &sin_d,
+                m,
+                self.n_heads as u32,
+                self.head_dim as u32,
+                self.head_dim as u32,
+                false,
+            )?;
+            self.k.rope_partial(
+                &mut kbuf,
+                &cos_d,
+                &sin_d,
+                m,
+                self.n_heads as u32,
+                self.head_dim as u32,
+                self.head_dim as u32,
+                false,
+            )?;
             self.k.attn_full(&mut attn, &q, &kbuf, &vbuf, m, self.n_heads as u32, self.head_dim as u32, scale_attn)?;
             blk.wo.matmul(&self.k, &mut out, &attn, None, m)?;
             self.k.add_assign(&mut x, &out, (n_tok * d) as u32)?;
@@ -342,5 +365,58 @@ impl PixtralVisionTower {
             }
         }
         Ok((n_merged, grid_host))
+    }
+}
+
+/// Build Pixtral's 2D axial `NORM` (`neox = false`) RoPE `cos`/`sin` tables of shape `[n_px * n_py, head_dim / 2]`:
+/// - Pairs `0..quarter` use height (`py`) with even inverse frequencies `theta^(-4k / head_dim)`.
+/// - Pairs `quarter..2*quarter` use width (`px`) with odd inverse frequencies `theta^(-(4k + 2) / head_dim)`.
+pub fn pixtral_rope_2d_tables(n_px: usize, n_py: usize, head_dim: usize, rope_theta: f64) -> (Vec<f32>, Vec<f32>) {
+    let n_tok = n_px * n_py;
+    let half = head_dim / 2;
+    let quarter = head_dim / 4;
+    let mut cos_h = vec![1.0f32; n_tok * half];
+    let mut sin_h = vec![0.0f32; n_tok * half];
+    let mut tok = 0usize;
+    for py in 0..n_py {
+        for px in 0..n_px {
+            let row = tok * half;
+            for k in 0..quarter {
+                let freq_h = 1.0 / rope_theta.powf((4 * k) as f64 / head_dim as f64);
+                let ang_h = (py as f64) * freq_h;
+                cos_h[row + k] = ang_h.cos() as f32;
+                sin_h[row + k] = ang_h.sin() as f32;
+
+                let freq_w = 1.0 / rope_theta.powf((4 * k + 2) as f64 / head_dim as f64);
+                let ang_w = (px as f64) * freq_w;
+                cos_h[row + quarter + k] = ang_w.cos() as f32;
+                sin_h[row + quarter + k] = ang_w.sin() as f32;
+            }
+            tok += 1;
+        }
+    }
+    (cos_h, sin_h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixtral_rope_2d_axial_even_height_odd_width() {
+        let (cos, sin) = pixtral_rope_2d_tables(3, 2, 8, 10_000.0);
+        // n_tok = 6, half = 4, quarter = 2.
+        // Token at (px = 2, py = 1) is index 1 * 3 + 2 = 5 -> row offset 5 * 4 = 20.
+        let r = 5 * 4;
+        // k = 0 height: py = 1, exp = 0/8 -> ang = 1.0
+        assert!((cos[r] - 1.0f64.cos() as f32).abs() < 1e-6);
+        assert!((sin[r] - 1.0f64.sin() as f32).abs() < 1e-6);
+        // k = 1 height: py = 1, exp = 4/8 = 0.5 -> ang = 1.0 / 100.0 = 0.01
+        assert!((cos[r + 1] - 0.01f64.cos() as f32).abs() < 1e-6);
+        // k = 0 width (pair index 2): px = 2, exp = 2/8 = 0.25 -> ang = 2.0 / 10.0 = 0.2
+        assert!((cos[r + 2] - 0.2f64.cos() as f32).abs() < 1e-6);
+        assert!((sin[r + 2] - 0.2f64.sin() as f32).abs() < 1e-6);
+        // k = 1 width (pair index 3): px = 2, exp = 6/8 = 0.75 -> ang = 2.0 / 1000.0 = 0.002
+        assert!((sin[r + 3] - 0.002f64.sin() as f32).abs() < 1e-6);
     }
 }

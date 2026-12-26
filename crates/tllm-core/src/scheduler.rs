@@ -27,6 +27,7 @@ pub struct NewSeq {
     pub tenant: Arc<str>,
     pub prompt: Vec<u32>,
     pub max_new_tokens: usize,
+    pub prefix_cache_limit: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -39,6 +40,7 @@ struct Running {
     computed: usize,
     max_new_tokens: usize,
     admitted_at: u64,
+    prefix_cache_limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,7 +190,7 @@ impl Scheduler {
             let Some(s) = q.front() else {
                 continue;
             };
-            match self.kv.allocate(s.id, &s.prompt) {
+            match self.kv.allocate(s.id, &s.prompt, s.prefix_cache_limit) {
                 Ok(cached) => {
                     let s = q.pop_front().unwrap();
                     if !q.is_empty() {
@@ -207,6 +209,7 @@ impl Scheduler {
                         computed: cached,
                         max_new_tokens: s.max_new_tokens,
                         admitted_at: self.clock,
+                        prefix_cache_limit: s.prefix_cache_limit,
                     });
                 }
                 Err(_) => {
@@ -226,6 +229,7 @@ impl Scheduler {
             tenant: r.tenant.clone(),
             prompt: r.tokens,
             max_new_tokens: r.max_new_tokens.saturating_sub(generated),
+            prefix_cache_limit: r.prefix_cache_limit,
         };
         let q = self.queues.entry(r.tenant.clone()).or_default();
         q.push_front(s);
@@ -253,6 +257,7 @@ mod tests {
             tenant: tenant.into(),
             prompt: (0..n as u32).map(|x| x + id as u32 * 1000).collect(),
             max_new_tokens: 4,
+            prefix_cache_limit: None,
         }
     }
 
