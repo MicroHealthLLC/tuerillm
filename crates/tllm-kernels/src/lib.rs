@@ -1611,28 +1611,37 @@ mod kernels {
             }
             e += bd;
         }
-        // Reduce each row's partial sums across the block, reusing one shared buffer.
+        // Reduce all M rows' partial sums TOGETHER in one tree pass (8 syncs, not M*8): shared
+        // layout [M][bd] (row b contiguous = no bank conflicts), bd=256 so M*bd=2048 f32 = smem cap.
         let red = smem_f32();
+        let bdu = bd as usize;
         let yoff = row_off as usize * n_out as usize;
         let mut b = 0usize;
         while b < M {
-            if (b as u32) < rows {
-                *red.add(t as usize) = acc[b];
-                _syncthreads();
-                let mut step = bd >> 1;
-                while step > 0 {
-                    if t < step {
-                        *red.add(t as usize) += *red.add((t + step) as usize);
-                    }
-                    _syncthreads();
-                    step >>= 1;
-                }
-                if t == 0 {
-                    *y.add(yoff + b * n_out as usize + o as usize) = *red.add(0);
-                }
-                _syncthreads();
-            }
+            *red.add(b * bdu + t as usize) = acc[b];
             b += 1;
+        }
+        _syncthreads();
+        let mut step = bd >> 1;
+        while step > 0 {
+            if t < step {
+                let mut b = 0usize;
+                while b < M {
+                    *red.add(b * bdu + t as usize) += *red.add(b * bdu + (t + step) as usize);
+                    b += 1;
+                }
+            }
+            _syncthreads();
+            step >>= 1;
+        }
+        if t == 0 {
+            let mut b = 0usize;
+            while b < M {
+                if (b as u32) < rows {
+                    *y.add(yoff + b * n_out as usize + o as usize) = *red.add(b * bdu);
+                }
+                b += 1;
+            }
         }
     }
 
