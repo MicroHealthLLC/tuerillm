@@ -102,6 +102,10 @@ pub struct EngineConfig {
     pub max_batch_tokens: u32,
     /// Max sequences decoding at once.
     pub max_seqs: u32,
+    /// Reuse KV for shared prompt prefixes. Off by default: the model backends keep a
+    /// contiguous per-sequence KV cache and do not yet honor the engine's block table,
+    /// so a reused prefix would make decode start past the backend's cache ("kv cache
+    /// gap"). Turn on only with a backend that implements block-level prefix caching.
     pub prefix_cache: bool,
     /// auto | off | mtp | draft. auto uses the model's MTP head or a pulled draft model.
     pub speculative: String,
@@ -131,7 +135,7 @@ impl Default for EngineConfig {
             kv_block_size: 16,
             max_batch_tokens: 8192,
             max_seqs: 256,
-            prefix_cache: true,
+            prefix_cache: false,
             speculative: "auto".into(),
             spec_tokens: 3,
             cuda_graphs: true,

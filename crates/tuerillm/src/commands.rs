@@ -291,10 +291,13 @@ fn runtime_from(
     }
     stop_ids.sort_unstable();
     stop_ids.dedup();
-    // The Gemma backend recomputes the full prefix each step and keeps no paged KV, so it
-    // must receive every token: prefix caching (which skips cached prefixes) would corrupt
-    // its history. Disable it for that family until the persistent KV cache lands.
-    let prefix_cache = c.engine.prefix_cache && !matches!(spec.arch, tllm_core::arch::Arch::Gemma4);
+    // No model backend keeps a paged KV cache yet: each holds a contiguous per-sequence
+    // cache and must receive every token in order. Prefix caching skips the cached prefix
+    // and starts decode at its length, which the backend cannot satisfy ("kv cache gap:
+    // pos0 N > len 0"). Force it off for these families regardless of config until a
+    // backend implements the engine's block table. (Config default is also off.)
+    let prefix_cache = c.engine.prefix_cache
+        && !matches!(spec.arch, tllm_core::arch::Arch::Gemma4 | tllm_core::arch::Arch::MuseGlimmer);
     let replicas = backends
         .into_iter()
         .enumerate()
