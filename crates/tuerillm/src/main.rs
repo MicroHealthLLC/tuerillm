@@ -91,6 +91,10 @@ pub struct ServeArgs {
     /// GPUs to use: "all" or "0,1"
     #[arg(long)]
     pub gpus: Option<String>,
+    /// Parallel placement strategy: auto | dp | tp | pp | ep, optionally with an explicit
+    /// degree (e.g. "tp4" pins tensor-parallel to 4 GPUs even when fewer would fit).
+    #[arg(long)]
+    pub parallel: Option<String>,
     /// Compute backend. `mock` serves the API with a fake model for integration tests.
     #[arg(long, default_value = "cuda", value_parser = ["cuda", "mock"])]
     pub backend: String,
