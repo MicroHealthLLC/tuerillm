@@ -654,22 +654,19 @@ mod kernels {
         }
         let t = _thread_idx_x() as u32;
         let bd = _block_dim_x() as u32;
-        let nblocks = n_in / 32;
         let row_bytes = (n_in as usize / 32) * 34;
         let wbase = o as usize * row_bytes;
+        // Thread-per-element (strided), so all 256 threads are active even when the row has few
+        // Q8 blocks, and consecutive threads read consecutive quant bytes = coalesced. The f16
+        // block scale is re-read per element but served from L1 (one per 32-lane group).
         let mut acc = 0.0f32;
-        let mut b = t;
-        while b < nblocks {
-            let bb = wbase + b as usize * 34;
+        let mut e = t;
+        while e < n_in {
+            let bb = wbase + (e as usize / 32) * 34;
             let scale = math::f16_to_f32(*w.add(bb), *w.add(bb + 1));
-            let xoff = (b * 32) as usize;
-            let mut i = 0usize;
-            while i < 32 {
-                let q = *w.add(bb + 2 + i) as i8 as f32;
-                acc += scale * q * *x.add(xoff + i);
-                i += 1;
-            }
-            b += bd;
+            let q = *w.add(bb + 2 + (e as usize % 32)) as i8 as f32;
+            acc += scale * q * *x.add(e as usize);
+            e += bd;
         }
         let red = smem_f32();
         *red.add(t as usize) = acc;
