@@ -249,10 +249,26 @@ impl MuseGlimmerTpBackend {
         // rope tables (replicated)
         let (cos_h, sin_h) = rope_neox_tables_range(pos0, t_n, hd, c.rope_base, None);
 
-        // per-gpu persistent-ish buffers
+        // Per-GPU buffers, allocated ONCE and reused across all 52 layers (sizes are constant
+        // per layer for Glimmer). Parallel Vecs indexed by gpu so no two aliased &mut collide.
+        // Hoisting these out of the layer loop removes ~11 cudaMalloc+memset per layer per GPU
+        // (~570/token/GPU) that otherwise serialize the decode stream.
+        let qsz = t_n * self.nqh_sh * hd;
+        let kvsz = t_n * self.nkvh_sh * hd;
+        let ffsz = t_n * self.nff_sh;
         let mut x: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
         let mut cos = Vec::with_capacity(W);
         let mut sin = Vec::with_capacity(W);
+        let mut normed_b: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
+        let mut q_b: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
+        let mut kbuf_b: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
+        let mut vbuf_b: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
+        let mut attn_b: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
+        let mut gatev_b: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
+        let mut gatef_b: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
+        let mut up_b: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
+        let mut o_part: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
+        let mut down_part: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
         for gi in 0..W {
             let s = &self.tp.streams[gi];
             let mut xi = s.clone_htod(&x_host)?;
@@ -260,6 +276,16 @@ impl MuseGlimmerTpBackend {
             x.push(xi);
             cos.push(s.clone_htod(&cos_h)?);
             sin.push(s.clone_htod(&sin_h)?);
+            normed_b.push(s.alloc_zeros::<f32>(t_n * h)?);
+            q_b.push(s.alloc_zeros::<f32>(qsz)?);
+            kbuf_b.push(s.alloc_zeros::<f32>(kvsz)?);
+            vbuf_b.push(s.alloc_zeros::<f32>(kvsz)?);
+            attn_b.push(s.alloc_zeros::<f32>(qsz)?);
+            gatev_b.push(s.alloc_zeros::<f32>(qsz)?);
+            gatef_b.push(s.alloc_zeros::<f32>(ffsz)?);
+            up_b.push(s.alloc_zeros::<f32>(ffsz)?);
+            o_part.push(s.alloc_zeros::<f32>(t_n * h)?);
+            down_part.push(s.alloc_zeros::<f32>(t_n * h)?);
         }
 
         for il in 0..c.n_layers {
@@ -267,77 +293,59 @@ impl MuseGlimmerTpBackend {
             let window = if swa { c.sliding_window } else { 0 };
             let scale = 1.0 / (hd as f32).sqrt();
 
-            // --- attention (per-gpu partials) ---
-            let mut o_part: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
+            // --- attention (per-gpu partials, reusing hoisted buffers) ---
             for gi in 0..W {
                 let s = &self.tp.streams[gi];
                 let k = &self.tp.kernels[gi];
                 let lw = &self.layers[gi][il];
-                let mut normed = s.alloc_zeros::<f32>(t_n * h)?;
-                k.rms_norm(&mut normed, &x[gi], &lw.attn_norm, c.eps, m, hu)?;
-                let mut q = s.alloc_zeros::<f32>(t_n * self.nqh_sh * hd)?;
-                let mut kbuf = s.alloc_zeros::<f32>(t_n * self.nkvh_sh * hd)?;
-                let mut vbuf = s.alloc_zeros::<f32>(t_n * self.nkvh_sh * hd)?;
-                k.gemm_q8_0(&mut q, &lw.wq, &normed, m, hu, q_cols)?;
-                k.gemm_q8_0(&mut kbuf, &lw.wk, &normed, m, hu, kv_cols)?;
-                k.gemm_q8_0(&mut vbuf, &lw.wv, &normed, m, hu, kv_cols)?;
-                k.rms_norm_inplace(&mut q, &lw.q_norm, c.eps, (t_n * self.nqh_sh) as u32, hd as u32)?;
-                k.rms_norm_inplace(&mut kbuf, &lw.k_norm, c.eps, (t_n * self.nkvh_sh) as u32, hd as u32)?;
-                k.rope_neox(&mut q, &cos[gi], &sin[gi], m, self.nqh_sh as u32, hd as u32)?;
-                k.rope_neox(&mut kbuf, &cos[gi], &sin[gi], m, self.nkvh_sh as u32, hd as u32)?;
+                k.rms_norm(&mut normed_b[gi], &x[gi], &lw.attn_norm, c.eps, m, hu)?;
+                k.gemm_q8_0(&mut q_b[gi], &lw.wq, &normed_b[gi], m, hu, q_cols)?;
+                k.gemm_q8_0(&mut kbuf_b[gi], &lw.wk, &normed_b[gi], m, hu, kv_cols)?;
+                k.gemm_q8_0(&mut vbuf_b[gi], &lw.wv, &normed_b[gi], m, hu, kv_cols)?;
+                k.rms_norm_inplace(&mut q_b[gi], &lw.q_norm, c.eps, (t_n * self.nqh_sh) as u32, hd as u32)?;
+                k.rms_norm_inplace(&mut kbuf_b[gi], &lw.k_norm, c.eps, (t_n * self.nkvh_sh) as u32, hd as u32)?;
+                k.rope_neox(&mut q_b[gi], &cos[gi], &sin[gi], m, self.nqh_sh as u32, hd as u32)?;
+                k.rope_neox(&mut kbuf_b[gi], &cos[gi], &sin[gi], m, self.nkvh_sh as u32, hd as u32)?;
                 let off = pos0 * per;
                 let n = t_n * per;
-                s.memcpy_dtod(&kbuf.slice(0..n), &mut caches[gi].k[il].slice_mut(off..off + n))?;
-                s.memcpy_dtod(&vbuf.slice(0..n), &mut caches[gi].v[il].slice_mut(off..off + n))?;
-                let mut attn = s.alloc_zeros::<f32>(t_n * self.nqh_sh * hd)?;
+                s.memcpy_dtod(&kbuf_b[gi].slice(0..n), &mut caches[gi].k[il].slice_mut(off..off + n))?;
+                s.memcpy_dtod(&vbuf_b[gi].slice(0..n), &mut caches[gi].v[il].slice_mut(off..off + n))?;
                 k.attn_gqa_window_kv(
-                    &mut attn, &q, &caches[gi].k[il], &caches[gi].v[il], m, n_kv_tokens, pos0 as u32,
+                    &mut attn_b[gi], &q_b[gi], &caches[gi].k[il], &caches[gi].v[il], m, n_kv_tokens, pos0 as u32,
                     self.nqh_sh as u32, self.nkvh_sh as u32, hd as u32, scale, window,
                 )?;
                 // gate = sigmoid(attn_gate @ normed) * attn
-                let mut gatev = s.alloc_zeros::<f32>(t_n * self.nqh_sh * hd)?;
-                k.gemm_q8_0(&mut gatev, &lw.attn_gate, &normed, m, hu, q_cols)?;
-                k.sigmoid_inplace(&mut gatev, (t_n * self.nqh_sh * hd) as u32)?;
-                k.mul_assign(&mut attn, &gatev, (t_n * self.nqh_sh * hd) as u32)?;
+                k.gemm_q8_0(&mut gatev_b[gi], &lw.attn_gate, &normed_b[gi], m, hu, q_cols)?;
+                k.sigmoid_inplace(&mut gatev_b[gi], qsz as u32)?;
+                k.mul_assign(&mut attn_b[gi], &gatev_b[gi], qsz as u32)?;
                 // row-parallel o-proj -> partial hidden
-                let mut o = s.alloc_zeros::<f32>(t_n * h)?;
-                k.gemm_q8_0(&mut o, &lw.wo, &attn, m, q_cols, hu)?;
-                o_part.push(o);
+                k.gemm_q8_0(&mut o_part[gi], &lw.wo, &attn_b[gi], m, q_cols, hu)?;
             }
             // all-reduce the o-projection partials
             self.tp.all_reduce_sum(&mut o_part, (t_n * h) as u32)?;
             // post-attn norm + residual (replicated)
             for gi in 0..W {
                 let k = &self.tp.kernels[gi];
-                let mut o = std::mem::replace(&mut o_part[gi], self.tp.streams[gi].alloc_zeros::<f32>(0)?);
-                k.rms_norm_inplace(&mut o, &self.layers[gi][il].post_attn_norm, c.post_eps, m, hu)?;
-                k.add_assign(&mut x[gi], &o, (t_n * h) as u32)?;
+                k.rms_norm_inplace(&mut o_part[gi], &self.layers[gi][il].post_attn_norm, c.post_eps, m, hu)?;
+                k.add_assign(&mut x[gi], &o_part[gi], (t_n * h) as u32)?;
             }
 
             // --- FFN (per-gpu partials) ---
-            let mut down_part: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
             for gi in 0..W {
-                let s = &self.tp.streams[gi];
                 let k = &self.tp.kernels[gi];
                 let lw = &self.layers[gi][il];
-                let mut normed = s.alloc_zeros::<f32>(t_n * h)?;
-                k.rms_norm(&mut normed, &x[gi], &lw.ffn_norm, c.eps, m, hu)?;
-                let mut gatef = s.alloc_zeros::<f32>(t_n * self.nff_sh)?;
-                let mut up = s.alloc_zeros::<f32>(t_n * self.nff_sh)?;
-                k.gemm_q8_0(&mut gatef, &lw.ffn_gate, &normed, m, hu, self.nff_sh as u32)?;
-                k.gemm_q8_0(&mut up, &lw.ffn_up, &normed, m, hu, self.nff_sh as u32)?;
-                k.silu_inplace(&mut gatef, (t_n * self.nff_sh) as u32)?;
-                k.mul_assign(&mut gatef, &up, (t_n * self.nff_sh) as u32)?;
-                let mut down = s.alloc_zeros::<f32>(t_n * h)?;
-                k.gemm_q8_0(&mut down, &lw.ffn_down, &gatef, m, self.nff_sh as u32, hu)?;
-                down_part.push(down);
+                k.rms_norm(&mut normed_b[gi], &x[gi], &lw.ffn_norm, c.eps, m, hu)?;
+                k.gemm_q8_0(&mut gatef_b[gi], &lw.ffn_gate, &normed_b[gi], m, hu, self.nff_sh as u32)?;
+                k.gemm_q8_0(&mut up_b[gi], &lw.ffn_up, &normed_b[gi], m, hu, self.nff_sh as u32)?;
+                k.silu_inplace(&mut gatef_b[gi], ffsz as u32)?;
+                k.mul_assign(&mut gatef_b[gi], &up_b[gi], ffsz as u32)?;
+                k.gemm_q8_0(&mut down_part[gi], &lw.ffn_down, &gatef_b[gi], m, self.nff_sh as u32, hu)?;
             }
             self.tp.all_reduce_sum(&mut down_part, (t_n * h) as u32)?;
             for gi in 0..W {
                 let k = &self.tp.kernels[gi];
-                let mut down = std::mem::replace(&mut down_part[gi], self.tp.streams[gi].alloc_zeros::<f32>(0)?);
-                k.rms_norm_inplace(&mut down, &self.layers[gi][il].post_ffn_norm, c.post_eps, m, hu)?;
-                k.add_assign(&mut x[gi], &down, (t_n * h) as u32)?;
+                k.rms_norm_inplace(&mut down_part[gi], &self.layers[gi][il].post_ffn_norm, c.post_eps, m, hu)?;
+                k.add_assign(&mut x[gi], &down_part[gi], (t_n * h) as u32)?;
             }
         }
 

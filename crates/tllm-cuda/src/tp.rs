@@ -24,6 +24,9 @@ pub struct TpGroup {
     pub ctxs: Vec<Arc<CudaContext>>,
     pub streams: Vec<Arc<CudaStream>>,
     pub kernels: Vec<Kernels>,
+    /// Reusable per-GPU receive scratch for all_reduce, grown on demand (avoids a cudaMalloc
+    /// per collective — 100+ per decode token).
+    recv: std::cell::RefCell<Vec<CudaSlice<f32>>>,
 }
 
 impl TpGroup {
@@ -43,7 +46,7 @@ impl TpGroup {
             kernels.push(k);
             ctxs.push(ctx);
         }
-        let grp = TpGroup { ctxs, streams, kernels };
+        let grp = TpGroup { ctxs, streams, kernels, recv: std::cell::RefCell::new(Vec::new()) };
         grp.enable_peer_access();
         Ok(grp)
     }
@@ -78,16 +81,23 @@ impl TpGroup {
             bail!("all_reduce: {} bufs != world {}", bufs.len(), self.world());
         }
         if self.world() == 2 {
-            // recv scratch on each GPU
-            let mut recv0 = self.streams[0].alloc_zeros::<f32>(len as usize)?;
-            let mut recv1 = self.streams[1].alloc_zeros::<f32>(len as usize)?;
+            // Reusable recv scratch (grown on demand), not a fresh alloc per call.
+            {
+                let mut recv = self.recv.borrow_mut();
+                if recv.len() < 2 || recv[0].len() < len as usize {
+                    recv.clear();
+                    recv.push(self.streams[0].alloc_zeros::<f32>(len as usize)?);
+                    recv.push(self.streams[1].alloc_zeros::<f32>(len as usize)?);
+                }
+            }
+            let mut recv = self.recv.borrow_mut();
             let (left, right) = bufs.split_at_mut(1); // left=[g0], right=[g1]
             // pull the peer's partial onto each GPU (cuMemcpyPeerAsync under the hood)
-            self.streams[0].memcpy_dtod(&right[0], &mut recv0)?; // g1 -> g0
-            self.streams[1].memcpy_dtod(&left[0], &mut recv1)?; // g0 -> g1
+            self.streams[0].memcpy_dtod(&right[0], &mut recv[0])?; // g1 -> g0
+            self.streams[1].memcpy_dtod(&left[0], &mut recv[1])?; // g0 -> g1
             // local sum
-            self.kernels[0].add_assign(&mut left[0], &recv0, len)?;
-            self.kernels[1].add_assign(&mut right[0], &recv1, len)?;
+            self.kernels[0].add_assign(&mut left[0], &recv[0], len)?;
+            self.kernels[1].add_assign(&mut right[0], &recv[1], len)?;
             self.streams[0].synchronize()?;
             self.streams[1].synchronize()?;
             return Ok(());
