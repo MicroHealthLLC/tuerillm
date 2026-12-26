@@ -58,6 +58,26 @@ fn main() -> Result<()> {
     gemv("down-12k", 12288, h)?;
     gemv("lm_head", h, vocab)?;
 
+    // Batched-decode GEMM: sweep m for the big FFN shape. Weight bytes are constant in m, so GB/s
+    // should stay high if the kernel amortizes the weight read across the batch. A cliff at small m
+    // is the continuous-batching bottleneck.
+    println!("BATCHED GEMM (h->12288) bandwidth vs m:");
+    let wffn = qbytes(h, 12288)?;
+    let bytes = ((h / 32) * 34 * 12288) as f64;
+    for m in [1u32, 2, 4, 8, 16, 32, 64, 128] {
+        let xin = zeros(m * h)?;
+        let mut yo = zeros(m * 12288)?;
+        for _ in 0..5 { k.gemm_q8_0(&mut yo, &wffn, &xin, m, h, 12288)?; }
+        s.synchronize()?;
+        let iters = 30u32;
+        let t = Instant::now();
+        for _ in 0..iters { k.gemm_q8_0(&mut yo, &wffn, &xin, m, h, 12288)?; }
+        s.synchronize()?;
+        let ms = t.elapsed().as_secs_f64() * 1e3 / iters as f64;
+        let gbs = bytes / (ms * 1e-3) / 1e9;
+        println!("  m={m:<4} {ms:7.3} ms  {gbs:6.0} GB/s  ({:.1} GFLOP/s)", 2.0 * m as f64 * h as f64 * 12288.0 / (ms * 1e-3) / 1e9);
+    }
+
     // Small per-token kernels.
     let small = |label: &str, iters: u32, mut f: Box<dyn FnMut() -> Result<()> + '_>| -> Result<f64> {
         for _ in 0..5 { f()?; }

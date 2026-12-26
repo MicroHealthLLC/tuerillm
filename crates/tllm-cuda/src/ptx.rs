@@ -76,6 +76,7 @@ pub struct Kernels {
     gemm_q8_0_reg: CudaFunction,
     gemv_q8_0: CudaFunction,
     gemv_q8_0_splitk: CudaFunction,
+    gemm_q8_0_batched: CudaFunction,
     gemv_combine: CudaFunction,
     ffn_gate_up_gelu_q8: CudaFunction,
     ffn_gate_up_silu_q8: CudaFunction,
@@ -102,6 +103,8 @@ pub struct Kernels {
     attn_gqa_window_kv_dyn: CudaFunction,
     attn_decode: CudaFunction,
     attn_decode_dyn: CudaFunction,
+    attn_decode_batched: CudaFunction,
+    kv_append_batched: CudaFunction,
     kv_append_dyn: CudaFunction,
     l2norm_rows: CudaFunction,
 }
@@ -151,6 +154,7 @@ impl Kernels {
             gemm_q8_0_reg: f("gemm_q8_0_f32_reg")?,
             gemv_q8_0: f("gemv_q8_0_f32")?,
             gemv_q8_0_splitk: f("gemv_q8_0_splitk_f32")?,
+            gemm_q8_0_batched: f("gemm_q8_0_batched_f32")?,
             gemv_combine: f("gemv_combine_f32")?,
             ffn_gate_up_gelu_q8: f("ffn_gate_up_gelu_q8_f32")?,
             ffn_gate_up_silu_q8: f("ffn_gate_up_silu_q8_f32")?,
@@ -174,6 +178,8 @@ impl Kernels {
             attn_gqa_window_kv_dyn: f("attn_gqa_window_kv_dyn_f32")?,
             attn_decode: f("attn_decode_f32")?,
             attn_decode_dyn: f("attn_decode_dyn_f32")?,
+            attn_decode_batched: f("attn_decode_batched_f32")?,
+            kv_append_batched: f("kv_append_batched_f32")?,
             kv_append_dyn: f("kv_append_dyn_f32")?,
             l2norm_rows: f("l2norm_rows_f32")?,
         })
@@ -334,6 +340,11 @@ impl Kernels {
             unsafe { lb.launch(grid_rows(n_out)) }?;
             return Ok(());
         }
+        // NOTE: small-m batched decode (2..=32) is the continuous-batching throughput lever. The
+        // register-blocked kernel reads Q8 weights at only ~77 GB/s here (vs the m=1 gemv's ~626),
+        // but it still reads them ONCE so it beats looping the gemv — so it stays the default until a
+        // bandwidth-optimal small-m kernel lands (gemm_q8_0_batched, a first attempt, was slower:
+        // local-mem accumulator spill + m sequential block reductions; needs a warp-per-row redesign).
         let mut lb = self.stream.launch_builder(&self.gemm_q8_0_reg);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
         unsafe { lb.launch(grid_gemm_reg(m, n_out)) }?;
@@ -723,6 +734,52 @@ impl Kernels {
         Ok(())
     }
 
+    /// Batched KV append: write each sequence's new K/V row into its own cache at its own position
+    /// in one launch. `src_k`/`src_v` are `[B, per]`; `per = n_kv_heads * head_dim`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_append_batched(
+        &self,
+        k_ptrs: &CudaSlice<u64>,
+        v_ptrs: &CudaSlice<u64>,
+        src_k: &CudaSlice<f32>,
+        src_v: &CudaSlice<f32>,
+        pos: &CudaSlice<u32>,
+        batch: u32,
+        per: u32,
+    ) -> Result<()> {
+        let cfg = LaunchConfig { grid_dim: (2 * batch, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.kv_append_batched);
+        lb.arg(k_ptrs).arg(v_ptrs).arg(src_k).arg(src_v).arg(pos).arg(&batch).arg(&per);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Batched flash decode attention for continuous batching: `B` sequences, token `b` attends its
+    /// own cache `k_ptrs[b]`/`v_ptrs[b]` at position `pos[b]`. Grid = (B*n_q_heads). `out`/`q` are
+    /// `[B, n_q_heads, head_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_decode_batched(
+        &self,
+        out: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        k_ptrs: &CudaSlice<u64>,
+        v_ptrs: &CudaSlice<u64>,
+        pos: &CudaSlice<u32>,
+        batch: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        window: u32,
+    ) -> Result<()> {
+        let cfg = LaunchConfig { grid_dim: (batch * n_q_heads, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.attn_decode_batched);
+        lb.arg(out).arg(q).arg(k_ptrs).arg(v_ptrs).arg(pos)
+            .arg(&n_q_heads).arg(&n_kv_heads).arg(&head_dim).arg(&scale).arg(&window);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
     /// Flash decode attention with the position read from device `meta[1]` (CUDA-graph path).
     #[allow(clippy::too_many_arguments)]
     pub fn attn_decode_dyn(
@@ -825,6 +882,31 @@ pub fn rope_neox_tables_range(
     let mut sin = vec![0f32; n_tokens * half];
     for i in 0..n_tokens {
         let t = pos0 + i;
+        for k in 0..half {
+            let mut inv = 1.0 / base.powf((2 * k) as f64 / head_dim as f64);
+            if let Some(ff) = freq_factors {
+                inv /= ff[k] as f64;
+            }
+            let ang = t as f64 * inv;
+            cos[i * half + k] = ang.cos() as f32;
+            sin[i * half + k] = ang.sin() as f32;
+        }
+    }
+    (cos, sin)
+}
+
+/// Like [`rope_neox_tables_range`] but for an arbitrary list of absolute positions (one per token),
+/// as in batched decode where each sequence's token sits at a different position.
+pub fn rope_neox_tables_at(
+    positions: &[u32],
+    head_dim: usize,
+    base: f64,
+    freq_factors: Option<&[f32]>,
+) -> (Vec<f32>, Vec<f32>) {
+    let half = head_dim / 2;
+    let mut cos = vec![0f32; positions.len() * half];
+    let mut sin = vec![0f32; positions.len() * half];
+    for (i, &t) in positions.iter().enumerate() {
         for k in 0..half {
             let mut inv = 1.0 / base.powf((2 * k) as f64 / head_dim as f64);
             if let Some(ff) = freq_factors {

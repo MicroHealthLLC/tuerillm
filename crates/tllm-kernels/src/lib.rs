@@ -1566,6 +1566,229 @@ mod kernels {
         }
     }
 
+    /// Small-m batched Q8_0 GEMM for **continuous-batching decode** (`2 <= m <= 32`). The register-
+    /// blocked GEMM reads Q8 weights at only ~77 GB/s for small m (an 8x cliff vs the m=1 gemv's
+    /// ~626 GB/s), which caps multi-user throughput. This reads each weight element ONCE — coalesced,
+    /// exactly like `gemv_q8_0_f32` — and fans it into all `m` batch rows' dot products, so the whole
+    /// batch costs about the same as a single gemv. `y`/`x` are `[m, n_out]`/`[m, n_in]` row-major.
+    /// The `b` loop has a constant bound so the `m` accumulators stay in registers.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemm_q8_0_batched_f32(
+        y: *mut f32,
+        w: *const u8,
+        x: *const f32,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        const MAXB: usize = 32;
+        let o = _block_idx_x() as u32;
+        if o >= n_out {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let row_bytes = (n_in as usize / 32) * 34;
+        let wbase = o as usize * row_bytes;
+        let ni = n_in as usize;
+        let mut acc = [0f32; MAXB];
+        let mut e = t;
+        while e < n_in {
+            let bb = wbase + (e as usize / 32) * 34;
+            let scale = math::f16_to_f32(*w.add(bb), *w.add(bb + 1));
+            let q = *w.add(bb + 2 + (e as usize % 32)) as i8 as f32;
+            let wv = scale * q;
+            let mut b = 0usize;
+            while b < MAXB {
+                if (b as u32) < m {
+                    acc[b] += wv * *x.add(b * ni + e as usize);
+                }
+                b += 1;
+            }
+            e += bd;
+        }
+        // Reduce each batch row's partial sums across the block, reusing one shared buffer.
+        let red = smem_f32();
+        let mut b = 0usize;
+        while b < MAXB {
+            if (b as u32) < m {
+                *red.add(t as usize) = acc[b];
+                _syncthreads();
+                let mut step = bd >> 1;
+                while step > 0 {
+                    if t < step {
+                        *red.add(t as usize) += *red.add((t + step) as usize);
+                    }
+                    _syncthreads();
+                    step >>= 1;
+                }
+                if t == 0 {
+                    *y.add(b * n_out as usize + o as usize) = *red.add(0);
+                }
+                _syncthreads();
+            }
+            b += 1;
+        }
+    }
+
+    /// Batched KV append for continuous batching: write each sequence's new K and V row into its
+    /// own cache at its own position, in ONE launch instead of 2·B host memcpys. Grid = `(2*B)`:
+    /// block `g < B` appends seq `g`'s K row `src_k[g*per..]` → `k_ptrs[g]` at `pos[g]`; block
+    /// `g >= B` does the same for V. `per = n_kv_heads * head_dim`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn kv_append_batched_f32(
+        k_ptrs: *const u64,
+        v_ptrs: *const u64,
+        src_k: *const f32,
+        src_v: *const f32,
+        pos: *const u32,
+        batch: u32,
+        per: u32,
+    ) {
+        let g = _block_idx_x() as u32;
+        let is_v = g >= batch;
+        let b = if is_v { g - batch } else { g };
+        let (base, src) = if is_v {
+            (*v_ptrs.add(b as usize) as *mut f32, src_v)
+        } else {
+            (*k_ptrs.add(b as usize) as *mut f32, src_k)
+        };
+        let p = *pos.add(b as usize);
+        let dst = (p * per) as usize;
+        let soff = (b * per) as usize;
+        let mut i = _thread_idx_x() as u32;
+        while i < per {
+            *base.add(dst + i as usize) = *src.add(soff + i as usize);
+            i += _block_dim_x() as u32;
+        }
+    }
+
+    /// Batched flash decode attention for **continuous batching**: `B` sequences each decode one
+    /// token this step, and token `b` attends its OWN sequence's KV cache. This is the attention
+    /// half of multi-user batching — the GEMMs become m=B (weights read once, amortized across all
+    /// users), and this kernel keeps each user's attention separate. Grid = `(B * n_q_heads)`, 128
+    /// threads/block; block `g` handles sequence `b = g / n_q_heads`, head `h = g % n_q_heads`.
+    /// `k_ptrs[b]`/`v_ptrs[b]` are the device base addresses (as u64) of seq b's K/V cache
+    /// (`[len_b, n_kv_heads, head_dim]`), `pos[b]` its query's absolute position. Same shared
+    /// online-softmax layout as [`attn_decode_core`].
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn attn_decode_batched_f32(
+        out: *mut f32,
+        q: *const f32,
+        k_ptrs: *const u64,
+        v_ptrs: *const u64,
+        pos: *const u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        window: u32,
+    ) {
+        let g = _block_idx_x() as u32;
+        let b = g / n_q_heads;
+        let h = g % n_q_heads;
+        let k = *k_ptrs.add(b as usize) as *const f32;
+        let v = *v_ptrs.add(b as usize) as *const f32;
+        let p = *pos.add(b as usize);
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let hd = head_dim as usize;
+        let kv_stride = (n_kv_heads * head_dim) as usize;
+        let kv_h = h * n_kv_heads / n_q_heads;
+        let q_off = (b * n_q_heads + h) as usize * hd; // token b, head h
+        let kv_base = kv_h as usize * hd;
+        let start = if window > 0 && p + 1 > window { p + 1 - window } else { 0 };
+
+        let sm = smem_f32();
+        let acc = sm;
+        let red = sm.add(hd);
+        let wbuf = sm.add(hd + bd as usize);
+        let mstate = sm.add(hd + 2 * bd as usize);
+        let lstate = sm.add(hd + 2 * bd as usize + 1);
+        let mut d = t as usize;
+        while d < hd {
+            *acc.add(d) = 0.0;
+            d += bd as usize;
+        }
+        if t == 0 {
+            *mstate = f32::NEG_INFINITY;
+            *lstate = 0.0;
+        }
+        _syncthreads();
+
+        let mut tile = start;
+        while tile <= p {
+            let j = tile + t;
+            let s = if j <= p {
+                let kv_off = j as usize * kv_stride + kv_base;
+                let mut dot = 0.0f32;
+                let mut d = 0usize;
+                while d < hd {
+                    dot += *q.add(q_off + d) * *k.add(kv_off + d);
+                    d += 1;
+                }
+                dot * scale
+            } else {
+                f32::NEG_INFINITY
+            };
+            *red.add(t as usize) = s;
+            _syncthreads();
+            let mut step = bd >> 1;
+            while step > 0 {
+                if t < step {
+                    let a = *red.add(t as usize);
+                    let b2 = *red.add((t + step) as usize);
+                    *red.add(t as usize) = if a > b2 { a } else { b2 };
+                }
+                _syncthreads();
+                step >>= 1;
+            }
+            let tile_max = *red.add(0);
+            _syncthreads();
+            let m_old = *mstate;
+            let new_m = if m_old > tile_max { m_old } else { tile_max };
+            let corr = math::expf(m_old - new_m);
+            let w = if j <= p { math::expf(s - new_m) } else { 0.0 };
+            *wbuf.add(t as usize) = w;
+            *red.add(t as usize) = w;
+            _syncthreads();
+            let mut step = bd >> 1;
+            while step > 0 {
+                if t < step {
+                    *red.add(t as usize) += *red.add((t + step) as usize);
+                }
+                _syncthreads();
+                step >>= 1;
+            }
+            let tile_l = *red.add(0);
+            _syncthreads();
+            let mut d = t as usize;
+            while d < hd {
+                let mut a = *acc.add(d) * corr;
+                let mut tt = 0u32;
+                while tile + tt <= p && tt < bd {
+                    let jj = tile + tt;
+                    a += *wbuf.add(tt as usize) * *v.add(jj as usize * kv_stride + kv_base + d);
+                    tt += 1;
+                }
+                *acc.add(d) = a;
+                d += bd as usize;
+            }
+            if t == 0 {
+                *lstate = *lstate * corr + tile_l;
+                *mstate = new_m;
+            }
+            _syncthreads();
+            tile += bd;
+        }
+        let linv = 1.0 / *lstate;
+        let mut d = t as usize;
+        while d < hd {
+            *out.add(q_off + d) = *acc.add(d) * linv;
+            d += bd as usize;
+        }
+    }
+
     /// Flash decode attention, position as a launch arg (regular m=1 path). Launch grid=(n_q_heads),
     /// block=128.
     #[no_mangle]

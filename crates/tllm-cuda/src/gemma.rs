@@ -14,11 +14,11 @@
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use cudarc::driver::{sys, CudaContext, CudaGraph, CudaSlice, CudaStream};
+use cudarc::driver::{sys, CudaContext, CudaGraph, CudaSlice, CudaStream, DevicePtr};
 use half::f16;
 use tllm_gguf::{GgmlType, Gguf};
 
-use crate::ptx::{rope_neox_tables, rope_neox_tables_range, Kernels};
+use crate::ptx::{rope_neox_tables, rope_neox_tables_at, rope_neox_tables_range, Kernels};
 
 #[derive(Debug, Clone)]
 pub struct GemmaConfig {
@@ -100,6 +100,16 @@ struct KvCache {
     cap: usize,
     k: Vec<CudaSlice<f32>>,
     v: Vec<CudaSlice<f32>>,
+    /// Cached device base address (u64) of each layer's k/v buffer, for the batched-decode
+    /// attention's per-sequence pointer array. Refreshed whenever k/v are (re)allocated.
+    k_ptr: Vec<u64>,
+    v_ptr: Vec<u64>,
+}
+
+/// Device base address of a slice (for building per-sequence pointer arrays).
+fn dev_addr(s: &CudaStream, sl: &CudaSlice<f32>) -> u64 {
+    let (p, _g) = sl.device_ptr(s);
+    p
 }
 
 struct LayerWeights {
@@ -461,7 +471,9 @@ impl GemmaBackend {
             k.push(self.s.alloc_zeros::<f32>(cap * per)?);
             v.push(self.s.alloc_zeros::<f32>(cap * per)?);
         }
-        Ok(KvCache { len: 0, cap, k, v })
+        let k_ptr = k.iter().map(|b| dev_addr(&self.s, b)).collect();
+        let v_ptr = v.iter().map(|b| dev_addr(&self.s, b)).collect();
+        Ok(KvCache { len: 0, cap, k, v, k_ptr, v_ptr })
     }
 
     /// Grow a cache to hold at least `needed` tokens, preserving the first `len` tokens.
@@ -480,6 +492,8 @@ impl GemmaBackend {
                 self.s.memcpy_dtod(&cache.k[il].slice(0..n), &mut nk.slice_mut(0..n))?;
                 self.s.memcpy_dtod(&cache.v[il].slice(0..n), &mut nv.slice_mut(0..n))?;
             }
+            cache.k_ptr[il] = dev_addr(&self.s, &nk);
+            cache.v_ptr[il] = dev_addr(&self.s, &nv);
             cache.k[il] = nk;
             cache.v[il] = nv;
         }
@@ -697,6 +711,187 @@ impl GemmaBackend {
         let r = self.step(&mut cache, pos0, new_tokens, need_logits);
         self.caches.insert(seq, cache);
         r
+    }
+
+    /// **Continuous-batching decode**: `B` sequences each decode one token this step. The GEMMs run
+    /// at m=B so every weight matrix is read ONCE and amortized across all B users' tokens
+    /// (memory-bound single-stream decode is why this is the multi-user throughput lever); the new
+    /// `attn_decode_batched` kernel keeps each user's attention over its own KV cache. Returns one
+    /// logit vector per input item, in order. All items must be single-token decodes.
+    fn forward_batched(&mut self, items: &[tllm_core::engine::ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let c = &self.cfg;
+        let b = items.len();
+        let (h, nql, nkv) = (c.hidden, c.n_q_heads, c.n_kv_heads);
+        let hd_max = c.head_dim_global;
+        let m = b as u32;
+        let hu = h as u32;
+
+        // Take each sequence's cache, ensure capacity for its new token's position.
+        let mut caches: Vec<KvCache> = Vec::with_capacity(b);
+        let mut positions: Vec<u32> = Vec::with_capacity(b);
+        let mut tokens: Vec<u32> = Vec::with_capacity(b);
+        for it in items {
+            let pos0 = it.start_pos;
+            let mut cache = match self.caches.remove(&it.seq) {
+                Some(c) => c,
+                None => self.alloc_cache((pos0 + 1).max(256))?,
+            };
+            if pos0 < cache.len {
+                cache.len = pos0;
+            } else if pos0 > cache.len {
+                bail!("kv cache gap: pos0 {pos0} > cached len {} (prefix caching must be off)", cache.len);
+            }
+            self.ensure_cap(&mut cache, pos0 + 1)?;
+            caches.push(cache);
+            positions.push(pos0 as u32);
+            tokens.push(it.tokens[0]);
+        }
+
+        let s = &self.s;
+        let k = &self.k;
+
+        // --- embed gather (host Q8), * sqrt(hidden) ---
+        let embd = self.g.tensor("token_embd.weight")?;
+        let embd_bytes = self.g.tensor_bytes(embd)?;
+        let row_q8 = (h / 32) * 34;
+        let embd_scale = (h as f32).sqrt();
+        let mut x_host = vec![0f32; b * h];
+        for (bi, &tok) in tokens.iter().enumerate() {
+            if tok as usize >= c.vocab {
+                bail!("token {tok} >= vocab {}", c.vocab);
+            }
+            let row = &embd_bytes[tok as usize * row_q8..(tok as usize + 1) * row_q8];
+            let d = dequant_q8_0_row(row, h);
+            for j in 0..h {
+                x_host[bi * h + j] = d[j] * embd_scale;
+            }
+        }
+        let prof = std::env::var_os("TLLM_PROFILE").is_some();
+        let tp = std::time::Instant::now();
+        let mut x = s.clone_htod(&x_host)?;
+        let ple_layers = self.build_ple(&tokens, &x)?;
+        if prof {
+            s.synchronize().ok();
+            eprintln!("[batch] embed+ple {:.2}ms", tp.elapsed().as_secs_f64() * 1e3);
+        }
+        let tl = std::time::Instant::now();
+
+        // Per-token RoPE tables (each sequence's token is at its own absolute position).
+        let rope_freqs = self.rope_freqs_global()?;
+        let (cos_g, sin_g) = rope_neox_tables_at(&positions, c.head_dim_global, c.rope_base_global, Some(&rope_freqs));
+        let (cos_s, sin_s) = rope_neox_tables_at(&positions, c.head_dim_swa, c.rope_base_swa, None);
+        let (cos_g, sin_g) = (s.clone_htod(&cos_g)?, s.clone_htod(&sin_g)?);
+        let (cos_s, sin_s) = (s.clone_htod(&cos_s)?, s.clone_htod(&sin_s)?);
+        let ones = s.clone_htod(&vec![1f32; hd_max])?;
+        let pos_dev = s.clone_htod(&positions)?;
+
+        // scratch (m=B rows)
+        let mut normed = s.alloc_zeros::<f32>(b * h)?;
+        let mut q = s.alloc_zeros::<f32>(b * nql * hd_max)?;
+        let mut kbuf = s.alloc_zeros::<f32>(b * nkv * hd_max)?;
+        let mut vbuf = s.alloc_zeros::<f32>(b * nkv * hd_max)?;
+        let mut attn = s.alloc_zeros::<f32>(b * nql * hd_max)?;
+        let mut o = s.alloc_zeros::<f32>(b * h)?;
+        let imax = *c.intermediate.iter().max().unwrap();
+        let mut gate = s.alloc_zeros::<f32>(b * imax)?;
+        let mut up = s.alloc_zeros::<f32>(b * imax)?;
+        let mut down = s.alloc_zeros::<f32>(b * h)?;
+        let mut pe = s.alloc_zeros::<f32>(b * c.n_ple)?;
+        let mut pe_proj = s.alloc_zeros::<f32>(b * h)?;
+
+        // Per-layer per-sequence cache pointer arrays, uploaded ONCE (base addresses are stable
+        // between reallocs, which don't happen in steady-state decode). One CudaSlice<u64> per
+        // own-KV layer, reused across the hot loop instead of rebuilt per layer.
+        let mut kptr_dev: Vec<CudaSlice<u64>> = Vec::with_capacity(c.own_kv_layers);
+        let mut vptr_dev: Vec<CudaSlice<u64>> = Vec::with_capacity(c.own_kv_layers);
+        for il in 0..c.own_kv_layers {
+            let kps: Vec<u64> = (0..b).map(|bi| caches[bi].k_ptr[il]).collect();
+            let vps: Vec<u64> = (0..b).map(|bi| caches[bi].v_ptr[il]).collect();
+            kptr_dev.push(s.clone_htod(&kps)?);
+            vptr_dev.push(s.clone_htod(&vps)?);
+        }
+
+        let src_swa = c.own_kv_layers - 2;
+        let src_global = c.own_kv_layers - 1;
+
+        for il in 0..c.n_layers {
+            let hd = c.head_dim(il);
+            let swa = c.is_swa[il];
+            let (cos, sin) = if swa { (&cos_s, &sin_s) } else { (&cos_g, &sin_g) };
+            let window = if swa { c.sliding_window } else { 0 };
+            let lw = &self.layers[il];
+            let q_cols = (nql * hd) as u32;
+            let kv_cols = (nkv * hd) as u32;
+            let per = nkv * hd;
+
+            k.rms_norm(&mut normed, &x, &lw.attn_norm, c.eps, m, hu)?;
+            k.gemm_q8_0(&mut q, &lw.wq, &normed, m, hu, q_cols)?;
+            k.rms_norm_inplace(&mut q, &lw.q_norm, c.eps, (b * nql) as u32, hd as u32)?;
+            k.rope_neox(&mut q, cos, sin, m, nql as u32, hd as u32)?;
+
+            if il < c.own_kv_layers {
+                k.gemm_q8_0(&mut kbuf, &lw.wk, &normed, m, hu, kv_cols)?;
+                k.gemm_q8_0(&mut vbuf, &lw.wv, &normed, m, hu, kv_cols)?;
+                k.rms_norm_inplace(&mut kbuf, &lw.k_norm, c.eps, (b * nkv) as u32, hd as u32)?;
+                k.rms_norm_inplace(&mut vbuf, &ones, c.eps, (b * nkv) as u32, hd as u32)?;
+                k.rope_neox(&mut kbuf, cos, sin, m, nkv as u32, hd as u32)?;
+                // Append all B sequences' new K/V rows into their own caches in one launch.
+                k.kv_append_batched(&kptr_dev[il], &vptr_dev[il], &kbuf, &vbuf, &pos_dev, m, per as u32)?;
+                k.attn_decode_batched(&mut attn, &q, &kptr_dev[il], &vptr_dev[il], &pos_dev, m, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+            } else {
+                let src = if swa { src_swa } else { src_global };
+                k.attn_decode_batched(&mut attn, &q, &kptr_dev[src], &vptr_dev[src], &pos_dev, m, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+            }
+            k.gemm_q8_0(&mut o, &lw.wo, &attn, m, q_cols, hu)?;
+            k.rms_norm_inplace(&mut o, &lw.post_attn_norm, c.eps, m, hu)?;
+            k.add_assign(&mut x, &o, (b * h) as u32)?;
+
+            let iu = c.intermediate[il] as u32;
+            let i_n = (b * c.intermediate[il]) as u32;
+            k.rms_norm(&mut normed, &x, &lw.ffn_norm, c.eps, m, hu)?;
+            k.gemm_q8_0(&mut gate, &lw.ffn_gate, &normed, m, hu, iu)?;
+            k.gemm_q8_0(&mut up, &lw.ffn_up, &normed, m, hu, iu)?;
+            k.gelu_tanh_inplace(&mut gate, i_n)?;
+            k.mul_assign(&mut gate, &up, i_n)?;
+            k.gemm_q8_0(&mut down, &lw.ffn_down, &gate, m, iu, hu)?;
+            k.rms_norm_inplace(&mut down, &lw.post_ffw_norm, c.eps, m, hu)?;
+            k.add_assign(&mut x, &down, (b * h) as u32)?;
+
+            k.gemm_f32(&mut pe, &lw.ple_inp_gate, &x, m, hu, c.n_ple as u32)?;
+            k.gelu_tanh_inplace(&mut pe, (b * c.n_ple) as u32)?;
+            k.mul_assign(&mut pe, &ple_layers[il], (b * c.n_ple) as u32)?;
+            k.gemm_f32(&mut pe_proj, &lw.ple_proj, &pe, m, c.n_ple as u32, hu)?;
+            k.rms_norm_inplace(&mut pe_proj, &lw.ple_post_norm, c.eps, m, hu)?;
+            k.add_assign(&mut x, &pe_proj, (b * h) as u32)?;
+
+            if (lw.out_scale - 1.0).abs() > f32::EPSILON {
+                k.scale(&mut x, lw.out_scale, (b * h) as u32)?;
+            }
+        }
+
+        if prof {
+            s.synchronize().ok();
+            eprintln!("[batch] {} layers {:.2}ms", c.n_layers, tl.elapsed().as_secs_f64() * 1e3);
+        }
+        let th = std::time::Instant::now();
+        k.rms_norm(&mut normed, &x, &self.output_norm, c.eps, m, hu)?;
+        let mut logits = s.alloc_zeros::<f32>(b * c.vocab)?;
+        k.gemm_q8_0(&mut logits, &self.token_embd_gpu, &normed, m, hu, c.vocab as u32)?;
+        if c.final_softcap > 0.0 {
+            k.softcap(&mut logits, c.final_softcap, (b * c.vocab) as u32)?;
+        }
+        s.synchronize()?;
+        if prof {
+            eprintln!("[batch] head {:.2}ms", th.elapsed().as_secs_f64() * 1e3);
+        }
+        let all = s.clone_dtoh(&logits)?;
+
+        // Reinsert caches (now one token longer) and split out per-sequence logits.
+        for (it, mut cache) in items.iter().zip(caches) {
+            cache.len = it.start_pos + 1;
+            self.caches.insert(it.seq, cache);
+        }
+        Ok((0..b).map(|bi| all[bi * c.vocab..(bi + 1) * c.vocab].to_vec()).collect())
     }
 }
 
@@ -958,6 +1153,13 @@ impl tllm_core::engine::Backend for GemmaBackend {
     }
 
     fn forward(&mut self, items: &[tllm_core::engine::ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        // Continuous batching: when several sequences each decode one token this step, run them
+        // together at m=B (weights read once, amortized across all users) via forward_batched.
+        let all_single_decode = items.len() > 1
+            && items.iter().all(|it| it.tokens.len() == 1 && it.start_pos > 0 && it.need_logits);
+        if all_single_decode {
+            return self.forward_batched(items);
+        }
         let mut out = Vec::new();
         for it in items {
             // Fast incremental path: run only the new tokens against the sequence's KV cache.
