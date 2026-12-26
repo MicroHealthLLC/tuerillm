@@ -72,6 +72,7 @@ pub struct Kernels {
     dequant_mxfp4: CudaFunction,
     gemm_q8_0: CudaFunction,
     gemm_q8_0_reg: CudaFunction,
+    gemv_q8_0: CudaFunction,
     gemm_mxfp4: CudaFunction,
     gemm_bf16: CudaFunction,
     gemm_bf16_tiled: CudaFunction,
@@ -127,6 +128,7 @@ impl Kernels {
             dequant_mxfp4: f("dequant_mxfp4_f32")?,
             gemm_q8_0: f("gemm_q8_0_f32")?,
             gemm_q8_0_reg: f("gemm_q8_0_f32_reg")?,
+            gemv_q8_0: f("gemv_q8_0_f32")?,
             gemm_mxfp4: f("gemm_mxfp4_f32")?,
             gemm_bf16: f("gemm_bf16_f32")?,
             gemm_bf16_tiled: f("gemm_bf16_f32_tiled")?,
@@ -282,11 +284,13 @@ impl Kernels {
         n_out: u32,
     ) -> Result<()> {
         // Decode (m=1) is a GEMV: the 64×64-tile register kernel would waste 63/64 of its
-        // work, so use the scalar one-thread-per-output kernel (reads each weight row once).
+        // work. Use the block-per-output reduction kernel (256 threads cooperate on one
+        // output's dot product, reading the weight row's Q8 blocks in parallel) rather than
+        // one thread per output chewing a whole uncoalesced row.
         if m == 1 {
-            let mut lb = self.stream.launch_builder(&self.gemm_q8_0);
-            lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
-            unsafe { lb.launch(grid(n_out)) }?;
+            let mut lb = self.stream.launch_builder(&self.gemv_q8_0);
+            lb.arg(y).arg(w).arg(x).arg(&n_in).arg(&n_out);
+            unsafe { lb.launch(grid_rows(n_out)) }?;
             return Ok(());
         }
         let mut lb = self.stream.launch_builder(&self.gemm_q8_0_reg);

@@ -634,6 +634,59 @@ mod kernels {
         *y.add(r * n_out as usize + o) = math::dot_q8_0_row(w_row, x_row);
     }
 
+    /// Decode (m=1) GEMV: `y[o] = Σ_k dequant(W[o,k]) · x[k]`, one block per output row with
+    /// a shared-memory reduction. The scalar `gemm_q8_0_f32` gives one thread a whole
+    /// uncoalesced row (e.g. a 6144×2560 FFN weight → 6144 serial 2560-long dot products);
+    /// here `blockDim` threads split the row's Q8 blocks and cooperate, so neighbouring
+    /// threads read neighbouring weight bytes and the work is parallel. Launch grid=(n_out),
+    /// block=(256) (`grid_rows`). `x` is one activation row of length `n_in`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemv_q8_0_f32(
+        y: *mut f32,
+        w: *const u8,
+        x: *const f32,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        let o = _block_idx_x() as u32;
+        if o >= n_out {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let nblocks = n_in / 32;
+        let row_bytes = (n_in as usize / 32) * 34;
+        let wbase = o as usize * row_bytes;
+        let mut acc = 0.0f32;
+        let mut b = t;
+        while b < nblocks {
+            let bb = wbase + b as usize * 34;
+            let scale = math::f16_to_f32(*w.add(bb), *w.add(bb + 1));
+            let xoff = (b * 32) as usize;
+            let mut i = 0usize;
+            while i < 32 {
+                let q = *w.add(bb + 2 + i) as i8 as f32;
+                acc += scale * q * *x.add(xoff + i);
+                i += 1;
+            }
+            b += bd;
+        }
+        let red = smem_f32();
+        *red.add(t as usize) = acc;
+        _syncthreads();
+        let mut step = bd >> 1;
+        while step > 0 {
+            if t < step {
+                *red.add(t as usize) += *red.add((t + step) as usize);
+            }
+            _syncthreads();
+            step >>= 1;
+        }
+        if t == 0 {
+            *y.add(o as usize) = *red.add(0);
+        }
+    }
+
     /// MXFP4 weights (`w`, row stride `(n_in/32)*17` bytes).
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn gemm_mxfp4_f32(
