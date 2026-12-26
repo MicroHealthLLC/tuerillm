@@ -50,9 +50,13 @@ async fn chat_models_embeddings_metrics() {
     assert_eq!(e["data"].as_array().unwrap().len(), 2);
     assert_eq!(e["data"][0]["embedding"].as_array().unwrap().len(), 256);
 
+    // Wrong endpoint for the model's type is 404 model_not_found (not 400): OpenAI-compatible,
+    // and capability-blind gateway warmup/health sweeps tolerate a 404 but flag a 400.
     let bad =
         c.post(format!("{base}/v1/embeddings")).json(&json!({"model": "chat", "input": "a"})).send().await.unwrap();
-    assert_eq!(bad.status(), 400);
+    assert_eq!(bad.status(), 404);
+    let body: Value = bad.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "model_not_found");
 
     let m = c.get(format!("{base}/metrics")).send().await.unwrap().text().await.unwrap();
     assert!(m.contains("tuerillm_generated_tokens_total{model=\"chat\""));

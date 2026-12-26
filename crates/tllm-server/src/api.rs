@@ -49,6 +49,14 @@ impl ApiError {
     pub fn bad_request(m: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "invalid_request_error", m)
     }
+    /// The named model exists but is not served on this endpoint (an embedding model addressed
+    /// on /v1/chat/completions, or a chat model on /v1/embeddings). 404 `model_not_found`, the
+    /// same as an unknown model — OpenAI-compatible, and gateways' capability-blind warmup/health
+    /// sweeps tolerate a 404 (endpoint not applicable for this model) where a 400 reads as a
+    /// request failure. The body keeps the helpful "use the other endpoint" hint.
+    pub fn wrong_endpoint(m: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "model_not_found", m)
+    }
     fn internal(m: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", m)
     }
@@ -360,7 +368,7 @@ pub async fn chat_completions(
 ) -> Result<Response, ApiError> {
     let model = st.model(req.model.as_deref())?;
     if model.kind == ModelKind::Embedding {
-        return Err(ApiError::bad_request(format!("{} is an embedding model; use /v1/embeddings", model.name)));
+        return Err(ApiError::wrong_endpoint(format!("{} is an embedding model; use /v1/embeddings", model.name)));
     }
     if req.messages.is_empty() {
         return Err(ApiError::bad_request("messages must not be empty"));
@@ -671,7 +679,7 @@ pub async fn embeddings(
 ) -> Result<Response, ApiError> {
     let model = st.model(req.model.as_deref())?;
     if model.kind != ModelKind::Embedding {
-        return Err(ApiError::bad_request(format!(
+        return Err(ApiError::wrong_endpoint(format!(
             "{} is a chat model; pick an embedding model from /v1/models",
             model.name
         )));
