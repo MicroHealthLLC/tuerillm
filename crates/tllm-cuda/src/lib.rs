@@ -14,6 +14,7 @@ use tllm_core::gpu::{bandwidth_gbs, ComputeCap, GpuInfo};
 pub mod backend;
 pub mod embed;
 pub mod gemma;
+pub mod glimmer;
 pub mod ptx;
 
 /// Is an NVIDIA driver present on this machine/container?

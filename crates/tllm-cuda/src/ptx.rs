@@ -64,6 +64,7 @@ pub struct Kernels {
     mul_assign: CudaFunction,
     softcap: CudaFunction,
     silu: CudaFunction,
+    sigmoid: CudaFunction,
     sqrelu: CudaFunction,
     rms_norm: CudaFunction,
     embed_gather: CudaFunction,
@@ -118,6 +119,7 @@ impl Kernels {
             mul_assign: f("mul_assign_f32")?,
             softcap: f("softcap_f32")?,
             silu: f("silu_f32")?,
+            sigmoid: f("sigmoid_f32")?,
             sqrelu: f("sqrelu_f32")?,
             rms_norm: f("rms_norm_f32")?,
             embed_gather: f("embed_gather_f32")?,
@@ -183,6 +185,24 @@ impl Kernels {
     pub fn softcap(&self, x: &mut CudaSlice<f32>, cap: f32, n: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.softcap);
         lb.arg(x).arg(&cap).arg(&n);
+        unsafe { lb.launch(grid(n)) }?;
+        Ok(())
+    }
+
+    /// In-place `x[i] = silu(x[i])` (SwiGLU gate activation; aliases the kernel's in/out).
+    pub fn silu_inplace(&self, x: &mut CudaSlice<f32>, n: u32) -> Result<()> {
+        let xr: &CudaSlice<f32> = x;
+        let mut lb = self.stream.launch_builder(&self.silu);
+        lb.arg(xr).arg(xr).arg(&n);
+        unsafe { lb.launch(grid(n)) }?;
+        Ok(())
+    }
+
+    /// In-place `x[i] = sigmoid(x[i])` (Muse Glimmer attention-output gate).
+    pub fn sigmoid_inplace(&self, x: &mut CudaSlice<f32>, n: u32) -> Result<()> {
+        let xr: &CudaSlice<f32> = x;
+        let mut lb = self.stream.launch_builder(&self.sigmoid);
+        lb.arg(xr).arg(xr).arg(&n);
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }

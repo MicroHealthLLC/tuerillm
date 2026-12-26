@@ -445,6 +445,16 @@ mod kernels {
         }
     }
 
+    /// `out[i] = sigmoid(x[i])` (Muse Glimmer attention-output gate). In-place safe.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn sigmoid_f32(out: *mut f32, x: *const f32, n: u32) {
+        let i = gid();
+        if i < n {
+            let i = i as isize;
+            *out.offset(i) = math::sigmoid_one(*x.offset(i));
+        }
+    }
+
     /// `x[i] *= s` in place (Gemma per-layer `layer_output_scale`).
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn scale_f32(x: *mut f32, s: f32, n: u32) {

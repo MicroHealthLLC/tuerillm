@@ -158,6 +158,12 @@ pub fn silu_one(x: f32) -> f32 {
     x / (1.0 + expf(-x))
 }
 
+/// Logistic sigmoid (Muse Glimmer's attention-output gate).
+#[inline]
+pub fn sigmoid_one(x: f32) -> f32 {
+    1.0 / (1.0 + expf(-x))
+}
+
 /// Tanh-approximation GELU (`gelu_pytorch_tanh`), matching ggml's `ggml_gelu`. Used by
 /// Gemma's GeGLU FFN and its per-layer-embedding gate.
 #[inline]

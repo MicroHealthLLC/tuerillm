@@ -13,7 +13,7 @@
 .func _RNvNtNtCs6OCPKIAUAbO_4core9panicking11panic_const23panic_const_div_by_zero
 ()
 .noreturn;
-.global .align 4 .b8 anon_$_83b1b643912733aede9351d929c287a5_$_2[64] = {0, 0, 0, 0, 0, 0, 0, 63, 0, 0, 128, 63, 0, 0, 192, 63, 0, 0, 0, 64, 0, 0, 64, 64, 0, 0, 128, 64, 0, 0, 192, 64, 0, 0, 0, 128, 0, 0, 0, 191, 0, 0, 128, 191, 0, 0, 192, 191, 0, 0, 0, 192, 0, 0, 64, 192, 0, 0, 128, 192, 0, 0, 192, 192};
+.global .align 4 .b8 anon_$_6f4b17f8a00042881c60543f9ada0564_$_2[64] = {0, 0, 0, 0, 0, 0, 0, 63, 0, 0, 128, 63, 0, 0, 192, 63, 0, 0, 0, 64, 0, 0, 64, 64, 0, 0, 128, 64, 0, 0, 192, 64, 0, 0, 0, 128, 0, 0, 0, 191, 0, 0, 128, 191, 0, 0, 192, 191, 0, 0, 0, 192, 0, 0, 64, 192, 0, 0, 128, 192, 0, 0, 192, 192};
                                         // @add_assign_f32
 .visible .entry add_assign_f32(
 	.param .u64 .ptr .align 1 add_assign_f32_param_0,
@@ -1855,7 +1855,7 @@ $L__BB5_13:
 	and.b16 	%rs17, %rs1, 15;
 	cvt.u32.u16 	%r9, %rs17;
 	mul.wide.u32 	%rd7, %r9, 4;
-	mov.b64 	%rd8, anon_$_83b1b643912733aede9351d929c287a5_$_2;
+	mov.b64 	%rd8, anon_$_6f4b17f8a00042881c60543f9ada0564_$_2;
 	add.s64 	%rd9, %rd8, %rd7;
 	ld.global.nc.b32 	%r10, [%rd9];
 	mul.rn.f32 	%r11, %r8, %r10;
@@ -3476,7 +3476,7 @@ $L__BB14_7:                             //   Parent Loop BB14_6 Depth=1
 	cvt.u32.u16 	%r17, %rs1;
 	and.b32 	%r18, %r17, 15;
 	mul.wide.u32 	%rd34, %r18, 4;
-	mov.b64 	%rd35, anon_$_83b1b643912733aede9351d929c287a5_$_2;
+	mov.b64 	%rd35, anon_$_6f4b17f8a00042881c60543f9ada0564_$_2;
 	add.s64 	%rd36, %rd35, %rd34;
 	ld.global.nc.b32 	%r19, [%rd36];
 	shl.b64 	%rd37, %rd21, 2;
@@ -4968,23 +4968,23 @@ $L__BB23_2:
 	ret;
                                         // -- End function
 }
-	// .globl	silu_f32                // -- Begin function silu_f32
-.visible .entry silu_f32(
-	.param .u64 .ptr .align 1 silu_f32_param_0,
-	.param .u64 .ptr .align 1 silu_f32_param_1,
-	.param .u32 silu_f32_param_2
-)                                       // @silu_f32
+	// .globl	sigmoid_f32             // -- Begin function sigmoid_f32
+.visible .entry sigmoid_f32(
+	.param .u64 .ptr .align 1 sigmoid_f32_param_0,
+	.param .u64 .ptr .align 1 sigmoid_f32_param_1,
+	.param .u32 sigmoid_f32_param_2
+)                                       // @sigmoid_f32
 {
 	.reg .pred 	%p<12>;
 	.reg .b32 	%r<36>;
 	.reg .b64 	%rd<14>;
 
 // %bb.0:
-	ld.param.b64 	%rd4, [silu_f32_param_0];
-	ld.param.b64 	%rd5, [silu_f32_param_1];
+	ld.param.b64 	%rd4, [sigmoid_f32_param_0];
+	ld.param.b64 	%rd5, [sigmoid_f32_param_1];
 	cvta.to.global.u64 	%rd1, %rd5;
 	cvta.to.global.u64 	%rd2, %rd4;
-	ld.param.b32 	%r4, [silu_f32_param_2];
+	ld.param.b32 	%r4, [sigmoid_f32_param_2];
 	mov.u32 	%r5, %ctaid.x;
 	mov.u32 	%r6, %ntid.x;
 	mov.u32 	%r7, %tid.x;
@@ -5048,11 +5048,99 @@ $L__BB23_2:
 	mul.rn.f32 	%r35, %r24, %r32;
 $L__BB24_5:
 	add.rn.f32 	%r33, %r35, 0f3F800000;
-	div.rn.f32 	%r34, %r2, %r33;
+	rcp.rn.f32 	%r34, %r33;
 	shl.b64 	%rd12, %rd3, 2;
 	add.s64 	%rd13, %rd2, %rd12;
 	st.global.b32 	[%rd13], %r34;
 $L__BB24_6:
+	ret;
+                                        // -- End function
+}
+	// .globl	silu_f32                // -- Begin function silu_f32
+.visible .entry silu_f32(
+	.param .u64 .ptr .align 1 silu_f32_param_0,
+	.param .u64 .ptr .align 1 silu_f32_param_1,
+	.param .u32 silu_f32_param_2
+)                                       // @silu_f32
+{
+	.reg .pred 	%p<12>;
+	.reg .b32 	%r<36>;
+	.reg .b64 	%rd<14>;
+
+// %bb.0:
+	ld.param.b64 	%rd4, [silu_f32_param_0];
+	ld.param.b64 	%rd5, [silu_f32_param_1];
+	cvta.to.global.u64 	%rd1, %rd5;
+	cvta.to.global.u64 	%rd2, %rd4;
+	ld.param.b32 	%r4, [silu_f32_param_2];
+	mov.u32 	%r5, %ctaid.x;
+	mov.u32 	%r6, %ntid.x;
+	mov.u32 	%r7, %tid.x;
+	mad.lo.s32 	%r1, %r5, %r6, %r7;
+	setp.le.u32 	%p1, %r4, %r1;
+	@%p1 bra 	$L__BB25_6;
+// %bb.1:
+	cvt.u64.u32 	%rd3, %r1;
+	mul.wide.u32 	%rd6, %r1, 4;
+	add.s64 	%rd7, %rd1, %rd6;
+	ld.global.b32 	%r2, [%rd7];
+	neg.f32 	%r3, %r2;
+	setp.nan.f32 	%p2, %r2, %r2;
+	mov.b32 	%r35, %r3;
+	@%p2 bra 	$L__BB25_5;
+// %bb.2:
+	setp.lt.f32 	%p3, %r2, 0fC2B00000;
+	mov.b32 	%r35, 0f7F800000;
+	@%p3 bra 	$L__BB25_5;
+// %bb.3:
+	setp.gt.f32 	%p4, %r2, 0f42B00000;
+	mov.b32 	%r35, 0f00000000;
+	@%p4 bra 	$L__BB25_5;
+// %bb.4:
+	mul.rn.f32 	%r8, %r2, 0fBFB8AA3B;
+	add.rn.f32 	%r9, %r8, 0f3F000000;
+	setp.ltu.f32 	%p5, %r9, 0fDF000000;
+	cvt.rzi.s64.f32 	%rd8, %r9;
+	selp.b64 	%rd9, -9223372036854775808, %rd8, %p5;
+	setp.gt.f32 	%p6, %r9, 0f5EFFFFFF;
+	selp.b64 	%rd10, 9223372036854775807, %rd9, %p6;
+	setp.nan.f32 	%p7, %r9, %r9;
+	selp.b64 	%rd11, 0, %rd10, %p7;
+	cvt.rn.f32.s64 	%r10, %rd11;
+	setp.lt.f32 	%p8, %r9, %r10;
+	add.rn.f32 	%r11, %r10, 0fBF800000;
+	selp.f32 	%r12, %r11, %r10, %p8;
+	mul.rn.f32 	%r13, %r12, 0fBF317218;
+	add.rn.f32 	%r14, %r3, %r13;
+	mul.rn.f32 	%r15, %r14, 0f3C088885;
+	add.rn.f32 	%r16, %r15, 0f3D2AAAAC;
+	mul.rn.f32 	%r17, %r14, %r16;
+	add.rn.f32 	%r18, %r17, 0f3E2AAAAB;
+	mul.rn.f32 	%r19, %r14, %r18;
+	add.rn.f32 	%r20, %r19, 0f3F000000;
+	mul.rn.f32 	%r21, %r14, %r20;
+	add.rn.f32 	%r22, %r21, 0f3F800000;
+	mul.rn.f32 	%r23, %r14, %r22;
+	add.rn.f32 	%r24, %r23, 0f3F800000;
+	setp.ltu.f32 	%p9, %r12, 0fCF000000;
+	cvt.rzi.s32.f32 	%r25, %r12;
+	selp.b32 	%r26, -2147483648, %r25, %p9;
+	setp.gt.f32 	%p10, %r12, 0f4EFFFFFF;
+	selp.b32 	%r27, 2147483647, %r26, %p10;
+	setp.nan.f32 	%p11, %r12, %r12;
+	selp.b32 	%r28, 0, %r27, %p11;
+	max.s32 	%r29, %r28, -120;
+	min.s32 	%r30, %r29, 120;
+	shl.b32 	%r31, %r30, 23;
+	add.s32 	%r32, %r31, 1065353216;
+	mul.rn.f32 	%r35, %r24, %r32;
+$L__BB25_5:
+	add.rn.f32 	%r33, %r35, 0f3F800000;
+	div.rn.f32 	%r34, %r2, %r33;
+	shl.b64 	%rd12, %rd3, 2;
+	add.s64 	%rd13, %rd2, %rd12;
+	st.global.b32 	[%rd13], %r34;
+$L__BB25_6:
 	ret;
                                         // -- End function
 }
@@ -5076,7 +5164,7 @@ $L__BB24_6:
 	mov.u32 	%r8, %tid.x;
 	mad.lo.s32 	%r1, %r6, %r7, %r8;
 	setp.le.u32 	%p1, %r5, %r1;
-	@%p1 bra 	$L__BB25_10;
+	@%p1 bra 	$L__BB26_10;
 // %bb.1:
 	ld.param.b32 	%r4, [softcap_f32_param_1];
 	mul.wide.u32 	%rd4, %r1, 4;
@@ -5084,23 +5172,23 @@ $L__BB24_6:
 	ld.global.b32 	%r9, [%rd2];
 	div.rn.f32 	%r40, %r9, %r4;
 	setp.nan.f32 	%p2, %r40, %r40;
-	@%p2 bra 	$L__BB25_9;
+	@%p2 bra 	$L__BB26_9;
 // %bb.2:
 	setp.lt.f32 	%p3, %r40, 0f00000000;
 	neg.f32 	%r10, %r40;
 	selp.f32 	%r2, %r10, %r40, %p3;
 	setp.gt.f32 	%p4, %r2, 0f41100000;
 	mov.b32 	%r40, 0f3F800000;
-	@%p4 bra 	$L__BB25_7;
+	@%p4 bra 	$L__BB26_7;
 // %bb.3:
 	add.rn.f32 	%r3, %r2, %r2;
 	setp.gt.f32 	%p5, %r3, 0f42B00000;
 	mov.b32 	%r39, 0f7F800000;
-	@%p5 bra 	$L__BB25_6;
+	@%p5 bra 	$L__BB26_6;
 // %bb.4:
 	setp.lt.f32 	%p6, %r3, 0fC2B00000;
 	mov.b32 	%r39, 0f00000000;
-	@%p6 bra 	$L__BB25_6;
+	@%p6 bra 	$L__BB26_6;
 // %bb.5:
 	mul.rn.f32 	%r11, %r3, 0f3FB8AA3B;
 	add.rn.f32 	%r12, %r11, 0f3F000000;
@@ -5139,18 +5227,18 @@ $L__BB24_6:
 	shl.b32 	%r34, %r33, 23;
 	add.s32 	%r35, %r34, 1065353216;
 	mul.rn.f32 	%r39, %r27, %r35;
-$L__BB25_6:
+$L__BB26_6:
 	add.rn.f32 	%r36, %r39, 0fBF800000;
 	add.rn.f32 	%r37, %r39, 0f3F800000;
 	div.rn.f32 	%r40, %r36, %r37;
-$L__BB25_7:
-	@!%p3 bra 	$L__BB25_9;
+$L__BB26_7:
+	@!%p3 bra 	$L__BB26_9;
 // %bb.8:
 	neg.f32 	%r40, %r40;
-$L__BB25_9:
+$L__BB26_9:
 	mul.rn.f32 	%r38, %r4, %r40;
 	st.global.b32 	[%rd2], %r38;
-$L__BB25_10:
+$L__BB26_10:
 	ret;
                                         // -- End function
 }
@@ -5177,7 +5265,7 @@ $L__BB25_10:
 	mov.u32 	%r8, %tid.x;
 	mad.lo.s32 	%r1, %r6, %r7, %r8;
 	setp.le.u32 	%p1, %r5, %r1;
-	@%p1 bra 	$L__BB26_9;
+	@%p1 bra 	$L__BB27_9;
 // %bb.1:
 	ld.param.b32 	%r4, [sqrelu_f32_param_2];
 	cvt.u64.u32 	%rd3, %r1;
@@ -5186,21 +5274,21 @@ $L__BB25_10:
 	ld.global.b32 	%r9, [%rd7];
 	max.f32 	%r40, %r9, 0f00000000;
 	setp.leu.f32 	%p2, %r4, 0f00000000;
-	@%p2 bra 	$L__BB26_8;
+	@%p2 bra 	$L__BB27_8;
 // %bb.2:
 	div.rn.f32 	%r2, %r40, %r4;
 	setp.nan.f32 	%p3, %r2, %r2;
 	mov.b32 	%r39, %r2;
-	@%p3 bra 	$L__BB26_7;
+	@%p3 bra 	$L__BB27_7;
 // %bb.3:
 	setp.gt.f32 	%p4, %r2, 0f41100000;
 	mov.b32 	%r39, 0f3F800000;
-	@%p4 bra 	$L__BB26_7;
+	@%p4 bra 	$L__BB27_7;
 // %bb.4:
 	add.rn.f32 	%r3, %r2, %r2;
 	setp.gt.f32 	%p5, %r3, 0f42B00000;
 	mov.b32 	%r38, 0f7F800000;
-	@%p5 bra 	$L__BB26_6;
+	@%p5 bra 	$L__BB27_6;
 // %bb.5:
 	mul.rn.f32 	%r10, %r3, 0f3FB8AA3B;
 	add.rn.f32 	%r11, %r10, 0f3F000000;
@@ -5239,18 +5327,18 @@ $L__BB25_10:
 	shl.b32 	%r33, %r32, 23;
 	add.s32 	%r34, %r33, 1065353216;
 	mul.rn.f32 	%r38, %r26, %r34;
-$L__BB26_6:
+$L__BB27_6:
 	add.rn.f32 	%r35, %r38, 0fBF800000;
 	add.rn.f32 	%r36, %r38, 0f3F800000;
 	div.rn.f32 	%r39, %r35, %r36;
-$L__BB26_7:
+$L__BB27_7:
 	mul.rn.f32 	%r40, %r4, %r39;
-$L__BB26_8:
+$L__BB27_8:
 	mul.rn.f32 	%r37, %r40, %r40;
 	shl.b64 	%rd12, %rd3, 2;
 	add.s64 	%rd13, %rd2, %rd12;
 	st.global.b32 	[%rd13], %r37;
-$L__BB26_9:
+$L__BB27_9:
 	ret;
                                         // -- End function
 }

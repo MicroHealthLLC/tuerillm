@@ -41,7 +41,9 @@ pub fn kernels_ready(arch: &Arch) -> bool {
     match arch {
         // Gemma 4: forward validated vs the llama.cpp oracle; served via GemmaBackend.
         Arch::Gemma4 => true,
-        Arch::NemoChonk | Arch::MuseGlimmer | Arch::MistralContrastive => false,
+        // Muse Glimmer: dense GQA forward via MuseGlimmerBackend (docs/GLIMMER.md).
+        Arch::MuseGlimmer => true,
+        Arch::NemoChonk | Arch::MistralContrastive => false,
         Arch::Unknown(_) => false,
     }
 }
@@ -64,6 +66,11 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
         Arch::Gemma4 => {
             let cfg = crate::gemma::GemmaConfig::from_gguf(req.gguf)?;
             let be = crate::gemma::GemmaBackend::load(req.path, ordinal, cfg)?;
+            Ok(Box::new(be))
+        }
+        Arch::MuseGlimmer => {
+            let cfg = crate::glimmer::GlimmerConfig::from_gguf(req.gguf)?;
+            let be = crate::glimmer::MuseGlimmerBackend::load(req.path, ordinal, cfg)?;
             Ok(Box::new(be))
         }
         _ => bail!("{}: no backend constructor for {:?}", req.spec.name, req.spec.arch),
