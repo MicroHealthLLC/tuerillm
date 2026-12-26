@@ -16,6 +16,7 @@ pub mod embed;
 pub mod gemma;
 pub mod glimmer;
 pub mod ptx;
+pub mod tp;
 
 /// Is an NVIDIA driver present on this machine/container?
 pub fn driver_present() -> bool {
