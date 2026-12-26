@@ -70,8 +70,15 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
         }
         Arch::MuseGlimmer => {
             let cfg = crate::glimmer::GlimmerConfig::from_gguf(req.gguf)?;
-            let be = crate::glimmer::MuseGlimmerBackend::load(req.path, ordinal, cfg)?;
-            Ok(Box::new(be))
+            let ords: Vec<usize> = req.gpus.iter().map(|g| g.ordinal as usize).collect();
+            if ords.len() > 1 {
+                // Tensor-parallel across the assigned GPUs (30 GB Q8 on 2×24 GB origin cards).
+                let be = crate::glimmer_tp::MuseGlimmerTpBackend::load(req.path, &ords, cfg)?;
+                Ok(Box::new(be))
+            } else {
+                let be = crate::glimmer::MuseGlimmerBackend::load(req.path, ordinal, cfg)?;
+                Ok(Box::new(be))
+            }
         }
         _ => bail!("{}: no backend constructor for {:?}", req.spec.name, req.spec.arch),
     }
