@@ -349,22 +349,36 @@ impl GemmaBackend {
             let iu = c.intermediate[il] as u32;
             let i_n = (t_n * c.intermediate[il]) as u32;
             k.rms_norm(&mut normed, &x, &lw.ffn_norm, c.eps, m, hu)?;
-            k.gemm_q8_0(&mut gate, &lw.ffn_gate, &normed, m, hu, iu)?;
-            k.gemm_q8_0(&mut up, &lw.ffn_up, &normed, m, hu, iu)?;
-            k.gelu_tanh_inplace(&mut gate, i_n)?;
-            k.mul_assign(&mut gate, &up, i_n)?;
+            if m == 1 {
+                // Fused: gate GEMV + up GEMV + gelu + mul -> one kernel, no gate/up round-trip.
+                k.ffn_gate_up_gelu_q8(&mut gate, &lw.ffn_gate, &lw.ffn_up, &normed, hu, iu)?;
+            } else {
+                k.gemm_q8_0(&mut gate, &lw.ffn_gate, &normed, m, hu, iu)?;
+                k.gemm_q8_0(&mut up, &lw.ffn_up, &normed, m, hu, iu)?;
+                k.gelu_tanh_inplace(&mut gate, i_n)?;
+                k.mul_assign(&mut gate, &up, i_n)?;
+            }
             k.gemm_q8_0(&mut down, &lw.ffn_down, &gate, m, iu, hu)?;
             k.rms_norm_inplace(&mut down, &lw.post_ffw_norm, c.eps, m, hu)?; // post-ffn norm before residual
             k.add_assign(&mut x, &down, (t_n * h) as u32)?; // cur = down + attn_out
 
             // --- per-layer embedding injection ---
             // pe = gelu(inp_gate @ cur) * ple_layers[il]; cur += proj_norm(ple_proj @ pe)
-            k.gemm_f32(&mut pe, &lw.ple_inp_gate, &x, m, hu, c.n_ple as u32)?;
-            k.gelu_tanh_inplace(&mut pe, (t_n * c.n_ple) as u32)?;
-            k.mul_assign(&mut pe, &ple_layers[il], (t_n * c.n_ple) as u32)?;
-            k.gemm_f32(&mut pe_proj, &lw.ple_proj, &pe, m, c.n_ple as u32, hu)?;
-            k.rms_norm_inplace(&mut pe_proj, &lw.ple_post_norm, c.eps, m, hu)?;
-            k.add_assign(&mut x, &pe_proj, (t_n * h) as u32)?; // cur = pe_in + proj
+            if std::env::var_os("TLLM_NO_PLE").is_none() {
+                if m == 1 {
+                    // Fused PLE: gate(gemv+gelu+mul) -> proj(fast f32 gemv) -> norm+add.
+                    k.ple_gate(&mut pe, &lw.ple_inp_gate, &x, &ple_layers[il], hu, c.n_ple as u32)?;
+                    k.gemv_f32(&mut pe_proj, &lw.ple_proj, &pe, c.n_ple as u32, hu)?;
+                    k.rms_norm_add(&mut x, &pe_proj, &lw.ple_post_norm, c.eps, hu)?;
+                } else {
+                    k.gemm_f32(&mut pe, &lw.ple_inp_gate, &x, m, hu, c.n_ple as u32)?;
+                    k.gelu_tanh_inplace(&mut pe, (t_n * c.n_ple) as u32)?;
+                    k.mul_assign(&mut pe, &ple_layers[il], (t_n * c.n_ple) as u32)?;
+                    k.gemm_f32(&mut pe_proj, &lw.ple_proj, &pe, m, c.n_ple as u32, hu)?;
+                    k.rms_norm_inplace(&mut pe_proj, &lw.ple_post_norm, c.eps, m, hu)?;
+                    k.add_assign(&mut x, &pe_proj, (t_n * h) as u32)?;
+                }
+            } // cur = pe_in + proj
 
             // --- per-layer output scale ---
             if (lw.out_scale - 1.0).abs() > f32::EPSILON {
@@ -601,20 +615,34 @@ impl GemmaBackend {
             let iu = c.intermediate[il] as u32;
             let i_n = (t_n * c.intermediate[il]) as u32;
             k.rms_norm(&mut normed, &x, &lw.ffn_norm, c.eps, m, hu)?;
-            k.gemm_q8_0(&mut gate, &lw.ffn_gate, &normed, m, hu, iu)?;
-            k.gemm_q8_0(&mut up, &lw.ffn_up, &normed, m, hu, iu)?;
-            k.gelu_tanh_inplace(&mut gate, i_n)?;
-            k.mul_assign(&mut gate, &up, i_n)?;
+            if m == 1 {
+                // Fused: gate GEMV + up GEMV + gelu + mul -> one kernel, no gate/up round-trip.
+                k.ffn_gate_up_gelu_q8(&mut gate, &lw.ffn_gate, &lw.ffn_up, &normed, hu, iu)?;
+            } else {
+                k.gemm_q8_0(&mut gate, &lw.ffn_gate, &normed, m, hu, iu)?;
+                k.gemm_q8_0(&mut up, &lw.ffn_up, &normed, m, hu, iu)?;
+                k.gelu_tanh_inplace(&mut gate, i_n)?;
+                k.mul_assign(&mut gate, &up, i_n)?;
+            }
             k.gemm_q8_0(&mut down, &lw.ffn_down, &gate, m, iu, hu)?;
             k.rms_norm_inplace(&mut down, &lw.post_ffw_norm, c.eps, m, hu)?;
             k.add_assign(&mut x, &down, (t_n * h) as u32)?;
 
-            k.gemm_f32(&mut pe, &lw.ple_inp_gate, &x, m, hu, c.n_ple as u32)?;
-            k.gelu_tanh_inplace(&mut pe, (t_n * c.n_ple) as u32)?;
-            k.mul_assign(&mut pe, &ple_layers[il], (t_n * c.n_ple) as u32)?;
-            k.gemm_f32(&mut pe_proj, &lw.ple_proj, &pe, m, c.n_ple as u32, hu)?;
-            k.rms_norm_inplace(&mut pe_proj, &lw.ple_post_norm, c.eps, m, hu)?;
-            k.add_assign(&mut x, &pe_proj, (t_n * h) as u32)?;
+            if std::env::var_os("TLLM_NO_PLE").is_none() {
+                if m == 1 {
+                    // Fused PLE: gate(gemv+gelu+mul) -> proj(fast f32 gemv) -> norm+add.
+                    k.ple_gate(&mut pe, &lw.ple_inp_gate, &x, &ple_layers[il], hu, c.n_ple as u32)?;
+                    k.gemv_f32(&mut pe_proj, &lw.ple_proj, &pe, c.n_ple as u32, hu)?;
+                    k.rms_norm_add(&mut x, &pe_proj, &lw.ple_post_norm, c.eps, hu)?;
+                } else {
+                    k.gemm_f32(&mut pe, &lw.ple_inp_gate, &x, m, hu, c.n_ple as u32)?;
+                    k.gelu_tanh_inplace(&mut pe, (t_n * c.n_ple) as u32)?;
+                    k.mul_assign(&mut pe, &ple_layers[il], (t_n * c.n_ple) as u32)?;
+                    k.gemm_f32(&mut pe_proj, &lw.ple_proj, &pe, m, c.n_ple as u32, hu)?;
+                    k.rms_norm_inplace(&mut pe_proj, &lw.ple_post_norm, c.eps, m, hu)?;
+                    k.add_assign(&mut x, &pe_proj, (t_n * h) as u32)?;
+                }
+            }
 
             if (lw.out_scale - 1.0).abs() > f32::EPSILON {
                 k.scale(&mut x, lw.out_scale, (t_n * h) as u32)?;
@@ -885,20 +913,16 @@ impl GemmaBackend {
 
             let iu = c.intermediate[il] as u32;
             k.rms_norm(&mut gd.normed, &gd.x, &lw.ffn_norm, c.eps, m, hu)?;
-            k.gemm_q8_0(&mut gd.gate, &lw.ffn_gate, &gd.normed, m, hu, iu)?;
-            k.gemm_q8_0(&mut gd.up, &lw.ffn_up, &gd.normed, m, hu, iu)?;
-            k.gelu_tanh_inplace(&mut gd.gate, iu)?;
-            k.mul_assign(&mut gd.gate, &gd.up, iu)?;
+            // Decode graph is always m=1: fused FFN first half.
+            k.ffn_gate_up_gelu_q8(&mut gd.gate, &lw.ffn_gate, &lw.ffn_up, &gd.normed, hu, iu)?;
             k.gemm_q8_0(&mut gd.down, &lw.ffn_down, &gd.gate, m, iu, hu)?;
             k.rms_norm_inplace(&mut gd.down, &lw.post_ffw_norm, c.eps, m, hu)?;
             k.add_assign(&mut gd.x, &gd.down, hu)?;
 
-            k.gemm_f32(&mut gd.pe, &lw.ple_inp_gate, &gd.x, m, hu, c.n_ple as u32)?;
-            k.gelu_tanh_inplace(&mut gd.pe, c.n_ple as u32)?;
-            k.mul_assign(&mut gd.pe, &gd.ple_layers[il], c.n_ple as u32)?;
-            k.gemm_f32(&mut gd.pe_proj, &lw.ple_proj, &gd.pe, m, c.n_ple as u32, hu)?;
-            k.rms_norm_inplace(&mut gd.pe_proj, &lw.ple_post_norm, c.eps, m, hu)?;
-            k.add_assign(&mut gd.x, &gd.pe_proj, hu)?;
+            // Fused PLE (graph is m=1).
+            k.ple_gate(&mut gd.pe, &lw.ple_inp_gate, &gd.x, &gd.ple_layers[il], hu, c.n_ple as u32)?;
+            k.gemv_f32(&mut gd.pe_proj, &lw.ple_proj, &gd.pe, c.n_ple as u32, hu)?;
+            k.rms_norm_add(&mut gd.x, &gd.pe_proj, &lw.ple_post_norm, c.eps, hu)?;
 
             if (lw.out_scale - 1.0).abs() > f32::EPSILON {
                 k.scale(&mut gd.x, lw.out_scale, hu)?;

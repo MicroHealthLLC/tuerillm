@@ -684,6 +684,243 @@ mod kernels {
         }
     }
 
+    /// Split-K Q8 GEMV partial: `gridDim=(n_out, n_split)`. Block `(o, sp)` dots output row `o`
+    /// with x over its K-slice `[sp*chunk, (sp+1)*chunk)` (`chunk = ceil(n_in/n_split)` rounded up
+    /// to a multiple of 32 so Q8 blocks stay whole) and writes the partial to
+    /// `partials[sp*n_out + o]`. Needed because small-`n_out` GEMVs (e.g. a 512-row KV proj) launch
+    /// too few blocks to fill the GPU and run memory-latency-bound; split-K multiplies the block
+    /// count so DRAM latency is hidden and the reads approach peak bandwidth. Combine with
+    /// [`gemv_combine_f32`]. Launch block=256.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemv_q8_0_splitk_f32(
+        partials: *mut f32,
+        w: *const u8,
+        x: *const f32,
+        n_in: u32,
+        n_out: u32,
+        n_split: u32,
+    ) {
+        let o = _block_idx_x() as u32;
+        if o >= n_out {
+            return;
+        }
+        let sp = _block_idx_y() as u32;
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let chunk = ((n_in + n_split - 1) / n_split + 31) / 32 * 32; // ceil, rounded to 32
+        let k0 = sp * chunk;
+        let k1 = core::cmp::min(k0 + chunk, n_in);
+        let row_bytes = (n_in as usize / 32) * 34;
+        let wbase = o as usize * row_bytes;
+        let mut acc = 0.0f32;
+        let mut e = k0 + t;
+        while e < k1 {
+            let bb = wbase + (e as usize / 32) * 34;
+            let scale = math::f16_to_f32(*w.add(bb), *w.add(bb + 1));
+            let q = *w.add(bb + 2 + (e as usize % 32)) as i8 as f32;
+            acc += scale * q * *x.add(e as usize);
+            e += bd;
+        }
+        let red = smem_f32();
+        *red.add(t as usize) = acc;
+        _syncthreads();
+        let mut step = bd >> 1;
+        while step > 0 {
+            if t < step {
+                *red.add(t as usize) += *red.add((t + step) as usize);
+            }
+            _syncthreads();
+            step >>= 1;
+        }
+        if t == 0 {
+            *partials.add((sp * n_out + o) as usize) = *red.add(0);
+        }
+    }
+
+    /// Fused SwiGLU FFN first half for decode (m=1): one block per intermediate output `j`
+    /// computes `gate_j = <wgate[j], x>` and `up_j = <wup[j], x>` from two Q8 weight matrices in a
+    /// single pass, then writes `out[j] = gelu_tanh(gate_j) * up_j`. Replaces 4 launches (gate
+    /// GEMV, up GEMV, activation, multiply) and two n_inter-sized global round-trips with one
+    /// kernel — the per-layer dependent-kernel chain is what makes single-stream decode
+    /// latency-bound, not weight bandwidth. Launch block=256, grid=(n_out).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn ffn_gate_up_gelu_q8_f32(
+        out: *mut f32,
+        wgate: *const u8,
+        wup: *const u8,
+        x: *const f32,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        let j = _block_idx_x() as u32;
+        if j >= n_out {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let row_bytes = (n_in as usize / 32) * 34;
+        let base = j as usize * row_bytes;
+        let mut ag = 0.0f32;
+        let mut au = 0.0f32;
+        let mut e = t;
+        while e < n_in {
+            let bb = base + (e as usize / 32) * 34;
+            let off = bb + 2 + (e as usize % 32);
+            let sg = math::f16_to_f32(*wgate.add(bb), *wgate.add(bb + 1));
+            let su = math::f16_to_f32(*wup.add(bb), *wup.add(bb + 1));
+            let xv = *x.add(e as usize);
+            ag += sg * (*wgate.add(off) as i8 as f32) * xv;
+            au += su * (*wup.add(off) as i8 as f32) * xv;
+            e += bd;
+        }
+        let red = smem_f32();
+        // reduce gate
+        *red.add(t as usize) = ag;
+        _syncthreads();
+        let mut step = bd >> 1;
+        while step > 0 {
+            if t < step {
+                *red.add(t as usize) += *red.add((t + step) as usize);
+            }
+            _syncthreads();
+            step >>= 1;
+        }
+        let gate = *red.add(0);
+        _syncthreads();
+        // reduce up
+        *red.add(t as usize) = au;
+        _syncthreads();
+        let mut step = bd >> 1;
+        while step > 0 {
+            if t < step {
+                *red.add(t as usize) += *red.add((t + step) as usize);
+            }
+            _syncthreads();
+            step >>= 1;
+        }
+        if t == 0 {
+            let up = *red.add(0);
+            *out.add(j as usize) = math::gelu_tanh_one(gate) * up;
+        }
+    }
+
+    /// Fast parallel F32 GEMV for decode (m=1): one block per output, threads reduce the dot in
+    /// shared memory with coalesced row reads. Replaces the one-thread-per-output serial
+    /// `gemm_f32` path (used for Gemma's per-layer-embedding F32 projections, which were ~40% of
+    /// decode time). Launch block=256, grid=(n_out).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemv_f32_f32(y: *mut f32, w: *const f32, x: *const f32, n_in: u32, n_out: u32) {
+        let o = _block_idx_x() as u32;
+        if o >= n_out {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let base = o as usize * n_in as usize;
+        let mut acc = 0.0f32;
+        let mut e = t;
+        while e < n_in {
+            acc += *w.add(base + e as usize) * *x.add(e as usize);
+            e += bd;
+        }
+        let red = smem_f32();
+        *red.add(t as usize) = acc;
+        _syncthreads();
+        let mut step = bd >> 1;
+        while step > 0 {
+            if t < step {
+                *red.add(t as usize) += *red.add((t + step) as usize);
+            }
+            _syncthreads();
+            step >>= 1;
+        }
+        if t == 0 {
+            *y.add(o as usize) = *red.add(0);
+        }
+    }
+
+    /// Fused PLE gate (decode m=1): `out[j] = gelu_tanh(<w[j], x>) * tok[j]`, one block per output.
+    /// Replaces F32 GEMV + gelu + multiply (3 launches) for Gemma's per-layer input gate.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn ple_gate_f32(out: *mut f32, w: *const f32, x: *const f32, tok: *const f32, n_in: u32, n_out: u32) {
+        let j = _block_idx_x() as u32;
+        if j >= n_out {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let base = j as usize * n_in as usize;
+        let mut acc = 0.0f32;
+        let mut e = t;
+        while e < n_in {
+            acc += *w.add(base + e as usize) * *x.add(e as usize);
+            e += bd;
+        }
+        let red = smem_f32();
+        *red.add(t as usize) = acc;
+        _syncthreads();
+        let mut step = bd >> 1;
+        while step > 0 {
+            if t < step {
+                *red.add(t as usize) += *red.add((t + step) as usize);
+            }
+            _syncthreads();
+            step >>= 1;
+        }
+        if t == 0 {
+            *out.add(j as usize) = math::gelu_tanh_one(*red.add(0)) * *tok.add(j as usize);
+        }
+    }
+
+    /// Fused RMSNorm + residual add (decode m=1, single row): `x[i] += rms_norm(src)[i] * w[i]`.
+    /// Replaces rms_norm_inplace + add_assign (2 launches). One block, blockDim threads.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn rms_norm_add_f32(x: *mut f32, src: *const f32, w: *const f32, eps: f32, dim: u32) {
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let mut ss = 0.0f32;
+        let mut j = t;
+        while j < dim {
+            let v = *src.add(j as usize);
+            ss += v * v;
+            j += bd;
+        }
+        let red = smem_f32();
+        *red.add(t as usize) = ss;
+        _syncthreads();
+        let mut step = bd >> 1;
+        while step > 0 {
+            if t < step {
+                *red.add(t as usize) += *red.add((t + step) as usize);
+            }
+            _syncthreads();
+            step >>= 1;
+        }
+        let scale = math::rms_scale(*red.add(0), dim as f32, eps);
+        _syncthreads();
+        let mut j = t;
+        while j < dim {
+            *x.add(j as usize) += *src.add(j as usize) * scale * *w.add(j as usize);
+            j += bd;
+        }
+    }
+
+    /// Sum the `n_split` partials of each output into `y`. One thread per output (`grid(n_out)`).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemv_combine_f32(y: *mut f32, partials: *const f32, n_out: u32, n_split: u32) {
+        let o = gid();
+        if o >= n_out {
+            return;
+        }
+        let mut s = 0.0f32;
+        let mut sp = 0u32;
+        while sp < n_split {
+            s += *partials.add((sp * n_out + o) as usize);
+            sp += 1;
+        }
+        *y.add(o as usize) = s;
+    }
+
     /// MXFP4 weights (`w`, row stride `(n_in/32)*17` bytes).
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn gemm_mxfp4_f32(

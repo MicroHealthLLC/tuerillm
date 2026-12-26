@@ -27,6 +27,8 @@ pub const KERNELS_PTX: &str = include_str!("../../tllm-kernels/ptx/kernels.sm_75
 pub const KERNELS_PTX_SM80: &str = include_str!("../../tllm-kernels/ptx/kernels.sm_80.ptx");
 
 const THREADS: u32 = 256;
+/// Split-K partials scratch capacity (f32). n_out*n_split must stay within this.
+const PARTIALS_CAP: usize = 131072;
 
 fn grid(n: u32) -> LaunchConfig {
     LaunchConfig { grid_dim: (n.div_ceil(THREADS).max(1), 1, 1), block_dim: (THREADS, 1, 1), shared_mem_bytes: 0 }
@@ -73,6 +75,14 @@ pub struct Kernels {
     gemm_q8_0: CudaFunction,
     gemm_q8_0_reg: CudaFunction,
     gemv_q8_0: CudaFunction,
+    gemv_q8_0_splitk: CudaFunction,
+    gemv_combine: CudaFunction,
+    ffn_gate_up_gelu_q8: CudaFunction,
+    gemv_f32: CudaFunction,
+    ple_gate: CudaFunction,
+    rms_norm_add: CudaFunction,
+    /// Persistent split-K partials scratch (fixed pointer, so it is CUDA-graph-capture safe).
+    partials: CudaSlice<f32>,
     gemm_mxfp4: CudaFunction,
     gemm_bf16: CudaFunction,
     gemm_bf16_tiled: CudaFunction,
@@ -116,8 +126,14 @@ impl Kernels {
             None
         };
 
+        let stream = ctx.default_stream();
+        // Split-K partials scratch: 128K f32 (512 KB). Fixed allocation (capture-safe); the
+        // split factor is chosen so n_out*n_split never exceeds this.
+        let partials = stream.alloc_zeros::<f32>(PARTIALS_CAP)?;
+
         Ok(Self {
-            stream: ctx.default_stream(),
+            stream: stream.clone(),
+            partials,
             add: f("add_f32")?,
             mul: f("mul_f32")?,
             add_assign: f("add_assign_f32")?,
@@ -133,6 +149,12 @@ impl Kernels {
             gemm_q8_0: f("gemm_q8_0_f32")?,
             gemm_q8_0_reg: f("gemm_q8_0_f32_reg")?,
             gemv_q8_0: f("gemv_q8_0_f32")?,
+            gemv_q8_0_splitk: f("gemv_q8_0_splitk_f32")?,
+            gemv_combine: f("gemv_combine_f32")?,
+            ffn_gate_up_gelu_q8: f("ffn_gate_up_gelu_q8_f32")?,
+            gemv_f32: f("gemv_f32_f32")?,
+            ple_gate: f("ple_gate_f32")?,
+            rms_norm_add: f("rms_norm_add_f32")?,
             gemm_mxfp4: f("gemm_mxfp4_f32")?,
             gemm_bf16: f("gemm_bf16_f32")?,
             gemm_bf16_tiled: f("gemm_bf16_f32_tiled")?,
@@ -303,6 +325,8 @@ impl Kernels {
         // output's dot product, reading the weight row's Q8 blocks in parallel) rather than
         // one thread per output chewing a whole uncoalesced row.
         if m == 1 {
+            // Single-block-per-output GEMV. (Split-K was tried and lost: the layer GEMVs are not
+            // block-starved, so the partials round-trip + combine launch only added overhead.)
             let mut lb = self.stream.launch_builder(&self.gemv_q8_0);
             lb.arg(y).arg(w).arg(x).arg(&n_in).arg(&n_out);
             unsafe { lb.launch(grid_rows(n_out)) }?;
@@ -607,6 +631,51 @@ impl Kernels {
         lb.arg(out).arg(q).arg(k).arg(v).arg(meta)
             .arg(&n_q_tokens).arg(&n_q_heads).arg(&n_kv_heads).arg(&head_dim).arg(&scale).arg(&window);
         unsafe { lb.launch(grid(n_q_tokens * n_q_heads)) }?;
+        Ok(())
+    }
+
+    /// Fast parallel F32 GEMV (decode m=1): block-per-output shared-memory reduction. Replaces the
+    /// serial one-thread-per-output `gemm_f32` for the PLE projection.
+    pub fn gemv_f32(&self, y: &mut CudaSlice<f32>, w: &CudaSlice<f32>, x: &CudaSlice<f32>, n_in: u32, n_out: u32) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.gemv_f32);
+        lb.arg(y).arg(w).arg(x).arg(&n_in).arg(&n_out);
+        unsafe { lb.launch(grid_rows(n_out)) }?;
+        Ok(())
+    }
+
+    /// Fused PLE gate (decode m=1): `out[j] = gelu_tanh(<w[j],x>) * tok[j]`. Replaces F32 GEMV +
+    /// gelu + multiply.
+    pub fn ple_gate(&self, out: &mut CudaSlice<f32>, w: &CudaSlice<f32>, x: &CudaSlice<f32>, tok: &CudaSlice<f32>, n_in: u32, n_out: u32) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.ple_gate);
+        lb.arg(out).arg(w).arg(x).arg(tok).arg(&n_in).arg(&n_out);
+        unsafe { lb.launch(grid_rows(n_out)) }?;
+        Ok(())
+    }
+
+    /// Fused RMSNorm + residual add (decode m=1, single row): `x[i] += rms_norm(src)[i]*w[i]`.
+    pub fn rms_norm_add(&self, x: &mut CudaSlice<f32>, src: &CudaSlice<f32>, w: &CudaSlice<f32>, eps: f32, dim: u32) -> Result<()> {
+        let cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (THREADS, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.rms_norm_add);
+        lb.arg(x).arg(src).arg(w).arg(&eps).arg(&dim);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Fused SwiGLU FFN first half (decode m=1): `out[j] = gelu_tanh(<wgate[j],x>) * <wup[j],x>`,
+    /// one block per intermediate output. Replaces gate GEMV + up GEMV + gelu + mul (4 launches,
+    /// 2 global round-trips) with one kernel. `n_out` = intermediate size.
+    pub fn ffn_gate_up_gelu_q8(
+        &self,
+        out: &mut CudaSlice<f32>,
+        wgate: &CudaSlice<u8>,
+        wup: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.ffn_gate_up_gelu_q8);
+        lb.arg(out).arg(wgate).arg(wup).arg(x).arg(&n_in).arg(&n_out);
+        unsafe { lb.launch(grid_rows(n_out)) }?;
         Ok(())
     }
 
