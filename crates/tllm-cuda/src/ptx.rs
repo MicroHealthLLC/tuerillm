@@ -76,7 +76,7 @@ pub struct Kernels {
     gemm_q8_0_reg: CudaFunction,
     gemv_q8_0: CudaFunction,
     gemv_q8_0_splitk: CudaFunction,
-    gemm_q8_0_batched: CudaFunction,
+    gemm_q8_0_b8: CudaFunction,
     gemv_combine: CudaFunction,
     ffn_gate_up_gelu_q8: CudaFunction,
     ffn_gate_up_silu_q8: CudaFunction,
@@ -154,7 +154,7 @@ impl Kernels {
             gemm_q8_0_reg: f("gemm_q8_0_f32_reg")?,
             gemv_q8_0: f("gemv_q8_0_f32")?,
             gemv_q8_0_splitk: f("gemv_q8_0_splitk_f32")?,
-            gemm_q8_0_batched: f("gemm_q8_0_batched_f32")?,
+            gemm_q8_0_b8: f("gemm_q8_0_b8_f32")?,
             gemv_combine: f("gemv_combine_f32")?,
             ffn_gate_up_gelu_q8: f("ffn_gate_up_gelu_q8_f32")?,
             ffn_gate_up_silu_q8: f("ffn_gate_up_silu_q8_f32")?,
@@ -340,11 +340,20 @@ impl Kernels {
             unsafe { lb.launch(grid_rows(n_out)) }?;
             return Ok(());
         }
-        // NOTE: small-m batched decode (2..=32) is the continuous-batching throughput lever. The
-        // register-blocked kernel reads Q8 weights at only ~77 GB/s here (vs the m=1 gemv's ~626),
-        // but it still reads them ONCE so it beats looping the gemv — so it stays the default until a
-        // bandwidth-optimal small-m kernel lands (gemm_q8_0_batched, a first attempt, was slower:
-        // local-mem accumulator spill + m sequential block reductions; needs a warp-per-row redesign).
+        // Small-m batched decode (2..=16): the register-blocked kernel reads Q8 weights at only
+        // ~77 GB/s here (vs the m=1 gemv's ~626); gemm_q8_0_b8 reads each weight once (coalesced) and
+        // fans it into a group of up to 8 rows, near gemv bandwidth. Loop over row-groups of 8.
+        if (2..=32).contains(&m) {
+            let mut row = 0u32;
+            while row < m {
+                let rows = (m - row).min(8);
+                let mut lb = self.stream.launch_builder(&self.gemm_q8_0_b8);
+                lb.arg(&mut *y).arg(w).arg(x).arg(&row).arg(&rows).arg(&n_in).arg(&n_out);
+                unsafe { lb.launch(grid_rows(n_out)) }?;
+                row += rows;
+            }
+            return Ok(());
+        }
         let mut lb = self.stream.launch_builder(&self.gemm_q8_0_reg);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
         unsafe { lb.launch(grid_gemm_reg(m, n_out)) }?;

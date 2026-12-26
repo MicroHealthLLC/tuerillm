@@ -1566,22 +1566,25 @@ mod kernels {
         }
     }
 
-    /// Small-m batched Q8_0 GEMM for **continuous-batching decode** (`2 <= m <= 32`). The register-
-    /// blocked GEMM reads Q8 weights at only ~77 GB/s for small m (an 8x cliff vs the m=1 gemv's
-    /// ~626 GB/s), which caps multi-user throughput. This reads each weight element ONCE — coalesced,
-    /// exactly like `gemv_q8_0_f32` — and fans it into all `m` batch rows' dot products, so the whole
-    /// batch costs about the same as a single gemv. `y`/`x` are `[m, n_out]`/`[m, n_in]` row-major.
-    /// The `b` loop has a constant bound so the `m` accumulators stay in registers.
+    /// Small-m batched Q8_0 GEMM for **continuous-batching decode**. The register-blocked GEMM reads
+    /// Q8 weights at only ~77 GB/s for small m (an 8x cliff vs the m=1 gemv's ~626 GB/s), which caps
+    /// multi-user throughput. This reads each weight element ONCE — coalesced, exactly like
+    /// `gemv_q8_0_f32` — and fans it into up to **8** batch rows (`rows <= 8`, at row offset
+    /// `row_off`), so a group of users costs about the same as one gemv. 8 is the cap because the 8
+    /// accumulators must stay in REGISTERS (more spill to local memory and collapse bandwidth); the
+    /// host loops this over row-groups of 8. `y`/`x` are `[m, n_out]`/`[m, n_in]` row-major; the `b`
+    /// loop has a constant bound (8) so it unrolls and the accumulators are promoted to registers.
     #[no_mangle]
-    pub unsafe extern "ptx-kernel" fn gemm_q8_0_batched_f32(
+    pub unsafe extern "ptx-kernel" fn gemm_q8_0_b8_f32(
         y: *mut f32,
         w: *const u8,
         x: *const f32,
-        m: u32,
+        row_off: u32,
+        rows: u32,
         n_in: u32,
         n_out: u32,
     ) {
-        const MAXB: usize = 32;
+        const M: usize = 8;
         let o = _block_idx_x() as u32;
         if o >= n_out {
             return;
@@ -1591,7 +1594,8 @@ mod kernels {
         let row_bytes = (n_in as usize / 32) * 34;
         let wbase = o as usize * row_bytes;
         let ni = n_in as usize;
-        let mut acc = [0f32; MAXB];
+        let xoff = row_off as usize * ni;
+        let mut acc = [0f32; M];
         let mut e = t;
         while e < n_in {
             let bb = wbase + (e as usize / 32) * 34;
@@ -1599,19 +1603,20 @@ mod kernels {
             let q = *w.add(bb + 2 + (e as usize % 32)) as i8 as f32;
             let wv = scale * q;
             let mut b = 0usize;
-            while b < MAXB {
-                if (b as u32) < m {
-                    acc[b] += wv * *x.add(b * ni + e as usize);
+            while b < M {
+                if (b as u32) < rows {
+                    acc[b] += wv * *x.add(xoff + b * ni + e as usize);
                 }
                 b += 1;
             }
             e += bd;
         }
-        // Reduce each batch row's partial sums across the block, reusing one shared buffer.
+        // Reduce each row's partial sums across the block, reusing one shared buffer.
         let red = smem_f32();
+        let yoff = row_off as usize * n_out as usize;
         let mut b = 0usize;
-        while b < MAXB {
-            if (b as u32) < m {
+        while b < M {
+            if (b as u32) < rows {
                 *red.add(t as usize) = acc[b];
                 _syncthreads();
                 let mut step = bd >> 1;
@@ -1623,7 +1628,7 @@ mod kernels {
                     step >>= 1;
                 }
                 if t == 0 {
-                    *y.add(b * n_out as usize + o as usize) = *red.add(0);
+                    *y.add(yoff + b * n_out as usize + o as usize) = *red.add(0);
                 }
                 _syncthreads();
             }
