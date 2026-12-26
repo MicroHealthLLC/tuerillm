@@ -8,13 +8,15 @@
 //! final logits are gathered on the host. Same numerics as the single-GPU `glimmer.rs`
 //! (validated against the llama.cpp oracle), just sharded.
 
-use anyhow::{bail, Context, Result};
-use cudarc::driver::CudaSlice;
+use std::sync::Arc;
+
+use anyhow::{anyhow, bail, Context, Result};
+use cudarc::driver::{CudaSlice, CudaStream};
 use half::f16;
 use tllm_gguf::{GgmlType, Gguf};
 
 use crate::glimmer::GlimmerConfig;
-use crate::ptx::rope_neox_tables_range;
+use crate::ptx::{rope_neox_tables_range, Kernels};
 use crate::tp::TpGroup;
 
 /// Per-GPU shard of one layer's weights.
@@ -40,6 +42,202 @@ struct KvCache {
     cap: usize,
     k: Vec<CudaSlice<f32>>, // per layer [cap, n_kv_heads/W, hd]
     v: Vec<CudaSlice<f32>>,
+}
+
+/// Per-GPU scratch + persistent state for one step. One instance per GPU so each worker
+/// thread owns exactly one `&mut`, letting the step drive all GPUs concurrently.
+struct GpuBufs {
+    x: CudaSlice<f32>,   // running hidden state (persists across layers)
+    cos: CudaSlice<f32>, // rope tables (persist across layers)
+    sin: CudaSlice<f32>,
+    normed: CudaSlice<f32>,
+    q: CudaSlice<f32>,
+    kbuf: CudaSlice<f32>,
+    vbuf: CudaSlice<f32>,
+    attn: CudaSlice<f32>,
+    gatev: CudaSlice<f32>,
+    gatef: CudaSlice<f32>,
+    up: CudaSlice<f32>,
+    acc: CudaSlice<f32>,  // all-reduce accumulator (own)
+    recv: CudaSlice<f32>, // all-reduce peer-pull scratch (own)
+}
+
+/// A per-GPU all-reduce partial buffer shared across the worker threads. During a decode step
+/// only one worker writes index `g` (its own partial) and all workers read every index, with
+/// the two phases separated by a [`std::sync::Barrier`]; that discipline makes the interior
+/// mutability sound (and `CudaSlice` is already `Send + Sync`). The write-back phase after the
+/// read barrier mirrors the original single-threaded `TpGroup::all_reduce_sum`.
+struct SyncCell(std::cell::UnsafeCell<CudaSlice<f32>>);
+// SAFETY: concurrent access is disjoint-by-index for writes and read-only otherwise, enforced
+// by the barriers in `all_reduce_coop`; the underlying `CudaSlice` is itself `Sync`.
+unsafe impl Sync for SyncCell {}
+impl SyncCell {
+    fn new(s: CudaSlice<f32>) -> Self {
+        SyncCell(std::cell::UnsafeCell::new(s))
+    }
+    fn get(&self) -> *mut CudaSlice<f32> {
+        self.0.get()
+    }
+}
+
+/// Cooperative on-device all-reduce (sum), run by every worker thread for its own GPU `g`.
+/// Bit-identical to `TpGroup::all_reduce_sum`'s N-way path (same summation order
+/// `acc = cells[g] + Σ_{p≠g} cells[p]`, same write-back), but the per-GPU peer pulls + adds
+/// issue in parallel from each worker's thread instead of serially from one host thread, and
+/// the two cross-GPU barriers are plain host `Barrier`s the workers already hold.
+#[allow(clippy::too_many_arguments)]
+fn all_reduce_coop(
+    g: usize,
+    w: usize,
+    k: &Kernels,
+    s: &Arc<CudaStream>,
+    cells: &[SyncCell],
+    acc: &mut CudaSlice<f32>,
+    recv: &mut CudaSlice<f32>,
+    len: u32,
+    barrier: &std::sync::Barrier,
+) -> Result<()> {
+    let n = len as usize;
+    // Read phase: acc = own partial, then += each peer's partial (p = 0..w, skipping g).
+    // SAFETY: all partials were materialized (each worker synced its stream) before the
+    // barrier that precedes this call; here we only read cells[*].
+    {
+        let own = unsafe { &*cells[g].get() };
+        s.memcpy_dtod(&own.slice(0..n), &mut acc.slice_mut(0..n))?;
+    }
+    for p in 0..w {
+        if p == g {
+            continue;
+        }
+        let peer = unsafe { &*cells[p].get() };
+        s.memcpy_dtod(&peer.slice(0..n), &mut recv.slice_mut(0..n))?;
+        k.add_assign(acc, recv, len)?;
+    }
+    // Make sure this worker's peer reads have completed before any peer overwrites its cell.
+    s.synchronize()?;
+    barrier.wait();
+    // Write-back phase: store the reduced sum into this GPU's own cell (disjoint by index).
+    // SAFETY: the barrier above guarantees every worker finished reading cells[*].
+    {
+        let own = unsafe { &mut *cells[g].get() };
+        s.memcpy_dtod(&acc.slice(0..n), &mut own.slice_mut(0..n))?;
+    }
+    Ok(())
+}
+
+/// Borrow-bundle of one GPU's immutable resources, built per layer and moved into that GPU's
+/// worker thread. Every field is `Sync`, so the bundle is `Send` — unlike `&MuseGlimmerTpBackend`
+/// as a whole, which is not `Send` because `TpGroup` holds `RefCell` all-reduce scratch (only
+/// ever touched on the main thread, between the threaded phases).
+struct PhaseCtx<'a> {
+    k: &'a Kernels,
+    s: &'a Arc<CudaStream>,
+    layer: &'a LayerShard,
+    cfg: &'a GlimmerConfig,
+    il: usize,
+    nqh_sh: usize,
+    nkvh_sh: usize,
+    nff_sh: usize,
+}
+
+impl PhaseCtx<'_> {
+    /// Attention for one GPU: norm → QKV → q/k-norm → rope → KV append → flash/gqa attend →
+    /// sigmoid gate → row-parallel o-proj into `o_part`. Identical math/op-order to the serial
+    /// version; only the host thread issuing the launches differs.
+    fn attn(
+        &self,
+        pos0: usize,
+        t_n: usize,
+        b: &mut GpuBufs,
+        o_part: &mut CudaSlice<f32>,
+        cache: &mut KvCache,
+    ) -> Result<()> {
+        let c = self.cfg;
+        let hd = c.head_dim;
+        let (m, hu) = (t_n as u32, c.hidden as u32);
+        let q_cols = (self.nqh_sh * hd) as u32;
+        let kv_cols = (self.nkvh_sh * hd) as u32;
+        let per = self.nkvh_sh * hd;
+        let qsz = (t_n * self.nqh_sh * hd) as u32;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let window = if c.is_swa[self.il] { c.sliding_window } else { 0 };
+        let (k, s, lw, il) = (self.k, self.s, self.layer, self.il);
+        k.rms_norm(&mut b.normed, &b.x, &lw.attn_norm, c.eps, m, hu)?;
+        k.gemm_q8_0(&mut b.q, &lw.wq, &b.normed, m, hu, q_cols)?;
+        k.gemm_q8_0(&mut b.kbuf, &lw.wk, &b.normed, m, hu, kv_cols)?;
+        k.gemm_q8_0(&mut b.vbuf, &lw.wv, &b.normed, m, hu, kv_cols)?;
+        k.rms_norm_inplace(&mut b.q, &lw.q_norm, c.eps, (t_n * self.nqh_sh) as u32, hd as u32)?;
+        k.rms_norm_inplace(&mut b.kbuf, &lw.k_norm, c.eps, (t_n * self.nkvh_sh) as u32, hd as u32)?;
+        k.rope_neox(&mut b.q, &b.cos, &b.sin, m, self.nqh_sh as u32, hd as u32)?;
+        k.rope_neox(&mut b.kbuf, &b.cos, &b.sin, m, self.nkvh_sh as u32, hd as u32)?;
+        let off = pos0 * per;
+        let n = t_n * per;
+        s.memcpy_dtod(&b.kbuf.slice(0..n), &mut cache.k[il].slice_mut(off..off + n))?;
+        s.memcpy_dtod(&b.vbuf.slice(0..n), &mut cache.v[il].slice_mut(off..off + n))?;
+        if m == 1 {
+            k.attn_decode(
+                &mut b.attn,
+                &b.q,
+                &cache.k[il],
+                &cache.v[il],
+                pos0 as u32,
+                self.nqh_sh as u32,
+                self.nkvh_sh as u32,
+                hd as u32,
+                scale,
+                window,
+            )?;
+        } else {
+            k.attn_gqa_window_kv(
+                &mut b.attn,
+                &b.q,
+                &cache.k[il],
+                &cache.v[il],
+                m,
+                (pos0 + t_n) as u32,
+                pos0 as u32,
+                self.nqh_sh as u32,
+                self.nkvh_sh as u32,
+                hd as u32,
+                scale,
+                window,
+            )?;
+        }
+        k.gemm_q8_0(&mut b.gatev, &lw.attn_gate, &b.normed, m, hu, q_cols)?;
+        k.sigmoid_inplace(&mut b.gatev, qsz)?;
+        k.mul_assign(&mut b.attn, &b.gatev, qsz)?;
+        k.gemm_q8_0(o_part, &lw.wo, &b.attn, m, q_cols, hu)?;
+        Ok(())
+    }
+
+    /// Post-attn norm + residual (on the all-reduced `o_part`) then FFN for one GPU, into
+    /// `down_part`. Identical math/op-order to the serial version.
+    fn ffn(
+        &self,
+        t_n: usize,
+        b: &mut GpuBufs,
+        o_part: &mut CudaSlice<f32>,
+        down_part: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        let c = self.cfg;
+        let (h, hu) = (c.hidden, c.hidden as u32);
+        let m = t_n as u32;
+        let ffsz = (t_n * self.nff_sh) as u32;
+        let (k, lw) = (self.k, self.layer);
+        k.rms_norm_inplace(o_part, &lw.post_attn_norm, c.post_eps, m, hu)?;
+        k.add_assign(&mut b.x, o_part, (t_n * h) as u32)?;
+        k.rms_norm(&mut b.normed, &b.x, &lw.ffn_norm, c.eps, m, hu)?;
+        if m == 1 {
+            k.ffn_gate_up_silu_q8(&mut b.gatef, &lw.ffn_gate, &lw.ffn_up, &b.normed, hu, self.nff_sh as u32)?;
+        } else {
+            k.gemm_q8_0(&mut b.gatef, &lw.ffn_gate, &b.normed, m, hu, self.nff_sh as u32)?;
+            k.gemm_q8_0(&mut b.up, &lw.ffn_up, &b.normed, m, hu, self.nff_sh as u32)?;
+            k.silu_inplace(&mut b.gatef, ffsz)?;
+            k.mul_assign(&mut b.gatef, &b.up, ffsz)?;
+        }
+        k.gemm_q8_0(down_part, &lw.ffn_down, &b.gatef, m, self.nff_sh as u32, hu)?;
+        Ok(())
+    }
 }
 
 pub struct MuseGlimmerTpBackend {
@@ -298,10 +496,6 @@ impl MuseGlimmerTpBackend {
         self.ensure_cap(caches, total)?;
         let (m, hu) = (t_n as u32, h as u32);
         let W = self.world;
-        let q_cols = (self.nqh_sh * hd) as u32;
-        let kv_cols = (self.nkvh_sh * hd) as u32;
-        let per = self.nkvh_sh * hd;
-        let n_kv_tokens = total as u32;
 
         // input embedding (host Q8 gather + RMS-norm with ones), replicated to every gpu
         let embd = self.g.tensor("token_embd.weight")?;
@@ -318,143 +512,126 @@ impl MuseGlimmerTpBackend {
         // rope tables (replicated)
         let (cos_h, sin_h) = rope_neox_tables_range(pos0, t_n, hd, c.rope_base, None);
 
-        // Per-GPU buffers, allocated ONCE and reused across all 52 layers (sizes are constant
-        // per layer for Glimmer). Parallel Vecs indexed by gpu so no two aliased &mut collide.
-        // Hoisting these out of the layer loop removes ~11 cudaMalloc+memset per layer per GPU
-        // (~570/token/GPU) that otherwise serialize the decode stream.
+        // Per-GPU buffers, allocated ONCE and reused across all 52 layers. One `GpuBufs` per
+        // GPU (plus the two all-reduce partial Vecs) so each worker thread owns exactly one
+        // `&mut` set and the borrow checker lets us drive all GPUs from separate host threads.
         let qsz = t_n * self.nqh_sh * hd;
         let kvsz = t_n * self.nkvh_sh * hd;
         let ffsz = t_n * self.nff_sh;
-        let mut x: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
-        let mut cos = Vec::with_capacity(W);
-        let mut sin = Vec::with_capacity(W);
-        let mut normed_b: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
-        let mut q_b: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
-        let mut kbuf_b: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
-        let mut vbuf_b: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
-        let mut attn_b: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
-        let mut gatev_b: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
-        let mut gatef_b: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
-        let mut up_b: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
-        let mut o_part: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
-        let mut down_part: Vec<CudaSlice<f32>> = Vec::with_capacity(W);
+        let mut bufs: Vec<GpuBufs> = Vec::with_capacity(W);
+        let mut o_cells: Vec<SyncCell> = Vec::with_capacity(W);
+        let mut d_cells: Vec<SyncCell> = Vec::with_capacity(W);
         for gi in 0..W {
             let s = &self.tp.streams[gi];
             let mut xi = s.clone_htod(&x_host)?;
             self.tp.kernels[gi].rms_norm_inplace(&mut xi, &self.ones_hidden[gi], c.eps, m, hu)?;
-            x.push(xi);
-            cos.push(s.clone_htod(&cos_h)?);
-            sin.push(s.clone_htod(&sin_h)?);
-            normed_b.push(s.alloc_zeros::<f32>(t_n * h)?);
-            q_b.push(s.alloc_zeros::<f32>(qsz)?);
-            kbuf_b.push(s.alloc_zeros::<f32>(kvsz)?);
-            vbuf_b.push(s.alloc_zeros::<f32>(kvsz)?);
-            attn_b.push(s.alloc_zeros::<f32>(qsz)?);
-            gatev_b.push(s.alloc_zeros::<f32>(qsz)?);
-            gatef_b.push(s.alloc_zeros::<f32>(ffsz)?);
-            up_b.push(s.alloc_zeros::<f32>(ffsz)?);
-            o_part.push(s.alloc_zeros::<f32>(t_n * h)?);
-            down_part.push(s.alloc_zeros::<f32>(t_n * h)?);
+            bufs.push(GpuBufs {
+                x: xi,
+                cos: s.clone_htod(&cos_h)?,
+                sin: s.clone_htod(&sin_h)?,
+                normed: s.alloc_zeros::<f32>(t_n * h)?,
+                q: s.alloc_zeros::<f32>(qsz)?,
+                kbuf: s.alloc_zeros::<f32>(kvsz)?,
+                vbuf: s.alloc_zeros::<f32>(kvsz)?,
+                attn: s.alloc_zeros::<f32>(qsz)?,
+                gatev: s.alloc_zeros::<f32>(qsz)?,
+                gatef: s.alloc_zeros::<f32>(ffsz)?,
+                up: s.alloc_zeros::<f32>(ffsz)?,
+                acc: s.alloc_zeros::<f32>(t_n * h)?,
+                recv: s.alloc_zeros::<f32>(t_n * h)?,
+            });
+            o_cells.push(SyncCell::new(s.alloc_zeros::<f32>(t_n * h)?));
+            d_cells.push(SyncCell::new(s.alloc_zeros::<f32>(t_n * h)?));
         }
 
-        for il in 0..c.n_layers {
-            let swa = c.is_swa[il];
-            let window = if swa { c.sliding_window } else { 0 };
-            let scale = 1.0 / (hd as f32).sqrt();
-
-            // --- attention (per-gpu partials, reusing hoisted buffers) ---
-            for gi in 0..W {
-                let s = &self.tp.streams[gi];
-                let k = &self.tp.kernels[gi];
-                let lw = &self.layers[gi][il];
-                k.rms_norm(&mut normed_b[gi], &x[gi], &lw.attn_norm, c.eps, m, hu)?;
-                k.gemm_q8_0(&mut q_b[gi], &lw.wq, &normed_b[gi], m, hu, q_cols)?;
-                k.gemm_q8_0(&mut kbuf_b[gi], &lw.wk, &normed_b[gi], m, hu, kv_cols)?;
-                k.gemm_q8_0(&mut vbuf_b[gi], &lw.wv, &normed_b[gi], m, hu, kv_cols)?;
-                k.rms_norm_inplace(&mut q_b[gi], &lw.q_norm, c.eps, (t_n * self.nqh_sh) as u32, hd as u32)?;
-                k.rms_norm_inplace(&mut kbuf_b[gi], &lw.k_norm, c.eps, (t_n * self.nkvh_sh) as u32, hd as u32)?;
-                k.rope_neox(&mut q_b[gi], &cos[gi], &sin[gi], m, self.nqh_sh as u32, hd as u32)?;
-                k.rope_neox(&mut kbuf_b[gi], &cos[gi], &sin[gi], m, self.nkvh_sh as u32, hd as u32)?;
-                let off = pos0 * per;
-                let n = t_n * per;
-                s.memcpy_dtod(&kbuf_b[gi].slice(0..n), &mut caches[gi].k[il].slice_mut(off..off + n))?;
-                s.memcpy_dtod(&vbuf_b[gi].slice(0..n), &mut caches[gi].v[il].slice_mut(off..off + n))?;
-                if m == 1 {
-                    // Flash-style parallel decode attention (replaces the serial per-head scan).
-                    k.attn_decode(
-                        &mut attn_b[gi],
-                        &q_b[gi],
-                        &caches[gi].k[il],
-                        &caches[gi].v[il],
-                        pos0 as u32,
-                        self.nqh_sh as u32,
-                        self.nkvh_sh as u32,
-                        hd as u32,
-                        scale,
-                        window,
-                    )?;
-                } else {
-                    k.attn_gqa_window_kv(
-                        &mut attn_b[gi],
-                        &q_b[gi],
-                        &caches[gi].k[il],
-                        &caches[gi].v[il],
-                        m,
-                        n_kv_tokens,
-                        pos0 as u32,
-                        self.nqh_sh as u32,
-                        self.nkvh_sh as u32,
-                        hd as u32,
-                        scale,
-                        window,
-                    )?;
-                }
-                // gate = sigmoid(attn_gate @ normed) * attn
-                k.gemm_q8_0(&mut gatev_b[gi], &lw.attn_gate, &normed_b[gi], m, hu, q_cols)?;
-                k.sigmoid_inplace(&mut gatev_b[gi], qsz as u32)?;
-                k.mul_assign(&mut attn_b[gi], &gatev_b[gi], qsz as u32)?;
-                // row-parallel o-proj -> partial hidden
-                k.gemm_q8_0(&mut o_part[gi], &lw.wo, &attn_b[gi], m, q_cols, hu)?;
+        // One persistent host thread per GPU for the whole layer stack: launches issue
+        // concurrently and the two per-layer all-reduces are cooperative (each worker pulls its
+        // peers and adds, synchronizing only at plain `Barrier`s). Spawning W threads ONCE per
+        // step — not per phase — is what makes this a win over the single-thread baseline.
+        // Each closure borrows only `Sync` resources of its GPU (kernels/stream/layer-shard/cfg)
+        // plus its own `&mut GpuBufs`/`&mut KvCache`; the shared all-reduce partials live in
+        // `SyncCell`s guarded by the barriers. The whole scope joins before the head below.
+        let o_cells = &o_cells;
+        let d_cells = &d_cells;
+        let len = (t_n * h) as u32;
+        let barrier = std::sync::Barrier::new(W);
+        let barrier = &barrier;
+        std::thread::scope(|sc| -> Result<()> {
+            let handles: Vec<_> = bufs
+                .iter_mut()
+                .zip(caches.iter_mut())
+                .enumerate()
+                .map(|(gi, (b, cache))| {
+                    let kernels_g = &self.tp.kernels[gi];
+                    let stream_g = &self.tp.streams[gi];
+                    let layers_g = &self.layers[gi];
+                    let cfg = c;
+                    let (nqh, nkvh, nff) = (self.nqh_sh, self.nkvh_sh, self.nff_sh);
+                    sc.spawn(move || -> Result<()> {
+                        for il in 0..cfg.n_layers {
+                            let ctx = PhaseCtx {
+                                k: kernels_g,
+                                s: stream_g,
+                                layer: &layers_g[il],
+                                cfg,
+                                il,
+                                nqh_sh: nqh,
+                                nkvh_sh: nkvh,
+                                nff_sh: nff,
+                            };
+                            // attention -> own o-partial
+                            // SAFETY: only this worker writes o_cells[gi]; peers read it only
+                            // after the barrier below, once we have synced our stream.
+                            let o = unsafe { &mut *o_cells[gi].get() };
+                            ctx.attn(pos0, t_n, b, o, cache)?;
+                            stream_g.synchronize()?;
+                            barrier.wait();
+                            all_reduce_coop(
+                                gi,
+                                W,
+                                kernels_g,
+                                stream_g,
+                                o_cells,
+                                &mut b.acc,
+                                &mut b.recv,
+                                len,
+                                barrier,
+                            )?;
+                            // post-attn norm + residual + FFN -> own down-partial
+                            // SAFETY: disjoint-by-index writes; the reduced o-partial for this
+                            // GPU sits in o_cells[gi] after the all-reduce write-back.
+                            let o = unsafe { &mut *o_cells[gi].get() };
+                            let d = unsafe { &mut *d_cells[gi].get() };
+                            ctx.ffn(t_n, b, o, d)?;
+                            stream_g.synchronize()?;
+                            barrier.wait();
+                            all_reduce_coop(
+                                gi,
+                                W,
+                                kernels_g,
+                                stream_g,
+                                d_cells,
+                                &mut b.acc,
+                                &mut b.recv,
+                                len,
+                                barrier,
+                            )?;
+                            // post-ffn norm + residual (own GPU, no cross-GPU dependency)
+                            // SAFETY: disjoint-by-index; no peer reads d_cells[gi] past the
+                            // all-reduce write-back above.
+                            let d = unsafe { &mut *d_cells[gi].get() };
+                            kernels_g.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m, hu)?;
+                            kernels_g.add_assign(&mut b.x, d, len)?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for hdl in handles {
+                hdl.join().map_err(|_| anyhow!("decode worker thread panicked"))??;
             }
-            // all-reduce the o-projection partials
-            self.tp.all_reduce_sum(&mut o_part, (t_n * h) as u32)?;
-            // post-attn norm + residual (replicated)
-            for gi in 0..W {
-                let k = &self.tp.kernels[gi];
-                k.rms_norm_inplace(&mut o_part[gi], &self.layers[gi][il].post_attn_norm, c.post_eps, m, hu)?;
-                k.add_assign(&mut x[gi], &o_part[gi], (t_n * h) as u32)?;
-            }
-
-            // --- FFN (per-gpu partials) ---
-            for gi in 0..W {
-                let k = &self.tp.kernels[gi];
-                let lw = &self.layers[gi][il];
-                k.rms_norm(&mut normed_b[gi], &x[gi], &lw.ffn_norm, c.eps, m, hu)?;
-                if m == 1 {
-                    // Fused: ffn_gate GEMV + ffn_up GEMV + silu + mul -> one kernel.
-                    k.ffn_gate_up_silu_q8(
-                        &mut gatef_b[gi],
-                        &lw.ffn_gate,
-                        &lw.ffn_up,
-                        &normed_b[gi],
-                        hu,
-                        self.nff_sh as u32,
-                    )?;
-                } else {
-                    k.gemm_q8_0(&mut gatef_b[gi], &lw.ffn_gate, &normed_b[gi], m, hu, self.nff_sh as u32)?;
-                    k.gemm_q8_0(&mut up_b[gi], &lw.ffn_up, &normed_b[gi], m, hu, self.nff_sh as u32)?;
-                    k.silu_inplace(&mut gatef_b[gi], ffsz as u32)?;
-                    k.mul_assign(&mut gatef_b[gi], &up_b[gi], ffsz as u32)?;
-                }
-                k.gemm_q8_0(&mut down_part[gi], &lw.ffn_down, &gatef_b[gi], m, self.nff_sh as u32, hu)?;
-            }
-            self.tp.all_reduce_sum(&mut down_part, (t_n * h) as u32)?;
-            for gi in 0..W {
-                let k = &self.tp.kernels[gi];
-                k.rms_norm_inplace(&mut down_part[gi], &self.layers[gi][il].post_ffn_norm, c.post_eps, m, hu)?;
-                k.add_assign(&mut x[gi], &down_part[gi], (t_n * h) as u32)?;
-            }
-        }
+            Ok(())
+        })?;
 
         for cc in caches.iter_mut() {
             cc.len = total;
@@ -473,7 +650,7 @@ impl MuseGlimmerTpBackend {
             let s = &self.tp.streams[gi];
             let k = &self.tp.kernels[gi];
             let mut normed = s.alloc_zeros::<f32>(t_n * h)?;
-            k.rms_norm(&mut normed, &x[gi], &self.output_norm[gi], c.eps, m, hu)?;
+            k.rms_norm(&mut normed, &bufs[gi].x, &self.output_norm[gi], c.eps, m, hu)?;
             let mut logits = s.alloc_zeros::<f32>(t_n * self.vocab_sh)?;
             k.gemm_q8_0(&mut logits, &self.output[gi], &normed, m, hu, self.vocab_sh as u32)?;
             if (c.logit_scale - 1.0).abs() > f32::EPSILON {
