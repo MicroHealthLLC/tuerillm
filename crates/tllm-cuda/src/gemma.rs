@@ -130,6 +130,7 @@ pub struct GemmaBackend {
     layers: Vec<LayerWeights>,
     output_norm: CudaSlice<f32>,
     token_embd_gpu: CudaSlice<u8>, // Q8_0 [vocab, hidden] for the tied LM head
+    ple_proj_w_gpu: CudaSlice<u8>, // BF16 per_layer_model_proj, uploaded once (was re-sent every step)
     // host-side tables (mmap kept alive) for embedding gather + PLE:
     g: Gguf,
     per_layer_proj_norm: Vec<f32>, // [n_ple]
@@ -206,6 +207,14 @@ impl GemmaBackend {
         let output_norm = f32t("output_norm.weight")?.0;
         let token_embd_gpu = q8("token_embd.weight")?;
         let per_layer_proj_norm = f32t("per_layer_proj_norm.weight")?.1;
+        // PLE projection weight (BF16) — upload ONCE here, not per decode step.
+        let ple_proj_w_gpu = {
+            let t = g.tensor("per_layer_model_proj.weight")?;
+            if t.ty != GgmlType::BF16 {
+                bail!("per_layer_model_proj: expected BF16, got {:?}", t.ty);
+            }
+            s.clone_htod(g.tensor_bytes(t)?)?
+        };
         let max_context = g
             .arch_key("context_length")
             .and_then(|v| v.as_u64())
@@ -218,6 +227,7 @@ impl GemmaBackend {
             layers,
             output_norm,
             token_embd_gpu,
+            ple_proj_w_gpu,
             g,
             per_layer_proj_norm,
             max_context,
@@ -393,14 +403,9 @@ impl GemmaBackend {
         let t_n = tokens.len();
         let s = &self.s;
 
-        // proj = per_layer_model_proj @ x  → [t_n, np*nl]  (weight is BF16 in the GGUF)
-        let proj_w = self.g.tensor("per_layer_model_proj.weight")?;
-        if proj_w.ty != GgmlType::BF16 {
-            bail!("per_layer_model_proj: expected BF16, got {:?}", proj_w.ty);
-        }
-        let proj_w_gpu = s.clone_htod(self.g.tensor_bytes(proj_w)?)?;
+        // proj = per_layer_model_proj @ x  → [t_n, np*nl]  (BF16 weight preloaded at load time).
         let mut proj = s.alloc_zeros::<f32>(t_n * np * nl)?;
-        self.k.gemm_bf16(&mut proj, &proj_w_gpu, x, t_n as u32, h as u32, (np * nl) as u32)?;
+        self.k.gemm_bf16(&mut proj, &self.ple_proj_w_gpu, x, t_n as u32, h as u32, (np * nl) as u32)?;
         // RMS-norm over the np dim with eps*hidden, weight = proj_norm/√2 (folded scales; see GEMMA4.md).
         let proj_norm_scaled: Vec<f32> = self.per_layer_proj_norm.iter().map(|w| w / 2f32.sqrt()).collect();
         let pn = s.clone_htod(&proj_norm_scaled)?;
