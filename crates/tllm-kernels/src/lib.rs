@@ -1073,6 +1073,97 @@ mod kernels {
         }
     }
 
+    /// Device-meta variant of [`attn_gqa_window_kv_f32`] for CUDA-graph decode: the two values
+    /// that change every step — `n_kv_tokens` and `q_pos0` — are read from a device buffer
+    /// `meta` (`meta[0]=n_kv_tokens`, `meta[1]=q_pos0`) instead of being launch arguments, so a
+    /// graph captured once stays valid as the sequence grows. All other params are constant per
+    /// capture. Decode is `n_q_tokens=1`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn attn_gqa_window_kv_dyn_f32(
+        out: *mut f32,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        meta: *const u32,
+        n_q_tokens: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        window: u32,
+    ) {
+        let n_kv_tokens = *meta.add(0);
+        let q_pos0 = *meta.add(1);
+        let i = gid();
+        if i >= n_q_tokens * n_q_heads {
+            return;
+        }
+        let ti = i / n_q_heads;
+        let h = i % n_q_heads;
+        let p = q_pos0 + ti;
+        if p >= n_kv_tokens {
+            return;
+        }
+        let hd = head_dim as usize;
+        let q_stride = (n_q_heads * head_dim) as usize;
+        let kv_stride = (n_kv_heads * head_dim) as usize;
+        let kv_h = h * n_kv_heads / n_q_heads;
+        let q_off = ti as usize * q_stride + h as usize * hd;
+        let kv_base = kv_h as usize * hd;
+
+        let mut acc = [0.0f32; 512];
+        let mut m = f32::NEG_INFINITY;
+        let mut l = 0.0f32;
+        let start = if window > 0 && p + 1 > window { p + 1 - window } else { 0 };
+        let mut j = start;
+        while j <= p {
+            let kv_off = j as usize * kv_stride + kv_base;
+            let mut dot = 0.0f32;
+            let mut d = 0usize;
+            while d < hd {
+                dot += *q.add(q_off + d) * *k.add(kv_off + d);
+                d += 1;
+            }
+            let s = dot * scale;
+            let m_new = if s > m { s } else { m };
+            let corr = math::expf(m - m_new);
+            let pe = math::expf(s - m_new);
+            l = l * corr + pe;
+            let mut d = 0usize;
+            while d < hd {
+                acc[d] = acc[d] * corr + pe * *v.add(kv_off + d);
+                d += 1;
+            }
+            m = m_new;
+            j += 1;
+        }
+        let inv = 1.0 / l;
+        let mut d = 0usize;
+        while d < hd {
+            *out.add(q_off + d) = acc[d] * inv;
+            d += 1;
+        }
+    }
+
+    /// Append one new token's K (or V) row into the KV cache at a device-supplied position, for
+    /// CUDA-graph decode: writes `src[0..per]` to `cache[meta[1]*per ..]`. `per = n_kv_heads *
+    /// head_dim`. The destination offset is computed on-device from `meta` so the captured graph
+    /// stays valid as the position advances. Launch one thread per element (`grid(per)`).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn kv_append_dyn_f32(
+        cache: *mut f32,
+        src: *const f32,
+        meta: *const u32,
+        per: u32,
+    ) {
+        let i = gid();
+        if i >= per {
+            return;
+        }
+        let pos = *meta.add(1);
+        *cache.add((pos * per + i) as usize) = *src.add(i as usize);
+    }
+
     /// L2-normalize each row of `x` (`n_rows × dim`) in place, one thread per row.
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn l2norm_rows_f32(x: *mut f32, n_rows: u32, dim: u32) {

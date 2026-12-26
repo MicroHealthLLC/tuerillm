@@ -88,6 +88,8 @@ pub struct Kernels {
     attn_online: CudaFunction,
     attn_gqa_window: CudaFunction,
     attn_gqa_window_kv: CudaFunction,
+    attn_gqa_window_kv_dyn: CudaFunction,
+    kv_append_dyn: CudaFunction,
     l2norm_rows: CudaFunction,
 }
 
@@ -143,12 +145,21 @@ impl Kernels {
             attn_online: f("attn_online_f32")?,
             attn_gqa_window: f("attn_gqa_window_f32")?,
             attn_gqa_window_kv: f("attn_gqa_window_kv_f32")?,
+            attn_gqa_window_kv_dyn: f("attn_gqa_window_kv_dyn_f32")?,
+            kv_append_dyn: f("kv_append_dyn_f32")?,
             l2norm_rows: f("l2norm_rows_f32")?,
         })
     }
 
     pub fn stream(&self) -> &Arc<CudaStream> {
         &self.stream
+    }
+
+    /// Rebind these kernels to launch on `s` (same context). Used to put a decode on a
+    /// dedicated, capturable stream for CUDA-graph replay (the null/default stream can't be
+    /// captured).
+    pub fn set_stream(&mut self, s: Arc<CudaStream>) {
+        self.stream = s;
     }
 
     /// `out = a + b`, elementwise.
@@ -568,6 +579,44 @@ impl Kernels {
             .arg(&scale)
             .arg(&window);
         unsafe { lb.launch(grid(n_q_tokens * n_q_heads)) }?;
+        Ok(())
+    }
+
+    /// Device-meta attention for CUDA-graph decode: `meta` is a device `[n_kv_tokens, q_pos0]`
+    /// (u32) read inside the kernel, so the launch is identical every step and can be captured.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_gqa_window_kv_dyn(
+        &self,
+        out: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        k: &CudaSlice<f32>,
+        v: &CudaSlice<f32>,
+        meta: &CudaSlice<u32>,
+        n_q_tokens: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        window: u32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.attn_gqa_window_kv_dyn);
+        lb.arg(out).arg(q).arg(k).arg(v).arg(meta)
+            .arg(&n_q_tokens).arg(&n_q_heads).arg(&n_kv_heads).arg(&head_dim).arg(&scale).arg(&window);
+        unsafe { lb.launch(grid(n_q_tokens * n_q_heads)) }?;
+        Ok(())
+    }
+
+    /// Append one token's K/V row into `cache` at device position `meta[1]` (for graph decode).
+    pub fn kv_append_dyn(
+        &self,
+        cache: &mut CudaSlice<f32>,
+        src: &CudaSlice<f32>,
+        meta: &CudaSlice<u32>,
+        per: u32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.kv_append_dyn);
+        lb.arg(cache).arg(src).arg(meta).arg(&per);
+        unsafe { lb.launch(grid(per)) }?;
         Ok(())
     }
 

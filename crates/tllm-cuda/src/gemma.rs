@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use cudarc::driver::{sys, CudaContext, CudaGraph, CudaSlice, CudaStream};
 use half::f16;
 use tllm_gguf::{GgmlType, Gguf};
 
@@ -125,6 +125,7 @@ struct LayerWeights {
 /// Loaded Gemma 4 model, bound to one GPU.
 pub struct GemmaBackend {
     cfg: GemmaConfig,
+    ctx: Arc<CudaContext>,
     k: Kernels,
     s: Arc<CudaStream>,
     layers: Vec<LayerWeights>,
@@ -222,6 +223,7 @@ impl GemmaBackend {
 
         Ok(GemmaBackend {
             cfg,
+            ctx,
             k,
             s,
             layers,
@@ -658,6 +660,259 @@ impl GemmaBackend {
         self.caches.insert(seq, cache);
         r
     }
+}
+
+/// Persistent state for CUDA-graph decode: all buffers are allocated once, the per-step values
+/// (token embedding, PLE, RoPE tables, KV length/position) are written into them each step, and
+/// the captured graph — the whole 35-layer loop + LM head — is replayed with one launch instead
+/// of ~800 kernel launches. See the module docs; this is the Gemma-specific fast decode path.
+struct GemmaGraphDecode {
+    stream: Arc<CudaStream>,
+    gk: Kernels,
+    x: CudaSlice<f32>,
+    normed: CudaSlice<f32>,
+    q: CudaSlice<f32>,
+    kbuf: CudaSlice<f32>,
+    vbuf: CudaSlice<f32>,
+    attn: CudaSlice<f32>,
+    o: CudaSlice<f32>,
+    gate: CudaSlice<f32>,
+    up: CudaSlice<f32>,
+    down: CudaSlice<f32>,
+    pe: CudaSlice<f32>,
+    pe_proj: CudaSlice<f32>,
+    proj_tmp: CudaSlice<f32>,
+    logits: CudaSlice<f32>,
+    cos_g: CudaSlice<f32>,
+    sin_g: CudaSlice<f32>,
+    cos_s: CudaSlice<f32>,
+    sin_s: CudaSlice<f32>,
+    ones: CudaSlice<f32>,
+    ple_layers: Vec<CudaSlice<f32>>,
+    pn: CudaSlice<f32>, // per_layer_proj_norm / √2 (precomputed)
+    meta: CudaSlice<u32>,
+    kcache: Vec<CudaSlice<f32>>,
+    vcache: Vec<CudaSlice<f32>>,
+    kv_cap: usize,
+    graph: Option<CudaGraph>,
+}
+
+impl GemmaBackend {
+    /// Benchmark/validate the CUDA-graph decode path: prefill `prompt`, then greedily decode
+    /// `n_decode` tokens via graph replay. Returns (generated tokens, decode tok/s).
+    pub fn graph_decode_bench(&mut self, prompt: &[u32], n_decode: usize) -> Result<(Vec<u32>, f64)> {
+        let c = &self.cfg;
+        let (h, nql, nkv, np, nl) = (c.hidden, c.n_q_heads, c.n_kv_heads, c.n_ple, c.n_layers);
+        let hd_max = c.head_dim_global;
+        let imax = *c.intermediate.iter().max().unwrap();
+        let kv_cap = (prompt.len() + n_decode + 8).next_power_of_two();
+
+        // Prefill the prompt on the normal path into a cache sized for the whole run.
+        let mut cache = self.alloc_cache(kv_cap)?;
+        let pre = self.step(&mut cache, 0, prompt, true)?.context("prefill logits")?;
+        let mut next = argmax_u32(&pre);
+        self.s.synchronize()?;
+
+        // Dedicated capturable stream + kernels bound to it.
+        let stream = self.ctx.new_stream()?;
+        let mut gk = Kernels::load(&self.ctx)?;
+        gk.set_stream(stream.clone());
+        let z = |n: usize| stream.alloc_zeros::<f32>(n);
+        let pn_host: Vec<f32> = self.per_layer_proj_norm.iter().map(|w| w / 2f32.sqrt()).collect();
+        let mut gd = GemmaGraphDecode {
+            x: z(h)?,
+            normed: z(h)?,
+            q: z(nql * hd_max)?,
+            kbuf: z(nkv * hd_max)?,
+            vbuf: z(nkv * hd_max)?,
+            attn: z(nql * hd_max)?,
+            o: z(h)?,
+            gate: z(imax)?,
+            up: z(imax)?,
+            down: z(h)?,
+            pe: z(np)?,
+            pe_proj: z(h)?,
+            proj_tmp: z(np * nl)?,
+            logits: z(c.vocab)?,
+            cos_g: z(hd_max)?,
+            sin_g: z(hd_max)?,
+            cos_s: z(c.head_dim_swa)?,
+            sin_s: z(c.head_dim_swa)?,
+            ones: stream.clone_htod(&vec![1f32; hd_max])?,
+            ple_layers: (0..nl).map(|_| z(np)).collect::<Result<_, _>>()?,
+            pn: stream.clone_htod(&pn_host)?,
+            meta: stream.clone_htod(&[0u32, 0u32])?,
+            kcache: cache.k,
+            vcache: cache.v,
+            kv_cap,
+            graph: None,
+            gk,
+            stream: stream.clone(),
+        };
+
+        // Capture the decode graph once (records ops + buffer pointers; data filled per step).
+        unsafe { self.ctx.disable_event_tracking() };
+        stream.synchronize()?;
+        stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        self.record_decode_layers(&mut gd)?;
+        gd.graph = Some(stream.end_capture(sys::CUgraphInstantiate_flags(0))?.context("capture produced no graph")?);
+
+        // Greedy decode loop: fill per-step inputs, replay, read argmax.
+        let mut generated = Vec::with_capacity(n_decode);
+        let prof = std::env::var_os("TLLM_PROFILE").is_some();
+        let (mut t_fill, mut t_launch) = (0.0f64, 0.0f64);
+        let t0 = std::time::Instant::now();
+        for s in 0..n_decode {
+            let pos = prompt.len() + s;
+            generated.push(next);
+            let a = std::time::Instant::now();
+            self.gd_fill_inputs(&mut gd, next, pos)?;
+            if prof { gd.stream.synchronize()?; t_fill += a.elapsed().as_secs_f64(); }
+            let b = std::time::Instant::now();
+            gd.graph.as_ref().unwrap().launch()?;
+            gd.stream.synchronize()?;
+            if prof { t_launch += b.elapsed().as_secs_f64(); }
+            let logits = gd.stream.clone_dtoh(&gd.logits)?;
+            next = argmax_u32(&logits);
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        if prof {
+            eprintln!("[graph] fill {:.2}ms/step  launch+sync {:.2}ms/step", t_fill / n_decode as f64 * 1e3, t_launch / n_decode as f64 * 1e3);
+        }
+        Ok((generated, n_decode as f64 / dt))
+    }
+
+    /// Fill the graph's per-step input buffers for decoding `token` at absolute `pos`.
+    fn gd_fill_inputs(&self, gd: &mut GemmaGraphDecode, token: u32, pos: usize) -> Result<()> {
+        let c = &self.cfg;
+        let (h, np, nl) = (c.hidden, c.n_ple, c.n_layers);
+        // input embedding (host Q8 gather * √hidden) -> gd.x
+        let embd = self.g.tensor("token_embd.weight")?;
+        let embd_bytes = self.g.tensor_bytes(embd)?;
+        let row_q8 = (h / 32) * 34;
+        let scale = (h as f32).sqrt();
+        let mut xh = dequant_q8_0_row(&embd_bytes[token as usize * row_q8..(token as usize + 1) * row_q8], h);
+        for v in xh.iter_mut() {
+            *v *= scale;
+        }
+        gd.stream.memcpy_htod(&xh, &mut gd.x)?;
+
+        // RoPE tables for this position -> gd.cos_*/sin_*
+        let rope_freqs = self.rope_freqs_global()?;
+        let (cg, sg) = rope_neox_tables_range(pos, 1, c.head_dim_global, c.rope_base_global, Some(&rope_freqs));
+        let (cs, ss) = rope_neox_tables_range(pos, 1, c.head_dim_swa, c.rope_base_swa, None);
+        gd.stream.memcpy_htod(&cg, &mut gd.cos_g)?;
+        gd.stream.memcpy_htod(&sg, &mut gd.sin_g)?;
+        gd.stream.memcpy_htod(&cs, &mut gd.cos_s)?;
+        gd.stream.memcpy_htod(&ss, &mut gd.sin_s)?;
+
+        // KV length/position -> gd.meta
+        gd.stream.memcpy_htod(&[(pos + 1) as u32, pos as u32], &mut gd.meta)?;
+
+        // PLE per-layer embeddings -> gd.ple_layers (GPU proj from gd.x, outside the graph).
+        self.gk_build_ple(gd, token)?;
+        let _ = (np, nl);
+        Ok(())
+    }
+
+    /// Compute the per-layer PLE embeddings for `token` into gd.ple_layers (uses the capture
+    /// stream's kernels but runs OUTSIDE the captured graph, before replay).
+    fn gk_build_ple(&self, gd: &mut GemmaGraphDecode, token: u32) -> Result<()> {
+        let c = &self.cfg;
+        let (h, np, nl) = (c.hidden, c.n_ple, c.n_layers);
+        // proj = per_layer_model_proj @ x -> [np*nl], then rms-norm over np with eps*h.
+        gd.gk.gemm_bf16(&mut gd.proj_tmp, &self.ple_proj_w_gpu, &gd.x, 1, h as u32, (np * nl) as u32)?;
+        gd.gk.rms_norm_inplace(&mut gd.proj_tmp, &gd.pn, c.eps * h as f32, nl as u32, np as u32)?;
+        let proj_host = gd.stream.clone_dtoh(&gd.proj_tmp)?;
+        // tok_ple = per_layer_token_embd[token] (host Q8), * √np/√2; combine + upload per layer.
+        let tok_w = self.g.tensor("per_layer_token_embd.weight")?;
+        let tok_bytes = self.g.tensor_bytes(tok_w)?;
+        let row_q8 = (np * nl / 32) * 34;
+        let tok_scale = (np as f32).sqrt() / 2f32.sqrt();
+        let tok_ple = dequant_q8_0_row(&tok_bytes[token as usize * row_q8..(token as usize + 1) * row_q8], np * nl);
+        let mut buf = vec![0f32; np];
+        for il in 0..nl {
+            for d in 0..np {
+                buf[d] = proj_host[il * np + d] + tok_ple[il * np + d] * tok_scale;
+            }
+            gd.stream.memcpy_htod(&buf, &mut gd.ple_layers[il])?;
+        }
+        Ok(())
+    }
+
+    /// Enqueue the full decode forward (35 layers + LM head) on the capture stream — this runs
+    /// inside begin/end_capture to build the replayable graph. Device-meta attention/append so
+    /// the same graph is valid as the sequence grows.
+    fn record_decode_layers(&self, gd: &mut GemmaGraphDecode) -> Result<()> {
+        let c = &self.cfg;
+        let (h, nql, nkv) = (c.hidden, c.n_q_heads, c.n_kv_heads);
+        let (hu, m) = (h as u32, 1u32);
+        let k = &gd.gk;
+        let src_swa = c.own_kv_layers - 2;
+        let src_global = c.own_kv_layers - 1;
+        for il in 0..c.n_layers {
+            let hd = c.head_dim(il);
+            let swa = c.is_swa[il];
+            let window = if swa { c.sliding_window } else { 0 };
+            let (cos, sin) = if swa { (&gd.cos_s, &gd.sin_s) } else { (&gd.cos_g, &gd.sin_g) };
+            let lw = &self.layers[il];
+            let q_cols = (nql * hd) as u32;
+            let kv_cols = (nkv * hd) as u32;
+            let per = (nkv * hd) as u32;
+
+            k.rms_norm(&mut gd.normed, &gd.x, &lw.attn_norm, c.eps, m, hu)?;
+            k.gemm_q8_0(&mut gd.q, &lw.wq, &gd.normed, m, hu, q_cols)?;
+            k.rms_norm_inplace(&mut gd.q, &lw.q_norm, c.eps, nql as u32, hd as u32)?;
+            k.rope_neox(&mut gd.q, cos, sin, m, nql as u32, hd as u32)?;
+            if il < c.own_kv_layers {
+                k.gemm_q8_0(&mut gd.kbuf, &lw.wk, &gd.normed, m, hu, kv_cols)?;
+                k.gemm_q8_0(&mut gd.vbuf, &lw.wv, &gd.normed, m, hu, kv_cols)?;
+                k.rms_norm_inplace(&mut gd.kbuf, &lw.k_norm, c.eps, nkv as u32, hd as u32)?;
+                k.rms_norm_inplace(&mut gd.vbuf, &gd.ones, c.eps, nkv as u32, hd as u32)?;
+                k.rope_neox(&mut gd.kbuf, cos, sin, m, nkv as u32, hd as u32)?;
+                k.kv_append_dyn(&mut gd.kcache[il], &gd.kbuf, &gd.meta, per)?;
+                k.kv_append_dyn(&mut gd.vcache[il], &gd.vbuf, &gd.meta, per)?;
+                k.attn_gqa_window_kv_dyn(&mut gd.attn, &gd.q, &gd.kcache[il], &gd.vcache[il], &gd.meta, m, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+            } else {
+                let src = if swa { src_swa } else { src_global };
+                k.attn_gqa_window_kv_dyn(&mut gd.attn, &gd.q, &gd.kcache[src], &gd.vcache[src], &gd.meta, m, nql as u32, nkv as u32, hd as u32, 1.0, window)?;
+            }
+            k.gemm_q8_0(&mut gd.o, &lw.wo, &gd.attn, m, q_cols, hu)?;
+            k.rms_norm_inplace(&mut gd.o, &lw.post_attn_norm, c.eps, m, hu)?;
+            k.add_assign(&mut gd.x, &gd.o, hu)?;
+
+            let iu = c.intermediate[il] as u32;
+            k.rms_norm(&mut gd.normed, &gd.x, &lw.ffn_norm, c.eps, m, hu)?;
+            k.gemm_q8_0(&mut gd.gate, &lw.ffn_gate, &gd.normed, m, hu, iu)?;
+            k.gemm_q8_0(&mut gd.up, &lw.ffn_up, &gd.normed, m, hu, iu)?;
+            k.gelu_tanh_inplace(&mut gd.gate, iu)?;
+            k.mul_assign(&mut gd.gate, &gd.up, iu)?;
+            k.gemm_q8_0(&mut gd.down, &lw.ffn_down, &gd.gate, m, iu, hu)?;
+            k.rms_norm_inplace(&mut gd.down, &lw.post_ffw_norm, c.eps, m, hu)?;
+            k.add_assign(&mut gd.x, &gd.down, hu)?;
+
+            k.gemm_f32(&mut gd.pe, &lw.ple_inp_gate, &gd.x, m, hu, c.n_ple as u32)?;
+            k.gelu_tanh_inplace(&mut gd.pe, c.n_ple as u32)?;
+            k.mul_assign(&mut gd.pe, &gd.ple_layers[il], c.n_ple as u32)?;
+            k.gemm_f32(&mut gd.pe_proj, &lw.ple_proj, &gd.pe, m, c.n_ple as u32, hu)?;
+            k.rms_norm_inplace(&mut gd.pe_proj, &lw.ple_post_norm, c.eps, m, hu)?;
+            k.add_assign(&mut gd.x, &gd.pe_proj, hu)?;
+
+            if (lw.out_scale - 1.0).abs() > f32::EPSILON {
+                k.scale(&mut gd.x, lw.out_scale, hu)?;
+            }
+        }
+        k.rms_norm(&mut gd.normed, &gd.x, &self.output_norm, c.eps, m, hu)?;
+        k.gemm_q8_0(&mut gd.logits, &self.token_embd_gpu, &gd.normed, m, hu, c.vocab as u32)?;
+        if c.final_softcap > 0.0 {
+            k.softcap(&mut gd.logits, c.final_softcap, c.vocab as u32)?;
+        }
+        Ok(())
+    }
+}
+
+fn argmax_u32(v: &[f32]) -> u32 {
+    v.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|(i, _)| i as u32).unwrap()
 }
 
 impl tllm_core::engine::Backend for GemmaBackend {
