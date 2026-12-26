@@ -804,6 +804,67 @@ mod kernels {
         }
     }
 
+    /// Fused SwiGLU FFN first half with **SiLU** (decode m=1): `out[j] = silu(<wgate[j],x>) * <wup[j],x>`.
+    /// SiLU variant of [`ffn_gate_up_gelu_q8_f32`] for Glimmer/NemoChonk (hidden_activation=silu).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn ffn_gate_up_silu_q8_f32(
+        out: *mut f32,
+        wgate: *const u8,
+        wup: *const u8,
+        x: *const f32,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        let j = _block_idx_x() as u32;
+        if j >= n_out {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let bd = _block_dim_x() as u32;
+        let row_bytes = (n_in as usize / 32) * 34;
+        let base = j as usize * row_bytes;
+        let mut ag = 0.0f32;
+        let mut au = 0.0f32;
+        let mut e = t;
+        while e < n_in {
+            let bb = base + (e as usize / 32) * 34;
+            let off = bb + 2 + (e as usize % 32);
+            let sg = math::f16_to_f32(*wgate.add(bb), *wgate.add(bb + 1));
+            let su = math::f16_to_f32(*wup.add(bb), *wup.add(bb + 1));
+            let xv = *x.add(e as usize);
+            ag += sg * (*wgate.add(off) as i8 as f32) * xv;
+            au += su * (*wup.add(off) as i8 as f32) * xv;
+            e += bd;
+        }
+        let red = smem_f32();
+        *red.add(t as usize) = ag;
+        _syncthreads();
+        let mut step = bd >> 1;
+        while step > 0 {
+            if t < step {
+                *red.add(t as usize) += *red.add((t + step) as usize);
+            }
+            _syncthreads();
+            step >>= 1;
+        }
+        let gate = *red.add(0);
+        _syncthreads();
+        *red.add(t as usize) = au;
+        _syncthreads();
+        let mut step = bd >> 1;
+        while step > 0 {
+            if t < step {
+                *red.add(t as usize) += *red.add((t + step) as usize);
+            }
+            _syncthreads();
+            step >>= 1;
+        }
+        if t == 0 {
+            let up = *red.add(0);
+            *out.add(j as usize) = math::silu_one(gate) * up;
+        }
+    }
+
     /// Fast parallel F32 GEMV for decode (m=1): one block per output, threads reduce the dot in
     /// shared memory with coalesced row reads. Replaces the one-thread-per-output serial
     /// `gemm_f32` path (used for Gemma's per-layer-embedding F32 projections, which were ~40% of

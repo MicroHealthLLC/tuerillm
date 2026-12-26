@@ -315,10 +315,14 @@ impl MuseGlimmerBackend {
             let n = t_n * per;
             s.memcpy_dtod(&kbuf.slice(0..n), &mut cache.k[il].slice_mut(off..off + n))?;
             s.memcpy_dtod(&vbuf.slice(0..n), &mut cache.v[il].slice_mut(off..off + n))?;
-            k.attn_gqa_window_kv(
-                &mut attn, &q, &cache.k[il], &cache.v[il], m, n_kv_tokens, pos0 as u32,
-                nql as u32, nkv as u32, hd as u32, scale, window,
-            )?;
+            if m == 1 {
+                k.attn_decode(&mut attn, &q, &cache.k[il], &cache.v[il], pos0 as u32, nql as u32, nkv as u32, hd as u32, scale, window)?;
+            } else {
+                k.attn_gqa_window_kv(
+                    &mut attn, &q, &cache.k[il], &cache.v[il], m, n_kv_tokens, pos0 as u32,
+                    nql as u32, nkv as u32, hd as u32, scale, window,
+                )?;
+            }
 
             // attention output gate: attn *= sigmoid(attn_gate @ pre_attn_hidden)
             k.gemm_q8_0(&mut gatev, &lw.attn_gate, &normed, m, hu, q_cols)?;
@@ -333,10 +337,14 @@ impl MuseGlimmerBackend {
             let iu = c.n_ff as u32;
             let i_n = (t_n * c.n_ff) as u32;
             k.rms_norm(&mut normed, &x, &lw.ffn_norm, c.eps, m, hu)?;
-            k.gemm_q8_0(&mut gatef, &lw.ffn_gate, &normed, m, hu, iu)?;
-            k.gemm_q8_0(&mut up, &lw.ffn_up, &normed, m, hu, iu)?;
-            k.silu_inplace(&mut gatef, i_n)?;
-            k.mul_assign(&mut gatef, &up, i_n)?;
+            if m == 1 {
+                k.ffn_gate_up_silu_q8(&mut gatef, &lw.ffn_gate, &lw.ffn_up, &normed, hu, iu)?;
+            } else {
+                k.gemm_q8_0(&mut gatef, &lw.ffn_gate, &normed, m, hu, iu)?;
+                k.gemm_q8_0(&mut up, &lw.ffn_up, &normed, m, hu, iu)?;
+                k.silu_inplace(&mut gatef, i_n)?;
+                k.mul_assign(&mut gatef, &up, i_n)?;
+            }
             k.gemm_q8_0(&mut down, &lw.ffn_down, &gatef, m, iu, hu)?;
             k.rms_norm_inplace(&mut down, &lw.post_ffn_norm, c.post_eps, m, hu)?; // post-ffn norm (eps 1e-8)
             k.add_assign(&mut x, &down, (t_n * h) as u32)?;

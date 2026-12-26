@@ -310,10 +310,18 @@ impl MuseGlimmerTpBackend {
                 let n = t_n * per;
                 s.memcpy_dtod(&kbuf_b[gi].slice(0..n), &mut caches[gi].k[il].slice_mut(off..off + n))?;
                 s.memcpy_dtod(&vbuf_b[gi].slice(0..n), &mut caches[gi].v[il].slice_mut(off..off + n))?;
-                k.attn_gqa_window_kv(
-                    &mut attn_b[gi], &q_b[gi], &caches[gi].k[il], &caches[gi].v[il], m, n_kv_tokens, pos0 as u32,
-                    self.nqh_sh as u32, self.nkvh_sh as u32, hd as u32, scale, window,
-                )?;
+                if m == 1 {
+                    // Flash-style parallel decode attention (replaces the serial per-head scan).
+                    k.attn_decode(
+                        &mut attn_b[gi], &q_b[gi], &caches[gi].k[il], &caches[gi].v[il], pos0 as u32,
+                        self.nqh_sh as u32, self.nkvh_sh as u32, hd as u32, scale, window,
+                    )?;
+                } else {
+                    k.attn_gqa_window_kv(
+                        &mut attn_b[gi], &q_b[gi], &caches[gi].k[il], &caches[gi].v[il], m, n_kv_tokens, pos0 as u32,
+                        self.nqh_sh as u32, self.nkvh_sh as u32, hd as u32, scale, window,
+                    )?;
+                }
                 // gate = sigmoid(attn_gate @ normed) * attn
                 k.gemm_q8_0(&mut gatev_b[gi], &lw.attn_gate, &normed_b[gi], m, hu, q_cols)?;
                 k.sigmoid_inplace(&mut gatev_b[gi], qsz as u32)?;
@@ -335,10 +343,15 @@ impl MuseGlimmerTpBackend {
                 let k = &self.tp.kernels[gi];
                 let lw = &self.layers[gi][il];
                 k.rms_norm(&mut normed_b[gi], &x[gi], &lw.ffn_norm, c.eps, m, hu)?;
-                k.gemm_q8_0(&mut gatef_b[gi], &lw.ffn_gate, &normed_b[gi], m, hu, self.nff_sh as u32)?;
-                k.gemm_q8_0(&mut up_b[gi], &lw.ffn_up, &normed_b[gi], m, hu, self.nff_sh as u32)?;
-                k.silu_inplace(&mut gatef_b[gi], ffsz as u32)?;
-                k.mul_assign(&mut gatef_b[gi], &up_b[gi], ffsz as u32)?;
+                if m == 1 {
+                    // Fused: ffn_gate GEMV + ffn_up GEMV + silu + mul -> one kernel.
+                    k.ffn_gate_up_silu_q8(&mut gatef_b[gi], &lw.ffn_gate, &lw.ffn_up, &normed_b[gi], hu, self.nff_sh as u32)?;
+                } else {
+                    k.gemm_q8_0(&mut gatef_b[gi], &lw.ffn_gate, &normed_b[gi], m, hu, self.nff_sh as u32)?;
+                    k.gemm_q8_0(&mut up_b[gi], &lw.ffn_up, &normed_b[gi], m, hu, self.nff_sh as u32)?;
+                    k.silu_inplace(&mut gatef_b[gi], ffsz as u32)?;
+                    k.mul_assign(&mut gatef_b[gi], &up_b[gi], ffsz as u32)?;
+                }
                 k.gemm_q8_0(&mut down_part[gi], &lw.ffn_down, &gatef_b[gi], m, self.nff_sh as u32, hu)?;
             }
             self.tp.all_reduce_sum(&mut down_part, (t_n * h) as u32)?;

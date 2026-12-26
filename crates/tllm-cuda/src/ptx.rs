@@ -78,6 +78,7 @@ pub struct Kernels {
     gemv_q8_0_splitk: CudaFunction,
     gemv_combine: CudaFunction,
     ffn_gate_up_gelu_q8: CudaFunction,
+    ffn_gate_up_silu_q8: CudaFunction,
     gemv_f32: CudaFunction,
     ple_gate: CudaFunction,
     rms_norm_add: CudaFunction,
@@ -152,6 +153,7 @@ impl Kernels {
             gemv_q8_0_splitk: f("gemv_q8_0_splitk_f32")?,
             gemv_combine: f("gemv_combine_f32")?,
             ffn_gate_up_gelu_q8: f("ffn_gate_up_gelu_q8_f32")?,
+            ffn_gate_up_silu_q8: f("ffn_gate_up_silu_q8_f32")?,
             gemv_f32: f("gemv_f32_f32")?,
             ple_gate: f("ple_gate_f32")?,
             rms_norm_add: f("rms_norm_add_f32")?,
@@ -674,6 +676,23 @@ impl Kernels {
         n_out: u32,
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.ffn_gate_up_gelu_q8);
+        lb.arg(out).arg(wgate).arg(wup).arg(x).arg(&n_in).arg(&n_out);
+        unsafe { lb.launch(grid_rows(n_out)) }?;
+        Ok(())
+    }
+
+    /// Fused SwiGLU FFN first half with SiLU (decode m=1): `out[j]=silu(<wgate[j],x>)*<wup[j],x>`.
+    /// For Glimmer / NemoChonk (hidden_activation = silu).
+    pub fn ffn_gate_up_silu_q8(
+        &self,
+        out: &mut CudaSlice<f32>,
+        wgate: &CudaSlice<u8>,
+        wup: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.ffn_gate_up_silu_q8);
         lb.arg(out).arg(wgate).arg(wup).arg(x).arg(&n_in).arg(&n_out);
         unsafe { lb.launch(grid_rows(n_out)) }?;
         Ok(())
