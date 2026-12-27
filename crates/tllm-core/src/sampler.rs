@@ -154,18 +154,37 @@ pub fn sample(logits: &mut [f32], p: &SamplingParams, history: &[u32], rng: &mut
             probs.retain(|&(_, q)| q >= p.min_p);
         }
         if p.top_p < 1.0 {
-            probs.sort_by(|a, b| b.1.total_cmp(&a.1));
+            // The nucleus is almost always a tiny prefix of the vocab: sort a partially selected
+            // top-`m` prefix and grow `m` only when it does not reach `top_p`, instead of fully
+            // sorting ~vocab candidates per sampled row (several ms per row on a 200k vocab).
+            // Ties break by token id, i.e. exactly the order of the former stable full sort.
             let total: f32 = probs.iter().map(|x| x.1).sum();
-            let mut acc = 0.0;
-            let mut cut = probs.len();
-            for (i, &(_, q)) in probs.iter().enumerate() {
-                acc += q / total;
-                if acc >= p.top_p {
-                    cut = i + 1;
+            let by_prob = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+            let len = probs.len();
+            let mut m = len.min(64);
+            loop {
+                if m < len {
+                    probs.select_nth_unstable_by(m - 1, by_prob);
+                }
+                probs[..m].sort_by(by_prob);
+                let mut acc = 0.0;
+                let mut cut = None;
+                for (i, &(_, q)) in probs[..m].iter().enumerate() {
+                    acc += q / total;
+                    if acc >= p.top_p {
+                        cut = Some(i + 1);
+                        break;
+                    }
+                }
+                if let Some(c) = cut {
+                    probs.truncate(c);
                     break;
                 }
+                if m == len {
+                    break;
+                }
+                m = (m * 8).min(len);
             }
-            probs.truncate(cut);
         }
         let total: f32 = probs.iter().map(|x| x.1).sum();
         let mut r = rng.next_f32() * total;
@@ -223,6 +242,50 @@ mod tests {
             (0..20).map(|_| sample(&mut base.clone(), &p, &[], &mut r).token).collect()
         };
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn top_p_partial_select_matches_full_sort() {
+        // Reference: the former full stable sort + cut.
+        fn reference(logits: &[f32], t: f32, top_p: f32, r: f32) -> u32 {
+            let cmax = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut probs: Vec<(u32, f32)> =
+                logits.iter().enumerate().map(|(i, &l)| (i as u32, ((l - cmax) * (1.0 / t)).exp())).collect();
+            probs.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let total: f32 = probs.iter().map(|x| x.1).sum();
+            let (mut acc, mut cut) = (0.0, probs.len());
+            for (i, &(_, q)) in probs.iter().enumerate() {
+                acc += q / total;
+                if acc >= top_p {
+                    cut = i + 1;
+                    break;
+                }
+            }
+            probs.truncate(cut);
+            let total: f32 = probs.iter().map(|x| x.1).sum();
+            let mut r = r * total;
+            for &(tok, q) in &probs {
+                if r < q {
+                    return tok;
+                }
+                r -= q;
+            }
+            probs.last().unwrap().0
+        }
+        let mut g = Rng::new(7);
+        for case in 0..60 {
+            let n = [3usize, 100, 5000][case % 3];
+            // Flat (wide nucleus, forces the prefix to grow) to peaked, with ties.
+            let scale = [0.01f32, 1.0, 8.0][(case / 3) % 3];
+            let logits: Vec<f32> = (0..n).map(|_| (g.next_f32() * 20.0).floor() * scale).collect();
+            for top_p in [0.5f32, 0.9, 0.999] {
+                let p = SamplingParams { temperature: 0.7, top_p, ..Default::default() };
+                let seed = case as u64 * 31 + 1;
+                let got = sample(&mut logits.clone(), &p, &[], &mut Rng::new(seed)).token;
+                let want = reference(&logits, 0.7, top_p, Rng::new(seed).next_f32());
+                assert_eq!(got, want, "case {case} n {n} top_p {top_p}");
+            }
+        }
     }
 
     #[test]

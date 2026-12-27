@@ -894,8 +894,6 @@ struct DflashStats {
     verify_ms: f64,
     /// Last draft per sequence: `(tokens.len() at draft time, drafted tokens)`.
     last: std::collections::HashMap<tllm_core::kv::SeqId, (usize, Vec<u32>)>,
-    /// Draft wall time of the draft awaiting its verify (paired into `adaptive`'s cost table).
-    pending_draft: Option<(usize, f64)>,
     adaptive: Option<AdaptiveK>,
 }
 
@@ -935,21 +933,61 @@ impl DflashStats {
     }
 }
 
-/// Verify-row buckets of the TP decode graphs (`m_run` in `step_paged_slice`): a draft of `k`
-/// tokens verifies `k + 1` rows, so `k in {1, 3, 7, 15}` fills a bucket with no padding.
-const SPEC_BUCKET_K: [usize; 4] = [1, 3, 7, 15];
+/// Draft-length candidates of [`AdaptiveK`]: `0` = no draft (the round runs as a plain batched
+/// decode), then the verify-row buckets of the TP decode graphs (`m_run` in `step_paged_slice`:
+/// a `k`-token draft verifies `k + 1` rows, so `k in {1, 3, 7, 15}` fills a bucket exactly).
+const SPEC_CANDS_K: [usize; 5] = [0, 1, 3, 7, 15];
 
-fn spec_bucket(k: usize) -> usize {
-    SPEC_BUCKET_K.iter().position(|&b| k <= b).unwrap_or(SPEC_BUCKET_K.len() - 1)
+/// Largest batch size and draft length with their own cost cells in [`AdaptiveK`].
+const AK_MAX_B: usize = 64;
+const AK_MAX_K: usize = 31;
+
+/// One exponentially weighted cost cell; the first `AdaptiveK::WARMUP` samples are dropped
+/// (eager warm-up + CUDA-graph capture of a new row count).
+#[derive(Clone, Copy, Default)]
+struct CostCell {
+    ms: f64,
+    n: u32,
+}
+
+impl CostCell {
+    fn add(&mut self, ms: f64) {
+        if !(ms > 0.0 && ms.is_finite()) {
+            return;
+        }
+        self.n = self.n.saturating_add(1);
+        if self.n <= AdaptiveK::WARMUP {
+            return;
+        }
+        self.ms = if self.n == AdaptiveK::WARMUP + 1 { ms } else { 0.8 * self.ms + 0.2 * ms };
+    }
+
+    fn get(&self) -> Option<f64> {
+        (self.n > AdaptiveK::WARMUP).then_some(self.ms)
+    }
 }
 
 /// Adaptive draft length, after vLLM's adaptive verification (`vllm/v1/worker/gpu/spec_decode/
-/// adaptive_verification.py`: `draft_budget = argmax(expected_accepted_tokens / step_cost)`) with
-/// the survival model of its `_assign_draft_token_budget_kernel` (position `i` survives with the
-/// product of the per-position acceptance rates). Rates are measured per draft position; costs
-/// are the measured draft + verify wall time per graph bucket. Unmeasured buckets inherit the
-/// nearest measured cost (so high acceptance drives `k` up to the cap, 15 by default), and every
-/// `EXPLORE_EVERY`-th draft re-measures the runner-up bucket.
+/// adaptive_verification.py`, `get_num_tokens`): every round picks the draft budget that maximizes
+/// `expected accepted tokens of the whole batch / (draft cost + verify cost)`, where
+///
+/// * acceptance is the survival model of `_assign_draft_token_budget_kernel`: draft position `i`
+///   survives with `prod_{j <= i} a_j`, `a_j` the *conditional* acceptance rate of position `j`
+///   given `0..j` were accepted (measured from scored drafts, see [`AdaptiveK::observe`]; vLLM
+///   reads the drafter's confidences instead, `DFlash2` exposes none). Positions never drafted
+///   inherit the previous position's rate (vLLM's `UndraftedConfidence` fallback).
+/// * cost is measured, never assumed: verify wall time per `(batch B, draft k)` cell (vLLM's
+///   verify curve is keyed by total rows `B * (k + 1)`; we key by the pair, which also captures
+///   the TP graph padding of each row count), the plain batched decode (`k = 0`) per `B`, and the
+///   per-sequence draft time per `k` (the `DFlash2` drafter runs once per sequence on GPU 0, so a
+///   round drafts `B` times). A cell that is unmeasured at the current `B` is force-explored
+///   (smallest `k` first) before the controller exploits; every `EXPLORE_EVERY`-th round re-measures
+///   the runner-up so stale cells refresh (only every `8 * EXPLORE_EVERY`-th when it scores below
+///   60% of the best).
+///
+/// One `k` is shared by all sequences of a round (the first `pick` of a round decides; a round ends
+/// at its verify or plain step, or when a sequence drafts twice). `k = 0` means "do not draft":
+/// the engine then runs the round as a plain decode, so spec never costs more than it earns.
 /// `TLLM_DFLASH_K` caps `k` (default: drafter block_size - 1 = 15); `TLLM_DFLASH_ADAPTIVE=0`
 /// always drafts `min(engine max, TLLM_DFLASH_K)`.
 struct AdaptiveK {
@@ -957,11 +995,18 @@ struct AdaptiveK {
     cap: usize,
     reach: [f64; 32],
     acc: [f64; 32],
-    draft_ms: [f64; 4],
-    verify_ms: [f64; 4],
-    seen: [bool; 4],
-    /// Samples per bucket; the first `WARMUP` are dropped (eager warm-up + graph capture).
-    visits: [u32; 4],
+    /// Per-sequence draft wall time by draft length.
+    draft: [CostCell; AK_MAX_K + 1],
+    /// `verify[b * (AK_MAX_K + 1) + k]`: wall time of a verify of `b` sequences x `k` drafts
+    /// (`k = 0`: plain batched decode of `b` sequences).
+    verify: Vec<CostCell>,
+    /// Batch size of the last verify / plain step (the batch the next round most likely has).
+    batch: usize,
+    /// Decision of the open round (`None` = no round open), its sequences, and its drafts.
+    round_k: Option<usize>,
+    round_seqs: Vec<tllm_core::kv::SeqId>,
+    round_drafts: usize,
+    round_kmax: usize,
     n: u64,
     last_k: usize,
 }
@@ -973,7 +1018,7 @@ impl AdaptiveK {
     const WARMUP: u32 = 2;
 
     fn new(block_size: usize) -> Self {
-        let max_k = block_size.saturating_sub(1).clamp(1, 31);
+        let max_k = block_size.saturating_sub(1).clamp(1, AK_MAX_K);
         let cap =
             std::env::var("TLLM_DFLASH_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(max_k).clamp(1, max_k);
         let on = std::env::var("TLLM_DFLASH_ADAPTIVE").map_or(true, |v| v != "0");
@@ -982,16 +1027,21 @@ impl AdaptiveK {
             cap,
             reach: [0.0; 32],
             acc: [0.0; 32],
-            draft_ms: [0.0; 4],
-            verify_ms: [0.0; 4],
-            seen: [false; 4],
-            visits: [0; 4],
+            draft: [CostCell::default(); AK_MAX_K + 1],
+            verify: vec![CostCell::default(); (AK_MAX_B + 1) * (AK_MAX_K + 1)],
+            batch: 1,
+            round_k: None,
+            round_seqs: Vec::new(),
+            round_drafts: 0,
+            round_kmax: 0,
             n: 0,
             last_k: 0,
         }
     }
 
-    /// Record one scored draft: positions `0..accepted` accepted, position `accepted` rejected.
+    /// Record one scored draft: positions `0..accepted` accepted, position `accepted` rejected,
+    /// later positions never verified. `acc[i] / reach[i]` is therefore the conditional rate
+    /// `P(accept i | accepted 0..i)` the survival product expects (not the marginal rate).
     fn observe(&mut self, drafted: usize, accepted: usize) {
         for i in 0..drafted.min(32) {
             if i > accepted {
@@ -1009,20 +1059,47 @@ impl AdaptiveK {
         }
     }
 
-    fn note_cost(&mut self, k: usize, draft_ms: f64, verify_ms: f64) {
-        let b = spec_bucket(k);
-        self.visits[b] = self.visits[b].saturating_add(1);
-        if self.visits[b] <= Self::WARMUP {
+    fn cell(&mut self, b: usize, k: usize) -> Option<&mut CostCell> {
+        ((1..=AK_MAX_B).contains(&b) && k <= AK_MAX_K).then(|| &mut self.verify[b * (AK_MAX_K + 1) + k])
+    }
+
+    fn close_round(&mut self) {
+        self.round_k = None;
+        self.round_seqs.clear();
+        self.round_drafts = 0;
+        self.round_kmax = 0;
+    }
+
+    /// One drafter call of `len` tokens took `ms`.
+    fn note_draft(&mut self, len: usize, ms: f64) {
+        if len == 0 || len > AK_MAX_K {
             return;
         }
-        let ew = |old: f64, new: f64, seen: bool| if seen { 0.8 * old + 0.2 * new } else { new };
-        if draft_ms > 0.0 {
-            self.draft_ms[b] = ew(self.draft_ms[b], draft_ms, self.seen[b]);
+        self.draft[len].add(ms);
+        self.round_drafts += 1;
+        self.round_kmax = self.round_kmax.max(len);
+    }
+
+    /// A verify of `items` sequences / `rows` rows took `ms`. Recorded only when every sequence of
+    /// the round drafted the same `k` (rows = `items * (k + 1)`), so a cell is one shape.
+    fn note_verify(&mut self, items: usize, rows: usize, ms: f64) {
+        let k = self.round_kmax;
+        if items > 0 && k > 0 && self.round_drafts == items && rows == items * (k + 1) {
+            if let Some(c) = self.cell(items, k) {
+                c.add(ms);
+            }
         }
-        if verify_ms > 0.0 {
-            self.verify_ms[b] = ew(self.verify_ms[b], verify_ms, self.seen[b] && self.verify_ms[b] > 0.0);
-            self.seen[b] = true;
+        self.batch = items.max(1);
+        self.close_round();
+    }
+
+    /// A plain decode step of `b` single-token rows took `ms` (the `k = 0` cost).
+    fn note_plain(&mut self, b: usize, ms: f64) {
+        if let Some(c) = self.cell(b, 0) {
+            c.add(ms);
         }
+        self.batch = b.max(1);
+        self.close_round();
     }
 
     /// Expected emitted tokens of a `k`-token draft: `1 + sum_i prod_{j <= i} a_j`.
@@ -1043,57 +1120,105 @@ impl AdaptiveK {
         e
     }
 
-    fn cost(&self, b: usize) -> Option<f64> {
-        let known = |i: usize| self.seen[i].then(|| self.draft_ms[i] + self.verify_ms[i]);
-        if let Some(c) = known(b) {
-            return Some(c);
+    /// Measured wall time of a round of `b` sequences drafting `k` tokens each.
+    fn cost(&self, b: usize, k: usize) -> Option<f64> {
+        if b == 0 || b > AK_MAX_B || k > AK_MAX_K {
+            return None;
         }
-        (1..4).find_map(|d| known(b.saturating_sub(d)).or_else(|| known((b + d).min(3))))
+        let v = self.verify[b * (AK_MAX_K + 1) + k].get()?;
+        if k == 0 {
+            return Some(v);
+        }
+        Some(b as f64 * self.draft[k].get()? + v)
     }
 
-    /// Draft length for an engine budget of `max_draft` tokens.
-    fn pick(&mut self, max_draft: usize) -> usize {
+    /// Draft length for sequence `seq` with an engine budget of `max_draft` tokens.
+    fn pick(&mut self, seq: tllm_core::kv::SeqId, max_draft: usize) -> usize {
         let hi = max_draft.min(self.cap);
-        if !self.on || hi <= 1 {
+        if !self.on || hi == 0 {
             self.last_k = hi;
             return hi;
         }
+        // The same sequence drafting again means the last round ended without a timed step.
+        if self.round_k.is_some() && self.round_seqs.contains(&seq) {
+            self.close_round();
+        }
+        let k = match self.round_k {
+            Some(k) => k,
+            None => {
+                let k = self.decide(hi);
+                self.round_k = Some(k);
+                self.last_k = k;
+                k
+            }
+        };
+        self.round_seqs.push(seq);
+        k.min(hi)
+    }
+
+    /// The round's shared draft length at the current batch size.
+    fn decide(&mut self, hi: usize) -> usize {
         self.n += 1;
-        let mut cands: Vec<usize> = SPEC_BUCKET_K.iter().copied().filter(|&k| k < hi).collect();
+        let b = self.batch.clamp(1, AK_MAX_B);
+        let mut cands: Vec<usize> = SPEC_CANDS_K.iter().copied().filter(|&k| k < hi).collect();
         cands.push(hi);
+        // Force-explore: measure every unmeasured draft length at this batch size, smallest first.
+        // (`k = 0` is measured for free by the plain steps between spec rounds.)
+        if let Some(&k) = cands.iter().find(|&&k| k > 0 && self.cost(b, k).is_none()) {
+            return k;
+        }
+        let bf = b as f64;
         let mut scored: Vec<(f64, usize)> = cands
             .iter()
-            .map(|&k| (self.cost(spec_bucket(k)).map_or(f64::INFINITY, |c| self.expected(k) / c.max(1e-3)), k))
+            .filter_map(|&k| {
+                let gain = if k == 0 { bf } else { bf * self.expected(k) };
+                self.cost(b, k).map(|c| (gain / c.max(1e-3), k))
+            })
             .collect();
-        // Nothing measured yet: start at the cap (the engine's / chart's configured depth).
-        if scored.iter().all(|s| s.0.is_infinite()) {
-            self.last_k = hi;
-            return hi;
-        }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
-        let k = if self.n.is_multiple_of(Self::EXPLORE_EVERY) && scored.len() > 1 { scored[1].1 } else { scored[0].1 };
-        self.last_k = k;
-        k
+        // Re-measure the runner-up; a clearly worse one (e.g. deep drafts at B = 8) only rarely,
+        // since each such round costs several plain steps.
+        let explore = scored.len() > 1
+            && self.n.is_multiple_of(Self::EXPLORE_EVERY)
+            && (scored[1].0 >= 0.6 * scored[0].0 || self.n.is_multiple_of(Self::EXPLORE_EVERY * 8));
+        if explore {
+            scored[1].1
+        } else {
+            scored.first().map_or(hi, |s| s.1)
+        }
     }
 
     fn describe(&self) -> String {
         let rates: Vec<String> = (0..self.cap.min(16))
             .map(|i| if self.reach[i] > 0.0 { format!("{:.2}", self.acc[i] / self.reach[i]) } else { "-".into() })
             .collect();
-        let costs: Vec<String> = (0..4)
-            .map(|b| {
-                if self.seen[b] {
-                    format!("k{}={:.1}+{:.1}ms", SPEC_BUCKET_K[b], self.draft_ms[b], self.verify_ms[b])
-                } else {
-                    format!("k{}=?", SPEC_BUCKET_K[b])
+        let b = self.batch.clamp(1, AK_MAX_B);
+        let mut ks: Vec<usize> = SPEC_CANDS_K.iter().copied().filter(|&k| k <= self.cap).collect();
+        if !ks.contains(&self.cap) {
+            ks.push(self.cap);
+        }
+        let costs: Vec<String> = ks
+            .iter()
+            .map(|&k| {
+                let v = self.verify[b * (AK_MAX_K + 1) + k].get();
+                match (k, v, self.draft[k].get()) {
+                    (0, Some(v), _) => format!("k0={v:.1}ms"),
+                    (_, Some(v), Some(d)) => {
+                        format!(
+                            "k{k}={b}x{d:.1}+{v:.1}ms ({:.2} tok/ms)",
+                            b as f64 * self.expected(k) / (b as f64 * d + v)
+                        )
+                    }
+                    _ => format!("k{k}=?"),
                 }
             })
             .collect();
         format!(
-            "adaptive {} cap {} last_k {} pos-accept [{}] cost [{}]",
+            "adaptive {} cap {} last_k {} B {} pos-accept [{}] cost@B [{}]",
             self.on,
             self.cap,
             self.last_k,
+            b,
             rates.join(" "),
             costs.join(" ")
         )
@@ -1838,19 +1963,22 @@ impl MuseGlimmerTpBackend {
         Ok(())
     }
 
-    fn note_verify(&mut self, rows: usize, t0: std::time::Instant) {
+    fn note_verify(&mut self, items: usize, rows: usize, t0: std::time::Instant) {
         if let Some(df) = self.dflash.as_mut() {
             let ms = t0.elapsed().as_secs_f64() * 1e3;
             df.stats.verifies += 1;
             df.stats.verify_rows += rows as u64;
             df.stats.verify_ms += ms;
-            if let Some((k, d_ms)) = df.stats.pending_draft.take() {
-                if rows == k + 1 {
-                    if let Some(ad) = df.stats.adaptive.as_mut() {
-                        ad.note_cost(k, d_ms, ms);
-                    }
-                }
+            if let Some(ad) = df.stats.adaptive.as_mut() {
+                ad.note_verify(items, rows, ms);
             }
+        }
+    }
+
+    /// A plain decode step of `b` single-token rows (the `k = 0` cost of [`AdaptiveK`]).
+    fn note_plain(&mut self, b: usize, t0: std::time::Instant) {
+        if let Some(ad) = self.dflash.as_mut().and_then(|df| df.stats.adaptive.as_mut()) {
+            ad.note_plain(b, t0.elapsed().as_secs_f64() * 1e3);
         }
     }
 
@@ -3363,8 +3491,14 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
             items.len() > 1 && items.iter().all(|it| it.tokens.len() == 1 && it.start_pos > 0 && it.need_logits);
         if self.kv_pools.is_some() {
             if all_single_decode {
-                return self.forward_batched_paged_step(items, fast_greedy);
+                let t0 = std::time::Instant::now();
+                let out = self.forward_batched_paged_step(items, fast_greedy)?;
+                self.note_plain(items.len(), t0);
+                return Ok(out);
             }
+            let single_decode =
+                items.len() == 1 && items[0].tokens.len() == 1 && items[0].start_pos > 0 && items[0].need_logits;
+            let t0 = std::time::Instant::now();
             let mut out = Vec::new();
             let mut fg_idx = 0usize;
             for it in items {
@@ -3379,6 +3513,9 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
                 if it.need_logits {
                     out.push(logits.expect("need_logits step must return logits"));
                 }
+            }
+            if single_decode {
+                self.note_plain(1, t0);
             }
             return Ok(out);
         }
@@ -3403,7 +3540,10 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
             return Ok(vec![]);
         };
         df.stats.score(seq, tokens);
-        let k = df.stats.adaptive.as_mut().map_or(max_draft, |ad| ad.pick(max_draft));
+        let k = df.stats.adaptive.as_mut().map_or(max_draft, |ad| ad.pick(seq, max_draft));
+        if k == 0 {
+            return Ok(vec![]);
+        }
         let t0 = std::time::Instant::now();
         let (h, vs) = (self.cfg.hidden, self.vocab_sh);
         let (tp, output, embd0) = (&self.tp, &self.output, &self.token_embd[0]);
@@ -3427,7 +3567,9 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
             st.drafts += 1;
             st.proposed += draft.len() as u64;
             st.draft_ms += ms;
-            st.pending_draft = Some((draft.len(), ms));
+            if let Some(ad) = st.adaptive.as_mut() {
+                ad.note_draft(draft.len(), ms);
+            }
             st.last.insert(seq, (tokens.len(), draft.clone()));
             st.maybe_log();
         }
@@ -3444,7 +3586,7 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
         if self.kv_pools.is_some() {
             let t0 = std::time::Instant::now();
             let steps = self.step_paged_slice(seq, start_pos, tokens, block_table, true, true, false)?;
-            self.note_verify(tokens.len(), t0);
+            self.note_verify(1, tokens.len(), t0);
             return unpack_full_logits(steps);
         }
         let mut rows = Vec::with_capacity(tokens.len());
@@ -3465,7 +3607,7 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
         if self.kv_pools.is_some() {
             let t0 = std::time::Instant::now();
             let steps = self.step_paged_slice(seq, start_pos, tokens, block_table, true, true, true)?;
-            self.note_verify(tokens.len(), t0);
+            self.note_verify(1, tokens.len(), t0);
             return steps
                 .into_iter()
                 .map(|s| match s {
@@ -3492,10 +3634,13 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
     }
 
     fn batched_verify(&self) -> bool {
-        // When GPU-0-only `DFlash2` is attached, batched verify serializes `B` drafts on GPU 0 while
-        // GPUs 1..W-1 sit idle; plain CUDA-graphed batched decode (`b_run = 8 / 32`) is ~6x faster!
+        // With GPU-0-only `DFlash2` a batched round drafts `B` times serially on GPU 0 while GPUs
+        // 1..W-1 sit idle, so at larger `B` plain CUDA-graphed batched decode wins. `AdaptiveK`
+        // measures both per batch size and returns `k = 0` (no drafts: the engine runs the plain
+        // decode) whenever spec does not pay, so batched verify is on by default;
+        // `TLLM_DFLASH_BATCH_VERIFY=0` turns it off (spec only at B = 1).
         self.kv_pools.is_some()
-            && (self.dflash.is_none() || std::env::var("TLLM_DFLASH_BATCH_VERIFY").is_ok_and(|v| v == "1"))
+            && (self.dflash.is_none() || std::env::var("TLLM_DFLASH_BATCH_VERIFY").map_or(true, |v| v != "0"))
     }
 
     fn verify_batch(&mut self, items: &[tllm_core::engine::ForwardItem], greedy: bool) -> Result<Vec<Vec<StepLogits>>> {
@@ -3512,7 +3657,7 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
         for it in items {
             out.push(flat.by_ref().take(it.tokens.len()).collect::<Vec<_>>());
         }
-        self.note_verify(rows, t0);
+        self.note_verify(items.len(), rows, t0);
         Ok(out)
     }
 
@@ -3543,61 +3688,141 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::{spec_bucket, AdaptiveK};
+    use super::AdaptiveK;
 
     fn ak(cap: usize) -> AdaptiveK {
         let mut a = AdaptiveK::new(16);
         a.on = true;
         a.cap = cap;
-        a.visits = [AdaptiveK::WARMUP; 4];
         a
     }
 
-    #[test]
-    fn spec_buckets_match_verify_graph_rows() {
-        assert_eq!(spec_bucket(1), 0);
-        assert_eq!(spec_bucket(2), 1);
-        assert_eq!(spec_bucket(3), 1);
-        assert_eq!(spec_bucket(7), 2);
-        assert_eq!(spec_bucket(8), 3);
-        assert_eq!(spec_bucket(15), 3);
+    /// Conditional per-position acceptance `rate` at every position.
+    fn set_rate(a: &mut AdaptiveK, rate: f64) {
+        for i in 0..32 {
+            a.reach[i] = 200.0;
+            a.acc[i] = 200.0 * rate;
+        }
+    }
+
+    /// One engine round at batch `b`: every sequence picks, drafts, then one verify (or a plain
+    /// decode when the controller chose `k = 0`). Returns the round's `k`.
+    fn round(a: &mut AdaptiveK, b: usize, draft_ms: f64, verify_ms: impl Fn(usize) -> f64) -> usize {
+        let mut k = 0;
+        for s in 0..b as u64 {
+            k = a.pick(s, 15);
+            if k > 0 {
+                a.note_draft(k, draft_ms);
+            }
+        }
+        if k == 0 {
+            a.note_plain(b, verify_ms(b));
+        } else {
+            a.note_verify(b, b * (k + 1), verify_ms(b * (k + 1)));
+        }
+        k
+    }
+
+    /// Verify cost grows with rows (TP4 A5000-like: ~25 ms plain step, ~2 ms per extra row).
+    fn rows_cost(rows: usize) -> f64 {
+        25.0 + 2.0 * rows as f64
     }
 
     #[test]
-    fn adaptive_k_starts_at_cap_and_respects_engine_budget() {
+    fn observe_feeds_conditional_rates() {
         let mut a = ak(15);
-        assert_eq!(a.pick(15), 15);
-        assert_eq!(a.pick(7), 7);
-        assert_eq!(a.pick(1), 1);
+        // Half the drafts die at position 0, half are fully accepted: the conditional rate of
+        // positions >= 1 is 1.0 (every draft that reached them was accepted), not the marginal 0.5.
+        for _ in 0..50 {
+            a.observe(15, 0);
+            a.observe(15, 15);
+        }
+        assert!((a.acc[0] / a.reach[0] - 0.5).abs() < 1e-9);
+        for i in 1..15 {
+            assert_eq!(a.acc[i], a.reach[i], "position {i}");
+        }
+        // Positions after the first rejection are never verified, so they are not counted.
+        let mut b = ak(15);
+        b.observe(15, 3);
+        assert_eq!(&b.reach[..5], &[1.0, 1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(&b.acc[..5], &[1.0, 1.0, 1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn adaptive_k_force_explores_small_k_first() {
+        let mut a = ak(15);
+        set_rate(&mut a, 0.9);
+        let mut seen = Vec::new();
+        for _ in 0..4 * (AdaptiveK::WARMUP as usize + 1) {
+            seen.push(round(&mut a, 1, 15.0, rows_cost));
+        }
+        // Every candidate gets real measurements (WARMUP + 1 samples each), smallest first.
+        let per = AdaptiveK::WARMUP as usize + 1;
+        let want: Vec<usize> = [1, 3, 7, 15].iter().flat_map(|&k| std::iter::repeat_n(k, per)).collect();
+        assert_eq!(seen, want);
+        for k in [1, 3, 7, 15] {
+            assert!(a.cost(1, k).is_some(), "k{k} unmeasured");
+        }
+        // A new batch size is explored on its own, since its costs differ.
+        a.note_plain(3, rows_cost(3));
+        assert_eq!(a.pick(100, 15), 1);
+    }
+
+    #[test]
+    fn adaptive_k_goes_to_15_at_b1_with_high_acceptance() {
+        let mut a = ak(15);
+        set_rate(&mut a, 0.95);
+        let ks: Vec<usize> = (0..200).map(|_| round(&mut a, 1, 15.0, rows_cost)).collect();
+        let tail = &ks[150..];
+        assert!(tail.iter().filter(|&&k| k == 15).count() >= tail.len() - 3, "{tail:?}");
+    }
+
+    #[test]
+    fn adaptive_k_shrinks_at_b3_when_verify_cost_grows_with_rows() {
+        let mut a = ak(15);
+        set_rate(&mut a, 0.7);
+        // Plain decode at B = 3 measured by the steps before the first spec round.
+        for _ in 0..3 {
+            a.note_plain(3, rows_cost(3));
+        }
+        let ks: Vec<usize> = (0..200).map(|_| round(&mut a, 3, 15.0, rows_cost)).collect();
+        let tail = &ks[150..];
+        assert!(tail.iter().all(|&k| k < 15), "{tail:?}");
+        let modal = (0..=15).max_by_key(|k| tail.iter().filter(|&x| x == k).count()).unwrap();
+        assert!(modal <= 3, "{tail:?}");
+        // The same acceptance at B = 1 still drafts deep.
+        let mut b = ak(15);
+        set_rate(&mut b, 0.7);
+        let ks: Vec<usize> = (0..200).map(|_| round(&mut b, 1, 15.0, rows_cost)).collect();
+        assert!(ks[150..].iter().filter(|&&k| k >= 3).count() > 40, "{:?}", &ks[150..]);
+    }
+
+    #[test]
+    fn adaptive_k_respects_engine_budget_and_off_switch() {
+        let mut a = ak(15);
+        assert_eq!(a.pick(1, 7), 1);
+        assert_eq!(a.pick(2, 0), 0);
         let mut off = ak(15);
         off.on = false;
         off.cap = 9;
-        assert_eq!(off.pick(15), 9);
+        assert_eq!(off.pick(1, 15), 9);
+        assert_eq!(off.pick(1, 4), 4);
     }
 
     #[test]
-    fn adaptive_k_grows_to_15_on_high_acceptance_and_shrinks_on_low() {
-        let mut hi = ak(15);
-        hi.note_cost(15, 15.0, 40.0);
-        hi.note_cost(7, 12.0, 38.0);
-        hi.note_cost(3, 10.0, 36.0);
-        for _ in 0..200 {
-            hi.observe(15, 15);
+    fn adaptive_k_shares_one_k_per_round() {
+        let mut a = ak(15);
+        set_rate(&mut a, 0.95);
+        for _ in 0..100 {
+            round(&mut a, 3, 15.0, rows_cost);
         }
-        hi.n = 1;
-        assert_eq!(hi.pick(15), 15);
-
-        let mut lo = ak(15);
-        lo.note_cost(15, 15.0, 40.0);
-        lo.note_cost(7, 12.0, 38.0);
-        lo.note_cost(3, 10.0, 30.0);
-        lo.note_cost(1, 9.0, 28.0);
-        for _ in 0..200 {
-            lo.observe(15, 0);
-        }
-        lo.n = 1;
-        assert_eq!(lo.pick(15), 1);
-        assert!(lo.expected(15) < 1.1);
-        assert!(hi.expected(15) > 14.0);
+        let k0 = a.pick(0, 15);
+        assert_eq!(a.pick(1, 15), k0);
+        assert_eq!(a.pick(2, 15), k0);
+        // A per-sequence engine budget clamps that sequence only.
+        assert_eq!(a.pick(3, 1), k0.min(1));
+        // The same sequence drafting again opens a new round.
+        a.pick(0, 15);
+        assert_eq!(a.round_seqs, vec![0]);
     }
 }

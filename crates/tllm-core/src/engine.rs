@@ -636,6 +636,9 @@ struct StepProfile {
     pre_ms: f64,
     sampled: u64,
     emit_ms: f64,
+    /// Chained speculative rounds run after the step's emit (B = 1 loop and batched rounds);
+    /// timed inside the emit window but reported apart so `emit+sample` is host sampling only.
+    spec_ms: f64,
     /// Host time scheduling and building the step's inputs (on the critical path when sync).
     sched_ms: f64,
     wall: Option<std::time::Instant>,
@@ -664,7 +667,7 @@ impl StepProfile {
         let d = self.dec_steps.max(1) as f64;
         let p = self.pre_steps.max(1) as f64;
         tracing::info!(
-            "step-profile: {} steps in {:.0} ms | decode {} steps avg B={:.1} {:.2} ms/step ({:.0} tok/s) | prefill {} steps {:.0} tok/step {:.2} ms/step ({:.0} tok/s) | emit+sample {:.2} ms/step ({} sampled) | schedule+prepare {:.3} ms/step",
+            "step-profile: {} steps in {:.0} ms | decode {} steps avg B={:.1} {:.2} ms/step ({:.0} tok/s) | prefill {} steps {:.0} tok/step {:.2} ms/step ({:.0} tok/s) | emit+sample {:.2} ms/step ({} sampled) | spec rounds {:.2} ms/step | schedule+prepare {:.3} ms/step",
             self.steps,
             wall,
             self.dec_steps,
@@ -675,8 +678,9 @@ impl StepProfile {
             self.pre_tok as f64 / p,
             self.pre_ms / p,
             self.pre_tok as f64 / (self.pre_ms / 1e3).max(1e-9),
-            self.emit_ms / self.steps.max(1) as f64,
+            (self.emit_ms - self.spec_ms).max(0.0) / self.steps.max(1) as f64,
             self.sampled,
+            self.spec_ms / self.steps.max(1) as f64,
             self.sched_ms / self.steps.max(1) as f64,
         );
         *self = StepProfile::default();
@@ -1165,6 +1169,7 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                     continue;
                 }
                 let t_emit = std::time::Instant::now();
+                let mut spec_ms = 0.0f64;
                 let n_dec = decode_items.len();
                 let n_pre_tok: usize = prefill_items.iter().map(|i| i.tokens.len()).sum();
                 let n_sampled = decode_greedy.iter().chain(prefill_greedy.iter()).filter(|&&g| !g).count();
@@ -1207,6 +1212,7 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                     // the microsecond any second request arrives!
                     let mut spec_rounds = 0usize;
                     let use_greedy_spec = is_fast_greedy(true, c);
+                    let t_spec = std::time::Instant::now();
                     while !stop
                         && !at_max
                         && spec_rounds < 256
@@ -1364,6 +1370,9 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                         }
                     }
 
+                    if spec_rounds > 0 {
+                        spec_ms += t_spec.elapsed().as_secs_f64() * 1e3;
+                    }
                     let generated = c.tokens.len() - c.prompt_len;
                     let stop = c.tokens.last().is_some_and(|t| c.req.stop_token_ids.contains(t));
                     if stop || at_max || generated >= c.req.max_tokens {
@@ -1394,6 +1403,7 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                     && sched.running() == n_dec
                     && decode_items.iter().all(|it| seqs.get(&it.seq).is_none_or(|c| c.grammar.is_none()));
                 let mut spec_rounds = 0usize;
+                let t_spec = std::time::Instant::now();
                 while all_decoding && spec_rounds < 256 {
                     if pending_cmd.is_none() {
                         pending_cmd = rx.try_recv().ok();
@@ -1411,8 +1421,12 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                         SpecRound::NoDrafts | SpecRound::Failed => break,
                     }
                 }
+                if all_decoding {
+                    spec_ms += t_spec.elapsed().as_secs_f64() * 1e3;
+                }
                 if prof_every > 0 {
                     prof.add(n_dec, dec_ms, n_pre_tok, pre_ms, n_sampled, t_emit.elapsed().as_secs_f64() * 1e3);
+                    prof.spec_ms += spec_ms;
                     prof.sched_ms += sched_ms;
                     if prof.steps >= prof_every {
                         prof.report_and_reset();

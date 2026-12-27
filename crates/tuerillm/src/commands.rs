@@ -655,6 +655,12 @@ fn runtime_from(
     let eff_max_batch = (if m.max_batch_tokens > 0 { m.max_batch_tokens } else { c.engine.max_batch_tokens }) as usize;
     let eff_max_seqs = (if m.max_seqs > 0 { m.max_seqs } else { c.engine.max_seqs }) as usize;
     let sched_policy = tllm_core::scheduler::SchedulePolicy::parse(&c.engine.schedule_policy);
+    // TP `MuseGlimmer` + `DFlash2`: batched spec rounds inside the step by default. Its `AdaptiveK`
+    // controller measures plain decode vs draft+verify per batch size and drafts nothing (plain
+    // decode) when spec does not pay, so B = 2..spec_max_batch is safe; production always has
+    // background sequences, so B = 1-only spec would never run. `TLLM_SPEC_IN_STEP=0` opts out.
+    let spec_in_step = c.engine.spec_in_step
+        || (spec.arch == tllm_core::arch::Arch::MuseGlimmer && model_spec_tokens > 0 && !single_gpu_glimmer);
     let replicas = backends
         .into_iter()
         .enumerate()
@@ -672,7 +678,7 @@ fn runtime_from(
                     schedule_policy: sched_policy,
                     fixed_spec_block: is_fixed_model_spec,
                     async_scheduling: c.engine.async_scheduling,
-                    spec_in_step: c.engine.spec_in_step,
+                    spec_in_step,
                     long_prefill_token_threshold: c.engine.long_prefill_token_threshold as usize,
                 },
                 &format!("{}-{i}", m.name),
