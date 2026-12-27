@@ -519,6 +519,266 @@ mod kernels {
         [d0, d1, d2, d3]
     }
 
+    /// Fully unroll a `0..lim` loop (`lim <= 8`, a constant) so per-iteration array indices are
+    /// compile-time constants and accumulator arrays stay in registers (LLVM's unroller gives up
+    /// on the larger nested `RT × NT × 4` nests and spills them to local memory otherwise).
+    #[cfg(feature = "mma")]
+    macro_rules! unroll8 {
+        ($v:ident, $lim:expr, $body:block) => {{
+            { let $v: usize = 0; if $v < $lim $body }
+            { let $v: usize = 1; if $v < $lim $body }
+            { let $v: usize = 2; if $v < $lim $body }
+            { let $v: usize = 3; if $v < $lim $body }
+            { let $v: usize = 4; if $v < $lim $body }
+            { let $v: usize = 5; if $v < $lim $body }
+            { let $v: usize = 6; if $v < $lim $body }
+            { let $v: usize = 7; if $v < $lim $body }
+        }};
+    }
+
+    /// Load one `m16n8k32` int8 A-fragment pair for weight row `wrow` at K-block `blk`:
+    /// returns `(k = tig*4..+3, k = 16 + tig*4..+3)` packed s8 words and the block's f32 scale.
+    /// `Q8_0 (8)`: 34-byte blocks `{f16 d, i8[32]}`; `MXFP4 (39)`: 17-byte `{e8m0, nibbles[16]}`
+    /// expanded to exact `2 × E2M1` int8 with scale `d / 2`.
+    #[cfg(feature = "mma")]
+    #[inline(always)]
+    unsafe fn w8a8_load_a(wrow: *const u8, blk: usize, tig: u32, ty: u32) -> (u32, u32, f32) {
+        if ty == 39 {
+            let wb = wrow.add(blk * 17);
+            let raw = ld_u32_unaligned_nc(wb.add(1 + (tig as usize) * 4));
+            (
+                mxfp4_pack4_x2_from_low_nibbles(raw & 0x0f0f_0f0f),
+                mxfp4_pack4_x2_from_low_nibbles((raw >> 4) & 0x0f0f_0f0f),
+                0.5 * math::e8m0_to_f32(*wb),
+            )
+        } else {
+            let wb = wrow.add(blk * 34);
+            (
+                ld_u32_b2_nc(wb.add(2 + (tig as usize) * 4)),
+                ld_u32_b2_nc(wb.add(18 + (tig as usize) * 4)),
+                ld_nc_f16_as_f32(wb),
+            )
+        }
+    }
+
+    /// W8A8 int8 tensor-core GEMM core: `y[m, n_out] = x[m, n_in] · Wᵀ` with `Q8_0` / `MXFP4`
+    /// weights and `ActQ8` (40-byte `{f32 d, i32 sum, i8[32]}`) pre-quantized activations.
+    ///
+    /// Orientation is swapped versus a classic GEMM: the WEIGHT rows are the `mma` M side
+    /// (16 output features per tile) and the TOKENS are the N side (8 per tile), so one weight
+    /// fragment, loaded straight from global memory exactly once, feeds `NT` token tiles. That
+    /// makes small-batch decode (`m = 9..64`) read each weight once at near-GEMV bandwidth while
+    /// the math runs on int8 tensor cores, and large `m` reuse each fragment `NT` times.
+    ///
+    /// CTA = 8 warps. Warp `w` owns row group `w % RG` (`RT` row tiles of 16) and K-split slice
+    /// `w / RG` of `KS = 8 / RG` (interleaved by 32-wide block so neighbouring warps read
+    /// neighbouring bytes); split-K partials are reduced through shared memory.
+    /// Launch: `block = (256, 1, 1)`, `grid = (ceil(n_out / (RG*RT*16)), ceil(m / (NT*8)), 1)`.
+    #[cfg(feature = "mma")]
+    #[inline(always)]
+    unsafe fn w8a8_mma_core<const RG: u32, const RT: usize, const NT: usize>(
+        y: *mut f32,
+        w: *const u8,
+        x_act: *const u8,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+        ty: u32,
+        red: *mut f32,
+    ) {
+        let ks_n: u32 = 8 / RG;
+        let tid = _thread_idx_x() as u32;
+        let wid = tid >> 5;
+        let lane = tid & 31;
+        let group = lane >> 2;
+        let tig = lane & 3;
+        let rg = wid % RG;
+        let ks = wid / RG;
+        let rows_cta = RG * (RT as u32) * 16;
+        let row_base = _block_idx_x() as u32 * rows_cta + rg * (RT as u32) * 16;
+        let tok_base = _block_idx_y() as u32 * (NT as u32) * 8;
+        let nblk = (n_in >> 5) as usize;
+        let row_bytes = if ty == 39 { nblk * 17 } else { nblk * 34 };
+
+        // Per row-tile weight row pointers (clamped to row 0 when out of range; masked below).
+        let mut wlo = [w; RT];
+        let mut whi = [w; RT];
+        let mut vlo = [false; RT];
+        let mut vhi = [false; RT];
+        unroll8!(rt, RT, {
+            let r_lo = row_base + (rt as u32) * 16 + group;
+            let r_hi = r_lo + 8;
+            vlo[rt] = r_lo < n_out;
+            vhi[rt] = r_hi < n_out;
+            if vlo[rt] {
+                wlo[rt] = w.add(r_lo as usize * row_bytes);
+            }
+            if vhi[rt] {
+                whi[rt] = w.add(r_hi as usize * row_bytes);
+            }
+        });
+        // Per token-tile activation row pointers: B operand row (`group`) + the two scale rows.
+        let stride = nblk * 40;
+        let mut xb = [x_act; NT];
+        let mut vb = [false; NT];
+        let mut xs0 = [x_act; NT];
+        let mut xs1 = [x_act; NT];
+        let mut vs0 = [false; NT];
+        let mut vs1 = [false; NT];
+        unroll8!(nt, NT, {
+            let tb = tok_base + (nt as u32) * 8;
+            let t_b = tb + group;
+            let t_0 = tb + tig * 2;
+            vb[nt] = t_b < m;
+            vs0[nt] = t_0 < m;
+            vs1[nt] = t_0 + 1 < m;
+            if vb[nt] {
+                xb[nt] = x_act.add(t_b as usize * stride);
+            }
+            if vs0[nt] {
+                xs0[nt] = x_act.add(t_0 as usize * stride);
+            }
+            if vs1[nt] {
+                xs1[nt] = x_act.add((t_0 + 1) as usize * stride);
+            }
+        });
+
+        let mut acc = [[[0.0f32; 4]; NT]; RT];
+        let mut blk = ks as usize;
+        let kstep = ks_n as usize;
+        while blk < nblk {
+            let mut a = [[0u32; 4]; RT];
+            let mut sw = [[0.0f32; 2]; RT];
+            unroll8!(rt, RT, {
+                if vlo[rt] {
+                    let (lo0, lo1, d) = w8a8_load_a(wlo[rt], blk, tig, ty);
+                    a[rt][0] = lo0;
+                    a[rt][2] = lo1;
+                    sw[rt][0] = d;
+                }
+                if vhi[rt] {
+                    let (hi0, hi1, d) = w8a8_load_a(whi[rt], blk, tig, ty);
+                    a[rt][1] = hi0;
+                    a[rt][3] = hi1;
+                    sw[rt][1] = d;
+                }
+            });
+            let boff = blk * 40;
+            unroll8!(nt, NT, {
+                let (b0, b1) = if vb[nt] {
+                    let p = xb[nt].add(boff + 8 + (tig as usize) * 4);
+                    (ld_nc_u32(p), ld_nc_u32(p.add(16)))
+                } else {
+                    (0, 0)
+                };
+                let sx0 = if vs0[nt] { ld_nc_f32(xs0[nt].add(boff)) } else { 0.0 };
+                let sx1 = if vs1[nt] { ld_nc_f32(xs1[nt].add(boff)) } else { 0.0 };
+                unroll8!(rt, RT, {
+                    let d = mma_m16n8k32_s8(a[rt], [b0, b1]);
+                    let acc_t = &mut acc[rt][nt];
+                    acc_t[0] += (d[0] as f32) * (sw[rt][0] * sx0);
+                    acc_t[1] += (d[1] as f32) * (sw[rt][0] * sx1);
+                    acc_t[2] += (d[2] as f32) * (sw[rt][1] * sx0);
+                    acc_t[3] += (d[3] as f32) * (sw[rt][1] * sx1);
+                });
+            });
+            blk += kstep;
+        }
+
+        // Split-K reduction through shared memory: warps `ks >= 1` park partials, `ks == 0` sums.
+        if ks_n > 1 {
+            if ks > 0 {
+                unroll8!(rt, RT, {
+                    unroll8!(nt, NT, {
+                        unroll8!(i, 4, {
+                            let idx =
+                                (((((ks - 1) * RG + rg) as usize * RT + rt) * NT + nt) * 4 + i) * 32 + lane as usize;
+                            *red.add(idx) = acc[rt][nt][i];
+                        });
+                    });
+                });
+            }
+            _syncthreads();
+            if ks > 0 {
+                return;
+            }
+            let mut kk = 1u32;
+            while kk < ks_n {
+                unroll8!(rt, RT, {
+                    unroll8!(nt, NT, {
+                        unroll8!(i, 4, {
+                            let idx =
+                                (((((kk - 1) * RG + rg) as usize * RT + rt) * NT + nt) * 4 + i) * 32 + lane as usize;
+                            acc[rt][nt][i] += *red.add(idx);
+                        });
+                    });
+                });
+                kk += 1;
+            }
+        }
+
+        unroll8!(rt, RT, {
+            let r_lo = row_base + (rt as u32) * 16 + group;
+            unroll8!(nt, NT, {
+                let t0 = tok_base + (nt as u32) * 8 + tig * 2;
+                let v = acc[rt][nt];
+                if r_lo < n_out {
+                    if t0 < m {
+                        *y.add(t0 as usize * n_out as usize + r_lo as usize) = v[0];
+                    }
+                    if t0 + 1 < m {
+                        *y.add((t0 + 1) as usize * n_out as usize + r_lo as usize) = v[1];
+                    }
+                }
+                if r_lo + 8 < n_out {
+                    if t0 < m {
+                        *y.add(t0 as usize * n_out as usize + (r_lo + 8) as usize) = v[2];
+                    }
+                    if t0 + 1 < m {
+                        *y.add((t0 + 1) as usize * n_out as usize + (r_lo + 8) as usize) = v[3];
+                    }
+                }
+            });
+        });
+    }
+
+    macro_rules! w8a8_kernel {
+        ($name:ident, $rg:expr, $rt:expr, $nt:expr) => {
+            /// See [`w8a8_mma_core`]. Launch `block = 256`,
+            /// `grid = (ceil(n_out / (RG*RT*16)), ceil(m / (NT*8)), 1)`.
+            #[cfg(feature = "mma")]
+            #[no_mangle]
+            pub unsafe extern "ptx-kernel" fn $name(
+                y: *mut f32,
+                w: *const u8,
+                x_act: *const u8,
+                m: u32,
+                n_in: u32,
+                n_out: u32,
+                ty: u32,
+            ) {
+                let sm_ptr: u64;
+                core::arch::asm!(
+                    ".shared .align 16 .b8 tllm_w8a8_smem[32768];",
+                    "cvta.shared.u64 {0}, tllm_w8a8_smem;",
+                    out(reg64) sm_ptr,
+                );
+                w8a8_mma_core::<{ $rg }, { $rt }, { $nt }>(y, w, x_act, m, n_in, n_out, ty, sm_ptr as *mut f32);
+            }
+        };
+    }
+    // Decode / small batch: 16 rows per CTA, K split 8 ways across the warps.
+    w8a8_kernel!(gemm_w8a8_r16_t8, 1, 1, 1);
+    w8a8_kernel!(gemm_w8a8_r16_t16, 1, 1, 2);
+    w8a8_kernel!(gemm_w8a8_r16_t32, 1, 1, 4);
+    w8a8_kernel!(gemm_w8a8_r16_t64, 1, 1, 8);
+    // Medium: 32 rows (2 row groups × 1 tile), K split 4 ways.
+    w8a8_kernel!(gemm_w8a8_r32_t64, 2, 1, 8);
+    // Prefill: 128 rows (4 row groups × 2 tiles), K split 2 ways, 64 tokens per CTA.
+    w8a8_kernel!(gemm_w8a8_r128_t64, 4, 2, 8);
+    // Prefill, no split-K: 256 rows (8 row groups × 2 tiles), 32 tokens per CTA.
+    w8a8_kernel!(gemm_w8a8_r256_t32, 8, 2, 4);
+
     /// Native Ampere/Ada (`sm_80+`) `i8mm` INT8 Tensor-Core `64×64×32` GEMM (`mma.sync.aligned.m16n8k32.s32.s8.s8.s32`)
     /// for `Q8_0 (8)` and `MXFP4 (39)` (`n_in % 32 == 0`).
     /// - Quantizes `x[64, 32]` to symmetric `s8` + `f32` scale on the fly in registers (zero extra launches or VRAM!).
@@ -2892,6 +3152,24 @@ mod kernels {
     // ==================================================================================
     // Multi-bit GGUF Kernels (`dp4a` + universal GGUF GEMV / batched b8 / reg GEMM / gather)
     // ==================================================================================
+
+    /// Gated FFN activation in place: `gate[i] = act(gate[i]) * up[i]` for `n` elements.
+    /// `act_kind`: `0 = silu`, `1 = gelu_tanh`, `2 = sqrelu` (same codes as the fused b8 kernel).
+    /// Launch: 1-D, `block = 256`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gated_act_mul_f32(gate: *mut f32, up: *const f32, n: u32, act_kind: u32) {
+        let i = gid();
+        if i >= n {
+            return;
+        }
+        let g = *gate.add(i as usize);
+        let a = match act_kind {
+            1 => math::gelu_tanh_one(g),
+            2 => math::squared_relu_clamped_one(g, 0.0),
+            _ => math::silu_one(g),
+        };
+        *gate.add(i as usize) = a * *up.add(i as usize);
+    }
 
     /// Quantize `n_blocks` 32-element slices of `x` into 40-byte `ActQ8` blocks:
     /// `[d: f32 (0..4), sum_q: i32 (4..8), qs: [i8; 32] (8..40)]`.

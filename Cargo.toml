@@ -50,6 +50,12 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
+# Fast-iteration optimized build for on-GPU benchmarking (`cargo build --profile fast`).
+[profile.fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+
 [profile.dev]
 debug = 0
 

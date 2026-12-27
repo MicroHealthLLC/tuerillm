@@ -288,6 +288,63 @@ pub struct EngineOptions {
     pub model_spec_tokens: usize,
 }
 
+/// `TLLM_STEP_PROFILE=N`: every N engine steps, log where the step time went (decode forward,
+/// prefill forward, host sampling + emit) so serving bottlenecks are measured, not guessed.
+#[derive(Default)]
+struct StepProfile {
+    steps: u64,
+    dec_steps: u64,
+    dec_seqs: u64,
+    dec_ms: f64,
+    pre_steps: u64,
+    pre_tok: u64,
+    pre_ms: f64,
+    sampled: u64,
+    emit_ms: f64,
+    wall: Option<std::time::Instant>,
+}
+
+impl StepProfile {
+    fn add(&mut self, n_dec: usize, dec_ms: f64, n_pre_tok: usize, pre_ms: f64, sampled: usize, emit_ms: f64) {
+        self.wall.get_or_insert_with(std::time::Instant::now);
+        self.steps += 1;
+        if n_dec > 0 {
+            self.dec_steps += 1;
+            self.dec_seqs += n_dec as u64;
+            self.dec_ms += dec_ms;
+        }
+        if n_pre_tok > 0 {
+            self.pre_steps += 1;
+            self.pre_tok += n_pre_tok as u64;
+            self.pre_ms += pre_ms;
+        }
+        self.sampled += sampled as u64;
+        self.emit_ms += emit_ms;
+    }
+
+    fn report_and_reset(&mut self) {
+        let wall = self.wall.map(|w| w.elapsed().as_secs_f64() * 1e3).unwrap_or(0.0);
+        let d = self.dec_steps.max(1) as f64;
+        let p = self.pre_steps.max(1) as f64;
+        tracing::info!(
+            "step-profile: {} steps in {:.0} ms | decode {} steps avg B={:.1} {:.2} ms/step ({:.0} tok/s) | prefill {} steps {:.0} tok/step {:.2} ms/step ({:.0} tok/s) | emit+sample {:.2} ms/step ({} sampled)",
+            self.steps,
+            wall,
+            self.dec_steps,
+            self.dec_seqs as f64 / d,
+            self.dec_ms / d,
+            self.dec_seqs as f64 / (self.dec_ms / 1e3).max(1e-9),
+            self.pre_steps,
+            self.pre_tok as f64 / p,
+            self.pre_ms / p,
+            self.pre_tok as f64 / (self.pre_ms / 1e3).max(1e-9),
+            self.emit_ms / self.steps.max(1) as f64,
+            self.sampled,
+        );
+        *self = StepProfile::default();
+    }
+}
+
 /// Start the engine thread for a backend.
 pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> EngineHandle {
     let info = backend.info();
@@ -310,6 +367,8 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
             let mut seqs: HashMap<SeqId, SeqCtx> = HashMap::new();
             let next_id = AtomicU64::new(1);
             let mut pending_cmd: Option<Cmd> = None;
+            let prof_every: u64 = std::env::var("TLLM_STEP_PROFILE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let mut prof = StepProfile::default();
             loop {
                 // Block only when idle.
                 let first = if let Some(c) = pending_cmd.take() {
@@ -463,6 +522,7 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                     prefill_items.push(it);
                 }
                 let mut ran_step = false;
+                let t_dec = std::time::Instant::now();
                 let decode_logits = if !decode_items.is_empty() {
                     match backend.forward_step(&decode_items, &decode_greedy) {
                         Ok(l) => {
@@ -484,6 +544,8 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                 } else {
                     Vec::new()
                 };
+                let dec_ms = t_dec.elapsed().as_secs_f64() * 1e3;
+                let t_pre = std::time::Instant::now();
                 let prefill_logits = if !prefill_items.is_empty() {
                     match backend.forward_step(&prefill_items, &prefill_greedy) {
                         Ok(l) => {
@@ -509,9 +571,14 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                 } else {
                     Vec::new()
                 };
+                let pre_ms = t_pre.elapsed().as_secs_f64() * 1e3;
                 if !ran_step {
                     continue;
                 }
+                let t_emit = std::time::Instant::now();
+                let n_dec = decode_items.len();
+                let n_pre_tok: usize = prefill_items.iter().map(|i| i.tokens.len()).sum();
+                let n_sampled = decode_greedy.iter().chain(prefill_greedy.iter()).filter(|&&g| !g).count();
                 st.steps.fetch_add(1, Ordering::Relaxed);
                 let emitted_pairs = decode_items
                     .iter()
@@ -699,6 +766,12 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                         sched.finish(it.seq);
                         backend.release(it.seq);
                         seqs.remove(&it.seq);
+                    }
+                }
+                if prof_every > 0 {
+                    prof.add(n_dec, dec_ms, n_pre_tok, pre_ms, n_sampled, t_emit.elapsed().as_secs_f64() * 1e3);
+                    if prof.steps >= prof_every {
+                        prof.report_and_reset();
                     }
                 }
                 st.running.store(sched.running() as u64, Ordering::Relaxed);

@@ -68,6 +68,29 @@ fn grid_gemm_mma_tiled(m: u32, n_out: u32) -> LaunchConfig {
     }
 }
 
+/// One W8A8 int8 tensor-core GEMM tile shape (see `w8a8_mma_core` in `tllm-kernels`).
+pub struct W8a8Tile {
+    pub name: &'static str,
+    /// Output rows (weight rows) per CTA.
+    pub rows: u32,
+    /// Tokens per CTA.
+    pub toks: u32,
+}
+
+/// Every compiled W8A8 tile, in kernel-handle order.
+pub const W8A8_TILES: [W8a8Tile; 7] = [
+    W8a8Tile { name: "gemm_w8a8_r16_t8", rows: 16, toks: 8 },
+    W8a8Tile { name: "gemm_w8a8_r16_t16", rows: 16, toks: 16 },
+    W8a8Tile { name: "gemm_w8a8_r16_t32", rows: 16, toks: 32 },
+    W8a8Tile { name: "gemm_w8a8_r16_t64", rows: 16, toks: 64 },
+    W8a8Tile { name: "gemm_w8a8_r32_t64", rows: 32, toks: 64 },
+    W8a8Tile { name: "gemm_w8a8_r128_t64", rows: 128, toks: 64 },
+    W8a8Tile { name: "gemm_w8a8_r256_t32", rows: 256, toks: 32 },
+];
+
+/// `ActQ8` scratch pre-sized for 64 rows × 131072 inputs (10 MB) — every decode batch.
+const W8A8_ACT_INIT: usize = 64 * (131_072 / 32) * 40;
+
 /// Loaded common-ops kernels bound to one device/stream.
 // Some handles (older GEMM/GEMV/attn variants) are kept loaded but superseded by
 // faster paths on the hot routes; retained so every kernel stays reachable.
@@ -147,6 +170,14 @@ pub struct Kernels {
     gemm_gguf_mma: Option<CudaFunction>,
     gemm_gguf_mma_tiled: Option<CudaFunction>,
     gemm_int8_mma_tiled: Option<CudaFunction>,
+    /// W8A8 int8 tensor-core GEMMs (`sm_80+`), indexed by [`W8a8Tile`].
+    w8a8: Option<[CudaFunction; W8A8_TILES.len()]>,
+    /// Growable `ActQ8` scratch for [`Self::gemm_w8a8`] (pre-sized for `m <= 64` decode so the
+    /// hot path never reallocates; grows only for prefill chunks).
+    act_w8a8: std::sync::Mutex<CudaSlice<u8>>,
+    /// `up` projection scratch for the W8A8 route of [`Self::ffn_gate_up_dp4a_b8`] (`8 × 65536`).
+    up_w8a8: std::sync::Mutex<CudaSlice<f32>>,
+    gated_act_mul: CudaFunction,
     embed_gather_gguf: CudaFunction,
     ffn_gate_up_gguf: CudaFunction,
     ffn_gate_up_dp4a_b8: CudaFunction,
@@ -197,24 +228,32 @@ impl Kernels {
         // Ampere+ (CC ≥ 8.0) additionally gets the bf16 & int8 (`i8mm`) tensor-core GEMMs from
         // the sm_80 module. On Turing we skip it entirely and fall back cleanly.
         let (cc_major, _cc_minor) = ctx.compute_capability().unwrap_or((0, 0));
-        let (gemm_bf16_mma, gemm_gguf_mma, gemm_gguf_mma_tiled, gemm_int8_mma_tiled) = if cc_major >= 8 {
+        let (gemm_bf16_mma, gemm_gguf_mma, gemm_gguf_mma_tiled, gemm_int8_mma_tiled, w8a8) = if cc_major >= 8 {
             match ctx.load_module(Ptx::from_src(KERNELS_PTX_SM80)) {
-                Ok(m80) => (
-                    m80.load_function("gemm_bf16_f32_mma").ok(),
-                    m80.load_function("gemm_gguf_mma_f32").ok(),
-                    m80.load_function("gemm_gguf_mma_tiled_f32").ok(),
-                    m80.load_function("gemm_int8_mma_tiled_f32").ok(),
-                ),
-                Err(_) => (None, None, None, None),
+                Ok(m80) => {
+                    let w8a8: Option<Vec<CudaFunction>> =
+                        W8A8_TILES.iter().map(|t| m80.load_function(t.name).ok()).collect();
+                    (
+                        m80.load_function("gemm_bf16_f32_mma").ok(),
+                        m80.load_function("gemm_gguf_mma_f32").ok(),
+                        m80.load_function("gemm_gguf_mma_tiled_f32").ok(),
+                        m80.load_function("gemm_int8_mma_tiled_f32").ok(),
+                        w8a8.and_then(|v| v.try_into().ok()),
+                    )
+                }
+                Err(_) => (None, None, None, None, None),
             }
         } else {
-            (None, None, None, None)
+            (None, None, None, None, None)
         };
+        let w8a8 = if std::env::var("TLLM_W8A8").is_ok_and(|v| v == "0" || v == "off") { None } else { w8a8 };
 
         let stream = ctx.default_stream();
         // Persistent split-K / Split-KV partials scratch (fixed pointer, capture-safe).
         let partials = stream.alloc_zeros::<f32>(PARTIALS_CAP)?;
         let act_b8 = stream.alloc_zeros::<u8>(8 * (65536 / 32) * 40)?;
+        let act_w8a8 = std::sync::Mutex::new(stream.alloc_zeros::<u8>(W8A8_ACT_INIT)?);
+        let up_w8a8 = std::sync::Mutex::new(stream.alloc_zeros::<f32>(8 * 65536)?);
 
         Ok(Self {
             stream: stream.clone(),
@@ -286,6 +325,10 @@ impl Kernels {
             gemm_gguf_mma,
             gemm_gguf_mma_tiled,
             gemm_int8_mma_tiled,
+            w8a8,
+            act_w8a8,
+            up_w8a8,
+            gated_act_mul: f("gated_act_mul_f32")?,
             embed_gather_gguf: f("embed_gather_gguf_f32")?,
             ffn_gate_up_gguf: f("ffn_gate_up_gguf_f32")?,
             ffn_gate_up_dp4a_b8: f("ffn_gate_up_dp4a_b8_f32")?,
@@ -615,6 +658,94 @@ impl Kernels {
     /// Is the bf16 tensor-core GEMM available (GPU is Ampere+)?
     pub fn has_mma(&self) -> bool {
         self.gemm_bf16_mma.is_some()
+    }
+
+    /// True when the W8A8 int8 tensor-core GEMM can run `ty` weights at this `n_in`.
+    pub fn w8a8_supports(&self, ty: tllm_gguf::GgmlType, n_in: u32) -> bool {
+        self.w8a8.is_some()
+            && n_in.is_multiple_of(32)
+            && matches!(ty, tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::MXFP4)
+    }
+
+    /// Pick the W8A8 tile for an `m × n_out` problem: maximise SM fill for small `m` (decode),
+    /// maximise fragment reuse for large `m` (prefill). `TLLM_W8A8_TILE=<idx>` forces one.
+    pub fn w8a8_pick_tile(&self, m: u32, n_out: u32) -> usize {
+        if let Some(i) = std::env::var("TLLM_W8A8_TILE").ok().and_then(|v| v.parse::<usize>().ok()) {
+            return i.min(W8A8_TILES.len() - 1);
+        }
+        match m {
+            0..=8 => 0,
+            9..=16 => 1,
+            17..=32 => 2,
+            33..=64 => 3,
+            _ => {
+                // Prefill: big tiles once there are enough CTAs to fill the GPU.
+                let ctas_128 = n_out.div_ceil(128) * m.div_ceil(64);
+                if ctas_128 >= 256 {
+                    5
+                } else {
+                    4
+                }
+            }
+        }
+    }
+
+    /// `y[m, n_out] = x[m, n_in] · Wᵀ` on int8 tensor cores (`Q8_0` / `MXFP4` weights).
+    /// Quantizes `x` to `ActQ8` once (per-32 symmetric int8, like llama.cpp's MMQ), then runs the
+    /// swapped-orientation `mma.m16n8k32.s8` kernel. Caller must check [`Self::w8a8_supports`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_w8a8(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+        ty: tllm_gguf::GgmlType,
+    ) -> Result<()> {
+        if self.w8a8.is_none() {
+            anyhow::bail!("W8A8 GEMM needs sm_80+");
+        }
+        let n_blocks = m * (n_in / 32);
+        let need = n_blocks as usize * 40;
+        let mut act = self.act_w8a8.lock().unwrap();
+        if act.len() < need {
+            *act = self.stream.alloc_zeros::<u8>(need.next_power_of_two())?;
+        }
+        let q_cfg =
+            LaunchConfig { grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
+        lb_q.arg(&*act).arg(x).arg(&n_blocks);
+        unsafe { lb_q.launch(q_cfg) }?;
+        self.gemm_w8a8_act(y, w, &act, m, n_in, n_out, ty, self.w8a8_pick_tile(m, n_out))
+    }
+
+    /// Run the W8A8 GEMM on already-quantized `ActQ8` activations with an explicit tile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_w8a8_act(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x_act: &CudaSlice<u8>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+        ty: tllm_gguf::GgmlType,
+        tile: usize,
+    ) -> Result<()> {
+        let fns = self.w8a8.as_ref().context("W8A8 GEMM needs sm_80+")?;
+        let t = &W8A8_TILES[tile];
+        let cfg = LaunchConfig {
+            grid_dim: (n_out.div_ceil(t.rows), m.div_ceil(t.toks), 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let tid = ty as u32;
+        let mut lb = self.stream.launch_builder(&fns[tile]);
+        lb.arg(y).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
     }
 
     /// bf16 tensor-core GEMM (`y[m,n_out] = x[m,n_in]·Wᵀ`, same ABI as [`Self::gemm_bf16`]).
@@ -1379,6 +1510,12 @@ impl Kernels {
             return Ok(());
         }
 
+        // W8A8 int8 tensor cores for every m >= 2 on Q8_0 / MXFP4 (3-17x the bf16/dp4a paths
+        // for batched decode, ~2.5x for prefill; see examples/w8a8_bench).
+        if self.w8a8_supports(ty, n_in) {
+            return self.gemm_w8a8(y, w, x, m, n_in, n_out, ty);
+        }
+
         let tid = ty as u32;
         if m > 8 {
             if let Some(fn_tiled) = &self.gemm_gguf_mma_tiled {
@@ -1499,6 +1636,43 @@ impl Kernels {
         act_kind: u32,
     ) -> Result<()> {
         if rows == 0 {
+            return Ok(());
+        }
+        if rows >= 2 && self.w8a8_supports(gate_ty, n_in) && self.w8a8_supports(up_ty, n_in) {
+            // Two int8 tensor-core GEMMs + one fused activation beat the fused dp4a kernel
+            // ~3.5x at m = 8 (each weight is still read exactly once).
+            let n_blocks = rows * (n_in / 32);
+            let mut act_guard;
+            let act_ref = if let Some(a) = x_act {
+                a
+            } else {
+                act_guard = self.act_w8a8.lock().unwrap();
+                let need = n_blocks as usize * 40;
+                if act_guard.len() < need {
+                    *act_guard = self.stream.alloc_zeros::<u8>(need.next_power_of_two())?;
+                }
+                let q_cfg = LaunchConfig {
+                    grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
+                lb_q.arg(&*act_guard).arg(x).arg(&n_blocks);
+                unsafe { lb_q.launch(q_cfg) }?;
+                &*act_guard
+            };
+            let mut up = self.up_w8a8.lock().unwrap();
+            let n_el = rows as usize * n_out as usize;
+            if up.len() < n_el {
+                *up = self.stream.alloc_zeros::<f32>(n_el.next_power_of_two())?;
+            }
+            let tile = self.w8a8_pick_tile(rows, n_out);
+            self.gemm_w8a8_act(out, wgate, act_ref, rows, n_in, n_out, gate_ty, tile)?;
+            self.gemm_w8a8_act(&mut up, wup, act_ref, rows, n_in, n_out, up_ty, tile)?;
+            let n = n_el as u32;
+            let mut lb = self.stream.launch_builder(&self.gated_act_mul);
+            lb.arg(out).arg(&*up).arg(&n).arg(&act_kind);
+            unsafe { lb.launch(LaunchConfig::for_num_elems(n)) }?;
             return Ok(());
         }
         let act_ref = if let Some(a) = x_act {
