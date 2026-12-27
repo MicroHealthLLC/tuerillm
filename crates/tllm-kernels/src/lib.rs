@@ -46,14 +46,14 @@ mod kernels {
     /// `argmax_rows_val_f32`, and on-GPU Gumbel-Max sampling.
     mod fused_ops;
 
+    /// Gemma 4 decode kernels (`gemma_k_*`: FlashInfer-style split-KV decode attention, ...).
+    mod gemma_k;
+    /// Grouped MoE expert GEMV for multi-user decode (llama.cpp `mmvq` ids + vLLM `moe_align`).
+    mod moe_grouped;
     /// Device-resident cross-rank greedy pick for the `NemoChonk` MTP draft chain (`nc_mtp_*`).
     mod nc_graph;
     /// Speculative decoding: `DFlash2` draft-head top-K pack + on-device selector walk (`spec_k_*`).
     mod spec_k;
-    /// Grouped MoE expert GEMV for multi-user decode (llama.cpp `mmvq` ids + vLLM `moe_align`).
-    mod moe_grouped;
-    /// Gemma 4 decode kernels (`gemma_k_*`: FlashInfer-style split-KV decode attention, ...).
-    mod gemma_k;
 
     #[panic_handler]
     fn panic(_: &core::panic::PanicInfo) -> ! {
