@@ -763,8 +763,11 @@ struct NcDecodeGraphs {
 
 /// `(sparse DSA regime, indexer key bucket, hash of the dense attention split counts)`.
 type NcGraphKey = (bool, u32, u64);
-/// Multi-row batched decode graph key: `(b_n, sparse, score_cap, bt_stride)`.
-type NcBatchGraphKey = (u32, bool, u32, u32);
+/// Multi-row batched decode graph key: `(b_n, sparse, score_cap, bt_stride, same_seq)`.
+/// `same_seq` = the rows are consecutive tokens of ONE sequence (spec verify / replay: GDP runs
+/// the sequential recurrence instead of `b_n` independent states), vLLM's
+/// `BatchDescriptor(num_tokens, num_reqs = 1, uniform = true)`.
+type NcBatchGraphKey = (u32, bool, u32, u32, bool);
 
 struct SendGraph(cudarc::driver::CudaGraph);
 // SAFETY: a graph exec is only launched by the one worker thread that owns this GPU's workspace
@@ -794,6 +797,23 @@ fn nc_graph_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("TLLM_NC_GRAPH").map_or(true, |v| v != "0"))
         && !NC_GRAPH_BROKEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `TLLM_NC_VERIFY_GRAPH=0` reverts spec verify / post-reject replay (`t_n` tokens of one
+/// sequence) from the CUDA-graphed `m = t_n` row loop to the eager `forward_item_core` path.
+fn nc_verify_graph_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_NC_VERIFY_GRAPH").map_or(true, |v| v != "0")) && nc_batch_graph_enabled()
+}
+
+/// GDP-snapshot action folded into a same-seq row forward's per-rank worker.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SameSeqCtl {
+    None,
+    /// Copy the live state into the snapshot before the layers (spec verify).
+    Save,
+    /// Copy the snapshot back into the live state before the layers (post-reject replay).
+    Restore,
 }
 
 /// `TLLM_NC_BATCH_GRAPH=0` disables CUDA-graph replay of the `m = B` batched decode layer loop.
@@ -2216,6 +2236,42 @@ impl NemoChonkBackend {
             }
         }
         Ok(())
+    }
+
+    /// Spec verify of `tokens` at `start_pos`: snapshot the GDP state (for `truncate_seq`), then run
+    /// the rows through the graphed same-seq loop when possible, else the eager item path.
+    /// Both the sampled (`AllFull`) and greedy (`AllGreedy`) verifies snapshot: a greedy partial
+    /// accept used to restore a stale (or missing) snapshot before its replay.
+    fn verify_core(
+        &mut self,
+        seq: SeqId,
+        start_pos: usize,
+        tokens: &[u32],
+        block_table: &[u32],
+        head_mode: HeadMode,
+    ) -> Result<(Vec<StepLogits>, Vec<Vec<f32>>)> {
+        self.ensure_kv_allocated()?;
+        self.ensure_seq_state(seq)?;
+        if start_pos > 0 && self.verify_graph_ok(tokens.len()) {
+            let have_snap = self.saved_gpu_states.get(&seq).is_some_and(|v| v.len() == self.world);
+            let ctl = if have_snap {
+                SameSeqCtl::Save
+            } else {
+                self.save_seq_gpu_snapshot(seq)?;
+                SameSeqCtl::None
+            };
+            return self.forward_same_seq(seq, start_pos, tokens, block_table, head_mode, ctl);
+        }
+        self.save_seq_gpu_snapshot(seq)?;
+        let it = ForwardItem {
+            seq,
+            tokens: tokens.to_vec(),
+            start_pos,
+            block_table: block_table.to_vec(),
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        self.forward_item_core(&it, head_mode)
     }
 
     fn record_mtp_hiddens(&mut self, seq: SeqId, start_pos: usize, rows: &[Vec<f32>]) {
@@ -5153,7 +5209,81 @@ impl NemoChonkBackend {
     /// Multi-sequence continuous-batching decode (`m = B` single-token decodes across all `W` GPUs):
     /// reads all dense, attention, router, shared-expert, and grouped active routed-expert weights ONCE!
     fn forward_batched_impl(&mut self, items: &[ForwardItem], head_mode: HeadMode) -> Result<Vec<StepLogits>> {
-        if items.len() > MAX_WS_TOKENS {
+        Ok(self.forward_rows_impl(items, head_mode, None)?.0)
+    }
+
+    /// Whether the `m = B` batched layer loop is graph-capturable for this model (no SWA / linear
+    /// fallback / tiered experts, DSA row kernels supported). Shape-independent part of the key.
+    fn batch_graph_model_ok(&self) -> bool {
+        let world = self.world;
+        nc_batch_graph_enabled()
+            && fused_hc_enabled()
+            && !nc_prof_enabled()
+            && self.cfg.sparse_topk > 0
+            && dsa_batched_enabled()
+            && !self.layers[0].iter().enumerate().any(|(il, lw)| {
+                matches!(lw.mixer, NcMixer::LinearFallback { .. })
+                    || (matches!(lw.mixer, NcMixer::Attention { .. })
+                        && (self.cfg.is_swa.get(il).copied().unwrap_or(false)
+                            || !Kernels::dsa_rows_supported(
+                                self.cfg.indexer_heads.max(1) as u32,
+                                self.cfg.indexer_dim as u32,
+                                (self.cfg.n_q_heads / world.max(1)) as u32,
+                                1,
+                                self.cfg.head_dim as u32,
+                            )))
+                    || matches!(lw.ffn, NcFfn::Moe { experts: NcExperts::Tiered(_), .. })
+            })
+    }
+
+    /// `t_n` consecutive tokens of one sequence (spec verify, post-reject replay) can run through
+    /// the CUDA-graphed `m = t_n` row loop (`forward_rows_impl` with `same_seq`).
+    fn verify_graph_ok(&self, t_n: usize) -> bool {
+        nc_verify_graph_enabled()
+            && (1..=MAX_WS_TOKENS).contains(&t_n)
+            && t_n <= moe_gemv_max()
+            && self.ws.first().is_some_and(|w| w.graph.is_some())
+            && self.batch_graph_model_ok()
+    }
+
+    /// Spec verify / replay of `tokens` (one sequence, positions `start_pos..`) through the
+    /// graphed row loop. `ctl` folds the GDP snapshot save (before verify) or restore (before a
+    /// post-reject replay) into the per-rank worker instead of a serial host loop over ranks.
+    fn forward_same_seq(
+        &mut self,
+        seq: SeqId,
+        start_pos: usize,
+        tokens: &[u32],
+        block_table: &[u32],
+        head_mode: HeadMode,
+        ctl: SameSeqCtl,
+    ) -> Result<(Vec<StepLogits>, Vec<Vec<f32>>)> {
+        let items: Vec<ForwardItem> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| ForwardItem {
+                seq,
+                tokens: vec![t],
+                start_pos: start_pos + i,
+                block_table: Vec::new(),
+                need_logits: head_mode != HeadMode::None,
+                embed_overrides: vec![],
+            })
+            .collect();
+        let bt = self.ensure_block_table(seq, start_pos + tokens.len(), block_table)?;
+        self.forward_rows_impl(&items, head_mode, Some((ctl, bt)))
+    }
+
+    /// Batched rows: `same_seq = None` -> `B` independent single-token decodes; `Some` -> the rows
+    /// are consecutive tokens of ONE sequence sharing block table `bt` (spec verify / replay).
+    /// Returns the head output plus (same-seq, MTP attached) every row's pre-norm hidden.
+    fn forward_rows_impl(
+        &mut self,
+        items: &[ForwardItem],
+        head_mode: HeadMode,
+        same_seq: Option<(SameSeqCtl, Vec<u32>)>,
+    ) -> Result<(Vec<StepLogits>, Vec<Vec<f32>>)> {
+        if same_seq.is_none() && items.len() > MAX_WS_TOKENS {
             let mut all = Vec::with_capacity(items.len());
             let mut off = 0usize;
             while off < items.len() {
@@ -5161,7 +5291,15 @@ impl NemoChonkBackend {
                 all.extend(self.forward_batched_impl(&items[off..end], head_mode)?);
                 off = end;
             }
-            return Ok(all);
+            return Ok((all, Vec::new()));
+        }
+        let (ss_ctl, ss_bt) = match same_seq {
+            Some((c, bt)) => (Some(c), Some(bt)),
+            None => (None, None),
+        };
+        let is_ss = ss_ctl.is_some();
+        if is_ss && !self.batch_graph_model_ok() {
+            bail!("same-seq row forward needs the graph-capturable batched layer loop");
         }
 
         self.ensure_kv_allocated()?;
@@ -5177,38 +5315,26 @@ impl NemoChonkBackend {
         let mut tokens = Vec::with_capacity(b_n);
         let mut positions = Vec::with_capacity(b_n);
         let mut btables = Vec::with_capacity(b_n);
+        if is_ss && items[0].start_pos == 0 {
+            bail!("same-seq row forward needs start_pos > 0");
+        }
         for it in items {
             let tok = it.tokens[0];
             if tok as usize >= self.cfg.vocab {
                 bail!("token {tok} >= vocab {}", self.cfg.vocab);
             }
             self.ensure_seq_state(it.seq)?;
-            let bt = self.ensure_block_table(it.seq, it.start_pos + 1, &it.block_table)?;
+            let bt = match &ss_bt {
+                Some(bt) => bt.clone(),
+                None => self.ensure_block_table(it.seq, it.start_pos + 1, &it.block_table)?,
+            };
             tokens.push(tok);
             positions.push(it.start_pos);
             btables.push(bt);
         }
 
         let max_blks = btables.iter().map(|t| t.len()).max().unwrap_or(1).max(1);
-        let batch_graph_ok = nc_batch_graph_enabled()
-            && fused_hc_enabled()
-            && !nc_prof_enabled()
-            && b_n <= moe_gemv_max()
-            && self.cfg.sparse_topk > 0
-            && dsa_batched_enabled()
-            && !self.layers[0].iter().enumerate().any(|(il, lw)| {
-                matches!(lw.mixer, NcMixer::LinearFallback { .. })
-                    || (matches!(lw.mixer, NcMixer::Attention { .. })
-                        && (self.cfg.is_swa.get(il).copied().unwrap_or(false)
-                            || !Kernels::dsa_rows_supported(
-                                self.cfg.indexer_heads.max(1) as u32,
-                                self.cfg.indexer_dim as u32,
-                                (self.cfg.n_q_heads / world.max(1)) as u32,
-                                1,
-                                self.cfg.head_dim as u32,
-                            )))
-                    || matches!(lw.ffn, NcFfn::Moe { experts: NcExperts::Tiered(_), .. })
-            });
+        let batch_graph_ok = b_n <= moe_gemv_max() && self.batch_graph_model_ok();
         let bt_stride = if batch_graph_ok { max_blks.next_power_of_two().max(64) } else { max_blks };
         let max_sparse_len = if self.cfg.sparse_topk > 0 {
             positions.iter().map(|&p| p + 1).filter(|&l| l > self.cfg.sparse_topk).max().unwrap_or(0)
@@ -5218,7 +5344,7 @@ impl NemoChonkBackend {
         let batch_key: Option<NcBatchGraphKey> = batch_graph_ok.then(|| {
             let sparse = max_sparse_len > 0;
             let score_cap = if sparse { dsa_decode_bucket(max_sparse_len) as u32 } else { 0 };
-            (b_n as u32, sparse, score_cap, bt_stride as u32)
+            (b_n as u32, sparse, score_cap, bt_stride as u32, is_ss)
         });
         let mut flat_bt = vec![0u32; b_n * bt_stride];
         let mut seq_lens = Vec::with_capacity(b_n);
@@ -5247,13 +5373,32 @@ impl NemoChonkBackend {
         };
 
         // Transpose `seq_states` from `[seq][gpu]` to `[gpu][seq]` so each GPU worker owns its slice!
+        // (same-seq: the one sequence's state, once.)
+        let state_items: &[ForwardItem] = if is_ss { &items[..1] } else { items };
         let mut per_gpu_states: Vec<Vec<GpuSeqLinearState>> = (0..world).map(|_| Vec::with_capacity(b_n)).collect();
-        for it in items {
+        for it in state_items {
             let v = self.seq_states.remove(&it.seq).unwrap();
             for (gi, st) in v.into_iter().enumerate() {
                 per_gpu_states[gi].push(st);
             }
         }
+        // Same-seq GDP snapshot buffers (allocated once per sequence by the host path).
+        let mut snaps_taken: Option<Vec<GpuSavedLinearState>> = None;
+        if let Some(ctl) = ss_ctl {
+            if ctl != SameSeqCtl::None {
+                let seq = items[0].seq;
+                snaps_taken = self.saved_gpu_states.remove(&seq).filter(|v| v.len() == world);
+                if snaps_taken.is_none() && ctl == SameSeqCtl::Restore {
+                    tracing::warn!(seq, "NemoChonk replay without a GDP snapshot");
+                }
+            }
+        }
+        let mut snaps_vec: Vec<Option<GpuSavedLinearState>> = match snaps_taken {
+            Some(v) => v.into_iter().map(Some).collect(),
+            None => (0..world).map(|_| None).collect(),
+        };
+        let snap_dm = DisjointMut::new(&mut snaps_vec);
+        let ss_ctl_v = ss_ctl.unwrap_or(SameSeqCtl::None);
 
         let o_cells_ref = &self.ws_o_cells;
         let d_cells_ref = &self.ws_d_cells;
@@ -5302,8 +5447,36 @@ impl NemoChonkBackend {
             let ones_hv = &ones_hv_ref[gi];
             np_start(gi == 0, s_g);
 
-            let mut want_batch = Vec::with_capacity(1 + 2 * n_lin * b_n);
-            want_batch.push(b_n as u64);
+            // SAFETY: each concurrent worker rank `gi` owns its disjoint slot.
+            let snap_g = unsafe { snap_dm.get(gi) };
+            if let Some(snap) = snap_g.as_mut() {
+                let st = &mut sts_g[0];
+                match ss_ctl_v {
+                    SameSeqCtl::Save => {
+                        snap.pos = st.pos;
+                        for (src, dst) in st.conv_states.iter().zip(snap.conv_states.iter_mut()) {
+                            s_g.memcpy_dtod(src, dst)?;
+                        }
+                        for (src, dst) in st.delta_states.iter().zip(snap.delta_states.iter_mut()) {
+                            s_g.memcpy_dtod(src, dst)?;
+                        }
+                    }
+                    SameSeqCtl::Restore => {
+                        st.pos = snap.pos;
+                        for (dst, src) in st.conv_states.iter_mut().zip(snap.conv_states.iter()) {
+                            s_g.memcpy_dtod(src, dst)?;
+                        }
+                        for (dst, src) in st.delta_states.iter_mut().zip(snap.delta_states.iter()) {
+                            s_g.memcpy_dtod(src, dst)?;
+                        }
+                    }
+                    SameSeqCtl::None => {}
+                }
+            }
+
+            let n_st = sts_g.len();
+            let mut want_batch = Vec::with_capacity(1 + 2 * n_lin * n_st);
+            want_batch.push(n_st as u64);
             for sl in 0..n_lin {
                 for st in sts_g.iter() {
                     want_batch.push(dev_addr_f32(s_g, &st.conv_states[sl]));
@@ -5316,12 +5489,12 @@ impl NemoChonkBackend {
                 ws.single_ptrs.clear();
                 let mut off = 1usize;
                 for sl in 0..n_lin {
-                    let cps = &want_batch[off..off + b_n];
-                    off += b_n;
-                    let dps = &want_batch[off..off + b_n];
-                    off += b_n;
-                    ws.pinned.upload_async(s_g, cps, &mut ws.batch_conv_ptrs[sl].slice_mut(0..b_n))?;
-                    ws.pinned.upload_async(s_g, dps, &mut ws.batch_delta_ptrs[sl].slice_mut(0..b_n))?;
+                    let cps = &want_batch[off..off + n_st];
+                    off += n_st;
+                    let dps = &want_batch[off..off + n_st];
+                    off += n_st;
+                    ws.pinned.upload_async(s_g, cps, &mut ws.batch_conv_ptrs[sl].slice_mut(0..n_st))?;
+                    ws.pinned.upload_async(s_g, dps, &mut ws.batch_delta_ptrs[sl].slice_mut(0..n_st))?;
                 }
                 ws.batch_ptrs = want_batch;
             }
@@ -5418,7 +5591,7 @@ impl NemoChonkBackend {
                                 ones_hv,
                                 &ws.batch_conv_ptrs[*linear_slot],
                                 &ws.batch_delta_ptrs[*linear_slot],
-                                true,
+                                !is_ss,
                                 *nh_sh,
                                 *num_hh,
                                 *head_k,
@@ -5726,8 +5899,17 @@ impl NemoChonkBackend {
                 ws.graph = cap;
             }
 
-            for (bi, st) in sts_g.iter_mut().enumerate() {
-                st.pos = pos_ref[bi] + 1;
+            if is_ss {
+                sts_g[0].pos = pos_ref[b_n - 1] + 1;
+            } else {
+                for (bi, st) in sts_g.iter_mut().enumerate() {
+                    st.pos = pos_ref[bi] + 1;
+                }
+            }
+            if head_mode == HeadMode::None {
+                // Replay: stream order carries the state into the next step; no host sync.
+                np_finish(b_n, "rows");
+                return Ok((WorkerHeadOut::None, None));
             }
             wide_read_norm_gpu(
                 k_g,
@@ -5742,7 +5924,7 @@ impl NemoChonkBackend {
                 b_n,
                 h,
             )?;
-            let h0_host = if gi == 0 && capture_mtp && b_n == 1 {
+            let h0_host = if gi == 0 && capture_mtp && (b_n == 1 || is_ss) {
                 Some(s_g.clone_dtoh(&ws.read_buf.slice(0..b_n * h))?)
             } else {
                 None
@@ -5776,9 +5958,12 @@ impl NemoChonkBackend {
             Ok((head_out, h0_host))
         });
 
-        // Restore `seq_states` `[seq][gpu]`.
+        // Restore `seq_states` `[seq][gpu]` (and the same-seq GDP snapshot).
+        if snaps_vec.iter().all(|x| x.is_some()) && is_ss {
+            self.saved_gpu_states.insert(items[0].seq, snaps_vec.into_iter().flatten().collect());
+        }
         let mut gpu_iters: Vec<_> = per_gpu_states.into_iter().map(|v| v.into_iter()).collect();
-        for it in items {
+        for it in state_items {
             let mut v = Vec::with_capacity(world);
             for g_it in &mut gpu_iters {
                 v.push(g_it.next().unwrap());
@@ -5787,9 +5972,17 @@ impl NemoChonkBackend {
         }
 
         let worker_outs = step_res?;
+        if head_mode == HeadMode::None {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let mut shards = Vec::with_capacity(world);
+        let mut ss_hiddens = Vec::new();
         for (gi, (sh, h0_opt)) in worker_outs.into_iter().enumerate() {
-            if gi == 0 {
+            if gi == 0 && is_ss {
+                if let Some(host_x0) = h0_opt {
+                    ss_hiddens = (0..b_n).map(|bi| host_x0[bi * h..(bi + 1) * h].to_vec()).collect();
+                }
+            } else if gi == 0 {
                 if let Some(host_x0) = h0_opt {
                     for (bi, it) in items.iter().enumerate() {
                         self.record_mtp_hiddens(
@@ -5802,7 +5995,7 @@ impl NemoChonkBackend {
             }
             shards.push(sh);
         }
-        Ok(assemble_head_outputs(head_mode, self.cfg.vocab, vocab_sh, shards))
+        Ok((assemble_head_outputs(head_mode, self.cfg.vocab, vocab_sh, shards), ss_hiddens))
     }
 
     fn run_mtp_pass(
@@ -6220,18 +6413,7 @@ impl Backend for NemoChonkBackend {
         if tokens.is_empty() {
             return Ok(vec![]);
         }
-        self.ensure_kv_allocated()?;
-        self.ensure_seq_state(seq)?;
-        self.save_seq_gpu_snapshot(seq)?;
-        let it = ForwardItem {
-            seq,
-            tokens: tokens.to_vec(),
-            start_pos,
-            block_table: block_table.to_vec(),
-            need_logits: true,
-            embed_overrides: vec![],
-        };
-        let (step_out, hiddens_0) = self.forward_item_core(&it, HeadMode::AllFull)?;
+        let (step_out, hiddens_0) = self.verify_core(seq, start_pos, tokens, block_table, HeadMode::AllFull)?;
         let rows: Vec<Vec<f32>> = step_out
             .into_iter()
             .map(|s| match s {
@@ -6256,16 +6438,7 @@ impl Backend for NemoChonkBackend {
         if tokens.is_empty() {
             return Ok(vec![]);
         }
-        self.ensure_kv_allocated()?;
-        let it = ForwardItem {
-            seq,
-            tokens: tokens.to_vec(),
-            start_pos,
-            block_table: block_table.to_vec(),
-            need_logits: true,
-            embed_overrides: vec![],
-        };
-        let (step_out, hiddens_0) = self.forward_item_core(&it, HeadMode::AllGreedy)?;
+        let (step_out, hiddens_0) = self.verify_core(seq, start_pos, tokens, block_table, HeadMode::AllGreedy)?;
         let toks: Vec<u32> = step_out
             .into_iter()
             .map(|s| match s {
@@ -6294,6 +6467,26 @@ impl Backend for NemoChonkBackend {
         if new_computed_len == full_end {
             // All K draft tokens matched + bonus token sampled: GDP state is ALREADY at `full_end`!
             self.record_mtp_hiddens(seq, pv.start_pos, &pv.hiddens_0);
+            return;
+        }
+
+        let n_keep = new_computed_len.saturating_sub(pv.start_pos).min(pv.tokens.len());
+        if n_keep > 0 && self.verify_graph_ok(n_keep) {
+            // Snapshot restore + replay of the accepted prefix in one graphed row forward.
+            let r = self.forward_same_seq(
+                seq,
+                pv.start_pos,
+                &pv.tokens[..n_keep],
+                &pv.block_table,
+                HeadMode::None,
+                SameSeqCtl::Restore,
+            );
+            if let Err(e) = r {
+                tracing::warn!(seq, "NemoChonk graphed replay failed: {e:#}");
+            }
+            if pv.hiddens_0.len() >= n_keep {
+                self.record_mtp_hiddens(seq, pv.start_pos, &pv.hiddens_0[..n_keep]);
+            }
             return;
         }
 
