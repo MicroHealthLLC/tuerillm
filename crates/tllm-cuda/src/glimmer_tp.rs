@@ -829,6 +829,36 @@ struct DflashTp {
     stats: DflashStats,
 }
 
+/// Owning wrapper for a `CU_EVENT_DISABLE_TIMING` CUDA event used to broadcast `dflash_head` inputs
+/// from GPU 0 to peer ranks without a host synchronization barrier.
+struct SendEvent(cudarc::driver::sys::CUevent);
+// SAFETY: `CUevent` handles are thread-safe to record/wait/destroy across host threads in CUDA.
+unsafe impl Send for SendEvent {}
+unsafe impl Sync for SendEvent {}
+impl SendEvent {
+    fn create(ctx: &cudarc::driver::CudaContext) -> Result<Self> {
+        use cudarc::driver::sys as cu;
+        let mut ev: cu::CUevent = core::ptr::null_mut();
+        unsafe {
+            let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
+            let res = cu::cuEventCreate(&mut ev, cu::CUevent_flags_enum::CU_EVENT_DISABLE_TIMING as u32);
+            if res != cu::CUresult::CUDA_SUCCESS {
+                bail!("cuEventCreate(CU_EVENT_DISABLE_TIMING) failed: {:?}", res);
+            }
+        }
+        Ok(Self(ev))
+    }
+}
+impl Drop for SendEvent {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = cudarc::driver::sys::cuEventDestroy_v2(self.0);
+            }
+        }
+    }
+}
+
 /// Per-GPU scratch for the drafter's LM-head top-k: each `vocab_sh` logits row is split into
 /// `split` chunks (more CTAs for the row top-k), whose per-chunk top-k merge on the host.
 struct DflashHeadBufs {
@@ -837,6 +867,11 @@ struct DflashHeadBufs {
     idx: Vec<CudaSlice<u32>>,
     flat: Vec<CudaSlice<u32>>,
     vals: Vec<CudaSlice<f32>>,
+    normed_host: crate::dflash::PinnedHostD2h,
+    idx_host: Vec<crate::dflash::PinnedHostD2h>,
+    vals_host: Vec<crate::dflash::PinnedHostD2h>,
+    ready_ev: Option<SendEvent>,
+    peer_ok: bool,
 }
 
 #[derive(Default)]
@@ -943,6 +978,8 @@ impl TpProf {
 
 /// Target LM head over the drafter's block rows on every TP rank (vocab-sharded), returning the
 /// global top-`top_k` `(token, logit)` per row. `normed` lives on GPU 0's stream.
+/// Row 0 (the anchor row) is skipped because `Dflash2Draft::draft` never inspects `cands[0]`,
+/// saving 12.5% across broadcast, LM head, top-k, gather, transfers, and host merge.
 #[allow(clippy::too_many_arguments)]
 fn dflash_head(
     tp: &TpGroup,
@@ -955,16 +992,71 @@ fn dflash_head(
     rows: usize,
     top_k: usize,
 ) -> Result<Vec<Vec<(u32, f32)>>> {
+    use cudarc::driver::sys as cu;
+    if rows <= 1 {
+        return Ok(vec![Vec::new(); rows]);
+    }
     let world = output.len();
-    let host_rows = if world > 1 { Some(tp.streams[0].clone_dtoh(&normed.slice(0..rows * h))?) } else { None };
-    let host_ref = host_rows.as_deref();
+    let src_off = h;
+    let n_eff = rows - 1;
+    let n_floats = n_eff * h;
+    let nbytes = n_floats * core::mem::size_of::<f32>();
+
+    // Prefer GPU-to-GPU async peer copy + CUevent wait when P2P is available (zero GPU 0 sync /
+    // zero CPU bounce!); fall back cleanly to pinned host D2H + async H2D otherwise.
+    let mut use_peer = world > 1 && hb.peer_ok && hb.ready_ev.is_some();
+    if use_peer {
+        let s0 = &tp.streams[0];
+        let src_ptr = dev_addr(s0, normed) + (src_off * core::mem::size_of::<f32>()) as u64;
+        let ctx0 = tp.ctxs[0].cu_ctx();
+        let raw_s0 = s0.cu_stream();
+        for gi in 1..world {
+            let dst_ptr = dev_addr(&tp.streams[gi], &decode_bufs[gi].b.normed);
+            let res = unsafe { cu::cuMemcpyPeerAsync(dst_ptr, tp.ctxs[gi].cu_ctx(), src_ptr, ctx0, nbytes, raw_s0) };
+            if res != cu::CUresult::CUDA_SUCCESS {
+                tracing::warn!(gpu = gi, ?res, "dflash_head cuMemcpyPeerAsync failed; falling back to host staging");
+                use_peer = false;
+                break;
+            }
+        }
+        if use_peer {
+            let ev = hb.ready_ev.as_ref().unwrap().0;
+            let res = unsafe { cu::cuEventRecord(ev, raw_s0) };
+            if res != cu::CUresult::CUDA_SUCCESS {
+                tracing::warn!(?res, "dflash_head cuEventRecord failed; falling back to host staging");
+                use_peer = false;
+            }
+        }
+    }
+    // Always copy rows `1..rows` into `decode_bufs[0].b.normed[0..n_eff * h]` on GPU 0 (async D2D)
+    // so GPU 0's `output[0].matmul` reads contiguous rows `0..n_eff` from a `&CudaSlice<f32>`.
+    tp.streams[0].memcpy_dtod(&normed.slice(src_off..rows * h), &mut decode_bufs[0].b.normed.slice_mut(0..n_floats))?;
+
+    let host_fallback: Vec<f32>;
+    let host_ref: Option<&[f32]> = if world > 1 && !use_peer {
+        let s0 = &tp.streams[0];
+        if hb.normed_host.is_available() {
+            hb.normed_host.copy_from_slice_async(s0, normed, src_off, n_floats, 0)?;
+            s0.synchronize()?;
+            Some(unsafe { hb.normed_host.slice::<f32>(0, n_floats) })
+        } else {
+            host_fallback = s0.clone_dtoh(&normed.slice(src_off..rows * h))?;
+            Some(&host_fallback)
+        }
+    } else {
+        None
+    };
+
     let db_mut = DisjointMut::new(decode_bufs);
     let (split, chunk) = (hb.split, vs / hb.split);
-    let n = rows * split * top_k;
+    let n = n_eff * split * top_k;
     let hb_lens = &hb.lens;
     let hb_idx = DisjointMut::new(&mut hb.idx);
     let hb_flat = DisjointMut::new(&mut hb.flat);
     let hb_vals = DisjointMut::new(&mut hb.vals);
+    let hb_idx_h = DisjointMut::new(&mut hb.idx_host);
+    let hb_vals_h = DisjointMut::new(&mut hb.vals_host);
+    let ev_ref: Option<&SendEvent> = if use_peer { hb.ready_ev.as_ref() } else { None };
 
     let kernels_all = &tp.kernels;
     let streams_all = &tp.streams;
@@ -974,21 +1066,29 @@ fn dflash_head(
         let idx_g = unsafe { hb_idx.get(gi) };
         let flat_g = unsafe { hb_flat.get(gi) };
         let vals_g = unsafe { hb_vals.get(gi) };
+        let idx_pin = unsafe { hb_idx_h.get(gi) };
+        let vals_pin = unsafe { hb_vals_h.get(gi) };
         if gi > 0 {
-            db.pinned.upload_async(s, host_ref.expect("world > 1"), &mut db.b.normed.slice_mut(0..rows * h))?;
+            if let Some(ev) = ev_ref {
+                let res = unsafe { cu::cuStreamWaitEvent(s.cu_stream(), ev.0, 0) };
+                if res != cu::CUresult::CUDA_SUCCESS {
+                    bail!("dflash_head cuStreamWaitEvent failed on gpu {gi}: {:?}", res);
+                }
+            } else {
+                db.pinned.upload_async(s, host_ref.expect("world > 1"), &mut db.b.normed.slice_mut(0..n_floats))?;
+            }
         }
-        let x = if gi == 0 { normed } else { &db.b.normed };
-        let act_m = if rows <= 16 && h.is_multiple_of(32) {
-            k.quantize_act_q8(&mut db.b.x_act, x, rows as u32 * (h as u32 / 32))?;
+        let act_m = if n_eff <= 16 && h.is_multiple_of(32) && output[gi].uses_dp4a() {
+            k.quantize_act_q8(&mut db.b.x_act, &db.b.normed, n_eff as u32 * (h as u32 / 32))?;
             Some(&db.b.x_act)
         } else {
             None
         };
-        output[gi].matmul(k, &mut db.b.logits, x, act_m, rows as u32)?;
+        output[gi].matmul(k, &mut db.b.logits, &db.b.normed, act_m, n_eff as u32)?;
         k.dsa_topk_select_rows(
             idx_g,
             &db.b.logits,
-            (rows * split) as u32,
+            (n_eff * split) as u32,
             chunk as u32,
             0,
             top_k as u32,
@@ -996,25 +1096,45 @@ fn dflash_head(
             0,
             Some(&hb_lens[gi]),
         )?;
-        let idx = s.clone_dtoh(&idx_g.slice(0..n))?;
+        let idx: Vec<u32> = if idx_pin.is_available() {
+            idx_pin.copy_from_slice_async(s, idx_g, 0, n, 0)?;
+            s.synchronize()?;
+            unsafe { idx_pin.slice::<u32>(0, n) }.to_vec()
+        } else {
+            s.clone_dtoh(&idx_g.slice(0..n))?
+        };
         let flat: Vec<u32> = idx.iter().enumerate().map(|(i, &t)| ((i / top_k) * chunk) as u32 + t).collect();
         db.pinned.upload_async(s, &flat, &mut flat_g.slice_mut(0..n))?;
         k.embed_gather(vals_g, &db.b.logits, flat_g, 1, n as u32)?;
-        let vals = s.clone_dtoh(&vals_g.slice(0..n))?;
+        let vals: Vec<f32> = if vals_pin.is_available() {
+            vals_pin.copy_from_slice_async(s, vals_g, 0, n, 0)?;
+            s.synchronize()?;
+            unsafe { vals_pin.slice::<f32>(0, n) }.to_vec()
+        } else {
+            s.clone_dtoh(&vals_g.slice(0..n))?
+        };
         Ok((idx, vals))
     })?;
 
-    let mut cand: Vec<Vec<(u32, f32)>> = vec![Vec::with_capacity(top_k * world * split); rows];
+    let mut cand: Vec<Vec<(u32, f32)>> = Vec::with_capacity(rows);
+    cand.push(Vec::new()); // row 0 (anchor) is unused by `Dflash2Draft::draft`.
+    for _ in 0..n_eff {
+        cand.push(Vec::with_capacity(top_k * world * split));
+    }
     for (gi, (idx, vals)) in per_rank.into_iter().enumerate() {
         for i in 0..n {
             let cr = i / top_k;
             let tok = gi * vs + (cr % split) * chunk + idx[i] as usize;
-            cand[cr / split].push((tok as u32, vals[i]));
+            cand[1 + cr / split].push((tok as u32, vals[i]));
         }
     }
-    for row in &mut cand {
-        row.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        row.truncate(top_k);
+    let cmp = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    for row in cand.iter_mut().skip(1) {
+        if row.len() > top_k {
+            row.select_nth_unstable_by(top_k - 1, cmp);
+            row.truncate(top_k);
+        }
+        row.sort_by(cmp);
     }
     Ok(cand)
 }
@@ -1299,32 +1419,69 @@ impl MuseGlimmerTpBackend {
         }
         let blk = dc.block_size;
         let top_k = dc.selector_top_k;
-        // Largest chunk count <= 64 dividing the shard vocab with chunks of >= 4 * top_k logits.
-        let split = (1..=64usize)
+        // Largest chunk count <= `max_split` (default 32, `TLLM_DFLASH_HEAD_SPLIT` overrides) dividing
+        // the shard vocab with chunks of >= 4 * top_k logits.
+        let max_split = std::env::var("TLLM_DFLASH_HEAD_SPLIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(32)
+            .clamp(1, 64);
+        let split = (1..=max_split)
             .rev()
             .find(|&d| self.vocab_sh.is_multiple_of(d) && self.vocab_sh / d >= 4 * top_k)
             .unwrap_or(1);
         let chunk = self.vocab_sh / split;
+        let max_n = blk * split * top_k;
         let mut head_lens = Vec::with_capacity(self.world);
         let mut head_idx = Vec::with_capacity(self.world);
         let mut head_flat = Vec::with_capacity(self.world);
         let mut head_vals = Vec::with_capacity(self.world);
-        for s in &self.tp.streams {
+        let mut idx_host = Vec::with_capacity(self.world);
+        let mut vals_host = Vec::with_capacity(self.world);
+        for (gi, s) in self.tp.streams.iter().enumerate() {
             head_lens.push(s.clone_htod(&vec![chunk as u32; blk * split])?);
-            head_idx.push(s.alloc_zeros::<u32>(blk * split * top_k)?);
-            head_flat.push(s.alloc_zeros::<u32>(blk * split * top_k)?);
-            head_vals.push(s.alloc_zeros::<f32>(blk * split * top_k)?);
+            head_idx.push(s.alloc_zeros::<u32>(max_n)?);
+            head_flat.push(s.alloc_zeros::<u32>(max_n)?);
+            head_vals.push(s.alloc_zeros::<f32>(max_n)?);
+            idx_host.push(crate::dflash::PinnedHostD2h::new(&self.tp.ctxs[gi], max_n * 4));
+            vals_host.push(crate::dflash::PinnedHostD2h::new(&self.tp.ctxs[gi], max_n * 4));
         }
+        let normed_host = crate::dflash::PinnedHostD2h::new(&self.tp.ctxs[0], blk * self.cfg.hidden * 4);
+        let peer_env_on = std::env::var("TLLM_DFLASH_PEER_HEAD").map(|v| v != "0").unwrap_or(true);
+        let peer_ok = self.world > 1 && peer_env_on && {
+            let d0 = self.tp.ctxs[0].cu_device();
+            (1..self.world).all(|gi| {
+                let dj = self.tp.ctxs[gi].cu_device();
+                if d0 == dj {
+                    return true;
+                }
+                let mut ok = 0i32;
+                let rc = unsafe { cudarc::driver::sys::cuDeviceCanAccessPeer(&mut ok, d0, dj) };
+                rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS && ok != 0
+            })
+        };
+        let ready_ev = if peer_ok { Some(SendEvent::create(&self.tp.ctxs[0])?) } else { None };
         let every = std::env::var("TLLM_DFLASH_STATS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
         tracing::info!(
-            "DFlash2 drafter on GPU 0: {} blocks, block_size {blk}, taps (layer inputs) {tl:?}, selector top-{top_k}",
+            "DFlash2 drafter on GPU 0: {} blocks, block_size {blk}, taps (layer inputs) {tl:?}, selector top-{top_k}, head_split {split}, peer_head {peer_ok}",
             dc.n_blocks
         );
         self.dflash = Some(DflashTp {
             draft,
             taps,
             feat_width,
-            head: DflashHeadBufs { split, lens: head_lens, idx: head_idx, flat: head_flat, vals: head_vals },
+            head: DflashHeadBufs {
+                split,
+                lens: head_lens,
+                idx: head_idx,
+                flat: head_flat,
+                vals: head_vals,
+                normed_host,
+                idx_host,
+                vals_host,
+                ready_ev,
+                peer_ok,
+            },
             stats: DflashStats { every, ..Default::default() },
         });
         Ok(())
@@ -1932,10 +2089,10 @@ impl MuseGlimmerTpBackend {
         // replicated block table (causally exact: all t_n K/V rows are written first). The
         // prefill kernel would launch one CTA per KV head and walk the whole context serially
         // (live: 135-154 ms per 4-row Glimmer TP4 verify vs ~32 ms per decode step).
-        let verify_decode = t_n > 1
-            && t_n <= 16
-            && btable.len() * t_n <= MAX_DECODE_BLOCKS_PER_SEQ
-            && std::env::var("TLLM_VERIFY_DECODE_ATTN").map_or(true, |v| v != "0");
+        static VERIFY_DECODE_ATTN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let verify_decode_on =
+            *VERIFY_DECODE_ATTN.get_or_init(|| std::env::var("TLLM_VERIFY_DECODE_ATTN").map_or(true, |v| v != "0"));
+        let verify_decode = t_n > 1 && t_n <= 16 && btable.len() * t_n <= MAX_DECODE_BLOCKS_PER_SEQ && verify_decode_on;
         let seq_lens_h: Vec<u32> =
             if verify_decode { (0..t_n).map(|i| (pos0 + i + 1) as u32).collect() } else { vec![(pos0 + t_n) as u32] };
 
@@ -2209,7 +2366,7 @@ impl MuseGlimmerTpBackend {
 
             if let Some(df) = self.dflash.as_mut() {
                 let feats = self.decode_bufs[0].dflash_feats.as_ref().expect("attach_dflash allocates");
-                df.draft.ingest(feats, m_exec, &[crate::dflash::IngestSeg { seq, pos0, row0: 0, n: t_n }])?;
+                df.draft.ingest(feats, t_n, &[crate::dflash::IngestSeg { seq, pos0, row0: 0, n: t_n }])?;
             }
             if !need_logits {
                 return Ok(Vec::new());
@@ -2831,7 +2988,7 @@ impl MuseGlimmerTpBackend {
                     seg
                 })
                 .collect();
-            df.draft.ingest(feats, b_run, &segs)?;
+            df.draft.ingest(feats, b_n, &segs)?;
         }
         let fg = if fast_greedy.len() == b_n { fast_greedy.to_vec() } else { vec![false; b_n] };
         Ok(merge_shard_heads(shards, b_n, c.vocab, vocab_sh, &fg))

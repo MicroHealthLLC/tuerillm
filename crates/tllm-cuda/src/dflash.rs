@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr};
+use cudarc::driver::{sys as cu, CudaContext, CudaSlice, CudaStream, DevicePtr};
 use half::f16;
 use tllm_gguf::{GgmlType, Gguf};
 
@@ -533,10 +533,117 @@ struct Dflash2Block {
     ffn_conv_proj: QuantWeight,
 }
 
+/// Page-locked host buffer (`cuMemHostAlloc`) for zero-sync batched `cuMemcpyDtoHAsync_v2`
+/// readbacks (bypassing `cudarc`'s blocking pageable `memcpy_dtoh` staging).
+pub(crate) struct PinnedHostD2h {
+    ptr: *mut u8,
+    cap: usize,
+}
+
+// SAFETY: Owned page-locked host allocation accessed exclusively through `&mut self`/`&self` after
+// stream synchronization, freed once on `Drop`.
+unsafe impl Send for PinnedHostD2h {}
+unsafe impl Sync for PinnedHostD2h {}
+
+impl PinnedHostD2h {
+    pub(crate) fn new(ctx: &CudaContext, bytes: usize) -> Self {
+        let cap = bytes.max(256);
+        let mut ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+        unsafe {
+            let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
+            if cu::cuMemHostAlloc(&mut ptr, cap, cu::CU_MEMHOSTALLOC_PORTABLE) != cu::CUresult::CUDA_SUCCESS {
+                ptr = core::ptr::null_mut();
+            }
+        }
+        Self { ptr: ptr as *mut u8, cap: if ptr.is_null() { 0 } else { cap } }
+    }
+
+    pub(crate) fn is_available(&self) -> bool {
+        !self.ptr.is_null()
+    }
+
+    /// Queue an asynchronous DtoH copy of `len` elements from `src` starting at element `src_off`
+    /// into byte offset `dst_byte_off` of this pinned buffer. Caller must synchronize `stream`
+    /// before reading the slice back on the host.
+    pub(crate) fn copy_from_slice_async<T: Copy>(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        src: &CudaSlice<T>,
+        src_off: usize,
+        len: usize,
+        dst_byte_off: usize,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let elem_sz = core::mem::size_of::<T>();
+        let nbytes = len * elem_sz;
+        assert!(self.ptr.is_null() == false && dst_byte_off + nbytes <= self.cap);
+        assert!(src_off + len <= src.len());
+        unsafe {
+            let _ = stream.context().bind_to_thread();
+            let (src_ptr, _g) = src.device_ptr(stream);
+            let res = cu::cuMemcpyDtoHAsync_v2(
+                self.ptr.add(dst_byte_off) as *mut core::ffi::c_void,
+                src_ptr + (src_off * elem_sz) as u64,
+                nbytes,
+                stream.cu_stream(),
+            );
+            if res != cu::CUresult::CUDA_SUCCESS {
+                bail!("cuMemcpyDtoHAsync_v2({nbytes} B) failed: {:?}", res);
+            }
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// Caller must have synchronized the stream that wrote `[byte_off .. byte_off + len * size_of::<T>()]`.
+    pub(crate) unsafe fn slice<T: Copy>(&self, byte_off: usize, len: usize) -> &[T] {
+        if len == 0 {
+            return &[];
+        }
+        assert!(byte_off + len * core::mem::size_of::<T>() <= self.cap);
+        assert!((self.ptr as usize + byte_off) % core::mem::align_of::<T>() == 0);
+        unsafe { core::slice::from_raw_parts(self.ptr.add(byte_off) as *const T, len) }
+    }
+}
+
+impl Drop for PinnedHostD2h {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = cu::cuMemFreeHost(self.ptr as *mut core::ffi::c_void);
+            }
+        }
+    }
+}
+
+struct SendDflashGraph(cudarc::driver::CudaGraph);
+// SAFETY: `Dflash2Draft` is only driven via `&mut self` on a single host thread.
+unsafe impl Send for SendDflashGraph {}
+
+enum DflashGraphSlot {
+    Warmed,
+    Captured(SendDflashGraph),
+    Disabled,
+}
+
+struct Dflash2Graph {
+    k: Kernels,
+    s: Arc<CudaStream>,
+    graphs: std::collections::HashMap<(usize, u64), DflashGraphSlot>,
+}
+
+fn dflash_graph_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_DFLASH_GRAPH").map(|v| v != "0").unwrap_or(true))
+}
+
 /// Persistent GPU scratch + pinned host arena for [`Dflash2Draft`], eliminating all ~29
 /// `cuMemAlloc` / `cuMemFree` and stream-synchronizing pageable `clone_htod` calls per draft!
 struct Dflash2Workspace {
     pinned: PinnedHostArena,
+    pinned_d2h: PinnedHostD2h,
     ingest_cos: CudaSlice<f32>,
     ingest_sin: CudaSlice<f32>,
     ingest_x: CudaSlice<f32>,
@@ -548,8 +655,11 @@ struct Dflash2Workspace {
     cos: CudaSlice<f32>,
     sin: CudaSlice<f32>,
     pos: CudaSlice<u32>,
+    write_pos: CudaSlice<u32>,
     kptrs: Vec<CudaSlice<u64>>,
     vptrs: Vec<CudaSlice<u64>>,
+    k_write_ptrs: Vec<CudaSlice<u64>>,
+    v_write_ptrs: Vec<CudaSlice<u64>>,
     x: CudaSlice<f32>,
     normed: CudaSlice<f32>,
     x_act: CudaSlice<u8>,
@@ -585,8 +695,10 @@ impl Dflash2Workspace {
         let max_cands = blk * top_k + 4;
         let icap = DFLASH2_INGEST_CAP;
         let max_act_dim = h.max(q_dim).max(cfg.n_ff);
+        let d2h_bytes = ((blk + 2 * max_cands) * rank.max(1) * 4).div_ceil(16) * 16 + 64;
         Ok(Self {
             pinned: PinnedHostArena::with_capacity(ctx, 4 << 20),
+            pinned_d2h: PinnedHostD2h::new(ctx, d2h_bytes),
             ingest_cos: s.alloc_zeros::<f32>(icap * (hd / 2).max(1))?,
             ingest_sin: s.alloc_zeros::<f32>(icap * (hd / 2).max(1))?,
             ingest_x: s.alloc_zeros::<f32>(icap * h)?,
@@ -598,8 +710,11 @@ impl Dflash2Workspace {
             cos: s.alloc_zeros::<f32>(blk * (hd / 2).max(1))?,
             sin: s.alloc_zeros::<f32>(blk * (hd / 2).max(1))?,
             pos: s.alloc_zeros::<u32>(blk)?,
+            write_pos: s.alloc_zeros::<u32>(blk)?,
             kptrs: (0..cfg.n_blocks).map(|_| Ok(s.alloc_zeros::<u64>(blk)?)).collect::<Result<Vec<_>>>()?,
             vptrs: (0..cfg.n_blocks).map(|_| Ok(s.alloc_zeros::<u64>(blk)?)).collect::<Result<Vec<_>>>()?,
+            k_write_ptrs: (0..cfg.n_blocks).map(|_| Ok(s.alloc_zeros::<u64>(blk)?)).collect::<Result<Vec<_>>>()?,
+            v_write_ptrs: (0..cfg.n_blocks).map(|_| Ok(s.alloc_zeros::<u64>(blk)?)).collect::<Result<Vec<_>>>()?,
             x: s.alloc_zeros::<f32>(blk * h)?,
             normed: s.alloc_zeros::<f32>(blk * h)?,
             x_act: s.alloc_zeros::<u8>(blk * max_act_dim.div_ceil(32).max(1) * 40)?,
@@ -663,6 +778,7 @@ pub struct Dflash2Draft {
     sel_prev: QuantWeight,
     sel_next: QuantWeight,
     ws: Dflash2Workspace,
+    cap_graph: Option<Dflash2Graph>,
     ctxs: std::collections::HashMap<tllm_core::kv::SeqId, DraftCtx>,
     /// Preallocated context K/V buffer sets (`TLLM_DFLASH_SEQS`, default 8), allocated at load so
     /// the target's KV pool is sized around them.
@@ -766,6 +882,14 @@ impl Dflash2Draft {
             }
             free.push((kk, vv));
         }
+        let cap_graph = if dflash_graph_enabled() {
+            let cs = ctx.new_stream()?;
+            let mut ck = Kernels::load(ctx)?;
+            ck.set_stream(cs.clone());
+            Some(Dflash2Graph { k: ck, s: cs, graphs: std::collections::HashMap::new() })
+        } else {
+            None
+        };
         s.synchronize()?;
         Ok(Self {
             cfg,
@@ -779,6 +903,7 @@ impl Dflash2Draft {
             sel_prev,
             sel_next,
             ws,
+            cap_graph,
             ctxs: std::collections::HashMap::new(),
             free,
             cap,
@@ -827,16 +952,6 @@ impl Dflash2Draft {
     /// Context length `seq` currently holds (`base + len` = first position not ingested).
     pub fn ctx_end(&self, seq: tllm_core::kv::SeqId) -> Option<usize> {
         self.ctxs.get(&seq).map(|c| c.base + c.len)
-    }
-
-    /// `seq`'s context, taken from the preallocated set on first use (~95 MB each); when all are
-    /// in use, further sequences get none until one is released.
-    fn ctx_for(&mut self, seq: tllm_core::kv::SeqId) -> Option<&mut DraftCtx> {
-        if !self.ctxs.contains_key(&seq) {
-            let (k, v) = self.free.pop()?;
-            self.ctxs.insert(seq, DraftCtx { base: 0, len: 0, k, v });
-        }
-        self.ctxs.get_mut(&seq)
     }
 
     /// Make room for `extra` more rows above `len`, keeping the newest `sliding_window - 1` rows.
@@ -919,14 +1034,47 @@ impl Dflash2Draft {
             ws.pinned.upload_async(&s, &cos, &mut ws.ingest_cos.slice_mut(0..cos.len()))?;
             ws.pinned.upload_async(&s, &sin, &mut ws.ingest_sin.slice_mut(0..sin.len()))?;
             self.fc.matmul(k, &mut ws.ingest_x, feats, None, mu)?;
-            k.rms_norm_inplace(&mut ws.ingest_x, &self.enc_output_norm, c.eps, mu, h as u32)?;
+            let blk_cap = c.block_size.max(2);
+            let any_kv_dp4a = self.blocks.iter().any(|bw| match &bw.wkv {
+                Some(wkv) => wkv.uses_dp4a(),
+                None => bw.wk.uses_dp4a() || bw.wv.uses_dp4a(),
+            });
+            let all_kv_v4 = self.blocks.iter().all(|bw| match &bw.wkv {
+                Some(wkv) => matches!(wkv.ty, GgmlType::Q8_0 | GgmlType::MXFP4),
+                None => {
+                    matches!(bw.wk.ty, GgmlType::Q8_0 | GgmlType::MXFP4)
+                        && matches!(bw.wv.ty, GgmlType::Q8_0 | GgmlType::MXFP4)
+                }
+            });
+            let act_in = if m <= blk_cap && h.is_multiple_of(32) && any_kv_dp4a {
+                if all_kv_v4 {
+                    // Safe to skip writing normalized f32 back to `ingest_x` only when every KV
+                    // projection consumes `x_act` directly for `m = 1..=16` (`Q8_0`/`MXFP4`).
+                    k.rms_norm_quantize_q8(
+                        &mut ws.x_act,
+                        None,
+                        &ws.ingest_x,
+                        &self.enc_output_norm,
+                        c.eps,
+                        mu,
+                        h as u32,
+                    )?;
+                } else {
+                    k.rms_norm_inplace(&mut ws.ingest_x, &self.enc_output_norm, c.eps, mu, h as u32)?;
+                    k.quantize_act_q8(&mut ws.x_act, &ws.ingest_x, mu * (h as u32 / 32))?;
+                }
+                Some(&ws.x_act)
+            } else {
+                k.rms_norm_inplace(&mut ws.ingest_x, &self.enc_output_norm, c.eps, mu, h as u32)?;
+                None
+            };
             for (il, bw) in self.blocks.iter().enumerate() {
                 if let Some(wkv) = &bw.wkv {
-                    wkv.matmul(k, &mut ws.ingest_kv_tmp, &ws.ingest_x, None, mu)?;
+                    wkv.matmul(k, &mut ws.ingest_kv_tmp, &ws.ingest_x, act_in, mu)?;
                     k.split2_rows(&mut ws.ingest_kb, &mut ws.ingest_vb, &ws.ingest_kv_tmp, mu, per as u32, per as u32)?;
                 } else {
-                    bw.wk.matmul(k, &mut ws.ingest_kb, &ws.ingest_x, None, mu)?;
-                    bw.wv.matmul(k, &mut ws.ingest_vb, &ws.ingest_x, None, mu)?;
+                    bw.wk.matmul(k, &mut ws.ingest_kb, &ws.ingest_x, act_in, mu)?;
+                    bw.wv.matmul(k, &mut ws.ingest_vb, &ws.ingest_x, act_in, mu)?;
                 }
                 k.rms_norm_inplace(&mut ws.ingest_kb, &bw.k_norm, c.eps, mu * nkv as u32, hd as u32)?;
                 k.rope_neox(&mut ws.ingest_kb, &ws.ingest_cos, &ws.ingest_sin, mu, nkv as u32, hd as u32)?;
@@ -1013,7 +1161,6 @@ impl Dflash2Draft {
         let ctx_len = self.ctxs[&seq].len;
         let (h, hd, nq, nkv) = (c.hidden, c.head_dim, c.n_q_heads, c.n_kv_heads);
         let q_dim = nq * hd;
-        let k = &self.k;
         let (m, hu) = (blk as u32, h as u32);
 
         let mut ids = vec![c.mask_token_id; blk];
@@ -1023,12 +1170,14 @@ impl Dflash2Draft {
         let kv_n = ctx_len + blk;
         let starts: Vec<usize> = (0..blk).map(|i| (ctx_len + i).saturating_sub(win.saturating_sub(1))).collect();
         let pos_h: Vec<u32> = starts.iter().map(|&st| (kv_n - 1 - st) as u32).collect();
+        let write_pos_h: Vec<u32> = (0..blk).map(|i| (ctx_len + i) as u32).collect();
 
         let ws = &mut self.ws;
         ws.pinned.upload_async(&s, &ids, &mut ws.ids.slice_mut(0..blk))?;
         ws.pinned.upload_async(&s, &cos, &mut ws.cos.slice_mut(0..cos.len()))?;
         ws.pinned.upload_async(&s, &sin, &mut ws.sin.slice_mut(0..sin.len()))?;
         ws.pinned.upload_async(&s, &pos_h, &mut ws.pos.slice_mut(0..blk))?;
+        ws.pinned.upload_async(&s, &write_pos_h, &mut ws.write_pos.slice_mut(0..blk))?;
         {
             let ctx = self.ctxs.get(&seq).expect("checked");
             for il in 0..self.blocks.len() {
@@ -1039,121 +1188,230 @@ impl Dflash2Draft {
                 let (kp, vp) = (base(&ctx.k[il]), base(&ctx.v[il]));
                 let kv: Vec<u64> = starts.iter().map(|&st| kp + (st * per * 4) as u64).collect();
                 let vv: Vec<u64> = starts.iter().map(|&st| vp + (st * per * 4) as u64).collect();
+                let kw = vec![kp; blk];
+                let vw = vec![vp; blk];
                 ws.pinned.upload_async(&s, &kv, &mut ws.kptrs[il].slice_mut(0..blk))?;
                 ws.pinned.upload_async(&s, &vv, &mut ws.vptrs[il].slice_mut(0..blk))?;
+                ws.pinned.upload_async(&s, &kw, &mut ws.k_write_ptrs[il].slice_mut(0..blk))?;
+                ws.pinned.upload_async(&s, &vw, &mut ws.v_write_ptrs[il].slice_mut(0..blk))?;
             }
         }
 
-        embd.gather(k, &mut ws.x, &ws.ids, m)?;
         let scale = 1.0 / (hd as f32).sqrt();
         let (kern, grp, bu) = (c.conv_kernel as u32, c.conv_group as u32, blk as u32);
-
         let h_q8 = h.is_multiple_of(32);
         let q_q8 = q_dim.is_multiple_of(32);
         let ff_q8 = c.n_ff.is_multiple_of(32);
-        for (il, bw) in self.blocks.iter().enumerate() {
-            let act_norm = if h_q8 {
-                k.rms_norm_quantize_q8(&mut ws.x_act, Some(&mut ws.normed), &ws.x, &bw.attn_norm, c.eps, m, hu)?;
-                Some(&ws.x_act)
-            } else {
-                k.rms_norm(&mut ws.normed, &ws.x, &bw.attn_norm, c.eps, m, hu)?;
-                None
-            };
-            bw.attn_conv_proj.matmul(k, &mut ws.dynb, &ws.normed, act_norm, m)?;
-            k.dflash2_conv(&mut ws.conv, &ws.normed, &ws.dynb, &bw.attn_conv_base, m, hu, bu, kern, grp, 0)?;
-            let act_conv = if h_q8 {
-                k.quantize_act_q8(&mut ws.x_act, &ws.conv, m * (hu / 32))?;
-                Some(&ws.x_act)
-            } else {
-                None
-            };
-            if let Some(wqkv) = &bw.wqkv {
-                wqkv.matmul(k, &mut ws.qkv_tmp, &ws.conv, act_conv, m)?;
-                k.split3_rows(&mut ws.q, &mut ws.kb, &mut ws.vb, &ws.qkv_tmp, m, q_dim as u32, per as u32, per as u32)?;
-            } else {
-                bw.wq.matmul(k, &mut ws.q, &ws.conv, act_conv, m)?;
-                bw.wk.matmul(k, &mut ws.kb, &ws.conv, act_conv, m)?;
-                bw.wv.matmul(k, &mut ws.vb, &ws.conv, act_conv, m)?;
-            }
-            k.rms_norm_inplace(&mut ws.q, &bw.q_norm, c.eps, m * nq as u32, hd as u32)?;
-            k.rms_norm_inplace(&mut ws.kb, &bw.k_norm, c.eps, m * nkv as u32, hd as u32)?;
-            k.rope_neox(&mut ws.q, &ws.cos, &ws.sin, m, nq as u32, hd as u32)?;
-            k.rope_neox(&mut ws.kb, &ws.cos, &ws.sin, m, nkv as u32, hd as u32)?;
-            let ctx = self.ctxs.get_mut(&seq).expect("checked");
-            let (a, b) = (ctx_len * per, kv_n * per);
-            s.memcpy_dtod(&ws.kb.slice(0..blk * per), &mut ctx.k[il].slice_mut(a..b))?;
-            s.memcpy_dtod(&ws.vb.slice(0..blk * per), &mut ctx.v[il].slice_mut(a..b))?;
-            k.attn_decode_batched(
-                &mut ws.attn,
-                &ws.q,
-                &ws.kptrs[il],
-                &ws.vptrs[il],
-                &ws.pos,
-                m,
-                nq as u32,
-                nkv as u32,
-                hd as u32,
-                scale,
-                0,
-            )?;
-            let act_attn = if q_q8 {
-                k.quantize_act_q8(&mut ws.x_act, &ws.attn, m * (q_dim as u32 / 32))?;
-                Some(&ws.x_act)
-            } else {
-                None
-            };
-            bw.wo.matmul(k, &mut ws.o, &ws.attn, act_attn, m)?;
-            k.dflash2_conv(&mut ws.conv, &ws.o, &ws.dynb, &bw.attn_conv_base, m, hu, bu, kern, grp, 1)?;
-            k.add_assign(&mut ws.x, &ws.conv, m * hu)?;
+        let blocks = &self.blocks;
+        let output_norm = &self.output_norm;
+        let sel_hidden = &self.sel_hidden;
 
-            let act_fnorm = if h_q8 {
-                k.rms_norm_quantize_q8(&mut ws.x_act, Some(&mut ws.normed), &ws.x, &bw.ffn_norm, c.eps, m, hu)?;
-                Some(&ws.x_act)
-            } else {
-                k.rms_norm(&mut ws.normed, &ws.x, &bw.ffn_norm, c.eps, m, hu)?;
-                None
-            };
-            bw.ffn_conv_proj.matmul(k, &mut ws.dynb, &ws.normed, act_fnorm, m)?;
-            k.dflash2_conv(&mut ws.conv, &ws.normed, &ws.dynb, &bw.ffn_conv_base, m, hu, bu, kern, grp, 0)?;
-            let act_fconv = if h_q8 {
-                k.quantize_act_q8(&mut ws.x_act, &ws.conv, m * (hu / 32))?;
-                Some(&ws.x_act)
-            } else {
-                None
-            };
-            if let Some(w_gu) = &bw.w_gate_up {
-                w_gu.matmul(k, &mut ws.gate_up, &ws.conv, act_fconv, m)?;
-                if ff_q8 {
-                    k.gated_mlp_split_quant_q8(&mut ws.x_act, None, &ws.gate_up, m, c.n_ff as u32, 0, 0.0)?;
-                    bw.ffn_down.matmul(k, &mut ws.o, &ws.gate, Some(&ws.x_act), m)?;
+        let run_forward = |kk: &Kernels, ws: &mut Dflash2Workspace| -> Result<()> {
+            embd.gather(kk, &mut ws.x, &ws.ids, m)?;
+            for (il, bw) in blocks.iter().enumerate() {
+                let act_norm = if h_q8 && bw.attn_conv_proj.uses_dp4a() {
+                    kk.rms_norm_quantize_q8(&mut ws.x_act, Some(&mut ws.normed), &ws.x, &bw.attn_norm, c.eps, m, hu)?;
+                    Some(&ws.x_act)
                 } else {
-                    k.gated_mlp_split(&mut ws.gate, &ws.gate_up, m, c.n_ff as u32, 0, 0.0)?;
-                    bw.ffn_down.matmul(k, &mut ws.o, &ws.gate, None, m)?;
-                }
-            } else {
-                bw.ffn_gate.matmul(k, &mut ws.gate, &ws.conv, act_fconv, m)?;
-                bw.ffn_up.matmul(k, &mut ws.gate_up, &ws.conv, act_fconv, m)?;
-                let ni = m * c.n_ff as u32;
-                k.silu_inplace(&mut ws.gate, ni)?;
-                k.mul_assign(&mut ws.gate, &ws.gate_up, ni)?;
-                let act_dn = if ff_q8 {
-                    k.quantize_act_q8(&mut ws.x_act, &ws.gate, m * (c.n_ff as u32 / 32))?;
+                    kk.rms_norm(&mut ws.normed, &ws.x, &bw.attn_norm, c.eps, m, hu)?;
+                    None
+                };
+                bw.attn_conv_proj.matmul(kk, &mut ws.dynb, &ws.normed, act_norm, m)?;
+                kk.dflash2_conv(&mut ws.conv, &ws.normed, &ws.dynb, &bw.attn_conv_base, m, hu, bu, kern, grp, 0)?;
+                let qkv_dp4a = match &bw.wqkv {
+                    Some(w) => w.uses_dp4a(),
+                    None => bw.wq.uses_dp4a() || bw.wk.uses_dp4a() || bw.wv.uses_dp4a(),
+                };
+                let act_conv = if h_q8 && qkv_dp4a {
+                    kk.quantize_act_q8(&mut ws.x_act, &ws.conv, m * (hu / 32))?;
                     Some(&ws.x_act)
                 } else {
                     None
                 };
-                bw.ffn_down.matmul(k, &mut ws.o, &ws.gate, act_dn, m)?;
+                if let Some(wqkv) = &bw.wqkv {
+                    wqkv.matmul(kk, &mut ws.qkv_tmp, &ws.conv, act_conv, m)?;
+                    kk.split3_rows(&mut ws.q, &mut ws.kb, &mut ws.vb, &ws.qkv_tmp, m, q_dim as u32, per as u32, per as u32)?;
+                } else {
+                    bw.wq.matmul(kk, &mut ws.q, &ws.conv, act_conv, m)?;
+                    bw.wk.matmul(kk, &mut ws.kb, &ws.conv, act_conv, m)?;
+                    bw.wv.matmul(kk, &mut ws.vb, &ws.conv, act_conv, m)?;
+                }
+                kk.rms_norm_inplace(&mut ws.q, &bw.q_norm, c.eps, m * nq as u32, hd as u32)?;
+                kk.rms_norm_inplace(&mut ws.kb, &bw.k_norm, c.eps, m * nkv as u32, hd as u32)?;
+                kk.rope_neox(&mut ws.q, &ws.cos, &ws.sin, m, nq as u32, hd as u32)?;
+                kk.rope_neox(&mut ws.kb, &ws.cos, &ws.sin, m, nkv as u32, hd as u32)?;
+                kk.kv_append_batched(
+                    &ws.k_write_ptrs[il],
+                    &ws.v_write_ptrs[il],
+                    &ws.kb,
+                    &ws.vb,
+                    &ws.write_pos,
+                    m,
+                    per as u32,
+                )?;
+                kk.attn_decode_batched(
+                    &mut ws.attn,
+                    &ws.q,
+                    &ws.kptrs[il],
+                    &ws.vptrs[il],
+                    &ws.pos,
+                    m,
+                    nq as u32,
+                    nkv as u32,
+                    hd as u32,
+                    scale,
+                    0,
+                )?;
+                let act_attn = if q_q8 && bw.wo.uses_dp4a() {
+                    kk.quantize_act_q8(&mut ws.x_act, &ws.attn, m * (q_dim as u32 / 32))?;
+                    Some(&ws.x_act)
+                } else {
+                    None
+                };
+                bw.wo.matmul(kk, &mut ws.o, &ws.attn, act_attn, m)?;
+                kk.dflash2_conv(&mut ws.conv, &ws.o, &ws.dynb, &bw.attn_conv_base, m, hu, bu, kern, grp, 1)?;
+                kk.add_assign(&mut ws.x, &ws.conv, m * hu)?;
+
+                let act_fnorm = if h_q8 && bw.ffn_conv_proj.uses_dp4a() {
+                    kk.rms_norm_quantize_q8(&mut ws.x_act, Some(&mut ws.normed), &ws.x, &bw.ffn_norm, c.eps, m, hu)?;
+                    Some(&ws.x_act)
+                } else {
+                    kk.rms_norm(&mut ws.normed, &ws.x, &bw.ffn_norm, c.eps, m, hu)?;
+                    None
+                };
+                bw.ffn_conv_proj.matmul(kk, &mut ws.dynb, &ws.normed, act_fnorm, m)?;
+                kk.dflash2_conv(&mut ws.conv, &ws.normed, &ws.dynb, &bw.ffn_conv_base, m, hu, bu, kern, grp, 0)?;
+                let wgu_dp4a = match &bw.w_gate_up {
+                    Some(w) => w.uses_dp4a(),
+                    None => bw.ffn_gate.uses_dp4a() || bw.ffn_up.uses_dp4a(),
+                };
+                let act_fconv = if h_q8 && wgu_dp4a {
+                    kk.quantize_act_q8(&mut ws.x_act, &ws.conv, m * (hu / 32))?;
+                    Some(&ws.x_act)
+                } else {
+                    None
+                };
+                let down_dp4a = ff_q8 && bw.ffn_down.uses_dp4a();
+                if let Some(w_gu) = &bw.w_gate_up {
+                    w_gu.matmul(kk, &mut ws.gate_up, &ws.conv, act_fconv, m)?;
+                    if down_dp4a {
+                        let out_f32 = if matches!(bw.ffn_down.ty, GgmlType::Q8_0 | GgmlType::MXFP4) {
+                            None
+                        } else {
+                            Some(&mut ws.gate)
+                        };
+                        kk.gated_mlp_split_quant_q8(&mut ws.x_act, out_f32, &ws.gate_up, m, c.n_ff as u32, 0, 0.0)?;
+                        bw.ffn_down.matmul(kk, &mut ws.o, &ws.gate, Some(&ws.x_act), m)?;
+                    } else {
+                        kk.gated_mlp_split(&mut ws.gate, &ws.gate_up, m, c.n_ff as u32, 0, 0.0)?;
+                        bw.ffn_down.matmul(kk, &mut ws.o, &ws.gate, None, m)?;
+                    }
+                } else {
+                    bw.ffn_gate.matmul(kk, &mut ws.gate, &ws.conv, act_fconv, m)?;
+                    bw.ffn_up.matmul(kk, &mut ws.gate_up, &ws.conv, act_fconv, m)?;
+                    let ni = m * c.n_ff as u32;
+                    kk.silu_inplace(&mut ws.gate, ni)?;
+                    kk.mul_assign(&mut ws.gate, &ws.gate_up, ni)?;
+                    let act_dn = if down_dp4a {
+                        kk.quantize_act_q8(&mut ws.x_act, &ws.gate, m * (c.n_ff as u32 / 32))?;
+                        Some(&ws.x_act)
+                    } else {
+                        None
+                    };
+                    bw.ffn_down.matmul(kk, &mut ws.o, &ws.gate, act_dn, m)?;
+                }
+                kk.dflash2_conv(&mut ws.conv, &ws.o, &ws.dynb, &bw.ffn_conv_base, m, hu, bu, kern, grp, 1)?;
+                kk.add_assign(&mut ws.x, &ws.conv, m * hu)?;
             }
-            k.dflash2_conv(&mut ws.conv, &ws.o, &ws.dynb, &bw.ffn_conv_base, m, hu, bu, kern, grp, 1)?;
-            k.add_assign(&mut ws.x, &ws.conv, m * hu)?;
-        }
-        let act_out = if h_q8 {
-            k.rms_norm_quantize_q8(&mut ws.x_act, Some(&mut ws.normed), &ws.x, &self.output_norm, c.eps, m, hu)?;
-            Some(&ws.x_act)
-        } else {
-            k.rms_norm(&mut ws.normed, &ws.x, &self.output_norm, c.eps, m, hu)?;
-            None
+            let act_out = if h_q8 && sel_hidden.uses_dp4a() {
+                kk.rms_norm_quantize_q8(&mut ws.x_act, Some(&mut ws.normed), &ws.x, output_norm, c.eps, m, hu)?;
+                Some(&ws.x_act)
+            } else {
+                kk.rms_norm(&mut ws.normed, &ws.x, output_norm, c.eps, m, hu)?;
+                None
+            };
+            sel_hidden.matmul(kk, &mut ws.gate_dev, &ws.normed, act_out, m)?;
+            Ok(())
         };
+
+        let embd_ptr = {
+            let (p, _g) = embd.bytes.device_ptr(&s);
+            p
+        };
+        let gkey = (blk, embd_ptr);
+        let mut ran_graph = false;
+        let mut graph_err: Option<anyhow::Error> = None;
+        let mut cap_opt = self.cap_graph.take();
+        if let Some(cg) = cap_opt.as_mut() {
+            let slot = cg.graphs.remove(&gkey);
+            match slot {
+                Some(DflashGraphSlot::Captured(sg)) => {
+                    let res = (|| -> Result<()> {
+                        cg.s.join(&s)?;
+                        sg.0.launch()?;
+                        s.join(&cg.s)?;
+                        Ok(())
+                    })();
+                    cg.graphs.insert(gkey, DflashGraphSlot::Captured(sg));
+                    if let Err(e) = res {
+                        graph_err = Some(e);
+                    } else {
+                        ran_graph = true;
+                    }
+                }
+                Some(DflashGraphSlot::Warmed) => {
+                    let join_res = cg.s.join(&s);
+                    if join_res.is_ok() {
+                        if cg
+                            .s
+                            .begin_capture(cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
+                            .is_ok()
+                        {
+                            let r = run_forward(&cg.k, ws);
+                            let g = cg.s.end_capture(cu::CUgraphInstantiate_flags(0));
+                            match (r, g) {
+                                (Ok(()), Ok(Some(g))) => {
+                                    let launch_res = g.launch().and_then(|()| s.join(&cg.s).map_err(Into::into));
+                                    cg.graphs.insert(gkey, DflashGraphSlot::Captured(SendDflashGraph(g)));
+                                    if let Err(e) = launch_res {
+                                        graph_err = Some(e.into());
+                                    } else {
+                                        ran_graph = true;
+                                    }
+                                }
+                                (r, g) => {
+                                    tracing::warn!(
+                                        blk,
+                                        forward = ?r.err(),
+                                        capture = ?g.err(),
+                                        "DFlash2 draft graph capture failed; bucket disabled"
+                                    );
+                                    cg.graphs.insert(gkey, DflashGraphSlot::Disabled);
+                                }
+                            }
+                        } else {
+                            cg.graphs.insert(gkey, DflashGraphSlot::Disabled);
+                        }
+                    } else {
+                        cg.graphs.insert(gkey, DflashGraphSlot::Disabled);
+                    }
+                }
+                Some(DflashGraphSlot::Disabled) => {
+                    cg.graphs.insert(gkey, DflashGraphSlot::Disabled);
+                }
+                None => {
+                    cg.graphs.insert(gkey, DflashGraphSlot::Warmed);
+                }
+            }
+        }
+        self.cap_graph = cap_opt;
+        if let Some(e) = graph_err {
+            return Err(e);
+        }
+        if !ran_graph {
+            run_forward(&self.k, ws)?;
+        }
+
         let t_fwd = if prof {
             s.synchronize()?;
             t_start.elapsed().as_secs_f64() * 1e3
@@ -1162,7 +1420,14 @@ impl Dflash2Draft {
         };
 
         let rank = self.sel_hidden.n_out;
-        self.sel_hidden.matmul(k, &mut ws.gate_dev, &ws.normed, act_out, m)?;
+        let use_pinned_d2h = ws.pinned_d2h.is_available();
+        let gate_len = (blk - 1) * rank;
+        let gate_byte_off = 0usize;
+        // Start async D2H of `gate_dev[1..blk]` BEFORE `head()` so it overlaps with the TP LM head!
+        if use_pinned_d2h {
+            ws.pinned_d2h.copy_from_slice_async(&s, &ws.gate_dev, rank, gate_len, gate_byte_off)?;
+        }
+
         let cands = head(&ws.normed, blk, c.selector_top_k)?;
         let t_head = t_start.elapsed().as_secs_f64() * 1e3;
         if cands.len() != blk {
@@ -1184,22 +1449,41 @@ impl Dflash2Draft {
         let nn = next_ids.len();
         ws.pinned.upload_async(&s, &prev_ids, &mut ws.prev_dev.slice_mut(0..np))?;
         ws.pinned.upload_async(&s, &next_ids, &mut ws.next_dev.slice_mut(0..nn))?;
-        self.sel_prev.gather(k, &mut ws.prev_vec, &ws.prev_dev, np as u32)?;
-        self.sel_next.gather(k, &mut ws.next_vec, &ws.next_dev, nn as u32)?;
+        self.sel_prev.gather(&self.k, &mut ws.prev_vec, &ws.prev_dev, np as u32)?;
+        self.sel_next.gather(&self.k, &mut ws.next_vec, &ws.next_dev, nn as u32)?;
 
-        let mut gate_h = vec![0.0f32; blk * rank];
-        let mut prev_h = vec![0.0f32; np * rank];
-        let mut next_h = vec![0.0f32; nn * rank];
-        s.memcpy_dtoh(&ws.gate_dev.slice(0..blk * rank), &mut gate_h)?;
-        s.memcpy_dtoh(&ws.prev_vec.slice(0..np * rank), &mut prev_h)?;
-        s.memcpy_dtoh(&ws.next_vec.slice(0..nn * rank), &mut next_h)?;
+        let mut gate_fallback = Vec::new();
+        let mut prev_fallback = Vec::new();
+        let mut next_fallback = Vec::new();
+        let (gate_h, prev_h, next_h): (&[f32], &[f32], &[f32]) = if use_pinned_d2h {
+            let prev_byte_off = gate_byte_off + gate_len * 4;
+            let next_byte_off = prev_byte_off + np * rank * 4;
+            ws.pinned_d2h.copy_from_slice_async(&s, &ws.prev_vec, 0, np * rank, prev_byte_off)?;
+            ws.pinned_d2h.copy_from_slice_async(&s, &ws.next_vec, 0, nn * rank, next_byte_off)?;
+            s.synchronize()?;
+            unsafe {
+                (
+                    ws.pinned_d2h.slice::<f32>(gate_byte_off, gate_len),
+                    ws.pinned_d2h.slice::<f32>(prev_byte_off, np * rank),
+                    ws.pinned_d2h.slice::<f32>(next_byte_off, nn * rank),
+                )
+            }
+        } else {
+            gate_fallback.resize(gate_len, 0.0f32);
+            prev_fallback.resize(np * rank, 0.0f32);
+            next_fallback.resize(nn * rank, 0.0f32);
+            s.memcpy_dtoh(&ws.gate_dev.slice(rank..blk * rank), &mut gate_fallback)?;
+            s.memcpy_dtoh(&ws.prev_vec.slice(0..np * rank), &mut prev_fallback)?;
+            s.memcpy_dtoh(&ws.next_vec.slice(0..nn * rank), &mut next_fallback)?;
+            (&gate_fallback, &prev_fallback, &next_fallback)
+        };
 
         // Greedy lattice walk (llama.cpp DFlash2 driver): row i scores candidate k against the
         // chosen predecessor p: unary_i[k] + succ(cand_i[k]) . (pred(p) * gate_i).
         let mut out = Vec::with_capacity(n_draft);
         let mut pred_off = 0usize; // row offset into prev_h of the chosen predecessor
         for i in 1..blk {
-            let g_row = &gate_h[i * rank..(i + 1) * rank];
+            let g_row = &gate_h[(i - 1) * rank..i * rank];
             let p_row = &prev_h[pred_off * rank..(pred_off + 1) * rank];
             let mut best = (0usize, f32::NEG_INFINITY);
             for (kk, &(_, unary)) in cands[i].iter().enumerate() {
