@@ -13,7 +13,7 @@ use crate::grammar::GrammarConstraint;
 use crate::kv::{BlockManager, SeqId};
 use crate::ngram::propose_ngram;
 use crate::sampler::{sample, Rng, Sampled, SamplingParams};
-use crate::scheduler::{NewSeq, SchedConfig, Scheduler};
+use crate::scheduler::{NewSeq, SchedConfig, SchedulePolicy, Scheduler};
 
 #[derive(Debug, Clone)]
 pub struct GenRequest {
@@ -321,7 +321,7 @@ struct SeqCtx {
     spec_k: usize,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct EngineOptions {
     pub max_batch_tokens: usize,
     pub max_seqs: usize,
@@ -330,6 +330,30 @@ pub struct EngineOptions {
     pub ngram_spec_tokens: usize,
     /// Model-native (`DFlash` EAGLE-3 / `MTP`) speculative draft tokens (`0` = disabled).
     pub model_spec_tokens: usize,
+    /// Largest concurrent decode batch size that runs speculative rounds (`0` = single-stream only).
+    pub spec_max_batch: usize,
+    /// Allow chunked prefill alongside active decodes (`SGLang` `--enable-mixed-chunk`).
+    pub enable_mixed_chunk: bool,
+    /// Queue admission policy (`fair`, `fcfs`, `lpm`).
+    pub schedule_policy: SchedulePolicy,
+    /// Preserve full `spec_tokens` block size on block-diffusion drafters (`DFlash2`).
+    pub fixed_spec_block: bool,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            max_batch_tokens: 8192,
+            max_seqs: 256,
+            prefix_cache: false,
+            ngram_spec_tokens: 0,
+            model_spec_tokens: 0,
+            spec_max_batch: 8,
+            enable_mixed_chunk: true,
+            schedule_policy: SchedulePolicy::Fair,
+            fixed_spec_block: false,
+        }
+    }
 }
 
 /// `TLLM_STEP_PROFILE=N`: every N engine steps, log where the step time went (decode forward,
@@ -435,16 +459,20 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
         .name(format!("tllm-engine-{name}"))
         .spawn(move || {
             let max_spec_cfg = opts.ngram_spec_tokens.max(opts.model_spec_tokens);
-            // `TLLM_SPEC_MAX_BATCH` (default 8): largest decode batch that runs batched speculative
-            // rounds; above it the batch is compute-heavy enough that plain decode wins.
-            let spec_max_batch: usize =
-                std::env::var("TLLM_SPEC_MAX_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+            // `TLLM_SPEC_MAX_BATCH` overrides `opts.spec_max_batch`: largest decode batch that runs
+            // batched speculative rounds; above it the batch is compute-heavy enough that plain decode wins.
+            let spec_max_batch: usize = std::env::var("TLLM_SPEC_MAX_BATCH")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(opts.spec_max_batch);
             let kv = BlockManager::new(info.num_kv_blocks, info.block_size, opts.prefix_cache);
             let mut sched = Scheduler::new(
                 SchedConfig {
                     max_batch_tokens: opts.max_batch_tokens,
                     max_seqs: opts.max_seqs,
                     spec_tokens: max_spec_cfg,
+                    enable_mixed_chunk: opts.enable_mixed_chunk,
+                    policy: opts.schedule_policy,
                 },
                 kv,
             );
@@ -707,7 +735,7 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                     let use_greedy_spec = is_fast_greedy(true, c);
                     while !stop
                         && !at_max
-                        && spec_rounds < 16
+                        && spec_rounds < 256
                         && (c.tokens.len() - c.prompt_len) < c.req.max_tokens
                         && max_spec_cfg > 0
                         && c.grammar.is_none()
@@ -777,7 +805,11 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                                     at_max = sched.sync_after_spec(it.seq, base_len, &emitted_spec).unwrap_or(true);
                                     let accepted =
                                         if all_matched { draft.len() } else { emitted_spec.len().saturating_sub(1) };
-                                    c.spec_k = next_spec_k(c.spec_k, draft.len(), accepted, max_spec_cfg);
+                                    c.spec_k = if opts.fixed_spec_block {
+                                        max_spec_cfg
+                                    } else {
+                                        next_spec_k(c.spec_k, draft.len(), accepted, max_spec_cfg)
+                                    };
                                     st.spec_drafted.fetch_add(draft.len() as u64, Ordering::Relaxed);
                                     st.spec_accepted.fetch_add(accepted as u64, Ordering::Relaxed);
                                     backend.truncate_seq(it.seq, c.tokens.len() - 1);
@@ -835,7 +867,11 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                                     at_max = sched.sync_after_spec(it.seq, base_len, &emitted_spec).unwrap_or(true);
                                     let accepted =
                                         if all_matched { draft.len() } else { emitted_spec.len().saturating_sub(1) };
-                                    c.spec_k = next_spec_k(c.spec_k, draft.len(), accepted, max_spec_cfg);
+                                    c.spec_k = if opts.fixed_spec_block {
+                                        max_spec_cfg
+                                    } else {
+                                        next_spec_k(c.spec_k, draft.len(), accepted, max_spec_cfg)
+                                    };
                                     st.spec_drafted.fetch_add(draft.len() as u64, Ordering::Relaxed);
                                     st.spec_accepted.fetch_add(accepted as u64, Ordering::Relaxed);
                                     backend.truncate_seq(it.seq, c.tokens.len() - 1);
@@ -883,7 +919,7 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                     && sched.running() == n_dec
                     && decode_items.iter().all(|it| seqs.get(&it.seq).is_none_or(|c| c.grammar.is_none()));
                 let mut spec_rounds = 0usize;
-                while all_decoding && spec_rounds < 16 {
+                while all_decoding && spec_rounds < 256 {
                     if pending_cmd.is_none() {
                         pending_cmd = rx.try_recv().ok();
                     }
@@ -1000,7 +1036,11 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                         let at_max = sched.sync_after_spec(it.seq, base_len, &emitted).unwrap_or(true);
                         if !draft.is_empty() {
                             let accepted = if all_matched { draft.len() } else { emitted.len().saturating_sub(1) };
-                            c.spec_k = next_spec_k(c.spec_k, draft.len(), accepted, max_spec_cfg);
+                            c.spec_k = if opts.fixed_spec_block {
+                                max_spec_cfg
+                            } else {
+                                next_spec_k(c.spec_k, draft.len(), accepted, max_spec_cfg)
+                            };
                             st.spec_drafted.fetch_add(draft.len() as u64, Ordering::Relaxed);
                             st.spec_accepted.fetch_add(accepted as u64, Ordering::Relaxed);
                         }
@@ -1272,6 +1312,7 @@ mod tests {
                     prefix_cache: true,
                     ngram_spec_tokens: 0,
                     model_spec_tokens: 3,
+                    ..Default::default()
                 },
                 "spec-test",
             );
@@ -1477,6 +1518,7 @@ mod tests {
                     prefix_cache: false,
                     ngram_spec_tokens: 0,
                     model_spec_tokens: 4,
+                    ..Default::default()
                 },
                 "batch-spec-test",
             );

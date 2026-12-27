@@ -197,6 +197,58 @@ impl QuantWeight {
         Self::from_raw_slice(ty, &buf, n_in, total_rows, stream, isq)
     }
 
+    /// Try to concatenate full 2-D GGUF tensors `names` when they share `n_in` and `GgmlType`.
+    /// Returns `Ok(None)` when types differ (heterogeneous mixed-quant layers) or `TLLM_FUSED_PROJ=0`.
+    pub fn try_concat_2d(
+        g: &Gguf,
+        stream: &Arc<CudaStream>,
+        names: &[&str],
+        isq: IsqMode,
+    ) -> Result<Option<Self>> {
+        if names.len() < 2 || std::env::var("TLLM_FUSED_PROJ").is_ok_and(|v| v == "0") {
+            return Ok(None);
+        }
+        let mut parts = Vec::with_capacity(names.len());
+        let first = g.tensor(names[0])?;
+        if first.dims.len() < 2 || first.dims[2..].iter().any(|&d| d != 1) {
+            return Ok(None);
+        }
+        let n_in = first.dims[0] as usize;
+        let ty = first.ty;
+        for &name in names {
+            let Ok(t) = g.tensor(name) else { return Ok(None) };
+            if t.dims.len() < 2 || t.dims[2..].iter().any(|&d| d != 1) || t.dims[0] as usize != n_in || t.ty != ty {
+                return Ok(None);
+            }
+            parts.push((name, 0usize, t.dims[1] as usize));
+        }
+        Self::concat_2d_col_shards(g, stream, &parts, isq).map(Some)
+    }
+
+    /// Concatenate already-uploaded device `QuantWeight` slices when they share `(n_in, ty)`.
+    /// Appends 16 bytes of zero slack so `gemv_q8_0_v4` 16-byte loads are always eligible.
+    pub fn concat_device(stream: &Arc<CudaStream>, parts: &[&Self]) -> Result<Option<Self>> {
+        if parts.len() < 2 || std::env::var("TLLM_FUSED_PROJ").is_ok_and(|v| v == "0") {
+            return Ok(None);
+        }
+        let n_in = parts[0].n_in;
+        let ty = parts[0].ty;
+        if parts.iter().any(|p| p.n_in != n_in || p.ty != ty) {
+            return Ok(None);
+        }
+        let row_bytes = ty.bytes_for(n_in as u64);
+        let total_rows: usize = parts.iter().map(|p| p.n_out).sum();
+        let total_bytes = total_rows * row_bytes;
+        let mut dst = stream.alloc_zeros::<u8>((total_bytes + 16).next_multiple_of(16))?;
+        let mut off = 0usize;
+        for p in parts {
+            let nb = p.n_out * row_bytes;
+            stream.memcpy_dtod(&p.bytes.slice(0..nb), &mut dst.slice_mut(off..off + nb))?;
+            off += nb;
+        }
+        Ok(Some(Self { bytes: dst, ty, n_in, n_out: total_rows }))
+    }
+
     /// Upload a row-parallel input-column shard `[col_start .. col_start + col_count]`
     /// of a 2-D GGUF weight tensor (`dims = [n_in, n_out]`) onto `stream`.
     pub fn load_2d_row_shard(

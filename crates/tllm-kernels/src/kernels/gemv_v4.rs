@@ -23,15 +23,16 @@
 use core::arch::nvptx::*;
 
 const CHUNK_BLOCKS: usize = 32;
+#[allow(dead_code)]
 const CHUNK_BYTES: usize = CHUNK_BLOCKS * 34; // 1088 = 68 * 16
 /// Per-warp smem slice: one chunk plus up to 14 bytes of row-start misalignment, rounded to 16.
 const SLICE_BYTES: usize = 1104;
 const WARPS: usize = 8;
 
-/// Expand `$body` for the constant indices `0..8` that are `< $lim`.
+/// Expand `$body` for the constant indices `0..16` that are `< $lim`.
 macro_rules! gv_unroll {
     ($i:ident < $lim:expr => $body:block) => {
-        gv_unroll!(@go $i, $lim, $body; 0 1 2 3 4 5 6 7)
+        gv_unroll!(@go $i, $lim, $body; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
     };
     (@go $i:ident, $lim:expr, $body:block; $($n:literal)*) => {
         $( { let $i: usize = $n; if $i < $lim $body } )*
@@ -136,6 +137,81 @@ unsafe fn syncwarp() {
 }
 
 #[inline(always)]
+unsafe fn lds_u32_aligned(addr: u32) -> u32 {
+    let r: u32;
+    core::arch::asm!("ld.shared.b32 {r}, [{a}];", r = out(reg32) r, a = in(reg32) addr, options(readonly, nostack));
+    r
+}
+
+#[inline(always)]
+fn shf_r_clamp(a: u32, b: u32, sh: u32) -> u32 {
+    let r: u32;
+    unsafe {
+        core::arch::asm!(
+            "shf.r.clamp.b32 {r}, {a}, {b}, {s};",
+            r = out(reg32) r, a = in(reg32) a, b = in(reg32) b, s = in(reg32) sh,
+            options(pure, nomem, nostack),
+        );
+    }
+    r
+}
+
+#[inline(always)]
+fn prmt(a: u32, b: u32, sel: u32) -> u32 {
+    let r: u32;
+    unsafe {
+        core::arch::asm!(
+            "prmt.b32 {r}, {a}, {b}, {s};",
+            r = out(reg32) r, a = in(reg32) a, b = in(reg32) b, s = in(reg32) sel,
+            options(pure, nomem, nostack),
+        );
+    }
+    r
+}
+
+#[inline(always)]
+fn mxfp4_lut4(q: u32) -> u32 {
+    const POS0: u32 = 0x0302_0100;
+    const POS1: u32 = 0x0c08_0604;
+    const NEG0: u32 = 0xfdfe_ff00;
+    const NEG1: u32 = 0xf4f8_fafc;
+    let sel = q & 0x7777;
+    let pos = prmt(POS0, POS1, sel);
+    let neg = prmt(NEG0, NEG1, sel);
+    let mask = prmt(0x0000_ff00, 0, (q >> 3) & 0x1111);
+    (pos & !mask) | (neg & mask)
+}
+
+#[inline(always)]
+fn mxfp4_expand(raw: [u32; 4]) -> [u32; 8] {
+    let mut o = [0u32; 8];
+    gv_unroll!(i < 4 => {
+        let a = mxfp4_lut4(raw[i]);
+        let b = mxfp4_lut4(raw[i] >> 16);
+        o[i] = prmt(a, b, 0x6420);
+        o[4 + i] = prmt(a, b, 0x7531);
+    });
+    o
+}
+
+#[inline(always)]
+unsafe fn ld_global_nc_v4_bounded(w: *const u8, byte_off: usize, w_end: usize) -> [u32; 4] {
+    if byte_off + 16 <= w_end {
+        ld_global_nc_v4(w.add(byte_off))
+    } else if byte_off < w_end {
+        let mut tmp = [0u32; 4];
+        let mut b = 0usize;
+        while b < 16 && byte_off + b < w_end {
+            tmp[b >> 2] |= (*w.add(byte_off + b) as u32) << ((b & 3) * 8);
+            b += 1;
+        }
+        tmp
+    } else {
+        [0; 4]
+    }
+}
+
+#[inline(always)]
 unsafe fn gemv_q8_0_v4_body<const M: usize>(
     smem: u32,
     y: *mut f32,
@@ -154,27 +230,32 @@ unsafe fn gemv_q8_0_v4_body<const M: usize>(
     }
     let m = (m as usize).min(M);
     let nblk = (n_in >> 5) as usize;
+    if nblk == 0 {
+        return;
+    }
+    let w_end = n_out as usize * nblk * 34;
     // Row starts are 2-byte aligned (`34 * nblk` is even); load from the 16-byte boundary below
     // and skip `delta` bytes in smem. `1088 % 16 == 0`, so `delta` is the same for every chunk.
     let row_off = row * nblk * 34;
     let delta = row_off & 15;
-    let wrow = w.add(row_off - delta);
+    let base_off = row_off - delta;
     let sbase = smem + (warp * SLICE_BYTES) as u32;
     let mut acc = [0.0f32; M];
+
+    let v0 = lane;
+    let v1 = lane + 32;
+    let v2 = lane + 64;
+    let nb0 = nblk.min(CHUNK_BLOCKS);
+    let nvec0 = (delta + nb0 * 34).div_ceil(16);
+    let mut a = if v0 < nvec0 { ld_global_nc_v4_bounded(w, base_off + v0 * 16, w_end) } else { [0; 4] };
+    let mut b = if v1 < nvec0 { ld_global_nc_v4_bounded(w, base_off + v1 * 16, w_end) } else { [0; 4] };
+    let mut c = if v2 < nvec0 { ld_global_nc_v4_bounded(w, base_off + v2 * 16, w_end) } else { [0; 4] };
 
     let mut c0 = 0usize;
     while c0 < nblk {
         let nb = if nblk - c0 < CHUNK_BLOCKS { nblk - c0 } else { CHUNK_BLOCKS };
-        let nvec = (delta + nb * 34).div_ceil(16); // <= 69 (may read <= 15 B past the row)
-        let src = wrow.add(c0 * 34);
-        // 68 vectors per full chunk: lanes 0..31, 32..63, then lanes 0..3 take 64..67.
-        let v0 = lane;
-        let v1 = lane + 32;
-        let v2 = lane + 64;
-        let a = if v0 < nvec { ld_global_nc_v4(src.add(v0 * 16)) } else { [0; 4] };
-        let b = if v1 < nvec { ld_global_nc_v4(src.add(v1 * 16)) } else { [0; 4] };
-        let c = if v2 < nvec { ld_global_nc_v4(src.add(v2 * 16)) } else { [0; 4] };
-        syncwarp(); // previous chunk's smem reads are done
+        let nvec = (delta + nb * 34).div_ceil(16);
+        syncwarp();
         if v0 < nvec {
             st_shared_v4(sbase + (v0 * 16) as u32, a);
         }
@@ -185,6 +266,17 @@ unsafe fn gemv_q8_0_v4_body<const M: usize>(
             st_shared_v4(sbase + (v2 * 16) as u32, c);
         }
         syncwarp();
+
+        let next_c0 = c0 + nb;
+        if next_c0 < nblk {
+            let next_nb = if nblk - next_c0 < CHUNK_BLOCKS { nblk - next_c0 } else { CHUNK_BLOCKS };
+            let next_nvec = (delta + next_nb * 34).div_ceil(16);
+            let next_off = base_off + next_c0 * 34;
+            a = if v0 < next_nvec { ld_global_nc_v4_bounded(w, next_off + v0 * 16, w_end) } else { [0; 4] };
+            b = if v1 < next_nvec { ld_global_nc_v4_bounded(w, next_off + v1 * 16, w_end) } else { [0; 4] };
+            c = if v2 < next_nvec { ld_global_nc_v4_bounded(w, next_off + v2 * 16, w_end) } else { [0; 4] };
+        }
+
         if lane < nb {
             let sp = sbase + (delta + lane * 34) as u32;
             let dw = ld_shared_f16_as_f32(sp);
@@ -213,7 +305,117 @@ unsafe fn gemv_q8_0_v4_body<const M: usize>(
                 }
             });
         }
-        c0 += nb;
+        c0 = next_c0;
+    }
+    gv_unroll!(r < M => {
+        if r < m {
+            let t = warp_sum(acc[r]);
+            if lane == 0 {
+                *y.add(r * n_out as usize + row) = t;
+            }
+        }
+    });
+}
+
+const MX_SLICE_BYTES: usize = 560; // 32 * 17 = 544 + 16 misalignment headroom
+
+#[inline(always)]
+unsafe fn gemv_mxfp4_v4_body<const M: usize>(
+    smem: u32,
+    y: *mut f32,
+    w: *const u8,
+    x_act: *const u8,
+    m: u32,
+    n_in: u32,
+    n_out: u32,
+) {
+    let tid = _thread_idx_x() as usize;
+    let warp = tid >> 5;
+    let lane = tid & 31;
+    let row = _block_idx_x() as usize * WARPS + warp;
+    if row >= n_out as usize {
+        return;
+    }
+    let m = (m as usize).min(M);
+    let nblk = (n_in >> 5) as usize;
+    if nblk == 0 {
+        return;
+    }
+    let w_end = n_out as usize * nblk * 17;
+    // 32 MXFP4 blocks = 544 bytes = 34 * 16 bytes, so `delta = row_off & 15` is invariant across chunks!
+    let row_off = row * nblk * 17;
+    let delta = row_off & 15;
+    let base_off = row_off - delta;
+    let sbase = smem + (warp * MX_SLICE_BYTES) as u32;
+    let mut acc = [0.0f32; M];
+
+    let v0 = lane;
+    let v1 = lane + 32;
+    let nb0 = nblk.min(CHUNK_BLOCKS);
+    let nvec0 = (delta + nb0 * 17).div_ceil(16);
+    let mut a = if v0 < nvec0 { ld_global_nc_v4_bounded(w, base_off + v0 * 16, w_end) } else { [0; 4] };
+    let mut b = if v1 < nvec0 { ld_global_nc_v4_bounded(w, base_off + v1 * 16, w_end) } else { [0; 4] };
+
+    let mut c0 = 0usize;
+    while c0 < nblk {
+        let nb = if nblk - c0 < CHUNK_BLOCKS { nblk - c0 } else { CHUNK_BLOCKS };
+        let nvec = (delta + nb * 17).div_ceil(16);
+        syncwarp();
+        if v0 < nvec {
+            st_shared_v4(sbase + (v0 * 16) as u32, a);
+        }
+        if v1 < nvec {
+            st_shared_v4(sbase + (v1 * 16) as u32, b);
+        }
+        syncwarp();
+
+        let next_c0 = c0 + nb;
+        if next_c0 < nblk {
+            let next_nb = if nblk - next_c0 < CHUNK_BLOCKS { nblk - next_c0 } else { CHUNK_BLOCKS };
+            let next_nvec = (delta + next_nb * 17).div_ceil(16);
+            let next_off = base_off + next_c0 * 17;
+            a = if v0 < next_nvec { ld_global_nc_v4_bounded(w, next_off + v0 * 16, w_end) } else { [0; 4] };
+            b = if v1 < next_nvec { ld_global_nc_v4_bounded(w, next_off + v1 * 16, w_end) } else { [0; 4] };
+        }
+
+        if lane < nb {
+            let o = delta + lane * 17;
+            let wb = sbase + (o & !3) as u32;
+            let sub = (o & 3) as u32;
+            let mut wv = [0u32; 5];
+            gv_unroll!(i < 5 => {
+                wv[i] = lds_u32_aligned(wb + (i as u32) * 4);
+            });
+            let e = ((wv[0] >> (8 * sub)) & 0xff) as u8;
+            let dw = 0.5 * crate::math::e8m0_to_f32(e);
+            let sh = 8 * (sub + 1);
+            let mut rq = [0u32; 4];
+            gv_unroll!(i < 4 => {
+                rq[i] = shf_r_clamp(wv[i], wv[i + 1], sh);
+            });
+            let q = mxfp4_expand(rq);
+            let blk = c0 + lane;
+            gv_unroll!(r < M => {
+                if r < m {
+                    let xa = x_act.add((r * nblk + blk) * 40);
+                    let dx = ld_global_nc_f32(xa);
+                    let x01 = ld_global_nc_v2(xa.add(8));
+                    let x23 = ld_global_nc_v2(xa.add(16));
+                    let x45 = ld_global_nc_v2(xa.add(24));
+                    let x67 = ld_global_nc_v2(xa.add(32));
+                    let mut s = dp4a(q[0], x01[0], 0);
+                    s = dp4a(q[1], x01[1], s);
+                    s = dp4a(q[2], x23[0], s);
+                    s = dp4a(q[3], x23[1], s);
+                    s = dp4a(q[4], x45[0], s);
+                    s = dp4a(q[5], x45[1], s);
+                    s = dp4a(q[6], x67[0], s);
+                    s = dp4a(q[7], x67[1], s);
+                    acc[r] += dw * dx * (s as f32);
+                }
+            });
+        }
+        c0 = next_c0;
     }
     gv_unroll!(r < M => {
         if r < m {
@@ -249,7 +451,38 @@ macro_rules! gv_entry {
     };
 }
 
+macro_rules! gv_mx_entry {
+    ($name:ident, $smem:ident, $m:literal) => {
+        /// Coalesced `MXFP4` x `ActQ8` GEMV for up to
+        #[doc = concat!(stringify!($m), " activation rows (`544 B = 34 x v4` chunks + `prmt` LUT).")]
+        #[no_mangle]
+        pub unsafe extern "ptx-kernel" fn $name(
+            y: *mut f32,
+            w: *const u8,
+            x_act: *const u8,
+            m: u32,
+            n_in: u32,
+            n_out: u32,
+        ) {
+            let s: u32;
+            core::arch::asm!(
+                concat!(".shared .align 16 .b8 ", stringify!($smem), "[4480];"),
+                concat!("mov.u32 {0}, ", stringify!($smem), ";"),
+                out(reg32) s,
+            );
+            gemv_mxfp4_v4_body::<$m>(s, y, w, x_act, m, n_in, n_out);
+        }
+    };
+}
+
 gv_entry!(gemv_q8_0_v4_m1, gv_smem_m1, 1);
 gv_entry!(gemv_q8_0_v4_m2, gv_smem_m2, 2);
 gv_entry!(gemv_q8_0_v4_m4, gv_smem_m4, 4);
 gv_entry!(gemv_q8_0_v4_m8, gv_smem_m8, 8);
+gv_entry!(gemv_q8_0_v4_m16, gv_smem_m16, 16);
+
+gv_mx_entry!(gemv_mxfp4_v4_m1, gv_mx_smem_m1, 1);
+gv_mx_entry!(gemv_mxfp4_v4_m2, gv_mx_smem_m2, 2);
+gv_mx_entry!(gemv_mxfp4_v4_m4, gv_mx_smem_m4, 4);
+gv_mx_entry!(gemv_mxfp4_v4_m8, gv_mx_smem_m8, 8);
+gv_mx_entry!(gemv_mxfp4_v4_m16, gv_mx_smem_m16, 16);

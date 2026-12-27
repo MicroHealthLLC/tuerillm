@@ -21,7 +21,7 @@ out_dir="$here/ptx"
 mkdir -p "$out_dir"
 
 # entry=threads,min_ctas_per_sm
-LAUNCH_BOUNDS="gemm_w8a8_tiled_128x128=512,1 gemm_w8a8_tiled_128x64=512,1"
+LAUNCH_BOUNDS="gemm_w8a8_tiled_128x128=512,1 gemm_w8a8_tiled_128x64=512,1 gemm_w8a8_tiled_128x32=512,1 moe_w8a8_tiled_128x32=512,1"
 
 build_one() {
     local arch="$1"

@@ -22,25 +22,31 @@ use crate::ptx::{rope_neox_tables_at, rope_neox_tables_range, Kernels};
 use crate::quant::{load_f32_vec, IsqMode, QuantWeight};
 use crate::tp::{PinnedHostArena, TpEventBarrier, TpGroup};
 
-const MAX_PREFILL_CHUNK: usize = 2048;
+const DEFAULT_PREFILL_CHUNK: usize = 2048;
 const MAX_DECODE_BATCH: usize = 64;
 const MAX_DECODE_BLOCKS_PER_SEQ: usize = 65_536;
+
+enum GlimmerQkvg {
+    Fused(QuantWeight),
+    Split { wq: QuantWeight, wk: QuantWeight, wv: QuantWeight, attn_gate: QuantWeight },
+}
+
+enum GlimmerFfn {
+    Fused(QuantWeight),
+    Split { gate: QuantWeight, up: QuantWeight },
+}
 
 /// Per-GPU shard of one layer's weights (supports `Q8_0`, `BF16`, `F16`, `Q4_K`, `Q6_K`, `UD-*`, etc.).
 struct LayerShard {
     attn_norm: CudaSlice<f32>, // replicated
-    wq: QuantWeight,           // col-parallel [n_q_heads/W * hd, hidden]
-    wk: QuantWeight,           // col-parallel [nkvh_sh * hd, hidden]
-    wv: QuantWeight,
-    wo: QuantWeight,        // row-parallel [hidden, n_q_heads/W * hd]
-    q_norm: CudaSlice<f32>, // replicated [hd]
-    k_norm: CudaSlice<f32>, // replicated [hd]
-    attn_gate: QuantWeight, // col-parallel [n_q_heads/W * hd, hidden]
+    qkvg: GlimmerQkvg,         // col-parallel [q + k + v + gate, hidden]
+    wo: QuantWeight,           // row-parallel [hidden, n_q_heads/W * hd]
+    q_norm: CudaSlice<f32>,    // replicated [hd]
+    k_norm: CudaSlice<f32>,    // replicated [hd]
     post_attn_norm: CudaSlice<f32>,
     ffn_norm: CudaSlice<f32>,
-    ffn_gate: QuantWeight, // col-parallel [n_ff/W, hidden]
-    ffn_up: QuantWeight,   // col-parallel [n_ff/W, hidden]
-    ffn_down: QuantWeight, // row-parallel [hidden, n_ff/W]
+    ffn: GlimmerFfn,           // col-parallel [2 * n_ff/W, hidden]
+    ffn_down: QuantWeight,     // row-parallel [hidden, n_ff/W]
     post_ffn_norm: CudaSlice<f32>,
 }
 
@@ -61,13 +67,14 @@ struct GpuBufs {
     sin: CudaSlice<f32>,
     normed: CudaSlice<f32>,
     x_act: CudaSlice<u8>,
+    qkvg_tmp: CudaSlice<f32>,
     q: CudaSlice<f32>,
     kbuf: CudaSlice<f32>,
     vbuf: CudaSlice<f32>,
     attn: CudaSlice<f32>,
     gatev: CudaSlice<f32>,
     gatef: CudaSlice<f32>,
-    up: CudaSlice<f32>,
+    gate_up: CudaSlice<f32>,
     acc: CudaSlice<f32>,  // all-reduce accumulator (own)
     recv: CudaSlice<f32>, // all-reduce peer-pull scratch (own)
     logits_1: CudaSlice<f32>,
@@ -102,14 +109,15 @@ impl GpuBufs {
             cos: s.alloc_zeros::<f32>(r * (hd / 2).max(1))?,
             sin: s.alloc_zeros::<f32>(r * (hd / 2).max(1))?,
             normed: s.alloc_zeros::<f32>(r * h)?,
-            x_act: s.alloc_zeros::<u8>(max_act_dim.div_ceil(32).max(1) * 40)?,
+            x_act: s.alloc_zeros::<u8>(r * max_act_dim.div_ceil(32).max(1) * 40)?,
+            qkvg_tmp: s.alloc_zeros::<f32>(r * (2 * q_cols + 2 * kv_cols))?,
             q: s.alloc_zeros::<f32>(r * q_cols)?,
             kbuf: s.alloc_zeros::<f32>(r * kv_cols)?,
             vbuf: s.alloc_zeros::<f32>(r * kv_cols)?,
             attn: s.alloc_zeros::<f32>(r * q_cols)?,
             gatev: s.alloc_zeros::<f32>(r * q_cols)?,
             gatef: s.alloc_zeros::<f32>(r * nff_sh)?,
-            up: s.alloc_zeros::<f32>(r * nff_sh)?,
+            gate_up: s.alloc_zeros::<f32>(r * 2 * nff_sh)?,
             acc: s.alloc_zeros::<f32>(r * h)?,
             recv: s.alloc_zeros::<f32>(r * h)?,
             logits_1: s.alloc_zeros::<f32>(vocab_sh)?,
@@ -120,6 +128,16 @@ impl GpuBufs {
     }
 }
 
+/// Persistent per-GPU prefill workspace (`t_n <= prefill_chunk`), eliminating 88 `cuMemAlloc` /
+/// `cuMemFree` driver lock stalls per prefill chunk!
+struct PrefillShardBufs {
+    cap: usize,
+    b: GpuBufs,
+    slots: CudaSlice<u32>,
+    btable: CudaSlice<u32>,
+    feats: Option<CudaSlice<f32>>,
+}
+
 /// Persistent per-GPU workspace for `m <= MAX_DECODE_BATCH` (`64`), eliminating `cudaMalloc`
 /// churn on single-user decode (`m = 1`), speculative verify (`m = K + 1`), and batch decode (`m = B`).
 struct PagedDecodeBufs {
@@ -128,22 +146,23 @@ struct PagedDecodeBufs {
     seq_lens: CudaSlice<u32>,
     btable_1: CudaSlice<u32>,
     pinned: PinnedHostArena,
-    /// CUDA-graph replay of the single-sequence `t_n == 1` layer loop (`TLLM_TP_GRAPH=0` disables).
+    /// Bucketed `(m_run, bt_stride)` CUDA-graph cache for decode (`m=1`), verify (`m=16`), and batch (`m=B`).
     cap: Option<DecodeGraph>,
     /// GPU 0 only, with a `DFlash` drafter attached: `[MAX_DECODE_BATCH, n_taps * hidden]` target-layer
     /// input hiddens of the step's rows (fixed address, so the decode graph writes it too).
     dflash_feats: Option<CudaSlice<f32>>,
 }
 
-/// Per-GPU capture state: a second `Kernels` bound to a capturable (non-legacy) stream, and the
-/// instantiated graph of the whole layer loop (embed and LM head stay on the main stream). All
-/// per-step inputs (`ids`/`x`, rope tables, slot, block table, `seq_lens`) live in fixed device
-/// buffers, attention sizes its splits from the static block-table capacity, and the spin
-/// all-reduce takes its ring position from a device counter, so one capture serves every step.
+enum TpGraphSlot {
+    Warmed,
+    Captured(SendGraph),
+    Disabled,
+}
+
 struct DecodeGraph {
     k: Kernels,
     s: Arc<CudaStream>,
-    graph: Option<SendGraph>,
+    graphs: std::collections::HashMap<(usize, usize), TpGraphSlot>,
 }
 
 struct SendGraph(cudarc::driver::CudaGraph);
@@ -160,6 +179,27 @@ enum ShardHeadOut {
     None,
     Greedy(Vec<(u32, f32)>),
     Full(Vec<f32>),
+}
+
+/// Disjoint mutable-slice view so rank `gi` of `TpGroup::parallel_for` borrows `&mut slice[gi]`
+/// without per-step `std::thread::scope` spawn/join overhead.
+struct DisjointMut<'a, T> {
+    ptr: *mut T,
+    len: usize,
+    _lt: std::marker::PhantomData<&'a mut [T]>,
+}
+// SAFETY: each concurrent worker rank accesses a distinct index `gi < len`.
+unsafe impl<T: Send> Sync for DisjointMut<'_, T> {}
+unsafe impl<T: Send> Send for DisjointMut<'_, T> {}
+impl<'a, T> DisjointMut<'a, T> {
+    fn new(slice: &'a mut [T]) -> Self {
+        Self { ptr: slice.as_mut_ptr(), len: slice.len(), _lt: std::marker::PhantomData }
+    }
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn get(&self, idx: usize) -> &mut T {
+        debug_assert!(idx < self.len);
+        unsafe { &mut *self.ptr.add(idx) }
+    }
 }
 
 /// A per-GPU all-reduce partial buffer shared across the worker threads.
@@ -257,18 +297,19 @@ fn run_shard_lm_head(
     }
     let h = cfg.hidden;
     let hu = h as u32;
-    if lm_rows == 1 && t_n > 1 {
-        s.memcpy_dtod(&b.x.slice((t_n - 1) * h..t_n * h), &mut b.last_x)?;
-        k.rms_norm(&mut b.normed, &b.last_x, out_norm, cfg.eps, 1, hu)?;
-    } else {
-        k.rms_norm(&mut b.normed, &b.x, out_norm, cfg.eps, lm_rows, hu)?;
-    }
-
+    let h_q8 = h.is_multiple_of(32) && out_w.uses_dp4a();
     if lm_rows == 1 {
-        let act = if h.is_multiple_of(32) {
-            k.quantize_act_q8(&mut b.x_act, &b.normed, (h / 32) as u32)?;
+        let src_x = if t_n > 1 {
+            s.memcpy_dtod(&b.x.slice((t_n - 1) * h..t_n * h), &mut b.last_x)?;
+            &b.last_x
+        } else {
+            &b.x
+        };
+        let act = if h_q8 {
+            k.rms_norm_quantize_q8(&mut b.x_act, None, src_x, out_norm, cfg.eps, 1, hu)?;
             Some(&b.x_act)
         } else {
+            k.rms_norm(&mut b.normed, src_x, out_norm, cfg.eps, 1, hu)?;
             None
         };
         out_w.matmul(k, &mut b.logits_1, &b.normed, act, 1)?;
@@ -279,20 +320,32 @@ fn run_shard_lm_head(
             k.softcap(&mut b.logits_1, cfg.final_softcap, vocab_sh as u32)?;
         }
         if fast_greedy {
-            k.argmax_rows(&mut b.argmax_ids, &b.logits_1, 1, vocab_sh as u32)?;
-            s.synchronize()?;
-            let id_local = s.clone_dtoh(&b.argmax_ids.slice(0..1))?[0];
-            let idx = id_local as usize;
-            s.memcpy_dtod(&b.logits_1.slice(idx..idx + 1), &mut b.argmax_vals.slice_mut(0..1))?;
-            s.synchronize()?;
-            let val = s.clone_dtoh(&b.argmax_vals.slice(0..1))?[0];
-            return Ok(ShardHeadOut::Greedy(vec![((gi * vocab_sh) as u32 + id_local, val)]));
+            k.argmax_rows_val(
+                &mut b.argmax_ids,
+                Some(&mut b.argmax_vals),
+                &b.logits_1,
+                1,
+                vocab_sh as u32,
+                (gi * vocab_sh) as u32,
+            )?;
+            let mut id_h = [0u32; 1];
+            let mut val_h = [0.0f32; 1];
+            s.memcpy_dtoh(&b.argmax_ids.slice(0..1), &mut id_h)?;
+            s.memcpy_dtoh(&b.argmax_vals.slice(0..1), &mut val_h)?;
+            return Ok(ShardHeadOut::Greedy(vec![(id_h[0], val_h[0])]));
         }
         s.synchronize()?;
         return Ok(ShardHeadOut::Full(s.clone_dtoh(&b.logits_1)?));
     }
 
-    out_w.matmul(k, &mut b.logits, &b.normed, None, lm_rows)?;
+    let act_m = if h_q8 {
+        k.rms_norm_quantize_q8(&mut b.x_act, None, &b.x, out_norm, cfg.eps, lm_rows, hu)?;
+        Some(&b.x_act)
+    } else {
+        k.rms_norm(&mut b.normed, &b.x, out_norm, cfg.eps, lm_rows, hu)?;
+        None
+    };
+    out_w.matmul(k, &mut b.logits, &b.normed, act_m, lm_rows)?;
     let rows_u = lm_rows as usize;
     let total_lg = rows_u * vocab_sh;
     if (cfg.logit_scale - 1.0).abs() > f32::EPSILON {
@@ -302,17 +355,19 @@ fn run_shard_lm_head(
         k.softcap(&mut b.logits, cfg.final_softcap, total_lg as u32)?;
     }
     if fast_greedy {
-        k.argmax_rows(&mut b.argmax_ids, &b.logits, lm_rows, vocab_sh as u32)?;
-        s.synchronize()?;
-        let ids_h = s.clone_dtoh(&b.argmax_ids.slice(0..rows_u))?;
-        for (r, &id_loc) in ids_h.iter().enumerate() {
-            let idx = r * vocab_sh + (id_loc as usize);
-            s.memcpy_dtod(&b.logits.slice(idx..idx + 1), &mut b.argmax_vals.slice_mut(r..r + 1))?;
-        }
-        s.synchronize()?;
-        let vals_h = s.clone_dtoh(&b.argmax_vals.slice(0..rows_u))?;
-        let base_id = (gi * vocab_sh) as u32;
-        let pairs = (0..rows_u).map(|r| (base_id + ids_h[r], vals_h[r])).collect();
+        k.argmax_rows_val(
+            &mut b.argmax_ids,
+            Some(&mut b.argmax_vals),
+            &b.logits,
+            lm_rows,
+            vocab_sh as u32,
+            (gi * vocab_sh) as u32,
+        )?;
+        let mut ids_h = vec![0u32; rows_u];
+        let mut vals_h = vec![0.0f32; rows_u];
+        s.memcpy_dtoh(&b.argmax_ids.slice(0..rows_u), &mut ids_h)?;
+        s.memcpy_dtoh(&b.argmax_vals.slice(0..rows_u), &mut vals_h)?;
+        let pairs = ids_h.into_iter().zip(vals_h).collect();
         return Ok(ShardHeadOut::Greedy(pairs));
     }
     s.synchronize()?;
@@ -400,25 +455,48 @@ impl PhaseCtx<'_> {
     fn project_qkv_and_rope(&self, t_n: usize, b: &mut GpuBufs) -> Result<()> {
         let c = self.cfg;
         let hd = c.head_dim;
+        let q_cols = (self.nqh_sh * hd) as u32;
+        let kv_cols = (self.nkvh_sh * hd) as u32;
         let (m, hu) = (t_n as u32, c.hidden as u32);
         let (k, lw) = (self.k, self.layer);
-        k.rms_norm(&mut b.normed, &b.x, &lw.attn_norm, c.eps, m, hu)?;
-        if m == 1 && c.hidden.is_multiple_of(32) {
-            k.quantize_act_q8(&mut b.x_act, &b.normed, (c.hidden / 32) as u32)?;
-            lw.wq.matmul(k, &mut b.q, &b.normed, Some(&b.x_act), 1)?;
-            lw.wk.matmul(k, &mut b.kbuf, &b.normed, Some(&b.x_act), 1)?;
-            lw.wv.matmul(k, &mut b.vbuf, &b.normed, Some(&b.x_act), 1)?;
-            lw.attn_gate.matmul(k, &mut b.gatev, &b.normed, Some(&b.x_act), 1)?;
+        let qkv_uses_q8 = match &lw.qkvg {
+            GlimmerQkvg::Fused(w) => w.uses_dp4a(),
+            GlimmerQkvg::Split { wq, wk, wv, attn_gate } => {
+                wq.uses_dp4a() && wk.uses_dp4a() && wv.uses_dp4a() && attn_gate.uses_dp4a()
+            }
+        };
+        let act_h = if c.hidden.is_multiple_of(32) && qkv_uses_q8 {
+            k.rms_norm_quantize_q8(&mut b.x_act, None, &b.x, &lw.attn_norm, c.eps, m, hu)?;
+            Some(&b.x_act)
         } else {
-            lw.wq.matmul(k, &mut b.q, &b.normed, None, m)?;
-            lw.wk.matmul(k, &mut b.kbuf, &b.normed, None, m)?;
-            lw.wv.matmul(k, &mut b.vbuf, &b.normed, None, m)?;
-            lw.attn_gate.matmul(k, &mut b.gatev, &b.normed, None, m)?;
+            k.rms_norm(&mut b.normed, &b.x, &lw.attn_norm, c.eps, m, hu)?;
+            None
+        };
+        match &lw.qkvg {
+            GlimmerQkvg::Fused(wqkvg) => {
+                wqkvg.matmul(k, &mut b.qkvg_tmp, &b.normed, act_h, m)?;
+                k.split4_rows(
+                    &mut b.q,
+                    &mut b.kbuf,
+                    &mut b.vbuf,
+                    &mut b.gatev,
+                    &b.qkvg_tmp,
+                    m,
+                    q_cols,
+                    kv_cols,
+                    kv_cols,
+                    q_cols,
+                )?;
+            }
+            GlimmerQkvg::Split { wq, wk, wv, attn_gate } => {
+                wq.matmul(k, &mut b.q, &b.normed, act_h, m)?;
+                wk.matmul(k, &mut b.kbuf, &b.normed, act_h, m)?;
+                wv.matmul(k, &mut b.vbuf, &b.normed, act_h, m)?;
+                attn_gate.matmul(k, &mut b.gatev, &b.normed, act_h, m)?;
+            }
         }
         k.rms_norm_inplace(&mut b.q, &lw.q_norm, c.eps, (t_n * self.nqh_sh) as u32, hd as u32)?;
         k.rms_norm_inplace(&mut b.kbuf, &lw.k_norm, c.eps, (t_n * self.nkvh_sh) as u32, hd as u32)?;
-        // Muse-Glimmer uses iRoPE (`layer_rope_theta = 0` / NoPE on global `!is_swa` layers,
-        // NORM interleaved RoPE on sliding-window `is_swa` layers).
         if c.is_swa[self.il] {
             k.rope(&mut b.q, &b.cos, &b.sin, m, self.nqh_sh as u32, hd as u32)?;
             k.rope(&mut b.kbuf, &b.cos, &b.sin, m, self.nkvh_sh as u32, hd as u32)?;
@@ -433,9 +511,9 @@ impl PhaseCtx<'_> {
         let (k, lw) = (self.k, self.layer);
         k.sigmoid_inplace(&mut b.gatev, qsz)?;
         k.mul_assign(&mut b.attn, &b.gatev, qsz)?;
-        if m == 1 && q_cols.is_multiple_of(32) {
-            k.quantize_act_q8(&mut b.x_act, &b.attn, (q_cols / 32) as u32)?;
-            lw.wo.matmul(k, o_part, &b.attn, Some(&b.x_act), 1)?;
+        if q_cols.is_multiple_of(32) && lw.wo.uses_dp4a() {
+            k.quantize_act_q8(&mut b.x_act, &b.attn, m * (q_cols as u32 / 32))?;
+            lw.wo.matmul(k, o_part, &b.attn, Some(&b.x_act), m)?;
         } else {
             lw.wo.matmul(k, o_part, &b.attn, None, m)?;
         }
@@ -551,8 +629,12 @@ impl PhaseCtx<'_> {
         let (k, il) = (self.k, self.il);
         self.project_qkv_and_rope(t_n, b)?;
         kv_pool.write_layer(k, il, &b.kbuf, &b.vbuf, slots_dev, m)?;
-        if let (1, Some(sl_dev), true) = (t_n, seq_lens_dev, graph) {
-            // `max_blks` is the static block-table capacity; lengths come from `sl_dev` at replay.
+        if let (1, Some(sl_dev), true, false) = (
+            t_n,
+            seq_lens_dev,
+            graph,
+            k.has_flash_prefill_mma(hd as u32), // GQA split-KV path in `paged_attn_decode` is already static per `(m, max_blks)`
+        ) {
             k.paged_attn_decode_graph(
                 &mut b.attn,
                 &b.q,
@@ -668,34 +750,38 @@ impl PhaseCtx<'_> {
         let (k, lw) = (self.k, self.layer);
         k.rms_norm_inplace(o_part, &lw.post_attn_norm, c.post_eps, m, hu)?;
         k.add_assign(&mut b.x, o_part, (t_n * h) as u32)?;
-        k.rms_norm(&mut b.normed, &b.x, &lw.ffn_norm, c.eps, m, hu)?;
-        if (1..=8).contains(&m)
-            && h.is_multiple_of(32)
-            && matches!(lw.ffn_gate.ty, tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::MXFP4)
-            && matches!(lw.ffn_up.ty, tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::MXFP4)
-        {
-            k.ffn_gate_up_dp4a_b8(
-                &mut b.gatef,
-                &lw.ffn_gate.bytes,
-                lw.ffn_gate.ty,
-                &lw.ffn_up.bytes,
-                lw.ffn_up.ty,
-                &b.normed,
-                None,
-                m,
-                hu,
-                self.nff_sh as u32,
-                0,
-            )?;
+        let ffn_uses_q8 = match &lw.ffn {
+            GlimmerFfn::Fused(w) => w.uses_dp4a(),
+            GlimmerFfn::Split { gate, up } => gate.uses_dp4a() && up.uses_dp4a(),
+        };
+        let act_h = if h.is_multiple_of(32) && ffn_uses_q8 {
+            k.rms_norm_quantize_q8(&mut b.x_act, None, &b.x, &lw.ffn_norm, c.eps, m, hu)?;
+            Some(&b.x_act)
         } else {
-            lw.ffn_gate.matmul(k, &mut b.gatef, &b.normed, None, m)?;
-            lw.ffn_up.matmul(k, &mut b.up, &b.normed, None, m)?;
-            k.silu_inplace(&mut b.gatef, ffsz)?;
-            k.mul_assign(&mut b.gatef, &b.up, ffsz)?;
+            k.rms_norm(&mut b.normed, &b.x, &lw.ffn_norm, c.eps, m, hu)?;
+            None
+        };
+        let down_uses_q8 = self.nff_sh.is_multiple_of(32) && lw.ffn_down.uses_dp4a();
+        match &lw.ffn {
+            GlimmerFfn::Fused(w_gu) => {
+                w_gu.matmul(k, &mut b.gate_up, &b.normed, act_h, m)?;
+                if down_uses_q8 {
+                    k.gated_mlp_split_quant_q8(&mut b.x_act, None, &b.gate_up, m, self.nff_sh as u32, 0, 0.0)?;
+                    lw.ffn_down.matmul(k, down_part, &b.gatef, Some(&b.x_act), m)?;
+                    return Ok(());
+                }
+                k.gated_mlp_split(&mut b.gatef, &b.gate_up, m, self.nff_sh as u32, 0, 0.0)?;
+            }
+            GlimmerFfn::Split { gate: wg, up: wu } => {
+                wg.matmul(k, &mut b.gatef, &b.normed, act_h, m)?;
+                wu.matmul(k, &mut b.gate_up, &b.normed, act_h, m)?;
+                k.silu_inplace(&mut b.gatef, ffsz)?;
+                k.mul_assign(&mut b.gatef, &b.gate_up, ffsz)?;
+            }
         }
-        if m == 1 && self.nff_sh.is_multiple_of(32) {
-            k.quantize_act_q8(&mut b.x_act, &b.gatef, (self.nff_sh / 32) as u32)?;
-            lw.ffn_down.matmul(k, down_part, &b.gatef, Some(&b.x_act), 1)?;
+        if down_uses_q8 {
+            k.quantize_act_q8(&mut b.x_act, &b.gatef, m * (self.nff_sh as u32 / 32))?;
+            lw.ffn_down.matmul(k, down_part, &b.gatef, Some(&b.x_act), m)?;
         } else {
             lw.ffn_down.matmul(k, down_part, &b.gatef, None, m)?;
         }
@@ -719,6 +805,12 @@ pub struct MuseGlimmerTpBackend {
     decode_bufs: Vec<PagedDecodeBufs>,
     decode_o_cells: Vec<SyncCell>,
     decode_d_cells: Vec<SyncCell>,
+    prefill_chunk: usize,
+    prefill_bufs: Option<Vec<PrefillShardBufs>>,
+    prefill_o_cells: Vec<SyncCell>,
+    prefill_d_cells: Vec<SyncCell>,
+    cuda_graphs: bool,
+    cuda_graph_max_bs: usize,
     max_context: usize,
     caches: std::collections::HashMap<tllm_core::kv::SeqId, Vec<KvCache>>, // per gpu
     kv_pools: Option<Vec<PagedKvPool>>,
@@ -865,37 +957,55 @@ fn dflash_head(
 ) -> Result<Vec<Vec<(u32, f32)>>> {
     let world = output.len();
     let host_rows = if world > 1 { Some(tp.streams[0].clone_dtoh(&normed.slice(0..rows * h))?) } else { None };
-    for gi in 0..world {
-        let (k, s) = (&tp.kernels[gi], &tp.streams[gi]);
-        let b = &mut decode_bufs[gi].b;
+    let host_ref = host_rows.as_deref();
+    let db_mut = DisjointMut::new(decode_bufs);
+    let (split, chunk) = (hb.split, vs / hb.split);
+    let n = rows * split * top_k;
+    let hb_lens = &hb.lens;
+    let hb_idx = DisjointMut::new(&mut hb.idx);
+    let hb_flat = DisjointMut::new(&mut hb.flat);
+    let hb_vals = DisjointMut::new(&mut hb.vals);
+
+    let kernels_all = &tp.kernels;
+    let streams_all = &tp.streams;
+    let per_rank: Vec<(Vec<u32>, Vec<f32>)> = tp.parallel_for(|gi| {
+        let (k, s) = (&kernels_all[gi], &streams_all[gi]);
+        let db = unsafe { db_mut.get(gi) };
+        let idx_g = unsafe { hb_idx.get(gi) };
+        let flat_g = unsafe { hb_flat.get(gi) };
+        let vals_g = unsafe { hb_vals.get(gi) };
         if gi > 0 {
-            s.memcpy_htod(host_rows.as_ref().expect("world > 1"), &mut b.normed.slice_mut(0..rows * h))?;
+            db.pinned.upload_async(s, host_ref.expect("world > 1"), &mut db.b.normed.slice_mut(0..rows * h))?;
         }
-        let x = if gi == 0 { normed } else { &b.normed };
-        output[gi].matmul(k, &mut b.logits, x, None, rows as u32)?;
+        let x = if gi == 0 { normed } else { &db.b.normed };
+        let act_m = if rows <= 16 && h.is_multiple_of(32) {
+            k.quantize_act_q8(&mut db.b.x_act, x, rows as u32 * (h as u32 / 32))?;
+            Some(&db.b.x_act)
+        } else {
+            None
+        };
+        output[gi].matmul(k, &mut db.b.logits, x, act_m, rows as u32)?;
         k.dsa_topk_select_rows(
-            &mut hb.idx[gi],
-            &b.logits,
-            (rows * hb.split) as u32,
-            (vs / hb.split) as u32,
+            idx_g,
+            &db.b.logits,
+            (rows * split) as u32,
+            chunk as u32,
             0,
             top_k as u32,
             top_k as u32,
             0,
-            Some(&hb.lens[gi]),
+            Some(&hb_lens[gi]),
         )?;
-    }
-    let mut cand: Vec<Vec<(u32, f32)>> = vec![Vec::with_capacity(top_k * world * hb.split); rows];
-    for gi in 0..world {
-        let (k, s) = (&tp.kernels[gi], &tp.streams[gi]);
-        let (split, chunk) = (hb.split, vs / hb.split);
-        let n = rows * split * top_k;
-        let idx = s.clone_dtoh(&hb.idx[gi].slice(0..n))?;
-        // Chunk row `cr = r * split + c` starts at flat logit `cr * chunk` (rows are contiguous).
+        let idx = s.clone_dtoh(&idx_g.slice(0..n))?;
         let flat: Vec<u32> = idx.iter().enumerate().map(|(i, &t)| ((i / top_k) * chunk) as u32 + t).collect();
-        s.memcpy_htod(&flat, &mut hb.flat[gi].slice_mut(0..n))?;
-        k.embed_gather(&mut hb.vals[gi], &decode_bufs[gi].b.logits, &hb.flat[gi], 1, n as u32)?;
-        let vals = s.clone_dtoh(&hb.vals[gi].slice(0..n))?;
+        db.pinned.upload_async(s, &flat, &mut flat_g.slice_mut(0..n))?;
+        k.embed_gather(vals_g, &db.b.logits, flat_g, 1, n as u32)?;
+        let vals = s.clone_dtoh(&vals_g.slice(0..n))?;
+        Ok((idx, vals))
+    })?;
+
+    let mut cand: Vec<Vec<(u32, f32)>> = vec![Vec::with_capacity(top_k * world * split); rows];
+    for (gi, (idx, vals)) in per_rank.into_iter().enumerate() {
         for i in 0..n {
             let cr = i / top_k;
             let tok = gi * vs + (cr % split) * chunk + idx[i] as usize;
@@ -959,6 +1069,7 @@ impl MuseGlimmerTpBackend {
 
         let q_rows = nqh_sh * hd;
         let kv_rows = nkvh_sh * hd;
+        let allow_fused = !std::env::var("TLLM_FUSED_PROJ").is_ok_and(|v| v == "0");
         let mut layers: Vec<Vec<LayerShard>> = (0..world).map(|_| Vec::with_capacity(cfg.n_layers)).collect();
         for i in 0..cfg.n_layers {
             let p = format!("blk.{i}");
@@ -968,37 +1079,67 @@ impl MuseGlimmerTpBackend {
             let pan = f32_rep(&format!("{p}.post_attention_norm.weight"))?;
             let fn_ = f32_rep(&format!("{p}.ffn_norm.weight"))?;
             let pfn = f32_rep(&format!("{p}.post_ffw_norm.weight"))?;
+            let q_name = format!("{p}.attn_q.weight");
+            let k_name = format!("{p}.attn_k.weight");
+            let v_name = format!("{p}.attn_v.weight");
+            let g_name = format!("{p}.attn_gate.weight");
+            let fg_name = format!("{p}.ffn_gate.weight");
+            let fu_name = format!("{p}.ffn_up.weight");
             for (gi, lv) in layers.iter_mut().enumerate() {
                 let s = &tp.streams[gi];
                 let q_start = gi * q_rows;
                 let kv_start = (gi * cfg.n_kv_heads / world) * hd;
                 let ff_start = gi * nff_sh;
+                let qkvg = if allow_fused {
+                    match QuantWeight::concat_2d_col_shards(
+                        &g,
+                        s,
+                        &[
+                            (&q_name, q_start, q_rows),
+                            (&k_name, kv_start, kv_rows),
+                            (&v_name, kv_start, kv_rows),
+                            (&g_name, q_start, q_rows),
+                        ],
+                        IsqMode::None,
+                    ) {
+                        Ok(w) => GlimmerQkvg::Fused(w),
+                        Err(_) => GlimmerQkvg::Split {
+                            wq: QuantWeight::load_2d_col_shard(&g, s, &q_name, IsqMode::None, q_start, q_rows)?,
+                            wk: QuantWeight::load_2d_col_shard(&g, s, &k_name, IsqMode::None, kv_start, kv_rows)?,
+                            wv: QuantWeight::load_2d_col_shard(&g, s, &v_name, IsqMode::None, kv_start, kv_rows)?,
+                            attn_gate: QuantWeight::load_2d_col_shard(&g, s, &g_name, IsqMode::None, q_start, q_rows)?,
+                        },
+                    }
+                } else {
+                    GlimmerQkvg::Split {
+                        wq: QuantWeight::load_2d_col_shard(&g, s, &q_name, IsqMode::None, q_start, q_rows)?,
+                        wk: QuantWeight::load_2d_col_shard(&g, s, &k_name, IsqMode::None, kv_start, kv_rows)?,
+                        wv: QuantWeight::load_2d_col_shard(&g, s, &v_name, IsqMode::None, kv_start, kv_rows)?,
+                        attn_gate: QuantWeight::load_2d_col_shard(&g, s, &g_name, IsqMode::None, q_start, q_rows)?,
+                    }
+                };
+                let ffn = if allow_fused {
+                    match QuantWeight::concat_2d_col_shards(
+                        &g,
+                        s,
+                        &[(&fg_name, ff_start, nff_sh), (&fu_name, ff_start, nff_sh)],
+                        IsqMode::None,
+                    ) {
+                        Ok(w) => GlimmerFfn::Fused(w),
+                        Err(_) => GlimmerFfn::Split {
+                            gate: QuantWeight::load_2d_col_shard(&g, s, &fg_name, IsqMode::None, ff_start, nff_sh)?,
+                            up: QuantWeight::load_2d_col_shard(&g, s, &fu_name, IsqMode::None, ff_start, nff_sh)?,
+                        },
+                    }
+                } else {
+                    GlimmerFfn::Split {
+                        gate: QuantWeight::load_2d_col_shard(&g, s, &fg_name, IsqMode::None, ff_start, nff_sh)?,
+                        up: QuantWeight::load_2d_col_shard(&g, s, &fu_name, IsqMode::None, ff_start, nff_sh)?,
+                    }
+                };
                 lv.push(LayerShard {
                     attn_norm: an[gi].clone(),
-                    wq: QuantWeight::load_2d_col_shard(
-                        &g,
-                        s,
-                        &format!("{p}.attn_q.weight"),
-                        IsqMode::None,
-                        q_start,
-                        q_rows,
-                    )?,
-                    wk: QuantWeight::load_2d_col_shard(
-                        &g,
-                        s,
-                        &format!("{p}.attn_k.weight"),
-                        IsqMode::None,
-                        kv_start,
-                        kv_rows,
-                    )?,
-                    wv: QuantWeight::load_2d_col_shard(
-                        &g,
-                        s,
-                        &format!("{p}.attn_v.weight"),
-                        IsqMode::None,
-                        kv_start,
-                        kv_rows,
-                    )?,
+                    qkvg,
                     wo: QuantWeight::load_2d_row_shard(
                         &g,
                         s,
@@ -1009,32 +1150,9 @@ impl MuseGlimmerTpBackend {
                     )?,
                     q_norm: qn[gi].clone(),
                     k_norm: kn[gi].clone(),
-                    attn_gate: QuantWeight::load_2d_col_shard(
-                        &g,
-                        s,
-                        &format!("{p}.attn_gate.weight"),
-                        IsqMode::None,
-                        q_start,
-                        q_rows,
-                    )?,
                     post_attn_norm: pan[gi].clone(),
                     ffn_norm: fn_[gi].clone(),
-                    ffn_gate: QuantWeight::load_2d_col_shard(
-                        &g,
-                        s,
-                        &format!("{p}.ffn_gate.weight"),
-                        IsqMode::None,
-                        ff_start,
-                        nff_sh,
-                    )?,
-                    ffn_up: QuantWeight::load_2d_col_shard(
-                        &g,
-                        s,
-                        &format!("{p}.ffn_up.weight"),
-                        IsqMode::None,
-                        ff_start,
-                        nff_sh,
-                    )?,
+                    ffn,
                     ffn_down: QuantWeight::load_2d_row_shard(
                         &g,
                         s,
@@ -1070,11 +1188,11 @@ impl MuseGlimmerTpBackend {
                 btable_1: s.alloc_zeros::<u32>(MAX_DECODE_BLOCKS_PER_SEQ)?,
                 pinned: PinnedHostArena::new(&tp.ctxs[gi]),
                 dflash_feats: None,
-                cap: if tp_graph_enabled() && (world == 1 || tp.events.has_shm()) {
+                cap: if tp_graph_enabled() && (world == 1 || tp.events.spin_enabled()) {
                     let cs = tp.ctxs[gi].new_stream()?;
                     let mut ck = Kernels::load(&tp.ctxs[gi])?;
                     ck.set_stream(cs.clone());
-                    Some(DecodeGraph { k: ck, s: cs, graph: None })
+                    Some(DecodeGraph { k: ck, s: cs, graphs: std::collections::HashMap::new() })
                 } else {
                     None
                 },
@@ -1099,6 +1217,12 @@ impl MuseGlimmerTpBackend {
             decode_bufs,
             decode_o_cells,
             decode_d_cells,
+            prefill_chunk: DEFAULT_PREFILL_CHUNK,
+            prefill_bufs: None,
+            prefill_o_cells: Vec::new(),
+            prefill_d_cells: Vec::new(),
+            cuda_graphs: tp_graph_enabled(),
+            cuda_graph_max_bs: MAX_DECODE_BATCH,
             max_context,
             caches: std::collections::HashMap::new(),
             kv_pools: None,
@@ -1106,6 +1230,32 @@ impl MuseGlimmerTpBackend {
             next_fallback_block: 0,
             dflash: None,
         })
+    }
+
+    pub fn configure_runtime(
+        &mut self,
+        cuda_graphs: bool,
+        cuda_graph_max_bs: usize,
+        chunked_prefill_size: usize,
+        allreduce_strategy: &str,
+    ) {
+        self.tp.events.set_strategy(allreduce_strategy);
+        self.cuda_graphs = cuda_graphs && tp_graph_enabled() && (self.world == 1 || self.tp.events.spin_enabled());
+        self.cuda_graph_max_bs = cuda_graph_max_bs.clamp(1, MAX_DECODE_BATCH);
+        if chunked_prefill_size > 0 {
+            self.prefill_chunk = chunked_prefill_size.clamp(256, 4096);
+        }
+        if !self.cuda_graphs {
+            for db in &mut self.decode_bufs {
+                db.cap = None;
+            }
+        } else {
+            for db in &mut self.decode_bufs {
+                if let Some(cap) = db.cap.as_mut() {
+                    cap.graphs.clear();
+                }
+            }
+        }
     }
 
     /// Attach a companion `dflash-*.gguf` `DFlash2` drafter on GPU 0. Call BEFORE
@@ -1144,7 +1294,7 @@ impl MuseGlimmerTpBackend {
         self.decode_bufs[0].dflash_feats = Some(s0.alloc_zeros::<f32>(MAX_DECODE_BATCH * feat_width)?);
         for db in &mut self.decode_bufs {
             if let Some(cap) = db.cap.as_mut() {
-                cap.graph = None;
+                cap.graphs.clear();
             }
         }
         let blk = dc.block_size;
@@ -1224,9 +1374,34 @@ impl MuseGlimmerTpBackend {
         let kv_dims = vec![per; self.cfg.n_layers];
         let bytes_per_block_per_gpu = self.cfg.n_layers * 2 * block_size * per * kv_dtype.bytes_per_elem();
 
-        // Prefill is sub-chunked to `MAX_PREFILL_CHUNK = 2048` (~400 MiB transient per GPU) and
-        // decode uses pre-allocated `decode_bufs`, so 1.35 GiB headroom leaves ~14.4 GiB/GPU for
-        // `PagedKvPool` (~71,000 blocks = ~1.13M tokens > 1,048,576 on 4×24 GB A5000s!).
+        // Pre-allocate persistent prefill workspace (`self.prefill_chunk`) BEFORE querying free VRAM
+        // so `PagedKvPool` sizes around the exact resident footprint and prefill runs with 0 `cuMemAlloc`s!
+        let pf_cap = self.prefill_chunk;
+        let max_bt_len = max_context.max(8192).div_ceil(block_size).max(64);
+        let mut pbufs = Vec::with_capacity(self.world);
+        let mut po_cells = Vec::with_capacity(self.world);
+        let mut pd_cells = Vec::with_capacity(self.world);
+        for gi in 0..self.world {
+            let s = &self.tp.streams[gi];
+            let feats = if gi == 0 {
+                self.dflash.as_ref().map(|df| s.alloc_zeros::<f32>(pf_cap * df.feat_width)).transpose()?
+            } else {
+                None
+            };
+            pbufs.push(PrefillShardBufs {
+                cap: pf_cap,
+                b: GpuBufs::allocate(s, &self.cfg, self.nqh_sh, self.nkvh_sh, self.nff_sh, self.vocab_sh, pf_cap, 1)?,
+                slots: s.alloc_zeros::<u32>(pf_cap)?,
+                btable: s.alloc_zeros::<u32>(max_bt_len)?,
+                feats,
+            });
+            po_cells.push(SyncCell::new(s.alloc_zeros::<f32>(pf_cap * self.cfg.hidden)?));
+            pd_cells.push(SyncCell::new(s.alloc_zeros::<f32>(pf_cap * self.cfg.hidden)?));
+        }
+        self.prefill_bufs = Some(pbufs);
+        self.prefill_o_cells = po_cells;
+        self.prefill_d_cells = pd_cells;
+
         let min_free = self
             .tp
             .ctxs
@@ -1234,9 +1409,10 @@ impl MuseGlimmerTpBackend {
             .filter_map(|ctx| ctx.mem_get_info().ok().map(|(f, _)| f as u64))
             .min()
             .unwrap_or(4 << 30);
-        let budget_per_gpu = min_free.saturating_sub(1382 << 20);
+        // `prefill_bufs`, `decode_bufs`, and `dflash` are already allocated above; 480 MiB headroom
+        // covers bucketed CUDA graph exec pools while leaving >14.4 GiB/GPU (>1.13M tokens) on 4×A5000!
+        let budget_per_gpu = min_free.saturating_sub(480 << 20);
         let num_blocks = ((budget_per_gpu as usize) / bytes_per_block_per_gpu.max(1)).clamp(64, 524_288);
-        // `TLLM_KV_BLOCKS` caps the pool (test hook: forces KV-full preemption on small runs).
         let num_blocks = std::env::var("TLLM_KV_BLOCKS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -1258,7 +1434,7 @@ impl MuseGlimmerTpBackend {
         self.kv_pools = Some(pools);
         for db in &mut self.decode_bufs {
             if let Some(cap) = db.cap.as_mut() {
-                cap.graph = None;
+                cap.graphs.clear();
             }
         }
         Ok(())
@@ -1314,7 +1490,7 @@ impl MuseGlimmerTpBackend {
         let mut r = None;
         let mut off = 0usize;
         while off < tokens.len() {
-            let end = (off + MAX_PREFILL_CHUNK).min(tokens.len());
+            let end = (off + self.prefill_chunk).min(tokens.len());
             let is_last = end == tokens.len();
             r = self.step(&mut caches, off, &tokens[off..end], is_last)?;
             off = end;
@@ -1708,7 +1884,7 @@ impl MuseGlimmerTpBackend {
         let mut last_out = None;
         let mut off = 0usize;
         while off < new_tokens.len() {
-            let end = (off + MAX_PREFILL_CHUNK).min(new_tokens.len());
+            let end = (off + self.prefill_chunk).min(new_tokens.len());
             let want = need_logits && end == new_tokens.len();
             match self.step(&mut caches, pos0 + off, &new_tokens[off..end], want) {
                 Ok(v) => last_out = v,
@@ -1761,232 +1937,276 @@ impl MuseGlimmerTpBackend {
             && std::env::var("TLLM_VERIFY_DECODE_ATTN").map_or(true, |v| v != "0");
         let seq_lens_h: Vec<u32> =
             if verify_decode { (0..t_n).map(|i| (pos0 + i + 1) as u32).collect() } else { vec![(pos0 + t_n) as u32] };
-        let btable_up: Vec<u32> = if verify_decode { btable.repeat(t_n) } else { btable.clone() };
 
         // Fast zero-alloc path using persistent `self.decode_bufs` for `t_n <= MAX_DECODE_BATCH`!
         if t_n <= MAX_DECODE_BATCH && btable.len() <= MAX_DECODE_BLOCKS_PER_SEQ {
+            let can_graph_step = self.cuda_graphs
+                && (t_n == 1 || verify_decode)
+                && t_n <= self.cuda_graph_max_bs
+                && (W == 1 || self.tp.events.spin_enabled());
+            let m_run = if can_graph_step {
+                match t_n {
+                    1 => 1,
+                    2 => 2,
+                    3..=4 => 4,
+                    5..=8 => 8,
+                    _ => 16,
+                }
+            } else {
+                t_n
+            };
+            let bt_stride = if can_graph_step {
+                if m_run == 1 {
+                    MAX_DECODE_BLOCKS_PER_SEQ
+                } else {
+                    btable.len().next_power_of_two().clamp(64, MAX_DECODE_BLOCKS_PER_SEQ / m_run)
+                }
+            } else {
+                btable.len().max(1)
+            };
+            let use_graph = can_graph_step && btable.len() <= bt_stride && m_run * bt_stride <= MAX_DECODE_BLOCKS_PER_SEQ;
+            let m_exec = if use_graph { m_run } else { t_n };
+            let bt_exec = if use_graph { bt_stride } else { btable.len().max(1) };
+
+            let (sink_blk, sink_slot) = {
+                let p0 = &self.kv_pools.as_ref().unwrap()[0];
+                (p0.sink_block(), p0.sink_slot())
+            };
+            let mut toks_pad = vec![0u32; m_exec];
+            toks_pad[..t_n].copy_from_slice(new_tokens);
+            let (cos_exec, sin_exec) = if m_exec > t_n {
+                let mut pos_pad = vec![0u32; m_exec];
+                for i in 0..t_n {
+                    pos_pad[i] = (pos0 + i) as u32;
+                }
+                rope_neox_tables_at(&pos_pad, hd, c.rope_base, None)
+            } else {
+                (cos_h, sin_h)
+            };
+            let mut slots_pad = vec![sink_slot; m_exec];
+            slots_pad[..t_n].copy_from_slice(&slots);
+            let sl_exec: Vec<u32> = if t_n == 1 || verify_decode {
+                let mut v = vec![0u32; m_exec];
+                v[..seq_lens_h.len()].copy_from_slice(&seq_lens_h);
+                v
+            } else {
+                seq_lens_h
+            };
+            let bt_upload: Vec<u32> = if t_n == 1 && !use_graph {
+                btable.clone()
+            } else if t_n == 1 || verify_decode {
+                let mut v = vec![sink_blk; m_exec * bt_exec];
+                for r in 0..t_n {
+                    v[r * bt_exec..r * bt_exec + btable.len()].copy_from_slice(&btable);
+                }
+                v
+            } else {
+                btable.clone()
+            };
+
             let kv_pools = self.kv_pools.as_mut().unwrap();
             let o_cells = &self.decode_o_cells;
             let d_cells = &self.decode_d_cells;
             let events = &*self.tp.events;
-            let len = (t_n * h) as u32;
+            let len = (m_exec * h) as u32;
+            let m_exec_u = m_exec as u32;
             let barrier = std::sync::Barrier::new(W);
             let barrier = &barrier;
             let vocab_sh = self.vocab_sh;
             let (nqh, nkvh, nff) = (self.nqh_sh, self.nkvh_sh, self.nff_sh);
-            let cos_ref = &cos_h;
-            let sin_ref = &sin_h;
-            let slots_ref = &slots;
-            let btable_ref = &btable_up;
-            let sl1_ref = &seq_lens_h;
+            let toks_ref = &toks_pad;
+            let cos_ref = &cos_exec;
+            let sin_ref = &sin_exec;
+            let slots_ref = &slots_pad;
+            let btable_ref = &bt_upload;
+            let sl1_ref = &sl_exec;
             let embd_ref = &self.token_embd;
             let ones_ref = &self.ones_hidden;
             let taps_ref: Option<&[Vec<usize>]> = self.dflash.as_ref().map(|d| d.taps.as_slice());
-            let shards = std::thread::scope(|sc| -> Result<Vec<ShardHeadOut>> {
-                let handles: Vec<_> = self
-                    .decode_bufs
-                    .iter_mut()
-                    .zip(kv_pools.iter_mut())
-                    .enumerate()
-                    .map(|(gi, (db, kv_g))| {
-                        let kernels_g = &self.tp.kernels[gi];
-                        let stream_g = &self.tp.streams[gi];
-                        let layers_g = &self.layers[gi];
-                        let out_norm_g = &self.output_norm[gi];
-                        let out_w_g = &self.output[gi];
-                        let cfg = c;
-                        sc.spawn(move || -> Result<ShardHeadOut> {
-                            let mut prof = TpProf::sample(gi == 0 && t_n == 1, stream_g);
-                            Self::embed_tokens_on_gpu(
-                                kernels_g,
-                                stream_g,
-                                Some(&mut db.pinned),
-                                &embd_ref[gi],
-                                &ones_ref[gi],
-                                cfg,
-                                new_tokens,
-                                &mut db.b.ids,
-                                &mut db.b.x,
-                            )?;
-                            db.pinned.upload_async(stream_g, cos_ref, &mut db.b.cos.slice_mut(0..cos_ref.len()))?;
-                            db.pinned.upload_async(stream_g, sin_ref, &mut db.b.sin.slice_mut(0..sin_ref.len()))?;
-                            db.pinned.upload_async(stream_g, slots_ref, &mut db.slots.slice_mut(0..slots_ref.len()))?;
-                            db.pinned.upload_async(
-                                stream_g,
-                                btable_ref,
-                                &mut db.btable_1.slice_mut(0..btable_ref.len()),
-                            )?;
-                            if t_n == 1 || verify_decode {
-                                db.pinned.upload_async(
-                                    stream_g,
-                                    sl1_ref,
-                                    &mut db.seq_lens.slice_mut(0..sl1_ref.len()),
-                                )?;
-                            }
-                            // One layer loop, run either directly on the main stream or captured
-                            // into this GPU's decode graph (`graph = true`).
-                            let run_layers = |k: &Kernels,
-                                              s: &Arc<CudaStream>,
-                                              graph: bool,
-                                              prof: &mut TpProf,
-                                              db: &mut PagedDecodeBufs,
-                                              kv_g: &mut PagedKvPool|
-                             -> Result<()> {
-                                let sl_opt = (t_n == 1 || verify_decode).then_some(&db.seq_lens);
-                                let blks = if graph { MAX_DECODE_BLOCKS_PER_SEQ as u32 } else { max_blks };
-                                Self::dflash_capture(k, taps_ref, 0, db.dflash_feats.as_mut(), &db.b.x, t_n, h)?;
-                                for il in 0..cfg.n_layers {
-                                    let ctx = PhaseCtx {
-                                        k,
-                                        s,
-                                        layer: &layers_g[il],
-                                        cfg,
-                                        il,
-                                        nqh_sh: nqh,
-                                        nkvh_sh: nkvh,
-                                        nff_sh: nff,
-                                    };
-                                    let o = unsafe { &mut *o_cells[gi].get() };
-                                    ctx.attn_paged(
-                                        pos0,
-                                        t_n,
-                                        &mut db.b,
-                                        o,
-                                        kv_g,
-                                        &db.slots,
-                                        &db.btable_1,
-                                        sl_opt,
-                                        blks,
-                                        graph,
-                                    )?;
-                                    prof.mark(s, 1);
-                                    if graph {
-                                        if W > 1 {
-                                            let o = unsafe { &mut *o_cells[gi].get() };
-                                            events.all_reduce_gpu_spin(gi, W, k, o, len).ok_or_else(|| {
-                                                anyhow!("TP decode graph needs the spin all-reduce ring")
-                                            })??;
-                                        }
-                                    } else {
-                                        all_reduce_coop(
-                                            gi,
-                                            W,
-                                            k,
-                                            s,
-                                            events,
-                                            o_cells,
-                                            &mut db.b.acc,
-                                            &mut db.b.recv,
-                                            len,
-                                            barrier,
-                                        )?;
-                                    }
-                                    prof.mark(s, 2);
-                                    let o = unsafe { &mut *o_cells[gi].get() };
-                                    let d = unsafe { &mut *d_cells[gi].get() };
-                                    ctx.ffn(t_n, &mut db.b, o, d)?;
-                                    prof.mark(s, 3);
-                                    if graph {
-                                        if W > 1 {
-                                            let d = unsafe { &mut *d_cells[gi].get() };
-                                            events.all_reduce_gpu_spin(gi, W, k, d, len).ok_or_else(|| {
-                                                anyhow!("TP decode graph needs the spin all-reduce ring")
-                                            })??;
-                                        }
-                                    } else {
-                                        all_reduce_coop(
-                                            gi,
-                                            W,
-                                            k,
-                                            s,
-                                            events,
-                                            d_cells,
-                                            &mut db.b.acc,
-                                            &mut db.b.recv,
-                                            len,
-                                            barrier,
-                                        )?;
-                                    }
-                                    let d = unsafe { &mut *d_cells[gi].get() };
-                                    k.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m, hu)?;
-                                    k.add_assign(&mut db.b.x, d, len)?;
-                                    Self::dflash_capture(
-                                        k,
-                                        taps_ref,
-                                        il + 1,
-                                        db.dflash_feats.as_mut(),
-                                        &db.b.x,
-                                        t_n,
-                                        h,
-                                    )?;
-                                    prof.mark(s, 4);
-                                }
-                                Ok(())
-                            };
-                            prof.mark(stream_g, 0);
-                            let mut cap = if t_n == 1 { db.cap.take() } else { None };
-                            if let Some(cg) = cap.as_mut() {
-                                cg.s.join(stream_g)?;
-                                if cg.graph.is_none() {
-                                    cg.s.begin_capture(
-                                        cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED,
-                                    )?;
-                                    let mut off = TpProf::sample(false, stream_g);
-                                    let r = run_layers(&cg.k, &cg.s, true, &mut off, db, kv_g);
-                                    let g = cg.s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
-                                    match (r, g) {
-                                        (Ok(()), Ok(Some(g))) => cg.graph = Some(SendGraph(g)),
-                                        (r, g) => {
-                                            tracing::warn!(
-                                                gpu = gi,
-                                                layers = ?r.err(),
-                                                capture = ?g.err(),
-                                                "TP decode graph capture failed; this GPU falls back to eager launches"
-                                            );
-                                            cap = None;
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(cg) = cap.as_ref() {
-                                cg.graph.as_ref().expect("captured above").0.launch()?;
-                                stream_g.join(&cg.s)?;
-                                prof.mark(stream_g, 1);
-                                db.cap = cap;
-                            } else {
-                                run_layers(kernels_g, stream_g, false, &mut prof, db, kv_g)?;
-                            }
-                            let head_out = run_shard_lm_head(
-                                gi,
-                                vocab_sh,
-                                t_n,
-                                lm_rows,
-                                fast_greedy && !all_logits,
-                                true,
-                                need_logits,
-                                cfg,
-                                kernels_g,
-                                stream_g,
-                                out_norm_g,
-                                out_w_g,
-                                &mut db.b,
-                            );
-                            prof.mark(stream_g, 5);
-                            prof.finish();
-                            head_out
-                        })
-                    })
-                    .collect();
-                let mut out = Vec::with_capacity(W);
-                for hdl in handles {
-                    out.push(hdl.join().map_err(|_| anyhow!("paged decode worker panicked"))??);
+            let db_dis = DisjointMut::new(&mut self.decode_bufs);
+            let kv_dis = DisjointMut::new(kv_pools);
+            let layers_all = &self.layers;
+            let out_norm_all = &self.output_norm;
+            let out_w_all = &self.output;
+            let cfg = c;
+
+            let shards = self.tp.parallel_for(|gi| -> Result<ShardHeadOut> {
+                let kernels_g = &self.tp.kernels[gi];
+                let stream_g = &self.tp.streams[gi];
+                let layers_g = &layers_all[gi];
+                let out_norm_g = &out_norm_all[gi];
+                let out_w_g = &out_w_all[gi];
+                let db = unsafe { db_dis.get(gi) };
+                let kv_g = unsafe { kv_dis.get(gi) };
+                let mut prof = TpProf::sample(gi == 0 && t_n == 1, stream_g);
+                Self::embed_tokens_on_gpu(
+                    kernels_g,
+                    stream_g,
+                    Some(&mut db.pinned),
+                    &embd_ref[gi],
+                    &ones_ref[gi],
+                    cfg,
+                    toks_ref,
+                    &mut db.b.ids,
+                    &mut db.b.x,
+                )?;
+                db.pinned.upload_async(stream_g, cos_ref, &mut db.b.cos.slice_mut(0..cos_ref.len()))?;
+                db.pinned.upload_async(stream_g, sin_ref, &mut db.b.sin.slice_mut(0..sin_ref.len()))?;
+                db.pinned.upload_async(stream_g, slots_ref, &mut db.slots.slice_mut(0..slots_ref.len()))?;
+                db.pinned.upload_async(
+                    stream_g,
+                    btable_ref,
+                    &mut db.btable_1.slice_mut(0..btable_ref.len()),
+                )?;
+                if t_n == 1 || verify_decode {
+                    db.pinned.upload_async(stream_g, sl1_ref, &mut db.seq_lens.slice_mut(0..sl1_ref.len()))?;
                 }
-                Ok(out)
+                let run_layers = |k: &Kernels,
+                                  s: &Arc<CudaStream>,
+                                  graph: bool,
+                                  prof: &mut TpProf,
+                                  db: &mut PagedDecodeBufs,
+                                  kv_g: &mut PagedKvPool|
+                 -> Result<()> {
+                    let sl_opt = (t_n == 1 || verify_decode).then_some(&db.seq_lens);
+                    let blks = if graph { bt_exec as u32 } else { max_blks };
+                    Self::dflash_capture(k, taps_ref, 0, db.dflash_feats.as_mut(), &db.b.x, m_exec, h)?;
+                    for il in 0..cfg.n_layers {
+                        let ctx = PhaseCtx {
+                            k,
+                            s,
+                            layer: &layers_g[il],
+                            cfg,
+                            il,
+                            nqh_sh: nqh,
+                            nkvh_sh: nkvh,
+                            nff_sh: nff,
+                        };
+                        let o = unsafe { &mut *o_cells[gi].get() };
+                        ctx.attn_paged(
+                            pos0,
+                            m_exec,
+                            &mut db.b,
+                            o,
+                            kv_g,
+                            &db.slots,
+                            &db.btable_1,
+                            sl_opt,
+                            blks,
+                            graph,
+                        )?;
+                        prof.mark(s, 1);
+                        if graph {
+                            if W > 1 {
+                                let o = unsafe { &mut *o_cells[gi].get() };
+                                events
+                                    .all_reduce_gpu_spin(gi, W, k, o, len)
+                                    .ok_or_else(|| anyhow!("TP decode graph needs the spin all-reduce ring"))??;
+                            }
+                        } else {
+                            all_reduce_coop(gi, W, k, s, events, o_cells, &mut db.b.acc, &mut db.b.recv, len, barrier)?;
+                        }
+                        prof.mark(s, 2);
+                        let o = unsafe { &mut *o_cells[gi].get() };
+                        let d = unsafe { &mut *d_cells[gi].get() };
+                        ctx.ffn(m_exec, &mut db.b, o, d)?;
+                        prof.mark(s, 3);
+                        if graph {
+                            if W > 1 {
+                                let d = unsafe { &mut *d_cells[gi].get() };
+                                events
+                                    .all_reduce_gpu_spin(gi, W, k, d, len)
+                                    .ok_or_else(|| anyhow!("TP decode graph needs the spin all-reduce ring"))??;
+                            }
+                        } else {
+                            all_reduce_coop(gi, W, k, s, events, d_cells, &mut db.b.acc, &mut db.b.recv, len, barrier)?;
+                        }
+                        let d = unsafe { &mut *d_cells[gi].get() };
+                        k.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m_exec_u, hu)?;
+                        k.add_assign(&mut db.b.x, d, len)?;
+                        Self::dflash_capture(k, taps_ref, il + 1, db.dflash_feats.as_mut(), &db.b.x, m_exec, h)?;
+                        prof.mark(s, 4);
+                    }
+                    Ok(())
+                };
+                prof.mark(stream_g, 0);
+                let gkey = (m_exec, bt_exec);
+                let mut cap = if use_graph { db.cap.take() } else { None };
+                let mut ran_graph = false;
+                if let Some(cg) = cap.as_mut() {
+                    match cg.graphs.remove(&gkey) {
+                        Some(TpGraphSlot::Captured(sg)) => {
+                            cg.s.join(stream_g)?;
+                            sg.0.launch()?;
+                            stream_g.join(&cg.s)?;
+                            cg.graphs.insert(gkey, TpGraphSlot::Captured(sg));
+                            ran_graph = true;
+                            prof.mark(stream_g, 1);
+                        }
+                        Some(TpGraphSlot::Warmed) => {
+                            cg.s.join(stream_g)?;
+                            cg.s.begin_capture(
+                                cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED,
+                            )?;
+                            let mut off = TpProf::sample(false, stream_g);
+                            let r = run_layers(&cg.k, &cg.s, true, &mut off, db, kv_g);
+                            let g = cg.s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
+                            match (r, g) {
+                                (Ok(()), Ok(Some(g))) => {
+                                    g.launch()?;
+                                    stream_g.join(&cg.s)?;
+                                    cg.graphs.insert(gkey, TpGraphSlot::Captured(SendGraph(g)));
+                                    ran_graph = true;
+                                    prof.mark(stream_g, 1);
+                                }
+                                (r, g) => {
+                                    tracing::warn!(
+                                        gpu = gi,
+                                        m_exec,
+                                        bt_exec,
+                                        layers = ?r.err(),
+                                        capture = ?g.err(),
+                                        "TP decode graph capture failed; bucket disabled"
+                                    );
+                                    cg.graphs.insert(gkey, TpGraphSlot::Disabled);
+                                }
+                            }
+                        }
+                        Some(TpGraphSlot::Disabled) => {
+                            cg.graphs.insert(gkey, TpGraphSlot::Disabled);
+                        }
+                        None => {
+                            cg.graphs.insert(gkey, TpGraphSlot::Warmed);
+                        }
+                    }
+                    db.cap = cap;
+                }
+                if !ran_graph {
+                    run_layers(kernels_g, stream_g, false, &mut prof, db, kv_g)?;
+                }
+                let head_out = run_shard_lm_head(
+                    gi,
+                    vocab_sh,
+                    t_n,
+                    lm_rows,
+                    fast_greedy && !all_logits,
+                    true,
+                    need_logits,
+                    cfg,
+                    kernels_g,
+                    stream_g,
+                    out_norm_g,
+                    out_w_g,
+                    &mut db.b,
+                );
+                prof.mark(stream_g, 5);
+                prof.finish();
+                head_out
             })?;
 
             if let Some(df) = self.dflash.as_mut() {
                 let feats = self.decode_bufs[0].dflash_feats.as_ref().expect("attach_dflash allocates");
-                df.draft.ingest(feats, t_n, &[crate::dflash::IngestSeg { seq, pos0, row0: 0, n: t_n }])?;
+                df.draft.ingest(feats, m_exec, &[crate::dflash::IngestSeg { seq, pos0, row0: 0, n: t_n }])?;
             }
             if !need_logits {
                 return Ok(Vec::new());
@@ -1996,9 +2216,144 @@ impl MuseGlimmerTpBackend {
             return Ok(merge_shard_heads(shards, out_rows, c.vocab, vocab_sh, &fg));
         }
 
-        // Prefill chunk path (`t_n <= MAX_PREFILL_CHUNK = 2048`): `logit_rows = 1` unless `all_logits`,
-        // avoiding any multi-GB `[t_n, vocab]` allocation!
+        // Prefill chunk path: reuse persistent `self.prefill_bufs` (`0` `cuMemAlloc`s!) whenever eligible.
         let logit_rows = if need_logits { lm_rows as usize } else { 1 };
+        let use_persistent_pf = self.prefill_bufs.as_ref().is_some_and(|pb| {
+            t_n <= pb[0].cap && btable.len() <= pb[0].btable.len() && logit_rows == 1
+        });
+        if use_persistent_pf {
+            let pbufs = self.prefill_bufs.as_mut().unwrap();
+            let kv_pools = self.kv_pools.as_mut().unwrap();
+            let o_cells = &self.prefill_o_cells;
+            let d_cells = &self.prefill_d_cells;
+            let events = &*self.tp.events;
+            let len = (t_n * h) as u32;
+            let barrier = std::sync::Barrier::new(W);
+            let barrier = &barrier;
+            let vocab_sh = self.vocab_sh;
+            let (nqh, nkvh, nff) = (self.nqh_sh, self.nkvh_sh, self.nff_sh);
+            let taps_ref: Option<&[Vec<usize>]> = self.dflash.as_ref().map(|d| d.taps.as_slice());
+            let pb_dis = DisjointMut::new(pbufs);
+            let db_dis = DisjointMut::new(&mut self.decode_bufs);
+            let kv_dis = DisjointMut::new(kv_pools);
+            let layers_all = &self.layers;
+            let out_norm_all = &self.output_norm;
+            let out_w_all = &self.output;
+            let embd_ref = &self.token_embd;
+            let ones_ref = &self.ones_hidden;
+            let cos_ref = &cos_h;
+            let sin_ref = &sin_h;
+            let slots_ref = &slots;
+            let btable_ref = &btable;
+            let cfg = c;
+
+            let shards = self.tp.parallel_for(|gi| -> Result<ShardHeadOut> {
+                let kernels_g = &self.tp.kernels[gi];
+                let stream_g = &self.tp.streams[gi];
+                let layers_g = &layers_all[gi];
+                let out_norm_g = &out_norm_all[gi];
+                let out_w_g = &out_w_all[gi];
+                let pb = unsafe { pb_dis.get(gi) };
+                let db = unsafe { db_dis.get(gi) };
+                let kv_g = unsafe { kv_dis.get(gi) };
+                let mut prof = TpProf::prefill(gi == 0, t_n, stream_g);
+                Self::embed_tokens_on_gpu(
+                    kernels_g,
+                    stream_g,
+                    Some(&mut db.pinned),
+                    &embd_ref[gi],
+                    &ones_ref[gi],
+                    cfg,
+                    new_tokens,
+                    &mut pb.b.ids,
+                    &mut pb.b.x,
+                )?;
+                db.pinned.upload_async(stream_g, cos_ref, &mut pb.b.cos.slice_mut(0..cos_ref.len()))?;
+                db.pinned.upload_async(stream_g, sin_ref, &mut pb.b.sin.slice_mut(0..sin_ref.len()))?;
+                db.pinned.upload_async(stream_g, slots_ref, &mut pb.slots.slice_mut(0..slots_ref.len()))?;
+                db.pinned.upload_async(stream_g, btable_ref, &mut pb.btable.slice_mut(0..btable_ref.len()))?;
+                Self::dflash_capture(kernels_g, taps_ref, 0, pb.feats.as_mut(), &pb.b.x, t_n, h)?;
+                for il in 0..cfg.n_layers {
+                    let ctx = PhaseCtx {
+                        k: kernels_g,
+                        s: stream_g,
+                        layer: &layers_g[il],
+                        cfg,
+                        il,
+                        nqh_sh: nqh,
+                        nkvh_sh: nkvh,
+                        nff_sh: nff,
+                    };
+                    let o = unsafe { &mut *o_cells[gi].get() };
+                    ctx.attn_paged(pos0, t_n, &mut pb.b, o, kv_g, &pb.slots, &pb.btable, None, max_blks, false)?;
+                    prof.mark(stream_g, 1);
+                    all_reduce_coop(
+                        gi,
+                        W,
+                        kernels_g,
+                        stream_g,
+                        events,
+                        o_cells,
+                        &mut pb.b.acc,
+                        &mut pb.b.recv,
+                        len,
+                        barrier,
+                    )?;
+                    prof.mark(stream_g, 2);
+                    let o = unsafe { &mut *o_cells[gi].get() };
+                    let d = unsafe { &mut *d_cells[gi].get() };
+                    ctx.ffn(t_n, &mut pb.b, o, d)?;
+                    prof.mark(stream_g, 3);
+                    all_reduce_coop(
+                        gi,
+                        W,
+                        kernels_g,
+                        stream_g,
+                        events,
+                        d_cells,
+                        &mut pb.b.acc,
+                        &mut pb.b.recv,
+                        len,
+                        barrier,
+                    )?;
+                    let d = unsafe { &mut *d_cells[gi].get() };
+                    kernels_g.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m, hu)?;
+                    kernels_g.add_assign(&mut pb.b.x, d, len)?;
+                    Self::dflash_capture(kernels_g, taps_ref, il + 1, pb.feats.as_mut(), &pb.b.x, t_n, h)?;
+                    prof.mark(stream_g, 4);
+                }
+                let head_out = run_shard_lm_head(
+                    gi,
+                    vocab_sh,
+                    t_n,
+                    lm_rows,
+                    fast_greedy && !all_logits,
+                    true,
+                    need_logits,
+                    cfg,
+                    kernels_g,
+                    stream_g,
+                    out_norm_g,
+                    out_w_g,
+                    &mut pb.b,
+                );
+                prof.mark(stream_g, 5);
+                prof.finish();
+                head_out
+            })?;
+
+            if let (Some(df), Some(pbufs)) = (self.dflash.as_mut(), self.prefill_bufs.as_ref()) {
+                if let Some(feats) = pbufs[0].feats.as_ref() {
+                    df.draft.ingest(feats, t_n, &[crate::dflash::IngestSeg { seq, pos0, row0: 0, n: t_n }])?;
+                }
+            }
+            if !need_logits {
+                return Ok(Vec::new());
+            }
+            let out_rows = lm_rows as usize;
+            let fg = vec![fast_greedy && !all_logits; out_rows];
+            return Ok(merge_shard_heads(shards, out_rows, c.vocab, vocab_sh, &fg));
+        }
         let mut bufs: Vec<GpuBufs> = Vec::with_capacity(W);
         let mut o_cells: Vec<SyncCell> = Vec::with_capacity(W);
         let mut d_cells: Vec<SyncCell> = Vec::with_capacity(W);
@@ -2161,7 +2516,7 @@ impl MuseGlimmerTpBackend {
         let mut last = None;
         let mut off = 0usize;
         while off < it.tokens.len() {
-            let end = (off + MAX_PREFILL_CHUNK).min(it.tokens.len());
+            let end = (off + self.prefill_chunk).min(it.tokens.len());
             let want = it.need_logits && end == it.tokens.len();
             let mut v = self.step_paged_slice(
                 it.seq,
@@ -2227,23 +2582,48 @@ impl MuseGlimmerTpBackend {
             }
         }
         let max_blks = btables.iter().map(|t| t.len()).max().unwrap_or(1).max(1);
-        let mut flat_bt = vec![0u32; b_n * max_blks];
-        let mut all_slots = Vec::with_capacity(b_n);
+        let can_graph_batch = self.cuda_graphs
+            && b_n <= self.cuda_graph_max_bs
+            && (self.world == 1 || self.tp.events.spin_enabled());
+        let b_run = if can_graph_batch {
+            match b_n {
+                1 => 1,
+                2 => 2,
+                3..=4 => 4,
+                5..=8 => 8,
+                9..=16 => 16,
+                17..=32 => 32,
+                _ => 64,
+            }
+        } else {
+            b_n
+        };
+        let bt_stride = if can_graph_batch { max_blks.next_power_of_two().max(64) } else { max_blks };
+        let (sink_blk, sink_slot) = {
+            let p0 = &self.kv_pools.as_ref().unwrap()[0];
+            (p0.sink_block(), p0.sink_slot())
+        };
+        let mut flat_bt = vec![sink_blk; b_run * bt_stride];
+        let mut all_slots = Vec::with_capacity(b_run);
         {
             let p0 = &self.kv_pools.as_ref().unwrap()[0];
             let mut r = 0usize;
             for (it, bt) in items.iter().zip(&btables) {
                 all_slots.extend(p0.build_slots(bt, it.start_pos, it.tokens.len())?);
                 for _ in 0..it.tokens.len() {
-                    flat_bt[r * max_blks..r * max_blks + bt.len()].copy_from_slice(bt);
+                    flat_bt[r * bt_stride..r * bt_stride + bt.len()].copy_from_slice(bt);
                     r += 1;
                 }
             }
         }
+        all_slots.resize(b_run, sink_slot);
+        tokens.resize(b_run, 0);
+        positions.resize(b_run, 0);
+        seq_lens.resize(b_run, 0);
 
         let c = &self.cfg;
         let (h, hd) = (c.hidden, c.head_dim);
-        let (m, hu) = (b_n as u32, h as u32);
+        let (m_actual, m_run_u, hu) = (b_n as u32, b_run as u32, h as u32);
         let W = self.world;
         let (cos_h, sin_h) = rope_neox_tables_at(&positions, hd, c.rope_base, None);
 
@@ -2251,11 +2631,8 @@ impl MuseGlimmerTpBackend {
             if flat_bt.len() > self.decode_bufs[gi].btable_1.len() {
                 self.decode_bufs[gi].btable_1 =
                     self.tp.streams[gi].alloc_zeros::<u32>(flat_bt.len().next_power_of_two())?;
-                // The t_n = 1 decode graph baked the old `btable_1` address into its attention
-                // node; replaying it would read freed memory (live: garbage output, then
-                // CUDA_ERROR_ILLEGAL_ADDRESS once the pool trimmed the old allocation). Recapture.
                 if let Some(cap) = self.decode_bufs[gi].cap.as_mut() {
-                    cap.graph = None;
+                    cap.graphs.clear();
                 }
             }
         }
@@ -2264,7 +2641,7 @@ impl MuseGlimmerTpBackend {
         let o_cells = &self.decode_o_cells;
         let d_cells = &self.decode_d_cells;
         let events = &*self.tp.events;
-        let len = (b_n * h) as u32;
+        let len = (b_run * h) as u32;
         let barrier = std::sync::Barrier::new(W);
         let barrier = &barrier;
         let vocab_sh = self.vocab_sh;
@@ -2278,122 +2655,165 @@ impl MuseGlimmerTpBackend {
         let embd_ref = &self.token_embd;
         let ones_ref = &self.ones_hidden;
         let taps_ref: Option<&[Vec<usize>]> = self.dflash.as_ref().map(|d| d.taps.as_slice());
-        let shards = std::thread::scope(|sc| -> Result<Vec<ShardHeadOut>> {
-            let handles: Vec<_> = self
-                .decode_bufs
-                .iter_mut()
-                .zip(kv_pools.iter_mut())
-                .enumerate()
-                .map(|(gi, (db, kv_g))| {
-                    let kernels_g = &self.tp.kernels[gi];
-                    let stream_g = &self.tp.streams[gi];
-                    let layers_g = &self.layers[gi];
-                    let out_norm_g = &self.output_norm[gi];
-                    let out_w_g = &self.output[gi];
-                    let cfg = c;
-                    sc.spawn(move || -> Result<ShardHeadOut> {
-                        Self::embed_tokens_on_gpu(
-                            kernels_g,
-                            stream_g,
-                            Some(&mut db.pinned),
-                            &embd_ref[gi],
-                            &ones_ref[gi],
-                            cfg,
-                            toks_ref,
-                            &mut db.b.ids,
-                            &mut db.b.x,
-                        )?;
-                        db.pinned.upload_async(stream_g, cos_ref, &mut db.b.cos.slice_mut(0..cos_ref.len()))?;
-                        db.pinned.upload_async(stream_g, sin_ref, &mut db.b.sin.slice_mut(0..sin_ref.len()))?;
-                        db.pinned.upload_async(stream_g, slots_ref, &mut db.slots.slice_mut(0..b_n))?;
-                        db.pinned.upload_async(stream_g, sl_ref, &mut db.seq_lens.slice_mut(0..b_n))?;
-                        db.pinned.upload_async(stream_g, bt_ref, &mut db.btable_1.slice_mut(0..bt_ref.len()))?;
-                        Self::dflash_capture(kernels_g, taps_ref, 0, db.dflash_feats.as_mut(), &db.b.x, b_n, h)?;
-                        for il in 0..cfg.n_layers {
-                            let ctx = PhaseCtx {
-                                k: kernels_g,
-                                s: stream_g,
-                                layer: &layers_g[il],
-                                cfg,
-                                il,
-                                nqh_sh: nqh,
-                                nkvh_sh: nkvh,
-                                nff_sh: nff,
-                            };
+        let db_dis = DisjointMut::new(&mut self.decode_bufs);
+        let kv_dis = DisjointMut::new(kv_pools);
+        let layers_all = &self.layers;
+        let out_norm_all = &self.output_norm;
+        let out_w_all = &self.output;
+        let cfg = c;
+
+        let shards = self.tp.parallel_for(|gi| -> Result<ShardHeadOut> {
+            let kernels_g = &self.tp.kernels[gi];
+            let stream_g = &self.tp.streams[gi];
+            let layers_g = &layers_all[gi];
+            let out_norm_g = &out_norm_all[gi];
+            let out_w_g = &out_w_all[gi];
+            let db = unsafe { db_dis.get(gi) };
+            let kv_g = unsafe { kv_dis.get(gi) };
+            Self::embed_tokens_on_gpu(
+                kernels_g,
+                stream_g,
+                Some(&mut db.pinned),
+                &embd_ref[gi],
+                &ones_ref[gi],
+                cfg,
+                toks_ref,
+                &mut db.b.ids,
+                &mut db.b.x,
+            )?;
+            db.pinned.upload_async(stream_g, cos_ref, &mut db.b.cos.slice_mut(0..cos_ref.len()))?;
+            db.pinned.upload_async(stream_g, sin_ref, &mut db.b.sin.slice_mut(0..sin_ref.len()))?;
+            db.pinned.upload_async(stream_g, slots_ref, &mut db.slots.slice_mut(0..b_run))?;
+            db.pinned.upload_async(stream_g, sl_ref, &mut db.seq_lens.slice_mut(0..b_run))?;
+            db.pinned.upload_async(stream_g, bt_ref, &mut db.btable_1.slice_mut(0..bt_ref.len()))?;
+
+            let run_layers = |k: &Kernels,
+                              s: &Arc<CudaStream>,
+                              graph: bool,
+                              db: &mut PagedDecodeBufs,
+                              kv_g: &mut PagedKvPool|
+             -> Result<()> {
+                Self::dflash_capture(k, taps_ref, 0, db.dflash_feats.as_mut(), &db.b.x, b_run, h)?;
+                for il in 0..cfg.n_layers {
+                    let ctx = PhaseCtx {
+                        k,
+                        s,
+                        layer: &layers_g[il],
+                        cfg,
+                        il,
+                        nqh_sh: nqh,
+                        nkvh_sh: nkvh,
+                        nff_sh: nff,
+                    };
+                    let o = unsafe { &mut *o_cells[gi].get() };
+                    ctx.attn_paged_batched(
+                        b_run,
+                        &mut db.b,
+                        o,
+                        kv_g,
+                        &db.slots,
+                        &db.btable_1,
+                        &db.seq_lens,
+                        bt_stride as u32,
+                    )?;
+                    if graph {
+                        if W > 1 {
                             let o = unsafe { &mut *o_cells[gi].get() };
-                            ctx.attn_paged_batched(
-                                b_n,
-                                &mut db.b,
-                                o,
-                                kv_g,
-                                &db.slots,
-                                &db.btable_1,
-                                &db.seq_lens,
-                                max_blks as u32,
-                            )?;
-                            all_reduce_coop(
-                                gi,
-                                W,
-                                kernels_g,
-                                stream_g,
-                                events,
-                                o_cells,
-                                &mut db.b.acc,
-                                &mut db.b.recv,
-                                len,
-                                barrier,
-                            )?;
-                            let o = unsafe { &mut *o_cells[gi].get() };
-                            let d = unsafe { &mut *d_cells[gi].get() };
-                            ctx.ffn(b_n, &mut db.b, o, d)?;
-                            all_reduce_coop(
-                                gi,
-                                W,
-                                kernels_g,
-                                stream_g,
-                                events,
-                                d_cells,
-                                &mut db.b.acc,
-                                &mut db.b.recv,
-                                len,
-                                barrier,
-                            )?;
-                            let d = unsafe { &mut *d_cells[gi].get() };
-                            kernels_g.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m, hu)?;
-                            kernels_g.add_assign(&mut db.b.x, d, len)?;
-                            Self::dflash_capture(
-                                kernels_g,
-                                taps_ref,
-                                il + 1,
-                                db.dflash_feats.as_mut(),
-                                &db.b.x,
-                                b_n,
-                                h,
-                            )?;
+                            events
+                                .all_reduce_gpu_spin(gi, W, k, o, len)
+                                .ok_or_else(|| anyhow!("TP batch graph needs the spin all-reduce ring"))??;
                         }
-                        run_shard_lm_head(
-                            gi,
-                            vocab_sh,
-                            b_n,
-                            m,
-                            all_fast_greedy,
-                            true,
-                            true,
-                            cfg,
-                            kernels_g,
-                            stream_g,
-                            out_norm_g,
-                            out_w_g,
-                            &mut db.b,
-                        )
-                    })
-                })
-                .collect();
-            let mut out = Vec::with_capacity(W);
-            for hdl in handles {
-                out.push(hdl.join().map_err(|_| anyhow!("batched paged decode worker panicked"))??);
+                    } else {
+                        all_reduce_coop(gi, W, k, s, events, o_cells, &mut db.b.acc, &mut db.b.recv, len, barrier)?;
+                    }
+                    let o = unsafe { &mut *o_cells[gi].get() };
+                    let d = unsafe { &mut *d_cells[gi].get() };
+                    ctx.ffn(b_run, &mut db.b, o, d)?;
+                    if graph {
+                        if W > 1 {
+                            let d = unsafe { &mut *d_cells[gi].get() };
+                            events
+                                .all_reduce_gpu_spin(gi, W, k, d, len)
+                                .ok_or_else(|| anyhow!("TP batch graph needs the spin all-reduce ring"))??;
+                        }
+                    } else {
+                        all_reduce_coop(gi, W, k, s, events, d_cells, &mut db.b.acc, &mut db.b.recv, len, barrier)?;
+                    }
+                    let d = unsafe { &mut *d_cells[gi].get() };
+                    k.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m_run_u, hu)?;
+                    k.add_assign(&mut db.b.x, d, len)?;
+                    Self::dflash_capture(k, taps_ref, il + 1, db.dflash_feats.as_mut(), &db.b.x, b_run, h)?;
+                }
+                Ok(())
+            };
+
+            let gkey = (b_run, bt_stride);
+            let mut cap = if can_graph_batch { db.cap.take() } else { None };
+            let mut ran_graph = false;
+            if let Some(cg) = cap.as_mut() {
+                match cg.graphs.remove(&gkey) {
+                    Some(TpGraphSlot::Captured(sg)) => {
+                        cg.s.join(stream_g)?;
+                        sg.0.launch()?;
+                        stream_g.join(&cg.s)?;
+                        cg.graphs.insert(gkey, TpGraphSlot::Captured(sg));
+                        ran_graph = true;
+                    }
+                    Some(TpGraphSlot::Warmed) => {
+                        cg.s.join(stream_g)?;
+                        cg.s.begin_capture(
+                            cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED,
+                        )?;
+                        let r = run_layers(&cg.k, &cg.s, true, db, kv_g);
+                        let g = cg.s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
+                        match (r, g) {
+                            (Ok(()), Ok(Some(g))) => {
+                                g.launch()?;
+                                stream_g.join(&cg.s)?;
+                                cg.graphs.insert(gkey, TpGraphSlot::Captured(SendGraph(g)));
+                                ran_graph = true;
+                            }
+                            (r, g) => {
+                                tracing::warn!(
+                                    gpu = gi,
+                                    b_run,
+                                    bt_stride,
+                                    layers = ?r.err(),
+                                    capture = ?g.err(),
+                                    "TP batched decode graph capture failed; bucket disabled"
+                                );
+                                cg.graphs.insert(gkey, TpGraphSlot::Disabled);
+                            }
+                        }
+                    }
+                    Some(TpGraphSlot::Disabled) => {
+                        cg.graphs.insert(gkey, TpGraphSlot::Disabled);
+                    }
+                    None => {
+                        cg.graphs.insert(gkey, TpGraphSlot::Warmed);
+                    }
+                }
+                db.cap = cap;
             }
-            Ok(out)
+            if !ran_graph {
+                run_layers(kernels_g, stream_g, false, db, kv_g)?;
+            }
+
+            run_shard_lm_head(
+                gi,
+                vocab_sh,
+                b_n,
+                m_actual,
+                all_fast_greedy,
+                true,
+                true,
+                cfg,
+                kernels_g,
+                stream_g,
+                out_norm_g,
+                out_w_g,
+                &mut db.b,
+            )
         })?;
 
         if let Some(df) = self.dflash.as_mut() {
@@ -2408,7 +2828,7 @@ impl MuseGlimmerTpBackend {
                     seg
                 })
                 .collect();
-            df.draft.ingest(feats, b_n, &segs)?;
+            df.draft.ingest(feats, b_run, &segs)?;
         }
         let fg = if fast_greedy.len() == b_n { fast_greedy.to_vec() } else { vec![false; b_n] };
         Ok(merge_shard_heads(shards, b_n, c.vocab, vocab_sh, &fg))
@@ -2566,7 +2986,10 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
     }
 
     fn batched_verify(&self) -> bool {
+        // When GPU-0-only `DFlash2` is attached, batched verify serializes `B` drafts on GPU 0 while
+        // GPUs 1..W-1 sit idle; plain CUDA-graphed batched decode (`b_run = 8 / 32`) is ~6x faster!
         self.kv_pools.is_some()
+            && (self.dflash.is_none() || std::env::var("TLLM_DFLASH_BATCH_VERIFY").is_ok_and(|v| v == "1"))
     }
 
     fn verify_batch(&mut self, items: &[tllm_core::engine::ForwardItem], greedy: bool) -> Result<Vec<Vec<StepLogits>>> {

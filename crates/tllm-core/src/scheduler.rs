@@ -13,12 +13,49 @@ use std::sync::Arc;
 
 use crate::kv::{BlockManager, KvError, SeqId};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SchedulePolicy {
+    /// Per-tenant round-robin fairness (default).
+    #[default]
+    Fair,
+    /// Strict first-come first-served across all tenants (`vLLM` default).
+    Fcfs,
+    /// Longest cached prefix match first (`SGLang` `--schedule-policy lpm`).
+    Lpm,
+}
+
+impl SchedulePolicy {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fcfs" | "fifo" => Self::Fcfs,
+            "lpm" | "dfs-weight" | "prefix" => Self::Lpm,
+            _ => Self::Fair,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SchedConfig {
     pub max_batch_tokens: usize,
     pub max_seqs: usize,
     /// Extra KV slots each decoding sequence needs per step for speculative tokens.
     pub spec_tokens: usize,
+    /// Allow prefill chunks in the same step as active decodes (`SGLang` `--enable-mixed-chunk`).
+    pub enable_mixed_chunk: bool,
+    /// Queue admission ordering (`fair`, `fcfs`, `lpm`).
+    pub policy: SchedulePolicy,
+}
+
+impl Default for SchedConfig {
+    fn default() -> Self {
+        Self {
+            max_batch_tokens: 8192,
+            max_seqs: 256,
+            spec_tokens: 0,
+            enable_mixed_chunk: true,
+            policy: SchedulePolicy::Fair,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +205,10 @@ impl Scheduler {
             }
         }
 
+        if !self.cfg.enable_mixed_chunk && !step.decode.is_empty() {
+            return step;
+        }
+
         // 2. Continue partially prefilled prompts.
         // Mirror vLLM `--long-prefill-token-threshold`: when other sequences are decoding
         // or waiting in the queue on a production batch budget (`>= 1024`), cap each long
@@ -193,19 +234,44 @@ impl Scheduler {
             }
         }
 
-        // 3. Admit new sequences, round-robin over tenants.
+        // 3. Admit new sequences (`fair` tenant round-robin, `fcfs` oldest arrival, or `lpm` longest cached prefix).
         // Never admit in a step that had to preempt: the freed blocks belong to the
         // sequences still decoding, otherwise we thrash.
         while step.preempted.is_empty() && budget > 0 && self.running.len() < self.cfg.max_seqs {
-            let Some(tenant) = self.rr.pop_front() else { break };
+            let picked_tenant: Option<(Arc<str>, usize)> = match self.cfg.policy {
+                SchedulePolicy::Fair => self.rr.pop_front().map(|t| (t, 0)),
+                SchedulePolicy::Fcfs => self
+                    .queues
+                    .iter()
+                    .filter_map(|(t, q)| q.front().map(|s| (s.id, t.clone())))
+                    .min_by_key(|(id, _)| *id)
+                    .map(|(_, t)| (t, 0)),
+                SchedulePolicy::Lpm => {
+                    type LpmPick = ((usize, std::cmp::Reverse<u64>), Arc<str>, usize);
+                    let mut best: Option<LpmPick> = None;
+                    for (t, q) in &self.queues {
+                        for (idx, s) in q.iter().enumerate().take(8) {
+                            let hit = self.kv.cached_prefix_len(&s.prompt, s.prefix_cache_limit);
+                            let key = (hit, std::cmp::Reverse(s.id));
+                            if best.as_ref().is_none_or(|b| key > b.0) {
+                                best = Some((key, t.clone(), idx));
+                            }
+                        }
+                    }
+                    best.map(|(_, t, idx)| (t, idx))
+                }
+            };
+            let Some((tenant, q_idx)) = picked_tenant else { break };
             let q = self.queues.get_mut(&tenant).unwrap();
-            let Some(s) = q.front() else {
+            let Some(s) = q.get(q_idx) else {
                 continue;
             };
             match self.kv.allocate(s.id, &s.prompt, s.prefix_cache_limit) {
                 Ok(cached) => {
-                    let s = q.pop_front().unwrap();
-                    if !q.is_empty() {
+                    let s = q.remove(q_idx).unwrap();
+                    if q.is_empty() {
+                        self.rr.retain(|t| t != &tenant);
+                    } else if self.cfg.policy == SchedulePolicy::Fair {
                         self.rr.push_back(tenant);
                     }
                     let remaining = s.prompt.len() - cached;
@@ -233,7 +299,9 @@ impl Scheduler {
                 }
                 Err(_) => {
                     // No room: keep its turn, stop admitting this step.
-                    self.rr.push_front(tenant);
+                    if self.cfg.policy == SchedulePolicy::Fair {
+                        self.rr.push_front(tenant);
+                    }
                     break;
                 }
             }
@@ -265,7 +333,7 @@ mod tests {
 
     fn sched(blocks: usize, budget: usize) -> Scheduler {
         Scheduler::new(
-            SchedConfig { max_batch_tokens: budget, max_seqs: 64, spec_tokens: 0 },
+            SchedConfig { max_batch_tokens: budget, max_seqs: 64, spec_tokens: 0, ..Default::default() },
             BlockManager::new(blocks, 4, true),
         )
     }

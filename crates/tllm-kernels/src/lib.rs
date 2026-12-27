@@ -38,6 +38,14 @@ mod kernels {
     #[cfg(feature = "mma")]
     mod w8a8_tiled;
 
+    /// Fused `NemoChonk` wide-residual (hyper-connection) readout / readout+RMSNorm / write mix
+    /// (`nc_hc_*`), bit-identical to the eager `memcpy` + `scale` + `add_assign` chains.
+    mod nc_fused;
+
+    /// Fused BF16 1-stage & 2-stage PCIe all-reduce, row deinterleavers, `[gate; up]` split+act,
+    /// `argmax_rows_val_f32`, and on-GPU Gumbel-Max sampling.
+    mod fused_ops;
+
     #[panic_handler]
     fn panic(_: &core::panic::PanicInfo) -> ! {
         // No unwinding on device; trap the thread.
@@ -915,7 +923,7 @@ mod kernels {
         let start = *tiles.add(3 * t + 1);
         let cnt = *tiles.add(3 * t + 2);
         let w = *w_ptrs.add(e as usize) as *const u8;
-        w8a8_mma_core::<8, 2, 4, false>(
+        w8a8_mma_core::<8, 2, 4, true>(
             y,
             w,
             x_act,
@@ -932,14 +940,16 @@ mod kernels {
         );
     }
 
-    /// Build expert-sorted MoE tiles for [`moe_w8a8_r256_t32`] from `top_ids[n_pairs]`
-    /// (pair = token * top_k + slot). Only experts in `[exp_start, exp_start + exp_count)`
-    /// (`exp_count <= 1024`) are kept. Writes `sorted[0..local_pairs]` grouped by expert and
-    /// `tiles[3 * max_tiles]` (unused tiles get expert `u32::MAX`). Launch `grid = 1`, `block = 1024`.
+    /// Build expert-sorted MoE tiles for [`moe_w8a8_r256_t32`] / `moe_w8a8_tiled_128x32` from
+    /// `top_ids[n_pairs]` (pair = token * top_k + slot). Only experts in
+    /// `[exp_start, exp_start + exp_count)` (`exp_count <= 1024`) are kept. Writes
+    /// `sorted[0..local_pairs]` grouped by expert, `tiles[3 * max_tiles]` (unused tiles get
+    /// expert `u32::MAX`), and optional `*n_local_out = local_pairs`. Launch `grid = 1`, `block = 1024`.
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn moe_build_tiles_u32(
         sorted: *mut u32,
         tiles: *mut u32,
+        n_local_out: *mut u32,
         top_ids: *const u32,
         n_pairs: u32,
         exp_start: u32,
@@ -995,6 +1005,9 @@ mod kernels {
                 }
                 off += c;
                 e += 1;
+            }
+            if !n_local_out.is_null() {
+                *n_local_out = off;
             }
         }
         _syncthreads();
@@ -6367,7 +6380,6 @@ mod kernels {
                     while ii < hk {
                         let idx = s_base + ii * hv + j;
                         let sv = if r == 0 { *delta_state.add(idx) * alpha_0 } else { *delta_state.add(idx) };
-                        *delta_state.add(idx) = sv;
                         pred += sv * *k_sm.add(ii);
                         ii += 1;
                     }
@@ -6376,7 +6388,8 @@ mod kernels {
                     let mut ii2 = 0usize;
                     while ii2 < hk {
                         let idx = s_base + ii2 * hv + j;
-                        let sv = *delta_state.add(idx) + *k_sm.add(ii2) * delta;
+                        let base_sv = if r == 0 { *delta_state.add(idx) * alpha_0 } else { *delta_state.add(idx) };
+                        let sv = base_sv + *k_sm.add(ii2) * delta;
                         *delta_state.add(idx) = sv;
                         if is_last {
                             o += sv * *q_sm.add(ii2);
@@ -6396,14 +6409,9 @@ mod kernels {
         }
     }
 
-    /// Token-parallel `GDP` prefill prologue (`TLLM_GDP_PAR`): for every `(h, ti)` computes the
-    /// `causal_conv1d + SiLU` of head `h`'s `q`/`k(0..num_hh)`/`v(0..num_hh)` channels, the L2
-    /// normalizations, the bounded log-decay and the `sigmoid(beta)`s — bit-identically to the
-    /// per-token prologue of [`gdp_fused_tokens_f32`] — WITHOUT touching `conv_state` (the conv
-    /// window `H = [conv_state | qkvg rows]` is indexed directly; [`gdp_conv_state_commit_f32`]
-    /// advances the state afterwards).
-    /// Writes `conv_out[ti * conv_dim + c]` (same channel layout as `qkvg`) and
-    /// `ab_out[ti * ab_dim + {h, nh + r * nh + h}] = {decay, sigmoid(beta_r)}`.
+    /// Token-parallel `GDP` prologue (`TLLM_GDP_PAR`): supports BOTH single-sequence (`batched_seqs == 0`,
+    /// `t_n` sequential tokens) AND multi-sequence batched decode (`batched_seqs != 0`, `t_n` independent
+    /// sequences of 1 token each).
     /// Launch: `grid = (nh_sh, t_n, 1)`, `block = (128, 1, 1)`.
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn gdp_prep_tokens_f32(
@@ -6423,6 +6431,7 @@ mod kernels {
         kernel_size: u32,
         has_decay_min: u32,
         decay_min: f32,
+        batched_seqs: u32,
     ) {
         let nh = nh_sh as usize;
         let nhh = num_hh as usize;
@@ -6448,7 +6457,11 @@ mod kernels {
         let hist = ks.saturating_sub(1);
         let has_cw = !(conv_w as usize == 0);
         let has_cb = !(conv_b as usize == 0);
-        let conv_state = (*conv_state_ptrs) as *const f32;
+        let conv_state = if batched_seqs != 0 {
+            (*conv_state_ptrs.add(ti)) as *const f32
+        } else {
+            (*conv_state_ptrs) as *const f32
+        };
         let q_scale = 1.0 / math::sqrtf(hk as f32);
         let sm = smem_f32();
 
@@ -6458,11 +6471,15 @@ mod kernels {
                 let mut acc = if has_cb { *conv_b.add(c) } else { 0.0 };
                 let mut tap = 0usize;
                 while tap < hist {
-                    let p = ti + tap;
-                    let hvv = if p < hist {
-                        *conv_state.add(p * conv_dim + c)
+                    let hvv = if batched_seqs != 0 {
+                        *conv_state.add(tap * conv_dim + c)
                     } else {
-                        *qkvg_all.add((p - hist) * total_qkvg + c)
+                        let p = ti + tap;
+                        if p < hist {
+                            *conv_state.add(p * conv_dim + c)
+                        } else {
+                            *qkvg_all.add((p - hist) * total_qkvg + c)
+                        }
                     };
                     acc += hvv * *conv_w.add(c * ks + tap);
                     tap += 1;
@@ -6548,33 +6565,76 @@ mod kernels {
         }
     }
 
-    /// Advance a single sequence's `conv_state` past `t_n` prefill tokens (after
-    /// [`gdp_prep_tokens_f32`] consumed the old window): `state[tap] = H[t_n + tap]` with
-    /// `H = [state | qkvg rows]`. Launch `grid(conv_dim)`; `kernel_size <= 9`.
+    /// Advance `conv_state` past `t_n` sequential tokens (`batched_seqs == 0`, with optional
+    /// per-step checkpoint `save_conv_base[step * hist * conv_dim]` for zero-replay MTP truncation)
+    /// OR 1 token across `t_n` independent sequences (`batched_seqs != 0`, `grid.y = t_n`).
+    /// Launch `grid = (ceil(conv_dim / 256), if batched_seqs != 0 { t_n } else { 1 }, 1)`, `block = 256`.
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn gdp_conv_state_commit_f32(
         conv_state_ptrs: *const u64,
+        save_conv_base: *mut f32,
         qkvg_all: *const f32,
         t_n: u32,
         conv_dim: u32,
         total_qkvg: u32,
         kernel_size: u32,
+        batched_seqs: u32,
     ) {
         let c = gid() as usize;
         if c >= conv_dim as usize {
             return;
         }
-        let tn = t_n as usize;
         let cd = conv_dim as usize;
+        let tq = total_qkvg as usize;
         let hist = (kernel_size as usize).saturating_sub(1);
+        if hist == 0 {
+            return;
+        }
+        if batched_seqs != 0 {
+            let seq = _block_idx_y() as usize;
+            if seq >= t_n as usize {
+                return;
+            }
+            let conv_state = (*conv_state_ptrs.add(seq)) as *mut f32;
+            let mut nv = [0.0f32; 8];
+            dec_unroll8!(tap, hist, {
+                nv[tap] = if tap + 1 < hist {
+                    *conv_state.add((tap + 1) * cd + c)
+                } else {
+                    *qkvg_all.add(seq * tq + c)
+                };
+            });
+            dec_unroll8!(tap, hist, {
+                *conv_state.add(tap * cd + c) = nv[tap];
+            });
+            return;
+        }
+        let tn = t_n as usize;
         let conv_state = (*conv_state_ptrs) as *mut f32;
+        if !save_conv_base.is_null() {
+            let mut step = 0usize;
+            while step < tn {
+                let n_cons = step + 1;
+                let dst = save_conv_base.add(step * hist * cd);
+                dec_unroll8!(tap, hist, {
+                    let p = n_cons + tap;
+                    let v = if p < hist {
+                        *conv_state.add(p * cd + c)
+                    } else {
+                        *qkvg_all.add((p - hist) * tq + c)
+                    };
+                    *dst.add(tap * cd + c) = v;
+                });
+                step += 1;
+            }
+        }
         let mut nv = [0.0f32; 8];
         dec_unroll8!(tap, hist, {
             let p = tn + tap;
             nv[tap] = if p < hist {
                 *conv_state.add(p * cd + c)
             } else {
-                *qkvg_all.add((p - hist) * total_qkvg as usize + c)
+                *qkvg_all.add((p - hist) * tq + c)
             };
         });
         dec_unroll8!(tap, hist, {
@@ -6582,15 +6642,15 @@ mod kernels {
         });
     }
 
-    /// Column-parallel `GDP` delta-rule scan over `t_n` prepped tokens of ONE sequence: the update
-    /// `S <- g S (I - b k k^T) + b v k^T` evolves each value column `S[:, j]` independently, so warp
-    /// `(h, j)` keeps its `head_k`-long state column in registers (`head_k / 32 <= 4` per lane) and
-    /// does every per-step dot product as a warp butterfly reduction — `nh_sh * head_v` independent
-    /// warps instead of `nh_sh` CTAs walking global state. Inputs come from [`gdp_prep_tokens_f32`].
-    /// Launch: `grid = (nh_sh, ceil(head_v / 4), 1)`, `block = (128, 1, 1)`; `num_hh <= 4`.
+    /// Column-parallel register-resident `GDP` delta-rule scan over `t_n` sequential tokens of ONE
+    /// sequence (`batched_seqs == 0`, with optional per-token checkpoint `save_delta_base` for
+    /// zero-replay MTP verify!) OR `t_n` independent sequences (`batched_seqs != 0`).
+    /// Launch: `grid = (if batched_seqs != 0 { nh_sh * t_n } else { nh_sh }, ceil(head_v / 4), 1)`,
+    /// `block = (128, 1, 1)`; `num_hh <= 4`.
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn gdp_scan_cols_f32(
         v_out: *mut f32,
+        save_delta_base: *mut f32,
         conv_out: *const f32,
         ab_out: *const f32,
         delta_state_ptrs: *const u64,
@@ -6599,39 +6659,49 @@ mod kernels {
         num_hh: u32,
         head_k: u32,
         head_v: u32,
+        batched_seqs: u32,
     ) {
         let nh = nh_sh as usize;
         let nhh = num_hh as usize;
-        let h = _block_idx_x() as usize;
+        let tn = t_n as usize;
+        let g = _block_idx_x() as usize;
         let t = _thread_idx_x() as usize;
         let wid = t >> 5;
         let lane = t & 31;
         let hk = head_k as usize;
         let hv = head_v as usize;
         let j = _block_idx_y() as usize * 4 + wid;
-        if h >= nh || j >= hv {
-            return;
-        }
+        let (seq, h, ti_start, ti_end) = if batched_seqs != 0 {
+            if g >= tn * nh || j >= hv {
+                return;
+            }
+            let s_idx = g / nh;
+            (s_idx, g % nh, s_idx, s_idx + 1)
+        } else {
+            if g >= nh || j >= hv {
+                return;
+            }
+            (0usize, g, 0usize, tn)
+        };
         let nc = hk >> 5;
         let q_dim = nh * hk;
         let k_dim = nhh * q_dim;
         let conv_dim = q_dim + k_dim + nhh * nh * hv;
         let gate_dim = nh * hv;
         let ab_dim = nh + nhh * nh;
-        let delta_state = (*delta_state_ptrs) as *mut f32;
+        let delta_state = (*delta_state_ptrs.add(seq)) as *mut f32;
         let s_base = h * hk * hv;
+        let state_elems = nh * hk * hv;
 
         let mut s = [0.0f32; 4];
         dec_unroll4!(c, nc, {
             s[c] = *delta_state.add(s_base + (c * 32 + lane) * hv + j);
         });
 
-        let mut ti = 0usize;
-        let tn = t_n as usize;
-        while ti < tn {
+        let mut ti = ti_start;
+        while ti < ti_end {
             let row = conv_out.add(ti * conv_dim);
             let ab = ab_out.add(ti * ab_dim);
-            // Issue every independent load of this token up front.
             let alpha = *ab.add(h);
             let mut qv = [0.0f32; 4];
             dec_unroll4!(c, nc, {
@@ -6673,6 +6743,12 @@ mod kernels {
             if lane == 0 {
                 *v_out.add(ti * gate_dim + h * hv + j) = o;
             }
+            if batched_seqs == 0 && !save_delta_base.is_null() {
+                let snap = save_delta_base.add(ti * state_elems + s_base);
+                dec_unroll4!(c, nc, {
+                    *snap.add((c * 32 + lane) * hv + j) = s[c];
+                });
+            }
             ti += 1;
         }
 
@@ -6704,6 +6780,42 @@ mod kernels {
     /// `idx_dim % 32 == 0`.
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn dsa_index_score_rows_fp8_f32(
+        scores: *mut f32,
+        q_all: *const f32,
+        w_vec: *const f32,
+        idx_pool: *const u8,
+        block_table: *const u32,
+        n_rows: u32,
+        s_stride: u32,
+        len_base: u32,
+        row_off: u32,
+        block_size: u32,
+        idx_heads: u32,
+        idx_dim: u32,
+        w_scale: f32,
+    ) {
+        dsa_index_score_rows_core(
+            scores,
+            q_all,
+            w_vec,
+            idx_pool,
+            block_table,
+            n_rows,
+            s_stride,
+            len_base,
+            row_off,
+            block_size,
+            idx_heads,
+            idx_dim,
+            w_scale,
+        );
+    }
+
+    /// Body of [`dsa_index_score_rows_fp8_f32`] (also behind the CUDA-graph variant that reads
+    /// `len_base` from device memory, `nc_dsa_score_rows_dev_fp8_f32`).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dsa_index_score_rows_core(
         scores: *mut f32,
         q_all: *const f32,
         w_vec: *const f32,
@@ -7667,7 +7779,7 @@ mod kernels {
         let seq_ptr = seq_u64 as *mut u32;
         let seq = ld_sys_cv_u32(seq_ptr);
         let slot = (seq & 7) as usize;
-        let epoch = (seq >> 3) + 1;
+        let epoch = ((seq >> 3) + 1) * 2;
         let soff = slot * slot_stride as usize;
         let (p0, p1, p2, p3) = (p0 + 4 * soff as u64, p1 + 4 * soff as u64, p2 + 4 * soff as u64, p3 + 4 * soff as u64);
         let (p4, p5, p6, p7) = (p4 + 4 * soff as u64, p5 + 4 * soff as u64, p6 + 4 * soff as u64, p7 + 4 * soff as u64);
@@ -7676,10 +7788,10 @@ mod kernels {
         let ready_base = (ready_flags_u64 as *mut u32).add(foff + cta * 8 * 32);
         let done_base = (done_flags_u64 as *mut u32).add(foff + cta * 8 * 32);
 
-        // 1. Ensure peers finished reading this slot from `epoch - 1` before overwriting our staging slice.
-        if epoch > 1 {
+        // 1. Ensure peers finished reading this slot from previous ring wrap before overwriting.
+        if seq >= 8 {
             if tid < (w as usize) {
-                let prev = epoch - 1;
+                let prev = epoch - 2;
                 let peer_done = done_base.add(tid * 32);
                 while ld_sys_cv_u32(peer_done) < prev {
                     core::arch::asm!("nanosleep.u32 64;", options(nostack));
@@ -8610,6 +8722,10 @@ mod kernels {
     /// 4-warp zero-smem `dp4a` (`block = (32, 4, 1)`, `grid = (ceil(n_ff / 4), exp_count, 1)`).
     /// Inactive local experts exit on instruction 1! Active experts load weight blocks ONCE per 8 routed
     /// tokens (`Q8_0 (8)` / `MXFP4 (39)`) and fan `dp4a` across all routed tokens in registers!
+    ///
+    /// `active` (nullable): compacted active local-expert list with its length at `*n_active`
+    /// (`nc_moe_group_active_u32`); CTA row `y` then serves `active[y], active[y + gridDim.y], ..`
+    /// so the grid only needs `min(exp_count, pairs)` rows instead of one per local expert.
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn moe_grouped_up_act_f32(
         inter_out: *mut f32,
@@ -8625,8 +8741,71 @@ mod kernels {
         gate_ty: u32,
         act_kind: u32,
         sqrelu_clamp: f32,
+        active: *const u32,
+        n_active: *const u32,
     ) {
-        let le = _block_idx_y() as usize;
+        let y = _block_idx_y() as usize;
+        if active.is_null() {
+            moe_grouped_up_one(
+                y,
+                inter_out,
+                z_lat_act,
+                up_ptrs,
+                gate_ptrs,
+                exp_counts,
+                exp_pairs,
+                top_k,
+                n_in,
+                n_ff,
+                up_ty,
+                gate_ty,
+                act_kind,
+                sqrelu_clamp,
+            );
+            return;
+        }
+        let na = *n_active as usize;
+        let gy = _grid_dim_y() as usize;
+        let mut i = y;
+        while i < na {
+            moe_grouped_up_one(
+                *active.add(i) as usize,
+                inter_out,
+                z_lat_act,
+                up_ptrs,
+                gate_ptrs,
+                exp_counts,
+                exp_pairs,
+                top_k,
+                n_in,
+                n_ff,
+                up_ty,
+                gate_ty,
+                act_kind,
+                sqrelu_clamp,
+            );
+            i += gy;
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn moe_grouped_up_one(
+        le: usize,
+        inter_out: *mut f32,
+        z_lat_act: *const u8,
+        up_ptrs: *const u64,
+        gate_ptrs: *const u64,
+        exp_counts: *const u32,
+        exp_pairs: *const u32,
+        top_k: u32,
+        n_in: u32,
+        n_ff: u32,
+        up_ty: u32,
+        gate_ty: u32,
+        act_kind: u32,
+        sqrelu_clamp: f32,
+    ) {
         let cnt = *exp_counts.add(le) as usize;
         if cnt == 0 {
             return;
@@ -8810,6 +8989,7 @@ mod kernels {
 
     /// `vLLM` `fused_moe`-style grouped local-expert stage 2 (`down` + weighted `atom.global.add.f32`):
     /// 4-warp zero-smem `dp4a` (`block = (32, 4, 1)`, `grid = (ceil(n_out / 4), exp_count, 1)`).
+    /// `active` / `n_active`: optional compacted active-expert list (see `moe_grouped_up_act_f32`).
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn moe_grouped_down_accum_f32(
         lat_out: *mut f32,
@@ -8822,8 +9002,62 @@ mod kernels {
         n_ff: u32,
         n_out: u32,
         down_ty: u32,
+        active: *const u32,
+        n_active: *const u32,
     ) {
-        let le = _block_idx_y() as usize;
+        let y = _block_idx_y() as usize;
+        if active.is_null() {
+            moe_grouped_down_one(
+                y,
+                lat_out,
+                inter_act,
+                down_ptrs,
+                exp_counts,
+                exp_pairs,
+                top_weights,
+                top_k,
+                n_ff,
+                n_out,
+                down_ty,
+            );
+            return;
+        }
+        let na = *n_active as usize;
+        let gy = _grid_dim_y() as usize;
+        let mut i = y;
+        while i < na {
+            moe_grouped_down_one(
+                *active.add(i) as usize,
+                lat_out,
+                inter_act,
+                down_ptrs,
+                exp_counts,
+                exp_pairs,
+                top_weights,
+                top_k,
+                n_ff,
+                n_out,
+                down_ty,
+            );
+            i += gy;
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn moe_grouped_down_one(
+        le: usize,
+        lat_out: *mut f32,
+        inter_act: *const u8,
+        down_ptrs: *const u64,
+        exp_counts: *const u32,
+        exp_pairs: *const u32,
+        top_weights: *const f32,
+        top_k: u32,
+        n_ff: u32,
+        n_out: u32,
+        down_ty: u32,
+    ) {
         let cnt = *exp_counts.add(le) as usize;
         if cnt == 0 {
             return;

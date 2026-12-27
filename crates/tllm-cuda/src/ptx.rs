@@ -15,7 +15,9 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use cudarc::driver::{CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
+};
 use cudarc::nvrtc::Ptx;
 
 /// Common-ops PTX, embedded at build time. One virtual-arch module, JIT-specialized per GPU.
@@ -68,10 +70,9 @@ fn grid_gemm_mma_tiled(m: u32, n_out: u32) -> LaunchConfig {
     }
 }
 
-/// Smallest `m` routed to the smem-staged W8A8 prefill kernels (see examples/w8a8_bench); below
-/// it the register-direct `W8A8_TILES` win. Small grids are also kept there (see
-/// `Kernels::w8a8_tiled_pick`).
-pub const W8A8_TILED_MIN_M: u32 = 128;
+/// Smallest `m` routed to the smem-staged W8A8 prefill/medium-batch kernels (`128x32` covers
+/// `m = 17..48`, `128x64` covers `m = 49..127`, `128x128` covers `m >= 128`).
+pub const W8A8_TILED_MIN_M: u32 = 17;
 
 /// One W8A8 int8 tensor-core GEMM tile shape (see `w8a8_mma_core` in `tllm-kernels`).
 pub struct W8a8Tile {
@@ -111,13 +112,53 @@ const fn w8t_smem(rows: u32, toks: u32, stages: u32) -> u32 {
 }
 
 /// Every compiled smem-staged W8A8 tile, in kernel-handle order.
-pub const W8A8_TILED: [W8a8TiledTile; 2] = [
+pub const W8A8_TILED: [W8a8TiledTile; 3] = [
     W8a8TiledTile { name: "gemm_w8a8_tiled_128x128", rows: 128, toks: 128, smem: w8t_smem(128, 128, 4), threads: 512 },
     W8a8TiledTile { name: "gemm_w8a8_tiled_128x64", rows: 128, toks: 64, smem: w8t_smem(128, 64, 4), threads: 512 },
+    W8a8TiledTile { name: "gemm_w8a8_tiled_128x32", rows: 128, toks: 32, smem: w8t_smem(128, 32, 4), threads: 512 },
 ];
+
+/// Persistent per-GPU scratch for [`Kernels::moe_prefill_w8a8`] (`0` `cuMemAlloc`s after first call).
+struct MoePrefillScratch {
+    max_sl: usize,
+    max_pairs: usize,
+    max_tiles: u32,
+    exp_in: usize,
+    exp_ff: usize,
+    has_gate: bool,
+    need_ypair: bool,
+    zq: CudaSlice<u8>,
+    sorted: CudaSlice<u32>,
+    tiles: CudaSlice<u32>,
+    n_local: CudaSlice<u32>,
+    ubuf: CudaSlice<f32>,
+    gbuf: Option<CudaSlice<f32>>,
+    iq: CudaSlice<u8>,
+    ypair: Option<CudaSlice<f32>>,
+}
 
 /// `ActQ8` scratch pre-sized for 64 rows × 131072 inputs (10 MB) — every decode batch.
 const W8A8_ACT_INIT: usize = 64 * (131_072 / 32) * 40;
+
+/// Packed coefficients of a fused wide-residual readout (`nc_hc_read_f32`): `v = s0 * c[0]`,
+/// then `v = v + s_j * c[j]` for each `j >= 1` with bit `j` of `mask`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NcHcRead {
+    pub mask: u32,
+    pub c: [f32; 4],
+}
+
+/// Packed coefficients of a fused in-place wide-residual write (`nc_hc_write_f32`): output `o`
+/// starts at its first active input `j` (bit `o * 4 + j` of `mask`) as `s_j * m[o][j]`, adds
+/// `s_j * m[o][j]` for later active inputs (`0.0` if none), then `branch * w[o]` if bit `o` of
+/// `wmask` is set.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NcHcWrite {
+    pub mask: u32,
+    pub wmask: u32,
+    pub m: [[f32; 4]; 4],
+    pub w: [f32; 4],
+}
 
 /// Loaded common-ops kernels bound to one device/stream.
 // Some handles (older GEMM/GEMV/attn variants) are kept loaded but superseded by
@@ -161,7 +202,7 @@ pub struct Kernels {
     rms_norm_add: CudaFunction,
     /// Persistent split-K partials scratch (fixed pointer, so it is CUDA-graph-capture safe).
     partials: CudaSlice<f32>,
-    /// Persistent `ActQ8` scratch (`8 * (65536 / 32) * 40 = 640 KB`) for `2 <= m <= 8` `dp4a` GEMM.
+    /// Persistent `ActQ8` scratch (`16 * (65536 / 32) * 40 = 1.28 MB`) for `1 <= m <= 16` `dp4a`/v4 GEMV.
     act_b8: CudaSlice<u8>,
     gemm_mxfp4: CudaFunction,
     gemm_bf16: CudaFunction,
@@ -194,8 +235,10 @@ pub struct Kernels {
     // multi-bit GGUF + dp4a + universal arch + paged KV
     quantize_act_q8: CudaFunction,
     gemv_q8_0_dp4a: CudaFunction,
-    /// Coalesced `Q8_0` GEMV for `m <= {1, 2, 4, 8}` (`None` if absent or `TLLM_GEMV_V4=0`).
-    gemv_q8_0_v4: Option<[CudaFunction; 4]>,
+    /// Coalesced `Q8_0` GEMV for `m <= {1, 2, 4, 8, 16}` (`None` if absent or `TLLM_GEMV_V4=0`).
+    gemv_q8_0_v4: Option<[CudaFunction; 5]>,
+    /// Coalesced `MXFP4` GEMV for `m <= {1, 2, 4, 8, 16}` (`None` if absent or `TLLM_GEMV_V4=0`).
+    gemv_mxfp4_v4: Option<[CudaFunction; 5]>,
     gemv_q4_0_dp4a: CudaFunction,
     gemv_q5_0_dp4a: CudaFunction,
     gemv_mxfp4_dp4a: CudaFunction,
@@ -220,10 +263,13 @@ pub struct Kernels {
     /// `up` projection scratch for the W8A8 route of [`Self::ffn_gate_up_dp4a_b8`] (`8 × 65536`).
     up_w8a8: std::sync::Mutex<CudaSlice<f32>>,
     gated_act_mul: CudaFunction,
-    /// Expert-tiled MoE W8A8 GEMM (sm_80 module) + its tile builder / activation / combine.
+    /// Expert-tiled MoE W8A8 GEMM (sm_80 module) + smem-staged `128x32` variant + persistent scratch.
     moe_w8a8: Option<CudaFunction>,
+    moe_w8a8_tiled: Option<CudaFunction>,
+    moe_scratch: std::sync::Mutex<Option<MoePrefillScratch>>,
     moe_build_tiles: CudaFunction,
     moe_act: CudaFunction,
+    moe_act_quant_q8_dev: CudaFunction,
     moe_pair_reduce: CudaFunction,
     gemm_fw_smallm: CudaFunction,
     /// GQA-packed split-KV paged decode attention for head_dim 128 / 256 / 512.
@@ -263,9 +309,29 @@ pub struct Kernels {
     paged_attn_dsa_sparse_reduce: CudaFunction,
     paged_attn_dsa_sparse: CudaFunction,
     hyper_connect_mix: CudaFunction,
+    nc_hc_read: CudaFunction,
+    nc_hc_read_norm: CudaFunction,
+    nc_hc_read_norm_quant_q8: CudaFunction,
+    nc_hc_write: CudaFunction,
+    nc_moe_group_active: CudaFunction,
+    nc_dsa_score_rows_dev: CudaFunction,
+    gdp_gate_norm_quant_q8: CudaFunction,
     shm_write: CudaFunction,
     shm_allreduce_sum: CudaFunction,
     custom_allreduce_1stage: CudaFunction,
+    custom_allreduce_1stage_bf16: CudaFunction,
+    custom_allreduce_2stage_bf16: CudaFunction,
+    custom_allreduce_push_1stage_bf16: CudaFunction,
+    custom_allreduce_push_2stage_bf16: CudaFunction,
+    rms_norm_quantize_q8: CudaFunction,
+    rms_norm_add_quantize_q8: CudaFunction,
+    gated_mlp_split: CudaFunction,
+    gated_mlp_split_quant_q8: CudaFunction,
+    split2_rows: CudaFunction,
+    split3_rows: CudaFunction,
+    split4_rows: CudaFunction,
+    argmax_rows_val: CudaFunction,
+    gumbel_max_rows: CudaFunction,
     gemm_dp4a_b8: CudaFunction,
     ple_extract_layer: CudaFunction,
     ple_transpose: CudaFunction,
@@ -279,6 +345,8 @@ pub struct Kernels {
     moe_group_local_experts: CudaFunction,
     moe_grouped_up_act: CudaFunction,
     moe_grouped_down_accum: CudaFunction,
+    moe_grouped_up_v4: CudaFunction,
+    moe_grouped_down_v4: CudaFunction,
 }
 
 impl Kernels {
@@ -335,6 +403,21 @@ impl Kernels {
         } else {
             m80.as_ref().and_then(|m| m.load_function("moe_w8a8_r256_t32").ok())
         };
+        let moe_w8a8_tiled = if moe_w8a8.is_none()
+            || std::env::var("TLLM_MOE_W8A8_TILED").is_ok_and(|v| v == "0" || v == "off")
+        {
+            None
+        } else {
+            m80.as_ref().and_then(|m| {
+                let fn_t = m.load_function("moe_w8a8_tiled_128x32").ok()?;
+                fn_t.set_attribute(
+                    cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    w8t_smem(128, 32, 4) as i32,
+                )
+                .ok()?;
+                Some(fn_t)
+            })
+        };
         let w8a8 = if std::env::var("TLLM_W8A8").is_ok_and(|v| v == "0" || v == "off") { None } else { w8a8 };
         // The tiled prefill kernels need > 48 KB of dynamic shared memory (opt-in attribute).
         let w8a8_tiled: Option<[CudaFunction; W8A8_TILED.len()]> = match (&m80, &w8a8) {
@@ -362,7 +445,7 @@ impl Kernels {
         let stream = ctx.default_stream();
         // Persistent split-K / Split-KV partials scratch (fixed pointer, capture-safe).
         let partials = stream.alloc_zeros::<f32>(PARTIALS_CAP)?;
-        let act_b8 = stream.alloc_zeros::<u8>(8 * (65536 / 32) * 40)?;
+        let act_b8 = stream.alloc_zeros::<u8>(16 * (65536 / 32) * 40)?;
         let act_w8a8 = std::sync::Mutex::new(stream.alloc_zeros::<u8>(W8A8_ACT_INIT)?);
         let up_w8a8 = std::sync::Mutex::new(stream.alloc_zeros::<f32>(8 * 65536)?);
 
@@ -441,6 +524,20 @@ impl Kernels {
                         module.load_function("gemv_q8_0_v4_m2").ok()?,
                         module.load_function("gemv_q8_0_v4_m4").ok()?,
                         module.load_function("gemv_q8_0_v4_m8").ok()?,
+                        module.load_function("gemv_q8_0_v4_m16").ok()?,
+                    ])
+                })()
+            },
+            gemv_mxfp4_v4: if std::env::var("TLLM_GEMV_V4").is_ok_and(|v| v == "0") {
+                None
+            } else {
+                (|| {
+                    Some([
+                        module.load_function("gemv_mxfp4_v4_m1").ok()?,
+                        module.load_function("gemv_mxfp4_v4_m2").ok()?,
+                        module.load_function("gemv_mxfp4_v4_m4").ok()?,
+                        module.load_function("gemv_mxfp4_v4_m8").ok()?,
+                        module.load_function("gemv_mxfp4_v4_m16").ok()?,
                     ])
                 })()
             },
@@ -463,8 +560,11 @@ impl Kernels {
             up_w8a8,
             gated_act_mul: f("gated_act_mul_f32")?,
             moe_w8a8,
+            moe_w8a8_tiled,
+            moe_scratch: std::sync::Mutex::new(None),
             moe_build_tiles: f("moe_build_tiles_u32")?,
             moe_act: f("moe_act_f32")?,
+            moe_act_quant_q8_dev: f("moe_act_quant_q8_dev_f32")?,
             moe_pair_reduce: f("moe_pair_reduce_f32")?,
             gemm_fw_smallm: f("gemm_fw_smallm_f32")?,
             paged_attn_decode_gqa: [
@@ -504,9 +604,29 @@ impl Kernels {
             paged_attn_dsa_sparse_reduce: f("paged_attn_dsa_sparse_reduce_f32")?,
             paged_attn_dsa_sparse: f("paged_attn_dsa_sparse_f32")?,
             hyper_connect_mix: f("hyper_connect_mix_f32")?,
+            nc_hc_read: f("nc_hc_read_f32")?,
+            nc_hc_read_norm: f("nc_hc_read_norm_f32")?,
+            nc_hc_read_norm_quant_q8: f("nc_hc_read_norm_quant_q8_f32")?,
+            nc_hc_write: f("nc_hc_write_f32")?,
+            nc_moe_group_active: f("nc_moe_group_active_u32")?,
+            nc_dsa_score_rows_dev: f("nc_dsa_score_rows_dev_fp8_f32")?,
+            gdp_gate_norm_quant_q8: f("gdp_gate_norm_quant_q8_f32")?,
             shm_write: f("shm_write_f32")?,
             shm_allreduce_sum: f("shm_allreduce_sum_f32")?,
             custom_allreduce_1stage: f("custom_allreduce_1stage_f32")?,
+            custom_allreduce_1stage_bf16: f("custom_allreduce_1stage_bf16")?,
+            custom_allreduce_2stage_bf16: f("custom_allreduce_2stage_bf16")?,
+            custom_allreduce_push_1stage_bf16: f("custom_allreduce_push_1stage_bf16")?,
+            custom_allreduce_push_2stage_bf16: f("custom_allreduce_push_2stage_bf16")?,
+            rms_norm_quantize_q8: f("rms_norm_quantize_q8_f32")?,
+            rms_norm_add_quantize_q8: f("rms_norm_add_quantize_q8_f32")?,
+            gated_mlp_split: f("gated_mlp_split_f32")?,
+            gated_mlp_split_quant_q8: f("gated_mlp_split_quant_q8_f32")?,
+            split2_rows: f("split2_rows_f32")?,
+            split3_rows: f("split3_rows_f32")?,
+            split4_rows: f("split4_rows_f32")?,
+            argmax_rows_val: f("argmax_rows_val_f32")?,
+            gumbel_max_rows: f("gumbel_max_rows_f32")?,
             gemm_dp4a_b8: f("gemm_dp4a_b8_f32")?,
             ple_extract_layer: f("ple_extract_layer_f32")?,
             ple_transpose: f("ple_transpose_f32")?,
@@ -520,6 +640,8 @@ impl Kernels {
             moe_group_local_experts: f("moe_group_local_experts_u32")?,
             moe_grouped_up_act: f("moe_grouped_up_act_f32")?,
             moe_grouped_down_accum: f("moe_grouped_down_accum_f32")?,
+            moe_grouped_up_v4: f("moe_grouped_up_v4_f32")?,
+            moe_grouped_down_v4: f("moe_grouped_down_v4_f32")?,
         })
     }
 
@@ -1062,16 +1184,28 @@ impl Kernels {
         if !n_in.is_multiple_of(64) || m < W8A8_TILED_MIN_M {
             return None;
         }
-        let ctas = |t: &W8a8TiledTile| n_out.div_ceil(t.rows) * m.div_ceil(t.toks);
-        let (big, small) = (ctas(&W8A8_TILED[0]), ctas(&W8A8_TILED[1]));
-        if 2 * small < self.num_sms {
-            return None;
-        }
         if let Some(i) = std::env::var("TLLM_W8A8_TILED_TILE").ok().and_then(|v| v.parse::<usize>().ok()) {
             return Some(i.min(W8A8_TILED.len() - 1));
         }
-        // 128×128 per-CTA time ≈ 2 / 1.45 of the 128×64 one (measured on RTX 4090).
+        let ctas = |t: &W8a8TiledTile| n_out.div_ceil(t.rows) * m.div_ceil(t.toks);
         let waves = |c: u32| c.div_ceil(self.num_sms);
+        if m <= 48 {
+            let c32 = ctas(&W8A8_TILED[2]);
+            return (2 * c32 >= self.num_sms).then_some(2);
+        }
+        if m < 128 {
+            let (c64, c32) = (ctas(&W8A8_TILED[1]), ctas(&W8A8_TILED[2]));
+            if 2 * c64 >= self.num_sms {
+                return Some(if 132 * waves(c64) <= 100 * waves(c32) { 1 } else { 2 });
+            }
+            return (2 * c32 >= self.num_sms).then_some(2);
+        }
+        let (big, small) = (ctas(&W8A8_TILED[0]), ctas(&W8A8_TILED[1]));
+        if 2 * small < self.num_sms {
+            let c32 = ctas(&W8A8_TILED[2]);
+            return (2 * c32 >= self.num_sms).then_some(2);
+        }
+        // 128×128 per-CTA time ≈ 2 / 1.45 of the 128×64 one (measured on RTX 4090).
         Some(if 138 * waves(big) <= 100 * waves(small) { 0 } else { 1 })
     }
 
@@ -1749,8 +1883,8 @@ impl Kernels {
         Ok(())
     }
 
-    /// Coalesced 16-byte-load `Q8_0` GEMV over `m <= 8` already-quantized `ActQ8` rows, or
-    /// `Ok(false)` when ineligible (kernel absent, `m > 8`, `n_in % 32 != 0`, unaligned `w`).
+    /// Coalesced 16-byte-load `Q8_0` GEMV over `m <= 16` already-quantized `ActQ8` rows, or
+    /// `Ok(false)` when ineligible (kernel absent, `m > max_m`, `n_in % 32 != 0`, unaligned `w`).
     pub fn gemv_q8_0_v4(
         &self,
         y: &mut CudaSlice<f32>,
@@ -1760,25 +1894,70 @@ impl Kernels {
         n_in: u32,
         n_out: u32,
     ) -> Result<bool> {
+        static MAX_M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let max_m = *MAX_M.get_or_init(|| {
+            std::env::var("TLLM_GEMV_V4_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
+        });
         let Some(fns) = &self.gemv_q8_0_v4 else { return Ok(false) };
-        if m == 0 || m > 8 || !n_in.is_multiple_of(32) {
+        if m == 0 || m > max_m.min(16) || !n_in.is_multiple_of(32) {
             return Ok(false);
         }
         let aligned = {
             let (p, _g) = cudarc::driver::DevicePtr::device_ptr(w, &self.stream);
             p % 16 == 0
         };
-        // Unaligned rows (`n_in % 256 != 0`) over-read up to 15 bytes past the last row.
+        // Kernel performs bounded loads up to `rows_bytes`, so no tail over-read slack is required.
         let rows_bytes = n_out as usize * (n_in as usize / 32) * 34;
-        let slack_ok = n_in.is_multiple_of(256) || w.len() >= rows_bytes + 16;
-        if !aligned || !slack_ok {
+        if !aligned || w.len() < rows_bytes {
             return Ok(false);
         }
         let func = &fns[match m {
             1 => 0,
             2 => 1,
             3 | 4 => 2,
-            _ => 3,
+            5..=8 => 3,
+            _ => 4,
+        }];
+        let cfg =
+            LaunchConfig { grid_dim: (n_out.div_ceil(8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(func);
+        lb.arg(y).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out);
+        unsafe { lb.launch(cfg) }?;
+        Ok(true)
+    }
+
+    /// Coalesced 16-byte-load `MXFP4` GEMV over `m <= 16` already-quantized `ActQ8` rows.
+    pub fn gemv_mxfp4_v4(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x_act: &CudaSlice<u8>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<bool> {
+        static MAX_M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let max_m = *MAX_M.get_or_init(|| {
+            std::env::var("TLLM_GEMV_V4_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
+        });
+        let Some(fns) = &self.gemv_mxfp4_v4 else { return Ok(false) };
+        if m == 0 || m > max_m.min(16) || !n_in.is_multiple_of(32) {
+            return Ok(false);
+        }
+        let aligned = {
+            let (p, _g) = cudarc::driver::DevicePtr::device_ptr(w, &self.stream);
+            p % 16 == 0
+        };
+        let rows_bytes = n_out as usize * (n_in as usize / 32) * 17;
+        if !aligned || w.len() < rows_bytes {
+            return Ok(false);
+        }
+        let func = &fns[match m {
+            1 => 0,
+            2 => 1,
+            3 | 4 => 2,
+            5..=8 => 3,
+            _ => 4,
         }];
         let cfg =
             LaunchConfig { grid_dim: (n_out.div_ceil(8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
@@ -1910,7 +2089,12 @@ impl Kernels {
                         }
                         Q4_0 => return self.gemv_q4_0_dp4a(y, w, act, n_in, n_out),
                         Q5_0 => return self.gemv_q5_0_dp4a(y, w, act, n_in, n_out),
-                        MXFP4 => return self.gemv_mxfp4_dp4a(y, w, act, n_in, n_out),
+                        MXFP4 => {
+                            if self.gemv_mxfp4_v4(y, w, act, 1, n_in, n_out)? {
+                                return Ok(());
+                            }
+                            return self.gemv_mxfp4_dp4a(y, w, act, n_in, n_out);
+                        }
                         Q4K if n_in % 256 == 0 => return self.gemv_q4_k_dp4a(y, w, act, n_in, n_out),
                         Q5K if n_in % 256 == 0 => return self.gemv_q5_k_dp4a(y, w, act, n_in, n_out),
                         Q6K if n_in % 256 == 0 => return self.gemv_q6_k_dp4a(y, w, act, n_in, n_out),
@@ -1929,6 +2113,9 @@ impl Kernels {
                 lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
                 unsafe { lb_q.launch(q_cfg) }?;
                 if ty == Q8_0 && self.gemv_q8_0_v4(y, w, &self.act_b8, 1, n_in, n_out)? {
+                    return Ok(());
+                }
+                if ty == MXFP4 && self.gemv_mxfp4_v4(y, w, &self.act_b8, 1, n_in, n_out)? {
                     return Ok(());
                 }
                 return match ty {
@@ -1963,27 +2150,46 @@ impl Kernels {
             return Ok(());
         }
 
-        // Small batches (decode B <= 8, speculative verify K + 1 <= 8) are weight-bandwidth bound:
-        // one coalesced weight read serves every row, so m = 2..8 costs about the same as m = 1.
-        if (2..=8).contains(&m) && ty == Q8_0 && n_in.is_multiple_of(32) && self.gemv_q8_0_v4.is_some() && n_in <= 65536
+        // Small batches (decode B <= 16, speculative verify K + 1 <= 16) are weight-bandwidth bound:
+        // one coalesced weight read serves every row, so m = 2..16 costs ~the same as m = 1.
+        if (2..=16).contains(&m)
+            && matches!(ty, Q8_0 | MXFP4)
+            && n_in.is_multiple_of(32)
+            && ((ty == Q8_0 && self.gemv_q8_0_v4.is_some()) || (ty == MXFP4 && self.gemv_mxfp4_v4.is_some()))
+            && (x_act.is_some() || n_in <= 65536)
         {
-            let n_blocks = m * (n_in / 32);
-            let q_cfg = LaunchConfig {
-                grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
+            let need_act = (m as usize) * (n_in as usize / 32) * 40;
+            let act_ref = if let Some(act) = x_act.filter(|a| a.len() >= need_act) {
+                act
+            } else {
+                let n_blocks = m * (n_in / 32);
+                let q_cfg = LaunchConfig {
+                    grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
+                lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
+                unsafe { lb_q.launch(q_cfg) }?;
+                &self.act_b8
             };
-            let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
-            lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
-            unsafe { lb_q.launch(q_cfg) }?;
-            if self.gemv_q8_0_v4(y, w, &self.act_b8, m, n_in, n_out)? {
+            let ok = if ty == Q8_0 {
+                self.gemv_q8_0_v4(y, w, act_ref, m, n_in, n_out)?
+            } else {
+                self.gemv_mxfp4_v4(y, w, act_ref, m, n_in, n_out)?
+            };
+            if ok {
                 return Ok(());
             }
         }
 
-        // W8A8 int8 tensor cores for every m >= 2 on Q8_0 / MXFP4 (3-17x the bf16/dp4a paths
-        // for batched decode, ~2.5x for prefill; see examples/w8a8_bench).
+        // W8A8 int8 tensor cores for every m >= 2 on Q8_0 / MXFP4: reuse caller's pre-quantized
+        // `x_act` directly when supplied (eliminating redundant quantize launches + mutex locks!).
         if self.w8a8_supports(ty, n_in) {
+            let need_act = (m as usize) * (n_in as usize / 32) * 40;
+            if let Some(act) = x_act.filter(|a| a.len() >= need_act) {
+                return self.gemm_w8a8_auto(y, w, act, m, n_in, n_out, ty);
+            }
             return self.gemm_w8a8(y, w, x, m, n_in, n_out, ty);
         }
 
@@ -2405,6 +2611,29 @@ impl Kernels {
     /// GQA-packed decode: one CTA per (seq, kv head, split) serves the whole query group; KV is
     /// split so the grid covers ~2 waves of SMs (<= 64 splits, >= 128 keys each), then reduced.
     #[allow(clippy::too_many_arguments)]
+    /// Split-KV count [`Self::paged_attn_decode`] picks on the GQA path (the only launch argument
+    /// besides the block-table stride that depends on the sequence length; CUDA-graph keys).
+    pub fn decode_gqa_splits(
+        batch: u32,
+        max_blocks_per_seq: u32,
+        block_size: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        window: u32,
+    ) -> u32 {
+        let total_q = batch * n_q_heads;
+        let max_seq_len = max_blocks_per_seq.saturating_mul(block_size);
+        let ctas = batch * n_kv_heads;
+        let eff_len = if window > 0 { max_seq_len.min(window) } else { max_seq_len };
+        let mut n_splits = 256u32.div_ceil(ctas.max(1)).min(eff_len.div_ceil(128).max(1)).clamp(1, 64);
+        while n_splits > 1 && (total_q * n_splits) as usize * (2 + head_dim as usize) > PARTIALS_CAP {
+            n_splits -= 1;
+        }
+        n_splits
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn decode_gqa_launch(
         &self,
         out: &mut CudaSlice<f32>,
@@ -2425,13 +2654,9 @@ impl Kernels {
         kv_dtype: u32,
     ) -> Result<()> {
         let total_q = batch * n_q_heads;
-        let max_seq_len = max_blocks_per_seq.saturating_mul(block_size);
         let ctas = batch * n_kv_heads;
-        let eff_len = if window > 0 { max_seq_len.min(window) } else { max_seq_len };
-        let mut n_splits = 256u32.div_ceil(ctas.max(1)).min(eff_len.div_ceil(128).max(1)).clamp(1, 64);
-        while n_splits > 1 && (total_q * n_splits) as usize * (2 + head_dim as usize) > PARTIALS_CAP {
-            n_splits -= 1;
-        }
+        let n_splits =
+            Self::decode_gqa_splits(batch, max_blocks_per_seq, block_size, n_q_heads, n_kv_heads, head_dim, window);
         let f = &self.paged_attn_decode_gqa[(head_dim / 128).trailing_zeros() as usize];
         let cfg = LaunchConfig { grid_dim: (ctas, n_splits, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(f);
@@ -2848,6 +3073,58 @@ impl Kernels {
         kernel_size: u32,
         decay_min: Option<f32>,
     ) -> Result<()> {
+        self.gdp_prefill_par_ex(
+            v_out,
+            scratch,
+            qkvg_all,
+            ab_all,
+            conv_w,
+            conv_b,
+            a_neg_exp,
+            dt_bias,
+            conv_state_ptrs,
+            delta_state_ptrs,
+            None,
+            None,
+            t_n,
+            nh_sh,
+            num_hh,
+            head_k,
+            head_v,
+            kernel_size,
+            decay_min,
+            false,
+        )
+    }
+
+    /// Extended parallel register-resident `GDP` runner supporting:
+    /// - `batched_seqs = false` (1 sequence of `t_n` sequential tokens, with optional per-token
+    ///   `save_conv` / `save_delta` checkpoints for zero-replay MTP verification!)
+    /// - `batched_seqs = true` (`t_n` independent sequences of 1 token each, saturating all SMs!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_prefill_par_ex(
+        &self,
+        v_out: &mut CudaSlice<f32>,
+        scratch: &mut CudaSlice<f32>,
+        qkvg_all: &CudaSlice<f32>,
+        ab_all: &CudaSlice<f32>,
+        conv_w: Option<&CudaSlice<f32>>,
+        conv_b: Option<&CudaSlice<f32>>,
+        a_neg_exp: &CudaSlice<f32>,
+        dt_bias: &CudaSlice<f32>,
+        conv_state_ptrs: &CudaSlice<u64>,
+        delta_state_ptrs: &CudaSlice<u64>,
+        save_conv: Option<&mut CudaSlice<f32>>,
+        save_delta: Option<&mut CudaSlice<f32>>,
+        t_n: u32,
+        nh_sh: u32,
+        num_hh: u32,
+        head_k: u32,
+        head_v: u32,
+        kernel_size: u32,
+        decay_min: Option<f32>,
+        batched_seqs: bool,
+    ) -> Result<()> {
         if t_n == 0 || nh_sh == 0 || num_hh == 0 {
             return Ok(());
         }
@@ -2857,11 +3134,12 @@ impl Kernels {
         let ab_dim = nh_sh + num_hh * nh_sh;
         let conv_len = (t_n * conv_dim) as usize;
         if scratch.len() < conv_len + (t_n * ab_dim) as usize {
-            anyhow::bail!("gdp_prefill_par: scratch too small");
+            anyhow::bail!("gdp_prefill_par_ex: scratch too small");
         }
         let null_ptr = 0u64;
         let has_decay_min = u32::from(decay_min.is_some());
         let dmin_val = decay_min.unwrap_or(0.0);
+        let batched_flag = u32::from(batched_seqs);
         let (mut conv_out, mut ab_out) = scratch.split_at_mut(conv_len);
         {
             let cfg = LaunchConfig { grid_dim: (nh_sh, t_n, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
@@ -2886,26 +3164,44 @@ impl Kernels {
                 .arg(&head_v)
                 .arg(&kernel_size)
                 .arg(&has_decay_min)
-                .arg(&dmin_val);
+                .arg(&dmin_val)
+                .arg(&batched_flag);
             unsafe { lb.launch(cfg) }?;
         }
         if conv_w.is_some() {
+            let cfg_c = LaunchConfig {
+                grid_dim: (conv_dim.div_ceil(THREADS).max(1), if batched_seqs { t_n } else { 1 }, 1),
+                block_dim: (THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            };
             let mut lb = self.stream.launch_builder(&self.gdp_conv_state_commit);
-            lb.arg(conv_state_ptrs).arg(qkvg_all).arg(&t_n).arg(&conv_dim).arg(&total_qkvg).arg(&kernel_size);
-            unsafe { lb.launch(grid(conv_dim)) }?;
+            lb.arg(conv_state_ptrs);
+            if let Some(sc) = save_conv {
+                lb.arg(sc);
+            } else {
+                lb.arg(&null_ptr);
+            }
+            lb.arg(qkvg_all).arg(&t_n).arg(&conv_dim).arg(&total_qkvg).arg(&kernel_size).arg(&batched_flag);
+            unsafe { lb.launch(cfg_c) }?;
         }
-        let cfg =
-            LaunchConfig { grid_dim: (nh_sh, head_v.div_ceil(4), 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let gx = if batched_seqs { nh_sh * t_n } else { nh_sh };
+        let cfg = LaunchConfig { grid_dim: (gx, head_v.div_ceil(4), 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(&self.gdp_scan_cols);
-        lb.arg(v_out)
-            .arg(&mut conv_out)
+        lb.arg(v_out);
+        if let Some(sd) = save_delta {
+            lb.arg(sd);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(&mut conv_out)
             .arg(&mut ab_out)
             .arg(delta_state_ptrs)
             .arg(&t_n)
             .arg(&nh_sh)
             .arg(&num_hh)
             .arg(&head_k)
-            .arg(&head_v);
+            .arg(&head_v)
+            .arg(&batched_flag);
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -3103,6 +3399,35 @@ impl Kernels {
             .arg(&idx_heads)
             .arg(&idx_dim)
             .arg(&w_scale);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// CUDA-graph single-row Lightning Indexer scores: like [`Self::dsa_index_score_rows_fp8`] with
+    /// `n_rows = 1`, `row_off = 0`, `len_base = lens[0]` read on device; the grid covers `cap_len`
+    /// keys (`scores` must hold `cap_len` floats, keys `>= lens[0]` are skipped).
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_dsa_score_row_dev_fp8(
+        &self,
+        scores: &mut CudaSlice<f32>,
+        q_all: &CudaSlice<f32>,
+        w_vec: &CudaSlice<f32>,
+        idx_pool: &CudaSlice<u8>,
+        block_table: &CudaSlice<u32>,
+        lens: &CudaSlice<u32>,
+        cap_len: u32,
+        block_size: u32,
+        idx_heads: u32,
+        idx_dim: u32,
+        w_scale: f32,
+    ) -> Result<()> {
+        anyhow::ensure!(scores.len() >= cap_len as usize, "nc_dsa_score_row_dev_fp8: scores < cap_len");
+        let (n_rows, row_off) = (1u32, 0u32);
+        let cfg =
+            LaunchConfig { grid_dim: (cap_len.div_ceil(64).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.nc_dsa_score_rows_dev);
+        lb.arg(scores).arg(q_all).arg(w_vec).arg(idx_pool).arg(block_table).arg(&n_rows).arg(&cap_len).arg(lens);
+        lb.arg(&row_off).arg(&block_size).arg(&idx_heads).arg(&idx_dim).arg(&w_scale);
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -3357,6 +3682,172 @@ impl Kernels {
         Ok(())
     }
 
+    /// Raw device addresses of up to four wide-residual streams (unused slots alias stream 0 and
+    /// are never read: the kernels bound every access by `n_streams` / the masks).
+    fn hc_stream_ptrs(&self, streams: &[CudaSlice<f32>]) -> [u64; 4] {
+        let mut p = [0u64; 4];
+        for (i, st) in streams.iter().enumerate().take(4) {
+            p[i] = st.device_ptr(&self.stream).0;
+        }
+        for i in streams.len().min(4)..4 {
+            p[i] = p[0];
+        }
+        p
+    }
+
+    /// Fused wide-residual readout `out[i] = sum_j c_j * streams[j][off + i]` (`i < n`), see
+    /// `nc_hc_read_f32` and [`NcHcRead`]. `streams.len() <= 4`.
+    pub fn nc_hc_read(
+        &self,
+        out: &mut CudaSlice<f32>,
+        streams: &[CudaSlice<f32>],
+        coef: &NcHcRead,
+        off: u32,
+        n: u32,
+    ) -> Result<()> {
+        anyhow::ensure!(!streams.is_empty() && streams.len() <= 4, "nc_hc_read: 1..=4 streams");
+        let p = self.hc_stream_ptrs(streams);
+        let n_streams = streams.len() as u32;
+        let mut lb = self.stream.launch_builder(&self.nc_hc_read);
+        lb.arg(out).arg(&p[0]).arg(&p[1]).arg(&p[2]).arg(&p[3]).arg(&off).arg(&n).arg(&n_streams).arg(&coef.mask);
+        lb.arg(&coef.c[0]).arg(&coef.c[1]).arg(&coef.c[2]).arg(&coef.c[3]);
+        unsafe { lb.launch(grid(n)) }?;
+        Ok(())
+    }
+
+    /// Fused wide-residual readout + RMSNorm over `n_rows x dim` (bit-identical to
+    /// [`Self::nc_hc_read`] followed by [`Self::rms_norm`]); also stores the readout in `read_out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_hc_read_norm(
+        &self,
+        norm_out: &mut CudaSlice<f32>,
+        read_out: &mut CudaSlice<f32>,
+        streams: &[CudaSlice<f32>],
+        coef: &NcHcRead,
+        w: &CudaSlice<f32>,
+        eps: f32,
+        n_rows: u32,
+        dim: u32,
+    ) -> Result<()> {
+        anyhow::ensure!(!streams.is_empty() && streams.len() <= 4, "nc_hc_read_norm: 1..=4 streams");
+        let p = self.hc_stream_ptrs(streams);
+        let n_streams = streams.len() as u32;
+        let mut lb = self.stream.launch_builder(&self.nc_hc_read_norm);
+        lb.arg(norm_out).arg(read_out).arg(&p[0]).arg(&p[1]).arg(&p[2]).arg(&p[3]).arg(w).arg(&eps);
+        lb.arg(&n_rows).arg(&dim).arg(&n_streams).arg(&coef.mask);
+        lb.arg(&coef.c[0]).arg(&coef.c[1]).arg(&coef.c[2]).arg(&coef.c[3]);
+        unsafe { lb.launch(grid_rows(n_rows)) }?;
+        Ok(())
+    }
+
+    /// Fused wide-residual readout + `RMSNorm` + `ActQ8` quantization (`dim % 32 == 0`).
+    /// Both `norm_out` and `read_out` are optional (`None` skips writing them!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_hc_read_norm_quant_q8(
+        &self,
+        out_act: &mut CudaSlice<u8>,
+        norm_out: Option<&mut CudaSlice<f32>>,
+        read_out: Option<&mut CudaSlice<f32>>,
+        streams: &[CudaSlice<f32>],
+        coef: &NcHcRead,
+        w: &CudaSlice<f32>,
+        eps: f32,
+        n_rows: u32,
+        dim: u32,
+    ) -> Result<()> {
+        if n_rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(!streams.is_empty() && streams.len() <= 4, "nc_hc_read_norm_quant_q8: 1..=4 streams");
+        anyhow::ensure!(dim.is_multiple_of(32), "nc_hc_read_norm_quant_q8: dim {dim} must be multiple of 32");
+        let p = self.hc_stream_ptrs(streams);
+        let n_streams = streams.len() as u32;
+        let null_ptr: u64 = 0;
+        let mut lb = self.stream.launch_builder(&self.nc_hc_read_norm_quant_q8);
+        lb.arg(out_act);
+        if let Some(no) = norm_out {
+            lb.arg(no);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        if let Some(ro) = read_out {
+            lb.arg(ro);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(&p[0]).arg(&p[1]).arg(&p[2]).arg(&p[3]).arg(w).arg(&eps);
+        lb.arg(&n_rows).arg(&dim).arg(&n_streams).arg(&coef.mask);
+        lb.arg(&coef.c[0]).arg(&coef.c[1]).arg(&coef.c[2]).arg(&coef.c[3]);
+        unsafe { lb.launch(grid_rows(n_rows)) }?;
+        Ok(())
+    }
+
+    /// Fused GDP output gate (`v_out *= silu(gate)`) + grouped `RMSNorm(head_v)` * `nw` + `ActQ8`
+    /// quantization (`head_v % 32 == 0`). Replaces 4 kernel launches per GDP layer with 1!
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_gate_norm_quant_q8(
+        &self,
+        out_act: Option<&mut CudaSlice<u8>>,
+        v_out: &mut CudaSlice<f32>,
+        qkvg_all: &CudaSlice<f32>,
+        nw: Option<&CudaSlice<f32>>,
+        eps: f32,
+        t_n: u32,
+        nh_sh: u32,
+        head_v: u32,
+        total_qkvg: u32,
+        conv_dim: u32,
+    ) -> Result<()> {
+        if t_n == 0 || nh_sh == 0 || head_v == 0 {
+            return Ok(());
+        }
+        let null_ptr: u64 = 0;
+        let nw_is_full = u32::from(nw.is_some_and(|w| w.len() > head_v as usize));
+        let cfg = LaunchConfig { grid_dim: (t_n * nh_sh, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.gdp_gate_norm_quant_q8);
+        if let Some(oa) = out_act {
+            lb.arg(oa);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(v_out).arg(qkvg_all);
+        if let Some(w) = nw {
+            lb.arg(w);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(&eps).arg(&t_n).arg(&nh_sh).arg(&head_v).arg(&total_qkvg).arg(&conv_dim).arg(&nw_is_full);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Fused in-place wide-residual write + retention mix of all streams (see `nc_hc_write_f32`
+    /// and [`NcHcWrite`]). `streams.len() <= 4`.
+    pub fn nc_hc_write(
+        &self,
+        streams: &mut [CudaSlice<f32>],
+        branch: &CudaSlice<f32>,
+        coef: &NcHcWrite,
+        n: u32,
+    ) -> Result<()> {
+        anyhow::ensure!(!streams.is_empty() && streams.len() <= 4, "nc_hc_write: 1..=4 streams");
+        let p = self.hc_stream_ptrs(streams);
+        let n_streams = streams.len() as u32;
+        let mut lb = self.stream.launch_builder(&self.nc_hc_write);
+        lb.arg(&p[0]).arg(&p[1]).arg(&p[2]).arg(&p[3]).arg(branch).arg(&n).arg(&n_streams);
+        lb.arg(&coef.mask).arg(&coef.wmask);
+        for row in &coef.m {
+            for v in row {
+                lb.arg(v);
+            }
+        }
+        for v in &coef.w {
+            lb.arg(v);
+        }
+        unsafe { lb.launch(grid(n)) }?;
+        Ok(())
+    }
+
     /// Coalesced PCIe write from GPU `src[src_off .. src_off + n]` into device-mapped pinned host slot `dst_u64`.
     pub fn shm_write(&self, dst_u64: u64, src: &CudaSlice<f32>, src_off: u32, n: u32) -> Result<()> {
         if n == 0 {
@@ -3440,6 +3931,391 @@ impl Kernels {
         Ok(())
     }
 
+    /// Single-kernel 1-stage BF16 GPU-spinning PCIe all-reduce (`grid = (16, 1, 1)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn custom_allreduce_1stage_bf16(
+        &self,
+        own_buf: &mut CudaSlice<f32>,
+        buf_off: u32,
+        ptrs: &[u64; 8],
+        ready_flags_u64: u64,
+        done_flags_u64: u64,
+        rank: u32,
+        w: u32,
+        n: u32,
+        seq: &CudaSlice<u32>,
+        slot_stride: u32,
+        flag_slot_stride: u32,
+    ) -> Result<()> {
+        if n == 0 || w <= 1 {
+            return Ok(());
+        }
+        let cfg = LaunchConfig { grid_dim: (16, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.custom_allreduce_1stage_bf16);
+        lb.arg(own_buf)
+            .arg(&buf_off)
+            .arg(&ptrs[0])
+            .arg(&ptrs[1])
+            .arg(&ptrs[2])
+            .arg(&ptrs[3])
+            .arg(&ptrs[4])
+            .arg(&ptrs[5])
+            .arg(&ptrs[6])
+            .arg(&ptrs[7])
+            .arg(&ready_flags_u64)
+            .arg(&done_flags_u64)
+            .arg(&rank)
+            .arg(&w)
+            .arg(&n)
+            .arg(seq)
+            .arg(&slot_stride)
+            .arg(&flag_slot_stride);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Single-kernel 2-stage BF16 Reduce-Scatter + All-Gather PCIe all-reduce (`grid = (16, 1, 1)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn custom_allreduce_2stage_bf16(
+        &self,
+        own_buf: &mut CudaSlice<f32>,
+        buf_off: u32,
+        ptrs: &[u64; 8],
+        ready_flags_u64: u64,
+        done_flags_u64: u64,
+        rank: u32,
+        w: u32,
+        n: u32,
+        seq: &CudaSlice<u32>,
+        slot_stride: u32,
+        flag_slot_stride: u32,
+    ) -> Result<()> {
+        if n == 0 || w <= 1 {
+            return Ok(());
+        }
+        let cfg = LaunchConfig { grid_dim: (16, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.custom_allreduce_2stage_bf16);
+        lb.arg(own_buf)
+            .arg(&buf_off)
+            .arg(&ptrs[0])
+            .arg(&ptrs[1])
+            .arg(&ptrs[2])
+            .arg(&ptrs[3])
+            .arg(&ptrs[4])
+            .arg(&ptrs[5])
+            .arg(&ptrs[6])
+            .arg(&ptrs[7])
+            .arg(&ready_flags_u64)
+            .arg(&done_flags_u64)
+            .arg(&rank)
+            .arg(&w)
+            .arg(&n)
+            .arg(seq)
+            .arg(&slot_stride)
+            .arg(&flag_slot_stride);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// 1-stage Push-Only P2P BAR1 BF16 All-Reduce (`grid = (16, 1, 1)`, 0 PCIe reads!).
+    pub fn custom_allreduce_push_1stage_bf16(
+        &self,
+        own_buf: &mut CudaSlice<f32>,
+        buf_off: u32,
+        ptrs: &[u64; 8],
+        rank: u32,
+        w: u32,
+        n: u32,
+    ) -> Result<()> {
+        if n == 0 || w <= 1 {
+            return Ok(());
+        }
+        let cfg = LaunchConfig { grid_dim: (16, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.custom_allreduce_push_1stage_bf16);
+        lb.arg(own_buf)
+            .arg(&buf_off)
+            .arg(&ptrs[0])
+            .arg(&ptrs[1])
+            .arg(&ptrs[2])
+            .arg(&ptrs[3])
+            .arg(&ptrs[4])
+            .arg(&ptrs[5])
+            .arg(&ptrs[6])
+            .arg(&ptrs[7])
+            .arg(&rank)
+            .arg(&w)
+            .arg(&n);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// 2-stage Push-Only P2P BAR1 BF16 Reduce-Scatter + All-Gather (`grid = (16, 1, 1)`, 0 PCIe reads!).
+    pub fn custom_allreduce_push_2stage_bf16(
+        &self,
+        own_buf: &mut CudaSlice<f32>,
+        buf_off: u32,
+        ptrs: &[u64; 8],
+        rank: u32,
+        w: u32,
+        n: u32,
+    ) -> Result<()> {
+        if n == 0 || w <= 1 {
+            return Ok(());
+        }
+        let cfg = LaunchConfig { grid_dim: (16, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.custom_allreduce_push_2stage_bf16);
+        lb.arg(own_buf)
+            .arg(&buf_off)
+            .arg(&ptrs[0])
+            .arg(&ptrs[1])
+            .arg(&ptrs[2])
+            .arg(&ptrs[3])
+            .arg(&ptrs[4])
+            .arg(&ptrs[5])
+            .arg(&ptrs[6])
+            .arg(&ptrs[7])
+            .arg(&rank)
+            .arg(&w)
+            .arg(&n);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Fused `RMSNorm` + `ActQ8` quantization (`dim % 32 == 0`). `norm_out` is optional (`None` skips `f32` store!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_quantize_q8(
+        &self,
+        out_act: &mut CudaSlice<u8>,
+        norm_out: Option<&mut CudaSlice<f32>>,
+        x: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        eps: f32,
+        n_rows: u32,
+        dim: u32,
+    ) -> Result<()> {
+        if n_rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(dim.is_multiple_of(32), "rms_norm_quantize_q8: dim {dim} must be multiple of 32");
+        let null_ptr: u64 = 0;
+        let mut lb = self.stream.launch_builder(&self.rms_norm_quantize_q8);
+        lb.arg(out_act);
+        if let Some(no) = norm_out {
+            lb.arg(no);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(x).arg(w).arg(&eps).arg(&n_rows).arg(&dim);
+        unsafe { lb.launch(grid_rows(n_rows)) }?;
+        Ok(())
+    }
+
+    /// Fused in-place residual add (`x += r`) + `RMSNorm` + `ActQ8` quantization (`dim % 32 == 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_add_quantize_q8(
+        &self,
+        out_act: &mut CudaSlice<u8>,
+        norm_out: Option<&mut CudaSlice<f32>>,
+        x: &mut CudaSlice<f32>,
+        r: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        eps: f32,
+        n_rows: u32,
+        dim: u32,
+    ) -> Result<()> {
+        if n_rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(dim.is_multiple_of(32), "rms_norm_add_quantize_q8: dim {dim} must be multiple of 32");
+        let null_ptr: u64 = 0;
+        let mut lb = self.stream.launch_builder(&self.rms_norm_add_quantize_q8);
+        lb.arg(out_act);
+        if let Some(no) = norm_out {
+            lb.arg(no);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(x).arg(r).arg(w).arg(&eps).arg(&n_rows).arg(&dim);
+        unsafe { lb.launch(grid_rows(n_rows)) }?;
+        Ok(())
+    }
+
+    /// Fused `[gate; up]` activation + `ActQ8` quantization (`inter % 32 == 0`).
+    pub fn gated_mlp_split_quant_q8(
+        &self,
+        out_act: &mut CudaSlice<u8>,
+        out_f32: Option<&mut CudaSlice<f32>>,
+        gate_up: &CudaSlice<f32>,
+        m: u32,
+        inter: u32,
+        act_kind: u32,
+        clamp: f32,
+    ) -> Result<()> {
+        if m == 0 || inter == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(inter.is_multiple_of(32), "gated_mlp_split_quant_q8: inter {inter} must be multiple of 32");
+        let total_blks = m * (inter / 32);
+        let cfg =
+            LaunchConfig { grid_dim: (total_blks.div_ceil(8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let null_ptr: u64 = 0;
+        let mut lb = self.stream.launch_builder(&self.gated_mlp_split_quant_q8);
+        lb.arg(out_act);
+        if let Some(of) = out_f32 {
+            lb.arg(of);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(gate_up).arg(&m).arg(&inter).arg(&act_kind).arg(&clamp);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Fused `[gate; up]` activation (`out[r, c] = act(gate_up[r, c]) * gate_up[r, inter + c]`,
+    /// `act_kind`: `0 = silu`, `1 = gelu_tanh`, `2 = sqrelu` with `clamp`).
+    pub fn gated_mlp_split(
+        &self,
+        out: &mut CudaSlice<f32>,
+        gate_up: &CudaSlice<f32>,
+        m: u32,
+        inter: u32,
+        act_kind: u32,
+        clamp: f32,
+    ) -> Result<()> {
+        let total = m * inter;
+        if total == 0 {
+            return Ok(());
+        }
+        let mut lb = self.stream.launch_builder(&self.gated_mlp_split);
+        lb.arg(out).arg(gate_up).arg(&m).arg(&inter).arg(&act_kind).arg(&clamp);
+        unsafe { lb.launch(grid(total)) }?;
+        Ok(())
+    }
+
+    /// Deinterleave `src: [m, d0 + d1]` into `o0: [m, d0]` and `o1: [m, d1]` in one launch.
+    pub fn split2_rows(
+        &self,
+        o0: &mut CudaSlice<f32>,
+        o1: &mut CudaSlice<f32>,
+        src: &CudaSlice<f32>,
+        m: u32,
+        d0: u32,
+        d1: u32,
+    ) -> Result<()> {
+        let total = m * (d0 + d1);
+        if total == 0 {
+            return Ok(());
+        }
+        let mut lb = self.stream.launch_builder(&self.split2_rows);
+        lb.arg(o0).arg(o1).arg(src).arg(&m).arg(&d0).arg(&d1);
+        unsafe { lb.launch(grid(total)) }?;
+        Ok(())
+    }
+
+    /// Deinterleave `src: [m, d0 + d1 + d2]` into `o0`, `o1`, `o2` in one launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split3_rows(
+        &self,
+        o0: &mut CudaSlice<f32>,
+        o1: &mut CudaSlice<f32>,
+        o2: &mut CudaSlice<f32>,
+        src: &CudaSlice<f32>,
+        m: u32,
+        d0: u32,
+        d1: u32,
+        d2: u32,
+    ) -> Result<()> {
+        let total = m * (d0 + d1 + d2);
+        if total == 0 {
+            return Ok(());
+        }
+        let mut lb = self.stream.launch_builder(&self.split3_rows);
+        lb.arg(o0).arg(o1).arg(o2).arg(src).arg(&m).arg(&d0).arg(&d1).arg(&d2);
+        unsafe { lb.launch(grid(total)) }?;
+        Ok(())
+    }
+
+    /// Deinterleave `src: [m, d0 + d1 + d2 + d3]` into `o0..o3` in one launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split4_rows(
+        &self,
+        o0: &mut CudaSlice<f32>,
+        o1: &mut CudaSlice<f32>,
+        o2: &mut CudaSlice<f32>,
+        o3: &mut CudaSlice<f32>,
+        src: &CudaSlice<f32>,
+        m: u32,
+        d0: u32,
+        d1: u32,
+        d2: u32,
+        d3: u32,
+    ) -> Result<()> {
+        let total = m * (d0 + d1 + d2 + d3);
+        if total == 0 {
+            return Ok(());
+        }
+        let mut lb = self.stream.launch_builder(&self.split4_rows);
+        lb.arg(o0).arg(o1).arg(o2).arg(o3).arg(src).arg(&m).arg(&d0).arg(&d1).arg(&d2).arg(&d3);
+        unsafe { lb.launch(grid(total)) }?;
+        Ok(())
+    }
+
+    /// Row-wise argmax emitting BOTH `out_ids[r] = vocab_offset + best_j` AND `out_vals[r] = best_v`
+    /// in a single launch (zero `memcpy_dtod` / double sync on TP-sharded LM heads!).
+    pub fn argmax_rows_val(
+        &self,
+        out_ids: &mut CudaSlice<u32>,
+        out_vals: Option<&mut CudaSlice<f32>>,
+        logits: &CudaSlice<f32>,
+        n_rows: u32,
+        vocab: u32,
+        vocab_offset: u32,
+    ) -> Result<()> {
+        if n_rows == 0 || vocab == 0 {
+            return Ok(());
+        }
+        let null_ptr: u64 = 0;
+        let mut lb = self.stream.launch_builder(&self.argmax_rows_val);
+        lb.arg(out_ids);
+        if let Some(vals) = out_vals {
+            lb.arg(vals);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(logits).arg(&n_rows).arg(&vocab).arg(&vocab_offset);
+        unsafe { lb.launch(grid_rows(n_rows)) }?;
+        Ok(())
+    }
+
+    /// On-GPU stochastic Gumbel-Max sampler (`logits[j] * inv_temp - ln(-ln(U_j))`), emitting
+    /// global `out_ids[r]` and `out_vals[r]` for single-GPU or TP-sharded vocabularies.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gumbel_max_rows(
+        &self,
+        out_ids: &mut CudaSlice<u32>,
+        out_vals: Option<&mut CudaSlice<f32>>,
+        logits: &CudaSlice<f32>,
+        seeds: &CudaSlice<u64>,
+        n_rows: u32,
+        vocab: u32,
+        vocab_offset: u32,
+        inv_temp: f32,
+    ) -> Result<()> {
+        if n_rows == 0 || vocab == 0 {
+            return Ok(());
+        }
+        let null_ptr: u64 = 0;
+        let mut lb = self.stream.launch_builder(&self.gumbel_max_rows);
+        lb.arg(out_ids);
+        if let Some(vals) = out_vals {
+            lb.arg(vals);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(logits).arg(seeds).arg(&n_rows).arg(&vocab).arg(&vocab_offset).arg(&inv_temp);
+        unsafe { lb.launch(grid_rows(n_rows)) }?;
+        Ok(())
+    }
     /// Single-launch PLE transpose `[t_n, n_layers, n_ple]` -> `[n_layers, t_n, n_ple]`.
     pub fn ple_transpose(
         &self,
@@ -3569,94 +4445,241 @@ impl Kernels {
         clamp: f32,
     ) -> Result<()> {
         let func = self.moe_w8a8.as_ref().context("moe_w8a8 kernel not loaded")?;
-        const SLICE: usize = 512;
+        const SLICE: usize = 2048;
         let s = &self.stream;
         let sl = t_n.min(SLICE);
         let max_pairs = sl * top_k;
         let max_tiles = (max_pairs.div_ceil(32) + exp_cnt as usize) as u32;
-        let mut zs = s.alloc_zeros::<f32>(sl * exp_in)?;
-        let mut zq = s.alloc_zeros::<u8>(sl * exp_in / 32 * 40)?;
-        let mut sorted = s.alloc_zeros::<u32>(max_pairs)?;
-        let mut tiles = s.alloc_zeros::<u32>(3 * max_tiles as usize)?;
-        let mut ubuf = s.alloc_zeros::<f32>(max_pairs * exp_ff)?;
-        let mut gbuf = if gate_ptrs.is_some() { Some(s.alloc_zeros::<f32>(max_pairs * exp_ff)?) } else { None };
-        let mut iq = s.alloc_zeros::<u8>(max_pairs * exp_ff / 32 * 40)?;
-        let mut ypair = s.alloc_zeros::<f32>(max_pairs * exp_in)?;
+        let use_tiled = self.moe_w8a8_tiled.is_some() && exp_in.is_multiple_of(64) && exp_ff.is_multiple_of(64);
+        let has_gate = gate_ptrs.is_some();
+        let need_ypair = !use_tiled;
+
+        let mut guard = self.moe_scratch.lock().unwrap();
+        let needs_alloc = match guard.as_ref() {
+            Some(sc) => {
+                sc.max_sl < sl
+                    || sc.max_pairs < max_pairs
+                    || sc.max_tiles < max_tiles
+                    || sc.exp_in < exp_in
+                    || sc.exp_ff < exp_ff
+                    || (!sc.has_gate && has_gate)
+                    || (!sc.need_ypair && need_ypair)
+            }
+            None => true,
+        };
+        if needs_alloc {
+            let alloc_sl = sl.max(SLICE);
+            let alloc_pairs = alloc_sl * top_k;
+            let alloc_tiles = (alloc_pairs.div_ceil(32) + exp_cnt as usize) as u32;
+            *guard = Some(MoePrefillScratch {
+                max_sl: alloc_sl,
+                max_pairs: alloc_pairs,
+                max_tiles: alloc_tiles,
+                exp_in,
+                exp_ff,
+                has_gate,
+                need_ypair,
+                zq: s.alloc_zeros::<u8>(alloc_sl * exp_in / 32 * 40)?,
+                sorted: s.alloc_zeros::<u32>(alloc_pairs)?,
+                tiles: s.alloc_zeros::<u32>(3 * alloc_tiles as usize)?,
+                n_local: s.alloc_zeros::<u32>(1)?,
+                ubuf: s.alloc_zeros::<f32>(alloc_pairs * exp_ff)?,
+                gbuf: if has_gate { Some(s.alloc_zeros::<f32>(alloc_pairs * exp_ff)?) } else { None },
+                iq: s.alloc_zeros::<u8>(alloc_pairs * exp_ff / 32 * 40)?,
+                ypair: if need_ypair { Some(s.alloc_zeros::<f32>(alloc_pairs * exp_in)?) } else { None },
+            });
+        }
+        let sc = guard.as_mut().unwrap();
         let (up_ty, gate_ty, down_ty) = (tys.0 as u32, tys.1 as u32, tys.2 as u32);
         let (ei, ef) = (exp_in as u32, exp_ff as u32);
         let tk = top_k as u32;
+        let null_u64 = 0u64;
 
         let mut t0 = 0usize;
         while t0 < t_n {
             let cnt = (t_n - t0).min(SLICE);
             let n_pairs = (cnt * top_k) as u32;
+            let cur_tiles = (n_pairs.div_ceil(32) + exp_cnt).min(sc.max_tiles);
             let ids_v = top_ids.slice(t0 * top_k..(t0 + cnt) * top_k);
             let w_v = top_w.slice(t0 * top_k..(t0 + cnt) * top_k);
-            s.memcpy_dtod(&z.slice(t0 * exp_in..(t0 + cnt) * exp_in), &mut zs.slice_mut(0..cnt * exp_in))?;
-            self.quantize_act_q8(&mut zq, &zs, (cnt * exp_in / 32) as u32)?;
-
-            let cfg_b = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
-            let mut lb = s.launch_builder(&self.moe_build_tiles);
-            lb.arg(&mut sorted).arg(&mut tiles).arg(&ids_v).arg(&n_pairs).arg(&exp_start).arg(&exp_cnt).arg(&max_tiles);
-            unsafe { lb.launch(cfg_b) }?;
-
-            let gemm = |y: &mut CudaSlice<f32>,
-                        ptrs: &CudaSlice<u64>,
-                        x: &CudaSlice<u8>,
-                        n_in: u32,
-                        n_out: u32,
-                        ty: u32,
-                        act_div: u32,
-                        mode: u32|
-             -> Result<()> {
-                let cfg = LaunchConfig {
-                    grid_dim: (n_out.div_ceil(256), max_tiles, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                };
-                let mut lb = s.launch_builder(func);
-                lb.arg(y)
-                    .arg(ptrs)
-                    .arg(x)
-                    .arg(&sorted)
-                    .arg(&tiles)
-                    .arg(&n_in)
-                    .arg(&n_out)
-                    .arg(&ty)
-                    .arg(&act_div)
-                    .arg(&mode);
-                unsafe { lb.launch(cfg) }?;
-                Ok(())
-            };
-            let n_el = n_pairs * ef;
-            let act_cfg =
-                LaunchConfig { grid_dim: (n_el.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-            gemm(&mut ubuf, up_ptrs, &zq, ei, ef, up_ty, tk, 0)?;
-            let inter = if let (Some(gp), Some(gb)) = (gate_ptrs, gbuf.as_mut()) {
-                gemm(gb, gp, &zq, ei, ef, gate_ty, tk, 0)?;
-                let mut lb = s.launch_builder(&self.moe_act);
-                lb.arg(&mut *gb).arg(&ubuf).arg(&n_el).arg(&act_kind).arg(&clamp);
-                unsafe { lb.launch(act_cfg) }?;
-                &*gb
-            } else {
-                let null = 0u64;
-                let mut lb = s.launch_builder(&self.moe_act);
-                lb.arg(&mut ubuf).arg(&null).arg(&n_el).arg(&act_kind).arg(&clamp);
-                unsafe { lb.launch(act_cfg) }?;
-                &ubuf
-            };
-            self.quantize_act_q8(&mut iq, inter, n_el / 32)?;
-            gemm(&mut ypair, down_ptrs, &iq, ef, ei, down_ty, 1, 1)?;
-
-            let mut out_v = out.slice_mut(t0 * exp_in..(t0 + cnt) * exp_in);
-            let red_cfg = LaunchConfig {
-                grid_dim: (ei.div_ceil(256), cnt as u32, 1),
+            let z_v = z.slice(t0 * exp_in..(t0 + cnt) * exp_in);
+            let zq_blks = (cnt * exp_in / 32) as u32;
+            let q_cfg = LaunchConfig {
+                grid_dim: (zq_blks.div_ceil(8).max(1), 1, 1),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut lb = s.launch_builder(&self.moe_pair_reduce);
-            lb.arg(&mut out_v).arg(&ypair).arg(&ids_v).arg(&w_v).arg(&exp_start).arg(&exp_cnt).arg(&tk).arg(&ei);
-            unsafe { lb.launch(red_cfg) }?;
+            let mut lb_q = s.launch_builder(&self.quantize_act_q8);
+            lb_q.arg(&mut sc.zq).arg(&z_v).arg(&zq_blks);
+            unsafe { lb_q.launch(q_cfg) }?;
+
+            let cfg_b = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
+            let mut lb = s.launch_builder(&self.moe_build_tiles);
+            lb.arg(&mut sc.sorted)
+                .arg(&mut sc.tiles)
+                .arg(&mut sc.n_local)
+                .arg(&ids_v)
+                .arg(&n_pairs)
+                .arg(&exp_start)
+                .arg(&exp_cnt)
+                .arg(&cur_tiles);
+            unsafe { lb.launch(cfg_b) }?;
+
+            if use_tiled {
+                let fn_t = self.moe_w8a8_tiled.as_ref().unwrap();
+                let smem = w8t_smem(128, 32, 4);
+                let cfg_up = LaunchConfig {
+                    grid_dim: (ef.div_ceil(128), cur_tiles, 1),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: smem,
+                };
+                {
+                    let mut lb = s.launch_builder(fn_t);
+                    lb.arg(&mut sc.ubuf)
+                        .arg(up_ptrs)
+                        .arg(&sc.zq)
+                        .arg(&sc.sorted)
+                        .arg(&sc.tiles)
+                        .arg(&null_u64)
+                        .arg(&ei)
+                        .arg(&ef)
+                        .arg(&up_ty)
+                        .arg(&tk)
+                        .arg(&0u32);
+                    unsafe { lb.launch(cfg_up) }?;
+                }
+                let aq_cfg = LaunchConfig {
+                    grid_dim: ((ef / 32).div_ceil(8).max(1), n_pairs, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                if let (Some(gp), Some(gb)) = (gate_ptrs, sc.gbuf.as_mut()) {
+                    {
+                        let mut lb = s.launch_builder(fn_t);
+                        lb.arg(&mut *gb)
+                            .arg(gp)
+                            .arg(&sc.zq)
+                            .arg(&sc.sorted)
+                            .arg(&sc.tiles)
+                            .arg(&null_u64)
+                            .arg(&ei)
+                            .arg(&ef)
+                            .arg(&gate_ty)
+                            .arg(&tk)
+                            .arg(&0u32);
+                        unsafe { lb.launch(cfg_up) }?;
+                    }
+                    let mut lb = s.launch_builder(&self.moe_act_quant_q8_dev);
+                    lb.arg(&mut sc.iq)
+                        .arg(&*gb)
+                        .arg(&sc.ubuf)
+                        .arg(&sc.n_local)
+                        .arg(&ef)
+                        .arg(&act_kind)
+                        .arg(&clamp);
+                    unsafe { lb.launch(aq_cfg) }?;
+                } else {
+                    let mut lb = s.launch_builder(&self.moe_act_quant_q8_dev);
+                    lb.arg(&mut sc.iq)
+                        .arg(&sc.ubuf)
+                        .arg(&null_u64)
+                        .arg(&sc.n_local)
+                        .arg(&ef)
+                        .arg(&act_kind)
+                        .arg(&clamp);
+                    unsafe { lb.launch(aq_cfg) }?;
+                }
+
+                let mut out_v = out.slice_mut(t0 * exp_in..(t0 + cnt) * exp_in);
+                let cfg_dn = LaunchConfig {
+                    grid_dim: (ei.div_ceil(128), cur_tiles, 1),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: smem,
+                };
+                let mut lb = s.launch_builder(fn_t);
+                lb.arg(&mut out_v)
+                    .arg(down_ptrs)
+                    .arg(&sc.iq)
+                    .arg(&sc.sorted)
+                    .arg(&sc.tiles)
+                    .arg(&w_v)
+                    .arg(&ef)
+                    .arg(&ei)
+                    .arg(&down_ty)
+                    .arg(&tk)
+                    .arg(&1u32);
+                unsafe { lb.launch(cfg_dn) }?;
+            } else {
+                let gemm = |y: &mut CudaSlice<f32>,
+                            ptrs: &CudaSlice<u64>,
+                            x: &CudaSlice<u8>,
+                            sorted: &CudaSlice<u32>,
+                            tiles: &CudaSlice<u32>,
+                            n_in: u32,
+                            n_out: u32,
+                            ty: u32,
+                            act_div: u32,
+                            mode: u32|
+                 -> Result<()> {
+                    let cfg = LaunchConfig {
+                        grid_dim: (n_out.div_ceil(256), cur_tiles, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut lb = s.launch_builder(func);
+                    lb.arg(y)
+                        .arg(ptrs)
+                        .arg(x)
+                        .arg(sorted)
+                        .arg(tiles)
+                        .arg(&n_in)
+                        .arg(&n_out)
+                        .arg(&ty)
+                        .arg(&act_div)
+                        .arg(&mode);
+                    unsafe { lb.launch(cfg) }?;
+                    Ok(())
+                };
+                gemm(&mut sc.ubuf, up_ptrs, &sc.zq, &sc.sorted, &sc.tiles, ei, ef, up_ty, tk, 0)?;
+                let aq_cfg = LaunchConfig {
+                    grid_dim: ((ef / 32).div_ceil(8).max(1), n_pairs, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                if let (Some(gp), Some(gb)) = (gate_ptrs, sc.gbuf.as_mut()) {
+                    gemm(gb, gp, &sc.zq, &sc.sorted, &sc.tiles, ei, ef, gate_ty, tk, 0)?;
+                    let mut lb = s.launch_builder(&self.moe_act_quant_q8_dev);
+                    lb.arg(&mut sc.iq)
+                        .arg(&*gb)
+                        .arg(&sc.ubuf)
+                        .arg(&sc.n_local)
+                        .arg(&ef)
+                        .arg(&act_kind)
+                        .arg(&clamp);
+                    unsafe { lb.launch(aq_cfg) }?;
+                } else {
+                    let mut lb = s.launch_builder(&self.moe_act_quant_q8_dev);
+                    lb.arg(&mut sc.iq)
+                        .arg(&sc.ubuf)
+                        .arg(&null_u64)
+                        .arg(&sc.n_local)
+                        .arg(&ef)
+                        .arg(&act_kind)
+                        .arg(&clamp);
+                    unsafe { lb.launch(aq_cfg) }?;
+                }
+                let yp = sc.ypair.as_mut().unwrap();
+                gemm(yp, down_ptrs, &sc.iq, &sc.sorted, &sc.tiles, ef, ei, down_ty, 1, 1)?;
+                let mut out_v = out.slice_mut(t0 * exp_in..(t0 + cnt) * exp_in);
+                let red_cfg = LaunchConfig {
+                    grid_dim: (ei.div_ceil(256), cnt as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut lb = s.launch_builder(&self.moe_pair_reduce);
+                lb.arg(&mut out_v).arg(&*yp).arg(&ids_v).arg(&w_v).arg(&exp_start).arg(&exp_cnt).arg(&tk).arg(&ei);
+                unsafe { lb.launch(red_cfg) }?;
+            }
             t0 += cnt;
         }
         Ok(())
@@ -3853,7 +4876,38 @@ impl Kernels {
         Ok(())
     }
 
+    /// Most local experts [`Self::nc_moe_group_active`] supports.
+    pub const MOE_ACTIVE_MAX_LOCAL: u32 = 1024;
+
+    /// Group pairs `0..n_pairs` by local expert and build the compacted active-expert list
+    /// (`active[..*n_active]`) consumed by the grouped stage kernels (`exp_count <= 1024`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_moe_group_active(
+        &self,
+        exp_counts: &mut CudaSlice<u32>,
+        exp_pairs: &mut CudaSlice<u32>,
+        active: &mut CudaSlice<u32>,
+        n_active: &mut CudaSlice<u32>,
+        top_ids: &CudaSlice<u32>,
+        n_pairs: u32,
+        exp_start: u32,
+        exp_count: u32,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            exp_count <= Self::MOE_ACTIVE_MAX_LOCAL && exp_counts.len() >= exp_count as usize,
+            "nc_moe_group_active: exp_count {exp_count} over capacity"
+        );
+        let cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.nc_moe_group_active);
+        lb.arg(exp_counts).arg(exp_pairs).arg(active).arg(n_active).arg(top_ids).arg(&n_pairs);
+        lb.arg(&exp_start).arg(&exp_count);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
     /// `vLLM` `fused_moe`-style grouped local-expert stage 1 (`block = (32, 4, 1)`, `grid = (ceil(n_ff/4), exp_count, 1)`).
+    /// With `active = Some((list, n_active, rows))` the grid has `rows` expert rows that walk the
+    /// compacted active list (see [`Self::nc_moe_group_active`]).
     #[allow(clippy::too_many_arguments)]
     pub fn moe_grouped_up_act(
         &self,
@@ -3871,6 +4925,7 @@ impl Kernels {
         gate_ty: tllm_gguf::GgmlType,
         act_kind: u32,
         sqrelu_clamp: f32,
+        active: Option<(&CudaSlice<u32>, &CudaSlice<u32>, u32)>,
     ) -> Result<()> {
         if exp_count == 0 || n_ff == 0 {
             return Ok(());
@@ -3878,12 +4933,29 @@ impl Kernels {
         let null_ptr: u64 = 0;
         let ut = up_ty as u32;
         let gt = gate_ty as u32;
-        let cfg = LaunchConfig {
-            grid_dim: (n_ff.div_ceil(4).max(1), exp_count, 1),
-            block_dim: (32, 4, 1),
-            shared_mem_bytes: 0,
+        let rows = active.map_or(exp_count, |a| a.2.clamp(1, exp_count));
+        let use_v4 = n_in.is_multiple_of(32)
+            && !std::env::var("TLLM_MOE_GROUPED_V4").is_ok_and(|v| v == "0");
+        let (cfg, func) = if use_v4 {
+            (
+                LaunchConfig {
+                    grid_dim: (n_ff.div_ceil(8).max(1), rows, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &self.moe_grouped_up_v4,
+            )
+        } else {
+            (
+                LaunchConfig {
+                    grid_dim: (n_ff.div_ceil(4).max(1), rows, 1),
+                    block_dim: (32, 4, 1),
+                    shared_mem_bytes: 0,
+                },
+                &self.moe_grouped_up_act,
+            )
         };
-        let mut lb = self.stream.launch_builder(&self.moe_grouped_up_act);
+        let mut lb = self.stream.launch_builder(func);
         lb.arg(inter_out).arg(z_lat_act).arg(up_ptrs);
         if let Some(gp) = gate_ptrs {
             lb.arg(gp);
@@ -3899,6 +4971,11 @@ impl Kernels {
             .arg(&gt)
             .arg(&act_kind)
             .arg(&sqrelu_clamp);
+        if let Some((list, na, _)) = active {
+            lb.arg(list).arg(na);
+        } else {
+            lb.arg(&null_ptr).arg(&null_ptr);
+        }
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -3918,17 +4995,36 @@ impl Kernels {
         n_ff: u32,
         n_out: u32,
         down_ty: tllm_gguf::GgmlType,
+        active: Option<(&CudaSlice<u32>, &CudaSlice<u32>, u32)>,
     ) -> Result<()> {
         if exp_count == 0 || n_out == 0 {
             return Ok(());
         }
+        let null_ptr: u64 = 0;
         let dt = down_ty as u32;
-        let cfg = LaunchConfig {
-            grid_dim: (n_out.div_ceil(4).max(1), exp_count, 1),
-            block_dim: (32, 4, 1),
-            shared_mem_bytes: 0,
+        let rows = active.map_or(exp_count, |a| a.2.clamp(1, exp_count));
+        let use_v4 = n_ff.is_multiple_of(32)
+            && !std::env::var("TLLM_MOE_GROUPED_V4").is_ok_and(|v| v == "0");
+        let (cfg, func) = if use_v4 {
+            (
+                LaunchConfig {
+                    grid_dim: (n_out.div_ceil(8).max(1), rows, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &self.moe_grouped_down_v4,
+            )
+        } else {
+            (
+                LaunchConfig {
+                    grid_dim: (n_out.div_ceil(4).max(1), rows, 1),
+                    block_dim: (32, 4, 1),
+                    shared_mem_bytes: 0,
+                },
+                &self.moe_grouped_down_accum,
+            )
         };
-        let mut lb = self.stream.launch_builder(&self.moe_grouped_down_accum);
+        let mut lb = self.stream.launch_builder(func);
         lb.arg(lat_out)
             .arg(inter_act)
             .arg(down_ptrs)
@@ -3939,6 +5035,11 @@ impl Kernels {
             .arg(&n_ff)
             .arg(&n_out)
             .arg(&dt);
+        if let Some((list, na, _)) = active {
+            lb.arg(list).arg(na);
+        } else {
+            lb.arg(&null_ptr).arg(&null_ptr);
+        }
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }

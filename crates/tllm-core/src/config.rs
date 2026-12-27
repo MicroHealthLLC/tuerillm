@@ -186,10 +186,24 @@ pub struct EngineConfig {
     /// so a reused prefix would make decode start past the backend's cache ("kv cache
     /// gap"). Turn on only with a backend that implements block-level prefix caching.
     pub prefix_cache: bool,
-    /// auto | off | mtp | draft. auto uses the model's MTP head or a pulled draft model.
+    /// auto | off | mtp | draft | dflash | ngram. auto uses the model's MTP head or a pulled draft model.
     pub speculative: String,
     pub spec_tokens: u32,
+    /// Largest concurrent decode batch size that runs speculative rounds (`0` = single-stream only).
+    pub spec_max_batch: u32,
+    /// Optional explicit draft / EAGLE / MTP sidecar path or Hugging Face ref.
+    pub spec_draft_model: String,
     pub cuda_graphs: bool,
+    /// Largest decode batch size captured into CUDA graphs (`vLLM` / `SGLang` `--cuda-graph-max-bs`).
+    pub cuda_graph_max_bs: u32,
+    /// Tokens per prefill forward slice (`SGLang` `--chunked-prefill-size`, `0` = backend default).
+    pub chunked_prefill_size: u32,
+    /// Allow chunked prefill alongside active decodes in the same scheduler step (`SGLang` `--enable-mixed-chunk`).
+    pub enable_mixed_chunk: bool,
+    /// Queue admission policy: `fair` (tenant round-robin), `fcfs` (arrival order), or `lpm` (longest cached prefix).
+    pub schedule_policy: String,
+    /// Tensor-parallel collective transport: `auto`, `shm`, `host`, `p2p`, `ring`, or `off`.
+    pub allreduce_strategy: String,
     /// auto | tp | dp | ep | pp. auto: data-parallel replicas when a model fits on one
     /// GPU (best multi-user throughput), expert-parallel for MoE that do not, tensor
     /// parallel otherwise.
@@ -221,7 +235,14 @@ impl Default for EngineConfig {
             prefix_cache: true,
             speculative: "auto".into(),
             spec_tokens: 3,
+            spec_max_batch: 8,
+            spec_draft_model: String::new(),
             cuda_graphs: true,
+            cuda_graph_max_bs: 64,
+            chunked_prefill_size: 4096,
+            enable_mixed_chunk: true,
+            schedule_policy: "fair".into(),
+            allreduce_strategy: "auto".into(),
             parallel: "auto".into(),
             expert_offload: "auto".into(),
             host_memory_gb: 0,
@@ -307,12 +328,57 @@ pub struct ModelEntry {
     pub parallel: String,
     /// Optional draft/MTP override: a ref or path, or "off".
     pub draft: String,
+    /// Optional per-model speculative mode override (`auto`, `off`, `mtp`, `dflash`, `draft`, `ngram`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub speculative: String,
+    /// Optional per-model speculative draft token count (`0` = engine.spec_tokens).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub spec_tokens: u32,
+    /// Optional per-model KV cache dtype override (`auto`, `f16`, `bf16`, `fp8`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kv_cache_dtype: String,
+    /// Optional per-model In-Situ Quantization override (`none`, `q8_0`, `q4_k`, `q4_0`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub isq: String,
+    /// Optional per-model max concurrent sequences (`0` = engine.max_seqs).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub max_seqs: u32,
+    /// Optional per-model max batched tokens (`0` = engine.max_batch_tokens).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub max_batch_tokens: u32,
     /// Load vision projector if the repo has one.
     pub vision: bool,
     /// Optional explicit task/modality override (`chat`, `omni`, `embed`, `rerank`, `classify`, `stt`, `tts`, `music`, `video`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub task: String,
     pub default: bool,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// Normalize vLLM / SGLang KV cache dtype aliases (`fp16` -> `f16`, `fp8_e4m3`/`fp8_e5m2` -> `fp8`).
+pub fn normalize_kv_cache_dtype(s: &str) -> String {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "fp16" | "half" | "float16" => "f16".into(),
+        "bfloat16" => "bf16".into(),
+        "fp8_e4m3" | "fp8_e5m2" | "fp8_inc" => "fp8".into(),
+        other => other.into(),
+    }
+}
+
+/// Normalize vLLM / SGLang speculative algorithm names (`eagle`/`eagle3` -> `dflash`, `lookahead`/`prompt_lookup` -> `ngram`).
+pub fn normalize_speculative_mode(s: &str) -> String {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "none" | "false" | "0" | "disabled" => "off".into(),
+        "true" | "1" | "on" => "auto".into(),
+        "eagle" | "eagle3" | "dflash2" | "dflash-2" => "dflash".into(),
+        "nextn" => "mtp".into(),
+        "prompt_lookup" | "lookup" | "lookahead" | "suffix" => "ngram".into(),
+        "standalone" | "medusa" => "draft".into(),
+        other => other.into(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -414,14 +480,23 @@ impl Config {
         if !(0.1..=0.99).contains(&e.gpu_memory_fraction) {
             p.push(format!("engine.gpu_memory_fraction = {} must be between 0.1 and 0.99", e.gpu_memory_fraction));
         }
-        if !["auto", "f16", "bf16", "fp8"].contains(&e.kv_cache_dtype.as_str()) {
+        let kvd_norm = normalize_kv_cache_dtype(&e.kv_cache_dtype);
+        if !["auto", "f16", "bf16", "fp8"].contains(&kvd_norm.as_str()) {
             p.push(format!("engine.kv_cache_dtype = {:?} must be auto, f16, bf16 or fp8", e.kv_cache_dtype));
         }
         if !e.kv_block_size.is_power_of_two() || e.kv_block_size > 256 {
             p.push("engine.kv_block_size must be a power of two <= 256".into());
         }
-        if !["auto", "off", "mtp", "draft", "dflash", "ngram"].contains(&e.speculative.as_str()) {
+        let spec_norm = normalize_speculative_mode(&e.speculative);
+        if !["auto", "off", "mtp", "draft", "dflash", "ngram"].contains(&spec_norm.as_str()) {
             p.push("engine.speculative must be auto, off, mtp, draft, dflash or ngram".into());
+        }
+        if !["fair", "fcfs", "lpm"].contains(&e.schedule_policy.to_ascii_lowercase().as_str()) {
+            p.push("engine.schedule_policy must be fair, fcfs or lpm".into());
+        }
+        if !["auto", "shm", "host", "p2p", "ring", "off"].contains(&e.allreduce_strategy.to_ascii_lowercase().as_str())
+        {
+            p.push("engine.allreduce_strategy must be auto, shm, host, p2p, ring or off".into());
         }
         if !["warn", "strict", "allow"].contains(&e.quant_policy.as_str()) {
             p.push("engine.quant_policy must be warn, strict or allow".into());
@@ -850,7 +925,14 @@ pub fn key_help(path: &str) -> &'static str {
         "engine.prefix_cache" => "Reuse KV cache for shared prompt prefixes (system prompts, tools)",
         "engine.speculative" => "Speculative decoding: auto, off, mtp, draft, dflash, ngram",
         "engine.spec_tokens" => "Tokens drafted per speculative step",
+        "engine.spec_max_batch" => "Largest concurrent decode batch size that runs speculative rounds (0 = B=1 only)",
+        "engine.spec_draft_model" => "Optional explicit speculative draft / EAGLE / MTP sidecar path or HF ref",
         "engine.cuda_graphs" => "Capture decode steps as CUDA graphs (lower CPU overhead)",
+        "engine.cuda_graph_max_bs" => "Largest decode batch size captured into CUDA graphs",
+        "engine.chunked_prefill_size" => "Tokens per prefill forward slice (0 = backend default)",
+        "engine.enable_mixed_chunk" => "Allow chunked prefill slices in the same step as active decodes",
+        "engine.schedule_policy" => "Queue admission policy: fair (tenant round-robin), fcfs, or lpm (longest prefix)",
+        "engine.allreduce_strategy" => "Tensor-parallel collective transport: auto, shm, host, p2p, ring, or off",
         "engine.parallel" => "Multi-GPU layout: auto, tp, dp, ep, pp",
         "engine.expert_offload" => "Keep cold MoE experts in host RAM when VRAM is short: auto, on, off",
         "engine.host_memory_gb" => "Pinned host RAM for offloaded experts in GiB (0 = auto)",

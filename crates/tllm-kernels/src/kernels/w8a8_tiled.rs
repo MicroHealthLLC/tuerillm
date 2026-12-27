@@ -249,6 +249,18 @@ unsafe fn st_cs(p: *mut f32, v: f32) {
     core::arch::asm!("st.global.cs.f32 [{p}], {v};", p = in(reg64) p, v = in(reg32) v.to_bits(), options(nostack));
 }
 
+#[inline(always)]
+unsafe fn atom_add_f32(p: *mut f32, v: f32) {
+    let _old: f32;
+    core::arch::asm!(
+        "atom.global.add.f32 {old}, [{p}], {v};",
+        old = out(reg32) _old,
+        p = in(reg64) p,
+        v = in(reg32) v,
+        options(nostack),
+    );
+}
+
 /// Named-barrier helpers (`bar.sync` / `bar.arrive` with an explicit thread count).
 #[inline(always)]
 unsafe fn bar_sync(id: u32, n: u32) {
@@ -264,6 +276,11 @@ unsafe fn bar_arrive(id: u32, n: u32) {
 /// (producers arrive after converting, consumers sync) and `EMPTY[slot]` (consumers arrive
 /// after their mma, producers sync before refilling). `LAG` = 16-byte global pieces per
 /// producer lane per stage (`>= ceil(5·(BM+BN) / (32·NP))`). `MX`: weights are MXFP4.
+/// When `sorted` is non-null, operates as a MoE 32-pair tile (`row_base` from `blockIdx.x`,
+/// `tok_base = 0`, `m = cnt <= BN`): `mode == 0` reads `x_act[sorted[start + t] / act_div]`
+/// and writes `y[start + t]`; `mode == 1` reads `x_act[start + t]` and either writes
+/// `y[sorted[start + t]]` (`top_w == null`) or atomically adds `val * top_w[pr]` into
+/// `y[(pr / act_div) * n_out + col]`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn w8a8_tiled_body<
@@ -283,6 +300,13 @@ unsafe fn w8a8_tiled_body<
     m: u32,
     n_in: u32,
     n_out: u32,
+    tok_base: u32,
+    row_base: u32,
+    sorted: *const u32,
+    start: u32,
+    top_w: *const f32,
+    act_div: u32,
+    mode: u32,
 ) {
     let bm: usize = WM * RT * 16;
     let bn: usize = (NC / WM) * NT * 8;
@@ -291,8 +315,6 @@ unsafe fn w8a8_tiled_body<
     let tid = _thread_idx_x() as u32;
     let wid = tid >> 5;
     let lane = tid & 31;
-    let tok_base = _block_idx_x() as u32 * bn as u32;
-    let row_base = _block_idx_y() as u32 * bm as u32;
     let nblk = (n_in >> 5) as usize;
     let ns = nblk / 2;
     let full = |slot: usize| 1 + slot as u32;
@@ -313,12 +335,6 @@ unsafe fn w8a8_tiled_body<
     };
     if wid as usize >= NC {
         // ------------------------------- producer warps -------------------------------
-        // Producer warp `pw` owns weight rows `pw·BM/NP ..` and tokens `pw·BN/NP ..` of every
-        // stage: it loads their raw slabs with `ld.global.nc.v4` into registers (consecutive
-        // lanes on consecutive 16-byte pieces), stores them, and converts them in place —
-        // warp-local data, so only `bar.warp.sync` is needed before the `FULL` arrive. Loads
-        // are double-buffered in registers: stage s+2 is requested right after stage s's raw
-        // bytes are stored.
         let pw = wid as usize - NC;
         let mxfp4 = MX;
         let slab: usize = if mxfp4 { 34 } else { 68 };
@@ -334,7 +350,6 @@ unsafe fn w8a8_tiled_body<
         let pieces = pa + rb_n * 5;
         let ln = lane as usize;
 
-        // Request stage `s`'s pieces (warp piece `p = lane + 32·i`) into register buffer `$r`.
         macro_rules! ldg_stage {
             ($s:expr, $r:ident) => {{
                 let s: usize = $s;
@@ -346,16 +361,20 @@ unsafe fn w8a8_tiled_body<
                         let k = p - r * ppr_a;
                         let gr = row_base + (a0 + r) as u32;
                         if gr < n_out {
-                            let start = gr as usize * row_bytes + s * slab;
-                            let off = (start & !15) + k * 16;
+                            let start_b = gr as usize * row_bytes + s * slab;
+                            let off = (start_b & !15) + k * 16;
                             if off + 16 <= w_end {
                                 $r[i] = ldg_v4(w.add(off));
                             } else {
-                                // Tail of the tensor's last row: word loads never leave the
-                                // 4-byte word holding the final bytes.
                                 for q in 0..4 {
-                                    if off + 4 * q < w_end {
+                                    if off + 4 * q + 4 <= w_end {
                                         $r[i][q] = ldg_u32(w.add(off + 4 * q));
+                                    } else {
+                                        let mut b = 0usize;
+                                        while b < 4 && off + 4 * q + b < w_end {
+                                            $r[i][q] |= (*w.add(off + 4 * q + b) as u32) << (b * 8);
+                                            b += 1;
+                                        }
                                     }
                                 }
                             }
@@ -366,13 +385,20 @@ unsafe fn w8a8_tiled_body<
                         let k = qq - t * 5;
                         let gt = tok_base + (b0 + t) as u32;
                         if gt < m {
-                            $r[i] = ldg_v4(x_act.add(gt as usize * act_stride + s * 80 + k * 16));
+                            let src_row = if sorted.is_null() {
+                                gt as usize
+                            } else if mode == 0 {
+                                let pr = *sorted.add((start + gt) as usize);
+                                (pr / act_div) as usize
+                            } else {
+                                (start + gt) as usize
+                            };
+                            $r[i] = ldg_v4(x_act.add(src_row * act_stride + s * 80 + k * 16));
                         }
                     }
                 });
             }};
         }
-        // Store register buffer `$r` (stage `s`) into its ring slot's raw rows.
         macro_rules! sts_stage {
             ($s:expr, $r:ident) => {{
                 let s: usize = $s;
@@ -392,9 +418,6 @@ unsafe fn w8a8_tiled_body<
                 });
             }};
         }
-        // One producer step for stage `s` held in `$r`: wait for its slot, store, request
-        // stage s+2 into the same registers, then convert + publish stage s. Lane pairs
-        // (2i, 2i+1) convert the two blocks of one row; both read before either writes.
         macro_rules! step {
             ($s:expr, $r:ident) => {{
                 let s: usize = $s;
@@ -552,29 +575,55 @@ unsafe fn w8a8_tiled_body<
     }
 
     let n_out_us = n_out as usize;
+    let store_pair = |gt: u32, r_lo: u32, v_lo: f32, v_hi: f32| {
+        if gt >= m {
+            return;
+        }
+        if sorted.is_null() {
+            let yp = y.add(gt as usize * n_out_us);
+            if r_lo < n_out {
+                st_cs(yp.add(r_lo as usize), v_lo);
+            }
+            if r_lo + 8 < n_out {
+                st_cs(yp.add(r_lo as usize + 8), v_hi);
+            }
+        } else if mode == 0 {
+            let yp = y.add((start + gt) as usize * n_out_us);
+            if r_lo < n_out {
+                st_cs(yp.add(r_lo as usize), v_lo);
+            }
+            if r_lo + 8 < n_out {
+                st_cs(yp.add(r_lo as usize + 8), v_hi);
+            }
+        } else {
+            let pr = *sorted.add((start + gt) as usize);
+            if top_w.is_null() {
+                let yp = y.add(pr as usize * n_out_us);
+                if r_lo < n_out {
+                    st_cs(yp.add(r_lo as usize), v_lo);
+                }
+                if r_lo + 8 < n_out {
+                    st_cs(yp.add(r_lo as usize + 8), v_hi);
+                }
+            } else {
+                let wgt = *top_w.add(pr as usize);
+                let yp = y.add((pr / act_div) as usize * n_out_us);
+                if r_lo < n_out {
+                    atom_add_f32(yp.add(r_lo as usize), v_lo * wgt);
+                }
+                if r_lo + 8 < n_out {
+                    atom_add_f32(yp.add(r_lo as usize + 8), v_hi * wgt);
+                }
+            }
+        }
+    };
     w8t_unroll!(rt < RT => {
         let r_lo = row_base + (row0 + rt * 16) as u32 + group;
         w8t_unroll!(nt < NT => {
             let t0 = tok_base + (tok0 + nt * 8) as u32 + tig * 2;
             let v = acc[rt][nt];
-            if t0 < m {
-                let yp = y.add(t0 as usize * n_out_us);
-                if r_lo < n_out {
-                    st_cs(yp.add(r_lo as usize), v[0]);
-                }
-                if r_lo + 8 < n_out {
-                    st_cs(yp.add(r_lo as usize + 8), v[2]);
-                }
-            }
-            if t0 + 1 < m {
-                let yp = y.add((t0 + 1) as usize * n_out_us);
-                if r_lo < n_out {
-                    st_cs(yp.add(r_lo as usize), v[1]);
-                }
-                if r_lo + 8 < n_out {
-                    st_cs(yp.add(r_lo as usize + 8), v[3]);
-                }
-            }
+            store_pair(t0, r_lo, v[0], v[2]);
+            store_pair(t0 + 1, r_lo, v[1], v[3]);
         });
     });
 }
@@ -594,10 +643,44 @@ macro_rules! w8t_entry {
         ) {
             let s: u32;
             core::arch::asm!("mov.u32 {0}, tllm_w8t_smem;", out(reg32) s);
+            let bn: u32 = (($nc / $wm) * $nt * 8) as u32;
+            let bm: u32 = ($wm * $rt * 16) as u32;
+            let tok_base = _block_idx_x() as u32 * bn;
+            let row_base = _block_idx_y() as u32 * bm;
             if ty == 39 {
-                w8a8_tiled_body::<$nc, $np, $wm, $rt, $nt, $st, $lag, true>(s, y, w, x_act, m, n_in, n_out);
+                w8a8_tiled_body::<$nc, $np, $wm, $rt, $nt, $st, $lag, true>(
+                    s,
+                    y,
+                    w,
+                    x_act,
+                    m,
+                    n_in,
+                    n_out,
+                    tok_base,
+                    row_base,
+                    core::ptr::null(),
+                    0,
+                    core::ptr::null(),
+                    1,
+                    0,
+                );
             } else {
-                w8a8_tiled_body::<$nc, $np, $wm, $rt, $nt, $st, $lag, false>(s, y, w, x_act, m, n_in, n_out);
+                w8a8_tiled_body::<$nc, $np, $wm, $rt, $nt, $st, $lag, false>(
+                    s,
+                    y,
+                    w,
+                    x_act,
+                    m,
+                    n_in,
+                    n_out,
+                    tok_base,
+                    row_base,
+                    core::ptr::null(),
+                    0,
+                    core::ptr::null(),
+                    1,
+                    0,
+                );
             }
         }
     };
@@ -607,9 +690,52 @@ macro_rules! w8t_entry {
 // function body); like CUDA's `extern __shared__`, every entry's dynamic smem starts at it.
 core::arch::global_asm!(".extern .shared .align 128 .b8 tllm_w8t_smem[];");
 
-// Args: consumer warps, producer warps, WM, RT, NT, stages, LAG. Both are 512-thread CTAs
-// (8 consumer warps with 64×32 / 32×32 warp tiles + 8 producer warps), one CTA per SM.
+// Args: consumer warps, producer warps, WM, RT, NT, stages, LAG. All are 512-thread CTAs
+// (8 consumer warps + 8 producer warps), one CTA per SM.
 // 128 rows × 128 tokens, 4 stages: 88 KB smem — the large-m workhorse.
 w8t_entry!(gemm_w8a8_tiled_128x128, 8, 8, 2, 4, 4, 4, 5);
 // 128 rows × 64 tokens, 4 stages: 66 KB smem — more CTAs when the 128×128 grid is under a wave.
 w8t_entry!(gemm_w8a8_tiled_128x64, 8, 8, 4, 2, 4, 4, 4);
+// 128 rows × 32 tokens, 4 stages: 55 KB smem — medium batch (`m = 17..48`, e.g. 32-user decode!).
+w8t_entry!(gemm_w8a8_tiled_128x32, 8, 8, 4, 2, 2, 4, 4);
+
+/// MoE expert-tiled warp-specialized `ld.global.nc.v4` + `ldmatrix.x4` + `mma_s8_magic` GEMM:
+/// 128 rows × 32 pairs (`56,320` B dynamic smem), `grid = (ceil(n_out / 128), max_tiles, 1)`, `block = 512`.
+/// When `mode == 1` and `top_w != null`, multiplies by `top_w[pr]` and atomically accumulates
+/// directly into `y[(pr / act_div) * n_out + col]`, eliminating `ypair` and `moe_pair_reduce`!
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "ptx-kernel" fn moe_w8a8_tiled_128x32(
+    y: *mut f32,
+    w_ptrs: *const u64,
+    x_act: *const u8,
+    sorted: *const u32,
+    tiles: *const u32,
+    top_w: *const f32,
+    n_in: u32,
+    n_out: u32,
+    ty: u32,
+    act_div: u32,
+    mode: u32,
+) {
+    let t = _block_idx_y() as usize;
+    let e = *tiles.add(3 * t);
+    if e == u32::MAX {
+        return;
+    }
+    let start = *tiles.add(3 * t + 1);
+    let cnt = *tiles.add(3 * t + 2);
+    let w = *w_ptrs.add(e as usize) as *const u8;
+    let row_base = _block_idx_x() as u32 * 128;
+    let s: u32;
+    core::arch::asm!("mov.u32 {0}, tllm_w8t_smem;", out(reg32) s);
+    if ty == 39 {
+        w8a8_tiled_body::<8, 8, 4, 2, 2, 4, 4, true>(
+            s, y, w, x_act, cnt, n_in, n_out, 0, row_base, sorted, start, top_w, act_div, mode,
+        );
+    } else {
+        w8a8_tiled_body::<8, 8, 4, 2, 2, 4, 4, false>(
+            s, y, w, x_act, cnt, n_in, n_out, 0, row_base, sorted, start, top_w, act_div, mode,
+        );
+    }
+}

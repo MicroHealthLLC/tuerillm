@@ -88,11 +88,17 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
         c.engine.parallel = if tp <= 1 { "dp1".into() } else { format!("tp{tp}") };
     } else if let Some(dp) = a.data_parallel_size {
         c.engine.parallel = format!("dp{dp}");
+    } else if let Some(ep) = a.expert_parallel_size {
+        c.engine.parallel = if ep <= 1 { "dp1".into() } else { format!("ep{ep}") };
+    } else if let Some(pp) = a.pipeline_parallel_size {
+        c.engine.parallel = if pp <= 1 { "dp1".into() } else { format!("pp{pp}") };
     }
     if let Some(frac) = a.gpu_memory_utilization {
         c.engine.gpu_memory_fraction = frac;
     }
-    if let Some(ctx) = a.max_model_len {
+    if a.max_context {
+        c.engine.default_context = 0;
+    } else if let Some(ctx) = a.max_model_len {
         c.engine.default_context = ctx;
     }
     if let Some(seqs) = a.max_num_seqs {
@@ -101,8 +107,25 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     if let Some(bt) = a.max_num_batched_tokens {
         c.engine.max_batch_tokens = bt;
     }
+    if let Some(cps) = a.chunked_prefill_size {
+        c.engine.chunked_prefill_size = cps;
+    }
+    if a.enable_chunked_prefill || a.enable_mixed_chunk {
+        c.engine.enable_mixed_chunk = true;
+    }
+    if a.no_enable_chunked_prefill {
+        c.engine.enable_mixed_chunk = false;
+    }
+    if let Some(sp) = a.schedule_policy {
+        c.engine.schedule_policy = sp.to_ascii_lowercase();
+    }
     if let Some(kvd) = a.kv_cache_dtype {
-        c.engine.kv_cache_dtype = kvd;
+        c.engine.kv_cache_dtype = tllm_core::config::normalize_kv_cache_dtype(&kvd);
+    } else {
+        c.engine.kv_cache_dtype = tllm_core::config::normalize_kv_cache_dtype(&c.engine.kv_cache_dtype);
+    }
+    if let Some(bs) = a.block_size {
+        c.engine.kv_block_size = bs;
     }
     if let Some(isq) = a.isq {
         c.engine.isq = isq;
@@ -119,11 +142,51 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     if a.no_enable_prefix_caching {
         c.engine.prefix_cache = false;
     }
+    if a.enforce_eager {
+        c.engine.cuda_graphs = false;
+    }
+    if let Some(cg_bs) = a.cuda_graph_max_bs {
+        c.engine.cuda_graph_max_bs = cg_bs;
+    }
+    if a.disable_custom_all_reduce {
+        c.engine.allreduce_strategy = "host".into();
+    } else if let Some(ar) = a.allreduce_strategy {
+        c.engine.allreduce_strategy = ar.to_ascii_lowercase();
+    }
+    if let Some(sc_json) = &a.speculative_config {
+        let v: serde_json::Value =
+            serde_json::from_str(sc_json).with_context(|| format!("invalid --speculative-config JSON: {sc_json}"))?;
+        if let Some(m) = v.get("method").or_else(|| v.get("algorithm")).and_then(|x| x.as_str()) {
+            c.engine.speculative = tllm_core::config::normalize_speculative_mode(m);
+        }
+        if let Some(nt) = v
+            .get("num_speculative_tokens")
+            .or_else(|| v.get("spec_tokens"))
+            .or_else(|| v.get("prompt_lookup_max"))
+            .and_then(|x| x.as_u64())
+        {
+            c.engine.spec_tokens = nt as u32;
+        }
+        if let Some(dm) = v.get("model").or_else(|| v.get("draft_model")).and_then(|x| x.as_str()) {
+            c.engine.spec_draft_model = dm.to_string();
+        }
+        if let Some(mb) = v.get("max_batch_size").or_else(|| v.get("spec_max_batch")).and_then(|x| x.as_u64()) {
+            c.engine.spec_max_batch = mb as u32;
+        }
+    }
     if let Some(spec_mode) = a.speculative {
-        c.engine.speculative = spec_mode;
+        c.engine.speculative = tllm_core::config::normalize_speculative_mode(&spec_mode);
+    } else {
+        c.engine.speculative = tllm_core::config::normalize_speculative_mode(&c.engine.speculative);
+    }
+    if let Some(dm) = a.speculative_model {
+        c.engine.spec_draft_model = dm;
     }
     if let Some(st) = a.spec_tokens {
         c.engine.spec_tokens = st;
+    }
+    if let Some(smb) = a.spec_max_batch {
+        c.engine.spec_max_batch = smb;
     }
     if let Some(cert) = a.tls_cert {
         c.server.tls_cert = cert;
@@ -175,7 +238,18 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
             ..Default::default()
         }];
     }
-    let _ = a.trust_remote_code; // Compatibility flag (TueriLLM never executes Python).
+    let _ = (
+        a.trust_remote_code,
+        &a.dtype,
+        a.enable_auto_tool_choice,
+        &a.tool_call_parser,
+        &a.reasoning_parser,
+        a.no_enable_log_requests,
+    ); // Compatibility flags accepted cleanly from vLLM / SGLang Helm charts.
+    let chat_template_override = match &a.chat_template {
+        Some(p) => Some(std::fs::read_to_string(p).with_context(|| format!("reading --chat-template {}", p.display()))?),
+        None => None,
+    };
     init_logging(&c);
     if let Some(f) = &loaded.file {
         tracing::info!("config: {}", f.display());
@@ -308,8 +382,23 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
             let gpus_per_rep = (plan.gpus_used.len() / n_reps).max(1);
             let spec_mode_req = if m.draft.eq_ignore_ascii_case("off") || m.draft.eq_ignore_ascii_case("none") {
                 "off".to_string()
+            } else if !m.speculative.is_empty() {
+                tllm_core::config::normalize_speculative_mode(&m.speculative)
             } else {
                 c.engine.speculative.clone()
+            };
+            let eff_kv_dtype = if m.kv_cache_dtype.is_empty() {
+                c.engine.kv_cache_dtype.as_str()
+            } else {
+                m.kv_cache_dtype.as_str()
+            };
+            let eff_kv_norm = tllm_core::config::normalize_kv_cache_dtype(eff_kv_dtype);
+            let eff_isq = if m.isq.is_empty() { c.engine.isq.as_str() } else { m.isq.as_str() };
+            let explicit_draft = if !c.engine.spec_draft_model.is_empty() {
+                let dp = Path::new(&c.engine.spec_draft_model);
+                dp.is_file().then(|| dp.to_path_buf())
+            } else {
+                None
             };
             let mut backends = Vec::with_capacity(n_reps);
             for rep_idx in 0..n_reps {
@@ -324,16 +413,20 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
                     plan: &plan,
                     gpus: slice_gpus,
                     path: path.as_path(),
-                    kv_cache_dtype: &c.engine.kv_cache_dtype,
+                    kv_cache_dtype: &eff_kv_norm,
                     kv_block_size: c.engine.kv_block_size as usize,
-                    isq: &c.engine.isq,
+                    isq: eff_isq,
                     mmproj_override: loc.mmproj.clone(),
-                    draft_override: loc.draft.clone(),
+                    draft_override: explicit_draft.clone().or_else(|| loc.draft.clone()),
                     speculative: spec_mode_req.clone(),
                     gpu_memory_fraction: c.engine.gpu_memory_fraction as f32,
+                    cuda_graphs: c.engine.cuda_graphs,
+                    cuda_graph_max_bs: c.engine.cuda_graph_max_bs as usize,
+                    chunked_prefill_size: c.engine.chunked_prefill_size as usize,
+                    allreduce_strategy: c.engine.allreduce_strategy.clone(),
                 })?);
             }
-            runtimes.push(runtime_from(&c, m, &g, &spec, backends)?);
+            runtimes.push(runtime_from(&c, m, &g, &spec, backends, chat_template_override.as_deref())?);
         }
         discovered_gpus = gpus_all;
     }
@@ -449,8 +542,9 @@ fn hf_non_gguf_runtime(
             max_batch_tokens: c.engine.max_batch_tokens as usize,
             max_seqs: c.engine.max_seqs as usize,
             prefix_cache: false,
-            ngram_spec_tokens: 0,
-            model_spec_tokens: 0,
+            enable_mixed_chunk: c.engine.enable_mixed_chunk,
+            schedule_policy: tllm_core::scheduler::SchedulePolicy::parse(&c.engine.schedule_policy),
+            ..Default::default()
         },
         &m.name,
     );
@@ -477,6 +571,7 @@ fn runtime_from(
     g: &Gguf,
     spec: &ModelSpec,
     backends: Vec<Box<dyn tllm_core::engine::Backend>>,
+    chat_template_override: Option<&str>,
 ) -> Result<tllm_server::ModelRuntime> {
     use tllm_core::engine::{spawn, EngineOptions};
     let tok = tllm_core::tokenizer::Tokenizer::from_gguf(g)?;
@@ -485,7 +580,7 @@ fn runtime_from(
     let tid = |s: &str| tok.token_id(s);
     let bos = tok.bos.map(|b| tok.decode(&[b], false)).unwrap_or_default();
     let eos = tok.eos.map(|b| tok.decode(&[b], false)).unwrap_or_default();
-    let template = match g.get_str("tokenizer.chat_template") {
+    let template = match chat_template_override.or_else(|| g.get_str("tokenizer.chat_template")) {
         Some(src) => Some(tllm_core::template::ChatTemplate::new(src, &bos, &eos)?),
         None => None,
     };
@@ -516,14 +611,25 @@ fn runtime_from(
     let single_gpu_glimmer = spec.arch == tllm_core::arch::Arch::MuseGlimmer && c.engine.parallel == "dp1";
     let prefix_cache =
         c.engine.prefix_cache && !matches!(spec.arch, tllm_core::arch::Arch::NemoChonk) && !single_gpu_glimmer;
-    let spec_mode = if m.draft.eq_ignore_ascii_case("off") || m.draft.eq_ignore_ascii_case("none") {
-        "off"
+    let spec_mode_str = if m.draft.eq_ignore_ascii_case("off") || m.draft.eq_ignore_ascii_case("none") {
+        "off".to_string()
+    } else if !m.speculative.is_empty() {
+        tllm_core::config::normalize_speculative_mode(&m.speculative)
     } else {
-        c.engine.speculative.as_str()
+        tllm_core::config::normalize_speculative_mode(&c.engine.speculative)
     };
-    let ngram_spec_tokens = if spec_mode == "ngram" { c.engine.spec_tokens as usize } else { 0 };
+    let spec_tok_cnt = (if m.spec_tokens > 0 { m.spec_tokens } else { c.engine.spec_tokens }) as usize;
+    let ngram_spec_tokens = if spec_mode_str == "ngram" { spec_tok_cnt } else { 0 };
     let model_spec_tokens =
-        if matches!(spec_mode, "auto" | "on" | "dflash" | "mtp" | "draft") { c.engine.spec_tokens as usize } else { 0 };
+        if matches!(spec_mode_str.as_str(), "auto" | "on" | "dflash" | "mtp" | "draft") { spec_tok_cnt } else { 0 };
+    // Model-native drafters (`DFlash2` block-diffusion on `MuseGlimmer` and 1-layer `MTP` on
+    // `NemoChonk`) always propose their full `spec_tok_cnt` depth: `verify_draft` runs `K + 1`
+    // rows in a single weight-bandwidth-bound `gemv_*_v4` pass, whereas adaptive shrinking is
+    // reserved for zero-model `ngram` lookup.
+    let is_fixed_model_spec = model_spec_tokens > 0;
+    let eff_max_batch = (if m.max_batch_tokens > 0 { m.max_batch_tokens } else { c.engine.max_batch_tokens }) as usize;
+    let eff_max_seqs = (if m.max_seqs > 0 { m.max_seqs } else { c.engine.max_seqs }) as usize;
+    let sched_policy = tllm_core::scheduler::SchedulePolicy::parse(&c.engine.schedule_policy);
     let replicas = backends
         .into_iter()
         .enumerate()
@@ -531,11 +637,15 @@ fn runtime_from(
             spawn(
                 b,
                 EngineOptions {
-                    max_batch_tokens: c.engine.max_batch_tokens as usize,
-                    max_seqs: c.engine.max_seqs as usize,
+                    max_batch_tokens: eff_max_batch,
+                    max_seqs: eff_max_seqs,
                     prefix_cache,
                     ngram_spec_tokens,
                     model_spec_tokens,
+                    spec_max_batch: c.engine.spec_max_batch as usize,
+                    enable_mixed_chunk: c.engine.enable_mixed_chunk,
+                    schedule_policy: sched_policy,
+                    fixed_spec_block: is_fixed_model_spec,
                 },
                 &format!("{}-{i}", m.name),
             )
@@ -558,8 +668,12 @@ fn runtime_from(
 }
 
 fn effective_context(c: &Config, m: &ModelEntry, spec: &ModelSpec) -> u64 {
-    let want = if m.context > 0 { m.context } else { c.engine.default_context } as u64;
-    want.min(spec.max_context)
+    let raw = if m.context > 0 { m.context as u64 } else { c.engine.default_context as u64 };
+    if raw == 0 {
+        spec.max_context
+    } else {
+        raw.min(spec.max_context)
+    }
 }
 
 fn plan_input<'a>(

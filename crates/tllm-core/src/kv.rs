@@ -107,6 +107,28 @@ impl BlockManager {
         self.seqs.get(&seq).map_or(0, |s| s.tokens.len())
     }
 
+    /// Count how many leading tokens of `tokens` match existing hashed blocks in the prefix cache
+    /// without mutating LRU order or reference counts (used by SGLang-style `lpm` scheduling).
+    pub fn cached_prefix_len(&self, tokens: &[u32], limit: Option<usize>) -> usize {
+        if !self.prefix_cache {
+            return 0;
+        }
+        let max_toks = limit.map_or(tokens.len(), |l| l.min(tokens.len()));
+        let full_blocks = max_toks / self.block_size;
+        let mut h = 0u64;
+        let mut matched = 0usize;
+        for bi in 0..full_blocks {
+            let chunk = &tokens[bi * self.block_size..(bi + 1) * self.block_size];
+            h = hash_block(h, chunk);
+            if self.by_hash.contains_key(&h) {
+                matched += self.block_size;
+            } else {
+                break;
+            }
+        }
+        matched
+    }
+
     fn take_block(&mut self) -> Result<BlockId, KvError> {
         if let Some(b) = self.free.pop_front() {
             return Ok(b);

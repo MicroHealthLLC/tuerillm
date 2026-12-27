@@ -41,6 +41,10 @@ pub struct LoadRequest<'a> {
     pub draft_override: Option<std::path::PathBuf>,
     pub speculative: String,
     pub gpu_memory_fraction: f32,
+    pub cuda_graphs: bool,
+    pub cuda_graph_max_bs: usize,
+    pub chunked_prefill_size: usize,
+    pub allreduce_strategy: String,
 }
 
 /// Which families have a complete, validated kernel set in this build.
@@ -139,6 +143,7 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
         Arch::Gemma4 => {
             let cfg = crate::gemma::GemmaConfig::from_gguf(req.gguf)?;
             let mut be = crate::gemma::GemmaBackend::load_with_isq(req.path, ordinal, cfg, isq)?;
+            be.configure_runtime(req.cuda_graphs, req.cuda_graph_max_bs, req.chunked_prefill_size)?;
             if let Some(mmproj) = resolve_mmproj() {
                 if let Err(e) = be.attach_vision(&mmproj, ordinal) {
                     tracing::warn!("failed to load companion vision tower {}: {e:#}", mmproj.display());
@@ -172,6 +177,12 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
             if ords.len() > 1 || (force_tp && !ords.is_empty()) {
                 let same_gpu_ranks = if tp_env >= 2 && req.gpus.len() == 1 { tp_env as u64 } else { 1 };
                 let mut be = crate::glimmer_tp::MuseGlimmerTpBackend::load(req.path, &ords, cfg)?;
+                be.configure_runtime(
+                    req.cuda_graphs,
+                    req.cuda_graph_max_bs,
+                    req.chunked_prefill_size,
+                    &req.allreduce_strategy,
+                );
                 // The DFlash drafter lives on GPU 0 and must load before the KV pool is sized from
                 // the free memory, so the pool shrinks around it instead of OOMing later.
                 if allow_spec {
@@ -225,6 +236,7 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
                 gpu_memory_fraction: req.gpu_memory_fraction,
             };
             let mut be = crate::nemochonk::NemoChonkBackend::load(req.path, cfg, opts.clone())?;
+            be.configure_runtime(req.cuda_graphs, &req.allreduce_strategy)?;
             if let Some(mmproj) = resolve_mmproj() {
                 if let Err(e) = be.attach_vision(&mmproj, ordinal) {
                     tracing::warn!("failed to load companion Pixtral vision tower {}: {e:#}", mmproj.display());

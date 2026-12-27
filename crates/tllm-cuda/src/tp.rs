@@ -132,8 +132,10 @@ impl Drop for PinnedHostArena {
     }
 }
 
-/// Elements per rank per piece of the host-staged bf16 all-reduce (8 MiB of bf16).
-const HOST_AR_CAP: usize = 4 << 20;
+/// Default elements per rank per piece of the host-staged all-reduce (`16M` elements = `32 MiB` bf16,
+/// covering up to `t_n = 2048, hidden = 8192` or `t_n = 4096, hidden = 4096` in ONE single pass!).
+const HOST_AR_CAP_DEFAULT: usize = 16 << 20;
+const HOST_AR_CAP_FALLBACK: usize = 4 << 20;
 
 /// True when every ordered GPU pair reports peer access (`cuDeviceCanAccessPeer`). Ranks on the same
 /// device count as peers. GeForce cards and many PCIe topologies report 0 even when `nvidia-smi topo`
@@ -160,39 +162,265 @@ fn ar_q8_enabled() -> bool {
     *V.get_or_init(|| std::env::var("TLLM_AR_Q8").map(|v| v != "0").unwrap_or(true))
 }
 
+/// 1-shot parallel host-CPU SIMD reduction (`TLLM_AR_HOST_CPU=0` restores 4-phase GPU segment gather).
+fn ar_host_cpu_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_AR_HOST_CPU").map(|v| v != "0").unwrap_or(true))
+}
+
+/// BF16 wire format for the GPU-spinning PCIe all-reduce (`TLLM_AR_BF16=0` restores f32).
+fn ar_bf16_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_AR_BF16").map(|v| v != "0").unwrap_or(true))
+}
+
+/// 2-stage BF16 Reduce-Scatter + All-Gather spin collective for `n >= 8192` (`TLLM_AR_2STAGE=0` forces 1-stage).
+fn ar_2stage_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_AR_2STAGE").map(|v| v != "0").unwrap_or(true))
+}
+
+/// Push-only P2P BAR1 all-reduce (`TLLM_AR_PUSH_P2P=0` disables and falls back to pinned host ring).
+fn ar_push_p2p_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_AR_PUSH_P2P").map(|v| v != "0").unwrap_or(true))
+}
+
+const PUSH_P2P_MAX_FLOATS: usize = 131_072; // 256 KiB bf16 per sender per slot
+const PUSH_P2P_TOTAL_BYTES: usize = 9_699_456; // 9.25 MiB per GPU (<= 64.75 MiB peer BAR1 at TP8)
+
+/// Per-GPU `9.25 MiB` VRAM inbox + local-VRAM flags for `custom_allreduce_push_{1,2}stage_bf16`.
+/// Keeps total mapped peer BAR1 `< 65 MiB` (fitting A5000/A6000's 251 MiB BAR1 and 4090D's 32 GiB BAR1)
+/// and executes 100% of cross-GPU transfers as PCIe Posted Writes (`0` PCIe reads!).
+struct PushP2pShm {
+    dev_allocs: Vec<(Arc<CudaContext>, cu::CUdeviceptr)>,
+    ptrs: [u64; 8],
+}
+
+unsafe impl Send for PushP2pShm {}
+unsafe impl Sync for PushP2pShm {}
+
+impl PushP2pShm {
+    fn allocate(ctxs: &[Arc<CudaContext>]) -> Option<Self> {
+        let w = ctxs.len();
+        if !ar_push_p2p_enabled() || w <= 1 || w > 8 {
+            return None;
+        }
+        unsafe {
+            for i in 0..w {
+                for j in 0..w {
+                    if i == j {
+                        continue;
+                    }
+                    let (di, dj) = (ctxs[i].cu_device(), ctxs[j].cu_device());
+                    if di == dj {
+                        // Multiple ranks on the same physical GPU (unit tests): use host ring.
+                        return None;
+                    }
+                    let mut ok = 0i32;
+                    if cu::cuDeviceCanAccessPeer(&mut ok, di, dj) != cu::CUresult::CUDA_SUCCESS || ok == 0 {
+                        return None;
+                    }
+                }
+            }
+            for i in 0..w {
+                if cu::cuCtxSetCurrent(ctxs[i].cu_ctx()) != cu::CUresult::CUDA_SUCCESS {
+                    return None;
+                }
+                for j in 0..w {
+                    if i == j || Arc::ptr_eq(&ctxs[i], &ctxs[j]) {
+                        continue;
+                    }
+                    let r = cu::cuCtxEnablePeerAccess(ctxs[j].cu_ctx(), 0);
+                    if r != cu::CUresult::CUDA_SUCCESS && r != cu::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED {
+                        return None;
+                    }
+                }
+            }
+            let mut me = Self { dev_allocs: Vec::with_capacity(w), ptrs: [0u64; 8] };
+            for (g, ctx) in ctxs.iter().enumerate() {
+                let mut p: cu::CUdeviceptr = 0;
+                if cu::cuCtxSetCurrent(ctx.cu_ctx()) != cu::CUresult::CUDA_SUCCESS
+                    || cu::cuMemAlloc_v2(&mut p, PUSH_P2P_TOTAL_BYTES) != cu::CUresult::CUDA_SUCCESS
+                {
+                    return None;
+                }
+                if cu::cuMemsetD8_v2(p, 0, PUSH_P2P_TOTAL_BYTES) != cu::CUresult::CUDA_SUCCESS
+                    || cu::cuCtxSynchronize() != cu::CUresult::CUDA_SUCCESS
+                {
+                    let _ = cu::cuMemFree_v2(p);
+                    return None;
+                }
+                me.dev_allocs.push((ctx.clone(), p));
+                me.ptrs[g] = p as u64;
+            }
+            Some(me)
+        }
+    }
+}
+
+impl Drop for PushP2pShm {
+    fn drop(&mut self) {
+        for (ctx, p) in self.dev_allocs.drain(..) {
+            unsafe {
+                let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
+                let _ = cu::cuMemFree_v2(p);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn reduce_bf16_slice_avx2(slot_ptrs: &[*const u16], out_s: *mut u16, i_a: usize, i_b: usize) {
+    use core::arch::x86_64::*;
+    let w = slot_ptrs.len();
+    let mut idx = i_a;
+    while idx + 8 <= i_b {
+        let mut sum = _mm256_setzero_ps();
+        for &sp in slot_ptrs.iter().take(w) {
+            let b16 = _mm_loadu_si128(sp.add(idx) as *const __m128i);
+            let i32s = _mm256_slli_epi32(_mm256_cvtepu16_epi32(b16), 16);
+            sum = _mm256_add_ps(sum, _mm256_castsi256_ps(i32s));
+        }
+        let bits = _mm256_castps_si256(sum);
+        let odd = _mm256_and_si256(_mm256_srli_epi32(bits, 16), _mm256_set1_epi32(1));
+        let rounded = _mm256_srli_epi32(
+            _mm256_add_epi32(bits, _mm256_add_epi32(_mm256_set1_epi32(0x7fff), odd)),
+            16,
+        );
+        let mut lanes = [0i32; 8];
+        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, rounded);
+        for k in 0..8 {
+            *out_s.add(idx + k) = lanes[k] as u16;
+        }
+        idx += 8;
+    }
+    while idx < i_b {
+        let mut sum = 0.0f32;
+        for &sp in slot_ptrs.iter().take(w) {
+            sum += host_bf16_bits_to_f32(*sp.add(idx));
+        }
+        *out_s.add(idx) = host_f32_to_bf16_bits(sum);
+        idx += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn reduce_q8_blocks_avx2(slot_ptrs: &[*const u8], out_s: *mut u8, l: usize, blk_a: usize, blk_b: usize) {
+    use core::arch::x86_64::*;
+    let w = slot_ptrs.len();
+    let sign_mask = _mm256_set1_ps(-0.0f32);
+    let min_v = _mm256_set1_epi32(-127);
+    let max_v = _mm256_set1_epi32(127);
+    for bi in blk_a..blk_b {
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut a2 = _mm256_setzero_ps();
+        let mut a3 = _mm256_setzero_ps();
+        for &ps in slot_ptrs.iter().take(w) {
+            let pq = ps.add(bi * 32);
+            let d = _mm256_set1_ps(*(ps.add(l + bi * 4) as *const f32));
+            let q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(pq as *const __m128i)));
+            let q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(pq.add(8) as *const __m128i)));
+            let q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(pq.add(16) as *const __m128i)));
+            let q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(pq.add(24) as *const __m128i)));
+            a0 = _mm256_fmadd_ps(q0, d, a0);
+            a1 = _mm256_fmadd_ps(q1, d, a1);
+            a2 = _mm256_fmadd_ps(q2, d, a2);
+            a3 = _mm256_fmadd_ps(q3, d, a3);
+        }
+        let m01 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, a0), _mm256_andnot_ps(sign_mask, a1));
+        let m23 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, a2), _mm256_andnot_ps(sign_mask, a3));
+        let m_all = _mm256_max_ps(m01, m23);
+        let mut m_arr = [0.0f32; 8];
+        _mm256_storeu_ps(m_arr.as_mut_ptr(), m_all);
+        let mut amax = 0.0f32;
+        for &v in &m_arr {
+            if v > amax {
+                amax = v;
+            }
+        }
+        let out_d = amax / 127.0;
+        let inv_d = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        *(out_s.add(l + bi * 4) as *mut f32) = out_d;
+        let v_inv = _mm256_set1_ps(inv_d);
+        let oq = out_s.add(bi * 32) as *mut i8;
+        for (chunk_idx, av) in [a0, a1, a2, a3].into_iter().enumerate() {
+            // RNE nearest integer (`_mm256_cvtps_epi32` uses MXCSR round-to-nearest-even)
+            let qi = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(av, v_inv)), min_v), max_v);
+            let mut tmp = [0i32; 8];
+            _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, qi);
+            for k in 0..8 {
+                *oq.add(chunk_idx * 8 + k) = tmp[k] as i8;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn host_f32_to_bf16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let rounding_bias = 0x0000_7fff + ((bits >> 16) & 1);
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+#[inline(always)]
+fn host_bf16_bits_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
 /// Pinned host slots + per-rank device scratch for [`TpEventBarrier::all_reduce_host`].
 struct HostAr {
-    /// `2 (parity) * w * HOST_AR_CAP` bf16 elements of portable page-locked host memory.
+    /// `2 (parity) * (w + 1) * cap` bf16 elements of portable page-locked host memory
+    /// (`slot 0..w` = per-rank uploads, `slot w` = shared reduced output slot).
     host: *mut core::ffi::c_void,
-    /// Per rank: (`send`: `HOST_AR_CAP` bf16, `recv`: `(w-1) * seg_cap` bf16).
+    cap: usize,
+    /// Per rank: (`send`: `cap` bf16, `recv`: `(w-1) * seg_cap` bf16 when `!ar_host_cpu_enabled()`).
     scratch: Vec<std::sync::Mutex<(CudaSlice<u16>, CudaSlice<u16>)>>,
     parity: Vec<AtomicUsize>,
 }
 
-// SAFETY: `host` is portable pinned memory touched only by copy engines, ordered by the
-// `TpEventBarrier` fences; it is freed once on `Drop`.
+// SAFETY: `host` is portable pinned memory touched only by copy engines / barrier-synchronized
+// rank workers; it is freed once on `Drop`.
 unsafe impl Send for HostAr {}
 unsafe impl Sync for HostAr {}
 
 impl HostAr {
     fn allocate(ctxs: &[Arc<CudaContext>], streams: &[Arc<CudaStream>]) -> Option<Self> {
         let w = ctxs.len();
-        let bytes = 2 * w * HOST_AR_CAP * 2;
+        let slots_per_parity = w + 1;
+        let mut cap = HOST_AR_CAP_DEFAULT;
         let mut host: *mut core::ffi::c_void = core::ptr::null_mut();
         unsafe {
-            if cu::cuCtxSetCurrent(ctxs[0].cu_ctx()) != cu::CUresult::CUDA_SUCCESS
-                || cu::cuMemHostAlloc(&mut host, bytes, CU_MEMHOSTALLOC_PORTABLE) != cu::CUresult::CUDA_SUCCESS
-                || host.is_null()
-            {
+            if cu::cuCtxSetCurrent(ctxs[0].cu_ctx()) != cu::CUresult::CUDA_SUCCESS {
                 return None;
             }
+            let bytes_hi = 2 * slots_per_parity * cap * 2;
+            if cu::cuMemHostAlloc(&mut host, bytes_hi, CU_MEMHOSTALLOC_PORTABLE) != cu::CUresult::CUDA_SUCCESS
+                || host.is_null()
+            {
+                cap = HOST_AR_CAP_FALLBACK;
+                host = core::ptr::null_mut();
+                let bytes_lo = 2 * slots_per_parity * cap * 2;
+                if cu::cuMemHostAlloc(&mut host, bytes_lo, CU_MEMHOSTALLOC_PORTABLE) != cu::CUresult::CUDA_SUCCESS
+                    || host.is_null()
+                {
+                    return None;
+                }
+            }
         }
-        let me_host = HostAr { host, scratch: Vec::new(), parity: Vec::new() };
-        let seg_cap = HOST_AR_CAP.div_ceil(w).next_multiple_of(64);
+        let me_host = HostAr { host, cap, scratch: Vec::new(), parity: Vec::new() };
+        let seg_cap = cap.div_ceil(w).next_multiple_of(64);
+        let recv_elems = if ar_host_cpu_enabled() { 64 } else { (w - 1) * seg_cap };
         let mut scratch = Vec::with_capacity(w);
         for s in streams {
-            let send = s.alloc_zeros::<u16>(HOST_AR_CAP).ok()?;
-            let recv = s.alloc_zeros::<u16>((w - 1) * seg_cap).ok()?;
+            let send = s.alloc_zeros::<u16>(cap).ok()?;
+            let recv = s.alloc_zeros::<u16>(recv_elems).ok()?;
             scratch.push(std::sync::Mutex::new((send, recv)));
         }
         let mut me = me_host;
@@ -444,6 +672,7 @@ pub struct TpEventBarrier {
     ready: Vec<RawCudaEvent>,
     done: Vec<RawCudaEvent>,
     ring_events: Vec<[RawCudaEvent; SHM_RING_SLOTS]>,
+    push_p2p: Option<PushP2pShm>,
     shm: Option<PinnedRingShm>,
     /// Per-rank device ring counter `[seq, finished_ctas]` for the spin all-reduce (graph-replayable).
     spin_seq: Vec<CudaSlice<u32>>,
@@ -451,6 +680,8 @@ pub struct TpEventBarrier {
     p2p: bool,
     /// Host-staged bf16 all-reduce state (used for large messages when `!p2p`).
     host_ar: Option<HostAr>,
+    /// Runtime-configurable spin strategy (`0 = auto`, `1 = 1stage_bf16`, `2 = 2stage_bf16`, `3 = 1stage_f32`).
+    spin_strategy: AtomicUsize,
     per_rank_seq: Vec<AtomicUsize>,
 }
 
@@ -476,31 +707,56 @@ impl TpEventBarrier {
             ]);
             per_rank_seq.push(AtomicUsize::new(0));
         }
+        let push_p2p = PushP2pShm::allocate(ctxs);
         let shm = PinnedRingShm::allocate(ctxs);
         let spin_seq = streams.iter().map(|s| s.alloc_zeros::<u32>(2)).collect::<Result<Vec<_>, _>>()?;
         for s in streams {
             s.synchronize()?;
         }
-        // Large messages use the host-staged bf16 path by default, even on P2P groups: measured on
-        // 4x A5000 under load, 54.5 MB all-reduce = 32.6 ms host-staged vs 46 ms P2P segmented
-        // (concurrent P2P tops out near 10 GB/s aggregate, pinned host DMA near 15 GB/s).
-        // `TLLM_AR_HOST=0` selects the P2P segmented path where every pair supports P2P.
         let p2p = all_pairs_p2p(ctxs);
         let want_host = !(p2p && std::env::var("TLLM_AR_HOST").is_ok_and(|v| v == "0"));
         let host_ar = if w > 1 && want_host && Self::seg_min() > 0 { HostAr::allocate(ctxs, streams) } else { None };
-        tracing::info!(world = w, p2p, host_ar = host_ar.is_some(), "tp all-reduce transports");
+        let init_strat = std::env::var("TLLM_AR_STRATEGY")
+            .ok()
+            .map(|s| Self::parse_strategy_code(&s))
+            .unwrap_or(0);
+        tracing::info!(
+            world = w,
+            p2p,
+            push_p2p = push_p2p.is_some(),
+            host_ar_cap = host_ar.as_ref().map(|h| h.cap).unwrap_or(0),
+            host_cpu = ar_host_cpu_enabled(),
+            bf16_spin = ar_bf16_enabled(),
+            "tp all-reduce transports"
+        );
         Ok(Self {
             ctxs: ctxs.to_vec(),
             streams: streams.to_vec(),
             ready,
             done,
             ring_events,
+            push_p2p,
             shm,
             spin_seq,
             p2p,
             host_ar,
+            spin_strategy: AtomicUsize::new(init_strat),
             per_rank_seq,
         })
+    }
+
+    fn parse_strategy_code(s: &str) -> usize {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1stage" | "1stage_bf16" | "oneshot" => 1,
+            "2stage" | "2stage_bf16" | "twoshot" => 2,
+            "f32" | "1stage_f32" => 3,
+            "off" | "none" | "false" | "ring" | "host" | "p2p" => 4,
+            _ => 0,
+        }
+    }
+
+    pub fn set_strategy(&self, s: &str) {
+        self.spin_strategy.store(Self::parse_strategy_code(s), Ordering::Relaxed);
     }
 
     #[inline]
@@ -508,9 +764,14 @@ impl TpEventBarrier {
         self.shm.is_some()
     }
 
-    /// `vLLM` `custom_all_reduce.cuh` single-kernel GPU-spinning 1-stage PCIe all-reduce:
-    /// Enqueues `custom_allreduce_1stage_f32` directly onto GPU `g`'s stream with **ZERO**
-    /// CPU `Barrier::wait()`, **ZERO** `cuEventRecord`, and **ZERO** `cuStreamWaitEvent`!
+    #[inline]
+    pub fn spin_enabled(&self) -> bool {
+        (self.push_p2p.is_some() || self.shm.is_some()) && self.spin_strategy.load(Ordering::Relaxed) != 4
+    }
+
+    /// `vLLM` `custom_all_reduce.cuh`-style single-kernel GPU-spinning 1-stage / 2-stage PCIe all-reduce:
+    /// Prefers Push-Only P2P BAR1 (`0` PCIe reads!) when peer access is enabled and `len <= 131_072`,
+    /// falling back to pinned-host 1-stage/2-stage BF16 spin for larger messages or non-P2P topologies.
     pub fn all_reduce_gpu_spin(
         &self,
         g: usize,
@@ -519,28 +780,102 @@ impl TpEventBarrier {
         own_buf: &mut CudaSlice<f32>,
         len: u32,
     ) -> Option<Result<()>> {
-        let shm = self.shm.as_ref()?;
         if w <= 1 || len == 0 {
             return Some(Ok(()));
         }
+        let strat = self.spin_strategy.load(Ordering::Relaxed);
+        if strat == 4 {
+            return None;
+        }
+        let use_bf16 = strat != 3 && ar_bf16_enabled();
+        let allow_2stage = strat != 1 && ar_2stage_enabled();
+        let force_2stage = strat == 2;
+        if use_bf16 {
+            if let Some(pp) = self.push_p2p.as_ref() {
+                let mut run_push = || -> Result<()> {
+                    let total = len as usize;
+                    let mut off = 0usize;
+                    while off < total {
+                        let chunk = (total - off).min(PUSH_P2P_MAX_FLOATS);
+                        if (force_2stage || (allow_2stage && w > 2 && chunk > 8192)) && chunk.is_multiple_of(w * 8) {
+                            k.custom_allreduce_push_2stage_bf16(
+                                own_buf,
+                                off as u32,
+                                &pp.ptrs,
+                                g as u32,
+                                w as u32,
+                                chunk as u32,
+                            )?;
+                        } else {
+                            k.custom_allreduce_push_1stage_bf16(
+                                own_buf,
+                                off as u32,
+                                &pp.ptrs,
+                                g as u32,
+                                w as u32,
+                                chunk as u32,
+                            )?;
+                        }
+                        off += chunk;
+                    }
+                    Ok(())
+                };
+                return Some(run_push());
+            }
+        }
+        let shm = self.shm.as_ref()?;
         let mut run = || -> Result<()> {
             let total = len as usize;
             let mut off = 0usize;
             while off < total {
                 let chunk = (total - off).min(SHM_SLOT_FLOATS);
-                k.custom_allreduce_1stage(
-                    own_buf,
-                    off as u32,
-                    &shm.dev_ptrs[0],
-                    shm.ready_dev_ptrs[0][g],
-                    shm.done_dev_ptrs[0][g],
-                    g as u32,
-                    w as u32,
-                    chunk as u32,
-                    &self.spin_seq[g],
-                    shm.slot_stride,
-                    (FLAG_SLOT_BYTES / 4) as u32,
-                )?;
+                let flag_stride = (FLAG_SLOT_BYTES / 4) as u32;
+                if !use_bf16 {
+                    k.custom_allreduce_1stage(
+                        own_buf,
+                        off as u32,
+                        &shm.dev_ptrs[0],
+                        shm.ready_dev_ptrs[0][g],
+                        shm.done_dev_ptrs[0][g],
+                        g as u32,
+                        w as u32,
+                        chunk as u32,
+                        &self.spin_seq[g],
+                        shm.slot_stride,
+                        flag_stride,
+                    )?;
+                } else if (force_2stage || (allow_2stage && w > 2 && chunk > 8192))
+                    && chunk <= SHM_SLOT_FLOATS
+                    && chunk.is_multiple_of(w * 8)
+                {
+                    k.custom_allreduce_2stage_bf16(
+                        own_buf,
+                        off as u32,
+                        &shm.dev_ptrs[0],
+                        shm.ready_dev_ptrs[0][g],
+                        shm.done_dev_ptrs[0][g],
+                        g as u32,
+                        w as u32,
+                        chunk as u32,
+                        &self.spin_seq[g],
+                        shm.slot_stride,
+                        flag_stride,
+                    )?;
+                } else {
+                    k.custom_allreduce_1stage_bf16(
+                        own_buf,
+                        off as u32,
+                        &shm.dev_ptrs[0],
+                        shm.ready_dev_ptrs[0][g],
+                        shm.done_dev_ptrs[0][g],
+                        g as u32,
+                        w as u32,
+                        chunk as u32,
+                        &self.spin_seq[g],
+                        shm.slot_stride,
+                        flag_stride,
+                    )?;
+                }
                 off += chunk;
             }
             Ok(())
@@ -549,14 +884,14 @@ impl TpEventBarrier {
     }
 
     /// Minimum all-reduce length (f32 elements) routed to [`Self::all_reduce_seg`] instead of the
-    /// host-pinned spin kernel. The pinned path reads every peer's full buffer back over PCIe from
-    /// host RAM, which is fine for decode-sized messages but collapses to ~0.2 GB/s for prefill
-    /// chunks (measured live: 3.6 s of all-reduce per 2048-token Glimmer TP4 chunk vs 1.3 s compute).
-    /// Default 1M elements keeps batched decode (`<= 64 x hidden`) on the barrier-free spin kernel.
-    /// `TLLM_AR_SEG_MIN` overrides (0 disables the segmented path).
+    /// GPU-spinning kernel. Default `SHM_SLOT_FLOATS` (`524_288`) keeps every decode/verify step
+    /// (`<= 64 x 8192`) in ONE single spin launch (`1stage_bf16` / `2stage_bf16`) and routes large
+    /// prefill chunks (`m >= 256`) to the 1-shot parallel host-SIMD reduction!
     pub fn seg_min() -> usize {
         static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *V.get_or_init(|| std::env::var("TLLM_AR_SEG_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 20))
+        *V.get_or_init(|| {
+            std::env::var("TLLM_AR_SEG_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(SHM_SLOT_FLOATS)
+        })
     }
 
     /// Copy-engine reduce-scatter + all-gather all-reduce for large messages (NCCL ring-style
@@ -655,14 +990,12 @@ impl TpEventBarrier {
         if n.is_multiple_of(32) && ar_q8_enabled() {
             return self.all_reduce_host_q8(ha, g, w, k, s, own, n, barrier);
         }
+        let cap = ha.cap;
+        let slots_per_p = w + 1;
         let mut guard = ha.scratch[g].lock().map_err(|_| anyhow::anyhow!("host all-reduce scratch poisoned"))?;
         let (send, recv) = &mut *guard;
         let sp = {
             let (p, _g) = send.device_ptr(s);
-            p
-        };
-        let rp = {
-            let (p, _g) = recv.device_ptr(s);
             p
         };
         let raw = s.cu_stream();
@@ -672,11 +1005,69 @@ impl TpEventBarrier {
             }
             Ok(())
         };
+        if ar_host_cpu_enabled() {
+            let mut off = 0usize;
+            while off < n {
+                let l = (n - off).min(cap);
+                let b = ha.parity[g].fetch_add(1, Ordering::Relaxed) & 1;
+                let slot = |r: usize| unsafe { (ha.host as *mut u16).add((b * slots_per_p + r) * cap) };
+                unsafe {
+                    let _ = cu::cuCtxSetCurrent(self.ctxs[g].cu_ctx());
+                }
+                k.ar_f32_to_bf16(send, own, off as u32, l as u32)?;
+                ck(unsafe { cu::cuMemcpyDtoHAsync_v2(slot(g).cast(), sp, l * 2, raw) }, "upload")?;
+                s.synchronize()?;
+                barrier.wait();
+                let i_a = (g * l) / w;
+                let i_b = ((g + 1) * l) / w;
+                let out_s = slot(w);
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                    let mut ptrs = [core::ptr::null::<u16>(); 8];
+                    for (p, slot_p) in ptrs.iter_mut().enumerate().take(w) {
+                        *slot_p = slot(p) as *const u16;
+                    }
+                    unsafe { reduce_bf16_slice_avx2(&ptrs[..w], out_s, i_a, i_b) };
+                } else {
+                    for idx in i_a..i_b {
+                        let mut sum = 0.0f32;
+                        for p in 0..w {
+                            sum += host_bf16_bits_to_f32(unsafe { *slot(p).add(idx) });
+                        }
+                        unsafe {
+                            *out_s.add(idx) = host_f32_to_bf16_bits(sum);
+                        }
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                for idx in i_a..i_b {
+                    let mut sum = 0.0f32;
+                    for p in 0..w {
+                        sum += host_bf16_bits_to_f32(unsafe { *slot(p).add(idx) });
+                    }
+                    unsafe {
+                        *out_s.add(idx) = host_f32_to_bf16_bits(sum);
+                    }
+                }
+                barrier.wait();
+                unsafe {
+                    let _ = cu::cuCtxSetCurrent(self.ctxs[g].cu_ctx());
+                }
+                ck(unsafe { cu::cuMemcpyHtoDAsync_v2(sp, out_s.cast(), l * 2, raw) }, "download")?;
+                k.ar_bf16_to_f32(own, off as u32, send, l as u32)?;
+                off += l;
+            }
+            return Ok(());
+        }
+        let rp = {
+            let (p, _g) = recv.device_ptr(s);
+            p
+        };
         let mut off = 0usize;
         while off < n {
-            let l = (n - off).min(HOST_AR_CAP);
+            let l = (n - off).min(cap);
             let b = ha.parity[g].fetch_add(1, Ordering::Relaxed) & 1;
-            let slot = |r: usize| unsafe { (ha.host as *mut u16).add((b * w + r) * HOST_AR_CAP) };
+            let slot = |r: usize| unsafe { (ha.host as *mut u16).add((b * slots_per_p + r) * cap) };
             let seg = l.div_ceil(w).next_multiple_of(64);
             let range = |p: usize| ((p * seg).min(l), ((p + 1) * seg).min(l));
             unsafe {
@@ -722,13 +1113,11 @@ impl TpEventBarrier {
         Ok(())
     }
 
-    /// [`Self::all_reduce_host`] with an int8 wire format (Q8_0-style: 32 int8 + one f32 scale per
-    /// block, 1.125 B/element vs bf16's 2). Large TP all-reduces run at the host-DMA ceiling
-    /// (~15 GB/s aggregate on 4x A5000), so 44% fewer bytes is 44% less time. Per-block int8 has
-    /// the same error scale as the per-32 activation quantization every W8A8 GEMM already applies.
-    /// Same three fences and parity double-buffering as the bf16 path. Byte layout of each host
-    /// slot / `send`: quants at 0, block scales at `HOST_AR_CAP`; `recv`: quants of peer `j` at
-    /// `j * m`, scales at `(w - 1) * seg_cap + j * (m / 32) * 4`. Needs `n % 32 == 0`.
+    /// 1-Shot Contiguous Parallel Host-SIMD Int8 All-Reduce (`1.125 B/elem` up + `1.125 B/elem` down):
+    /// When `ar_host_cpu_enabled()` (default), each GPU packs `[quants (0..l) | scales (l .. l + l/8)]`
+    /// contiguously and issues ONE `cuMemcpyDtoHAsync_v2`, the `w` CPU worker threads reduce `1/w`
+    /// of the blocks in host DDR4/DDR5 using auto-vectorized 32-lane FMA into `slot(w)`, and each GPU
+    /// downloads `slot(w)` in ONE contiguous `cuMemcpyHtoDAsync_v2`!
     #[allow(clippy::too_many_arguments)]
     fn all_reduce_host_q8(
         &self,
@@ -741,14 +1130,12 @@ impl TpEventBarrier {
         n: usize,
         barrier: &std::sync::Barrier,
     ) -> Result<()> {
+        let cap = ha.cap;
+        let slots_per_p = w + 1;
         let mut guard = ha.scratch[g].lock().map_err(|_| anyhow::anyhow!("host all-reduce scratch poisoned"))?;
         let (send, recv) = &mut *guard;
         let sp = {
             let (p, _g) = send.device_ptr(s);
-            p
-        };
-        let rp = {
-            let (p, _g) = recv.device_ptr(s);
             p
         };
         let raw = s.cu_stream();
@@ -758,14 +1145,94 @@ impl TpEventBarrier {
             }
             Ok(())
         };
-        let cap = HOST_AR_CAP; // byte offset of the scales inside a slot / `send`
-        let seg_cap = HOST_AR_CAP.div_ceil(w).next_multiple_of(64);
-        let rs = (w - 1) * seg_cap; // byte offset of the scales inside `recv`
+        if ar_host_cpu_enabled() {
+            let mut off = 0usize;
+            while off < n {
+                let l = (n - off).min(cap);
+                let q8_bytes = l + (l / 8); // contiguous `[l i8 quants | (l/32) f32 scales]`
+                let b = ha.parity[g].fetch_add(1, Ordering::Relaxed) & 1;
+                let slot = |r: usize| unsafe { (ha.host as *mut u8).add((b * slots_per_p + r) * cap * 2) };
+                unsafe {
+                    let _ = cu::cuCtxSetCurrent(self.ctxs[g].cu_ctx());
+                }
+                k.ar_f32_to_q8(send, l as u32, own, off as u32, l as u32)?;
+                ck(unsafe { cu::cuMemcpyDtoHAsync_v2(slot(g).cast(), sp, q8_bytes, raw) }, "upload q8")?;
+                s.synchronize()?;
+                barrier.wait();
+
+                let n_blks = l / 32;
+                let blk_a = (g * n_blks) / w;
+                let blk_b = ((g + 1) * n_blks) / w;
+                let out_s = slot(w);
+                #[cfg(target_arch = "x86_64")]
+                let used_avx2 =
+                    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
+                #[cfg(not(target_arch = "x86_64"))]
+                let used_avx2 = false;
+                if used_avx2 {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let mut ptrs = [core::ptr::null::<u8>(); 8];
+                        for (p, slot_p) in ptrs.iter_mut().enumerate().take(w) {
+                            *slot_p = slot(p) as *const u8;
+                        }
+                        unsafe { reduce_q8_blocks_avx2(&ptrs[..w], out_s, l, blk_a, blk_b) };
+                    }
+                } else {
+                    for bi in blk_a..blk_b {
+                        let mut acc = [0.0f32; 32];
+                        for p in 0..w {
+                            let ps_base = slot(p);
+                            let pq = unsafe { (ps_base as *const i8).add(bi * 32) };
+                            let d = unsafe { *(ps_base.add(l + bi * 4) as *const f32) };
+                            for (lane, a_lane) in acc.iter_mut().enumerate() {
+                                *a_lane += (unsafe { *pq.add(lane) } as f32) * d;
+                            }
+                        }
+                        let mut amax = 0.0f32;
+                        for &v in &acc {
+                            let av = v.abs();
+                            if av > amax {
+                                amax = av;
+                            }
+                        }
+                        let out_d = amax / 127.0;
+                        let inv_d = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                        unsafe {
+                            *(out_s.add(l + bi * 4) as *mut f32) = out_d;
+                            let oq = (out_s as *mut i8).add(bi * 32);
+                            for (lane, &v) in acc.iter().enumerate() {
+                                let sc = v * inv_d;
+                                let qi =
+                                    (if sc >= 0.0 { (sc + 0.5) as i32 } else { (sc - 0.5) as i32 }).clamp(-127, 127);
+                                *oq.add(lane) = qi as i8;
+                            }
+                        }
+                    }
+                }
+                barrier.wait();
+
+                unsafe {
+                    let _ = cu::cuCtxSetCurrent(self.ctxs[g].cu_ctx());
+                }
+                ck(unsafe { cu::cuMemcpyHtoDAsync_v2(sp, out_s.cast(), q8_bytes, raw) }, "download q8")?;
+                k.ar_q8_to_f32(own, off as u32, send, l as u32, l as u32)?;
+                off += l;
+            }
+            return Ok(());
+        }
+
+        let rp = {
+            let (p, _g) = recv.device_ptr(s);
+            p
+        };
+        let seg_cap = cap.div_ceil(w).next_multiple_of(64);
+        let rs = (w - 1) * seg_cap;
         let mut off = 0usize;
         while off < n {
-            let l = (n - off).min(HOST_AR_CAP);
+            let l = (n - off).min(cap);
             let b = ha.parity[g].fetch_add(1, Ordering::Relaxed) & 1;
-            let slot = |r: usize| unsafe { (ha.host as *mut u8).add((b * w + r) * HOST_AR_CAP * 2) };
+            let slot = |r: usize| unsafe { (ha.host as *mut u8).add((b * slots_per_p + r) * cap * 2) };
             let seg = l.div_ceil(w).next_multiple_of(64);
             let range = |p: usize| ((p * seg).min(l), ((p + 1) * seg).min(l));
             unsafe {
@@ -994,12 +1461,174 @@ impl TpEventBarrier {
     }
 }
 
+#[derive(Default)]
+struct TpWorkerState {
+    gen: u64,
+    done_gen: u64,
+    stop: bool,
+    data: usize,
+    call: Option<unsafe fn(usize, usize)>,
+}
+
+struct TpWorkerSlot {
+    mu: std::sync::Mutex<TpWorkerState>,
+    cv_work: std::sync::Condvar,
+    cv_done: std::sync::Condvar,
+}
+
+/// Persistent CUDA-context-bound fork-join worker pool (`w - 1` background OS threads + rank `0`
+/// inline on the caller thread). Eliminates `pthread_create` / `pthread_join` overhead on every
+/// TP decode and MTP step while safely executing stack-borrowing closures via an unwind-safe
+/// `Drop` join guard!
+pub struct TpScopePool {
+    ctxs: Vec<Arc<CudaContext>>,
+    slots: Vec<Arc<TpWorkerSlot>>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+    dispatch_lock: std::sync::Mutex<()>,
+}
+
+impl TpScopePool {
+    fn new(ctxs: &[Arc<CudaContext>]) -> Self {
+        let w = ctxs.len();
+        let mut slots = Vec::with_capacity(w.saturating_sub(1));
+        let mut handles = Vec::with_capacity(w.saturating_sub(1));
+        for (idx, ctx) in ctxs.iter().enumerate().skip(1) {
+            let slot = Arc::new(TpWorkerSlot {
+                mu: std::sync::Mutex::new(TpWorkerState::default()),
+                cv_work: std::sync::Condvar::new(),
+                cv_done: std::sync::Condvar::new(),
+            });
+            let slot_w = slot.clone();
+            let ctx_w = ctx.clone();
+            let hdl = std::thread::Builder::new()
+                .name(format!("tllm-tp-{idx}"))
+                .spawn(move || {
+                    unsafe {
+                        let _ = cu::cuCtxSetCurrent(ctx_w.cu_ctx());
+                    }
+                    let mut last_gen = 0u64;
+                    loop {
+                        let (target_gen, data, call) = {
+                            let mut st = slot_w.mu.lock().unwrap();
+                            while st.gen == last_gen && !st.stop {
+                                st = slot_w.cv_work.wait(st).unwrap();
+                            }
+                            if st.stop {
+                                return;
+                            }
+                            last_gen = st.gen;
+                            (last_gen, st.data, st.call.unwrap())
+                        };
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                            call(data, idx);
+                        }));
+                        let mut st = slot_w.mu.lock().unwrap();
+                        st.done_gen = target_gen;
+                        slot_w.cv_done.notify_one();
+                    }
+                })
+                .expect("spawn persistent TP worker thread");
+            slots.push(slot);
+            handles.push(hdl);
+        }
+        Self { ctxs: ctxs.to_vec(), slots, handles, dispatch_lock: std::sync::Mutex::new(()) }
+    }
+
+    pub fn parallel_for<R, F>(&self, body: F) -> Result<Vec<R>>
+    where
+        R: Send,
+        F: Fn(usize) -> Result<R> + Sync,
+    {
+        let w = self.ctxs.len();
+        if w == 0 {
+            return Ok(Vec::new());
+        }
+        unsafe {
+            let _ = cu::cuCtxSetCurrent(self.ctxs[0].cu_ctx());
+        }
+        if w == 1 {
+            return Ok(vec![body(0)?]);
+        }
+        let _serial = self.dispatch_lock.lock().unwrap();
+        struct CallCtx<'a, R, F> {
+            body: &'a F,
+            out: Vec<std::sync::Mutex<Option<std::thread::Result<Result<R>>>>>,
+        }
+        unsafe fn trampoline<R: Send, F: Fn(usize) -> Result<R> + Sync>(data: usize, gi: usize) {
+            let ctx = &*(data as *const CallCtx<'_, R, F>);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (ctx.body)(gi)));
+            *ctx.out[gi].lock().unwrap() = Some(res);
+        }
+        let call_ctx = CallCtx {
+            body: &body,
+            out: (0..w).map(|_| std::sync::Mutex::new(None)).collect(),
+        };
+        let data_ptr = (&call_ctx as *const CallCtx<'_, R, F>) as usize;
+
+        struct JoinGuard<'a> {
+            slots: &'a [Arc<TpWorkerSlot>],
+            targets: Vec<u64>,
+        }
+        impl Drop for JoinGuard<'_> {
+            fn drop(&mut self) {
+                for (slot, &tgt) in self.slots.iter().zip(&self.targets) {
+                    if tgt == 0 {
+                        continue;
+                    }
+                    let mut st = slot.mu.lock().unwrap();
+                    while st.done_gen < tgt {
+                        st = slot.cv_done.wait(st).unwrap();
+                    }
+                }
+            }
+        }
+        let mut guard = JoinGuard { slots: &self.slots, targets: vec![0u64; self.slots.len()] };
+        for (i, slot) in self.slots.iter().enumerate() {
+            let mut st = slot.mu.lock().unwrap();
+            let next_g = st.gen + 1;
+            st.data = data_ptr;
+            st.call = Some(trampoline::<R, F>);
+            st.gen = next_g;
+            guard.targets[i] = next_g;
+            slot.cv_work.notify_one();
+        }
+        let r0 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(0)));
+        *call_ctx.out[0].lock().unwrap() = Some(r0);
+        drop(guard);
+
+        let mut results = Vec::with_capacity(w);
+        for (gi, m) in call_ctx.out.into_iter().enumerate() {
+            match m.into_inner().unwrap() {
+                Some(Ok(Ok(v))) => results.push(v),
+                Some(Ok(Err(e))) => return Err(e),
+                Some(Err(_)) => bail!("TP worker {gi} panicked"),
+                None => bail!("TP worker {gi} produced no result"),
+            }
+        }
+        Ok(results)
+    }
+}
+
+impl Drop for TpScopePool {
+    fn drop(&mut self) {
+        for slot in &self.slots {
+            let mut st = slot.mu.lock().unwrap();
+            st.stop = true;
+            slot.cv_work.notify_one();
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
 /// A set of GPUs cooperating on one model (`world >= 1`). `g`-indexed vectors are per-GPU.
 pub struct TpGroup {
     pub ctxs: Vec<Arc<CudaContext>>,
     pub streams: Vec<Arc<CudaStream>>,
     pub kernels: Vec<Kernels>,
     pub events: Arc<TpEventBarrier>,
+    pub pool: Arc<TpScopePool>,
     /// Reusable per-GPU receive scratch for all_reduce, grown on demand (avoids a cudaMalloc
     /// per collective — 100+ per decode token).
     recv: std::cell::RefCell<Vec<CudaSlice<f32>>>,
@@ -1036,16 +1665,27 @@ impl TpGroup {
             ctxs.push(ctx);
         }
         let events = Arc::new(TpEventBarrier::new(&ctxs, &streams)?);
+        let pool = Arc::new(TpScopePool::new(&ctxs));
         let grp = TpGroup {
             ctxs,
             streams,
             kernels,
             events,
+            pool,
             recv: std::cell::RefCell::new(Vec::new()),
             acc: std::cell::RefCell::new(Vec::new()),
         };
         grp.enable_peer_access();
         Ok(grp)
+    }
+
+    #[inline]
+    pub fn parallel_for<R, F>(&self, body: F) -> Result<Vec<R>>
+    where
+        R: Send,
+        F: Fn(usize) -> Result<R> + Sync,
+    {
+        self.pool.parallel_for(body)
     }
 
     pub fn world(&self) -> usize {

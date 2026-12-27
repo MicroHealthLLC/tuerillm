@@ -97,7 +97,8 @@ enum Cmd {
     Top(ops_cli::TopArgs),
     /// Benchmark TTFT, ITL, and multi-user tokens/sec across concurrency levels
     Bench(ops_cli::BenchArgs),
-    /// Chat with a model on a running server
+    /// Chat interactively with a model on a running server (`tuerillm run` / `tuerillm chat`)
+    #[command(visible_alias = "chat")]
     Run(RunArgs),
     /// Print shell completions (bash, zsh, fish, powershell, elvish)
     Completions { shell: clap_complete::Shell },
@@ -129,28 +130,55 @@ pub struct ServeArgs {
     /// Parallel placement strategy: auto | dp | tp | pp | ep (or e.g. `tp4`, `dp2`)
     #[arg(long)]
     pub parallel: Option<String>,
-    /// vLLM alias: pin tensor-parallel degree (`--tensor-parallel-size` / `--tp`)
-    #[arg(long = "tensor-parallel-size", visible_alias = "tp")]
+    /// vLLM / SGLang alias: pin tensor-parallel degree (`--tensor-parallel-size` / `--tp` / `--tp-size`)
+    #[arg(long = "tensor-parallel-size", visible_aliases = ["tp", "tp-size"])]
     pub tensor_parallel_size: Option<usize>,
-    /// vLLM alias: pin data-parallel replica count (`--data-parallel-size` / `--dp`)
-    #[arg(long = "data-parallel-size", visible_alias = "dp")]
+    /// vLLM / SGLang alias: pin data-parallel replica count (`--data-parallel-size` / `--dp` / `--dp-size`)
+    #[arg(long = "data-parallel-size", visible_aliases = ["dp", "dp-size"])]
     pub data_parallel_size: Option<usize>,
-    /// vLLM alias: GPU free-memory fraction (`0.1..=0.99`)
-    #[arg(long = "gpu-memory-utilization")]
+    /// vLLM / SGLang alias: pin expert-parallel degree (`--expert-parallel-size` / `--ep` / `--ep-size`)
+    #[arg(long = "expert-parallel-size", visible_aliases = ["ep", "ep-size"])]
+    pub expert_parallel_size: Option<usize>,
+    /// vLLM / SGLang alias: pin pipeline-parallel stages (`--pipeline-parallel-size` / `--pp` / `--pp-size`)
+    #[arg(long = "pipeline-parallel-size", visible_aliases = ["pp", "pp-size"])]
+    pub pipeline_parallel_size: Option<usize>,
+    /// vLLM / SGLang alias: GPU free-memory fraction (`0.1..=0.99`; `--gpu-memory-utilization` / `--mem-fraction-static` / `--gpu-memory-fraction`)
+    #[arg(long = "gpu-memory-utilization", visible_aliases = ["mem-fraction-static", "gpu-memory-fraction"])]
     pub gpu_memory_utilization: Option<f64>,
-    /// vLLM alias: default/max context length per sequence
-    #[arg(long = "max-model-len", visible_alias = "context")]
+    /// vLLM / SGLang alias: default/max context length per sequence (`--max-model-len` / `--context-length` / `--context`; `0` = model max)
+    #[arg(long = "max-model-len", visible_aliases = ["context", "context-length"])]
     pub max_model_len: Option<u32>,
-    /// vLLM alias: max concurrent sequences per replica
-    #[arg(long = "max-num-seqs")]
+    /// Maximize context window to the model's full native `context_length` (e.g. 1M / 128K)
+    #[arg(long = "max-context")]
+    pub max_context: bool,
+    /// vLLM / SGLang alias: max concurrent sequences per replica (`--max-num-seqs` / `--max-running-requests`)
+    #[arg(long = "max-num-seqs", visible_alias = "max-running-requests")]
     pub max_num_seqs: Option<u32>,
-    /// vLLM alias: max batched tokens per scheduler step
-    #[arg(long = "max-num-batched-tokens")]
+    /// vLLM / SGLang alias: max batched tokens per scheduler step (`--max-num-batched-tokens` / `--max-prefill-tokens`)
+    #[arg(long = "max-num-batched-tokens", visible_alias = "max-prefill-tokens")]
     pub max_num_batched_tokens: Option<u32>,
-    /// KV cache dtype (`auto`, `f16`, `bf16`, `fp8`)
+    /// SGLang / vLLM alias: tokens per prefill forward slice (`--chunked-prefill-size`)
+    #[arg(long = "chunked-prefill-size")]
+    pub chunked_prefill_size: Option<u32>,
+    /// vLLM compatibility flag: enable chunked prefill (enabled by default)
+    #[arg(long = "enable-chunked-prefill")]
+    pub enable_chunked_prefill: bool,
+    /// vLLM compatibility flag: disable chunked prefill alongside active decodes
+    #[arg(long = "no-enable-chunked-prefill", visible_alias = "disable-mixed-chunk")]
+    pub no_enable_chunked_prefill: bool,
+    /// SGLang alias: allow prefill chunks in the same step as active decodes
+    #[arg(long = "enable-mixed-chunk")]
+    pub enable_mixed_chunk: bool,
+    /// SGLang / vLLM queue scheduling policy (`fair`, `fcfs`, `lpm`)
+    #[arg(long = "schedule-policy")]
+    pub schedule_policy: Option<String>,
+    /// KV cache dtype (`auto`, `f16`/`fp16`, `bf16`, `fp8`/`fp8_e4m3`)
     #[arg(long = "kv-cache-dtype")]
     pub kv_cache_dtype: Option<String>,
-    /// In-Situ Quantization for F32/BF16/F16 weights at load (`none`, `q8_0`, `q4_0`; vLLM `--quantization` alias)
+    /// vLLM alias: tokens per physical KV cache page (`--block-size`)
+    #[arg(long = "block-size")]
+    pub block_size: Option<u32>,
+    /// In-Situ Quantization for F32/BF16/F16 weights at load (`none`, `q8_0`, `q4_k`, `q4_0`; vLLM `--quantization` alias)
     #[arg(long = "isq", visible_alias = "quantization")]
     pub isq: Option<String>,
     /// Quantization floor policy (`warn`, `strict`, `allow`)
@@ -162,15 +190,51 @@ pub struct ServeArgs {
     /// Enable automatic prefix caching (`--enable-prefix-caching`)
     #[arg(long = "enable-prefix-caching")]
     pub enable_prefix_caching: bool,
-    /// Disable automatic prefix caching (`--no-enable-prefix-caching`)
-    #[arg(long = "no-enable-prefix-caching")]
+    /// Disable automatic prefix caching (`--no-enable-prefix-caching` / `--disable-radix-cache`)
+    #[arg(long = "no-enable-prefix-caching", visible_alias = "disable-radix-cache")]
     pub no_enable_prefix_caching: bool,
-    /// Speculative decoding mode (`auto`, `off`, `mtp`, `draft`, `dflash`, `ngram`)
-    #[arg(long = "speculative")]
+    /// vLLM / SGLang alias: disable CUDA graphs and run eager kernel launches (`--enforce-eager` / `--disable-cuda-graph`)
+    #[arg(long = "enforce-eager", visible_alias = "disable-cuda-graph")]
+    pub enforce_eager: bool,
+    /// SGLang / vLLM alias: largest decode batch size captured into CUDA graphs (`--cuda-graph-max-bs`)
+    #[arg(long = "cuda-graph-max-bs", visible_alias = "max-seq-len-to-capture")]
+    pub cuda_graph_max_bs: Option<u32>,
+    /// Tensor-parallel collective strategy (`auto`, `shm`, `host`, `p2p`, `ring`, `off`)
+    #[arg(long = "allreduce-strategy")]
+    pub allreduce_strategy: Option<String>,
+    /// vLLM alias: disable custom shared-memory spin all-reduce (`--disable-custom-all-reduce`)
+    #[arg(long = "disable-custom-all-reduce")]
+    pub disable_custom_all_reduce: bool,
+    /// Speculative decoding mode (`auto`, `off`, `mtp`, `draft`, `dflash`/`eagle3`, `ngram`; SGLang `--speculative-algorithm`)
+    #[arg(long = "speculative", visible_alias = "speculative-algorithm")]
     pub speculative: Option<String>,
-    /// Number of speculative draft tokens (`--num-speculative-tokens`)
-    #[arg(long = "num-speculative-tokens", visible_alias = "spec-tokens")]
+    /// vLLM JSON speculative config (`--speculative-config '{"method":"dflash","num_speculative_tokens":15}'`)
+    #[arg(long = "speculative-config")]
+    pub speculative_config: Option<String>,
+    /// Explicit speculative draft / EAGLE / MTP model path or HF ref (`--speculative-model` / `--speculative-draft-model-path`)
+    #[arg(long = "speculative-model", visible_alias = "speculative-draft-model-path")]
+    pub speculative_model: Option<String>,
+    /// Number of speculative draft tokens (`--num-speculative-tokens` / `--spec-tokens` / `--speculative-num-steps`)
+    #[arg(long = "num-speculative-tokens", visible_aliases = ["spec-tokens", "speculative-num-steps"])]
     pub spec_tokens: Option<u32>,
+    /// Largest concurrent decode batch size that runs speculative rounds (`--spec-max-batch`)
+    #[arg(long = "spec-max-batch")]
+    pub spec_max_batch: Option<u32>,
+    /// Optional Jinja chat template file override (`--chat-template`)
+    #[arg(long = "chat-template")]
+    pub chat_template: Option<PathBuf>,
+    /// vLLM compatibility flag: weight/compute dtype hint (`auto`, `bfloat16`, `float16`, `float32`)
+    #[arg(long = "dtype")]
+    pub dtype: Option<String>,
+    /// vLLM compatibility flags (native tool/reasoning parsers are automatic in TueriLLM)
+    #[arg(long = "enable-auto-tool-choice")]
+    pub enable_auto_tool_choice: bool,
+    #[arg(long = "tool-call-parser")]
+    pub tool_call_parser: Option<String>,
+    #[arg(long = "reasoning-parser")]
+    pub reasoning_parser: Option<String>,
+    #[arg(long = "no-enable-log-requests", visible_alias = "disable-log-requests")]
+    pub no_enable_log_requests: bool,
     /// Native HTTPS/TLS PEM certificate chain file
     #[arg(long = "tls-cert")]
     pub tls_cert: Option<String>,

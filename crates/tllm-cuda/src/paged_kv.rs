@@ -61,7 +61,9 @@ pub struct PagedKvPool {
 }
 
 impl PagedKvPool {
-    /// Allocate a physical paged KV pool for `n_layers` (each layer `il` has `kv_dims[il] = n_kv_heads * head_dim`).
+    /// Allocate a physical paged KV pool for `n_layers` (each layer `il` has `kv_dims[il] = n_kv_heads * head_dim`),
+    /// plus 1 extra reserved sink block (`block_id == num_blocks`) so padded rows in bucketed
+    /// batched CUDA graphs (`bi >= b`, `seq_len = 0`) can write K/V safely without touching live pages.
     pub fn allocate(
         stream: &Arc<CudaStream>,
         num_blocks: usize,
@@ -69,15 +71,29 @@ impl PagedKvPool {
         kv_dims: Vec<usize>,
         dtype: KvDtype,
     ) -> Result<Self> {
+        let logical_blocks = num_blocks.max(1);
+        let phys_blocks = logical_blocks + 1;
         let bpe = dtype.bytes_per_elem();
         let mut k_pools = Vec::with_capacity(kv_dims.len());
         let mut v_pools = Vec::with_capacity(kv_dims.len());
         for &kv_dim in &kv_dims {
-            let bytes = num_blocks.max(1) * block_size * kv_dim * bpe;
+            let bytes = phys_blocks * block_size * kv_dim * bpe;
             k_pools.push(stream.alloc_zeros::<u8>(bytes)?);
             v_pools.push(stream.alloc_zeros::<u8>(bytes)?);
         }
-        Ok(Self { num_blocks: num_blocks.max(1), block_size, dtype, k_pools, v_pools, kv_dims })
+        Ok(Self { num_blocks: logical_blocks, block_size, dtype, k_pools, v_pools, kv_dims })
+    }
+
+    /// Reserved physical block ID (`== num_blocks`) never handed out by `BlockManager`.
+    #[inline]
+    pub fn sink_block(&self) -> u32 {
+        self.num_blocks as u32
+    }
+
+    /// Reserved physical token slot (`sink_block * block_size`) for padded rows in bucketed CUDA graphs.
+    #[inline]
+    pub fn sink_slot(&self) -> u32 {
+        (self.num_blocks * self.block_size) as u32
     }
 
     /// Build the physical token-slot index vector (`block_id * block_size + offset`) for `len` tokens

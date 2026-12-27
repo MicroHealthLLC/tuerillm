@@ -654,8 +654,7 @@ pub fn mock_runtime(name: &str, kind: ModelKind, replicas: usize) -> ModelRuntim
                     max_batch_tokens: 8192,
                     max_seqs: 256,
                     prefix_cache: true,
-                    ngram_spec_tokens: 0,
-                    model_spec_tokens: 0,
+                    ..Default::default()
                 },
                 &format!("{name}-{i}"),
             )
