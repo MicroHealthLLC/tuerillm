@@ -1003,6 +1003,11 @@ impl MuseGlimmerTpBackend {
             .unwrap_or(4 << 30);
         let budget_per_gpu = min_free.saturating_sub(1382 << 20);
         let num_blocks = ((budget_per_gpu as usize) / bytes_per_block_per_gpu.max(1)).clamp(64, 524_288);
+        // `TLLM_KV_BLOCKS` caps the pool (test hook: forces KV-full preemption on small runs).
+        let num_blocks = std::env::var("TLLM_KV_BLOCKS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(num_blocks, |cap| num_blocks.min(cap.max(64)));
         let mut pools = Vec::with_capacity(self.world);
         for gi in 0..self.world {
             pools.push(PagedKvPool::allocate(&self.tp.streams[gi], num_blocks, block_size, kv_dims.clone(), kv_dtype)?);
@@ -1953,6 +1958,12 @@ impl MuseGlimmerTpBackend {
             if flat_bt.len() > self.decode_bufs[gi].btable_1.len() {
                 self.decode_bufs[gi].btable_1 =
                     self.tp.streams[gi].alloc_zeros::<u32>(flat_bt.len().next_power_of_two())?;
+                // The t_n = 1 decode graph baked the old `btable_1` address into its attention
+                // node; replaying it would read freed memory (live: garbage output, then
+                // CUDA_ERROR_ILLEGAL_ADDRESS once the pool trimmed the old allocation). Recapture.
+                if let Some(cap) = self.decode_bufs[gi].cap.as_mut() {
+                    cap.graph = None;
+                }
             }
         }
 

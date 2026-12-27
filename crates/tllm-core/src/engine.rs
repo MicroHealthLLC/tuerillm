@@ -345,6 +345,35 @@ impl StepProfile {
     }
 }
 
+/// A device error that leaves the CUDA context unusable (every later launch fails with the same
+/// error). Serving on would turn the pod into a black hole that still passes `/readyz`, so the
+/// engine exits the process and lets the supervisor (Kubernetes) restart it on a fresh context.
+pub fn is_sticky_device_error(msg: &str) -> bool {
+    const STICKY: [&str; 8] = [
+        "CUDA_ERROR_ILLEGAL_ADDRESS",
+        "CUDA_ERROR_LAUNCH_FAILED",
+        "CUDA_ERROR_ILLEGAL_INSTRUCTION",
+        "CUDA_ERROR_MISALIGNED_ADDRESS",
+        "CUDA_ERROR_INVALID_ADDRESS_SPACE",
+        "CUDA_ERROR_INVALID_PC",
+        "CUDA_ERROR_HARDWARE_STACK_ERROR",
+        "CUDA_ERROR_ECC_UNCORRECTABLE",
+    ];
+    STICKY.iter().any(|s| msg.contains(s))
+}
+
+fn exit_on_sticky_device_error(what: &str, e: &anyhow::Error) {
+    let msg = format!("{e:#}");
+    if is_sticky_device_error(&msg) {
+        tracing::error!(
+            "{what}: unrecoverable device error ({msg}); exiting so the supervisor restarts on a fresh CUDA context"
+        );
+        // Give the log line and in-flight error events a moment to flush.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::process::exit(70);
+    }
+}
+
 /// Start the engine thread for a backend.
 pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> EngineHandle {
     let info = backend.info();
@@ -538,6 +567,7 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                                 sched.finish(it.seq);
                                 backend.release(it.seq);
                             }
+                            exit_on_sticky_device_error("forward", &e);
                             Vec::new()
                         }
                     }
@@ -565,6 +595,7 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                                 sched.finish(it.seq);
                                 backend.release(it.seq);
                             }
+                            exit_on_sticky_device_error("forward", &e);
                             Vec::new()
                         }
                     }
@@ -693,7 +724,10 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                                     stop = c.tokens.last().is_some_and(|t| c.req.stop_token_ids.contains(t));
                                     spec_rounds += 1;
                                 }
-                                _ => {
+                                other => {
+                                    if let Err(e) = &other {
+                                        exit_on_sticky_device_error("verify_draft", e);
+                                    }
                                     let _ = sched.kv.truncate(it.seq, base_len);
                                     backend.truncate_seq(it.seq, base_len - 1);
                                     break;
@@ -743,7 +777,10 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                                     stop = c.tokens.last().is_some_and(|t| c.req.stop_token_ids.contains(t));
                                     spec_rounds += 1;
                                 }
-                                _ => {
+                                other => {
+                                    if let Err(e) = &other {
+                                        exit_on_sticky_device_error("verify_draft", e);
+                                    }
                                     let _ = sched.kv.truncate(it.seq, base_len);
                                     backend.truncate_seq(it.seq, base_len - 1);
                                     break;
