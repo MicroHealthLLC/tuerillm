@@ -56,6 +56,10 @@ fn main() -> Result<()> {
     let k = Kernels::load(&ctx)?;
     let s = k.stream().clone();
     let gm = GroupedMoe::for_stream(&s)?;
+    for (n, r, o) in gm.info() {
+        println!("{n}: {r} regs, {o} CTA/SM");
+    }
+    let stages: u32 = std::env::var("STAGES").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
     let (ei, ef) = match std::env::var("MODEL").as_deref() {
         Ok("nano") => (768usize, 4096usize),
         _ => (1536, 7168),
@@ -301,7 +305,7 @@ fn main() -> Result<()> {
                     n_active: &mut n_active,
                     inter_act: &mut inter_act,
                 };
-                gm.forward(&s, &mut out, &z_dev, &ids_dev, &w_dev, &up_ptrs, None, &dn_ptrs, &shape, b, bufs)
+                gm.forward_stages(&s, &mut out, &z_dev, &ids_dev, &w_dev, &up_ptrs, None, &dn_ptrs, &shape, b, bufs, stages)
             };
             let t = time(&mut run)?;
             run()?;

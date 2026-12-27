@@ -11,7 +11,7 @@
 //! 4090D at the Flash shape: they ran at the same speed for Q8_0 and MXFP4 (~350 GB/s), i.e. they
 //! were bound by the per-row activation reloads and the short dependent chains of a one-row
 //! warp, not by weight bytes. Here, as in mmvq, a lane owns K-blocks and keeps the activations
-//! of its block for all tokens of the group in registers, while a warp walks `RW` rows at once
+//! of its block for all tokens of the group in registers, while a lane walks `RPL` rows at once
 //! with every weight load issued before any math (deep memory-level parallelism):
 //! * weight blocks are read straight from global with aligned `ld.global.nc.u32` + funnel
 //!   shifts (17-byte MXFP4 / 34-byte Q8_0 blocks are not vector-aligned), no smem staging;
@@ -222,29 +222,49 @@ unsafe fn next_expert(active: *const u32, i: usize, n_active: usize) -> Option<u
     if i < n_active { Some(*active.add(i) as usize) } else { None }
 }
 
-/// Accumulate `RW` rows x `tc` tokens over K-blocks `[kb0, kb1)` (lane-strided) for one warp.
-/// `rows0` = first row, `n_rows` bound; activations at `xs[t] + kb * 40`.
+/// Sum over the `LPR` lanes of a lane group (butterfly within aligned groups of `LPR`).
 #[inline(always)]
-unsafe fn warp_rows_dot<const MX: bool, const RW: usize>(
+unsafe fn group_sum<const LPR: usize>(v: f32) -> f32 {
+    let mut acc = v;
+    let mut off = (LPR / 2) as u32;
+    while off > 0 {
+        let o: u32;
+        core::arch::asm!(
+            "shfl.sync.bfly.b32 {o}, {a}, {d}, 0x1f, 0xffffffff;",
+            o = out(reg32) o, a = in(reg32) acc.to_bits(), d = in(reg32) off,
+        );
+        acc += f32::from_bits(o);
+        off >>= 1;
+    }
+    acc
+}
+
+/// One lane's share of a warp tile: rows `row0 .. row0 + RPL` (its lane group's rows), K-blocks
+/// `kb0 + li, kb0 + li + LPR, ...` below `kb1` (`li` = lane within its `LPR`-lane group), for
+/// `tc <= TP` tokens whose `ActQ8` rows start at `xs[t]`. All `RPL` weight loads of a step are
+/// issued before any math; the token activations of the step's block stay in registers.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn lane_rows_dot<const MX: bool, const LPR: usize, const RPL: usize>(
     w: usize,
     w_end: usize,
     row_bytes: usize,
-    rows0: usize,
+    row0: usize,
     n_rows: usize,
     xs: &[usize; TP],
     tc: usize,
     kb0: usize,
     kb1: usize,
-    lane: usize,
-    acc: &mut [[f32; TP]; RW],
+    li: usize,
+    acc: &mut [[f32; TP]; RPL],
 ) {
     let bb = if MX { 17usize } else { 34usize };
-    let mut kb = kb0 + lane;
+    let mut kb = kb0 + li;
     while kb < kb1 {
-        let mut raw = [RawBlk { w: [0; 9], sh: 0 }; RW];
-        mg_unroll!(r < RW => {
-            if rows0 + r < n_rows {
-                raw[r] = load_blk::<MX>(w + (rows0 + r) * row_bytes + kb * bb, w_end);
+        let mut raw = [RawBlk { w: [0; 9], sh: 0 }; RPL];
+        mg_unroll!(r < RPL => {
+            if row0 + r < n_rows {
+                raw[r] = load_blk::<MX>(w + (row0 + r) * row_bytes + kb * bb, w_end);
             }
         });
         let mut xa = [ActBlk { d: 0.0, q: [0; 8] }; TP];
@@ -253,7 +273,7 @@ unsafe fn warp_rows_dot<const MX: bool, const RW: usize>(
                 xa[t] = load_act(xs[t] + kb * 40);
             }
         });
-        mg_unroll!(r < RW => {
+        mg_unroll!(r < RPL => {
             let (dw, q) = decode_blk::<MX>(&raw[r]);
             mg_unroll!(t < TP => {
                 if t < tc {
@@ -262,16 +282,18 @@ unsafe fn warp_rows_dot<const MX: bool, const RW: usize>(
                 }
             });
         });
-        kb += 32;
+        kb += LPR;
     }
 }
 
 /// Up (+gate) projection + activation + `ActQ8` quantization of the intermediate.
-/// `block = (32 * (32 / RW), 1, 1)`, `grid = (n_ff / 32, rows_y, 1)`; `n_in % 32 == 0`,
-/// `n_ff % 32 == 0`. Writes `inter_act[pair * (n_ff / 32) + blockIdx.x]`.
+/// A warp = `32 / LPR` lane groups x `RPL` rows; `LPR / RPL` warps cover the CTA's 32 rows.
+/// `block = (32 * LPR / RPL, 1, 1)`, `grid = (n_ff / 32, rows_y, 1)`; `n_in % (32 * LPR) == 0`
+/// is not required (tails are lane-masked), `n_ff % 32 == 0` is.
+/// Writes `inter_act[pair * (n_ff / 32) + blockIdx.x]`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn up_body<const MX: bool, const GATE: bool, const RW: usize>(
+unsafe fn up_body<const MX: bool, const GATE: bool, const LPR: usize, const RPL: usize>(
     smem: u32,
     inter_act: *mut u8,
     z_act: *const u8,
@@ -290,13 +312,16 @@ unsafe fn up_body<const MX: bool, const GATE: bool, const RW: usize>(
     let tid = _thread_idx_x() as usize;
     let warp = tid >> 5;
     let lane = tid & 31;
+    let li = lane % LPR;
+    // Row of this lane group within the CTA tile.
+    let rloc = (warp * (32 / LPR) + lane / LPR) * RPL;
     let nblk = (n_in >> 5) as usize;
     let nblk_ff = (n_ff >> 5) as usize;
     let bb = if MX { 17usize } else { 34usize };
     let row_bytes = nblk * bb;
     let w_bytes = n_ff as usize * row_bytes;
     let bx = _block_idx_x() as usize;
-    let rows0 = bx * CTA_ROWS + warp * RW;
+    let row0 = bx * CTA_ROWS + rloc;
     let na = *n_active as usize;
     let gy = _grid_dim_y() as usize;
     let mut yi = _block_idx_y() as usize;
@@ -317,37 +342,37 @@ unsafe fn up_body<const MX: bool, const GATE: bool, const RW: usize>(
                     xs[t] = z_act as usize + (prs[t] / top_k) as usize * nblk * 40;
                 }
             });
-            let mut au = [[0.0f32; TP]; RW];
-            warp_rows_dot::<MX, RW>(u_w, u_w + w_bytes, row_bytes, rows0, n_ff as usize, &xs, tc, 0, nblk, lane, &mut au);
-            let mut ag = [[0.0f32; TP]; RW];
+            let mut au = [[0.0f32; TP]; RPL];
+            lane_rows_dot::<MX, LPR, RPL>(u_w, u_w + w_bytes, row_bytes, row0, n_ff as usize, &xs, tc, 0, nblk, li, &mut au);
+            let mut ag = [[0.0f32; TP]; RPL];
             if GATE {
-                warp_rows_dot::<MX, RW>(
+                lane_rows_dot::<MX, LPR, RPL>(
                     g_w,
                     g_w + w_bytes,
                     row_bytes,
-                    rows0,
+                    row0,
                     n_ff as usize,
                     &xs,
                     tc,
                     0,
                     nblk,
-                    lane,
+                    li,
                     &mut ag,
                 );
             }
-            // Reduce, activate, stage `[t][row]` in smem.
-            mg_unroll!(r < RW => {
+            // Reduce over the lane group, activate, stage `[t][row]` in smem.
+            mg_unroll!(r < RPL => {
                 mg_unroll!(t < TP => {
                     if t < tc {
-                        let u = super::warp_sum_f32(au[r][t]);
+                        let u = group_sum::<LPR>(au[r][t]);
                         let f = if GATE {
-                            let g = super::warp_sum_f32(ag[r][t]);
+                            let g = group_sum::<LPR>(ag[r][t]);
                             act_fn(g, act_kind, clamp) * u
                         } else {
                             act_fn(u, act_kind, clamp)
                         };
-                        if lane == r {
-                            let a = smem + ((t * CTA_ROWS + warp * RW + r) * 4) as u32;
+                        if li == 0 {
+                            let a = smem + ((t * CTA_ROWS + rloc + r) * 4) as u32;
                             core::arch::asm!("st.shared.f32 [{a}], {v};", a = in(reg32) a, v = in(reg32) f.to_bits(), options(nostack));
                         }
                     }
@@ -388,10 +413,10 @@ unsafe fn up_body<const MX: bool, const GATE: bool, const RW: usize>(
 }
 
 /// Down projection, `out[token] += top_w[pair] · (W_e · inter[pair])` (atomic, fused `moe_sum`).
-/// `block = (32 * (32 / RW), 1, 1)`, `grid = (ceil(n_out / 32), rows_y, k_splits)`.
+/// Same warp tiling as [`up_body`]; `grid = (ceil(n_out / 32), rows_y, k_splits)`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn down_body<const MX: bool, const RW: usize>(
+unsafe fn down_body<const MX: bool, const LPR: usize, const RPL: usize>(
     out: *mut f32,
     inter_act: *const u8,
     down_ptrs: *const u64,
@@ -407,19 +432,21 @@ unsafe fn down_body<const MX: bool, const RW: usize>(
     let tid = _thread_idx_x() as usize;
     let warp = tid >> 5;
     let lane = tid & 31;
+    let li = lane % LPR;
+    let rloc = (warp * (32 / LPR) + lane / LPR) * RPL;
     let nblk = (n_ff >> 5) as usize;
     let bb = if MX { 17usize } else { 34usize };
     let row_bytes = nblk * bb;
     let w_bytes = n_out as usize * row_bytes;
-    let rows0 = _block_idx_x() as usize * CTA_ROWS + warp * RW;
-    // K split over `gridDim.z` in whole 32-block lane strides.
+    let row0 = _block_idx_x() as usize * CTA_ROWS + rloc;
+    // K split over `gridDim.z` in whole `LPR`-block lane strides.
     let ks = _grid_dim_z() as usize;
     let kz = _block_idx_z() as usize;
-    let nchunks = nblk.div_ceil(32);
-    let per = nchunks.div_ceil(ks);
-    let kb0 = (kz * per * 32).min(nblk);
-    let kb1 = ((kz + 1) * per * 32).min(nblk);
-    if kb0 >= kb1 || rows0 >= n_out as usize {
+    let nchunks = nblk.div_ceil(LPR);
+    let per = nchunks.div_ceil(ks.max(1));
+    let kb0 = (kz * per * LPR).min(nblk);
+    let kb1 = ((kz + 1) * per * LPR).min(nblk);
+    if kb0 >= kb1 {
         return;
     }
     let na = *n_active as usize;
@@ -441,14 +468,14 @@ unsafe fn down_body<const MX: bool, const RW: usize>(
                     xs[t] = inter_act as usize + prs[t] as usize * nblk * 40;
                 }
             });
-            let mut acc = [[0.0f32; TP]; RW];
-            warp_rows_dot::<MX, RW>(d_w, d_w + w_bytes, row_bytes, rows0, n_out as usize, &xs, tc, kb0, kb1, lane, &mut acc);
-            mg_unroll!(r < RW => {
+            let mut acc = [[0.0f32; TP]; RPL];
+            lane_rows_dot::<MX, LPR, RPL>(d_w, d_w + w_bytes, row_bytes, row0, n_out as usize, &xs, tc, kb0, kb1, li, &mut acc);
+            mg_unroll!(r < RPL => {
                 mg_unroll!(t < TP => {
                     if t < tc {
-                        let v = super::warp_sum_f32(acc[r][t]);
-                        let o = rows0 + r;
-                        if lane == (r * TP + t) & 31 && o < n_out as usize {
+                        let v = group_sum::<LPR>(acc[r][t]);
+                        let o = row0 + r;
+                        if li == (r * TP + t) % LPR && o < n_out as usize {
                             let pr = prs[t];
                             let contrib = v * *top_w.add(pr as usize);
                             let dst = out.add((pr / top_k) as usize * n_out as usize + o);
@@ -467,7 +494,7 @@ unsafe fn down_body<const MX: bool, const RW: usize>(
 }
 
 macro_rules! up_entry {
-    ($name:ident, $mx:expr, $gate:expr, $rw:expr, $sym:ident) => {
+    ($name:ident, $mx:expr, $gate:expr, $lpr:expr, $rpl:expr, $sym:ident) => {
         /// Grouped MoE up projection (see [`up_body`]).
         #[no_mangle]
         #[allow(clippy::too_many_arguments)]
@@ -492,7 +519,7 @@ macro_rules! up_entry {
                 concat!("mov.u32 {0}, ", stringify!($sym), ";"),
                 out(reg32) smem,
             );
-            up_body::<$mx, $gate, $rw>(
+            up_body::<$mx, $gate, $lpr, $rpl>(
                 smem, inter_act, z_act, up_ptrs, gate_ptrs, exp_counts, exp_pairs, active, n_active, top_k, n_in,
                 n_ff, act_kind, clamp,
             );
@@ -500,13 +527,20 @@ macro_rules! up_entry {
     };
 }
 
-up_entry!(moe_mmvq_up_mx, true, false, 8, moe_mmvq_up_mx_smem);
-up_entry!(moe_mmvq_up_q8, false, false, 4, moe_mmvq_up_q8_smem);
-up_entry!(moe_mmvq_up_mx_gate, true, true, 4, moe_mmvq_up_mx_gate_smem);
-up_entry!(moe_mmvq_up_q8_gate, false, true, 2, moe_mmvq_up_q8_gate_smem);
+// Naming: `l{LPR}` lanes per row; the host picks the largest `LPR` that divides `n_in / 32`
+// (Flash up 48 blocks -> l16, Nano up 24 -> l8, downs 224 / 128 -> l32); gated layers always
+// use l32. Threads per CTA = `32 * LPR / RPL` (mirrored by `moe.rs`).
+up_entry!(moe_mmvq_up_mx_l32, true, false, 32, 4, moe_mmvq_up_mx_l32_smem);
+up_entry!(moe_mmvq_up_mx_l16, true, false, 16, 4, moe_mmvq_up_mx_l16_smem);
+up_entry!(moe_mmvq_up_mx_l8, true, false, 8, 2, moe_mmvq_up_mx_l8_smem);
+up_entry!(moe_mmvq_up_q8_l32, false, false, 32, 4, moe_mmvq_up_q8_l32_smem);
+up_entry!(moe_mmvq_up_q8_l16, false, false, 16, 2, moe_mmvq_up_q8_l16_smem);
+up_entry!(moe_mmvq_up_q8_l8, false, false, 8, 2, moe_mmvq_up_q8_l8_smem);
+up_entry!(moe_mmvq_up_mx_gate_l32, true, true, 32, 4, moe_mmvq_up_mx_gate_l32_smem);
+up_entry!(moe_mmvq_up_q8_gate_l32, false, true, 32, 4, moe_mmvq_up_q8_gate_l32_smem);
 
 macro_rules! down_entry {
-    ($name:ident, $mx:expr, $rw:expr) => {
+    ($name:ident, $mx:expr, $lpr:expr, $rpl:expr) => {
         /// Grouped MoE down projection (see [`down_body`]).
         #[no_mangle]
         #[allow(clippy::too_many_arguments)]
@@ -523,15 +557,15 @@ macro_rules! down_entry {
             n_ff: u32,
             n_out: u32,
         ) {
-            down_body::<$mx, $rw>(
+            down_body::<$mx, $lpr, $rpl>(
                 out, inter_act, down_ptrs, exp_counts, exp_pairs, top_w, active, n_active, top_k, n_ff, n_out,
             );
         }
     };
 }
 
-down_entry!(moe_mmvq_down_mx, true, 8);
-down_entry!(moe_mmvq_down_q8, false, 4);
+down_entry!(moe_mmvq_down_mx, true, 32, 4);
+down_entry!(moe_mmvq_down_q8, false, 32, 4);
 
 /// Fused prologue: CTA 0 groups pairs by local expert (vLLM `moe_align_block_size` with one
 /// 64-slot bucket per expert, the `nc_moe_group_active_u32` contract); CTAs `1..` quantize the

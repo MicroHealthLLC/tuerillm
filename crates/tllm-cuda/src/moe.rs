@@ -71,14 +71,26 @@ pub struct MoeBufs<'a> {
 /// Resolved grouped-MoE kernels for one CUDA context.
 pub struct GroupedMoe {
     prep: CudaFunction,
-    up_mx: CudaFunction,
-    up_q8: CudaFunction,
-    up_mx_gate: CudaFunction,
-    up_q8_gate: CudaFunction,
+    /// `(mxfp4, gated, lanes per row, threads per CTA, kernel)`, mirroring `up_entry!`.
+    up: Vec<(bool, bool, u32, u32, CudaFunction)>,
     down_mx: CudaFunction,
     down_q8: CudaFunction,
     n_sm: u32,
 }
+
+/// Up-kernel variants: `(name, mxfp4, gated, lanes per row, rows per lane)`.
+const UP_VARIANTS: [(&str, bool, bool, u32, u32); 8] = [
+    ("moe_mmvq_up_mx_l32", true, false, 32, 4),
+    ("moe_mmvq_up_mx_l16", true, false, 16, 4),
+    ("moe_mmvq_up_mx_l8", true, false, 8, 2),
+    ("moe_mmvq_up_q8_l32", false, false, 32, 4),
+    ("moe_mmvq_up_q8_l16", false, false, 16, 2),
+    ("moe_mmvq_up_q8_l8", false, false, 8, 2),
+    ("moe_mmvq_up_mx_gate_l32", true, true, 32, 4),
+    ("moe_mmvq_up_q8_gate_l32", false, true, 32, 4),
+];
+/// Down kernels: 32 lanes per row, 4 rows per lane -> 256 threads.
+const DOWN_THREADS: u32 = 256;
 
 fn is_quant(t: GgmlType) -> bool {
     matches!(t, GgmlType::MXFP4 | GgmlType::Q8_0)
@@ -96,10 +108,10 @@ impl GroupedMoe {
             .max(1) as u32;
         Ok(Self {
             prep: f("moe_mmvq_prep")?,
-            up_mx: f("moe_mmvq_up_mx")?,
-            up_q8: f("moe_mmvq_up_q8")?,
-            up_mx_gate: f("moe_mmvq_up_mx_gate")?,
-            up_q8_gate: f("moe_mmvq_up_q8_gate")?,
+            up: UP_VARIANTS
+                .iter()
+                .map(|&(n, mx, g, lpr, rpl)| Ok((mx, g, lpr, 32 * lpr / rpl, f(n)?)))
+                .collect::<Result<Vec<_>>>()?,
             down_mx: f("moe_mmvq_down_mx")?,
             down_q8: f("moe_mmvq_down_q8")?,
             n_sm,
@@ -120,6 +132,20 @@ impl GroupedMoe {
         Ok(g)
     }
 
+    /// `(kernel, registers/thread, CTAs/SM)` for the bench / diagnostics.
+    pub fn info(&self) -> Vec<(&'static str, i32, u32)> {
+        let one = |n: &'static str, f: &CudaFunction, thr: u32| {
+            (n, f.num_regs().unwrap_or(-1), f.occupancy_max_active_blocks_per_multiprocessor(thr, 0, None).unwrap_or(0))
+        };
+        let mut v = vec![one("prep", &self.prep, 256)];
+        for (i, (_, _, _, thr, f)) in self.up.iter().enumerate() {
+            v.push(one(UP_VARIANTS[i].0, f, *thr));
+        }
+        v.push(one("moe_mmvq_down_mx", &self.down_mx, DOWN_THREADS));
+        v.push(one("moe_mmvq_down_q8", &self.down_q8, DOWN_THREADS));
+        v
+    }
+
     /// Whether [`Self::forward`] serves this layer at `t_n` tokens.
     pub fn supports(shape: &MoeShape, has_gate: bool, t_n: usize) -> bool {
         (1..=MAX_TOKENS).contains(&t_n)
@@ -133,14 +159,26 @@ impl GroupedMoe {
             && (!has_gate || shape.gate_ty == shape.up_ty)
     }
 
-    /// `(up rows per warp, threads per CTA)` for an up-kernel variant (mirrors `up_entry!`).
-    fn up_cfg(mx: bool, gate: bool) -> (u32, u32) {
-        let rw = match (mx, gate) {
-            (true, false) => 8,
-            (false, false) | (true, true) => 4,
-            (false, true) => 2,
+    /// Up-kernel variant: the widest lane group (32/16/8 lanes per row) that tiles `n_in / 32`
+    /// K-blocks without idle lanes (gated layers always use 32).
+    fn up_variant(&self, mx: bool, gate: bool, n_in: u32) -> (&CudaFunction, u32) {
+        let nblk = n_in / 32;
+        let want = if gate {
+            32
+        } else if nblk.is_multiple_of(32) || nblk >= 96 {
+            32
+        } else if nblk.is_multiple_of(16) || nblk >= 48 {
+            16
+        } else {
+            8
         };
-        (rw, 32 * (32 / rw))
+        let v = self
+            .up
+            .iter()
+            .find(|(m, g, l, _, _)| *m == mx && *g == gate && *l == want)
+            .or_else(|| self.up.iter().find(|(m, g, _, _, _)| *m == mx && *g == gate))
+            .expect("up variant table covers every (mxfp4, gated) pair");
+        (&v.4, v.3)
     }
 
     /// Routed experts for `t_n <= 64` tokens: `out[t, 0..n_in] += sum_k top_w[t,k] · FFN_{e(t,k)}(z[t])`
@@ -159,6 +197,26 @@ impl GroupedMoe {
         shape: &MoeShape,
         t_n: usize,
         bufs: MoeBufs<'_>,
+    ) -> Result<()> {
+        self.forward_stages(stream, out, z, top_ids, top_w, up_ptrs, gate_ptrs, down_ptrs, shape, t_n, bufs, 3)
+    }
+
+    /// [`Self::forward`] stopping after `stages` launches (bench hook: 1 = prep, 2 = + up).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_stages(
+        &self,
+        stream: &Arc<CudaStream>,
+        out: &mut CudaSlice<f32>,
+        z: &CudaSlice<f32>,
+        top_ids: &CudaSlice<u32>,
+        top_w: &CudaSlice<f32>,
+        up_ptrs: &CudaSlice<u64>,
+        gate_ptrs: Option<&CudaSlice<u64>>,
+        down_ptrs: &CudaSlice<u64>,
+        shape: &MoeShape,
+        t_n: usize,
+        bufs: MoeBufs<'_>,
+        stages: u32,
     ) -> Result<()> {
         anyhow::ensure!(Self::supports(shape, gate_ptrs.is_some(), t_n), "grouped MoE: unsupported shape {shape:?} t_n {t_n}");
         let n_pairs = (t_n as u32) * shape.top_k;
@@ -188,6 +246,9 @@ impl GroupedMoe {
                 .arg(&shape.exp_cnt);
             unsafe { lb.launch(cfg) }?;
         }
+        if stages < 2 {
+            return Ok(());
+        }
         // Expert rows of the grid: no more than pairs or local experts (the rest exit at once).
         let rows_y = n_pairs.min(shape.exp_cnt).max(1);
 
@@ -195,13 +256,7 @@ impl GroupedMoe {
         {
             let mx = shape.up_ty == GgmlType::MXFP4;
             let gate = gate_ptrs.is_some();
-            let (_, threads) = Self::up_cfg(mx, gate);
-            let func = match (mx, gate) {
-                (true, false) => &self.up_mx,
-                (false, false) => &self.up_q8,
-                (true, true) => &self.up_mx_gate,
-                (false, true) => &self.up_q8_gate,
-            };
+            let (func, threads) = self.up_variant(mx, gate, shape.n_in);
             let cfg = LaunchConfig {
                 grid_dim: (shape.n_ff / 32, rows_y, 1),
                 block_dim: (threads, 1, 1),
@@ -226,18 +281,20 @@ impl GroupedMoe {
             unsafe { lb.launch(cfg) }?;
         }
 
+        if stages < 3 {
+            return Ok(());
+        }
         // 3. Down + routed-weight multiply + per-token sum (split-K when few experts are active).
         {
             let mx = shape.down_ty == GgmlType::MXFP4;
-            let rw = if mx { 8 } else { 4 };
-            let threads = 32 * (32 / rw);
+            let threads = DOWN_THREADS;
             let func = if mx { &self.down_mx } else { &self.down_q8 };
             let tiles = shape.n_in.div_ceil(32);
             let nchunks = (shape.n_ff / 32).div_ceil(32).max(1);
             let total = shape.n_exp_total.max(shape.exp_cnt).max(1);
             let est_active =
                 ((n_pairs as u64 * shape.exp_cnt as u64).div_ceil(total as u64) as u32).clamp(1, rows_y);
-            let target = 4 * self.n_sm * (128 / threads).max(1);
+            let target = 2 * self.n_sm;
             let ks = target.div_ceil(tiles * est_active).clamp(1, nchunks);
             let cfg = LaunchConfig { grid_dim: (tiles, rows_y, ks), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
             let mut lb = stream.launch_builder(func);
