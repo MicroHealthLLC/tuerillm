@@ -27,7 +27,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use cudarc::driver::{sys as cu, CudaSlice, CudaStream, DevicePtr};
+use cudarc::driver::{sys as cu, CudaSlice, CudaStream, DevicePtr, DevicePtrMut};
 use tllm_core::engine::{Backend, BackendInfo, ForwardItem, StepLogits};
 use tllm_core::gpu::ComputeCap;
 use tllm_core::kv::SeqId;
@@ -40,9 +40,19 @@ use crate::ptx::{Kernels, NcHcRead, NcHcWrite};
 use crate::quant::{load_f32_vec, load_opt_f32_vec, IsqMode, PreQuantizedHost, QuantWeight};
 use crate::tp::{PinnedHostArena, TpEventBarrier, TpGroup};
 
-/// Maximum prefill sub-chunk size (`m <= 1024` hits peak `64x64x32` Tensor-Core GEMM efficiency
-/// while bounding per-GPU activation scratch below ~450 MiB even on 422B).
-const PREFILL_SUBCHUNK: usize = 1024;
+/// Default prefill sub-chunk size (`TLLM_NC_PREFILL_SUBCHUNK` overrides, clamped `128..=4096`).
+/// `2048` matches `moe_prefill_w8a8`'s native `SLICE = 2048` for peak `W8A8` MMA tile occupancy
+/// while `allocate_kv_pools` checks free VRAM headroom and automatically falls back if tight.
+const PREFILL_SUBCHUNK: usize = 2048;
+
+fn prefill_subchunk_override() -> Option<usize> {
+    std::env::var("TLLM_NC_PREFILL_SUBCHUNK").ok().and_then(|v| v.parse::<usize>().ok()).map(|n| n.clamp(128, 4096))
+}
+
+fn prefill_subchunk() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| prefill_subchunk_override().unwrap_or(PREFILL_SUBCHUNK))
+}
 /// Total paged ring capacity (`256` blocks of 16 = `4096` tokens, ~2 MiB/GPU in FP8) for MTP.
 const MTP_RING_TOKENS: usize = 4096;
 /// Concurrent sequence partitions inside the MTP paged KV ring (`1024` tokens per slot).
@@ -348,6 +358,43 @@ struct MtpHead {
     ffn: Vec<NcFfn>,
     shared_head_norm: Vec<CudaSlice<f32>>,
     kv_pools: Vec<PagedKvPool>,
+    /// Persistent per-GPU `[hidden]` buffer carrying `prev_h` across sequential MTP draft steps
+    /// (eliminates per-draft `alloc_zeros` / `cuMemAlloc` churn).
+    prev_h: Vec<CudaSlice<f32>>,
+}
+
+/// Disjoint mutable-slice view so rank `gi` of `TpGroup::parallel_for` borrows `&mut slice[gi]`
+/// without per-step `std::thread::scope` spawn/join overhead.
+struct DisjointMut<'a, T> {
+    ptr: *mut T,
+    len: usize,
+    _lt: std::marker::PhantomData<&'a mut [T]>,
+}
+// SAFETY: each concurrent worker rank accesses a distinct index `gi < len`.
+unsafe impl<T: Send> Sync for DisjointMut<'_, T> {}
+unsafe impl<T: Send> Send for DisjointMut<'_, T> {}
+impl<'a, T> DisjointMut<'a, T> {
+    fn new(slice: &'a mut [T]) -> Self {
+        Self { ptr: slice.as_mut_ptr(), len: slice.len(), _lt: std::marker::PhantomData }
+    }
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn get(&self, idx: usize) -> &mut T {
+        debug_assert!(idx < self.len);
+        unsafe { &mut *self.ptr.add(idx) }
+    }
+}
+
+/// Zero `len` `f32` elements on `s` via `cuMemsetD32Async` (write-only DRAM traffic, no `zero_buf`
+/// read, and capturable as a `MEMSET` node inside CUDA graphs).
+#[inline]
+fn zero_f32_async(s: &Arc<CudaStream>, dst: &mut CudaSlice<f32>, len: usize) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let mut view = dst.slice_mut(0..len);
+    let (ptr, _guard) = view.device_ptr_mut(s);
+    unsafe { cu::cuMemsetD32Async(ptr, 0, len, s.cu_stream()) }.result()?;
+    Ok(())
 }
 
 struct SyncCell(std::cell::UnsafeCell<CudaSlice<f32>>);
@@ -392,7 +439,6 @@ struct NcGpuWorkspace {
     shortcut_buf: CudaSlice<f32>,
     acc: CudaSlice<f32>,
     recv: CudaSlice<f32>,
-    zero_buf: CudaSlice<f32>,
     act_norm: Option<CudaSlice<u8>>,
     act_a: Option<CudaSlice<u8>>,
     act_b: Option<CudaSlice<u8>>,
@@ -455,11 +501,84 @@ struct NcGpuWorkspace {
     /// Per-seq GDP state pointers last uploaded into entry 0 of `batch_*_ptrs` by the
     /// single-token path (`[conv0, delta0, conv1, ..]`); cleared when the batched path reuses them.
     single_ptrs: Vec<u64>,
-    /// CUDA-graph replay of the single-token decode layer loop (`TLLM_NC_GRAPH=0` disables).
+    /// Per-seq GDP state pointers last uploaded into `batch_*_ptrs` by the batched path
+    /// (`[b_n, conv0_0..conv0_{B-1}, delta0_0..delta0_{B-1}, ...]`); cleared by the single-token path.
+    batch_ptrs: Vec<u64>,
+    /// CUDA-graph replay of the single-token and batched decode layer loops (`TLLM_NC_GRAPH=0` disables).
     graph: Option<NcDecodeGraphs>,
 }
 
 impl NcGpuWorkspace {
+    /// Estimate total per-GPU VRAM bytes for `NcGpuWorkspace` + `pf_{o,d,lat}_cells` at `rows`.
+    fn estimate_prefill_bytes(
+        cfg: &NemoChonkConfig,
+        layers: &[NcLayer],
+        world: usize,
+        rows: usize,
+    ) -> u64 {
+        let r = rows.max(1);
+        let h = cfg.hidden.max(1);
+        let hc_cnt = cfg.hc_count.max(1);
+        let lat_dim = cfg.moe_latent_size.max(h);
+        let mut max_qkvg = 1usize;
+        let mut max_ab = 1usize;
+        let mut max_gate = 1usize;
+        let mut max_q = (cfg.n_q_heads / world.max(1)).max(1) * cfg.head_dim.max(1);
+        let mut max_kv = cfg.head_dim.max(1);
+        let mut max_ff = h;
+        let mut max_lat_sh = (lat_dim / world.max(1)).max(32);
+        for lw in layers {
+            match &lw.mixer {
+                NcMixer::Gdp { nh_sh, num_hh, head_k, head_v, .. } => {
+                    let qd = nh_sh * head_k;
+                    let kd = num_hh * qd;
+                    let vd = num_hh * nh_sh * head_v;
+                    let gd = nh_sh * head_v;
+                    max_qkvg = max_qkvg.max(qd + kd + vd + gd);
+                    max_ab = max_ab.max(nh_sh + num_hh * nh_sh);
+                    max_gate = max_gate.max(gd);
+                }
+                NcMixer::Attention { nqh_sh, nkvh_sh, .. } => {
+                    max_q = max_q.max(nqh_sh * cfg.head_dim);
+                    max_kv = max_kv.max(nkvh_sh * cfg.head_dim);
+                }
+                NcMixer::LinearFallback { in_proj, .. } => {
+                    max_qkvg = max_qkvg.max(in_proj.n_out);
+                }
+            }
+            match &lw.ffn {
+                NcFfn::Dense { up, .. } => {
+                    max_ff = max_ff.max(up.n_out);
+                }
+                NcFfn::Moe { latent_col_count, shared, .. } => {
+                    max_lat_sh = max_lat_sh.max(*latent_col_count);
+                    if let Some((_, su, _)) = shared {
+                        max_ff = max_ff.max(su.n_out);
+                    }
+                }
+                NcFfn::None => {}
+            }
+        }
+        let n_exp = cfg.n_experts.max(1);
+        let top_k = cfg.n_experts_used.clamp(1, n_exp);
+        let idx_dim = cfg.indexer_dim.max(1);
+        let idx_heads = cfg.indexer_heads.max(1);
+        let next_s_mult = if fused_hc_enabled() { 0 } else { hc_cnt };
+        let f32_elems = r * (
+            (hc_cnt + next_s_mult + 5 + 2) * h // streams, next_streams?, x0/tmp/read/norm/shortcut, pf_o/pf_d
+            + 3 * lat_dim // acc, recv, pf_lat
+            + max_qkvg + max_ab + max_gate
+            + 2 * max_q + 2 * max_kv
+            + 2 * idx_dim + h + idx_heads * idx_dim + idx_heads
+            + 2 * max_ff
+            + n_exp + lat_dim + max_lat_sh + h
+            + top_k
+        );
+        // Add ~32 MiB slack for fixed-size scratch (`moe_inter`, `btable_dev`, `idx_scores`, etc.).
+        (f32_elems as u64) * 4 + (32 << 20)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn allocate(
         s: &Arc<CudaStream>,
         cfg: &NemoChonkConfig,
@@ -468,6 +587,7 @@ impl NcGpuWorkspace {
         vocab_sh: usize,
         n_lin: usize,
         rows: usize,
+        prefill_only: bool,
     ) -> Result<Self> {
         let r = rows.max(1);
         let h = cfg.hidden.max(1);
@@ -528,11 +648,12 @@ impl NcGpuWorkspace {
         let topk_cap = cfg.sparse_topk.max(1);
         let rope_half = (cfg.rope_dim / 2).max(1);
 
+        let next_stream_rows = if prefill_only && fused_hc_enabled() { 1 } else { r * h };
         let mut streams = Vec::with_capacity(hc_cnt);
         let mut next_streams = Vec::with_capacity(hc_cnt);
         for _ in 0..hc_cnt {
             streams.push(s.alloc_zeros::<f32>(r * h)?);
-            next_streams.push(s.alloc_zeros::<f32>(r * h)?);
+            next_streams.push(s.alloc_zeros::<f32>(next_stream_rows)?);
         }
         let mut dsa_sel_bufs = Vec::with_capacity(r);
         for _ in 0..r {
@@ -544,6 +665,10 @@ impl NcGpuWorkspace {
             batch_conv_ptrs.push(s.alloc_zeros::<u64>(r)?);
             batch_delta_ptrs.push(s.alloc_zeros::<u64>(r)?);
         }
+
+        let logit_rows = if prefill_only { 1 } else { r };
+        let mtp_rows = if prefill_only { 1 } else { r * h };
+        let mtp_fused_rows = if prefill_only { 1 } else { r * 2 * h };
 
         Ok(Self {
             cap_rows: r,
@@ -557,7 +682,6 @@ impl NcGpuWorkspace {
             shortcut_buf: s.alloc_zeros::<f32>(r * h)?,
             acc: s.alloc_zeros::<f32>(max_red)?,
             recv: s.alloc_zeros::<f32>(max_red)?,
-            zero_buf: s.alloc_zeros::<f32>(max_red)?,
             act_norm: Some(s.alloc_zeros::<u8>(act_bytes)?),
             act_a: Some(s.alloc_zeros::<u8>(act_bytes)?),
             act_b: Some(s.alloc_zeros::<u8>(act_bytes)?),
@@ -606,17 +730,18 @@ impl NcGpuWorkspace {
             moe_lat_slice: s.alloc_zeros::<f32>(r * max_lat_sh)?,
             moe_routed_part: s.alloc_zeros::<f32>(r * h)?,
             pinned: PinnedHostArena::new(s.context()),
-            logits: s.alloc_zeros::<f32>(r * vocab_sh.max(1))?,
+            logits: s.alloc_zeros::<f32>(logit_rows * vocab_sh.max(1))?,
             best_ids: s.alloc_zeros::<u32>(r)?,
             best_vals: s.alloc_zeros::<f32>(r)?,
             last_x: s.alloc_zeros::<f32>(r.clamp(1, MTP_TAIL_WARMUP) * h)?,
             last_tmp: s.alloc_zeros::<f32>(r.clamp(1, MTP_TAIL_WARMUP) * h)?,
             last_n: s.alloc_zeros::<f32>(h)?,
-            mtp_fused: s.alloc_zeros::<f32>(r * 2 * h)?,
-            mtp_x: s.alloc_zeros::<f32>(r * h)?,
+            mtp_fused: s.alloc_zeros::<f32>(mtp_fused_rows)?,
+            mtp_x: s.alloc_zeros::<f32>(mtp_rows)?,
             batch_conv_ptrs,
             batch_delta_ptrs,
             single_ptrs: Vec::new(),
+            batch_ptrs: Vec::new(),
             graph: None,
         })
     }
@@ -635,6 +760,8 @@ struct NcDecodeGraphs {
     graphs: HashMap<NcGraphKey, SendGraph>,
     /// Keys run eagerly once at the current fingerprint (lazy scratch is sized): capturable.
     warm: std::collections::HashSet<NcGraphKey>,
+    batch_graphs: HashMap<NcBatchGraphKey, SendGraph>,
+    batch_warm: std::collections::HashSet<NcBatchGraphKey>,
     fingerprint: Vec<u64>,
     /// Graph nodes (kernels + memcpys) of the last capture, for the launch-count report.
     last_nodes: usize,
@@ -642,6 +769,8 @@ struct NcDecodeGraphs {
 
 /// `(sparse DSA regime, indexer key bucket, hash of the dense attention split counts)`.
 type NcGraphKey = (bool, u32, u64);
+/// Multi-row batched decode graph key: `(b_n, sparse, score_cap, bt_stride)`.
+type NcBatchGraphKey = (u32, bool, u32, u32);
 
 struct SendGraph(cudarc::driver::CudaGraph);
 // SAFETY: a graph exec is only launched by the one worker thread that owns this GPU's workspace
@@ -658,17 +787,26 @@ impl NcDecodeGraphs {
             s,
             graphs: HashMap::new(),
             warm: std::collections::HashSet::new(),
+            batch_graphs: HashMap::new(),
+            batch_warm: std::collections::HashSet::new(),
             fingerprint: Vec::new(),
             last_nodes: 0,
         })
     }
 }
 
-/// `TLLM_NC_GRAPH=0` disables CUDA-graph replay of the single-token decode layer loop.
+/// `TLLM_NC_GRAPH=0` disables CUDA-graph replay of the single-token and batched decode layer loops.
 fn nc_graph_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("TLLM_NC_GRAPH").map_or(true, |v| v != "0"))
         && !NC_GRAPH_BROKEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `TLLM_NC_BATCH_GRAPH=0` disables CUDA-graph replay of the `m = B` batched decode layer loop.
+fn nc_batch_graph_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_NC_BATCH_GRAPH").map_or(true, |v| v != "0"))
+        && nc_graph_enabled()
 }
 
 /// Set when any rank's capture fails: every rank stops capturing from the next step on, so the
@@ -1506,6 +1644,7 @@ impl NemoChonkBackend {
                 vocab_sh,
                 linear_conv_dims.len(),
                 MAX_WS_TOKENS,
+                false,
             )?);
             if nc_graph_enabled() && (world == 1 || tp.events.spin_enabled()) {
                 if let Some(w) = ws.last_mut() {
@@ -1765,6 +1904,7 @@ impl NemoChonkBackend {
         let mut ffn = Vec::with_capacity(self.world);
         let mut shared_head_norm = Vec::with_capacity(self.world);
         let mut kv_pools = Vec::with_capacity(self.world);
+        let mut prev_h = Vec::with_capacity(self.world);
 
         for gi in 0..self.world {
             let s = &self.tp.streams[gi];
@@ -1795,6 +1935,7 @@ impl NemoChonkBackend {
             ffn.push(ffn_sh);
             shared_head_norm.push(load_f32_vec(&g, s, &format!("{p}.nextn.shared_head_norm.weight"))?.0);
             kv_pools.push(PagedKvPool::allocate(s, mtp_blocks, block_size, vec![kvc], kv_dtype)?);
+            prev_h.push(s.alloc_zeros::<f32>(self.cfg.hidden)?);
         }
 
         self.mtp = Some(MtpHead {
@@ -1810,6 +1951,7 @@ impl NemoChonkBackend {
             ffn,
             shared_head_norm,
             kv_pools,
+            prev_h,
         });
         Ok(())
     }
@@ -1841,10 +1983,52 @@ impl NemoChonkBackend {
             s.synchronize()?;
         }
 
-        // Pre-allocate persistent prefill workspace + SyncCells (`PREFILL_SUBCHUNK = 1024`) BEFORE
-        // querying free VRAM so the KV pool sizes around it and prefill runs with zero `cuMemAlloc`s!
+        let frac =
+            if opts.gpu_memory_fraction > 0.0 { (opts.gpu_memory_fraction as f64).clamp(0.50, 0.98) } else { 0.92 };
+        let scratch_reserve: u64 = 1408 << 20; // 1.375 GiB for MoE W8A8 SLICE=2048 scratch + active GDP states
+        // Co-located ranks (`TLLM_NC_TP` test setups) share one device's free memory.
+        let same_dev = self.tp.ctxs.iter().filter(|c| c.cu_device() == self.tp.ctxs[0].cu_device()).count().max(1);
+
+        // Pre-allocate persistent prefill workspace + SyncCells BEFORE sizing the KV pool so the
+        // KV pool sizes around it and prefill runs with zero `cuMemAlloc`s!
+        // `TLLM_NC_PREFILL_SUBCHUNK` overrides; otherwise default to `PREFILL_SUBCHUNK = 2048`
+        // when VRAM headroom safely permits (leaving >= 1.5 GiB for KV pools after `scratch_reserve`).
         if self.pf_cap == 0 {
-            let cap = PREFILL_SUBCHUNK;
+            let cap = if let Some(ov) = prefill_subchunk_override() {
+                ov
+            } else {
+                let mut min_budget: Option<u64> = None;
+                for ctx in &self.tp.ctxs {
+                    unsafe {
+                        let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
+                    }
+                    if let Ok((free_b, total_b)) = ctx.mem_get_info() {
+                        let free = free_b as u64;
+                        let total = total_b as u64;
+                        let used = total.saturating_sub(free);
+                        let max_allowed_used = (total as f64 * frac) as u64;
+                        let budget = max_allowed_used.saturating_sub(used).min(free) / (same_dev as u64);
+                        min_budget = Some(min_budget.map_or(budget, |cur| cur.min(budget)));
+                    }
+                }
+                let kv_floor: u64 = 1536 << 20; // 1.5 GiB minimum KV pool headroom
+                let est = |c: usize| -> u64 {
+                    NcGpuWorkspace::estimate_prefill_bytes(&self.cfg, &self.layers[0], self.world, c)
+                };
+                if let Some(budget) = min_budget {
+                    if est(PREFILL_SUBCHUNK) + scratch_reserve + kv_floor <= budget {
+                        PREFILL_SUBCHUNK
+                    } else if est(1024) + scratch_reserve + (512 << 20) <= budget {
+                        1024
+                    } else {
+                        512
+                    }
+                } else {
+                    1024
+                }
+            };
+            let est_mib =
+                NcGpuWorkspace::estimate_prefill_bytes(&self.cfg, &self.layers[0], self.world, cap) >> 20;
             let lat_dim_pf = self.cfg.moe_latent_size.max(self.cfg.hidden);
             let n_lin_pf = self.linear_conv_dims.len();
             let mut pf_ws = Vec::with_capacity(self.world);
@@ -1852,6 +2036,9 @@ impl NemoChonkBackend {
             let mut pf_d = Vec::with_capacity(self.world);
             let mut pf_lat = Vec::with_capacity(self.world);
             for gi in 0..self.world {
+                unsafe {
+                    let _ = cu::cuCtxSetCurrent(self.tp.ctxs[gi].cu_ctx());
+                }
                 let s = &self.tp.streams[gi];
                 pf_ws.push(NcGpuWorkspace::allocate(
                     s,
@@ -1861,21 +2048,23 @@ impl NemoChonkBackend {
                     self.vocab_sh,
                     n_lin_pf,
                     cap,
+                    true,
                 )?);
                 pf_o.push(SyncCell::new(s.alloc_zeros::<f32>(cap * self.cfg.hidden)?));
                 pf_d.push(SyncCell::new(s.alloc_zeros::<f32>(cap * self.cfg.hidden)?));
                 pf_lat.push(SyncCell::new(s.alloc_zeros::<f32>(cap * lat_dim_pf)?));
             }
+            tracing::info!(
+                "NemoChonk persistent prefill workspace allocated: pf_cap={} (~{} MiB/GPU est)",
+                cap,
+                est_mib,
+            );
             self.pf_cap = cap;
             self.pf_ws = pf_ws;
             self.pf_o_cells = pf_o;
             self.pf_d_cells = pf_d;
             self.pf_lat_cells = pf_lat;
         }
-
-        let frac =
-            if opts.gpu_memory_fraction > 0.0 { (opts.gpu_memory_fraction as f64).clamp(0.50, 0.98) } else { 0.92 };
-        let scratch_reserve: u64 = 1408 << 20; // 1.375 GiB for <=1024-tok sub-chunk scratch + active GDP states
 
         let mut min_avail: Option<u64> = None;
         for ctx in &self.tp.ctxs {
@@ -1905,8 +2094,6 @@ impl NemoChonkBackend {
                 + self.n_idx_layers * block_size * self.cfg.indexer_dim)
                 .max(256);
         let max_blocks_cap = ((self.cfg.max_context.max(65_536) * 16) / block_size).clamp(4096, 524_288);
-        // Co-located ranks (`TLLM_NC_TP` test setups) share one device's free memory.
-        let same_dev = self.tp.ctxs.iter().filter(|c| c.cu_device() == self.tp.ctxs[0].cu_device()).count().max(1);
         let num_blocks = ((available_vram as usize / same_dev) / kv_bytes_per_block_per_gpu).clamp(64, max_blocks_cap);
         // `TLLM_NC_KV_BLOCKS` (test hook) pins the per-rank block count.
         let num_blocks = std::env::var("TLLM_NC_KV_BLOCKS")
@@ -2183,7 +2370,6 @@ fn wide_write_gpu(
     branch: &CudaSlice<f32>,
     conn: &WideConn,
     tmp: &mut CudaSlice<f32>,
-    zero_buf: &CudaSlice<f32>,
     len: usize,
 ) -> Result<()> {
     let c_cnt = streams.len();
@@ -2212,7 +2398,7 @@ fn wide_write_gpu(
             }
         }
         if !initialized {
-            s.memcpy_dtod(&zero_buf.slice(0..len), &mut next_streams[out_c].slice_mut(0..len))?;
+            zero_f32_async(s, &mut next_streams[out_c], len)?;
         }
         let w_val = conn.write.get(out_c).copied().unwrap_or(0.0);
         if w_val.abs() > 1e-9 {
@@ -2422,7 +2608,7 @@ fn exec_gdp_tokens(
         let ab_dim = nh_sh + num_hh * nh_sh;
         let need = t_n * (conv_dim + ab_dim);
         if gdp_scratch.len() < need {
-            *gdp_scratch = s.alloc_zeros::<f32>(need)?;
+            *gdp_scratch = s.alloc_zeros::<f32>(need.next_power_of_two())?;
         }
         k.gdp_prefill_par(
             all_v_out,
@@ -2785,7 +2971,7 @@ fn exec_dsa_attention_single(
                 };
                 let mut last = now()?;
                 if dsa_rows.sel.len() < t_n * topk {
-                    dsa_rows.sel = s.alloc_zeros::<u32>(t_n * topk)?;
+                    dsa_rows.sel = s.alloc_zeros::<u32>((t_n * topk).next_power_of_two())?;
                 }
                 // Single-token decode: the graph-replayable form (key count read from `seq_lens_dev`
                 // on device, grid sized for the power-of-two bucket `dsa_decode_bucket`) — same
@@ -2828,8 +3014,10 @@ fn exec_dsa_attention_single(
                         g = g.div_ceil(2);
                     }
                     let s_stride = start_pos + g0 + g;
-                    if dsa_rows.scores.len() < g * s_stride {
-                        dsa_rows.scores = s.alloc_zeros::<f32>(g * s_stride)?;
+                    let s_need = g * s_stride;
+                    if dsa_rows.scores.len() < s_need {
+                        let grow = s_need.max(dsa_rows.scores.len().saturating_add(dsa_rows.scores.len() / 2));
+                        dsa_rows.scores = s.alloc_zeros::<f32>(grow)?;
                     }
                     let len_base = (start_pos + g0 + 1) as u32;
                     k.dsa_index_score_rows_fp8(
@@ -2953,7 +3141,7 @@ fn exec_dsa_attention_single(
         let n_splits = if n_sp >= 128 { 1 } else { (512 / n_sp).clamp(1, 128) };
         let part_need = if n_splits > 1 { n_sp * n_splits * nqh_sh * (hd + 2) } else { 0 };
         if dsa_rows.part.len() < part_need {
-            dsa_rows.part = s.alloc_zeros::<f32>(part_need)?;
+            dsa_rows.part = s.alloc_zeros::<f32>(part_need.next_power_of_two())?;
         }
         k.paged_attn_dsa_sparse_rows(
             attn,
@@ -3272,11 +3460,12 @@ fn exec_dsa_attention_batched(
             let w_scale = ((idx_dim as f32).sqrt() * (idx_heads as f32).sqrt()).recip();
             dsa_rows.ready = false;
             if rows_ok {
-                if dsa_rows.scores.len() < b_n * max_sparse_len {
-                    dsa_rows.scores = s.alloc_zeros::<f32>(b_n * max_sparse_len)?;
+                let score_cap = dsa_decode_bucket(max_sparse_len);
+                if dsa_rows.scores.len() < b_n * score_cap {
+                    dsa_rows.scores = s.alloc_zeros::<f32>(b_n * score_cap)?;
                 }
                 if dsa_rows.sel.len() < b_n * topk {
-                    dsa_rows.sel = s.alloc_zeros::<u32>(b_n * topk)?;
+                    dsa_rows.sel = s.alloc_zeros::<u32>((b_n * topk).next_power_of_two())?;
                 }
                 k.dsa_index_score_seqs_fp8(
                     &mut dsa_rows.scores,
@@ -3286,9 +3475,9 @@ fn exec_dsa_attention_batched(
                     btable_dev,
                     seq_lens_dev,
                     m,
-                    max_sparse_len as u32,
+                    score_cap as u32,
                     max_blks as u32,
-                    max_sparse_len as u32,
+                    score_cap as u32,
                     topk as u32,
                     kv_pool.block_size as u32,
                     idx_heads as u32,
@@ -3299,7 +3488,7 @@ fn exec_dsa_attention_batched(
                     &mut dsa_rows.sel,
                     &dsa_rows.scores,
                     m,
-                    max_sparse_len as u32,
+                    score_cap as u32,
                     0,
                     topk as u32,
                     topk as u32,
@@ -3311,7 +3500,7 @@ fn exec_dsa_attention_batched(
                 }
                 dsa_rows.ready = true;
             }
-            if max_sparse_len > idx_scores.len() {
+            if !rows_ok && max_sparse_len > idx_scores.len() {
                 *idx_scores = s.alloc_zeros::<f32>(max_sparse_len.next_power_of_two())?;
             }
 
@@ -3362,7 +3551,7 @@ fn exec_dsa_attention_batched(
         let n_splits = if b_n >= 128 { 1 } else { (512 / b_n).clamp(1, 128) };
         let part_need = if n_splits > 1 { b_n * n_splits * nqh_sh * (hd + 2) } else { 0 };
         if dsa_rows.part.len() < part_need {
-            dsa_rows.part = s.alloc_zeros::<f32>(part_need)?;
+            dsa_rows.part = s.alloc_zeros::<f32>(part_need.next_power_of_two())?;
         }
         k.paged_attn_dsa_sparse_rows(
             attn,
@@ -3479,7 +3668,6 @@ fn exec_ffn_shard(
     lat_cells: &[SyncCell],
     acc: &mut CudaSlice<f32>,
     recv: &mut CudaSlice<f32>,
-    zero_buf: &CudaSlice<f32>,
     ffn_inter: &mut CudaSlice<f32>,
     ffn_up: &mut CudaSlice<f32>,
     moe_r_logits: &mut CudaSlice<f32>,
@@ -3505,7 +3693,7 @@ fn exec_ffn_shard(
     let h = cfg.hidden;
     match ffn {
         NcFfn::None => {
-            s.memcpy_dtod(&zero_buf.slice(0..t_n * h), &mut d_part.slice_mut(0..t_n * h))?;
+            zero_f32_async(s, d_part, t_n * h)?;
             Ok(())
         }
         NcFfn::Dense { gate, up, down, act_kind } => {
@@ -3620,7 +3808,7 @@ fn exec_ffn_shard(
                 };
                 sd.matmul(k, d_part, ffn_inter, sh_down_act, m)?;
             } else {
-                s.memcpy_dtod(&zero_buf.slice(0..t_n * h), &mut d_part.slice_mut(0..t_n * h))?;
+                zero_f32_async(s, d_part, t_n * h)?;
             }
 
             np_mark(s, NP_SHARED);
@@ -3635,10 +3823,10 @@ fn exec_ffn_shard(
                 s.memcpy_dtod(&shortcut_in.slice(0..t_n * h), &mut moe_z_lat.slice_mut(0..t_n * h))?;
             }
 
-            // Zero this GPU's latent partial cell `[t_n * exp_in_dim]`.
+            // Zero this GPU's latent partial cell `[t_n * exp_in_dim]` via write-only async memset.
             {
                 let lat_own = unsafe { &mut *lat_cells[gi].get() };
-                s.memcpy_dtod(&zero_buf.slice(0..t_n * exp_in_dim), &mut lat_own.slice_mut(0..t_n * exp_in_dim))?;
+                zero_f32_async(s, lat_own, t_n * exp_in_dim)?;
             }
 
             np_mark(s, NP_ROUTER);
@@ -3878,10 +4066,7 @@ fn exec_ffn_shard(
                                 &moe_z_lat.slice(off * exp_in_dim..(off + cnt) * exp_in_dim),
                                 &mut sub_z.slice_mut(0..cnt * exp_in_dim),
                             )?;
-                            s.memcpy_dtod(
-                                &zero_buf.slice(0..cnt * exp_in_dim),
-                                &mut sub_out.slice_mut(0..cnt * exp_in_dim),
-                            )?;
+                            zero_f32_async(s, &mut sub_out, cnt * exp_in_dim)?;
                             if use_grouped {
                                 k.quantize_act_q8(moe_z_lat_act, &sub_z, (cnt * exp_in_dim / 32) as u32)?;
                                 if active_on {
@@ -4216,7 +4401,8 @@ impl NemoChonkBackend {
         } else {
             HeadMode::LastFull
         };
-        if total <= PREFILL_SUBCHUNK {
+        let chunk_sz = if self.pf_cap > 0 { self.pf_cap } else { prefill_subchunk() };
+        if total <= chunk_sz {
             let (out, h0) = self.forward_item_core(it, terminal_mode)?;
             if !h0.is_empty() {
                 let tail_start = it.start_pos + total - h0.len();
@@ -4228,7 +4414,7 @@ impl NemoChonkBackend {
         let mut out = Vec::new();
         let mut c_start = 0usize;
         while c_start < total {
-            let mut c_end = (c_start + PREFILL_SUBCHUNK).min(total);
+            let mut c_end = (c_start + chunk_sz).min(total);
             if c_end < total && total - c_end < MTP_TAIL_WARMUP && total > MTP_TAIL_WARMUP {
                 let adjusted = total - MTP_TAIL_WARMUP;
                 if adjusted > c_start {
@@ -4291,7 +4477,10 @@ impl NemoChonkBackend {
         let mut tmp_o_cells = Vec::new();
         let mut tmp_d_cells = Vec::new();
         let mut tmp_lat_cells = Vec::new();
-        let use_pf_ws = t_n > MAX_WS_TOKENS && t_n <= self.pf_cap && self.pf_ws.len() == world;
+        let use_pf_ws = t_n > MAX_WS_TOKENS
+            && t_n <= self.pf_cap
+            && self.pf_ws.len() == world
+            && !matches!(head_mode, HeadMode::AllFull | HeadMode::AllGreedy);
         let (o_cells_ref, d_cells_ref, lat_cells_ref): (&[SyncCell], &[SyncCell], &[SyncCell]) = if t_n <= MAX_WS_TOKENS
         {
             (&self.ws_o_cells, &self.ws_d_cells, &self.ws_lat_cells)
@@ -4331,39 +4520,40 @@ impl NemoChonkBackend {
         let barrier = std::sync::Barrier::new(world);
 
         type WorkerItemRes = (WorkerHeadOut, Vec<Vec<f32>>);
-        let step_res: Result<Vec<WorkerItemRes>> = std::thread::scope(|sc| {
-            let barrier_ref = &barrier;
-            let tp_events_ref = &*self.tp.events;
-            let ctxs_ref = &self.tp.ctxs;
-            let kernels_ref = &self.tp.kernels;
-            let streams_ref = &self.tp.streams;
-            let embd_ref = &self.token_embd;
-            let embd_idx_ref = &self.embd_idx;
-            let layers_ref = &self.layers;
-            let ones_hv_ref = &self.ones_head_v;
-            let out_norm_ref = &self.output_norm;
-            let out_w_ref = &self.output;
-            let cfg_ref = &self.cfg;
-            let hc_head_ref = &self.hc_head_read;
-            let btable_ref = &btable;
-            let slots_ref = &slots_step;
-            let sl1_ref = &seq_len_step;
-            let cos_ref = &cos_step;
-            let sin_ref = &sin_step;
+        let barrier_ref = &barrier;
+        let tp_events_ref = &*self.tp.events;
+        let ctxs_ref = &self.tp.ctxs;
+        let kernels_ref = &self.tp.kernels;
+        let streams_ref = &self.tp.streams;
+        let embd_ref = &self.token_embd;
+        let embd_idx_ref = &self.embd_idx;
+        let layers_ref = &self.layers;
+        let ones_hv_ref = &self.ones_head_v;
+        let out_norm_ref = &self.output_norm;
+        let out_w_ref = &self.output;
+        let cfg_ref = &self.cfg;
+        let hc_head_ref = &self.hc_head_read;
+        let btable_ref = &btable;
+        let slots_ref = &slots_step;
+        let sl1_ref = &seq_len_step;
+        let cos_ref = &cos_step;
+        let sin_ref = &sin_step;
+        let ws_slice: &mut [NcGpuWorkspace] = if use_pf_ws { &mut self.pf_ws } else { &mut self.ws };
+        let kv_dm = DisjointMut::new(&mut self.kv_pools);
+        let idx_dm = DisjointMut::new(&mut self.dsa_idx_pools);
+        let ws_dm = DisjointMut::new(ws_slice);
+        let st_dm = DisjointMut::new(&mut seq_st_vec);
+        let ov_prefill_only = !matches!(head_mode, HeadMode::AllFull | HeadMode::AllGreedy);
 
-            let ws_slice: &mut [NcGpuWorkspace] = if use_pf_ws { &mut self.pf_ws } else { &mut self.ws };
-            let handles: Vec<_> = self
-                .kv_pools
-                .iter_mut()
-                .zip(self.dsa_idx_pools.iter_mut())
-                .zip(ws_slice.iter_mut())
-                .zip(seq_st_vec.iter_mut())
-                .enumerate()
-                .map(|(gi, (((kv_g, idx_g), ws_persist), st_g))| {
-                    sc.spawn(move || -> Result<WorkerItemRes> {
+        let step_res: Result<Vec<WorkerItemRes>> = self.tp.parallel_for(|gi| -> Result<WorkerItemRes> {
                         unsafe {
                             let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
                         }
+                        // SAFETY: each concurrent worker rank `gi` owns its disjoint slot.
+                        let kv_g = unsafe { kv_dm.get(gi) };
+                        let idx_g = unsafe { idx_dm.get(gi) };
+                        let ws_persist = unsafe { ws_dm.get(gi) };
+                        let st_g = unsafe { st_dm.get(gi) };
                         let k_g = &kernels_ref[gi];
                         let s_g = &streams_ref[gi];
                         let emb_g = &embd_ref[embd_idx_ref[gi]];
@@ -4372,7 +4562,16 @@ impl NemoChonkBackend {
                         np_start(gi == 0, s_g);
 
                         let mut overflow_ws = if t_n > ws_persist.cap_rows {
-                            Some(NcGpuWorkspace::allocate(s_g, cfg_ref, layers_g, world, vocab_sh, n_lin, t_n)?)
+                            Some(NcGpuWorkspace::allocate(
+                                s_g,
+                                cfg_ref,
+                                layers_g,
+                                world,
+                                vocab_sh,
+                                n_lin,
+                                t_n,
+                                ov_prefill_only,
+                            )?)
                         } else {
                             None
                         };
@@ -4635,7 +4834,6 @@ impl NemoChonkBackend {
                                 o_reduced,
                                 &lw.hc_attn,
                                 &mut ws.tmp,
-                                &ws.zero_buf,
                                 t_n * h,
                             )?;
                             np_mark(s_g, NP_MIX_AR);
@@ -4687,7 +4885,6 @@ impl NemoChonkBackend {
                                     lat_cells_ref,
                                     &mut ws.acc,
                                     &mut ws.recv,
-                                    &ws.zero_buf,
                                     &mut ws.ffn_inter,
                                     &mut ws.ffn_up,
                                     &mut ws.moe_r_logits,
@@ -4731,7 +4928,6 @@ impl NemoChonkBackend {
                                     d_reduced,
                                     &lw.hc_ffn,
                                     &mut ws.tmp,
-                                    &ws.zero_buf,
                                     t_n * h,
                                 )?;
                                 np_mark(s_g, NP_FFN_AR);
@@ -4749,6 +4945,7 @@ impl NemoChonkBackend {
                                 want.push(dev_addr_f32(s_g, &st_g.delta_states[sl]));
                             }
                             if ws.single_ptrs != want {
+                                ws.batch_ptrs.clear();
                                 for sl in 0..n_lin {
                                     ws.pinned.upload_async(
                                         s_g,
@@ -4773,6 +4970,8 @@ impl NemoChonkBackend {
                             if fp != cg.fingerprint {
                                 cg.graphs.clear();
                                 cg.warm.clear();
+                                cg.batch_graphs.clear();
+                                cg.batch_warm.clear();
                                 cg.fingerprint = fp;
                             }
                             let mut failed = false;
@@ -4840,6 +5039,8 @@ impl NemoChonkBackend {
                                 if fp != cg.fingerprint {
                                     cg.graphs.clear();
                                     cg.warm.clear();
+                                    cg.batch_graphs.clear();
+                                    cg.batch_warm.clear();
                                     cg.fingerprint = fp;
                                 }
                                 cg.warm.insert(key);
@@ -4891,20 +5092,18 @@ impl NemoChonkBackend {
                                     k_g.softcap(&mut ws.logits, cfg_ref.final_softcap, (t_n * vocab_sh) as u32)?;
                                 }
                                 if head_mode == HeadMode::AllGreedy {
-                                    k_g.argmax_rows(&mut ws.best_ids, &ws.logits, m, vocab_sh as u32)?;
-                                    let lids = s_g.clone_dtoh(&ws.best_ids.slice(0..t_n))?;
-                                    for (ri, &lid) in lids.iter().enumerate() {
-                                        let off = ri * vocab_sh + (lid as usize);
-                                        s_g.memcpy_dtod(
-                                            &ws.logits.slice(off..off + 1),
-                                            &mut ws.best_vals.slice_mut(ri..ri + 1),
-                                        )?;
-                                    }
+                                    k_g.argmax_rows_val(
+                                        &mut ws.best_ids,
+                                        Some(&mut ws.best_vals),
+                                        &ws.logits,
+                                        m,
+                                        vocab_sh as u32,
+                                        (gi * vocab_sh) as u32,
+                                    )?;
+                                    let gids = s_g.clone_dtoh(&ws.best_ids.slice(0..t_n))?;
                                     let vals = s_g.clone_dtoh(&ws.best_vals.slice(0..t_n))?;
                                     WorkerHeadOut::GreedyShard(
-                                        (0..t_n)
-                                            .map(|ri| ((gi * vocab_sh + lids[ri] as usize) as u32, vals[ri]))
-                                            .collect(),
+                                        (0..t_n).map(|ri| (gids[ri], vals[ri])).collect(),
                                     )
                                 } else {
                                     let part = s_g.clone_dtoh(&ws.logits.slice(0..t_n * vocab_sh))?;
@@ -4953,11 +5152,17 @@ impl NemoChonkBackend {
                                     k_g.softcap(&mut ws.logits, cfg_ref.final_softcap, vocab_sh as u32)?;
                                 }
                                 if head_mode == HeadMode::LastGreedy {
-                                    k_g.argmax_rows(&mut ws.best_ids, &ws.logits, 1, vocab_sh as u32)?;
-                                    let lid = s_g.clone_dtoh(&ws.best_ids.slice(0..1))?[0] as usize;
-                                    s_g.memcpy_dtod(&ws.logits.slice(lid..lid + 1), &mut ws.best_vals.slice_mut(0..1))?;
+                                    k_g.argmax_rows_val(
+                                        &mut ws.best_ids,
+                                        Some(&mut ws.best_vals),
+                                        &ws.logits,
+                                        1,
+                                        vocab_sh as u32,
+                                        (gi * vocab_sh) as u32,
+                                    )?;
+                                    let gid = s_g.clone_dtoh(&ws.best_ids.slice(0..1))?[0];
                                     let val = s_g.clone_dtoh(&ws.best_vals.slice(0..1))?[0];
-                                    WorkerHeadOut::GreedyShard(vec![((gi * vocab_sh + lid) as u32, val)])
+                                    WorkerHeadOut::GreedyShard(vec![(gid, val)])
                                 } else {
                                     let part = s_g.clone_dtoh(&ws.logits.slice(0..vocab_sh))?;
                                     WorkerHeadOut::LogitShard { rows: 1, data: part }
@@ -4967,15 +5172,6 @@ impl NemoChonkBackend {
                         np_mark(s_g, NP_HEAD);
                         np_finish(t_n, "item");
                         Ok((head_out, captured_h0))
-                    })
-                })
-                .collect();
-
-            let mut outs = Vec::with_capacity(world);
-            for hdl in handles {
-                outs.push(hdl.join().map_err(|_| anyhow!("NemoChonk worker panicked"))??);
-            }
-            Ok(outs)
         });
 
         self.seq_states.insert(it.seq, seq_st_vec);
@@ -5035,11 +5231,41 @@ impl NemoChonkBackend {
         }
 
         let max_blks = btables.iter().map(|t| t.len()).max().unwrap_or(1).max(1);
-        let mut flat_bt = vec![0u32; b_n * max_blks];
+        let batch_graph_ok = nc_batch_graph_enabled()
+            && fused_hc_enabled()
+            && !nc_prof_enabled()
+            && b_n <= moe_gemv_max()
+            && self.cfg.sparse_topk > 0
+            && dsa_batched_enabled()
+            && !self.layers[0].iter().enumerate().any(|(il, lw)| {
+                matches!(lw.mixer, NcMixer::LinearFallback { .. })
+                    || (matches!(lw.mixer, NcMixer::Attention { .. })
+                        && (self.cfg.is_swa.get(il).copied().unwrap_or(false)
+                            || !Kernels::dsa_rows_supported(
+                                self.cfg.indexer_heads.max(1) as u32,
+                                self.cfg.indexer_dim as u32,
+                                (self.cfg.n_q_heads / world.max(1)) as u32,
+                                1,
+                                self.cfg.head_dim as u32,
+                            )))
+                    || matches!(lw.ffn, NcFfn::Moe { experts: NcExperts::Tiered(_), .. })
+            });
+        let bt_stride = if batch_graph_ok { max_blks.next_power_of_two().max(64) } else { max_blks };
+        let max_sparse_len = if self.cfg.sparse_topk > 0 {
+            positions.iter().map(|&p| p + 1).filter(|&l| l > self.cfg.sparse_topk).max().unwrap_or(0)
+        } else {
+            0
+        };
+        let batch_key: Option<NcBatchGraphKey> = batch_graph_ok.then(|| {
+            let sparse = max_sparse_len > 0;
+            let score_cap = if sparse { dsa_decode_bucket(max_sparse_len) as u32 } else { 0 };
+            (b_n as u32, sparse, score_cap, bt_stride as u32)
+        });
+        let mut flat_bt = vec![0u32; b_n * bt_stride];
         let mut seq_lens = Vec::with_capacity(b_n);
         let mut all_slots = Vec::with_capacity(b_n);
         for bi in 0..b_n {
-            flat_bt[bi * max_blks..bi * max_blks + btables[bi].len()].copy_from_slice(&btables[bi]);
+            flat_bt[bi * bt_stride..bi * bt_stride + btables[bi].len()].copy_from_slice(&btables[bi]);
             seq_lens.push((positions[bi] + 1) as u32);
             all_slots.push(self.kv_pools[0].build_slots(&btables[bi], positions[bi], 1)?[0]);
         }
@@ -5075,41 +5301,41 @@ impl NemoChonkBackend {
         let lat_cells_ref = &self.ws_lat_cells;
         let barrier = std::sync::Barrier::new(world);
         type WorkerBatchRes = (WorkerHeadOut, Option<Vec<f32>>);
-        let step_res: Result<Vec<WorkerBatchRes>> = std::thread::scope(|sc| {
-            let barrier_ref = &barrier;
-            let tp_events_ref = &*self.tp.events;
-            let ctxs_ref = &self.tp.ctxs;
-            let kernels_ref = &self.tp.kernels;
-            let streams_ref = &self.tp.streams;
-            let embd_ref = &self.token_embd;
-            let embd_idx_ref = &self.embd_idx;
-            let layers_ref = &self.layers;
-            let ones_hv_ref = &self.ones_head_v;
-            let out_norm_ref = &self.output_norm;
-            let out_w_ref = &self.output;
-            let cfg_ref = &self.cfg;
-            let hc_head_ref = &self.hc_head_read;
-            let toks_ref = &tokens;
-            let pos_ref = &positions;
-            let bt_ref = &btables;
-            let flat_bt_ref = &flat_bt;
-            let sl_ref = &seq_lens;
-            let slots_ref = &all_slots;
-            let cos_ref = &cos_batch;
-            let sin_ref = &sin_batch;
+        let barrier_ref = &barrier;
+        let tp_events_ref = &*self.tp.events;
+        let ctxs_ref = &self.tp.ctxs;
+        let kernels_ref = &self.tp.kernels;
+        let streams_ref = &self.tp.streams;
+        let embd_ref = &self.token_embd;
+        let embd_idx_ref = &self.embd_idx;
+        let layers_ref = &self.layers;
+        let ones_hv_ref = &self.ones_head_v;
+        let out_norm_ref = &self.output_norm;
+        let out_w_ref = &self.output;
+        let cfg_ref = &self.cfg;
+        let hc_head_ref = &self.hc_head_read;
+        let toks_ref = &tokens;
+        let pos_ref = &positions;
+        let bt_ref = &btables;
+        let flat_bt_ref = &flat_bt;
+        let sl_ref = &seq_lens;
+        let slots_ref = &all_slots;
+        let cos_ref = &cos_batch;
+        let sin_ref = &sin_batch;
+        let kv_dm = DisjointMut::new(&mut self.kv_pools);
+        let idx_dm = DisjointMut::new(&mut self.dsa_idx_pools);
+        let ws_dm = DisjointMut::new(&mut self.ws);
+        let sts_dm = DisjointMut::new(&mut per_gpu_states);
 
-            let handles: Vec<_> = self
-                .kv_pools
-                .iter_mut()
-                .zip(self.dsa_idx_pools.iter_mut())
-                .zip(self.ws.iter_mut())
-                .zip(per_gpu_states.iter_mut())
-                .enumerate()
-                .map(|(gi, (((kv_g, idx_g), ws), sts_g))| {
-                    sc.spawn(move || -> Result<WorkerBatchRes> {
+        let step_res: Result<Vec<WorkerBatchRes>> = self.tp.parallel_for(|gi| -> Result<WorkerBatchRes> {
                         unsafe {
                             let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
                         }
+                        // SAFETY: each concurrent worker rank `gi` owns its disjoint slot.
+                        let kv_g = unsafe { kv_dm.get(gi) };
+                        let idx_g = unsafe { idx_dm.get(gi) };
+                        let ws = unsafe { ws_dm.get(gi) };
+                        let sts_g = unsafe { sts_dm.get(gi) };
                         let k_g = &kernels_ref[gi];
                         let s_g = &streams_ref[gi];
                         let emb_g = &embd_ref[embd_idx_ref[gi]];
@@ -5117,13 +5343,28 @@ impl NemoChonkBackend {
                         let ones_hv = &ones_hv_ref[gi];
                         np_start(gi == 0, s_g);
 
-                        ws.single_ptrs.clear();
+                        let mut want_batch = Vec::with_capacity(1 + 2 * n_lin * b_n);
+                        want_batch.push(b_n as u64);
                         for sl in 0..n_lin {
-                            let cps: Vec<u64> = sts_g.iter().map(|st| dev_addr_f32(s_g, &st.conv_states[sl])).collect();
-                            let dps: Vec<u64> =
-                                sts_g.iter().map(|st| dev_addr_f32(s_g, &st.delta_states[sl])).collect();
-                            ws.pinned.upload_async(s_g, &cps, &mut ws.batch_conv_ptrs[sl].slice_mut(0..b_n))?;
-                            ws.pinned.upload_async(s_g, &dps, &mut ws.batch_delta_ptrs[sl].slice_mut(0..b_n))?;
+                            for st in sts_g.iter() {
+                                want_batch.push(dev_addr_f32(s_g, &st.conv_states[sl]));
+                            }
+                            for st in sts_g.iter() {
+                                want_batch.push(dev_addr_f32(s_g, &st.delta_states[sl]));
+                            }
+                        }
+                        if ws.batch_ptrs != want_batch {
+                            ws.single_ptrs.clear();
+                            let mut off = 1usize;
+                            for sl in 0..n_lin {
+                                let cps = &want_batch[off..off + b_n];
+                                off += b_n;
+                                let dps = &want_batch[off..off + b_n];
+                                off += b_n;
+                                ws.pinned.upload_async(s_g, cps, &mut ws.batch_conv_ptrs[sl].slice_mut(0..b_n))?;
+                                ws.pinned.upload_async(s_g, dps, &mut ws.batch_delta_ptrs[sl].slice_mut(0..b_n))?;
+                            }
+                            ws.batch_ptrs = want_batch;
                         }
 
                         ws.pinned.upload_async(s_g, toks_ref, &mut ws.ids.slice_mut(0..b_n))?;
@@ -5138,6 +5379,15 @@ impl NemoChonkBackend {
                         }
                         ws.pinned.upload_async(s_g, flat_bt_ref, &mut ws.btable_dev.slice_mut(0..flat_bt_ref.len()))?;
                         emb_g.gather(k_g, &mut ws.x0, &ws.ids, m)?;
+
+                        let run_batch_layers = |k_g: &Kernels,
+                                                s_g: &Arc<CudaStream>,
+                                                graph: bool,
+                                                ws: &mut NcGpuWorkspace,
+                                                kv_g: &mut PagedKvPool,
+                                                idx_g: &mut Vec<CudaSlice<u8>>,
+                                                sts_g: &mut Vec<GpuSeqLinearState>|
+                         -> Result<()> {
                         for sc_buf in ws.streams.iter_mut().take(hc_cnt) {
                             s_g.memcpy_dtod(&ws.x0.slice(0..b_n * h), &mut sc_buf.slice_mut(0..b_n * h))?;
                         }
@@ -5324,13 +5574,14 @@ impl NemoChonkBackend {
                                         pos_ref,
                                         bt_ref,
                                         flat_bt_ref,
-                                        max_blks,
+                                        bt_stride,
                                     )?;
                                 }
                             }
                             np_mark(s_g, mix_sec);
 
-                            all_reduce_coop(
+                            nc_all_reduce(
+                                graph,
                                 gi,
                                 world,
                                 k_g,
@@ -5351,7 +5602,6 @@ impl NemoChonkBackend {
                                 o_reduced,
                                 &lw.hc_attn,
                                 &mut ws.tmp,
-                                &ws.zero_buf,
                                 b_n * h,
                             )?;
                             np_mark(s_g, NP_MIX_AR);
@@ -5403,7 +5653,6 @@ impl NemoChonkBackend {
                                     lat_cells_ref,
                                     &mut ws.acc,
                                     &mut ws.recv,
-                                    &ws.zero_buf,
                                     &mut ws.ffn_inter,
                                     &mut ws.ffn_up,
                                     &mut ws.moe_r_logits,
@@ -5423,9 +5672,10 @@ impl NemoChonkBackend {
                                     &mut ws.act_b,
                                     barrier_ref,
                                     b_n,
-                                    false,
+                                    graph,
                                 )?;
-                                all_reduce_coop(
+                                nc_all_reduce(
+                                    graph,
                                     gi,
                                     world,
                                     k_g,
@@ -5446,11 +5696,89 @@ impl NemoChonkBackend {
                                     d_reduced,
                                     &lw.hc_ffn,
                                     &mut ws.tmp,
-                                    &ws.zero_buf,
                                     b_n * h,
                                 )?;
                                 np_mark(s_g, NP_FFN_AR);
                             }
+                        }
+                            Ok(())
+                        };
+
+                        let mut cap = if batch_key.is_some() { ws.graph.take() } else { None };
+                        let mut ran = false;
+                        if let (Some(cg), Some(bkey)) = (cap.as_mut(), batch_key) {
+                            let fp = nc_graph_fingerprint(ws, kv_g, idx_g);
+                            if fp != cg.fingerprint {
+                                cg.graphs.clear();
+                                cg.warm.clear();
+                                cg.batch_graphs.clear();
+                                cg.batch_warm.clear();
+                                cg.fingerprint = fp;
+                            }
+                            let mut failed = false;
+                            if !cg.batch_graphs.contains_key(&bkey) && cg.batch_warm.contains(&bkey) {
+                                cg.s.join(s_g)?;
+                                cg.s.begin_capture(cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+                                let r = run_batch_layers(&cg.k, &cg.s, true, ws, kv_g, idx_g, sts_g);
+                                let g = cg.s.end_capture(cu::CUgraphInstantiate_flags(0));
+                                let g = match g {
+                                    Ok(Some(g)) => g.upload().map(|()| Some(g)),
+                                    other => other,
+                                };
+                                if world > 1 {
+                                    barrier_ref.wait();
+                                }
+                                match (r, g) {
+                                    (Ok(()), Ok(Some(g))) => {
+                                        let mut n_nodes = 0usize;
+                                        unsafe {
+                                            let _ = cu::cuGraphGetNodes(g.cu_graph(), std::ptr::null_mut(), &mut n_nodes);
+                                        }
+                                        cg.last_nodes = n_nodes;
+                                        if gi == 0 {
+                                            tracing::info!(
+                                                "NemoChonk batch decode graph captured: key {bkey:?}, {n_nodes} nodes \
+                                                 (kernels + memcpys per step per GPU), {} cached",
+                                                cg.batch_graphs.len() + 1
+                                            );
+                                        }
+                                        cg.batch_graphs.insert(bkey, SendGraph(g));
+                                    }
+                                    (r, g) => {
+                                        tracing::warn!(
+                                            gpu = gi,
+                                            layers = ?r.err(),
+                                            capture = ?g.err(),
+                                            "NemoChonk batch decode graph capture failed; falling back to eager launches"
+                                        );
+                                        NC_GRAPH_BROKEN.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        failed = true;
+                                    }
+                                }
+                            }
+                            if failed {
+                                cap = None;
+                            } else if let Some(g) = cg.batch_graphs.get(&bkey) {
+                                unsafe { cu::cuGraphLaunch(g.0.cu_graph_exec(), s_g.cu_stream()) }.result()?;
+                                ran = true;
+                            }
+                        }
+                        if !ran {
+                            run_batch_layers(k_g, s_g, false, ws, kv_g, idx_g, sts_g)?;
+                            if let (Some(cg), Some(bkey)) = (cap.as_mut(), batch_key) {
+                                let fp = nc_graph_fingerprint(ws, kv_g, idx_g);
+                                if fp != cg.fingerprint {
+                                    cg.graphs.clear();
+                                    cg.warm.clear();
+                                    cg.batch_graphs.clear();
+                                    cg.batch_warm.clear();
+                                    cg.fingerprint = fp;
+                                }
+                                cg.batch_warm.insert(bkey);
+                            }
+                        }
+                        if batch_key.is_some() {
+                            ws.graph = cap;
                         }
 
                         for (bi, st) in sts_g.iter_mut().enumerate() {
@@ -5483,19 +5811,17 @@ impl NemoChonkBackend {
                             k_g.softcap(&mut ws.logits, cfg_ref.final_softcap, (b_n * vocab_sh) as u32)?;
                         }
                         let head_out = if head_mode == HeadMode::AllGreedy {
-                            k_g.argmax_rows(&mut ws.best_ids, &ws.logits, m, vocab_sh as u32)?;
-                            let lids = s_g.clone_dtoh(&ws.best_ids.slice(0..b_n))?;
-                            for (bi, &lid) in lids.iter().enumerate() {
-                                let off = bi * vocab_sh + (lid as usize);
-                                s_g.memcpy_dtod(
-                                    &ws.logits.slice(off..off + 1),
-                                    &mut ws.best_vals.slice_mut(bi..bi + 1),
-                                )?;
-                            }
+                            k_g.argmax_rows_val(
+                                &mut ws.best_ids,
+                                Some(&mut ws.best_vals),
+                                &ws.logits,
+                                m,
+                                vocab_sh as u32,
+                                (gi * vocab_sh) as u32,
+                            )?;
+                            let gids = s_g.clone_dtoh(&ws.best_ids.slice(0..b_n))?;
                             let vals = s_g.clone_dtoh(&ws.best_vals.slice(0..b_n))?;
-                            WorkerHeadOut::GreedyShard(
-                                (0..b_n).map(|bi| ((gi * vocab_sh + lids[bi] as usize) as u32, vals[bi])).collect(),
-                            )
+                            WorkerHeadOut::GreedyShard((0..b_n).map(|bi| (gids[bi], vals[bi])).collect())
                         } else {
                             let part = s_g.clone_dtoh(&ws.logits.slice(0..b_n * vocab_sh))?;
                             WorkerHeadOut::LogitShard { rows: b_n, data: part }
@@ -5503,15 +5829,6 @@ impl NemoChonkBackend {
                         np_mark(s_g, NP_HEAD);
                         np_finish(b_n, "batch");
                         Ok((head_out, h0_host))
-                    })
-                })
-                .collect();
-
-            let mut outs = Vec::with_capacity(world);
-            for hdl in handles {
-                outs.push(hdl.join().map_err(|_| anyhow!("NemoChonk batched worker panicked"))??);
-            }
-            Ok(outs)
         });
 
         // Restore `seq_states` `[seq][gpu]`.
@@ -5549,8 +5866,8 @@ impl NemoChonkBackend {
         kv_pos0: usize,
         tok_in: &[u32],
         h_in: Option<&[f32]>,
-        prev_gpu_h: Option<&[CudaSlice<f32>]>,
-    ) -> Result<(u32, Vec<CudaSlice<f32>>)> {
+        use_prev_gpu_h: bool,
+    ) -> Result<u32> {
         let t_n = tok_in.len();
         let m = t_n as u32;
         let h = self.cfg.hidden;
@@ -5580,45 +5897,54 @@ impl NemoChonkBackend {
         };
 
         let barrier = std::sync::Barrier::new(world);
-        type MtpWorkerRes = (CudaSlice<f32>, u32, f32);
-        let outs: Vec<MtpWorkerRes> = std::thread::scope(|sc| -> Result<Vec<MtpWorkerRes>> {
-            let bar_ref = &barrier;
-            let tp_events_ref = &*self.tp.events;
-            let ctxs_ref = &self.tp.ctxs;
-            let kernels_ref = &self.tp.kernels;
-            let streams_ref = &self.tp.streams;
-            let embd_ref = &self.token_embd;
-            let embd_idx_ref = &self.embd_idx;
-            let layers_ref = &self.layers;
-            let out_w_ref = &self.output;
-            let cfg_ref = &self.cfg;
-            let en_ref = &mtp.enorm;
-            let hn_ref = &mtp.hnorm;
-            let ehp_ref = &mtp.eh_proj;
-            let an_ref = &mtp.attn_norm;
-            let wq_ref = &mtp.attn_wq;
-            let wk_ref = &mtp.attn_wk;
-            let wv_ref = &mtp.attn_wv;
-            let wo_ref = &mtp.attn_wo;
-            let fn_ref = &mtp.ffn_norm;
-            let ffn_ref = &mtp.ffn;
-            let shn_ref = &mtp.shared_head_norm;
+        type MtpWorkerRes = (u32, f32);
+        let bar_ref = &barrier;
+        let tp_events_ref = &*self.tp.events;
+        let ctxs_ref = &self.tp.ctxs;
+        let kernels_ref = &self.tp.kernels;
+        let streams_ref = &self.tp.streams;
+        let embd_ref = &self.token_embd;
+        let embd_idx_ref = &self.embd_idx;
+        let layers_ref = &self.layers;
+        let out_w_ref = &self.output;
+        let cfg_ref = &self.cfg;
+        let en_ref = &mtp.enorm;
+        let hn_ref = &mtp.hnorm;
+        let ehp_ref = &mtp.eh_proj;
+        let an_ref = &mtp.attn_norm;
+        let wq_ref = &mtp.attn_wq;
+        let wk_ref = &mtp.attn_wk;
+        let wv_ref = &mtp.attn_wv;
+        let wo_ref = &mtp.attn_wo;
+        let fn_ref = &mtp.ffn_norm;
+        let ffn_ref = &mtp.ffn;
+        let shn_ref = &mtp.shared_head_norm;
+        let kv_dm = DisjointMut::new(&mut mtp.kv_pools);
+        let prev_h_dm = DisjointMut::new(&mut mtp.prev_h);
+        let ws_dm = DisjointMut::new(&mut self.ws);
 
-            let handles: Vec<_> = mtp
-                .kv_pools
-                .iter_mut()
-                .zip(self.ws.iter_mut())
-                .enumerate()
-                .map(|(gi, (kv_g, ws_persist))| {
-                    sc.spawn(move || -> Result<MtpWorkerRes> {
+        let outs: Vec<MtpWorkerRes> = self.tp.parallel_for(|gi| -> Result<MtpWorkerRes> {
                         unsafe {
                             let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
                         }
+                        // SAFETY: each concurrent worker rank `gi` owns its disjoint slot.
+                        let kv_g = unsafe { kv_dm.get(gi) };
+                        let prev_h_g = unsafe { prev_h_dm.get(gi) };
+                        let ws_persist = unsafe { ws_dm.get(gi) };
                         let k_g = &kernels_ref[gi];
                         let s_g = &streams_ref[gi];
 
                         let mut overflow_ws = if t_n > ws_persist.cap_rows {
-                            Some(NcGpuWorkspace::allocate(s_g, cfg_ref, &layers_ref[gi], world, vocab_sh, n_lin, t_n)?)
+                            Some(NcGpuWorkspace::allocate(
+                                s_g,
+                                cfg_ref,
+                                &layers_ref[gi],
+                                world,
+                                vocab_sh,
+                                n_lin,
+                                t_n,
+                                false,
+                            )?)
                         } else {
                             None
                         };
@@ -5631,8 +5957,8 @@ impl NemoChonkBackend {
                         }
                         if let Some(host_h) = h_in {
                             ws.pinned.upload_async(s_g, host_h, &mut ws.read_buf.slice_mut(0..t_n * h))?;
-                        } else if let Some(gpu_hs) = prev_gpu_h {
-                            s_g.memcpy_dtod(&gpu_hs[gi].slice(0..t_n * h), &mut ws.read_buf.slice_mut(0..t_n * h))?;
+                        } else if use_prev_gpu_h {
+                            s_g.memcpy_dtod(&prev_h_g.slice(0..h), &mut ws.read_buf.slice_mut(0..h))?;
                         } else {
                             bail!("MTP pass missing hidden input");
                         }
@@ -5730,7 +6056,6 @@ impl NemoChonkBackend {
                             lat_ref,
                             &mut ws.acc,
                             &mut ws.recv,
-                            &ws.zero_buf,
                             &mut ws.ffn_inter,
                             &mut ws.ffn_up,
                             &mut ws.moe_r_logits,
@@ -5769,9 +6094,8 @@ impl NemoChonkBackend {
                             k_g.add_assign(&mut ws.mtp_x, d_red, (t_n * h) as u32)?;
                         }
 
-                        let mut last_x = s_g.alloc_zeros::<f32>(h)?;
-                        s_g.memcpy_dtod(&ws.mtp_x.slice((t_n - 1) * h..t_n * h), &mut last_x)?;
-                        k_g.rms_norm(&mut ws.last_n, &last_x, &shn_ref[gi], cfg_ref.eps, 1, hu)?;
+                        s_g.memcpy_dtod(&ws.mtp_x.slice((t_n - 1) * h..t_n * h), prev_h_g)?;
+                        k_g.rms_norm(&mut ws.last_n, prev_h_g, &shn_ref[gi], cfg_ref.eps, 1, hu)?;
                         let lm_act = if out_w_ref[gi].uses_dp4a() {
                             quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.last_n, h)?
                         } else {
@@ -5784,33 +6108,28 @@ impl NemoChonkBackend {
                         if cfg_ref.final_softcap > 0.0 {
                             k_g.softcap(&mut ws.logits, cfg_ref.final_softcap, vocab_sh as u32)?;
                         }
-                        k_g.argmax_rows(&mut ws.best_ids, &ws.logits, 1, vocab_sh as u32)?;
-                        let lid = s_g.clone_dtoh(&ws.best_ids.slice(0..1))?[0] as usize;
-                        s_g.memcpy_dtod(&ws.logits.slice(lid..lid + 1), &mut ws.best_vals.slice_mut(0..1))?;
+                        k_g.argmax_rows_val(
+                            &mut ws.best_ids,
+                            Some(&mut ws.best_vals),
+                            &ws.logits,
+                            1,
+                            vocab_sh as u32,
+                            (gi * vocab_sh) as u32,
+                        )?;
+                        let gid = s_g.clone_dtoh(&ws.best_ids.slice(0..1))?[0];
                         let val = s_g.clone_dtoh(&ws.best_vals.slice(0..1))?[0];
-                        Ok((last_x, (gi * vocab_sh + lid) as u32, val))
-                    })
-                })
-                .collect();
-
-            let mut res = Vec::with_capacity(world);
-            for hdl in handles {
-                res.push(hdl.join().map_err(|_| anyhow!("MTP worker panicked"))??);
-            }
-            Ok(res)
+                        Ok((gid, val))
         })?;
 
         let mut best_tok = 0u32;
         let mut best_val = f32::NEG_INFINITY;
-        let mut next_h = Vec::with_capacity(world);
-        for (lx, gid, val) in outs {
+        for (gid, val) in outs {
             if val.total_cmp(&best_val).is_gt() {
                 best_val = val;
                 best_tok = gid;
             }
-            next_h.push(lx);
         }
-        Ok((best_tok, next_h))
+        Ok(best_tok)
     }
 }
 
@@ -5936,8 +6255,8 @@ impl Backend for NemoChonkBackend {
             (s_toks, s_h, cold, st.btable.clone(), kv0)
         };
 
-        let (first_tok, mut cur_h_gpu) =
-            self.run_mtp_pass(&btable_snapshot, kv_pos0, &sync_toks, Some(&sync_h_flat), None)?;
+        let first_tok =
+            self.run_mtp_pass(&btable_snapshot, kv_pos0, &sync_toks, Some(&sync_h_flat), false)?;
         if is_cold_long_prompt {
             // Warmed 1 step into MTP KV; wait until >= 4 contextual tokens are populated before drafting.
             return Ok(vec![]);
@@ -5949,15 +6268,14 @@ impl Backend for NemoChonkBackend {
         let base_kv_after_sync = kv_pos0 + sync_toks.len();
 
         for step_idx in 1..depth {
-            let (next_tok, next_h_gpu) = self.run_mtp_pass(
+            let next_tok = self.run_mtp_pass(
                 &btable_snapshot,
                 base_kv_after_sync + (step_idx - 1),
                 &[cur_tok],
                 None,
-                Some(&cur_h_gpu),
+                true,
             )?;
             cur_tok = next_tok;
-            cur_h_gpu = next_h_gpu;
             drafted.push(cur_tok);
         }
         Ok(drafted)
