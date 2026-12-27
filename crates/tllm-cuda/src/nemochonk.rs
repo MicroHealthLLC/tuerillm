@@ -998,6 +998,11 @@ pub struct NemoChonkBackend {
     ws_o_cells: Vec<SyncCell>,
     ws_d_cells: Vec<SyncCell>,
     ws_lat_cells: Vec<SyncCell>,
+    pf_cap: usize,
+    pf_ws: Vec<NcGpuWorkspace>,             // persistent prefill workspace `[gpu]` (`<= pf_cap` rows)
+    pf_o_cells: Vec<SyncCell>,
+    pf_d_cells: Vec<SyncCell>,
+    pf_lat_cells: Vec<SyncCell>,
     linear_conv_dims: Vec<usize>,   // per `linear_slot` conv_dim on one GPU
     linear_state_elems: Vec<usize>, // per `linear_slot` delta_state len on one GPU
     seq_states: HashMap<SeqId, Vec<GpuSeqLinearState>>, // `seq -> [gpu]`
@@ -1536,6 +1541,11 @@ impl NemoChonkBackend {
             ws_o_cells,
             ws_d_cells,
             ws_lat_cells,
+            pf_cap: 0,
+            pf_ws: Vec::new(),
+            pf_o_cells: Vec::new(),
+            pf_d_cells: Vec::new(),
+            pf_lat_cells: Vec::new(),
             linear_conv_dims,
             linear_state_elems,
             seq_states: HashMap::new(),
@@ -1570,7 +1580,7 @@ impl NemoChonkBackend {
                 .then(|| load_f32_vec(g, s, &format!("{p}.hc_moe_read.weight")).map(|x| x.1))
                 .transpose()?;
             let pre_exp_norm = load_opt_f32_vec(g, s, &format!("{p}.ffn_pre_exp_norm.weight"))?;
-            let router = QuantWeight::load_2d(g, s, &format!("{p}.ffn_gate_inp.weight"), IsqMode::None)?;
+            let router = QuantWeight::load_2d_bf16(g, s, &format!("{p}.ffn_gate_inp.weight"))?;
             let (router_bias_dev, router_bias) = if g.has_tensor(&format!("{p}.exp_probs_b.bias")) {
                 let (d, v) = load_f32_vec(g, s, &format!("{p}.exp_probs_b.bias"))?;
                 (Some(d), Some(v))
@@ -1829,6 +1839,38 @@ impl NemoChonkBackend {
         }
         for s in &self.tp.streams {
             s.synchronize()?;
+        }
+
+        // Pre-allocate persistent prefill workspace + SyncCells (`PREFILL_SUBCHUNK = 1024`) BEFORE
+        // querying free VRAM so the KV pool sizes around it and prefill runs with zero `cuMemAlloc`s!
+        if self.pf_cap == 0 {
+            let cap = PREFILL_SUBCHUNK;
+            let lat_dim_pf = self.cfg.moe_latent_size.max(self.cfg.hidden);
+            let n_lin_pf = self.linear_conv_dims.len();
+            let mut pf_ws = Vec::with_capacity(self.world);
+            let mut pf_o = Vec::with_capacity(self.world);
+            let mut pf_d = Vec::with_capacity(self.world);
+            let mut pf_lat = Vec::with_capacity(self.world);
+            for gi in 0..self.world {
+                let s = &self.tp.streams[gi];
+                pf_ws.push(NcGpuWorkspace::allocate(
+                    s,
+                    &self.cfg,
+                    &self.layers[gi],
+                    self.world,
+                    self.vocab_sh,
+                    n_lin_pf,
+                    cap,
+                )?);
+                pf_o.push(SyncCell::new(s.alloc_zeros::<f32>(cap * self.cfg.hidden)?));
+                pf_d.push(SyncCell::new(s.alloc_zeros::<f32>(cap * self.cfg.hidden)?));
+                pf_lat.push(SyncCell::new(s.alloc_zeros::<f32>(cap * lat_dim_pf)?));
+            }
+            self.pf_cap = cap;
+            self.pf_ws = pf_ws;
+            self.pf_o_cells = pf_o;
+            self.pf_d_cells = pf_d;
+            self.pf_lat_cells = pf_lat;
         }
 
         let frac =
@@ -4249,9 +4291,12 @@ impl NemoChonkBackend {
         let mut tmp_o_cells = Vec::new();
         let mut tmp_d_cells = Vec::new();
         let mut tmp_lat_cells = Vec::new();
+        let use_pf_ws = t_n > MAX_WS_TOKENS && t_n <= self.pf_cap && self.pf_ws.len() == world;
         let (o_cells_ref, d_cells_ref, lat_cells_ref): (&[SyncCell], &[SyncCell], &[SyncCell]) = if t_n <= MAX_WS_TOKENS
         {
             (&self.ws_o_cells, &self.ws_d_cells, &self.ws_lat_cells)
+        } else if use_pf_ws {
+            (&self.pf_o_cells, &self.pf_d_cells, &self.pf_lat_cells)
         } else {
             for gi in 0..world {
                 let s = &self.tp.streams[gi];
@@ -4306,11 +4351,12 @@ impl NemoChonkBackend {
             let cos_ref = &cos_step;
             let sin_ref = &sin_step;
 
+            let ws_slice: &mut [NcGpuWorkspace] = if use_pf_ws { &mut self.pf_ws } else { &mut self.ws };
             let handles: Vec<_> = self
                 .kv_pools
                 .iter_mut()
                 .zip(self.dsa_idx_pools.iter_mut())
-                .zip(self.ws.iter_mut())
+                .zip(ws_slice.iter_mut())
                 .zip(seq_st_vec.iter_mut())
                 .enumerate()
                 .map(|(gi, (((kv_g, idx_g), ws_persist), st_g))| {

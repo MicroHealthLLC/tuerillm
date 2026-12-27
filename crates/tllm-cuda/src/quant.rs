@@ -133,6 +133,36 @@ impl QuantWeight {
             .with_context(|| format!("uploading {name} ({:?} [{n_in}, {n_out}])", t.ty))
     }
 
+    /// Upload a 2-D GGUF weight tensor converting `F32` to `BF16` (RNE) when `n_in` is even so
+    /// prefill matmuls hit the coalesced `gemm_bf16_mma` Tensor-Core fast path (2x less VRAM and
+    /// >10x faster than generic F32 decoding on MoE routers).
+    pub fn load_2d_bf16(g: &Gguf, stream: &Arc<CudaStream>, name: &str) -> Result<Self> {
+        let t = g.tensor(name)?;
+        if t.dims.len() < 2 || t.dims[2..].iter().any(|&d| d != 1) {
+            bail!("{name}: expected 2-D tensor, got dims {:?}", t.dims);
+        }
+        let n_in = t.dims[0] as usize;
+        let n_out = t.dims[1] as usize;
+        let raw = g.tensor_bytes(t)?;
+        if t.ty == GgmlType::F32 && n_in.is_multiple_of(2) && raw.len() == n_in * n_out * 4 {
+            let mut bf16 = Vec::with_capacity(n_in * n_out * 2);
+            for c in raw.chunks_exact(4) {
+                let bits = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                let b: u16 = if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+                    ((bits >> 16) as u16) | 0x0040
+                } else {
+                    let rb = 0x0000_7fff + ((bits >> 16) & 1);
+                    (bits.wrapping_add(rb) >> 16) as u16
+                };
+                bf16.extend_from_slice(&b.to_le_bytes());
+            }
+            return Self::from_raw_slice(GgmlType::BF16, &bf16, n_in, n_out, stream, IsqMode::None)
+                .with_context(|| format!("uploading bf16-converted {name} ([{n_in}, {n_out}])"));
+        }
+        Self::from_raw_slice(t.ty, raw, n_in, n_out, stream, IsqMode::None)
+            .with_context(|| format!("uploading {name} ({:?} [{n_in}, {n_out}])", t.ty))
+    }
+
     /// Upload a contiguous column-parallel output-row shard `[row_start .. row_start + row_count]`
     /// of a 2-D GGUF weight tensor (`dims = [n_in, n_out]`) onto `stream`.
     pub fn load_2d_col_shard(

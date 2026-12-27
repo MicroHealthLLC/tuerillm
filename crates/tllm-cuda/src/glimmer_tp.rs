@@ -1409,9 +1409,10 @@ impl MuseGlimmerTpBackend {
             .filter_map(|ctx| ctx.mem_get_info().ok().map(|(f, _)| f as u64))
             .min()
             .unwrap_or(4 << 30);
-        // `prefill_bufs`, `decode_bufs`, and `dflash` are already allocated above; 480 MiB headroom
-        // covers bucketed CUDA graph exec pools while leaving >14.4 GiB/GPU (>1.13M tokens) on 4×A5000!
-        let budget_per_gpu = min_free.saturating_sub(480 << 20);
+        // `prefill_bufs`, `decode_bufs`, and `dflash` are already allocated above; 1 GiB headroom
+        // covers bucketed CUDA graph exec pools, cuBLAS/driver workspaces, and DFlash2 growth on GPU 0
+        // without OOMing during prefill while keeping ~1M+ tokens on 4×A5000.
+        let budget_per_gpu = min_free.saturating_sub(1024 << 20);
         let num_blocks = ((budget_per_gpu as usize) / bytes_per_block_per_gpu.max(1)).clamp(64, 524_288);
         let num_blocks = std::env::var("TLLM_KV_BLOCKS")
             .ok()

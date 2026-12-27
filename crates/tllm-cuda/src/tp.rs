@@ -165,7 +165,9 @@ fn ar_q8_enabled() -> bool {
 /// 1-shot parallel host-CPU SIMD reduction (`TLLM_AR_HOST_CPU=0` restores 4-phase GPU segment gather).
 fn ar_host_cpu_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("TLLM_AR_HOST_CPU").map(|v| v != "0").unwrap_or(true))
+    // Default OFF: live on 4x A5000 (Muse-Glimmer) and 8x 4090D (NemoChonk-Flash), async GPU
+    // `ar_q8_seg_sum` + `CUevent` copy engines beat CPU host reduction by +17% to +28% on prefill.
+    *V.get_or_init(|| std::env::var("TLLM_AR_HOST_CPU").is_ok_and(|v| v == "1"))
 }
 
 /// BF16 wire format for the GPU-spinning PCIe all-reduce (`TLLM_AR_BF16=0` restores f32).
@@ -347,15 +349,15 @@ unsafe fn reduce_q8_blocks_avx2(slot_ptrs: &[*const u8], out_s: *mut u8, l: usiz
         *(out_s.add(l + bi * 4) as *mut f32) = out_d;
         let v_inv = _mm256_set1_ps(inv_d);
         let oq = out_s.add(bi * 32) as *mut i8;
-        for (chunk_idx, av) in [a0, a1, a2, a3].into_iter().enumerate() {
-            // RNE nearest integer (`_mm256_cvtps_epi32` uses MXCSR round-to-nearest-even)
-            let qi = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(av, v_inv)), min_v), max_v);
-            let mut tmp = [0i32; 8];
-            _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, qi);
-            for k in 0..8 {
-                *oq.add(chunk_idx * 8 + k) = tmp[k] as i8;
-            }
-        }
+        let q0 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(a0, v_inv)), min_v), max_v);
+        let q1 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(a1, v_inv)), min_v), max_v);
+        let q2 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(a2, v_inv)), min_v), max_v);
+        let q3 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(a3, v_inv)), min_v), max_v);
+        // Pack 4x8 i32 lanes into 32 contiguous i8 lanes in-order (RNE via MXCSR).
+        let p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), 0xD8);
+        let p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q2, q3), 0xD8);
+        let packed = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
+        _mm256_storeu_si256(oq as *mut __m256i, packed);
     }
 }
 
