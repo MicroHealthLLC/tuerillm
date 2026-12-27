@@ -1,5 +1,6 @@
-//! W8A8 int8 tensor-core GEMM: correctness vs a CPU f64 reference, and speed vs the existing
-//! `gemm_gguf` dispatch, across real model shapes and batch sizes.
+//! W8A8 int8 tensor-core GEMM: correctness vs a CPU f64 reference, and speed of the
+//! register-direct tiles (`old`) vs the smem-staged prefill tiles, across model shapes and batch
+//! sizes (`*` marks the tile the dispatcher picks). Activations are pre-quantized (not timed).
 //!   w8a8_bench                 (TLLM_GPU=<ordinal>, default 0)
 //!   M=1,8,32,64,512,2048        batch sizes to sweep
 //!   SHAPES=2560x10240,...       n_in x n_out shapes (default: Gemma-E4B + Glimmer TP4 shapes)
@@ -9,7 +10,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use cudarc::driver::CudaContext;
-use tllm_cuda::ptx::{Kernels, W8A8_TILES};
+use tllm_cuda::ptx::{Kernels, W8A8_TILED, W8A8_TILES};
 use tllm_gguf::GgmlType;
 
 struct Lcg(u64);
@@ -97,9 +98,57 @@ fn make_weights(rng: &mut Lcg, n_in: usize, n_out: usize, ty: GgmlType) -> (Vec<
     }
 }
 
+/// Re-JIT the sm_80 PTX with verbose logs: errors if it was rejected, else ptxas resource usage
+/// (registers / spills) of the tiled W8A8 kernels.
+fn jit_log(ctx: &std::sync::Arc<CudaContext>, filter: &str) -> String {
+    use cudarc::driver::sys;
+    let _ = ctx.bind_to_thread();
+    let mut err = vec![0u8; 1 << 16];
+    let mut info = vec![0u8; 1 << 22];
+    let src = std::ffi::CString::new(tllm_cuda::ptx::KERNELS_PTX_SM80).unwrap();
+    let mut opts = [
+        sys::CUjit_option::CU_JIT_ERROR_LOG_BUFFER,
+        sys::CUjit_option::CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+        sys::CUjit_option::CU_JIT_INFO_LOG_BUFFER,
+        sys::CUjit_option::CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
+        sys::CUjit_option::CU_JIT_LOG_VERBOSE,
+    ];
+    let mut vals = [
+        err.as_mut_ptr() as *mut std::ffi::c_void,
+        err.len() as *mut std::ffi::c_void,
+        info.as_mut_ptr() as *mut std::ffi::c_void,
+        info.len() as *mut std::ffi::c_void,
+        std::ptr::without_provenance_mut::<std::ffi::c_void>(1),
+    ];
+    let mut module = std::ptr::null_mut();
+    unsafe {
+        sys::cuModuleLoadDataEx(&mut module, src.as_ptr() as *const _, 5, opts.as_mut_ptr(), vals.as_mut_ptr());
+    }
+    let txt = |b: &[u8]| String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(0)]).into_owned();
+    let info = txt(&info);
+    let mut out = txt(&err);
+    let mut keep = false;
+    for l in info.lines() {
+        if l.contains("Compiling entry function") || l.contains("Function properties for") {
+            keep = l.contains(filter);
+        }
+        if keep {
+            out += l;
+            out.push('\n');
+        }
+    }
+    out
+}
+
 fn main() -> Result<()> {
     let ordinal: usize = std::env::var("TLLM_GPU").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let ctx = CudaContext::new(ordinal)?;
+    if let Err(e) = ctx.load_module(cudarc::nvrtc::Ptx::from_src(tllm_cuda::ptx::KERNELS_PTX_SM80)) {
+        println!("sm_80 PTX failed to JIT: {e}\n{}", jit_log(&ctx, "\u{0}"));
+    }
+    if std::env::var("JIT_INFO").is_ok() {
+        print!("{}", jit_log(&ctx, "gemm_w8a8_tiled"));
+    }
     let k = Kernels::load(&ctx)?;
     let s = k.stream().clone();
     let ty = match std::env::var("TY").as_deref() {
@@ -119,6 +168,9 @@ fn main() -> Result<()> {
             Some((a.parse().ok()?, b.parse().ok()?))
         })
         .collect();
+    for (name, regs, occ) in k.w8a8_tiled_info() {
+        println!("{name}: {regs} regs/thread, {occ} CTA/SM");
+    }
     let check_rows = 96usize;
     let mut rng = Lcg(0x1234_5678);
     println!("W8A8 bench gpu {ordinal} ty {ty:?} (tiles: {})", W8A8_TILES.len());
@@ -132,36 +184,48 @@ fn main() -> Result<()> {
             full.extend_from_slice(&wb[..take]);
         }
         let w_dev = s.clone_htod(&full)?;
-        let wbytes = full.len() as f64;
         for &m in &ms {
             let x: Vec<f32> = (0..m as usize * n_in).map(|_| rng.f()).collect();
             let x_dev = s.clone_htod(&x)?;
-            let mut y_new = s.alloc_zeros::<f32>(m as usize * n_out)?;
-            let mut y_old = s.alloc_zeros::<f32>(m as usize * n_out)?;
-            k.gemm_w8a8(&mut y_new, &w_dev, &x_dev, m, n_in as u32, n_out as u32, ty)?;
-            k.gemm_gguf(&mut y_old, &w_dev, &x_dev, None, m, n_in as u32, n_out as u32, ty)?;
-            s.synchronize()?;
-            let yn = s.clone_dtoh(&y_new)?;
-            let yo = s.clone_dtoh(&y_old)?;
-            // CPU f64 reference on the first check_rows outputs of up to 8 tokens.
-            let (mut err_new, mut err_old, mut ref_mag) = (0f64, 0f64, 0f64);
-            for t in 0..(m as usize).min(8) {
-                for r in 0..n_out.min(check_rows) {
-                    let mut acc = 0f64;
-                    for kk in 0..n_in {
-                        acc += wdeq[r * n_in + kk] as f64 * x[t * n_in + kk] as f64;
-                    }
+            let n_blocks = m * (n_in as u32 / 32);
+            let mut act = s.alloc_zeros::<u8>(n_blocks as usize * 40)?;
+            k.quantize_act_q8(&mut act, &x_dev, n_blocks)?;
+            let n_out_u = n_out as u32;
+            let n_in_u = n_in as u32;
+            // CPU f64 reference: first + last `check_rows` rows × first/middle/last tokens
+            // (row r's weights are row r % check_rows of the generated set).
+            let mut rows: Vec<usize> = (0..n_out.min(check_rows)).collect();
+            rows.extend(n_out.saturating_sub(check_rows).max(check_rows)..n_out);
+            let mut toks: Vec<usize> = (0..(m as usize).min(8)).collect();
+            toks.extend((m as usize / 2..(m as usize / 2 + 4).min(m as usize)).filter(|t| *t >= 8));
+            toks.extend((m as usize).saturating_sub(8).max(m as usize / 2 + 4).max(8)..m as usize);
+            let mut refv = Vec::with_capacity(rows.len() * toks.len());
+            let mut ref_mag = 0f64;
+            for &t in &toks {
+                for &r in &rows {
+                    let wr = &wdeq[(r % check_rows) * n_in..][..n_in];
+                    let acc: f64 = wr.iter().zip(&x[t * n_in..][..n_in]).map(|(a, b)| *a as f64 * *b as f64).sum();
                     ref_mag = ref_mag.max(acc.abs());
-                    err_new = err_new.max((yn[t * n_out + r] as f64 - acc).abs());
-                    err_old = err_old.max((yo[t * n_out + r] as f64 - acc).abs());
+                    refv.push(acc);
                 }
             }
+            let err_of = |y: &[f32]| -> f64 {
+                let mut e = 0f64;
+                let mut i = 0;
+                for &t in &toks {
+                    for &r in &rows {
+                        e = e.max((y[t * n_out + r] as f64 - refv[i]).abs());
+                        i += 1;
+                    }
+                }
+                e
+            };
             let time = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
                 for _ in 0..3 {
                     f()?;
                 }
                 s.synchronize()?;
-                let iters = if m >= 512 { 10 } else { 40 };
+                let iters = if m >= 512 { 20 } else { 50 };
                 let t0 = Instant::now();
                 for _ in 0..iters {
                     f()?;
@@ -169,20 +233,40 @@ fn main() -> Result<()> {
                 s.synchronize()?;
                 Ok(t0.elapsed().as_secs_f64() * 1e3 / iters as f64)
             };
-            let t_new = time(&mut || k.gemm_w8a8(&mut y_new, &w_dev, &x_dev, m, n_in as u32, n_out as u32, ty))?;
-            let t_old = time(&mut || k.gemm_gguf(&mut y_old, &w_dev, &x_dev, None, m, n_in as u32, n_out as u32, ty))?;
             let flops = 2.0 * m as f64 * n_in as f64 * n_out as f64;
-            println!(
-                "{n_in:>6}x{n_out:<7} m={m:<5} w8a8 {t_new:8.4} ms {:6.0} GB/s {:6.1} TOPS err {:.2e} | old {t_old:8.4} ms {:6.0} GB/s {:6.1} TFLOPS err {:.2e} | ref {:.2e} | x{:.2}",
-                wbytes / t_new / 1e6,
-                flops / t_new / 1e9,
-                err_new,
-                wbytes / t_old / 1e6,
+            // Old register-direct W8A8 tile (the pre-existing large-m path).
+            let mut y_old = s.alloc_zeros::<f32>(m as usize * n_out)?;
+            let old_tile = k.w8a8_pick_tile(m, n_out_u);
+            k.gemm_w8a8_act(&mut y_old, &w_dev, &act, m, n_in_u, n_out_u, ty, old_tile)?;
+            let yo = s.clone_dtoh(&y_old)?;
+            let t_old = time(&mut || k.gemm_w8a8_act(&mut y_old, &w_dev, &act, m, n_in_u, n_out_u, ty, old_tile))?;
+            let pick = k.w8a8_tiled_pick(m, n_in_u, n_out_u);
+            let mut line = format!(
+                "{n_in:>6}x{n_out:<7} m={m:<5} {}old[{}] {t_old:7.3} ms {:6.1} TOPS err {:.2e}",
+                if pick.is_none() { "*" } else { "" },
+                W8A8_TILES[old_tile].name.trim_start_matches("gemm_w8a8_"),
                 flops / t_old / 1e9,
-                err_old,
-                ref_mag,
-                t_old / t_new
+                err_of(&yo)
             );
+            if k.has_w8a8_tiled() && n_in % 64 == 0 {
+                for (ti, t) in W8A8_TILED.iter().enumerate() {
+                    let mut y_new = s.alloc_zeros::<f32>(m as usize * n_out)?;
+                    k.gemm_w8a8_tiled_act(&mut y_new, &w_dev, &act, m, n_in_u, n_out_u, ty, ti)?;
+                    let yn = s.clone_dtoh(&y_new)?;
+                    let diff = yn.iter().zip(&yo).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    let t_new =
+                        time(&mut || k.gemm_w8a8_tiled_act(&mut y_new, &w_dev, &act, m, n_in_u, n_out_u, ty, ti))?;
+                    line += &format!(
+                        " | {}{} {t_new:7.3} ms {:6.1} TOPS err {:.2e} dOld {diff:.1e} x{:.2}",
+                        if pick == Some(ti) { "*" } else { "" },
+                        t.name.trim_start_matches("gemm_w8a8_tiled_"),
+                        flops / t_new / 1e9,
+                        err_of(&yn),
+                        t_old / t_new
+                    );
+                }
+            }
+            println!("{line} | ref {ref_mag:.2e}");
         }
     }
     Ok(())

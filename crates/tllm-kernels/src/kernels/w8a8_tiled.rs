@@ -1,0 +1,615 @@
+//! Shared-memory-staged, warp-specialized int8 tensor-core GEMM for LARGE `m` (prefill),
+//! `sm_80+` only (`mma.sync` / `ldmatrix` / named barriers — nothing sm_89-specific).
+//!
+//! `y[m, n_out] = x[m, n_in] · Wᵀ` with `Q8_0` / `MXFP4` GGUF weights and `ActQ8` (40-byte
+//! `{f32 d, i32 sum, i8[32]}`) pre-quantized activations — the same contract as the
+//! register-direct `w8a8_mma_core` in `lib.rs`, which stays the small-`m` path.
+//!
+//! Orientation matches `w8a8_mma_core`: weight rows are the `mma` M side, tokens the N side,
+//! so both operands are K-contiguous and both fragments come from non-transposed `ldmatrix`
+//! (`b16` view of int8: lane `l` gets bytes `4·(l%4)..+3` of row `l/4`, exactly the
+//! `m16n8k32.s8` fragment layout).
+//!
+//! CTA = `NC` consumer warps + `NP` producer warps; tile `BM = WM·RT·16` weight rows ×
+//! `BN = (NC/WM)·NT·8` tokens; K step (stage) = 64 = two GGUF blocks; a ring of `ST` stages
+//! in dynamic shared memory, each `(BM + BN)` rows of [`STRIDE`] bytes + `2·(BM + BN)` f32
+//! scales.
+//! * Producers own a fixed slice of the stage's rows. Per stage they store the raw slabs
+//!   (prefetched two stages earlier with `ld.global.nc.v4` into registers — ~1.8× the
+//!   L2→SM throughput of `cp.async` on Ada) and convert them in place: Q8_0 quants are only
+//!   2-byte aligned (funnel shifts), MXFP4 nibbles expand to exact `2·E2M1` int8 via `prmt`
+//!   lookups (scale `e8m0/2`), `ActQ8` quants drop their 8-byte header. Then `bar.arrive
+//!   FULL[slot]`.
+//! * Consumers `bar.sync FULL[slot]`, run `RT·NT` `mma.m16n8k32.s8` per block from
+//!   conflict-free `ldmatrix.x4`, scale each block's int32 partial by `d_w·d_a` into f32
+//!   accumulators (exact int→f32 via the `1.5·2²³` magic, see [`mma_s8_magic`]), and
+//!   `bar.arrive EMPTY[slot]`.
+//!
+//! Preconditions (checked by the host): `n_in % 64 == 0`; `w` / `x_act` 16-byte aligned.
+//! Any `m`, `n_out`: tails are zero-filled on load and masked on store.
+//! Launch: `block = (32·(NC+NP), 1, 1)`, `grid = (ceil(m / BN), ceil(n_out / BM), 1)` (tokens
+//! fastest, so co-resident CTAs share weight tiles in L2), dynamic smem `ST·(BM+BN)·88` bytes
+//! (mirrored by the host's `W8A8_TILED`). `.maxntid` / `.minnctapersm` are patched into the PTX
+//! by `build-ptx.sh` so ptxas caps registers for the 512-thread CTA.
+
+// `w8t_unroll!` emits constant-index arms that are dead for small limits (guarded by `if i < LIM`).
+#![allow(unconditional_panic)]
+
+use crate::math;
+use core::arch::nvptx::*;
+
+/// Expand `$body` for the constant indices `0..16` that are `< $lim` (forces full unrolling so
+/// fragment / accumulator arrays stay in registers instead of spilling to `.local`).
+macro_rules! w8t_unroll {
+    ($i:ident < 2 => $body:block) => { w8t_unroll!(@go $i, 2, $body; 0 1) };
+    ($i:ident < 4 => $body:block) => { w8t_unroll!(@go $i, 4, $body; 0 1 2 3) };
+    ($i:ident < 5 => $body:block) => { w8t_unroll!(@go $i, 5, $body; 0 1 2 3 4) };
+    ($i:ident < 8 => $body:block) => { w8t_unroll!(@go $i, 8, $body; 0 1 2 3 4 5 6 7) };
+    // Generic bound: expands 8 guarded copies (keeps macro expansion — and rustc's memory —
+    // small when these nest); the bound is checked at compile time.
+    ($i:ident < $lim:expr => $body:block) => {
+        const { assert!($lim <= 8) };
+        w8t_unroll!(@go $i, $lim, $body; 0 1 2 3 4 5 6 7)
+    };
+    (@go $i:ident, $lim:expr, $body:block; $($n:literal)*) => {
+        $( { let $i: usize = $n; if $i < $lim $body } )*
+    };
+}
+
+#[inline(always)]
+unsafe fn ldg_v4(p: *const u8) -> [u32; 4] {
+    let (a, b, c, d): (u32, u32, u32, u32);
+    core::arch::asm!(
+        "ld.global.nc.v4.u32 {{{a},{b},{c},{d}}}, [{p}];",
+        a = out(reg32) a, b = out(reg32) b, c = out(reg32) c, d = out(reg32) d, p = in(reg64) p,
+        options(readonly, nostack),
+    );
+    [a, b, c, d]
+}
+
+#[inline(always)]
+unsafe fn ldg_u32(p: *const u8) -> u32 {
+    let a: u32;
+    core::arch::asm!("ld.global.nc.u32 {a}, [{p}];", a = out(reg32) a, p = in(reg64) p, options(readonly, nostack));
+    a
+}
+
+#[inline(always)]
+unsafe fn syncwarp() {
+    core::arch::asm!("bar.warp.sync 0xffffffff;", options(nostack));
+}
+
+#[inline(always)]
+unsafe fn lds_u32(addr: u32) -> u32 {
+    let r: u32;
+    core::arch::asm!("ld.shared.b32 {r}, [{a}];", r = out(reg32) r, a = in(reg32) addr, options(readonly, nostack));
+    r
+}
+
+#[inline(always)]
+unsafe fn lds_u32x2(addr: u32) -> [u32; 2] {
+    let (r0, r1): (u32, u32);
+    core::arch::asm!(
+        "ld.shared.v2.b32 {{{r0},{r1}}}, [{a}];",
+        r0 = out(reg32) r0, r1 = out(reg32) r1, a = in(reg32) addr,
+        options(readonly, nostack),
+    );
+    [r0, r1]
+}
+
+#[inline(always)]
+unsafe fn sts_u32(addr: u32, v: u32) {
+    core::arch::asm!("st.shared.b32 [{a}], {v};", a = in(reg32) addr, v = in(reg32) v, options(nostack));
+}
+
+#[inline(always)]
+unsafe fn lds_v4(addr: u32) -> [u32; 4] {
+    let (r0, r1, r2, r3): (u32, u32, u32, u32);
+    core::arch::asm!(
+        "ld.shared.v4.b32 {{{r0},{r1},{r2},{r3}}}, [{a}];",
+        r0 = out(reg32) r0, r1 = out(reg32) r1, r2 = out(reg32) r2, r3 = out(reg32) r3,
+        a = in(reg32) addr,
+        options(readonly, nostack),
+    );
+    [r0, r1, r2, r3]
+}
+
+#[inline(always)]
+unsafe fn sts_v4(addr: u32, v: [u32; 4]) {
+    core::arch::asm!(
+        "st.shared.v4.b32 [{a}], {{{x},{y},{z},{w}}};",
+        a = in(reg32) addr, x = in(reg32) v[0], y = in(reg32) v[1], z = in(reg32) v[2], w = in(reg32) v[3],
+        options(nostack),
+    );
+}
+
+#[inline(always)]
+unsafe fn ldsm_x4(addr: u32) -> [u32; 4] {
+    let (r0, r1, r2, r3): (u32, u32, u32, u32);
+    core::arch::asm!(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{r0},{r1},{r2},{r3}}}, [{a}];",
+        r0 = out(reg32) r0, r1 = out(reg32) r1, r2 = out(reg32) r2, r3 = out(reg32) r3,
+        a = in(reg32) addr,
+        options(readonly, nostack),
+    );
+    [r0, r1, r2, r3]
+}
+
+/// `(b:a) >> min(sh, 32)` (low 32 bits): realigns a word straddling two aligned words.
+#[inline(always)]
+fn shf_r_clamp(a: u32, b: u32, sh: u32) -> u32 {
+    let r: u32;
+    unsafe {
+        core::arch::asm!(
+            "shf.r.clamp.b32 {r}, {a}, {b}, {s};",
+            r = out(reg32) r, a = in(reg32) a, b = in(reg32) b, s = in(reg32) sh,
+            options(pure, nomem, nostack),
+        );
+    }
+    r
+}
+
+#[inline(always)]
+fn prmt(a: u32, b: u32, sel: u32) -> u32 {
+    let r: u32;
+    unsafe {
+        core::arch::asm!(
+            "prmt.b32 {r}, {a}, {b}, {s};",
+            r = out(reg32) r, a = in(reg32) a, b = in(reg32) b, s = in(reg32) sel,
+            options(pure, nomem, nostack),
+        );
+    }
+    r
+}
+
+#[inline(always)]
+fn f16_bits_to_f32(h: u32) -> f32 {
+    let r: u32;
+    unsafe {
+        core::arch::asm!(
+            "{{ .reg .b16 %h; .reg .f32 %f; cvt.u16.u32 %h, {h}; cvt.f32.f16 %f, %h; mov.b32 {r}, %f; }}",
+            r = out(reg32) r, h = in(reg32) h,
+            options(pure, nomem, nostack),
+        );
+    }
+    f32::from_bits(r)
+}
+
+/// Decode 4 MXFP4 nibbles (selector nibbles `q & 0xffff`, one per output byte) to exact
+/// `2·E2M1` int8: magnitude via a 3-bit `prmt` lookup, sign via a second (negated) table,
+/// picked per byte by a sign mask built from bit 3 of each nibble.
+#[inline(always)]
+fn mxfp4_lut4(q: u32) -> u32 {
+    const POS0: u32 = 0x0302_0100; // 0, 1, 2, 3
+    const POS1: u32 = 0x0c08_0604; // 4, 6, 8, 12
+    const NEG0: u32 = 0xfdfe_ff00; // 0, -1, -2, -3
+    const NEG1: u32 = 0xf4f8_fafc; // -4, -6, -8, -12
+    let sel = q & 0x7777;
+    let pos = prmt(POS0, POS1, sel);
+    let neg = prmt(NEG0, NEG1, sel);
+    let mask = prmt(0x0000_ff00, 0, (q >> 3) & 0x1111);
+    (pos & !mask) | (neg & mask)
+}
+
+/// 16 raw MXFP4 bytes (4 words; low nibbles = elements 0..15, high = 16..31) → 8 int8 words
+/// in element order.
+#[inline(always)]
+fn mxfp4_expand(raw: [u32; 4]) -> [u32; 8] {
+    let mut o = [0u32; 8];
+    w8t_unroll!(i < 4 => {
+        // Nibble order in `raw[i]`: lo(j), hi(j), lo(j+1), hi(j+1), ... (j = 4i).
+        let a = mxfp4_lut4(raw[i]); // [v(j), v(j+16), v(j+1), v(j+17)]
+        let b = mxfp4_lut4(raw[i] >> 16); // [v(j+2), v(j+18), v(j+3), v(j+19)]
+        o[i] = prmt(a, b, 0x6420);
+        o[4 + i] = prmt(a, b, 0x7531);
+    });
+    o
+}
+
+/// `1.5·2²³`: for `|i| < 2²²`, the f32 with bits `0x4B40_0000 + i` is exactly `1.5·2²³ + i`.
+const MAGIC_BITS: u32 = 0x4B40_0000;
+const MAGIC_F: f32 = 12_582_912.0;
+
+/// `m16n8k32` int8 mma with the accumulator input preset to [`MAGIC_BITS`], so each returned
+/// int32 lane `D = MAGIC_BITS + A·B` reinterprets as the f32 `1.5·2²³ + dot` and a single
+/// `fsub` recovers the exact dot as f32 (no quarter-rate `I2F` on sm_86/89, no extra `iadd`).
+#[inline(always)]
+fn mma_s8_magic(a: [u32; 4], b: [u32; 2]) -> [f32; 4] {
+    let (d0, d1, d2, d3): (u32, u32, u32, u32);
+    let z = MAGIC_BITS;
+    unsafe {
+        core::arch::asm!(
+            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{{d0},{d1},{d2},{d3}}}, {{{a0},{a1},{a2},{a3}}}, {{{b0},{b1}}}, {{{z},{z},{z},{z}}};",
+            d0 = out(reg32) d0, d1 = out(reg32) d1, d2 = out(reg32) d2, d3 = out(reg32) d3,
+            a0 = in(reg32) a[0], a1 = in(reg32) a[1], a2 = in(reg32) a[2], a3 = in(reg32) a[3],
+            b0 = in(reg32) b[0], b1 = in(reg32) b[1],
+            z = in(reg32) z,
+            options(pure, nomem, nostack),
+        );
+    }
+    [
+        f32::from_bits(d0) - MAGIC_F,
+        f32::from_bits(d1) - MAGIC_F,
+        f32::from_bits(d2) - MAGIC_F,
+        f32::from_bits(d3) - MAGIC_F,
+    ]
+}
+
+/// Smem row stride (bytes) of both operands in a ring stage: a weight row's raw 2-block slab
+/// (68 B Q8_0 / 34 B MXFP4, copied from the 16-aligned address at or below it, so it sits
+/// `shift <= 14` bytes in) is converted in place to `[64 B int8 | 2 × f32 scale]`; a token's
+/// raw 2-block `ActQ8` slab is 80 B. 80 = 5 × 16 B makes `ldmatrix` rows (`5r mod 8`) and the
+/// `group`-strided fragment words (`20g mod 32`) bank-conflict-free without swizzling.
+const STRIDE: usize = 80;
+
+/// Streaming (evict-first) f32 store: the GEMM output is written once and must not push the
+/// re-read weight/activation tiles out of L2.
+#[inline(always)]
+unsafe fn st_cs(p: *mut f32, v: f32) {
+    core::arch::asm!("st.global.cs.f32 [{p}], {v};", p = in(reg64) p, v = in(reg32) v.to_bits(), options(nostack));
+}
+
+/// Named-barrier helpers (`bar.sync` / `bar.arrive` with an explicit thread count).
+#[inline(always)]
+unsafe fn bar_sync(id: u32, n: u32) {
+    core::arch::asm!("bar.sync {i}, {n};", i = in(reg32) id, n = in(reg32) n, options(nostack));
+}
+
+#[inline(always)]
+unsafe fn bar_arrive(id: u32, n: u32) {
+    core::arch::asm!("bar.arrive {i}, {n};", i = in(reg32) id, n = in(reg32) n, options(nostack));
+}
+
+/// GEMM body (see the module docs). Stage hand-off uses named barriers: `FULL[slot]`
+/// (producers arrive after converting, consumers sync) and `EMPTY[slot]` (consumers arrive
+/// after their mma, producers sync before refilling). `LAG` = 16-byte global pieces per
+/// producer lane per stage (`>= ceil(5·(BM+BN) / (32·NP))`). `MX`: weights are MXFP4.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn w8a8_tiled_body<
+    const NC: usize,
+    const NP: usize,
+    const WM: usize,
+    const RT: usize,
+    const NT: usize,
+    const ST: usize,
+    const LAG: usize,
+    const MX: bool,
+>(
+    sbase: u32,
+    y: *mut f32,
+    w: *const u8,
+    x_act: *const u8,
+    m: u32,
+    n_in: u32,
+    n_out: u32,
+) {
+    let bm: usize = WM * RT * 16;
+    let bn: usize = (NC / WM) * NT * 8;
+    let nthr = ((NC + NP) * 32) as u32;
+    let stage_bytes = ((bm + bn) * (STRIDE + 8)) as u32;
+    let tid = _thread_idx_x() as u32;
+    let wid = tid >> 5;
+    let lane = tid & 31;
+    let tok_base = _block_idx_x() as u32 * bn as u32;
+    let row_base = _block_idx_y() as u32 * bm as u32;
+    let nblk = (n_in >> 5) as usize;
+    let ns = nblk / 2;
+    let full = |slot: usize| 1 + slot as u32;
+    let empty = |slot: usize| (1 + ST + slot) as u32;
+
+    // Scale arrays are permuted so each consumer lane's 2·RT weight scales (rows
+    // rt·16 + group + {0, 8}) and 2·NT activation scales (tokens nt·8 + 2·tig + {0, 1}) are
+    // contiguous: a couple of `ld.shared.v4` per K block instead of 3·(RT + NT) scalar loads.
+    let sw_pos = |r: usize| {
+        let span = r / (RT * 16);
+        let rl = r - span * RT * 16;
+        span * RT * 16 + (rl & 7) * 2 * RT + (rl >> 4) * 2 + ((rl >> 3) & 1)
+    };
+    let sx_pos = |t: usize| {
+        let span = t / (NT * 8);
+        let tl = t - span * NT * 8;
+        span * NT * 8 + ((tl >> 1) & 3) * 2 * NT + (tl >> 3) * 2 + (tl & 1)
+    };
+    if wid as usize >= NC {
+        // ------------------------------- producer warps -------------------------------
+        // Producer warp `pw` owns weight rows `pw·BM/NP ..` and tokens `pw·BN/NP ..` of every
+        // stage: it loads their raw slabs with `ld.global.nc.v4` into registers (consecutive
+        // lanes on consecutive 16-byte pieces), stores them, and converts them in place —
+        // warp-local data, so only `bar.warp.sync` is needed before the `FULL` arrive. Loads
+        // are double-buffered in registers: stage s+2 is requested right after stage s's raw
+        // bytes are stored.
+        let pw = wid as usize - NC;
+        let mxfp4 = MX;
+        let slab: usize = if mxfp4 { 34 } else { 68 };
+        let ppr_a: usize = if mxfp4 { 3 } else { 5 };
+        let row_bytes = nblk * slab / 2;
+        let act_stride = nblk * 40;
+        let w_end = n_out as usize * row_bytes;
+        let ra_n = bm / NP; // weight rows per producer warp
+        let rb_n = bn / NP; // tokens per producer warp
+        let a0 = pw * ra_n;
+        let b0 = pw * rb_n;
+        let pa = ra_n * ppr_a;
+        let pieces = pa + rb_n * 5;
+        let ln = lane as usize;
+
+        // Request stage `s`'s pieces (warp piece `p = lane + 32·i`) into register buffer `$r`.
+        macro_rules! ldg_stage {
+            ($s:expr, $r:ident) => {{
+                let s: usize = $s;
+                w8t_unroll!(i < LAG => {
+                    let p = ln + 32 * i;
+                    $r[i] = [0; 4];
+                    if p < pa {
+                        let r = p / ppr_a;
+                        let k = p - r * ppr_a;
+                        let gr = row_base + (a0 + r) as u32;
+                        if gr < n_out {
+                            let start = gr as usize * row_bytes + s * slab;
+                            let off = (start & !15) + k * 16;
+                            if off + 16 <= w_end {
+                                $r[i] = ldg_v4(w.add(off));
+                            } else {
+                                // Tail of the tensor's last row: word loads never leave the
+                                // 4-byte word holding the final bytes.
+                                for q in 0..4 {
+                                    if off + 4 * q < w_end {
+                                        $r[i][q] = ldg_u32(w.add(off + 4 * q));
+                                    }
+                                }
+                            }
+                        }
+                    } else if p < pieces {
+                        let qq = p - pa;
+                        let t = qq / 5;
+                        let k = qq - t * 5;
+                        let gt = tok_base + (b0 + t) as u32;
+                        if gt < m {
+                            $r[i] = ldg_v4(x_act.add(gt as usize * act_stride + s * 80 + k * 16));
+                        }
+                    }
+                });
+            }};
+        }
+        // Store register buffer `$r` (stage `s`) into its ring slot's raw rows.
+        macro_rules! sts_stage {
+            ($s:expr, $r:ident) => {{
+                let s: usize = $s;
+                let st = sbase + (s % ST) as u32 * stage_bytes;
+                w8t_unroll!(i < LAG => {
+                    let p = ln + 32 * i;
+                    if p < pa {
+                        let r = p / ppr_a;
+                        let k = p - r * ppr_a;
+                        sts_v4(st + ((a0 + r) * STRIDE + k * 16) as u32, $r[i]);
+                    } else if p < pieces {
+                        let qq = p - pa;
+                        let t = qq / 5;
+                        let k = qq - t * 5;
+                        sts_v4(st + ((bm + b0 + t) * STRIDE + k * 16) as u32, $r[i]);
+                    }
+                });
+            }};
+        }
+        // One producer step for stage `s` held in `$r`: wait for its slot, store, request
+        // stage s+2 into the same registers, then convert + publish stage s. Lane pairs
+        // (2i, 2i+1) convert the two blocks of one row; both read before either writes.
+        macro_rules! step {
+            ($s:expr, $r:ident) => {{
+                let s: usize = $s;
+                let slot = s % ST;
+                if s >= ST {
+                    bar_sync(empty(slot), nthr);
+                }
+                sts_stage!(s, $r);
+                if s + 2 < ns {
+                    ldg_stage!(s + 2, $r);
+                }
+                syncwarp();
+                let st = sbase + slot as u32 * stage_bytes;
+                let swp = st + ((bm + bn) * STRIDE) as u32;
+                let sxp = swp + (2 * bm * 4) as u32;
+                let j = ln & 1;
+                let mut it = ln;
+                let iend = 2 * if ra_n > rb_n { ra_n } else { rb_n };
+                while it < iend {
+                    let row = a0 + (it >> 1);
+                    let brow = bm + b0 + (it >> 1);
+                    let do_a = it < 2 * ra_n;
+                    let do_b = it < 2 * rb_n;
+                    let rb = st + (row * STRIDE) as u32;
+                    let shift = ((row_base as usize + row) * row_bytes + s * slab) & 15;
+                    let (q, d) = if !do_a {
+                        ([0u32; 8], 0.0)
+                    } else if mxfp4 {
+                        let o = shift + 17 * j;
+                        let wb = rb + (o & !3) as u32;
+                        let sub = (o & 3) as u32;
+                        let mut wv = [0u32; 5];
+                        w8t_unroll!(i < 5 => { wv[i] = lds_u32(wb + 4 * i as u32); });
+                        let e = (wv[0] >> (8 * sub)) & 0xff;
+                        let sh = 8 * (sub + 1);
+                        let mut rq = [0u32; 4];
+                        w8t_unroll!(i < 4 => { rq[i] = shf_r_clamp(wv[i], wv[i + 1], sh); });
+                        (mxfp4_expand(rq), 0.5 * math::e8m0_to_f32(e as u8))
+                    } else {
+                        let wb = rb + ((shift + 34 * j) & !3) as u32;
+                        let sh = if j == 0 { 16 } else { 32 };
+                        let mut wv = [0u32; 9];
+                        w8t_unroll!(i < 8 => { wv[i] = lds_u32(wb + 4 * i as u32); });
+                        wv[8] = lds_u32(wb + 32);
+                        let mut q = [0u32; 8];
+                        w8t_unroll!(i < 8 => { q[i] = shf_r_clamp(wv[i], wv[i + 1], sh); });
+                        (q, f16_bits_to_f32((wv[0] >> (sh - 16)) & 0xffff))
+                    };
+                    let bb = st + (brow * STRIDE) as u32;
+                    let (mut v0, mut v1, mut v2, mut v3, mut db) = ([0u32; 2], [0u32; 2], [0u32; 2], [0u32; 2], 0u32);
+                    if do_b {
+                        let qb = bb + (40 * j + 8) as u32;
+                        v0 = lds_u32x2(qb);
+                        v1 = lds_u32x2(qb + 8);
+                        v2 = lds_u32x2(qb + 16);
+                        v3 = lds_u32x2(qb + 24);
+                        db = lds_u32(bb + 40 * j as u32);
+                    }
+                    syncwarp();
+                    if do_a {
+                        let o = rb + (32 * j) as u32;
+                        sts_v4(o, [q[0], q[1], q[2], q[3]]);
+                        sts_v4(o + 16, [q[4], q[5], q[6], q[7]]);
+                        sts_u32(swp + ((j * bm + sw_pos(row)) * 4) as u32, d.to_bits());
+                    }
+                    if do_b {
+                        let o = bb + (32 * j) as u32;
+                        sts_v4(o, [v0[0], v0[1], v1[0], v1[1]]);
+                        sts_v4(o + 16, [v2[0], v2[1], v3[0], v3[1]]);
+                        sts_u32(sxp + ((j * bn + sx_pos(brow - bm)) * 4) as u32, db);
+                    }
+                    it += 32;
+                }
+                bar_arrive(full(slot), nthr);
+            }};
+        }
+        let mut ra = [[0u32; 4]; LAG];
+        let mut rb = [[0u32; 4]; LAG];
+        ldg_stage!(0, ra);
+        if ns > 1 {
+            ldg_stage!(1, rb);
+        }
+        let mut s = 0usize;
+        while s < ns {
+            step!(s, ra);
+            if s + 1 < ns {
+                step!(s + 1, rb);
+            }
+            s += 2;
+        }
+        return;
+    }
+
+    // ------------------------------- consumer warps -------------------------------
+    let group = lane >> 2;
+    let tig = lane & 3;
+    let wm = wid as usize % WM;
+    let wn = wid as usize / WM;
+    let row0 = wm * RT * 16;
+    let tok0 = wn * NT * 8;
+    let a_off = ((row0 + (lane & 7) as usize + (((lane >> 3) & 1) as usize) * 8) * STRIDE) as u32 + (lane >> 4) * 16;
+    let b_off = ((tok0 + (lane & 7) as usize + ((lane >> 4) as usize) * 8) * STRIDE) as u32 + ((lane >> 3) & 1) * 16;
+    let sw_off = ((bm + bn) * STRIDE + (row0 + group as usize * 2 * RT) * 4) as u32;
+    let sx_off = ((bm + bn) * STRIDE + 2 * bm * 4 + (tok0 + tig as usize * 2 * NT) * 4) as u32;
+    let mut acc = [[[0.0f32; 4]; NT]; RT];
+    let mut s = 0usize;
+    while s < ns {
+        let slot = s % ST;
+        bar_sync(full(slot), nthr);
+        let abase = sbase + slot as u32 * stage_bytes;
+        let bbase = abase + (bm * STRIDE) as u32;
+        w8t_unroll!(kk < 2 => {
+            let kk = kk as u32;
+            let mut a = [[0u32; 4]; RT];
+            w8t_unroll!(rt < RT => {
+                a[rt] = ldsm_x4(abase + a_off + (rt * 16 * STRIDE) as u32 + 32 * kk);
+            });
+            let mut swv = [0u32; 16];
+            w8t_unroll!(v < 4 => {
+                if v * 4 < 2 * RT {
+                    let x = lds_v4(abase + sw_off + ((kk as usize * bm + 4 * v) * 4) as u32);
+                    w8t_unroll!(e < 4 => { swv[4 * v + e] = x[e]; });
+                }
+            });
+            let mut b = [[0u32; 2]; NT];
+            w8t_unroll!(np < NT / 2 => {
+                let r = ldsm_x4(bbase + b_off + (np * 16 * STRIDE) as u32 + 32 * kk);
+                b[2 * np] = [r[0], r[1]];
+                b[2 * np + 1] = [r[2], r[3]];
+            });
+            let mut sxv = [0u32; 16];
+            w8t_unroll!(v < 4 => {
+                if v * 4 < 2 * NT {
+                    let x = lds_v4(abase + sx_off + ((kk as usize * bn + 4 * v) * 4) as u32);
+                    w8t_unroll!(e < 4 => { sxv[4 * v + e] = x[e]; });
+                }
+            });
+            let sw: [[f32; 2]; RT] = core::array::from_fn(|rt| [f32::from_bits(swv[2 * rt]), f32::from_bits(swv[2 * rt + 1])]);
+            let sx: [[f32; 2]; NT] = core::array::from_fn(|nt| [f32::from_bits(sxv[2 * nt]), f32::from_bits(sxv[2 * nt + 1])]);
+            w8t_unroll!(rt < RT => {
+                w8t_unroll!(nt < NT => {
+                    let d = mma_s8_magic(a[rt], b[nt]);
+                    let c = &mut acc[rt][nt];
+                    c[0] += d[0] * (sw[rt][0] * sx[nt][0]);
+                    c[1] += d[1] * (sw[rt][0] * sx[nt][1]);
+                    c[2] += d[2] * (sw[rt][1] * sx[nt][0]);
+                    c[3] += d[3] * (sw[rt][1] * sx[nt][1]);
+                });
+            });
+        });
+        if s + ST < ns {
+            bar_arrive(empty(slot), nthr);
+        }
+        s += 1;
+    }
+
+    let n_out_us = n_out as usize;
+    w8t_unroll!(rt < RT => {
+        let r_lo = row_base + (row0 + rt * 16) as u32 + group;
+        w8t_unroll!(nt < NT => {
+            let t0 = tok_base + (tok0 + nt * 8) as u32 + tig * 2;
+            let v = acc[rt][nt];
+            if t0 < m {
+                let yp = y.add(t0 as usize * n_out_us);
+                if r_lo < n_out {
+                    st_cs(yp.add(r_lo as usize), v[0]);
+                }
+                if r_lo + 8 < n_out {
+                    st_cs(yp.add(r_lo as usize + 8), v[2]);
+                }
+            }
+            if t0 + 1 < m {
+                let yp = y.add((t0 + 1) as usize * n_out_us);
+                if r_lo < n_out {
+                    st_cs(yp.add(r_lo as usize), v[1]);
+                }
+                if r_lo + 8 < n_out {
+                    st_cs(yp.add(r_lo as usize + 8), v[3]);
+                }
+            }
+        });
+    });
+}
+
+macro_rules! w8t_entry {
+    ($name:ident, $nc:literal, $np:literal, $wm:literal, $rt:literal, $nt:literal, $st:literal, $lag:literal) => {
+        /// Smem-staged, warp-specialized int8 tensor-core prefill GEMM (see [`w8a8_tiled_body`]).
+        #[no_mangle]
+        pub unsafe extern "ptx-kernel" fn $name(
+            y: *mut f32,
+            w: *const u8,
+            x_act: *const u8,
+            m: u32,
+            n_in: u32,
+            n_out: u32,
+            ty: u32,
+        ) {
+            let s: u32;
+            core::arch::asm!("mov.u32 {0}, tllm_w8t_smem;", out(reg32) s);
+            if ty == 39 {
+                w8a8_tiled_body::<$nc, $np, $wm, $rt, $nt, $st, $lag, true>(s, y, w, x_act, m, n_in, n_out);
+            } else {
+                w8a8_tiled_body::<$nc, $np, $wm, $rt, $nt, $st, $lag, false>(s, y, w, x_act, m, n_in, n_out);
+            }
+        }
+    };
+}
+
+// Dynamic shared memory must be declared at module scope in PTX (`.extern` is illegal inside a
+// function body); like CUDA's `extern __shared__`, every entry's dynamic smem starts at it.
+core::arch::global_asm!(".extern .shared .align 128 .b8 tllm_w8t_smem[];");
+
+// Args: consumer warps, producer warps, WM, RT, NT, stages, LAG. Both are 512-thread CTAs
+// (8 consumer warps with 64×32 / 32×32 warp tiles + 8 producer warps), one CTA per SM.
+// 128 rows × 128 tokens, 4 stages: 88 KB smem — the large-m workhorse.
+w8t_entry!(gemm_w8a8_tiled_128x128, 8, 8, 2, 4, 4, 4, 5);
+// 128 rows × 64 tokens, 4 stages: 66 KB smem — more CTAs when the 128×128 grid is under a wave.
+w8t_entry!(gemm_w8a8_tiled_128x64, 8, 8, 4, 2, 4, 4, 4);

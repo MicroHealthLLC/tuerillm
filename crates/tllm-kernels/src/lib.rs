@@ -30,6 +30,11 @@ mod kernels {
     #[cfg(feature = "mma")]
     mod flash_mma;
 
+    /// Smem-staged, `cp.async`-pipelined int8 tensor-core GEMM for large-`m` prefill
+    /// (`gemm_w8a8_tiled_*`).
+    #[cfg(feature = "mma")]
+    mod w8a8_tiled;
+
     #[panic_handler]
     fn panic(_: &core::panic::PanicInfo) -> ! {
         // No unwinding on device; trap the thread.
