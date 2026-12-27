@@ -50,6 +50,8 @@ mod kernels {
     mod nc_graph;
     /// Speculative decoding: `DFlash2` draft-head top-K pack + on-device selector walk (`spec_k_*`).
     mod spec_k;
+    /// Grouped MoE expert GEMV for multi-user decode (llama.cpp `mmvq` ids + vLLM `moe_align`).
+    mod moe_grouped;
 
     #[panic_handler]
     fn panic(_: &core::panic::PanicInfo) -> ! {

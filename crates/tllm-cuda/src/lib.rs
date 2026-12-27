@@ -20,6 +20,7 @@ pub mod gemma_vision;
 pub mod glimmer;
 pub mod glimmer_tp;
 pub mod media_st;
+pub mod moe;
 pub mod nemochonk;
 pub mod paged_kv;
 pub mod pixtral_vision;
