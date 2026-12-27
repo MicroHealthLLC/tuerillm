@@ -22,6 +22,23 @@ fn bad_val(got: f32, want: f32) -> bool {
     (got - want).abs() > want.abs() * 0.016 + 1e-6
 }
 
+/// Expected value at `i` (sum over ranks of `(g + 1) * (i % 1000)`).
+fn want_at(tri: f32, i: usize) -> f32 {
+    tri * (i % 1000) as f32
+}
+
+/// Wrong beyond bf16 rounding AND beyond the int8 wire format's block error (each partial and
+/// the reduced sum are quantized per 32 elements, error <= block amax / 254 each).
+fn bad_at(got: &[f32], tri: f32, i: usize, w: usize) -> bool {
+    let want = want_at(tri, i);
+    if !bad_val(got[i], want) {
+        return false;
+    }
+    let b0 = i / 32 * 32;
+    let amax = (b0..(b0 + 32).min(got.len())).map(|j| want_at(tri, j).abs()).fold(0.0f32, f32::max);
+    (got[i] - want).abs() > amax * (w as f32 + 1.0) / 254.0 * 1.01 + 1e-6
+}
+
 fn main() -> Result<()> {
     let gpus: Vec<usize> = std::env::var("TP_GPUS")
         .unwrap_or_else(|_| "0,1".into())
@@ -259,11 +276,19 @@ fn main() -> Result<()> {
     let mut ok = true;
     for g in 0..w {
         let got = grp.streams[g].clone_dtoh(unsafe { &*cells[g].0.get() })?;
-        let bad = (0..n).filter(|&i| bad_val(got[i], tri * (i % 1000) as f32)).count();
+        let bad = (0..n).filter(|&i| bad_at(&got, tri, i, w)).count();
         if bad > 0 {
             ok = false;
-            let i = (0..n).find(|&i| bad_val(got[i], tri * (i % 1000) as f32)).unwrap();
+            let i = (0..n).find(|&i| bad_at(&got, tri, i, w)).unwrap();
             println!("rank {g}: {bad} wrong (first i={i}: got {} want {})", got[i], tri * (i % 1000) as f32);
+        }
+    }
+    let r0 = grp.streams[0].clone_dtoh(unsafe { &*cells[0].0.get() })?;
+    for g in 1..w {
+        let got = grp.streams[g].clone_dtoh(unsafe { &*cells[g].0.get() })?;
+        if got.iter().zip(&r0).any(|(a, b)| a.to_bits() != b.to_bits()) {
+            ok = false;
+            println!("rank {g} differs bitwise from rank 0");
         }
     }
     println!("{}", if ok { "ALL-REDUCE CORRECT" } else { "ALL-REDUCE WRONG" });
@@ -276,7 +301,7 @@ fn main() -> Result<()> {
     run(1, &mut recvs, &mut accs)?;
     for g in 0..w {
         let got = grp.streams[g].clone_dtoh(unsafe { &*cells[g].0.get() })?;
-        if (0..n).any(|i| bad_val(got[i], tri * (i % 1000) as f32)) {
+        if (0..n).any(|i| bad_at(&got, tri, i, w)) {
             ok = false;
             println!("rank {g}: wrong after {iters} calls");
         }

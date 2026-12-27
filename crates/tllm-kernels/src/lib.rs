@@ -1669,6 +1669,87 @@ mod kernels {
         }
     }
 
+    /// Quantize one 32-element block per warp to symmetric int8 (Q8_0-style): returns the
+    /// quant for this lane and writes nothing. `d` is the block scale (`amax / 127`).
+    #[inline(always)]
+    unsafe fn q8_lane(v: f32) -> (i8, f32) {
+        let a = if v < 0.0 { -v } else { v };
+        let amax = warp_max_f32(a);
+        let d = amax / 127.0;
+        let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        let sc = v * id;
+        let mut q = if sc >= 0.0 { (sc + 0.5) as i32 } else { (sc - 0.5) as i32 };
+        q = q.clamp(-127, 127);
+        (q as i8, d)
+    }
+
+    /// Int8 wire format of the host-staged TP all-reduce (1.125 B/element vs bf16's 2): quants
+    /// `q[i]` contiguous, f32 scale of block `i / 32` at byte `scale_off + (i / 32) * 4`.
+    /// `q[i] = q8(src[src_off + i])`. One warp per block; `n % 32 == 0`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn ar_f32_to_q8(q: *mut u8, scale_off: u32, src: *const f32, src_off: u32, n: u32) {
+        let i = gid();
+        if i >= n {
+            return;
+        }
+        let (qi, d) = q8_lane(*src.add((src_off + i) as usize));
+        *(q.add(i as usize) as *mut i8) = qi;
+        if i & 31 == 0 {
+            *(q.add((scale_off + (i >> 5) * 4) as usize) as *mut f32) = d;
+        }
+    }
+
+    /// Reduce-scatter step of the int8 all-reduce for one segment of `seg` elements (`seg % 32 == 0`):
+    /// `r = own[own_off + i] + sum_j deq(recv_j[i])` (recv quants at `j * seg + i`, scales at
+    /// `recv_scale_off + (j * seg / 32 + i / 32) * 4`), then `send[send_off + i] = q8(r)` (scales at
+    /// `send_scale_off + ((send_off + i) / 32) * 4`) and `own[own_off + i] = deq(q8(r))`, so every rank
+    /// ends with bit-identical values.
+    #[no_mangle]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "ptx-kernel" fn ar_q8_seg_sum(
+        own: *mut f32,
+        own_off: u32,
+        recv: *const u8,
+        recv_scale_off: u32,
+        nsrc: u32,
+        seg: u32,
+        send: *mut u8,
+        send_off: u32,
+        send_scale_off: u32,
+    ) {
+        let i = gid();
+        if i >= seg {
+            return;
+        }
+        let o = (own_off + i) as usize;
+        let mut acc = *own.add(o);
+        let mut j = 0u32;
+        while j < nsrc {
+            let qv = *(recv.add((j * seg + i) as usize) as *const i8) as f32;
+            let d = *(recv.add((recv_scale_off + ((j * seg + i) >> 5) * 4) as usize) as *const f32);
+            acc += qv * d;
+            j += 1;
+        }
+        let (qi, d) = q8_lane(acc);
+        let si = send_off + i;
+        *(send.add(si as usize) as *mut i8) = qi;
+        if si & 31 == 0 {
+            *(send.add((send_scale_off + (si >> 5) * 4) as usize) as *mut f32) = d;
+        }
+        *own.add(o) = qi as f32 * d;
+    }
+
+    /// `dst[dst_off + i] = deq(q[i])` for the int8 wire format (scales at `scale_off`).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn ar_q8_to_f32(dst: *mut f32, dst_off: u32, q: *const u8, scale_off: u32, n: u32) {
+        let i = gid();
+        if i < n {
+            let qv = *(q.add(i as usize) as *const i8) as f32;
+            let d = *(q.add((scale_off + (i >> 5) * 4) as usize) as *const f32);
+            *dst.add((dst_off + i) as usize) = qv * d;
+        }
+    }
+
     /// `dst[dst_off + i] = f32(src[i])` for bf16 `src`.
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn ar_bf16_to_f32(dst: *mut f32, dst_off: u32, src: *const u16, n: u32) {

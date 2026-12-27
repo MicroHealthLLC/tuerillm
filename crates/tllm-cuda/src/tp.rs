@@ -154,6 +154,12 @@ fn all_pairs_p2p(ctxs: &[Arc<CudaContext>]) -> bool {
     true
 }
 
+/// Int8 wire format for the host-staged all-reduce (`TLLM_AR_Q8=0` restores bf16).
+fn ar_q8_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_AR_Q8").map(|v| v != "0").unwrap_or(true))
+}
+
 /// Pinned host slots + per-rank device scratch for [`TpEventBarrier::all_reduce_host`].
 struct HostAr {
     /// `2 (parity) * w * HOST_AR_CAP` bf16 elements of portable page-locked host memory.
@@ -646,6 +652,9 @@ impl TpEventBarrier {
         n: usize,
         barrier: &std::sync::Barrier,
     ) -> Result<()> {
+        if n.is_multiple_of(32) && ar_q8_enabled() {
+            return self.all_reduce_host_q8(ha, g, w, k, s, own, n, barrier);
+        }
         let mut guard = ha.scratch[g].lock().map_err(|_| anyhow::anyhow!("host all-reduce scratch poisoned"))?;
         let (send, recv) = &mut *guard;
         let sp = {
@@ -708,6 +717,116 @@ impl TpEventBarrier {
                 }
             }
             k.ar_bf16_to_f32(own, off as u32, send, l as u32)?;
+            off += l;
+        }
+        Ok(())
+    }
+
+    /// [`Self::all_reduce_host`] with an int8 wire format (Q8_0-style: 32 int8 + one f32 scale per
+    /// block, 1.125 B/element vs bf16's 2). Large TP all-reduces run at the host-DMA ceiling
+    /// (~15 GB/s aggregate on 4x A5000), so 44% fewer bytes is 44% less time. Per-block int8 has
+    /// the same error scale as the per-32 activation quantization every W8A8 GEMM already applies.
+    /// Same three fences and parity double-buffering as the bf16 path. Byte layout of each host
+    /// slot / `send`: quants at 0, block scales at `HOST_AR_CAP`; `recv`: quants of peer `j` at
+    /// `j * m`, scales at `(w - 1) * seg_cap + j * (m / 32) * 4`. Needs `n % 32 == 0`.
+    #[allow(clippy::too_many_arguments)]
+    fn all_reduce_host_q8(
+        &self,
+        ha: &HostAr,
+        g: usize,
+        w: usize,
+        k: &Kernels,
+        s: &Arc<CudaStream>,
+        own: &mut CudaSlice<f32>,
+        n: usize,
+        barrier: &std::sync::Barrier,
+    ) -> Result<()> {
+        let mut guard = ha.scratch[g].lock().map_err(|_| anyhow::anyhow!("host all-reduce scratch poisoned"))?;
+        let (send, recv) = &mut *guard;
+        let sp = {
+            let (p, _g) = send.device_ptr(s);
+            p
+        };
+        let rp = {
+            let (p, _g) = recv.device_ptr(s);
+            p
+        };
+        let raw = s.cu_stream();
+        let ck = |r: cu::CUresult, what: &str| -> Result<()> {
+            if r != cu::CUresult::CUDA_SUCCESS {
+                bail!("host q8 all-reduce {what} (rank {g}) failed: {r:?}");
+            }
+            Ok(())
+        };
+        let cap = HOST_AR_CAP; // byte offset of the scales inside a slot / `send`
+        let seg_cap = HOST_AR_CAP.div_ceil(w).next_multiple_of(64);
+        let rs = (w - 1) * seg_cap; // byte offset of the scales inside `recv`
+        let mut off = 0usize;
+        while off < n {
+            let l = (n - off).min(HOST_AR_CAP);
+            let b = ha.parity[g].fetch_add(1, Ordering::Relaxed) & 1;
+            let slot = |r: usize| unsafe { (ha.host as *mut u8).add((b * w + r) * HOST_AR_CAP * 2) };
+            let seg = l.div_ceil(w).next_multiple_of(64);
+            let range = |p: usize| ((p * seg).min(l), ((p + 1) * seg).min(l));
+            unsafe {
+                let _ = cu::cuCtxSetCurrent(self.ctxs[g].cu_ctx());
+            }
+            k.ar_f32_to_q8(send, cap as u32, own, off as u32, l as u32)?;
+            ck(unsafe { cu::cuMemcpyDtoHAsync_v2(slot(g).cast(), sp, l, raw) }, "upload q")?;
+            ck(unsafe { cu::cuMemcpyDtoHAsync_v2(slot(g).add(cap).cast(), sp + cap as u64, l / 8, raw) }, "upload s")?;
+            self.record_ready_stream(g, s)?;
+            barrier.wait();
+            self.wait_all_ready_stream(g, s)?;
+            let (a, bnd) = range(g);
+            let m = bnd - a;
+            if m > 0 {
+                let mut j = 0usize;
+                for p in 0..w {
+                    if p == g {
+                        continue;
+                    }
+                    let dq = rp + (j * m) as u64;
+                    let ds = rp + (rs + j * (m / 32) * 4) as u64;
+                    ck(unsafe { cu::cuMemcpyHtoDAsync_v2(dq, slot(p).add(a).cast(), m, raw) }, "seg download q")?;
+                    let src_s = unsafe { slot(p).add(cap + (a / 32) * 4) };
+                    ck(unsafe { cu::cuMemcpyHtoDAsync_v2(ds, src_s.cast(), m / 8, raw) }, "seg download s")?;
+                    j += 1;
+                }
+                k.ar_q8_seg_sum(
+                    own,
+                    (off + a) as u32,
+                    recv,
+                    rs as u32,
+                    (w - 1) as u32,
+                    m as u32,
+                    send,
+                    a as u32,
+                    cap as u32,
+                )?;
+                let dst_q = unsafe { slot(g).add(a) };
+                let dst_s = unsafe { slot(g).add(cap + (a / 32) * 4) };
+                ck(unsafe { cu::cuMemcpyDtoHAsync_v2(dst_q.cast(), sp + a as u64, m, raw) }, "seg upload q")?;
+                let src_s = sp + (cap + (a / 32) * 4) as u64;
+                ck(unsafe { cu::cuMemcpyDtoHAsync_v2(dst_s.cast(), src_s, m / 8, raw) }, "seg upload s")?;
+            }
+            self.record_done_stream(g, s)?;
+            barrier.wait();
+            self.wait_all_done_stream(g, s)?;
+            for p in 0..w {
+                if p == g {
+                    continue;
+                }
+                let (pa, pb) = range(p);
+                if pb > pa {
+                    let mm = pb - pa;
+                    let src_q = unsafe { slot(p).add(pa) };
+                    let src_s = unsafe { slot(p).add(cap + (pa / 32) * 4) };
+                    ck(unsafe { cu::cuMemcpyHtoDAsync_v2(sp + pa as u64, src_q.cast(), mm, raw) }, "gather q")?;
+                    let dst_s = sp + (cap + (pa / 32) * 4) as u64;
+                    ck(unsafe { cu::cuMemcpyHtoDAsync_v2(dst_s, src_s.cast(), mm / 8, raw) }, "gather s")?;
+                }
+            }
+            k.ar_q8_to_f32(own, off as u32, send, cap as u32, l as u32)?;
             off += l;
         }
         Ok(())

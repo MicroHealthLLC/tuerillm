@@ -131,6 +131,9 @@ pub struct Kernels {
     ar_seg_sum: CudaFunction,
     ar_f32_to_bf16: CudaFunction,
     ar_bf16_seg_sum: CudaFunction,
+    ar_f32_to_q8: CudaFunction,
+    ar_q8_seg_sum: CudaFunction,
+    ar_q8_to_f32: CudaFunction,
     ar_bf16_to_f32: CudaFunction,
     mul_assign: CudaFunction,
     softcap: CudaFunction,
@@ -370,6 +373,9 @@ impl Kernels {
             ar_seg_sum: f("ar_seg_sum_f32")?,
             ar_f32_to_bf16: f("ar_f32_to_bf16")?,
             ar_bf16_seg_sum: f("ar_bf16_seg_sum")?,
+            ar_f32_to_q8: f("ar_f32_to_q8")?,
+            ar_q8_seg_sum: f("ar_q8_seg_sum")?,
+            ar_q8_to_f32: f("ar_q8_to_f32")?,
             ar_bf16_to_f32: f("ar_bf16_to_f32")?,
             mul_assign: f("mul_assign_f32")?,
             softcap: f("softcap_f32")?,
@@ -574,6 +580,65 @@ impl Kernels {
         let mut lb = self.stream.launch_builder(&self.ar_bf16_seg_sum);
         lb.arg(own).arg(&own_off).arg(recv).arg(&nsrc).arg(&seg).arg(send).arg(&send_off);
         unsafe { lb.launch(grid(seg)) }?;
+        Ok(())
+    }
+
+    /// Int8 all-reduce wire format: `q[i] = q8(src[src_off + i])`, block scales at byte
+    /// `scale_off` of `q` (see the `ar_f32_to_q8` kernel). `n % 32 == 0`.
+    pub fn ar_f32_to_q8(
+        &self,
+        q: &mut CudaSlice<u16>,
+        scale_off: u32,
+        src: &CudaSlice<f32>,
+        src_off: u32,
+        n: u32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.ar_f32_to_q8);
+        lb.arg(q).arg(&scale_off).arg(src).arg(&src_off).arg(&n);
+        unsafe { lb.launch(grid(n)) }?;
+        Ok(())
+    }
+
+    /// Int8 all-reduce segment sum (see the `ar_q8_seg_sum` kernel).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ar_q8_seg_sum(
+        &self,
+        own: &mut CudaSlice<f32>,
+        own_off: u32,
+        recv: &CudaSlice<u16>,
+        recv_scale_off: u32,
+        nsrc: u32,
+        seg: u32,
+        send: &mut CudaSlice<u16>,
+        send_off: u32,
+        send_scale_off: u32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.ar_q8_seg_sum);
+        lb.arg(own)
+            .arg(&own_off)
+            .arg(recv)
+            .arg(&recv_scale_off)
+            .arg(&nsrc)
+            .arg(&seg)
+            .arg(send)
+            .arg(&send_off)
+            .arg(&send_scale_off);
+        unsafe { lb.launch(grid(seg)) }?;
+        Ok(())
+    }
+
+    /// `dst[dst_off + i] = deq(q[i])`, `i < n` (int8 wire format, scales at byte `scale_off`).
+    pub fn ar_q8_to_f32(
+        &self,
+        dst: &mut CudaSlice<f32>,
+        dst_off: u32,
+        q: &CudaSlice<u16>,
+        scale_off: u32,
+        n: u32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.ar_q8_to_f32);
+        lb.arg(dst).arg(&dst_off).arg(q).arg(&scale_off).arg(&n);
+        unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
 
