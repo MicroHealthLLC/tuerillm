@@ -178,6 +178,9 @@ pub struct Kernels {
     /// `up` projection scratch for the W8A8 route of [`Self::ffn_gate_up_dp4a_b8`] (`8 × 65536`).
     up_w8a8: std::sync::Mutex<CudaSlice<f32>>,
     gated_act_mul: CudaFunction,
+    gemm_fw_smallm: CudaFunction,
+    /// GQA-packed split-KV paged decode attention for head_dim 128 / 256 / 512.
+    paged_attn_decode_gqa: [CudaFunction; 3],
     embed_gather_gguf: CudaFunction,
     ffn_gate_up_gguf: CudaFunction,
     ffn_gate_up_dp4a_b8: CudaFunction,
@@ -329,6 +332,12 @@ impl Kernels {
             act_w8a8,
             up_w8a8,
             gated_act_mul: f("gated_act_mul_f32")?,
+            gemm_fw_smallm: f("gemm_fw_smallm_f32")?,
+            paged_attn_decode_gqa: [
+                f("paged_attn_decode_gqa_d128")?,
+                f("paged_attn_decode_gqa_d256")?,
+                f("paged_attn_decode_gqa_d512")?,
+            ],
             embed_gather_gguf: f("embed_gather_gguf_f32")?,
             ffn_gate_up_gguf: f("ffn_gate_up_gguf_f32")?,
             ffn_gate_up_dp4a_b8: f("ffn_gate_up_dp4a_b8_f32")?,
@@ -1510,6 +1519,25 @@ impl Kernels {
             return Ok(());
         }
 
+        // Unquantized (F32 / F16 / BF16) weights at small batch: warp-per-row streaming GEMM
+        // (the 64x64 tensor-core tile launches only n_out/64 CTAs for skinny projections).
+        if m <= 128 && n_in.is_multiple_of(4) && matches!(ty, F32 | F16 | BF16) {
+            let wty = match ty {
+                F32 => 0u32,
+                F16 => 1,
+                _ => 30,
+            };
+            let cfg = LaunchConfig {
+                grid_dim: (n_out.div_ceil(8), m.div_ceil(8), 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut lb = self.stream.launch_builder(&self.gemm_fw_smallm);
+            lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&wty);
+            unsafe { lb.launch(cfg) }?;
+            return Ok(());
+        }
+
         // W8A8 int8 tensor cores for every m >= 2 on Q8_0 / MXFP4 (3-17x the bf16/dp4a paths
         // for batched decode, ~2.5x for prefill; see examples/w8a8_bench).
         if self.w8a8_supports(ty, n_in) {
@@ -1840,6 +1868,49 @@ impl Kernels {
             return Ok(());
         }
         let max_seq_len = max_blocks_per_seq.saturating_mul(block_size);
+        // GQA-packed kernel: one CTA per (seq, kv head) serves the whole query group.
+        let gqa_ok = n_kv_heads > 0
+            && n_q_heads.is_multiple_of(n_kv_heads)
+            && head_dim.is_multiple_of(128)
+            && head_dim <= 512
+            && (n_q_heads / n_kv_heads) <= 16
+            && (n_q_heads / n_kv_heads) * head_dim <= 4096
+            && std::env::var("TLLM_DECODE_ATTN").map(|v| v != "legacy").unwrap_or(true);
+        if gqa_ok {
+            let ctas = batch * n_kv_heads;
+            let eff_len = if window > 0 { max_seq_len.min(window) } else { max_seq_len };
+            let mut n_splits = 256u32.div_ceil(ctas.max(1)).min(eff_len.div_ceil(128).max(1)).clamp(1, 16);
+            while n_splits > 1 && (total_q * n_splits) as usize * (2 + head_dim as usize) > PARTIALS_CAP {
+                n_splits -= 1;
+            }
+            let f = &self.paged_attn_decode_gqa[(head_dim / 128).trailing_zeros() as usize];
+            let cfg = LaunchConfig { grid_dim: (ctas, n_splits, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            let mut lb = self.stream.launch_builder(f);
+            lb.arg(&mut *out)
+                .arg(&self.partials)
+                .arg(q)
+                .arg(k_pool)
+                .arg(v_pool)
+                .arg(block_tables)
+                .arg(seq_lens)
+                .arg(&max_blocks_per_seq)
+                .arg(&block_size)
+                .arg(&n_q_heads)
+                .arg(&n_kv_heads)
+                .arg(&scale)
+                .arg(&window)
+                .arg(&softcap)
+                .arg(&kv_dtype)
+                .arg(&n_splits);
+            unsafe { lb.launch(cfg) }?;
+            if n_splits > 1 {
+                let red_cfg = LaunchConfig { grid_dim: (total_q, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                let mut lb_r = self.stream.launch_builder(&self.paged_attn_decode_reduce);
+                lb_r.arg(out).arg(&self.partials).arg(&total_q).arg(&n_splits).arg(&head_dim);
+                unsafe { lb_r.launch(red_cfg) }?;
+            }
+            return Ok(());
+        }
         let n_parts = 16u32;
         let needed_partials = (total_q * n_parts) as usize * (2 + head_dim as usize);
         if total_q <= 32

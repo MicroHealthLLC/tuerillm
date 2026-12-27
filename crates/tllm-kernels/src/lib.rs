@@ -38,6 +38,20 @@ mod kernels {
         _block_idx_x() as u32 * _block_dim_x() as u32 + _thread_idx_x() as u32
     }
 
+    /// Fully unroll a `0..lim` loop (`lim <= 8`) with constant per-iteration indices.
+    macro_rules! dec_unroll8 {
+        ($v:ident, $lim:expr, $body:block) => {{
+            { let $v: usize = 0; if $v < $lim $body }
+            { let $v: usize = 1; if $v < $lim $body }
+            { let $v: usize = 2; if $v < $lim $body }
+            { let $v: usize = 3; if $v < $lim $body }
+            { let $v: usize = 4; if $v < $lim $body }
+            { let $v: usize = 5; if $v < $lim $body }
+            { let $v: usize = 6; if $v < $lim $body }
+            { let $v: usize = 7; if $v < $lim $body }
+        }};
+    }
+
     /// Pointer to this block's static shared-memory scratch (generic address space).
     /// 8192 bytes = 2048 f32 — the register-blocked GEMM's two 64×16 staging tiles, and
     /// a superset of the 16×16 tiled GEMM's needs. Call once per kernel: the inline asm
@@ -576,7 +590,7 @@ mod kernels {
     /// Launch: `block = (256, 1, 1)`, `grid = (ceil(n_out / (RG*RT*16)), ceil(m / (NT*8)), 1)`.
     #[cfg(feature = "mma")]
     #[inline(always)]
-    unsafe fn w8a8_mma_core<const RG: u32, const RT: usize, const NT: usize>(
+    unsafe fn w8a8_mma_core<const RG: u32, const RT: usize, const NT: usize, const PF: bool>(
         y: *mut f32,
         w: *const u8,
         x_act: *const u8,
@@ -646,43 +660,77 @@ mod kernels {
         let mut acc = [[[0.0f32; 4]; NT]; RT];
         let mut blk = ks as usize;
         let kstep = ks_n as usize;
-        while blk < nblk {
-            let mut a = [[0u32; 4]; RT];
-            let mut sw = [[0.0f32; 2]; RT];
-            unroll8!(rt, RT, {
-                if vlo[rt] {
-                    let (lo0, lo1, d) = w8a8_load_a(wlo[rt], blk, tig, ty);
-                    a[rt][0] = lo0;
-                    a[rt][2] = lo1;
-                    sw[rt][0] = d;
-                }
-                if vhi[rt] {
-                    let (hi0, hi1, d) = w8a8_load_a(whi[rt], blk, tig, ty);
-                    a[rt][1] = hi0;
-                    a[rt][3] = hi1;
-                    sw[rt][1] = d;
-                }
-            });
-            let boff = blk * 40;
-            unroll8!(nt, NT, {
-                let (b0, b1) = if vb[nt] {
-                    let p = xb[nt].add(boff + 8 + (tig as usize) * 4);
-                    (ld_nc_u32(p), ld_nc_u32(p.add(16)))
-                } else {
-                    (0, 0)
-                };
-                let sx0 = if vs0[nt] { ld_nc_f32(xs0[nt].add(boff)) } else { 0.0 };
-                let sx1 = if vs1[nt] { ld_nc_f32(xs1[nt].add(boff)) } else { 0.0 };
+        // Load every fragment + scale of K-block `$blk` (weights for RT row tiles, activations for
+        // NT token tiles) into registers.
+        macro_rules! load_frags {
+            ($blk:expr) => {{
+                let blk_l: usize = $blk;
+                let mut a = [[0u32; 4]; RT];
+                let mut sw = [[0.0f32; 2]; RT];
                 unroll8!(rt, RT, {
-                    let d = mma_m16n8k32_s8(a[rt], [b0, b1]);
-                    let acc_t = &mut acc[rt][nt];
-                    acc_t[0] += (d[0] as f32) * (sw[rt][0] * sx0);
-                    acc_t[1] += (d[1] as f32) * (sw[rt][0] * sx1);
-                    acc_t[2] += (d[2] as f32) * (sw[rt][1] * sx0);
-                    acc_t[3] += (d[3] as f32) * (sw[rt][1] * sx1);
+                    if vlo[rt] {
+                        let (lo0, lo1, d) = w8a8_load_a(wlo[rt], blk_l, tig, ty);
+                        a[rt][0] = lo0;
+                        a[rt][2] = lo1;
+                        sw[rt][0] = d;
+                    }
+                    if vhi[rt] {
+                        let (hi0, hi1, d) = w8a8_load_a(whi[rt], blk_l, tig, ty);
+                        a[rt][1] = hi0;
+                        a[rt][3] = hi1;
+                        sw[rt][1] = d;
+                    }
                 });
-            });
-            blk += kstep;
+                let boff = blk_l * 40;
+                let mut bf = [[0u32; 2]; NT];
+                let mut sx = [[0.0f32; 2]; NT];
+                unroll8!(nt, NT, {
+                    if vb[nt] {
+                        let p = xb[nt].add(boff + 8 + (tig as usize) * 4);
+                        bf[nt] = [ld_nc_u32(p), ld_nc_u32(p.add(16))];
+                    }
+                    if vs0[nt] {
+                        sx[nt][0] = ld_nc_f32(xs0[nt].add(boff));
+                    }
+                    if vs1[nt] {
+                        sx[nt][1] = ld_nc_f32(xs1[nt].add(boff));
+                    }
+                });
+                (a, sw, bf, sx)
+            }};
+        }
+        macro_rules! mma_frags {
+            ($f:expr) => {{
+                let (a, sw, bf, sx) = $f;
+                unroll8!(nt, NT, {
+                    unroll8!(rt, RT, {
+                        let d = mma_m16n8k32_s8(a[rt], bf[nt]);
+                        let acc_t = &mut acc[rt][nt];
+                        acc_t[0] += (d[0] as f32) * (sw[rt][0] * sx[nt][0]);
+                        acc_t[1] += (d[1] as f32) * (sw[rt][0] * sx[nt][1]);
+                        acc_t[2] += (d[2] as f32) * (sw[rt][1] * sx[nt][0]);
+                        acc_t[3] += (d[3] as f32) * (sw[rt][1] * sx[nt][1]);
+                    });
+                });
+            }};
+        }
+        if PF {
+            // Software pipeline: block `blk + KS`'s loads are in flight while `blk`'s mmas issue.
+            if blk < nblk {
+                let mut cur = load_frags!(blk);
+                while blk < nblk {
+                    let nb = blk + kstep;
+                    let nxt = if nb < nblk { load_frags!(nb) } else { cur };
+                    mma_frags!(cur);
+                    cur = nxt;
+                    blk = nb;
+                }
+            }
+        } else {
+            while blk < nblk {
+                mma_frags!(load_frags!(blk));
+                blk += kstep;
+            }
         }
 
         // Split-K reduction through shared memory: warps `ks >= 1` park partials, `ks == 0` sums.
@@ -743,7 +791,7 @@ mod kernels {
     }
 
     macro_rules! w8a8_kernel {
-        ($name:ident, $rg:expr, $rt:expr, $nt:expr) => {
+        ($name:ident, $rg:expr, $rt:expr, $nt:expr, $pf:expr) => {
             /// See [`w8a8_mma_core`]. Launch `block = 256`,
             /// `grid = (ceil(n_out / (RG*RT*16)), ceil(m / (NT*8)), 1)`.
             #[cfg(feature = "mma")]
@@ -763,21 +811,21 @@ mod kernels {
                     "cvta.shared.u64 {0}, tllm_w8a8_smem;",
                     out(reg64) sm_ptr,
                 );
-                w8a8_mma_core::<{ $rg }, { $rt }, { $nt }>(y, w, x_act, m, n_in, n_out, ty, sm_ptr as *mut f32);
+                w8a8_mma_core::<{ $rg }, { $rt }, { $nt }, { $pf }>(y, w, x_act, m, n_in, n_out, ty, sm_ptr as *mut f32);
             }
         };
     }
     // Decode / small batch: 16 rows per CTA, K split 8 ways across the warps.
-    w8a8_kernel!(gemm_w8a8_r16_t8, 1, 1, 1);
-    w8a8_kernel!(gemm_w8a8_r16_t16, 1, 1, 2);
-    w8a8_kernel!(gemm_w8a8_r16_t32, 1, 1, 4);
-    w8a8_kernel!(gemm_w8a8_r16_t64, 1, 1, 8);
+    w8a8_kernel!(gemm_w8a8_r16_t8, 1, 1, 1, true);
+    w8a8_kernel!(gemm_w8a8_r16_t16, 1, 1, 2, true);
+    w8a8_kernel!(gemm_w8a8_r16_t32, 1, 1, 4, true);
+    w8a8_kernel!(gemm_w8a8_r16_t64, 1, 1, 8, true);
     // Medium: 32 rows (2 row groups × 1 tile), K split 4 ways.
-    w8a8_kernel!(gemm_w8a8_r32_t64, 2, 1, 8);
+    w8a8_kernel!(gemm_w8a8_r32_t64, 2, 1, 8, true);
     // Prefill: 128 rows (4 row groups × 2 tiles), K split 2 ways, 64 tokens per CTA.
-    w8a8_kernel!(gemm_w8a8_r128_t64, 4, 2, 8);
+    w8a8_kernel!(gemm_w8a8_r128_t64, 4, 2, 8, false);
     // Prefill, no split-K: 256 rows (8 row groups × 2 tiles), 32 tokens per CTA.
-    w8a8_kernel!(gemm_w8a8_r256_t32, 8, 2, 4);
+    w8a8_kernel!(gemm_w8a8_r256_t32, 8, 2, 4, false);
 
     /// Native Ampere/Ada (`sm_80+`) `i8mm` INT8 Tensor-Core `64×64×32` GEMM (`mma.sync.aligned.m16n8k32.s32.s8.s8.s32`)
     /// for `Q8_0 (8)` and `MXFP4 (39)` (`n_in % 32 == 0`).
@@ -3153,6 +3201,73 @@ mod kernels {
     // Multi-bit GGUF Kernels (`dp4a` + universal GGUF GEMV / batched b8 / reg GEMM / gather)
     // ==================================================================================
 
+    /// Small-batch GEMM for unquantized weights (`F32` = 0, `F16` = 1, `BF16` = 30):
+    /// `y[m, n_out] = x[m, n_in] · Wᵀ`. One warp per output row streams its weight row with
+    /// 16-byte (F32) / 8-byte (F16/BF16) loads and fans each weight chunk into 8 token
+    /// accumulators; token tiles of 8 go on `grid.y`, so even 256-output projections fill the GPU.
+    /// Requires `n_in % 4 == 0`. Launch: `block = 256` (8 rows), `grid = (ceil(n_out/8), ceil(m/8))`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemm_fw_smallm_f32(
+        y: *mut f32,
+        w: *const u8,
+        x: *const f32,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+        wty: u32,
+    ) {
+        let t = _thread_idx_x() as u32;
+        let wid = t >> 5;
+        let lane = t & 31;
+        let row = _block_idx_x() as u32 * 8 + wid;
+        if row >= n_out {
+            return;
+        }
+        let t0 = _block_idx_y() as u32 * 8;
+        let mt = if m - t0 < 8 { m - t0 } else { 8 };
+        let n = n_in as usize;
+        let mut acc = [0.0f32; 8];
+        let mut k = (lane * 4) as usize;
+        while k < n {
+            let wv: [f32; 4] = if wty == 0 {
+                let p = w.add((row as usize * n + k) * 4);
+                let q = ld_nc_v4_u32(p);
+                [f32::from_bits(q[0]), f32::from_bits(q[1]), f32::from_bits(q[2]), f32::from_bits(q[3])]
+            } else {
+                let p = w.add((row as usize * n + k) * 2);
+                let lo = ld_nc_u32(p);
+                let hi = ld_nc_u32(p.add(4));
+                if wty == 30 {
+                    [
+                        f32::from_bits(lo << 16),
+                        f32::from_bits(lo & 0xffff_0000),
+                        f32::from_bits(hi << 16),
+                        f32::from_bits(hi & 0xffff_0000),
+                    ]
+                } else {
+                    let (a, b) = f16x2_to_f32x2(lo);
+                    let (c, d) = f16x2_to_f32x2(hi);
+                    [a, b, c, d]
+                }
+            };
+            dec_unroll8!(ti, mt as usize, {
+                let xp = x.add((t0 as usize + ti) * n + k) as *const u8;
+                let q = ld_nc_v4_u32(xp);
+                acc[ti] += wv[0] * f32::from_bits(q[0])
+                    + wv[1] * f32::from_bits(q[1])
+                    + wv[2] * f32::from_bits(q[2])
+                    + wv[3] * f32::from_bits(q[3]);
+            });
+            k += 128;
+        }
+        dec_unroll8!(ti, mt as usize, {
+            let v = warp_sum_f32(acc[ti]);
+            if lane == 0 {
+                *y.add((t0 as usize + ti) * n_out as usize + row as usize) = v;
+            }
+        });
+    }
+
     /// Gated FFN activation in place: `gate[i] = act(gate[i]) * up[i]` for `n` elements.
     /// `act_kind`: `0 = silu`, `1 = gelu_tanh`, `2 = sqrelu` (same codes as the fused b8 kernel).
     /// Launch: 1-D, `block = 256`.
@@ -4378,6 +4493,417 @@ mod kernels {
             false,
         );
     }
+
+    /// Fully unroll a `0..lim` loop (`lim <= 16`) with constant per-iteration indices.
+    macro_rules! dec_unroll16 {
+        ($v:ident, $lim:expr, $body:block) => {{
+            { let $v: usize = 0; if $v < $lim $body }
+            { let $v: usize = 1; if $v < $lim $body }
+            { let $v: usize = 2; if $v < $lim $body }
+            { let $v: usize = 3; if $v < $lim $body }
+            { let $v: usize = 4; if $v < $lim $body }
+            { let $v: usize = 5; if $v < $lim $body }
+            { let $v: usize = 6; if $v < $lim $body }
+            { let $v: usize = 7; if $v < $lim $body }
+            { let $v: usize = 8; if $v < $lim $body }
+            { let $v: usize = 9; if $v < $lim $body }
+            { let $v: usize = 10; if $v < $lim $body }
+            { let $v: usize = 11; if $v < $lim $body }
+            { let $v: usize = 12; if $v < $lim $body }
+            { let $v: usize = 13; if $v < $lim $body }
+            { let $v: usize = 14; if $v < $lim $body }
+            { let $v: usize = 15; if $v < $lim $body }
+        }};
+    }
+
+    /// Fully unroll a `0..lim` loop (`lim <= 4`) with constant per-iteration indices.
+    macro_rules! dec_unroll4 {
+        ($v:ident, $lim:expr, $body:block) => {{
+            { let $v: usize = 0; if $v < $lim $body }
+            { let $v: usize = 1; if $v < $lim $body }
+            { let $v: usize = 2; if $v < $lim $body }
+            { let $v: usize = 3; if $v < $lim $body }
+        }};
+    }
+
+    /// 16-byte read-only global vector load (`ld.global.nc.v4.u32`); `ptr` must be 16-byte aligned.
+    #[inline(always)]
+    unsafe fn ld_nc_v4_u32(ptr: *const u8) -> [u32; 4] {
+        let (a, b, c, d): (u32, u32, u32, u32);
+        core::arch::asm!(
+            "ld.global.nc.v4.u32 {{{a}, {b}, {c}, {d}}}, [{p}];",
+            a = out(reg32) a, b = out(reg32) b, c = out(reg32) c, d = out(reg32) d,
+            p = in(reg64) ptr,
+            options(readonly, nostack),
+        );
+        [a, b, c, d]
+    }
+
+    /// 16-byte shared-memory vector load through a generic pointer (`ptr` 16-byte aligned).
+    #[inline(always)]
+    unsafe fn ld_shared_v4_f32(ptr: *const f32) -> [f32; 4] {
+        #[repr(C, align(16))]
+        struct F4([f32; 4]);
+        (*(ptr as *const F4)).0
+    }
+
+    /// Two packed f16 (low / high halves of `pair`) → two f32 via hardware `cvt.f32.f16`.
+    #[inline(always)]
+    unsafe fn f16x2_to_f32x2(pair: u32) -> (f32, f32) {
+        let (lo, hi): (u32, u32);
+        core::arch::asm!(
+            "{{ .reg .b16 %l, %h; .reg .f32 %a, %b; mov.b32 {{%l, %h}}, {p}; cvt.f32.f16 %a, %l; cvt.f32.f16 %b, %h; mov.b32 {lo}, %a; mov.b32 {hi}, %b; }}",
+            p = in(reg32) pair,
+            lo = out(reg32) lo,
+            hi = out(reg32) hi,
+            options(pure, nomem, nostack),
+        );
+        (f32::from_bits(lo), f32::from_bits(hi))
+    }
+
+    /// Four packed KV elements from one 32-bit word, as f32. FP8 E4M3 (`kv_dtype == 2`) is decoded
+    /// exactly but scaled by `2^-8` (E4M3 bits shifted into an f16 — bias 7 vs 15 — and widened
+    /// with `cvt`); callers fold the `256` back in. F16/BF16 words hold only 2 elements, so for
+    /// those dtypes `w` and `w2` are consecutive words.
+    #[inline(always)]
+    unsafe fn kv_word4_to_f32(w: u32, w2: u32, kv_dtype: u32) -> [f32; 4] {
+        if kv_dtype == 2 {
+            let p01 = ((w & 0x80) << 8) | ((w & 0x7f) << 7) | ((w & 0x8000) << 16) | ((w & 0x7f00) << 15);
+            let w_hi = w >> 16;
+            let p23 = ((w_hi & 0x80) << 8) | ((w_hi & 0x7f) << 7) | ((w_hi & 0x8000) << 16) | ((w_hi & 0x7f00) << 15);
+            let (a, b) = f16x2_to_f32x2(p01);
+            let (c, d) = f16x2_to_f32x2(p23);
+            [a, b, c, d]
+        } else if kv_dtype == 0 {
+            let (a, b) = f16x2_to_f32x2(w);
+            let (c, d) = f16x2_to_f32x2(w2);
+            [a, b, c, d]
+        } else {
+            [
+                f32::from_bits(w << 16),
+                f32::from_bits(w & 0xffff_0000),
+                f32::from_bits(w2 << 16),
+                f32::from_bits(w2 & 0xffff_0000),
+            ]
+        }
+    }
+
+    /// GQA-packed split-KV PagedAttention decode (one query token per sequence).
+    ///
+    /// One CTA per `(sequence, kv_head, split)` serves ALL `G = n_q_heads / n_kv_heads` query heads
+    /// of the group, so every K/V row is read from the pool once per group (the per-q-head kernel
+    /// re-read it `G` times). Keys are processed in chunks of 128:
+    ///   * QK: thread `t` owns key `t` of the chunk and dots it against all `G` queries held in
+    ///     shared memory (broadcast reads, no per-key warp reductions);
+    ///   * online softmax per chunk (warp max/sum shuffles, `G` at a time);
+    ///   * PV: thread `t` owns head dims `t + 128·nd` (`ND = head_dim / 128`) for all `G` heads.
+    /// FP8 keys/values are decoded with a 4-op bit trick (scaled by 2⁻⁸, folded back exactly).
+    ///
+    /// Requires `head_dim % 128 == 0`, `G <= 16`, `G * ND <= 32`.
+    /// `n_splits == 1`: writes normalized `out[b, h, :]`. `n_splits > 1`: writes
+    /// `partials[((b*n_q + h) * n_splits + split) * (2 + hd)] = [m, l, unnormalized acc]` for
+    /// [`paged_attn_decode_reduce_f32`]. Launch: `grid = (batch * n_kv_heads, n_splits)`, `block = 128`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn paged_attn_decode_gqa_core<const ND: usize>(
+        out: *mut f32,
+        partials: *mut f32,
+        q: *const f32,
+        k_pool: *const u8,
+        v_pool: *const u8,
+        block_tables: *const u32,
+        seq_lens: *const u32,
+        max_blocks_per_seq: u32,
+        block_size: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        scale: f32,
+        window: u32,
+        softcap: f32,
+        kv_dtype: u32,
+        n_splits: u32,
+        sm: *mut f32,
+    ) {
+        let hd = ND * 128;
+        let g_n = (n_q_heads / n_kv_heads) as usize;
+        let t = _thread_idx_x() as usize;
+        let lane = t & 31;
+        let wid = t >> 5;
+        let cta = _block_idx_x() as u32;
+        let b = cta / n_kv_heads;
+        let kvh = cta % n_kv_heads;
+        let split = _block_idx_y() as u32;
+
+        // smem: sq [G][hd] (<= 4096 f32) | ss [16][128] | red_m [16][4] | red_l [16][4]
+        let sq = sm;
+        let ss = sm.add(4096);
+        let red_m = ss.add(16 * 128);
+        let red_l = red_m.add(64);
+
+        let seq_len = *seq_lens.add(b as usize);
+        let start = if window > 0 && seq_len > window { seq_len - window } else { 0 };
+        let total = seq_len.saturating_sub(start);
+        let per = (total + n_splits - 1) / n_splits;
+        let p_start = start + split * per;
+        let p_end = if p_start + per < seq_len { p_start + per } else { seq_len };
+
+        // Stage the group's queries, pre-scaled by `scale * 256` (undoes the FP8 2⁻⁸ decode).
+        let kscale = if kv_dtype == 2 { scale * 256.0 } else { scale };
+        let q_base = q.add(((b * n_q_heads + kvh * g_n as u32) as usize) * hd);
+        let mut i = t;
+        while i < g_n * hd {
+            *sq.add(i) = *q_base.add(i) * kscale;
+            i += 128;
+        }
+        _syncthreads();
+
+        let kv_stride = (n_kv_heads as usize) * hd;
+        let kv_base = kvh as usize * hd;
+        let bs = block_size as usize;
+        let btable = block_tables.add(b as usize * max_blocks_per_seq as usize);
+        let esz = if kv_dtype == 2 { 1usize } else { 2usize };
+
+        let mut m_run = [f32::NEG_INFINITY; 16];
+        let mut l_run = [0.0f32; 16];
+        // PV ownership: `QD = hd/4` threads cover one V row (4 dims each), `KG = 128/QD` key groups.
+        let qd = hd / 4;
+        let kg_n = 128 / qd;
+        let kg = t / qd;
+        let dq = t % qd;
+        let mut acc = [[0.0f32; 4]; 16];
+
+        let mut c0 = p_start as usize;
+        while c0 < p_end as usize {
+            // ---- QK: thread t scores key c0 + t against every query head of the group ----
+            let j = c0 + t;
+            let mut sc = [0.0f32; 16];
+            let valid = j < p_end as usize;
+            if valid {
+                let phys = *btable.add(j / bs) as usize;
+                let row = (phys * bs + j % bs) * kv_stride + kv_base;
+                let kp = k_pool.add(row * esz);
+                // 64 bytes (4 x 16-byte loads) in flight per step.
+                let row_bytes = hd * esz;
+                let mut off = 0usize;
+                while off < row_bytes {
+                    let w0 = ld_nc_v4_u32(kp.add(off));
+                    let w1 = ld_nc_v4_u32(kp.add(off + 16));
+                    let w2 = ld_nc_v4_u32(kp.add(off + 32));
+                    let w3 = ld_nc_v4_u32(kp.add(off + 48));
+                    let words = [w0, w1, w2, w3];
+                    dec_unroll4!(wi, 4, {
+                        let ws = words[wi];
+                        if kv_dtype == 2 {
+                            // 16 FP8 elements at element offset off + wi*16.
+                            dec_unroll4!(u, 4, {
+                                let kv = kv_word4_to_f32(ws[u], 0, 2);
+                                let d = off + wi * 16 + u * 4;
+                                dec_unroll16!(g, g_n, {
+                                    let qv = ld_shared_v4_f32(sq.add(g * hd + d));
+                                    sc[g] += qv[0] * kv[0] + qv[1] * kv[1] + qv[2] * kv[2] + qv[3] * kv[3];
+                                });
+                            });
+                        } else {
+                            // 8 F16/BF16 elements at element offset (off + wi*16) / 2.
+                            dec_unroll4!(u, 2, {
+                                let kv = kv_word4_to_f32(ws[u * 2], ws[u * 2 + 1], kv_dtype);
+                                let d = (off + wi * 16) / 2 + u * 4;
+                                dec_unroll16!(g, g_n, {
+                                    let qv = ld_shared_v4_f32(sq.add(g * hd + d));
+                                    sc[g] += qv[0] * kv[0] + qv[1] * kv[1] + qv[2] * kv[2] + qv[3] * kv[3];
+                                });
+                            });
+                        }
+                    });
+                    off += 64;
+                }
+            }
+            // ---- softcap + chunk max per head ----
+            dec_unroll16!(g, g_n, {
+                let mut sv = if valid { sc[g] } else { f32::NEG_INFINITY };
+                if valid && softcap > 0.0 {
+                    sv = math::softcap_one(sv, softcap);
+                }
+                sc[g] = sv;
+                let mx = warp_max_f32(sv);
+                if lane == 0 {
+                    *red_m.add(g * 4 + wid) = mx;
+                }
+            });
+            _syncthreads();
+            let mut corr = [0.0f32; 16];
+            dec_unroll16!(g, g_n, {
+                let mut cm = *red_m.add(g * 4);
+                let mut w = 1usize;
+                while w < 4 {
+                    let v = *red_m.add(g * 4 + w);
+                    if v > cm {
+                        cm = v;
+                    }
+                    w += 1;
+                }
+                let m_new = if cm > m_run[g] { cm } else { m_run[g] };
+                corr[g] = if m_run[g] == f32::NEG_INFINITY { 0.0 } else { math::expf(m_run[g] - m_new) };
+                m_run[g] = m_new;
+                let pv = if valid { math::expf(sc[g] - m_new) } else { 0.0 };
+                *ss.add(g * 128 + t) = pv;
+                let sum = warp_sum_f32(pv);
+                if lane == 0 {
+                    *red_l.add(g * 4 + wid) = sum;
+                }
+            });
+            _syncthreads();
+            dec_unroll16!(g, g_n, {
+                let lsum = *red_l.add(g * 4) + *red_l.add(g * 4 + 1) + *red_l.add(g * 4 + 2) + *red_l.add(g * 4 + 3);
+                l_run[g] = l_run[g] * corr[g] + lsum;
+                acc[g][0] *= corr[g];
+                acc[g][1] *= corr[g];
+                acc[g][2] *= corr[g];
+                acc[g][3] *= corr[g];
+            });
+            // ---- PV: key group kg takes keys kg, kg+KG, ...; 4 keys of loads in flight ----
+            let n_keys = if p_end as usize - c0 < 128 { p_end as usize - c0 } else { 128 };
+            let mut jj = kg;
+            while jj < n_keys {
+                let mut vw = [[0.0f32; 4]; 4];
+                let mut jv = [usize::MAX; 4];
+                dec_unroll4!(u, 4, {
+                    let jx = jj + u * kg_n;
+                    if jx < n_keys {
+                        let jk = c0 + jx;
+                        let phys = *btable.add(jk / bs) as usize;
+                        let row = (phys * bs + jk % bs) * kv_stride + kv_base + dq * 4;
+                        vw[u] = if kv_dtype == 2 {
+                            kv_word4_to_f32(ld_nc_u32(v_pool.add(row)), 0, 2)
+                        } else {
+                            let p2 = v_pool.add(row * 2);
+                            kv_word4_to_f32(ld_nc_u32(p2), ld_nc_u32(p2.add(4)), kv_dtype)
+                        };
+                        jv[u] = jx;
+                    }
+                });
+                dec_unroll4!(u, 4, {
+                    if jv[u] != usize::MAX {
+                        let v = vw[u];
+                        let jx = jv[u];
+                        dec_unroll16!(g, g_n, {
+                            let pv = *ss.add(g * 128 + jx);
+                            acc[g][0] += pv * v[0];
+                            acc[g][1] += pv * v[1];
+                            acc[g][2] += pv * v[2];
+                            acc[g][3] += pv * v[3];
+                        });
+                    }
+                });
+                jj += 4 * kg_n;
+            }
+            _syncthreads();
+            c0 += 128;
+        }
+
+        // ---- combine key groups through smem (reuses `ss`), then write ----
+        let vscale = if kv_dtype == 2 { 256.0f32 } else { 1.0 };
+        dec_unroll16!(g, g_n, {
+            if kg > 0 {
+                let dst = ss.add((kg - 1) * hd + dq * 4);
+                *dst = acc[g][0];
+                *dst.add(1) = acc[g][1];
+                *dst.add(2) = acc[g][2];
+                *dst.add(3) = acc[g][3];
+            }
+            _syncthreads();
+            if kg == 0 {
+                let mut a = acc[g];
+                let mut k2 = 1usize;
+                while k2 < kg_n {
+                    let src = ss.add((k2 - 1) * hd + dq * 4);
+                    a[0] += *src;
+                    a[1] += *src.add(1);
+                    a[2] += *src.add(2);
+                    a[3] += *src.add(3);
+                    k2 += 1;
+                }
+                let h = kvh as usize * g_n + g;
+                let bh = b as usize * n_q_heads as usize + h;
+                if n_splits > 1 {
+                    let dst = partials.add((bh * n_splits as usize + split as usize) * (2 + hd));
+                    let empty = l_run[g] <= 0.0;
+                    if t == 0 {
+                        *dst = if empty { f32::NEG_INFINITY } else { m_run[g] };
+                        *dst.add(1) = if empty { 0.0 } else { l_run[g] };
+                    }
+                    let o = dst.add(2 + dq * 4);
+                    *o = a[0] * vscale;
+                    *o.add(1) = a[1] * vscale;
+                    *o.add(2) = a[2] * vscale;
+                    *o.add(3) = a[3] * vscale;
+                } else {
+                    let inv = if l_run[g] > 0.0 { vscale / l_run[g] } else { 0.0 };
+                    let o = out.add(bh * hd + dq * 4);
+                    *o = a[0] * inv;
+                    *o.add(1) = a[1] * inv;
+                    *o.add(2) = a[2] * inv;
+                    *o.add(3) = a[3] * inv;
+                }
+            }
+            _syncthreads();
+        });
+    }
+
+    macro_rules! decode_gqa_kernel {
+        ($name:ident, $nd:expr) => {
+            /// See [`paged_attn_decode_gqa_core`] (head_dim = 128 · ND).
+            #[no_mangle]
+            #[allow(clippy::too_many_arguments)]
+            pub unsafe extern "ptx-kernel" fn $name(
+                out: *mut f32,
+                partials: *mut f32,
+                q: *const f32,
+                k_pool: *const u8,
+                v_pool: *const u8,
+                block_tables: *const u32,
+                seq_lens: *const u32,
+                max_blocks_per_seq: u32,
+                block_size: u32,
+                n_q_heads: u32,
+                n_kv_heads: u32,
+                scale: f32,
+                window: u32,
+                softcap: f32,
+                kv_dtype: u32,
+                n_splits: u32,
+            ) {
+                let sm_ptr: u64;
+                core::arch::asm!(
+                    ".shared .align 16 .b8 tllm_dec_gqa_smem[25600];",
+                    "cvta.shared.u64 {0}, tllm_dec_gqa_smem;",
+                    out(reg64) sm_ptr,
+                );
+                paged_attn_decode_gqa_core::<{ $nd }>(
+                    out,
+                    partials,
+                    q,
+                    k_pool,
+                    v_pool,
+                    block_tables,
+                    seq_lens,
+                    max_blocks_per_seq,
+                    block_size,
+                    n_q_heads,
+                    n_kv_heads,
+                    scale,
+                    window,
+                    softcap,
+                    kv_dtype,
+                    n_splits,
+                    sm_ptr as *mut f32,
+                );
+            }
+        };
+    }
+    decode_gqa_kernel!(paged_attn_decode_gqa_d128, 1);
+    decode_gqa_kernel!(paged_attn_decode_gqa_d256, 2);
+    decode_gqa_kernel!(paged_attn_decode_gqa_d512, 4);
 
     /// Split-KV PagedAttention decode stage 1: splits each `(b, q_head)` KV sequence across
     /// `n_parts` CTAs (`grid = (B * n_q_heads * n_parts, 1, 1)`, `block = (128, 1, 1)`), writing

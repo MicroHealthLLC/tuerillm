@@ -289,6 +289,69 @@ fn dequant_any_row(ty: GgmlType, bytes: &[u8], n: usize) -> Result<Vec<f32>> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// `TLLM_GEMMA_PROF=1`: per-section GPU time of the batched decode step (synchronizing, so only
+/// for diagnosis). Sections: 0 embed+PLE, 1 qkv+rope+kv-write, 2 attention, 3 o-proj, 4 FFN,
+/// 5 PLE layer, 6 LM head.
+struct SecProf {
+    on: bool,
+    t: std::time::Instant,
+    acc: [f64; 7],
+    steps: u64,
+    b_sum: u64,
+}
+
+impl SecProf {
+    fn new() -> Self {
+        Self {
+            on: std::env::var("TLLM_GEMMA_PROF").is_ok_and(|v| v == "1"),
+            t: std::time::Instant::now(),
+            acc: [0.0; 7],
+            steps: 0,
+            b_sum: 0,
+        }
+    }
+    fn mark(&mut self, s: &Arc<CudaStream>, sec: usize) {
+        if self.on {
+            let _ = s.synchronize();
+            self.acc[sec] += self.t.elapsed().as_secs_f64() * 1e3;
+            self.t = std::time::Instant::now();
+        }
+    }
+    fn start(&mut self, s: &Arc<CudaStream>) {
+        if self.on {
+            let _ = s.synchronize();
+            self.t = std::time::Instant::now();
+        }
+    }
+    fn end_step(&mut self, b: usize) {
+        if !self.on {
+            return;
+        }
+        self.steps += 1;
+        self.b_sum += b as u64;
+        if self.steps % 50 == 0 {
+            let n = self.steps as f64;
+            let a = self.acc;
+            tracing::info!(
+                "gemma-prof avgB={:.1} ms/step: embed+ple {:.2} qkv {:.2} attn {:.2} o {:.2} ffn {:.2} ple {:.2} head {:.2}",
+                self.b_sum as f64 / n,
+                a[0] / n,
+                a[1] / n,
+                a[2] / n,
+                a[3] / n,
+                a[4] / n,
+                a[5] / n,
+                a[6] / n
+            );
+            *self = Self::new();
+        }
+    }
+}
+
+thread_local! {
+    static GEMMA_PROF: std::cell::RefCell<SecProf> = std::cell::RefCell::new(SecProf::new());
+}
+
 fn run_ple_layer(
     k: &Kernels,
     lw: &LayerWeights,
@@ -2172,6 +2235,13 @@ impl GemmaBackend {
             ws.pinned.upload_async(s, &seq_lens, &mut ws.seq_lens.slice_mut(0..b))?;
             ws.pinned.upload_async(s, &flat_bt, &mut ws.btable.slice_mut(0..flat_bt.len()))?;
 
+            let mut prof = GEMMA_PROF.with(|p| {
+                std::mem::replace(
+                    &mut *p.borrow_mut(),
+                    SecProf { on: false, t: std::time::Instant::now(), acc: [0.0; 7], steps: 0, b_sum: 0 },
+                )
+            });
+            prof.start(s);
             token_embd_gpu.gather(k, &mut ws.x, &ws.ids, m)?;
             k.scale(&mut ws.x, (h as f32).sqrt(), (b * h) as u32)?;
             if !*no_ple {
@@ -2202,6 +2272,7 @@ impl GemmaBackend {
             ws.pinned.upload_async(s, &ss, &mut ws.sin_s.slice_mut(0..ss.len()))?;
 
             let (src_swa, src_global) = c.shared_kv_sources();
+            prof.mark(s, 0);
 
             for il in 0..c.n_layers {
                 let hd = c.head_dim(il);
@@ -2232,6 +2303,7 @@ impl GemmaBackend {
                 } else {
                     src_global
                 };
+                prof.mark(s, 1);
                 k.paged_attn_decode(
                     &mut ws.attn,
                     &ws.q,
@@ -2250,9 +2322,11 @@ impl GemmaBackend {
                     0.0,
                     kv_pool.dtype.code(),
                 )?;
+                prof.mark(s, 2);
                 lw.wo.matmul(k, &mut ws.o, &ws.attn, None, m)?;
                 k.rms_norm_inplace(&mut ws.o, &lw.post_attn_norm, c.eps, m, hu)?;
                 k.add_assign(&mut ws.x, &ws.o, (b * h) as u32)?;
+                prof.mark(s, 3);
 
                 let iu = c.intermediate[il] as u32;
                 let i_n = (b * c.intermediate[il]) as u32;
@@ -2284,6 +2358,7 @@ impl GemmaBackend {
                 lw.ffn_down.matmul(k, &mut ws.down, &ws.gate, None, m)?;
                 k.rms_norm_inplace(&mut ws.down, &lw.post_ffw_norm, c.eps, m, hu)?;
                 k.add_assign(&mut ws.x, &ws.down, (b * h) as u32)?;
+                prof.mark(s, 4);
 
                 if !*no_ple {
                     run_ple_layer(
@@ -2303,6 +2378,7 @@ impl GemmaBackend {
                 if (lw.out_scale - 1.0).abs() > f32::EPSILON {
                     k.scale(&mut ws.x, lw.out_scale, (b * h) as u32)?;
                 }
+                prof.mark(s, 5);
             }
 
             k.rms_norm(&mut ws.normed, &ws.x, output_norm, c.eps, m, hu)?;
@@ -2311,6 +2387,9 @@ impl GemmaBackend {
             if c.final_softcap > 0.0 {
                 k.softcap(&mut ws.logits_batch, c.final_softcap, (b * c.vocab) as u32)?;
             }
+            prof.mark(s, 6);
+            prof.end_step(b);
+            GEMMA_PROF.with(|p| *p.borrow_mut() = prof);
             if all_fast_greedy {
                 k.argmax_rows(&mut ws.argmax_ids, &ws.logits_batch, m, c.vocab as u32)?;
                 let mut ids_h = vec![0u32; b];
