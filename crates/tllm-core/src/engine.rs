@@ -202,6 +202,9 @@ pub struct EngineStats {
     pub preemptions: AtomicU64,
     pub steps: AtomicU64,
     pub kv_usage_permille: AtomicU64,
+    /// Speculative tokens proposed by the drafter and how many the target accepted.
+    pub spec_drafted: AtomicU64,
+    pub spec_accepted: AtomicU64,
 }
 
 impl EngineHandle {
@@ -275,6 +278,10 @@ struct SeqCtx {
     rng: Rng,
     cached: usize,
     grammar: Option<GrammarConstraint>,
+    /// Adaptive draft length (LocalMaxxer-style): grows while drafts are fully accepted,
+    /// shrinks toward the accepted prefix when they are not, so low-acceptance requests
+    /// don't pay for long verifies.
+    spec_k: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -343,6 +350,13 @@ impl StepProfile {
         );
         *self = StepProfile::default();
     }
+}
+
+/// Next adaptive draft length: double after a fully accepted draft, otherwise fall back to
+/// one past the accepted prefix (the cheapest verify that would still have caught it).
+fn next_spec_k(k: usize, drafted: usize, accepted: usize, max_k: usize) -> usize {
+    let next = if accepted >= drafted { (k.max(1) * 2).min(max_k) } else { (accepted + 1).max(1) };
+    next.clamp(1, max_k.max(1))
 }
 
 /// A device error that leaves the CUDA context unusable (every later launch fails with the same
@@ -450,6 +464,7 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                                     tx,
                                     cached: 0,
                                     grammar,
+                                    spec_k: max_spec_cfg,
                                 },
                             );
                         }
@@ -655,7 +670,6 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                         && (c.tokens.len() - c.prompt_len) < c.req.max_tokens
                         && max_spec_cfg > 0
                         && c.grammar.is_none()
-                        && c.req.params.temperature <= 1e-5
                         && step.decode.len() <= 1
                         && step.prefill.is_empty()
                         && sched.waiting() == 0
@@ -667,7 +681,7 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                         if pending_cmd.is_some() || c.tx.is_closed() {
                             break;
                         }
-                        let rem_budget = c.req.max_tokens - (c.tokens.len() - c.prompt_len);
+                        let rem_budget = (c.req.max_tokens - (c.tokens.len() - c.prompt_len)).min(c.spec_k.max(1));
                         let mut draft = if opts.model_spec_tokens > 0 {
                             backend
                                 .propose_draft(it.seq, &c.tokens, opts.model_spec_tokens.min(rem_budget))
@@ -720,6 +734,11 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                                         st.generated_tokens.fetch_add(1, Ordering::Relaxed);
                                     }
                                     at_max = sched.sync_after_spec(it.seq, base_len, &emitted_spec).unwrap_or(true);
+                                    let accepted =
+                                        if all_matched { draft.len() } else { emitted_spec.len().saturating_sub(1) };
+                                    c.spec_k = next_spec_k(c.spec_k, draft.len(), accepted, max_spec_cfg);
+                                    st.spec_drafted.fetch_add(draft.len() as u64, Ordering::Relaxed);
+                                    st.spec_accepted.fetch_add(accepted as u64, Ordering::Relaxed);
                                     backend.truncate_seq(it.seq, c.tokens.len() - 1);
                                     stop = c.tokens.last().is_some_and(|t| c.req.stop_token_ids.contains(t));
                                     spec_rounds += 1;
@@ -773,6 +792,11 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                                         st.generated_tokens.fetch_add(1, Ordering::Relaxed);
                                     }
                                     at_max = sched.sync_after_spec(it.seq, base_len, &emitted_spec).unwrap_or(true);
+                                    let accepted =
+                                        if all_matched { draft.len() } else { emitted_spec.len().saturating_sub(1) };
+                                    c.spec_k = next_spec_k(c.spec_k, draft.len(), accepted, max_spec_cfg);
+                                    st.spec_drafted.fetch_add(draft.len() as u64, Ordering::Relaxed);
+                                    st.spec_accepted.fetch_add(accepted as u64, Ordering::Relaxed);
                                     backend.truncate_seq(it.seq, c.tokens.len() - 1);
                                     stop = c.tokens.last().is_some_and(|t| c.req.stop_token_ids.contains(t));
                                     spec_rounds += 1;
@@ -1204,5 +1228,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn adaptive_spec_k_grows_on_full_accept_and_shrinks_on_reject() {
+        assert_eq!(super::next_spec_k(3, 3, 3, 15), 6);
+        assert_eq!(super::next_spec_k(12, 12, 12, 15), 15);
+        assert_eq!(super::next_spec_k(8, 8, 2, 15), 3);
+        assert_eq!(super::next_spec_k(4, 4, 0, 15), 1);
+        assert_eq!(super::next_spec_k(1, 1, 1, 1), 1);
     }
 }

@@ -375,7 +375,7 @@ async fn metrics(State(st): State<Arc<AppState>>) -> Response {
     );
     let _ =
         writeln!(o, "# TYPE tuerillm_uptime_seconds gauge\ntuerillm_uptime_seconds {}", st.started.elapsed().as_secs());
-    let metrics: [(&str, &str, StatFn); 8] = [
+    let metrics: [(&str, &str, StatFn); 10] = [
         ("tuerillm_running_sequences", "gauge", |s| s.running.load(Ordering::Relaxed)),
         ("tuerillm_waiting_sequences", "gauge", |s| s.waiting.load(Ordering::Relaxed)),
         ("tuerillm_prompt_tokens_total", "counter", |s| s.prompt_tokens.load(Ordering::Relaxed)),
@@ -384,6 +384,8 @@ async fn metrics(State(st): State<Arc<AppState>>) -> Response {
         ("tuerillm_preemptions_total", "counter", |s| s.preemptions.load(Ordering::Relaxed)),
         ("tuerillm_engine_steps_total", "counter", |s| s.steps.load(Ordering::Relaxed)),
         ("tuerillm_kv_cache_usage_ratio", "gauge", |s| s.kv_usage_permille.load(Ordering::Relaxed)),
+        ("tuerillm_spec_draft_tokens_total", "counter", |s| s.spec_drafted.load(Ordering::Relaxed)),
+        ("tuerillm_spec_accepted_tokens_total", "counter", |s| s.spec_accepted.load(Ordering::Relaxed)),
     ];
     for (name, kind, f) in metrics {
         let _ = writeln!(o, "# TYPE {name} {kind}");
