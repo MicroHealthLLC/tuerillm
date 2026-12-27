@@ -774,6 +774,9 @@ impl Dflash2Draft {
             ctx.len += n;
             dst.push((sg.seq, row0, at, n));
         }
+        if dst.is_empty() {
+            return Ok(());
+        }
         let k = &self.k;
         let mu = m as u32;
         let mut positions = vec![0u32; m];

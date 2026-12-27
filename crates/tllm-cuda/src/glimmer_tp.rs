@@ -1163,7 +1163,7 @@ impl MuseGlimmerTpBackend {
             head_flat.push(s.alloc_zeros::<u32>(blk * split * top_k)?);
             head_vals.push(s.alloc_zeros::<f32>(blk * split * top_k)?);
         }
-        let every = std::env::var("TLLM_DFLASH_STATS").ok().and_then(|v| v.parse().ok()).unwrap_or(50);
+        let every = std::env::var("TLLM_DFLASH_STATS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
         tracing::info!(
             "DFlash2 drafter on GPU 0: {} blocks, block_size {blk}, taps (layer inputs) {tl:?}, selector top-{top_k}",
             dc.n_blocks
