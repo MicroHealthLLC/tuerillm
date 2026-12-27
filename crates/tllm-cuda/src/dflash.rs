@@ -674,19 +674,19 @@ fn extract_ptx_entries(ptx: &str, names: &[&str]) -> Option<String> {
 /// (`python/sglang/kernels/jit/csrc/speculative/dflash_select_walk.cuh`): candidates and the
 /// lattice walk never leave the GPU, so a draft costs one readback instead of three host syncs.
 /// `TLLM_DFLASH_DEV_WALK=0` disables it (host merge + walk).
-pub(crate) struct SpecK {
+pub struct SpecK {
     _module: Arc<cudarc::driver::CudaModule>,
     pack: cudarc::driver::CudaFunction,
     walk: cudarc::driver::CudaFunction,
 }
 
-pub(crate) fn dev_walk_enabled() -> bool {
+pub fn dev_walk_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("TLLM_DFLASH_DEV_WALK").map(|v| v != "0").unwrap_or(true))
 }
 
 impl SpecK {
-    pub(crate) fn load(ctx: &Arc<CudaContext>) -> Option<Self> {
+    pub fn load(ctx: &Arc<CudaContext>) -> Option<Self> {
         if !dev_walk_enabled() {
             return None;
         }
@@ -703,7 +703,7 @@ impl SpecK {
     /// Sorted per-row top-`top_k` (`out_ids / out_vals[r * top_k ..]`, global ids) from `split`
     /// chunk-local index lists of a `[n_rows, vocab_sh]` logits shard.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn pack_topk(
+    pub fn pack_topk(
         &self,
         s: &Arc<CudaStream>,
         out_ids: &mut CudaSlice<u32>,
@@ -741,7 +741,7 @@ impl SpecK {
     /// Greedy selector walk over `n_lists` candidate lists `[n_lists, n_rows, top_k]` into
     /// `out[0..n_rows]` (see `spec_k_merge_walk_q8`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn merge_walk(
+    pub fn merge_walk(
         &self,
         s: &Arc<CudaStream>,
         out: &mut CudaSlice<u32>,
@@ -777,7 +777,7 @@ impl SpecK {
         Ok(())
     }
 
-    pub(crate) fn walk_supported(n_lists: usize, top_k: usize, rank: usize) -> bool {
+    pub fn walk_supported(n_lists: usize, top_k: usize, rank: usize) -> bool {
         (1..=32).contains(&top_k) && n_lists >= 1 && n_lists * top_k <= 256 && rank <= 1024 && rank.is_multiple_of(32)
     }
 }
@@ -1767,4 +1767,31 @@ impl Dflash2Draft {
 fn dflash_prof() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("TLLM_DFLASH_PROF").is_ok_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_ptx_entries;
+
+    #[test]
+    fn extracts_standalone_entries_and_rejects_calls() {
+        let ptx = ".version 7.0\n.target sm_75\n.address_size 64\n\n.func helper()\n{\n\tret;\n}\n\
+                   .visible .entry a(\n\t.param .u32 a_param_0\n)\n{\n\tret;\n}\n\
+                   .visible .entry b(\n)\n{\n\tcall.uni helper, ();\n\tret;\n}\n";
+        let out = extract_ptx_entries(ptx, &["a"]).expect("a is standalone");
+        assert!(out.starts_with(".version 7.0\n.target sm_75\n.address_size 64\n"));
+        assert!(out.contains(".visible .entry a(") && !out.contains("helper") && !out.contains("entry b"));
+        assert!(extract_ptx_entries(ptx, &["b"]).is_none());
+        assert!(extract_ptx_entries(ptx, &["missing"]).is_none());
+    }
+
+    #[test]
+    fn embedded_ptx_has_standalone_spec_k_entries() {
+        // Holds once the PTX artifact is regenerated with `tllm-kernels/src/kernels/spec_k.rs`.
+        if crate::ptx::KERNELS_PTX.contains(".entry spec_k_merge_walk_q8(") {
+            assert!(
+                extract_ptx_entries(crate::ptx::KERNELS_PTX, &["spec_k_pack_topk", "spec_k_merge_walk_q8"]).is_some()
+            );
+        }
+    }
 }

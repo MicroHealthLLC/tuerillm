@@ -1348,6 +1348,7 @@ fn dflash_head_dev(
         return Ok(None);
     }
     let s0 = &tp.streams[0];
+    tp.ctxs[0].bind_to_thread()?;
     let src_ptr = dev_addr(s0, normed) + (h * core::mem::size_of::<f32>()) as u64;
     let ctx0 = tp.ctxs[0].cu_ctx();
     for gi in 1..world {
@@ -1380,6 +1381,7 @@ fn dflash_head_dev(
         let (k, s) = (&tp.kernels[gi], &tp.streams[gi]);
         let db = &mut decode_bufs[gi];
         if gi > 0 {
+            tp.ctxs[gi].bind_to_thread()?;
             let res = unsafe { cu::cuStreamWaitEvent(s.cu_stream(), hb.ready_ev.as_ref().unwrap().0, 0) };
             if res != cu::CUresult::CUDA_SUCCESS {
                 bail!("dflash_head_dev cuStreamWaitEvent failed on gpu {gi}: {res:?}");
@@ -1421,6 +1423,7 @@ fn dflash_head_dev(
             s.memcpy_dtod(&hb.pk_vals[0].slice(0..list), &mut cand_vals.slice_mut(0..list))?;
             continue;
         }
+        tp.ctxs[gi].bind_to_thread()?;
         let ctx_g = tp.ctxs[gi].cu_ctx();
         let off = (gi * list * 4) as u64;
         let (src_i, src_v) = {
@@ -3527,5 +3530,65 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
             df.draft.release(seq);
             df.stats.last.remove(&seq);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{spec_bucket, AdaptiveK};
+
+    fn ak(cap: usize) -> AdaptiveK {
+        let mut a = AdaptiveK::new(16);
+        a.on = true;
+        a.cap = cap;
+        a
+    }
+
+    #[test]
+    fn spec_buckets_match_verify_graph_rows() {
+        assert_eq!(spec_bucket(1), 0);
+        assert_eq!(spec_bucket(2), 1);
+        assert_eq!(spec_bucket(3), 1);
+        assert_eq!(spec_bucket(7), 2);
+        assert_eq!(spec_bucket(8), 3);
+        assert_eq!(spec_bucket(15), 3);
+    }
+
+    #[test]
+    fn adaptive_k_starts_at_cap_and_respects_engine_budget() {
+        let mut a = ak(15);
+        assert_eq!(a.pick(15), 15);
+        assert_eq!(a.pick(7), 7);
+        assert_eq!(a.pick(1), 1);
+        let mut off = ak(15);
+        off.on = false;
+        off.cap = 9;
+        assert_eq!(off.pick(15), 9);
+    }
+
+    #[test]
+    fn adaptive_k_grows_to_15_on_high_acceptance_and_shrinks_on_low() {
+        let mut hi = ak(15);
+        hi.note_cost(15, 15.0, 40.0);
+        hi.note_cost(7, 12.0, 38.0);
+        hi.note_cost(3, 10.0, 36.0);
+        for _ in 0..200 {
+            hi.observe(15, 15);
+        }
+        hi.n = 1;
+        assert_eq!(hi.pick(15), 15);
+
+        let mut lo = ak(15);
+        lo.note_cost(15, 15.0, 40.0);
+        lo.note_cost(7, 12.0, 38.0);
+        lo.note_cost(3, 10.0, 30.0);
+        lo.note_cost(1, 9.0, 28.0);
+        for _ in 0..200 {
+            lo.observe(15, 0);
+        }
+        lo.n = 1;
+        assert_eq!(lo.pick(15), 1);
+        assert!(lo.expected(15) < 1.1);
+        assert!(hi.expected(15) > 14.0);
     }
 }
