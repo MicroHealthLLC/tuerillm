@@ -52,6 +52,8 @@ mod kernels {
     mod spec_k;
     /// Grouped MoE expert GEMV for multi-user decode (llama.cpp `mmvq` ids + vLLM `moe_align`).
     mod moe_grouped;
+    /// Gemma 4 decode kernels (`gemma_k_*`: FlashInfer-style split-KV decode attention, ...).
+    mod gemma_k;
 
     #[panic_handler]
     fn panic(_: &core::panic::PanicInfo) -> ! {
