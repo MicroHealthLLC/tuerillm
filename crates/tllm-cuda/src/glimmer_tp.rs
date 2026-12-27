@@ -960,6 +960,8 @@ struct AdaptiveK {
     draft_ms: [f64; 4],
     verify_ms: [f64; 4],
     seen: [bool; 4],
+    /// Samples per bucket; the first `WARMUP` are dropped (eager warm-up + graph capture).
+    visits: [u32; 4],
     n: u64,
     last_k: usize,
 }
@@ -968,6 +970,7 @@ impl AdaptiveK {
     const EXPLORE_EVERY: u64 = 32;
     const PRIOR: f64 = 0.5;
     const PRIOR_W: f64 = 2.0;
+    const WARMUP: u32 = 2;
 
     fn new(block_size: usize) -> Self {
         let max_k = block_size.saturating_sub(1).clamp(1, 31);
@@ -982,6 +985,7 @@ impl AdaptiveK {
             draft_ms: [0.0; 4],
             verify_ms: [0.0; 4],
             seen: [false; 4],
+            visits: [0; 4],
             n: 0,
             last_k: 0,
         }
@@ -1007,6 +1011,10 @@ impl AdaptiveK {
 
     fn note_cost(&mut self, k: usize, draft_ms: f64, verify_ms: f64) {
         let b = spec_bucket(k);
+        self.visits[b] = self.visits[b].saturating_add(1);
+        if self.visits[b] <= Self::WARMUP {
+            return;
+        }
         let ew = |old: f64, new: f64, seen: bool| if seen { 0.8 * old + 0.2 * new } else { new };
         if draft_ms > 0.0 {
             self.draft_ms[b] = ew(self.draft_ms[b], draft_ms, self.seen[b]);
@@ -3541,6 +3549,7 @@ mod tests {
         let mut a = AdaptiveK::new(16);
         a.on = true;
         a.cap = cap;
+        a.visits = [AdaptiveK::WARMUP; 4];
         a
     }
 
