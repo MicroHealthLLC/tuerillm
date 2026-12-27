@@ -735,8 +735,10 @@ struct DflashTp {
     stats: DflashStats,
 }
 
-/// Per-GPU `[block_size]` row lengths (`vocab_sh`) for the row top-k, top-k ids and gather scratch.
+/// Per-GPU scratch for the drafter's LM-head top-k: each `vocab_sh` logits row is split into
+/// `split` chunks (more CTAs for the row top-k), whose per-chunk top-k merge on the host.
 struct DflashHeadBufs {
+    split: usize,
     lens: Vec<CudaSlice<u32>>,
     idx: Vec<CudaSlice<u32>>,
     flat: Vec<CudaSlice<u32>>,
@@ -872,8 +874,8 @@ fn dflash_head(
         k.dsa_topk_select_rows(
             &mut hb.idx[gi],
             &b.logits,
-            rows as u32,
-            vs as u32,
+            (rows * hb.split) as u32,
+            (vs / hb.split) as u32,
             0,
             top_k as u32,
             top_k as u32,
@@ -881,17 +883,21 @@ fn dflash_head(
             Some(&hb.lens[gi]),
         )?;
     }
-    let mut cand: Vec<Vec<(u32, f32)>> = vec![Vec::with_capacity(top_k * world); rows];
+    let mut cand: Vec<Vec<(u32, f32)>> = vec![Vec::with_capacity(top_k * world * hb.split); rows];
     for gi in 0..world {
         let (k, s) = (&tp.kernels[gi], &tp.streams[gi]);
-        let n = rows * top_k;
+        let (split, chunk) = (hb.split, vs / hb.split);
+        let n = rows * split * top_k;
         let idx = s.clone_dtoh(&hb.idx[gi].slice(0..n))?;
-        let flat: Vec<u32> = idx.iter().enumerate().map(|(i, &t)| ((i / top_k) * vs) as u32 + t).collect();
+        // Chunk row `cr = r * split + c` starts at flat logit `cr * chunk` (rows are contiguous).
+        let flat: Vec<u32> = idx.iter().enumerate().map(|(i, &t)| ((i / top_k) * chunk) as u32 + t).collect();
         s.memcpy_htod(&flat, &mut hb.flat[gi].slice_mut(0..n))?;
         k.embed_gather(&mut hb.vals[gi], &decode_bufs[gi].b.logits, &hb.flat[gi], 1, n as u32)?;
         let vals = s.clone_dtoh(&hb.vals[gi].slice(0..n))?;
         for i in 0..n {
-            cand[i / top_k].push(((gi * vs) as u32 + idx[i], vals[i]));
+            let cr = i / top_k;
+            let tok = gi * vs + (cr % split) * chunk + idx[i] as usize;
+            cand[cr / split].push((tok as u32, vals[i]));
         }
     }
     for row in &mut cand {
@@ -1141,15 +1147,21 @@ impl MuseGlimmerTpBackend {
         }
         let blk = dc.block_size;
         let top_k = dc.selector_top_k;
+        // Largest chunk count <= 64 dividing the shard vocab with chunks of >= 4 * top_k logits.
+        let split = (1..=64usize)
+            .rev()
+            .find(|&d| self.vocab_sh.is_multiple_of(d) && self.vocab_sh / d >= 4 * top_k)
+            .unwrap_or(1);
+        let chunk = self.vocab_sh / split;
         let mut head_lens = Vec::with_capacity(self.world);
         let mut head_idx = Vec::with_capacity(self.world);
         let mut head_flat = Vec::with_capacity(self.world);
         let mut head_vals = Vec::with_capacity(self.world);
         for s in &self.tp.streams {
-            head_lens.push(s.clone_htod(&vec![self.vocab_sh as u32; blk])?);
-            head_idx.push(s.alloc_zeros::<u32>(blk * top_k)?);
-            head_flat.push(s.alloc_zeros::<u32>(blk * top_k)?);
-            head_vals.push(s.alloc_zeros::<f32>(blk * top_k)?);
+            head_lens.push(s.clone_htod(&vec![chunk as u32; blk * split])?);
+            head_idx.push(s.alloc_zeros::<u32>(blk * split * top_k)?);
+            head_flat.push(s.alloc_zeros::<u32>(blk * split * top_k)?);
+            head_vals.push(s.alloc_zeros::<f32>(blk * split * top_k)?);
         }
         let every = std::env::var("TLLM_DFLASH_STATS").ok().and_then(|v| v.parse().ok()).unwrap_or(50);
         tracing::info!(
@@ -1160,7 +1172,7 @@ impl MuseGlimmerTpBackend {
             draft,
             taps,
             feat_width,
-            head: DflashHeadBufs { lens: head_lens, idx: head_idx, flat: head_flat, vals: head_vals },
+            head: DflashHeadBufs { split, lens: head_lens, idx: head_idx, flat: head_flat, vals: head_vals },
             stats: DflashStats { every, ..Default::default() },
         });
         Ok(())

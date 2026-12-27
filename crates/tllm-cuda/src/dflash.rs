@@ -766,9 +766,6 @@ impl Dflash2Draft {
         }
         let k = &self.k;
         let mu = m as u32;
-        let mut x = s.alloc_zeros::<f32>(m * h)?;
-        self.fc.matmul(k, &mut x, feats, None, mu)?;
-        k.rms_norm_inplace(&mut x, &self.enc_output_norm, c.eps, mu, h as u32)?;
         let mut positions = vec![0u32; m];
         for sg in segs {
             for r in 0..sg.n {
@@ -777,6 +774,9 @@ impl Dflash2Draft {
         }
         let (cos, sin) = rope_neox_tables_at(&positions, hd, c.rope_base, None);
         let (cos, sin) = (s.clone_htod(&cos)?, s.clone_htod(&sin)?);
+        let mut x = s.alloc_zeros::<f32>(m * h)?;
+        self.fc.matmul(k, &mut x, feats, None, mu)?;
+        k.rms_norm_inplace(&mut x, &self.enc_output_norm, c.eps, mu, h as u32)?;
         let mut kb = s.alloc_zeros::<f32>(m * per)?;
         let mut vb = s.alloc_zeros::<f32>(m * per)?;
         for (il, bw) in self.blocks.iter().enumerate() {
@@ -814,6 +814,8 @@ impl Dflash2Draft {
         embd: &QuantWeight,
         head: &mut DraftHead<'_>,
     ) -> Result<Vec<u32>> {
+        let prof = dflash_prof();
+        let t_start = std::time::Instant::now();
         let c = self.cfg.clone();
         let n_draft = n_draft.min(c.block_size - 1);
         if n_draft == 0 {
@@ -847,8 +849,6 @@ impl Dflash2Draft {
         let mut ids = vec![c.mask_token_id; blk];
         ids[0] = anchor;
         let ids_dev = s.clone_htod(&ids)?;
-        let mut x = s.alloc_zeros::<f32>(blk * h)?;
-        embd.gather(k, &mut x, &ids_dev, m)?;
         let positions: Vec<u32> = (0..blk).map(|i| (anchor_pos + i) as u32).collect();
         let (cos, sin) = rope_neox_tables_at(&positions, hd, c.rope_base, None);
         let (cos, sin) = (s.clone_htod(&cos)?, s.clone_htod(&sin)?);
@@ -860,7 +860,25 @@ impl Dflash2Draft {
         let starts: Vec<usize> = (0..blk).map(|i| (ctx_len + i).saturating_sub(win.saturating_sub(1))).collect();
         let pos_h: Vec<u32> = starts.iter().map(|&st| (kv_n - 1 - st) as u32).collect();
         let pos_dev = s.clone_htod(&pos_h)?;
+        // Per-layer per-row K/V base pointers, uploaded up front (pageable uploads block the host,
+        // so none may sit between kernel launches).
+        let mut ptrs = Vec::with_capacity(self.blocks.len());
+        {
+            let ctx = self.ctxs.get(&seq).expect("checked");
+            for il in 0..self.blocks.len() {
+                let base = |b: &CudaSlice<f32>| {
+                    let (p, _g) = b.device_ptr(&s);
+                    p
+                };
+                let (kp, vp) = (base(&ctx.k[il]), base(&ctx.v[il]));
+                let kv: Vec<u64> = starts.iter().map(|&st| kp + (st * per * 4) as u64).collect();
+                let vv: Vec<u64> = starts.iter().map(|&st| vp + (st * per * 4) as u64).collect();
+                ptrs.push((s.clone_htod(&kv)?, s.clone_htod(&vv)?));
+            }
+        }
 
+        let mut x = s.alloc_zeros::<f32>(blk * h)?;
+        embd.gather(k, &mut x, &ids_dev, m)?;
         let mut normed = s.alloc_zeros::<f32>(blk * h)?;
         let mut conv = s.alloc_zeros::<f32>(blk * h)?;
         let mut dynb = s.alloc_zeros::<f32>(blk * dyn_w)?;
@@ -890,19 +908,9 @@ impl Dflash2Draft {
             let (a, b) = (ctx_len * per, kv_n * per);
             s.memcpy_dtod(&kb.slice(0..blk * per), &mut ctx.k[il].slice_mut(a..b))?;
             s.memcpy_dtod(&vb.slice(0..blk * per), &mut ctx.v[il].slice_mut(a..b))?;
-            let kp = {
-                let (p, _g) = ctx.k[il].device_ptr(&s);
-                p
-            };
-            let vp = {
-                let (p, _g) = ctx.v[il].device_ptr(&s);
-                p
-            };
-            let kptrs: Vec<u64> = starts.iter().map(|&st| kp + (st * per * 4) as u64).collect();
-            let vptrs: Vec<u64> = starts.iter().map(|&st| vp + (st * per * 4) as u64).collect();
-            let (kptrs, vptrs) = (s.clone_htod(&kptrs)?, s.clone_htod(&vptrs)?);
+            let (kptrs, vptrs) = &ptrs[il];
             k.attn_decode_batched(
-                &mut attn, &q, &kptrs, &vptrs, &pos_dev, m, nq as u32, nkv as u32, hd as u32, scale, 0,
+                &mut attn, &q, kptrs, vptrs, &pos_dev, m, nq as u32, nkv as u32, hd as u32, scale, 0,
             )?;
             bw.wo.matmul(k, &mut o, &attn, None, m)?;
             k.dflash2_conv(&mut conv, &o, &dynb, &bw.attn_conv_base, m, hu, bu, kern, grp, 1)?;
@@ -922,12 +930,19 @@ impl Dflash2Draft {
             k.add_assign(&mut x, &conv, m * hu)?;
         }
         k.rms_norm(&mut normed, &x, &self.output_norm, c.eps, m, hu)?;
+        let t_fwd = if prof {
+            s.synchronize()?;
+            t_start.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
 
         // Selector inputs: gate = selector_hidden(h) per row, then target-LM-head top-k per row.
         let rank = self.sel_hidden.n_out;
         let mut gate_dev = s.alloc_zeros::<f32>(blk * rank)?;
         self.sel_hidden.matmul(k, &mut gate_dev, &normed, None, m)?;
         let cands = head(&normed, blk, c.selector_top_k)?;
+        let t_head = t_start.elapsed().as_secs_f64() * 1e3;
         if cands.len() != blk {
             bail!("dflash head returned {} rows, want {blk}", cands.len());
         }
@@ -979,6 +994,20 @@ impl Dflash2Draft {
             // The chosen candidate of row i is prev row 1 + (i - 1) * top_k + best.
             pred_off = 1 + (i - 1) * top_k + best.0;
         }
+        if prof {
+            let t_all = t_start.elapsed().as_secs_f64() * 1e3;
+            tracing::info!(
+                "dflash-prof ctx {ctx_len} blk {blk}: forward {t_fwd:.2} ms, head {:.2} ms, selector {:.2} ms, total {t_all:.2} ms",
+                t_head - t_fwd,
+                t_all - t_head
+            );
+        }
         Ok(out)
     }
+}
+
+/// `TLLM_DFLASH_PROF=1`: synchronize and log per-phase draft timings on every draft.
+fn dflash_prof() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_DFLASH_PROF").is_ok_and(|v| v == "1"))
 }
