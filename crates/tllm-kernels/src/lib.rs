@@ -4978,7 +4978,7 @@ mod kernels {
         );
     }
 
-    /// Split-KV PagedAttention decode stage 2: log-sum-exp reduction across `n_parts` (`<= 16`)
+    /// Split-KV PagedAttention decode stage 2: log-sum-exp reduction across `n_parts` (`<= 128`)
     /// partial tiles for each `(b, q_head)`. Launch: `grid = (B * n_q_heads, 1, 1)`, `block = (128, 1, 1)`.
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn paged_attn_decode_reduce_f32(
@@ -4992,26 +4992,42 @@ mod kernels {
         if bh >= n_total_heads as usize {
             return;
         }
+        // smem: m[128] | w[128] (n_parts <= 128; extra parts are ignored).
+        let sm_ptr: u64;
+        core::arch::asm!(
+            ".shared .align 16 .b8 tllm_dec_reduce_smem[1024];",
+            "cvta.shared.u64 {0}, tllm_dec_reduce_smem;",
+            out(reg64) sm_ptr,
+        );
+        let sm_m = sm_ptr as *mut f32;
+        let sm_w = sm_m.add(128);
         let t = _thread_idx_x() as usize;
         let bd = _block_dim_x() as usize;
         let hd = head_dim as usize;
-        let np = n_parts as usize;
+        let np = if n_parts > 128 { 128 } else { n_parts as usize };
         let part_stride = 2 + hd;
-        let base = bh * np * part_stride;
+        let base = bh * (n_parts as usize) * part_stride;
 
+        // Each thread stages one part's (m, l); empty parts (l == 0) get m = -inf.
+        let mut p = t;
+        while p < np {
+            let mp = *partials.add(base + p * part_stride);
+            let lp = *partials.add(base + p * part_stride + 1);
+            let ok = lp > 0.0 && mp.is_finite();
+            *sm_m.add(p) = if ok { mp } else { f32::NEG_INFINITY };
+            *sm_w.add(p) = if ok { lp } else { 0.0 };
+            p += bd;
+        }
+        _syncthreads();
         let mut m_max = f32::NEG_INFINITY;
         let mut p = 0usize;
-        while p < 16 {
-            if p < np {
-                let mp = *partials.add(base + p * part_stride);
-                let lp = *partials.add(base + p * part_stride + 1);
-                if lp > 0.0 && mp > m_max {
-                    m_max = mp;
-                }
+        while p < np {
+            let mp = *sm_m.add(p);
+            if mp > m_max {
+                m_max = mp;
             }
             p += 1;
         }
-
         if !m_max.is_finite() {
             let mut d = t;
             while d < hd {
@@ -5020,34 +5036,33 @@ mod kernels {
             }
             return;
         }
-
-        let mut weights = [0.0f32; 16];
+        _syncthreads();
+        // w[p] = exp(m_p - m_max); l_tot = sum l_p * w[p].
+        let mut p = t;
+        while p < np {
+            let mp = *sm_m.add(p);
+            let lp = *sm_w.add(p);
+            let w = if lp > 0.0 { math::expf(mp - m_max) } else { 0.0 };
+            *sm_m.add(p) = lp * w;
+            *sm_w.add(p) = w;
+            p += bd;
+        }
+        _syncthreads();
         let mut l_tot = 0.0f32;
         let mut p = 0usize;
-        while p < 16 {
-            if p < np {
-                let mp = *partials.add(base + p * part_stride);
-                let lp = *partials.add(base + p * part_stride + 1);
-                if lp > 0.0 && mp.is_finite() {
-                    let w = math::expf(mp - m_max);
-                    weights[p] = w;
-                    l_tot += lp * w;
-                }
-            }
+        while p < np {
+            l_tot += *sm_m.add(p);
             p += 1;
         }
-
         let inv_l = if l_tot > 0.0 { 1.0 / l_tot } else { 0.0 };
         let mut d = t;
         while d < hd {
             let mut acc = 0.0f32;
             let mut p = 0usize;
-            while p < 16 {
-                if p < np {
-                    let w = weights[p];
-                    if w > 0.0 {
-                        acc += w * *partials.add(base + p * part_stride + 2 + d);
-                    }
+            while p < np {
+                let w = *sm_w.add(p);
+                if w > 0.0 {
+                    acc += w * *partials.add(base + p * part_stride + 2 + d);
                 }
                 p += 1;
             }

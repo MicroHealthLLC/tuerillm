@@ -1881,48 +1881,25 @@ impl Kernels {
             return Ok(());
         }
         let max_seq_len = max_blocks_per_seq.saturating_mul(block_size);
-        // GQA-packed kernel: one CTA per (seq, kv head) serves the whole query group.
-        let gqa_ok = n_kv_heads > 0
-            && n_q_heads.is_multiple_of(n_kv_heads)
-            && head_dim.is_multiple_of(128)
-            && head_dim <= 512
-            && (n_q_heads / n_kv_heads) <= 16
-            && (n_q_heads / n_kv_heads) * head_dim <= 4096
-            && std::env::var("TLLM_DECODE_ATTN").map(|v| v != "legacy").unwrap_or(true);
-        if gqa_ok {
-            let ctas = batch * n_kv_heads;
-            let eff_len = if window > 0 { max_seq_len.min(window) } else { max_seq_len };
-            let mut n_splits = 256u32.div_ceil(ctas.max(1)).min(eff_len.div_ceil(128).max(1)).clamp(1, 16);
-            while n_splits > 1 && (total_q * n_splits) as usize * (2 + head_dim as usize) > PARTIALS_CAP {
-                n_splits -= 1;
-            }
-            let f = &self.paged_attn_decode_gqa[(head_dim / 128).trailing_zeros() as usize];
-            let cfg = LaunchConfig { grid_dim: (ctas, n_splits, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-            let mut lb = self.stream.launch_builder(f);
-            lb.arg(&mut *out)
-                .arg(&self.partials)
-                .arg(q)
-                .arg(k_pool)
-                .arg(v_pool)
-                .arg(block_tables)
-                .arg(seq_lens)
-                .arg(&max_blocks_per_seq)
-                .arg(&block_size)
-                .arg(&n_q_heads)
-                .arg(&n_kv_heads)
-                .arg(&scale)
-                .arg(&window)
-                .arg(&softcap)
-                .arg(&kv_dtype)
-                .arg(&n_splits);
-            unsafe { lb.launch(cfg) }?;
-            if n_splits > 1 {
-                let red_cfg = LaunchConfig { grid_dim: (total_q, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-                let mut lb_r = self.stream.launch_builder(&self.paged_attn_decode_reduce);
-                lb_r.arg(out).arg(&self.partials).arg(&total_q).arg(&n_splits).arg(&head_dim);
-                unsafe { lb_r.launch(red_cfg) }?;
-            }
-            return Ok(());
+        if self.decode_gqa_ok(n_q_heads, n_kv_heads, head_dim) {
+            return self.decode_gqa_launch(
+                out,
+                q,
+                k_pool,
+                v_pool,
+                block_tables,
+                seq_lens,
+                batch,
+                max_blocks_per_seq,
+                block_size,
+                n_q_heads,
+                n_kv_heads,
+                head_dim,
+                scale,
+                window,
+                softcap,
+                kv_dtype,
+            );
         }
         let n_parts = 16u32;
         let needed_partials = (total_q * n_parts) as usize * (2 + head_dim as usize);
@@ -1985,6 +1962,76 @@ impl Kernels {
         Ok(())
     }
 
+    /// Whether the GQA-packed split-KV decode kernel serves this head geometry.
+    fn decode_gqa_ok(&self, n_q_heads: u32, n_kv_heads: u32, head_dim: u32) -> bool {
+        n_kv_heads > 0
+            && n_q_heads.is_multiple_of(n_kv_heads)
+            && head_dim.is_multiple_of(128)
+            && head_dim <= 512
+            && (n_q_heads / n_kv_heads) <= 16
+            && (n_q_heads / n_kv_heads) * head_dim <= 4096
+            && std::env::var("TLLM_DECODE_ATTN").map(|v| v != "legacy").unwrap_or(true)
+    }
+
+    /// GQA-packed decode: one CTA per (seq, kv head, split) serves the whole query group; KV is
+    /// split so the grid covers ~2 waves of SMs (<= 64 splits, >= 128 keys each), then reduced.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_gqa_launch(
+        &self,
+        out: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        k_pool: &CudaSlice<u8>,
+        v_pool: &CudaSlice<u8>,
+        block_tables: &CudaSlice<u32>,
+        seq_lens: &CudaSlice<u32>,
+        batch: u32,
+        max_blocks_per_seq: u32,
+        block_size: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        window: u32,
+        softcap: f32,
+        kv_dtype: u32,
+    ) -> Result<()> {
+        let total_q = batch * n_q_heads;
+        let max_seq_len = max_blocks_per_seq.saturating_mul(block_size);
+        let ctas = batch * n_kv_heads;
+        let eff_len = if window > 0 { max_seq_len.min(window) } else { max_seq_len };
+        let mut n_splits = 256u32.div_ceil(ctas.max(1)).min(eff_len.div_ceil(128).max(1)).clamp(1, 64);
+        while n_splits > 1 && (total_q * n_splits) as usize * (2 + head_dim as usize) > PARTIALS_CAP {
+            n_splits -= 1;
+        }
+        let f = &self.paged_attn_decode_gqa[(head_dim / 128).trailing_zeros() as usize];
+        let cfg = LaunchConfig { grid_dim: (ctas, n_splits, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(f);
+        lb.arg(&mut *out)
+            .arg(&self.partials)
+            .arg(q)
+            .arg(k_pool)
+            .arg(v_pool)
+            .arg(block_tables)
+            .arg(seq_lens)
+            .arg(&max_blocks_per_seq)
+            .arg(&block_size)
+            .arg(&n_q_heads)
+            .arg(&n_kv_heads)
+            .arg(&scale)
+            .arg(&window)
+            .arg(&softcap)
+            .arg(&kv_dtype)
+            .arg(&n_splits);
+        unsafe { lb.launch(cfg) }?;
+        if n_splits > 1 {
+            let red_cfg = LaunchConfig { grid_dim: (total_q, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            let mut lb_r = self.stream.launch_builder(&self.paged_attn_decode_reduce);
+            lb_r.arg(out).arg(&self.partials).arg(&total_q).arg(&n_splits).arg(&head_dim);
+            unsafe { lb_r.launch(red_cfg) }?;
+        }
+        Ok(())
+    }
+
     /// Static-argument `m == 1` Split-KV PagedAttention decode (`n_parts = 8`) for CUDA-Graph capture:
     /// launch arguments are 100% invariant across all `seq_len = 1..max_context`!
     #[allow(clippy::too_many_arguments)]
@@ -2006,6 +2053,28 @@ impl Kernels {
         softcap: f32,
         kv_dtype: u32,
     ) -> Result<()> {
+        if self.decode_gqa_ok(n_q_heads, n_kv_heads, head_dim) {
+            // Split count is fixed at capture from the static max length; each split's key range
+            // is derived from the runtime `seq_lens`, and empty splits are skipped by the reduce.
+            return self.decode_gqa_launch(
+                out,
+                q,
+                k_pool,
+                v_pool,
+                block_tables,
+                seq_lens,
+                1,
+                max_blocks_per_seq,
+                block_size,
+                n_q_heads,
+                n_kv_heads,
+                head_dim,
+                scale,
+                window,
+                softcap,
+                kv_dtype,
+            );
+        }
         let n_parts = 8u32;
         let total_q = n_q_heads;
         let part_cfg =

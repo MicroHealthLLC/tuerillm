@@ -298,16 +298,23 @@ struct SecProf {
     acc: [f64; 7],
     steps: u64,
     b_sum: u64,
+    label: &'static str,
+    every: u64,
 }
 
 impl SecProf {
     fn new() -> Self {
+        Self::labeled("gemma-prof avgB", 50)
+    }
+    fn labeled(label: &'static str, every: u64) -> Self {
         Self {
             on: std::env::var("TLLM_GEMMA_PROF").is_ok_and(|v| v == "1"),
             t: std::time::Instant::now(),
             acc: [0.0; 7],
             steps: 0,
             b_sum: 0,
+            label,
+            every,
         }
     }
     fn mark(&mut self, s: &Arc<CudaStream>, sec: usize) {
@@ -329,11 +336,12 @@ impl SecProf {
         }
         self.steps += 1;
         self.b_sum += b as u64;
-        if self.steps % 50 == 0 {
+        if self.steps.is_multiple_of(self.every) {
             let n = self.steps as f64;
             let a = self.acc;
             tracing::info!(
-                "gemma-prof avgB={:.1} ms/step: embed+ple {:.2} qkv {:.2} attn {:.2} o {:.2} ffn {:.2} ple {:.2} head {:.2}",
+                "{}={:.1} ms/step: embed+ple {:.2} qkv {:.2} attn {:.2} o {:.2} ffn {:.2} ple {:.2} head {:.2}",
+                self.label,
                 self.b_sum as f64 / n,
                 a[0] / n,
                 a[1] / n,
@@ -343,13 +351,15 @@ impl SecProf {
                 a[5] / n,
                 a[6] / n
             );
-            *self = Self::new();
+            *self = Self::labeled(self.label, self.every);
         }
     }
 }
 
 thread_local! {
     static GEMMA_PROF: std::cell::RefCell<SecProf> = std::cell::RefCell::new(SecProf::new());
+    static GEMMA_PREFILL_PROF: std::cell::RefCell<SecProf> =
+        std::cell::RefCell::new(SecProf::labeled("gemma-prefill-prof tokens", 8));
 }
 
 fn run_ple_layer(
@@ -2004,6 +2014,9 @@ impl GemmaBackend {
         // Chunked prefill path (`64 < t_n <= MAX_PREFILL_CHUNK = 2048`): peak scratch < 550 MiB!
         let h = self.cfg.hidden;
         let (m, hu) = (t_n as u32, h as u32);
+        let mut prof = GEMMA_PREFILL_PROF
+            .with(|p| std::mem::replace(&mut *p.borrow_mut(), SecProf { on: false, ..SecProf::labeled("", 1) }));
+        prof.start(&self.s);
         let ids_dev = self.s.clone_htod(new_tokens)?;
         let mut x = self.s.alloc_zeros::<f32>(t_n * h)?;
         self.token_embd_gpu.gather(&self.k, &mut x, &ids_dev, m)?;
@@ -2040,6 +2053,8 @@ impl GemmaBackend {
         let (src_swa, src_global) = c.shared_kv_sources();
         let kv_pool = self.paged_kv.as_mut().unwrap();
         let k = &self.k;
+        let s = &self.s;
+        prof.mark(s, 0);
 
         for il in 0..c.n_layers {
             let hd = c.head_dim(il);
@@ -2063,6 +2078,7 @@ impl GemmaBackend {
                 k.rope_neox(&mut kbuf, cos, sin, m, nkv as u32, hd as u32)?;
                 kv_pool.write_layer(k, il, &kbuf, &vbuf, &slots_dev, m)?;
             }
+            prof.mark(s, 1);
             let kv_il = if il < c.own_kv_layers {
                 il
             } else if swa {
@@ -2087,9 +2103,11 @@ impl GemmaBackend {
                 0.0,
                 kv_pool.dtype.code(),
             )?;
+            prof.mark(s, 2);
             lw.wo.matmul(k, &mut o, &attn, None, m)?;
             k.rms_norm_inplace(&mut o, &lw.post_attn_norm, c.eps, m, hu)?;
             k.add_assign(&mut x, &o, (t_n * h) as u32)?;
+            prof.mark(s, 3);
 
             let i_n = (t_n * c.intermediate[il]) as u32;
             k.rms_norm(&mut normed, &x, &lw.ffn_norm, c.eps, m, hu)?;
@@ -2100,15 +2118,19 @@ impl GemmaBackend {
             lw.ffn_down.matmul(k, &mut down, &gate, None, m)?;
             k.rms_norm_inplace(&mut down, &lw.post_ffw_norm, c.eps, m, hu)?;
             k.add_assign(&mut x, &down, (t_n * h) as u32)?;
+            prof.mark(s, 4);
 
             if !self.no_ple {
                 run_ple_layer(k, lw, &mut x, &ple_layers[il], &mut pe, &mut pe_proj, None, m, h, c.n_ple, c.eps)?;
             }
+            prof.mark(s, 5);
             if (lw.out_scale - 1.0).abs() > f32::EPSILON {
                 k.scale(&mut x, lw.out_scale, (t_n * h) as u32)?;
             }
         }
 
+        prof.end_step(t_n);
+        GEMMA_PREFILL_PROF.with(|p| *p.borrow_mut() = prof);
         // Intermediate prefill sub-chunk: skip `output_norm`, `lm_head`, `softcap`, and D2H completely!
         if !need_logits && !all_logits {
             self.s.synchronize()?;
@@ -2235,12 +2257,8 @@ impl GemmaBackend {
             ws.pinned.upload_async(s, &seq_lens, &mut ws.seq_lens.slice_mut(0..b))?;
             ws.pinned.upload_async(s, &flat_bt, &mut ws.btable.slice_mut(0..flat_bt.len()))?;
 
-            let mut prof = GEMMA_PROF.with(|p| {
-                std::mem::replace(
-                    &mut *p.borrow_mut(),
-                    SecProf { on: false, t: std::time::Instant::now(), acc: [0.0; 7], steps: 0, b_sum: 0 },
-                )
-            });
+            let mut prof = GEMMA_PROF
+                .with(|p| std::mem::replace(&mut *p.borrow_mut(), SecProf { on: false, ..SecProf::labeled("", 1) }));
             prof.start(s);
             token_embd_gpu.gather(k, &mut ws.x, &ws.ids, m)?;
             k.scale(&mut ws.x, (h as f32).sqrt(), (b * h) as u32)?;
