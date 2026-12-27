@@ -1820,6 +1820,10 @@ impl NemoChonkBackend {
         let s = &tp.streams[gi];
         let ffn_norm = load_opt_f32_vec(g, s, &format!("{p}.ffn_norm.weight"))?;
         if g.has_tensor(&format!("{p}.ffn_up_exps.weight")) {
+            // Resolve the grouped MoE kernels for this context now, never inside a graph capture.
+            if crate::moe::grouped_enabled() {
+                crate::moe::GroupedMoe::for_stream(s)?;
+            }
             let hc_moe_read = g
                 .has_tensor(&format!("{p}.hc_moe_read.weight"))
                 .then(|| load_f32_vec(g, s, &format!("{p}.hc_moe_read.weight")).map(|x| x.1))
@@ -4014,7 +4018,47 @@ fn exec_ffn_shard(
                             cfg.router_bias_on_logits,
                             cfg.expert_weights_scale,
                         )?;
-                        if use_grouped {
+                        // `TLLM_MOE_GROUPED` (default on): prep + up + down for every active expert
+                        // (`moe.rs`, llama.cpp `mmvq` ids + vLLM `moe_align`/`moe_sum` port).
+                        let gshape = crate::moe::MoeShape {
+                            exp_start: *exp_start as u32,
+                            exp_cnt,
+                            n_exp_total: n_exp as u32,
+                            top_k: top_k as u32,
+                            n_in: exp_in_dim as u32,
+                            n_ff: exp_ff as u32,
+                            up_ty: *up_ty,
+                            gate_ty: *gate_ty,
+                            down_ty: *down_ty,
+                            act_kind: *act_kind,
+                            clamp: cfg.sqrelu_clamp,
+                        };
+                        if crate::moe::grouped_enabled()
+                            && crate::moe::GroupedMoe::supports(&gshape, gate_ptrs_dev.is_some(), t_n)
+                        {
+                            let gm = crate::moe::GroupedMoe::for_stream(s)?;
+                            let lat_own = unsafe { &mut *lat_cells[gi].get() };
+                            gm.forward(
+                                s,
+                                lat_own,
+                                moe_z_lat,
+                                moe_top_ids,
+                                moe_top_w,
+                                up_ptrs_dev,
+                                gate_ptrs_dev.as_ref(),
+                                down_ptrs_dev,
+                                &gshape,
+                                t_n,
+                                crate::moe::MoeBufs {
+                                    z_act: moe_z_lat_act,
+                                    exp_counts: moe_exp_counts,
+                                    exp_pairs: moe_exp_pairs,
+                                    active: moe_active,
+                                    n_active: moe_n_active,
+                                    inter_act: moe_inter_act,
+                                },
+                            )?;
+                        } else if use_grouped {
                             let n_pairs = (t_n * top_k) as u32;
                             k.quantize_act_q8(moe_z_lat_act, moe_z_lat, (t_n * exp_in_dim / 32) as u32)?;
                             if active_on {

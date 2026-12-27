@@ -305,7 +305,9 @@ fn main() -> Result<()> {
                     n_active: &mut n_active,
                     inter_act: &mut inter_act,
                 };
-                gm.forward_stages(&s, &mut out, &z_dev, &ids_dev, &w_dev, &up_ptrs, None, &dn_ptrs, &shape, b, bufs, stages)
+                gm.forward_stages(
+                    &s, &mut out, &z_dev, &ids_dev, &w_dev, &up_ptrs, None, &dn_ptrs, &shape, b, bufs, stages,
+                )
             };
             let t = time(&mut run)?;
             run()?;
@@ -314,11 +316,7 @@ fn main() -> Result<()> {
 
         let base = &results[0].2;
         let mag = base.iter().fold(0f32, |a, v| a.max(v.abs()));
-        let mut line = format!(
-            "B={b:<5} pairs {local_pairs:<5} active {:<3} {:7.1} MB |",
-            act_set.len(),
-            bytes / 1e6
-        );
+        let mut line = format!("B={b:<5} pairs {local_pairs:<5} active {:<3} {:7.1} MB |", act_set.len(), bytes / 1e6);
         for (name, t, o) in &results {
             let diff = o.iter().zip(base).map(|(a, c)| (a - c).abs()).fold(0f32, f32::max);
             line += &format!(" {name} {t:7.3} ms {:6.0} GB/s d {:.1e} |", bytes / t / 1e6, diff / mag.max(1e-20));

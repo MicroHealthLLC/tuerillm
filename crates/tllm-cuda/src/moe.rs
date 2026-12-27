@@ -163,9 +163,7 @@ impl GroupedMoe {
     /// K-blocks without idle lanes (gated layers always use 32).
     fn up_variant(&self, mx: bool, gate: bool, n_in: u32) -> (&CudaFunction, u32) {
         let nblk = n_in / 32;
-        let want = if gate {
-            32
-        } else if nblk.is_multiple_of(32) || nblk >= 96 {
+        let want = if gate || nblk.is_multiple_of(32) || nblk >= 96 {
             32
         } else if nblk.is_multiple_of(16) || nblk >= 48 {
             16
@@ -218,7 +216,10 @@ impl GroupedMoe {
         bufs: MoeBufs<'_>,
         stages: u32,
     ) -> Result<()> {
-        anyhow::ensure!(Self::supports(shape, gate_ptrs.is_some(), t_n), "grouped MoE: unsupported shape {shape:?} t_n {t_n}");
+        anyhow::ensure!(
+            Self::supports(shape, gate_ptrs.is_some(), t_n),
+            "grouped MoE: unsupported shape {shape:?} t_n {t_n}"
+        );
         let n_pairs = (t_n as u32) * shape.top_k;
         if n_pairs == 0 {
             return Ok(());
@@ -292,8 +293,7 @@ impl GroupedMoe {
             let tiles = shape.n_in.div_ceil(32);
             let nchunks = (shape.n_ff / 32).div_ceil(32).max(1);
             let total = shape.n_exp_total.max(shape.exp_cnt).max(1);
-            let est_active =
-                ((n_pairs as u64 * shape.exp_cnt as u64).div_ceil(total as u64) as u32).clamp(1, rows_y);
+            let est_active = ((n_pairs as u64 * shape.exp_cnt as u64).div_ceil(total as u64) as u32).clamp(1, rows_y);
             let target = 2 * self.n_sm;
             let ks = target.div_ceil(tiles * est_active).clamp(1, nchunks);
             let cfg = LaunchConfig { grid_dim: (tiles, rows_y, ks), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
@@ -310,6 +310,213 @@ impl GroupedMoe {
                 .arg(&shape.n_ff)
                 .arg(&shape.n_in);
             unsafe { lb.launch(cfg) }?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cudarc::driver::DevicePtr;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) as u32
+        }
+        fn f(&mut self) -> f32 {
+            (self.next() as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        }
+    }
+
+    fn rand_weights(rng: &mut Lcg, rows: usize, n_in: usize, ty: GgmlType) -> Vec<u8> {
+        let bb = if ty == GgmlType::MXFP4 { 17 } else { 34 };
+        let mut v = vec![0u8; rows * (n_in / 32) * bb];
+        for blk in v.chunks_mut(bb) {
+            if ty == GgmlType::MXFP4 {
+                blk[0] = 120 + (rng.next() % 4) as u8;
+                for b in &mut blk[1..] {
+                    *b = rng.next() as u8;
+                }
+            } else {
+                let d = half::f16::from_f32(0.002 + 0.004 * rng.f().abs()).to_bits();
+                blk[..2].copy_from_slice(&d.to_le_bytes());
+                for b in &mut blk[2..] {
+                    *b = ((rng.next() % 255) as i32 - 127) as i8 as u8;
+                }
+            }
+        }
+        v
+    }
+
+    /// Grouped prep/up/down vs the per-pair `moe_sharded_*` kernels on random weights/routing,
+    /// across lane-group variants (n_in 256 / 512 / 1024), MXFP4 / Q8_0, gated SiLU / sqrelu,
+    /// and batch sizes 1..64.
+    #[test]
+    fn grouped_moe_matches_sharded() -> Result<()> {
+        if !crate::driver_present() {
+            eprintln!("skip grouped_moe_matches_sharded: no NVIDIA driver on this host");
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        let s = k.stream().clone();
+        let gm = GroupedMoe::for_stream(&s)?;
+        let mut rng = Lcg(0x5eed);
+        let (n_exp, exp_start, exp_cnt, top_k) = (32usize, 8usize, 16usize, 4usize);
+        let cases: [(usize, usize, GgmlType, bool); 6] = [
+            (256, 160, GgmlType::MXFP4, false),
+            (512, 256, GgmlType::MXFP4, false),
+            (1024, 96, GgmlType::MXFP4, false),
+            (512, 160, GgmlType::Q8_0, false),
+            (256, 128, GgmlType::MXFP4, true),
+            (1024, 64, GgmlType::Q8_0, true),
+        ];
+        for &(n_in, n_ff, ty, gated) in &cases {
+            let mut keep = Vec::new();
+            let mut ptrs = |rows: usize, cols: usize, rng: &mut Lcg| -> Result<CudaSlice<u64>> {
+                let mut p = Vec::new();
+                for _ in 0..exp_cnt {
+                    let b = s.clone_htod(&rand_weights(rng, rows, cols, ty))?;
+                    p.push(b.device_ptr(&s).0);
+                    keep.push(b);
+                }
+                Ok(s.clone_htod(&p)?)
+            };
+            let up = ptrs(n_ff, n_in, &mut rng)?;
+            let gate = if gated { Some(ptrs(n_ff, n_in, &mut rng)?) } else { None };
+            let down = ptrs(n_in, n_ff, &mut rng)?;
+            let act_kind = if gated { 0 } else { 2 };
+            let shape = MoeShape {
+                exp_start: exp_start as u32,
+                exp_cnt: exp_cnt as u32,
+                n_exp_total: n_exp as u32,
+                top_k: top_k as u32,
+                n_in: n_in as u32,
+                n_ff: n_ff as u32,
+                up_ty: ty,
+                gate_ty: ty,
+                down_ty: ty,
+                act_kind,
+                clamp: 16.0,
+            };
+            for &t_n in &[1usize, 5, 33, 64] {
+                let mut ids = Vec::new();
+                for _ in 0..t_n {
+                    let mut picked: Vec<u32> = Vec::new();
+                    while picked.len() < top_k {
+                        // Bias toward local experts so most pairs do work.
+                        let e = if rng.next() % 4 == 0 {
+                            rng.next() % n_exp as u32
+                        } else {
+                            (exp_start as u32) + rng.next() % exp_cnt as u32
+                        };
+                        if !picked.contains(&e) {
+                            picked.push(e);
+                        }
+                    }
+                    ids.extend_from_slice(&picked);
+                }
+                let ws: Vec<f32> = (0..t_n * top_k).map(|_| 0.2 + 0.5 * rng.f().abs()).collect();
+                let z: Vec<f32> = (0..t_n * n_in).map(|_| rng.f()).collect();
+                let ids_d = s.clone_htod(&ids)?;
+                let w_d = s.clone_htod(&ws)?;
+                let z_d = s.clone_htod(&z)?;
+                let pairs = t_n * top_k;
+                let mut z_act = s.alloc_zeros::<u8>(t_n * n_in / 32 * 40)?;
+                let mut inter = s.alloc_zeros::<f32>(pairs * n_ff)?;
+                let mut inter_act = s.alloc_zeros::<u8>(pairs * n_ff / 32 * 40)?;
+                // Reference: per-pair sharded kernels.
+                let mut want = s.alloc_zeros::<f32>(t_n * n_in)?;
+                k.quantize_act_q8(&mut z_act, &z_d, (t_n * n_in / 32) as u32)?;
+                k.moe_sharded_up_act(
+                    &mut inter,
+                    &z_d,
+                    Some(&z_act),
+                    &up,
+                    gate.as_ref(),
+                    &ids_d,
+                    exp_start as u32,
+                    exp_cnt as u32,
+                    t_n as u32,
+                    top_k as u32,
+                    n_in as u32,
+                    n_ff as u32,
+                    ty,
+                    ty,
+                    act_kind,
+                    16.0,
+                )?;
+                k.moe_quantize_inter_q8(
+                    &mut inter_act,
+                    &inter,
+                    &ids_d,
+                    exp_start as u32,
+                    exp_cnt as u32,
+                    pairs as u32,
+                    n_ff as u32,
+                )?;
+                k.moe_sharded_down_accum(
+                    &mut want,
+                    &inter,
+                    Some(&inter_act),
+                    &down,
+                    &ids_d,
+                    &w_d,
+                    exp_start as u32,
+                    exp_cnt as u32,
+                    t_n as u32,
+                    top_k as u32,
+                    n_ff as u32,
+                    n_in as u32,
+                    ty,
+                )?;
+                let want = s.clone_dtoh(&want)?;
+                // Grouped path.
+                let mut got = s.alloc_zeros::<f32>(t_n * n_in)?;
+                let mut exp_counts = s.alloc_zeros::<u32>(exp_cnt)?;
+                let mut exp_pairs = s.alloc_zeros::<u32>(exp_cnt * 64)?;
+                let mut active = s.alloc_zeros::<u32>(exp_cnt)?;
+                let mut n_active = s.alloc_zeros::<u32>(1)?;
+                let mut inter_act2 = s.alloc_zeros::<u8>(pairs * n_ff / 32 * 40)?;
+                gm.forward(
+                    &s,
+                    &mut got,
+                    &z_d,
+                    &ids_d,
+                    &w_d,
+                    &up,
+                    gate.as_ref(),
+                    &down,
+                    &shape,
+                    t_n,
+                    MoeBufs {
+                        z_act: &mut z_act,
+                        exp_counts: &mut exp_counts,
+                        exp_pairs: &mut exp_pairs,
+                        active: &mut active,
+                        n_active: &mut n_active,
+                        inter_act: &mut inter_act2,
+                    },
+                )?;
+                let got = s.clone_dtoh(&got)?;
+                let mag = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+                let diff = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(
+                    mag > 0.0 && got.iter().all(|v| v.is_finite()),
+                    "n_in {n_in} ty {ty:?} t_n {t_n}: degenerate output"
+                );
+                assert!(
+                    diff <= 5e-3 * mag,
+                    "grouped MoE n_in {n_in} n_ff {n_ff} {ty:?} gated {gated} t_n {t_n}: max diff {diff} vs mag {mag}"
+                );
+                eprintln!(
+                    "grouped MoE n_in {n_in} n_ff {n_ff} {ty:?} gated {gated} t_n {t_n}: rel diff {:.2e}",
+                    diff / mag
+                );
+            }
         }
         Ok(())
     }

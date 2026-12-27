@@ -210,7 +210,11 @@ fn act_fn(v: f32, act_kind: u32, clamp: f32) -> f32 {
     if act_kind == 2 {
         let r = if v > 0.0 { v } else { 0.0 };
         let sq = r * r;
-        if clamp > 0.0 { math::softcap_one(sq, clamp) } else { sq }
+        if clamp > 0.0 {
+            math::softcap_one(sq, clamp)
+        } else {
+            sq
+        }
     } else {
         v / (1.0 + math::expf(-v))
     }
@@ -219,7 +223,11 @@ fn act_fn(v: f32, act_kind: u32, clamp: f32) -> f32 {
 /// Resolve the `y`-th expert this CTA row works on, walking the compacted active list.
 #[inline(always)]
 unsafe fn next_expert(active: *const u32, i: usize, n_active: usize) -> Option<usize> {
-    if i < n_active { Some(*active.add(i) as usize) } else { None }
+    if i < n_active {
+        Some(*active.add(i) as usize)
+    } else {
+        None
+    }
 }
 
 /// Sum over the `LPR` lanes of a lane group (butterfly within aligned groups of `LPR`).
@@ -343,7 +351,19 @@ unsafe fn up_body<const MX: bool, const GATE: bool, const LPR: usize, const RPL:
                 }
             });
             let mut au = [[0.0f32; TP]; RPL];
-            lane_rows_dot::<MX, LPR, RPL>(u_w, u_w + w_bytes, row_bytes, row0, n_ff as usize, &xs, tc, 0, nblk, li, &mut au);
+            lane_rows_dot::<MX, LPR, RPL>(
+                u_w,
+                u_w + w_bytes,
+                row_bytes,
+                row0,
+                n_ff as usize,
+                &xs,
+                tc,
+                0,
+                nblk,
+                li,
+                &mut au,
+            );
             let mut ag = [[0.0f32; TP]; RPL];
             if GATE {
                 lane_rows_dot::<MX, LPR, RPL>(
@@ -469,7 +489,19 @@ unsafe fn down_body<const MX: bool, const LPR: usize, const RPL: usize>(
                 }
             });
             let mut acc = [[0.0f32; TP]; RPL];
-            lane_rows_dot::<MX, LPR, RPL>(d_w, d_w + w_bytes, row_bytes, row0, n_out as usize, &xs, tc, kb0, kb1, li, &mut acc);
+            lane_rows_dot::<MX, LPR, RPL>(
+                d_w,
+                d_w + w_bytes,
+                row_bytes,
+                row0,
+                n_out as usize,
+                &xs,
+                tc,
+                kb0,
+                kb1,
+                li,
+                &mut acc,
+            );
             mg_unroll!(r < RPL => {
                 mg_unroll!(t < TP => {
                     if t < tc {
