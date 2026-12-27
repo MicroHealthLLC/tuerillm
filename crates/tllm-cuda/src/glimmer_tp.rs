@@ -2070,7 +2070,9 @@ impl MuseGlimmerTpBackend {
                                   kv_g: &mut PagedKvPool|
                  -> Result<()> {
                     let sl_opt = (t_n == 1 || verify_decode).then_some(&db.seq_lens);
-                    let blks = if graph { bt_exec as u32 } else { max_blks };
+                    // `bt_upload` is ALWAYS laid out with row stride `bt_exec` (including eager
+                    // warmup calls and `Disabled` buckets when `use_graph == true`).
+                    let blks = bt_exec as u32;
                     Self::dflash_capture(k, taps_ref, 0, db.dflash_feats.as_mut(), &db.b.x, m_exec, h)?;
                     for il in 0..cfg.n_layers {
                         let ctx = PhaseCtx {
