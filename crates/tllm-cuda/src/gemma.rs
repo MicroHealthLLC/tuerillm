@@ -246,7 +246,7 @@ enum PleSource {
 }
 
 /// Device base address of a slice (for building per-sequence pointer arrays).
-fn dev_addr(s: &CudaStream, sl: &CudaSlice<f32>) -> u64 {
+fn dev_addr<T>(s: &CudaStream, sl: &CudaSlice<T>) -> u64 {
     let (p, _g) = sl.device_ptr(s);
     p
 }
@@ -726,6 +726,70 @@ fn qmm(
         }
     }
     w.matmul(k, y, x, act, m)
+}
+
+/// Decode QKV through the fused epilogue ([`gk::GemmaK::qkv_post`]): projection (fused `[q|k|v]`
+/// rows read in place, no `split3_rows`), then one launch for q/k/v RMSNorm + RoPE + KV write.
+#[allow(clippy::too_many_arguments)]
+fn qkv_fused_decode(
+    k: &Kernels,
+    gk: Option<&gk::GemmaK>,
+    g: &gk::GemmaK,
+    s: &CudaStream,
+    lw: &LayerWeights,
+    il: usize,
+    kv_pool: &PagedKvPool,
+    normed: &CudaSlice<f32>,
+    act_h: Option<&CudaSlice<u8>>,
+    qkv_tmp: &mut CudaSlice<f32>,
+    q: &mut CudaSlice<f32>,
+    kbuf: &mut CudaSlice<f32>,
+    vbuf: &mut CudaSlice<f32>,
+    slots: &CudaSlice<u32>,
+    cos: &CudaSlice<f32>,
+    sin: &CudaSlice<f32>,
+    m: u32,
+    hd: usize,
+    own_kv: bool,
+    eps: f32,
+) -> Result<()> {
+    let q_dim = lw.n_q_heads * hd;
+    let kv_dim = lw.n_kv_heads * hd;
+    let (sq, sk, sv, st_q, st_kv) = match &lw.qkv {
+        GemmaQkv::Fused(w) => {
+            qmm(k, gk, w, qkv_tmp, normed, act_h, m)?;
+            let base = dev_addr(s, qkv_tmp);
+            let st = q_dim + 2 * kv_dim;
+            (base, base + (q_dim * 4) as u64, base + ((q_dim + kv_dim) * 4) as u64, st, st)
+        }
+        GemmaQkv::Split { .. } => {
+            lw.project_qkv(k, gk, normed, act_h, m, hd, own_kv, q, kbuf, vbuf, qkv_tmp)?;
+            (dev_addr(s, q), dev_addr(s, kbuf), dev_addr(s, vbuf), q_dim, kv_dim)
+        }
+    };
+    let (kp, vp) = if own_kv { (dev_addr(s, &kv_pool.k_pools[il]), dev_addr(s, &kv_pool.v_pools[il])) } else { (0, 0) };
+    g.qkv_post(
+        q,
+        kp,
+        vp,
+        sq,
+        sk,
+        sv,
+        st_q as u32,
+        st_kv as u32,
+        &lw.q_norm,
+        lw.k_norm.as_ref(),
+        cos,
+        sin,
+        slots,
+        m,
+        lw.n_q_heads as u32,
+        lw.n_kv_heads as u32,
+        own_kv,
+        hd,
+        eps,
+        kv_pool.dtype.code(),
+    )
 }
 
 /// Paged decode attention: the Gemma FlashInfer-style kernel when loaded and the geometry fits
@@ -2366,33 +2430,62 @@ impl GemmaBackend {
                     k.rms_norm(&mut ws.normed, &ws.x, &lw.attn_norm, c.eps, m, hu)?;
                     None
                 };
-                lw.project_qkv(
-                    k,
-                    gk.as_ref(),
-                    &ws.normed,
-                    act_h,
-                    m,
-                    hd,
-                    own_kv,
-                    &mut ws.q,
-                    &mut ws.kbuf,
-                    &mut ws.vbuf,
-                    &mut ws.qkv_tmp,
-                )?;
-                k.rms_norm_inplace(&mut ws.q, &lw.q_norm, c.eps, (b_run * nql) as u32, hd as u32)?;
-                k.rope_neox(&mut ws.q, cos, sin, m, nql as u32, hd as u32)?;
-
-                if own_kv {
-                    k.rms_norm_inplace(
+                let fused_qkv = match gk.as_ref().filter(|g| g.has_qkv_post(hd)) {
+                    Some(g) => {
+                        qkv_fused_decode(
+                            k,
+                            gk.as_ref(),
+                            g,
+                            s,
+                            lw,
+                            il,
+                            kv_pool,
+                            &ws.normed,
+                            act_h,
+                            &mut ws.qkv_tmp,
+                            &mut ws.q,
+                            &mut ws.kbuf,
+                            &mut ws.vbuf,
+                            &ws.slots,
+                            cos,
+                            sin,
+                            m,
+                            hd,
+                            own_kv,
+                            c.eps,
+                        )?;
+                        true
+                    }
+                    None => false,
+                };
+                if !fused_qkv {
+                    lw.project_qkv(
+                        k,
+                        gk.as_ref(),
+                        &ws.normed,
+                        act_h,
+                        m,
+                        hd,
+                        own_kv,
+                        &mut ws.q,
                         &mut ws.kbuf,
-                        lw.k_norm.as_ref().unwrap(),
-                        c.eps,
-                        (b_run * nkv) as u32,
-                        hd as u32,
+                        &mut ws.vbuf,
+                        &mut ws.qkv_tmp,
                     )?;
-                    k.rms_norm_inplace(&mut ws.vbuf, ones_hd, c.eps, (b_run * nkv) as u32, hd as u32)?;
-                    k.rope_neox(&mut ws.kbuf, cos, sin, m, nkv as u32, hd as u32)?;
-                    kv_pool.write_layer(k, il, &ws.kbuf, &ws.vbuf, &ws.slots, m)?;
+                    k.rms_norm_inplace(&mut ws.q, &lw.q_norm, c.eps, (b_run * nql) as u32, hd as u32)?;
+                    k.rope_neox(&mut ws.q, cos, sin, m, nql as u32, hd as u32)?;
+                    if own_kv {
+                        k.rms_norm_inplace(
+                            &mut ws.kbuf,
+                            lw.k_norm.as_ref().unwrap(),
+                            c.eps,
+                            (b_run * nkv) as u32,
+                            hd as u32,
+                        )?;
+                        k.rms_norm_inplace(&mut ws.vbuf, ones_hd, c.eps, (b_run * nkv) as u32, hd as u32)?;
+                        k.rope_neox(&mut ws.kbuf, cos, sin, m, nkv as u32, hd as u32)?;
+                        kv_pool.write_layer(k, il, &ws.kbuf, &ws.vbuf, &ws.slots, m)?;
+                    }
                 }
                 let kv_il = if own_kv {
                     il
@@ -2815,33 +2908,62 @@ impl GemmaBackend {
                     k.rms_norm(&mut ws.normed, &ws.x, &lw.attn_norm, c.eps, m, hu)?;
                     None
                 };
-                lw.project_qkv(
-                    k,
-                    gk.as_ref(),
-                    &ws.normed,
-                    act_h,
-                    m,
-                    hd,
-                    own_kv,
-                    &mut ws.q,
-                    &mut ws.kbuf,
-                    &mut ws.vbuf,
-                    &mut ws.qkv_tmp,
-                )?;
-                k.rms_norm_inplace(&mut ws.q, &lw.q_norm, c.eps, (t_n * nql) as u32, hd as u32)?;
-                k.rope_neox(&mut ws.q, cos, sin, m, nql as u32, hd as u32)?;
-
-                if own_kv {
-                    k.rms_norm_inplace(
+                let fused_qkv = match gk.as_ref().filter(|g| g.has_qkv_post(hd)) {
+                    Some(g) => {
+                        qkv_fused_decode(
+                            k,
+                            gk.as_ref(),
+                            g,
+                            s,
+                            lw,
+                            il,
+                            kv_pool,
+                            &ws.normed,
+                            act_h,
+                            &mut ws.qkv_tmp,
+                            &mut ws.q,
+                            &mut ws.kbuf,
+                            &mut ws.vbuf,
+                            &ws.slots,
+                            cos,
+                            sin,
+                            m,
+                            hd,
+                            own_kv,
+                            c.eps,
+                        )?;
+                        true
+                    }
+                    None => false,
+                };
+                if !fused_qkv {
+                    lw.project_qkv(
+                        k,
+                        gk.as_ref(),
+                        &ws.normed,
+                        act_h,
+                        m,
+                        hd,
+                        own_kv,
+                        &mut ws.q,
                         &mut ws.kbuf,
-                        lw.k_norm.as_ref().unwrap(),
-                        c.eps,
-                        (t_n * nkv) as u32,
-                        hd as u32,
+                        &mut ws.vbuf,
+                        &mut ws.qkv_tmp,
                     )?;
-                    k.rms_norm_inplace(&mut ws.vbuf, ones_hd, c.eps, (t_n * nkv) as u32, hd as u32)?;
-                    k.rope_neox(&mut ws.kbuf, cos, sin, m, nkv as u32, hd as u32)?;
-                    kv_pool.write_layer(k, il, &ws.kbuf, &ws.vbuf, &ws.slots, m)?;
+                    k.rms_norm_inplace(&mut ws.q, &lw.q_norm, c.eps, (t_n * nql) as u32, hd as u32)?;
+                    k.rope_neox(&mut ws.q, cos, sin, m, nql as u32, hd as u32)?;
+                    if own_kv {
+                        k.rms_norm_inplace(
+                            &mut ws.kbuf,
+                            lw.k_norm.as_ref().unwrap(),
+                            c.eps,
+                            (t_n * nkv) as u32,
+                            hd as u32,
+                        )?;
+                        k.rms_norm_inplace(&mut ws.vbuf, ones_hd, c.eps, (t_n * nkv) as u32, hd as u32)?;
+                        k.rope_neox(&mut ws.kbuf, cos, sin, m, nkv as u32, hd as u32)?;
+                        kv_pool.write_layer(k, il, &ws.kbuf, &ws.vbuf, &ws.slots, m)?;
+                    }
                 }
                 let kv_il = if own_kv {
                     il
@@ -4292,6 +4414,8 @@ pub mod gk {
         /// Split-K small-batch W8A8 GEMM `[t16, t32, t64]` + reduce (sm_80+, `TLLM_GEMMA_SK=0` off).
         sk: Option<([CudaFunction; 3], CudaFunction)>,
         sk_part: Option<CudaSlice<f32>>,
+        /// Fused decode QKV epilogue `[hd 256, hd 512]` (`TLLM_GEMMA_QKV_FUSE=0` off).
+        qkv_post: Option<[CudaFunction; 2]>,
         num_sms: u32,
         /// `cp.async` multi-stage attention variant loaded (sm_80+).
         pub pipelined: bool,
@@ -4322,6 +4446,11 @@ pub mod gk {
             if has_sk {
                 names.extend(sk_all);
             }
+            let qp_names = ["gemma_k_qkv_post_d256", "gemma_k_qkv_post_d512"];
+            let has_qp = !env_is("TLLM_GEMMA_QKV_FUSE", "0") && extract_entries(src, &qp_names).is_some();
+            if has_qp {
+                names.extend(qp_names);
+            }
             if names.is_empty() {
                 tracing::warn!("gemma_k kernels missing from the embedded PTX (or disabled); using shared kernels");
                 return Ok(None);
@@ -4347,8 +4476,10 @@ pub mod gk {
             } else {
                 None
             };
+            let qkv_post = if has_qp { Some([f(qp_names[0])?, f(qp_names[1])?]) } else { None };
             Ok(Some(Self {
                 stream: stream.clone(),
+                qkv_post,
                 decode_attn,
                 partials: stream.alloc_zeros::<f32>(if has_attn { PARTIALS_FLOATS } else { 1 })?,
                 sk_part: if has_sk { Some(stream.alloc_zeros::<f32>(SK_PART_FLOATS)?) } else { None },
@@ -4356,6 +4487,72 @@ pub mod gk {
                 num_sms,
                 pipelined,
             }))
+        }
+
+        /// True when the fused QKV epilogue handles `head_dim`.
+        pub fn has_qkv_post(&self, head_dim: usize) -> bool {
+            self.qkv_post.is_some() && (head_dim == 256 || head_dim == 512)
+        }
+
+        /// Fused per-head q/k/v RMSNorm + NEOX RoPE + paged KV write (see `gemma_k.rs`).
+        /// `src_*` / pools are raw device addresses (`src_q` may alias `q_out`); `own_kv == false`
+        /// touches only the q heads (pools / k / v sources ignored).
+        #[allow(clippy::too_many_arguments)]
+        pub fn qkv_post(
+            &self,
+            q_out: &mut CudaSlice<f32>,
+            k_pool: u64,
+            v_pool: u64,
+            src_q: u64,
+            src_k: u64,
+            src_v: u64,
+            stride_q: u32,
+            stride_kv: u32,
+            q_norm: &CudaSlice<f32>,
+            k_norm: Option<&CudaSlice<f32>>,
+            cos: &CudaSlice<f32>,
+            sin: &CudaSlice<f32>,
+            slots: &CudaSlice<u32>,
+            m: u32,
+            nq: u32,
+            nkv: u32,
+            own_kv: bool,
+            head_dim: usize,
+            eps: f32,
+            kv_dtype: u32,
+        ) -> Result<()> {
+            let fs = self.qkv_post.as_ref().context("gemma_k qkv_post not loaded")?;
+            let f = &fs[usize::from(head_dim == 512)];
+            let n_slots = nq + if own_kv { 2 * nkv } else { 0 };
+            let cfg = LaunchConfig {
+                grid_dim: ((m * n_slots).div_ceil(4), 1, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let own = u32::from(own_kv);
+            let k_norm = k_norm.unwrap_or(q_norm);
+            let mut lb = self.stream.launch_builder(f);
+            lb.arg(q_out)
+                .arg(&k_pool)
+                .arg(&v_pool)
+                .arg(&src_q)
+                .arg(&src_k)
+                .arg(&src_v)
+                .arg(&stride_q)
+                .arg(&stride_kv)
+                .arg(q_norm)
+                .arg(k_norm)
+                .arg(cos)
+                .arg(sin)
+                .arg(slots)
+                .arg(&m)
+                .arg(&nq)
+                .arg(&nkv)
+                .arg(&own)
+                .arg(&eps)
+                .arg(&kv_dtype);
+            unsafe { lb.launch(cfg) }?;
+            Ok(())
         }
 
         /// True when the split-K GEMM is loaded.
@@ -4612,6 +4809,110 @@ mod tests {
                 let scale = a.iter().fold(0.0f32, |acc, &v| acc.max(v.abs())).max(1e-6);
                 let err = a.iter().zip(&b).fold(0.0f32, |acc, (p, q)| acc.max((p - q).abs()));
                 assert!(err <= 1e-4 * scale, "w8a8_sk {n_in}x{n_out} m={m}: max err {err} (|ref| {scale})");
+            }
+        }
+        Ok(())
+    }
+
+    /// GPU: fused QKV epilogue == split3 + rms_norm + rope_neox + paged_kv_write (bf16 + f16
+    /// pools, hd 256 / 512, own and shared KV). No-op without a driver.
+    #[test]
+    fn gpu_gemma_qkv_post_matches_shared() -> Result<()> {
+        if !crate::driver_present() {
+            eprintln!("skip gpu_gemma_qkv_post_matches_shared: no NVIDIA driver");
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        let s = k.stream().clone();
+        let Some(g) = gk::GemmaK::load(&ctx, &s)?.filter(|g| g.has_qkv_post(256)) else {
+            eprintln!("skip: qkv_post not loaded");
+            return Ok(());
+        };
+        let mut rng = Lcg(5);
+        let (nq, nkv, m) = (8u32, 2u32, 5u32);
+        for &hd in &[256u32, 512] {
+            for &kv_dtype in &[0u32, 1] {
+                for &own in &[true, false] {
+                    let (qd, kvd) = (nq * hd, nkv * hd);
+                    let row = qd + 2 * kvd;
+                    let src: Vec<f32> = (0..(m * row) as usize).map(|_| rng.f() * 3.0).collect();
+                    let qn: Vec<f32> = (0..hd).map(|_| 1.0 + rng.f() * 0.5).collect();
+                    let kn: Vec<f32> = (0..hd).map(|_| 1.0 + rng.f() * 0.5).collect();
+                    let cs: Vec<f32> = (0..(m * hd / 2) as usize).map(|_| rng.f()).collect();
+                    let sn: Vec<f32> = cs.iter().map(|c| (1.0 - c * c).sqrt()).collect();
+                    let slots: Vec<u32> = (0..m).map(|i| 3 + i * 7).collect();
+                    let n_slots = 64usize;
+                    let src_d = s.clone_htod(&src)?;
+                    let (qn_d, kn_d) = (s.clone_htod(&qn)?, s.clone_htod(&kn)?);
+                    let ones = s.clone_htod(&vec![1.0f32; hd as usize])?;
+                    let (cs_d, sn_d) = (s.clone_htod(&cs)?, s.clone_htod(&sn)?);
+                    let sl_d = s.clone_htod(&slots)?;
+                    // Reference.
+                    let mut q0 = s.alloc_zeros::<f32>((m * qd) as usize)?;
+                    let mut k0 = s.alloc_zeros::<f32>((m * kvd) as usize)?;
+                    let mut v0 = s.alloc_zeros::<f32>((m * kvd) as usize)?;
+                    let pool_b = n_slots * kvd as usize * 2;
+                    let mut kp0 = s.alloc_zeros::<u8>(pool_b)?;
+                    let mut vp0 = s.alloc_zeros::<u8>(pool_b)?;
+                    k.split3_rows(&mut q0, &mut k0, &mut v0, &src_d, m, qd, kvd, kvd)?;
+                    k.rms_norm_inplace(&mut q0, &qn_d, 1e-6, m * nq, hd)?;
+                    k.rope_neox(&mut q0, &cs_d, &sn_d, m, nq, hd)?;
+                    if own {
+                        k.rms_norm_inplace(&mut k0, &kn_d, 1e-6, m * nkv, hd)?;
+                        k.rms_norm_inplace(&mut v0, &ones, 1e-6, m * nkv, hd)?;
+                        k.rope_neox(&mut k0, &cs_d, &sn_d, m, nkv, hd)?;
+                        k.paged_kv_write(&mut kp0, &mut vp0, &k0, &v0, &sl_d, m, kvd, kv_dtype)?;
+                    }
+                    // Fused.
+                    let mut q1 = s.alloc_zeros::<f32>((m * qd) as usize)?;
+                    let kp1 = s.alloc_zeros::<u8>(pool_b)?;
+                    let vp1 = s.alloc_zeros::<u8>(pool_b)?;
+                    let base = dev_addr(&s, &src_d);
+                    g.qkv_post(
+                        &mut q1,
+                        dev_addr(&s, &kp1),
+                        dev_addr(&s, &vp1),
+                        base,
+                        base + (qd * 4) as u64,
+                        base + ((qd + kvd) * 4) as u64,
+                        row,
+                        row,
+                        &qn_d,
+                        Some(&kn_d),
+                        &cs_d,
+                        &sn_d,
+                        &sl_d,
+                        m,
+                        nq,
+                        nkv,
+                        own,
+                        hd as usize,
+                        1e-6,
+                        kv_dtype,
+                    )?;
+                    s.synchronize()?;
+                    let (a, b) = (s.clone_dtoh(&q0)?, s.clone_dtoh(&q1)?);
+                    let err = a.iter().zip(&b).fold(0.0f32, |acc, (x, y)| acc.max((x - y).abs()));
+                    assert!(err < 1e-4, "qkv_post q hd{hd} kv{kv_dtype} own{own}: max err {err}");
+                    let (ka, kb) = (s.clone_dtoh(&kp0)?, s.clone_dtoh(&kp1)?);
+                    let (va, vb) = (s.clone_dtoh(&vp0)?, s.clone_dtoh(&vp1)?);
+                    let half_err = |x: &[u8], y: &[u8]| -> u32 {
+                        x.chunks(2)
+                            .zip(y.chunks(2))
+                            .map(|(p, q)| {
+                                (u16::from_le_bytes([p[0], p[1]]) as i32 - u16::from_le_bytes([q[0], q[1]]) as i32)
+                                    .unsigned_abs()
+                            })
+                            .max()
+                            .unwrap_or(0)
+                    };
+                    // At most 1 ulp of the 16-bit KV format (sum-of-squares order differs).
+                    assert!(
+                        half_err(&ka, &kb) <= 1 && half_err(&va, &vb) <= 1,
+                        "qkv_post kv hd{hd} kv{kv_dtype} own{own}"
+                    );
+                }
             }
         }
         Ok(())

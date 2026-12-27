@@ -1218,3 +1218,146 @@ pub unsafe extern "ptx-kernel" fn gemma_k_splitk_reduce(y: *mut f32, part: *cons
     }
     *y.add(i) = a;
 }
+
+// =============================================================================================
+// Fused Gemma decode QKV epilogue (`gemma_k_qkv_post_d{256,512}`): per (token, head) one warp
+//   q head : RMSNorm (q_norm) -> NEOX RoPE -> q_out
+//   k head : RMSNorm (k_norm) -> NEOX RoPE -> paged K pool (slot[token], kv dtype)
+//   v head : RMSNorm (no weight)          -> paged V pool
+// replacing split3_rows + rms_norm(q) + rope(q) + rms_norm(k) + rms_norm(v) + rope(k) +
+// paged_kv_write (7 launches per own-KV layer, 2 per shared-KV layer) with one. Same math as
+// `rms_norm_f32` / `rope_neox_f32` / `paged_kv_write_f32` (`math::rms_scale`,
+// `math::rope_pair`, `math::write_kv_elem`); only the sum-of-squares order differs.
+// Lane `l` owns dims `l*DL..l*DL+DL`; its NEOX partner (`kk +- hd/2`) lives in lane `l ^ 16`.
+// Source rows: q at `src_q + t*stride_q + h*hd`, k at `src_k + t*stride_kv + h*hd`, v likewise
+// (fused `[q | k | v]` rows or separate buffers). `own_kv == 0` processes only the q heads.
+// Launch `grid = (ceil(m * n_slots / 4), 1, 1)`, `block = 128`, `n_slots = nq + (own ? 2*nkv : 0)`.
+// =============================================================================================
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn qkv_post_core<const DL: usize>(
+    q_out: *mut f32,
+    k_pool: *mut u8,
+    v_pool: *mut u8,
+    src_q: *const f32,
+    src_k: *const f32,
+    src_v: *const f32,
+    stride_q: u32,
+    stride_kv: u32,
+    q_norm: *const f32,
+    k_norm: *const f32,
+    cos: *const f32,
+    sin: *const f32,
+    slots: *const u32,
+    m: u32,
+    nq: u32,
+    nkv: u32,
+    own_kv: u32,
+    eps: f32,
+    kv_dtype: u32,
+) {
+    let hd = DL * 32;
+    let half = hd / 2;
+    let lane = _thread_idx_x() as usize & 31;
+    let gw = _block_idx_x() as usize * 4 + (_thread_idx_x() as usize >> 5);
+    let n_slots = nq as usize + if own_kv != 0 { 2 * nkv as usize } else { 0 };
+    let t = udiv(gw, n_slots);
+    if t >= m as usize {
+        return; // whole warp
+    }
+    let sl = gw - t * n_slots;
+    let (kind, h) = if sl < nq as usize {
+        (0usize, sl)
+    } else if sl < (nq + nkv) as usize {
+        (1, sl - nq as usize)
+    } else {
+        (2, sl - (nq + nkv) as usize)
+    };
+    let src = match kind {
+        0 => src_q.add(t * stride_q as usize + h * hd),
+        1 => src_k.add(t * stride_kv as usize + h * hd),
+        _ => src_v.add(t * stride_kv as usize + h * hd),
+    };
+    let d0 = lane * DL;
+    let mut x = [0.0f32; DL];
+    let mut ss = 0.0f32;
+    gk_unroll!(e < DL => {
+        x[e] = *src.add(d0 + e);
+        ss += x[e] * x[e];
+    });
+    ss += shfl_xor(ss, 16);
+    ss += shfl_xor(ss, 8);
+    ss += shfl_xor(ss, 4);
+    ss += shfl_xor(ss, 2);
+    ss += shfl_xor(ss, 1);
+    let sc = crate::math::rms_scale(ss, hd as f32, eps);
+    let w = match kind {
+        0 => q_norm,
+        1 => k_norm,
+        _ => core::ptr::null(),
+    };
+    gk_unroll!(e < DL => {
+        x[e] = if w.is_null() { x[e] * sc } else { x[e] * sc * *w.add(d0 + e) };
+    });
+    if kind < 2 {
+        let lo = lane < 16;
+        let kk0 = (lane & 15) * DL;
+        let cb = t * half + kk0;
+        gk_unroll!(e < DL => {
+            let p = shfl_xor(x[e], 16);
+            let c = *cos.add(cb + e);
+            let s = *sin.add(cb + e);
+            x[e] = if lo { crate::math::rope_pair(x[e], p, c, s).0 } else { crate::math::rope_pair(p, x[e], c, s).1 };
+        });
+    }
+    if kind == 0 {
+        let dst = q_out.add((t * nq as usize + h) * hd + d0);
+        gk_unroll!(e < DL => {
+            *dst.add(e) = x[e];
+        });
+    } else {
+        let slot = *slots.add(t) as usize;
+        let pool = if kind == 1 { k_pool } else { v_pool };
+        let base = (slot * nkv as usize + h) * hd + d0;
+        gk_unroll!(e < DL => {
+            crate::math::write_kv_elem(pool, base + e, x[e], kv_dtype);
+        });
+    }
+}
+
+macro_rules! gk_qkv_post_kernel {
+    ($name:ident, $dl:expr) => {
+        /// Fused QKV epilogue; see [`qkv_post_core`].
+        #[no_mangle]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "ptx-kernel" fn $name(
+            q_out: *mut f32,
+            k_pool: *mut u8,
+            v_pool: *mut u8,
+            src_q: *const f32,
+            src_k: *const f32,
+            src_v: *const f32,
+            stride_q: u32,
+            stride_kv: u32,
+            q_norm: *const f32,
+            k_norm: *const f32,
+            cos: *const f32,
+            sin: *const f32,
+            slots: *const u32,
+            m: u32,
+            nq: u32,
+            nkv: u32,
+            own_kv: u32,
+            eps: f32,
+            kv_dtype: u32,
+        ) {
+            qkv_post_core::<{ $dl }>(
+                q_out, k_pool, v_pool, src_q, src_k, src_v, stride_q, stride_kv, q_norm, k_norm, cos, sin, slots, m,
+                nq, nkv, own_kv, eps, kv_dtype,
+            );
+        }
+    };
+}
+gk_qkv_post_kernel!(gemma_k_qkv_post_d256, 8);
+gk_qkv_post_kernel!(gemma_k_qkv_post_d512, 16);
