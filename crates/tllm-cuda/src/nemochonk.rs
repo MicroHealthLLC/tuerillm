@@ -442,6 +442,8 @@ struct NcGpuWorkspace {
     last_x: CudaSlice<f32>,
     last_tmp: CudaSlice<f32>,
     last_n: CudaSlice<f32>,
+    mtp_fused: CudaSlice<f32>,
+    mtp_x: CudaSlice<f32>,
     batch_conv_ptrs: Vec<CudaSlice<u64>>,
     batch_delta_ptrs: Vec<CudaSlice<u64>>,
 }
@@ -590,6 +592,8 @@ impl NcGpuWorkspace {
             last_x: s.alloc_zeros::<f32>(r.clamp(1, MTP_TAIL_WARMUP) * h)?,
             last_tmp: s.alloc_zeros::<f32>(r.clamp(1, MTP_TAIL_WARMUP) * h)?,
             last_n: s.alloc_zeros::<f32>(h)?,
+            mtp_fused: s.alloc_zeros::<f32>(r * 2 * h)?,
+            mtp_x: s.alloc_zeros::<f32>(r * h)?,
             batch_conv_ptrs,
             batch_delta_ptrs,
         })
@@ -4398,19 +4402,17 @@ impl NemoChonkBackend {
                         if let Some(hn) = &hn_ref[gi] {
                             k_g.rms_norm_inplace(&mut ws.read_buf, hn, cfg_ref.eps, m, hu)?;
                         }
-                        let mut fused = s_g.alloc_zeros::<f32>(t_n * 2 * h)?;
-                        k_g.strided_copy_rows(&mut fused, &ws.x0, m, hu, hu, 0, 2 * hu, 0)?;
-                        k_g.strided_copy_rows(&mut fused, &ws.read_buf, m, hu, hu, 0, 2 * hu, hu)?;
+                        k_g.strided_copy_rows(&mut ws.mtp_fused, &ws.x0, m, hu, hu, 0, 2 * hu, 0)?;
+                        k_g.strided_copy_rows(&mut ws.mtp_fused, &ws.read_buf, m, hu, hu, 0, 2 * hu, hu)?;
 
                         let fused_act = if t_n == 1 && ehp_ref[gi].uses_dp4a() {
-                            quantize_act_row(k_g, s_g, &mut ws.act_a, &fused, 2 * h)?
+                            quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.mtp_fused, 2 * h)?
                         } else {
                             None
                         };
-                        let mut x = s_g.alloc_zeros::<f32>(t_n * h)?;
-                        ehp_ref[gi].matmul(k_g, &mut x, &fused, fused_act, m)?;
+                        ehp_ref[gi].matmul(k_g, &mut ws.mtp_x, &ws.mtp_fused, fused_act, m)?;
 
-                        k_g.rms_norm(&mut ws.normed, &x, &an_ref[gi], cfg_ref.eps, m, hu)?;
+                        k_g.rms_norm(&mut ws.normed, &ws.mtp_x, &an_ref[gi], cfg_ref.eps, m, hu)?;
                         let attn_act =
                             if t_n == 1 { quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.normed, h)? } else { None };
 
@@ -4465,16 +4467,16 @@ impl NemoChonkBackend {
                         )?;
                         {
                             let o_red = unsafe { &*o_ref[gi].get() };
-                            k_g.add_assign(&mut x, o_red, (t_n * h) as u32)?;
+                            k_g.add_assign(&mut ws.mtp_x, o_red, (t_n * h) as u32)?;
                         }
 
                         let has_sc = if let NcFfn::Moe { pre_exp_norm: Some(pn), .. } = &ffn_ref[gi] {
-                            k_g.rms_norm(&mut ws.shortcut_buf, &x, pn, cfg_ref.eps, m, hu)?;
+                            k_g.rms_norm(&mut ws.shortcut_buf, &ws.mtp_x, pn, cfg_ref.eps, m, hu)?;
                             true
                         } else {
                             false
                         };
-                        k_g.rms_norm(&mut ws.normed, &x, &fn_ref[gi], cfg_ref.eps, m, hu)?;
+                        k_g.rms_norm(&mut ws.normed, &ws.mtp_x, &fn_ref[gi], cfg_ref.eps, m, hu)?;
                         let sc_in = if has_sc { &ws.shortcut_buf } else { &ws.normed };
                         let d_part = unsafe { &mut *d_ref[gi].get() };
                         exec_ffn_shard(
@@ -4524,16 +4526,11 @@ impl NemoChonkBackend {
                         )?;
                         {
                             let d_red = unsafe { &*d_ref[gi].get() };
-                            k_g.add_assign(&mut x, d_red, (t_n * h) as u32)?;
+                            k_g.add_assign(&mut ws.mtp_x, d_red, (t_n * h) as u32)?;
                         }
 
-                        let last_x = if t_n == 1 {
-                            x
-                        } else {
-                            let mut lx = s_g.alloc_zeros::<f32>(h)?;
-                            s_g.memcpy_dtod(&x.slice((t_n - 1) * h..t_n * h), &mut lx)?;
-                            lx
-                        };
+                        let mut last_x = s_g.alloc_zeros::<f32>(h)?;
+                        s_g.memcpy_dtod(&ws.mtp_x.slice((t_n - 1) * h..t_n * h), &mut last_x)?;
                         k_g.rms_norm(&mut ws.last_n, &last_x, &shn_ref[gi], cfg_ref.eps, 1, hu)?;
                         let lm_act = if out_w_ref[gi].uses_dp4a() {
                             quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.last_n, h)?
@@ -4760,6 +4757,46 @@ impl Backend for NemoChonkBackend {
             PendingVerify { start_pos, tokens: tokens.to_vec(), block_table: block_table.to_vec(), hiddens_0 },
         );
         Ok(rows)
+    }
+
+    fn verify_draft_greedy(
+        &mut self,
+        seq: SeqId,
+        start_pos: usize,
+        tokens: &[u32],
+        block_table: &[u32],
+    ) -> Result<Vec<u32>> {
+        if tokens.is_empty() {
+            return Ok(vec![]);
+        }
+        self.ensure_kv_allocated()?;
+        let it = ForwardItem {
+            seq,
+            tokens: tokens.to_vec(),
+            start_pos,
+            block_table: block_table.to_vec(),
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        let (step_out, hiddens_0) = self.forward_item_core(&it, HeadMode::AllGreedy)?;
+        let toks: Vec<u32> = step_out
+            .into_iter()
+            .map(|s| match s {
+                StepLogits::GreedyToken(t) => Ok(t),
+                StepLogits::Full(r) => Ok(r
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(i, _)| i as u32)
+                    .unwrap_or(0)),
+            })
+            .collect::<Result<_>>()?;
+        self.pending_verify.insert(
+            seq,
+            PendingVerify { start_pos, tokens: tokens.to_vec(), block_table: block_table.to_vec(), hiddens_0 },
+        );
+        Ok(toks)
     }
 
     fn truncate_seq(&mut self, seq: SeqId, new_computed_len: usize) {

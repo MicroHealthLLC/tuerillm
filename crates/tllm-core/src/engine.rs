@@ -110,6 +110,23 @@ pub trait Backend: Send {
         }
         Ok(out)
     }
+    /// Fast greedy (`argmax` on GPU) batched `m = K + 1` speculative verification pass,
+    /// returning `K + 1` greedy token IDs directly without copying `K + 1` full vocab rows DtoH.
+    fn verify_draft_greedy(
+        &mut self,
+        seq: SeqId,
+        start_pos: usize,
+        tokens: &[u32],
+        block_table: &[u32],
+    ) -> Result<Vec<u32>> {
+        let rows = self.verify_draft(seq, start_pos, tokens, block_table)?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                r.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i as u32).unwrap_or(0)
+            })
+            .collect())
+    }
     /// Roll back backend-internal recurrent/cache state to `new_computed_len` after draft rejection.
     fn truncate_seq(&mut self, _seq: SeqId, _new_computed_len: usize) {}
     /// Encode a decoded RGB image `(width, height, rgb_bytes)` into `(n_soft_tokens, flat_embeds)`
@@ -292,9 +309,12 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
             );
             let mut seqs: HashMap<SeqId, SeqCtx> = HashMap::new();
             let next_id = AtomicU64::new(1);
+            let mut pending_cmd: Option<Cmd> = None;
             loop {
                 // Block only when idle.
-                let first = if sched.has_work() {
+                let first = if let Some(c) = pending_cmd.take() {
+                    Some(c)
+                } else if sched.has_work() {
                     match rx.try_recv() {
                         Ok(c) => Some(c),
                         Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -522,21 +542,34 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                     let _ = c.tx.send(GenEvent::Token { id: s.token, logprob: s.logprob, top: s.top });
                     c.tokens.push(s.token);
                     st.generated_tokens.fetch_add(1, Ordering::Relaxed);
-                    let generated = c.tokens.len() - c.prompt_len;
-                    let stop = c.req.stop_token_ids.contains(&s.token);
+                    let mut stop = c.req.stop_token_ids.contains(&s.token);
                     let mut at_max = sched.commit(it.seq, &[s.token]).unwrap_or(true);
 
-                    // Lossless batched `m = K + 1` speculative verification (`DFlash` / `MTP` / `ngram`):
-                    if !stop
+                    // `vLLM`-style single-pass batched `m = K + 1` speculative loop (`DFlash` / `MTP` / `ngram`):
+                    // Chains consecutive `propose_draft` + `verify_draft` steps directly without wasting an
+                    // extra `m = 1` target pass between verification steps, while yielding immediately (`pending_cmd`)
+                    // the microsecond any second request arrives!
+                    let mut spec_rounds = 0usize;
+                    let use_greedy_spec = is_fast_greedy(true, c);
+                    while !stop
                         && !at_max
-                        && generated < c.req.max_tokens
+                        && spec_rounds < 16
+                        && (c.tokens.len() - c.prompt_len) < c.req.max_tokens
                         && max_spec_cfg > 0
                         && c.grammar.is_none()
                         && c.req.params.temperature <= 1e-5
                         && step.decode.len() <= 1
                         && step.prefill.is_empty()
+                        && sched.waiting() == 0
+                        && sched.running() == 1
                     {
-                        let rem_budget = c.req.max_tokens - generated;
+                        if pending_cmd.is_none() {
+                            pending_cmd = rx.try_recv().ok();
+                        }
+                        if pending_cmd.is_some() || c.tx.is_closed() {
+                            break;
+                        }
+                        let rem_budget = c.req.max_tokens - (c.tokens.len() - c.prompt_len);
                         let mut draft = if opts.model_spec_tokens > 0 {
                             backend
                                 .propose_draft(it.seq, &c.tokens, opts.model_spec_tokens.min(rem_budget))
@@ -547,61 +580,106 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                         if draft.is_empty() && opts.ngram_spec_tokens > 0 {
                             draft = propose_ngram(&c.tokens, opts.ngram_spec_tokens.min(rem_budget));
                         }
-                        if !draft.is_empty() && sched.kv.can_append(it.seq, draft.len()) {
-                            let base_len = c.tokens.len();
-                            if sched.kv.append(it.seq, &draft).is_ok() {
-                                let btable = sched.kv.block_table(it.seq).unwrap_or(&[]).to_vec();
-                                let mut verify_in = Vec::with_capacity(1 + draft.len());
-                                verify_in.push(*c.tokens.last().unwrap());
-                                verify_in.extend_from_slice(&draft);
+                        if draft.is_empty() || !sched.kv.can_append(it.seq, draft.len()) {
+                            break;
+                        }
+                        let base_len = c.tokens.len();
+                        if sched.kv.append(it.seq, &draft).is_err() {
+                            break;
+                        }
+                        let btable = sched.kv.block_table(it.seq).unwrap_or(&[]).to_vec();
+                        let mut verify_in = Vec::with_capacity(1 + draft.len());
+                        verify_in.push(*c.tokens.last().unwrap());
+                        verify_in.extend_from_slice(&draft);
 
-                                match backend.verify_draft(it.seq, base_len - 1, &verify_in, &btable) {
-                                    Ok(mut v_rows) if v_rows.len() == verify_in.len() => {
-                                        st.steps.fetch_add(1, Ordering::Relaxed);
-                                        let mut emitted_spec = Vec::with_capacity(draft.len() + 1);
-                                        let mut all_matched = true;
-                                        for (di, &cand) in draft.iter().enumerate() {
-                                            let v_hist = &c.tokens[c.prompt_len..];
-                                            let vs = sample(&mut v_rows[di], &c.req.params, v_hist, &mut c.rng);
-                                            let _ = c.tx.send(GenEvent::Token {
-                                                id: vs.token,
-                                                logprob: vs.logprob,
-                                                top: vs.top,
-                                            });
-                                            c.tokens.push(vs.token);
-                                            emitted_spec.push(vs.token);
-                                            st.generated_tokens.fetch_add(1, Ordering::Relaxed);
-                                            let hit_stop = c.req.stop_token_ids.contains(&vs.token);
-                                            let hit_budget = (c.tokens.len() - c.prompt_len) >= c.req.max_tokens;
-                                            if vs.token != cand || hit_stop || hit_budget {
-                                                all_matched = false;
-                                                break;
-                                            }
+                        if use_greedy_spec {
+                            match backend.verify_draft_greedy(it.seq, base_len - 1, &verify_in, &btable) {
+                                Ok(v_toks) if v_toks.len() == verify_in.len() => {
+                                    st.steps.fetch_add(1, Ordering::Relaxed);
+                                    let mut emitted_spec = Vec::with_capacity(draft.len() + 1);
+                                    let mut all_matched = true;
+                                    for (di, &cand) in draft.iter().enumerate() {
+                                        let tok = v_toks[di];
+                                        let _ = c.tx.send(GenEvent::Token { id: tok, logprob: 0.0, top: vec![] });
+                                        c.tokens.push(tok);
+                                        emitted_spec.push(tok);
+                                        st.generated_tokens.fetch_add(1, Ordering::Relaxed);
+                                        let hit_stop = c.req.stop_token_ids.contains(&tok);
+                                        let hit_budget = (c.tokens.len() - c.prompt_len) >= c.req.max_tokens;
+                                        if tok != cand || hit_stop || hit_budget {
+                                            all_matched = false;
+                                            break;
                                         }
-                                        // Bonus token when all `K` draft tokens matched and budget remains!
-                                        if all_matched
-                                            && (c.tokens.len() - c.prompt_len) < c.req.max_tokens
-                                            && sched.kv.can_append(it.seq, 1)
-                                        {
-                                            let v_hist = &c.tokens[c.prompt_len..];
-                                            let bonus =
-                                                sample(&mut v_rows[draft.len()], &c.req.params, v_hist, &mut c.rng);
-                                            let _ = c.tx.send(GenEvent::Token {
-                                                id: bonus.token,
-                                                logprob: bonus.logprob,
-                                                top: bonus.top,
-                                            });
-                                            c.tokens.push(bonus.token);
-                                            emitted_spec.push(bonus.token);
-                                            st.generated_tokens.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    if all_matched
+                                        && (c.tokens.len() - c.prompt_len) < c.req.max_tokens
+                                        && sched.kv.can_append(it.seq, 1)
+                                    {
+                                        let bonus_tok = v_toks[draft.len()];
+                                        let _ = c.tx.send(GenEvent::Token { id: bonus_tok, logprob: 0.0, top: vec![] });
+                                        c.tokens.push(bonus_tok);
+                                        emitted_spec.push(bonus_tok);
+                                        st.generated_tokens.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    at_max = sched.sync_after_spec(it.seq, base_len, &emitted_spec).unwrap_or(true);
+                                    backend.truncate_seq(it.seq, c.tokens.len() - 1);
+                                    stop = c.tokens.last().is_some_and(|t| c.req.stop_token_ids.contains(t));
+                                    spec_rounds += 1;
+                                }
+                                _ => {
+                                    let _ = sched.kv.truncate(it.seq, base_len);
+                                    backend.truncate_seq(it.seq, base_len - 1);
+                                    break;
+                                }
+                            }
+                        } else {
+                            match backend.verify_draft(it.seq, base_len - 1, &verify_in, &btable) {
+                                Ok(mut v_rows) if v_rows.len() == verify_in.len() => {
+                                    st.steps.fetch_add(1, Ordering::Relaxed);
+                                    let mut emitted_spec = Vec::with_capacity(draft.len() + 1);
+                                    let mut all_matched = true;
+                                    for (di, &cand) in draft.iter().enumerate() {
+                                        let v_hist = &c.tokens[c.prompt_len..];
+                                        let vs = sample(&mut v_rows[di], &c.req.params, v_hist, &mut c.rng);
+                                        let _ = c.tx.send(GenEvent::Token {
+                                            id: vs.token,
+                                            logprob: vs.logprob,
+                                            top: vs.top,
+                                        });
+                                        c.tokens.push(vs.token);
+                                        emitted_spec.push(vs.token);
+                                        st.generated_tokens.fetch_add(1, Ordering::Relaxed);
+                                        let hit_stop = c.req.stop_token_ids.contains(&vs.token);
+                                        let hit_budget = (c.tokens.len() - c.prompt_len) >= c.req.max_tokens;
+                                        if vs.token != cand || hit_stop || hit_budget {
+                                            all_matched = false;
+                                            break;
                                         }
-                                        at_max = sched.sync_after_spec(it.seq, base_len, &emitted_spec).unwrap_or(true);
-                                        backend.truncate_seq(it.seq, c.tokens.len() - 1);
                                     }
-                                    _ => {
-                                        let _ = sched.kv.truncate(it.seq, base_len);
-                                        backend.truncate_seq(it.seq, base_len - 1);
+                                    if all_matched
+                                        && (c.tokens.len() - c.prompt_len) < c.req.max_tokens
+                                        && sched.kv.can_append(it.seq, 1)
+                                    {
+                                        let v_hist = &c.tokens[c.prompt_len..];
+                                        let bonus = sample(&mut v_rows[draft.len()], &c.req.params, v_hist, &mut c.rng);
+                                        let _ = c.tx.send(GenEvent::Token {
+                                            id: bonus.token,
+                                            logprob: bonus.logprob,
+                                            top: bonus.top,
+                                        });
+                                        c.tokens.push(bonus.token);
+                                        emitted_spec.push(bonus.token);
+                                        st.generated_tokens.fetch_add(1, Ordering::Relaxed);
                                     }
+                                    at_max = sched.sync_after_spec(it.seq, base_len, &emitted_spec).unwrap_or(true);
+                                    backend.truncate_seq(it.seq, c.tokens.len() - 1);
+                                    stop = c.tokens.last().is_some_and(|t| c.req.stop_token_ids.contains(t));
+                                    spec_rounds += 1;
+                                }
+                                _ => {
+                                    let _ = sched.kv.truncate(it.seq, base_len);
+                                    backend.truncate_seq(it.seq, base_len - 1);
+                                    break;
                                 }
                             }
                         }

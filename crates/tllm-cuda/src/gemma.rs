@@ -2914,6 +2914,27 @@ impl tllm_core::engine::Backend for GemmaBackend {
         self.forward_cached(seq, start_pos, tokens, &[], true, true)
     }
 
+    fn verify_draft_greedy(
+        &mut self,
+        seq: tllm_core::kv::SeqId,
+        start_pos: usize,
+        tokens: &[u32],
+        block_table: &[u32],
+    ) -> Result<Vec<u32>> {
+        if self.paged_kv.is_some() {
+            let steps = self.step_paged_step(seq, start_pos, tokens, &[], block_table, true, true, true)?;
+            return steps
+                .into_iter()
+                .map(|s| match s {
+                    StepLogits::GreedyToken(t) => Ok(t),
+                    StepLogits::Full(r) => Ok(argmax_u32(&r)),
+                })
+                .collect();
+        }
+        let rows = self.forward_cached(seq, start_pos, tokens, &[], true, true)?;
+        Ok(rows.iter().map(|r| argmax_u32(r)).collect())
+    }
+
     fn truncate_seq(&mut self, seq: tllm_core::kv::SeqId, new_computed_len: usize) {
         if let Some(c) = self.caches.get_mut(&seq) {
             c.len = c.len.min(new_computed_len);

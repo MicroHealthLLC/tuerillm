@@ -1974,6 +1974,40 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
         Ok(rows)
     }
 
+    fn verify_draft_greedy(
+        &mut self,
+        seq: tllm_core::kv::SeqId,
+        start_pos: usize,
+        tokens: &[u32],
+        block_table: &[u32],
+    ) -> Result<Vec<u32>> {
+        if self.kv_pools.is_some() {
+            let steps = self.step_paged_slice(seq, start_pos, tokens, block_table, true, true, true)?;
+            return steps
+                .into_iter()
+                .map(|s| match s {
+                    StepLogits::GreedyToken(t) => Ok(t),
+                    StepLogits::Full(r) => {
+                        let (idx, _) = r
+                            .iter()
+                            .copied()
+                            .enumerate()
+                            .max_by(|a, b| a.1.total_cmp(&b.1))
+                            .unwrap_or((0, f32::NEG_INFINITY));
+                        Ok(idx as u32)
+                    }
+                })
+                .collect();
+        }
+        let rows = self.verify_draft(seq, start_pos, tokens, block_table)?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                r.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i as u32).unwrap_or(0)
+            })
+            .collect())
+    }
+
     fn truncate_seq(&mut self, seq: tllm_core::kv::SeqId, keep_len: usize) {
         if let Some(caches) = self.caches.get_mut(&seq) {
             for cc in caches.iter_mut() {

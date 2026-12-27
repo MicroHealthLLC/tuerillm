@@ -522,18 +522,10 @@ impl Kernels {
             unsafe { lb.launch(grid_rows(n_out)) }?;
             return Ok(());
         }
-        // Ampere+ (`sm_80+`): dispatch native `i8mm` INT8 Tensor-Core `64×64×32` GEMM first!
+        // Ampere+ (`sm_80+`): dispatch bank-conflict-free 8-lane-coalesced W8A16 BF16 Tensor-Core GEMM!
         if m > 8 {
-            let tid = tllm_gguf::GgmlType::Q8_0 as u32;
-            if n_in.is_multiple_of(32) {
-                if let Some(fn_i8) = &self.gemm_int8_mma_tiled {
-                    let mut lb = self.stream.launch_builder(fn_i8);
-                    lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
-                    unsafe { lb.launch(grid_gemm_mma_tiled(m, n_out)) }?;
-                    return Ok(());
-                }
-            }
             if let Some(fn_tiled) = &self.gemm_gguf_mma_tiled {
+                let tid = tllm_gguf::GgmlType::Q8_0 as u32;
                 let mut lb = self.stream.launch_builder(fn_tiled);
                 lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
                 unsafe { lb.launch(grid_gemm_mma_tiled(m, n_out)) }?;
@@ -613,16 +605,7 @@ impl Kernels {
             unsafe { lb.launch(grid_rows(n_out)) }?;
             return Ok(());
         }
-        if m > 8 {
-            if let Some(fn_tiled) = &self.gemm_gguf_mma_tiled {
-                let tid = tllm_gguf::GgmlType::BF16 as u32;
-                let mut lb = self.stream.launch_builder(fn_tiled);
-                lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
-                unsafe { lb.launch(grid_gemm_mma_tiled(m, n_out)) }?;
-                return Ok(());
-            }
-        }
-        // Register-blocked: 64×64 output tile per block, 4×4 micro-tile per thread.
+        // Register-blocked FP32-activation GEMM: preserves exact <1e-4 parity for BF16 embedding models!
         let mut lb = self.stream.launch_builder(&self.gemm_bf16_reg);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
         unsafe { lb.launch(grid_gemm_reg(m, n_out)) }?;
@@ -1398,14 +1381,6 @@ impl Kernels {
 
         let tid = ty as u32;
         if m > 8 {
-            if matches!(ty, Q8_0 | MXFP4) && n_in.is_multiple_of(32) {
-                if let Some(fn_i8) = &self.gemm_int8_mma_tiled {
-                    let mut lb = self.stream.launch_builder(fn_i8);
-                    lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
-                    unsafe { lb.launch(grid_gemm_mma_tiled(m, n_out)) }?;
-                    return Ok(());
-                }
-            }
             if let Some(fn_tiled) = &self.gemm_gguf_mma_tiled {
                 let mut lb = self.stream.launch_builder(fn_tiled);
                 lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);

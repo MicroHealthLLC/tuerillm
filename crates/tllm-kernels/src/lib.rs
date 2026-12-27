@@ -2998,6 +2998,46 @@ mod kernels {
         let wrow = w.add(o as usize * (nblk as usize) * 34);
         let mut acc = 0.0f32;
         let mut base_blk = 0u32;
+        // 4× software-pipelined K-loop (`MLP = 4`, `2,176 B` in flight per CTA before first `dp4a`/`shfl`)!
+        while base_blk + 16 <= nblk {
+            let b0 = base_blk + sub;
+            let b1 = base_blk + 4 + sub;
+            let b2 = base_blk + 8 + sub;
+            let b3 = base_blk + 12 + sub;
+            let w0 = ld_u32_b2_nc(wrow.add(b0 as usize * 34 + 2 + sub_lane * 4));
+            let x0 = ld_nc_u32(x_act.add(b0 as usize * 40 + 8 + sub_lane * 4));
+            let w1 = ld_u32_b2_nc(wrow.add(b1 as usize * 34 + 2 + sub_lane * 4));
+            let x1 = ld_nc_u32(x_act.add(b1 as usize * 40 + 8 + sub_lane * 4));
+            let w2 = ld_u32_b2_nc(wrow.add(b2 as usize * 34 + 2 + sub_lane * 4));
+            let x2 = ld_nc_u32(x_act.add(b2 as usize * 40 + 8 + sub_lane * 4));
+            let w3 = ld_u32_b2_nc(wrow.add(b3 as usize * 34 + 2 + sub_lane * 4));
+            let x3 = ld_nc_u32(x_act.add(b3 as usize * 40 + 8 + sub_lane * 4));
+            let (dw0, dx0, dw1, dx1, dw2, dx2, dw3, dx3) = if sub_lane == 0 {
+                (
+                    ld_nc_f16_as_f32(wrow.add(b0 as usize * 34)),
+                    ld_nc_f32(x_act.add(b0 as usize * 40)),
+                    ld_nc_f16_as_f32(wrow.add(b1 as usize * 34)),
+                    ld_nc_f32(x_act.add(b1 as usize * 40)),
+                    ld_nc_f16_as_f32(wrow.add(b2 as usize * 34)),
+                    ld_nc_f32(x_act.add(b2 as usize * 40)),
+                    ld_nc_f16_as_f32(wrow.add(b3 as usize * 34)),
+                    ld_nc_f32(x_act.add(b3 as usize * 40)),
+                )
+            } else {
+                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            };
+            let s0 = subwarp8_sum_i32(dp4a_s32(w0, x0, 0));
+            let s1 = subwarp8_sum_i32(dp4a_s32(w1, x1, 0));
+            let s2 = subwarp8_sum_i32(dp4a_s32(w2, x2, 0));
+            let s3 = subwarp8_sum_i32(dp4a_s32(w3, x3, 0));
+            if sub_lane == 0 {
+                acc += dw0 * dx0 * (s0 as f32)
+                    + dw1 * dx1 * (s1 as f32)
+                    + dw2 * dx2 * (s2 as f32)
+                    + dw3 * dx3 * (s3 as f32);
+            }
+            base_blk += 16;
+        }
         while base_blk < nblk {
             let blk = base_blk + sub;
             let dp = if blk < nblk {
@@ -3137,6 +3177,48 @@ mod kernels {
         let wrow = w.add(o as usize * (nblk as usize) * 17);
         let mut acc = 0.0f32;
         let mut base_blk = 0u32;
+        // 4× software-pipelined K-loop (`MLP = 4` across MXFP4 17-byte blocks)!
+        while base_blk + 16 <= nblk {
+            let b0 = base_blk + sub;
+            let b1 = base_blk + 4 + sub;
+            let b2 = base_blk + 8 + sub;
+            let b3 = base_blk + 12 + sub;
+            let r0 = ld_u32_unaligned_nc(wrow.add(b0 as usize * 17 + 1 + (sub_lane & 3) * 4));
+            let x0 = ld_nc_u32(x_act.add(b0 as usize * 40 + 8 + sub_lane * 4));
+            let r1 = ld_u32_unaligned_nc(wrow.add(b1 as usize * 17 + 1 + (sub_lane & 3) * 4));
+            let x1 = ld_nc_u32(x_act.add(b1 as usize * 40 + 8 + sub_lane * 4));
+            let r2 = ld_u32_unaligned_nc(wrow.add(b2 as usize * 17 + 1 + (sub_lane & 3) * 4));
+            let x2 = ld_nc_u32(x_act.add(b2 as usize * 40 + 8 + sub_lane * 4));
+            let r3 = ld_u32_unaligned_nc(wrow.add(b3 as usize * 17 + 1 + (sub_lane & 3) * 4));
+            let x3 = ld_nc_u32(x_act.add(b3 as usize * 40 + 8 + sub_lane * 4));
+            let (e0, dx0, e1, dx1, e2, dx2, e3, dx3) = if sub_lane == 0 {
+                (
+                    *wrow.add(b0 as usize * 17),
+                    ld_nc_f32(x_act.add(b0 as usize * 40)),
+                    *wrow.add(b1 as usize * 17),
+                    ld_nc_f32(x_act.add(b1 as usize * 40)),
+                    *wrow.add(b2 as usize * 17),
+                    ld_nc_f32(x_act.add(b2 as usize * 40)),
+                    *wrow.add(b3 as usize * 17),
+                    ld_nc_f32(x_act.add(b3 as usize * 40)),
+                )
+            } else {
+                (0, 0.0, 0, 0.0, 0, 0.0, 0, 0.0)
+            };
+            let sh = if sub_lane < 4 { 0 } else { 4 };
+            let s0 = subwarp8_sum_i32(dp4a_s32(mxfp4_pack4_x2_from_low_nibbles((r0 >> sh) & 0x0f0f_0f0f), x0, 0));
+            let s1 = subwarp8_sum_i32(dp4a_s32(mxfp4_pack4_x2_from_low_nibbles((r1 >> sh) & 0x0f0f_0f0f), x1, 0));
+            let s2 = subwarp8_sum_i32(dp4a_s32(mxfp4_pack4_x2_from_low_nibbles((r2 >> sh) & 0x0f0f_0f0f), x2, 0));
+            let s3 = subwarp8_sum_i32(dp4a_s32(mxfp4_pack4_x2_from_low_nibbles((r3 >> sh) & 0x0f0f_0f0f), x3, 0));
+            if sub_lane == 0 {
+                acc += 0.5
+                    * (math::e8m0_to_f32(e0) * dx0 * (s0 as f32)
+                        + math::e8m0_to_f32(e1) * dx1 * (s1 as f32)
+                        + math::e8m0_to_f32(e2) * dx2 * (s2 as f32)
+                        + math::e8m0_to_f32(e3) * dx3 * (s3 as f32));
+            }
+            base_blk += 16;
+        }
         while base_blk < nblk {
             let blk = base_blk + sub;
             let dp = if blk < nblk {
@@ -5526,11 +5608,13 @@ mod kernels {
         *dst.add(dst_off as usize + idx) = s;
     }
 
+    /// System-memory cache-volatile 32-bit load (`ld.global.cv.u32`): invalidates GPU L1/L2 lines
+    /// so cross-GPU PCIe flag polling ALWAYS fetches fresh system host RAM (`cuMemHostAlloc`)!
     #[inline(always)]
-    unsafe fn ld_vol_u32(ptr: *const u32) -> u32 {
+    unsafe fn ld_sys_cv_u32(ptr: *const u32) -> u32 {
         let out: u32;
         core::arch::asm!(
-            "ld.volatile.global.u32 {o}, [{p}];",
+            "ld.global.cv.u32 {o}, [{p}];",
             o = out(reg32) out,
             p = in(reg64) ptr,
             options(nostack),
@@ -5538,10 +5622,12 @@ mod kernels {
         out
     }
 
+    /// System-memory write-through 32-bit store (`st.global.wt.u32`): writes directly through GPU L2
+    /// out to PCIe system host RAM so peer GPUs observe published flags immediately!
     #[inline(always)]
-    unsafe fn st_vol_u32(ptr: *mut u32, val: u32) {
+    unsafe fn st_sys_wt_u32(ptr: *mut u32, val: u32) {
         core::arch::asm!(
-            "st.volatile.global.u32 [{p}], {v};",
+            "st.global.wt.u32 [{p}], {v};",
             p = in(reg64) ptr,
             v = in(reg32) val,
             options(nostack),
@@ -5622,14 +5708,19 @@ mod kernels {
         let cta = _block_idx_x() as usize; // 0..16
         let tid = _thread_idx_x() as usize; // 0..128
         let n_ctas = _grid_dim_x() as usize;
-        let ready_base = (ready_flags_u64 as *mut u32).add(cta * 8);
-        let done_base = (done_flags_u64 as *mut u32).add(cta * 8);
+        // Each `(cta, rank)` flag lives on its own isolated 128-byte (`32 u32`) cache line!
+        let ready_base = (ready_flags_u64 as *mut u32).add(cta * 8 * 32);
+        let done_base = (done_flags_u64 as *mut u32).add(cta * 8 * 32);
 
         // 1. Ensure peers finished reading this slot from `epoch - 1` before overwriting our staging slice.
         if epoch > 1 {
             if tid < (w as usize) {
                 let prev = epoch - 1;
-                while ld_vol_u32(done_base.add(tid)) < prev {}
+                let peer_done = done_base.add(tid * 32);
+                while ld_sys_cv_u32(peer_done) < prev {
+                    core::arch::asm!("nanosleep.u32 64;", options(nostack));
+                }
+                core::arch::asm!("membar.sys;", options(nostack));
             }
             _syncthreads();
         }
@@ -5662,16 +5753,20 @@ mod kernels {
             st_wt_f32(own_shm.add(ri), *buf_ptr.add(ri));
         }
 
-        // 3. System-scope fence + publish `ready_flags[cta, rank] = epoch`.
+        // 3. System-scope fence + PCIe write-through `ready_flags[cta, rank] = epoch`.
         _syncthreads();
         if tid == 0 {
             core::arch::asm!("membar.sys;", options(nostack));
-            st_vol_u32(ready_base.add(rank as usize), epoch);
+            st_sys_wt_u32(ready_base.add((rank as usize) * 32), epoch);
+            core::arch::asm!("membar.sys;", options(nostack));
         }
 
-        // 4. Spin until all `w` ranks publish `ready_flags[cta, 0..w] >= epoch`, then acquire fence.
+        // 4. Spin with `ld.global.cv.u32` (L2-bypassing fresh PCIe read) until all `w` ranks publish `epoch`.
         if tid < (w as usize) {
-            while ld_vol_u32(ready_base.add(tid)) < epoch {}
+            let peer_ready = ready_base.add(tid * 32);
+            while ld_sys_cv_u32(peer_ready) < epoch {
+                core::arch::asm!("nanosleep.u32 64;", options(nostack));
+            }
             core::arch::asm!("membar.sys;", options(nostack));
         }
         _syncthreads();
@@ -5760,11 +5855,12 @@ mod kernels {
             *buf_ptr.add(ri) = s;
         }
 
-        // 6. Mark slot slice consumed so `epoch + 1` (4 collectives later) knows peers finished reading.
+        // 6. Mark slot slice consumed via PCIe write-through + system fence!
         _syncthreads();
         if tid == 0 {
             core::arch::asm!("membar.sys;", options(nostack));
-            st_vol_u32(done_base.add(rank as usize), epoch);
+            st_sys_wt_u32(done_base.add((rank as usize) * 32), epoch);
+            core::arch::asm!("membar.sys;", options(nostack));
         }
     }
 
@@ -5860,57 +5956,90 @@ mod kernels {
         let mut r0 = 0usize;
         while r0 < rm {
             let rc = (rm - r0).min(4);
-            let mut ag = [0.0f32; 4];
-            let mut au = [0.0f32; 4];
+            let xrow0 = x_act.add(r0 * act_row_stride);
+            let xrow1 = x_act.add((r0 + 1) * act_row_stride);
+            let xrow2 = x_act.add((r0 + 2) * act_row_stride);
+            let xrow3 = x_act.add((r0 + 3) * act_row_stride);
+            let (mut ag0, mut ag1, mut ag2, mut ag3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let (mut au0, mut au1, mut au2, mut au3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
 
             let mut base_blk = 0u32;
             while base_blk < nblk {
                 let blk = base_blk + sub;
-                let (wg4, dg, wu4, du) = if blk < nblk {
+                let valid = blk < nblk;
+                let (wg4, dg, wu4, du) = if valid {
                     let (wg, d_g) = dp4a_load_w4_scale(g_row, blk as usize, sub_lane, gate_ty);
                     let (wu, d_u) = dp4a_load_w4_scale(u_row, blk as usize, sub_lane, up_ty);
                     (wg, d_g, wu, d_u)
                 } else {
                     (0, 0.0, 0, 0.0)
                 };
-                let mut r = 0usize;
-                while r < 4 {
-                    if r < rc {
-                        let xrow = x_act.add((r0 + r) * act_row_stride);
-                        let (dpg, dpu) = if blk < nblk {
-                            let x4 = ld_nc_u32(xrow.add(blk as usize * 40 + 8 + sub_lane * 4));
-                            (dp4a_s32(wg4, x4, 0), dp4a_s32(wu4, x4, 0))
-                        } else {
-                            (0, 0)
-                        };
-                        let sg = subwarp8_sum_i32(dpg);
-                        let su = subwarp8_sum_i32(dpu);
-                        if sub_lane == 0 && blk < nblk {
-                            let dx = ld_nc_f32(xrow.add(blk as usize * 40));
-                            ag[r] += dg * dx * (sg as f32);
-                            au[r] += du * dx * (su as f32);
-                        }
+                let b_off = blk as usize * 40;
+                let q_off = b_off + 8 + sub_lane * 4;
+
+                let x4_0 = if valid { ld_nc_u32(xrow0.add(q_off)) } else { 0 };
+                let sg0 = subwarp8_sum_i32(dp4a_s32(wg4, x4_0, 0));
+                let su0 = subwarp8_sum_i32(dp4a_s32(wu4, x4_0, 0));
+                if sub_lane == 0 && valid {
+                    let dx = ld_nc_f32(xrow0.add(b_off));
+                    ag0 += dg * dx * (sg0 as f32);
+                    au0 += du * dx * (su0 as f32);
+                }
+
+                if rc > 1 {
+                    let x4_1 = if valid { ld_nc_u32(xrow1.add(q_off)) } else { 0 };
+                    let sg1 = subwarp8_sum_i32(dp4a_s32(wg4, x4_1, 0));
+                    let su1 = subwarp8_sum_i32(dp4a_s32(wu4, x4_1, 0));
+                    if sub_lane == 0 && valid {
+                        let dx = ld_nc_f32(xrow1.add(b_off));
+                        ag1 += dg * dx * (sg1 as f32);
+                        au1 += du * dx * (su1 as f32);
                     }
-                    r += 1;
+                }
+                if rc > 2 {
+                    let x4_2 = if valid { ld_nc_u32(xrow2.add(q_off)) } else { 0 };
+                    let sg2 = subwarp8_sum_i32(dp4a_s32(wg4, x4_2, 0));
+                    let su2 = subwarp8_sum_i32(dp4a_s32(wu4, x4_2, 0));
+                    if sub_lane == 0 && valid {
+                        let dx = ld_nc_f32(xrow2.add(b_off));
+                        ag2 += dg * dx * (sg2 as f32);
+                        au2 += du * dx * (su2 as f32);
+                    }
+                }
+                if rc > 3 {
+                    let x4_3 = if valid { ld_nc_u32(xrow3.add(q_off)) } else { 0 };
+                    let sg3 = subwarp8_sum_i32(dp4a_s32(wg4, x4_3, 0));
+                    let su3 = subwarp8_sum_i32(dp4a_s32(wu4, x4_3, 0));
+                    if sub_lane == 0 && valid {
+                        let dx = ld_nc_f32(xrow3.add(b_off));
+                        ag3 += dg * dx * (sg3 as f32);
+                        au3 += du * dx * (su3 as f32);
+                    }
                 }
                 base_blk += 4;
             }
 
-            let mut r = 0usize;
-            while r < 4 {
-                if r < rc {
-                    let g = finish_dp4a_warp_val(ag[r]);
-                    let u = finish_dp4a_warp_val(au[r]);
-                    if lane == 0 {
-                        let act_g = match act_kind {
-                            1 => math::gelu_tanh_one(g),
-                            2 => math::squared_relu_clamped_one(g, 0.0),
-                            _ => math::silu_one(g),
-                        };
-                        *out.add((r0 + r) * (n_out as usize) + (o as usize)) = act_g * u;
-                    }
+            let emit = |r_idx: usize, ag_v: f32, au_v: f32| {
+                let g = finish_dp4a_warp_val(ag_v);
+                let u = finish_dp4a_warp_val(au_v);
+                if lane == 0 {
+                    let act_g = match act_kind {
+                        1 => math::gelu_tanh_one(g),
+                        2 => math::squared_relu_clamped_one(g, 0.0),
+                        _ => math::silu_one(g),
+                    };
+                    *out.add((r0 + r_idx) * (n_out as usize) + (o as usize)) = act_g * u;
                 }
-                r += 1;
+            };
+            emit(0, ag0, au0);
+            if rc > 1 {
+                emit(1, ag1, au1);
+            }
+            if rc > 2 {
+                emit(2, ag2, au2);
+            }
+            if rc > 3 {
+                emit(3, ag3, au3);
             }
             r0 += 4;
         }
@@ -6547,105 +6676,114 @@ mod kernels {
         let mut p0 = 0usize;
         while p0 < cnt {
             let rm = (cnt - p0).min(4);
-            let mut pairs = [0u32; 4];
-            let mut xrows = [core::ptr::null::<u8>(); 4];
-            let mut r = 0usize;
-            while r < 4 {
-                if r < rm {
-                    let pr = *pairs_base.add(p0 + r);
-                    pairs[r] = pr;
-                    let ti = (pr / top_k) as usize;
-                    xrows[r] = z_lat_act.add(ti * act_stride);
-                }
-                r += 1;
-            }
+            let pr0 = *pairs_base.add(p0);
+            let pr1 = if rm > 1 { *pairs_base.add(p0 + 1) } else { 0 };
+            let pr2 = if rm > 2 { *pairs_base.add(p0 + 2) } else { 0 };
+            let pr3 = if rm > 3 { *pairs_base.add(p0 + 3) } else { 0 };
+            let xr0 = z_lat_act.add((pr0 / top_k) as usize * act_stride);
+            let xr1 = z_lat_act.add((pr1 / top_k) as usize * act_stride);
+            let xr2 = z_lat_act.add((pr2 / top_k) as usize * act_stride);
+            let xr3 = z_lat_act.add((pr3 / top_k) as usize * act_stride);
 
-            let mut au = [0.0f32; 4];
-            let mut ag = [0.0f32; 4];
+            let (mut au0, mut au1, mut au2, mut au3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let (mut ag0, mut ag1, mut ag2, mut ag3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
             let mut base_blk = 0u32;
             if has_gate {
                 while base_blk < nblk {
                     let blk = base_blk + sub;
-                    let (wu4, du, wg4, dg) = if blk < nblk {
+                    let valid = blk < nblk;
+                    let (wu4, du, wg4, dg) = if valid {
                         let (wu, d_u) = dp4a_load_w4_scale(u_row, blk as usize, sub_lane, up_ty);
                         let (wg, d_g) = dp4a_load_w4_scale(g_row, blk as usize, sub_lane, gate_ty);
                         (wu, d_u, wg, d_g)
                     } else {
                         (0, 0.0, 0, 0.0)
                     };
-                    let mut r = 0usize;
-                    while r < 4 {
-                        if r < rm {
-                            let xr = xrows[r];
-                            let (dpu, dpg) = if blk < nblk {
-                                let x4 = ld_nc_u32(xr.add(blk as usize * 40 + 8 + sub_lane * 4));
-                                (dp4a_s32(wu4, x4, 0), dp4a_s32(wg4, x4, 0))
-                            } else {
-                                (0, 0)
-                            };
-                            let su = subwarp8_sum_i32(dpu);
-                            let sg = subwarp8_sum_i32(dpg);
-                            if sub_lane == 0 && blk < nblk {
-                                let dx = ld_nc_f32(xr.add(blk as usize * 40));
-                                au[r] += du * dx * (su as f32);
-                                ag[r] += dg * dx * (sg as f32);
-                            }
+                    let b_off = blk as usize * 40;
+                    let q_off = b_off + 8 + sub_lane * 4;
+
+                    let x4_0 = if valid { ld_nc_u32(xr0.add(q_off)) } else { 0 };
+                    let su0 = subwarp8_sum_i32(dp4a_s32(wu4, x4_0, 0));
+                    let sg0 = subwarp8_sum_i32(dp4a_s32(wg4, x4_0, 0));
+                    if sub_lane == 0 && valid {
+                        let dx = ld_nc_f32(xr0.add(b_off));
+                        au0 += du * dx * (su0 as f32);
+                        ag0 += dg * dx * (sg0 as f32);
+                    }
+                    if rm > 1 {
+                        let x4_1 = if valid { ld_nc_u32(xr1.add(q_off)) } else { 0 };
+                        let su1 = subwarp8_sum_i32(dp4a_s32(wu4, x4_1, 0));
+                        let sg1 = subwarp8_sum_i32(dp4a_s32(wg4, x4_1, 0));
+                        if sub_lane == 0 && valid {
+                            let dx = ld_nc_f32(xr1.add(b_off));
+                            au1 += du * dx * (su1 as f32);
+                            ag1 += dg * dx * (sg1 as f32);
                         }
-                        r += 1;
+                    }
+                    if rm > 2 {
+                        let x4_2 = if valid { ld_nc_u32(xr2.add(q_off)) } else { 0 };
+                        let su2 = subwarp8_sum_i32(dp4a_s32(wu4, x4_2, 0));
+                        let sg2 = subwarp8_sum_i32(dp4a_s32(wg4, x4_2, 0));
+                        if sub_lane == 0 && valid {
+                            let dx = ld_nc_f32(xr2.add(b_off));
+                            au2 += du * dx * (su2 as f32);
+                            ag2 += dg * dx * (sg2 as f32);
+                        }
+                    }
+                    if rm > 3 {
+                        let x4_3 = if valid { ld_nc_u32(xr3.add(q_off)) } else { 0 };
+                        let su3 = subwarp8_sum_i32(dp4a_s32(wu4, x4_3, 0));
+                        let sg3 = subwarp8_sum_i32(dp4a_s32(wg4, x4_3, 0));
+                        if sub_lane == 0 && valid {
+                            let dx = ld_nc_f32(xr3.add(b_off));
+                            au3 += du * dx * (su3 as f32);
+                            ag3 += dg * dx * (sg3 as f32);
+                        }
                     }
                     base_blk += 4;
                 }
             } else {
                 while base_blk < nblk {
                     let blk = base_blk + sub;
+                    let valid = blk < nblk;
                     let (wu4, du) =
-                        if blk < nblk { dp4a_load_w4_scale(u_row, blk as usize, sub_lane, up_ty) } else { (0, 0.0) };
-                    let mut r = 0usize;
-                    while r < 4 {
-                        if r < rm {
-                            let xr = xrows[r];
-                            let dpu = if blk < nblk {
-                                dp4a_s32(wu4, ld_nc_u32(xr.add(blk as usize * 40 + 8 + sub_lane * 4)), 0)
-                            } else {
-                                0
-                            };
-                            let su = subwarp8_sum_i32(dpu);
-                            if sub_lane == 0 && blk < nblk {
-                                let dx = ld_nc_f32(xr.add(blk as usize * 40));
-                                au[r] += du * dx * (su as f32);
-                            }
+                        if valid { dp4a_load_w4_scale(u_row, blk as usize, sub_lane, up_ty) } else { (0, 0.0) };
+                    let b_off = blk as usize * 40;
+                    let q_off = b_off + 8 + sub_lane * 4;
+
+                    let su0 = subwarp8_sum_i32(if valid { dp4a_s32(wu4, ld_nc_u32(xr0.add(q_off)), 0) } else { 0 });
+                    if sub_lane == 0 && valid {
+                        au0 += du * ld_nc_f32(xr0.add(b_off)) * (su0 as f32);
+                    }
+                    if rm > 1 {
+                        let su1 = subwarp8_sum_i32(if valid { dp4a_s32(wu4, ld_nc_u32(xr1.add(q_off)), 0) } else { 0 });
+                        if sub_lane == 0 && valid {
+                            au1 += du * ld_nc_f32(xr1.add(b_off)) * (su1 as f32);
                         }
-                        r += 1;
+                    }
+                    if rm > 2 {
+                        let su2 = subwarp8_sum_i32(if valid { dp4a_s32(wu4, ld_nc_u32(xr2.add(q_off)), 0) } else { 0 });
+                        if sub_lane == 0 && valid {
+                            au2 += du * ld_nc_f32(xr2.add(b_off)) * (su2 as f32);
+                        }
+                    }
+                    if rm > 3 {
+                        let su3 = subwarp8_sum_i32(if valid { dp4a_s32(wu4, ld_nc_u32(xr3.add(q_off)), 0) } else { 0 });
+                        if sub_lane == 0 && valid {
+                            au3 += du * ld_nc_f32(xr3.add(b_off)) * (su3 as f32);
+                        }
                     }
                     base_blk += 4;
                 }
             }
 
-            let mut r = 0usize;
-            while r < 4 {
-                if r < rm {
-                    let u = finish_dp4a_warp_val(au[r]);
-                    let final_v = if has_gate {
-                        let g = finish_dp4a_warp_val(ag[r]);
-                        if lane == 0 {
-                            let act_g = if act_kind == 2 {
-                                let rv = if g > 0.0 { g } else { 0.0 };
-                                let sq = rv * rv;
-                                if sqrelu_clamp > 0.0 {
-                                    math::softcap_one(sq, sqrelu_clamp)
-                                } else {
-                                    sq
-                                }
-                            } else {
-                                g / (1.0 + math::expf(-g))
-                            };
-                            act_g * u
-                        } else {
-                            0.0
-                        }
-                    } else if lane == 0 {
-                        if act_kind == 2 {
-                            let rv = if u > 0.0 { u } else { 0.0 };
+            let emit = |pair_id: u32, au_v: f32, ag_v: f32| {
+                let u = finish_dp4a_warp_val(au_v);
+                let final_v = if has_gate {
+                    let g = finish_dp4a_warp_val(ag_v);
+                    if lane == 0 {
+                        let act_g = if act_kind == 2 {
+                            let rv = if g > 0.0 { g } else { 0.0 };
                             let sq = rv * rv;
                             if sqrelu_clamp > 0.0 {
                                 math::softcap_one(sq, sqrelu_clamp)
@@ -6653,16 +6791,40 @@ mod kernels {
                                 sq
                             }
                         } else {
-                            u / (1.0 + math::expf(-u))
-                        }
+                            g / (1.0 + math::expf(-g))
+                        };
+                        act_g * u
                     } else {
                         0.0
-                    };
-                    if lane == 0 {
-                        *inter_out.add(pairs[r] as usize * (n_ff as usize) + (o as usize)) = final_v;
                     }
+                } else if lane == 0 {
+                    if act_kind == 2 {
+                        let rv = if u > 0.0 { u } else { 0.0 };
+                        let sq = rv * rv;
+                        if sqrelu_clamp > 0.0 {
+                            math::softcap_one(sq, sqrelu_clamp)
+                        } else {
+                            sq
+                        }
+                    } else {
+                        u / (1.0 + math::expf(-u))
+                    }
+                } else {
+                    0.0
+                };
+                if lane == 0 {
+                    *inter_out.add(pair_id as usize * (n_ff as usize) + (o as usize)) = final_v;
                 }
-                r += 1;
+            };
+            emit(pr0, au0, ag0);
+            if rm > 1 {
+                emit(pr1, au1, ag1);
+            }
+            if rm > 2 {
+                emit(pr2, au2, ag2);
+            }
+            if rm > 3 {
+                emit(pr3, au3, ag3);
             }
             p0 += 4;
         }

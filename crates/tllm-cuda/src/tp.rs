@@ -28,13 +28,13 @@ const CU_MEMHOSTALLOC_PORTABLE: u32 = 0x01;
 /// `CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP` (`0x01 | 0x02` in `cuda.h`):
 /// page-locked host RAM mapped into every CUDA context's Unified Virtual Address space.
 const CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP: u32 = 0x01 | 0x02;
-/// 4-way ring buffer so consecutive PCIe shared-memory collectives never need a trailing `done` barrier.
-const SHM_RING_SLOTS: usize = 4;
-/// 524,288 `f32`s (`2 MiB`) per GPU per ring slot (`64 MiB` total host RAM at `TP8`), covering up to
+/// 8-way ring buffer so consecutive PCIe shared-memory collectives have ample asynchronous cushion.
+const SHM_RING_SLOTS: usize = 8;
+/// 524,288 `f32`s (`2 MiB`) per GPU per ring slot (`128 MiB` total host RAM at `TP8`), covering up to
 /// `m = 64, hidden = 8192` in one pass and striping larger prefills (`m = 2048`) cleanly with zero allocations.
 const SHM_SLOT_FLOATS: usize = 524_288;
-/// Per-slot flag block size (`16 CTAs * 8 ranks * 4 B = 512 B` aligned to `1024 B`).
-const FLAG_SLOT_BYTES: usize = 1024;
+/// Per-slot flag block size (`16 CTAs * 8 ranks * 128 B = 16,384 B`: 1 isolated 128B cache line per `(cta, rank)`!).
+const FLAG_SLOT_BYTES: usize = 16_384;
 /// Default `PinnedHostArena` ring capacity (`4 MiB`), wrapping only once every ~1,000+ decode steps!
 const PINNED_ARENA_BYTES: usize = 4 << 20;
 
@@ -273,6 +273,10 @@ impl TpEventBarrier {
                 RawCudaEvent::new_disable_timing(ctx)?,
                 RawCudaEvent::new_disable_timing(ctx)?,
                 RawCudaEvent::new_disable_timing(ctx)?,
+                RawCudaEvent::new_disable_timing(ctx)?,
+                RawCudaEvent::new_disable_timing(ctx)?,
+                RawCudaEvent::new_disable_timing(ctx)?,
+                RawCudaEvent::new_disable_timing(ctx)?,
             ]);
             per_rank_seq.push(AtomicUsize::new(0));
         }
@@ -307,7 +311,7 @@ impl TpEventBarrier {
                 let chunk = (total - off).min(SHM_SLOT_FLOATS);
                 let prev = self.per_rank_seq[g].fetch_add(1, Ordering::Relaxed);
                 let slot = prev & (SHM_RING_SLOTS - 1);
-                let epoch = ((prev >> 2) + 1) as u32;
+                let epoch = ((prev >> 3) + 1) as u32;
                 k.custom_allreduce_1stage(
                     own_buf,
                     off as u32,
