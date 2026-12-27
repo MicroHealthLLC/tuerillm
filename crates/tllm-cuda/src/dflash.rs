@@ -536,6 +536,9 @@ struct DraftCtx {
     v: Vec<CudaSlice<f32>>,
 }
 
+/// One context's per-layer `(K, V)` buffers.
+type CtxBufs = (Vec<CudaSlice<f32>>, Vec<CudaSlice<f32>>);
+
 /// Rows of one sequence inside a fused-feature batch handed to [`Dflash2Draft::ingest`].
 #[derive(Debug, Clone, Copy)]
 pub struct IngestSeg {
@@ -565,7 +568,9 @@ pub struct Dflash2Draft {
     sel_prev: QuantWeight,
     sel_next: QuantWeight,
     ctxs: std::collections::HashMap<tllm_core::kv::SeqId, DraftCtx>,
-    max_seqs: usize,
+    /// Preallocated context K/V buffer sets (`TLLM_DFLASH_SEQS`, default 2), allocated at load so
+    /// the target's KV pool is sized around them.
+    free: Vec<CtxBufs>,
     cap: usize,
     #[allow(dead_code)]
     g: Gguf,
@@ -631,6 +636,17 @@ impl Dflash2Draft {
         }
         let max_seqs = std::env::var("TLLM_DFLASH_SEQS").ok().and_then(|v| v.parse().ok()).unwrap_or(2usize).max(1);
         let cap = cfg.sliding_window as usize + 256 + cfg.block_size;
+        let per = cfg.n_kv_heads * cfg.head_dim;
+        let mut free = Vec::with_capacity(max_seqs);
+        for _ in 0..max_seqs {
+            let mut kk = Vec::with_capacity(cfg.n_blocks);
+            let mut vv = Vec::with_capacity(cfg.n_blocks);
+            for _ in 0..cfg.n_blocks {
+                kk.push(s.alloc_zeros::<f32>(cap * per)?);
+                vv.push(s.alloc_zeros::<f32>(cap * per)?);
+            }
+            free.push((kk, vv));
+        }
         s.synchronize()?;
         Ok(Self {
             cfg,
@@ -644,7 +660,7 @@ impl Dflash2Draft {
             sel_prev,
             sel_next,
             ctxs: std::collections::HashMap::new(),
-            max_seqs,
+            free,
             cap,
             g,
         })
@@ -671,14 +687,17 @@ impl Dflash2Draft {
 
     /// Forget `seq`'s context.
     pub fn release(&mut self, seq: tllm_core::kv::SeqId) {
-        self.ctxs.remove(&seq);
+        if let Some(c) = self.ctxs.remove(&seq) {
+            self.free.push((c.k, c.v));
+        }
     }
 
     /// Drop context rows at positions `>= keep_len` (draft rejection rollback).
     pub fn truncate(&mut self, seq: tllm_core::kv::SeqId, keep_len: usize) {
         if let Some(c) = self.ctxs.get_mut(&seq) {
             if keep_len < c.base {
-                self.ctxs.remove(&seq);
+                c.len = 0;
+                c.base = keep_len;
             } else {
                 c.len = c.len.min(keep_len - c.base);
             }
@@ -690,23 +709,14 @@ impl Dflash2Draft {
         self.ctxs.get(&seq).map(|c| c.base + c.len)
     }
 
-    /// `seq`'s context, created on first use. At most `TLLM_DFLASH_SEQS` (default 2) contexts
-    /// live at once (~95 MB each); further sequences get none until one is released.
-    fn ctx_for(&mut self, seq: tllm_core::kv::SeqId) -> Result<Option<&mut DraftCtx>> {
+    /// `seq`'s context, taken from the preallocated set on first use (~95 MB each); when all are
+    /// in use, further sequences get none until one is released.
+    fn ctx_for(&mut self, seq: tllm_core::kv::SeqId) -> Option<&mut DraftCtx> {
         if !self.ctxs.contains_key(&seq) {
-            if self.ctxs.len() >= self.max_seqs {
-                return Ok(None);
-            }
-            let per = self.per();
-            let mut k = Vec::with_capacity(self.cfg.n_blocks);
-            let mut v = Vec::with_capacity(self.cfg.n_blocks);
-            for _ in 0..self.cfg.n_blocks {
-                k.push(self.s.alloc_zeros::<f32>(self.cap * per)?);
-                v.push(self.s.alloc_zeros::<f32>(self.cap * per)?);
-            }
+            let (k, v) = self.free.pop()?;
             self.ctxs.insert(seq, DraftCtx { base: 0, len: 0, k, v });
         }
-        Ok(self.ctxs.get_mut(&seq))
+        self.ctxs.get_mut(&seq)
     }
 
     /// Make room for `extra` more rows above `len`, keeping the newest `sliding_window - 1` rows.
@@ -749,7 +759,7 @@ impl Dflash2Draft {
             if n == 0 {
                 continue;
             }
-            let Some(ctx) = self.ctx_for(sg.seq)? else {
+            let Some(ctx) = self.ctx_for(sg.seq) else {
                 continue;
             };
             if pos0 < ctx.base || pos0 > ctx.base + ctx.len {
