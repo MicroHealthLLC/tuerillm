@@ -130,6 +130,9 @@ struct PagedDecodeBufs {
     pinned: PinnedHostArena,
     /// CUDA-graph replay of the single-sequence `t_n == 1` layer loop (`TLLM_TP_GRAPH=0` disables).
     cap: Option<DecodeGraph>,
+    /// GPU 0 only, with a `DFlash` drafter attached: `[MAX_DECODE_BATCH, n_taps * hidden]` target-layer
+    /// input hiddens of the step's rows (fixed address, so the decode graph writes it too).
+    dflash_feats: Option<CudaSlice<f32>>,
 }
 
 /// Per-GPU capture state: a second `Kernels` bound to a capturable (non-legacy) stream, and the
@@ -719,6 +722,70 @@ pub struct MuseGlimmerTpBackend {
     kv_pools: Option<Vec<PagedKvPool>>,
     fallback_tables: std::collections::HashMap<tllm_core::kv::SeqId, Vec<u32>>,
     next_fallback_block: u32,
+    dflash: Option<DflashTp>,
+}
+
+/// `DFlash2` speculative drafter state for the TP backend (drafter + context caches on GPU 0).
+struct DflashTp {
+    draft: crate::dflash::Dflash2Draft,
+    /// `taps[j]` = feature slots filled from the input of layer `j` (`j == n_layers`: final hidden).
+    taps: Vec<Vec<usize>>,
+    feat_width: usize,
+    head: DflashHeadBufs,
+    stats: DflashStats,
+}
+
+/// Per-GPU `[block_size]` row lengths (`vocab_sh`) for the row top-k, top-k ids and gather scratch.
+struct DflashHeadBufs {
+    lens: Vec<CudaSlice<u32>>,
+    idx: Vec<CudaSlice<u32>>,
+    flat: Vec<CudaSlice<u32>>,
+    vals: Vec<CudaSlice<f32>>,
+}
+
+#[derive(Default)]
+struct DflashStats {
+    every: u64,
+    drafts: u64,
+    proposed: u64,
+    scored: u64,
+    accepted: u64,
+    draft_ms: f64,
+    verifies: u64,
+    verify_rows: u64,
+    verify_ms: f64,
+    /// Last draft per sequence: `(tokens.len() at draft time, drafted tokens)`.
+    last: std::collections::HashMap<tllm_core::kv::SeqId, (usize, Vec<u32>)>,
+}
+
+impl DflashStats {
+    fn score(&mut self, seq: tllm_core::kv::SeqId, tokens: &[u32]) {
+        if let Some((at, d)) = self.last.remove(&seq) {
+            if tokens.len() > at {
+                let acc = d.iter().zip(&tokens[at..]).take_while(|(a, b)| a == b).count();
+                self.scored += d.len() as u64;
+                self.accepted += acc as u64;
+            }
+        }
+    }
+
+    fn maybe_log(&self) {
+        if self.every == 0 || self.drafts == 0 || !self.drafts.is_multiple_of(self.every) {
+            return;
+        }
+        let d = self.drafts as f64;
+        let v = self.verifies.max(1) as f64;
+        tracing::info!(
+            "dflash: drafts {} proposed/draft {:.2} accepted/draft {:.2} (accept rate {:.1}%) draft {:.2} ms, verify {:.2} ms (avg {:.1} rows)",
+            self.drafts,
+            self.proposed as f64 / d,
+            self.accepted as f64 / self.scored.max(1) as f64 * (self.proposed as f64 / d),
+            100.0 * self.accepted as f64 / self.scored.max(1) as f64,
+            self.draft_ms / d,
+            self.verify_ms / v,
+            self.verify_rows as f64 / v
+        );
+    }
 }
 
 /// Sampled per-phase timing of the single-token TP decode step on GPU 0: one step in every
@@ -776,6 +843,62 @@ impl TpProf {
             );
         }
     }
+}
+
+/// Target LM head over the drafter's block rows on every TP rank (vocab-sharded), returning the
+/// global top-`top_k` `(token, logit)` per row. `normed` lives on GPU 0's stream.
+#[allow(clippy::too_many_arguments)]
+fn dflash_head(
+    tp: &TpGroup,
+    decode_bufs: &mut [PagedDecodeBufs],
+    output: &[QuantWeight],
+    hb: &mut DflashHeadBufs,
+    vs: usize,
+    h: usize,
+    normed: &CudaSlice<f32>,
+    rows: usize,
+    top_k: usize,
+) -> Result<Vec<Vec<(u32, f32)>>> {
+    let world = output.len();
+    let host_rows = if world > 1 { Some(tp.streams[0].clone_dtoh(&normed.slice(0..rows * h))?) } else { None };
+    for gi in 0..world {
+        let (k, s) = (&tp.kernels[gi], &tp.streams[gi]);
+        let b = &mut decode_bufs[gi].b;
+        if gi > 0 {
+            s.memcpy_htod(host_rows.as_ref().expect("world > 1"), &mut b.normed.slice_mut(0..rows * h))?;
+        }
+        let x = if gi == 0 { normed } else { &b.normed };
+        output[gi].matmul(k, &mut b.logits, x, None, rows as u32)?;
+        k.dsa_topk_select_rows(
+            &mut hb.idx[gi],
+            &b.logits,
+            rows as u32,
+            vs as u32,
+            0,
+            top_k as u32,
+            top_k as u32,
+            0,
+            Some(&hb.lens[gi]),
+        )?;
+    }
+    let mut cand: Vec<Vec<(u32, f32)>> = vec![Vec::with_capacity(top_k * world); rows];
+    for gi in 0..world {
+        let (k, s) = (&tp.kernels[gi], &tp.streams[gi]);
+        let n = rows * top_k;
+        let idx = s.clone_dtoh(&hb.idx[gi].slice(0..n))?;
+        let flat: Vec<u32> = idx.iter().enumerate().map(|(i, &t)| ((i / top_k) * vs) as u32 + t).collect();
+        s.memcpy_htod(&flat, &mut hb.flat[gi].slice_mut(0..n))?;
+        k.embed_gather(&mut hb.vals[gi], &decode_bufs[gi].b.logits, &hb.flat[gi], 1, n as u32)?;
+        let vals = s.clone_dtoh(&hb.vals[gi].slice(0..n))?;
+        for i in 0..n {
+            cand[i / top_k].push(((gi * vs) as u32 + idx[i], vals[i]));
+        }
+    }
+    for row in &mut cand {
+        row.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        row.truncate(top_k);
+    }
+    Ok(cand)
 }
 
 fn dev_addr(s: &CudaStream, sl: &CudaSlice<f32>) -> u64 {
@@ -938,6 +1061,7 @@ impl MuseGlimmerTpBackend {
                 seq_lens: s.alloc_zeros::<u32>(MAX_DECODE_BATCH)?,
                 btable_1: s.alloc_zeros::<u32>(MAX_DECODE_BLOCKS_PER_SEQ)?,
                 pinned: PinnedHostArena::new(&tp.ctxs[gi]),
+                dflash_feats: None,
                 cap: if tp_graph_enabled() && (world == 1 || tp.events.has_shm()) {
                     let cs = tp.ctxs[gi].new_stream()?;
                     let mut ck = Kernels::load(&tp.ctxs[gi])?;
@@ -972,7 +1096,102 @@ impl MuseGlimmerTpBackend {
             kv_pools: None,
             fallback_tables: std::collections::HashMap::new(),
             next_fallback_block: 0,
+            dflash: None,
         })
+    }
+
+    /// Attach a companion `dflash-*.gguf` `DFlash2` drafter on GPU 0. Call BEFORE
+    /// [`Self::enable_paged_kv`] so the KV pool is sized around the drafter's weights.
+    pub fn attach_dflash(&mut self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        let mut draft = crate::dflash::Dflash2Draft::load(path, &self.tp.ctxs[0], self.tp.streams[0].clone())?;
+        let nl = self.cfg.n_layers;
+        let dc = draft.config().clone();
+        if dc.hidden != self.cfg.hidden {
+            bail!("dflash hidden {} != target hidden {}", dc.hidden, self.cfg.hidden);
+        }
+        // `TLLM_DFLASH_TARGET_LAYERS=a,b,..` overrides the taps (layer-cut test targets); otherwise
+        // taps beyond the target depth are clamped to the final hidden state.
+        let mut tl = dc.target_layers.clone();
+        if let Ok(v) = std::env::var("TLLM_DFLASH_TARGET_LAYERS") {
+            let o: Vec<usize> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if o.len() == tl.len() {
+                tl = o;
+            } else {
+                bail!("TLLM_DFLASH_TARGET_LAYERS needs {} entries, got {v:?}", tl.len());
+            }
+        }
+        if tl.iter().any(|&t| t > nl) {
+            tracing::warn!(
+                "dflash target_layers {tl:?} exceed the target's {nl} layers; clamping (drafts will be poor)"
+            );
+            tl.iter_mut().for_each(|t| *t = (*t).min(nl));
+        }
+        draft.set_target_layers(tl.clone());
+        let mut taps = vec![Vec::new(); nl + 1];
+        for (slot, &t) in tl.iter().enumerate() {
+            taps[t].push(slot);
+        }
+        let feat_width = draft.feat_width();
+        let s0 = &self.tp.streams[0];
+        self.decode_bufs[0].dflash_feats = Some(s0.alloc_zeros::<f32>(MAX_DECODE_BATCH * feat_width)?);
+        for db in &mut self.decode_bufs {
+            if let Some(cap) = db.cap.as_mut() {
+                cap.graph = None;
+            }
+        }
+        let blk = dc.block_size;
+        let top_k = dc.selector_top_k;
+        let mut head_lens = Vec::with_capacity(self.world);
+        let mut head_idx = Vec::with_capacity(self.world);
+        let mut head_flat = Vec::with_capacity(self.world);
+        let mut head_vals = Vec::with_capacity(self.world);
+        for s in &self.tp.streams {
+            head_lens.push(s.clone_htod(&vec![self.vocab_sh as u32; blk])?);
+            head_idx.push(s.alloc_zeros::<u32>(blk * top_k)?);
+            head_flat.push(s.alloc_zeros::<u32>(blk * top_k)?);
+            head_vals.push(s.alloc_zeros::<f32>(blk * top_k)?);
+        }
+        let every = std::env::var("TLLM_DFLASH_STATS").ok().and_then(|v| v.parse().ok()).unwrap_or(50);
+        tracing::info!(
+            "DFlash2 drafter on GPU 0: {} blocks, block_size {blk}, taps (layer inputs) {tl:?}, selector top-{top_k}",
+            dc.n_blocks
+        );
+        self.dflash = Some(DflashTp {
+            draft,
+            taps,
+            feat_width,
+            head: DflashHeadBufs { lens: head_lens, idx: head_idx, flat: head_flat, vals: head_vals },
+            stats: DflashStats { every, ..Default::default() },
+        });
+        Ok(())
+    }
+
+    fn note_verify(&mut self, rows: usize, t0: std::time::Instant) {
+        if let Some(df) = self.dflash.as_mut() {
+            df.stats.verifies += 1;
+            df.stats.verify_rows += rows as u64;
+            df.stats.verify_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+    }
+
+    /// Copy the `t_n` rows of `x` (the input of layer `j`) into the feature slots tapped there.
+    fn dflash_capture(
+        k: &Kernels,
+        taps: Option<&[Vec<usize>]>,
+        j: usize,
+        feats: Option<&mut CudaSlice<f32>>,
+        x: &CudaSlice<f32>,
+        t_n: usize,
+        h: usize,
+    ) -> Result<()> {
+        let (Some(taps), Some(feats)) = (taps, feats) else {
+            return Ok(());
+        };
+        let fw = taps.iter().map(Vec::len).sum::<usize>() * h;
+        for &slot in &taps[j] {
+            k.strided_copy_rows(feats, x, t_n as u32, h as u32, h as u32, 0, fw as u32, (slot * h) as u32)?;
+        }
+        Ok(())
     }
 
     /// Upgrade TP Glimmer to `PagedKvPool` (`F16`, `BF16`, or `FP8_E4M3`) sized directly from live
@@ -1537,6 +1756,7 @@ impl MuseGlimmerTpBackend {
             let sl1_ref = &seq_len_1;
             let embd_ref = &self.token_embd;
             let ones_ref = &self.ones_hidden;
+            let taps_ref: Option<&[Vec<usize>]> = self.dflash.as_ref().map(|d| d.taps.as_slice());
             let shards = std::thread::scope(|sc| -> Result<Vec<ShardHeadOut>> {
                 let handles: Vec<_> = self
                     .decode_bufs
@@ -1585,6 +1805,7 @@ impl MuseGlimmerTpBackend {
                              -> Result<()> {
                                 let sl_opt = (t_n == 1).then_some(&db.seq_lens);
                                 let blks = if graph { MAX_DECODE_BLOCKS_PER_SEQ as u32 } else { max_blks };
+                                Self::dflash_capture(k, taps_ref, 0, db.dflash_feats.as_mut(), &db.b.x, t_n, h)?;
                                 for il in 0..cfg.n_layers {
                                     let ctx = PhaseCtx {
                                         k,
@@ -1660,6 +1881,15 @@ impl MuseGlimmerTpBackend {
                                     let d = unsafe { &mut *d_cells[gi].get() };
                                     k.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m, hu)?;
                                     k.add_assign(&mut db.b.x, d, len)?;
+                                    Self::dflash_capture(
+                                        k,
+                                        taps_ref,
+                                        il + 1,
+                                        db.dflash_feats.as_mut(),
+                                        &db.b.x,
+                                        t_n,
+                                        h,
+                                    )?;
                                     prof.mark(s, 4);
                                 }
                                 Ok(())
@@ -1725,6 +1955,10 @@ impl MuseGlimmerTpBackend {
                 Ok(out)
             })?;
 
+            if let Some(df) = self.dflash.as_mut() {
+                let feats = self.decode_bufs[0].dflash_feats.as_ref().expect("attach_dflash allocates");
+                df.draft.ingest(feats, t_n, &[crate::dflash::IngestSeg { seq, pos0, row0: 0, n: t_n }])?;
+            }
             if !need_logits {
                 return Ok(Vec::new());
             }
@@ -1766,6 +2000,11 @@ impl MuseGlimmerTpBackend {
             slots_devs.push(s.clone_htod(&slots)?);
             btable_devs.push(s.clone_htod(&btable)?);
         }
+        let mut pf_feats: Vec<Option<CudaSlice<f32>>> = (0..W).map(|_| None).collect();
+        if let Some(df) = self.dflash.as_ref() {
+            pf_feats[0] = Some(self.tp.streams[0].alloc_zeros::<f32>(t_n * df.feat_width)?);
+        }
+        let taps_ref: Option<&[Vec<usize>]> = self.dflash.as_ref().map(|d| d.taps.as_slice());
 
         let kv_pools = self.kv_pools.as_mut().unwrap();
         let o_cells = &o_cells;
@@ -1782,8 +2021,9 @@ impl MuseGlimmerTpBackend {
                 .zip(kv_pools.iter_mut())
                 .zip(slots_devs.iter())
                 .zip(btable_devs.iter())
+                .zip(pf_feats.iter_mut())
                 .enumerate()
-                .map(|(gi, (((b, kv_g), sl_g), bt_g))| {
+                .map(|(gi, ((((b, kv_g), sl_g), bt_g), feats_g))| {
                     let kernels_g = &self.tp.kernels[gi];
                     let stream_g = &self.tp.streams[gi];
                     let layers_g = &self.layers[gi];
@@ -1792,6 +2032,7 @@ impl MuseGlimmerTpBackend {
                     let cfg = c;
                     sc.spawn(move || -> Result<ShardHeadOut> {
                         let mut prof = TpProf::prefill(gi == 0, t_n, stream_g);
+                        Self::dflash_capture(kernels_g, taps_ref, 0, feats_g.as_mut(), &b.x, t_n, h)?;
                         for il in 0..cfg.n_layers {
                             let ctx = PhaseCtx {
                                 k: kernels_g,
@@ -1838,6 +2079,7 @@ impl MuseGlimmerTpBackend {
                             let d = unsafe { &mut *d_cells[gi].get() };
                             kernels_g.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m, hu)?;
                             kernels_g.add_assign(&mut b.x, d, len)?;
+                            Self::dflash_capture(kernels_g, taps_ref, il + 1, feats_g.as_mut(), &b.x, t_n, h)?;
                             prof.mark(stream_g, 4);
                         }
                         let head_out = run_shard_lm_head(
@@ -1868,6 +2110,9 @@ impl MuseGlimmerTpBackend {
             Ok(out)
         })?;
 
+        if let (Some(df), Some(feats)) = (self.dflash.as_mut(), pf_feats[0].as_ref()) {
+            df.draft.ingest(feats, t_n, &[crate::dflash::IngestSeg { seq, pos0, row0: 0, n: t_n }])?;
+        }
         if !need_logits {
             return Ok(Vec::new());
         }
@@ -1984,6 +2229,7 @@ impl MuseGlimmerTpBackend {
         let bt_ref = &flat_bt;
         let embd_ref = &self.token_embd;
         let ones_ref = &self.ones_hidden;
+        let taps_ref: Option<&[Vec<usize>]> = self.dflash.as_ref().map(|d| d.taps.as_slice());
         let shards = std::thread::scope(|sc| -> Result<Vec<ShardHeadOut>> {
             let handles: Vec<_> = self
                 .decode_bufs
@@ -2014,6 +2260,7 @@ impl MuseGlimmerTpBackend {
                         db.pinned.upload_async(stream_g, slots_ref, &mut db.slots.slice_mut(0..b_n))?;
                         db.pinned.upload_async(stream_g, sl_ref, &mut db.seq_lens.slice_mut(0..b_n))?;
                         db.pinned.upload_async(stream_g, bt_ref, &mut db.btable_1.slice_mut(0..bt_ref.len()))?;
+                        Self::dflash_capture(kernels_g, taps_ref, 0, db.dflash_feats.as_mut(), &db.b.x, b_n, h)?;
                         for il in 0..cfg.n_layers {
                             let ctx = PhaseCtx {
                                 k: kernels_g,
@@ -2066,6 +2313,15 @@ impl MuseGlimmerTpBackend {
                             let d = unsafe { &mut *d_cells[gi].get() };
                             kernels_g.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m, hu)?;
                             kernels_g.add_assign(&mut db.b.x, d, len)?;
+                            Self::dflash_capture(
+                                kernels_g,
+                                taps_ref,
+                                il + 1,
+                                db.dflash_feats.as_mut(),
+                                &db.b.x,
+                                b_n,
+                                h,
+                            )?;
                         }
                         run_shard_lm_head(
                             gi,
@@ -2092,6 +2348,15 @@ impl MuseGlimmerTpBackend {
             Ok(out)
         })?;
 
+        if let Some(df) = self.dflash.as_mut() {
+            let feats = self.decode_bufs[0].dflash_feats.as_ref().expect("attach_dflash allocates");
+            let segs: Vec<crate::dflash::IngestSeg> = items
+                .iter()
+                .enumerate()
+                .map(|(bi, it)| crate::dflash::IngestSeg { seq: it.seq, pos0: it.start_pos, row0: bi, n: 1 })
+                .collect();
+            df.draft.ingest(feats, b_n, &segs)?;
+        }
         let fg = if fast_greedy.len() == b_n { fast_greedy.to_vec() } else { vec![false; b_n] };
         Ok(merge_shard_heads(shards, b_n, c.vocab, vocab_sh, &fg))
     }
@@ -2163,6 +2428,33 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
         Ok(out)
     }
 
+    fn propose_draft(&mut self, seq: tllm_core::kv::SeqId, tokens: &[u32], max_draft: usize) -> Result<Vec<u32>> {
+        let Some(df) = self.dflash.as_mut() else {
+            return Ok(vec![]);
+        };
+        let Some(&anchor) = tokens.last() else {
+            return Ok(vec![]);
+        };
+        df.stats.score(seq, tokens);
+        let t0 = std::time::Instant::now();
+        let (h, vs) = (self.cfg.hidden, self.vocab_sh);
+        let (tp, decode_bufs, output, embd0) = (&self.tp, &mut self.decode_bufs, &self.output, &self.token_embd[0]);
+        let hb = &mut df.head;
+        let mut head = |normed: &CudaSlice<f32>, rows: usize, top_k: usize| {
+            dflash_head(tp, decode_bufs, output, hb, vs, h, normed, rows, top_k)
+        };
+        let draft = df.draft.draft(seq, anchor, tokens.len() - 1, max_draft, embd0, &mut head)?;
+        if !draft.is_empty() {
+            let st = &mut df.stats;
+            st.drafts += 1;
+            st.proposed += draft.len() as u64;
+            st.draft_ms += t0.elapsed().as_secs_f64() * 1e3;
+            st.last.insert(seq, (tokens.len(), draft.clone()));
+            st.maybe_log();
+        }
+        Ok(draft)
+    }
+
     fn verify_draft(
         &mut self,
         seq: tllm_core::kv::SeqId,
@@ -2171,7 +2463,9 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
         block_table: &[u32],
     ) -> Result<Vec<Vec<f32>>> {
         if self.kv_pools.is_some() {
+            let t0 = std::time::Instant::now();
             let steps = self.step_paged_slice(seq, start_pos, tokens, block_table, true, true, false)?;
+            self.note_verify(tokens.len(), t0);
             return unpack_full_logits(steps);
         }
         let mut rows = Vec::with_capacity(tokens.len());
@@ -2190,7 +2484,9 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
         block_table: &[u32],
     ) -> Result<Vec<u32>> {
         if self.kv_pools.is_some() {
+            let t0 = std::time::Instant::now();
             let steps = self.step_paged_slice(seq, start_pos, tokens, block_table, true, true, true)?;
+            self.note_verify(tokens.len(), t0);
             return steps
                 .into_iter()
                 .map(|s| match s {
@@ -2222,6 +2518,9 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
                 cc.len = cc.len.min(keep_len);
             }
         }
+        if let Some(df) = self.dflash.as_mut() {
+            df.draft.truncate(seq, keep_len);
+        }
     }
 
     fn embed(&mut self, _inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
@@ -2231,5 +2530,9 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
     fn release(&mut self, seq: tllm_core::kv::SeqId) {
         self.caches.remove(&seq);
         self.fallback_tables.remove(&seq);
+        if let Some(df) = self.dflash.as_mut() {
+            df.draft.release(seq);
+            df.stats.last.remove(&seq);
+        }
     }
 }

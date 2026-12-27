@@ -550,6 +550,9 @@ pub struct IngestSeg {
 /// Top-k `(token, logit)` candidates of one block row, from the target LM head.
 pub type RowCandidates = Vec<(u32, f32)>;
 
+/// Target-LM-head callback: `(normed block rows [rows, hidden], rows, top_k)` -> per-row candidates.
+pub type DraftHead<'a> = dyn FnMut(&CudaSlice<f32>, usize, usize) -> Result<Vec<RowCandidates>> + 'a;
+
 pub struct Dflash2Draft {
     cfg: DflashConfig,
     k: Kernels,
@@ -785,8 +788,14 @@ impl Dflash2Draft {
                 let Some(ctx) = self.ctxs.get_mut(&seq) else {
                     continue;
                 };
-                s.memcpy_dtod(&kb.slice(src * per..(src + n) * per), &mut ctx.k[il].slice_mut(at * per..(at + n) * per))?;
-                s.memcpy_dtod(&vb.slice(src * per..(src + n) * per), &mut ctx.v[il].slice_mut(at * per..(at + n) * per))?;
+                s.memcpy_dtod(
+                    &kb.slice(src * per..(src + n) * per),
+                    &mut ctx.k[il].slice_mut(at * per..(at + n) * per),
+                )?;
+                s.memcpy_dtod(
+                    &vb.slice(src * per..(src + n) * per),
+                    &mut ctx.v[il].slice_mut(at * per..(at + n) * per),
+                )?;
             }
         }
         Ok(())
@@ -803,7 +812,7 @@ impl Dflash2Draft {
         anchor_pos: usize,
         n_draft: usize,
         embd: &QuantWeight,
-        head: &mut dyn FnMut(&CudaSlice<f32>, usize, usize) -> Result<Vec<RowCandidates>>,
+        head: &mut DraftHead<'_>,
     ) -> Result<Vec<u32>> {
         let c = self.cfg.clone();
         let n_draft = n_draft.min(c.block_size - 1);
@@ -892,7 +901,9 @@ impl Dflash2Draft {
             let kptrs: Vec<u64> = starts.iter().map(|&st| kp + (st * per * 4) as u64).collect();
             let vptrs: Vec<u64> = starts.iter().map(|&st| vp + (st * per * 4) as u64).collect();
             let (kptrs, vptrs) = (s.clone_htod(&kptrs)?, s.clone_htod(&vptrs)?);
-            k.attn_decode_batched(&mut attn, &q, &kptrs, &vptrs, &pos_dev, m, nq as u32, nkv as u32, hd as u32, scale, 0)?;
+            k.attn_decode_batched(
+                &mut attn, &q, &kptrs, &vptrs, &pos_dev, m, nq as u32, nkv as u32, hd as u32, scale, 0,
+            )?;
             bw.wo.matmul(k, &mut o, &attn, None, m)?;
             k.dflash2_conv(&mut conv, &o, &dynb, &bw.attn_conv_base, m, hu, bu, kern, grp, 1)?;
             k.add_assign(&mut x, &conv, m * hu)?;
