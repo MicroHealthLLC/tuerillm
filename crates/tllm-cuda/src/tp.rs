@@ -183,9 +183,15 @@ fn ar_2stage_enabled() -> bool {
 }
 
 /// Push-only P2P BAR1 all-reduce (`TLLM_AR_PUSH_P2P=0` disables and falls back to pinned host ring).
-fn ar_push_p2p_enabled() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("TLLM_AR_PUSH_P2P").map(|v| v != "0").unwrap_or(true))
+/// `TLLM_AR_PUSH_P2P=0|1` overrides topology default. On `<= 4` GPUs (single-NUMA `PIX`/`PHB`),
+/// BAR1 posted-writes avoid host RAM traffic; on `> 4` GPUs (dual-NUMA `SYS` PCIe servers such as
+/// 8x 4090D / 8x A6000), pinned host ring beats cross-NUMA `push_p2p` by 2x-4x at batch.
+fn ar_push_p2p_enabled(world: usize) -> bool {
+    match std::env::var("TLLM_AR_PUSH_P2P").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => world <= 4,
+    }
 }
 
 const PUSH_P2P_MAX_FLOATS: usize = 131_072; // 256 KiB bf16 per sender per slot
@@ -205,7 +211,7 @@ unsafe impl Sync for PushP2pShm {}
 impl PushP2pShm {
     fn allocate(ctxs: &[Arc<CudaContext>]) -> Option<Self> {
         let w = ctxs.len();
-        if !ar_push_p2p_enabled() || w <= 1 || w > 8 {
+        if !ar_push_p2p_enabled(w) || w <= 1 || w > 8 {
             return None;
         }
         unsafe {
