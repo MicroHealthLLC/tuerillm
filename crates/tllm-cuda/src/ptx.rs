@@ -100,6 +100,7 @@ pub struct Kernels {
     add: CudaFunction,
     mul: CudaFunction,
     add_assign: CudaFunction,
+    ar_seg_sum: CudaFunction,
     mul_assign: CudaFunction,
     softcap: CudaFunction,
     silu: CudaFunction,
@@ -304,6 +305,7 @@ impl Kernels {
             add: f("add_f32")?,
             mul: f("mul_f32")?,
             add_assign: f("add_assign_f32")?,
+            ar_seg_sum: f("ar_seg_sum_f32")?,
             mul_assign: f("mul_assign_f32")?,
             softcap: f("softcap_f32")?,
             silu: f("silu_f32")?,
@@ -464,6 +466,21 @@ impl Kernels {
         let mut lb = self.stream.launch_builder(&self.add_assign);
         lb.arg(x).arg(y).arg(&n);
         unsafe { lb.launch(grid(n)) }?;
+        Ok(())
+    }
+
+    /// `dst[dst_off + i] += sum_{j < nsrc} src[j * seg + i]` for `i < seg`.
+    pub fn ar_seg_sum(
+        &self,
+        dst: &mut CudaSlice<f32>,
+        dst_off: u32,
+        src: &CudaSlice<f32>,
+        nsrc: u32,
+        seg: u32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.ar_seg_sum);
+        lb.arg(dst).arg(&dst_off).arg(src).arg(&nsrc).arg(&seg);
+        unsafe { lb.launch(grid(seg)) }?;
         Ok(())
     }
 

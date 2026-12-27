@@ -1626,6 +1626,28 @@ mod kernels {
         }
     }
 
+    /// Segmented all-reduce partial sum: `dst[dst_off + i] += sum_j src[j * seg + i]` for
+    /// `j < nsrc`, `i < seg` (reduce-scatter step of the copy-engine TP all-reduce).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn ar_seg_sum_f32(
+        dst: *mut f32,
+        dst_off: u32,
+        src: *const f32,
+        nsrc: u32,
+        seg: u32,
+    ) {
+        let i = gid();
+        if i < seg {
+            let mut acc = *dst.add((dst_off + i) as usize);
+            let mut j = 0u32;
+            while j < nsrc {
+                acc += *src.add((j as usize) * (seg as usize) + i as usize);
+                j += 1;
+            }
+            *dst.add((dst_off + i) as usize) = acc;
+        }
+    }
+
     /// `x[i] *= y[i]` (SwiGLU gate·up, in place).
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn mul_assign_f32(x: *mut f32, y: *const f32, n: u32) {

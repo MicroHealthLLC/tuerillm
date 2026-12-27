@@ -696,6 +696,10 @@ fn all_reduce_coop(
     }
     {
         let own = unsafe { &mut *cells[gi].get() };
+        let peer = |p: usize| -> &CudaSlice<f32> { unsafe { &*cells[p].get() } };
+        if let Some(res) = tp_events.all_reduce_seg(gi, w, k, s, own, &peer, recv, len, barrier) {
+            return res;
+        }
         if let Some(res) = tp_events.all_reduce_gpu_spin(gi, w, k, own, len) {
             return res;
         }

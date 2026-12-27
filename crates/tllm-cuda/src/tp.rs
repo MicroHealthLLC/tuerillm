@@ -330,6 +330,83 @@ impl TpEventBarrier {
         Some(run())
     }
 
+    /// Minimum all-reduce length (f32 elements) routed to [`Self::all_reduce_seg`] instead of the
+    /// host-pinned spin kernel. The pinned path reads every peer's full buffer back over PCIe from
+    /// host RAM, which is fine for decode-sized messages but collapses to ~0.2 GB/s for prefill
+    /// chunks (measured live: 3.6 s of all-reduce per 2048-token Glimmer TP4 chunk vs 1.3 s compute).
+    /// `TLLM_AR_SEG_MIN` overrides (0 disables the segmented path).
+    pub fn seg_min() -> usize {
+        static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("TLLM_AR_SEG_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(131_072))
+    }
+
+    /// Copy-engine reduce-scatter + all-gather all-reduce for large messages (NCCL ring-style
+    /// traffic: each GPU moves `2 (w-1)/w * len` floats over P2P instead of `w * len` through host
+    /// RAM). `peer(p)` returns GPU `p`'s partial buffer (`peer(g)` is `own`). `recv` must hold
+    /// `(w-1) * ceil(len/w)` floats. Returns `None` when the message is too small or `recv` too short.
+    ///
+    /// Ordering: three host-barrier + `CUevent` fences: (1) all partials ready, (2) every GPU's
+    /// segment reduced in place, (3) every GPU finished gathering (so the caller may overwrite `own`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn all_reduce_seg<'a>(
+        &self,
+        g: usize,
+        w: usize,
+        k: &Kernels,
+        s: &Arc<CudaStream>,
+        own: &mut CudaSlice<f32>,
+        peer: &dyn Fn(usize) -> &'a CudaSlice<f32>,
+        recv: &mut CudaSlice<f32>,
+        len: u32,
+        barrier: &std::sync::Barrier,
+    ) -> Option<Result<()>> {
+        let n = len as usize;
+        let min = Self::seg_min();
+        if w <= 1 || min == 0 || n < min {
+            return None;
+        }
+        let seg = n.div_ceil(w).next_multiple_of(64);
+        if recv.len() < (w - 1) * seg {
+            return None;
+        }
+        let range = |p: usize| ((p * seg).min(n), ((p + 1) * seg).min(n));
+        let mut run = || -> Result<()> {
+            self.record_ready_stream(g, s)?;
+            barrier.wait();
+            self.wait_all_ready_stream(g, s)?;
+            let (a, b) = range(g);
+            let m = b - a;
+            if m > 0 {
+                let mut j = 0usize;
+                for p in 0..w {
+                    if p == g {
+                        continue;
+                    }
+                    s.memcpy_dtod(&peer(p).slice(a..b), &mut recv.slice_mut(j * m..(j + 1) * m))?;
+                    j += 1;
+                }
+                k.ar_seg_sum(own, a as u32, recv, (w - 1) as u32, m as u32)?;
+            }
+            self.record_done_stream(g, s)?;
+            barrier.wait();
+            self.wait_all_done_stream(g, s)?;
+            for p in 0..w {
+                if p == g {
+                    continue;
+                }
+                let (pa, pb) = range(p);
+                if pb > pa {
+                    s.memcpy_dtod(&peer(p).slice(pa..pb), &mut own.slice_mut(pa..pb))?;
+                }
+            }
+            self.record_ready_stream(g, s)?;
+            barrier.wait();
+            self.wait_all_ready_stream(g, s)?;
+            Ok(())
+        };
+        Some(run())
+    }
+
     /// Cooperative PCIe zero-copy ring all-reduce (sum in place on `own_buf[0..len]`) across `w`
     /// worker threads. Eliminates `cuMemcpyPeerAsync` fallbacks on PHB/NODE/SYS topologies and
     /// requires only ONE barrier + ONE fused read-sum kernel per stripe!
