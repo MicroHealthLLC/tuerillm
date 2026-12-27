@@ -600,6 +600,52 @@ impl NcGpuWorkspace {
     }
 }
 
+/// `TLLM_NC_PROF=1`: per-section GPU time of one forward (synchronizing; diagnosis only), logged
+/// by GPU 0. Sections: 0 hyper-connection read+norm, 1 GDP/linear mixer, 2 DSA attention,
+/// 3 mixer all-reduce+write, 4 FFN/MoE, 5 FFN all-reduce+write.
+struct NcProf {
+    on: bool,
+    t: std::time::Instant,
+    acc: [f64; 6],
+}
+
+impl NcProf {
+    fn new(lead: bool) -> Self {
+        Self {
+            on: lead && std::env::var("TLLM_NC_PROF").is_ok_and(|v| v == "1"),
+            t: std::time::Instant::now(),
+            acc: [0.0; 6],
+        }
+    }
+    fn start(&mut self, s: &Arc<CudaStream>) {
+        if self.on {
+            let _ = s.synchronize();
+            self.t = std::time::Instant::now();
+        }
+    }
+    fn mark(&mut self, s: &Arc<CudaStream>, sec: usize) {
+        if self.on {
+            let _ = s.synchronize();
+            self.acc[sec] += self.t.elapsed().as_secs_f64() * 1e3;
+            self.t = std::time::Instant::now();
+        }
+    }
+    fn finish(&self, t_n: usize) {
+        if self.on {
+            let a = self.acc;
+            tracing::info!(
+                "nc-prof t_n={t_n} ms: hc-read {:.2} gdp {:.2} dsa {:.2} mix-ar {:.2} ffn {:.2} ffn-ar {:.2}",
+                a[0],
+                a[1],
+                a[2],
+                a[3],
+                a[4],
+                a[5]
+            );
+        }
+    }
+}
+
 /// Quantize a single-row (`m == 1`) `f32` activation `[dim]` into `ActQ8` (`(dim / 32) * 40` bytes)
 /// for hardware INT8 `dp4a` GEMV (`Q8_0`, `MXFP4`, `Q4_K`, `Q5_K`, `Q6_K`, `Q4_0`, `Q5_0`).
 #[inline]
@@ -2863,6 +2909,40 @@ fn exec_ffn_shard(
                                 *down_ty,
                             )?;
                         }
+                    } else if k.moe_w8a8_supports(&[*up_ty, *gate_ty, *down_ty], exp_in_dim, exp_ff, exp_cnt as usize) {
+                        // Prefill: expert-sorted tiles on int8 tensor cores (one weight pass per tile).
+                        k.moe_route_topk(
+                            moe_top_ids,
+                            moe_top_w,
+                            moe_r_logits,
+                            router_bias_dev.as_ref(),
+                            m,
+                            n_exp as u32,
+                            top_k as u32,
+                            cfg.moe_sigmoid,
+                            cfg.moe_norm_weights,
+                            cfg.router_bias_on_logits,
+                            cfg.expert_weights_scale,
+                        )?;
+                        let lat_own = unsafe { &mut *lat_cells[gi].get() };
+                        k.moe_prefill_w8a8(
+                            lat_own,
+                            moe_z_lat,
+                            moe_top_ids,
+                            moe_top_w,
+                            up_ptrs_dev,
+                            gate_ptrs_dev.as_ref(),
+                            down_ptrs_dev,
+                            *exp_start as u32,
+                            exp_cnt,
+                            t_n,
+                            top_k,
+                            exp_in_dim,
+                            exp_ff,
+                            (*up_ty, *gate_ty, *down_ty),
+                            *act_kind,
+                            cfg.sqrelu_clamp,
+                        )?;
                     } else {
                         // Prefill (`t_n > 64`): micro-slice into `<= 64`-token tiles so `moe_inter` stays `<= 10 MiB`!
                         k.moe_route_topk(
@@ -3404,6 +3484,8 @@ impl NemoChonkBackend {
                             *slot_l = None;
                         }
 
+                        let mut prof = NcProf::new(gi == 0);
+                        prof.start(s_g);
                         for (il, lw) in layers_g.iter().enumerate() {
                             // Capture MoE shortcut BEFORE attention writes into `streams` (`shortcut_moe_pos1 = true`)!
                             let has_shortcut =
@@ -3431,8 +3513,10 @@ impl NemoChonkBackend {
                                 None
                             };
 
+                            prof.mark(s_g, 0);
                             let o_part = unsafe { &mut *o_cells_ref[gi].get() };
                             let swa = cfg_ref.is_swa.get(il).copied().unwrap_or(false);
+                            let mix_sec = if matches!(lw.mixer, NcMixer::Attention { .. }) { 2 } else { 1 };
                             match &lw.mixer {
                                 NcMixer::Gdp {
                                     linear_slot,
@@ -3567,6 +3651,7 @@ impl NemoChonkBackend {
                                     )?;
                                 }
                             }
+                            prof.mark(s_g, mix_sec);
 
                             all_reduce_coop(
                                 gi,
@@ -3592,6 +3677,7 @@ impl NemoChonkBackend {
                                 &ws.zero_buf,
                                 t_n * h,
                             )?;
+                            prof.mark(s_g, 3);
 
                             if !matches!(lw.ffn, NcFfn::None) {
                                 wide_read_gpu(
@@ -3613,6 +3699,7 @@ impl NemoChonkBackend {
                                 }
                                 let sc_ref = if has_shortcut { &ws.shortcut_buf } else { &ws.normed };
                                 let d_part = unsafe { &mut *d_cells_ref[gi].get() };
+                                prof.mark(s_g, 0);
                                 exec_ffn_shard(
                                     gi,
                                     world,
@@ -3646,6 +3733,7 @@ impl NemoChonkBackend {
                                     barrier_ref,
                                     t_n,
                                 )?;
+                                prof.mark(s_g, 4);
                                 all_reduce_coop(
                                     gi,
                                     world,
@@ -3670,8 +3758,10 @@ impl NemoChonkBackend {
                                     &ws.zero_buf,
                                     t_n * h,
                                 )?;
+                                prof.mark(s_g, 5);
                             }
                         }
+                        prof.finish(t_n);
 
                         st_g.pos = it.start_pos + t_n;
 

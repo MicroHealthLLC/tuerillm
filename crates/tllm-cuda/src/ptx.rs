@@ -178,6 +178,11 @@ pub struct Kernels {
     /// `up` projection scratch for the W8A8 route of [`Self::ffn_gate_up_dp4a_b8`] (`8 × 65536`).
     up_w8a8: std::sync::Mutex<CudaSlice<f32>>,
     gated_act_mul: CudaFunction,
+    /// Expert-tiled MoE W8A8 GEMM (sm_80 module) + its tile builder / activation / combine.
+    moe_w8a8: Option<CudaFunction>,
+    moe_build_tiles: CudaFunction,
+    moe_act: CudaFunction,
+    moe_pair_reduce: CudaFunction,
     gemm_fw_smallm: CudaFunction,
     /// GQA-packed split-KV paged decode attention for head_dim 128 / 256 / 512.
     paged_attn_decode_gqa: [CudaFunction; 3],
@@ -260,6 +265,11 @@ impl Kernels {
             [None, None, None]
         } else {
             flash_prefill_mma
+        };
+        let moe_w8a8 = if std::env::var("TLLM_MOE_W8A8").is_ok_and(|v| v == "0" || v == "off") {
+            None
+        } else {
+            m80.as_ref().and_then(|m| m.load_function("moe_w8a8_r256_t32").ok())
         };
         let w8a8 = if std::env::var("TLLM_W8A8").is_ok_and(|v| v == "0" || v == "off") { None } else { w8a8 };
 
@@ -344,6 +354,10 @@ impl Kernels {
             act_w8a8,
             up_w8a8,
             gated_act_mul: f("gated_act_mul_f32")?,
+            moe_w8a8,
+            moe_build_tiles: f("moe_build_tiles_u32")?,
+            moe_act: f("moe_act_f32")?,
+            moe_pair_reduce: f("moe_pair_reduce_f32")?,
             gemm_fw_smallm: f("gemm_fw_smallm_f32")?,
             paged_attn_decode_gqa: [
                 f("paged_attn_decode_gqa_d128")?,
@@ -2752,6 +2766,134 @@ impl Kernels {
         let mut lb = self.stream.launch_builder(&self.strided_copy_rows);
         lb.arg(dst).arg(src).arg(&t_n).arg(&len).arg(&src_stride).arg(&src_off).arg(&dst_stride).arg(&dst_off);
         unsafe { lb.launch(grid(total)) }?;
+        Ok(())
+    }
+
+    /// Whether [`Self::moe_prefill_w8a8`] serves these expert weight types / dims.
+    pub fn moe_w8a8_supports(&self, tys: &[tllm_gguf::GgmlType], exp_in: usize, exp_ff: usize, exp_cnt: usize) -> bool {
+        self.moe_w8a8.is_some()
+            && exp_in.is_multiple_of(32)
+            && exp_ff.is_multiple_of(32)
+            && (1..=1024).contains(&exp_cnt)
+            && tys.iter().all(|t| matches!(t, tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::MXFP4))
+    }
+
+    /// vLLM `fused_moe`-style MoE prefill on int8 tensor cores. Pairs (`token * top_k + slot`)
+    /// routed to local experts `[exp_start, exp_start + exp_cnt)` are sorted by expert into
+    /// <= 32-pair tiles; each tile runs the W8A8 GEMM against its expert's weights (up [+gate],
+    /// activation, down), and `out[t] += sum_s top_w * y_pair` over local pairs.
+    /// Processes `<= 512`-token slices to bound scratch (~210 MiB at top_k 10 / ff 4096).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_prefill_w8a8(
+        &self,
+        out: &mut CudaSlice<f32>,
+        z: &CudaSlice<f32>,
+        top_ids: &CudaSlice<u32>,
+        top_w: &CudaSlice<f32>,
+        up_ptrs: &CudaSlice<u64>,
+        gate_ptrs: Option<&CudaSlice<u64>>,
+        down_ptrs: &CudaSlice<u64>,
+        exp_start: u32,
+        exp_cnt: u32,
+        t_n: usize,
+        top_k: usize,
+        exp_in: usize,
+        exp_ff: usize,
+        tys: (tllm_gguf::GgmlType, tllm_gguf::GgmlType, tllm_gguf::GgmlType),
+        act_kind: u32,
+        clamp: f32,
+    ) -> Result<()> {
+        let func = self.moe_w8a8.as_ref().context("moe_w8a8 kernel not loaded")?;
+        const SLICE: usize = 512;
+        let s = &self.stream;
+        let sl = t_n.min(SLICE);
+        let max_pairs = sl * top_k;
+        let max_tiles = (max_pairs.div_ceil(32) + exp_cnt as usize) as u32;
+        let mut zs = s.alloc_zeros::<f32>(sl * exp_in)?;
+        let mut zq = s.alloc_zeros::<u8>(sl * exp_in / 32 * 40)?;
+        let mut sorted = s.alloc_zeros::<u32>(max_pairs)?;
+        let mut tiles = s.alloc_zeros::<u32>(3 * max_tiles as usize)?;
+        let mut ubuf = s.alloc_zeros::<f32>(max_pairs * exp_ff)?;
+        let mut gbuf = if gate_ptrs.is_some() { Some(s.alloc_zeros::<f32>(max_pairs * exp_ff)?) } else { None };
+        let mut iq = s.alloc_zeros::<u8>(max_pairs * exp_ff / 32 * 40)?;
+        let mut ypair = s.alloc_zeros::<f32>(max_pairs * exp_in)?;
+        let (up_ty, gate_ty, down_ty) = (tys.0 as u32, tys.1 as u32, tys.2 as u32);
+        let (ei, ef) = (exp_in as u32, exp_ff as u32);
+        let tk = top_k as u32;
+
+        let mut t0 = 0usize;
+        while t0 < t_n {
+            let cnt = (t_n - t0).min(SLICE);
+            let n_pairs = (cnt * top_k) as u32;
+            let ids_v = top_ids.slice(t0 * top_k..(t0 + cnt) * top_k);
+            let w_v = top_w.slice(t0 * top_k..(t0 + cnt) * top_k);
+            s.memcpy_dtod(&z.slice(t0 * exp_in..(t0 + cnt) * exp_in), &mut zs.slice_mut(0..cnt * exp_in))?;
+            self.quantize_act_q8(&mut zq, &zs, (cnt * exp_in / 32) as u32)?;
+
+            let cfg_b = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
+            let mut lb = s.launch_builder(&self.moe_build_tiles);
+            lb.arg(&mut sorted).arg(&mut tiles).arg(&ids_v).arg(&n_pairs).arg(&exp_start).arg(&exp_cnt).arg(&max_tiles);
+            unsafe { lb.launch(cfg_b) }?;
+
+            let gemm = |y: &mut CudaSlice<f32>,
+                        ptrs: &CudaSlice<u64>,
+                        x: &CudaSlice<u8>,
+                        n_in: u32,
+                        n_out: u32,
+                        ty: u32,
+                        act_div: u32,
+                        mode: u32|
+             -> Result<()> {
+                let cfg = LaunchConfig {
+                    grid_dim: (n_out.div_ceil(256), max_tiles, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut lb = s.launch_builder(func);
+                lb.arg(y)
+                    .arg(ptrs)
+                    .arg(x)
+                    .arg(&sorted)
+                    .arg(&tiles)
+                    .arg(&n_in)
+                    .arg(&n_out)
+                    .arg(&ty)
+                    .arg(&act_div)
+                    .arg(&mode);
+                unsafe { lb.launch(cfg) }?;
+                Ok(())
+            };
+            let n_el = n_pairs * ef;
+            let act_cfg =
+                LaunchConfig { grid_dim: (n_el.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            gemm(&mut ubuf, up_ptrs, &zq, ei, ef, up_ty, tk, 0)?;
+            let inter = if let (Some(gp), Some(gb)) = (gate_ptrs, gbuf.as_mut()) {
+                gemm(gb, gp, &zq, ei, ef, gate_ty, tk, 0)?;
+                let mut lb = s.launch_builder(&self.moe_act);
+                lb.arg(&mut *gb).arg(&ubuf).arg(&n_el).arg(&act_kind).arg(&clamp);
+                unsafe { lb.launch(act_cfg) }?;
+                &*gb
+            } else {
+                let null = 0u64;
+                let mut lb = s.launch_builder(&self.moe_act);
+                lb.arg(&mut ubuf).arg(&null).arg(&n_el).arg(&act_kind).arg(&clamp);
+                unsafe { lb.launch(act_cfg) }?;
+                &ubuf
+            };
+            self.quantize_act_q8(&mut iq, inter, n_el / 32)?;
+            gemm(&mut ypair, down_ptrs, &iq, ef, ei, down_ty, 1, 1)?;
+
+            let mut out_v = out.slice_mut(t0 * exp_in..(t0 + cnt) * exp_in);
+            let red_cfg = LaunchConfig {
+                grid_dim: (ei.div_ceil(256), cnt as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut lb = s.launch_builder(&self.moe_pair_reduce);
+            lb.arg(&mut out_v).arg(&ypair).arg(&ids_v).arg(&w_v).arg(&exp_start).arg(&exp_cnt).arg(&tk).arg(&ei);
+            unsafe { lb.launch(red_cfg) }?;
+            t0 += cnt;
+        }
         Ok(())
     }
 

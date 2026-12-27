@@ -603,7 +603,31 @@ mod kernels {
         n_out: u32,
         ty: u32,
         red: *mut f32,
+        tok_base: u32,
+        rows: *const u32,
+        row_start: u32,
+        act_div: u32,
+        mode: u32,
     ) {
+        // Token mapping. `rows == null`: token `t` (< m) reads activation row `t`, writes output
+        // row `t`. Otherwise (MoE expert tile) `t` is a tile-local slot `j < m` at sorted position
+        // `pos = row_start + j` holding pair `p = rows[pos]`: mode 0 reads activation row
+        // `p / act_div` and writes row `pos`; mode 1 reads row `pos` and writes row `p`.
+        let map_tok = |t: u32| -> (bool, usize, usize) {
+            if t >= m {
+                return (false, 0, 0);
+            }
+            if rows.is_null() {
+                return (true, t as usize, t as usize);
+            }
+            let pos = row_start + t;
+            let pr = *rows.add(pos as usize);
+            if mode == 0 {
+                (true, (pr / act_div) as usize, pos as usize)
+            } else {
+                (true, pos as usize, pr as usize)
+            }
+        };
         let ks_n: u32 = 8 / RG;
         let tid = _thread_idx_x() as u32;
         let wid = tid >> 5;
@@ -614,7 +638,6 @@ mod kernels {
         let ks = wid / RG;
         let rows_cta = RG * (RT as u32) * 16;
         let row_base = _block_idx_x() as u32 * rows_cta + rg * (RT as u32) * 16;
-        let tok_base = _block_idx_y() as u32 * (NT as u32) * 8;
         let nblk = (n_in >> 5) as usize;
         let row_bytes = if ty == 39 { nblk * 17 } else { nblk * 34 };
 
@@ -643,21 +666,26 @@ mod kernels {
         let mut xs1 = [x_act; NT];
         let mut vs0 = [false; NT];
         let mut vs1 = [false; NT];
+        let mut o0 = [0usize; NT];
+        let mut o1 = [0usize; NT];
         unroll8!(nt, NT, {
             let tb = tok_base + (nt as u32) * 8;
-            let t_b = tb + group;
-            let t_0 = tb + tig * 2;
-            vb[nt] = t_b < m;
-            vs0[nt] = t_0 < m;
-            vs1[nt] = t_0 + 1 < m;
-            if vb[nt] {
-                xb[nt] = x_act.add(t_b as usize * stride);
+            let (v_b, a_b, _) = map_tok(tb + group);
+            let (v_0, a_0, w_0) = map_tok(tb + tig * 2);
+            let (v_1, a_1, w_1) = map_tok(tb + tig * 2 + 1);
+            vb[nt] = v_b;
+            vs0[nt] = v_0;
+            vs1[nt] = v_1;
+            o0[nt] = w_0;
+            o1[nt] = w_1;
+            if v_b {
+                xb[nt] = x_act.add(a_b * stride);
             }
-            if vs0[nt] {
-                xs0[nt] = x_act.add(t_0 as usize * stride);
+            if v_0 {
+                xs0[nt] = x_act.add(a_0 * stride);
             }
-            if vs1[nt] {
-                xs1[nt] = x_act.add((t_0 + 1) as usize * stride);
+            if v_1 {
+                xs1[nt] = x_act.add(a_1 * stride);
             }
         });
 
@@ -772,22 +800,22 @@ mod kernels {
         unroll8!(rt, RT, {
             let r_lo = row_base + (rt as u32) * 16 + group;
             unroll8!(nt, NT, {
-                let t0 = tok_base + (nt as u32) * 8 + tig * 2;
                 let v = acc[rt][nt];
+                let no = n_out as usize;
                 if r_lo < n_out {
-                    if t0 < m {
-                        *y.add(t0 as usize * n_out as usize + r_lo as usize) = v[0];
+                    if vs0[nt] {
+                        *y.add(o0[nt] * no + r_lo as usize) = v[0];
                     }
-                    if t0 + 1 < m {
-                        *y.add((t0 + 1) as usize * n_out as usize + r_lo as usize) = v[1];
+                    if vs1[nt] {
+                        *y.add(o1[nt] * no + r_lo as usize) = v[1];
                     }
                 }
                 if r_lo + 8 < n_out {
-                    if t0 < m {
-                        *y.add(t0 as usize * n_out as usize + (r_lo + 8) as usize) = v[2];
+                    if vs0[nt] {
+                        *y.add(o0[nt] * no + (r_lo + 8) as usize) = v[2];
                     }
-                    if t0 + 1 < m {
-                        *y.add((t0 + 1) as usize * n_out as usize + (r_lo + 8) as usize) = v[3];
+                    if vs1[nt] {
+                        *y.add(o1[nt] * no + (r_lo + 8) as usize) = v[3];
                     }
                 }
             });
@@ -815,7 +843,21 @@ mod kernels {
                     "cvta.shared.u64 {0}, tllm_w8a8_smem;",
                     out(reg64) sm_ptr,
                 );
-                w8a8_mma_core::<{ $rg }, { $rt }, { $nt }, { $pf }>(y, w, x_act, m, n_in, n_out, ty, sm_ptr as *mut f32);
+                w8a8_mma_core::<{ $rg }, { $rt }, { $nt }, { $pf }>(
+                    y,
+                    w,
+                    x_act,
+                    m,
+                    n_in,
+                    n_out,
+                    ty,
+                    sm_ptr as *mut f32,
+                    _block_idx_y() as u32 * ($nt as u32) * 8,
+                    core::ptr::null(),
+                    0,
+                    1,
+                    0,
+                );
             }
         };
     }
@@ -830,6 +872,196 @@ mod kernels {
     w8a8_kernel!(gemm_w8a8_r128_t64, 4, 2, 8, false);
     // Prefill, no split-K: 256 rows (8 row groups × 2 tiles), 32 tokens per CTA.
     w8a8_kernel!(gemm_w8a8_r256_t32, 8, 2, 4, false);
+
+    /// MoE expert-tiled W8A8 GEMM (vLLM `fused_moe` style). Tile `blockIdx.y` covers up to 32
+    /// pairs of one local expert: `tiles[3*t] = local expert` (`u32::MAX` = unused tile),
+    /// `tiles[3*t+1]` = start in the expert-sorted pair list `sorted`, `tiles[3*t+2]` = count.
+    /// `w_ptrs[e]` = expert `e`'s weight base. Mode 0 (up/gate): activation row = pair / `act_div`,
+    /// output row = sorted position. Mode 1 (down): activation row = sorted position, output
+    /// row = pair. Launch `block = 256`, `grid = (ceil(n_out / 256), max_tiles, 1)`.
+    #[cfg(feature = "mma")]
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn moe_w8a8_r256_t32(
+        y: *mut f32,
+        w_ptrs: *const u64,
+        x_act: *const u8,
+        sorted: *const u32,
+        tiles: *const u32,
+        n_in: u32,
+        n_out: u32,
+        ty: u32,
+        act_div: u32,
+        mode: u32,
+    ) {
+        let sm_ptr: u64;
+        core::arch::asm!(
+            ".shared .align 16 .b8 tllm_moe_w8a8_smem[16];",
+            "cvta.shared.u64 {0}, tllm_moe_w8a8_smem;",
+            out(reg64) sm_ptr,
+        );
+        let t = _block_idx_y() as usize;
+        let e = *tiles.add(3 * t);
+        if e == u32::MAX {
+            return;
+        }
+        let start = *tiles.add(3 * t + 1);
+        let cnt = *tiles.add(3 * t + 2);
+        let w = *w_ptrs.add(e as usize) as *const u8;
+        w8a8_mma_core::<8, 2, 4, false>(
+            y,
+            w,
+            x_act,
+            cnt,
+            n_in,
+            n_out,
+            ty,
+            sm_ptr as *mut f32,
+            0,
+            sorted,
+            start,
+            act_div,
+            mode,
+        );
+    }
+
+    /// Build expert-sorted MoE tiles for [`moe_w8a8_r256_t32`] from `top_ids[n_pairs]`
+    /// (pair = token * top_k + slot). Only experts in `[exp_start, exp_start + exp_count)`
+    /// (`exp_count <= 1024`) are kept. Writes `sorted[0..local_pairs]` grouped by expert and
+    /// `tiles[3 * max_tiles]` (unused tiles get expert `u32::MAX`). Launch `grid = 1`, `block = 1024`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn moe_build_tiles_u32(
+        sorted: *mut u32,
+        tiles: *mut u32,
+        top_ids: *const u32,
+        n_pairs: u32,
+        exp_start: u32,
+        exp_count: u32,
+        max_tiles: u32,
+    ) {
+        let sm_ptr: u64;
+        core::arch::asm!(
+            ".shared .align 16 .b8 tllm_moe_tiles_smem[8192];",
+            "cvta.shared.u64 {0}, tllm_moe_tiles_smem;",
+            out(reg64) sm_ptr,
+        );
+        let counts = sm_ptr as *mut u32;
+        let cursor = counts.add(1024);
+        let tid = _thread_idx_x() as u32;
+        let ec = if exp_count < 1024 { exp_count } else { 1024 };
+        let mut i = tid;
+        while i < ec {
+            *counts.add(i as usize) = 0;
+            i += 1024;
+        }
+        let mut i = tid;
+        while i < max_tiles {
+            *tiles.add(3 * i as usize) = u32::MAX;
+            i += 1024;
+        }
+        _syncthreads();
+        let mut p = tid;
+        while p < n_pairs {
+            let e = *top_ids.add(p as usize);
+            if e >= exp_start && e - exp_start < ec {
+                let c = counts.add((e - exp_start) as usize);
+                core::arch::asm!("red.add.u32 [{ptr}], 1;", ptr = in(reg64) c, options(nostack));
+            }
+            p += 1024;
+        }
+        _syncthreads();
+        if tid == 0 {
+            let mut off = 0u32;
+            let mut ti = 0u32;
+            let mut e = 0u32;
+            while e < ec {
+                let c = *counts.add(e as usize);
+                *cursor.add(e as usize) = off;
+                let mut j = 0u32;
+                while j < c && ti < max_tiles {
+                    let n = if c - j < 32 { c - j } else { 32 };
+                    *tiles.add(3 * ti as usize) = e;
+                    *tiles.add(3 * ti as usize + 1) = off + j;
+                    *tiles.add(3 * ti as usize + 2) = n;
+                    ti += 1;
+                    j += 32;
+                }
+                off += c;
+                e += 1;
+            }
+        }
+        _syncthreads();
+        let mut p = tid;
+        while p < n_pairs {
+            let e = *top_ids.add(p as usize);
+            if e >= exp_start && e - exp_start < ec {
+                let c = cursor.add((e - exp_start) as usize);
+                let slot: u32;
+                core::arch::asm!(
+                    "atom.add.u32 {old}, [{ptr}], 1;",
+                    old = out(reg32) slot,
+                    ptr = in(reg64) c,
+                    options(nostack),
+                );
+                *sorted.add(slot as usize) = p;
+            }
+            p += 1024;
+        }
+    }
+
+    /// MoE expert activation over `n` elements: `x = act(x) * up` (`up != null`) or `x = act(x)`.
+    /// `act_kind 2`: squared ReLU (soft-capped at `clamp` when `clamp > 0`), else SiLU.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn moe_act_f32(x: *mut f32, up: *const f32, n: u32, act_kind: u32, clamp: f32) {
+        let i = gid();
+        if i >= n {
+            return;
+        }
+        let g = *x.add(i as usize);
+        let a = if act_kind == 2 {
+            let rv = if g > 0.0 { g } else { 0.0 };
+            let sq = rv * rv;
+            if clamp > 0.0 {
+                math::softcap_one(sq, clamp)
+            } else {
+                sq
+            }
+        } else {
+            g / (1.0 + math::expf(-g))
+        };
+        *x.add(i as usize) = if up.is_null() { a } else { a * *up.add(i as usize) };
+    }
+
+    /// MoE combine: `out[t, d] += sum_s top_w[t*k+s] * ypair[(t*k+s), d]` over local-expert pairs.
+    /// Launch `grid = (ceil(dim / 256), t_n, 1)`, `block = 256`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn moe_pair_reduce_f32(
+        out: *mut f32,
+        ypair: *const f32,
+        top_ids: *const u32,
+        top_w: *const f32,
+        exp_start: u32,
+        exp_count: u32,
+        top_k: u32,
+        dim: u32,
+    ) {
+        let d = _block_idx_x() as u32 * 256 + _thread_idx_x() as u32;
+        if d >= dim {
+            return;
+        }
+        let t = _block_idx_y() as usize;
+        let k = top_k as usize;
+        let mut acc = 0.0f32;
+        let mut s = 0usize;
+        while s < k {
+            let p = t * k + s;
+            let e = *top_ids.add(p);
+            if e >= exp_start && e - exp_start < exp_count {
+                acc += *top_w.add(p) * *ypair.add(p * dim as usize + d as usize);
+            }
+            s += 1;
+        }
+        *out.add(t * dim as usize + d as usize) += acc;
+    }
 
     /// Native Ampere/Ada (`sm_80+`) `i8mm` INT8 Tensor-Core `64×64×32` GEMM (`mma.sync.aligned.m16n8k32.s32.s8.s8.s32`)
     /// for `Q8_0 (8)` and `MXFP4 (39)` (`n_in % 32 == 0`).
