@@ -1857,6 +1857,46 @@ mod kernels {
         *y.add(i as usize) = math::conv2_causal(*w.add(wb), *w.add(wb + 1), p, cur);
     }
 
+    /// DFlash2 dynamic grouped causal conv over draft blocks (llama.cpp `build_dflash2_conv`).
+    /// `x[n_tokens, hidden]` holds consecutive blocks of `block` tokens; `dynamic[n_tokens, 2 *
+    /// kernel * n_groups]` holds per-token coefficients laid out `[side][tap][group]`; `base[2,
+    /// kernel, hidden]` the static taps. For token `t` (block position `bt`) and channel `c` in
+    /// group `c / group`: `y = sum_{tap <= bt, tap < kernel} (dyn[t][side][tap][g] +
+    /// base[side][tap][c]) * x[t - tap][c]` (taps before the block start read zero padding).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn dflash2_conv_f32(
+        y: *mut f32,
+        x: *const f32,
+        dynamic: *const f32,
+        base: *const f32,
+        n_tokens: u32,
+        hidden: u32,
+        block: u32,
+        kernel: u32,
+        group: u32,
+        side: u32,
+    ) {
+        let i = gid();
+        if i >= n_tokens * hidden {
+            return;
+        }
+        let t = i / hidden;
+        let c = i % hidden;
+        let bt = t % block;
+        let n_groups = hidden / group;
+        let g = c / group;
+        let dyn_row = dynamic.add((t * 2 * kernel * n_groups + side * kernel * n_groups) as usize);
+        let base_side = base.add((side * kernel * hidden) as usize);
+        let mut acc = 0.0f32;
+        let mut tap = 0u32;
+        while tap < kernel && tap <= bt {
+            let w = *dyn_row.add((tap * n_groups + g) as usize) + *base_side.add((tap * hidden + c) as usize);
+            acc += w * *x.add(((t - tap) * hidden + c) as usize);
+            tap += 1;
+        }
+        *y.add(i as usize) = acc;
+    }
+
     /// `out[i] = gelu_tanh(x[i])` (tanh-approx GELU; Gemma GeGLU + per-layer gate).
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn gelu_tanh_f32(out: *mut f32, x: *const f32, n: u32) {

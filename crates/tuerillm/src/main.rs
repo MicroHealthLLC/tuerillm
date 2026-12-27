@@ -165,7 +165,7 @@ pub struct ServeArgs {
     /// Disable automatic prefix caching (`--no-enable-prefix-caching`)
     #[arg(long = "no-enable-prefix-caching")]
     pub no_enable_prefix_caching: bool,
-    /// Speculative decoding mode (`auto`, `off`, `mtp`, `draft`, `ngram`)
+    /// Speculative decoding mode (`auto`, `off`, `mtp`, `draft`, `dflash`, `ngram`)
     #[arg(long = "speculative")]
     pub speculative: Option<String>,
     /// Number of speculative draft tokens (`--num-speculative-tokens`)

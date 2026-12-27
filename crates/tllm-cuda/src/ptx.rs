@@ -140,6 +140,7 @@ pub struct Kernels {
     silu: CudaFunction,
     sigmoid: CudaFunction,
     depthwise_conv2: CudaFunction,
+    dflash2_conv: CudaFunction,
     sqrelu: CudaFunction,
     rms_norm: CudaFunction,
     embed_gather: CudaFunction,
@@ -382,6 +383,7 @@ impl Kernels {
             silu: f("silu_f32")?,
             sigmoid: f("sigmoid_f32")?,
             depthwise_conv2: f("depthwise_conv2_f32")?,
+            dflash2_conv: f("dflash2_conv_f32")?,
             sqrelu: f("sqrelu_f32")?,
             rms_norm: f("rms_norm_f32")?,
             embed_gather: f("embed_gather_f32")?,
@@ -707,6 +709,38 @@ impl Kernels {
         let mut lb = self.stream.launch_builder(&self.depthwise_conv2);
         lb.arg(y).arg(x).arg(w).arg(prev).arg(&t_n).arg(&hidden);
         unsafe { lb.launch(grid(t_n * hidden)) }?;
+        Ok(())
+    }
+
+    /// DFlash2 dynamic grouped causal conv over `n_tokens / block` draft blocks (see the
+    /// `dflash2_conv_f32` kernel). `dynamic` is `[n_tokens, 2 * kernel * hidden / group]`,
+    /// `base` is `[2, kernel, hidden]`, `side` 0 (input conv) or 1 (output conv).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash2_conv(
+        &self,
+        y: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        dynamic: &CudaSlice<f32>,
+        base: &CudaSlice<f32>,
+        n_tokens: u32,
+        hidden: u32,
+        block: u32,
+        kernel: u32,
+        group: u32,
+        side: u32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.dflash2_conv);
+        lb.arg(y)
+            .arg(x)
+            .arg(dynamic)
+            .arg(base)
+            .arg(&n_tokens)
+            .arg(&hidden)
+            .arg(&block)
+            .arg(&kernel)
+            .arg(&group)
+            .arg(&side);
+        unsafe { lb.launch(grid(n_tokens * hidden)) }?;
         Ok(())
     }
 

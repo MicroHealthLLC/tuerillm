@@ -172,6 +172,19 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
             if ords.len() > 1 || (force_tp && !ords.is_empty()) {
                 let same_gpu_ranks = if tp_env >= 2 && req.gpus.len() == 1 { tp_env as u64 } else { 1 };
                 let mut be = crate::glimmer_tp::MuseGlimmerTpBackend::load(req.path, &ords, cfg)?;
+                // The DFlash drafter lives on GPU 0 and must load before the KV pool is sized from
+                // the free memory, so the pool shrinks around it instead of OOMing later.
+                if allow_spec {
+                    let df_cand = req.draft_override.clone().filter(|p| p.is_file()).or_else(|| find_sidecar("dflash"));
+                    if let Some(df_path) = df_cand {
+                        match be.attach_dflash(&df_path) {
+                            Ok(()) => tracing::info!("loaded DFlash speculative draft {}", df_path.display()),
+                            Err(e) => {
+                                tracing::warn!("failed to load companion DFlash draft {}: {e:#}", df_path.display())
+                            }
+                        }
+                    }
+                }
                 be.enable_paged_kv(
                     cc,
                     req.kv_cache_dtype,

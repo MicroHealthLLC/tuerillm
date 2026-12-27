@@ -420,8 +420,8 @@ impl Config {
         if !e.kv_block_size.is_power_of_two() || e.kv_block_size > 256 {
             p.push("engine.kv_block_size must be a power of two <= 256".into());
         }
-        if !["auto", "off", "mtp", "draft", "ngram"].contains(&e.speculative.as_str()) {
-            p.push("engine.speculative must be auto, off, mtp, draft or ngram".into());
+        if !["auto", "off", "mtp", "draft", "dflash", "ngram"].contains(&e.speculative.as_str()) {
+            p.push("engine.speculative must be auto, off, mtp, draft, dflash or ngram".into());
         }
         if !["warn", "strict", "allow"].contains(&e.quant_policy.as_str()) {
             p.push("engine.quant_policy must be warn, strict or allow".into());
@@ -848,7 +848,7 @@ pub fn key_help(path: &str) -> &'static str {
         "engine.max_batch_tokens" => "Tokens processed per engine step (bigger = more throughput, more latency)",
         "engine.max_seqs" => "Max sequences generating at the same time",
         "engine.prefix_cache" => "Reuse KV cache for shared prompt prefixes (system prompts, tools)",
-        "engine.speculative" => "Speculative decoding: auto, off, mtp, draft, ngram",
+        "engine.speculative" => "Speculative decoding: auto, off, mtp, draft, dflash, ngram",
         "engine.spec_tokens" => "Tokens drafted per speculative step",
         "engine.cuda_graphs" => "Capture decode steps as CUDA graphs (lower CPU overhead)",
         "engine.parallel" => "Multi-GPU layout: auto, tp, dp, ep, pp",

@@ -15,11 +15,11 @@
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr};
 use half::f16;
 use tllm_gguf::{GgmlType, Gguf};
 
-use crate::ptx::{rope_neox_tables_range, Kernels};
+use crate::ptx::{rope_neox_tables_at, rope_neox_tables_range, Kernels};
 use crate::quant::{load_f32_vec, IsqMode, QuantWeight};
 
 #[derive(Debug, Clone)]
@@ -37,6 +37,13 @@ pub struct DflashConfig {
     pub target_layers: Vec<usize>,
     pub selector_rank: usize,
     pub selector_top_k: usize,
+    /// Trained diffusion block (`[anchor, mask * (block_size - 1)]`): at most `block_size - 1` drafts.
+    pub block_size: usize,
+    /// Token id of the `<mask>` noise token (`tokenizer.ggml.mask_token_id`).
+    pub mask_token_id: u32,
+    /// DFlash2 dynamic grouped conv kernel size / channel group size (`0` = no conv).
+    pub conv_kernel: usize,
+    pub conv_group: usize,
 }
 
 impl DflashConfig {
@@ -63,6 +70,10 @@ impl DflashConfig {
             target_layers,
             selector_rank: u("selector_rank").unwrap_or(256) as usize,
             selector_top_k: u("selector_top_k").unwrap_or(16) as usize,
+            block_size: u("block_size").unwrap_or(16) as usize,
+            mask_token_id: g.get("tokenizer.ggml.mask_token_id").and_then(|v| v.as_u64()).unwrap_or(201_818) as u32,
+            conv_kernel: u("conv_kernel_size").unwrap_or(0) as usize,
+            conv_group: u("conv_group_size").unwrap_or(0) as usize,
         })
     }
 }
@@ -480,4 +491,536 @@ impl DflashDraft {
         }
         Ok(out)
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// DFlash2 block-diffusion drafter (llama.cpp `llama_model_dflash` VARIANT_DFLASH2 + the
+// `common_speculative_impl_draft_dflash2` driver; transformers `MuseGlimmerAssistantModel`).
+//
+// * Context: the target's hidden states at the INPUT of layers `target_layers` (GGUF stores
+//   transformers' `target_layer_ids + 1`, i.e. the output of layer `tl - 1`; `tl == 0` is the
+//   embedding output) are concatenated per token, fused by `fc` + `enc.output_norm`, and projected
+//   by every draft layer's `wk`/`wv` (+ `k_norm`, NEOX RoPE at the token's position) into a
+//   per-sequence draft K/V cache. All draft layers are sliding-window, so only the last
+//   `sliding_window` positions are kept.
+// * Draft: one non-causal forward over the noise block `[anchor, <mask> * n]` at positions
+//   `anchor_pos ..` (raw target embeddings, no embed norm), attending over the context cache plus
+//   the block itself, with the DFlash2 dynamic grouped convs around attention and FFN. The target
+//   LM head scores every block row; the low-rank selector walks the top-k lattice greedily.
+// ---------------------------------------------------------------------------------------------
+
+struct Dflash2Block {
+    attn_norm: CudaSlice<f32>,
+    wq: QuantWeight,
+    wk: QuantWeight,
+    wv: QuantWeight,
+    wo: QuantWeight,
+    q_norm: CudaSlice<f32>,
+    k_norm: CudaSlice<f32>,
+    attn_conv_base: CudaSlice<f32>,
+    attn_conv_proj: QuantWeight,
+    ffn_norm: CudaSlice<f32>,
+    ffn_gate: QuantWeight,
+    ffn_up: QuantWeight,
+    ffn_down: QuantWeight,
+    ffn_conv_base: CudaSlice<f32>,
+    ffn_conv_proj: QuantWeight,
+}
+
+/// Per-sequence draft context: K/V rows for absolute positions `base .. base + len` (per layer
+/// `[cap, n_kv_heads * head_dim]`), plus room above `len` for the transient noise block.
+struct DraftCtx {
+    base: usize,
+    len: usize,
+    k: Vec<CudaSlice<f32>>,
+    v: Vec<CudaSlice<f32>>,
+}
+
+/// One context's per-layer `(K, V)` buffers.
+type CtxBufs = (Vec<CudaSlice<f32>>, Vec<CudaSlice<f32>>);
+
+/// Rows of one sequence inside a fused-feature batch handed to [`Dflash2Draft::ingest`].
+#[derive(Debug, Clone, Copy)]
+pub struct IngestSeg {
+    pub seq: tllm_core::kv::SeqId,
+    /// Absolute position of the segment's first row.
+    pub pos0: usize,
+    /// First row of the segment in the feature batch.
+    pub row0: usize,
+    pub n: usize,
+}
+
+/// Top-k `(token, logit)` candidates of one block row, from the target LM head.
+pub type RowCandidates = Vec<(u32, f32)>;
+
+/// Target-LM-head callback: `(normed block rows [rows, hidden], rows, top_k)` -> per-row candidates.
+pub type DraftHead<'a> = dyn FnMut(&CudaSlice<f32>, usize, usize) -> Result<Vec<RowCandidates>> + 'a;
+
+pub struct Dflash2Draft {
+    cfg: DflashConfig,
+    k: Kernels,
+    s: Arc<CudaStream>,
+    blocks: Vec<Dflash2Block>,
+    fc: QuantWeight,
+    enc_output_norm: CudaSlice<f32>,
+    output_norm: CudaSlice<f32>,
+    sel_hidden: QuantWeight,
+    sel_prev: QuantWeight,
+    sel_next: QuantWeight,
+    ctxs: std::collections::HashMap<tllm_core::kv::SeqId, DraftCtx>,
+    /// Preallocated context K/V buffer sets (`TLLM_DFLASH_SEQS`, default 2), allocated at load so
+    /// the target's KV pool is sized around them.
+    free: Vec<CtxBufs>,
+    cap: usize,
+    #[allow(dead_code)]
+    g: Gguf,
+}
+
+impl Dflash2Draft {
+    /// Load a DFlash2 draft GGUF onto `stream` (which must belong to `ctx`). The draft's kernels run
+    /// on that stream, so sharing the target's GPU-0 stream orders draft and target work for free.
+    pub fn load(path: impl AsRef<std::path::Path>, ctx: &Arc<CudaContext>, stream: Arc<CudaStream>) -> Result<Self> {
+        let mut k = Kernels::load(ctx)?;
+        k.set_stream(stream.clone());
+        let s = stream;
+        let g = Gguf::open(&path)?;
+        let cfg = DflashConfig::from_gguf(&g)?;
+        if !g.has_tensor("selector_hidden.weight") || cfg.conv_kernel == 0 || cfg.conv_group == 0 {
+            bail!("only DFlash2 drafts (conv + selector) are supported by the paged drafter");
+        }
+        if cfg.hidden % cfg.conv_group != 0 || cfg.block_size < 2 {
+            bail!("dflash: bad conv_group {} / block_size {}", cfg.conv_group, cfg.block_size);
+        }
+        let qw = |name: &str| QuantWeight::load_2d(&g, &s, name, IsqMode::None);
+        let f32t = |name: &str| -> Result<CudaSlice<f32>> { Ok(load_f32_vec(&g, &s, name)?.0) };
+        let conv_base = |name: &str| -> Result<CudaSlice<f32>> {
+            let (d, host) = load_f32_vec(&g, &s, name)?;
+            let want = 2 * cfg.conv_kernel * cfg.hidden;
+            if host.len() != want {
+                bail!("{name}: {} floats, want 2*kernel*hidden = {want}", host.len());
+            }
+            Ok(d)
+        };
+        let mut blocks = Vec::with_capacity(cfg.n_blocks);
+        for i in 0..cfg.n_blocks {
+            let p = format!("blk.{i}");
+            blocks.push(Dflash2Block {
+                attn_norm: f32t(&format!("{p}.attn_norm.weight"))?,
+                wq: qw(&format!("{p}.attn_q.weight"))?,
+                wk: qw(&format!("{p}.attn_k.weight"))?,
+                wv: qw(&format!("{p}.attn_v.weight"))?,
+                wo: qw(&format!("{p}.attn_output.weight"))?,
+                q_norm: f32t(&format!("{p}.attn_q_norm.weight"))?,
+                k_norm: f32t(&format!("{p}.attn_k_norm.weight"))?,
+                attn_conv_base: conv_base(&format!("{p}.attn_conv_base"))?,
+                attn_conv_proj: qw(&format!("{p}.attn_conv_proj.weight"))?,
+                ffn_norm: f32t(&format!("{p}.ffn_norm.weight"))?,
+                ffn_gate: qw(&format!("{p}.ffn_gate.weight"))?,
+                ffn_up: qw(&format!("{p}.ffn_up.weight"))?,
+                ffn_down: qw(&format!("{p}.ffn_down.weight"))?,
+                ffn_conv_base: conv_base(&format!("{p}.ffn_conv_base"))?,
+                ffn_conv_proj: qw(&format!("{p}.ffn_conv_proj.weight"))?,
+            });
+        }
+        let fc = qw("fc.weight")?;
+        if fc.n_in != cfg.target_layers.len() * cfg.hidden {
+            bail!("dflash fc n_in {} != target_layers {} * hidden {}", fc.n_in, cfg.target_layers.len(), cfg.hidden);
+        }
+        let enc_output_norm = f32t("enc.output_norm.weight")?;
+        let output_norm = f32t("output_norm.weight")?;
+        let sel_hidden = qw("selector_hidden.weight")?;
+        let sel_prev = qw("selector_predecessor.weight")?;
+        let sel_next = qw("selector_successor.weight")?;
+        if sel_prev.n_in != sel_hidden.n_out || sel_next.n_in != sel_hidden.n_out {
+            bail!("dflash selector rank mismatch");
+        }
+        let max_seqs = std::env::var("TLLM_DFLASH_SEQS").ok().and_then(|v| v.parse().ok()).unwrap_or(2usize).max(1);
+        let cap = cfg.sliding_window as usize + 256 + cfg.block_size;
+        let per = cfg.n_kv_heads * cfg.head_dim;
+        let mut free = Vec::with_capacity(max_seqs);
+        for _ in 0..max_seqs {
+            let mut kk = Vec::with_capacity(cfg.n_blocks);
+            let mut vv = Vec::with_capacity(cfg.n_blocks);
+            for _ in 0..cfg.n_blocks {
+                kk.push(s.alloc_zeros::<f32>(cap * per)?);
+                vv.push(s.alloc_zeros::<f32>(cap * per)?);
+            }
+            free.push((kk, vv));
+        }
+        s.synchronize()?;
+        Ok(Self {
+            cfg,
+            k,
+            s,
+            blocks,
+            fc,
+            enc_output_norm,
+            output_norm,
+            sel_hidden,
+            sel_prev,
+            sel_next,
+            ctxs: std::collections::HashMap::new(),
+            free,
+            cap,
+            g,
+        })
+    }
+
+    pub fn config(&self) -> &DflashConfig {
+        &self.cfg
+    }
+
+    /// Replace the target-layer taps (test hook for layer-cut targets).
+    pub fn set_target_layers(&mut self, tl: Vec<usize>) {
+        assert_eq!(tl.len(), self.cfg.target_layers.len());
+        self.cfg.target_layers = tl;
+    }
+
+    /// Width of one fused feature row (`target_layers.len() * hidden`).
+    pub fn feat_width(&self) -> usize {
+        self.cfg.target_layers.len() * self.cfg.hidden
+    }
+
+    fn per(&self) -> usize {
+        self.cfg.n_kv_heads * self.cfg.head_dim
+    }
+
+    /// Forget `seq`'s context.
+    pub fn release(&mut self, seq: tllm_core::kv::SeqId) {
+        if let Some(c) = self.ctxs.remove(&seq) {
+            self.free.push((c.k, c.v));
+        }
+    }
+
+    /// Drop context rows at positions `>= keep_len` (draft rejection rollback).
+    pub fn truncate(&mut self, seq: tllm_core::kv::SeqId, keep_len: usize) {
+        if let Some(c) = self.ctxs.get_mut(&seq) {
+            if keep_len < c.base {
+                c.len = 0;
+                c.base = keep_len;
+            } else {
+                c.len = c.len.min(keep_len - c.base);
+            }
+        }
+    }
+
+    /// Context length `seq` currently holds (`base + len` = first position not ingested).
+    pub fn ctx_end(&self, seq: tllm_core::kv::SeqId) -> Option<usize> {
+        self.ctxs.get(&seq).map(|c| c.base + c.len)
+    }
+
+    /// `seq`'s context, taken from the preallocated set on first use (~95 MB each); when all are
+    /// in use, further sequences get none until one is released.
+    fn ctx_for(&mut self, seq: tllm_core::kv::SeqId) -> Option<&mut DraftCtx> {
+        if !self.ctxs.contains_key(&seq) {
+            let (k, v) = self.free.pop()?;
+            self.ctxs.insert(seq, DraftCtx { base: 0, len: 0, k, v });
+        }
+        self.ctxs.get_mut(&seq)
+    }
+
+    /// Make room for `extra` more rows above `len`, keeping the newest `sliding_window - 1` rows.
+    fn reserve(s: &Arc<CudaStream>, c: &mut DraftCtx, cap: usize, per: usize, win: usize, extra: usize) -> Result<()> {
+        if c.len + extra <= cap {
+            return Ok(());
+        }
+        let keep = c.len.min(win.saturating_sub(1)).min(cap.saturating_sub(extra));
+        let drop = c.len - keep;
+        if keep > 0 {
+            let mut tmp = s.alloc_zeros::<f32>(keep * per)?;
+            for buf in c.k.iter_mut().chain(c.v.iter_mut()) {
+                s.memcpy_dtod(&buf.slice(drop * per..c.len * per), &mut tmp)?;
+                s.memcpy_dtod(&tmp, &mut buf.slice_mut(0..keep * per))?;
+            }
+        }
+        c.base += drop;
+        c.len = keep;
+        Ok(())
+    }
+
+    /// Project fused target features `feats[m, feat_width]` (rows of possibly several sequences,
+    /// see [`IngestSeg`]) into the draft context caches. Runs asynchronously on the draft stream.
+    pub fn ingest(&mut self, feats: &CudaSlice<f32>, m: usize, segs: &[IngestSeg]) -> Result<()> {
+        if m == 0 || segs.is_empty() {
+            return Ok(());
+        }
+        let c = self.cfg.clone();
+        let (h, hd, nkv) = (c.hidden, c.head_dim, c.n_kv_heads);
+        let per = self.per();
+        let win = c.sliding_window as usize;
+        // Resolve each segment's destination rows first (truncation / gaps / window shifts).
+        let mut dst: Vec<(tllm_core::kv::SeqId, usize, usize, usize)> = Vec::with_capacity(segs.len()); // seq, src_row, dst_row, n
+        let cap = self.cap;
+        let s = self.s.clone();
+        for sg in segs {
+            // Rows older than the window can never be attended again.
+            let skip = sg.n.saturating_sub(win);
+            let (pos0, row0, n) = (sg.pos0 + skip, sg.row0 + skip, sg.n - skip);
+            if n == 0 {
+                continue;
+            }
+            let Some(ctx) = self.ctx_for(sg.seq) else {
+                continue;
+            };
+            if pos0 < ctx.base || pos0 > ctx.base + ctx.len {
+                // Rewind past the kept window, or a gap (rows this drafter never saw): restart.
+                ctx.base = pos0;
+                ctx.len = 0;
+            } else {
+                ctx.len = pos0 - ctx.base;
+            }
+            Self::reserve(&s, ctx, cap, per, win, n + c.block_size)?;
+            let at = ctx.len;
+            ctx.len += n;
+            dst.push((sg.seq, row0, at, n));
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let k = &self.k;
+        let mu = m as u32;
+        let mut positions = vec![0u32; m];
+        for sg in segs {
+            for r in 0..sg.n {
+                positions[sg.row0 + r] = (sg.pos0 + r) as u32;
+            }
+        }
+        let (cos, sin) = rope_neox_tables_at(&positions, hd, c.rope_base, None);
+        let (cos, sin) = (s.clone_htod(&cos)?, s.clone_htod(&sin)?);
+        let mut x = s.alloc_zeros::<f32>(m * h)?;
+        self.fc.matmul(k, &mut x, feats, None, mu)?;
+        k.rms_norm_inplace(&mut x, &self.enc_output_norm, c.eps, mu, h as u32)?;
+        let mut kb = s.alloc_zeros::<f32>(m * per)?;
+        let mut vb = s.alloc_zeros::<f32>(m * per)?;
+        for (il, bw) in self.blocks.iter().enumerate() {
+            bw.wk.matmul(k, &mut kb, &x, None, mu)?;
+            bw.wv.matmul(k, &mut vb, &x, None, mu)?;
+            k.rms_norm_inplace(&mut kb, &bw.k_norm, c.eps, mu * nkv as u32, hd as u32)?;
+            k.rope_neox(&mut kb, &cos, &sin, mu, nkv as u32, hd as u32)?;
+            for &(seq, src, at, n) in &dst {
+                let Some(ctx) = self.ctxs.get_mut(&seq) else {
+                    continue;
+                };
+                s.memcpy_dtod(
+                    &kb.slice(src * per..(src + n) * per),
+                    &mut ctx.k[il].slice_mut(at * per..(at + n) * per),
+                )?;
+                s.memcpy_dtod(
+                    &vb.slice(src * per..(src + n) * per),
+                    &mut ctx.v[il].slice_mut(at * per..(at + n) * per),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Denoise `[anchor, <mask> * n_draft]` at positions `anchor_pos ..` over `seq`'s context and
+    /// walk the selector lattice. `embd` is the target's token embedding (on this GPU); `head`
+    /// maps the normalized block hidden states `[rows, hidden]` (device, this stream) to the
+    /// top-`selector_top_k` target-LM-head candidates of every row. Returns up to `n_draft` tokens.
+    pub fn draft(
+        &mut self,
+        seq: tllm_core::kv::SeqId,
+        anchor: u32,
+        anchor_pos: usize,
+        n_draft: usize,
+        embd: &QuantWeight,
+        head: &mut DraftHead<'_>,
+    ) -> Result<Vec<u32>> {
+        let prof = dflash_prof();
+        let t_start = std::time::Instant::now();
+        let c = self.cfg.clone();
+        let n_draft = n_draft.min(c.block_size - 1);
+        if n_draft == 0 {
+            return Ok(vec![]);
+        }
+        let per = self.per();
+        let win = c.sliding_window as usize;
+        let cap = self.cap;
+        let s = self.s.clone();
+        let blk = n_draft + 1;
+        {
+            let Some(ctx) = self.ctxs.get_mut(&seq) else {
+                return Ok(vec![]);
+            };
+            if anchor_pos < ctx.base {
+                return Ok(vec![]);
+            }
+            ctx.len = ctx.len.min(anchor_pos - ctx.base);
+            if ctx.len == 0 {
+                return Ok(vec![]);
+            }
+            Self::reserve(&s, ctx, cap, per, win, blk)?;
+        }
+        let ctx_len = self.ctxs[&seq].len;
+        let (h, hd, nq, nkv) = (c.hidden, c.head_dim, c.n_q_heads, c.n_kv_heads);
+        let k = &self.k;
+        let (m, hu) = (blk as u32, h as u32);
+        let n_groups = h / c.conv_group;
+        let dyn_w = 2 * c.conv_kernel * n_groups;
+
+        let mut ids = vec![c.mask_token_id; blk];
+        ids[0] = anchor;
+        let ids_dev = s.clone_htod(&ids)?;
+        let positions: Vec<u32> = (0..blk).map(|i| (anchor_pos + i) as u32).collect();
+        let (cos, sin) = rope_neox_tables_at(&positions, hd, c.rope_base, None);
+        let (cos, sin) = (s.clone_htod(&cos)?, s.clone_htod(&sin)?);
+
+        // Non-causal sliding-window attention: block row `i` (cache row `ctx_len + i`) sees cache
+        // rows `[max(0, ctx_len + i - (win - 1)), ctx_len + blk)`. Expressed per row as a key
+        // pointer offset + full-window decode attention ending at the last block row.
+        let kv_n = ctx_len + blk;
+        let starts: Vec<usize> = (0..blk).map(|i| (ctx_len + i).saturating_sub(win.saturating_sub(1))).collect();
+        let pos_h: Vec<u32> = starts.iter().map(|&st| (kv_n - 1 - st) as u32).collect();
+        let pos_dev = s.clone_htod(&pos_h)?;
+        // Per-layer per-row K/V base pointers, uploaded up front (pageable uploads block the host,
+        // so none may sit between kernel launches).
+        let mut ptrs = Vec::with_capacity(self.blocks.len());
+        {
+            let ctx = self.ctxs.get(&seq).expect("checked");
+            for il in 0..self.blocks.len() {
+                let base = |b: &CudaSlice<f32>| {
+                    let (p, _g) = b.device_ptr(&s);
+                    p
+                };
+                let (kp, vp) = (base(&ctx.k[il]), base(&ctx.v[il]));
+                let kv: Vec<u64> = starts.iter().map(|&st| kp + (st * per * 4) as u64).collect();
+                let vv: Vec<u64> = starts.iter().map(|&st| vp + (st * per * 4) as u64).collect();
+                ptrs.push((s.clone_htod(&kv)?, s.clone_htod(&vv)?));
+            }
+        }
+
+        let mut x = s.alloc_zeros::<f32>(blk * h)?;
+        embd.gather(k, &mut x, &ids_dev, m)?;
+        let mut normed = s.alloc_zeros::<f32>(blk * h)?;
+        let mut conv = s.alloc_zeros::<f32>(blk * h)?;
+        let mut dynb = s.alloc_zeros::<f32>(blk * dyn_w)?;
+        let mut q = s.alloc_zeros::<f32>(blk * nq * hd)?;
+        let mut kb = s.alloc_zeros::<f32>(blk * per)?;
+        let mut vb = s.alloc_zeros::<f32>(blk * per)?;
+        let mut attn = s.alloc_zeros::<f32>(blk * nq * hd)?;
+        let mut o = s.alloc_zeros::<f32>(blk * h)?;
+        let mut gate = s.alloc_zeros::<f32>(blk * c.n_ff)?;
+        let mut up = s.alloc_zeros::<f32>(blk * c.n_ff)?;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let (kern, grp, bu) = (c.conv_kernel as u32, c.conv_group as u32, blk as u32);
+
+        for (il, bw) in self.blocks.iter().enumerate() {
+            // --- attention (input conv -> QKV -> non-causal attn -> o -> output conv) ---
+            k.rms_norm(&mut normed, &x, &bw.attn_norm, c.eps, m, hu)?;
+            bw.attn_conv_proj.matmul(k, &mut dynb, &normed, None, m)?;
+            k.dflash2_conv(&mut conv, &normed, &dynb, &bw.attn_conv_base, m, hu, bu, kern, grp, 0)?;
+            bw.wq.matmul(k, &mut q, &conv, None, m)?;
+            bw.wk.matmul(k, &mut kb, &conv, None, m)?;
+            bw.wv.matmul(k, &mut vb, &conv, None, m)?;
+            k.rms_norm_inplace(&mut q, &bw.q_norm, c.eps, m * nq as u32, hd as u32)?;
+            k.rms_norm_inplace(&mut kb, &bw.k_norm, c.eps, m * nkv as u32, hd as u32)?;
+            k.rope_neox(&mut q, &cos, &sin, m, nq as u32, hd as u32)?;
+            k.rope_neox(&mut kb, &cos, &sin, m, nkv as u32, hd as u32)?;
+            let ctx = self.ctxs.get_mut(&seq).expect("checked");
+            let (a, b) = (ctx_len * per, kv_n * per);
+            s.memcpy_dtod(&kb.slice(0..blk * per), &mut ctx.k[il].slice_mut(a..b))?;
+            s.memcpy_dtod(&vb.slice(0..blk * per), &mut ctx.v[il].slice_mut(a..b))?;
+            let (kptrs, vptrs) = &ptrs[il];
+            k.attn_decode_batched(
+                &mut attn, &q, kptrs, vptrs, &pos_dev, m, nq as u32, nkv as u32, hd as u32, scale, 0,
+            )?;
+            bw.wo.matmul(k, &mut o, &attn, None, m)?;
+            k.dflash2_conv(&mut conv, &o, &dynb, &bw.attn_conv_base, m, hu, bu, kern, grp, 1)?;
+            k.add_assign(&mut x, &conv, m * hu)?;
+
+            // --- FFN (input conv -> SwiGLU -> output conv) ---
+            k.rms_norm(&mut normed, &x, &bw.ffn_norm, c.eps, m, hu)?;
+            bw.ffn_conv_proj.matmul(k, &mut dynb, &normed, None, m)?;
+            k.dflash2_conv(&mut conv, &normed, &dynb, &bw.ffn_conv_base, m, hu, bu, kern, grp, 0)?;
+            bw.ffn_gate.matmul(k, &mut gate, &conv, None, m)?;
+            bw.ffn_up.matmul(k, &mut up, &conv, None, m)?;
+            let ni = m * c.n_ff as u32;
+            k.silu_inplace(&mut gate, ni)?;
+            k.mul_assign(&mut gate, &up, ni)?;
+            bw.ffn_down.matmul(k, &mut o, &gate, None, m)?;
+            k.dflash2_conv(&mut conv, &o, &dynb, &bw.ffn_conv_base, m, hu, bu, kern, grp, 1)?;
+            k.add_assign(&mut x, &conv, m * hu)?;
+        }
+        k.rms_norm(&mut normed, &x, &self.output_norm, c.eps, m, hu)?;
+        let t_fwd = if prof {
+            s.synchronize()?;
+            t_start.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
+
+        // Selector inputs: gate = selector_hidden(h) per row, then target-LM-head top-k per row.
+        let rank = self.sel_hidden.n_out;
+        let mut gate_dev = s.alloc_zeros::<f32>(blk * rank)?;
+        self.sel_hidden.matmul(k, &mut gate_dev, &normed, None, m)?;
+        let cands = head(&normed, blk, c.selector_top_k)?;
+        let t_head = t_start.elapsed().as_secs_f64() * 1e3;
+        if cands.len() != blk {
+            bail!("dflash head returned {} rows, want {blk}", cands.len());
+        }
+        let top_k = c.selector_top_k;
+        // prev ids: anchor + all candidates of rows 1..blk-1 ; next ids: candidates of rows 1..blk
+        let mut prev_ids = vec![anchor];
+        let mut next_ids = Vec::with_capacity((blk - 1) * top_k);
+        for row in cands.iter().skip(1) {
+            if row.len() != top_k {
+                bail!("dflash head returned {} candidates, want {top_k}", row.len());
+            }
+            for &(t, _) in row {
+                next_ids.push(t);
+            }
+        }
+        prev_ids.extend_from_slice(&next_ids[..(blk - 2) * top_k]);
+        let prev_dev = s.clone_htod(&prev_ids)?;
+        let next_dev = s.clone_htod(&next_ids)?;
+        let mut prev_vec = s.alloc_zeros::<f32>(prev_ids.len() * rank)?;
+        let mut next_vec = s.alloc_zeros::<f32>(next_ids.len() * rank)?;
+        self.sel_prev.gather(k, &mut prev_vec, &prev_dev, prev_ids.len() as u32)?;
+        self.sel_next.gather(k, &mut next_vec, &next_dev, next_ids.len() as u32)?;
+        s.synchronize()?;
+        let gate_h = s.clone_dtoh(&gate_dev)?;
+        let prev_h = s.clone_dtoh(&prev_vec)?;
+        let next_h = s.clone_dtoh(&next_vec)?;
+
+        // Greedy lattice walk (llama.cpp DFlash2 driver): row i scores candidate k against the
+        // chosen predecessor p: unary_i[k] + succ(cand_i[k]) . (pred(p) * gate_i).
+        let mut out = Vec::with_capacity(n_draft);
+        let mut pred_off = 0usize; // row offset into prev_h of the chosen predecessor
+        for i in 1..blk {
+            let g_row = &gate_h[i * rank..(i + 1) * rank];
+            let p_row = &prev_h[pred_off * rank..(pred_off + 1) * rank];
+            let mut best = (0usize, f32::NEG_INFINITY);
+            for (kk, &(_, unary)) in cands[i].iter().enumerate() {
+                let nrow = (i - 1) * top_k + kk;
+                let n_row = &next_h[nrow * rank..(nrow + 1) * rank];
+                let mut sc = 0.0f32;
+                for r in 0..rank {
+                    sc += n_row[r] * p_row[r] * g_row[r];
+                }
+                let sc = sc + unary;
+                if sc > best.1 {
+                    best = (kk, sc);
+                }
+            }
+            out.push(cands[i][best.0].0);
+            // The chosen candidate of row i is prev row 1 + (i - 1) * top_k + best.
+            pred_off = 1 + (i - 1) * top_k + best.0;
+        }
+        if prof {
+            let t_all = t_start.elapsed().as_secs_f64() * 1e3;
+            tracing::info!(
+                "dflash-prof ctx {ctx_len} blk {blk}: forward {t_fwd:.2} ms, head {:.2} ms, selector {:.2} ms, total {t_all:.2} ms",
+                t_head - t_fwd,
+                t_all - t_head
+            );
+        }
+        Ok(out)
+    }
+}
+
+/// `TLLM_DFLASH_PROF=1`: synchronize and log per-phase draft timings on every draft.
+fn dflash_prof() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_DFLASH_PROF").is_ok_and(|v| v == "1"))
 }
