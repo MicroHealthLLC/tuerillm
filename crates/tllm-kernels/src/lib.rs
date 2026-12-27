@@ -6497,13 +6497,13 @@ mod kernels {
     }
 
     /// Row-batched causal Lightning Indexer scorer (`TLLM_DSA_BATCHED`): an fp32 SIMT GEMM tile of
-    /// `16 query rows x idx_heads (<= 4)` against `64` `FP8_E4M3` paged indexer keys, `idx_dim` in
+    /// `16 query rows x idx_heads (any; 4 per pass)` against `64` `FP8_E4M3` paged indexer keys, `idx_dim` in
     /// chunks of 32 staged through shared memory; thread `(tr, tk)` owns row `tr` x all heads x keys
     /// `tk + 16 i`, so the ReLU-weighted head sum is thread-local:
     /// `scores[r * s_stride + j] = sum_ih (w[row, ih] * w_scale) * max(0, q[row, ih] . k[j])`
     /// for `j < len_base + r` only (row `r` is local; global row `row_off + r` indexes `q_all`/`w_vec`).
     /// Launch: `grid = (ceil(max_len / 64), ceil(n_rows / 16), 1)`, `block = (256, 1, 1)`;
-    /// `idx_heads <= 4`, `idx_dim % 32 == 0`.
+    /// `idx_dim % 32 == 0`.
     #[no_mangle]
     pub unsafe extern "ptx-kernel" fn dsa_index_score_rows_fp8_f32(
         scores: *mut f32,
@@ -6547,8 +6547,6 @@ mod kernels {
         let ld_p = (t & 3) * 8;
         let ld_row = row0 + (ld_m >> 2);
         let ld_h = ld_m & 3;
-        let q_ok = ld_row < nr && ld_h < ih_n;
-        let q_src = q_all.add((row_off as usize + ld_row) * q_tot + ld_h * id_n + ld_p);
         let ld_key = key0 + ld_m;
         let k_ok = ld_key < max_len;
         let k_src = if k_ok {
@@ -6558,66 +6556,75 @@ mod kernels {
             idx_pool
         };
 
-        let mut acc = [[0.0f32; 4]; 4];
-        let mut d0 = 0usize;
-        while d0 < id_n {
-            dec_unroll8!(e, 8, {
-                *q_s.add(ld_m * 33 + ld_p + e) = if q_ok { *q_src.add(d0 + e) } else { 0.0 };
-            });
-            if k_ok {
-                let w8 = *(k_src.add(d0) as *const u64);
+        // Heads are processed in groups of 4 (any `idx_heads`); per-head ReLU'd scores are
+        // weighted and summed into `tot` across groups.
+        let row = row0 + tr;
+        let mut tot = [0.0f32; 4];
+        let mut hg = 0usize;
+        while hg < ih_n {
+            let q_ok = ld_row < nr && hg + ld_h < ih_n;
+            let q_src = q_all.add((row_off as usize + ld_row) * q_tot + (hg + ld_h) * id_n + ld_p);
+            let mut acc = [[0.0f32; 4]; 4];
+            let mut d0 = 0usize;
+            while d0 < id_n {
                 dec_unroll8!(e, 8, {
-                    *k_s.add(ld_m * 33 + ld_p + e) = math::e4m3_to_f32(((w8 >> (8 * e)) & 0xff) as u8);
+                    *q_s.add(ld_m * 33 + ld_p + e) = if q_ok { *q_src.add(d0 + e) } else { 0.0 };
                 });
-            } else {
-                dec_unroll8!(e, 8, {
-                    *k_s.add(ld_m * 33 + ld_p + e) = 0.0;
-                });
-            }
-            _syncthreads();
-            let mut d = 0usize;
-            while d < 32 {
-                let mut qv = [0.0f32; 4];
-                let mut kv = [0.0f32; 4];
-                dec_unroll4!(h, 4, {
-                    qv[h] = *q_s.add((tr * 4 + h) * 33 + d);
-                });
-                dec_unroll4!(i, 4, {
-                    kv[i] = *k_s.add((tk + 16 * i) * 33 + d);
-                });
-                dec_unroll4!(h, 4, {
-                    dec_unroll4!(i, 4, {
-                        acc[h][i] += qv[h] * kv[i];
+                if k_ok {
+                    let w8 = *(k_src.add(d0) as *const u64);
+                    dec_unroll8!(e, 8, {
+                        *k_s.add(ld_m * 33 + ld_p + e) = math::e4m3_to_f32(((w8 >> (8 * e)) & 0xff) as u8);
                     });
-                });
-                d += 1;
+                } else {
+                    dec_unroll8!(e, 8, {
+                        *k_s.add(ld_m * 33 + ld_p + e) = 0.0;
+                    });
+                }
+                _syncthreads();
+                let mut d = 0usize;
+                while d < 32 {
+                    let mut qv = [0.0f32; 4];
+                    let mut kv = [0.0f32; 4];
+                    dec_unroll4!(h, 4, {
+                        qv[h] = *q_s.add((tr * 4 + h) * 33 + d);
+                    });
+                    dec_unroll4!(i, 4, {
+                        kv[i] = *k_s.add((tk + 16 * i) * 33 + d);
+                    });
+                    dec_unroll4!(h, 4, {
+                        dec_unroll4!(i, 4, {
+                            acc[h][i] += qv[h] * kv[i];
+                        });
+                    });
+                    d += 1;
+                }
+                _syncthreads();
+                d0 += 32;
             }
-            _syncthreads();
-            d0 += 32;
+            if row < nr {
+                dec_unroll4!(h, 4, {
+                    if hg + h < ih_n {
+                        let wv = *w_vec.add((row_off as usize + row) * ih_n + hg + h) * w_scale;
+                        dec_unroll4!(i, 4, {
+                            if acc[h][i] > 0.0 {
+                                tot[i] += wv * acc[h][i];
+                            }
+                        });
+                    }
+                });
+            }
+            hg += 4;
         }
 
-        let row = row0 + tr;
         if row >= nr {
             return;
         }
         let len_r = len_base as usize + row;
-        let mut wv = [0.0f32; 4];
-        dec_unroll4!(h, 4, {
-            if h < ih_n {
-                wv[h] = *w_vec.add((row_off as usize + row) * ih_n + h) * w_scale;
-            }
-        });
         let out_row = scores.add(row * s_stride as usize);
         dec_unroll4!(i, 4, {
             let key = key0 + tk + 16 * i;
             if key < len_r {
-                let mut tot = 0.0f32;
-                dec_unroll4!(h, 4, {
-                    if h < ih_n && acc[h][i] > 0.0 {
-                        tot += wv[h] * acc[h][i];
-                    }
-                });
-                *out_row.add(key) = tot;
+                *out_row.add(key) = tot[i];
             }
         });
     }

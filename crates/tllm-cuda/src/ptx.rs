@@ -2663,7 +2663,7 @@ impl Kernels {
 
     /// Whether the row-batched DSA kernels (`TLLM_DSA_BATCHED`) support this geometry.
     pub fn dsa_rows_supported(idx_heads: u32, idx_dim: u32, n_q_heads: u32, n_kv_heads: u32, head_dim: u32) -> bool {
-        (1..=4).contains(&idx_heads)
+        (1..=16).contains(&idx_heads)
             && idx_dim > 0
             && idx_dim.is_multiple_of(32)
             && n_kv_heads > 0
