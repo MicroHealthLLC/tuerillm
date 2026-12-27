@@ -26,6 +26,10 @@ mod kernels {
     use crate::math;
     use core::arch::nvptx::*;
 
+    /// Tensor-core FlashAttention-2 paged prefill (`flash_prefill_mma_hd{128,256,512}_f32`).
+    #[cfg(feature = "mma")]
+    mod flash_mma;
+
     #[panic_handler]
     fn panic(_: &core::panic::PanicInfo) -> ! {
         // No unwinding on device; trap the thread.

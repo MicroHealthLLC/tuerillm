@@ -194,6 +194,8 @@ pub struct Kernels {
     paged_attn_decode_reduce: CudaFunction,
     paged_attn_prefill: CudaFunction,
     paged_flash_prefill: CudaFunction,
+    /// Tensor-core FA2 prefill (`flash_prefill_mma_hd{128,256,512}_f32`, sm_80 module only).
+    flash_prefill_mma: [Option<CudaFunction>; 3],
     causal_conv1d_step: CudaFunction,
     gated_delta_step: CudaFunction,
     gdp_fused_tokens: CudaFunction,
@@ -231,9 +233,14 @@ impl Kernels {
         // Ampere+ (CC ≥ 8.0) additionally gets the bf16 & int8 (`i8mm`) tensor-core GEMMs from
         // the sm_80 module. On Turing we skip it entirely and fall back cleanly.
         let (cc_major, _cc_minor) = ctx.compute_capability().unwrap_or((0, 0));
+        let m80: Option<Arc<CudaModule>> =
+            if cc_major >= 8 { ctx.load_module(Ptx::from_src(KERNELS_PTX_SM80)).ok() } else { None };
+        let flash_prefill_mma =
+            ["flash_prefill_mma_hd128_f32", "flash_prefill_mma_hd256_f32", "flash_prefill_mma_hd512_f32"]
+                .map(|n| m80.as_ref().and_then(|m| m.load_function(n).ok()));
         let (gemm_bf16_mma, gemm_gguf_mma, gemm_gguf_mma_tiled, gemm_int8_mma_tiled, w8a8) = if cc_major >= 8 {
-            match ctx.load_module(Ptx::from_src(KERNELS_PTX_SM80)) {
-                Ok(m80) => {
+            match m80.clone() {
+                Some(m80) => {
                     let w8a8: Option<Vec<CudaFunction>> =
                         W8A8_TILES.iter().map(|t| m80.load_function(t.name).ok()).collect();
                     (
@@ -244,10 +251,15 @@ impl Kernels {
                         w8a8.and_then(|v| v.try_into().ok()),
                     )
                 }
-                Err(_) => (None, None, None, None, None),
+                None => (None, None, None, None, None),
             }
         } else {
             (None, None, None, None, None)
+        };
+        let flash_prefill_mma = if std::env::var("TLLM_FLASH_MMA").is_ok_and(|v| v == "0" || v == "off") {
+            [None, None, None]
+        } else {
+            flash_prefill_mma
         };
         let w8a8 = if std::env::var("TLLM_W8A8").is_ok_and(|v| v == "0" || v == "off") { None } else { w8a8 };
 
@@ -351,6 +363,7 @@ impl Kernels {
             paged_attn_decode_reduce: f("paged_attn_decode_reduce_f32")?,
             paged_attn_prefill: f("paged_attn_prefill_f32")?,
             paged_flash_prefill: f("paged_flash_prefill_f32")?,
+            flash_prefill_mma,
             causal_conv1d_step: f("causal_conv1d_step_f32")?,
             gated_delta_step: f("gated_delta_step_f32")?,
             gdp_fused_tokens: f("gdp_fused_tokens_f32")?,
@@ -2024,7 +2037,9 @@ impl Kernels {
     }
 
     /// Chunked-prefill & prefix-cache-aware PagedAttention (`chunk_len` query tokens starting at `start_pos`).
-    /// Dispatches SRAM-tiled `paged_flash_prefill_f32` (`8×` KV DRAM reuse!) for all GQA chunks `chunk_len >= 4`.
+    /// On Ampere+ with head_dim 128/256/512 this runs the tensor-core FlashAttention-2 kernel
+    /// (`flash_prefill_mma_hd*_f32`); otherwise the SRAM-tiled CUDA-core `paged_flash_prefill_f32`
+    /// for GQA chunks `chunk_len >= 4`, and the per-row kernel for tiny chunks.
     #[allow(clippy::too_many_arguments)]
     pub fn paged_attn_prefill(
         &self,
@@ -2044,8 +2059,95 @@ impl Kernels {
         softcap: f32,
         kv_dtype: u32,
     ) -> Result<()> {
+        self.paged_attn_prefill_impl(
+            out,
+            q,
+            k_pool,
+            v_pool,
+            block_table,
+            start_pos,
+            chunk_len,
+            block_size,
+            n_q_heads,
+            n_kv_heads,
+            head_dim,
+            scale,
+            window,
+            softcap,
+            kv_dtype,
+            true,
+        )
+    }
+
+    /// Whether [`Self::paged_attn_prefill`] has the tensor-core kernel for this head dim.
+    pub fn has_flash_prefill_mma(&self, head_dim: u32) -> bool {
+        Self::flash_mma_slot(head_dim).is_some_and(|i| self.flash_prefill_mma[i].is_some())
+    }
+
+    fn flash_mma_slot(head_dim: u32) -> Option<usize> {
+        match head_dim {
+            128 => Some(0),
+            256 => Some(1),
+            512 => Some(2),
+            _ => None,
+        }
+    }
+
+    /// [`Self::paged_attn_prefill`] with the tensor-core path switchable (`allow_mma = false`
+    /// forces the CUDA-core kernels — used by `flash_prefill_bench` as the reference).
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged_attn_prefill_impl(
+        &self,
+        out: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        k_pool: &CudaSlice<u8>,
+        v_pool: &CudaSlice<u8>,
+        block_table: &CudaSlice<u32>,
+        start_pos: u32,
+        chunk_len: u32,
+        block_size: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        window: u32,
+        softcap: f32,
+        kv_dtype: u32,
+        allow_mma: bool,
+    ) -> Result<()> {
         if chunk_len == 0 {
             return Ok(());
+        }
+        let gqa_ok = n_kv_heads > 0 && n_q_heads >= n_kv_heads && n_q_heads.is_multiple_of(n_kv_heads);
+        if let (true, true, Some(slot)) = (allow_mma && chunk_len >= 4, gqa_ok, Self::flash_mma_slot(head_dim)) {
+            if let Some(func) = &self.flash_prefill_mma[slot] {
+                // (rows per CTA, threads per CTA) — must match the `fa_entry!` configs in
+                // tllm-kernels/src/kernels/flash_mma.rs.
+                let (rows, threads) = [(128u32, 256u32), (64, 256), (32, 256)][slot];
+                let gqa = n_q_heads / n_kv_heads;
+                let cfg = LaunchConfig {
+                    grid_dim: ((chunk_len * gqa).div_ceil(rows), n_kv_heads, 1),
+                    block_dim: (threads, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut lb = self.stream.launch_builder(func);
+                lb.arg(out)
+                    .arg(q)
+                    .arg(k_pool)
+                    .arg(v_pool)
+                    .arg(block_table)
+                    .arg(&start_pos)
+                    .arg(&chunk_len)
+                    .arg(&block_size)
+                    .arg(&n_q_heads)
+                    .arg(&n_kv_heads)
+                    .arg(&scale)
+                    .arg(&window)
+                    .arg(&softcap)
+                    .arg(&kv_dtype);
+                unsafe { lb.launch(cfg) }?;
+                return Ok(());
+            }
         }
         if chunk_len >= 4
             && head_dim <= 512
