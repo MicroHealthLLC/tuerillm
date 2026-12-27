@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::Ptx;
 use tllm_gguf::GgmlType;
 
@@ -33,6 +33,18 @@ pub const MAX_TOKENS: usize = 64;
 pub fn grouped_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("TLLM_MOE_GROUPED").map_or(true, |v| v != "0" && v != "off"))
+}
+
+/// Whether a `t_n`-token prefill should take the grouped GEMV path over the int8 tensor-core
+/// expert tiles: when the expected pairs per expert stay at or under `TLLM_MOE_GROUPED_PPE`
+/// (default 8). Measured crossover on a 4090D at the Flash / Nano EP8 shards (top_k 10 of
+/// 512): grouped 2x faster at 128 tokens (2.5 pairs per expert), equal at 512 (~10), 2.7x
+/// slower at 2048 (40), where the tensor-core tiles' compute density wins.
+pub fn prefill_prefers_grouped(shape: &MoeShape, t_n: usize) -> bool {
+    static PPE: OnceLock<u64> = OnceLock::new();
+    let ppe = *PPE.get_or_init(|| std::env::var("TLLM_MOE_GROUPED_PPE").ok().and_then(|v| v.parse().ok()).unwrap_or(8));
+    let total = shape.n_exp_total.max(shape.exp_cnt).max(1) as u64;
+    (t_n as u64) * (shape.top_k as u64) <= ppe * total
 }
 
 /// Routed-expert shapes for one MoE layer shard.
@@ -75,7 +87,9 @@ pub struct GroupedMoe {
     up: Vec<(bool, bool, u32, u32, CudaFunction)>,
     down_mx: CudaFunction,
     down_q8: CudaFunction,
+    align: CudaFunction,
     n_sm: u32,
+    scratch: Mutex<Option<PrefillScratch>>,
 }
 
 /// Up-kernel variants: `(name, mxfp4, gated, lanes per row, rows per lane)`.
@@ -114,7 +128,9 @@ impl GroupedMoe {
                 .collect::<Result<Vec<_>>>()?,
             down_mx: f("moe_mmvq_down_mx")?,
             down_q8: f("moe_mmvq_down_q8")?,
+            align: f("moe_mmvq_align")?,
             n_sm,
+            scratch: Mutex::new(None),
         })
     }
 
@@ -146,9 +162,9 @@ impl GroupedMoe {
         v
     }
 
-    /// Whether [`Self::forward`] serves this layer at `t_n` tokens.
+    /// Whether [`Self::forward`] serves this layer at `t_n` tokens (`t_n > 64` = prefill path).
     pub fn supports(shape: &MoeShape, has_gate: bool, t_n: usize) -> bool {
-        (1..=MAX_TOKENS).contains(&t_n)
+        t_n >= 1
             && shape.n_in.is_multiple_of(32)
             && shape.n_ff.is_multiple_of(32)
             && shape.n_in > 0
@@ -200,6 +216,7 @@ impl GroupedMoe {
     }
 
     /// [`Self::forward`] stopping after `stages` launches (bench hook: 1 = prep, 2 = + up).
+    /// `t_n > 64` runs [`Self::forward_prefill`] (own scratch; `bufs` unused, `stages` ignored).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_stages(
         &self,
@@ -216,6 +233,9 @@ impl GroupedMoe {
         bufs: MoeBufs<'_>,
         stages: u32,
     ) -> Result<()> {
+        if t_n > MAX_TOKENS {
+            return self.forward_prefill(stream, out, z, top_ids, top_w, up_ptrs, gate_ptrs, down_ptrs, shape, t_n);
+        }
         anyhow::ensure!(
             Self::supports(shape, gate_ptrs.is_some(), t_n),
             "grouped MoE: unsupported shape {shape:?} t_n {t_n}"
@@ -224,101 +244,267 @@ impl GroupedMoe {
         if n_pairs == 0 {
             return Ok(());
         }
-        let null_ptr = 0u64;
-        // 1. Quantize z + group pairs by local expert.
-        let z_blocks = (t_n as u32) * shape.n_in / 32;
-        {
-            let cfg = LaunchConfig {
-                grid_dim: (1 + z_blocks.div_ceil(8), 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let mut lb = stream.launch_builder(&self.prep);
-            lb.arg(&mut *bufs.z_act)
-                .arg(z)
-                .arg(&z_blocks)
-                .arg(&mut *bufs.exp_counts)
-                .arg(&mut *bufs.exp_pairs)
-                .arg(&mut *bufs.active)
-                .arg(&mut *bufs.n_active)
-                .arg(top_ids)
-                .arg(&n_pairs)
-                .arg(&shape.exp_start)
-                .arg(&shape.exp_cnt);
-            unsafe { lb.launch(cfg) }?;
-        }
+        let st = stream;
+        let ptrs = Ptrs {
+            out: dptr(out, st),
+            z: dptr(z, st),
+            top_ids: dptr(top_ids, st),
+            top_w: dptr(top_w, st),
+            up: dptr(up_ptrs, st),
+            gate: gate_ptrs.map_or(0, |g| dptr(g, st)),
+            down: dptr(down_ptrs, st),
+            z_act: dptr(&*bufs.z_act, st),
+            inter_act: dptr(&*bufs.inter_act, st),
+            counts: dptr(&*bufs.exp_counts, st),
+            pairs: dptr(&*bufs.exp_pairs, st),
+            offs: 0,
+            active: dptr(&*bufs.active, st),
+            n_active: dptr(&*bufs.n_active, st),
+        };
+        // 1. Quantize z + group pairs by local expert (64-slot buckets).
+        self.launch_prep(st, &ptrs, (t_n as u32) * shape.n_in / 32, n_pairs, shape.exp_start, shape.exp_cnt)?;
         if stages < 2 {
             return Ok(());
         }
-        // Expert rows of the grid: no more than pairs or local experts (the rest exit at once).
-        let rows_y = n_pairs.min(shape.exp_cnt).max(1);
-
         // 2. Up (+gate) + activation + ActQ8 quantization of the intermediate.
-        {
-            let mx = shape.up_ty == GgmlType::MXFP4;
-            let gate = gate_ptrs.is_some();
-            let (func, threads) = self.up_variant(mx, gate, shape.n_in);
-            let cfg = LaunchConfig {
-                grid_dim: (shape.n_ff / 32, rows_y, 1),
-                block_dim: (threads, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let mut lb = stream.launch_builder(func);
-            lb.arg(&mut *bufs.inter_act).arg(&*bufs.z_act).arg(up_ptrs);
-            if let Some(g) = gate_ptrs {
-                lb.arg(g);
-            } else {
-                lb.arg(&null_ptr);
-            }
-            lb.arg(&*bufs.exp_counts)
-                .arg(&*bufs.exp_pairs)
-                .arg(&*bufs.active)
-                .arg(&*bufs.n_active)
-                .arg(&shape.top_k)
-                .arg(&shape.n_in)
-                .arg(&shape.n_ff)
-                .arg(&shape.act_kind)
-                .arg(&shape.clamp);
-            unsafe { lb.launch(cfg) }?;
-        }
-
+        self.launch_up(st, &ptrs, shape, n_pairs)?;
         if stages < 3 {
             return Ok(());
         }
-        // 3. Down + routed-weight multiply + per-token sum (split-K when few experts are active).
-        {
-            let mx = shape.down_ty == GgmlType::MXFP4;
-            let threads = DOWN_THREADS;
-            let func = if mx { &self.down_mx } else { &self.down_q8 };
-            let tiles = shape.n_in.div_ceil(32);
-            let nchunks = (shape.n_ff / 32).div_ceil(32).max(1);
-            let total = shape.n_exp_total.max(shape.exp_cnt).max(1);
-            let est_active = ((n_pairs as u64 * shape.exp_cnt as u64).div_ceil(total as u64) as u32).clamp(1, rows_y);
-            let target = 2 * self.n_sm;
-            let ks = target.div_ceil(tiles * est_active).clamp(1, nchunks);
-            let cfg = LaunchConfig { grid_dim: (tiles, rows_y, ks), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
-            let mut lb = stream.launch_builder(func);
-            lb.arg(out)
-                .arg(&*bufs.inter_act)
-                .arg(down_ptrs)
-                .arg(&*bufs.exp_counts)
-                .arg(&*bufs.exp_pairs)
-                .arg(top_w)
-                .arg(&*bufs.active)
-                .arg(&*bufs.n_active)
-                .arg(&shape.top_k)
-                .arg(&shape.n_ff)
-                .arg(&shape.n_in);
-            unsafe { lb.launch(cfg) }?;
+        // 3. Down + routed-weight multiply + per-token sum.
+        self.launch_down(st, &ptrs, shape, n_pairs)
+    }
+
+    /// Prefill (`t_n > 64`): per `<= PREFILL_SLICE`-token slice, quantize z, expert-sort the
+    /// pairs (`moe_mmvq_align`, vLLM `moe_align_block_size`), then the same grouped up / down
+    /// kernels walking each expert's sorted pair list `TP` tokens per weight pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill(
+        &self,
+        stream: &Arc<CudaStream>,
+        out: &mut CudaSlice<f32>,
+        z: &CudaSlice<f32>,
+        top_ids: &CudaSlice<u32>,
+        top_w: &CudaSlice<f32>,
+        up_ptrs: &CudaSlice<u64>,
+        gate_ptrs: Option<&CudaSlice<u64>>,
+        down_ptrs: &CudaSlice<u64>,
+        shape: &MoeShape,
+        t_n: usize,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            Self::supports(shape, gate_ptrs.is_some(), 1),
+            "grouped MoE prefill: unsupported shape {shape:?}"
+        );
+        anyhow::ensure!(
+            out.len() >= t_n * shape.n_in as usize
+                && z.len() >= t_n * shape.n_in as usize
+                && top_ids.len() >= t_n * shape.top_k as usize
+                && top_w.len() >= t_n * shape.top_k as usize,
+            "grouped MoE prefill: buffers shorter than t_n {t_n}"
+        );
+        let tk = shape.top_k as usize;
+        let (ni, nf) = (shape.n_in as usize, shape.n_ff as usize);
+        let sl = t_n.min(PREFILL_SLICE);
+        let mut guard = self.scratch.lock().unwrap();
+        let fits = guard.as_ref().is_some_and(|s| s.tokens >= sl && s.top_k >= tk && s.n_in >= ni && s.n_ff >= nf);
+        if !fits {
+            *guard = None; // free before allocating the larger set
+            let tokens = sl.next_power_of_two().min(PREFILL_SLICE).max(sl);
+            *guard = Some(PrefillScratch {
+                tokens,
+                top_k: tk,
+                n_in: ni,
+                n_ff: nf,
+                z_act: stream.alloc_zeros::<u8>(tokens * ni / 32 * 40)?,
+                counts: stream.alloc_zeros::<u32>(Kernels::MOE_ACTIVE_MAX_LOCAL as usize)?,
+                offs: stream.alloc_zeros::<u32>(Kernels::MOE_ACTIVE_MAX_LOCAL as usize)?,
+                sorted: stream.alloc_zeros::<u32>(tokens * tk)?,
+                active: stream.alloc_zeros::<u32>(Kernels::MOE_ACTIVE_MAX_LOCAL as usize)?,
+                n_active: stream.alloc_zeros::<u32>(1)?,
+                inter_act: stream.alloc_zeros::<u8>(tokens * tk * nf / 32 * 40)?,
+            });
+        }
+        let sc = guard.as_mut().unwrap();
+        let st = stream;
+        let base = Ptrs {
+            out: dptr(out, st),
+            z: dptr(z, st),
+            top_ids: dptr(top_ids, st),
+            top_w: dptr(top_w, st),
+            up: dptr(up_ptrs, st),
+            gate: gate_ptrs.map_or(0, |g| dptr(g, st)),
+            down: dptr(down_ptrs, st),
+            z_act: dptr(&sc.z_act, st),
+            inter_act: dptr(&sc.inter_act, st),
+            counts: dptr(&sc.counts, st),
+            pairs: dptr(&sc.sorted, st),
+            offs: dptr(&sc.offs, st),
+            active: dptr(&sc.active, st),
+            n_active: dptr(&sc.n_active, st),
+        };
+        let mut t0 = 0usize;
+        while t0 < t_n {
+            let cnt = (t_n - t0).min(PREFILL_SLICE);
+            let n_pairs = (cnt * tk) as u32;
+            let p = Ptrs {
+                out: base.out + (t0 * ni * 4) as u64,
+                z: base.z + (t0 * ni * 4) as u64,
+                top_ids: base.top_ids + (t0 * tk * 4) as u64,
+                top_w: base.top_w + (t0 * tk * 4) as u64,
+                ..base
+            };
+            // Quantize only (`n_pairs = exp_count = 0`: CTA 0 touches no grouping state but
+            // `n_active`, which the align kernel rewrites next).
+            self.launch_prep(st, &p, (cnt * ni / 32) as u32, 0, 0, 0)?;
+            {
+                let cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
+                let mut lb = st.launch_builder(&self.align);
+                lb.arg(&p.counts)
+                    .arg(&p.offs)
+                    .arg(&p.pairs)
+                    .arg(&p.active)
+                    .arg(&p.n_active)
+                    .arg(&p.top_ids)
+                    .arg(&n_pairs)
+                    .arg(&shape.exp_start)
+                    .arg(&shape.exp_cnt);
+                unsafe { lb.launch(cfg) }?;
+            }
+            self.launch_up(st, &p, shape, n_pairs)?;
+            self.launch_down(st, &p, shape, n_pairs)?;
+            t0 += cnt;
         }
         Ok(())
     }
+
+    fn launch_prep(
+        &self,
+        st: &Arc<CudaStream>,
+        p: &Ptrs,
+        z_blocks: u32,
+        n_pairs: u32,
+        exp_start: u32,
+        exp_cnt: u32,
+    ) -> Result<()> {
+        let cfg =
+            LaunchConfig { grid_dim: (1 + z_blocks.div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = st.launch_builder(&self.prep);
+        lb.arg(&p.z_act)
+            .arg(&p.z)
+            .arg(&z_blocks)
+            .arg(&p.counts)
+            .arg(&p.pairs)
+            .arg(&p.active)
+            .arg(&p.n_active)
+            .arg(&p.top_ids)
+            .arg(&n_pairs)
+            .arg(&exp_start)
+            .arg(&exp_cnt);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    fn launch_up(&self, st: &Arc<CudaStream>, p: &Ptrs, shape: &MoeShape, n_pairs: u32) -> Result<()> {
+        // Expert rows of the grid: no more than pairs or local experts (the rest exit at once).
+        let rows_y = n_pairs.min(shape.exp_cnt).max(1);
+        let mx = shape.up_ty == GgmlType::MXFP4;
+        let (func, threads) = self.up_variant(mx, p.gate != 0, shape.n_in);
+        let cfg =
+            LaunchConfig { grid_dim: (shape.n_ff / 32, rows_y, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = st.launch_builder(func);
+        lb.arg(&p.inter_act)
+            .arg(&p.z_act)
+            .arg(&p.up)
+            .arg(&p.gate)
+            .arg(&p.counts)
+            .arg(&p.pairs)
+            .arg(&p.offs)
+            .arg(&p.active)
+            .arg(&p.n_active)
+            .arg(&shape.top_k)
+            .arg(&shape.n_in)
+            .arg(&shape.n_ff)
+            .arg(&shape.act_kind)
+            .arg(&shape.clamp);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    fn launch_down(&self, st: &Arc<CudaStream>, p: &Ptrs, shape: &MoeShape, n_pairs: u32) -> Result<()> {
+        let rows_y = n_pairs.min(shape.exp_cnt).max(1);
+        let func = if shape.down_ty == GgmlType::MXFP4 { &self.down_mx } else { &self.down_q8 };
+        // Split K when few experts are active so the grid still fills the GPU.
+        let tiles = shape.n_in.div_ceil(32);
+        let nchunks = (shape.n_ff / 32).div_ceil(32).max(1);
+        let total = shape.n_exp_total.max(shape.exp_cnt).max(1);
+        let est_active = ((n_pairs as u64 * shape.exp_cnt as u64).div_ceil(total as u64) as u32).clamp(1, rows_y);
+        let ks = (2 * self.n_sm).div_ceil(tiles * est_active).clamp(1, nchunks);
+        let cfg = LaunchConfig { grid_dim: (tiles, rows_y, ks), block_dim: (DOWN_THREADS, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = st.launch_builder(func);
+        lb.arg(&p.out)
+            .arg(&p.inter_act)
+            .arg(&p.down)
+            .arg(&p.counts)
+            .arg(&p.pairs)
+            .arg(&p.offs)
+            .arg(&p.top_w)
+            .arg(&p.active)
+            .arg(&p.n_active)
+            .arg(&shape.top_k)
+            .arg(&shape.n_ff)
+            .arg(&shape.n_in);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+}
+
+/// Raw device addresses of one call's buffers (`gate` / `offs` = 0 when absent). All launches
+/// go to the one stream that owns every buffer, so cudarc's cross-stream tracking is not needed.
+#[derive(Clone, Copy)]
+struct Ptrs {
+    out: u64,
+    z: u64,
+    top_ids: u64,
+    top_w: u64,
+    up: u64,
+    gate: u64,
+    down: u64,
+    z_act: u64,
+    inter_act: u64,
+    counts: u64,
+    pairs: u64,
+    offs: u64,
+    active: u64,
+    n_active: u64,
+}
+
+fn dptr<T>(s: &CudaSlice<T>, st: &Arc<CudaStream>) -> u64 {
+    s.device_ptr(st).0
+}
+
+/// Prefill slice length (tokens): bounds the pair-indexed `ActQ8` intermediate
+/// (Flash shard: 1024 x 10 pairs x 7168 / 32 x 40 B = 92 MB).
+const PREFILL_SLICE: usize = 1024;
+
+/// Scratch owned by [`GroupedMoe::forward_prefill`].
+struct PrefillScratch {
+    tokens: usize,
+    top_k: usize,
+    n_in: usize,
+    n_ff: usize,
+    z_act: CudaSlice<u8>,
+    counts: CudaSlice<u32>,
+    offs: CudaSlice<u32>,
+    sorted: CudaSlice<u32>,
+    active: CudaSlice<u32>,
+    n_active: CudaSlice<u32>,
+    inter_act: CudaSlice<u8>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cudarc::driver::DevicePtr;
 
     struct Lcg(u64);
     impl Lcg {
@@ -402,7 +588,7 @@ mod tests {
                 act_kind,
                 clamp: 16.0,
             };
-            for &t_n in &[1usize, 5, 33, 64] {
+            for &t_n in &[1usize, 5, 33, 64, 300] {
                 let mut ids = Vec::new();
                 for _ in 0..t_n {
                     let mut picked: Vec<u32> = Vec::new();

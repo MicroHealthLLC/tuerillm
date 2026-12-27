@@ -4004,6 +4004,21 @@ fn exec_ffn_shard(
 
                     let w8a8_ok =
                         || k.moe_w8a8_supports(&[*up_ty, *gate_ty, *down_ty], exp_in_dim, exp_ff, exp_cnt as usize);
+                    let gshape = crate::moe::MoeShape {
+                        exp_start: *exp_start as u32,
+                        exp_cnt,
+                        n_exp_total: n_exp as u32,
+                        top_k: top_k as u32,
+                        n_in: exp_in_dim as u32,
+                        n_ff: exp_ff as u32,
+                        up_ty: *up_ty,
+                        gate_ty: *gate_ty,
+                        down_ty: *down_ty,
+                        act_kind: *act_kind,
+                        clamp: cfg.sqrelu_clamp,
+                    };
+                    let grouped_ok = crate::moe::grouped_enabled()
+                        && crate::moe::GroupedMoe::supports(&gshape, gate_ptrs_dev.is_some(), t_n);
                     if t_n <= MAX_MOE_MICRO_BATCH && (t_n <= moe_gemv_max() || !w8a8_ok()) {
                         k.moe_route_topk(
                             moe_top_ids,
@@ -4020,22 +4035,7 @@ fn exec_ffn_shard(
                         )?;
                         // `TLLM_MOE_GROUPED` (default on): prep + up + down for every active expert
                         // (`moe.rs`, llama.cpp `mmvq` ids + vLLM `moe_align`/`moe_sum` port).
-                        let gshape = crate::moe::MoeShape {
-                            exp_start: *exp_start as u32,
-                            exp_cnt,
-                            n_exp_total: n_exp as u32,
-                            top_k: top_k as u32,
-                            n_in: exp_in_dim as u32,
-                            n_ff: exp_ff as u32,
-                            up_ty: *up_ty,
-                            gate_ty: *gate_ty,
-                            down_ty: *down_ty,
-                            act_kind: *act_kind,
-                            clamp: cfg.sqrelu_clamp,
-                        };
-                        if crate::moe::grouped_enabled()
-                            && crate::moe::GroupedMoe::supports(&gshape, gate_ptrs_dev.is_some(), t_n)
-                        {
+                        if grouped_ok {
                             let gm = crate::moe::GroupedMoe::for_stream(s)?;
                             let lat_own = unsafe { &mut *lat_cells[gi].get() };
                             gm.forward(
@@ -4198,7 +4198,58 @@ fn exec_ffn_shard(
                             cfg.expert_weights_scale,
                         )?;
                         let lat_own = unsafe { &mut *lat_cells[gi].get() };
-                        k.moe_prefill_w8a8(
+                        if grouped_ok && crate::moe::prefill_prefers_grouped(&gshape, t_n) {
+                            // Few pairs per expert: the grouped GEMV streams each expert once.
+                            crate::moe::GroupedMoe::for_stream(s)?.forward_prefill(
+                                s,
+                                lat_own,
+                                moe_z_lat,
+                                moe_top_ids,
+                                moe_top_w,
+                                up_ptrs_dev,
+                                gate_ptrs_dev.as_ref(),
+                                down_ptrs_dev,
+                                &gshape,
+                                t_n,
+                            )?;
+                        } else {
+                            k.moe_prefill_w8a8(
+                                lat_own,
+                                moe_z_lat,
+                                moe_top_ids,
+                                moe_top_w,
+                                up_ptrs_dev,
+                                gate_ptrs_dev.as_ref(),
+                                down_ptrs_dev,
+                                *exp_start as u32,
+                                exp_cnt,
+                                t_n,
+                                top_k,
+                                exp_in_dim,
+                                exp_ff,
+                                (*up_ty, *gate_ty, *down_ty),
+                                *act_kind,
+                                cfg.sqrelu_clamp,
+                            )?;
+                        }
+                    } else if grouped_ok {
+                        // No int8 tensor-core path (pre-Ampere / `TLLM_MOE_W8A8=0`): grouped GEMV.
+                        k.moe_route_topk(
+                            moe_top_ids,
+                            moe_top_w,
+                            moe_r_logits,
+                            router_bias_dev.as_ref(),
+                            m,
+                            n_exp as u32,
+                            top_k as u32,
+                            cfg.moe_sigmoid,
+                            cfg.moe_norm_weights,
+                            cfg.router_bias_on_logits,
+                            cfg.expert_weights_scale,
+                        )?;
+                        let lat_own = unsafe { &mut *lat_cells[gi].get() };
+                        crate::moe::GroupedMoe::for_stream(s)?.forward_prefill(
+                            s,
                             lat_own,
                             moe_z_lat,
                             moe_top_ids,
@@ -4206,15 +4257,8 @@ fn exec_ffn_shard(
                             up_ptrs_dev,
                             gate_ptrs_dev.as_ref(),
                             down_ptrs_dev,
-                            *exp_start as u32,
-                            exp_cnt,
+                            &gshape,
                             t_n,
-                            top_k,
-                            exp_in_dim,
-                            exp_ff,
-                            (*up_ty, *gate_ty, *down_ty),
-                            *act_kind,
-                            cfg.sqrelu_clamp,
                         )?;
                     } else {
                         // Prefill (`t_n > 64`): micro-slice into `<= 64`-token tiles so `moe_inter` stays `<= 10 MiB`!

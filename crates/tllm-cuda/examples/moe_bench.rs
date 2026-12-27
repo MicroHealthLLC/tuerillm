@@ -294,7 +294,7 @@ fn main() -> Result<()> {
             results.push(("w8a8", t, s.clone_dtoh(&out)?));
         }
         // New: grouped prep + up + down (moe.rs), `t_n <= 64`.
-        if b <= tllm_cuda::moe::MAX_TOKENS {
+        {
             let mut run = || -> Result<()> {
                 zero(&mut out)?;
                 let bufs = MoeBufs {

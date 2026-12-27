@@ -220,6 +220,17 @@ fn act_fn(v: f32, act_kind: u32, clamp: f32) -> f32 {
     }
 }
 
+/// Pair list of local expert `le`: the 64-slot bucket `exp_pairs[le * 64..]` (decode prep), or
+/// `exp_pairs[exp_offs[le]..]` when `exp_offs` is set (expert-sorted layout of `moe_mmvq_align`).
+#[inline(always)]
+unsafe fn pair_list(exp_pairs: *const u32, exp_offs: *const u32, le: usize) -> *const u32 {
+    if exp_offs.is_null() {
+        exp_pairs.add(le * 64)
+    } else {
+        exp_pairs.add(*exp_offs.add(le) as usize)
+    }
+}
+
 /// Resolve the `y`-th expert this CTA row works on, walking the compacted active list.
 #[inline(always)]
 unsafe fn next_expert(active: *const u32, i: usize, n_active: usize) -> Option<usize> {
@@ -309,6 +320,7 @@ unsafe fn up_body<const MX: bool, const GATE: bool, const LPR: usize, const RPL:
     gate_ptrs: *const u64,
     exp_counts: *const u32,
     exp_pairs: *const u32,
+    exp_offs: *const u32,
     active: *const u32,
     n_active: *const u32,
     top_k: u32,
@@ -338,7 +350,7 @@ unsafe fn up_body<const MX: bool, const GATE: bool, const LPR: usize, const RPL:
         let cnt = *exp_counts.add(le) as usize;
         let u_w = *up_ptrs.add(le) as usize;
         let g_w = if GATE { *gate_ptrs.add(le) as usize } else { 0 };
-        let pairs = exp_pairs.add(le * 64);
+        let pairs = pair_list(exp_pairs, exp_offs, le);
         let mut p0 = 0usize;
         while p0 < cnt {
             let tc = (cnt - p0).min(TP);
@@ -442,6 +454,7 @@ unsafe fn down_body<const MX: bool, const LPR: usize, const RPL: usize>(
     down_ptrs: *const u64,
     exp_counts: *const u32,
     exp_pairs: *const u32,
+    exp_offs: *const u32,
     top_w: *const f32,
     active: *const u32,
     n_active: *const u32,
@@ -476,7 +489,7 @@ unsafe fn down_body<const MX: bool, const LPR: usize, const RPL: usize>(
         yi += gy;
         let cnt = *exp_counts.add(le) as usize;
         let d_w = *down_ptrs.add(le) as usize;
-        let pairs = exp_pairs.add(le * 64);
+        let pairs = pair_list(exp_pairs, exp_offs, le);
         let mut p0 = 0usize;
         while p0 < cnt {
             let tc = (cnt - p0).min(TP);
@@ -537,6 +550,7 @@ macro_rules! up_entry {
             gate_ptrs: *const u64,
             exp_counts: *const u32,
             exp_pairs: *const u32,
+            exp_offs: *const u32,
             active: *const u32,
             n_active: *const u32,
             top_k: u32,
@@ -552,7 +566,7 @@ macro_rules! up_entry {
                 out(reg32) smem,
             );
             up_body::<$mx, $gate, $lpr, $rpl>(
-                smem, inter_act, z_act, up_ptrs, gate_ptrs, exp_counts, exp_pairs, active, n_active, top_k, n_in,
+                smem, inter_act, z_act, up_ptrs, gate_ptrs, exp_counts, exp_pairs, exp_offs, active, n_active, top_k, n_in,
                 n_ff, act_kind, clamp,
             );
         }
@@ -582,6 +596,7 @@ macro_rules! down_entry {
             down_ptrs: *const u64,
             exp_counts: *const u32,
             exp_pairs: *const u32,
+            exp_offs: *const u32,
             top_w: *const f32,
             active: *const u32,
             n_active: *const u32,
@@ -590,7 +605,7 @@ macro_rules! down_entry {
             n_out: u32,
         ) {
             down_body::<$mx, $lpr, $rpl>(
-                out, inter_act, down_ptrs, exp_counts, exp_pairs, top_w, active, n_active, top_k, n_ff, n_out,
+                out, inter_act, down_ptrs, exp_counts, exp_pairs, exp_offs, top_w, active, n_active, top_k, n_ff, n_out,
             );
         }
     };
@@ -699,5 +714,87 @@ pub unsafe extern "ptx-kernel" fn moe_mmvq_prep(
     _syncthreads();
     if t == 0 {
         *n_active = *sm.add(1024);
+    }
+}
+
+/// Expert-sorted grouping for any token count (vLLM `moe_align_block_size` without padding):
+/// counts pairs per local expert, exclusive-scans them into `exp_offs`, scatters pair ids into
+/// `sorted[exp_offs[le]..][..exp_counts[le]]`, and lists the active experts.
+/// `block = (1024, 1, 1)`, `grid = (1, 1, 1)`, `exp_count <= 1024`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "ptx-kernel" fn moe_mmvq_align(
+    exp_counts: *mut u32,
+    exp_offs: *mut u32,
+    sorted: *mut u32,
+    active: *mut u32,
+    n_active: *mut u32,
+    top_ids: *const u32,
+    n_pairs: u32,
+    exp_start: u32,
+    exp_count: u32,
+) {
+    let smem: u64;
+    core::arch::asm!(
+        ".shared .align 16 .b8 moe_mmvq_align_smem[8196];",
+        "cvta.shared.u64 {0}, moe_mmvq_align_smem;",
+        out(reg64) smem,
+    );
+    let cnt = smem as *mut u32; // [1024] counts, then [1024] cursors, then [1] active counter
+    let cur = cnt.add(1024);
+    let nact = cnt.add(2048);
+    let t = _thread_idx_x() as usize;
+    let ec = (exp_count as usize).min(1024);
+    if t < 1024 {
+        *cnt.add(t) = 0;
+    }
+    if t == 0 {
+        *nact = 0;
+    }
+    _syncthreads();
+    let mut p = t as u32;
+    while p < n_pairs {
+        let e = *top_ids.add(p as usize);
+        if e >= exp_start && e - exp_start < ec as u32 {
+            core::arch::asm!("red.add.u32 [{a}], 1;", a = in(reg64) cnt.add((e - exp_start) as usize), options(nostack));
+        }
+        p += 1024;
+    }
+    _syncthreads();
+    if t == 0 {
+        let mut off = 0u32;
+        let mut e = 0usize;
+        while e < ec {
+            let c = *cnt.add(e);
+            *cur.add(e) = off;
+            *exp_offs.add(e) = off;
+            *exp_counts.add(e) = c;
+            off += c;
+            e += 1;
+        }
+    }
+    _syncthreads();
+    if t < ec && *cnt.add(t) > 0 {
+        let pos: u32;
+        core::arch::asm!("atom.add.u32 {o}, [{a}], 1;", o = out(reg32) pos, a = in(reg64) nact, options(nostack));
+        *active.add(pos as usize) = t as u32;
+    }
+    let mut p = t as u32;
+    while p < n_pairs {
+        let e = *top_ids.add(p as usize);
+        if e >= exp_start && e - exp_start < ec as u32 {
+            let slot: u32;
+            core::arch::asm!(
+                "atom.add.u32 {o}, [{a}], 1;",
+                o = out(reg32) slot, a = in(reg64) cur.add((e - exp_start) as usize),
+                options(nostack),
+            );
+            *sorted.add(slot as usize) = p;
+        }
+        p += 1024;
+    }
+    _syncthreads();
+    if t == 0 {
+        *n_active = *nact;
     }
 }
