@@ -119,6 +119,15 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     if let Some(sp) = a.schedule_policy {
         c.engine.schedule_policy = sp.to_ascii_lowercase();
     }
+    if a.async_scheduling {
+        c.engine.async_scheduling = true;
+    }
+    if a.no_async_scheduling {
+        c.engine.async_scheduling = false;
+    }
+    if let Some(t) = a.long_prefill_token_threshold {
+        c.engine.long_prefill_token_threshold = t;
+    }
     if let Some(kvd) = a.kv_cache_dtype {
         c.engine.kv_cache_dtype = tllm_core::config::normalize_kv_cache_dtype(&kvd);
     } else {
@@ -147,6 +156,12 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     }
     if let Some(cg_bs) = a.cuda_graph_max_bs {
         c.engine.cuda_graph_max_bs = cg_bs;
+    }
+    if !a.cuda_graph_sizes.is_empty() {
+        let mut sizes = a.cuda_graph_sizes.clone();
+        sizes.sort_unstable();
+        sizes.dedup();
+        c.engine.cuda_graph_batch_sizes = sizes.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
     }
     if a.disable_custom_all_reduce {
         c.engine.allreduce_strategy = "host".into();
@@ -187,6 +202,12 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     }
     if let Some(smb) = a.spec_max_batch {
         c.engine.spec_max_batch = smb;
+    }
+    if a.spec_in_step {
+        c.engine.spec_in_step = true;
+    }
+    if a.no_spec_in_step {
+        c.engine.spec_in_step = false;
     }
     if let Some(cert) = a.tls_cert {
         c.server.tls_cert = cert;
@@ -400,6 +421,8 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
                 None
             };
             let mut backends = Vec::with_capacity(n_reps);
+            // An explicit capture list caps `cuda_graph_max_bs` at its largest size.
+            let graph_sizes = tllm_core::config::parse_batch_sizes(&c.engine.cuda_graph_batch_sizes)?;
             for rep_idx in 0..n_reps {
                 let rep_ordinals =
                     &plan.gpus_used[rep_idx * gpus_per_rep..((rep_idx + 1) * gpus_per_rep).min(plan.gpus_used.len())];
@@ -420,7 +443,8 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
                     speculative: spec_mode_req.clone(),
                     gpu_memory_fraction: c.engine.gpu_memory_fraction as f32,
                     cuda_graphs: c.engine.cuda_graphs,
-                    cuda_graph_max_bs: c.engine.cuda_graph_max_bs as usize,
+                    cuda_graph_max_bs: graph_sizes.last().map_or(c.engine.cuda_graph_max_bs as usize, |&m| m as usize),
+                    cuda_graph_batch_sizes: graph_sizes.iter().map(|&b| b as usize).collect(),
                     chunked_prefill_size: c.engine.chunked_prefill_size as usize,
                     allreduce_strategy: c.engine.allreduce_strategy.clone(),
                 })?);
@@ -543,6 +567,8 @@ fn hf_non_gguf_runtime(
             prefix_cache: false,
             enable_mixed_chunk: c.engine.enable_mixed_chunk,
             schedule_policy: tllm_core::scheduler::SchedulePolicy::parse(&c.engine.schedule_policy),
+            async_scheduling: c.engine.async_scheduling,
+            long_prefill_token_threshold: c.engine.long_prefill_token_threshold as usize,
             ..Default::default()
         },
         &m.name,
@@ -645,6 +671,9 @@ fn runtime_from(
                     enable_mixed_chunk: c.engine.enable_mixed_chunk,
                     schedule_policy: sched_policy,
                     fixed_spec_block: is_fixed_model_spec,
+                    async_scheduling: c.engine.async_scheduling,
+                    spec_in_step: c.engine.spec_in_step,
+                    long_prefill_token_threshold: c.engine.long_prefill_token_threshold as usize,
                 },
                 &format!("{}-{i}", m.name),
             )

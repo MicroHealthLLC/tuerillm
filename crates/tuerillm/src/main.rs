@@ -169,9 +169,18 @@ pub struct ServeArgs {
     /// SGLang alias: allow prefill chunks in the same step as active decodes
     #[arg(long = "enable-mixed-chunk")]
     pub enable_mixed_chunk: bool,
-    /// SGLang / vLLM queue scheduling policy (`fair`, `fcfs`, `lpm`)
-    #[arg(long = "schedule-policy")]
+    /// SGLang / vLLM queue scheduling policy (`fair`, `fcfs`, `lpm`; `--schedule-policy` / `--scheduling-policy`)
+    #[arg(long = "schedule-policy", visible_alias = "scheduling-policy")]
     pub schedule_policy: Option<String>,
+    /// vLLM `--async-scheduling` / SGLang overlap scheduler: prepare step N+1 on the CPU while the GPU runs step N
+    #[arg(long = "async-scheduling", visible_alias = "enable-overlap-schedule")]
+    pub async_scheduling: bool,
+    /// Disable overlap scheduling (`--no-async-scheduling` / SGLang `--disable-overlap-schedule`)
+    #[arg(long = "no-async-scheduling", visible_alias = "disable-overlap-schedule")]
+    pub no_async_scheduling: bool,
+    /// vLLM `--long-prefill-token-threshold`: max prefill tokens per prompt per step while others decode (`0` = auto)
+    #[arg(long = "long-prefill-token-threshold")]
+    pub long_prefill_token_threshold: Option<u32>,
     /// KV cache dtype (`auto`, `f16`/`fp16`, `bf16`, `fp8`/`fp8_e4m3`)
     #[arg(long = "kv-cache-dtype")]
     pub kv_cache_dtype: Option<String>,
@@ -199,6 +208,9 @@ pub struct ServeArgs {
     /// SGLang / vLLM alias: largest decode batch size captured into CUDA graphs (`--cuda-graph-max-bs`)
     #[arg(long = "cuda-graph-max-bs", visible_alias = "max-seq-len-to-capture")]
     pub cuda_graph_max_bs: Option<u32>,
+    /// vLLM `--cuda-graph-sizes` / SGLang `--cuda-graph-bs`: decode batch sizes to capture (`1 2 4 8` or `1,2,4,8`)
+    #[arg(long = "cuda-graph-sizes", visible_aliases = ["cuda-graph-bs", "cuda-graph-batch-sizes"], num_args = 1.., value_delimiter = ',')]
+    pub cuda_graph_sizes: Vec<u32>,
     /// Tensor-parallel collective strategy (`auto`, `shm`, `host`, `p2p`, `ring`, `off`)
     #[arg(long = "allreduce-strategy")]
     pub allreduce_strategy: Option<String>,
@@ -220,6 +232,12 @@ pub struct ServeArgs {
     /// Largest concurrent decode batch size that runs speculative rounds (`--spec-max-batch`)
     #[arg(long = "spec-max-batch")]
     pub spec_max_batch: Option<u32>,
+    /// Run batched speculative decoding inside the scheduler step (vLLM V1 style; `--spec-in-step`)
+    #[arg(long = "spec-in-step")]
+    pub spec_in_step: bool,
+    /// Run batched speculative decoding as extra rounds after a plain decode step (legacy)
+    #[arg(long = "no-spec-in-step")]
+    pub no_spec_in_step: bool,
     /// Optional Jinja chat template file override (`--chat-template`)
     #[arg(long = "chat-template")]
     pub chat_template: Option<PathBuf>,
@@ -431,4 +449,49 @@ fn main() -> Result<()> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_is_consistent_and_parses_vllm_sglang_engine_flags() {
+        // `serve` only: `bench --concurrency -c` clashes with the global `--config -c` (pre-existing).
+        Cli::command().find_subcommand("serve").expect("serve subcommand").clone().debug_assert();
+        let cli = Cli::try_parse_from([
+            "tuerillm",
+            "serve",
+            "--async-scheduling",
+            "--cuda-graph-sizes",
+            "1",
+            "8",
+            "2",
+            "--long-prefill-token-threshold",
+            "256",
+            "--spec-in-step",
+            "--scheduling-policy",
+            "fcfs",
+            "--max-num-seqs",
+            "64",
+            "--max-num-batched-tokens",
+            "4096",
+            "--num-speculative-tokens",
+            "4",
+            "--gpu-memory-utilization",
+            "0.9",
+        ])
+        .unwrap();
+        let Some(Cmd::Serve(a)) = cli.cmd else { panic!("expected serve") };
+        assert!(a.async_scheduling && a.spec_in_step && !a.no_async_scheduling);
+        assert_eq!(a.cuda_graph_sizes, vec![1, 8, 2]);
+        assert_eq!(a.long_prefill_token_threshold, Some(256));
+        assert_eq!(a.schedule_policy.as_deref(), Some("fcfs"));
+        assert_eq!((a.max_num_seqs, a.max_num_batched_tokens, a.spec_tokens), (Some(64), Some(4096), Some(4)));
+        let cli = Cli::try_parse_from(["tuerillm", "serve", "--disable-overlap-schedule", "--cuda-graph-bs", "1,4,16"])
+            .unwrap();
+        let Some(Cmd::Serve(a)) = cli.cmd else { panic!("expected serve") };
+        assert!(a.no_async_scheduling);
+        assert_eq!(a.cuda_graph_sizes, vec![1, 4, 16]);
+    }
 }

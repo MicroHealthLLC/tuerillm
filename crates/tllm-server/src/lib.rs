@@ -375,7 +375,7 @@ async fn metrics(State(st): State<Arc<AppState>>) -> Response {
     );
     let _ =
         writeln!(o, "# TYPE tuerillm_uptime_seconds gauge\ntuerillm_uptime_seconds {}", st.started.elapsed().as_secs());
-    let metrics: [(&str, &str, StatFn); 10] = [
+    let metrics: [(&str, &str, StatFn); 13] = [
         ("tuerillm_running_sequences", "gauge", |s| s.running.load(Ordering::Relaxed)),
         ("tuerillm_waiting_sequences", "gauge", |s| s.waiting.load(Ordering::Relaxed)),
         ("tuerillm_prompt_tokens_total", "counter", |s| s.prompt_tokens.load(Ordering::Relaxed)),
@@ -386,6 +386,9 @@ async fn metrics(State(st): State<Arc<AppState>>) -> Response {
         ("tuerillm_kv_cache_usage_ratio", "gauge", |s| s.kv_usage_permille.load(Ordering::Relaxed)),
         ("tuerillm_spec_draft_tokens_total", "counter", |s| s.spec_drafted.load(Ordering::Relaxed)),
         ("tuerillm_spec_accepted_tokens_total", "counter", |s| s.spec_accepted.load(Ordering::Relaxed)),
+        ("tuerillm_async_steps_total", "counter", |s| s.async_steps.load(Ordering::Relaxed)),
+        ("tuerillm_async_overlapped_steps_total", "counter", |s| s.overlap_steps.load(Ordering::Relaxed)),
+        ("tuerillm_async_gpu_gap_microseconds_total", "counter", |s| s.gpu_gap_us.load(Ordering::Relaxed)),
     ];
     for (name, kind, f) in metrics {
         let _ = writeln!(o, "# TYPE {name} {kind}");
@@ -642,18 +645,28 @@ impl http_body::Body for GuardedBody {
 
 /// A model runtime on the deterministic mock backend (API dry runs, tests, CI).
 pub fn mock_runtime(name: &str, kind: ModelKind, replicas: usize) -> ModelRuntime {
-    use tllm_core::engine::{spawn, EngineOptions, MockBackend};
+    let opts = tllm_core::engine::EngineOptions {
+        max_batch_tokens: 8192,
+        max_seqs: 256,
+        prefix_cache: true,
+        ..Default::default()
+    };
+    mock_runtime_with(name, kind, replicas, opts)
+}
+
+/// [`mock_runtime`] with explicit engine options (e.g. async scheduling in tests).
+pub fn mock_runtime_with(
+    name: &str,
+    kind: ModelKind,
+    replicas: usize,
+    opts: tllm_core::engine::EngineOptions,
+) -> ModelRuntime {
+    use tllm_core::engine::{spawn, MockBackend};
     let tok = Tokenizer::bytes_only();
     let grammar_pieces = Arc::new(tok.grammar_pieces());
     let special_mask = Arc::new(tok.special_mask().to_vec());
     let reps = (0..replicas.max(1))
-        .map(|i| {
-            spawn(
-                Box::new(MockBackend::new(tok.vocab_size())),
-                EngineOptions { max_batch_tokens: 8192, max_seqs: 256, prefix_cache: true, ..Default::default() },
-                &format!("{name}-{i}"),
-            )
-        })
+        .map(|i| spawn(Box::new(MockBackend::new(tok.vocab_size())), opts, &format!("{name}-{i}")))
         .collect::<Vec<_>>();
     let max_context = reps[0].info.max_context;
     ModelRuntime {

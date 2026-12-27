@@ -43,6 +43,10 @@ pub struct LoadRequest<'a> {
     pub gpu_memory_fraction: f32,
     pub cuda_graphs: bool,
     pub cuda_graph_max_bs: usize,
+    /// Explicit decode batch sizes to capture into CUDA graphs (`--cuda-graph-sizes`; sorted,
+    /// deduplicated; empty = backend default buckets up to `cuda_graph_max_bs`). Backends that
+    /// bucket decode graphs should capture exactly these sizes and pad a batch up to the next one.
+    pub cuda_graph_batch_sizes: Vec<usize>,
     pub chunked_prefill_size: usize,
     pub allreduce_strategy: String,
 }

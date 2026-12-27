@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 use tllm_core::arch::ModelKind;
 use tllm_core::config::Config;
-use tllm_server::{build_state, mock_runtime, router};
+use tllm_server::{build_state, mock_runtime, mock_runtime_with, router};
 
 async fn serve(cfg: Config) -> String {
     let models = vec![mock_runtime("chat", ModelKind::Chat, 2), mock_runtime("embed", ModelKind::Embedding, 1)];
@@ -783,4 +783,69 @@ async fn ignore_eos_stop_usage_completions_stream_usage_and_jpeg_vision() {
         .unwrap();
     assert_eq!(vr["usage"]["completion_tokens"], 2);
     assert_eq!(seen_jpg.load(Ordering::Relaxed), 2);
+}
+
+/// Async (overlap) scheduling end to end: concurrent streamed and non-streamed completions are
+/// byte-identical to the synchronous engine, SSE chunks arrive in order, and usage is exact.
+#[tokio::test]
+async fn async_scheduling_streams_identically_over_http() {
+    async fn serve_with(async_scheduling: bool) -> String {
+        let opts = tllm_core::engine::EngineOptions {
+            max_batch_tokens: 64,
+            max_seqs: 8,
+            async_scheduling,
+            ..Default::default()
+        };
+        let mut cfg = Config::default();
+        cfg.server.default_model = "chat".into();
+        let st = build_state(cfg, vec![mock_runtime_with("chat", ModelKind::Chat, 1, opts)], None).unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, router(st)).await.unwrap() });
+        format!("http://{addr}")
+    }
+    async fn run(base: &str) -> Vec<String> {
+        let c = reqwest::Client::new();
+        let futs = (0..6).map(|i| {
+            let c = c.clone();
+            let base = base.to_string();
+            async move {
+                let body = json!({
+                    "messages": [{"role": "user", "content": format!("hello {i}")}],
+                    "max_tokens": 6 + i,
+                    "temperature": 0,
+                    "stream": i % 2 == 0,
+                    "stream_options": {"include_usage": true},
+                });
+                let r = c.post(format!("{base}/v1/chat/completions")).json(&body).send().await.unwrap();
+                if i % 2 == 1 {
+                    let v: Value = r.json().await.unwrap();
+                    assert_eq!(v["usage"]["completion_tokens"], 6 + i);
+                    return v["choices"][0]["message"]["content"].as_str().unwrap().to_string();
+                }
+                let text = r.text().await.unwrap();
+                let mut content = String::new();
+                let mut usage = None;
+                for line in text.lines().filter_map(|l| l.strip_prefix("data: ")) {
+                    if line == "[DONE]" {
+                        break;
+                    }
+                    let v: Value = serde_json::from_str(line).unwrap();
+                    if let Some(d) = v["choices"][0]["delta"]["content"].as_str() {
+                        content.push_str(d);
+                    }
+                    if v["usage"].is_object() {
+                        usage = Some(v["usage"]["completion_tokens"].clone());
+                    }
+                }
+                assert_eq!(usage, Some(json!(6 + i)));
+                content
+            }
+        });
+        futures_util::future::join_all(futs).await
+    }
+    let want = run(&serve_with(false).await).await;
+    let got = run(&serve_with(true).await).await;
+    assert_eq!(got, want);
+    assert!(want.iter().all(|s| !s.is_empty()));
 }

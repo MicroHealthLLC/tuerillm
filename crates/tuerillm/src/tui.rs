@@ -749,8 +749,10 @@ fn interactive_engine_flags(c: &mut Config, cfg_path: &Path) -> Result<()> {
                 }
             ),
             format!(
-                "📈 CUDA Graphs               : {}  (max batch captured: {})",
-                c.engine.cuda_graphs, c.engine.cuda_graph_max_bs
+                "📈 CUDA Graphs               : {}  (max batch captured: {} · sizes: {})",
+                c.engine.cuda_graphs,
+                c.engine.cuda_graph_max_bs,
+                if c.engine.cuda_graph_batch_sizes.is_empty() { "auto" } else { &c.engine.cuda_graph_batch_sizes }
             ),
             format!(
                 "⚙️  Batching & Prefill        : max_seqs={} · max_batch_tokens={} · chunk={}",
@@ -759,6 +761,18 @@ fn interactive_engine_flags(c: &mut Config, cfg_path: &Path) -> Result<()> {
             format!(
                 "🧭 Scheduler & TP Collectives : policy={} · mixed_chunk={} · allreduce={}",
                 c.engine.schedule_policy, c.engine.enable_mixed_chunk, c.engine.allreduce_strategy
+            ),
+            format!(
+                "⏩ Async / Overlap Scheduling : {}  (vLLM --async-scheduling: prep step N+1 while GPU runs N)",
+                c.engine.async_scheduling
+            ),
+            format!(
+                "🧪 Batched Spec In Step       : {}  (verify drafts inside the scheduler step at B>1)",
+                c.engine.spec_in_step
+            ),
+            format!(
+                "✂️  Long Prefill Threshold     : {}  (max prefill tokens per prompt per step; 0 = auto)",
+                c.engine.long_prefill_token_threshold
             ),
             "💾 Save & Return to Control Center".to_string(),
             "↩ Cancel (discard unsaved edits)".to_string(),
@@ -820,6 +834,14 @@ fn interactive_engine_flags(c: &mut Config, cfg_path: &Path) -> Result<()> {
                         .with_prompt("Largest decode batch size captured into CUDA graphs")
                         .default(c.engine.cuda_graph_max_bs)
                         .interact_text()?;
+                    c.engine.cuda_graph_batch_sizes = Input::<String>::with_theme(&theme())
+                        .with_prompt("Exact batch sizes to capture, e.g. 1,2,4,8,16,32 (empty = auto)")
+                        .default(c.engine.cuda_graph_batch_sizes.clone())
+                        .allow_empty(true)
+                        .validate_with(|s: &String| {
+                            tllm_core::config::parse_batch_sizes(s).map(|_| ()).map_err(|e| e.to_string())
+                        })
+                        .interact_text()?;
                 }
             }
             6 => {
@@ -857,6 +879,28 @@ fn interactive_engine_flags(c: &mut Config, cfg_path: &Path) -> Result<()> {
                 c.engine.allreduce_strategy = ars[ai].into();
             }
             8 => {
+                c.engine.async_scheduling = Confirm::with_theme(&theme())
+                    .with_prompt(
+                        "Enable async (overlap) scheduling? Pipelines plain steps; grammar/spec steps stay synchronous",
+                    )
+                    .default(c.engine.async_scheduling)
+                    .interact()?;
+            }
+            9 => {
+                c.engine.spec_in_step = Confirm::with_theme(&theme())
+                    .with_prompt(
+                        "Run batched speculative decoding inside the scheduler step (needs a batched-verify backend)?",
+                    )
+                    .default(c.engine.spec_in_step)
+                    .interact()?;
+            }
+            10 => {
+                c.engine.long_prefill_token_threshold = Input::with_theme(&theme())
+                    .with_prompt("Long prefill token threshold (0 = auto: max_batch_tokens/4, 512..2048)")
+                    .default(c.engine.long_prefill_token_threshold)
+                    .interact_text()?;
+            }
+            11 => {
                 write_atomic(cfg_path, &c.to_toml_string()?)?;
                 println!("✓ Saved engine tuning settings to {}", cfg_path.display());
                 break;

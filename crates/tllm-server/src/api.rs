@@ -116,6 +116,8 @@ pub async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
                         "cached_prompt_tokens": r.stats.cached_prompt_tokens.load(Relaxed),
                         "preemptions": r.stats.preemptions.load(Relaxed),
                         "steps": r.stats.steps.load(Relaxed),
+                        "async_steps": r.stats.async_steps.load(Relaxed),
+                        "async_overlapped_steps": r.stats.overlap_steps.load(Relaxed),
                     })
                 })
                 .collect();

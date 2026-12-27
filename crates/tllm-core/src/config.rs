@@ -202,6 +202,18 @@ pub struct EngineConfig {
     pub enable_mixed_chunk: bool,
     /// Queue admission policy: `fair` (tenant round-robin), `fcfs` (arrival order), or `lpm` (longest cached prefix).
     pub schedule_policy: String,
+    /// Overlap scheduling (`vLLM` `--async-scheduling`, `SGLang` overlap scheduler): schedule and
+    /// prepare step N+1 on the CPU while the GPU runs step N. Env `TLLM_ASYNC_SCHED` overrides.
+    pub async_scheduling: bool,
+    /// Run batched speculative decoding inside the scheduler step (`vLLM` V1) instead of as
+    /// extra rounds after a plain decode step. Env `TLLM_SPEC_IN_STEP` overrides.
+    pub spec_in_step: bool,
+    /// `vLLM` `--long-prefill-token-threshold`: max prefill tokens per prompt per step while others
+    /// decode or wait (`0` = auto: `max_batch_tokens / 4`, `512..=2048`).
+    pub long_prefill_token_threshold: u32,
+    /// Decode batch sizes captured into CUDA graphs, comma list (`vLLM` `--cuda-graph-sizes`,
+    /// `SGLang` `--cuda-graph-bs`); empty = backend default buckets up to `cuda_graph_max_bs`.
+    pub cuda_graph_batch_sizes: String,
     /// Tensor-parallel collective transport: `auto`, `shm`, `host`, `p2p`, `ring`, or `off`.
     pub allreduce_strategy: String,
     /// auto | tp | dp | ep | pp. auto: data-parallel replicas when a model fits on one
@@ -242,6 +254,10 @@ impl Default for EngineConfig {
             chunked_prefill_size: 4096,
             enable_mixed_chunk: true,
             schedule_policy: "fair".into(),
+            async_scheduling: false,
+            spec_in_step: false,
+            long_prefill_token_threshold: 0,
+            cuda_graph_batch_sizes: String::new(),
             allreduce_strategy: "auto".into(),
             parallel: "auto".into(),
             expert_offload: "auto".into(),
@@ -493,6 +509,12 @@ impl Config {
         }
         if !["fair", "fcfs", "lpm"].contains(&e.schedule_policy.to_ascii_lowercase().as_str()) {
             p.push("engine.schedule_policy must be fair, fcfs or lpm".into());
+        }
+        if parse_batch_sizes(&e.cuda_graph_batch_sizes).is_err() {
+            p.push(format!(
+                "engine.cuda_graph_batch_sizes = {:?} must be a comma list of positive integers",
+                e.cuda_graph_batch_sizes
+            ));
         }
         if !["auto", "shm", "host", "p2p", "ring", "off"].contains(&e.allreduce_strategy.to_ascii_lowercase().as_str())
         {
@@ -837,6 +859,22 @@ pub fn set_path(doc: &mut toml::Value, path: &str, value: toml::Value) -> Result
     unreachable!()
 }
 
+/// Parse a CUDA-graph batch-size list (`"1,2,4,8"`, spaces allowed; empty = none), sorted and
+/// deduplicated.
+pub fn parse_batch_sizes(s: &str) -> Result<Vec<u32>> {
+    let mut v = s
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|x| !x.is_empty())
+        .map(|x| match x.parse::<u32>() {
+            Ok(n) if n > 0 => Ok(n),
+            _ => anyhow::bail!("invalid batch size {x:?}"),
+        })
+        .collect::<Result<Vec<u32>>>()?;
+    v.sort_unstable();
+    v.dedup();
+    Ok(v)
+}
+
 /// Edit a config file in place: set a dotted key, type-checked against the defaults.
 /// Comments are not preserved (TOML round-trip); `config edit` is there for hand edits.
 pub fn file_set(path: &Path, key: &str, raw: &str) -> Result<()> {
@@ -932,6 +970,14 @@ pub fn key_help(path: &str) -> &'static str {
         "engine.chunked_prefill_size" => "Tokens per prefill forward slice (0 = backend default)",
         "engine.enable_mixed_chunk" => "Allow chunked prefill slices in the same step as active decodes",
         "engine.schedule_policy" => "Queue admission policy: fair (tenant round-robin), fcfs, or lpm (longest prefix)",
+        "engine.async_scheduling" => "Overlap scheduling: prepare step N+1 on the CPU while the GPU runs step N",
+        "engine.spec_in_step" => "Run batched speculative decoding inside the scheduler step (vLLM V1 style)",
+        "engine.long_prefill_token_threshold" => {
+            "Max prefill tokens per prompt per step while others decode (0 = auto)"
+        }
+        "engine.cuda_graph_batch_sizes" => {
+            "Decode batch sizes captured into CUDA graphs, e.g. \"1,2,4,8,16,32\" (empty = auto)"
+        }
         "engine.allreduce_strategy" => "Tensor-parallel collective transport: auto, shm, host, p2p, ring, or off",
         "engine.parallel" => "Multi-GPU layout: auto, tp, dp, ep, pp",
         "engine.expert_offload" => "Keep cold MoE experts in host RAM when VRAM is short: auto, on, off",
