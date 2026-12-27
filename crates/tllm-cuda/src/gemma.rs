@@ -372,26 +372,8 @@ fn compute_ple_into(
         ple_embd.gather(k, tok_buf, ids_dev, m)?;
         k.scale(tok_buf, tok_scale, total_ple as u32)?;
         k.add_assign(proj_buf, tok_buf, total_ple as u32)?;
-        if t_n <= 16 {
-            for il in 0..nl {
-                for ti in 0..t_n {
-                    let src = (ti * nl + il) * np;
-                    s.memcpy_dtod(
-                        &proj_buf.slice(src..src + np),
-                        &mut out_layers[il].slice_mut(ti * np..(ti + 1) * np),
-                    )?;
-                }
-            }
-        } else {
-            let proj_host = s.clone_dtoh(proj_buf)?;
-            let mut layer_h = vec![0.0f32; t_n * np];
-            for il in 0..nl {
-                for ti in 0..t_n {
-                    let src = (ti * nl + il) * np;
-                    layer_h[ti * np..(ti + 1) * np].copy_from_slice(&proj_host[src..src + np]);
-                }
-                s.memcpy_htod(&layer_h, &mut out_layers[il].slice_mut(0..t_n * np))?;
-            }
+        for (il, out_l) in out_layers.iter_mut().enumerate().take(nl) {
+            k.ple_extract_layer(out_l, proj_buf, m, nl as u32, np as u32, il as u32)?;
         }
         return Ok(());
     }

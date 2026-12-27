@@ -302,17 +302,22 @@ impl PixtralVisionTower {
         let out_py = n_py / mg;
         let n_merged = out_px * out_py;
         let merged_dev = if let Some(pm) = &self.patch_merger {
+            // Match `Mistral3PatchMerger` (`torch.nn.functional.unfold` on `[1, d, n_py, n_px]`):
+            // channel `c` (`0..d`) is the outer axis and spatial `(dy, dx)` (`0..mg*mg`) is inner!
             let x_host = self.s.clone_dtoh(&x)?;
-            let mut cat = vec![0.0f32; n_merged * mg * mg * d];
+            let mg2 = mg * mg;
+            let row_len = d * mg2;
+            let mut cat = vec![0.0f32; n_merged * row_len];
             for oy in 0..out_py {
                 for ox in 0..out_px {
-                    let cell = oy * out_px + ox;
+                    let cell_base = (oy * out_px + ox) * row_len;
                     let mut sub = 0usize;
                     for dy in 0..mg {
                         for dx in 0..mg {
-                            let src_tok = (oy * mg + dy) * n_px + (ox * mg + dx);
-                            let dst_off = (cell * mg * mg + sub) * d;
-                            cat[dst_off..dst_off + d].copy_from_slice(&x_host[src_tok * d..(src_tok + 1) * d]);
+                            let src_row = &x_host[((oy * mg + dy) * n_px + (ox * mg + dx)) * d..][..d];
+                            for (c, &val) in src_row.iter().enumerate() {
+                                cat[cell_base + c * mg2 + sub] = val;
+                            }
                             sub += 1;
                         }
                     }
@@ -335,7 +340,10 @@ impl PixtralVisionTower {
         if let Some(b1) = &self.mm1_bias {
             self.k.bias_add_rows(&mut h1, b1, n_merged as u32, self.mm1.n_out as u32)?;
         }
-        if self.use_silu_mm {
+        // Note: `clip.use_silu` in GGUF controls the ViT `v.blk.*` SwiGLU FFN above, whereas
+        // Pixtral/Mistral3's 2-layer `mm.1 -> mm.2` adapter uses GELU (`projector_gelu_tanh_approximate`)
+        // when `mm.patch_merger.weight` is present!
+        if self.use_silu_mm && self.patch_merger.is_none() {
             self.k.silu_inplace(&mut h1, (n_merged * self.mm1.n_out) as u32)?;
         } else {
             self.k.gelu_tanh_inplace(&mut h1, (n_merged * self.mm1.n_out) as u32)?;

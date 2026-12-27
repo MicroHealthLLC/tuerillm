@@ -12,6 +12,7 @@
 //! forward is in the per-arch backend. Correctness-first: TP=2 is implemented and tested; the
 //! all_reduce generalizes to N via a straightforward all-to-all but is validated at N=2.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
@@ -22,6 +23,74 @@ use crate::ptx::Kernels;
 /// `CU_EVENT_DISABLE_TIMING` (`0x2` in `cuda.h`): lightweight GPU-only synchronization event
 /// without timing hardware counter overhead.
 const CU_EVENT_DISABLE_TIMING: u32 = 0x2;
+/// `CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP` (`0x01 | 0x02` in `cuda.h`):
+/// page-locked host RAM mapped into every CUDA context's Unified Virtual Address space.
+const CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP: u32 = 0x01 | 0x02;
+/// 4-way ring buffer so consecutive PCIe shared-memory collectives never need a trailing `done` barrier.
+const SHM_RING_SLOTS: usize = 4;
+/// 524,288 `f32`s (`2 MiB`) per GPU per ring slot (`64 MiB` total host RAM at `TP8`), covering up to
+/// `m = 64, hidden = 8192` in one pass and striping larger prefills (`m = 2048`) cleanly with zero allocations.
+const SHM_SLOT_FLOATS: usize = 524_288;
+
+struct PinnedRingShm {
+    host_base: *mut core::ffi::c_void,
+    /// Device-mapped pointers `[slot][8]` (`0` for `g >= world`).
+    dev_ptrs: [[u64; 8]; SHM_RING_SLOTS],
+}
+
+// SAFETY: `host_base` is page-locked portable host memory accessed exclusively by GPU kernels
+// ordered by `TpEventBarrier`'s hardware `CUevent` ring; freed once on `Drop`.
+unsafe impl Send for PinnedRingShm {}
+unsafe impl Sync for PinnedRingShm {}
+
+impl PinnedRingShm {
+    fn allocate(ctxs: &[Arc<CudaContext>]) -> Option<Self> {
+        let w = ctxs.len();
+        if w <= 1 || w > 8 {
+            return None;
+        }
+        let slot_bytes = SHM_SLOT_FLOATS * core::mem::size_of::<f32>();
+        let total_bytes = SHM_RING_SLOTS * w * slot_bytes;
+        let mut host_base: *mut core::ffi::c_void = core::ptr::null_mut();
+        unsafe {
+            if cu::cuCtxSetCurrent(ctxs[0].cu_ctx()) != cu::CUresult::CUDA_SUCCESS {
+                return None;
+            }
+            if cu::cuMemHostAlloc(&mut host_base, total_bytes, CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP)
+                != cu::CUresult::CUDA_SUCCESS
+                || host_base.is_null()
+            {
+                return None;
+            }
+            core::ptr::write_bytes(host_base as *mut u8, 0, total_bytes);
+            let mut dev_ptrs = [[0u64; 8]; SHM_RING_SLOTS];
+            for (slot, slot_ptrs) in dev_ptrs.iter_mut().enumerate() {
+                for (g, dst_ptr) in slot_ptrs.iter_mut().enumerate().take(w) {
+                    let sub_host = (host_base as *mut u8).add((slot * w + g) * slot_bytes) as *mut core::ffi::c_void;
+                    let mut dptr: cu::CUdeviceptr = 0;
+                    if cu::cuCtxSetCurrent(ctxs[g].cu_ctx()) != cu::CUresult::CUDA_SUCCESS
+                        || cu::cuMemHostGetDevicePointer_v2(&mut dptr, sub_host, 0) != cu::CUresult::CUDA_SUCCESS
+                    {
+                        let _ = cu::cuMemFreeHost(host_base);
+                        return None;
+                    }
+                    *dst_ptr = dptr as u64;
+                }
+            }
+            Some(Self { host_base, dev_ptrs })
+        }
+    }
+}
+
+impl Drop for PinnedRingShm {
+    fn drop(&mut self) {
+        if !self.host_base.is_null() {
+            unsafe {
+                let _ = cu::cuMemFreeHost(self.host_base);
+            }
+        }
+    }
+}
 
 struct RawCudaEvent(cu::CUevent);
 
@@ -56,15 +125,19 @@ impl Drop for RawCudaEvent {
     }
 }
 
-/// Thread-safe (`Send + Sync`) GPU cross-stream event barrier across all GPUs in a [`TpGroup`].
+/// Thread-safe (`Send + Sync`) GPU cross-stream event barrier + PCIe zero-copy ring all-reduce
+/// across all GPUs in a [`TpGroup`].
 ///
-/// Replaces `cuStreamSynchronize()` CPU stalls during multi-GPU collectives (`all_reduce_sum`
-/// and multi-threaded `all_reduce_coop`) with pure device-side `cuEventRecord` + `cuStreamWaitEvent`.
+/// Replaces both `cuStreamSynchronize()` CPU stalls AND unsupported cross-PHB/NODE/SYS
+/// `cuMemcpyPeerAsync` driver fallbacks with device-mapped pinned host memory + pure `CUevent` sync.
 pub struct TpEventBarrier {
     ctxs: Vec<Arc<CudaContext>>,
     streams: Vec<Arc<CudaStream>>,
     ready: Vec<RawCudaEvent>,
     done: Vec<RawCudaEvent>,
+    ring_events: Vec<[RawCudaEvent; SHM_RING_SLOTS]>,
+    shm: Option<PinnedRingShm>,
+    per_rank_seq: Vec<AtomicUsize>,
 }
 
 impl TpEventBarrier {
@@ -72,11 +145,80 @@ impl TpEventBarrier {
         let w = ctxs.len();
         let mut ready = Vec::with_capacity(w);
         let mut done = Vec::with_capacity(w);
+        let mut ring_events = Vec::with_capacity(w);
+        let mut per_rank_seq = Vec::with_capacity(w);
         for ctx in ctxs {
             ready.push(RawCudaEvent::new_disable_timing(ctx)?);
             done.push(RawCudaEvent::new_disable_timing(ctx)?);
+            ring_events.push([
+                RawCudaEvent::new_disable_timing(ctx)?,
+                RawCudaEvent::new_disable_timing(ctx)?,
+                RawCudaEvent::new_disable_timing(ctx)?,
+                RawCudaEvent::new_disable_timing(ctx)?,
+            ]);
+            per_rank_seq.push(AtomicUsize::new(0));
         }
-        Ok(Self { ctxs: ctxs.to_vec(), streams: streams.to_vec(), ready, done })
+        let shm = PinnedRingShm::allocate(ctxs);
+        Ok(Self { ctxs: ctxs.to_vec(), streams: streams.to_vec(), ready, done, ring_events, shm, per_rank_seq })
+    }
+
+    #[inline]
+    pub fn has_shm(&self) -> bool {
+        self.shm.is_some()
+    }
+
+    /// Cooperative PCIe zero-copy ring all-reduce (sum in place on `own_buf[0..len]`) across `w`
+    /// worker threads. Eliminates `cuMemcpyPeerAsync` fallbacks on PHB/NODE/SYS topologies and
+    /// requires only ONE barrier + ONE fused read-sum kernel per stripe!
+    #[allow(clippy::too_many_arguments)]
+    pub fn all_reduce_shm_coop(
+        &self,
+        g: usize,
+        w: usize,
+        k: &Kernels,
+        s: &CudaStream,
+        own_buf: &mut CudaSlice<f32>,
+        len: u32,
+        barrier: &std::sync::Barrier,
+    ) -> Option<Result<()>> {
+        let shm = self.shm.as_ref()?;
+        if w <= 1 || len == 0 {
+            return Some(Ok(()));
+        }
+        let mut run = || -> Result<()> {
+            let total = len as usize;
+            let mut off = 0usize;
+            while off < total {
+                let chunk = (total - off).min(SHM_SLOT_FLOATS);
+                let slot = self.per_rank_seq[g].fetch_add(1, Ordering::Relaxed) & (SHM_RING_SLOTS - 1);
+                k.shm_write(shm.dev_ptrs[slot][g], own_buf, off as u32, chunk as u32)?;
+                unsafe {
+                    let _ = cu::cuCtxSetCurrent(self.ctxs[g].cu_ctx());
+                    let res = cu::cuEventRecord(self.ring_events[g][slot].0, s.cu_stream());
+                    if res != cu::CUresult::CUDA_SUCCESS {
+                        bail!("cuEventRecord(ring[{g}][{slot}]) failed: {:?}", res);
+                    }
+                }
+                barrier.wait();
+                unsafe {
+                    let _ = cu::cuCtxSetCurrent(self.ctxs[g].cu_ctx());
+                    let raw_s = s.cu_stream();
+                    for p in 0..w {
+                        if p == g {
+                            continue;
+                        }
+                        let res = cu::cuStreamWaitEvent(raw_s, self.ring_events[p][slot].0, 0);
+                        if res != cu::CUresult::CUDA_SUCCESS {
+                            bail!("cuStreamWaitEvent(stream[{g}] <- ring[{p}][{slot}]) failed: {:?}", res);
+                        }
+                    }
+                }
+                k.shm_allreduce_sum(own_buf, off as u32, &shm.dev_ptrs[slot], w as u32, chunk as u32)?;
+                off += chunk;
+            }
+            Ok(())
+        };
+        Some(run())
     }
 
     #[inline]

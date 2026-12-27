@@ -167,6 +167,12 @@ fn all_reduce_coop(
     if w <= 1 || len == 0 {
         return Ok(());
     }
+    {
+        let own = unsafe { &mut *cells[g].get() };
+        if let Some(res) = events.all_reduce_shm_coop(g, w, k, s, own, len, barrier) {
+            return res;
+        }
+    }
     let n = len as usize;
     events.record_ready_stream(g, s)?;
     barrier.wait();
@@ -377,9 +383,12 @@ impl PhaseCtx<'_> {
         }
         k.rms_norm_inplace(&mut b.q, &lw.q_norm, c.eps, (t_n * self.nqh_sh) as u32, hd as u32)?;
         k.rms_norm_inplace(&mut b.kbuf, &lw.k_norm, c.eps, (t_n * self.nkvh_sh) as u32, hd as u32)?;
-        // Muse-Glimmer uses NORM (interleaved 2i,2i+1) RoPE, not split-half NEOX.
-        k.rope(&mut b.q, &b.cos, &b.sin, m, self.nqh_sh as u32, hd as u32)?;
-        k.rope(&mut b.kbuf, &b.cos, &b.sin, m, self.nkvh_sh as u32, hd as u32)?;
+        // Muse-Glimmer uses iRoPE (`layer_rope_theta = 0` / NoPE on global `!is_swa` layers,
+        // NORM interleaved RoPE on sliding-window `is_swa` layers).
+        if c.is_swa[self.il] {
+            k.rope(&mut b.q, &b.cos, &b.sin, m, self.nqh_sh as u32, hd as u32)?;
+            k.rope(&mut b.kbuf, &b.cos, &b.sin, m, self.nkvh_sh as u32, hd as u32)?;
+        }
         Ok(())
     }
 

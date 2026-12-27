@@ -4955,4 +4955,801 @@ mod kernels {
             *x.add(idx) = alpha * *x.add(idx) + beta * *branch.add(idx);
         }
     }
+
+    // ==================================================================================
+    // PCIe Zero-Copy Host-Mapped Shared-Memory All-Reduce + On-GPU MoE + PLE Kernels
+    // ==================================================================================
+
+    /// Coalesced PCIe write-through from GPU `src[src_off .. src_off + n]` into device-mapped
+    /// pinned host slot `dst_u64` (`cuMemHostGetDevicePointer`), bypassing L2 write-back retention.
+    /// Launch `grid(n)`.
+    #[inline(always)]
+    unsafe fn ld_cv_f32(ptr: *const f32) -> f32 {
+        let bits: u32;
+        core::arch::asm!(
+            "ld.global.cv.b32 {out}, [{p}];",
+            out = out(reg32) bits,
+            p = in(reg64) ptr,
+            options(readonly, nostack),
+        );
+        f32::from_bits(bits)
+    }
+
+    #[inline(always)]
+    unsafe fn st_wt_f32(ptr: *mut f32, val: f32) {
+        core::arch::asm!(
+            "st.global.wt.b32 [{p}], {v};",
+            p = in(reg64) ptr,
+            v = in(reg32) val.to_bits(),
+            options(nostack),
+        );
+    }
+
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn shm_write_f32(dst_u64: u64, src: *const f32, src_off: u32, n: u32) {
+        let i = gid();
+        if i < n {
+            let dst = (dst_u64 as *mut f32).add(i as usize);
+            st_wt_f32(dst, *src.add((src_off + i) as usize));
+        }
+    }
+
+    /// Single-pass PCIe zero-copy all-reduce sum from up to 8 device-mapped pinned host buffers
+    /// `p0..p7` (`w` active ranks) directly into GPU `dst[dst_off .. dst_off + n]`.
+    /// Uses `ld.global.cv.b32` so cached sysmem lines in GPU L1/L2 are always invalidated on slot reuse.
+    /// Launch `grid(n)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn shm_allreduce_sum_f32(
+        dst: *mut f32,
+        dst_off: u32,
+        p0: u64,
+        p1: u64,
+        p2: u64,
+        p3: u64,
+        p4: u64,
+        p5: u64,
+        p6: u64,
+        p7: u64,
+        w: u32,
+        n: u32,
+    ) {
+        let i = gid();
+        if i >= n {
+            return;
+        }
+        let idx = i as usize;
+        let mut s = ld_cv_f32((p0 as *const f32).add(idx));
+        if w > 1 {
+            s += ld_cv_f32((p1 as *const f32).add(idx));
+        }
+        if w > 2 {
+            s += ld_cv_f32((p2 as *const f32).add(idx));
+        }
+        if w > 3 {
+            s += ld_cv_f32((p3 as *const f32).add(idx));
+        }
+        if w > 4 {
+            s += ld_cv_f32((p4 as *const f32).add(idx));
+        }
+        if w > 5 {
+            s += ld_cv_f32((p5 as *const f32).add(idx));
+        }
+        if w > 6 {
+            s += ld_cv_f32((p6 as *const f32).add(idx));
+        }
+        if w > 7 {
+            s += ld_cv_f32((p7 as *const f32).add(idx));
+        }
+        *dst.add(dst_off as usize + idx) = s;
+    }
+
+    /// Multi-row (`1 <= rows <= 8`) hardware INT8 `dp4a` GEMM for `Q8_0 (8)` and `MXFP4 (39)`
+    /// against `ActQ8`-quantized `x_act[rows, n_in / 32 * 40]`. Reads each weight row ONCE from VRAM
+    /// and fans `dp4a` across all `rows` concurrent decode sequences in registers!
+    /// Launch: `grid_rows(n_out)` (`block = 256`).
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gemm_dp4a_b8_f32(
+        y: *mut f32,
+        w: *const u8,
+        x_act: *const u8,
+        rows: u32,
+        n_in: u32,
+        n_out: u32,
+        ty: u32,
+    ) {
+        let o = _block_idx_x() as u32;
+        if o >= n_out || rows == 0 {
+            return;
+        }
+        let rm = rows.min(8) as usize;
+        let t = _thread_idx_x() as u32;
+        let wid = t >> 5;
+        let lane = t & 31;
+        let sub = lane >> 3;
+        let sub_lane = lane & 7;
+        let nblk = n_in >> 5;
+        let act_row_stride = (nblk as usize) * 40;
+        let mut acc = [0.0f32; 8];
+
+        if ty == 39 {
+            let wrow = w.add(o as usize * (nblk as usize) * 17);
+            let mut base_blk = wid * 4;
+            while base_blk < nblk {
+                let blk = base_blk + sub;
+                let (w4, dw) = if blk < nblk {
+                    let wblk = wrow.add(blk as usize * 17);
+                    let qs = wblk.add(1);
+                    let packed = if sub_lane < 4 {
+                        let off = sub_lane as usize * 4;
+                        pack4_i8(
+                            math::MXFP4_X2_I8[(*qs.add(off) & 0x0f) as usize],
+                            math::MXFP4_X2_I8[(*qs.add(off + 1) & 0x0f) as usize],
+                            math::MXFP4_X2_I8[(*qs.add(off + 2) & 0x0f) as usize],
+                            math::MXFP4_X2_I8[(*qs.add(off + 3) & 0x0f) as usize],
+                        )
+                    } else {
+                        let off = (sub_lane as usize - 4) * 4;
+                        pack4_i8(
+                            math::MXFP4_X2_I8[(*qs.add(off) >> 4) as usize],
+                            math::MXFP4_X2_I8[(*qs.add(off + 1) >> 4) as usize],
+                            math::MXFP4_X2_I8[(*qs.add(off + 2) >> 4) as usize],
+                            math::MXFP4_X2_I8[(*qs.add(off + 3) >> 4) as usize],
+                        )
+                    };
+                    let d = if sub_lane == 0 { 0.5 * math::e8m0_to_f32(*wblk) } else { 0.0 };
+                    (packed, d)
+                } else {
+                    (0, 0.0)
+                };
+                let mut r = 0usize;
+                while r < rm {
+                    let xrow = x_act.add(r * act_row_stride);
+                    let dp = if blk < nblk {
+                        dp4a_s32(w4, pack4_u8(xrow.add(blk as usize * 40 + 8 + sub_lane as usize * 4)), 0)
+                    } else {
+                        0
+                    };
+                    let dp_blk = subwarp8_sum_i32(dp);
+                    if sub_lane == 0 && blk < nblk {
+                        let xblk = xrow.add(blk as usize * 40);
+                        let dx = f32::from_le_bytes([*xblk, *xblk.add(1), *xblk.add(2), *xblk.add(3)]);
+                        acc[r] += dw * dx * (dp_blk as f32);
+                    }
+                    r += 1;
+                }
+                base_blk += 32;
+            }
+        } else {
+            let wrow = w.add(o as usize * (nblk as usize) * 34);
+            let mut base_blk = wid * 4;
+            while base_blk < nblk {
+                let blk = base_blk + sub;
+                let (w4, dw) = if blk < nblk {
+                    let wblk = wrow.add(blk as usize * 34);
+                    let packed = pack4_u8(wblk.add(2 + sub_lane as usize * 4));
+                    let d = if sub_lane == 0 { math::f16_to_f32(*wblk, *wblk.add(1)) } else { 0.0 };
+                    (packed, d)
+                } else {
+                    (0, 0.0)
+                };
+                let mut r = 0usize;
+                while r < rm {
+                    let xrow = x_act.add(r * act_row_stride);
+                    let dp = if blk < nblk {
+                        dp4a_s32(w4, pack4_u8(xrow.add(blk as usize * 40 + 8 + sub_lane as usize * 4)), 0)
+                    } else {
+                        0
+                    };
+                    let dp_blk = subwarp8_sum_i32(dp);
+                    if sub_lane == 0 && blk < nblk {
+                        let xblk = xrow.add(blk as usize * 40);
+                        let dx = f32::from_le_bytes([*xblk, *xblk.add(1), *xblk.add(2), *xblk.add(3)]);
+                        acc[r] += dw * dx * (dp_blk as f32);
+                    }
+                    r += 1;
+                }
+                base_blk += 32;
+            }
+        }
+
+        let red = smem_f32();
+        let mut r = 0usize;
+        while r < rm {
+            let v = if sub_lane == 0 { acc[r] } else { 0.0 };
+            let wsum = warp_sum_f32(v);
+            if lane == 0 {
+                *red.add(r * 8 + wid as usize) = wsum;
+            }
+            r += 1;
+        }
+        _syncthreads();
+        if (t as usize) < rm {
+            let r = t as usize;
+            let mut tot = 0.0f32;
+            let mut i = 0usize;
+            while i < 8 {
+                tot += *red.add(r * 8 + i);
+                i += 1;
+            }
+            *y.add(r * (n_out as usize) + (o as usize)) = tot;
+        }
+    }
+
+    /// Extract layer `il` (`[t_n, n_ple]`) from `src` (`[t_n, n_layers, n_ple]`) on GPU.
+    /// Launch `grid(t_n * n_ple)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn ple_extract_layer_f32(
+        dst: *mut f32,
+        src: *const f32,
+        t_n: u32,
+        n_layers: u32,
+        n_ple: u32,
+        il: u32,
+    ) {
+        let i = gid();
+        let total = t_n * n_ple;
+        if i >= total {
+            return;
+        }
+        let ti = i / n_ple;
+        let d = i % n_ple;
+        let src_idx = ((ti * n_layers + il) * n_ple + d) as usize;
+        *dst.add(i as usize) = *src.add(src_idx);
+    }
+
+    /// Fused GDP output gate extraction + SiLU multiply:
+    /// `v_out[ti * gate_dim + d] *= silu(qkvg[ti * total_qkvg + conv_dim + d])`.
+    /// Launch `grid(t_n * gate_dim)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn gdp_gate_silu_mul_f32(
+        v_out: *mut f32,
+        qkvg: *const f32,
+        t_n: u32,
+        total_qkvg: u32,
+        conv_dim: u32,
+        gate_dim: u32,
+    ) {
+        let i = gid();
+        let total = t_n * gate_dim;
+        if i >= total {
+            return;
+        }
+        let ti = i / gate_dim;
+        let d = i % gate_dim;
+        let g = *qkvg.add((ti * total_qkvg + conv_dim + d) as usize);
+        let sg = g / (1.0 + math::expf(-g));
+        let dst = v_out.add(i as usize);
+        *dst *= sg;
+    }
+
+    /// Multiply each row `ti in 0..t_n` of `x[t_n, dim]` in place by `w[0..dim]`.
+    /// Launch `grid(t_n * dim)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn mul_rows_f32(x: *mut f32, w: *const f32, t_n: u32, dim: u32) {
+        let i = gid();
+        let total = t_n * dim;
+        if i < total {
+            let d = (i % dim) as usize;
+            let p = x.add(i as usize);
+            *p *= *w.add(d);
+        }
+    }
+
+    /// Copy strided sub-row `src[ti * src_stride + src_off .. + len]` -> `dst[ti * dst_stride + dst_off .. + len]`.
+    /// Launch `grid(t_n * len)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn strided_copy_rows_f32(
+        dst: *mut f32,
+        src: *const f32,
+        t_n: u32,
+        len: u32,
+        src_stride: u32,
+        src_off: u32,
+        dst_stride: u32,
+        dst_off: u32,
+    ) {
+        let i = gid();
+        let total = t_n * len;
+        if i >= total {
+            return;
+        }
+        let ti = i / len;
+        let c = i % len;
+        *dst.add((ti * dst_stride + dst_off + c) as usize) = *src.add((ti * src_stride + src_off + c) as usize);
+    }
+
+    /// On-GPU Mistral Large 5 (`NemoChonk`) MoE top-k router (`n_exp <= 1024`, `top_k <= 32`):
+    /// exact match to `route_nc_experts` (sigmoid or softmax, `"logit"` or `"score"` bias space,
+    /// deterministic lowest-index tie-break, optional normalization, and `routed_scale`).
+    /// Launch: `grid = (t_n, 1, 1), block = (256, 1, 1)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn moe_route_topk_f32(
+        top_ids: *mut u32,
+        top_weights: *mut f32,
+        logits: *const f32,
+        bias: *const f32,
+        t_n: u32,
+        n_exp: u32,
+        top_k: u32,
+        use_sigmoid: u32,
+        norm_weights: u32,
+        bias_on_logits: u32,
+        routed_scale: f32,
+    ) {
+        let ti = _block_idx_x() as usize;
+        if ti >= t_n as usize {
+            return;
+        }
+        let t = _thread_idx_x() as usize;
+        let bd = _block_dim_x() as usize;
+        let ne = (n_exp as usize).min(1024);
+        let tk = (top_k as usize).min(ne).min(32);
+        let has_bias = (bias as usize) != 0;
+
+        let sm = smem_f32(); // 2048 floats: [0..1024] = rank, [1024..2048] = raw_logit
+        let sm_rank = sm;
+        let sm_raw = sm.add(1024);
+        let row = logits.add(ti * (n_exp as usize));
+
+        let mut e = t;
+        while e < ne {
+            let l = *row.add(e);
+            let b = if has_bias { *bias.add(e) } else { 0.0 };
+            let rank = if use_sigmoid != 0 {
+                if bias_on_logits != 0 {
+                    l + b
+                } else {
+                    1.0 / (1.0 + math::expf(-l)) + b
+                }
+            } else {
+                l + b
+            };
+            *sm_rank.add(e) = rank;
+            *sm_raw.add(e) = l;
+            e += bd;
+        }
+        _syncthreads();
+
+        // Warp 0 selects `tk` winners with parallel 32-lane reductions (1024 / 32 = 32 iters/lane -> ~0.8 us!).
+        if t < 32 {
+            let lane = t;
+            let mut sel_ids = [0u32; 32];
+            let mut sel_raw = [0.0f32; 32];
+            let mut ki = 0usize;
+            while ki < tk {
+                let mut best_v = f32::NEG_INFINITY;
+                let mut best_i = u32::MAX;
+                let mut idx = lane;
+                while idx < ne {
+                    let rv = *sm_rank.add(idx);
+                    if rv > best_v || (rv == best_v && (idx as u32) < best_i) {
+                        best_v = rv;
+                        best_i = idx as u32;
+                    }
+                    idx += 32;
+                }
+                // Butterfly reduction across all 32 lanes preserving lowest-index tie-break.
+                let mut off = 16u32;
+                while off > 0 {
+                    let ov_bits: u32;
+                    let oi: u32;
+                    core::arch::asm!(
+                        "shfl.sync.bfly.b32 {ov}, {iv}, {d}, 0x1f, 0xffffffff;",
+                        "shfl.sync.bfly.b32 {oi}, {ii}, {d}, 0x1f, 0xffffffff;",
+                        ov = out(reg32) ov_bits,
+                        oi = out(reg32) oi,
+                        iv = in(reg32) best_v.to_bits(),
+                        ii = in(reg32) best_i,
+                        d = in(reg32) off,
+                    );
+                    let ov = f32::from_bits(ov_bits);
+                    if ov > best_v || (ov == best_v && oi < best_i) {
+                        best_v = ov;
+                        best_i = oi;
+                    }
+                    off >>= 1;
+                }
+                let win = if best_i < ne as u32 { best_i as usize } else { 0 };
+                sel_ids[ki] = win as u32;
+                sel_raw[ki] = *sm_raw.add(win);
+                if lane == 0 {
+                    *sm_rank.add(win) = f32::NEG_INFINITY;
+                }
+                core::arch::asm!("bar.warp.sync 0xffffffff;");
+                ki += 1;
+            }
+
+            if lane == 0 {
+                let out_id = top_ids.add(ti * tk);
+                let out_w = top_weights.add(ti * tk);
+                if use_sigmoid != 0 {
+                    let mut sum = 0.0f32;
+                    let mut k = 0usize;
+                    while k < tk {
+                        let w = 1.0 / (1.0 + math::expf(-sel_raw[k]));
+                        sel_raw[k] = w;
+                        sum += w;
+                        k += 1;
+                    }
+                    let inv = if norm_weights != 0 {
+                        let denom = if sum > 1e-12 { sum } else { 1e-12 };
+                        routed_scale / denom
+                    } else {
+                        routed_scale
+                    };
+                    let mut k = 0usize;
+                    while k < tk {
+                        *out_id.add(k) = sel_ids[k];
+                        *out_w.add(k) = sel_raw[k] * inv;
+                        k += 1;
+                    }
+                } else {
+                    let mut mx = f32::NEG_INFINITY;
+                    let mut k = 0usize;
+                    while k < tk {
+                        if sel_raw[k] > mx {
+                            mx = sel_raw[k];
+                        }
+                        k += 1;
+                    }
+                    let mut sum = 0.0f32;
+                    let mut k = 0usize;
+                    while k < tk {
+                        let w = math::expf(sel_raw[k] - mx);
+                        sel_raw[k] = w;
+                        sum += w;
+                        k += 1;
+                    }
+                    let inv = routed_scale / (if sum > 1e-12 { sum } else { 1e-12 });
+                    let mut k = 0usize;
+                    while k < tk {
+                        *out_id.add(k) = sel_ids[k];
+                        *out_w.add(k) = sel_raw[k] * inv;
+                        k += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cooperative 256-thread row dot product `<wrow, x_row>` using hardware INT8 `dp4a` for
+    /// `MXFP4 (39)` and `Q8_0 (8)` when `x_act_row != null` (`n_in % 32 == 0`), or scalar GGUF
+    /// fallback otherwise. Caller passes `red` (`>= 8` shared `f32`s) and returns total on `t == 0`.
+    #[inline(always)]
+    unsafe fn moe_dot_row_256(
+        wrow: *const u8,
+        x_row: *const f32,
+        x_act_row: *const u8,
+        n_in: u32,
+        ty: u32,
+        t: u32,
+        wid: u32,
+        lane: u32,
+        red: *mut f32,
+    ) -> f32 {
+        let sub = lane >> 3;
+        let sub_lane = lane & 7;
+        let nblk = n_in >> 5;
+        let has_act = (x_act_row as usize) != 0 && (n_in & 31) == 0;
+
+        if has_act && ty == 39 {
+            let mut acc = 0.0f32;
+            let mut base_blk = wid * 4;
+            while base_blk < nblk {
+                let blk = base_blk + sub;
+                let dp = if blk < nblk {
+                    let qs = wrow.add(blk as usize * 17 + 1);
+                    let w4 = if sub_lane < 4 {
+                        let off = sub_lane as usize * 4;
+                        pack4_i8(
+                            math::MXFP4_X2_I8[(*qs.add(off) & 0x0f) as usize],
+                            math::MXFP4_X2_I8[(*qs.add(off + 1) & 0x0f) as usize],
+                            math::MXFP4_X2_I8[(*qs.add(off + 2) & 0x0f) as usize],
+                            math::MXFP4_X2_I8[(*qs.add(off + 3) & 0x0f) as usize],
+                        )
+                    } else {
+                        let off = (sub_lane as usize - 4) * 4;
+                        pack4_i8(
+                            math::MXFP4_X2_I8[(*qs.add(off) >> 4) as usize],
+                            math::MXFP4_X2_I8[(*qs.add(off + 1) >> 4) as usize],
+                            math::MXFP4_X2_I8[(*qs.add(off + 2) >> 4) as usize],
+                            math::MXFP4_X2_I8[(*qs.add(off + 3) >> 4) as usize],
+                        )
+                    };
+                    let xb = x_act_row.add(blk as usize * 40 + 8 + sub_lane as usize * 4);
+                    dp4a_s32(w4, pack4_u8(xb), 0)
+                } else {
+                    0
+                };
+                let dp_blk = subwarp8_sum_i32(dp);
+                if sub_lane == 0 && blk < nblk {
+                    let wblk = wrow.add(blk as usize * 17);
+                    let xblk = x_act_row.add(blk as usize * 40);
+                    let dw = 0.5 * math::e8m0_to_f32(*wblk);
+                    let dx = f32::from_le_bytes([*xblk, *xblk.add(1), *xblk.add(2), *xblk.add(3)]);
+                    acc += dw * dx * (dp_blk as f32);
+                }
+                base_blk += 32;
+            }
+            let v = if sub_lane == 0 { acc } else { 0.0 };
+            let wsum = warp_sum_f32(v);
+            if lane == 0 {
+                *red.add(wid as usize) = wsum;
+            }
+            _syncthreads();
+            let mut tot = 0.0f32;
+            if t == 0 {
+                let mut i = 0usize;
+                while i < 8 {
+                    tot += *red.add(i);
+                    i += 1;
+                }
+            }
+            return tot;
+        }
+
+        if has_act && ty == 8 {
+            let mut acc = 0.0f32;
+            let mut base_blk = wid * 4;
+            while base_blk < nblk {
+                let blk = base_blk + sub;
+                let dp = if blk < nblk {
+                    let wb = wrow.add(blk as usize * 34 + 2 + sub_lane as usize * 4);
+                    let xb = x_act_row.add(blk as usize * 40 + 8 + sub_lane as usize * 4);
+                    dp4a_s32(pack4_u8(wb), pack4_u8(xb), 0)
+                } else {
+                    0
+                };
+                let dp_blk = subwarp8_sum_i32(dp);
+                if sub_lane == 0 && blk < nblk {
+                    let wblk = wrow.add(blk as usize * 34);
+                    let xblk = x_act_row.add(blk as usize * 40);
+                    let dw = math::f16_to_f32(*wblk, *wblk.add(1));
+                    let dx = f32::from_le_bytes([*xblk, *xblk.add(1), *xblk.add(2), *xblk.add(3)]);
+                    acc += dw * dx * (dp_blk as f32);
+                }
+                base_blk += 32;
+            }
+            let v = if sub_lane == 0 { acc } else { 0.0 };
+            let wsum = warp_sum_f32(v);
+            if lane == 0 {
+                *red.add(wid as usize) = wsum;
+            }
+            _syncthreads();
+            let mut tot = 0.0f32;
+            if t == 0 {
+                let mut i = 0usize;
+                while i < 8 {
+                    tot += *red.add(i);
+                    i += 1;
+                }
+            }
+            return tot;
+        }
+
+        let mut acc = 0.0f32;
+        let mut e = t;
+        while e < n_in {
+            acc += math::dequant_gguf_elem(wrow, e as usize, ty) * *x_row.add(e as usize);
+            e += 256;
+        }
+        let wsum = warp_sum_f32(acc);
+        if lane == 0 {
+            *red.add(wid as usize) = wsum;
+        }
+        _syncthreads();
+        let mut tot = 0.0f32;
+        if t == 0 {
+            let mut i = 0usize;
+            while i < 8 {
+                tot += *red.add(i);
+                i += 1;
+            }
+        }
+        tot
+    }
+
+    /// On-GPU sharded MoE stage 1 (`up` + optional `gate` + `silu`/`sqrelu` activation) for all
+    /// `(ti, k_slot)` pairs in `[0..t_n * top_k)`. Non-local experts exit immediately on instruction 3!
+    /// Launch: `grid = (n_ff, t_n * top_k, 1), block = (256, 1, 1)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn moe_sharded_up_act_f32(
+        inter_out: *mut f32,
+        z_lat: *const f32,
+        z_lat_act: *const u8,
+        up_ptrs: *const u64,
+        gate_ptrs: *const u64,
+        top_ids: *const u32,
+        exp_start: u32,
+        exp_count: u32,
+        t_n: u32,
+        top_k: u32,
+        n_in: u32,
+        n_ff: u32,
+        up_ty: u32,
+        gate_ty: u32,
+        act_kind: u32,
+        sqrelu_clamp: f32,
+    ) {
+        let pair = _block_idx_y() as u32;
+        let o = _block_idx_x() as u32;
+        if pair >= t_n * top_k || o >= n_ff {
+            return;
+        }
+        let eid = *top_ids.add(pair as usize);
+        if eid < exp_start || eid >= exp_start + exp_count {
+            return;
+        }
+        let le = (eid - exp_start) as usize;
+        let ti = (pair / top_k) as usize;
+        let t = _thread_idx_x() as u32;
+        let wid = t >> 5;
+        let lane = t & 31;
+        let red = smem_f32();
+
+        let x_row = z_lat.add(ti * (n_in as usize));
+        let act_row =
+            if (z_lat_act as usize) != 0 { z_lat_act.add(ti * ((n_in as usize >> 5) * 40)) } else { core::ptr::null() };
+
+        let up_base = *up_ptrs.add(le) as *const u8;
+        let up_rb = math::gguf_row_bytes(n_in as usize, up_ty);
+        let up_v = moe_dot_row_256(up_base.add(o as usize * up_rb), x_row, act_row, n_in, up_ty, t, wid, lane, red);
+
+        let has_gate = (gate_ptrs as usize) != 0;
+        let final_v = if has_gate {
+            _syncthreads();
+            let g_base = *gate_ptrs.add(le) as *const u8;
+            let g_rb = math::gguf_row_bytes(n_in as usize, gate_ty);
+            let gv = moe_dot_row_256(g_base.add(o as usize * g_rb), x_row, act_row, n_in, gate_ty, t, wid, lane, red);
+            if t == 0 {
+                let ag = if act_kind == 2 {
+                    let r = if gv > 0.0 { gv } else { 0.0 };
+                    let sq = r * r;
+                    if sqrelu_clamp > 0.0 {
+                        math::softcap_one(sq, sqrelu_clamp)
+                    } else {
+                        sq
+                    }
+                } else {
+                    gv / (1.0 + math::expf(-gv))
+                };
+                ag * up_v
+            } else {
+                0.0
+            }
+        } else if t == 0 {
+            if act_kind == 2 {
+                let r = if up_v > 0.0 { up_v } else { 0.0 };
+                let sq = r * r;
+                if sqrelu_clamp > 0.0 {
+                    math::softcap_one(sq, sqrelu_clamp)
+                } else {
+                    sq
+                }
+            } else {
+                up_v / (1.0 + math::expf(-up_v))
+            }
+        } else {
+            0.0
+        };
+
+        if t == 0 {
+            *inter_out.add(pair as usize * (n_ff as usize) + (o as usize)) = final_v;
+        }
+    }
+
+    /// Quantize `inter[pair, 0..n_ff]` to `ActQ8` ONLY for pairs whose `top_ids[pair]` is local!
+    /// Launch: `grid = (ceil((n_ff / 32) / 8), t_n * top_k, 1), block = (256, 1, 1)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn moe_quantize_inter_q8_f32(
+        out_act: *mut u8,
+        inter: *const f32,
+        top_ids: *const u32,
+        exp_start: u32,
+        exp_count: u32,
+        n_pairs: u32,
+        n_ff: u32,
+    ) {
+        let pair = _block_idx_y() as u32;
+        if pair >= n_pairs {
+            return;
+        }
+        let eid = *top_ids.add(pair as usize);
+        if eid < exp_start || eid >= exp_start + exp_count {
+            return;
+        }
+        let t = _thread_idx_x() as u32;
+        let wid = t >> 5;
+        let lane = t & 31;
+        let nblk_row = n_ff >> 5;
+        let blk = _block_idx_x() as u32 * 8 + wid;
+        if blk >= nblk_row {
+            return;
+        }
+        let v = *inter.add(pair as usize * (n_ff as usize) + (blk * 32 + lane) as usize);
+        let av = if v < 0.0 { -v } else { v };
+        let amax = warp_max_f32(av);
+        let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+        let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        let sc = v * id;
+        let mut qi = if sc >= 0.0 { (sc + 0.5) as i32 } else { (sc - 0.5) as i32 };
+        if qi > 127 {
+            qi = 127;
+        } else if qi < -127 {
+            qi = -127;
+        }
+        let sum_q = warp_sum_i32(qi);
+        let dst = out_act.add((pair as usize * (nblk_row as usize) + (blk as usize)) * 40);
+        if lane == 0 {
+            let db = d.to_le_bytes();
+            let sb = sum_q.to_le_bytes();
+            *dst = db[0];
+            *dst.add(1) = db[1];
+            *dst.add(2) = db[2];
+            *dst.add(3) = db[3];
+            *dst.add(4) = sb[0];
+            *dst.add(5) = sb[1];
+            *dst.add(6) = sb[2];
+            *dst.add(7) = sb[3];
+        }
+        *dst.add(8 + lane as usize) = (qi as i8) as u8;
+    }
+
+    /// On-GPU sharded MoE stage 2 (`down` projection + weighted `atom.global.add.f32` into `lat_out`).
+    /// Launch: `grid = (n_out, t_n * top_k, 1), block = (256, 1, 1)`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn moe_sharded_down_accum_f32(
+        lat_out: *mut f32,
+        inter_in: *const f32,
+        inter_act: *const u8,
+        down_ptrs: *const u64,
+        top_ids: *const u32,
+        top_weights: *const f32,
+        exp_start: u32,
+        exp_count: u32,
+        t_n: u32,
+        top_k: u32,
+        n_ff: u32,
+        n_out: u32,
+        down_ty: u32,
+    ) {
+        let pair = _block_idx_y() as u32;
+        let o = _block_idx_x() as u32;
+        if pair >= t_n * top_k || o >= n_out {
+            return;
+        }
+        let eid = *top_ids.add(pair as usize);
+        if eid < exp_start || eid >= exp_start + exp_count {
+            return;
+        }
+        let le = (eid - exp_start) as usize;
+        let ti = (pair / top_k) as usize;
+        let t = _thread_idx_x() as u32;
+        let wid = t >> 5;
+        let lane = t & 31;
+        let red = smem_f32();
+
+        let x_row = inter_in.add(pair as usize * (n_ff as usize));
+        let act_row = if (inter_act as usize) != 0 {
+            inter_act.add(pair as usize * ((n_ff as usize >> 5) * 40))
+        } else {
+            core::ptr::null()
+        };
+        let d_base = *down_ptrs.add(le) as *const u8;
+        let d_rb = math::gguf_row_bytes(n_ff as usize, down_ty);
+        let dot = moe_dot_row_256(d_base.add(o as usize * d_rb), x_row, act_row, n_ff, down_ty, t, wid, lane, red);
+
+        if t == 0 {
+            let w = *top_weights.add(pair as usize);
+            let contrib = dot * w;
+            let dst = lat_out.add(ti * (n_out as usize) + (o as usize));
+            let _old: f32;
+            core::arch::asm!(
+                "atom.global.add.f32 {old}, [{ptr}], {val};",
+                old = out(reg32) _old,
+                ptr = in(reg64) dst,
+                val = in(reg32) contrib,
+            );
+        }
+    }
 }

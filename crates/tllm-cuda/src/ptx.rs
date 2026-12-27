@@ -96,6 +96,8 @@ pub struct Kernels {
     rms_norm_add: CudaFunction,
     /// Persistent split-K partials scratch (fixed pointer, so it is CUDA-graph-capture safe).
     partials: CudaSlice<f32>,
+    /// Persistent `ActQ8` scratch (`8 * (65536 / 32) * 40 = 640 KB`) for `2 <= m <= 8` `dp4a` GEMM.
+    act_b8: CudaSlice<u8>,
     gemm_mxfp4: CudaFunction,
     gemm_bf16: CudaFunction,
     gemm_bf16_tiled: CudaFunction,
@@ -158,6 +160,17 @@ pub struct Kernels {
     dsa_topk_select: CudaFunction,
     paged_attn_dsa_sparse: CudaFunction,
     hyper_connect_mix: CudaFunction,
+    shm_write: CudaFunction,
+    shm_allreduce_sum: CudaFunction,
+    gemm_dp4a_b8: CudaFunction,
+    ple_extract_layer: CudaFunction,
+    gdp_gate_silu_mul: CudaFunction,
+    mul_rows: CudaFunction,
+    strided_copy_rows: CudaFunction,
+    moe_route_topk: CudaFunction,
+    moe_sharded_up_act: CudaFunction,
+    moe_quantize_inter_q8: CudaFunction,
+    moe_sharded_down_accum: CudaFunction,
 }
 
 impl Kernels {
@@ -187,10 +200,12 @@ impl Kernels {
         let stream = ctx.default_stream();
         // Persistent split-K / Split-KV partials scratch (fixed pointer, capture-safe).
         let partials = stream.alloc_zeros::<f32>(PARTIALS_CAP)?;
+        let act_b8 = stream.alloc_zeros::<u8>(8 * (65536 / 32) * 40)?;
 
         Ok(Self {
             stream: stream.clone(),
             partials,
+            act_b8,
             add: f("add_f32")?,
             mul: f("mul_f32")?,
             add_assign: f("add_assign_f32")?,
@@ -276,6 +291,17 @@ impl Kernels {
             dsa_topk_select: f("dsa_topk_select_u32")?,
             paged_attn_dsa_sparse: f("paged_attn_dsa_sparse_f32")?,
             hyper_connect_mix: f("hyper_connect_mix_f32")?,
+            shm_write: f("shm_write_f32")?,
+            shm_allreduce_sum: f("shm_allreduce_sum_f32")?,
+            gemm_dp4a_b8: f("gemm_dp4a_b8_f32")?,
+            ple_extract_layer: f("ple_extract_layer_f32")?,
+            gdp_gate_silu_mul: f("gdp_gate_silu_mul_f32")?,
+            mul_rows: f("mul_rows_f32")?,
+            strided_copy_rows: f("strided_copy_rows_f32")?,
+            moe_route_topk: f("moe_route_topk_f32")?,
+            moe_sharded_up_act: f("moe_sharded_up_act_f32")?,
+            moe_quantize_inter_q8: f("moe_quantize_inter_q8_f32")?,
+            moe_sharded_down_accum: f("moe_sharded_down_accum_f32")?,
         })
     }
 
@@ -469,8 +495,25 @@ impl Kernels {
                 return Ok(());
             }
         }
-        // Small-m batched decode (`2 <= m <= 8` on `sm_80+`, `2 <= m <= 32` on `sm_75`):
-        // `gemm_q8_0_b8` reads each weight once (coalesced) and fans it into up to 8 rows.
+        // Small-m batched decode (`2 <= m <= 8` with `n_in % 32 == 0`): use hardware INT8 `dp4a`!
+        if (2..=8).contains(&m) && n_in.is_multiple_of(32) && n_in <= 65536 {
+            let n_blocks = m * (n_in / 32);
+            let q_cfg = LaunchConfig {
+                grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
+            lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
+            unsafe { lb_q.launch(q_cfg) }?;
+
+            let tid = tllm_gguf::GgmlType::Q8_0 as u32;
+            let mut lb = self.stream.launch_builder(&self.gemm_dp4a_b8);
+            lb.arg(y).arg(w).arg(&self.act_b8).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
+            unsafe { lb.launch(grid_rows(n_out)) }?;
+            return Ok(());
+        }
+        // Fallback small-m batched decode (`2 <= m <= 32` on `sm_75` or `n_in > 65536`):
         if (2..=32).contains(&m) {
             let mut row = 0u32;
             while row < m {
@@ -1292,6 +1335,23 @@ impl Kernels {
             }
         }
 
+        if (2..=8).contains(&m) && matches!(ty, Q8_0 | MXFP4) && n_in.is_multiple_of(32) && n_in <= 65536 {
+            let n_blocks = m * (n_in / 32);
+            let q_cfg = LaunchConfig {
+                grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
+            lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
+            unsafe { lb_q.launch(q_cfg) }?;
+
+            let mut lb = self.stream.launch_builder(&self.gemm_dp4a_b8);
+            lb.arg(y).arg(w).arg(&self.act_b8).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
+            unsafe { lb.launch(grid_rows(n_out)) }?;
+            return Ok(());
+        }
+
         if ty == Q8_0 && n_in % 32 == 0 && m <= 32 {
             return self.gemm_q8_0(y, w, x, m, n_in, n_out);
         }
@@ -1922,6 +1982,284 @@ impl Kernels {
         let mut lb = self.stream.launch_builder(&self.hyper_connect_mix);
         lb.arg(x).arg(branch).arg(&alpha).arg(&beta).arg(&n);
         unsafe { lb.launch(grid(n)) }?;
+        Ok(())
+    }
+
+    /// Coalesced PCIe write from GPU `src[src_off .. src_off + n]` into device-mapped pinned host slot `dst_u64`.
+    pub fn shm_write(&self, dst_u64: u64, src: &CudaSlice<f32>, src_off: u32, n: u32) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut lb = self.stream.launch_builder(&self.shm_write);
+        lb.arg(&dst_u64).arg(src).arg(&src_off).arg(&n);
+        unsafe { lb.launch(grid(n)) }?;
+        Ok(())
+    }
+
+    /// Single-pass PCIe zero-copy all-reduce sum from `ptrs[0..w]` (`w <= 8`) into `dst[dst_off .. dst_off + n]`.
+    pub fn shm_allreduce_sum(
+        &self,
+        dst: &mut CudaSlice<f32>,
+        dst_off: u32,
+        ptrs: &[u64; 8],
+        w: u32,
+        n: u32,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut lb = self.stream.launch_builder(&self.shm_allreduce_sum);
+        lb.arg(dst)
+            .arg(&dst_off)
+            .arg(&ptrs[0])
+            .arg(&ptrs[1])
+            .arg(&ptrs[2])
+            .arg(&ptrs[3])
+            .arg(&ptrs[4])
+            .arg(&ptrs[5])
+            .arg(&ptrs[6])
+            .arg(&ptrs[7])
+            .arg(&w)
+            .arg(&n);
+        unsafe { lb.launch(grid(n)) }?;
+        Ok(())
+    }
+
+    /// Extract layer `il` (`[t_n, n_ple]`) from `src` (`[t_n, n_layers, n_ple]`) on GPU.
+    pub fn ple_extract_layer(
+        &self,
+        dst: &mut CudaSlice<f32>,
+        src: &CudaSlice<f32>,
+        t_n: u32,
+        n_layers: u32,
+        n_ple: u32,
+        il: u32,
+    ) -> Result<()> {
+        let total = t_n * n_ple;
+        if total == 0 {
+            return Ok(());
+        }
+        let mut lb = self.stream.launch_builder(&self.ple_extract_layer);
+        lb.arg(dst).arg(src).arg(&t_n).arg(&n_layers).arg(&n_ple).arg(&il);
+        unsafe { lb.launch(grid(total)) }?;
+        Ok(())
+    }
+
+    /// Fused GDP output gate extraction + SiLU multiply (`v_out *= silu(qkvg[:, conv_dim..])`).
+    pub fn gdp_gate_silu_mul(
+        &self,
+        v_out: &mut CudaSlice<f32>,
+        qkvg: &CudaSlice<f32>,
+        t_n: u32,
+        total_qkvg: u32,
+        conv_dim: u32,
+        gate_dim: u32,
+    ) -> Result<()> {
+        let total = t_n * gate_dim;
+        if total == 0 {
+            return Ok(());
+        }
+        let mut lb = self.stream.launch_builder(&self.gdp_gate_silu_mul);
+        lb.arg(v_out).arg(qkvg).arg(&t_n).arg(&total_qkvg).arg(&conv_dim).arg(&gate_dim);
+        unsafe { lb.launch(grid(total)) }?;
+        Ok(())
+    }
+
+    /// Multiply each row of `x[t_n, dim]` in place by `w[0..dim]`.
+    pub fn mul_rows(&self, x: &mut CudaSlice<f32>, w: &CudaSlice<f32>, t_n: u32, dim: u32) -> Result<()> {
+        let total = t_n * dim;
+        if total == 0 {
+            return Ok(());
+        }
+        let mut lb = self.stream.launch_builder(&self.mul_rows);
+        lb.arg(x).arg(w).arg(&t_n).arg(&dim);
+        unsafe { lb.launch(grid(total)) }?;
+        Ok(())
+    }
+
+    /// Copy strided sub-row `src[ti * src_stride + src_off .. + len]` -> `dst[ti * dst_stride + dst_off .. + len]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn strided_copy_rows(
+        &self,
+        dst: &mut CudaSlice<f32>,
+        src: &CudaSlice<f32>,
+        t_n: u32,
+        len: u32,
+        src_stride: u32,
+        src_off: u32,
+        dst_stride: u32,
+        dst_off: u32,
+    ) -> Result<()> {
+        let total = t_n * len;
+        if total == 0 {
+            return Ok(());
+        }
+        let mut lb = self.stream.launch_builder(&self.strided_copy_rows);
+        lb.arg(dst).arg(src).arg(&t_n).arg(&len).arg(&src_stride).arg(&src_off).arg(&dst_stride).arg(&dst_off);
+        unsafe { lb.launch(grid(total)) }?;
+        Ok(())
+    }
+
+    /// On-GPU Mistral Large 5 (`NemoChonk`) MoE top-k router (`n_exp <= 1024`, `top_k <= 32`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_route_topk(
+        &self,
+        top_ids: &mut CudaSlice<u32>,
+        top_weights: &mut CudaSlice<f32>,
+        logits: &CudaSlice<f32>,
+        bias: Option<&CudaSlice<f32>>,
+        t_n: u32,
+        n_exp: u32,
+        top_k: u32,
+        use_sigmoid: bool,
+        norm_weights: bool,
+        bias_on_logits: bool,
+        routed_scale: f32,
+    ) -> Result<()> {
+        if t_n == 0 || top_k == 0 {
+            return Ok(());
+        }
+        let null_ptr: u64 = 0;
+        let us = u32::from(use_sigmoid);
+        let nw = u32::from(norm_weights);
+        let bol = u32::from(bias_on_logits);
+        let cfg = LaunchConfig { grid_dim: (t_n, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.moe_route_topk);
+        lb.arg(top_ids).arg(top_weights).arg(logits);
+        if let Some(b) = bias {
+            lb.arg(b);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(&t_n).arg(&n_exp).arg(&top_k).arg(&us).arg(&nw).arg(&bol).arg(&routed_scale);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// On-GPU sharded MoE stage 1 (`up` + optional `gate` + `silu`/`sqrelu`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_sharded_up_act(
+        &self,
+        inter_out: &mut CudaSlice<f32>,
+        z_lat: &CudaSlice<f32>,
+        z_lat_act: Option<&CudaSlice<u8>>,
+        up_ptrs: &CudaSlice<u64>,
+        gate_ptrs: Option<&CudaSlice<u64>>,
+        top_ids: &CudaSlice<u32>,
+        exp_start: u32,
+        exp_count: u32,
+        t_n: u32,
+        top_k: u32,
+        n_in: u32,
+        n_ff: u32,
+        up_ty: tllm_gguf::GgmlType,
+        gate_ty: tllm_gguf::GgmlType,
+        act_kind: u32,
+        sqrelu_clamp: f32,
+    ) -> Result<()> {
+        let pairs = t_n * top_k;
+        if pairs == 0 || n_ff == 0 || exp_count == 0 {
+            return Ok(());
+        }
+        let null_ptr: u64 = 0;
+        let ut = up_ty as u32;
+        let gt = gate_ty as u32;
+        let cfg = LaunchConfig { grid_dim: (n_ff, pairs, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.moe_sharded_up_act);
+        lb.arg(inter_out).arg(z_lat);
+        if let Some(act) = z_lat_act {
+            lb.arg(act);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(up_ptrs);
+        if let Some(gp) = gate_ptrs {
+            lb.arg(gp);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(top_ids)
+            .arg(&exp_start)
+            .arg(&exp_count)
+            .arg(&t_n)
+            .arg(&top_k)
+            .arg(&n_in)
+            .arg(&n_ff)
+            .arg(&ut)
+            .arg(&gt)
+            .arg(&act_kind)
+            .arg(&sqrelu_clamp);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Quantize `inter[pair, 0..n_ff]` to `ActQ8` ONLY for pairs whose `top_ids[pair]` is local!
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_quantize_inter_q8(
+        &self,
+        out_act: &mut CudaSlice<u8>,
+        inter: &CudaSlice<f32>,
+        top_ids: &CudaSlice<u32>,
+        exp_start: u32,
+        exp_count: u32,
+        n_pairs: u32,
+        n_ff: u32,
+    ) -> Result<()> {
+        if n_pairs == 0 || n_ff == 0 || exp_count == 0 {
+            return Ok(());
+        }
+        let blks_per_row = n_ff / 32;
+        let gx = blks_per_row.div_ceil(8).max(1);
+        let cfg = LaunchConfig { grid_dim: (gx, n_pairs, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.moe_quantize_inter_q8);
+        lb.arg(out_act).arg(inter).arg(top_ids).arg(&exp_start).arg(&exp_count).arg(&n_pairs).arg(&n_ff);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// On-GPU sharded MoE stage 2 (`down` projection + weighted `atom.global.add.f32` into `lat_out`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_sharded_down_accum(
+        &self,
+        lat_out: &mut CudaSlice<f32>,
+        inter_in: &CudaSlice<f32>,
+        inter_act: Option<&CudaSlice<u8>>,
+        down_ptrs: &CudaSlice<u64>,
+        top_ids: &CudaSlice<u32>,
+        top_weights: &CudaSlice<f32>,
+        exp_start: u32,
+        exp_count: u32,
+        t_n: u32,
+        top_k: u32,
+        n_ff: u32,
+        n_out: u32,
+        down_ty: tllm_gguf::GgmlType,
+    ) -> Result<()> {
+        let pairs = t_n * top_k;
+        if pairs == 0 || n_out == 0 || exp_count == 0 {
+            return Ok(());
+        }
+        let null_ptr: u64 = 0;
+        let dt = down_ty as u32;
+        let cfg = LaunchConfig { grid_dim: (n_out, pairs, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.moe_sharded_down_accum);
+        lb.arg(lat_out).arg(inter_in);
+        if let Some(act) = inter_act {
+            lb.arg(act);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(down_ptrs)
+            .arg(top_ids)
+            .arg(top_weights)
+            .arg(&exp_start)
+            .arg(&exp_count)
+            .arg(&t_n)
+            .arg(&top_k)
+            .arg(&n_ff)
+            .arg(&n_out)
+            .arg(&dt);
+        unsafe { lb.launch(cfg) }?;
         Ok(())
     }
 }

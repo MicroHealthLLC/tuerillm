@@ -523,7 +523,9 @@ pub async fn chat_completions(
     };
     if has_vision_groups {
         // Splice `n_soft` image placeholder tokens per image into the user messages & record offsets!
-        let soft_tok_str = ["<image_soft_token>", "[IMG]", "<|image_pad|>", "<image>"]
+        // Gemma 4 uses `<|image|>` wrapped in `<|image>...<image|>`; Gemma 3 uses `<image_soft_token>`
+        // wrapped in `<start_of_image>...<end_of_image>`; Mistral/Pixtral uses `[IMG]...[IMG_END]`.
+        let soft_tok_str = ["<|image|>", "<image_soft_token>", "[IMG]", "<|image_pad|>", "<image>"]
             .into_iter()
             .find(|&s| model.tokenizer.token_id(s).is_some());
         let mut group_iter = vision_soft_groups.iter();
@@ -535,13 +537,17 @@ pub async fn chat_completions(
                     for _ in &parsed.images {
                         if let Some(grp) = group_iter.next() {
                             if let Some(st_lit) = soft_tok_str {
-                                if model.tokenizer.token_id("<start_of_image>").is_some() {
+                                if st_lit == "<|image|>" && model.tokenizer.token_id("<|image>").is_some() {
+                                    expanded.push_str("<|image>");
+                                } else if model.tokenizer.token_id("<start_of_image>").is_some() {
                                     expanded.push_str("<start_of_image>");
                                 }
                                 for _ in 0..grp.len() {
                                     expanded.push_str(st_lit);
                                 }
-                                if model.tokenizer.token_id("<end_of_image>").is_some() {
+                                if st_lit == "<|image|>" && model.tokenizer.token_id("<image|>").is_some() {
+                                    expanded.push_str("<image|>");
+                                } else if model.tokenizer.token_id("<end_of_image>").is_some() {
                                     expanded.push_str("<end_of_image>");
                                 } else if st_lit == "[IMG]" && model.tokenizer.token_id("[IMG_END]").is_some() {
                                     expanded.push_str("[IMG_END]");

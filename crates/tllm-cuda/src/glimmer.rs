@@ -310,9 +310,12 @@ impl MuseGlimmerBackend {
             lw.wv.matmul(k, &mut vbuf, &normed, x_act.as_ref(), m)?;
             k.rms_norm_inplace(&mut q, &lw.q_norm, c.eps, (t_n * nql) as u32, hd as u32)?;
             k.rms_norm_inplace(&mut kbuf, &lw.k_norm, c.eps, (t_n * nkv) as u32, hd as u32)?;
-            // Muse-Glimmer uses NORM (interleaved 2i,2i+1) RoPE, not split-half NEOX.
-            k.rope(&mut q, &cos, &sin, m, nql as u32, hd as u32)?;
-            k.rope(&mut kbuf, &cos, &sin, m, nkv as u32, hd as u32)?;
+            // Muse-Glimmer uses iRoPE (`layer_rope_theta = 0` / NoPE on global `!swa` layers,
+            // NORM interleaved RoPE on sliding-window `swa` layers).
+            if swa {
+                k.rope(&mut q, &cos, &sin, m, nql as u32, hd as u32)?;
+                k.rope(&mut kbuf, &cos, &sin, m, nkv as u32, hd as u32)?;
+            }
 
             // append K/V into the cache at [pos0, total), then attend over the whole cache
             let off = pos0 * per;

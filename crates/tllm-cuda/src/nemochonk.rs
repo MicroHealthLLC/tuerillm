@@ -269,8 +269,23 @@ enum NcMixer {
 }
 
 enum NcExperts {
-    /// Expert-parallel resident shard owning global experts `[exp_start .. exp_start + up.len())`.
-    Sharded { exp_start: usize, gate: Option<Vec<QuantWeight>>, up: Vec<QuantWeight>, down: Vec<QuantWeight> },
+    /// Expert-parallel resident shard owning global experts `[exp_start .. exp_start + up.len())`,
+    /// with pre-uploaded device pointer tables for zero-CPU on-GPU `dp4a` routing & execution.
+    /// `gate` and `down` own the underlying `CudaSlice<u8>` allocations referenced by `*_ptrs_dev`.
+    Sharded {
+        exp_start: usize,
+        #[allow(dead_code)]
+        gate: Option<Vec<QuantWeight>>,
+        up: Vec<QuantWeight>,
+        #[allow(dead_code)]
+        down: Vec<QuantWeight>,
+        gate_ptrs_dev: Option<CudaSlice<u64>>,
+        up_ptrs_dev: CudaSlice<u64>,
+        down_ptrs_dev: CudaSlice<u64>,
+        gate_ty: tllm_gguf::GgmlType,
+        up_ty: tllm_gguf::GgmlType,
+        down_ty: tllm_gguf::GgmlType,
+    },
     /// Single-GPU Strata VRAM + Pinned-Host tiered expert bank.
     Tiered(ExpertBank),
 }
@@ -298,6 +313,7 @@ enum NcFfn {
         pre_exp_norm: Option<CudaSlice<f32>>,
         router: QuantWeight,
         router_bias: Option<Vec<f32>>,
+        router_bias_dev: Option<CudaSlice<f32>>,
         latent_down: Option<QuantWeight>, // replicated `[latent_dim, hidden]`
         routed_norm: Option<CudaSlice<f32>>,
         latent_up_sh: Option<QuantWeight>, // row-parallel `[hidden, latent_dim/W]`
@@ -352,6 +368,228 @@ fn dev_addr_f32(s: &CudaStream, sl: &CudaSlice<f32>) -> u64 {
     p
 }
 
+#[inline]
+fn dev_addr_u8(s: &CudaStream, sl: &CudaSlice<u8>) -> u64 {
+    let (p, _guard) = sl.device_ptr(s);
+    p
+}
+
+const MAX_WS_TOKENS: usize = 64;
+const MAX_MOE_MICRO_BATCH: usize = 64;
+
+/// Pre-allocated per-GPU workspace (`MAX_WS_TOKENS = 64` for persistent decode / MTP verify /
+/// `m = B` batch decode, or `t_n` for a prefill sub-chunk), eliminating all ~6,400 per-step
+/// `cuMemAlloc` / `cuMemFree` global driver locks!
+struct NcGpuWorkspace {
+    cap_rows: usize,
+    ids: CudaSlice<u32>,
+    x0: CudaSlice<f32>,
+    streams: Vec<CudaSlice<f32>>,
+    next_streams: Vec<CudaSlice<f32>>,
+    tmp: CudaSlice<f32>,
+    read_buf: CudaSlice<f32>,
+    normed: CudaSlice<f32>,
+    shortcut_buf: CudaSlice<f32>,
+    acc: CudaSlice<f32>,
+    recv: CudaSlice<f32>,
+    zero_buf: CudaSlice<f32>,
+    act_norm: Option<CudaSlice<u8>>,
+    act_a: Option<CudaSlice<u8>>,
+    act_b: Option<CudaSlice<u8>>,
+    // GDP scratch:
+    gdp_qkvg: CudaSlice<f32>,
+    gdp_ab: CudaSlice<f32>,
+    gdp_vout: CudaSlice<f32>,
+    // Attention + DSA Indexer scratch:
+    attn_q: CudaSlice<f32>,
+    attn_k: CudaSlice<f32>,
+    attn_v: CudaSlice<f32>,
+    attn_out: CudaSlice<f32>,
+    cos_dev: CudaSlice<f32>,
+    sin_dev: CudaSlice<f32>,
+    slots_dev: CudaSlice<u32>,
+    seq_lens_dev: CudaSlice<u32>,
+    btable_dev: CudaSlice<u32>,
+    idx_k_raw: CudaSlice<f32>,
+    idx_k_norm: CudaSlice<f32>,
+    idx_q_in: CudaSlice<f32>,
+    idx_q_all: CudaSlice<f32>,
+    idx_w_dev: CudaSlice<f32>,
+    idx_scores: CudaSlice<f32>,
+    dsa_sel_bufs: Vec<CudaSlice<u32>>,
+    dsa_sel_lens: Vec<Option<u32>>,
+    q_one: CudaSlice<f32>,
+    a_one: CudaSlice<f32>,
+    // FFN + On-GPU MoE scratch:
+    ffn_inter: CudaSlice<f32>,
+    ffn_up: CudaSlice<f32>,
+    moe_r_logits: CudaSlice<f32>,
+    moe_z_lat: CudaSlice<f32>,
+    moe_z_lat_act: CudaSlice<u8>,
+    moe_top_ids: CudaSlice<u32>,
+    moe_top_w: CudaSlice<f32>,
+    moe_inter: CudaSlice<f32>,
+    moe_inter_act: CudaSlice<u8>,
+    moe_lat_slice: CudaSlice<f32>,
+    moe_routed_part: CudaSlice<f32>,
+    // LM head + batched GDP pointers:
+    logits: CudaSlice<f32>,
+    best_ids: CudaSlice<u32>,
+    best_vals: CudaSlice<f32>,
+    last_x: CudaSlice<f32>,
+    last_tmp: CudaSlice<f32>,
+    last_n: CudaSlice<f32>,
+    batch_conv_ptrs: Vec<CudaSlice<u64>>,
+    batch_delta_ptrs: Vec<CudaSlice<u64>>,
+}
+
+impl NcGpuWorkspace {
+    fn allocate(
+        s: &Arc<CudaStream>,
+        cfg: &NemoChonkConfig,
+        layers: &[NcLayer],
+        world: usize,
+        vocab_sh: usize,
+        n_lin: usize,
+        rows: usize,
+    ) -> Result<Self> {
+        let r = rows.max(1);
+        let h = cfg.hidden.max(1);
+        let hc_cnt = cfg.hc_count.max(1);
+        let lat_dim = cfg.moe_latent_size.max(h);
+        let max_red = r * lat_dim;
+
+        let mut max_qkvg = 1usize;
+        let mut max_ab = 1usize;
+        let mut max_gate = 1usize;
+        let mut max_q = (cfg.n_q_heads / world.max(1)).max(1) * cfg.head_dim.max(1);
+        let mut max_kv = cfg.head_dim.max(1);
+        let mut max_ff = h;
+        let mut max_exp_ff = 256usize;
+        let mut max_lat_sh = (lat_dim / world.max(1)).max(32);
+
+        for lw in layers {
+            match &lw.mixer {
+                NcMixer::Gdp { nh_sh, num_hh, head_k, head_v, .. } => {
+                    let qd = nh_sh * head_k;
+                    let kd = num_hh * qd;
+                    let vd = num_hh * nh_sh * head_v;
+                    let gd = nh_sh * head_v;
+                    max_qkvg = max_qkvg.max(qd + kd + vd + gd);
+                    max_ab = max_ab.max(nh_sh + num_hh * nh_sh);
+                    max_gate = max_gate.max(gd);
+                }
+                NcMixer::Attention { nqh_sh, nkvh_sh, .. } => {
+                    max_q = max_q.max(nqh_sh * cfg.head_dim);
+                    max_kv = max_kv.max(nkvh_sh * cfg.head_dim);
+                }
+                NcMixer::LinearFallback { in_proj, .. } => {
+                    max_qkvg = max_qkvg.max(in_proj.n_out);
+                }
+            }
+            match &lw.ffn {
+                NcFfn::Dense { up, .. } => {
+                    max_ff = max_ff.max(up.n_out);
+                }
+                NcFfn::Moe { latent_col_count, experts, shared, .. } => {
+                    max_lat_sh = max_lat_sh.max(*latent_col_count);
+                    max_exp_ff = max_exp_ff.max(experts.expert_ff_dim());
+                    if let Some((_, su, _)) = shared {
+                        max_ff = max_ff.max(su.n_out);
+                    }
+                }
+                NcFfn::None => {}
+            }
+        }
+
+        let n_exp = cfg.n_experts.max(1);
+        let top_k = cfg.n_experts_used.clamp(1, n_exp);
+        let moe_batch = r.clamp(1, MAX_MOE_MICRO_BATCH);
+        let max_act_dim = h.max(max_q).max(max_ff).max(max_exp_ff).max(lat_dim).max(2 * h);
+        let act_bytes = max_act_dim.div_ceil(32).max(1) * 40;
+        let idx_dim = cfg.indexer_dim.max(1);
+        let idx_heads = cfg.indexer_heads.max(1);
+        let topk_cap = cfg.sparse_topk.max(1);
+        let rope_half = (cfg.rope_dim / 2).max(1);
+
+        let mut streams = Vec::with_capacity(hc_cnt);
+        let mut next_streams = Vec::with_capacity(hc_cnt);
+        for _ in 0..hc_cnt {
+            streams.push(s.alloc_zeros::<f32>(r * h)?);
+            next_streams.push(s.alloc_zeros::<f32>(r * h)?);
+        }
+        let mut dsa_sel_bufs = Vec::with_capacity(r);
+        for _ in 0..r {
+            dsa_sel_bufs.push(s.alloc_zeros::<u32>(topk_cap)?);
+        }
+        let mut batch_conv_ptrs = Vec::with_capacity(n_lin);
+        let mut batch_delta_ptrs = Vec::with_capacity(n_lin);
+        for _ in 0..n_lin {
+            batch_conv_ptrs.push(s.alloc_zeros::<u64>(r)?);
+            batch_delta_ptrs.push(s.alloc_zeros::<u64>(r)?);
+        }
+
+        Ok(Self {
+            cap_rows: r,
+            ids: s.alloc_zeros::<u32>(r)?,
+            x0: s.alloc_zeros::<f32>(r * h)?,
+            streams,
+            next_streams,
+            tmp: s.alloc_zeros::<f32>(r * h)?,
+            read_buf: s.alloc_zeros::<f32>(r * h)?,
+            normed: s.alloc_zeros::<f32>(r * h)?,
+            shortcut_buf: s.alloc_zeros::<f32>(r * h)?,
+            acc: s.alloc_zeros::<f32>(max_red)?,
+            recv: s.alloc_zeros::<f32>(max_red)?,
+            zero_buf: s.alloc_zeros::<f32>(max_red)?,
+            act_norm: Some(s.alloc_zeros::<u8>(act_bytes)?),
+            act_a: Some(s.alloc_zeros::<u8>(act_bytes)?),
+            act_b: Some(s.alloc_zeros::<u8>(act_bytes)?),
+            gdp_qkvg: s.alloc_zeros::<f32>(r * max_qkvg)?,
+            gdp_ab: s.alloc_zeros::<f32>(r * max_ab)?,
+            gdp_vout: s.alloc_zeros::<f32>(r * max_gate)?,
+            attn_q: s.alloc_zeros::<f32>(r * max_q)?,
+            attn_k: s.alloc_zeros::<f32>(r * max_kv)?,
+            attn_v: s.alloc_zeros::<f32>(r * max_kv)?,
+            attn_out: s.alloc_zeros::<f32>(r * max_q)?,
+            cos_dev: s.alloc_zeros::<f32>(r * rope_half)?,
+            sin_dev: s.alloc_zeros::<f32>(r * rope_half)?,
+            slots_dev: s.alloc_zeros::<u32>(r)?,
+            seq_lens_dev: s.alloc_zeros::<u32>(r)?,
+            btable_dev: s.alloc_zeros::<u32>(65_536)?,
+            idx_k_raw: s.alloc_zeros::<f32>(r * idx_dim)?,
+            idx_k_norm: s.alloc_zeros::<f32>(r * idx_dim)?,
+            idx_q_in: s.alloc_zeros::<f32>(r * h)?,
+            idx_q_all: s.alloc_zeros::<f32>(r * idx_heads * idx_dim)?,
+            idx_w_dev: s.alloc_zeros::<f32>(r * idx_heads)?,
+            idx_scores: s.alloc_zeros::<f32>(65_536)?,
+            dsa_sel_bufs,
+            dsa_sel_lens: vec![None; r],
+            q_one: s.alloc_zeros::<f32>(max_q)?,
+            a_one: s.alloc_zeros::<f32>(max_q)?,
+            ffn_inter: s.alloc_zeros::<f32>(r * max_ff)?,
+            ffn_up: s.alloc_zeros::<f32>(r * max_ff)?,
+            moe_r_logits: s.alloc_zeros::<f32>(r * n_exp)?,
+            moe_z_lat: s.alloc_zeros::<f32>(r * lat_dim)?,
+            moe_z_lat_act: s.alloc_zeros::<u8>(moe_batch * lat_dim.div_ceil(32).max(1) * 40)?,
+            moe_top_ids: s.alloc_zeros::<u32>(r * top_k)?,
+            moe_top_w: s.alloc_zeros::<f32>(r * top_k)?,
+            moe_inter: s.alloc_zeros::<f32>(moe_batch * top_k * max_exp_ff)?,
+            moe_inter_act: s.alloc_zeros::<u8>(moe_batch * top_k * max_exp_ff.div_ceil(32).max(1) * 40)?,
+            moe_lat_slice: s.alloc_zeros::<f32>(r * max_lat_sh)?,
+            moe_routed_part: s.alloc_zeros::<f32>(r * h)?,
+            logits: s.alloc_zeros::<f32>(r * vocab_sh.max(1))?,
+            best_ids: s.alloc_zeros::<u32>(r)?,
+            best_vals: s.alloc_zeros::<f32>(r)?,
+            last_x: s.alloc_zeros::<f32>(r.clamp(1, MTP_TAIL_WARMUP) * h)?,
+            last_tmp: s.alloc_zeros::<f32>(r.clamp(1, MTP_TAIL_WARMUP) * h)?,
+            last_n: s.alloc_zeros::<f32>(h)?,
+            batch_conv_ptrs,
+            batch_delta_ptrs,
+        })
+    }
+}
+
 /// Quantize a single-row (`m == 1`) `f32` activation `[dim]` into `ActQ8` (`(dim / 32) * 40` bytes)
 /// for hardware INT8 `dp4a` GEMV (`Q8_0`, `MXFP4`, `Q4_K`, `Q5_K`, `Q6_K`, `Q4_0`, `Q5_0`).
 #[inline]
@@ -389,6 +627,12 @@ fn all_reduce_coop(
 ) -> Result<()> {
     if w <= 1 || len == 0 {
         return Ok(());
+    }
+    {
+        let own = unsafe { &mut *cells[gi].get() };
+        if let Some(res) = tp_events.all_reduce_shm_coop(gi, w, k, s, own, len, barrier) {
+            return res;
+        }
     }
     let n = len as usize;
     tp_events.record_ready_stream(gi, s)?;
@@ -471,16 +715,20 @@ pub struct NemoChonkBackend {
     n_idx_layers: usize,
     pending_kv_opts: Option<NemoChonkLoadOpts>,
     img_break_emb: Option<Vec<f32>>,
-    token_embd: Vec<QuantWeight>,                       // replicated per GPU for fast gather
-    layers: Vec<Vec<NcLayer>>,                          // `[gpu][layer]`
-    hc_head_read: Vec<f32>,                             // `[hc_count]`
-    output_norm: Vec<CudaSlice<f32>>,                   // replicated per GPU
-    output: Vec<QuantWeight>,                           // col-parallel `[vocab/W, hidden]`
-    ones_head_v: Vec<CudaSlice<f32>>,                   // `[head_v]` (`64`) ones per GPU for grouped RMSNormGated
-    kv_pools: Vec<PagedKvPool>,                         // `[gpu]` (sized AFTER vision + MTP load)
-    dsa_idx_pools: Vec<Vec<CudaSlice<u8>>>,             // `[gpu][idx_slot]`
-    linear_conv_dims: Vec<usize>,                       // per `linear_slot` conv_dim on one GPU
-    linear_state_elems: Vec<usize>,                     // per `linear_slot` delta_state len on one GPU
+    token_embd: Vec<QuantWeight>,           // replicated per GPU for fast gather
+    layers: Vec<Vec<NcLayer>>,              // `[gpu][layer]`
+    hc_head_read: Vec<f32>,                 // `[hc_count]`
+    output_norm: Vec<CudaSlice<f32>>,       // replicated per GPU
+    output: Vec<QuantWeight>,               // col-parallel `[vocab/W, hidden]`
+    ones_head_v: Vec<CudaSlice<f32>>,       // `[head_v]` (`64`) ones per GPU for grouped RMSNormGated
+    kv_pools: Vec<PagedKvPool>,             // `[gpu]` (sized AFTER vision + MTP load)
+    dsa_idx_pools: Vec<Vec<CudaSlice<u8>>>, // `[gpu][idx_slot]`
+    ws: Vec<NcGpuWorkspace>,                // persistent zero-alloc workspace `[gpu]` (`<= 64` rows)
+    ws_o_cells: Vec<SyncCell>,
+    ws_d_cells: Vec<SyncCell>,
+    ws_lat_cells: Vec<SyncCell>,
+    linear_conv_dims: Vec<usize>,   // per `linear_slot` conv_dim on one GPU
+    linear_state_elems: Vec<usize>, // per `linear_slot` delta_state len on one GPU
     seq_states: HashMap<SeqId, Vec<GpuSeqLinearState>>, // `seq -> [gpu]`
     saved_gpu_states: HashMap<SeqId, Vec<GpuSavedLinearState>>,
     pending_verify: HashMap<SeqId, PendingVerify>,
@@ -956,6 +1204,30 @@ impl NemoChonkBackend {
             n_idx_layers,
         );
 
+        let lat_dim_ws = cfg.moe_latent_size.max(cfg.hidden);
+        let mut ws = Vec::with_capacity(world);
+        let mut ws_o_cells = Vec::with_capacity(world);
+        let mut ws_d_cells = Vec::with_capacity(world);
+        let mut ws_lat_cells = Vec::with_capacity(world);
+        for gi in 0..world {
+            unsafe {
+                let _ = cu::cuCtxSetCurrent(tp.ctxs[gi].cu_ctx());
+            }
+            let s = &tp.streams[gi];
+            ws.push(NcGpuWorkspace::allocate(
+                s,
+                &cfg,
+                &layers[gi],
+                world,
+                vocab_sh,
+                linear_conv_dims.len(),
+                MAX_WS_TOKENS,
+            )?);
+            ws_o_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_WS_TOKENS * cfg.hidden)?));
+            ws_d_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_WS_TOKENS * cfg.hidden)?));
+            ws_lat_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_WS_TOKENS * lat_dim_ws)?));
+        }
+
         Ok(Self {
             cfg,
             tp,
@@ -975,6 +1247,10 @@ impl NemoChonkBackend {
             ones_head_v,
             kv_pools: Vec::new(),
             dsa_idx_pools: Vec::new(),
+            ws,
+            ws_o_cells,
+            ws_d_cells,
+            ws_lat_cells,
             linear_conv_dims,
             linear_state_elems,
             seq_states: HashMap::new(),
@@ -1010,10 +1286,12 @@ impl NemoChonkBackend {
                 .transpose()?;
             let pre_exp_norm = load_opt_f32_vec(g, s, &format!("{p}.ffn_pre_exp_norm.weight"))?;
             let router = QuantWeight::load_2d(g, s, &format!("{p}.ffn_gate_inp.weight"), IsqMode::None)?;
-            let router_bias = g
-                .has_tensor(&format!("{p}.exp_probs_b.bias"))
-                .then(|| load_f32_vec(g, s, &format!("{p}.exp_probs_b.bias")).map(|x| x.1))
-                .transpose()?;
+            let (router_bias_dev, router_bias) = if g.has_tensor(&format!("{p}.exp_probs_b.bias")) {
+                let (d, v) = load_f32_vec(g, s, &format!("{p}.exp_probs_b.bias"))?;
+                (Some(d), Some(v))
+            } else {
+                (None, None)
+            };
             let latent_down = if let Some(ldh) = lat_down_host {
                 Some(ldh.upload(s)?)
             } else if g.has_tensor(&format!("{p}.ffn_latent_down.weight")) {
@@ -1070,7 +1348,32 @@ impl NemoChonkBackend {
                     exp_start,
                     exp_per_gpu,
                 )?;
-                NcExperts::Sharded { exp_start, gate, up, down }
+                let up_ty = up.first().map_or(tllm_gguf::GgmlType::F32, |w| w.ty);
+                let down_ty = down.first().map_or(tllm_gguf::GgmlType::F32, |w| w.ty);
+                let gate_ty = gate.as_ref().and_then(|gv| gv.first()).map_or(up_ty, |w| w.ty);
+                let up_ptrs: Vec<u64> = up.iter().map(|w| dev_addr_u8(s, &w.bytes)).collect();
+                let down_ptrs: Vec<u64> = down.iter().map(|w| dev_addr_u8(s, &w.bytes)).collect();
+                let gate_ptrs_dev = gate
+                    .as_ref()
+                    .map(|gv| {
+                        let gps: Vec<u64> = gv.iter().map(|w| dev_addr_u8(s, &w.bytes)).collect();
+                        s.clone_htod(&gps)
+                    })
+                    .transpose()?;
+                let up_ptrs_dev = s.clone_htod(&up_ptrs)?;
+                let down_ptrs_dev = s.clone_htod(&down_ptrs)?;
+                NcExperts::Sharded {
+                    exp_start,
+                    gate,
+                    up,
+                    down,
+                    gate_ptrs_dev,
+                    up_ptrs_dev,
+                    down_ptrs_dev,
+                    gate_ty,
+                    up_ty,
+                    down_ty,
+                }
             };
 
             let shared = if g.has_tensor(&format!("{p}.ffn_up_shexp.weight")) {
@@ -1095,6 +1398,7 @@ impl NemoChonkBackend {
                     pre_exp_norm,
                     router,
                     router_bias,
+                    router_bias_dev,
                     latent_down,
                     routed_norm,
                     latent_up_sh,
@@ -1592,6 +1896,9 @@ fn exec_gdp_tokens(
     wo: &QuantWeight,
     normed: &CudaSlice<f32>,
     normed_act: Option<&CudaSlice<u8>>,
+    qkvg_all: &mut CudaSlice<f32>,
+    ab_all: &mut CudaSlice<f32>,
+    all_v_out: &mut CudaSlice<f32>,
     act_scratch: &mut Option<CudaSlice<u8>>,
     o_part: &mut CudaSlice<f32>,
     t_n: usize,
@@ -1603,18 +1910,14 @@ fn exec_gdp_tokens(
     let gate_dim = nh_sh * head_v;
     let conv_dim = q_dim + k_dim + v_dim;
     let total_qkvg = conv_dim + gate_dim;
-    let ab_dim = nh_sh + num_hh * nh_sh;
 
-    let mut qkvg_all = s.alloc_zeros::<f32>(t_n * total_qkvg)?;
-    let mut ab_all = s.alloc_zeros::<f32>(t_n * ab_dim)?;
-    wqkv_gate.matmul(k, &mut qkvg_all, normed, normed_act, m)?;
-    w_ab.matmul(k, &mut ab_all, normed, normed_act, m)?;
+    wqkv_gate.matmul(k, qkvg_all, normed, normed_act, m)?;
+    w_ab.matmul(k, ab_all, normed, normed_act, m)?;
 
-    let mut all_v_out = s.alloc_zeros::<f32>(t_n * gate_dim)?;
     k.gdp_fused_tokens(
-        &mut all_v_out,
-        &qkvg_all,
-        &ab_all,
+        all_v_out,
+        qkvg_all,
+        ab_all,
         conv_w,
         conv_b,
         a_neg_exp_dev,
@@ -1631,49 +1934,26 @@ fn exec_gdp_tokens(
         batched_seqs,
     )?;
 
-    // Batched `RMSNormGated(group_size = head_v, norm_before_gate = False, activation = "silu")`
-    // over all `t_n` rows in 3 kernel launches (`out = rms_norm_per_head(v_out * silu(gate)) * ssm_norm`).
-    let mut gate_all = s.alloc_zeros::<f32>(t_n * gate_dim)?;
-    for ti in 0..t_n {
-        let src0 = ti * total_qkvg + conv_dim;
-        s.memcpy_dtod(
-            &qkvg_all.slice(src0..src0 + gate_dim),
-            &mut gate_all.slice_mut(ti * gate_dim..(ti + 1) * gate_dim),
-        )?;
-    }
-    k.silu_inplace(&mut gate_all, (t_n * gate_dim) as u32)?;
-    k.mul_assign(&mut all_v_out, &gate_all, (t_n * gate_dim) as u32)?;
+    // Fused `v_out *= silu(gate)` + grouped `RMSNormGated(group_size = head_v)` with ZERO `alloc_zeros`!
+    k.gdp_gate_silu_mul(all_v_out, qkvg_all, m, total_qkvg as u32, conv_dim as u32, gate_dim as u32)?;
     if let Some(nw) = ssm_norm {
         if nw.len() == head_v {
-            k.rms_norm_inplace(&mut all_v_out, nw, cfg.eps, (t_n * nh_sh) as u32, head_v as u32)?;
+            k.rms_norm_inplace(all_v_out, nw, cfg.eps, (t_n * nh_sh) as u32, head_v as u32)?;
         } else {
-            k.rms_norm_inplace(&mut all_v_out, ones_hv, cfg.eps, (t_n * nh_sh) as u32, head_v as u32)?;
+            k.rms_norm_inplace(all_v_out, ones_hv, cfg.eps, (t_n * nh_sh) as u32, head_v as u32)?;
             if t_n == 1 {
-                k.mul_assign(&mut all_v_out, nw, gate_dim as u32)?;
+                k.mul_assign(all_v_out, nw, gate_dim as u32)?;
             } else {
-                let mut nw_tiled = s.alloc_zeros::<f32>(t_n * gate_dim)?;
-                s.memcpy_dtod(&nw.slice(0..gate_dim), &mut nw_tiled.slice_mut(0..gate_dim))?;
-                let mut filled = 1usize;
-                while filled < t_n {
-                    let copy_rows = filled.min(t_n - filled);
-                    let mut dup_tmp = s.alloc_zeros::<f32>(copy_rows * gate_dim)?;
-                    s.memcpy_dtod(&nw_tiled.slice(0..copy_rows * gate_dim), &mut dup_tmp)?;
-                    s.memcpy_dtod(
-                        &dup_tmp,
-                        &mut nw_tiled.slice_mut(filled * gate_dim..(filled + copy_rows) * gate_dim),
-                    )?;
-                    filled += copy_rows;
-                }
-                k.mul_assign(&mut all_v_out, &nw_tiled, (t_n * gate_dim) as u32)?;
+                k.mul_rows(all_v_out, nw, m, gate_dim as u32)?;
             }
         }
     } else {
-        k.rms_norm_inplace(&mut all_v_out, ones_hv, cfg.eps, (t_n * nh_sh) as u32, head_v as u32)?;
+        k.rms_norm_inplace(all_v_out, ones_hv, cfg.eps, (t_n * nh_sh) as u32, head_v as u32)?;
     }
 
     let v_act =
-        if t_n == 1 && wo.uses_dp4a() { quantize_act_row(k, s, act_scratch, &all_v_out, gate_dim)? } else { None };
-    wo.matmul(k, o_part, &all_v_out, v_act, m)
+        if t_n == 1 && wo.uses_dp4a() { quantize_act_row(k, s, act_scratch, all_v_out, gate_dim)? } else { None };
+    wo.matmul(k, o_part, all_v_out, v_act, m)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1802,9 +2082,6 @@ fn exec_linear_fallback(
     out_proj.matmul(k, out, &all_v_out, None, t_n as u32)
 }
 
-/// Per-token GPU DSA top-k selection state shared across `dsa.sharing` layers.
-type SharedDsaSingle = Vec<Option<(CudaSlice<u32>, u32)>>;
-
 #[allow(clippy::too_many_arguments)]
 fn exec_dsa_attention_single(
     k: &Kernels,
@@ -1812,7 +2089,6 @@ fn exec_dsa_attention_single(
     cfg: &NemoChonkConfig,
     kv_pool: &mut PagedKvPool,
     dsa_idx_pools: &mut [CudaSlice<u8>],
-    shared_dsa_sels: &mut SharedDsaSingle,
     attn_slot: usize,
     nqh_sh: usize,
     nkvh_sh: usize,
@@ -1826,6 +2102,25 @@ fn exec_dsa_attention_single(
     swa: bool,
     normed: &CudaSlice<f32>,
     normed_act: Option<&CudaSlice<u8>>,
+    q: &mut CudaSlice<f32>,
+    kbuf: &mut CudaSlice<f32>,
+    vbuf: &mut CudaSlice<f32>,
+    attn: &mut CudaSlice<f32>,
+    cos_dev: &mut CudaSlice<f32>,
+    sin_dev: &mut CudaSlice<f32>,
+    slots_dev: &mut CudaSlice<u32>,
+    seq_lens_dev: &mut CudaSlice<u32>,
+    btable_dev: &mut CudaSlice<u32>,
+    idx_k_raw: &mut CudaSlice<f32>,
+    idx_k_norm: &mut CudaSlice<f32>,
+    idx_q_in: &mut CudaSlice<f32>,
+    idx_q_all: &mut CudaSlice<f32>,
+    idx_w_dev: &mut CudaSlice<f32>,
+    idx_scores: &mut CudaSlice<f32>,
+    dsa_sel_bufs: &mut [CudaSlice<u32>],
+    dsa_sel_lens: &mut [Option<u32>],
+    q_one: &mut CudaSlice<f32>,
+    a_one: &mut CudaSlice<f32>,
     act_scratch: &mut Option<CudaSlice<u8>>,
     o_part: &mut CudaSlice<f32>,
     start_pos: usize,
@@ -1835,22 +2130,18 @@ fn exec_dsa_attention_single(
     let m = t_n as u32;
     let hd = cfg.head_dim;
     let q_dim = nqh_sh * hd;
-    let kv_dim = nkvh_sh * hd;
     let scale = 1.0 / (hd as f32).sqrt();
     let window = if swa { cfg.sliding_window } else { 0 };
 
-    let mut q = s.alloc_zeros::<f32>(t_n * q_dim)?;
-    let mut kbuf = s.alloc_zeros::<f32>(t_n * kv_dim)?;
-    let mut vbuf = s.alloc_zeros::<f32>(t_n * kv_dim)?;
-    wq.matmul(k, &mut q, normed, normed_act, m)?;
-    wk.matmul(k, &mut kbuf, normed, normed_act, m)?;
-    wv.matmul(k, &mut vbuf, normed, normed_act, m)?;
+    wq.matmul(k, q, normed, normed_act, m)?;
+    wk.matmul(k, kbuf, normed, normed_act, m)?;
+    wv.matmul(k, vbuf, normed, normed_act, m)?;
 
     if let Some(qn) = q_norm {
-        k.rms_norm_inplace(&mut q, qn, cfg.eps, (t_n * nqh_sh) as u32, hd as u32)?;
+        k.rms_norm_inplace(q, qn, cfg.eps, (t_n * nqh_sh) as u32, hd as u32)?;
     }
     if let Some(kn) = k_norm {
-        k.rms_norm_inplace(&mut kbuf, kn, cfg.eps, (t_n * nkvh_sh) as u32, hd as u32)?;
+        k.rms_norm_inplace(kbuf, kn, cfg.eps, (t_n * nkvh_sh) as u32, hd as u32)?;
     }
     if cfg.rope_dim > 0 {
         let half = cfg.rope_dim / 2;
@@ -1865,16 +2156,19 @@ fn exec_dsa_attention_single(
                 sin[ti * half + pair] = ang.sin() as f32;
             }
         }
-        let cos_d = s.clone_htod(&cos)?;
-        let sin_d = s.clone_htod(&sin)?;
-        k.rope_partial(&mut q, &cos_d, &sin_d, m, nqh_sh as u32, hd as u32, cfg.rope_dim as u32, true)?;
-        k.rope_partial(&mut kbuf, &cos_d, &sin_d, m, nkvh_sh as u32, hd as u32, cfg.rope_dim as u32, true)?;
+        s.memcpy_htod(&cos, &mut cos_dev.slice_mut(0..cos.len()))?;
+        s.memcpy_htod(&sin, &mut sin_dev.slice_mut(0..sin.len()))?;
+        k.rope_partial(q, cos_dev, sin_dev, m, nqh_sh as u32, hd as u32, cfg.rope_dim as u32, true)?;
+        k.rope_partial(kbuf, cos_dev, sin_dev, m, nkvh_sh as u32, hd as u32, cfg.rope_dim as u32, true)?;
     }
 
     let slots = kv_pool.build_slots(block_table, start_pos, t_n)?;
-    let slots_dev = s.clone_htod(&slots)?;
-    let btable_dev = s.clone_htod(block_table)?;
-    kv_pool.write_layer(k, attn_slot, &kbuf, &vbuf, &slots_dev, m)?;
+    s.memcpy_htod(&slots, &mut slots_dev.slice_mut(0..t_n))?;
+    if block_table.len() > btable_dev.len() {
+        *btable_dev = s.alloc_zeros::<u32>(block_table.len().next_power_of_two())?;
+    }
+    s.memcpy_htod(block_table, &mut btable_dev.slice_mut(0..block_table.len()))?;
+    kv_pool.write_layer(k, attn_slot, kbuf, vbuf, slots_dev, m)?;
 
     let seq_len = start_pos + t_n;
     let use_sparse = cfg.sparse_topk > 0 && seq_len > cfg.sparse_topk && (t_n <= 16 || start_pos >= cfg.sparse_topk);
@@ -1882,38 +2176,35 @@ fn exec_dsa_attention_single(
     if let Some(idx) = indexer {
         let idx_dim = cfg.indexer_dim;
         let idx_heads = cfg.indexer_heads.max(1);
-        let mut k_raw = s.alloc_zeros::<f32>(t_n * idx_dim)?;
-        idx.wk.matmul(k, &mut k_raw, normed, normed_act, m)?;
-        let mut k_normed = s.alloc_zeros::<f32>(t_n * idx_dim)?;
-        k.layer_norm(&mut k_normed, &k_raw, &idx.k_norm_w, idx.k_norm_b.as_ref(), cfg.ln_eps, m, idx_dim as u32)?;
-        k.dsa_index_write_fp8(&mut dsa_idx_pools[idx.idx_slot], &k_normed, &slots_dev, m, idx_dim as u32)?;
+        idx.wk.matmul(k, idx_k_raw, normed, normed_act, m)?;
+        k.layer_norm(idx_k_norm, idx_k_raw, &idx.k_norm_w, idx.k_norm_b.as_ref(), cfg.ln_eps, m, idx_dim as u32)?;
+        k.dsa_index_write_fp8(&mut dsa_idx_pools[idx.idx_slot], idx_k_norm, slots_dev, m, idx_dim as u32)?;
 
-        shared_dsa_sels.clear();
+        for slot_l in dsa_sel_lens.iter_mut().take(t_n) {
+            *slot_l = None;
+        }
         if use_sparse {
-            let mut q_in = s.alloc_zeros::<f32>(t_n * cfg.hidden)?;
-            k.layer_norm(&mut q_in, normed, &idx.q_norm_w, idx.q_norm_b.as_ref(), cfg.ln_eps, m, cfg.hidden as u32)?;
-            let mut q_all = s.alloc_zeros::<f32>(t_n * idx_heads * idx_dim)?;
+            k.layer_norm(idx_q_in, normed, &idx.q_norm_w, idx.q_norm_b.as_ref(), cfg.ln_eps, m, cfg.hidden as u32)?;
             let q_in_act = if t_n == 1 && idx.wq_b.uses_dp4a() {
-                quantize_act_row(k, s, act_scratch, &q_in, cfg.hidden)?
+                quantize_act_row(k, s, act_scratch, idx_q_in, cfg.hidden)?
             } else {
                 None
             };
-            idx.wq_b.matmul(k, &mut q_all, &q_in, q_in_act, m)?;
-            let mut w_dev = s.alloc_zeros::<f32>(t_n * idx_heads)?;
-            idx.proj.matmul(k, &mut w_dev, normed, normed_act, m)?;
+            idx.wq_b.matmul(k, idx_q_all, idx_q_in, q_in_act, m)?;
+            idx.proj.matmul(k, idx_w_dev, normed, normed_act, m)?;
             let w_scale = ((idx_dim as f32).sqrt() * (idx_heads as f32).sqrt()).recip();
 
-            let mut scores_dev = s.alloc_zeros::<f32>(seq_len)?;
-            shared_dsa_sels.reserve(t_n);
+            if seq_len > idx_scores.len() {
+                *idx_scores = s.alloc_zeros::<f32>(seq_len.next_power_of_two())?;
+            }
             if t_n == 1 {
                 let topk = cfg.sparse_topk.min(seq_len);
-                let mut sel_dev = s.alloc_zeros::<u32>(topk)?;
                 k.dsa_index_multihead_score_fp8(
-                    &mut scores_dev,
-                    &q_all,
-                    &w_dev,
+                    idx_scores,
+                    idx_q_all,
+                    idx_w_dev,
                     &dsa_idx_pools[idx.idx_slot],
-                    &btable_dev,
+                    btable_dev,
                     seq_len as u32,
                     kv_pool.block_size as u32,
                     idx_heads as u32,
@@ -1921,23 +2212,22 @@ fn exec_dsa_attention_single(
                     w_scale,
                     0,
                 )?;
-                k.dsa_topk_select(&mut sel_dev, &scores_dev, seq_len as u32, topk as u32)?;
-                shared_dsa_sels.push(Some((sel_dev, topk as u32)));
+                k.dsa_topk_select(&mut dsa_sel_bufs[0], idx_scores, seq_len as u32, topk as u32)?;
+                dsa_sel_lens[0] = Some(topk as u32);
             } else {
                 for ti in 0..t_n {
                     let q_seq_len = start_pos + ti + 1;
                     if q_seq_len <= cfg.sparse_topk {
-                        shared_dsa_sels.push(None);
+                        dsa_sel_lens[ti] = None;
                         continue;
                     }
                     let topk = cfg.sparse_topk.min(q_seq_len);
-                    let mut sel_dev = s.alloc_zeros::<u32>(topk)?;
                     k.dsa_index_multihead_score_fp8_row(
-                        &mut scores_dev,
-                        &q_all,
-                        &w_dev,
+                        idx_scores,
+                        idx_q_all,
+                        idx_w_dev,
                         &dsa_idx_pools[idx.idx_slot],
-                        &btable_dev,
+                        btable_dev,
                         q_seq_len as u32,
                         kv_pool.block_size as u32,
                         idx_heads as u32,
@@ -1946,25 +2236,24 @@ fn exec_dsa_attention_single(
                         0,
                         ti as u32,
                     )?;
-                    k.dsa_topk_select(&mut sel_dev, &scores_dev, q_seq_len as u32, topk as u32)?;
-                    shared_dsa_sels.push(Some((sel_dev, topk as u32)));
+                    k.dsa_topk_select(&mut dsa_sel_bufs[ti], idx_scores, q_seq_len as u32, topk as u32)?;
+                    dsa_sel_lens[ti] = Some(topk as u32);
                 }
             }
         }
     }
 
-    let mut attn = s.alloc_zeros::<f32>(t_n * q_dim)?;
-    if use_sparse && shared_dsa_sels.len() == t_n {
+    if use_sparse {
         if t_n == 1 {
-            if let Some((sel_dev, n_sel)) = &shared_dsa_sels[0] {
+            if let Some(n_sel) = dsa_sel_lens[0] {
                 k.paged_attn_dsa_sparse(
-                    &mut attn,
-                    &q,
+                    attn,
+                    q,
                     &kv_pool.k_pools[attn_slot],
                     &kv_pool.v_pools[attn_slot],
-                    &btable_dev,
-                    sel_dev,
-                    *n_sel,
+                    btable_dev,
+                    &dsa_sel_bufs[0],
+                    n_sel,
                     kv_pool.block_size as u32,
                     nqh_sh as u32,
                     nkvh_sh as u32,
@@ -1973,23 +2262,21 @@ fn exec_dsa_attention_single(
                     0.0,
                     kv_pool.dtype.code(),
                 )?;
-                let attn_act = if wo.uses_dp4a() { quantize_act_row(k, s, act_scratch, &attn, q_dim)? } else { None };
-                return wo.matmul(k, o_part, &attn, attn_act, 1);
+                let attn_act = if wo.uses_dp4a() { quantize_act_row(k, s, act_scratch, attn, q_dim)? } else { None };
+                return wo.matmul(k, o_part, attn, attn_act, 1);
             }
         } else {
-            let mut q_one = s.alloc_zeros::<f32>(q_dim)?;
-            let mut a_one = s.alloc_zeros::<f32>(q_dim)?;
             for ti in 0..t_n {
-                s.memcpy_dtod(&q.slice(ti * q_dim..(ti + 1) * q_dim), &mut q_one)?;
-                if let Some((sel_dev, n_sel)) = &shared_dsa_sels[ti] {
+                s.memcpy_dtod(&q.slice(ti * q_dim..(ti + 1) * q_dim), q_one)?;
+                if let Some(n_sel) = dsa_sel_lens[ti] {
                     k.paged_attn_dsa_sparse(
-                        &mut a_one,
-                        &q_one,
+                        a_one,
+                        q_one,
                         &kv_pool.k_pools[attn_slot],
                         &kv_pool.v_pools[attn_slot],
-                        &btable_dev,
-                        sel_dev,
-                        *n_sel,
+                        btable_dev,
+                        &dsa_sel_bufs[ti],
+                        n_sel,
                         kv_pool.block_size as u32,
                         nqh_sh as u32,
                         nkvh_sh as u32,
@@ -2000,11 +2287,11 @@ fn exec_dsa_attention_single(
                     )?;
                 } else {
                     k.paged_attn_prefill(
-                        &mut a_one,
-                        &q_one,
+                        a_one,
+                        q_one,
                         &kv_pool.k_pools[attn_slot],
                         &kv_pool.v_pools[attn_slot],
-                        &btable_dev,
+                        btable_dev,
                         (start_pos + ti) as u32,
                         1,
                         kv_pool.block_size as u32,
@@ -2017,31 +2304,54 @@ fn exec_dsa_attention_single(
                         kv_pool.dtype.code(),
                     )?;
                 }
-                s.memcpy_dtod(&a_one, &mut attn.slice_mut(ti * q_dim..(ti + 1) * q_dim))?;
+                s.memcpy_dtod(a_one, &mut attn.slice_mut(ti * q_dim..(ti + 1) * q_dim))?;
             }
-            return wo.matmul(k, o_part, &attn, None, m);
+            return wo.matmul(k, o_part, attn, None, m);
         }
     }
 
-    k.paged_attn_prefill(
-        &mut attn,
-        &q,
-        &kv_pool.k_pools[attn_slot],
-        &kv_pool.v_pools[attn_slot],
-        &btable_dev,
-        start_pos as u32,
-        m,
-        kv_pool.block_size as u32,
-        nqh_sh as u32,
-        nkvh_sh as u32,
-        hd as u32,
-        scale,
-        window,
-        0.0,
-        kv_pool.dtype.code(),
-    )?;
-    let attn_act = if t_n == 1 && wo.uses_dp4a() { quantize_act_row(k, s, act_scratch, &attn, q_dim)? } else { None };
-    wo.matmul(k, o_part, &attn, attn_act, m)
+    if t_n == 1 {
+        let sl = [seq_len as u32];
+        s.memcpy_htod(&sl, &mut seq_lens_dev.slice_mut(0..1))?;
+        k.paged_attn_decode(
+            attn,
+            q,
+            &kv_pool.k_pools[attn_slot],
+            &kv_pool.v_pools[attn_slot],
+            btable_dev,
+            seq_lens_dev,
+            1,
+            block_table.len().max(1) as u32,
+            kv_pool.block_size as u32,
+            nqh_sh as u32,
+            nkvh_sh as u32,
+            hd as u32,
+            scale,
+            window,
+            0.0,
+            kv_pool.dtype.code(),
+        )?;
+    } else {
+        k.paged_attn_prefill(
+            attn,
+            q,
+            &kv_pool.k_pools[attn_slot],
+            &kv_pool.v_pools[attn_slot],
+            btable_dev,
+            start_pos as u32,
+            m,
+            kv_pool.block_size as u32,
+            nqh_sh as u32,
+            nkvh_sh as u32,
+            hd as u32,
+            scale,
+            window,
+            0.0,
+            kv_pool.dtype.code(),
+        )?;
+    }
+    let attn_act = if t_n == 1 && wo.uses_dp4a() { quantize_act_row(k, s, act_scratch, attn, q_dim)? } else { None };
+    wo.matmul(k, o_part, attn, attn_act, m)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2051,7 +2361,6 @@ fn exec_dsa_attention_batched(
     cfg: &NemoChonkConfig,
     kv_pool: &mut PagedKvPool,
     dsa_idx_pools: &mut [CudaSlice<u8>],
-    shared_dsa_sels: &mut [Option<(CudaSlice<u32>, u32)>],
     attn_slot: usize,
     nqh_sh: usize,
     nkvh_sh: usize,
@@ -2064,6 +2373,25 @@ fn exec_dsa_attention_batched(
     indexer: Option<&NcIndexer>,
     swa: bool,
     normed: &CudaSlice<f32>,
+    q: &mut CudaSlice<f32>,
+    kbuf: &mut CudaSlice<f32>,
+    vbuf: &mut CudaSlice<f32>,
+    attn: &mut CudaSlice<f32>,
+    cos_dev: &mut CudaSlice<f32>,
+    sin_dev: &mut CudaSlice<f32>,
+    slots_dev: &mut CudaSlice<u32>,
+    seq_lens_dev: &mut CudaSlice<u32>,
+    btable_dev: &mut CudaSlice<u32>,
+    idx_k_raw: &mut CudaSlice<f32>,
+    idx_k_norm: &mut CudaSlice<f32>,
+    idx_q_in: &mut CudaSlice<f32>,
+    idx_q_all: &mut CudaSlice<f32>,
+    idx_w_dev: &mut CudaSlice<f32>,
+    idx_scores: &mut CudaSlice<f32>,
+    dsa_sel_bufs: &mut [CudaSlice<u32>],
+    dsa_sel_lens: &mut [Option<u32>],
+    q_one: &mut CudaSlice<f32>,
+    a_one: &mut CudaSlice<f32>,
     o_part: &mut CudaSlice<f32>,
     positions: &[usize],
     block_tables: &[Vec<u32>],
@@ -2072,23 +2400,19 @@ fn exec_dsa_attention_batched(
     let m = b_n as u32;
     let hd = cfg.head_dim;
     let q_dim = nqh_sh * hd;
-    let kv_dim = nkvh_sh * hd;
     let scale = 1.0 / (hd as f32).sqrt();
     let window = if swa { cfg.sliding_window } else { 0 };
 
-    // Batched `m = B` Q/K/V GEMMs read weights ONCE across all B users!
-    let mut q = s.alloc_zeros::<f32>(b_n * q_dim)?;
-    let mut kbuf = s.alloc_zeros::<f32>(b_n * kv_dim)?;
-    let mut vbuf = s.alloc_zeros::<f32>(b_n * kv_dim)?;
-    wq.matmul(k, &mut q, normed, None, m)?;
-    wk.matmul(k, &mut kbuf, normed, None, m)?;
-    wv.matmul(k, &mut vbuf, normed, None, m)?;
+    // Batched `m = B` Q/K/V GEMMs read weights ONCE across all B users with ZERO `alloc_zeros`!
+    wq.matmul(k, q, normed, None, m)?;
+    wk.matmul(k, kbuf, normed, None, m)?;
+    wv.matmul(k, vbuf, normed, None, m)?;
 
     if let Some(qn) = q_norm {
-        k.rms_norm_inplace(&mut q, qn, cfg.eps, (b_n * nqh_sh) as u32, hd as u32)?;
+        k.rms_norm_inplace(q, qn, cfg.eps, (b_n * nqh_sh) as u32, hd as u32)?;
     }
     if let Some(kn) = k_norm {
-        k.rms_norm_inplace(&mut kbuf, kn, cfg.eps, (b_n * nkvh_sh) as u32, hd as u32)?;
+        k.rms_norm_inplace(kbuf, kn, cfg.eps, (b_n * nkvh_sh) as u32, hd as u32)?;
     }
     if cfg.rope_dim > 0 {
         let half = cfg.rope_dim / 2;
@@ -2103,10 +2427,10 @@ fn exec_dsa_attention_batched(
                 sin[bi * half + pair] = ang.sin() as f32;
             }
         }
-        let cos_d = s.clone_htod(&cos)?;
-        let sin_d = s.clone_htod(&sin)?;
-        k.rope_partial(&mut q, &cos_d, &sin_d, m, nqh_sh as u32, hd as u32, cfg.rope_dim as u32, true)?;
-        k.rope_partial(&mut kbuf, &cos_d, &sin_d, m, nkvh_sh as u32, hd as u32, cfg.rope_dim as u32, true)?;
+        s.memcpy_htod(&cos, &mut cos_dev.slice_mut(0..cos.len()))?;
+        s.memcpy_htod(&sin, &mut sin_dev.slice_mut(0..sin.len()))?;
+        k.rope_partial(q, cos_dev, sin_dev, m, nqh_sh as u32, hd as u32, cfg.rope_dim as u32, true)?;
+        k.rope_partial(kbuf, cos_dev, sin_dev, m, nkvh_sh as u32, hd as u32, cfg.rope_dim as u32, true)?;
     }
 
     let mut all_slots = Vec::with_capacity(b_n);
@@ -2114,17 +2438,15 @@ fn exec_dsa_attention_batched(
         let sl = kv_pool.build_slots(&block_tables[bi], positions[bi], 1)?[0];
         all_slots.push(sl);
     }
-    let slots_dev = s.clone_htod(&all_slots)?;
-    kv_pool.write_layer(k, attn_slot, &kbuf, &vbuf, &slots_dev, m)?;
+    s.memcpy_htod(&all_slots, &mut slots_dev.slice_mut(0..b_n))?;
+    kv_pool.write_layer(k, attn_slot, kbuf, vbuf, slots_dev, m)?;
 
     if let Some(idx) = indexer {
         let idx_dim = cfg.indexer_dim;
         let idx_heads = cfg.indexer_heads.max(1);
-        let mut k_raw = s.alloc_zeros::<f32>(b_n * idx_dim)?;
-        idx.wk.matmul(k, &mut k_raw, normed, None, m)?;
-        let mut k_normed = s.alloc_zeros::<f32>(b_n * idx_dim)?;
-        k.layer_norm(&mut k_normed, &k_raw, &idx.k_norm_w, idx.k_norm_b.as_ref(), cfg.ln_eps, m, idx_dim as u32)?;
-        k.dsa_index_write_fp8(&mut dsa_idx_pools[idx.idx_slot], &k_normed, &slots_dev, m, idx_dim as u32)?;
+        idx.wk.matmul(k, idx_k_raw, normed, None, m)?;
+        k.layer_norm(idx_k_norm, idx_k_raw, &idx.k_norm_w, idx.k_norm_b.as_ref(), cfg.ln_eps, m, idx_dim as u32)?;
+        k.dsa_index_write_fp8(&mut dsa_idx_pools[idx.idx_slot], idx_k_norm, slots_dev, m, idx_dim as u32)?;
 
         let max_sparse_len = if cfg.sparse_topk > 0 {
             positions.iter().map(|&p| p + 1).filter(|&l| l > cfg.sparse_topk).max().unwrap_or(0)
@@ -2132,30 +2454,31 @@ fn exec_dsa_attention_batched(
             0
         };
         if max_sparse_len > 0 {
-            let mut q_in = s.alloc_zeros::<f32>(b_n * cfg.hidden)?;
-            k.layer_norm(&mut q_in, normed, &idx.q_norm_w, idx.q_norm_b.as_ref(), cfg.ln_eps, m, cfg.hidden as u32)?;
-            let mut q_all = s.alloc_zeros::<f32>(b_n * idx_heads * idx_dim)?;
-            idx.wq_b.matmul(k, &mut q_all, &q_in, None, m)?;
-            let mut w_dev = s.alloc_zeros::<f32>(b_n * idx_heads)?;
-            idx.proj.matmul(k, &mut w_dev, normed, None, m)?;
+            k.layer_norm(idx_q_in, normed, &idx.q_norm_w, idx.q_norm_b.as_ref(), cfg.ln_eps, m, cfg.hidden as u32)?;
+            idx.wq_b.matmul(k, idx_q_all, idx_q_in, None, m)?;
+            idx.proj.matmul(k, idx_w_dev, normed, None, m)?;
             let w_scale = ((idx_dim as f32).sqrt() * (idx_heads as f32).sqrt()).recip();
-            let mut scores_dev = s.alloc_zeros::<f32>(max_sparse_len)?;
+            if max_sparse_len > idx_scores.len() {
+                *idx_scores = s.alloc_zeros::<f32>(max_sparse_len.next_power_of_two())?;
+            }
 
             for bi in 0..b_n {
                 let seq_len = positions[bi] + 1;
                 if seq_len <= cfg.sparse_topk {
-                    shared_dsa_sels[bi] = None;
+                    dsa_sel_lens[bi] = None;
                     continue;
                 }
-                let btable_dev = s.clone_htod(&block_tables[bi])?;
+                if block_tables[bi].len() > btable_dev.len() {
+                    *btable_dev = s.alloc_zeros::<u32>(block_tables[bi].len().next_power_of_two())?;
+                }
+                s.memcpy_htod(&block_tables[bi], &mut btable_dev.slice_mut(0..block_tables[bi].len()))?;
                 let topk = cfg.sparse_topk.min(seq_len);
-                let mut sel_dev = s.alloc_zeros::<u32>(topk)?;
                 k.dsa_index_multihead_score_fp8_row(
-                    &mut scores_dev,
-                    &q_all,
-                    &w_dev,
+                    idx_scores,
+                    idx_q_all,
+                    idx_w_dev,
                     &dsa_idx_pools[idx.idx_slot],
-                    &btable_dev,
+                    btable_dev,
                     seq_len as u32,
                     kv_pool.block_size as u32,
                     idx_heads as u32,
@@ -2164,18 +2487,17 @@ fn exec_dsa_attention_batched(
                     0,
                     bi as u32,
                 )?;
-                k.dsa_topk_select(&mut sel_dev, &scores_dev, seq_len as u32, topk as u32)?;
-                shared_dsa_sels[bi] = Some((sel_dev, topk as u32));
+                k.dsa_topk_select(&mut dsa_sel_bufs[bi], idx_scores, seq_len as u32, topk as u32)?;
+                dsa_sel_lens[bi] = Some(topk as u32);
             }
         } else {
-            for sel in shared_dsa_sels.iter_mut() {
+            for sel in dsa_sel_lens.iter_mut().take(b_n) {
                 *sel = None;
             }
         }
     }
 
-    let mut attn = s.alloc_zeros::<f32>(b_n * q_dim)?;
-    let any_using_sparse = shared_dsa_sels.iter().any(|x| x.is_some());
+    let any_using_sparse = dsa_sel_lens.iter().take(b_n).any(|x| x.is_some());
     if !any_using_sparse {
         // Fast batched `paged_attn_decode` across all B sequences in ONE kernel launch!
         let max_blks = block_tables.iter().map(|t| t.len()).max().unwrap_or(1).max(1);
@@ -2185,15 +2507,18 @@ fn exec_dsa_attention_batched(
             flat_bt[bi * max_blks..bi * max_blks + block_tables[bi].len()].copy_from_slice(&block_tables[bi]);
             seq_lens.push((positions[bi] + 1) as u32);
         }
-        let bt_dev = s.clone_htod(&flat_bt)?;
-        let sl_dev = s.clone_htod(&seq_lens)?;
+        if flat_bt.len() > btable_dev.len() {
+            *btable_dev = s.alloc_zeros::<u32>(flat_bt.len().next_power_of_two())?;
+        }
+        s.memcpy_htod(&flat_bt, &mut btable_dev.slice_mut(0..flat_bt.len()))?;
+        s.memcpy_htod(&seq_lens, &mut seq_lens_dev.slice_mut(0..b_n))?;
         k.paged_attn_decode(
-            &mut attn,
-            &q,
+            attn,
+            q,
             &kv_pool.k_pools[attn_slot],
             &kv_pool.v_pools[attn_slot],
-            &bt_dev,
-            &sl_dev,
+            btable_dev,
+            seq_lens_dev,
             m,
             max_blks as u32,
             kv_pool.block_size as u32,
@@ -2206,20 +2531,21 @@ fn exec_dsa_attention_batched(
             kv_pool.dtype.code(),
         )?;
     } else {
-        let mut q_one = s.alloc_zeros::<f32>(q_dim)?;
-        let mut a_one = s.alloc_zeros::<f32>(q_dim)?;
         for bi in 0..b_n {
-            s.memcpy_dtod(&q.slice(bi * q_dim..(bi + 1) * q_dim), &mut q_one)?;
-            let btable_dev = s.clone_htod(&block_tables[bi])?;
-            if let Some((sel_dev, n_sel)) = &shared_dsa_sels[bi] {
+            s.memcpy_dtod(&q.slice(bi * q_dim..(bi + 1) * q_dim), q_one)?;
+            if block_tables[bi].len() > btable_dev.len() {
+                *btable_dev = s.alloc_zeros::<u32>(block_tables[bi].len().next_power_of_two())?;
+            }
+            s.memcpy_htod(&block_tables[bi], &mut btable_dev.slice_mut(0..block_tables[bi].len()))?;
+            if let Some(n_sel) = dsa_sel_lens[bi] {
                 k.paged_attn_dsa_sparse(
-                    &mut a_one,
-                    &q_one,
+                    a_one,
+                    q_one,
                     &kv_pool.k_pools[attn_slot],
                     &kv_pool.v_pools[attn_slot],
-                    &btable_dev,
-                    sel_dev,
-                    *n_sel,
+                    btable_dev,
+                    &dsa_sel_bufs[bi],
+                    n_sel,
                     kv_pool.block_size as u32,
                     nqh_sh as u32,
                     nkvh_sh as u32,
@@ -2230,11 +2556,11 @@ fn exec_dsa_attention_batched(
                 )?;
             } else {
                 k.paged_attn_prefill(
-                    &mut a_one,
-                    &q_one,
+                    a_one,
+                    q_one,
                     &kv_pool.k_pools[attn_slot],
                     &kv_pool.v_pools[attn_slot],
-                    &btable_dev,
+                    btable_dev,
                     positions[bi] as u32,
                     1,
                     kv_pool.block_size as u32,
@@ -2247,11 +2573,11 @@ fn exec_dsa_attention_batched(
                     kv_pool.dtype.code(),
                 )?;
             }
-            s.memcpy_dtod(&a_one, &mut attn.slice_mut(bi * q_dim..(bi + 1) * q_dim))?;
+            s.memcpy_dtod(a_one, &mut attn.slice_mut(bi * q_dim..(bi + 1) * q_dim))?;
         }
     }
 
-    wo.matmul(k, o_part, &attn, None, m)
+    wo.matmul(k, o_part, attn, None, m)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2270,6 +2596,17 @@ fn exec_ffn_shard(
     acc: &mut CudaSlice<f32>,
     recv: &mut CudaSlice<f32>,
     zero_buf: &CudaSlice<f32>,
+    ffn_inter: &mut CudaSlice<f32>,
+    ffn_up: &mut CudaSlice<f32>,
+    moe_r_logits: &mut CudaSlice<f32>,
+    moe_z_lat: &mut CudaSlice<f32>,
+    moe_z_lat_act: &mut CudaSlice<u8>,
+    moe_top_ids: &mut CudaSlice<u32>,
+    moe_top_w: &mut CudaSlice<f32>,
+    moe_inter: &mut CudaSlice<f32>,
+    moe_inter_act: &mut CudaSlice<u8>,
+    moe_lat_slice: &mut CudaSlice<f32>,
+    moe_routed_part: &mut CudaSlice<f32>,
     act_scratch_a: &mut Option<CudaSlice<u8>>,
     act_scratch_b: &mut Option<CudaSlice<u8>>,
     barrier: &std::sync::Barrier,
@@ -2286,32 +2623,34 @@ fn exec_ffn_shard(
             let n_ff = up.n_out;
             let ffn_act =
                 if t_n == 1 && up.uses_dp4a() { quantize_act_row(k, s, act_scratch_a, normed_ffn, h)? } else { None };
-            let mut inter = s.alloc_zeros::<f32>(t_n * n_ff)?;
             if let Some(gw) = gate {
-                let mut up_b = s.alloc_zeros::<f32>(t_n * n_ff)?;
-                gw.matmul(k, &mut inter, normed_ffn, ffn_act, m)?;
-                up.matmul(k, &mut up_b, normed_ffn, ffn_act, m)?;
+                gw.matmul(k, ffn_inter, normed_ffn, ffn_act, m)?;
+                up.matmul(k, ffn_up, normed_ffn, ffn_act, m)?;
                 if *act_kind == 2 {
-                    k.sqrelu_inplace(&mut inter, cfg.sqrelu_clamp, (t_n * n_ff) as u32)?;
+                    k.sqrelu_inplace(ffn_inter, cfg.sqrelu_clamp, (t_n * n_ff) as u32)?;
                 } else {
-                    k.silu_inplace(&mut inter, (t_n * n_ff) as u32)?;
+                    k.silu_inplace(ffn_inter, (t_n * n_ff) as u32)?;
                 }
-                k.mul_assign(&mut inter, &up_b, (t_n * n_ff) as u32)?;
+                k.mul_assign(ffn_inter, ffn_up, (t_n * n_ff) as u32)?;
             } else {
-                up.matmul(k, &mut inter, normed_ffn, ffn_act, m)?;
+                up.matmul(k, ffn_inter, normed_ffn, ffn_act, m)?;
                 if *act_kind == 2 {
-                    k.sqrelu_inplace(&mut inter, cfg.sqrelu_clamp, (t_n * n_ff) as u32)?;
+                    k.sqrelu_inplace(ffn_inter, cfg.sqrelu_clamp, (t_n * n_ff) as u32)?;
                 } else {
-                    k.silu_inplace(&mut inter, (t_n * n_ff) as u32)?;
+                    k.silu_inplace(ffn_inter, (t_n * n_ff) as u32)?;
                 }
             }
-            let down_act =
-                if t_n == 1 && down.uses_dp4a() { quantize_act_row(k, s, act_scratch_b, &inter, n_ff)? } else { None };
-            down.matmul(k, d_part, &inter, down_act, m)
+            let down_act = if t_n == 1 && down.uses_dp4a() {
+                quantize_act_row(k, s, act_scratch_b, ffn_inter, n_ff)?
+            } else {
+                None
+            };
+            down.matmul(k, d_part, ffn_inter, down_act, m)
         }
         NcFfn::Moe {
             router,
             router_bias,
+            router_bias_dev,
             latent_down,
             routed_norm,
             latent_up_sh,
@@ -2325,7 +2664,7 @@ fn exec_ffn_shard(
             let n_exp = cfg.n_experts.max(1);
             let top_k = cfg.n_experts_used.clamp(1, n_exp);
 
-            // 1. Shared expert shard `normed_ffn -> d_part` (runs before routed MoE, accumulated later).
+            // 1. Shared expert shard `normed_ffn -> d_part` (zero `alloc_zeros`!).
             if let Some((sg, su, sd)) = shared {
                 let s_ff = su.n_out;
                 let sh_in_act = if t_n == 1 && su.uses_dp4a() {
@@ -2333,64 +2672,35 @@ fn exec_ffn_shard(
                 } else {
                     None
                 };
-                let mut s_inter = s.alloc_zeros::<f32>(t_n * s_ff)?;
                 if let Some(sgw) = sg {
-                    let mut s_up = s.alloc_zeros::<f32>(t_n * s_ff)?;
-                    sgw.matmul(k, &mut s_inter, normed_ffn, sh_in_act, m)?;
-                    su.matmul(k, &mut s_up, normed_ffn, sh_in_act, m)?;
-                    k.silu_inplace(&mut s_inter, (t_n * s_ff) as u32)?;
-                    k.mul_assign(&mut s_inter, &s_up, (t_n * s_ff) as u32)?;
+                    sgw.matmul(k, ffn_inter, normed_ffn, sh_in_act, m)?;
+                    su.matmul(k, ffn_up, normed_ffn, sh_in_act, m)?;
+                    k.silu_inplace(ffn_inter, (t_n * s_ff) as u32)?;
+                    k.mul_assign(ffn_inter, ffn_up, (t_n * s_ff) as u32)?;
                 } else {
-                    su.matmul(k, &mut s_inter, normed_ffn, sh_in_act, m)?;
-                    k.sqrelu_inplace(&mut s_inter, cfg.sqrelu_clamp, (t_n * s_ff) as u32)?;
+                    su.matmul(k, ffn_inter, normed_ffn, sh_in_act, m)?;
+                    k.sqrelu_inplace(ffn_inter, cfg.sqrelu_clamp, (t_n * s_ff) as u32)?;
                 }
                 let sh_down_act = if t_n == 1 && sd.uses_dp4a() {
-                    quantize_act_row(k, s, act_scratch_b, &s_inter, s_ff)?
+                    quantize_act_row(k, s, act_scratch_b, ffn_inter, s_ff)?
                 } else {
                     None
                 };
-                sd.matmul(k, d_part, &s_inter, sh_down_act, m)?;
+                sd.matmul(k, d_part, ffn_inter, sh_down_act, m)?;
             } else {
                 s.memcpy_dtod(&zero_buf.slice(0..t_n * h), &mut d_part.slice_mut(0..t_n * h))?;
             }
 
-            // 2. Shortcut router + latent down-projection.
+            // 2. Shortcut router + latent down-projection (zero `alloc_zeros`!).
             let sc_act = if t_n == 1 { quantize_act_row(k, s, act_scratch_a, shortcut_in, h)? } else { None };
-            let mut r_logits = s.alloc_zeros::<f32>(t_n * n_exp)?;
-            router.matmul(k, &mut r_logits, shortcut_in, sc_act, m)?;
+            router.matmul(k, moe_r_logits, shortcut_in, sc_act, m)?;
 
             let exp_in_dim = latent_down.as_ref().map_or(h, |ld| ld.n_out);
-            let mut z_lat = s.alloc_zeros::<f32>(t_n * exp_in_dim)?;
             if let Some(ld) = latent_down {
-                ld.matmul(k, &mut z_lat, shortcut_in, sc_act, m)?;
+                ld.matmul(k, moe_z_lat, shortcut_in, sc_act, m)?;
             } else {
-                s.memcpy_dtod(&shortcut_in.slice(0..t_n * h), &mut z_lat)?;
+                s.memcpy_dtod(&shortcut_in.slice(0..t_n * h), &mut moe_z_lat.slice_mut(0..t_n * h))?;
             }
-            let r_host = s.clone_dtoh(&r_logits)?;
-
-            // 3. Group token assignments by expert so multi-token batches & prefills execute each
-            //    selected MXFP4 expert ONCE at `m = assigned_tokens.len()`, and `cnt == 1` uses INT8 `dp4a`!
-            let mut exp_assignments: HashMap<usize, Vec<(usize, f32)>> = HashMap::new();
-            let mut unique_exps = Vec::new();
-            for ti in 0..t_n {
-                let picks = route_nc_experts(
-                    &r_host[ti * n_exp..(ti + 1) * n_exp],
-                    router_bias.as_deref(),
-                    top_k,
-                    cfg.moe_sigmoid,
-                    cfg.moe_norm_weights,
-                    cfg.router_bias_on_logits,
-                    cfg.expert_weights_scale,
-                );
-                for (e, w) in picks {
-                    let list = exp_assignments.entry(e).or_default();
-                    if list.is_empty() {
-                        unique_exps.push(e);
-                    }
-                    list.push((ti, w));
-                }
-            }
-            unique_exps.sort_unstable();
 
             // Zero this GPU's latent partial cell `[t_n * exp_in_dim]`.
             {
@@ -2400,107 +2710,215 @@ fn exec_ffn_shard(
 
             let exp_ff = experts.expert_ff_dim();
             match experts {
-                NcExperts::Sharded { exp_start, gate, up, down } => {
-                    let exp_end = *exp_start + up.len();
-                    let mut one_in = s.alloc_zeros::<f32>(exp_in_dim)?;
-                    let mut one_inter = s.alloc_zeros::<f32>(exp_ff)?;
-                    let mut one_up = s.alloc_zeros::<f32>(exp_ff)?;
-                    let mut one_out = s.alloc_zeros::<f32>(exp_in_dim)?;
-                    let mut dst_tok = s.alloc_zeros::<f32>(exp_in_dim)?;
-                    let mut shared_t1_act = false;
-                    if t_n == 1 && exp_in_dim.is_multiple_of(32) {
-                        let _ = quantize_act_row(k, s, act_scratch_a, &z_lat, exp_in_dim)?;
-                        shared_t1_act = true;
-                    }
+                NcExperts::Sharded {
+                    exp_start,
+                    up,
+                    gate_ptrs_dev,
+                    up_ptrs_dev,
+                    down_ptrs_dev,
+                    gate_ty,
+                    up_ty,
+                    down_ty,
+                    ..
+                } => {
+                    // Pure on-GPU top-k routing + `dp4a` sharded expert execution: ZERO `clone_dtoh`!
+                    let exp_cnt = up.len() as u32;
+                    let can_in_dp4a = exp_in_dim.is_multiple_of(32)
+                        && matches!(*up_ty, tllm_gguf::GgmlType::MXFP4 | tllm_gguf::GgmlType::Q8_0);
+                    let can_ff_dp4a = exp_ff.is_multiple_of(32)
+                        && matches!(*down_ty, tllm_gguf::GgmlType::MXFP4 | tllm_gguf::GgmlType::Q8_0);
 
-                    for &e in &unique_exps {
-                        if e < *exp_start || e >= exp_end {
-                            continue;
-                        }
-                        let local_e = e - *exp_start;
-                        let assigned = &exp_assignments[&e];
-                        let cnt = assigned.len();
-                        if cnt == 1 {
-                            let (ti, weight) = assigned[0];
-                            let (in_ref, in_act_ref): (&CudaSlice<f32>, Option<&CudaSlice<u8>>) = if shared_t1_act {
-                                (&z_lat, act_scratch_a.as_ref())
-                            } else {
-                                s.memcpy_dtod(&z_lat.slice(ti * exp_in_dim..(ti + 1) * exp_in_dim), &mut one_in)?;
-                                let a_opt = quantize_act_row(k, s, act_scratch_a, &one_in, exp_in_dim)?;
-                                (&one_in, a_opt)
-                            };
-                            if let Some(gv) = gate {
-                                gv[local_e].matmul(k, &mut one_inter, in_ref, in_act_ref, 1)?;
-                                up[local_e].matmul(k, &mut one_up, in_ref, in_act_ref, 1)?;
-                                if *act_kind == 2 {
-                                    k.sqrelu_inplace(&mut one_inter, cfg.sqrelu_clamp, exp_ff as u32)?;
-                                } else {
-                                    k.silu_inplace(&mut one_inter, exp_ff as u32)?;
-                                }
-                                k.mul_assign(&mut one_inter, &one_up, exp_ff as u32)?;
-                            } else {
-                                up[local_e].matmul(k, &mut one_inter, in_ref, in_act_ref, 1)?;
-                                if *act_kind == 2 {
-                                    k.sqrelu_inplace(&mut one_inter, cfg.sqrelu_clamp, exp_ff as u32)?;
-                                } else {
-                                    k.silu_inplace(&mut one_inter, exp_ff as u32)?;
-                                }
-                            }
-                            let inter_act = if down[local_e].uses_dp4a() {
-                                quantize_act_row(k, s, act_scratch_b, &one_inter, exp_ff)?
+                    if t_n <= MAX_MOE_MICRO_BATCH {
+                        k.moe_route_topk(
+                            moe_top_ids,
+                            moe_top_w,
+                            moe_r_logits,
+                            router_bias_dev.as_ref(),
+                            m,
+                            n_exp as u32,
+                            top_k as u32,
+                            cfg.moe_sigmoid,
+                            cfg.moe_norm_weights,
+                            cfg.router_bias_on_logits,
+                            cfg.expert_weights_scale,
+                        )?;
+                        let z_act_opt = if can_in_dp4a {
+                            k.quantize_act_q8(moe_z_lat_act, moe_z_lat, (t_n * exp_in_dim / 32) as u32)?;
+                            Some(&*moe_z_lat_act)
+                        } else {
+                            None
+                        };
+                        k.moe_sharded_up_act(
+                            moe_inter,
+                            moe_z_lat,
+                            z_act_opt,
+                            up_ptrs_dev,
+                            gate_ptrs_dev.as_ref(),
+                            moe_top_ids,
+                            *exp_start as u32,
+                            exp_cnt,
+                            m,
+                            top_k as u32,
+                            exp_in_dim as u32,
+                            exp_ff as u32,
+                            *up_ty,
+                            *gate_ty,
+                            *act_kind,
+                            cfg.sqrelu_clamp,
+                        )?;
+                        let inter_act_opt = if can_ff_dp4a {
+                            k.moe_quantize_inter_q8(
+                                moe_inter_act,
+                                moe_inter,
+                                moe_top_ids,
+                                *exp_start as u32,
+                                exp_cnt,
+                                (t_n * top_k) as u32,
+                                exp_ff as u32,
+                            )?;
+                            Some(&*moe_inter_act)
+                        } else {
+                            None
+                        };
+                        let lat_own = unsafe { &mut *lat_cells[gi].get() };
+                        k.moe_sharded_down_accum(
+                            lat_own,
+                            moe_inter,
+                            inter_act_opt,
+                            down_ptrs_dev,
+                            moe_top_ids,
+                            moe_top_w,
+                            *exp_start as u32,
+                            exp_cnt,
+                            m,
+                            top_k as u32,
+                            exp_ff as u32,
+                            exp_in_dim as u32,
+                            *down_ty,
+                        )?;
+                    } else {
+                        // Prefill (`t_n > 64`): micro-slice into `<= 64`-token tiles so `moe_inter` stays `<= 10 MiB`!
+                        k.moe_route_topk(
+                            moe_top_ids,
+                            moe_top_w,
+                            moe_r_logits,
+                            router_bias_dev.as_ref(),
+                            m,
+                            n_exp as u32,
+                            top_k as u32,
+                            cfg.moe_sigmoid,
+                            cfg.moe_norm_weights,
+                            cfg.router_bias_on_logits,
+                            cfg.expert_weights_scale,
+                        )?;
+                        let mut sub_ids = s.alloc_zeros::<u32>(MAX_MOE_MICRO_BATCH * top_k)?;
+                        let mut sub_w = s.alloc_zeros::<f32>(MAX_MOE_MICRO_BATCH * top_k)?;
+                        let mut sub_z = s.alloc_zeros::<f32>(MAX_MOE_MICRO_BATCH * exp_in_dim)?;
+                        let mut sub_out = s.alloc_zeros::<f32>(MAX_MOE_MICRO_BATCH * exp_in_dim)?;
+                        let mut off = 0usize;
+                        while off < t_n {
+                            let cnt = (t_n - off).min(MAX_MOE_MICRO_BATCH);
+                            s.memcpy_dtod(
+                                &moe_top_ids.slice(off * top_k..(off + cnt) * top_k),
+                                &mut sub_ids.slice_mut(0..cnt * top_k),
+                            )?;
+                            s.memcpy_dtod(
+                                &moe_top_w.slice(off * top_k..(off + cnt) * top_k),
+                                &mut sub_w.slice_mut(0..cnt * top_k),
+                            )?;
+                            s.memcpy_dtod(
+                                &moe_z_lat.slice(off * exp_in_dim..(off + cnt) * exp_in_dim),
+                                &mut sub_z.slice_mut(0..cnt * exp_in_dim),
+                            )?;
+                            s.memcpy_dtod(
+                                &zero_buf.slice(0..cnt * exp_in_dim),
+                                &mut sub_out.slice_mut(0..cnt * exp_in_dim),
+                            )?;
+                            let z_act_opt = if can_in_dp4a {
+                                k.quantize_act_q8(moe_z_lat_act, &sub_z, (cnt * exp_in_dim / 32) as u32)?;
+                                Some(&*moe_z_lat_act)
                             } else {
                                 None
                             };
-                            down[local_e].matmul(k, &mut one_out, &one_inter, inter_act, 1)?;
-                            k.scale(&mut one_out, weight, exp_in_dim as u32)?;
-                            let lat_own = unsafe { &mut *lat_cells[gi].get() };
-                            s.memcpy_dtod(&lat_own.slice(ti * exp_in_dim..(ti + 1) * exp_in_dim), &mut dst_tok)?;
-                            k.add_assign(&mut dst_tok, &one_out, exp_in_dim as u32)?;
-                            s.memcpy_dtod(&dst_tok, &mut lat_own.slice_mut(ti * exp_in_dim..(ti + 1) * exp_in_dim))?;
-                        } else {
-                            let mut grp_in = s.alloc_zeros::<f32>(cnt * exp_in_dim)?;
-                            for (bi, &(ti, _)) in assigned.iter().enumerate() {
-                                s.memcpy_dtod(
-                                    &z_lat.slice(ti * exp_in_dim..(ti + 1) * exp_in_dim),
-                                    &mut grp_in.slice_mut(bi * exp_in_dim..(bi + 1) * exp_in_dim),
+                            k.moe_sharded_up_act(
+                                moe_inter,
+                                &sub_z,
+                                z_act_opt,
+                                up_ptrs_dev,
+                                gate_ptrs_dev.as_ref(),
+                                &sub_ids,
+                                *exp_start as u32,
+                                exp_cnt,
+                                cnt as u32,
+                                top_k as u32,
+                                exp_in_dim as u32,
+                                exp_ff as u32,
+                                *up_ty,
+                                *gate_ty,
+                                *act_kind,
+                                cfg.sqrelu_clamp,
+                            )?;
+                            let inter_act_opt = if can_ff_dp4a {
+                                k.moe_quantize_inter_q8(
+                                    moe_inter_act,
+                                    moe_inter,
+                                    &sub_ids,
+                                    *exp_start as u32,
+                                    exp_cnt,
+                                    (cnt * top_k) as u32,
+                                    exp_ff as u32,
                                 )?;
-                            }
-                            let mut grp_inter = s.alloc_zeros::<f32>(cnt * exp_ff)?;
-                            if let Some(gv) = gate {
-                                let mut grp_up = s.alloc_zeros::<f32>(cnt * exp_ff)?;
-                                gv[local_e].matmul(k, &mut grp_inter, &grp_in, None, cnt as u32)?;
-                                up[local_e].matmul(k, &mut grp_up, &grp_in, None, cnt as u32)?;
-                                if *act_kind == 2 {
-                                    k.sqrelu_inplace(&mut grp_inter, cfg.sqrelu_clamp, (cnt * exp_ff) as u32)?;
-                                } else {
-                                    k.silu_inplace(&mut grp_inter, (cnt * exp_ff) as u32)?;
-                                }
-                                k.mul_assign(&mut grp_inter, &grp_up, (cnt * exp_ff) as u32)?;
+                                Some(&*moe_inter_act)
                             } else {
-                                up[local_e].matmul(k, &mut grp_inter, &grp_in, None, cnt as u32)?;
-                                if *act_kind == 2 {
-                                    k.sqrelu_inplace(&mut grp_inter, cfg.sqrelu_clamp, (cnt * exp_ff) as u32)?;
-                                } else {
-                                    k.silu_inplace(&mut grp_inter, (cnt * exp_ff) as u32)?;
-                                }
-                            }
-                            let mut grp_out = s.alloc_zeros::<f32>(cnt * exp_in_dim)?;
-                            down[local_e].matmul(k, &mut grp_out, &grp_inter, None, cnt as u32)?;
+                                None
+                            };
+                            k.moe_sharded_down_accum(
+                                &mut sub_out,
+                                moe_inter,
+                                inter_act_opt,
+                                down_ptrs_dev,
+                                &sub_ids,
+                                &sub_w,
+                                *exp_start as u32,
+                                exp_cnt,
+                                cnt as u32,
+                                top_k as u32,
+                                exp_ff as u32,
+                                exp_in_dim as u32,
+                                *down_ty,
+                            )?;
                             let lat_own = unsafe { &mut *lat_cells[gi].get() };
-                            for (bi, &(ti, weight)) in assigned.iter().enumerate() {
-                                s.memcpy_dtod(&grp_out.slice(bi * exp_in_dim..(bi + 1) * exp_in_dim), &mut one_out)?;
-                                k.scale(&mut one_out, weight, exp_in_dim as u32)?;
-                                s.memcpy_dtod(&lat_own.slice(ti * exp_in_dim..(ti + 1) * exp_in_dim), &mut dst_tok)?;
-                                k.add_assign(&mut dst_tok, &one_out, exp_in_dim as u32)?;
-                                s.memcpy_dtod(
-                                    &dst_tok,
-                                    &mut lat_own.slice_mut(ti * exp_in_dim..(ti + 1) * exp_in_dim),
-                                )?;
-                            }
+                            s.memcpy_dtod(
+                                &sub_out.slice(0..cnt * exp_in_dim),
+                                &mut lat_own.slice_mut(off * exp_in_dim..(off + cnt) * exp_in_dim),
+                            )?;
+                            off += cnt;
                         }
                     }
                 }
                 NcExperts::Tiered(bank) => {
+                    let r_host = s.clone_dtoh(&moe_r_logits.slice(0..t_n * n_exp))?;
+                    let mut exp_assignments: HashMap<usize, Vec<(usize, f32)>> = HashMap::new();
+                    let mut unique_exps = Vec::new();
+                    for ti in 0..t_n {
+                        let picks = route_nc_experts(
+                            &r_host[ti * n_exp..(ti + 1) * n_exp],
+                            router_bias.as_deref(),
+                            top_k,
+                            cfg.moe_sigmoid,
+                            cfg.moe_norm_weights,
+                            cfg.router_bias_on_logits,
+                            cfg.expert_weights_scale,
+                        );
+                        for (e, w) in picks {
+                            let list = exp_assignments.entry(e).or_default();
+                            if list.is_empty() {
+                                unique_exps.push(e);
+                            }
+                            list.push((ti, w));
+                        }
+                    }
+                    unique_exps.sort_unstable();
                     bank.prefetch(&unique_exps)?;
                     let mut one_in = s.alloc_zeros::<f32>(exp_in_dim)?;
                     let mut one_inter = s.alloc_zeros::<f32>(exp_ff)?;
@@ -2509,7 +2927,7 @@ fn exec_ffn_shard(
                     let mut dst_tok = s.alloc_zeros::<f32>(exp_in_dim)?;
                     for &e in &unique_exps {
                         for &(ti, weight) in &exp_assignments[&e] {
-                            s.memcpy_dtod(&z_lat.slice(ti * exp_in_dim..(ti + 1) * exp_in_dim), &mut one_in)?;
+                            s.memcpy_dtod(&moe_z_lat.slice(ti * exp_in_dim..(ti + 1) * exp_in_dim), &mut one_in)?;
                             bank.forward_expert(
                                 e,
                                 &unique_exps,
@@ -2542,48 +2960,33 @@ fn exec_ffn_shard(
             }
             if let Some(lu_sh) = latent_up_sh {
                 let sh_len = *latent_col_count;
-                let mut lat_slice = s.alloc_zeros::<f32>(t_n * sh_len)?;
                 if world == 1 {
-                    s.memcpy_dtod(&lat_reduced.slice(0..t_n * sh_len), &mut lat_slice)?;
+                    s.memcpy_dtod(&lat_reduced.slice(0..t_n * sh_len), &mut moe_lat_slice.slice_mut(0..t_n * sh_len))?;
                 } else {
-                    for ti in 0..t_n {
-                        let src0 = ti * exp_in_dim + *latent_col_start;
-                        s.memcpy_dtod(
-                            &lat_reduced.slice(src0..src0 + sh_len),
-                            &mut lat_slice.slice_mut(ti * sh_len..(ti + 1) * sh_len),
-                        )?;
-                    }
+                    k.strided_copy_rows(
+                        moe_lat_slice,
+                        lat_reduced,
+                        m,
+                        sh_len as u32,
+                        exp_in_dim as u32,
+                        *latent_col_start as u32,
+                        sh_len as u32,
+                        0,
+                    )?;
                 }
                 let lu_act = if t_n == 1 && lu_sh.uses_dp4a() {
-                    quantize_act_row(k, s, act_scratch_a, &lat_slice, sh_len)?
+                    quantize_act_row(k, s, act_scratch_a, moe_lat_slice, sh_len)?
                 } else {
                     None
                 };
-                let mut routed_part = s.alloc_zeros::<f32>(t_n * h)?;
-                lu_sh.matmul(k, &mut routed_part, &lat_slice, lu_act, m)?;
-                k.add_assign(d_part, &routed_part, (t_n * h) as u32)?;
+                lu_sh.matmul(k, moe_routed_part, moe_lat_slice, lu_act, m)?;
+                k.add_assign(d_part, moe_routed_part, (t_n * h) as u32)?;
             } else if gi == 0 {
-                // Non-latent MoE (`exp_in_dim == h`): add reduced expert output once on rank 0 before `d_part` all-reduce!
-                k.add_assign(
-                    d_part,
-                    &lat_reduced.slice(0..t_n * h).try_into_slice_copy(s, t_n * h)?,
-                    (t_n * h) as u32,
-                )?;
+                s.memcpy_dtod(&lat_reduced.slice(0..t_n * h), &mut moe_routed_part.slice_mut(0..t_n * h))?;
+                k.add_assign(d_part, moe_routed_part, (t_n * h) as u32)?;
             }
             Ok(())
         }
-    }
-}
-
-trait SliceCopyExt {
-    fn try_into_slice_copy(&self, s: &Arc<CudaStream>, n: usize) -> Result<CudaSlice<f32>>;
-}
-
-impl SliceCopyExt for cudarc::driver::CudaView<'_, f32> {
-    fn try_into_slice_copy(&self, s: &Arc<CudaStream>, n: usize) -> Result<CudaSlice<f32>> {
-        let mut out = s.alloc_zeros::<f32>(n)?;
-        s.memcpy_dtod(self, &mut out)?;
-        Ok(out)
     }
 }
 
@@ -2763,27 +3166,30 @@ impl NemoChonkBackend {
         let vocab_sh = self.vocab_sh;
         let hc_cnt = self.cfg.hc_count;
         let lat_dim = self.cfg.moe_latent_size.max(h);
-        let max_red = t_n * lat_dim;
+        let n_lin = self.linear_conv_dims.len();
         let capture_mtp = self.mtp.is_some() && head_mode != HeadMode::None;
 
-        let mut o_cells = Vec::with_capacity(world);
-        let mut d_cells = Vec::with_capacity(world);
-        let mut lat_cells = Vec::with_capacity(world);
-        for gi in 0..world {
-            let s = &self.tp.streams[gi];
-            o_cells.push(SyncCell::new(s.alloc_zeros::<f32>(t_n * h)?));
-            d_cells.push(SyncCell::new(s.alloc_zeros::<f32>(t_n * h)?));
-            lat_cells.push(SyncCell::new(s.alloc_zeros::<f32>(t_n * lat_dim)?));
-        }
+        let mut tmp_o_cells = Vec::new();
+        let mut tmp_d_cells = Vec::new();
+        let mut tmp_lat_cells = Vec::new();
+        let (o_cells_ref, d_cells_ref, lat_cells_ref): (&[SyncCell], &[SyncCell], &[SyncCell]) = if t_n <= MAX_WS_TOKENS
+        {
+            (&self.ws_o_cells, &self.ws_d_cells, &self.ws_lat_cells)
+        } else {
+            for gi in 0..world {
+                let s = &self.tp.streams[gi];
+                tmp_o_cells.push(SyncCell::new(s.alloc_zeros::<f32>(t_n * h)?));
+                tmp_d_cells.push(SyncCell::new(s.alloc_zeros::<f32>(t_n * h)?));
+                tmp_lat_cells.push(SyncCell::new(s.alloc_zeros::<f32>(t_n * lat_dim)?));
+            }
+            (&tmp_o_cells, &tmp_d_cells, &tmp_lat_cells)
+        };
 
         let mut seq_st_vec = self.seq_states.remove(&it.seq).unwrap();
         let barrier = std::sync::Barrier::new(world);
 
         type WorkerItemRes = (WorkerHeadOut, Vec<Vec<f32>>);
         let step_res: Result<Vec<WorkerItemRes>> = std::thread::scope(|sc| {
-            let o_cells_ref = &o_cells;
-            let d_cells_ref = &d_cells;
-            let lat_cells_ref = &lat_cells;
             let barrier_ref = &barrier;
             let tp_events_ref = &*self.tp.events;
             let ctxs_ref = &self.tp.ctxs;
@@ -2802,9 +3208,10 @@ impl NemoChonkBackend {
                 .kv_pools
                 .iter_mut()
                 .zip(self.dsa_idx_pools.iter_mut())
+                .zip(self.ws.iter_mut())
                 .zip(seq_st_vec.iter_mut())
                 .enumerate()
-                .map(|(gi, ((kv_g, idx_g), st_g))| {
+                .map(|(gi, (((kv_g, idx_g), ws_persist), st_g))| {
                     sc.spawn(move || -> Result<WorkerItemRes> {
                         unsafe {
                             let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
@@ -2815,51 +3222,54 @@ impl NemoChonkBackend {
                         let layers_g = &layers_ref[gi];
                         let ones_hv = &ones_hv_ref[gi];
 
-                        let ids_dev = s_g.clone_htod(&it.tokens)?;
-                        let mut x0 = s_g.alloc_zeros::<f32>(t_n * h)?;
-                        emb_g.gather(k_g, &mut x0, &ids_dev, m)?;
+                        let mut overflow_ws = if t_n > ws_persist.cap_rows {
+                            Some(NcGpuWorkspace::allocate(s_g, cfg_ref, layers_g, world, vocab_sh, n_lin, t_n)?)
+                        } else {
+                            None
+                        };
+                        let ws: &mut NcGpuWorkspace = overflow_ws.as_mut().unwrap_or(ws_persist);
+
+                        s_g.memcpy_htod(&it.tokens, &mut ws.ids.slice_mut(0..t_n))?;
+                        emb_g.gather(k_g, &mut ws.x0, &ws.ids, m)?;
                         for (off, emb_ov) in &it.embed_overrides {
                             if *off < t_n && emb_ov.len() == h {
-                                s_g.memcpy_htod(emb_ov.as_slice(), &mut x0.slice_mut(off * h..(off + 1) * h))?;
+                                s_g.memcpy_htod(emb_ov.as_slice(), &mut ws.x0.slice_mut(off * h..(off + 1) * h))?;
                             }
                         }
 
-                        let mut streams: Vec<CudaSlice<f32>> = Vec::with_capacity(hc_cnt);
-                        let mut next_streams: Vec<CudaSlice<f32>> = Vec::with_capacity(hc_cnt);
-                        for _ in 0..hc_cnt {
-                            let mut sc_buf = s_g.alloc_zeros::<f32>(t_n * h)?;
-                            s_g.memcpy_dtod(&x0, &mut sc_buf)?;
-                            streams.push(sc_buf);
-                            next_streams.push(s_g.alloc_zeros::<f32>(t_n * h)?);
+                        for sc_buf in ws.streams.iter_mut().take(hc_cnt) {
+                            s_g.memcpy_dtod(&ws.x0.slice(0..t_n * h), &mut sc_buf.slice_mut(0..t_n * h))?;
                         }
-
-                        let mut tmp = s_g.alloc_zeros::<f32>(t_n * h)?;
-                        let mut read_buf = s_g.alloc_zeros::<f32>(t_n * h)?;
-                        let mut normed = s_g.alloc_zeros::<f32>(t_n * h)?;
-                        let mut shortcut_buf = s_g.alloc_zeros::<f32>(t_n * h)?;
-                        let mut acc = s_g.alloc_zeros::<f32>(max_red)?;
-                        let mut recv = s_g.alloc_zeros::<f32>(max_red)?;
-                        let zero_buf = s_g.alloc_zeros::<f32>(max_red)?;
-                        let mut act_norm: Option<CudaSlice<u8>> = None;
-                        let mut act_scratch_a: Option<CudaSlice<u8>> = None;
-                        let mut act_scratch_b: Option<CudaSlice<u8>> = None;
-                        let mut shared_dsa_sels: SharedDsaSingle = Vec::new();
+                        for slot_l in ws.dsa_sel_lens.iter_mut().take(t_n) {
+                            *slot_l = None;
+                        }
 
                         for (il, lw) in layers_g.iter().enumerate() {
                             // Capture MoE shortcut BEFORE attention writes into `streams` (`shortcut_moe_pos1 = true`)!
                             let has_shortcut =
                                 if let NcFfn::Moe { hc_moe_read: Some(mr), pre_exp_norm: Some(pn), .. } = &lw.ffn {
-                                    wide_read_gpu(k_g, s_g, &streams, mr, &mut read_buf, &mut tmp, t_n * h)?;
-                                    k_g.rms_norm(&mut shortcut_buf, &read_buf, pn, cfg_ref.eps, m, hu)?;
+                                    wide_read_gpu(k_g, s_g, &ws.streams, mr, &mut ws.read_buf, &mut ws.tmp, t_n * h)?;
+                                    k_g.rms_norm(&mut ws.shortcut_buf, &ws.read_buf, pn, cfg_ref.eps, m, hu)?;
                                     true
                                 } else {
                                     false
                                 };
 
-                            wide_read_gpu(k_g, s_g, &streams, &lw.hc_attn.read, &mut read_buf, &mut tmp, t_n * h)?;
-                            k_g.rms_norm(&mut normed, &read_buf, &lw.mixer_norm, cfg_ref.eps, m, hu)?;
-                            let normed_act =
-                                if t_n == 1 { quantize_act_row(k_g, s_g, &mut act_norm, &normed, h)? } else { None };
+                            wide_read_gpu(
+                                k_g,
+                                s_g,
+                                &ws.streams,
+                                &lw.hc_attn.read,
+                                &mut ws.read_buf,
+                                &mut ws.tmp,
+                                t_n * h,
+                            )?;
+                            k_g.rms_norm(&mut ws.normed, &ws.read_buf, &lw.mixer_norm, cfg_ref.eps, m, hu)?;
+                            let normed_act = if t_n == 1 {
+                                quantize_act_row(k_g, s_g, &mut ws.act_norm, &ws.normed, h)?
+                            } else {
+                                None
+                            };
 
                             let o_part = unsafe { &mut *o_cells_ref[gi].get() };
                             let swa = cfg_ref.is_swa.get(il).copied().unwrap_or(false);
@@ -2899,9 +3309,12 @@ impl NemoChonkBackend {
                                         dt_bias_dev,
                                         ssm_norm.as_ref(),
                                         wo,
-                                        &normed,
+                                        &ws.normed,
                                         normed_act,
-                                        &mut act_scratch_a,
+                                        &mut ws.gdp_qkvg,
+                                        &mut ws.gdp_ab,
+                                        &mut ws.gdp_vout,
+                                        &mut ws.act_a,
                                         o_part,
                                         t_n,
                                     )?;
@@ -2931,7 +3344,7 @@ impl NemoChonkBackend {
                                         dt_bias,
                                         norm_w.as_ref(),
                                         out_proj,
-                                        &normed,
+                                        &ws.normed,
                                         o_part,
                                         t_n,
                                     )?;
@@ -2954,7 +3367,6 @@ impl NemoChonkBackend {
                                         cfg_ref,
                                         kv_g,
                                         idx_g,
-                                        &mut shared_dsa_sels,
                                         *attn_slot,
                                         *nqh_sh,
                                         *nkvh_sh,
@@ -2966,9 +3378,28 @@ impl NemoChonkBackend {
                                         k_norm.as_ref(),
                                         indexer.as_ref(),
                                         swa,
-                                        &normed,
+                                        &ws.normed,
                                         normed_act,
-                                        &mut act_scratch_a,
+                                        &mut ws.attn_q,
+                                        &mut ws.attn_k,
+                                        &mut ws.attn_v,
+                                        &mut ws.attn_out,
+                                        &mut ws.cos_dev,
+                                        &mut ws.sin_dev,
+                                        &mut ws.slots_dev,
+                                        &mut ws.seq_lens_dev,
+                                        &mut ws.btable_dev,
+                                        &mut ws.idx_k_raw,
+                                        &mut ws.idx_k_norm,
+                                        &mut ws.idx_q_in,
+                                        &mut ws.idx_q_all,
+                                        &mut ws.idx_w_dev,
+                                        &mut ws.idx_scores,
+                                        &mut ws.dsa_sel_bufs,
+                                        &mut ws.dsa_sel_lens,
+                                        &mut ws.q_one,
+                                        &mut ws.a_one,
+                                        &mut ws.act_a,
                                         o_part,
                                         it.start_pos,
                                         t_n,
@@ -2984,8 +3415,8 @@ impl NemoChonkBackend {
                                 s_g,
                                 tp_events_ref,
                                 o_cells_ref,
-                                &mut acc,
-                                &mut recv,
+                                &mut ws.acc,
+                                &mut ws.recv,
                                 (t_n * h) as u32,
                                 barrier_ref,
                             )?;
@@ -2993,23 +3424,34 @@ impl NemoChonkBackend {
                             wide_write_gpu(
                                 k_g,
                                 s_g,
-                                &mut streams,
-                                &mut next_streams,
+                                &mut ws.streams,
+                                &mut ws.next_streams,
                                 o_reduced,
                                 &lw.hc_attn,
-                                &mut tmp,
-                                &zero_buf,
+                                &mut ws.tmp,
+                                &ws.zero_buf,
                                 t_n * h,
                             )?;
 
                             if !matches!(lw.ffn, NcFfn::None) {
-                                wide_read_gpu(k_g, s_g, &streams, &lw.hc_ffn.read, &mut read_buf, &mut tmp, t_n * h)?;
+                                wide_read_gpu(
+                                    k_g,
+                                    s_g,
+                                    &ws.streams,
+                                    &lw.hc_ffn.read,
+                                    &mut ws.read_buf,
+                                    &mut ws.tmp,
+                                    t_n * h,
+                                )?;
                                 if let Some(fnw) = &lw.ffn_norm {
-                                    k_g.rms_norm(&mut normed, &read_buf, fnw, cfg_ref.eps, m, hu)?;
+                                    k_g.rms_norm(&mut ws.normed, &ws.read_buf, fnw, cfg_ref.eps, m, hu)?;
                                 } else {
-                                    s_g.memcpy_dtod(&read_buf, &mut normed)?;
+                                    s_g.memcpy_dtod(
+                                        &ws.read_buf.slice(0..t_n * h),
+                                        &mut ws.normed.slice_mut(0..t_n * h),
+                                    )?;
                                 }
-                                let sc_ref = if has_shortcut { &shortcut_buf } else { &normed };
+                                let sc_ref = if has_shortcut { &ws.shortcut_buf } else { &ws.normed };
                                 let d_part = unsafe { &mut *d_cells_ref[gi].get() };
                                 exec_ffn_shard(
                                     gi,
@@ -3019,15 +3461,26 @@ impl NemoChonkBackend {
                                     tp_events_ref,
                                     cfg_ref,
                                     &lw.ffn,
-                                    &normed,
+                                    &ws.normed,
                                     sc_ref,
                                     d_part,
                                     lat_cells_ref,
-                                    &mut acc,
-                                    &mut recv,
-                                    &zero_buf,
-                                    &mut act_scratch_a,
-                                    &mut act_scratch_b,
+                                    &mut ws.acc,
+                                    &mut ws.recv,
+                                    &ws.zero_buf,
+                                    &mut ws.ffn_inter,
+                                    &mut ws.ffn_up,
+                                    &mut ws.moe_r_logits,
+                                    &mut ws.moe_z_lat,
+                                    &mut ws.moe_z_lat_act,
+                                    &mut ws.moe_top_ids,
+                                    &mut ws.moe_top_w,
+                                    &mut ws.moe_inter,
+                                    &mut ws.moe_inter_act,
+                                    &mut ws.moe_lat_slice,
+                                    &mut ws.moe_routed_part,
+                                    &mut ws.act_a,
+                                    &mut ws.act_b,
                                     barrier_ref,
                                     t_n,
                                 )?;
@@ -3038,8 +3491,8 @@ impl NemoChonkBackend {
                                     s_g,
                                     tp_events_ref,
                                     d_cells_ref,
-                                    &mut acc,
-                                    &mut recv,
+                                    &mut ws.acc,
+                                    &mut ws.recv,
                                     (t_n * h) as u32,
                                     barrier_ref,
                                 )?;
@@ -3047,12 +3500,12 @@ impl NemoChonkBackend {
                                 wide_write_gpu(
                                     k_g,
                                     s_g,
-                                    &mut streams,
-                                    &mut next_streams,
+                                    &mut ws.streams,
+                                    &mut ws.next_streams,
                                     d_reduced,
                                     &lw.hc_ffn,
-                                    &mut tmp,
-                                    &zero_buf,
+                                    &mut ws.tmp,
+                                    &ws.zero_buf,
                                     t_n * h,
                                 )?;
                             }
@@ -3069,105 +3522,102 @@ impl NemoChonkBackend {
                         let head_out = match head_mode {
                             HeadMode::None => unreachable!(),
                             HeadMode::AllFull | HeadMode::AllGreedy => {
-                                wide_read_gpu(k_g, s_g, &streams, hc_head_ref, &mut read_buf, &mut tmp, t_n * h)?;
+                                wide_read_gpu(
+                                    k_g,
+                                    s_g,
+                                    &ws.streams,
+                                    hc_head_ref,
+                                    &mut ws.read_buf,
+                                    &mut ws.tmp,
+                                    t_n * h,
+                                )?;
                                 if gi == 0 && capture_mtp {
-                                    let host_all = s_g.clone_dtoh(&read_buf)?;
+                                    let host_all = s_g.clone_dtoh(&ws.read_buf.slice(0..t_n * h))?;
                                     captured_h0 = (0..t_n).map(|ti| host_all[ti * h..(ti + 1) * h].to_vec()).collect();
                                 }
-                                k_g.rms_norm(&mut normed, &read_buf, &out_norm_ref[gi], cfg_ref.eps, m, hu)?;
+                                k_g.rms_norm(&mut ws.normed, &ws.read_buf, &out_norm_ref[gi], cfg_ref.eps, m, hu)?;
                                 let lm_act = if t_n == 1 && out_w_ref[gi].uses_dp4a() {
-                                    quantize_act_row(k_g, s_g, &mut act_norm, &normed, h)?
+                                    quantize_act_row(k_g, s_g, &mut ws.act_norm, &ws.normed, h)?
                                 } else {
                                     None
                                 };
-                                let mut logits = s_g.alloc_zeros::<f32>(t_n * vocab_sh)?;
-                                out_w_ref[gi].matmul(k_g, &mut logits, &normed, lm_act, m)?;
+                                out_w_ref[gi].matmul(k_g, &mut ws.logits, &ws.normed, lm_act, m)?;
                                 if (cfg_ref.logit_scale - 1.0).abs() > f32::EPSILON {
-                                    k_g.scale(&mut logits, cfg_ref.logit_scale, (t_n * vocab_sh) as u32)?;
+                                    k_g.scale(&mut ws.logits, cfg_ref.logit_scale, (t_n * vocab_sh) as u32)?;
                                 }
                                 if cfg_ref.final_softcap > 0.0 {
-                                    k_g.softcap(&mut logits, cfg_ref.final_softcap, (t_n * vocab_sh) as u32)?;
+                                    k_g.softcap(&mut ws.logits, cfg_ref.final_softcap, (t_n * vocab_sh) as u32)?;
                                 }
                                 if head_mode == HeadMode::AllGreedy {
-                                    let mut best_ids = s_g.alloc_zeros::<u32>(t_n)?;
-                                    k_g.argmax_rows(&mut best_ids, &logits, m, vocab_sh as u32)?;
-                                    let lids = s_g.clone_dtoh(&best_ids)?;
-                                    let mut best_vals = s_g.alloc_zeros::<f32>(t_n)?;
+                                    k_g.argmax_rows(&mut ws.best_ids, &ws.logits, m, vocab_sh as u32)?;
+                                    let lids = s_g.clone_dtoh(&ws.best_ids.slice(0..t_n))?;
                                     for (ri, &lid) in lids.iter().enumerate() {
                                         let off = ri * vocab_sh + (lid as usize);
                                         s_g.memcpy_dtod(
-                                            &logits.slice(off..off + 1),
-                                            &mut best_vals.slice_mut(ri..ri + 1),
+                                            &ws.logits.slice(off..off + 1),
+                                            &mut ws.best_vals.slice_mut(ri..ri + 1),
                                         )?;
                                     }
-                                    let vals = s_g.clone_dtoh(&best_vals)?;
+                                    let vals = s_g.clone_dtoh(&ws.best_vals.slice(0..t_n))?;
                                     WorkerHeadOut::GreedyShard(
                                         (0..t_n)
                                             .map(|ri| ((gi * vocab_sh + lids[ri] as usize) as u32, vals[ri]))
                                             .collect(),
                                     )
                                 } else {
-                                    let part = s_g.clone_dtoh(&logits)?;
+                                    let part = s_g.clone_dtoh(&ws.logits.slice(0..t_n * vocab_sh))?;
                                     WorkerHeadOut::LogitShard { rows: t_n, data: part }
                                 }
                             }
                             HeadMode::LastFull | HeadMode::LastGreedy => {
                                 if gi == 0 && capture_mtp {
-                                    let tail_n = t_n.min(MTP_TAIL_WARMUP);
+                                    let tail_n = t_n.min(MTP_TAIL_WARMUP).min(ws.last_x.len() / h.max(1)).max(1);
                                     let tail_off = (t_n - tail_n) * h;
-                                    let mut tail_buf = s_g.alloc_zeros::<f32>(tail_n * h)?;
-                                    let mut tail_tmp = s_g.alloc_zeros::<f32>(tail_n * h)?;
                                     wide_read_range_gpu(
                                         k_g,
                                         s_g,
-                                        &streams,
+                                        &ws.streams,
                                         hc_head_ref,
-                                        &mut tail_buf,
-                                        &mut tail_tmp,
+                                        &mut ws.last_x,
+                                        &mut ws.last_tmp,
                                         tail_off,
                                         tail_n * h,
                                     )?;
-                                    let host_tail = s_g.clone_dtoh(&tail_buf)?;
+                                    let host_tail = s_g.clone_dtoh(&ws.last_x.slice(0..tail_n * h))?;
                                     captured_h0 =
                                         (0..tail_n).map(|ti| host_tail[ti * h..(ti + 1) * h].to_vec()).collect();
                                 }
-                                let mut last_x = s_g.alloc_zeros::<f32>(h)?;
-                                let mut last_tmp = s_g.alloc_zeros::<f32>(h)?;
                                 wide_read_range_gpu(
                                     k_g,
                                     s_g,
-                                    &streams,
+                                    &ws.streams,
                                     hc_head_ref,
-                                    &mut last_x,
-                                    &mut last_tmp,
+                                    &mut ws.last_x,
+                                    &mut ws.last_tmp,
                                     (t_n - 1) * h,
                                     h,
                                 )?;
-                                let mut last_n = s_g.alloc_zeros::<f32>(h)?;
-                                k_g.rms_norm(&mut last_n, &last_x, &out_norm_ref[gi], cfg_ref.eps, 1, hu)?;
+                                k_g.rms_norm(&mut ws.last_n, &ws.last_x, &out_norm_ref[gi], cfg_ref.eps, 1, hu)?;
                                 let lm_act = if out_w_ref[gi].uses_dp4a() {
-                                    quantize_act_row(k_g, s_g, &mut act_norm, &last_n, h)?
+                                    quantize_act_row(k_g, s_g, &mut ws.act_norm, &ws.last_n, h)?
                                 } else {
                                     None
                                 };
-                                let mut logits = s_g.alloc_zeros::<f32>(vocab_sh)?;
-                                out_w_ref[gi].matmul(k_g, &mut logits, &last_n, lm_act, 1)?;
+                                out_w_ref[gi].matmul(k_g, &mut ws.logits, &ws.last_n, lm_act, 1)?;
                                 if (cfg_ref.logit_scale - 1.0).abs() > f32::EPSILON {
-                                    k_g.scale(&mut logits, cfg_ref.logit_scale, vocab_sh as u32)?;
+                                    k_g.scale(&mut ws.logits, cfg_ref.logit_scale, vocab_sh as u32)?;
                                 }
                                 if cfg_ref.final_softcap > 0.0 {
-                                    k_g.softcap(&mut logits, cfg_ref.final_softcap, vocab_sh as u32)?;
+                                    k_g.softcap(&mut ws.logits, cfg_ref.final_softcap, vocab_sh as u32)?;
                                 }
                                 if head_mode == HeadMode::LastGreedy {
-                                    let mut best_id = s_g.alloc_zeros::<u32>(1)?;
-                                    k_g.argmax_rows(&mut best_id, &logits, 1, vocab_sh as u32)?;
-                                    let lid = s_g.clone_dtoh(&best_id)?[0] as usize;
-                                    let mut best_val = s_g.alloc_zeros::<f32>(1)?;
-                                    s_g.memcpy_dtod(&logits.slice(lid..lid + 1), &mut best_val)?;
-                                    let val = s_g.clone_dtoh(&best_val)?[0];
+                                    k_g.argmax_rows(&mut ws.best_ids, &ws.logits, 1, vocab_sh as u32)?;
+                                    let lid = s_g.clone_dtoh(&ws.best_ids.slice(0..1))?[0] as usize;
+                                    s_g.memcpy_dtod(&ws.logits.slice(lid..lid + 1), &mut ws.best_vals.slice_mut(0..1))?;
+                                    let val = s_g.clone_dtoh(&ws.best_vals.slice(0..1))?[0];
                                     WorkerHeadOut::GreedyShard(vec![((gi * vocab_sh + lid) as u32, val)])
                                 } else {
-                                    let part = s_g.clone_dtoh(&logits)?;
+                                    let part = s_g.clone_dtoh(&ws.logits.slice(0..vocab_sh))?;
                                     WorkerHeadOut::LogitShard { rows: 1, data: part }
                                 }
                             }
@@ -3204,6 +3654,17 @@ impl NemoChonkBackend {
     /// Multi-sequence continuous-batching decode (`m = B` single-token decodes across all `W` GPUs):
     /// reads all dense, attention, router, shared-expert, and grouped active routed-expert weights ONCE!
     fn forward_batched_impl(&mut self, items: &[ForwardItem], head_mode: HeadMode) -> Result<Vec<StepLogits>> {
+        if items.len() > MAX_WS_TOKENS {
+            let mut all = Vec::with_capacity(items.len());
+            let mut off = 0usize;
+            while off < items.len() {
+                let end = (off + MAX_WS_TOKENS).min(items.len());
+                all.extend(self.forward_batched_impl(&items[off..end], head_mode)?);
+                off = end;
+            }
+            return Ok(all);
+        }
+
         self.ensure_kv_allocated()?;
         let b_n = items.len();
         let h = self.cfg.hidden;
@@ -3212,8 +3673,6 @@ impl NemoChonkBackend {
         let world = self.world;
         let vocab_sh = self.vocab_sh;
         let hc_cnt = self.cfg.hc_count;
-        let lat_dim = self.cfg.moe_latent_size.max(h);
-        let max_red = b_n * lat_dim;
         let n_lin = self.linear_conv_dims.len();
         let capture_mtp = self.mtp.is_some();
 
@@ -3241,22 +3700,12 @@ impl NemoChonkBackend {
             }
         }
 
-        let mut o_cells = Vec::with_capacity(world);
-        let mut d_cells = Vec::with_capacity(world);
-        let mut lat_cells = Vec::with_capacity(world);
-        for gi in 0..world {
-            let s = &self.tp.streams[gi];
-            o_cells.push(SyncCell::new(s.alloc_zeros::<f32>(b_n * h)?));
-            d_cells.push(SyncCell::new(s.alloc_zeros::<f32>(b_n * h)?));
-            lat_cells.push(SyncCell::new(s.alloc_zeros::<f32>(b_n * lat_dim)?));
-        }
-
+        let o_cells_ref = &self.ws_o_cells;
+        let d_cells_ref = &self.ws_d_cells;
+        let lat_cells_ref = &self.ws_lat_cells;
         let barrier = std::sync::Barrier::new(world);
         type WorkerBatchRes = (WorkerHeadOut, Option<Vec<f32>>);
         let step_res: Result<Vec<WorkerBatchRes>> = std::thread::scope(|sc| {
-            let o_cells_ref = &o_cells;
-            let d_cells_ref = &d_cells;
-            let lat_cells_ref = &lat_cells;
             let barrier_ref = &barrier;
             let tp_events_ref = &*self.tp.events;
             let ctxs_ref = &self.tp.ctxs;
@@ -3277,9 +3726,10 @@ impl NemoChonkBackend {
                 .kv_pools
                 .iter_mut()
                 .zip(self.dsa_idx_pools.iter_mut())
+                .zip(self.ws.iter_mut())
                 .zip(per_gpu_states.iter_mut())
                 .enumerate()
-                .map(|(gi, ((kv_g, idx_g), sts_g))| {
+                .map(|(gi, (((kv_g, idx_g), ws), sts_g))| {
                     sc.spawn(move || -> Result<WorkerBatchRes> {
                         unsafe {
                             let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
@@ -3290,52 +3740,43 @@ impl NemoChonkBackend {
                         let layers_g = &layers_ref[gi];
                         let ones_hv = &ones_hv_ref[gi];
 
-                        let mut batch_conv_ptrs: Vec<CudaSlice<u64>> = Vec::with_capacity(n_lin);
-                        let mut batch_delta_ptrs: Vec<CudaSlice<u64>> = Vec::with_capacity(n_lin);
                         for sl in 0..n_lin {
                             let cps: Vec<u64> = sts_g.iter().map(|st| dev_addr_f32(s_g, &st.conv_states[sl])).collect();
                             let dps: Vec<u64> =
                                 sts_g.iter().map(|st| dev_addr_f32(s_g, &st.delta_states[sl])).collect();
-                            batch_conv_ptrs.push(s_g.clone_htod(&cps)?);
-                            batch_delta_ptrs.push(s_g.clone_htod(&dps)?);
+                            s_g.memcpy_htod(&cps, &mut ws.batch_conv_ptrs[sl].slice_mut(0..b_n))?;
+                            s_g.memcpy_htod(&dps, &mut ws.batch_delta_ptrs[sl].slice_mut(0..b_n))?;
                         }
 
-                        let ids_dev = s_g.clone_htod(toks_ref)?;
-                        let mut x0 = s_g.alloc_zeros::<f32>(b_n * h)?;
-                        emb_g.gather(k_g, &mut x0, &ids_dev, m)?;
-
-                        let mut streams: Vec<CudaSlice<f32>> = Vec::with_capacity(hc_cnt);
-                        let mut next_streams: Vec<CudaSlice<f32>> = Vec::with_capacity(hc_cnt);
-                        for _ in 0..hc_cnt {
-                            let mut sc_buf = s_g.alloc_zeros::<f32>(b_n * h)?;
-                            s_g.memcpy_dtod(&x0, &mut sc_buf)?;
-                            streams.push(sc_buf);
-                            next_streams.push(s_g.alloc_zeros::<f32>(b_n * h)?);
+                        s_g.memcpy_htod(toks_ref, &mut ws.ids.slice_mut(0..b_n))?;
+                        emb_g.gather(k_g, &mut ws.x0, &ws.ids, m)?;
+                        for sc_buf in ws.streams.iter_mut().take(hc_cnt) {
+                            s_g.memcpy_dtod(&ws.x0.slice(0..b_n * h), &mut sc_buf.slice_mut(0..b_n * h))?;
                         }
-
-                        let mut tmp = s_g.alloc_zeros::<f32>(b_n * h)?;
-                        let mut read_buf = s_g.alloc_zeros::<f32>(b_n * h)?;
-                        let mut normed = s_g.alloc_zeros::<f32>(b_n * h)?;
-                        let mut shortcut_buf = s_g.alloc_zeros::<f32>(b_n * h)?;
-                        let mut acc = s_g.alloc_zeros::<f32>(max_red)?;
-                        let mut recv = s_g.alloc_zeros::<f32>(max_red)?;
-                        let zero_buf = s_g.alloc_zeros::<f32>(max_red)?;
-                        let mut act_scratch_a: Option<CudaSlice<u8>> = None;
-                        let mut act_scratch_b: Option<CudaSlice<u8>> = None;
-                        let mut shared_dsa_sels: Vec<Option<(CudaSlice<u32>, u32)>> = (0..b_n).map(|_| None).collect();
+                        for slot_l in ws.dsa_sel_lens.iter_mut().take(b_n) {
+                            *slot_l = None;
+                        }
 
                         for (il, lw) in layers_g.iter().enumerate() {
                             let has_shortcut =
                                 if let NcFfn::Moe { hc_moe_read: Some(mr), pre_exp_norm: Some(pn), .. } = &lw.ffn {
-                                    wide_read_gpu(k_g, s_g, &streams, mr, &mut read_buf, &mut tmp, b_n * h)?;
-                                    k_g.rms_norm(&mut shortcut_buf, &read_buf, pn, cfg_ref.eps, m, hu)?;
+                                    wide_read_gpu(k_g, s_g, &ws.streams, mr, &mut ws.read_buf, &mut ws.tmp, b_n * h)?;
+                                    k_g.rms_norm(&mut ws.shortcut_buf, &ws.read_buf, pn, cfg_ref.eps, m, hu)?;
                                     true
                                 } else {
                                     false
                                 };
 
-                            wide_read_gpu(k_g, s_g, &streams, &lw.hc_attn.read, &mut read_buf, &mut tmp, b_n * h)?;
-                            k_g.rms_norm(&mut normed, &read_buf, &lw.mixer_norm, cfg_ref.eps, m, hu)?;
+                            wide_read_gpu(
+                                k_g,
+                                s_g,
+                                &ws.streams,
+                                &lw.hc_attn.read,
+                                &mut ws.read_buf,
+                                &mut ws.tmp,
+                                b_n * h,
+                            )?;
+                            k_g.rms_norm(&mut ws.normed, &ws.read_buf, &lw.mixer_norm, cfg_ref.eps, m, hu)?;
 
                             let o_part = unsafe { &mut *o_cells_ref[gi].get() };
                             let swa = cfg_ref.is_swa.get(il).copied().unwrap_or(false);
@@ -3360,8 +3801,8 @@ impl NemoChonkBackend {
                                         s_g,
                                         cfg_ref,
                                         ones_hv,
-                                        &batch_conv_ptrs[*linear_slot],
-                                        &batch_delta_ptrs[*linear_slot],
+                                        &ws.batch_conv_ptrs[*linear_slot],
+                                        &ws.batch_delta_ptrs[*linear_slot],
                                         true,
                                         *nh_sh,
                                         *num_hh,
@@ -3375,9 +3816,12 @@ impl NemoChonkBackend {
                                         dt_bias_dev,
                                         ssm_norm.as_ref(),
                                         wo,
-                                        &normed,
+                                        &ws.normed,
                                         None,
-                                        &mut act_scratch_a,
+                                        &mut ws.gdp_qkvg,
+                                        &mut ws.gdp_ab,
+                                        &mut ws.gdp_vout,
+                                        &mut ws.act_a,
                                         o_part,
                                         b_n,
                                     )?;
@@ -3396,7 +3840,7 @@ impl NemoChonkBackend {
                                     let mut one_in = s_g.alloc_zeros::<f32>(h)?;
                                     let mut one_out = s_g.alloc_zeros::<f32>(h)?;
                                     for bi in 0..b_n {
-                                        s_g.memcpy_dtod(&normed.slice(bi * h..(bi + 1) * h), &mut one_in)?;
+                                        s_g.memcpy_dtod(&ws.normed.slice(bi * h..(bi + 1) * h), &mut one_in)?;
                                         exec_linear_fallback(
                                             k_g,
                                             s_g,
@@ -3436,7 +3880,6 @@ impl NemoChonkBackend {
                                         cfg_ref,
                                         kv_g,
                                         idx_g,
-                                        &mut shared_dsa_sels,
                                         *attn_slot,
                                         *nqh_sh,
                                         *nkvh_sh,
@@ -3448,7 +3891,26 @@ impl NemoChonkBackend {
                                         k_norm.as_ref(),
                                         indexer.as_ref(),
                                         swa,
-                                        &normed,
+                                        &ws.normed,
+                                        &mut ws.attn_q,
+                                        &mut ws.attn_k,
+                                        &mut ws.attn_v,
+                                        &mut ws.attn_out,
+                                        &mut ws.cos_dev,
+                                        &mut ws.sin_dev,
+                                        &mut ws.slots_dev,
+                                        &mut ws.seq_lens_dev,
+                                        &mut ws.btable_dev,
+                                        &mut ws.idx_k_raw,
+                                        &mut ws.idx_k_norm,
+                                        &mut ws.idx_q_in,
+                                        &mut ws.idx_q_all,
+                                        &mut ws.idx_w_dev,
+                                        &mut ws.idx_scores,
+                                        &mut ws.dsa_sel_bufs,
+                                        &mut ws.dsa_sel_lens,
+                                        &mut ws.q_one,
+                                        &mut ws.a_one,
                                         o_part,
                                         pos_ref,
                                         bt_ref,
@@ -3463,8 +3925,8 @@ impl NemoChonkBackend {
                                 s_g,
                                 tp_events_ref,
                                 o_cells_ref,
-                                &mut acc,
-                                &mut recv,
+                                &mut ws.acc,
+                                &mut ws.recv,
                                 (b_n * h) as u32,
                                 barrier_ref,
                             )?;
@@ -3472,23 +3934,34 @@ impl NemoChonkBackend {
                             wide_write_gpu(
                                 k_g,
                                 s_g,
-                                &mut streams,
-                                &mut next_streams,
+                                &mut ws.streams,
+                                &mut ws.next_streams,
                                 o_reduced,
                                 &lw.hc_attn,
-                                &mut tmp,
-                                &zero_buf,
+                                &mut ws.tmp,
+                                &ws.zero_buf,
                                 b_n * h,
                             )?;
 
                             if !matches!(lw.ffn, NcFfn::None) {
-                                wide_read_gpu(k_g, s_g, &streams, &lw.hc_ffn.read, &mut read_buf, &mut tmp, b_n * h)?;
+                                wide_read_gpu(
+                                    k_g,
+                                    s_g,
+                                    &ws.streams,
+                                    &lw.hc_ffn.read,
+                                    &mut ws.read_buf,
+                                    &mut ws.tmp,
+                                    b_n * h,
+                                )?;
                                 if let Some(fnw) = &lw.ffn_norm {
-                                    k_g.rms_norm(&mut normed, &read_buf, fnw, cfg_ref.eps, m, hu)?;
+                                    k_g.rms_norm(&mut ws.normed, &ws.read_buf, fnw, cfg_ref.eps, m, hu)?;
                                 } else {
-                                    s_g.memcpy_dtod(&read_buf, &mut normed)?;
+                                    s_g.memcpy_dtod(
+                                        &ws.read_buf.slice(0..b_n * h),
+                                        &mut ws.normed.slice_mut(0..b_n * h),
+                                    )?;
                                 }
-                                let sc_ref = if has_shortcut { &shortcut_buf } else { &normed };
+                                let sc_ref = if has_shortcut { &ws.shortcut_buf } else { &ws.normed };
                                 let d_part = unsafe { &mut *d_cells_ref[gi].get() };
                                 exec_ffn_shard(
                                     gi,
@@ -3498,15 +3971,26 @@ impl NemoChonkBackend {
                                     tp_events_ref,
                                     cfg_ref,
                                     &lw.ffn,
-                                    &normed,
+                                    &ws.normed,
                                     sc_ref,
                                     d_part,
                                     lat_cells_ref,
-                                    &mut acc,
-                                    &mut recv,
-                                    &zero_buf,
-                                    &mut act_scratch_a,
-                                    &mut act_scratch_b,
+                                    &mut ws.acc,
+                                    &mut ws.recv,
+                                    &ws.zero_buf,
+                                    &mut ws.ffn_inter,
+                                    &mut ws.ffn_up,
+                                    &mut ws.moe_r_logits,
+                                    &mut ws.moe_z_lat,
+                                    &mut ws.moe_z_lat_act,
+                                    &mut ws.moe_top_ids,
+                                    &mut ws.moe_top_w,
+                                    &mut ws.moe_inter,
+                                    &mut ws.moe_inter_act,
+                                    &mut ws.moe_lat_slice,
+                                    &mut ws.moe_routed_part,
+                                    &mut ws.act_a,
+                                    &mut ws.act_b,
                                     barrier_ref,
                                     b_n,
                                 )?;
@@ -3517,8 +4001,8 @@ impl NemoChonkBackend {
                                     s_g,
                                     tp_events_ref,
                                     d_cells_ref,
-                                    &mut acc,
-                                    &mut recv,
+                                    &mut ws.acc,
+                                    &mut ws.recv,
                                     (b_n * h) as u32,
                                     barrier_ref,
                                 )?;
@@ -3526,12 +4010,12 @@ impl NemoChonkBackend {
                                 wide_write_gpu(
                                     k_g,
                                     s_g,
-                                    &mut streams,
-                                    &mut next_streams,
+                                    &mut ws.streams,
+                                    &mut ws.next_streams,
                                     d_reduced,
                                     &lw.hc_ffn,
-                                    &mut tmp,
-                                    &zero_buf,
+                                    &mut ws.tmp,
+                                    &ws.zero_buf,
                                     b_n * h,
                                 )?;
                             }
@@ -3540,33 +4024,37 @@ impl NemoChonkBackend {
                         for (bi, st) in sts_g.iter_mut().enumerate() {
                             st.pos = pos_ref[bi] + 1;
                         }
-                        wide_read_gpu(k_g, s_g, &streams, hc_head_ref, &mut read_buf, &mut tmp, b_n * h)?;
-                        let h0_host = if gi == 0 && capture_mtp { Some(s_g.clone_dtoh(&read_buf)?) } else { None };
+                        wide_read_gpu(k_g, s_g, &ws.streams, hc_head_ref, &mut ws.read_buf, &mut ws.tmp, b_n * h)?;
+                        let h0_host = if gi == 0 && capture_mtp && b_n == 1 {
+                            Some(s_g.clone_dtoh(&ws.read_buf.slice(0..b_n * h))?)
+                        } else {
+                            None
+                        };
 
-                        k_g.rms_norm(&mut normed, &read_buf, &out_norm_ref[gi], cfg_ref.eps, m, hu)?;
-                        let mut logits = s_g.alloc_zeros::<f32>(b_n * vocab_sh)?;
-                        out_w_ref[gi].matmul(k_g, &mut logits, &normed, None, m)?;
+                        k_g.rms_norm(&mut ws.normed, &ws.read_buf, &out_norm_ref[gi], cfg_ref.eps, m, hu)?;
+                        out_w_ref[gi].matmul(k_g, &mut ws.logits, &ws.normed, None, m)?;
                         if (cfg_ref.logit_scale - 1.0).abs() > f32::EPSILON {
-                            k_g.scale(&mut logits, cfg_ref.logit_scale, (b_n * vocab_sh) as u32)?;
+                            k_g.scale(&mut ws.logits, cfg_ref.logit_scale, (b_n * vocab_sh) as u32)?;
                         }
                         if cfg_ref.final_softcap > 0.0 {
-                            k_g.softcap(&mut logits, cfg_ref.final_softcap, (b_n * vocab_sh) as u32)?;
+                            k_g.softcap(&mut ws.logits, cfg_ref.final_softcap, (b_n * vocab_sh) as u32)?;
                         }
                         let head_out = if head_mode == HeadMode::AllGreedy {
-                            let mut best_ids = s_g.alloc_zeros::<u32>(b_n)?;
-                            k_g.argmax_rows(&mut best_ids, &logits, m, vocab_sh as u32)?;
-                            let lids = s_g.clone_dtoh(&best_ids)?;
-                            let mut best_vals = s_g.alloc_zeros::<f32>(b_n)?;
+                            k_g.argmax_rows(&mut ws.best_ids, &ws.logits, m, vocab_sh as u32)?;
+                            let lids = s_g.clone_dtoh(&ws.best_ids.slice(0..b_n))?;
                             for (bi, &lid) in lids.iter().enumerate() {
                                 let off = bi * vocab_sh + (lid as usize);
-                                s_g.memcpy_dtod(&logits.slice(off..off + 1), &mut best_vals.slice_mut(bi..bi + 1))?;
+                                s_g.memcpy_dtod(
+                                    &ws.logits.slice(off..off + 1),
+                                    &mut ws.best_vals.slice_mut(bi..bi + 1),
+                                )?;
                             }
-                            let vals = s_g.clone_dtoh(&best_vals)?;
+                            let vals = s_g.clone_dtoh(&ws.best_vals.slice(0..b_n))?;
                             WorkerHeadOut::GreedyShard(
                                 (0..b_n).map(|bi| ((gi * vocab_sh + lids[bi] as usize) as u32, vals[bi])).collect(),
                             )
                         } else {
-                            let part = s_g.clone_dtoh(&logits)?;
+                            let part = s_g.clone_dtoh(&ws.logits.slice(0..b_n * vocab_sh))?;
                             WorkerHeadOut::LogitShard { rows: b_n, data: part }
                         };
                         Ok((head_out, h0_host))
@@ -3628,31 +4116,34 @@ impl NemoChonkBackend {
         let hd = self.cfg.head_dim;
         let scale = 1.0 / (hd as f32).sqrt();
         let lat_dim = self.cfg.moe_latent_size.max(h);
-        let max_red = t_n * lat_dim;
+        let n_lin = self.linear_conv_dims.len();
 
         let mtp = self.mtp.as_mut().unwrap();
-        let mut o_cells = Vec::with_capacity(world);
-        let mut d_cells = Vec::with_capacity(world);
-        let mut lat_cells = Vec::with_capacity(world);
-        for gi in 0..world {
-            let s = &self.tp.streams[gi];
-            o_cells.push(SyncCell::new(s.alloc_zeros::<f32>(t_n * h)?));
-            d_cells.push(SyncCell::new(s.alloc_zeros::<f32>(t_n * h)?));
-            lat_cells.push(SyncCell::new(s.alloc_zeros::<f32>(t_n * lat_dim)?));
-        }
+        let mut tmp_o = Vec::new();
+        let mut tmp_d = Vec::new();
+        let mut tmp_l = Vec::new();
+        let (o_ref, d_ref, lat_ref): (&[SyncCell], &[SyncCell], &[SyncCell]) = if t_n <= MAX_WS_TOKENS {
+            (&self.ws_o_cells, &self.ws_d_cells, &self.ws_lat_cells)
+        } else {
+            for gi in 0..world {
+                let s = &self.tp.streams[gi];
+                tmp_o.push(SyncCell::new(s.alloc_zeros::<f32>(t_n * h)?));
+                tmp_d.push(SyncCell::new(s.alloc_zeros::<f32>(t_n * h)?));
+                tmp_l.push(SyncCell::new(s.alloc_zeros::<f32>(t_n * lat_dim)?));
+            }
+            (&tmp_o, &tmp_d, &tmp_l)
+        };
 
         let barrier = std::sync::Barrier::new(world);
         type MtpWorkerRes = (CudaSlice<f32>, u32, f32);
         let outs: Vec<MtpWorkerRes> = std::thread::scope(|sc| -> Result<Vec<MtpWorkerRes>> {
-            let o_ref = &o_cells;
-            let d_ref = &d_cells;
-            let lat_ref = &lat_cells;
             let bar_ref = &barrier;
             let tp_events_ref = &*self.tp.events;
             let ctxs_ref = &self.tp.ctxs;
             let kernels_ref = &self.tp.kernels;
             let streams_ref = &self.tp.streams;
             let embd_ref = &self.token_embd;
+            let layers_ref = &self.layers;
             let out_w_ref = &self.output;
             let cfg_ref = &self.cfg;
             let en_ref = &mtp.enorm;
@@ -3670,8 +4161,9 @@ impl NemoChonkBackend {
             let handles: Vec<_> = mtp
                 .kv_pools
                 .iter_mut()
+                .zip(self.ws.iter_mut())
                 .enumerate()
-                .map(|(gi, kv_g)| {
+                .map(|(gi, (kv_g, ws_persist))| {
                     sc.spawn(move || -> Result<MtpWorkerRes> {
                         unsafe {
                             let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
@@ -3679,70 +4171,62 @@ impl NemoChonkBackend {
                         let k_g = &kernels_ref[gi];
                         let s_g = &streams_ref[gi];
 
-                        let ids_dev = s_g.clone_htod(tok_in)?;
-                        let mut e_buf = s_g.alloc_zeros::<f32>(t_n * h)?;
-                        embd_ref[gi].gather(k_g, &mut e_buf, &ids_dev, m)?;
+                        let mut overflow_ws = if t_n > ws_persist.cap_rows {
+                            Some(NcGpuWorkspace::allocate(s_g, cfg_ref, &layers_ref[gi], world, vocab_sh, n_lin, t_n)?)
+                        } else {
+                            None
+                        };
+                        let ws: &mut NcGpuWorkspace = overflow_ws.as_mut().unwrap_or(ws_persist);
+
+                        s_g.memcpy_htod(tok_in, &mut ws.ids.slice_mut(0..t_n))?;
+                        embd_ref[gi].gather(k_g, &mut ws.x0, &ws.ids, m)?;
                         if let Some(en) = &en_ref[gi] {
-                            k_g.rms_norm_inplace(&mut e_buf, en, cfg_ref.eps, m, hu)?;
+                            k_g.rms_norm_inplace(&mut ws.x0, en, cfg_ref.eps, m, hu)?;
                         }
-                        let mut h_buf = if let Some(host_h) = h_in {
-                            s_g.clone_htod(host_h)?
+                        if let Some(host_h) = h_in {
+                            s_g.memcpy_htod(host_h, &mut ws.read_buf.slice_mut(0..t_n * h))?;
                         } else if let Some(gpu_hs) = prev_gpu_h {
-                            let mut cp = s_g.alloc_zeros::<f32>(t_n * h)?;
-                            s_g.memcpy_dtod(&gpu_hs[gi].slice(0..t_n * h), &mut cp)?;
-                            cp
+                            s_g.memcpy_dtod(&gpu_hs[gi].slice(0..t_n * h), &mut ws.read_buf.slice_mut(0..t_n * h))?;
                         } else {
                             bail!("MTP pass missing hidden input");
-                        };
+                        }
                         if let Some(hn) = &hn_ref[gi] {
-                            k_g.rms_norm_inplace(&mut h_buf, hn, cfg_ref.eps, m, hu)?;
+                            k_g.rms_norm_inplace(&mut ws.read_buf, hn, cfg_ref.eps, m, hu)?;
                         }
                         let mut fused = s_g.alloc_zeros::<f32>(t_n * 2 * h)?;
-                        for ti in 0..t_n {
-                            s_g.memcpy_dtod(
-                                &e_buf.slice(ti * h..(ti + 1) * h),
-                                &mut fused.slice_mut(ti * 2 * h..ti * 2 * h + h),
-                            )?;
-                            s_g.memcpy_dtod(
-                                &h_buf.slice(ti * h..(ti + 1) * h),
-                                &mut fused.slice_mut(ti * 2 * h + h..(ti + 1) * 2 * h),
-                            )?;
-                        }
+                        k_g.strided_copy_rows(&mut fused, &ws.x0, m, hu, hu, 0, 2 * hu, 0)?;
+                        k_g.strided_copy_rows(&mut fused, &ws.read_buf, m, hu, hu, 0, 2 * hu, hu)?;
 
-                        let mut act_a: Option<CudaSlice<u8>> = None;
-                        let mut act_b: Option<CudaSlice<u8>> = None;
                         let fused_act = if t_n == 1 && ehp_ref[gi].uses_dp4a() {
-                            quantize_act_row(k_g, s_g, &mut act_a, &fused, 2 * h)?
+                            quantize_act_row(k_g, s_g, &mut ws.act_a, &fused, 2 * h)?
                         } else {
                             None
                         };
                         let mut x = s_g.alloc_zeros::<f32>(t_n * h)?;
                         ehp_ref[gi].matmul(k_g, &mut x, &fused, fused_act, m)?;
 
-                        let mut normed = s_g.alloc_zeros::<f32>(t_n * h)?;
-                        k_g.rms_norm(&mut normed, &x, &an_ref[gi], cfg_ref.eps, m, hu)?;
+                        k_g.rms_norm(&mut ws.normed, &x, &an_ref[gi], cfg_ref.eps, m, hu)?;
                         let attn_act =
-                            if t_n == 1 { quantize_act_row(k_g, s_g, &mut act_a, &normed, h)? } else { None };
+                            if t_n == 1 { quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.normed, h)? } else { None };
 
-                        let mut q = s_g.alloc_zeros::<f32>(t_n * nqh_sh * hd)?;
-                        let mut kb = s_g.alloc_zeros::<f32>(t_n * hd)?;
-                        let mut vb = s_g.alloc_zeros::<f32>(t_n * hd)?;
-                        wq_ref[gi].matmul(k_g, &mut q, &normed, attn_act, m)?;
-                        wk_ref[gi].matmul(k_g, &mut kb, &normed, attn_act, m)?;
-                        wv_ref[gi].matmul(k_g, &mut vb, &normed, attn_act, m)?;
+                        wq_ref[gi].matmul(k_g, &mut ws.attn_q, &ws.normed, attn_act, m)?;
+                        wk_ref[gi].matmul(k_g, &mut ws.attn_k, &ws.normed, attn_act, m)?;
+                        wv_ref[gi].matmul(k_g, &mut ws.attn_v, &ws.normed, attn_act, m)?;
 
                         let slots = kv_g.build_slots(btable, kv_pos0, t_n)?;
-                        let slots_dev = s_g.clone_htod(&slots)?;
-                        let bt_dev = s_g.clone_htod(btable)?;
-                        kv_g.write_layer(k_g, 0, &kb, &vb, &slots_dev, m)?;
+                        s_g.memcpy_htod(&slots, &mut ws.slots_dev.slice_mut(0..t_n))?;
+                        if btable.len() > ws.btable_dev.len() {
+                            ws.btable_dev = s_g.alloc_zeros::<u32>(btable.len().next_power_of_two())?;
+                        }
+                        s_g.memcpy_htod(btable, &mut ws.btable_dev.slice_mut(0..btable.len()))?;
+                        kv_g.write_layer(k_g, 0, &ws.attn_k, &ws.attn_v, &ws.slots_dev, m)?;
 
-                        let mut attn = s_g.alloc_zeros::<f32>(t_n * nqh_sh * hd)?;
                         k_g.paged_attn_prefill(
-                            &mut attn,
-                            &q,
+                            &mut ws.attn_out,
+                            &ws.attn_q,
                             &kv_g.k_pools[0],
                             &kv_g.v_pools[0],
-                            &bt_dev,
+                            &ws.btable_dev,
                             kv_pos0 as u32,
                             m,
                             kv_g.block_size as u32,
@@ -3755,16 +4239,13 @@ impl NemoChonkBackend {
                             kv_g.dtype.code(),
                         )?;
                         let wo_act = if t_n == 1 && wo_ref[gi].uses_dp4a() {
-                            quantize_act_row(k_g, s_g, &mut act_a, &attn, nqh_sh * hd)?
+                            quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.attn_out, nqh_sh * hd)?
                         } else {
                             None
                         };
                         let o_part = unsafe { &mut *o_ref[gi].get() };
-                        wo_ref[gi].matmul(k_g, o_part, &attn, wo_act, m)?;
+                        wo_ref[gi].matmul(k_g, o_part, &ws.attn_out, wo_act, m)?;
 
-                        let mut acc = s_g.alloc_zeros::<f32>(max_red)?;
-                        let mut recv = s_g.alloc_zeros::<f32>(max_red)?;
-                        let zero_buf = s_g.alloc_zeros::<f32>(max_red)?;
                         all_reduce_coop(
                             gi,
                             world,
@@ -3772,8 +4253,8 @@ impl NemoChonkBackend {
                             s_g,
                             tp_events_ref,
                             o_ref,
-                            &mut acc,
-                            &mut recv,
+                            &mut ws.acc,
+                            &mut ws.recv,
                             (t_n * h) as u32,
                             bar_ref,
                         )?;
@@ -3782,15 +4263,14 @@ impl NemoChonkBackend {
                             k_g.add_assign(&mut x, o_red, (t_n * h) as u32)?;
                         }
 
-                        let mut sc_buf = s_g.alloc_zeros::<f32>(t_n * h)?;
                         let has_sc = if let NcFfn::Moe { pre_exp_norm: Some(pn), .. } = &ffn_ref[gi] {
-                            k_g.rms_norm(&mut sc_buf, &x, pn, cfg_ref.eps, m, hu)?;
+                            k_g.rms_norm(&mut ws.shortcut_buf, &x, pn, cfg_ref.eps, m, hu)?;
                             true
                         } else {
                             false
                         };
-                        k_g.rms_norm(&mut normed, &x, &fn_ref[gi], cfg_ref.eps, m, hu)?;
-                        let sc_in = if has_sc { &sc_buf } else { &normed };
+                        k_g.rms_norm(&mut ws.normed, &x, &fn_ref[gi], cfg_ref.eps, m, hu)?;
+                        let sc_in = if has_sc { &ws.shortcut_buf } else { &ws.normed };
                         let d_part = unsafe { &mut *d_ref[gi].get() };
                         exec_ffn_shard(
                             gi,
@@ -3800,15 +4280,26 @@ impl NemoChonkBackend {
                             tp_events_ref,
                             cfg_ref,
                             &ffn_ref[gi],
-                            &normed,
+                            &ws.normed,
                             sc_in,
                             d_part,
                             lat_ref,
-                            &mut acc,
-                            &mut recv,
-                            &zero_buf,
-                            &mut act_a,
-                            &mut act_b,
+                            &mut ws.acc,
+                            &mut ws.recv,
+                            &ws.zero_buf,
+                            &mut ws.ffn_inter,
+                            &mut ws.ffn_up,
+                            &mut ws.moe_r_logits,
+                            &mut ws.moe_z_lat,
+                            &mut ws.moe_z_lat_act,
+                            &mut ws.moe_top_ids,
+                            &mut ws.moe_top_w,
+                            &mut ws.moe_inter,
+                            &mut ws.moe_inter_act,
+                            &mut ws.moe_lat_slice,
+                            &mut ws.moe_routed_part,
+                            &mut ws.act_a,
+                            &mut ws.act_b,
                             bar_ref,
                             t_n,
                         )?;
@@ -3819,8 +4310,8 @@ impl NemoChonkBackend {
                             s_g,
                             tp_events_ref,
                             d_ref,
-                            &mut acc,
-                            &mut recv,
+                            &mut ws.acc,
+                            &mut ws.recv,
                             (t_n * h) as u32,
                             bar_ref,
                         )?;
@@ -3836,27 +4327,23 @@ impl NemoChonkBackend {
                             s_g.memcpy_dtod(&x.slice((t_n - 1) * h..t_n * h), &mut lx)?;
                             lx
                         };
-                        let mut head_n = s_g.alloc_zeros::<f32>(h)?;
-                        k_g.rms_norm(&mut head_n, &last_x, &shn_ref[gi], cfg_ref.eps, 1, hu)?;
+                        k_g.rms_norm(&mut ws.last_n, &last_x, &shn_ref[gi], cfg_ref.eps, 1, hu)?;
                         let lm_act = if out_w_ref[gi].uses_dp4a() {
-                            quantize_act_row(k_g, s_g, &mut act_a, &head_n, h)?
+                            quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.last_n, h)?
                         } else {
                             None
                         };
-                        let mut logits = s_g.alloc_zeros::<f32>(vocab_sh)?;
-                        out_w_ref[gi].matmul(k_g, &mut logits, &head_n, lm_act, 1)?;
+                        out_w_ref[gi].matmul(k_g, &mut ws.logits, &ws.last_n, lm_act, 1)?;
                         if (cfg_ref.logit_scale - 1.0).abs() > f32::EPSILON {
-                            k_g.scale(&mut logits, cfg_ref.logit_scale, vocab_sh as u32)?;
+                            k_g.scale(&mut ws.logits, cfg_ref.logit_scale, vocab_sh as u32)?;
                         }
                         if cfg_ref.final_softcap > 0.0 {
-                            k_g.softcap(&mut logits, cfg_ref.final_softcap, vocab_sh as u32)?;
+                            k_g.softcap(&mut ws.logits, cfg_ref.final_softcap, vocab_sh as u32)?;
                         }
-                        let mut best_id = s_g.alloc_zeros::<u32>(1)?;
-                        k_g.argmax_rows(&mut best_id, &logits, 1, vocab_sh as u32)?;
-                        let lid = s_g.clone_dtoh(&best_id)?[0] as usize;
-                        let mut best_val = s_g.alloc_zeros::<f32>(1)?;
-                        s_g.memcpy_dtod(&logits.slice(lid..lid + 1), &mut best_val)?;
-                        let val = s_g.clone_dtoh(&best_val)?[0];
+                        k_g.argmax_rows(&mut ws.best_ids, &ws.logits, 1, vocab_sh as u32)?;
+                        let lid = s_g.clone_dtoh(&ws.best_ids.slice(0..1))?[0] as usize;
+                        s_g.memcpy_dtod(&ws.logits.slice(lid..lid + 1), &mut ws.best_vals.slice_mut(0..1))?;
+                        let val = s_g.clone_dtoh(&ws.best_vals.slice(0..1))?[0];
                         Ok((last_x, (gi * vocab_sh + lid) as u32, val))
                     })
                 })
