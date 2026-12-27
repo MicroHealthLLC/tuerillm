@@ -948,3 +948,273 @@ pub unsafe extern "ptx-kernel" fn gemma_k_decode_reduce(
         d += 128;
     }
 }
+
+// =============================================================================================
+// Small-batch (m = 2..64) Q8_0 x ActQ8 int8 tensor-core GEMM with split-K
+// (`gemma_k_w8a8_sk_t{16,32,64}` + `gemma_k_splitk_reduce`).
+//
+// llama.cpp `mmq.cuh` structure for the memory-bound decode regime: weight tiles (64 rows x 8
+// Q8_0 blocks = 64 x 272 B) and activation tiles (`NT * 8` tokens x 8 `ActQ8` blocks) are staged
+// in shared memory by coalesced `cp.async` copies (`load_tiles_q8_0` / `load_tiles_q8_1`
+// analogue), consumed by `mma.m16n8k32.s8` (`vec_dot_q8_0_q8_1_mma`), and K is split across CTAs
+// (`mul_mat_q_process_tile` + `mul_mat_q_stream_k_fixup`, here as fixed split-K partials plus a
+// reduce) so skinny projections (Gemma `ffn_down` 10240 -> 2560, `attn_output` 2048 -> 2560)
+// fill the GPU: the register-direct W8A8 tile launches only `n_out / 16` CTAs there, and the
+// smem-tiled 128x32 one has no split-K at all.
+//
+// CTA = 4 warps; warp `w` owns weight rows `16w..16w+16` of the tile and all `NT` token tiles.
+// Smem stage: W `[64][272]` (row stride 68 words -> conflict-free A-fragment reads) then A
+// `[NT*8][336]` (8 x 40-byte `ActQ8` blocks + 16 B pad -> conflict-free B-fragment reads).
+// Launch: `grid = (ceil(n_out / 64), n_splits)`, `block = 128`, dynamic smem `ST * stage`.
+// Preconditions (host): `n_in % 256 == 0`, `w` and `x_act` 16 / 8-byte aligned, `m <= NT * 8`.
+// `n_splits == 1` writes `y[m][n_out]`; else `part[split][m][n_out]` for `gemma_k_splitk_reduce`.
+// =============================================================================================
+
+#[cfg(feature = "mma")]
+core::arch::global_asm!(".extern .shared .align 128 .b8 gk_dyn_smem[];");
+
+#[cfg(feature = "mma")]
+const SK_ROWS: usize = 64;
+#[cfg(feature = "mma")]
+const SK_WROW: usize = 272; // 8 Q8_0 blocks
+#[cfg(feature = "mma")]
+const SK_AROW: usize = 336; // 8 ActQ8 blocks (320 B) + 16 B pad
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn lds_u16x2_b2(addr: u32) -> u32 {
+    let out: u32;
+    core::arch::asm!(
+        "{{ .reg .b32 %lo, %hi; ld.shared.u16 %lo, [{a}]; ld.shared.u16 %hi, [{a}+2]; bfi.b32 {o}, %hi, %lo, 16, 16; }}",
+        o = out(reg32) out,
+        a = in(reg32) addr,
+        options(readonly, nostack),
+    );
+    out
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn lds_u32(addr: u32) -> u32 {
+    let r: u32;
+    core::arch::asm!("ld.shared.b32 {r}, [{a}];", r = out(reg32) r, a = in(reg32) addr, options(readonly, nostack));
+    r
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn lds_f16_f32(addr: u32) -> f32 {
+    let bits: u32;
+    core::arch::asm!(
+        "{{ .reg .b16 %h; .reg .f32 %f; ld.shared.b16 %h, [{a}]; cvt.f32.f16 %f, %h; mov.b32 {o}, %f; }}",
+        o = out(reg32) bits,
+        a = in(reg32) addr,
+        options(readonly, nostack),
+    );
+    f32::from_bits(bits)
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn mma_s8(a: [u32; 4], b: [u32; 2]) -> [i32; 4] {
+    let (d0, d1, d2, d3): (i32, i32, i32, i32);
+    let z = 0i32;
+    core::arch::asm!(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{{d0},{d1},{d2},{d3}}}, {{{a0},{a1},{a2},{a3}}}, {{{b0},{b1}}}, {{{z},{z},{z},{z}}};",
+        d0 = out(reg32) d0, d1 = out(reg32) d1, d2 = out(reg32) d2, d3 = out(reg32) d3,
+        a0 = in(reg32) a[0], a1 = in(reg32) a[1], a2 = in(reg32) a[2], a3 = in(reg32) a[3],
+        b0 = in(reg32) b[0], b1 = in(reg32) b[1],
+        z = in(reg32) z,
+        options(pure, nomem, nostack),
+    );
+    [d0, d1, d2, d3]
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn w8a8_sk_core<const NT: usize, const ST: usize>(
+    y: *mut f32,
+    part: *mut f32,
+    w: *const u8,
+    x_act: *const u8,
+    m: u32,
+    n_in: u32,
+    n_out: u32,
+    n_splits: u32,
+    sm_s: u32,
+) {
+    let ntok = NT * 8;
+    let stage = SK_ROWS * SK_WROW + ntok * SK_AROW;
+    let t = _thread_idx_x() as usize;
+    let lane = t & 31;
+    let wid = t >> 5;
+    let group = lane >> 2;
+    let tig = lane & 3;
+    let row0 = _block_idx_x() as usize * SK_ROWS;
+    let split = _block_idx_y() as usize;
+    let nblk = (n_in >> 5) as usize;
+    let n_chunks = nblk >> 3;
+    let per = udiv(n_chunks + n_splits as usize - 1, n_splits as usize);
+    let c_begin = split * per;
+    let c_end = if c_begin + per < n_chunks { c_begin + per } else { n_chunks };
+    let n_my = c_end.saturating_sub(c_begin);
+    let row_bytes = nblk * 34;
+    let a_stride = nblk * 40;
+    let mm = m as usize;
+    let no = n_out as usize;
+
+    // Producer: every thread copies its share of the stage (W: 64 rows x 17 x 16 B; A: tokens x
+    // 8 blocks x 5 x 8 B). Out-of-range rows / tokens are skipped (masked at the store).
+    macro_rules! issue {
+        ($ci:expr) => {{
+            let ci: usize = $ci;
+            if ci < n_my {
+                let c = c_begin + ci;
+                let base = sm_s + (urem(ci, ST) * stage) as u32;
+                let mut i = t;
+                while i < SK_ROWS * 17 {
+                    let r = i / 17;
+                    let col = i - r * 17;
+                    if row0 + r < no {
+                        cp_async16(
+                            base + (r * SK_WROW + col * 16) as u32,
+                            w.add((row0 + r) * row_bytes + c * SK_WROW + col * 16),
+                        );
+                    }
+                    i += 128;
+                }
+                let abase = base + (SK_ROWS * SK_WROW) as u32;
+                let mut i = t;
+                while i < ntok * 40 {
+                    let tok = i / 40;
+                    let rem = i - tok * 40;
+                    if tok < mm {
+                        // rem = blk * 5 + piece
+                        let blk = rem / 5;
+                        let piece = rem - blk * 5;
+                        cp_async8(
+                            abase + (tok * SK_AROW + blk * 40 + piece * 8) as u32,
+                            x_act.add(tok * a_stride + (c * 8 + blk) * 40 + piece * 8),
+                        );
+                    }
+                    i += 128;
+                }
+            }
+            cp_async_commit();
+        }};
+    }
+
+    let mut acc = [[0.0f32; 4]; NT];
+    gk_unroll!(st < 8 => {
+        if st + 1 < ST {
+            issue!(st);
+        }
+    });
+    let mut ci = 0usize;
+    while ci < n_my {
+        issue!(ci + ST - 1);
+        match ST {
+            4 => cp_async_wait::<3>(),
+            3 => cp_async_wait::<2>(),
+            2 => cp_async_wait::<1>(),
+            _ => cp_async_wait::<0>(),
+        }
+        _syncthreads();
+        let base = sm_s + (urem(ci, ST) * stage) as u32;
+        let wlo = base + ((wid * 16 + group) * SK_WROW) as u32;
+        let whi = wlo + (8 * SK_WROW) as u32;
+        let abase = base + (SK_ROWS * SK_WROW) as u32;
+        gk_unroll!(blk < 8 => {
+            let bo = (blk * 34) as u32;
+            let a = [
+                lds_u16x2_b2(wlo + bo + 2 + (tig * 4) as u32),
+                lds_u16x2_b2(whi + bo + 2 + (tig * 4) as u32),
+                lds_u16x2_b2(wlo + bo + 18 + (tig * 4) as u32),
+                lds_u16x2_b2(whi + bo + 18 + (tig * 4) as u32),
+            ];
+            let sw0 = lds_f16_f32(wlo + bo);
+            let sw1 = lds_f16_f32(whi + bo);
+            gk_unroll!(nt < NT => {
+                let tb = abase + ((nt * 8 + group) * SK_AROW + blk * 40 + 8 + tig * 4) as u32;
+                let bfr = [lds_u32(tb), lds_u32(tb + 16)];
+                let ts = abase + ((nt * 8 + tig * 2) * SK_AROW + blk * 40) as u32;
+                let sx0 = f32::from_bits(lds_u32(ts));
+                let sx1 = f32::from_bits(lds_u32(ts + SK_AROW as u32));
+                let d = mma_s8(a, bfr);
+                acc[nt][0] += d[0] as f32 * (sw0 * sx0);
+                acc[nt][1] += d[1] as f32 * (sw0 * sx1);
+                acc[nt][2] += d[2] as f32 * (sw1 * sx0);
+                acc[nt][3] += d[3] as f32 * (sw1 * sx1);
+            });
+        });
+        _syncthreads();
+        ci += 1;
+    }
+    cp_async_wait::<0>();
+
+    let dst = if n_splits > 1 { part.add(split * mm * no) } else { y };
+    let r_lo = row0 + wid * 16 + group;
+    gk_unroll!(nt < NT => {
+        let t0 = nt * 8 + tig * 2;
+        let v = acc[nt];
+        if r_lo < no {
+            if t0 < mm {
+                *dst.add(t0 * no + r_lo) = v[0];
+            }
+            if t0 + 1 < mm {
+                *dst.add((t0 + 1) * no + r_lo) = v[1];
+            }
+        }
+        if r_lo + 8 < no {
+            if t0 < mm {
+                *dst.add(t0 * no + r_lo + 8) = v[2];
+            }
+            if t0 + 1 < mm {
+                *dst.add((t0 + 1) * no + r_lo + 8) = v[3];
+            }
+        }
+    });
+}
+
+macro_rules! gk_w8a8_sk_kernel {
+    ($name:ident, $nt:expr, $st:expr) => {
+        /// Split-K small-batch W8A8 GEMM; see the section comment above.
+        #[cfg(feature = "mma")]
+        #[no_mangle]
+        pub unsafe extern "ptx-kernel" fn $name(
+            y: *mut f32,
+            part: *mut f32,
+            w: *const u8,
+            x_act: *const u8,
+            m: u32,
+            n_in: u32,
+            n_out: u32,
+            n_splits: u32,
+        ) {
+            let sm_s: u32;
+            core::arch::asm!("mov.u32 {0}, gk_dyn_smem;", out(reg32) sm_s);
+            w8a8_sk_core::<{ $nt }, { $st }>(y, part, w, x_act, m, n_in, n_out, n_splits, sm_s);
+        }
+    };
+}
+// dynamic smem = ST * (64*272 + NT*8*336): t16 4*22784 = 91136, t32 3*28160 = 84480, t64 2*38912 = 77824
+gk_w8a8_sk_kernel!(gemma_k_w8a8_sk_t16, 2, 4);
+gk_w8a8_sk_kernel!(gemma_k_w8a8_sk_t32, 4, 3);
+gk_w8a8_sk_kernel!(gemma_k_w8a8_sk_t64, 8, 2);
+
+/// `y[i] = sum_s part[s * n + i]` for `i < n` (split-K reduction). `grid = ceil(n / 256)`, `block = 256`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn gemma_k_splitk_reduce(y: *mut f32, part: *const f32, n: u32, n_splits: u32) {
+    let i = _block_idx_x() as usize * 256 + _thread_idx_x() as usize;
+    if i >= n as usize {
+        return;
+    }
+    let mut a = 0.0f32;
+    let mut s = 0usize;
+    while s < n_splits as usize {
+        a += *part.add(s * n as usize + i);
+        s += 1;
+    }
+    *y.add(i) = a;
+}

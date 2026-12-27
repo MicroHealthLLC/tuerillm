@@ -307,6 +307,7 @@ impl LayerWeights {
     fn project_qkv(
         &self,
         k: &Kernels,
+        gk: Option<&gk::GemmaK>,
         normed: &CudaSlice<f32>,
         act_h: Option<&CudaSlice<u8>>,
         m: u32,
@@ -321,14 +322,14 @@ impl LayerWeights {
         let kv_dim = (self.n_kv_heads * hd) as u32;
         match &self.qkv {
             GemmaQkv::Fused(wqkv) => {
-                wqkv.matmul(k, qkv_tmp, normed, act_h, m)?;
+                qmm(k, gk, wqkv, qkv_tmp, normed, act_h, m)?;
                 k.split3_rows(q, kbuf, vbuf, qkv_tmp, m, q_dim, kv_dim, kv_dim)?;
             }
             GemmaQkv::Split { wq, wk, wv } => {
-                wq.matmul(k, q, normed, act_h, m)?;
+                qmm(k, gk, wq, q, normed, act_h, m)?;
                 if own_kv {
-                    wk.as_ref().unwrap().matmul(k, kbuf, normed, act_h, m)?;
-                    wv.as_ref().unwrap().matmul(k, vbuf, normed, act_h, m)?;
+                    qmm(k, gk, wk.as_ref().unwrap(), kbuf, normed, act_h, m)?;
+                    qmm(k, gk, wv.as_ref().unwrap(), vbuf, normed, act_h, m)?;
                 }
             }
         }
@@ -339,6 +340,7 @@ impl LayerWeights {
     fn project_ffn_gate_up_and_down(
         &self,
         k: &Kernels,
+        gk: Option<&gk::GemmaK>,
         normed: &CudaSlice<f32>,
         x_act: &mut CudaSlice<u8>,
         has_norm_act: bool,
@@ -354,10 +356,10 @@ impl LayerWeights {
         let act_in = has_norm_act.then_some(&*x_act);
         match &self.ffn {
             GemmaFfn::Fused(w_gu) => {
-                w_gu.matmul(k, gate_up_tmp, normed, act_in, m)?;
+                qmm(k, gk, w_gu, gate_up_tmp, normed, act_in, m)?;
                 if self.ffn_down.uses_dp4a() && inter.is_multiple_of(32) {
                     k.gated_mlp_split_quant_q8(x_act, None, gate_up_tmp, m, iu, 1, 0.0)?;
-                    return self.ffn_down.matmul(k, down, gate, Some(&*x_act), m);
+                    return qmm(k, gk, &self.ffn_down, down, gate, Some(&*x_act), m);
                 }
                 k.gated_mlp_split(gate, gate_up_tmp, m, iu, 1, 0.0)?;
             }
@@ -365,8 +367,8 @@ impl LayerWeights {
                 if m == 1 && act_in.is_none() {
                     k.ffn_gate_up_gguf(gate, &wg.bytes, wg.ty, &wu.bytes, wu.ty, normed, h as u32, iu, 1)?;
                 } else {
-                    wg.matmul(k, gate, normed, act_in, m)?;
-                    wu.matmul(k, gate_up_tmp, normed, act_in, m)?;
+                    qmm(k, gk, wg, gate, normed, act_in, m)?;
+                    qmm(k, gk, wu, gate_up_tmp, normed, act_in, m)?;
                     k.gelu_tanh_inplace(gate, i_n)?;
                     k.mul_assign(gate, gate_up_tmp, i_n)?;
                 }
@@ -374,7 +376,7 @@ impl LayerWeights {
         }
         if self.ffn_down.uses_dp4a() && inter.is_multiple_of(32) {
             k.quantize_act_q8(x_act, gate, m * (iu / 32))?;
-            self.ffn_down.matmul(k, down, gate, Some(&*x_act), m)
+            qmm(k, gk, &self.ffn_down, down, gate, Some(&*x_act), m)
         } else {
             self.ffn_down.matmul(k, down, gate, None, m)
         }
@@ -697,6 +699,33 @@ fn dequant_any_row(ty: GgmlType, bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     let mut out = vec![0f32; n];
     tllm_core::ops::dequant_gguf_row(ty, bytes, &mut out)?;
     Ok(out)
+}
+
+/// `y = x · Wᵀ`, routed to the split-K small-batch W8A8 GEMM ([`gk::GemmaK::w8a8_sk`]) for `Q8_0`
+/// weights at `TLLM_GEMMA_SK_MIN (default 12) <= m <= 64` with a pre-quantized activation,
+/// else the shared dispatcher ([`QuantWeight::matmul`]).
+fn qmm(
+    k: &Kernels,
+    gk: Option<&gk::GemmaK>,
+    w: &QuantWeight,
+    y: &mut CudaSlice<f32>,
+    x: &CudaSlice<f32>,
+    act: Option<&CudaSlice<u8>>,
+    m: u32,
+) -> Result<()> {
+    static SK_MIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let sk_min =
+        *SK_MIN.get_or_init(|| std::env::var("TLLM_GEMMA_SK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(12));
+    if let (Some(g), Some(a)) = (gk, act) {
+        if w.ty == GgmlType::Q8_0
+            && m >= sk_min.max(2)
+            && m <= 64
+            && g.w8a8_sk(y, &w.bytes, a, m, w.n_in as u32, w.n_out as u32)?
+        {
+            return Ok(());
+        }
+    }
+    w.matmul(k, y, x, act, m)
 }
 
 /// Paged decode attention: the Gemma FlashInfer-style kernel when loaded and the geometry fits
@@ -1542,7 +1571,7 @@ impl GemmaBackend {
 
             // --- attention ---
             k.rms_norm(&mut normed, &x, &lw.attn_norm, c.eps, m, hu)?;
-            lw.project_qkv(k, &normed, None, m, hd, own_kv, &mut q, &mut kbuf, &mut vbuf, &mut qkv_tmp)?;
+            lw.project_qkv(k, None, &normed, None, m, hd, own_kv, &mut q, &mut kbuf, &mut vbuf, &mut qkv_tmp)?;
             k.rms_norm_inplace(&mut q, &lw.q_norm, c.eps, (t_n * nql) as u32, hd as u32)?;
             k.rope_neox(&mut q, cos, sin, m, nql as u32, hd as u32)?;
 
@@ -1761,7 +1790,7 @@ impl GemmaBackend {
                 }
             }
             let act_h = if m == 1 && h.is_multiple_of(32) { x_act.as_ref() } else { None };
-            lw.project_qkv(k, &normed, act_h, m, hd, own_kv, &mut q, &mut kbuf, &mut vbuf, &mut qkv_tmp)?;
+            lw.project_qkv(k, None, &normed, act_h, m, hd, own_kv, &mut q, &mut kbuf, &mut vbuf, &mut qkv_tmp)?;
             k.rms_norm_inplace(&mut q, &lw.q_norm, c.eps, (t_n * nql) as u32, hd as u32)?;
             k.rope_neox(&mut q, cos, sin, m, nql as u32, hd as u32)?;
 
@@ -2061,7 +2090,7 @@ impl GemmaBackend {
             let own_kv = il < c.own_kv_layers;
 
             k.rms_norm(&mut normed, &x, &lw.attn_norm, c.eps, m, hu)?;
-            lw.project_qkv(k, &normed, None, m, hd, own_kv, &mut q, &mut kbuf, &mut vbuf, &mut qkv_tmp)?;
+            lw.project_qkv(k, None, &normed, None, m, hd, own_kv, &mut q, &mut kbuf, &mut vbuf, &mut qkv_tmp)?;
             k.rms_norm_inplace(&mut q, &lw.q_norm, c.eps, (b * nql) as u32, hd as u32)?;
             k.rope_neox(&mut q, cos, sin, m, nql as u32, hd as u32)?;
 
@@ -2339,6 +2368,7 @@ impl GemmaBackend {
                 };
                 lw.project_qkv(
                     k,
+                    gk.as_ref(),
                     &ws.normed,
                     act_h,
                     m,
@@ -2396,7 +2426,7 @@ impl GemmaBackend {
 
                 if lw.wo.uses_dp4a() && q_dim.is_multiple_of(32) {
                     k.quantize_act_q8(&mut ws.x_act, &ws.attn, m * (q_dim as u32 / 32))?;
-                    lw.wo.matmul(k, &mut ws.o, &ws.attn, Some(&ws.x_act), m)?;
+                    qmm(k, gk.as_ref(), &lw.wo, &mut ws.o, &ws.attn, Some(&ws.x_act), m)?;
                 } else {
                     lw.wo.matmul(k, &mut ws.o, &ws.attn, None, m)?;
                 }
@@ -2423,6 +2453,7 @@ impl GemmaBackend {
                 }
                 lw.project_ffn_gate_up_and_down(
                     k,
+                    gk.as_ref(),
                     &ws.normed,
                     &mut ws.x_act,
                     ffn_q8,
@@ -2526,7 +2557,7 @@ impl GemmaBackend {
                 None
             };
             let logits_dst = if b_run == 1 { &mut ws.logits_1 } else { &mut ws.logits_batch };
-            lm_w.matmul(k, logits_dst, &ws.normed, lm_act, m)?;
+            qmm(k, gk.as_ref(), lm_w, logits_dst, &ws.normed, lm_act, m)?;
             if c.final_softcap > 0.0 && !skip_softcap {
                 k.softcap(logits_dst, c.final_softcap, (b_run * c.vocab) as u32)?;
             }
@@ -2786,6 +2817,7 @@ impl GemmaBackend {
                 };
                 lw.project_qkv(
                     k,
+                    gk.as_ref(),
                     &ws.normed,
                     act_h,
                     m,
@@ -2861,7 +2893,7 @@ impl GemmaBackend {
 
                 if lw.wo.uses_dp4a() && q_dim.is_multiple_of(32) {
                     k.quantize_act_q8(&mut ws.x_act, &ws.attn, m * (q_dim as u32 / 32))?;
-                    lw.wo.matmul(k, &mut ws.o, &ws.attn, Some(&ws.x_act), m)?;
+                    qmm(k, gk.as_ref(), &lw.wo, &mut ws.o, &ws.attn, Some(&ws.x_act), m)?;
                 } else {
                     lw.wo.matmul(k, &mut ws.o, &ws.attn, None, m)?;
                 }
@@ -2885,6 +2917,7 @@ impl GemmaBackend {
                 }
                 lw.project_ffn_gate_up_and_down(
                     k,
+                    gk.as_ref(),
                     &ws.normed,
                     &mut ws.x_act,
                     ffn_q8,
@@ -2982,7 +3015,7 @@ impl GemmaBackend {
                     None
                 };
                 let mut logits = s.alloc_zeros::<f32>(t_n * c.vocab)?;
-                lm_w.matmul(k, &mut logits, &ws.normed, lm_act, m)?;
+                qmm(k, gk.as_ref(), lm_w, &mut logits, &ws.normed, lm_act, m)?;
                 if c.final_softcap > 0.0 {
                     k.softcap(&mut logits, c.final_softcap, (t_n * c.vocab) as u32)?;
                 }
@@ -3040,6 +3073,7 @@ impl GemmaBackend {
                 prefill_ws,
                 g,
                 paged_kv,
+                gk,
                 ..
             } = self;
             let pws = prefill_ws.as_mut().unwrap();
@@ -3141,6 +3175,7 @@ impl GemmaBackend {
                 };
                 lw.project_qkv(
                     k,
+                    gk.as_ref(),
                     &pws.normed,
                     act_h,
                     m,
@@ -3211,6 +3246,7 @@ impl GemmaBackend {
                 }
                 lw.project_ffn_gate_up_and_down(
                     k,
+                    gk.as_ref(),
                     &pws.normed,
                     &mut pws.x_act,
                     ffn_q8,
@@ -3376,7 +3412,7 @@ impl GemmaBackend {
             let own_kv = il < c.own_kv_layers;
 
             k.rms_norm(&mut normed, &x, &lw.attn_norm, c.eps, m, hu)?;
-            lw.project_qkv(k, &normed, None, m, hd, own_kv, &mut q, &mut kbuf, &mut vbuf, &mut qkv_tmp)?;
+            lw.project_qkv(k, None, &normed, None, m, hd, own_kv, &mut q, &mut kbuf, &mut vbuf, &mut qkv_tmp)?;
             k.rms_norm_inplace(&mut q, &lw.q_norm, c.eps, (t_n * nql) as u32, hd as u32)?;
             k.rope_neox(&mut q, cos, sin, m, nql as u32, hd as u32)?;
 
@@ -3615,7 +3651,7 @@ impl GemmaBackend {
             let own_kv = il < c.own_kv_layers;
 
             k.rms_norm(&mut normed, &x, &lw.attn_norm, c.eps, m, hu)?;
-            lw.project_qkv(k, &normed, None, m, hd, own_kv, &mut q, &mut kbuf, &mut vbuf, &mut qkv_tmp)?;
+            lw.project_qkv(k, None, &normed, None, m, hd, own_kv, &mut q, &mut kbuf, &mut vbuf, &mut qkv_tmp)?;
             k.rms_norm_inplace(&mut q, &lw.q_norm, c.eps, (b * nql) as u32, hd as u32)?;
             k.rope_neox(&mut q, cos, sin, m, nql as u32, hd as u32)?;
 
@@ -3890,7 +3926,19 @@ impl GemmaBackend {
 
             let own_kv = il < c.own_kv_layers;
             k.rms_norm(&mut gd.normed, &gd.x, &lw.attn_norm, c.eps, m, hu)?;
-            lw.project_qkv(k, &gd.normed, None, m, hd, own_kv, &mut gd.q, &mut gd.kbuf, &mut gd.vbuf, &mut gd.qkv_tmp)?;
+            lw.project_qkv(
+                k,
+                None,
+                &gd.normed,
+                None,
+                m,
+                hd,
+                own_kv,
+                &mut gd.q,
+                &mut gd.kbuf,
+                &mut gd.vbuf,
+                &mut gd.qkv_tmp,
+            )?;
             k.rms_norm_inplace(&mut gd.q, &lw.q_norm, c.eps, nql as u32, hd as u32)?;
             k.rope_neox(&mut gd.q, cos, sin, m, nql as u32, hd as u32)?;
             if own_kv {
@@ -4199,17 +4247,26 @@ pub mod gk {
     /// Query heads one decode-attention CTA serves (`GH` in the kernel).
     const GH: u32 = 4;
 
-    /// Cut `names` (`.visible .entry` blocks) plus the module header out of a PTX listing.
+    /// Floats in the split-K partials scratch (16 MiB): `n_splits * m * n_out`.
+    pub const SK_PART_FLOATS: usize = 4 << 20;
+    /// Dynamic smem of the split-K GEMM tiles `[t16, t32, t64]` (mirrors `gemma_k.rs`).
+    const SK_SMEM: [u32; 3] = [91_136, 84_480, 77_824];
+    const SK_NAMES: [&str; 3] = ["gemma_k_w8a8_sk_t16", "gemma_k_w8a8_sk_t32", "gemma_k_w8a8_sk_t64"];
+
+    /// Cut `names` (`.visible .entry` blocks) plus the module header and module-scope
+    /// `.extern .shared` declarations out of a PTX listing. `None` if an entry is missing or not
+    /// self-contained.
     pub fn extract_entries(ptx: &str, names: &[&str]) -> Option<String> {
         let mut out = String::new();
         for line in ptx.lines() {
             let l = line.trim_start();
-            if l.starts_with(".version") || l.starts_with(".target") || l.starts_with(".address_size") {
+            if l.starts_with(".version")
+                || l.starts_with(".target")
+                || l.starts_with(".address_size")
+                || l.starts_with(".extern .shared")
+            {
                 out.push_str(line);
                 out.push('\n');
-            }
-            if l.starts_with(".visible") || l.starts_with(".func") || l.starts_with(".extern") {
-                break;
             }
         }
         for name in names {
@@ -4229,63 +4286,159 @@ pub mod gk {
 
     pub struct GemmaK {
         stream: Arc<CudaStream>,
-        /// `[head_dim 256, head_dim 512]`.
-        decode_attn: [CudaFunction; 2],
-        decode_reduce: CudaFunction,
+        /// Decode attention `[head_dim 256, head_dim 512]` + split reduce (`TLLM_GEMMA_ATTN=0` off).
+        decode_attn: Option<([CudaFunction; 2], CudaFunction)>,
         partials: CudaSlice<f32>,
+        /// Split-K small-batch W8A8 GEMM `[t16, t32, t64]` + reduce (sm_80+, `TLLM_GEMMA_SK=0` off).
+        sk: Option<([CudaFunction; 3], CudaFunction)>,
+        sk_part: Option<CudaSlice<f32>>,
         num_sms: u32,
-        /// `cp.async` multi-stage variant loaded (sm_80+).
+        /// `cp.async` multi-stage attention variant loaded (sm_80+).
         pub pipelined: bool,
     }
 
     impl GemmaK {
-        /// `None` when the embedded PTX predates these kernels or `TLLM_GEMMA_ATTN=0`.
+        /// `None` when the embedded PTX predates these kernels or every path is switched off.
         pub fn load(ctx: &Arc<CudaContext>, stream: &Arc<CudaStream>) -> Result<Option<Self>> {
-            if std::env::var("TLLM_GEMMA_ATTN").is_ok_and(|v| v == "0") {
-                return Ok(None);
-            }
+            let env_is = |k: &str, v: &str| std::env::var(k).is_ok_and(|x| x == v);
             let (major, _) = ctx.compute_capability().unwrap_or((0, 0));
             let src = if major >= 8 { crate::ptx::KERNELS_PTX_SM80 } else { crate::ptx::KERNELS_PTX };
-            // sm_80+: the `cp.async`-pipelined variant (`TLLM_GEMMA_ATTN=v1` forces the plain one).
-            let pipe = major >= 8 && !std::env::var("TLLM_GEMMA_ATTN").is_ok_and(|v| v == "v1");
-            let pipe_names =
-                ["gemma_k_decode_attn_pipe_d256", "gemma_k_decode_attn_pipe_d512", "gemma_k_decode_reduce"];
-            let v1_names = ["gemma_k_decode_attn_d256", "gemma_k_decode_attn_d512", "gemma_k_decode_reduce"];
-            let picked = if pipe { extract_entries(src, &pipe_names).map(|p| (p, pipe_names, true)) } else { None };
-            let Some((ptx, names, pipelined)) =
-                picked.or_else(|| extract_entries(src, &v1_names).map(|p| (p, v1_names, false)))
-            else {
-                tracing::warn!("gemma_k kernels missing from the embedded PTX; using the shared decode attention");
+            let mut names: Vec<&str> = Vec::new();
+            // Attention: sm_80+ gets the `cp.async`-pipelined variant (`TLLM_GEMMA_ATTN=v1` forces the plain one).
+            let mut pipelined = false;
+            if !env_is("TLLM_GEMMA_ATTN", "0") {
+                let pipe = ["gemma_k_decode_attn_pipe_d256", "gemma_k_decode_attn_pipe_d512", "gemma_k_decode_reduce"];
+                let v1 = ["gemma_k_decode_attn_d256", "gemma_k_decode_attn_d512", "gemma_k_decode_reduce"];
+                if major >= 8 && !env_is("TLLM_GEMMA_ATTN", "v1") && extract_entries(src, &pipe).is_some() {
+                    names.extend(pipe);
+                    pipelined = true;
+                } else if extract_entries(src, &v1).is_some() {
+                    names.extend(v1);
+                }
+            }
+            let has_attn = !names.is_empty();
+            let sk_all = [SK_NAMES[0], SK_NAMES[1], SK_NAMES[2], "gemma_k_splitk_reduce"];
+            let has_sk = major >= 8 && !env_is("TLLM_GEMMA_SK", "0") && extract_entries(src, &sk_all).is_some();
+            if has_sk {
+                names.extend(sk_all);
+            }
+            if names.is_empty() {
+                tracing::warn!("gemma_k kernels missing from the embedded PTX (or disabled); using shared kernels");
                 return Ok(None);
-            };
+            }
+            let ptx = extract_entries(src, &names).context("gemma_k PTX extraction")?;
             let m = ctx.load_module(Ptx::from_src(ptx)).context("JIT-load gemma_k PTX")?;
             let f = |n: &str| m.load_function(n).with_context(|| format!("gemma_k kernel {n}"));
             let num_sms = ctx
                 .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
                 .map(|v| v as u32)
                 .unwrap_or(128);
+            let decode_attn = if has_attn { Some(([f(names[0])?, f(names[1])?], f(names[2])?)) } else { None };
+            let sk = if has_sk {
+                let fs = [f(SK_NAMES[0])?, f(SK_NAMES[1])?, f(SK_NAMES[2])?];
+                for (fun, &bytes) in fs.iter().zip(&SK_SMEM) {
+                    fun.set_attribute(
+                        cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        bytes as i32,
+                    )
+                    .context("gemma_k split-K smem opt-in")?;
+                }
+                Some((fs, f("gemma_k_splitk_reduce")?))
+            } else {
+                None
+            };
             Ok(Some(Self {
                 stream: stream.clone(),
-                decode_attn: [f(names[0])?, f(names[1])?],
-                decode_reduce: f(names[2])?,
-                partials: stream.alloc_zeros::<f32>(PARTIALS_FLOATS)?,
+                decode_attn,
+                partials: stream.alloc_zeros::<f32>(if has_attn { PARTIALS_FLOATS } else { 1 })?,
+                sk_part: if has_sk { Some(stream.alloc_zeros::<f32>(SK_PART_FLOATS)?) } else { None },
+                sk,
                 num_sms,
                 pipelined,
             }))
         }
 
+        /// True when the split-K GEMM is loaded.
+        pub fn has_sk(&self) -> bool {
+            self.sk.is_some()
+        }
+
+        /// Split-K count for an `m x n_out x n_in` split-K GEMM: fill ~2 CTAs per SM (one is
+        /// resident at a time; the second wave hides the tail) with >= 2 K-chunks per split.
+        pub fn sk_splits(&self, m: u32, n_in: u32, n_out: u32) -> u32 {
+            let ctas = n_out.div_ceil(64).max(1);
+            let chunks = n_in / 256;
+            let mut n = (2 * self.num_sms).div_ceil(ctas).min((chunks / 2).max(1)).clamp(1, 16);
+            while n > 1 && (n * m * n_out) as usize > SK_PART_FLOATS {
+                n -= 1;
+            }
+            n
+        }
+
+        /// `y[m, n_out] = x_act[m, n_in] · Wᵀ` (`Q8_0` weights, `ActQ8` activations) through the
+        /// split-K tensor-core GEMM. `Ok(false)` = not applicable (caller falls back).
+        pub fn w8a8_sk(
+            &self,
+            y: &mut CudaSlice<f32>,
+            w: &CudaSlice<u8>,
+            x_act: &CudaSlice<u8>,
+            m: u32,
+            n_in: u32,
+            n_out: u32,
+        ) -> Result<bool> {
+            let (Some((fs, red)), Some(part)) = (&self.sk, &self.sk_part) else { return Ok(false) };
+            if m == 0 || m > 64 || !n_in.is_multiple_of(256) {
+                return Ok(false);
+            }
+            let need_w = n_out as usize * (n_in as usize / 32) * 34;
+            let need_a = m as usize * (n_in as usize / 32) * 40;
+            if w.len() < need_w || x_act.len() < need_a || y.len() < (m * n_out) as usize {
+                return Ok(false);
+            }
+            let vi = if m <= 16 {
+                0
+            } else if m <= 32 {
+                1
+            } else {
+                2
+            };
+            let n_splits = self.sk_splits(m, n_in, n_out);
+            let cfg = LaunchConfig {
+                grid_dim: (n_out.div_ceil(64), n_splits, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: SK_SMEM[vi],
+            };
+            let mut lb = self.stream.launch_builder(&fs[vi]);
+            lb.arg(&mut *y).arg(part).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out).arg(&n_splits);
+            unsafe { lb.launch(cfg) }?;
+            if n_splits > 1 {
+                let n = m * n_out;
+                let cfg =
+                    LaunchConfig { grid_dim: (n.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let mut lb = self.stream.launch_builder(red);
+                lb.arg(y).arg(part).arg(&n).arg(&n_splits);
+                unsafe { lb.launch(cfg) }?;
+            }
+            Ok(true)
+        }
+
         /// `(kernel, registers/thread, local bytes/thread, resident CTAs/SM)` (bench diagnostics).
         pub fn jit_info(&self) -> Vec<(&'static str, i32, i32, u32)> {
-            let names = if self.pipelined {
-                ["decode_attn_pipe_d256", "decode_attn_pipe_d512", "decode_reduce"]
-            } else {
-                ["decode_attn_d256", "decode_attn_d512", "decode_reduce"]
-            };
-            [&self.decode_attn[0], &self.decode_attn[1], &self.decode_reduce]
-                .iter()
-                .zip(names)
-                .map(|(f, n)| {
-                    let occ = f.occupancy_max_active_blocks_per_multiprocessor(128, 0, None).unwrap_or(0);
+            let mut v: Vec<(&'static str, &CudaFunction, u32)> = Vec::new();
+            if let Some((fs, red)) = &self.decode_attn {
+                let p = self.pipelined;
+                v.push((if p { "decode_attn_pipe_d256" } else { "decode_attn_d256" }, &fs[0], 0));
+                v.push((if p { "decode_attn_pipe_d512" } else { "decode_attn_d512" }, &fs[1], 0));
+                v.push(("decode_reduce", red, 0));
+            }
+            if let Some((fs, _)) = &self.sk {
+                for i in 0..3 {
+                    v.push((SK_NAMES[i], &fs[i], SK_SMEM[i]));
+                }
+            }
+            v.into_iter()
+                .map(|(n, f, smem)| {
+                    let occ = f.occupancy_max_active_blocks_per_multiprocessor(128, smem as usize, None).unwrap_or(0);
                     (n, f.num_regs().unwrap_or(-1), f.local_size_bytes().unwrap_or(-1), occ)
                 })
                 .collect()
@@ -4293,7 +4446,10 @@ pub mod gk {
 
         /// True when [`Self::decode_attn`] handles this head geometry.
         pub fn decode_attn_ok(&self, n_q_heads: u32, n_kv_heads: u32, head_dim: u32) -> bool {
-            n_kv_heads > 0 && n_q_heads.is_multiple_of(n_kv_heads) && (head_dim == 256 || head_dim == 512)
+            self.decode_attn.is_some()
+                && n_kv_heads > 0
+                && n_q_heads.is_multiple_of(n_kv_heads)
+                && (head_dim == 256 || head_dim == 512)
         }
 
         /// Split-KV count for a launch: ~3 CTAs per SM (the resident limit), a floor of keys per
@@ -4348,6 +4504,9 @@ pub mod gk {
             softcap: f32,
             kv_dtype: u32,
         ) -> Result<()> {
+            let Some((attn_fs, attn_red)) = &self.decode_attn else {
+                anyhow::bail!("gemma_k decode attention not loaded");
+            };
             if batch == 0 {
                 return Ok(());
             }
@@ -4360,7 +4519,7 @@ pub mod gk {
                 window,
             );
             let n_sub = (n_q_heads / n_kv_heads).div_ceil(GH).max(1);
-            let f = &self.decode_attn[usize::from(head_dim == 512)];
+            let f = &attn_fs[usize::from(head_dim == 512)];
             let cfg = LaunchConfig {
                 grid_dim: (batch * n_kv_heads * n_sub, n_splits, 1),
                 block_dim: (128, 1, 1),
@@ -4387,7 +4546,7 @@ pub mod gk {
             if n_splits > 1 {
                 let total_q = batch * n_q_heads;
                 let cfg = LaunchConfig { grid_dim: (total_q, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-                let mut lb = self.stream.launch_builder(&self.decode_reduce);
+                let mut lb = self.stream.launch_builder(attn_red);
                 lb.arg(out).arg(&self.partials).arg(&total_q).arg(&n_splits).arg(&head_dim);
                 unsafe { lb.launch(cfg) }?;
             }
@@ -4409,6 +4568,53 @@ mod tests {
         fn f(&mut self) -> f32 {
             (self.next() as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
         }
+    }
+
+    /// GPU: split-K small-batch W8A8 GEMM matches the shared dispatcher on random `Q8_0` weights
+    /// (all three token tiles, split and unsplit, ragged `n_out`). No-op without a driver.
+    #[test]
+    fn gpu_gemma_w8a8_sk_matches_shared() -> Result<()> {
+        if !crate::driver_present() {
+            eprintln!("skip gpu_gemma_w8a8_sk_matches_shared: no NVIDIA driver");
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        let s = k.stream().clone();
+        let Some(g) = gk::GemmaK::load(&ctx, &s)?.filter(|g| g.has_sk()) else {
+            eprintln!("skip: split-K GEMM not loaded (pre-sm_80 or stale PTX)");
+            return Ok(());
+        };
+        let mut rng = Lcg(11);
+        for &(n_in, n_out) in &[(2560u32, 2600u32), (10240, 2560), (256, 333)] {
+            let nblk = (n_in / 32) as usize;
+            let mut wh = vec![0u8; n_out as usize * nblk * 34 + 16];
+            for b in 0..n_out as usize * nblk {
+                let d = half::f16::from_f32(0.01 + (rng.next() % 64) as f32 * 1e-3).to_bits().to_le_bytes();
+                wh[b * 34] = d[0];
+                wh[b * 34 + 1] = d[1];
+                for i in 0..32 {
+                    wh[b * 34 + 2 + i] = rng.next() as u8;
+                }
+            }
+            let w = s.clone_htod(&wh)?;
+            for &m in &[2u32, 13, 32, 47, 64] {
+                let xh: Vec<f32> = (0..(m * n_in) as usize).map(|_| rng.f()).collect();
+                let x = s.clone_htod(&xh)?;
+                let mut act = s.alloc_zeros::<u8>(m as usize * nblk * 40)?;
+                k.quantize_act_q8(&mut act, &x, m * (n_in / 32))?;
+                let mut y0 = s.alloc_zeros::<f32>((m * n_out) as usize)?;
+                let mut y1 = s.alloc_zeros::<f32>((m * n_out) as usize)?;
+                k.gemm_gguf(&mut y0, &w, &x, Some(&act), m, n_in, n_out, GgmlType::Q8_0)?;
+                assert!(g.w8a8_sk(&mut y1, &w, &act, m, n_in, n_out)?);
+                s.synchronize()?;
+                let (a, b) = (s.clone_dtoh(&y0)?, s.clone_dtoh(&y1)?);
+                let scale = a.iter().fold(0.0f32, |acc, &v| acc.max(v.abs())).max(1e-6);
+                let err = a.iter().zip(&b).fold(0.0f32, |acc, (p, q)| acc.max((p - q).abs()));
+                assert!(err <= 1e-4 * scale, "w8a8_sk {n_in}x{n_out} m={m}: max err {err} (|ref| {scale})");
+            }
+        }
+        Ok(())
     }
 
     /// GPU: `gk::GemmaK::decode_attn` matches the shared GQA decode kernel on random paged KV

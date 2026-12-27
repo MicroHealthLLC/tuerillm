@@ -160,12 +160,21 @@ fn main() -> Result<()> {
                 mism += 1;
             }
         }
+        let mut distinct: Vec<&Vec<u32>> = outs.iter().collect();
+        distinct.sort();
+        distinct.dedup();
+        let first_div = outs[0].iter().zip(&ref_toks).position(|(a, b)| a != b);
         println!(
-            "[decode] B={b}: {:.3} ms/step, {:.1} tok/s/seq, {:.0} tok/s aggregate, {mism}/{b} seqs differ from B=1",
+            "[decode] B={b}: {:.3} ms/step, {:.1} tok/s/seq, {:.0} tok/s aggregate, {mism}/{b} seqs differ from B=1 \
+             (first divergence at step {first_div:?}), {} distinct outputs in batch",
             dt * 1e3,
             1.0 / dt,
-            b as f64 / dt
+            b as f64 / dt,
+            distinct.len()
         );
+        if b > 1 {
+            println!("[decode] B={b} seq0 tokens: {:?}", &outs[0][..outs[0].len().min(16)]);
+        }
         for &sq in &seqs {
             be.release(sq);
         }
