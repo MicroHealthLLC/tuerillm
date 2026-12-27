@@ -46,6 +46,9 @@ mod kernels {
     /// `argmax_rows_val_f32`, and on-GPU Gumbel-Max sampling.
     mod fused_ops;
 
+    /// Device-resident cross-rank greedy pick for the `NemoChonk` MTP draft chain (`nc_mtp_*`).
+    mod nc_graph;
+
     #[panic_handler]
     fn panic(_: &core::panic::PanicInfo) -> ! {
         // No unwinding on device; trap the thread.
