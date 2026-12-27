@@ -129,6 +129,9 @@ pub struct Kernels {
     mul: CudaFunction,
     add_assign: CudaFunction,
     ar_seg_sum: CudaFunction,
+    ar_f32_to_bf16: CudaFunction,
+    ar_bf16_seg_sum: CudaFunction,
+    ar_bf16_to_f32: CudaFunction,
     mul_assign: CudaFunction,
     softcap: CudaFunction,
     silu: CudaFunction,
@@ -365,6 +368,9 @@ impl Kernels {
             mul: f("mul_f32")?,
             add_assign: f("add_assign_f32")?,
             ar_seg_sum: f("ar_seg_sum_f32")?,
+            ar_f32_to_bf16: f("ar_f32_to_bf16")?,
+            ar_bf16_seg_sum: f("ar_bf16_seg_sum")?,
+            ar_bf16_to_f32: f("ar_bf16_to_f32")?,
             mul_assign: f("mul_assign_f32")?,
             softcap: f("softcap_f32")?,
             silu: f("silu_f32")?,
@@ -542,6 +548,40 @@ impl Kernels {
         let mut lb = self.stream.launch_builder(&self.ar_seg_sum);
         lb.arg(dst).arg(&dst_off).arg(src).arg(&nsrc).arg(&seg);
         unsafe { lb.launch(grid(seg)) }?;
+        Ok(())
+    }
+
+    /// `dst[i] = bf16(src[src_off + i])`, `i < n`.
+    pub fn ar_f32_to_bf16(&self, dst: &mut CudaSlice<u16>, src: &CudaSlice<f32>, src_off: u32, n: u32) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.ar_f32_to_bf16);
+        lb.arg(dst).arg(src).arg(&src_off).arg(&n);
+        unsafe { lb.launch(grid(n)) }?;
+        Ok(())
+    }
+
+    /// Host-staged bf16 all-reduce segment sum (see `ar_bf16_seg_sum` kernel).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ar_bf16_seg_sum(
+        &self,
+        own: &mut CudaSlice<f32>,
+        own_off: u32,
+        recv: &CudaSlice<u16>,
+        nsrc: u32,
+        seg: u32,
+        send: &mut CudaSlice<u16>,
+        send_off: u32,
+    ) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.ar_bf16_seg_sum);
+        lb.arg(own).arg(&own_off).arg(recv).arg(&nsrc).arg(&seg).arg(send).arg(&send_off);
+        unsafe { lb.launch(grid(seg)) }?;
+        Ok(())
+    }
+
+    /// `dst[dst_off + i] = f32(src[i])`, `i < n`.
+    pub fn ar_bf16_to_f32(&self, dst: &mut CudaSlice<f32>, dst_off: u32, src: &CudaSlice<u16>, n: u32) -> Result<()> {
+        let mut lb = self.stream.launch_builder(&self.ar_bf16_to_f32);
+        lb.arg(dst).arg(&dst_off).arg(src).arg(&n);
+        unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
 

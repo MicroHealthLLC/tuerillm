@@ -11,11 +11,16 @@ use std::cell::UnsafeCell;
 use std::time::Instant;
 
 use anyhow::{bail, Result};
-use cudarc::driver::CudaSlice;
+use cudarc::driver::{sys as cu, CudaSlice, DevicePtr, DevicePtrMut};
 use tllm_cuda::tp::{TpEventBarrier, TpGroup};
 
 struct Cell(UnsafeCell<CudaSlice<f32>>);
 unsafe impl Sync for Cell {}
+
+/// Large messages travel as bf16 when GPUs lack P2P (relative error <= ~2^-8 per rounding).
+fn bad_val(got: f32, want: f32) -> bool {
+    (got - want).abs() > want.abs() * 0.016 + 1e-6
+}
 
 fn main() -> Result<()> {
     let gpus: Vec<usize> = std::env::var("TP_GPUS")
@@ -25,9 +30,140 @@ fn main() -> Result<()> {
         .collect();
     let n: usize = std::env::var("AR_LEN").ok().and_then(|v| v.parse().ok()).unwrap_or(4 << 20);
     let iters: usize = std::env::var("AR_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
-    let grp = TpGroup::new(&gpus)?;
+    let mut grp = TpGroup::new(&gpus)?;
     let w = grp.world();
-    let ev: &TpEventBarrier = &grp.events;
+    // Ranks sharing a device need their own streams (the spin kernel needs every rank resident at
+    // once; on one shared stream rank 0 would wait forever for rank 1 queued behind it).
+    for g in 0..w {
+        let st = grp.ctxs[g].new_stream()?;
+        grp.kernels[g].set_stream(st.clone());
+        grp.streams[g] = st;
+    }
+    if std::env::var("AR_PAIRS").is_ok() {
+        for i in 0..w {
+            for j in 0..w {
+                if i != j {
+                    let mut ok = 0i32;
+                    unsafe {
+                        cu::cuCtxSetCurrent(grp.ctxs[i].cu_ctx());
+                        cu::cuDeviceCanAccessPeer(&mut ok, grp.ctxs[i].cu_device(), grp.ctxs[j].cu_device());
+                        let r = cu::cuCtxEnablePeerAccess(grp.ctxs[j].cu_ctx(), 0);
+                        println!("peer {i}->{j}: can={ok} enable={r:?}");
+                    }
+                }
+            }
+        }
+        // Pairwise copy-engine bandwidth: dst GPU i pulls `n` f32 from GPU j (P2P when enabled),
+        // plus device->pinned-host and host->device.
+        let bufs: Vec<CudaSlice<f32>> =
+            (0..w).map(|g| grp.streams[g].alloc_zeros::<f32>(n)).collect::<Result<_, _>>()?;
+        let mut dsts: Vec<CudaSlice<f32>> =
+            (0..w).map(|g| grp.streams[g].alloc_zeros::<f32>(n)).collect::<Result<_, _>>()?;
+        let mb = n as f64 * 4.0 / 1e6;
+        for i in 0..w {
+            let mut row = String::new();
+            for j in 0..w {
+                if i == j {
+                    row += "     -   ";
+                    continue;
+                }
+                grp.streams[i].memcpy_dtod(&bufs[j], &mut dsts[i])?;
+                grp.streams[i].synchronize()?;
+                let t = Instant::now();
+                for _ in 0..iters {
+                    grp.streams[i].memcpy_dtod(&bufs[j], &mut dsts[i])?;
+                }
+                grp.streams[i].synchronize()?;
+                row += &format!(" {:7.2} ", mb * iters as f64 / t.elapsed().as_secs_f64() / 1e3);
+            }
+            println!("GPU{i} <- [GB/s]{row}");
+        }
+        // Concurrent patterns: every GPU pulls at once (ring: from g+1; a2a: from all peers in turn).
+        for (name, shifts) in [("ring", vec![1usize]), ("a2a", (1..w).collect::<Vec<_>>())] {
+            let t = Instant::now();
+            std::thread::scope(|sc| {
+                for (g, dst) in dsts.iter_mut().enumerate() {
+                    let (s, bufs, shifts) = (&grp.streams[g], &bufs, &shifts);
+                    sc.spawn(move || {
+                        for _ in 0..iters {
+                            for &sh in shifts {
+                                s.memcpy_dtod(&bufs[(g + sh) % w], dst).unwrap();
+                            }
+                        }
+                        s.synchronize().unwrap();
+                    });
+                }
+            });
+            let per_gpu = mb * (iters * shifts.len()) as f64 / t.elapsed().as_secs_f64() / 1e3;
+            println!("concurrent {name}: {per_gpu:.2} GB/s per GPU in, {:.2} GB/s aggregate", per_gpu * w as f64);
+        }
+        // Concurrent device->pinned host and pinned host->device, all GPUs at once.
+        {
+            let bytes = n * 4;
+            let mut host: *mut core::ffi::c_void = core::ptr::null_mut();
+            unsafe {
+                cu::cuCtxSetCurrent(grp.ctxs[0].cu_ctx());
+                assert_eq!(cu::cuMemHostAlloc(&mut host, bytes * w, 0x01), cu::CUresult::CUDA_SUCCESS);
+            }
+            let hp = host as usize;
+            for dir in ["DtoH", "HtoD", "both"] {
+                let t = Instant::now();
+                std::thread::scope(|sc| {
+                    for (g, dst) in dsts.iter_mut().enumerate() {
+                        let (s, src, ctx) = (&grp.streams[g], &bufs[g], &grp.ctxs[g]);
+                        sc.spawn(move || {
+                            ctx.bind_to_thread().unwrap();
+                            let (sp, _gs) = src.device_ptr(s);
+                            let (dp, _gd) = dst.device_ptr_mut(s);
+                            let h = (hp + g * bytes) as *mut core::ffi::c_void;
+                            for _ in 0..iters {
+                                unsafe {
+                                    if dir != "HtoD" {
+                                        cu::cuMemcpyDtoHAsync_v2(h, sp, bytes, s.cu_stream());
+                                    }
+                                    if dir != "DtoH" {
+                                        cu::cuMemcpyHtoDAsync_v2(dp, h, bytes, s.cu_stream());
+                                    }
+                                }
+                            }
+                            s.synchronize().unwrap();
+                        });
+                    }
+                });
+                let k = if dir == "both" { 2.0 } else { 1.0 };
+                let per_gpu = k * mb * iters as f64 / t.elapsed().as_secs_f64() / 1e3;
+                println!("concurrent {dir}: {per_gpu:.2} GB/s per GPU, {:.2} GB/s aggregate", per_gpu * w as f64);
+            }
+            unsafe { cu::cuMemFreeHost(host) };
+        }
+        // Push variant: GPU g's stream writes its buffer into GPU (g+1)'s dst (P2P write).
+        {
+            let mut rot: Vec<&mut CudaSlice<f32>> = dsts.iter_mut().collect();
+            rot.rotate_left(1); // rot[g] = dsts[(g+1) % w]
+            let t = Instant::now();
+            std::thread::scope(|sc| {
+                for (g, dst) in rot.into_iter().enumerate() {
+                    let (s, src, ctx) = (&grp.streams[g], &bufs[g], &grp.ctxs[g]);
+                    let bytes = n * 4;
+                    sc.spawn(move || {
+                        ctx.bind_to_thread().unwrap();
+                        let (sp, _gs) = src.device_ptr(s);
+                        let (dp, _gd) = dst.device_ptr_mut(s);
+                        for _ in 0..iters {
+                            let r = unsafe { cu::cuMemcpyDtoDAsync_v2(dp, sp, bytes, s.cu_stream()) };
+                            assert_eq!(r, cu::CUresult::CUDA_SUCCESS, "push copy {g}: {r:?}");
+                        }
+                        s.synchronize().unwrap();
+                    });
+                }
+            });
+            let per_gpu = mb * iters as f64 / t.elapsed().as_secs_f64() / 1e3;
+            println!("concurrent ring-push: {per_gpu:.2} GB/s per GPU, {:.2} GB/s aggregate", per_gpu * w as f64);
+        }
+        return Ok(());
+    }
+    let ev_own = TpEventBarrier::new(&grp.ctxs, &grp.streams)?;
+    let ev: &TpEventBarrier = &ev_own;
     eprintln!("[ar] w={w} gpus={gpus:?} len={n} seg_min={}", TpEventBarrier::seg_min());
     let host: Vec<Vec<f32>> = (0..w).map(|g| (0..n).map(|i| ((g + 1) * (i % 1000)) as f32).collect()).collect();
     let cells: Vec<Cell> =
@@ -78,10 +214,10 @@ fn main() -> Result<()> {
     let mut ok = true;
     for g in 0..w {
         let got = grp.streams[g].clone_dtoh(unsafe { &*cells[g].0.get() })?;
-        let bad = (0..n).filter(|&i| got[i] != tri * (i % 1000) as f32).count();
+        let bad = (0..n).filter(|&i| bad_val(got[i], tri * (i % 1000) as f32)).count();
         if bad > 0 {
             ok = false;
-            let i = (0..n).find(|&i| got[i] != tri * (i % 1000) as f32).unwrap();
+            let i = (0..n).find(|&i| bad_val(got[i], tri * (i % 1000) as f32)).unwrap();
             println!("rank {g}: {bad} wrong (first i={i}: got {} want {})", got[i], tri * (i % 1000) as f32);
         }
     }

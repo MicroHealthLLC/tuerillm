@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
-use cudarc::driver::{sys as cu, CudaContext, CudaSlice, CudaStream, DevicePtrMut};
+use cudarc::driver::{sys as cu, CudaContext, CudaSlice, CudaStream, DevicePtr, DevicePtrMut};
 
 use crate::ptx::Kernels;
 
@@ -132,8 +132,84 @@ impl Drop for PinnedHostArena {
     }
 }
 
+/// Elements per rank per piece of the host-staged bf16 all-reduce (8 MiB of bf16).
+const HOST_AR_CAP: usize = 4 << 20;
+
+/// True when every ordered GPU pair reports peer access (`cuDeviceCanAccessPeer`). Ranks on the same
+/// device count as peers. GeForce cards and many PCIe topologies report 0 even when `nvidia-smi topo`
+/// shows a P2P-capable path; then `cuMemcpyPeer` is silently host-staged by the driver.
+fn all_pairs_p2p(ctxs: &[Arc<CudaContext>]) -> bool {
+    for i in 0..ctxs.len() {
+        for j in 0..ctxs.len() {
+            let (di, dj) = (ctxs[i].cu_device(), ctxs[j].cu_device());
+            if i == j || di == dj {
+                continue;
+            }
+            let mut ok = 0i32;
+            if unsafe { cu::cuDeviceCanAccessPeer(&mut ok, di, dj) } != cu::CUresult::CUDA_SUCCESS || ok == 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Pinned host slots + per-rank device scratch for [`TpEventBarrier::all_reduce_host`].
+struct HostAr {
+    /// `2 (parity) * w * HOST_AR_CAP` bf16 elements of portable page-locked host memory.
+    host: *mut core::ffi::c_void,
+    /// Per rank: (`send`: `HOST_AR_CAP` bf16, `recv`: `(w-1) * seg_cap` bf16).
+    scratch: Vec<std::sync::Mutex<(CudaSlice<u16>, CudaSlice<u16>)>>,
+    parity: Vec<AtomicUsize>,
+}
+
+// SAFETY: `host` is portable pinned memory touched only by copy engines, ordered by the
+// `TpEventBarrier` fences; it is freed once on `Drop`.
+unsafe impl Send for HostAr {}
+unsafe impl Sync for HostAr {}
+
+impl HostAr {
+    fn allocate(ctxs: &[Arc<CudaContext>], streams: &[Arc<CudaStream>]) -> Option<Self> {
+        let w = ctxs.len();
+        let bytes = 2 * w * HOST_AR_CAP * 2;
+        let mut host: *mut core::ffi::c_void = core::ptr::null_mut();
+        unsafe {
+            if cu::cuCtxSetCurrent(ctxs[0].cu_ctx()) != cu::CUresult::CUDA_SUCCESS
+                || cu::cuMemHostAlloc(&mut host, bytes, CU_MEMHOSTALLOC_PORTABLE) != cu::CUresult::CUDA_SUCCESS
+                || host.is_null()
+            {
+                return None;
+            }
+        }
+        let me_host = HostAr { host, scratch: Vec::new(), parity: Vec::new() };
+        let seg_cap = HOST_AR_CAP.div_ceil(w).next_multiple_of(64);
+        let mut scratch = Vec::with_capacity(w);
+        for s in streams {
+            let send = s.alloc_zeros::<u16>(HOST_AR_CAP).ok()?;
+            let recv = s.alloc_zeros::<u16>((w - 1) * seg_cap).ok()?;
+            scratch.push(std::sync::Mutex::new((send, recv)));
+        }
+        let mut me = me_host;
+        me.scratch = scratch;
+        me.parity = (0..w).map(|_| AtomicUsize::new(0)).collect();
+        Some(me)
+    }
+}
+
+impl Drop for HostAr {
+    fn drop(&mut self) {
+        if !self.host.is_null() {
+            unsafe {
+                let _ = cu::cuMemFreeHost(self.host);
+            }
+        }
+    }
+}
+
 struct PinnedRingShm {
     host_base: *mut core::ffi::c_void,
+    /// Device-memory backing (P2P mode): `(ctx, ptr)` per allocation, freed on `Drop`.
+    dev_allocs: Vec<(Arc<CudaContext>, cu::CUdeviceptr)>,
     /// Device-mapped payload pointers `[slot][8]` (`0` for `g >= world`).
     dev_ptrs: [[u64; 8]; SHM_RING_SLOTS],
     /// Device-mapped `ready_flags` pointer `[slot][rank]` (`16 CTAs * 8 ranks` `u32`s per slot).
@@ -148,7 +224,98 @@ unsafe impl Send for PinnedRingShm {}
 unsafe impl Sync for PinnedRingShm {}
 
 impl PinnedRingShm {
+    /// Prefer the device-memory P2P ring (each rank's staging slots live in its own VRAM and peers
+    /// read them directly over PCIe P2P, flags live in rank 0's VRAM) when every GPU pair supports
+    /// peer access; otherwise fall back to the device-mapped pinned host ring. `TLLM_AR_P2P=0`
+    /// forces the host ring.
     fn allocate(ctxs: &[Arc<CudaContext>]) -> Option<Self> {
+        let p2p_on = std::env::var("TLLM_AR_P2P").map(|v| v != "0").unwrap_or(true);
+        if p2p_on {
+            if let Some(r) = Self::allocate_p2p(ctxs) {
+                tracing::info!(world = ctxs.len(), "tp all-reduce: device-memory P2P ring");
+                return Some(r);
+            }
+        }
+        tracing::info!(world = ctxs.len(), "tp all-reduce: pinned host ring");
+        Self::allocate_host(ctxs)
+    }
+
+    fn allocate_p2p(ctxs: &[Arc<CudaContext>]) -> Option<Self> {
+        let w = ctxs.len();
+        if w <= 1 || w > 8 {
+            return None;
+        }
+        unsafe {
+            for i in 0..w {
+                for j in 0..w {
+                    let (di, dj) = (ctxs[i].cu_device(), ctxs[j].cu_device());
+                    if i == j || di == dj {
+                        continue;
+                    }
+                    let mut ok = 0i32;
+                    if cu::cuDeviceCanAccessPeer(&mut ok, di, dj) != cu::CUresult::CUDA_SUCCESS || ok == 0 {
+                        return None;
+                    }
+                }
+            }
+            for i in 0..w {
+                if cu::cuCtxSetCurrent(ctxs[i].cu_ctx()) != cu::CUresult::CUDA_SUCCESS {
+                    return None;
+                }
+                for j in 0..w {
+                    if i == j || Arc::ptr_eq(&ctxs[i], &ctxs[j]) {
+                        continue;
+                    }
+                    let r = cu::cuCtxEnablePeerAccess(ctxs[j].cu_ctx(), 0);
+                    if r != cu::CUresult::CUDA_SUCCESS && r != cu::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED {
+                        return None;
+                    }
+                }
+            }
+            let slot_bytes = SHM_SLOT_FLOATS * core::mem::size_of::<f32>();
+            let mut me = Self {
+                host_base: core::ptr::null_mut(),
+                dev_allocs: Vec::with_capacity(w + 1),
+                dev_ptrs: [[0u64; 8]; SHM_RING_SLOTS],
+                ready_dev_ptrs: [[0u64; 8]; SHM_RING_SLOTS],
+                done_dev_ptrs: [[0u64; 8]; SHM_RING_SLOTS],
+            };
+            let alloc = |ctx: &Arc<CudaContext>, bytes: usize| -> Option<cu::CUdeviceptr> {
+                let mut p: cu::CUdeviceptr = 0;
+                if cu::cuCtxSetCurrent(ctx.cu_ctx()) != cu::CUresult::CUDA_SUCCESS
+                    || cu::cuMemAlloc_v2(&mut p, bytes) != cu::CUresult::CUDA_SUCCESS
+                {
+                    return None;
+                }
+                if cu::cuMemsetD8_v2(p, 0, bytes) != cu::CUresult::CUDA_SUCCESS
+                    || cu::cuCtxSynchronize() != cu::CUresult::CUDA_SUCCESS
+                {
+                    let _ = cu::cuMemFree_v2(p);
+                    return None;
+                }
+                Some(p)
+            };
+            let flags_bytes = 2 * SHM_RING_SLOTS * FLAG_SLOT_BYTES;
+            let flags = alloc(&ctxs[0], flags_bytes)?;
+            me.dev_allocs.push((ctxs[0].clone(), flags));
+            for (g, ctx) in ctxs.iter().enumerate() {
+                let base = alloc(ctx, SHM_RING_SLOTS * slot_bytes)?; // `me` drop frees earlier allocs
+                me.dev_allocs.push((ctx.clone(), base));
+                for slot in 0..SHM_RING_SLOTS {
+                    me.dev_ptrs[slot][g] = base + (slot * slot_bytes) as u64;
+                }
+            }
+            for slot in 0..SHM_RING_SLOTS {
+                for g in 0..w {
+                    me.ready_dev_ptrs[slot][g] = flags + (slot * FLAG_SLOT_BYTES) as u64;
+                    me.done_dev_ptrs[slot][g] = flags + ((SHM_RING_SLOTS + slot) * FLAG_SLOT_BYTES) as u64;
+                }
+            }
+            Some(me)
+        }
+    }
+
+    fn allocate_host(ctxs: &[Arc<CudaContext>]) -> Option<Self> {
         let w = ctxs.len();
         if w <= 1 || w > 8 {
             return None;
@@ -195,13 +362,19 @@ impl PinnedRingShm {
                     done_dev_ptrs[slot][g] = cptr as u64;
                 }
             }
-            Some(Self { host_base, dev_ptrs, ready_dev_ptrs, done_dev_ptrs })
+            Some(Self { host_base, dev_allocs: Vec::new(), dev_ptrs, ready_dev_ptrs, done_dev_ptrs })
         }
     }
 }
 
 impl Drop for PinnedRingShm {
     fn drop(&mut self) {
+        for (ctx, p) in self.dev_allocs.drain(..) {
+            unsafe {
+                let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
+                let _ = cu::cuMemFree_v2(p);
+            }
+        }
         if !self.host_base.is_null() {
             unsafe {
                 let _ = cu::cuMemFreeHost(self.host_base);
@@ -255,6 +428,10 @@ pub struct TpEventBarrier {
     done: Vec<RawCudaEvent>,
     ring_events: Vec<[RawCudaEvent; SHM_RING_SLOTS]>,
     shm: Option<PinnedRingShm>,
+    /// Every GPU pair supports peer access (P2P copy-engine segmented all-reduce usable).
+    p2p: bool,
+    /// Host-staged bf16 all-reduce state (used for large messages when `!p2p`).
+    host_ar: Option<HostAr>,
     per_rank_seq: Vec<AtomicUsize>,
 }
 
@@ -281,7 +458,20 @@ impl TpEventBarrier {
             per_rank_seq.push(AtomicUsize::new(0));
         }
         let shm = PinnedRingShm::allocate(ctxs);
-        Ok(Self { ctxs: ctxs.to_vec(), streams: streams.to_vec(), ready, done, ring_events, shm, per_rank_seq })
+        let p2p = all_pairs_p2p(ctxs);
+        let host_ar = if w > 1 && !p2p && Self::seg_min() > 0 { HostAr::allocate(ctxs, streams) } else { None };
+        tracing::info!(world = w, p2p, host_ar = host_ar.is_some(), "tp all-reduce transports");
+        Ok(Self {
+            ctxs: ctxs.to_vec(),
+            streams: streams.to_vec(),
+            ready,
+            done,
+            ring_events,
+            shm,
+            p2p,
+            host_ar,
+            per_rank_seq,
+        })
     }
 
     #[inline]
@@ -365,6 +555,12 @@ impl TpEventBarrier {
         if w <= 1 || min == 0 || n < min {
             return None;
         }
+        if let Some(ha) = self.host_ar.as_ref() {
+            return Some(self.all_reduce_host(ha, g, w, k, s, own, n, barrier));
+        }
+        if !self.p2p {
+            return None;
+        }
         let seg = n.div_ceil(w).next_multiple_of(64);
         if recv.len() < (w - 1) * seg {
             return None;
@@ -405,6 +601,93 @@ impl TpEventBarrier {
             Ok(())
         };
         Some(run())
+    }
+
+    /// Host-staged bf16 reduce-scatter + all-gather (no P2P): per piece of `<= HOST_AR_CAP` elements,
+    /// (1) every rank uploads `bf16(own)` to its pinned host slot, (2) rank `g` downloads segment
+    /// `g` of every peer slot, sums it (bit-identical bf16 result on all ranks) and uploads the
+    /// reduced segment back into its own slot, (3) every rank downloads the other reduced segments.
+    /// Per-GPU PCIe traffic is `(1 + 1/w)` up and `2 (w-1)/w` down at 2 bytes/element, all on copy
+    /// engines. Host slots are double-buffered by piece parity, so no trailing barrier is needed: a
+    /// rank only rewrites a slot after passing the next piece's ready fence, which peers record
+    /// after their last reads of that slot.
+    #[allow(clippy::too_many_arguments)]
+    fn all_reduce_host(
+        &self,
+        ha: &HostAr,
+        g: usize,
+        w: usize,
+        k: &Kernels,
+        s: &Arc<CudaStream>,
+        own: &mut CudaSlice<f32>,
+        n: usize,
+        barrier: &std::sync::Barrier,
+    ) -> Result<()> {
+        let mut guard = ha.scratch[g].lock().map_err(|_| anyhow::anyhow!("host all-reduce scratch poisoned"))?;
+        let (send, recv) = &mut *guard;
+        let sp = {
+            let (p, _g) = send.device_ptr(s);
+            p
+        };
+        let rp = {
+            let (p, _g) = recv.device_ptr(s);
+            p
+        };
+        let raw = s.cu_stream();
+        let ck = |r: cu::CUresult, what: &str| -> Result<()> {
+            if r != cu::CUresult::CUDA_SUCCESS {
+                bail!("host all-reduce {what} (rank {g}) failed: {r:?}");
+            }
+            Ok(())
+        };
+        let mut off = 0usize;
+        while off < n {
+            let l = (n - off).min(HOST_AR_CAP);
+            let b = ha.parity[g].fetch_add(1, Ordering::Relaxed) & 1;
+            let slot = |r: usize| unsafe { (ha.host as *mut u16).add((b * w + r) * HOST_AR_CAP) };
+            let seg = l.div_ceil(w).next_multiple_of(64);
+            let range = |p: usize| ((p * seg).min(l), ((p + 1) * seg).min(l));
+            unsafe {
+                let _ = cu::cuCtxSetCurrent(self.ctxs[g].cu_ctx());
+            }
+            k.ar_f32_to_bf16(send, own, off as u32, l as u32)?;
+            ck(unsafe { cu::cuMemcpyDtoHAsync_v2(slot(g).cast(), sp, l * 2, raw) }, "upload")?;
+            self.record_ready_stream(g, s)?;
+            barrier.wait();
+            self.wait_all_ready_stream(g, s)?;
+            let (a, bnd) = range(g);
+            let m = bnd - a;
+            if m > 0 {
+                let mut j = 0usize;
+                for p in 0..w {
+                    if p == g {
+                        continue;
+                    }
+                    let dst = rp + (j * m * 2) as u64;
+                    ck(unsafe { cu::cuMemcpyHtoDAsync_v2(dst, slot(p).add(a).cast(), m * 2, raw) }, "seg download")?;
+                    j += 1;
+                }
+                k.ar_bf16_seg_sum(own, (off + a) as u32, recv, (w - 1) as u32, m as u32, send, a as u32)?;
+                let src = sp + (a * 2) as u64;
+                ck(unsafe { cu::cuMemcpyDtoHAsync_v2(slot(g).add(a).cast(), src, m * 2, raw) }, "seg upload")?;
+            }
+            self.record_done_stream(g, s)?;
+            barrier.wait();
+            self.wait_all_done_stream(g, s)?;
+            for p in 0..w {
+                if p == g {
+                    continue;
+                }
+                let (pa, pb) = range(p);
+                if pb > pa {
+                    let dst = sp + (pa * 2) as u64;
+                    ck(unsafe { cu::cuMemcpyHtoDAsync_v2(dst, slot(p).add(pa).cast(), (pb - pa) * 2, raw) }, "gather")?;
+                }
+            }
+            k.ar_bf16_to_f32(own, off as u32, send, l as u32)?;
+            off += l;
+        }
+        Ok(())
     }
 
     /// Cooperative PCIe zero-copy ring all-reduce (sum in place on `own_buf[0..len]`) across `w`

@@ -1631,6 +1631,53 @@ mod kernels {
         }
     }
 
+    /// `dst[i] = bf16(src[src_off + i])` (round-to-nearest-even), the wire format of the
+    /// host-staged TP all-reduce.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn ar_f32_to_bf16(dst: *mut u16, src: *const f32, src_off: u32, n: u32) {
+        let i = gid();
+        if i < n {
+            *dst.add(i as usize) = math::f32_to_bf16_bits(*src.add((src_off + i) as usize));
+        }
+    }
+
+    /// Reduce-scatter step of the host-staged bf16 all-reduce for one segment of `seg` elements:
+    /// `r = bf16(bf16(own[own_off + i]) + sum_j recv[j * seg + i])`, then `own[own_off + i] = r`
+    /// and `send[send_off + i] = r`. Every rank ends with bit-identical values.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn ar_bf16_seg_sum(
+        own: *mut f32,
+        own_off: u32,
+        recv: *const u16,
+        nsrc: u32,
+        seg: u32,
+        send: *mut u16,
+        send_off: u32,
+    ) {
+        let i = gid();
+        if i < seg {
+            let o = (own_off + i) as usize;
+            let mut acc = math::bf16_bits_to_f32(math::f32_to_bf16_bits(*own.add(o)));
+            let mut j = 0u32;
+            while j < nsrc {
+                acc += math::bf16_bits_to_f32(*recv.add((j as usize) * (seg as usize) + i as usize));
+                j += 1;
+            }
+            let r = math::f32_to_bf16_bits(acc);
+            *own.add(o) = math::bf16_bits_to_f32(r);
+            *send.add((send_off + i) as usize) = r;
+        }
+    }
+
+    /// `dst[dst_off + i] = f32(src[i])` for bf16 `src`.
+    #[no_mangle]
+    pub unsafe extern "ptx-kernel" fn ar_bf16_to_f32(dst: *mut f32, dst_off: u32, src: *const u16, n: u32) {
+        let i = gid();
+        if i < n {
+            *dst.add((dst_off + i) as usize) = math::bf16_bits_to_f32(*src.add(i as usize));
+        }
+    }
+
     /// Segmented all-reduce partial sum: `dst[dst_off + i] += sum_j src[j * seg + i]` for
     /// `j < nsrc`, `i < seg` (reduce-scatter step of the copy-engine TP all-reduce).
     #[no_mangle]
