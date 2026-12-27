@@ -48,6 +48,8 @@ mod kernels {
 
     /// Device-resident cross-rank greedy pick for the `NemoChonk` MTP draft chain (`nc_mtp_*`).
     mod nc_graph;
+    /// Speculative decoding: `DFlash2` draft-head top-K pack + on-device selector walk (`spec_k_*`).
+    mod spec_k;
 
     #[panic_handler]
     fn panic(_: &core::panic::PanicInfo) -> ! {

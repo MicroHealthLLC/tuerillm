@@ -873,6 +873,12 @@ struct DflashHeadBufs {
     vals_host: Vec<crate::dflash::PinnedHostD2h>,
     ready_ev: Option<SendEvent>,
     peer_ok: bool,
+    /// Device candidate path ([`dflash_head_dev`]): per-rank `spec_k` kernels, sorted per-row
+    /// top-k lists, and the "lists landed on GPU 0" events of ranks `1..W`. Empty = host merge.
+    dev: Vec<crate::dflash::SpecK>,
+    pk_ids: Vec<CudaSlice<u32>>,
+    pk_vals: Vec<CudaSlice<f32>>,
+    pk_ev: Vec<SendEvent>,
 }
 
 #[derive(Default)]
@@ -888,6 +894,9 @@ struct DflashStats {
     verify_ms: f64,
     /// Last draft per sequence: `(tokens.len() at draft time, drafted tokens)`.
     last: std::collections::HashMap<tllm_core::kv::SeqId, (usize, Vec<u32>)>,
+    /// Draft wall time of the draft awaiting its verify (paired into `adaptive`'s cost table).
+    pending_draft: Option<(usize, f64)>,
+    adaptive: Option<AdaptiveK>,
 }
 
 impl DflashStats {
@@ -897,6 +906,9 @@ impl DflashStats {
                 let acc = d.iter().zip(&tokens[at..]).take_while(|(a, b)| a == b).count();
                 self.scored += d.len() as u64;
                 self.accepted += acc as u64;
+                if let Some(ad) = self.adaptive.as_mut() {
+                    ad.observe(d.len(), acc);
+                }
             }
         }
     }
@@ -917,6 +929,166 @@ impl DflashStats {
             self.verify_ms / v,
             self.verify_rows as f64 / v
         );
+        if let Some(ad) = self.adaptive.as_ref() {
+            tracing::info!("dflash-k: {}", ad.describe());
+        }
+    }
+}
+
+/// Verify-row buckets of the TP decode graphs (`m_run` in `step_paged_slice`): a draft of `k`
+/// tokens verifies `k + 1` rows, so `k in {1, 3, 7, 15}` fills a bucket with no padding.
+const SPEC_BUCKET_K: [usize; 4] = [1, 3, 7, 15];
+
+fn spec_bucket(k: usize) -> usize {
+    SPEC_BUCKET_K.iter().position(|&b| k <= b).unwrap_or(SPEC_BUCKET_K.len() - 1)
+}
+
+/// Adaptive draft length, after vLLM's adaptive verification (`vllm/v1/worker/gpu/spec_decode/
+/// adaptive_verification.py`: `draft_budget = argmax(expected_accepted_tokens / step_cost)`) with
+/// the survival model of its `_assign_draft_token_budget_kernel` (position `i` survives with the
+/// product of the per-position acceptance rates). Rates are measured per draft position; costs
+/// are the measured draft + verify wall time per graph bucket. Unmeasured buckets inherit the
+/// nearest measured cost (so high acceptance drives `k` up to the cap, 15 by default), and every
+/// `EXPLORE_EVERY`-th draft re-measures the runner-up bucket.
+/// `TLLM_DFLASH_K` caps `k` (default: drafter block_size - 1 = 15); `TLLM_DFLASH_ADAPTIVE=0`
+/// always drafts `min(engine max, TLLM_DFLASH_K)`.
+struct AdaptiveK {
+    on: bool,
+    cap: usize,
+    reach: [f64; 32],
+    acc: [f64; 32],
+    draft_ms: [f64; 4],
+    verify_ms: [f64; 4],
+    seen: [bool; 4],
+    n: u64,
+    last_k: usize,
+}
+
+impl AdaptiveK {
+    const EXPLORE_EVERY: u64 = 32;
+    const PRIOR: f64 = 0.5;
+    const PRIOR_W: f64 = 2.0;
+
+    fn new(block_size: usize) -> Self {
+        let max_k = block_size.saturating_sub(1).clamp(1, 31);
+        let cap =
+            std::env::var("TLLM_DFLASH_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(max_k).clamp(1, max_k);
+        let on = std::env::var("TLLM_DFLASH_ADAPTIVE").map_or(true, |v| v != "0");
+        Self {
+            on,
+            cap,
+            reach: [0.0; 32],
+            acc: [0.0; 32],
+            draft_ms: [0.0; 4],
+            verify_ms: [0.0; 4],
+            seen: [false; 4],
+            n: 0,
+            last_k: 0,
+        }
+    }
+
+    /// Record one scored draft: positions `0..accepted` accepted, position `accepted` rejected.
+    fn observe(&mut self, drafted: usize, accepted: usize) {
+        for i in 0..drafted.min(32) {
+            if i > accepted {
+                break;
+            }
+            self.reach[i] += 1.0;
+            if i < accepted {
+                self.acc[i] += 1.0;
+            }
+            // Recency: halve once a position has ~256 samples so the rates track the stream.
+            if self.reach[i] > 256.0 {
+                self.reach[i] *= 0.5;
+                self.acc[i] *= 0.5;
+            }
+        }
+    }
+
+    fn note_cost(&mut self, k: usize, draft_ms: f64, verify_ms: f64) {
+        let b = spec_bucket(k);
+        let ew = |old: f64, new: f64, seen: bool| if seen { 0.8 * old + 0.2 * new } else { new };
+        if draft_ms > 0.0 {
+            self.draft_ms[b] = ew(self.draft_ms[b], draft_ms, self.seen[b]);
+        }
+        if verify_ms > 0.0 {
+            self.verify_ms[b] = ew(self.verify_ms[b], verify_ms, self.seen[b] && self.verify_ms[b] > 0.0);
+            self.seen[b] = true;
+        }
+    }
+
+    /// Expected emitted tokens of a `k`-token draft: `1 + sum_i prod_{j <= i} a_j`.
+    fn expected(&self, k: usize) -> f64 {
+        let mut surv = 1.0;
+        let mut e = 1.0;
+        let mut last = Self::PRIOR;
+        for i in 0..k.min(32) {
+            let a = if self.reach[i] > 0.0 {
+                (self.acc[i] + Self::PRIOR_W * last) / (self.reach[i] + Self::PRIOR_W)
+            } else {
+                last
+            };
+            last = a;
+            surv *= a;
+            e += surv;
+        }
+        e
+    }
+
+    fn cost(&self, b: usize) -> Option<f64> {
+        let known = |i: usize| self.seen[i].then(|| self.draft_ms[i] + self.verify_ms[i]);
+        if let Some(c) = known(b) {
+            return Some(c);
+        }
+        (1..4).find_map(|d| known(b.saturating_sub(d)).or_else(|| known((b + d).min(3))))
+    }
+
+    /// Draft length for an engine budget of `max_draft` tokens.
+    fn pick(&mut self, max_draft: usize) -> usize {
+        let hi = max_draft.min(self.cap);
+        if !self.on || hi <= 1 {
+            self.last_k = hi;
+            return hi;
+        }
+        self.n += 1;
+        let mut cands: Vec<usize> = SPEC_BUCKET_K.iter().copied().filter(|&k| k < hi).collect();
+        cands.push(hi);
+        let mut scored: Vec<(f64, usize)> = cands
+            .iter()
+            .map(|&k| (self.cost(spec_bucket(k)).map_or(f64::INFINITY, |c| self.expected(k) / c.max(1e-3)), k))
+            .collect();
+        // Nothing measured yet: start at the cap (the engine's / chart's configured depth).
+        if scored.iter().all(|s| s.0.is_infinite()) {
+            self.last_k = hi;
+            return hi;
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
+        let k = if self.n.is_multiple_of(Self::EXPLORE_EVERY) && scored.len() > 1 { scored[1].1 } else { scored[0].1 };
+        self.last_k = k;
+        k
+    }
+
+    fn describe(&self) -> String {
+        let rates: Vec<String> = (0..self.cap.min(16))
+            .map(|i| if self.reach[i] > 0.0 { format!("{:.2}", self.acc[i] / self.reach[i]) } else { "-".into() })
+            .collect();
+        let costs: Vec<String> = (0..4)
+            .map(|b| {
+                if self.seen[b] {
+                    format!("k{}={:.1}+{:.1}ms", SPEC_BUCKET_K[b], self.draft_ms[b], self.verify_ms[b])
+                } else {
+                    format!("k{}=?", SPEC_BUCKET_K[b])
+                }
+            })
+            .collect();
+        format!(
+            "adaptive {} cap {} last_k {} pos-accept [{}] cost [{}]",
+            self.on,
+            self.cap,
+            self.last_k,
+            rates.join(" "),
+            costs.join(" ")
+        )
     }
 }
 
@@ -1138,6 +1310,141 @@ fn dflash_head(
         row.sort_by(cmp);
     }
     Ok(cand)
+}
+
+/// Device-resident variant of [`dflash_head`] (the vLLM / sglang `DFlash2` candidate path, see
+/// `crate::dflash::SpecK`): every rank runs LM head -> chunk top-k -> `spec_k_pack_topk` on its
+/// vocab shard, then copies its sorted `[rows - 1, top_k]` list straight into GPU 0's
+/// `cand_ids / cand_vals` (`cuMemcpyPeerAsync` + event), with ZERO host synchronizations. GPU 0's
+/// stream waits on those events, so the drafter's `spec_k_merge_walk_q8` can consume them in
+/// order. Returns `None` (caller falls back to the host merge) when the peer broadcast is unavailable.
+#[allow(clippy::too_many_arguments)]
+fn dflash_head_dev(
+    tp: &TpGroup,
+    decode_bufs: &mut [PagedDecodeBufs],
+    output: &[QuantWeight],
+    hb: &mut DflashHeadBufs,
+    vs: usize,
+    h: usize,
+    normed: &CudaSlice<f32>,
+    rows: usize,
+    top_k: usize,
+    cand_ids: &mut CudaSlice<u32>,
+    cand_vals: &mut CudaSlice<f32>,
+) -> Result<Option<usize>> {
+    use cudarc::driver::sys as cu;
+    let world = output.len();
+    if rows <= 1
+        || hb.dev.len() != world
+        || world > crate::dflash::DEV_WALK_MAX_LISTS
+        || (world > 1 && !(hb.peer_ok && hb.ready_ev.is_some()))
+    {
+        return Ok(None);
+    }
+    let n_eff = rows - 1;
+    let n_floats = n_eff * h;
+    let list = n_eff * top_k;
+    if cand_ids.len() < world * list || cand_vals.len() < world * list {
+        return Ok(None);
+    }
+    let s0 = &tp.streams[0];
+    let src_ptr = dev_addr(s0, normed) + (h * core::mem::size_of::<f32>()) as u64;
+    let ctx0 = tp.ctxs[0].cu_ctx();
+    for gi in 1..world {
+        let dst_ptr = dev_addr(&tp.streams[gi], &decode_bufs[gi].b.normed);
+        let res = unsafe {
+            cu::cuMemcpyPeerAsync(dst_ptr, tp.ctxs[gi].cu_ctx(), src_ptr, ctx0, n_floats * 4, s0.cu_stream())
+        };
+        if res != cu::CUresult::CUDA_SUCCESS {
+            if gi == 1 {
+                return Ok(None);
+            }
+            bail!("dflash_head_dev cuMemcpyPeerAsync -> gpu {gi} failed: {res:?}");
+        }
+    }
+    if world > 1 {
+        let res = unsafe { cu::cuEventRecord(hb.ready_ev.as_ref().unwrap().0, s0.cu_stream()) };
+        if res != cu::CUresult::CUDA_SUCCESS {
+            bail!("dflash_head_dev cuEventRecord failed: {res:?}");
+        }
+    }
+    s0.memcpy_dtod(&normed.slice(h..rows * h), &mut decode_bufs[0].b.normed.slice_mut(0..n_floats))?;
+    let (split, chunk) = (hb.split, vs / hb.split);
+    let (cand_ids_ptr, cand_vals_ptr) = {
+        let (a, _ga) = cand_ids.device_ptr(s0);
+        let (b, _gb) = cand_vals.device_ptr(s0);
+        (a, b)
+    };
+    // Launch-only per rank (no syncs), so a plain loop beats waking the TP worker pool.
+    for gi in 0..world {
+        let (k, s) = (&tp.kernels[gi], &tp.streams[gi]);
+        let db = &mut decode_bufs[gi];
+        if gi > 0 {
+            let res = unsafe { cu::cuStreamWaitEvent(s.cu_stream(), hb.ready_ev.as_ref().unwrap().0, 0) };
+            if res != cu::CUresult::CUDA_SUCCESS {
+                bail!("dflash_head_dev cuStreamWaitEvent failed on gpu {gi}: {res:?}");
+            }
+        }
+        let act_m = if n_eff <= 16 && h.is_multiple_of(32) && output[gi].uses_dp4a() {
+            k.quantize_act_q8(&mut db.b.x_act, &db.b.normed, n_eff as u32 * (h as u32 / 32))?;
+            Some(&db.b.x_act)
+        } else {
+            None
+        };
+        output[gi].matmul(k, &mut db.b.logits, &db.b.normed, act_m, n_eff as u32)?;
+        k.dsa_topk_select_rows(
+            &mut hb.idx[gi],
+            &db.b.logits,
+            (n_eff * split) as u32,
+            chunk as u32,
+            0,
+            top_k as u32,
+            top_k as u32,
+            0,
+            Some(&hb.lens[gi]),
+        )?;
+        hb.dev[gi].pack_topk(
+            s,
+            &mut hb.pk_ids[gi],
+            &mut hb.pk_vals[gi],
+            &hb.idx[gi],
+            &db.b.logits,
+            n_eff as u32,
+            split as u32,
+            chunk as u32,
+            vs as u32,
+            top_k as u32,
+            (gi * vs) as u32,
+        )?;
+        if gi == 0 {
+            s.memcpy_dtod(&hb.pk_ids[0].slice(0..list), &mut cand_ids.slice_mut(0..list))?;
+            s.memcpy_dtod(&hb.pk_vals[0].slice(0..list), &mut cand_vals.slice_mut(0..list))?;
+            continue;
+        }
+        let ctx_g = tp.ctxs[gi].cu_ctx();
+        let off = (gi * list * 4) as u64;
+        let (src_i, src_v) = {
+            let (a, _ga) = hb.pk_ids[gi].device_ptr(s);
+            let (b, _gb) = hb.pk_vals[gi].device_ptr(s);
+            (a, b)
+        };
+        for (dst, src) in [(cand_ids_ptr + off, src_i), (cand_vals_ptr + off, src_v)] {
+            let res = unsafe { cu::cuMemcpyPeerAsync(dst, ctx0, src, ctx_g, list * 4, s.cu_stream()) };
+            if res != cu::CUresult::CUDA_SUCCESS {
+                bail!("dflash_head_dev list cuMemcpyPeerAsync gpu {gi} -> 0 failed: {res:?}");
+            }
+        }
+        let ev = hb.pk_ev[gi - 1].0;
+        let res = unsafe { cu::cuEventRecord(ev, s.cu_stream()) };
+        if res != cu::CUresult::CUDA_SUCCESS {
+            bail!("dflash_head_dev list cuEventRecord gpu {gi} failed: {res:?}");
+        }
+        let res = unsafe { cu::cuStreamWaitEvent(s0.cu_stream(), ev, 0) };
+        if res != cu::CUresult::CUDA_SUCCESS {
+            bail!("dflash_head_dev list cuStreamWaitEvent gpu {gi} failed: {res:?}");
+        }
+    }
+    Ok(Some(world))
 }
 
 fn dev_addr(s: &CudaStream, sl: &CudaSlice<f32>) -> u64 {
@@ -1462,9 +1769,37 @@ impl MuseGlimmerTpBackend {
             })
         };
         let ready_ev = if peer_ok { Some(SendEvent::create(&self.tp.ctxs[0])?) } else { None };
+        // On-device candidate merge + selector walk (vLLM / sglang `DFlash2` path): needs the
+        // `spec_k` kernels on every rank, the drafter's device walk, and the peer broadcast.
+        let mut dev = Vec::new();
+        let (mut pk_ids, mut pk_vals, mut pk_ev) = (Vec::new(), Vec::new(), Vec::new());
+        if draft.has_dev_walk()
+            && (self.world == 1 || peer_ok)
+            && self.world <= crate::dflash::DEV_WALK_MAX_LISTS
+            && split * top_k <= 1024
+        {
+            for gi in 0..self.world {
+                match crate::dflash::SpecK::load(&self.tp.ctxs[gi]) {
+                    Some(sk) => dev.push(sk),
+                    None => break,
+                }
+            }
+            if dev.len() == self.world {
+                for (gi, s) in self.tp.streams.iter().enumerate() {
+                    pk_ids.push(s.alloc_zeros::<u32>(blk * top_k)?);
+                    pk_vals.push(s.alloc_zeros::<f32>(blk * top_k)?);
+                    if gi > 0 {
+                        pk_ev.push(SendEvent::create(&self.tp.ctxs[gi])?);
+                    }
+                }
+            } else {
+                dev.clear();
+            }
+        }
+        let dev_walk = !dev.is_empty();
         let every = std::env::var("TLLM_DFLASH_STATS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
         tracing::info!(
-            "DFlash2 drafter on GPU 0: {} blocks, block_size {blk}, taps (layer inputs) {tl:?}, selector top-{top_k}, head_split {split}, peer_head {peer_ok}",
+            "DFlash2 drafter on GPU 0: {} blocks, block_size {blk}, taps (layer inputs) {tl:?}, selector top-{top_k}, head_split {split}, peer_head {peer_ok}, device walk {dev_walk}",
             dc.n_blocks
         );
         self.dflash = Some(DflashTp {
@@ -1482,17 +1817,29 @@ impl MuseGlimmerTpBackend {
                 vals_host,
                 ready_ev,
                 peer_ok,
+                dev,
+                pk_ids,
+                pk_vals,
+                pk_ev,
             },
-            stats: DflashStats { every, ..Default::default() },
+            stats: DflashStats { every, adaptive: Some(AdaptiveK::new(blk)), ..Default::default() },
         });
         Ok(())
     }
 
     fn note_verify(&mut self, rows: usize, t0: std::time::Instant) {
         if let Some(df) = self.dflash.as_mut() {
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
             df.stats.verifies += 1;
             df.stats.verify_rows += rows as u64;
-            df.stats.verify_ms += t0.elapsed().as_secs_f64() * 1e3;
+            df.stats.verify_ms += ms;
+            if let Some((k, d_ms)) = df.stats.pending_draft.take() {
+                if rows == k + 1 {
+                    if let Some(ad) = df.stats.adaptive.as_mut() {
+                        ad.note_cost(k, d_ms, ms);
+                    }
+                }
+            }
         }
     }
 
@@ -2099,6 +2446,14 @@ impl MuseGlimmerTpBackend {
 
         // Fast zero-alloc path using persistent `self.decode_bufs` for `t_n <= MAX_DECODE_BATCH`!
         if t_n <= MAX_DECODE_BATCH && btable.len() <= MAX_DECODE_BLOCKS_PER_SEQ {
+            // Greedy verify (`all_logits && fast_greedy`): per-shard on-GPU argmax of all `K + 1`
+            // rows (vLLM `rejection_greedy_sample`: only token ids cross PCIe) instead of reading
+            // `rows * vocab / W` logits back per rank and arg-maxing 3M floats on the host.
+            // `TLLM_VERIFY_DEV_ARGMAX=0` restores the full-logits readback.
+            static VERIFY_DEV_ARGMAX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let dev_argmax =
+                *VERIFY_DEV_ARGMAX.get_or_init(|| std::env::var("TLLM_VERIFY_DEV_ARGMAX").map_or(true, |v| v != "0"));
+            let greedy_head = fast_greedy && (!all_logits || dev_argmax);
             let can_graph_step = self.cuda_graphs
                 && (t_n == 1 || verify_decode)
                 && t_n <= self.cuda_graph_max_bs
@@ -2328,7 +2683,7 @@ impl MuseGlimmerTpBackend {
                     vocab_sh,
                     t_n,
                     lm_rows,
-                    fast_greedy && !all_logits,
+                    greedy_head,
                     true,
                     need_logits,
                     cfg,
@@ -2351,7 +2706,7 @@ impl MuseGlimmerTpBackend {
                 return Ok(Vec::new());
             }
             let out_rows = lm_rows as usize;
-            let fg = vec![fast_greedy && !all_logits; out_rows];
+            let fg = vec![greedy_head; out_rows];
             return Ok(merge_shard_heads(shards, out_rows, c.vocab, vocab_sh, &fg));
         }
 
@@ -3037,19 +3392,31 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
             return Ok(vec![]);
         };
         df.stats.score(seq, tokens);
+        let k = df.stats.adaptive.as_mut().map_or(max_draft, |ad| ad.pick(max_draft));
         let t0 = std::time::Instant::now();
         let (h, vs) = (self.cfg.hidden, self.vocab_sh);
-        let (tp, decode_bufs, output, embd0) = (&self.tp, &mut self.decode_bufs, &self.output, &self.token_embd[0]);
-        let hb = &mut df.head;
+        let (tp, output, embd0) = (&self.tp, &self.output, &self.token_embd[0]);
+        // Both heads need the decode buffers + head scratch; only one runs per draft.
+        let shared = std::cell::RefCell::new((&mut self.decode_bufs, &mut df.head));
         let mut head = |normed: &CudaSlice<f32>, rows: usize, top_k: usize| {
-            dflash_head(tp, decode_bufs, output, hb, vs, h, normed, rows, top_k)
+            let mut g = shared.borrow_mut();
+            let (db, hb) = &mut *g;
+            dflash_head(tp, db, output, hb, vs, h, normed, rows, top_k)
         };
-        let draft = df.draft.draft(seq, anchor, tokens.len() - 1, max_draft, embd0, &mut head)?;
+        let mut head_dev =
+            |normed: &CudaSlice<f32>, rows: usize, top_k: usize, ci: &mut CudaSlice<u32>, cv: &mut CudaSlice<f32>| {
+                let mut g = shared.borrow_mut();
+                let (db, hb) = &mut *g;
+                dflash_head_dev(tp, db, output, hb, vs, h, normed, rows, top_k, ci, cv)
+            };
+        let draft = df.draft.draft_dev(seq, anchor, tokens.len() - 1, k, embd0, &mut head, Some(&mut head_dev))?;
         if !draft.is_empty() {
             let st = &mut df.stats;
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
             st.drafts += 1;
             st.proposed += draft.len() as u64;
-            st.draft_ms += t0.elapsed().as_secs_f64() * 1e3;
+            st.draft_ms += ms;
+            st.pending_draft = Some((draft.len(), ms));
             st.last.insert(seq, (tokens.len(), draft.clone()));
             st.maybe_log();
         }

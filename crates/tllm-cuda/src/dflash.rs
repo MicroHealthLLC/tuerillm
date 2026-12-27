@@ -516,7 +516,9 @@ struct Dflash2Block {
     attn_norm: CudaSlice<f32>,
     wqkv: Option<QuantWeight>,
     wkv: Option<QuantWeight>,
-    wq: QuantWeight,
+    /// Split `wq` / `ffn_gate` / `ffn_up` are dropped after a successful fused concat (they are
+    /// only read when the fused weight is `None`), saving ~1.45 GiB of GPU 0 on Glimmer's drafter.
+    wq: Option<QuantWeight>,
     wk: QuantWeight,
     wv: QuantWeight,
     wo: QuantWeight,
@@ -526,8 +528,8 @@ struct Dflash2Block {
     attn_conv_proj: QuantWeight,
     ffn_norm: CudaSlice<f32>,
     w_gate_up: Option<QuantWeight>,
-    ffn_gate: QuantWeight,
-    ffn_up: QuantWeight,
+    ffn_gate: Option<QuantWeight>,
+    ffn_up: Option<QuantWeight>,
     ffn_down: QuantWeight,
     ffn_conv_base: CudaSlice<f32>,
     ffn_conv_proj: QuantWeight,
@@ -639,6 +641,150 @@ fn dflash_graph_enabled() -> bool {
     *V.get_or_init(|| std::env::var("TLLM_DFLASH_GRAPH").map(|v| v != "0").unwrap_or(true))
 }
 
+/// Build a tiny PTX module holding only `names` (cut out of the embedded common-ops PTX), so a
+/// second per-context load JITs two small kernels instead of the whole ~5 MB module. `None` if an
+/// entry is missing (PTX artifact older than `tllm-kernels/src/kernels/spec_k.rs`) or calls out.
+fn extract_ptx_entries(ptx: &str, names: &[&str]) -> Option<String> {
+    let mut out = String::new();
+    for line in ptx.lines() {
+        let l = line.trim_start();
+        if l.starts_with(".version") || l.starts_with(".target") || l.starts_with(".address_size") {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    for name in names {
+        let head = format!(".visible .entry {name}(");
+        let start = ptx.find(&head)?;
+        let body = &ptx[start..];
+        let end = body.find("\n}\n").map(|e| e + 3).or_else(|| body.find("\n}").map(|e| e + 2))?;
+        let entry = &body[..end];
+        if entry.contains("call.uni") || entry.contains("call ") {
+            return None;
+        }
+        out.push_str(entry);
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// On-device `DFlash2` draft-head kernels (`spec_k_pack_topk`, `spec_k_merge_walk_q8`) for one
+/// CUDA context. Ported from vLLM's `CandidateSampler` / `_selector_walk_kernel`
+/// (`vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py`) and sglang's `select_walk_kernel`
+/// (`python/sglang/kernels/jit/csrc/speculative/dflash_select_walk.cuh`): candidates and the
+/// lattice walk never leave the GPU, so a draft costs one readback instead of three host syncs.
+/// `TLLM_DFLASH_DEV_WALK=0` disables it (host merge + walk).
+pub(crate) struct SpecK {
+    _module: Arc<cudarc::driver::CudaModule>,
+    pack: cudarc::driver::CudaFunction,
+    walk: cudarc::driver::CudaFunction,
+}
+
+pub(crate) fn dev_walk_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_DFLASH_DEV_WALK").map(|v| v != "0").unwrap_or(true))
+}
+
+impl SpecK {
+    pub(crate) fn load(ctx: &Arc<CudaContext>) -> Option<Self> {
+        if !dev_walk_enabled() {
+            return None;
+        }
+        let src = extract_ptx_entries(crate::ptx::KERNELS_PTX, &["spec_k_pack_topk", "spec_k_merge_walk_q8"])?;
+        let module = ctx
+            .load_module(cudarc::nvrtc::Ptx::from_src(src))
+            .map_err(|e| tracing::warn!("spec_k PTX failed to load ({e}); DFlash2 head merges on the host"))
+            .ok()?;
+        let pack = module.load_function("spec_k_pack_topk").ok()?;
+        let walk = module.load_function("spec_k_merge_walk_q8").ok()?;
+        Some(Self { _module: module, pack, walk })
+    }
+
+    /// Sorted per-row top-`top_k` (`out_ids / out_vals[r * top_k ..]`, global ids) from `split`
+    /// chunk-local index lists of a `[n_rows, vocab_sh]` logits shard.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pack_topk(
+        &self,
+        s: &Arc<CudaStream>,
+        out_ids: &mut CudaSlice<u32>,
+        out_vals: &mut CudaSlice<f32>,
+        idx: &CudaSlice<u32>,
+        logits: &CudaSlice<f32>,
+        n_rows: u32,
+        split: u32,
+        chunk: u32,
+        vocab_sh: u32,
+        top_k: u32,
+        vocab_offset: u32,
+    ) -> Result<()> {
+        use cudarc::driver::PushKernelArg;
+        if n_rows == 0 || split * top_k > 1024 {
+            bail!("spec_k_pack_topk: bad shape rows {n_rows} split {split} top_k {top_k}");
+        }
+        let cfg =
+            cudarc::driver::LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = s.launch_builder(&self.pack);
+        lb.arg(out_ids)
+            .arg(out_vals)
+            .arg(idx)
+            .arg(logits)
+            .arg(&n_rows)
+            .arg(&split)
+            .arg(&chunk)
+            .arg(&vocab_sh)
+            .arg(&top_k)
+            .arg(&vocab_offset);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Greedy selector walk over `n_lists` candidate lists `[n_lists, n_rows, top_k]` into
+    /// `out[0..n_rows]` (see `spec_k_merge_walk_q8`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn merge_walk(
+        &self,
+        s: &Arc<CudaStream>,
+        out: &mut CudaSlice<u32>,
+        cand_ids: &CudaSlice<u32>,
+        cand_vals: &CudaSlice<f32>,
+        gate: &CudaSlice<f32>,
+        sel_prev: &CudaSlice<u8>,
+        sel_next: &CudaSlice<u8>,
+        anchor: u32,
+        n_rows: u32,
+        n_lists: u32,
+        top_k: u32,
+        rank: u32,
+    ) -> Result<()> {
+        use cudarc::driver::PushKernelArg;
+        if !Self::walk_supported(n_lists as usize, top_k as usize, rank as usize) {
+            bail!("spec_k_merge_walk_q8: unsupported lists {n_lists} top_k {top_k} rank {rank}");
+        }
+        let cfg = cudarc::driver::LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = s.launch_builder(&self.walk);
+        lb.arg(out)
+            .arg(cand_ids)
+            .arg(cand_vals)
+            .arg(gate)
+            .arg(sel_prev)
+            .arg(sel_next)
+            .arg(&anchor)
+            .arg(&n_rows)
+            .arg(&n_lists)
+            .arg(&top_k)
+            .arg(&rank);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    pub(crate) fn walk_supported(n_lists: usize, top_k: usize, rank: usize) -> bool {
+        (1..=32).contains(&top_k) && n_lists >= 1 && n_lists * top_k <= 256 && rank <= 1024 && rank.is_multiple_of(32)
+    }
+}
+
+/// Maximum TP ranks whose candidate lists [`Dflash2Draft`] can merge on device.
+pub const DEV_WALK_MAX_LISTS: usize = 8;
+
 /// Persistent GPU scratch + pinned host arena for [`Dflash2Draft`], eliminating all ~29
 /// `cuMemAlloc` / `cuMemFree` and stream-synchronizing pageable `clone_htod` calls per draft!
 struct Dflash2Workspace {
@@ -678,6 +824,10 @@ struct Dflash2Workspace {
     next_dev: CudaSlice<u32>,
     prev_vec: CudaSlice<f32>,
     next_vec: CudaSlice<f32>,
+    /// Per-rank candidate lists `[DEV_WALK_MAX_LISTS, blk, top_k]` for the device walk.
+    cand_ids: CudaSlice<u32>,
+    cand_vals: CudaSlice<f32>,
+    draft_dev: CudaSlice<u32>,
 }
 
 impl Dflash2Workspace {
@@ -739,6 +889,9 @@ impl Dflash2Workspace {
             next_dev: s.alloc_zeros::<u32>(max_cands)?,
             prev_vec: s.alloc_zeros::<f32>(max_cands * rank.max(1))?,
             next_vec: s.alloc_zeros::<f32>(max_cands * rank.max(1))?,
+            cand_ids: s.alloc_zeros::<u32>(DEV_WALK_MAX_LISTS * blk * top_k)?,
+            cand_vals: s.alloc_zeros::<f32>(DEV_WALK_MAX_LISTS * blk * top_k)?,
+            draft_dev: s.alloc_zeros::<u32>(blk)?,
         })
     }
 }
@@ -772,6 +925,13 @@ pub type RowCandidates = Vec<(u32, f32)>;
 /// Target-LM-head callback: `(normed block rows [rows, hidden], rows, top_k)` -> per-row candidates.
 pub type DraftHead<'a> = dyn FnMut(&CudaSlice<f32>, usize, usize) -> Result<Vec<RowCandidates>> + 'a;
 
+/// Device target-LM-head callback: `(normed block rows [rows, hidden] on the draft stream, rows,
+/// top_k, cand_ids, cand_vals)`. Writes each rank's top-`top_k` of block rows `1..rows` into
+/// `cand_*[(rank * (rows - 1) + row) * top_k ..]` (on, or ordered before, the draft stream) and
+/// returns `Some(n_ranks)`, or `None` to fall back to the host [`DraftHead`].
+pub type DraftHeadDev<'a> =
+    dyn FnMut(&CudaSlice<f32>, usize, usize, &mut CudaSlice<u32>, &mut CudaSlice<f32>) -> Result<Option<usize>> + 'a;
+
 pub struct Dflash2Draft {
     cfg: DflashConfig,
     k: Kernels,
@@ -785,6 +945,7 @@ pub struct Dflash2Draft {
     sel_next: QuantWeight,
     ws: Dflash2Workspace,
     cap_graph: Option<Dflash2Graph>,
+    spec_k: Option<SpecK>,
     ctxs: std::collections::HashMap<tllm_core::kv::SeqId, DraftCtx>,
     /// Preallocated context K/V buffer sets (`TLLM_DFLASH_SEQS`, default 8), allocated at load so
     /// the target's KV pool is sized around them.
@@ -835,6 +996,15 @@ impl Dflash2Draft {
             let wqkv = QuantWeight::concat_device(&s, &[&wq, &wk, &wv])?;
             let wkv = QuantWeight::concat_device(&s, &[&wk, &wv])?;
             let w_gate_up = QuantWeight::concat_device(&s, &[&ffn_gate, &ffn_up])?;
+            // `TLLM_DFLASH_KEEP_SPLIT=1` keeps the split copies resident (debug / A-B only).
+            let keep_split = std::env::var("TLLM_DFLASH_KEEP_SPLIT").is_ok_and(|v| v == "1");
+            let wq = if wqkv.is_some() && !keep_split { None } else { Some(wq) };
+            let (ffn_gate, ffn_up) =
+                if w_gate_up.is_some() && !keep_split { (None, None) } else { (Some(ffn_gate), Some(ffn_up)) };
+            if wq.is_none() || ffn_gate.is_none() {
+                // The concat copies are queued on `s`: finish them before the split sources free.
+                s.synchronize()?;
+            }
             blocks.push(Dflash2Block {
                 attn_norm: f32t(&format!("{p}.attn_norm.weight"))?,
                 wqkv,
@@ -893,6 +1063,12 @@ impl Dflash2Draft {
         } else {
             None
         };
+        let sel_q8 = [&sel_prev, &sel_next].iter().all(|w| w.ty == GgmlType::Q8_0);
+        let spec_k = if sel_q8 && SpecK::walk_supported(1, cfg.selector_top_k, sel_hidden.n_out) {
+            SpecK::load(ctx)
+        } else {
+            None
+        };
         s.synchronize()?;
         Ok(Self {
             cfg,
@@ -907,6 +1083,7 @@ impl Dflash2Draft {
             sel_next,
             ws,
             cap_graph,
+            spec_k,
             ctxs: std::collections::HashMap::new(),
             free,
             cap,
@@ -916,6 +1093,11 @@ impl Dflash2Draft {
 
     pub fn config(&self) -> &DflashConfig {
         &self.cfg
+    }
+
+    /// True when the on-device candidate merge + selector walk ([`SpecK`]) is available.
+    pub fn has_dev_walk(&self) -> bool {
+        self.spec_k.is_some()
     }
 
     /// Replace the target-layer taps (test hook for layer-cut targets).
@@ -1136,6 +1318,23 @@ impl Dflash2Draft {
         embd: &QuantWeight,
         head: &mut DraftHead<'_>,
     ) -> Result<Vec<u32>> {
+        self.draft_dev(seq, anchor, anchor_pos, n_draft, embd, head, None)
+    }
+
+    /// [`Self::draft`] with an optional device head: when it takes the rows, the candidate merge
+    /// and the selector walk run on the GPU (`spec_k_merge_walk_q8`) and the draft costs a single
+    /// `n_draft`-token readback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_dev(
+        &mut self,
+        seq: tllm_core::kv::SeqId,
+        anchor: u32,
+        anchor_pos: usize,
+        n_draft: usize,
+        embd: &QuantWeight,
+        head: &mut DraftHead<'_>,
+        head_dev: Option<&mut DraftHeadDev<'_>>,
+    ) -> Result<Vec<u32>> {
         let prof = dflash_prof();
         let t_start = std::time::Instant::now();
         let c = self.cfg.clone();
@@ -1223,7 +1422,7 @@ impl Dflash2Draft {
                 kk.dflash2_conv(&mut ws.conv, &ws.normed, &ws.dynb, &bw.attn_conv_base, m, hu, bu, kern, grp, 0)?;
                 let qkv_dp4a = match &bw.wqkv {
                     Some(w) => w.uses_dp4a(),
-                    None => bw.wq.uses_dp4a() || bw.wk.uses_dp4a() || bw.wv.uses_dp4a(),
+                    None => bw.wq.as_ref().is_some_and(|w| w.uses_dp4a()) || bw.wk.uses_dp4a() || bw.wv.uses_dp4a(),
                 };
                 let act_conv = if h_q8 && qkv_dp4a {
                     kk.quantize_act_q8(&mut ws.x_act, &ws.conv, m * (hu / 32))?;
@@ -1244,7 +1443,7 @@ impl Dflash2Draft {
                         per as u32,
                     )?;
                 } else {
-                    bw.wq.matmul(kk, &mut ws.q, &ws.conv, act_conv, m)?;
+                    bw.wq.as_ref().context("dflash: split wq dropped")?.matmul(kk, &mut ws.q, &ws.conv, act_conv, m)?;
                     bw.wk.matmul(kk, &mut ws.kb, &ws.conv, act_conv, m)?;
                     bw.wv.matmul(kk, &mut ws.vb, &ws.conv, act_conv, m)?;
                 }
@@ -1295,7 +1494,10 @@ impl Dflash2Draft {
                 kk.dflash2_conv(&mut ws.conv, &ws.normed, &ws.dynb, &bw.ffn_conv_base, m, hu, bu, kern, grp, 0)?;
                 let wgu_dp4a = match &bw.w_gate_up {
                     Some(w) => w.uses_dp4a(),
-                    None => bw.ffn_gate.uses_dp4a() || bw.ffn_up.uses_dp4a(),
+                    None => {
+                        bw.ffn_gate.as_ref().is_some_and(|w| w.uses_dp4a())
+                            || bw.ffn_up.as_ref().is_some_and(|w| w.uses_dp4a())
+                    }
                 };
                 let act_fconv = if h_q8 && wgu_dp4a {
                     kk.quantize_act_q8(&mut ws.x_act, &ws.conv, m * (hu / 32))?;
@@ -1319,8 +1521,12 @@ impl Dflash2Draft {
                         bw.ffn_down.matmul(kk, &mut ws.o, &ws.gate, None, m)?;
                     }
                 } else {
-                    bw.ffn_gate.matmul(kk, &mut ws.gate, &ws.conv, act_fconv, m)?;
-                    bw.ffn_up.matmul(kk, &mut ws.gate_up, &ws.conv, act_fconv, m)?;
+                    let (fg, fu) = (
+                        bw.ffn_gate.as_ref().context("dflash: split ffn_gate dropped")?,
+                        bw.ffn_up.as_ref().context("dflash: split ffn_up dropped")?,
+                    );
+                    fg.matmul(kk, &mut ws.gate, &ws.conv, act_fconv, m)?;
+                    fu.matmul(kk, &mut ws.gate_up, &ws.conv, act_fconv, m)?;
                     let ni = m * c.n_ff as u32;
                     kk.silu_inplace(&mut ws.gate, ni)?;
                     kk.mul_assign(&mut ws.gate, &ws.gate_up, ni)?;
@@ -1429,6 +1635,41 @@ impl Dflash2Draft {
 
         let rank = self.sel_hidden.n_out;
         let use_pinned_d2h = ws.pinned_d2h.is_available();
+        if let (Some(sk), Some(hd)) = (self.spec_k.as_ref(), head_dev) {
+            let top_k = c.selector_top_k;
+            if let Some(n_lists) = hd(&ws.normed, blk, top_k, &mut ws.cand_ids, &mut ws.cand_vals)? {
+                sk.merge_walk(
+                    &s,
+                    &mut ws.draft_dev,
+                    &ws.cand_ids,
+                    &ws.cand_vals,
+                    &ws.gate_dev,
+                    &self.sel_prev.bytes,
+                    &self.sel_next.bytes,
+                    anchor,
+                    n_draft as u32,
+                    n_lists as u32,
+                    top_k as u32,
+                    rank as u32,
+                )?;
+                let mut out = vec![0u32; n_draft];
+                if use_pinned_d2h {
+                    ws.pinned_d2h.copy_from_slice_async(&s, &ws.draft_dev, 0, n_draft, 0)?;
+                    s.synchronize()?;
+                    out.copy_from_slice(unsafe { ws.pinned_d2h.slice::<u32>(0, n_draft) });
+                } else {
+                    s.memcpy_dtoh(&ws.draft_dev.slice(0..n_draft), &mut out)?;
+                }
+                if prof {
+                    let t_all = t_start.elapsed().as_secs_f64() * 1e3;
+                    tracing::info!(
+                        "dflash-prof ctx {ctx_len} blk {blk}: forward {t_fwd:.2} ms, head+walk (device) {:.2} ms, total {t_all:.2} ms",
+                        t_all - t_fwd
+                    );
+                }
+                return Ok(out);
+            }
+        }
         let gate_len = (blk - 1) * rank;
         let gate_byte_off = 0usize;
         // Start async D2H of `gate_dev[1..blk]` BEFORE `head()` so it overlaps with the TP LM head!
