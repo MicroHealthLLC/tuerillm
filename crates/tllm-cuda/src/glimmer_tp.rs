@@ -570,7 +570,9 @@ impl PhaseCtx<'_> {
                 0.0,
                 kv_pool.dtype.code(),
             )?;
-        } else if let (1, Some(sl_dev)) = (t_n, seq_lens_dev) {
+        } else if let Some(sl_dev) = seq_lens_dev {
+            // `t_n == 1` decode, or a short verify step with one query row per token (see
+            // `verify_decode` in `step_paged_slice`): `btable_dev` holds `t_n` copies of the table.
             k.paged_attn_decode(
                 &mut b.attn,
                 &b.q,
@@ -578,7 +580,7 @@ impl PhaseCtx<'_> {
                 &kv_pool.v_pools[il],
                 btable_dev,
                 sl_dev,
-                1,
+                m,
                 max_blks,
                 kv_pool.block_size as u32,
                 self.nqh_sh as u32,
@@ -1747,8 +1749,19 @@ impl MuseGlimmerTpBackend {
         let lm_rows = if all_logits { m } else { 1 };
         let (cos_h, sin_h) = rope_neox_tables_range(pos0, t_n, hd, c.rope_base, None);
         let slots = self.kv_pools.as_ref().unwrap()[0].build_slots(&btable, pos0, t_n)?;
-        let seq_len_1 = [(pos0 + t_n) as u32];
         let max_blks = btable.len().max(1) as u32;
+        // Short multi-token steps (speculative verify, K + 1 <= 16) attend with the split-KV
+        // decode kernel: each new token is its own query row with `seq_len = pos0 + i + 1` over a
+        // replicated block table (causally exact: all t_n K/V rows are written first). The
+        // prefill kernel would launch one CTA per KV head and walk the whole context serially
+        // (live: 135-154 ms per 4-row Glimmer TP4 verify vs ~32 ms per decode step).
+        let verify_decode = t_n > 1
+            && t_n <= 16
+            && btable.len() * t_n <= MAX_DECODE_BLOCKS_PER_SEQ
+            && std::env::var("TLLM_VERIFY_DECODE_ATTN").map_or(true, |v| v != "0");
+        let seq_lens_h: Vec<u32> =
+            if verify_decode { (0..t_n).map(|i| (pos0 + i + 1) as u32).collect() } else { vec![(pos0 + t_n) as u32] };
+        let btable_up: Vec<u32> = if verify_decode { btable.repeat(t_n) } else { btable.clone() };
 
         // Fast zero-alloc path using persistent `self.decode_bufs` for `t_n <= MAX_DECODE_BATCH`!
         if t_n <= MAX_DECODE_BATCH && btable.len() <= MAX_DECODE_BLOCKS_PER_SEQ {
@@ -1764,8 +1777,8 @@ impl MuseGlimmerTpBackend {
             let cos_ref = &cos_h;
             let sin_ref = &sin_h;
             let slots_ref = &slots;
-            let btable_ref = &btable;
-            let sl1_ref = &seq_len_1;
+            let btable_ref = &btable_up;
+            let sl1_ref = &seq_lens_h;
             let embd_ref = &self.token_embd;
             let ones_ref = &self.ones_hidden;
             let taps_ref: Option<&[Vec<usize>]> = self.dflash.as_ref().map(|d| d.taps.as_slice());
@@ -1803,8 +1816,12 @@ impl MuseGlimmerTpBackend {
                                 btable_ref,
                                 &mut db.btable_1.slice_mut(0..btable_ref.len()),
                             )?;
-                            if t_n == 1 {
-                                db.pinned.upload_async(stream_g, sl1_ref, &mut db.seq_lens.slice_mut(0..1))?;
+                            if t_n == 1 || verify_decode {
+                                db.pinned.upload_async(
+                                    stream_g,
+                                    sl1_ref,
+                                    &mut db.seq_lens.slice_mut(0..sl1_ref.len()),
+                                )?;
                             }
                             // One layer loop, run either directly on the main stream or captured
                             // into this GPU's decode graph (`graph = true`).
@@ -1815,7 +1832,7 @@ impl MuseGlimmerTpBackend {
                                               db: &mut PagedDecodeBufs,
                                               kv_g: &mut PagedKvPool|
                              -> Result<()> {
-                                let sl_opt = (t_n == 1).then_some(&db.seq_lens);
+                                let sl_opt = (t_n == 1 || verify_decode).then_some(&db.seq_lens);
                                 let blks = if graph { MAX_DECODE_BLOCKS_PER_SEQ as u32 } else { max_blks };
                                 Self::dflash_capture(k, taps_ref, 0, db.dflash_feats.as_mut(), &db.b.x, t_n, h)?;
                                 for il in 0..cfg.n_layers {
