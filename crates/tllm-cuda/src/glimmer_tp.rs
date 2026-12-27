@@ -2186,39 +2186,58 @@ impl MuseGlimmerTpBackend {
         items: &[tllm_core::engine::ForwardItem],
         fast_greedy: &[bool],
     ) -> Result<Vec<StepLogits>> {
-        if items.len() > MAX_DECODE_BATCH {
-            let mut all = Vec::with_capacity(items.len());
-            let mut off = 0usize;
+        // Rows, not items, bound the persistent buffers: an item may carry several tokens (a
+        // speculative verify of `[last, d_0..d_{K-1}]`); every token is its own attention row.
+        let rows_of = |its: &[tllm_core::engine::ForwardItem]| its.iter().map(|it| it.tokens.len()).sum::<usize>();
+        if rows_of(items) > MAX_DECODE_BATCH {
+            let mut all = Vec::with_capacity(rows_of(items));
+            let (mut off, mut fg_off) = (0usize, 0usize);
             while off < items.len() {
-                let end = (off + MAX_DECODE_BATCH).min(items.len());
-                let fg_slice = if fast_greedy.len() >= end { &fast_greedy[off..end] } else { &[] };
+                let mut end = off + 1;
+                while end < items.len() && rows_of(&items[off..=end]) <= MAX_DECODE_BATCH {
+                    end += 1;
+                }
+                let r = rows_of(&items[off..end]);
+                if r > MAX_DECODE_BATCH {
+                    bail!("batched paged step: one item has {r} rows (max {MAX_DECODE_BATCH})");
+                }
+                let fg_slice = if fast_greedy.len() >= fg_off + r { &fast_greedy[fg_off..fg_off + r] } else { &[] };
                 all.extend(self.forward_batched_paged_step(&items[off..end], fg_slice)?);
                 off = end;
+                fg_off += r;
             }
             return Ok(all);
         }
 
-        let b_n = items.len();
+        // `b_n` counts rows; `fast_greedy` is per row.
+        let b_n = rows_of(items);
         let all_fast_greedy = fast_greedy.len() == b_n && fast_greedy.iter().all(|&g| g);
-        let mut btables = Vec::with_capacity(b_n);
+        let mut btables = Vec::with_capacity(items.len());
         let mut positions = Vec::with_capacity(b_n);
         let mut seq_lens = Vec::with_capacity(b_n);
         let mut tokens = Vec::with_capacity(b_n);
         for it in items {
-            let bt = self.ensure_block_table(it.seq, it.start_pos + 1, &it.block_table);
+            let n = it.tokens.len();
+            let bt = self.ensure_block_table(it.seq, it.start_pos + n, &it.block_table);
             btables.push(bt);
-            positions.push(it.start_pos as u32);
-            seq_lens.push((it.start_pos + 1) as u32);
-            tokens.push(it.tokens[0]);
+            for (j, &tok) in it.tokens.iter().enumerate() {
+                positions.push((it.start_pos + j) as u32);
+                seq_lens.push((it.start_pos + j + 1) as u32);
+                tokens.push(tok);
+            }
         }
         let max_blks = btables.iter().map(|t| t.len()).max().unwrap_or(1).max(1);
         let mut flat_bt = vec![0u32; b_n * max_blks];
         let mut all_slots = Vec::with_capacity(b_n);
         {
             let p0 = &self.kv_pools.as_ref().unwrap()[0];
-            for bi in 0..b_n {
-                flat_bt[bi * max_blks..bi * max_blks + btables[bi].len()].copy_from_slice(&btables[bi]);
-                all_slots.push(p0.build_slots(&btables[bi], items[bi].start_pos, 1)?[0]);
+            let mut r = 0usize;
+            for (it, bt) in items.iter().zip(&btables) {
+                all_slots.extend(p0.build_slots(bt, it.start_pos, it.tokens.len())?);
+                for _ in 0..it.tokens.len() {
+                    flat_bt[r * max_blks..r * max_blks + bt.len()].copy_from_slice(bt);
+                    r += 1;
+                }
             }
         }
 
@@ -2379,10 +2398,15 @@ impl MuseGlimmerTpBackend {
 
         if let Some(df) = self.dflash.as_mut() {
             let feats = self.decode_bufs[0].dflash_feats.as_ref().expect("attach_dflash allocates");
+            let mut row0 = 0usize;
             let segs: Vec<crate::dflash::IngestSeg> = items
                 .iter()
-                .enumerate()
-                .map(|(bi, it)| crate::dflash::IngestSeg { seq: it.seq, pos0: it.start_pos, row0: bi, n: 1 })
+                .map(|it| {
+                    let n = it.tokens.len();
+                    let seg = crate::dflash::IngestSeg { seq: it.seq, pos0: it.start_pos, row0, n };
+                    row0 += n;
+                    seg
+                })
                 .collect();
             df.draft.ingest(feats, b_n, &segs)?;
         }
@@ -2539,6 +2563,28 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
                 r.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i as u32).unwrap_or(0)
             })
             .collect())
+    }
+
+    fn batched_verify(&self) -> bool {
+        self.kv_pools.is_some()
+    }
+
+    fn verify_batch(&mut self, items: &[tllm_core::engine::ForwardItem], greedy: bool) -> Result<Vec<Vec<StepLogits>>> {
+        if self.kv_pools.is_none() || items.iter().any(|it| it.tokens.is_empty()) {
+            return tllm_core::engine::verify_each(self, items, greedy);
+        }
+        // One batched pass over every sequence's `[last, d_0..]` rows (split-KV decode attention
+        // with per-row seq_len, so each row sees exactly its causal prefix).
+        let t0 = std::time::Instant::now();
+        let rows: usize = items.iter().map(|it| it.tokens.len()).sum();
+        let fg = vec![greedy; rows];
+        let mut flat = self.forward_batched_paged_step(items, &fg)?.into_iter();
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            out.push(flat.by_ref().take(it.tokens.len()).collect::<Vec<_>>());
+        }
+        self.note_verify(rows, t0);
+        Ok(out)
     }
 
     fn truncate_seq(&mut self, seq: tllm_core::kv::SeqId, keep_len: usize) {

@@ -127,6 +127,19 @@ pub trait Backend: Send {
             })
             .collect())
     }
+    /// Verify several sequences' drafts together. Each item carries `[accepted_tok, cand_0, ..]`
+    /// at `start_pos`; returns one `StepLogits` per token of each item, in order (an item with no
+    /// candidates is a plain decode step). `greedy` asks for `GreedyToken` rows where possible.
+    /// The default runs the per-sequence verify; batched backends do it in one forward pass.
+    fn verify_batch(&mut self, items: &[ForwardItem], greedy: bool) -> Result<Vec<Vec<StepLogits>>> {
+        verify_each(self, items, greedy)
+    }
+    /// True when [`Backend::verify_batch`] runs all sequences in one forward pass; only then does
+    /// the engine run batched speculative rounds at `B >= 2` (a per-sequence fallback would cost
+    /// `B` passes where a plain batched decode costs one).
+    fn batched_verify(&self) -> bool {
+        false
+    }
     /// Roll back backend-internal recurrent/cache state to `new_computed_len` after draft rejection.
     fn truncate_seq(&mut self, _seq: SeqId, _new_computed_len: usize) {}
     /// Encode a decoded RGB image `(width, height, rgb_bytes)` into `(n_soft_tokens, flat_embeds)`
@@ -270,6 +283,30 @@ impl EngineHandle {
     }
 }
 
+/// Per-sequence fallback for [`Backend::verify_batch`]: one `verify_draft` pass per item.
+pub fn verify_each<B: Backend + ?Sized>(
+    b: &mut B,
+    items: &[ForwardItem],
+    greedy: bool,
+) -> Result<Vec<Vec<StepLogits>>> {
+    items
+        .iter()
+        .map(|it| {
+            Ok(if greedy {
+                b.verify_draft_greedy(it.seq, it.start_pos, &it.tokens, &it.block_table)?
+                    .into_iter()
+                    .map(StepLogits::GreedyToken)
+                    .collect()
+            } else {
+                b.verify_draft(it.seq, it.start_pos, &it.tokens, &it.block_table)?
+                    .into_iter()
+                    .map(StepLogits::Full)
+                    .collect()
+            })
+        })
+        .collect()
+}
+
 struct SeqCtx {
     tokens: Vec<u32>,
     prompt_len: usize,
@@ -398,6 +435,10 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
         .name(format!("tllm-engine-{name}"))
         .spawn(move || {
             let max_spec_cfg = opts.ngram_spec_tokens.max(opts.model_spec_tokens);
+            // `TLLM_SPEC_MAX_BATCH` (default 8): largest decode batch that runs batched speculative
+            // rounds; above it the batch is compute-heavy enough that plain decode wins.
+            let spec_max_batch: usize =
+                std::env::var("TLLM_SPEC_MAX_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
             let kv = BlockManager::new(info.num_kv_blocks, info.block_size, opts.prefix_cache);
             let mut sched = Scheduler::new(
                 SchedConfig {
@@ -829,6 +870,159 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                         seqs.remove(&it.seq);
                     }
                 }
+                // Batched speculative rounds (B >= 2): draft for every decoding sequence, then verify
+                // all drafts in ONE forward pass (rows = sum of K_i + 1). A sequence without a draft
+                // rides along as a plain decode row. Lossless at any temperature (sample-and-compare
+                // against a deterministic draft). Yields to new requests between rounds.
+                let all_decoding = n_dec >= 2
+                    && backend.batched_verify()
+                    && n_dec <= spec_max_batch
+                    && max_spec_cfg > 0
+                    && step.prefill.is_empty()
+                    && sched.waiting() == 0
+                    && sched.running() == n_dec
+                    && decode_items.iter().all(|it| seqs.get(&it.seq).is_none_or(|c| c.grammar.is_none()));
+                let mut spec_rounds = 0usize;
+                while all_decoding && spec_rounds < 16 {
+                    if pending_cmd.is_none() {
+                        pending_cmd = rx.try_recv().ok();
+                    }
+                    if pending_cmd.is_some() {
+                        break;
+                    }
+                    let ids: Vec<SeqId> =
+                        decode_items.iter().map(|it| it.seq).filter(|id| seqs.contains_key(id)).collect();
+                    if ids.len() < 2 {
+                        break;
+                    }
+                    // Keep the pass inside one `m <= 64` batch.
+                    let per_seq_cap = (64 / ids.len()).saturating_sub(1).max(1);
+                    let mut items = Vec::with_capacity(ids.len());
+                    let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(ids.len());
+                    let mut greedy = true;
+                    for &id in &ids {
+                        let c = seqs.get_mut(&id).unwrap();
+                        let generated = c.tokens.len() - c.prompt_len;
+                        let rem = c.req.max_tokens.saturating_sub(generated).min(c.spec_k.max(1)).min(per_seq_cap);
+                        let mut draft = Vec::new();
+                        if rem > 0 && !c.tx.is_closed() {
+                            if opts.model_spec_tokens > 0 {
+                                draft = backend
+                                    .propose_draft(id, &c.tokens, opts.model_spec_tokens.min(rem))
+                                    .unwrap_or_default();
+                            }
+                            if draft.is_empty() && opts.ngram_spec_tokens > 0 {
+                                draft = propose_ngram(&c.tokens, opts.ngram_spec_tokens.min(rem));
+                            }
+                        }
+                        if !draft.is_empty()
+                            && (!sched.kv.can_append(id, draft.len()) || sched.kv.append(id, &draft).is_err())
+                        {
+                            draft.clear();
+                        }
+                        let mut toks = Vec::with_capacity(1 + draft.len());
+                        toks.push(*c.tokens.last().unwrap());
+                        toks.extend_from_slice(&draft);
+                        greedy &= is_fast_greedy(true, c);
+                        items.push(ForwardItem {
+                            seq: id,
+                            tokens: toks,
+                            start_pos: c.tokens.len() - 1,
+                            block_table: sched.kv.block_table(id).unwrap_or(&[]).to_vec(),
+                            need_logits: true,
+                            embed_overrides: vec![],
+                        });
+                        drafts.push(draft);
+                    }
+                    if drafts.iter().all(|d| d.is_empty()) {
+                        break;
+                    }
+                    let rows = match backend.verify_batch(&items, greedy) {
+                        Ok(r)
+                            if r.len() == items.len()
+                                && r.iter().zip(&items).all(|(r, it)| r.len() == it.tokens.len()) =>
+                        {
+                            r
+                        }
+                        other => {
+                            if let Err(e) = &other {
+                                tracing::warn!("batched verify failed: {e:#}");
+                                exit_on_sticky_device_error("verify_batch", e);
+                            }
+                            for it in &items {
+                                let base_len = it.start_pos + 1;
+                                let _ = sched.kv.truncate(it.seq, base_len);
+                                backend.truncate_seq(it.seq, base_len - 1);
+                            }
+                            break;
+                        }
+                    };
+                    st.steps.fetch_add(1, Ordering::Relaxed);
+                    for ((it, draft), item_rows) in items.iter().zip(&drafts).zip(rows) {
+                        let Some(c) = seqs.get_mut(&it.seq) else { continue };
+                        let base_len = it.start_pos + 1;
+                        let mut emitted = Vec::with_capacity(draft.len() + 1);
+                        let mut all_matched = true;
+                        let mut item_rows = item_rows.into_iter();
+                        let take = |c: &mut SeqCtx, row: StepLogits| -> Sampled {
+                            match row {
+                                StepLogits::GreedyToken(t) => Sampled { token: t, logprob: 0.0, top: vec![] },
+                                StepLogits::Full(mut r) => {
+                                    let hist = &c.tokens[c.prompt_len..];
+                                    sample(&mut r, &c.req.params, hist, &mut c.rng)
+                                }
+                            }
+                        };
+                        for &cand in draft {
+                            let vs = take(c, item_rows.next().unwrap());
+                            let _ = c.tx.send(GenEvent::Token { id: vs.token, logprob: vs.logprob, top: vs.top });
+                            c.tokens.push(vs.token);
+                            emitted.push(vs.token);
+                            st.generated_tokens.fetch_add(1, Ordering::Relaxed);
+                            let hit_stop = c.req.stop_token_ids.contains(&vs.token);
+                            let hit_budget = (c.tokens.len() - c.prompt_len) >= c.req.max_tokens;
+                            if vs.token != cand || hit_stop || hit_budget {
+                                all_matched = false;
+                                break;
+                            }
+                        }
+                        if all_matched
+                            && (c.tokens.len() - c.prompt_len) < c.req.max_tokens
+                            && sched.kv.can_append(it.seq, 1)
+                        {
+                            let bonus = take(c, item_rows.next().unwrap());
+                            let _ =
+                                c.tx.send(GenEvent::Token { id: bonus.token, logprob: bonus.logprob, top: bonus.top });
+                            c.tokens.push(bonus.token);
+                            emitted.push(bonus.token);
+                            st.generated_tokens.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let at_max = sched.sync_after_spec(it.seq, base_len, &emitted).unwrap_or(true);
+                        if !draft.is_empty() {
+                            let accepted = if all_matched { draft.len() } else { emitted.len().saturating_sub(1) };
+                            c.spec_k = next_spec_k(c.spec_k, draft.len(), accepted, max_spec_cfg);
+                            st.spec_drafted.fetch_add(draft.len() as u64, Ordering::Relaxed);
+                            st.spec_accepted.fetch_add(accepted as u64, Ordering::Relaxed);
+                        }
+                        backend.truncate_seq(it.seq, c.tokens.len() - 1);
+                        let generated = c.tokens.len() - c.prompt_len;
+                        let stop = c.tokens.last().is_some_and(|t| c.req.stop_token_ids.contains(t));
+                        if stop || at_max || generated >= c.req.max_tokens {
+                            let reason = if stop { FinishReason::Stop } else { FinishReason::Length };
+                            let _ = c.tx.send(GenEvent::Done {
+                                reason,
+                                prompt_tokens: c.prompt_len,
+                                completion_tokens: generated,
+                                cached_tokens: c.cached,
+                            });
+                            st.cached_prompt_tokens.fetch_add(c.cached as u64, Ordering::Relaxed);
+                            sched.finish(it.seq);
+                            backend.release(it.seq);
+                            seqs.remove(&it.seq);
+                        }
+                    }
+                    spec_rounds += 1;
+                }
                 if prof_every > 0 {
                     prof.add(n_dec, dec_ms, n_pre_tok, pre_ms, n_sampled, t_emit.elapsed().as_secs_f64() * 1e3);
                     if prof.steps >= prof_every {
@@ -1227,6 +1421,98 @@ mod tests {
                     break;
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn batched_speculative_rounds_are_lossless_for_concurrent_requests() {
+        use std::sync::atomic::AtomicUsize;
+        struct BatchDraftMock {
+            inner: MockBackend,
+            corrupt: bool,
+            batched_calls: Arc<AtomicUsize>,
+        }
+        impl Backend for BatchDraftMock {
+            fn info(&self) -> BackendInfo {
+                self.inner.info()
+            }
+            fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+                self.inner.forward(items)
+            }
+            fn embed(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+                self.inner.embed(inputs)
+            }
+            fn propose_draft(&mut self, seq: SeqId, tokens: &[u32], max_draft: usize) -> Result<Vec<u32>> {
+                // Odd sequences get no draft (plain decode row inside the batched pass).
+                if seq % 2 == 1 && self.corrupt {
+                    return Ok(vec![]);
+                }
+                let mut cur = *tokens.last().unwrap();
+                Ok((0..max_draft)
+                    .map(|i| {
+                        cur = (cur + 1) % 1000;
+                        if self.corrupt && i == 1 {
+                            999
+                        } else {
+                            cur
+                        }
+                    })
+                    .collect())
+            }
+            fn batched_verify(&self) -> bool {
+                true
+            }
+            fn verify_batch(&mut self, items: &[ForwardItem], greedy: bool) -> Result<Vec<Vec<StepLogits>>> {
+                self.batched_calls.fetch_add(1, Ordering::Relaxed);
+                verify_each(self, items, greedy)
+            }
+        }
+        for (corrupt, temperature) in [(false, 0.0), (true, 0.0), (true, 0.8)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let h = spawn(
+                Box::new(BatchDraftMock { inner: MockBackend::new(1000), corrupt, batched_calls: calls.clone() }),
+                EngineOptions {
+                    max_batch_tokens: 64,
+                    max_seqs: 4,
+                    prefix_cache: false,
+                    ngram_spec_tokens: 0,
+                    model_spec_tokens: 4,
+                },
+                "batch-spec-test",
+            );
+            let starts = [10u32, 100, 300];
+            let mut rxs: Vec<_> = starts
+                .iter()
+                .map(|&s0| {
+                    h.generate(GenRequest {
+                        tenant: "a".into(),
+                        prompt: vec![s0, s0 + 1, s0 + 2],
+                        params: SamplingParams { temperature, ..Default::default() },
+                        max_tokens: 20,
+                        stop_token_ids: vec![],
+                        grammar: None,
+                        vocab_pieces: None,
+                        special_mask: None,
+                        embed_overrides: vec![],
+                    })
+                })
+                .collect();
+            for (rx, &s0) in rxs.iter_mut().zip(&starts) {
+                let mut toks = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        GenEvent::Token { id, .. } => toks.push(id),
+                        GenEvent::Done { completion_tokens, .. } => {
+                            assert_eq!(completion_tokens, 20);
+                            break;
+                        }
+                        GenEvent::Error(e) => panic!("{e}"),
+                    }
+                }
+                // The mock's logits are a sharp one-hot (+20), so temperature 0.8 still picks it.
+                assert_eq!(toks, (s0 + 3..s0 + 23).collect::<Vec<u32>>(), "corrupt={corrupt} t={temperature}");
+            }
+            assert!(calls.load(Ordering::Relaxed) > 0, "batched speculative rounds never ran");
         }
     }
 
