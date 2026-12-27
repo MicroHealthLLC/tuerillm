@@ -400,6 +400,8 @@ struct NcGpuWorkspace {
     gdp_qkvg: CudaSlice<f32>,
     gdp_ab: CudaSlice<f32>,
     gdp_vout: CudaSlice<f32>,
+    /// Lazily grown `TLLM_GDP_PAR` prologue scratch (`t_n * (conv_dim + ab_dim)` floats).
+    gdp_scratch: CudaSlice<f32>,
     // Attention + DSA Indexer scratch:
     attn_q: CudaSlice<f32>,
     attn_k: CudaSlice<f32>,
@@ -418,6 +420,7 @@ struct NcGpuWorkspace {
     idx_scores: CudaSlice<f32>,
     dsa_sel_bufs: Vec<CudaSlice<u32>>,
     dsa_sel_lens: Vec<Option<u32>>,
+    dsa_rows: DsaRowsScratch,
     q_one: CudaSlice<f32>,
     a_one: CudaSlice<f32>,
     // FFN + On-GPU MoE scratch:
@@ -553,6 +556,7 @@ impl NcGpuWorkspace {
             gdp_qkvg: s.alloc_zeros::<f32>(r * max_qkvg)?,
             gdp_ab: s.alloc_zeros::<f32>(r * max_ab)?,
             gdp_vout: s.alloc_zeros::<f32>(r * max_gate)?,
+            gdp_scratch: s.alloc_zeros::<f32>(1)?,
             attn_q: s.alloc_zeros::<f32>(r * max_q)?,
             attn_k: s.alloc_zeros::<f32>(r * max_kv)?,
             attn_v: s.alloc_zeros::<f32>(r * max_kv)?,
@@ -570,6 +574,12 @@ impl NcGpuWorkspace {
             idx_scores: s.alloc_zeros::<f32>(65_536)?,
             dsa_sel_bufs,
             dsa_sel_lens: vec![None; r],
+            dsa_rows: DsaRowsScratch {
+                sel: s.alloc_zeros::<u32>(1)?,
+                scores: s.alloc_zeros::<f32>(1)?,
+                part: s.alloc_zeros::<f32>(1)?,
+                ready: false,
+            },
             q_one: s.alloc_zeros::<f32>(max_q)?,
             a_one: s.alloc_zeros::<f32>(max_q)?,
             ffn_inter: s.alloc_zeros::<f32>(r * max_ff)?,
@@ -1932,6 +1942,12 @@ pub(crate) fn route_nc_experts(
     }
 }
 
+/// `TLLM_GDP_PAR=0` reverts single-sequence `GDP` prefill to the sequential `gdp_fused_tokens` kernel.
+fn gdp_par_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_GDP_PAR").map_or(true, |v| v != "0"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_gdp_tokens(
     k: &Kernels,
@@ -1958,6 +1974,7 @@ fn exec_gdp_tokens(
     qkvg_all: &mut CudaSlice<f32>,
     ab_all: &mut CudaSlice<f32>,
     all_v_out: &mut CudaSlice<f32>,
+    gdp_scratch: &mut CudaSlice<f32>,
     act_scratch: &mut Option<CudaSlice<u8>>,
     o_part: &mut CudaSlice<f32>,
     t_n: usize,
@@ -1970,29 +1987,71 @@ fn exec_gdp_tokens(
     let conv_dim = q_dim + k_dim + v_dim;
     let total_qkvg = conv_dim + gate_dim;
 
+    let prof_on = t_n > 1 && dsa_prof_enabled();
+    let t_base = std::time::Instant::now();
+    let now = || -> Result<f64> {
+        if prof_on {
+            s.synchronize()?;
+        }
+        Ok(t_base.elapsed().as_secs_f64() * 1e3)
+    };
+    let t0 = now()?;
     wqkv_gate.matmul(k, qkvg_all, normed, normed_act, m)?;
     w_ab.matmul(k, ab_all, normed, normed_act, m)?;
+    let t1 = now()?;
 
-    k.gdp_fused_tokens(
-        all_v_out,
-        qkvg_all,
-        ab_all,
-        conv_w,
-        conv_b,
-        a_neg_exp_dev,
-        dt_bias_dev,
-        conv_ptrs_dev,
-        delta_ptrs_dev,
-        m,
-        nh_sh as u32,
-        num_hh as u32,
-        head_k as u32,
-        head_v as u32,
-        cfg.ssm_conv_kernel as u32,
-        cfg.ssm_decay_min,
-        batched_seqs,
-    )?;
+    let par = !batched_seqs
+        && t_n > 1
+        && gdp_par_enabled()
+        && Kernels::gdp_par_supported(num_hh as u32, head_k as u32, cfg.ssm_conv_kernel as u32);
+    if par {
+        let ab_dim = nh_sh + num_hh * nh_sh;
+        let need = t_n * (conv_dim + ab_dim);
+        if gdp_scratch.len() < need {
+            *gdp_scratch = s.alloc_zeros::<f32>(need)?;
+        }
+        k.gdp_prefill_par(
+            all_v_out,
+            gdp_scratch,
+            qkvg_all,
+            ab_all,
+            conv_w,
+            conv_b,
+            a_neg_exp_dev,
+            dt_bias_dev,
+            conv_ptrs_dev,
+            delta_ptrs_dev,
+            m,
+            nh_sh as u32,
+            num_hh as u32,
+            head_k as u32,
+            head_v as u32,
+            cfg.ssm_conv_kernel as u32,
+            cfg.ssm_decay_min,
+        )?;
+    } else {
+        k.gdp_fused_tokens(
+            all_v_out,
+            qkvg_all,
+            ab_all,
+            conv_w,
+            conv_b,
+            a_neg_exp_dev,
+            dt_bias_dev,
+            conv_ptrs_dev,
+            delta_ptrs_dev,
+            m,
+            nh_sh as u32,
+            num_hh as u32,
+            head_k as u32,
+            head_v as u32,
+            cfg.ssm_conv_kernel as u32,
+            cfg.ssm_decay_min,
+            batched_seqs,
+        )?;
+    }
 
+    let t2 = now()?;
     // Fused `v_out *= silu(gate)` + grouped `RMSNormGated(group_size = head_v)` with ZERO `alloc_zeros`!
     k.gdp_gate_silu_mul(all_v_out, qkvg_all, m, total_qkvg as u32, conv_dim as u32, gate_dim as u32)?;
     if let Some(nw) = ssm_norm {
@@ -2012,7 +2071,19 @@ fn exec_gdp_tokens(
 
     let v_act =
         if t_n == 1 && wo.uses_dp4a() { quantize_act_row(k, s, act_scratch, all_v_out, gate_dim)? } else { None };
-    wo.matmul(k, o_part, all_v_out, v_act, m)
+    let t3 = now()?;
+    wo.matmul(k, o_part, all_v_out, v_act, m)?;
+    if prof_on {
+        let t4 = now()?;
+        tracing::info!(
+            "gdp-prof t_n={t_n} in-proj {:.2} scan {:.2} norm {:.2} out-proj {:.2} ms",
+            t1 - t0,
+            t2 - t1,
+            t3 - t2,
+            t4 - t3
+        );
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2141,6 +2212,39 @@ fn exec_linear_fallback(
     out_proj.matmul(k, out, &all_v_out, None, t_n as u32)
 }
 
+/// Max `rows x seq_len` f32 indexer-score scratch per row group of the batched DSA path (64 MiB).
+const DSA_SCORE_SCRATCH: usize = 16 << 20;
+
+/// `TLLM_DSA_BATCHED=0` reverts DSA sparse attention to the per-token indexer/top-k/attention loop.
+fn dsa_batched_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_DSA_BATCHED").map_or(true, |v| v != "0"))
+}
+
+/// `TLLM_DSA_CHECK=1`: compare the batched DSA path against the per-token reference on sample rows.
+fn dsa_check_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_DSA_CHECK").is_ok_and(|v| v == "1"))
+}
+
+/// `TLLM_DSA_PROF=1`: synchronizing per-stage timings of the batched DSA path (diagnosis only).
+fn dsa_prof_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_DSA_PROF").is_ok_and(|v| v == "1"))
+}
+
+/// Row-batched DSA selection state shared across the layers of one forward (`dsa.sharing`).
+struct DsaRowsScratch {
+    /// `t_n x sparse_topk` selected positions (rows `< n_dense` unused).
+    sel: CudaSlice<u32>,
+    /// Indexer score scratch for one row group.
+    scores: CudaSlice<f32>,
+    /// Split-selection partials (`m`, `l`, `acc`) for few-row launches.
+    part: CudaSlice<f32>,
+    /// `sel` holds this forward's selections.
+    ready: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_dsa_attention_single(
     k: &Kernels,
@@ -2178,6 +2282,7 @@ fn exec_dsa_attention_single(
     idx_scores: &mut CudaSlice<f32>,
     dsa_sel_bufs: &mut [CudaSlice<u32>],
     dsa_sel_lens: &mut [Option<u32>],
+    dsa_rows: &mut DsaRowsScratch,
     q_one: &mut CudaSlice<f32>,
     a_one: &mut CudaSlice<f32>,
     act_scratch: &mut Option<CudaSlice<u8>>,
@@ -2211,6 +2316,19 @@ fn exec_dsa_attention_single(
 
     let seq_len = start_pos + t_n;
     let use_sparse = cfg.sparse_topk > 0 && seq_len > cfg.sparse_topk && (t_n <= 16 || start_pos >= cfg.sparse_topk);
+    let topk = cfg.sparse_topk;
+    // `TLLM_DSA_BATCHED`: all sparse rows of the chunk in O(1) launches (rows `< n_dense` see
+    // `<= sparse_topk` keys and take dense causal attention in one `paged_attn_prefill`).
+    let rows_path = use_sparse
+        && dsa_batched_enabled()
+        && Kernels::dsa_rows_supported(
+            cfg.indexer_heads.max(1) as u32,
+            cfg.indexer_dim as u32,
+            nqh_sh as u32,
+            nkvh_sh as u32,
+            hd as u32,
+        );
+    let n_dense = topk.saturating_sub(start_pos).min(t_n);
 
     if let Some(idx) = indexer {
         let idx_dim = cfg.indexer_dim;
@@ -2222,6 +2340,7 @@ fn exec_dsa_attention_single(
         for slot_l in dsa_sel_lens.iter_mut().take(t_n) {
             *slot_l = None;
         }
+        dsa_rows.ready = false;
         if use_sparse {
             k.layer_norm(idx_q_in, normed, &idx.q_norm_w, idx.q_norm_b.as_ref(), cfg.ln_eps, m, cfg.hidden as u32)?;
             let q_in_act = if t_n == 1 && idx.wq_b.uses_dp4a() {
@@ -2233,10 +2352,77 @@ fn exec_dsa_attention_single(
             idx.proj.matmul(k, idx_w_dev, normed, normed_act, m)?;
             let w_scale = ((idx_dim as f32).sqrt() * (idx_heads as f32).sqrt()).recip();
 
-            if seq_len > idx_scores.len() {
-                *idx_scores = s.alloc_zeros::<f32>(seq_len.next_power_of_two())?;
-            }
-            if t_n == 1 {
+            if rows_path {
+                let prof_on = dsa_prof_enabled();
+                let mut t_score = 0.0f64;
+                let mut t_topk = 0.0f64;
+                let t_base = std::time::Instant::now();
+                let now = || -> Result<f64> {
+                    if prof_on {
+                        s.synchronize()?;
+                    }
+                    Ok(t_base.elapsed().as_secs_f64() * 1e3)
+                };
+                let mut last = now()?;
+                if dsa_rows.sel.len() < t_n * topk {
+                    dsa_rows.sel = s.alloc_zeros::<u32>(t_n * topk)?;
+                }
+                // Row groups bound the `rows x seq_len` score scratch to `DSA_SCORE_SCRATCH` floats.
+                let mut g0 = n_dense;
+                while g0 < t_n {
+                    let mut g = t_n - g0;
+                    while g > 1 && g * (start_pos + g0 + g) > DSA_SCORE_SCRATCH {
+                        g = g.div_ceil(2);
+                    }
+                    let s_stride = start_pos + g0 + g;
+                    if dsa_rows.scores.len() < g * s_stride {
+                        dsa_rows.scores = s.alloc_zeros::<f32>(g * s_stride)?;
+                    }
+                    let len_base = (start_pos + g0 + 1) as u32;
+                    k.dsa_index_score_rows_fp8(
+                        &mut dsa_rows.scores,
+                        idx_q_all,
+                        idx_w_dev,
+                        &dsa_idx_pools[idx.idx_slot],
+                        btable_dev,
+                        g as u32,
+                        s_stride as u32,
+                        len_base,
+                        g0 as u32,
+                        kv_pool.block_size as u32,
+                        idx_heads as u32,
+                        idx_dim as u32,
+                        w_scale,
+                    )?;
+                    let t1 = now()?;
+                    t_score += t1 - last;
+                    last = t1;
+                    k.dsa_topk_select_rows(
+                        &mut dsa_rows.sel,
+                        &dsa_rows.scores,
+                        g as u32,
+                        s_stride as u32,
+                        len_base,
+                        topk as u32,
+                        topk as u32,
+                        g0 as u32,
+                        None,
+                    )?;
+                    let t1 = now()?;
+                    t_topk += t1 - last;
+                    last = t1;
+                    g0 += g;
+                }
+                if prof_on {
+                    tracing::info!(
+                        "dsa-prof start_pos={start_pos} t_n={t_n} score {t_score:.2} ms topk {t_topk:.2} ms"
+                    );
+                }
+                dsa_rows.ready = true;
+            } else if t_n == 1 {
+                if seq_len > idx_scores.len() {
+                    *idx_scores = s.alloc_zeros::<f32>(seq_len.next_power_of_two())?;
+                }
                 let topk = cfg.sparse_topk.min(seq_len);
                 k.dsa_index_multihead_score_fp8(
                     idx_scores,
@@ -2254,6 +2440,9 @@ fn exec_dsa_attention_single(
                 k.dsa_topk_select(&mut dsa_sel_bufs[0], idx_scores, seq_len as u32, topk as u32)?;
                 dsa_sel_lens[0] = Some(topk as u32);
             } else {
+                if seq_len > idx_scores.len() {
+                    *idx_scores = s.alloc_zeros::<f32>(seq_len.next_power_of_two())?;
+                }
                 for ti in 0..t_n {
                     let q_seq_len = start_pos + ti + 1;
                     if q_seq_len <= cfg.sparse_topk {
@@ -2280,6 +2469,140 @@ fn exec_dsa_attention_single(
                 }
             }
         }
+    }
+
+    if rows_path && dsa_rows.ready {
+        if n_dense > 0 {
+            k.paged_attn_prefill(
+                attn,
+                q,
+                &kv_pool.k_pools[attn_slot],
+                &kv_pool.v_pools[attn_slot],
+                btable_dev,
+                start_pos as u32,
+                n_dense as u32,
+                kv_pool.block_size as u32,
+                nqh_sh as u32,
+                nkvh_sh as u32,
+                hd as u32,
+                scale,
+                window,
+                0.0,
+                kv_pool.dtype.code(),
+            )?;
+        }
+        let n_sp = t_n - n_dense;
+        if dsa_prof_enabled() {
+            s.synchronize()?;
+        }
+        let attn_t0 = std::time::Instant::now();
+        // Few rows (decode / spec-verify): split each row's selection flash-decoding style.
+        let n_splits = if n_sp >= 128 { 1 } else { (512 / n_sp).clamp(1, 128) };
+        let part_need = if n_splits > 1 { n_sp * n_splits * nqh_sh * (hd + 2) } else { 0 };
+        if dsa_rows.part.len() < part_need {
+            dsa_rows.part = s.alloc_zeros::<f32>(part_need)?;
+        }
+        k.paged_attn_dsa_sparse_rows(
+            attn,
+            &mut dsa_rows.part,
+            q,
+            &kv_pool.k_pools[attn_slot],
+            &kv_pool.v_pools[attn_slot],
+            btable_dev,
+            &dsa_rows.sel,
+            topk as u32,
+            topk as u32,
+            n_sp as u32,
+            n_dense as u32,
+            n_splits as u32,
+            kv_pool.block_size as u32,
+            nqh_sh as u32,
+            nkvh_sh as u32,
+            hd as u32,
+            scale,
+            0.0,
+            kv_pool.dtype.code(),
+            0,
+            None,
+        )?;
+        if dsa_prof_enabled() {
+            s.synchronize()?;
+            tracing::info!(
+                "dsa-prof sparse-attn rows={n_sp} splits={n_splits} {:.2} ms",
+                attn_t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        if let (true, Some(idx)) = (dsa_check_enabled(), indexer) {
+            // `TLLM_DSA_CHECK=1` (diagnosis): re-run the per-token reference on sample rows.
+            let idx_heads = cfg.indexer_heads.max(1);
+            let idx_dim = cfg.indexer_dim;
+            let w_scale = ((idx_dim as f32).sqrt() * (idx_heads as f32).sqrt()).recip();
+            let sel_host = s.clone_dtoh(&dsa_rows.sel.slice(0..t_n * topk))?;
+            let attn_host = s.clone_dtoh(&attn.slice(0..t_n * q_dim))?;
+            if seq_len > idx_scores.len() {
+                *idx_scores = s.alloc_zeros::<f32>(seq_len.next_power_of_two())?;
+            }
+            let mut samples = vec![n_dense, (n_dense + t_n) / 2, t_n - 1];
+            samples.dedup();
+            for ti in samples {
+                let q_seq_len = start_pos + ti + 1;
+                k.dsa_index_multihead_score_fp8_row(
+                    idx_scores,
+                    idx_q_all,
+                    idx_w_dev,
+                    &dsa_idx_pools[idx.idx_slot],
+                    btable_dev,
+                    q_seq_len as u32,
+                    kv_pool.block_size as u32,
+                    idx_heads as u32,
+                    idx_dim as u32,
+                    w_scale,
+                    0,
+                    ti as u32,
+                )?;
+                k.dsa_topk_select(&mut dsa_sel_bufs[0], idx_scores, q_seq_len as u32, topk as u32)?;
+                s.memcpy_dtod(&q.slice(ti * q_dim..(ti + 1) * q_dim), q_one)?;
+                k.paged_attn_dsa_sparse(
+                    a_one,
+                    q_one,
+                    &kv_pool.k_pools[attn_slot],
+                    &kv_pool.v_pools[attn_slot],
+                    btable_dev,
+                    &dsa_sel_bufs[0],
+                    topk as u32,
+                    kv_pool.block_size as u32,
+                    nqh_sh as u32,
+                    nkvh_sh as u32,
+                    hd as u32,
+                    scale,
+                    0.0,
+                    kv_pool.dtype.code(),
+                )?;
+                let old_sel = s.clone_dtoh(&dsa_sel_bufs[0].slice(0..topk))?;
+                // Host exact top-k of the reference scores (ties -> lowest index), sorted ascending.
+                let ref_scores = s.clone_dtoh(&idx_scores.slice(0..q_seq_len))?;
+                let mut order: Vec<u32> = (0..q_seq_len as u32).collect();
+                order.sort_by(|&a, &b| {
+                    ref_scores[b as usize].total_cmp(&ref_scores[a as usize]).then_with(|| a.cmp(&b))
+                });
+                order.truncate(topk);
+                order.sort_unstable();
+                let host_mismatch = order.iter().zip(&old_sel).filter(|(a, b)| a != b).count();
+                let old_attn = s.clone_dtoh(&a_one.slice(0..q_dim))?;
+                let new_sel = &sel_host[ti * topk..(ti + 1) * topk];
+                let old_set: std::collections::HashSet<u32> = old_sel.iter().copied().collect();
+                let sel_diff = new_sel.iter().filter(|x| !old_set.contains(x)).count();
+                let new_attn = &attn_host[ti * q_dim..(ti + 1) * q_dim];
+                let max_abs = new_attn.iter().zip(&old_attn).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let max_ref = old_attn.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+                tracing::info!(
+                    "dsa-check start_pos={start_pos} row={ti} sel_diff={sel_diff}/{topk} topk-vs-host={host_mismatch} attn max_abs={max_abs:.3e} (max |ref| {max_ref:.3e})"
+                );
+            }
+        }
+        let attn_act =
+            if t_n == 1 && wo.uses_dp4a() { quantize_act_row(k, s, act_scratch, attn, q_dim)? } else { None };
+        return wo.matmul(k, o_part, attn, attn_act, m);
     }
 
     if use_sparse {
@@ -2427,6 +2750,7 @@ fn exec_dsa_attention_batched(
     idx_scores: &mut CudaSlice<f32>,
     dsa_sel_bufs: &mut [CudaSlice<u32>],
     dsa_sel_lens: &mut [Option<u32>],
+    dsa_rows: &mut DsaRowsScratch,
     q_one: &mut CudaSlice<f32>,
     a_one: &mut CudaSlice<f32>,
     pinned: &mut PinnedHostArena,
@@ -2461,6 +2785,21 @@ fn exec_dsa_attention_batched(
 
     kv_pool.write_layer(k, attn_slot, kbuf, vbuf, &*slots_dev, m)?;
 
+    let topk = cfg.sparse_topk;
+    // `TLLM_DSA_BATCHED`: all B sequences' indexer / top-k / sparse attention in 3 launches using
+    // the flat per-sequence block tables (`btable_dev`, stride `max_blks`) and `seq_lens_dev`;
+    // rows with `<= sparse_topk` keys select all of them (= dense attention).
+    let rows_ok = topk > 0
+        && window == 0
+        && dsa_batched_enabled()
+        && Kernels::dsa_rows_supported(
+            cfg.indexer_heads.max(1) as u32,
+            cfg.indexer_dim as u32,
+            nqh_sh as u32,
+            nkvh_sh as u32,
+            hd as u32,
+        );
+
     if let Some(idx) = indexer {
         let idx_dim = cfg.indexer_dim;
         let idx_heads = cfg.indexer_heads.max(1);
@@ -2478,11 +2817,55 @@ fn exec_dsa_attention_batched(
             idx.wq_b.matmul(k, idx_q_all, idx_q_in, None, m)?;
             idx.proj.matmul(k, idx_w_dev, normed, None, m)?;
             let w_scale = ((idx_dim as f32).sqrt() * (idx_heads as f32).sqrt()).recip();
+            dsa_rows.ready = false;
+            if rows_ok {
+                if dsa_rows.scores.len() < b_n * max_sparse_len {
+                    dsa_rows.scores = s.alloc_zeros::<f32>(b_n * max_sparse_len)?;
+                }
+                if dsa_rows.sel.len() < b_n * topk {
+                    dsa_rows.sel = s.alloc_zeros::<u32>(b_n * topk)?;
+                }
+                k.dsa_index_score_seqs_fp8(
+                    &mut dsa_rows.scores,
+                    idx_q_all,
+                    idx_w_dev,
+                    &dsa_idx_pools[idx.idx_slot],
+                    btable_dev,
+                    seq_lens_dev,
+                    m,
+                    max_sparse_len as u32,
+                    max_blks as u32,
+                    max_sparse_len as u32,
+                    topk as u32,
+                    kv_pool.block_size as u32,
+                    idx_heads as u32,
+                    idx_dim as u32,
+                    w_scale,
+                )?;
+                k.dsa_topk_select_rows(
+                    &mut dsa_rows.sel,
+                    &dsa_rows.scores,
+                    m,
+                    max_sparse_len as u32,
+                    0,
+                    topk as u32,
+                    topk as u32,
+                    0,
+                    Some(&*seq_lens_dev),
+                )?;
+                for sel in dsa_sel_lens.iter_mut().take(b_n) {
+                    *sel = None;
+                }
+                dsa_rows.ready = true;
+            }
             if max_sparse_len > idx_scores.len() {
                 *idx_scores = s.alloc_zeros::<f32>(max_sparse_len.next_power_of_two())?;
             }
 
             for bi in 0..b_n {
+                if dsa_rows.ready {
+                    break;
+                }
                 let seq_len = positions[bi] + 1;
                 if seq_len <= cfg.sparse_topk {
                     dsa_sel_lens[bi] = None;
@@ -2518,7 +2901,40 @@ fn exec_dsa_attention_batched(
             for sel in dsa_sel_lens.iter_mut().take(b_n) {
                 *sel = None;
             }
+            dsa_rows.ready = false;
         }
+    }
+
+    if rows_ok && dsa_rows.ready {
+        let n_splits = if b_n >= 128 { 1 } else { (512 / b_n).clamp(1, 128) };
+        let part_need = if n_splits > 1 { b_n * n_splits * nqh_sh * (hd + 2) } else { 0 };
+        if dsa_rows.part.len() < part_need {
+            dsa_rows.part = s.alloc_zeros::<f32>(part_need)?;
+        }
+        k.paged_attn_dsa_sparse_rows(
+            attn,
+            &mut dsa_rows.part,
+            q,
+            &kv_pool.k_pools[attn_slot],
+            &kv_pool.v_pools[attn_slot],
+            btable_dev,
+            &dsa_rows.sel,
+            topk as u32,
+            topk as u32,
+            m,
+            0,
+            n_splits as u32,
+            kv_pool.block_size as u32,
+            nqh_sh as u32,
+            nkvh_sh as u32,
+            hd as u32,
+            scale,
+            0.0,
+            kv_pool.dtype.code(),
+            max_blks as u32,
+            Some(&*seq_lens_dev),
+        )?;
+        return wo.matmul(k, o_part, attn, None, m);
     }
 
     let any_using_sparse = dsa_sel_lens.iter().take(b_n).any(|x| x.is_some());
@@ -3483,6 +3899,7 @@ impl NemoChonkBackend {
                         for slot_l in ws.dsa_sel_lens.iter_mut().take(t_n) {
                             *slot_l = None;
                         }
+                        ws.dsa_rows.ready = false;
 
                         let mut prof = NcProf::new(gi == 0);
                         prof.start(s_g);
@@ -3558,6 +3975,7 @@ impl NemoChonkBackend {
                                         &mut ws.gdp_qkvg,
                                         &mut ws.gdp_ab,
                                         &mut ws.gdp_vout,
+                                        &mut ws.gdp_scratch,
                                         &mut ws.act_a,
                                         o_part,
                                         t_n,
@@ -3641,6 +4059,7 @@ impl NemoChonkBackend {
                                         &mut ws.idx_scores,
                                         &mut ws.dsa_sel_bufs,
                                         &mut ws.dsa_sel_lens,
+                                        &mut ws.dsa_rows,
                                         &mut ws.q_one,
                                         &mut ws.a_one,
                                         &mut ws.act_a,
@@ -4050,6 +4469,7 @@ impl NemoChonkBackend {
                         for slot_l in ws.dsa_sel_lens.iter_mut().take(b_n) {
                             *slot_l = None;
                         }
+                        ws.dsa_rows.ready = false;
 
                         for (il, lw) in layers_g.iter().enumerate() {
                             let has_shortcut =
@@ -4115,6 +4535,7 @@ impl NemoChonkBackend {
                                         &mut ws.gdp_qkvg,
                                         &mut ws.gdp_ab,
                                         &mut ws.gdp_vout,
+                                        &mut ws.gdp_scratch,
                                         &mut ws.act_a,
                                         o_part,
                                         b_n,
@@ -4203,6 +4624,7 @@ impl NemoChonkBackend {
                                         &mut ws.idx_scores,
                                         &mut ws.dsa_sel_bufs,
                                         &mut ws.dsa_sel_lens,
+                                        &mut ws.dsa_rows,
                                         &mut ws.q_one,
                                         &mut ws.a_one,
                                         &mut ws.pinned,

@@ -201,13 +201,24 @@ pub struct Kernels {
     paged_flash_prefill: CudaFunction,
     /// Tensor-core FA2 prefill (`flash_prefill_mma_hd{128,256,512}_f32`, sm_80 module only).
     flash_prefill_mma: [Option<CudaFunction>; 3],
+    /// Tensor-core DSA sparse attention (`flash_sparse_mma_hd{128,256}_f32`, sm_80 module only;
+    /// `TLLM_DSA_MMA=0` disables).
+    flash_sparse_mma: [Option<CudaFunction>; 2],
     causal_conv1d_step: CudaFunction,
     gated_delta_step: CudaFunction,
     gdp_fused_tokens: CudaFunction,
+    gdp_prep_tokens: CudaFunction,
+    gdp_conv_state_commit: CudaFunction,
+    gdp_scan_cols: CudaFunction,
     dsa_index_write_fp8: CudaFunction,
     dsa_index_score_fp8: CudaFunction,
     dsa_index_multihead_score_fp8: CudaFunction,
     dsa_topk_select: CudaFunction,
+    dsa_topk_select_rows: CudaFunction,
+    dsa_index_score_rows_fp8: CudaFunction,
+    dsa_index_score_seqs_fp8: CudaFunction,
+    paged_attn_dsa_sparse_rows: CudaFunction,
+    paged_attn_dsa_sparse_reduce: CudaFunction,
     paged_attn_dsa_sparse: CudaFunction,
     hyper_connect_mix: CudaFunction,
     shm_write: CudaFunction,
@@ -260,6 +271,12 @@ impl Kernels {
             }
         } else {
             (None, None, None, None, None)
+        };
+        let flash_sparse_mma = if std::env::var("TLLM_DSA_MMA").is_ok_and(|v| v == "0" || v == "off") {
+            [None, None]
+        } else {
+            ["flash_sparse_mma_hd128_f32", "flash_sparse_mma_hd256_f32"]
+                .map(|n| m80.as_ref().and_then(|m| m.load_function(n).ok()))
         };
         let flash_prefill_mma = if std::env::var("TLLM_FLASH_MMA").is_ok_and(|v| v == "0" || v == "off") {
             [None, None, None]
@@ -378,13 +395,22 @@ impl Kernels {
             paged_attn_prefill: f("paged_attn_prefill_f32")?,
             paged_flash_prefill: f("paged_flash_prefill_f32")?,
             flash_prefill_mma,
+            flash_sparse_mma,
             causal_conv1d_step: f("causal_conv1d_step_f32")?,
             gated_delta_step: f("gated_delta_step_f32")?,
             gdp_fused_tokens: f("gdp_fused_tokens_f32")?,
+            gdp_prep_tokens: f("gdp_prep_tokens_f32")?,
+            gdp_conv_state_commit: f("gdp_conv_state_commit_f32")?,
+            gdp_scan_cols: f("gdp_scan_cols_f32")?,
             dsa_index_write_fp8: f("dsa_index_write_fp8_f32")?,
             dsa_index_score_fp8: f("dsa_index_score_fp8_f32")?,
             dsa_index_multihead_score_fp8: f("dsa_index_multihead_score_fp8_f32")?,
             dsa_topk_select: f("dsa_topk_select_u32")?,
+            dsa_topk_select_rows: f("dsa_topk_select_rows_u32")?,
+            dsa_index_score_rows_fp8: f("dsa_index_score_rows_fp8_f32")?,
+            dsa_index_score_seqs_fp8: f("dsa_index_score_seqs_fp8_f32")?,
+            paged_attn_dsa_sparse_rows: f("paged_attn_dsa_sparse_rows_f32")?,
+            paged_attn_dsa_sparse_reduce: f("paged_attn_dsa_sparse_reduce_f32")?,
             paged_attn_dsa_sparse: f("paged_attn_dsa_sparse_f32")?,
             hyper_connect_mix: f("hyper_connect_mix_f32")?,
             shm_write: f("shm_write_f32")?,
@@ -2402,6 +2428,99 @@ impl Kernels {
         Ok(())
     }
 
+    /// Whether [`Self::gdp_prefill_par`] supports this head geometry.
+    pub fn gdp_par_supported(num_hh: u32, head_k: u32, kernel_size: u32) -> bool {
+        (1..=4).contains(&num_hh) && head_k.is_multiple_of(32) && (32..=128).contains(&head_k) && kernel_size <= 9
+    }
+
+    /// Parallel single-sequence `GDP` prefill (`TLLM_GDP_PAR`): a token-parallel prologue
+    /// (`conv + SiLU`, L2 norms, decay, `sigmoid(beta)` into `scratch`), a `conv_state` commit, and
+    /// a column-parallel register-resident delta-rule scan. Same results as
+    /// [`Self::gdp_fused_tokens`] with `batched_seqs = false` (up to fp32 dot-product order).
+    /// `scratch` must hold `t_n * (conv_dim + ab_dim)` floats.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_prefill_par(
+        &self,
+        v_out: &mut CudaSlice<f32>,
+        scratch: &mut CudaSlice<f32>,
+        qkvg_all: &CudaSlice<f32>,
+        ab_all: &CudaSlice<f32>,
+        conv_w: Option<&CudaSlice<f32>>,
+        conv_b: Option<&CudaSlice<f32>>,
+        a_neg_exp: &CudaSlice<f32>,
+        dt_bias: &CudaSlice<f32>,
+        conv_state_ptrs: &CudaSlice<u64>,
+        delta_state_ptrs: &CudaSlice<u64>,
+        t_n: u32,
+        nh_sh: u32,
+        num_hh: u32,
+        head_k: u32,
+        head_v: u32,
+        kernel_size: u32,
+        decay_min: Option<f32>,
+    ) -> Result<()> {
+        if t_n == 0 || nh_sh == 0 || num_hh == 0 {
+            return Ok(());
+        }
+        let q_dim = nh_sh * head_k;
+        let conv_dim = q_dim + num_hh * q_dim + num_hh * nh_sh * head_v;
+        let total_qkvg = conv_dim + nh_sh * head_v;
+        let ab_dim = nh_sh + num_hh * nh_sh;
+        let conv_len = (t_n * conv_dim) as usize;
+        if scratch.len() < conv_len + (t_n * ab_dim) as usize {
+            anyhow::bail!("gdp_prefill_par: scratch too small");
+        }
+        let null_ptr = 0u64;
+        let has_decay_min = u32::from(decay_min.is_some());
+        let dmin_val = decay_min.unwrap_or(0.0);
+        let (mut conv_out, mut ab_out) = scratch.split_at_mut(conv_len);
+        {
+            let cfg = LaunchConfig { grid_dim: (nh_sh, t_n, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            let mut lb = self.stream.launch_builder(&self.gdp_prep_tokens);
+            lb.arg(&mut conv_out).arg(&mut ab_out).arg(qkvg_all).arg(ab_all);
+            if let Some(cw) = conv_w {
+                lb.arg(cw);
+            } else {
+                lb.arg(&null_ptr);
+            }
+            if let Some(cb) = conv_b {
+                lb.arg(cb);
+            } else {
+                lb.arg(&null_ptr);
+            }
+            lb.arg(a_neg_exp)
+                .arg(dt_bias)
+                .arg(conv_state_ptrs)
+                .arg(&nh_sh)
+                .arg(&num_hh)
+                .arg(&head_k)
+                .arg(&head_v)
+                .arg(&kernel_size)
+                .arg(&has_decay_min)
+                .arg(&dmin_val);
+            unsafe { lb.launch(cfg) }?;
+        }
+        if conv_w.is_some() {
+            let mut lb = self.stream.launch_builder(&self.gdp_conv_state_commit);
+            lb.arg(conv_state_ptrs).arg(qkvg_all).arg(&t_n).arg(&conv_dim).arg(&total_qkvg).arg(&kernel_size);
+            unsafe { lb.launch(grid(conv_dim)) }?;
+        }
+        let cfg =
+            LaunchConfig { grid_dim: (nh_sh, head_v.div_ceil(4), 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.gdp_scan_cols);
+        lb.arg(v_out)
+            .arg(&mut conv_out)
+            .arg(&mut ab_out)
+            .arg(delta_state_ptrs)
+            .arg(&t_n)
+            .arg(&nh_sh)
+            .arg(&num_hh)
+            .arg(&head_k)
+            .arg(&head_v);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
     /// Scatter `n_tokens × idx_dim` DSA indexer keys into a paged `FP8_E4M3` pool.
     pub fn dsa_index_write_fp8(
         &self,
@@ -2539,6 +2658,259 @@ impl Kernels {
         let mut lb = self.stream.launch_builder(&self.dsa_topk_select);
         lb.arg(out_indices).arg(scores).arg(&seq_len).arg(&topk);
         unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Whether the row-batched DSA kernels (`TLLM_DSA_BATCHED`) support this geometry.
+    pub fn dsa_rows_supported(idx_heads: u32, idx_dim: u32, n_q_heads: u32, n_kv_heads: u32, head_dim: u32) -> bool {
+        (1..=4).contains(&idx_heads)
+            && idx_dim > 0
+            && idx_dim.is_multiple_of(32)
+            && n_kv_heads > 0
+            && n_q_heads.is_multiple_of(n_kv_heads)
+            && head_dim.is_multiple_of(32)
+            && (32..=256).contains(&head_dim)
+    }
+
+    /// Row-batched causal Lightning Indexer scores: local row `r` (global `row_off + r`) scores keys
+    /// `0 .. len_base + r` into `scores[r * s_stride ..]` (see `dsa_index_score_rows_fp8_f32`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_index_score_rows_fp8(
+        &self,
+        scores: &mut CudaSlice<f32>,
+        q_all: &CudaSlice<f32>,
+        w_vec: &CudaSlice<f32>,
+        idx_pool: &CudaSlice<u8>,
+        block_table: &CudaSlice<u32>,
+        n_rows: u32,
+        s_stride: u32,
+        len_base: u32,
+        row_off: u32,
+        block_size: u32,
+        idx_heads: u32,
+        idx_dim: u32,
+        w_scale: f32,
+    ) -> Result<()> {
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let max_len = len_base + n_rows - 1;
+        let cfg = LaunchConfig {
+            grid_dim: (max_len.div_ceil(64), n_rows.div_ceil(16), 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut lb = self.stream.launch_builder(&self.dsa_index_score_rows_fp8);
+        lb.arg(scores)
+            .arg(q_all)
+            .arg(w_vec)
+            .arg(idx_pool)
+            .arg(block_table)
+            .arg(&n_rows)
+            .arg(&s_stride)
+            .arg(&len_base)
+            .arg(&row_off)
+            .arg(&block_size)
+            .arg(&idx_heads)
+            .arg(&idx_dim)
+            .arg(&w_scale);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Multi-sequence Lightning Indexer scores for batched decode: row `b` scores `seq_lens[b]` keys
+    /// through `block_table[b * bt_stride ..]` into `scores[b * s_stride ..]` (skips rows with
+    /// `seq_lens[b] <= min_len`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_index_score_seqs_fp8(
+        &self,
+        scores: &mut CudaSlice<f32>,
+        q_all: &CudaSlice<f32>,
+        w_vec: &CudaSlice<f32>,
+        idx_pool: &CudaSlice<u8>,
+        block_table: &CudaSlice<u32>,
+        seq_lens: &CudaSlice<u32>,
+        n_seqs: u32,
+        max_len: u32,
+        bt_stride: u32,
+        s_stride: u32,
+        min_len: u32,
+        block_size: u32,
+        idx_heads: u32,
+        idx_dim: u32,
+        w_scale: f32,
+    ) -> Result<()> {
+        if n_seqs == 0 || max_len == 0 {
+            return Ok(());
+        }
+        let cfg =
+            LaunchConfig { grid_dim: (max_len.div_ceil(4), n_seqs, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.dsa_index_score_seqs_fp8);
+        lb.arg(scores)
+            .arg(q_all)
+            .arg(w_vec)
+            .arg(idx_pool)
+            .arg(block_table)
+            .arg(seq_lens)
+            .arg(&bt_stride)
+            .arg(&s_stride)
+            .arg(&min_len)
+            .arg(&block_size)
+            .arg(&idx_heads)
+            .arg(&idx_dim)
+            .arg(&w_scale);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Row-batched exact DSA top-k (one CTA per row, same algorithm as [`Self::dsa_topk_select`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_topk_select_rows(
+        &self,
+        out_indices: &mut CudaSlice<u32>,
+        scores: &CudaSlice<f32>,
+        n_rows: u32,
+        s_stride: u32,
+        len_base: u32,
+        topk: u32,
+        out_stride: u32,
+        row_off: u32,
+        lens: Option<&CudaSlice<u32>>,
+    ) -> Result<()> {
+        if n_rows == 0 || topk == 0 {
+            return Ok(());
+        }
+        let null_ptr = 0u64;
+        let cfg = LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.dsa_topk_select_rows);
+        lb.arg(out_indices).arg(scores).arg(&s_stride).arg(&len_base).arg(&topk).arg(&out_stride).arg(&row_off);
+        if let Some(l) = lens {
+            lb.arg(l);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Row-batched DSA sparse attention over per-row selection lists `sel[(row_off + r) * sel_stride ..]`
+    /// (`n_sel` each). `n_splits > 1` splits each row's selection flash-decoding style through
+    /// `part` (`>= n_rows * n_splits * n_q_heads * (head_dim + 2)` floats) plus a merge launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged_attn_dsa_sparse_rows(
+        &self,
+        out: &mut CudaSlice<f32>,
+        part: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        k_pool: &CudaSlice<u8>,
+        v_pool: &CudaSlice<u8>,
+        block_table: &CudaSlice<u32>,
+        sel: &CudaSlice<u32>,
+        sel_stride: u32,
+        n_sel: u32,
+        n_rows: u32,
+        row_off: u32,
+        n_splits: u32,
+        block_size: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        softcap: f32,
+        kv_dtype: u32,
+        bt_stride: u32,
+        lens: Option<&CudaSlice<u32>>,
+    ) -> Result<()> {
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let null_ptr = 0u64;
+        let n_splits = n_splits.max(1);
+        let mma_slot = match head_dim {
+            128 => Some(0),
+            256 => Some(1),
+            _ => None,
+        };
+        let uniform = bt_stride == 0 && lens.is_none();
+        if let (1, true, Some(func)) = (n_splits, uniform, mma_slot.and_then(|i| self.flash_sparse_mma[i].as_ref())) {
+            let gqa = n_q_heads / n_kv_heads.max(1);
+            let cfg = LaunchConfig {
+                grid_dim: (n_rows * gqa.div_ceil(16), n_kv_heads.max(1), 1),
+                block_dim: (head_dim / 64 * 32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut lb = self.stream.launch_builder(func);
+            lb.arg(out)
+                .arg(q)
+                .arg(k_pool)
+                .arg(v_pool)
+                .arg(block_table)
+                .arg(sel)
+                .arg(&sel_stride)
+                .arg(&n_sel)
+                .arg(&row_off)
+                .arg(&block_size)
+                .arg(&n_q_heads)
+                .arg(&n_kv_heads)
+                .arg(&scale)
+                .arg(&softcap)
+                .arg(&kv_dtype);
+            unsafe { lb.launch(cfg) }?;
+            return Ok(());
+        }
+        let ml_len = (n_rows * n_splits * n_q_heads * 2) as usize;
+        if n_splits > 1 && part.len() < ml_len + (n_rows * n_splits * n_q_heads * head_dim) as usize {
+            anyhow::bail!("paged_attn_dsa_sparse_rows: partial scratch too small");
+        }
+        let g = n_q_heads / n_kv_heads.max(1);
+        let cfg = LaunchConfig {
+            grid_dim: (n_rows, n_splits, n_kv_heads.max(1) * g.div_ceil(16)),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let split_at = if n_splits > 1 { ml_len } else { part.len().min(1) };
+        let (mut part_ml, mut part_acc) = part.split_at_mut(split_at);
+        {
+            let mut lb = self.stream.launch_builder(&self.paged_attn_dsa_sparse_rows);
+            lb.arg(&mut *out)
+                .arg(&mut part_ml)
+                .arg(&mut part_acc)
+                .arg(q)
+                .arg(k_pool)
+                .arg(v_pool)
+                .arg(block_table)
+                .arg(sel)
+                .arg(&sel_stride)
+                .arg(&n_sel)
+                .arg(&row_off)
+                .arg(&block_size)
+                .arg(&n_q_heads)
+                .arg(&n_kv_heads)
+                .arg(&head_dim)
+                .arg(&scale)
+                .arg(&softcap)
+                .arg(&kv_dtype)
+                .arg(&n_splits)
+                .arg(&bt_stride);
+            if let Some(l) = lens {
+                lb.arg(l);
+            } else {
+                lb.arg(&null_ptr);
+            }
+            unsafe { lb.launch(cfg) }?;
+        }
+        if n_splits > 1 {
+            let cfg = LaunchConfig { grid_dim: (n_rows, n_q_heads, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut lb = self.stream.launch_builder(&self.paged_attn_dsa_sparse_reduce);
+            lb.arg(out)
+                .arg(&mut part_ml)
+                .arg(&mut part_acc)
+                .arg(&row_off)
+                .arg(&n_q_heads)
+                .arg(&head_dim)
+                .arg(&n_splits);
+            unsafe { lb.launch(cfg) }?;
+        }
         Ok(())
     }
 

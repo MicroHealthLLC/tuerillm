@@ -646,3 +646,347 @@ macro_rules! fa_entry {
 fa_entry!(flash_prefill_mma_hd128_f32, tllm_fa128_smem, 32768, 128, 1, 8, 32, true);
 fa_entry!(flash_prefill_mma_hd256_f32, tllm_fa256_smem, 49152, 256, 2, 4, 32, true);
 fa_entry!(flash_prefill_mma_hd512_f32, tllm_fa512_smem, 40960, 512, 4, 2, 16, true);
+
+// ---------------------------------------------------------------------------------------
+// DSA sparse (per-row selected keys) tensor-core attention.
+// ---------------------------------------------------------------------------------------
+
+/// [`fetch_kv`] over a per-row selection list: tile key `row` is position `sel_row[kt + row]`
+/// (entries `>= n_sel` read as zero).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fetch_kv_sel<const HD: usize, const N: usize, const T: usize, const FP8: bool>(
+    kr: &mut [[u32; 4]; 8],
+    vr: &mut [[u32; 4]; 8],
+    k_pool: *const u8,
+    v_pool: *const u8,
+    block_table: *const u32,
+    sel_row: *const u32,
+    kt: u32,
+    n_sel: u32,
+    block_size: u32,
+    kv_stride: usize,
+    kv_base: usize,
+    tid: usize,
+) {
+    let cpr = HD / 8;
+    let cpt = N * cpr / T;
+    let esz = if FP8 { 1 } else { 2 };
+    fa_unroll!(i < cpt => {
+        let id = tid + i * T;
+        let row = id / cpr;
+        let c = id % cpr;
+        let si = kt + row as u32;
+        if si < n_sel {
+            let j = *sel_row.add(si as usize);
+            let phys = *block_table.add((j / block_size) as usize) as usize;
+            let off = ((phys * block_size as usize + (j % block_size) as usize) * kv_stride + kv_base + c * 8) * esz;
+            if FP8 {
+                let a = ld_global_nc_v2(k_pool.add(off));
+                let b = ld_global_nc_v2(v_pool.add(off));
+                kr[i] = [a[0], a[1], 0, 0];
+                vr[i] = [b[0], b[1], 0, 0];
+            } else {
+                kr[i] = ld_global_nc_v4(k_pool.add(off));
+                vr[i] = ld_global_nc_v4(v_pool.add(off));
+            }
+        } else {
+            kr[i] = [0; 4];
+            vr[i] = [0; 4];
+        }
+    });
+}
+
+/// One CTA = one query token x 16 query heads of one KV head (`M = 16` mma rows, MQA/GQA
+/// packing) attending over that token's `n_sel` selected positions in tiles of `N`; `DW` warps
+/// split the head dim (`sl = HD / DW`), with the `S` split-K partials summed through shared
+/// memory in a fixed order. Otherwise identical math to [`flash_prefill_mma_body`].
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn flash_sparse_mma_body<const HD: usize, const DW: usize, const N: usize, const T: usize, const FP8: bool>(
+    sm_s: u32,
+    out: *mut f32,
+    q: *const f32,
+    k_pool: *const u8,
+    v_pool: *const u8,
+    block_table: *const u32,
+    sel: *const u32,
+    sel_stride: u32,
+    n_sel: u32,
+    row_off: u32,
+    block_size: u32,
+    n_q_heads: u32,
+    n_kv_heads: u32,
+    scale: f32,
+    softcap: f32,
+    kv_dtype: u32,
+) {
+    let sl: usize = HD / DW;
+    let tile_bytes = N * HD * 2;
+    let sk = sm_s;
+    let sv = sm_s + tile_bytes as u32;
+    let red = sm_s + 2 * tile_bytes as u32; // [DW][N/8][32 lanes] x 16 B
+
+    let kv_h = _block_idx_y() as u32;
+    if kv_h >= n_kv_heads {
+        return;
+    }
+    let gqa = n_q_heads / n_kv_heads;
+    let tpt = gqa.div_ceil(16);
+    let bx = _block_idx_x() as u32;
+    let tok = row_off + bx / tpt;
+    let ht = bx % tpt;
+    let tid = _thread_idx_x() as usize;
+    let dw = tid >> 5;
+    let lane = tid & 31;
+    let g = lane >> 2;
+    let tig = lane & 3;
+
+    let ha = ht * 16 + g as u32;
+    let hb = ha + 8;
+    let valid_a = ha < gqa;
+    let valid_b = hb < gqa;
+    let nqh = n_q_heads as usize;
+    let q_off = |h: u32| -> usize { ((tok as usize) * nqh + (kv_h * gqa + h) as usize) * HD + dw * sl };
+    let qa = q.add(if valid_a { q_off(ha) } else { 0 });
+    let qb = q.add(if valid_b { q_off(hb) } else { 0 });
+
+    let mut qf = [[0u32; 4]; 8];
+    fa_unroll!(ks < sl / 16 => {
+        let d0 = ks * 16 + tig * 2;
+        if valid_a {
+            let x = *(qa.add(d0) as *const [f32; 2]);
+            let y = *(qa.add(d0 + 8) as *const [f32; 2]);
+            qf[ks][0] = pack_f16x2(x[0], x[1]);
+            qf[ks][2] = pack_f16x2(y[0], y[1]);
+        }
+        if valid_b {
+            let x = *(qb.add(d0) as *const [f32; 2]);
+            let y = *(qb.add(d0 + 8) as *const [f32; 2]);
+            qf[ks][1] = pack_f16x2(x[0], x[1]);
+            qf[ks][3] = pack_f16x2(y[0], y[1]);
+        }
+    });
+
+    let kscale = if FP8 { 256.0f32 } else { 1.0 };
+    let bf = kv_dtype == 1;
+    let use_cap = softcap > 0.0;
+    let sc = scale * kscale * if use_cap { 1.0 } else { LOG2E };
+    let kv_stride = (n_kv_heads as usize) * HD;
+    let kv_base = (kv_h as usize) * HD;
+    let sel_row = sel.add((tok as usize) * sel_stride as usize);
+
+    let mut m_a = f32::NEG_INFINITY;
+    let mut m_b = f32::NEG_INFINITY;
+    let mut l_a = 0.0f32;
+    let mut l_b = 0.0f32;
+    let mut o = [[0.0f32; 4]; 16];
+
+    let mut kr = [[0u32; 4]; 8];
+    let mut vr = [[0u32; 4]; 8];
+    let mut kt = 0u32;
+    if kt < n_sel {
+        fetch_kv_sel::<HD, N, T, FP8>(
+            &mut kr,
+            &mut vr,
+            k_pool,
+            v_pool,
+            block_table,
+            sel_row,
+            kt,
+            n_sel,
+            block_size,
+            kv_stride,
+            kv_base,
+            tid,
+        );
+    }
+    while kt < n_sel {
+        store_kv::<HD, N, T, FP8>(sk, sv, &kr, &vr, bf, tid);
+        _syncthreads();
+        if kt + (N as u32) < n_sel {
+            fetch_kv_sel::<HD, N, T, FP8>(
+                &mut kr,
+                &mut vr,
+                k_pool,
+                v_pool,
+                block_table,
+                sel_row,
+                kt + N as u32,
+                n_sel,
+                block_size,
+                kv_stride,
+                kv_base,
+                tid,
+            );
+        }
+
+        let mut s = [[0.0f32; 4]; 8];
+        fa_unroll!(ks < sl / 16 => {
+            fa_unroll!(np < N / 16 => {
+                let key = np * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+                let chunk = dw * (sl / 8) + ks * 2 + ((lane >> 3) & 1);
+                let b = ldsm_x4(sk + (key * HD * 2 + ((chunk ^ (key & 7)) * 16)) as u32);
+                mma_f16(&mut s[2 * np], &qf[ks], b[0], b[1]);
+                mma_f16(&mut s[2 * np + 1], &qf[ks], b[2], b[3]);
+            });
+        });
+
+        if DW > 1 {
+            let slot = |d: usize, j: usize| -> u32 { red + (((d * (N / 8) + j) * 32 + lane) * 16) as u32 };
+            fa_unroll!(j < N / 8 => {
+                st_shared_v4(slot(dw, j), [s[j][0].to_bits(), s[j][1].to_bits(), s[j][2].to_bits(), s[j][3].to_bits()]);
+            });
+            _syncthreads();
+            let mut tot = [[0.0f32; 4]; 8];
+            fa_unroll!(d < DW => {
+                fa_unroll!(j < N / 8 => {
+                    let v = if d == dw {
+                        s[j]
+                    } else {
+                        let r = ld_shared_v4(slot(d, j));
+                        [f32::from_bits(r[0]), f32::from_bits(r[1]), f32::from_bits(r[2]), f32::from_bits(r[3])]
+                    };
+                    tot[j][0] += v[0];
+                    tot[j][1] += v[1];
+                    tot[j][2] += v[2];
+                    tot[j][3] += v[3];
+                });
+            });
+            s = tot;
+        }
+
+        let mut mx_a = f32::NEG_INFINITY;
+        let mut mx_b = f32::NEG_INFINITY;
+        fa_unroll!(j < N / 8 => {
+            let si0 = kt + (j * 8 + tig * 2) as u32;
+            fa_unroll!(e < 4 => {
+                let si = si0 + (e & 1) as u32;
+                let mut x = s[j][e] * sc;
+                if use_cap {
+                    x = math::softcap_one(x, softcap) * LOG2E;
+                }
+                let x = if si < n_sel { x } else { f32::NEG_INFINITY };
+                s[j][e] = x;
+                if e < 2 {
+                    mx_a = mx_a.max(x);
+                } else {
+                    mx_b = mx_b.max(x);
+                }
+            });
+        });
+        mx_a = quad_max(mx_a);
+        mx_b = quad_max(mx_b);
+        let mn_a = m_a.max(mx_a);
+        let mn_b = m_b.max(mx_b);
+        let mu_a = if mn_a == f32::NEG_INFINITY { 0.0 } else { mn_a };
+        let mu_b = if mn_b == f32::NEG_INFINITY { 0.0 } else { mn_b };
+        let al_a = ex2(m_a - mu_a);
+        let al_b = ex2(m_b - mu_b);
+        m_a = mn_a;
+        m_b = mn_b;
+        let mut sum_a = 0.0f32;
+        let mut sum_b = 0.0f32;
+        fa_unroll!(j < N / 8 => {
+            s[j][0] = ex2(s[j][0] - mu_a);
+            s[j][1] = ex2(s[j][1] - mu_a);
+            s[j][2] = ex2(s[j][2] - mu_b);
+            s[j][3] = ex2(s[j][3] - mu_b);
+            sum_a += s[j][0] + s[j][1];
+            sum_b += s[j][2] + s[j][3];
+        });
+        l_a = l_a * al_a + sum_a;
+        l_b = l_b * al_b + sum_b;
+        fa_unroll!(n < sl / 8 => {
+            o[n][0] *= al_a;
+            o[n][1] *= al_a;
+            o[n][2] *= al_b;
+            o[n][3] *= al_b;
+        });
+
+        fa_unroll!(t < N / 16 => {
+            let pf = [
+                pack_f16x2(s[2 * t][0], s[2 * t][1]),
+                pack_f16x2(s[2 * t][2], s[2 * t][3]),
+                pack_f16x2(s[2 * t + 1][0], s[2 * t + 1][1]),
+                pack_f16x2(s[2 * t + 1][2], s[2 * t + 1][3]),
+            ];
+            fa_unroll!(dp < sl / 16 => {
+                let key = t * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                let chunk = dw * (sl / 8) + dp * 2 + (lane >> 4);
+                let b = ldsm_x4_trans(sv + (key * HD * 2 + ((chunk ^ (key & 7)) * 16)) as u32);
+                mma_f16(&mut o[2 * dp], &pf, b[0], b[1]);
+                mma_f16(&mut o[2 * dp + 1], &pf, b[2], b[3]);
+            });
+        });
+        _syncthreads();
+        kt += N as u32;
+    }
+
+    let l_a = quad_sum(l_a);
+    let l_b = quad_sum(l_b);
+    let inv_a = if l_a > 0.0 { kscale / l_a } else { 0.0 };
+    let inv_b = if l_b > 0.0 { kscale / l_b } else { 0.0 };
+    if valid_a {
+        let oa = out.add(q_off(ha));
+        fa_unroll!(n < sl / 8 => {
+            *(oa.add(n * 8 + tig * 2) as *mut [f32; 2]) = [o[n][0] * inv_a, o[n][1] * inv_a];
+        });
+    }
+    if valid_b {
+        let ob = out.add(q_off(hb));
+        fa_unroll!(n < sl / 8 => {
+            *(ob.add(n * 8 + tig * 2) as *mut [f32; 2]) = [o[n][2] * inv_b, o[n][3] * inv_b];
+        });
+    }
+}
+
+macro_rules! fa_sparse_entry {
+    ($name:ident, $smem:ident, $bytes:literal, $hd:literal, $dw:literal, $n:literal) => {
+        /// Tensor-core DSA sparse attention over per-row selections (see
+        /// `flash_sparse_mma_body`). Query token `row_off + r` attends `sel[(row_off + r) *
+        /// sel_stride ..][..n_sel]`. Launch:
+        #[doc = concat!("`block = (", stringify!($dw), " * 32, 1, 1)`, `grid = (n_rows * ceil(gqa / 16), n_kv_heads, 1)`.")]
+        #[no_mangle]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "ptx-kernel" fn $name(
+            out: *mut f32,
+            q: *const f32,
+            k_pool: *const u8,
+            v_pool: *const u8,
+            block_table: *const u32,
+            sel: *const u32,
+            sel_stride: u32,
+            n_sel: u32,
+            row_off: u32,
+            block_size: u32,
+            n_q_heads: u32,
+            n_kv_heads: u32,
+            scale: f32,
+            softcap: f32,
+            kv_dtype: u32,
+        ) {
+            let s: u32;
+            core::arch::asm!(
+                concat!(".shared .align 128 .b8 ", stringify!($smem), "[", stringify!($bytes), "];"),
+                concat!("mov.u32 {0}, ", stringify!($smem), ";"),
+                out(reg32) s,
+            );
+            if kv_dtype >= 2 {
+                flash_sparse_mma_body::<$hd, $dw, $n, { $dw * 32 }, true>(
+                    s, out, q, k_pool, v_pool, block_table, sel, sel_stride, n_sel, row_off, block_size, n_q_heads,
+                    n_kv_heads, scale, softcap, kv_dtype,
+                );
+            } else {
+                flash_sparse_mma_body::<$hd, $dw, $n, { $dw * 32 }, false>(
+                    s, out, q, k_pool, v_pool, block_table, sel, sel_stride, n_sel, row_off, block_size, n_q_heads,
+                    n_kv_heads, scale, softcap, kv_dtype,
+                );
+            }
+        }
+    };
+}
+
+// smem = 2·N·HD·2 (K + V f16) + DW·N·64 (split-K partials).
+fa_sparse_entry!(flash_sparse_mma_hd128_f32, tllm_fs128_smem, 20480, 128, 2, 32);
+fa_sparse_entry!(flash_sparse_mma_hd256_f32, tllm_fs256_smem, 40960, 256, 4, 32);
