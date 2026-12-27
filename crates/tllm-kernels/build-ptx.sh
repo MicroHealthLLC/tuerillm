@@ -20,6 +20,9 @@ here="$(cd "$(dirname "$0")" && pwd)"
 out_dir="$here/ptx"
 mkdir -p "$out_dir"
 
+# entry=threads,min_ctas_per_sm
+LAUNCH_BOUNDS="gemm_w8a8_tiled_128x128=512,1 gemm_w8a8_tiled_128x64=512,1"
+
 build_one() {
     local arch="$1"
     # The bf16 tensor-core GEMM (mma.sync) is legal only on sm_80+, so it is behind the
@@ -38,7 +41,14 @@ build_one() {
         "${features[@]}"
     local src="$here/../../target/nvptx64-nvidia-cuda/release/tllm_kernels.ptx"
     local dst="$out_dir/kernels.$arch.ptx"
-    cp "$src" "$dst"
+    # Rust has no attribute for PTX launch bounds, so patch `.maxntid` / `.minnctapersm` into
+    # the entries that need ptxas to cap registers (e.g. 512-thread CTAs → <= 128 regs/thread).
+    awk -v bounds="$LAUNCH_BOUNDS" '
+        BEGIN { n = split(bounds, a, " "); for (i = 1; i <= n; i++) { split(a[i], kv, "="); lb[kv[1]] = kv[2] } }
+        /^\.visible \.entry / { name = $3; sub(/\(.*/, "", name); pending = (name in lb) ? name : "" }
+        { print }
+        pending != "" && /^\)/ { split(lb[pending], v, ","); print ".maxntid " v[1] ", 1, 1"; print ".minnctapersm " v[2]; pending = "" }
+    ' "$src" > "$dst"
     echo "wrote $dst ($(wc -l < "$dst") lines)"
     echo "entry points:"
     grep -oE '\.entry [a-zA-Z0-9_]+' "$dst" | sed 's/^/  /'
