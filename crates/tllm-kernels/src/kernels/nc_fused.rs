@@ -898,16 +898,28 @@ unsafe fn moe_grouped_up_v4_one(
                 let gc = if v2 < g_nvec { mv4_ldg_v4_bounded(g_w, g_off + v2 * 16, g_end) } else { [0; 4] };
 
                 mv4_syncwarp();
-                if v0 < u_nvec { mv4_sts_v4(sbase + (v0 * 16) as u32, ua); }
-                if v1 < u_nvec { mv4_sts_v4(sbase + (v1 * 16) as u32, ub); }
-                if v2 < u_nvec { mv4_sts_v4(sbase + (v2 * 16) as u32, uc); }
+                if v0 < u_nvec {
+                    mv4_sts_v4(sbase + (v0 * 16) as u32, ua);
+                }
+                if v1 < u_nvec {
+                    mv4_sts_v4(sbase + (v1 * 16) as u32, ub);
+                }
+                if v2 < u_nvec {
+                    mv4_sts_v4(sbase + (v2 * 16) as u32, uc);
+                }
                 mv4_syncwarp();
                 let (du, qu) = if lane < nb { mv4_decode_smem_blk(sbase, u_delta, lane, up_ty) } else { (0.0, [0; 8]) };
 
                 mv4_syncwarp();
-                if v0 < g_nvec { mv4_sts_v4(sbase + (v0 * 16) as u32, ga); }
-                if v1 < g_nvec { mv4_sts_v4(sbase + (v1 * 16) as u32, gb); }
-                if v2 < g_nvec { mv4_sts_v4(sbase + (v2 * 16) as u32, gc); }
+                if v0 < g_nvec {
+                    mv4_sts_v4(sbase + (v0 * 16) as u32, ga);
+                }
+                if v1 < g_nvec {
+                    mv4_sts_v4(sbase + (v1 * 16) as u32, gb);
+                }
+                if v2 < g_nvec {
+                    mv4_sts_v4(sbase + (v2 * 16) as u32, gc);
+                }
                 mv4_syncwarp();
                 if lane < nb {
                     let (dg, qg) = mv4_decode_smem_blk(sbase, g_delta, lane, gate_ty);
@@ -996,8 +1008,21 @@ pub unsafe extern "ptx-kernel" fn moe_grouped_up_v4_f32(
     let y = _block_idx_y() as usize;
     if active.is_null() {
         moe_grouped_up_v4_one(
-            sbase, y, inter_out, z_lat_act, up_ptrs, gate_ptrs, exp_counts, exp_pairs, top_k, n_in, n_ff, up_ty,
-            gate_ty, act_kind, sqrelu_clamp,
+            sbase,
+            y,
+            inter_out,
+            z_lat_act,
+            up_ptrs,
+            gate_ptrs,
+            exp_counts,
+            exp_pairs,
+            top_k,
+            n_in,
+            n_ff,
+            up_ty,
+            gate_ty,
+            act_kind,
+            sqrelu_clamp,
         );
         return;
     }
@@ -1180,7 +1205,18 @@ pub unsafe extern "ptx-kernel" fn moe_grouped_down_v4_f32(
     let y = _block_idx_y() as usize;
     if active.is_null() {
         moe_grouped_down_v4_one(
-            sbase, y, lat_out, inter_act, down_ptrs, exp_counts, exp_pairs, top_weights, top_k, n_ff, n_out, down_ty,
+            sbase,
+            y,
+            lat_out,
+            inter_act,
+            down_ptrs,
+            exp_counts,
+            exp_pairs,
+            top_weights,
+            top_k,
+            n_ff,
+            n_out,
+            down_ty,
         );
         return;
     }

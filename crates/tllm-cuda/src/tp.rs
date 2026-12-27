@@ -186,9 +186,7 @@ fn ar_2stage_enabled() -> bool {
 /// 1-stage BF16 (`TLLM_AR_2STAGE_MIN=<elems>`, default `8192`).
 fn ar_2stage_min() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("TLLM_AR_2STAGE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(8192)
-    })
+    *V.get_or_init(|| std::env::var("TLLM_AR_2STAGE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(8192))
 }
 
 /// 2-level hierarchical Q8 all-reduce for dual-NUMA `w == 8` (`{0..4}` and `{4..8}`) with
@@ -324,10 +322,7 @@ unsafe fn reduce_bf16_slice_avx2(slot_ptrs: &[*const u16], out_s: *mut u16, i_a:
         }
         let bits = _mm256_castps_si256(sum);
         let odd = _mm256_and_si256(_mm256_srli_epi32(bits, 16), _mm256_set1_epi32(1));
-        let rounded = _mm256_srli_epi32(
-            _mm256_add_epi32(bits, _mm256_add_epi32(_mm256_set1_epi32(0x7fff), odd)),
-            16,
-        );
+        let rounded = _mm256_srli_epi32(_mm256_add_epi32(bits, _mm256_add_epi32(_mm256_set1_epi32(0x7fff), odd)), 16);
         let mut lanes = [0i32; 8];
         _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, rounded);
         for k in 0..8 {
@@ -414,6 +409,8 @@ fn host_bf16_bits_to_f32(b: u16) -> f32 {
 }
 
 /// Pinned host slots + per-rank device scratch for [`TpEventBarrier::all_reduce_host`].
+type HostArScratch = (CudaSlice<u16>, CudaSlice<u16>, Vec<CudaSlice<u16>>);
+
 struct HostAr {
     /// `2 (parity) * (w + 1) * cap` bf16 elements of portable page-locked host memory
     /// (`slot 0..w` = per-rank uploads, `slot w` = shared reduced output slot).
@@ -424,7 +421,7 @@ struct HostAr {
     hier_hosts: Option<[*mut core::ffi::c_void; 2]>,
     cap: usize,
     /// Per rank: (`send`: `cap` bf16, `recv`: `(w-1) * seg_cap` bf16, `gather`: contiguous q8 peer slices).
-    scratch: Vec<std::sync::Mutex<(CudaSlice<u16>, CudaSlice<u16>, Vec<CudaSlice<u16>>)>>,
+    scratch: Vec<std::sync::Mutex<HostArScratch>>,
     parity: Vec<AtomicUsize>,
 }
 
@@ -463,13 +460,11 @@ impl HostAr {
                 let mut h0: *mut core::ffi::c_void = core::ptr::null_mut();
                 let mut h1: *mut core::ffi::c_void = core::ptr::null_mut();
                 let ok0 = cu::cuCtxSetCurrent(ctxs[0].cu_ctx()) == cu::CUresult::CUDA_SUCCESS
-                    && cu::cuMemHostAlloc(&mut h0, group_bytes, CU_MEMHOSTALLOC_PORTABLE)
-                        == cu::CUresult::CUDA_SUCCESS
+                    && cu::cuMemHostAlloc(&mut h0, group_bytes, CU_MEMHOSTALLOC_PORTABLE) == cu::CUresult::CUDA_SUCCESS
                     && !h0.is_null();
                 let ok1 = ok0
                     && cu::cuCtxSetCurrent(ctxs[4].cu_ctx()) == cu::CUresult::CUDA_SUCCESS
-                    && cu::cuMemHostAlloc(&mut h1, group_bytes, CU_MEMHOSTALLOC_PORTABLE)
-                        == cu::CUresult::CUDA_SUCCESS
+                    && cu::cuMemHostAlloc(&mut h1, group_bytes, CU_MEMHOSTALLOC_PORTABLE) == cu::CUresult::CUDA_SUCCESS
                     && !h1.is_null();
                 if ok0 && ok1 {
                     Some([h0, h1])
@@ -814,10 +809,7 @@ impl TpEventBarrier {
         let p2p = all_pairs_p2p(ctxs);
         let want_host = !(p2p && std::env::var("TLLM_AR_HOST").is_ok_and(|v| v == "0"));
         let host_ar = if w > 1 && want_host && Self::seg_min() > 0 { HostAr::allocate(ctxs, streams) } else { None };
-        let init_strat = std::env::var("TLLM_AR_STRATEGY")
-            .ok()
-            .map(|s| Self::parse_strategy_code(&s))
-            .unwrap_or(0);
+        let init_strat = std::env::var("TLLM_AR_STRATEGY").ok().map(|s| Self::parse_strategy_code(&s)).unwrap_or(0);
         tracing::info!(
             world = w,
             p2p,
@@ -993,9 +985,7 @@ impl TpEventBarrier {
     /// prefill chunks (`m >= 256`) to the 1-shot parallel host-SIMD reduction!
     pub fn seg_min() -> usize {
         static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *V.get_or_init(|| {
-            std::env::var("TLLM_AR_SEG_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(SHM_SLOT_FLOATS)
-        })
+        *V.get_or_init(|| std::env::var("TLLM_AR_SEG_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(SHM_SLOT_FLOATS))
     }
 
     /// Copy-engine reduce-scatter + all-gather all-reduce for large messages (NCCL ring-style
@@ -1364,17 +1354,7 @@ impl TpEventBarrier {
                     ck(unsafe { cu::cuMemcpyHtoDAsync_v2(ds, src_s.cast(), m / 8, raw) }, "seg download s")?;
                     j += 1;
                 }
-                k.ar_q8_seg_sum(
-                    own,
-                    (off + a) as u32,
-                    recv,
-                    rs as u32,
-                    (w - 1) as u32,
-                    m as u32,
-                    send,
-                    0,
-                    m as u32,
-                )?;
+                k.ar_q8_seg_sum(own, (off + a) as u32, recv, rs as u32, (w - 1) as u32, m as u32, send, 0, m as u32)?;
                 let dst_w = unsafe { slot(w).add(g * seg_pack) };
                 ck(unsafe { cu::cuMemcpyDtoHAsync_v2(dst_w.cast(), sp, m + m / 8, raw) }, "seg upload q8")?;
             }
@@ -1423,6 +1403,7 @@ impl TpEventBarrier {
     /// - Step 3: Cross-NUMA partner exchange (`g ^ 4`, `nsrc = 1`, 2 DMAs = `0.25 B` per GPU,
     ///   `2.0 B` total vs `11.5 B` flat!) + NUMA-local contiguous upload back to `slot(sub)` (1 DMA).
     /// - Step 4: NUMA-local intra-group contiguous gather (3 DMAs) + `ar_q8_to_f32`.
+    ///
     /// Total: `14` DMAs per GPU (vs `32` original / `23` flat contiguous), bitwise identical across
     /// all 8 ranks (f32 addition in Step 3 is commutative on the two group Q8 sums).
     #[allow(clippy::too_many_arguments)]
@@ -1466,9 +1447,7 @@ impl TpEventBarrier {
             let l = (n - off).min(cap);
             let q8_bytes = l + l / 8;
             let b = ha.parity[g].fetch_add(1, Ordering::Relaxed) & 1;
-            let hslot = |hg: usize, r: usize| unsafe {
-                (hier_hosts[hg] as *mut u8).add((b * 5 + r) * cap * 2)
-            };
+            let hslot = |hg: usize, r: usize| unsafe { (hier_hosts[hg] as *mut u8).add((b * 5 + r) * cap * 2) };
             let seg4 = host_ar_seg(l, 4);
             let seg4_pack = q8_packed_stride(seg4);
             let rs3 = 3 * seg4;
@@ -1516,10 +1495,7 @@ impl TpEventBarrier {
                 let src_bs = unsafe { src_b.add(m) };
                 ck(unsafe { cu::cuMemcpyHtoDAsync_v2(ds, src_bs.cast(), m / 8, raw) }, "hier xnuma dl s")?;
                 k.ar_q8_seg_sum(own, (off + a) as u32, recv, seg4 as u32, 1, m as u32, send, 0, m as u32)?;
-                ck(
-                    unsafe { cu::cuMemcpyDtoHAsync_v2(hslot(grp, sub).cast(), sp, m + m / 8, raw) },
-                    "hier final ul",
-                )?;
+                ck(unsafe { cu::cuMemcpyDtoHAsync_v2(hslot(grp, sub).cast(), sp, m + m / 8, raw) }, "hier final ul")?;
             }
             self.record_mid_cur(g, s)?;
             barrier.wait();
@@ -1854,10 +1830,7 @@ impl TpScopePool {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (ctx.body)(gi)));
             *ctx.out[gi].lock().unwrap() = Some(res);
         }
-        let call_ctx = CallCtx {
-            body: &body,
-            out: (0..w).map(|_| std::sync::Mutex::new(None)).collect(),
-        };
+        let call_ctx = CallCtx { body: &body, out: (0..w).map(|_| std::sync::Mutex::new(None)).collect() };
         let data_ptr = (&call_ctx as *const CallCtx<'_, R, F>) as usize;
 
         struct JoinGuard<'a> {

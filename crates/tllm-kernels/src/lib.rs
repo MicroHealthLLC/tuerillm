@@ -6457,11 +6457,8 @@ mod kernels {
         let hist = ks.saturating_sub(1);
         let has_cw = !(conv_w as usize == 0);
         let has_cb = !(conv_b as usize == 0);
-        let conv_state = if batched_seqs != 0 {
-            (*conv_state_ptrs.add(ti)) as *const f32
-        } else {
-            (*conv_state_ptrs) as *const f32
-        };
+        let conv_state =
+            if batched_seqs != 0 { (*conv_state_ptrs.add(ti)) as *const f32 } else { (*conv_state_ptrs) as *const f32 };
         let q_scale = 1.0 / math::sqrtf(hk as f32);
         let sm = smem_f32();
 
@@ -6598,11 +6595,8 @@ mod kernels {
             let conv_state = (*conv_state_ptrs.add(seq)) as *mut f32;
             let mut nv = [0.0f32; 8];
             dec_unroll8!(tap, hist, {
-                nv[tap] = if tap + 1 < hist {
-                    *conv_state.add((tap + 1) * cd + c)
-                } else {
-                    *qkvg_all.add(seq * tq + c)
-                };
+                nv[tap] =
+                    if tap + 1 < hist { *conv_state.add((tap + 1) * cd + c) } else { *qkvg_all.add(seq * tq + c) };
             });
             dec_unroll8!(tap, hist, {
                 *conv_state.add(tap * cd + c) = nv[tap];
@@ -6618,11 +6612,7 @@ mod kernels {
                 let dst = save_conv_base.add(step * hist * cd);
                 dec_unroll8!(tap, hist, {
                     let p = n_cons + tap;
-                    let v = if p < hist {
-                        *conv_state.add(p * cd + c)
-                    } else {
-                        *qkvg_all.add((p - hist) * tq + c)
-                    };
+                    let v = if p < hist { *conv_state.add(p * cd + c) } else { *qkvg_all.add((p - hist) * tq + c) };
                     *dst.add(tap * cd + c) = v;
                 });
                 step += 1;
@@ -6631,11 +6621,7 @@ mod kernels {
         let mut nv = [0.0f32; 8];
         dec_unroll8!(tap, hist, {
             let p = tn + tap;
-            nv[tap] = if p < hist {
-                *conv_state.add(p * cd + c)
-            } else {
-                *qkvg_all.add((p - hist) * tq + c)
-            };
+            nv[tap] = if p < hist { *conv_state.add(p * cd + c) } else { *qkvg_all.add((p - hist) * tq + c) };
         });
         dec_unroll8!(tap, hist, {
             *conv_state.add(tap * cd + c) = nv[tap];

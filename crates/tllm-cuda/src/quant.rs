@@ -146,7 +146,7 @@ impl QuantWeight {
         let raw = g.tensor_bytes(t)?;
         if t.ty == GgmlType::F32 && n_in.is_multiple_of(2) && raw.len() == n_in * n_out * 4 {
             let mut bf16 = Vec::with_capacity(n_in * n_out * 2);
-            for c in raw.chunks_exact(4) {
+            for c in raw.as_chunks::<4>().0 {
                 let bits = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                 let b: u16 = if (bits & 0x7fff_ffff) > 0x7f80_0000 {
                     ((bits >> 16) as u16) | 0x0040
@@ -229,12 +229,7 @@ impl QuantWeight {
 
     /// Try to concatenate full 2-D GGUF tensors `names` when they share `n_in` and `GgmlType`.
     /// Returns `Ok(None)` when types differ (heterogeneous mixed-quant layers) or `TLLM_FUSED_PROJ=0`.
-    pub fn try_concat_2d(
-        g: &Gguf,
-        stream: &Arc<CudaStream>,
-        names: &[&str],
-        isq: IsqMode,
-    ) -> Result<Option<Self>> {
+    pub fn try_concat_2d(g: &Gguf, stream: &Arc<CudaStream>, names: &[&str], isq: IsqMode) -> Result<Option<Self>> {
         if names.len() < 2 || std::env::var("TLLM_FUSED_PROJ").is_ok_and(|v| v == "0") {
             return Ok(None);
         }

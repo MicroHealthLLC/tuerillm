@@ -510,12 +510,7 @@ struct NcGpuWorkspace {
 
 impl NcGpuWorkspace {
     /// Estimate total per-GPU VRAM bytes for `NcGpuWorkspace` + `pf_{o,d,lat}_cells` at `rows`.
-    fn estimate_prefill_bytes(
-        cfg: &NemoChonkConfig,
-        layers: &[NcLayer],
-        world: usize,
-        rows: usize,
-    ) -> u64 {
+    fn estimate_prefill_bytes(cfg: &NemoChonkConfig, layers: &[NcLayer], world: usize, rows: usize) -> u64 {
         let r = rows.max(1);
         let h = cfg.hidden.max(1);
         let hc_cnt = cfg.hc_count.max(1);
@@ -564,16 +559,15 @@ impl NcGpuWorkspace {
         let idx_dim = cfg.indexer_dim.max(1);
         let idx_heads = cfg.indexer_heads.max(1);
         let next_s_mult = if fused_hc_enabled() { 0 } else { hc_cnt };
-        let f32_elems = r * (
-            (hc_cnt + next_s_mult + 5 + 2) * h // streams, next_streams?, x0/tmp/read/norm/shortcut, pf_o/pf_d
+        let f32_elems = r
+            * ((hc_cnt + next_s_mult + 5 + 2) * h // streams, next_streams?, x0/tmp/read/norm/shortcut, pf_o/pf_d
             + 3 * lat_dim // acc, recv, pf_lat
             + max_qkvg + max_ab + max_gate
             + 2 * max_q + 2 * max_kv
             + 2 * idx_dim + h + idx_heads * idx_dim + idx_heads
             + 2 * max_ff
             + n_exp + lat_dim + max_lat_sh + h
-            + top_k
-        );
+            + top_k);
         // Add ~32 MiB slack for fixed-size scratch (`moe_inter`, `btable_dev`, `idx_scores`, etc.).
         (f32_elems as u64) * 4 + (32 << 20)
     }
@@ -805,8 +799,7 @@ fn nc_graph_enabled() -> bool {
 /// `TLLM_NC_BATCH_GRAPH=0` disables CUDA-graph replay of the `m = B` batched decode layer loop.
 fn nc_batch_graph_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TLLM_NC_BATCH_GRAPH").map_or(true, |v| v != "0"))
-        && nc_graph_enabled()
+    *ON.get_or_init(|| std::env::var("TLLM_NC_BATCH_GRAPH").map_or(true, |v| v != "0")) && nc_graph_enabled()
 }
 
 /// Set when any rank's capture fails: every rank stops capturing from the next step on, so the
@@ -1137,7 +1130,7 @@ pub struct NemoChonkBackend {
     ws_d_cells: Vec<SyncCell>,
     ws_lat_cells: Vec<SyncCell>,
     pf_cap: usize,
-    pf_ws: Vec<NcGpuWorkspace>,             // persistent prefill workspace `[gpu]` (`<= pf_cap` rows)
+    pf_ws: Vec<NcGpuWorkspace>, // persistent prefill workspace `[gpu]` (`<= pf_cap` rows)
     pf_o_cells: Vec<SyncCell>,
     pf_d_cells: Vec<SyncCell>,
     pf_lat_cells: Vec<SyncCell>,
@@ -1986,7 +1979,7 @@ impl NemoChonkBackend {
         let frac =
             if opts.gpu_memory_fraction > 0.0 { (opts.gpu_memory_fraction as f64).clamp(0.50, 0.98) } else { 0.92 };
         let scratch_reserve: u64 = 1408 << 20; // 1.375 GiB for MoE W8A8 SLICE=2048 scratch + active GDP states
-        // Co-located ranks (`TLLM_NC_TP` test setups) share one device's free memory.
+                                               // Co-located ranks (`TLLM_NC_TP` test setups) share one device's free memory.
         let same_dev = self.tp.ctxs.iter().filter(|c| c.cu_device() == self.tp.ctxs[0].cu_device()).count().max(1);
 
         // Pre-allocate persistent prefill workspace + SyncCells BEFORE sizing the KV pool so the
@@ -2027,8 +2020,7 @@ impl NemoChonkBackend {
                     1024
                 }
             };
-            let est_mib =
-                NcGpuWorkspace::estimate_prefill_bytes(&self.cfg, &self.layers[0], self.world, cap) >> 20;
+            let est_mib = NcGpuWorkspace::estimate_prefill_bytes(&self.cfg, &self.layers[0], self.world, cap) >> 20;
             let lat_dim_pf = self.cfg.moe_latent_size.max(self.cfg.hidden);
             let n_lin_pf = self.linear_conv_dims.len();
             let mut pf_ws = Vec::with_capacity(self.world);
@@ -4546,632 +4538,599 @@ impl NemoChonkBackend {
         let ov_prefill_only = !matches!(head_mode, HeadMode::AllFull | HeadMode::AllGreedy);
 
         let step_res: Result<Vec<WorkerItemRes>> = self.tp.parallel_for(|gi| -> Result<WorkerItemRes> {
-                        unsafe {
-                            let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
-                        }
-                        // SAFETY: each concurrent worker rank `gi` owns its disjoint slot.
-                        let kv_g = unsafe { kv_dm.get(gi) };
-                        let idx_g = unsafe { idx_dm.get(gi) };
-                        let ws_persist = unsafe { ws_dm.get(gi) };
-                        let st_g = unsafe { st_dm.get(gi) };
-                        let k_g = &kernels_ref[gi];
-                        let s_g = &streams_ref[gi];
-                        let emb_g = &embd_ref[embd_idx_ref[gi]];
-                        let layers_g = &layers_ref[gi];
-                        let ones_hv = &ones_hv_ref[gi];
-                        np_start(gi == 0, s_g);
+            unsafe {
+                let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
+            }
+            // SAFETY: each concurrent worker rank `gi` owns its disjoint slot.
+            let kv_g = unsafe { kv_dm.get(gi) };
+            let idx_g = unsafe { idx_dm.get(gi) };
+            let ws_persist = unsafe { ws_dm.get(gi) };
+            let st_g = unsafe { st_dm.get(gi) };
+            let k_g = &kernels_ref[gi];
+            let s_g = &streams_ref[gi];
+            let emb_g = &embd_ref[embd_idx_ref[gi]];
+            let layers_g = &layers_ref[gi];
+            let ones_hv = &ones_hv_ref[gi];
+            np_start(gi == 0, s_g);
 
-                        let mut overflow_ws = if t_n > ws_persist.cap_rows {
-                            Some(NcGpuWorkspace::allocate(
+            let mut overflow_ws = if t_n > ws_persist.cap_rows {
+                Some(NcGpuWorkspace::allocate(s_g, cfg_ref, layers_g, world, vocab_sh, n_lin, t_n, ov_prefill_only)?)
+            } else {
+                None
+            };
+            let ws: &mut NcGpuWorkspace = overflow_ws.as_mut().unwrap_or(ws_persist);
+
+            ws.pinned.upload_async(s_g, &it.tokens, &mut ws.ids.slice_mut(0..t_n))?;
+            if !cos_ref.is_empty() {
+                ws.pinned.upload_async(s_g, cos_ref, &mut ws.cos_dev.slice_mut(0..cos_ref.len()))?;
+                ws.pinned.upload_async(s_g, sin_ref, &mut ws.sin_dev.slice_mut(0..sin_ref.len()))?;
+            }
+            ws.pinned.upload_async(s_g, slots_ref, &mut ws.slots_dev.slice_mut(0..t_n))?;
+            if btable_ref.len() > ws.btable_dev.len() {
+                ws.btable_dev = s_g.alloc_zeros::<u32>(btable_ref.len().next_power_of_two())?;
+            }
+            ws.pinned.upload_async(s_g, btable_ref, &mut ws.btable_dev.slice_mut(0..btable_ref.len()))?;
+            if t_n == 1 {
+                ws.pinned.upload_async(s_g, sl1_ref, &mut ws.seq_lens_dev.slice_mut(0..1))?;
+            }
+
+            emb_g.gather(k_g, &mut ws.x0, &ws.ids, m)?;
+            for (off, emb_ov) in &it.embed_overrides {
+                if *off < t_n && emb_ov.len() == h {
+                    ws.pinned.upload_async(s_g, emb_ov.as_slice(), &mut ws.x0.slice_mut(off * h..(off + 1) * h))?;
+                }
+            }
+
+            // The layer loop, run eagerly on the main stream or captured into this GPU's
+            // single-token decode graph (`graph = true`, see `NcDecodeGraphs`).
+            let run_layers = |k_g: &Kernels,
+                              s_g: &Arc<CudaStream>,
+                              graph: bool,
+                              ws: &mut NcGpuWorkspace,
+                              kv_g: &mut PagedKvPool,
+                              idx_g: &mut Vec<CudaSlice<u8>>,
+                              st_g: &mut GpuSeqLinearState|
+             -> Result<()> {
+                for sc_buf in ws.streams.iter_mut().take(hc_cnt) {
+                    s_g.memcpy_dtod(&ws.x0.slice(0..t_n * h), &mut sc_buf.slice_mut(0..t_n * h))?;
+                }
+                for slot_l in ws.dsa_sel_lens.iter_mut().take(t_n) {
+                    *slot_l = None;
+                }
+                ws.dsa_rows.ready = false;
+
+                np_mark(s_g, NP_PRE);
+                for (il, lw) in layers_g.iter().enumerate() {
+                    // Capture MoE shortcut BEFORE attention writes into `streams` (`shortcut_moe_pos1 = true`)!
+                    let has_shortcut = if let NcFfn::Moe { hc_moe_read: Some(mr), pre_exp_norm: Some(pn), .. } = &lw.ffn
+                    {
+                        wide_read_norm_gpu(
+                            k_g,
+                            s_g,
+                            &ws.streams,
+                            mr,
+                            &mut ws.read_buf,
+                            &mut ws.tmp,
+                            &mut ws.shortcut_buf,
+                            pn,
+                            cfg_ref.eps,
+                            t_n,
+                            h,
+                        )?;
+                        true
+                    } else {
+                        false
+                    };
+
+                    wide_read_norm_gpu(
+                        k_g,
+                        s_g,
+                        &ws.streams,
+                        &lw.hc_attn.read,
+                        &mut ws.read_buf,
+                        &mut ws.tmp,
+                        &mut ws.normed,
+                        &lw.mixer_norm,
+                        cfg_ref.eps,
+                        t_n,
+                        h,
+                    )?;
+                    let normed_act =
+                        if t_n == 1 { quantize_act_row(k_g, s_g, &mut ws.act_norm, &ws.normed, h)? } else { None };
+
+                    np_mark(s_g, NP_HC_READ);
+                    let o_part = unsafe { &mut *o_cells_ref[gi].get() };
+                    let swa = cfg_ref.is_swa.get(il).copied().unwrap_or(false);
+                    let mix_sec = if matches!(lw.mixer, NcMixer::Attention { .. }) { NP_DSA } else { NP_GDP };
+                    match &lw.mixer {
+                        NcMixer::Gdp {
+                            linear_slot,
+                            nh_sh,
+                            num_hh,
+                            head_k,
+                            head_v,
+                            wqkv_gate,
+                            w_ab,
+                            conv_w,
+                            conv_b,
+                            a_neg_exp_dev,
+                            dt_bias_dev,
+                            ssm_norm,
+                            wo,
+                        } => {
+                            exec_gdp_tokens(
+                                k_g,
                                 s_g,
                                 cfg_ref,
-                                layers_g,
-                                world,
-                                vocab_sh,
-                                n_lin,
-                                t_n,
-                                ov_prefill_only,
-                            )?)
-                        } else {
-                            None
-                        };
-                        let ws: &mut NcGpuWorkspace = overflow_ws.as_mut().unwrap_or(ws_persist);
-
-                        ws.pinned.upload_async(s_g, &it.tokens, &mut ws.ids.slice_mut(0..t_n))?;
-                        if !cos_ref.is_empty() {
-                            ws.pinned.upload_async(s_g, cos_ref, &mut ws.cos_dev.slice_mut(0..cos_ref.len()))?;
-                            ws.pinned.upload_async(s_g, sin_ref, &mut ws.sin_dev.slice_mut(0..sin_ref.len()))?;
-                        }
-                        ws.pinned.upload_async(s_g, slots_ref, &mut ws.slots_dev.slice_mut(0..t_n))?;
-                        if btable_ref.len() > ws.btable_dev.len() {
-                            ws.btable_dev = s_g.alloc_zeros::<u32>(btable_ref.len().next_power_of_two())?;
-                        }
-                        ws.pinned.upload_async(s_g, btable_ref, &mut ws.btable_dev.slice_mut(0..btable_ref.len()))?;
-                        if t_n == 1 {
-                            ws.pinned.upload_async(s_g, sl1_ref, &mut ws.seq_lens_dev.slice_mut(0..1))?;
-                        }
-
-                        emb_g.gather(k_g, &mut ws.x0, &ws.ids, m)?;
-                        for (off, emb_ov) in &it.embed_overrides {
-                            if *off < t_n && emb_ov.len() == h {
-                                ws.pinned.upload_async(
-                                    s_g,
-                                    emb_ov.as_slice(),
-                                    &mut ws.x0.slice_mut(off * h..(off + 1) * h),
-                                )?;
-                            }
-                        }
-
-                        // The layer loop, run eagerly on the main stream or captured into this GPU's
-                        // single-token decode graph (`graph = true`, see `NcDecodeGraphs`).
-                        let run_layers = |k_g: &Kernels,
-                                          s_g: &Arc<CudaStream>,
-                                          graph: bool,
-                                          ws: &mut NcGpuWorkspace,
-                                          kv_g: &mut PagedKvPool,
-                                          idx_g: &mut Vec<CudaSlice<u8>>,
-                                          st_g: &mut GpuSeqLinearState|
-                         -> Result<()> {
-                        for sc_buf in ws.streams.iter_mut().take(hc_cnt) {
-                            s_g.memcpy_dtod(&ws.x0.slice(0..t_n * h), &mut sc_buf.slice_mut(0..t_n * h))?;
-                        }
-                        for slot_l in ws.dsa_sel_lens.iter_mut().take(t_n) {
-                            *slot_l = None;
-                        }
-                        ws.dsa_rows.ready = false;
-
-                        np_mark(s_g, NP_PRE);
-                        for (il, lw) in layers_g.iter().enumerate() {
-                            // Capture MoE shortcut BEFORE attention writes into `streams` (`shortcut_moe_pos1 = true`)!
-                            let has_shortcut =
-                                if let NcFfn::Moe { hc_moe_read: Some(mr), pre_exp_norm: Some(pn), .. } = &lw.ffn {
-                                    wide_read_norm_gpu(
-                                        k_g,
-                                        s_g,
-                                        &ws.streams,
-                                        mr,
-                                        &mut ws.read_buf,
-                                        &mut ws.tmp,
-                                        &mut ws.shortcut_buf,
-                                        pn,
-                                        cfg_ref.eps,
-                                        t_n,
-                                        h,
-                                    )?;
-                                    true
+                                ones_hv,
+                                if t_n == 1 {
+                                    &ws.batch_conv_ptrs[*linear_slot]
                                 } else {
-                                    false
-                                };
+                                    &st_g.conv_ptr_devs[*linear_slot]
+                                },
+                                if t_n == 1 {
+                                    &ws.batch_delta_ptrs[*linear_slot]
+                                } else {
+                                    &st_g.delta_ptr_devs[*linear_slot]
+                                },
+                                false,
+                                *nh_sh,
+                                *num_hh,
+                                *head_k,
+                                *head_v,
+                                wqkv_gate,
+                                w_ab,
+                                conv_w.as_ref(),
+                                conv_b.as_ref(),
+                                a_neg_exp_dev,
+                                dt_bias_dev,
+                                ssm_norm.as_ref(),
+                                wo,
+                                &ws.normed,
+                                normed_act,
+                                &mut ws.gdp_qkvg,
+                                &mut ws.gdp_ab,
+                                &mut ws.gdp_vout,
+                                &mut ws.gdp_scratch,
+                                &mut ws.act_a,
+                                o_part,
+                                t_n,
+                            )?;
+                        }
+                        NcMixer::LinearFallback {
+                            linear_slot,
+                            nh_sh,
+                            in_proj,
+                            conv_w,
+                            conv_b,
+                            a_neg_exp,
+                            dt_bias,
+                            norm_w,
+                            out_proj,
+                        } => {
+                            exec_linear_fallback(
+                                k_g,
+                                s_g,
+                                cfg_ref,
+                                st_g,
+                                *linear_slot,
+                                *nh_sh,
+                                in_proj,
+                                conv_w.as_ref(),
+                                conv_b.as_ref(),
+                                a_neg_exp,
+                                dt_bias,
+                                norm_w.as_ref(),
+                                out_proj,
+                                &ws.normed,
+                                o_part,
+                                t_n,
+                            )?;
+                        }
+                        NcMixer::Attention { attn_slot, nqh_sh, nkvh_sh, wq, wk, wv, wo, q_norm, k_norm, indexer } => {
+                            exec_dsa_attention_single(
+                                k_g,
+                                s_g,
+                                cfg_ref,
+                                kv_g,
+                                idx_g,
+                                *attn_slot,
+                                *nqh_sh,
+                                *nkvh_sh,
+                                wq,
+                                wk,
+                                wv,
+                                wo,
+                                q_norm.as_ref(),
+                                k_norm.as_ref(),
+                                indexer.as_ref(),
+                                swa,
+                                &ws.normed,
+                                normed_act,
+                                &mut ws.attn_q,
+                                &mut ws.attn_k,
+                                &mut ws.attn_v,
+                                &mut ws.attn_out,
+                                &mut ws.cos_dev,
+                                &mut ws.sin_dev,
+                                &mut ws.slots_dev,
+                                &mut ws.seq_lens_dev,
+                                &mut ws.btable_dev,
+                                &mut ws.idx_k_raw,
+                                &mut ws.idx_k_norm,
+                                &mut ws.idx_q_in,
+                                &mut ws.idx_q_all,
+                                &mut ws.idx_w_dev,
+                                &mut ws.idx_scores,
+                                &mut ws.dsa_sel_bufs,
+                                &mut ws.dsa_sel_lens,
+                                &mut ws.dsa_rows,
+                                &mut ws.q_one,
+                                &mut ws.a_one,
+                                &mut ws.act_a,
+                                o_part,
+                                it.start_pos,
+                                t_n,
+                                btable_ref,
+                            )?;
+                        }
+                    }
+                    np_mark(s_g, mix_sec);
 
+                    nc_all_reduce(
+                        graph,
+                        gi,
+                        world,
+                        k_g,
+                        s_g,
+                        tp_events_ref,
+                        o_cells_ref,
+                        &mut ws.acc,
+                        &mut ws.recv,
+                        (t_n * h) as u32,
+                        barrier_ref,
+                    )?;
+                    let o_reduced = unsafe { &*o_cells_ref[gi].get() };
+                    wide_write_gpu(
+                        k_g,
+                        s_g,
+                        &mut ws.streams,
+                        &mut ws.next_streams,
+                        o_reduced,
+                        &lw.hc_attn,
+                        &mut ws.tmp,
+                        t_n * h,
+                    )?;
+                    np_mark(s_g, NP_MIX_AR);
+
+                    if !matches!(lw.ffn, NcFfn::None) {
+                        if let Some(fnw) = &lw.ffn_norm {
                             wide_read_norm_gpu(
                                 k_g,
                                 s_g,
                                 &ws.streams,
-                                &lw.hc_attn.read,
+                                &lw.hc_ffn.read,
                                 &mut ws.read_buf,
                                 &mut ws.tmp,
                                 &mut ws.normed,
-                                &lw.mixer_norm,
+                                fnw,
                                 cfg_ref.eps,
                                 t_n,
                                 h,
                             )?;
-                            let normed_act = if t_n == 1 {
-                                quantize_act_row(k_g, s_g, &mut ws.act_norm, &ws.normed, h)?
-                            } else {
-                                None
-                            };
-
-                            np_mark(s_g, NP_HC_READ);
-                            let o_part = unsafe { &mut *o_cells_ref[gi].get() };
-                            let swa = cfg_ref.is_swa.get(il).copied().unwrap_or(false);
-                            let mix_sec = if matches!(lw.mixer, NcMixer::Attention { .. }) { NP_DSA } else { NP_GDP };
-                            match &lw.mixer {
-                                NcMixer::Gdp {
-                                    linear_slot,
-                                    nh_sh,
-                                    num_hh,
-                                    head_k,
-                                    head_v,
-                                    wqkv_gate,
-                                    w_ab,
-                                    conv_w,
-                                    conv_b,
-                                    a_neg_exp_dev,
-                                    dt_bias_dev,
-                                    ssm_norm,
-                                    wo,
-                                } => {
-                                    exec_gdp_tokens(
-                                        k_g,
-                                        s_g,
-                                        cfg_ref,
-                                        ones_hv,
-                                        if t_n == 1 {
-                                            &ws.batch_conv_ptrs[*linear_slot]
-                                        } else {
-                                            &st_g.conv_ptr_devs[*linear_slot]
-                                        },
-                                        if t_n == 1 {
-                                            &ws.batch_delta_ptrs[*linear_slot]
-                                        } else {
-                                            &st_g.delta_ptr_devs[*linear_slot]
-                                        },
-                                        false,
-                                        *nh_sh,
-                                        *num_hh,
-                                        *head_k,
-                                        *head_v,
-                                        wqkv_gate,
-                                        w_ab,
-                                        conv_w.as_ref(),
-                                        conv_b.as_ref(),
-                                        a_neg_exp_dev,
-                                        dt_bias_dev,
-                                        ssm_norm.as_ref(),
-                                        wo,
-                                        &ws.normed,
-                                        normed_act,
-                                        &mut ws.gdp_qkvg,
-                                        &mut ws.gdp_ab,
-                                        &mut ws.gdp_vout,
-                                        &mut ws.gdp_scratch,
-                                        &mut ws.act_a,
-                                        o_part,
-                                        t_n,
-                                    )?;
-                                }
-                                NcMixer::LinearFallback {
-                                    linear_slot,
-                                    nh_sh,
-                                    in_proj,
-                                    conv_w,
-                                    conv_b,
-                                    a_neg_exp,
-                                    dt_bias,
-                                    norm_w,
-                                    out_proj,
-                                } => {
-                                    exec_linear_fallback(
-                                        k_g,
-                                        s_g,
-                                        cfg_ref,
-                                        st_g,
-                                        *linear_slot,
-                                        *nh_sh,
-                                        in_proj,
-                                        conv_w.as_ref(),
-                                        conv_b.as_ref(),
-                                        a_neg_exp,
-                                        dt_bias,
-                                        norm_w.as_ref(),
-                                        out_proj,
-                                        &ws.normed,
-                                        o_part,
-                                        t_n,
-                                    )?;
-                                }
-                                NcMixer::Attention {
-                                    attn_slot,
-                                    nqh_sh,
-                                    nkvh_sh,
-                                    wq,
-                                    wk,
-                                    wv,
-                                    wo,
-                                    q_norm,
-                                    k_norm,
-                                    indexer,
-                                } => {
-                                    exec_dsa_attention_single(
-                                        k_g,
-                                        s_g,
-                                        cfg_ref,
-                                        kv_g,
-                                        idx_g,
-                                        *attn_slot,
-                                        *nqh_sh,
-                                        *nkvh_sh,
-                                        wq,
-                                        wk,
-                                        wv,
-                                        wo,
-                                        q_norm.as_ref(),
-                                        k_norm.as_ref(),
-                                        indexer.as_ref(),
-                                        swa,
-                                        &ws.normed,
-                                        normed_act,
-                                        &mut ws.attn_q,
-                                        &mut ws.attn_k,
-                                        &mut ws.attn_v,
-                                        &mut ws.attn_out,
-                                        &mut ws.cos_dev,
-                                        &mut ws.sin_dev,
-                                        &mut ws.slots_dev,
-                                        &mut ws.seq_lens_dev,
-                                        &mut ws.btable_dev,
-                                        &mut ws.idx_k_raw,
-                                        &mut ws.idx_k_norm,
-                                        &mut ws.idx_q_in,
-                                        &mut ws.idx_q_all,
-                                        &mut ws.idx_w_dev,
-                                        &mut ws.idx_scores,
-                                        &mut ws.dsa_sel_bufs,
-                                        &mut ws.dsa_sel_lens,
-                                        &mut ws.dsa_rows,
-                                        &mut ws.q_one,
-                                        &mut ws.a_one,
-                                        &mut ws.act_a,
-                                        o_part,
-                                        it.start_pos,
-                                        t_n,
-                                        btable_ref,
-                                    )?;
-                                }
-                            }
-                            np_mark(s_g, mix_sec);
-
-                            nc_all_reduce(
-                                graph,
-                                gi,
-                                world,
+                        } else {
+                            wide_read_gpu(
                                 k_g,
                                 s_g,
-                                tp_events_ref,
-                                o_cells_ref,
-                                &mut ws.acc,
-                                &mut ws.recv,
-                                (t_n * h) as u32,
-                                barrier_ref,
-                            )?;
-                            let o_reduced = unsafe { &*o_cells_ref[gi].get() };
-                            wide_write_gpu(
-                                k_g,
-                                s_g,
-                                &mut ws.streams,
-                                &mut ws.next_streams,
-                                o_reduced,
-                                &lw.hc_attn,
+                                &ws.streams,
+                                &lw.hc_ffn.read,
+                                &mut ws.read_buf,
                                 &mut ws.tmp,
                                 t_n * h,
                             )?;
-                            np_mark(s_g, NP_MIX_AR);
-
-                            if !matches!(lw.ffn, NcFfn::None) {
-                                if let Some(fnw) = &lw.ffn_norm {
-                                    wide_read_norm_gpu(
-                                        k_g,
-                                        s_g,
-                                        &ws.streams,
-                                        &lw.hc_ffn.read,
-                                        &mut ws.read_buf,
-                                        &mut ws.tmp,
-                                        &mut ws.normed,
-                                        fnw,
-                                        cfg_ref.eps,
-                                        t_n,
-                                        h,
-                                    )?;
-                                } else {
-                                    wide_read_gpu(
-                                        k_g,
-                                        s_g,
-                                        &ws.streams,
-                                        &lw.hc_ffn.read,
-                                        &mut ws.read_buf,
-                                        &mut ws.tmp,
-                                        t_n * h,
-                                    )?;
-                                    s_g.memcpy_dtod(
-                                        &ws.read_buf.slice(0..t_n * h),
-                                        &mut ws.normed.slice_mut(0..t_n * h),
-                                    )?;
-                                }
-                                let sc_ref = if has_shortcut { &ws.shortcut_buf } else { &ws.normed };
-                                let d_part = unsafe { &mut *d_cells_ref[gi].get() };
-                                np_mark(s_g, NP_HC_READ);
-                                exec_ffn_shard(
-                                    gi,
-                                    world,
-                                    k_g,
-                                    s_g,
-                                    tp_events_ref,
-                                    cfg_ref,
-                                    &lw.ffn,
-                                    &ws.normed,
-                                    sc_ref,
-                                    d_part,
-                                    lat_cells_ref,
-                                    &mut ws.acc,
-                                    &mut ws.recv,
-                                    &mut ws.ffn_inter,
-                                    &mut ws.ffn_up,
-                                    &mut ws.moe_r_logits,
-                                    &mut ws.moe_z_lat,
-                                    &mut ws.moe_z_lat_act,
-                                    &mut ws.moe_top_ids,
-                                    &mut ws.moe_top_w,
-                                    &mut ws.moe_exp_counts,
-                                    &mut ws.moe_exp_pairs,
-                                    &mut ws.moe_active,
-                                    &mut ws.moe_n_active,
-                                    &mut ws.moe_inter,
-                                    &mut ws.moe_inter_act,
-                                    &mut ws.moe_lat_slice,
-                                    &mut ws.moe_routed_part,
-                                    &mut ws.act_a,
-                                    &mut ws.act_b,
-                                    barrier_ref,
-                                    t_n,
-                                    graph,
-                                )?;
-                                nc_all_reduce(
-                                graph,
-                                    gi,
-                                    world,
-                                    k_g,
-                                    s_g,
-                                    tp_events_ref,
-                                    d_cells_ref,
-                                    &mut ws.acc,
-                                    &mut ws.recv,
-                                    (t_n * h) as u32,
-                                    barrier_ref,
-                                )?;
-                                let d_reduced = unsafe { &*d_cells_ref[gi].get() };
-                                wide_write_gpu(
-                                    k_g,
-                                    s_g,
-                                    &mut ws.streams,
-                                    &mut ws.next_streams,
-                                    d_reduced,
-                                    &lw.hc_ffn,
-                                    &mut ws.tmp,
-                                    t_n * h,
-                                )?;
-                                np_mark(s_g, NP_FFN_AR);
-                            }
+                            s_g.memcpy_dtod(&ws.read_buf.slice(0..t_n * h), &mut ws.normed.slice_mut(0..t_n * h))?;
                         }
-                            Ok(())
-                        };
+                        let sc_ref = if has_shortcut { &ws.shortcut_buf } else { &ws.normed };
+                        let d_part = unsafe { &mut *d_cells_ref[gi].get() };
+                        np_mark(s_g, NP_HC_READ);
+                        exec_ffn_shard(
+                            gi,
+                            world,
+                            k_g,
+                            s_g,
+                            tp_events_ref,
+                            cfg_ref,
+                            &lw.ffn,
+                            &ws.normed,
+                            sc_ref,
+                            d_part,
+                            lat_cells_ref,
+                            &mut ws.acc,
+                            &mut ws.recv,
+                            &mut ws.ffn_inter,
+                            &mut ws.ffn_up,
+                            &mut ws.moe_r_logits,
+                            &mut ws.moe_z_lat,
+                            &mut ws.moe_z_lat_act,
+                            &mut ws.moe_top_ids,
+                            &mut ws.moe_top_w,
+                            &mut ws.moe_exp_counts,
+                            &mut ws.moe_exp_pairs,
+                            &mut ws.moe_active,
+                            &mut ws.moe_n_active,
+                            &mut ws.moe_inter,
+                            &mut ws.moe_inter_act,
+                            &mut ws.moe_lat_slice,
+                            &mut ws.moe_routed_part,
+                            &mut ws.act_a,
+                            &mut ws.act_b,
+                            barrier_ref,
+                            t_n,
+                            graph,
+                        )?;
+                        nc_all_reduce(
+                            graph,
+                            gi,
+                            world,
+                            k_g,
+                            s_g,
+                            tp_events_ref,
+                            d_cells_ref,
+                            &mut ws.acc,
+                            &mut ws.recv,
+                            (t_n * h) as u32,
+                            barrier_ref,
+                        )?;
+                        let d_reduced = unsafe { &*d_cells_ref[gi].get() };
+                        wide_write_gpu(
+                            k_g,
+                            s_g,
+                            &mut ws.streams,
+                            &mut ws.next_streams,
+                            d_reduced,
+                            &lw.hc_ffn,
+                            &mut ws.tmp,
+                            t_n * h,
+                        )?;
+                        np_mark(s_g, NP_FFN_AR);
+                    }
+                }
+                Ok(())
+            };
 
-                        if t_n == 1 {
-                            // Single-token GDP reads its state pointers from the workspace's fixed
-                            // tables (graph-replayable); re-upload only when the sequence changes.
-                            let mut want = Vec::with_capacity(2 * n_lin);
-                            for sl in 0..n_lin {
-                                want.push(dev_addr_f32(s_g, &st_g.conv_states[sl]));
-                                want.push(dev_addr_f32(s_g, &st_g.delta_states[sl]));
+            if t_n == 1 {
+                // Single-token GDP reads its state pointers from the workspace's fixed
+                // tables (graph-replayable); re-upload only when the sequence changes.
+                let mut want = Vec::with_capacity(2 * n_lin);
+                for sl in 0..n_lin {
+                    want.push(dev_addr_f32(s_g, &st_g.conv_states[sl]));
+                    want.push(dev_addr_f32(s_g, &st_g.delta_states[sl]));
+                }
+                if ws.single_ptrs != want {
+                    ws.batch_ptrs.clear();
+                    for sl in 0..n_lin {
+                        ws.pinned.upload_async(
+                            s_g,
+                            &want[2 * sl..2 * sl + 1],
+                            &mut ws.batch_conv_ptrs[sl].slice_mut(0..1),
+                        )?;
+                        ws.pinned.upload_async(
+                            s_g,
+                            &want[2 * sl + 1..2 * sl + 2],
+                            &mut ws.batch_delta_ptrs[sl].slice_mut(0..1),
+                        )?;
+                    }
+                    ws.single_ptrs = want;
+                }
+            }
+            let key = (t_n == 1 && nc_graph_enabled() && fused_hc_enabled() && !nc_prof_enabled())
+                .then(|| nc_graph_key(cfg_ref, layers_g, it.start_pos + 1, btable_ref.len(), kv_g.block_size));
+            let mut cap = if key.is_some() { ws.graph.take() } else { None };
+            let mut ran = false;
+            if let (Some(cg), Some(key)) = (cap.as_mut(), key) {
+                let fp = nc_graph_fingerprint(ws, kv_g, idx_g);
+                if fp != cg.fingerprint {
+                    cg.graphs.clear();
+                    cg.warm.clear();
+                    cg.batch_graphs.clear();
+                    cg.batch_warm.clear();
+                    cg.fingerprint = fp;
+                }
+                let mut failed = false;
+                if !cg.graphs.contains_key(&key) && cg.warm.contains(&key) {
+                    cg.s.join(s_g)?;
+                    cg.s.begin_capture(cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+                    let r = run_layers(&cg.k, &cg.s, true, ws, kv_g, idx_g, st_g);
+                    let g = cg.s.end_capture(cu::CUgraphInstantiate_flags(0));
+                    let g = match g {
+                        Ok(Some(g)) => g.upload().map(|()| Some(g)),
+                        other => other,
+                    };
+                    if world > 1 {
+                        // Ranks capture on the same step (identical launch sequence).
+                        // Hold every rank until all graphs are instantiated and
+                        // uploaded: a peer already spinning in a replayed all-reduce
+                        // must not wait on a rank whose upload needs its device idle
+                        // (co-located ranks share one device).
+                        barrier_ref.wait();
+                    }
+                    match (r, g) {
+                        (Ok(()), Ok(Some(g))) => {
+                            let mut n_nodes = 0usize;
+                            unsafe {
+                                let _ = cu::cuGraphGetNodes(g.cu_graph(), std::ptr::null_mut(), &mut n_nodes);
                             }
-                            if ws.single_ptrs != want {
-                                ws.batch_ptrs.clear();
-                                for sl in 0..n_lin {
-                                    ws.pinned.upload_async(
-                                        s_g,
-                                        &want[2 * sl..2 * sl + 1],
-                                        &mut ws.batch_conv_ptrs[sl].slice_mut(0..1),
-                                    )?;
-                                    ws.pinned.upload_async(
-                                        s_g,
-                                        &want[2 * sl + 1..2 * sl + 2],
-                                        &mut ws.batch_delta_ptrs[sl].slice_mut(0..1),
-                                    )?;
-                                }
-                                ws.single_ptrs = want;
-                            }
-                        }
-                        let key = (t_n == 1 && nc_graph_enabled() && fused_hc_enabled() && !nc_prof_enabled())
-                            .then(|| nc_graph_key(cfg_ref, layers_g, it.start_pos + 1, btable_ref.len(), kv_g.block_size));
-                        let mut cap = if key.is_some() { ws.graph.take() } else { None };
-                        let mut ran = false;
-                        if let (Some(cg), Some(key)) = (cap.as_mut(), key) {
-                            let fp = nc_graph_fingerprint(ws, kv_g, idx_g);
-                            if fp != cg.fingerprint {
-                                cg.graphs.clear();
-                                cg.warm.clear();
-                                cg.batch_graphs.clear();
-                                cg.batch_warm.clear();
-                                cg.fingerprint = fp;
-                            }
-                            let mut failed = false;
-                            if !cg.graphs.contains_key(&key) && cg.warm.contains(&key) {
-                                cg.s.join(s_g)?;
-                                cg.s.begin_capture(cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
-                                let r = run_layers(&cg.k, &cg.s, true, ws, kv_g, idx_g, st_g);
-                                let g = cg.s.end_capture(cu::CUgraphInstantiate_flags(0));
-                                let g = match g {
-                                    Ok(Some(g)) => g.upload().map(|()| Some(g)),
-                                    other => other,
-                                };
-                                if world > 1 {
-                                    // Ranks capture on the same step (identical launch sequence).
-                                    // Hold every rank until all graphs are instantiated and
-                                    // uploaded: a peer already spinning in a replayed all-reduce
-                                    // must not wait on a rank whose upload needs its device idle
-                                    // (co-located ranks share one device).
-                                    barrier_ref.wait();
-                                }
-                                match (r, g) {
-                                    (Ok(()), Ok(Some(g))) => {
-                                        let mut n_nodes = 0usize;
-                                        unsafe {
-                                            let _ = cu::cuGraphGetNodes(g.cu_graph(), std::ptr::null_mut(), &mut n_nodes);
-                                        }
-                                        cg.last_nodes = n_nodes;
-                                        if gi == 0 {
-                                            tracing::info!(
-                                                "NemoChonk decode graph captured: key {key:?}, {n_nodes} nodes \
+                            cg.last_nodes = n_nodes;
+                            if gi == 0 {
+                                tracing::info!(
+                                    "NemoChonk decode graph captured: key {key:?}, {n_nodes} nodes \
                                                  (kernels + memcpys per token per GPU), {} cached",
-                                                cg.graphs.len() + 1
-                                            );
-                                        }
-                                        cg.graphs.insert(key, SendGraph(g));
-                                    }
-                                    (r, g) => {
-                                        tracing::warn!(
-                                            gpu = gi,
-                                            layers = ?r.err(),
-                                            capture = ?g.err(),
-                                            "NemoChonk decode graph capture failed; all GPUs fall back to eager launches"
-                                        );
-                                        NC_GRAPH_BROKEN.store(true, std::sync::atomic::Ordering::Relaxed);
-                                        failed = true;
-                                    }
-                                }
+                                    cg.graphs.len() + 1
+                                );
                             }
-                            if failed {
-                                cap = None;
-                            } else if let Some(g) = cg.graphs.get(&key) {
-                                // Launch straight onto the worker stream (no cross-stream event
-                                // hand-off): a blocked event wait on one rank's stream can alias a
-                                // hardware queue with a co-located peer's graph and deadlock the
-                                // spin all-reduce.
-                                unsafe { cu::cuGraphLaunch(g.0.cu_graph_exec(), s_g.cu_stream()) }.result()?;
-                                ran = true;
-                            }
+                            cg.graphs.insert(key, SendGraph(g));
                         }
-                        if !ran {
-                            run_layers(k_g, s_g, false, ws, kv_g, idx_g, st_g)?;
-                            if let (Some(cg), Some(key)) = (cap.as_mut(), key) {
-                                // Lazily grown scratch is now sized for this key: capture next time.
-                                let fp = nc_graph_fingerprint(ws, kv_g, idx_g);
-                                if fp != cg.fingerprint {
-                                    cg.graphs.clear();
-                                    cg.warm.clear();
-                                    cg.batch_graphs.clear();
-                                    cg.batch_warm.clear();
-                                    cg.fingerprint = fp;
-                                }
-                                cg.warm.insert(key);
-                            }
+                        (r, g) => {
+                            tracing::warn!(
+                                gpu = gi,
+                                layers = ?r.err(),
+                                capture = ?g.err(),
+                                "NemoChonk decode graph capture failed; all GPUs fall back to eager launches"
+                            );
+                            NC_GRAPH_BROKEN.store(true, std::sync::atomic::Ordering::Relaxed);
+                            failed = true;
                         }
-                        if key.is_some() {
-                            ws.graph = cap;
-                        }
+                    }
+                }
+                if failed {
+                    cap = None;
+                } else if let Some(g) = cg.graphs.get(&key) {
+                    // Launch straight onto the worker stream (no cross-stream event
+                    // hand-off): a blocked event wait on one rank's stream can alias a
+                    // hardware queue with a co-located peer's graph and deadlock the
+                    // spin all-reduce.
+                    unsafe { cu::cuGraphLaunch(g.0.cu_graph_exec(), s_g.cu_stream()) }.result()?;
+                    ran = true;
+                }
+            }
+            if !ran {
+                run_layers(k_g, s_g, false, ws, kv_g, idx_g, st_g)?;
+                if let (Some(cg), Some(key)) = (cap.as_mut(), key) {
+                    // Lazily grown scratch is now sized for this key: capture next time.
+                    let fp = nc_graph_fingerprint(ws, kv_g, idx_g);
+                    if fp != cg.fingerprint {
+                        cg.graphs.clear();
+                        cg.warm.clear();
+                        cg.batch_graphs.clear();
+                        cg.batch_warm.clear();
+                        cg.fingerprint = fp;
+                    }
+                    cg.warm.insert(key);
+                }
+            }
+            if key.is_some() {
+                ws.graph = cap;
+            }
 
-                        st_g.pos = it.start_pos + t_n;
+            st_g.pos = it.start_pos + t_n;
 
-                        if head_mode == HeadMode::None {
-                            s_g.synchronize()?;
-                            np_finish(t_n, "item");
-                            return Ok((WorkerHeadOut::None, Vec::new()));
-                        }
+            if head_mode == HeadMode::None {
+                s_g.synchronize()?;
+                np_finish(t_n, "item");
+                return Ok((WorkerHeadOut::None, Vec::new()));
+            }
 
-                        let mut captured_h0 = Vec::new();
-                        let head_out = match head_mode {
-                            HeadMode::None => unreachable!(),
-                            HeadMode::AllFull | HeadMode::AllGreedy => {
-                                wide_read_norm_gpu(
-                                    k_g,
-                                    s_g,
-                                    &ws.streams,
-                                    hc_head_ref,
-                                    &mut ws.read_buf,
-                                    &mut ws.tmp,
-                                    &mut ws.normed,
-                                    &out_norm_ref[gi],
-                                    cfg_ref.eps,
-                                    t_n,
-                                    h,
-                                )?;
-                                if gi == 0 && capture_mtp {
-                                    let host_all = s_g.clone_dtoh(&ws.read_buf.slice(0..t_n * h))?;
-                                    captured_h0 = (0..t_n).map(|ti| host_all[ti * h..(ti + 1) * h].to_vec()).collect();
-                                }
-                                let lm_act = if t_n == 1 && out_w_ref[gi].uses_dp4a() {
-                                    quantize_act_row(k_g, s_g, &mut ws.act_norm, &ws.normed, h)?
-                                } else {
-                                    None
-                                };
-                                out_w_ref[gi].matmul(k_g, &mut ws.logits, &ws.normed, lm_act, m)?;
-                                if (cfg_ref.logit_scale - 1.0).abs() > f32::EPSILON {
-                                    k_g.scale(&mut ws.logits, cfg_ref.logit_scale, (t_n * vocab_sh) as u32)?;
-                                }
-                                if cfg_ref.final_softcap > 0.0 {
-                                    k_g.softcap(&mut ws.logits, cfg_ref.final_softcap, (t_n * vocab_sh) as u32)?;
-                                }
-                                if head_mode == HeadMode::AllGreedy {
-                                    k_g.argmax_rows_val(
-                                        &mut ws.best_ids,
-                                        Some(&mut ws.best_vals),
-                                        &ws.logits,
-                                        m,
-                                        vocab_sh as u32,
-                                        (gi * vocab_sh) as u32,
-                                    )?;
-                                    let gids = s_g.clone_dtoh(&ws.best_ids.slice(0..t_n))?;
-                                    let vals = s_g.clone_dtoh(&ws.best_vals.slice(0..t_n))?;
-                                    WorkerHeadOut::GreedyShard(
-                                        (0..t_n).map(|ri| (gids[ri], vals[ri])).collect(),
-                                    )
-                                } else {
-                                    let part = s_g.clone_dtoh(&ws.logits.slice(0..t_n * vocab_sh))?;
-                                    WorkerHeadOut::LogitShard { rows: t_n, data: part }
-                                }
-                            }
-                            HeadMode::LastFull | HeadMode::LastGreedy => {
-                                if gi == 0 && capture_mtp {
-                                    let tail_n = t_n.min(MTP_TAIL_WARMUP).min(ws.last_x.len() / h.max(1)).max(1);
-                                    let tail_off = (t_n - tail_n) * h;
-                                    wide_read_range_gpu(
-                                        k_g,
-                                        s_g,
-                                        &ws.streams,
-                                        hc_head_ref,
-                                        &mut ws.last_x,
-                                        &mut ws.last_tmp,
-                                        tail_off,
-                                        tail_n * h,
-                                    )?;
-                                    let host_tail = s_g.clone_dtoh(&ws.last_x.slice(0..tail_n * h))?;
-                                    captured_h0 =
-                                        (0..tail_n).map(|ti| host_tail[ti * h..(ti + 1) * h].to_vec()).collect();
-                                }
-                                wide_read_range_gpu(
-                                    k_g,
-                                    s_g,
-                                    &ws.streams,
-                                    hc_head_ref,
-                                    &mut ws.last_x,
-                                    &mut ws.last_tmp,
-                                    (t_n - 1) * h,
-                                    h,
-                                )?;
-                                k_g.rms_norm(&mut ws.last_n, &ws.last_x, &out_norm_ref[gi], cfg_ref.eps, 1, hu)?;
-                                let lm_act = if out_w_ref[gi].uses_dp4a() {
-                                    quantize_act_row(k_g, s_g, &mut ws.act_norm, &ws.last_n, h)?
-                                } else {
-                                    None
-                                };
-                                out_w_ref[gi].matmul(k_g, &mut ws.logits, &ws.last_n, lm_act, 1)?;
-                                if (cfg_ref.logit_scale - 1.0).abs() > f32::EPSILON {
-                                    k_g.scale(&mut ws.logits, cfg_ref.logit_scale, vocab_sh as u32)?;
-                                }
-                                if cfg_ref.final_softcap > 0.0 {
-                                    k_g.softcap(&mut ws.logits, cfg_ref.final_softcap, vocab_sh as u32)?;
-                                }
-                                if head_mode == HeadMode::LastGreedy {
-                                    k_g.argmax_rows_val(
-                                        &mut ws.best_ids,
-                                        Some(&mut ws.best_vals),
-                                        &ws.logits,
-                                        1,
-                                        vocab_sh as u32,
-                                        (gi * vocab_sh) as u32,
-                                    )?;
-                                    let gid = s_g.clone_dtoh(&ws.best_ids.slice(0..1))?[0];
-                                    let val = s_g.clone_dtoh(&ws.best_vals.slice(0..1))?[0];
-                                    WorkerHeadOut::GreedyShard(vec![(gid, val)])
-                                } else {
-                                    let part = s_g.clone_dtoh(&ws.logits.slice(0..vocab_sh))?;
-                                    WorkerHeadOut::LogitShard { rows: 1, data: part }
-                                }
-                            }
-                        };
-                        np_mark(s_g, NP_HEAD);
-                        np_finish(t_n, "item");
-                        Ok((head_out, captured_h0))
+            let mut captured_h0 = Vec::new();
+            let head_out = match head_mode {
+                HeadMode::None => unreachable!(),
+                HeadMode::AllFull | HeadMode::AllGreedy => {
+                    wide_read_norm_gpu(
+                        k_g,
+                        s_g,
+                        &ws.streams,
+                        hc_head_ref,
+                        &mut ws.read_buf,
+                        &mut ws.tmp,
+                        &mut ws.normed,
+                        &out_norm_ref[gi],
+                        cfg_ref.eps,
+                        t_n,
+                        h,
+                    )?;
+                    if gi == 0 && capture_mtp {
+                        let host_all = s_g.clone_dtoh(&ws.read_buf.slice(0..t_n * h))?;
+                        captured_h0 = (0..t_n).map(|ti| host_all[ti * h..(ti + 1) * h].to_vec()).collect();
+                    }
+                    let lm_act = if t_n == 1 && out_w_ref[gi].uses_dp4a() {
+                        quantize_act_row(k_g, s_g, &mut ws.act_norm, &ws.normed, h)?
+                    } else {
+                        None
+                    };
+                    out_w_ref[gi].matmul(k_g, &mut ws.logits, &ws.normed, lm_act, m)?;
+                    if (cfg_ref.logit_scale - 1.0).abs() > f32::EPSILON {
+                        k_g.scale(&mut ws.logits, cfg_ref.logit_scale, (t_n * vocab_sh) as u32)?;
+                    }
+                    if cfg_ref.final_softcap > 0.0 {
+                        k_g.softcap(&mut ws.logits, cfg_ref.final_softcap, (t_n * vocab_sh) as u32)?;
+                    }
+                    if head_mode == HeadMode::AllGreedy {
+                        k_g.argmax_rows_val(
+                            &mut ws.best_ids,
+                            Some(&mut ws.best_vals),
+                            &ws.logits,
+                            m,
+                            vocab_sh as u32,
+                            (gi * vocab_sh) as u32,
+                        )?;
+                        let gids = s_g.clone_dtoh(&ws.best_ids.slice(0..t_n))?;
+                        let vals = s_g.clone_dtoh(&ws.best_vals.slice(0..t_n))?;
+                        WorkerHeadOut::GreedyShard((0..t_n).map(|ri| (gids[ri], vals[ri])).collect())
+                    } else {
+                        let part = s_g.clone_dtoh(&ws.logits.slice(0..t_n * vocab_sh))?;
+                        WorkerHeadOut::LogitShard { rows: t_n, data: part }
+                    }
+                }
+                HeadMode::LastFull | HeadMode::LastGreedy => {
+                    if gi == 0 && capture_mtp {
+                        let tail_n = t_n.min(MTP_TAIL_WARMUP).min(ws.last_x.len() / h.max(1)).max(1);
+                        let tail_off = (t_n - tail_n) * h;
+                        wide_read_range_gpu(
+                            k_g,
+                            s_g,
+                            &ws.streams,
+                            hc_head_ref,
+                            &mut ws.last_x,
+                            &mut ws.last_tmp,
+                            tail_off,
+                            tail_n * h,
+                        )?;
+                        let host_tail = s_g.clone_dtoh(&ws.last_x.slice(0..tail_n * h))?;
+                        captured_h0 = (0..tail_n).map(|ti| host_tail[ti * h..(ti + 1) * h].to_vec()).collect();
+                    }
+                    wide_read_range_gpu(
+                        k_g,
+                        s_g,
+                        &ws.streams,
+                        hc_head_ref,
+                        &mut ws.last_x,
+                        &mut ws.last_tmp,
+                        (t_n - 1) * h,
+                        h,
+                    )?;
+                    k_g.rms_norm(&mut ws.last_n, &ws.last_x, &out_norm_ref[gi], cfg_ref.eps, 1, hu)?;
+                    let lm_act = if out_w_ref[gi].uses_dp4a() {
+                        quantize_act_row(k_g, s_g, &mut ws.act_norm, &ws.last_n, h)?
+                    } else {
+                        None
+                    };
+                    out_w_ref[gi].matmul(k_g, &mut ws.logits, &ws.last_n, lm_act, 1)?;
+                    if (cfg_ref.logit_scale - 1.0).abs() > f32::EPSILON {
+                        k_g.scale(&mut ws.logits, cfg_ref.logit_scale, vocab_sh as u32)?;
+                    }
+                    if cfg_ref.final_softcap > 0.0 {
+                        k_g.softcap(&mut ws.logits, cfg_ref.final_softcap, vocab_sh as u32)?;
+                    }
+                    if head_mode == HeadMode::LastGreedy {
+                        k_g.argmax_rows_val(
+                            &mut ws.best_ids,
+                            Some(&mut ws.best_vals),
+                            &ws.logits,
+                            1,
+                            vocab_sh as u32,
+                            (gi * vocab_sh) as u32,
+                        )?;
+                        let gid = s_g.clone_dtoh(&ws.best_ids.slice(0..1))?[0];
+                        let val = s_g.clone_dtoh(&ws.best_vals.slice(0..1))?[0];
+                        WorkerHeadOut::GreedyShard(vec![(gid, val)])
+                    } else {
+                        let part = s_g.clone_dtoh(&ws.logits.slice(0..vocab_sh))?;
+                        WorkerHeadOut::LogitShard { rows: 1, data: part }
+                    }
+                }
+            };
+            np_mark(s_g, NP_HEAD);
+            np_finish(t_n, "item");
+            Ok((head_out, captured_h0))
         });
 
         self.seq_states.insert(it.seq, seq_st_vec);
@@ -5328,507 +5287,493 @@ impl NemoChonkBackend {
         let sts_dm = DisjointMut::new(&mut per_gpu_states);
 
         let step_res: Result<Vec<WorkerBatchRes>> = self.tp.parallel_for(|gi| -> Result<WorkerBatchRes> {
-                        unsafe {
-                            let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
-                        }
-                        // SAFETY: each concurrent worker rank `gi` owns its disjoint slot.
-                        let kv_g = unsafe { kv_dm.get(gi) };
-                        let idx_g = unsafe { idx_dm.get(gi) };
-                        let ws = unsafe { ws_dm.get(gi) };
-                        let sts_g = unsafe { sts_dm.get(gi) };
-                        let k_g = &kernels_ref[gi];
-                        let s_g = &streams_ref[gi];
-                        let emb_g = &embd_ref[embd_idx_ref[gi]];
-                        let layers_g = &layers_ref[gi];
-                        let ones_hv = &ones_hv_ref[gi];
-                        np_start(gi == 0, s_g);
+            unsafe {
+                let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
+            }
+            // SAFETY: each concurrent worker rank `gi` owns its disjoint slot.
+            let kv_g = unsafe { kv_dm.get(gi) };
+            let idx_g = unsafe { idx_dm.get(gi) };
+            let ws = unsafe { ws_dm.get(gi) };
+            let sts_g = unsafe { sts_dm.get(gi) };
+            let k_g = &kernels_ref[gi];
+            let s_g = &streams_ref[gi];
+            let emb_g = &embd_ref[embd_idx_ref[gi]];
+            let layers_g = &layers_ref[gi];
+            let ones_hv = &ones_hv_ref[gi];
+            np_start(gi == 0, s_g);
 
-                        let mut want_batch = Vec::with_capacity(1 + 2 * n_lin * b_n);
-                        want_batch.push(b_n as u64);
-                        for sl in 0..n_lin {
-                            for st in sts_g.iter() {
-                                want_batch.push(dev_addr_f32(s_g, &st.conv_states[sl]));
-                            }
-                            for st in sts_g.iter() {
-                                want_batch.push(dev_addr_f32(s_g, &st.delta_states[sl]));
-                            }
-                        }
-                        if ws.batch_ptrs != want_batch {
-                            ws.single_ptrs.clear();
-                            let mut off = 1usize;
-                            for sl in 0..n_lin {
-                                let cps = &want_batch[off..off + b_n];
-                                off += b_n;
-                                let dps = &want_batch[off..off + b_n];
-                                off += b_n;
-                                ws.pinned.upload_async(s_g, cps, &mut ws.batch_conv_ptrs[sl].slice_mut(0..b_n))?;
-                                ws.pinned.upload_async(s_g, dps, &mut ws.batch_delta_ptrs[sl].slice_mut(0..b_n))?;
-                            }
-                            ws.batch_ptrs = want_batch;
-                        }
+            let mut want_batch = Vec::with_capacity(1 + 2 * n_lin * b_n);
+            want_batch.push(b_n as u64);
+            for sl in 0..n_lin {
+                for st in sts_g.iter() {
+                    want_batch.push(dev_addr_f32(s_g, &st.conv_states[sl]));
+                }
+                for st in sts_g.iter() {
+                    want_batch.push(dev_addr_f32(s_g, &st.delta_states[sl]));
+                }
+            }
+            if ws.batch_ptrs != want_batch {
+                ws.single_ptrs.clear();
+                let mut off = 1usize;
+                for sl in 0..n_lin {
+                    let cps = &want_batch[off..off + b_n];
+                    off += b_n;
+                    let dps = &want_batch[off..off + b_n];
+                    off += b_n;
+                    ws.pinned.upload_async(s_g, cps, &mut ws.batch_conv_ptrs[sl].slice_mut(0..b_n))?;
+                    ws.pinned.upload_async(s_g, dps, &mut ws.batch_delta_ptrs[sl].slice_mut(0..b_n))?;
+                }
+                ws.batch_ptrs = want_batch;
+            }
 
-                        ws.pinned.upload_async(s_g, toks_ref, &mut ws.ids.slice_mut(0..b_n))?;
-                        if !cos_ref.is_empty() {
-                            ws.pinned.upload_async(s_g, cos_ref, &mut ws.cos_dev.slice_mut(0..cos_ref.len()))?;
-                            ws.pinned.upload_async(s_g, sin_ref, &mut ws.sin_dev.slice_mut(0..sin_ref.len()))?;
-                        }
-                        ws.pinned.upload_async(s_g, slots_ref, &mut ws.slots_dev.slice_mut(0..b_n))?;
-                        ws.pinned.upload_async(s_g, sl_ref, &mut ws.seq_lens_dev.slice_mut(0..b_n))?;
-                        if flat_bt_ref.len() > ws.btable_dev.len() {
-                            ws.btable_dev = s_g.alloc_zeros::<u32>(flat_bt_ref.len().next_power_of_two())?;
-                        }
-                        ws.pinned.upload_async(s_g, flat_bt_ref, &mut ws.btable_dev.slice_mut(0..flat_bt_ref.len()))?;
-                        emb_g.gather(k_g, &mut ws.x0, &ws.ids, m)?;
+            ws.pinned.upload_async(s_g, toks_ref, &mut ws.ids.slice_mut(0..b_n))?;
+            if !cos_ref.is_empty() {
+                ws.pinned.upload_async(s_g, cos_ref, &mut ws.cos_dev.slice_mut(0..cos_ref.len()))?;
+                ws.pinned.upload_async(s_g, sin_ref, &mut ws.sin_dev.slice_mut(0..sin_ref.len()))?;
+            }
+            ws.pinned.upload_async(s_g, slots_ref, &mut ws.slots_dev.slice_mut(0..b_n))?;
+            ws.pinned.upload_async(s_g, sl_ref, &mut ws.seq_lens_dev.slice_mut(0..b_n))?;
+            if flat_bt_ref.len() > ws.btable_dev.len() {
+                ws.btable_dev = s_g.alloc_zeros::<u32>(flat_bt_ref.len().next_power_of_two())?;
+            }
+            ws.pinned.upload_async(s_g, flat_bt_ref, &mut ws.btable_dev.slice_mut(0..flat_bt_ref.len()))?;
+            emb_g.gather(k_g, &mut ws.x0, &ws.ids, m)?;
 
-                        let run_batch_layers = |k_g: &Kernels,
-                                                s_g: &Arc<CudaStream>,
-                                                graph: bool,
-                                                ws: &mut NcGpuWorkspace,
-                                                kv_g: &mut PagedKvPool,
-                                                idx_g: &mut Vec<CudaSlice<u8>>,
-                                                sts_g: &mut Vec<GpuSeqLinearState>|
-                         -> Result<()> {
-                        for sc_buf in ws.streams.iter_mut().take(hc_cnt) {
-                            s_g.memcpy_dtod(&ws.x0.slice(0..b_n * h), &mut sc_buf.slice_mut(0..b_n * h))?;
-                        }
-                        for slot_l in ws.dsa_sel_lens.iter_mut().take(b_n) {
-                            *slot_l = None;
-                        }
-                        ws.dsa_rows.ready = false;
-                        np_mark(s_g, NP_PRE);
+            let run_batch_layers = |k_g: &Kernels,
+                                    s_g: &Arc<CudaStream>,
+                                    graph: bool,
+                                    ws: &mut NcGpuWorkspace,
+                                    kv_g: &mut PagedKvPool,
+                                    idx_g: &mut Vec<CudaSlice<u8>>,
+                                    sts_g: &mut Vec<GpuSeqLinearState>|
+             -> Result<()> {
+                for sc_buf in ws.streams.iter_mut().take(hc_cnt) {
+                    s_g.memcpy_dtod(&ws.x0.slice(0..b_n * h), &mut sc_buf.slice_mut(0..b_n * h))?;
+                }
+                for slot_l in ws.dsa_sel_lens.iter_mut().take(b_n) {
+                    *slot_l = None;
+                }
+                ws.dsa_rows.ready = false;
+                np_mark(s_g, NP_PRE);
 
-                        for (il, lw) in layers_g.iter().enumerate() {
-                            let has_shortcut =
-                                if let NcFfn::Moe { hc_moe_read: Some(mr), pre_exp_norm: Some(pn), .. } = &lw.ffn {
-                                    wide_read_norm_gpu(
-                                        k_g,
-                                        s_g,
-                                        &ws.streams,
-                                        mr,
-                                        &mut ws.read_buf,
-                                        &mut ws.tmp,
-                                        &mut ws.shortcut_buf,
-                                        pn,
-                                        cfg_ref.eps,
-                                        b_n,
-                                        h,
-                                    )?;
-                                    true
-                                } else {
-                                    false
-                                };
-
-                            wide_read_norm_gpu(
-                                k_g,
-                                s_g,
-                                &ws.streams,
-                                &lw.hc_attn.read,
-                                &mut ws.read_buf,
-                                &mut ws.tmp,
-                                &mut ws.normed,
-                                &lw.mixer_norm,
-                                cfg_ref.eps,
-                                b_n,
-                                h,
-                            )?;
-                            np_mark(s_g, NP_HC_READ);
-
-                            let o_part = unsafe { &mut *o_cells_ref[gi].get() };
-                            let swa = cfg_ref.is_swa.get(il).copied().unwrap_or(false);
-                            let mix_sec = if matches!(lw.mixer, NcMixer::Attention { .. }) { NP_DSA } else { NP_GDP };
-                            match &lw.mixer {
-                                NcMixer::Gdp {
-                                    linear_slot,
-                                    nh_sh,
-                                    num_hh,
-                                    head_k,
-                                    head_v,
-                                    wqkv_gate,
-                                    w_ab,
-                                    conv_w,
-                                    conv_b,
-                                    a_neg_exp_dev,
-                                    dt_bias_dev,
-                                    ssm_norm,
-                                    wo,
-                                } => {
-                                    exec_gdp_tokens(
-                                        k_g,
-                                        s_g,
-                                        cfg_ref,
-                                        ones_hv,
-                                        &ws.batch_conv_ptrs[*linear_slot],
-                                        &ws.batch_delta_ptrs[*linear_slot],
-                                        true,
-                                        *nh_sh,
-                                        *num_hh,
-                                        *head_k,
-                                        *head_v,
-                                        wqkv_gate,
-                                        w_ab,
-                                        conv_w.as_ref(),
-                                        conv_b.as_ref(),
-                                        a_neg_exp_dev,
-                                        dt_bias_dev,
-                                        ssm_norm.as_ref(),
-                                        wo,
-                                        &ws.normed,
-                                        None,
-                                        &mut ws.gdp_qkvg,
-                                        &mut ws.gdp_ab,
-                                        &mut ws.gdp_vout,
-                                        &mut ws.gdp_scratch,
-                                        &mut ws.act_a,
-                                        o_part,
-                                        b_n,
-                                    )?;
-                                }
-                                NcMixer::LinearFallback {
-                                    linear_slot,
-                                    nh_sh,
-                                    in_proj,
-                                    conv_w,
-                                    conv_b,
-                                    a_neg_exp,
-                                    dt_bias,
-                                    norm_w,
-                                    out_proj,
-                                } => {
-                                    let mut one_in = s_g.alloc_zeros::<f32>(h)?;
-                                    let mut one_out = s_g.alloc_zeros::<f32>(h)?;
-                                    for bi in 0..b_n {
-                                        s_g.memcpy_dtod(&ws.normed.slice(bi * h..(bi + 1) * h), &mut one_in)?;
-                                        exec_linear_fallback(
-                                            k_g,
-                                            s_g,
-                                            cfg_ref,
-                                            &mut sts_g[bi],
-                                            *linear_slot,
-                                            *nh_sh,
-                                            in_proj,
-                                            conv_w.as_ref(),
-                                            conv_b.as_ref(),
-                                            a_neg_exp,
-                                            dt_bias,
-                                            norm_w.as_ref(),
-                                            out_proj,
-                                            &one_in,
-                                            &mut one_out,
-                                            1,
-                                        )?;
-                                        s_g.memcpy_dtod(&one_out, &mut o_part.slice_mut(bi * h..(bi + 1) * h))?;
-                                    }
-                                }
-                                NcMixer::Attention {
-                                    attn_slot,
-                                    nqh_sh,
-                                    nkvh_sh,
-                                    wq,
-                                    wk,
-                                    wv,
-                                    wo,
-                                    q_norm,
-                                    k_norm,
-                                    indexer,
-                                } => {
-                                    exec_dsa_attention_batched(
-                                        k_g,
-                                        s_g,
-                                        cfg_ref,
-                                        kv_g,
-                                        idx_g,
-                                        *attn_slot,
-                                        *nqh_sh,
-                                        *nkvh_sh,
-                                        wq,
-                                        wk,
-                                        wv,
-                                        wo,
-                                        q_norm.as_ref(),
-                                        k_norm.as_ref(),
-                                        indexer.as_ref(),
-                                        swa,
-                                        &ws.normed,
-                                        &mut ws.attn_q,
-                                        &mut ws.attn_k,
-                                        &mut ws.attn_v,
-                                        &mut ws.attn_out,
-                                        &mut ws.cos_dev,
-                                        &mut ws.sin_dev,
-                                        &mut ws.slots_dev,
-                                        &mut ws.seq_lens_dev,
-                                        &mut ws.btable_dev,
-                                        &mut ws.idx_k_raw,
-                                        &mut ws.idx_k_norm,
-                                        &mut ws.idx_q_in,
-                                        &mut ws.idx_q_all,
-                                        &mut ws.idx_w_dev,
-                                        &mut ws.idx_scores,
-                                        &mut ws.dsa_sel_bufs,
-                                        &mut ws.dsa_sel_lens,
-                                        &mut ws.dsa_rows,
-                                        &mut ws.q_one,
-                                        &mut ws.a_one,
-                                        &mut ws.pinned,
-                                        o_part,
-                                        pos_ref,
-                                        bt_ref,
-                                        flat_bt_ref,
-                                        bt_stride,
-                                    )?;
-                                }
-                            }
-                            np_mark(s_g, mix_sec);
-
-                            nc_all_reduce(
-                                graph,
-                                gi,
-                                world,
-                                k_g,
-                                s_g,
-                                tp_events_ref,
-                                o_cells_ref,
-                                &mut ws.acc,
-                                &mut ws.recv,
-                                (b_n * h) as u32,
-                                barrier_ref,
-                            )?;
-                            let o_reduced = unsafe { &*o_cells_ref[gi].get() };
-                            wide_write_gpu(
-                                k_g,
-                                s_g,
-                                &mut ws.streams,
-                                &mut ws.next_streams,
-                                o_reduced,
-                                &lw.hc_attn,
-                                &mut ws.tmp,
-                                b_n * h,
-                            )?;
-                            np_mark(s_g, NP_MIX_AR);
-
-                            if !matches!(lw.ffn, NcFfn::None) {
-                                if let Some(fnw) = &lw.ffn_norm {
-                                    wide_read_norm_gpu(
-                                        k_g,
-                                        s_g,
-                                        &ws.streams,
-                                        &lw.hc_ffn.read,
-                                        &mut ws.read_buf,
-                                        &mut ws.tmp,
-                                        &mut ws.normed,
-                                        fnw,
-                                        cfg_ref.eps,
-                                        b_n,
-                                        h,
-                                    )?;
-                                } else {
-                                    wide_read_gpu(
-                                        k_g,
-                                        s_g,
-                                        &ws.streams,
-                                        &lw.hc_ffn.read,
-                                        &mut ws.read_buf,
-                                        &mut ws.tmp,
-                                        b_n * h,
-                                    )?;
-                                    s_g.memcpy_dtod(
-                                        &ws.read_buf.slice(0..b_n * h),
-                                        &mut ws.normed.slice_mut(0..b_n * h),
-                                    )?;
-                                }
-                                let sc_ref = if has_shortcut { &ws.shortcut_buf } else { &ws.normed };
-                                let d_part = unsafe { &mut *d_cells_ref[gi].get() };
-                                np_mark(s_g, NP_HC_READ);
-                                exec_ffn_shard(
-                                    gi,
-                                    world,
-                                    k_g,
-                                    s_g,
-                                    tp_events_ref,
-                                    cfg_ref,
-                                    &lw.ffn,
-                                    &ws.normed,
-                                    sc_ref,
-                                    d_part,
-                                    lat_cells_ref,
-                                    &mut ws.acc,
-                                    &mut ws.recv,
-                                    &mut ws.ffn_inter,
-                                    &mut ws.ffn_up,
-                                    &mut ws.moe_r_logits,
-                                    &mut ws.moe_z_lat,
-                                    &mut ws.moe_z_lat_act,
-                                    &mut ws.moe_top_ids,
-                                    &mut ws.moe_top_w,
-                                    &mut ws.moe_exp_counts,
-                                    &mut ws.moe_exp_pairs,
-                                    &mut ws.moe_active,
-                                    &mut ws.moe_n_active,
-                                    &mut ws.moe_inter,
-                                    &mut ws.moe_inter_act,
-                                    &mut ws.moe_lat_slice,
-                                    &mut ws.moe_routed_part,
-                                    &mut ws.act_a,
-                                    &mut ws.act_b,
-                                    barrier_ref,
-                                    b_n,
-                                    graph,
-                                )?;
-                                nc_all_reduce(
-                                    graph,
-                                    gi,
-                                    world,
-                                    k_g,
-                                    s_g,
-                                    tp_events_ref,
-                                    d_cells_ref,
-                                    &mut ws.acc,
-                                    &mut ws.recv,
-                                    (b_n * h) as u32,
-                                    barrier_ref,
-                                )?;
-                                let d_reduced = unsafe { &*d_cells_ref[gi].get() };
-                                wide_write_gpu(
-                                    k_g,
-                                    s_g,
-                                    &mut ws.streams,
-                                    &mut ws.next_streams,
-                                    d_reduced,
-                                    &lw.hc_ffn,
-                                    &mut ws.tmp,
-                                    b_n * h,
-                                )?;
-                                np_mark(s_g, NP_FFN_AR);
-                            }
-                        }
-                            Ok(())
-                        };
-
-                        let mut cap = if batch_key.is_some() { ws.graph.take() } else { None };
-                        let mut ran = false;
-                        if let (Some(cg), Some(bkey)) = (cap.as_mut(), batch_key) {
-                            let fp = nc_graph_fingerprint(ws, kv_g, idx_g);
-                            if fp != cg.fingerprint {
-                                cg.graphs.clear();
-                                cg.warm.clear();
-                                cg.batch_graphs.clear();
-                                cg.batch_warm.clear();
-                                cg.fingerprint = fp;
-                            }
-                            let mut failed = false;
-                            if !cg.batch_graphs.contains_key(&bkey) && cg.batch_warm.contains(&bkey) {
-                                cg.s.join(s_g)?;
-                                cg.s.begin_capture(cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
-                                let r = run_batch_layers(&cg.k, &cg.s, true, ws, kv_g, idx_g, sts_g);
-                                let g = cg.s.end_capture(cu::CUgraphInstantiate_flags(0));
-                                let g = match g {
-                                    Ok(Some(g)) => g.upload().map(|()| Some(g)),
-                                    other => other,
-                                };
-                                if world > 1 {
-                                    barrier_ref.wait();
-                                }
-                                match (r, g) {
-                                    (Ok(()), Ok(Some(g))) => {
-                                        let mut n_nodes = 0usize;
-                                        unsafe {
-                                            let _ = cu::cuGraphGetNodes(g.cu_graph(), std::ptr::null_mut(), &mut n_nodes);
-                                        }
-                                        cg.last_nodes = n_nodes;
-                                        if gi == 0 {
-                                            tracing::info!(
-                                                "NemoChonk batch decode graph captured: key {bkey:?}, {n_nodes} nodes \
-                                                 (kernels + memcpys per step per GPU), {} cached",
-                                                cg.batch_graphs.len() + 1
-                                            );
-                                        }
-                                        cg.batch_graphs.insert(bkey, SendGraph(g));
-                                    }
-                                    (r, g) => {
-                                        tracing::warn!(
-                                            gpu = gi,
-                                            layers = ?r.err(),
-                                            capture = ?g.err(),
-                                            "NemoChonk batch decode graph capture failed; falling back to eager launches"
-                                        );
-                                        NC_GRAPH_BROKEN.store(true, std::sync::atomic::Ordering::Relaxed);
-                                        failed = true;
-                                    }
-                                }
-                            }
-                            if failed {
-                                cap = None;
-                            } else if let Some(g) = cg.batch_graphs.get(&bkey) {
-                                unsafe { cu::cuGraphLaunch(g.0.cu_graph_exec(), s_g.cu_stream()) }.result()?;
-                                ran = true;
-                            }
-                        }
-                        if !ran {
-                            run_batch_layers(k_g, s_g, false, ws, kv_g, idx_g, sts_g)?;
-                            if let (Some(cg), Some(bkey)) = (cap.as_mut(), batch_key) {
-                                let fp = nc_graph_fingerprint(ws, kv_g, idx_g);
-                                if fp != cg.fingerprint {
-                                    cg.graphs.clear();
-                                    cg.warm.clear();
-                                    cg.batch_graphs.clear();
-                                    cg.batch_warm.clear();
-                                    cg.fingerprint = fp;
-                                }
-                                cg.batch_warm.insert(bkey);
-                            }
-                        }
-                        if batch_key.is_some() {
-                            ws.graph = cap;
-                        }
-
-                        for (bi, st) in sts_g.iter_mut().enumerate() {
-                            st.pos = pos_ref[bi] + 1;
-                        }
+                for (il, lw) in layers_g.iter().enumerate() {
+                    let has_shortcut = if let NcFfn::Moe { hc_moe_read: Some(mr), pre_exp_norm: Some(pn), .. } = &lw.ffn
+                    {
                         wide_read_norm_gpu(
                             k_g,
                             s_g,
                             &ws.streams,
-                            hc_head_ref,
+                            mr,
                             &mut ws.read_buf,
                             &mut ws.tmp,
-                            &mut ws.normed,
-                            &out_norm_ref[gi],
+                            &mut ws.shortcut_buf,
+                            pn,
                             cfg_ref.eps,
                             b_n,
                             h,
                         )?;
-                        let h0_host = if gi == 0 && capture_mtp && b_n == 1 {
-                            Some(s_g.clone_dtoh(&ws.read_buf.slice(0..b_n * h))?)
-                        } else {
-                            None
-                        };
+                        true
+                    } else {
+                        false
+                    };
 
-                        out_w_ref[gi].matmul(k_g, &mut ws.logits, &ws.normed, None, m)?;
-                        if (cfg_ref.logit_scale - 1.0).abs() > f32::EPSILON {
-                            k_g.scale(&mut ws.logits, cfg_ref.logit_scale, (b_n * vocab_sh) as u32)?;
-                        }
-                        if cfg_ref.final_softcap > 0.0 {
-                            k_g.softcap(&mut ws.logits, cfg_ref.final_softcap, (b_n * vocab_sh) as u32)?;
-                        }
-                        let head_out = if head_mode == HeadMode::AllGreedy {
-                            k_g.argmax_rows_val(
-                                &mut ws.best_ids,
-                                Some(&mut ws.best_vals),
-                                &ws.logits,
-                                m,
-                                vocab_sh as u32,
-                                (gi * vocab_sh) as u32,
+                    wide_read_norm_gpu(
+                        k_g,
+                        s_g,
+                        &ws.streams,
+                        &lw.hc_attn.read,
+                        &mut ws.read_buf,
+                        &mut ws.tmp,
+                        &mut ws.normed,
+                        &lw.mixer_norm,
+                        cfg_ref.eps,
+                        b_n,
+                        h,
+                    )?;
+                    np_mark(s_g, NP_HC_READ);
+
+                    let o_part = unsafe { &mut *o_cells_ref[gi].get() };
+                    let swa = cfg_ref.is_swa.get(il).copied().unwrap_or(false);
+                    let mix_sec = if matches!(lw.mixer, NcMixer::Attention { .. }) { NP_DSA } else { NP_GDP };
+                    match &lw.mixer {
+                        NcMixer::Gdp {
+                            linear_slot,
+                            nh_sh,
+                            num_hh,
+                            head_k,
+                            head_v,
+                            wqkv_gate,
+                            w_ab,
+                            conv_w,
+                            conv_b,
+                            a_neg_exp_dev,
+                            dt_bias_dev,
+                            ssm_norm,
+                            wo,
+                        } => {
+                            exec_gdp_tokens(
+                                k_g,
+                                s_g,
+                                cfg_ref,
+                                ones_hv,
+                                &ws.batch_conv_ptrs[*linear_slot],
+                                &ws.batch_delta_ptrs[*linear_slot],
+                                true,
+                                *nh_sh,
+                                *num_hh,
+                                *head_k,
+                                *head_v,
+                                wqkv_gate,
+                                w_ab,
+                                conv_w.as_ref(),
+                                conv_b.as_ref(),
+                                a_neg_exp_dev,
+                                dt_bias_dev,
+                                ssm_norm.as_ref(),
+                                wo,
+                                &ws.normed,
+                                None,
+                                &mut ws.gdp_qkvg,
+                                &mut ws.gdp_ab,
+                                &mut ws.gdp_vout,
+                                &mut ws.gdp_scratch,
+                                &mut ws.act_a,
+                                o_part,
+                                b_n,
                             )?;
-                            let gids = s_g.clone_dtoh(&ws.best_ids.slice(0..b_n))?;
-                            let vals = s_g.clone_dtoh(&ws.best_vals.slice(0..b_n))?;
-                            WorkerHeadOut::GreedyShard((0..b_n).map(|bi| (gids[bi], vals[bi])).collect())
+                        }
+                        NcMixer::LinearFallback {
+                            linear_slot,
+                            nh_sh,
+                            in_proj,
+                            conv_w,
+                            conv_b,
+                            a_neg_exp,
+                            dt_bias,
+                            norm_w,
+                            out_proj,
+                        } => {
+                            let mut one_in = s_g.alloc_zeros::<f32>(h)?;
+                            let mut one_out = s_g.alloc_zeros::<f32>(h)?;
+                            for bi in 0..b_n {
+                                s_g.memcpy_dtod(&ws.normed.slice(bi * h..(bi + 1) * h), &mut one_in)?;
+                                exec_linear_fallback(
+                                    k_g,
+                                    s_g,
+                                    cfg_ref,
+                                    &mut sts_g[bi],
+                                    *linear_slot,
+                                    *nh_sh,
+                                    in_proj,
+                                    conv_w.as_ref(),
+                                    conv_b.as_ref(),
+                                    a_neg_exp,
+                                    dt_bias,
+                                    norm_w.as_ref(),
+                                    out_proj,
+                                    &one_in,
+                                    &mut one_out,
+                                    1,
+                                )?;
+                                s_g.memcpy_dtod(&one_out, &mut o_part.slice_mut(bi * h..(bi + 1) * h))?;
+                            }
+                        }
+                        NcMixer::Attention { attn_slot, nqh_sh, nkvh_sh, wq, wk, wv, wo, q_norm, k_norm, indexer } => {
+                            exec_dsa_attention_batched(
+                                k_g,
+                                s_g,
+                                cfg_ref,
+                                kv_g,
+                                idx_g,
+                                *attn_slot,
+                                *nqh_sh,
+                                *nkvh_sh,
+                                wq,
+                                wk,
+                                wv,
+                                wo,
+                                q_norm.as_ref(),
+                                k_norm.as_ref(),
+                                indexer.as_ref(),
+                                swa,
+                                &ws.normed,
+                                &mut ws.attn_q,
+                                &mut ws.attn_k,
+                                &mut ws.attn_v,
+                                &mut ws.attn_out,
+                                &mut ws.cos_dev,
+                                &mut ws.sin_dev,
+                                &mut ws.slots_dev,
+                                &mut ws.seq_lens_dev,
+                                &mut ws.btable_dev,
+                                &mut ws.idx_k_raw,
+                                &mut ws.idx_k_norm,
+                                &mut ws.idx_q_in,
+                                &mut ws.idx_q_all,
+                                &mut ws.idx_w_dev,
+                                &mut ws.idx_scores,
+                                &mut ws.dsa_sel_bufs,
+                                &mut ws.dsa_sel_lens,
+                                &mut ws.dsa_rows,
+                                &mut ws.q_one,
+                                &mut ws.a_one,
+                                &mut ws.pinned,
+                                o_part,
+                                pos_ref,
+                                bt_ref,
+                                flat_bt_ref,
+                                bt_stride,
+                            )?;
+                        }
+                    }
+                    np_mark(s_g, mix_sec);
+
+                    nc_all_reduce(
+                        graph,
+                        gi,
+                        world,
+                        k_g,
+                        s_g,
+                        tp_events_ref,
+                        o_cells_ref,
+                        &mut ws.acc,
+                        &mut ws.recv,
+                        (b_n * h) as u32,
+                        barrier_ref,
+                    )?;
+                    let o_reduced = unsafe { &*o_cells_ref[gi].get() };
+                    wide_write_gpu(
+                        k_g,
+                        s_g,
+                        &mut ws.streams,
+                        &mut ws.next_streams,
+                        o_reduced,
+                        &lw.hc_attn,
+                        &mut ws.tmp,
+                        b_n * h,
+                    )?;
+                    np_mark(s_g, NP_MIX_AR);
+
+                    if !matches!(lw.ffn, NcFfn::None) {
+                        if let Some(fnw) = &lw.ffn_norm {
+                            wide_read_norm_gpu(
+                                k_g,
+                                s_g,
+                                &ws.streams,
+                                &lw.hc_ffn.read,
+                                &mut ws.read_buf,
+                                &mut ws.tmp,
+                                &mut ws.normed,
+                                fnw,
+                                cfg_ref.eps,
+                                b_n,
+                                h,
+                            )?;
                         } else {
-                            let part = s_g.clone_dtoh(&ws.logits.slice(0..b_n * vocab_sh))?;
-                            WorkerHeadOut::LogitShard { rows: b_n, data: part }
-                        };
-                        np_mark(s_g, NP_HEAD);
-                        np_finish(b_n, "batch");
-                        Ok((head_out, h0_host))
+                            wide_read_gpu(
+                                k_g,
+                                s_g,
+                                &ws.streams,
+                                &lw.hc_ffn.read,
+                                &mut ws.read_buf,
+                                &mut ws.tmp,
+                                b_n * h,
+                            )?;
+                            s_g.memcpy_dtod(&ws.read_buf.slice(0..b_n * h), &mut ws.normed.slice_mut(0..b_n * h))?;
+                        }
+                        let sc_ref = if has_shortcut { &ws.shortcut_buf } else { &ws.normed };
+                        let d_part = unsafe { &mut *d_cells_ref[gi].get() };
+                        np_mark(s_g, NP_HC_READ);
+                        exec_ffn_shard(
+                            gi,
+                            world,
+                            k_g,
+                            s_g,
+                            tp_events_ref,
+                            cfg_ref,
+                            &lw.ffn,
+                            &ws.normed,
+                            sc_ref,
+                            d_part,
+                            lat_cells_ref,
+                            &mut ws.acc,
+                            &mut ws.recv,
+                            &mut ws.ffn_inter,
+                            &mut ws.ffn_up,
+                            &mut ws.moe_r_logits,
+                            &mut ws.moe_z_lat,
+                            &mut ws.moe_z_lat_act,
+                            &mut ws.moe_top_ids,
+                            &mut ws.moe_top_w,
+                            &mut ws.moe_exp_counts,
+                            &mut ws.moe_exp_pairs,
+                            &mut ws.moe_active,
+                            &mut ws.moe_n_active,
+                            &mut ws.moe_inter,
+                            &mut ws.moe_inter_act,
+                            &mut ws.moe_lat_slice,
+                            &mut ws.moe_routed_part,
+                            &mut ws.act_a,
+                            &mut ws.act_b,
+                            barrier_ref,
+                            b_n,
+                            graph,
+                        )?;
+                        nc_all_reduce(
+                            graph,
+                            gi,
+                            world,
+                            k_g,
+                            s_g,
+                            tp_events_ref,
+                            d_cells_ref,
+                            &mut ws.acc,
+                            &mut ws.recv,
+                            (b_n * h) as u32,
+                            barrier_ref,
+                        )?;
+                        let d_reduced = unsafe { &*d_cells_ref[gi].get() };
+                        wide_write_gpu(
+                            k_g,
+                            s_g,
+                            &mut ws.streams,
+                            &mut ws.next_streams,
+                            d_reduced,
+                            &lw.hc_ffn,
+                            &mut ws.tmp,
+                            b_n * h,
+                        )?;
+                        np_mark(s_g, NP_FFN_AR);
+                    }
+                }
+                Ok(())
+            };
+
+            let mut cap = if batch_key.is_some() { ws.graph.take() } else { None };
+            let mut ran = false;
+            if let (Some(cg), Some(bkey)) = (cap.as_mut(), batch_key) {
+                let fp = nc_graph_fingerprint(ws, kv_g, idx_g);
+                if fp != cg.fingerprint {
+                    cg.graphs.clear();
+                    cg.warm.clear();
+                    cg.batch_graphs.clear();
+                    cg.batch_warm.clear();
+                    cg.fingerprint = fp;
+                }
+                let mut failed = false;
+                if !cg.batch_graphs.contains_key(&bkey) && cg.batch_warm.contains(&bkey) {
+                    cg.s.join(s_g)?;
+                    cg.s.begin_capture(cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+                    let r = run_batch_layers(&cg.k, &cg.s, true, ws, kv_g, idx_g, sts_g);
+                    let g = cg.s.end_capture(cu::CUgraphInstantiate_flags(0));
+                    let g = match g {
+                        Ok(Some(g)) => g.upload().map(|()| Some(g)),
+                        other => other,
+                    };
+                    if world > 1 {
+                        barrier_ref.wait();
+                    }
+                    match (r, g) {
+                        (Ok(()), Ok(Some(g))) => {
+                            let mut n_nodes = 0usize;
+                            unsafe {
+                                let _ = cu::cuGraphGetNodes(g.cu_graph(), std::ptr::null_mut(), &mut n_nodes);
+                            }
+                            cg.last_nodes = n_nodes;
+                            if gi == 0 {
+                                tracing::info!(
+                                    "NemoChonk batch decode graph captured: key {bkey:?}, {n_nodes} nodes \
+                                                 (kernels + memcpys per step per GPU), {} cached",
+                                    cg.batch_graphs.len() + 1
+                                );
+                            }
+                            cg.batch_graphs.insert(bkey, SendGraph(g));
+                        }
+                        (r, g) => {
+                            tracing::warn!(
+                                gpu = gi,
+                                layers = ?r.err(),
+                                capture = ?g.err(),
+                                "NemoChonk batch decode graph capture failed; falling back to eager launches"
+                            );
+                            NC_GRAPH_BROKEN.store(true, std::sync::atomic::Ordering::Relaxed);
+                            failed = true;
+                        }
+                    }
+                }
+                if failed {
+                    cap = None;
+                } else if let Some(g) = cg.batch_graphs.get(&bkey) {
+                    unsafe { cu::cuGraphLaunch(g.0.cu_graph_exec(), s_g.cu_stream()) }.result()?;
+                    ran = true;
+                }
+            }
+            if !ran {
+                run_batch_layers(k_g, s_g, false, ws, kv_g, idx_g, sts_g)?;
+                if let (Some(cg), Some(bkey)) = (cap.as_mut(), batch_key) {
+                    let fp = nc_graph_fingerprint(ws, kv_g, idx_g);
+                    if fp != cg.fingerprint {
+                        cg.graphs.clear();
+                        cg.warm.clear();
+                        cg.batch_graphs.clear();
+                        cg.batch_warm.clear();
+                        cg.fingerprint = fp;
+                    }
+                    cg.batch_warm.insert(bkey);
+                }
+            }
+            if batch_key.is_some() {
+                ws.graph = cap;
+            }
+
+            for (bi, st) in sts_g.iter_mut().enumerate() {
+                st.pos = pos_ref[bi] + 1;
+            }
+            wide_read_norm_gpu(
+                k_g,
+                s_g,
+                &ws.streams,
+                hc_head_ref,
+                &mut ws.read_buf,
+                &mut ws.tmp,
+                &mut ws.normed,
+                &out_norm_ref[gi],
+                cfg_ref.eps,
+                b_n,
+                h,
+            )?;
+            let h0_host = if gi == 0 && capture_mtp && b_n == 1 {
+                Some(s_g.clone_dtoh(&ws.read_buf.slice(0..b_n * h))?)
+            } else {
+                None
+            };
+
+            out_w_ref[gi].matmul(k_g, &mut ws.logits, &ws.normed, None, m)?;
+            if (cfg_ref.logit_scale - 1.0).abs() > f32::EPSILON {
+                k_g.scale(&mut ws.logits, cfg_ref.logit_scale, (b_n * vocab_sh) as u32)?;
+            }
+            if cfg_ref.final_softcap > 0.0 {
+                k_g.softcap(&mut ws.logits, cfg_ref.final_softcap, (b_n * vocab_sh) as u32)?;
+            }
+            let head_out = if head_mode == HeadMode::AllGreedy {
+                k_g.argmax_rows_val(
+                    &mut ws.best_ids,
+                    Some(&mut ws.best_vals),
+                    &ws.logits,
+                    m,
+                    vocab_sh as u32,
+                    (gi * vocab_sh) as u32,
+                )?;
+                let gids = s_g.clone_dtoh(&ws.best_ids.slice(0..b_n))?;
+                let vals = s_g.clone_dtoh(&ws.best_vals.slice(0..b_n))?;
+                WorkerHeadOut::GreedyShard((0..b_n).map(|bi| (gids[bi], vals[bi])).collect())
+            } else {
+                let part = s_g.clone_dtoh(&ws.logits.slice(0..b_n * vocab_sh))?;
+                WorkerHeadOut::LogitShard { rows: b_n, data: part }
+            };
+            np_mark(s_g, NP_HEAD);
+            np_finish(b_n, "batch");
+            Ok((head_out, h0_host))
         });
 
         // Restore `seq_states` `[seq][gpu]`.
@@ -5924,201 +5869,191 @@ impl NemoChonkBackend {
         let ws_dm = DisjointMut::new(&mut self.ws);
 
         let outs: Vec<MtpWorkerRes> = self.tp.parallel_for(|gi| -> Result<MtpWorkerRes> {
-                        unsafe {
-                            let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
-                        }
-                        // SAFETY: each concurrent worker rank `gi` owns its disjoint slot.
-                        let kv_g = unsafe { kv_dm.get(gi) };
-                        let prev_h_g = unsafe { prev_h_dm.get(gi) };
-                        let ws_persist = unsafe { ws_dm.get(gi) };
-                        let k_g = &kernels_ref[gi];
-                        let s_g = &streams_ref[gi];
+            unsafe {
+                let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
+            }
+            // SAFETY: each concurrent worker rank `gi` owns its disjoint slot.
+            let kv_g = unsafe { kv_dm.get(gi) };
+            let prev_h_g = unsafe { prev_h_dm.get(gi) };
+            let ws_persist = unsafe { ws_dm.get(gi) };
+            let k_g = &kernels_ref[gi];
+            let s_g = &streams_ref[gi];
 
-                        let mut overflow_ws = if t_n > ws_persist.cap_rows {
-                            Some(NcGpuWorkspace::allocate(
-                                s_g,
-                                cfg_ref,
-                                &layers_ref[gi],
-                                world,
-                                vocab_sh,
-                                n_lin,
-                                t_n,
-                                false,
-                            )?)
-                        } else {
-                            None
-                        };
-                        let ws: &mut NcGpuWorkspace = overflow_ws.as_mut().unwrap_or(ws_persist);
+            let mut overflow_ws = if t_n > ws_persist.cap_rows {
+                Some(NcGpuWorkspace::allocate(s_g, cfg_ref, &layers_ref[gi], world, vocab_sh, n_lin, t_n, false)?)
+            } else {
+                None
+            };
+            let ws: &mut NcGpuWorkspace = overflow_ws.as_mut().unwrap_or(ws_persist);
 
-                        ws.pinned.upload_async(s_g, tok_in, &mut ws.ids.slice_mut(0..t_n))?;
-                        embd_ref[embd_idx_ref[gi]].gather(k_g, &mut ws.x0, &ws.ids, m)?;
-                        if let Some(en) = &en_ref[gi] {
-                            k_g.rms_norm_inplace(&mut ws.x0, en, cfg_ref.eps, m, hu)?;
-                        }
-                        if let Some(host_h) = h_in {
-                            ws.pinned.upload_async(s_g, host_h, &mut ws.read_buf.slice_mut(0..t_n * h))?;
-                        } else if use_prev_gpu_h {
-                            s_g.memcpy_dtod(&prev_h_g.slice(0..h), &mut ws.read_buf.slice_mut(0..h))?;
-                        } else {
-                            bail!("MTP pass missing hidden input");
-                        }
-                        if let Some(hn) = &hn_ref[gi] {
-                            k_g.rms_norm_inplace(&mut ws.read_buf, hn, cfg_ref.eps, m, hu)?;
-                        }
-                        k_g.strided_copy_rows(&mut ws.mtp_fused, &ws.x0, m, hu, hu, 0, 2 * hu, 0)?;
-                        k_g.strided_copy_rows(&mut ws.mtp_fused, &ws.read_buf, m, hu, hu, 0, 2 * hu, hu)?;
+            ws.pinned.upload_async(s_g, tok_in, &mut ws.ids.slice_mut(0..t_n))?;
+            embd_ref[embd_idx_ref[gi]].gather(k_g, &mut ws.x0, &ws.ids, m)?;
+            if let Some(en) = &en_ref[gi] {
+                k_g.rms_norm_inplace(&mut ws.x0, en, cfg_ref.eps, m, hu)?;
+            }
+            if let Some(host_h) = h_in {
+                ws.pinned.upload_async(s_g, host_h, &mut ws.read_buf.slice_mut(0..t_n * h))?;
+            } else if use_prev_gpu_h {
+                s_g.memcpy_dtod(&prev_h_g.slice(0..h), &mut ws.read_buf.slice_mut(0..h))?;
+            } else {
+                bail!("MTP pass missing hidden input");
+            }
+            if let Some(hn) = &hn_ref[gi] {
+                k_g.rms_norm_inplace(&mut ws.read_buf, hn, cfg_ref.eps, m, hu)?;
+            }
+            k_g.strided_copy_rows(&mut ws.mtp_fused, &ws.x0, m, hu, hu, 0, 2 * hu, 0)?;
+            k_g.strided_copy_rows(&mut ws.mtp_fused, &ws.read_buf, m, hu, hu, 0, 2 * hu, hu)?;
 
-                        let fused_act = if t_n == 1 && ehp_ref[gi].uses_dp4a() {
-                            quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.mtp_fused, 2 * h)?
-                        } else {
-                            None
-                        };
-                        ehp_ref[gi].matmul(k_g, &mut ws.mtp_x, &ws.mtp_fused, fused_act, m)?;
+            let fused_act = if t_n == 1 && ehp_ref[gi].uses_dp4a() {
+                quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.mtp_fused, 2 * h)?
+            } else {
+                None
+            };
+            ehp_ref[gi].matmul(k_g, &mut ws.mtp_x, &ws.mtp_fused, fused_act, m)?;
 
-                        k_g.rms_norm(&mut ws.normed, &ws.mtp_x, &an_ref[gi], cfg_ref.eps, m, hu)?;
-                        let attn_act =
-                            if t_n == 1 { quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.normed, h)? } else { None };
+            k_g.rms_norm(&mut ws.normed, &ws.mtp_x, &an_ref[gi], cfg_ref.eps, m, hu)?;
+            let attn_act = if t_n == 1 { quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.normed, h)? } else { None };
 
-                        wq_ref[gi].matmul(k_g, &mut ws.attn_q, &ws.normed, attn_act, m)?;
-                        wk_ref[gi].matmul(k_g, &mut ws.attn_k, &ws.normed, attn_act, m)?;
-                        wv_ref[gi].matmul(k_g, &mut ws.attn_v, &ws.normed, attn_act, m)?;
+            wq_ref[gi].matmul(k_g, &mut ws.attn_q, &ws.normed, attn_act, m)?;
+            wk_ref[gi].matmul(k_g, &mut ws.attn_k, &ws.normed, attn_act, m)?;
+            wv_ref[gi].matmul(k_g, &mut ws.attn_v, &ws.normed, attn_act, m)?;
 
-                        let slots = kv_g.build_slots(btable, kv_pos0, t_n)?;
-                        ws.pinned.upload_async(s_g, &slots, &mut ws.slots_dev.slice_mut(0..t_n))?;
-                        if btable.len() > ws.btable_dev.len() {
-                            ws.btable_dev = s_g.alloc_zeros::<u32>(btable.len().next_power_of_two())?;
-                        }
-                        ws.pinned.upload_async(s_g, btable, &mut ws.btable_dev.slice_mut(0..btable.len()))?;
-                        kv_g.write_layer(k_g, 0, &ws.attn_k, &ws.attn_v, &ws.slots_dev, m)?;
+            let slots = kv_g.build_slots(btable, kv_pos0, t_n)?;
+            ws.pinned.upload_async(s_g, &slots, &mut ws.slots_dev.slice_mut(0..t_n))?;
+            if btable.len() > ws.btable_dev.len() {
+                ws.btable_dev = s_g.alloc_zeros::<u32>(btable.len().next_power_of_two())?;
+            }
+            ws.pinned.upload_async(s_g, btable, &mut ws.btable_dev.slice_mut(0..btable.len()))?;
+            kv_g.write_layer(k_g, 0, &ws.attn_k, &ws.attn_v, &ws.slots_dev, m)?;
 
-                        k_g.paged_attn_prefill(
-                            &mut ws.attn_out,
-                            &ws.attn_q,
-                            &kv_g.k_pools[0],
-                            &kv_g.v_pools[0],
-                            &ws.btable_dev,
-                            kv_pos0 as u32,
-                            m,
-                            kv_g.block_size as u32,
-                            nqh_sh as u32,
-                            1,
-                            hd as u32,
-                            scale,
-                            0,
-                            0.0,
-                            kv_g.dtype.code(),
-                        )?;
-                        let wo_act = if t_n == 1 && wo_ref[gi].uses_dp4a() {
-                            quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.attn_out, nqh_sh * hd)?
-                        } else {
-                            None
-                        };
-                        let o_part = unsafe { &mut *o_ref[gi].get() };
-                        wo_ref[gi].matmul(k_g, o_part, &ws.attn_out, wo_act, m)?;
+            k_g.paged_attn_prefill(
+                &mut ws.attn_out,
+                &ws.attn_q,
+                &kv_g.k_pools[0],
+                &kv_g.v_pools[0],
+                &ws.btable_dev,
+                kv_pos0 as u32,
+                m,
+                kv_g.block_size as u32,
+                nqh_sh as u32,
+                1,
+                hd as u32,
+                scale,
+                0,
+                0.0,
+                kv_g.dtype.code(),
+            )?;
+            let wo_act = if t_n == 1 && wo_ref[gi].uses_dp4a() {
+                quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.attn_out, nqh_sh * hd)?
+            } else {
+                None
+            };
+            let o_part = unsafe { &mut *o_ref[gi].get() };
+            wo_ref[gi].matmul(k_g, o_part, &ws.attn_out, wo_act, m)?;
 
-                        all_reduce_coop(
-                            gi,
-                            world,
-                            k_g,
-                            s_g,
-                            tp_events_ref,
-                            o_ref,
-                            &mut ws.acc,
-                            &mut ws.recv,
-                            (t_n * h) as u32,
-                            bar_ref,
-                        )?;
-                        {
-                            let o_red = unsafe { &*o_ref[gi].get() };
-                            k_g.add_assign(&mut ws.mtp_x, o_red, (t_n * h) as u32)?;
-                        }
+            all_reduce_coop(
+                gi,
+                world,
+                k_g,
+                s_g,
+                tp_events_ref,
+                o_ref,
+                &mut ws.acc,
+                &mut ws.recv,
+                (t_n * h) as u32,
+                bar_ref,
+            )?;
+            {
+                let o_red = unsafe { &*o_ref[gi].get() };
+                k_g.add_assign(&mut ws.mtp_x, o_red, (t_n * h) as u32)?;
+            }
 
-                        let has_sc = if let NcFfn::Moe { pre_exp_norm: Some(pn), .. } = &ffn_ref[gi] {
-                            k_g.rms_norm(&mut ws.shortcut_buf, &ws.mtp_x, pn, cfg_ref.eps, m, hu)?;
-                            true
-                        } else {
-                            false
-                        };
-                        k_g.rms_norm(&mut ws.normed, &ws.mtp_x, &fn_ref[gi], cfg_ref.eps, m, hu)?;
-                        let sc_in = if has_sc { &ws.shortcut_buf } else { &ws.normed };
-                        let d_part = unsafe { &mut *d_ref[gi].get() };
-                        exec_ffn_shard(
-                            gi,
-                            world,
-                            k_g,
-                            s_g,
-                            tp_events_ref,
-                            cfg_ref,
-                            &ffn_ref[gi],
-                            &ws.normed,
-                            sc_in,
-                            d_part,
-                            lat_ref,
-                            &mut ws.acc,
-                            &mut ws.recv,
-                            &mut ws.ffn_inter,
-                            &mut ws.ffn_up,
-                            &mut ws.moe_r_logits,
-                            &mut ws.moe_z_lat,
-                            &mut ws.moe_z_lat_act,
-                            &mut ws.moe_top_ids,
-                            &mut ws.moe_top_w,
-                            &mut ws.moe_exp_counts,
-                            &mut ws.moe_exp_pairs,
-                            &mut ws.moe_active,
-                            &mut ws.moe_n_active,
-                            &mut ws.moe_inter,
-                            &mut ws.moe_inter_act,
-                            &mut ws.moe_lat_slice,
-                            &mut ws.moe_routed_part,
-                            &mut ws.act_a,
-                            &mut ws.act_b,
-                            bar_ref,
-                            t_n,
-                            false,
-                        )?;
-                        all_reduce_coop(
-                            gi,
-                            world,
-                            k_g,
-                            s_g,
-                            tp_events_ref,
-                            d_ref,
-                            &mut ws.acc,
-                            &mut ws.recv,
-                            (t_n * h) as u32,
-                            bar_ref,
-                        )?;
-                        {
-                            let d_red = unsafe { &*d_ref[gi].get() };
-                            k_g.add_assign(&mut ws.mtp_x, d_red, (t_n * h) as u32)?;
-                        }
+            let has_sc = if let NcFfn::Moe { pre_exp_norm: Some(pn), .. } = &ffn_ref[gi] {
+                k_g.rms_norm(&mut ws.shortcut_buf, &ws.mtp_x, pn, cfg_ref.eps, m, hu)?;
+                true
+            } else {
+                false
+            };
+            k_g.rms_norm(&mut ws.normed, &ws.mtp_x, &fn_ref[gi], cfg_ref.eps, m, hu)?;
+            let sc_in = if has_sc { &ws.shortcut_buf } else { &ws.normed };
+            let d_part = unsafe { &mut *d_ref[gi].get() };
+            exec_ffn_shard(
+                gi,
+                world,
+                k_g,
+                s_g,
+                tp_events_ref,
+                cfg_ref,
+                &ffn_ref[gi],
+                &ws.normed,
+                sc_in,
+                d_part,
+                lat_ref,
+                &mut ws.acc,
+                &mut ws.recv,
+                &mut ws.ffn_inter,
+                &mut ws.ffn_up,
+                &mut ws.moe_r_logits,
+                &mut ws.moe_z_lat,
+                &mut ws.moe_z_lat_act,
+                &mut ws.moe_top_ids,
+                &mut ws.moe_top_w,
+                &mut ws.moe_exp_counts,
+                &mut ws.moe_exp_pairs,
+                &mut ws.moe_active,
+                &mut ws.moe_n_active,
+                &mut ws.moe_inter,
+                &mut ws.moe_inter_act,
+                &mut ws.moe_lat_slice,
+                &mut ws.moe_routed_part,
+                &mut ws.act_a,
+                &mut ws.act_b,
+                bar_ref,
+                t_n,
+                false,
+            )?;
+            all_reduce_coop(
+                gi,
+                world,
+                k_g,
+                s_g,
+                tp_events_ref,
+                d_ref,
+                &mut ws.acc,
+                &mut ws.recv,
+                (t_n * h) as u32,
+                bar_ref,
+            )?;
+            {
+                let d_red = unsafe { &*d_ref[gi].get() };
+                k_g.add_assign(&mut ws.mtp_x, d_red, (t_n * h) as u32)?;
+            }
 
-                        s_g.memcpy_dtod(&ws.mtp_x.slice((t_n - 1) * h..t_n * h), prev_h_g)?;
-                        k_g.rms_norm(&mut ws.last_n, prev_h_g, &shn_ref[gi], cfg_ref.eps, 1, hu)?;
-                        let lm_act = if out_w_ref[gi].uses_dp4a() {
-                            quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.last_n, h)?
-                        } else {
-                            None
-                        };
-                        out_w_ref[gi].matmul(k_g, &mut ws.logits, &ws.last_n, lm_act, 1)?;
-                        if (cfg_ref.logit_scale - 1.0).abs() > f32::EPSILON {
-                            k_g.scale(&mut ws.logits, cfg_ref.logit_scale, vocab_sh as u32)?;
-                        }
-                        if cfg_ref.final_softcap > 0.0 {
-                            k_g.softcap(&mut ws.logits, cfg_ref.final_softcap, vocab_sh as u32)?;
-                        }
-                        k_g.argmax_rows_val(
-                            &mut ws.best_ids,
-                            Some(&mut ws.best_vals),
-                            &ws.logits,
-                            1,
-                            vocab_sh as u32,
-                            (gi * vocab_sh) as u32,
-                        )?;
-                        let gid = s_g.clone_dtoh(&ws.best_ids.slice(0..1))?[0];
-                        let val = s_g.clone_dtoh(&ws.best_vals.slice(0..1))?[0];
-                        Ok((gid, val))
+            s_g.memcpy_dtod(&ws.mtp_x.slice((t_n - 1) * h..t_n * h), prev_h_g)?;
+            k_g.rms_norm(&mut ws.last_n, prev_h_g, &shn_ref[gi], cfg_ref.eps, 1, hu)?;
+            let lm_act = if out_w_ref[gi].uses_dp4a() {
+                quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.last_n, h)?
+            } else {
+                None
+            };
+            out_w_ref[gi].matmul(k_g, &mut ws.logits, &ws.last_n, lm_act, 1)?;
+            if (cfg_ref.logit_scale - 1.0).abs() > f32::EPSILON {
+                k_g.scale(&mut ws.logits, cfg_ref.logit_scale, vocab_sh as u32)?;
+            }
+            if cfg_ref.final_softcap > 0.0 {
+                k_g.softcap(&mut ws.logits, cfg_ref.final_softcap, vocab_sh as u32)?;
+            }
+            k_g.argmax_rows_val(
+                &mut ws.best_ids,
+                Some(&mut ws.best_vals),
+                &ws.logits,
+                1,
+                vocab_sh as u32,
+                (gi * vocab_sh) as u32,
+            )?;
+            let gid = s_g.clone_dtoh(&ws.best_ids.slice(0..1))?[0];
+            let val = s_g.clone_dtoh(&ws.best_vals.slice(0..1))?[0];
+            Ok((gid, val))
         })?;
 
         let mut best_tok = 0u32;
@@ -6255,8 +6190,7 @@ impl Backend for NemoChonkBackend {
             (s_toks, s_h, cold, st.btable.clone(), kv0)
         };
 
-        let first_tok =
-            self.run_mtp_pass(&btable_snapshot, kv_pos0, &sync_toks, Some(&sync_h_flat), false)?;
+        let first_tok = self.run_mtp_pass(&btable_snapshot, kv_pos0, &sync_toks, Some(&sync_h_flat), false)?;
         if is_cold_long_prompt {
             // Warmed 1 step into MTP KV; wait until >= 4 contextual tokens are populated before drafting.
             return Ok(vec![]);
@@ -6268,13 +6202,8 @@ impl Backend for NemoChonkBackend {
         let base_kv_after_sync = kv_pos0 + sync_toks.len();
 
         for step_idx in 1..depth {
-            let next_tok = self.run_mtp_pass(
-                &btable_snapshot,
-                base_kv_after_sync + (step_idx - 1),
-                &[cur_tok],
-                None,
-                true,
-            )?;
+            let next_tok =
+                self.run_mtp_pass(&btable_snapshot, base_kv_after_sync + (step_idx - 1), &[cur_tok], None, true)?;
             cur_tok = next_tok;
             drafted.push(cur_tok);
         }

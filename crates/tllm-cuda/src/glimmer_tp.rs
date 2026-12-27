@@ -26,6 +26,7 @@ const DEFAULT_PREFILL_CHUNK: usize = 2048;
 const MAX_DECODE_BATCH: usize = 64;
 const MAX_DECODE_BLOCKS_PER_SEQ: usize = 65_536;
 
+#[allow(clippy::large_enum_variant)]
 enum GlimmerQkvg {
     Fused(QuantWeight),
     Split { wq: QuantWeight, wk: QuantWeight, wv: QuantWeight, attn_gate: QuantWeight },
@@ -45,8 +46,8 @@ struct LayerShard {
     k_norm: CudaSlice<f32>,    // replicated [hd]
     post_attn_norm: CudaSlice<f32>,
     ffn_norm: CudaSlice<f32>,
-    ffn: GlimmerFfn,           // col-parallel [2 * n_ff/W, hidden]
-    ffn_down: QuantWeight,     // row-parallel [hidden, n_ff/W]
+    ffn: GlimmerFfn,       // col-parallel [2 * n_ff/W, hidden]
+    ffn_down: QuantWeight, // row-parallel [hidden, n_ff/W]
     post_ffn_norm: CudaSlice<f32>,
 }
 
@@ -2122,7 +2123,8 @@ impl MuseGlimmerTpBackend {
             } else {
                 btable.len().max(1)
             };
-            let use_graph = can_graph_step && btable.len() <= bt_stride && m_run * bt_stride <= MAX_DECODE_BLOCKS_PER_SEQ;
+            let use_graph =
+                can_graph_step && btable.len() <= bt_stride && m_run * bt_stride <= MAX_DECODE_BLOCKS_PER_SEQ;
             let m_exec = if use_graph { m_run } else { t_n };
             let bt_exec = if use_graph { bt_stride } else { btable.len().max(1) };
 
@@ -2211,11 +2213,7 @@ impl MuseGlimmerTpBackend {
                 db.pinned.upload_async(stream_g, cos_ref, &mut db.b.cos.slice_mut(0..cos_ref.len()))?;
                 db.pinned.upload_async(stream_g, sin_ref, &mut db.b.sin.slice_mut(0..sin_ref.len()))?;
                 db.pinned.upload_async(stream_g, slots_ref, &mut db.slots.slice_mut(0..slots_ref.len()))?;
-                db.pinned.upload_async(
-                    stream_g,
-                    btable_ref,
-                    &mut db.btable_1.slice_mut(0..btable_ref.len()),
-                )?;
+                db.pinned.upload_async(stream_g, btable_ref, &mut db.btable_1.slice_mut(0..btable_ref.len()))?;
                 if t_n == 1 || verify_decode {
                     db.pinned.upload_async(stream_g, sl1_ref, &mut db.seq_lens.slice_mut(0..sl1_ref.len()))?;
                 }
@@ -2232,29 +2230,10 @@ impl MuseGlimmerTpBackend {
                     let blks = bt_exec as u32;
                     Self::dflash_capture(k, taps_ref, 0, db.dflash_feats.as_mut(), &db.b.x, m_exec, h)?;
                     for il in 0..cfg.n_layers {
-                        let ctx = PhaseCtx {
-                            k,
-                            s,
-                            layer: &layers_g[il],
-                            cfg,
-                            il,
-                            nqh_sh: nqh,
-                            nkvh_sh: nkvh,
-                            nff_sh: nff,
-                        };
+                        let ctx =
+                            PhaseCtx { k, s, layer: &layers_g[il], cfg, il, nqh_sh: nqh, nkvh_sh: nkvh, nff_sh: nff };
                         let o = unsafe { &mut *o_cells[gi].get() };
-                        ctx.attn_paged(
-                            pos0,
-                            m_exec,
-                            &mut db.b,
-                            o,
-                            kv_g,
-                            &db.slots,
-                            &db.btable_1,
-                            sl_opt,
-                            blks,
-                            graph,
-                        )?;
+                        ctx.attn_paged(pos0, m_exec, &mut db.b, o, kv_g, &db.slots, &db.btable_1, sl_opt, blks, graph)?;
                         prof.mark(s, 1);
                         if graph {
                             if W > 1 {
@@ -2378,9 +2357,10 @@ impl MuseGlimmerTpBackend {
 
         // Prefill chunk path: reuse persistent `self.prefill_bufs` (`0` `cuMemAlloc`s!) whenever eligible.
         let logit_rows = if need_logits { lm_rows as usize } else { 1 };
-        let use_persistent_pf = self.prefill_bufs.as_ref().is_some_and(|pb| {
-            t_n <= pb[0].cap && btable.len() <= pb[0].btable.len() && logit_rows == 1
-        });
+        let use_persistent_pf = self
+            .prefill_bufs
+            .as_ref()
+            .is_some_and(|pb| t_n <= pb[0].cap && btable.len() <= pb[0].btable.len() && logit_rows == 1);
         if use_persistent_pf {
             let pbufs = self.prefill_bufs.as_mut().unwrap();
             let kv_pools = self.kv_pools.as_mut().unwrap();
@@ -2742,9 +2722,8 @@ impl MuseGlimmerTpBackend {
             }
         }
         let max_blks = btables.iter().map(|t| t.len()).max().unwrap_or(1).max(1);
-        let can_graph_batch = self.cuda_graphs
-            && b_n <= self.cuda_graph_max_bs
-            && (self.world == 1 || self.tp.events.spin_enabled());
+        let can_graph_batch =
+            self.cuda_graphs && b_n <= self.cuda_graph_max_bs && (self.world == 1 || self.tp.events.spin_enabled());
         let b_run = if can_graph_batch {
             match b_n {
                 1 => 1,
@@ -2855,16 +2834,7 @@ impl MuseGlimmerTpBackend {
              -> Result<()> {
                 Self::dflash_capture(k, taps_ref, 0, db.dflash_feats.as_mut(), &db.b.x, b_run, h)?;
                 for il in 0..cfg.n_layers {
-                    let ctx = PhaseCtx {
-                        k,
-                        s,
-                        layer: &layers_g[il],
-                        cfg,
-                        il,
-                        nqh_sh: nqh,
-                        nkvh_sh: nkvh,
-                        nff_sh: nff,
-                    };
+                    let ctx = PhaseCtx { k, s, layer: &layers_g[il], cfg, il, nqh_sh: nqh, nkvh_sh: nkvh, nff_sh: nff };
                     let o = unsafe { &mut *o_cells[gi].get() };
                     ctx.attn_paged_batched(
                         b_run,
@@ -2921,9 +2891,7 @@ impl MuseGlimmerTpBackend {
                     }
                     Some(TpGraphSlot::Warmed) => {
                         cg.s.join(stream_g)?;
-                        cg.s.begin_capture(
-                            cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED,
-                        )?;
+                        cg.s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
                         let r = run_layers(&cg.k, &cg.s, true, db, kv_g);
                         let g = cg.s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
                         match (r, g) {

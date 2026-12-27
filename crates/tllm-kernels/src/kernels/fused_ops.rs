@@ -149,14 +149,8 @@ fn unpack_bf16x8(p: [u32; 4]) -> [f32; 8] {
 
 #[inline(always)]
 unsafe fn st_f32x8(buf: *mut f32, off8: usize, v: [f32; 8]) {
-    st_global_v4_u32(
-        buf.add(off8) as *mut u32,
-        [v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), v[3].to_bits()],
-    );
-    st_global_v4_u32(
-        buf.add(off8 + 4) as *mut u32,
-        [v[4].to_bits(), v[5].to_bits(), v[6].to_bits(), v[7].to_bits()],
-    );
+    st_global_v4_u32(buf.add(off8) as *mut u32, [v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), v[3].to_bits()]);
+    st_global_v4_u32(buf.add(off8 + 4) as *mut u32, [v[4].to_bits(), v[5].to_bits(), v[6].to_bits(), v[7].to_bits()]);
 }
 
 #[inline(always)]
@@ -446,12 +440,8 @@ pub unsafe extern "ptx-kernel" fn custom_allreduce_2stage_bf16(
             s[6] += v[6];
             s[7] += v[7];
         });
-        let r_packed = [
-            pack_bf16x2(s[0], s[1]),
-            pack_bf16x2(s[2], s[3]),
-            pack_bf16x2(s[4], s[5]),
-            pack_bf16x2(s[6], s[7]),
-        ];
+        let r_packed =
+            [pack_bf16x2(s[0], s[1]), pack_bf16x2(s[2], s[3]), pack_bf16x2(s[4], s[5]), pack_bf16x2(s[6], s[7])];
         st_wt_v4_u32(own_s2.add(s_vec * 4), r_packed);
         st_f32x8(buf_ptr, off8, unpack_bf16x8(r_packed));
         s_vec += total_threads;
@@ -478,8 +468,8 @@ pub unsafe extern "ptx-kernel" fn custom_allreduce_2stage_bf16(
     while s_vec < seg_vec8 {
         u8_unroll!(p, wu, {
             if p != ru {
-                let peer_s2 = ((peer_ptr(p0, p1, p2, p3, p4, p5, p6, p7, p) + STAGE2_BYTE_OFF) as *const u32)
-                    .add(s_vec * 4);
+                let peer_s2 =
+                    ((peer_ptr(p0, p1, p2, p3, p4, p5, p6, p7, p) + STAGE2_BYTE_OFF) as *const u32).add(s_vec * 4);
                 let r_packed = ld_cv_v4_u32(peer_s2);
                 let vid = p * seg_vec8 + s_vec;
                 st_f32x8(buf_ptr, vid * 8, unpack_bf16x8(r_packed));
@@ -784,12 +774,8 @@ pub unsafe extern "ptx-kernel" fn custom_allreduce_push_2stage_bf16(
             s[6] += v[6];
             s[7] += v[7];
         });
-        let r_packed = [
-            pack_bf16x2(s[0], s[1]),
-            pack_bf16x2(s[2], s[3]),
-            pack_bf16x2(s[4], s[5]),
-            pack_bf16x2(s[6], s[7]),
-        ];
+        let r_packed =
+            [pack_bf16x2(s[0], s[1]), pack_bf16x2(s[2], s[3]), pack_bf16x2(s[4], s[5]), pack_bf16x2(s[6], s[7])];
         st_f32x8(buf_ptr, off8, unpack_bf16x8(r_packed));
         u8_unroll!(p, wu, {
             if p != ru {
@@ -921,11 +907,7 @@ pub unsafe extern "ptx-kernel" fn rms_norm_quantize_q8_f32(
         if !norm_out.is_null() {
             *norm_out.add(base + col) = nv;
         }
-        warp_quantize_q8_store(
-            out_act.add((row as usize * n_blk_row as usize + blk as usize) * 40),
-            lane,
-            nv,
-        );
+        warp_quantize_q8_store(out_act.add((row as usize * n_blk_row as usize + blk as usize) * 40), lane, nv);
         blk += 8;
     }
 }
@@ -981,11 +963,7 @@ pub unsafe extern "ptx-kernel" fn rms_norm_add_quantize_q8_f32(
         if !norm_out.is_null() {
             *norm_out.add(base + col) = nv;
         }
-        warp_quantize_q8_store(
-            out_act.add((row as usize * n_blk_row as usize + blk as usize) * 40),
-            lane,
-            nv,
-        );
+        warp_quantize_q8_store(out_act.add((row as usize * n_blk_row as usize + blk as usize) * 40), lane, nv);
         blk += 8;
     }
 }
@@ -1234,9 +1212,7 @@ unsafe fn ptx_ln(x: f32) -> f32 {
 
 #[inline(always)]
 fn splitmix64_u01(seed: u64, row: u32, global_idx: u32) -> f32 {
-    let mut z = seed
-        .wrapping_add(((row as u64) << 32) | (global_idx as u64))
-        .wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = seed.wrapping_add(((row as u64) << 32) | (global_idx as u64)).wrapping_add(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^= z >> 31;

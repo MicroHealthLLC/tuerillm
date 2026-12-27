@@ -461,10 +461,8 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
             let max_spec_cfg = opts.ngram_spec_tokens.max(opts.model_spec_tokens);
             // `TLLM_SPEC_MAX_BATCH` overrides `opts.spec_max_batch`: largest decode batch that runs
             // batched speculative rounds; above it the batch is compute-heavy enough that plain decode wins.
-            let spec_max_batch: usize = std::env::var("TLLM_SPEC_MAX_BATCH")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(opts.spec_max_batch);
+            let spec_max_batch: usize =
+                std::env::var("TLLM_SPEC_MAX_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(opts.spec_max_batch);
             let kv = BlockManager::new(info.num_kv_blocks, info.block_size, opts.prefix_cache);
             let mut sched = Scheduler::new(
                 SchedConfig {

@@ -403,21 +403,20 @@ impl Kernels {
         } else {
             m80.as_ref().and_then(|m| m.load_function("moe_w8a8_r256_t32").ok())
         };
-        let moe_w8a8_tiled = if moe_w8a8.is_none()
-            || std::env::var("TLLM_MOE_W8A8_TILED").is_ok_and(|v| v == "0" || v == "off")
-        {
-            None
-        } else {
-            m80.as_ref().and_then(|m| {
-                let fn_t = m.load_function("moe_w8a8_tiled_128x32").ok()?;
-                fn_t.set_attribute(
-                    cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    w8t_smem(128, 32, 4) as i32,
-                )
-                .ok()?;
-                Some(fn_t)
-            })
-        };
+        let moe_w8a8_tiled =
+            if moe_w8a8.is_none() || std::env::var("TLLM_MOE_W8A8_TILED").is_ok_and(|v| v == "0" || v == "off") {
+                None
+            } else {
+                m80.as_ref().and_then(|m| {
+                    let fn_t = m.load_function("moe_w8a8_tiled_128x32").ok()?;
+                    fn_t.set_attribute(
+                        cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        w8t_smem(128, 32, 4) as i32,
+                    )
+                    .ok()?;
+                    Some(fn_t)
+                })
+            };
         let w8a8 = if std::env::var("TLLM_W8A8").is_ok_and(|v| v == "0" || v == "off") { None } else { w8a8 };
         // The tiled prefill kernels need > 48 KB of dynamic shared memory (opt-in attribute).
         let w8a8_tiled: Option<[CudaFunction; W8A8_TILED.len()]> = match (&m80, &w8a8) {
@@ -1895,9 +1894,8 @@ impl Kernels {
         n_out: u32,
     ) -> Result<bool> {
         static MAX_M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        let max_m = *MAX_M.get_or_init(|| {
-            std::env::var("TLLM_GEMV_V4_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
-        });
+        let max_m =
+            *MAX_M.get_or_init(|| std::env::var("TLLM_GEMV_V4_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16));
         let Some(fns) = &self.gemv_q8_0_v4 else { return Ok(false) };
         if m == 0 || m > max_m.min(16) || !n_in.is_multiple_of(32) {
             return Ok(false);
@@ -1937,9 +1935,8 @@ impl Kernels {
         n_out: u32,
     ) -> Result<bool> {
         static MAX_M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        let max_m = *MAX_M.get_or_init(|| {
-            std::env::var("TLLM_GEMV_V4_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
-        });
+        let max_m =
+            *MAX_M.get_or_init(|| std::env::var("TLLM_GEMV_V4_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16));
         let Some(fns) = &self.gemv_mxfp4_v4 else { return Ok(false) };
         if m == 0 || m > max_m.min(16) || !n_in.is_multiple_of(32) {
             return Ok(false);
@@ -4156,8 +4153,11 @@ impl Kernels {
         }
         anyhow::ensure!(inter.is_multiple_of(32), "gated_mlp_split_quant_q8: inter {inter} must be multiple of 32");
         let total_blks = m * (inter / 32);
-        let cfg =
-            LaunchConfig { grid_dim: (total_blks.div_ceil(8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let cfg = LaunchConfig {
+            grid_dim: (total_blks.div_ceil(8).max(1), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
         let null_ptr: u64 = 0;
         let mut lb = self.stream.launch_builder(&self.gated_mlp_split_quant_q8);
         lb.arg(out_act);
@@ -4570,13 +4570,7 @@ impl Kernels {
                         unsafe { lb.launch(cfg_up) }?;
                     }
                     let mut lb = s.launch_builder(&self.moe_act_quant_q8_dev);
-                    lb.arg(&mut sc.iq)
-                        .arg(&*gb)
-                        .arg(&sc.ubuf)
-                        .arg(&sc.n_local)
-                        .arg(&ef)
-                        .arg(&act_kind)
-                        .arg(&clamp);
+                    lb.arg(&mut sc.iq).arg(&*gb).arg(&sc.ubuf).arg(&sc.n_local).arg(&ef).arg(&act_kind).arg(&clamp);
                     unsafe { lb.launch(aq_cfg) }?;
                 } else {
                     let mut lb = s.launch_builder(&self.moe_act_quant_q8_dev);
@@ -4649,13 +4643,7 @@ impl Kernels {
                 if let (Some(gp), Some(gb)) = (gate_ptrs, sc.gbuf.as_mut()) {
                     gemm(gb, gp, &sc.zq, &sc.sorted, &sc.tiles, ei, ef, gate_ty, tk, 0)?;
                     let mut lb = s.launch_builder(&self.moe_act_quant_q8_dev);
-                    lb.arg(&mut sc.iq)
-                        .arg(&*gb)
-                        .arg(&sc.ubuf)
-                        .arg(&sc.n_local)
-                        .arg(&ef)
-                        .arg(&act_kind)
-                        .arg(&clamp);
+                    lb.arg(&mut sc.iq).arg(&*gb).arg(&sc.ubuf).arg(&sc.n_local).arg(&ef).arg(&act_kind).arg(&clamp);
                     unsafe { lb.launch(aq_cfg) }?;
                 } else {
                     let mut lb = s.launch_builder(&self.moe_act_quant_q8_dev);
@@ -4934,8 +4922,7 @@ impl Kernels {
         let ut = up_ty as u32;
         let gt = gate_ty as u32;
         let rows = active.map_or(exp_count, |a| a.2.clamp(1, exp_count));
-        let use_v4 = n_in.is_multiple_of(32)
-            && !std::env::var("TLLM_MOE_GROUPED_V4").is_ok_and(|v| v == "0");
+        let use_v4 = n_in.is_multiple_of(32) && !std::env::var("TLLM_MOE_GROUPED_V4").is_ok_and(|v| v == "0");
         let (cfg, func) = if use_v4 {
             (
                 LaunchConfig {
@@ -5003,8 +4990,7 @@ impl Kernels {
         let null_ptr: u64 = 0;
         let dt = down_ty as u32;
         let rows = active.map_or(exp_count, |a| a.2.clamp(1, exp_count));
-        let use_v4 = n_ff.is_multiple_of(32)
-            && !std::env::var("TLLM_MOE_GROUPED_V4").is_ok_and(|v| v == "0");
+        let use_v4 = n_ff.is_multiple_of(32) && !std::env::var("TLLM_MOE_GROUPED_V4").is_ok_and(|v| v == "0");
         let (cfg, func) = if use_v4 {
             (
                 LaunchConfig {

@@ -247,7 +247,9 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
         a.no_enable_log_requests,
     ); // Compatibility flags accepted cleanly from vLLM / SGLang Helm charts.
     let chat_template_override = match &a.chat_template {
-        Some(p) => Some(std::fs::read_to_string(p).with_context(|| format!("reading --chat-template {}", p.display()))?),
+        Some(p) => {
+            Some(std::fs::read_to_string(p).with_context(|| format!("reading --chat-template {}", p.display()))?)
+        }
         None => None,
     };
     init_logging(&c);
@@ -387,11 +389,8 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
             } else {
                 c.engine.speculative.clone()
             };
-            let eff_kv_dtype = if m.kv_cache_dtype.is_empty() {
-                c.engine.kv_cache_dtype.as_str()
-            } else {
-                m.kv_cache_dtype.as_str()
-            };
+            let eff_kv_dtype =
+                if m.kv_cache_dtype.is_empty() { c.engine.kv_cache_dtype.as_str() } else { m.kv_cache_dtype.as_str() };
             let eff_kv_norm = tllm_core::config::normalize_kv_cache_dtype(eff_kv_dtype);
             let eff_isq = if m.isq.is_empty() { c.engine.isq.as_str() } else { m.isq.as_str() };
             let explicit_draft = if !c.engine.spec_draft_model.is_empty() {

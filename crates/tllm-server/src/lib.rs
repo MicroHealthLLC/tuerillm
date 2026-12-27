@@ -650,12 +650,7 @@ pub fn mock_runtime(name: &str, kind: ModelKind, replicas: usize) -> ModelRuntim
         .map(|i| {
             spawn(
                 Box::new(MockBackend::new(tok.vocab_size())),
-                EngineOptions {
-                    max_batch_tokens: 8192,
-                    max_seqs: 256,
-                    prefix_cache: true,
-                    ..Default::default()
-                },
+                EngineOptions { max_batch_tokens: 8192, max_seqs: 256, prefix_cache: true, ..Default::default() },
                 &format!("{name}-{i}"),
             )
         })

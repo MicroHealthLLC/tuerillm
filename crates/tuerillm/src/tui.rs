@@ -386,11 +386,8 @@ async fn interactive_chat_tester(explicit: Option<&Path>, c: &mut Config, cfg_pa
         let model = if models.len() == 1 {
             models[0].clone()
         } else {
-            let mi = Select::with_theme(&theme())
-                .with_prompt("Select served model")
-                .items(&models)
-                .default(0)
-                .interact()?;
+            let mi =
+                Select::with_theme(&theme()).with_prompt("Select served model").items(&models).default(0).interact()?;
             models[mi].clone()
         };
         return chat_repl(&client, &url, eff_key, model, models).await;
@@ -455,9 +452,7 @@ async fn chat_repl(
     println!(
         "\x1b[1;36m│\x1b[0m  \x1b[1;37m💬 Interactive Model Chat & Tester\x1b[0m  ·  Model: \x1b[1;32m{model}\x1b[0m"
     );
-    println!(
-        "\x1b[1;36m│\x1b[0m  Endpoint: {url}  ·  temp={temperature}  max_tokens={max_tokens}  think=on"
-    );
+    println!("\x1b[1;36m│\x1b[0m  Endpoint: {url}  ·  temp={temperature}  max_tokens={max_tokens}  think=on");
     println!(
         "\x1b[1;36m│\x1b[0m  \x1b[2mCommands: /help  /model  /temp <v>  /max <n>  /system <p>  /think  /bench  /status  /clear  /exit\x1b[0m"
     );
@@ -703,16 +698,11 @@ async fn chat_repl(
 
         let wall = t0.elapsed();
         let ttft_d = ttft.unwrap_or(wall);
-        let comp_toks = usage
-            .as_ref()
-            .and_then(|u| u["completion_tokens"].as_u64())
-            .map(|n| n as usize)
-            .unwrap_or(streamed_chunks);
+        let comp_toks =
+            usage.as_ref().and_then(|u| u["completion_tokens"].as_u64()).map(|n| n as usize).unwrap_or(streamed_chunks);
         let prompt_toks = usage.as_ref().and_then(|u| u["prompt_tokens"].as_u64()).unwrap_or(0);
-        let cached_toks = usage
-            .as_ref()
-            .and_then(|u| u["prompt_tokens_details"]["cached_tokens"].as_u64())
-            .unwrap_or(0);
+        let cached_toks =
+            usage.as_ref().and_then(|u| u["prompt_tokens_details"]["cached_tokens"].as_u64()).unwrap_or(0);
         let gen_secs = wall.saturating_sub(ttft_d).as_secs_f64();
         let decode_tps = if comp_toks > 1 && gen_secs > 1e-4 {
             (comp_toks - 1) as f64 / gen_secs
@@ -745,13 +735,23 @@ fn interactive_engine_flags(c: &mut Config, cfg_path: &Path) -> Result<()> {
                 c.engine.speculative
             ),
             format!("🔢 Speculative Draft Tokens  : {}  (e.g. 15 for DFlash-2, 3 for MTP)", c.engine.spec_tokens),
-            format!("📊 Speculative Max Batch     : {}  (concurrent decode limit for speculation)", c.engine.spec_max_batch),
+            format!(
+                "📊 Speculative Max Batch     : {}  (concurrent decode limit for speculation)",
+                c.engine.spec_max_batch
+            ),
             format!("🧠 KV Cache Dtype            : {}  (auto | fp8 | bf16 | f16)", c.engine.kv_cache_dtype),
             format!(
                 "📜 Default / Max Context     : {}  (0 = maximize to model native limit, e.g. 1M)",
-                if c.engine.default_context == 0 { "MAX (model native)".into() } else { c.engine.default_context.to_string() }
+                if c.engine.default_context == 0 {
+                    "MAX (model native)".into()
+                } else {
+                    c.engine.default_context.to_string()
+                }
             ),
-            format!("📈 CUDA Graphs               : {}  (max batch captured: {})", c.engine.cuda_graphs, c.engine.cuda_graph_max_bs),
+            format!(
+                "📈 CUDA Graphs               : {}  (max batch captured: {})",
+                c.engine.cuda_graphs, c.engine.cuda_graph_max_bs
+            ),
             format!(
                 "⚙️  Batching & Prefill        : max_seqs={} · max_batch_tokens={} · chunk={}",
                 c.engine.max_seqs, c.engine.max_batch_tokens, c.engine.chunked_prefill_size

@@ -578,7 +578,7 @@ impl PinnedHostD2h {
         }
         let elem_sz = core::mem::size_of::<T>();
         let nbytes = len * elem_sz;
-        assert!(self.ptr.is_null() == false && dst_byte_off + nbytes <= self.cap);
+        assert!(!self.ptr.is_null() && dst_byte_off + nbytes <= self.cap);
         assert!(src_off + len <= src.len());
         unsafe {
             let _ = stream.context().bind_to_thread();
@@ -603,7 +603,7 @@ impl PinnedHostD2h {
             return &[];
         }
         assert!(byte_off + len * core::mem::size_of::<T>() <= self.cap);
-        assert!((self.ptr as usize + byte_off) % core::mem::align_of::<T>() == 0);
+        assert!((self.ptr as usize + byte_off).is_multiple_of(core::mem::align_of::<T>()));
         unsafe { core::slice::from_raw_parts(self.ptr.add(byte_off) as *const T, len) }
     }
 }
@@ -681,7 +681,13 @@ struct Dflash2Workspace {
 }
 
 impl Dflash2Workspace {
-    fn allocate(ctx: &Arc<CudaContext>, s: &Arc<CudaStream>, cfg: &DflashConfig, cap: usize, rank: usize) -> Result<Self> {
+    fn allocate(
+        ctx: &Arc<CudaContext>,
+        s: &Arc<CudaStream>,
+        cfg: &DflashConfig,
+        cap: usize,
+        rank: usize,
+    ) -> Result<Self> {
         let blk = cfg.block_size.max(2);
         let h = cfg.hidden;
         let hd = cfg.head_dim;
@@ -866,11 +872,8 @@ impl Dflash2Draft {
         let ws = Dflash2Workspace::allocate(ctx, &s, &cfg, cap, sel_hidden.n_out)?;
         let free_vram = ctx.mem_get_info().map(|(f, _)| f as u64).unwrap_or(16 << 30);
         let default_seqs = if free_vram >= (20 << 30) { 4usize } else { 2usize };
-        let max_seqs = std::env::var("TLLM_DFLASH_SEQS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default_seqs)
-            .max(1);
+        let max_seqs =
+            std::env::var("TLLM_DFLASH_SEQS").ok().and_then(|v| v.parse().ok()).unwrap_or(default_seqs).max(1);
         let per = cfg.n_kv_heads * cfg.head_dim;
         let mut free = Vec::with_capacity(max_seqs);
         for _ in 0..max_seqs {
@@ -1230,7 +1233,16 @@ impl Dflash2Draft {
                 };
                 if let Some(wqkv) = &bw.wqkv {
                     wqkv.matmul(kk, &mut ws.qkv_tmp, &ws.conv, act_conv, m)?;
-                    kk.split3_rows(&mut ws.q, &mut ws.kb, &mut ws.vb, &ws.qkv_tmp, m, q_dim as u32, per as u32, per as u32)?;
+                    kk.split3_rows(
+                        &mut ws.q,
+                        &mut ws.kb,
+                        &mut ws.vb,
+                        &ws.qkv_tmp,
+                        m,
+                        q_dim as u32,
+                        per as u32,
+                        per as u32,
+                    )?;
                 } else {
                     bw.wq.matmul(kk, &mut ws.q, &ws.conv, act_conv, m)?;
                     bw.wk.matmul(kk, &mut ws.kb, &ws.conv, act_conv, m)?;
@@ -1362,16 +1374,12 @@ impl Dflash2Draft {
                 Some(DflashGraphSlot::Warmed) => {
                     let join_res = cg.s.join(&s);
                     if join_res.is_ok() {
-                        if cg
-                            .s
-                            .begin_capture(cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
-                            .is_ok()
-                        {
+                        if cg.s.begin_capture(cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).is_ok() {
                             let r = run_forward(&cg.k, ws);
                             let g = cg.s.end_capture(cu::CUgraphInstantiate_flags(0));
                             match (r, g) {
                                 (Ok(()), Ok(Some(g))) => {
-                                    let launch_res = g.launch().and_then(|()| s.join(&cg.s).map_err(Into::into));
+                                    let launch_res = g.launch().and_then(|()| s.join(&cg.s));
                                     cg.graphs.insert(gkey, DflashGraphSlot::Captured(SendDflashGraph(g)));
                                     if let Err(e) = launch_res {
                                         graph_err = Some(e.into());
