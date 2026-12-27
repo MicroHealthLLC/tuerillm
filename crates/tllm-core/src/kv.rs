@@ -267,6 +267,40 @@ impl BlockManager {
         Ok(())
     }
 
+    /// Overwrite the token at `pos` (async scheduling commits a placeholder for the token the GPU
+    /// is still producing and patches it here once sampled). Content hashes of blocks at or after
+    /// `pos` are dropped and re-sealed so the prefix cache never indexes a placeholder.
+    pub fn set_token(&mut self, seq: SeqId, pos: usize, tok: u32) -> Result<(), KvError> {
+        let mut st = self.seqs.remove(&seq).ok_or(KvError::UnknownSeq(seq))?;
+        if pos >= st.tokens.len() || st.tokens[pos] == tok {
+            self.seqs.insert(seq, st);
+            return Ok(());
+        }
+        st.tokens[pos] = tok;
+        let bs = self.block_size;
+        let first = pos / bs;
+        if st.hashed_blocks > first {
+            for &b in &st.blocks[first..st.hashed_blocks] {
+                if let Some(h) = self.blocks[b as usize].hash {
+                    if self.by_hash.get(&h) == Some(&b) && self.blocks[b as usize].refs <= 1 {
+                        self.by_hash.remove(&h);
+                        self.blocks[b as usize].hash = None;
+                    }
+                }
+            }
+            st.hashed_blocks = 0;
+            st.last_hash = 0;
+            while st.hashed_blocks < first {
+                let i = st.hashed_blocks;
+                st.last_hash = hash_block(st.last_hash, &st.tokens[i * bs..(i + 1) * bs]);
+                st.hashed_blocks += 1;
+            }
+            self.seal_full_blocks(&mut st);
+        }
+        self.seqs.insert(seq, st);
+        Ok(())
+    }
+
     /// Drop rejected speculative tokens from the tail.
     pub fn truncate(&mut self, seq: SeqId, len: usize) -> Result<(), KvError> {
         let mut st = self.seqs.remove(&seq).ok_or(KvError::UnknownSeq(seq))?;

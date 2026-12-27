@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::grammar::GrammarConstraint;
 use crate::kv::{BlockManager, SeqId};
 use crate::ngram::propose_ngram;
+use crate::overlap::{Overlap, SampleSpec, StepItem, StepJob, PLACEHOLDER};
 use crate::sampler::{sample, Rng, Sampled, SamplingParams};
 use crate::scheduler::{NewSeq, SchedConfig, SchedulePolicy, Scheduler};
 
@@ -140,6 +141,13 @@ pub trait Backend: Send {
     fn batched_verify(&self) -> bool {
         false
     }
+    /// True when [`Backend::forward_step`] accepts decode rows and prefill chunks in ONE call and
+    /// runs them in one forward pass (vLLM V1 mixed batches: every step is a flat token batch).
+    /// The engine then issues one `forward_step` per step instead of a decode pass followed by a
+    /// prefill pass. Decode items come first, then prefill chunks; rows are returned in order.
+    fn mixed_batch(&self) -> bool {
+        false
+    }
     /// Roll back backend-internal recurrent/cache state to `new_computed_len` after draft rejection.
     fn truncate_seq(&mut self, _seq: SeqId, _new_computed_len: usize) {}
     /// Encode a decoded RGB image `(width, height, rgb_bytes)` into `(n_soft_tokens, flat_embeds)`
@@ -218,6 +226,11 @@ pub struct EngineStats {
     /// Speculative tokens proposed by the drafter and how many the target accepted.
     pub spec_drafted: AtomicU64,
     pub spec_accepted: AtomicU64,
+    /// Async (overlap) scheduling: pipelined steps, steps whose successor was already queued
+    /// when they finished, and total host gap between pipelined forwards (microseconds).
+    pub async_steps: AtomicU64,
+    pub overlap_steps: AtomicU64,
+    pub gpu_gap_us: AtomicU64,
 }
 
 impl EngineHandle {
@@ -319,6 +332,248 @@ struct SeqCtx {
     /// shrinks toward the accepted prefix when they are not, so low-acceptance requests
     /// don't pay for long verifies.
     spec_k: usize,
+    /// Async scheduling: outputs of this sequence still on the GPU (placeholders committed).
+    pending: usize,
+    /// Async scheduling: the GPU worker currently owns this sequence's RNG.
+    rng_in_worker: bool,
+    /// Async scheduling: the in-flight output is the last one (length budget or KV exhausted).
+    finish_pending: bool,
+    sample_params: Arc<SamplingParams>,
+}
+
+/// A pipelined step submitted to the GPU worker whose outputs are not yet processed.
+struct InFlight {
+    /// `(seq, token position of its placeholder)` for every sequence producing a token.
+    producing: Vec<(SeqId, usize)>,
+    dec_ids: Vec<SeqId>,
+    pre_ids: Vec<SeqId>,
+}
+
+fn fast_greedy(c: &SeqCtx) -> bool {
+    c.grammar.is_none()
+        && (c.req.params.temperature <= 1e-5 || c.req.params.top_k == 1)
+        && !c.req.params.logprobs
+        && c.req.params.top_logprobs == 0
+        && c.req.params.presence_penalty == 0.0
+        && c.req.params.frequency_penalty == 0.0
+        && c.req.params.repetition_penalty == 1.0
+        && c.req.params.logit_bias.is_empty()
+}
+
+fn uses_penalties(p: &SamplingParams) -> bool {
+    p.presence_penalty != 0.0 || p.frequency_penalty != 0.0 || p.repetition_penalty != 1.0
+}
+
+fn finish_seq(
+    id: SeqId,
+    reason: FinishReason,
+    seqs: &mut HashMap<SeqId, SeqCtx>,
+    sched: &mut Scheduler,
+    backend: &mut dyn Backend,
+    st: &EngineStats,
+) {
+    if let Some(c) = seqs.remove(&id) {
+        let _ = c.tx.send(GenEvent::Done {
+            reason,
+            prompt_tokens: c.prompt_len,
+            completion_tokens: c.tokens.len() - c.prompt_len,
+            cached_tokens: c.cached,
+        });
+        st.cached_prompt_tokens.fetch_add(c.cached as u64, Ordering::Relaxed);
+    }
+    sched.finish(id);
+    backend.release(id);
+}
+
+fn fail_seqs(
+    ids: &[SeqId],
+    e: &anyhow::Error,
+    seqs: &mut HashMap<SeqId, SeqCtx>,
+    sched: &mut Scheduler,
+    backend: &mut dyn Backend,
+) {
+    tracing::error!("forward failed: {e:#}");
+    for &id in ids {
+        if let Some(c) = seqs.remove(&id) {
+            let _ = c.tx.send(GenEvent::Error(format!("inference error: {e}")));
+        }
+        sched.finish(id);
+        backend.release(id);
+    }
+    exit_on_sticky_device_error("forward", e);
+}
+
+/// Process the outputs of a pipelined step: patch placeholders, stream tokens, stop-check and
+/// finish sequences (vLLM V1 `update_from_output` for an async step).
+fn complete_step(
+    inf: InFlight,
+    ov: &Overlap,
+    seqs: &mut HashMap<SeqId, SeqCtx>,
+    sched: &mut Scheduler,
+    backend: &mut dyn Backend,
+    st: &EngineStats,
+) {
+    let out = ov.recv();
+    st.steps.fetch_add(1, Ordering::Relaxed);
+    let mut emitted = Vec::with_capacity(inf.producing.len());
+    for (res, ids) in [(out.decode, &inf.dec_ids), (out.prefill, &inf.pre_ids)] {
+        match res {
+            Ok(v) => emitted.extend(v),
+            Err(e) => fail_seqs(ids, &e, seqs, sched, backend),
+        }
+    }
+    let pos: HashMap<SeqId, usize> = inf.producing.iter().copied().collect();
+    for (id, s) in emitted {
+        let Some(c) = seqs.get_mut(&id) else { continue };
+        if let Some(&p) = pos.get(&id) {
+            sched.set_token(id, p, s.token);
+        }
+        c.pending = c.pending.saturating_sub(1);
+        let _ = c.tx.send(GenEvent::Token { id: s.token, logprob: s.logprob, top: s.top });
+        c.tokens.push(s.token);
+        st.generated_tokens.fetch_add(1, Ordering::Relaxed);
+        let stop = c.req.stop_token_ids.contains(&s.token);
+        let generated = c.tokens.len() - c.prompt_len;
+        if stop || (c.finish_pending && c.pending == 0) || generated >= c.req.max_tokens {
+            let reason = if stop { FinishReason::Stop } else { FinishReason::Length };
+            finish_seq(id, reason, seqs, sched, backend, st);
+        }
+    }
+}
+
+enum SpecRound {
+    /// Every sequence went without a draft; nothing was appended or run.
+    NoDrafts,
+    /// The verify pass failed; draft KV was rolled back.
+    Failed,
+    Ran,
+}
+
+/// One batched speculative round over `ids` (vLLM V1 batched spec decode): draft for every
+/// sequence (per-request `num_spec_tokens` = its adaptive `spec_k`), verify all drafts in ONE
+/// `verify_batch` pass (rows = sum of `K_i + 1`; a sequence without a draft rides along as a
+/// plain decode row), then accept/reject each row with sample-and-compare, which is vLLM's
+/// rejection sampler for a deterministic (one-hot) draft (see [`crate::spec`]). Lossless at
+/// any temperature.
+#[allow(clippy::too_many_arguments)]
+fn spec_round(
+    ids: &[SeqId],
+    seqs: &mut HashMap<SeqId, SeqCtx>,
+    sched: &mut Scheduler,
+    backend: &mut dyn Backend,
+    st: &EngineStats,
+    opts: &EngineOptions,
+    max_spec_cfg: usize,
+) -> SpecRound {
+    // Keep the pass inside one `m <= 64` batch.
+    let per_seq_cap = (64 / ids.len().max(1)).saturating_sub(1).max(1);
+    let mut items = Vec::with_capacity(ids.len());
+    let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(ids.len());
+    let mut greedy = true;
+    for &id in ids {
+        let Some(c) = seqs.get_mut(&id) else { continue };
+        let generated = c.tokens.len() - c.prompt_len;
+        let rem = c.req.max_tokens.saturating_sub(generated).min(c.spec_k.max(1)).min(per_seq_cap);
+        let mut draft = Vec::new();
+        if rem > 0 && !c.tx.is_closed() {
+            if opts.model_spec_tokens > 0 {
+                draft = backend.propose_draft(id, &c.tokens, opts.model_spec_tokens.min(rem)).unwrap_or_default();
+            }
+            if draft.is_empty() && opts.ngram_spec_tokens > 0 {
+                draft = propose_ngram(&c.tokens, opts.ngram_spec_tokens.min(rem));
+            }
+        }
+        if !draft.is_empty() && (!sched.kv.can_append(id, draft.len()) || sched.kv.append(id, &draft).is_err()) {
+            draft.clear();
+        }
+        let mut toks = Vec::with_capacity(1 + draft.len());
+        toks.push(*c.tokens.last().unwrap());
+        toks.extend_from_slice(&draft);
+        greedy &= fast_greedy(c);
+        items.push(ForwardItem {
+            seq: id,
+            tokens: toks,
+            start_pos: c.tokens.len() - 1,
+            block_table: sched.kv.block_table(id).unwrap_or(&[]).to_vec(),
+            need_logits: true,
+            embed_overrides: vec![],
+        });
+        drafts.push(draft);
+    }
+    if drafts.iter().all(|d| d.is_empty()) {
+        return SpecRound::NoDrafts;
+    }
+    let rows = match backend.verify_batch(&items, greedy) {
+        Ok(r) if r.len() == items.len() && r.iter().zip(&items).all(|(r, it)| r.len() == it.tokens.len()) => r,
+        other => {
+            if let Err(e) = &other {
+                tracing::warn!("batched verify failed: {e:#}");
+                exit_on_sticky_device_error("verify_batch", e);
+            }
+            for it in &items {
+                let base_len = it.start_pos + 1;
+                let _ = sched.kv.truncate(it.seq, base_len);
+                backend.truncate_seq(it.seq, base_len - 1);
+            }
+            return SpecRound::Failed;
+        }
+    };
+    st.steps.fetch_add(1, Ordering::Relaxed);
+    for ((it, draft), item_rows) in items.iter().zip(&drafts).zip(rows) {
+        let Some(c) = seqs.get_mut(&it.seq) else { continue };
+        let base_len = it.start_pos + 1;
+        let mut emitted = Vec::with_capacity(draft.len() + 1);
+        let mut all_matched = true;
+        let mut item_rows = item_rows.into_iter();
+        let take = |c: &mut SeqCtx, row: StepLogits| -> Sampled {
+            match row {
+                StepLogits::GreedyToken(t) => Sampled { token: t, logprob: 0.0, top: vec![] },
+                StepLogits::Full(mut r) => {
+                    let hist = &c.tokens[c.prompt_len..];
+                    sample(&mut r, &c.req.params, hist, &mut c.rng)
+                }
+            }
+        };
+        for &cand in draft {
+            let vs = take(c, item_rows.next().unwrap());
+            let _ = c.tx.send(GenEvent::Token { id: vs.token, logprob: vs.logprob, top: vs.top });
+            c.tokens.push(vs.token);
+            emitted.push(vs.token);
+            st.generated_tokens.fetch_add(1, Ordering::Relaxed);
+            let hit_stop = c.req.stop_token_ids.contains(&vs.token);
+            let hit_budget = (c.tokens.len() - c.prompt_len) >= c.req.max_tokens;
+            if vs.token != cand || hit_stop || hit_budget {
+                all_matched = false;
+                break;
+            }
+        }
+        if all_matched && (c.tokens.len() - c.prompt_len) < c.req.max_tokens && sched.kv.can_append(it.seq, 1) {
+            let bonus = take(c, item_rows.next().unwrap());
+            let _ = c.tx.send(GenEvent::Token { id: bonus.token, logprob: bonus.logprob, top: bonus.top });
+            c.tokens.push(bonus.token);
+            emitted.push(bonus.token);
+            st.generated_tokens.fetch_add(1, Ordering::Relaxed);
+        }
+        let at_max = sched.sync_after_spec(it.seq, base_len, &emitted).unwrap_or(true);
+        if !draft.is_empty() {
+            let accepted = if all_matched { draft.len() } else { emitted.len().saturating_sub(1) };
+            c.spec_k = if opts.fixed_spec_block {
+                max_spec_cfg
+            } else {
+                next_spec_k(c.spec_k, draft.len(), accepted, max_spec_cfg)
+            };
+            st.spec_drafted.fetch_add(draft.len() as u64, Ordering::Relaxed);
+            st.spec_accepted.fetch_add(accepted as u64, Ordering::Relaxed);
+        }
+        backend.truncate_seq(it.seq, c.tokens.len() - 1);
+        let generated = c.tokens.len() - c.prompt_len;
+        let stop = c.tokens.last().is_some_and(|t| c.req.stop_token_ids.contains(t));
+        if stop || at_max || generated >= c.req.max_tokens {
+            let reason = if stop { FinishReason::Stop } else { FinishReason::Length };
+            finish_seq(it.seq, reason, seqs, sched, backend, st);
+        }
+    }
+    SpecRound::Ran
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -338,6 +593,15 @@ pub struct EngineOptions {
     pub schedule_policy: SchedulePolicy,
     /// Preserve full `spec_tokens` block size on block-diffusion drafters (`DFlash2`).
     pub fixed_spec_block: bool,
+    /// Overlap scheduling (vLLM `--async-scheduling`, SGLang overlap scheduler): prepare and
+    /// schedule step `N+1` while the GPU runs step `N`. Env override `TLLM_ASYNC_SCHED=0|1`.
+    pub async_scheduling: bool,
+    /// Run batched speculative decoding inside the regular scheduler step (vLLM V1): decoders
+    /// verify their drafts in place of the plain decode pass, prefill chunks run in the same
+    /// step, and no extra plain pass precedes the spec round. Env override `TLLM_SPEC_IN_STEP=0|1`.
+    pub spec_in_step: bool,
+    /// vLLM `--long-prefill-token-threshold` (`0` = auto).
+    pub long_prefill_token_threshold: usize,
 }
 
 impl Default for EngineOptions {
@@ -352,6 +616,9 @@ impl Default for EngineOptions {
             enable_mixed_chunk: true,
             schedule_policy: SchedulePolicy::Fair,
             fixed_spec_block: false,
+            async_scheduling: false,
+            spec_in_step: false,
+            long_prefill_token_threshold: 0,
         }
     }
 }
@@ -369,6 +636,8 @@ struct StepProfile {
     pre_ms: f64,
     sampled: u64,
     emit_ms: f64,
+    /// Host time scheduling and building the step's inputs (on the critical path when sync).
+    sched_ms: f64,
     wall: Option<std::time::Instant>,
 }
 
@@ -395,7 +664,7 @@ impl StepProfile {
         let d = self.dec_steps.max(1) as f64;
         let p = self.pre_steps.max(1) as f64;
         tracing::info!(
-            "step-profile: {} steps in {:.0} ms | decode {} steps avg B={:.1} {:.2} ms/step ({:.0} tok/s) | prefill {} steps {:.0} tok/step {:.2} ms/step ({:.0} tok/s) | emit+sample {:.2} ms/step ({} sampled)",
+            "step-profile: {} steps in {:.0} ms | decode {} steps avg B={:.1} {:.2} ms/step ({:.0} tok/s) | prefill {} steps {:.0} tok/step {:.2} ms/step ({:.0} tok/s) | emit+sample {:.2} ms/step ({} sampled) | schedule+prepare {:.3} ms/step",
             self.steps,
             wall,
             self.dec_steps,
@@ -408,6 +677,7 @@ impl StepProfile {
             self.pre_tok as f64 / (self.pre_ms / 1e3).max(1e-9),
             self.emit_ms / self.steps.max(1) as f64,
             self.sampled,
+            self.sched_ms / self.steps.max(1) as f64,
         );
         *self = StepProfile::default();
     }
@@ -450,8 +720,9 @@ fn exit_on_sticky_device_error(what: &str, e: &anyhow::Error) {
 }
 
 /// Start the engine thread for a backend.
-pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> EngineHandle {
+pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> EngineHandle {
     let info = backend.info();
+    let name_owned = name.to_string();
     let (tx, rx) = std::sync::mpsc::channel::<Cmd>();
     let stats = Arc::new(EngineStats::default());
     let st = stats.clone();
@@ -463,6 +734,30 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
             // batched speculative rounds; above it the batch is compute-heavy enough that plain decode wins.
             let spec_max_batch: usize =
                 std::env::var("TLLM_SPEC_MAX_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(opts.spec_max_batch);
+            let env_flag = |k: &str, d: bool| -> bool {
+                std::env::var(k).ok().map_or(d, |v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+            };
+            let mut opts = opts;
+            opts.async_scheduling = env_flag("TLLM_ASYNC_SCHED", opts.async_scheduling);
+            opts.spec_in_step = env_flag("TLLM_SPEC_IN_STEP", opts.spec_in_step);
+            // Overlap scheduling moves the backend onto a GPU-worker thread; the engine thread
+            // talks to it through a FIFO proxy (see `overlap.rs`).
+            let (overlap, mut backend): (Option<Overlap>, Box<dyn Backend>) = if opts.async_scheduling {
+                let (ov, proxy) = Overlap::spawn(backend, &name_owned);
+                (Some(ov), Box::new(proxy))
+            } else {
+                (None, backend)
+            };
+            let backend_batched_verify = max_spec_cfg > 0 && backend.batched_verify();
+            let backend_mixed = backend.mixed_batch();
+            tracing::info!(
+                "engine {name_owned}: async_scheduling={} spec_in_step={} mixed_forward={} max_batch_tokens={} max_seqs={}",
+                opts.async_scheduling,
+                opts.spec_in_step,
+                backend_mixed,
+                opts.max_batch_tokens,
+                opts.max_seqs
+            );
             let kv = BlockManager::new(info.num_kv_blocks, info.block_size, opts.prefix_cache);
             let mut sched = Scheduler::new(
                 SchedConfig {
@@ -471,9 +766,11 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                     spec_tokens: max_spec_cfg,
                     enable_mixed_chunk: opts.enable_mixed_chunk,
                     policy: opts.schedule_policy,
+                    long_prefill_token_threshold: opts.long_prefill_token_threshold,
                 },
                 kv,
             );
+            let mut in_flight: Option<InFlight> = None;
             let mut seqs: HashMap<SeqId, SeqCtx> = HashMap::new();
             let next_id = AtomicU64::new(1);
             let mut pending_cmd: Option<Cmd> = None;
@@ -483,7 +780,7 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                 // Block only when idle.
                 let first = if let Some(c) = pending_cmd.take() {
                     Some(c)
-                } else if sched.has_work() {
+                } else if sched.has_work() || in_flight.is_some() {
                     match rx.try_recv() {
                         Ok(c) => Some(c),
                         Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -521,6 +818,7 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                                 .seed
                                 .unwrap_or_else(|| id ^ 0x5eed_u64.wrapping_mul(std::process::id() as u64));
                             let grammar = req.grammar.clone();
+                            let sample_params = Arc::new(req.params.clone());
                             seqs.insert(
                                 id,
                                 SeqCtx {
@@ -532,6 +830,10 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                                     cached: 0,
                                     grammar,
                                     spec_k: max_spec_cfg,
+                                    pending: 0,
+                                    rng_in_worker: false,
+                                    finish_pending: false,
+                                    sample_params,
                                 },
                             );
                         }
@@ -565,6 +867,150 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                     backend.release(id);
                     seqs.remove(&id);
                 }
+                // Async (overlap) scheduling: pipeline plain steps through the GPU worker. Steps that
+                // need host state between tokens (grammar masks, speculative rounds) drain the
+                // pipeline and run synchronously below.
+                let n_live = sched.running() + sched.waiting();
+                let spec_could_run = max_spec_cfg > 0
+                    && (n_live <= 1 || (backend_batched_verify && spec_max_batch > 0 && n_live <= spec_max_batch));
+                let pipeline = overlap.is_some() && !spec_could_run && seqs.values().all(|c| c.grammar.is_none());
+                if let (Some(ov), false) = (&overlap, pipeline) {
+                    if let Some(inf) = in_flight.take() {
+                        complete_step(inf, ov, &mut seqs, &mut sched, backend.as_mut(), &st);
+                    }
+                    if seqs.values().any(|c| c.rng_in_worker) {
+                        for (id, rng) in ov.take_rngs() {
+                            if let Some(c) = seqs.get_mut(&id) {
+                                c.rng = rng;
+                            }
+                        }
+                        seqs.values_mut().for_each(|c| c.rng_in_worker = false);
+                    }
+                }
+                if let (Some(ov), true) = (&overlap, pipeline) {
+                    let t_sched = std::time::Instant::now();
+                    let step = sched.schedule();
+                    for &ev in &step.preempted {
+                        backend.release(ev);
+                        // The worker dropped its RNG with the release; the engine copy takes over.
+                        if let Some(c) = seqs.get_mut(&ev) {
+                            c.rng_in_worker = false;
+                        }
+                    }
+                    st.preemptions.fetch_add(step.preempted.len() as u64, Ordering::Relaxed);
+                    if step.is_empty() {
+                        if let Some(inf) = in_flight.take() {
+                            complete_step(inf, ov, &mut seqs, &mut sched, backend.as_mut(), &st);
+                        } else if sched.waiting() > 0 && sched.running() == 0 {
+                            for (id, c) in seqs.drain() {
+                                let _ = c.tx.send(GenEvent::Error("request does not fit in the KV cache".into()));
+                                sched.finish(id);
+                            }
+                        }
+                        continue;
+                    }
+                    let mut job = StepJob { mixed: backend_mixed, ..Default::default() };
+                    let sample_spec = |c: &mut SeqCtx, greedy: bool| -> Option<SampleSpec> {
+                        if greedy {
+                            return None;
+                        }
+                        let rng_init = (!c.rng_in_worker).then(|| c.rng.clone());
+                        c.rng_in_worker = true;
+                        let hist = uses_penalties(&c.req.params).then(|| c.tokens[c.prompt_len..].to_vec());
+                        Some(SampleSpec { params: c.sample_params.clone(), hist, rng_init })
+                    };
+                    for &id in &step.decode {
+                        let c = seqs.get_mut(&id).unwrap();
+                        let resolve_prev = c.pending > 0;
+                        let tok = if resolve_prev { PLACEHOLDER } else { *c.tokens.last().unwrap() };
+                        let greedy = fast_greedy(c);
+                        job.decode.push(StepItem {
+                            item: ForwardItem {
+                                seq: id,
+                                tokens: vec![tok],
+                                start_pos: c.tokens.len() + c.pending - 1,
+                                block_table: sched.kv.block_table(id).unwrap_or(&[]).to_vec(),
+                                need_logits: true,
+                                embed_overrides: vec![],
+                            },
+                            resolve_prev,
+                            greedy,
+                            sample: sample_spec(c, greedy),
+                        });
+                    }
+                    for ch in &step.prefill {
+                        let c = seqs.get_mut(&ch.seq).unwrap();
+                        if ch.start > 0 && c.cached == 0 && ch.start == ch.start / info.block_size * info.block_size {
+                            c.cached = ch.start;
+                        }
+                        let chunk_end = (ch.start + ch.len).min(c.tokens.len());
+                        let embed_overrides: Vec<(usize, Arc<Vec<f32>>)> = c
+                            .req
+                            .embed_overrides
+                            .iter()
+                            .filter(|&&(pos, _)| pos >= ch.start && pos < chunk_end)
+                            .map(|(pos, emb)| (pos - ch.start, emb.clone()))
+                            .collect();
+                        let greedy = ch.last && fast_greedy(c);
+                        job.prefill.push(StepItem {
+                            item: ForwardItem {
+                                seq: ch.seq,
+                                tokens: c.tokens[ch.start..chunk_end].to_vec(),
+                                start_pos: ch.start,
+                                block_table: sched.kv.block_table(ch.seq).unwrap_or(&[]).to_vec(),
+                                need_logits: ch.last,
+                                embed_overrides,
+                            },
+                            resolve_prev: false,
+                            greedy,
+                            sample: if ch.last { sample_spec(c, greedy) } else { None },
+                        });
+                    }
+                    let n_dec = job.decode.len();
+                    let n_pre_tok: usize = job.prefill.iter().map(|i| i.item.tokens.len()).sum();
+                    let sched_ms = t_sched.elapsed().as_secs_f64() * 1e3;
+                    ov.submit(job);
+                    // Optimistic bookkeeping for step N+1 (vLLM `_update_after_schedule`): prefill
+                    // progress and one placeholder output per producing sequence.
+                    let mut inf = InFlight {
+                        producing: Vec::with_capacity(step.decode.len() + step.prefill.len()),
+                        dec_ids: step.decode.clone(),
+                        pre_ids: step.prefill.iter().map(|c| c.seq).collect(),
+                    };
+                    for ch in &step.prefill {
+                        sched.prefill_done(ch);
+                        st.prompt_tokens.fetch_add(ch.len as u64, Ordering::Relaxed);
+                    }
+                    let producing = step.decode.iter().copied().chain(step.prefill.iter().filter(|c| c.last).map(|c| c.seq));
+                    for id in producing {
+                        let c = seqs.get_mut(&id).unwrap();
+                        let pos = c.tokens.len() + c.pending;
+                        c.pending += 1;
+                        c.finish_pending |= sched.commit(id, &[PLACEHOLDER]).unwrap_or(true);
+                        inf.producing.push((id, pos));
+                    }
+                    st.async_steps.fetch_add(1, Ordering::Relaxed);
+                    // Step N's outputs are processed while the worker runs step N+1.
+                    let t_wait = std::time::Instant::now();
+                    if let Some(prev) = in_flight.replace(inf) {
+                        complete_step(prev, ov, &mut seqs, &mut sched, backend.as_mut(), &st);
+                    }
+                    if prof_every > 0 {
+                        prof.add(n_dec, 0.0, n_pre_tok, 0.0, 0, t_wait.elapsed().as_secs_f64() * 1e3);
+                        prof.sched_ms += sched_ms;
+                        if prof.steps >= prof_every {
+                            prof.report_and_reset();
+                        }
+                    }
+                    st.overlap_steps.store(ov.stats.overlapped.load(Ordering::Relaxed), Ordering::Relaxed);
+                    st.gpu_gap_us.store(ov.stats.gap_us.load(Ordering::Relaxed), Ordering::Relaxed);
+                    st.running.store(sched.running() as u64, Ordering::Relaxed);
+                    st.waiting.store(sched.waiting() as u64, Ordering::Relaxed);
+                    st.kv_usage_permille.store((sched.kv.usage() * 1000.0) as u64, Ordering::Relaxed);
+                    continue;
+                }
+
+                let t_sched = std::time::Instant::now();
                 let step = sched.schedule();
                 for &ev in &step.preempted {
                     backend.release(ev);
@@ -591,8 +1037,8 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                         && c.req.params.repetition_penalty == 1.0
                         && c.req.params.logit_bias.is_empty()
                 };
-                let mut decode_items = Vec::with_capacity(step.decode.len());
-                let mut decode_greedy = Vec::with_capacity(step.decode.len());
+                let mut decode_items: Vec<ForwardItem> = Vec::with_capacity(step.decode.len());
+                let mut decode_greedy: Vec<bool> = Vec::with_capacity(step.decode.len());
                 for &id in &step.decode {
                     let c = &seqs[&id];
                     let it = ForwardItem {
@@ -632,24 +1078,59 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                     prefill_greedy.push(is_fast_greedy(it.need_logits, c));
                     prefill_items.push(it);
                 }
+                let sched_ms = t_sched.elapsed().as_secs_f64() * 1e3;
                 let mut ran_step = false;
                 let t_dec = std::time::Instant::now();
-                let decode_logits = if !decode_items.is_empty() {
+                // vLLM V1 batched spec decode inside the step: decoders verify their drafts in place
+                // of the plain decode pass; prefill chunks still run in this step.
+                let spec_in_step = opts.spec_in_step
+                    && backend_batched_verify
+                    && decode_items.len() >= 2
+                    && decode_items.len() <= spec_max_batch
+                    && decode_items.iter().all(|it| seqs.get(&it.seq).is_none_or(|c| c.grammar.is_none()));
+                if spec_in_step {
+                    let ids: Vec<SeqId> = decode_items.iter().map(|it| it.seq).collect();
+                    let r = spec_round(&ids, &mut seqs, &mut sched, backend.as_mut(), &st, &opts, max_spec_cfg);
+                    if matches!(r, SpecRound::Ran) {
+                        ran_step = true;
+                        decode_items.clear();
+                        decode_greedy.clear();
+                    }
+                }
+                // One forward for decode rows + prefill chunks when the backend runs mixed batches.
+                let fused = backend_mixed && !decode_items.is_empty() && !prefill_items.is_empty();
+                let mut fused_prefill: Option<Vec<StepLogits>> = None;
+                let decode_logits = if fused {
+                    let mut all = decode_items.clone();
+                    all.extend(prefill_items.iter().cloned());
+                    let mut g = decode_greedy.clone();
+                    g.extend_from_slice(&prefill_greedy);
+                    match backend.forward_step(&all, &g) {
+                        Ok(mut l) => {
+                            ran_step = true;
+                            for ch in &step.prefill {
+                                sched.prefill_done(ch);
+                                st.prompt_tokens.fetch_add(ch.len as u64, Ordering::Relaxed);
+                            }
+                            fused_prefill = Some(l.split_off(decode_items.len().min(l.len())));
+                            l
+                        }
+                        Err(e) => {
+                            let ids: Vec<SeqId> = all.iter().map(|it| it.seq).collect();
+                            fail_seqs(&ids, &e, &mut seqs, &mut sched, backend.as_mut());
+                            fused_prefill = Some(Vec::new());
+                            Vec::new()
+                        }
+                    }
+                } else if !decode_items.is_empty() {
                     match backend.forward_step(&decode_items, &decode_greedy) {
                         Ok(l) => {
                             ran_step = true;
                             l
                         }
                         Err(e) => {
-                            tracing::error!("decode forward failed: {e:#}");
-                            for it in &decode_items {
-                                if let Some(c) = seqs.remove(&it.seq) {
-                                    let _ = c.tx.send(GenEvent::Error(format!("inference error: {e}")));
-                                }
-                                sched.finish(it.seq);
-                                backend.release(it.seq);
-                            }
-                            exit_on_sticky_device_error("forward", &e);
+                            let ids: Vec<SeqId> = decode_items.iter().map(|it| it.seq).collect();
+                            fail_seqs(&ids, &e, &mut seqs, &mut sched, backend.as_mut());
                             Vec::new()
                         }
                     }
@@ -658,7 +1139,9 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                 };
                 let dec_ms = t_dec.elapsed().as_secs_f64() * 1e3;
                 let t_pre = std::time::Instant::now();
-                let prefill_logits = if !prefill_items.is_empty() {
+                let prefill_logits = if let Some(pre) = fused_prefill {
+                    pre
+                } else if !prefill_items.is_empty() {
                     match backend.forward_step(&prefill_items, &prefill_greedy) {
                         Ok(l) => {
                             ran_step = true;
@@ -669,15 +1152,8 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                             l
                         }
                         Err(e) => {
-                            tracing::error!("prefill forward failed: {e:#}");
-                            for it in &prefill_items {
-                                if let Some(c) = seqs.remove(&it.seq) {
-                                    let _ = c.tx.send(GenEvent::Error(format!("inference error: {e}")));
-                                }
-                                sched.finish(it.seq);
-                                backend.release(it.seq);
-                            }
-                            exit_on_sticky_device_error("forward", &e);
+                            let ids: Vec<SeqId> = prefill_items.iter().map(|it| it.seq).collect();
+                            fail_seqs(&ids, &e, &mut seqs, &mut sched, backend.as_mut());
                             Vec::new()
                         }
                     }
@@ -909,7 +1385,8 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                 // rides along as a plain decode row. Lossless at any temperature (sample-and-compare
                 // against a deterministic draft). Yields to new requests between rounds.
                 let all_decoding = n_dec >= 2
-                    && backend.batched_verify()
+                    && !opts.spec_in_step
+                    && backend_batched_verify
                     && n_dec <= spec_max_batch
                     && max_spec_cfg > 0
                     && step.prefill.is_empty()
@@ -929,140 +1406,14 @@ pub fn spawn(mut backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> 
                     if ids.len() < 2 {
                         break;
                     }
-                    // Keep the pass inside one `m <= 64` batch.
-                    let per_seq_cap = (64 / ids.len()).saturating_sub(1).max(1);
-                    let mut items = Vec::with_capacity(ids.len());
-                    let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(ids.len());
-                    let mut greedy = true;
-                    for &id in &ids {
-                        let c = seqs.get_mut(&id).unwrap();
-                        let generated = c.tokens.len() - c.prompt_len;
-                        let rem = c.req.max_tokens.saturating_sub(generated).min(c.spec_k.max(1)).min(per_seq_cap);
-                        let mut draft = Vec::new();
-                        if rem > 0 && !c.tx.is_closed() {
-                            if opts.model_spec_tokens > 0 {
-                                draft = backend
-                                    .propose_draft(id, &c.tokens, opts.model_spec_tokens.min(rem))
-                                    .unwrap_or_default();
-                            }
-                            if draft.is_empty() && opts.ngram_spec_tokens > 0 {
-                                draft = propose_ngram(&c.tokens, opts.ngram_spec_tokens.min(rem));
-                            }
-                        }
-                        if !draft.is_empty()
-                            && (!sched.kv.can_append(id, draft.len()) || sched.kv.append(id, &draft).is_err())
-                        {
-                            draft.clear();
-                        }
-                        let mut toks = Vec::with_capacity(1 + draft.len());
-                        toks.push(*c.tokens.last().unwrap());
-                        toks.extend_from_slice(&draft);
-                        greedy &= is_fast_greedy(true, c);
-                        items.push(ForwardItem {
-                            seq: id,
-                            tokens: toks,
-                            start_pos: c.tokens.len() - 1,
-                            block_table: sched.kv.block_table(id).unwrap_or(&[]).to_vec(),
-                            need_logits: true,
-                            embed_overrides: vec![],
-                        });
-                        drafts.push(draft);
+                    match spec_round(&ids, &mut seqs, &mut sched, backend.as_mut(), &st, &opts, max_spec_cfg) {
+                        SpecRound::Ran => spec_rounds += 1,
+                        SpecRound::NoDrafts | SpecRound::Failed => break,
                     }
-                    if drafts.iter().all(|d| d.is_empty()) {
-                        break;
-                    }
-                    let rows = match backend.verify_batch(&items, greedy) {
-                        Ok(r)
-                            if r.len() == items.len()
-                                && r.iter().zip(&items).all(|(r, it)| r.len() == it.tokens.len()) =>
-                        {
-                            r
-                        }
-                        other => {
-                            if let Err(e) = &other {
-                                tracing::warn!("batched verify failed: {e:#}");
-                                exit_on_sticky_device_error("verify_batch", e);
-                            }
-                            for it in &items {
-                                let base_len = it.start_pos + 1;
-                                let _ = sched.kv.truncate(it.seq, base_len);
-                                backend.truncate_seq(it.seq, base_len - 1);
-                            }
-                            break;
-                        }
-                    };
-                    st.steps.fetch_add(1, Ordering::Relaxed);
-                    for ((it, draft), item_rows) in items.iter().zip(&drafts).zip(rows) {
-                        let Some(c) = seqs.get_mut(&it.seq) else { continue };
-                        let base_len = it.start_pos + 1;
-                        let mut emitted = Vec::with_capacity(draft.len() + 1);
-                        let mut all_matched = true;
-                        let mut item_rows = item_rows.into_iter();
-                        let take = |c: &mut SeqCtx, row: StepLogits| -> Sampled {
-                            match row {
-                                StepLogits::GreedyToken(t) => Sampled { token: t, logprob: 0.0, top: vec![] },
-                                StepLogits::Full(mut r) => {
-                                    let hist = &c.tokens[c.prompt_len..];
-                                    sample(&mut r, &c.req.params, hist, &mut c.rng)
-                                }
-                            }
-                        };
-                        for &cand in draft {
-                            let vs = take(c, item_rows.next().unwrap());
-                            let _ = c.tx.send(GenEvent::Token { id: vs.token, logprob: vs.logprob, top: vs.top });
-                            c.tokens.push(vs.token);
-                            emitted.push(vs.token);
-                            st.generated_tokens.fetch_add(1, Ordering::Relaxed);
-                            let hit_stop = c.req.stop_token_ids.contains(&vs.token);
-                            let hit_budget = (c.tokens.len() - c.prompt_len) >= c.req.max_tokens;
-                            if vs.token != cand || hit_stop || hit_budget {
-                                all_matched = false;
-                                break;
-                            }
-                        }
-                        if all_matched
-                            && (c.tokens.len() - c.prompt_len) < c.req.max_tokens
-                            && sched.kv.can_append(it.seq, 1)
-                        {
-                            let bonus = take(c, item_rows.next().unwrap());
-                            let _ =
-                                c.tx.send(GenEvent::Token { id: bonus.token, logprob: bonus.logprob, top: bonus.top });
-                            c.tokens.push(bonus.token);
-                            emitted.push(bonus.token);
-                            st.generated_tokens.fetch_add(1, Ordering::Relaxed);
-                        }
-                        let at_max = sched.sync_after_spec(it.seq, base_len, &emitted).unwrap_or(true);
-                        if !draft.is_empty() {
-                            let accepted = if all_matched { draft.len() } else { emitted.len().saturating_sub(1) };
-                            c.spec_k = if opts.fixed_spec_block {
-                                max_spec_cfg
-                            } else {
-                                next_spec_k(c.spec_k, draft.len(), accepted, max_spec_cfg)
-                            };
-                            st.spec_drafted.fetch_add(draft.len() as u64, Ordering::Relaxed);
-                            st.spec_accepted.fetch_add(accepted as u64, Ordering::Relaxed);
-                        }
-                        backend.truncate_seq(it.seq, c.tokens.len() - 1);
-                        let generated = c.tokens.len() - c.prompt_len;
-                        let stop = c.tokens.last().is_some_and(|t| c.req.stop_token_ids.contains(t));
-                        if stop || at_max || generated >= c.req.max_tokens {
-                            let reason = if stop { FinishReason::Stop } else { FinishReason::Length };
-                            let _ = c.tx.send(GenEvent::Done {
-                                reason,
-                                prompt_tokens: c.prompt_len,
-                                completion_tokens: generated,
-                                cached_tokens: c.cached,
-                            });
-                            st.cached_prompt_tokens.fetch_add(c.cached as u64, Ordering::Relaxed);
-                            sched.finish(it.seq);
-                            backend.release(it.seq);
-                            seqs.remove(&it.seq);
-                        }
-                    }
-                    spec_rounds += 1;
                 }
                 if prof_every > 0 {
                     prof.add(n_dec, dec_ms, n_pre_tok, pre_ms, n_sampled, t_emit.elapsed().as_secs_f64() * 1e3);
+                    prof.sched_ms += sched_ms;
                     if prof.steps >= prof_every {
                         prof.report_and_reset();
                     }
@@ -1563,5 +1914,220 @@ mod tests {
         assert_eq!(super::next_spec_k(8, 8, 2, 15), 3);
         assert_eq!(super::next_spec_k(4, 4, 0, 15), 1);
         assert_eq!(super::next_spec_k(1, 1, 1, 1), 1);
+    }
+
+    /// Deterministic but non-trivial logits: a function of (input token, position) only, so a
+    /// request's output depends on its own history and RNG, never on batch composition.
+    fn noisy_row(tok: u32, pos: usize, v: usize) -> Vec<f32> {
+        (0..v)
+            .map(|j| {
+                let mut h = (tok as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (pos as u64).wrapping_mul(0xbf58_476d);
+                h ^= (j as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+                h = (h ^ (h >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                ((h >> 40) % 1000) as f32 / 250.0
+            })
+            .collect()
+    }
+
+    type CallLog = Arc<std::sync::Mutex<Vec<Vec<(usize, bool)>>>>;
+
+    struct NoisyMock {
+        info: BackendInfo,
+        delay: std::time::Duration,
+        mixed: bool,
+        spec: bool,
+        calls: CallLog,
+        verify_calls: Arc<AtomicU64>,
+    }
+
+    impl NoisyMock {
+        fn new(delay_ms: u64, mixed: bool, spec: bool) -> Self {
+            Self {
+                info: BackendInfo { num_kv_blocks: 1024, block_size: 16, vocab: 64, max_context: 4096 },
+                delay: std::time::Duration::from_millis(delay_ms),
+                mixed,
+                spec,
+                calls: Default::default(),
+                verify_calls: Default::default(),
+            }
+        }
+    }
+
+    impl Backend for NoisyMock {
+        fn info(&self) -> BackendInfo {
+            self.info
+        }
+        fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+            std::thread::sleep(self.delay);
+            self.calls.lock().unwrap().push(items.iter().map(|i| (i.tokens.len(), i.need_logits)).collect());
+            for it in items {
+                assert!(it.tokens.iter().all(|&t| t != PLACEHOLDER), "placeholder reached the backend");
+            }
+            Ok(items
+                .iter()
+                .filter(|i| i.need_logits)
+                .map(|i| noisy_row(*i.tokens.last().unwrap(), i.start_pos + i.tokens.len() - 1, self.info.vocab))
+                .collect())
+        }
+        fn embed(&mut self, _inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+            Ok(vec![])
+        }
+        fn mixed_batch(&self) -> bool {
+            self.mixed
+        }
+        fn propose_draft(&mut self, _seq: SeqId, tokens: &[u32], max_draft: usize) -> Result<Vec<u32>> {
+            if !self.spec {
+                return Ok(vec![]);
+            }
+            // Greedy guesses from the target itself (always right under greedy, partially under sampling).
+            let (mut cur, mut pos) = (*tokens.last().unwrap(), tokens.len() - 1);
+            Ok((0..max_draft)
+                .map(|_| {
+                    cur = crate::sampler::argmax(&noisy_row(cur, pos, self.info.vocab));
+                    pos += 1;
+                    cur
+                })
+                .collect())
+        }
+        fn batched_verify(&self) -> bool {
+            self.spec
+        }
+        fn verify_batch(&mut self, items: &[ForwardItem], greedy: bool) -> Result<Vec<Vec<StepLogits>>> {
+            self.verify_calls.fetch_add(1, Ordering::Relaxed);
+            verify_each(self, items, greedy)
+        }
+    }
+
+    fn mixed_requests() -> Vec<GenRequest> {
+        let params = [
+            SamplingParams { temperature: 0.0, ..Default::default() },
+            SamplingParams { temperature: 1.0, seed: Some(1), ..Default::default() },
+            SamplingParams { temperature: 0.7, top_p: 0.9, seed: Some(2), ..Default::default() },
+            SamplingParams { temperature: 1.0, presence_penalty: 0.8, seed: Some(3), ..Default::default() },
+            SamplingParams { temperature: 1.0, top_logprobs: 2, seed: Some(4), ..Default::default() },
+            SamplingParams { temperature: 0.9, top_k: 8, repetition_penalty: 1.2, seed: Some(5), ..Default::default() },
+        ];
+        params
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| GenRequest {
+                tenant: "t".into(),
+                prompt: (0..(3 + 5 * i as u32)).map(|x| (x * 7 + i as u32) % 64).collect(),
+                params: p,
+                max_tokens: 10 + 4 * i,
+                stop_token_ids: if i % 2 == 0 { vec![7, 13, 21, 33, 42] } else { vec![] },
+                grammar: None,
+                vocab_pieces: None,
+                special_mask: None,
+                embed_overrides: vec![],
+            })
+            .collect()
+    }
+
+    /// Run every request concurrently; returns each stream's tokens (checked against `Done`).
+    async fn run_all(h: &EngineHandle, reqs: Vec<GenRequest>) -> Vec<Vec<u32>> {
+        let rxs: Vec<_> = reqs.into_iter().map(|r| h.generate(r)).collect();
+        let mut out = vec![];
+        for mut rx in rxs {
+            let mut toks = vec![];
+            loop {
+                match rx.recv().await.expect("stream ended without Done") {
+                    GenEvent::Token { id, .. } => toks.push(id),
+                    GenEvent::Done { completion_tokens, .. } => {
+                        assert_eq!(completion_tokens, toks.len(), "Done count != streamed tokens");
+                        break;
+                    }
+                    GenEvent::Error(e) => panic!("{e}"),
+                }
+            }
+            out.push(toks);
+        }
+        out
+    }
+
+    /// Overlap scheduling: identical streams to the synchronous engine (greedy, sampled, penalties,
+    /// logprobs, stop tokens, length limits) while the GPU worker always has the next batch queued.
+    #[tokio::test]
+    async fn async_scheduling_matches_sync_and_keeps_one_batch_in_flight() {
+        let base = EngineOptions { max_batch_tokens: 64, max_seqs: 8, ..Default::default() };
+        let sync = spawn(Box::new(NoisyMock::new(0, false, false)), base, "sync");
+        let want = run_all(&sync, mixed_requests()).await;
+        let stopped = want.iter().enumerate().filter(|(i, t)| t.len() < 10 + 4 * i).count();
+        assert!(stopped > 0 && stopped < want.len(), "want a mix of stop-token and length finishes: {want:?}");
+        for mixed in [false, true] {
+            let h = spawn(
+                Box::new(NoisyMock::new(2, mixed, false)),
+                EngineOptions { async_scheduling: true, ..base },
+                "async",
+            );
+            let got = run_all(&h, mixed_requests()).await;
+            assert_eq!(got, want, "async scheduling changed outputs (mixed={mixed})");
+            let async_steps = h.stats.async_steps.load(Ordering::Relaxed);
+            let overlapped = h.stats.overlap_steps.load(Ordering::Relaxed);
+            assert!(async_steps > 10, "pipelined path not used: {async_steps}");
+            // With a 2 ms forward, the engine always queues step N+1 before step N finishes.
+            assert!(overlapped * 10 >= async_steps * 7, "overlap kept {overlapped}/{async_steps} steps in flight");
+            // A second wave after the pipeline drained (idle -> busy transition).
+            let again = run_all(&h, mixed_requests()).await;
+            assert_eq!(again, want);
+        }
+    }
+
+    /// `Backend::mixed_batch`: a decode row and a prefill chunk share one `forward_step`.
+    #[tokio::test]
+    async fn mixed_batch_hook_runs_decode_and_prefill_in_one_forward() {
+        for async_scheduling in [false, true] {
+            let be = NoisyMock::new(2, true, false);
+            let calls = be.calls.clone();
+            let h = spawn(
+                Box::new(be),
+                EngineOptions { max_batch_tokens: 64, max_seqs: 8, async_scheduling, ..Default::default() },
+                "mixed",
+            );
+            let mut reqs = mixed_requests();
+            let long = reqs.remove(5);
+            let mut rx = h.generate(reqs.remove(0));
+            assert!(matches!(rx.recv().await, Some(GenEvent::Token { .. })));
+            let got = run_all(&h, vec![long]).await;
+            assert!(!got[0].is_empty());
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, GenEvent::Done { .. }) {
+                    break;
+                }
+            }
+            let log = calls.lock().unwrap();
+            assert!(
+                log.iter().any(|c| c.iter().any(|&(n, l)| n == 1 && l) && c.iter().any(|&(n, _)| n > 1)),
+                "no forward carried both a decode row and a prefill chunk (async={async_scheduling})"
+            );
+        }
+    }
+
+    /// vLLM V1-style batched spec decode inside the step (`spec_in_step`), alone and mixed with
+    /// async scheduling (pipelined above `spec_max_batch`, synchronous spec rounds below it):
+    /// streams are identical to non-speculative decoding at greedy and sampled temperatures.
+    #[tokio::test]
+    async fn batched_spec_in_step_is_lossless() {
+        let base = EngineOptions { max_batch_tokens: 128, max_seqs: 8, ..Default::default() };
+        let plain = spawn(Box::new(NoisyMock::new(0, false, false)), base, "plain");
+        let want = run_all(&plain, mixed_requests()).await;
+        for (async_scheduling, spec_max_batch) in [(false, 8), (true, 3)] {
+            let be = NoisyMock::new(1, false, true);
+            let verify_calls = be.verify_calls.clone();
+            let h = spawn(
+                Box::new(be),
+                EngineOptions { model_spec_tokens: 3, spec_in_step: true, spec_max_batch, async_scheduling, ..base },
+                "spec",
+            );
+            let got = run_all(&h, mixed_requests()).await;
+            assert_eq!(got, want, "speculative decoding changed outputs (async={async_scheduling})");
+            assert!(verify_calls.load(Ordering::Relaxed) > 0, "batched verify never ran");
+            let drafted = h.stats.spec_drafted.load(Ordering::Relaxed);
+            let accepted = h.stats.spec_accepted.load(Ordering::Relaxed);
+            assert!(drafted > 0 && accepted > 0 && accepted <= drafted, "drafted {drafted} accepted {accepted}");
+            if async_scheduling {
+                assert!(h.stats.async_steps.load(Ordering::Relaxed) > 0, "never pipelined above spec_max_batch");
+            }
+        }
     }
 }

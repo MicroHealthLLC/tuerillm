@@ -44,6 +44,10 @@ pub struct SchedConfig {
     pub enable_mixed_chunk: bool,
     /// Queue admission ordering (`fair`, `fcfs`, `lpm`).
     pub policy: SchedulePolicy,
+    /// `vLLM` `--long-prefill-token-threshold`: cap on one prompt's prefill slice per step while
+    /// other sequences decode or wait. `0` = auto (`max_batch_tokens / 4`, clamped to `512..=2048`,
+    /// only when `max_batch_tokens >= 1024`).
+    pub long_prefill_token_threshold: usize,
 }
 
 impl Default for SchedConfig {
@@ -54,6 +58,7 @@ impl Default for SchedConfig {
             spec_tokens: 0,
             enable_mixed_chunk: true,
             policy: SchedulePolicy::Fair,
+            long_prefill_token_threshold: 0,
         }
     }
 }
@@ -78,6 +83,9 @@ struct Running {
     max_new_tokens: usize,
     admitted_at: u64,
     prefix_cache_limit: Option<usize>,
+    /// Hit `max_new_tokens` with a commit whose output is still in flight (async scheduling):
+    /// never schedule it again; the engine finishes it when the output lands.
+    exhausted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,10 +165,49 @@ impl Scheduler {
     /// the sequence hit its max_new_tokens.
     pub fn commit(&mut self, id: SeqId, toks: &[u32]) -> Result<bool, KvError> {
         let r = self.running.iter_mut().find(|r| r.id == id).ok_or(KvError::UnknownSeq(id))?;
-        self.kv.append(id, toks)?;
+        if let Err(e) = self.kv.append(id, toks) {
+            // The engine finishes the sequence; never schedule it again meanwhile.
+            r.exhausted = true;
+            return Err(e);
+        }
         r.tokens.extend_from_slice(toks);
         r.computed = r.tokens.len() - 1; // newest token's KV is written on the next step
-        Ok(r.tokens.len() - r.prompt_len >= r.max_new_tokens)
+        let at_max = r.tokens.len() - r.prompt_len >= r.max_new_tokens;
+        r.exhausted |= at_max;
+        Ok(at_max)
+    }
+
+    /// Patch the token at `pos` of a running or requeued sequence (async scheduling commits a
+    /// placeholder for the token still being produced on the GPU; vLLM V1
+    /// `AsyncScheduler` `num_output_placeholders`, resolved in `update_from_output`).
+    pub fn set_token(&mut self, id: SeqId, pos: usize, tok: u32) {
+        if let Some(r) = self.running.iter_mut().find(|r| r.id == id) {
+            if let Some(t) = r.tokens.get_mut(pos) {
+                *t = tok;
+            }
+            let _ = self.kv.set_token(id, pos, tok);
+            return;
+        }
+        for q in self.queues.values_mut() {
+            if let Some(s) = q.iter_mut().find(|s| s.id == id) {
+                if let Some(t) = s.prompt.get_mut(pos) {
+                    *t = tok;
+                }
+                return;
+            }
+        }
+    }
+
+    /// Effective per-prompt prefill slice cap while other work is pending (see
+    /// [`SchedConfig::long_prefill_token_threshold`]).
+    fn long_prefill_cap(&self) -> usize {
+        if self.cfg.long_prefill_token_threshold > 0 {
+            self.cfg.long_prefill_token_threshold
+        } else if self.cfg.max_batch_tokens >= 1024 {
+            (self.cfg.max_batch_tokens / 4).clamp(512, 2048)
+        } else {
+            usize::MAX
+        }
     }
 
     /// Synchronize KV blocks and running state after a batched `m = K + 1` speculative verification pass:
@@ -182,7 +229,7 @@ impl Scheduler {
         while i < self.running.len() {
             let r = &self.running[i];
             let decoding = r.computed + 1 >= r.tokens.len() && r.tokens.len() > r.prompt_len;
-            if !decoding {
+            if !decoding || r.exhausted {
                 i += 1;
                 continue;
             }
@@ -215,11 +262,7 @@ impl Scheduler {
         // prefill's slice to `max_batch_tokens / 4` (`512..=2048`) so waiting short prompts
         // are admitted in the VERY SAME step instead of starving behind a 30k+ prefill!
         let has_other_work = !step.decode.is_empty() || self.waiting() > 0 || self.running.len() > 1;
-        let long_prefill_cap = if self.cfg.max_batch_tokens >= 1024 && has_other_work {
-            (self.cfg.max_batch_tokens / 4).clamp(512, 2048)
-        } else {
-            usize::MAX
-        };
+        let long_prefill_cap = if has_other_work { self.long_prefill_cap() } else { usize::MAX };
 
         for r in &self.running {
             if budget == 0 {
@@ -237,6 +280,8 @@ impl Scheduler {
         // 3. Admit new sequences (`fair` tenant round-robin, `fcfs` oldest arrival, or `lpm` longest cached prefix).
         // Never admit in a step that had to preempt: the freed blocks belong to the
         // sequences still decoding, otherwise we thrash.
+        let admit_cap_len = self.long_prefill_cap();
+        let admit_threshold = if self.cfg.long_prefill_token_threshold > 0 { admit_cap_len } else { 2048 };
         while step.preempted.is_empty() && budget > 0 && self.running.len() < self.cfg.max_seqs {
             let picked_tenant: Option<(Arc<str>, usize)> = match self.cfg.policy {
                 SchedulePolicy::Fair => self.rr.pop_front().map(|t| (t, 0)),
@@ -277,11 +322,7 @@ impl Scheduler {
                     let remaining = s.prompt.len() - cached;
                     let has_peers =
                         !step.decode.is_empty() || !step.prefill.is_empty() || !q.is_empty() || !self.rr.is_empty();
-                    let admit_cap = if self.cfg.max_batch_tokens >= 1024 && has_peers && remaining > 2048 {
-                        (self.cfg.max_batch_tokens / 4).clamp(512, 2048)
-                    } else {
-                        remaining
-                    };
+                    let admit_cap = if has_peers && remaining > admit_threshold { admit_cap_len } else { remaining };
                     let len = admit_cap.min(budget);
                     step.prefill.push(Chunk { seq: s.id, start: cached, len, last: len == remaining });
                     budget -= len;
@@ -295,6 +336,7 @@ impl Scheduler {
                         max_new_tokens: s.max_new_tokens,
                         admitted_at: self.clock,
                         prefix_cache_limit: s.prefix_cache_limit,
+                        exhausted: false,
                     });
                 }
                 Err(_) => {
@@ -396,5 +438,86 @@ mod tests {
         assert_eq!(st.preempted, vec![2]);
         assert_eq!(st.decode, vec![1]);
         assert_eq!(s.waiting(), 1);
+    }
+
+    /// vLLM V1 scheduler semantics: running decodes are scheduled first, then a long prompt's
+    /// chunk fills the remaining token budget, all in ONE step (31 users keep decoding while a
+    /// 10k-token prompt prefills).
+    #[test]
+    fn mixed_prefill_and_decode_respect_token_budget() {
+        for threshold in [0usize, 128] {
+            let mut s = Scheduler::new(
+                SchedConfig {
+                    max_batch_tokens: 512,
+                    max_seqs: 64,
+                    long_prefill_token_threshold: threshold,
+                    ..Default::default()
+                },
+                BlockManager::new(8192, 4, false),
+            );
+            for i in 0..31 {
+                s.add(NewSeq { max_new_tokens: 100, ..seq(i, "a", 4) });
+            }
+            let st = s.schedule();
+            for c in &st.prefill {
+                s.prefill_done(c);
+                s.commit(c.seq, &[7]).unwrap();
+            }
+            s.add(seq(100, "b", 10_000));
+            let mut prefilled = 0;
+            for _ in 0..4 {
+                let st = s.schedule();
+                assert_eq!(st.decode.len(), 31, "every decoding user stays in the step");
+                assert!(st.n_tokens() <= 512, "token budget exceeded: {}", st.n_tokens());
+                assert_eq!(st.prefill.len(), 1);
+                let want = if threshold > 0 { threshold } else { 512 - 31 };
+                assert_eq!(st.prefill[0].len, want);
+                assert_eq!(st.prefill[0].start, prefilled);
+                prefilled += st.prefill[0].len;
+                s.prefill_done(&st.prefill[0]);
+                for &d in &st.decode {
+                    s.commit(d, &[9]).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_chunk_off_defers_prefill_while_decoding() {
+        let mut s = Scheduler::new(
+            SchedConfig { max_batch_tokens: 512, enable_mixed_chunk: false, ..Default::default() },
+            BlockManager::new(1024, 4, false),
+        );
+        s.add(seq(1, "a", 4));
+        let st = s.schedule();
+        s.prefill_done(&st.prefill[0]);
+        s.commit(1, &[5]).unwrap();
+        s.add(seq(2, "a", 100));
+        let st = s.schedule();
+        assert_eq!(st.decode, vec![1]);
+        assert!(st.prefill.is_empty());
+    }
+
+    /// Async scheduling commits a placeholder, then patches it; a sequence that reached its
+    /// length budget on an in-flight commit is never scheduled again.
+    #[test]
+    fn placeholder_commit_patch_and_exhaustion() {
+        let mut s = Scheduler::new(SchedConfig::default(), BlockManager::new(64, 4, true));
+        let mut n = seq(1, "a", 3);
+        n.max_new_tokens = 2;
+        s.add(n);
+        let st = s.schedule();
+        s.prefill_done(&st.prefill[0]);
+        assert!(!s.commit(1, &[u32::MAX]).unwrap());
+        s.set_token(1, 3, 42);
+        assert_eq!(s.running[0].tokens[3], 42);
+        let st = s.schedule();
+        assert_eq!(st.decode, vec![1]);
+        assert!(s.commit(1, &[u32::MAX]).unwrap());
+        let st = s.schedule();
+        assert!(st.is_empty(), "exhausted sequence must not decode again: {st:?}");
+        // The patched block hashes like a normally committed one.
+        s.set_token(1, 4, 43);
+        assert_eq!(s.kv.cached_prefix_len(&[1000, 1001, 1002, 42, 43], None), 4);
     }
 }
