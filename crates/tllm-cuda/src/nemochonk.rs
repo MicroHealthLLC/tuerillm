@@ -849,6 +849,113 @@ fn nc_mtp_graph_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("TLLM_NC_MTP_GRAPH").map_or(true, |v| v != "0")) && nc_graph_enabled()
 }
 
+fn env_flag_on(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| v != "0")
+}
+
+/// The trunk hidden handed to the MTP head is the POST-`output_norm` readout
+/// (`llama.cpp` `src/models/nemochonk.cpp`: `build_trunk` returns
+/// `read(hc_head_read, output_norm)` and that is `t_h_nextn`). The captured rows are the
+/// pre-norm readout, so the MTP pass applies `output_norm` before `hnorm`.
+/// `TLLM_NC_MTP_TRUNK_NORM=0` reverts to feeding the pre-norm readout.
+fn nc_mtp_trunk_norm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_flag_on("TLLM_NC_MTP_TRUNK_NORM"))
+}
+
+/// The MTP block's MoE routed input is `ffn_pre_exp_norm(x)` with `x` the `eh_proj` output,
+/// i.e. the block INPUT before the attention residual (`build_mtp`: `routed =
+/// build_norm(x, l.ffn_pre_exp_norm)`), mirroring the trunk's `hc_moe_read` shortcut, which
+/// reads the streams before the attention write. `TLLM_NC_MTP_PRE_ATTN_SHORTCUT=0` reverts to
+/// normalising the post-attention residual.
+fn nc_mtp_pre_attn_shortcut() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_flag_on("TLLM_NC_MTP_PRE_ATTN_SHORTCUT"))
+}
+
+/// Chained draft steps feed the MTP's own POST-`shared_head_norm` output back as the next
+/// step's hidden (`build_mtp` returns `build_norm(cur, shared_head_norm)` as `t_h_nextn`;
+/// `common/speculative.cpp` `draft()` re-feeds `llama_get_embeddings_nextn_ith(ctx_dft, ..)`).
+/// `TLLM_NC_MTP_CHAIN_NORMED_H=0` reverts to carrying the pre-norm residual.
+fn nc_mtp_chain_normed_h() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_flag_on("TLLM_NC_MTP_CHAIN_NORMED_H"))
+}
+
+/// `TLLM_NC_MTP_ACCEPT_HIST=N` (N >= 1; `1` means every 64 rounds) logs a per-draft-position
+/// acceptance histogram every `N` verify rounds. Unset / `0` disables it.
+fn nc_mtp_accept_hist_every() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("TLLM_NC_MTP_ACCEPT_HIST").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        None | Some(0) => 0,
+        Some(1) => 64,
+        Some(n) => n,
+    })
+}
+
+/// Per-draft-position MTP acceptance counters (positions `1..=k`, index `i` = position `i + 1`).
+#[derive(Default, Debug, Clone)]
+struct MtpAcceptHist {
+    rounds: u64,
+    /// `drafted[i]`: rounds that proposed a token at position `i + 1`.
+    drafted: Vec<u64>,
+    /// `accepted[i]`: rounds whose position-`i + 1` draft token was accepted.
+    accepted: Vec<u64>,
+    /// `reached[i]`: rounds that proposed position `i + 1` with positions `1..=i` all accepted.
+    reached: Vec<u64>,
+}
+
+impl MtpAcceptHist {
+    /// One verify round with `n_draft` proposed tokens of which the first `n_accepted` matched.
+    fn record(&mut self, n_draft: usize, n_accepted: usize) {
+        if n_draft == 0 {
+            return;
+        }
+        if self.drafted.len() < n_draft {
+            self.drafted.resize(n_draft, 0);
+            self.accepted.resize(n_draft, 0);
+            self.reached.resize(n_draft, 0);
+        }
+        self.rounds += 1;
+        for i in 0..n_draft {
+            self.drafted[i] += 1;
+            if i <= n_accepted {
+                self.reached[i] += 1;
+            }
+            if i < n_accepted {
+                self.accepted[i] += 1;
+            }
+        }
+    }
+
+    /// `pos:acc/drafted=rate(cond)` per position; `cond` is acceptance given the previous
+    /// position was accepted (the per-step quality of the MTP chain).
+    fn summary(&self) -> String {
+        let mut out = String::new();
+        let tot_d: u64 = self.drafted.iter().sum();
+        let tot_a: u64 = self.accepted.iter().sum();
+        out.push_str(&format!(
+            "rounds={} accepted/drafted={}/{} ({:.1}%)",
+            self.rounds,
+            tot_a,
+            tot_d,
+            100.0 * tot_a as f64 / tot_d.max(1) as f64
+        ));
+        for (i, (&d, &a)) in self.drafted.iter().zip(&self.accepted).enumerate() {
+            let prev = self.reached[i];
+            out.push_str(&format!(
+                " | p{}: {}/{}={:.1}% (cond {:.1}%)",
+                i + 1,
+                a,
+                d,
+                100.0 * a as f64 / d.max(1) as f64,
+                100.0 * a as f64 / prev.max(1) as f64
+            ));
+        }
+        out
+    }
+}
+
 /// `(sparse DSA regime, indexer key bucket, hash of the dense attention split counts)`.
 type NcGraphKey = (bool, u32, u64);
 /// Multi-row batched decode graph key: `(b_n, sparse, score_cap, bt_stride, same_seq)`.
@@ -1256,6 +1363,10 @@ pub struct NemoChonkBackend {
     next_fallback_block: u32,
     mtp_hiddens: HashMap<SeqId, Vec<(usize, Vec<f32>)>>,
     mtp_states: HashMap<SeqId, MtpSeqState>,
+    /// `TLLM_NC_MTP_ACCEPT_HIST` per-position acceptance counters.
+    mtp_accept_hist: MtpAcceptHist,
+    /// Last MTP draft per sequence, so the histogram skips rounds verifying other drafters' tokens.
+    mtp_last_draft: HashMap<SeqId, Vec<u32>>,
     vision: Option<PixtralVisionTower>,
     mtp: Option<MtpHead>,
 }
@@ -1800,6 +1911,8 @@ impl NemoChonkBackend {
             next_fallback_block: 0,
             mtp_hiddens: HashMap::new(),
             mtp_states: HashMap::new(),
+            mtp_accept_hist: MtpAcceptHist::default(),
+            mtp_last_draft: HashMap::new(),
             vision: None,
             mtp: None,
         })
@@ -6249,6 +6362,10 @@ impl NemoChonkBackend {
         let fn_ref = &mtp.ffn_norm;
         let ffn_ref = &mtp.ffn;
         let shn_ref = &mtp.shared_head_norm;
+        let out_norm_ref = &self.output_norm;
+        let trunk_norm = nc_mtp_trunk_norm();
+        let pre_attn_sc = nc_mtp_pre_attn_shortcut();
+        let chain_normed_h = nc_mtp_chain_normed_h();
         let kv_dm = DisjointMut::new(&mut mtp.kv_pools);
         let prev_h_dm = DisjointMut::new(&mut mtp.prev_h);
         let ws_dm = DisjointMut::new(&mut self.ws);
@@ -6278,6 +6395,11 @@ impl NemoChonkBackend {
             }
             if let Some(host_h) = h_in {
                 ws.pinned.upload_async(s_g, host_h, &mut ws.read_buf.slice_mut(0..t_n * h))?;
+                if trunk_norm {
+                    // Captured trunk rows are the pre-norm `hc_head_read` readout; the MTP head
+                    // consumes the post-`output_norm` hidden (llama.cpp nemochonk.cpp `t_h_nextn`).
+                    k_g.rms_norm_inplace(&mut ws.read_buf, &out_norm_ref[gi], cfg_ref.eps, m, hu)?;
+                }
             } else if use_prev_gpu_h {
                 s_g.memcpy_dtod(&prev_h_g.slice(0..h), &mut ws.read_buf.slice_mut(0..h))?;
             } else {
@@ -6295,6 +6417,14 @@ impl NemoChonkBackend {
                 None
             };
             ehp_ref[gi].matmul(k_g, &mut ws.mtp_x, &ws.mtp_fused, fused_act, m)?;
+            let pre_sc = match &ffn_ref[gi] {
+                NcFfn::Moe { pre_exp_norm: Some(pn), .. } if pre_attn_sc => {
+                    // Routed input = `ffn_pre_exp_norm(eh_proj out)`, BEFORE the attention residual.
+                    k_g.rms_norm(&mut ws.shortcut_buf, &ws.mtp_x, pn, cfg_ref.eps, m, hu)?;
+                    true
+                }
+                _ => false,
+            };
 
             k_g.rms_norm(&mut ws.normed, &ws.mtp_x, &an_ref[gi], cfg_ref.eps, m, hu)?;
             let attn_act = if t_n == 1 { quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.normed, h)? } else { None };
@@ -6353,7 +6483,9 @@ impl NemoChonkBackend {
                 k_g.add_assign(&mut ws.mtp_x, o_red, (t_n * h) as u32)?;
             }
 
-            let has_sc = if let NcFfn::Moe { pre_exp_norm: Some(pn), .. } = &ffn_ref[gi] {
+            let has_sc = if pre_sc {
+                true
+            } else if let NcFfn::Moe { pre_exp_norm: Some(pn), .. } = &ffn_ref[gi] {
                 k_g.rms_norm(&mut ws.shortcut_buf, &ws.mtp_x, pn, cfg_ref.eps, m, hu)?;
                 true
             } else {
@@ -6416,6 +6548,10 @@ impl NemoChonkBackend {
 
             s_g.memcpy_dtod(&ws.mtp_x.slice((t_n - 1) * h..t_n * h), prev_h_g)?;
             k_g.rms_norm(&mut ws.last_n, prev_h_g, &shn_ref[gi], cfg_ref.eps, 1, hu)?;
+            if chain_normed_h {
+                // The next draft step's hidden is this step's post-`shared_head_norm` output.
+                s_g.memcpy_dtod(&ws.last_n.slice(0..h), prev_h_g)?;
+            }
             let lm_act = if out_w_ref[gi].uses_dp4a() {
                 quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.last_n, h)?
             } else {
@@ -6564,6 +6700,8 @@ impl NemoChonkBackend {
         let shn_ref = &mtp.shared_head_norm;
         let slots_ref = &slots_host;
         let lens_ref = &lens_host;
+        let pre_attn_sc = nc_mtp_pre_attn_shortcut();
+        let chain_normed_h = nc_mtp_chain_normed_h();
         let kv_dm = DisjointMut::new(&mut mtp.kv_pools);
         let prev_h_dm = DisjointMut::new(&mut mtp.prev_h);
         let ws_dm = DisjointMut::new(&mut self.ws);
@@ -6608,6 +6746,13 @@ impl NemoChonkBackend {
                     None
                 };
                 ehp_ref[gi].matmul(k_g, &mut ws.mtp_x, &ws.mtp_fused, fused_act, 1)?;
+                let pre_sc = match &ffn_ref[gi] {
+                    NcFfn::Moe { pre_exp_norm: Some(pn), .. } if pre_attn_sc => {
+                        k_g.rms_norm(&mut ws.shortcut_buf, &ws.mtp_x, pn, cfg_ref.eps, 1, hu)?;
+                        true
+                    }
+                    _ => false,
+                };
                 k_g.rms_norm(&mut ws.normed, &ws.mtp_x, &an_ref[gi], cfg_ref.eps, 1, hu)?;
                 let attn_act = quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.normed, h)?;
                 wq_ref[gi].matmul(k_g, &mut ws.attn_q, &ws.normed, attn_act, 1)?;
@@ -6656,7 +6801,9 @@ impl NemoChonkBackend {
                     let o_red = unsafe { &*o_ref[gi].get() };
                     k_g.add_assign(&mut ws.mtp_x, o_red, hu)?;
                 }
-                let has_sc = if let NcFfn::Moe { pre_exp_norm: Some(pn), .. } = &ffn_ref[gi] {
+                let has_sc = if pre_sc {
+                    true
+                } else if let NcFfn::Moe { pre_exp_norm: Some(pn), .. } = &ffn_ref[gi] {
                     k_g.rms_norm(&mut ws.shortcut_buf, &ws.mtp_x, pn, cfg_ref.eps, 1, hu)?;
                     true
                 } else {
@@ -6719,6 +6866,9 @@ impl NemoChonkBackend {
                 }
                 s_g.memcpy_dtod(&ws.mtp_x.slice(0..h), prev_h_g)?;
                 k_g.rms_norm(&mut ws.last_n, prev_h_g, &shn_ref[gi], cfg_ref.eps, 1, hu)?;
+                if chain_normed_h {
+                    s_g.memcpy_dtod(&ws.last_n.slice(0..h), prev_h_g)?;
+                }
                 let lm_act = if out_w_ref[gi].uses_dp4a() {
                     quantize_act_row(k_g, s_g, &mut ws.act_a, &ws.last_n, h)?
                 } else {
@@ -6865,73 +7015,10 @@ impl NemoChonkBackend {
     }
 }
 
-impl Backend for NemoChonkBackend {
-    fn info(&self) -> BackendInfo {
-        let (num_kv_blocks, block_size) = if let Some(p0) = self.kv_pools.first() {
-            (p0.num_blocks, p0.block_size)
-        } else {
-            (4096, self.kv_block_size)
-        };
-        BackendInfo { num_kv_blocks, block_size, vocab: self.cfg.vocab, max_context: self.cfg.max_context }
-    }
-
-    fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
-        let all_single_decode = items.len() > 1
-            && items
-                .iter()
-                .all(|it| it.tokens.len() == 1 && it.start_pos > 0 && it.need_logits && it.embed_overrides.is_empty());
-        if all_single_decode {
-            return self
-                .forward_batched_impl(items, HeadMode::AllFull)?
-                .into_iter()
-                .map(|s| match s {
-                    StepLogits::Full(r) => Ok(r),
-                    StepLogits::GreedyToken(_) => bail!("unexpected GreedyToken in forward()"),
-                })
-                .collect();
-        }
-        let mut out = Vec::new();
-        for it in items {
-            for s in self.forward_subchunked(it, false)? {
-                if let StepLogits::Full(r) = s {
-                    out.push(r);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn forward_step(&mut self, items: &[ForwardItem], fast_greedy: &[bool]) -> Result<Vec<StepLogits>> {
-        let all_single_decode = items.len() > 1
-            && items
-                .iter()
-                .all(|it| it.tokens.len() == 1 && it.start_pos > 0 && it.need_logits && it.embed_overrides.is_empty());
-        if all_single_decode {
-            let all_greedy = fast_greedy.len() == items.len() && fast_greedy.iter().all(|&g| g);
-            let mode = if all_greedy { HeadMode::AllGreedy } else { HeadMode::AllFull };
-            return self.forward_batched_impl(items, mode);
-        }
-        let mut out = Vec::new();
-        for (idx, it) in items.iter().enumerate() {
-            let want_greedy = fast_greedy.get(idx).copied().unwrap_or(false);
-            let mut rows = self.forward_subchunked(it, want_greedy)?;
-            out.append(&mut rows);
-        }
-        Ok(out)
-    }
-
-    fn encode_image(&mut self, width: usize, height: usize, rgb: &[u8]) -> Result<Option<(usize, Vec<f32>)>> {
-        let Some(vt) = &self.vision else {
-            return Ok(None);
-        };
-        Ok(Some(vt.forward(width, height, rgb)?))
-    }
-
-    fn embed(&mut self, _inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
-        bail!("NemoChonk is a chat/completion model; use /v1/chat/completions")
-    }
-
-    fn propose_draft(&mut self, seq: SeqId, tokens: &[u32], max_draft: usize) -> Result<Vec<u32>> {
+impl NemoChonkBackend {
+    /// Sequential MTP drafting: sync the MTP KV with the newly committed `(h_p, x_{p+1})` pairs,
+    /// then chain `depth` draft steps.
+    fn propose_draft_mtp(&mut self, seq: SeqId, tokens: &[u32], max_draft: usize) -> Result<Vec<u32>> {
         let depth = self.cfg.mtp_depth.min(max_draft);
         if depth == 0 || tokens.len() < 2 || self.mtp.is_none() {
             return Ok(vec![]);
@@ -7020,6 +7107,85 @@ impl Backend for NemoChonkBackend {
         }
         Ok(drafted)
     }
+}
+
+impl Backend for NemoChonkBackend {
+    fn info(&self) -> BackendInfo {
+        let (num_kv_blocks, block_size) = if let Some(p0) = self.kv_pools.first() {
+            (p0.num_blocks, p0.block_size)
+        } else {
+            (4096, self.kv_block_size)
+        };
+        BackendInfo { num_kv_blocks, block_size, vocab: self.cfg.vocab, max_context: self.cfg.max_context }
+    }
+
+    fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let all_single_decode = items.len() > 1
+            && items
+                .iter()
+                .all(|it| it.tokens.len() == 1 && it.start_pos > 0 && it.need_logits && it.embed_overrides.is_empty());
+        if all_single_decode {
+            return self
+                .forward_batched_impl(items, HeadMode::AllFull)?
+                .into_iter()
+                .map(|s| match s {
+                    StepLogits::Full(r) => Ok(r),
+                    StepLogits::GreedyToken(_) => bail!("unexpected GreedyToken in forward()"),
+                })
+                .collect();
+        }
+        let mut out = Vec::new();
+        for it in items {
+            for s in self.forward_subchunked(it, false)? {
+                if let StepLogits::Full(r) = s {
+                    out.push(r);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn forward_step(&mut self, items: &[ForwardItem], fast_greedy: &[bool]) -> Result<Vec<StepLogits>> {
+        let all_single_decode = items.len() > 1
+            && items
+                .iter()
+                .all(|it| it.tokens.len() == 1 && it.start_pos > 0 && it.need_logits && it.embed_overrides.is_empty());
+        if all_single_decode {
+            let all_greedy = fast_greedy.len() == items.len() && fast_greedy.iter().all(|&g| g);
+            let mode = if all_greedy { HeadMode::AllGreedy } else { HeadMode::AllFull };
+            return self.forward_batched_impl(items, mode);
+        }
+        let mut out = Vec::new();
+        for (idx, it) in items.iter().enumerate() {
+            let want_greedy = fast_greedy.get(idx).copied().unwrap_or(false);
+            let mut rows = self.forward_subchunked(it, want_greedy)?;
+            out.append(&mut rows);
+        }
+        Ok(out)
+    }
+
+    fn encode_image(&mut self, width: usize, height: usize, rgb: &[u8]) -> Result<Option<(usize, Vec<f32>)>> {
+        let Some(vt) = &self.vision else {
+            return Ok(None);
+        };
+        Ok(Some(vt.forward(width, height, rgb)?))
+    }
+
+    fn embed(&mut self, _inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+        bail!("NemoChonk is a chat/completion model; use /v1/chat/completions")
+    }
+
+    fn propose_draft(&mut self, seq: SeqId, tokens: &[u32], max_draft: usize) -> Result<Vec<u32>> {
+        let d = self.propose_draft_mtp(seq, tokens, max_draft)?;
+        if nc_mtp_accept_hist_every() > 0 {
+            if d.is_empty() {
+                self.mtp_last_draft.remove(&seq);
+            } else {
+                self.mtp_last_draft.insert(seq, d.clone());
+            }
+        }
+        Ok(d)
+    }
 
     fn verify_draft(
         &mut self,
@@ -7082,6 +7248,23 @@ impl Backend for NemoChonkBackend {
             return;
         };
         let full_end = pv.start_pos + pv.tokens.len();
+        let every = nc_mtp_accept_hist_every();
+        let mtp_drafted =
+            every > 0 && self.mtp_last_draft.remove(&seq).is_some_and(|d| pv.tokens.get(1..) == Some(&d[..]));
+        if mtp_drafted {
+            // `pv.tokens = [last committed, d_1..d_k]`; the engine commits `1 + accepted` of them
+            // (plus the bonus token on a full match, which lands exactly on `full_end`).
+            let n_draft = pv.tokens.len().saturating_sub(1);
+            let n_acc = if new_computed_len >= full_end {
+                n_draft
+            } else {
+                new_computed_len.saturating_sub(pv.start_pos + 1).min(n_draft)
+            };
+            self.mtp_accept_hist.record(n_draft, n_acc);
+            if self.mtp_accept_hist.rounds.is_multiple_of(every) {
+                tracing::info!("NemoChonk MTP acceptance: {}", self.mtp_accept_hist.summary());
+            }
+        }
         if new_computed_len == full_end {
             // All K draft tokens matched + bonus token sampled: GDP state is ALREADY at `full_end`!
             self.record_mtp_hiddens(seq, pv.start_pos, &pv.hiddens_0);
@@ -7148,12 +7331,32 @@ impl Backend for NemoChonkBackend {
         self.fallback_tables.remove(&seq);
         self.mtp_hiddens.remove(&seq);
         self.mtp_states.remove(&seq);
+        self.mtp_last_draft.remove(&seq);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mtp_accept_hist_per_position() {
+        let mut hs = MtpAcceptHist::default();
+        hs.record(3, 3); // full match
+        hs.record(3, 1); // p1 ok, p2 rejected
+        hs.record(3, 0); // p1 rejected
+        hs.record(2, 2); // shorter block, full match
+        hs.record(0, 0); // no draft: ignored
+        assert_eq!(hs.rounds, 4);
+        assert_eq!(hs.drafted, vec![4, 4, 3]);
+        assert_eq!(hs.accepted, vec![3, 2, 1]);
+        // reached[i]: proposed position i+1 with 1..=i all accepted.
+        assert_eq!(hs.reached, vec![4, 3, 1]);
+        let s = hs.summary();
+        assert!(s.starts_with("rounds=4 accepted/drafted=6/11"), "{s}");
+        assert!(s.contains("p2: 2/4=50.0% (cond 66.7%)"), "{s}");
+        assert!(s.contains("p3: 1/3=33.3% (cond 100.0%)"), "{s}");
+    }
 
     #[test]
     fn gdp_bounded_log_decay_matches_reference() {
