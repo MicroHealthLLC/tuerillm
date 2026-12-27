@@ -38,7 +38,7 @@ use crate::paged_kv::{KvDtype, PagedKvPool};
 use crate::pixtral_vision::PixtralVisionTower;
 use crate::ptx::Kernels;
 use crate::quant::{load_f32_vec, load_opt_f32_vec, IsqMode, PreQuantizedHost, QuantWeight};
-use crate::tp::{TpEventBarrier, TpGroup};
+use crate::tp::{PinnedHostArena, TpEventBarrier, TpGroup};
 
 /// Maximum prefill sub-chunk size (`m <= 1024` hits peak `64x64x32` Tensor-Core GEMM efficiency
 /// while bounding per-GPU activation scratch below ~450 MiB even on 422B).
@@ -428,10 +428,13 @@ struct NcGpuWorkspace {
     moe_z_lat_act: CudaSlice<u8>,
     moe_top_ids: CudaSlice<u32>,
     moe_top_w: CudaSlice<f32>,
+    moe_exp_counts: CudaSlice<u32>,
+    moe_exp_pairs: CudaSlice<u32>,
     moe_inter: CudaSlice<f32>,
     moe_inter_act: CudaSlice<u8>,
     moe_lat_slice: CudaSlice<f32>,
     moe_routed_part: CudaSlice<f32>,
+    pinned: PinnedHostArena,
     // LM head + batched GDP pointers:
     logits: CudaSlice<f32>,
     best_ids: CudaSlice<u32>,
@@ -574,10 +577,13 @@ impl NcGpuWorkspace {
             moe_z_lat_act: s.alloc_zeros::<u8>(moe_batch * lat_dim.div_ceil(32).max(1) * 40)?,
             moe_top_ids: s.alloc_zeros::<u32>(r * top_k)?,
             moe_top_w: s.alloc_zeros::<f32>(r * top_k)?,
+            moe_exp_counts: s.alloc_zeros::<u32>(256)?,
+            moe_exp_pairs: s.alloc_zeros::<u32>(256 * 64)?,
             moe_inter: s.alloc_zeros::<f32>(moe_batch * top_k * max_exp_ff)?,
             moe_inter_act: s.alloc_zeros::<u8>(moe_batch * top_k * max_exp_ff.div_ceil(32).max(1) * 40)?,
             moe_lat_slice: s.alloc_zeros::<f32>(r * max_lat_sh)?,
             moe_routed_part: s.alloc_zeros::<f32>(r * h)?,
+            pinned: PinnedHostArena::new(s.context()),
             logits: s.alloc_zeros::<f32>(r * vocab_sh.max(1))?,
             best_ids: s.alloc_zeros::<u32>(r)?,
             best_vals: s.alloc_zeros::<f32>(r)?,
@@ -630,6 +636,9 @@ fn all_reduce_coop(
     }
     {
         let own = unsafe { &mut *cells[gi].get() };
+        if let Some(res) = tp_events.all_reduce_gpu_spin(gi, w, k, own, len) {
+            return res;
+        }
         if let Some(res) = tp_events.all_reduce_shm_coop(gi, w, k, s, own, len, barrier) {
             return res;
         }
@@ -2144,31 +2153,11 @@ fn exec_dsa_attention_single(
         k.rms_norm_inplace(kbuf, kn, cfg.eps, (t_n * nkvh_sh) as u32, hd as u32)?;
     }
     if cfg.rope_dim > 0 {
-        let half = cfg.rope_dim / 2;
-        let mut cos = vec![0.0f32; t_n * half];
-        let mut sin = vec![0.0f32; t_n * half];
-        for ti in 0..t_n {
-            let p = (start_pos + ti) as f64;
-            for pair in 0..half {
-                let freq = 1.0 / cfg.rope_base.powf((2 * pair) as f64 / cfg.rope_dim as f64);
-                let ang = p * freq;
-                cos[ti * half + pair] = ang.cos() as f32;
-                sin[ti * half + pair] = ang.sin() as f32;
-            }
-        }
-        s.memcpy_htod(&cos, &mut cos_dev.slice_mut(0..cos.len()))?;
-        s.memcpy_htod(&sin, &mut sin_dev.slice_mut(0..sin.len()))?;
-        k.rope_partial(q, cos_dev, sin_dev, m, nqh_sh as u32, hd as u32, cfg.rope_dim as u32, true)?;
-        k.rope_partial(kbuf, cos_dev, sin_dev, m, nkvh_sh as u32, hd as u32, cfg.rope_dim as u32, true)?;
+        k.rope_partial(q, &*cos_dev, &*sin_dev, m, nqh_sh as u32, hd as u32, cfg.rope_dim as u32, true)?;
+        k.rope_partial(kbuf, &*cos_dev, &*sin_dev, m, nkvh_sh as u32, hd as u32, cfg.rope_dim as u32, true)?;
     }
 
-    let slots = kv_pool.build_slots(block_table, start_pos, t_n)?;
-    s.memcpy_htod(&slots, &mut slots_dev.slice_mut(0..t_n))?;
-    if block_table.len() > btable_dev.len() {
-        *btable_dev = s.alloc_zeros::<u32>(block_table.len().next_power_of_two())?;
-    }
-    s.memcpy_htod(block_table, &mut btable_dev.slice_mut(0..block_table.len()))?;
-    kv_pool.write_layer(k, attn_slot, kbuf, vbuf, slots_dev, m)?;
+    kv_pool.write_layer(k, attn_slot, kbuf, vbuf, &*slots_dev, m)?;
 
     let seq_len = start_pos + t_n;
     let use_sparse = cfg.sparse_topk > 0 && seq_len > cfg.sparse_topk && (t_n <= 16 || start_pos >= cfg.sparse_topk);
@@ -2311,15 +2300,13 @@ fn exec_dsa_attention_single(
     }
 
     if t_n == 1 {
-        let sl = [seq_len as u32];
-        s.memcpy_htod(&sl, &mut seq_lens_dev.slice_mut(0..1))?;
         k.paged_attn_decode(
             attn,
             q,
             &kv_pool.k_pools[attn_slot],
             &kv_pool.v_pools[attn_slot],
-            btable_dev,
-            seq_lens_dev,
+            &*btable_dev,
+            &*seq_lens_dev,
             1,
             block_table.len().max(1) as u32,
             kv_pool.block_size as u32,
@@ -2392,9 +2379,12 @@ fn exec_dsa_attention_batched(
     dsa_sel_lens: &mut [Option<u32>],
     q_one: &mut CudaSlice<f32>,
     a_one: &mut CudaSlice<f32>,
+    pinned: &mut PinnedHostArena,
     o_part: &mut CudaSlice<f32>,
     positions: &[usize],
     block_tables: &[Vec<u32>],
+    flat_bt: &[u32],
+    max_blks: usize,
 ) -> Result<()> {
     let b_n = positions.len();
     let m = b_n as u32;
@@ -2415,38 +2405,18 @@ fn exec_dsa_attention_batched(
         k.rms_norm_inplace(kbuf, kn, cfg.eps, (b_n * nkvh_sh) as u32, hd as u32)?;
     }
     if cfg.rope_dim > 0 {
-        let half = cfg.rope_dim / 2;
-        let mut cos = vec![0.0f32; b_n * half];
-        let mut sin = vec![0.0f32; b_n * half];
-        for (bi, &pos) in positions.iter().enumerate() {
-            let p = pos as f64;
-            for pair in 0..half {
-                let freq = 1.0 / cfg.rope_base.powf((2 * pair) as f64 / cfg.rope_dim as f64);
-                let ang = p * freq;
-                cos[bi * half + pair] = ang.cos() as f32;
-                sin[bi * half + pair] = ang.sin() as f32;
-            }
-        }
-        s.memcpy_htod(&cos, &mut cos_dev.slice_mut(0..cos.len()))?;
-        s.memcpy_htod(&sin, &mut sin_dev.slice_mut(0..sin.len()))?;
-        k.rope_partial(q, cos_dev, sin_dev, m, nqh_sh as u32, hd as u32, cfg.rope_dim as u32, true)?;
-        k.rope_partial(kbuf, cos_dev, sin_dev, m, nkvh_sh as u32, hd as u32, cfg.rope_dim as u32, true)?;
+        k.rope_partial(q, &*cos_dev, &*sin_dev, m, nqh_sh as u32, hd as u32, cfg.rope_dim as u32, true)?;
+        k.rope_partial(kbuf, &*cos_dev, &*sin_dev, m, nkvh_sh as u32, hd as u32, cfg.rope_dim as u32, true)?;
     }
 
-    let mut all_slots = Vec::with_capacity(b_n);
-    for bi in 0..b_n {
-        let sl = kv_pool.build_slots(&block_tables[bi], positions[bi], 1)?[0];
-        all_slots.push(sl);
-    }
-    s.memcpy_htod(&all_slots, &mut slots_dev.slice_mut(0..b_n))?;
-    kv_pool.write_layer(k, attn_slot, kbuf, vbuf, slots_dev, m)?;
+    kv_pool.write_layer(k, attn_slot, kbuf, vbuf, &*slots_dev, m)?;
 
     if let Some(idx) = indexer {
         let idx_dim = cfg.indexer_dim;
         let idx_heads = cfg.indexer_heads.max(1);
         idx.wk.matmul(k, idx_k_raw, normed, None, m)?;
         k.layer_norm(idx_k_norm, idx_k_raw, &idx.k_norm_w, idx.k_norm_b.as_ref(), cfg.ln_eps, m, idx_dim as u32)?;
-        k.dsa_index_write_fp8(&mut dsa_idx_pools[idx.idx_slot], idx_k_norm, slots_dev, m, idx_dim as u32)?;
+        k.dsa_index_write_fp8(&mut dsa_idx_pools[idx.idx_slot], idx_k_norm, &*slots_dev, m, idx_dim as u32)?;
 
         let max_sparse_len = if cfg.sparse_topk > 0 {
             positions.iter().map(|&p| p + 1).filter(|&l| l > cfg.sparse_topk).max().unwrap_or(0)
@@ -2471,7 +2441,7 @@ fn exec_dsa_attention_batched(
                 if block_tables[bi].len() > btable_dev.len() {
                     *btable_dev = s.alloc_zeros::<u32>(block_tables[bi].len().next_power_of_two())?;
                 }
-                s.memcpy_htod(&block_tables[bi], &mut btable_dev.slice_mut(0..block_tables[bi].len()))?;
+                pinned.upload_async(s, &block_tables[bi], &mut btable_dev.slice_mut(0..block_tables[bi].len()))?;
                 let topk = cfg.sparse_topk.min(seq_len);
                 k.dsa_index_multihead_score_fp8_row(
                     idx_scores,
@@ -2490,6 +2460,10 @@ fn exec_dsa_attention_batched(
                 k.dsa_topk_select(&mut dsa_sel_bufs[bi], idx_scores, seq_len as u32, topk as u32)?;
                 dsa_sel_lens[bi] = Some(topk as u32);
             }
+            // Restore `flat_bt` if `btable_dev` was overwritten during sparse indexing.
+            if flat_bt.len() <= btable_dev.len() {
+                pinned.upload_async(s, flat_bt, &mut btable_dev.slice_mut(0..flat_bt.len()))?;
+            }
         } else {
             for sel in dsa_sel_lens.iter_mut().take(b_n) {
                 *sel = None;
@@ -2499,26 +2473,14 @@ fn exec_dsa_attention_batched(
 
     let any_using_sparse = dsa_sel_lens.iter().take(b_n).any(|x| x.is_some());
     if !any_using_sparse {
-        // Fast batched `paged_attn_decode` across all B sequences in ONE kernel launch!
-        let max_blks = block_tables.iter().map(|t| t.len()).max().unwrap_or(1).max(1);
-        let mut flat_bt = vec![0u32; b_n * max_blks];
-        let mut seq_lens = Vec::with_capacity(b_n);
-        for bi in 0..b_n {
-            flat_bt[bi * max_blks..bi * max_blks + block_tables[bi].len()].copy_from_slice(&block_tables[bi]);
-            seq_lens.push((positions[bi] + 1) as u32);
-        }
-        if flat_bt.len() > btable_dev.len() {
-            *btable_dev = s.alloc_zeros::<u32>(flat_bt.len().next_power_of_two())?;
-        }
-        s.memcpy_htod(&flat_bt, &mut btable_dev.slice_mut(0..flat_bt.len()))?;
-        s.memcpy_htod(&seq_lens, &mut seq_lens_dev.slice_mut(0..b_n))?;
+        // Fast batched `paged_attn_decode` across all B sequences in ONE kernel launch (`btable_dev` & `seq_lens_dev` already on GPU)!
         k.paged_attn_decode(
             attn,
             q,
             &kv_pool.k_pools[attn_slot],
             &kv_pool.v_pools[attn_slot],
-            btable_dev,
-            seq_lens_dev,
+            &*btable_dev,
+            &*seq_lens_dev,
             m,
             max_blks as u32,
             kv_pool.block_size as u32,
@@ -2536,7 +2498,7 @@ fn exec_dsa_attention_batched(
             if block_tables[bi].len() > btable_dev.len() {
                 *btable_dev = s.alloc_zeros::<u32>(block_tables[bi].len().next_power_of_two())?;
             }
-            s.memcpy_htod(&block_tables[bi], &mut btable_dev.slice_mut(0..block_tables[bi].len()))?;
+            pinned.upload_async(s, &block_tables[bi], &mut btable_dev.slice_mut(0..block_tables[bi].len()))?;
             if let Some(n_sel) = dsa_sel_lens[bi] {
                 k.paged_attn_dsa_sparse(
                     a_one,
@@ -2575,6 +2537,9 @@ fn exec_dsa_attention_batched(
             }
             s.memcpy_dtod(a_one, &mut attn.slice_mut(bi * q_dim..(bi + 1) * q_dim))?;
         }
+        if any_using_sparse && flat_bt.len() <= btable_dev.len() {
+            pinned.upload_async(s, flat_bt, &mut btable_dev.slice_mut(0..flat_bt.len()))?;
+        }
     }
 
     wo.matmul(k, o_part, attn, None, m)
@@ -2603,6 +2568,8 @@ fn exec_ffn_shard(
     moe_z_lat_act: &mut CudaSlice<u8>,
     moe_top_ids: &mut CudaSlice<u32>,
     moe_top_w: &mut CudaSlice<f32>,
+    moe_exp_counts: &mut CudaSlice<u32>,
+    moe_exp_pairs: &mut CudaSlice<u32>,
     moe_inter: &mut CudaSlice<f32>,
     moe_inter_act: &mut CudaSlice<u8>,
     moe_lat_slice: &mut CudaSlice<f32>,
@@ -2624,14 +2591,35 @@ fn exec_ffn_shard(
             let ffn_act =
                 if t_n == 1 && up.uses_dp4a() { quantize_act_row(k, s, act_scratch_a, normed_ffn, h)? } else { None };
             if let Some(gw) = gate {
-                gw.matmul(k, ffn_inter, normed_ffn, ffn_act, m)?;
-                up.matmul(k, ffn_up, normed_ffn, ffn_act, m)?;
-                if *act_kind == 2 {
-                    k.sqrelu_inplace(ffn_inter, cfg.sqrelu_clamp, (t_n * n_ff) as u32)?;
+                if (1..=8).contains(&t_n)
+                    && h.is_multiple_of(32)
+                    && (*act_kind != 2 || cfg.sqrelu_clamp <= 0.0)
+                    && matches!(gw.ty, tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::MXFP4)
+                    && matches!(up.ty, tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::MXFP4)
+                {
+                    k.ffn_gate_up_dp4a_b8(
+                        ffn_inter,
+                        &gw.bytes,
+                        gw.ty,
+                        &up.bytes,
+                        up.ty,
+                        normed_ffn,
+                        ffn_act,
+                        m,
+                        h as u32,
+                        n_ff as u32,
+                        *act_kind,
+                    )?;
                 } else {
-                    k.silu_inplace(ffn_inter, (t_n * n_ff) as u32)?;
+                    gw.matmul(k, ffn_inter, normed_ffn, ffn_act, m)?;
+                    up.matmul(k, ffn_up, normed_ffn, ffn_act, m)?;
+                    if *act_kind == 2 {
+                        k.sqrelu_inplace(ffn_inter, cfg.sqrelu_clamp, (t_n * n_ff) as u32)?;
+                    } else {
+                        k.silu_inplace(ffn_inter, (t_n * n_ff) as u32)?;
+                    }
+                    k.mul_assign(ffn_inter, ffn_up, (t_n * n_ff) as u32)?;
                 }
-                k.mul_assign(ffn_inter, ffn_up, (t_n * n_ff) as u32)?;
             } else {
                 up.matmul(k, ffn_inter, normed_ffn, ffn_act, m)?;
                 if *act_kind == 2 {
@@ -2673,10 +2661,30 @@ fn exec_ffn_shard(
                     None
                 };
                 if let Some(sgw) = sg {
-                    sgw.matmul(k, ffn_inter, normed_ffn, sh_in_act, m)?;
-                    su.matmul(k, ffn_up, normed_ffn, sh_in_act, m)?;
-                    k.silu_inplace(ffn_inter, (t_n * s_ff) as u32)?;
-                    k.mul_assign(ffn_inter, ffn_up, (t_n * s_ff) as u32)?;
+                    if (1..=8).contains(&t_n)
+                        && h.is_multiple_of(32)
+                        && matches!(sgw.ty, tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::MXFP4)
+                        && matches!(su.ty, tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::MXFP4)
+                    {
+                        k.ffn_gate_up_dp4a_b8(
+                            ffn_inter,
+                            &sgw.bytes,
+                            sgw.ty,
+                            &su.bytes,
+                            su.ty,
+                            normed_ffn,
+                            sh_in_act,
+                            m,
+                            h as u32,
+                            s_ff as u32,
+                            0,
+                        )?;
+                    } else {
+                        sgw.matmul(k, ffn_inter, normed_ffn, sh_in_act, m)?;
+                        su.matmul(k, ffn_up, normed_ffn, sh_in_act, m)?;
+                        k.silu_inplace(ffn_inter, (t_n * s_ff) as u32)?;
+                        k.mul_assign(ffn_inter, ffn_up, (t_n * s_ff) as u32)?;
+                    }
                 } else {
                     su.matmul(k, ffn_inter, normed_ffn, sh_in_act, m)?;
                     k.sqrelu_inplace(ffn_inter, cfg.sqrelu_clamp, (t_n * s_ff) as u32)?;
@@ -2721,12 +2729,14 @@ fn exec_ffn_shard(
                     down_ty,
                     ..
                 } => {
-                    // Pure on-GPU top-k routing + `dp4a` sharded expert execution: ZERO `clone_dtoh`!
+                    // Pure on-GPU top-k routing + `vLLM` `fused_moe` grouped `dp4a` expert execution!
                     let exp_cnt = up.len() as u32;
                     let can_in_dp4a = exp_in_dim.is_multiple_of(32)
-                        && matches!(*up_ty, tllm_gguf::GgmlType::MXFP4 | tllm_gguf::GgmlType::Q8_0);
+                        && matches!(*up_ty, tllm_gguf::GgmlType::MXFP4 | tllm_gguf::GgmlType::Q8_0)
+                        && matches!(*gate_ty, tllm_gguf::GgmlType::MXFP4 | tllm_gguf::GgmlType::Q8_0);
                     let can_ff_dp4a = exp_ff.is_multiple_of(32)
                         && matches!(*down_ty, tllm_gguf::GgmlType::MXFP4 | tllm_gguf::GgmlType::Q8_0);
+                    let use_grouped = can_in_dp4a && can_ff_dp4a && exp_cnt <= 256;
 
                     if t_n <= MAX_MOE_MICRO_BATCH {
                         k.moe_route_topk(
@@ -2742,60 +2752,113 @@ fn exec_ffn_shard(
                             cfg.router_bias_on_logits,
                             cfg.expert_weights_scale,
                         )?;
-                        let z_act_opt = if can_in_dp4a {
+                        if use_grouped {
+                            let n_pairs = (t_n * top_k) as u32;
                             k.quantize_act_q8(moe_z_lat_act, moe_z_lat, (t_n * exp_in_dim / 32) as u32)?;
-                            Some(&*moe_z_lat_act)
-                        } else {
-                            None
-                        };
-                        k.moe_sharded_up_act(
-                            moe_inter,
-                            moe_z_lat,
-                            z_act_opt,
-                            up_ptrs_dev,
-                            gate_ptrs_dev.as_ref(),
-                            moe_top_ids,
-                            *exp_start as u32,
-                            exp_cnt,
-                            m,
-                            top_k as u32,
-                            exp_in_dim as u32,
-                            exp_ff as u32,
-                            *up_ty,
-                            *gate_ty,
-                            *act_kind,
-                            cfg.sqrelu_clamp,
-                        )?;
-                        let inter_act_opt = if can_ff_dp4a {
+                            k.moe_group_local_experts(
+                                moe_exp_counts,
+                                moe_exp_pairs,
+                                moe_top_ids,
+                                0,
+                                n_pairs,
+                                *exp_start as u32,
+                                exp_cnt,
+                            )?;
+                            k.moe_grouped_up_act(
+                                moe_inter,
+                                moe_z_lat_act,
+                                up_ptrs_dev,
+                                gate_ptrs_dev.as_ref(),
+                                moe_exp_counts,
+                                moe_exp_pairs,
+                                exp_cnt,
+                                top_k as u32,
+                                exp_in_dim as u32,
+                                exp_ff as u32,
+                                *up_ty,
+                                *gate_ty,
+                                *act_kind,
+                                cfg.sqrelu_clamp,
+                            )?;
                             k.moe_quantize_inter_q8(
                                 moe_inter_act,
                                 moe_inter,
                                 moe_top_ids,
                                 *exp_start as u32,
                                 exp_cnt,
-                                (t_n * top_k) as u32,
+                                n_pairs,
                                 exp_ff as u32,
                             )?;
-                            Some(&*moe_inter_act)
+                            let lat_own = unsafe { &mut *lat_cells[gi].get() };
+                            k.moe_grouped_down_accum(
+                                lat_own,
+                                moe_inter_act,
+                                down_ptrs_dev,
+                                moe_exp_counts,
+                                moe_exp_pairs,
+                                moe_top_w,
+                                exp_cnt,
+                                top_k as u32,
+                                exp_ff as u32,
+                                exp_in_dim as u32,
+                                *down_ty,
+                            )?;
                         } else {
-                            None
-                        };
-                        let lat_own = unsafe { &mut *lat_cells[gi].get() };
-                        k.moe_sharded_down_accum(
-                            lat_own,
-                            moe_inter,
-                            inter_act_opt,
-                            down_ptrs_dev,
-                            moe_top_ids,
-                            moe_top_w,
-                            *exp_start as u32,
-                            exp_cnt,
-                            m,
-                            top_k as u32,
-                            exp_ff as u32,
-                            exp_in_dim as u32,
-                            *down_ty,
-                        )?;
+                            let z_act_opt = if can_in_dp4a {
+                                k.quantize_act_q8(moe_z_lat_act, moe_z_lat, (t_n * exp_in_dim / 32) as u32)?;
+                                Some(&*moe_z_lat_act)
+                            } else {
+                                None
+                            };
+                            k.moe_sharded_up_act(
+                                moe_inter,
+                                moe_z_lat,
+                                z_act_opt,
+                                up_ptrs_dev,
+                                gate_ptrs_dev.as_ref(),
+                                moe_top_ids,
+                                *exp_start as u32,
+                                exp_cnt,
+                                m,
+                                top_k as u32,
+                                exp_in_dim as u32,
+                                exp_ff as u32,
+                                *up_ty,
+                                *gate_ty,
+                                *act_kind,
+                                cfg.sqrelu_clamp,
+                            )?;
+                            let inter_act_opt = if can_ff_dp4a {
+                                k.moe_quantize_inter_q8(
+                                    moe_inter_act,
+                                    moe_inter,
+                                    moe_top_ids,
+                                    *exp_start as u32,
+                                    exp_cnt,
+                                    (t_n * top_k) as u32,
+                                    exp_ff as u32,
+                                )?;
+                                Some(&*moe_inter_act)
+                            } else {
+                                None
+                            };
+                            let lat_own = unsafe { &mut *lat_cells[gi].get() };
+                            k.moe_sharded_down_accum(
+                                lat_own,
+                                moe_inter,
+                                inter_act_opt,
+                                down_ptrs_dev,
+                                moe_top_ids,
+                                moe_top_w,
+                                *exp_start as u32,
+                                exp_cnt,
+                                m,
+                                top_k as u32,
+                                exp_ff as u32,
+                                exp_in_dim as u32,
+                                *down_ty,
+                            )?;
+                        }
                     } else {
                         // Prefill (`t_n > 64`): micro-slice into `<= 64`-token tiles so `moe_inter` stays `<= 10 MiB`!
                         k.moe_route_topk(
@@ -2818,6 +2881,7 @@ fn exec_ffn_shard(
                         let mut off = 0usize;
                         while off < t_n {
                             let cnt = (t_n - off).min(MAX_MOE_MICRO_BATCH);
+                            let slice_pairs = (cnt * top_k) as u32;
                             s.memcpy_dtod(
                                 &moe_top_ids.slice(off * top_k..(off + cnt) * top_k),
                                 &mut sub_ids.slice_mut(0..cnt * top_k),
@@ -2834,59 +2898,110 @@ fn exec_ffn_shard(
                                 &zero_buf.slice(0..cnt * exp_in_dim),
                                 &mut sub_out.slice_mut(0..cnt * exp_in_dim),
                             )?;
-                            let z_act_opt = if can_in_dp4a {
+                            if use_grouped {
                                 k.quantize_act_q8(moe_z_lat_act, &sub_z, (cnt * exp_in_dim / 32) as u32)?;
-                                Some(&*moe_z_lat_act)
-                            } else {
-                                None
-                            };
-                            k.moe_sharded_up_act(
-                                moe_inter,
-                                &sub_z,
-                                z_act_opt,
-                                up_ptrs_dev,
-                                gate_ptrs_dev.as_ref(),
-                                &sub_ids,
-                                *exp_start as u32,
-                                exp_cnt,
-                                cnt as u32,
-                                top_k as u32,
-                                exp_in_dim as u32,
-                                exp_ff as u32,
-                                *up_ty,
-                                *gate_ty,
-                                *act_kind,
-                                cfg.sqrelu_clamp,
-                            )?;
-                            let inter_act_opt = if can_ff_dp4a {
+                                k.moe_group_local_experts(
+                                    moe_exp_counts,
+                                    moe_exp_pairs,
+                                    &sub_ids,
+                                    0,
+                                    slice_pairs,
+                                    *exp_start as u32,
+                                    exp_cnt,
+                                )?;
+                                k.moe_grouped_up_act(
+                                    moe_inter,
+                                    moe_z_lat_act,
+                                    up_ptrs_dev,
+                                    gate_ptrs_dev.as_ref(),
+                                    moe_exp_counts,
+                                    moe_exp_pairs,
+                                    exp_cnt,
+                                    top_k as u32,
+                                    exp_in_dim as u32,
+                                    exp_ff as u32,
+                                    *up_ty,
+                                    *gate_ty,
+                                    *act_kind,
+                                    cfg.sqrelu_clamp,
+                                )?;
                                 k.moe_quantize_inter_q8(
                                     moe_inter_act,
                                     moe_inter,
                                     &sub_ids,
                                     *exp_start as u32,
                                     exp_cnt,
-                                    (cnt * top_k) as u32,
+                                    slice_pairs,
                                     exp_ff as u32,
                                 )?;
-                                Some(&*moe_inter_act)
+                                k.moe_grouped_down_accum(
+                                    &mut sub_out,
+                                    moe_inter_act,
+                                    down_ptrs_dev,
+                                    moe_exp_counts,
+                                    moe_exp_pairs,
+                                    &sub_w,
+                                    exp_cnt,
+                                    top_k as u32,
+                                    exp_ff as u32,
+                                    exp_in_dim as u32,
+                                    *down_ty,
+                                )?;
                             } else {
-                                None
-                            };
-                            k.moe_sharded_down_accum(
-                                &mut sub_out,
-                                moe_inter,
-                                inter_act_opt,
-                                down_ptrs_dev,
-                                &sub_ids,
-                                &sub_w,
-                                *exp_start as u32,
-                                exp_cnt,
-                                cnt as u32,
-                                top_k as u32,
-                                exp_ff as u32,
-                                exp_in_dim as u32,
-                                *down_ty,
-                            )?;
+                                let z_act_opt = if can_in_dp4a {
+                                    k.quantize_act_q8(moe_z_lat_act, &sub_z, (cnt * exp_in_dim / 32) as u32)?;
+                                    Some(&*moe_z_lat_act)
+                                } else {
+                                    None
+                                };
+                                k.moe_sharded_up_act(
+                                    moe_inter,
+                                    &sub_z,
+                                    z_act_opt,
+                                    up_ptrs_dev,
+                                    gate_ptrs_dev.as_ref(),
+                                    &sub_ids,
+                                    *exp_start as u32,
+                                    exp_cnt,
+                                    cnt as u32,
+                                    top_k as u32,
+                                    exp_in_dim as u32,
+                                    exp_ff as u32,
+                                    *up_ty,
+                                    *gate_ty,
+                                    *act_kind,
+                                    cfg.sqrelu_clamp,
+                                )?;
+                                let inter_act_opt = if can_ff_dp4a {
+                                    k.moe_quantize_inter_q8(
+                                        moe_inter_act,
+                                        moe_inter,
+                                        &sub_ids,
+                                        *exp_start as u32,
+                                        exp_cnt,
+                                        slice_pairs,
+                                        exp_ff as u32,
+                                    )?;
+                                    Some(&*moe_inter_act)
+                                } else {
+                                    None
+                                };
+                                k.moe_sharded_down_accum(
+                                    &mut sub_out,
+                                    moe_inter,
+                                    inter_act_opt,
+                                    down_ptrs_dev,
+                                    &sub_ids,
+                                    &sub_w,
+                                    *exp_start as u32,
+                                    exp_cnt,
+                                    cnt as u32,
+                                    top_k as u32,
+                                    exp_ff as u32,
+                                    exp_in_dim as u32,
+                                    *down_ty,
+                                )?;
+                            }
                             let lat_own = unsafe { &mut *lat_cells[gi].get() };
                             s.memcpy_dtod(
                                 &sub_out.slice(0..cnt * exp_in_dim),
@@ -3185,6 +3300,26 @@ impl NemoChonkBackend {
             (&tmp_o_cells, &tmp_d_cells, &tmp_lat_cells)
         };
 
+        let slots_step = self.kv_pools[0].build_slots(&btable, it.start_pos, t_n)?;
+        let seq_len_step = [(it.start_pos + t_n) as u32];
+        let (cos_step, sin_step) = if self.cfg.rope_dim > 0 {
+            let half = self.cfg.rope_dim / 2;
+            let mut cos = vec![0.0f32; t_n * half];
+            let mut sin = vec![0.0f32; t_n * half];
+            for ti in 0..t_n {
+                let p = (it.start_pos + ti) as f64;
+                for pair in 0..half {
+                    let freq = 1.0 / self.cfg.rope_base.powf((2 * pair) as f64 / self.cfg.rope_dim as f64);
+                    let ang = p * freq;
+                    cos[ti * half + pair] = ang.cos() as f32;
+                    sin[ti * half + pair] = ang.sin() as f32;
+                }
+            }
+            (cos, sin)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         let mut seq_st_vec = self.seq_states.remove(&it.seq).unwrap();
         let barrier = std::sync::Barrier::new(world);
 
@@ -3203,6 +3338,10 @@ impl NemoChonkBackend {
             let cfg_ref = &self.cfg;
             let hc_head_ref = &self.hc_head_read;
             let btable_ref = &btable;
+            let slots_ref = &slots_step;
+            let sl1_ref = &seq_len_step;
+            let cos_ref = &cos_step;
+            let sin_ref = &sin_step;
 
             let handles: Vec<_> = self
                 .kv_pools
@@ -3229,11 +3368,28 @@ impl NemoChonkBackend {
                         };
                         let ws: &mut NcGpuWorkspace = overflow_ws.as_mut().unwrap_or(ws_persist);
 
-                        s_g.memcpy_htod(&it.tokens, &mut ws.ids.slice_mut(0..t_n))?;
+                        ws.pinned.upload_async(s_g, &it.tokens, &mut ws.ids.slice_mut(0..t_n))?;
+                        if !cos_ref.is_empty() {
+                            ws.pinned.upload_async(s_g, cos_ref, &mut ws.cos_dev.slice_mut(0..cos_ref.len()))?;
+                            ws.pinned.upload_async(s_g, sin_ref, &mut ws.sin_dev.slice_mut(0..sin_ref.len()))?;
+                        }
+                        ws.pinned.upload_async(s_g, slots_ref, &mut ws.slots_dev.slice_mut(0..t_n))?;
+                        if btable_ref.len() > ws.btable_dev.len() {
+                            ws.btable_dev = s_g.alloc_zeros::<u32>(btable_ref.len().next_power_of_two())?;
+                        }
+                        ws.pinned.upload_async(s_g, btable_ref, &mut ws.btable_dev.slice_mut(0..btable_ref.len()))?;
+                        if t_n == 1 {
+                            ws.pinned.upload_async(s_g, sl1_ref, &mut ws.seq_lens_dev.slice_mut(0..1))?;
+                        }
+
                         emb_g.gather(k_g, &mut ws.x0, &ws.ids, m)?;
                         for (off, emb_ov) in &it.embed_overrides {
                             if *off < t_n && emb_ov.len() == h {
-                                s_g.memcpy_htod(emb_ov.as_slice(), &mut ws.x0.slice_mut(off * h..(off + 1) * h))?;
+                                ws.pinned.upload_async(
+                                    s_g,
+                                    emb_ov.as_slice(),
+                                    &mut ws.x0.slice_mut(off * h..(off + 1) * h),
+                                )?;
                             }
                         }
 
@@ -3475,6 +3631,8 @@ impl NemoChonkBackend {
                                     &mut ws.moe_z_lat_act,
                                     &mut ws.moe_top_ids,
                                     &mut ws.moe_top_w,
+                                    &mut ws.moe_exp_counts,
+                                    &mut ws.moe_exp_pairs,
                                     &mut ws.moe_inter,
                                     &mut ws.moe_inter_act,
                                     &mut ws.moe_lat_slice,
@@ -3691,6 +3849,33 @@ impl NemoChonkBackend {
             btables.push(bt);
         }
 
+        let max_blks = btables.iter().map(|t| t.len()).max().unwrap_or(1).max(1);
+        let mut flat_bt = vec![0u32; b_n * max_blks];
+        let mut seq_lens = Vec::with_capacity(b_n);
+        let mut all_slots = Vec::with_capacity(b_n);
+        for bi in 0..b_n {
+            flat_bt[bi * max_blks..bi * max_blks + btables[bi].len()].copy_from_slice(&btables[bi]);
+            seq_lens.push((positions[bi] + 1) as u32);
+            all_slots.push(self.kv_pools[0].build_slots(&btables[bi], positions[bi], 1)?[0]);
+        }
+        let (cos_batch, sin_batch) = if self.cfg.rope_dim > 0 {
+            let half = self.cfg.rope_dim / 2;
+            let mut cos = vec![0.0f32; b_n * half];
+            let mut sin = vec![0.0f32; b_n * half];
+            for (bi, &pos) in positions.iter().enumerate() {
+                let p = pos as f64;
+                for pair in 0..half {
+                    let freq = 1.0 / self.cfg.rope_base.powf((2 * pair) as f64 / self.cfg.rope_dim as f64);
+                    let ang = p * freq;
+                    cos[bi * half + pair] = ang.cos() as f32;
+                    sin[bi * half + pair] = ang.sin() as f32;
+                }
+            }
+            (cos, sin)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         // Transpose `seq_states` from `[seq][gpu]` to `[gpu][seq]` so each GPU worker owns its slice!
         let mut per_gpu_states: Vec<Vec<GpuSeqLinearState>> = (0..world).map(|_| Vec::with_capacity(b_n)).collect();
         for it in items {
@@ -3721,6 +3906,11 @@ impl NemoChonkBackend {
             let toks_ref = &tokens;
             let pos_ref = &positions;
             let bt_ref = &btables;
+            let flat_bt_ref = &flat_bt;
+            let sl_ref = &seq_lens;
+            let slots_ref = &all_slots;
+            let cos_ref = &cos_batch;
+            let sin_ref = &sin_batch;
 
             let handles: Vec<_> = self
                 .kv_pools
@@ -3744,11 +3934,21 @@ impl NemoChonkBackend {
                             let cps: Vec<u64> = sts_g.iter().map(|st| dev_addr_f32(s_g, &st.conv_states[sl])).collect();
                             let dps: Vec<u64> =
                                 sts_g.iter().map(|st| dev_addr_f32(s_g, &st.delta_states[sl])).collect();
-                            s_g.memcpy_htod(&cps, &mut ws.batch_conv_ptrs[sl].slice_mut(0..b_n))?;
-                            s_g.memcpy_htod(&dps, &mut ws.batch_delta_ptrs[sl].slice_mut(0..b_n))?;
+                            ws.pinned.upload_async(s_g, &cps, &mut ws.batch_conv_ptrs[sl].slice_mut(0..b_n))?;
+                            ws.pinned.upload_async(s_g, &dps, &mut ws.batch_delta_ptrs[sl].slice_mut(0..b_n))?;
                         }
 
-                        s_g.memcpy_htod(toks_ref, &mut ws.ids.slice_mut(0..b_n))?;
+                        ws.pinned.upload_async(s_g, toks_ref, &mut ws.ids.slice_mut(0..b_n))?;
+                        if !cos_ref.is_empty() {
+                            ws.pinned.upload_async(s_g, cos_ref, &mut ws.cos_dev.slice_mut(0..cos_ref.len()))?;
+                            ws.pinned.upload_async(s_g, sin_ref, &mut ws.sin_dev.slice_mut(0..sin_ref.len()))?;
+                        }
+                        ws.pinned.upload_async(s_g, slots_ref, &mut ws.slots_dev.slice_mut(0..b_n))?;
+                        ws.pinned.upload_async(s_g, sl_ref, &mut ws.seq_lens_dev.slice_mut(0..b_n))?;
+                        if flat_bt_ref.len() > ws.btable_dev.len() {
+                            ws.btable_dev = s_g.alloc_zeros::<u32>(flat_bt_ref.len().next_power_of_two())?;
+                        }
+                        ws.pinned.upload_async(s_g, flat_bt_ref, &mut ws.btable_dev.slice_mut(0..flat_bt_ref.len()))?;
                         emb_g.gather(k_g, &mut ws.x0, &ws.ids, m)?;
                         for sc_buf in ws.streams.iter_mut().take(hc_cnt) {
                             s_g.memcpy_dtod(&ws.x0.slice(0..b_n * h), &mut sc_buf.slice_mut(0..b_n * h))?;
@@ -3911,9 +4111,12 @@ impl NemoChonkBackend {
                                         &mut ws.dsa_sel_lens,
                                         &mut ws.q_one,
                                         &mut ws.a_one,
+                                        &mut ws.pinned,
                                         o_part,
                                         pos_ref,
                                         bt_ref,
+                                        flat_bt_ref,
+                                        max_blks,
                                     )?;
                                 }
                             }
@@ -3985,6 +4188,8 @@ impl NemoChonkBackend {
                                     &mut ws.moe_z_lat_act,
                                     &mut ws.moe_top_ids,
                                     &mut ws.moe_top_w,
+                                    &mut ws.moe_exp_counts,
+                                    &mut ws.moe_exp_pairs,
                                     &mut ws.moe_inter,
                                     &mut ws.moe_inter_act,
                                     &mut ws.moe_lat_slice,
@@ -4178,13 +4383,13 @@ impl NemoChonkBackend {
                         };
                         let ws: &mut NcGpuWorkspace = overflow_ws.as_mut().unwrap_or(ws_persist);
 
-                        s_g.memcpy_htod(tok_in, &mut ws.ids.slice_mut(0..t_n))?;
+                        ws.pinned.upload_async(s_g, tok_in, &mut ws.ids.slice_mut(0..t_n))?;
                         embd_ref[gi].gather(k_g, &mut ws.x0, &ws.ids, m)?;
                         if let Some(en) = &en_ref[gi] {
                             k_g.rms_norm_inplace(&mut ws.x0, en, cfg_ref.eps, m, hu)?;
                         }
                         if let Some(host_h) = h_in {
-                            s_g.memcpy_htod(host_h, &mut ws.read_buf.slice_mut(0..t_n * h))?;
+                            ws.pinned.upload_async(s_g, host_h, &mut ws.read_buf.slice_mut(0..t_n * h))?;
                         } else if let Some(gpu_hs) = prev_gpu_h {
                             s_g.memcpy_dtod(&gpu_hs[gi].slice(0..t_n * h), &mut ws.read_buf.slice_mut(0..t_n * h))?;
                         } else {
@@ -4214,11 +4419,11 @@ impl NemoChonkBackend {
                         wv_ref[gi].matmul(k_g, &mut ws.attn_v, &ws.normed, attn_act, m)?;
 
                         let slots = kv_g.build_slots(btable, kv_pos0, t_n)?;
-                        s_g.memcpy_htod(&slots, &mut ws.slots_dev.slice_mut(0..t_n))?;
+                        ws.pinned.upload_async(s_g, &slots, &mut ws.slots_dev.slice_mut(0..t_n))?;
                         if btable.len() > ws.btable_dev.len() {
                             ws.btable_dev = s_g.alloc_zeros::<u32>(btable.len().next_power_of_two())?;
                         }
-                        s_g.memcpy_htod(btable, &mut ws.btable_dev.slice_mut(0..btable.len()))?;
+                        ws.pinned.upload_async(s_g, btable, &mut ws.btable_dev.slice_mut(0..btable.len()))?;
                         kv_g.write_layer(k_g, 0, &ws.attn_k, &ws.attn_v, &ws.slots_dev, m)?;
 
                         k_g.paged_attn_prefill(
@@ -4294,6 +4499,8 @@ impl NemoChonkBackend {
                             &mut ws.moe_z_lat_act,
                             &mut ws.moe_top_ids,
                             &mut ws.moe_top_w,
+                            &mut ws.moe_exp_counts,
+                            &mut ws.moe_exp_pairs,
                             &mut ws.moe_inter,
                             &mut ws.moe_inter_act,
                             &mut ws.moe_lat_slice,

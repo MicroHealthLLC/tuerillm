@@ -20,7 +20,7 @@ use crate::glimmer::GlimmerConfig;
 use crate::paged_kv::{KvDtype, PagedKvPool};
 use crate::ptx::{rope_neox_tables_at, rope_neox_tables_range, Kernels};
 use crate::quant::{load_f32_vec, IsqMode, QuantWeight};
-use crate::tp::{TpEventBarrier, TpGroup};
+use crate::tp::{PinnedHostArena, TpEventBarrier, TpGroup};
 
 const MAX_PREFILL_CHUNK: usize = 2048;
 const MAX_DECODE_BATCH: usize = 64;
@@ -127,6 +127,7 @@ struct PagedDecodeBufs {
     slots: CudaSlice<u32>,
     seq_lens: CudaSlice<u32>,
     btable_1: CudaSlice<u32>,
+    pinned: PinnedHostArena,
 }
 
 enum ShardHeadOut {
@@ -169,6 +170,9 @@ fn all_reduce_coop(
     }
     {
         let own = unsafe { &mut *cells[g].get() };
+        if let Some(res) = events.all_reduce_gpu_spin(g, w, k, own, len) {
+            return res;
+        }
         if let Some(res) = events.all_reduce_shm_coop(g, w, k, s, own, len, barrier) {
             return res;
         }
@@ -613,16 +617,30 @@ impl PhaseCtx<'_> {
         k.rms_norm_inplace(o_part, &lw.post_attn_norm, c.post_eps, m, hu)?;
         k.add_assign(&mut b.x, o_part, (t_n * h) as u32)?;
         k.rms_norm(&mut b.normed, &b.x, &lw.ffn_norm, c.eps, m, hu)?;
-        if m == 1 && h.is_multiple_of(32) {
-            k.quantize_act_q8(&mut b.x_act, &b.normed, (h / 32) as u32)?;
-            lw.ffn_gate.matmul(k, &mut b.gatef, &b.normed, Some(&b.x_act), 1)?;
-            lw.ffn_up.matmul(k, &mut b.up, &b.normed, Some(&b.x_act), 1)?;
+        if (1..=8).contains(&m)
+            && h.is_multiple_of(32)
+            && matches!(lw.ffn_gate.ty, tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::MXFP4)
+            && matches!(lw.ffn_up.ty, tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::MXFP4)
+        {
+            k.ffn_gate_up_dp4a_b8(
+                &mut b.gatef,
+                &lw.ffn_gate.bytes,
+                lw.ffn_gate.ty,
+                &lw.ffn_up.bytes,
+                lw.ffn_up.ty,
+                &b.normed,
+                None,
+                m,
+                hu,
+                self.nff_sh as u32,
+                0,
+            )?;
         } else {
             lw.ffn_gate.matmul(k, &mut b.gatef, &b.normed, None, m)?;
             lw.ffn_up.matmul(k, &mut b.up, &b.normed, None, m)?;
+            k.silu_inplace(&mut b.gatef, ffsz)?;
+            k.mul_assign(&mut b.gatef, &b.up, ffsz)?;
         }
-        k.silu_inplace(&mut b.gatef, ffsz)?;
-        k.mul_assign(&mut b.gatef, &b.up, ffsz)?;
         if m == 1 && self.nff_sh.is_multiple_of(32) {
             k.quantize_act_q8(&mut b.x_act, &b.gatef, (self.nff_sh / 32) as u32)?;
             lw.ffn_down.matmul(k, down_part, &b.gatef, Some(&b.x_act), 1)?;
@@ -815,6 +833,7 @@ impl MuseGlimmerTpBackend {
                 slots: s.alloc_zeros::<u32>(MAX_DECODE_BATCH)?,
                 seq_lens: s.alloc_zeros::<u32>(MAX_DECODE_BATCH)?,
                 btable_1: s.alloc_zeros::<u32>(MAX_DECODE_BLOCKS_PER_SEQ)?,
+                pinned: PinnedHostArena::new(&tp.ctxs[gi]),
             });
             decode_o_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_DECODE_BATCH * cfg.hidden)?));
             decode_d_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_DECODE_BATCH * cfg.hidden)?));
@@ -907,9 +926,11 @@ impl MuseGlimmerTpBackend {
         entry.clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn embed_tokens_on_gpu(
         k: &Kernels,
         s: &Arc<CudaStream>,
+        pinned: Option<&mut PinnedHostArena>,
         embd: &QuantWeight,
         ones_hidden: &CudaSlice<f32>,
         cfg: &GlimmerConfig,
@@ -923,7 +944,11 @@ impl MuseGlimmerTpBackend {
                 bail!("token {tok} >= vocab {}", cfg.vocab);
             }
         }
-        s.memcpy_htod(tokens, &mut ids_buf.slice_mut(0..t_n))?;
+        if let Some(pa) = pinned {
+            pa.upload_async(s, tokens, &mut ids_buf.slice_mut(0..t_n))?;
+        } else {
+            s.memcpy_htod(tokens, &mut ids_buf.slice_mut(0..t_n))?;
+        }
         k.embed_gather_gguf(x_buf, &embd.bytes, ids_buf, cfg.hidden as u32, t_n as u32, embd.ty)?;
         k.rms_norm_inplace(x_buf, ones_hidden, cfg.eps, t_n as u32, cfg.hidden as u32)?;
         Ok(())
@@ -1019,6 +1044,7 @@ impl MuseGlimmerTpBackend {
             Self::embed_tokens_on_gpu(
                 k,
                 s,
+                None,
                 &self.token_embd[gi],
                 &self.ones_hidden[gi],
                 c,
@@ -1163,6 +1189,7 @@ impl MuseGlimmerTpBackend {
             Self::embed_tokens_on_gpu(
                 k,
                 s,
+                None,
                 &self.token_embd[gi],
                 &self.ones_hidden[gi],
                 c,
@@ -1372,29 +1399,6 @@ impl MuseGlimmerTpBackend {
 
         // Fast zero-alloc path using persistent `self.decode_bufs` for `t_n <= MAX_DECODE_BATCH`!
         if t_n <= MAX_DECODE_BATCH && btable.len() <= MAX_DECODE_BLOCKS_PER_SEQ {
-            for gi in 0..W {
-                let s = &self.tp.streams[gi];
-                let k = &self.tp.kernels[gi];
-                let db = &mut self.decode_bufs[gi];
-                Self::embed_tokens_on_gpu(
-                    k,
-                    s,
-                    &self.token_embd[gi],
-                    &self.ones_hidden[gi],
-                    c,
-                    new_tokens,
-                    &mut db.b.ids,
-                    &mut db.b.x,
-                )?;
-                s.memcpy_htod(&cos_h, &mut db.b.cos.slice_mut(0..cos_h.len()))?;
-                s.memcpy_htod(&sin_h, &mut db.b.sin.slice_mut(0..sin_h.len()))?;
-                s.memcpy_htod(&slots, &mut db.slots.slice_mut(0..slots.len()))?;
-                s.memcpy_htod(&btable, &mut db.btable_1.slice_mut(0..btable.len()))?;
-                if t_n == 1 {
-                    s.memcpy_htod(&seq_len_1, &mut db.seq_lens.slice_mut(0..1))?;
-                }
-            }
-
             let kv_pools = self.kv_pools.as_mut().unwrap();
             let o_cells = &self.decode_o_cells;
             let d_cells = &self.decode_d_cells;
@@ -1404,6 +1408,13 @@ impl MuseGlimmerTpBackend {
             let barrier = &barrier;
             let vocab_sh = self.vocab_sh;
             let (nqh, nkvh, nff) = (self.nqh_sh, self.nkvh_sh, self.nff_sh);
+            let cos_ref = &cos_h;
+            let sin_ref = &sin_h;
+            let slots_ref = &slots;
+            let btable_ref = &btable;
+            let sl1_ref = &seq_len_1;
+            let embd_ref = &self.token_embd;
+            let ones_ref = &self.ones_hidden;
             let shards = std::thread::scope(|sc| -> Result<Vec<ShardHeadOut>> {
                 let handles: Vec<_> = self
                     .decode_bufs
@@ -1418,6 +1429,28 @@ impl MuseGlimmerTpBackend {
                         let out_w_g = &self.output[gi];
                         let cfg = c;
                         sc.spawn(move || -> Result<ShardHeadOut> {
+                            Self::embed_tokens_on_gpu(
+                                kernels_g,
+                                stream_g,
+                                Some(&mut db.pinned),
+                                &embd_ref[gi],
+                                &ones_ref[gi],
+                                cfg,
+                                new_tokens,
+                                &mut db.b.ids,
+                                &mut db.b.x,
+                            )?;
+                            db.pinned.upload_async(stream_g, cos_ref, &mut db.b.cos.slice_mut(0..cos_ref.len()))?;
+                            db.pinned.upload_async(stream_g, sin_ref, &mut db.b.sin.slice_mut(0..sin_ref.len()))?;
+                            db.pinned.upload_async(stream_g, slots_ref, &mut db.slots.slice_mut(0..slots_ref.len()))?;
+                            db.pinned.upload_async(
+                                stream_g,
+                                btable_ref,
+                                &mut db.btable_1.slice_mut(0..btable_ref.len()),
+                            )?;
+                            if t_n == 1 {
+                                db.pinned.upload_async(stream_g, sl1_ref, &mut db.seq_lens.slice_mut(0..1))?;
+                            }
                             let sl_opt = (t_n == 1).then_some(&db.seq_lens);
                             for il in 0..cfg.n_layers {
                                 let ctx = PhaseCtx {
@@ -1519,9 +1552,11 @@ impl MuseGlimmerTpBackend {
             let k = &self.tp.kernels[gi];
             let mut b =
                 GpuBufs::allocate(s, c, self.nqh_sh, self.nkvh_sh, self.nff_sh, self.vocab_sh, t_n, logit_rows)?;
+            let pa = &mut self.decode_bufs[gi].pinned;
             Self::embed_tokens_on_gpu(
                 k,
                 s,
+                Some(pa),
                 &self.token_embd[gi],
                 &self.ones_hidden[gi],
                 c,
@@ -1529,8 +1564,8 @@ impl MuseGlimmerTpBackend {
                 &mut b.ids,
                 &mut b.x,
             )?;
-            s.memcpy_htod(&cos_h, &mut b.cos.slice_mut(0..cos_h.len()))?;
-            s.memcpy_htod(&sin_h, &mut b.sin.slice_mut(0..sin_h.len()))?;
+            pa.upload_async(s, &cos_h, &mut b.cos.slice_mut(0..cos_h.len()))?;
+            pa.upload_async(s, &sin_h, &mut b.sin.slice_mut(0..sin_h.len()))?;
             bufs.push(b);
             o_cells.push(SyncCell::new(s.alloc_zeros::<f32>(t_n * h)?));
             d_cells.push(SyncCell::new(s.alloc_zeros::<f32>(t_n * h)?));
@@ -1717,26 +1752,11 @@ impl MuseGlimmerTpBackend {
         let W = self.world;
         let (cos_h, sin_h) = rope_neox_tables_at(&positions, hd, c.rope_base, None);
 
-        let mut bt_devs = Vec::with_capacity(W);
         for gi in 0..W {
-            let s = &self.tp.streams[gi];
-            let k = &self.tp.kernels[gi];
-            let db = &mut self.decode_bufs[gi];
-            Self::embed_tokens_on_gpu(
-                k,
-                s,
-                &self.token_embd[gi],
-                &self.ones_hidden[gi],
-                c,
-                &tokens,
-                &mut db.b.ids,
-                &mut db.b.x,
-            )?;
-            s.memcpy_htod(&cos_h, &mut db.b.cos.slice_mut(0..cos_h.len()))?;
-            s.memcpy_htod(&sin_h, &mut db.b.sin.slice_mut(0..sin_h.len()))?;
-            s.memcpy_htod(&all_slots, &mut db.slots.slice_mut(0..b_n))?;
-            s.memcpy_htod(&seq_lens, &mut db.seq_lens.slice_mut(0..b_n))?;
-            bt_devs.push(s.clone_htod(&flat_bt)?);
+            if flat_bt.len() > self.decode_bufs[gi].btable_1.len() {
+                self.decode_bufs[gi].btable_1 =
+                    self.tp.streams[gi].alloc_zeros::<u32>(flat_bt.len().next_power_of_two())?;
+            }
         }
 
         let kv_pools = self.kv_pools.as_mut().unwrap();
@@ -1748,14 +1768,21 @@ impl MuseGlimmerTpBackend {
         let barrier = &barrier;
         let vocab_sh = self.vocab_sh;
         let (nqh, nkvh, nff) = (self.nqh_sh, self.nkvh_sh, self.nff_sh);
+        let toks_ref = &tokens;
+        let cos_ref = &cos_h;
+        let sin_ref = &sin_h;
+        let slots_ref = &all_slots;
+        let sl_ref = &seq_lens;
+        let bt_ref = &flat_bt;
+        let embd_ref = &self.token_embd;
+        let ones_ref = &self.ones_hidden;
         let shards = std::thread::scope(|sc| -> Result<Vec<ShardHeadOut>> {
             let handles: Vec<_> = self
                 .decode_bufs
                 .iter_mut()
                 .zip(kv_pools.iter_mut())
-                .zip(bt_devs.iter())
                 .enumerate()
-                .map(|(gi, ((db, kv_g), bt_g))| {
+                .map(|(gi, (db, kv_g))| {
                     let kernels_g = &self.tp.kernels[gi];
                     let stream_g = &self.tp.streams[gi];
                     let layers_g = &self.layers[gi];
@@ -1763,6 +1790,22 @@ impl MuseGlimmerTpBackend {
                     let out_w_g = &self.output[gi];
                     let cfg = c;
                     sc.spawn(move || -> Result<ShardHeadOut> {
+                        Self::embed_tokens_on_gpu(
+                            kernels_g,
+                            stream_g,
+                            Some(&mut db.pinned),
+                            &embd_ref[gi],
+                            &ones_ref[gi],
+                            cfg,
+                            toks_ref,
+                            &mut db.b.ids,
+                            &mut db.b.x,
+                        )?;
+                        db.pinned.upload_async(stream_g, cos_ref, &mut db.b.cos.slice_mut(0..cos_ref.len()))?;
+                        db.pinned.upload_async(stream_g, sin_ref, &mut db.b.sin.slice_mut(0..sin_ref.len()))?;
+                        db.pinned.upload_async(stream_g, slots_ref, &mut db.slots.slice_mut(0..b_n))?;
+                        db.pinned.upload_async(stream_g, sl_ref, &mut db.seq_lens.slice_mut(0..b_n))?;
+                        db.pinned.upload_async(stream_g, bt_ref, &mut db.btable_1.slice_mut(0..bt_ref.len()))?;
                         for il in 0..cfg.n_layers {
                             let ctx = PhaseCtx {
                                 k: kernels_g,
@@ -1781,7 +1824,7 @@ impl MuseGlimmerTpBackend {
                                 o,
                                 kv_g,
                                 &db.slots,
-                                bt_g,
+                                &db.btable_1,
                                 &db.seq_lens,
                                 max_blks as u32,
                             )?;

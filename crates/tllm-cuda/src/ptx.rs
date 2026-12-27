@@ -48,6 +48,12 @@ fn grid_rows(n_rows: u32) -> LaunchConfig {
     LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }
 }
 
+/// Launch config for 4-warp zero-smem `llama.cpp` `mmvq`-style `dp4a` GEMV / small-batch kernels:
+/// `block = (32, 4, 1)` (4 output rows per CTA, 1 warp per row, 0 shared memory, 0 `_syncthreads()`).
+fn grid_dp4a_rows(n_out: u32) -> LaunchConfig {
+    LaunchConfig { grid_dim: (n_out.div_ceil(4).max(1), 1, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 }
+}
+
 /// Launch config for the tensor-core GEMM: one warp per 16×8 output tile.
 fn grid_gemm_mma(m: u32, n_out: u32) -> LaunchConfig {
     LaunchConfig { grid_dim: (n_out.div_ceil(8), m.div_ceil(16), 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }
@@ -140,8 +146,10 @@ pub struct Kernels {
     gemm_gguf_reg: CudaFunction,
     gemm_gguf_mma: Option<CudaFunction>,
     gemm_gguf_mma_tiled: Option<CudaFunction>,
+    gemm_int8_mma_tiled: Option<CudaFunction>,
     embed_gather_gguf: CudaFunction,
     ffn_gate_up_gguf: CudaFunction,
+    ffn_gate_up_dp4a_b8: CudaFunction,
     bias_add_rows: CudaFunction,
     layer_norm: CudaFunction,
     rope_partial: CudaFunction,
@@ -151,6 +159,7 @@ pub struct Kernels {
     paged_attn_decode_part: CudaFunction,
     paged_attn_decode_reduce: CudaFunction,
     paged_attn_prefill: CudaFunction,
+    paged_flash_prefill: CudaFunction,
     causal_conv1d_step: CudaFunction,
     gated_delta_step: CudaFunction,
     gdp_fused_tokens: CudaFunction,
@@ -162,8 +171,10 @@ pub struct Kernels {
     hyper_connect_mix: CudaFunction,
     shm_write: CudaFunction,
     shm_allreduce_sum: CudaFunction,
+    custom_allreduce_1stage: CudaFunction,
     gemm_dp4a_b8: CudaFunction,
     ple_extract_layer: CudaFunction,
+    ple_transpose: CudaFunction,
     gdp_gate_silu_mul: CudaFunction,
     mul_rows: CudaFunction,
     strided_copy_rows: CudaFunction,
@@ -171,6 +182,9 @@ pub struct Kernels {
     moe_sharded_up_act: CudaFunction,
     moe_quantize_inter_q8: CudaFunction,
     moe_sharded_down_accum: CudaFunction,
+    moe_group_local_experts: CudaFunction,
+    moe_grouped_up_act: CudaFunction,
+    moe_grouped_down_accum: CudaFunction,
 }
 
 impl Kernels {
@@ -180,21 +194,21 @@ impl Kernels {
         let module: Arc<CudaModule> = ctx.load_module(Ptx::from_src(KERNELS_PTX)).context("JIT-load common-ops PTX")?;
         let f = |name: &str| module.load_function(name).with_context(|| format!("kernel `{name}` missing from PTX"));
 
-        // Ampere+ (CC ≥ 8.0) additionally gets the bf16 tensor-core GEMMs from the sm_80
-        // module. On Turing we skip it entirely — its PTX would fail to JIT — and callers
-        // fall back to the register-blocked path. A load failure here is non-fatal.
+        // Ampere+ (CC ≥ 8.0) additionally gets the bf16 & int8 (`i8mm`) tensor-core GEMMs from
+        // the sm_80 module. On Turing we skip it entirely and fall back cleanly.
         let (cc_major, _cc_minor) = ctx.compute_capability().unwrap_or((0, 0));
-        let (gemm_bf16_mma, gemm_gguf_mma, gemm_gguf_mma_tiled) = if cc_major >= 8 {
+        let (gemm_bf16_mma, gemm_gguf_mma, gemm_gguf_mma_tiled, gemm_int8_mma_tiled) = if cc_major >= 8 {
             match ctx.load_module(Ptx::from_src(KERNELS_PTX_SM80)) {
                 Ok(m80) => (
                     m80.load_function("gemm_bf16_f32_mma").ok(),
                     m80.load_function("gemm_gguf_mma_f32").ok(),
                     m80.load_function("gemm_gguf_mma_tiled_f32").ok(),
+                    m80.load_function("gemm_int8_mma_tiled_f32").ok(),
                 ),
-                Err(_) => (None, None, None),
+                Err(_) => (None, None, None, None),
             }
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
 
         let stream = ctx.default_stream();
@@ -271,8 +285,10 @@ impl Kernels {
             gemm_gguf_reg: f("gemm_gguf_reg_f32")?,
             gemm_gguf_mma,
             gemm_gguf_mma_tiled,
+            gemm_int8_mma_tiled,
             embed_gather_gguf: f("embed_gather_gguf_f32")?,
             ffn_gate_up_gguf: f("ffn_gate_up_gguf_f32")?,
+            ffn_gate_up_dp4a_b8: f("ffn_gate_up_dp4a_b8_f32")?,
             bias_add_rows: f("bias_add_rows_f32")?,
             layer_norm: f("layer_norm_f32")?,
             rope_partial: f("rope_partial_f32")?,
@@ -282,6 +298,7 @@ impl Kernels {
             paged_attn_decode_part: f("paged_attn_decode_part_f32")?,
             paged_attn_decode_reduce: f("paged_attn_decode_reduce_f32")?,
             paged_attn_prefill: f("paged_attn_prefill_f32")?,
+            paged_flash_prefill: f("paged_flash_prefill_f32")?,
             causal_conv1d_step: f("causal_conv1d_step_f32")?,
             gated_delta_step: f("gated_delta_step_f32")?,
             gdp_fused_tokens: f("gdp_fused_tokens_f32")?,
@@ -293,8 +310,10 @@ impl Kernels {
             hyper_connect_mix: f("hyper_connect_mix_f32")?,
             shm_write: f("shm_write_f32")?,
             shm_allreduce_sum: f("shm_allreduce_sum_f32")?,
+            custom_allreduce_1stage: f("custom_allreduce_1stage_f32")?,
             gemm_dp4a_b8: f("gemm_dp4a_b8_f32")?,
             ple_extract_layer: f("ple_extract_layer_f32")?,
+            ple_transpose: f("ple_transpose_f32")?,
             gdp_gate_silu_mul: f("gdp_gate_silu_mul_f32")?,
             mul_rows: f("mul_rows_f32")?,
             strided_copy_rows: f("strided_copy_rows_f32")?,
@@ -302,6 +321,9 @@ impl Kernels {
             moe_sharded_up_act: f("moe_sharded_up_act_f32")?,
             moe_quantize_inter_q8: f("moe_quantize_inter_q8_f32")?,
             moe_sharded_down_accum: f("moe_sharded_down_accum_f32")?,
+            moe_group_local_experts: f("moe_group_local_experts_u32")?,
+            moe_grouped_up_act: f("moe_grouped_up_act_f32")?,
+            moe_grouped_down_accum: f("moe_grouped_down_accum_f32")?,
         })
     }
 
@@ -477,25 +499,48 @@ impl Kernels {
         if m == 0 {
             return Ok(());
         }
-        // Decode (m=1) is a GEMV: the 64×64-tile kernel would waste 63/64 of its work.
+        // Decode (`m == 1`) with `n_in % 32 == 0`: use 4-warp zero-smem `dp4a`!
         if m == 1 {
+            if n_in.is_multiple_of(32) && n_in <= 65536 {
+                let n_blocks = n_in / 32;
+                let q_cfg = LaunchConfig {
+                    grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
+                lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
+                unsafe { lb_q.launch(q_cfg) }?;
+
+                let mut lb = self.stream.launch_builder(&self.gemv_q8_0_dp4a);
+                lb.arg(y).arg(w).arg(&self.act_b8).arg(&n_in).arg(&n_out);
+                unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
+                return Ok(());
+            }
             let mut lb = self.stream.launch_builder(&self.gemv_q8_0_warp);
             lb.arg(y).arg(w).arg(x).arg(&n_in).arg(&n_out);
             unsafe { lb.launch(grid_rows(n_out)) }?;
             return Ok(());
         }
-        // Ampere+ (`sm_80+`): dispatch the shared-memory tiled 64×64×32 Tensor-Core `mma.sync`
-        // GEMM for all `m > 8` (batched decode > 8 & all prefills), eliminating the `gemm_q8_0_reg` cliff!
+        // Ampere+ (`sm_80+`): dispatch native `i8mm` INT8 Tensor-Core `64×64×32` GEMM first!
         if m > 8 {
+            let tid = tllm_gguf::GgmlType::Q8_0 as u32;
+            if n_in.is_multiple_of(32) {
+                if let Some(fn_i8) = &self.gemm_int8_mma_tiled {
+                    let mut lb = self.stream.launch_builder(fn_i8);
+                    lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
+                    unsafe { lb.launch(grid_gemm_mma_tiled(m, n_out)) }?;
+                    return Ok(());
+                }
+            }
             if let Some(fn_tiled) = &self.gemm_gguf_mma_tiled {
-                let tid = tllm_gguf::GgmlType::Q8_0 as u32;
                 let mut lb = self.stream.launch_builder(fn_tiled);
                 lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
                 unsafe { lb.launch(grid_gemm_mma_tiled(m, n_out)) }?;
                 return Ok(());
             }
         }
-        // Small-m batched decode (`2 <= m <= 8` with `n_in % 32 == 0`): use hardware INT8 `dp4a`!
+        // Small-m batched decode (`2 <= m <= 8` with `n_in % 32 == 0`): 4-warp zero-smem `dp4a`!
         if (2..=8).contains(&m) && n_in.is_multiple_of(32) && n_in <= 65536 {
             let n_blocks = m * (n_in / 32);
             let q_cfg = LaunchConfig {
@@ -510,7 +555,7 @@ impl Kernels {
             let tid = tllm_gguf::GgmlType::Q8_0 as u32;
             let mut lb = self.stream.launch_builder(&self.gemm_dp4a_b8);
             lb.arg(y).arg(w).arg(&self.act_b8).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
-            unsafe { lb.launch(grid_rows(n_out)) }?;
+            unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
             return Ok(());
         }
         // Fallback small-m batched decode (`2 <= m <= 32` on `sm_75` or `n_in > 65536`):
@@ -557,12 +602,25 @@ impl Kernels {
         n_in: u32,
         n_out: u32,
     ) -> Result<()> {
-        // Decode (m=1) is a GEMV: use the scalar one-thread-per-output kernel.
-        if m == 1 {
-            let mut lb = self.stream.launch_builder(&self.gemm_bf16);
-            lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
-            unsafe { lb.launch(grid(n_out)) }?;
+        if m == 0 {
             return Ok(());
+        }
+        // Decode (m=1) is a GEMV: use the coalesced 256-thread GGUF GEMV.
+        if m == 1 {
+            let tid = tllm_gguf::GgmlType::BF16 as u32;
+            let mut lb = self.stream.launch_builder(&self.gemv_gguf);
+            lb.arg(y).arg(w).arg(x).arg(&n_in).arg(&n_out).arg(&tid);
+            unsafe { lb.launch(grid_rows(n_out)) }?;
+            return Ok(());
+        }
+        if m > 8 {
+            if let Some(fn_tiled) = &self.gemm_gguf_mma_tiled {
+                let tid = tllm_gguf::GgmlType::BF16 as u32;
+                let mut lb = self.stream.launch_builder(fn_tiled);
+                lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
+                unsafe { lb.launch(grid_gemm_mma_tiled(m, n_out)) }?;
+                return Ok(());
+            }
         }
         // Register-blocked: 64×64 output tile per block, 4×4 micro-tile per thread.
         let mut lb = self.stream.launch_builder(&self.gemm_bf16_reg);
@@ -1186,7 +1244,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemv_q8_0_dp4a);
         lb.arg(y).arg(w).arg(x_act).arg(&n_in).arg(&n_out);
-        unsafe { lb.launch(grid_rows(n_out)) }?;
+        unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
         Ok(())
     }
 
@@ -1201,7 +1259,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemv_q4_0_dp4a);
         lb.arg(y).arg(w).arg(x_act).arg(&n_in).arg(&n_out);
-        unsafe { lb.launch(grid_rows(n_out)) }?;
+        unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
         Ok(())
     }
 
@@ -1216,7 +1274,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemv_q4_k_dp4a);
         lb.arg(y).arg(w).arg(x_act).arg(&n_in).arg(&n_out);
-        unsafe { lb.launch(grid_rows(n_out)) }?;
+        unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
         Ok(())
     }
 
@@ -1230,7 +1288,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemv_q5_0_dp4a);
         lb.arg(y).arg(w).arg(x_act).arg(&n_in).arg(&n_out);
-        unsafe { lb.launch(grid_rows(n_out)) }?;
+        unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
         Ok(())
     }
 
@@ -1244,7 +1302,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemv_mxfp4_dp4a);
         lb.arg(y).arg(w).arg(x_act).arg(&n_in).arg(&n_out);
-        unsafe { lb.launch(grid_rows(n_out)) }?;
+        unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
         Ok(())
     }
 
@@ -1258,7 +1316,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemv_q5_k_dp4a);
         lb.arg(y).arg(w).arg(x_act).arg(&n_in).arg(&n_out);
-        unsafe { lb.launch(grid_rows(n_out)) }?;
+        unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
         Ok(())
     }
 
@@ -1272,7 +1330,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemv_q6_k_dp4a);
         lb.arg(y).arg(w).arg(x_act).arg(&n_in).arg(&n_out);
-        unsafe { lb.launch(grid_rows(n_out)) }?;
+        unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
         Ok(())
     }
 
@@ -1315,8 +1373,21 @@ impl Kernels {
                     }
                 }
             }
-            if ty == Q8_0 && n_in % 32 == 0 {
-                return self.gemm_q8_0(y, w, x, 1, n_in, n_out);
+            if matches!(ty, Q8_0 | MXFP4) && n_in.is_multiple_of(32) && n_in <= 65536 {
+                let n_blocks = n_in / 32;
+                let q_cfg = LaunchConfig {
+                    grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
+                lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
+                unsafe { lb_q.launch(q_cfg) }?;
+                return match ty {
+                    Q8_0 => self.gemv_q8_0_dp4a(y, w, &self.act_b8, n_in, n_out),
+                    MXFP4 => self.gemv_mxfp4_dp4a(y, w, &self.act_b8, n_in, n_out),
+                    _ => unreachable!(),
+                };
             }
             let tid = ty as u32;
             let mut lb = self.stream.launch_builder(&self.gemv_gguf);
@@ -1327,6 +1398,14 @@ impl Kernels {
 
         let tid = ty as u32;
         if m > 8 {
+            if matches!(ty, Q8_0 | MXFP4) && n_in.is_multiple_of(32) {
+                if let Some(fn_i8) = &self.gemm_int8_mma_tiled {
+                    let mut lb = self.stream.launch_builder(fn_i8);
+                    lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
+                    unsafe { lb.launch(grid_gemm_mma_tiled(m, n_out)) }?;
+                    return Ok(());
+                }
+            }
             if let Some(fn_tiled) = &self.gemm_gguf_mma_tiled {
                 let mut lb = self.stream.launch_builder(fn_tiled);
                 lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
@@ -1348,7 +1427,7 @@ impl Kernels {
 
             let mut lb = self.stream.launch_builder(&self.gemm_dp4a_b8);
             lb.arg(y).arg(w).arg(&self.act_b8).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
-            unsafe { lb.launch(grid_rows(n_out)) }?;
+            unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
             return Ok(());
         }
 
@@ -1427,8 +1506,51 @@ impl Kernels {
         Ok(())
     }
 
+    /// Fused (`1 <= rows <= 8`) 4-warp zero-smem `dp4a` gated FFN (`act(<wgate, x>) * <wup, x>`)
+    /// for `Q8_0` / `MXFP4` weights (`act_kind`: `0 = silu`, `1 = gelu_tanh`, `2 = sqrelu`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ffn_gate_up_dp4a_b8(
+        &self,
+        out: &mut CudaSlice<f32>,
+        wgate: &CudaSlice<u8>,
+        gate_ty: tllm_gguf::GgmlType,
+        wup: &CudaSlice<u8>,
+        up_ty: tllm_gguf::GgmlType,
+        x: &CudaSlice<f32>,
+        x_act: Option<&CudaSlice<u8>>,
+        rows: u32,
+        n_in: u32,
+        n_out: u32,
+        act_kind: u32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let act_ref = if let Some(a) = x_act {
+            a
+        } else {
+            let n_blocks = rows * (n_in / 32);
+            let q_cfg = LaunchConfig {
+                grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
+            lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
+            unsafe { lb_q.launch(q_cfg) }?;
+            &self.act_b8
+        };
+        let gt = gate_ty as u32;
+        let ut = up_ty as u32;
+        let mut lb = self.stream.launch_builder(&self.ffn_gate_up_dp4a_b8);
+        lb.arg(out).arg(wgate).arg(wup).arg(act_ref).arg(&rows).arg(&n_in).arg(&n_out).arg(&gt).arg(&ut).arg(&act_kind);
+        unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
+        Ok(())
+    }
+
     /// Fused `m = 1` gated FFN (`act(<wgate, x>) * <wup, x>`) for arbitrary per-tensor GGUF types.
     /// `act_kind`: `0 = silu`, `1 = gelu_tanh`, `2 = sqrelu`.
+    #[allow(clippy::too_many_arguments)]
     pub fn ffn_gate_up_gguf(
         &self,
         out: &mut CudaSlice<f32>,
@@ -1441,12 +1563,10 @@ impl Kernels {
         n_out: u32,
         act_kind: u32,
     ) -> Result<()> {
-        if gate_ty == tllm_gguf::GgmlType::Q8_0 && up_ty == tllm_gguf::GgmlType::Q8_0 && n_in % 32 == 0 {
-            if act_kind == 0 {
-                return self.ffn_gate_up_silu_q8(out, wgate, wup, x, n_in, n_out);
-            } else if act_kind == 1 {
-                return self.ffn_gate_up_gelu_q8(out, wgate, wup, x, n_in, n_out);
-            }
+        use tllm_gguf::GgmlType::{MXFP4, Q8_0};
+        if matches!(gate_ty, Q8_0 | MXFP4) && matches!(up_ty, Q8_0 | MXFP4) && n_in.is_multiple_of(32) && n_in <= 65536
+        {
+            return self.ffn_gate_up_dp4a_b8(out, wgate, gate_ty, wup, up_ty, x, None, 1, n_in, n_out, act_kind);
         }
         let gt = gate_ty as u32;
         let ut = up_ty as u32;
@@ -1632,7 +1752,59 @@ impl Kernels {
         Ok(())
     }
 
+    /// Static-argument `m == 1` Split-KV PagedAttention decode (`n_parts = 8`) for CUDA-Graph capture:
+    /// launch arguments are 100% invariant across all `seq_len = 1..max_context`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged_attn_decode_graph(
+        &self,
+        out: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        k_pool: &CudaSlice<u8>,
+        v_pool: &CudaSlice<u8>,
+        block_tables: &CudaSlice<u32>,
+        seq_lens: &CudaSlice<u32>,
+        max_blocks_per_seq: u32,
+        block_size: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        window: u32,
+        softcap: f32,
+        kv_dtype: u32,
+    ) -> Result<()> {
+        let n_parts = 8u32;
+        let total_q = n_q_heads;
+        let part_cfg =
+            LaunchConfig { grid_dim: ((total_q * n_parts).max(1), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut lb_p = self.stream.launch_builder(&self.paged_attn_decode_part);
+        lb_p.arg(&self.partials)
+            .arg(q)
+            .arg(k_pool)
+            .arg(v_pool)
+            .arg(block_tables)
+            .arg(seq_lens)
+            .arg(&max_blocks_per_seq)
+            .arg(&block_size)
+            .arg(&n_q_heads)
+            .arg(&n_kv_heads)
+            .arg(&head_dim)
+            .arg(&scale)
+            .arg(&window)
+            .arg(&softcap)
+            .arg(&kv_dtype)
+            .arg(&n_parts);
+        unsafe { lb_p.launch(part_cfg) }?;
+
+        let red_cfg = LaunchConfig { grid_dim: (total_q.max(1), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut lb_r = self.stream.launch_builder(&self.paged_attn_decode_reduce);
+        lb_r.arg(out).arg(&self.partials).arg(&total_q).arg(&n_parts).arg(&head_dim);
+        unsafe { lb_r.launch(red_cfg) }?;
+        Ok(())
+    }
+
     /// Chunked-prefill & prefix-cache-aware PagedAttention (`chunk_len` query tokens starting at `start_pos`).
+    /// Dispatches SRAM-tiled `paged_flash_prefill_f32` (`8×` KV DRAM reuse!) for all GQA chunks `chunk_len >= 4`.
     #[allow(clippy::too_many_arguments)]
     pub fn paged_attn_prefill(
         &self,
@@ -1652,6 +1824,40 @@ impl Kernels {
         softcap: f32,
         kv_dtype: u32,
     ) -> Result<()> {
+        if chunk_len == 0 {
+            return Ok(());
+        }
+        if chunk_len >= 4
+            && head_dim <= 512
+            && n_kv_heads > 0
+            && n_q_heads >= n_kv_heads
+            && n_q_heads.is_multiple_of(n_kv_heads)
+        {
+            let gqa = n_q_heads / n_kv_heads;
+            let flash_cfg = LaunchConfig {
+                grid_dim: ((chunk_len * gqa).div_ceil(8).max(1), n_kv_heads, 1),
+                block_dim: (32, 4, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut lb = self.stream.launch_builder(&self.paged_flash_prefill);
+            lb.arg(out)
+                .arg(q)
+                .arg(k_pool)
+                .arg(v_pool)
+                .arg(block_table)
+                .arg(&start_pos)
+                .arg(&chunk_len)
+                .arg(&block_size)
+                .arg(&n_q_heads)
+                .arg(&n_kv_heads)
+                .arg(&head_dim)
+                .arg(&scale)
+                .arg(&window)
+                .arg(&softcap)
+                .arg(&kv_dtype);
+            unsafe { lb.launch(flash_cfg) }?;
+            return Ok(());
+        }
         let cfg = LaunchConfig {
             grid_dim: ((chunk_len * n_q_heads).max(1), 1, 1),
             block_dim: (128, 1, 1),
@@ -2025,6 +2231,64 @@ impl Kernels {
         Ok(())
     }
 
+    /// Single-kernel `vLLM` `custom_all_reduce.cuh` 1-stage GPU-spinning PCIe all-reduce (`grid = (16, 1, 1)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn custom_allreduce_1stage(
+        &self,
+        own_buf: &mut CudaSlice<f32>,
+        buf_off: u32,
+        ptrs: &[u64; 8],
+        ready_flags_u64: u64,
+        done_flags_u64: u64,
+        rank: u32,
+        w: u32,
+        n: u32,
+        epoch: u32,
+    ) -> Result<()> {
+        if n == 0 || w <= 1 {
+            return Ok(());
+        }
+        let cfg = LaunchConfig { grid_dim: (16, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.custom_allreduce_1stage);
+        lb.arg(own_buf)
+            .arg(&buf_off)
+            .arg(&ptrs[0])
+            .arg(&ptrs[1])
+            .arg(&ptrs[2])
+            .arg(&ptrs[3])
+            .arg(&ptrs[4])
+            .arg(&ptrs[5])
+            .arg(&ptrs[6])
+            .arg(&ptrs[7])
+            .arg(&ready_flags_u64)
+            .arg(&done_flags_u64)
+            .arg(&rank)
+            .arg(&w)
+            .arg(&n)
+            .arg(&epoch);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Single-launch PLE transpose `[t_n, n_layers, n_ple]` -> `[n_layers, t_n, n_ple]`.
+    pub fn ple_transpose(
+        &self,
+        dst: &mut CudaSlice<f32>,
+        src: &CudaSlice<f32>,
+        t_n: u32,
+        n_layers: u32,
+        n_ple: u32,
+    ) -> Result<()> {
+        let total = t_n * n_layers * n_ple;
+        if total == 0 {
+            return Ok(());
+        }
+        let mut lb = self.stream.launch_builder(&self.ple_transpose);
+        lb.arg(dst).arg(src).arg(&t_n).arg(&n_layers).arg(&n_ple);
+        unsafe { lb.launch(grid(total)) }?;
+        Ok(())
+    }
+
     /// Extract layer `il` (`[t_n, n_ple]`) from `src` (`[t_n, n_layers, n_ple]`) on GPU.
     pub fn ple_extract_layer(
         &self,
@@ -2255,6 +2519,124 @@ impl Kernels {
             .arg(&exp_start)
             .arg(&exp_count)
             .arg(&t_n)
+            .arg(&top_k)
+            .arg(&n_ff)
+            .arg(&n_out)
+            .arg(&dt);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// `vLLM` `fused_moe`-style on-GPU local expert grouping (`slice_tokens <= 64`, `exp_count <= 256`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_group_local_experts(
+        &self,
+        exp_counts: &mut CudaSlice<u32>,
+        exp_pairs: &mut CudaSlice<u32>,
+        top_ids: &CudaSlice<u32>,
+        pair_start: u32,
+        n_slice_pairs: u32,
+        exp_start: u32,
+        exp_count: u32,
+    ) -> Result<()> {
+        if exp_count == 0 {
+            return Ok(());
+        }
+        let cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&self.moe_group_local_experts);
+        lb.arg(exp_counts)
+            .arg(exp_pairs)
+            .arg(top_ids)
+            .arg(&pair_start)
+            .arg(&n_slice_pairs)
+            .arg(&exp_start)
+            .arg(&exp_count);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// `vLLM` `fused_moe`-style grouped local-expert stage 1 (`block = (32, 4, 1)`, `grid = (ceil(n_ff/4), exp_count, 1)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped_up_act(
+        &self,
+        inter_out: &mut CudaSlice<f32>,
+        z_lat_act: &CudaSlice<u8>,
+        up_ptrs: &CudaSlice<u64>,
+        gate_ptrs: Option<&CudaSlice<u64>>,
+        exp_counts: &CudaSlice<u32>,
+        exp_pairs: &CudaSlice<u32>,
+        exp_count: u32,
+        top_k: u32,
+        n_in: u32,
+        n_ff: u32,
+        up_ty: tllm_gguf::GgmlType,
+        gate_ty: tllm_gguf::GgmlType,
+        act_kind: u32,
+        sqrelu_clamp: f32,
+    ) -> Result<()> {
+        if exp_count == 0 || n_ff == 0 {
+            return Ok(());
+        }
+        let null_ptr: u64 = 0;
+        let ut = up_ty as u32;
+        let gt = gate_ty as u32;
+        let cfg = LaunchConfig {
+            grid_dim: (n_ff.div_ceil(4).max(1), exp_count, 1),
+            block_dim: (32, 4, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut lb = self.stream.launch_builder(&self.moe_grouped_up_act);
+        lb.arg(inter_out).arg(z_lat_act).arg(up_ptrs);
+        if let Some(gp) = gate_ptrs {
+            lb.arg(gp);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(exp_counts)
+            .arg(exp_pairs)
+            .arg(&top_k)
+            .arg(&n_in)
+            .arg(&n_ff)
+            .arg(&ut)
+            .arg(&gt)
+            .arg(&act_kind)
+            .arg(&sqrelu_clamp);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// `vLLM` `fused_moe`-style grouped local-expert stage 2 (`block = (32, 4, 1)`, `grid = (ceil(n_out/4), exp_count, 1)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped_down_accum(
+        &self,
+        lat_out: &mut CudaSlice<f32>,
+        inter_act: &CudaSlice<u8>,
+        down_ptrs: &CudaSlice<u64>,
+        exp_counts: &CudaSlice<u32>,
+        exp_pairs: &CudaSlice<u32>,
+        top_weights: &CudaSlice<f32>,
+        exp_count: u32,
+        top_k: u32,
+        n_ff: u32,
+        n_out: u32,
+        down_ty: tllm_gguf::GgmlType,
+    ) -> Result<()> {
+        if exp_count == 0 || n_out == 0 {
+            return Ok(());
+        }
+        let dt = down_ty as u32;
+        let cfg = LaunchConfig {
+            grid_dim: (n_out.div_ceil(4).max(1), exp_count, 1),
+            block_dim: (32, 4, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut lb = self.stream.launch_builder(&self.moe_grouped_down_accum);
+        lb.arg(lat_out)
+            .arg(inter_act)
+            .arg(down_ptrs)
+            .arg(exp_counts)
+            .arg(exp_pairs)
+            .arg(top_weights)
             .arg(&top_k)
             .arg(&n_ff)
             .arg(&n_out)

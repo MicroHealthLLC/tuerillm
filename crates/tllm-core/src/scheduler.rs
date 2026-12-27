@@ -169,13 +169,25 @@ impl Scheduler {
         }
 
         // 2. Continue partially prefilled prompts.
+        // Mirror vLLM `--long-prefill-token-threshold`: when other sequences are decoding
+        // or waiting in the queue on a production batch budget (`>= 1024`), cap each long
+        // prefill's slice to `max_batch_tokens / 4` (`512..=2048`) so waiting short prompts
+        // are admitted in the VERY SAME step instead of starving behind a 30k+ prefill!
+        let has_other_work = !step.decode.is_empty() || self.waiting() > 0 || self.running.len() > 1;
+        let long_prefill_cap = if self.cfg.max_batch_tokens >= 1024 && has_other_work {
+            (self.cfg.max_batch_tokens / 4).clamp(512, 2048)
+        } else {
+            usize::MAX
+        };
+
         for r in &self.running {
             if budget == 0 {
                 break;
             }
             if r.tokens.len() == r.prompt_len && r.computed < r.prompt_len {
                 let remaining = r.prompt_len - r.computed;
-                let len = remaining.min(budget);
+                let cap = if remaining > long_prefill_cap { long_prefill_cap } else { remaining };
+                let len = cap.min(budget);
                 step.prefill.push(Chunk { seq: r.id, start: r.computed, len, last: len == remaining });
                 budget -= len;
             }
@@ -197,7 +209,14 @@ impl Scheduler {
                         self.rr.push_back(tenant);
                     }
                     let remaining = s.prompt.len() - cached;
-                    let len = remaining.min(budget);
+                    let has_peers =
+                        !step.decode.is_empty() || !step.prefill.is_empty() || !q.is_empty() || !self.rr.is_empty();
+                    let admit_cap = if self.cfg.max_batch_tokens >= 1024 && has_peers && remaining > 2048 {
+                        (self.cfg.max_batch_tokens / 4).clamp(512, 2048)
+                    } else {
+                        remaining
+                    };
+                    let len = admit_cap.min(budget);
                     step.prefill.push(Chunk { seq: s.id, start: cached, len, last: len == remaining });
                     budget -= len;
                     self.clock += 1;
