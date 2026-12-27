@@ -674,6 +674,52 @@ pub struct MuseGlimmerTpBackend {
     next_fallback_block: u32,
 }
 
+/// Sampled per-phase timing of the single-token TP decode step on GPU 0: one step in every
+/// `TLLM_STEP_PROFILE` (synchronizes GPU 0's stream at phase boundaries on that step only).
+/// Sections: 0 embed+uploads (incl. worker start), 1 qkv+attn+o, 2 attn all-reduce, 3 FFN,
+/// 4 FFN all-reduce+norm, 5 LM head.
+struct TpProf {
+    on: bool,
+    t: std::time::Instant,
+    acc: [f64; 6],
+}
+
+static TP_PROF_STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl TpProf {
+    fn sample(lead: bool, s: &Arc<CudaStream>) -> Self {
+        let every: u64 = std::env::var("TLLM_STEP_PROFILE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let on =
+            lead && every > 0 && TP_PROF_STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(every);
+        if on {
+            let _ = s.synchronize();
+        }
+        Self { on, t: std::time::Instant::now(), acc: [0.0; 6] }
+    }
+    fn mark(&mut self, s: &Arc<CudaStream>, sec: usize) {
+        if self.on {
+            let _ = s.synchronize();
+            self.acc[sec] += self.t.elapsed().as_secs_f64() * 1e3;
+            self.t = std::time::Instant::now();
+        }
+    }
+    fn finish(&self) {
+        if self.on {
+            let a = self.acc;
+            tracing::info!(
+                "glimmer-tp-prof ms: embed {:.2} attn {:.2} attn-ar {:.2} ffn {:.2} ffn-ar {:.2} head {:.2} total {:.2}",
+                a[0],
+                a[1],
+                a[2],
+                a[3],
+                a[4],
+                a[5],
+                a.iter().sum::<f64>()
+            );
+        }
+    }
+}
+
 fn dev_addr(s: &CudaStream, sl: &CudaSlice<f32>) -> u64 {
     let (p, _g) = sl.device_ptr(s);
     p
@@ -1429,6 +1475,7 @@ impl MuseGlimmerTpBackend {
                         let out_w_g = &self.output[gi];
                         let cfg = c;
                         sc.spawn(move || -> Result<ShardHeadOut> {
+                            let mut prof = TpProf::sample(gi == 0 && t_n == 1, stream_g);
                             Self::embed_tokens_on_gpu(
                                 kernels_g,
                                 stream_g,
@@ -1452,6 +1499,7 @@ impl MuseGlimmerTpBackend {
                                 db.pinned.upload_async(stream_g, sl1_ref, &mut db.seq_lens.slice_mut(0..1))?;
                             }
                             let sl_opt = (t_n == 1).then_some(&db.seq_lens);
+                            prof.mark(stream_g, 0);
                             for il in 0..cfg.n_layers {
                                 let ctx = PhaseCtx {
                                     k: kernels_g,
@@ -1475,6 +1523,7 @@ impl MuseGlimmerTpBackend {
                                     sl_opt,
                                     max_blks,
                                 )?;
+                                prof.mark(stream_g, 1);
                                 all_reduce_coop(
                                     gi,
                                     W,
@@ -1487,9 +1536,11 @@ impl MuseGlimmerTpBackend {
                                     len,
                                     barrier,
                                 )?;
+                                prof.mark(stream_g, 2);
                                 let o = unsafe { &mut *o_cells[gi].get() };
                                 let d = unsafe { &mut *d_cells[gi].get() };
                                 ctx.ffn(t_n, &mut db.b, o, d)?;
+                                prof.mark(stream_g, 3);
                                 all_reduce_coop(
                                     gi,
                                     W,
@@ -1505,8 +1556,9 @@ impl MuseGlimmerTpBackend {
                                 let d = unsafe { &mut *d_cells[gi].get() };
                                 kernels_g.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m, hu)?;
                                 kernels_g.add_assign(&mut db.b.x, d, len)?;
+                                prof.mark(stream_g, 4);
                             }
-                            run_shard_lm_head(
+                            let head_out = run_shard_lm_head(
                                 gi,
                                 vocab_sh,
                                 t_n,
@@ -1520,7 +1572,10 @@ impl MuseGlimmerTpBackend {
                                 out_norm_g,
                                 out_w_g,
                                 &mut db.b,
-                            )
+                            );
+                            prof.mark(stream_g, 5);
+                            prof.finish();
+                            head_out
                         })
                     })
                     .collect();

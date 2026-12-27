@@ -158,7 +158,10 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
         Arch::MuseGlimmer => {
             let cfg = crate::glimmer::GlimmerConfig::from_gguf(req.gguf)?;
             let ords: Vec<usize> = req.gpus.iter().map(|g| g.ordinal as usize).collect();
-            if ords.len() > 1 {
+            // `TLLM_GLIMMER_TP=1` runs the paged TP backend even on one GPU (same code path as
+            // multi-GPU production; useful for single-card profiling).
+            let force_tp = std::env::var("TLLM_GLIMMER_TP").is_ok_and(|v| v == "1");
+            if ords.len() > 1 || (force_tp && !ords.is_empty()) {
                 let mut be = crate::glimmer_tp::MuseGlimmerTpBackend::load(req.path, &ords, cfg)?;
                 be.enable_paged_kv(
                     cc,

@@ -83,6 +83,9 @@ fn main() -> Result<()> {
         Shape { name: "gemma-glb hd512", n_q: 8, n_kv: 2, hd: 512, window: 0, softcap: 0.0 },
         Shape { name: "glimmer hd128", n_q: 8, n_kv: 1, hd: 128, window: 0, softcap: 0.0 },
         Shape { name: "hd128 softcap30 w1000", n_q: 8, n_kv: 2, hd: 128, window: 1000, softcap: 30.0 },
+        Shape { name: "glimmer-tp1 g16 hd128", n_q: 32, n_kv: 2, hd: 128, window: 0, softcap: 0.0 },
+        Shape { name: "glimmer-tp1 g16 hd128 w4096", n_q: 32, n_kv: 2, hd: 128, window: 4096, softcap: 0.0 },
+        Shape { name: "g4 hd128", n_q: 16, n_kv: 4, hd: 128, window: 0, softcap: 0.0 },
     ];
     let bs = 16u32;
     println!(
