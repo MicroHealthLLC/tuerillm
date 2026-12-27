@@ -194,6 +194,8 @@ pub struct Kernels {
     // multi-bit GGUF + dp4a + universal arch + paged KV
     quantize_act_q8: CudaFunction,
     gemv_q8_0_dp4a: CudaFunction,
+    /// Coalesced `Q8_0` GEMV for `m <= {1, 2, 4, 8}` (`None` if absent or `TLLM_GEMV_V4=0`).
+    gemv_q8_0_v4: Option<[CudaFunction; 4]>,
     gemv_q4_0_dp4a: CudaFunction,
     gemv_q5_0_dp4a: CudaFunction,
     gemv_mxfp4_dp4a: CudaFunction,
@@ -430,6 +432,18 @@ impl Kernels {
             attn_full: f("attn_full_f32")?,
             quantize_act_q8: f("quantize_act_q8_f32")?,
             gemv_q8_0_dp4a: f("gemv_q8_0_dp4a_f32")?,
+            gemv_q8_0_v4: if std::env::var("TLLM_GEMV_V4").is_ok_and(|v| v == "0") {
+                None
+            } else {
+                (|| {
+                    Some([
+                        module.load_function("gemv_q8_0_v4_m1").ok()?,
+                        module.load_function("gemv_q8_0_v4_m2").ok()?,
+                        module.load_function("gemv_q8_0_v4_m4").ok()?,
+                        module.load_function("gemv_q8_0_v4_m8").ok()?,
+                    ])
+                })()
+            },
             gemv_q4_0_dp4a: f("gemv_q4_0_dp4a_f32")?,
             gemv_q5_0_dp4a: f("gemv_q5_0_dp4a_f32")?,
             gemv_mxfp4_dp4a: f("gemv_mxfp4_dp4a_f32")?,
@@ -1735,6 +1749,45 @@ impl Kernels {
         Ok(())
     }
 
+    /// Coalesced 16-byte-load `Q8_0` GEMV over `m <= 8` already-quantized `ActQ8` rows, or
+    /// `Ok(false)` when ineligible (kernel absent, `m > 8`, `n_in % 32 != 0`, unaligned `w`).
+    pub fn gemv_q8_0_v4(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x_act: &CudaSlice<u8>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<bool> {
+        let Some(fns) = &self.gemv_q8_0_v4 else { return Ok(false) };
+        if m == 0 || m > 8 || !n_in.is_multiple_of(32) {
+            return Ok(false);
+        }
+        let aligned = {
+            let (p, _g) = cudarc::driver::DevicePtr::device_ptr(w, &self.stream);
+            p % 16 == 0
+        };
+        // Unaligned rows (`n_in % 256 != 0`) over-read up to 15 bytes past the last row.
+        let rows_bytes = n_out as usize * (n_in as usize / 32) * 34;
+        let slack_ok = n_in.is_multiple_of(256) || w.len() >= rows_bytes + 16;
+        if !aligned || !slack_ok {
+            return Ok(false);
+        }
+        let func = &fns[match m {
+            1 => 0,
+            2 => 1,
+            3 | 4 => 2,
+            _ => 3,
+        }];
+        let cfg =
+            LaunchConfig { grid_dim: (n_out.div_ceil(8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(func);
+        lb.arg(y).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out);
+        unsafe { lb.launch(cfg) }?;
+        Ok(true)
+    }
+
     /// Hardware `dp4a` GEMV for Q4_0 (`w`) against `ActQ8`-quantized `x_act`.
     pub fn gemv_q4_0_dp4a(
         &self,
@@ -1849,7 +1902,12 @@ impl Kernels {
             if let Some(act) = x_act {
                 if n_in % 32 == 0 {
                     match ty {
-                        Q8_0 => return self.gemv_q8_0_dp4a(y, w, act, n_in, n_out),
+                        Q8_0 => {
+                            if self.gemv_q8_0_v4(y, w, act, 1, n_in, n_out)? {
+                                return Ok(());
+                            }
+                            return self.gemv_q8_0_dp4a(y, w, act, n_in, n_out);
+                        }
                         Q4_0 => return self.gemv_q4_0_dp4a(y, w, act, n_in, n_out),
                         Q5_0 => return self.gemv_q5_0_dp4a(y, w, act, n_in, n_out),
                         MXFP4 => return self.gemv_mxfp4_dp4a(y, w, act, n_in, n_out),
@@ -1870,6 +1928,9 @@ impl Kernels {
                 let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
                 lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
                 unsafe { lb_q.launch(q_cfg) }?;
+                if ty == Q8_0 && self.gemv_q8_0_v4(y, w, &self.act_b8, 1, n_in, n_out)? {
+                    return Ok(());
+                }
                 return match ty {
                     Q8_0 => self.gemv_q8_0_dp4a(y, w, &self.act_b8, n_in, n_out),
                     MXFP4 => self.gemv_mxfp4_dp4a(y, w, &self.act_b8, n_in, n_out),
@@ -1900,6 +1961,24 @@ impl Kernels {
             lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&wty);
             unsafe { lb.launch(cfg) }?;
             return Ok(());
+        }
+
+        // Small batches (decode B <= 8, speculative verify K + 1 <= 8) are weight-bandwidth bound:
+        // one coalesced weight read serves every row, so m = 2..8 costs about the same as m = 1.
+        if (2..=8).contains(&m) && ty == Q8_0 && n_in.is_multiple_of(32) && self.gemv_q8_0_v4.is_some() && n_in <= 65536
+        {
+            let n_blocks = m * (n_in / 32);
+            let q_cfg = LaunchConfig {
+                grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
+            lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
+            unsafe { lb_q.launch(q_cfg) }?;
+            if self.gemv_q8_0_v4(y, w, &self.act_b8, m, n_in, n_out)? {
+                return Ok(());
+            }
         }
 
         // W8A8 int8 tensor cores for every m >= 2 on Q8_0 / MXFP4 (3-17x the bf16/dp4a paths

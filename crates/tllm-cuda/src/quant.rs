@@ -58,7 +58,7 @@ impl PreQuantizedHost {
 
     /// Upload the pre-quantized host buffer onto GPU stream `s`.
     pub fn upload(&self, s: &Arc<CudaStream>) -> Result<QuantWeight> {
-        Ok(QuantWeight { bytes: s.clone_htod(&self.bytes)?, ty: self.ty, n_in: self.n_in, n_out: self.n_out })
+        Ok(QuantWeight { bytes: upload_padded(s, &self.bytes)?, ty: self.ty, n_in: self.n_in, n_out: self.n_out })
     }
 }
 
@@ -242,7 +242,7 @@ impl QuantWeight {
             ops::dequant_gguf_row(t.ty, &raw[r * full_row_bytes..(r + 1) * full_row_bytes], &mut full_f32)?;
             ops::quantize_q8_0(&full_f32[col_start..col_start + col_count], &mut packed);
         }
-        Ok(Self { bytes: stream.clone_htod(&packed)?, ty: GgmlType::Q8_0, n_in: col_count, n_out })
+        Ok(Self { bytes: upload_padded(stream, &packed)?, ty: GgmlType::Q8_0, n_in: col_count, n_out })
     }
 
     /// Upload each expert slice `[n_in, n_out]` from a 3-D GGUF MoE tensor (`dims = [n_in, n_out, n_experts]`).
@@ -299,9 +299,9 @@ impl QuantWeight {
             bail!("GGUF tensor type {:?} does not have a GPU kernel yet", ty);
         }
         if let Some((target_ty, packed)) = quantize_host_if_isq(ty, raw, n_in, n_out, isq)? {
-            return Ok(Self { bytes: stream.clone_htod(&packed)?, ty: target_ty, n_in, n_out });
+            return Ok(Self { bytes: upload_padded(stream, &packed)?, ty: target_ty, n_in, n_out });
         }
-        Ok(Self { bytes: stream.clone_htod(raw)?, ty, n_in, n_out })
+        Ok(Self { bytes: upload_padded(stream, raw)?, ty, n_in, n_out })
     }
 
     /// Execute `y[m, n_out] = x[m, n_in] · Wᵀ` using the optimal kernel for `(self.ty, m)`.
@@ -329,6 +329,17 @@ impl QuantWeight {
         (self.n_in % 32 == 0 && matches!(self.ty, GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::MXFP4))
             || (self.n_in % 256 == 0 && matches!(self.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K))
     }
+}
+
+/// Bytes of zero slack after every uploaded weight: vector-load kernels (`gemv_q8_0_v4`) may
+/// read up to 15 bytes past the last row when rows are not 16-byte multiples.
+pub const WEIGHT_PAD_BYTES: usize = 16;
+
+/// Upload `bytes` followed by [`WEIGHT_PAD_BYTES`] zero bytes.
+fn upload_padded(stream: &Arc<CudaStream>, bytes: &[u8]) -> Result<CudaSlice<u8>> {
+    let mut dev = stream.alloc_zeros::<u8>(bytes.len() + WEIGHT_PAD_BYTES)?;
+    stream.memcpy_htod(bytes, &mut dev.slice_mut(0..bytes.len()))?;
+    Ok(dev)
 }
 
 /// Load a 1-D norm / bias / scale vector from GGUF (`F32`, `F16`, or `BF16`) as device `CudaSlice<f32>`.

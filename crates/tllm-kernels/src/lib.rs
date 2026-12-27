@@ -26,6 +26,9 @@ mod kernels {
     use crate::math;
     use core::arch::nvptx::*;
 
+    /// Coalesced 16-byte-load `Q8_0` GEMV for `m <= 8` (`gemv_q8_0_v4_m{1,2,4,8}`).
+    mod gemv_v4;
+
     /// Tensor-core FlashAttention-2 paged prefill (`flash_prefill_mma_hd{128,256,512}_f32`).
     #[cfg(feature = "mma")]
     mod flash_mma;
