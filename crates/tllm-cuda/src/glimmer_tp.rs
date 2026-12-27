@@ -682,6 +682,7 @@ struct TpProf {
     on: bool,
     t: std::time::Instant,
     acc: [f64; 6],
+    t_n: usize,
 }
 
 static TP_PROF_STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -694,7 +695,16 @@ impl TpProf {
         if on {
             let _ = s.synchronize();
         }
-        Self { on, t: std::time::Instant::now(), acc: [0.0; 6] }
+        Self { on, t: std::time::Instant::now(), acc: [0.0; 6], t_n: 1 }
+    }
+    /// Prefill chunks (`t_n >= 256`) are all timed when `TLLM_STEP_PROFILE` is set: the per-layer
+    /// syncs are negligible next to a multi-hundred-ms chunk.
+    fn prefill(lead: bool, t_n: usize, s: &Arc<CudaStream>) -> Self {
+        let on = lead && t_n >= 256 && std::env::var("TLLM_STEP_PROFILE").is_ok_and(|v| v != "0" && !v.is_empty());
+        if on {
+            let _ = s.synchronize();
+        }
+        Self { on, t: std::time::Instant::now(), acc: [0.0; 6], t_n }
     }
     fn mark(&mut self, s: &Arc<CudaStream>, sec: usize) {
         if self.on {
@@ -707,7 +717,8 @@ impl TpProf {
         if self.on {
             let a = self.acc;
             tracing::info!(
-                "glimmer-tp-prof ms: embed {:.2} attn {:.2} attn-ar {:.2} ffn {:.2} ffn-ar {:.2} head {:.2} total {:.2}",
+                "glimmer-tp-prof t_n={} ms: embed {:.2} attn {:.2} attn-ar {:.2} ffn {:.2} ffn-ar {:.2} head {:.2} total {:.2}",
+                self.t_n,
                 a[0],
                 a[1],
                 a[2],
@@ -1652,6 +1663,7 @@ impl MuseGlimmerTpBackend {
                     let out_w_g = &self.output[gi];
                     let cfg = c;
                     sc.spawn(move || -> Result<ShardHeadOut> {
+                        let mut prof = TpProf::prefill(gi == 0, t_n, stream_g);
                         for il in 0..cfg.n_layers {
                             let ctx = PhaseCtx {
                                 k: kernels_g,
@@ -1665,6 +1677,7 @@ impl MuseGlimmerTpBackend {
                             };
                             let o = unsafe { &mut *o_cells[gi].get() };
                             ctx.attn_paged(pos0, t_n, b, o, kv_g, sl_g, bt_g, None, max_blks)?;
+                            prof.mark(stream_g, 1);
                             all_reduce_coop(
                                 gi,
                                 W,
@@ -1677,9 +1690,11 @@ impl MuseGlimmerTpBackend {
                                 len,
                                 barrier,
                             )?;
+                            prof.mark(stream_g, 2);
                             let o = unsafe { &mut *o_cells[gi].get() };
                             let d = unsafe { &mut *d_cells[gi].get() };
                             ctx.ffn(t_n, b, o, d)?;
+                            prof.mark(stream_g, 3);
                             all_reduce_coop(
                                 gi,
                                 W,
@@ -1695,8 +1710,9 @@ impl MuseGlimmerTpBackend {
                             let d = unsafe { &mut *d_cells[gi].get() };
                             kernels_g.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m, hu)?;
                             kernels_g.add_assign(&mut b.x, d, len)?;
+                            prof.mark(stream_g, 4);
                         }
-                        run_shard_lm_head(
+                        let head_out = run_shard_lm_head(
                             gi,
                             vocab_sh,
                             t_n,
@@ -1710,7 +1726,10 @@ impl MuseGlimmerTpBackend {
                             out_norm_g,
                             out_w_g,
                             b,
-                        )
+                        );
+                        prof.mark(stream_g, 5);
+                        prof.finish();
+                        head_out
                     })
                 })
                 .collect();
