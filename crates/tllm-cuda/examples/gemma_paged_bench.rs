@@ -113,7 +113,12 @@ fn main() -> Result<()> {
     }
 
     // --- decode ---
-    let ptoks: Vec<u32> = (0..prompt).map(|_| rand_tok()).collect();
+    // IDS=<json file of token ids> uses a real prompt (greedy outputs then mean something).
+    let ptoks: Vec<u32> = match std::env::var("IDS") {
+        Ok(f) => serde_json::from_str(std::fs::read_to_string(f)?.trim())?,
+        Err(_) => (0..prompt).map(|_| rand_tok()).collect(),
+    };
+    let prompt = ptoks.len();
     let mut ref_toks: Vec<u32> = vec![];
     for &b in &bss {
         let mut al = Alloc { next: 0, bs };
@@ -179,6 +184,6 @@ fn main() -> Result<()> {
             be.release(sq);
         }
     }
-    println!("[decode] B=1 tokens: {:?}", &ref_toks[..ref_toks.len().min(16)]);
+    println!("[decode] B=1 tokens: {:?}", &ref_toks[..ref_toks.len().min(48)]);
     Ok(())
 }

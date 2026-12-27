@@ -2271,14 +2271,32 @@ impl GemmaBackend {
         let b_actual = tokens.len();
         let all_fast_greedy = fast_greedy.len() == b_actual && fast_greedy.iter().all(|&fg| fg);
         let max_blks = btables.iter().map(|t| t.len()).max().unwrap_or(1).max(1);
-        let b_cap_cand = match b_actual {
-            0 | 1 => 1,
-            2 => 2,
-            3..=4 => 4,
-            5..=8 => 8,
-            9..=16 => 16,
-            17..=32 => 32,
-            _ => MAX_DECODE_BATCH,
+        // Finer graph buckets than powers of two (padded rows cost real GEMV / attention work):
+        // `TLLM_GEMMA_FINE_BUCKETS=0` restores 1/2/4/8/16/32/64.
+        static FINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fine = *FINE.get_or_init(|| !std::env::var("TLLM_GEMMA_FINE_BUCKETS").is_ok_and(|v| v == "0"));
+        let b_cap_cand = if fine {
+            match b_actual {
+                0..=4 => b_actual.max(1),
+                5..=6 => 6,
+                7..=8 => 8,
+                9..=12 => 12,
+                13..=16 => 16,
+                17..=24 => 24,
+                25..=32 => 32,
+                33..=48 => 48,
+                _ => MAX_DECODE_BATCH,
+            }
+        } else {
+            match b_actual {
+                0 | 1 => 1,
+                2 => 2,
+                3..=4 => 4,
+                5..=8 => 8,
+                9..=16 => 16,
+                17..=32 => 32,
+                _ => MAX_DECODE_BATCH,
+            }
         };
         let bt_cap_cand = max_blks.next_power_of_two().max(8);
         let prof_on = std::env::var("TLLM_GEMMA_PROF").is_ok_and(|v| v == "1" || v == "2");
@@ -3295,33 +3313,57 @@ impl GemmaBackend {
                     k.rms_norm(&mut pws.normed, &pws.x, &lw.attn_norm, c.eps, m, hu)?;
                     None
                 };
-                lw.project_qkv(
-                    k,
-                    gk.as_ref(),
-                    &pws.normed,
-                    act_h,
-                    m,
-                    hd,
-                    own_kv,
-                    &mut pws.q,
-                    &mut pws.kbuf,
-                    &mut pws.vbuf,
-                    &mut pws.qkv_tmp,
-                )?;
-                k.rms_norm_inplace(&mut pws.q, &lw.q_norm, c.eps, (t_n * nql) as u32, hd as u32)?;
-                k.rope_neox(&mut pws.q, cos, sin, m, nql as u32, hd as u32)?;
-
-                if own_kv {
-                    k.rms_norm_inplace(
+                if let Some(g) = gk.as_ref().filter(|g| g.has_qkv_post(hd)) {
+                    qkv_fused_decode(
+                        k,
+                        gk.as_ref(),
+                        g,
+                        s,
+                        lw,
+                        il,
+                        kv_pool,
+                        &pws.normed,
+                        act_h,
+                        &mut pws.qkv_tmp,
+                        &mut pws.q,
                         &mut pws.kbuf,
-                        lw.k_norm.as_ref().unwrap(),
+                        &mut pws.vbuf,
+                        &pws.slots,
+                        cos,
+                        sin,
+                        m,
+                        hd,
+                        own_kv,
                         c.eps,
-                        (t_n * nkv) as u32,
-                        hd as u32,
                     )?;
-                    k.rms_norm_inplace(&mut pws.vbuf, ones_hd, c.eps, (t_n * nkv) as u32, hd as u32)?;
-                    k.rope_neox(&mut pws.kbuf, cos, sin, m, nkv as u32, hd as u32)?;
-                    kv_pool.write_layer(k, il, &pws.kbuf, &pws.vbuf, &pws.slots, m)?;
+                } else {
+                    lw.project_qkv(
+                        k,
+                        gk.as_ref(),
+                        &pws.normed,
+                        act_h,
+                        m,
+                        hd,
+                        own_kv,
+                        &mut pws.q,
+                        &mut pws.kbuf,
+                        &mut pws.vbuf,
+                        &mut pws.qkv_tmp,
+                    )?;
+                    k.rms_norm_inplace(&mut pws.q, &lw.q_norm, c.eps, (t_n * nql) as u32, hd as u32)?;
+                    k.rope_neox(&mut pws.q, cos, sin, m, nql as u32, hd as u32)?;
+                    if own_kv {
+                        k.rms_norm_inplace(
+                            &mut pws.kbuf,
+                            lw.k_norm.as_ref().unwrap(),
+                            c.eps,
+                            (t_n * nkv) as u32,
+                            hd as u32,
+                        )?;
+                        k.rms_norm_inplace(&mut pws.vbuf, ones_hd, c.eps, (t_n * nkv) as u32, hd as u32)?;
+                        k.rope_neox(&mut pws.kbuf, cos, sin, m, nkv as u32, hd as u32)?;
+                        kv_pool.write_layer(k, il, &pws.kbuf, &pws.vbuf, &pws.slots, m)?;
+                    }
                 }
                 prof.mark(s, 1);
                 let kv_il = if own_kv {
