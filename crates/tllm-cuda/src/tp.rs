@@ -210,6 +210,8 @@ struct PinnedRingShm {
     host_base: *mut core::ffi::c_void,
     /// Device-memory backing (P2P mode): `(ctx, ptr)` per allocation, freed on `Drop`.
     dev_allocs: Vec<(Arc<CudaContext>, cu::CUdeviceptr)>,
+    /// Floats between consecutive ring slots of one rank's payload pointer.
+    slot_stride: u32,
     /// Device-mapped payload pointers `[slot][8]` (`0` for `g >= world`).
     dev_ptrs: [[u64; 8]; SHM_RING_SLOTS],
     /// Device-mapped `ready_flags` pointer `[slot][rank]` (`16 CTAs * 8 ranks` `u32`s per slot).
@@ -226,10 +228,11 @@ unsafe impl Sync for PinnedRingShm {}
 impl PinnedRingShm {
     /// Prefer the device-memory P2P ring (each rank's staging slots live in its own VRAM and peers
     /// read them directly over PCIe P2P, flags live in rank 0's VRAM) when every GPU pair supports
-    /// peer access; otherwise fall back to the device-mapped pinned host ring. `TLLM_AR_P2P=0`
-    /// forces the host ring.
+    /// peer access, and only when `TLLM_AR_P2P=1`; otherwise use the device-mapped pinned host ring.
+    /// Opt-in: live on 8x A6000 (NemoChonk Nano TP8) the device ring more than halved decode speed
+    /// (every rank polls flags in rank 0's VRAM over PCIe), while the pinned host ring is proven.
     fn allocate(ctxs: &[Arc<CudaContext>]) -> Option<Self> {
-        let p2p_on = std::env::var("TLLM_AR_P2P").map(|v| v != "0").unwrap_or(true);
+        let p2p_on = std::env::var("TLLM_AR_P2P").is_ok_and(|v| v == "1");
         if p2p_on {
             if let Some(r) = Self::allocate_p2p(ctxs) {
                 tracing::info!(world = ctxs.len(), "tp all-reduce: device-memory P2P ring");
@@ -276,6 +279,7 @@ impl PinnedRingShm {
             let mut me = Self {
                 host_base: core::ptr::null_mut(),
                 dev_allocs: Vec::with_capacity(w + 1),
+                slot_stride: SHM_SLOT_FLOATS as u32,
                 dev_ptrs: [[0u64; 8]; SHM_RING_SLOTS],
                 ready_dev_ptrs: [[0u64; 8]; SHM_RING_SLOTS],
                 done_dev_ptrs: [[0u64; 8]; SHM_RING_SLOTS],
@@ -362,7 +366,14 @@ impl PinnedRingShm {
                     done_dev_ptrs[slot][g] = cptr as u64;
                 }
             }
-            Some(Self { host_base, dev_allocs: Vec::new(), dev_ptrs, ready_dev_ptrs, done_dev_ptrs })
+            Some(Self {
+                host_base,
+                dev_allocs: Vec::new(),
+                slot_stride: (w * SHM_SLOT_FLOATS) as u32,
+                dev_ptrs,
+                ready_dev_ptrs,
+                done_dev_ptrs,
+            })
         }
     }
 }
@@ -428,6 +439,8 @@ pub struct TpEventBarrier {
     done: Vec<RawCudaEvent>,
     ring_events: Vec<[RawCudaEvent; SHM_RING_SLOTS]>,
     shm: Option<PinnedRingShm>,
+    /// Per-rank device ring counter `[seq, finished_ctas]` for the spin all-reduce (graph-replayable).
+    spin_seq: Vec<CudaSlice<u32>>,
     /// Every GPU pair supports peer access (P2P copy-engine segmented all-reduce usable).
     p2p: bool,
     /// Host-staged bf16 all-reduce state (used for large messages when `!p2p`).
@@ -458,8 +471,17 @@ impl TpEventBarrier {
             per_rank_seq.push(AtomicUsize::new(0));
         }
         let shm = PinnedRingShm::allocate(ctxs);
+        let spin_seq = streams.iter().map(|s| s.alloc_zeros::<u32>(2)).collect::<Result<Vec<_>, _>>()?;
+        for s in streams {
+            s.synchronize()?;
+        }
+        // Large messages use the host-staged bf16 path by default, even on P2P groups: measured on
+        // 4x A5000 under load, 54.5 MB all-reduce = 32.6 ms host-staged vs 46 ms P2P segmented
+        // (concurrent P2P tops out near 10 GB/s aggregate, pinned host DMA near 15 GB/s).
+        // `TLLM_AR_HOST=0` selects the P2P segmented path where every pair supports P2P.
         let p2p = all_pairs_p2p(ctxs);
-        let host_ar = if w > 1 && !p2p && Self::seg_min() > 0 { HostAr::allocate(ctxs, streams) } else { None };
+        let want_host = !(p2p && std::env::var("TLLM_AR_HOST").is_ok_and(|v| v == "0"));
+        let host_ar = if w > 1 && want_host && Self::seg_min() > 0 { HostAr::allocate(ctxs, streams) } else { None };
         tracing::info!(world = w, p2p, host_ar = host_ar.is_some(), "tp all-reduce transports");
         Ok(Self {
             ctxs: ctxs.to_vec(),
@@ -468,6 +490,7 @@ impl TpEventBarrier {
             done,
             ring_events,
             shm,
+            spin_seq,
             p2p,
             host_ar,
             per_rank_seq,
@@ -499,19 +522,18 @@ impl TpEventBarrier {
             let mut off = 0usize;
             while off < total {
                 let chunk = (total - off).min(SHM_SLOT_FLOATS);
-                let prev = self.per_rank_seq[g].fetch_add(1, Ordering::Relaxed);
-                let slot = prev & (SHM_RING_SLOTS - 1);
-                let epoch = ((prev >> 3) + 1) as u32;
                 k.custom_allreduce_1stage(
                     own_buf,
                     off as u32,
-                    &shm.dev_ptrs[slot],
-                    shm.ready_dev_ptrs[slot][g],
-                    shm.done_dev_ptrs[slot][g],
+                    &shm.dev_ptrs[0],
+                    shm.ready_dev_ptrs[0][g],
+                    shm.done_dev_ptrs[0][g],
                     g as u32,
                     w as u32,
                     chunk as u32,
-                    epoch,
+                    &self.spin_seq[g],
+                    shm.slot_stride,
+                    (FLAG_SLOT_BYTES / 4) as u32,
                 )?;
                 off += chunk;
             }
@@ -524,10 +546,11 @@ impl TpEventBarrier {
     /// host-pinned spin kernel. The pinned path reads every peer's full buffer back over PCIe from
     /// host RAM, which is fine for decode-sized messages but collapses to ~0.2 GB/s for prefill
     /// chunks (measured live: 3.6 s of all-reduce per 2048-token Glimmer TP4 chunk vs 1.3 s compute).
+    /// Default 1M elements keeps batched decode (`<= 64 x hidden`) on the barrier-free spin kernel.
     /// `TLLM_AR_SEG_MIN` overrides (0 disables the segmented path).
     pub fn seg_min() -> usize {
         static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *V.get_or_init(|| std::env::var("TLLM_AR_SEG_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(131_072))
+        *V.get_or_init(|| std::env::var("TLLM_AR_SEG_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 20))
     }
 
     /// Copy-engine reduce-scatter + all-gather all-reduce for large messages (NCCL ring-style
@@ -875,11 +898,21 @@ impl TpGroup {
         let mut ctxs = Vec::with_capacity(ordinals.len());
         let mut streams = Vec::with_capacity(ordinals.len());
         let mut kernels = Vec::with_capacity(ordinals.len());
+        // Ranks sharing a device (test setups) need their own streams: spin all-reduce kernels of
+        // every rank must be resident at once, which one shared legacy stream would serialize.
+        let shared = (1..ordinals.len()).any(|i| ordinals[..i].contains(&ordinals[i]));
         for &o in ordinals {
             let ctx = CudaContext::new(o)?;
             unsafe { ctx.disable_event_tracking() };
-            let k = Kernels::load(&ctx)?;
-            streams.push(ctx.default_stream());
+            let mut k = Kernels::load(&ctx)?;
+            if shared {
+                let st = ctx.new_stream()?;
+                ctx.synchronize()?;
+                k.set_stream(st.clone());
+                streams.push(st);
+            } else {
+                streams.push(ctx.default_stream());
+            }
             kernels.push(k);
             ctxs.push(ctx);
         }

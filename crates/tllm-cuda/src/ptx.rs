@@ -3231,7 +3231,9 @@ impl Kernels {
         rank: u32,
         w: u32,
         n: u32,
-        epoch: u32,
+        seq: &CudaSlice<u32>,
+        slot_stride: u32,
+        flag_slot_stride: u32,
     ) -> Result<()> {
         if n == 0 || w <= 1 {
             return Ok(());
@@ -3253,7 +3255,9 @@ impl Kernels {
             .arg(&rank)
             .arg(&w)
             .arg(&n)
-            .arg(&epoch);
+            .arg(seq)
+            .arg(&slot_stride)
+            .arg(&flag_slot_stride);
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }

@@ -128,6 +128,29 @@ struct PagedDecodeBufs {
     seq_lens: CudaSlice<u32>,
     btable_1: CudaSlice<u32>,
     pinned: PinnedHostArena,
+    /// CUDA-graph replay of the single-sequence `t_n == 1` layer loop (`TLLM_TP_GRAPH=0` disables).
+    cap: Option<DecodeGraph>,
+}
+
+/// Per-GPU capture state: a second `Kernels` bound to a capturable (non-legacy) stream, and the
+/// instantiated graph of the whole layer loop (embed and LM head stay on the main stream). All
+/// per-step inputs (`ids`/`x`, rope tables, slot, block table, `seq_lens`) live in fixed device
+/// buffers, attention sizes its splits from the static block-table capacity, and the spin
+/// all-reduce takes its ring position from a device counter, so one capture serves every step.
+struct DecodeGraph {
+    k: Kernels,
+    s: Arc<CudaStream>,
+    graph: Option<SendGraph>,
+}
+
+struct SendGraph(cudarc::driver::CudaGraph);
+// SAFETY: the graph exec handle is only launched by the single worker thread that owns this GPU's
+// `PagedDecodeBufs` at a time (moved into one scoped thread per step).
+unsafe impl Send for SendGraph {}
+
+fn tp_graph_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_TP_GRAPH").map(|v| v != "0").unwrap_or(true))
 }
 
 enum ShardHeadOut {
@@ -515,6 +538,7 @@ impl PhaseCtx<'_> {
         btable_dev: &CudaSlice<u32>,
         seq_lens_dev: Option<&CudaSlice<u32>>,
         max_blks: u32,
+        graph: bool,
     ) -> Result<()> {
         let c = self.cfg;
         let hd = c.head_dim;
@@ -524,7 +548,26 @@ impl PhaseCtx<'_> {
         let (k, il) = (self.k, self.il);
         self.project_qkv_and_rope(t_n, b)?;
         kv_pool.write_layer(k, il, &b.kbuf, &b.vbuf, slots_dev, m)?;
-        if let (1, Some(sl_dev)) = (t_n, seq_lens_dev) {
+        if let (1, Some(sl_dev), true) = (t_n, seq_lens_dev, graph) {
+            // `max_blks` is the static block-table capacity; lengths come from `sl_dev` at replay.
+            k.paged_attn_decode_graph(
+                &mut b.attn,
+                &b.q,
+                &kv_pool.k_pools[il],
+                &kv_pool.v_pools[il],
+                btable_dev,
+                sl_dev,
+                max_blks,
+                kv_pool.block_size as u32,
+                self.nqh_sh as u32,
+                self.nkvh_sh as u32,
+                hd as u32,
+                scale,
+                window,
+                0.0,
+                kv_pool.dtype.code(),
+            )?;
+        } else if let (1, Some(sl_dev)) = (t_n, seq_lens_dev) {
             k.paged_attn_decode(
                 &mut b.attn,
                 &b.q,
@@ -895,6 +938,14 @@ impl MuseGlimmerTpBackend {
                 seq_lens: s.alloc_zeros::<u32>(MAX_DECODE_BATCH)?,
                 btable_1: s.alloc_zeros::<u32>(MAX_DECODE_BLOCKS_PER_SEQ)?,
                 pinned: PinnedHostArena::new(&tp.ctxs[gi]),
+                cap: if tp_graph_enabled() && (world == 1 || tp.events.has_shm()) {
+                    let cs = tp.ctxs[gi].new_stream()?;
+                    let mut ck = Kernels::load(&tp.ctxs[gi])?;
+                    ck.set_stream(cs.clone());
+                    Some(DecodeGraph { k: ck, s: cs, graph: None })
+                } else {
+                    None
+                },
             });
             decode_o_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_DECODE_BATCH * cfg.hidden)?));
             decode_d_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_DECODE_BATCH * cfg.hidden)?));
@@ -967,6 +1018,11 @@ impl MuseGlimmerTpBackend {
             num_blocks * block_size
         );
         self.kv_pools = Some(pools);
+        for db in &mut self.decode_bufs {
+            if let Some(cap) = db.cap.as_mut() {
+                cap.graph = None;
+            }
+        }
         Ok(())
     }
 
@@ -1513,65 +1569,128 @@ impl MuseGlimmerTpBackend {
                             if t_n == 1 {
                                 db.pinned.upload_async(stream_g, sl1_ref, &mut db.seq_lens.slice_mut(0..1))?;
                             }
-                            let sl_opt = (t_n == 1).then_some(&db.seq_lens);
+                            // One layer loop, run either directly on the main stream or captured
+                            // into this GPU's decode graph (`graph = true`).
+                            let run_layers = |k: &Kernels,
+                                              s: &Arc<CudaStream>,
+                                              graph: bool,
+                                              prof: &mut TpProf,
+                                              db: &mut PagedDecodeBufs,
+                                              kv_g: &mut PagedKvPool|
+                             -> Result<()> {
+                                let sl_opt = (t_n == 1).then_some(&db.seq_lens);
+                                let blks = if graph { MAX_DECODE_BLOCKS_PER_SEQ as u32 } else { max_blks };
+                                for il in 0..cfg.n_layers {
+                                    let ctx = PhaseCtx {
+                                        k,
+                                        s,
+                                        layer: &layers_g[il],
+                                        cfg,
+                                        il,
+                                        nqh_sh: nqh,
+                                        nkvh_sh: nkvh,
+                                        nff_sh: nff,
+                                    };
+                                    let o = unsafe { &mut *o_cells[gi].get() };
+                                    ctx.attn_paged(
+                                        pos0,
+                                        t_n,
+                                        &mut db.b,
+                                        o,
+                                        kv_g,
+                                        &db.slots,
+                                        &db.btable_1,
+                                        sl_opt,
+                                        blks,
+                                        graph,
+                                    )?;
+                                    prof.mark(s, 1);
+                                    if graph {
+                                        if W > 1 {
+                                            let o = unsafe { &mut *o_cells[gi].get() };
+                                            events.all_reduce_gpu_spin(gi, W, k, o, len).ok_or_else(|| {
+                                                anyhow!("TP decode graph needs the spin all-reduce ring")
+                                            })??;
+                                        }
+                                    } else {
+                                        all_reduce_coop(
+                                            gi,
+                                            W,
+                                            k,
+                                            s,
+                                            events,
+                                            o_cells,
+                                            &mut db.b.acc,
+                                            &mut db.b.recv,
+                                            len,
+                                            barrier,
+                                        )?;
+                                    }
+                                    prof.mark(s, 2);
+                                    let o = unsafe { &mut *o_cells[gi].get() };
+                                    let d = unsafe { &mut *d_cells[gi].get() };
+                                    ctx.ffn(t_n, &mut db.b, o, d)?;
+                                    prof.mark(s, 3);
+                                    if graph {
+                                        if W > 1 {
+                                            let d = unsafe { &mut *d_cells[gi].get() };
+                                            events.all_reduce_gpu_spin(gi, W, k, d, len).ok_or_else(|| {
+                                                anyhow!("TP decode graph needs the spin all-reduce ring")
+                                            })??;
+                                        }
+                                    } else {
+                                        all_reduce_coop(
+                                            gi,
+                                            W,
+                                            k,
+                                            s,
+                                            events,
+                                            d_cells,
+                                            &mut db.b.acc,
+                                            &mut db.b.recv,
+                                            len,
+                                            barrier,
+                                        )?;
+                                    }
+                                    let d = unsafe { &mut *d_cells[gi].get() };
+                                    k.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m, hu)?;
+                                    k.add_assign(&mut db.b.x, d, len)?;
+                                    prof.mark(s, 4);
+                                }
+                                Ok(())
+                            };
                             prof.mark(stream_g, 0);
-                            for il in 0..cfg.n_layers {
-                                let ctx = PhaseCtx {
-                                    k: kernels_g,
-                                    s: stream_g,
-                                    layer: &layers_g[il],
-                                    cfg,
-                                    il,
-                                    nqh_sh: nqh,
-                                    nkvh_sh: nkvh,
-                                    nff_sh: nff,
-                                };
-                                let o = unsafe { &mut *o_cells[gi].get() };
-                                ctx.attn_paged(
-                                    pos0,
-                                    t_n,
-                                    &mut db.b,
-                                    o,
-                                    kv_g,
-                                    &db.slots,
-                                    &db.btable_1,
-                                    sl_opt,
-                                    max_blks,
-                                )?;
+                            let mut cap = if t_n == 1 { db.cap.take() } else { None };
+                            if let Some(cg) = cap.as_mut() {
+                                cg.s.join(stream_g)?;
+                                if cg.graph.is_none() {
+                                    cg.s.begin_capture(
+                                        cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED,
+                                    )?;
+                                    let mut off = TpProf::sample(false, stream_g);
+                                    let r = run_layers(&cg.k, &cg.s, true, &mut off, db, kv_g);
+                                    let g = cg.s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
+                                    match (r, g) {
+                                        (Ok(()), Ok(Some(g))) => cg.graph = Some(SendGraph(g)),
+                                        (r, g) => {
+                                            tracing::warn!(
+                                                gpu = gi,
+                                                layers = ?r.err(),
+                                                capture = ?g.err(),
+                                                "TP decode graph capture failed; this GPU falls back to eager launches"
+                                            );
+                                            cap = None;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(cg) = cap.as_ref() {
+                                cg.graph.as_ref().expect("captured above").0.launch()?;
+                                stream_g.join(&cg.s)?;
                                 prof.mark(stream_g, 1);
-                                all_reduce_coop(
-                                    gi,
-                                    W,
-                                    kernels_g,
-                                    stream_g,
-                                    events,
-                                    o_cells,
-                                    &mut db.b.acc,
-                                    &mut db.b.recv,
-                                    len,
-                                    barrier,
-                                )?;
-                                prof.mark(stream_g, 2);
-                                let o = unsafe { &mut *o_cells[gi].get() };
-                                let d = unsafe { &mut *d_cells[gi].get() };
-                                ctx.ffn(t_n, &mut db.b, o, d)?;
-                                prof.mark(stream_g, 3);
-                                all_reduce_coop(
-                                    gi,
-                                    W,
-                                    kernels_g,
-                                    stream_g,
-                                    events,
-                                    d_cells,
-                                    &mut db.b.acc,
-                                    &mut db.b.recv,
-                                    len,
-                                    barrier,
-                                )?;
-                                let d = unsafe { &mut *d_cells[gi].get() };
-                                kernels_g.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m, hu)?;
-                                kernels_g.add_assign(&mut db.b.x, d, len)?;
-                                prof.mark(stream_g, 4);
+                                db.cap = cap;
+                            } else {
+                                run_layers(kernels_g, stream_g, false, &mut prof, db, kv_g)?;
                             }
                             let head_out = run_shard_lm_head(
                                 gi,
@@ -1680,7 +1799,7 @@ impl MuseGlimmerTpBackend {
                                 nff_sh: nff,
                             };
                             let o = unsafe { &mut *o_cells[gi].get() };
-                            ctx.attn_paged(pos0, t_n, b, o, kv_g, sl_g, bt_g, None, max_blks)?;
+                            ctx.attn_paged(pos0, t_n, b, o, kv_g, sl_g, bt_g, None, max_blks, false)?;
                             prof.mark(stream_g, 1);
                             all_reduce_coop(
                                 gi,

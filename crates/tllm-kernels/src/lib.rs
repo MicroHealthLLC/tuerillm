@@ -7529,14 +7529,28 @@ mod kernels {
         rank: u32,
         w: u32,
         n: u32,
-        epoch: u32,
+        seq_u64: u64,
+        slot_stride: u32,
+        flag_slot_stride: u32,
     ) {
         let cta = _block_idx_x() as usize; // 0..16
         let tid = _thread_idx_x() as usize; // 0..128
         let n_ctas = _grid_dim_x() as usize;
+        // Ring position comes from this rank's device counter `seq[0]` (advanced by the last CTA to
+        // finish), so the kernel replays correctly inside a captured CUDA graph. `p0..p7` and the
+        // flag pointers address slot 0; slot `s` is `s * slot_stride` floats / `s * flag_slot_stride`
+        // u32s further. `seq[1]` counts finished CTAs.
+        let seq_ptr = seq_u64 as *mut u32;
+        let seq = ld_sys_cv_u32(seq_ptr);
+        let slot = (seq & 7) as usize;
+        let epoch = (seq >> 3) + 1;
+        let soff = slot * slot_stride as usize;
+        let (p0, p1, p2, p3) = (p0 + 4 * soff as u64, p1 + 4 * soff as u64, p2 + 4 * soff as u64, p3 + 4 * soff as u64);
+        let (p4, p5, p6, p7) = (p4 + 4 * soff as u64, p5 + 4 * soff as u64, p6 + 4 * soff as u64, p7 + 4 * soff as u64);
+        let foff = slot * flag_slot_stride as usize;
         // Each `(cta, rank)` flag lives on its own isolated 128-byte (`32 u32`) cache line!
-        let ready_base = (ready_flags_u64 as *mut u32).add(cta * 8 * 32);
-        let done_base = (done_flags_u64 as *mut u32).add(cta * 8 * 32);
+        let ready_base = (ready_flags_u64 as *mut u32).add(foff + cta * 8 * 32);
+        let done_base = (done_flags_u64 as *mut u32).add(foff + cta * 8 * 32);
 
         // 1. Ensure peers finished reading this slot from `epoch - 1` before overwriting our staging slice.
         if epoch > 1 {
@@ -7687,6 +7701,20 @@ mod kernels {
             core::arch::asm!("membar.sys;", options(nostack));
             st_sys_wt_u32(done_base.add((rank as usize) * 32), epoch);
             core::arch::asm!("membar.sys;", options(nostack));
+            // 7. Last CTA out advances this rank's ring counter for the next launch.
+            let fin_ptr = seq_ptr.add(1);
+            let old: u32;
+            core::arch::asm!(
+                "atom.add.u32 {old}, [{ptr}], 1;",
+                old = out(reg32) old,
+                ptr = in(reg64) fin_ptr,
+                options(nostack),
+            );
+            if old as usize == n_ctas - 1 {
+                *fin_ptr = 0;
+                core::arch::asm!("membar.gl;", options(nostack));
+                st_sys_wt_u32(seq_ptr, seq + 1);
+            }
         }
     }
 

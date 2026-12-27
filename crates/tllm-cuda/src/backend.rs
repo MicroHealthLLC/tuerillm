@@ -157,18 +157,27 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
         }
         Arch::MuseGlimmer => {
             let cfg = crate::glimmer::GlimmerConfig::from_gguf(req.gguf)?;
-            let ords: Vec<usize> = req.gpus.iter().map(|g| g.ordinal as usize).collect();
+            let mut ords: Vec<usize> = req.gpus.iter().map(|g| g.ordinal as usize).collect();
             // `TLLM_GLIMMER_TP=1` runs the paged TP backend even on one GPU (same code path as
-            // multi-GPU production; useful for single-card profiling).
-            let force_tp = std::env::var("TLLM_GLIMMER_TP").is_ok_and(|v| v == "1");
+            // multi-GPU production; useful for single-card profiling). `TLLM_GLIMMER_TP=N` (N >= 2)
+            // on a single GPU runs N TP ranks on that one device (test hook for the all-reduce and
+            // decode-graph paths; the KV budget is split across the ranks). Known gap: weight loading
+            // for co-located ranks currently fails with OOM on a 24 GB card; tp_ar_seg_bench covers
+            // the all-reduce paths with ranks sharing a GPU.
+            let tp_env: usize = std::env::var("TLLM_GLIMMER_TP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            if tp_env >= 2 && ords.len() == 1 {
+                ords = vec![ords[0]; tp_env];
+            }
+            let force_tp = tp_env >= 1;
             if ords.len() > 1 || (force_tp && !ords.is_empty()) {
+                let same_gpu_ranks = if tp_env >= 2 && req.gpus.len() == 1 { tp_env as u64 } else { 1 };
                 let mut be = crate::glimmer_tp::MuseGlimmerTpBackend::load(req.path, &ords, cfg)?;
                 be.enable_paged_kv(
                     cc,
                     req.kv_cache_dtype,
                     req.kv_block_size,
                     req.plan.context as usize,
-                    req.plan.kv_bytes,
+                    req.plan.kv_bytes / same_gpu_ranks,
                 )?;
                 Ok(Box::new(be))
             } else {

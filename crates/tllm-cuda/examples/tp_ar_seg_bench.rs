@@ -79,7 +79,12 @@ fn main() -> Result<()> {
             println!("GPU{i} <- [GB/s]{row}");
         }
         // Concurrent patterns: every GPU pulls at once (ring: from g+1; a2a: from all peers in turn).
-        for (name, shifts) in [("ring", vec![1usize]), ("a2a", (1..w).collect::<Vec<_>>())] {
+        let pulls: Vec<(&str, Vec<usize>)> = if std::env::var("AR_ONLY").is_ok() {
+            Vec::new()
+        } else {
+            vec![("ring", vec![1usize]), ("a2a", (1..w).collect::<Vec<_>>())]
+        };
+        for (name, shifts) in pulls {
             let t = Instant::now();
             std::thread::scope(|sc| {
                 for (g, dst) in dsts.iter_mut().enumerate() {
@@ -98,7 +103,7 @@ fn main() -> Result<()> {
             println!("concurrent {name}: {per_gpu:.2} GB/s per GPU in, {:.2} GB/s aggregate", per_gpu * w as f64);
         }
         // Concurrent device->pinned host and pinned host->device, all GPUs at once.
-        {
+        if std::env::var("AR_ONLY").is_err() {
             let bytes = n * 4;
             let mut host: *mut core::ffi::c_void = core::ptr::null_mut();
             unsafe {
@@ -136,8 +141,48 @@ fn main() -> Result<()> {
             }
             unsafe { cu::cuMemFreeHost(host) };
         }
+        // SM-store push (NCCL-style): GPU g's kernel stores its buffer straight into a peer's
+        // VRAM through the P2P mapping. ring: to g+1; a2a: to every peer in turn.
+        let only = std::env::var("AR_ONLY").unwrap_or_default();
+        for (name, shifts) in [("kpush-ring", vec![1usize]), ("kpush-a2a", (1..w).collect::<Vec<_>>())] {
+            // Peer-mapped targets must come from cuMemAlloc: cudarc's stream-ordered pool
+            // allocations are not covered by cuCtxEnablePeerAccess (peer stores fault).
+            let dst_ptrs: Vec<u64> = (0..w)
+                .map(|g| {
+                    let mut p: cu::CUdeviceptr = 0;
+                    unsafe {
+                        cu::cuCtxSetCurrent(grp.ctxs[g].cu_ctx());
+                        assert_eq!(cu::cuMemAlloc_v2(&mut p, n * 4), cu::CUresult::CUDA_SUCCESS);
+                    }
+                    p
+                })
+                .collect();
+            let t = Instant::now();
+            std::thread::scope(|sc| {
+                for g in 0..w {
+                    let (k, s, src, dst_ptrs, shifts) =
+                        (&grp.kernels[g], &grp.streams[g], &bufs[g], &dst_ptrs, &shifts);
+                    sc.spawn(move || {
+                        for _ in 0..iters {
+                            for &sh in shifts {
+                                k.shm_write(dst_ptrs[(g + sh) % w], src, 0, n as u32).unwrap();
+                            }
+                        }
+                        s.synchronize().unwrap();
+                    });
+                }
+            });
+            let per_gpu = mb * (iters * shifts.len()) as f64 / t.elapsed().as_secs_f64() / 1e3;
+            println!("concurrent {name}: {per_gpu:.2} GB/s per GPU out, {:.2} GB/s aggregate", per_gpu * w as f64);
+            for (g, p) in dst_ptrs.iter().enumerate() {
+                unsafe {
+                    cu::cuCtxSetCurrent(grp.ctxs[g].cu_ctx());
+                    cu::cuMemFree_v2(*p);
+                }
+            }
+        }
         // Push variant: GPU g's stream writes its buffer into GPU (g+1)'s dst (P2P write).
-        {
+        if only.is_empty() {
             let mut rot: Vec<&mut CudaSlice<f32>> = dsts.iter_mut().collect();
             rot.rotate_left(1); // rot[g] = dsts[(g+1) % w]
             let t = Instant::now();
@@ -223,6 +268,20 @@ fn main() -> Result<()> {
     }
     println!("{}", if ok { "ALL-REDUCE CORRECT" } else { "ALL-REDUCE WRONG" });
     let ms = run(iters, &mut recvs, &mut accs)?;
+    // Re-check after the timed loop (ring counters have wrapped several times by now).
+    for g in 0..w {
+        grp.streams[g].memcpy_htod(&host[g], unsafe { &mut *cells[g].0.get() })?;
+        grp.streams[g].synchronize()?;
+    }
+    run(1, &mut recvs, &mut accs)?;
+    for g in 0..w {
+        let got = grp.streams[g].clone_dtoh(unsafe { &*cells[g].0.get() })?;
+        if (0..n).any(|i| bad_val(got[i], tri * (i % 1000) as f32)) {
+            ok = false;
+            println!("rank {g}: wrong after {iters} calls");
+        }
+    }
+    println!("{}", if ok { "ALL-REDUCE CORRECT (after wrap)" } else { "ALL-REDUCE WRONG (after wrap)" });
     let mb = n as f64 * 4.0 / 1e6;
     println!("all_reduce({n} f32 = {mb:.1} MB, w={w}): {ms:.3} ms/call ({:.2} GB/s algbw)", mb / ms);
     if !ok {
