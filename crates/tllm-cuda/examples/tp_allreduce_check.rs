@@ -7,6 +7,9 @@
 //! Modes (`AR_MODE`):
 //! * `check` (default): bit-exact validation of `all_reduce_gpu_spin` with interleaved sizes,
 //!   `-0.0`, odd lengths and tails, and chunked sizes.
+//! * `q8_check`: comprehensive Q8 edge-case + 120-step triple-buffer re-arming stress validation
+//!   (non-multiples of 14/32, `0.0`, `-0.0`, large/tiny scales, mixed-scale blocks, bit-identical
+//!   ranks `wrong == 0`, and max error `<= 0.015 * max_abs`).
 //! * `seg`: correctness (bit-identical ranks + max/RMS error vs f64 reference) + timing (ms/call
 //!   and GB/s algbw) for `all_reduce_seg` (`p2p_ring_q8`, `p2p_ring_bf16`, `host_q8`,
 //!   `p2p_direct_rsag_q8` controlled by `TLLM_AR_*` env vars). Keeps GPU allocations tiny
@@ -61,6 +64,151 @@ fn ring_bf16_matches(w: usize, i: usize, step: usize, got: f32) -> bool {
         }
     }
     false
+}
+
+fn edge_val(g: usize, i: usize, step: usize) -> f32 {
+    match step % 6 {
+        0 => 0.0,
+        1 => -0.0,
+        2 => val(g, i, step) * 1e6,
+        3 => val(g, i, step) * 1e-6,
+        4 => {
+            // Mix huge (`1e15`), tiny (`1e-15`), `0.0`, `-0.0`, and unit-scale blocks across 14-elem boundaries.
+            match (i / 14) % 5 {
+                0 => val(g, i, step) * 1e15,
+                1 => val(g, i, step) * 1e-15,
+                2 => {
+                    if (i + g) % 2 == 0 {
+                        0.0
+                    } else {
+                        -0.0
+                    }
+                }
+                3 => {
+                    if i % 14 == 0 {
+                        1.0
+                    } else {
+                        val(g, i, step) * 0.01
+                    }
+                }
+                _ => val(g, i, step),
+            }
+        }
+        _ => val(g, i, step),
+    }
+}
+
+fn run_q8_check(grp: &TpGroup, steps: usize) -> Result<()> {
+    let w = grp.world();
+    // Wildly varying interleaved sizes exercising non-multiples of 14/32, single-element tails,
+    // multi-chunk boundaries, and `stale_lines > lines` triple-buffer re-arming (`seq % 3`).
+    let sizes: &[usize] = &[
+        196_608, 1, 163_840, 7, 131_077, 13, 14, 15, 81_920, 27, 28, 29, 31, 32, 33, 6_657, 24_576, 40_960, 122_880,
+        262_144, 262_159, 5_120, 4_096, 6_144, 16_384,
+    ];
+    let max_n = *sizes.iter().max().unwrap();
+    eprintln!("[q8_check] w={w} steps={steps} max_n={max_n}");
+    let cells: Vec<Cell> =
+        (0..w).map(|g| Ok(Cell(UnsafeCell::new(grp.streams[g].alloc_zeros::<f32>(max_n)?)))).collect::<Result<_>>()?;
+    let ev = grp.events.clone();
+    let (ctxs, streams, kernels) = (&grp.ctxs, &grp.streams, &grp.kernels);
+    let mut bit_diff_total = 0usize;
+    let mut worst_rel_max = 0.0f64;
+    let mut worst_rel_rms = 0.0f64;
+    for step in 0..steps {
+        let n = sizes[step % sizes.len()];
+        for g in 0..w {
+            let host: Vec<f32> = (0..n).map(|i| edge_val(g, i, step)).collect();
+            streams[g].memcpy_htod(&host, &mut unsafe { &mut *cells[g].0.get() }.slice_mut(0..n))?;
+            streams[g].synchronize()?;
+        }
+        std::thread::scope(|sc| -> Result<()> {
+            let hs: Vec<_> = (0..w)
+                .map(|g| {
+                    let (k, s, cells, ev) = (&kernels[g], &streams[g], &cells, &ev);
+                    sc.spawn(move || -> Result<()> {
+                        ctxs[g].bind_to_thread()?;
+                        let own = unsafe { &mut *cells[g].0.get() };
+                        ev.all_reduce_gpu_spin(g, w, k, own, n as u32).ok_or_else(|| anyhow::anyhow!("no spin"))??;
+                        s.synchronize()?;
+                        Ok(())
+                    })
+                })
+                .collect();
+            for h in hs {
+                h.join().unwrap()?;
+            }
+            Ok(())
+        })?;
+        let r0 = streams[0].clone_dtoh(&unsafe { &*cells[0].0.get() }.slice(0..n))?;
+        for g in 1..w {
+            let got = streams[g].clone_dtoh(&unsafe { &*cells[g].0.get() }.slice(0..n))?;
+            for i in 0..n {
+                if got[i].to_bits() != r0[i].to_bits() {
+                    bit_diff_total += 1;
+                    if bit_diff_total <= 10 {
+                        println!("step {step} n={n} rank {g} i={i}: {} != rank0 {}", got[i], r0[i]);
+                    }
+                }
+            }
+        }
+        // Per-14-element block error check (so mixed-scale `1e15` + `1e-15` blocks check each block's own scale).
+        let mut step_max_rel = 0.0f64;
+        let mut sum_sq = 0.0f64;
+        let mut ref_sq = 0.0f64;
+        let mut b_off = 0usize;
+        while b_off < n {
+            let b_end = (b_off + 14).min(n);
+            let mut blk_amax = 0.0f64;
+            for i in b_off..b_end {
+                let mut ref_s = 0.0f64;
+                for p in 0..w {
+                    let vp = edge_val(p, i, step) as f64;
+                    if vp.abs() > blk_amax {
+                        blk_amax = vp.abs();
+                    }
+                    ref_s += vp;
+                }
+                if ref_s.abs() > blk_amax {
+                    blk_amax = ref_s.abs();
+                }
+            }
+            for i in b_off..b_end {
+                let want: f64 = (0..w).map(|p| edge_val(p, i, step) as f64).sum();
+                let got = r0[i] as f64;
+                let err = (got - want).abs();
+                if blk_amax == 0.0 {
+                    if got != 0.0 {
+                        bit_diff_total += 1;
+                    }
+                } else {
+                    let rel = err / blk_amax;
+                    if rel > step_max_rel {
+                        step_max_rel = rel;
+                    }
+                }
+                sum_sq += err * err;
+                ref_sq += want * want;
+            }
+            b_off = b_end;
+        }
+        let rel_rms = if n >= 32 && ref_sq > 0.0 { (sum_sq / ref_sq).sqrt() } else { 0.0 };
+        if step_max_rel > worst_rel_max {
+            worst_rel_max = step_max_rel;
+        }
+        if rel_rms > worst_rel_rms {
+            worst_rel_rms = rel_rms;
+        }
+        if bit_diff_total > 0 || step_max_rel > 0.015 || rel_rms > 0.015 {
+            bail!(
+                "q8_check FAILED at step {step} n={n}: wrong={bit_diff_total} max_rel={step_max_rel:.5} rel_rms={rel_rms:.5}"
+            );
+        }
+    }
+    println!(
+        "Q8_CHECK PASSED: w={w} steps={steps} wrong={bit_diff_total} worst_max_rel={worst_rel_max:.5} worst_rel_rms={worst_rel_rms:.5}"
+    );
+    Ok(())
 }
 
 fn run_seg_mode(grp: &TpGroup, sizes: &[usize], iters: usize) -> Result<()> {
@@ -305,6 +453,10 @@ fn main() -> Result<()> {
         .map(|s| s.trim().parse().unwrap())
         .collect();
     let mode = std::env::var("AR_MODE").unwrap_or_else(|_| "check".into());
+    if mode == "q8_check" {
+        let steps: usize = std::env::var("AR_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+        return run_q8_check(&grp, steps);
+    }
     if mode == "seg" {
         let iters: usize = std::env::var("AR_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
         return run_seg_mode(&grp, &sizes, iters);
@@ -351,7 +503,10 @@ fn main() -> Result<()> {
             Ok(())
         })?;
         let want: Vec<f32> = (0..n).map(|i| (0..w).fold(0.0f32, |a, p| a + bf16(val(p, i, step)))).collect();
+        let exact_ref: Vec<f64> = (0..n).map(|i| (0..w).map(|p| val(p, i, step) as f64).sum()).collect();
+        let max_ref = exact_ref.iter().fold(0.0f64, |a, &v| a.max(v.abs())).max(1e-12);
         let r0 = streams[0].clone_dtoh(&unsafe { &*cells[0].0.get() }.slice(0..n))?;
+        let mut q8_ok = 0usize;
         for g in 0..w {
             let got = streams[g].clone_dtoh(&unsafe { &*cells[g].0.get() }.slice(0..n))?;
             for i in 0..n {
@@ -367,14 +522,17 @@ fn main() -> Result<()> {
                     rounded += 1;
                 } else if ring_bf16_matches(w, i, step, a) {
                     ring_exact += 1;
+                } else if (a as f64 - exact_ref[i]).abs() <= 0.015 * max_ref {
+                    q8_ok += 1;
                 } else {
                     bad += 1;
                     if bad < 10 {
-                        println!("step {step} n={n} rank {g} i={i}: got {a} want {e} (bf16 {})", bf16(e));
+                        println!("step {step} n={n} rank {g} i={i}: got {a} want {e} (exact {:.4})", exact_ref[i]);
                     }
                 }
             }
         }
+        let _ = q8_ok;
     }
     println!("exact {exact}, bf16-rounded-sum {rounded}, ring-bf16-exact {ring_exact}, wrong {bad}");
     if bad > 0 {
