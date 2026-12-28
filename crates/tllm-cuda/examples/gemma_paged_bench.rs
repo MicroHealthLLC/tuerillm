@@ -6,18 +6,27 @@
 //!      lengths to time, default "8192,32768"), GREEDY (1 = fast-greedy argmax on device, default 1),
 //!      KV_GB (paged KV budget in GiB, default 6), CHUNK (prefill chunk, default 8192),
 //!      KV_DTYPE (auto | bf16 | f16 | fp8, default auto), BLK0 (first KV block id handed out, default 0),
-//!      POST (1 = re-run each prefill length cold after the decode runs, default 0).
+//!      POST (1 = re-run each prefill length cold after the decode runs, default 0),
+//!      SAMPLE (1 = sampled decode at TEMP / TOP_K / TOP_P / MIN_P, defaults 1.0 / 0 / 1.0 / 0; the
+//!      timed step includes host sampling), DEVSAMPLE (with SAMPLE=1: 1 = exact device sampling via
+//!      `forward_step_sampled`, 0 = full logits + `sampler::sample` on the host; default 1).
 //! Reports prefill tok/s per length, per-B decode ms/step + aggregate tok/s, and checks that every
 //! batched sequence emits the same greedy tokens as B=1 (all sequences share the prompt).
 
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use tllm_core::engine::{Backend, ForwardItem, StepLogits};
+use tllm_core::device_sample::{sample_candidates, DeviceSampling};
+use tllm_core::engine::{Backend, ForwardItem, StepLogits, StepOutput};
+use tllm_core::sampler::{sample, Rng, SamplingParams};
 use tllm_cuda::gemma::{GemmaBackend, GemmaConfig};
 use tllm_gguf::Gguf;
 
 fn env_usize(k: &str, d: usize) -> usize {
+    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+}
+
+fn env_f32(k: &str, d: f32) -> f32 {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
 
@@ -83,6 +92,19 @@ fn main() -> Result<()> {
     let pres = env_list("PREFILL", "8192,32768");
     let kv_dtype = std::env::var("KV_DTYPE").unwrap_or_else(|_| "auto".into());
     let blk0 = env_usize("BLK0", 0) as u32;
+    let sampled = env_usize("SAMPLE", 0) == 1;
+    let dev_sample = env_usize("DEVSAMPLE", 1) == 1;
+    let sp = SamplingParams {
+        temperature: env_f32("TEMP", 1.0),
+        top_k: env_usize("TOP_K", 0) as u32,
+        top_p: env_f32("TOP_P", 1.0),
+        min_p: env_f32("MIN_P", 0.0),
+        ..Default::default()
+    };
+    let greedy = greedy && !sampled;
+    if sampled {
+        println!("[sample] {sp:?} device={dev_sample}");
+    }
 
     let g = Gguf::open(&path)?;
     let cfg = GemmaConfig::from_gguf(&g)?;
@@ -137,6 +159,8 @@ fn main() -> Result<()> {
             tables.push(bt);
         }
         let mut outs: Vec<Vec<u32>> = vec![vec![]; b];
+        let mut rngs: Vec<Rng> = (0..b as u64).map(|i| Rng::new(777 + i)).collect();
+        let (mut n_cand, mut n_full) = (0usize, 0usize);
         let warm = 4.min(n);
         let mut t0 = Instant::now();
         for step in 0..n {
@@ -154,10 +178,35 @@ fn main() -> Result<()> {
                 })
                 .collect();
             let fg = vec![greedy; b];
-            let r = be.forward_step(&items, &fg)?;
-            for i in 0..b {
+            if !sampled {
+                let r = be.forward_step(&items, &fg)?;
+                for i in 0..b {
+                    outs[i].push(cur[i]);
+                    cur[i] = tok_of(&r[i]);
+                }
+                continue;
+            }
+            let rs: Vec<Option<DeviceSampling>> = if dev_sample {
+                rngs.iter_mut().map(|r| DeviceSampling::for_params(&sp, r)).collect()
+            } else {
+                vec![None; b]
+            };
+            let r = be.forward_step_sampled(&items, &fg, &rs)?;
+            for (i, row) in r.into_iter().enumerate() {
                 outs[i].push(cur[i]);
-                cur[i] = tok_of(&r[i]);
+                cur[i] = match row {
+                    StepOutput::Candidates(c) => {
+                        n_cand += 1;
+                        sample_candidates(&c, rs[i].as_ref().unwrap(), &mut rngs[i])
+                            .context("unusable candidates")?
+                            .token
+                    }
+                    StepOutput::Logits(StepLogits::Full(mut v)) => {
+                        n_full += 1;
+                        sample(&mut v, &sp, &[], &mut rngs[i]).token
+                    }
+                    StepOutput::Logits(StepLogits::GreedyToken(t)) => t,
+                };
             }
         }
         let dt = t0.elapsed().as_secs_f64() / (n - warm) as f64;
@@ -182,6 +231,9 @@ fn main() -> Result<()> {
             b as f64 / dt,
             distinct.len()
         );
+        if sampled {
+            println!("[sample] B={b}: {n_cand} rows from device candidates, {n_full} full-logit rows");
+        }
         if b > 1 {
             println!("[decode] B={b} seq0 tokens: {:?}", &outs[0][..outs[0].len().min(16)]);
         }

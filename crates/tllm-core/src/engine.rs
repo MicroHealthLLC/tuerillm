@@ -9,6 +9,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::device_sample::{sample_candidates, DeviceSampling};
 use crate::grammar::GrammarConstraint;
 use crate::kv::{BlockManager, SeqId};
 use crate::ngram::propose_ngram;
@@ -65,6 +66,14 @@ pub enum StepLogits {
     GreedyToken(u32),
 }
 
+/// One row of [`Backend::forward_step_sampled`]: plain logits, or the device sampling reduction
+/// (`O(K)` floats instead of the full vocab; see [`crate::device_sample`]).
+#[derive(Debug, Clone)]
+pub enum StepOutput {
+    Logits(StepLogits),
+    Candidates(Box<crate::device_sample::SampleCandidates>),
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct BackendInfo {
     pub num_kv_blocks: usize,
@@ -80,6 +89,23 @@ pub trait Backend: Send {
     fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>>;
     fn forward_step(&mut self, items: &[ForwardItem], _fast_greedy: &[bool]) -> Result<Vec<StepLogits>> {
         Ok(self.forward(items)?.into_iter().map(StepLogits::Full).collect())
+    }
+    /// [`Backend::forward_step`] plus per-row device sampling requests (`sampling[i]` is `Some`
+    /// for a row the host may sample from [`StepOutput::Candidates`]). A backend returns
+    /// `Candidates` for such a row only when [`crate::device_sample::plan`] accepts them; any row
+    /// may still come back as full logits. The default never uses the device sampler.
+    fn forward_step_sampled(
+        &mut self,
+        items: &[ForwardItem],
+        fast_greedy: &[bool],
+        _sampling: &[Option<crate::device_sample::DeviceSampling>],
+    ) -> Result<Vec<StepOutput>> {
+        Ok(self.forward_step(items, fast_greedy)?.into_iter().map(StepOutput::Logits).collect())
+    }
+    /// True when [`Backend::forward_step_sampled`] can return [`StepOutput::Candidates`]; the
+    /// engine only draws device-noise seeds from request RNGs for such backends.
+    fn device_sampling(&self) -> bool {
+        false
     }
     fn embed(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>>;
     /// Propose up to `max_draft` candidate future tokens using a model-native draft (`DFlash` / `MTP`).
@@ -754,6 +780,7 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
             };
             let backend_batched_verify = max_spec_cfg > 0 && backend.batched_verify();
             let backend_mixed = backend.mixed_batch();
+            let backend_device_sampling = backend.device_sampling();
             tracing::info!(
                 "engine {name_owned}: async_scheduling={} spec_in_step={} mixed_forward={} max_batch_tokens={} max_seqs={}",
                 opts.async_scheduling,
@@ -1041,10 +1068,17 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                         && c.req.params.repetition_penalty == 1.0
                         && c.req.params.logit_bias.is_empty()
                 };
+                // Device sampling request for a host-sampled row (no grammar / penalties / bias).
+                let device_sampling = |need_logits: bool, greedy: bool, c: &mut SeqCtx| {
+                    (backend_device_sampling && need_logits && !greedy && c.grammar.is_none())
+                        .then(|| DeviceSampling::for_params(&c.req.params, &mut c.rng))
+                        .flatten()
+                };
                 let mut decode_items: Vec<ForwardItem> = Vec::with_capacity(step.decode.len());
                 let mut decode_greedy: Vec<bool> = Vec::with_capacity(step.decode.len());
+                let mut decode_sampling: Vec<Option<DeviceSampling>> = Vec::with_capacity(step.decode.len());
                 for &id in &step.decode {
-                    let c = &seqs[&id];
+                    let c = seqs.get_mut(&id).unwrap();
                     let it = ForwardItem {
                         seq: id,
                         tokens: vec![*c.tokens.last().unwrap()],
@@ -1053,11 +1087,14 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                         need_logits: true,
                         embed_overrides: vec![],
                     };
-                    decode_greedy.push(is_fast_greedy(it.need_logits, c));
+                    let g = is_fast_greedy(it.need_logits, c);
+                    decode_greedy.push(g);
+                    decode_sampling.push(device_sampling(it.need_logits, g, c));
                     decode_items.push(it);
                 }
                 let mut prefill_items = Vec::with_capacity(step.prefill.len());
                 let mut prefill_greedy = Vec::with_capacity(step.prefill.len());
+                let mut prefill_sampling: Vec<Option<DeviceSampling>> = Vec::with_capacity(step.prefill.len());
                 for ch in &step.prefill {
                     let c = seqs.get_mut(&ch.seq).unwrap();
                     if ch.start > 0 && c.cached == 0 && ch.start == ch.start / info.block_size * info.block_size {
@@ -1079,7 +1116,9 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                         need_logits: ch.last,
                         embed_overrides,
                     };
-                    prefill_greedy.push(is_fast_greedy(it.need_logits, c));
+                    let g = is_fast_greedy(it.need_logits, c);
+                    prefill_greedy.push(g);
+                    prefill_sampling.push(device_sampling(it.need_logits, g, c));
                     prefill_items.push(it);
                 }
                 let sched_ms = t_sched.elapsed().as_secs_f64() * 1e3;
@@ -1099,17 +1138,20 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                         ran_step = true;
                         decode_items.clear();
                         decode_greedy.clear();
+                        decode_sampling.clear();
                     }
                 }
                 // One forward for decode rows + prefill chunks when the backend runs mixed batches.
                 let fused = backend_mixed && !decode_items.is_empty() && !prefill_items.is_empty();
-                let mut fused_prefill: Option<Vec<StepLogits>> = None;
+                let mut fused_prefill: Option<Vec<StepOutput>> = None;
                 let decode_logits = if fused {
                     let mut all = decode_items.clone();
                     all.extend(prefill_items.iter().cloned());
                     let mut g = decode_greedy.clone();
                     g.extend_from_slice(&prefill_greedy);
-                    match backend.forward_step(&all, &g) {
+                    let mut sp = decode_sampling.clone();
+                    sp.extend_from_slice(&prefill_sampling);
+                    match backend.forward_step_sampled(&all, &g, &sp) {
                         Ok(mut l) => {
                             ran_step = true;
                             for ch in &step.prefill {
@@ -1127,7 +1169,7 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                         }
                     }
                 } else if !decode_items.is_empty() {
-                    match backend.forward_step(&decode_items, &decode_greedy) {
+                    match backend.forward_step_sampled(&decode_items, &decode_greedy, &decode_sampling) {
                         Ok(l) => {
                             ran_step = true;
                             l
@@ -1146,7 +1188,7 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                 let prefill_logits = if let Some(pre) = fused_prefill {
                     pre
                 } else if !prefill_items.is_empty() {
-                    match backend.forward_step(&prefill_items, &prefill_greedy) {
+                    match backend.forward_step_sampled(&prefill_items, &prefill_greedy, &prefill_sampling) {
                         Ok(l) => {
                             ran_step = true;
                             for ch in &step.prefill {
@@ -1176,14 +1218,28 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                 st.steps.fetch_add(1, Ordering::Relaxed);
                 let emitted_pairs = decode_items
                     .iter()
-                    .filter(|i| i.need_logits)
+                    .zip(&decode_sampling)
+                    .filter(|(i, _)| i.need_logits)
                     .zip(decode_logits)
-                    .chain(prefill_items.iter().filter(|i| i.need_logits).zip(prefill_logits));
-                for (it, step_out) in emitted_pairs {
+                    .chain(
+                        prefill_items.iter().zip(&prefill_sampling).filter(|(i, _)| i.need_logits).zip(prefill_logits),
+                    );
+                for ((it, rs), step_out) in emitted_pairs {
                     let Some(c) = seqs.get_mut(&it.seq) else { continue };
                     let s = match step_out {
-                        StepLogits::GreedyToken(tok) => Sampled { token: tok, logprob: 0.0, top: vec![] },
-                        StepLogits::Full(mut row) => {
+                        StepOutput::Logits(StepLogits::GreedyToken(tok)) => Sampled { token: tok, logprob: 0.0, top: vec![] },
+                        StepOutput::Candidates(cand) => {
+                            let got = rs.as_ref().and_then(|rs| sample_candidates(&cand, rs, &mut c.rng));
+                            match got {
+                                Some(s) => s,
+                                None => {
+                                    let e = anyhow::anyhow!("backend returned unusable sampling candidates");
+                                    fail_seqs(&[it.seq], &e, &mut seqs, &mut sched, backend.as_mut());
+                                    continue;
+                                }
+                            }
+                        }
+                        StepOutput::Logits(StepLogits::Full(mut row)) => {
                             if let (Some(g), Some(pieces), Some(smask)) =
                                 (&c.grammar, &c.req.vocab_pieces, &c.req.special_mask)
                             {
@@ -2010,6 +2066,79 @@ mod tests {
             self.verify_calls.fetch_add(1, Ordering::Relaxed);
             verify_each(self, items, greedy)
         }
+    }
+
+    /// `NoisyMock` that serves `forward_step_sampled` rows from the CPU reference of the device
+    /// reduction (Gumbel noise from the row's seed), counting candidate rows.
+    struct DeviceMock(NoisyMock, Arc<AtomicU64>);
+
+    impl Backend for DeviceMock {
+        fn info(&self) -> BackendInfo {
+            self.0.info
+        }
+        fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+            self.0.forward(items)
+        }
+        fn embed(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+            self.0.embed(inputs)
+        }
+        fn mixed_batch(&self) -> bool {
+            self.0.mixed
+        }
+        fn device_sampling(&self) -> bool {
+            true
+        }
+        fn forward_step_sampled(
+            &mut self,
+            items: &[ForwardItem],
+            fast_greedy: &[bool],
+            sampling: &[Option<DeviceSampling>],
+        ) -> Result<Vec<StepOutput>> {
+            let rows = self.forward_step(items, fast_greedy)?;
+            let live: Vec<Option<DeviceSampling>> =
+                items.iter().zip(sampling).filter(|(i, _)| i.need_logits).map(|(_, s)| *s).collect();
+            Ok(rows
+                .into_iter()
+                .zip(live)
+                .map(|(row, rs)| match (row, rs) {
+                    (StepLogits::Full(r), Some(rs)) => {
+                        let mut g = Rng::new(rs.seed);
+                        let c = crate::device_sample::reference_candidates(&r, rs.inv_temperature(), 16, |_| {
+                            let u = ((g.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+                            (-(-u.ln()).ln()) as f32
+                        });
+                        if crate::device_sample::plan(&c, &rs).is_some() {
+                            self.1.fetch_add(1, Ordering::Relaxed);
+                            StepOutput::Candidates(Box::new(c))
+                        } else {
+                            StepOutput::Logits(StepLogits::Full(r))
+                        }
+                    }
+                    (row, _) => StepOutput::Logits(row),
+                })
+                .collect())
+        }
+    }
+
+    /// Device sampling through the engine: sync and async (overlap worker) paths request the same
+    /// seeds and consume candidates identically, so seeded streams match; penalized rows stay on
+    /// the full-logits path.
+    #[tokio::test]
+    async fn device_sampling_sync_matches_async() {
+        let base = EngineOptions { max_batch_tokens: 64, max_seqs: 8, ..Default::default() };
+        let used = Arc::new(AtomicU64::new(0));
+        let sync = spawn(Box::new(DeviceMock(NoisyMock::new(0, false, false), used.clone())), base, "dev-sync");
+        let want = run_all(&sync, mixed_requests()).await;
+        assert!(used.load(Ordering::Relaxed) > 0, "no row was served from candidates");
+        let used2 = Arc::new(AtomicU64::new(0));
+        let h = spawn(
+            Box::new(DeviceMock(NoisyMock::new(1, false, false), used2.clone())),
+            EngineOptions { async_scheduling: true, ..base },
+            "dev-async",
+        );
+        let got = run_all(&h, mixed_requests()).await;
+        assert_eq!(got, want, "async device sampling changed outputs");
+        assert!(used2.load(Ordering::Relaxed) > 0);
     }
 
     fn mixed_requests() -> Vec<GenRequest> {
