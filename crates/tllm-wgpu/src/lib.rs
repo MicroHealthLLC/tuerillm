@@ -1,0 +1,101 @@
+//! `tllm-wgpu`: Cross-platform pure-Rust GPU/iGPU (`Metal`, `Vulkan`, `DX12`) and tiered CPU
+//! GGUF backend for TueriLLM Desktop Mode.
+//!
+//! Zero C++, zero Python, and zero vendor SDK build requirements — compiles cleanly on
+//! Linux (`x86_64`/`aarch64`), macOS (Apple Silicon `aarch64`), and Windows (`x86_64`).
+
+pub mod backend;
+pub mod cpu;
+pub mod device;
+pub mod shaders;
+
+use std::path::Path;
+
+use anyhow::Result;
+use tllm_core::engine::Backend;
+
+pub use backend::WgpuBackend;
+pub use cpu::{
+    plan_tiered_placement, CpuGgufBackend, DesktopModelConfig, TensorPlacement, Tier, TieredBudget, TieredPlan,
+};
+pub use device::{
+    apple_silicon_bandwidth_gbs, estimate_bandwidth_gbs, estimate_vram_bytes, probe_adapters, select_best_adapter,
+    GpuVendor, WgpuAdapterInfo, WgpuBackendKind, WgpuDeviceKind,
+};
+
+/// Load the best available Desktop Mode backend for a GGUF model:
+///
+/// 1. When `budget.vram_bytes > 0` and a real Metal / Vulkan / DX12 hardware GPU or iGPU adapter
+///    is detected (honoring `prefer_gpu_idx`), loads [`WgpuBackend`] with Strata/LocalMaxxer
+///    tiered VRAM → RAM → zero-copy mmap placement.
+/// 2. Otherwise seamlessly falls back to the multi-threaded pure-Rust [`CpuGgufBackend`].
+pub fn load_desktop_backend(
+    path: &Path,
+    budget: TieredBudget,
+    prefer_gpu_idx: Option<usize>,
+) -> Result<Box<dyn Backend>> {
+    if budget.vram_bytes > 0 {
+        let adapters = probe_adapters();
+        if let Some(chosen) = select_best_adapter(&adapters, prefer_gpu_idx) {
+            match WgpuBackend::load(path, budget, Some(chosen)) {
+                Ok(wgpu_backend) => return Ok(Box::new(wgpu_backend)),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "wgpu GPU initialization failed; falling back to multi-threaded CpuGgufBackend"
+                    );
+                }
+            }
+        }
+    }
+    tracing::info!("using multi-threaded pure-Rust CpuGgufBackend");
+    Ok(Box::new(CpuGgufBackend::load(path, budget)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::tests::build_synthetic_llama_gguf;
+    use tllm_core::engine::ForwardItem;
+
+    #[test]
+    fn load_desktop_backend_works_with_and_without_vram_budget() {
+        let path = build_synthetic_llama_gguf("lib-entry");
+
+        // 1. CPU-only budget (`vram_bytes = 0`) always succeeds via `CpuGgufBackend`.
+        let mut cpu = load_desktop_backend(&path, TieredBudget::default(), None).unwrap();
+        let out_cpu = cpu
+            .forward(&[ForwardItem {
+                seq: 7,
+                tokens: vec![0, 2, 4],
+                start_pos: 0,
+                block_table: vec![0],
+                need_logits: true,
+                embed_overrides: vec![],
+            }])
+            .unwrap();
+        assert_eq!(out_cpu.len(), 1);
+        assert_eq!(out_cpu[0].len(), 16);
+        assert!(out_cpu[0].iter().all(|v| v.is_finite()));
+
+        // 2. GPU-enabled budget picks `WgpuBackend` when an adapter is present or falls back to CPU cleanly.
+        let gpu_budget =
+            TieredBudget { vram_bytes: 256 * 1024 * 1024, ram_bytes: 256 * 1024 * 1024, allow_mmap_stream: true };
+        let mut auto = load_desktop_backend(&path, gpu_budget, None).unwrap();
+        let out_auto = auto
+            .forward(&[ForwardItem {
+                seq: 7,
+                tokens: vec![0, 2, 4],
+                start_pos: 0,
+                block_table: vec![0],
+                need_logits: true,
+                embed_overrides: vec![],
+            }])
+            .unwrap();
+        for (a, b) in out_cpu[0].iter().zip(&out_auto[0]) {
+            assert!((a - b).abs() < 1e-3, "auto vs cpu logits mismatch: {a} vs {b}");
+        }
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+}

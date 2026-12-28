@@ -1,0 +1,590 @@
+//! Cross-platform hardware GPU & iGPU discovery via `wgpu`.
+//!
+//! Enumerates Apple Silicon (Metal), AMD Radeon dGPU/APU/iGPU (Vulkan/DX12),
+//! Intel Arc & Iris Xe / Lunar Lake iGPU (Vulkan/DX12), and NVIDIA Vulkan/DX12
+//! fallback adapters without any C++ or vendor SDK dependencies.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// PCI vendor classification for detected GPU/iGPU adapters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuVendor {
+    Apple,
+    Amd,
+    Intel,
+    Nvidia,
+    Other(u32),
+}
+
+impl GpuVendor {
+    pub const PCI_APPLE: u32 = 0x106B;
+    pub const PCI_AMD: u32 = 0x1002;
+    pub const PCI_INTEL: u32 = 0x8086;
+    pub const PCI_NVIDIA: u32 = 0x10DE;
+
+    /// Classify a vendor from its PCI vendor ID, falling back to adapter name heuristics
+    /// when drivers report `0` (common on virtualized or some Metal/DX12 layers).
+    pub fn classify(vendor_id: u32, name: &str) -> Self {
+        match vendor_id {
+            Self::PCI_APPLE => Self::Apple,
+            Self::PCI_AMD => Self::Amd,
+            Self::PCI_INTEL => Self::Intel,
+            Self::PCI_NVIDIA => Self::Nvidia,
+            other => {
+                let lower = name.to_ascii_lowercase();
+                if lower.contains("apple") {
+                    Self::Apple
+                } else if lower.contains("amd") || lower.contains("radeon") || lower.contains("ati ") {
+                    Self::Amd
+                } else if lower.contains("intel")
+                    || lower.contains("arc ")
+                    || lower.contains("iris")
+                    || lower.contains("uhd graphics")
+                {
+                    Self::Intel
+                } else if lower.contains("nvidia")
+                    || lower.contains("geforce")
+                    || lower.contains("rtx")
+                    || lower.contains("quadro")
+                {
+                    Self::Nvidia
+                } else {
+                    Self::Other(other)
+                }
+            }
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Apple => "apple",
+            Self::Amd => "amd",
+            Self::Intel => "intel",
+            Self::Nvidia => "nvidia",
+            Self::Other(_) => "other",
+        }
+    }
+}
+
+/// Active `wgpu` graphics/compute API backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WgpuBackendKind {
+    Metal,
+    Vulkan,
+    Dx12,
+    Other,
+}
+
+impl From<wgpu::Backend> for WgpuBackendKind {
+    fn from(b: wgpu::Backend) -> Self {
+        match b {
+            wgpu::Backend::Metal => Self::Metal,
+            wgpu::Backend::Vulkan => Self::Vulkan,
+            wgpu::Backend::Dx12 => Self::Dx12,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Hardware form factor reported by `wgpu`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WgpuDeviceKind {
+    DiscreteGpu,
+    IntegratedGpu,
+    VirtualGpu,
+    Cpu,
+    Other,
+}
+
+impl From<wgpu::DeviceType> for WgpuDeviceKind {
+    fn from(dt: wgpu::DeviceType) -> Self {
+        match dt {
+            wgpu::DeviceType::DiscreteGpu => Self::DiscreteGpu,
+            wgpu::DeviceType::IntegratedGpu => Self::IntegratedGpu,
+            wgpu::DeviceType::VirtualGpu => Self::VirtualGpu,
+            wgpu::DeviceType::Cpu => Self::Cpu,
+            wgpu::DeviceType::Other => Self::Other,
+        }
+    }
+}
+
+/// Serializable summary of one detected `wgpu` hardware adapter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WgpuAdapterInfo {
+    pub index: usize,
+    pub name: String,
+    pub vendor: GpuVendor,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub backend: WgpuBackendKind,
+    pub device_type: WgpuDeviceKind,
+    pub driver: String,
+    pub driver_info: String,
+    pub max_buffer_size: u64,
+    pub max_storage_buffer_binding_size: u32,
+    pub estimated_vram_bytes: u64,
+    pub estimated_bandwidth_gbs: f64,
+    pub unified_memory: bool,
+}
+
+impl WgpuAdapterInfo {
+    /// True when this adapter is a real GPU/iGPU (not a software CPU rasterizer such as llvmpipe).
+    pub fn is_hardware_gpu(&self) -> bool {
+        if self.device_type == WgpuDeviceKind::Cpu {
+            return false;
+        }
+        let lower = self.name.to_ascii_lowercase();
+        !(lower.contains("llvmpipe")
+            || lower.contains("lavapipe")
+            || lower.contains("swiftshader")
+            || lower.contains("microsoft basic render"))
+    }
+}
+
+/// Peak unified memory bandwidth (GB/s) for Apple Silicon M1–M5 families.
+pub fn apple_silicon_bandwidth_gbs(name: &str) -> f64 {
+    let n = name.to_ascii_lowercase();
+    let table: &[(&str, f64)] = &[
+        // M5 family (2025/2026)
+        ("m5 ultra", 1024.0),
+        ("m5 max", 614.0),
+        ("m5 pro", 307.0),
+        ("m5", 153.6),
+        // M4 family
+        ("m4 ultra", 819.0),
+        ("m4 max", 546.0),
+        ("m4 pro", 273.0),
+        ("m4", 120.0),
+        // M3 family
+        ("m3 ultra", 800.0),
+        ("m3 max", 400.0),
+        ("m3 pro", 150.0),
+        ("m3", 100.0),
+        // M2 family
+        ("m2 ultra", 800.0),
+        ("m2 max", 400.0),
+        ("m2 pro", 200.0),
+        ("m2", 100.0),
+        // M1 family
+        ("m1 ultra", 800.0),
+        ("m1 max", 400.0),
+        ("m1 pro", 200.0),
+        ("m1", 68.25),
+    ];
+    for &(key, bw) in table {
+        if n.contains(key) {
+            return bw;
+        }
+    }
+    120.0
+}
+
+/// Estimate peak memory bandwidth (GB/s) for non-CUDA GPUs/iGPUs.
+pub fn estimate_bandwidth_gbs(vendor: GpuVendor, name: &str, device_type: WgpuDeviceKind) -> f64 {
+    let n = name.to_ascii_lowercase();
+    match vendor {
+        GpuVendor::Apple => apple_silicon_bandwidth_gbs(name),
+        GpuVendor::Amd => {
+            let table: &[(&str, f64)] = &[
+                ("ai pro r9700", 640.0),
+                ("9070 xt", 640.0),
+                ("9070", 640.0),
+                ("7900 xtx", 960.0),
+                ("7900 xt", 800.0),
+                ("7900 gre", 576.0),
+                ("7800 xt", 624.0),
+                ("7700 xt", 432.0),
+                ("7600", 288.0),
+                ("6950 xt", 576.0),
+                ("6900 xt", 512.0),
+                ("6800", 512.0),
+                ("6700", 384.0),
+                ("8060s", 256.0), // Strix Halo Ryzen AI Max+ 395 unified 256-bit LPDDR5X
+                ("8050s", 256.0),
+                ("strix halo", 256.0),
+                ("890m", 120.0),
+                ("780m", 100.0),
+            ];
+            for &(k, bw) in table {
+                if n.contains(k) {
+                    return bw;
+                }
+            }
+            if device_type == WgpuDeviceKind::IntegratedGpu {
+                90.0
+            } else {
+                448.0
+            }
+        }
+        GpuVendor::Intel => {
+            let table: &[(&str, f64)] = &[
+                ("b70", 512.0),
+                ("b580", 456.0),
+                ("b570", 380.0),
+                ("a770", 560.0),
+                ("a750", 512.0),
+                ("a580", 512.0),
+                ("a380", 186.0),
+                ("arc 140v", 136.0), // Lunar Lake LPDDR5X-8533
+                ("arc 130v", 136.0),
+                ("lunar lake", 136.0),
+                ("iris xe", 68.0),
+            ];
+            for &(k, bw) in table {
+                if n.contains(k) {
+                    return bw;
+                }
+            }
+            if device_type == WgpuDeviceKind::IntegratedGpu {
+                80.0
+            } else {
+                380.0
+            }
+        }
+        GpuVendor::Nvidia => {
+            let table: &[(&str, f64)] = &[
+                ("5090", 1792.0),
+                ("5080", 960.0),
+                ("4090", 1008.0),
+                ("4080", 717.0),
+                ("4070", 504.0),
+                ("4060", 272.0),
+                ("3090", 936.0),
+                ("3080", 760.0),
+                ("3070", 448.0),
+                ("3060", 360.0),
+            ];
+            for &(k, bw) in table {
+                if n.contains(k) {
+                    return bw;
+                }
+            }
+            400.0
+        }
+        GpuVendor::Other(_) => {
+            if device_type == WgpuDeviceKind::IntegratedGpu {
+                64.0
+            } else {
+                200.0
+            }
+        }
+    }
+}
+
+/// Conservative VRAM / unified-memory budget estimation from adapter limits and device metadata.
+///
+/// `wgpu` intentionally hides raw OS memory queries behind `Limits::max_buffer_size`, so we
+/// combine `max_buffer_size`, vendor/model heuristics, and unified-memory detection to provide
+/// a safe default VRAM budget for Strata/LocalMaxxer tiered placement.
+pub fn estimate_vram_bytes(
+    vendor: GpuVendor,
+    name: &str,
+    device_type: WgpuDeviceKind,
+    max_buffer_size: u64,
+) -> (u64, bool) {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let n = name.to_ascii_lowercase();
+    let unified = vendor == GpuVendor::Apple
+        || device_type == WgpuDeviceKind::IntegratedGpu
+        || n.contains("strix halo")
+        || n.contains("8060s")
+        || n.contains("8050s")
+        || n.contains("lunar lake")
+        || n.contains("140v");
+
+    // Known discrete desktop/workstation VRAM sizes (GB).
+    let named_gib: Option<u64> = if vendor == GpuVendor::Amd {
+        if n.contains("ai pro r9700") || n.contains("w7900") {
+            Some(32)
+        } else if n.contains("7900 xtx") {
+            Some(24)
+        } else if n.contains("7900 xt") {
+            Some(20)
+        } else if n.contains("9070")
+            || n.contains("7900 gre")
+            || n.contains("7800 xt")
+            || n.contains("6950")
+            || n.contains("6900")
+            || n.contains("6800")
+        {
+            Some(16)
+        } else if n.contains("7700 xt") || n.contains("6700") {
+            Some(12)
+        } else if n.contains("7600") || n.contains("6600") {
+            Some(8)
+        } else {
+            None
+        }
+    } else if vendor == GpuVendor::Intel {
+        if n.contains("b70") {
+            Some(24)
+        } else if n.contains("a770") && n.contains("16") {
+            Some(16)
+        } else if n.contains("b580") {
+            Some(12)
+        } else if n.contains("b570") {
+            Some(10)
+        } else if n.contains("a770") || n.contains("a750") || n.contains("a580") {
+            Some(8)
+        } else if n.contains("a380") {
+            Some(6)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(gib) = named_gib {
+        return (gib * GIB, unified);
+    }
+
+    // Fall back to `max_buffer_size` (on Metal, macOS exposes ~66-75% of unified RAM as max buffer/recommended working set;
+    // on Vulkan/DX12, many drivers report 2-4 GiB max single buffer while having >= 4-8 GiB VRAM).
+    let est =
+        if unified { max_buffer_size.clamp(2 * GIB, 192 * GIB) } else { max_buffer_size.clamp(2 * GIB, 64 * GIB) };
+    (est, unified)
+}
+
+fn hardware_backends() -> wgpu::Backends {
+    wgpu::Backends::METAL | wgpu::Backends::VULKAN | wgpu::Backends::DX12
+}
+
+fn adapter_to_info(index: usize, adapter: &wgpu::Adapter) -> WgpuAdapterInfo {
+    let raw = adapter.get_info();
+    let limits = adapter.limits();
+    let vendor = GpuVendor::classify(raw.vendor, &raw.name);
+    let backend = WgpuBackendKind::from(raw.backend);
+    let device_type = WgpuDeviceKind::from(raw.device_type);
+    let (estimated_vram_bytes, unified_memory) =
+        estimate_vram_bytes(vendor, &raw.name, device_type, limits.max_buffer_size);
+    let estimated_bandwidth_gbs = estimate_bandwidth_gbs(vendor, &raw.name, device_type);
+
+    WgpuAdapterInfo {
+        index,
+        name: raw.name,
+        vendor,
+        vendor_id: raw.vendor,
+        device_id: raw.device,
+        backend,
+        device_type,
+        driver: raw.driver,
+        driver_info: raw.driver_info,
+        max_buffer_size: limits.max_buffer_size,
+        max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
+        estimated_vram_bytes,
+        estimated_bandwidth_gbs,
+        unified_memory,
+    }
+}
+
+/// Enumerate all available hardware GPU/iGPU adapters across Metal, Vulkan, and DX12.
+///
+/// Gracefully returns an empty `Vec` on headless servers without a graphics/compute driver
+/// and never panics.
+pub fn probe_adapters() -> Vec<WgpuAdapterInfo> {
+    let result = std::panic::catch_unwind(|| {
+        let instance =
+            wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: hardware_backends(), ..Default::default() });
+        instance
+            .enumerate_adapters(hardware_backends())
+            .into_iter()
+            .enumerate()
+            .map(|(idx, adapter)| adapter_to_info(idx, &adapter))
+            .filter(WgpuAdapterInfo::is_hardware_gpu)
+            .collect::<Vec<_>>()
+    });
+    result.unwrap_or_default()
+}
+
+/// Choose the best adapter index from a probed list, honoring `prefer_idx` when valid.
+///
+/// Ranking priority:
+/// 1. Apple Metal unified GPU or Discrete GPU (highest estimated bandwidth / VRAM wins)
+/// 2. Integrated GPU
+/// 3. Virtual / Other hardware GPU
+pub fn select_best_adapter(adapters: &[WgpuAdapterInfo], prefer_idx: Option<usize>) -> Option<usize> {
+    if let Some(pref) = prefer_idx {
+        if let Some(found) = adapters.iter().find(|a| a.index == pref && a.is_hardware_gpu()) {
+            return Some(found.index);
+        }
+        if let Some(found) = adapters.get(pref).filter(|a| a.is_hardware_gpu()) {
+            return Some(found.index);
+        }
+    }
+    adapters
+        .iter()
+        .filter(|a| a.is_hardware_gpu())
+        .max_by(|a, b| {
+            let tier = |x: &WgpuAdapterInfo| -> u8 {
+                if x.vendor == GpuVendor::Apple && x.backend == WgpuBackendKind::Metal {
+                    4
+                } else if x.device_type == WgpuDeviceKind::DiscreteGpu {
+                    3
+                } else if x.device_type == WgpuDeviceKind::IntegratedGpu {
+                    2
+                } else {
+                    1
+                }
+            };
+            tier(a)
+                .cmp(&tier(b))
+                .then_with(|| a.estimated_bandwidth_gbs.total_cmp(&b.estimated_bandwidth_gbs))
+                .then_with(|| a.estimated_vram_bytes.cmp(&b.estimated_vram_bytes))
+        })
+        .map(|a| a.index)
+}
+
+/// Open a `wgpu::Device` + `wgpu::Queue` for the selected hardware adapter.
+pub(crate) fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterInfo, wgpu::Device, wgpu::Queue)> {
+    let instance =
+        wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: hardware_backends(), ..Default::default() });
+    let raw_adapters = instance.enumerate_adapters(hardware_backends());
+    let infos: Vec<WgpuAdapterInfo> = raw_adapters
+        .iter()
+        .enumerate()
+        .map(|(idx, a)| adapter_to_info(idx, a))
+        .filter(WgpuAdapterInfo::is_hardware_gpu)
+        .collect();
+
+    let chosen_idx =
+        select_best_adapter(&infos, prefer_gpu_idx).context("no hardware Metal/Vulkan/DX12 GPU adapter available")?;
+    let adapter = raw_adapters.into_iter().nth(chosen_idx).context("selected adapter index out of range")?;
+    let info = adapter_to_info(chosen_idx, &adapter);
+
+    let adapter_limits = adapter.limits();
+    let limits = wgpu::Limits {
+        max_buffer_size: adapter_limits.max_buffer_size,
+        max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
+        max_compute_workgroup_storage_size: adapter_limits.max_compute_workgroup_storage_size,
+        max_compute_invocations_per_workgroup: adapter_limits.max_compute_invocations_per_workgroup,
+        max_compute_workgroup_size_x: adapter_limits.max_compute_workgroup_size_x,
+        max_compute_workgroups_per_dimension: adapter_limits.max_compute_workgroups_per_dimension,
+        ..wgpu::Limits::downlevel_defaults()
+    };
+
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("tllm-wgpu-compute"),
+            required_features: wgpu::Features::empty(),
+            required_limits: limits,
+            memory_hints: wgpu::MemoryHints::Performance,
+        },
+        None,
+    ))
+    .with_context(|| format!("failed to open wgpu device '{}'", info.name))?;
+
+    Ok((info, device, queue))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vendor_pci_classification() {
+        assert_eq!(GpuVendor::classify(0x106B, "Apple M4 Max"), GpuVendor::Apple);
+        assert_eq!(GpuVendor::classify(0x1002, "AMD Radeon RX 9070 XT"), GpuVendor::Amd);
+        assert_eq!(GpuVendor::classify(0x8086, "Intel(R) Arc(TM) B580 Graphics"), GpuVendor::Intel);
+        assert_eq!(GpuVendor::classify(0x10DE, "NVIDIA GeForce RTX 4090"), GpuVendor::Nvidia);
+        // Heuristic fallback when vendor ID is 0.
+        assert_eq!(GpuVendor::classify(0, "Apple M3 Pro"), GpuVendor::Apple);
+        assert_eq!(GpuVendor::classify(0, "Radeon 8060S Graphics"), GpuVendor::Amd);
+        assert_eq!(GpuVendor::classify(0, "Intel Arc 140V"), GpuVendor::Intel);
+        assert_eq!(GpuVendor::classify(0x1234, "Mystery GPU"), GpuVendor::Other(0x1234));
+    }
+
+    #[test]
+    fn apple_silicon_m1_to_m5_bandwidth_table() {
+        assert_eq!(apple_silicon_bandwidth_gbs("Apple M1"), 68.25);
+        assert_eq!(apple_silicon_bandwidth_gbs("Apple M1 Max"), 400.0);
+        assert_eq!(apple_silicon_bandwidth_gbs("Apple M2 Ultra"), 800.0);
+        assert_eq!(apple_silicon_bandwidth_gbs("Apple M3 Pro"), 150.0);
+        assert_eq!(apple_silicon_bandwidth_gbs("Apple M4 Max"), 546.0);
+        assert_eq!(apple_silicon_bandwidth_gbs("Apple M4 Ultra"), 819.0);
+        assert_eq!(apple_silicon_bandwidth_gbs("Apple M5"), 153.6);
+        assert_eq!(apple_silicon_bandwidth_gbs("Apple M5 Max"), 614.0);
+        assert_eq!(apple_silicon_bandwidth_gbs("Apple M5 Ultra"), 1024.0);
+    }
+
+    #[test]
+    fn amd_and_intel_bandwidth_and_vram() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(estimate_bandwidth_gbs(GpuVendor::Amd, "AMD Radeon RX 9070 XT", WgpuDeviceKind::DiscreteGpu), 640.0);
+        assert_eq!(
+            estimate_bandwidth_gbs(GpuVendor::Amd, "AMD Radeon 8060S (Strix Halo)", WgpuDeviceKind::IntegratedGpu),
+            256.0
+        );
+        assert_eq!(estimate_bandwidth_gbs(GpuVendor::Intel, "Intel Arc B580", WgpuDeviceKind::DiscreteGpu), 456.0);
+        let (vram_b580, unified_b580) =
+            estimate_vram_bytes(GpuVendor::Intel, "Intel Arc B580", WgpuDeviceKind::DiscreteGpu, 4 * GIB);
+        assert_eq!(vram_b580, 12 * GIB);
+        assert!(!unified_b580);
+
+        let (vram_m4, unified_m4) =
+            estimate_vram_bytes(GpuVendor::Apple, "Apple M4 Max", WgpuDeviceKind::IntegratedGpu, 48 * GIB);
+        assert_eq!(vram_m4, 48 * GIB);
+        assert!(unified_m4);
+    }
+
+    #[test]
+    fn best_adapter_selection_prefers_discrete_and_apple() {
+        let mk = |index, name: &str, vendor, backend, device_type, bw, vram| WgpuAdapterInfo {
+            index,
+            name: name.to_string(),
+            vendor,
+            vendor_id: 0,
+            device_id: 0,
+            backend,
+            device_type,
+            driver: String::new(),
+            driver_info: String::new(),
+            max_buffer_size: vram,
+            max_storage_buffer_binding_size: 1 << 30,
+            estimated_vram_bytes: vram,
+            estimated_bandwidth_gbs: bw,
+            unified_memory: device_type == WgpuDeviceKind::IntegratedGpu,
+        };
+        let list = vec![
+            mk(0, "llvmpipe", GpuVendor::Other(0), WgpuBackendKind::Vulkan, WgpuDeviceKind::Cpu, 10.0, 2 << 30),
+            mk(
+                1,
+                "Intel Iris Xe",
+                GpuVendor::Intel,
+                WgpuBackendKind::Vulkan,
+                WgpuDeviceKind::IntegratedGpu,
+                68.0,
+                4 << 30,
+            ),
+            mk(
+                2,
+                "AMD Radeon RX 7900 XTX",
+                GpuVendor::Amd,
+                WgpuBackendKind::Vulkan,
+                WgpuDeviceKind::DiscreteGpu,
+                960.0,
+                24 << 30,
+            ),
+        ];
+        assert_eq!(select_best_adapter(&list, None), Some(2));
+        assert_eq!(select_best_adapter(&list, Some(1)), Some(1));
+        // Software rasterizer is never selected even if preferred.
+        assert!(!list[0].is_hardware_gpu());
+        assert_eq!(select_best_adapter(&list, Some(0)), Some(2));
+    }
+
+    #[test]
+    fn probe_adapters_never_panics() {
+        let adapters = probe_adapters();
+        eprintln!("probe_adapters() found {} hardware adapter(s): {adapters:#?}", adapters.len());
+        for a in &adapters {
+            assert!(a.is_hardware_gpu());
+            assert!(a.estimated_vram_bytes > 0);
+            assert!(a.estimated_bandwidth_gbs > 0.0);
+        }
+    }
+}
