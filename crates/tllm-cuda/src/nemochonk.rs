@@ -329,6 +329,8 @@ enum NcFfn {
         latent_down: Option<QuantWeight>, // replicated `[latent_dim, hidden]`
         routed_norm: Option<CudaSlice<f32>>,
         latent_up_sh: Option<QuantWeight>, // row-parallel `[hidden, latent_dim/W]`
+        /// Replicated full `[hidden, latent_dim]` (decode AR fold, see [`nc_fold_ar_enabled`]).
+        latent_up_full: Option<QuantWeight>,
         latent_col_start: usize,
         latent_col_count: usize,
         experts: NcExperts,
@@ -431,6 +433,8 @@ const MAX_MOE_MICRO_BATCH: usize = 64;
 /// `cuMemAlloc` / `cuMemFree` global driver locks!
 struct NcGpuWorkspace {
     cap_rows: usize,
+    /// Post-all-reduce hc write + next readout(s) fusion (`None`: kernel missing / prefill ws).
+    fuse: Option<Arc<NcFuseK>>,
     ids: CudaSlice<u32>,
     x0: CudaSlice<f32>,
     streams: Vec<CudaSlice<f32>>,
@@ -589,7 +593,8 @@ impl NcGpuWorkspace {
         let h = cfg.hidden.max(1);
         let hc_cnt = cfg.hc_count.max(1);
         let lat_dim = cfg.moe_latent_size.max(h);
-        let max_red = r * lat_dim;
+        // Decode rows also all-reduce `[latent | shared]` in one message (AR fold).
+        let max_red = if prefill_only { r * lat_dim } else { r * (lat_dim + h) };
 
         let mut max_qkvg = 1usize;
         let mut max_ab = 1usize;
@@ -666,8 +671,22 @@ impl NcGpuWorkspace {
         let mtp_rows = if prefill_only { 1 } else { r * h };
         let mtp_fused_rows = if prefill_only { 1 } else { r * 2 * h };
 
+        // Persistent decode workspaces only: overflow / prefill workspaces are built per call and
+        // must not pay a module JIT-load each time.
+        let fuse = if prefill_only || r > MAX_WS_TOKENS || !fused_hc_enabled() || !nc_fuse_post_ar_enabled() {
+            None
+        } else {
+            match NcFuseK::for_stream(s) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    tracing::warn!("nc_hc_write_read2_norm_f32 unavailable ({e:#}); unfused post-AR hc path");
+                    None
+                }
+            }
+        };
         Ok(Self {
             cap_rows: r,
+            fuse,
             ids: s.alloc_zeros::<u32>(r)?,
             x0: s.alloc_zeros::<f32>(r * h)?,
             streams,
@@ -778,6 +797,154 @@ const MTP_CHAIN_MAX: usize = 16;
 
 /// Floats per rank in the packed cross-rank argmax buffer (`nc_mtp_pack_best`).
 const NC_PACK: usize = 8;
+
+/// `TLLM_NC_GDP_FUSED_NORM=0` reverts the GDP output gate + grouped RMSNorm (+ ActQ8) from the
+/// single `gdp_gate_norm_quant_q8` launch to the 2-4 launch chain.
+fn gdp_fused_norm_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_NC_GDP_FUSED_NORM").map_or(true, |v| v != "0"))
+}
+
+/// `TLLM_NC_FUSE_POST_AR=0` disables [`NcFuseK`] (post-all-reduce hc write + next readouts).
+fn nc_fuse_post_ar_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_NC_FUSE_POST_AR").map_or(true, |v| v != "0"))
+}
+
+/// `nc_fuse2.rs`: the hyper-connection write of an all-reduced block output fused with the next
+/// consumer's readout + RMSNorm (and the MoE shortcut readout), the decode "AR -> residual add ->
+/// RMSNorm" fusion of FlashInfer `trtllm_allreduce_fusion` / SGLang fused `add_rmsnorm` / vLLM
+/// `AllReduceFusionPass`. Streams/readout bit-identical to `nc_hc_write` + `nc_hc_read_norm`(s);
+/// the norms differ only in reduction order ([`NC_FUSE_THREADS`] vs 256 threads).
+struct NcFuseK {
+    _module: Arc<CudaModule>,
+    write_read2: CudaFunction,
+    /// `add_f32` (`out = a + b`) launched on raw pointers (operands at offsets into a cell).
+    add: CudaFunction,
+}
+
+type NcFuseReg = std::sync::Mutex<HashMap<usize, Arc<NcFuseK>>>;
+
+fn nc_fuse_reg() -> &'static NcFuseReg {
+    static REG: std::sync::OnceLock<NcFuseReg> = std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Block size of `nc_hc_write_read2_norm_f32` (power of two, `<= 1024`).
+const NC_FUSE_THREADS: u32 = 1024;
+
+/// Readouts that consume the streams right after a write: `a` -> `ws.normed` (+ `ws.read_buf`),
+/// optional `b` (MoE shortcut) -> `ws.shortcut_buf`.
+struct HcNextReads<'a> {
+    a: (&'a [f32], &'a CudaSlice<f32>),
+    b: Option<(&'a [f32], &'a CudaSlice<f32>)>,
+}
+
+impl NcFuseK {
+    /// Load (once per context; never call inside a graph capture) and register for [`Self::cached`].
+    fn for_stream(s: &Arc<CudaStream>) -> Result<Arc<Self>> {
+        let key = s.context().cu_ctx() as usize;
+        if let Some(f) = nc_fuse_reg().lock().unwrap().get(&key) {
+            return Ok(f.clone());
+        }
+        let module = s.context().load_module(cudarc::nvrtc::Ptx::from_src(crate::ptx::KERNELS_PTX))?;
+        let write_read2 = module.load_function("nc_hc_write_read2_norm_f32")?;
+        let add = module.load_function("add_f32")?;
+        let f = Arc::new(Self { _module: module, write_read2, add });
+        nc_fuse_reg().lock().unwrap().insert(key, f.clone());
+        Ok(f)
+    }
+
+    /// The already-loaded kernels of `s`'s context (capture-safe lookup; `None` if never loaded).
+    fn cached(s: &Arc<CudaStream>) -> Option<Arc<Self>> {
+        nc_fuse_reg().lock().unwrap().get(&(s.context().cu_ctx() as usize)).cloned()
+    }
+
+    /// `out[0..n] = a[0..n] + b[0..n]` on raw device addresses.
+    fn add_raw(&self, s: &Arc<CudaStream>, out: u64, a: u64, b: u64, n: u32) -> Result<()> {
+        let mut lb = s.launch_builder(&self.add);
+        lb.arg(&out).arg(&a).arg(&b).arg(&n);
+        let cfg =
+            LaunchConfig { grid_dim: (n.div_ceil(256).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+}
+
+/// The readouts layer `lw` starts with: mixer input (`hc_attn.read` + `mixer_norm`) and, for a
+/// MoE layer with a pre-attention shortcut, `hc_moe_read` + `pre_exp_norm`.
+fn layer_entry_reads(lw: &NcLayer) -> HcNextReads<'_> {
+    let b = match &lw.ffn {
+        NcFfn::Moe { hc_moe_read: Some(mr), pre_exp_norm: Some(pn), .. } => Some((mr.as_slice(), pn)),
+        _ => None,
+    };
+    HcNextReads { a: (lw.hc_attn.read.as_slice(), &lw.mixer_norm), b }
+}
+
+/// Hyper-connection write of the reduced `branch` (`conn`), fused with the `next` readouts when
+/// possible. Returns `true` when the readouts were done here (the caller must skip them).
+#[allow(clippy::too_many_arguments)]
+fn hc_write_fused(
+    k: &Kernels,
+    s: &Arc<CudaStream>,
+    ws: &mut NcGpuWorkspace,
+    branch: &CudaSlice<f32>,
+    conn: &WideConn,
+    next: Option<HcNextReads<'_>>,
+    eps: f32,
+    rows: usize,
+    dim: usize,
+) -> Result<bool> {
+    let c_cnt = ws.streams.len();
+    let (Some(fz), Some(nx)) = (ws.fuse.as_ref(), next) else {
+        wide_write_gpu(k, s, &mut ws.streams, &mut ws.next_streams, branch, conn, &mut ws.tmp, rows * dim)?;
+        return Ok(false);
+    };
+    if c_cnt == 0 || c_cnt > 4 || rows == 0 || dim == 0 {
+        wide_write_gpu(k, s, &mut ws.streams, &mut ws.next_streams, branch, conn, &mut ws.tmp, rows * dim)?;
+        return Ok(false);
+    }
+    let wc = hc_write_coef(conn, c_cnt);
+    let ra = hc_read_coef(nx.a.0, c_cnt);
+    let rb = nx.b.map(|(r, _)| hc_read_coef(r, c_cnt));
+    let mut p = [0u64; 4];
+    for (i, st) in ws.streams.iter().enumerate() {
+        p[i] = dev_addr_f32(s, st);
+    }
+    for i in c_cnt..4 {
+        p[i] = p[0];
+    }
+    let (n_rows, dim_u, n_streams) = (rows as u32, dim as u32, c_cnt as u32);
+    let wa = dev_addr_f32(s, nx.a.1);
+    let norm_a = dev_addr_f32(s, &ws.normed);
+    let read_a = dev_addr_f32(s, &ws.read_buf);
+    let (mask_b, cb, wb, norm_b) = match (rb, nx.b) {
+        (Some(rb), Some((_, w))) => (rb.mask, rb.c, dev_addr_f32(s, w), dev_addr_f32(s, &ws.shortcut_buf)),
+        _ => (0u32, [0.0f32; 4], 0u64, 0u64),
+    };
+    let mut lb = s.launch_builder(&fz.write_read2);
+    lb.arg(&p[0]).arg(&p[1]).arg(&p[2]).arg(&p[3]).arg(branch);
+    lb.arg(&n_rows).arg(&dim_u).arg(&n_streams).arg(&wc.mask).arg(&wc.wmask);
+    for row in &wc.m {
+        for v in row {
+            lb.arg(v);
+        }
+    }
+    for v in &wc.w {
+        lb.arg(v);
+    }
+    lb.arg(&ra.mask).arg(&ra.c[0]).arg(&ra.c[1]).arg(&ra.c[2]).arg(&ra.c[3]);
+    lb.arg(&wa).arg(&norm_a).arg(&read_a);
+    lb.arg(&mask_b).arg(&cb[0]).arg(&cb[1]).arg(&cb[2]).arg(&cb[3]);
+    lb.arg(&wb).arg(&norm_b).arg(&eps);
+    // 1024 threads (the 8 KiB static smem holds both 1024-float trees): one CTA per row is all the
+    // parallelism a decode row has, and 1024 vs 256 threads cuts the launch from ~7.2 to ~4.5 us
+    // (h 2688, 4090D, `nc_fuse_bench`). Streams stay bit-identical to the unfused chain; the norms
+    // differ only by the sum-of-squares reduction order (<= a few ulp).
+    let cfg = LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (NC_FUSE_THREADS, 1, 1), shared_mem_bytes: 0 };
+    unsafe { lb.launch(cfg) }?;
+    Ok(true)
+}
 
 /// `nc_graph.rs` kernels + per-GPU buffers of the device-resident MTP draft chain: each step's
 /// KV slot / key count is staged up front (`slots`, `seq_lens`), each step's greedy pick lands
@@ -990,6 +1157,15 @@ impl NcDecodeGraphs {
             chain_tried: false,
         })
     }
+}
+
+/// `TLLM_NC_FOLD_AR=0` disables the decode all-reduce fold: the shared-expert partial rides the
+/// latent routed-sum AR (`[latent | shared]` in one message) and every rank applies the
+/// replicated full `ffn_latent_up` to the reduced latent, so a MoE layer needs 2 all-reduces
+/// instead of 3 (the post-FFN AR disappears). Costs one replicated `latent_up` per MoE layer.
+fn nc_fold_ar_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_NC_FOLD_AR").map_or(true, |v| v != "0"))
 }
 
 /// `TLLM_NC_GRAPH=0` disables CUDA-graph replay of the single-token and batched decode layer loops.
@@ -1870,7 +2046,8 @@ impl NemoChonkBackend {
             }
             ws_o_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_WS_TOKENS * cfg.hidden)?));
             ws_d_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_WS_TOKENS * cfg.hidden)?));
-            ws_lat_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_WS_TOKENS * lat_dim_ws)?));
+            // `+ hidden`: room for the shared-expert partial riding the latent AR (AR fold).
+            ws_lat_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_WS_TOKENS * (lat_dim_ws + cfg.hidden))?));
         }
 
         Ok(Self {
@@ -1968,6 +2145,16 @@ impl NemoChonkBackend {
                     (None, gi * (cfg.hidden / world), cfg.hidden / world)
                 };
 
+            let latent_up_full = if world > 1
+                && nc_fold_ar_enabled()
+                && routed_norm.is_some()
+                && g.has_tensor(&format!("{p}.ffn_latent_up.weight"))
+            {
+                Some(QuantWeight::load_2d(g, s, &format!("{p}.ffn_latent_up.weight"), isq)?)
+            } else {
+                None
+            };
+
             let gate_exp_name = format!("{p}.ffn_gate_exps.weight");
             let has_gate_exp = g.has_tensor(&gate_exp_name);
             let act_kind = if has_gate_exp { 0 } else { 2 };
@@ -2059,6 +2246,7 @@ impl NemoChonkBackend {
                     latent_down,
                     routed_norm,
                     latent_up_sh,
+                    latent_up_full,
                     latent_col_start,
                     latent_col_count,
                     experts,
@@ -2910,25 +3098,60 @@ fn exec_gdp_tokens(
     }
 
     let t2 = now()?;
-    // Fused `v_out *= silu(gate)` + grouped `RMSNormGated(group_size = head_v)` with ZERO `alloc_zeros`!
-    k.gdp_gate_silu_mul(all_v_out, qkvg_all, m, total_qkvg as u32, conv_dim as u32, gate_dim as u32)?;
-    if let Some(nw) = ssm_norm {
-        if nw.len() == head_v {
-            k.rms_norm_inplace(all_v_out, nw, cfg.eps, (t_n * nh_sh) as u32, head_v as u32)?;
-        } else {
-            k.rms_norm_inplace(all_v_out, ones_hv, cfg.eps, (t_n * nh_sh) as u32, head_v as u32)?;
-            if t_n == 1 {
-                k.mul_assign(all_v_out, nw, gate_dim as u32)?;
-            } else {
-                k.mul_rows(all_v_out, nw, m, gate_dim as u32)?;
+    let want_act = t_n == 1 && wo.uses_dp4a();
+    let v_act = if head_v.is_multiple_of(32) && gdp_fused_norm_enabled() {
+        // ONE launch: gate `v *= silu(g)` + grouped RMSNorm(head_v) * ssm_norm (+ ActQ8 for the
+        // `t_n == 1` dp4a out-projection) — llama.cpp's fused rms_norm+mul / FLA `RMSNormGated`.
+        let act = if want_act {
+            let need = (gate_dim / 32) * 40;
+            if act_scratch.as_ref().is_none_or(|b| b.len() < need) {
+                *act_scratch = Some(s.alloc_zeros::<u8>(need)?);
             }
+            act_scratch.as_mut()
+        } else {
+            None
+        };
+        let got_act = act.is_some();
+        k.gdp_gate_norm_quant_q8(
+            act,
+            all_v_out,
+            qkvg_all,
+            ssm_norm,
+            cfg.eps,
+            m,
+            nh_sh as u32,
+            head_v as u32,
+            total_qkvg as u32,
+            conv_dim as u32,
+        )?;
+        if got_act {
+            act_scratch.as_ref()
+        } else {
+            None
         }
     } else {
-        k.rms_norm_inplace(all_v_out, ones_hv, cfg.eps, (t_n * nh_sh) as u32, head_v as u32)?;
-    }
-
-    let v_act =
-        if t_n == 1 && wo.uses_dp4a() { quantize_act_row(k, s, act_scratch, all_v_out, gate_dim)? } else { None };
+        // Fused `v_out *= silu(gate)` + grouped `RMSNormGated(group_size = head_v)` with ZERO `alloc_zeros`!
+        k.gdp_gate_silu_mul(all_v_out, qkvg_all, m, total_qkvg as u32, conv_dim as u32, gate_dim as u32)?;
+        if let Some(nw) = ssm_norm {
+            if nw.len() == head_v {
+                k.rms_norm_inplace(all_v_out, nw, cfg.eps, (t_n * nh_sh) as u32, head_v as u32)?;
+            } else {
+                k.rms_norm_inplace(all_v_out, ones_hv, cfg.eps, (t_n * nh_sh) as u32, head_v as u32)?;
+                if t_n == 1 {
+                    k.mul_assign(all_v_out, nw, gate_dim as u32)?;
+                } else {
+                    k.mul_rows(all_v_out, nw, m, gate_dim as u32)?;
+                }
+            }
+        } else {
+            k.rms_norm_inplace(all_v_out, ones_hv, cfg.eps, (t_n * nh_sh) as u32, head_v as u32)?;
+        }
+        if want_act {
+            quantize_act_row(k, s, act_scratch, all_v_out, gate_dim)?
+        } else {
+            None
+        }
+    };
     let t3 = now()?;
     wo.matmul(k, o_part, all_v_out, v_act, m)?;
     if prof_on {
@@ -3953,13 +4176,13 @@ fn exec_ffn_shard(
     barrier: &std::sync::Barrier,
     t_n: usize,
     graph: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let m = t_n as u32;
     let h = cfg.hidden;
     match ffn {
         NcFfn::None => {
             zero_f32_async(s, d_part, t_n * h)?;
-            Ok(())
+            Ok(false)
         }
         NcFfn::Dense { gate, up, down, act_kind } => {
             let n_ff = up.n_out;
@@ -4010,7 +4233,7 @@ fn exec_ffn_shard(
             };
             down.matmul(k, d_part, ffn_inter, down_act, m)?;
             np_mark(s, NP_DENSE);
-            Ok(())
+            Ok(false)
         }
         NcFfn::Moe {
             router,
@@ -4019,6 +4242,7 @@ fn exec_ffn_shard(
             latent_down,
             routed_norm,
             latent_up_sh,
+            latent_up_full,
             latent_col_start,
             latent_col_count,
             experts,
@@ -4028,6 +4252,17 @@ fn exec_ffn_shard(
         } => {
             let n_exp = cfg.n_experts.max(1);
             let top_k = cfg.n_experts_used.clamp(1, n_exp);
+            let exp_in_dim = latent_down.as_ref().map_or(h, |ld| ld.n_out);
+            // AR fold (`TLLM_NC_FOLD_AR`): reduce `[latent | shared]` in one message, then every
+            // rank applies the replicated full `latent_up` -> `d_part` is already reduced.
+            let fold_len = t_n * (exp_in_dim + h);
+            let fold = world > 1
+                && latent_up_full.is_some()
+                && routed_norm.is_some()
+                && matches!(experts, NcExperts::Sharded { .. })
+                && t_n <= MAX_MOE_MICRO_BATCH.min(moe_gemv_max())
+                && unsafe { &*lat_cells[gi].get() }.len() >= fold_len
+                && (graph || acc.len() >= fold_len);
 
             // 1. Shared expert shard `normed_ffn -> d_part` (zero `alloc_zeros`!).
             if let Some((sg, su, sd)) = shared {
@@ -4081,7 +4316,6 @@ fn exec_ffn_shard(
             let sc_act = if t_n == 1 { quantize_act_row(k, s, act_scratch_a, shortcut_in, h)? } else { None };
             router.matmul(k, moe_r_logits, shortcut_in, sc_act, m)?;
 
-            let exp_in_dim = latent_down.as_ref().map_or(h, |ld| ld.n_out);
             if let Some(ld) = latent_down {
                 ld.matmul(k, moe_z_lat, shortcut_in, sc_act, m)?;
             } else {
@@ -4092,6 +4326,10 @@ fn exec_ffn_shard(
             {
                 let lat_own = unsafe { &mut *lat_cells[gi].get() };
                 zero_f32_async(s, lat_own, t_n * exp_in_dim)?;
+                if fold {
+                    // The shared-expert partial rides behind the latent in the same AR message.
+                    s.memcpy_dtod(&d_part.slice(0..t_n * h), &mut lat_own.slice_mut(t_n * exp_in_dim..fold_len))?;
+                }
             }
 
             np_mark(s, NP_ROUTER);
@@ -4601,6 +4839,34 @@ fn exec_ffn_shard(
             }
 
             np_mark(s, NP_EXPERTS);
+            if fold {
+                // 4'. One AR of `[latent routed sum | shared partial]`, then `routed_norm` + the
+                // replicated full `latent_up` on every rank: `d_part = shared + latent_up(norm(z))`.
+                nc_all_reduce(graph, gi, world, k, s, tp_events, lat_cells, acc, recv, fold_len as u32, barrier)?;
+                np_mark(s, NP_LAT_AR);
+                let lat_reduced = unsafe { &mut *lat_cells[gi].get() };
+                if let Some(rn) = routed_norm {
+                    k.rms_norm_inplace(lat_reduced, rn, cfg.eps, m, exp_in_dim as u32)?;
+                }
+                let lu = latent_up_full.as_ref().expect("fold implies latent_up_full");
+                let lu_act = if t_n == 1 && lu.uses_dp4a() {
+                    quantize_act_row(k, s, act_scratch_a, lat_reduced, exp_in_dim)?
+                } else {
+                    None
+                };
+                lu.matmul(k, moe_routed_part, lat_reduced, lu_act, m)?;
+                if let Some(fz) = NcFuseK::cached(s) {
+                    // `d = shared_reduced + routed` in one launch (same `a + b` order as below).
+                    let tail = dev_addr_f32(s, lat_reduced) + (t_n * exp_in_dim * 4) as u64;
+                    let (d_ptr, r_ptr) = (dev_addr_f32(s, d_part), dev_addr_f32(s, moe_routed_part));
+                    fz.add_raw(s, d_ptr, tail, r_ptr, (t_n * h) as u32)?;
+                } else {
+                    s.memcpy_dtod(&lat_reduced.slice(t_n * exp_in_dim..fold_len), &mut d_part.slice_mut(0..t_n * h))?;
+                    k.add_assign(d_part, moe_routed_part, (t_n * h) as u32)?;
+                }
+                np_mark(s, NP_LAT_UP);
+                return Ok(true);
+            }
             // 4. All-reduce the tiny latent routed sum `[t_n * exp_in_dim]` across GPUs!
             nc_all_reduce(graph, gi, world, k, s, tp_events, lat_cells, acc, recv, (t_n * exp_in_dim) as u32, barrier)?;
             np_mark(s, NP_LAT_AR);
@@ -4638,7 +4904,7 @@ fn exec_ffn_shard(
                 k.add_assign(d_part, moe_routed_part, (t_n * h) as u32)?;
             }
             np_mark(s, NP_LAT_UP);
-            Ok(())
+            Ok(false)
         }
     }
 }
@@ -4957,41 +5223,47 @@ impl NemoChonkBackend {
                 ws.dsa_rows.ready = false;
 
                 np_mark(s_g, NP_PRE);
+                let mut entry_read_done = false;
                 for (il, lw) in layers_g.iter().enumerate() {
                     // Capture MoE shortcut BEFORE attention writes into `streams` (`shortcut_moe_pos1 = true`)!
                     let has_shortcut = if let NcFfn::Moe { hc_moe_read: Some(mr), pre_exp_norm: Some(pn), .. } = &lw.ffn
                     {
-                        wide_read_norm_gpu(
-                            k_g,
-                            s_g,
-                            &ws.streams,
-                            mr,
-                            &mut ws.read_buf,
-                            &mut ws.tmp,
-                            &mut ws.shortcut_buf,
-                            pn,
-                            cfg_ref.eps,
-                            t_n,
-                            h,
-                        )?;
+                        if !entry_read_done {
+                            wide_read_norm_gpu(
+                                k_g,
+                                s_g,
+                                &ws.streams,
+                                mr,
+                                &mut ws.read_buf,
+                                &mut ws.tmp,
+                                &mut ws.shortcut_buf,
+                                pn,
+                                cfg_ref.eps,
+                                t_n,
+                                h,
+                            )?;
+                        }
                         true
                     } else {
                         false
                     };
 
-                    wide_read_norm_gpu(
-                        k_g,
-                        s_g,
-                        &ws.streams,
-                        &lw.hc_attn.read,
-                        &mut ws.read_buf,
-                        &mut ws.tmp,
-                        &mut ws.normed,
-                        &lw.mixer_norm,
-                        cfg_ref.eps,
-                        t_n,
-                        h,
-                    )?;
+                    if !entry_read_done {
+                        wide_read_norm_gpu(
+                            k_g,
+                            s_g,
+                            &ws.streams,
+                            &lw.hc_attn.read,
+                            &mut ws.read_buf,
+                            &mut ws.tmp,
+                            &mut ws.normed,
+                            &lw.mixer_norm,
+                            cfg_ref.eps,
+                            t_n,
+                            h,
+                        )?;
+                    }
+                    entry_read_done = false;
                     let normed_act =
                         if t_n == 1 { quantize_act_row(k_g, s_g, &mut ws.act_norm, &ws.normed, h)? } else { None };
 
@@ -5148,33 +5420,36 @@ impl NemoChonkBackend {
                         barrier_ref,
                     )?;
                     let o_reduced = unsafe { &*o_cells_ref[gi].get() };
-                    wide_write_gpu(
-                        k_g,
-                        s_g,
-                        &mut ws.streams,
-                        &mut ws.next_streams,
-                        o_reduced,
-                        &lw.hc_attn,
-                        &mut ws.tmp,
-                        t_n * h,
-                    )?;
+                    // Fused: hc write + the readout(s) consuming it (`nc_fuse2.rs`).
+                    let mix_next = match (&lw.ffn, &lw.ffn_norm) {
+                        (NcFfn::None, _) => layers_g.get(il + 1).map(layer_entry_reads),
+                        (_, Some(fnw)) => Some(HcNextReads { a: (lw.hc_ffn.read.as_slice(), fnw), b: None }),
+                        _ => None,
+                    };
+                    let mix_fused =
+                        hc_write_fused(k_g, s_g, ws, o_reduced, &lw.hc_attn, mix_next, cfg_ref.eps, t_n, h)?;
+                    if matches!(lw.ffn, NcFfn::None) {
+                        entry_read_done = mix_fused;
+                    }
                     np_mark(s_g, NP_MIX_AR);
 
                     if !matches!(lw.ffn, NcFfn::None) {
                         if let Some(fnw) = &lw.ffn_norm {
-                            wide_read_norm_gpu(
-                                k_g,
-                                s_g,
-                                &ws.streams,
-                                &lw.hc_ffn.read,
-                                &mut ws.read_buf,
-                                &mut ws.tmp,
-                                &mut ws.normed,
-                                fnw,
-                                cfg_ref.eps,
-                                t_n,
-                                h,
-                            )?;
+                            if !mix_fused {
+                                wide_read_norm_gpu(
+                                    k_g,
+                                    s_g,
+                                    &ws.streams,
+                                    &lw.hc_ffn.read,
+                                    &mut ws.read_buf,
+                                    &mut ws.tmp,
+                                    &mut ws.normed,
+                                    fnw,
+                                    cfg_ref.eps,
+                                    t_n,
+                                    h,
+                                )?;
+                            }
                         } else {
                             wide_read_gpu(
                                 k_g,
@@ -5190,7 +5465,7 @@ impl NemoChonkBackend {
                         let sc_ref = if has_shortcut { &ws.shortcut_buf } else { &ws.normed };
                         let d_part = unsafe { &mut *d_cells_ref[gi].get() };
                         np_mark(s_g, NP_HC_READ);
-                        exec_ffn_shard(
+                        let ffn_reduced = exec_ffn_shard(
                             gi,
                             world,
                             k_g,
@@ -5225,29 +5500,32 @@ impl NemoChonkBackend {
                             t_n,
                             graph,
                         )?;
-                        nc_all_reduce(
-                            graph,
-                            gi,
-                            world,
-                            k_g,
-                            s_g,
-                            tp_events_ref,
-                            d_cells_ref,
-                            &mut ws.acc,
-                            &mut ws.recv,
-                            (t_n * h) as u32,
-                            barrier_ref,
-                        )?;
+                        if !ffn_reduced {
+                            nc_all_reduce(
+                                graph,
+                                gi,
+                                world,
+                                k_g,
+                                s_g,
+                                tp_events_ref,
+                                d_cells_ref,
+                                &mut ws.acc,
+                                &mut ws.recv,
+                                (t_n * h) as u32,
+                                barrier_ref,
+                            )?;
+                        }
                         let d_reduced = unsafe { &*d_cells_ref[gi].get() };
-                        wide_write_gpu(
+                        entry_read_done = hc_write_fused(
                             k_g,
                             s_g,
-                            &mut ws.streams,
-                            &mut ws.next_streams,
+                            ws,
                             d_reduced,
                             &lw.hc_ffn,
-                            &mut ws.tmp,
-                            t_n * h,
+                            layers_g.get(il + 1).map(layer_entry_reads),
+                            cfg_ref.eps,
+                            t_n,
+                            h,
                         )?;
                         np_mark(s_g, NP_FFN_AR);
                     }
@@ -5837,40 +6115,46 @@ impl NemoChonkBackend {
                 ws.dsa_rows.ready = false;
                 np_mark(s_g, NP_PRE);
 
+                let mut entry_read_done = false;
                 for (il, lw) in layers_g.iter().enumerate() {
                     let has_shortcut = if let NcFfn::Moe { hc_moe_read: Some(mr), pre_exp_norm: Some(pn), .. } = &lw.ffn
                     {
-                        wide_read_norm_gpu(
-                            k_g,
-                            s_g,
-                            &ws.streams,
-                            mr,
-                            &mut ws.read_buf,
-                            &mut ws.tmp,
-                            &mut ws.shortcut_buf,
-                            pn,
-                            cfg_ref.eps,
-                            b_n,
-                            h,
-                        )?;
+                        if !entry_read_done {
+                            wide_read_norm_gpu(
+                                k_g,
+                                s_g,
+                                &ws.streams,
+                                mr,
+                                &mut ws.read_buf,
+                                &mut ws.tmp,
+                                &mut ws.shortcut_buf,
+                                pn,
+                                cfg_ref.eps,
+                                b_n,
+                                h,
+                            )?;
+                        }
                         true
                     } else {
                         false
                     };
 
-                    wide_read_norm_gpu(
-                        k_g,
-                        s_g,
-                        &ws.streams,
-                        &lw.hc_attn.read,
-                        &mut ws.read_buf,
-                        &mut ws.tmp,
-                        &mut ws.normed,
-                        &lw.mixer_norm,
-                        cfg_ref.eps,
-                        b_n,
-                        h,
-                    )?;
+                    if !entry_read_done {
+                        wide_read_norm_gpu(
+                            k_g,
+                            s_g,
+                            &ws.streams,
+                            &lw.hc_attn.read,
+                            &mut ws.read_buf,
+                            &mut ws.tmp,
+                            &mut ws.normed,
+                            &lw.mixer_norm,
+                            cfg_ref.eps,
+                            b_n,
+                            h,
+                        )?;
+                    }
+                    entry_read_done = false;
                     np_mark(s_g, NP_HC_READ);
 
                     let o_part = unsafe { &mut *o_cells_ref[gi].get() };
@@ -6023,33 +6307,36 @@ impl NemoChonkBackend {
                         barrier_ref,
                     )?;
                     let o_reduced = unsafe { &*o_cells_ref[gi].get() };
-                    wide_write_gpu(
-                        k_g,
-                        s_g,
-                        &mut ws.streams,
-                        &mut ws.next_streams,
-                        o_reduced,
-                        &lw.hc_attn,
-                        &mut ws.tmp,
-                        b_n * h,
-                    )?;
+                    // Fused: hc write + the readout(s) consuming it (`nc_fuse2.rs`).
+                    let mix_next = match (&lw.ffn, &lw.ffn_norm) {
+                        (NcFfn::None, _) => layers_g.get(il + 1).map(layer_entry_reads),
+                        (_, Some(fnw)) => Some(HcNextReads { a: (lw.hc_ffn.read.as_slice(), fnw), b: None }),
+                        _ => None,
+                    };
+                    let mix_fused =
+                        hc_write_fused(k_g, s_g, ws, o_reduced, &lw.hc_attn, mix_next, cfg_ref.eps, b_n, h)?;
+                    if matches!(lw.ffn, NcFfn::None) {
+                        entry_read_done = mix_fused;
+                    }
                     np_mark(s_g, NP_MIX_AR);
 
                     if !matches!(lw.ffn, NcFfn::None) {
                         if let Some(fnw) = &lw.ffn_norm {
-                            wide_read_norm_gpu(
-                                k_g,
-                                s_g,
-                                &ws.streams,
-                                &lw.hc_ffn.read,
-                                &mut ws.read_buf,
-                                &mut ws.tmp,
-                                &mut ws.normed,
-                                fnw,
-                                cfg_ref.eps,
-                                b_n,
-                                h,
-                            )?;
+                            if !mix_fused {
+                                wide_read_norm_gpu(
+                                    k_g,
+                                    s_g,
+                                    &ws.streams,
+                                    &lw.hc_ffn.read,
+                                    &mut ws.read_buf,
+                                    &mut ws.tmp,
+                                    &mut ws.normed,
+                                    fnw,
+                                    cfg_ref.eps,
+                                    b_n,
+                                    h,
+                                )?;
+                            }
                         } else {
                             wide_read_gpu(
                                 k_g,
@@ -6065,7 +6352,7 @@ impl NemoChonkBackend {
                         let sc_ref = if has_shortcut { &ws.shortcut_buf } else { &ws.normed };
                         let d_part = unsafe { &mut *d_cells_ref[gi].get() };
                         np_mark(s_g, NP_HC_READ);
-                        exec_ffn_shard(
+                        let ffn_reduced = exec_ffn_shard(
                             gi,
                             world,
                             k_g,
@@ -6100,29 +6387,32 @@ impl NemoChonkBackend {
                             b_n,
                             graph,
                         )?;
-                        nc_all_reduce(
-                            graph,
-                            gi,
-                            world,
-                            k_g,
-                            s_g,
-                            tp_events_ref,
-                            d_cells_ref,
-                            &mut ws.acc,
-                            &mut ws.recv,
-                            (b_n * h) as u32,
-                            barrier_ref,
-                        )?;
+                        if !ffn_reduced {
+                            nc_all_reduce(
+                                graph,
+                                gi,
+                                world,
+                                k_g,
+                                s_g,
+                                tp_events_ref,
+                                d_cells_ref,
+                                &mut ws.acc,
+                                &mut ws.recv,
+                                (b_n * h) as u32,
+                                barrier_ref,
+                            )?;
+                        }
                         let d_reduced = unsafe { &*d_cells_ref[gi].get() };
-                        wide_write_gpu(
+                        entry_read_done = hc_write_fused(
                             k_g,
                             s_g,
-                            &mut ws.streams,
-                            &mut ws.next_streams,
+                            ws,
                             d_reduced,
                             &lw.hc_ffn,
-                            &mut ws.tmp,
-                            b_n * h,
+                            layers_g.get(il + 1).map(layer_entry_reads),
+                            cfg_ref.eps,
+                            b_n,
+                            h,
                         )?;
                         np_mark(s_g, NP_FFN_AR);
                     }
@@ -6501,7 +6791,7 @@ impl NemoChonkBackend {
             k_g.rms_norm(&mut ws.normed, &ws.mtp_x, &fn_ref[gi], cfg_ref.eps, m, hu)?;
             let sc_in = if has_sc { &ws.shortcut_buf } else { &ws.normed };
             let d_part = unsafe { &mut *d_ref[gi].get() };
-            exec_ffn_shard(
+            let ffn_reduced = exec_ffn_shard(
                 gi,
                 world,
                 k_g,
@@ -6536,18 +6826,20 @@ impl NemoChonkBackend {
                 t_n,
                 false,
             )?;
-            all_reduce_coop(
-                gi,
-                world,
-                k_g,
-                s_g,
-                tp_events_ref,
-                d_ref,
-                &mut ws.acc,
-                &mut ws.recv,
-                (t_n * h) as u32,
-                bar_ref,
-            )?;
+            if !ffn_reduced {
+                all_reduce_coop(
+                    gi,
+                    world,
+                    k_g,
+                    s_g,
+                    tp_events_ref,
+                    d_ref,
+                    &mut ws.acc,
+                    &mut ws.recv,
+                    (t_n * h) as u32,
+                    bar_ref,
+                )?;
+            }
             {
                 let d_red = unsafe { &*d_ref[gi].get() };
                 k_g.add_assign(&mut ws.mtp_x, d_red, (t_n * h) as u32)?;
@@ -6819,7 +7111,7 @@ impl NemoChonkBackend {
                 k_g.rms_norm(&mut ws.normed, &ws.mtp_x, &fn_ref[gi], cfg_ref.eps, 1, hu)?;
                 let sc_in = if has_sc { &ws.shortcut_buf } else { &ws.normed };
                 let d_part = unsafe { &mut *d_ref[gi].get() };
-                exec_ffn_shard(
+                let ffn_reduced = exec_ffn_shard(
                     gi,
                     world,
                     k_g,
@@ -6854,19 +7146,21 @@ impl NemoChonkBackend {
                     1,
                     graph,
                 )?;
-                nc_all_reduce(
-                    graph,
-                    gi,
-                    world,
-                    k_g,
-                    s_g,
-                    tp_events_ref,
-                    d_ref,
-                    &mut ws.acc,
-                    &mut ws.recv,
-                    hu,
-                    bar_ref,
-                )?;
+                if !ffn_reduced {
+                    nc_all_reduce(
+                        graph,
+                        gi,
+                        world,
+                        k_g,
+                        s_g,
+                        tp_events_ref,
+                        d_ref,
+                        &mut ws.acc,
+                        &mut ws.recv,
+                        hu,
+                        bar_ref,
+                    )?;
+                }
                 {
                     let d_red = unsafe { &*d_ref[gi].get() };
                     k_g.add_assign(&mut ws.mtp_x, d_red, hu)?;
@@ -7481,6 +7775,428 @@ mod chain_gpu_tests {
             }
             assert_eq!(got, best.0, "case {ci}");
             assert_eq!(draft, best.0, "case {ci} draft slot");
+        }
+    }
+}
+
+#[cfg(test)]
+mod fold_gpu_tests {
+    use super::*;
+    use tllm_gguf::GgmlType;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as u32
+        }
+        fn f(&mut self) -> f32 {
+            (self.next() % 20_001) as f32 / 10_000.0 - 1.0
+        }
+    }
+
+    /// Random `Q8_0` rows `[n_out, n_in]` (per-block f16 scale + 32 int8).
+    fn q8(rng: &mut Lcg, n_in: usize, n_out: usize, scale: f32) -> Vec<u8> {
+        let mut v = Vec::with_capacity(n_out * n_in / 32 * 34);
+        for _ in 0..n_out * n_in / 32 {
+            v.extend_from_slice(&half::f16::from_f32(scale * (0.5 + 0.5 * rng.f().abs())).to_bits().to_le_bytes());
+            for _ in 0..32 {
+                v.push((rng.next() % 255) as u8 ^ 0x80);
+            }
+        }
+        v
+    }
+
+    /// Input columns `[c0, c0 + cnt)` of a `Q8_0` `[n_out, n_in]` matrix (the row-parallel shard).
+    fn q8_cols(raw: &[u8], n_in: usize, n_out: usize, c0: usize, cnt: usize) -> Vec<u8> {
+        let row = n_in / 32 * 34;
+        let mut v = Vec::with_capacity(n_out * cnt / 32 * 34);
+        for r in 0..n_out {
+            v.extend_from_slice(&raw[r * row + c0 / 32 * 34..r * row + (c0 + cnt) / 32 * 34]);
+        }
+        v
+    }
+
+    fn cfg(h: usize, lat: usize, n_exp: usize, top_k: usize) -> NemoChonkConfig {
+        NemoChonkConfig {
+            hidden: h,
+            n_layers: 1,
+            vocab: 256,
+            max_context: 4096,
+            n_q_heads: 4,
+            head_dim: 64,
+            rope_dim: 0,
+            rope_base: 10_000.0,
+            eps: 1e-5,
+            ln_eps: 1e-6,
+            kv_heads_per_layer: vec![1],
+            sliding_window: 0,
+            is_swa: vec![false],
+            sparse_topk: 0,
+            indexer_heads: 1,
+            indexer_dim: 64,
+            ssm_heads: 1,
+            ssm_state_dim: 64,
+            ssm_inner_dim: 64,
+            ssm_conv_kernel: 4,
+            ssm_decay_min: None,
+            hc_count: 1,
+            n_experts: n_exp,
+            n_experts_used: top_k,
+            moe_latent_size: lat,
+            moe_sigmoid: true,
+            moe_norm_weights: true,
+            expert_weights_scale: 1.0,
+            router_bias_on_logits: false,
+            sqrelu_clamp: 0.0,
+            final_softcap: 0.0,
+            logit_scale: 1.0,
+            mtp_depth: 0,
+        }
+    }
+
+    /// `gdp_gate_norm_quant_q8` (one launch) matches the gate + grouped RMSNorm + `ssm_norm` chain
+    /// it replaces in `exec_gdp_tokens` (reduction order differs: 128 vs 256 threads).
+    #[test]
+    fn gdp_fused_gate_norm_matches_chain() {
+        let ctx = match std::panic::catch_unwind(|| cudarc::driver::CudaContext::new(0)) {
+            Ok(Ok(c)) => c,
+            _ => {
+                eprintln!("no CUDA device; skipping");
+                return;
+            }
+        };
+        let k = Kernels::load(&ctx).unwrap();
+        let s = k.stream().clone();
+        let mut rng = Lcg(0xabc);
+        let (nh, hv) = (8usize, 128usize);
+        let (q_k_v, gate_dim) = (3 * nh * hv, nh * hv);
+        let total = q_k_v + gate_dim;
+        for (t_n, full) in [(1usize, true), (4, true), (3, false)] {
+            let v0: Vec<f32> = (0..t_n * gate_dim).map(|_| rng.f()).collect();
+            let qkvg = s.clone_htod(&(0..t_n * total).map(|_| 2.0 * rng.f()).collect::<Vec<f32>>()).unwrap();
+            let nw_len = if full { gate_dim } else { hv };
+            let nw = s.clone_htod(&(0..nw_len).map(|_| 1.0 + 0.5 * rng.f()).collect::<Vec<f32>>()).unwrap();
+            let ones = s.clone_htod(&vec![1.0f32; hv]).unwrap();
+            let (m, eps) = (t_n as u32, 1e-5f32);
+            let mut a = s.clone_htod(&v0).unwrap();
+            k.gdp_gate_silu_mul(&mut a, &qkvg, m, total as u32, q_k_v as u32, gate_dim as u32).unwrap();
+            if full {
+                k.rms_norm_inplace(&mut a, &ones, eps, (t_n * nh) as u32, hv as u32).unwrap();
+                k.mul_rows(&mut a, &nw, m, gate_dim as u32).unwrap();
+            } else {
+                k.rms_norm_inplace(&mut a, &nw, eps, (t_n * nh) as u32, hv as u32).unwrap();
+            }
+            let mut b = s.clone_htod(&v0).unwrap();
+            k.gdp_gate_norm_quant_q8(
+                None,
+                &mut b,
+                &qkvg,
+                Some(&nw),
+                eps,
+                m,
+                nh as u32,
+                hv as u32,
+                total as u32,
+                q_k_v as u32,
+            )
+            .unwrap();
+            let (a, b) = (s.clone_dtoh(&a).unwrap(), s.clone_dtoh(&b).unwrap());
+            let amax = a.iter().fold(0.0f32, |x, v| x.max(v.abs()));
+            let d = a.iter().zip(&b).fold(0.0f32, |x, (p, q)| x.max((p - q).abs()));
+            eprintln!("gdp fused norm t_n {t_n} full {full}: max {amax:.3e} diff {d:.3e}");
+            assert!(amax > 0.1 && d <= 1e-5 * amax.max(1.0), "t_n {t_n}: diff {d}");
+        }
+    }
+
+    /// `nc_hc_write_read2_norm_f32` (post-AR hc write fused with the next readout(s) + RMSNorm)
+    /// matches `nc_hc_write` followed by `nc_hc_read_norm` (shortcut, then mixer): streams and
+    /// readout bit-identical, norms within reduction-order rounding.
+    #[test]
+    fn hc_write_read2_norm_bit_identical() {
+        let ctx = match std::panic::catch_unwind(|| cudarc::driver::CudaContext::new(0)) {
+            Ok(Ok(c)) => c,
+            _ => {
+                eprintln!("no CUDA device; skipping");
+                return;
+            }
+        };
+        let k = Kernels::load(&ctx).unwrap();
+        let s = k.stream().clone();
+        let mut rng = Lcg(0xfeed);
+        for (hc, h, rows, two) in
+            [(3usize, 2688usize, 1usize, true), (3, 4096, 4, false), (4, 1000, 3, true), (2, 512, 2, true)]
+        {
+            let mut c = cfg(h, 128, 16, 4);
+            c.hc_count = hc;
+            let mut ws = NcGpuWorkspace::allocate(&s, &c, &[], 1, 64, 0, MAX_WS_TOKENS, false).unwrap();
+            if ws.fuse.is_none() {
+                eprintln!("nc_hc_write_read2_norm_f32 missing from PTX; skipping");
+                return;
+            }
+            let rv = |rng: &mut Lcg, n: usize| -> Vec<f32> { (0..n).map(|_| rng.f()).collect() };
+            let conn = WideConn {
+                read: (0..hc).map(|j| if j == 1 { 0.0 } else { rng.f() }).collect(),
+                mix: (0..hc * hc)
+                    .map(|i| {
+                        if i % 3 == 1 {
+                            0.0
+                        } else if i == 0 {
+                            1.0
+                        } else {
+                            rng.f()
+                        }
+                    })
+                    .collect(),
+                write: (0..hc).map(|j| if j == 0 { 1.0 } else { rng.f() }).collect(),
+            };
+            let read_a: Vec<f32> = (0..hc).map(|j| if j == 0 { 1.0 } else { rng.f() }).collect();
+            let read_b: Vec<f32> = rv(&mut rng, hc);
+            let wa = s.clone_htod(&rv(&mut rng, h)).unwrap();
+            let wb = s.clone_htod(&rv(&mut rng, h)).unwrap();
+            let branch = s.clone_htod(&rv(&mut rng, rows * h)).unwrap();
+            let init: Vec<Vec<f32>> = (0..hc).map(|_| rv(&mut rng, ws.streams[0].len())).collect();
+            let mut results = Vec::new();
+            for fused in [false, true] {
+                for (st, v) in ws.streams.iter_mut().zip(&init) {
+                    s.memcpy_htod(v, st).unwrap();
+                }
+                let saved = if fused { None } else { ws.fuse.take() };
+                let next = HcNextReads { a: (read_a.as_slice(), &wa), b: two.then_some((read_b.as_slice(), &wb)) };
+                let done = hc_write_fused(&k, &s, &mut ws, &branch, &conn, Some(next), c.eps, rows, h).unwrap();
+                assert_eq!(done, fused);
+                if !fused {
+                    if two {
+                        wide_read_norm_gpu(
+                            &k,
+                            &s,
+                            &ws.streams,
+                            &read_b,
+                            &mut ws.read_buf,
+                            &mut ws.tmp,
+                            &mut ws.shortcut_buf,
+                            &wb,
+                            c.eps,
+                            rows,
+                            h,
+                        )
+                        .unwrap();
+                    }
+                    wide_read_norm_gpu(
+                        &k,
+                        &s,
+                        &ws.streams,
+                        &read_a,
+                        &mut ws.read_buf,
+                        &mut ws.tmp,
+                        &mut ws.normed,
+                        &wa,
+                        c.eps,
+                        rows,
+                        h,
+                    )
+                    .unwrap();
+                    ws.fuse = saved;
+                }
+                let n = rows * h;
+                let mut out: Vec<Vec<f32>> =
+                    ws.streams.iter().map(|st| s.clone_dtoh(&st.slice(0..n)).unwrap()).collect();
+                out.push(s.clone_dtoh(&ws.normed.slice(0..n)).unwrap());
+                out.push(s.clone_dtoh(&ws.read_buf.slice(0..n)).unwrap());
+                if two {
+                    out.push(s.clone_dtoh(&ws.shortcut_buf.slice(0..n)).unwrap());
+                }
+                results.push(out);
+            }
+            for (bi, (a, b)) in results[0].iter().zip(&results[1]).enumerate() {
+                if bi != hc && bi != hc + 2 {
+                    // Streams and the readout itself are element-wise: bit-identical.
+                    let bad = a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                    assert_eq!(bad, 0, "hc {hc} h {h} rows {rows}: buffer {bi} differs in {bad} elements");
+                } else {
+                    // Norm outputs: only the sum-of-squares reduction order differs.
+                    let d = a.iter().zip(b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs() / x.abs().max(1e-3)));
+                    assert!(d < 1e-5, "hc {hc} h {h} rows {rows}: buffer {bi} rel diff {d}");
+                }
+            }
+            eprintln!("hc {hc} h {h} rows {rows} two {two}: streams bit-identical, norms within 1e-5");
+        }
+    }
+
+    /// The decode AR fold (`[latent | shared]` in one all-reduce + replicated `latent_up`) gives
+    /// the same reduced FFN output as the 2-AR row-parallel path, identical on every rank.
+    /// Two ranks on one device (`NC_TEST_GPU`, default 0); skips without a CUDA device.
+    #[test]
+    fn moe_ar_fold_matches_two_ar_path() {
+        if !matches!(std::panic::catch_unwind(|| cudarc::driver::CudaContext::new(0)), Ok(Ok(_))) {
+            eprintln!("no CUDA device; skipping");
+            return;
+        }
+        let dev: usize = std::env::var("NC_TEST_GPU").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let world = 2usize;
+        let grp = TpGroup::new(&[dev; 2]).unwrap();
+        let (h, lat, n_exp, top_k, exp_ff, sh_ff) = (256usize, 128usize, 16usize, 4usize, 128usize, 256usize);
+        let c = cfg(h, lat, n_exp, top_k);
+        let mut rng = Lcg(0x5eed);
+        let router_raw = q8(&mut rng, h, n_exp, 0.02);
+        let ld_raw = q8(&mut rng, h, lat, 0.01);
+        let lu_raw = q8(&mut rng, lat, h, 0.01);
+        let norm_host: Vec<f32> = (0..lat).map(|_| 1.0 + 0.2 * rng.f()).collect();
+        let exp_raw: Vec<(Vec<u8>, Vec<u8>)> =
+            (0..n_exp).map(|_| (q8(&mut rng, lat, exp_ff, 0.01), q8(&mut rng, exp_ff, lat, 0.01))).collect();
+        let sh_raw: Vec<(Vec<u8>, Vec<u8>)> =
+            (0..world).map(|_| (q8(&mut rng, h, sh_ff / world, 0.01), q8(&mut rng, sh_ff / world, h, 0.01))).collect();
+        let per = n_exp / world;
+        let lsh = lat / world;
+        let mk = |gi: usize, s: &Arc<CudaStream>| -> NcFfn {
+            let qw = |raw: &[u8], n_in: usize, n_out: usize| {
+                QuantWeight::from_raw_slice(GgmlType::Q8_0, raw, n_in, n_out, s, IsqMode::None).unwrap()
+            };
+            let up: Vec<QuantWeight> = (0..per).map(|e| qw(&exp_raw[gi * per + e].0, lat, exp_ff)).collect();
+            let down: Vec<QuantWeight> = (0..per).map(|e| qw(&exp_raw[gi * per + e].1, exp_ff, lat)).collect();
+            let up_ptrs_dev = s.clone_htod(&up.iter().map(|w| dev_addr_u8(s, &w.bytes)).collect::<Vec<_>>()).unwrap();
+            let down_ptrs_dev =
+                s.clone_htod(&down.iter().map(|w| dev_addr_u8(s, &w.bytes)).collect::<Vec<_>>()).unwrap();
+            crate::moe::GroupedMoe::for_stream(s).unwrap();
+            NcFfn::Moe {
+                hc_moe_read: None,
+                pre_exp_norm: None,
+                router: qw(&router_raw, h, n_exp),
+                router_bias: None,
+                router_bias_dev: None,
+                latent_down: Some(qw(&ld_raw, h, lat)),
+                routed_norm: Some(s.clone_htod(&norm_host).unwrap()),
+                latent_up_sh: Some(qw(&q8_cols(&lu_raw, lat, h, gi * lsh, lsh), lsh, h)),
+                latent_up_full: Some(qw(&lu_raw, lat, h)),
+                latent_col_start: gi * lsh,
+                latent_col_count: lsh,
+                experts: NcExperts::Sharded {
+                    exp_start: gi * per,
+                    gate: None,
+                    up,
+                    down,
+                    gate_ptrs_dev: None,
+                    up_ptrs_dev,
+                    down_ptrs_dev,
+                    gate_ty: GgmlType::Q8_0,
+                    up_ty: GgmlType::Q8_0,
+                    down_ty: GgmlType::Q8_0,
+                },
+                shared: Some((None, qw(&sh_raw[gi].0, h, sh_ff / world), qw(&sh_raw[gi].1, sh_ff / world, h))),
+                act_kind: 2,
+            }
+        };
+        let mut ffns: Vec<NcFfn> = (0..world).map(|gi| mk(gi, &grp.streams[gi])).collect();
+        let mut wss: Vec<NcGpuWorkspace> = (0..world)
+            .map(|gi| NcGpuWorkspace::allocate(&grp.streams[gi], &c, &[], world, 64, 0, MAX_WS_TOKENS, false).unwrap())
+            .collect();
+        let d_cells: Vec<SyncCell> = (0..world)
+            .map(|gi| SyncCell::new(grp.streams[gi].alloc_zeros::<f32>(MAX_WS_TOKENS * h).unwrap()))
+            .collect();
+        let lat_cells: Vec<SyncCell> = (0..world)
+            .map(|gi| SyncCell::new(grp.streams[gi].alloc_zeros::<f32>(MAX_WS_TOKENS * (lat.max(h) + h)).unwrap()))
+            .collect();
+        let barrier = std::sync::Barrier::new(world);
+        for t_n in [1usize, 3, 8] {
+            let x_host: Vec<f32> = (0..t_n * h).map(|_| rng.f()).collect();
+            let mut outs: Vec<Vec<Vec<f32>>> = Vec::new();
+            for fold in [false, true] {
+                let mut saved = Vec::new();
+                if !fold {
+                    for f in ffns.iter_mut() {
+                        if let NcFfn::Moe { latent_up_full, .. } = f {
+                            saved.push(latent_up_full.take());
+                        }
+                    }
+                }
+                let res: Vec<(bool, Vec<f32>)> = std::thread::scope(|sc| {
+                    let hs: Vec<_> = wss
+                        .iter_mut()
+                        .zip(ffns.iter())
+                        .enumerate()
+                        .map(|(gi, (ws, ffn))| {
+                            let (k, s, events) = (&grp.kernels[gi], &grp.streams[gi], &*grp.events);
+                            let (c, d_cells, lat_cells, barrier, x_host) =
+                                (&c, &d_cells, &lat_cells, &barrier, &x_host);
+                            sc.spawn(move || {
+                                s.memcpy_htod(x_host, &mut ws.normed.slice_mut(0..t_n * h)).unwrap();
+                                let d_part = unsafe { &mut *d_cells[gi].get() };
+                                let reduced = exec_ffn_shard(
+                                    gi,
+                                    world,
+                                    k,
+                                    s,
+                                    events,
+                                    c,
+                                    ffn,
+                                    &ws.normed,
+                                    &ws.normed,
+                                    d_part,
+                                    lat_cells,
+                                    &mut ws.acc,
+                                    &mut ws.recv,
+                                    &mut ws.ffn_inter,
+                                    &mut ws.ffn_up,
+                                    &mut ws.moe_r_logits,
+                                    &mut ws.moe_z_lat,
+                                    &mut ws.moe_z_lat_act,
+                                    &mut ws.moe_top_ids,
+                                    &mut ws.moe_top_w,
+                                    &mut ws.moe_exp_counts,
+                                    &mut ws.moe_exp_pairs,
+                                    &mut ws.moe_active,
+                                    &mut ws.moe_n_active,
+                                    &mut ws.moe_inter,
+                                    &mut ws.moe_inter_act,
+                                    &mut ws.moe_lat_slice,
+                                    &mut ws.moe_routed_part,
+                                    &mut ws.act_a,
+                                    &mut ws.act_b,
+                                    barrier,
+                                    t_n,
+                                    false,
+                                )
+                                .unwrap();
+                                if !reduced {
+                                    all_reduce_coop(
+                                        gi,
+                                        world,
+                                        k,
+                                        s,
+                                        events,
+                                        d_cells,
+                                        &mut ws.acc,
+                                        &mut ws.recv,
+                                        (t_n * h) as u32,
+                                        barrier,
+                                    )
+                                    .unwrap();
+                                }
+                                let d = unsafe { &*d_cells[gi].get() };
+                                let out = s.clone_dtoh(&d.slice(0..t_n * h)).unwrap();
+                                (reduced, out)
+                            })
+                        })
+                        .collect();
+                    hs.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                assert!(res.iter().all(|r| r.0 == fold), "t_n {t_n}: fold flag {fold} not honored");
+                assert!(res[1].1 == res[0].1, "t_n {t_n} fold {fold}: ranks differ");
+                outs.push(res.into_iter().map(|r| r.1).collect());
+                if !fold {
+                    for (f, lu) in ffns.iter_mut().zip(saved) {
+                        if let NcFfn::Moe { latent_up_full, .. } = f {
+                            *latent_up_full = lu;
+                        }
+                    }
+                }
+            }
+            let (a, b) = (&outs[0][0], &outs[1][0]);
+            let amax = a.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let dmax = a.iter().zip(b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+            eprintln!("t_n {t_n}: |d| max {amax:.4e}, fold vs 2-AR max diff {dmax:.3e}");
+            assert!(amax > 1e-4 && amax.is_finite(), "degenerate output");
+            assert!(dmax <= 2e-2 * amax, "t_n {t_n}: fold diverges ({dmax} vs max {amax})");
         }
     }
 }
