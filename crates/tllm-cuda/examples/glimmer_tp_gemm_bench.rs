@@ -42,6 +42,98 @@ fn main() -> Result<()> {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (seed >> 33) as u32
     };
+    if std::env::var("DFLASH_ATTN").is_ok_and(|v| v == "1") {
+        use cudarc::driver::DevicePtr;
+        let (nq, nkv, hd, win) = (32usize, 8usize, 128usize, 2048usize);
+        let per = nkv * hd;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let max_kv = win + 32;
+        let kh: Vec<f32> = (0..max_kv * per).map(|_| (rnd() % 2001) as f32 * 1e-3 - 1.0).collect();
+        let vh: Vec<f32> = (0..max_kv * per).map(|_| (rnd() % 2001) as f32 * 1e-3 - 1.0).collect();
+        let kd = s.clone_htod(&kh)?;
+        let vd = s.clone_htod(&vh)?;
+        let (kp, vp) = {
+            let (a, _ga) = kd.device_ptr(&s);
+            let (b, _gb) = vd.device_ptr(&s);
+            (a, b)
+        };
+        let k_base_d = s.clone_htod(&[kp])?;
+        let v_base_d = s.clone_htod(&[vp])?;
+        for &ctx_len in &[300usize, 2048] {
+            for &blk in &[2usize, 4, 8, 16] {
+                let qh: Vec<f32> = (0..blk * nq * hd).map(|_| (rnd() % 2001) as f32 * 1e-3 - 1.0).collect();
+                let qd = s.clone_htod(&qh)?;
+                let kv_n = ctx_len + blk;
+                let starts: Vec<usize> = (0..blk).map(|i| (ctx_len + i).saturating_sub(win - 1)).collect();
+                let pos_h: Vec<u32> = starts.iter().map(|&st| (kv_n - 1 - st) as u32).collect();
+                let kptrs_h: Vec<u64> = starts.iter().map(|&st| kp + (st * per * 4) as u64).collect();
+                let vptrs_h: Vec<u64> = starts.iter().map(|&st| vp + (st * per * 4) as u64).collect();
+                let pos_d = s.clone_htod(&pos_h)?;
+                let kptrs_d = s.clone_htod(&kptrs_h)?;
+                let vptrs_d = s.clone_htod(&vptrs_h)?;
+                let mut meta_h = Vec::with_capacity(blk + 1);
+                meta_h.push(kv_n as u32);
+                for &st in &starts {
+                    meta_h.push(st as u32);
+                }
+                let meta_d = s.clone_htod(&meta_h)?;
+                let mut out_ref = s.alloc_zeros::<f32>(blk * nq * hd)?;
+                let mut out_new = s.alloc_zeros::<f32>(blk * nq * hd)?;
+                let iters = 20usize;
+                let mut best_old = f64::MAX;
+                let mut best_new = f64::MAX;
+                for _ in 0..trials {
+                    s.synchronize()?;
+                    let t = Instant::now();
+                    for _ in 0..iters {
+                        k.attn_decode_batched(
+                            &mut out_ref,
+                            &qd,
+                            &kptrs_d,
+                            &vptrs_d,
+                            &pos_d,
+                            blk as u32,
+                            nq as u32,
+                            nkv as u32,
+                            hd as u32,
+                            scale,
+                            0,
+                        )?;
+                    }
+                    s.synchronize()?;
+                    best_old = best_old.min(t.elapsed().as_secs_f64() * 1e3 / iters as f64);
+
+                    let t = Instant::now();
+                    for _ in 0..iters {
+                        mv.dflash_attn(
+                            &s,
+                            &mut out_new,
+                            &qd,
+                            &k_base_d,
+                            &v_base_d,
+                            &meta_d,
+                            blk as u32,
+                            nkv as u32,
+                            scale,
+                        )?;
+                    }
+                    s.synchronize()?;
+                    best_new = best_new.min(t.elapsed().as_secs_f64() * 1e3 / iters as f64);
+                }
+                let r_h = s.clone_dtoh(&out_ref)?;
+                let n_h = s.clone_dtoh(&out_new)?;
+                let err = r_h.iter().zip(&n_h).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+                println!(
+                    "dflash_attn ctx={ctx_len:<4} blk={blk:<2}: old {best_old:.4} ms (x5={:.2} ms) | new {best_new:.4} ms (x5={:.2} ms) | speedup {:.1}x | err {err:.2e}",
+                    best_old * 5.0,
+                    best_new * 5.0,
+                    best_old / best_new.max(1e-6),
+                );
+            }
+        }
+        return Ok(());
+    }
+
     let variants: Vec<usize> = (0..GlimMmvq::NAMES.len()).collect();
     // per m: [prod, best mmvq] summed over the layer shapes (lm head excluded)
     let mut layer_sum: Vec<(u32, f64, f64)> = ms.iter().map(|&m| (m, 0.0, 0.0)).collect();
