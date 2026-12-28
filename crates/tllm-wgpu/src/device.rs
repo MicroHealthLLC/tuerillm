@@ -286,7 +286,8 @@ pub fn estimate_vram_bytes(
     device_type: WgpuDeviceKind,
     max_buffer_size: u64,
 ) -> (u64, bool) {
-    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
     let n = name.to_ascii_lowercase();
     let unified = vendor == GpuVendor::Apple
         || device_type == WgpuDeviceKind::IntegratedGpu
@@ -294,11 +295,17 @@ pub fn estimate_vram_bytes(
         || n.contains("8060s")
         || n.contains("8050s")
         || n.contains("lunar lake")
-        || n.contains("140v");
+        || n.contains("140v")
+        || n.contains("130v");
 
     // Known discrete desktop/workstation VRAM sizes (GB).
     let named_gib: Option<u64> = if vendor == GpuVendor::Amd {
-        if n.contains("ai pro r9700") || n.contains("w7900") {
+        if n.contains("ai pro r9700")
+            || n.contains("w7900")
+            || n.contains("w6800x")
+            || n.contains("w6900x")
+            || n.contains("vega ii")
+        {
             Some(32)
         } else if n.contains("7900 xtx") {
             Some(24)
@@ -314,7 +321,13 @@ pub fn estimate_vram_bytes(
             Some(16)
         } else if n.contains("7700 xt") || n.contains("6700") {
             Some(12)
-        } else if n.contains("7600") || n.contains("6600") {
+        } else if n.contains("7600")
+            || n.contains("6600")
+            || n.contains("5700 xt")
+            || n.contains("vega 64")
+            || n.contains("vega 56")
+            || n.contains("rx 580")
+        {
             Some(8)
         } else {
             None
@@ -343,10 +356,11 @@ pub fn estimate_vram_bytes(
         return (gib * GIB, unified);
     }
 
-    // Fall back to `max_buffer_size` (on Metal, macOS exposes ~66-75% of unified RAM as max buffer/recommended working set;
-    // on Vulkan/DX12, many drivers report 2-4 GiB max single buffer while having >= 4-8 GiB VRAM).
+    // Fall back to `max_buffer_size` (on Metal, macOS exposes ~66-75% of unified RAM as max buffer /
+    // recommended working set for Apple Silicon, and ~1.5 GiB for Intel Mac iGPUs — preserve that
+    // directly instead of over-clamping small iGPUs up to 2 GiB).
     let est =
-        if unified { max_buffer_size.clamp(2 * GIB, 192 * GIB) } else { max_buffer_size.clamp(2 * GIB, 64 * GIB) };
+        if unified { max_buffer_size.clamp(512 * MIB, 192 * GIB) } else { max_buffer_size.clamp(512 * MIB, 64 * GIB) };
     (est, unified)
 }
 
@@ -529,6 +543,90 @@ mod tests {
             estimate_vram_bytes(GpuVendor::Apple, "Apple M4 Max", WgpuDeviceKind::IntegratedGpu, 48 * GIB);
         assert_eq!(vram_m4, 48 * GIB);
         assert!(unified_m4);
+
+        // Intel Mac integrated GPU reporting ~1.5 GiB must not be over-clamped to 2 GiB.
+        let one_half_gib = GIB + GIB / 2;
+        let (vram_uhd, unified_uhd) = estimate_vram_bytes(
+            GpuVendor::Intel,
+            "Intel(R) UHD Graphics 630",
+            WgpuDeviceKind::IntegratedGpu,
+            one_half_gib,
+        );
+        assert_eq!(vram_uhd, one_half_gib);
+        assert!(unified_uhd);
+
+        // Intel Mac AMD Radeon Pro discrete GPU uses sane discrete VRAM budget.
+        let (vram_pro, unified_pro) =
+            estimate_vram_bytes(GpuVendor::Amd, "AMD Radeon Pro 5500M", WgpuDeviceKind::DiscreteGpu, 4 * GIB);
+        assert_eq!(vram_pro, 4 * GIB);
+        assert!(!unified_pro);
+        let (vram_w6800x, unified_w6800x) =
+            estimate_vram_bytes(GpuVendor::Amd, "AMD Radeon Pro W6800X", WgpuDeviceKind::DiscreteGpu, 4 * GIB);
+        assert_eq!(vram_w6800x, 32 * GIB);
+        assert!(!unified_w6800x);
+    }
+
+    #[test]
+    fn intel_macos_selects_amd_discrete_over_intel_igpu_and_apple_metal_wins() {
+        let mk = |index, name: &str, vendor, backend, device_type, bw, vram| WgpuAdapterInfo {
+            index,
+            name: name.to_string(),
+            vendor,
+            vendor_id: 0,
+            device_id: 0,
+            backend,
+            device_type,
+            driver: String::new(),
+            driver_info: String::new(),
+            max_buffer_size: vram,
+            max_storage_buffer_binding_size: 1 << 30,
+            estimated_vram_bytes: vram,
+            estimated_bandwidth_gbs: bw,
+            unified_memory: vendor == GpuVendor::Apple || device_type == WgpuDeviceKind::IntegratedGpu,
+        };
+        let intel_mac = vec![
+            mk(
+                0,
+                "Intel(R) UHD Graphics 630",
+                GpuVendor::Intel,
+                WgpuBackendKind::Metal,
+                WgpuDeviceKind::IntegratedGpu,
+                80.0,
+                1536 << 20,
+            ),
+            mk(
+                1,
+                "AMD Radeon Pro 5500M",
+                GpuVendor::Amd,
+                WgpuBackendKind::Metal,
+                WgpuDeviceKind::DiscreteGpu,
+                448.0,
+                4 << 30,
+            ),
+        ];
+        assert_eq!(select_best_adapter(&intel_mac, None), Some(1));
+
+        let apple_mac = vec![
+            mk(
+                0,
+                "Apple M4 Pro",
+                GpuVendor::Apple,
+                WgpuBackendKind::Metal,
+                WgpuDeviceKind::IntegratedGpu,
+                273.0,
+                18 << 30,
+            ),
+            mk(
+                1,
+                "Virtual GPU",
+                GpuVendor::Other(0),
+                WgpuBackendKind::Metal,
+                WgpuDeviceKind::VirtualGpu,
+                50.0,
+                2 << 30,
+            ),
+        ];
+        assert_eq!(select_best_adapter(&apple_mac, None), Some(0));
     }
 
     #[test]

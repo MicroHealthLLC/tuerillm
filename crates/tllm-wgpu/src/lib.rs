@@ -5,6 +5,7 @@
 //! Linux (`x86_64`/`aarch64`), macOS (Apple Silicon `aarch64`), and Windows (`x86_64`).
 
 pub mod backend;
+pub mod config;
 pub mod cpu;
 pub mod device;
 pub mod shaders;
@@ -15,9 +16,8 @@ use anyhow::Result;
 use tllm_core::engine::Backend;
 
 pub use backend::WgpuBackend;
-pub use cpu::{
-    plan_tiered_placement, CpuGgufBackend, DesktopModelConfig, TensorPlacement, Tier, TieredBudget, TieredPlan,
-};
+pub use config::{is_supported_architecture, ActKind, DesktopModelConfig, Family, MoeGating, NormKind, RopeKind};
+pub use cpu::{plan_tiered_placement, CpuGgufBackend, TensorPlacement, Tier, TieredBudget, TieredPlan};
 pub use device::{
     apple_silicon_bandwidth_gbs, estimate_bandwidth_gbs, estimate_vram_bytes, probe_adapters, select_best_adapter,
     GpuVendor, WgpuAdapterInfo, WgpuBackendKind, WgpuDeviceKind,

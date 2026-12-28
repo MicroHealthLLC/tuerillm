@@ -4,8 +4,8 @@
 //! GPUs and Apple Silicon unified-memory systems never suffer F32 weight bloat:
 //! - `RMS_NORM_WGSL`: parallel `workgroup_size(256)` RMSNorm.
 //! - `MATVEC_F32_WGSL` & `MATVEC_F16_WGSL`: FP32 and packed FP16 matrix-vector / small-batch matmul.
-//! - `MATVEC_Q8_0_WGSL` & `MATVEC_Q4_K_WGSL`: in-register quantized GGUF matmul directly on raw
-//!   packed GGUF bytes (`34 B / 32 weights` and `144 B / 256 weights`).
+//! - `MATVEC_Q8_0_WGSL`, `MATVEC_Q4_K_WGSL`, `MATVEC_Q6_K_WGSL`, & `MATVEC_MXFP4_WGSL`:
+//!   in-register quantized GGUF matmul directly on raw packed GGUF bytes.
 //! - `SILU_MUL_WGSL` & `GELU_MUL_WGSL`: fused SwiGLU / GeGLU elementwise activations.
 //! - `ROPE_WGSL`: interleaved (`neox == 0`) and NEOX (`neox == 1`) rotary position embeddings.
 
@@ -391,6 +391,209 @@ fn main(
 }
 "#;
 
+/// Packed GGUF `Q6_K` matrix-vector / small-batch matmul directly on raw 210-byte super-blocks
+/// (`ql[128]`, `qh[64]`, `scales[16] i8`, `f16 d` -> 256 weights). Exact match to `tllm_core::ops::dequant_q6_k`.
+pub const MATVEC_Q6_K_WGSL: &str = r#"
+struct Params {
+    n_in: u32,
+    n_out: u32,
+    n_rows: u32,
+    _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w_u32: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+var<workgroup> smem: array<f32, 64>;
+
+fn load_u8(byte_off: u32) -> u32 {
+    let word = w_u32[byte_off >> 2u];
+    return (word >> ((byte_off & 3u) * 8u)) & 0xffu;
+}
+
+fn load_u16(byte_off: u32) -> u32 {
+    return load_u8(byte_off) | (load_u8(byte_off + 1u) << 8u);
+}
+
+fn sign_ext_i8(b: u32) -> f32 {
+    let s = select(i32(b), i32(b) - 256, b >= 128u);
+    return f32(s);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let o = wg.x;
+    let r = wg.y;
+    if (o >= params.n_out || r >= params.n_rows) {
+        return;
+    }
+    let tid = lid.x;
+    let n_in = params.n_in;
+    let n_sb = n_in / 256u;
+    let row_bytes = n_sb * 210u;
+    let row_base = o * row_bytes;
+    let x_base = r * n_in;
+
+    var acc: f32 = 0.0;
+    var sb: u32 = tid;
+    while (sb < n_sb) {
+        let b_off = row_base + sb * 210u;
+        let d = unpack2x16float(load_u16(b_off + 208u)).x;
+        let x_sb = x_base + sb * 256u;
+
+        for (var half_idx: u32 = 0u; half_idx < 2u; half_idx = half_idx + 1u) {
+            let ql_off = b_off + half_idx * 64u;
+            let qh_off = b_off + 128u + half_idx * 32u;
+            let sc_off = b_off + 192u + half_idx * 8u;
+            let x_half = x_sb + half_idx * 128u;
+            var hsum: f32 = 0.0;
+
+            for (var l: u32 = 0u; l < 32u; l = l + 1u) {
+                let is_idx = l >> 4u;
+                let ql0 = load_u8(ql_off + l);
+                let ql32 = load_u8(ql_off + l + 32u);
+                let qh_l = load_u8(qh_off + l);
+
+                let q1 = f32(i32((ql0 & 0x0fu) | ((qh_l & 3u) << 4u)) - 32);
+                let q2 = f32(i32((ql32 & 0x0fu) | (((qh_l >> 2u) & 3u) << 4u)) - 32);
+                let q3 = f32(i32((ql0 >> 4u) | (((qh_l >> 4u) & 3u) << 4u)) - 32);
+                let q4 = f32(i32((ql32 >> 4u) | (((qh_l >> 6u) & 3u) << 4u)) - 32);
+
+                let s0 = sign_ext_i8(load_u8(sc_off + is_idx));
+                let s2 = sign_ext_i8(load_u8(sc_off + is_idx + 2u));
+                let s4 = sign_ext_i8(load_u8(sc_off + is_idx + 4u));
+                let s6 = sign_ext_i8(load_u8(sc_off + is_idx + 6u));
+
+                hsum = hsum
+                    + s0 * q1 * x[x_half + l]
+                    + s2 * q2 * x[x_half + l + 32u]
+                    + s4 * q3 * x[x_half + l + 64u]
+                    + s6 * q4 * x[x_half + l + 96u];
+            }
+            acc = acc + d * hsum;
+        }
+        sb = sb + 64u;
+    }
+
+    smem[tid] = acc;
+    workgroupBarrier();
+
+    var s: u32 = 32u;
+    while (s > 0u) {
+        if (tid < s) {
+            smem[tid] = smem[tid] + smem[tid + s];
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+    if (tid == 0u) {
+        out[r * params.n_out + o] = smem[0];
+    }
+}
+"#;
+
+/// Packed GGUF `MXFP4` (OCP microscaling) matrix-vector / small-batch matmul directly on raw
+/// 17-byte blocks (`u8 e8m0_scale` + `16 x u8` packed E2M1 nibbles -> 32 weights).
+/// Exact match to `tllm_core::ops::dequant_mxfp4`.
+pub const MATVEC_MXFP4_WGSL: &str = r#"
+struct Params {
+    n_in: u32,
+    n_out: u32,
+    n_rows: u32,
+    _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w_u32: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+var<workgroup> smem: array<f32, 64>;
+
+fn load_u8(byte_off: u32) -> u32 {
+    let word = w_u32[byte_off >> 2u];
+    return (word >> ((byte_off & 3u) * 8u)) & 0xffu;
+}
+
+fn e8m0_to_f32(e: u32) -> f32 {
+    if (e == 0u) {
+        return bitcast<f32>(0x00400000u);
+    }
+    return bitcast<f32>(e << 23u);
+}
+
+fn e2m1_to_f32(nib: u32) -> f32 {
+    let mag_idx = nib & 7u;
+    var mag: f32 = 0.0;
+    switch mag_idx {
+        case 1u: { mag = 0.5; }
+        case 2u: { mag = 1.0; }
+        case 3u: { mag = 1.5; }
+        case 4u: { mag = 2.0; }
+        case 5u: { mag = 3.0; }
+        case 6u: { mag = 4.0; }
+        case 7u: { mag = 6.0; }
+        default: { mag = 0.0; }
+    }
+    return select(mag, -mag, (nib & 8u) != 0u);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let o = wg.x;
+    let r = wg.y;
+    if (o >= params.n_out || r >= params.n_rows) {
+        return;
+    }
+    let tid = lid.x;
+    let n_in = params.n_in;
+    let n_blocks = n_in / 32u;
+    let row_bytes = n_blocks * 17u;
+    let row_base = o * row_bytes;
+    let x_base = r * n_in;
+
+    var acc: f32 = 0.0;
+    var blk: u32 = tid;
+    while (blk < n_blocks) {
+        let b_off = row_base + blk * 17u;
+        let d = e8m0_to_f32(load_u8(b_off));
+        let x_off = x_base + blk * 32u;
+        var bsum: f32 = 0.0;
+        for (var j: u32 = 0u; j < 16u; j = j + 1u) {
+            let qb = load_u8(b_off + 1u + j);
+            let w0 = e2m1_to_f32(qb & 0x0fu);
+            let w1 = e2m1_to_f32(qb >> 4u);
+            bsum = bsum + x[x_off + j] * w0 + x[x_off + j + 16u] * w1;
+        }
+        acc = acc + d * bsum;
+        blk = blk + 64u;
+    }
+
+    smem[tid] = acc;
+    workgroupBarrier();
+
+    var s: u32 = 32u;
+    while (s > 0u) {
+        if (tid < s) {
+            smem[tid] = smem[tid] + smem[tid + s];
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+    if (tid == 0u) {
+        out[r * params.n_out + o] = smem[0];
+    }
+}
+"#;
+
 /// Fused SwiGLU elementwise activation: `out[i] = silu(gate[i]) * up[i]`.
 pub const SILU_MUL_WGSL: &str = r#"
 struct Params {
@@ -545,6 +748,8 @@ pub struct WgpuComputePipelines {
     matvec_f16: wgpu::ComputePipeline,
     matvec_q8_0: wgpu::ComputePipeline,
     matvec_q4_k: wgpu::ComputePipeline,
+    matvec_q6_k: wgpu::ComputePipeline,
+    matvec_mxfp4: wgpu::ComputePipeline,
     silu_mul: wgpu::ComputePipeline,
     gelu_mul: wgpu::ComputePipeline,
     rope: wgpu::ComputePipeline,
@@ -612,6 +817,8 @@ impl WgpuComputePipelines {
             matvec_f16: make("matvec_f16", MATVEC_F16_WGSL, &layout_ro_ro_rw),
             matvec_q8_0: make("matvec_q8_0", MATVEC_Q8_0_WGSL, &layout_ro_ro_rw),
             matvec_q4_k: make("matvec_q4_k", MATVEC_Q4_K_WGSL, &layout_ro_ro_rw),
+            matvec_q6_k: make("matvec_q6_k", MATVEC_Q6_K_WGSL, &layout_ro_ro_rw),
+            matvec_mxfp4: make("matvec_mxfp4", MATVEC_MXFP4_WGSL, &layout_ro_ro_rw),
             silu_mul: make("silu_mul", SILU_MUL_WGSL, &layout_ro_ro_rw),
             gelu_mul: make("gelu_mul", GELU_MUL_WGSL, &layout_ro_ro_rw),
             rope: make("rope", ROPE_WGSL, &layout_rw_ro_ro),
@@ -638,6 +845,8 @@ impl WgpuComputePipelines {
             tllm_gguf::GgmlType::F16 => &self.matvec_f16,
             tllm_gguf::GgmlType::Q8_0 => &self.matvec_q8_0,
             tllm_gguf::GgmlType::Q4K => &self.matvec_q4_k,
+            tllm_gguf::GgmlType::Q6K => &self.matvec_q6_k,
+            tllm_gguf::GgmlType::MXFP4 => &self.matvec_mxfp4,
             other => anyhow::bail!("no WGSL matvec kernel for {:?}", other),
         };
         let params = MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: n_rows as u32, _pad: 0 };
@@ -875,7 +1084,12 @@ pub fn upload_packed_weight(device: &wgpu::Device, label: &str, bytes: &[u8]) ->
 pub fn has_wgsl_matvec(ty: tllm_gguf::GgmlType) -> bool {
     matches!(
         ty,
-        tllm_gguf::GgmlType::F32 | tllm_gguf::GgmlType::F16 | tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::Q4K
+        tllm_gguf::GgmlType::F32
+            | tllm_gguf::GgmlType::F16
+            | tllm_gguf::GgmlType::Q8_0
+            | tllm_gguf::GgmlType::Q4K
+            | tllm_gguf::GgmlType::Q6K
+            | tllm_gguf::GgmlType::MXFP4
     )
 }
 
@@ -927,6 +1141,8 @@ mod tests {
             ("MATVEC_F16_WGSL", MATVEC_F16_WGSL),
             ("MATVEC_Q8_0_WGSL", MATVEC_Q8_0_WGSL),
             ("MATVEC_Q4_K_WGSL", MATVEC_Q4_K_WGSL),
+            ("MATVEC_Q6_K_WGSL", MATVEC_Q6_K_WGSL),
+            ("MATVEC_MXFP4_WGSL", MATVEC_MXFP4_WGSL),
             ("SILU_MUL_WGSL", SILU_MUL_WGSL),
             ("GELU_MUL_WGSL", GELU_MUL_WGSL),
             ("ROPE_WGSL", ROPE_WGSL),
@@ -989,7 +1205,55 @@ mod tests {
             assert!((gpu_q4k[o] - cpu_dot).abs() < 1e-3, "q4_k mismatch row {o}: gpu={} cpu={cpu_dot}", gpu_q4k[o]);
         }
 
-        // 4. SiLU mul
+        // 4. Q6_K matvec (synthetic 210-byte super-blocks compared directly to `dequant_q6_k`).
+        let mut q6k_bytes = vec![0u8; n_out * (n_in / 256) * 210];
+        for o in 0..n_out {
+            let b_off = o * 210;
+            for j in 0..128 {
+                q6k_bytes[b_off + j] = ((o * 37 + j * 13) & 0xff) as u8;
+            }
+            for j in 0..64 {
+                q6k_bytes[b_off + 128 + j] = ((o * 19 + j * 29) & 0xff) as u8;
+            }
+            for j in 0..16 {
+                q6k_bytes[b_off + 192 + j] = (((o * 7 + j * 5) % 15) as i8 - 7) as u8;
+            }
+            let d = half::f16::from_f32(0.05 + o as f32 * 0.01).to_le_bytes();
+            q6k_bytes[b_off + 208] = d[0];
+            q6k_bytes[b_off + 209] = d[1];
+        }
+        let q6k_buf = upload_packed_weight(&device, "test_q6k", &q6k_bytes);
+        let gpu_q6k =
+            pipes.matmul_packed(&device, &queue, tllm_gguf::GgmlType::Q6K, &q6k_buf, &x_vec, n_in, n_out, 1).unwrap();
+        for o in 0..n_out {
+            let row_bytes = n_in / 256 * 210;
+            tllm_core::ops::dequant_q6_k(&q6k_bytes[o * row_bytes..(o + 1) * row_bytes], &mut row_deq);
+            let cpu_dot: f32 = row_deq.iter().zip(&x_vec).map(|(a, b)| a * b).sum();
+            assert!((gpu_q6k[o] - cpu_dot).abs() < 1e-3, "q6_k mismatch row {o}: gpu={} cpu={cpu_dot}", gpu_q6k[o]);
+        }
+
+        // 5. MXFP4 matvec (synthetic 17-byte blocks compared directly to `dequant_mxfp4`).
+        let mut mx_bytes = vec![0u8; n_out * (n_in / 32) * 17];
+        for o in 0..n_out {
+            for blk in 0..(n_in / 32) {
+                let b_off = (o * (n_in / 32) + blk) * 17;
+                mx_bytes[b_off] = (124 + (o + blk) % 6) as u8; // E8M0 scale around 2^-3..2^2
+                for j in 0..16 {
+                    mx_bytes[b_off + 1 + j] = (((o * 11 + blk * 7 + j * 3) & 0xff) ^ 0x5a) as u8;
+                }
+            }
+        }
+        let mx_buf = upload_packed_weight(&device, "test_mxfp4", &mx_bytes);
+        let gpu_mx =
+            pipes.matmul_packed(&device, &queue, tllm_gguf::GgmlType::MXFP4, &mx_buf, &x_vec, n_in, n_out, 1).unwrap();
+        for o in 0..n_out {
+            let row_bytes = n_in / 32 * 17;
+            tllm_core::ops::dequant_mxfp4(&mx_bytes[o * row_bytes..(o + 1) * row_bytes], &mut row_deq);
+            let cpu_dot: f32 = row_deq.iter().zip(&x_vec).map(|(a, b)| a * b).sum();
+            assert!((gpu_mx[o] - cpu_dot).abs() < 1e-3, "mxfp4 mismatch row {o}: gpu={} cpu={cpu_dot}", gpu_mx[o]);
+        }
+
+        // 6. SiLU mul
         let gpu_silu = pipes.gated_act_mul(&device, &queue, &x, &w, false).unwrap();
         for i in 0..64 {
             let c = tllm_core::ops::silu(x[i]) * w[i];

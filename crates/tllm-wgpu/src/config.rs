@@ -1,0 +1,402 @@
+//! GGUF architecture metadata for the Desktop Mode backends.
+//!
+//! The per-architecture semantics (layer types, norm placement, RoPE flavour, MoE gating) follow
+//! llama.cpp's model graphs, which are the reference the outputs are checked against:
+//! - `lfm2moe`: `src/models/lfm2moe.cpp`, `src/models/lfm2.cpp`, `src/models/lfm-base.cpp`
+//! - `qwen35moe` / `qwen35`: `src/models/qwen35moe.cpp`, `src/models/delta-net-base.cpp`
+//! - `muse-glimmer`: `src/models/muse-glimmer.cpp`
+//! - MoE routing: `llm_graph_context::build_moe_ffn` in `src/llama-graph.cpp`
+//!
+//! (llama.cpp is MIT licensed; see `THIRD_PARTY.md`.)
+
+use anyhow::{Context, Result};
+use tllm_core::arch::{Arch, ModelKind};
+use tllm_gguf::{Gguf, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormKind {
+    RmsNorm,
+    LayerNorm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActKind {
+    Silu,
+    GeluTanh,
+    SqRelu,
+}
+
+/// RoPE pairing: `Norm` rotates adjacent pairs `(2i, 2i+1)`; `Neox` rotates `(i, i + n_rot/2)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RopeKind {
+    None,
+    Norm,
+    Neox,
+}
+
+/// MoE router gating function (`expert_gating_func` in GGUF: 1 = softmax, 2 = sigmoid).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoeGating {
+    Softmax,
+    Sigmoid,
+}
+
+/// Architecture families with a dedicated, reference-checked layer program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    /// Llama-style pre-norm transformer (llama, mistral, qwen2/3, qwen2moe/qwen3moe, ...).
+    Generic,
+    /// Liquid LFM2 / LFM2-MoE: gated short-convolution + GQA attention hybrid.
+    Lfm2,
+    /// Qwen3.5 / Qwen3.6 (`qwen35`, `qwen35moe`): Gated DeltaNet + gated full attention hybrid.
+    Qwen35,
+    /// Meta Muse-Glimmer: dense, gated attention, sandwich norms, SWA (RoPE) / global (NoPE).
+    MuseGlimmer,
+}
+
+impl Family {
+    pub fn from_arch(arch: &str) -> Self {
+        match arch {
+            "lfm2" | "lfm2moe" => Self::Lfm2,
+            "qwen35" | "qwen35moe" => Self::Qwen35,
+            "muse-glimmer" | "muse_glimmer" => Self::MuseGlimmer,
+            _ => Self::Generic,
+        }
+    }
+}
+
+/// GGUF architectures whose full forward pass is implemented by the Desktop Mode backends.
+///
+/// Anything else is refused at load time with an actionable error instead of producing garbage.
+pub fn is_supported_architecture(arch: &str) -> bool {
+    matches!(
+        arch,
+        "llama"
+            | "mistral"
+            | "qwen2"
+            | "qwen3"
+            | "qwen2moe"
+            | "qwen3moe"
+            | "lfm2"
+            | "lfm2moe"
+            | "qwen35"
+            | "qwen35moe"
+            | "muse-glimmer"
+            | "muse_glimmer"
+    )
+}
+
+/// Architecture metadata extracted from GGUF headers.
+#[derive(Debug, Clone)]
+pub struct DesktopModelConfig {
+    pub arch_raw: String,
+    pub arch: Arch,
+    pub family: Family,
+    pub kind: ModelKind,
+    pub hidden: usize,
+    /// Executed decoder layers (excludes trailing MTP / NextN blocks).
+    pub n_layers: usize,
+    pub n_q_heads: usize,
+    /// Max KV heads over attention layers (per-layer values in [`Self::n_kv_heads_per_layer`]).
+    pub n_kv_heads: usize,
+    pub n_kv_heads_per_layer: Vec<usize>,
+    pub head_dim: usize,
+    pub v_head_dim: usize,
+    pub rope_dim: usize,
+    pub rope_kind: RopeKind,
+    pub rope_neox: bool,
+    pub rope_base: f64,
+    pub rope_base_swa: f64,
+    /// Per layer: whether RoPE is applied (Muse-Glimmer global layers are NoPE).
+    pub has_rope: Vec<bool>,
+    pub n_ff: usize,
+    pub vocab: usize,
+    pub max_context: usize,
+    pub eps: f32,
+    /// Epsilon of post-attention / post-FFN sandwich norms (Muse-Glimmer: `1e-8`).
+    pub post_norm_eps: f32,
+    pub norm_kind: NormKind,
+    pub act_kind: ActKind,
+    pub scale_embd_sqrt: bool,
+    /// Unweighted RMSNorm of token embeddings before layer 0 (Muse-Glimmer).
+    pub embd_rms_norm: bool,
+    pub attn_scale: f32,
+    pub attn_softcap: f32,
+    pub final_softcap: f32,
+    pub logit_scale: f32,
+    pub sliding_window: usize,
+    pub is_swa: Vec<bool>,
+    /// Per layer: recurrent mixer (LFM2 short-conv or Qwen3.5 Gated DeltaNet) instead of attention.
+    pub is_recurrent: Vec<bool>,
+    pub n_experts: usize,
+    pub n_experts_used: usize,
+    pub moe_norm_weights: bool,
+    pub moe_gating: MoeGating,
+    /// Kept for API compatibility: `moe_gating == Sigmoid`.
+    pub moe_sigmoid: bool,
+    pub expert_weights_scale: f32,
+    /// LFM2 short-conv cache length (`L`, kernel width).
+    pub shortconv_l_cache: usize,
+    /// Gated DeltaNet hyper-parameters (Qwen3.5).
+    pub ssm_d_conv: usize,
+    pub ssm_d_state: usize,
+    pub ssm_n_group: usize,
+    pub ssm_dt_rank: usize,
+    pub ssm_d_inner: usize,
+    pub pooling_type: u32,
+    pub eos_token_id: u32,
+}
+
+fn u64_or_first_nonzero(v: &Value) -> Option<u64> {
+    match v {
+        Value::Array(a) => a.iter().filter_map(Value::as_u64).find(|&x| x > 0),
+        o => o.as_u64(),
+    }
+}
+
+impl DesktopModelConfig {
+    pub fn from_gguf(g: &Gguf) -> Result<Self> {
+        let arch_str = g.architecture().unwrap_or("llama");
+        let arch = Arch::from_name(arch_str);
+        let family = Family::from_arch(arch_str);
+        let u = |k: &str| g.arch_key(k).and_then(Value::as_u64);
+        let f = |k: &str| g.arch_key(k).and_then(Value::as_f64);
+        let b = |k: &str| g.arch_key(k).and_then(Value::as_bool);
+
+        let n_layers_all = u("block_count").context("missing block_count")? as usize;
+        let n_nextn = u("nextn_predict_layers").unwrap_or(0) as usize;
+        let n_layers = n_layers_all.saturating_sub(n_nextn).max(1);
+        let hidden = u("embedding_length").context("missing embedding_length")? as usize;
+        let n_q_heads =
+            g.arch_key("attention.head_count").and_then(u64_or_first_nonzero).context("missing attention.head_count")?
+                as usize;
+
+        let kv_raw = g.arch_key("attention.head_count_kv");
+        let mut n_kv_heads_per_layer: Vec<usize> = match kv_raw {
+            Some(Value::Array(a)) => a.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect(),
+            Some(o) => vec![o.as_u64().unwrap_or(n_q_heads as u64) as usize; n_layers_all],
+            None => vec![n_q_heads; n_layers_all],
+        };
+        n_kv_heads_per_layer.resize(n_layers_all, n_q_heads);
+        n_kv_heads_per_layer.truncate(n_layers);
+
+        let head_dim = u("attention.key_length").map(|x| x as usize).unwrap_or_else(|| hidden / n_q_heads.max(1));
+        let v_head_dim = u("attention.value_length").map(|x| x as usize).unwrap_or(head_dim);
+        let rope_dim = u("rope.dimension_count").map(|x| x as usize).unwrap_or(head_dim).min(head_dim);
+        if arch == Arch::DeepSeek2 && g.has_tensor("blk.0.attn_kv_a_mqa.weight") {
+            n_kv_heads_per_layer = vec![n_q_heads; n_layers];
+        }
+
+        // Recurrent layers: LFM2 marks them with `head_count_kv == 0`; Qwen3.5 uses
+        // `full_attention_interval` (every N-th layer is full attention).
+        let is_recurrent: Vec<bool> = match family {
+            Family::Lfm2 => n_kv_heads_per_layer.iter().map(|&k| k == 0).collect(),
+            Family::Qwen35 => {
+                let interval = u("full_attention_interval").unwrap_or(4).max(1) as usize;
+                (0..n_layers).map(|i| (i + 1) % interval != 0).collect()
+            }
+            _ => vec![false; n_layers],
+        };
+        for (k, &rec) in n_kv_heads_per_layer.iter_mut().zip(&is_recurrent) {
+            if *k == 0 && !rec {
+                *k = n_q_heads;
+            }
+        }
+        let n_kv_heads = n_kv_heads_per_layer.iter().copied().max().unwrap_or(n_q_heads).max(1);
+
+        let rope_kind = match family {
+            Family::Lfm2 | Family::Qwen35 => RopeKind::Neox,
+            Family::MuseGlimmer => RopeKind::Norm,
+            Family::Generic => {
+                if matches!(
+                    arch_str,
+                    "qwen"
+                        | "qwen2"
+                        | "qwen3"
+                        | "qwen2moe"
+                        | "qwen3moe"
+                        | "phi2"
+                        | "phi3"
+                        | "phi4"
+                        | "gemma"
+                        | "gemma2"
+                        | "gemma3"
+                        | "gemma4"
+                        | "starcoder2"
+                        | "falcon3"
+                        | "olmo2"
+                        | "nomic-bert"
+                ) {
+                    RopeKind::Neox
+                } else {
+                    RopeKind::Norm
+                }
+            }
+        };
+        let default_rope_base = match arch_str {
+            "qwen2"
+            | "qwen3"
+            | "qwen2moe"
+            | "qwen3moe"
+            | "qwen35"
+            | "qwen35moe"
+            | "lfm2"
+            | "lfm2moe"
+            | "mistral-contrastive"
+            | "mistral_contrastive" => 1_000_000.0,
+            _ => 10_000.0,
+        };
+        let rope_base = f("rope.freq_base").unwrap_or(default_rope_base);
+        let rope_base_swa = f("rope.freq_base_swa").unwrap_or(rope_base);
+
+        let n_ff =
+            g.arch_key("feed_forward_length").and_then(u64_or_first_nonzero).unwrap_or((hidden * 4) as u64) as usize;
+
+        let vocab = u("vocab_size")
+            .or_else(|| g.tensor("token_embd.weight").ok().and_then(|t| t.dims.get(1).copied()))
+            .or_else(|| g.get("tokenizer.ggml.tokens").and_then(Value::as_array).map(|a| a.len() as u64))
+            .context("missing vocab_size")? as usize;
+
+        let max_context = u("context_length").unwrap_or(8192) as usize;
+        let is_layernorm = g.arch_key("attention.layer_norm_epsilon").is_some()
+            && g.arch_key("attention.layer_norm_rms_epsilon").is_none();
+        let norm_kind = if is_layernorm { NormKind::LayerNorm } else { NormKind::RmsNorm };
+        let eps =
+            f("attention.layer_norm_rms_epsilon").or_else(|| f("attention.layer_norm_epsilon")).unwrap_or(1e-5) as f32;
+        let post_norm_eps = if family == Family::MuseGlimmer { 1e-8 } else { eps };
+
+        let act_kind = match arch_str {
+            "gemma" | "gemma2" | "gemma3" | "gemma4" | "starcoder2" | "bert" | "jina-bert-v2" | "bge" | "phi2" => {
+                ActKind::GeluTanh
+            }
+            "nemochonk" => ActKind::SqRelu,
+            _ => ActKind::Silu,
+        };
+
+        let scale_embd_sqrt = matches!(arch, Arch::Gemma | Arch::Gemma4);
+        let embd_rms_norm = family == Family::MuseGlimmer;
+        let attn_scale = f("attention.scale").map(|x| x as f32).unwrap_or_else(|| 1.0 / (head_dim as f32).sqrt());
+        let attn_softcap = f("attn_logit_softcapping").unwrap_or(0.0) as f32;
+        let final_softcap = f("final_logit_softcapping").unwrap_or(0.0) as f32;
+        let logit_scale = f("logit_scale").unwrap_or(1.0) as f32;
+
+        let sliding_window = u("attention.sliding_window").unwrap_or(0) as usize;
+        let mut is_swa: Vec<bool> = match g.arch_key("attention.sliding_window_pattern") {
+            Some(Value::Array(a)) => a.iter().map(|v| v.as_bool().unwrap_or(false)).collect(),
+            _ => (0..n_layers_all)
+                .map(|il| {
+                    if sliding_window == 0 {
+                        false
+                    } else if arch_str == "gemma2" {
+                        il % 2 == 0
+                    } else if arch_str == "gemma3" {
+                        (il + 1) % 6 != 0
+                    } else if family == Family::MuseGlimmer {
+                        (il + 1) % 4 != 0
+                    } else {
+                        true
+                    }
+                })
+                .collect(),
+        };
+        is_swa.resize(n_layers, false);
+        let has_rope: Vec<bool> = match family {
+            // llama.cpp `load_swa_pattern(ml, 4); rope_pattern = is_swa` -> global layers are NoPE.
+            Family::MuseGlimmer => is_swa.clone(),
+            _ => vec![rope_dim > 0; n_layers],
+        };
+
+        let n_experts = u("expert_count").unwrap_or(0) as usize;
+        let n_experts_used = u("expert_used_count").unwrap_or(0) as usize;
+        let gating_raw = u("expert_gating_func").unwrap_or(1);
+        let moe_gating =
+            if gating_raw == 2 || arch == Arch::NemoChonk { MoeGating::Sigmoid } else { MoeGating::Softmax };
+        // `norm_w` is chosen per architecture in llama.cpp's graph builders.
+        let moe_norm_weights = match arch_str {
+            "qwen2moe" => false,
+            "lfm2moe" | "qwen3moe" | "qwen35moe" => true,
+            _ => b("expert_weights_norm").unwrap_or(true),
+        };
+        let expert_weights_scale = f("expert_weights_scale").unwrap_or(0.0) as f32;
+        let pooling_type = u("pooling_type").unwrap_or(1) as u32;
+        let eos_token_id = g.get_u64("tokenizer.ggml.eos_token_id").unwrap_or(2) as u32;
+        let kind = if matches!(arch, Arch::GgufEmbed | Arch::MistralContrastive) {
+            ModelKind::Embedding
+        } else {
+            ModelKind::Chat
+        };
+
+        let ssm_d_conv = u("ssm.conv_kernel").unwrap_or(4) as usize;
+        let ssm_d_state = u("ssm.state_size").unwrap_or(128) as usize;
+        let ssm_n_group = u("ssm.group_count").unwrap_or(16) as usize;
+        let ssm_dt_rank = u("ssm.time_step_rank").unwrap_or(32) as usize;
+        let ssm_d_inner = u("ssm.inner_size").unwrap_or((ssm_dt_rank * ssm_d_state) as u64) as usize;
+
+        Ok(Self {
+            arch_raw: arch_str.to_string(),
+            arch,
+            family,
+            kind,
+            hidden,
+            n_layers,
+            n_q_heads,
+            n_kv_heads,
+            n_kv_heads_per_layer,
+            head_dim,
+            v_head_dim,
+            rope_dim,
+            rope_kind,
+            rope_neox: rope_kind == RopeKind::Neox,
+            rope_base,
+            rope_base_swa,
+            has_rope,
+            n_ff,
+            vocab,
+            max_context,
+            eps,
+            post_norm_eps,
+            norm_kind,
+            act_kind,
+            scale_embd_sqrt,
+            embd_rms_norm,
+            attn_scale,
+            attn_softcap,
+            final_softcap,
+            logit_scale,
+            sliding_window,
+            is_swa,
+            is_recurrent,
+            n_experts,
+            n_experts_used,
+            moe_norm_weights,
+            moe_gating,
+            moe_sigmoid: moe_gating == MoeGating::Sigmoid,
+            expert_weights_scale,
+            shortconv_l_cache: u("shortconv.l_cache").unwrap_or(3) as usize,
+            ssm_d_conv,
+            ssm_d_state,
+            ssm_n_group,
+            ssm_dt_rank,
+            ssm_d_inner,
+            pooling_type,
+            eos_token_id,
+        })
+    }
+
+    /// Fail fast when loading a GGUF architecture without a verified Desktop Mode forward pass.
+    pub fn ensure_supported(&self) -> Result<()> {
+        if !is_supported_architecture(&self.arch_raw) {
+            anyhow::bail!(
+                "unsupported Desktop Mode GGUF architecture '{}' (rejected by tllm_wgpu::config::is_supported_architecture). \
+                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, muse-glimmer.",
+                self.arch_raw
+            );
+        }
+        Ok(())
+    }
+
+    /// Maximum KV width (`n_kv_heads * head_dim`) over all attention layers.
+    pub fn kv_dim(&self) -> usize {
+        self.n_kv_heads * self.head_dim
+    }
+}

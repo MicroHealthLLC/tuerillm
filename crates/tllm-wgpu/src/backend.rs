@@ -112,6 +112,7 @@ impl WgpuBackend {
         let (adapter, device, queue) = open_device(prefer_gpu_idx)?;
         let gguf = Arc::new(Gguf::open(path).with_context(|| format!("open GGUF {}", path.display()))?);
         let cfg = DesktopModelConfig::from_gguf(&gguf)?;
+        cfg.ensure_supported()?;
 
         // Cap VRAM budget to the adapter's estimated VRAM when caller passes an oversized budget,
         // and cap single buffer uploads to `min(max_buffer_size, max_storage_buffer_binding_size)`.
