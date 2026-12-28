@@ -1,0 +1,21 @@
+[package]
+name = "tllm-wgpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-platform pure-Rust GPU/iGPU (Metal, Vulkan, DX12) and tiered CPU GGUF backend for TueriLLM Desktop Mode"
+
+[dependencies]
+tllm-core = { workspace = true }
+tllm-gguf = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }
+half = { workspace = true }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+wgpu = "24"
+
+[dev-dependencies]
+naga = { version = "24", features = ["wgsl-in"] }
