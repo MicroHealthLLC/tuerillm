@@ -155,6 +155,9 @@ fn masked_config(c: &Config) -> Config {
     if !c.server.mcp_api_key.is_empty() {
         c.server.mcp_api_key = mask(&c.server.mcp_api_key);
     }
+    if !c.server.jwt_secret.is_empty() {
+        c.server.jwt_secret = mask(&c.server.jwt_secret);
+    }
     if !c.hub.token.is_empty() {
         c.hub.token = mask(&c.hub.token);
     }

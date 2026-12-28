@@ -27,6 +27,10 @@ use axum::Router;
 use tllm_core::arch::{Arch, ModelKind};
 use tllm_core::config::{verify_api_key, verify_secret, Config, ResolvedKeyPolicy};
 use tllm_core::engine::EngineHandle;
+use tllm_core::jwt::{
+    default_desktop_session_path, remove_session_if_owned, resolve_jwt_secret, unix_now_secs, verify_hs256,
+    write_session_0600, DesktopSession, DEFAULT_ALLOWED_ISSUERS, JWT_AUDIENCE,
+};
 use tllm_core::template::ChatTemplate;
 use tllm_core::tokenizer::Tokenizer;
 use tllm_tools::McpHub;
@@ -66,6 +70,18 @@ pub struct AppState {
     pub default_model: Option<String>,
     /// Resolved tenant key policies (plaintext or `sha256:` hashed). Empty = auth disabled.
     pub keys: RwLock<Vec<ResolvedKeyPolicy>>,
+    /// Optional HS256 JWT secret (raw bytes) enforcing JWT auth on `/v1/*` and `/mcp`.
+    pub jwt_secret: Option<Vec<u8>>,
+    /// Source file of `jwt_secret` when loaded via `file:/path`, recorded in `DesktopSession`.
+    pub jwt_secret_file: Option<std::path::PathBuf>,
+    /// Optional owner-only `0600` session file written once bound and removed on shutdown.
+    pub session_file: Option<std::path::PathBuf>,
+    /// Optional parent process ID watchdog (shuts down cleanly if parent exits).
+    pub parent_pid: Option<u32>,
+    /// Watch channel triggering graceful shutdown (from `/v1/tuerillm/shutdown`, idle timeout, or parent exit).
+    pub shutdown_tx: tokio::sync::watch::Sender<bool>,
+    /// Unix epoch seconds of the most recent `/v1/*` or `/mcp` request.
+    pub last_activity_secs: AtomicU64,
     pub mcp: Option<Arc<McpHub>>,
     pub ready: AtomicBool,
     pub limiter: Mutex<HashMap<String, TenantUsage>>,
@@ -217,8 +233,87 @@ pub async fn run(state: Arc<AppState>) -> Result<()> {
     let app = router(state.clone()).into_make_service_with_connect_info::<PeerAddr>();
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
     let scheme = if use_tls { "https" } else { "http" };
-    tracing::info!("TueriLLM listening on {scheme}://{addr} ({} model(s))", state.models.len());
+    tracing::info!("TueriLLM listening on {scheme}://{bound} ({} model(s))", state.models.len());
+
+    // Write owner-only 0600 desktop session file so TueriDev and the local TUI discover the bound port.
+    let my_pid = std::process::id();
+    let mut written_sessions: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(ref sess_path) = state.session_file {
+        let auth_mode = if state.jwt_secret.is_some() {
+            "jwt"
+        } else if !state.keys.read().unwrap().is_empty() {
+            "api_key"
+        } else {
+            "open"
+        };
+        let sess = DesktopSession {
+            url: format!("{scheme}://{}:{}", bound.ip(), bound.port()),
+            host: bound.ip().to_string(),
+            port: bound.port(),
+            tls: use_tls,
+            tls_cert: use_tls.then(|| cfg.tls_cert.clone()),
+            pid: my_pid,
+            mode: cfg.mode.as_str().into(),
+            auth: auth_mode.into(),
+            jwt_secret_file: state.jwt_secret_file.as_ref().map(|p| p.display().to_string()),
+            models: state.models.keys().cloned().collect(),
+        };
+        if let Err(e) = write_session_0600(sess_path, &sess) {
+            tracing::warn!("failed writing desktop session file {}: {e:#}", sess_path.display());
+        } else {
+            written_sessions.push(sess_path.clone());
+        }
+        if cfg.mode == tllm_core::config::RunMode::Desktop {
+            let default_path = default_desktop_session_path();
+            if default_path != *sess_path && write_session_0600(&default_path, &sess).is_ok() {
+                written_sessions.push(default_path);
+            }
+        }
+    }
+
+    // Idle auto-unload watchdog: cleanly exit to release VRAM/RAM when unused.
+    if cfg.idle_timeout_secs > 0 {
+        let st_idle = state.clone();
+        let ttl = cfg.idle_timeout_secs;
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                interval.tick().await;
+                if *st_idle.shutdown_tx.borrow() {
+                    break;
+                }
+                let idle_for = unix_now_secs().saturating_sub(st_idle.last_activity_secs.load(Ordering::Relaxed));
+                if idle_for >= ttl && in_flight(&st_idle) == 0 && engine_active(&st_idle) == 0 {
+                    tracing::info!(idle_secs = idle_for, "idle timeout reached; unloading models and shutting down");
+                    st_idle.ready.store(false, Ordering::SeqCst);
+                    let _ = st_idle.shutdown_tx.send(true);
+                    break;
+                }
+            }
+        });
+    }
+
+    // Parent-PID watchdog: if the launching TueriDev process exits (even SIGKILL), release VRAM/RAM.
+    if let Some(ppid) = state.parent_pid {
+        let st_parent = state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                interval.tick().await;
+                if *st_parent.shutdown_tx.borrow() {
+                    break;
+                }
+                if !is_process_alive(ppid) {
+                    tracing::info!(parent_pid = ppid, "parent process exited; unloading models and shutting down");
+                    st_parent.ready.store(false, Ordering::SeqCst);
+                    let _ = st_parent.shutdown_tx.send(true);
+                    break;
+                }
+            }
+        });
+    }
 
     if cfg.admin_port != 0 {
         let admin = Router::new()
@@ -254,17 +349,19 @@ pub async fn run(state: Arc<AppState>) -> Result<()> {
     let grace = Duration::from_secs(cfg.shutdown_grace_secs);
     let st = state.clone();
     let st2 = state.clone();
+    let rx1 = state.shutdown_tx.subscribe();
+    let rx2 = state.shutdown_tx.subscribe();
     if let Some(acceptor) = tls_acceptor {
         let tls_listener = TlsListener { tcp: listener, acceptor };
         let server = axum::serve(tls_listener, app).with_graceful_shutdown(async move {
-            shutdown_signal().await;
+            shutdown_signal(rx1).await;
             st.ready.store(false, Ordering::SeqCst);
             tracing::info!("shutdown requested: draining for up to {}s", grace.as_secs());
         });
         tokio::select! {
             r = server => r?,
             _ = async {
-                shutdown_signal().await;
+                shutdown_signal(rx2).await;
                 tokio::time::sleep(grace + Duration::from_secs(1)).await;
             } => {
                 tracing::warn!("grace period over; exiting with {} request(s) in flight", in_flight(&st2));
@@ -272,19 +369,22 @@ pub async fn run(state: Arc<AppState>) -> Result<()> {
         }
     } else {
         let server = axum::serve(listener, app).with_graceful_shutdown(async move {
-            shutdown_signal().await;
+            shutdown_signal(rx1).await;
             st.ready.store(false, Ordering::SeqCst);
             tracing::info!("shutdown requested: draining for up to {}s", grace.as_secs());
         });
         tokio::select! {
             r = server => r?,
             _ = async {
-                shutdown_signal().await;
+                shutdown_signal(rx2).await;
                 tokio::time::sleep(grace + Duration::from_secs(1)).await;
             } => {
                 tracing::warn!("grace period over; exiting with {} request(s) in flight", in_flight(&st2));
             }
         }
+    }
+    for sess_path in &written_sessions {
+        remove_session_if_owned(sess_path, my_pid);
     }
     Ok(())
 }
@@ -293,7 +393,38 @@ fn in_flight(st: &AppState) -> u32 {
     st.limiter.lock().unwrap().values().map(|u| u.in_flight).sum()
 }
 
-async fn shutdown_signal() {
+fn engine_active(st: &AppState) -> u64 {
+    st.models
+        .values()
+        .flat_map(|m| m.replicas.iter())
+        .map(|r| r.stats.running.load(Ordering::Relaxed) + r.stats.waiting.load(Ordering::Relaxed))
+        .sum()
+}
+
+fn is_process_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "pid="])
+            .output()
+            .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+            .unwrap_or(true)
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+            .unwrap_or(true)
+    }
+}
+
+async fn shutdown_signal(mut rx: tokio::sync::watch::Receiver<bool>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -305,7 +436,14 @@ async fn shutdown_signal() {
     };
     #[cfg(not(unix))]
     let term = std::future::pending::<()>();
-    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+    let programmatic = async move {
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    tokio::select! { _ = ctrl_c => {}, _ = term => {}, _ = programmatic => {} }
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -332,6 +470,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/detokenize", post(api::detokenize))
         .route("/detokenize", post(api::detokenize))
         .route("/v1/tuerillm/status", get(api::status))
+        .route("/v1/tuerillm/shutdown", post(api::shutdown))
         .route("/mcp", post(mcp_admin::http_handler))
         .layer(middleware::from_fn_with_state(state.clone(), auth_and_limits))
         .layer(axum::extract::DefaultBodyLimit::max(max_body));
@@ -498,7 +637,30 @@ async fn auth_and_limits(State(st): State<Arc<AppState>>, mut req: Request, next
     let pol: ResolvedKeyPolicy = {
         let keys = st.keys.read().unwrap();
         let mcp_key = st.config.server.mcp_api_key.trim();
-        if req.uri().path() == "/mcp" && !mcp_key.is_empty() {
+        if let Some(ref secret) = st.jwt_secret {
+            if let Some(claims) =
+                presented.and_then(|tok| verify_hs256(secret, tok, JWT_AUDIENCE, DEFAULT_ALLOWED_ISSUERS))
+            {
+                ResolvedKeyPolicy {
+                    name: claims.sub,
+                    secret_or_hash: String::new(),
+                    role: claims.role,
+                    models: vec![],
+                    allow_mcp: true,
+                    requests_per_minute: st.config.limits.requests_per_minute,
+                    tokens_per_minute: st.config.limits.tokens_per_minute,
+                    daily_token_budget: st.config.limits.daily_token_budget,
+                    max_concurrent: st.config.limits.max_concurrent_per_key,
+                }
+            } else {
+                st.auth_failures.fetch_add(1, Ordering::Relaxed);
+                if st.config.security.audit_log {
+                    tracing::warn!(path = %req.uri().path(), "audit: invalid_jwt");
+                }
+                return api::ApiError::new(StatusCode::UNAUTHORIZED, "invalid_jwt", "missing, expired, or invalid JWT")
+                    .into_response();
+            }
+        } else if req.uri().path() == "/mcp" && !mcp_key.is_empty() {
             if presented.is_some_and(|k| verify_secret(mcp_key, k)) {
                 ResolvedKeyPolicy {
                     name: "mcp-admin".into(),
@@ -556,6 +718,7 @@ async fn auth_and_limits(State(st): State<Arc<AppState>>, mut req: Request, next
         }
     };
 
+    st.last_activity_secs.store(unix_now_secs(), Ordering::Relaxed);
     let tenant = pol.name.clone();
     let lim = &st.config.limits;
     {
@@ -733,12 +896,30 @@ pub fn build_state_with_meta(
     models: Vec<ModelRuntime>,
     mcp: Option<Arc<McpHub>>,
 ) -> Result<Arc<AppState>> {
+    build_state_with_runtime(config, config_file, gpus, models, mcp, None, None)
+}
+
+/// Build the shared state with optional desktop session file and parent-PID watchdog.
+pub fn build_state_with_runtime(
+    config: Config,
+    config_file: Option<std::path::PathBuf>,
+    gpus: Vec<tllm_core::gpu::GpuInfo>,
+    models: Vec<ModelRuntime>,
+    mcp: Option<Arc<McpHub>>,
+    session_file: Option<std::path::PathBuf>,
+    parent_pid: Option<u32>,
+) -> Result<Arc<AppState>> {
     let keys = config.resolved_key_policies()?;
+    let (jwt_secret, jwt_secret_file) = match resolve_jwt_secret(&config.server.jwt_secret)? {
+        Some((bytes, file)) => (Some(bytes), file),
+        None => (None, None),
+    };
     let mut default_model = (!config.server.default_model.is_empty()).then(|| config.server.default_model.clone());
     if default_model.is_none() {
         let flagged = config.models.iter().find(|m| m.default).map(|m| m.name.clone());
         default_model = flagged.or_else(|| (models.len() == 1).then(|| models[0].name.clone()));
     }
+    let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     Ok(Arc::new(AppState {
         config,
         config_file,
@@ -746,6 +927,12 @@ pub fn build_state_with_meta(
         models: models.into_iter().map(|m| (m.name.clone(), Arc::new(m))).collect(),
         default_model,
         keys: RwLock::new(keys),
+        jwt_secret,
+        jwt_secret_file,
+        session_file,
+        parent_pid,
+        shutdown_tx,
+        last_activity_secs: AtomicU64::new(unix_now_secs()),
         mcp,
         ready: AtomicBool::new(true),
         limiter: Mutex::new(HashMap::new()),

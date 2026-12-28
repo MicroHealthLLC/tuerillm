@@ -308,12 +308,33 @@ pub struct DesktopServeArgs {
     /// Listen address (default: 127.0.0.1 for local Desktop/TueriDev use)
     #[arg(long)]
     pub host: Option<String>,
-    /// Listen port (default: 8080)
+    /// Listen port (default: 8080; pass 0 for an ephemeral loopback port)
     #[arg(long, short = 'p')]
     pub port: Option<u16>,
     /// Dedicated API key for `POST /mcp` (plaintext or `sha256:<hex>`)
     #[arg(long = "mcp-api-key", env = "TLLM_MCP_API_KEY")]
     pub mcp_api_key: Option<String>,
+    /// Owner-only 0600 file containing an HS256 JWT secret protecting both `/v1/*` and `/mcp`
+    #[arg(long = "jwt-secret-file")]
+    pub jwt_secret_file: Option<String>,
+    /// Path to write the owner-only 0600 DesktopSession JSON once bound (removed on exit)
+    #[arg(long = "session-file")]
+    pub session_file: Option<String>,
+    /// Parent process ID to watch; cleanly unload & exit if parent terminates
+    #[arg(long = "parent-pid", env = "TLLM_PARENT_PID")]
+    pub parent_pid: Option<u32>,
+    /// Auto-unload and shut down after N idle seconds with no active requests (0 = disabled)
+    #[arg(long = "idle-timeout-secs", env = "TLLM_IDLE_TIMEOUT_SECS")]
+    pub idle_timeout_secs: Option<u64>,
+    /// Native HTTPS/TLS PEM certificate chain file
+    #[arg(long = "tls-cert")]
+    pub tls_cert: Option<String>,
+    /// Native HTTPS/TLS PEM private key file
+    #[arg(long = "tls-key")]
+    pub tls_key: Option<String>,
+    /// Serve HTTPS with a self-signed certificate (generated if missing)
+    #[arg(long = "tls-self-signed")]
+    pub tls_self_signed: bool,
     /// Compute backend (`auto`, `cuda`, `wgpu`, `cpu`, `mock`)
     #[arg(long, env = "TLLM_BACKEND", default_value = "auto", value_parser = ["auto", "cuda", "wgpu", "cpu", "mock"])]
     pub backend: String,
@@ -499,6 +520,18 @@ pub struct ServeArgs {
     /// Dedicated API key for `POST /mcp` administration (plaintext or `sha256:<hex>`)
     #[arg(long = "mcp-api-key", env = "TLLM_MCP_API_KEY")]
     pub mcp_api_key: Option<String>,
+    /// Owner-only 0600 file containing an HS256 JWT secret protecting both `/v1/*` and `/mcp`
+    #[arg(long = "jwt-secret-file")]
+    pub jwt_secret_file: Option<String>,
+    /// Path to write the owner-only 0600 DesktopSession JSON once bound (removed on exit)
+    #[arg(long = "session-file")]
+    pub session_file: Option<String>,
+    /// Parent process ID to watch; cleanly unload & exit if parent terminates
+    #[arg(long = "parent-pid", env = "TLLM_PARENT_PID")]
+    pub parent_pid: Option<u32>,
+    /// Auto-unload and shut down after N idle seconds with no active requests (0 = disabled)
+    #[arg(long = "idle-timeout-secs", env = "TLLM_IDLE_TIMEOUT_SECS")]
+    pub idle_timeout_secs: Option<u64>,
     /// Compute backend (`auto` picks CUDA on NVIDIA or `wgpu`/tiered CPU on Apple/AMD/Intel; `mock` for tests).
     #[arg(long, env = "TLLM_BACKEND", default_value = "auto", value_parser = ["auto", "cuda", "wgpu", "cpu", "mock"])]
     pub backend: String,
@@ -828,7 +861,16 @@ mod tests {
             "serve",
             "lfm2.5-8b-a1b",
             "--port",
-            "8080",
+            "0",
+            "--tls-self-signed",
+            "--jwt-secret-file",
+            "/tmp/session.key",
+            "--session-file",
+            "/tmp/session.json",
+            "--parent-pid",
+            "4242",
+            "--idle-timeout-secs",
+            "600",
             "--backend",
             "wgpu",
         ])
@@ -837,7 +879,12 @@ mod tests {
             panic!("expected desktop serve");
         };
         assert_eq!(s.model.as_deref(), Some("lfm2.5-8b-a1b"));
-        assert_eq!(s.port, Some(8080));
+        assert_eq!(s.port, Some(0));
+        assert!(s.tls_self_signed);
+        assert_eq!(s.jwt_secret_file.as_deref(), Some("/tmp/session.key"));
+        assert_eq!(s.session_file.as_deref(), Some("/tmp/session.json"));
+        assert_eq!(s.parent_pid, Some(4242));
+        assert_eq!(s.idle_timeout_secs, Some(600));
         assert_eq!(s.backend, "wgpu");
     }
 }

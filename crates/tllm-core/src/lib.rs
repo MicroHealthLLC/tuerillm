@@ -13,6 +13,7 @@ pub mod device_sample;
 pub mod engine;
 pub mod gpu;
 pub mod grammar;
+pub mod jwt;
 pub mod kv;
 pub mod media;
 pub mod ngram;

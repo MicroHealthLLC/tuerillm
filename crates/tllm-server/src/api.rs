@@ -129,6 +129,23 @@ pub async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
                 "ready": st.ready.load(Relaxed), "models": models, "mcp_servers": mcp}))
 }
 
+/// Admin-only graceful unload & shutdown endpoint (`POST /v1/tuerillm/shutdown`), used by
+/// TueriDev to immediately release VRAM/RAM when switching providers or closing.
+pub async fn shutdown(
+    State(st): State<Arc<AppState>>,
+    Extension(auth): Extension<TenantAuth>,
+) -> Result<Json<Value>, ApiError> {
+    if auth.role != "admin" {
+        return Err(ApiError::forbidden(
+            "admin_required",
+            "shutdown requires an admin JWT or API key with role = \"admin\"",
+        ));
+    }
+    st.ready.store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = st.shutdown_tx.send(true);
+    Ok(Json(json!({ "shutting_down": true })))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum StopField {

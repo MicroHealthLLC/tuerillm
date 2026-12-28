@@ -93,6 +93,13 @@ pub struct ServerConfig {
     /// When set, `/mcp` requires this key (or an `admin` key policy) even if `/v1/*` is open.
     #[serde(default)]
     pub mcp_api_key: String,
+    /// Optional HS256 JWT secret (raw or `file:/path/to/0600-keyfile`) for mutually authenticated
+    /// TueriDev <-> TueriLLM sessions protecting both `/v1/*` and `/mcp`.
+    #[serde(default)]
+    pub jwt_secret: String,
+    /// Auto-unload and exit after this many seconds with zero active requests (0 = disabled).
+    #[serde(default)]
+    pub idle_timeout_secs: u64,
     pub cors_origins: Vec<String>,
     pub request_timeout_secs: u64,
     pub max_request_mb: u64,
@@ -118,6 +125,8 @@ impl Default for ServerConfig {
             api_keys: vec![],
             api_keys_file: String::new(),
             mcp_api_key: String::new(),
+            jwt_secret: String::new(),
+            idle_timeout_secs: 0,
             cors_origins: vec![],
             request_timeout_secs: 900,
             max_request_mb: 64,
@@ -793,7 +802,7 @@ pub fn verify_api_key(policies: &[ResolvedKeyPolicy], presented: &str) -> Option
     matched
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
     let max_len = a.len().max(b.len());
     for i in 0..max_len {
@@ -877,6 +886,16 @@ fn apply_env(doc: &mut toml::Value, vars: impl Iterator<Item = (String, String)>
     if let Some(mk) = vars.get("TLLM_MCP_API_KEY").filter(|_| !vars.contains_key("TLLM_SERVER_MCP_API_KEY")) {
         set_path(doc, "server.mcp_api_key", toml::Value::String(mk.clone()))?;
         applied.push(("TLLM_MCP_API_KEY".into(), "server.mcp_api_key".into()));
+    }
+    if let Some(js) = vars.get("TLLM_JWT_SECRET").filter(|_| !vars.contains_key("TLLM_SERVER_JWT_SECRET")) {
+        set_path(doc, "server.jwt_secret", toml::Value::String(js.clone()))?;
+        applied.push(("TLLM_JWT_SECRET".into(), "server.jwt_secret".into()));
+    }
+    if let Some(it) = vars.get("TLLM_IDLE_TIMEOUT_SECS").filter(|_| !vars.contains_key("TLLM_SERVER_IDLE_TIMEOUT_SECS"))
+    {
+        let v = coerce(it, &toml::Value::Integer(0)).with_context(|| "environment variable TLLM_IDLE_TIMEOUT_SECS")?;
+        set_path(doc, "server.idle_timeout_secs", v)?;
+        applied.push(("TLLM_IDLE_TIMEOUT_SECS".into(), "server.idle_timeout_secs".into()));
     }
     if let Some(p) = vars.get("PORT").filter(|_| !vars.contains_key("TLLM_SERVER_PORT")) {
         set_path(doc, "server.port", coerce(p, &toml::Value::Integer(0))?)?;
@@ -1016,6 +1035,10 @@ pub fn key_help(path: &str) -> &'static str {
         "server.api_keys" => "Optional API keys clients must send as Bearer tokens (\"name:key\" or \"key\")",
         "server.api_keys_file" => "Optional file of keys, one per line (mount a Kubernetes Secret here)",
         "server.mcp_api_key" => "Optional dedicated API key (raw or sha256:<hex>) for POST /mcp administration",
+        "server.jwt_secret" => "Optional HS256 JWT secret (raw or file:/path) protecting /v1/* and /mcp",
+        "server.idle_timeout_secs" => {
+            "Auto-unload and shut down after N idle seconds with no active requests (0 = off)"
+        }
         "server.cors_origins" => "Browser origins allowed to call the API (empty = none)",
         "server.request_timeout_secs" => "Max seconds for one request",
         "server.max_request_mb" => "Max request body size in MiB (images make bodies large)",

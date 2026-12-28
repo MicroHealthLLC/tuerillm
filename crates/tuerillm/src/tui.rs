@@ -490,16 +490,46 @@ async fn interactive_chat_tester(
     active_mode: RunMode,
     hw: &DesktopHardware,
 ) -> Result<()> {
-    let local_tls = ClientTls::default();
+    let mut local_tls = ClientTls::default();
+    let mut local_url = default_local_url(c, c.server.port);
+    let mut key = default_plain_key(c);
+    let mut session_badge = String::new();
+
+    // Auto-discover a live secure Desktop Mode session (e.g. managed by TueriDev with TLS + HS256 JWT)
+    // so the owner can seamlessly chat with it in the TUI using the owner-only 0600 session secret.
+    if let Some(sess) = tllm_core::jwt::read_session(&tllm_core::jwt::default_desktop_session_path()) {
+        let mut sess_tls = ClientTls::default();
+        if let Some(ref cert) = sess.tls_cert {
+            sess_tls.cacert = Some(cert.clone());
+        }
+        let sess_key = if sess.auth == "jwt" {
+            sess.jwt_secret_file.as_deref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|raw| {
+                let claims = tllm_core::jwt::JwtClaims::new("tuerillm-tui", "tuerillm-tui", "inference", 3600);
+                tllm_core::jwt::sign_hs256(raw.trim().as_bytes(), &claims).ok()
+            })
+        } else {
+            key.clone()
+        };
+        if let Ok(sess_client) = sess_tls.client(c) {
+            if let Ok(models) = fetch_live_models(&sess_client, &sess.url, sess_key.as_deref()).await {
+                if !models.is_empty() {
+                    local_tls = sess_tls;
+                    local_url = sess.url.clone();
+                    key = sess_key;
+                    session_badge =
+                        if sess.auth == "jwt" { " · TLS+JWT Desktop Session".into() } else { String::new() };
+                }
+            }
+        }
+    }
+
     let client = local_tls.client(c)?;
-    let local_url = default_local_url(c, c.server.port);
-    let key = default_plain_key(c);
     let live_local = fetch_live_models(&client, &local_url, key.as_deref()).await.unwrap_or_default();
 
     let mut opts = Vec::new();
     if !live_local.is_empty() {
         opts.push(format!(
-            "🟢 Chat with running local server at {local_url} ({} model(s): {})",
+            "🟢 Chat with running local server at {local_url}{session_badge} ({} model(s): {})",
             live_local.len(),
             live_local.join(", ")
         ));

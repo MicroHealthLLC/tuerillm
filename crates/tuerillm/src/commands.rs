@@ -336,6 +336,13 @@ pub async fn desktop_serve(explicit: Option<&Path>, a: DesktopServeArgs) -> Resu
             host: Some(host),
             port: Some(port),
             mcp_api_key: a.mcp_api_key,
+            jwt_secret_file: a.jwt_secret_file,
+            session_file: a.session_file,
+            parent_pid: a.parent_pid,
+            idle_timeout_secs: a.idle_timeout_secs,
+            tls_cert: a.tls_cert,
+            tls_key: a.tls_key,
+            tls_self_signed: a.tls_self_signed,
             backend: a.backend,
             max_context: a.max_context,
             offline: a.offline,
@@ -366,6 +373,12 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     }
     if let Some(mk) = a.mcp_api_key {
         c.server.mcp_api_key = mk;
+    }
+    if let Some(jf) = a.jwt_secret_file {
+        c.server.jwt_secret = format!("file:{jf}");
+    }
+    if let Some(idle) = a.idle_timeout_secs {
+        c.server.idle_timeout_secs = idle;
     }
     if let Some(g) = a.gpus {
         c.engine.gpus = g;
@@ -503,9 +516,13 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     if let Some(key) = a.tls_key {
         c.server.tls_key = key;
     }
-    if a.tls_self_signed && (c.server.tls_cert.is_empty() || c.server.tls_key.is_empty()) {
-        let cfg_path = explicit.map(Path::to_path_buf).or(loaded.file.clone()).unwrap_or_else(default_write_path);
-        let (cert, key) = crate::tls::self_signed_paths(&cfg_path);
+    if a.tls_self_signed {
+        let (cert, key) = if !c.server.tls_cert.is_empty() && !c.server.tls_key.is_empty() {
+            (PathBuf::from(&c.server.tls_cert), PathBuf::from(&c.server.tls_key))
+        } else {
+            let cfg_path = explicit.map(Path::to_path_buf).or(loaded.file.clone()).unwrap_or_else(default_write_path);
+            crate::tls::self_signed_paths(&cfg_path)
+        };
         if !(cert.exists() && key.exists()) {
             let hosts = crate::tls::default_san_hosts(&c);
             crate::tls::generate_self_signed(&cert, &key, &hosts)?;
@@ -879,7 +896,19 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     } else {
         None
     };
-    let state = tllm_server::build_state_with_meta(c, loaded.file, discovered_gpus, runtimes, mcp)?;
+    let session_file = a
+        .session_file
+        .map(PathBuf::from)
+        .or_else(|| (c.server.mode == RunMode::Desktop).then(tllm_core::jwt::default_desktop_session_path));
+    let state = tllm_server::build_state_with_runtime(
+        c,
+        loaded.file,
+        discovered_gpus,
+        runtimes,
+        mcp,
+        session_file,
+        a.parent_pid,
+    )?;
     tllm_server::run(state).await
 }
 

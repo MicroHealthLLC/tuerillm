@@ -662,6 +662,66 @@ async fn multimodal_stt_tts_music_video_omni_bert_and_mcp_admin() {
             .status(),
         200
     );
+
+    // 8. HS256 JWT mutual-auth mode (TueriDev Desktop Mode): protects /v1/*, /mcp, and /v1/tuerillm/shutdown.
+    use tllm_core::jwt::{sign_hs256, JwtClaims};
+    let secret = b"tueridev-ephemeral-256bit-session-secret";
+    let mut jwt_cfg = Config::default();
+    jwt_cfg.server.jwt_secret = String::from_utf8(secret.to_vec()).unwrap();
+    let st_jwt = build_state(jwt_cfg, vec![mock_runtime("chat", ModelKind::Chat, 1)], None).unwrap();
+    let mut shutdown_rx = st_jwt.shutdown_tx.subscribe();
+    let l4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr4 = l4.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l4, router(st_jwt)).await.unwrap() });
+
+    // Unauthenticated /v1/models and /mcp both rejected with 401; /healthz remains open.
+    assert_eq!(c.get(format!("http://{addr4}/healthz")).send().await.unwrap().status(), 200);
+    assert_eq!(c.get(format!("http://{addr4}/v1/models")).send().await.unwrap().status(), 401);
+    assert_eq!(
+        c.post(format!("http://{addr4}/mcp"))
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // Inference JWT can call /v1/models (200) but is forbidden on /mcp and /v1/tuerillm/shutdown (403).
+    let inf_jwt = sign_hs256(secret, &JwtClaims::new("tueridev", "tueridev-local", "inference", 60)).unwrap();
+    assert_eq!(c.get(format!("http://{addr4}/v1/models")).bearer_auth(&inf_jwt).send().await.unwrap().status(), 200);
+    assert_eq!(
+        c.post(format!("http://{addr4}/mcp"))
+            .bearer_auth(&inf_jwt)
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        c.post(format!("http://{addr4}/v1/tuerillm/shutdown")).bearer_auth(&inf_jwt).send().await.unwrap().status(),
+        403
+    );
+
+    // Admin JWT can call /mcp (200) and /v1/tuerillm/shutdown (200, triggers watch channel).
+    let admin_jwt = sign_hs256(secret, &JwtClaims::new("tueridev", "tueridev-local", "admin", 60)).unwrap();
+    assert_eq!(
+        c.post(format!("http://{addr4}/mcp"))
+            .bearer_auth(&admin_jwt)
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        c.post(format!("http://{addr4}/v1/tuerillm/shutdown")).bearer_auth(&admin_jwt).send().await.unwrap().status(),
+        200
+    );
+    assert!(*shutdown_rx.borrow_and_update());
 }
 
 #[tokio::test]
