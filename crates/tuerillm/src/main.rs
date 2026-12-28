@@ -233,7 +233,11 @@ enum Cmd {
     Pull(PullArgs),
     /// List downloaded models
     #[command(visible_alias = "ls")]
-    List,
+    List {
+        /// Emit machine-readable JSON (used by TueriDev's model manager)
+        #[arg(long)]
+        json: bool,
+    },
     /// Delete a downloaded model
     #[command(visible_alias = "remove")]
     Rm {
@@ -747,7 +751,7 @@ fn main() -> Result<()> {
                 a.mode_override = mode_override;
                 commands::pull(cfg_path.as_deref(), a).await
             }
-            Some(Cmd::List) => commands::list(cfg_path.as_deref()),
+            Some(Cmd::List { json }) => commands::list(cfg_path.as_deref(), json),
             Some(Cmd::Rm { model }) => commands::rm(cfg_path.as_deref(), &model),
             Some(Cmd::Show { model }) => commands::show(cfg_path.as_deref(), &model).await,
             Some(Cmd::Inspect { model }) => ops_cli::inspect(cfg_path.as_deref(), &model).await,
@@ -847,6 +851,11 @@ mod tests {
 
         let cli = Cli::try_parse_from(["tuerillm", "desktop", "models"]).unwrap();
         assert!(matches!(cli.cmd, Some(Cmd::Desktop { action: Some(DesktopAction::Models { json: false }) })));
+
+        let cli = Cli::try_parse_from(["tuerillm", "list", "--json"]).unwrap();
+        assert!(matches!(cli.cmd, Some(Cmd::List { json: true })));
+        let cli = Cli::try_parse_from(["tuerillm", "ls"]).unwrap();
+        assert!(matches!(cli.cmd, Some(Cmd::List { json: false })));
 
         let cli = Cli::try_parse_from(["tuerillm", "desktop", "pull", "qwen4-35b-a3b", "--dry-run"]).unwrap();
         let Some(Cmd::Desktop { action: Some(DesktopAction::Pull(p)) }) = cli.cmd else {
