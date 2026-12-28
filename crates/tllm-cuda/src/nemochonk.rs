@@ -796,6 +796,13 @@ const MTP_CHAIN_MAX: usize = 16;
 /// Floats per rank in the packed cross-rank argmax buffer (`nc_mtp_pack_best`).
 const NC_PACK: usize = 8;
 
+/// `TLLM_NC_GDP_FUSED_NORM=0` reverts the GDP output gate + grouped RMSNorm (+ ActQ8) from the
+/// single `gdp_gate_norm_quant_q8` launch to the 2-4 launch chain.
+fn gdp_fused_norm_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_NC_GDP_FUSED_NORM").map_or(true, |v| v != "0"))
+}
+
 /// `TLLM_NC_FUSE_POST_AR=0` disables [`NcFuseK`] (post-all-reduce hc write + next readouts).
 fn nc_fuse_post_ar_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3049,25 +3056,60 @@ fn exec_gdp_tokens(
     }
 
     let t2 = now()?;
-    // Fused `v_out *= silu(gate)` + grouped `RMSNormGated(group_size = head_v)` with ZERO `alloc_zeros`!
-    k.gdp_gate_silu_mul(all_v_out, qkvg_all, m, total_qkvg as u32, conv_dim as u32, gate_dim as u32)?;
-    if let Some(nw) = ssm_norm {
-        if nw.len() == head_v {
-            k.rms_norm_inplace(all_v_out, nw, cfg.eps, (t_n * nh_sh) as u32, head_v as u32)?;
-        } else {
-            k.rms_norm_inplace(all_v_out, ones_hv, cfg.eps, (t_n * nh_sh) as u32, head_v as u32)?;
-            if t_n == 1 {
-                k.mul_assign(all_v_out, nw, gate_dim as u32)?;
-            } else {
-                k.mul_rows(all_v_out, nw, m, gate_dim as u32)?;
+    let want_act = t_n == 1 && wo.uses_dp4a();
+    let v_act = if head_v.is_multiple_of(32) && gdp_fused_norm_enabled() {
+        // ONE launch: gate `v *= silu(g)` + grouped RMSNorm(head_v) * ssm_norm (+ ActQ8 for the
+        // `t_n == 1` dp4a out-projection) — llama.cpp's fused rms_norm+mul / FLA `RMSNormGated`.
+        let act = if want_act {
+            let need = (gate_dim / 32) * 40;
+            if act_scratch.as_ref().is_none_or(|b| b.len() < need) {
+                *act_scratch = Some(s.alloc_zeros::<u8>(need)?);
             }
+            act_scratch.as_mut()
+        } else {
+            None
+        };
+        let got_act = act.is_some();
+        k.gdp_gate_norm_quant_q8(
+            act,
+            all_v_out,
+            qkvg_all,
+            ssm_norm,
+            cfg.eps,
+            m,
+            nh_sh as u32,
+            head_v as u32,
+            total_qkvg as u32,
+            conv_dim as u32,
+        )?;
+        if got_act {
+            act_scratch.as_ref()
+        } else {
+            None
         }
     } else {
-        k.rms_norm_inplace(all_v_out, ones_hv, cfg.eps, (t_n * nh_sh) as u32, head_v as u32)?;
-    }
-
-    let v_act =
-        if t_n == 1 && wo.uses_dp4a() { quantize_act_row(k, s, act_scratch, all_v_out, gate_dim)? } else { None };
+        // Fused `v_out *= silu(gate)` + grouped `RMSNormGated(group_size = head_v)` with ZERO `alloc_zeros`!
+        k.gdp_gate_silu_mul(all_v_out, qkvg_all, m, total_qkvg as u32, conv_dim as u32, gate_dim as u32)?;
+        if let Some(nw) = ssm_norm {
+            if nw.len() == head_v {
+                k.rms_norm_inplace(all_v_out, nw, cfg.eps, (t_n * nh_sh) as u32, head_v as u32)?;
+            } else {
+                k.rms_norm_inplace(all_v_out, ones_hv, cfg.eps, (t_n * nh_sh) as u32, head_v as u32)?;
+                if t_n == 1 {
+                    k.mul_assign(all_v_out, nw, gate_dim as u32)?;
+                } else {
+                    k.mul_rows(all_v_out, nw, m, gate_dim as u32)?;
+                }
+            }
+        } else {
+            k.rms_norm_inplace(all_v_out, ones_hv, cfg.eps, (t_n * nh_sh) as u32, head_v as u32)?;
+        }
+        if want_act {
+            quantize_act_row(k, s, act_scratch, all_v_out, gate_dim)?
+        } else {
+            None
+        }
+    };
     let t3 = now()?;
     wo.matmul(k, o_part, all_v_out, v_act, m)?;
     if prof_on {
@@ -7761,6 +7803,60 @@ mod fold_gpu_tests {
             final_softcap: 0.0,
             logit_scale: 1.0,
             mtp_depth: 0,
+        }
+    }
+
+    /// `gdp_gate_norm_quant_q8` (one launch) matches the gate + grouped RMSNorm + `ssm_norm` chain
+    /// it replaces in `exec_gdp_tokens` (reduction order differs: 128 vs 256 threads).
+    #[test]
+    fn gdp_fused_gate_norm_matches_chain() {
+        let ctx = match std::panic::catch_unwind(|| cudarc::driver::CudaContext::new(0)) {
+            Ok(Ok(c)) => c,
+            _ => {
+                eprintln!("no CUDA device; skipping");
+                return;
+            }
+        };
+        let k = Kernels::load(&ctx).unwrap();
+        let s = k.stream().clone();
+        let mut rng = Lcg(0xabc);
+        let (nh, hv) = (8usize, 128usize);
+        let (q_k_v, gate_dim) = (3 * nh * hv, nh * hv);
+        let total = q_k_v + gate_dim;
+        for (t_n, full) in [(1usize, true), (4, true), (3, false)] {
+            let v0: Vec<f32> = (0..t_n * gate_dim).map(|_| rng.f()).collect();
+            let qkvg = s.clone_htod(&(0..t_n * total).map(|_| 2.0 * rng.f()).collect::<Vec<f32>>()).unwrap();
+            let nw_len = if full { gate_dim } else { hv };
+            let nw = s.clone_htod(&(0..nw_len).map(|_| 1.0 + 0.5 * rng.f()).collect::<Vec<f32>>()).unwrap();
+            let ones = s.clone_htod(&vec![1.0f32; hv]).unwrap();
+            let (m, eps) = (t_n as u32, 1e-5f32);
+            let mut a = s.clone_htod(&v0).unwrap();
+            k.gdp_gate_silu_mul(&mut a, &qkvg, m, total as u32, q_k_v as u32, gate_dim as u32).unwrap();
+            if full {
+                k.rms_norm_inplace(&mut a, &ones, eps, (t_n * nh) as u32, hv as u32).unwrap();
+                k.mul_rows(&mut a, &nw, m, gate_dim as u32).unwrap();
+            } else {
+                k.rms_norm_inplace(&mut a, &nw, eps, (t_n * nh) as u32, hv as u32).unwrap();
+            }
+            let mut b = s.clone_htod(&v0).unwrap();
+            k.gdp_gate_norm_quant_q8(
+                None,
+                &mut b,
+                &qkvg,
+                Some(&nw),
+                eps,
+                m,
+                nh as u32,
+                hv as u32,
+                total as u32,
+                q_k_v as u32,
+            )
+            .unwrap();
+            let (a, b) = (s.clone_dtoh(&a).unwrap(), s.clone_dtoh(&b).unwrap());
+            let amax = a.iter().fold(0.0f32, |x, v| x.max(v.abs()));
+            let d = a.iter().zip(&b).fold(0.0f32, |x, (p, q)| x.max((p - q).abs()));
+            eprintln!("gdp fused norm t_n {t_n} full {full}: max {amax:.3e} diff {d:.3e}");
+            assert!(amax > 0.1 && d <= 1e-5 * amax.max(1.0), "t_n {t_n}: diff {d}");
         }
     }
 
