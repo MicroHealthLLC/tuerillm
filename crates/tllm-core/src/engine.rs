@@ -112,6 +112,12 @@ pub trait Backend: Send {
     fn propose_draft(&mut self, _seq: SeqId, _tokens: &[u32], _max_draft: usize) -> Result<Vec<u32>> {
         Ok(vec![])
     }
+    /// Propose candidate future tokens for several sequences in ONE batched pass (vLLM V1 batched
+    /// EAGLE/MTP drafter). Each request is `(seq, tokens, max_draft)`; returns one draft vector
+    /// per request in order. The default calls [`Backend::propose_draft`] per item.
+    fn propose_draft_batch(&mut self, reqs: &[(SeqId, &[u32], usize)]) -> Result<Vec<Vec<u32>>> {
+        reqs.iter().map(|&(seq, toks, max_d)| self.propose_draft(seq, toks, max_d)).collect()
+    }
     /// Verify `tokens = [accepted_tok, cand_0, ..., cand_{K-1}]` starting at `start_pos` in ONE
     /// batched `m = K + 1` forward pass, returning all `K + 1` logit rows in order.
     fn verify_draft(
@@ -496,18 +502,41 @@ fn spec_round(
     let mut items = Vec::with_capacity(ids.len());
     let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(ids.len());
     let mut greedy = true;
+
+    // Collect per-sequence draft budgets and issue ONE batched `propose_draft_batch` call across
+    // all active sequences (instead of `B` serial MTP chains).
+    let mut active: Vec<(SeqId, usize)> = Vec::with_capacity(ids.len());
     for &id in ids {
-        let Some(c) = seqs.get_mut(&id) else { continue };
+        let Some(c) = seqs.get(&id) else { continue };
         let generated = c.tokens.len() - c.prompt_len;
         let rem = c.req.max_tokens.saturating_sub(generated).min(c.spec_k.max(1)).min(per_seq_cap);
-        let mut draft = Vec::new();
-        if rem > 0 && !c.tx.is_closed() {
-            if opts.model_spec_tokens > 0 {
-                draft = backend.propose_draft(id, &c.tokens, opts.model_spec_tokens.min(rem)).unwrap_or_default();
+        active.push((id, if !c.tx.is_closed() { rem } else { 0 }));
+    }
+    let mut model_drafts: Vec<Vec<u32>> = vec![Vec::new(); active.len()];
+    if opts.model_spec_tokens > 0 {
+        let mut req_indices = Vec::with_capacity(active.len());
+        let mut batch_reqs: Vec<(SeqId, &[u32], usize)> = Vec::with_capacity(active.len());
+        for (idx, &(id, rem)) in active.iter().enumerate() {
+            if rem > 0 {
+                if let Some(c) = seqs.get(&id) {
+                    req_indices.push(idx);
+                    batch_reqs.push((id, c.tokens.as_slice(), opts.model_spec_tokens.min(rem)));
+                }
             }
-            if draft.is_empty() && opts.ngram_spec_tokens > 0 {
-                draft = propose_ngram(&c.tokens, opts.ngram_spec_tokens.min(rem));
+        }
+        if !batch_reqs.is_empty() {
+            if let Ok(got) = backend.propose_draft_batch(&batch_reqs) {
+                for (idx, d) in req_indices.into_iter().zip(got) {
+                    model_drafts[idx] = d;
+                }
             }
+        }
+    }
+
+    for ((id, rem), mut draft) in active.into_iter().zip(model_drafts) {
+        let Some(c) = seqs.get_mut(&id) else { continue };
+        if rem > 0 && draft.is_empty() && opts.ngram_spec_tokens > 0 {
+            draft = propose_ngram(&c.tokens, opts.ngram_spec_tokens.min(rem));
         }
         if !draft.is_empty() && (!sched.kv.can_append(id, draft.len()) || sched.kv.append(id, &draft).is_err()) {
             draft.clear();
@@ -1974,6 +2003,122 @@ mod tests {
                 assert_eq!(toks, (s0 + 3..s0 + 23).collect::<Vec<u32>>(), "corrupt={corrupt} t={temperature}");
             }
             assert!(calls.load(Ordering::Relaxed) > 0, "batched speculative rounds never ran");
+        }
+    }
+
+    #[tokio::test]
+    async fn spec_round_uses_single_propose_draft_batch_call() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct BatchDraftCounter {
+            inner: MockBackend,
+            single_calls: Arc<AtomicUsize>,
+            batch_calls: Arc<AtomicUsize>,
+            max_batch_seen: Arc<AtomicUsize>,
+        }
+        impl Backend for BatchDraftCounter {
+            fn info(&self) -> BackendInfo {
+                self.inner.info()
+            }
+            fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+                self.inner.forward(items)
+            }
+            fn embed(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+                self.inner.embed(inputs)
+            }
+            fn propose_draft(&mut self, _seq: SeqId, tokens: &[u32], max_draft: usize) -> Result<Vec<u32>> {
+                self.single_calls.fetch_add(1, Ordering::Relaxed);
+                let mut cur = *tokens.last().unwrap();
+                Ok((0..max_draft)
+                    .map(|_| {
+                        cur = (cur + 1) % 1000;
+                        cur
+                    })
+                    .collect())
+            }
+            fn propose_draft_batch(&mut self, reqs: &[(SeqId, &[u32], usize)]) -> Result<Vec<Vec<u32>>> {
+                self.batch_calls.fetch_add(1, Ordering::Relaxed);
+                self.max_batch_seen.fetch_max(reqs.len(), Ordering::Relaxed);
+                Ok(reqs
+                    .iter()
+                    .map(|&(_, toks, max_d)| {
+                        let mut cur = *toks.last().unwrap();
+                        (0..max_d)
+                            .map(|_| {
+                                cur = (cur + 1) % 1000;
+                                cur
+                            })
+                            .collect()
+                    })
+                    .collect())
+            }
+            fn batched_verify(&self) -> bool {
+                true
+            }
+            fn verify_batch(&mut self, items: &[ForwardItem], greedy: bool) -> Result<Vec<Vec<StepLogits>>> {
+                verify_each(self, items, greedy)
+            }
+        }
+
+        for async_scheduling in [false, true] {
+            let single = Arc::new(AtomicUsize::new(0));
+            let batch = Arc::new(AtomicUsize::new(0));
+            let max_b = Arc::new(AtomicUsize::new(0));
+            let h = spawn(
+                Box::new(BatchDraftCounter {
+                    inner: MockBackend::new(1000),
+                    single_calls: single.clone(),
+                    batch_calls: batch.clone(),
+                    max_batch_seen: max_b.clone(),
+                }),
+                EngineOptions {
+                    max_batch_tokens: 128,
+                    max_seqs: 8,
+                    prefix_cache: false,
+                    ngram_spec_tokens: 0,
+                    model_spec_tokens: 3,
+                    async_scheduling,
+                    ..Default::default()
+                },
+                "batch-draft-test",
+            );
+            let starts = [10u32, 100, 200, 300, 400];
+            let mut rxs: Vec<_> = starts
+                .iter()
+                .map(|&s0| {
+                    h.generate(GenRequest {
+                        tenant: "a".into(),
+                        prompt: vec![s0, s0 + 1, s0 + 2],
+                        params: SamplingParams { temperature: 0.0, ..Default::default() },
+                        max_tokens: 18,
+                        stop_token_ids: vec![],
+                        grammar: None,
+                        vocab_pieces: None,
+                        special_mask: None,
+                        embed_overrides: vec![],
+                    })
+                })
+                .collect();
+            for (rx, &s0) in rxs.iter_mut().zip(&starts) {
+                let mut toks = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        GenEvent::Token { id, .. } => toks.push(id),
+                        GenEvent::Done { completion_tokens, .. } => {
+                            assert_eq!(completion_tokens, 18);
+                            break;
+                        }
+                        GenEvent::Error(e) => panic!("{e}"),
+                    }
+                }
+                assert_eq!(toks, (s0 + 3..s0 + 21).collect::<Vec<u32>>());
+            }
+            assert!(batch.load(Ordering::Relaxed) > 0, "async={async_scheduling}: propose_draft_batch never called");
+            assert!(
+                max_b.load(Ordering::Relaxed) >= 2,
+                "async={async_scheduling}: expected multi-seq propose_draft_batch call, got max B={}",
+                max_b.load(Ordering::Relaxed)
+            );
         }
     }
 

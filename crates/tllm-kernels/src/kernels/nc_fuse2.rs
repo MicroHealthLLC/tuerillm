@@ -489,3 +489,318 @@ pub unsafe extern "ptx-kernel" fn nc_copy_multi_f32(
         i += stride;
     }
 }
+
+/// Fused hyper-connection write + 1 or 2 readouts + RMSNorm + optional `ActQ8` quantization
+/// (`act_a`, `act_b` nullable, requires `dim % 32 == 0` and `block_dim % 32 == 0`).
+///
+/// Identical write-mix and RMSNorm arithmetic to `nc_hc_write_read2_norm_f32`; during the second
+/// pass, each warp already holds a contiguous 32-element block `(blk = j >> 5)` of `norm_a`
+/// (and `norm_b`), so it quantizes directly in registers via `warp_quantize_q8_store` — collapsing
+/// `hc_write + next_hc_read + rms_norm + quantize_act_q8` (for both mixer and MoE shortcut inputs)
+/// into ONE kernel launch for all `1 <= n_rows <= 64`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments, unused_assignments)]
+pub unsafe extern "ptx-kernel" fn nc_hc_write_read2_norm_quant_f32(
+    s0: *mut f32,
+    s1: *mut f32,
+    s2: *mut f32,
+    s3: *mut f32,
+    branch: *const f32,
+    n_rows: u32,
+    dim: u32,
+    n_streams: u32,
+    mask: u32,
+    wmask: u32,
+    m00: f32,
+    m01: f32,
+    m02: f32,
+    m03: f32,
+    m10: f32,
+    m11: f32,
+    m12: f32,
+    m13: f32,
+    m20: f32,
+    m21: f32,
+    m22: f32,
+    m23: f32,
+    m30: f32,
+    m31: f32,
+    m32: f32,
+    m33: f32,
+    w0: f32,
+    w1: f32,
+    w2: f32,
+    w3: f32,
+    mask_a: u32,
+    ca0: f32,
+    ca1: f32,
+    ca2: f32,
+    ca3: f32,
+    wa: *const f32,
+    norm_a: *mut f32,
+    read_a: *mut f32,
+    mask_b: u32,
+    cb0: f32,
+    cb1: f32,
+    cb2: f32,
+    cb3: f32,
+    wb: *const f32,
+    norm_b: *mut f32,
+    eps: f32,
+    act_a: *mut u8,
+    act_b: *mut u8,
+) {
+    let row = _block_idx_x() as u32;
+    if row >= n_rows {
+        return;
+    }
+    let t = _thread_idx_x() as u32;
+    let bd = _block_dim_x() as u32;
+    let lane = t & 31;
+    let base = (row * dim) as usize;
+    let nc = n_streams as usize;
+    let m = [[m00, m01, m02, m03], [m10, m11, m12, m13], [m20, m21, m22, m23], [m30, m31, m32, m33]];
+    let wv = [w0, w1, w2, w3];
+    let ca = [ca0, ca1, ca2, ca3];
+    let cb = [cb0, cb1, cb2, cb3];
+    let two = !norm_b.is_null();
+    let mut ssa = 0.0f32;
+    let mut ssb = 0.0f32;
+    let mut j = t;
+    while j < dim {
+        let i = base + j as usize;
+        let mut x = [0.0f32; 4];
+        u4!(q, nc, {
+            x[q] = *pick(s0, s1, s2, s3, q).add(i);
+        });
+        let br = *branch.add(i);
+        let mut y = [0.0f32; 4];
+        u4!(o, nc, {
+            let mut v = 0.0f32;
+            let mut init = false;
+            u4!(q, nc, {
+                if mask & (1 << (o * 4 + q)) != 0 {
+                    if init {
+                        v += x[q] * m[o][q];
+                    } else {
+                        v = x[q] * m[o][q];
+                        init = true;
+                    }
+                }
+            });
+            if wmask & (1 << o) != 0 {
+                v += br * wv[o];
+            }
+            y[o] = v;
+        });
+        u4!(o, nc, {
+            *pick(s0, s1, s2, s3, o).add(i) = y[o];
+        });
+        let a = read4(&y, nc, mask_a, &ca);
+        if !read_a.is_null() {
+            *read_a.add(i) = a;
+        }
+        ssa += a * a;
+        if two {
+            let b = read4(&y, nc, mask_b, &cb);
+            ssb += b * b;
+        }
+        j += bd;
+    }
+    let red = super::smem_f32();
+    *red.add(t as usize) = ssa;
+    *red.add((bd + t) as usize) = ssb;
+    _syncthreads();
+    let mut step = bd >> 1;
+    while step > 0 {
+        if t < step {
+            *red.add(t as usize) += *red.add((t + step) as usize);
+            *red.add((bd + t) as usize) += *red.add((bd + t + step) as usize);
+        }
+        _syncthreads();
+        step >>= 1;
+    }
+    let scale_a = math::rms_scale(*red.add(0), dim as f32, eps);
+    let scale_b = math::rms_scale(*red.add(bd as usize), dim as f32, eps);
+    let q_ok = (dim & 31) == 0 && (bd & 31) == 0;
+    let do_act_a = q_ok && !act_a.is_null();
+    let do_act_b = two && q_ok && !act_b.is_null();
+    let row_blk_base = (row as usize) * ((dim >> 5) as usize);
+    let mut j = t;
+    while j < dim {
+        let i = base + j as usize;
+        let mut y = [0.0f32; 4];
+        u4!(q, nc, {
+            y[q] = *pick(s0, s1, s2, s3, q).add(i);
+        });
+        let na = read4(&y, nc, mask_a, &ca) * scale_a * *wa.add(j as usize);
+        *norm_a.add(i) = na;
+        if do_act_a {
+            let blk = row_blk_base + (j >> 5) as usize;
+            super::fused_ops::warp_quantize_q8_store(act_a.add(blk * 40), lane, na);
+        }
+        if two {
+            let nb = read4(&y, nc, mask_b, &cb) * scale_b * *wb.add(j as usize);
+            *norm_b.add(i) = nb;
+            if do_act_b {
+                let blk = row_blk_base + (j >> 5) as usize;
+                super::fused_ops::warp_quantize_q8_store(act_b.add(blk * 40), lane, nb);
+            }
+        }
+        j += bd;
+    }
+}
+
+/// Gather `n_rows` f32 rows of width `dim`: `dst[r, :] = src[row_idx[r], :]`.
+/// Used both to pull GPU-resident main-model hiddens out of `MtpHead::h_ring` into the MTP
+/// sync pass and to extract per-sequence last-row hiddens from `ws.mtp_x` into `MtpHead::prev_h`.
+///
+/// Launch: `grid = (n_rows, 1, 1)`, `block = (256, 1, 1)`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nc_mtp_gather_h_f32(
+    dst: *mut f32,
+    src: *const f32,
+    row_idx: *const u32,
+    n_rows: u32,
+    dim: u32,
+) {
+    let r = _block_idx_x() as u32;
+    if r >= n_rows {
+        return;
+    }
+    let d = dim as usize;
+    let src_r = *row_idx.add(r as usize) as usize;
+    let dst_row = dst.add(r as usize * d);
+    let src_row = src.add(src_r * d);
+    let bd = _block_dim_x() as usize;
+    let mut i = _thread_idx_x() as usize;
+    while i < d {
+        *dst_row.add(i) = *src_row.add(i);
+        i += bd;
+    }
+}
+
+/// Scatter `n_rows` f32 rows of width `dim`: `dst[dst_row_idx[r], :] = src[r, :]`.
+/// Used to record main-model `read_buf` / `last_x` rows directly into `MtpHead::h_ring` on GPU
+/// with zero host D2H/H2D round-trips.
+///
+/// Launch: `grid = (n_rows, 1, 1)`, `block = (256, 1, 1)`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nc_mtp_scatter_h_f32(
+    dst: *mut f32,
+    src: *const f32,
+    dst_row_idx: *const u32,
+    n_rows: u32,
+    dim: u32,
+) {
+    let r = _block_idx_x() as u32;
+    if r >= n_rows {
+        return;
+    }
+    let d = dim as usize;
+    let dst_r = *dst_row_idx.add(r as usize) as usize;
+    let dst_row = dst.add(dst_r * d);
+    let src_row = src.add(r as usize * d);
+    let bd = _block_dim_x() as usize;
+    let mut i = _thread_idx_x() as usize;
+    while i < d {
+        *dst_row.add(i) = *src_row.add(i);
+        i += bd;
+    }
+}
+
+/// Floats per rank in the packed cross-rank MTP argmax buffer (matches `nc_graph.rs::NC_PACK`).
+const NC_PACK_BATCH: usize = 8;
+
+/// Batched version of `nc_mtp_pack_best`: packs `b_n` sequences' shard argmax `(val, id)` into
+/// `out[0 .. b_n * NC_PACK_BATCH * world]` using exact BF16-safe base-256 digits.
+///
+/// Launch: `grid = (b_n, 1, 1)`, `block = (32, 1, 1)`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nc_mtp_pack_best_batch_f32(
+    out: *mut f32,
+    best_ids: *const u32,
+    best_vals: *const f32,
+    b_n: u32,
+    gi: u32,
+    world: u32,
+) {
+    let row = _block_idx_x() as u32;
+    if row >= b_n {
+        return;
+    }
+    let t = _thread_idx_x() as usize;
+    let row_stride = NC_PACK_BATCH * world as usize;
+    let row_out = out.add(row as usize * row_stride);
+    let mut i = t;
+    while i < row_stride {
+        *row_out.add(i) = 0.0;
+        i += 32;
+    }
+    _syncthreads();
+    if t == 0 {
+        let base = row_out.add(NC_PACK_BATCH * gi as usize);
+        let vb = (*best_vals.add(row as usize)).to_bits();
+        let id = *best_ids.add(row as usize);
+        let mut d = 0usize;
+        while d < 4 {
+            *base.add(d) = ((vb >> (8 * d)) & 0xff) as f32;
+            d += 1;
+        }
+        let mut d = 0usize;
+        while d < 3 {
+            *base.add(4 + d) = ((id >> (8 * d)) & 0xff) as f32;
+            d += 1;
+        }
+    }
+}
+
+/// Batched version of `nc_mtp_pick_best`: decodes all `world` ranks' `(val, id)` for each of
+/// `b_n` sequences, picks the global argmax (first rank wins ties, bit-identical to host), and
+/// writes `ids_out[row] = best_id` and `draft_out[row * draft_stride + step_idx] = best_id`.
+///
+/// Launch: `grid = (b_n, 1, 1)`, `block = (32, 1, 1)`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nc_mtp_pick_best_batch_f32(
+    ids_out: *mut u32,
+    draft_out: *mut u32,
+    b_n: u32,
+    step_idx: u32,
+    draft_stride: u32,
+    red: *const f32,
+    world: u32,
+) {
+    let row = _block_idx_x() as u32;
+    if row >= b_n || _thread_idx_x() != 0 {
+        return;
+    }
+    let row_red = red.add(row as usize * NC_PACK_BATCH * world as usize);
+    let mut best_v = f32::NEG_INFINITY;
+    let mut best_id = 0u32;
+    let mut have = false;
+    let mut r = 0usize;
+    while r < world as usize {
+        let base = row_red.add(NC_PACK_BATCH * r);
+        let mut vb = 0u32;
+        let mut d = 0usize;
+        while d < 4 {
+            vb |= ((*base.add(d) + 0.5) as u32 & 0xff) << (8 * d);
+            d += 1;
+        }
+        let mut id = 0u32;
+        let mut d = 0usize;
+        while d < 3 {
+            id |= ((*base.add(4 + d) + 0.5) as u32 & 0xff) << (8 * d);
+            d += 1;
+        }
+        let v = f32::from_bits(vb);
+        if !have || v > best_v {
+            best_v = v;
+            best_id = id;
+            have = true;
+        }
+        r += 1;
+    }
+    *ids_out.add(row as usize) = best_id;
+    *draft_out.add(row as usize * draft_stride as usize + step_idx as usize) = best_id;
+}
