@@ -434,7 +434,7 @@ const MAX_MOE_MICRO_BATCH: usize = 64;
 struct NcGpuWorkspace {
     cap_rows: usize,
     /// Post-all-reduce hc write + next readout(s) fusion (`None`: kernel missing / prefill ws).
-    fuse: Option<NcFuseK>,
+    fuse: Option<Arc<NcFuseK>>,
     ids: CudaSlice<u32>,
     x0: CudaSlice<f32>,
     streams: Vec<CudaSlice<f32>>,
@@ -676,7 +676,7 @@ impl NcGpuWorkspace {
         let fuse = if prefill_only || r > MAX_WS_TOKENS || !fused_hc_enabled() || !nc_fuse_post_ar_enabled() {
             None
         } else {
-            match NcFuseK::load(s) {
+            match NcFuseK::for_stream(s) {
                 Ok(f) => Some(f),
                 Err(e) => {
                     tracing::warn!("nc_hc_write_read2_norm_f32 unavailable ({e:#}); unfused post-AR hc path");
@@ -819,6 +819,15 @@ fn nc_fuse_post_ar_enabled() -> bool {
 struct NcFuseK {
     _module: Arc<CudaModule>,
     write_read2: CudaFunction,
+    /// `add_f32` (`out = a + b`) launched on raw pointers (operands at offsets into a cell).
+    add: CudaFunction,
+}
+
+type NcFuseReg = std::sync::Mutex<HashMap<usize, Arc<NcFuseK>>>;
+
+fn nc_fuse_reg() -> &'static NcFuseReg {
+    static REG: std::sync::OnceLock<NcFuseReg> = std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
 /// Block size of `nc_hc_write_read2_norm_f32` (power of two, `<= 1024`).
@@ -832,10 +841,33 @@ struct HcNextReads<'a> {
 }
 
 impl NcFuseK {
-    fn load(s: &Arc<CudaStream>) -> Result<Self> {
+    /// Load (once per context; never call inside a graph capture) and register for [`Self::cached`].
+    fn for_stream(s: &Arc<CudaStream>) -> Result<Arc<Self>> {
+        let key = s.context().cu_ctx() as usize;
+        if let Some(f) = nc_fuse_reg().lock().unwrap().get(&key) {
+            return Ok(f.clone());
+        }
         let module = s.context().load_module(cudarc::nvrtc::Ptx::from_src(crate::ptx::KERNELS_PTX))?;
         let write_read2 = module.load_function("nc_hc_write_read2_norm_f32")?;
-        Ok(Self { _module: module, write_read2 })
+        let add = module.load_function("add_f32")?;
+        let f = Arc::new(Self { _module: module, write_read2, add });
+        nc_fuse_reg().lock().unwrap().insert(key, f.clone());
+        Ok(f)
+    }
+
+    /// The already-loaded kernels of `s`'s context (capture-safe lookup; `None` if never loaded).
+    fn cached(s: &Arc<CudaStream>) -> Option<Arc<Self>> {
+        nc_fuse_reg().lock().unwrap().get(&(s.context().cu_ctx() as usize)).cloned()
+    }
+
+    /// `out[0..n] = a[0..n] + b[0..n]` on raw device addresses.
+    fn add_raw(&self, s: &Arc<CudaStream>, out: u64, a: u64, b: u64, n: u32) -> Result<()> {
+        let mut lb = s.launch_builder(&self.add);
+        lb.arg(&out).arg(&a).arg(&b).arg(&n);
+        let cfg =
+            LaunchConfig { grid_dim: (n.div_ceil(256).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
     }
 }
 
@@ -4823,8 +4855,15 @@ fn exec_ffn_shard(
                     None
                 };
                 lu.matmul(k, moe_routed_part, lat_reduced, lu_act, m)?;
-                s.memcpy_dtod(&lat_reduced.slice(t_n * exp_in_dim..fold_len), &mut d_part.slice_mut(0..t_n * h))?;
-                k.add_assign(d_part, moe_routed_part, (t_n * h) as u32)?;
+                if let Some(fz) = NcFuseK::cached(s) {
+                    // `d = shared_reduced + routed` in one launch (same `a + b` order as below).
+                    let tail = dev_addr_f32(s, lat_reduced) + (t_n * exp_in_dim * 4) as u64;
+                    let (d_ptr, r_ptr) = (dev_addr_f32(s, d_part), dev_addr_f32(s, moe_routed_part));
+                    fz.add_raw(s, d_ptr, tail, r_ptr, (t_n * h) as u32)?;
+                } else {
+                    s.memcpy_dtod(&lat_reduced.slice(t_n * exp_in_dim..fold_len), &mut d_part.slice_mut(0..t_n * h))?;
+                    k.add_assign(d_part, moe_routed_part, (t_n * h) as u32)?;
+                }
                 np_mark(s, NP_LAT_UP);
                 return Ok(true);
             }
