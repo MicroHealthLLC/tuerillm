@@ -804,3 +804,539 @@ pub unsafe extern "ptx-kernel" fn nc_mtp_pick_best_batch_f32(
     *ids_out.add(row as usize) = best_id;
     *draft_out.add(row as usize * draft_stride as usize + step_idx as usize) = best_id;
 }
+
+// ----------------------------------------------------------------------------
+// Fast GDP verify/decode: register-resident prep + coalesced sector-aligned scan
+// ----------------------------------------------------------------------------
+
+#[inline(always)]
+unsafe fn shfl_xor_f32(v: f32, mask: u32) -> f32 {
+    let other_bits: u32;
+    core::arch::asm!(
+        "shfl.sync.bfly.b32 {o}, {a}, {d}, 0x1f, 0xffffffff;",
+        o = out(reg32) other_bits,
+        a = in(reg32) v.to_bits(),
+        d = in(reg32) mask,
+    );
+    f32::from_bits(other_bits)
+}
+
+#[inline(always)]
+unsafe fn conv_step_reg_ptr(
+    st: &mut [f32; 3],
+    conv_w: *const f32,
+    conv_b: *const f32,
+    c: usize,
+    xv: f32,
+    hist: usize,
+    ks: usize,
+    has_cw: bool,
+    has_cb: bool,
+) -> f32 {
+    if has_cw {
+        let wp = conv_w.add(c * ks);
+        let mut acc = if has_cb { *conv_b.add(c) } else { 0.0 };
+        if hist >= 1 {
+            acc += st[0] * *wp.add(0);
+        }
+        if hist >= 2 {
+            acc += st[1] * *wp.add(1);
+        }
+        if hist >= 3 {
+            acc += st[2] * *wp.add(2);
+        }
+        acc += xv * *wp.add(hist);
+        if hist == 3 {
+            st[0] = st[1];
+            st[1] = st[2];
+            st[2] = xv;
+        } else if hist == 2 {
+            st[0] = st[1];
+            st[1] = xv;
+        } else if hist == 1 {
+            st[0] = xv;
+        }
+        math::silu_one(acc)
+    } else {
+        math::silu_one(xv)
+    }
+}
+
+/// Register-resident `GDP` prologue (`conv + SiLU + L2 norm + alpha/beta + optional snap_conv`).
+/// Supports `n_seqs >= 1` packed sequences via nullable CSR `row_starts[0..=n_seqs]` (when null,
+/// each sequence has length 1: `ti_start = seq, ti_end = seq + 1`, zero host upload needed!).
+/// Keeps only conv history taps in registers and streams read-only `conv_w`/`conv_b` from L1 so
+/// register count stays spill-free (`local_B = 0`).
+/// Requires `num_hh <= 4`, `head_k <= 128`, `head_v <= 128`, `kernel_size <= 4`.
+/// Launch: `grid = (n_seqs * nh_sh, 1, 1)`, `block = (128, 1, 1)`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments, unused_assignments)]
+pub unsafe extern "ptx-kernel" fn nc_gdp_verify_prep_f32(
+    conv_out: *mut f32,
+    ab_out: *mut f32,
+    qkvg_all: *const f32,
+    ab_all: *const f32,
+    conv_w: *const f32,
+    conv_b: *const f32,
+    a_neg_exp: *const f32,
+    dt_bias: *const f32,
+    conv_state_ptrs: *const u64,
+    row_starts: *const u32,
+    snap_conv: *mut f32,
+    n_seqs: u32,
+    nh_sh: u32,
+    num_hh: u32,
+    head_k: u32,
+    head_v: u32,
+    kernel_size: u32,
+    has_decay_min: u32,
+    decay_min: f32,
+) {
+    let nh = nh_sh as usize;
+    let ns = n_seqs as usize;
+    let nhh = num_hh as usize;
+    if nh == 0 || ns == 0 || nhh == 0 || nhh > 4 {
+        return;
+    }
+    let g = _block_idx_x() as usize;
+    if g >= ns * nh {
+        return;
+    }
+    let seq = g / nh;
+    let h = g % nh;
+    let (ti_start, ti_end) = if row_starts.is_null() {
+        (seq, seq + 1)
+    } else {
+        (*row_starts.add(seq) as usize, *row_starts.add(seq + 1) as usize)
+    };
+    if ti_start >= ti_end {
+        return;
+    }
+
+    let t = _thread_idx_x() as usize;
+    let wid = t >> 5;
+    let lane = t & 31;
+    let hk = head_k as usize;
+    let hv = head_v as usize;
+    let ks = kernel_size as usize;
+    let hist = ks.saturating_sub(1);
+    if hk > 128 || hv > 128 || ks > 4 {
+        return;
+    }
+
+    let q_dim = nh * hk;
+    let k_dim = nhh * q_dim;
+    let v_dim = nhh * nh * hv;
+    let gate_dim = nh * hv;
+    let conv_dim = q_dim + k_dim + v_dim;
+    let total_qkvg = conv_dim + gate_dim;
+    let ab_dim = nh + nhh * nh;
+    let conv_elems = hist * conv_dim;
+
+    let has_cw = !conv_w.is_null();
+    let has_cb = !conv_b.is_null();
+    let has_dmin = has_decay_min != 0;
+    let save_conv = !snap_conv.is_null() && hist > 0 && has_cw;
+
+    let conv_state = (*conv_state_ptrs.add(seq)) as *mut f32;
+    let a_val = *a_neg_exp.add(h);
+    let dt_b = *dt_bias.add(h);
+    let q_scale = 1.0 / math::sqrtf(hk as f32);
+
+    // Load initial conv_state taps ONCE into registers (conv_w/conv_b hit L1 cache).
+    let q_c = h * hk + t;
+    let q_ok = t < hk;
+    let v_ok = t < hv;
+
+    let mut qh = [0.0f32; 3];
+    if q_ok && has_cw {
+        if hist >= 1 {
+            qh[0] = *conv_state.add(q_c);
+        }
+        if hist >= 2 {
+            qh[1] = *conv_state.add(conv_dim + q_c);
+        }
+        if hist >= 3 {
+            qh[2] = *conv_state.add(2 * conv_dim + q_c);
+        }
+    }
+
+    let mut kh = [[0.0f32; 3]; 4];
+    let mut vh = [[0.0f32; 3]; 4];
+    u4!(r, nhh, {
+        if has_cw {
+            if q_ok {
+                let kc = q_dim + (r * nh + h) * hk + t;
+                if hist >= 1 {
+                    kh[r][0] = *conv_state.add(kc);
+                }
+                if hist >= 2 {
+                    kh[r][1] = *conv_state.add(conv_dim + kc);
+                }
+                if hist >= 3 {
+                    kh[r][2] = *conv_state.add(2 * conv_dim + kc);
+                }
+            }
+            if v_ok {
+                let vc = q_dim + k_dim + (r * nh + h) * hv + t;
+                if hist >= 1 {
+                    vh[r][0] = *conv_state.add(vc);
+                }
+                if hist >= 2 {
+                    vh[r][1] = *conv_state.add(conv_dim + vc);
+                }
+                if hist >= 3 {
+                    vh[r][2] = *conv_state.add(2 * conv_dim + vc);
+                }
+            }
+        }
+    });
+
+    // 4-slot ring buffer (4 * 20 floats = 320 B): 1 barrier per token for `len <= 4`.
+    let sm = super::smem_f32();
+
+    let mut ti = ti_start;
+    while ti < ti_end {
+        let local_t = ti - ti_start;
+        let slot = local_t & 3;
+        if local_t >= 4 && slot == 0 {
+            _syncthreads();
+        }
+        let sb = sm.add(slot * 20);
+
+        // Snapshot pre-step conv_state directly from registers.
+        if save_conv {
+            let sc = snap_conv.add(ti * conv_elems);
+            if q_ok {
+                if hist >= 1 {
+                    *sc.add(q_c) = qh[0];
+                }
+                if hist >= 2 {
+                    *sc.add(conv_dim + q_c) = qh[1];
+                }
+                if hist >= 3 {
+                    *sc.add(2 * conv_dim + q_c) = qh[2];
+                }
+            }
+            u4!(r, nhh, {
+                if q_ok {
+                    let kc = q_dim + (r * nh + h) * hk + t;
+                    if hist >= 1 {
+                        *sc.add(kc) = kh[r][0];
+                    }
+                    if hist >= 2 {
+                        *sc.add(conv_dim + kc) = kh[r][1];
+                    }
+                    if hist >= 3 {
+                        *sc.add(2 * conv_dim + kc) = kh[r][2];
+                    }
+                }
+                if v_ok {
+                    let vc = q_dim + k_dim + (r * nh + h) * hv + t;
+                    if hist >= 1 {
+                        *sc.add(vc) = vh[r][0];
+                    }
+                    if hist >= 2 {
+                        *sc.add(conv_dim + vc) = vh[r][1];
+                    }
+                    if hist >= 3 {
+                        *sc.add(2 * conv_dim + vc) = vh[r][2];
+                    }
+                }
+            });
+        }
+
+        let qkvg_row = qkvg_all.add(ti * total_qkvg);
+        let ab_row = ab_all.add(ti * ab_dim);
+        let out_row = conv_out.add(ti * conv_dim);
+        let ab_o = ab_out.add(ti * ab_dim);
+
+        let qv = if q_ok {
+            conv_step_reg_ptr(&mut qh, conv_w, conv_b, q_c, *qkvg_row.add(q_c), hist, ks, has_cw, has_cb)
+        } else {
+            0.0
+        };
+        let q_wsum = super::warp_sum_f32(qv * qv);
+        if lane == 0 {
+            *sb.add(wid) = q_wsum;
+        }
+
+        let mut kv = [0.0f32; 4];
+        u4!(r, nhh, {
+            if q_ok {
+                let kc = q_dim + (r * nh + h) * hk + t;
+                kv[r] = conv_step_reg_ptr(&mut kh[r], conv_w, conv_b, kc, *qkvg_row.add(kc), hist, ks, has_cw, has_cb);
+            }
+            let kwsum = super::warp_sum_f32(kv[r] * kv[r]);
+            if lane == 0 {
+                *sb.add((r + 1) * 4 + wid) = kwsum;
+            }
+            if v_ok {
+                let vc = q_dim + k_dim + (r * nh + h) * hv + t;
+                *out_row.add(vc) =
+                    conv_step_reg_ptr(&mut vh[r], conv_w, conv_b, vc, *qkvg_row.add(vc), hist, ks, has_cw, has_cb);
+            }
+        });
+
+        _syncthreads();
+
+        if q_ok {
+            let qt = *sb.add(0) + *sb.add(1) + *sb.add(2) + *sb.add(3);
+            let qn = math::sqrtf(qt);
+            let q_inv = q_scale / (if qn > 1e-6 { qn } else { 1e-6 });
+            *out_row.add(q_c) = qv * q_inv;
+            u4!(r, nhh, {
+                let base = (r + 1) * 4;
+                let kt = *sb.add(base) + *sb.add(base + 1) + *sb.add(base + 2) + *sb.add(base + 3);
+                let kn = math::sqrtf(kt);
+                let k_inv = 1.0 / (if kn > 1e-6 { kn } else { 1e-6 });
+                let kc = q_dim + (r * nh + h) * hk + t;
+                *out_row.add(kc) = kv[r] * k_inv;
+            });
+        }
+        if t == 0 {
+            *ab_o.add(h) = math::compute_gdp_decay(a_val, *ab_row.add(h), dt_b, has_dmin, decay_min);
+            u4!(r, nhh, {
+                *ab_o.add(nh + r * nh + h) = math::sigmoid_one(*ab_row.add(nh + r * nh + h));
+            });
+        }
+
+        ti += 1;
+    }
+
+    // Write final conv_state ONCE from registers.
+    if has_cw && hist > 0 {
+        if q_ok {
+            if hist >= 1 {
+                *conv_state.add(q_c) = qh[0];
+            }
+            if hist >= 2 {
+                *conv_state.add(conv_dim + q_c) = qh[1];
+            }
+            if hist >= 3 {
+                *conv_state.add(2 * conv_dim + q_c) = qh[2];
+            }
+        }
+        u4!(r, nhh, {
+            if q_ok {
+                let kc = q_dim + (r * nh + h) * hk + t;
+                if hist >= 1 {
+                    *conv_state.add(kc) = kh[r][0];
+                }
+                if hist >= 2 {
+                    *conv_state.add(conv_dim + kc) = kh[r][1];
+                }
+                if hist >= 3 {
+                    *conv_state.add(2 * conv_dim + kc) = kh[r][2];
+                }
+            }
+            if v_ok {
+                let vc = q_dim + k_dim + (r * nh + h) * hv + t;
+                if hist >= 1 {
+                    *conv_state.add(vc) = vh[r][0];
+                }
+                if hist >= 2 {
+                    *conv_state.add(conv_dim + vc) = vh[r][1];
+                }
+                if hist >= 3 {
+                    *conv_state.add(2 * conv_dim + vc) = vh[r][2];
+                }
+            }
+        });
+    }
+}
+
+/// Multi-warp register-resident `GDP` delta-rule scan (`TJ = 8` coalesced 32B sectors, `HK = 128`).
+/// `NWARPS = KSPLIT / 4`, `block = (NWARPS * 32, 1, 1)`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gdp_scan_mw_tj8_hk128<const NWARPS: usize, const NK: usize>(
+    v_out: *mut f32,
+    conv_out: *const f32,
+    ab_out: *const f32,
+    delta_state_ptrs: *const u64,
+    row_starts: *const u32,
+    snap_delta: *mut f32,
+    n_seqs: u32,
+    nh_sh: u32,
+    num_hh: u32,
+    head_v: u32,
+) {
+    let nh = nh_sh as usize;
+    let ns = n_seqs as usize;
+    let nhh = num_hh as usize;
+    let g = _block_idx_x() as usize;
+    if nh == 0 || ns == 0 || nhh == 0 || nhh > 4 || g >= ns * nh {
+        return;
+    }
+    let seq = g / nh;
+    let h = g % nh;
+    let (ti_start, ti_end) = if row_starts.is_null() {
+        (seq, seq + 1)
+    } else {
+        (*row_starts.add(seq) as usize, *row_starts.add(seq + 1) as usize)
+    };
+    if ti_start >= ti_end {
+        return;
+    }
+    let hv = head_v as usize;
+    let t = _thread_idx_x() as usize;
+    let wid = t >> 5;
+    let lane = t & 31;
+    let cj = lane & 7;
+    let ks_id = t >> 3;
+    let j = _block_idx_y() as usize * 8 + cj;
+    let j_ok = j < hv;
+    let ii0 = ks_id * NK;
+
+    const HK: usize = 128;
+    let q_dim = nh * HK;
+    let k_dim = nhh * q_dim;
+    let conv_dim = q_dim + k_dim + nhh * nh * hv;
+    let gate_dim = nh * hv;
+    let ab_dim = nh + nhh * nh;
+    let state_h = HK * hv;
+    let state_all = nh * state_h;
+    let s_base = h * state_h;
+    let save_delta = !snap_delta.is_null();
+
+    let sm = super::smem_f32();
+    let delta_state = (*delta_state_ptrs.add(seq)) as *mut f32;
+    let col_base = delta_state.add(s_base + ii0 * hv + j);
+
+    let mut s = [0.0f32; NK];
+    if j_ok {
+        let mut m = 0usize;
+        while m < NK {
+            s[m] = *col_base.add(m * hv);
+            m += 1;
+        }
+    }
+
+    let mut red_step = 0usize;
+    let mut ti = ti_start;
+    while ti < ti_end {
+        if save_delta && j_ok {
+            let sd_base = snap_delta.add(ti * state_all + s_base + ii0 * hv + j);
+            let mut m = 0usize;
+            while m < NK {
+                *sd_base.add(m * hv) = s[m];
+                m += 1;
+            }
+        }
+        let row = conv_out.add(ti * conv_dim);
+        let ab = ab_out.add(ti * ab_dim);
+        let alpha = *ab.add(h);
+
+        u4!(r, nhh, {
+            if r == 0 {
+                let mut m = 0usize;
+                while m < NK {
+                    s[m] *= alpha;
+                    m += 1;
+                }
+            }
+            let k_ptr = row.add(q_dim + (r * nh + h) * HK + ii0);
+            let mut p = 0.0f32;
+            let mut m = 0usize;
+            while m < NK {
+                p += s[m] * *k_ptr.add(m);
+                m += 1;
+            }
+            p += shfl_xor_f32(p, 16);
+            p += shfl_xor_f32(p, 8);
+            let sb = sm.add((red_step & 3) * (NWARPS * 8));
+            if lane < 8 {
+                *sb.add(wid * 8 + cj) = p;
+            }
+            _syncthreads();
+            let mut pred = 0.0f32;
+            let mut w = 0usize;
+            while w < NWARPS {
+                pred += *sb.add(w * 8 + cj);
+                w += 1;
+            }
+            red_step += 1;
+            if (red_step & 3) == 0 && red_step >= 4 {
+                _syncthreads();
+            }
+            let beta = *ab.add(nh + r * nh + h);
+            let vv = if j_ok { *row.add(q_dim + k_dim + (r * nh + h) * hv + j) } else { 0.0 };
+            let delta = beta * (vv - pred);
+            let mut m = 0usize;
+            while m < NK {
+                s[m] += *k_ptr.add(m) * delta;
+                m += 1;
+            }
+        });
+
+        let q_ptr = row.add(h * HK + ii0);
+        let mut o = 0.0f32;
+        let mut m = 0usize;
+        while m < NK {
+            o += s[m] * *q_ptr.add(m);
+            m += 1;
+        }
+        o += shfl_xor_f32(o, 16);
+        o += shfl_xor_f32(o, 8);
+        let sb = sm.add((red_step & 3) * (NWARPS * 8));
+        if lane < 8 {
+            *sb.add(wid * 8 + cj) = o;
+        }
+        _syncthreads();
+        if ks_id == 0 && j_ok {
+            let mut osum = 0.0f32;
+            let mut w = 0usize;
+            while w < NWARPS {
+                osum += *sb.add(w * 8 + cj);
+                w += 1;
+            }
+            *v_out.add(ti * gate_dim + h * hv + j) = osum;
+        }
+        red_step += 1;
+        if (red_step & 3) == 0 && red_step >= 4 {
+            _syncthreads();
+        }
+        ti += 1;
+    }
+
+    if j_ok {
+        let mut m = 0usize;
+        while m < NK {
+            *col_base.add(m * hv) = s[m];
+            m += 1;
+        }
+    }
+}
+
+/// Register-resident `GDP` delta-rule scan (`TJ = 8` coalesced 32B sectors, `KSPLIT = 16`,
+/// `NK = 8`, `HK = 128`, `num_hh <= 4`). Selected by benchmark across Nano-95B and Flash-422B
+/// decode (`B=1,4,5,8`) and speculative verify (`B=1,4,5` packed `row_starts` with snapshots).
+/// Launch: `grid = (n_seqs * nh_sh, ceil(head_v / 8), 1)`, `block = (128, 1, 1)`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "ptx-kernel" fn nc_gdp_scan_tj8_ks16_f32(
+    v_out: *mut f32,
+    conv_out: *const f32,
+    ab_out: *const f32,
+    delta_state_ptrs: *const u64,
+    row_starts: *const u32,
+    snap_delta: *mut f32,
+    n_seqs: u32,
+    nh_sh: u32,
+    num_hh: u32,
+    head_v: u32,
+) {
+    gdp_scan_mw_tj8_hk128::<4, 8>(
+        v_out,
+        conv_out,
+        ab_out,
+        delta_state_ptrs,
+        row_starts,
+        snap_delta,
+        n_seqs,
+        nh_sh,
+        num_hh,
+        head_v,
+    );
+}

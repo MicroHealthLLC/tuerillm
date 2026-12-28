@@ -1198,6 +1198,13 @@ fn nc_mtp_no_replay_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("TLLM_NC_MTP_NO_REPLAY").map_or(true, |v| v != "0"))
 }
 
+/// `TLLM_NC_GDP_FAST=0` reverts GDP verify/decode from the register-resident delta-rule scan
+/// back to `nc_gdp_verify_snap_f32` / `gdp_fused_tokens`.
+fn nc_gdp_fast_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_NC_GDP_FAST").map_or(true, |v| v != "0"))
+}
+
 /// `TLLM_NC_BATCH_MTP=0` disables batched MTP speculative verification (`batched_verify`) at `B >= 2`.
 fn nc_batch_mtp_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1257,6 +1264,10 @@ struct NcFuseK {
     add: CudaFunction,
     /// `nc_gdp_verify_snap_f32`: multi-/single-seq GDP verify with per-token state snapshots.
     gdp_verify_snap: Option<CudaFunction>,
+    /// `nc_gdp_verify_prep_f32`: register-resident GDP prologue (conv + SiLU + L2 norm + alpha/beta).
+    gdp_verify_prep: Option<CudaFunction>,
+    /// `nc_gdp_scan_tj8_ks16_f32`: coalesced register-resident GDP delta-rule scan (`HK == 128`).
+    gdp_scan_tj8_ks16: Option<CudaFunction>,
     /// `nc_copy_multi_f32`: single-launch restore of all GDP layers' `(conv_state, delta_state)`.
     copy_multi: Option<CudaFunction>,
     /// `nc_mtp_gather_h_f32`: gather rows from `MtpHead::h_ring` or `ws.mtp_x`.
@@ -1299,6 +1310,8 @@ impl NcFuseK {
         let write_read2_quant = module.load_function("nc_hc_write_read2_norm_quant_f32").ok();
         let add = module.load_function("add_f32")?;
         let gdp_verify_snap = module.load_function("nc_gdp_verify_snap_f32").ok();
+        let gdp_verify_prep = module.load_function("nc_gdp_verify_prep_f32").ok();
+        let gdp_scan_tj8_ks16 = module.load_function("nc_gdp_scan_tj8_ks16_f32").ok();
         let copy_multi = module.load_function("nc_copy_multi_f32").ok();
         let mtp_gather_h = module.load_function("nc_mtp_gather_h_f32").ok();
         let mtp_scatter_h = module.load_function("nc_mtp_scatter_h_f32").ok();
@@ -1310,6 +1323,8 @@ impl NcFuseK {
             write_read2_quant,
             add,
             gdp_verify_snap,
+            gdp_verify_prep,
+            gdp_scan_tj8_ks16,
             copy_multi,
             mtp_gather_h,
             mtp_scatter_h,
@@ -1322,6 +1337,10 @@ impl NcFuseK {
 
     fn has_gdp_verify_snap(&self) -> bool {
         self.gdp_verify_snap.is_some()
+    }
+
+    fn has_gdp_fast(&self) -> bool {
+        self.gdp_verify_prep.is_some() && self.gdp_scan_tj8_ks16.is_some()
     }
 
     fn has_copy_multi(&self) -> bool {
@@ -1482,6 +1501,115 @@ impl NcFuseK {
             .arg(&has_dmin)
             .arg(&dmin);
         let cfg = LaunchConfig { grid_dim: (n_seqs * nh_sh, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Launch `nc_gdp_verify_prep_f32`: register-resident GDP prologue writing normalized
+    /// `(conv_out, ab_out)` into `scratch` (packed as `conv_out[0..t*conv_dim]`,
+    /// `ab_out[t*conv_dim..t*(conv_dim+ab_dim)]`) and optionally saving `snap_conv`.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_gdp_verify_prep(
+        &self,
+        s: &Arc<CudaStream>,
+        scratch: &mut CudaSlice<f32>,
+        conv_out_elems: usize,
+        qkvg_all: &CudaSlice<f32>,
+        ab_all: &CudaSlice<f32>,
+        conv_w: Option<&CudaSlice<f32>>,
+        conv_b: Option<&CudaSlice<f32>>,
+        a_neg_exp: &CudaSlice<f32>,
+        dt_bias: &CudaSlice<f32>,
+        conv_state_ptrs: &CudaSlice<u64>,
+        row_starts: Option<&CudaSlice<u32>>,
+        snap_conv: Option<&mut CudaSlice<f32>>,
+        n_seqs: u32,
+        nh_sh: u32,
+        num_hh: u32,
+        head_k: u32,
+        head_v: u32,
+        kernel_size: u32,
+        decay_min: Option<f32>,
+    ) -> Result<()> {
+        let f = self.gdp_verify_prep.as_ref().context("nc_gdp_verify_prep_f32 missing from PTX")?;
+        if n_seqs == 0 || nh_sh == 0 {
+            return Ok(());
+        }
+        let conv_out_ptr: u64 = dev_addr_f32(s, scratch);
+        let ab_out_ptr: u64 = conv_out_ptr + (conv_out_elems * 4) as u64;
+        let cw_ptr: u64 = conv_w.map_or(0, |b| dev_addr_f32(s, b));
+        let cb_ptr: u64 = conv_b.map_or(0, |b| dev_addr_f32(s, b));
+        let rs_ptr: u64 = row_starts.map_or(0, |b| b.device_ptr(s).0);
+        let sc_ptr: u64 = snap_conv.map_or(0, |b| dev_addr_f32(s, b));
+        let (has_dmin, dmin): (u32, f32) = match decay_min {
+            Some(v) => (1, v),
+            None => (0, 0.0),
+        };
+        let mut lb = s.launch_builder(f);
+        lb.arg(&conv_out_ptr)
+            .arg(&ab_out_ptr)
+            .arg(qkvg_all)
+            .arg(ab_all)
+            .arg(&cw_ptr)
+            .arg(&cb_ptr)
+            .arg(a_neg_exp)
+            .arg(dt_bias)
+            .arg(conv_state_ptrs)
+            .arg(&rs_ptr)
+            .arg(&sc_ptr)
+            .arg(&n_seqs)
+            .arg(&nh_sh)
+            .arg(&num_hh)
+            .arg(&head_k)
+            .arg(&head_v)
+            .arg(&kernel_size)
+            .arg(&has_dmin)
+            .arg(&dmin);
+        let cfg = LaunchConfig { grid_dim: (n_seqs * nh_sh, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Launch `nc_gdp_scan_tj8_ks16_f32`: coalesced register-resident GDP delta-rule scan (`HK == 128`).
+    #[allow(clippy::too_many_arguments)]
+    fn launch_gdp_scan_tj8_ks16(
+        &self,
+        s: &Arc<CudaStream>,
+        v_out: &mut CudaSlice<f32>,
+        scratch: &CudaSlice<f32>,
+        conv_out_elems: usize,
+        delta_state_ptrs: &CudaSlice<u64>,
+        row_starts: Option<&CudaSlice<u32>>,
+        snap_delta: Option<&mut CudaSlice<f32>>,
+        n_seqs: u32,
+        nh_sh: u32,
+        num_hh: u32,
+        head_v: u32,
+    ) -> Result<()> {
+        let f = self.gdp_scan_tj8_ks16.as_ref().context("nc_gdp_scan_tj8_ks16_f32 missing from PTX")?;
+        if n_seqs == 0 || nh_sh == 0 {
+            return Ok(());
+        }
+        let conv_out_ptr: u64 = dev_addr_f32(s, scratch);
+        let ab_out_ptr: u64 = conv_out_ptr + (conv_out_elems * 4) as u64;
+        let rs_ptr: u64 = row_starts.map_or(0, |b| b.device_ptr(s).0);
+        let sd_ptr: u64 = snap_delta.map_or(0, |b| dev_addr_f32(s, b));
+        let mut lb = s.launch_builder(f);
+        lb.arg(v_out)
+            .arg(&conv_out_ptr)
+            .arg(&ab_out_ptr)
+            .arg(delta_state_ptrs)
+            .arg(&rs_ptr)
+            .arg(&sd_ptr)
+            .arg(&n_seqs)
+            .arg(&nh_sh)
+            .arg(&num_hh)
+            .arg(&head_v);
+        let cfg = LaunchConfig {
+            grid_dim: (n_seqs * nh_sh, head_v.div_ceil(8), 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -4035,6 +4163,7 @@ fn exec_gdp_tokens(
     delta_ptrs_dev: &CudaSlice<u64>,
     batched_seqs: bool,
     verify_snap: Option<GdpVerifySnap<'_>>,
+    fuse: Option<&NcFuseK>,
     nh_sh: usize,
     num_hh: usize,
     head_k: usize,
@@ -4081,29 +4210,78 @@ fn exec_gdp_tokens(
     repack.matmul(k, w_ab, ab_all, normed, normed_act, norm_src, act_scratch, m)?;
     let t1 = now()?;
 
+    let fast_geom = nc_gdp_fast_enabled()
+        && conv_w.is_some()
+        && head_k == 128
+        && head_v <= 128
+        && (1..=4).contains(&num_hh)
+        && cfg.ssm_conv_kernel <= 4;
     if let Some(vs) = verify_snap {
-        vs.fuse.launch_gdp_verify_snap(
-            s,
-            all_v_out,
-            qkvg_all,
-            ab_all,
-            conv_w,
-            conv_b,
-            a_neg_exp_dev,
-            dt_bias_dev,
-            conv_ptrs_dev,
-            delta_ptrs_dev,
-            vs.row_starts,
-            Some(vs.snap_conv),
-            Some(vs.snap_delta),
-            vs.n_seqs as u32,
-            nh_sh as u32,
-            num_hh as u32,
-            head_k as u32,
-            head_v as u32,
-            cfg.ssm_conv_kernel as u32,
-            cfg.ssm_decay_min,
-        )?;
+        if fast_geom && vs.fuse.has_gdp_fast() {
+            let ab_dim = nh_sh + num_hh * nh_sh;
+            let conv_out_elems = t_n * conv_dim;
+            let need = conv_out_elems + t_n * ab_dim;
+            if gdp_scratch.len() < need {
+                *gdp_scratch = s.alloc_zeros::<f32>(need.next_power_of_two())?;
+            }
+            vs.fuse.launch_gdp_verify_prep(
+                s,
+                gdp_scratch,
+                conv_out_elems,
+                qkvg_all,
+                ab_all,
+                conv_w,
+                conv_b,
+                a_neg_exp_dev,
+                dt_bias_dev,
+                conv_ptrs_dev,
+                Some(vs.row_starts),
+                Some(vs.snap_conv),
+                vs.n_seqs as u32,
+                nh_sh as u32,
+                num_hh as u32,
+                head_k as u32,
+                head_v as u32,
+                cfg.ssm_conv_kernel as u32,
+                cfg.ssm_decay_min,
+            )?;
+            vs.fuse.launch_gdp_scan_tj8_ks16(
+                s,
+                all_v_out,
+                gdp_scratch,
+                conv_out_elems,
+                delta_ptrs_dev,
+                Some(vs.row_starts),
+                Some(vs.snap_delta),
+                vs.n_seqs as u32,
+                nh_sh as u32,
+                num_hh as u32,
+                head_v as u32,
+            )?;
+        } else {
+            vs.fuse.launch_gdp_verify_snap(
+                s,
+                all_v_out,
+                qkvg_all,
+                ab_all,
+                conv_w,
+                conv_b,
+                a_neg_exp_dev,
+                dt_bias_dev,
+                conv_ptrs_dev,
+                delta_ptrs_dev,
+                vs.row_starts,
+                Some(vs.snap_conv),
+                Some(vs.snap_delta),
+                vs.n_seqs as u32,
+                nh_sh as u32,
+                num_hh as u32,
+                head_k as u32,
+                head_v as u32,
+                cfg.ssm_conv_kernel as u32,
+                cfg.ssm_decay_min,
+            )?;
+        }
     } else {
         let par = !batched_seqs
             && t_n > 1
@@ -4133,6 +4311,48 @@ fn exec_gdp_tokens(
                 head_v as u32,
                 cfg.ssm_conv_kernel as u32,
                 cfg.ssm_decay_min,
+            )?;
+        } else if fast_geom && (t_n == 1 || batched_seqs) && fuse.is_some_and(NcFuseK::has_gdp_fast) {
+            let fz = fuse.unwrap();
+            let ab_dim = nh_sh + num_hh * nh_sh;
+            let conv_out_elems = t_n * conv_dim;
+            let need = conv_out_elems + t_n * ab_dim;
+            if gdp_scratch.len() < need {
+                *gdp_scratch = s.alloc_zeros::<f32>(need.next_power_of_two())?;
+            }
+            fz.launch_gdp_verify_prep(
+                s,
+                gdp_scratch,
+                conv_out_elems,
+                qkvg_all,
+                ab_all,
+                conv_w,
+                conv_b,
+                a_neg_exp_dev,
+                dt_bias_dev,
+                conv_ptrs_dev,
+                None,
+                None,
+                m,
+                nh_sh as u32,
+                num_hh as u32,
+                head_k as u32,
+                head_v as u32,
+                cfg.ssm_conv_kernel as u32,
+                cfg.ssm_decay_min,
+            )?;
+            fz.launch_gdp_scan_tj8_ks16(
+                s,
+                all_v_out,
+                gdp_scratch,
+                conv_out_elems,
+                delta_ptrs_dev,
+                None,
+                None,
+                m,
+                nh_sh as u32,
+                num_hh as u32,
+                head_v as u32,
             )?;
         } else {
             k.gdp_fused_tokens(
@@ -6806,6 +7026,7 @@ impl NemoChonkBackend {
                                 },
                                 false,
                                 None,
+                                ws.fuse.as_deref(),
                                 *nh_sh,
                                 *num_hh,
                                 *head_k,
@@ -8031,6 +8252,7 @@ impl NemoChonkBackend {
                                 &ws.batch_delta_ptrs[*linear_slot],
                                 !is_ss,
                                 vs,
+                                ws.fuse.as_deref(),
                                 *nh_sh,
                                 *num_hh,
                                 *head_k,
@@ -11417,6 +11639,354 @@ mod fold_gpu_tests {
         let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
         eprintln!("nc_copy_multi_f32 Flash-422B scale (40 GDP layers, 8.24 MB): {us:.1} us/restore");
         drop((bufs_dst, bufs_src));
+    }
+
+    /// Correctness + microbenchmark for `nc_gdp_verify_prep_f32` + `nc_gdp_scan_tj8_ks16_f32`
+    /// vs `nc_gdp_verify_snap_f32` (and `gdp_fused_tokens`) on Nano-95B (`nh=3`) and Flash-422B
+    /// (`nh=5`) shapes across single/batched decode (`B=1,4,5,8`) and speculative verify (`B=1,4,5`).
+    #[test]
+    fn gdp_fast_scan_verify_and_bench() {
+        use cudarc::driver::sys as cu;
+        let ctx = match std::panic::catch_unwind(|| cudarc::driver::CudaContext::new(0)) {
+            Ok(Ok(c)) => c,
+            _ => {
+                eprintln!("no CUDA device; skipping");
+                return;
+            }
+        };
+        let k = Kernels::load(&ctx).unwrap();
+        let s = k.stream().clone();
+        let fz = NcFuseK::for_stream(&s).unwrap();
+        assert!(fz.has_gdp_verify_snap(), "nc_gdp_verify_snap_f32 missing from PTX");
+        assert!(fz.has_gdp_fast(), "nc_gdp_verify_prep_f32 / nc_gdp_scan_tj8_ks16_f32 missing from PTX");
+
+        let func_stats = |name: &str, f: &CudaFunction| {
+            let (mut regs, mut loc, mut shm, mut maxt) = (0i32, 0i32, 0i32, 0i32);
+            unsafe {
+                let cf = f.cu_function();
+                let _ = cu::cuFuncGetAttribute(&mut regs, cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_NUM_REGS, cf);
+                let _ =
+                    cu::cuFuncGetAttribute(&mut loc, cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, cf);
+                let _ =
+                    cu::cuFuncGetAttribute(&mut shm, cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, cf);
+                let _ = cu::cuFuncGetAttribute(
+                    &mut maxt,
+                    cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+                    cf,
+                );
+            }
+            eprintln!("  attr {name:28} regs={regs:3} local_B={loc:4} smem_B={shm:4} max_thr={maxt}");
+        };
+        eprintln!("=== JIT kernel attributes ===");
+        func_stats("nc_gdp_verify_snap_f32", fz.gdp_verify_snap.as_ref().unwrap());
+        func_stats("nc_gdp_verify_prep_f32", fz.gdp_verify_prep.as_ref().unwrap());
+        func_stats("nc_gdp_scan_tj8_ks16_f32", fz.gdp_scan_tj8_ks16.as_ref().unwrap());
+
+        let max_abs_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b).map(|(&x, &y)| (x - y).abs()).fold(0.0f32, |m, d| if d.is_nan() || d > m { d } else { m })
+        };
+
+        let mut ev0: cu::CUevent = std::ptr::null_mut();
+        let mut ev1: cu::CUevent = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(cu::cuEventCreate(&mut ev0, 0), cu::cudaError_enum::CUDA_SUCCESS);
+            assert_eq!(cu::cuEventCreate(&mut ev1, 0), cu::cudaError_enum::CUDA_SUCCESS);
+        }
+        let time_op = |warmup: usize, iters: usize, op: &mut dyn FnMut()| -> (f64, f64) {
+            for _ in 0..warmup {
+                op();
+            }
+            s.synchronize().unwrap();
+            let trials = 5usize;
+            let mut gpus = Vec::with_capacity(trials);
+            let mut walls = Vec::with_capacity(trials);
+            for _ in 0..trials {
+                let t0 = std::time::Instant::now();
+                unsafe {
+                    let _ = cu::cuEventRecord(ev0, s.cu_stream());
+                }
+                for _ in 0..iters {
+                    op();
+                }
+                unsafe {
+                    let _ = cu::cuEventRecord(ev1, s.cu_stream());
+                }
+                s.synchronize().unwrap();
+                walls.push(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
+                let mut ms = 0.0f32;
+                unsafe {
+                    let _ = cu::cuEventElapsedTime(&mut ms, ev0, ev1);
+                }
+                gpus.push((ms as f64 * 1e3) / iters as f64);
+            }
+            gpus.sort_by(|a, b| a.total_cmp(b));
+            walls.sort_by(|a, b| a.total_cmp(b));
+            (gpus[trials / 2], walls[trials / 2])
+        };
+
+        {
+            let mut wc = s.alloc_zeros::<f32>(1 << 20).unwrap();
+            for _ in 0..200 {
+                k.scale(&mut wc, 1.0001, 1 << 20).unwrap();
+            }
+            s.synchronize().unwrap();
+        }
+
+        let mut rng = Lcg(0xCAFE_BABE_1234_5678);
+        let rv = |rng: &mut Lcg, n: usize, scale: f32| -> Vec<f32> { (0..n).map(|_| rng.f() * scale).collect() };
+
+        let cases: Vec<(&str, usize, usize, usize, usize, usize, Vec<usize>, bool, usize, usize)> = vec![
+            ("Nano  decode B=1 m=1", 3, 3, 128, 64, 4, vec![1], false, 50, 300),
+            ("Nano  verify B=1 m=4", 3, 3, 128, 64, 4, vec![4], true, 40, 200),
+            ("Nano  verify B=1 m=5", 3, 3, 128, 64, 4, vec![5], true, 40, 200),
+            ("Nano  verify B=4 [4,1,3,2]", 3, 3, 128, 64, 4, vec![4, 1, 3, 2], true, 30, 150),
+            ("Nano  verify B=4 [4,4,4,4]", 3, 3, 128, 64, 4, vec![4, 4, 4, 4], true, 30, 150),
+            ("Nano  verify B=5 [4,4,4,4,4]", 3, 3, 128, 64, 4, vec![4, 4, 4, 4, 4], true, 30, 120),
+            ("Nano  decode B=4 [1,1,1,1]", 3, 3, 128, 64, 4, vec![1, 1, 1, 1], false, 40, 200),
+            ("Nano  decode B=5 [1;5]", 3, 3, 128, 64, 4, vec![1; 5], false, 40, 200),
+            ("Nano  decode B=8 [1;8]", 3, 3, 128, 64, 4, vec![1; 8], false, 40, 200),
+            ("Flash decode B=1 m=1", 5, 3, 128, 64, 4, vec![1], false, 50, 300),
+            ("Flash verify B=1 m=4", 5, 3, 128, 64, 4, vec![4], true, 40, 200),
+            ("Flash verify B=1 m=5", 5, 3, 128, 64, 4, vec![5], true, 40, 200),
+            ("Flash verify B=4 [4,1,3,2]", 5, 3, 128, 64, 4, vec![4, 1, 3, 2], true, 30, 150),
+            ("Flash verify B=4 [4,4,4,4]", 5, 3, 128, 64, 4, vec![4, 4, 4, 4], true, 30, 150),
+            ("Flash verify B=5 [4,4,4,4,4]", 5, 3, 128, 64, 4, vec![4, 4, 4, 4, 4], true, 30, 120),
+            ("Flash decode B=4 [1,1,1,1]", 5, 3, 128, 64, 4, vec![1, 1, 1, 1], false, 40, 200),
+            ("Flash decode B=5 [1;5]", 5, 3, 128, 64, 4, vec![1; 5], false, 40, 200),
+            ("Flash decode B=8 [1;8]", 5, 3, 128, 64, 4, vec![1; 8], false, 40, 200),
+            ("Edge  hv=128 B=2 [3,2]", 2, 2, 128, 128, 3, vec![3, 2], true, 20, 50),
+        ];
+
+        let mut worst_err = 0.0f32;
+        for (label, nh, nhh, hk, hv, ks, lens, with_snap, warmup, iters) in cases {
+            let n_seqs = lens.len();
+            let hist = ks - 1;
+            let q_dim = nh * hk;
+            let k_dim = nhh * q_dim;
+            let v_dim = nhh * nh * hv;
+            let gate_dim = nh * hv;
+            let conv_dim = q_dim + k_dim + v_dim;
+            let total_qkvg = conv_dim + gate_dim;
+            let ab_dim = nh + nhh * nh;
+            let conv_elems = hist * conv_dim;
+            let delta_elems = nh * hk * hv;
+
+            let mut row_starts = vec![0u32; n_seqs + 1];
+            for (si, &l) in lens.iter().enumerate() {
+                row_starts[si + 1] = row_starts[si] + l as u32;
+            }
+            let total_rows = *row_starts.last().unwrap() as usize;
+            let all_len1 = lens.iter().all(|&l| l == 1);
+
+            let conv_w = s.clone_htod(&rv(&mut rng, conv_dim * ks, 0.3)).unwrap();
+            let conv_b = s.clone_htod(&rv(&mut rng, conv_dim, 0.1)).unwrap();
+            let a_neg: Vec<f32> = (0..nh).map(|_| -0.5 - 2.0 * rng.f().abs()).collect();
+            let a_neg_dev = s.clone_htod(&a_neg).unwrap();
+            let dt_bias_dev = s.clone_htod(&rv(&mut rng, nh, 0.5)).unwrap();
+            let qkvg_dev = s.clone_htod(&rv(&mut rng, total_rows * total_qkvg, 0.5)).unwrap();
+            let ab_dev = s.clone_htod(&rv(&mut rng, total_rows * ab_dim, 0.5)).unwrap();
+            let rs_dev = s.clone_htod(&row_starts).unwrap();
+            let init_conv: Vec<Vec<f32>> = (0..n_seqs).map(|_| rv(&mut rng, conv_elems, 0.4)).collect();
+            let init_delta: Vec<Vec<f32>> = (0..n_seqs).map(|_| rv(&mut rng, delta_elems, 0.2)).collect();
+
+            let make_states = || {
+                let lc: Vec<CudaSlice<f32>> = (0..n_seqs).map(|si| s.clone_htod(&init_conv[si]).unwrap()).collect();
+                let ld: Vec<CudaSlice<f32>> = (0..n_seqs).map(|si| s.clone_htod(&init_delta[si]).unwrap()).collect();
+                let cp = s.clone_htod(&lc.iter().map(|b| dev_addr_f32(&s, b)).collect::<Vec<_>>()).unwrap();
+                let dp = s.clone_htod(&ld.iter().map(|b| dev_addr_f32(&s, b)).collect::<Vec<_>>()).unwrap();
+                (lc, ld, cp, dp)
+            };
+
+            let conv_out_elems = total_rows * conv_dim;
+            let mut scratch = s.alloc_zeros::<f32>(total_rows * (conv_dim + ab_dim)).unwrap();
+            let mut snap_conv = s.alloc_zeros::<f32>(total_rows * conv_elems).unwrap();
+            let mut snap_delta = s.alloc_zeros::<f32>(total_rows * delta_elems).unwrap();
+            let mut v_out = s.alloc_zeros::<f32>(total_rows * gate_dim).unwrap();
+
+            let (ref_lc, ref_ld, ref_cp, ref_dp) = make_states();
+            fz.launch_gdp_verify_snap(
+                &s,
+                &mut v_out,
+                &qkvg_dev,
+                &ab_dev,
+                Some(&conv_w),
+                Some(&conv_b),
+                &a_neg_dev,
+                &dt_bias_dev,
+                &ref_cp,
+                &ref_dp,
+                &rs_dev,
+                if with_snap { Some(&mut snap_conv) } else { None },
+                if with_snap { Some(&mut snap_delta) } else { None },
+                n_seqs as u32,
+                nh as u32,
+                nhh as u32,
+                hk as u32,
+                hv as u32,
+                ks as u32,
+                Some(-20.0),
+            )
+            .unwrap();
+            let ref_v = s.clone_dtoh(&v_out).unwrap();
+            let ref_sc = if with_snap { s.clone_dtoh(&snap_conv).unwrap() } else { vec![] };
+            let ref_sd = if with_snap { s.clone_dtoh(&snap_delta).unwrap() } else { vec![] };
+            let ref_c_end: Vec<Vec<f32>> = ref_lc.iter().map(|b| s.clone_dtoh(b).unwrap()).collect();
+            let ref_d_end: Vec<Vec<f32>> = ref_ld.iter().map(|b| s.clone_dtoh(b).unwrap()).collect();
+
+            let rs_arg = if all_len1 { None } else { Some(&rs_dev) };
+            let (lc, ld, cp, dp) = make_states();
+            fz.launch_gdp_verify_prep(
+                &s,
+                &mut scratch,
+                conv_out_elems,
+                &qkvg_dev,
+                &ab_dev,
+                Some(&conv_w),
+                Some(&conv_b),
+                &a_neg_dev,
+                &dt_bias_dev,
+                &cp,
+                rs_arg,
+                if with_snap { Some(&mut snap_conv) } else { None },
+                n_seqs as u32,
+                nh as u32,
+                nhh as u32,
+                hk as u32,
+                hv as u32,
+                ks as u32,
+                Some(-20.0),
+            )
+            .unwrap();
+            fz.launch_gdp_scan_tj8_ks16(
+                &s,
+                &mut v_out,
+                &scratch,
+                conv_out_elems,
+                &dp,
+                rs_arg,
+                if with_snap { Some(&mut snap_delta) } else { None },
+                n_seqs as u32,
+                nh as u32,
+                nhh as u32,
+                hv as u32,
+            )
+            .unwrap();
+            let mut em = max_abs_diff(&s.clone_dtoh(&v_out).unwrap(), &ref_v);
+            if with_snap {
+                let ec = max_abs_diff(&s.clone_dtoh(&snap_conv).unwrap(), &ref_sc);
+                let ed = max_abs_diff(&s.clone_dtoh(&snap_delta).unwrap(), &ref_sd);
+                assert_eq!(ec, 0.0, "{label} snap_conv not exact: {ec}");
+                em = em.max(ec).max(ed);
+            }
+            for si in 0..n_seqs {
+                let ec = max_abs_diff(&s.clone_dtoh(&lc[si]).unwrap(), &ref_c_end[si]);
+                let ed = max_abs_diff(&s.clone_dtoh(&ld[si]).unwrap(), &ref_d_end[si]);
+                assert_eq!(ec, 0.0, "{label} seq {si} conv_state not exact: {ec}");
+                em = em.max(ec).max(ed);
+            }
+            worst_err = worst_err.max(em);
+            assert!(em <= 1e-4, "{label} tj8_ks16 error {em}");
+
+            let (snap_gpu, _) = time_op(warmup, iters, &mut || {
+                fz.launch_gdp_verify_snap(
+                    &s,
+                    &mut v_out,
+                    &qkvg_dev,
+                    &ab_dev,
+                    Some(&conv_w),
+                    Some(&conv_b),
+                    &a_neg_dev,
+                    &dt_bias_dev,
+                    &ref_cp,
+                    &ref_dp,
+                    &rs_dev,
+                    if with_snap { Some(&mut snap_conv) } else { None },
+                    if with_snap { Some(&mut snap_delta) } else { None },
+                    n_seqs as u32,
+                    nh as u32,
+                    nhh as u32,
+                    hk as u32,
+                    hv as u32,
+                    ks as u32,
+                    Some(-20.0),
+                )
+                .unwrap();
+            });
+            let (fast_gpu, fast_wall) = time_op(warmup, iters, &mut || {
+                fz.launch_gdp_verify_prep(
+                    &s,
+                    &mut scratch,
+                    conv_out_elems,
+                    &qkvg_dev,
+                    &ab_dev,
+                    Some(&conv_w),
+                    Some(&conv_b),
+                    &a_neg_dev,
+                    &dt_bias_dev,
+                    &cp,
+                    rs_arg,
+                    if with_snap { Some(&mut snap_conv) } else { None },
+                    n_seqs as u32,
+                    nh as u32,
+                    nhh as u32,
+                    hk as u32,
+                    hv as u32,
+                    ks as u32,
+                    Some(-20.0),
+                )
+                .unwrap();
+                fz.launch_gdp_scan_tj8_ks16(
+                    &s,
+                    &mut v_out,
+                    &scratch,
+                    conv_out_elems,
+                    &dp,
+                    rs_arg,
+                    if with_snap { Some(&mut snap_delta) } else { None },
+                    n_seqs as u32,
+                    nh as u32,
+                    nhh as u32,
+                    hv as u32,
+                )
+                .unwrap();
+            });
+            let fused_str = if all_len1 && !with_snap {
+                let (fg, _) = time_op(warmup, iters, &mut || {
+                    k.gdp_fused_tokens(
+                        &mut v_out,
+                        &qkvg_dev,
+                        &ab_dev,
+                        Some(&conv_w),
+                        Some(&conv_b),
+                        &a_neg_dev,
+                        &dt_bias_dev,
+                        &ref_cp,
+                        &ref_dp,
+                        total_rows as u32,
+                        nh as u32,
+                        nhh as u32,
+                        hk as u32,
+                        hv as u32,
+                        ks as u32,
+                        Some(-20.0),
+                        n_seqs > 1,
+                    )
+                    .unwrap();
+                });
+                format!(" fused={fg:6.2}")
+            } else {
+                String::new()
+            };
+            eprintln!(
+                "{label:28} snap={snap_gpu:6.2}{fused_str} fast={fast_gpu:5.2}/{fast_wall:5.2} ({:.2}x) err={em:.2e}",
+                snap_gpu / fast_gpu
+            );
+        }
+        unsafe {
+            let _ = cu::cuEventDestroy_v2(ev0);
+            let _ = cu::cuEventDestroy_v2(ev1);
+        }
+        eprintln!("ALL gdp_fast_scan_verify_and_bench PASS (worst_err={worst_err:.3e})");
     }
 
     /// Build a small synthetic GPU `NemoChonkBackend` (1 GDP layer + 1 DSA Attention layer,
