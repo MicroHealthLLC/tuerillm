@@ -938,6 +938,19 @@ pub type DraftHead<'a> = dyn FnMut(&CudaSlice<f32>, usize, usize) -> Result<Vec<
 pub type DraftHeadDev<'a> =
     dyn FnMut(&CudaSlice<f32>, usize, usize, &mut CudaSlice<u32>, &mut CudaSlice<f32>) -> Result<Option<usize>> + 'a;
 
+/// Internal device target-LM-head callback that also receives the drafter's pre-quantized `ActQ8`
+/// rows (`Option<&CudaSlice<u8>>`) so TP ranks can broadcast 3.2x smaller `ActQ8` over PCIe and
+/// skip re-quantizing on every rank.
+pub(crate) type DraftHeadDevAct<'a> = dyn FnMut(
+        &CudaSlice<f32>,
+        Option<&CudaSlice<u8>>,
+        usize,
+        usize,
+        &mut CudaSlice<u32>,
+        &mut CudaSlice<f32>,
+    ) -> Result<Option<usize>>
+    + 'a;
+
 pub struct Dflash2Draft {
     cfg: DflashConfig,
     k: Kernels,
@@ -1370,6 +1383,31 @@ impl Dflash2Draft {
         head: &mut DraftHead<'_>,
         head_dev: Option<&mut DraftHeadDev<'_>>,
     ) -> Result<(Vec<u32>, bool)> {
+        if let Some(hd) = head_dev {
+            let mut wrap = |normed: &CudaSlice<f32>,
+                            _act: Option<&CudaSlice<u8>>,
+                            rows: usize,
+                            top_k: usize,
+                            ci: &mut CudaSlice<u32>,
+                            cv: &mut CudaSlice<f32>| hd(normed, rows, top_k, ci, cv);
+            self.draft_dev_tracked_act(seq, anchor, anchor_pos, n_draft, embd, head, Some(&mut wrap))
+        } else {
+            self.draft_dev_tracked_act(seq, anchor, anchor_pos, n_draft, embd, head, None)
+        }
+    }
+
+    /// [`Self::draft_dev_tracked`] with pre-quantized `ActQ8` passed to the device LM head.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_dev_tracked_act(
+        &mut self,
+        seq: tllm_core::kv::SeqId,
+        anchor: u32,
+        anchor_pos: usize,
+        n_draft: usize,
+        embd: &QuantWeight,
+        head: &mut DraftHead<'_>,
+        head_dev: Option<&mut DraftHeadDevAct<'_>>,
+    ) -> Result<(Vec<u32>, bool)> {
         let prof = dflash_prof();
         let t_start = std::time::Instant::now();
         let c = self.cfg.clone();
@@ -1465,10 +1503,19 @@ impl Dflash2Draft {
         let sel_hidden = &self.sel_hidden;
         let mv = self.mmvq.as_ref();
 
+        let mv_fused = mv.filter(|m| m.has_fused());
+        let use_attn16_q8 = use_dflash_attn
+            && q_q8
+            && mv.is_some_and(|m| m.has_dflash_attn16())
+            && blocks.iter().all(|bw| matches!(bw.wo.ty, GgmlType::Q8_0 | GgmlType::MXFP4));
+
         let run_forward = |kk: &Kernels, ws: &mut Dflash2Workspace| -> Result<()> {
             embd.gather(kk, &mut ws.x, &ws.ids, m)?;
+            let mut pre_normed_act = false;
             for (il, bw) in blocks.iter().enumerate() {
-                let act_norm = if h_q8 && bw.attn_conv_proj.uses_dp4a() {
+                let act_norm = if pre_normed_act {
+                    Some(&ws.x_act)
+                } else if h_q8 && bw.attn_conv_proj.uses_dp4a() {
                     kk.rms_norm_quantize_q8(&mut ws.x_act, Some(&mut ws.normed), &ws.x, &bw.attn_norm, c.eps, m, hu)?;
                     Some(&ws.x_act)
                 } else {
@@ -1476,38 +1523,116 @@ impl Dflash2Draft {
                     None
                 };
                 qmm(kk, mv, &bw.attn_conv_proj, &mut ws.dynb, &ws.normed, act_norm, m)?;
-                kk.dflash2_conv(&mut ws.conv, &ws.normed, &ws.dynb, &bw.attn_conv_base, m, hu, bu, kern, grp, 0)?;
                 let qkv_dp4a = match &bw.wqkv {
                     Some(w) => w.uses_dp4a(),
                     None => bw.wq.as_ref().is_some_and(|w| w.uses_dp4a()) || bw.wk.uses_dp4a() || bw.wv.uses_dp4a(),
                 };
+                let qkv_v4_only = match &bw.wqkv {
+                    Some(w) => matches!(w.ty, GgmlType::Q8_0 | GgmlType::MXFP4),
+                    None => {
+                        bw.wq.as_ref().is_some_and(|w| matches!(w.ty, GgmlType::Q8_0 | GgmlType::MXFP4))
+                            && matches!(bw.wk.ty, GgmlType::Q8_0 | GgmlType::MXFP4)
+                            && matches!(bw.wv.ty, GgmlType::Q8_0 | GgmlType::MXFP4)
+                    }
+                };
                 let act_conv = if h_q8 && qkv_dp4a {
-                    kk.quantize_act_q8(&mut ws.x_act, &ws.conv, m * (hu / 32))?;
+                    if let Some(mf) = mv_fused {
+                        let y_opt = if qkv_v4_only { None } else { Some(&mut ws.conv) };
+                        mf.dflash2_conv_quant_q8(
+                            kk.stream(),
+                            &mut ws.x_act,
+                            y_opt,
+                            &ws.normed,
+                            &ws.dynb,
+                            &bw.attn_conv_base,
+                            m,
+                            hu,
+                            bu,
+                            kern,
+                            grp,
+                        )?;
+                    } else {
+                        kk.dflash2_conv(
+                            &mut ws.conv,
+                            &ws.normed,
+                            &ws.dynb,
+                            &bw.attn_conv_base,
+                            m,
+                            hu,
+                            bu,
+                            kern,
+                            grp,
+                            0,
+                        )?;
+                        kk.quantize_act_q8(&mut ws.x_act, &ws.conv, m * (hu / 32))?;
+                    }
                     Some(&ws.x_act)
                 } else {
+                    kk.dflash2_conv(&mut ws.conv, &ws.normed, &ws.dynb, &bw.attn_conv_base, m, hu, bu, kern, grp, 0)?;
                     None
                 };
                 if let Some(wqkv) = &bw.wqkv {
                     qmm(kk, mv, wqkv, &mut ws.qkv_tmp, &ws.conv, act_conv, m)?;
-                    kk.split3_rows(
-                        &mut ws.q,
-                        &mut ws.kb,
-                        &mut ws.vb,
-                        &ws.qkv_tmp,
-                        m,
-                        q_dim as u32,
-                        per as u32,
-                        per as u32,
-                    )?;
+                    if hd == 128 {
+                        if let Some(mf) = mv_fused {
+                            mf.qkvg_split_norm_rope(
+                                kk.stream(),
+                                &mut ws.q,
+                                &mut ws.kb,
+                                &mut ws.vb,
+                                None,
+                                &ws.qkv_tmp,
+                                &bw.q_norm,
+                                &bw.k_norm,
+                                &ws.cos,
+                                &ws.sin,
+                                c.eps,
+                                m,
+                                nq as u32,
+                                nkv as u32,
+                                2, // NEOX RoPE
+                            )?;
+                        } else {
+                            kk.split3_rows(
+                                &mut ws.q,
+                                &mut ws.kb,
+                                &mut ws.vb,
+                                &ws.qkv_tmp,
+                                m,
+                                q_dim as u32,
+                                per as u32,
+                                per as u32,
+                            )?;
+                            kk.rms_norm_inplace(&mut ws.q, &bw.q_norm, c.eps, m * nq as u32, hd as u32)?;
+                            kk.rms_norm_inplace(&mut ws.kb, &bw.k_norm, c.eps, m * nkv as u32, hd as u32)?;
+                            kk.rope_neox(&mut ws.q, &ws.cos, &ws.sin, m, nq as u32, hd as u32)?;
+                            kk.rope_neox(&mut ws.kb, &ws.cos, &ws.sin, m, nkv as u32, hd as u32)?;
+                        }
+                    } else {
+                        kk.split3_rows(
+                            &mut ws.q,
+                            &mut ws.kb,
+                            &mut ws.vb,
+                            &ws.qkv_tmp,
+                            m,
+                            q_dim as u32,
+                            per as u32,
+                            per as u32,
+                        )?;
+                        kk.rms_norm_inplace(&mut ws.q, &bw.q_norm, c.eps, m * nq as u32, hd as u32)?;
+                        kk.rms_norm_inplace(&mut ws.kb, &bw.k_norm, c.eps, m * nkv as u32, hd as u32)?;
+                        kk.rope_neox(&mut ws.q, &ws.cos, &ws.sin, m, nq as u32, hd as u32)?;
+                        kk.rope_neox(&mut ws.kb, &ws.cos, &ws.sin, m, nkv as u32, hd as u32)?;
+                    }
                 } else {
                     qmm(kk, mv, bw.wq.as_ref().context("dflash: split wq dropped")?, &mut ws.q, &ws.conv, act_conv, m)?;
                     qmm(kk, mv, &bw.wk, &mut ws.kb, &ws.conv, act_conv, m)?;
                     qmm(kk, mv, &bw.wv, &mut ws.vb, &ws.conv, act_conv, m)?;
+                    kk.rms_norm_inplace(&mut ws.q, &bw.q_norm, c.eps, m * nq as u32, hd as u32)?;
+                    kk.rms_norm_inplace(&mut ws.kb, &bw.k_norm, c.eps, m * nkv as u32, hd as u32)?;
+                    kk.rope_neox(&mut ws.q, &ws.cos, &ws.sin, m, nq as u32, hd as u32)?;
+                    kk.rope_neox(&mut ws.kb, &ws.cos, &ws.sin, m, nkv as u32, hd as u32)?;
                 }
-                kk.rms_norm_inplace(&mut ws.q, &bw.q_norm, c.eps, m * nq as u32, hd as u32)?;
-                kk.rms_norm_inplace(&mut ws.kb, &bw.k_norm, c.eps, m * nkv as u32, hd as u32)?;
-                kk.rope_neox(&mut ws.q, &ws.cos, &ws.sin, m, nq as u32, hd as u32)?;
-                kk.rope_neox(&mut ws.kb, &ws.cos, &ws.sin, m, nkv as u32, hd as u32)?;
                 kk.kv_append_batched(
                     &ws.k_write_ptrs[il],
                     &ws.v_write_ptrs[il],
@@ -1517,10 +1642,11 @@ impl Dflash2Draft {
                     m,
                     per as u32,
                 )?;
-                if use_dflash_attn {
-                    mv.expect("checked").dflash_attn(
+                let act_attn = if use_attn16_q8 {
+                    mv.expect("checked").dflash_attn_opt(
                         kk.stream(),
-                        &mut ws.attn,
+                        None,
+                        Some(&mut ws.x_act),
                         &ws.q,
                         &ws.k_write_ptrs[il],
                         &ws.v_write_ptrs[il],
@@ -1529,40 +1655,82 @@ impl Dflash2Draft {
                         nkv as u32,
                         scale,
                     )?;
-                } else {
-                    kk.attn_decode_batched(
-                        &mut ws.attn,
-                        &ws.q,
-                        &ws.kptrs[il],
-                        &ws.vptrs[il],
-                        &ws.pos,
-                        m,
-                        nq as u32,
-                        nkv as u32,
-                        hd as u32,
-                        scale,
-                        0,
-                    )?;
-                }
-                let act_attn = if q_q8 && bw.wo.uses_dp4a() {
-                    kk.quantize_act_q8(&mut ws.x_act, &ws.attn, m * (q_dim as u32 / 32))?;
                     Some(&ws.x_act)
                 } else {
-                    None
+                    if use_dflash_attn {
+                        mv.expect("checked").dflash_attn(
+                            kk.stream(),
+                            &mut ws.attn,
+                            &ws.q,
+                            &ws.k_write_ptrs[il],
+                            &ws.v_write_ptrs[il],
+                            &ws.attn_meta,
+                            m,
+                            nkv as u32,
+                            scale,
+                        )?;
+                    } else {
+                        kk.attn_decode_batched(
+                            &mut ws.attn,
+                            &ws.q,
+                            &ws.kptrs[il],
+                            &ws.vptrs[il],
+                            &ws.pos,
+                            m,
+                            nq as u32,
+                            nkv as u32,
+                            hd as u32,
+                            scale,
+                            0,
+                        )?;
+                    }
+                    if q_q8 && bw.wo.uses_dp4a() {
+                        kk.quantize_act_q8(&mut ws.x_act, &ws.attn, m * (q_dim as u32 / 32))?;
+                        Some(&ws.x_act)
+                    } else {
+                        None
+                    }
                 };
                 qmm(kk, mv, &bw.wo, &mut ws.o, &ws.attn, act_attn, m)?;
-                kk.dflash2_conv(&mut ws.conv, &ws.o, &ws.dynb, &bw.attn_conv_base, m, hu, bu, kern, grp, 1)?;
-                kk.add_assign(&mut ws.x, &ws.conv, m * hu)?;
 
-                let act_fnorm = if h_q8 && bw.ffn_conv_proj.uses_dp4a() {
-                    kk.rms_norm_quantize_q8(&mut ws.x_act, Some(&mut ws.normed), &ws.x, &bw.ffn_norm, c.eps, m, hu)?;
+                let act_fnorm = if let Some(mf) = mv_fused.filter(|_| h_q8 && bw.ffn_conv_proj.uses_dp4a()) {
+                    mf.dflash2_conv_add_rms_norm_quant_q8(
+                        kk.stream(),
+                        Some(&mut ws.x_act),
+                        Some(&mut ws.normed),
+                        &mut ws.x,
+                        &ws.o,
+                        &ws.dynb,
+                        &bw.attn_conv_base,
+                        &bw.ffn_norm,
+                        c.eps,
+                        m,
+                        hu,
+                        bu,
+                        kern,
+                        grp,
+                    )?;
                     Some(&ws.x_act)
                 } else {
-                    kk.rms_norm(&mut ws.normed, &ws.x, &bw.ffn_norm, c.eps, m, hu)?;
-                    None
+                    kk.dflash2_conv(&mut ws.conv, &ws.o, &ws.dynb, &bw.attn_conv_base, m, hu, bu, kern, grp, 1)?;
+                    kk.add_assign(&mut ws.x, &ws.conv, m * hu)?;
+                    if h_q8 && bw.ffn_conv_proj.uses_dp4a() {
+                        kk.rms_norm_quantize_q8(
+                            &mut ws.x_act,
+                            Some(&mut ws.normed),
+                            &ws.x,
+                            &bw.ffn_norm,
+                            c.eps,
+                            m,
+                            hu,
+                        )?;
+                        Some(&ws.x_act)
+                    } else {
+                        kk.rms_norm(&mut ws.normed, &ws.x, &bw.ffn_norm, c.eps, m, hu)?;
+                        None
+                    }
                 };
                 qmm(kk, mv, &bw.ffn_conv_proj, &mut ws.dynb, &ws.normed, act_fnorm, m)?;
-                kk.dflash2_conv(&mut ws.conv, &ws.normed, &ws.dynb, &bw.ffn_conv_base, m, hu, bu, kern, grp, 0)?;
                 let wgu_dp4a = match &bw.w_gate_up {
                     Some(w) => w.uses_dp4a(),
                     None => {
@@ -1570,10 +1738,47 @@ impl Dflash2Draft {
                             || bw.ffn_up.as_ref().is_some_and(|w| w.uses_dp4a())
                     }
                 };
+                let wgu_v4_only = match &bw.w_gate_up {
+                    Some(w) => matches!(w.ty, GgmlType::Q8_0 | GgmlType::MXFP4),
+                    None => {
+                        bw.ffn_gate.as_ref().is_some_and(|w| matches!(w.ty, GgmlType::Q8_0 | GgmlType::MXFP4))
+                            && bw.ffn_up.as_ref().is_some_and(|w| matches!(w.ty, GgmlType::Q8_0 | GgmlType::MXFP4))
+                    }
+                };
                 let act_fconv = if h_q8 && wgu_dp4a {
-                    kk.quantize_act_q8(&mut ws.x_act, &ws.conv, m * (hu / 32))?;
+                    if let Some(mf) = mv_fused {
+                        let y_opt = if wgu_v4_only { None } else { Some(&mut ws.conv) };
+                        mf.dflash2_conv_quant_q8(
+                            kk.stream(),
+                            &mut ws.x_act,
+                            y_opt,
+                            &ws.normed,
+                            &ws.dynb,
+                            &bw.ffn_conv_base,
+                            m,
+                            hu,
+                            bu,
+                            kern,
+                            grp,
+                        )?;
+                    } else {
+                        kk.dflash2_conv(
+                            &mut ws.conv,
+                            &ws.normed,
+                            &ws.dynb,
+                            &bw.ffn_conv_base,
+                            m,
+                            hu,
+                            bu,
+                            kern,
+                            grp,
+                            0,
+                        )?;
+                        kk.quantize_act_q8(&mut ws.x_act, &ws.conv, m * (hu / 32))?;
+                    }
                     Some(&ws.x_act)
                 } else {
+                    kk.dflash2_conv(&mut ws.conv, &ws.normed, &ws.dynb, &bw.ffn_conv_base, m, hu, bu, kern, grp, 0)?;
                     None
                 };
                 let down_dp4a = ff_q8 && bw.ffn_down.uses_dp4a();
@@ -1609,10 +1814,44 @@ impl Dflash2Draft {
                     };
                     qmm(kk, mv, &bw.ffn_down, &mut ws.o, &ws.gate, act_dn, m)?;
                 }
-                kk.dflash2_conv(&mut ws.conv, &ws.o, &ws.dynb, &bw.ffn_conv_base, m, hu, bu, kern, grp, 1)?;
-                kk.add_assign(&mut ws.x, &ws.conv, m * hu)?;
+                let next_norm = if il + 1 < blocks.len() {
+                    if blocks[il + 1].attn_conv_proj.uses_dp4a() {
+                        Some(&blocks[il + 1].attn_norm)
+                    } else {
+                        None
+                    }
+                } else if sel_hidden.uses_dp4a() {
+                    Some(output_norm)
+                } else {
+                    None
+                };
+                if let (Some(mf), Some(nw)) = (mv_fused.filter(|_| h_q8), next_norm) {
+                    mf.dflash2_conv_add_rms_norm_quant_q8(
+                        kk.stream(),
+                        Some(&mut ws.x_act),
+                        Some(&mut ws.normed),
+                        &mut ws.x,
+                        &ws.o,
+                        &ws.dynb,
+                        &bw.ffn_conv_base,
+                        nw,
+                        c.eps,
+                        m,
+                        hu,
+                        bu,
+                        kern,
+                        grp,
+                    )?;
+                    pre_normed_act = true;
+                } else {
+                    kk.dflash2_conv(&mut ws.conv, &ws.o, &ws.dynb, &bw.ffn_conv_base, m, hu, bu, kern, grp, 1)?;
+                    kk.add_assign(&mut ws.x, &ws.conv, m * hu)?;
+                    pre_normed_act = false;
+                }
             }
-            let act_out = if h_q8 && sel_hidden.uses_dp4a() {
+            let act_out = if pre_normed_act {
+                Some(&ws.x_act)
+            } else if h_q8 && sel_hidden.uses_dp4a() {
                 kk.rms_norm_quantize_q8(&mut ws.x_act, Some(&mut ws.normed), &ws.x, output_norm, c.eps, m, hu)?;
                 Some(&ws.x_act)
             } else {
@@ -1709,9 +1948,10 @@ impl Dflash2Draft {
 
         let rank = self.sel_hidden.n_out;
         let use_pinned_d2h = ws.pinned_d2h.is_available();
+        let out_act_opt = (h_q8 && sel_hidden.uses_dp4a()).then_some(&ws.x_act);
         if let (Some(sk), Some(hd)) = (self.spec_k.as_ref(), head_dev) {
             let top_k = c.selector_top_k;
-            if let Some(n_lists) = hd(&ws.normed, blk, top_k, &mut ws.cand_ids, &mut ws.cand_vals)? {
+            if let Some(n_lists) = hd(&ws.normed, out_act_opt, blk, top_k, &mut ws.cand_ids, &mut ws.cand_vals)? {
                 sk.merge_walk(
                     &s,
                     &mut ws.draft_dev,

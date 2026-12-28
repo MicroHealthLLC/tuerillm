@@ -498,6 +498,32 @@ unsafe fn glim_sk_core<const NT: usize, const ST: usize>(
     let mm = m as usize;
     let no = n_out as usize;
 
+    // Precompute this thread's 9 fixed `(r, col)` weight cp.async16 slots (`64*18/128 = 9`) and
+    // up to 5 fixed `(tok, blk, piece)` activation cp.async8 slots (`NT <= 2 => ntok*40 <= 640`).
+    let mut wr = [0usize; 9];
+    let mut wcol = [0usize; 9];
+    gm_unroll!(j < 9 => {
+        let idx = t + j * 128;
+        wr[j] = idx / 18;
+        wcol[j] = idx - wr[j] * 18;
+    });
+    let mut atok = [0usize; 5];
+    let mut ablk = [0usize; 5];
+    let mut apiece = [0usize; 5];
+    gm_unroll!(j < 5 => {
+        let idx = t + j * 128;
+        if idx < ntok * 40 {
+            let tok = idx / 40;
+            let rem = idx - tok * 40;
+            let blk = rem / 5;
+            atok[j] = tok;
+            ablk[j] = blk;
+            apiece[j] = rem - blk * 5;
+        } else {
+            atok[j] = ntok;
+        }
+    });
+
     macro_rules! issue {
         ($ci:expr) => {{
             let ci: usize = $ci;
@@ -508,10 +534,9 @@ unsafe fn glim_sk_core<const NT: usize, const ST: usize>(
                 // Each row's chunk is copied with 16-byte `cp.async` from the 16-byte boundary at
                 // or below its start (`delta = row_off & 15`, the same for every chunk since
                 // 272 % 16 == 0), like `gemv_q8_0_v4`; the consumer skips `delta` bytes.
-                let mut i = t;
-                while i < SK_ROWS * 18 {
-                    let r = i / 18;
-                    let col = i - r * 18;
+                gm_unroll!(j < 9 => {
+                    let r = wr[j];
+                    let col = wcol[j];
                     if row0 + r < no {
                         let off = (row0 + r) * row_bytes + c * SK_WROW;
                         let d = off & 15;
@@ -519,23 +544,19 @@ unsafe fn glim_sk_core<const NT: usize, const ST: usize>(
                             cp_async16(base + (r * SK_WROW_S + col * 16) as u32, w.add(off - d + col * 16));
                         }
                     }
-                    i += 128;
-                }
+                });
                 let abase = base + (SK_ROWS * SK_WROW_S) as u32;
-                let mut i = t;
-                while i < ntok * 40 {
-                    let tok = i / 40;
-                    let rem = i - tok * 40;
-                    let blk = rem / 5;
+                gm_unroll!(j < 5 => {
+                    let tok = atok[j];
+                    let blk = ablk[j];
                     if tok < mm && blk < nb {
-                        let piece = rem - blk * 5;
+                        let piece = apiece[j];
                         cp_async8(
                             abase + (tok * SK_AROW + blk * 40 + piece * 8) as u32,
                             x_act.add(tok * a_stride + (c * 8 + blk) * 40 + piece * 8),
                         );
                     }
-                    i += 128;
-                }
+                });
             }
             cp_async_commit();
         }};
@@ -648,18 +669,239 @@ glim_sk_kernel!(glim_sk_t8_s3, 1, 3);
 glim_sk_kernel!(glim_sk_t16_s2, 2, 2);
 glim_sk_kernel!(glim_sk_t16_s3, 2, 3);
 
-/// `y[i] = sum_s part[s * n + i]` for `i < n` (split-K reduction). `grid = ceil(n / 256)`, `block = 256`.
+// ---------------------------------------------------------------------------------------------
+// 8-block K-chunk (`272 B`, minimal over-fetch!) with 2-stage W + 1-stage A (`glim_sk_t32_s2_a1`):
+// dynamic smem = 2 * (64 * 288) + 32 * 336 = 36,864 + 10,752 = 47,616 B (<= 48 KiB -> 2 CTAs/SM
+// on sm_86 RTX A5000 AND sm_89 RTX 4090!), while prefetching W one chunk ahead from DRAM and
+// loading L2-hot A into the single A buffer each iteration. Eliminates the `B=2, k15` (`m=32`)
+// verify cliff across both L2-bound and DRAM-bound shapes.
+// ---------------------------------------------------------------------------------------------
+#[cfg(feature = "mma")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn glim_sk_a1_core<const NT: usize>(
+    y: *mut f32,
+    part: *mut f32,
+    w: *const u8,
+    x_act: *const u8,
+    m: u32,
+    n_in: u32,
+    n_out: u32,
+    n_splits: u32,
+    sm_s: u32,
+) {
+    let ntok = NT * 8;
+    let w_stage = SK_ROWS * SK_WROW_S;
+    let abase = sm_s + (2 * w_stage) as u32;
+    let t = _thread_idx_x() as usize;
+    let lane = t & 31;
+    let wid = t >> 5;
+    let group = lane >> 2;
+    let tig = lane & 3;
+    let row0 = _block_idx_x() as usize * SK_ROWS;
+    let split = _block_idx_y() as usize;
+    let nblk = (n_in >> 5) as usize;
+    let n_chunks = (nblk + 7) >> 3;
+    let per = udiv(n_chunks + n_splits as usize - 1, n_splits as usize);
+    let c_begin = split * per;
+    let c_end = if c_begin + per < n_chunks { c_begin + per } else { n_chunks };
+    let n_my = c_end.saturating_sub(c_begin);
+    let row_bytes = nblk * 34;
+    let a_stride = nblk * 40;
+    let mm = m as usize;
+    let no = n_out as usize;
+
+    let mut wr = [0usize; 9];
+    let mut wcol = [0usize; 9];
+    gm_unroll!(j < 9 => {
+        let idx = t + j * 128;
+        wr[j] = idx / 18;
+        wcol[j] = idx - wr[j] * 18;
+    });
+    // `NT = 4 => ntok * 40 = 1280 = 10 * 128` exact cp.async8 slots per thread.
+    let mut atok = [0usize; 10];
+    let mut ablk = [0usize; 10];
+    let mut apiece = [0usize; 10];
+    gm_unroll!(j < 10 => {
+        let idx = t + j * 128;
+        if idx < ntok * 40 {
+            let tok = idx / 40;
+            let rem = idx - tok * 40;
+            let blk = rem / 5;
+            atok[j] = tok;
+            ablk[j] = blk;
+            apiece[j] = rem - blk * 5;
+        } else {
+            atok[j] = ntok;
+        }
+    });
+
+    macro_rules! issue_w {
+        ($ci:expr) => {{
+            let ci: usize = $ci;
+            if ci < n_my {
+                let c = c_begin + ci;
+                let nb = if nblk - c * 8 < 8 { nblk - c * 8 } else { 8 };
+                let base = sm_s + ((ci & 1) * w_stage) as u32;
+                gm_unroll!(j < 9 => {
+                    let r = wr[j];
+                    let col = wcol[j];
+                    if row0 + r < no {
+                        let off = (row0 + r) * row_bytes + c * SK_WROW;
+                        let d = off & 15;
+                        if col * 16 < d + nb * 34 {
+                            cp_async16(base + (r * SK_WROW_S + col * 16) as u32, w.add(off - d + col * 16));
+                        }
+                    }
+                });
+            }
+            cp_async_commit();
+        }};
+    }
+
+    macro_rules! issue_a {
+        ($ci:expr) => {{
+            let ci: usize = $ci;
+            if ci < n_my {
+                let c = c_begin + ci;
+                let nb = if nblk - c * 8 < 8 { nblk - c * 8 } else { 8 };
+                gm_unroll!(j < 10 => {
+                    let tok = atok[j];
+                    let blk = ablk[j];
+                    if tok < mm && blk < nb {
+                        let piece = apiece[j];
+                        cp_async8(
+                            abase + (tok * SK_AROW + blk * 40 + piece * 8) as u32,
+                            x_act.add(tok * a_stride + (c * 8 + blk) * 40 + piece * 8),
+                        );
+                    }
+                });
+            }
+            cp_async_commit();
+        }};
+    }
+
+    let mut acc = [[0.0f32; 4]; NT];
+    issue_w!(0);
+    let r_lo = row0 + wid * 16 + group;
+    let d_lo = ((r_lo * row_bytes) & 15) as u32;
+    let d_hi = (((r_lo + 8) * row_bytes) & 15) as u32;
+    let mut ci = 0usize;
+    while ci < n_my {
+        issue_a!(ci);
+        issue_w!(ci + 1);
+        cp_async_wait::<1>();
+        _syncthreads();
+        let c = c_begin + ci;
+        let nb = if nblk - c * 8 < 8 { nblk - c * 8 } else { 8 };
+        let base = sm_s + ((ci & 1) * w_stage) as u32;
+        let wlo = base + ((wid * 16 + group) * SK_WROW_S) as u32 + d_lo;
+        let whi = base + ((wid * 16 + group + 8) * SK_WROW_S) as u32 + d_hi;
+        gm_unroll!(blk < 8 => {
+            if blk < nb {
+                let bo = (blk * 34) as u32;
+                let a = [
+                    ld_shared_u32_b2(wlo + bo + 2 + (tig * 4) as u32),
+                    ld_shared_u32_b2(whi + bo + 2 + (tig * 4) as u32),
+                    ld_shared_u32_b2(wlo + bo + 18 + (tig * 4) as u32),
+                    ld_shared_u32_b2(whi + bo + 18 + (tig * 4) as u32),
+                ];
+                let sw0 = ld_shared_f16_as_f32(wlo + bo);
+                let sw1 = ld_shared_f16_as_f32(whi + bo);
+                gm_unroll!(nt < NT => {
+                    let tb = abase + ((nt * 8 + group) * SK_AROW + blk * 40 + 8 + tig * 4) as u32;
+                    let bfr = [ld_shared_u32(tb), ld_shared_u32(tb + 16)];
+                    let ts = abase + ((nt * 8 + tig * 2) * SK_AROW + blk * 40) as u32;
+                    let sx0 = f32::from_bits(ld_shared_u32(ts));
+                    let sx1 = f32::from_bits(ld_shared_u32(ts + SK_AROW as u32));
+                    let d = mma_s8(a, bfr);
+                    acc[nt][0] += d[0] as f32 * (sw0 * sx0);
+                    acc[nt][1] += d[1] as f32 * (sw0 * sx1);
+                    acc[nt][2] += d[2] as f32 * (sw1 * sx0);
+                    acc[nt][3] += d[3] as f32 * (sw1 * sx1);
+                });
+            }
+        });
+        _syncthreads();
+        ci += 1;
+    }
+    cp_async_wait::<0>();
+
+    let dst = if n_splits > 1 { part.add(split * mm * no) } else { y };
+    gm_unroll!(nt < NT => {
+        let t0 = nt * 8 + tig * 2;
+        let v = acc[nt];
+        if r_lo < no {
+            if t0 < mm {
+                *dst.add(t0 * no + r_lo) = v[0];
+            }
+            if t0 + 1 < mm {
+                *dst.add((t0 + 1) * no + r_lo) = v[1];
+            }
+        }
+        if r_lo + 8 < no {
+            if t0 < mm {
+                *dst.add(t0 * no + r_lo + 8) = v[2];
+            }
+            if t0 + 1 < mm {
+                *dst.add((t0 + 1) * no + r_lo + 8) = v[3];
+            }
+        }
+    });
+}
+
+/// Split-K `m <= 32` W8A8 GEMM with 2-stage W + 1-stage A (`47,616 B` smem -> 2 CTAs/SM on sm_86!).
+#[cfg(feature = "mma")]
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn glim_sk_t32_s2_a1(
+    y: *mut f32,
+    part: *mut f32,
+    w: *const u8,
+    x_act: *const u8,
+    m: u32,
+    n_in: u32,
+    n_out: u32,
+    n_splits: u32,
+) {
+    let sm_s: u32;
+    core::arch::asm!("mov.u32 {0}, glim_sk_smem;", out(reg32) sm_s);
+    glim_sk_a1_core::<4>(y, part, w, x_act, m, n_in, n_out, n_splits, sm_s);
+}
+
+/// `y[i] = sum_s part[s * n + i]` for `i < n` (split-K reduction, vectorized `v4` fast path when
+/// `n % 4 == 0`). Launch: `grid = ceil(n / 1024)` (for `v4`) or `ceil(n / 256)`, `block = 256`.
 #[cfg(feature = "mma")]
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn glim_sk_reduce(y: *mut f32, part: *const f32, n: u32, n_splits: u32) {
+    let nu = n as usize;
+    let ns = n_splits as usize;
+    if (nu & 3) == 0 {
+        let i4 = _block_idx_x() as usize * 256 + _thread_idx_x() as usize;
+        let off = i4 * 4;
+        if off >= nu {
+            return;
+        }
+        let mut a = [0.0f32; 4];
+        let mut s = 0usize;
+        while s < ns {
+            let v = ld_global_nc_v4_f32(part.add(s * nu + off));
+            a[0] += v[0];
+            a[1] += v[1];
+            a[2] += v[2];
+            a[3] += v[3];
+            s += 1;
+        }
+        st_global_v4_f32(y.add(off), a);
+        return;
+    }
     let i = _block_idx_x() as usize * 256 + _thread_idx_x() as usize;
-    if i >= n as usize {
+    if i >= nu {
         return;
     }
     let mut a = 0.0f32;
     let mut s = 0usize;
-    while s < n_splits as usize {
-        a += *part.add(s * n as usize + i);
+    while s < ns {
+        a += *part.add(s * nu + i);
         s += 1;
     }
     *y.add(i) = a;
@@ -916,4 +1158,692 @@ pub unsafe extern "ptx-kernel" fn dflash_attn_reduce_f32(out: *mut f32, part: *c
     }
     let inv_l = if l_tot > 0.0 { 1.0 / l_tot } else { 0.0 };
     st_global_v4_f32(out.add(qidx * 128 + lane * 4), [acc[0] * inv_l, acc[1] * inv_l, acc[2] * inv_l, acc[3] * inv_l]);
+}
+
+// =============================================================================================
+// Inline warp primitives & fused Glimmer / DFlash2 kernels (standalone PTX, zero `call.uni`).
+// =============================================================================================
+
+#[inline(always)]
+unsafe fn gm_warp_max_f32(v: f32) -> f32 {
+    let mut acc = v;
+    let mut off = 16u32;
+    while off > 0 {
+        let o: u32;
+        core::arch::asm!(
+            "shfl.sync.bfly.b32 {o}, {a}, {d}, 0x1f, 0xffffffff;",
+            o = out(reg32) o,
+            a = in(reg32) acc.to_bits(),
+            d = in(reg32) off,
+        );
+        let ov = f32::from_bits(o);
+        if ov > acc {
+            acc = ov;
+        }
+        off >>= 1;
+    }
+    acc
+}
+
+#[inline(always)]
+unsafe fn gm_warp_sum_i32(v: i32) -> i32 {
+    let mut acc = v;
+    let mut off = 16u32;
+    while off > 0 {
+        let o: i32;
+        core::arch::asm!(
+            "shfl.sync.bfly.b32 {o}, {a}, {d}, 0x1f, 0xffffffff;",
+            o = out(reg32) o,
+            a = in(reg32) acc,
+            d = in(reg32) off,
+        );
+        acc += o;
+        off >>= 1;
+    }
+    acc
+}
+
+/// Exact match to `fused_ops::warp_quantize_q8_store`: quantize 32 lane values into a 40-byte
+/// `ActQ8` block (`f32 d, i32 sum_q, 32 x i8`).
+#[inline(always)]
+unsafe fn gm_warp_quantize_q8_store(dst_blk: *mut u8, lane: u32, nv: f32) {
+    let av = if nv < 0.0 { -nv } else { nv };
+    let amax = gm_warp_max_f32(av);
+    let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+    let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+    let sc = nv * id;
+    let mut qi = if sc >= 0.0 { (sc + 0.5) as i32 } else { (sc - 0.5) as i32 };
+    if qi > 127 {
+        qi = 127;
+    } else if qi < -127 {
+        qi = -127;
+    }
+    let sum_q = gm_warp_sum_i32(qi);
+    if lane == 0 {
+        *(dst_blk as *mut f32) = d;
+        *(dst_blk.add(4) as *mut i32) = sum_q;
+    }
+    *dst_blk.add(8 + lane as usize) = (qi as i8) as u8;
+}
+
+#[inline(always)]
+unsafe fn gm_rms_scale(sum_sq: f32, n: f32, eps: f32) -> f32 {
+    let v = sum_sq / n + eps;
+    let sq: f32;
+    core::arch::asm!("sqrt.rn.f32 {o}, {i};", o = out(reg32) sq, i = in(reg32) v, options(pure, nomem, nostack));
+    1.0 / sq
+}
+
+#[inline(always)]
+unsafe fn gm_sigmoid(x: f32) -> f32 {
+    if x >= 0.0 {
+        let e = ex2_approx(-x * core::f32::consts::LOG2_E);
+        1.0 / (1.0 + e)
+    } else {
+        let e = ex2_approx(x * core::f32::consts::LOG2_E);
+        e / (1.0 + e)
+    }
+}
+
+#[inline(always)]
+unsafe fn ld_shared_f32(addr: u32) -> f32 {
+    let r: f32;
+    core::arch::asm!("ld.shared.f32 {r}, [{a}];", r = out(reg32) r, a = in(reg32) addr, options(readonly, nostack));
+    r
+}
+
+#[inline(always)]
+unsafe fn st_shared_f32(addr: u32, v: f32) {
+    core::arch::asm!("st.shared.f32 [{a}], {v};", a = in(reg32) addr, v = in(reg32) v, options(nostack));
+}
+
+/// Zero-spill 8-row CTA Split-KV FlashAttention (`v4` smem loads, 2 CTAs/SM via `n_splits <= 16`)
+/// with optional fused `ActQ8` output quantization (`out_act` non-null; `out` nullable when
+/// `out_act` is non-null to skip writing F32!).
+/// Launch: `grid = (n_kv_heads * ceil(blk / 8), n_splits, 1)`, `block = (256, 1, 1)`.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn dflash_attn16_g4_hd128_f32(
+    out: *mut f32,
+    out_act: *mut u8,
+    part: *mut f32,
+    q: *const f32,
+    k_base_ptr: *const u64,
+    v_base_ptr: *const u64,
+    meta: *const u32,
+    blk: u32,
+    n_kv_heads: u32,
+    scale: f32,
+    n_splits: u32,
+) {
+    let sm_k: u32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 dflash_attn16_smem[16384];",
+        "mov.u32 {0}, dflash_attn16_smem;",
+        out(reg32) sm_k,
+    );
+    let sm_v = sm_k + 8192;
+
+    let tid = _thread_idx_x() as usize;
+    let warp = tid >> 5;
+    let lane = tid & 31;
+    let bx = _block_idx_x() as usize;
+    let split = _block_idx_y() as usize;
+    let nkv = n_kv_heads as usize;
+    if nkv == 0 || blk == 0 {
+        return;
+    }
+    let row_tile = bx.checked_div(nkv).unwrap_or(0);
+    let kvh = bx.checked_rem(nkv).unwrap_or(0);
+    let r = row_tile * 8 + warp;
+    let valid_row = r < blk as usize;
+
+    let nq = nkv * 4;
+    let kv_stride = nkv * 128;
+    let q_row_stride = nq * 128;
+    let k_base = (*k_base_ptr) as *const f32;
+    let v_base = (*v_base_ptr) as *const f32;
+    let kv_n = (*meta) as usize;
+    let min_start = (*meta.add(1)) as usize;
+    let row_start = if valid_row { (*meta.add(1 + r)) as usize } else { kv_n };
+
+    let ns = if n_splits == 0 { 1 } else { n_splits as usize };
+    let eff = kv_n.saturating_sub(min_start);
+    let per = eff.checked_add(ns - 1).unwrap_or(eff).checked_div(ns).unwrap_or(0);
+    let j_begin = min_start + split * per;
+    let j_end = if j_begin + per < kv_n { j_begin + per } else { kv_n };
+
+    let mut qv = [[0.0f32; 4]; 4];
+    if valid_row {
+        let q_base = r * q_row_stride + kvh * 4 * 128 + lane * 4;
+        gm_unroll!(g < 4 => {
+            qv[g] = ld_global_nc_v4_f32(q.add(q_base + g * 128));
+        });
+    }
+    let mut acc = [[0.0f32; 4]; 4];
+    let mut m = [f32::NEG_INFINITY; 4];
+    let mut l = [0.0f32; 4];
+
+    let mut j0 = j_begin;
+    while j0 < j_end {
+        let tlen = if j_end - j0 < 16 { j_end - j0 } else { 16 };
+        gm_unroll!(p < 2 => {
+            let bj = warp * 2 + p;
+            if bj < tlen {
+                let off = (j0 + bj) * kv_stride + kvh * 128 + lane * 4;
+                let kv = ld_global_nc_v4_f32(k_base.add(off));
+                let vv = ld_global_nc_v4_f32(v_base.add(off));
+                let soff = ((bj * 128 + lane * 4) * 4) as u32;
+                st_shared_v4_f32(sm_k + soff, kv);
+                st_shared_v4_f32(sm_v + soff, vv);
+            }
+        });
+        _syncthreads();
+        if valid_row {
+            let mut bj = 0usize;
+            while bj < tlen {
+                let j = j0 + bj;
+                if j >= row_start {
+                    let soff = ((bj * 128 + lane * 4) * 4) as u32;
+                    let kv = ld_shared_v4_f32(sm_k + soff);
+                    let vv = ld_shared_v4_f32(sm_v + soff);
+                    gm_unroll!(g < 4 => {
+                        let dot = qv[g][0] * kv[0] + qv[g][1] * kv[1] + qv[g][2] * kv[2] + qv[g][3] * kv[3];
+                        let sc = warp_sum(dot) * scale;
+                        let old_m = m[g];
+                        let new_m = if sc > old_m { sc } else { old_m };
+                        let corr = if old_m == f32::NEG_INFINITY {
+                            0.0
+                        } else {
+                            ex2_approx((old_m - new_m) * core::f32::consts::LOG2_E)
+                        };
+                        let pw = ex2_approx((sc - new_m) * core::f32::consts::LOG2_E);
+                        l[g] = l[g] * corr + pw;
+                        m[g] = new_m;
+                        acc[g][0] = acc[g][0] * corr + pw * vv[0];
+                        acc[g][1] = acc[g][1] * corr + pw * vv[1];
+                        acc[g][2] = acc[g][2] * corr + pw * vv[2];
+                        acc[g][3] = acc[g][3] * corr + pw * vv[3];
+                    });
+                }
+                bj += 1;
+            }
+        }
+        _syncthreads();
+        j0 += 16;
+    }
+
+    if valid_row {
+        if ns == 1 {
+            let o_base = r * q_row_stride + kvh * 4 * 128 + lane * 4;
+            let w_sm = sm_k + (warp * 512) as u32; // reuse sm_k (8 warps x 512 B = 4 KiB)
+            gm_unroll!(g < 4 => {
+                let inv_l = if l[g] > 0.0 { 1.0 / l[g] } else { 0.0 };
+                let ov = [acc[g][0] * inv_l, acc[g][1] * inv_l, acc[g][2] * inv_l, acc[g][3] * inv_l];
+                if !out.is_null() {
+                    st_global_v4_f32(out.add(o_base + g * 128), ov);
+                }
+                if !out_act.is_null() {
+                    st_shared_v4_f32(w_sm + (lane * 16) as u32, ov);
+                    syncwarp();
+                    let qidx = r * nq + kvh * 4 + g;
+                    gm_unroll!(b < 4 => {
+                        let val = ld_shared_f32(w_sm + ((b * 32 + lane) * 4) as u32);
+                        gm_warp_quantize_q8_store(out_act.add((qidx * 4 + b) * 40), lane as u32, val);
+                    });
+                }
+            });
+        } else {
+            let total_q = blk as usize * nq;
+            gm_unroll!(g < 4 => {
+                let qidx = r * nq + kvh * 4 + g;
+                let p_off = (split * total_q + qidx) * DF_ATTN_PART_STRIDE;
+                st_global_v4_f32(part.add(p_off + lane * 4), acc[g]);
+                if lane == 0 {
+                    *part.add(p_off + 128) = m[g];
+                    *part.add(p_off + 129) = l[g];
+                }
+            });
+        }
+    }
+}
+
+/// Split-KV reduction for [`dflash_attn16_g4_hd128_f32`] with `v4` loads and optional fused `ActQ8`
+/// output quantization (`out_act` non-null; `out` nullable when `out_act` is non-null).
+/// Launch: `grid = (total_q, 1, 1)`, `block = (32, 1, 1)`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn dflash_attn16_reduce_f32(
+    out: *mut f32,
+    out_act: *mut u8,
+    part: *const f32,
+    total_q: u32,
+    n_splits: u32,
+) {
+    let sm: u32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 dflash_attn16_red_smem[512];",
+        "mov.u32 {0}, dflash_attn16_red_smem;",
+        out(reg32) sm,
+    );
+    let qidx = _block_idx_x() as usize;
+    if qidx >= total_q as usize {
+        return;
+    }
+    let lane = _thread_idx_x() as usize;
+    let tq = total_q as usize;
+    let ns = n_splits as usize;
+
+    let mut m_max = f32::NEG_INFINITY;
+    let mut sp = 0usize;
+    while sp < ns {
+        let p_off = (sp * tq + qidx) * DF_ATTN_PART_STRIDE;
+        let l_sp = *part.add(p_off + 129);
+        if l_sp > 0.0 {
+            let m_sp = *part.add(p_off + 128);
+            if m_sp > m_max {
+                m_max = m_sp;
+            }
+        }
+        sp += 1;
+    }
+
+    let mut acc = [0.0f32; 4];
+    let mut l_tot = 0.0f32;
+    sp = 0;
+    while sp < ns {
+        let p_off = (sp * tq + qidx) * DF_ATTN_PART_STRIDE;
+        let l_sp = *part.add(p_off + 129);
+        if l_sp > 0.0 {
+            let m_sp = *part.add(p_off + 128);
+            let w = ex2_approx((m_sp - m_max) * core::f32::consts::LOG2_E);
+            l_tot += l_sp * w;
+            let pv = ld_global_nc_v4_f32(part.add(p_off + lane * 4));
+            acc[0] += pv[0] * w;
+            acc[1] += pv[1] * w;
+            acc[2] += pv[2] * w;
+            acc[3] += pv[3] * w;
+        }
+        sp += 1;
+    }
+    let inv_l = if l_tot > 0.0 { 1.0 / l_tot } else { 0.0 };
+    let ov = [acc[0] * inv_l, acc[1] * inv_l, acc[2] * inv_l, acc[3] * inv_l];
+    if !out.is_null() {
+        st_global_v4_f32(out.add(qidx * 128 + lane * 4), ov);
+    }
+    if !out_act.is_null() {
+        st_shared_v4_f32(sm + (lane * 16) as u32, ov);
+        syncwarp();
+        gm_unroll!(b < 4 => {
+            let val = ld_shared_f32(sm + ((b * 32 + lane) * 4) as u32);
+            gm_warp_quantize_q8_store(out_act.add((qidx * 4 + b) * 40), lane as u32, val);
+        });
+    }
+}
+
+/// Fused Glimmer post-AR norm + residual add + next pre-norm + `ActQ8` quantize:
+///   1. `x[row, c] += rms_norm(r[row], post_w, post_eps)[c]`
+///   2. If `out_act != null && pre_w != null`: `out_act[row] = quant_q8(rms_norm(x[row], pre_w, pre_eps))`
+/// Uses vectorized `v4` loads and single-barrier warp-butterfly reductions (`dim % 32 == 0`).
+/// Replaces 3 launches (`rms_norm_inplace` + `add_assign` + `rms_norm_quantize_q8`) and 6 DRAM
+/// passes with 1 launch. Launch: `grid = (n_rows, 1, 1)`, `block = (256, 1, 1)`.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn glim_post_norm_add_pre_norm_quant_q8(
+    out_act: *mut u8,
+    x: *mut f32,
+    r: *const f32,
+    post_w: *const f32,
+    post_eps: f32,
+    pre_w: *const f32,
+    pre_eps: f32,
+    n_rows: u32,
+    dim: u32,
+) {
+    let row = _block_idx_x() as usize;
+    if row >= n_rows as usize {
+        return;
+    }
+    let sm: u32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 glim_pnapn_smem[32];",
+        "mov.u32 {0}, glim_pnapn_smem;",
+        out(reg32) sm,
+    );
+    let tid = _thread_idx_x() as usize;
+    let wid = tid >> 5;
+    let lane = tid & 31;
+    let d = dim as usize;
+    let d4 = d >> 2;
+    let base = row * d;
+
+    // Pass 1: sum of squares of `r[row]` (vectorized v4).
+    let mut ss_post = 0.0f32;
+    let mut j4 = tid;
+    while j4 < d4 {
+        let rv = ld_global_nc_v4_f32(r.add(base + j4 * 4));
+        ss_post += rv[0] * rv[0] + rv[1] * rv[1] + rv[2] * rv[2] + rv[3] * rv[3];
+        j4 += 256;
+    }
+    let ws = warp_sum(ss_post);
+    if lane == 0 {
+        st_shared_f32(sm + (wid * 4) as u32, ws);
+    }
+    _syncthreads();
+    let tot_post = warp_sum(if lane < 8 { ld_shared_f32(sm + (lane * 4) as u32) } else { 0.0 });
+    let sc_post = gm_rms_scale(tot_post, dim as f32, post_eps);
+
+    // Pass 2: `x[row] += r[row] * sc_post * post_w`, accumulating `ss_pre` for next norm.
+    let mut ss_pre = 0.0f32;
+    let mut j4 = tid;
+    while j4 < d4 {
+        let off = j4 * 4;
+        let rv = ld_global_nc_v4_f32(r.add(base + off));
+        let pw = ld_global_nc_v4_f32(post_w.add(off));
+        let xv = ld_global_nc_v4_f32(x.add(base + off));
+        let xn = [
+            xv[0] + rv[0] * sc_post * pw[0],
+            xv[1] + rv[1] * sc_post * pw[1],
+            xv[2] + rv[2] * sc_post * pw[2],
+            xv[3] + rv[3] * sc_post * pw[3],
+        ];
+        st_global_v4_f32(x.add(base + off), xn);
+        ss_pre += xn[0] * xn[0] + xn[1] * xn[1] + xn[2] * xn[2] + xn[3] * xn[3];
+        j4 += 256;
+    }
+    if out_act.is_null() || pre_w.is_null() {
+        return;
+    }
+    let ws2 = warp_sum(ss_pre);
+    if lane == 0 {
+        st_shared_f32(sm + (wid * 4) as u32, ws2);
+    }
+    _syncthreads();
+    let tot_pre = warp_sum(if lane < 8 { ld_shared_f32(sm + (lane * 4) as u32) } else { 0.0 });
+    let sc_pre = gm_rms_scale(tot_pre, dim as f32, pre_eps);
+
+    // Pass 3: warp-quantize `x[row] * sc_pre * pre_w` into `out_act[row]` (x is hot in L1).
+    let n_blk_row = d >> 5;
+    let mut blk = wid;
+    while blk < n_blk_row {
+        let col = blk * 32 + lane;
+        let nv = *x.add(base + col) * sc_pre * *pre_w.add(col);
+        gm_warp_quantize_q8_store(out_act.add((row * n_blk_row + blk) * 40), lane as u32, nv);
+        blk += 8;
+    }
+}
+
+/// Fused Glimmer attention output gate + `ActQ8` quantize:
+///   `out_act[b] = quant_q8(attn[b*32..] * sigmoid(gate[b*32..]))`
+/// Replaces `sigmoid_inplace` + `mul_assign` + `quantize_act_q8` (3 launches -> 1 launch) with
+/// zero intermediate writes to `gate` or `attn`.
+/// Launch: `grid = (ceil(n_blocks / 8), 1, 1)`, `block = (256, 1, 1)`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn glim_attn_gate_quant_q8(
+    out_act: *mut u8,
+    attn: *const f32,
+    gate: *const f32,
+    n_blocks: u32,
+) {
+    let tid = _thread_idx_x() as usize;
+    let wid = tid >> 5;
+    let lane = tid & 31;
+    let blk = _block_idx_x() as usize * 8 + wid;
+    if blk >= n_blocks as usize {
+        return;
+    }
+    let idx = blk * 32 + lane;
+    let a = *attn.add(idx);
+    let g = *gate.add(idx);
+    let v = a * gm_sigmoid(g);
+    gm_warp_quantize_q8_store(out_act.add(blk * 40), lane as u32, v);
+}
+
+/// Fused QKV(G) split + per-head QK RMSNorm + RoPE (`head_dim == 128`).
+/// Replaces `split4_rows` (or `split3_rows`) + `q_norm` + `k_norm` + `rope(q)` + `rope(k)`
+/// (5 launches -> 1 launch on SWA/DFlash2, 3 launches -> 1 launch on global layers).
+/// - `gate_out`: non-null = 4-way Glimmer `[q, k, v, gate]`; null = 3-way DFlash2 `[q, k, v]`.
+/// - `rope_mode`: `0` = none, `1` = interleaved (`(2k, 2k+1)`), `2` = NEOX (`(k, k+64)`).
+/// Launch: `grid = (m * total_heads, 1, 1)`, `block = (128, 1, 1)`.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn glim_qkvg_split_norm_rope(
+    q_out: *mut f32,
+    k_out: *mut f32,
+    v_out: *mut f32,
+    gate_out: *mut f32,
+    qkvg: *const f32,
+    q_norm: *const f32,
+    k_norm: *const f32,
+    cos: *const f32,
+    sin: *const f32,
+    eps: f32,
+    m: u32,
+    nq: u32,
+    nkv: u32,
+    rope_mode: u32,
+) {
+    let sm: u32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 glim_qkvg_smem[512];",
+        "mov.u32 {0}, glim_qkvg_smem;",
+        out(reg32) sm,
+    );
+    let has_gate = !gate_out.is_null();
+    let total_heads = (nq + 2 * nkv + if has_gate { nq } else { 0 }) as usize;
+    let bx = _block_idx_x() as usize;
+    if total_heads == 0 || bx >= m as usize * total_heads {
+        return;
+    }
+    let tok = bx.checked_div(total_heads).unwrap_or(0);
+    let hidx = bx.checked_rem(total_heads).unwrap_or(0);
+    let t = _thread_idx_x() as usize; // 0..128
+    let wid = t >> 5;
+    let lane = t & 31;
+    let row_stride = total_heads * 128;
+    let nq_u = nq as usize;
+    let nkv_u = nkv as usize;
+
+    let src_val = *qkvg.add(tok * row_stride + hidx * 128 + t);
+    if hidx < nq_u + nkv_u {
+        // Q head (`hidx < nq`) or K head (`nq <= hidx < nq + nkv`): RMSNorm + optional RoPE.
+        let is_q = hidx < nq_u;
+        let ws = warp_sum(src_val * src_val);
+        if lane == 0 {
+            st_shared_f32(sm + (wid * 4) as u32, ws);
+        }
+        _syncthreads();
+        let tot = warp_sum(if lane < 4 { ld_shared_f32(sm + (lane * 4) as u32) } else { 0.0 });
+        let sc = gm_rms_scale(tot, 128.0, eps);
+        let nw = if is_q { *q_norm.add(t) } else { *k_norm.add(t) };
+        let mut nv = src_val * sc * nw;
+        if rope_mode == 1 {
+            // Interleaved RoPE: pair `(2*kk, 2*kk+1)` inside same warp via butterfly xor 1.
+            let partner_bits: u32;
+            core::arch::asm!(
+                "shfl.sync.bfly.b32 {o}, {a}, 1, 0x1f, 0xffffffff;",
+                o = out(reg32) partner_bits,
+                a = in(reg32) nv.to_bits(),
+            );
+            let partner = f32::from_bits(partner_bits);
+            let kk = t >> 1;
+            let c = *cos.add(tok * 64 + kk);
+            let s = *sin.add(tok * 64 + kk);
+            nv = if (t & 1) == 0 { nv * c - partner * s } else { partner * s + nv * c };
+        } else if rope_mode == 2 {
+            // NEOX RoPE: pair `(kk, kk + 64)` across warps via 512 B static smem.
+            _syncthreads();
+            st_shared_f32(sm + (t * 4) as u32, nv);
+            _syncthreads();
+            let kk = t & 63;
+            let a = ld_shared_f32(sm + (kk * 4) as u32);
+            let b = ld_shared_f32(sm + ((kk + 64) * 4) as u32);
+            let c = *cos.add(tok * 64 + kk);
+            let s = *sin.add(tok * 64 + kk);
+            nv = if t < 64 { a * c - b * s } else { a * s + b * c };
+        }
+        if is_q {
+            *q_out.add(tok * nq_u * 128 + hidx * 128 + t) = nv;
+        } else {
+            *k_out.add(tok * nkv_u * 128 + (hidx - nq_u) * 128 + t) = nv;
+        }
+    } else if hidx < nq_u + 2 * nkv_u {
+        *v_out.add(tok * nkv_u * 128 + (hidx - nq_u - nkv_u) * 128 + t) = src_val;
+    } else {
+        *gate_out.add(tok * nq_u * 128 + (hidx - nq_u - 2 * nkv_u) * 128 + t) = src_val;
+    }
+}
+
+/// Fused DFlash2 input conv (`side = 0`) + `ActQ8` quantize (`hidden % 32 == 0`).
+/// Replaces `dflash2_conv(side=0)` + `quantize_act_q8` (2 launches -> 1 launch, skips F32 store
+/// when `y_opt` is null!). Launch: `grid = (ceil(n_tokens * (hidden / 32) / 8), 1, 1)`, `block = 256`.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn dflash2_conv_quant_q8(
+    out_act: *mut u8,
+    y_opt: *mut f32,
+    x: *const f32,
+    dynamic: *const f32,
+    base: *const f32,
+    n_tokens: u32,
+    hidden: u32,
+    block: u32,
+    kernel: u32,
+    group: u32,
+) {
+    let tid = _thread_idx_x() as usize;
+    let wid = tid >> 5;
+    let lane = tid & 31;
+    let n_blk_row = (hidden >> 5) as usize;
+    let gblk = _block_idx_x() as usize * 8 + wid;
+    if n_blk_row == 0 || gblk >= n_tokens as usize * n_blk_row {
+        return;
+    }
+    let t = gblk.checked_div(n_blk_row).unwrap_or(0) as u32;
+    let blk_in_row = gblk.checked_rem(n_blk_row).unwrap_or(0);
+    let c = (blk_in_row * 32 + lane) as u32;
+    let bt = if block > 0 { t % block } else { 0 };
+    let n_groups = hidden.checked_div(group).unwrap_or(1);
+    let g = c.checked_div(group).unwrap_or(0);
+    let dyn_row = dynamic.add((t * 2 * kernel * n_groups) as usize);
+    let mut acc = 0.0f32;
+    let mut tap = 0u32;
+    while tap < kernel && tap <= bt {
+        let w = *dyn_row.add((tap * n_groups + g) as usize) + *base.add((tap * hidden + c) as usize);
+        acc += w * *x.add(((t - tap) * hidden + c) as usize);
+        tap += 1;
+    }
+    if !y_opt.is_null() {
+        *y_opt.add((t * hidden + c) as usize) = acc;
+    }
+    gm_warp_quantize_q8_store(out_act.add(gblk * 40), lane as u32, acc);
+}
+
+/// Fused DFlash2 output conv (`side = 1`) + residual add (`x += conv`) + next `RMSNorm` + `ActQ8`
+/// quantize (and optional F32 `norm_out`). Replaces 3 launches (`dflash2_conv(side=1)` +
+/// `add_assign` + `rms_norm_quantize_q8`) with 1 launch using single-barrier warp reduction.
+/// Launch: `grid = (n_tokens, 1, 1)`, `block = (256, 1, 1)`.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn dflash2_conv_add_rms_norm_quant_q8(
+    out_act: *mut u8,
+    norm_out: *mut f32,
+    x: *mut f32,
+    o: *const f32,
+    dynamic: *const f32,
+    base: *const f32,
+    norm_w: *const f32,
+    eps: f32,
+    n_tokens: u32,
+    hidden: u32,
+    block: u32,
+    kernel: u32,
+    group: u32,
+) {
+    let t = _block_idx_x() as u32;
+    if t >= n_tokens {
+        return;
+    }
+    let sm: u32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 dflash_carnq_smem[32];",
+        "mov.u32 {0}, dflash_carnq_smem;",
+        out(reg32) sm,
+    );
+    let tid = _thread_idx_x() as usize;
+    let wid = tid >> 5;
+    let lane = tid & 31;
+    let bt = if block > 0 { t % block } else { 0 };
+    let n_groups = hidden.checked_div(group).unwrap_or(1);
+    let dyn_row = dynamic.add((t * 2 * kernel * n_groups + kernel * n_groups) as usize);
+    let base_side = base.add((kernel * hidden) as usize);
+    let row_base = (t * hidden) as usize;
+
+    let mut ss = 0.0f32;
+    if group >= 4 && (group & (group - 1)) == 0 {
+        // Fast vectorized `v4` path for power-of-2 `group >= 4` (e.g. DFlash2 `group = 16`):
+        // all 4 channels `c4*4 .. c4*4+4` share the same group `g = (c4 * 4) >> gshift` (0 divs!).
+        let gshift = group.trailing_zeros();
+        let d4 = (hidden >> 2) as usize;
+        let h_u = hidden as usize;
+        let mut c4 = tid;
+        while c4 < d4 {
+            let c = c4 * 4;
+            let g = (c as u32 >> gshift) as usize;
+            let mut cv = [0.0f32; 4];
+            let mut tap = 0u32;
+            while tap < kernel && tap <= bt {
+                let dw = *dyn_row.add(tap as usize * n_groups as usize + g);
+                let bw = ld_global_nc_v4_f32(base_side.add(tap as usize * h_u + c));
+                let ov = ld_global_nc_v4_f32(o.add((t - tap) as usize * h_u + c));
+                cv[0] += (dw + bw[0]) * ov[0];
+                cv[1] += (dw + bw[1]) * ov[1];
+                cv[2] += (dw + bw[2]) * ov[2];
+                cv[3] += (dw + bw[3]) * ov[3];
+                tap += 1;
+            }
+            let xv = ld_global_nc_v4_f32(x.add(row_base + c));
+            let xn = [xv[0] + cv[0], xv[1] + cv[1], xv[2] + cv[2], xv[3] + cv[3]];
+            st_global_v4_f32(x.add(row_base + c), xn);
+            ss += xn[0] * xn[0] + xn[1] * xn[1] + xn[2] * xn[2] + xn[3] * xn[3];
+            c4 += 256;
+        }
+    } else {
+        let mut c = tid as u32;
+        while c < hidden {
+            let g = c.checked_div(group).unwrap_or(0);
+            let mut cv = 0.0f32;
+            let mut tap = 0u32;
+            while tap < kernel && tap <= bt {
+                let w = *dyn_row.add((tap * n_groups + g) as usize) + *base_side.add((tap * hidden + c) as usize);
+                cv += w * *o.add(((t - tap) * hidden + c) as usize);
+                tap += 1;
+            }
+            let idx = row_base + c as usize;
+            let xn = *x.add(idx) + cv;
+            *x.add(idx) = xn;
+            ss += xn * xn;
+            c += 256;
+        }
+    }
+    let ws = warp_sum(ss);
+    if lane == 0 {
+        st_shared_f32(sm + (wid * 4) as u32, ws);
+    }
+    _syncthreads();
+    let tot = warp_sum(if lane < 8 { ld_shared_f32(sm + (lane * 4) as u32) } else { 0.0 });
+    let sc = gm_rms_scale(tot, hidden as f32, eps);
+
+    let n_blk_row = (hidden >> 5) as usize;
+    let mut blk = wid;
+    while blk < n_blk_row {
+        let col = blk * 32 + lane;
+        let nv = *x.add(row_base + col) * sc * *norm_w.add(col);
+        if !norm_out.is_null() {
+            *norm_out.add(row_base + col) = nv;
+        }
+        if !out_act.is_null() {
+            gm_warp_quantize_q8_store(out_act.add((t as usize * n_blk_row + blk) * 40), lane as u32, nv);
+        }
+        blk += 8;
+    }
 }

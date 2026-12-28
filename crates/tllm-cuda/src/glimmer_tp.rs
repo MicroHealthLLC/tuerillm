@@ -23,25 +23,40 @@ use crate::ptx::{parse_sample_row, rope_neox_tables_at, rope_neox_tables_range, 
 use crate::quant::{load_f32_vec, IsqMode, QuantWeight};
 use crate::tp::{PinnedHostArena, TpEventBarrier, TpGroup};
 
-/// Small-batch (`2 <= m <= 16` rows: speculative verify, DFlash2 draft, batched decode) `Q8_0` x
-/// `ActQ8` GEMMs from `tllm-kernels/src/kernels/glim_mmvq.rs`:
-/// - `glim_sk_t{8,16}_s{2,3,4}` (sm_80+): int8 tensor-core split-K GEMM, llama.cpp `mmq.cuh` port
-///   (via this repo's Gemma `w8a8_sk`, generalized to `n_in % 128 == 0`). Stays on the DRAM
-///   roofline at every `m <= 16`; the dp4a GEMVs are compute-bound there on RTX A5000.
+/// Fused Glimmer / DFlash2 elementwise & norm-quant kernels loaded from `glim_mmvq.rs`.
+struct GlimFusedFns {
+    post_norm_add_pre_norm_quant_q8: cudarc::driver::CudaFunction,
+    attn_gate_quant_q8: cudarc::driver::CudaFunction,
+    qkvg_split_norm_rope: cudarc::driver::CudaFunction,
+    dflash2_conv_quant_q8: cudarc::driver::CudaFunction,
+    dflash2_conv_add_rms_norm_quant_q8: cudarc::driver::CudaFunction,
+}
+
+/// Small-batch (`2 <= m <= 32` rows: speculative verify, DFlash2 draft, batched decode) `Q8_0` x
+/// `ActQ8` GEMMs & fused Glimmer/DFlash2 kernels from `tllm-kernels/src/kernels/glim_mmvq.rs`:
+/// - `glim_sk_t{8,16,32}_*` (sm_80+): int8 tensor-core split-K GEMM, llama.cpp `mmq.cuh` port
+///   (via this repo's Gemma `w8a8_sk`, generalized to `n_in % 32 == 0` and extended to `m <= 32`
+///   via 4-block K-chunk 3-stage `<= 48 KiB` smem kernels so `B=2, k15` stays at 2 CTAs/SM!).
 /// - `glim_mmvq_m{8,16}_r{1,2,4}`: llama.cpp `mmvq.cu` multi-row dp4a GEMV, bit-identical per
 ///   element to `gemv_q8_0_v4` (used where the tensor-core kernel is unavailable).
 ///
-/// `TLLM_GLIM_MMVQ=0` disables both (falls back to `Kernels::gemm_gguf`, i.e. `gemv_q8_0_v4`);
-/// `TLLM_GLIM_SK=0` disables only the tensor-core path; `TLLM_GLIM_MMVQ_MIN` (default 4) is the
-/// smallest `m` routed here (`gemv_q8_0_v4` is as fast for `m <= 3`).
+/// Kill-switches:
+/// - `TLLM_GLIM_MMVQ=0`: disables `GlimMmvq` completely (falls back to `Kernels::gemm_gguf`).
+/// - `TLLM_GLIM_SK=0`: disables only the tensor-core split-K path.
+/// - `TLLM_GLIM_FUSE=0`: disables the fused norm/add/quant/gate/split-rope/conv kernels.
+/// - `TLLM_GLIM_MMVQ_MIN` (default 3): smallest `m` routed to `GlimMmvq`.
 pub struct GlimMmvq {
     /// `[m8_r2, m16_r1, m16_r2, m8_r4]`.
     fns: Vec<cudarc::driver::CudaFunction>,
-    /// `[t8_s2, t8_s3, t16_s2, t16_s3]` + reduce.
+    /// Split-K tensor-core variants (`SK_NAMES[0..sk_loaded]`) + reduce.
     sk: Option<(Vec<cudarc::driver::CudaFunction>, cudarc::driver::CudaFunction)>,
-    /// Coalesced GQA-packed multi-row Split-KV attention for DFlash2 (`g4_hd128` + reduce).
+    /// Coalesced GQA-packed multi-row Split-KV attention for DFlash2 (legacy 8-row + reduce).
     df_attn: Option<(cudarc::driver::CudaFunction, cudarc::driver::CudaFunction)>,
-    /// Shared partials scratch (4 MiB): used sequentially by `sk` and `df_attn` on the same stream.
+    /// Upgraded 16-row CTA Split-KV attention for DFlash2 with optional fused `ActQ8` output quant.
+    df_attn16: Option<(cudarc::driver::CudaFunction, cudarc::driver::CudaFunction)>,
+    /// Fused Glimmer / DFlash2 kernels (guarded by `TLLM_GLIM_FUSE!=0`).
+    fused: Option<GlimFusedFns>,
+    /// Shared partials scratch (16 MiB): used sequentially by `sk` and `df_attn` on the same stream.
     part: Option<CudaSlice<f32>>,
     min_m: u32,
     num_sms: u32,
@@ -52,15 +67,23 @@ impl GlimMmvq {
     /// Output rows per CTA of each variant (`8 warps x R`).
     const ROWS: [u32; 4] = [16, 8, 16, 32];
     const MAX_M: [u32; 4] = [8, 16, 16, 8];
-    pub const SK_NAMES: [&'static str; 4] = ["glim_sk_t8_s2", "glim_sk_t8_s3", "glim_sk_t16_s2", "glim_sk_t16_s3"];
-    /// Dynamic smem `ST * (64 * 288 + NT * 8 * 336)` (mirrors `glim_mmvq.rs`; `t16_s2` = 47.6 KiB
-    /// < 48 KiB so 2 CTAs/SM fit on sm_86 RTX A5000!).
-    const SK_SMEM: [u32; 4] = [42_240, 63_360, 47_616, 71_424];
-    const SK_MAX_M: [u32; 4] = [8, 8, 16, 16];
+    pub const SK_NAMES: [&'static str; 5] =
+        ["glim_sk_t8_s2", "glim_sk_t8_s3", "glim_sk_t16_s2", "glim_sk_t16_s3", "glim_sk_t32_s2_a1"];
+    /// Dynamic smem per variant (mirrors `glim_mmvq.rs`; `<= 49,152 B` fits 2 CTAs/SM on sm_86/sm_89).
+    const SK_SMEM: [u32; 5] = [42_240, 63_360, 47_616, 71_424, 47_616];
+    const SK_MAX_M: [u32; 5] = [8, 8, 16, 16, 32];
     const DF_ATTN_NAMES: [&'static str; 2] = ["dflash_attn_g4_hd128_f32", "dflash_attn_reduce_f32"];
+    const DF_ATTN16_NAMES: [&'static str; 2] = ["dflash_attn16_g4_hd128_f32", "dflash_attn16_reduce_f32"];
+    const FUSED_NAMES: [&'static str; 5] = [
+        "glim_post_norm_add_pre_norm_quant_q8",
+        "glim_attn_gate_quant_q8",
+        "glim_qkvg_split_norm_rope",
+        "dflash2_conv_quant_q8",
+        "dflash2_conv_add_rms_norm_quant_q8",
+    ];
     const DF_ATTN_PART_STRIDE: usize = 132;
-    /// Split-K / Split-KV partials scratch (4 MiB): `n_splits * m * n_out` floats.
-    pub const SK_PART_FLOATS: usize = 1 << 20;
+    /// Split-K / Split-KV partials scratch (16 MiB): `n_splits * m * n_out` floats.
+    pub const SK_PART_FLOATS: usize = 4 << 20;
 
     /// `None` when disabled or the embedded PTX predates the kernels.
     pub fn load(ctx: &Arc<cudarc::driver::CudaContext>) -> Result<Option<Self>> {
@@ -71,14 +94,33 @@ impl GlimMmvq {
         let (major, _) = ctx.compute_capability().unwrap_or((0, 0));
         let src = if major >= 8 { crate::ptx::KERNELS_PTX_SM80 } else { crate::ptx::KERNELS_PTX };
         let mut names: Vec<&str> = Self::NAMES.to_vec();
-        let sk_names: Vec<&str> = Self::SK_NAMES.iter().copied().chain(["glim_sk_reduce"]).collect();
-        let has_sk = major >= 8 && !off("TLLM_GLIM_SK") && crate::gemma::gk::extract_entries(src, &sk_names).is_some();
-        if has_sk {
-            names.extend(&sk_names);
-        }
+        let sk_full: Vec<&str> = Self::SK_NAMES.iter().copied().chain(["glim_sk_reduce"]).collect();
+        let sk_base: Vec<&str> = Self::SK_NAMES[..4].iter().copied().chain(["glim_sk_reduce"]).collect();
+        let sk_count = if major >= 8 && !off("TLLM_GLIM_SK") {
+            if crate::gemma::gk::extract_entries(src, &sk_full).is_some() {
+                names.extend(&sk_full);
+                Self::SK_NAMES.len()
+            } else if crate::gemma::gk::extract_entries(src, &sk_base).is_some() {
+                names.extend(&sk_base);
+                4
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let has_df_attn = crate::gemma::gk::extract_entries(src, &Self::DF_ATTN_NAMES).is_some();
         if has_df_attn {
             names.extend(&Self::DF_ATTN_NAMES);
+        }
+        let has_df_attn16 =
+            !off("TLLM_GLIM_FUSE") && crate::gemma::gk::extract_entries(src, &Self::DF_ATTN16_NAMES).is_some();
+        if has_df_attn16 {
+            names.extend(&Self::DF_ATTN16_NAMES);
+        }
+        let has_fused = !off("TLLM_GLIM_FUSE") && crate::gemma::gk::extract_entries(src, &Self::FUSED_NAMES).is_some();
+        if has_fused {
+            names.extend(&Self::FUSED_NAMES);
         }
         let Some(ptx) = crate::gemma::gk::extract_entries(src, &names) else {
             tracing::warn!("glim_mmvq kernels missing from the embedded PTX; small-m GEMMs use gemm_gguf");
@@ -87,9 +129,9 @@ impl GlimMmvq {
         let module = ctx.load_module(cudarc::nvrtc::Ptx::from_src(ptx)).context("JIT-load glim_mmvq PTX")?;
         let f = |n: &str| module.load_function(n).with_context(|| format!("glim_mmvq kernel {n}"));
         let fns = Self::NAMES.iter().map(|n| f(n)).collect::<Result<Vec<_>>>()?;
-        let sk = if has_sk {
-            let fs = Self::SK_NAMES.iter().map(|n| f(n)).collect::<Result<Vec<_>>>()?;
-            for (fun, &bytes) in fs.iter().zip(&Self::SK_SMEM) {
+        let sk = if sk_count > 0 {
+            let fs = Self::SK_NAMES[..sk_count].iter().map(|n| f(n)).collect::<Result<Vec<_>>>()?;
+            for (fun, &bytes) in fs.iter().zip(&Self::SK_SMEM[..sk_count]) {
                 fun.set_attribute(
                     cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                     bytes as i32,
@@ -102,19 +144,32 @@ impl GlimMmvq {
         };
         let df_attn =
             if has_df_attn { Some((f("dflash_attn_g4_hd128_f32")?, f("dflash_attn_reduce_f32")?)) } else { None };
-        let part = if sk.is_some() || df_attn.is_some() {
+        let df_attn16 =
+            if has_df_attn16 { Some((f("dflash_attn16_g4_hd128_f32")?, f("dflash_attn16_reduce_f32")?)) } else { None };
+        let fused = if has_fused {
+            Some(GlimFusedFns {
+                post_norm_add_pre_norm_quant_q8: f("glim_post_norm_add_pre_norm_quant_q8")?,
+                attn_gate_quant_q8: f("glim_attn_gate_quant_q8")?,
+                qkvg_split_norm_rope: f("glim_qkvg_split_norm_rope")?,
+                dflash2_conv_quant_q8: f("dflash2_conv_quant_q8")?,
+                dflash2_conv_add_rms_norm_quant_q8: f("dflash2_conv_add_rms_norm_quant_q8")?,
+            })
+        } else {
+            None
+        };
+        let part = if sk.is_some() || df_attn.is_some() || df_attn16.is_some() {
             let p = ctx.default_stream().alloc_zeros::<f32>(Self::SK_PART_FLOATS)?;
             ctx.default_stream().synchronize()?;
             Some(p)
         } else {
             None
         };
-        let min_m = std::env::var("TLLM_GLIM_MMVQ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(3u32).max(1);
+        let min_m = std::env::var("TLLM_GLIM_MMVQ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(5u32).max(1);
         let num_sms = ctx
             .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
             .map(|v| v as u32)
             .unwrap_or(64);
-        Ok(Some(Self { fns, sk, df_attn, part, min_m, num_sms }))
+        Ok(Some(Self { fns, sk, df_attn, df_attn16, fused, part, min_m, num_sms }))
     }
 
     /// True when the tensor-core split-K kernels are loaded.
@@ -122,9 +177,19 @@ impl GlimMmvq {
         self.sk.is_some() && self.part.is_some()
     }
 
+    /// Number of loaded split-K variants (`0`, `4`, or `SK_NAMES.len()`).
+    pub fn sk_loaded(&self) -> usize {
+        self.sk.as_ref().map_or(0, |(fs, _)| fs.len())
+    }
+
     /// True when the coalesced DFlash2 attention kernels are loaded.
     pub fn has_dflash_attn(&self) -> bool {
-        self.df_attn.is_some() && self.part.is_some()
+        (self.df_attn16.is_some() || self.df_attn.is_some()) && self.part.is_some()
+    }
+
+    /// True when the fused Glimmer / DFlash2 kernels are loaded and enabled (`TLLM_GLIM_FUSE!=0`).
+    pub fn has_fused(&self) -> bool {
+        self.fused.is_some()
     }
 
     /// Coalesced, GQA-packed, multi-row Split-KV FlashAttention for DFlash2 (`group = 4`, `hd = 128`).
@@ -143,13 +208,88 @@ impl GlimMmvq {
         n_kv_heads: u32,
         scale: f32,
     ) -> Result<()> {
+        self.dflash_attn_opt(stream, Some(out), None, q, k_base_ptr, v_base_ptr, meta, blk, n_kv_heads, scale)
+    }
+
+    /// 16-row CTA DFlash2 attention with fused `ActQ8` output quantization (skips F32 `out` write
+    /// when `out` is `None`!). Falls back to legacy 8-row `dflash_attn` if `df_attn16` is absent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_attn_opt(
+        &self,
+        stream: &Arc<CudaStream>,
+        out: Option<&mut CudaSlice<f32>>,
+        out_act: Option<&mut CudaSlice<u8>>,
+        q: &CudaSlice<f32>,
+        k_base_ptr: &CudaSlice<u64>,
+        v_base_ptr: &CudaSlice<u64>,
+        meta: &CudaSlice<u32>,
+        blk: u32,
+        n_kv_heads: u32,
+        scale: f32,
+    ) -> Result<()> {
         use cudarc::driver::{LaunchConfig, PushKernelArg};
-        let (Some((attn_fn, red_fn)), Some(part)) = (&self.df_attn, &self.part) else {
-            bail!("dflash_attn kernels not loaded");
-        };
         if blk == 0 || n_kv_heads == 0 {
             return Ok(());
         }
+        let Some(part) = self.part.as_ref() else {
+            bail!("dflash_attn partials not allocated");
+        };
+        if let Some((attn16_fn, red16_fn)) = &self.df_attn16 {
+            let q_tiles = blk.div_ceil(8);
+            let ctas = n_kv_heads * q_tiles;
+            let total_q = blk * n_kv_heads * 4;
+            let mut n_splits = (2 * self.num_sms).div_ceil(ctas.max(1)).clamp(1, 16);
+            while n_splits > 1 && (n_splits * total_q) as usize * Self::DF_ATTN_PART_STRIDE > Self::SK_PART_FLOATS {
+                n_splits -= 1;
+            }
+            let null_ptr: u64 = 0;
+            let cfg = LaunchConfig { grid_dim: (ctas, n_splits, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut out = out;
+            let mut out_act = out_act;
+            {
+                let mut lb = stream.launch_builder(attn16_fn);
+                if let Some(o) = out.as_deref_mut() {
+                    lb.arg(o);
+                } else {
+                    lb.arg(&null_ptr);
+                }
+                if let Some(oa) = out_act.as_deref_mut() {
+                    lb.arg(oa);
+                } else {
+                    lb.arg(&null_ptr);
+                }
+                lb.arg(part)
+                    .arg(q)
+                    .arg(k_base_ptr)
+                    .arg(v_base_ptr)
+                    .arg(meta)
+                    .arg(&blk)
+                    .arg(&n_kv_heads)
+                    .arg(&scale)
+                    .arg(&n_splits);
+                unsafe { lb.launch(cfg) }?;
+            }
+            if n_splits > 1 {
+                let red_cfg = LaunchConfig { grid_dim: (total_q, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 };
+                let mut lb_r = stream.launch_builder(red16_fn);
+                if let Some(o) = out {
+                    lb_r.arg(o);
+                } else {
+                    lb_r.arg(&null_ptr);
+                }
+                if let Some(oa) = out_act {
+                    lb_r.arg(oa);
+                } else {
+                    lb_r.arg(&null_ptr);
+                }
+                lb_r.arg(part).arg(&total_q).arg(&n_splits);
+                unsafe { lb_r.launch(red_cfg) }?;
+            }
+            return Ok(());
+        }
+        let (Some((attn_fn, red_fn)), Some(out)) = (&self.df_attn, out) else {
+            bail!("dflash_attn kernels not loaded");
+        };
         let q_tiles = blk.div_ceil(8);
         let ctas = n_kv_heads * q_tiles;
         let total_q = blk * n_kv_heads * 4;
@@ -179,6 +319,206 @@ impl GlimMmvq {
         Ok(())
     }
 
+    /// True when the 16-row fused-quant DFlash2 attention kernel is loaded.
+    pub fn has_dflash_attn16(&self) -> bool {
+        self.df_attn16.is_some() && self.part.is_some()
+    }
+
+    /// Fused `x += rms_norm(r, post_w, post_eps)` + optional `out_act = quant_q8(rms_norm(x, pre_w, pre_eps))`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_norm_add_pre_norm_quant_q8(
+        &self,
+        stream: &Arc<CudaStream>,
+        out_act: Option<&mut CudaSlice<u8>>,
+        x: &mut CudaSlice<f32>,
+        r: &CudaSlice<f32>,
+        post_w: &CudaSlice<f32>,
+        post_eps: f32,
+        pre_w: Option<&CudaSlice<f32>>,
+        pre_eps: f32,
+        n_rows: u32,
+        dim: u32,
+    ) -> Result<()> {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        if n_rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        let Some(f) = &self.fused else { bail!("fused glim kernels not loaded") };
+        let null_ptr: u64 = 0;
+        let cfg = LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = stream.launch_builder(&f.post_norm_add_pre_norm_quant_q8);
+        if let Some(oa) = out_act {
+            lb.arg(oa);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(x).arg(r).arg(post_w).arg(&post_eps);
+        if let Some(pw) = pre_w {
+            lb.arg(pw);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(&pre_eps).arg(&n_rows).arg(&dim);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Fused `out_act = quant_q8(attn * sigmoid(gate))`.
+    pub fn attn_gate_quant_q8(
+        &self,
+        stream: &Arc<CudaStream>,
+        out_act: &mut CudaSlice<u8>,
+        attn: &CudaSlice<f32>,
+        gate: &CudaSlice<f32>,
+        n_blocks: u32,
+    ) -> Result<()> {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        if n_blocks == 0 {
+            return Ok(());
+        }
+        let Some(f) = &self.fused else { bail!("fused glim kernels not loaded") };
+        let cfg =
+            LaunchConfig { grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = stream.launch_builder(&f.attn_gate_quant_q8);
+        lb.arg(out_act).arg(attn).arg(gate).arg(&n_blocks);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Fused QKV(G) split + per-head QK RMSNorm + optional RoPE (`head_dim == 128`).
+    /// `rope_mode`: `0 = none`, `1 = interleaved`, `2 = NEOX`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkvg_split_norm_rope(
+        &self,
+        stream: &Arc<CudaStream>,
+        q_out: &mut CudaSlice<f32>,
+        k_out: &mut CudaSlice<f32>,
+        v_out: &mut CudaSlice<f32>,
+        gate_out: Option<&mut CudaSlice<f32>>,
+        qkvg: &CudaSlice<f32>,
+        q_norm: &CudaSlice<f32>,
+        k_norm: &CudaSlice<f32>,
+        cos: &CudaSlice<f32>,
+        sin: &CudaSlice<f32>,
+        eps: f32,
+        m: u32,
+        nq: u32,
+        nkv: u32,
+        rope_mode: u32,
+    ) -> Result<()> {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        if m == 0 {
+            return Ok(());
+        }
+        let Some(f) = &self.fused else { bail!("fused glim kernels not loaded") };
+        let null_ptr: u64 = 0;
+        let has_gate = gate_out.is_some();
+        let total_heads = nq + 2 * nkv + if has_gate { nq } else { 0 };
+        let cfg = LaunchConfig { grid_dim: (m * total_heads, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = stream.launch_builder(&f.qkvg_split_norm_rope);
+        lb.arg(q_out).arg(k_out).arg(v_out);
+        if let Some(go) = gate_out {
+            lb.arg(go);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(qkvg).arg(q_norm).arg(k_norm).arg(cos).arg(sin).arg(&eps).arg(&m).arg(&nq).arg(&nkv).arg(&rope_mode);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Fused DFlash2 input conv (`side = 0`) + `ActQ8` quantize.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash2_conv_quant_q8(
+        &self,
+        stream: &Arc<CudaStream>,
+        out_act: &mut CudaSlice<u8>,
+        y_opt: Option<&mut CudaSlice<f32>>,
+        x: &CudaSlice<f32>,
+        dynamic: &CudaSlice<f32>,
+        base: &CudaSlice<f32>,
+        n_tokens: u32,
+        hidden: u32,
+        block: u32,
+        kernel: u32,
+        group: u32,
+    ) -> Result<()> {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        if n_tokens == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let Some(f) = &self.fused else { bail!("fused glim kernels not loaded") };
+        let null_ptr: u64 = 0;
+        let total_blks = n_tokens * (hidden / 32);
+        let cfg = LaunchConfig {
+            grid_dim: (total_blks.div_ceil(8).max(1), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut lb = stream.launch_builder(&f.dflash2_conv_quant_q8);
+        lb.arg(out_act);
+        if let Some(y) = y_opt {
+            lb.arg(y);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(x).arg(dynamic).arg(base).arg(&n_tokens).arg(&hidden).arg(&block).arg(&kernel).arg(&group);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Fused DFlash2 output conv (`side = 1`) + `x += conv` + next `RMSNorm` + `ActQ8` quantize.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash2_conv_add_rms_norm_quant_q8(
+        &self,
+        stream: &Arc<CudaStream>,
+        out_act: Option<&mut CudaSlice<u8>>,
+        norm_out: Option<&mut CudaSlice<f32>>,
+        x: &mut CudaSlice<f32>,
+        o: &CudaSlice<f32>,
+        dynamic: &CudaSlice<f32>,
+        base: &CudaSlice<f32>,
+        norm_w: &CudaSlice<f32>,
+        eps: f32,
+        n_tokens: u32,
+        hidden: u32,
+        block: u32,
+        kernel: u32,
+        group: u32,
+    ) -> Result<()> {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        if n_tokens == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let Some(f) = &self.fused else { bail!("fused glim kernels not loaded") };
+        let null_ptr: u64 = 0;
+        let cfg = LaunchConfig { grid_dim: (n_tokens, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = stream.launch_builder(&f.dflash2_conv_add_rms_norm_quant_q8);
+        if let Some(oa) = out_act {
+            lb.arg(oa);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        if let Some(no) = norm_out {
+            lb.arg(no);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(x)
+            .arg(o)
+            .arg(dynamic)
+            .arg(base)
+            .arg(norm_w)
+            .arg(&eps)
+            .arg(&n_tokens)
+            .arg(&hidden)
+            .arg(&block)
+            .arg(&kernel)
+            .arg(&group);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
     /// Variant for `m` rows (`TLLM_GLIM_MMVQ_VARIANT=<idx>` forces one when it covers `m`).
     fn pick(m: u32) -> usize {
         static FORCE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
@@ -194,28 +534,35 @@ impl GlimMmvq {
     }
 
     /// Split-K variant for `m` rows (`TLLM_GLIM_SK_VARIANT=<idx>` forces one when it covers `m`).
-    fn sk_pick(m: u32) -> usize {
+    fn sk_pick(&self, m: u32) -> usize {
+        let loaded = self.sk_loaded();
         static FORCE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
         let force = *FORCE.get_or_init(|| std::env::var("TLLM_GLIM_SK_VARIANT").ok().and_then(|v| v.parse().ok()));
-        if let Some(v) = force.filter(|&v| v < Self::SK_NAMES.len() && m <= Self::SK_MAX_M[v]) {
+        if let Some(v) = force.filter(|&v| v < loaded && m <= Self::SK_MAX_M[v]) {
             return v;
         }
         if m <= 8 {
             0
-        } else {
+        } else if m <= 16 {
             2
+        } else {
+            4.min(loaded.saturating_sub(1)) // `glim_sk_t32_s2_a1` (47.6 KiB -> 2 CTAs/SM!)
         }
     }
 
     /// K splits: enough CTAs for ~`8 x SMs` (~4 waves at 2 CTAs/SM, so the partial last wave
     /// costs little; `TLLM_GLIM_SK_CTAS` overrides the target), at least two 8-block chunks per
-    /// split, bounded by the partials scratch.
+    /// split, skipping split-K when `ctas >= 4 * num_sms` (already >= 4 full waves on SMs -> avoids
+    /// a pointless `glim_sk_reduce` round-trip on wide LM heads!).
     pub fn sk_splits(&self, m: u32, n_in: u32, n_out: u32) -> u32 {
         static TARGET: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
         let target = TARGET
             .get_or_init(|| std::env::var("TLLM_GLIM_SK_CTAS").ok().and_then(|v| v.parse().ok()))
             .unwrap_or(8 * self.num_sms);
         let ctas = n_out.div_ceil(64).max(1);
+        if ctas >= 4 * self.num_sms {
+            return 1;
+        }
         let chunks = (n_in / 32).div_ceil(8);
         let mut n = target.div_ceil(ctas).min((chunks / 2).max(1)).clamp(1, 16);
         while n > 1 && (n * m * n_out) as usize > Self::SK_PART_FLOATS {
@@ -241,7 +588,7 @@ impl GlimMmvq {
     ) -> Result<bool> {
         use cudarc::driver::{LaunchConfig, PushKernelArg};
         let (Some((fs, red)), Some(part)) = (&self.sk, &self.part) else { return Ok(false) };
-        if m == 0 || m > Self::SK_MAX_M[variant] || !n_in.is_multiple_of(32) || n_out == 0 {
+        if variant >= fs.len() || m == 0 || m > Self::SK_MAX_M[variant] || !n_in.is_multiple_of(32) || n_out == 0 {
             return Ok(false);
         }
         let nblk = n_in as usize / 32;
@@ -275,7 +622,8 @@ impl GlimMmvq {
         unsafe { lb.launch(cfg) }?;
         if n_splits > 1 {
             let n = m * n_out;
-            let cfg = LaunchConfig { grid_dim: (n.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let red_grid = if n.is_multiple_of(4) { (n / 4).div_ceil(256) } else { n.div_ceil(256) };
+            let cfg = LaunchConfig { grid_dim: (red_grid.max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             let mut lb = stream.launch_builder(red);
             lb.arg(y).arg(part).arg(&n).arg(&n_splits);
             unsafe { lb.launch(cfg) }?;
@@ -326,8 +674,8 @@ impl GlimMmvq {
         Ok(true)
     }
 
-    /// Default dispatch on `stream`: split-K tensor cores when available, else the multi-row
-    /// GEMV. `Ok(false)` = not applicable (caller falls back).
+    /// Default dispatch on `stream`: split-K tensor cores when available (up to `m <= 32`), else
+    /// the multi-row GEMV (`m <= 16`). `Ok(false)` = not applicable (caller falls back).
     #[allow(clippy::too_many_arguments)]
     pub fn gemv(
         &self,
@@ -339,18 +687,21 @@ impl GlimMmvq {
         n_in: u32,
         n_out: u32,
     ) -> Result<bool> {
-        if m < self.min_m || m > 16 {
+        if m < self.min_m || m > 32 {
             return Ok(false);
         }
-        if self.sk_variant(stream, Self::sk_pick(m), None, y, w, x_act, m, n_in, n_out)? {
+        if self.sk_variant(stream, self.sk_pick(m), None, y, w, x_act, m, n_in, n_out)? {
             return Ok(true);
         }
-        self.gemv_variant(stream, Self::pick(m), y, w, x_act, m, n_in, n_out)
+        if m <= 16 {
+            return self.gemv_variant(stream, Self::pick(m), y, w, x_act, m, n_in, n_out);
+        }
+        Ok(false)
     }
 }
 
 /// `w.matmul(...)`, routed through [`GlimMmvq`] for `Q8_0` weights with a pre-quantized
-/// activation at `2 <= m <= 16` (on `k`'s stream, so CUDA-graph capture sees it).
+/// activation at `m <= 32` (on `k`'s stream, so CUDA-graph capture sees it).
 #[inline]
 pub(crate) fn qmm(
     k: &Kernels,
@@ -1067,21 +1418,82 @@ struct PhaseCtx<'a> {
     nff_sh: usize,
 }
 
+impl LayerShard {
+    #[inline]
+    fn qkv_uses_q8(&self) -> bool {
+        match &self.qkvg {
+            GlimmerQkvg::Fused(w) => w.uses_dp4a(),
+            GlimmerQkvg::Split { wq, wk, wv, attn_gate } => {
+                wq.uses_dp4a() && wk.uses_dp4a() && wv.uses_dp4a() && attn_gate.uses_dp4a()
+            }
+        }
+    }
+}
+
+/// Post-FFN norm + residual add, optionally fused with the next layer's pre-attn norm + `ActQ8`
+/// quantize. Returns `true` when `b.x_act` now holds layer `il + 1`'s pre-attn `ActQ8` input.
+#[allow(clippy::too_many_arguments)]
+fn finish_layer_ffn(
+    k: &Kernels,
+    mv: Option<&GlimMmvq>,
+    layers: &[LayerShard],
+    il: usize,
+    cfg: &GlimmerConfig,
+    m: u32,
+    b: &mut GpuBufs,
+    d: &mut CudaSlice<f32>,
+) -> Result<bool> {
+    let hu = cfg.hidden as u32;
+    if cfg.hidden.is_multiple_of(32) {
+        if let Some(mv) = mv.filter(|mv| mv.has_fused()) {
+            let next_q8 = il + 1 < layers.len() && layers[il + 1].qkv_uses_q8();
+            if next_q8 {
+                mv.post_norm_add_pre_norm_quant_q8(
+                    k.stream(),
+                    Some(&mut b.x_act),
+                    &mut b.x,
+                    d,
+                    &layers[il].post_ffn_norm,
+                    cfg.post_eps,
+                    Some(&layers[il + 1].attn_norm),
+                    cfg.eps,
+                    m,
+                    hu,
+                )?;
+                return Ok(true);
+            }
+            mv.post_norm_add_pre_norm_quant_q8(
+                k.stream(),
+                None,
+                &mut b.x,
+                d,
+                &layers[il].post_ffn_norm,
+                cfg.post_eps,
+                None,
+                cfg.eps,
+                m,
+                hu,
+            )?;
+            return Ok(false);
+        }
+    }
+    k.rms_norm_inplace(d, &layers[il].post_ffn_norm, cfg.post_eps, m, hu)?;
+    k.add_assign(&mut b.x, d, m * hu)?;
+    Ok(false)
+}
+
 impl PhaseCtx<'_> {
-    fn project_qkv_and_rope(&self, t_n: usize, b: &mut GpuBufs) -> Result<()> {
+    fn project_qkv_and_rope(&self, t_n: usize, b: &mut GpuBufs, pre_quantized: bool) -> Result<()> {
         let c = self.cfg;
         let hd = c.head_dim;
         let q_cols = (self.nqh_sh * hd) as u32;
         let kv_cols = (self.nkvh_sh * hd) as u32;
         let (m, hu) = (t_n as u32, c.hidden as u32);
         let (k, lw) = (self.k, self.layer);
-        let qkv_uses_q8 = match &lw.qkvg {
-            GlimmerQkvg::Fused(w) => w.uses_dp4a(),
-            GlimmerQkvg::Split { wq, wk, wv, attn_gate } => {
-                wq.uses_dp4a() && wk.uses_dp4a() && wv.uses_dp4a() && attn_gate.uses_dp4a()
-            }
-        };
-        let act_h = if c.hidden.is_multiple_of(32) && qkv_uses_q8 {
+        let qkv_uses_q8 = lw.qkv_uses_q8();
+        let act_h = if pre_quantized && c.hidden.is_multiple_of(32) && qkv_uses_q8 {
+            Some(&b.x_act)
+        } else if c.hidden.is_multiple_of(32) && qkv_uses_q8 {
             k.rms_norm_quantize_q8(&mut b.x_act, None, &b.x, &lw.attn_norm, c.eps, m, hu)?;
             Some(&b.x_act)
         } else {
@@ -1091,6 +1503,29 @@ impl PhaseCtx<'_> {
         match &lw.qkvg {
             GlimmerQkvg::Fused(wqkvg) => {
                 qmm(k, self.mv, wqkvg, &mut b.qkvg_tmp, &b.normed, act_h, m)?;
+                if hd == 128 {
+                    if let Some(mv) = self.mv.filter(|mv| mv.has_fused()) {
+                        let rope_mode = if c.is_swa[self.il] { 1 } else { 0 };
+                        mv.qkvg_split_norm_rope(
+                            k.stream(),
+                            &mut b.q,
+                            &mut b.kbuf,
+                            &mut b.vbuf,
+                            Some(&mut b.gatev),
+                            &b.qkvg_tmp,
+                            &lw.q_norm,
+                            &lw.k_norm,
+                            &b.cos,
+                            &b.sin,
+                            c.eps,
+                            m,
+                            self.nqh_sh as u32,
+                            self.nkvh_sh as u32,
+                            rope_mode,
+                        )?;
+                        return Ok(());
+                    }
+                }
                 k.split4_rows(
                     &mut b.q,
                     &mut b.kbuf,
@@ -1125,12 +1560,19 @@ impl PhaseCtx<'_> {
         let m = t_n as u32;
         let qsz = (t_n * q_cols) as u32;
         let (k, lw) = (self.k, self.layer);
-        k.sigmoid_inplace(&mut b.gatev, qsz)?;
-        k.mul_assign(&mut b.attn, &b.gatev, qsz)?;
         if q_cols.is_multiple_of(32) && lw.wo.uses_dp4a() {
+            if let Some(mv) = self.mv.filter(|mv| mv.has_fused()) {
+                mv.attn_gate_quant_q8(k.stream(), &mut b.x_act, &b.attn, &b.gatev, m * (q_cols as u32 / 32))?;
+                qmm(k, self.mv, &lw.wo, o_part, &b.attn, Some(&b.x_act), m)?;
+                return Ok(());
+            }
+            k.sigmoid_inplace(&mut b.gatev, qsz)?;
+            k.mul_assign(&mut b.attn, &b.gatev, qsz)?;
             k.quantize_act_q8(&mut b.x_act, &b.attn, m * (q_cols as u32 / 32))?;
             qmm(k, self.mv, &lw.wo, o_part, &b.attn, Some(&b.x_act), m)?;
         } else {
+            k.sigmoid_inplace(&mut b.gatev, qsz)?;
+            k.mul_assign(&mut b.attn, &b.gatev, qsz)?;
             qmm(k, self.mv, &lw.wo, o_part, &b.attn, None, m)?;
         }
         Ok(())
@@ -1143,6 +1585,7 @@ impl PhaseCtx<'_> {
         b: &mut GpuBufs,
         o_part: &mut CudaSlice<f32>,
         cache: &mut KvCache,
+        pre_quantized: bool,
     ) -> Result<()> {
         let c = self.cfg;
         let hd = c.head_dim;
@@ -1151,7 +1594,7 @@ impl PhaseCtx<'_> {
         let scale = 1.0 / (hd as f32).sqrt();
         let window = if c.is_swa[self.il] { c.sliding_window } else { 0 };
         let (k, s, il) = (self.k, self.s, self.il);
-        self.project_qkv_and_rope(t_n, b)?;
+        self.project_qkv_and_rope(t_n, b, pre_quantized)?;
         let off = pos0 * per;
         let n = t_n * per;
         s.memcpy_dtod(&b.kbuf.slice(0..n), &mut cache.k[il].slice_mut(off..off + n))?;
@@ -1197,6 +1640,7 @@ impl PhaseCtx<'_> {
         pos_dev: &CudaSlice<u32>,
         kptr: &CudaSlice<u64>,
         vptr: &CudaSlice<u64>,
+        pre_quantized: bool,
     ) -> Result<()> {
         let c = self.cfg;
         let hd = c.head_dim;
@@ -1205,7 +1649,7 @@ impl PhaseCtx<'_> {
         let scale = 1.0 / (hd as f32).sqrt();
         let window = if c.is_swa[self.il] { c.sliding_window } else { 0 };
         let k = self.k;
-        self.project_qkv_and_rope(b_n, b)?;
+        self.project_qkv_and_rope(b_n, b, pre_quantized)?;
         k.kv_append_batched(kptr, vptr, &b.kbuf, &b.vbuf, pos_dev, m, per as u32)?;
         k.attn_decode_batched(
             &mut b.attn,
@@ -1236,6 +1680,7 @@ impl PhaseCtx<'_> {
         seq_lens_dev: Option<&CudaSlice<u32>>,
         max_blks: u32,
         graph: bool,
+        pre_quantized: bool,
     ) -> Result<()> {
         let c = self.cfg;
         let hd = c.head_dim;
@@ -1243,7 +1688,7 @@ impl PhaseCtx<'_> {
         let scale = 1.0 / (hd as f32).sqrt();
         let window = if c.is_swa[self.il] { c.sliding_window } else { 0 };
         let (k, il) = (self.k, self.il);
-        self.project_qkv_and_rope(t_n, b)?;
+        self.project_qkv_and_rope(t_n, b, pre_quantized)?;
         kv_pool.write_layer(k, il, &b.kbuf, &b.vbuf, slots_dev, m)?;
         if let (1, Some(sl_dev), true, false) = (
             t_n,
@@ -1322,6 +1767,7 @@ impl PhaseCtx<'_> {
         bt_dev: &CudaSlice<u32>,
         seq_lens_dev: &CudaSlice<u32>,
         max_blks: u32,
+        pre_quantized: bool,
     ) -> Result<()> {
         let c = self.cfg;
         let hd = c.head_dim;
@@ -1329,7 +1775,7 @@ impl PhaseCtx<'_> {
         let scale = 1.0 / (hd as f32).sqrt();
         let window = if c.is_swa[self.il] { c.sliding_window } else { 0 };
         let (k, il) = (self.k, self.il);
-        self.project_qkv_and_rope(b_n, b)?;
+        self.project_qkv_and_rope(b_n, b, pre_quantized)?;
         kv_pool.write_layer(k, il, &b.kbuf, &b.vbuf, slots_dev, m)?;
         k.paged_attn_decode(
             &mut b.attn,
@@ -1364,16 +1810,33 @@ impl PhaseCtx<'_> {
         let m = t_n as u32;
         let ffsz = (t_n * self.nff_sh) as u32;
         let (k, lw) = (self.k, self.layer);
-        k.rms_norm_inplace(o_part, &lw.post_attn_norm, c.post_eps, m, hu)?;
-        k.add_assign(&mut b.x, o_part, (t_n * h) as u32)?;
         let ffn_uses_q8 = match &lw.ffn {
             GlimmerFfn::Fused(w) => w.uses_dp4a(),
             GlimmerFfn::Split { gate, up } => gate.uses_dp4a() && up.uses_dp4a(),
         };
         let act_h = if h.is_multiple_of(32) && ffn_uses_q8 {
-            k.rms_norm_quantize_q8(&mut b.x_act, None, &b.x, &lw.ffn_norm, c.eps, m, hu)?;
+            if let Some(mv) = self.mv.filter(|mv| mv.has_fused()) {
+                mv.post_norm_add_pre_norm_quant_q8(
+                    k.stream(),
+                    Some(&mut b.x_act),
+                    &mut b.x,
+                    o_part,
+                    &lw.post_attn_norm,
+                    c.post_eps,
+                    Some(&lw.ffn_norm),
+                    c.eps,
+                    m,
+                    hu,
+                )?;
+            } else {
+                k.rms_norm_inplace(o_part, &lw.post_attn_norm, c.post_eps, m, hu)?;
+                k.add_assign(&mut b.x, o_part, (t_n * h) as u32)?;
+                k.rms_norm_quantize_q8(&mut b.x_act, None, &b.x, &lw.ffn_norm, c.eps, m, hu)?;
+            }
             Some(&b.x_act)
         } else {
+            k.rms_norm_inplace(o_part, &lw.post_attn_norm, c.post_eps, m, hu)?;
+            k.add_assign(&mut b.x, o_part, (t_n * h) as u32)?;
             k.rms_norm(&mut b.normed, &b.x, &lw.ffn_norm, c.eps, m, hu)?;
             None
         };
@@ -1560,17 +2023,30 @@ const AK_MAX_B: usize = 64;
 const AK_MAX_K: usize = 31;
 
 /// One exponentially weighted cost cell; the first `AdaptiveK::WARMUP` samples are dropped
-/// (eager warm-up + CUDA-graph capture of a new row count).
+/// (eager warm-up + CUDA-graph capture of a new row count). Rejects isolated `> 2x` transient
+/// stalls (accepts only after 3 consecutive high samples = genuine regime shift) and supports
+/// monotonicity self-healing with a cooldown.
 #[derive(Clone, Copy, Default)]
 struct CostCell {
     ms: f64,
     n: u32,
+    hi_streak: u8,
+    heal_after: u64,
 }
 
 impl CostCell {
     fn add(&mut self, ms: f64) {
         if !(ms > 0.0 && ms.is_finite()) {
             return;
+        }
+        if self.n > AdaptiveK::WARMUP && self.ms > 0.0 && ms > 2.0 * self.ms {
+            if self.hi_streak < 2 {
+                self.hi_streak += 1;
+                return;
+            }
+            self.hi_streak = 0;
+        } else {
+            self.hi_streak = 0;
         }
         self.n = self.n.saturating_add(1);
         if self.n <= AdaptiveK::WARMUP {
@@ -1581,6 +2057,15 @@ impl CostCell {
 
     fn get(&self) -> Option<f64> {
         (self.n > AdaptiveK::WARMUP).then_some(self.ms)
+    }
+
+    /// Clear a poisoned cell so `decide()` immediately force-explores it; sets `n = WARMUP` so
+    /// the very next steady measurement replaces the cell without wasting extra warm-up rounds.
+    fn reset_for_reprobe(&mut self, heal_after: u64) {
+        self.ms = 0.0;
+        self.n = AdaptiveK::WARMUP;
+        self.hi_streak = 0;
+        self.heal_after = heal_after;
     }
 }
 
@@ -1633,6 +2118,11 @@ impl AdaptiveK {
     const PRIOR: f64 = 0.5;
     const PRIOR_W: f64 = 2.0;
     const WARMUP: u32 = 2;
+    /// Physical monotonicity tolerance: if `cost(k_lo) > MONO_TOL * cost(k_hi)` for any measured
+    /// `k_hi > k_lo`, `k_lo` is poisoned and scheduled for immediate re-exploration.
+    const MONO_TOL: f64 = 1.15;
+    /// Minimum rounds before resetting the same cell again (prevents infinite reprobe loops).
+    const HEAL_COOLDOWN: u64 = 128;
 
     fn new(block_size: usize) -> Self {
         let max_k = block_size.saturating_sub(1).clamp(1, AK_MAX_K);
@@ -1687,6 +2177,48 @@ impl AdaptiveK {
         self.round_kmax = 0;
     }
 
+    /// Enforce physical monotonicity at batch `b`: verifying/drafting fewer tokens (`k_lo < k_hi`)
+    /// cannot stably take `> 1.15x` longer than more tokens (`k_hi`). Any poisoned `k_lo > 0` cell
+    /// is reset for immediate re-exploration (subject to `HEAL_COOLDOWN`); a poisoned `k = 0` plain
+    /// cell is clamped to the faster `k_hi` verify time.
+    fn enforce_monotonicity(&mut self, b: usize) {
+        if b == 0 || b > AK_MAX_B {
+            return;
+        }
+        let base = b * (AK_MAX_K + 1);
+        let now = self.n;
+        let mut min_hi = f64::INFINITY;
+        for k in (1..=AK_MAX_K).rev() {
+            let cell = &mut self.verify[base + k];
+            if let Some(ms) = cell.get() {
+                if ms > Self::MONO_TOL * min_hi && now >= cell.heal_after {
+                    cell.reset_for_reprobe(now + Self::HEAL_COOLDOWN);
+                } else if ms < min_hi {
+                    min_hi = ms;
+                }
+            }
+        }
+        if min_hi.is_finite() {
+            let c0 = &mut self.verify[base];
+            if let Some(ms0) = c0.get() {
+                if ms0 > Self::MONO_TOL * min_hi {
+                    c0.ms = min_hi;
+                }
+            }
+        }
+        let mut min_d = f64::INFINITY;
+        for k in (1..=AK_MAX_K).rev() {
+            let cell = &mut self.draft[k];
+            if let Some(ms) = cell.get() {
+                if ms > Self::MONO_TOL * min_d && now >= cell.heal_after {
+                    cell.reset_for_reprobe(now + Self::HEAL_COOLDOWN);
+                } else if ms < min_d {
+                    min_d = ms;
+                }
+            }
+        }
+    }
+
     /// One drafter call of `len` tokens took `ms`. Only steady-state calls (`steady == true`,
     /// i.e. CUDA graph replay or graphs off/disabled) update the cost cell.
     fn note_draft(&mut self, len: usize, ms: f64, steady: bool) {
@@ -1709,6 +2241,7 @@ impl AdaptiveK {
             if let Some(c) = self.cell(items, k) {
                 c.add(ms);
             }
+            self.enforce_monotonicity(items);
         }
         self.batch = items.max(1);
         self.close_round();
@@ -1783,10 +2316,11 @@ impl AdaptiveK {
     fn decide(&mut self, hi: usize) -> usize {
         self.n += 1;
         let b = self.batch.clamp(1, AK_MAX_B);
+        self.enforce_monotonicity(b);
         let mut cands: Vec<usize> = SPEC_CANDS_K.iter().copied().filter(|&k| k < hi).collect();
         cands.push(hi);
-        // Force-explore: measure every unmeasured draft length at this batch size, smallest first.
-        // (`k = 0` is measured for free by the plain steps between spec rounds.)
+        // Force-explore: measure every unmeasured (or anomaly-reset) draft length at this batch
+        // size, smallest first. (`k = 0` is measured for free by the plain steps between spec rounds.)
         if let Some(&k) = cands.iter().find(|&&k| k > 0 && self.cost(b, k).is_none()) {
             return k;
         }
@@ -1799,16 +2333,19 @@ impl AdaptiveK {
             })
             .collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
-        // Re-measure the runner-up; a clearly worse one (e.g. deep drafts at B = 8) only rarely,
-        // since each such round costs several plain steps.
-        let explore = scored.len() > 1
-            && self.n.is_multiple_of(Self::EXPLORE_EVERY)
-            && (scored[1].0 >= 0.6 * scored[0].0 || self.n.is_multiple_of(Self::EXPLORE_EVERY * 8));
-        if explore {
-            scored[1].1
-        } else {
-            scored.first().map_or(hi, |s| s.1)
+        // Re-measure non-best candidates: usually the runner-up (`scored[1]`), and every
+        // `4 * EXPLORE_EVERY` rotate across `scored[1..]` so deeper stale cells also refresh.
+        if scored.len() > 1 && self.n.is_multiple_of(Self::EXPLORE_EVERY) {
+            let pick_idx = if self.n.is_multiple_of(Self::EXPLORE_EVERY * 4) {
+                1 + ((self.n / (Self::EXPLORE_EVERY * 4)) as usize % (scored.len() - 1))
+            } else {
+                1
+            };
+            if scored[pick_idx].0 >= 0.6 * scored[0].0 || self.n.is_multiple_of(Self::EXPLORE_EVERY * 8) {
+                return scored[pick_idx].1;
+            }
         }
+        scored.first().map_or(hi, |s| s.1)
     }
 
     fn describe(&self) -> String {
@@ -2072,9 +2609,9 @@ fn dflash_head(
 /// Device-resident variant of [`dflash_head`] (the vLLM / sglang `DFlash2` candidate path, see
 /// `crate::dflash::SpecK`): every rank runs LM head -> chunk top-k -> `spec_k_pack_topk` on its
 /// vocab shard, then copies its sorted `[rows - 1, top_k]` list straight into GPU 0's
-/// `cand_ids / cand_vals` (`cuMemcpyPeerAsync` + event), with ZERO host synchronizations. GPU 0's
-/// stream waits on those events, so the drafter's `spec_k_merge_walk_q8` can consume them in
-/// order. Returns `None` (caller falls back to the host merge) when the peer broadcast is unavailable.
+/// `cand_ids / cand_vals` (`cuMemcpyPeerAsync` + event), with ZERO host synchronizations. When
+/// `normed_act` (`ActQ8`) is supplied and every rank's `output` uses `dp4a`, broadcasts the 3.2x
+/// smaller `ActQ8` tensor over PCIe and skips `quantize_act_q8` on every rank!
 #[allow(clippy::too_many_arguments)]
 fn dflash_head_dev(
     tp: &TpGroup,
@@ -2085,6 +2622,7 @@ fn dflash_head_dev(
     vs: usize,
     h: usize,
     normed: &CudaSlice<f32>,
+    normed_act: Option<&CudaSlice<u8>>,
     rows: usize,
     top_k: usize,
     cand_ids: &mut CudaSlice<u32>,
@@ -2105,20 +2643,43 @@ fn dflash_head_dev(
     if cand_ids.len() < world * list || cand_vals.len() < world * list {
         return Ok(None);
     }
+    let act_row_bytes = (h / 32) * 40;
+    let use_q8_bcast = normed_act.is_some_and(|a| a.len() >= rows * act_row_bytes)
+        && n_eff <= 32
+        && h.is_multiple_of(32)
+        && output.iter().all(|w| w.ty == tllm_gguf::GgmlType::Q8_0 || w.ty == tllm_gguf::GgmlType::MXFP4);
     let s0 = &tp.streams[0];
     tp.ctxs[0].bind_to_thread()?;
-    let src_ptr = dev_addr(s0, normed) + (h * core::mem::size_of::<f32>()) as u64;
     let ctx0 = tp.ctxs[0].cu_ctx();
-    for gi in 1..world {
-        let dst_ptr = dev_addr(&tp.streams[gi], &decode_bufs[gi].b.normed);
-        let res = unsafe {
-            cu::cuMemcpyPeerAsync(dst_ptr, tp.ctxs[gi].cu_ctx(), src_ptr, ctx0, n_floats * 4, s0.cu_stream())
-        };
-        if res != cu::CUresult::CUDA_SUCCESS {
-            if gi == 1 {
-                return Ok(None);
+    if use_q8_bcast {
+        let act0 = normed_act.unwrap();
+        let (src_base, _g) = act0.device_ptr(s0);
+        let src_ptr = src_base + act_row_bytes as u64;
+        let nbytes = n_eff * act_row_bytes;
+        for gi in 1..world {
+            let (dst_ptr, _dg) = decode_bufs[gi].b.x_act.device_ptr(&tp.streams[gi]);
+            let res =
+                unsafe { cu::cuMemcpyPeerAsync(dst_ptr, tp.ctxs[gi].cu_ctx(), src_ptr, ctx0, nbytes, s0.cu_stream()) };
+            if res != cu::CUresult::CUDA_SUCCESS {
+                if gi == 1 {
+                    return Ok(None);
+                }
+                bail!("dflash_head_dev q8 cuMemcpyPeerAsync -> gpu {gi} failed: {res:?}");
             }
-            bail!("dflash_head_dev cuMemcpyPeerAsync -> gpu {gi} failed: {res:?}");
+        }
+    } else {
+        let src_ptr = dev_addr(s0, normed) + (h * core::mem::size_of::<f32>()) as u64;
+        for gi in 1..world {
+            let dst_ptr = dev_addr(&tp.streams[gi], &decode_bufs[gi].b.normed);
+            let res = unsafe {
+                cu::cuMemcpyPeerAsync(dst_ptr, tp.ctxs[gi].cu_ctx(), src_ptr, ctx0, n_floats * 4, s0.cu_stream())
+            };
+            if res != cu::CUresult::CUDA_SUCCESS {
+                if gi == 1 {
+                    return Ok(None);
+                }
+                bail!("dflash_head_dev cuMemcpyPeerAsync -> gpu {gi} failed: {res:?}");
+            }
         }
     }
     if world > 1 {
@@ -2151,9 +2712,19 @@ fn dflash_head_dev(
             }
         } else {
             tp.ctxs[0].bind_to_thread()?;
-            s.memcpy_dtod(&normed.slice(h..rows * h), &mut db.b.normed.slice_mut(0..n_floats))?;
+            if use_q8_bcast {
+                let act0 = normed_act.unwrap();
+                s.memcpy_dtod(
+                    &act0.slice(act_row_bytes..rows * act_row_bytes),
+                    &mut db.b.x_act.slice_mut(0..n_eff * act_row_bytes),
+                )?;
+            } else {
+                s.memcpy_dtod(&normed.slice(h..rows * h), &mut db.b.normed.slice_mut(0..n_floats))?;
+            }
         }
-        let act_m = if n_eff <= 16 && h.is_multiple_of(32) && output[gi].uses_dp4a() {
+        let act_m = if use_q8_bcast {
+            Some(&db.b.x_act)
+        } else if n_eff <= 32 && h.is_multiple_of(32) && output[gi].uses_dp4a() {
             k.quantize_act_q8(&mut db.b.x_act, &db.b.normed, n_eff as u32 * (h as u32 / 32))?;
             Some(&db.b.x_act)
         } else {
@@ -2858,7 +3429,7 @@ impl MuseGlimmerTpBackend {
         let t_n = new_tokens.len();
         let total = pos0 + t_n;
         self.ensure_cap(caches, total)?;
-        let (m, hu) = (t_n as u32, h as u32);
+        let m = t_n as u32;
         let W = self.world;
 
         let (cos_h, sin_h) = rope_neox_tables_range(pos0, t_n, hd, c.rope_base, None);
@@ -2909,6 +3480,7 @@ impl MuseGlimmerTpBackend {
                     let cfg = c;
                     let (nqh, nkvh, nff) = (self.nqh_sh, self.nkvh_sh, self.nff_sh);
                     sc.spawn(move || -> Result<ShardHeadOut> {
+                        let mut pre_q8 = false;
                         for il in 0..cfg.n_layers {
                             let ctx = PhaseCtx {
                                 k: kernels_g,
@@ -2922,7 +3494,7 @@ impl MuseGlimmerTpBackend {
                                 nff_sh: nff,
                             };
                             let o = unsafe { &mut *o_cells[gi].get() };
-                            ctx.attn(pos0, t_n, b, o, cache)?;
+                            ctx.attn(pos0, t_n, b, o, cache, pre_q8)?;
                             all_reduce_coop(
                                 gi,
                                 W,
@@ -2951,8 +3523,7 @@ impl MuseGlimmerTpBackend {
                                 barrier,
                             )?;
                             let d = unsafe { &mut *d_cells[gi].get() };
-                            kernels_g.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m, hu)?;
-                            kernels_g.add_assign(&mut b.x, d, len)?;
+                            pre_q8 = finish_layer_ffn(kernels_g, mv_g, layers_g, il, cfg, m, b, d)?;
                         }
                         run_shard_lm_head(
                             gi,
@@ -3003,7 +3574,7 @@ impl MuseGlimmerTpBackend {
         let c = &self.cfg;
         let b_n = tokens.len();
         let (h, hd) = (c.hidden, c.head_dim);
-        let (m, hu) = (b_n as u32, h as u32);
+        let m = b_n as u32;
         let W = self.world;
         let (cos_h, sin_h) = rope_neox_tables_at(positions, hd, c.rope_base, None);
 
@@ -3073,6 +3644,7 @@ impl MuseGlimmerTpBackend {
                     let vptr_g = &vptr_dev[gi];
                     let pos_g = &pos_dev[gi];
                     sc.spawn(move || -> Result<ShardHeadOut> {
+                        let mut pre_q8 = false;
                         for il in 0..cfg.n_layers {
                             let ctx = PhaseCtx {
                                 k: kernels_g,
@@ -3086,7 +3658,7 @@ impl MuseGlimmerTpBackend {
                                 nff_sh: nff,
                             };
                             let o = unsafe { &mut *o_cells[gi].get() };
-                            ctx.attn_batched(b_n, b, o, pos_g, &kptr_g[il], &vptr_g[il])?;
+                            ctx.attn_batched(b_n, b, o, pos_g, &kptr_g[il], &vptr_g[il], pre_q8)?;
                             all_reduce_coop(
                                 gi,
                                 W,
@@ -3115,8 +3687,7 @@ impl MuseGlimmerTpBackend {
                                 barrier,
                             )?;
                             let d = unsafe { &mut *d_cells[gi].get() };
-                            kernels_g.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m, hu)?;
-                            kernels_g.add_assign(&mut b.x, d, len)?;
+                            pre_q8 = finish_layer_ffn(kernels_g, mv_g, layers_g, il, cfg, m, b, d)?;
                         }
                         run_shard_lm_head(
                             gi, vocab_sh, b_n, m, false, true, true, cfg, kernels_g, stream_g, out_norm_g, out_w_g,
@@ -3255,7 +3826,7 @@ impl MuseGlimmerTpBackend {
         let btable = self.ensure_block_table(seq, pos0 + t_n, provided_btable);
         let c = &self.cfg;
         let (h, hd) = (c.hidden, c.head_dim);
-        let (m, hu) = (t_n as u32, h as u32);
+        let m = t_n as u32;
         let W = self.world;
         let lm_rows = if all_logits { m } else { 1 };
         let (cos_h, sin_h) = rope_neox_tables_range(pos0, t_n, hd, c.rope_base, None);
@@ -3420,6 +3991,7 @@ impl MuseGlimmerTpBackend {
                     // warmup calls and `Disabled` buckets when `use_graph == true`).
                     let blks = bt_exec as u32;
                     Self::dflash_capture(k, taps_ref, 0, db.dflash_feats.as_mut(), &db.b.x, m_exec, h)?;
+                    let mut pre_q8 = false;
                     for il in 0..cfg.n_layers {
                         let ctx = PhaseCtx {
                             k,
@@ -3433,7 +4005,19 @@ impl MuseGlimmerTpBackend {
                             nff_sh: nff,
                         };
                         let o = unsafe { &mut *o_cells[gi].get() };
-                        ctx.attn_paged(pos0, m_exec, &mut db.b, o, kv_g, &db.slots, &db.btable_1, sl_opt, blks, graph)?;
+                        ctx.attn_paged(
+                            pos0,
+                            m_exec,
+                            &mut db.b,
+                            o,
+                            kv_g,
+                            &db.slots,
+                            &db.btable_1,
+                            sl_opt,
+                            blks,
+                            graph,
+                            pre_q8,
+                        )?;
                         prof.mark(s, 1);
                         if graph {
                             if W > 1 {
@@ -3461,8 +4045,7 @@ impl MuseGlimmerTpBackend {
                             all_reduce_coop(gi, W, k, s, events, d_cells, &mut db.b.acc, &mut db.b.recv, len, barrier)?;
                         }
                         let d = unsafe { &mut *d_cells[gi].get() };
-                        k.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m_exec_u, hu)?;
-                        k.add_assign(&mut db.b.x, d, len)?;
+                        pre_q8 = finish_layer_ffn(k, mv_g, layers_g, il, cfg, m_exec_u, &mut db.b, d)?;
                         Self::dflash_capture(k, taps_ref, il + 1, db.dflash_feats.as_mut(), &db.b.x, m_exec, h)?;
                         prof.mark(s, 4);
                     }
@@ -3632,6 +4215,7 @@ impl MuseGlimmerTpBackend {
                 db.pinned.upload_async(stream_g, slots_ref, &mut pb.slots.slice_mut(0..slots_ref.len()))?;
                 db.pinned.upload_async(stream_g, btable_ref, &mut pb.btable.slice_mut(0..btable_ref.len()))?;
                 Self::dflash_capture(kernels_g, taps_ref, 0, pb.feats.as_mut(), &pb.b.x, t_n, h)?;
+                let mut pre_q8 = false;
                 for il in 0..cfg.n_layers {
                     let ctx = PhaseCtx {
                         k: kernels_g,
@@ -3645,7 +4229,9 @@ impl MuseGlimmerTpBackend {
                         nff_sh: nff,
                     };
                     let o = unsafe { &mut *o_cells[gi].get() };
-                    ctx.attn_paged(pos0, t_n, &mut pb.b, o, kv_g, &pb.slots, &pb.btable, None, max_blks, false)?;
+                    ctx.attn_paged(
+                        pos0, t_n, &mut pb.b, o, kv_g, &pb.slots, &pb.btable, None, max_blks, false, pre_q8,
+                    )?;
                     prof.mark(stream_g, 1);
                     all_reduce_coop(
                         gi,
@@ -3677,8 +4263,7 @@ impl MuseGlimmerTpBackend {
                         barrier,
                     )?;
                     let d = unsafe { &mut *d_cells[gi].get() };
-                    kernels_g.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m, hu)?;
-                    kernels_g.add_assign(&mut pb.b.x, d, len)?;
+                    pre_q8 = finish_layer_ffn(kernels_g, mv_g, layers_g, il, cfg, m, &mut pb.b, d)?;
                     Self::dflash_capture(kernels_g, taps_ref, il + 1, pb.feats.as_mut(), &pb.b.x, t_n, h)?;
                     prof.mark(stream_g, 4);
                 }
@@ -3785,6 +4370,7 @@ impl MuseGlimmerTpBackend {
                     sc.spawn(move || -> Result<ShardHeadOut> {
                         let mut prof = TpProf::prefill(gi == 0, t_n, stream_g);
                         Self::dflash_capture(kernels_g, taps_ref, 0, feats_g.as_mut(), &b.x, t_n, h)?;
+                        let mut pre_q8 = false;
                         for il in 0..cfg.n_layers {
                             let ctx = PhaseCtx {
                                 k: kernels_g,
@@ -3798,7 +4384,7 @@ impl MuseGlimmerTpBackend {
                                 nff_sh: nff,
                             };
                             let o = unsafe { &mut *o_cells[gi].get() };
-                            ctx.attn_paged(pos0, t_n, b, o, kv_g, sl_g, bt_g, None, max_blks, false)?;
+                            ctx.attn_paged(pos0, t_n, b, o, kv_g, sl_g, bt_g, None, max_blks, false, pre_q8)?;
                             prof.mark(stream_g, 1);
                             all_reduce_coop(
                                 gi,
@@ -3830,8 +4416,7 @@ impl MuseGlimmerTpBackend {
                                 barrier,
                             )?;
                             let d = unsafe { &mut *d_cells[gi].get() };
-                            kernels_g.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m, hu)?;
-                            kernels_g.add_assign(&mut b.x, d, len)?;
+                            pre_q8 = finish_layer_ffn(kernels_g, mv_g, layers_g, il, cfg, m, b, d)?;
                             Self::dflash_capture(kernels_g, taps_ref, il + 1, feats_g.as_mut(), &b.x, t_n, h)?;
                             prof.mark(stream_g, 4);
                         }
@@ -4045,7 +4630,7 @@ impl MuseGlimmerTpBackend {
 
         let c = &self.cfg;
         let (h, hd) = (c.hidden, c.head_dim);
-        let (m_actual, m_run_u, hu) = (b_n as u32, b_run as u32, h as u32);
+        let (m_actual, m_run_u) = (b_n as u32, b_run as u32);
         let W = self.world;
         let (cos_h, sin_h) = rope_neox_tables_at(&positions, hd, c.rope_base, None);
 
@@ -4120,6 +4705,7 @@ impl MuseGlimmerTpBackend {
                               kv_g: &mut PagedKvPool|
              -> Result<()> {
                 Self::dflash_capture(k, taps_ref, 0, db.dflash_feats.as_mut(), &db.b.x, b_run, h)?;
+                let mut pre_q8 = false;
                 for il in 0..cfg.n_layers {
                     let ctx = PhaseCtx {
                         k,
@@ -4142,6 +4728,7 @@ impl MuseGlimmerTpBackend {
                         &db.btable_1,
                         &db.seq_lens,
                         bt_stride as u32,
+                        pre_q8,
                     )?;
                     if graph {
                         if W > 1 {
@@ -4167,8 +4754,7 @@ impl MuseGlimmerTpBackend {
                         all_reduce_coop(gi, W, k, s, events, d_cells, &mut db.b.acc, &mut db.b.recv, len, barrier)?;
                     }
                     let d = unsafe { &mut *d_cells[gi].get() };
-                    k.rms_norm_inplace(d, &layers_g[il].post_ffn_norm, cfg.post_eps, m_run_u, hu)?;
-                    k.add_assign(&mut db.b.x, d, len)?;
+                    pre_q8 = finish_layer_ffn(k, mv_g, layers_g, il, cfg, m_run_u, &mut db.b, d)?;
                     Self::dflash_capture(k, taps_ref, il + 1, db.dflash_feats.as_mut(), &db.b.x, b_run, h)?;
                 }
                 Ok(())
@@ -4424,14 +5010,18 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
             let (db, hb) = &mut *g;
             dflash_head(tp, db, output, mmvq, hb, vs, h, normed, rows, top_k)
         };
-        let mut head_dev =
-            |normed: &CudaSlice<f32>, rows: usize, top_k: usize, ci: &mut CudaSlice<u32>, cv: &mut CudaSlice<f32>| {
-                let mut g = shared.borrow_mut();
-                let (db, hb) = &mut *g;
-                dflash_head_dev(tp, db, output, mmvq, hb, vs, h, normed, rows, top_k, ci, cv)
-            };
+        let mut head_dev = |normed: &CudaSlice<f32>,
+                            normed_act: Option<&CudaSlice<u8>>,
+                            rows: usize,
+                            top_k: usize,
+                            ci: &mut CudaSlice<u32>,
+                            cv: &mut CudaSlice<f32>| {
+            let mut g = shared.borrow_mut();
+            let (db, hb) = &mut *g;
+            dflash_head_dev(tp, db, output, mmvq, hb, vs, h, normed, normed_act, rows, top_k, ci, cv)
+        };
         let (draft, steady) =
-            df.draft.draft_dev_tracked(seq, anchor, tokens.len() - 1, k, embd0, &mut head, Some(&mut head_dev))?;
+            df.draft.draft_dev_tracked_act(seq, anchor, tokens.len() - 1, k, embd0, &mut head, Some(&mut head_dev))?;
         if !draft.is_empty() {
             let st = &mut df.stats;
             let ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -4560,7 +5150,7 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::AdaptiveK;
+    use super::{AdaptiveK, AK_MAX_K};
 
     fn ak(cap: usize) -> AdaptiveK {
         let mut a = AdaptiveK::new(16);
@@ -4719,10 +5309,69 @@ mod tests {
         assert_eq!(a.round_seqs, vec![0]);
     }
 
+    #[test]
+    fn adaptive_k_self_heals_poisoned_cell_via_monotonicity() {
+        let mut a = ak(15);
+        set_rate(&mut a, 0.9);
+        // Measure all candidates cleanly first: k1=27, k3=31, k7=35, k15=39.3 ms.
+        for _ in 0..4 * (AdaptiveK::WARMUP as usize + 1) {
+            round(&mut a, 1, 6.0, |rows| 25.0 + 0.9 * rows as f64);
+        }
+        assert!(a.verify[AK_MAX_K + 1 + 7].get().unwrap() < 40.0);
+        // Poison k7 to 55.4 ms (exact production failure mode while k15 is 39.3 ms!).
+        a.verify[AK_MAX_K + 1 + 7].ms = 55.4;
+        a.verify[AK_MAX_K + 1 + 15].ms = 39.3;
+        // Next round MUST detect k7 > 1.15 * k15, reset k7, and immediately force-explore k7!
+        let picked = round(&mut a, 1, 6.0, |rows| if rows == 8 { 31.0 } else { 39.3 });
+        assert_eq!(picked, 7, "poisoned k7 must be force-reprobed immediately");
+        let healed = a.verify[AK_MAX_K + 1 + 7].get().expect("k7 repopulated on first steady reprobe");
+        assert!((healed - 31.0).abs() < 1e-6, "k7 should heal to 31.0 ms, got {healed}");
+    }
+
+    #[test]
+    fn adaptive_k_trims_isolated_outlier_spike_but_adapts_to_regime_shift() {
+        let mut a = ak(15);
+        set_rate(&mut a, 0.9);
+        for _ in 0..4 * (AdaptiveK::WARMUP as usize + 1) {
+            round(&mut a, 1, 6.0, |rows| 25.0 + 0.9 * rows as f64);
+        }
+        let before = a.verify[AK_MAX_K + 1 + 15].get().unwrap();
+        // Two isolated >2x transient stalls must NOT poison the established EMA.
+        for _ in 0..2 {
+            a.pick(0, 15);
+            a.round_kmax = 15;
+            a.round_drafts = 1;
+            a.note_verify(1, 16, before * 3.0, true);
+        }
+        let after_spikes = a.verify[AK_MAX_K + 1 + 15].get().unwrap();
+        assert!((after_spikes - before).abs() < 1e-9, "isolated spikes poisoned EMA: {before} -> {after_spikes}");
+        // A 3rd consecutive high sample confirms a real regime shift and updates the EMA.
+        a.pick(0, 15);
+        a.round_kmax = 15;
+        a.round_drafts = 1;
+        a.note_verify(1, 16, before * 3.0, true);
+        let after_shift = a.verify[AK_MAX_K + 1 + 15].get().unwrap();
+        assert!(after_shift > before * 1.3, "sustained regime shift should move EMA: {before} -> {after_shift}");
+    }
+
+    #[test]
+    fn adaptive_k_monotonicity_cooldown_prevents_infinite_reprobe() {
+        let mut a = ak(15);
+        set_rate(&mut a, 0.95);
+        // Adversarially make k7 genuinely slow (60 ms) while k15 is fast (38 ms).
+        let adv_cost = |rows: usize| if rows == 8 { 60.0 } else { 38.0 };
+        let ks: Vec<usize> = (0..100).map(|_| round(&mut a, 1, 5.0, adv_cost)).collect();
+        // After initial exploration + 1 heal reprobe, cooldown keeps us exploiting k15 (not looping k7!).
+        let tail = &ks[30..];
+        let k7_count = tail.iter().filter(|&&k| k == 7).count();
+        assert!(k7_count <= 2, "infinite k7 reprobe loop detected: {tail:?}");
+        assert!(tail.iter().filter(|&&k| k == 15).count() >= tail.len() - 4, "{tail:?}");
+    }
+
     /// GPU: `glim_mmvq` multi-row GEMV is bit-identical to the `m = 1` decode GEMV of each row,
-    /// and the `glim_sk` split-K tensor-core GEMM matches it to float rounding, on random `Q8_0`
-    /// weights (Glimmer TP4 `ffn_down` `n_in = 4992` with 8-byte row starts, ragged `n_out`,
-    /// forced split counts). No-op without a driver.
+    /// and all `glim_sk` split-K tensor-core GEMMs (`m = 1..=32`) match it to float rounding, on
+    /// random `Q8_0` weights (Glimmer TP4 `ffn_down` `n_in = 4992` with 8-byte row starts, ragged
+    /// `n_out`, forced split counts). No-op without a driver.
     #[test]
     fn gpu_glim_mmvq_and_sk_match_decode_gemv() -> anyhow::Result<()> {
         use super::GlimMmvq;
@@ -4757,7 +5406,7 @@ mod tests {
                 }
             }
             let w = s.clone_htod(&wh)?;
-            for &m in &[1u32, 2, 5, 8, 9, 16] {
+            for &m in &[1u32, 2, 5, 8, 9, 16, 17, 24, 32] {
                 let xh: Vec<f32> = (0..(m * n_in) as usize).map(|_| (rnd() % 2001) as f32 * 1e-3 - 1.0).collect();
                 let x = s.clone_htod(&xh)?;
                 let mut act = s.alloc_zeros::<u8>(m as usize * nblk * 40)?;
@@ -4778,7 +5427,7 @@ mod tests {
                         assert!(bad.is_none(), "{} {n_in}x{n_out} m={m}: not bit-exact at {bad:?}", GlimMmvq::NAMES[v]);
                     }
                 }
-                for v in 0..GlimMmvq::SK_NAMES.len() {
+                for v in 0..mv.sk_loaded() {
                     for splits in [None, Some(1), Some(3)] {
                         if mv.sk_variant(&s, v, splits, &mut y, &w, &act, m, n_in, n_out)? {
                             let got = s.clone_dtoh(&y)?;
@@ -4789,11 +5438,333 @@ mod tests {
                                 GlimMmvq::SK_NAMES[v]
                             );
                         } else {
-                            assert!(!mv.has_sk() || m > 8 && v < 2, "{} refused m={m}", GlimMmvq::SK_NAMES[v]);
+                            assert!(
+                                !mv.has_sk() || m > GlimMmvq::SK_MAX_M[v],
+                                "{} refused m={m}",
+                                GlimMmvq::SK_NAMES[v]
+                            );
                         }
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// GPU: verify exact numerical parity (`<= 1e-5` F32 / dequantized ActQ8) of every new fused
+    /// Glimmer & DFlash2 kernel against its unfused `Kernels` reference sequence.
+    #[test]
+    fn gpu_glim_fused_kernels_match_unfused() -> anyhow::Result<()> {
+        use super::GlimMmvq;
+        use crate::ptx::{rope_neox_tables_range, Kernels};
+        use cudarc::driver::{CudaContext, DevicePtr};
+        if !crate::driver_present() {
+            eprintln!("skip gpu_glim_fused_kernels_match_unfused: no NVIDIA driver");
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        let s = k.stream().clone();
+        let Some(mv) = GlimMmvq::load(&ctx)? else {
+            return Ok(());
+        };
+        if !mv.has_fused() {
+            eprintln!("skip: fused glim kernels not loaded");
+            return Ok(());
+        }
+        let mut seed = 1337u64;
+        let mut rf = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        let dequant_act = |raw: &[u8], n_blks: usize| -> Vec<f32> {
+            let mut out = vec![0f32; n_blks * 32];
+            for b in 0..n_blks {
+                let d = f32::from_le_bytes(raw[b * 40..b * 40 + 4].try_into().unwrap());
+                for l in 0..32 {
+                    out[b * 32 + l] = d * (raw[b * 40 + 8 + l] as i8) as f32;
+                }
+            }
+            out
+        };
+
+        // 1. `glim_post_norm_add_pre_norm_quant_q8` (3-op and 2-op modes)
+        let (m, dim) = (16usize, 6656usize);
+        let nblk = dim / 32;
+        let xh: Vec<f32> = (0..m * dim).map(|_| rf()).collect();
+        let rh: Vec<f32> = (0..m * dim).map(|_| rf()).collect();
+        let post_wh: Vec<f32> = (0..dim).map(|_| 0.5 + rf() * 0.5).collect();
+        let pre_wh: Vec<f32> = (0..dim).map(|_| 0.5 + rf() * 0.5).collect();
+        let mut x_ref = s.clone_htod(&xh)?;
+        let mut r_ref = s.clone_htod(&rh)?;
+        let mut x_new = s.clone_htod(&xh)?;
+        let r_new = s.clone_htod(&rh)?;
+        let post_w = s.clone_htod(&post_wh)?;
+        let pre_w = s.clone_htod(&pre_wh)?;
+        let mut act_ref = s.alloc_zeros::<u8>(m * nblk * 40)?;
+        let mut act_new = s.alloc_zeros::<u8>(m * nblk * 40)?;
+        k.rms_norm_inplace(&mut r_ref, &post_w, 1e-8, m as u32, dim as u32)?;
+        k.add_assign(&mut x_ref, &r_ref, (m * dim) as u32)?;
+        k.rms_norm_quantize_q8(&mut act_ref, None, &x_ref, &pre_w, 1e-5, m as u32, dim as u32)?;
+        mv.post_norm_add_pre_norm_quant_q8(
+            &s,
+            Some(&mut act_new),
+            &mut x_new,
+            &r_new,
+            &post_w,
+            1e-8,
+            Some(&pre_w),
+            1e-5,
+            m as u32,
+            dim as u32,
+        )?;
+        s.synchronize()?;
+        let xr = s.clone_dtoh(&x_ref)?;
+        let xn = s.clone_dtoh(&x_new)?;
+        let xerr = xr.iter().zip(&xn).fold(0.0f32, |a, (p, q)| a.max((p - q).abs()));
+        assert!(xerr < 1e-5, "post_norm_add x max err {xerr}");
+        let ar = dequant_act(&s.clone_dtoh(&act_ref)?, m * nblk);
+        let an = dequant_act(&s.clone_dtoh(&act_new)?, m * nblk);
+        let aerr = ar.iter().zip(&an).fold(0.0f32, |a, (p, q)| a.max((p - q).abs()));
+        assert!(aerr < 2e-2, "post_norm_add_pre_norm_quant act dequant max err {aerr}");
+
+        // 2. `glim_attn_gate_quant_q8`
+        let q_cols = 1024usize;
+        let qblks = m * (q_cols / 32);
+        let ah: Vec<f32> = (0..m * q_cols).map(|_| rf()).collect();
+        let gh: Vec<f32> = (0..m * q_cols).map(|_| rf() * 4.0).collect();
+        let mut a_ref = s.clone_htod(&ah)?;
+        let mut g_ref = s.clone_htod(&gh)?;
+        let a_new = s.clone_htod(&ah)?;
+        let g_new = s.clone_htod(&gh)?;
+        let mut qact_ref = s.alloc_zeros::<u8>(qblks * 40)?;
+        let mut qact_new = s.alloc_zeros::<u8>(qblks * 40)?;
+        k.sigmoid_inplace(&mut g_ref, (m * q_cols) as u32)?;
+        k.mul_assign(&mut a_ref, &g_ref, (m * q_cols) as u32)?;
+        k.quantize_act_q8(&mut qact_ref, &a_ref, qblks as u32)?;
+        mv.attn_gate_quant_q8(&s, &mut qact_new, &a_new, &g_new, qblks as u32)?;
+        s.synchronize()?;
+        let gar = dequant_act(&s.clone_dtoh(&qact_ref)?, qblks);
+        let gan = dequant_act(&s.clone_dtoh(&qact_new)?, qblks);
+        let gerr = gar.iter().zip(&gan).fold(0.0f32, |a, (p, q)| a.max((p - q).abs()));
+        assert!(gerr < 2e-2, "attn_gate_quant_q8 dequant max err {gerr}");
+
+        // 3. `glim_qkvg_split_norm_rope` (modes 0, 1=interleaved+gate, 2=neox no-gate)
+        let (nq, nkv, hd) = (8usize, 2usize, 128usize);
+        let (cos_h, sin_h) = rope_neox_tables_range(13, m, hd, 500_000.0, None);
+        let cos_d = s.clone_htod(&cos_h)?;
+        let sin_d = s.clone_htod(&sin_h)?;
+        let qn_d = s.clone_htod(&(0..hd).map(|_| 0.5 + rf() * 0.5).collect::<Vec<_>>())?;
+        let kn_d = s.clone_htod(&(0..hd).map(|_| 0.5 + rf() * 0.5).collect::<Vec<_>>())?;
+        for &(rope_mode, has_gate) in &[(0u32, true), (1, true), (2, false)] {
+            let row_w = (nq + 2 * nkv + if has_gate { nq } else { 0 }) * hd;
+            let src_d = s.clone_htod(&(0..m * row_w).map(|_| rf()).collect::<Vec<_>>())?;
+            let mut qr = s.alloc_zeros::<f32>(m * nq * hd)?;
+            let mut kr = s.alloc_zeros::<f32>(m * nkv * hd)?;
+            let mut vr = s.alloc_zeros::<f32>(m * nkv * hd)?;
+            let mut gr = s.alloc_zeros::<f32>(m * nq * hd)?;
+            if has_gate {
+                k.split4_rows(
+                    &mut qr,
+                    &mut kr,
+                    &mut vr,
+                    &mut gr,
+                    &src_d,
+                    m as u32,
+                    (nq * hd) as u32,
+                    (nkv * hd) as u32,
+                    (nkv * hd) as u32,
+                    (nq * hd) as u32,
+                )?;
+            } else {
+                k.split3_rows(
+                    &mut qr,
+                    &mut kr,
+                    &mut vr,
+                    &src_d,
+                    m as u32,
+                    (nq * hd) as u32,
+                    (nkv * hd) as u32,
+                    (nkv * hd) as u32,
+                )?;
+            }
+            k.rms_norm_inplace(&mut qr, &qn_d, 1e-5, (m * nq) as u32, hd as u32)?;
+            k.rms_norm_inplace(&mut kr, &kn_d, 1e-5, (m * nkv) as u32, hd as u32)?;
+            if rope_mode == 1 {
+                k.rope(&mut qr, &cos_d, &sin_d, m as u32, nq as u32, hd as u32)?;
+                k.rope(&mut kr, &cos_d, &sin_d, m as u32, nkv as u32, hd as u32)?;
+            } else if rope_mode == 2 {
+                k.rope_neox(&mut qr, &cos_d, &sin_d, m as u32, nq as u32, hd as u32)?;
+                k.rope_neox(&mut kr, &cos_d, &sin_d, m as u32, nkv as u32, hd as u32)?;
+            }
+            let mut qn = s.alloc_zeros::<f32>(m * nq * hd)?;
+            let mut kn = s.alloc_zeros::<f32>(m * nkv * hd)?;
+            let mut vn = s.alloc_zeros::<f32>(m * nkv * hd)?;
+            let mut gn = s.alloc_zeros::<f32>(m * nq * hd)?;
+            mv.qkvg_split_norm_rope(
+                &s,
+                &mut qn,
+                &mut kn,
+                &mut vn,
+                has_gate.then_some(&mut gn),
+                &src_d,
+                &qn_d,
+                &kn_d,
+                &cos_d,
+                &sin_d,
+                1e-5,
+                m as u32,
+                nq as u32,
+                nkv as u32,
+                rope_mode,
+            )?;
+            s.synchronize()?;
+            let qerr =
+                s.clone_dtoh(&qr)?.iter().zip(&s.clone_dtoh(&qn)?).fold(0.0f32, |a, (p, q)| a.max((p - q).abs()));
+            let kerr =
+                s.clone_dtoh(&kr)?.iter().zip(&s.clone_dtoh(&kn)?).fold(0.0f32, |a, (p, q)| a.max((p - q).abs()));
+            let verr =
+                s.clone_dtoh(&vr)?.iter().zip(&s.clone_dtoh(&vn)?).fold(0.0f32, |a, (p, q)| a.max((p - q).abs()));
+            assert!(qerr < 1e-5 && kerr < 1e-5 && verr < 1e-6, "qkvg mode {rope_mode}: q={qerr} k={kerr} v={verr}");
+            if has_gate {
+                let ge =
+                    s.clone_dtoh(&gr)?.iter().zip(&s.clone_dtoh(&gn)?).fold(0.0f32, |a, (p, q)| a.max((p - q).abs()));
+                assert!(ge < 1e-6, "qkvg gate err {ge}");
+            }
+        }
+
+        // 4. `dflash2_conv_quant_q8` & `dflash2_conv_add_rms_norm_quant_q8`
+        let (kern, grp) = (2usize, 16usize);
+        let n_grp = dim / grp;
+        let dyn_d = s.clone_htod(&(0..m * 2 * kern * n_grp).map(|_| rf()).collect::<Vec<_>>())?;
+        let base_d = s.clone_htod(&(0..2 * kern * dim).map(|_| rf()).collect::<Vec<_>>())?;
+        let mut c0_ref = s.alloc_zeros::<f32>(m * dim)?;
+        let mut c0_act_ref = s.alloc_zeros::<u8>(m * nblk * 40)?;
+        let mut c0_new = s.alloc_zeros::<f32>(m * dim)?;
+        let mut c0_act_new = s.alloc_zeros::<u8>(m * nblk * 40)?;
+        k.dflash2_conv(
+            &mut c0_ref,
+            &x_new,
+            &dyn_d,
+            &base_d,
+            m as u32,
+            dim as u32,
+            m as u32,
+            kern as u32,
+            grp as u32,
+            0,
+        )?;
+        k.quantize_act_q8(&mut c0_act_ref, &c0_ref, (m * nblk) as u32)?;
+        mv.dflash2_conv_quant_q8(
+            &s,
+            &mut c0_act_new,
+            Some(&mut c0_new),
+            &x_new,
+            &dyn_d,
+            &base_d,
+            m as u32,
+            dim as u32,
+            m as u32,
+            kern as u32,
+            grp as u32,
+        )?;
+        s.synchronize()?;
+        let c0err =
+            s.clone_dtoh(&c0_ref)?.iter().zip(&s.clone_dtoh(&c0_new)?).fold(0.0f32, |a, (p, q)| a.max((p - q).abs()));
+        assert!(c0err < 1e-6, "dflash2_conv_quant_q8 y err {c0err}");
+        assert_eq!(
+            s.clone_dtoh(&c0_act_ref)?,
+            s.clone_dtoh(&c0_act_new)?,
+            "dflash2_conv_quant_q8 ActQ8 must be bit-exact"
+        );
+
+        let mut x1_ref = s.clone_htod(&xh)?;
+        let mut x1_new = s.clone_htod(&xh)?;
+        let mut n1_ref = s.alloc_zeros::<f32>(m * dim)?;
+        let mut n1_new = s.alloc_zeros::<f32>(m * dim)?;
+        let mut a1_ref = s.alloc_zeros::<u8>(m * nblk * 40)?;
+        let mut a1_new = s.alloc_zeros::<u8>(m * nblk * 40)?;
+        k.dflash2_conv(
+            &mut c0_ref,
+            &r_new,
+            &dyn_d,
+            &base_d,
+            m as u32,
+            dim as u32,
+            m as u32,
+            kern as u32,
+            grp as u32,
+            1,
+        )?;
+        k.add_assign(&mut x1_ref, &c0_ref, (m * dim) as u32)?;
+        k.rms_norm_quantize_q8(&mut a1_ref, Some(&mut n1_ref), &x1_ref, &pre_w, 1e-5, m as u32, dim as u32)?;
+        mv.dflash2_conv_add_rms_norm_quant_q8(
+            &s,
+            Some(&mut a1_new),
+            Some(&mut n1_new),
+            &mut x1_new,
+            &r_new,
+            &dyn_d,
+            &base_d,
+            &pre_w,
+            1e-5,
+            m as u32,
+            dim as u32,
+            m as u32,
+            kern as u32,
+            grp as u32,
+        )?;
+        s.synchronize()?;
+        let x1err =
+            s.clone_dtoh(&x1_ref)?.iter().zip(&s.clone_dtoh(&x1_new)?).fold(0.0f32, |a, (p, q)| a.max((p - q).abs()));
+        let n1err =
+            s.clone_dtoh(&n1_ref)?.iter().zip(&s.clone_dtoh(&n1_new)?).fold(0.0f32, |a, (p, q)| a.max((p - q).abs()));
+        assert!(x1err < 1e-5 && n1err < 1e-5, "dflash2_conv_add_rms_norm x={x1err} norm={n1err}");
+
+        // 5. `dflash_attn16_g4_hd128_f32` fused ActQ8 output parity
+        if mv.has_dflash_attn16() {
+            let (nq_d, nkv_d, ctx_l, blk_l) = (32usize, 8usize, 300usize, 16usize);
+            let per_d = nkv_d * 128;
+            let kd = s.clone_htod(&(0..(ctx_l + blk_l) * per_d).map(|_| rf()).collect::<Vec<_>>())?;
+            let vd = s.clone_htod(&(0..(ctx_l + blk_l) * per_d).map(|_| rf()).collect::<Vec<_>>())?;
+            let qd = s.clone_htod(&(0..blk_l * nq_d * 128).map(|_| rf()).collect::<Vec<_>>())?;
+            let (kp, vp) = (
+                {
+                    let (p, _) = kd.device_ptr(&s);
+                    p
+                },
+                {
+                    let (p, _) = vd.device_ptr(&s);
+                    p
+                },
+            );
+            let kb = s.clone_htod(&[kp])?;
+            let vb = s.clone_htod(&[vp])?;
+            let mut meta = vec![(ctx_l + blk_l) as u32];
+            meta.extend(std::iter::repeat_n(0u32, blk_l));
+            let meta_d = s.clone_htod(&meta)?;
+            let mut o_f32 = s.alloc_zeros::<f32>(blk_l * nq_d * 128)?;
+            let mut o_act_ref = s.alloc_zeros::<u8>(blk_l * nq_d * 4 * 40)?;
+            let mut o_act_new = s.alloc_zeros::<u8>(blk_l * nq_d * 4 * 40)?;
+            mv.dflash_attn_opt(
+                &s,
+                Some(&mut o_f32),
+                Some(&mut o_act_new),
+                &qd,
+                &kb,
+                &vb,
+                &meta_d,
+                blk_l as u32,
+                nkv_d as u32,
+                1.0 / 128.0f32.sqrt(),
+            )?;
+            k.quantize_act_q8(&mut o_act_ref, &o_f32, (blk_l * nq_d * 4) as u32)?;
+            s.synchronize()?;
+            assert_eq!(
+                s.clone_dtoh(&o_act_ref)?,
+                s.clone_dtoh(&o_act_new)?,
+                "dflash_attn16 ActQ8 must be bit-exact with F32 out"
+            );
         }
         Ok(())
     }
@@ -5178,6 +6149,309 @@ mod tests {
             }
             other => anyhow::bail!("row 3 expected Full fallback, got {other:?}"),
         }
+        Ok(())
+    }
+
+    /// On-demand GPU microbenchmark (`TLLM_GLIM_BENCH=1`) for Glimmer TP4 GEMM shapes,
+    /// `DFlash2Draft::draft(15)` phase breakdown, and `glim6.gguf` graphed verify latency.
+    #[test]
+    fn gpu_glim_bench() -> anyhow::Result<()> {
+        use super::{GlimMmvq, MuseGlimmerTpBackend};
+        use crate::dflash::{Dflash2Draft, IngestSeg, SpecK};
+        use crate::glimmer::GlimmerConfig;
+        use crate::ptx::Kernels;
+        use crate::quant::{IsqMode, QuantWeight};
+        use anyhow::Context;
+        use cudarc::driver::CudaContext;
+        use std::time::Instant;
+        use tllm_core::engine::{Backend, ForwardItem};
+        use tllm_core::gpu::ComputeCap;
+        use tllm_gguf::{GgmlType, Gguf};
+
+        if std::env::var("TLLM_GLIM_BENCH").as_deref() != Ok("1") || !crate::driver_present() {
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let s = ctx.new_stream()?;
+        let mut k = Kernels::load(&ctx)?;
+        k.set_stream(s.clone());
+        let mv = GlimMmvq::load(&ctx)?.expect("GlimMmvq loaded");
+
+        eprintln!("=== 1. Glimmer TP4 GEMM microbench (GPU 5) ===");
+        let shapes: &[(&str, u32, u32)] = &[
+            ("qkvg", 6656, 2304),
+            ("wo", 1024, 6656),
+            ("ffn_gu", 6656, 9984),
+            ("ffn_down", 4992, 6656),
+            ("lm_head_sh", 6656, 50512),
+        ];
+        for &(name, n_in, n_out) in shapes {
+            let nblk = (n_in / 32) as usize;
+            let w_bytes = n_out as usize * nblk * 34 + 16;
+            let w = s.alloc_zeros::<u8>(w_bytes)?;
+            let x = s.alloc_zeros::<f32>(32 * n_in as usize)?;
+            let mut act = s.alloc_zeros::<u8>(32 * nblk * 40)?;
+            k.quantize_act_q8(&mut act, &x, 32 * (n_in / 32))?;
+            let mut y = s.alloc_zeros::<f32>(32 * n_out as usize)?;
+            s.synchronize()?;
+            let iters = if n_out > 20_000 { 40 } else { 100 };
+            fn time_us<F: FnMut() -> anyhow::Result<()>>(
+                s: &cudarc::driver::CudaStream,
+                iters: usize,
+                mut f: F,
+            ) -> anyhow::Result<f64> {
+                for _ in 0..5 {
+                    f()?;
+                }
+                s.synchronize()?;
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    f()?;
+                }
+                s.synchronize()?;
+                Ok(t0.elapsed().as_secs_f64() * 1e6 / iters as f64)
+            }
+            for &m in &[1u32, 4, 8, 15, 16, 32] {
+                let def_us = time_us(&s, iters, || {
+                    if !mv.gemv(&s, &mut y, &w, &act, m, n_in, n_out)? {
+                        k.gemm_gguf(&mut y, &w, &x, Some(&act), m, n_in, n_out, GgmlType::Q8_0)?;
+                    }
+                    Ok(())
+                })?;
+                let gguf_us =
+                    time_us(&s, iters, || k.gemm_gguf(&mut y, &w, &x, Some(&act), m, n_in, n_out, GgmlType::Q8_0))?;
+                let mut extra = String::new();
+                for (vi, &vname) in GlimMmvq::SK_NAMES.iter().take(mv.sk_loaded()).enumerate() {
+                    if m <= GlimMmvq::SK_MAX_M[vi] {
+                        let us = time_us(&s, iters, || {
+                            let ok = mv.sk_variant(&s, vi, None, &mut y, &w, &act, m, n_in, n_out)?;
+                            assert!(ok);
+                            Ok(())
+                        })?;
+                        extra.push_str(&format!(" {vname}={us:.1}us"));
+                    }
+                }
+                let sp = mv.sk_splits(m, n_in, n_out);
+                let gbps = (n_out as f64 * nblk as f64 * 34.0) / (def_us * 1e3);
+                eprintln!(
+                    "  {name:10} ({n_in}->{n_out:5}) m={m:2} splits={sp:2}: default={def_us:6.1}us ({gbps:5.0} GB/s) gguf={gguf_us:6.1}us{extra}"
+                );
+            }
+        }
+
+        if let Ok(df_path) = std::env::var("TLLM_DFLASH_TEST_GGUF") {
+            eprintln!("=== 2. DFlash2Draft::draft(15) real GGUF bench ===");
+            let mut df = Dflash2Draft::load(&df_path, &ctx, s.clone())?;
+            let dc = df.config().clone();
+            eprintln!("  DflashConfig: {dc:?}");
+            let h = dc.hidden;
+            let fw = df.feat_width();
+            // Synthetic full embedding (vocab=202048 so mask_token_id=201818 is in-bounds) +
+            // single-shard LM head (vocab_sh = 50512) matching TP4 GPU 0.
+            let vocab_full = (dc.mask_token_id as usize + 1).max(202048);
+            let vocab_sh = 50512usize;
+            let embd_w = QuantWeight {
+                bytes: s.alloc_zeros::<u8>(vocab_full * (h / 32) * 34 + 16)?,
+                n_in: h,
+                n_out: vocab_full,
+                ty: GgmlType::Q8_0,
+            };
+            let lm_w = QuantWeight {
+                bytes: s.alloc_zeros::<u8>(vocab_sh * (h / 32) * 34 + 16)?,
+                n_in: h,
+                n_out: vocab_sh,
+                ty: GgmlType::Q8_0,
+            };
+            let spec_k = SpecK::load(&ctx).expect("SpecK");
+            let top_k = dc.selector_top_k;
+            let split = (1..=32).rev().find(|&d| vocab_sh.is_multiple_of(d) && vocab_sh / d >= 4 * top_k).unwrap_or(1);
+            let chunk = vocab_sh / split;
+            let lens = s.clone_htod(&vec![chunk as u32; 16 * split])?;
+            let mut idx = s.alloc_zeros::<u32>(16 * split * top_k)?;
+            let mut logits = s.alloc_zeros::<f32>(16 * vocab_sh)?;
+            let mut x_act = s.alloc_zeros::<u8>(16 * (h / 32) * 40)?;
+            let mut pk_ids = s.alloc_zeros::<u32>(16 * top_k)?;
+            let mut pk_vals = s.alloc_zeros::<f32>(16 * top_k)?;
+            let mut sub_buf = s.alloc_zeros::<f32>(16 * h)?;
+
+            let distinct_ids: Vec<u32> = (0..16 * top_k).map(|i| (i % top_k) as u32).collect();
+            let distinct_ids_d = s.clone_htod(&distinct_ids)?;
+            for &ctx_len in &[256usize, 2048] {
+                let seq = ctx_len as u64;
+                let feats = s.alloc_zeros::<f32>(ctx_len * fw)?;
+                df.ingest(&feats, ctx_len, &[IngestSeg { seq, pos0: 0, row0: 0, n: ctx_len }])?;
+                s.synchronize()?;
+                let mut host_head = |_n: &cudarc::driver::CudaSlice<f32>, rows: usize, tk: usize| {
+                    Ok(vec![vec![(0u32, 0.0f32); tk]; rows])
+                };
+                // 1) Forward-only (noop head_dev writing distinct valid ids 0..top_k)
+                let mut noop_dev = |_n: &cudarc::driver::CudaSlice<f32>,
+                                    _na: Option<&cudarc::driver::CudaSlice<u8>>,
+                                    rows: usize,
+                                    tk: usize,
+                                    ci: &mut cudarc::driver::CudaSlice<u32>,
+                                    _cv: &mut cudarc::driver::CudaSlice<f32>|
+                 -> anyhow::Result<Option<usize>> {
+                    let list = (rows - 1) * tk;
+                    s.memcpy_dtod(&distinct_ids_d.slice(0..list), &mut ci.slice_mut(0..list))?;
+                    Ok(Some(1))
+                };
+                for i in 0..4 {
+                    let _ =
+                        df.draft_dev_tracked_act(seq, 1, ctx_len, 15, &embd_w, &mut host_head, Some(&mut noop_dev))?;
+                    s.synchronize().with_context(|| format!("noop_dev iter {i}"))?;
+                }
+                let t0 = Instant::now();
+                let n_it = 40;
+                for _ in 0..n_it {
+                    let _ =
+                        df.draft_dev_tracked_act(seq, 1, ctx_len, 15, &embd_w, &mut host_head, Some(&mut noop_dev))?;
+                }
+                s.synchronize().context("noop_dev timed")?;
+                let fwd_walk_ms = t0.elapsed().as_secs_f64() * 1e3 / n_it as f64;
+
+                // 2) Full draft with 1-shard TP4 LM head + topk + pack + walk (reusing pre-quantized ActQ8!)
+                let act_row_b = (h / 32) * 40;
+                let mut real_dev = |normed: &cudarc::driver::CudaSlice<f32>,
+                                    normed_act: Option<&cudarc::driver::CudaSlice<u8>>,
+                                    rows: usize,
+                                    tk: usize,
+                                    ci: &mut cudarc::driver::CudaSlice<u32>,
+                                    cv: &mut cudarc::driver::CudaSlice<f32>|
+                 -> anyhow::Result<Option<usize>> {
+                    let n_eff = rows - 1;
+                    if let Some(a0) = normed_act {
+                        s.memcpy_dtod(
+                            &a0.slice(act_row_b..rows * act_row_b),
+                            &mut x_act.slice_mut(0..n_eff * act_row_b),
+                        )?;
+                    } else {
+                        s.memcpy_dtod(&normed.slice(h..rows * h), &mut sub_buf.slice_mut(0..n_eff * h))?;
+                        k.quantize_act_q8(&mut x_act, &sub_buf, (n_eff * (h / 32)) as u32)?;
+                    }
+                    super::qmm(&k, Some(&mv), &lm_w, &mut logits, &sub_buf, Some(&x_act), n_eff as u32)?;
+                    k.dsa_topk_select_rows(
+                        &mut idx,
+                        &logits,
+                        (n_eff * split) as u32,
+                        chunk as u32,
+                        0,
+                        tk as u32,
+                        tk as u32,
+                        0,
+                        Some(&lens),
+                    )?;
+                    spec_k.pack_topk(
+                        &s,
+                        &mut pk_ids,
+                        &mut pk_vals,
+                        &idx,
+                        &logits,
+                        n_eff as u32,
+                        split as u32,
+                        chunk as u32,
+                        vocab_sh as u32,
+                        tk as u32,
+                        0,
+                    )?;
+                    let list = n_eff * tk;
+                    s.memcpy_dtod(&pk_ids.slice(0..list), &mut ci.slice_mut(0..list))?;
+                    s.memcpy_dtod(&pk_vals.slice(0..list), &mut cv.slice_mut(0..list))?;
+                    Ok(Some(1))
+                };
+                for i in 0..4 {
+                    let _ =
+                        df.draft_dev_tracked_act(seq, 1, ctx_len, 15, &embd_w, &mut host_head, Some(&mut real_dev))?;
+                    s.synchronize().with_context(|| format!("real_dev iter {i}"))?;
+                }
+                s.synchronize()?;
+                let t1 = Instant::now();
+                for _ in 0..n_it {
+                    let _ =
+                        df.draft_dev_tracked_act(seq, 1, ctx_len, 15, &embd_w, &mut host_head, Some(&mut real_dev))?;
+                }
+                s.synchronize()?;
+                let full_ms = t1.elapsed().as_secs_f64() * 1e3 / n_it as f64;
+                eprintln!(
+                    "  ctx={ctx_len:4} blk=16: fwd+walk={fwd_walk_ms:.3} ms, head(1-shard)={:.3} ms, total={full_ms:.3} ms",
+                    full_ms - fwd_walk_ms
+                );
+                df.release(seq);
+            }
+            drop(df);
+        }
+
+        if let Ok(glim_path) = std::env::var("TLLM_GLIM_TEST_GGUF") {
+            eprintln!("=== 3. glim6.gguf graphed step bench (m = 1, 8, 16, 32) ===");
+            let g = Gguf::open(&glim_path)?;
+            let cfg = GlimmerConfig::from_gguf(&g)?;
+            let n_layers = cfg.n_layers;
+            let mut be = MuseGlimmerTpBackend::load(&glim_path, &[0], cfg)?;
+            be.enable_paged_kv(ComputeCap { major: 8, minor: 9 }, "fp8", 16, 4096, 0)?;
+            let prompt: Vec<u32> = (1..=64).collect();
+            for seq in 1..=2u64 {
+                let _ = be.forward_step(
+                    &[ForwardItem {
+                        seq,
+                        tokens: prompt.clone(),
+                        start_pos: 0,
+                        block_table: vec![],
+                        need_logits: true,
+                        embed_overrides: vec![],
+                    }],
+                    &[true],
+                )?;
+            }
+            for &m in &[1usize, 8, 16] {
+                let toks = vec![10u32; m];
+                for _ in 0..4 {
+                    let _ = be.verify_draft_greedy(1, 64, &toks, &[])?;
+                }
+                let it = 30;
+                let t0 = Instant::now();
+                for _ in 0..it {
+                    let _ = be.verify_draft_greedy(1, 64, &toks, &[])?;
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1e3 / it as f64;
+                eprintln!(
+                    "  glim{n_layers} B=1 m={m:2}: {ms:.3} ms (x52/{n_layers} ~= {:.2} ms)",
+                    ms * 52.0 / n_layers as f64
+                );
+            }
+            // B=2, k=15 -> m=32 via verify_batch!
+            let items = vec![
+                ForwardItem {
+                    seq: 1,
+                    tokens: vec![10u32; 16],
+                    start_pos: 64,
+                    block_table: vec![],
+                    need_logits: true,
+                    embed_overrides: vec![],
+                },
+                ForwardItem {
+                    seq: 2,
+                    tokens: vec![10u32; 16],
+                    start_pos: 64,
+                    block_table: vec![],
+                    need_logits: true,
+                    embed_overrides: vec![],
+                },
+            ];
+            for _ in 0..4 {
+                let _ = be.verify_batch(&items, true)?;
+            }
+            let it = 30;
+            let t0 = Instant::now();
+            for _ in 0..it {
+                let _ = be.verify_batch(&items, true)?;
+            }
+            let ms32 = t0.elapsed().as_secs_f64() * 1e3 / it as f64;
+            eprintln!(
+                "  glim{n_layers} B=2 m=32: {ms32:.3} ms (x52/{n_layers} ~= {:.2} ms)",
+                ms32 * 52.0 / n_layers as f64
+            );
+        }
+        let _ = IsqMode::None;
         Ok(())
     }
 }
