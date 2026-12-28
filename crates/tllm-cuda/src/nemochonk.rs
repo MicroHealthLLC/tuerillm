@@ -329,6 +329,8 @@ enum NcFfn {
         latent_down: Option<QuantWeight>, // replicated `[latent_dim, hidden]`
         routed_norm: Option<CudaSlice<f32>>,
         latent_up_sh: Option<QuantWeight>, // row-parallel `[hidden, latent_dim/W]`
+        /// Replicated full `[hidden, latent_dim]` (decode AR fold, see [`nc_fold_ar_enabled`]).
+        latent_up_full: Option<QuantWeight>,
         latent_col_start: usize,
         latent_col_count: usize,
         experts: NcExperts,
@@ -589,7 +591,8 @@ impl NcGpuWorkspace {
         let h = cfg.hidden.max(1);
         let hc_cnt = cfg.hc_count.max(1);
         let lat_dim = cfg.moe_latent_size.max(h);
-        let max_red = r * lat_dim;
+        // Decode rows also all-reduce `[latent | shared]` in one message (AR fold).
+        let max_red = if prefill_only { r * lat_dim } else { r * (lat_dim + h) };
 
         let mut max_qkvg = 1usize;
         let mut max_ab = 1usize;
@@ -990,6 +993,15 @@ impl NcDecodeGraphs {
             chain_tried: false,
         })
     }
+}
+
+/// `TLLM_NC_FOLD_AR=0` disables the decode all-reduce fold: the shared-expert partial rides the
+/// latent routed-sum AR (`[latent | shared]` in one message) and every rank applies the
+/// replicated full `ffn_latent_up` to the reduced latent, so a MoE layer needs 2 all-reduces
+/// instead of 3 (the post-FFN AR disappears). Costs one replicated `latent_up` per MoE layer.
+fn nc_fold_ar_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_NC_FOLD_AR").map_or(true, |v| v != "0"))
 }
 
 /// `TLLM_NC_GRAPH=0` disables CUDA-graph replay of the single-token and batched decode layer loops.
@@ -1870,7 +1882,8 @@ impl NemoChonkBackend {
             }
             ws_o_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_WS_TOKENS * cfg.hidden)?));
             ws_d_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_WS_TOKENS * cfg.hidden)?));
-            ws_lat_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_WS_TOKENS * lat_dim_ws)?));
+            // `+ hidden`: room for the shared-expert partial riding the latent AR (AR fold).
+            ws_lat_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_WS_TOKENS * (lat_dim_ws + cfg.hidden))?));
         }
 
         Ok(Self {
@@ -1968,6 +1981,16 @@ impl NemoChonkBackend {
                     (None, gi * (cfg.hidden / world), cfg.hidden / world)
                 };
 
+            let latent_up_full = if world > 1
+                && nc_fold_ar_enabled()
+                && routed_norm.is_some()
+                && g.has_tensor(&format!("{p}.ffn_latent_up.weight"))
+            {
+                Some(QuantWeight::load_2d(g, s, &format!("{p}.ffn_latent_up.weight"), isq)?)
+            } else {
+                None
+            };
+
             let gate_exp_name = format!("{p}.ffn_gate_exps.weight");
             let has_gate_exp = g.has_tensor(&gate_exp_name);
             let act_kind = if has_gate_exp { 0 } else { 2 };
@@ -2059,6 +2082,7 @@ impl NemoChonkBackend {
                     latent_down,
                     routed_norm,
                     latent_up_sh,
+                    latent_up_full,
                     latent_col_start,
                     latent_col_count,
                     experts,
@@ -3953,13 +3977,13 @@ fn exec_ffn_shard(
     barrier: &std::sync::Barrier,
     t_n: usize,
     graph: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let m = t_n as u32;
     let h = cfg.hidden;
     match ffn {
         NcFfn::None => {
             zero_f32_async(s, d_part, t_n * h)?;
-            Ok(())
+            Ok(false)
         }
         NcFfn::Dense { gate, up, down, act_kind } => {
             let n_ff = up.n_out;
@@ -4010,7 +4034,7 @@ fn exec_ffn_shard(
             };
             down.matmul(k, d_part, ffn_inter, down_act, m)?;
             np_mark(s, NP_DENSE);
-            Ok(())
+            Ok(false)
         }
         NcFfn::Moe {
             router,
@@ -4019,6 +4043,7 @@ fn exec_ffn_shard(
             latent_down,
             routed_norm,
             latent_up_sh,
+            latent_up_full,
             latent_col_start,
             latent_col_count,
             experts,
@@ -4028,6 +4053,17 @@ fn exec_ffn_shard(
         } => {
             let n_exp = cfg.n_experts.max(1);
             let top_k = cfg.n_experts_used.clamp(1, n_exp);
+            let exp_in_dim = latent_down.as_ref().map_or(h, |ld| ld.n_out);
+            // AR fold (`TLLM_NC_FOLD_AR`): reduce `[latent | shared]` in one message, then every
+            // rank applies the replicated full `latent_up` -> `d_part` is already reduced.
+            let fold_len = t_n * (exp_in_dim + h);
+            let fold = world > 1
+                && latent_up_full.is_some()
+                && routed_norm.is_some()
+                && matches!(experts, NcExperts::Sharded { .. })
+                && t_n <= MAX_MOE_MICRO_BATCH.min(moe_gemv_max())
+                && unsafe { &*lat_cells[gi].get() }.len() >= fold_len
+                && (graph || acc.len() >= fold_len);
 
             // 1. Shared expert shard `normed_ffn -> d_part` (zero `alloc_zeros`!).
             if let Some((sg, su, sd)) = shared {
@@ -4081,7 +4117,6 @@ fn exec_ffn_shard(
             let sc_act = if t_n == 1 { quantize_act_row(k, s, act_scratch_a, shortcut_in, h)? } else { None };
             router.matmul(k, moe_r_logits, shortcut_in, sc_act, m)?;
 
-            let exp_in_dim = latent_down.as_ref().map_or(h, |ld| ld.n_out);
             if let Some(ld) = latent_down {
                 ld.matmul(k, moe_z_lat, shortcut_in, sc_act, m)?;
             } else {
@@ -4092,6 +4127,10 @@ fn exec_ffn_shard(
             {
                 let lat_own = unsafe { &mut *lat_cells[gi].get() };
                 zero_f32_async(s, lat_own, t_n * exp_in_dim)?;
+                if fold {
+                    // The shared-expert partial rides behind the latent in the same AR message.
+                    s.memcpy_dtod(&d_part.slice(0..t_n * h), &mut lat_own.slice_mut(t_n * exp_in_dim..fold_len))?;
+                }
             }
 
             np_mark(s, NP_ROUTER);
@@ -4601,6 +4640,27 @@ fn exec_ffn_shard(
             }
 
             np_mark(s, NP_EXPERTS);
+            if fold {
+                // 4'. One AR of `[latent routed sum | shared partial]`, then `routed_norm` + the
+                // replicated full `latent_up` on every rank: `d_part = shared + latent_up(norm(z))`.
+                nc_all_reduce(graph, gi, world, k, s, tp_events, lat_cells, acc, recv, fold_len as u32, barrier)?;
+                np_mark(s, NP_LAT_AR);
+                let lat_reduced = unsafe { &mut *lat_cells[gi].get() };
+                if let Some(rn) = routed_norm {
+                    k.rms_norm_inplace(lat_reduced, rn, cfg.eps, m, exp_in_dim as u32)?;
+                }
+                let lu = latent_up_full.as_ref().expect("fold implies latent_up_full");
+                let lu_act = if t_n == 1 && lu.uses_dp4a() {
+                    quantize_act_row(k, s, act_scratch_a, lat_reduced, exp_in_dim)?
+                } else {
+                    None
+                };
+                lu.matmul(k, moe_routed_part, lat_reduced, lu_act, m)?;
+                s.memcpy_dtod(&lat_reduced.slice(t_n * exp_in_dim..fold_len), &mut d_part.slice_mut(0..t_n * h))?;
+                k.add_assign(d_part, moe_routed_part, (t_n * h) as u32)?;
+                np_mark(s, NP_LAT_UP);
+                return Ok(true);
+            }
             // 4. All-reduce the tiny latent routed sum `[t_n * exp_in_dim]` across GPUs!
             nc_all_reduce(graph, gi, world, k, s, tp_events, lat_cells, acc, recv, (t_n * exp_in_dim) as u32, barrier)?;
             np_mark(s, NP_LAT_AR);
@@ -4638,7 +4698,7 @@ fn exec_ffn_shard(
                 k.add_assign(d_part, moe_routed_part, (t_n * h) as u32)?;
             }
             np_mark(s, NP_LAT_UP);
-            Ok(())
+            Ok(false)
         }
     }
 }
@@ -5190,7 +5250,7 @@ impl NemoChonkBackend {
                         let sc_ref = if has_shortcut { &ws.shortcut_buf } else { &ws.normed };
                         let d_part = unsafe { &mut *d_cells_ref[gi].get() };
                         np_mark(s_g, NP_HC_READ);
-                        exec_ffn_shard(
+                        let ffn_reduced = exec_ffn_shard(
                             gi,
                             world,
                             k_g,
@@ -5225,19 +5285,21 @@ impl NemoChonkBackend {
                             t_n,
                             graph,
                         )?;
-                        nc_all_reduce(
-                            graph,
-                            gi,
-                            world,
-                            k_g,
-                            s_g,
-                            tp_events_ref,
-                            d_cells_ref,
-                            &mut ws.acc,
-                            &mut ws.recv,
-                            (t_n * h) as u32,
-                            barrier_ref,
-                        )?;
+                        if !ffn_reduced {
+                            nc_all_reduce(
+                                graph,
+                                gi,
+                                world,
+                                k_g,
+                                s_g,
+                                tp_events_ref,
+                                d_cells_ref,
+                                &mut ws.acc,
+                                &mut ws.recv,
+                                (t_n * h) as u32,
+                                barrier_ref,
+                            )?;
+                        }
                         let d_reduced = unsafe { &*d_cells_ref[gi].get() };
                         wide_write_gpu(
                             k_g,
@@ -6065,7 +6127,7 @@ impl NemoChonkBackend {
                         let sc_ref = if has_shortcut { &ws.shortcut_buf } else { &ws.normed };
                         let d_part = unsafe { &mut *d_cells_ref[gi].get() };
                         np_mark(s_g, NP_HC_READ);
-                        exec_ffn_shard(
+                        let ffn_reduced = exec_ffn_shard(
                             gi,
                             world,
                             k_g,
@@ -6100,19 +6162,21 @@ impl NemoChonkBackend {
                             b_n,
                             graph,
                         )?;
-                        nc_all_reduce(
-                            graph,
-                            gi,
-                            world,
-                            k_g,
-                            s_g,
-                            tp_events_ref,
-                            d_cells_ref,
-                            &mut ws.acc,
-                            &mut ws.recv,
-                            (b_n * h) as u32,
-                            barrier_ref,
-                        )?;
+                        if !ffn_reduced {
+                            nc_all_reduce(
+                                graph,
+                                gi,
+                                world,
+                                k_g,
+                                s_g,
+                                tp_events_ref,
+                                d_cells_ref,
+                                &mut ws.acc,
+                                &mut ws.recv,
+                                (b_n * h) as u32,
+                                barrier_ref,
+                            )?;
+                        }
                         let d_reduced = unsafe { &*d_cells_ref[gi].get() };
                         wide_write_gpu(
                             k_g,
@@ -6501,7 +6565,7 @@ impl NemoChonkBackend {
             k_g.rms_norm(&mut ws.normed, &ws.mtp_x, &fn_ref[gi], cfg_ref.eps, m, hu)?;
             let sc_in = if has_sc { &ws.shortcut_buf } else { &ws.normed };
             let d_part = unsafe { &mut *d_ref[gi].get() };
-            exec_ffn_shard(
+            let ffn_reduced = exec_ffn_shard(
                 gi,
                 world,
                 k_g,
@@ -6536,18 +6600,20 @@ impl NemoChonkBackend {
                 t_n,
                 false,
             )?;
-            all_reduce_coop(
-                gi,
-                world,
-                k_g,
-                s_g,
-                tp_events_ref,
-                d_ref,
-                &mut ws.acc,
-                &mut ws.recv,
-                (t_n * h) as u32,
-                bar_ref,
-            )?;
+            if !ffn_reduced {
+                all_reduce_coop(
+                    gi,
+                    world,
+                    k_g,
+                    s_g,
+                    tp_events_ref,
+                    d_ref,
+                    &mut ws.acc,
+                    &mut ws.recv,
+                    (t_n * h) as u32,
+                    bar_ref,
+                )?;
+            }
             {
                 let d_red = unsafe { &*d_ref[gi].get() };
                 k_g.add_assign(&mut ws.mtp_x, d_red, (t_n * h) as u32)?;
@@ -6819,7 +6885,7 @@ impl NemoChonkBackend {
                 k_g.rms_norm(&mut ws.normed, &ws.mtp_x, &fn_ref[gi], cfg_ref.eps, 1, hu)?;
                 let sc_in = if has_sc { &ws.shortcut_buf } else { &ws.normed };
                 let d_part = unsafe { &mut *d_ref[gi].get() };
-                exec_ffn_shard(
+                let ffn_reduced = exec_ffn_shard(
                     gi,
                     world,
                     k_g,
@@ -6854,19 +6920,21 @@ impl NemoChonkBackend {
                     1,
                     graph,
                 )?;
-                nc_all_reduce(
-                    graph,
-                    gi,
-                    world,
-                    k_g,
-                    s_g,
-                    tp_events_ref,
-                    d_ref,
-                    &mut ws.acc,
-                    &mut ws.recv,
-                    hu,
-                    bar_ref,
-                )?;
+                if !ffn_reduced {
+                    nc_all_reduce(
+                        graph,
+                        gi,
+                        world,
+                        k_g,
+                        s_g,
+                        tp_events_ref,
+                        d_ref,
+                        &mut ws.acc,
+                        &mut ws.recv,
+                        hu,
+                        bar_ref,
+                    )?;
+                }
                 {
                     let d_red = unsafe { &*d_ref[gi].get() };
                     k_g.add_assign(&mut ws.mtp_x, d_red, hu)?;
@@ -7481,6 +7549,260 @@ mod chain_gpu_tests {
             }
             assert_eq!(got, best.0, "case {ci}");
             assert_eq!(draft, best.0, "case {ci} draft slot");
+        }
+    }
+}
+
+#[cfg(test)]
+mod fold_gpu_tests {
+    use super::*;
+    use tllm_gguf::GgmlType;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as u32
+        }
+        fn f(&mut self) -> f32 {
+            (self.next() % 20_001) as f32 / 10_000.0 - 1.0
+        }
+    }
+
+    /// Random `Q8_0` rows `[n_out, n_in]` (per-block f16 scale + 32 int8).
+    fn q8(rng: &mut Lcg, n_in: usize, n_out: usize, scale: f32) -> Vec<u8> {
+        let mut v = Vec::with_capacity(n_out * n_in / 32 * 34);
+        for _ in 0..n_out * n_in / 32 {
+            v.extend_from_slice(&half::f16::from_f32(scale * (0.5 + 0.5 * rng.f().abs())).to_bits().to_le_bytes());
+            for _ in 0..32 {
+                v.push((rng.next() % 255) as u8 ^ 0x80);
+            }
+        }
+        v
+    }
+
+    /// Input columns `[c0, c0 + cnt)` of a `Q8_0` `[n_out, n_in]` matrix (the row-parallel shard).
+    fn q8_cols(raw: &[u8], n_in: usize, n_out: usize, c0: usize, cnt: usize) -> Vec<u8> {
+        let row = n_in / 32 * 34;
+        let mut v = Vec::with_capacity(n_out * cnt / 32 * 34);
+        for r in 0..n_out {
+            v.extend_from_slice(&raw[r * row + c0 / 32 * 34..r * row + (c0 + cnt) / 32 * 34]);
+        }
+        v
+    }
+
+    fn cfg(h: usize, lat: usize, n_exp: usize, top_k: usize) -> NemoChonkConfig {
+        NemoChonkConfig {
+            hidden: h,
+            n_layers: 1,
+            vocab: 256,
+            max_context: 4096,
+            n_q_heads: 4,
+            head_dim: 64,
+            rope_dim: 0,
+            rope_base: 10_000.0,
+            eps: 1e-5,
+            ln_eps: 1e-6,
+            kv_heads_per_layer: vec![1],
+            sliding_window: 0,
+            is_swa: vec![false],
+            sparse_topk: 0,
+            indexer_heads: 1,
+            indexer_dim: 64,
+            ssm_heads: 1,
+            ssm_state_dim: 64,
+            ssm_inner_dim: 64,
+            ssm_conv_kernel: 4,
+            ssm_decay_min: None,
+            hc_count: 1,
+            n_experts: n_exp,
+            n_experts_used: top_k,
+            moe_latent_size: lat,
+            moe_sigmoid: true,
+            moe_norm_weights: true,
+            expert_weights_scale: 1.0,
+            router_bias_on_logits: false,
+            sqrelu_clamp: 0.0,
+            final_softcap: 0.0,
+            logit_scale: 1.0,
+            mtp_depth: 0,
+        }
+    }
+
+    /// The decode AR fold (`[latent | shared]` in one all-reduce + replicated `latent_up`) gives
+    /// the same reduced FFN output as the 2-AR row-parallel path, identical on every rank.
+    /// Two ranks on one device (`NC_TEST_GPU`, default 0); skips without a CUDA device.
+    #[test]
+    fn moe_ar_fold_matches_two_ar_path() {
+        if !matches!(std::panic::catch_unwind(|| cudarc::driver::CudaContext::new(0)), Ok(Ok(_))) {
+            eprintln!("no CUDA device; skipping");
+            return;
+        }
+        let dev: usize = std::env::var("NC_TEST_GPU").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let world = 2usize;
+        let grp = TpGroup::new(&[dev; 2]).unwrap();
+        let (h, lat, n_exp, top_k, exp_ff, sh_ff) = (256usize, 128usize, 16usize, 4usize, 128usize, 256usize);
+        let c = cfg(h, lat, n_exp, top_k);
+        let mut rng = Lcg(0x5eed);
+        let router_raw = q8(&mut rng, h, n_exp, 0.02);
+        let ld_raw = q8(&mut rng, h, lat, 0.01);
+        let lu_raw = q8(&mut rng, lat, h, 0.01);
+        let norm_host: Vec<f32> = (0..lat).map(|_| 1.0 + 0.2 * rng.f()).collect();
+        let exp_raw: Vec<(Vec<u8>, Vec<u8>)> =
+            (0..n_exp).map(|_| (q8(&mut rng, lat, exp_ff, 0.01), q8(&mut rng, exp_ff, lat, 0.01))).collect();
+        let sh_raw: Vec<(Vec<u8>, Vec<u8>)> =
+            (0..world).map(|_| (q8(&mut rng, h, sh_ff / world, 0.01), q8(&mut rng, sh_ff / world, h, 0.01))).collect();
+        let per = n_exp / world;
+        let lsh = lat / world;
+        let mk = |gi: usize, s: &Arc<CudaStream>| -> NcFfn {
+            let qw = |raw: &[u8], n_in: usize, n_out: usize| {
+                QuantWeight::from_raw_slice(GgmlType::Q8_0, raw, n_in, n_out, s, IsqMode::None).unwrap()
+            };
+            let up: Vec<QuantWeight> = (0..per).map(|e| qw(&exp_raw[gi * per + e].0, lat, exp_ff)).collect();
+            let down: Vec<QuantWeight> = (0..per).map(|e| qw(&exp_raw[gi * per + e].1, exp_ff, lat)).collect();
+            let up_ptrs_dev = s.clone_htod(&up.iter().map(|w| dev_addr_u8(s, &w.bytes)).collect::<Vec<_>>()).unwrap();
+            let down_ptrs_dev =
+                s.clone_htod(&down.iter().map(|w| dev_addr_u8(s, &w.bytes)).collect::<Vec<_>>()).unwrap();
+            crate::moe::GroupedMoe::for_stream(s).unwrap();
+            NcFfn::Moe {
+                hc_moe_read: None,
+                pre_exp_norm: None,
+                router: qw(&router_raw, h, n_exp),
+                router_bias: None,
+                router_bias_dev: None,
+                latent_down: Some(qw(&ld_raw, h, lat)),
+                routed_norm: Some(s.clone_htod(&norm_host).unwrap()),
+                latent_up_sh: Some(qw(&q8_cols(&lu_raw, lat, h, gi * lsh, lsh), lsh, h)),
+                latent_up_full: Some(qw(&lu_raw, lat, h)),
+                latent_col_start: gi * lsh,
+                latent_col_count: lsh,
+                experts: NcExperts::Sharded {
+                    exp_start: gi * per,
+                    gate: None,
+                    up,
+                    down,
+                    gate_ptrs_dev: None,
+                    up_ptrs_dev,
+                    down_ptrs_dev,
+                    gate_ty: GgmlType::Q8_0,
+                    up_ty: GgmlType::Q8_0,
+                    down_ty: GgmlType::Q8_0,
+                },
+                shared: Some((None, qw(&sh_raw[gi].0, h, sh_ff / world), qw(&sh_raw[gi].1, sh_ff / world, h))),
+                act_kind: 2,
+            }
+        };
+        let mut ffns: Vec<NcFfn> = (0..world).map(|gi| mk(gi, &grp.streams[gi])).collect();
+        let mut wss: Vec<NcGpuWorkspace> = (0..world)
+            .map(|gi| NcGpuWorkspace::allocate(&grp.streams[gi], &c, &[], world, 64, 0, MAX_WS_TOKENS, false).unwrap())
+            .collect();
+        let d_cells: Vec<SyncCell> = (0..world)
+            .map(|gi| SyncCell::new(grp.streams[gi].alloc_zeros::<f32>(MAX_WS_TOKENS * h).unwrap()))
+            .collect();
+        let lat_cells: Vec<SyncCell> = (0..world)
+            .map(|gi| SyncCell::new(grp.streams[gi].alloc_zeros::<f32>(MAX_WS_TOKENS * (lat.max(h) + h)).unwrap()))
+            .collect();
+        let barrier = std::sync::Barrier::new(world);
+        for t_n in [1usize, 3, 8] {
+            let x_host: Vec<f32> = (0..t_n * h).map(|_| rng.f()).collect();
+            let mut outs: Vec<Vec<Vec<f32>>> = Vec::new();
+            for fold in [false, true] {
+                let mut saved = Vec::new();
+                if !fold {
+                    for f in ffns.iter_mut() {
+                        if let NcFfn::Moe { latent_up_full, .. } = f {
+                            saved.push(latent_up_full.take());
+                        }
+                    }
+                }
+                let res: Vec<(bool, Vec<f32>)> = std::thread::scope(|sc| {
+                    let hs: Vec<_> = wss
+                        .iter_mut()
+                        .zip(ffns.iter())
+                        .enumerate()
+                        .map(|(gi, (ws, ffn))| {
+                            let (k, s, events) = (&grp.kernels[gi], &grp.streams[gi], &*grp.events);
+                            let (c, d_cells, lat_cells, barrier, x_host) =
+                                (&c, &d_cells, &lat_cells, &barrier, &x_host);
+                            sc.spawn(move || {
+                                s.memcpy_htod(x_host, &mut ws.normed.slice_mut(0..t_n * h)).unwrap();
+                                let d_part = unsafe { &mut *d_cells[gi].get() };
+                                let reduced = exec_ffn_shard(
+                                    gi,
+                                    world,
+                                    k,
+                                    s,
+                                    events,
+                                    c,
+                                    ffn,
+                                    &ws.normed,
+                                    &ws.normed,
+                                    d_part,
+                                    lat_cells,
+                                    &mut ws.acc,
+                                    &mut ws.recv,
+                                    &mut ws.ffn_inter,
+                                    &mut ws.ffn_up,
+                                    &mut ws.moe_r_logits,
+                                    &mut ws.moe_z_lat,
+                                    &mut ws.moe_z_lat_act,
+                                    &mut ws.moe_top_ids,
+                                    &mut ws.moe_top_w,
+                                    &mut ws.moe_exp_counts,
+                                    &mut ws.moe_exp_pairs,
+                                    &mut ws.moe_active,
+                                    &mut ws.moe_n_active,
+                                    &mut ws.moe_inter,
+                                    &mut ws.moe_inter_act,
+                                    &mut ws.moe_lat_slice,
+                                    &mut ws.moe_routed_part,
+                                    &mut ws.act_a,
+                                    &mut ws.act_b,
+                                    barrier,
+                                    t_n,
+                                    false,
+                                )
+                                .unwrap();
+                                if !reduced {
+                                    all_reduce_coop(
+                                        gi,
+                                        world,
+                                        k,
+                                        s,
+                                        events,
+                                        d_cells,
+                                        &mut ws.acc,
+                                        &mut ws.recv,
+                                        (t_n * h) as u32,
+                                        barrier,
+                                    )
+                                    .unwrap();
+                                }
+                                let d = unsafe { &*d_cells[gi].get() };
+                                let out = s.clone_dtoh(&d.slice(0..t_n * h)).unwrap();
+                                (reduced, out)
+                            })
+                        })
+                        .collect();
+                    hs.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                assert!(res.iter().all(|r| r.0 == fold), "t_n {t_n}: fold flag {fold} not honored");
+                assert!(res[1].1 == res[0].1, "t_n {t_n} fold {fold}: ranks differ");
+                outs.push(res.into_iter().map(|r| r.1).collect());
+                if !fold {
+                    for (f, lu) in ffns.iter_mut().zip(saved) {
+                        if let NcFfn::Moe { latent_up_full, .. } = f {
+                            *latent_up_full = lu;
+                        }
+                    }
+                }
+            }
+            let (a, b) = (&outs[0][0], &outs[1][0]);
+            let amax = a.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let dmax = a.iter().zip(b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+            eprintln!("t_n {t_n}: |d| max {amax:.4e}, fold vs 2-AR max diff {dmax:.3e}");
+            assert!(amax > 1e-4 && amax.is_finite(), "degenerate output");
+            assert!(dmax <= 2e-2 * amax, "t_n {t_n}: fold diverges ({dmax} vs max {amax})");
         }
     }
 }
