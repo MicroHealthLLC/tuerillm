@@ -30,7 +30,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use cudarc::driver::{
     sys as cu, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg,
 };
-use tllm_core::engine::{Backend, BackendInfo, ForwardItem, StepLogits};
+use tllm_core::device_sample::{merge_shards, plan as sample_plan, DeviceSampling, SampleCandidates};
+use tllm_core::engine::{Backend, BackendInfo, ForwardItem, StepLogits, StepOutput};
 use tllm_core::gpu::ComputeCap;
 use tllm_core::kv::SeqId;
 use tllm_gguf::{Gguf, Value};
@@ -38,7 +39,7 @@ use tllm_gguf::{Gguf, Value};
 use crate::expert_cache::ExpertBank;
 use crate::paged_kv::{KvDtype, PagedKvPool};
 use crate::pixtral_vision::PixtralVisionTower;
-use crate::ptx::{Kernels, NcHcRead, NcHcWrite};
+use crate::ptx::{parse_sample_row, Kernels, NcHcRead, NcHcWrite, SAMPLE_OUT_STRIDE};
 use crate::quant::{load_f32_vec, load_opt_f32_vec, IsqMode, PreQuantizedHost, QuantWeight};
 use crate::tp::{PinnedHostArena, TpEventBarrier, TpGroup};
 
@@ -55,10 +56,10 @@ fn prefill_subchunk() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| prefill_subchunk_override().unwrap_or(PREFILL_SUBCHUNK))
 }
-/// Total paged ring capacity (`256` blocks of 16 = `4096` tokens, ~2 MiB/GPU in FP8) for MTP.
-const MTP_RING_TOKENS: usize = 4096;
+/// Total paged ring capacity (`1024` blocks of 16 = `16384` tokens, ~8 MiB/GPU in FP8) for MTP.
+const MTP_RING_TOKENS: usize = 16_384;
 /// Concurrent sequence partitions inside the MTP paged KV ring (`1024` tokens per slot).
-const MTP_SEQ_SLOTS: usize = 4;
+const MTP_SEQ_SLOTS: usize = 16;
 /// Prompt-tail hidden states captured on prefill to warm MTP KV immediately before first draft.
 const MTP_TAIL_WARMUP: usize = 64;
 
@@ -428,6 +429,15 @@ fn dev_addr_u8(s: &CudaStream, sl: &CudaSlice<u8>) -> u64 {
 const MAX_WS_TOKENS: usize = 64;
 const MAX_MOE_MICRO_BATCH: usize = 64;
 
+/// Per-GPU device-sampling scratch buffers (`sample_candidates_f32`), lazily allocated on first
+/// sampled decode step (outside CUDA graph capture).
+struct NcSampleBufs {
+    out: CudaSlice<f32>,
+    inv_t: CudaSlice<f32>,
+    seed: CudaSlice<u64>,
+    out_h: Vec<f32>,
+}
+
 /// Pre-allocated per-GPU workspace (`MAX_WS_TOKENS = 64` for persistent decode / MTP verify /
 /// `m = B` batch decode, or `t_n` for a prefill sub-chunk), eliminating all ~6,400 per-step
 /// `cuMemAlloc` / `cuMemFree` global driver locks!
@@ -504,6 +514,19 @@ struct NcGpuWorkspace {
     mtp_x: CudaSlice<f32>,
     batch_conv_ptrs: Vec<CudaSlice<u64>>,
     batch_delta_ptrs: Vec<CudaSlice<u64>>,
+    /// CSR row offsets `[n_seqs + 1]` for multi-sequence / single-sequence GDP verify snapshots.
+    gdp_row_starts: CudaSlice<u32>,
+    /// Lazily grown per-row GDP verify snapshots (`verify_snap_cap` rows per linear layer) so
+    /// `truncate_seq` restores partial MTP rejections in ~10 us with zero full-model replay.
+    verify_snap_cap: usize,
+    verify_snap_conv: Vec<CudaSlice<f32>>,
+    verify_snap_delta: Vec<CudaSlice<f32>>,
+    /// Pointer/length tables for single-launch `nc_copy_multi_f32` snapshot restore.
+    restore_dst_ptrs: CudaSlice<u64>,
+    restore_src_ptrs: CudaSlice<u64>,
+    restore_lens: CudaSlice<u32>,
+    /// Lazily allocated on-device sampling buffers (`TLLM_DEVICE_SAMPLE`).
+    samp: Option<NcSampleBufs>,
     /// Per-seq GDP state pointers last uploaded into entry 0 of `batch_*_ptrs` by the
     /// single-token path (`[conv0, delta0, conv1, ..]`); cleared when the batched path reuses them.
     single_ptrs: Vec<u64>,
@@ -672,18 +695,26 @@ impl NcGpuWorkspace {
         let mtp_fused_rows = if prefill_only { 1 } else { r * 2 * h };
 
         // Persistent decode workspaces only: overflow / prefill workspaces are built per call and
-        // must not pay a module JIT-load each time.
-        let fuse = if prefill_only || r > MAX_WS_TOKENS || !fused_hc_enabled() || !nc_fuse_post_ar_enabled() {
+        // must not pay a module JIT-load each time. Loaded regardless of `TLLM_NC_FUSE_POST_AR`
+        // because `NcFuseK` also provides the GDP verify-snapshot & multi-copy restore kernels.
+        let fuse = if prefill_only || r > MAX_WS_TOKENS {
             None
         } else {
             match NcFuseK::for_stream(s) {
                 Ok(f) => Some(f),
                 Err(e) => {
-                    tracing::warn!("nc_hc_write_read2_norm_f32 unavailable ({e:#}); unfused post-AR hc path");
+                    tracing::warn!("NcFuseK unavailable ({e:#}); unfused post-AR / fallback verify path");
                     None
                 }
             }
         };
+        let mut verify_snap_conv = Vec::with_capacity(n_lin);
+        let mut verify_snap_delta = Vec::with_capacity(n_lin);
+        for _ in 0..n_lin {
+            verify_snap_conv.push(s.alloc_zeros::<f32>(1)?);
+            verify_snap_delta.push(s.alloc_zeros::<f32>(1)?);
+        }
+        let restore_n = (2 * n_lin).max(1);
         Ok(Self {
             cap_rows: r,
             fuse,
@@ -755,10 +786,42 @@ impl NcGpuWorkspace {
             mtp_x: s.alloc_zeros::<f32>(mtp_rows)?,
             batch_conv_ptrs,
             batch_delta_ptrs,
+            gdp_row_starts: s.alloc_zeros::<u32>(r + 1)?,
+            verify_snap_cap: 0,
+            verify_snap_conv,
+            verify_snap_delta,
+            restore_dst_ptrs: s.alloc_zeros::<u64>(restore_n)?,
+            restore_src_ptrs: s.alloc_zeros::<u64>(restore_n)?,
+            restore_lens: s.alloc_zeros::<u32>(restore_n)?,
+            samp: None,
             single_ptrs: Vec::new(),
             batch_ptrs: Vec::new(),
             graph: None,
         })
+    }
+
+    /// Ensure per-row GDP verify snapshot buffers hold at least `need_rows` rows (allocated lazily
+    /// outside CUDA graph capture; pointers are included in [`nc_graph_fingerprint`]).
+    fn ensure_verify_snap(
+        &mut self,
+        s: &Arc<CudaStream>,
+        conv_dims: &[usize],
+        state_elems: &[usize],
+        conv_hist: usize,
+        need_rows: usize,
+    ) -> Result<()> {
+        if need_rows == 0 || conv_dims.is_empty() || self.verify_snap_cap >= need_rows {
+            return Ok(());
+        }
+        let cap = need_rows.next_power_of_two().clamp(4, self.cap_rows.max(4));
+        for sl in 0..conv_dims.len() {
+            let c_elems = (conv_hist * conv_dims[sl]).max(1);
+            let d_elems = state_elems[sl].max(1);
+            self.verify_snap_conv[sl] = s.alloc_zeros::<f32>(cap * c_elems)?;
+            self.verify_snap_delta[sl] = s.alloc_zeros::<f32>(cap * d_elems)?;
+        }
+        self.verify_snap_cap = cap;
+        Ok(())
     }
 }
 
@@ -811,16 +874,52 @@ fn nc_fuse_post_ar_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("TLLM_NC_FUSE_POST_AR").map_or(true, |v| v != "0"))
 }
 
+/// `TLLM_NC_MTP_NO_REPLAY=0` reverts partial MTP rejection from zero-replay per-token GDP
+/// snapshot restore to the legacy full-model replay path.
+fn nc_mtp_no_replay_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_NC_MTP_NO_REPLAY").map_or(true, |v| v != "0"))
+}
+
+/// `TLLM_NC_BATCH_MTP=0` disables batched MTP speculative verification (`batched_verify`) at `B >= 2`.
+fn nc_batch_mtp_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_NC_BATCH_MTP").map_or(true, |v| v != "0"))
+}
+
+/// `TLLM_DEVICE_SAMPLE=0` keeps sampled decode on the full-logits host path.
+fn nc_device_sample_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("TLLM_DEVICE_SAMPLE").is_ok_and(|v| v == "0"))
+}
+
+/// Minimum candidate prefix each TP shard gathers (`TLLM_DEVICE_SAMPLE_K`, default 128).
+fn nc_device_sample_kwant() -> u32 {
+    static K: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("TLLM_DEVICE_SAMPLE_K").ok().and_then(|v| v.parse().ok()).unwrap_or(128).clamp(1, 256)
+    })
+}
+
+/// Independent per-TP-rank Gumbel noise seed (`gi == 0` preserves `seed`; other ranks use an
+/// orthogonal SplitMix64 multiplier so `(gi, local_tok)` never collides with `math::sample_uniform`).
+#[inline]
+fn shard_seed(seed: u64, gi: usize) -> u64 {
+    seed ^ (gi as u64).wrapping_mul(0x94d0_49bb_1331_11eb)
+}
+
 /// `nc_fuse2.rs`: the hyper-connection write of an all-reduced block output fused with the next
-/// consumer's readout + RMSNorm (and the MoE shortcut readout), the decode "AR -> residual add ->
-/// RMSNorm" fusion of FlashInfer `trtllm_allreduce_fusion` / SGLang fused `add_rmsnorm` / vLLM
-/// `AllReduceFusionPass`. Streams/readout bit-identical to `nc_hc_write` + `nc_hc_read_norm`(s);
-/// the norms differ only in reduction order ([`NC_FUSE_THREADS`] vs 256 threads).
+/// consumer's readout + RMSNorm (and the MoE shortcut readout), plus the zero-replay GDP verify
+/// snapshot & multi-copy restore kernels.
 struct NcFuseK {
     _module: Arc<CudaModule>,
     write_read2: CudaFunction,
     /// `add_f32` (`out = a + b`) launched on raw pointers (operands at offsets into a cell).
     add: CudaFunction,
+    /// `nc_gdp_verify_snap_f32`: multi-/single-seq GDP verify with per-token state snapshots.
+    gdp_verify_snap: Option<CudaFunction>,
+    /// `nc_copy_multi_f32`: single-launch restore of all GDP layers' `(conv_state, delta_state)`.
+    copy_multi: Option<CudaFunction>,
 }
 
 type NcFuseReg = std::sync::Mutex<HashMap<usize, Arc<NcFuseK>>>;
@@ -850,9 +949,104 @@ impl NcFuseK {
         let module = s.context().load_module(cudarc::nvrtc::Ptx::from_src(crate::ptx::KERNELS_PTX))?;
         let write_read2 = module.load_function("nc_hc_write_read2_norm_f32")?;
         let add = module.load_function("add_f32")?;
-        let f = Arc::new(Self { _module: module, write_read2, add });
+        let gdp_verify_snap = module.load_function("nc_gdp_verify_snap_f32").ok();
+        let copy_multi = module.load_function("nc_copy_multi_f32").ok();
+        let f = Arc::new(Self { _module: module, write_read2, add, gdp_verify_snap, copy_multi });
         nc_fuse_reg().lock().unwrap().insert(key, f.clone());
         Ok(f)
+    }
+
+    fn has_gdp_verify_snap(&self) -> bool {
+        self.gdp_verify_snap.is_some()
+    }
+
+    fn has_copy_multi(&self) -> bool {
+        self.copy_multi.is_some()
+    }
+
+    /// Launch `nc_gdp_verify_snap_f32`: runs `n_seqs` packed sequences (`row_starts[0..=n_seqs]`)
+    /// sequentially per sequence in parallel across CTAs while writing pre-step `(conv_state,
+    /// delta_state)` snapshots into `snap_conv` / `snap_delta`.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_gdp_verify_snap(
+        &self,
+        s: &Arc<CudaStream>,
+        v_out: &mut CudaSlice<f32>,
+        qkvg_all: &CudaSlice<f32>,
+        ab_all: &CudaSlice<f32>,
+        conv_w: Option<&CudaSlice<f32>>,
+        conv_b: Option<&CudaSlice<f32>>,
+        a_neg_exp: &CudaSlice<f32>,
+        dt_bias: &CudaSlice<f32>,
+        conv_state_ptrs: &CudaSlice<u64>,
+        delta_state_ptrs: &CudaSlice<u64>,
+        row_starts: &CudaSlice<u32>,
+        snap_conv: Option<&mut CudaSlice<f32>>,
+        snap_delta: Option<&mut CudaSlice<f32>>,
+        n_seqs: u32,
+        nh_sh: u32,
+        num_hh: u32,
+        head_k: u32,
+        head_v: u32,
+        kernel_size: u32,
+        decay_min: Option<f32>,
+    ) -> Result<()> {
+        let f = self.gdp_verify_snap.as_ref().context("nc_gdp_verify_snap_f32 missing from PTX")?;
+        if n_seqs == 0 || nh_sh == 0 {
+            return Ok(());
+        }
+        let cw_ptr: u64 = conv_w.map_or(0, |b| dev_addr_f32(s, b));
+        let cb_ptr: u64 = conv_b.map_or(0, |b| dev_addr_f32(s, b));
+        let sc_ptr: u64 = snap_conv.map_or(0, |b| dev_addr_f32(s, b));
+        let sd_ptr: u64 = snap_delta.map_or(0, |b| dev_addr_f32(s, b));
+        let (has_dmin, dmin): (u32, f32) = match decay_min {
+            Some(v) => (1, v),
+            None => (0, 0.0),
+        };
+        let mut lb = s.launch_builder(f);
+        lb.arg(v_out)
+            .arg(qkvg_all)
+            .arg(ab_all)
+            .arg(&cw_ptr)
+            .arg(&cb_ptr)
+            .arg(a_neg_exp)
+            .arg(dt_bias)
+            .arg(conv_state_ptrs)
+            .arg(delta_state_ptrs)
+            .arg(row_starts)
+            .arg(&sc_ptr)
+            .arg(&sd_ptr)
+            .arg(&n_seqs)
+            .arg(&nh_sh)
+            .arg(&num_hh)
+            .arg(&head_k)
+            .arg(&head_v)
+            .arg(&kernel_size)
+            .arg(&has_dmin)
+            .arg(&dmin);
+        let cfg = LaunchConfig { grid_dim: (n_seqs * nh_sh, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Launch `nc_copy_multi_f32`: copy `n_copies` f32 buffers in ONE kernel launch.
+    fn launch_copy_multi(
+        &self,
+        s: &Arc<CudaStream>,
+        dst_ptrs: &CudaSlice<u64>,
+        src_ptrs: &CudaSlice<u64>,
+        lens: &CudaSlice<u32>,
+        n_copies: u32,
+    ) -> Result<()> {
+        let f = self.copy_multi.as_ref().context("nc_copy_multi_f32 missing from PTX")?;
+        if n_copies == 0 {
+            return Ok(());
+        }
+        let mut lb = s.launch_builder(f);
+        lb.arg(dst_ptrs).arg(src_ptrs).arg(lens).arg(&n_copies);
+        let cfg = LaunchConfig { grid_dim: (n_copies, 8, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
     }
 
     /// The already-loaded kernels of `s`'s context (capture-safe lookup; `None` if never loaded).
@@ -896,7 +1090,8 @@ fn hc_write_fused(
     dim: usize,
 ) -> Result<bool> {
     let c_cnt = ws.streams.len();
-    let (Some(fz), Some(nx)) = (ws.fuse.as_ref(), next) else {
+    let (Some(fz), Some(nx)) = (ws.fuse.as_ref().filter(|_| fused_hc_enabled() && nc_fuse_post_ar_enabled()), next)
+    else {
         wide_write_gpu(k, s, &mut ws.streams, &mut ws.next_streams, branch, conn, &mut ws.tmp, rows * dim)?;
         return Ok(false);
     };
@@ -1125,11 +1320,10 @@ impl MtpAcceptHist {
 
 /// `(sparse DSA regime, indexer key bucket, hash of the dense attention split counts)`.
 type NcGraphKey = (bool, u32, u64);
-/// Multi-row batched decode graph key: `(b_n, sparse, score_cap, bt_stride, same_seq)`.
-/// `same_seq` = the rows are consecutive tokens of ONE sequence (spec verify / replay: GDP runs
-/// the sequential recurrence instead of `b_n` independent states), vLLM's
-/// `BatchDescriptor(num_tokens, num_reqs = 1, uniform = true)`.
-type NcBatchGraphKey = (u32, bool, u32, u32, bool);
+/// Multi-row batched decode/verify graph key: `(b_n, n_seqs, sparse, score_cap, bt_stride, mode)`.
+/// `mode`: `0` = plain batched decode (`B` independent 1-token seqs), `1` = legacy same-seq
+/// without snapshots, `2` = zero-replay verify with per-token GDP snapshots (`n_seqs >= 1`).
+type NcBatchGraphKey = (u32, u32, bool, u32, u32, u8);
 
 struct SendGraph(cudarc::driver::CudaGraph);
 // SAFETY: a graph exec is only launched by the one worker thread that owns this GPU's workspace
@@ -1182,7 +1376,7 @@ fn nc_verify_graph_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("TLLM_NC_VERIFY_GRAPH").map_or(true, |v| v != "0")) && nc_batch_graph_enabled()
 }
 
-/// GDP-snapshot action folded into a same-seq row forward's per-rank worker.
+/// GDP-snapshot action folded into a legacy same-seq row forward's per-rank worker.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SameSeqCtl {
     None,
@@ -1190,6 +1384,17 @@ enum SameSeqCtl {
     Save,
     /// Copy the snapshot back into the live state before the layers (post-reject replay).
     Restore,
+}
+
+/// Dispatch mode of [`NemoChonkBackend::forward_rows_raw`].
+enum RowsMode {
+    /// `B` independent single-token decode sequences (`items[i].tokens.len() == 1`).
+    BatchDecode,
+    /// Legacy single-sequence consecutive-token forward (`TLLM_NC_MTP_NO_REPLAY=0` fallback).
+    SameSeq { ctl: SameSeqCtl, bt: Vec<u32> },
+    /// Single- or multi-sequence speculative verification (`n_seqs >= 1`, variable `k_i + 1` tokens
+    /// per sequence packed via CSR `row_starts`), writing per-token GDP snapshots into `ws.verify_snap_*`.
+    VerifySnap { row_starts: Vec<u32> },
 }
 
 /// `TLLM_NC_BATCH_GRAPH=0` disables CUDA-graph replay of the `m = B` batched decode layer loop.
@@ -1273,8 +1478,12 @@ fn nc_graph_fingerprint(ws: &NcGpuWorkspace, kv: &PagedKvPool, idx: &[CudaSlice<
         ws.dsa_rows.part.device_ptr(s).0,
         ws.idx_scores.device_ptr(s).0,
         ws.gdp_scratch.device_ptr(s).0,
+        ws.gdp_row_starts.device_ptr(s).0,
+        ws.verify_snap_cap as u64,
         ws.dsa_rows.scores.len() as u64,
     ];
+    v.extend(ws.verify_snap_conv.iter().map(|p| p.device_ptr(s).0));
+    v.extend(ws.verify_snap_delta.iter().map(|p| p.device_ptr(s).0));
     for a in [&ws.act_norm, &ws.act_a, &ws.act_b] {
         v.push(a.as_ref().map_or(0, |b| b.device_ptr(s).0));
     }
@@ -1473,16 +1682,23 @@ struct GpuSavedLinearState {
     delta_states: Vec<CudaSlice<f32>>,
 }
 
-/// Metadata recorded by `verify_draft` so `truncate_seq` can zero-cost accept or single-pass replay.
+/// Output of [`NemoChonkBackend::verify_core`]: `(step_logits, mtp_hiddens, optional_snap_token)`.
+type VerifyCoreOut = (Vec<StepLogits>, Vec<Vec<f32>>, Option<(u64, usize)>);
+
+/// Metadata recorded by `verify_draft` / `verify_batch` so `truncate_seq` can zero-cost accept or
+/// restore the exact per-token GDP snapshot (`snap = Some((verify_epoch, row_off))`) with zero replay.
 struct PendingVerify {
     start_pos: usize,
     tokens: Vec<u32>,
     block_table: Vec<u32>,
     hiddens_0: Vec<Vec<f32>>,
+    /// `(verify_epoch, row_off)` into `ws.verify_snap_{conv,delta}` when captured via `VerifySnap`.
+    snap: Option<(u64, usize)>,
 }
 
 /// Per-sequence ring state inside `MtpHead::kv_pools`.
 struct MtpSeqState {
+    slot: usize,
     btable: Vec<u32>,
     kv_len: usize,
     next_pos: usize,
@@ -1535,6 +1751,8 @@ pub struct NemoChonkBackend {
     seq_states: HashMap<SeqId, Vec<GpuSeqLinearState>>, // `seq -> [gpu]`
     saved_gpu_states: HashMap<SeqId, Vec<GpuSavedLinearState>>,
     pending_verify: HashMap<SeqId, PendingVerify>,
+    /// Monotonic counter bumped on every `VerifySnap` pass to validate `PendingVerify::snap`.
+    verify_epoch: u64,
     fallback_tables: HashMap<SeqId, Vec<u32>>,
     next_fallback_block: u32,
     mtp_hiddens: HashMap<SeqId, Vec<(usize, Vec<f32>)>>,
@@ -2084,6 +2302,7 @@ impl NemoChonkBackend {
             seq_states: HashMap::new(),
             saved_gpu_states: HashMap::new(),
             pending_verify: HashMap::new(),
+            verify_epoch: 0,
             fallback_tables: HashMap::new(),
             next_fallback_block: 0,
             mtp_hiddens: HashMap::new(),
@@ -2636,10 +2855,107 @@ impl NemoChonkBackend {
         Ok(())
     }
 
-    /// Spec verify of `tokens` at `start_pos`: snapshot the GDP state (for `truncate_seq`), then run
-    /// the rows through the graphed same-seq loop when possible, else the eager item path.
-    /// Both the sampled (`AllFull`) and greedy (`AllGreedy`) verifies snapshot: a greedy partial
-    /// accept used to restore a stale (or missing) snapshot before its replay.
+    /// Whether every GPU's persistent decode workspace has the `nc_gdp_verify_snap_f32` kernel.
+    fn has_verify_snap_kernel(&self) -> bool {
+        !self.ws.is_empty() && self.ws.iter().all(|w| w.fuse.as_ref().is_some_and(|f| f.has_gdp_verify_snap()))
+    }
+
+    /// Restore a sequence's GDP `(conv_state, delta_state)` from `ws.verify_snap_*` row `snap_row`
+    /// across all GPUs in parallel (ONE `nc_copy_multi_f32` launch per GPU, ~5-10 us, zero sync!).
+    fn restore_verify_snap(&mut self, seq: SeqId, snap_row: usize, new_pos: usize) -> Result<()> {
+        let Some(mut per_gpu) = self.seq_states.remove(&seq) else {
+            return Ok(());
+        };
+        let n_lin = self.linear_conv_dims.len();
+        let conv_hist = self.cfg.ssm_conv_kernel.saturating_sub(1);
+        let conv_dims_ref = &self.linear_conv_dims;
+        let state_elems_ref = &self.linear_state_elems;
+        let ctxs_ref = &self.tp.ctxs;
+        let streams_ref = &self.tp.streams;
+        let ws_dm = DisjointMut::new(&mut self.ws);
+        let st_dm = DisjointMut::new(&mut per_gpu);
+
+        let res = self.tp.parallel_for(|gi| -> Result<()> {
+            unsafe {
+                let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
+            }
+            // SAFETY: each concurrent worker rank `gi` owns its disjoint slot.
+            let ws = unsafe { ws_dm.get(gi) };
+            let st = unsafe { st_dm.get(gi) };
+            let s_g = &streams_ref[gi];
+            st.pos = new_pos;
+            if n_lin == 0 {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                snap_row < ws.verify_snap_cap,
+                "verify snapshot row {snap_row} >= cap {}",
+                ws.verify_snap_cap
+            );
+            if let Some(fz) = ws.fuse.as_ref().filter(|f| f.has_copy_multi()).cloned() {
+                let mut dsts = Vec::with_capacity(2 * n_lin);
+                let mut srcs = Vec::with_capacity(2 * n_lin);
+                let mut lens = Vec::with_capacity(2 * n_lin);
+                for sl in 0..n_lin {
+                    if conv_hist > 0 {
+                        let c_elems = conv_hist * conv_dims_ref[sl];
+                        if c_elems > 0 {
+                            dsts.push(dev_addr_f32(s_g, &st.conv_states[sl]));
+                            srcs.push(dev_addr_f32(s_g, &ws.verify_snap_conv[sl]) + (snap_row * c_elems * 4) as u64);
+                            lens.push(c_elems as u32);
+                        }
+                    }
+                    let d_elems = state_elems_ref[sl];
+                    if d_elems > 0 {
+                        dsts.push(dev_addr_f32(s_g, &st.delta_states[sl]));
+                        srcs.push(dev_addr_f32(s_g, &ws.verify_snap_delta[sl]) + (snap_row * d_elems * 4) as u64);
+                        lens.push(d_elems as u32);
+                    }
+                }
+                let n_copies = dsts.len();
+                if n_copies > 0 {
+                    ws.pinned.upload_async(s_g, &dsts, &mut ws.restore_dst_ptrs.slice_mut(0..n_copies))?;
+                    ws.pinned.upload_async(s_g, &srcs, &mut ws.restore_src_ptrs.slice_mut(0..n_copies))?;
+                    ws.pinned.upload_async(s_g, &lens, &mut ws.restore_lens.slice_mut(0..n_copies))?;
+                    fz.launch_copy_multi(
+                        s_g,
+                        &ws.restore_dst_ptrs,
+                        &ws.restore_src_ptrs,
+                        &ws.restore_lens,
+                        n_copies as u32,
+                    )?;
+                }
+            } else {
+                for sl in 0..n_lin {
+                    if conv_hist > 0 {
+                        let c_elems = conv_hist * conv_dims_ref[sl];
+                        if c_elems > 0 {
+                            let off = snap_row * c_elems;
+                            s_g.memcpy_dtod(
+                                &ws.verify_snap_conv[sl].slice(off..off + c_elems),
+                                &mut st.conv_states[sl].slice_mut(0..c_elems),
+                            )?;
+                        }
+                    }
+                    let d_elems = state_elems_ref[sl];
+                    if d_elems > 0 {
+                        let off = snap_row * d_elems;
+                        s_g.memcpy_dtod(
+                            &ws.verify_snap_delta[sl].slice(off..off + d_elems),
+                            &mut st.delta_states[sl].slice_mut(0..d_elems),
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        });
+        self.seq_states.insert(seq, per_gpu);
+        res.map(|_| ())
+    }
+
+    /// Spec verify of `tokens` at `start_pos`: when zero-replay snapshots are available, runs the
+    /// rows through the CUDA-graphed `VerifySnap` loop (saving exact per-token GDP states with zero
+    /// pre-copy and zero post-reject replay!); otherwise falls back to legacy snapshot + replay.
     fn verify_core(
         &mut self,
         seq: SeqId,
@@ -2647,9 +2963,30 @@ impl NemoChonkBackend {
         tokens: &[u32],
         block_table: &[u32],
         head_mode: HeadMode,
-    ) -> Result<(Vec<StepLogits>, Vec<Vec<f32>>)> {
+    ) -> Result<VerifyCoreOut> {
         self.ensure_kv_allocated()?;
         self.ensure_seq_state(seq)?;
+        let can_snap = start_pos > 0
+            && (1..=MAX_WS_TOKENS).contains(&tokens.len())
+            && tokens.len() <= moe_gemv_max()
+            && nc_mtp_no_replay_enabled()
+            && self.batch_rows_model_ok()
+            && self.has_verify_snap_kernel();
+        if can_snap {
+            let it = ForwardItem {
+                seq,
+                tokens: tokens.to_vec(),
+                start_pos,
+                block_table: block_table.to_vec(),
+                need_logits: true,
+                embed_overrides: vec![],
+            };
+            self.verify_epoch = self.verify_epoch.wrapping_add(1);
+            let epoch = self.verify_epoch;
+            let row_starts = vec![0u32, tokens.len() as u32];
+            let (out, h0) = self.forward_rows_impl(&[it], head_mode, RowsMode::VerifySnap { row_starts })?;
+            return Ok((out, h0, Some((epoch, 0))));
+        }
         if start_pos > 0 && self.verify_graph_ok(tokens.len()) {
             let have_snap = self.saved_gpu_states.get(&seq).is_some_and(|v| v.len() == self.world);
             let ctl = if have_snap {
@@ -2658,7 +2995,8 @@ impl NemoChonkBackend {
                 self.save_seq_gpu_snapshot(seq)?;
                 SameSeqCtl::None
             };
-            return self.forward_same_seq(seq, start_pos, tokens, block_table, head_mode, ctl);
+            let (out, h0) = self.forward_same_seq(seq, start_pos, tokens, block_table, head_mode, ctl)?;
+            return Ok((out, h0, None));
         }
         self.save_seq_gpu_snapshot(seq)?;
         let it = ForwardItem {
@@ -2669,7 +3007,8 @@ impl NemoChonkBackend {
             need_logits: true,
             embed_overrides: vec![],
         };
-        self.forward_item_core(&it, head_mode)
+        let (out, h0) = self.forward_item_core(&it, head_mode)?;
+        Ok((out, h0, None))
     }
 
     fn record_mtp_hiddens(&mut self, seq: SeqId, start_pos: usize, rows: &[Vec<f32>]) {
@@ -2994,6 +3333,15 @@ fn gdp_par_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("TLLM_GDP_PAR").map_or(true, |v| v != "0"))
 }
 
+/// Optional per-token GDP snapshot arguments for speculative verification (`nc_gdp_verify_snap_f32`).
+struct GdpVerifySnap<'a> {
+    fuse: &'a NcFuseK,
+    row_starts: &'a CudaSlice<u32>,
+    snap_conv: &'a mut CudaSlice<f32>,
+    snap_delta: &'a mut CudaSlice<f32>,
+    n_seqs: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_gdp_tokens(
     k: &Kernels,
@@ -3003,6 +3351,7 @@ fn exec_gdp_tokens(
     conv_ptrs_dev: &CudaSlice<u64>,
     delta_ptrs_dev: &CudaSlice<u64>,
     batched_seqs: bool,
+    verify_snap: Option<GdpVerifySnap<'_>>,
     nh_sh: usize,
     num_hh: usize,
     head_k: usize,
@@ -3046,19 +3395,10 @@ fn exec_gdp_tokens(
     w_ab.matmul(k, ab_all, normed, normed_act, m)?;
     let t1 = now()?;
 
-    let par = !batched_seqs
-        && t_n > 1
-        && gdp_par_enabled()
-        && Kernels::gdp_par_supported(num_hh as u32, head_k as u32, cfg.ssm_conv_kernel as u32);
-    if par {
-        let ab_dim = nh_sh + num_hh * nh_sh;
-        let need = t_n * (conv_dim + ab_dim);
-        if gdp_scratch.len() < need {
-            *gdp_scratch = s.alloc_zeros::<f32>(need.next_power_of_two())?;
-        }
-        k.gdp_prefill_par(
+    if let Some(vs) = verify_snap {
+        vs.fuse.launch_gdp_verify_snap(
+            s,
             all_v_out,
-            gdp_scratch,
             qkvg_all,
             ab_all,
             conv_w,
@@ -3067,7 +3407,10 @@ fn exec_gdp_tokens(
             dt_bias_dev,
             conv_ptrs_dev,
             delta_ptrs_dev,
-            m,
+            vs.row_starts,
+            Some(vs.snap_conv),
+            Some(vs.snap_delta),
+            vs.n_seqs as u32,
             nh_sh as u32,
             num_hh as u32,
             head_k as u32,
@@ -3076,25 +3419,56 @@ fn exec_gdp_tokens(
             cfg.ssm_decay_min,
         )?;
     } else {
-        k.gdp_fused_tokens(
-            all_v_out,
-            qkvg_all,
-            ab_all,
-            conv_w,
-            conv_b,
-            a_neg_exp_dev,
-            dt_bias_dev,
-            conv_ptrs_dev,
-            delta_ptrs_dev,
-            m,
-            nh_sh as u32,
-            num_hh as u32,
-            head_k as u32,
-            head_v as u32,
-            cfg.ssm_conv_kernel as u32,
-            cfg.ssm_decay_min,
-            batched_seqs,
-        )?;
+        let par = !batched_seqs
+            && t_n > 1
+            && gdp_par_enabled()
+            && Kernels::gdp_par_supported(num_hh as u32, head_k as u32, cfg.ssm_conv_kernel as u32);
+        if par {
+            let ab_dim = nh_sh + num_hh * nh_sh;
+            let need = t_n * (conv_dim + ab_dim);
+            if gdp_scratch.len() < need {
+                *gdp_scratch = s.alloc_zeros::<f32>(need.next_power_of_two())?;
+            }
+            k.gdp_prefill_par(
+                all_v_out,
+                gdp_scratch,
+                qkvg_all,
+                ab_all,
+                conv_w,
+                conv_b,
+                a_neg_exp_dev,
+                dt_bias_dev,
+                conv_ptrs_dev,
+                delta_ptrs_dev,
+                m,
+                nh_sh as u32,
+                num_hh as u32,
+                head_k as u32,
+                head_v as u32,
+                cfg.ssm_conv_kernel as u32,
+                cfg.ssm_decay_min,
+            )?;
+        } else {
+            k.gdp_fused_tokens(
+                all_v_out,
+                qkvg_all,
+                ab_all,
+                conv_w,
+                conv_b,
+                a_neg_exp_dev,
+                dt_bias_dev,
+                conv_ptrs_dev,
+                delta_ptrs_dev,
+                m,
+                nh_sh as u32,
+                num_hh as u32,
+                head_k as u32,
+                head_v as u32,
+                cfg.ssm_conv_kernel as u32,
+                cfg.ssm_decay_min,
+                batched_seqs,
+            )?;
+        }
     }
 
     let t2 = now()?;
@@ -4914,14 +5288,125 @@ enum HeadMode {
     None,
     LastFull,
     LastGreedy,
+    LastSampled,
     AllFull,
     AllGreedy,
+    AllSampled,
 }
 
 enum WorkerHeadOut {
     None,
-    LogitShard { rows: usize, data: Vec<f32> },
+    LogitShard {
+        rows: usize,
+        data: Vec<f32>,
+    },
     GreedyShard(Vec<(u32, f32)>),
+    /// Per-row `(candidates_with_global_ids, gumbel_score)` from `sample_candidates_f32` on one TP rank.
+    SampledShard(Vec<(SampleCandidates, f32)>),
+}
+
+/// Run `sample_candidates_f32` on `ws.logits[0..n_rows * vocab_sh]` for TP rank `gi`, copy back
+/// only the `O(K)` candidate rows, and shift local shard token IDs into global vocabulary IDs.
+#[allow(clippy::too_many_arguments)]
+fn run_device_sample_head(
+    k: &Kernels,
+    s: &Arc<CudaStream>,
+    ws: &mut NcGpuWorkspace,
+    gi: usize,
+    n_rows: usize,
+    vocab_sh: usize,
+    inv_t: &[f32],
+    seeds: &[u64],
+    kwant: u32,
+) -> Result<Vec<(SampleCandidates, f32)>> {
+    let cap = ws.cap_rows.max(n_rows);
+    if ws.samp.as_ref().is_none_or(|b| b.inv_t.len() < n_rows) {
+        ws.samp = Some(NcSampleBufs {
+            out: s.alloc_zeros::<f32>(cap * SAMPLE_OUT_STRIDE)?,
+            inv_t: s.alloc_zeros::<f32>(cap)?,
+            seed: s.alloc_zeros::<u64>(cap)?,
+            out_h: vec![0.0; cap * SAMPLE_OUT_STRIDE],
+        });
+    }
+    let sb = ws.samp.as_mut().unwrap();
+    let mut rank_seeds = Vec::with_capacity(n_rows);
+    for &sd in &seeds[..n_rows] {
+        rank_seeds.push(shard_seed(sd, gi));
+    }
+    ws.pinned.upload_async(s, &inv_t[..n_rows], &mut sb.inv_t.slice_mut(0..n_rows))?;
+    ws.pinned.upload_async(s, &rank_seeds, &mut sb.seed.slice_mut(0..n_rows))?;
+    k.sample_candidates(
+        &mut sb.out,
+        &ws.logits,
+        &sb.inv_t,
+        &sb.seed,
+        n_rows as u32,
+        vocab_sh as u32,
+        vocab_sh as u32,
+        kwant,
+    )?;
+    let words = n_rows * SAMPLE_OUT_STRIDE;
+    s.memcpy_dtoh(&sb.out.slice(0..words), &mut sb.out_h[..words])?;
+    s.synchronize()?;
+    let base = (gi * vocab_sh) as u32;
+    let mut out = Vec::with_capacity(n_rows);
+    for bi in 0..n_rows {
+        let row = &sb.out_h[bi * SAMPLE_OUT_STRIDE..(bi + 1) * SAMPLE_OUT_STRIDE];
+        let mut cand = parse_sample_row(row, vocab_sh);
+        let gumbel_score = row[6];
+        if base != 0 {
+            cand.gumbel_token = cand.gumbel_token.wrapping_add(base);
+            for id in &mut cand.ids {
+                *id = id.wrapping_add(base);
+            }
+        }
+        out.push((cand, gumbel_score));
+    }
+    Ok(out)
+}
+
+/// Merge TP-sharded candidate reductions via `tllm_core::device_sample::merge_shards` and decide
+/// per row whether the candidates suffice (`StepOutput::Candidates` / `GreedyToken`) or whether
+/// the full vocab row must be downloaded (`need_full`).
+fn merge_sampled_shards(
+    shards: Vec<WorkerHeadOut>,
+    fast_greedy: &[bool],
+    sampling: &[Option<DeviceSampling>],
+    inv_t: &[f32],
+) -> (Vec<Option<StepOutput>>, Vec<usize>) {
+    let per_gpu: Vec<Vec<(SampleCandidates, f32)>> = shards
+        .into_iter()
+        .filter_map(|s| match s {
+            WorkerHeadOut::SampledShard(v) => Some(v),
+            _ => None,
+        })
+        .collect();
+    let n_rows = per_gpu.first().map_or(0, Vec::len);
+    let world = per_gpu.len();
+    let mut out: Vec<Option<StepOutput>> = vec![None; n_rows];
+    let mut need_full = Vec::new();
+    for bi in 0..n_rows {
+        let merged = if world == 1 {
+            per_gpu[0][bi].0.clone()
+        } else {
+            let row_shards: Vec<SampleCandidates> = per_gpu.iter().map(|g| g[bi].0.clone()).collect();
+            let row_scores: Vec<f32> = per_gpu.iter().map(|g| g[bi].1).collect();
+            merge_shards(&row_shards, &row_scores, inv_t[bi])
+        };
+        if fast_greedy.get(bi).copied().unwrap_or(false) {
+            if let Some(&tok) = merged.ids.first() {
+                out[bi] = Some(StepOutput::Logits(StepLogits::GreedyToken(tok)));
+            }
+        } else if let Some(Some(rs)) = sampling.get(bi) {
+            if sample_plan(&merged, rs).is_some() {
+                out[bi] = Some(StepOutput::Candidates(Box::new(merged)));
+            }
+        }
+        if out[bi].is_none() {
+            need_full.push(bi);
+        }
+    }
+    (out, need_full)
 }
 
 fn assemble_head_outputs(
@@ -4931,7 +5416,7 @@ fn assemble_head_outputs(
     shards: Vec<WorkerHeadOut>,
 ) -> Vec<StepLogits> {
     match head_mode {
-        HeadMode::None => Vec::new(),
+        HeadMode::None | HeadMode::LastSampled | HeadMode::AllSampled => Vec::new(),
         HeadMode::LastFull | HeadMode::AllFull => {
             let rows = shards
                 .first()
@@ -5059,6 +5544,88 @@ impl NemoChonkBackend {
     }
 
     fn forward_item_core(&mut self, it: &ForwardItem, head_mode: HeadMode) -> Result<(Vec<StepLogits>, Vec<Vec<f32>>)> {
+        let (shards, h0_rows) = self.forward_item_raw(it, head_mode, None)?;
+        if head_mode == HeadMode::None {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        Ok((assemble_head_outputs(head_mode, self.cfg.vocab, self.vocab_sh, shards), h0_rows))
+    }
+
+    fn forward_item_core_sampled(
+        &mut self,
+        it: &ForwardItem,
+        fast_greedy: bool,
+        sampling: Option<DeviceSampling>,
+    ) -> Result<StepOutput> {
+        let inv_t = [sampling.map_or(1.0, |rs| rs.inv_temperature())];
+        let seeds = [sampling.map_or(0, |rs| rs.seed)];
+        let (shards, h0_rows) = self.forward_item_raw(it, HeadMode::LastSampled, Some((&inv_t, &seeds)))?;
+        if !h0_rows.is_empty() {
+            let tail_start = it.start_pos + it.tokens.len() - h0_rows.len();
+            self.record_mtp_hiddens(it.seq, tail_start, &h0_rows);
+        }
+        let mut outs = self.finalize_sampled_outputs(shards, &[fast_greedy], &[sampling], &inv_t)?;
+        Ok(outs.pop().expect("single sampled row"))
+    }
+
+    /// Merge TP-sharded `SampledShard` reductions and download full vocab logits ONLY for rows
+    /// whose sampling filters the candidates could not prove.
+    fn finalize_sampled_outputs(
+        &mut self,
+        shards: Vec<WorkerHeadOut>,
+        fast_greedy: &[bool],
+        sampling: &[Option<DeviceSampling>],
+        inv_t: &[f32],
+    ) -> Result<Vec<StepOutput>> {
+        let (mut out, need_full) = merge_sampled_shards(shards, fast_greedy, sampling, inv_t);
+        if !need_full.is_empty() {
+            let vocab = self.cfg.vocab;
+            let vocab_sh = self.vocab_sh;
+            let ctxs_ref = &self.tp.ctxs;
+            let streams_ref = &self.tp.streams;
+            let ws_dm = DisjointMut::new(&mut self.ws);
+            let need_ref = &need_full;
+            let per_gpu_rows: Vec<Vec<Vec<f32>>> = self.tp.parallel_for(|gi| -> Result<Vec<Vec<f32>>> {
+                unsafe {
+                    let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
+                }
+                let s_g = &streams_ref[gi];
+                // SAFETY: each concurrent worker rank `gi` owns its disjoint workspace.
+                let ws = unsafe { ws_dm.get(gi) };
+                let mut rows = Vec::with_capacity(need_ref.len());
+                for &bi in need_ref {
+                    rows.push(s_g.clone_dtoh(&ws.logits.slice(bi * vocab_sh..(bi + 1) * vocab_sh))?);
+                }
+                Ok(rows)
+            })?;
+            for (j, &bi) in need_full.iter().enumerate() {
+                let mut full = vec![0.0f32; vocab];
+                for (gi, gpu_rows) in per_gpu_rows.iter().enumerate() {
+                    full[gi * vocab_sh..(gi + 1) * vocab_sh].copy_from_slice(&gpu_rows[j]);
+                }
+                out[bi] = Some(StepOutput::Logits(if fast_greedy.get(bi).copied().unwrap_or(false) {
+                    let best = full
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(i, _)| i as u32)
+                        .unwrap_or(0);
+                    StepLogits::GreedyToken(best)
+                } else {
+                    StepLogits::Full(full)
+                }));
+            }
+        }
+        Ok(out.into_iter().map(|o| o.expect("every sampled row filled")).collect())
+    }
+
+    fn forward_item_raw(
+        &mut self,
+        it: &ForwardItem,
+        head_mode: HeadMode,
+        samp_args: Option<(&[f32], &[u64])>,
+    ) -> Result<(Vec<WorkerHeadOut>, Vec<Vec<f32>>)> {
         let t_n = it.tokens.len();
         if t_n == 0 {
             return Ok((vec![], vec![]));
@@ -5303,6 +5870,7 @@ impl NemoChonkBackend {
                                     &st_g.delta_ptr_devs[*linear_slot]
                                 },
                                 false,
+                                None,
                                 *nh_sh,
                                 *num_hh,
                                 *head_k,
@@ -5656,8 +6224,9 @@ impl NemoChonkBackend {
             }
 
             let mut captured_h0 = Vec::new();
+            let kwant = nc_device_sample_kwant();
             let head_out = match head_mode {
-                HeadMode::None => unreachable!(),
+                HeadMode::None | HeadMode::AllSampled => unreachable!(),
                 HeadMode::AllFull | HeadMode::AllGreedy => {
                     wide_read_norm_gpu(
                         k_g,
@@ -5705,7 +6274,7 @@ impl NemoChonkBackend {
                         WorkerHeadOut::LogitShard { rows: t_n, data: part }
                     }
                 }
-                HeadMode::LastFull | HeadMode::LastGreedy => {
+                HeadMode::LastFull | HeadMode::LastGreedy | HeadMode::LastSampled => {
                     // t_n == 1: the head's own readout of the last row IS the MTP hidden; read it
                     // back after the head is enqueued instead of syncing before it.
                     if gi == 0 && capture_mtp && t_n > 1 {
@@ -5757,16 +6326,25 @@ impl NemoChonkBackend {
                             (gi * vocab_sh) as u32,
                         )?;
                     }
-                    if gi == 0 && capture_mtp && t_n == 1 {
-                        captured_h0 = vec![s_g.clone_dtoh(&ws.last_x.slice(0..h))?];
-                    }
-                    if head_mode == HeadMode::LastGreedy {
-                        let gid = s_g.clone_dtoh(&ws.best_ids.slice(0..1))?[0];
-                        let val = s_g.clone_dtoh(&ws.best_vals.slice(0..1))?[0];
-                        WorkerHeadOut::GreedyShard(vec![(gid, val)])
+                    if head_mode == HeadMode::LastSampled {
+                        let (inv_t_r, seeds_r) = samp_args.expect("LastSampled needs samp_args");
+                        let cands = run_device_sample_head(k_g, s_g, ws, gi, 1, vocab_sh, inv_t_r, seeds_r, kwant)?;
+                        if gi == 0 && capture_mtp && t_n == 1 {
+                            captured_h0 = vec![s_g.clone_dtoh(&ws.last_x.slice(0..h))?];
+                        }
+                        WorkerHeadOut::SampledShard(cands)
                     } else {
-                        let part = s_g.clone_dtoh(&ws.logits.slice(0..vocab_sh))?;
-                        WorkerHeadOut::LogitShard { rows: 1, data: part }
+                        if gi == 0 && capture_mtp && t_n == 1 {
+                            captured_h0 = vec![s_g.clone_dtoh(&ws.last_x.slice(0..h))?];
+                        }
+                        if head_mode == HeadMode::LastGreedy {
+                            let gid = s_g.clone_dtoh(&ws.best_ids.slice(0..1))?[0];
+                            let val = s_g.clone_dtoh(&ws.best_vals.slice(0..1))?[0];
+                            WorkerHeadOut::GreedyShard(vec![(gid, val)])
+                        } else {
+                            let part = s_g.clone_dtoh(&ws.logits.slice(0..vocab_sh))?;
+                            WorkerHeadOut::LogitShard { rows: 1, data: part }
+                        }
                     }
                 }
             };
@@ -5789,41 +6367,73 @@ impl NemoChonkBackend {
             }
             shards.push(sh);
         }
-        Ok((assemble_head_outputs(head_mode, self.cfg.vocab, vocab_sh, shards), h0_rows))
+        Ok((shards, h0_rows))
     }
 
     /// Multi-sequence continuous-batching decode (`m = B` single-token decodes across all `W` GPUs):
     /// reads all dense, attention, router, shared-expert, and grouped active routed-expert weights ONCE!
     fn forward_batched_impl(&mut self, items: &[ForwardItem], head_mode: HeadMode) -> Result<Vec<StepLogits>> {
-        Ok(self.forward_rows_impl(items, head_mode, None)?.0)
+        Ok(self.forward_rows_impl(items, head_mode, RowsMode::BatchDecode)?.0)
     }
 
-    /// Whether the `m = B` batched layer loop is graph-capturable for this model (no SWA / linear
-    /// fallback / tiered experts, DSA row kernels supported). Shape-independent part of the key.
-    fn batch_graph_model_ok(&self) -> bool {
+    /// Multi-sequence continuous-batching decode with exact TP-sharded on-device sampling.
+    fn forward_batched_sampled(
+        &mut self,
+        items: &[ForwardItem],
+        fast_greedy: &[bool],
+        sampling: &[Option<DeviceSampling>],
+    ) -> Result<Vec<StepOutput>> {
+        if items.len() > MAX_WS_TOKENS {
+            let mut all = Vec::with_capacity(items.len());
+            let mut off = 0usize;
+            while off < items.len() {
+                let end = (off + MAX_WS_TOKENS).min(items.len());
+                all.extend(self.forward_batched_sampled(
+                    &items[off..end],
+                    &fast_greedy[off..end],
+                    &sampling[off..end],
+                )?);
+                off = end;
+            }
+            return Ok(all);
+        }
+        let b_n = items.len();
+        let inv_t: Vec<f32> =
+            (0..b_n).map(|bi| sampling.get(bi).and_then(|s| *s).map_or(1.0, |rs| rs.inv_temperature())).collect();
+        let seeds: Vec<u64> = (0..b_n).map(|bi| sampling.get(bi).and_then(|s| *s).map_or(0, |rs| rs.seed)).collect();
+        let (shards, _) =
+            self.forward_rows_raw(items, HeadMode::AllSampled, RowsMode::BatchDecode, Some((&inv_t, &seeds)))?;
+        self.finalize_sampled_outputs(shards, fast_greedy, sampling, &inv_t)
+    }
+
+    /// Whether this model's layers support the unified batched row loop (`BatchDecode` / `VerifySnap`):
+    /// no `LinearFallback`, no `Tiered` experts, and (when sparse DSA is enabled) no SWA + row kernels OK.
+    fn batch_rows_model_ok(&self) -> bool {
         let world = self.world;
-        nc_batch_graph_enabled()
-            && fused_hc_enabled()
-            && !nc_prof_enabled()
-            && self.cfg.sparse_topk > 0
-            && dsa_batched_enabled()
-            && !self.layers[0].iter().enumerate().any(|(il, lw)| {
-                matches!(lw.mixer, NcMixer::LinearFallback { .. })
-                    || (matches!(lw.mixer, NcMixer::Attention { .. })
-                        && (self.cfg.is_swa.get(il).copied().unwrap_or(false)
-                            || !Kernels::dsa_rows_supported(
-                                self.cfg.indexer_heads.max(1) as u32,
-                                self.cfg.indexer_dim as u32,
-                                (self.cfg.n_q_heads / world.max(1)) as u32,
-                                1,
-                                self.cfg.head_dim as u32,
-                            )))
-                    || matches!(lw.ffn, NcFfn::Moe { experts: NcExperts::Tiered(_), .. })
-            })
+        !self.layers[0].iter().enumerate().any(|(il, lw)| {
+            matches!(lw.mixer, NcMixer::LinearFallback { .. })
+                || (self.cfg.sparse_topk > 0
+                    && matches!(lw.mixer, NcMixer::Attention { .. })
+                    && (self.cfg.is_swa.get(il).copied().unwrap_or(false)
+                        || !dsa_batched_enabled()
+                        || !Kernels::dsa_rows_supported(
+                            self.cfg.indexer_heads.max(1) as u32,
+                            self.cfg.indexer_dim as u32,
+                            (self.cfg.n_q_heads / world.max(1)) as u32,
+                            1,
+                            self.cfg.head_dim as u32,
+                        )))
+                || matches!(lw.ffn, NcFfn::Moe { experts: NcExperts::Tiered(_), .. })
+        })
     }
 
-    /// `t_n` consecutive tokens of one sequence (spec verify, post-reject replay) can run through
-    /// the CUDA-graphed `m = t_n` row loop (`forward_rows_impl` with `same_seq`).
+    /// Whether the `m = B` batched layer loop is graph-capturable for this model.
+    fn batch_graph_model_ok(&self) -> bool {
+        nc_batch_graph_enabled() && fused_hc_enabled() && !nc_prof_enabled() && self.batch_rows_model_ok()
+    }
+
+    /// `t_n` consecutive tokens of one sequence (legacy spec verify / post-reject replay) can run
+    /// through the CUDA-graphed `m = t_n` row loop (`forward_rows_impl` with `RowsMode::SameSeq`).
     fn verify_graph_ok(&self, t_n: usize) -> bool {
         nc_verify_graph_enabled()
             && (1..=MAX_WS_TOKENS).contains(&t_n)
@@ -5832,9 +6442,8 @@ impl NemoChonkBackend {
             && self.batch_graph_model_ok()
     }
 
-    /// Spec verify / replay of `tokens` (one sequence, positions `start_pos..`) through the
-    /// graphed row loop. `ctl` folds the GDP snapshot save (before verify) or restore (before a
-    /// post-reject replay) into the per-rank worker instead of a serial host loop over ranks.
+    /// Legacy spec verify / replay of `tokens` (one sequence, positions `start_pos..`) through the
+    /// graphed row loop (`TLLM_NC_MTP_NO_REPLAY=0` fallback).
     fn forward_same_seq(
         &mut self,
         seq: SeqId,
@@ -5857,19 +6466,57 @@ impl NemoChonkBackend {
             })
             .collect();
         let bt = self.ensure_block_table(seq, start_pos + tokens.len(), block_table)?;
-        self.forward_rows_impl(&items, head_mode, Some((ctl, bt)))
+        self.forward_rows_impl(&items, head_mode, RowsMode::SameSeq { ctl, bt })
     }
 
-    /// Batched rows: `same_seq = None` -> `B` independent single-token decodes; `Some` -> the rows
-    /// are consecutive tokens of ONE sequence sharing block table `bt` (spec verify / replay).
-    /// Returns the head output plus (same-seq, MTP attached) every row's pre-norm hidden.
+    /// Single-pass batched speculative verify (`B >= 1` sequences, each `1..=K+1` tokens,
+    /// `sum <= MAX_WS_TOKENS`) with per-token GDP verify snapshots (zero full-model replay!).
+    fn verify_batch_snap(&mut self, items: &[ForwardItem], head_mode: HeadMode) -> Result<Vec<Vec<StepLogits>>> {
+        let mut row_starts = Vec::with_capacity(items.len() + 1);
+        row_starts.push(0u32);
+        let mut bts = Vec::with_capacity(items.len());
+        self.ensure_kv_allocated()?;
+        for it in items {
+            self.ensure_seq_state(it.seq)?;
+            let bt = self.ensure_block_table(it.seq, it.start_pos + it.tokens.len(), &it.block_table)?;
+            bts.push(bt);
+            row_starts.push(*row_starts.last().unwrap() + it.tokens.len() as u32);
+        }
+        self.verify_epoch = self.verify_epoch.wrapping_add(1);
+        let epoch = self.verify_epoch;
+        let (all_logits, all_hiddens) =
+            self.forward_rows_impl(items, head_mode, RowsMode::VerifySnap { row_starts: row_starts.clone() })?;
+        let mut out = Vec::with_capacity(items.len());
+        let mut logit_iter = all_logits.into_iter();
+        let mut hid_iter = all_hiddens.into_iter();
+        let has_hids = hid_iter.len() == *row_starts.last().unwrap() as usize;
+        for (si, it) in items.iter().enumerate() {
+            let r0 = row_starts[si] as usize;
+            let len = it.tokens.len();
+            let item_logits: Vec<StepLogits> = logit_iter.by_ref().take(len).collect();
+            let item_hids: Vec<Vec<f32>> = if has_hids { hid_iter.by_ref().take(len).collect() } else { Vec::new() };
+            self.pending_verify.insert(
+                it.seq,
+                PendingVerify {
+                    start_pos: it.start_pos,
+                    tokens: it.tokens.clone(),
+                    block_table: bts[si].clone(),
+                    hiddens_0: item_hids,
+                    snap: Some((epoch, r0)),
+                },
+            );
+            out.push(item_logits);
+        }
+        Ok(out)
+    }
+
     fn forward_rows_impl(
         &mut self,
         items: &[ForwardItem],
         head_mode: HeadMode,
-        same_seq: Option<(SameSeqCtl, Vec<u32>)>,
+        mode: RowsMode,
     ) -> Result<(Vec<StepLogits>, Vec<Vec<f32>>)> {
-        if same_seq.is_none() && items.len() > MAX_WS_TOKENS {
+        if matches!(mode, RowsMode::BatchDecode) && items.len() > MAX_WS_TOKENS {
             let mut all = Vec::with_capacity(items.len());
             let mut off = 0usize;
             while off < items.len() {
@@ -5879,23 +6526,48 @@ impl NemoChonkBackend {
             }
             return Ok((all, Vec::new()));
         }
-        let (ss_ctl, ss_bt) = match same_seq {
-            Some((c, bt)) => (Some(c), Some(bt)),
-            None => (None, None),
+        let (shards, hids) = self.forward_rows_raw(items, head_mode, mode, None)?;
+        if head_mode == HeadMode::None {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        Ok((assemble_head_outputs(head_mode, self.cfg.vocab, self.vocab_sh, shards), hids))
+    }
+
+    /// Unified multi-row forward (`BatchDecode`, legacy `SameSeq`, or `VerifySnap`).
+    fn forward_rows_raw(
+        &mut self,
+        items: &[ForwardItem],
+        head_mode: HeadMode,
+        mode: RowsMode,
+        samp_args: Option<(&[f32], &[u64])>,
+    ) -> Result<(Vec<WorkerHeadOut>, Vec<Vec<f32>>)> {
+        let (ss_ctl, ss_bt, row_starts_vec, mode_tag) = match mode {
+            RowsMode::BatchDecode => (None, None, Vec::new(), 0u8),
+            RowsMode::SameSeq { ctl, bt } => (Some(ctl), Some(bt), Vec::new(), 1u8),
+            RowsMode::VerifySnap { row_starts } => (None, None, row_starts, 2u8),
         };
         let is_ss = ss_ctl.is_some();
+        let is_verify_snap = mode_tag == 2;
         if is_ss && !self.batch_graph_model_ok() {
             bail!("same-seq row forward needs the graph-capturable batched layer loop");
         }
+        if is_verify_snap && !self.batch_rows_model_ok() {
+            bail!("verify-snap row forward needs the batched layer loop");
+        }
 
         self.ensure_kv_allocated()?;
-        let b_n = items.len();
+        let n_seqs = if is_ss { 1 } else { items.len() };
+        let b_n = if is_verify_snap { *row_starts_vec.last().unwrap_or(&0) as usize } else { items.len() };
+        if b_n == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let h = self.cfg.hidden;
         let m = b_n as u32;
         let world = self.world;
         let vocab_sh = self.vocab_sh;
         let hc_cnt = self.cfg.hc_count;
         let n_lin = self.linear_conv_dims.len();
+        let conv_hist = self.cfg.ssm_conv_kernel.saturating_sub(1);
         let capture_mtp = self.mtp.is_some();
 
         let mut tokens = Vec::with_capacity(b_n);
@@ -5904,23 +6576,42 @@ impl NemoChonkBackend {
         if is_ss && items[0].start_pos == 0 {
             bail!("same-seq row forward needs start_pos > 0");
         }
-        for it in items {
-            let tok = it.tokens[0];
-            if tok as usize >= self.cfg.vocab {
-                bail!("token {tok} >= vocab {}", self.cfg.vocab);
+        if is_verify_snap {
+            for it in items {
+                if it.start_pos == 0 || it.tokens.is_empty() {
+                    bail!("verify-snap item needs start_pos > 0 and non-empty tokens");
+                }
+                self.ensure_seq_state(it.seq)?;
+                let bt = self.ensure_block_table(it.seq, it.start_pos + it.tokens.len(), &it.block_table)?;
+                for (ti, &tok) in it.tokens.iter().enumerate() {
+                    if tok as usize >= self.cfg.vocab {
+                        bail!("token {tok} >= vocab {}", self.cfg.vocab);
+                    }
+                    tokens.push(tok);
+                    positions.push(it.start_pos + ti);
+                    btables.push(bt.clone());
+                }
             }
-            self.ensure_seq_state(it.seq)?;
-            let bt = match &ss_bt {
-                Some(bt) => bt.clone(),
-                None => self.ensure_block_table(it.seq, it.start_pos + 1, &it.block_table)?,
-            };
-            tokens.push(tok);
-            positions.push(it.start_pos);
-            btables.push(bt);
+        } else {
+            for it in items {
+                let tok = it.tokens[0];
+                if tok as usize >= self.cfg.vocab {
+                    bail!("token {tok} >= vocab {}", self.cfg.vocab);
+                }
+                self.ensure_seq_state(it.seq)?;
+                let bt = match &ss_bt {
+                    Some(bt) => bt.clone(),
+                    None => self.ensure_block_table(it.seq, it.start_pos + 1, &it.block_table)?,
+                };
+                tokens.push(tok);
+                positions.push(it.start_pos);
+                btables.push(bt);
+            }
         }
 
         let max_blks = btables.iter().map(|t| t.len()).max().unwrap_or(1).max(1);
-        let batch_graph_ok = b_n <= moe_gemv_max() && self.batch_graph_model_ok();
+        let batch_graph_ok =
+            b_n <= moe_gemv_max() && self.batch_graph_model_ok() && (!is_verify_snap || nc_verify_graph_enabled());
         let bt_stride = if batch_graph_ok { max_blks.next_power_of_two().max(64) } else { max_blks };
         let max_sparse_len = if self.cfg.sparse_topk > 0 {
             positions.iter().map(|&p| p + 1).filter(|&l| l > self.cfg.sparse_topk).max().unwrap_or(0)
@@ -5930,7 +6621,7 @@ impl NemoChonkBackend {
         let batch_key: Option<NcBatchGraphKey> = batch_graph_ok.then(|| {
             let sparse = max_sparse_len > 0;
             let score_cap = if sparse { dsa_decode_bucket(max_sparse_len) as u32 } else { 0 };
-            (b_n as u32, sparse, score_cap, bt_stride as u32, is_ss)
+            (b_n as u32, n_seqs as u32, sparse, score_cap, bt_stride as u32, mode_tag)
         });
         let mut flat_bt = vec![0u32; b_n * bt_stride];
         let mut seq_lens = Vec::with_capacity(b_n);
@@ -6012,6 +6703,10 @@ impl NemoChonkBackend {
         let slots_ref = &all_slots;
         let cos_ref = &cos_batch;
         let sin_ref = &sin_batch;
+        let row_starts_ref = &row_starts_vec;
+        let conv_dims_ref = &self.linear_conv_dims;
+        let state_elems_ref = &self.linear_state_elems;
+        let kwant = nc_device_sample_kwant();
         let kv_dm = DisjointMut::new(&mut self.kv_pools);
         let idx_dm = DisjointMut::new(&mut self.dsa_idx_pools);
         let ws_dm = DisjointMut::new(&mut self.ws);
@@ -6096,6 +6791,10 @@ impl NemoChonkBackend {
                 ws.btable_dev = s_g.alloc_zeros::<u32>(flat_bt_ref.len().next_power_of_two())?;
             }
             ws.pinned.upload_async(s_g, flat_bt_ref, &mut ws.btable_dev.slice_mut(0..flat_bt_ref.len()))?;
+            if is_verify_snap {
+                ws.ensure_verify_snap(s_g, conv_dims_ref, state_elems_ref, conv_hist, b_n)?;
+                ws.pinned.upload_async(s_g, row_starts_ref, &mut ws.gdp_row_starts.slice_mut(0..=n_seqs))?;
+            }
             emb_g.gather(k_g, &mut ws.x0, &ws.ids, m)?;
 
             let run_batch_layers = |k_g: &Kernels,
@@ -6176,6 +6875,18 @@ impl NemoChonkBackend {
                             ssm_norm,
                             wo,
                         } => {
+                            let vs = if is_verify_snap {
+                                let fz = ws.fuse.as_deref().context("VerifySnap requires NcFuseK")?;
+                                Some(GdpVerifySnap {
+                                    fuse: fz,
+                                    row_starts: &ws.gdp_row_starts,
+                                    snap_conv: &mut ws.verify_snap_conv[*linear_slot],
+                                    snap_delta: &mut ws.verify_snap_delta[*linear_slot],
+                                    n_seqs,
+                                })
+                            } else {
+                                None
+                            };
                             exec_gdp_tokens(
                                 k_g,
                                 s_g,
@@ -6184,6 +6895,7 @@ impl NemoChonkBackend {
                                 &ws.batch_conv_ptrs[*linear_slot],
                                 &ws.batch_delta_ptrs[*linear_slot],
                                 !is_ss,
+                                vs,
                                 *nh_sh,
                                 *num_hh,
                                 *head_k,
@@ -6499,6 +7211,11 @@ impl NemoChonkBackend {
 
             if is_ss {
                 sts_g[0].pos = pos_ref[b_n - 1] + 1;
+            } else if is_verify_snap {
+                for (si, st) in sts_g.iter_mut().enumerate() {
+                    let end_r = row_starts_ref[si + 1] as usize;
+                    st.pos = pos_ref[end_r - 1] + 1;
+                }
             } else {
                 for (bi, st) in sts_g.iter_mut().enumerate() {
                     st.pos = pos_ref[bi] + 1;
@@ -6539,20 +7256,26 @@ impl NemoChonkBackend {
                     (gi * vocab_sh) as u32,
                 )?;
             }
-            // Hidden readback AFTER the head is enqueued (the head never writes `read_buf`), so
-            // rank 0's sync does not hold back its LM-head launches.
-            let h0_host = if gi == 0 && capture_mtp && (b_n == 1 || is_ss) {
-                Some(s_g.clone_dtoh(&ws.read_buf.slice(0..b_n * h))?)
+            let (head_out, h0_host) = if head_mode == HeadMode::AllSampled {
+                let (inv_t_r, seeds_r) = samp_args.expect("AllSampled needs samp_args");
+                let cands = run_device_sample_head(k_g, s_g, ws, gi, b_n, vocab_sh, inv_t_r, seeds_r, kwant)?;
+                let h0 =
+                    if gi == 0 && capture_mtp { Some(s_g.clone_dtoh(&ws.read_buf.slice(0..b_n * h))?) } else { None };
+                (WorkerHeadOut::SampledShard(cands), h0)
             } else {
-                None
-            };
-            let head_out = if head_mode == HeadMode::AllGreedy {
-                let gids = s_g.clone_dtoh(&ws.best_ids.slice(0..b_n))?;
-                let vals = s_g.clone_dtoh(&ws.best_vals.slice(0..b_n))?;
-                WorkerHeadOut::GreedyShard((0..b_n).map(|bi| (gids[bi], vals[bi])).collect())
-            } else {
-                let part = s_g.clone_dtoh(&ws.logits.slice(0..b_n * vocab_sh))?;
-                WorkerHeadOut::LogitShard { rows: b_n, data: part }
+                // Hidden readback AFTER the head is enqueued (the head never writes `read_buf`), so
+                // rank 0's sync does not hold back its LM-head launches.
+                let h0 =
+                    if gi == 0 && capture_mtp { Some(s_g.clone_dtoh(&ws.read_buf.slice(0..b_n * h))?) } else { None };
+                let ho = if head_mode == HeadMode::AllGreedy {
+                    let gids = s_g.clone_dtoh(&ws.best_ids.slice(0..b_n))?;
+                    let vals = s_g.clone_dtoh(&ws.best_vals.slice(0..b_n))?;
+                    WorkerHeadOut::GreedyShard((0..b_n).map(|bi| (gids[bi], vals[bi])).collect())
+                } else {
+                    let part = s_g.clone_dtoh(&ws.logits.slice(0..b_n * vocab_sh))?;
+                    WorkerHeadOut::LogitShard { rows: b_n, data: part }
+                };
+                (ho, h0)
             };
             np_mark(s_g, NP_HEAD);
             np_finish(b_n, "batch");
@@ -6579,7 +7302,7 @@ impl NemoChonkBackend {
         let mut shards = Vec::with_capacity(world);
         let mut ss_hiddens = Vec::new();
         for (gi, (sh, h0_opt)) in worker_outs.into_iter().enumerate() {
-            if gi == 0 && is_ss {
+            if gi == 0 && (is_ss || is_verify_snap) {
                 if let Some(host_x0) = h0_opt {
                     ss_hiddens = (0..b_n).map(|bi| host_x0[bi * h..(bi + 1) * h].to_vec()).collect();
                 }
@@ -6596,7 +7319,7 @@ impl NemoChonkBackend {
             }
             shards.push(sh);
         }
-        Ok((assemble_head_outputs(head_mode, self.cfg.vocab, vocab_sh, shards), ss_hiddens))
+        Ok((shards, ss_hiddens))
     }
 
     fn run_mtp_pass(
@@ -7334,12 +8057,18 @@ impl NemoChonkBackend {
         let blocks_per_slot = (mtp_blocks / MTP_SEQ_SLOTS).max(4);
         let slot_cap = blocks_per_slot * block_size;
 
-        self.mtp_states.entry(seq).or_insert_with(|| {
-            let slot = (seq as usize) % MTP_SEQ_SLOTS;
+        if !self.mtp_states.contains_key(&seq) {
+            let mut used = [false; MTP_SEQ_SLOTS];
+            for st in self.mtp_states.values() {
+                if st.slot < MTP_SEQ_SLOTS {
+                    used[st.slot] = true;
+                }
+            }
+            let slot = used.iter().position(|&u| !u).unwrap_or((seq as usize) % MTP_SEQ_SLOTS);
             let b0 = (slot * blocks_per_slot) as u32;
             let btable: Vec<u32> = (b0..b0 + blocks_per_slot as u32).collect();
-            MtpSeqState { btable, kv_len: 0, next_pos: 0 }
-        });
+            self.mtp_states.insert(seq, MtpSeqState { slot, btable, kv_len: 0, next_pos: 0 });
+        }
 
         let (sync_toks, sync_h_flat, is_cold_long_prompt, btable_snapshot, kv_pos0) = {
             let Some(q) = self.mtp_hiddens.get_mut(&seq) else {
@@ -7465,6 +8194,41 @@ impl Backend for NemoChonkBackend {
         Ok(out)
     }
 
+    fn device_sampling(&self) -> bool {
+        nc_device_sample_enabled() && self.tp.kernels.iter().all(|k| k.has_sample_candidates())
+    }
+
+    fn forward_step_sampled(
+        &mut self,
+        items: &[ForwardItem],
+        fast_greedy: &[bool],
+        sampling: &[Option<DeviceSampling>],
+    ) -> Result<Vec<StepOutput>> {
+        if items.is_empty() {
+            return Ok(vec![]);
+        }
+        let want_dev = self.device_sampling() && sampling.iter().any(Option::is_some);
+        if want_dev {
+            let single_one = items.len() == 1
+                && items[0].tokens.len() == 1
+                && items[0].need_logits
+                && items[0].embed_overrides.is_empty();
+            if single_one {
+                let fg = fast_greedy.first().copied().unwrap_or(false);
+                let sp = sampling.first().copied().flatten();
+                return Ok(vec![self.forward_item_core_sampled(&items[0], fg, sp)?]);
+            }
+            let all_single_decode = items.len() > 1
+                && items.iter().all(|it| {
+                    it.tokens.len() == 1 && it.start_pos > 0 && it.need_logits && it.embed_overrides.is_empty()
+                });
+            if all_single_decode {
+                return self.forward_batched_sampled(items, fast_greedy, sampling);
+            }
+        }
+        Ok(self.forward_step(items, fast_greedy)?.into_iter().map(StepOutput::Logits).collect())
+    }
+
     fn encode_image(&mut self, width: usize, height: usize, rgb: &[u8]) -> Result<Option<(usize, Vec<f32>)>> {
         let Some(vt) = &self.vision else {
             return Ok(None);
@@ -7488,6 +8252,45 @@ impl Backend for NemoChonkBackend {
         Ok(d)
     }
 
+    fn batched_verify(&self) -> bool {
+        self.mtp.is_some()
+            && nc_batch_mtp_enabled()
+            && nc_mtp_no_replay_enabled()
+            && self.batch_rows_model_ok()
+            && self.has_verify_snap_kernel()
+    }
+
+    fn verify_batch(&mut self, items: &[ForwardItem], greedy: bool) -> Result<Vec<Vec<StepLogits>>> {
+        if items.is_empty() {
+            return Ok(vec![]);
+        }
+        let total_rows: usize = items.iter().map(|it| it.tokens.len()).sum();
+        let unique_seqs = (0..items.len()).all(|i| (i + 1..items.len()).all(|j| items[i].seq != items[j].seq));
+        let can_batched_snap = (1..=MAX_WS_TOKENS).contains(&total_rows)
+            && total_rows <= moe_gemv_max()
+            && unique_seqs
+            && items.iter().all(|it| !it.tokens.is_empty() && it.start_pos > 0)
+            && nc_mtp_no_replay_enabled()
+            && self.batch_rows_model_ok()
+            && self.has_verify_snap_kernel();
+        if can_batched_snap {
+            let head_mode = if greedy { HeadMode::AllGreedy } else { HeadMode::AllFull };
+            return self.verify_batch_snap(items, head_mode);
+        }
+        // Fallback: per-sequence verification.
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            if greedy {
+                let toks = self.verify_draft_greedy(it.seq, it.start_pos, &it.tokens, &it.block_table)?;
+                out.push(toks.into_iter().map(StepLogits::GreedyToken).collect());
+            } else {
+                let rows = self.verify_draft(it.seq, it.start_pos, &it.tokens, &it.block_table)?;
+                out.push(rows.into_iter().map(StepLogits::Full).collect());
+            }
+        }
+        Ok(out)
+    }
+
     fn verify_draft(
         &mut self,
         seq: SeqId,
@@ -7498,7 +8301,7 @@ impl Backend for NemoChonkBackend {
         if tokens.is_empty() {
             return Ok(vec![]);
         }
-        let (step_out, hiddens_0) = self.verify_core(seq, start_pos, tokens, block_table, HeadMode::AllFull)?;
+        let (step_out, hiddens_0, snap) = self.verify_core(seq, start_pos, tokens, block_table, HeadMode::AllFull)?;
         let rows: Vec<Vec<f32>> = step_out
             .into_iter()
             .map(|s| match s {
@@ -7508,7 +8311,7 @@ impl Backend for NemoChonkBackend {
             .collect::<Result<_>>()?;
         self.pending_verify.insert(
             seq,
-            PendingVerify { start_pos, tokens: tokens.to_vec(), block_table: block_table.to_vec(), hiddens_0 },
+            PendingVerify { start_pos, tokens: tokens.to_vec(), block_table: block_table.to_vec(), hiddens_0, snap },
         );
         Ok(rows)
     }
@@ -7523,7 +8326,7 @@ impl Backend for NemoChonkBackend {
         if tokens.is_empty() {
             return Ok(vec![]);
         }
-        let (step_out, hiddens_0) = self.verify_core(seq, start_pos, tokens, block_table, HeadMode::AllGreedy)?;
+        let (step_out, hiddens_0, snap) = self.verify_core(seq, start_pos, tokens, block_table, HeadMode::AllGreedy)?;
         let toks: Vec<u32> = step_out
             .into_iter()
             .map(|s| match s {
@@ -7539,7 +8342,7 @@ impl Backend for NemoChonkBackend {
             .collect::<Result<_>>()?;
         self.pending_verify.insert(
             seq,
-            PendingVerify { start_pos, tokens: tokens.to_vec(), block_table: block_table.to_vec(), hiddens_0 },
+            PendingVerify { start_pos, tokens: tokens.to_vec(), block_table: block_table.to_vec(), hiddens_0, snap },
         );
         Ok(toks)
     }
@@ -7573,6 +8376,23 @@ impl Backend for NemoChonkBackend {
         }
 
         let n_keep = new_computed_len.saturating_sub(pv.start_pos).min(pv.tokens.len());
+        // Zero-replay fast path: copy the per-token GDP snapshot `snap[row_off + n_keep]` straight
+        // back into `seq_states[seq]` in ONE async GPU kernel launch (~5-10 us vs 15-20 ms replay!).
+        if nc_mtp_no_replay_enabled() {
+            if let Some((epoch, row_off)) = pv.snap {
+                if epoch == self.verify_epoch {
+                    if let Err(e) = self.restore_verify_snap(seq, row_off + n_keep, pv.start_pos + n_keep) {
+                        tracing::warn!(seq, "NemoChonk verify snapshot restore failed: {e:#}");
+                    } else {
+                        if n_keep > 0 && pv.hiddens_0.len() >= n_keep {
+                            self.record_mtp_hiddens(seq, pv.start_pos, &pv.hiddens_0[..n_keep]);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
         if n_keep > 0 && self.verify_graph_ok(n_keep) {
             // Snapshot restore + replay of the accepted prefix in one graphed row forward.
             let r = self.forward_same_seq(
@@ -8198,5 +9018,806 @@ mod fold_gpu_tests {
             assert!(amax > 1e-4 && amax.is_finite(), "degenerate output");
             assert!(dmax <= 2e-2 * amax, "t_n {t_n}: fold diverges ({dmax} vs max {amax})");
         }
+    }
+
+    /// `nc_gdp_verify_snap_f32` + `nc_copy_multi_f32`: per-token GDP verify snapshots and restore
+    /// produce **bit-exact** `(conv_state, delta_state)` and `v_out` vs running single-token
+    /// `gdp_fused_tokens` step-by-step, for both single-seq (`B = 1`, `m = 4`) and mixed-length
+    /// multi-seq (`B = 4`, lengths `[4, 1, 3, 2]`) at Nano (`nh = 3`) and Flash (`nh = 5`) shapes.
+    #[test]
+    fn gdp_verify_snap_restore_bit_exact() {
+        let ctx = match std::panic::catch_unwind(|| cudarc::driver::CudaContext::new(0)) {
+            Ok(Ok(c)) => c,
+            _ => {
+                eprintln!("no CUDA device; skipping");
+                return;
+            }
+        };
+        let k = Kernels::load(&ctx).unwrap();
+        let s = k.stream().clone();
+        let fz = NcFuseK::for_stream(&s).unwrap();
+        assert!(fz.has_gdp_verify_snap(), "nc_gdp_verify_snap_f32 missing from PTX");
+        assert!(fz.has_copy_multi(), "nc_copy_multi_f32 missing from PTX");
+
+        let mut rng = Lcg(0x1234_5678);
+        let rv = |rng: &mut Lcg, n: usize, scale: f32| -> Vec<f32> { (0..n).map(|_| rng.f() * scale).collect() };
+
+        for (nh, nhh, hk, hv, ks, lens) in
+            [(3usize, 3usize, 128usize, 64usize, 4usize, vec![4usize]), (5, 3, 128, 64, 4, vec![4, 1, 3, 2])]
+        {
+            let n_seqs = lens.len();
+            let hist = ks - 1;
+            let q_dim = nh * hk;
+            let k_dim = nhh * q_dim;
+            let v_dim = nhh * nh * hv;
+            let gate_dim = nh * hv;
+            let conv_dim = q_dim + k_dim + v_dim;
+            let total_qkvg = conv_dim + gate_dim;
+            let ab_dim = nh + nhh * nh;
+            let conv_elems = hist * conv_dim;
+            let delta_elems = nh * hk * hv;
+
+            let mut row_starts = vec![0u32; n_seqs + 1];
+            for (si, &l) in lens.iter().enumerate() {
+                row_starts[si + 1] = row_starts[si] + l as u32;
+            }
+            let total_rows = *row_starts.last().unwrap() as usize;
+
+            let conv_w = s.clone_htod(&rv(&mut rng, conv_dim * ks, 0.3)).unwrap();
+            let conv_b = s.clone_htod(&rv(&mut rng, conv_dim, 0.1)).unwrap();
+            let a_neg: Vec<f32> = (0..nh).map(|_| -0.5 - 2.0 * rng.f().abs()).collect();
+            let a_neg_dev = s.clone_htod(&a_neg).unwrap();
+            let dt_bias_dev = s.clone_htod(&rv(&mut rng, nh, 0.5)).unwrap();
+            let qkvg_host = rv(&mut rng, total_rows * total_qkvg, 0.5);
+            let ab_host = rv(&mut rng, total_rows * ab_dim, 0.5);
+            let qkvg_dev = s.clone_htod(&qkvg_host).unwrap();
+            let ab_dev = s.clone_htod(&ab_host).unwrap();
+
+            // Initial non-zero states per sequence.
+            let init_conv: Vec<Vec<f32>> = (0..n_seqs).map(|_| rv(&mut rng, conv_elems, 0.4)).collect();
+            let init_delta: Vec<Vec<f32>> = (0..n_seqs).map(|_| rv(&mut rng, delta_elems, 0.2)).collect();
+
+            // Reference: run each sequence independently 1 token at a time via `gdp_fused_tokens`.
+            let mut ref_vout = vec![0.0f32; total_rows * gate_dim];
+            let mut ref_conv: Vec<Vec<Vec<f32>>> = Vec::with_capacity(n_seqs);
+            let mut ref_delta: Vec<Vec<Vec<f32>>> = Vec::with_capacity(n_seqs);
+            for si in 0..n_seqs {
+                let cs = s.clone_htod(&init_conv[si]).unwrap();
+                let ds = s.clone_htod(&init_delta[si]).unwrap();
+                let cp = s.clone_htod(&[dev_addr_f32(&s, &cs)]).unwrap();
+                let dp = s.clone_htod(&[dev_addr_f32(&s, &ds)]).unwrap();
+                let mut c_hist = vec![init_conv[si].clone()];
+                let mut d_hist = vec![init_delta[si].clone()];
+                let r0 = row_starts[si] as usize;
+                let mut v1 = s.alloc_zeros::<f32>(gate_dim).unwrap();
+                for t in 0..lens[si] {
+                    let r = r0 + t;
+                    let q1 = s.clone_htod(&qkvg_host[r * total_qkvg..(r + 1) * total_qkvg]).unwrap();
+                    let a1 = s.clone_htod(&ab_host[r * ab_dim..(r + 1) * ab_dim]).unwrap();
+                    k.gdp_fused_tokens(
+                        &mut v1,
+                        &q1,
+                        &a1,
+                        Some(&conv_w),
+                        Some(&conv_b),
+                        &a_neg_dev,
+                        &dt_bias_dev,
+                        &cp,
+                        &dp,
+                        1,
+                        nh as u32,
+                        nhh as u32,
+                        hk as u32,
+                        hv as u32,
+                        ks as u32,
+                        Some(-20.0),
+                        false,
+                    )
+                    .unwrap();
+                    let vh = s.clone_dtoh(&v1).unwrap();
+                    ref_vout[r * gate_dim..(r + 1) * gate_dim].copy_from_slice(&vh);
+                    c_hist.push(s.clone_dtoh(&cs).unwrap());
+                    d_hist.push(s.clone_dtoh(&ds).unwrap());
+                }
+                ref_conv.push(c_hist);
+                ref_delta.push(d_hist);
+            }
+
+            // Under test: ONE `nc_gdp_verify_snap_f32` launch for all `n_seqs` packed sequences!
+            let live_conv: Vec<CudaSlice<f32>> = (0..n_seqs).map(|si| s.clone_htod(&init_conv[si]).unwrap()).collect();
+            let live_delta: Vec<CudaSlice<f32>> =
+                (0..n_seqs).map(|si| s.clone_htod(&init_delta[si]).unwrap()).collect();
+            let c_ptrs = s.clone_htod(&live_conv.iter().map(|b| dev_addr_f32(&s, b)).collect::<Vec<_>>()).unwrap();
+            let d_ptrs = s.clone_htod(&live_delta.iter().map(|b| dev_addr_f32(&s, b)).collect::<Vec<_>>()).unwrap();
+            let rs_dev = s.clone_htod(&row_starts).unwrap();
+            let mut snap_conv = s.alloc_zeros::<f32>(total_rows * conv_elems).unwrap();
+            let mut snap_delta = s.alloc_zeros::<f32>(total_rows * delta_elems).unwrap();
+            let mut got_vout = s.alloc_zeros::<f32>(total_rows * gate_dim).unwrap();
+
+            fz.launch_gdp_verify_snap(
+                &s,
+                &mut got_vout,
+                &qkvg_dev,
+                &ab_dev,
+                Some(&conv_w),
+                Some(&conv_b),
+                &a_neg_dev,
+                &dt_bias_dev,
+                &c_ptrs,
+                &d_ptrs,
+                &rs_dev,
+                Some(&mut snap_conv),
+                Some(&mut snap_delta),
+                n_seqs as u32,
+                nh as u32,
+                nhh as u32,
+                hk as u32,
+                hv as u32,
+                ks as u32,
+                Some(-20.0),
+            )
+            .unwrap();
+
+            // 1. `v_out` bit-exact across all packed rows.
+            let got_vout_h = s.clone_dtoh(&got_vout).unwrap();
+            let bad_v = got_vout_h.iter().zip(&ref_vout).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert_eq!(bad_v, 0, "nh={nh} lens={lens:?}: v_out differs in {bad_v} elements");
+
+            // 2. Final live states bit-exact (`n_keep == len_i`).
+            for si in 0..n_seqs {
+                let lc = s.clone_dtoh(&live_conv[si]).unwrap();
+                let ld = s.clone_dtoh(&live_delta[si]).unwrap();
+                assert_eq!(lc, ref_conv[si][lens[si]], "seq {si} final conv_state mismatch");
+                assert_eq!(ld, ref_delta[si][lens[si]], "seq {si} final delta_state mismatch");
+            }
+
+            // 3. Every intermediate `n_keep in 0..lens[si]` restored via `nc_copy_multi_f32` is bit-exact!
+            for si in 0..n_seqs {
+                let r0 = row_starts[si] as usize;
+                for n_keep in 0..lens[si] {
+                    let snap_row = r0 + n_keep;
+                    let dsts =
+                        s.clone_htod(&[dev_addr_f32(&s, &live_conv[si]), dev_addr_f32(&s, &live_delta[si])]).unwrap();
+                    let srcs = s
+                        .clone_htod(&[
+                            dev_addr_f32(&s, &snap_conv) + (snap_row * conv_elems * 4) as u64,
+                            dev_addr_f32(&s, &snap_delta) + (snap_row * delta_elems * 4) as u64,
+                        ])
+                        .unwrap();
+                    let clens = s.clone_htod(&[conv_elems as u32, delta_elems as u32]).unwrap();
+                    fz.launch_copy_multi(&s, &dsts, &srcs, &clens, 2).unwrap();
+                    let rc = s.clone_dtoh(&live_conv[si]).unwrap();
+                    let rd = s.clone_dtoh(&live_delta[si]).unwrap();
+                    let bad_c =
+                        rc.iter().zip(&ref_conv[si][n_keep]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    let bad_d =
+                        rd.iter().zip(&ref_delta[si][n_keep]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    assert_eq!(bad_c, 0, "seq {si} n_keep {n_keep}: conv_state differs in {bad_c} floats");
+                    assert_eq!(bad_d, 0, "seq {si} n_keep {n_keep}: delta_state differs in {bad_d} floats");
+                }
+            }
+            eprintln!("gdp_verify_snap_restore_bit_exact OK: nh={nh} lens={lens:?} (0 bit diffs)");
+        }
+
+        // Measure `nc_copy_multi_f32` restore latency at Flash-422B scale (40 GDP layers, nh_sh=5).
+        let (n_lin, c_elems, d_elems) = (40usize, 3 * 3520usize, 5 * 128 * 64usize);
+        let mut dsts_b = Vec::with_capacity(2 * n_lin);
+        let mut srcs_b = Vec::with_capacity(2 * n_lin);
+        let mut lens_b = Vec::with_capacity(2 * n_lin);
+        let mut bufs_dst = Vec::with_capacity(2 * n_lin);
+        let mut bufs_src = Vec::with_capacity(2 * n_lin);
+        for _ in 0..n_lin {
+            let dc = s.alloc_zeros::<f32>(c_elems).unwrap();
+            let sc = s.alloc_zeros::<f32>(c_elems).unwrap();
+            dsts_b.push(dev_addr_f32(&s, &dc));
+            srcs_b.push(dev_addr_f32(&s, &sc));
+            lens_b.push(c_elems as u32);
+            bufs_dst.push(dc);
+            bufs_src.push(sc);
+            let dd = s.alloc_zeros::<f32>(d_elems).unwrap();
+            let sd = s.alloc_zeros::<f32>(d_elems).unwrap();
+            dsts_b.push(dev_addr_f32(&s, &dd));
+            srcs_b.push(dev_addr_f32(&s, &sd));
+            lens_b.push(d_elems as u32);
+            bufs_dst.push(dd);
+            bufs_src.push(sd);
+        }
+        let d_dev = s.clone_htod(&dsts_b).unwrap();
+        let s_dev = s.clone_htod(&srcs_b).unwrap();
+        let l_dev = s.clone_htod(&lens_b).unwrap();
+        fz.launch_copy_multi(&s, &d_dev, &s_dev, &l_dev, (2 * n_lin) as u32).unwrap();
+        s.synchronize().unwrap();
+        let iters = 200usize;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            fz.launch_copy_multi(&s, &d_dev, &s_dev, &l_dev, (2 * n_lin) as u32).unwrap();
+        }
+        s.synchronize().unwrap();
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!("nc_copy_multi_f32 Flash-422B scale (40 GDP layers, 8.24 MB): {us:.1} us/restore");
+        drop((bufs_dst, bufs_src));
+    }
+
+    /// Build a small synthetic GPU `NemoChonkBackend` (1 GDP layer + 1 DSA Attention layer,
+    /// `hc_count = 3`, Dense FFN, `PagedKvPool`, `NcFuseK`) with deterministic weights for
+    /// end-to-end tests of `verify_batch`, zero-replay `truncate_seq`, CUDA graphs, and `forward_step_sampled`.
+    fn build_synthetic_backend(seed: u64, enable_graphs: bool) -> Option<NemoChonkBackend> {
+        if !matches!(std::panic::catch_unwind(|| cudarc::driver::CudaContext::new(0)), Ok(Ok(_))) {
+            return None;
+        }
+        let dev: usize = std::env::var("NC_TEST_GPU").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let tp = TpGroup::new(&[dev]).unwrap();
+        let s = &tp.streams[0];
+        let mut rng = Lcg(seed);
+
+        let h = 128usize;
+        let vocab = 256usize;
+        let nh = 2usize;
+        let nhh = 3usize;
+        let hk = 32usize;
+        let hv = 32usize;
+        let ks = 4usize;
+        let nqh = 4usize;
+        let nkvh = 1usize;
+        let hd = 32usize;
+        let n_ff = 256usize;
+        let hc_count = 3usize;
+        let block_size = 16usize;
+
+        let mut c = cfg(h, 0, 0, 0);
+        c.n_layers = 2;
+        c.vocab = vocab;
+        c.max_context = 256;
+        c.n_q_heads = nqh;
+        c.head_dim = hd;
+        c.kv_heads_per_layer = vec![0, nkvh];
+        c.is_swa = vec![false, false];
+        c.sparse_topk = 0;
+        c.ssm_heads = nh;
+        c.ssm_state_dim = hk;
+        c.ssm_inner_dim = nh * hv;
+        c.ssm_conv_kernel = ks;
+        c.ssm_decay_min = Some(-20.0);
+        c.hc_count = hc_count;
+        c.mtp_depth = 3;
+
+        let qw = |rng: &mut Lcg, n_in: usize, n_out: usize, sc: f32| {
+            let raw = q8(rng, n_in, n_out, sc);
+            QuantWeight::from_raw_slice(GgmlType::Q8_0, &raw, n_in, n_out, s, IsqMode::None).unwrap()
+        };
+        let rv = |rng: &mut Lcg, n: usize, sc: f32| (0..n).map(|_| rng.f() * sc).collect::<Vec<f32>>();
+        let nw =
+            |rng: &mut Lcg, n: usize| s.clone_htod(&(0..n).map(|_| 1.0 + 0.1 * rng.f()).collect::<Vec<_>>()).unwrap();
+
+        let mk_hc = |rng: &mut Lcg| WideConn {
+            read: vec![0.7, 0.2, 0.1],
+            mix: vec![
+                0.9,
+                0.05 * rng.f(),
+                0.05 * rng.f(),
+                0.05 * rng.f(),
+                0.9,
+                0.05 * rng.f(),
+                0.05 * rng.f(),
+                0.05 * rng.f(),
+                0.9,
+            ],
+            write: vec![0.8, 0.15, 0.05],
+        };
+
+        let q_dim = nh * hk;
+        let k_dim = nhh * q_dim;
+        let v_dim = nhh * nh * hv;
+        let gate_dim = nh * hv;
+        let conv_dim = q_dim + k_dim + v_dim;
+        let total_qkvg = conv_dim + gate_dim;
+        let ab_dim = nh + nhh * nh;
+
+        let l0 = NcLayer {
+            hc_attn: mk_hc(&mut rng),
+            mixer_norm: nw(&mut rng, h),
+            mixer: NcMixer::Gdp {
+                linear_slot: 0,
+                nh_sh: nh,
+                num_hh: nhh,
+                head_k: hk,
+                head_v: hv,
+                wqkv_gate: qw(&mut rng, h, total_qkvg, 0.05),
+                w_ab: qw(&mut rng, h, ab_dim, 0.05),
+                conv_w: Some(s.clone_htod(&rv(&mut rng, conv_dim * ks, 0.2)).unwrap()),
+                conv_b: Some(s.clone_htod(&rv(&mut rng, conv_dim, 0.05)).unwrap()),
+                a_neg_exp_dev: s.clone_htod(&[-1.2f32, -0.8]).unwrap(),
+                dt_bias_dev: s.clone_htod(&[0.1f32, -0.2]).unwrap(),
+                ssm_norm: Some(nw(&mut rng, hv)),
+                wo: qw(&mut rng, gate_dim, h, 0.05),
+            },
+            hc_ffn: mk_hc(&mut rng),
+            ffn_norm: Some(nw(&mut rng, h)),
+            ffn: NcFfn::Dense {
+                gate: None,
+                up: qw(&mut rng, h, n_ff, 0.05),
+                down: qw(&mut rng, n_ff, h, 0.05),
+                act_kind: 2,
+            },
+        };
+        let l1 = NcLayer {
+            hc_attn: mk_hc(&mut rng),
+            mixer_norm: nw(&mut rng, h),
+            mixer: NcMixer::Attention {
+                attn_slot: 0,
+                nqh_sh: nqh,
+                nkvh_sh: nkvh,
+                wq: qw(&mut rng, h, nqh * hd, 0.05),
+                wk: qw(&mut rng, h, nkvh * hd, 0.05),
+                wv: qw(&mut rng, h, nkvh * hd, 0.05),
+                wo: qw(&mut rng, nqh * hd, h, 0.05),
+                q_norm: Some(nw(&mut rng, hd)),
+                k_norm: Some(nw(&mut rng, hd)),
+                indexer: None,
+            },
+            hc_ffn: mk_hc(&mut rng),
+            ffn_norm: Some(nw(&mut rng, h)),
+            ffn: NcFfn::Dense {
+                gate: None,
+                up: qw(&mut rng, h, n_ff, 0.05),
+                down: qw(&mut rng, n_ff, h, 0.05),
+                act_kind: 2,
+            },
+        };
+        let layers_0 = vec![l0, l1];
+        let token_embd = vec![qw(&mut rng, h, vocab, 0.1)];
+        let output = vec![qw(&mut rng, h, vocab, 0.1)];
+        let output_norm = vec![nw(&mut rng, h)];
+        let ones_head_v = vec![s.clone_htod(&vec![1.0f32; hv]).unwrap()];
+        let kv_dims = vec![nkvh * hd];
+        let kv_pools = vec![PagedKvPool::allocate(s, 64, block_size, kv_dims.clone(), KvDtype::F16).unwrap()];
+        let ws = vec![NcGpuWorkspace::allocate(s, &c, &layers_0, 1, vocab, 1, MAX_WS_TOKENS, false).unwrap()];
+        let ws_o_cells = vec![SyncCell::new(s.alloc_zeros::<f32>(MAX_WS_TOKENS * h).unwrap())];
+        let ws_d_cells = vec![SyncCell::new(s.alloc_zeros::<f32>(MAX_WS_TOKENS * h).unwrap())];
+        let ws_lat_cells = vec![SyncCell::new(s.alloc_zeros::<f32>(MAX_WS_TOKENS * 2 * h).unwrap())];
+
+        let mut backend = NemoChonkBackend {
+            cfg: c,
+            tp,
+            world: 1,
+            vocab_sh: vocab,
+            kv_dtype: KvDtype::F16,
+            kv_block_size: block_size,
+            kv_dims,
+            n_idx_layers: 0,
+            pending_kv_opts: None,
+            img_break_emb: None,
+            token_embd,
+            embd_idx: vec![0],
+            layers: vec![layers_0],
+            hc_head_read: vec![0.6, 0.25, 0.15],
+            output_norm,
+            output,
+            ones_head_v,
+            kv_pools,
+            dsa_idx_pools: vec![vec![]],
+            ws,
+            ws_o_cells,
+            ws_d_cells,
+            ws_lat_cells,
+            pf_cap: 0,
+            pf_ws: Vec::new(),
+            pf_o_cells: Vec::new(),
+            pf_d_cells: Vec::new(),
+            pf_lat_cells: Vec::new(),
+            linear_conv_dims: vec![conv_dim],
+            linear_state_elems: vec![nh * hk * hv],
+            seq_states: HashMap::new(),
+            saved_gpu_states: HashMap::new(),
+            pending_verify: HashMap::new(),
+            verify_epoch: 0,
+            fallback_tables: HashMap::new(),
+            next_fallback_block: 0,
+            mtp_hiddens: HashMap::new(),
+            mtp_states: HashMap::new(),
+            mtp_accept_hist: MtpAcceptHist::default(),
+            mtp_last_draft: HashMap::new(),
+            vision: None,
+            mtp: None,
+        };
+        backend.configure_runtime(enable_graphs, "spin").unwrap();
+        Some(backend)
+    }
+
+    /// End-to-end test: `verify_batch` (`B = 4` mixed draft lengths `[4, 1, 4, 3]` + `B = 2`
+    /// with CUDA graph warm -> capture -> replay!) + zero-replay `truncate_seq` matches
+    /// per-sequence single-token `forward` on both logits and post-truncate GDP states!
+    #[test]
+    fn batched_verify_end_to_end_matches_single_token_decode() {
+        let Some(mut b_ref) = build_synthetic_backend(0x7777, false) else {
+            eprintln!("no CUDA device; skipping");
+            return;
+        };
+        let mut b_test = build_synthetic_backend(0x7777, true).unwrap();
+
+        // Prefill 4 sequences with distinct prompt lengths & block tables.
+        let prompts: [(SeqId, Vec<u32>, Vec<u32>); 4] = [
+            (10, vec![1, 5, 9], vec![0, 1]),
+            (11, vec![2, 6, 10, 14, 18], vec![2, 3]),
+            (12, vec![3, 7], vec![4, 5]),
+            (13, vec![4, 8, 12, 16], vec![6, 7]),
+        ];
+        for (seq, toks, bt) in &prompts {
+            let it = ForwardItem {
+                seq: *seq,
+                tokens: toks.clone(),
+                start_pos: 0,
+                block_table: bt.clone(),
+                need_logits: true,
+                embed_overrides: vec![],
+            };
+            let _ = b_ref.forward(std::slice::from_ref(&it)).unwrap();
+            let _ = b_test.forward(std::slice::from_ref(&it)).unwrap();
+        }
+
+        // Batched verify: mixed draft lengths [4, 1, 4, 3], mixed n_keep [2, 1, 3, 2].
+        let v_toks: [Vec<u32>; 4] = [vec![20, 21, 22, 23], vec![30], vec![40, 41, 42, 43], vec![50, 51, 52]];
+        let n_keeps = [2usize, 1, 3, 2];
+        let v_items: Vec<ForwardItem> = prompts
+            .iter()
+            .zip(&v_toks)
+            .map(|((seq, p, bt), vt)| ForwardItem {
+                seq: *seq,
+                tokens: vt.clone(),
+                start_pos: p.len(),
+                block_table: bt.clone(),
+                need_logits: true,
+                embed_overrides: vec![],
+            })
+            .collect();
+
+        // Reference: decode each sequence's `n_keep` tokens 1 token at a time.
+        let mut ref_logits: Vec<Vec<Vec<f32>>> = Vec::new();
+        for (i, ((seq, p, bt), vt)) in prompts.iter().zip(&v_toks).enumerate() {
+            let mut seq_rows = Vec::new();
+            for (t, &tok) in vt.iter().take(n_keeps[i]).enumerate() {
+                let r = b_ref
+                    .forward(&[ForwardItem {
+                        seq: *seq,
+                        tokens: vec![tok],
+                        start_pos: p.len() + t,
+                        block_table: bt.clone(),
+                        need_logits: true,
+                        embed_overrides: vec![],
+                    }])
+                    .unwrap();
+                seq_rows.push(r.into_iter().next().unwrap());
+            }
+            ref_logits.push(seq_rows);
+        }
+
+        // Under test: ONE `verify_batch` + zero-replay `truncate_seq` for each sequence!
+        let got_batch = b_test.verify_batch(&v_items, false).unwrap();
+        assert_eq!(got_batch.len(), 4);
+        assert!(b_test.saved_gpu_states.is_empty(), "VerifySnap must not allocate legacy saved_gpu_states");
+        for (i, (rows, ref_rows)) in got_batch.iter().zip(&ref_logits).enumerate() {
+            assert_eq!(rows.len(), v_toks[i].len());
+            for (t, ref_r) in ref_rows.iter().enumerate() {
+                let StepLogits::Full(got_r) = &rows[t] else { panic!("expected Full logits") };
+                let d = got_r.iter().zip(ref_r).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                assert!(d < 5e-3, "seq {i} row {t} verify_batch logit diff {d}");
+            }
+        }
+        for (i, (seq, p, _)) in prompts.iter().enumerate() {
+            b_test.truncate_seq(*seq, p.len() + n_keeps[i]);
+        }
+        assert!(b_test.saved_gpu_states.is_empty(), "zero-replay truncate_seq must not touch saved_gpu_states");
+
+        // Follow-up single-token decode after zero-replay truncate MUST match reference!
+        for step in 0..2usize {
+            let follow_tok = 80u32 + step as u32;
+            for (i, (seq, p, bt)) in prompts.iter().enumerate() {
+                let pos = p.len() + n_keeps[i] + step;
+                let it = ForwardItem {
+                    seq: *seq,
+                    tokens: vec![follow_tok + i as u32],
+                    start_pos: pos,
+                    block_table: bt.clone(),
+                    need_logits: true,
+                    embed_overrides: vec![],
+                };
+                let r_ref = b_ref.forward(std::slice::from_ref(&it)).unwrap().pop().unwrap();
+                let r_got = b_test.forward(std::slice::from_ref(&it)).unwrap().pop().unwrap();
+                let d = r_got.iter().zip(&r_ref).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                assert!(d < 5e-3, "post-truncate follow step {step} seq {i} logit diff {d}");
+            }
+        }
+
+        // Now exercise `B = 2` CUDA-graphed `verify_batch` across 3 rounds (warm -> capture -> replay!).
+        for round in 0..3usize {
+            let base =
+                [prompts[0].1.len() + n_keeps[0] + 2 + round * 2, prompts[2].1.len() + n_keeps[2] + 2 + round * 2];
+            let items2 = vec![
+                ForwardItem {
+                    seq: 10,
+                    tokens: vec![100 + round as u32, 110 + round as u32, 120, 130],
+                    start_pos: base[0],
+                    block_table: prompts[0].2.clone(),
+                    need_logits: true,
+                    embed_overrides: vec![],
+                },
+                ForwardItem {
+                    seq: 12,
+                    tokens: vec![140 + round as u32, 150 + round as u32, 160, 170],
+                    start_pos: base[1],
+                    block_table: prompts[2].2.clone(),
+                    need_logits: true,
+                    embed_overrides: vec![],
+                },
+            ];
+            let got2 = b_test.verify_batch(&items2, false).unwrap();
+            for (k_i, it) in items2.iter().enumerate() {
+                for t in 0..2 {
+                    let r_ref = b_ref
+                        .forward(&[ForwardItem {
+                            seq: it.seq,
+                            tokens: vec![it.tokens[t]],
+                            start_pos: it.start_pos + t,
+                            block_table: it.block_table.clone(),
+                            need_logits: true,
+                            embed_overrides: vec![],
+                        }])
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+                    let StepLogits::Full(r_got) = &got2[k_i][t] else { panic!("expected Full") };
+                    let d = r_got.iter().zip(&r_ref).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                    assert!(d < 5e-3, "graphed B=2 round {round} seq_idx {k_i} t {t}: diff {d}");
+                }
+                b_test.truncate_seq(it.seq, it.start_pos + 2);
+            }
+        }
+        let n_graphs = b_test.ws[0].graph.as_ref().map_or(0, |g| g.batch_graphs.len());
+        assert!(n_graphs >= 1, "expected B=2 VerifySnap CUDA graph to be captured");
+
+        // Also test single-seq `B = 1` `verify_draft` & `verify_draft_greedy` across every
+        // `n_keep in [0, 1, 2, 3, 4]` (zero replay on every partial/rollback case!).
+        let mut cur_pos = prompts[1].1.len() + n_keeps[1] + 2;
+        for n_keep in [0usize, 1, 2, 3, 4] {
+            let vtoks = [180u32 + n_keep as u32, 185, 190, 195];
+            let got_g = b_test.verify_draft_greedy(11, cur_pos, &vtoks, &prompts[1].2).unwrap();
+            assert_eq!(got_g.len(), 4);
+            for t in 0..n_keep {
+                let r_ref = b_ref
+                    .forward(&[ForwardItem {
+                        seq: 11,
+                        tokens: vec![vtoks[t]],
+                        start_pos: cur_pos + t,
+                        block_table: prompts[1].2.clone(),
+                        need_logits: true,
+                        embed_overrides: vec![],
+                    }])
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                let argmax_ref = r_ref.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0 as u32;
+                assert_eq!(got_g[t], argmax_ref, "B=1 verify_draft_greedy n_keep={n_keep} t={t}");
+            }
+            b_test.truncate_seq(11, cur_pos + n_keep);
+            cur_pos += n_keep;
+            // Verify follow-up token matches reference after `truncate_seq(cur_pos)`.
+            let probe = ForwardItem {
+                seq: 11,
+                tokens: vec![200 + n_keep as u32],
+                start_pos: cur_pos,
+                block_table: prompts[1].2.clone(),
+                need_logits: true,
+                embed_overrides: vec![],
+            };
+            let r_ref = b_ref.forward(std::slice::from_ref(&probe)).unwrap().pop().unwrap();
+            let r_got = b_test.forward(std::slice::from_ref(&probe)).unwrap().pop().unwrap();
+            let d = r_got.iter().zip(&r_ref).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(d < 5e-3, "B=1 post-truncate n_keep={n_keep} probe diff {d}");
+            cur_pos += 1;
+        }
+        assert!(b_test.saved_gpu_states.is_empty(), "B=1 VerifySnap must never fall back to legacy replay");
+        eprintln!("batched_verify_end_to_end OK (captured {n_graphs} batch verify graph(s), B=1/2/4 zero replay)");
+    }
+
+    /// TP-sharded GPU sampling (`run_device_sample_head` + `merge_sampled_shards` + `forward_step_sampled`):
+    /// matches full-logits CPU `reference_candidates`, exact argmax, exact rank-salted Gumbel-max
+    /// distribution across 4 shards, selective fallback for unproven rows, and end-to-end `B=1` / `B=3`.
+    #[test]
+    fn tp_sharded_device_sample_matches_full_logits() {
+        let ctx = match std::panic::catch_unwind(|| cudarc::driver::CudaContext::new(0)) {
+            Ok(Ok(c)) => c,
+            _ => {
+                eprintln!("no CUDA device; skipping");
+                return;
+            }
+        };
+        let k = Kernels::load(&ctx).unwrap();
+        if !k.has_sample_candidates() {
+            eprintln!("sample_candidates_f32 missing from PTX; skipping");
+            return;
+        }
+        let s = k.stream().clone();
+
+        // 1. Multi-shard reduction & merge (world = 4, vocab_sh = 4096 -> vocab = 16384, B = 4 rows).
+        let world = 4usize;
+        let vocab_sh = 4096usize;
+        let vocab = world * vocab_sh;
+        let b_n = 4usize;
+        let mut rng = Lcg(0x9876_5432);
+        let mut full_logits = vec![vec![0.0f32; vocab]; b_n];
+        for bi in 0..b_n {
+            for j in 0..vocab {
+                full_logits[bi][j] = if bi == 3 {
+                    // Row 3: flat distribution -> forces `plan` fallback (`need_full`!).
+                    -0.001 * (j as f32)
+                } else {
+                    -6.0 + 3.0 * rng.f()
+                };
+            }
+            if bi < 3 {
+                // Plant distinct peaks spread across all 4 shards!
+                for p in 0..32usize {
+                    let gid = ((p * 7 + bi * 13) % world) * vocab_sh + (p * 97 + bi * 31) % vocab_sh;
+                    full_logits[bi][gid] = 8.0 - 0.15 * (p as f32);
+                }
+            }
+        }
+
+        let mut srng = tllm_core::sampler::Rng::new(42);
+        let params = [
+            tllm_core::sampler::SamplingParams { temperature: 0.0, ..Default::default() }, // row 0: greedy
+            tllm_core::sampler::SamplingParams { temperature: 0.8, ..Default::default() }, // row 1: unfiltered Gumbel
+            tllm_core::sampler::SamplingParams {
+                temperature: 0.7,
+                top_k: 20,
+                top_p: 0.9,
+                min_p: 0.05,
+                ..Default::default()
+            }, // row 2: filtered prefix
+            tllm_core::sampler::SamplingParams { temperature: 1.0, top_p: 0.95, ..Default::default() }, // row 3: flat -> fallback
+        ];
+        let fast_greedy = [true, false, false, false];
+        let sampling: Vec<Option<DeviceSampling>> =
+            params.iter().map(|p| DeviceSampling::for_params(p, &mut srng)).collect();
+        let inv_t: Vec<f32> = sampling.iter().map(|sp| sp.map_or(1.0, |r| r.inv_temperature())).collect();
+        let seeds: Vec<u64> = sampling.iter().map(|sp| sp.map_or(0, |r| r.seed)).collect();
+
+        let c = cfg(128, 0, 0, 0);
+        let mut ws = NcGpuWorkspace::allocate(&s, &c, &[], world, vocab_sh, 0, MAX_WS_TOKENS, false).unwrap();
+        let mut shards = Vec::with_capacity(world);
+        for gi in 0..world {
+            let mut sh_buf = Vec::with_capacity(b_n * vocab_sh);
+            for row in &full_logits {
+                sh_buf.extend_from_slice(&row[gi * vocab_sh..(gi + 1) * vocab_sh]);
+            }
+            s.memcpy_htod(&sh_buf, &mut ws.logits.slice_mut(0..b_n * vocab_sh)).unwrap();
+            let res = run_device_sample_head(&k, &s, &mut ws, gi, b_n, vocab_sh, &inv_t, &seeds, 128).unwrap();
+            shards.push(WorkerHeadOut::SampledShard(res));
+        }
+
+        let (outs, need_full) = merge_sampled_shards(shards, &fast_greedy, &sampling, &inv_t);
+        // Row 0: exact greedy argmax across all 4 shards.
+        let ref_argmax0 =
+            full_logits[0].iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0 as u32;
+        assert!(matches!(outs[0], Some(StepOutput::Logits(StepLogits::GreedyToken(t))) if t == ref_argmax0));
+        // Row 1 & 2: proven on device (`Candidates`), exact top-20 prefix & normalizers vs CPU reference.
+        for bi in [1usize, 2] {
+            let Some(StepOutput::Candidates(cand)) = &outs[bi] else {
+                panic!("row {bi} should be served by device candidates");
+            };
+            let ref_c = tllm_core::device_sample::reference_candidates(&full_logits[bi], inv_t[bi], 32, |_| 0.0);
+            assert!((cand.max - ref_c.max).abs() < 1e-5, "row {bi} max mismatch");
+            assert!((cand.sum_exp_t - ref_c.sum_exp_t).abs() / ref_c.sum_exp_t < 1e-3, "row {bi} sum_exp_t mismatch");
+            assert!((cand.sum_exp_1 - ref_c.sum_exp_1).abs() / ref_c.sum_exp_1 < 1e-3, "row {bi} sum_exp_1 mismatch");
+            assert!(cand.ids.len() >= 20, "row {bi} prefix too short: {}", cand.ids.len());
+            assert_eq!(&cand.ids[..20], &ref_c.ids[..20], "row {bi} top-20 ids mismatch");
+            assert_eq!(&cand.logits[..20], &ref_c.logits[..20], "row {bi} top-20 logits mismatch");
+        }
+        // Row 3: flat distribution must trigger fallback (`need_full == [3]`).
+        assert_eq!(need_full, vec![3]);
+
+        // 2. Statistical check: multi-shard Gumbel-max (4 shards x 4 tokens = 16 vocab, 4000 draws)
+        // matches exact softmax(l / T), proving rank-salted seeds are i.i.d. across TP shards!
+        let sm_vocab_sh = 4usize;
+        let sm_vocab = world * sm_vocab_sh;
+        let sm_logits: Vec<f32> = (0..sm_vocab).map(|j| 0.4 * ((j as f32) - 7.5).cos() + 0.1 * (j as f32)).collect();
+        let temp = 0.9f32;
+        let inv_temp = 1.0 / temp;
+        let sm_max = sm_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let sm_exps: Vec<f64> = sm_logits.iter().map(|&l| (((l - sm_max) * inv_temp) as f64).exp()).collect();
+        let sm_tot: f64 = sm_exps.iter().sum();
+        let sm_probs: Vec<f64> = sm_exps.iter().map(|e| e / sm_tot).collect();
+
+        let draws = 4000usize;
+        let batch = 64usize;
+        let mut counts = vec![0u64; sm_vocab];
+        let mut ws_sm = NcGpuWorkspace::allocate(&s, &c, &[], world, sm_vocab_sh, 0, MAX_WS_TOKENS, false).unwrap();
+        let inv_t_b = vec![inv_temp; batch];
+        let mut draw_rng = tllm_core::sampler::Rng::new(0xdead_beef);
+        let mut done = 0usize;
+        while done < draws {
+            let n = (draws - done).min(batch);
+            let seeds_b: Vec<u64> = (0..n).map(|_| draw_rng.next_u64()).collect();
+            let mut sh_outs = Vec::with_capacity(world);
+            for gi in 0..world {
+                let mut tiled = Vec::with_capacity(n * sm_vocab_sh);
+                for _ in 0..n {
+                    tiled.extend_from_slice(&sm_logits[gi * sm_vocab_sh..(gi + 1) * sm_vocab_sh]);
+                }
+                s.memcpy_htod(&tiled, &mut ws_sm.logits.slice_mut(0..n * sm_vocab_sh)).unwrap();
+                sh_outs.push(
+                    run_device_sample_head(&k, &s, &mut ws_sm, gi, n, sm_vocab_sh, &inv_t_b[..n], &seeds_b, 4).unwrap(),
+                );
+            }
+            for bi in 0..n {
+                let r_sh: Vec<SampleCandidates> = (0..world).map(|gi| sh_outs[gi][bi].0.clone()).collect();
+                let r_sc: Vec<f32> = (0..world).map(|gi| sh_outs[gi][bi].1).collect();
+                let merged = merge_shards(&r_sh, &r_sc, inv_temp);
+                counts[merged.gumbel_token as usize] += 1;
+            }
+            done += n;
+        }
+        let chi2: f64 = counts
+            .iter()
+            .zip(&sm_probs)
+            .map(|(&o, &p)| {
+                let e = p * draws as f64;
+                (o as f64 - e).powi(2) / e
+            })
+            .sum();
+        assert!(chi2 < 45.0, "multi-shard Gumbel chi2 too large: {chi2:.1} (dof=15)");
+
+        // 3. End-to-end `forward_step_sampled` on `NemoChonkBackend` for `B = 1` and `B = 3`.
+        let mut be = build_synthetic_backend(0x4321, true).unwrap();
+        assert!(be.device_sampling());
+        for seq in 0..3u64 {
+            let _ = be
+                .forward(&[ForwardItem {
+                    seq,
+                    tokens: vec![1 + seq as u32, 2 + seq as u32],
+                    start_pos: 0,
+                    block_table: vec![seq as u32],
+                    need_logits: true,
+                    embed_overrides: vec![],
+                }])
+                .unwrap();
+        }
+        let sp_gumbel = DeviceSampling::for_params(
+            &tllm_core::sampler::SamplingParams { temperature: 0.7, top_p: 0.9, ..Default::default() },
+            &mut srng,
+        );
+        let out1 = be
+            .forward_step_sampled(
+                &[ForwardItem {
+                    seq: 0,
+                    tokens: vec![10],
+                    start_pos: 2,
+                    block_table: vec![0],
+                    need_logits: true,
+                    embed_overrides: vec![],
+                }],
+                &[false],
+                &[sp_gumbel],
+            )
+            .unwrap();
+        assert_eq!(out1.len(), 1);
+        assert!(matches!(out1[0], StepOutput::Candidates(_)));
+
+        let items3: Vec<ForwardItem> = (0..3u64)
+            .map(|seq| ForwardItem {
+                seq,
+                tokens: vec![20 + seq as u32],
+                start_pos: if seq == 0 { 3 } else { 2 },
+                block_table: vec![seq as u32],
+                need_logits: true,
+                embed_overrides: vec![],
+            })
+            .collect();
+        let out3 = be.forward_step_sampled(&items3, &[true, false, false], &[None, sp_gumbel, None]).unwrap();
+        assert_eq!(out3.len(), 3);
+        assert!(matches!(out3[0], StepOutput::Logits(StepLogits::GreedyToken(_))));
+        assert!(matches!(out3[1], StepOutput::Candidates(_)));
+        assert!(matches!(out3[2], StepOutput::Logits(StepLogits::Full(ref v)) if v.len() == 256));
+        eprintln!("tp_sharded_device_sample_matches_full_logits OK (4-shard chi2={chi2:.1}, B=1 & B=3 E2E passed)");
     }
 }
