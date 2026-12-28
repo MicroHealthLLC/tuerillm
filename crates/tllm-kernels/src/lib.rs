@@ -56,6 +56,8 @@ mod kernels {
 
     /// Gemma 4 decode kernels (`gemma_k_*`: FlashInfer-style split-KV decode attention, ...).
     mod gemma_k;
+    /// Multi-row `Q8_0` GEMV for speculative verify / draft rows (`glim_mmvq_*`, llama.cpp mmvq port).
+    mod glim_mmvq;
     /// Grouped MoE expert GEMV for multi-user decode (llama.cpp `mmvq` ids + vLLM `moe_align`).
     mod moe_grouped;
     /// Device-resident cross-rank greedy pick for the `NemoChonk` MTP draft chain (`nc_mtp_*`).

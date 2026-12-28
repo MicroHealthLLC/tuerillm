@@ -1,0 +1,666 @@
+//! Multi-row, multi-column `Q8_0` x `ActQ8` GEMV for the speculative-verify / draft regime
+//! (`2 <= m <= 16` activation rows): `y[r, o] = sum_k x[r, k] * W[o, k]` (`glim_mmvq_m{M}_r{R}`).
+//!
+//! Port of llama.cpp `ggml/src/ggml-cuda/mmvq.cu` (`mul_mat_vec_q<type, ncols_dst,
+//! rows_per_cuda_block>`): one weight read serves all `ncols_dst` activation columns and each
+//! warp owns several output rows (`rows_per_cuda_block`), so every activation value pulled into
+//! registers is reused across those rows. On top of the `gemv_q8_0_v4` streaming structure
+//! (coalesced 16-byte weight loads into a per-row shared-memory slice, prefetched one 32-block
+//! chunk ahead) the activation chunk is staged ONCE per CTA in shared memory as 9-word records
+//! (`f32 d, 8 x int8x4`, odd word stride -> conflict-free lane reads). Why: `gemv_q8_0_v4_m16`
+//! has lane `l` read `ActQ8` block `l` straight from global at a 40-byte stride, i.e. ~10 L1
+//! wavefronts per load instruction x 5 loads x 16 rows per weight block, which is L1-bound at
+//! `m = 16` (measured ~3-4x the DRAM floor on RTX A5000 for Glimmer's TP4 shards; the speculative
+//! verify of 16 rows cost 2x a 1-row step).
+//!
+//! Bit-exactness: per output element the arithmetic is IDENTICAL to `gemv_q8_0_v4` (lane `l`
+//! accumulates blocks `l, l + 32, ...` as `acc += (dw * dx) * (float)dot_i32`, `.rn` ops, then
+//! the same xor-butterfly warp sum), so a verify row produces the same bits as the `m = 1`
+//! decode of that token: greedy speculative decoding stays token-identical to plain decode.
+//!
+//! Launch: `block = (256, 1, 1)` (8 warps x `R` rows), `grid = (ceil(n_out / (8 R)), 1, 1)`,
+//! static smem. `x_act` is `[m][n_in / 32]` `ActQ8` blocks (40 B: f32 scale, i32 sum, 32 int8);
+//! `y` is `[m][n_out]`. Preconditions (host): `n_in % 32 == 0`, `w` 16-byte aligned with
+//! `n_out * n_in / 32 * 34` readable bytes, `1 <= m <= M`.
+
+// `gm_unroll!` emits constant-index arms that are dead for small `M` / `R` (guarded by `if i < lim`).
+#![allow(unconditional_panic)]
+
+use core::arch::nvptx::*;
+
+const CHUNK_BLOCKS: usize = 32;
+/// Per-row weight smem slice: one 32-block chunk (1088 B) + up to 14 B row misalignment, rounded.
+const SLICE_BYTES: usize = 1104;
+const WARPS: usize = 8;
+/// `ActQ8` block as staged in smem: `d` + 8 quant words (the `sum` word is not needed for `Q8_0`).
+const XREC_WORDS: usize = 9;
+const XCHUNK_BYTES_PER_ROW: usize = CHUNK_BLOCKS * XREC_WORDS * 4; // 1152
+
+macro_rules! gm_unroll {
+    ($i:ident < $lim:expr => $body:block) => {
+        gm_unroll!(@go $i, $lim, $body; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)
+    };
+    (@go $i:ident, $lim:expr, $body:block; $($n:literal)*) => {
+        $( { let $i: usize = $n; if $i < $lim $body } )*
+    };
+}
+
+#[inline(always)]
+unsafe fn ld_global_nc_v4(p: *const u8) -> [u32; 4] {
+    let (r0, r1, r2, r3): (u32, u32, u32, u32);
+    core::arch::asm!(
+        "ld.global.nc.v4.b32 {{{r0},{r1},{r2},{r3}}}, [{p}];",
+        r0 = out(reg32) r0, r1 = out(reg32) r1, r2 = out(reg32) r2, r3 = out(reg32) r3,
+        p = in(reg64) p,
+        options(readonly, nostack),
+    );
+    [r0, r1, r2, r3]
+}
+
+#[inline(always)]
+unsafe fn ld_global_nc_u32(p: *const u8) -> u32 {
+    let r: u32;
+    core::arch::asm!("ld.global.nc.b32 {r}, [{p}];", r = out(reg32) r, p = in(reg64) p, options(readonly, nostack));
+    r
+}
+
+#[inline(always)]
+unsafe fn st_shared_v4(addr: u32, v: [u32; 4]) {
+    core::arch::asm!(
+        "st.shared.v4.b32 [{a}], {{{x},{y},{z},{w}}};",
+        a = in(reg32) addr,
+        x = in(reg32) v[0], y = in(reg32) v[1], z = in(reg32) v[2], w = in(reg32) v[3],
+        options(nostack),
+    );
+}
+
+#[inline(always)]
+unsafe fn st_shared_u32(addr: u32, v: u32) {
+    core::arch::asm!("st.shared.b32 [{a}], {v};", a = in(reg32) addr, v = in(reg32) v, options(nostack));
+}
+
+#[inline(always)]
+unsafe fn ld_shared_u32(addr: u32) -> u32 {
+    let r: u32;
+    core::arch::asm!("ld.shared.b32 {r}, [{a}];", r = out(reg32) r, a = in(reg32) addr, options(readonly, nostack));
+    r
+}
+
+/// 4 bytes at a 2-byte-aligned shared address (two `ld.shared.u16` + `bfi`).
+#[inline(always)]
+unsafe fn ld_shared_u32_b2(addr: u32) -> u32 {
+    let out: u32;
+    core::arch::asm!(
+        "{{ .reg .b32 %lo, %hi; ld.shared.u16 %lo, [{a}]; ld.shared.u16 %hi, [{a}+2]; bfi.b32 {o}, %hi, %lo, 16, 16; }}",
+        o = out(reg32) out,
+        a = in(reg32) addr,
+        options(readonly, nostack),
+    );
+    out
+}
+
+/// f16 at a 2-byte-aligned shared address, widened to f32.
+#[inline(always)]
+unsafe fn ld_shared_f16_as_f32(addr: u32) -> f32 {
+    let bits: u32;
+    core::arch::asm!(
+        "{{ .reg .b16 %h; .reg .f32 %f; ld.shared.b16 %h, [{a}]; cvt.f32.f16 %f, %h; mov.b32 {o}, %f; }}",
+        o = out(reg32) bits,
+        a = in(reg32) addr,
+        options(readonly, nostack),
+    );
+    f32::from_bits(bits)
+}
+
+#[inline(always)]
+unsafe fn dp4a(a: u32, b: u32, c: i32) -> i32 {
+    let out: i32;
+    core::arch::asm!("dp4a.s32.s32 {d}, {a}, {b}, {c};", d = out(reg32) out, a = in(reg32) a, b = in(reg32) b, c = in(reg32) c);
+    out
+}
+
+/// Same xor butterfly (16, 8, 4, 2, 1) as `gemv_v4::warp_sum` (bit-identical reduction order).
+#[inline(always)]
+unsafe fn warp_sum(v: f32) -> f32 {
+    let mut acc = v;
+    let mut off = 16u32;
+    while off > 0 {
+        let o: u32;
+        core::arch::asm!(
+            "shfl.sync.bfly.b32 {o}, {a}, {d}, 0x1f, 0xffffffff;",
+            o = out(reg32) o,
+            a = in(reg32) acc.to_bits(),
+            d = in(reg32) off,
+        );
+        acc += f32::from_bits(o);
+        off >>= 1;
+    }
+    acc
+}
+
+#[inline(always)]
+unsafe fn syncwarp() {
+    core::arch::asm!("bar.warp.sync 0xffffffff;", options(nostack));
+}
+
+#[inline(always)]
+unsafe fn ld_global_nc_v4_bounded(w: *const u8, byte_off: usize, w_end: usize) -> [u32; 4] {
+    if byte_off + 16 <= w_end {
+        ld_global_nc_v4(w.add(byte_off))
+    } else if byte_off < w_end {
+        let mut tmp = [0u32; 4];
+        let mut b = 0usize;
+        while b < 16 && byte_off + b < w_end {
+            tmp[b >> 2] |= (*w.add(byte_off + b) as u32) << ((b & 3) * 8);
+            b += 1;
+        }
+        tmp
+    } else {
+        [0; 4]
+    }
+}
+
+/// Words of the activation chunk each thread stages: `ceil(M * 32 * 9 / 256)`.
+const fn x_per_thread(m: usize) -> usize {
+    (m * CHUNK_BLOCKS * XREC_WORDS).div_ceil(WARPS * 32)
+}
+
+/// Load this thread's share of activation chunk `c0` (`nb` blocks) into registers.
+#[inline(always)]
+unsafe fn x_load<const M: usize, const XP: usize>(
+    x_act: *const u8,
+    tid: usize,
+    m: usize,
+    nblk: usize,
+    c0: usize,
+    nb: usize,
+) -> [u32; XP] {
+    let mut v = [0u32; XP];
+    gm_unroll!(j < XP => {
+        let i = tid + j * WARPS * 32;
+        let tok = i / (CHUNK_BLOCKS * XREC_WORDS);
+        let rem = i - tok * (CHUNK_BLOCKS * XREC_WORDS);
+        let blk = rem / XREC_WORDS;
+        let wd = rem - blk * XREC_WORDS;
+        if tok < m && blk < nb {
+            // word 0 = f32 scale (byte 0); words 1..9 = quants (bytes 8..40); byte 4 = sum (skipped)
+            let byte = if wd == 0 { 0 } else { 4 + wd * 4 };
+            v[j] = ld_global_nc_u32(x_act.add((tok * nblk + c0 + blk) * 40 + byte));
+        }
+    });
+    v
+}
+
+#[inline(always)]
+unsafe fn x_store<const M: usize, const XP: usize>(xs: u32, tid: usize, v: &[u32; XP]) {
+    gm_unroll!(j < XP => {
+        let i = tid + j * WARPS * 32;
+        if i < M * CHUNK_BLOCKS * XREC_WORDS {
+            st_shared_u32(xs + (i * 4) as u32, v[j]);
+        }
+    });
+}
+
+#[inline(always)]
+unsafe fn glim_mmvq_body<const M: usize, const R: usize, const XP: usize>(
+    smem: u32,
+    y: *mut f32,
+    w: *const u8,
+    x_act: *const u8,
+    m: u32,
+    n_in: u32,
+    n_out: u32,
+) {
+    let tid = _thread_idx_x() as usize;
+    let warp = tid >> 5;
+    let lane = tid & 31;
+    let no = n_out as usize;
+    let row0 = (_block_idx_x() as usize * WARPS + warp) * R;
+    let m = (m as usize).min(M);
+    let nblk = (n_in >> 5) as usize;
+    if nblk == 0 {
+        return; // uniform across the CTA
+    }
+    let w_end = no * nblk * 34;
+    let xs = smem + (WARPS * R * SLICE_BYTES) as u32;
+
+    // Per-row stream state (row starts are 2-byte aligned; load from the 16-byte boundary below).
+    let mut delta = [0usize; R];
+    let mut base_off = [0usize; R];
+    let mut valid = [false; R];
+    gm_unroll!(rr < R => {
+        let row = row0 + rr;
+        valid[rr] = row < no;
+        let row_off = if valid[rr] { row * nblk * 34 } else { 0 };
+        delta[rr] = row_off & 15;
+        base_off[rr] = row_off - delta[rr];
+    });
+    let mut acc = [[0.0f32; M]; R];
+
+    let v0 = lane;
+    let v1 = lane + 32;
+    let v2 = lane + 64;
+    let nb0 = if nblk < CHUNK_BLOCKS { nblk } else { CHUNK_BLOCKS };
+    let mut pa = [[0u32; 4]; R];
+    let mut pb = [[0u32; 4]; R];
+    let mut pc = [[0u32; 4]; R];
+    gm_unroll!(rr < R => {
+        if valid[rr] {
+            let nvec0 = (delta[rr] + nb0 * 34).div_ceil(16);
+            if v0 < nvec0 {
+                pa[rr] = ld_global_nc_v4_bounded(w, base_off[rr] + v0 * 16, w_end);
+            }
+            if v1 < nvec0 {
+                pb[rr] = ld_global_nc_v4_bounded(w, base_off[rr] + v1 * 16, w_end);
+            }
+            if v2 < nvec0 {
+                pc[rr] = ld_global_nc_v4_bounded(w, base_off[rr] + v2 * 16, w_end);
+            }
+        }
+    });
+    let mut px = x_load::<M, XP>(x_act, tid, m, nblk, 0, nb0);
+
+    let mut c0 = 0usize;
+    while c0 < nblk {
+        let nb = if nblk - c0 < CHUNK_BLOCKS { nblk - c0 } else { CHUNK_BLOCKS };
+        // Everyone is done reading the previous chunk's activations / weights.
+        _syncthreads();
+        x_store::<M, XP>(xs, tid, &px);
+        gm_unroll!(rr < R => {
+            let nvec = (delta[rr] + nb * 34).div_ceil(16);
+            let sb = smem + ((warp * R + rr) * SLICE_BYTES) as u32;
+            if v0 < nvec {
+                st_shared_v4(sb + (v0 * 16) as u32, pa[rr]);
+            }
+            if v1 < nvec {
+                st_shared_v4(sb + (v1 * 16) as u32, pb[rr]);
+            }
+            if v2 < nvec {
+                st_shared_v4(sb + (v2 * 16) as u32, pc[rr]);
+            }
+        });
+        _syncthreads();
+
+        // Prefetch the next chunk (weights + activations) while this one is consumed.
+        let next_c0 = c0 + nb;
+        if next_c0 < nblk {
+            let next_nb = if nblk - next_c0 < CHUNK_BLOCKS { nblk - next_c0 } else { CHUNK_BLOCKS };
+            gm_unroll!(rr < R => {
+                if valid[rr] {
+                    let next_nvec = (delta[rr] + next_nb * 34).div_ceil(16);
+                    let next_off = base_off[rr] + next_c0 * 34;
+                    pa[rr] = if v0 < next_nvec { ld_global_nc_v4_bounded(w, next_off + v0 * 16, w_end) } else { [0; 4] };
+                    pb[rr] = if v1 < next_nvec { ld_global_nc_v4_bounded(w, next_off + v1 * 16, w_end) } else { [0; 4] };
+                    pc[rr] = if v2 < next_nvec { ld_global_nc_v4_bounded(w, next_off + v2 * 16, w_end) } else { [0; 4] };
+                }
+            });
+            px = x_load::<M, XP>(x_act, tid, m, nblk, next_c0, next_nb);
+        }
+
+        if lane < nb {
+            let mut dw = [0.0f32; R];
+            let mut q = [[0u32; 8]; R];
+            gm_unroll!(rr < R => {
+                let sp = smem + ((warp * R + rr) * SLICE_BYTES + delta[rr] + lane * 34) as u32;
+                dw[rr] = ld_shared_f16_as_f32(sp);
+                gm_unroll!(j < 8 => {
+                    q[rr][j] = ld_shared_u32_b2(sp + 2 + (j as u32) * 4);
+                });
+            });
+            gm_unroll!(r < M => {
+                if r < m {
+                    let xa = xs + ((r * CHUNK_BLOCKS + lane) * XREC_WORDS * 4) as u32;
+                    let dx = f32::from_bits(ld_shared_u32(xa));
+                    let mut xq = [0u32; 8];
+                    gm_unroll!(j < 8 => {
+                        xq[j] = ld_shared_u32(xa + 4 + (j as u32) * 4);
+                    });
+                    gm_unroll!(rr < R => {
+                        let mut s = dp4a(q[rr][0], xq[0], 0);
+                        s = dp4a(q[rr][1], xq[1], s);
+                        s = dp4a(q[rr][2], xq[2], s);
+                        s = dp4a(q[rr][3], xq[3], s);
+                        s = dp4a(q[rr][4], xq[4], s);
+                        s = dp4a(q[rr][5], xq[5], s);
+                        s = dp4a(q[rr][6], xq[6], s);
+                        s = dp4a(q[rr][7], xq[7], s);
+                        acc[rr][r] += dw[rr] * dx * (s as f32);
+                    });
+                }
+            });
+        }
+        syncwarp();
+        c0 = next_c0;
+    }
+    gm_unroll!(rr < R => {
+        gm_unroll!(r < M => {
+            if r < m {
+                let t = warp_sum(acc[rr][r]);
+                if lane == 0 && valid[rr] {
+                    *y.add(r * no + row0 + rr) = t;
+                }
+            }
+        });
+    });
+}
+
+macro_rules! gm_entry {
+    ($name:ident, $smem:ident, $m:literal, $r:literal) => {
+        /// Multi-row `Q8_0` x `ActQ8` GEMV (llama.cpp `mul_mat_vec_q` port, see module docs):
+        #[doc = concat!("up to ", stringify!($m), " activation rows, ", stringify!($r), " output rows per warp.")]
+        #[no_mangle]
+        pub unsafe extern "ptx-kernel" fn $name(
+            y: *mut f32,
+            w: *const u8,
+            x_act: *const u8,
+            m: u32,
+            n_in: u32,
+            n_out: u32,
+        ) {
+            const SMEM: usize = WARPS * $r * SLICE_BYTES + $m * XCHUNK_BYTES_PER_ROW;
+            let s: u32;
+            core::arch::asm!(
+                concat!(".shared .align 16 .b8 ", stringify!($smem), "[{n}];"),
+                concat!("mov.u32 {0}, ", stringify!($smem), ";"),
+                out(reg32) s,
+                n = const SMEM,
+            );
+            glim_mmvq_body::<$m, $r, { x_per_thread($m) }>(s, y, w, x_act, m, n_in, n_out);
+        }
+    };
+}
+
+// static smem: 8 * R * 1104 + M * 1152  (m8_r2 26880, m16_r1 27264, m16_r2 36096, m8_r4 44544)
+gm_entry!(glim_mmvq_m8_r2, glim_mmvq_smem_m8_r2, 8, 2);
+gm_entry!(glim_mmvq_m16_r1, glim_mmvq_smem_m16_r1, 16, 1);
+gm_entry!(glim_mmvq_m16_r2, glim_mmvq_smem_m16_r2, 16, 2);
+gm_entry!(glim_mmvq_m8_r4, glim_mmvq_smem_m8_r4, 8, 4);
+
+// =============================================================================================
+// Tensor-core split-K small-batch GEMM (`glim_sk_t{8,16}_s{2,3}` + `glim_sk_reduce`).
+//
+// Port of llama.cpp `ggml/src/ggml-cuda/mmq.cuh` for the memory-bound `m <= 16` regime
+// (`load_tiles_q8_0` / `vec_dot_q8_0_q8_1_mma` / `mul_mat_q_process_tile`, with the stream-k
+// fixup as fixed split-K partials + a reduce), taken over from this repo's Gemma port
+// (`gemma_k.rs` `w8a8_sk_core`, commit 09e5bcc) and generalized for Glimmer's shard shapes:
+// - `n_in % 32 == 0` instead of `% 256` (TP4 `ffn_down` has `n_in = 4992 = 19.5 x 256`): the
+//   last 8-block chunk is partial (its missing blocks are not consumed) and rows that do not
+//   start 16-byte aligned are copied from the boundary below (`gemv_q8_0_v4`'s trick);
+// - an 8-token tile (`t8`, `m <= 8`) next to the 16-token one, and the pipeline depth as a
+//   parameter so 2 CTAs fit an SM on 100 KB-smem Ampere (`s2`).
+// Why: on RTX A5000 (64 SMs, 1.7 GHz) the dp4a GEMVs are compute-bound at `m = 16` (8 dp4a +
+// 4 FP ops per weight block per row); `mma.m16n8k32.s8` does 16 x 8 such block dots per
+// instruction, so the kernel stays on the DRAM roofline for every `m <= 16`.
+//
+// CTA = 4 warps; warp `w` owns weight rows `16w..16w+16` of a 64-row tile and all `NT` token
+// tiles. Smem stage: W `[64][304]` then A `[NT*8][336]` (8 `ActQ8` blocks + 16 B pad).
+// Launch: `grid = (ceil(n_out / 64), n_splits)`, `block = 128`, dynamic smem `ST * stage`.
+// Preconditions (host): `n_in % 32 == 0`, `w` 16-byte aligned (the copies of a row's last chunk
+// may read up to 15 bytes past it: weights carry 16 B of slack), `x_act` 8-byte aligned,
+// `m <= NT * 8`. `n_splits == 1` writes `y[m][n_out]`; else `part[split][m][n_out]`.
+// =============================================================================================
+
+#[cfg(feature = "mma")]
+core::arch::global_asm!(".extern .shared .align 128 .b8 glim_sk_smem[];");
+
+#[cfg(feature = "mma")]
+const SK_ROWS: usize = 64;
+#[cfg(feature = "mma")]
+const SK_WROW: usize = 272; // 8 Q8_0 blocks (global chunk stride per row)
+#[cfg(feature = "mma")]
+const SK_WROW_S: usize = 304; // smem row: up to 14 B misalignment + 272 B, 76 words (12 mod 32: conflict-free rows)
+#[cfg(feature = "mma")]
+const SK_AROW: usize = 336; // 8 ActQ8 blocks (320 B) + 16 B pad
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+fn udiv(a: usize, b: usize) -> usize {
+    a.checked_div(b).unwrap_or(0)
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+fn urem(a: usize, b: usize) -> usize {
+    a.checked_rem(b).unwrap_or(0)
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn cp_async16(dst: u32, src: *const u8) {
+    core::arch::asm!("cp.async.cg.shared.global [{d}], [{s}], 16;", d = in(reg32) dst, s = in(reg64) src, options(nostack));
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn cp_async8(dst: u32, src: *const u8) {
+    core::arch::asm!("cp.async.ca.shared.global [{d}], [{s}], 8;", d = in(reg32) dst, s = in(reg64) src, options(nostack));
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn cp_async_commit() {
+    core::arch::asm!("cp.async.commit_group;", options(nostack));
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn cp_async_wait<const N: u32>() {
+    core::arch::asm!("cp.async.wait_group {n};", n = const N, options(nostack));
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn mma_s8(a: [u32; 4], b: [u32; 2]) -> [i32; 4] {
+    let (d0, d1, d2, d3): (i32, i32, i32, i32);
+    let z = 0i32;
+    core::arch::asm!(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{{d0},{d1},{d2},{d3}}}, {{{a0},{a1},{a2},{a3}}}, {{{b0},{b1}}}, {{{z},{z},{z},{z}}};",
+        d0 = out(reg32) d0, d1 = out(reg32) d1, d2 = out(reg32) d2, d3 = out(reg32) d3,
+        a0 = in(reg32) a[0], a1 = in(reg32) a[1], a2 = in(reg32) a[2], a3 = in(reg32) a[3],
+        b0 = in(reg32) b[0], b1 = in(reg32) b[1],
+        z = in(reg32) z,
+        options(pure, nomem, nostack),
+    );
+    [d0, d1, d2, d3]
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn glim_sk_core<const NT: usize, const ST: usize>(
+    y: *mut f32,
+    part: *mut f32,
+    w: *const u8,
+    x_act: *const u8,
+    m: u32,
+    n_in: u32,
+    n_out: u32,
+    n_splits: u32,
+    sm_s: u32,
+) {
+    let ntok = NT * 8;
+    let stage = SK_ROWS * SK_WROW_S + ntok * SK_AROW;
+    let t = _thread_idx_x() as usize;
+    let lane = t & 31;
+    let wid = t >> 5;
+    let group = lane >> 2;
+    let tig = lane & 3;
+    let row0 = _block_idx_x() as usize * SK_ROWS;
+    let split = _block_idx_y() as usize;
+    let nblk = (n_in >> 5) as usize;
+    let n_chunks = (nblk + 7) >> 3;
+    let per = udiv(n_chunks + n_splits as usize - 1, n_splits as usize);
+    let c_begin = split * per;
+    let c_end = if c_begin + per < n_chunks { c_begin + per } else { n_chunks };
+    let n_my = c_end.saturating_sub(c_begin);
+    let row_bytes = nblk * 34;
+    let a_stride = nblk * 40;
+    let mm = m as usize;
+    let no = n_out as usize;
+
+    macro_rules! issue {
+        ($ci:expr) => {{
+            let ci: usize = $ci;
+            if ci < n_my {
+                let c = c_begin + ci;
+                let nb = if nblk - c * 8 < 8 { nblk - c * 8 } else { 8 };
+                let base = sm_s + (urem(ci, ST) * stage) as u32;
+                // Each row's chunk is copied with 16-byte `cp.async` from the 16-byte boundary at
+                // or below its start (`delta = row_off & 15`, the same for every chunk since
+                // 272 % 16 == 0), like `gemv_q8_0_v4`; the consumer skips `delta` bytes.
+                let mut i = t;
+                while i < SK_ROWS * 18 {
+                    let r = i / 18;
+                    let col = i - r * 18;
+                    if row0 + r < no {
+                        let off = (row0 + r) * row_bytes + c * SK_WROW;
+                        let d = off & 15;
+                        if col * 16 < d + nb * 34 {
+                            cp_async16(base + (r * SK_WROW_S + col * 16) as u32, w.add(off - d + col * 16));
+                        }
+                    }
+                    i += 128;
+                }
+                let abase = base + (SK_ROWS * SK_WROW_S) as u32;
+                let mut i = t;
+                while i < ntok * 40 {
+                    let tok = i / 40;
+                    let rem = i - tok * 40;
+                    let blk = rem / 5;
+                    if tok < mm && blk < nb {
+                        let piece = rem - blk * 5;
+                        cp_async8(
+                            abase + (tok * SK_AROW + blk * 40 + piece * 8) as u32,
+                            x_act.add(tok * a_stride + (c * 8 + blk) * 40 + piece * 8),
+                        );
+                    }
+                    i += 128;
+                }
+            }
+            cp_async_commit();
+        }};
+    }
+
+    let mut acc = [[0.0f32; 4]; NT];
+    gm_unroll!(st < 8 => {
+        if st + 1 < ST {
+            issue!(st);
+        }
+    });
+    let mut ci = 0usize;
+    while ci < n_my {
+        issue!(ci + ST - 1);
+        match ST {
+            4 => cp_async_wait::<3>(),
+            3 => cp_async_wait::<2>(),
+            2 => cp_async_wait::<1>(),
+            _ => cp_async_wait::<0>(),
+        }
+        _syncthreads();
+        let c = c_begin + ci;
+        let nb = if nblk - c * 8 < 8 { nblk - c * 8 } else { 8 };
+        let base = sm_s + (urem(ci, ST) * stage) as u32;
+        let r_lo = row0 + wid * 16 + group;
+        let d_lo = ((r_lo * row_bytes) & 15) as u32;
+        let d_hi = (((r_lo + 8) * row_bytes) & 15) as u32;
+        let wlo = base + ((wid * 16 + group) * SK_WROW_S) as u32 + d_lo;
+        let whi = base + ((wid * 16 + group + 8) * SK_WROW_S) as u32 + d_hi;
+        let abase = base + (SK_ROWS * SK_WROW_S) as u32;
+        gm_unroll!(blk < 8 => {
+            if blk < nb {
+                let bo = (blk * 34) as u32;
+                let a = [
+                    ld_shared_u32_b2(wlo + bo + 2 + (tig * 4) as u32),
+                    ld_shared_u32_b2(whi + bo + 2 + (tig * 4) as u32),
+                    ld_shared_u32_b2(wlo + bo + 18 + (tig * 4) as u32),
+                    ld_shared_u32_b2(whi + bo + 18 + (tig * 4) as u32),
+                ];
+                let sw0 = ld_shared_f16_as_f32(wlo + bo);
+                let sw1 = ld_shared_f16_as_f32(whi + bo);
+                gm_unroll!(nt < NT => {
+                    let tb = abase + ((nt * 8 + group) * SK_AROW + blk * 40 + 8 + tig * 4) as u32;
+                    let bfr = [ld_shared_u32(tb), ld_shared_u32(tb + 16)];
+                    let ts = abase + ((nt * 8 + tig * 2) * SK_AROW + blk * 40) as u32;
+                    let sx0 = f32::from_bits(ld_shared_u32(ts));
+                    let sx1 = f32::from_bits(ld_shared_u32(ts + SK_AROW as u32));
+                    let d = mma_s8(a, bfr);
+                    acc[nt][0] += d[0] as f32 * (sw0 * sx0);
+                    acc[nt][1] += d[1] as f32 * (sw0 * sx1);
+                    acc[nt][2] += d[2] as f32 * (sw1 * sx0);
+                    acc[nt][3] += d[3] as f32 * (sw1 * sx1);
+                });
+            }
+        });
+        _syncthreads();
+        ci += 1;
+    }
+    cp_async_wait::<0>();
+
+    let dst = if n_splits > 1 { part.add(split * mm * no) } else { y };
+    let r_lo = row0 + wid * 16 + group;
+    gm_unroll!(nt < NT => {
+        let t0 = nt * 8 + tig * 2;
+        let v = acc[nt];
+        if r_lo < no {
+            if t0 < mm {
+                *dst.add(t0 * no + r_lo) = v[0];
+            }
+            if t0 + 1 < mm {
+                *dst.add((t0 + 1) * no + r_lo) = v[1];
+            }
+        }
+        if r_lo + 8 < no {
+            if t0 < mm {
+                *dst.add(t0 * no + r_lo + 8) = v[2];
+            }
+            if t0 + 1 < mm {
+                *dst.add((t0 + 1) * no + r_lo + 8) = v[3];
+            }
+        }
+    });
+}
+
+macro_rules! glim_sk_kernel {
+    ($name:ident, $nt:expr, $st:expr) => {
+        /// Split-K small-batch W8A8 GEMM (llama.cpp mmq port); see the section comment above.
+        #[cfg(feature = "mma")]
+        #[no_mangle]
+        pub unsafe extern "ptx-kernel" fn $name(
+            y: *mut f32,
+            part: *mut f32,
+            w: *const u8,
+            x_act: *const u8,
+            m: u32,
+            n_in: u32,
+            n_out: u32,
+            n_splits: u32,
+        ) {
+            let sm_s: u32;
+            core::arch::asm!("mov.u32 {0}, glim_sk_smem;", out(reg32) sm_s);
+            glim_sk_core::<{ $nt }, { $st }>(y, part, w, x_act, m, n_in, n_out, n_splits, sm_s);
+        }
+    };
+}
+// dynamic smem = ST * (64*304 + NT*8*336): t8 stage 22144, t16 stage 24832
+// t8_s2 44288, t8_s3 66432, t16_s2 49664, t16_s3 74496
+glim_sk_kernel!(glim_sk_t8_s2, 1, 2);
+glim_sk_kernel!(glim_sk_t8_s3, 1, 3);
+glim_sk_kernel!(glim_sk_t16_s2, 2, 2);
+glim_sk_kernel!(glim_sk_t16_s3, 2, 3);
+
+/// `y[i] = sum_s part[s * n + i]` for `i < n` (split-K reduction). `grid = ceil(n / 256)`, `block = 256`.
+#[cfg(feature = "mma")]
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn glim_sk_reduce(y: *mut f32, part: *const f32, n: u32, n_splits: u32) {
+    let i = _block_idx_x() as usize * 256 + _thread_idx_x() as usize;
+    if i >= n as usize {
+        return;
+    }
+    let mut a = 0.0f32;
+    let mut s = 0usize;
+    while s < n_splits as usize {
+        a += *part.add(s * n as usize + i);
+        s += 1;
+    }
+    *y.add(i) = a;
+}
