@@ -272,6 +272,7 @@ pub fn desktop_status(explicit: Option<&Path>, as_json: bool) -> Result<()> {
                 "mode": c.server.mode,
                 "hardware": hw,
                 "recommendations": recs,
+                "catalog": desktop_models(),
             }))?
         );
         return Ok(());
@@ -300,6 +301,7 @@ pub fn desktop_models_cmd(explicit: Option<&Path>, as_json: bool) -> Result<()> 
                     "free_storage_gb": hw.free_storage_gb(),
                 },
                 "models": recs,
+                "catalog": desktop_models(),
             }))?
         );
         return Ok(());
@@ -1404,10 +1406,26 @@ fn prompt(msg: &str) -> Result<Option<String>> {
     Ok((!t.is_empty()).then(|| t.to_string()))
 }
 
-pub fn list(explicit: Option<&Path>) -> Result<()> {
+pub fn list(explicit: Option<&Path>, as_json: bool) -> Result<()> {
     let c = Config::load(explicit)?.config;
     let h = hub(&c, true)?;
     let models = h.list_local()?;
+    if as_json {
+        let rows: Vec<Value> = models
+            .iter()
+            .map(|m| {
+                json!({
+                    "model_ref": m.model_ref,
+                    "quant": m.quant,
+                    "total_bytes": m.total_bytes,
+                    "draft": m.draft.is_some(),
+                    "vision": m.mmproj.is_some(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
     if models.is_empty() {
         println!("no models in {} (try `tuerillm pull <owner/repo:QUANT>`)", c.cache_dir().display());
     }
