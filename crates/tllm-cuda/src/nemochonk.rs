@@ -814,11 +814,15 @@ fn nc_fuse_post_ar_enabled() -> bool {
 /// `nc_fuse2.rs`: the hyper-connection write of an all-reduced block output fused with the next
 /// consumer's readout + RMSNorm (and the MoE shortcut readout), the decode "AR -> residual add ->
 /// RMSNorm" fusion of FlashInfer `trtllm_allreduce_fusion` / SGLang fused `add_rmsnorm` / vLLM
-/// `AllReduceFusionPass`. Bit-identical to `nc_hc_write` followed by `nc_hc_read_norm`(s).
+/// `AllReduceFusionPass`. Streams/readout bit-identical to `nc_hc_write` + `nc_hc_read_norm`(s);
+/// the norms differ only in reduction order ([`NC_FUSE_THREADS`] vs 256 threads).
 struct NcFuseK {
     _module: Arc<CudaModule>,
     write_read2: CudaFunction,
 }
+
+/// Block size of `nc_hc_write_read2_norm_f32` (power of two, `<= 1024`).
+const NC_FUSE_THREADS: u32 = 1024;
 
 /// Readouts that consume the streams right after a write: `a` -> `ws.normed` (+ `ws.read_buf`),
 /// optional `b` (MoE shortcut) -> `ws.shortcut_buf`.
@@ -901,7 +905,11 @@ fn hc_write_fused(
     lb.arg(&wa).arg(&norm_a).arg(&read_a);
     lb.arg(&mask_b).arg(&cb[0]).arg(&cb[1]).arg(&cb[2]).arg(&cb[3]);
     lb.arg(&wb).arg(&norm_b).arg(&eps);
-    let cfg = LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+    // 1024 threads (the 8 KiB static smem holds both 1024-float trees): one CTA per row is all the
+    // parallelism a decode row has, and 1024 vs 256 threads cuts the launch from ~7.2 to ~4.5 us
+    // (h 2688, 4090D, `nc_fuse_bench`). Streams stay bit-identical to the unfused chain; the norms
+    // differ only by the sum-of-squares reduction order (<= a few ulp).
+    let cfg = LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (NC_FUSE_THREADS, 1, 1), shared_mem_bytes: 0 };
     unsafe { lb.launch(cfg) }?;
     Ok(true)
 }
@@ -7863,7 +7871,8 @@ mod fold_gpu_tests {
     }
 
     /// `nc_hc_write_read2_norm_f32` (post-AR hc write fused with the next readout(s) + RMSNorm)
-    /// is bit-identical to `nc_hc_write` followed by `nc_hc_read_norm` (shortcut, then mixer).
+    /// matches `nc_hc_write` followed by `nc_hc_read_norm` (shortcut, then mixer): streams and
+    /// readout bit-identical, norms within reduction-order rounding.
     #[test]
     fn hc_write_read2_norm_bit_identical() {
         let ctx = match std::panic::catch_unwind(|| cudarc::driver::CudaContext::new(0)) {
@@ -7961,10 +7970,17 @@ mod fold_gpu_tests {
                 results.push(out);
             }
             for (bi, (a, b)) in results[0].iter().zip(&results[1]).enumerate() {
-                let bad = a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-                assert_eq!(bad, 0, "hc {hc} h {h} rows {rows}: buffer {bi} differs in {bad} elements");
+                if bi != hc && bi != hc + 2 {
+                    // Streams and the readout itself are element-wise: bit-identical.
+                    let bad = a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                    assert_eq!(bad, 0, "hc {hc} h {h} rows {rows}: buffer {bi} differs in {bad} elements");
+                } else {
+                    // Norm outputs: only the sum-of-squares reduction order differs.
+                    let d = a.iter().zip(b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs() / x.abs().max(1e-3)));
+                    assert!(d < 1e-5, "hc {hc} h {h} rows {rows}: buffer {bi} rel diff {d}");
+                }
             }
-            eprintln!("hc {hc} h {h} rows {rows} two {two}: bit-identical");
+            eprintln!("hc {hc} h {h} rows {rows} two {two}: streams bit-identical, norms within 1e-5");
         }
     }
 

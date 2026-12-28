@@ -5,9 +5,10 @@
 //! (here the all-reduce itself stays in `tp.rs`; this fuses everything after it).
 //!
 //! `nc_hc_write_read2_norm_f32` = `nc_hc_write_f32` + one or two `nc_hc_read_norm_f32`
-//! over the freshly written streams, bit-identical to those launches back to back: the same
-//! per-element write mix and readout arithmetic (non-contractible `mul.rn` / `add.rn`), the
-//! same strided sum-of-squares order and the same shared-memory reduction tree per readout.
+//! over the freshly written streams: the same per-element write mix and readout arithmetic
+//! (non-contractible `mul.rn` / `add.rn`), so streams and readout are bit-identical; launched
+//! with the same 256 threads the sum-of-squares tree (and so the norms) is bit-identical too
+//! (the host launches 1024 threads for latency: norms then differ by reduction order only).
 //! Readout `b` (optional, `norm_b` non-null) is the `NemoChonk` MoE shortcut readout
 //! (`hc_moe_read` + `pre_exp_norm`); readout `a` is the mixer / FFN input readout.
 
@@ -45,7 +46,7 @@ fn read4(y: &[f32; 4], nc: usize, mask: u32, c: &[f32; 4]) -> f32 {
     v
 }
 
-/// Per row (`grid = (n_rows, 1, 1)`, `block = (256, 1, 1)`, power of two `<= 1024`):
+/// Per row (`grid = (n_rows, 1, 1)`, `block = (bd, 1, 1)`, `bd` a power of two `<= 1024`):
 /// 1. in-place write mix `s_o = sum_j m[o][j] * s_j + w[o] * branch` (as `nc_hc_write_f32`);
 /// 2. readout `a` of the new streams -> `read_a` (nullable) and `norm_a = a * rms(a) * wa`;
 /// 3. if `norm_b` is non-null, readout `b` -> `norm_b = b * rms(b) * wb`.
