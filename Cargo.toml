@@ -13,6 +13,7 @@ tllm-gguf = { path = "crates/tllm-gguf" }
 tllm-core = { path = "crates/tllm-core" }
 tllm-hub = { path = "crates/tllm-hub" }
 tllm-cuda = { path = "crates/tllm-cuda" }
+tllm-wgpu = { path = "crates/tllm-wgpu" }
 tllm-tools = { path = "crates/tllm-tools", default-features = false }
 tllm-server = { path = "crates/tllm-server", default-features = false }
 

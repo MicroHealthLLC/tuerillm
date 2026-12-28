@@ -7,16 +7,20 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use tllm_core::arch::{Arch, ModelKind, ModelSpec};
+use tllm_core::arch::{ModelKind, ModelSpec};
 use tllm_core::autotune::{autotune, AutoTuneRecommendation, HostHardware, TuneProfile};
 use tllm_core::catalog;
-use tllm_core::config::{default_write_path, write_atomic, Config, ModelEntry};
+use tllm_core::config::{default_write_path, write_atomic, Config, ModelEntry, RunMode};
+use tllm_core::desktop::{
+    assess_fit, desktop_models, find_desktop_model, recommend_models, resolve_desktop_source, validate_desktop_source,
+    ComputeBackend, DesktopGpu, DesktopHardware, DesktopModel, FitTier, GpuVendor as DesktopGpuVendor,
+};
 use tllm_core::gpu::{self, ComputeCap, GpuInfo};
 use tllm_core::planner::{self, PlanInput, Strategy};
 use tllm_gguf::Gguf;
 use tllm_hub::{Hub, HubConfig, ModelRef};
 
-use crate::{CatalogArgs, PlanArgs, PullArgs, RunArgs, SearchArgs, ServeArgs, TuneArgs};
+use crate::{CatalogArgs, DesktopServeArgs, PlanArgs, PullArgs, RunArgs, SearchArgs, ServeArgs, TuneArgs};
 
 const GIB: f64 = (1u64 << 30) as f64;
 
@@ -62,14 +66,306 @@ fn human_count(n: u64) -> String {
 
 /// A short, friendly model name from a repo id: `unsloth/Muse-Glimmer-1.5-30B-GGUF` -> `muse-glimmer-1.5-30b`.
 fn short_model_name(repo: &str) -> String {
-    let name = repo.rsplit('/').next().unwrap_or(repo);
+    let base = repo.split(':').next().unwrap_or(repo);
+    let name = base.rsplit('/').next().unwrap_or(base);
     let name = name.strip_suffix("-GGUF").or_else(|| name.strip_suffix("-gguf")).unwrap_or(name);
     name.to_ascii_lowercase()
+}
+
+/// Convert a `tllm-wgpu` hardware adapter summary into a [`DesktopGpu`] for unified fit scoring.
+pub(crate) fn wgpu_adapter_to_desktop_gpu(a: &tllm_wgpu::WgpuAdapterInfo) -> DesktopGpu {
+    let vendor = match a.vendor {
+        tllm_wgpu::GpuVendor::Nvidia => DesktopGpuVendor::Nvidia,
+        tllm_wgpu::GpuVendor::Apple => DesktopGpuVendor::Apple,
+        tllm_wgpu::GpuVendor::Amd => DesktopGpuVendor::Amd,
+        tllm_wgpu::GpuVendor::Intel => DesktopGpuVendor::Intel,
+        tllm_wgpu::GpuVendor::Other(_) => DesktopGpuVendor::Other,
+    };
+    let backend = match a.backend {
+        tllm_wgpu::WgpuBackendKind::Metal => ComputeBackend::Metal,
+        tllm_wgpu::WgpuBackendKind::Vulkan => ComputeBackend::Vulkan,
+        tllm_wgpu::WgpuBackendKind::Dx12 => ComputeBackend::Dx12,
+        tllm_wgpu::WgpuBackendKind::Other => ComputeBackend::Cpu,
+    };
+    DesktopGpu {
+        name: a.name.clone(),
+        vendor,
+        backend,
+        vram_bytes: a.estimated_vram_bytes,
+        unified_memory: a.unified_memory,
+        integrated: a.device_type == tllm_wgpu::WgpuDeviceKind::IntegratedGpu,
+        est_bw_gbs: a.estimated_bandwidth_gbs,
+    }
+}
+
+/// Detect local Desktop Mode hardware across all platforms (Linux, macOS, Windows):
+/// - NVIDIA CUDA GPUs via `tllm-cuda` (when built with `cuda` on non-macOS)
+/// - Apple Silicon (Metal), AMD (Vulkan/DX12), and Intel (Vulkan/DX12) GPUs/iGPUs via `tllm-wgpu`
+/// - OS/Arch, CPU cores, total & available RAM, and free disk storage at `cache_dir`
+pub(crate) fn detect_desktop_hardware(cache_dir: &Path) -> DesktopHardware {
+    let mut extra_gpus: Vec<DesktopGpu> = Vec::new();
+    let cuda_gpus = crate::cuda_discover().unwrap_or_default();
+    let has_cuda_nvidia = !cuda_gpus.is_empty();
+    for g in &cuda_gpus {
+        extra_gpus.push(DesktopGpu::from(g));
+    }
+    for adapter in tllm_wgpu::probe_adapters() {
+        // Avoid adding a duplicate Vulkan/DX12 entry for an NVIDIA card already discovered via CUDA.
+        if has_cuda_nvidia && adapter.vendor == tllm_wgpu::GpuVendor::Nvidia {
+            continue;
+        }
+        extra_gpus.push(wgpu_adapter_to_desktop_gpu(&adapter));
+    }
+    DesktopHardware::detect(cache_dir, extra_gpus)
+}
+
+/// Build a Strata/LocalMaxxer [`tllm_wgpu::TieredBudget`] from detected [`DesktopHardware`].
+pub(crate) fn build_desktop_tiered_budget(
+    hw: &DesktopHardware,
+    c: &Config,
+    force_cpu: bool,
+) -> tllm_wgpu::TieredBudget {
+    let vram_bytes = if force_cpu {
+        0
+    } else {
+        let raw_vram = hw.total_vram_bytes();
+        let frac = c.engine.gpu_memory_fraction.clamp(0.1, 0.95);
+        if hw.has_unified_memory() {
+            // Preserve OS + compositor headroom on unified-memory machines (Apple Silicon / APUs).
+            ((raw_vram as f64) * frac.min(0.75)) as u64
+        } else {
+            ((raw_vram as f64) * frac) as u64
+        }
+    };
+    let ram_bytes = if c.engine.host_memory_gb > 0 {
+        (c.engine.host_memory_gb as u64) << 30
+    } else if hw.avail_ram_bytes > 0 {
+        hw.avail_ram_bytes
+    } else {
+        (hw.total_ram_bytes * 3) / 4
+    };
+    tllm_wgpu::TieredBudget { vram_bytes, ram_bytes, allow_mmap_stream: true }
+}
+
+/// Strict Desktop Mode download guard:
+/// - Existing local `.gguf` file paths / directories on disk are allowed untouched.
+/// - Every Hugging Face repo or short ID is validated against the curated Strata/LocalMaxxer
+///   allowlist via [`validate_desktop_source`] and resolved via [`resolve_desktop_source`].
+/// - When `check_storage` is true, rejects downloads that exceed available free disk space.
+pub(crate) fn guard_and_resolve_desktop_source(
+    source: &str,
+    hw: &DesktopHardware,
+    check_storage: bool,
+) -> Result<(String, Option<&'static DesktopModel>)> {
+    if Path::new(source).exists() {
+        return Ok((source.to_string(), None));
+    }
+    let dm = validate_desktop_source(source)?;
+    if check_storage {
+        let fit = assess_fit(hw, dm);
+        if fit.tier == FitTier::InsufficientStorage {
+            bail!("Desktop Mode storage check failed for {}: {}", dm.label, fit.reason);
+        }
+    }
+    let resolved = resolve_desktop_source(source, hw)?;
+    Ok((resolved, Some(dm)))
+}
+
+/// Human-friendly fit tier badge (optionally ANSI color-coded for CLI/TUI).
+pub(crate) fn fit_tier_badge(tier: FitTier, color: bool) -> &'static str {
+    match (tier, color) {
+        (FitTier::OptimalVram, true) => "\x1b[1;32m✓ Optimal VRAM\x1b[0m",
+        (FitTier::OptimalVram, false) => "✓ Optimal VRAM",
+        (FitTier::TieredRamVram, true) => "\x1b[1;33m⚡ Tiered RAM+VRAM\x1b[0m",
+        (FitTier::TieredRamVram, false) => "⚡ Tiered RAM+VRAM",
+        (FitTier::SsdStreaming, true) => "\x1b[1;36m💾 SSD Stream\x1b[0m",
+        (FitTier::SsdStreaming, false) => "💾 SSD Stream",
+        (FitTier::InsufficientStorage, true) => "\x1b[1;31m✗ Low Disk\x1b[0m",
+        (FitTier::InsufficientStorage, false) => "✗ Low Disk",
+        (FitTier::Incompatible, true) => "\x1b[1;31m✗ Too Large\x1b[0m",
+        (FitTier::Incompatible, false) => "✗ Too Large",
+    }
+}
+
+pub(crate) fn print_desktop_hardware_summary(hw: &DesktopHardware) {
+    println!("TueriLLM Desktop Hardware (v{})", env!("CARGO_PKG_VERSION"));
+    println!("  OS / Arch:     {}/{}  ({} CPU cores)", hw.os, hw.arch, hw.cpu_cores);
+    println!(
+        "  System RAM:    {} available / {} total",
+        human(hw.avail_ram_bytes.max((hw.total_ram_bytes * 3) / 4)),
+        human(hw.total_ram_bytes)
+    );
+    println!(
+        "  Free Storage:  {} free / {} total  (cache: {})",
+        human(hw.storage_free_bytes),
+        human(hw.storage_total_bytes),
+        hw.cache_dir.display()
+    );
+    if hw.gpus.is_empty() {
+        println!("  GPUs / iGPUs:  None detected (multi-threaded pure-Rust tiered CPU + mmap backend active)");
+    } else {
+        println!("  GPUs / iGPUs:  {} detected", hw.gpus.len());
+        for (i, g) in hw.gpus.iter().enumerate() {
+            let mem_kind = if g.unified_memory { "unified" } else { "VRAM" };
+            let form = if g.integrated { "iGPU" } else { "dGPU" };
+            println!(
+                "    [{i}] {}  [{}/{} · {}]  {} {}, ~{:.0} GB/s",
+                g.name,
+                g.vendor,
+                g.backend,
+                form,
+                human(g.vram_bytes),
+                mem_kind,
+                g.est_bw_gbs
+            );
+        }
+    }
+}
+
+pub(crate) fn print_desktop_models_table(hw: &DesktopHardware) {
+    let recs = recommend_models(hw);
+    println!(
+        "\n{:<22} {:<19} {:<13} {:>8} {:>9}  {:<20}  NOTES",
+        "MODEL ID", "FIT TIER", "BEST PACK", "SIZE", "EST TOK/S", "ORIGIN"
+    );
+    for rec in &recs {
+        let m = find_desktop_model(rec.model_id);
+        let origin = m.map(|x| x.origin.to_string()).unwrap_or_default();
+        let pack_name = rec.best_pack.map(|p| p.name).unwrap_or("-");
+        let tps = if rec.est_tps > 0.0 { format!("~{:.0} t/s", rec.est_tps) } else { "-".to_string() };
+        let extras = m
+            .map(|x| {
+                let mut tags = Vec::new();
+                if x.has_vision {
+                    tags.push("+vision");
+                }
+                if x.has_speculative {
+                    tags.push("+spec");
+                }
+                tags.join(" ")
+            })
+            .unwrap_or_default();
+        let badge = fit_tier_badge(rec.tier, false);
+        println!(
+            "{:<22} {:<19} {:<13} {:>6.1}GB {:>9}  {:<20}  {}{}",
+            rec.model_id,
+            badge,
+            pack_name,
+            rec.download_gb,
+            tps,
+            origin,
+            if extras.is_empty() { String::new() } else { format!("[{extras}] ") },
+            rec.reason
+        );
+    }
+}
+
+/// `tuerillm desktop status` / `tuerillm desktop hardware`
+pub fn desktop_status(explicit: Option<&Path>, as_json: bool) -> Result<()> {
+    let c = Config::load(explicit)?.config;
+    let hw = detect_desktop_hardware(&c.cache_dir());
+    let recs = recommend_models(&hw);
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "mode": c.server.mode,
+                "ollama_compat": c.server.ollama_enabled(),
+                "hardware": hw,
+                "recommendations": recs,
+            }))?
+        );
+        return Ok(());
+    }
+    print_desktop_hardware_summary(&hw);
+    print_desktop_models_table(&hw);
+    println!("\nTip: `tuerillm desktop pull <model-id>` or `tuerillm desktop serve <model-id>` (Ollama API on :11434)");
+    Ok(())
+}
+
+/// `tuerillm desktop models` — list all 10 curated Strata & LocalMaxxer models with fit tiers.
+pub fn desktop_models_cmd(explicit: Option<&Path>, as_json: bool) -> Result<()> {
+    let c = Config::load(explicit)?.config;
+    let hw = detect_desktop_hardware(&c.cache_dir());
+    let recs = recommend_models(&hw);
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "catalog_count": desktop_models().len(),
+                "hardware": {
+                    "os": hw.os,
+                    "arch": hw.arch,
+                    "total_vram_gb": hw.total_vram_gb(),
+                    "total_ram_gb": hw.total_ram_gb(),
+                    "free_storage_gb": hw.free_storage_gb(),
+                },
+                "models": recs,
+            }))?
+        );
+        return Ok(());
+    }
+    println!(
+        "Strata & LocalMaxxer Curated Desktop Catalog ({} models)  ·  VRAM {:.1} GiB  ·  RAM {:.1} GiB  ·  Free Disk {:.1} GiB",
+        desktop_models().len(),
+        hw.total_vram_gb(),
+        hw.total_ram_gb(),
+        hw.free_storage_gb()
+    );
+    print_desktop_models_table(&hw);
+    println!("\nPull any model:   tuerillm desktop pull <model-id>[:<pack>]");
+    println!("Serve for IDE:    tuerillm desktop serve <model-id>   (Ollama /api/* + OpenAI /v1/* on 127.0.0.1:11434)");
+    Ok(())
+}
+
+/// `tuerillm desktop serve [MODEL] [--port 11434]`
+pub async fn desktop_serve(explicit: Option<&Path>, a: DesktopServeArgs) -> Result<()> {
+    let loaded = Config::load(explicit)?;
+    // Default to loopback + Ollama's standard port 11434 unless the caller explicitly overrode them
+    // (or config already set a custom non-8080 port in Desktop Mode).
+    let host = a.host.unwrap_or_else(|| {
+        if loaded.config.server.mode == RunMode::Desktop && !loaded.config.server.host.is_empty() {
+            loaded.config.server.host.clone()
+        } else {
+            "127.0.0.1".to_string()
+        }
+    });
+    let port = a.port.unwrap_or_else(|| {
+        if loaded.config.server.mode == RunMode::Desktop && loaded.config.server.port != 8080 {
+            loaded.config.server.port
+        } else {
+            11434
+        }
+    });
+    serve(
+        explicit,
+        ServeArgs {
+            model_pos: a.model,
+            host: Some(host),
+            port: Some(port),
+            ollama_compat: true,
+            backend: a.backend,
+            max_context: a.max_context,
+            offline: a.offline,
+            pull_only: a.pull_only,
+            log_format: a.log_format,
+            log_level: a.log_level,
+            mode_override: Some(RunMode::Desktop),
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     let loaded = Config::load(explicit)?;
     let mut c = loaded.config;
+    if let Some(mode) = a.mode_override {
+        c.server.mode = mode;
+    }
+    if a.ollama_compat || c.server.mode == RunMode::Desktop {
+        c.server.ollama_compat = true;
+    }
     if let Some(h) = a.host {
         c.server.host = h;
     }
@@ -297,13 +593,40 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
         }
     }
     if c.models.is_empty() {
-        bail!("no models configured: run `tuerillm setup`, `tuerillm config model add NAME SOURCE`, or pass --model NAME=SOURCE");
+        bail!("no models configured: run `tuerillm setup`, `tuerillm desktop`, `tuerillm config model add NAME SOURCE`, or pass --model NAME=SOURCE");
+    }
+
+    let backend_pref = if a.backend.is_empty() {
+        std::env::var("TLLM_BACKEND").unwrap_or_else(|_| "auto".into())
+    } else {
+        a.backend.clone()
+    }
+    .trim()
+    .to_ascii_lowercase();
+
+    let desktop_hw = detect_desktop_hardware(&c.cache_dir());
+    let is_desktop = c.server.mode == RunMode::Desktop;
+    if is_desktop && backend_pref != "mock" {
+        for m in &mut c.models {
+            if !Path::new(&m.source).exists() {
+                let (resolved, dm) = guard_and_resolve_desktop_source(&m.source, &desktop_hw, false)?;
+                if let Some(dm) = dm {
+                    tracing::info!(
+                        model = %m.name,
+                        catalog_id = %dm.id,
+                        resolved = %resolved,
+                        "Desktop Mode allowlist verified"
+                    );
+                }
+                m.source = resolved;
+            }
+        }
     }
 
     // Make sure weights are on disk (also the whole job of an init container).
     let mut locals = vec![];
-    if a.backend == "cuda" || a.pull_only {
-        let h = hub(&c, false)?;
+    if backend_pref != "mock" || a.pull_only {
+        let h = hub(&c, is_desktop)?;
         for m in &c.models {
             // Safetensors embed models (e.g. Mistral Embed) are served from a local dir,
             // not pulled as GGUF; keep `locals` aligned with `c.models`.
@@ -311,7 +634,7 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
                 locals.push(HubResolvedPaths { main: dir.join("model.safetensors"), mmproj: None, draft: None });
                 continue;
             }
-            locals.push(ensure_local(&h, &c, m).await?);
+            locals.push(ensure_local(&h, &c, m, is_desktop.then_some(&desktop_hw)).await?);
         }
     }
     if a.pull_only {
@@ -320,8 +643,9 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     }
 
     let mut runtimes = vec![];
+    #[allow(unused_mut)]
     let mut discovered_gpus = Vec::new();
-    if a.backend == "mock" {
+    if backend_pref == "mock" {
         tracing::warn!("MOCK backend: responses are synthetic; for API integration testing only");
         for m in &c.models {
             let kind = infer_mock_kind(m);
@@ -330,141 +654,226 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
             runtimes.push(rt);
         }
     } else {
-        let gpus_all = tllm_cuda::discover()?;
-        if a.autotune {
-            if let Some((m0, loc0)) = c.models.first().zip(locals.first()) {
-                let p0 = &loc0.main;
-                let task_h = (!m0.task.is_empty()).then_some(m0.task.as_str());
-                let spec0 = if p0.extension().and_then(|s| s.to_str()) == Some("gguf") {
-                    ModelSpec::from_gguf(&Gguf::open(p0)?)?
-                } else {
-                    ModelSpec::from_hf_dir(p0, task_h)?
-                };
-                let prof = TuneProfile::parse(&a.tune_profile);
-                let hw = HostHardware::detect(gpus_all.clone());
-                let rec = autotune(&hw, &spec0, prof);
-                tracing::info!(
-                    "AutoTune ({:?}): layout={} kv={} isq={} ctx={} max_users={}",
-                    prof,
-                    rec.parallel,
-                    rec.kv_cache_dtype,
-                    rec.isq,
-                    rec.recommended_context,
-                    rec.max_simultaneous_users
-                );
-                rec.apply_to(&mut c);
-            }
+        let cuda_gpus = if matches!(backend_pref.as_str(), "wgpu" | "cpu") {
+            vec![]
+        } else {
+            crate::cuda_discover().unwrap_or_default()
+        };
+        let use_cuda = cfg!(all(feature = "cuda", not(target_os = "macos")))
+            && !cuda_gpus.is_empty()
+            && !matches!(backend_pref.as_str(), "wgpu" | "cpu");
+
+        if backend_pref == "cuda" && !use_cuda {
+            bail!(
+                "--backend cuda requested, but no NVIDIA CUDA GPU is available on this host/build \
+                 (use `--backend auto`, `--backend wgpu`, or `--backend cpu`)"
+            );
         }
-        for (m, loc) in c.models.iter().zip(&locals) {
-            let path = &loc.main;
-            if let Some(dir) = embed_model_dir(m) {
-                runtimes.push(hf_non_gguf_runtime(&c, m, &dir, &gpus_all)?);
-                continue;
-            }
-            if path.extension().and_then(|s| s.to_str()) != Some("gguf") {
-                runtimes.push(hf_non_gguf_runtime(&c, m, path, &gpus_all)?);
-                continue;
-            }
-            let mut spec = {
-                let g = Gguf::open(path)?;
-                ModelSpec::from_gguf(&g)?
-            };
-            if let Some(tk) = ModelKind::from_task_str(&m.task) {
-                spec.kind = tk;
-            }
-            let g = Gguf::open(path)?;
-            if !spec.supported() {
-                bail!(
-                    "{}: architecture {:?} is not supported yet (see docs/VLLM_REPLACEMENT.md)",
-                    m.name,
-                    spec.arch.name()
-                );
-            }
-            if !spec.below_quality_floor.is_empty() {
-                if c.engine.quant_policy == "strict" && !c.engine.allow_low_bit {
-                    bail!(
-                        "{}: weights use {:?}, below 4-bit quality floor under quant_policy=strict; pass --allow-low-bit or set engine.quant_policy = \"warn\"",
+
+        if use_cuda {
+            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+            {
+                let gpus_all = cuda_gpus;
+                if a.autotune {
+                    if let Some((m0, loc0)) = c.models.first().zip(locals.first()) {
+                        let p0 = &loc0.main;
+                        let task_h = (!m0.task.is_empty()).then_some(m0.task.as_str());
+                        let spec0 = if p0.extension().and_then(|s| s.to_str()) == Some("gguf") {
+                            ModelSpec::from_gguf(&Gguf::open(p0)?)?
+                        } else {
+                            ModelSpec::from_hf_dir(p0, task_h)?
+                        };
+                        let prof = TuneProfile::parse(&a.tune_profile);
+                        let hw = HostHardware::detect(gpus_all.clone());
+                        let rec = autotune(&hw, &spec0, prof);
+                        tracing::info!(
+                            "AutoTune ({:?}): layout={} kv={} isq={} ctx={} max_users={}",
+                            prof,
+                            rec.parallel,
+                            rec.kv_cache_dtype,
+                            rec.isq,
+                            rec.recommended_context,
+                            rec.max_simultaneous_users
+                        );
+                        rec.apply_to(&mut c);
+                    }
+                }
+                for (m, loc) in c.models.iter().zip(&locals) {
+                    let path = &loc.main;
+                    if let Some(dir) = embed_model_dir(m) {
+                        runtimes.push(hf_non_gguf_runtime(&c, m, &dir, &gpus_all)?);
+                        continue;
+                    }
+                    if path.extension().and_then(|s| s.to_str()) != Some("gguf") {
+                        runtimes.push(hf_non_gguf_runtime(&c, m, path, &gpus_all)?);
+                        continue;
+                    }
+                    let mut spec = {
+                        let g = Gguf::open(path)?;
+                        ModelSpec::from_gguf(&g)?
+                    };
+                    if let Some(tk) = ModelKind::from_task_str(&m.task) {
+                        spec.kind = tk;
+                    }
+                    let g = Gguf::open(path)?;
+                    if !spec.supported() {
+                        bail!(
+                            "{}: architecture {:?} is not supported yet (see docs/VLLM_REPLACEMENT.md)",
+                            m.name,
+                            spec.arch.name()
+                        );
+                    }
+                    if !spec.below_quality_floor.is_empty() && !is_desktop {
+                        if c.engine.quant_policy == "strict" && !c.engine.allow_low_bit {
+                            bail!(
+                                "{}: weights use {:?}, below 4-bit quality floor under quant_policy=strict; pass --allow-low-bit or set engine.quant_policy = \"warn\"",
+                                m.name,
+                                spec.below_quality_floor
+                            );
+                        } else if c.engine.quant_policy == "warn" {
+                            tracing::warn!(
+                                "{}: serving sub-4-bit quantization {:?} — expect higher perplexity vs Q4_K/Q6_K/Q8_0",
+                                m.name,
+                                spec.below_quality_floor
+                            );
+                        }
+                    }
+                    let sel = gpu::select(&gpus_all, if m.gpus.is_empty() { &c.engine.gpus } else { &m.gpus });
+                    let context = effective_context(&c, m, &spec);
+                    let plan = planner::plan(&plan_input(
+                        &c,
+                        &spec,
+                        &sel,
+                        context,
+                        if m.parallel.is_empty() { None } else { Some(m.parallel.as_str()) },
+                    ))
+                    .with_context(|| format!("placing {}", m.name))?;
+                    tracing::info!(
+                        "{}: {:?} ({} replica(s)) on GPUs {:?}, ~{:.0} tok/s single stream",
                         m.name,
-                        spec.below_quality_floor
+                        plan.strategy,
+                        plan.replicas,
+                        plan.gpus_used,
+                        plan.est_decode_tps
                     );
-                } else if c.engine.quant_policy == "warn" {
-                    tracing::warn!(
-                        "{}: serving sub-4-bit quantization {:?} — expect higher perplexity vs Q4_K/Q6_K/Q8_0",
+                    let n_reps = plan.replicas.max(1);
+                    let gpus_per_rep = (plan.gpus_used.len() / n_reps).max(1);
+                    let spec_mode_req = if m.draft.eq_ignore_ascii_case("off") || m.draft.eq_ignore_ascii_case("none") {
+                        "off".to_string()
+                    } else if !m.speculative.is_empty() {
+                        tllm_core::config::normalize_speculative_mode(&m.speculative)
+                    } else {
+                        c.engine.speculative.clone()
+                    };
+                    let eff_kv_dtype = if m.kv_cache_dtype.is_empty() {
+                        c.engine.kv_cache_dtype.as_str()
+                    } else {
+                        m.kv_cache_dtype.as_str()
+                    };
+                    let eff_kv_norm = tllm_core::config::normalize_kv_cache_dtype(eff_kv_dtype);
+                    let eff_isq = if m.isq.is_empty() { c.engine.isq.as_str() } else { m.isq.as_str() };
+                    let explicit_draft = if !c.engine.spec_draft_model.is_empty() {
+                        let dp = Path::new(&c.engine.spec_draft_model);
+                        dp.is_file().then(|| dp.to_path_buf())
+                    } else {
+                        None
+                    };
+                    let mut backends = Vec::with_capacity(n_reps);
+                    // An explicit capture list caps `cuda_graph_max_bs` at its largest size.
+                    let graph_sizes = tllm_core::config::parse_batch_sizes(&c.engine.cuda_graph_batch_sizes)?;
+                    for rep_idx in 0..n_reps {
+                        let rep_ordinals = &plan.gpus_used
+                            [rep_idx * gpus_per_rep..((rep_idx + 1) * gpus_per_rep).min(plan.gpus_used.len())];
+                        let rep_gpus: Vec<GpuInfo> =
+                            sel.iter().filter(|gpu_info| rep_ordinals.contains(&gpu_info.ordinal)).cloned().collect();
+                        let slice_gpus = if rep_gpus.is_empty() { sel.as_slice() } else { rep_gpus.as_slice() };
+                        backends.push(tllm_cuda::backend::load(tllm_cuda::backend::LoadRequest {
+                            spec: &spec,
+                            gguf: &g,
+                            plan: &plan,
+                            gpus: slice_gpus,
+                            path: path.as_path(),
+                            kv_cache_dtype: &eff_kv_norm,
+                            kv_block_size: c.engine.kv_block_size as usize,
+                            isq: eff_isq,
+                            mmproj_override: loc.mmproj.clone(),
+                            draft_override: explicit_draft.clone().or_else(|| loc.draft.clone()),
+                            speculative: spec_mode_req.clone(),
+                            gpu_memory_fraction: c.engine.gpu_memory_fraction as f32,
+                            cuda_graphs: c.engine.cuda_graphs,
+                            cuda_graph_max_bs: graph_sizes
+                                .last()
+                                .map_or(c.engine.cuda_graph_max_bs as usize, |&m| m as usize),
+                            cuda_graph_batch_sizes: graph_sizes.iter().map(|&b| b as usize).collect(),
+                            chunked_prefill_size: c.engine.chunked_prefill_size as usize,
+                            allreduce_strategy: c.engine.allreduce_strategy.clone(),
+                        })?);
+                    }
+                    runtimes.push(runtime_from(&c, m, &g, &spec, backends, chat_template_override.as_deref(), true)?);
+                }
+                discovered_gpus = gpus_all;
+            }
+        } else {
+            // Non-NVIDIA cross-platform path: Apple Silicon (Metal), AMD/Intel (Vulkan/DX12), or tiered CPU via `tllm-wgpu`.
+            let force_cpu = backend_pref == "cpu";
+            let budget = build_desktop_tiered_budget(&desktop_hw, &c, force_cpu);
+            let primary_label = if force_cpu {
+                "CPU (forced via backend=cpu)".to_string()
+            } else if let Some(pg) = desktop_hw.primary_gpu() {
+                format!("{} [{}/{}]", pg.name, pg.vendor, pg.backend)
+            } else {
+                "CPU (no GPU adapter detected)".to_string()
+            };
+            tracing::info!(
+                device = %primary_label,
+                vram_budget = %human(budget.vram_bytes),
+                ram_budget = %human(budget.ram_bytes),
+                mmap_stream = budget.allow_mmap_stream,
+                "using cross-platform tllm-wgpu / tiered CPU GGUF backend"
+            );
+            for (m, loc) in c.models.iter().zip(&locals) {
+                let path = &loc.main;
+                if path.extension().and_then(|s| s.to_str()) != Some("gguf") {
+                    bail!(
+                        "{}: non-GGUF model ({}) currently requires an NVIDIA CUDA GPU; use a GGUF pack on Apple/AMD/Intel/CPU",
                         m.name,
-                        spec.below_quality_floor
+                        path.display()
                     );
                 }
+                let g = Gguf::open(path)?;
+                let mut spec = ModelSpec::from_gguf(&g)?;
+                if let Some(tk) = ModelKind::from_task_str(&m.task) {
+                    spec.kind = tk;
+                }
+                if !spec.below_quality_floor.is_empty() && !is_desktop {
+                    if c.engine.quant_policy == "strict" && !c.engine.allow_low_bit {
+                        bail!(
+                            "{}: weights use {:?}, below 4-bit quality floor under quant_policy=strict; pass --allow-low-bit or set engine.quant_policy = \"warn\"",
+                            m.name,
+                            spec.below_quality_floor
+                        );
+                    } else if c.engine.quant_policy == "warn" {
+                        tracing::warn!(
+                            "{}: serving sub-4-bit quantization {:?} — expect higher perplexity vs Q4_K/Q6_K/Q8_0",
+                            m.name,
+                            spec.below_quality_floor
+                        );
+                    }
+                }
+                let backend = tllm_wgpu::load_desktop_backend(path, budget, None)
+                    .with_context(|| format!("loading {} with tllm-wgpu desktop backend", m.name))?;
+                // `tllm-wgpu` uses per-sequence contiguous KV storage, so disable block-level prefix sharing.
+                runtimes.push(runtime_from(&c, m, &g, &spec, vec![backend], chat_template_override.as_deref(), false)?);
             }
-            let sel = gpu::select(&gpus_all, if m.gpus.is_empty() { &c.engine.gpus } else { &m.gpus });
-            let context = effective_context(&c, m, &spec);
-            let plan = planner::plan(&plan_input(
-                &c,
-                &spec,
-                &sel,
-                context,
-                if m.parallel.is_empty() { None } else { Some(m.parallel.as_str()) },
-            ))
-            .with_context(|| format!("placing {}", m.name))?;
-            tracing::info!(
-                "{}: {:?} ({} replica(s)) on GPUs {:?}, ~{:.0} tok/s single stream",
-                m.name,
-                plan.strategy,
-                plan.replicas,
-                plan.gpus_used,
-                plan.est_decode_tps
-            );
-            let n_reps = plan.replicas.max(1);
-            let gpus_per_rep = (plan.gpus_used.len() / n_reps).max(1);
-            let spec_mode_req = if m.draft.eq_ignore_ascii_case("off") || m.draft.eq_ignore_ascii_case("none") {
-                "off".to_string()
-            } else if !m.speculative.is_empty() {
-                tllm_core::config::normalize_speculative_mode(&m.speculative)
-            } else {
-                c.engine.speculative.clone()
-            };
-            let eff_kv_dtype =
-                if m.kv_cache_dtype.is_empty() { c.engine.kv_cache_dtype.as_str() } else { m.kv_cache_dtype.as_str() };
-            let eff_kv_norm = tllm_core::config::normalize_kv_cache_dtype(eff_kv_dtype);
-            let eff_isq = if m.isq.is_empty() { c.engine.isq.as_str() } else { m.isq.as_str() };
-            let explicit_draft = if !c.engine.spec_draft_model.is_empty() {
-                let dp = Path::new(&c.engine.spec_draft_model);
-                dp.is_file().then(|| dp.to_path_buf())
-            } else {
-                None
-            };
-            let mut backends = Vec::with_capacity(n_reps);
-            // An explicit capture list caps `cuda_graph_max_bs` at its largest size.
-            let graph_sizes = tllm_core::config::parse_batch_sizes(&c.engine.cuda_graph_batch_sizes)?;
-            for rep_idx in 0..n_reps {
-                let rep_ordinals =
-                    &plan.gpus_used[rep_idx * gpus_per_rep..((rep_idx + 1) * gpus_per_rep).min(plan.gpus_used.len())];
-                let rep_gpus: Vec<GpuInfo> =
-                    sel.iter().filter(|gpu_info| rep_ordinals.contains(&gpu_info.ordinal)).cloned().collect();
-                let slice_gpus = if rep_gpus.is_empty() { sel.as_slice() } else { rep_gpus.as_slice() };
-                backends.push(tllm_cuda::backend::load(tllm_cuda::backend::LoadRequest {
-                    spec: &spec,
-                    gguf: &g,
-                    plan: &plan,
-                    gpus: slice_gpus,
-                    path: path.as_path(),
-                    kv_cache_dtype: &eff_kv_norm,
-                    kv_block_size: c.engine.kv_block_size as usize,
-                    isq: eff_isq,
-                    mmproj_override: loc.mmproj.clone(),
-                    draft_override: explicit_draft.clone().or_else(|| loc.draft.clone()),
-                    speculative: spec_mode_req.clone(),
-                    gpu_memory_fraction: c.engine.gpu_memory_fraction as f32,
-                    cuda_graphs: c.engine.cuda_graphs,
-                    cuda_graph_max_bs: graph_sizes.last().map_or(c.engine.cuda_graph_max_bs as usize, |&m| m as usize),
-                    cuda_graph_batch_sizes: graph_sizes.iter().map(|&b| b as usize).collect(),
-                    chunked_prefill_size: c.engine.chunked_prefill_size as usize,
-                    allreduce_strategy: c.engine.allreduce_strategy.clone(),
-                })?);
-            }
-            runtimes.push(runtime_from(&c, m, &g, &spec, backends, chat_template_override.as_deref())?);
         }
-        discovered_gpus = gpus_all;
     }
+
+    tracing::info!(
+        mode = %c.server.mode,
+        ollama_api = c.server.ollama_enabled(),
+        endpoint = %format!("{}://{}:{}", crate::tls::scheme(&c), c.server.host, c.server.port),
+        "TueriLLM server ready"
+    );
 
     let mcp = if c.mcp.iter().any(|m| m.enabled) {
         let cfgs: Vec<tllm_tools::McpServerConfig> = c
@@ -530,12 +939,14 @@ fn infer_mock_kind(m: &ModelEntry) -> ModelKind {
 /// Build a servable runtime for any non-GGUF Hugging Face model directory (`Safetensors`, `ONNX`, `BIN`):
 /// Mistral Embed tower, BERT/RoBERTa/XLM-R/ModernBERT/BGE embeddings & rerankers & classifiers,
 /// Whisper/Moonshine STT, Kokoro/Parler/Orpheus TTS, ACE-Step/MusicGen, and Wan2.1/LTX-Video!
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
 fn hf_non_gguf_runtime(
     c: &Config,
     m: &ModelEntry,
     path_or_dir: &Path,
     gpus_all: &[GpuInfo],
 ) -> Result<tllm_server::ModelRuntime> {
+    use tllm_core::arch::Arch;
     use tllm_core::engine::{spawn, Backend, EngineOptions};
     let dir = if path_or_dir.is_file() { path_or_dir.parent().unwrap_or(path_or_dir) } else { path_or_dir };
     let task_hint = (!m.task.is_empty()).then_some(m.task.as_str());
@@ -609,6 +1020,7 @@ fn runtime_from(
     spec: &ModelSpec,
     backends: Vec<Box<dyn tllm_core::engine::Backend>>,
     chat_template_override: Option<&str>,
+    allow_prefix_cache: bool,
 ) -> Result<tllm_server::ModelRuntime> {
     use tllm_core::engine::{spawn, EngineOptions};
     let tok = tllm_core::tokenizer::Tokenizer::from_gguf(g)?;
@@ -646,8 +1058,10 @@ fn runtime_from(
     // honor `block_table` through `PagedKvPool`, so automatic prefix caching works end-to-end!
     // Only recurrent-SSM `NemoChonk` (and single-GPU contiguous `MuseGlimmer` fallback) disable it.
     let single_gpu_glimmer = spec.arch == tllm_core::arch::Arch::MuseGlimmer && c.engine.parallel == "dp1";
-    let prefix_cache =
-        c.engine.prefix_cache && !matches!(spec.arch, tllm_core::arch::Arch::NemoChonk) && !single_gpu_glimmer;
+    let prefix_cache = allow_prefix_cache
+        && c.engine.prefix_cache
+        && !matches!(spec.arch, tllm_core::arch::Arch::NemoChonk)
+        && !single_gpu_glimmer;
     let spec_mode_str = if m.draft.eq_ignore_ascii_case("off") || m.draft.eq_ignore_ascii_case("none") {
         "off".to_string()
     } else if !m.speculative.is_empty() {
@@ -745,25 +1159,27 @@ fn plan_input<'a>(
 }
 
 fn host_ram_bytes() -> u64 {
-    std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("MemTotal:"))
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|v| v.parse::<u64>().ok())
-        })
-        .map(|kb| kb * 1024)
-        .unwrap_or(64 << 30)
+    let ram = DesktopHardware::detect(Path::new("."), vec![]).total_ram_bytes;
+    if ram > 0 {
+        ram
+    } else {
+        64 << 30
+    }
 }
 
+#[allow(dead_code)]
 struct HubResolvedPaths {
     main: PathBuf,
     mmproj: Option<PathBuf>,
     draft: Option<PathBuf>,
 }
 
-async fn ensure_local(h: &Hub, c: &Config, m: &ModelEntry) -> Result<HubResolvedPaths> {
+async fn ensure_local(
+    h: &Hub,
+    c: &Config,
+    m: &ModelEntry,
+    desktop_hw: Option<&DesktopHardware>,
+) -> Result<HubResolvedPaths> {
     let apply_entry_draft = |manifest_draft: Option<PathBuf>| -> Option<PathBuf> {
         if m.draft.is_empty() {
             manifest_draft
@@ -781,6 +1197,27 @@ async fn ensure_local(h: &Hub, c: &Config, m: &ModelEntry) -> Result<HubResolved
     let p = Path::new(&m.source);
     if p.exists() {
         return Ok(HubResolvedPaths { main: p.to_path_buf(), mmproj: None, draft: apply_entry_draft(None) });
+    }
+    if let Some(hw) = desktop_hw {
+        let _ = validate_desktop_source(&m.source)?;
+        let r = ModelRef::parse(&m.source).with_context(|| {
+            format!("model {}: source {:?} is neither a file nor a Hugging Face ref", m.name, m.source)
+        })?;
+        if let Some(l) = h.find_local(&r) {
+            return Ok(HubResolvedPaths { main: l.main, mmproj: l.mmproj, draft: apply_entry_draft(l.draft) });
+        }
+        if let Ok(dm) = validate_desktop_source(&m.source) {
+            let fit = assess_fit(hw, dm);
+            if fit.tier == FitTier::InsufficientStorage {
+                bail!("Desktop Mode storage check failed for {}: {}", dm.label, fit.reason);
+            }
+        }
+        if c.hub.offline {
+            bail!("model {} ({}) is not in {} and hub.offline is set", m.name, m.source, c.cache_dir().display());
+        }
+        tracing::info!("pulling {} for model {}", m.source, m.name);
+        let l = h.pull(&r, progress_printer()).await?;
+        return Ok(HubResolvedPaths { main: l.main, mmproj: l.mmproj, draft: apply_entry_draft(l.draft) });
     }
     let r = ModelRef::parse(&m.source)
         .with_context(|| format!("model {}: source {:?} is neither a file nor a Hugging Face ref", m.name, m.source))?;
@@ -810,8 +1247,20 @@ fn progress_printer() -> impl Fn(tllm_hub::Progress) + Send + Sync {
 
 pub async fn pull(explicit: Option<&Path>, a: PullArgs) -> Result<()> {
     let c = Config::load(explicit)?.config;
-    let h = hub(&c, a.allow_low_bit)?;
-    let r = ModelRef::parse(&a.model)?;
+    let eff_mode = a.mode_override.unwrap_or(c.server.mode);
+    let (source_ref, allow_low_bit) = if eff_mode == RunMode::Desktop {
+        let hw = detect_desktop_hardware(&c.cache_dir());
+        let (resolved, dm) = guard_and_resolve_desktop_source(&a.model, &hw, !a.dry_run)?;
+        if let Some(dm) = dm {
+            let fit = assess_fit(&hw, dm);
+            println!("Desktop Mode: {}  →  {}  [{}]", dm.label, resolved, fit_tier_badge(fit.tier, false));
+        }
+        (resolved, true)
+    } else {
+        (a.model, a.allow_low_bit)
+    };
+    let h = hub(&c, allow_low_bit)?;
+    let r = ModelRef::parse(&source_ref)?;
     let res = h.resolve(&r).await?;
     println!("{}  quant {}  ({} file(s), {})", res.model_ref, res.quant, res.files.len(), human(res.total_bytes()));
     if let Some(m) = &res.mmproj {
@@ -834,6 +1283,13 @@ pub async fn search(explicit: Option<&Path>, a: SearchArgs) -> Result<()> {
     use std::io::IsTerminal;
 
     let c = Config::load(explicit)?.config;
+    let eff_mode = a.mode_override.unwrap_or(c.server.mode);
+    if eff_mode == RunMode::Desktop {
+        println!(
+            "Note: Desktop Mode restricts downloads to curated Strata & LocalMaxxer models \
+             (run `tuerillm desktop models`, or pass `--mode server` to pull arbitrary Hugging Face repos).\n"
+        );
+    }
     if c.hub.offline {
         bail!("hub.offline is set; search needs network access");
     }
@@ -884,6 +1340,9 @@ pub async fn search(explicit: Option<&Path>, a: SearchArgs) -> Result<()> {
     };
     let Some(n) = choice else { return Ok(()) };
     let hit = hits.get(n.wrapping_sub(1)).with_context(|| format!("no result #{n}"))?;
+    if eff_mode == RunMode::Desktop {
+        let _ = validate_desktop_source(&hit.repo)?;
+    }
 
     // Resolve the repo; on a terminal, let the user pick a quant from the available variants.
     let r = ModelRef::parse(&hit.repo)?;
@@ -1042,8 +1501,9 @@ pub async fn show(explicit: Option<&Path>, model: &str) -> Result<()> {
     } else {
         println!("  quality floor    BELOW ({:?}); serving needs engine.allow_low_bit", s.below_quality_floor);
     }
-    let ready = tllm_cuda::backend::kernels_ready(&s.arch);
-    println!("  CUDA kernels     {}", if ready { "available" } else { "not in this build yet (see docs/ROADMAP.md)" });
+    let ready = crate::cuda_kernels_ready(&s.arch);
+    println!("  CUDA kernels     {}", if ready { "available" } else { "not in this build (or disabled on macOS)" });
+    println!("  Desktop backend  available (tllm-wgpu Metal/Vulkan/DX12 + tiered CPU)");
     Ok(())
 }
 
@@ -1115,9 +1575,9 @@ pub async fn plan(explicit: Option<&Path>, a: PlanArgs) -> Result<()> {
     let gpus = match &a.simulate {
         Some(s) => simulate(s)?,
         None => {
-            let found = tllm_cuda::discover()?;
+            let found = crate::cuda_discover()?;
             if found.is_empty() {
-                bail!("no NVIDIA GPU visible here; use --simulate, e.g. --simulate 2xL40S");
+                bail!("no NVIDIA GPU visible here; use --simulate, e.g. --simulate 2xL40S, or run `tuerillm desktop status`");
             }
             gpu::select(&found, a.gpus.as_deref().unwrap_or(&c.engine.gpus))
         }
@@ -1245,7 +1705,7 @@ pub async fn tune(explicit: Option<&Path>, a: TuneArgs) -> Result<()> {
     let (spec, _from) = open_spec_any(&c, &target, task_hint).await?;
     let gpus = match &a.simulate {
         Some(s) => simulate(s)?,
-        None => tllm_cuda::discover()?,
+        None => crate::cuda_discover()?,
     };
     let hw = HostHardware::detect(gpus);
     let prof = TuneProfile::parse(&a.profile);
@@ -1302,7 +1762,16 @@ pub async fn catalog_cmd(explicit: Option<&Path>, a: CatalogArgs) -> Result<()> 
     }
     if let Some(n) = a.pull {
         let chosen = entries.get(n.wrapping_sub(1)).with_context(|| format!("no catalog entry #{n}"))?;
-        pull(explicit, PullArgs { model: chosen.source.to_string(), allow_low_bit: true, dry_run: false }).await?;
+        pull(
+            explicit,
+            PullArgs {
+                model: chosen.source.to_string(),
+                allow_low_bit: true,
+                dry_run: false,
+                mode_override: a.mode_override,
+            },
+        )
+        .await?;
     } else {
         println!("\nPull any entry with:  tuerillm catalog -m {} --pull <#>   or launch `tuerillm ui`", a.modality);
     }
@@ -1310,54 +1779,91 @@ pub async fn catalog_cmd(explicit: Option<&Path>, a: CatalogArgs) -> Result<()> 
 }
 
 pub fn gpus() -> Result<()> {
-    if !tllm_cuda::driver_present() {
-        println!("No NVIDIA driver found.");
-        println!("  VM / bare metal: install the NVIDIA driver (535+).");
-        println!("  Docker: run with --gpus all (NVIDIA Container Toolkit).");
-        println!("  Kubernetes: request nvidia.com/gpu and use the NVIDIA device plugin / GPU Operator.");
-        return Ok(());
-    }
-    let list = tllm_cuda::discover()?;
-    if list.is_empty() {
-        println!("driver present, but no GPUs are visible (check CUDA_VISIBLE_DEVICES / NVIDIA_VISIBLE_DEVICES)");
-    }
-    for g in list {
-        let f = gpu::features(g.cc);
-        let caps = match f {
-            Some(f) => {
-                let mut v = vec![format!("{:?}", f.family)];
-                if f.bf16 {
-                    v.push("bf16".into())
-                }
-                if f.fp8 {
-                    v.push("fp8".into())
-                }
-                if f.fp4 {
-                    v.push("fp4".into())
-                }
-                if f.cp_async {
-                    v.push("cp.async".into())
-                }
-                v.join(" ")
+    let mut any_printed = false;
+    if crate::cuda_driver_present() {
+        let list = crate::cuda_discover()?;
+        if !list.is_empty() {
+            println!("NVIDIA CUDA GPUs:");
+            any_printed = true;
+            for g in list {
+                let f = gpu::features(g.cc);
+                let caps = match f {
+                    Some(f) => {
+                        let mut v = vec![format!("{:?}", f.family)];
+                        if f.bf16 {
+                            v.push("bf16".into())
+                        }
+                        if f.fp8 {
+                            v.push("fp8".into())
+                        }
+                        if f.fp4 {
+                            v.push("fp4".into())
+                        }
+                        if f.cp_async {
+                            v.push("cp.async".into())
+                        }
+                        v.join(" ")
+                    }
+                    None => "UNSUPPORTED (needs Turing sm_75 or newer)".into(),
+                };
+                println!(
+                    "  [{}] {:<28} {}  {} total, {} free, ~{:.0} GB/s  {}",
+                    g.ordinal,
+                    g.name,
+                    g.cc,
+                    human(g.total_bytes),
+                    human(g.free_bytes),
+                    g.mem_bw_gbs,
+                    caps
+                );
             }
-            None => "UNSUPPORTED (needs Turing sm_75 or newer)".into(),
-        };
-        println!(
-            "[{}] {:<28} {}  {} total, {} free, ~{:.0} GB/s  {}",
-            g.ordinal,
-            g.name,
-            g.cc,
-            human(g.total_bytes),
-            human(g.free_bytes),
-            g.mem_bw_gbs,
-            caps
-        );
+        }
+    }
+
+    let wgpu_adapters = tllm_wgpu::probe_adapters();
+    if !wgpu_adapters.is_empty() {
+        if any_printed {
+            println!();
+        }
+        println!("Cross-Platform GPU / iGPU Adapters (tllm-wgpu: Metal / Vulkan / DX12):");
+        any_printed = true;
+        for a in &wgpu_adapters {
+            let dg = wgpu_adapter_to_desktop_gpu(a);
+            let mem_kind = if dg.unified_memory { "unified" } else { "est. VRAM" };
+            let form = if dg.integrated { "iGPU" } else { "dGPU" };
+            println!(
+                "  [{}] {:<28} {}/{} ({})  {} {}, ~{:.0} GB/s",
+                a.index,
+                a.name,
+                dg.vendor,
+                dg.backend,
+                form,
+                human(dg.vram_bytes),
+                mem_kind,
+                dg.est_bw_gbs
+            );
+        }
+    }
+
+    if !any_printed {
+        println!("No NVIDIA CUDA or wgpu hardware GPU/iGPU adapters detected.");
+        println!("  Desktop Mode automatically runs on the multi-threaded pure-Rust tiered CPU + mmap backend.");
+        println!("  NVIDIA servers: install NVIDIA driver 535+, or run Docker with --gpus all.");
     }
     Ok(())
 }
 
 pub async fn run_chat(explicit: Option<&Path>, a: RunArgs) -> Result<()> {
     let c = Config::load(explicit)?.config;
+    let eff_mode = a.mode_override.unwrap_or(c.server.mode);
+    if eff_mode == RunMode::Desktop {
+        if let Some(ref m) = a.model {
+            if !Path::new(m).exists() && m.contains('/') {
+                let hw = detect_desktop_hardware(&c.cache_dir());
+                let _ = guard_and_resolve_desktop_source(m, &hw, false)?;
+            }
+        }
+    }
     let host = if c.server.host == "0.0.0.0" { "127.0.0.1".to_string() } else { c.server.host.clone() };
     let url = a.url.clone().unwrap_or_else(|| format!("{}://{host}:{}", crate::tls::scheme(&c), c.server.port));
     let key = a.api_key.clone().or_else(|| c.api_keys().ok().and_then(|k| k.keys().next().cloned()));
@@ -1485,5 +1991,61 @@ mod tests {
         assert_eq!(g[2].name, "Tesla T4");
         assert_eq!(simulate("RTX5090").unwrap()[0].cc, ComputeCap::new(12, 0));
         assert!(simulate("3xV100").is_err());
+    }
+
+    #[test]
+    fn desktop_guard_and_tiered_budget() {
+        let gib = |n: u64| n << 30;
+        let hw = DesktopHardware {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            cpu_cores: 12,
+            total_ram_bytes: gib(24),
+            avail_ram_bytes: gib(18),
+            storage_free_bytes: gib(200),
+            storage_total_bytes: gib(512),
+            cache_dir: std::env::temp_dir(),
+            gpus: vec![DesktopGpu {
+                name: "Apple M4 Pro GPU".into(),
+                vendor: DesktopGpuVendor::Apple,
+                backend: ComputeBackend::Metal,
+                vram_bytes: gib(24),
+                unified_memory: true,
+                integrated: true,
+                est_bw_gbs: 273.0,
+            }],
+        };
+
+        // Allowlisted short ID resolves to an exact Strata/LocalMaxxer HF pack.
+        let (resolved, dm) = guard_and_resolve_desktop_source("qwen4-35b-a3b", &hw, true).unwrap();
+        assert_eq!(dm.unwrap().id, "qwen4-35b-a3b");
+        assert!(resolved.contains('/'));
+
+        // Arbitrary non-allowlisted HF repo is strictly blocked in Desktop Mode.
+        assert!(guard_and_resolve_desktop_source("meta-llama/Llama-3.3-70B-Instruct", &hw, true).is_err());
+
+        // Existing local file path stays allowed in Desktop Mode.
+        let tmp_file = std::env::temp_dir().join(format!("tllm-local-guard-{}.gguf", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&tmp_file, b"GGUF").unwrap();
+        let (local_res, local_dm) = guard_and_resolve_desktop_source(tmp_file.to_str().unwrap(), &hw, true).unwrap();
+        assert_eq!(local_res, tmp_file.to_str().unwrap());
+        assert!(local_dm.is_none());
+        std::fs::remove_file(&tmp_file).ok();
+
+        // Low-disk storage guard blocks downloads when free disk is insufficient.
+        let mut low_disk = hw.clone();
+        low_disk.storage_free_bytes = gib(2);
+        assert!(guard_and_resolve_desktop_source("lfm2.5-8b-a1b", &low_disk, true).is_err());
+
+        // Tiered budget respects unified memory cap and `--backend cpu` (vram_bytes = 0).
+        let cfg = Config::default();
+        let b_gpu = build_desktop_tiered_budget(&hw, &cfg, false);
+        assert_eq!(b_gpu.vram_bytes, gib(18)); // 75% of 24 GiB unified
+        assert_eq!(b_gpu.ram_bytes, gib(18));
+        assert!(b_gpu.allow_mmap_stream);
+
+        let b_cpu = build_desktop_tiered_budget(&hw, &cfg, true);
+        assert_eq!(b_cpu.vram_bytes, 0);
+        assert!(b_cpu.allow_mmap_stream);
     }
 }

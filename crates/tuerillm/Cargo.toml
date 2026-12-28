@@ -11,14 +11,16 @@ name = "tuerillm"
 path = "src/main.rs"
 
 [features]
-default = ["ptc"]
+default = ["ptc", "cuda"]
 ptc = ["tllm-server/ptc", "tllm-tools/ptc"]
+cuda = ["dep:tllm-cuda"]
 
 [dependencies]
 tllm-gguf.workspace = true
 tllm-core.workspace = true
 tllm-hub.workspace = true
-tllm-cuda.workspace = true
+tllm-cuda = { workspace = true, optional = true }
+tllm-wgpu.workspace = true
 tllm-tools.workspace = true
 tllm-server.workspace = true
 anyhow.workspace = true
