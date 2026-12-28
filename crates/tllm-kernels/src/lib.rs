@@ -38,6 +38,9 @@ mod kernels {
     #[cfg(feature = "mma")]
     mod w8a8_tiled;
 
+    /// Post-all-reduce hyper-connection write fused with the next readout(s) + RMSNorm
+    /// (`nc_hc_write_read2_norm_f32`; FlashInfer/SGLang/vLLM AR+add+RMSNorm fusion).
+    mod nc_fuse2;
     /// Fused `NemoChonk` wide-residual (hyper-connection) readout / readout+RMSNorm / write mix
     /// (`nc_hc_*`), bit-identical to the eager `memcpy` + `scale` + `add_assign` chains.
     mod nc_fused;

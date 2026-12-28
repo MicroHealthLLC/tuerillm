@@ -433,6 +433,8 @@ const MAX_MOE_MICRO_BATCH: usize = 64;
 /// `cuMemAlloc` / `cuMemFree` global driver locks!
 struct NcGpuWorkspace {
     cap_rows: usize,
+    /// Post-all-reduce hc write + next readout(s) fusion (`None`: kernel missing / prefill ws).
+    fuse: Option<NcFuseK>,
     ids: CudaSlice<u32>,
     x0: CudaSlice<f32>,
     streams: Vec<CudaSlice<f32>>,
@@ -669,8 +671,20 @@ impl NcGpuWorkspace {
         let mtp_rows = if prefill_only { 1 } else { r * h };
         let mtp_fused_rows = if prefill_only { 1 } else { r * 2 * h };
 
+        let fuse = if prefill_only || !fused_hc_enabled() || !nc_fuse_post_ar_enabled() {
+            None
+        } else {
+            match NcFuseK::load(s) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    tracing::warn!("nc_hc_write_read2_norm_f32 unavailable ({e:#}); unfused post-AR hc path");
+                    None
+                }
+            }
+        };
         Ok(Self {
             cap_rows: r,
+            fuse,
             ids: s.alloc_zeros::<u32>(r)?,
             x0: s.alloc_zeros::<f32>(r * h)?,
             streams,
@@ -781,6 +795,107 @@ const MTP_CHAIN_MAX: usize = 16;
 
 /// Floats per rank in the packed cross-rank argmax buffer (`nc_mtp_pack_best`).
 const NC_PACK: usize = 8;
+
+/// `TLLM_NC_FUSE_POST_AR=0` disables [`NcFuseK`] (post-all-reduce hc write + next readouts).
+fn nc_fuse_post_ar_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_NC_FUSE_POST_AR").map_or(true, |v| v != "0"))
+}
+
+/// `nc_fuse2.rs`: the hyper-connection write of an all-reduced block output fused with the next
+/// consumer's readout + RMSNorm (and the MoE shortcut readout), the decode "AR -> residual add ->
+/// RMSNorm" fusion of FlashInfer `trtllm_allreduce_fusion` / SGLang fused `add_rmsnorm` / vLLM
+/// `AllReduceFusionPass`. Bit-identical to `nc_hc_write` followed by `nc_hc_read_norm`(s).
+struct NcFuseK {
+    _module: Arc<CudaModule>,
+    write_read2: CudaFunction,
+}
+
+/// Readouts that consume the streams right after a write: `a` -> `ws.normed` (+ `ws.read_buf`),
+/// optional `b` (MoE shortcut) -> `ws.shortcut_buf`.
+struct HcNextReads<'a> {
+    a: (&'a [f32], &'a CudaSlice<f32>),
+    b: Option<(&'a [f32], &'a CudaSlice<f32>)>,
+}
+
+impl NcFuseK {
+    fn load(s: &Arc<CudaStream>) -> Result<Self> {
+        let module = s.context().load_module(cudarc::nvrtc::Ptx::from_src(crate::ptx::KERNELS_PTX))?;
+        let write_read2 = module.load_function("nc_hc_write_read2_norm_f32")?;
+        Ok(Self { _module: module, write_read2 })
+    }
+}
+
+/// The readouts layer `lw` starts with: mixer input (`hc_attn.read` + `mixer_norm`) and, for a
+/// MoE layer with a pre-attention shortcut, `hc_moe_read` + `pre_exp_norm`.
+fn layer_entry_reads(lw: &NcLayer) -> HcNextReads<'_> {
+    let b = match &lw.ffn {
+        NcFfn::Moe { hc_moe_read: Some(mr), pre_exp_norm: Some(pn), .. } => Some((mr.as_slice(), pn)),
+        _ => None,
+    };
+    HcNextReads { a: (lw.hc_attn.read.as_slice(), &lw.mixer_norm), b }
+}
+
+/// Hyper-connection write of the reduced `branch` (`conn`), fused with the `next` readouts when
+/// possible. Returns `true` when the readouts were done here (the caller must skip them).
+#[allow(clippy::too_many_arguments)]
+fn hc_write_fused(
+    k: &Kernels,
+    s: &Arc<CudaStream>,
+    ws: &mut NcGpuWorkspace,
+    branch: &CudaSlice<f32>,
+    conn: &WideConn,
+    next: Option<HcNextReads<'_>>,
+    eps: f32,
+    rows: usize,
+    dim: usize,
+) -> Result<bool> {
+    let c_cnt = ws.streams.len();
+    let (Some(fz), Some(nx)) = (ws.fuse.as_ref(), next) else {
+        wide_write_gpu(k, s, &mut ws.streams, &mut ws.next_streams, branch, conn, &mut ws.tmp, rows * dim)?;
+        return Ok(false);
+    };
+    if c_cnt == 0 || c_cnt > 4 || rows == 0 || dim == 0 {
+        wide_write_gpu(k, s, &mut ws.streams, &mut ws.next_streams, branch, conn, &mut ws.tmp, rows * dim)?;
+        return Ok(false);
+    }
+    let wc = hc_write_coef(conn, c_cnt);
+    let ra = hc_read_coef(nx.a.0, c_cnt);
+    let rb = nx.b.map(|(r, _)| hc_read_coef(r, c_cnt));
+    let mut p = [0u64; 4];
+    for (i, st) in ws.streams.iter().enumerate() {
+        p[i] = dev_addr_f32(s, st);
+    }
+    for i in c_cnt..4 {
+        p[i] = p[0];
+    }
+    let (n_rows, dim_u, n_streams) = (rows as u32, dim as u32, c_cnt as u32);
+    let wa = dev_addr_f32(s, nx.a.1);
+    let norm_a = dev_addr_f32(s, &ws.normed);
+    let read_a = dev_addr_f32(s, &ws.read_buf);
+    let (mask_b, cb, wb, norm_b) = match (rb, nx.b) {
+        (Some(rb), Some((_, w))) => (rb.mask, rb.c, dev_addr_f32(s, w), dev_addr_f32(s, &ws.shortcut_buf)),
+        _ => (0u32, [0.0f32; 4], 0u64, 0u64),
+    };
+    let mut lb = s.launch_builder(&fz.write_read2);
+    lb.arg(&p[0]).arg(&p[1]).arg(&p[2]).arg(&p[3]).arg(branch);
+    lb.arg(&n_rows).arg(&dim_u).arg(&n_streams).arg(&wc.mask).arg(&wc.wmask);
+    for row in &wc.m {
+        for v in row {
+            lb.arg(v);
+        }
+    }
+    for v in &wc.w {
+        lb.arg(v);
+    }
+    lb.arg(&ra.mask).arg(&ra.c[0]).arg(&ra.c[1]).arg(&ra.c[2]).arg(&ra.c[3]);
+    lb.arg(&wa).arg(&norm_a).arg(&read_a);
+    lb.arg(&mask_b).arg(&cb[0]).arg(&cb[1]).arg(&cb[2]).arg(&cb[3]);
+    lb.arg(&wb).arg(&norm_b).arg(&eps);
+    let cfg = LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+    unsafe { lb.launch(cfg) }?;
+    Ok(true)
+}
 
 /// `nc_graph.rs` kernels + per-GPU buffers of the device-resident MTP draft chain: each step's
 /// KV slot / key count is staged up front (`slots`, `seq_lens`), each step's greedy pick lands
@@ -5017,41 +5132,47 @@ impl NemoChonkBackend {
                 ws.dsa_rows.ready = false;
 
                 np_mark(s_g, NP_PRE);
+                let mut entry_read_done = false;
                 for (il, lw) in layers_g.iter().enumerate() {
                     // Capture MoE shortcut BEFORE attention writes into `streams` (`shortcut_moe_pos1 = true`)!
                     let has_shortcut = if let NcFfn::Moe { hc_moe_read: Some(mr), pre_exp_norm: Some(pn), .. } = &lw.ffn
                     {
-                        wide_read_norm_gpu(
-                            k_g,
-                            s_g,
-                            &ws.streams,
-                            mr,
-                            &mut ws.read_buf,
-                            &mut ws.tmp,
-                            &mut ws.shortcut_buf,
-                            pn,
-                            cfg_ref.eps,
-                            t_n,
-                            h,
-                        )?;
+                        if !entry_read_done {
+                            wide_read_norm_gpu(
+                                k_g,
+                                s_g,
+                                &ws.streams,
+                                mr,
+                                &mut ws.read_buf,
+                                &mut ws.tmp,
+                                &mut ws.shortcut_buf,
+                                pn,
+                                cfg_ref.eps,
+                                t_n,
+                                h,
+                            )?;
+                        }
                         true
                     } else {
                         false
                     };
 
-                    wide_read_norm_gpu(
-                        k_g,
-                        s_g,
-                        &ws.streams,
-                        &lw.hc_attn.read,
-                        &mut ws.read_buf,
-                        &mut ws.tmp,
-                        &mut ws.normed,
-                        &lw.mixer_norm,
-                        cfg_ref.eps,
-                        t_n,
-                        h,
-                    )?;
+                    if !entry_read_done {
+                        wide_read_norm_gpu(
+                            k_g,
+                            s_g,
+                            &ws.streams,
+                            &lw.hc_attn.read,
+                            &mut ws.read_buf,
+                            &mut ws.tmp,
+                            &mut ws.normed,
+                            &lw.mixer_norm,
+                            cfg_ref.eps,
+                            t_n,
+                            h,
+                        )?;
+                    }
+                    entry_read_done = false;
                     let normed_act =
                         if t_n == 1 { quantize_act_row(k_g, s_g, &mut ws.act_norm, &ws.normed, h)? } else { None };
 
@@ -5208,33 +5329,36 @@ impl NemoChonkBackend {
                         barrier_ref,
                     )?;
                     let o_reduced = unsafe { &*o_cells_ref[gi].get() };
-                    wide_write_gpu(
-                        k_g,
-                        s_g,
-                        &mut ws.streams,
-                        &mut ws.next_streams,
-                        o_reduced,
-                        &lw.hc_attn,
-                        &mut ws.tmp,
-                        t_n * h,
-                    )?;
+                    // Fused: hc write + the readout(s) consuming it (`nc_fuse2.rs`).
+                    let mix_next = match (&lw.ffn, &lw.ffn_norm) {
+                        (NcFfn::None, _) => layers_g.get(il + 1).map(layer_entry_reads),
+                        (_, Some(fnw)) => Some(HcNextReads { a: (lw.hc_ffn.read.as_slice(), fnw), b: None }),
+                        _ => None,
+                    };
+                    let mix_fused =
+                        hc_write_fused(k_g, s_g, ws, o_reduced, &lw.hc_attn, mix_next, cfg_ref.eps, t_n, h)?;
+                    if matches!(lw.ffn, NcFfn::None) {
+                        entry_read_done = mix_fused;
+                    }
                     np_mark(s_g, NP_MIX_AR);
 
                     if !matches!(lw.ffn, NcFfn::None) {
                         if let Some(fnw) = &lw.ffn_norm {
-                            wide_read_norm_gpu(
-                                k_g,
-                                s_g,
-                                &ws.streams,
-                                &lw.hc_ffn.read,
-                                &mut ws.read_buf,
-                                &mut ws.tmp,
-                                &mut ws.normed,
-                                fnw,
-                                cfg_ref.eps,
-                                t_n,
-                                h,
-                            )?;
+                            if !mix_fused {
+                                wide_read_norm_gpu(
+                                    k_g,
+                                    s_g,
+                                    &ws.streams,
+                                    &lw.hc_ffn.read,
+                                    &mut ws.read_buf,
+                                    &mut ws.tmp,
+                                    &mut ws.normed,
+                                    fnw,
+                                    cfg_ref.eps,
+                                    t_n,
+                                    h,
+                                )?;
+                            }
                         } else {
                             wide_read_gpu(
                                 k_g,
@@ -5301,15 +5425,16 @@ impl NemoChonkBackend {
                             )?;
                         }
                         let d_reduced = unsafe { &*d_cells_ref[gi].get() };
-                        wide_write_gpu(
+                        entry_read_done = hc_write_fused(
                             k_g,
                             s_g,
-                            &mut ws.streams,
-                            &mut ws.next_streams,
+                            ws,
                             d_reduced,
                             &lw.hc_ffn,
-                            &mut ws.tmp,
-                            t_n * h,
+                            layers_g.get(il + 1).map(layer_entry_reads),
+                            cfg_ref.eps,
+                            t_n,
+                            h,
                         )?;
                         np_mark(s_g, NP_FFN_AR);
                     }
@@ -5899,40 +6024,46 @@ impl NemoChonkBackend {
                 ws.dsa_rows.ready = false;
                 np_mark(s_g, NP_PRE);
 
+                let mut entry_read_done = false;
                 for (il, lw) in layers_g.iter().enumerate() {
                     let has_shortcut = if let NcFfn::Moe { hc_moe_read: Some(mr), pre_exp_norm: Some(pn), .. } = &lw.ffn
                     {
-                        wide_read_norm_gpu(
-                            k_g,
-                            s_g,
-                            &ws.streams,
-                            mr,
-                            &mut ws.read_buf,
-                            &mut ws.tmp,
-                            &mut ws.shortcut_buf,
-                            pn,
-                            cfg_ref.eps,
-                            b_n,
-                            h,
-                        )?;
+                        if !entry_read_done {
+                            wide_read_norm_gpu(
+                                k_g,
+                                s_g,
+                                &ws.streams,
+                                mr,
+                                &mut ws.read_buf,
+                                &mut ws.tmp,
+                                &mut ws.shortcut_buf,
+                                pn,
+                                cfg_ref.eps,
+                                b_n,
+                                h,
+                            )?;
+                        }
                         true
                     } else {
                         false
                     };
 
-                    wide_read_norm_gpu(
-                        k_g,
-                        s_g,
-                        &ws.streams,
-                        &lw.hc_attn.read,
-                        &mut ws.read_buf,
-                        &mut ws.tmp,
-                        &mut ws.normed,
-                        &lw.mixer_norm,
-                        cfg_ref.eps,
-                        b_n,
-                        h,
-                    )?;
+                    if !entry_read_done {
+                        wide_read_norm_gpu(
+                            k_g,
+                            s_g,
+                            &ws.streams,
+                            &lw.hc_attn.read,
+                            &mut ws.read_buf,
+                            &mut ws.tmp,
+                            &mut ws.normed,
+                            &lw.mixer_norm,
+                            cfg_ref.eps,
+                            b_n,
+                            h,
+                        )?;
+                    }
+                    entry_read_done = false;
                     np_mark(s_g, NP_HC_READ);
 
                     let o_part = unsafe { &mut *o_cells_ref[gi].get() };
@@ -6085,33 +6216,36 @@ impl NemoChonkBackend {
                         barrier_ref,
                     )?;
                     let o_reduced = unsafe { &*o_cells_ref[gi].get() };
-                    wide_write_gpu(
-                        k_g,
-                        s_g,
-                        &mut ws.streams,
-                        &mut ws.next_streams,
-                        o_reduced,
-                        &lw.hc_attn,
-                        &mut ws.tmp,
-                        b_n * h,
-                    )?;
+                    // Fused: hc write + the readout(s) consuming it (`nc_fuse2.rs`).
+                    let mix_next = match (&lw.ffn, &lw.ffn_norm) {
+                        (NcFfn::None, _) => layers_g.get(il + 1).map(layer_entry_reads),
+                        (_, Some(fnw)) => Some(HcNextReads { a: (lw.hc_ffn.read.as_slice(), fnw), b: None }),
+                        _ => None,
+                    };
+                    let mix_fused =
+                        hc_write_fused(k_g, s_g, ws, o_reduced, &lw.hc_attn, mix_next, cfg_ref.eps, b_n, h)?;
+                    if matches!(lw.ffn, NcFfn::None) {
+                        entry_read_done = mix_fused;
+                    }
                     np_mark(s_g, NP_MIX_AR);
 
                     if !matches!(lw.ffn, NcFfn::None) {
                         if let Some(fnw) = &lw.ffn_norm {
-                            wide_read_norm_gpu(
-                                k_g,
-                                s_g,
-                                &ws.streams,
-                                &lw.hc_ffn.read,
-                                &mut ws.read_buf,
-                                &mut ws.tmp,
-                                &mut ws.normed,
-                                fnw,
-                                cfg_ref.eps,
-                                b_n,
-                                h,
-                            )?;
+                            if !mix_fused {
+                                wide_read_norm_gpu(
+                                    k_g,
+                                    s_g,
+                                    &ws.streams,
+                                    &lw.hc_ffn.read,
+                                    &mut ws.read_buf,
+                                    &mut ws.tmp,
+                                    &mut ws.normed,
+                                    fnw,
+                                    cfg_ref.eps,
+                                    b_n,
+                                    h,
+                                )?;
+                            }
                         } else {
                             wide_read_gpu(
                                 k_g,
@@ -6178,15 +6312,16 @@ impl NemoChonkBackend {
                             )?;
                         }
                         let d_reduced = unsafe { &*d_cells_ref[gi].get() };
-                        wide_write_gpu(
+                        entry_read_done = hc_write_fused(
                             k_g,
                             s_g,
-                            &mut ws.streams,
-                            &mut ws.next_streams,
+                            ws,
                             d_reduced,
                             &lw.hc_ffn,
-                            &mut ws.tmp,
-                            b_n * h,
+                            layers_g.get(il + 1).map(layer_entry_reads),
+                            cfg_ref.eps,
+                            b_n,
+                            h,
                         )?;
                         np_mark(s_g, NP_FFN_AR);
                     }
@@ -7626,6 +7761,112 @@ mod fold_gpu_tests {
             final_softcap: 0.0,
             logit_scale: 1.0,
             mtp_depth: 0,
+        }
+    }
+
+    /// `nc_hc_write_read2_norm_f32` (post-AR hc write fused with the next readout(s) + RMSNorm)
+    /// is bit-identical to `nc_hc_write` followed by `nc_hc_read_norm` (shortcut, then mixer).
+    #[test]
+    fn hc_write_read2_norm_bit_identical() {
+        let ctx = match std::panic::catch_unwind(|| cudarc::driver::CudaContext::new(0)) {
+            Ok(Ok(c)) => c,
+            _ => {
+                eprintln!("no CUDA device; skipping");
+                return;
+            }
+        };
+        let k = Kernels::load(&ctx).unwrap();
+        let s = k.stream().clone();
+        let mut rng = Lcg(0xfeed);
+        for (hc, h, rows, two) in
+            [(3usize, 2688usize, 1usize, true), (3, 4096, 4, false), (4, 1000, 3, true), (2, 512, 2, true)]
+        {
+            let mut c = cfg(h, 128, 16, 4);
+            c.hc_count = hc;
+            let mut ws = NcGpuWorkspace::allocate(&s, &c, &[], 1, 64, 0, MAX_WS_TOKENS, false).unwrap();
+            if ws.fuse.is_none() {
+                eprintln!("nc_hc_write_read2_norm_f32 missing from PTX; skipping");
+                return;
+            }
+            let rv = |rng: &mut Lcg, n: usize| -> Vec<f32> { (0..n).map(|_| rng.f()).collect() };
+            let conn = WideConn {
+                read: (0..hc).map(|j| if j == 1 { 0.0 } else { rng.f() }).collect(),
+                mix: (0..hc * hc)
+                    .map(|i| {
+                        if i % 3 == 1 {
+                            0.0
+                        } else if i == 0 {
+                            1.0
+                        } else {
+                            rng.f()
+                        }
+                    })
+                    .collect(),
+                write: (0..hc).map(|j| if j == 0 { 1.0 } else { rng.f() }).collect(),
+            };
+            let read_a: Vec<f32> = (0..hc).map(|j| if j == 0 { 1.0 } else { rng.f() }).collect();
+            let read_b: Vec<f32> = rv(&mut rng, hc);
+            let wa = s.clone_htod(&rv(&mut rng, h)).unwrap();
+            let wb = s.clone_htod(&rv(&mut rng, h)).unwrap();
+            let branch = s.clone_htod(&rv(&mut rng, rows * h)).unwrap();
+            let init: Vec<Vec<f32>> = (0..hc).map(|_| rv(&mut rng, ws.streams[0].len())).collect();
+            let mut results = Vec::new();
+            for fused in [false, true] {
+                for (st, v) in ws.streams.iter_mut().zip(&init) {
+                    s.memcpy_htod(v, st).unwrap();
+                }
+                let saved = if fused { None } else { ws.fuse.take() };
+                let next = HcNextReads { a: (read_a.as_slice(), &wa), b: two.then_some((read_b.as_slice(), &wb)) };
+                let done = hc_write_fused(&k, &s, &mut ws, &branch, &conn, Some(next), c.eps, rows, h).unwrap();
+                assert_eq!(done, fused);
+                if !fused {
+                    if two {
+                        wide_read_norm_gpu(
+                            &k,
+                            &s,
+                            &ws.streams,
+                            &read_b,
+                            &mut ws.read_buf,
+                            &mut ws.tmp,
+                            &mut ws.shortcut_buf,
+                            &wb,
+                            c.eps,
+                            rows,
+                            h,
+                        )
+                        .unwrap();
+                    }
+                    wide_read_norm_gpu(
+                        &k,
+                        &s,
+                        &ws.streams,
+                        &read_a,
+                        &mut ws.read_buf,
+                        &mut ws.tmp,
+                        &mut ws.normed,
+                        &wa,
+                        c.eps,
+                        rows,
+                        h,
+                    )
+                    .unwrap();
+                    ws.fuse = saved;
+                }
+                let n = rows * h;
+                let mut out: Vec<Vec<f32>> =
+                    ws.streams.iter().map(|st| s.clone_dtoh(&st.slice(0..n)).unwrap()).collect();
+                out.push(s.clone_dtoh(&ws.normed.slice(0..n)).unwrap());
+                out.push(s.clone_dtoh(&ws.read_buf.slice(0..n)).unwrap());
+                if two {
+                    out.push(s.clone_dtoh(&ws.shortcut_buf.slice(0..n)).unwrap());
+                }
+                results.push(out);
+            }
+            for (bi, (a, b)) in results[0].iter().zip(&results[1]).enumerate() {
+                let bad = a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                assert_eq!(bad, 0, "hc {hc} h {h} rows {rows}: buffer {bi} differs in {bad} elements");
+            }
+            eprintln!("hc {hc} h {h} rows {rows} two {two}: bit-identical");
         }
     }
 
