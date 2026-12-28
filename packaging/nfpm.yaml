@@ -12,7 +12,7 @@ description: |
   models with dynamic CUDA driver loading (no CUDA toolkit required).
 vendor: MicroHealth LLC
 homepage: https://github.com/MicroHealthLLC/tuerillm
-license: MIT
+license: Apache-2.0
 
 contents:
   - src: ${STAGING_DIR}/bin/tuerillm

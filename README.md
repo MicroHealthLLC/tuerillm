@@ -127,4 +127,4 @@ Details are in [docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## License and credits
 
-MIT. See [LICENSE](LICENSE). Ideas and techniques come from mistral.rs, candle, Strata, Unsloth and llama.cpp/ggml; see [THIRD_PARTY.md](THIRD_PARTY.md). Model weights have their own licenses.
+Apache-2.0. See [LICENSE](LICENSE). Ideas and techniques come from mistral.rs, candle, Strata, Unsloth and llama.cpp/ggml; see [THIRD_PARTY.md](THIRD_PARTY.md). Model weights have their own licenses.

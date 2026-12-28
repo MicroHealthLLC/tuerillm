@@ -1,6 +1,6 @@
 # Third-party credits
 
-TueriLLM is MIT-licensed. It builds on ideas and published techniques from these projects. No source files were copied unless a file says so in its header; any future port of code keeps the original copyright notice next to it, as their licenses require.
+TueriLLM is Apache-2.0-licensed. It builds on ideas and published techniques from these projects. No source files were copied unless a file says so in its header; any future port of code keeps the original copyright notice next to it, as their licenses require.
 
 | Project | License | What TueriLLM borrows |
 |---|---|---|
