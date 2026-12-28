@@ -648,11 +648,18 @@ fn tools_menu(c: &mut Config) -> Result<()> {
             .mcp
             .iter()
             .map(|m| {
+                let key_badge =
+                    if !m.api_key.is_empty() || m.headers.keys().any(|k| k.eq_ignore_ascii_case("authorization")) {
+                        " [key set]"
+                    } else {
+                        ""
+                    };
                 format!(
-                    "{} [{}] {}",
+                    "{} [{}] {}{}",
                     m.name,
                     m.kind,
-                    if m.kind == "http" { m.url.clone() } else { format!("{} {}", m.command, m.args.join(" ")) }
+                    if m.kind == "http" { m.url.clone() } else { format!("{} {}", m.command, m.args.join(" ")) },
+                    key_badge
                 )
             })
             .collect();
@@ -667,13 +674,32 @@ fn tools_menu(c: &mut Config) -> Result<()> {
         };
         let t = theme();
         if i < n {
-            let opts = [if c.mcp[i].enabled { "Disable" } else { "Enable" }, "Remove", "← Back"];
-            match Select::with_theme(&t).items(opts).default(2).interact_opt()? {
-                Some(0) => c.mcp[i].enabled = !c.mcp[i].enabled,
-                Some(1) => {
-                    c.mcp.remove(i);
+            if c.mcp[i].kind == "http" {
+                let opts =
+                    [if c.mcp[i].enabled { "Disable" } else { "Enable" }, "Set / clear API key", "Remove", "← Back"];
+                match Select::with_theme(&t).items(opts).default(3).interact_opt()? {
+                    Some(0) => c.mcp[i].enabled = !c.mcp[i].enabled,
+                    Some(1) => {
+                        let key: String = Input::with_theme(&t)
+                            .with_prompt("API key (Bearer token or env:VAR_NAME; empty to clear)")
+                            .allow_empty(true)
+                            .interact_text()?;
+                        c.mcp[i].api_key = key.trim().to_string();
+                    }
+                    Some(2) => {
+                        c.mcp.remove(i);
+                    }
+                    _ => {}
                 }
-                _ => {}
+            } else {
+                let opts = [if c.mcp[i].enabled { "Disable" } else { "Enable" }, "Remove", "← Back"];
+                match Select::with_theme(&t).items(opts).default(2).interact_opt()? {
+                    Some(0) => c.mcp[i].enabled = !c.mcp[i].enabled,
+                    Some(1) => {
+                        c.mcp.remove(i);
+                    }
+                    _ => {}
+                }
             }
         } else if i == n {
             let name: String =
@@ -692,14 +718,18 @@ fn tools_menu(c: &mut Config) -> Result<()> {
         } else if i == n + 1 {
             let name: String = Input::with_theme(&t).with_prompt("Name").interact_text()?;
             let url: String = Input::with_theme(&t).with_prompt("URL (Streamable HTTP endpoint)").interact_text()?;
-            let mut e = McpEntry { name, kind: "http".into(), url, enabled: true, ..Default::default() };
-            let auth: String = Input::with_theme(&t)
-                .with_prompt("Authorization header (empty for none)")
+            let key: String = Input::with_theme(&t)
+                .with_prompt("API key (sent as Bearer token, supports env:VAR_NAME; empty for none)")
                 .allow_empty(true)
                 .interact_text()?;
-            if !auth.is_empty() {
-                e.headers.insert("Authorization".into(), auth);
-            }
+            let e = McpEntry {
+                name,
+                kind: "http".into(),
+                url,
+                api_key: key.trim().to_string(),
+                enabled: true,
+                ..Default::default()
+            };
             c.mcp.push(e);
         } else if i == n + 2 {
             c.ptc.enabled = !c.ptc.enabled;

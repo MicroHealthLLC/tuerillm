@@ -177,7 +177,7 @@ tuerillm plan unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --simulate 2xL40S
 tuerillm                               launch the interactive TUI Control Center (or `tuerillm ui`)
 tuerillm desktop [hardware|models]     Desktop Mode TUI, hardware/RAM/VRAM/storage probe, and curated catalog
 tuerillm serve [MODEL] [--mode server|desktop] [--autotune] [--tp N] [--dp N] [--gpu-memory-utilization F]
-                       [--max-model-len N] [--kv-cache-dtype fp8] [--isq q4_k] [--tls-self-signed]
+                       [--max-model-len N] [--kv-cache-dtype fp8] [--isq q4_k] [--mcp-api-key KEY] [--tls-self-signed]
 tuerillm tune [MODEL] [--apply]        1-step GPU + model Detect & AutoTune (max context & max users)
 tuerillm catalog [-m chat|omni|stt|tts|music|video|bert] [--pull N]
 tuerillm mcp-serve                     stdio MCP server so AI agents can configure & manage TueriLLM
@@ -204,6 +204,7 @@ Settings are layered: defaults → config file → `TLLM_*` environment variable
 |---|---|---|
 | `[server] mode = "desktop"` | `tuerillm config set server.mode desktop` | `TLLM_SERVER_MODE=desktop` |
 | `[server] port = 8080` | `tuerillm config set server.port 8080` | `TLLM_SERVER_PORT=8080` |
+| `[server] mcp_api_key = "sha256:..."` | `tuerillm config set server.mcp_api_key ...` | `TLLM_MCP_API_KEY=...` |
 | `[engine] kv_cache_dtype = "fp8"` | `tuerillm config set engine.kv_cache_dtype fp8` | `TLLM_ENGINE_KV_CACHE_DTYPE=fp8` |
 
 Run `tuerillm config keys` for the full list with descriptions, or `tuerillm config init` for a commented starter file. API keys are optional — configure inline (`server.api_keys`), via file (`server.api_keys_file`, reloaded on `SIGHUP`), hashed (`tuerillm config key generate --hash`), or via `TLLM_API_KEYS=team-a:sk-1,team-b:sk-2`.
@@ -217,7 +218,7 @@ Run `tuerillm config keys` for the full list with descriptions, or `tuerillm con
   - BERT Encoders: `POST /v1/embeddings` (Matryoshka `dimensions`), `POST /v1/rerank`, `POST /v1/classify`
   - Speech & Audio: `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `POST /v1/audio/speech`, `POST /v1/music/generations`, `POST /v1/audio/generations`
   - Video Generation: `POST /v1/videos/generations`
-- **AI Administration (MCP):** `POST /mcp` (Streamable HTTP JSON-RPC 2.0; open in local no-key mode, `role = "admin"` when keys are configured)
+- **AI Administration (MCP):** `POST /mcp` (Streamable HTTP JSON-RPC 2.0; protect with a dedicated `server.mcp_api_key` / `--mcp-api-key` / `TLLM_MCP_API_KEY` — raw or `sha256:` — or an `admin` key policy, configurable directly in the TUI under `AI / MCP Setup & API Keys`). Outbound HTTP `[[mcp]]` servers also support a first-class `api_key` (literal or `env:VAR_NAME`, auto-sent as `Authorization: Bearer ...`) via `tuerillm config mcp add-http --api-key` / `set-key` or the TUI.
 - **Operations:** `GET /v1/models`, `POST /v1/tokenize`, `POST /v1/detokenize`, `/healthz`, `/readyz`, `/metrics` (Prometheus), `/v1/tuerillm/status`.
 
 **Native Tool Calls, MCP & Programmatic Tool Calls (`run_code`):** Add `{"type":"mcp","server_label":"fs"}` (or `"*"`) to `tools`. TueriLLM exposes the MCP server's tools (stdio or Streamable HTTP), executes multi-round tool loops server-side, and offers a sandboxed pure-Rust JS `run_code` engine (Boa, no filesystem/network access, strict CPU/memory/call budgets) so models can filter tool outputs in code before returning compact results to context.

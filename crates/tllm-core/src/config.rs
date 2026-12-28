@@ -89,6 +89,10 @@ pub struct ServerConfig {
     /// Optional file with one key per line (`key`, `name:key`, or `name:sha256:<hex>`).
     /// Re-read on SIGHUP.
     pub api_keys_file: String,
+    /// Optional dedicated API key for `POST /mcp` (plaintext or `sha256:<hex>`).
+    /// When set, `/mcp` requires this key (or an `admin` key policy) even if `/v1/*` is open.
+    #[serde(default)]
+    pub mcp_api_key: String,
     pub cors_origins: Vec<String>,
     pub request_timeout_secs: u64,
     pub max_request_mb: u64,
@@ -113,6 +117,7 @@ impl Default for ServerConfig {
             port: 8080,
             api_keys: vec![],
             api_keys_file: String::new(),
+            mcp_api_key: String::new(),
             cors_origins: vec![],
             request_timeout_secs: 900,
             max_request_mb: 64,
@@ -457,6 +462,9 @@ pub struct McpEntry {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub url: String,
+    /// Optional API key sent as `Authorization: Bearer <key>` on HTTP MCP requests (supports `env:VAR_NAME`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_key: String,
     pub headers: BTreeMap<String, String>,
     #[serde(default = "yes")]
     pub enabled: bool,
@@ -759,19 +767,26 @@ pub fn hash_api_key(raw: &str) -> String {
     format!("sha256:{}", hex::encode(digest))
 }
 
+/// Constant-time verification of a single stored secret (plaintext or `sha256:<hex>`).
+pub fn verify_secret(stored: &str, presented: &str) -> bool {
+    use sha2::Digest;
+    if stored.is_empty() || presented.is_empty() {
+        return false;
+    }
+    if let Some(stored_hex) = stored.strip_prefix("sha256:") {
+        let presented_hash = hex::encode(sha2::Sha256::digest(presented.as_bytes()));
+        ct_eq(stored_hex.as_bytes(), presented_hash.as_bytes())
+            || ct_eq(stored_hex.to_ascii_lowercase().as_bytes(), presented_hash.as_bytes())
+    } else {
+        ct_eq(stored.as_bytes(), presented.as_bytes())
+    }
+}
+
 /// Constant-time API key verification supporting both plaintext keys and `sha256:<hex>` digests.
 pub fn verify_api_key(policies: &[ResolvedKeyPolicy], presented: &str) -> Option<ResolvedKeyPolicy> {
-    use sha2::Digest;
-    let presented_hash = hex::encode(sha2::Sha256::digest(presented.as_bytes()));
     let mut matched: Option<ResolvedKeyPolicy> = None;
     for pol in policies {
-        let eq = if let Some(stored_hex) = pol.secret_or_hash.strip_prefix("sha256:") {
-            ct_eq(stored_hex.as_bytes(), presented_hash.as_bytes())
-                || ct_eq(stored_hex.to_ascii_lowercase().as_bytes(), presented_hash.as_bytes())
-        } else {
-            ct_eq(pol.secret_or_hash.as_bytes(), presented.as_bytes())
-        };
-        if eq {
+        if verify_secret(&pol.secret_or_hash, presented) {
             matched = Some(pol.clone());
         }
     }
@@ -858,6 +873,10 @@ fn apply_env(doc: &mut toml::Value, vars: impl Iterator<Item = (String, String)>
         let v = coerce(k, &toml::Value::Array(vec![]))?;
         set_path(doc, "server.api_keys", v)?;
         applied.push(("TLLM_API_KEYS".into(), "server.api_keys".into()));
+    }
+    if let Some(mk) = vars.get("TLLM_MCP_API_KEY").filter(|_| !vars.contains_key("TLLM_SERVER_MCP_API_KEY")) {
+        set_path(doc, "server.mcp_api_key", toml::Value::String(mk.clone()))?;
+        applied.push(("TLLM_MCP_API_KEY".into(), "server.mcp_api_key".into()));
     }
     if let Some(p) = vars.get("PORT").filter(|_| !vars.contains_key("TLLM_SERVER_PORT")) {
         set_path(doc, "server.port", coerce(p, &toml::Value::Integer(0))?)?;
@@ -996,6 +1015,7 @@ pub fn key_help(path: &str) -> &'static str {
         "server.port" => "HTTP port for the OpenAI-compatible API",
         "server.api_keys" => "Optional API keys clients must send as Bearer tokens (\"name:key\" or \"key\")",
         "server.api_keys_file" => "Optional file of keys, one per line (mount a Kubernetes Secret here)",
+        "server.mcp_api_key" => "Optional dedicated API key (raw or sha256:<hex>) for POST /mcp administration",
         "server.cors_origins" => "Browser origins allowed to call the API (empty = none)",
         "server.request_timeout_secs" => "Max seconds for one request",
         "server.max_request_mb" => "Max request body size in MiB (images make bodies large)",
@@ -1163,5 +1183,22 @@ mod tests {
 
         let mut bad_doc = toml::Value::try_from(Config::default()).unwrap();
         assert!(apply_env(&mut bad_doc, vec![("TLLM_MODE".to_string(), "laptop".to_string())].into_iter()).is_err());
+
+        // Dedicated MCP API key: env override + constant-time raw & sha256 verification + outbound McpEntry.api_key.
+        let hashed = hash_api_key("sk-mcp-secret");
+        let mut mcp_doc = toml::Value::try_from(Config::default()).unwrap();
+        apply_env(&mut mcp_doc, vec![("TLLM_MCP_API_KEY".to_string(), hashed.clone())].into_iter()).unwrap();
+        let mc: Config = mcp_doc.try_into().unwrap();
+        assert_eq!(mc.server.mcp_api_key, hashed);
+        assert!(verify_secret(&mc.server.mcp_api_key, "sk-mcp-secret"));
+        assert!(!verify_secret(&mc.server.mcp_api_key, "wrong-secret"));
+        assert!(verify_secret("raw-mcp-token", "raw-mcp-token"));
+        assert!(!verify_secret("", "raw-mcp-token"));
+
+        let with_mcp = Config::from_toml_str(
+            "[[mcp]]\nname = \"ext\"\ntype = \"http\"\nurl = \"https://mcp.example/rpc\"\napi_key = \"sk-ext\"\n",
+        )
+        .unwrap();
+        assert_eq!(with_mcp.mcp[0].api_key, "sk-ext");
     }
 }

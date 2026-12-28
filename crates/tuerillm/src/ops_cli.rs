@@ -243,6 +243,14 @@ pub fn doctor(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Result
                     pols.len()
                 );
             }
+            if !loaded.config.server.mcp_api_key.is_empty() {
+                let kind = if loaded.config.server.mcp_api_key.starts_with("sha256:") {
+                    "SHA-256 hashed"
+                } else {
+                    "plaintext"
+                };
+                println!("  [OK]   MCP Auth: dedicated /mcp API key configured ({kind})");
+            }
             if !loaded.config.server.tls_cert.is_empty() {
                 println!("  [OK]   TLS: enabled ({})", loaded.config.server.tls_cert);
             } else {

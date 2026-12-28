@@ -311,6 +311,9 @@ pub struct DesktopServeArgs {
     /// Listen port (default: 8080)
     #[arg(long, short = 'p')]
     pub port: Option<u16>,
+    /// Dedicated API key for `POST /mcp` (plaintext or `sha256:<hex>`)
+    #[arg(long = "mcp-api-key", env = "TLLM_MCP_API_KEY")]
+    pub mcp_api_key: Option<String>,
     /// Compute backend (`auto`, `cuda`, `wgpu`, `cpu`, `mock`)
     #[arg(long, env = "TLLM_BACKEND", default_value = "auto", value_parser = ["auto", "cuda", "wgpu", "cpu", "mock"])]
     pub backend: String,
@@ -493,6 +496,9 @@ pub struct ServeArgs {
     /// vLLM compatibility flag (accepted as a safe no-op; TueriLLM never executes Python)
     #[arg(long = "trust-remote-code")]
     pub trust_remote_code: bool,
+    /// Dedicated API key for `POST /mcp` administration (plaintext or `sha256:<hex>`)
+    #[arg(long = "mcp-api-key", env = "TLLM_MCP_API_KEY")]
+    pub mcp_api_key: Option<String>,
     /// Compute backend (`auto` picks CUDA on NVIDIA or `wgpu`/tiered CPU on Apple/AMD/Intel; `mock` for tests).
     #[arg(long, env = "TLLM_BACKEND", default_value = "auto", value_parser = ["auto", "cuda", "wgpu", "cpu", "mock"])]
     pub backend: String,
@@ -784,9 +790,19 @@ mod tests {
         assert_eq!(cli.mode, Some(RunMode::Desktop));
         assert!(cli.cmd.is_none());
 
-        let cli = Cli::try_parse_from(["tuerillm", "serve", "--mode", "desktop", "qwen4-35b-a3b"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "tuerillm",
+            "serve",
+            "--mode",
+            "desktop",
+            "--mcp-api-key",
+            "sk-mcp-1",
+            "qwen4-35b-a3b",
+        ])
+        .unwrap();
         assert_eq!(cli.mode, Some(RunMode::Desktop));
         let Some(Cmd::Serve(a)) = cli.cmd else { panic!("expected serve") };
+        assert_eq!(a.mcp_api_key.as_deref(), Some("sk-mcp-1"));
         assert_eq!(a.model_pos.as_deref(), Some("qwen4-35b-a3b"));
         assert_eq!(a.backend, "auto");
 

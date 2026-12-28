@@ -81,9 +81,18 @@ pub enum McpCmd {
     AddHttp {
         name: String,
         url: String,
-        /// Header as Name=Value (repeatable), e.g. Authorization="Bearer x"
+        /// Optional API key sent as `Authorization: Bearer <key>` (supports `env:VAR_NAME`)
+        #[arg(long = "api-key")]
+        api_key: Option<String>,
+        /// Header as Name=Value (repeatable), e.g. X-Custom=val
         #[arg(long = "header")]
         headers: Vec<String>,
+    },
+    /// Set or clear the API key on an existing HTTP MCP server (empty string clears it)
+    SetKey {
+        name: String,
+        /// API key (Bearer token or `env:VAR_NAME`; pass `""` to clear)
+        api_key: String,
     },
     /// Remove an MCP server
     Rm { name: String },
@@ -143,10 +152,16 @@ fn masked_config(c: &Config) -> Config {
             None => mask(k),
         })
         .collect();
+    if !c.server.mcp_api_key.is_empty() {
+        c.server.mcp_api_key = mask(&c.server.mcp_api_key);
+    }
     if !c.hub.token.is_empty() {
         c.hub.token = mask(&c.hub.token);
     }
     for m in &mut c.mcp {
+        if !m.api_key.is_empty() {
+            m.api_key = mask(&m.api_key);
+        }
         for v in m.headers.values_mut() {
             *v = mask(v);
         }
@@ -382,7 +397,21 @@ fn mcp_cmd(p: &Path, cmd: McpCmd) -> Result<()> {
         McpCmd::List => {
             for m in Config::load(Some(p))?.config.mcp {
                 let target = if m.kind == "http" { m.url } else { format!("{} {}", m.command, m.args.join(" ")) };
-                println!("{}  [{}]{}  {}", m.name, m.kind, if m.enabled { "" } else { " (disabled)" }, target);
+                let key_tag = if !m.api_key.is_empty() {
+                    format!("  [api_key={}]", mask(&m.api_key))
+                } else if m.headers.keys().any(|k| k.eq_ignore_ascii_case("authorization")) {
+                    "  [auth header]".to_string()
+                } else {
+                    String::new()
+                };
+                println!(
+                    "{}  [{}]{}  {}{}",
+                    m.name,
+                    m.kind,
+                    if m.enabled { "" } else { " (disabled)" },
+                    target,
+                    key_tag
+                );
             }
             return Ok(());
         }
@@ -395,11 +424,14 @@ fn mcp_cmd(p: &Path, cmd: McpCmd) -> Result<()> {
             push_unique(&mut doc, "mcp", &name, t)?;
             println!("added MCP server {name}");
         }
-        McpCmd::AddHttp { name, url, headers } => {
+        McpCmd::AddHttp { name, url, api_key, headers } => {
             let mut t = toml::Table::new();
             t.insert("name".into(), name.clone().into());
             t.insert("type".into(), "http".into());
             t.insert("url".into(), url.into());
+            if let Some(k) = api_key.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                t.insert("api_key".into(), k.into());
+            }
             let mut h = toml::Table::new();
             for kv in headers {
                 let (k, v) = kv.split_once('=').context("headers must be Name=Value")?;
@@ -410,6 +442,22 @@ fn mcp_cmd(p: &Path, cmd: McpCmd) -> Result<()> {
             }
             push_unique(&mut doc, "mcp", &name, t)?;
             println!("added MCP server {name}");
+        }
+        McpCmd::SetKey { name, api_key } => {
+            let arr = array_mut(&mut doc, "mcp")?;
+            let entry = arr
+                .iter_mut()
+                .find(|m| m.get("name").and_then(|v| v.as_str()) == Some(&name))
+                .and_then(|v| v.as_table_mut())
+                .with_context(|| format!("no MCP server named {name:?}"))?;
+            let trimmed = api_key.trim();
+            if trimmed.is_empty() {
+                entry.remove("api_key");
+                println!("cleared API key on MCP server {name}");
+            } else {
+                entry.insert("api_key".into(), trimmed.into());
+                println!("updated API key on MCP server {name}");
+            }
         }
         McpCmd::Rm { name } => {
             let arr = array_mut(&mut doc, "mcp")?;
@@ -557,12 +605,25 @@ mod tests {
         key_cmd(&p, KeyCmd::Generate { name: "ops".into(), hash: false }).unwrap();
         key_cmd(&p, KeyCmd::Generate { name: "hashed-ops".into(), hash: true }).unwrap();
         mcp_cmd(&p, McpCmd::AddStdio { name: "fs".into(), command: "mcp-fs".into(), args: vec!["/d".into()] }).unwrap();
+        mcp_cmd(
+            &p,
+            McpCmd::AddHttp {
+                name: "web".into(),
+                url: "https://mcp.example/rpc".into(),
+                api_key: Some("sk-ext-1".into()),
+                headers: vec![],
+            },
+        )
+        .unwrap();
+        mcp_cmd(&p, McpCmd::SetKey { name: "web".into(), api_key: "sk-ext-2".into() }).unwrap();
         let c = Config::load(Some(&p)).unwrap().config;
         assert_eq!(c.models[0].name, "g");
         assert!(c.models[0].default);
         assert!(c.server.api_keys[0].starts_with("ops:tllm-"));
         assert!(c.server.api_keys[1].starts_with("hashed-ops:sha256:"));
         assert_eq!(c.mcp[0].command, "mcp-fs");
+        assert_eq!(c.mcp[1].api_key, "sk-ext-2");
+        assert_ne!(masked_config(&c).mcp[1].api_key, "sk-ext-2");
         key_cmd(&p, KeyCmd::Rm { name: "ops".into() }).unwrap();
         key_cmd(&p, KeyCmd::Rm { name: "hashed-ops".into() }).unwrap();
         model_cmd(&p, ModelCmd::Rm { name: "g".into() }).unwrap();

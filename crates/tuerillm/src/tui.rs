@@ -22,7 +22,9 @@ use serde_json::{json, Value};
 use tllm_core::arch::ModelSpec;
 use tllm_core::autotune::{autotune, HostHardware, TuneProfile};
 use tllm_core::catalog;
-use tllm_core::config::{default_write_path, hash_api_key, write_atomic, Config, KeyPolicy, ModelEntry, RunMode};
+use tllm_core::config::{
+    default_write_path, hash_api_key, write_atomic, Config, KeyPolicy, McpEntry, ModelEntry, RunMode,
+};
 use tllm_core::desktop::{
     assess_fit, find_desktop_model, recommend_models, resolve_desktop_source, validate_desktop_source, DesktopHardware,
     FitTier,
@@ -190,7 +192,7 @@ pub async fn run(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Res
                 "🎛️  Engine & Speculative Tune   (Speculative decoding, KV dtype, batching)",
                 "🗂️  Manage Local Models         (Inspect, register, set default, or delete)",
                 "🔐 Security & API Keys         (Optional keys, SHA-256 policies, TLS)",
-                "🤖 AI / MCP Setup Guide        (Let Claude / Cursor / Antigravity configure TueriLLM)",
+                "🤖 AI / MCP Setup & API Keys    (Set MCP API key, outbound MCP servers & snippets)",
                 "🩺 System Doctor & Wizard      (Run diagnostics or full config editor)",
                 "🚪 Exit",
             ];
@@ -224,7 +226,7 @@ pub async fn run(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Res
                 6 => interactive_engine_flags(&mut c, &cfg_path)?,
                 7 => manage_local_models(&mut c, &cfg_path).await?,
                 8 => manage_security(&mut c, &cfg_path)?,
-                9 => show_mcp_guide(&c, &cfg_path)?,
+                9 => show_mcp_guide(&mut c, &cfg_path)?,
                 10 => doctor_or_wizard(explicit, Some(active_mode)).await?,
                 _ => break,
             }
@@ -239,7 +241,7 @@ pub async fn run(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Res
                 "🎛️  Engine & Speculative Tune (Speculative decoding, KV dtype, CUDA graphs, batching)",
                 "🗂️  Manage Local Models       (Inspect, register, set default, or delete)",
                 "🔐 Security & API Keys       (Optional keys, SHA-256 policies, quotas)",
-                "🤖 AI / MCP Setup Guide      (Let Claude / Cursor / Antigravity configure TueriLLM)",
+                "🤖 AI / MCP Setup & API Keys  (Set MCP API key, outbound MCP servers & snippets)",
                 "🩺 System Doctor & Wizard    (Run diagnostics or full config editor)",
                 "🚪 Exit",
             ];
@@ -267,7 +269,7 @@ pub async fn run(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Res
                 6 => interactive_engine_flags(&mut c, &cfg_path)?,
                 7 => manage_local_models(&mut c, &cfg_path).await?,
                 8 => manage_security(&mut c, &cfg_path)?,
-                9 => show_mcp_guide(&c, &cfg_path)?,
+                9 => show_mcp_guide(&mut c, &cfg_path)?,
                 10 => doctor_or_wizard(explicit, Some(active_mode)).await?,
                 _ => break,
             }
@@ -1680,6 +1682,10 @@ fn manage_security(c: &mut Config, cfg_path: &Path) -> Result<()> {
             println!("  • Key {:?}  role={}  models={:?}  rpm={}", p.name, p.role, p.models, p.requests_per_minute);
         }
     }
+    if !c.server.mcp_api_key.is_empty() {
+        let kind = if c.server.mcp_api_key.starts_with("sha256:") { "SHA-256 hashed" } else { "plaintext" };
+        println!("  • Dedicated MCP API key: configured ({kind}) for POST /mcp");
+    }
     if tls::scheme(c) == "https" {
         println!("  • HTTPS on (cert {})", c.server.tls_cert);
     } else {
@@ -1837,34 +1843,254 @@ fn manage_tls(c: &mut Config, cfg_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn show_mcp_guide(c: &Config, cfg_path: &Path) -> Result<()> {
+fn show_mcp_guide(c: &mut Config, cfg_path: &Path) -> Result<()> {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tuerillm"));
-    let stdio_snippet = json!({
-        "mcpServers": {
-            "tuerillm": {
-                "command": exe.display().to_string(),
-                "args": ["-c", cfg_path.display().to_string(), "mcp-serve"]
+    loop {
+        let host = if c.server.host == "0.0.0.0" { "127.0.0.1" } else { c.server.host.as_str() };
+        let mcp_url = format!("{}://{host}:{}/mcp", tls::scheme(c), c.server.port);
+        let pols = c.resolved_key_policies().unwrap_or_default();
+        let has_dedicated = !c.server.mcp_api_key.is_empty();
+        let needs_key = has_dedicated || !pols.is_empty();
+
+        println!("\n\x1b[1;36m=== AI / MCP Configuration & API Keys ===\x1b[0m");
+        if has_dedicated {
+            let kind = if c.server.mcp_api_key.starts_with("sha256:") { "SHA-256 hashed" } else { "plaintext" };
+            println!("  \x1b[1;32mPOST /mcp Auth:\x1b[0m Dedicated MCP API key active ({kind})");
+        } else if !pols.is_empty() {
+            println!(
+                "  \x1b[1;33mPOST /mcp Auth:\x1b[0m Requires an admin API key policy ({} key(s) configured)",
+                pols.len()
+            );
+        } else {
+            println!("  \x1b[1;33mPOST /mcp Auth:\x1b[0m Open local mode (no MCP API key set yet)");
+        }
+        if !c.mcp.is_empty() {
+            println!("  \x1b[1;35mOutbound MCP Tool Servers ({}):\x1b[0m", c.mcp.len());
+            for m in &c.mcp {
+                let key_badge = if !m.api_key.is_empty() {
+                    " [api_key set]"
+                } else if m.headers.keys().any(|k| k.eq_ignore_ascii_case("authorization")) {
+                    " [auth header]"
+                } else {
+                    " [no key]"
+                };
+                let target = if m.kind == "http" { &m.url } else { &m.command };
+                println!("    • {} [{}] {}{}", m.name, m.kind, target, key_badge);
             }
         }
-    });
-    let host = if c.server.host == "0.0.0.0" { "127.0.0.1" } else { c.server.host.as_str() };
-    println!("\n\x1b[1;36m=== AI / MCP Configuration for TueriLLM ===\x1b[0m");
-    println!("Any MCP-compatible AI agent (Claude Desktop, Cursor, Google Antigravity, Windsurf)");
-    println!("can detect your GPUs, browse/pull models, run AutoTune, and edit settings for you!\n");
-    println!("1) \x1b[1mStdio MCP Config\x1b[0m (add to claude_desktop_config.json / mcp_config.json):");
-    println!("{}\n", serde_json::to_string_pretty(&stdio_snippet)?);
-    println!("2) \x1b[1mStreamable HTTP MCP Endpoint\x1b[0m (when `tuerillm serve` is running):");
-    println!(
-        "   POST {}://{host}:{}/mcp   (open in no-key mode; requires role=\"admin\" key when auth is enabled)\n",
-        tls::scheme(c),
-        c.server.port
-    );
-    let _ = Input::<String>::with_theme(&theme())
-        .with_prompt("Press Enter to return to Control Center")
-        .allow_empty(true)
-        .interact_text()
-        .context("prompt")?;
-    Ok(())
+
+        let stdio_snippet = json!({
+            "mcpServers": {
+                "tuerillm": {
+                    "command": exe.display().to_string(),
+                    "args": ["-c", cfg_path.display().to_string(), "mcp-serve"]
+                }
+            }
+        });
+        let http_snippet = if needs_key {
+            json!({
+                "mcpServers": {
+                    "tuerillm-http": {
+                        "url": mcp_url,
+                        "headers": {
+                            "Authorization": "Bearer <YOUR_MCP_API_KEY>"
+                        }
+                    }
+                }
+            })
+        } else {
+            json!({
+                "mcpServers": {
+                    "tuerillm-http": {
+                        "url": mcp_url
+                    }
+                }
+            })
+        };
+
+        println!("\n1) \x1b[1mStdio MCP Config\x1b[0m (claude_desktop_config.json / mcp_config.json):");
+        println!("{}", serde_json::to_string_pretty(&stdio_snippet)?);
+        println!("\n2) \x1b[1mStreamable HTTP MCP Config\x1b[0m (`POST {mcp_url}`):");
+        println!("{}\n", serde_json::to_string_pretty(&http_snippet)?);
+
+        let actions = [
+            "🔑 Generate dedicated MCP Server API key (SHA-256 hashed for POST /mcp)",
+            "✏️  Set custom MCP Server API key (POST /mcp)",
+            "🔓 Clear dedicated MCP Server API key",
+            "🔌 Manage outbound MCP tool servers & their API keys ([[mcp]])",
+            "↩ Back",
+        ];
+        let Some(sel) = Select::with_theme(&theme())
+            .with_prompt("MCP Setup & API Keys")
+            .items(actions)
+            .default(0)
+            .interact_opt()?
+        else {
+            return Ok(());
+        };
+        match sel {
+            0 => {
+                let raw = format!(
+                    "sk-tllm-mcp-{}{}",
+                    uuid::Uuid::new_v4().simple(),
+                    &uuid::Uuid::new_v4().simple().to_string()[..16]
+                );
+                c.server.mcp_api_key = hash_api_key(&raw);
+                write_atomic(cfg_path, &c.to_toml_string()?)?;
+                let ready_snippet = json!({
+                    "mcpServers": {
+                        "tuerillm-http": {
+                            "url": mcp_url,
+                            "headers": {
+                                "Authorization": format!("Bearer {raw}")
+                            }
+                        }
+                    }
+                });
+                println!("\n  ✓ Dedicated MCP Server API key saved (SHA-256 hash stored in {}).", cfg_path.display());
+                println!("  \x1b[1;32mSave this secret now — it will not be shown again:\x1b[0m");
+                println!("    {raw}\n");
+                println!("  Ready-to-paste HTTP MCP client snippet:");
+                println!("{}\n", serde_json::to_string_pretty(&ready_snippet)?);
+                println!("  Restart `tuerillm serve` for the new MCP key to take effect.");
+            }
+            1 => {
+                let raw: String = Input::with_theme(&theme())
+                    .with_prompt("Enter MCP Server API key for POST /mcp (empty to cancel)")
+                    .allow_empty(true)
+                    .interact_text()?;
+                let raw = raw.trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                let store_hashed = Confirm::with_theme(&theme())
+                    .with_prompt("Store as SHA-256 hash on disk? (recommended)")
+                    .default(true)
+                    .interact()?;
+                c.server.mcp_api_key =
+                    if store_hashed && !raw.starts_with("sha256:") { hash_api_key(raw) } else { raw.to_string() };
+                write_atomic(cfg_path, &c.to_toml_string()?)?;
+                println!(
+                    "\n  ✓ Saved dedicated MCP Server API key ({}). Restart `tuerillm serve` to apply.",
+                    if c.server.mcp_api_key.starts_with("sha256:") { "SHA-256 hashed" } else { "plaintext" }
+                );
+            }
+            2 => {
+                if c.server.mcp_api_key.is_empty() {
+                    println!("\n  No dedicated MCP Server API key is currently set.");
+                } else if Confirm::with_theme(&theme())
+                    .with_prompt("Clear the dedicated MCP Server API key?")
+                    .default(false)
+                    .interact()?
+                {
+                    c.server.mcp_api_key.clear();
+                    write_atomic(cfg_path, &c.to_toml_string()?)?;
+                    println!("\n  ✓ Cleared dedicated MCP Server API key.");
+                }
+            }
+            3 => manage_outbound_mcp_servers(c, cfg_path)?,
+            _ => return Ok(()),
+        }
+    }
+}
+
+fn manage_outbound_mcp_servers(c: &mut Config, cfg_path: &Path) -> Result<()> {
+    loop {
+        let mut items: Vec<String> = c
+            .mcp
+            .iter()
+            .map(|m| {
+                let key_state = if !m.api_key.is_empty() {
+                    "key set"
+                } else if m.headers.keys().any(|k| k.eq_ignore_ascii_case("authorization")) {
+                    "auth header"
+                } else {
+                    "no key"
+                };
+                let target =
+                    if m.kind == "http" { m.url.clone() } else { format!("{} {}", m.command, m.args.join(" ")) };
+                format!("{} [{} · {}] {}", m.name, m.kind, key_state, target)
+            })
+            .collect();
+        let n = items.len();
+        items.push("➕ Add HTTP MCP tool server (with API key)".into());
+        items.push("↩ Back".into());
+
+        let Some(sel) = Select::with_theme(&theme())
+            .with_prompt("Outbound MCP Tool Servers ([[mcp]])")
+            .items(&items)
+            .default(n)
+            .interact_opt()?
+        else {
+            return Ok(());
+        };
+        if sel < n {
+            let mut opts = vec![if c.mcp[sel].enabled { "Disable" } else { "Enable" }];
+            if c.mcp[sel].kind == "http" {
+                opts.push("Set / update API key");
+                opts.push("Clear API key");
+            }
+            opts.push("Remove");
+            opts.push("↩ Back");
+            let Some(act) = Select::with_theme(&theme())
+                .with_prompt(format!("MCP server {:?}", c.mcp[sel].name))
+                .items(&opts)
+                .default(opts.len() - 1)
+                .interact_opt()?
+            else {
+                continue;
+            };
+            match opts[act] {
+                "Enable" | "Disable" => {
+                    c.mcp[sel].enabled = !c.mcp[sel].enabled;
+                    write_atomic(cfg_path, &c.to_toml_string()?)?;
+                }
+                "Set / update API key" => {
+                    let key: String = Input::with_theme(&theme())
+                        .with_prompt("API key (Bearer token or env:VAR_NAME)")
+                        .interact_text()?;
+                    c.mcp[sel].api_key = key.trim().to_string();
+                    write_atomic(cfg_path, &c.to_toml_string()?)?;
+                    println!("  ✓ Updated API key for MCP server {:?}.", c.mcp[sel].name);
+                }
+                "Clear API key" => {
+                    c.mcp[sel].api_key.clear();
+                    c.mcp[sel].headers.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
+                    write_atomic(cfg_path, &c.to_toml_string()?)?;
+                    println!("  ✓ Cleared API key for MCP server {:?}.", c.mcp[sel].name);
+                }
+                "Remove" => {
+                    let removed = c.mcp.remove(sel);
+                    write_atomic(cfg_path, &c.to_toml_string()?)?;
+                    println!("  ✓ Removed MCP server {:?}.", removed.name);
+                }
+                _ => {}
+            }
+        } else if sel == n {
+            let name: String =
+                Input::with_theme(&theme()).with_prompt("Server name (e.g. github, jira)").interact_text()?;
+            let url: String = Input::with_theme(&theme())
+                .with_prompt("Streamable HTTP URL (e.g. https://.../mcp)")
+                .interact_text()?;
+            let key: String = Input::with_theme(&theme())
+                .with_prompt("API key (sent as Bearer token; supports env:VAR_NAME; empty for none)")
+                .allow_empty(true)
+                .interact_text()?;
+            c.mcp.retain(|m| m.name != name);
+            c.mcp.push(McpEntry {
+                name: name.clone(),
+                kind: "http".into(),
+                url: url.trim().to_string(),
+                api_key: key.trim().to_string(),
+                enabled: true,
+                ..Default::default()
+            });
+            write_atomic(cfg_path, &c.to_toml_string()?)?;
+            println!("  ✓ Added HTTP MCP server {:?}.", name);
+        } else {
+            return Ok(());
+        }
+    }
 }
 
 async fn doctor_or_wizard(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Result<()> {

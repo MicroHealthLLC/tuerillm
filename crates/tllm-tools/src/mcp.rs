@@ -67,6 +67,8 @@ pub enum McpTransport {
     },
     Http {
         url: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        api_key: String,
         #[serde(default)]
         headers: BTreeMap<String, String>,
     },
@@ -433,12 +435,31 @@ impl McpClient {
                 let t = StdioTransport::new(cfg.name.clone(), stdout, stdin, Some(child));
                 Self::initialize(cfg.name.clone(), Box::new(t), timeout).await
             }
-            McpTransport::Http { url, headers } => {
+            McpTransport::Http { url, api_key, headers } => {
+                let mut eff_headers = headers.clone();
+                let key_raw = api_key.trim();
+                if !key_raw.is_empty() && !eff_headers.keys().any(|k| k.eq_ignore_ascii_case("authorization")) {
+                    let resolved = if let Some(var) = key_raw.strip_prefix("env:") {
+                        let var = var.trim();
+                        std::env::var(var)
+                            .ok()
+                            .filter(|v| !v.trim().is_empty())
+                            .with_context(|| format!("MCP server {:?}: env var {var:?} is unset or empty", cfg.name))?
+                    } else {
+                        key_raw.to_string()
+                    };
+                    let val = if resolved.starts_with("Bearer ") || resolved.starts_with("bearer ") {
+                        resolved
+                    } else {
+                        format!("Bearer {resolved}")
+                    };
+                    eff_headers.insert("Authorization".into(), val);
+                }
                 let client = reqwest::Client::builder().build()?;
                 let t = HttpTransport {
                     client,
                     url: url.clone(),
-                    headers: headers.clone(),
+                    headers: eff_headers,
                     session: Mutex::new(None),
                     protocol: Mutex::new(None),
                 };
@@ -894,6 +915,10 @@ mod tests {
                 tokio::spawn(async move {
                     let Some((head, msg)) = read_http_request(&mut sock).await else { return };
                     assert!(head.contains("accept: application/json, text/event-stream"));
+                    assert!(
+                        head.contains("authorization: bearer sk-mcp-client-test"),
+                        "expected Bearer api_key header, got:\n{head}"
+                    );
                     let method = msg["method"].as_str().unwrap_or("").to_string();
                     let resp = if method == "initialize" {
                         let body = json!({"jsonrpc":"2.0","id":msg["id"],"result":{
@@ -926,7 +951,11 @@ mod tests {
 
         let cfg = McpServerConfig {
             name: "web".into(),
-            transport: McpTransport::Http { url: format!("http://{addr}/mcp"), headers: BTreeMap::new() },
+            transport: McpTransport::Http {
+                url: format!("http://{addr}/mcp"),
+                api_key: "sk-mcp-client-test".into(),
+                headers: BTreeMap::new(),
+            },
             enabled: true,
             timeout_secs: 5,
         };
@@ -963,7 +992,11 @@ mod tests {
             },
             McpServerConfig {
                 name: "off".into(),
-                transport: McpTransport::Http { url: "http://127.0.0.1:1/".into(), headers: BTreeMap::new() },
+                transport: McpTransport::Http {
+                    url: "http://127.0.0.1:1/".into(),
+                    api_key: String::new(),
+                    headers: BTreeMap::new(),
+                },
                 enabled: false,
                 timeout_secs: 2,
             },

@@ -25,7 +25,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use tllm_core::arch::{Arch, ModelKind};
-use tllm_core::config::{verify_api_key, Config, ResolvedKeyPolicy};
+use tllm_core::config::{verify_api_key, verify_secret, Config, ResolvedKeyPolicy};
 use tllm_core::engine::EngineHandle;
 use tllm_core::template::ChatTemplate;
 use tllm_core::tokenizer::Tokenizer;
@@ -443,7 +443,7 @@ async fn cors_and_count(State(st): State<Arc<AppState>>, req: Request, next: Nex
             h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
             h.insert(
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
-                HeaderValue::from_static("authorization, content-type, x-request-id"),
+                HeaderValue::from_static("authorization, x-api-key, content-type, x-request-id, mcp-session-id"),
             );
             h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
         }
@@ -487,9 +487,45 @@ async fn auth_and_limits(State(st): State<Arc<AppState>>, mut req: Request, next
         }
     }
 
+    let presented = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .map(str::trim)
+        .or_else(|| req.headers().get("x-api-key").and_then(|v| v.to_str().ok()).map(str::trim));
+
     let pol: ResolvedKeyPolicy = {
         let keys = st.keys.read().unwrap();
-        if keys.is_empty() {
+        let mcp_key = st.config.server.mcp_api_key.trim();
+        if req.uri().path() == "/mcp" && !mcp_key.is_empty() {
+            if presented.is_some_and(|k| verify_secret(mcp_key, k)) {
+                ResolvedKeyPolicy {
+                    name: "mcp-admin".into(),
+                    secret_or_hash: String::new(),
+                    role: "admin".into(),
+                    models: vec![],
+                    allow_mcp: true,
+                    requests_per_minute: st.config.limits.requests_per_minute,
+                    tokens_per_minute: st.config.limits.tokens_per_minute,
+                    daily_token_budget: st.config.limits.daily_token_budget,
+                    max_concurrent: st.config.limits.max_concurrent_per_key,
+                }
+            } else if let Some(p) = presented.and_then(|k| verify_api_key(&keys, k)).filter(|p| p.role == "admin") {
+                p
+            } else {
+                st.auth_failures.fetch_add(1, Ordering::Relaxed);
+                if st.config.security.audit_log {
+                    tracing::warn!(path = %req.uri().path(), "audit: invalid_mcp_api_key");
+                }
+                return api::ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_mcp_api_key",
+                    "missing or invalid MCP API key",
+                )
+                .into_response();
+            }
+        } else if keys.is_empty() {
             ResolvedKeyPolicy {
                 name: "anonymous".into(),
                 secret_or_hash: String::new(),
@@ -502,13 +538,6 @@ async fn auth_and_limits(State(st): State<Arc<AppState>>, mut req: Request, next
                 max_concurrent: st.config.limits.max_concurrent_per_key,
             }
         } else {
-            let presented = req
-                .headers()
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
-                .map(str::trim)
-                .or_else(|| req.headers().get("x-api-key").and_then(|v| v.to_str().ok()));
             match presented.and_then(|k| verify_api_key(&keys, k)) {
                 Some(p) => p,
                 None => {

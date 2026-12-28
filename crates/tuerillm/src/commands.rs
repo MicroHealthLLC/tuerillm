@@ -335,6 +335,7 @@ pub async fn desktop_serve(explicit: Option<&Path>, a: DesktopServeArgs) -> Resu
             model_pos: a.model,
             host: Some(host),
             port: Some(port),
+            mcp_api_key: a.mcp_api_key,
             backend: a.backend,
             max_context: a.max_context,
             offline: a.offline,
@@ -362,6 +363,9 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     }
     if !a.api_keys.is_empty() {
         c.server.api_keys = a.api_keys;
+    }
+    if let Some(mk) = a.mcp_api_key {
+        c.server.mcp_api_key = mk;
     }
     if let Some(g) = a.gpus {
         c.engine.gpus = g;

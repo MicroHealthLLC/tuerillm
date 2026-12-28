@@ -610,6 +610,58 @@ async fn multimodal_stt_tts_music_video_omni_bert_and_mcp_admin() {
         .await
         .unwrap();
     assert_eq!(allowed.status(), 200);
+
+    // 7. Dedicated `server.mcp_api_key` protects `/mcp` even when `/v1/*` is open (no inference keys).
+    let mut mcp_only_cfg = Config::default();
+    mcp_only_cfg.server.mcp_api_key = hash_api_key("sk-mcp-only");
+    let st_mcp = build_state(mcp_only_cfg, vec![mock_runtime("chat", ModelKind::Chat, 1)], None).unwrap();
+    let l3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr3 = l3.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l3, router(st_mcp)).await.unwrap() });
+
+    // Inference stays open when api_keys is empty.
+    assert_eq!(c.get(format!("http://{addr3}/v1/models")).send().await.unwrap().status(), 200);
+    // /mcp rejects missing or wrong key with 401.
+    assert_eq!(
+        c.post(format!("http://{addr3}/mcp"))
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        c.post(format!("http://{addr3}/mcp"))
+            .bearer_auth("wrong-key")
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    // /mcp accepts both Bearer and x-api-key with the dedicated MCP key.
+    assert_eq!(
+        c.post(format!("http://{addr3}/mcp"))
+            .bearer_auth("sk-mcp-only")
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        c.post(format!("http://{addr3}/mcp"))
+            .header("x-api-key", "sk-mcp-only")
+            .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
 }
 
 #[tokio::test]
