@@ -671,7 +671,9 @@ impl NcGpuWorkspace {
         let mtp_rows = if prefill_only { 1 } else { r * h };
         let mtp_fused_rows = if prefill_only { 1 } else { r * 2 * h };
 
-        let fuse = if prefill_only || !fused_hc_enabled() || !nc_fuse_post_ar_enabled() {
+        // Persistent decode workspaces only: overflow / prefill workspaces are built per call and
+        // must not pay a module JIT-load each time.
+        let fuse = if prefill_only || r > MAX_WS_TOKENS || !fused_hc_enabled() || !nc_fuse_post_ar_enabled() {
             None
         } else {
             match NcFuseK::load(s) {
