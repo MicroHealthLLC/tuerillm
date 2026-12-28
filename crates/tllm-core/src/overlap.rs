@@ -357,6 +357,15 @@ impl Backend for BackendProxy {
         let tokens = tokens.to_vec();
         call(&self.tx, move |w| w.backend.propose_draft(seq, &tokens, max_draft))
     }
+    fn propose_draft_batch(&mut self, reqs: &[(SeqId, &[u32], usize)]) -> Result<Vec<Vec<u32>>> {
+        let owned: Vec<(SeqId, Vec<u32>, usize)> =
+            reqs.iter().map(|&(seq, toks, md)| (seq, toks.to_vec(), md)).collect();
+        call(&self.tx, move |w| {
+            let refs: Vec<(SeqId, &[u32], usize)> =
+                owned.iter().map(|(seq, toks, md)| (*seq, toks.as_slice(), *md)).collect();
+            w.backend.propose_draft_batch(&refs)
+        })
+    }
     fn verify_draft(
         &mut self,
         seq: SeqId,
