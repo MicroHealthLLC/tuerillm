@@ -184,6 +184,12 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsL
     }
 }
 
+/// Check that a PEM certificate chain + private key load as this server's TLS identity
+/// (the exact loader `run` uses), for config UIs that want to fail early.
+pub fn validate_tls_files(cert_path: &str, key_path: &str) -> Result<()> {
+    load_tls_acceptor(cert_path, key_path).map(|_| ())
+}
+
 #[allow(deprecated)]
 fn load_tls_acceptor(cert_path: &str, key_path: &str) -> Result<tokio_rustls::TlsAcceptor> {
     use rustls_pki_types::pem::PemObject;

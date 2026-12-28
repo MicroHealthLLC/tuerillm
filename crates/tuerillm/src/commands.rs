@@ -215,6 +215,18 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     if let Some(key) = a.tls_key {
         c.server.tls_key = key;
     }
+    if a.tls_self_signed && (c.server.tls_cert.is_empty() || c.server.tls_key.is_empty()) {
+        let cfg_path = explicit.map(Path::to_path_buf).or(loaded.file.clone()).unwrap_or_else(default_write_path);
+        let (cert, key) = crate::tls::self_signed_paths(&cfg_path);
+        if !(cert.exists() && key.exists()) {
+            let hosts = crate::tls::default_san_hosts(&c);
+            crate::tls::generate_self_signed(&cert, &key, &hosts)?;
+            tracing::info!(cert = %cert.display(), ?hosts, "generated self-signed TLS certificate");
+        }
+        c.server.tls_cert = cert.to_string_lossy().into_owned();
+        c.server.tls_key = key.to_string_lossy().into_owned();
+        tracing::info!("HTTPS with a self-signed certificate; clients verify it with `--cacert {}`", c.server.tls_cert);
+    }
     if let Some(f) = a.log_format {
         c.log.format = f;
     }
@@ -1347,9 +1359,9 @@ pub fn gpus() -> Result<()> {
 pub async fn run_chat(explicit: Option<&Path>, a: RunArgs) -> Result<()> {
     let c = Config::load(explicit)?.config;
     let host = if c.server.host == "0.0.0.0" { "127.0.0.1".to_string() } else { c.server.host.clone() };
-    let url = a.url.clone().unwrap_or_else(|| format!("http://{host}:{}", c.server.port));
+    let url = a.url.clone().unwrap_or_else(|| format!("{}://{host}:{}", crate::tls::scheme(&c), c.server.port));
     let key = a.api_key.clone().or_else(|| c.api_keys().ok().and_then(|k| k.keys().next().cloned()));
-    let client = reqwest::Client::new();
+    let client = a.tls.client(&c)?;
     let mut messages: Vec<Value> = vec![];
     if let Some(s) = &a.system {
         messages.push(json!({"role": "system", "content": s}));

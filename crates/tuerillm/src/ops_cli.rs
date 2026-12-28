@@ -27,6 +27,8 @@ pub struct TopArgs {
     /// API key (default: TLLM_API_KEY or first plaintext key in config)
     #[arg(long, env = "TLLM_API_KEY", hide_env_values = true)]
     pub api_key: Option<String>,
+    #[command(flatten)]
+    pub tls: crate::tls::ClientTls,
     /// Refresh interval in milliseconds for `top`
     #[arg(long, default_value_t = 1000)]
     pub interval_ms: u64,
@@ -49,6 +51,8 @@ pub struct BenchArgs {
     /// API key
     #[arg(long, env = "TLLM_API_KEY", hide_env_values = true)]
     pub api_key: Option<String>,
+    #[command(flatten)]
+    pub tls: crate::tls::ClientTls,
     /// Comma-separated concurrency levels to sweep, e.g. `1,4,16`
     #[arg(long, short = 'c', default_value = "1,4,16")]
     pub concurrency: String,
@@ -70,9 +74,8 @@ fn default_server_url(c: &Config, explicit: Option<&str>) -> String {
     if let Some(u) = explicit {
         return u.trim_end_matches('/').to_string();
     }
-    let scheme = if !c.server.tls_cert.is_empty() && !c.server.tls_key.is_empty() { "https" } else { "http" };
     let host = if c.server.host == "0.0.0.0" { "127.0.0.1" } else { c.server.host.as_str() };
-    format!("{scheme}://{host}:{}", c.server.port)
+    format!("{}://{host}:{}", crate::tls::scheme(c), c.server.port)
 }
 
 fn first_usable_key(c: &Config, explicit: Option<&str>) -> Option<String> {
@@ -320,8 +323,7 @@ pub async fn top(explicit: Option<&Path>, a: TopArgs) -> Result<()> {
     let c = Config::load(explicit)?.config;
     let url = default_server_url(&c, a.url.as_deref());
     let key = first_usable_key(&c, a.api_key.as_deref());
-    let client =
-        reqwest::Client::builder().danger_accept_invalid_certs(true).timeout(Duration::from_secs(5)).build()?;
+    let client = a.tls.builder(&c)?.timeout(Duration::from_secs(5)).build()?;
 
     let mut prev_gen: BTreeMap<String, (u64, Instant)> = BTreeMap::new();
     loop {
@@ -403,7 +405,7 @@ pub async fn bench(explicit: Option<&Path>, a: BenchArgs) -> Result<()> {
     let c = Config::load(explicit)?.config;
     let url = default_server_url(&c, a.url.as_deref());
     let key = first_usable_key(&c, a.api_key.as_deref());
-    let client = reqwest::Client::builder().danger_accept_invalid_certs(true).build()?;
+    let client = a.tls.client(&c)?;
 
     let levels: Vec<usize> = a
         .concurrency

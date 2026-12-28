@@ -7,6 +7,7 @@
 mod cfgcmd;
 mod commands;
 mod ops_cli;
+mod tls;
 mod tui;
 mod wizard;
 
@@ -259,6 +260,10 @@ pub struct ServeArgs {
     /// Native HTTPS/TLS PEM private key file
     #[arg(long = "tls-key")]
     pub tls_key: Option<String>,
+    /// Serve HTTPS with a self-signed certificate (generated once into <config dir>/tls/ when
+    /// --tls-cert/--tls-key are not set). Clients: `--cacert <config dir>/tls/cert.pem`
+    #[arg(long = "tls-self-signed")]
+    pub tls_self_signed: bool,
     /// vLLM compatibility flag (accepted as a safe no-op; TueriLLM never executes Python)
     #[arg(long = "trust-remote-code")]
     pub trust_remote_code: bool,
@@ -389,6 +394,8 @@ pub struct RunArgs {
     /// API key (default: TLLM_API_KEY or the first key in the config)
     #[arg(long, env = "TLLM_API_KEY", hide_env_values = true)]
     pub api_key: Option<String>,
+    #[command(flatten)]
+    pub tls: tls::ClientTls,
     /// System prompt
     #[arg(long)]
     pub system: Option<String>,

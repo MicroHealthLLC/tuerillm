@@ -27,6 +27,7 @@ use tllm_gguf::Gguf;
 use tllm_hub::ModelRef;
 
 use crate::commands::{self, human};
+use crate::tls::{self, ClientTls};
 use crate::ServeArgs;
 
 fn theme() -> ColorfulTheme {
@@ -96,8 +97,9 @@ fn print_dashboard_banner(c: &Config, cfg_path: &Path) {
     };
     println!("\x1b[1;36m│\x1b[0m  \x1b[1;33mSecurity:\x1b[0m {auth_str}");
     println!(
-        "\x1b[1;36m│\x1b[0m  \x1b[2mConfig:   {} · Listen http://{}:{}\x1b[0m",
+        "\x1b[1;36m│\x1b[0m  \x1b[2mConfig:   {} · Listen {}://{}:{}\x1b[0m",
         cfg_path.display(),
+        tls::scheme(c),
         c.server.host,
         c.server.port
     );
@@ -233,15 +235,14 @@ async fn quick_launch(explicit: Option<&Path>, c: &mut Config, cfg_path: &Path) 
         return Ok(false);
     }
 
-    println!("\nStarting TueriLLM on http://{}:{port} … (Ctrl+C to stop)\n", c.server.host);
+    println!("\nStarting TueriLLM on {}://{}:{port} … (Ctrl+C to stop)\n", tls::scheme(c), c.server.host);
     commands::serve(explicit, serve_args).await?;
     Ok(true)
 }
 
 fn default_local_url(c: &Config, port: u16) -> String {
-    let scheme = if !c.server.tls_cert.is_empty() && !c.server.tls_key.is_empty() { "https" } else { "http" };
     let host = if c.server.host == "0.0.0.0" { "127.0.0.1" } else { c.server.host.as_str() };
-    format!("{scheme}://{host}:{port}")
+    format!("{}://{host}:{port}", tls::scheme(c))
 }
 
 fn default_plain_key(c: &Config) -> Option<String> {
@@ -287,7 +288,8 @@ async fn spawn_background_and_chat(
     });
     let url = default_local_url(c, port);
     let key = default_plain_key(c);
-    let client = reqwest::Client::new();
+    let tls_opts = ClientTls::default();
+    let client = tls_opts.client(c)?;
     print!("\nWaiting for TueriLLM to load weights on {url} ");
     std::io::stdout().flush().ok();
     let mut models = Vec::new();
@@ -312,7 +314,7 @@ async fn spawn_background_and_chat(
         bail!("timed out waiting for server at {url}");
     }
     let model = models[0].clone();
-    chat_repl(&client, &url, key, model, models).await?;
+    chat_repl(&client, &tls_opts, &url, key, model, models).await?;
     let keep = Confirm::with_theme(&theme())
         .with_prompt(format!("Keep TueriLLM running on {url} until you exit the Control Center?"))
         .default(false)
@@ -326,7 +328,8 @@ async fn spawn_background_and_chat(
 }
 
 async fn interactive_chat_tester(explicit: Option<&Path>, c: &mut Config, cfg_path: &Path) -> Result<()> {
-    let client = reqwest::Client::new();
+    let local_tls = ClientTls::default();
+    let client = local_tls.client(c)?;
     let local_url = default_local_url(c, c.server.port);
     let key = default_plain_key(c);
     let live_local = fetch_live_models(&client, &local_url, key.as_deref()).await.unwrap_or_default();
@@ -364,11 +367,11 @@ async fn interactive_chat_tester(explicit: Option<&Path>, c: &mut Config, cfg_pa
                 .interact()?;
             live_local[mi].clone()
         };
-        return chat_repl(&client, &local_url, key, model, live_local).await;
+        return chat_repl(&client, &local_tls, &local_url, key, model, live_local).await;
     }
     if sel == offset {
         let url_in: String = Input::with_theme(&theme())
-            .with_prompt("Server URL (e.g. http://127.0.0.1:8080 or http://10.43.226.79:8000)")
+            .with_prompt("Server URL (e.g. http://127.0.0.1:8080 or https://llm.example.org)")
             .default(local_url)
             .interact_text()?;
         let url = url_in.trim().trim_end_matches('/').to_string();
@@ -378,11 +381,40 @@ async fn interactive_chat_tester(explicit: Option<&Path>, c: &mut Config, cfg_pa
             .allow_empty(true)
             .interact_text()?;
         let eff_key = (!api_key_in.trim().is_empty()).then(|| api_key_in.trim().to_string());
+        let mut remote_tls = ClientTls::default();
+        if url.starts_with("https://") {
+            let ca: String = Input::with_theme(&theme())
+                .with_prompt("CA / server certificate PEM to trust (Enter = system trust store)")
+                .allow_empty(true)
+                .interact_text()?;
+            if !ca.trim().is_empty() {
+                remote_tls.cacert = Some(ca.trim().to_string());
+            }
+        }
+        let mut client = remote_tls.client(c)?;
         let models = match fetch_live_models(&client, &url, eff_key.as_deref()).await {
-            Ok(m) if !m.is_empty() => m,
-            Ok(_) => bail!("server at {url} returned 0 models on /v1/models"),
+            Ok(m) => m,
+            Err(e) if url.starts_with("https://") && format!("{e:?}").to_lowercase().contains("certificate") => {
+                println!("\n  ⚠ {url} presented a certificate this machine does not trust:\n    {e}");
+                println!("    Prefer giving its cert.pem / CA file above (verified HTTPS).");
+                let insecure = Confirm::with_theme(&theme())
+                    .with_prompt("Connect anyway WITHOUT certificate verification (only on a network you trust)?")
+                    .default(false)
+                    .interact()?;
+                if !insecure {
+                    return Ok(());
+                }
+                remote_tls.insecure = true;
+                client = remote_tls.client(c)?;
+                fetch_live_models(&client, &url, eff_key.as_deref())
+                    .await
+                    .with_context(|| format!("could not reach {url}/v1/models"))?
+            }
             Err(e) => bail!("could not reach {url}/v1/models: {e}"),
         };
+        if models.is_empty() {
+            bail!("server at {url} returned 0 models on /v1/models");
+        }
         let model = if models.len() == 1 {
             models[0].clone()
         } else {
@@ -390,7 +422,7 @@ async fn interactive_chat_tester(explicit: Option<&Path>, c: &mut Config, cfg_pa
                 Select::with_theme(&theme()).with_prompt("Select served model").items(&models).default(0).interact()?;
             models[mi].clone()
         };
-        return chat_repl(&client, &url, eff_key, model, models).await;
+        return chat_repl(&client, &remote_tls, &url, eff_key, model, models).await;
     }
     if sel == offset + 1 {
         let h = commands::hub(c, true)?;
@@ -436,6 +468,7 @@ async fn interactive_chat_tester(explicit: Option<&Path>, c: &mut Config, cfg_pa
 
 async fn chat_repl(
     client: &reqwest::Client,
+    tls_opts: &ClientTls,
     url: &str,
     key: Option<String>,
     mut model: String,
@@ -574,6 +607,7 @@ async fn chat_repl(
                     url: Some(url.to_string()),
                     model: Some(model.clone()),
                     api_key: key.clone(),
+                    tls: tls_opts.clone(),
                     concurrency: "1,4".into(),
                     requests: 0,
                     prompt_words: 64,
@@ -1260,11 +1294,17 @@ fn manage_security(c: &mut Config, cfg_path: &Path) -> Result<()> {
             println!("  • Key {:?}  role={}  models={:?}  rpm={}", p.name, p.role, p.models, p.requests_per_minute);
         }
     }
+    if tls::scheme(c) == "https" {
+        println!("  • HTTPS on (cert {})", c.server.tls_cert);
+    } else {
+        println!("  • Plain HTTP (no TLS)");
+    }
 
     let items = [
         "➕ Create a new SHA-256 hashed API key (sk-tllm-...)",
         "🔓 Switch to Open Local Mode (make API key optional / clear keys)",
         "🗑️  Remove a specific key policy",
+        "🔒 HTTPS / TLS (self-signed, your own certificate, or off)",
         "↩ Back",
     ];
     let Some(sel) =
@@ -1327,6 +1367,85 @@ fn manage_security(c: &mut Config, cfg_path: &Path) -> Result<()> {
                 }
             }
         }
+        3 => manage_tls(c, cfg_path)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Security menu → HTTPS / TLS: generate a self-signed pair, point at your own PEM files, or
+/// turn TLS off. Saved to `server.tls_cert` / `server.tls_key`; takes effect on next start.
+fn manage_tls(c: &mut Config, cfg_path: &Path) -> Result<()> {
+    let items = [
+        "🪪 Generate a self-signed certificate & enable HTTPS (lab / internal use)",
+        "📄 Use my own certificate chain + private key (PEM files)",
+        "🔓 Turn HTTPS off (plain HTTP)",
+        "↩ Back",
+    ];
+    let Some(sel) = Select::with_theme(&theme()).with_prompt("HTTPS / TLS").items(items).default(0).interact_opt()?
+    else {
+        return Ok(());
+    };
+    match sel {
+        0 => {
+            let hosts_in: String = Input::with_theme(&theme())
+                .with_prompt("Host names / IPs clients will use (comma-separated)")
+                .default(tls::default_san_hosts(c).join(","))
+                .interact_text()?;
+            let hosts: Vec<String> =
+                hosts_in.split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect();
+            let (cert, key) = tls::self_signed_paths(cfg_path);
+            if (cert.exists() || key.exists())
+                && !Confirm::with_theme(&theme())
+                    .with_prompt(format!(
+                        "Replace the existing certificate in {}?",
+                        cert.parent().unwrap_or(&cert).display()
+                    ))
+                    .default(false)
+                    .interact()?
+            {
+                return Ok(());
+            }
+            tls::generate_self_signed(&cert, &key, &hosts)?;
+            c.server.tls_cert = cert.to_string_lossy().into_owned();
+            c.server.tls_key = key.to_string_lossy().into_owned();
+            write_atomic(cfg_path, &c.to_toml_string()?)?;
+            println!("\n  ✓ HTTPS enabled with a self-signed certificate for {hosts:?}");
+            println!("    cert: {}\n    key:  {} (owner-only)", c.server.tls_cert, c.server.tls_key);
+            println!("  Clients on other machines verify it with this cert, e.g.:");
+            println!("    curl --cacert {} https://<host>:{}/v1/models", c.server.tls_cert, c.server.port);
+            println!("    tuerillm bench --url https://<host>:{} --cacert {}", c.server.port, c.server.tls_cert);
+            println!("  (This TUI and the local CLI trust it automatically.) Restart the server to apply.\n");
+        }
+        1 => {
+            let cert: String = Input::with_theme(&theme())
+                .with_prompt("Certificate chain PEM (server cert first, then intermediates)")
+                .default(c.server.tls_cert.clone())
+                .interact_text()?;
+            let key: String = Input::with_theme(&theme())
+                .with_prompt("Private key PEM")
+                .default(c.server.tls_key.clone())
+                .interact_text()?;
+            let (cert, key) = (cert.trim().to_string(), key.trim().to_string());
+            if let Err(e) = tls::validate_server_files(&cert, &key) {
+                println!("\n  ✗ Not saved: {e:#}\n");
+                return Ok(());
+            }
+            c.server.tls_cert = cert;
+            c.server.tls_key = key;
+            write_atomic(cfg_path, &c.to_toml_string()?)?;
+            println!("\n  ✓ HTTPS enabled with {} (validated). Restart the server to apply.\n", c.server.tls_cert);
+        }
+        2 if Confirm::with_theme(&theme())
+            .with_prompt("Serve plain HTTP (certificate files are kept on disk)?")
+            .default(false)
+            .interact()? =>
+        {
+            c.server.tls_cert.clear();
+            c.server.tls_key.clear();
+            write_atomic(cfg_path, &c.to_toml_string()?)?;
+            println!("✓ HTTPS off. Restart the server to apply.");
+        }
         _ => {}
     }
     Ok(())
@@ -1350,7 +1469,8 @@ fn show_mcp_guide(c: &Config, cfg_path: &Path) -> Result<()> {
     println!("{}\n", serde_json::to_string_pretty(&stdio_snippet)?);
     println!("2) \x1b[1mStreamable HTTP MCP Endpoint\x1b[0m (when `tuerillm serve` is running):");
     println!(
-        "   POST http://{host}:{}/mcp   (open in no-key mode; requires role=\"admin\" key when auth is enabled)\n",
+        "   POST {}://{host}:{}/mcp   (open in no-key mode; requires role=\"admin\" key when auth is enabled)\n",
+        tls::scheme(c),
         c.server.port
     );
     let _ = Input::<String>::with_theme(&theme())
