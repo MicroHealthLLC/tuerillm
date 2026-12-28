@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Read Me</title>
+<style>body{font-family:-apple-system,"Helvetica Neue",sans-serif;font-size:13px;line-height:1.45}code{font-family:Menlo,monospace}</style>
+</head>
+<body>
+<h2>What gets installed</h2>
+<ul>
+  <li><code>/usr/local/tuerillm/bin/tuerillm</code> &mdash; the TueriLLM binary (universal)</li>
+  <li><code>/usr/local/bin/tuerillm</code> &mdash; symlink so <code>tuerillm</code> is on your <code>PATH</code> (the directory is created if missing)</li>
+  <li><code>/usr/local/share/zsh/site-functions/_tuerillm</code>, <code>/usr/local/etc/bash_completion.d/tuerillm</code>,
+      <code>/usr/local/share/fish/vendor_completions.d/tuerillm.fish</code> &mdash; shell completion symlinks</li>
+  <li><code>/Applications/TueriLLM.app</code> &mdash; launcher that opens Terminal running <code>tuerillm</code></li>
+  <li><code>/usr/local/tuerillm/uninstall.sh</code> &mdash; removes everything above</li>
+</ul>
+<h2>Getting started</h2>
+<p>Open Terminal and run:</p>
+<pre><code>tuerillm                  # interactive TUI Control Center
+tuerillm desktop status   # detect GPU / RAM / disk and check model fit
+tuerillm desktop serve    # native OpenAI-compatible /v1/* API on 127.0.0.1:8080</code></pre>
+<h2>Uninstall</h2>
+<pre><code>sudo /usr/local/tuerillm/uninstall.sh</code></pre>
+<p>Models and settings in your home directory are left in place.</p>
+<p>Documentation: <a href="https://github.com/MicroHealthLLC/tuerillm">github.com/MicroHealthLLC/tuerillm</a></p>
+</body>
+</html>

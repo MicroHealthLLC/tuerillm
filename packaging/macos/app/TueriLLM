@@ -1,0 +1,5 @@
+#!/bin/bash
+# TueriLLM.app launcher: open Terminal running the TueriLLM TUI.
+# TueriLLM is a terminal application; this bundle only exists so it can be started from Finder/Launchpad.
+RESOURCES="$(cd "$(dirname "$0")/../Resources" && pwd)"
+exec /usr/bin/open -a Terminal "${RESOURCES}/tuerillm.command"

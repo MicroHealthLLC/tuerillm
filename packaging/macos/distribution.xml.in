@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- productbuild distribution for the TueriLLM macOS installer.
+     @VERSION@ and @COMPONENT_PKG@ are substituted by scripts/package-macos.sh. -->
+<installer-gui-script minSpecVersion="2">
+    <title>TueriLLM @VERSION@</title>
+    <organization>com.microhealth</organization>
+    <product id="com.microhealth.tuerillm" version="@VERSION@"/>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <readme file="readme.html" mime-type="text/html"/>
+    <license file="LICENSE.txt" mime-type="text/plain"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+    <domains enable_localSystem="true" enable_anywhere="false" enable_currentUserHome="false"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="11.0"/>
+        </allowed-os-versions>
+    </volume-check>
+    <choices-outline>
+        <line choice="default">
+            <line choice="com.microhealth.tuerillm"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="com.microhealth.tuerillm" visible="false" title="TueriLLM">
+        <pkg-ref id="com.microhealth.tuerillm"/>
+    </choice>
+    <pkg-ref id="com.microhealth.tuerillm" version="@VERSION@" onConclusion="none">@COMPONENT_PKG@</pkg-ref>
+</installer-gui-script>
