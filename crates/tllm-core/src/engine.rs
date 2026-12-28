@@ -2068,6 +2068,79 @@ mod tests {
         }
     }
 
+    /// `NoisyMock` that serves `forward_step_sampled` rows from the CPU reference of the device
+    /// reduction (Gumbel noise from the row's seed), counting candidate rows.
+    struct DeviceMock(NoisyMock, Arc<AtomicU64>);
+
+    impl Backend for DeviceMock {
+        fn info(&self) -> BackendInfo {
+            self.0.info
+        }
+        fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+            self.0.forward(items)
+        }
+        fn embed(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+            self.0.embed(inputs)
+        }
+        fn mixed_batch(&self) -> bool {
+            self.0.mixed
+        }
+        fn device_sampling(&self) -> bool {
+            true
+        }
+        fn forward_step_sampled(
+            &mut self,
+            items: &[ForwardItem],
+            fast_greedy: &[bool],
+            sampling: &[Option<DeviceSampling>],
+        ) -> Result<Vec<StepOutput>> {
+            let rows = self.forward_step(items, fast_greedy)?;
+            let live: Vec<Option<DeviceSampling>> =
+                items.iter().zip(sampling).filter(|(i, _)| i.need_logits).map(|(_, s)| *s).collect();
+            Ok(rows
+                .into_iter()
+                .zip(live)
+                .map(|(row, rs)| match (row, rs) {
+                    (StepLogits::Full(r), Some(rs)) => {
+                        let mut g = Rng::new(rs.seed);
+                        let c = crate::device_sample::reference_candidates(&r, rs.inv_temperature(), 16, |_| {
+                            let u = ((g.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+                            (-(-u.ln()).ln()) as f32
+                        });
+                        if crate::device_sample::plan(&c, &rs).is_some() {
+                            self.1.fetch_add(1, Ordering::Relaxed);
+                            StepOutput::Candidates(Box::new(c))
+                        } else {
+                            StepOutput::Logits(StepLogits::Full(r))
+                        }
+                    }
+                    (row, _) => StepOutput::Logits(row),
+                })
+                .collect())
+        }
+    }
+
+    /// Device sampling through the engine: sync and async (overlap worker) paths request the same
+    /// seeds and consume candidates identically, so seeded streams match; penalized rows stay on
+    /// the full-logits path.
+    #[tokio::test]
+    async fn device_sampling_sync_matches_async() {
+        let base = EngineOptions { max_batch_tokens: 64, max_seqs: 8, ..Default::default() };
+        let used = Arc::new(AtomicU64::new(0));
+        let sync = spawn(Box::new(DeviceMock(NoisyMock::new(0, false, false), used.clone())), base, "dev-sync");
+        let want = run_all(&sync, mixed_requests()).await;
+        assert!(used.load(Ordering::Relaxed) > 0, "no row was served from candidates");
+        let used2 = Arc::new(AtomicU64::new(0));
+        let h = spawn(
+            Box::new(DeviceMock(NoisyMock::new(1, false, false), used2.clone())),
+            EngineOptions { async_scheduling: true, ..base },
+            "dev-async",
+        );
+        let got = run_all(&h, mixed_requests()).await;
+        assert_eq!(got, want, "async device sampling changed outputs");
+        assert!(used2.load(Ordering::Relaxed) > 0);
+    }
+
     fn mixed_requests() -> Vec<GenRequest> {
         let params = [
             SamplingParams { temperature: 0.0, ..Default::default() },
