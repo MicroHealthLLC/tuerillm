@@ -105,7 +105,7 @@ Every push to `main` automatically builds, verifies, and publishes versioned **A
 |---|---|---|
 | **Linux `x86_64`** | NVIDIA CUDA + AMD/Intel Vulkan + CPU | `tuerillm-linux-x86_64` · `tuerillm-<ver>-linux-x86_64.tar.gz` · `tuerillm_<ver>_amd64.deb` · `tuerillm-<ver>-1.x86_64.rpm` · `TueriLLM-<ver>-x86_64.AppImage` |
 | **Linux `aarch64`** (ARM64, Grace, Jetson) | NVIDIA CUDA + AMD/Intel Vulkan + CPU | `tuerillm-linux-aarch64` · `tuerillm-<ver>-linux-aarch64.tar.gz` · `tuerillm_<ver>_arm64.deb` · `tuerillm-<ver>-1.aarch64.rpm` · `TueriLLM-<ver>-aarch64.AppImage` |
-| **macOS `arm64`** (Apple Silicon M1–M5) | Native Metal (`tllm-wgpu`) + Unified Memory + CPU | `tuerillm-macos-arm64` · `tuerillm-<ver>-macos-arm64.tar.gz` |
+| **macOS universal** (Apple Silicon M1–M5 `arm64` + Intel `x86_64`, macOS 11+) | Native Metal (`tllm-wgpu`) + Unified Memory + CPU | `TueriLLM-<ver>-macos-universal.dmg` · `TueriLLM-<ver>-macos-universal.pkg` · `tuerillm-macos-universal` · `tuerillm-<ver>-macos-universal.tar.gz` |
 | **Windows `x86_64`** | NVIDIA CUDA + AMD/Intel DX12 & Vulkan + CPU | `tuerillm-windows-x86_64.exe` · `tuerillm-<ver>-windows-x86_64.zip` |
 | **Checksums** | All platforms | `SHA256SUMS.txt` |
 
@@ -126,12 +126,38 @@ sudo dnf install ./tuerillm-*.x86_64.rpm       # or aarch64.rpm
 chmod +x TueriLLM-*-x86_64.AppImage && ./TueriLLM-*-x86_64.AppImage
 ```
 
-**macOS (Apple Silicon M1–M5):**
+**macOS (universal: Apple Silicon M1–M5 and Intel, macOS 11 or later):**
+
+1. Download `TueriLLM-<ver>-macos-universal.dmg`, open it, and double-click **Install TueriLLM.pkg**.
+   The installer (welcome, read me, Apache-2.0 license, install) puts the `tuerillm` command in
+   `/usr/local/bin` (creating the directory if needed), shell completions for zsh/bash/fish, and a
+   **TueriLLM** launcher in `/Applications` that opens Terminal running the TUI.
+2. Open **TueriLLM** from Applications/Launchpad, or run `tuerillm` in Terminal.
+
+Command-line install of the same package (for scripts and MDM):
 ```bash
-tar -xzf tuerillm-*-macos-arm64.tar.gz
-sudo install -m 0755 tuerillm-*-macos-arm64/tuerillm /usr/local/bin/tuerillm
-tuerillm desktop
+sudo installer -pkg TueriLLM-*-macos-universal.pkg -target /
+tuerillm desktop status
 ```
+
+Or without an installer, from the tarball:
+```bash
+tar -xzf tuerillm-*-macos-universal.tar.gz
+sudo install -m 0755 tuerillm-*-macos-universal/tuerillm /usr/local/bin/tuerillm
+```
+
+Uninstall a pkg install with `sudo /usr/local/tuerillm/uninstall.sh` (models and settings in your
+home directory are kept).
+
+> **Unsigned builds:** release artifacts are notarized with an Apple Developer ID only when the
+> signing secrets are configured for the release workflow; until then they are ad-hoc signed and
+> Gatekeeper reports the package or app as coming from an unidentified developer. To install anyway,
+> Control-click (right-click) **Install TueriLLM.pkg** or **TueriLLM.app** and choose **Open**
+> (on macOS 15+, use **System Settings > Privacy & Security > Open Anyway** after the first attempt),
+> or clear the download quarantine flag first:
+> ```bash
+> xattr -d com.apple.quarantine ~/Downloads/TueriLLM-*-macos-universal.dmg   # or the .pkg / bare binary
+> ```
 
 **Windows (PowerShell):**
 ```powershell

@@ -203,7 +203,7 @@ flowchart LR
   - Every push to `main` automatically builds, verifies, and publishes versioned Apache-2.0 GitHub Releases across:
     - **Linux `x86_64`:** standalone binary, `.tar.gz`, `.deb`, `.rpm`, `.AppImage` (NVIDIA CUDA + AMD/Intel Vulkan + CPU)
     - **Linux `aarch64`:** standalone binary, `.tar.gz`, `.deb`, `.rpm`, `.AppImage` (ARM64 servers, Jetson, Grace, ARM laptops)
-    - **macOS `aarch64` (Apple Silicon):** standalone binary + `.tar.gz` (native Metal)
+    - **macOS universal (Apple Silicon `arm64` + Intel `x86_64`, `lipo`):** `.dmg` (installer package + `TueriLLM.app` Terminal launcher + README), `.pkg` installer (`/usr/local/bin/tuerillm`, shell completions, `/Applications/TueriLLM.app`, Apache-2.0 license screen), standalone binary + `.tar.gz` (native Metal). Developer ID signing + notarization run automatically once the Apple signing secrets are configured; otherwise artifacts are ad-hoc signed. The workflow mounts the DMG, installs the pkg, and runs the installed binary on every release.
     - **Windows `x86_64`:** standalone `.exe` + `.zip` (NVIDIA CUDA + AMD/Intel DX12/Vulkan + CPU)
     - Unified sorted `SHA256SUMS.txt`.
   - Comprehensive [README.md](../README.md) update covering Server vs. Desktop Mode, Strata/LocalMaxxer desktop catalog, hardware/RAM/storage detection, cross-platform GPU/iGPU support, TueriDev native integration, and downloads.
