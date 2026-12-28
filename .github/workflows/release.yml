@@ -4,20 +4,22 @@ on:
   push:
     branches:
       - "main"
+    paths-ignore:
+      - "docs/**"
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (optional; defaults to Cargo.toml workspace version)"
+        description: "Release version override (optional; auto-bumps from latest v* tag when omitted)"
         required: false
         type: string
         default: ""
       publish:
-        description: "Publish a GitHub Release (leave false for a dry-run build + artifact upload)"
+        description: "Publish a GitHub Release (set false for a dry-run build + artifact upload)"
         required: false
         type: boolean
-        default: false
+        default: true
 
 concurrency:
   group: release-${{ github.ref }}
@@ -38,6 +40,7 @@ jobs:
     name: Build & package Linux (x86_64)
     runs-on: ubuntu-22.04
     outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       release_name: ${{ steps.meta.outputs.release_name }}
@@ -46,56 +49,67 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve release version and tag
         id: meta
         shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
-          CARGO_VER="$(python3 -c '
+          SHOULD_RELEASE="true"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            VERSION="${TAG#v}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            VERSION="${INPUT_VERSION#v}"
+            TAG="v${VERSION}"
+            if [[ "${INPUT_PUBLISH}" != "true" ]]; then
+              SHOULD_RELEASE="false"
+            fi
+          else
+            # Fully automatic SemVer bump from the latest vX.Y.Z tag using Conventional Commits.
+            if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_PUBLISH}" != "true" ]]; then
+              SHOULD_RELEASE="false"
+            fi
+
+            LAST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)"
+            if [[ -n "${LAST_TAG}" ]] && [[ "$(git rev-parse "${LAST_TAG}^{commit}")" == "$(git rev-parse HEAD)" ]]; then
+              echo "HEAD is already released as ${LAST_TAG}; skipping duplicate release."
+              echo "should_release=false" >> "${GITHUB_OUTPUT}"
+              echo "version=${LAST_TAG#v}" >> "${GITHUB_OUTPUT}"
+              echo "tag=${LAST_TAG}" >> "${GITHUB_OUTPUT}"
+              echo "release_name=TueriLLM ${LAST_TAG}" >> "${GITHUB_OUTPUT}"
+              echo "prerelease=false" >> "${GITHUB_OUTPUT}"
+              echo "make_latest=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+
+            if [[ -z "${LAST_TAG}" ]]; then
+              VERSION="$(python3 -c '
           import re
           text = open("Cargo.toml", encoding="utf-8").read()
           m = re.search(r"\[workspace\.package\][^\[]*?^version\s*=\s*\"([^\"]+)\"", text, re.M | re.S)
           assert m, "could not find [workspace.package] version in Cargo.toml"
           print(m.group(1))
           ')"
-
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-            VERSION="${TAG#v}"
-            RELEASE_NAME="TueriLLM ${TAG}"
-            if [[ "${TAG}" == *-* ]]; then
-              PRERELEASE="true"
-              MAKE_LATEST="false"
             else
-              PRERELEASE="false"
-              MAKE_LATEST="true"
+              IFS='.' read -r MAJOR MINOR PATCH <<< "${LAST_TAG#v}"
+              LOG="$(git log "${LAST_TAG}..HEAD" --format='%s%n%b')"
+              if grep -Eq 'BREAKING CHANGE:|^[a-zA-Z0-9_-]+(\([^)]*\))?!:' <<< "${LOG}"; then
+                MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0
+              elif grep -Eq '^feat(\([^)]*\))?:' <<< "${LOG}"; then
+                MINOR=$((MINOR + 1)); PATCH=0
+              else
+                PATCH=$((PATCH + 1))
+              fi
+              VERSION="${MAJOR}.${MINOR}.${PATCH}"
             fi
-          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
-            TAG="edge"
-            VERSION="${CARGO_VER}-edge"
-            RELEASE_NAME="TueriLLM Edge (main)"
-            PRERELEASE="true"
-            MAKE_LATEST="false"
-          elif [[ -n "${INPUT_VERSION}" ]]; then
-            VERSION="${INPUT_VERSION#v}"
             TAG="v${VERSION}"
-            RELEASE_NAME="TueriLLM ${TAG}"
-            if [[ "${TAG}" == *-* ]]; then
-              PRERELEASE="true"
-              MAKE_LATEST="false"
-            else
-              PRERELEASE="false"
-              MAKE_LATEST="true"
-            fi
-          else
-            VERSION="${CARGO_VER}"
-            TAG="v${VERSION}"
-            RELEASE_NAME="TueriLLM ${TAG}"
-            PRERELEASE="false"
-            MAKE_LATEST="true"
           fi
 
           if [[ -z "${VERSION}" ]]; then
@@ -103,23 +117,62 @@ jobs:
             exit 1
           fi
 
+          RELEASE_NAME="TueriLLM ${TAG}"
+          if [[ "${TAG}" == *-* ]]; then
+            PRERELEASE="true"
+            MAKE_LATEST="false"
+          else
+            PRERELEASE="false"
+            MAKE_LATEST="true"
+          fi
+
+          echo "should_release=${SHOULD_RELEASE}" >> "${GITHUB_OUTPUT}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "release_name=${RELEASE_NAME}" >> "${GITHUB_OUTPUT}"
           echo "prerelease=${PRERELEASE}" >> "${GITHUB_OUTPUT}"
           echo "make_latest=${MAKE_LATEST}" >> "${GITHUB_OUTPUT}"
-          echo "Resolved release metadata: version=${VERSION} tag=${TAG} name=${RELEASE_NAME} prerelease=${PRERELEASE} latest=${MAKE_LATEST}"
+          echo "Resolved release metadata: version=${VERSION} tag=${TAG} prerelease=${PRERELEASE} publish=${SHOULD_RELEASE}"
+
+      - name: Stamp workspace version for release build
+        if: steps.meta.outputs.should_release == 'true' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -c '
+          import os, re
+          ver = os.environ["RELEASE_VERSION"]
+          with open("Cargo.toml", "r", encoding="utf-8") as f:
+              text = f.read()
+          new_text, n = re.subn(
+              r"(\[workspace\.package\][^\[]*?^version\s*=\s*\")[^\"]+(\")",
+              rf"\g<1>{ver}\g<2>",
+              text,
+              count=1,
+              flags=re.M | re.S,
+          )
+          assert n == 1, "failed to stamp [workspace.package] version in Cargo.toml"
+          with open("Cargo.toml", "w", encoding="utf-8") as f:
+              f.write(new_text)
+          '
+          grep -A3 '^\[workspace\.package\]' Cargo.toml
 
       - name: Install Rust toolchain
+        if: steps.meta.outputs.should_release == 'true' || github.event_name == 'workflow_dispatch'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo dependencies
+        if: steps.meta.outputs.should_release == 'true' || github.event_name == 'workflow_dispatch'
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
-        run: cargo build --release --locked -p tuerillm
+        if: steps.meta.outputs.should_release == 'true' || github.event_name == 'workflow_dispatch'
+        run: cargo build --release -p tuerillm
 
       - name: Install packaging and verification tools
+        if: steps.meta.outputs.should_release == 'true' || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           set -euo pipefail
@@ -145,6 +198,7 @@ jobs:
           "${TOOLS_DIR}/appimagetool" --appimage-extract-and-run --version
 
       - name: Package Linux release artifacts
+        if: steps.meta.outputs.should_release == 'true' || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           set -euo pipefail
@@ -155,10 +209,15 @@ jobs:
             --out dist
 
       - name: Verify release artifacts
+        if: steps.meta.outputs.should_release == 'true' || github.event_name == 'workflow_dispatch'
         shell: bash
+        env:
+          EXPECTED_VER: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
-          ./dist/tuerillm-linux-x86_64 --version
+          GOT_VER="$(./dist/tuerillm-linux-x86_64 --version)"
+          echo "${GOT_VER}"
+          grep -Fq "${EXPECTED_VER}" <<< "${GOT_VER}"
           tar -tzf dist/tuerillm-*.tar.gz
           dpkg-deb -I dist/*.deb && dpkg-deb -c dist/*.deb
           rpm -qip dist/*.rpm && rpm -qlp dist/*.rpm
@@ -166,6 +225,7 @@ jobs:
           (cd dist && sha256sum -c SHA256SUMS.txt)
 
       - name: Upload workflow artifacts
+        if: steps.meta.outputs.should_release == 'true' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: tuerillm-linux-x86_64
@@ -176,10 +236,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build-linux
-    if: >-
-      startsWith(github.ref, 'refs/tags/v') ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    if: needs.build-linux.outputs.should_release == 'true'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
