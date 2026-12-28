@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=TueriLLM
+GenericName=LLM Inference Server
+Comment=Fast, lean, pure-Rust multimodal LLM inference server for NVIDIA GPUs
+Exec=tuerillm
+Icon=tuerillm
+Terminal=true
+Categories=Development;System;ConsoleOnly;
+Keywords=llm;ai;inference;cuda;openai;gpu;

@@ -1,0 +1,66 @@
+name: tuerillm
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${VERSION}
+release: "1"
+section: utils
+priority: optional
+maintainer: MicroHealth LLC <opensource@microhealthllc.com>
+description: |
+  TueriLLM: fast, lean, pure-Rust multimodal LLM inference server for NVIDIA GPUs.
+  Supports OpenAI/vLLM-compatible chat, Omni, STT, TTS, Music, Video, and BERT
+  models with dynamic CUDA driver loading (no CUDA toolkit required).
+vendor: MicroHealth LLC
+homepage: https://github.com/MicroHealthLLC/tuerillm
+license: MIT
+
+contents:
+  - src: ${STAGING_DIR}/bin/tuerillm
+    dst: /usr/bin/tuerillm
+    file_info:
+      mode: 0755
+
+  - src: ${STAGING_DIR}/systemd/tuerillm.service
+    dst: /usr/lib/systemd/system/tuerillm.service
+    file_info:
+      mode: 0644
+
+  - src: ${STAGING_DIR}/etc/config.toml
+    dst: /etc/tuerillm/config.toml
+    type: config|noreplace
+    file_info:
+      mode: 0644
+
+  - src: ${STAGING_DIR}/doc/LICENSE
+    dst: /usr/share/doc/tuerillm/LICENSE
+    file_info:
+      mode: 0644
+
+  - src: ${STAGING_DIR}/doc/README.md
+    dst: /usr/share/doc/tuerillm/README.md
+    file_info:
+      mode: 0644
+
+  - src: ${STAGING_DIR}/completions/tuerillm.bash
+    dst: /usr/share/bash-completion/completions/tuerillm
+    file_info:
+      mode: 0644
+
+  - src: ${STAGING_DIR}/completions/_tuerillm
+    dst: /usr/share/zsh/site-functions/_tuerillm
+    file_info:
+      mode: 0644
+
+  - src: ${STAGING_DIR}/completions/tuerillm.fish
+    dst: /usr/share/fish/vendor_completions.d/tuerillm.fish
+    file_info:
+      mode: 0644
+
+  - dst: /var/lib/tuerillm/models
+    type: dir
+    file_info:
+      mode: 0750
+
+scripts:
+  postinstall: ./packaging/scripts/postinstall.sh
+  preremove: ./packaging/scripts/preremove.sh
