@@ -145,6 +145,31 @@ const W8AC_SPLIT_SMEM_MX_64: u32 = 2 * 13_824 + 2 * 128 * 48; // 39,936 B (39.0 
 const W8AC_SPLIT_SMEM_Q8_32: u32 = 2 * 11_520 + 2 * 128 * 80; // 43,520 B (42.5 KiB)
 const W8AC_SPLIT_SMEM_MX_32: u32 = 2 * 11_520 + 2 * 128 * 48; // 35,328 B (34.5 KiB)
 
+/// In-place repacked `Q8_0` weight (`[n_out, n_in] i8` + `[n_in/64, n_out_al, 2] f16`):
+/// zero extra VRAM vs raw 34-byte `Q8_0`, enabling 2-CTA/SM `cp.async.cg` prefill GEMM
+/// (`gemma_mm_repacked_128x64`), Split-K medium-batch MMA (`gemma_sk_repacked_t*`), and
+/// coalesced zero-SMEM decode GEMV (`gemma_gemv_repacked_m*`).
+pub struct RepackedQ8 {
+    pub qs: CudaSlice<u8>,
+    pub scales: CudaSlice<u16>,
+    pub n_in: usize,
+    pub n_out: usize,
+    pub n_out_al: usize,
+}
+
+const REPACK64_SMEM: u32 = 3 * 13_312; // 39,936 B (2 CTAs/SM!)
+const RSK_SMEM: [u32; 3] = [71_424, 87_552, 79_872];
+
+/// Repacked `Q8_0` dense GEMM/GEMV/Split-K kernel handles loaded from `KERNELS_PTX_SM80`.
+struct RepackQ8Kernels {
+    repack: CudaFunction,
+    quant_split: CudaFunction,
+    mm_64: CudaFunction,
+    gemv: [CudaFunction; 4],
+    sk_rp: [CudaFunction; 3],
+    sk_red: CudaFunction,
+}
+
 /// Upgraded W8A8 prefill & MoE GEMM kernels (`w8a8_tiled.rs`).
 struct W8a8AcKernels {
     dense_ws_q8_128: CudaFunction,
@@ -329,6 +354,8 @@ pub struct Kernels {
     w8a8_tiled: Option<[CudaFunction; W8A8_TILED.len()]>,
     /// All-consumer 8-warp (2 CTAs/SM) W8A8 prefill & MoE GEMMs (`sm_80+`, `TLLM_W8A8_AC=0` off).
     w8a8_ac: Option<W8a8AcKernels>,
+    /// In-place repacked `Q8_0` dense GEMM/GEMV/Split-K kernels (`sm_80+`, zero extra JIT/VRAM).
+    repack_q8: Option<RepackQ8Kernels>,
     /// Streaming multiprocessors on the device (tiled-W8A8 wave accounting).
     num_sms: u32,
     /// Growable `ActQ8` scratch for [`Self::gemm_w8a8`] (pre-sized for `m <= 64` decode so the
@@ -449,6 +476,7 @@ impl Kernels {
                 "moe_w8a8_ac_split_mx_128x64",
                 "moe_w8a8_ac_split_q8_128x32",
                 "moe_w8a8_ac_split_mx_128x32",
+                "gemma_mm_repacked_128x64",
             ] {
                 patch_launch_bounds(&mut ptx_sm80, entry, 256, 2);
             }
@@ -568,6 +596,36 @@ impl Kernels {
             }
             _ => None,
         };
+        let repack_q8: Option<RepackQ8Kernels> = m80.as_ref().and_then(|m80| {
+            let mm_64 = m80.load_function("gemma_mm_repacked_128x64").ok()?;
+            let sk_rp = [
+                m80.load_function("gemma_sk_repacked_t16").ok()?,
+                m80.load_function("gemma_sk_repacked_t32").ok()?,
+                m80.load_function("gemma_sk_repacked_t64").ok()?,
+            ];
+            for (fun, smem) in
+                [(&mm_64, REPACK64_SMEM), (&sk_rp[0], RSK_SMEM[0]), (&sk_rp[1], RSK_SMEM[1]), (&sk_rp[2], RSK_SMEM[2])]
+            {
+                fun.set_attribute(
+                    cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    smem as i32,
+                )
+                .ok()?;
+            }
+            Some(RepackQ8Kernels {
+                repack: m80.load_function("gemma_repack_q8_0").ok()?,
+                quant_split: m80.load_function("gemma_quant_split_q8").ok()?,
+                mm_64,
+                gemv: [
+                    m80.load_function("gemma_gemv_repacked_m1").ok()?,
+                    m80.load_function("gemma_gemv_repacked_m2").ok()?,
+                    m80.load_function("gemma_gemv_repacked_m4").ok()?,
+                    m80.load_function("gemma_gemv_repacked_m8").ok()?,
+                ],
+                sk_rp,
+                sk_red: m80.load_function("gemma_k_splitk_reduce").ok()?,
+            })
+        });
 
         let num_sms = ctx
             .attribute(cudarc::driver::sys::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
@@ -686,6 +744,7 @@ impl Kernels {
             w8a8,
             w8a8_tiled,
             w8a8_ac,
+            repack_q8,
             num_sms,
             act_w8a8,
             up_w8a8,
@@ -1404,6 +1463,187 @@ impl Kernels {
         let mut lb = self.stream.launch_builder(func);
         lb.arg(y).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out);
         unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// True when the `sm_80+` in-place repacked `Q8_0` dense GEMM/GEMV/Split-K kernels are loaded.
+    #[inline]
+    pub fn has_repack_q8(&self) -> bool {
+        self.repack_q8.is_some()
+    }
+
+    /// Repack a raw GGUF `Q8_0` weight `[n_out, n_in]` into contiguous `(qs, scales)` on GPU
+    /// (`n_in % 64 == 0`, zero extra persistent VRAM once the caller drops `w_raw`).
+    pub fn repack_q8_0(&self, w_raw: &CudaSlice<u8>, n_in: usize, n_out: usize) -> Result<Option<RepackedQ8>> {
+        let Some(rk) = &self.repack_q8 else { return Ok(None) };
+        if !n_in.is_multiple_of(64) || n_in == 0 || n_out == 0 {
+            return Ok(None);
+        }
+        let nblk = n_in / 32;
+        let n_out_al = (n_out + 3) & !3;
+        let mut qs = self.stream.alloc_zeros::<u8>(n_out * n_in)?;
+        let mut scales = self.stream.alloc_zeros::<u16>((nblk / 2) * n_out_al * 2)?;
+        let total_blks = (n_out * nblk) as u32;
+        let cfg = LaunchConfig {
+            grid_dim: (total_blks.div_ceil(8).max(1), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (n_in_u, n_out_u, n_out_al_u) = (n_in as u32, n_out as u32, n_out_al as u32);
+        let mut lb = self.stream.launch_builder(&rk.repack);
+        lb.arg(&mut qs).arg(&mut scales).arg(w_raw).arg(&n_in_u).arg(&n_out_u).arg(&n_out_al_u);
+        unsafe { lb.launch(cfg) }?;
+        Ok(Some(RepackedQ8 { qs, scales, n_in, n_out, n_out_al }))
+    }
+
+    /// Quantize `x[m, n_in]` (`f32`) into Split-ActQ8 (`a_qs[m, n_in]`, `a_scales[n_in/64, m_al, 2]`)
+    /// for [`Self::mm_repacked_q8`] (`n_in % 64 == 0`).
+    pub fn quant_split_q8_repacked(
+        &self,
+        a_qs: &mut CudaSlice<u8>,
+        a_scales: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        m: u32,
+        n_in: u32,
+    ) -> Result<()> {
+        let rk = self.repack_q8.as_ref().context("repacked Q8_0 kernels unavailable")?;
+        if m == 0 || n_in == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(n_in.is_multiple_of(64), "quant_split_q8_repacked needs n_in % 64 == 0 (got {n_in})");
+        let m_al = (m + 3) & !3;
+        let total_blks = m * (n_in / 32);
+        let cfg = LaunchConfig {
+            grid_dim: (total_blks.div_ceil(8).max(1), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut lb = self.stream.launch_builder(&rk.quant_split);
+        lb.arg(a_qs).arg(a_scales).arg(x).arg(&m).arg(&n_in).arg(&m_al);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// `y[m, n_out] = a_split[m, n_in] · W_repackedᵀ` (`128 × 64`, 2 CTAs/SM `cp.async.cg`, `n_in % 64 == 0`).
+    pub fn mm_repacked_q8(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &RepackedQ8,
+        a_qs: &CudaSlice<u8>,
+        a_scales: &CudaSlice<f32>,
+        m: u32,
+    ) -> Result<()> {
+        let rk = self.repack_q8.as_ref().context("repacked Q8_0 kernels unavailable")?;
+        if m == 0 {
+            return Ok(());
+        }
+        let (n_in, n_out, n_out_al) = (w.n_in as u32, w.n_out as u32, w.n_out_al as u32);
+        let m_al = (m + 3) & !3;
+        let cfg = LaunchConfig {
+            grid_dim: (m.div_ceil(64).max(1), n_out.div_ceil(128).max(1), 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: REPACK64_SMEM,
+        };
+        let mut lb = self.stream.launch_builder(&rk.mm_64);
+        lb.arg(y)
+            .arg(&w.qs)
+            .arg(&w.scales)
+            .arg(a_qs)
+            .arg(a_scales)
+            .arg(&m)
+            .arg(&n_in)
+            .arg(&n_out)
+            .arg(&n_out_al)
+            .arg(&m_al);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// `y[m, n_out] = x_act[m, n_in] · W_repackedᵀ` for `1 <= m <= 8` (zero-SMEM coalesced `dp4a` GEMV).
+    pub fn gemv_repacked_q8(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &RepackedQ8,
+        x_act: &CudaSlice<u8>,
+        m: u32,
+    ) -> Result<()> {
+        let rk = self.repack_q8.as_ref().context("repacked Q8_0 kernels unavailable")?;
+        if m == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(m <= 8, "gemv_repacked_q8 supports 1 <= m <= 8 (got {m})");
+        let vi = if m <= 1 {
+            0
+        } else if m <= 2 {
+            1
+        } else if m <= 4 {
+            2
+        } else {
+            3
+        };
+        let (n_in, n_out, n_out_al) = (w.n_in as u32, w.n_out as u32, w.n_out_al as u32);
+        let cfg =
+            LaunchConfig { grid_dim: (n_out.div_ceil(8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(&rk.gemv[vi]);
+        lb.arg(y).arg(&w.qs).arg(&w.scales).arg(x_act).arg(&m).arg(&n_in).arg(&n_out).arg(&n_out_al);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// `y[m, n_out] = x_act[m, n_in] · W_repackedᵀ` for `1 <= m <= 64` and `n_in % 256 == 0`
+    /// (Split-K W8A8 MMA using caller-owned capture-safe `part` scratch).
+    pub fn sk_repacked_q8(
+        &self,
+        y: &mut CudaSlice<f32>,
+        part: &mut CudaSlice<f32>,
+        w: &RepackedQ8,
+        x_act: &CudaSlice<u8>,
+        m: u32,
+    ) -> Result<()> {
+        let rk = self.repack_q8.as_ref().context("repacked Q8_0 kernels unavailable")?;
+        if m == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(m <= 64 && w.n_in.is_multiple_of(256), "sk_repacked_q8 needs 1<=m<=64 and n_in%256==0");
+        let vi = if m <= 16 {
+            0
+        } else if m <= 32 {
+            1
+        } else {
+            2
+        };
+        let (n_in, n_out, n_out_al) = (w.n_in as u32, w.n_out as u32, w.n_out_al as u32);
+        let ctas = n_out.div_ceil(64).max(1);
+        let chunks = n_in / 256;
+        let mut n_splits = (2 * self.num_sms).div_ceil(ctas).min((chunks / 2).max(1)).clamp(1, 16);
+        while n_splits > 1 && (n_splits * m * n_out) as usize > part.len() {
+            n_splits -= 1;
+        }
+        let cfg = LaunchConfig {
+            grid_dim: (n_out.div_ceil(64).max(1), n_splits, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: RSK_SMEM[vi],
+        };
+        let mut lb = self.stream.launch_builder(&rk.sk_rp[vi]);
+        lb.arg(&mut *y)
+            .arg(&*part)
+            .arg(&w.qs)
+            .arg(&w.scales)
+            .arg(x_act)
+            .arg(&m)
+            .arg(&n_in)
+            .arg(&n_out)
+            .arg(&n_out_al)
+            .arg(&n_splits);
+        unsafe { lb.launch(cfg) }?;
+        if n_splits > 1 {
+            let n = m * n_out;
+            let cfg =
+                LaunchConfig { grid_dim: (n.div_ceil(256).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut lb = self.stream.launch_builder(&rk.sk_red);
+            lb.arg(y).arg(&*part).arg(&n).arg(&n_splits);
+            unsafe { lb.launch(cfg) }?;
+        }
         Ok(())
     }
 
