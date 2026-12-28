@@ -108,6 +108,25 @@ fn main() -> Result<()> {
 
     let g = Gguf::open(&path)?;
     let cfg = GemmaConfig::from_gguf(&g)?;
+    if std::env::var("TLLM_GEMMA_PROF").is_ok() {
+        let n_swa = cfg.is_swa.iter().filter(|&&b| b).count();
+        let n_glob = cfg.n_layers - n_swa;
+        println!(
+            "[cfg] hidden={} layers={} (swa={} hd={}, glob={} hd={}, own_kv={}) n_q={} n_kv={} ple={} inter={:?} win={}",
+            cfg.hidden,
+            cfg.n_layers,
+            n_swa,
+            cfg.head_dim_swa,
+            n_glob,
+            cfg.head_dim_global,
+            cfg.own_kv_layers,
+            cfg.n_q_heads,
+            cfg.n_kv_heads,
+            cfg.n_ple,
+            cfg.intermediate.first(),
+            cfg.sliding_window
+        );
+    }
     let vocab = cfg.vocab as u32;
     let mut be = GemmaBackend::load(&path, ordinal, cfg)?;
     be.configure_runtime(true, 0, chunk)?;

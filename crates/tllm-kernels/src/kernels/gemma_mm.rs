@@ -548,3 +548,1970 @@ pub unsafe extern "ptx-kernel" fn gemma_mm_gated_128x128(
         });
     });
 }
+
+// =============================================================================================
+// Repacked Q8_0 (`qs` + `scales`) + Split-ActQ8 all-consumer `cp.async` INT8 Tensor-Core GEMM
+// =============================================================================================
+//
+// Layout (ZERO extra VRAM vs raw 34-byte GGUF `Q8_0`):
+// * `w_qs`: `[n_out, n_in]` contiguous `i8` (16B-aligned rows, `n_in % 64 == 0`).
+// * `w_scales`: `[n_blk / 2, n_out_al, 2]` `f16` (4 B per `(k2, row)`, `n_out_al = (n_out+3)&!3`,
+//   so a 128-row K=64 tile is 512 contiguous 16B-aligned bytes -> 1 single `cp.async` per lane).
+// * `a_qs`: `[m, n_in]` contiguous `i8` (16B-aligned rows, 20% smaller than 40B `ActQ8`).
+// * `a_scales`: `[n_blk / 2, m_al, 2]` `f32` (8 B per `(k2, tok)`, `m_al = (m+3)&!3`,
+//   so a 128-token K=64 tile is 1024 contiguous 16B-aligned bytes -> 1 single `cp.async` per lane).
+//
+// Every warp in the 256-thread (8-warp) CTA is a Tensor-Core consumer (zero dedicated producer
+// warps, zero unaligned funnel shifts, zero in-place SMEM conversion). SMEM tiles are
+// XOR-swizzled (`c ^ ((r >> 1) & 3)`) for zero bank conflicts on both `cp.async` and `ldmatrix`.
+
+#[inline(always)]
+fn udiv(a: usize, b: usize) -> usize {
+    a.checked_div(b).unwrap_or(0)
+}
+
+#[inline(always)]
+fn urem(a: usize, b: usize) -> usize {
+    a.checked_rem(b).unwrap_or(0)
+}
+
+#[inline(always)]
+fn udiv32(a: u32, b: u32) -> u32 {
+    a.checked_div(b).unwrap_or(0)
+}
+
+#[inline(always)]
+fn urem32(a: u32, b: u32) -> u32 {
+    a.checked_rem(b).unwrap_or(0)
+}
+
+#[inline(always)]
+unsafe fn cp_async_cg_16_z(smem_addr: u32, gmem_ptr: *const u8, pred: bool) {
+    let src_bytes: u32 = if pred { 16 } else { 0 };
+    core::arch::asm!(
+        "cp.async.cg.shared.global [{s}], [{g}], 16, {z};",
+        s = in(reg32) smem_addr,
+        g = in(reg64) gmem_ptr,
+        z = in(reg32) src_bytes,
+        options(nostack),
+    );
+}
+
+#[inline(always)]
+unsafe fn cp_async_commit() {
+    core::arch::asm!("cp.async.commit_group;", options(nostack));
+}
+
+#[inline(always)]
+unsafe fn cp_async_wait<const N: u32>() {
+    core::arch::asm!("cp.async.wait_group {n};", n = const N, options(nostack));
+}
+
+#[inline(always)]
+fn f16x2_to_f32x2(pair: u32) -> (f32, f32) {
+    let (lo, hi): (u32, u32);
+    unsafe {
+        core::arch::asm!(
+            "{{ .reg .b16 %a, %b; .reg .f32 %fa, %fb; mov.b32 {{%a, %b}}, {p}; cvt.f32.f16 %fa, %a; cvt.f32.f16 %fb, %b; mov.b32 {lo}, %fa; mov.b32 {hi}, %fb; }}",
+            lo = out(reg32) lo, hi = out(reg32) hi, p = in(reg32) pair,
+            options(pure, nomem, nostack),
+        );
+    }
+    (f32::from_bits(lo), f32::from_bits(hi))
+}
+
+#[inline(always)]
+unsafe fn st_cs_v4(p: *mut u8, v: [u32; 4]) {
+    core::arch::asm!(
+        "st.global.cs.v4.u32 [{p}], {{{x},{y},{z},{w}}};",
+        p = in(reg64) p, x = in(reg32) v[0], y = in(reg32) v[1], z = in(reg32) v[2], w = in(reg32) v[3],
+        options(nostack),
+    );
+}
+
+#[inline(always)]
+unsafe fn sts_u8(addr: u32, v: u32) {
+    core::arch::asm!("st.shared.u8 [{a}], {v};", a = in(reg32) addr, v = in(reg32) v, options(nostack));
+}
+
+#[inline(always)]
+fn mma_s8_zero_i32(a: [u32; 4], b: [u32; 2]) -> [i32; 4] {
+    let (d0, d1, d2, d3): (i32, i32, i32, i32);
+    unsafe {
+        core::arch::asm!(
+            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{{d0},{d1},{d2},{d3}}}, {{{a0},{a1},{a2},{a3}}}, {{{b0},{b1}}}, {{0,0,0,0}};",
+            d0 = out(reg32) d0, d1 = out(reg32) d1, d2 = out(reg32) d2, d3 = out(reg32) d3,
+            a0 = in(reg32) a[0], a1 = in(reg32) a[1], a2 = in(reg32) a[2], a3 = in(reg32) a[3],
+            b0 = in(reg32) b[0], b1 = in(reg32) b[1],
+            options(pure, nomem, nostack),
+        );
+    }
+    [d0, d1, d2, d3]
+}
+
+#[inline(always)]
+fn mma_s8_magic_raw(a: [u32; 4], b: [u32; 2]) -> [u32; 4] {
+    let (d0, d1, d2, d3): (u32, u32, u32, u32);
+    let z = MAGIC_BITS;
+    unsafe {
+        core::arch::asm!(
+            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{{d0},{d1},{d2},{d3}}}, {{{a0},{a1},{a2},{a3}}}, {{{b0},{b1}}}, {{{z},{z},{z},{z}}};",
+            d0 = out(reg32) d0, d1 = out(reg32) d1, d2 = out(reg32) d2, d3 = out(reg32) d3,
+            a0 = in(reg32) a[0], a1 = in(reg32) a[1], a2 = in(reg32) a[2], a3 = in(reg32) a[3],
+            b0 = in(reg32) b[0], b1 = in(reg32) b[1],
+            z = in(reg32) z,
+            options(pure, nomem, nostack),
+        );
+    }
+    [d0, d1, d2, d3]
+}
+
+#[inline(always)]
+unsafe fn st_cs_f32(p: *mut f32, v: f32) {
+    core::arch::asm!("st.global.cs.f32 [{p}], {v};", p = in(reg64) p, v = in(reg32) v.to_bits(), options(nostack));
+}
+
+#[inline(always)]
+fn rsqrt_f32(x: f32) -> f32 {
+    let r: u32;
+    unsafe {
+        core::arch::asm!(
+            "{{ .reg .f32 %a, %b; mov.b32 %a, {x}; rsqrt.approx.f32 %b, %a; mov.b32 {r}, %b; }}",
+            r = out(reg32) r, x = in(reg32) x.to_bits(),
+            options(pure, nomem, nostack),
+        );
+    }
+    f32::from_bits(r)
+}
+
+#[inline(always)]
+unsafe fn warp_amax_f32(mut v: f32) -> f32 {
+    let o16 = f32::from_bits(shfl_bfly(v.to_bits(), 16));
+    if o16 > v {
+        v = o16;
+    }
+    let o8 = f32::from_bits(shfl_bfly(v.to_bits(), 8));
+    if o8 > v {
+        v = o8;
+    }
+    let o4 = f32::from_bits(shfl_bfly(v.to_bits(), 4));
+    if o4 > v {
+        v = o4;
+    }
+    let o2 = f32::from_bits(shfl_bfly(v.to_bits(), 2));
+    if o2 > v {
+        v = o2;
+    }
+    let o1 = f32::from_bits(shfl_bfly(v.to_bits(), 1));
+    if o1 > v {
+        v = o1;
+    }
+    v
+}
+
+#[inline(always)]
+unsafe fn warp_sum_f32(mut v: f32) -> f32 {
+    v += f32::from_bits(shfl_bfly(v.to_bits(), 16));
+    v += f32::from_bits(shfl_bfly(v.to_bits(), 8));
+    v += f32::from_bits(shfl_bfly(v.to_bits(), 4));
+    v += f32::from_bits(shfl_bfly(v.to_bits(), 2));
+    v += f32::from_bits(shfl_bfly(v.to_bits(), 1));
+    v
+}
+
+/// Repack raw GGUF `Q8_0` (`[n_out, n_in/32] * 34 B`) into `qs_out: [n_out, n_in] i8` and
+/// `scales_out: [n_in/64, n_out_al, 2] f16` (`u16`).
+/// Launch: `block = 256` (8 warps, 1 warp = 1 block of 32), `grid = (ceil(n_out * nblk / 8), 1, 1)`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn gemma_repack_q8_0(
+    qs_out: *mut u8,
+    scales_out: *mut u16,
+    w_raw: *const u8,
+    n_in: u32,
+    n_out: u32,
+    n_out_al: u32,
+) {
+    let tid = _thread_idx_x() as u32;
+    let wid = tid >> 5;
+    let lane = (tid & 31) as usize;
+    let nblk = (n_in >> 5) as usize;
+    let total_blks = n_out as usize * nblk;
+    let bid = _block_idx_x() as usize * 8 + wid as usize;
+    if bid >= total_blks {
+        return;
+    }
+    let row = udiv(bid, nblk);
+    let kb = urem(bid, nblk);
+    let src = w_raw.add(bid * 34);
+    if lane == 0 {
+        let lo = *src as u16;
+        let hi = *src.add(1) as u16;
+        let d_bits = lo | (hi << 8);
+        let sc_idx = ((kb >> 1) * n_out_al as usize + row) * 2 + (kb & 1);
+        *scales_out.add(sc_idx) = d_bits;
+    }
+    let q_byte = *src.add(2 + lane);
+    *qs_out.add(row * n_in as usize + kb * 32 + lane) = q_byte;
+}
+
+/// Quantize `x: [m, n_in] f32` into Split-ActQ8 (`a_qs: [m, n_in] i8`,
+/// `a_scales: [n_in/64, m_al, 2] f32`).
+/// Launch: `block = 256` (8 warps, 1 warp = 1 block of 32), `grid = (ceil(m * nblk / 8), 1, 1)`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn gemma_quant_split_q8(
+    a_qs: *mut u8,
+    a_scales: *mut f32,
+    x: *const f32,
+    m: u32,
+    n_in: u32,
+    m_al: u32,
+) {
+    let tid = _thread_idx_x() as u32;
+    let wid = tid >> 5;
+    let lane = (tid & 31) as usize;
+    let nblk = (n_in >> 5) as usize;
+    let total_blks = m as usize * nblk;
+    let bid = _block_idx_x() as usize * 8 + wid as usize;
+    if bid >= total_blks {
+        return;
+    }
+    let row = udiv(bid, nblk);
+    let kb = urem(bid, nblk);
+    let off = row * n_in as usize + kb * 32 + lane;
+    let v = *x.add(off);
+    let av = if v < 0.0 { -v } else { v };
+    let amax = warp_amax_f32(av);
+    let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+    let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+    let q = quant_one(v, id);
+    *a_qs.add(off) = q as u8;
+    if lane == 0 {
+        let sc_idx = ((kb >> 1) * m_al as usize + row) * 2 + (kb & 1);
+        *a_scales.add(sc_idx) = d;
+    }
+}
+
+/// Fused RMSNorm + Split-ActQ8 quantization (1 CTA = 1 row, 256 threads = 8 warps).
+/// Launch: `block = 256`, `grid = (m, 1, 1)`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn gemma_rms_norm_quant_split_q8(
+    a_qs: *mut u8,
+    a_scales: *mut f32,
+    x: *const f32,
+    weight: *const f32,
+    eps: f32,
+    m: u32,
+    n_in: u32,
+    m_al: u32,
+) {
+    let row = _block_idx_x() as usize;
+    if row >= m as usize {
+        return;
+    }
+    let smem: u32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 gmm_rn_smem[32];",
+        "mov.u32 {0}, gmm_rn_smem;",
+        out(reg32) smem,
+    );
+    let tid = _thread_idx_x() as usize;
+    let wid = tid >> 5;
+    let lane = tid & 31;
+    let n = n_in as usize;
+    let nblk = n >> 5;
+    let xr = x.add(row * n);
+
+    let mut ssq = 0.0f32;
+    let mut i = tid;
+    while i < n {
+        let v = *xr.add(i);
+        ssq += v * v;
+        i += 256;
+    }
+    let ws = warp_sum_f32(ssq);
+    if lane == 0 {
+        sts_u32(smem + (wid * 4) as u32, ws.to_bits());
+    }
+    _syncthreads();
+    if wid == 0 {
+        let v = if lane < 8 { f32::from_bits(lds_u32(smem + (lane * 4) as u32)) } else { 0.0 };
+        let tot = warp_sum_f32(v);
+        if lane == 0 {
+            let inv = rsqrt_f32(tot / (n as f32) + eps);
+            sts_u32(smem, inv.to_bits());
+        }
+    }
+    _syncthreads();
+    let inv = f32::from_bits(lds_u32(smem));
+
+    let qr = a_qs.add(row * n);
+    let mut kb = wid;
+    while kb < nblk {
+        let idx = kb * 32 + lane;
+        let v = (*xr.add(idx)) * inv * (*weight.add(idx));
+        let av = if v < 0.0 { -v } else { v };
+        let amax = warp_amax_f32(av);
+        let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+        let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        *qr.add(idx) = quant_one(v, id) as u8;
+        if lane == 0 {
+            let sc_idx = ((kb >> 1) * m_al as usize + row) * 2 + (kb & 1);
+            *a_scales.add(sc_idx) = d;
+        }
+        kb += 8;
+    }
+}
+
+/// Fused `x += add_in` + RMSNorm + Split-ActQ8 quantization (1 CTA = 1 row, 256 threads).
+/// Launch: `block = 256`, `grid = (m, 1, 1)`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn gemma_rms_norm_add_quant_split_q8(
+    a_qs: *mut u8,
+    a_scales: *mut f32,
+    x_io: *mut f32,
+    add_in: *const f32,
+    weight: *const f32,
+    eps: f32,
+    m: u32,
+    n_in: u32,
+    m_al: u32,
+) {
+    let row = _block_idx_x() as usize;
+    if row >= m as usize {
+        return;
+    }
+    let smem: u32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 gmm_rna_smem[32];",
+        "mov.u32 {0}, gmm_rna_smem;",
+        out(reg32) smem,
+    );
+    let tid = _thread_idx_x() as usize;
+    let wid = tid >> 5;
+    let lane = tid & 31;
+    let n = n_in as usize;
+    let nblk = n >> 5;
+    let xr = x_io.add(row * n);
+    let ar = add_in.add(row * n);
+
+    let mut ssq = 0.0f32;
+    let mut i = tid;
+    while i < n {
+        let v = *xr.add(i) + *ar.add(i);
+        *xr.add(i) = v;
+        ssq += v * v;
+        i += 256;
+    }
+    let ws = warp_sum_f32(ssq);
+    if lane == 0 {
+        sts_u32(smem + (wid * 4) as u32, ws.to_bits());
+    }
+    _syncthreads();
+    if wid == 0 {
+        let v = if lane < 8 { f32::from_bits(lds_u32(smem + (lane * 4) as u32)) } else { 0.0 };
+        let tot = warp_sum_f32(v);
+        if lane == 0 {
+            let inv = rsqrt_f32(tot / (n as f32) + eps);
+            sts_u32(smem, inv.to_bits());
+        }
+    }
+    _syncthreads();
+    let inv = f32::from_bits(lds_u32(smem));
+
+    let qr = a_qs.add(row * n);
+    let mut kb = wid;
+    while kb < nblk {
+        let idx = kb * 32 + lane;
+        let v = (*xr.add(idx)) * inv * (*weight.add(idx));
+        let av = if v < 0.0 { -v } else { v };
+        let amax = warp_amax_f32(av);
+        let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+        let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        *qr.add(idx) = quant_one(v, id) as u8;
+        if lane == 0 {
+            let sc_idx = ((kb >> 1) * m_al as usize + row) * 2 + (kb & 1);
+            *a_scales.add(sc_idx) = d;
+        }
+        kb += 8;
+    }
+}
+
+/// Fused `post_norm(o)` + `x += o` + `next_norm(x)` + Split-ActQ8 quantization in ONE pass!
+/// Replaces `rms_norm_inplace(o, post_w)` + `rms_norm_add_quant_split_q8(x, o, next_w)`.
+/// Launch: `block = 256`, `grid = (m, 1, 1)`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "ptx-kernel" fn gemma_post_add_norm_quant_split_q8(
+    a_qs: *mut u8,
+    a_scales: *mut f32,
+    x_io: *mut f32,
+    o_in: *const f32,
+    post_w: *const f32,
+    next_w: *const f32,
+    eps: f32,
+    m: u32,
+    n_in: u32,
+    m_al: u32,
+) {
+    let row = _block_idx_x() as usize;
+    if row >= m as usize {
+        return;
+    }
+    let smem: u32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 gmm_pan_smem[32];",
+        "mov.u32 {0}, gmm_pan_smem;",
+        out(reg32) smem,
+    );
+    let tid = _thread_idx_x() as usize;
+    let wid = tid >> 5;
+    let lane = tid & 31;
+    let n = n_in as usize;
+    let nblk = n >> 5;
+    let xr = x_io.add(row * n);
+    let or = o_in.add(row * n);
+
+    // Pass 1: rms of `o_in`
+    let mut ssq_o = 0.0f32;
+    let mut i = tid;
+    while i < n {
+        let v = *or.add(i);
+        ssq_o += v * v;
+        i += 256;
+    }
+    let ws = warp_sum_f32(ssq_o);
+    if lane == 0 {
+        sts_u32(smem + (wid * 4) as u32, ws.to_bits());
+    }
+    _syncthreads();
+    if wid == 0 {
+        let v = if lane < 8 { f32::from_bits(lds_u32(smem + (lane * 4) as u32)) } else { 0.0 };
+        let tot = warp_sum_f32(v);
+        if lane == 0 {
+            let inv = rsqrt_f32(tot / (n as f32) + eps);
+            sts_u32(smem, inv.to_bits());
+        }
+    }
+    _syncthreads();
+    let inv_o = f32::from_bits(lds_u32(smem));
+
+    // Pass 2: `x += o * inv_o * post_w` + rms of updated `x`
+    let mut ssq_x = 0.0f32;
+    let mut i = tid;
+    while i < n {
+        let v = *xr.add(i) + (*or.add(i)) * inv_o * (*post_w.add(i));
+        *xr.add(i) = v;
+        ssq_x += v * v;
+        i += 256;
+    }
+    let ws2 = warp_sum_f32(ssq_x);
+    if lane == 0 {
+        sts_u32(smem + (wid * 4) as u32, ws2.to_bits());
+    }
+    _syncthreads();
+    if wid == 0 {
+        let v = if lane < 8 { f32::from_bits(lds_u32(smem + (lane * 4) as u32)) } else { 0.0 };
+        let tot = warp_sum_f32(v);
+        if lane == 0 {
+            let inv = rsqrt_f32(tot / (n as f32) + eps);
+            sts_u32(smem, inv.to_bits());
+        }
+    }
+    _syncthreads();
+    let inv_x = f32::from_bits(lds_u32(smem));
+
+    // Pass 3: quantize `x * inv_x * next_w` into Split-ActQ8
+    let qr = a_qs.add(row * n);
+    let mut kb = wid;
+    while kb < nblk {
+        let idx = kb * 32 + lane;
+        let v = (*xr.add(idx)) * inv_x * (*next_w.add(idx));
+        let av = if v < 0.0 { -v } else { v };
+        let amax = warp_amax_f32(av);
+        let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+        let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        *qr.add(idx) = quant_one(v, id) as u8;
+        if lane == 0 {
+            let sc_idx = ((kb >> 1) * m_al as usize + row) * 2 + (kb & 1);
+            *a_scales.add(sc_idx) = d;
+        }
+        kb += 8;
+    }
+}
+
+/// Fused `post_norm(o)` + `x += o` + Split-ActQ8 quantization of `x` (without a second norm) in ONE launch!
+/// Replaces `rms_norm_inplace(o, post_ffw_norm)` + `add_assign(x, o)` + `quant_split_q8(x)` before PLE.
+/// Launch: `block = 256`, `grid = (m, 1, 1)`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "ptx-kernel" fn gemma_post_add_quant_split_q8(
+    a_qs: *mut u8,
+    a_scales: *mut f32,
+    x_io: *mut f32,
+    o_in: *const f32,
+    post_w: *const f32,
+    eps: f32,
+    m: u32,
+    n_in: u32,
+    m_al: u32,
+) {
+    let row = _block_idx_x() as usize;
+    if row >= m as usize {
+        return;
+    }
+    let smem: u32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 gmm_paq_smem[32];",
+        "mov.u32 {0}, gmm_paq_smem;",
+        out(reg32) smem,
+    );
+    let tid = _thread_idx_x() as usize;
+    let wid = tid >> 5;
+    let lane = tid & 31;
+    let n = n_in as usize;
+    let nblk = n >> 5;
+    let xr = x_io.add(row * n);
+    let or = o_in.add(row * n);
+
+    let mut ssq_o = 0.0f32;
+    let mut i = tid;
+    while i < n {
+        let v = *or.add(i);
+        ssq_o += v * v;
+        i += 256;
+    }
+    let ws = warp_sum_f32(ssq_o);
+    if lane == 0 {
+        sts_u32(smem + (wid * 4) as u32, ws.to_bits());
+    }
+    _syncthreads();
+    if wid == 0 {
+        let v = if lane < 8 { f32::from_bits(lds_u32(smem + (lane * 4) as u32)) } else { 0.0 };
+        let tot = warp_sum_f32(v);
+        if lane == 0 {
+            let inv = rsqrt_f32(tot / (n as f32) + eps);
+            sts_u32(smem, inv.to_bits());
+        }
+    }
+    _syncthreads();
+    let inv_o = f32::from_bits(lds_u32(smem));
+
+    // Pass 2: update `x += o * inv_o * post_w` AND quantize `x` into Split-ActQ8 in one sweep!
+    let qr = a_qs.add(row * n);
+    let mut kb = wid;
+    while kb < nblk {
+        let idx = kb * 32 + lane;
+        let v = *xr.add(idx) + (*or.add(idx)) * inv_o * (*post_w.add(idx));
+        *xr.add(idx) = v;
+        let av = if v < 0.0 { -v } else { v };
+        let amax = warp_amax_f32(av);
+        let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+        let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        *qr.add(idx) = quant_one(v, id) as u8;
+        if lane == 0 {
+            let sc_idx = ((kb >> 1) * m_al as usize + row) * 2 + (kb & 1);
+            *a_scales.add(sc_idx) = d;
+        }
+        kb += 8;
+    }
+}
+
+/// Fused `gelu_tanh(pe) * ple_tok` -> Split-ActQ8 quantization in ONE launch!
+/// Replaces `gelu_tanh_inplace(pe)` + `mul_assign(pe, ple_tok)` + `quant_split_q8(pe)` in PLE.
+/// Launch: `block = 256` (8 warps, 1 warp = 1 block of 32), `grid = (ceil(m * nblk / 8), 1, 1)`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "ptx-kernel" fn gemma_gelu_mul_quant_split_q8(
+    a_qs: *mut u8,
+    a_scales: *mut f32,
+    pe: *const f32,
+    ple_tok: *const f32,
+    m: u32,
+    n_in: u32,
+    m_al: u32,
+) {
+    let tid = _thread_idx_x() as u32;
+    let wid = tid >> 5;
+    let lane = (tid & 31) as usize;
+    let nblk = (n_in >> 5) as usize;
+    let total_blks = m as usize * nblk;
+    let bid = _block_idx_x() as usize * 8 + wid as usize;
+    if bid >= total_blks {
+        return;
+    }
+    let row = udiv(bid, nblk);
+    let kb = urem(bid, nblk);
+    let off = row * n_in as usize + kb * 32 + lane;
+    let v = math::gelu_tanh_one(*pe.add(off)) * (*ple_tok.add(off));
+    let av = if v < 0.0 { -v } else { v };
+    let amax = warp_amax_f32(av);
+    let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+    let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+    *a_qs.add(off) = quant_one(v, id) as u8;
+    if lane == 0 {
+        let sc_idx = ((kb >> 1) * m_al as usize + row) * 2 + (kb & 1);
+        *a_scales.add(sc_idx) = d;
+    }
+}
+
+/// Stage layout for `128 x 64 x 64` all-consumer repacked GEMM (2 CTAs/SM with 3 stages = 39 KB!):
+/// `[A_qs: 8192 B][B_qs: 4096 B][A_sc: 512 B][B_sc: 512 B]` = `13,312 B` per stage.
+const RP64_STAGE_BYTES: u32 = 13_312;
+const RP64_A_OFF: u32 = 0;
+const RP64_B_OFF: u32 = 8192;
+const RP64_ASC_OFF: u32 = 12_288;
+const RP64_BSC_OFF: u32 = 12_800;
+
+/// Compute 2D L2-swizzled `(tile_n, tile_m)` CTA coordinates (8-row M-groups).
+#[inline(always)]
+unsafe fn swizzle_2d() -> (u32, u32) {
+    let grid_n = _grid_dim_x() as u32;
+    let grid_m = _grid_dim_y() as u32;
+    let linear = _block_idx_y() as u32 * grid_n + _block_idx_x() as u32;
+    const GRP_M: u32 = 8;
+    let ctas_per_grp = GRP_M * grid_n;
+    let grp_id = udiv32(linear, ctas_per_grp);
+    let in_grp = urem32(linear, ctas_per_grp);
+    let first_m = grp_id * GRP_M;
+    let cur_gm = if first_m + GRP_M <= grid_m { GRP_M } else { grid_m - first_m };
+    let tile_m = first_m + urem32(in_grp, cur_gm);
+    let tile_n = udiv32(in_grp, cur_gm);
+    (tile_n, tile_m)
+}
+
+/// `128 x 64 x 64` all-consumer `cp.async.cg` repacked GEMM: 256 threads (WM=2, WN=4, RT=4, NT=2
+/// -> 0B spill at 2 CTAs/SM!), 3 stages (39 KB SMEM -> 2 CTAs/SM = 78 KB!), 1 `_syncthreads()`/stage!
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemma_mm_repacked_128x64_body<const GATED: bool, const USE_I2F: bool>(
+    y_f32: *mut f32,
+    out_qs: *mut u8,
+    out_scales: *mut f32,
+    w_qs: *const u8,
+    w_scales: *const u16,
+    a_qs: *const u8,
+    a_scales: *const f32,
+    m: u32,
+    n_in: u32,
+    n_out: u32,
+    n_out_al: u32,
+    m_al: u32,
+) {
+    const ST: usize = 3;
+    let sbase: u32;
+    core::arch::asm!("mov.u32 {0}, tllm_w8t_smem;", out(reg32) sbase);
+
+    let (tile_n, tile_m) = swizzle_2d();
+    let tok_base = tile_n * 64;
+    let row_base = tile_m * 128;
+    let fbase = (tile_m as usize) * 64;
+    let inter = n_out as usize;
+    let phys_rows = if GATED { 2 * inter } else { n_out as usize };
+
+    let tid = _thread_idx_x() as usize;
+    let wid = tid >> 5;
+    let lane = tid & 31;
+    let ns = (n_in >> 6) as usize;
+    let n_in_us = n_in as usize;
+    let n_out_al_us = n_out_al as usize;
+    let m_al_us = m_al as usize;
+
+    let phys = |r: usize| -> usize {
+        if GATED {
+            fbase + (r >> 4) * 8 + (r & 7) + ((r >> 3) & 1) * inter
+        } else {
+            row_base as usize + r
+        }
+    };
+
+    let ar0 = tid >> 2;
+    let ac0 = tid & 3;
+    let ar1 = (tid + 256) >> 2;
+    let ac1 = (tid + 256) & 3;
+    let a_smem0 = RP64_A_OFF + (ar0 * 64 + ((ac0 ^ ((ar0 >> 1) & 3)) * 16)) as u32;
+    let a_smem1 = RP64_A_OFF + (ar1 * 64 + ((ac1 ^ ((ar1 >> 1) & 3)) * 16)) as u32;
+    let gr0 = phys(ar0);
+    let gr1 = phys(ar1);
+    let ok_a0 = if GATED { fbase + (ar0 >> 4) * 8 + (ar0 & 7) < inter } else { gr0 < phys_rows };
+    let ok_a1 = if GATED { fbase + (ar1 >> 4) * 8 + (ar1 & 7) < inter } else { gr1 < phys_rows };
+    let a_gbase0 = if ok_a0 { gr0 * n_in_us + ac0 * 16 } else { 0 };
+    let a_gbase1 = if ok_a1 { gr1 * n_in_us + ac1 * 16 } else { 0 };
+
+    let b_smem = RP64_B_OFF + (ar0 * 64 + ((ac0 ^ ((ar0 >> 1) & 3)) * 16)) as u32;
+    let gt0 = tok_base as usize + ar0;
+    let ok_b = gt0 < m as usize;
+    let b_gbase = if ok_b { gt0 * n_in_us + ac0 * 16 } else { 0 };
+
+    let do_asc = tid < 32;
+    let asc_r4 = tid * 4;
+    let asc_gr4 = phys(asc_r4);
+    let ok_asc = do_asc && if GATED { fbase + (asc_r4 >> 4) * 8 + (asc_r4 & 7) < inter } else { asc_gr4 < n_out_al_us };
+    let asc_smem = RP64_ASC_OFF + (tid * 16) as u32;
+
+    let do_bsc = tid >= 32 && tid < 64;
+    let bsc_u = tid.wrapping_sub(32);
+    let bsc_gt2 = tok_base as usize + bsc_u * 2;
+    let ok_bsc = do_bsc && bsc_gt2 < m_al_us;
+    let bsc_smem = RP64_BSC_OFF + (bsc_u * 16) as u32;
+
+    let group = lane >> 2;
+    let tig = lane & 3;
+    let wm = wid & 1;
+    let wn = wid >> 1;
+    let row0 = wm * 64;
+    let tok0 = wn * 16;
+
+    let swiz_lane = (lane & 7) >> 1;
+    let a_row_l = row0 + (lane & 7) + ((lane >> 3) & 1) * 8;
+    let a_off_k0 = (a_row_l * 64 + (((lane >> 4) ^ swiz_lane) * 16)) as u32;
+    let a_off_k1 = (a_row_l * 64 + ((((lane >> 4) + 2) ^ swiz_lane) * 16)) as u32;
+
+    let b_tok_l = tok0 + (lane & 7) + (lane >> 4) * 8;
+    let b_off_k0 = (b_tok_l * 64 + ((((lane >> 3) & 1) ^ swiz_lane) * 16)) as u32;
+    let b_off_k1 = (b_tok_l * 64 + (((((lane >> 3) & 1) + 2) ^ swiz_lane) * 16)) as u32;
+
+    let asc_lane = RP64_ASC_OFF + ((row0 + group) * 4) as u32;
+    let bsc_lane = RP64_BSC_OFF + ((tok0 + tig * 2) * 8) as u32;
+
+    let mut acc = [[[0.0f32; 4]; 2]; 4];
+
+    macro_rules! issue_s {
+        ($s:expr, $slot:expr) => {{
+            let s: usize = $s;
+            let st = sbase + ($slot as u32) * RP64_STAGE_BYTES;
+            let k_off = s * 64;
+            cp_async_cg_16_z(st + a_smem0, w_qs.add(a_gbase0 + k_off), ok_a0);
+            cp_async_cg_16_z(st + a_smem1, w_qs.add(a_gbase1 + k_off), ok_a1);
+            cp_async_cg_16_z(st + b_smem, a_qs.add(b_gbase + k_off), ok_b);
+            if do_asc {
+                let p = if ok_asc {
+                    (w_scales as *const u8).add((s * n_out_al_us + asc_gr4) * 4)
+                } else {
+                    w_scales as *const u8
+                };
+                cp_async_cg_16_z(st + asc_smem, p, ok_asc);
+            } else if do_bsc {
+                let p = if ok_bsc {
+                    (a_scales as *const u8).add((s * m_al_us + bsc_gt2) * 8)
+                } else {
+                    a_scales as *const u8
+                };
+                cp_async_cg_16_z(st + bsc_smem, p, ok_bsc);
+            }
+            cp_async_commit();
+        }};
+    }
+    let pre = if ns < ST - 1 { ns } else { ST - 1 };
+    let mut p = 0usize;
+    while p < pre {
+        issue_s!(p, p);
+        p += 1;
+    }
+    let mut s = 0usize;
+    while s < ns {
+        if s + ST - 1 < ns {
+            cp_async_wait::<1>();
+        } else {
+            cp_async_wait::<0>();
+        }
+        _syncthreads();
+        if s + ST - 1 < ns {
+            let next_s = s + ST - 1;
+            issue_s!(next_s, next_s % ST);
+        }
+        let st = sbase + ((s % ST) as u32) * RP64_STAGE_BYTES;
+        let abase = st + RP64_A_OFF;
+        let bbase = st + RP64_B_OFF;
+        let mut asc_lo = [0u32; 4];
+        let mut asc_hi = [0u32; 4];
+        gmm_unroll!(rt < 4 => {
+            asc_lo[rt] = lds_u32(st + asc_lane + (rt * 64) as u32);
+            asc_hi[rt] = lds_u32(st + asc_lane + (rt * 64 + 32) as u32);
+        });
+        let v0 = lds_v4(st + bsc_lane);
+        let v1 = lds_v4(st + bsc_lane + 64);
+        gmm_unroll!(kk < 2 => {
+            let a_off = if kk == 0 { a_off_k0 } else { a_off_k1 };
+            let b_off = if kk == 0 { b_off_k0 } else { b_off_k1 };
+            let r = ldsm_x4(bbase + b_off);
+            let b: [[u32; 2]; 2] = [[r[0], r[1]], [r[2], r[3]]];
+            let sx: [[f32; 2]; 2] = if kk == 0 {
+                [[f32::from_bits(v0[0]), f32::from_bits(v0[2])], [f32::from_bits(v1[0]), f32::from_bits(v1[2])]]
+            } else {
+                [[f32::from_bits(v0[1]), f32::from_bits(v0[3])], [f32::from_bits(v1[1]), f32::from_bits(v1[3])]]
+            };
+            gmm_unroll!(rt < 4 => {
+                let a = ldsm_x4(abase + a_off + (rt * 1024) as u32);
+                let (lo0, lo1) = f16x2_to_f32x2(asc_lo[rt]);
+                let (hi0, hi1) = f16x2_to_f32x2(asc_hi[rt]);
+                let sw0 = if kk == 0 { lo0 } else { lo1 };
+                let sw1 = if kk == 0 { hi0 } else { hi1 };
+                if USE_I2F {
+                    let d0 = mma_s8_zero_i32(a, b[0]);
+                    let d1 = mma_s8_zero_i32(a, b[1]);
+                    let d = [d0, d1];
+                    gmm_unroll!(nt < 2 => {
+                        let c = &mut acc[rt][nt];
+                        c[0] += (d[nt][0] as f32) * (sw0 * sx[nt][0]);
+                        c[1] += (d[nt][1] as f32) * (sw0 * sx[nt][1]);
+                        c[2] += (d[nt][2] as f32) * (sw1 * sx[nt][0]);
+                        c[3] += (d[nt][3] as f32) * (sw1 * sx[nt][1]);
+                    });
+                } else {
+                    let d0 = mma_s8_magic_raw(a, b[0]);
+                    let d1 = mma_s8_magic_raw(a, b[1]);
+                    let d = [d0, d1];
+                    gmm_unroll!(nt < 2 => {
+                        let c = &mut acc[rt][nt];
+                        c[0] += (f32::from_bits(d[nt][0]) - MAGIC_F) * (sw0 * sx[nt][0]);
+                        c[1] += (f32::from_bits(d[nt][1]) - MAGIC_F) * (sw0 * sx[nt][1]);
+                        c[2] += (f32::from_bits(d[nt][2]) - MAGIC_F) * (sw1 * sx[nt][0]);
+                        c[3] += (f32::from_bits(d[nt][3]) - MAGIC_F) * (sw1 * sx[nt][1]);
+                    });
+                }
+            });
+        });
+        s += 1;
+    }
+
+    if GATED {
+        // Coalesced GeGLU epilogue via SMEM (reusing `sbase`: 64 tokens x 64 features = 4096 B).
+        _syncthreads();
+        let fw = fbase + wm * 32;
+        let blk = fw >> 5;
+        let sc_base = (blk >> 1) * m_al_us;
+        let sc_bit = blk & 1;
+        if fw < inter {
+            gmm_unroll!(nt < 2 => {
+                let tl0 = tok0 + nt * 8 + tig * 2;
+                let t0 = tok_base + tl0 as u32;
+                gmm_unroll!(h < 2 => {
+                    let mut v = [0.0f32; 4];
+                    let mut amax = 0.0f32;
+                    gmm_unroll!(rt < 4 => {
+                        let c = acc[rt][nt];
+                        let nv = math::gelu_tanh_one(c[h]) * c[2 + h];
+                        v[rt] = nv;
+                        let av = if nv < 0.0 { -nv } else { nv };
+                        if av > amax { amax = av; }
+                    });
+                    gmm_unroll!(o < 3 => {
+                        let other = f32::from_bits(shfl_bfly(amax.to_bits(), 4 << o));
+                        if other > amax { amax = other; }
+                    });
+                    let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+                    let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                    let t = t0 + h as u32;
+                    if group == 0 && t < m {
+                        *out_scales.add((sc_base + t as usize) * 2 + sc_bit) = d;
+                    }
+                    let sm_row = sbase + ((tl0 + h) * 64 + wm * 32 + group) as u32;
+                    gmm_unroll!(rt < 4 => {
+                        sts_u8(sm_row + (rt * 8) as u32, quant_one(v[rt], id) as u32);
+                    });
+                });
+            });
+        }
+        _syncthreads();
+        // 64 tokens x 64 B = 256 x 16B = ONE coalesced `st.global.cs.v4.u32` per thread!
+        let tl = tid >> 2;
+        let c = tid & 3;
+        let t = tok_base as usize + tl;
+        let col = fbase + c * 16;
+        if t < m as usize && col < inter {
+            let v = lds_v4(sbase + (tl * 64 + c * 16) as u32);
+            st_cs_v4(out_qs.add(t * inter + col), v);
+        }
+    } else {
+        let n_out_us = n_out as usize;
+        gmm_unroll!(rt < 4 => {
+            let r_lo = row_base + (row0 + rt * 16 + group) as u32;
+            gmm_unroll!(nt < 2 => {
+                let t0 = tok_base + (tok0 + nt * 8 + tig * 2) as u32;
+                let v = acc[rt][nt];
+                if t0 < m {
+                    let yp = y_f32.add(t0 as usize * n_out_us);
+                    if r_lo < n_out { st_cs_f32(yp.add(r_lo as usize), v[0]); }
+                    if r_lo + 8 < n_out { st_cs_f32(yp.add(r_lo as usize + 8), v[2]); }
+                }
+                if t0 + 1 < m {
+                    let yp = y_f32.add((t0 + 1) as usize * n_out_us);
+                    if r_lo < n_out { st_cs_f32(yp.add(r_lo as usize), v[1]); }
+                    if r_lo + 8 < n_out { st_cs_f32(yp.add(r_lo as usize + 8), v[3]); }
+                }
+            });
+        });
+    }
+}
+
+/// 3-stage `128 x 64` `cp.async.cg` repacked Q8_0 prefill GEMM (2 CTAs/SM, 39 KB smem, 1 barrier/stage, I2F).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "ptx-kernel" fn gemma_mm_repacked_128x64(
+    y: *mut f32,
+    w_qs: *const u8,
+    w_scales: *const u16,
+    a_qs: *const u8,
+    a_scales: *const f32,
+    m: u32,
+    n_in: u32,
+    n_out: u32,
+    n_out_al: u32,
+    m_al: u32,
+) {
+    gemma_mm_repacked_128x64_body::<false, true>(
+        y,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+        w_qs,
+        w_scales,
+        a_qs,
+        a_scales,
+        m,
+        n_in,
+        n_out,
+        n_out_al,
+        m_al,
+    );
+}
+
+/// 3-stage `128 x 64` `cp.async.cg` repacked fused GeGLU + Split-ActQ8 GEMM (2 CTAs/SM, 39 KB smem, I2F).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "ptx-kernel" fn gemma_mm_repacked_gated_128x64(
+    out_qs: *mut u8,
+    out_scales: *mut f32,
+    w_qs: *const u8,
+    w_scales: *const u16,
+    a_qs: *const u8,
+    a_scales: *const f32,
+    m: u32,
+    n_in: u32,
+    inter: u32,
+    n_out_al: u32,
+    m_al: u32,
+) {
+    gemma_mm_repacked_128x64_body::<true, true>(
+        core::ptr::null_mut(),
+        out_qs,
+        out_scales,
+        w_qs,
+        w_scales,
+        a_qs,
+        a_scales,
+        m,
+        n_in,
+        inter,
+        n_out_al,
+        m_al,
+    );
+}
+
+// =============================================================================================
+// Decode GEMV (`m = 1..8`) and Split-K GEMM (`m = 9..64`) directly on `RepackedQ8`
+// (allows dropping raw 34-byte GGUF `Q8_0` weights -> ZERO extra VRAM!).
+// =============================================================================================
+
+#[inline(always)]
+unsafe fn ldg_v2(p: *const u8) -> [u32; 2] {
+    let (a, b): (u32, u32);
+    core::arch::asm!(
+        "ld.global.nc.v2.u32 {{{a},{b}}}, [{p}];",
+        a = out(reg32) a, b = out(reg32) b, p = in(reg64) p,
+        options(readonly, nostack),
+    );
+    [a, b]
+}
+
+#[inline(always)]
+unsafe fn ldg_u16(p: *const u16) -> u32 {
+    let r: u32;
+    core::arch::asm!("ld.global.nc.u16 {r}, [{p}];", r = out(reg32) r, p = in(reg64) p, options(readonly, nostack));
+    r
+}
+
+#[inline(always)]
+unsafe fn dp4a_s8(a: u32, b: u32, c: i32) -> i32 {
+    let d: i32;
+    core::arch::asm!(
+        "dp4a.s32.s32 {d}, {a}, {b}, {c};",
+        d = out(reg32) d, a = in(reg32) a, b = in(reg32) b, c = in(reg32) c,
+        options(pure, nomem, nostack),
+    );
+    d
+}
+
+/// Coalesced zero-SMEM `dp4a` GEMV on `RepackedQ8` (`1 <= m <= M`).
+/// Launch: `block = 256` (8 warps, 1 row/warp), `grid = (ceil(n_out / 8), 1, 1)`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemma_gemv_repacked_body<const M: usize>(
+    y: *mut f32,
+    w_qs: *const u8,
+    w_scales: *const u16,
+    x_act: *const u8,
+    m: u32,
+    n_in: u32,
+    n_out: u32,
+    n_out_al: u32,
+) {
+    let tid = _thread_idx_x() as usize;
+    let wid = tid >> 5;
+    let lane = tid & 31;
+    let row = _block_idx_x() as usize * 8 + wid;
+    if row >= n_out as usize {
+        return;
+    }
+    let nblk = (n_in >> 5) as usize;
+    let act_stride = nblk * 40;
+    let w_row = w_qs.add(row * n_in as usize);
+    let n_out_al_us = n_out_al as usize;
+    let mut acc = [0.0f32; M];
+    let mut kb = lane;
+    while kb < nblk {
+        let w0 = ldg_v4(w_row.add(kb * 32));
+        let w1 = ldg_v4(w_row.add(kb * 32 + 16));
+        let sc_idx = ((kb >> 1) * n_out_al_us + row) * 2 + (kb & 1);
+        let d_w = f16_bits_to_f32(ldg_u16(w_scales.add(sc_idx)));
+        gmm_unroll!(r < M => {
+            if (r as u32) < m {
+                let xp = x_act.add(r * act_stride + kb * 40);
+                let d_x = f32::from_bits(ldg_u32(xp));
+                let x0 = ldg_v2(xp.add(8));
+                let x1 = ldg_v2(xp.add(16));
+                let x2 = ldg_v2(xp.add(24));
+                let x3 = ldg_v2(xp.add(32));
+                let mut dot = 0i32;
+                dot = dp4a_s8(w0[0], x0[0], dot);
+                dot = dp4a_s8(w0[1], x0[1], dot);
+                dot = dp4a_s8(w0[2], x1[0], dot);
+                dot = dp4a_s8(w0[3], x1[1], dot);
+                dot = dp4a_s8(w1[0], x2[0], dot);
+                dot = dp4a_s8(w1[1], x2[1], dot);
+                dot = dp4a_s8(w1[2], x3[0], dot);
+                dot = dp4a_s8(w1[3], x3[1], dot);
+                acc[r] += (dot as f32) * (d_w * d_x);
+            }
+        });
+        kb += 32;
+    }
+    let n_out_us = n_out as usize;
+    gmm_unroll!(r < M => {
+        if (r as u32) < m {
+            let sum = warp_sum_f32(acc[r]);
+            if lane == 0 {
+                *y.add(r * n_out_us + row) = sum;
+            }
+        }
+    });
+}
+
+macro_rules! gemv_rp_entry {
+    ($name:ident, $m:literal) => {
+        #[no_mangle]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "ptx-kernel" fn $name(
+            y: *mut f32,
+            w_qs: *const u8,
+            w_scales: *const u16,
+            x_act: *const u8,
+            m: u32,
+            n_in: u32,
+            n_out: u32,
+            n_out_al: u32,
+        ) {
+            gemma_gemv_repacked_body::<$m>(y, w_qs, w_scales, x_act, m, n_in, n_out, n_out_al);
+        }
+    };
+}
+
+gemv_rp_entry!(gemma_gemv_repacked_m1, 1);
+gemv_rp_entry!(gemma_gemv_repacked_m2, 2);
+gemv_rp_entry!(gemma_gemv_repacked_m4, 4);
+gemv_rp_entry!(gemma_gemv_repacked_m8, 8);
+
+/// Split-K small-batch (`9 <= m <= 64`) W8A8 MMA GEMM on `RepackedQ8` (`n_in % 256 == 0`).
+/// Stage layout: `W_qs[64][272 B]` (16 B pad/row -> bank-conflict-free) + `W_sc[4][64][4 B]` + `A[NT*8][336 B]`.
+/// Launch: `grid = (ceil(n_out / 64), n_splits)`, `block = 128`, dynamic smem = `ST * stage`.
+const RSK_ROWS: usize = 64;
+const RSK_WROW: usize = 272; // 256 B qs + 16 B pad
+const RSK_WSC: usize = 1024; // 4 k2-pairs x 64 rows x 4 B
+const RSK_AROW: usize = 336; // 8 x 40 B ActQ8 + 16 B pad
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemma_sk_repacked_core<const NT: usize, const ST: usize>(
+    y: *mut f32,
+    part: *mut f32,
+    w_qs: *const u8,
+    w_scales: *const u16,
+    x_act: *const u8,
+    m: u32,
+    n_in: u32,
+    n_out: u32,
+    n_out_al: u32,
+    n_splits: u32,
+) {
+    let sm_s: u32;
+    core::arch::asm!("mov.u32 {0}, tllm_w8t_smem;", out(reg32) sm_s);
+    let ntok = NT * 8;
+    let wqs_bytes = RSK_ROWS * RSK_WROW; // 17,408 B
+    let stage = wqs_bytes + RSK_WSC + ntok * RSK_AROW;
+    let t = _thread_idx_x() as usize;
+    let lane = t & 31;
+    let wid = t >> 5;
+    let group = lane >> 2;
+    let tig = lane & 3;
+    let row0 = _block_idx_x() as usize * RSK_ROWS;
+    let split = _block_idx_y() as usize;
+    let nblk = (n_in >> 5) as usize;
+    let n_chunks = nblk >> 3;
+    let c_begin = udiv(split * n_chunks, n_splits as usize);
+    let c_end = udiv((split + 1) * n_chunks, n_splits as usize);
+    let n_in_us = n_in as usize;
+    let n_out_al_us = n_out_al as usize;
+    let a_row_b = nblk * 40;
+
+    let mut acc = [[0.0f32; 4]; NT];
+
+    macro_rules! load_chunk {
+        ($ci:expr, $slot:expr) => {{
+            let ci: usize = $ci;
+            let st = sm_s + ($slot * stage) as u32;
+            // 1. W_qs: 64 rows x 16 chunks of 16B = 1024 cp.async = 8 per thread
+            let k_off = ci * 256;
+            gmm_unroll!(i < 8 => {
+                let p = t + 128 * i;
+                let r = p >> 4;
+                let c = p & 15;
+                let gr = row0 + r;
+                let ok = gr < n_out as usize;
+                let src = if ok { w_qs.add(gr * n_in_us + k_off + c * 16) } else { w_qs };
+                cp_async_cg_16_z(st + (r * RSK_WROW + c * 16) as u32, src, ok);
+            });
+            // 2. W_sc: 4 k2-pairs x 64 rows x 4B = 1024 B = 64 x 16B (threads 0..64)
+            if t < 64 {
+                let kp = t >> 4; // 0..4
+                let r4 = (t & 15) * 4;
+                let gr = row0 + r4;
+                let ok = gr < n_out_al_us;
+                let k2 = ci * 4 + kp;
+                let src = if ok {
+                    (w_scales as *const u8).add((k2 * n_out_al_us + gr) * 4)
+                } else {
+                    w_scales as *const u8
+                };
+                cp_async_cg_16_z(st + (wqs_bytes + t * 16) as u32, src, ok);
+            }
+            // 3. A (ActQ8): ntok x 20 chunks of 16B
+            let a_dst_base = st + (wqs_bytes + RSK_WSC) as u32;
+            let mut p = t;
+            let a_pieces = ntok * 20;
+            while p < a_pieces {
+                let tok = udiv(p, 20);
+                let c = urem(p, 20);
+                let ok = tok < m as usize;
+                let src = if ok { x_act.add(tok * a_row_b + ci * 320 + c * 16) } else { x_act };
+                cp_async_cg_16_z(a_dst_base + (tok * RSK_AROW + c * 16) as u32, src, ok);
+                p += 128;
+            }
+            cp_async_commit();
+        }};
+    }
+
+    let n_it = c_end - c_begin;
+    let pre = if n_it < ST - 1 { n_it } else { ST - 1 };
+    let mut i = 0usize;
+    while i < pre {
+        load_chunk!(c_begin + i, i);
+        i += 1;
+    }
+
+    let mut it = 0usize;
+    while it < n_it {
+        if it + ST - 1 < n_it {
+            if ST == 3 {
+                cp_async_wait::<1>();
+            } else {
+                cp_async_wait::<0>();
+            }
+        } else {
+            cp_async_wait::<0>();
+        }
+        _syncthreads();
+        if ST == 3 && it + ST - 1 < n_it {
+            let nxt = it + ST - 1;
+            load_chunk!(c_begin + nxt, nxt % ST);
+        }
+
+        let st = sm_s + ((it % ST) * stage) as u32;
+        let wsc_base = st + wqs_bytes as u32;
+        let a_base = st + (wqs_bytes + RSK_WSC) as u32;
+        let r_lo = wid * 16 + group;
+        let r_hi = r_lo + 8;
+
+        gmm_unroll!(b < 8 => {
+            let wa = st + (r_lo * RSK_WROW + b * 32 + tig * 4) as u32;
+            let a_frag = [
+                lds_u32(wa),
+                lds_u32(wa + (8 * RSK_WROW) as u32),
+                lds_u32(wa + 16),
+                lds_u32(wa + (8 * RSK_WROW + 16) as u32),
+            ];
+            let (lo0, lo1) = f16x2_to_f32x2(lds_u32(wsc_base + (((b >> 1) * 64 + r_lo) * 4) as u32));
+            let (hi0, hi1) = f16x2_to_f32x2(lds_u32(wsc_base + (((b >> 1) * 64 + r_hi) * 4) as u32));
+            let dw0 = if (b & 1) == 0 { lo0 } else { lo1 };
+            let dw1 = if (b & 1) == 0 { hi0 } else { hi1 };
+            gmm_unroll!(nt < NT => {
+                let tok = nt * 8 + group;
+                let ap = a_base + (tok * RSK_AROW + b * 40) as u32;
+                let b_frag = [lds_u32(ap + 8 + (tig * 4) as u32), lds_u32(ap + 24 + (tig * 4) as u32)];
+                let d_tok = f32::from_bits(lds_u32(ap));
+                let dx0 = f32::from_bits(shfl_idx_u32(d_tok.to_bits(), ((tig * 2) << 2) as u32));
+                let dx1 = f32::from_bits(shfl_idx_u32(d_tok.to_bits(), ((tig * 2 + 1) << 2) as u32));
+                let d = mma_s8_zero_i32(a_frag, b_frag);
+                acc[nt][0] += (d[0] as f32) * (dw0 * dx0);
+                acc[nt][1] += (d[1] as f32) * (dw0 * dx1);
+                acc[nt][2] += (d[2] as f32) * (dw1 * dx0);
+                acc[nt][3] += (d[3] as f32) * (dw1 * dx1);
+            });
+        });
+
+        if ST < 3 {
+            _syncthreads();
+            if it + ST - 1 < n_it {
+                let nxt = it + ST - 1;
+                load_chunk!(c_begin + nxt, nxt % ST);
+            }
+        }
+        it += 1;
+    }
+
+    let n_out_us = n_out as usize;
+    let dst = if n_splits == 1 { y } else { part.add(split * m as usize * n_out_us) };
+    let gr_lo = row0 + wid * 16 + group;
+    let gr_hi = gr_lo + 8;
+    gmm_unroll!(nt < NT => {
+        let t0 = nt * 8 + tig * 2;
+        if t0 < m as usize {
+            if gr_lo < n_out_us { *dst.add(t0 * n_out_us + gr_lo) = acc[nt][0]; }
+            if gr_hi < n_out_us { *dst.add(t0 * n_out_us + gr_hi) = acc[nt][2]; }
+        }
+        if t0 + 1 < m as usize {
+            if gr_lo < n_out_us { *dst.add((t0 + 1) * n_out_us + gr_lo) = acc[nt][1]; }
+            if gr_hi < n_out_us { *dst.add((t0 + 1) * n_out_us + gr_hi) = acc[nt][3]; }
+        }
+    });
+}
+
+#[inline(always)]
+unsafe fn shfl_idx_u32(v: u32, src: u32) -> u32 {
+    let o: u32;
+    core::arch::asm!(
+        "shfl.sync.idx.b32 {o}, {a}, {s}, 0x1f, 0xffffffff;",
+        o = out(reg32) o, a = in(reg32) v, s = in(reg32) src,
+        options(nostack),
+    );
+    o
+}
+
+macro_rules! sk_rp_entry {
+    ($name:ident, $nt:literal, $st:literal) => {
+        #[no_mangle]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "ptx-kernel" fn $name(
+            y: *mut f32,
+            part: *mut f32,
+            w_qs: *const u8,
+            w_scales: *const u16,
+            x_act: *const u8,
+            m: u32,
+            n_in: u32,
+            n_out: u32,
+            n_out_al: u32,
+            n_splits: u32,
+        ) {
+            gemma_sk_repacked_core::<$nt, $st>(y, part, w_qs, w_scales, x_act, m, n_in, n_out, n_out_al, n_splits);
+        }
+    };
+}
+
+sk_rp_entry!(gemma_sk_repacked_t16, 2, 3);
+sk_rp_entry!(gemma_sk_repacked_t32, 4, 3);
+sk_rp_entry!(gemma_sk_repacked_t64, 8, 2);
+
+// =============================================================================================
+// Dedicated Gemma-4 Global Attention (`head_dim = 512`) Prefill Kernel (`N = 32` keys/tile!)
+// =============================================================================================
+//
+// Beats `flash_prefill_mma_hd512_f32` (`N = 16`, 3 full `_syncthreads()`/16 keys, per-element
+// mask+softcap checks) via:
+// * `N = 32` keys/tile (2x fewer tiles, 2x fewer barriers, 2x less `o *= al` rescaling; 80 KB smem)
+// * Named half-CTA barriers (`bar.sync 1+rw, 128`) for the `DW = 4` split-K reduction
+// * Unmasked interior fast path for all tiles strictly inside the causal window (~98% at 32k!)
+// * Optional `F16_TILE` mode: runs both `Q·Kᵀ` and per-tile `P·V` on Ada's 330 TFLOPS FP16-accum
+//   Tensor Cores (2x peak vs 165 TFLOPS FP32-accum) while accumulating `O` in FP32 across tiles!
+
+const FA_LOG2E: f32 = core::f32::consts::LOG2_E;
+
+#[inline(always)]
+unsafe fn ldsm_x4_trans(addr: u32) -> [u32; 4] {
+    let (r0, r1, r2, r3): (u32, u32, u32, u32);
+    core::arch::asm!(
+        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{{r0},{r1},{r2},{r3}}}, [{a}];",
+        r0 = out(reg32) r0, r1 = out(reg32) r1, r2 = out(reg32) r2, r3 = out(reg32) r3,
+        a = in(reg32) addr,
+        options(readonly, nostack),
+    );
+    [r0, r1, r2, r3]
+}
+
+#[inline(always)]
+unsafe fn pack_f16x2(lo: f32, hi: f32) -> u32 {
+    let r: u32;
+    core::arch::asm!(
+        "{{ .reg .f32 a, b; mov.b32 a, {hi}; mov.b32 b, {lo}; cvt.rn.f16x2.f32 {r}, a, b; }}",
+        r = out(reg32) r, hi = in(reg32) hi.to_bits(), lo = in(reg32) lo.to_bits(),
+        options(pure, nomem, nostack),
+    );
+    r
+}
+
+#[inline(always)]
+unsafe fn mma_f16_f32(c: &mut [f32; 4], a: &[u32; 4], b0: u32, b1: u32) {
+    let (mut c0, mut c1, mut c2, mut c3) = (c[0].to_bits(), c[1].to_bits(), c[2].to_bits(), c[3].to_bits());
+    core::arch::asm!(
+        "{{ .reg .f32 cf0,cf1,cf2,cf3; mov.b32 cf0,{c0}; mov.b32 cf1,{c1}; mov.b32 cf2,{c2}; mov.b32 cf3,{c3}; \
+         mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{cf0,cf1,cf2,cf3}}, {{{a0},{a1},{a2},{a3}}}, {{{b0},{b1}}}, {{cf0,cf1,cf2,cf3}}; \
+         mov.b32 {c0},cf0; mov.b32 {c1},cf1; mov.b32 {c2},cf2; mov.b32 {c3},cf3; }}",
+        c0 = inout(reg32) c0, c1 = inout(reg32) c1, c2 = inout(reg32) c2, c3 = inout(reg32) c3,
+        a0 = in(reg32) a[0], a1 = in(reg32) a[1], a2 = in(reg32) a[2], a3 = in(reg32) a[3],
+        b0 = in(reg32) b0, b1 = in(reg32) b1,
+        options(pure, nomem, nostack),
+    );
+    *c = [f32::from_bits(c0), f32::from_bits(c1), f32::from_bits(c2), f32::from_bits(c3)];
+}
+
+#[inline(always)]
+unsafe fn mma_f16_f16(c: &mut [u32; 2], a: &[u32; 4], b0: u32, b1: u32) {
+    let (mut c0, mut c1) = (c[0], c[1]);
+    core::arch::asm!(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{{c0},{c1}}}, {{{a0},{a1},{a2},{a3}}}, {{{b0},{b1}}}, {{{c0},{c1}}};",
+        c0 = inout(reg32) c0, c1 = inout(reg32) c1,
+        a0 = in(reg32) a[0], a1 = in(reg32) a[1], a2 = in(reg32) a[2], a3 = in(reg32) a[3],
+        b0 = in(reg32) b0, b1 = in(reg32) b1,
+        options(pure, nomem, nostack),
+    );
+    *c = [c0, c1];
+}
+
+#[inline(always)]
+unsafe fn ex2_ftz(x: f32) -> f32 {
+    let r: u32;
+    core::arch::asm!(
+        "{{ .reg .f32 t; mov.b32 t, {i}; ex2.approx.ftz.f32 t, t; mov.b32 {o}, t; }}",
+        o = out(reg32) r, i = in(reg32) x.to_bits(),
+        options(pure, nomem, nostack),
+    );
+    f32::from_bits(r)
+}
+
+#[inline(always)]
+unsafe fn quad_max_f32(v: f32) -> f32 {
+    let o1 = f32::from_bits(shfl_bfly(v.to_bits(), 1));
+    let v = if o1 > v { o1 } else { v };
+    let o2 = f32::from_bits(shfl_bfly(v.to_bits(), 2));
+    if o2 > v {
+        o2
+    } else {
+        v
+    }
+}
+
+#[inline(always)]
+unsafe fn quad_sum_f32(v: f32) -> f32 {
+    let v = v + f32::from_bits(shfl_bfly(v.to_bits(), 1));
+    v + f32::from_bits(shfl_bfly(v.to_bits(), 2))
+}
+
+#[inline(always)]
+fn e4m3x4_to_f16x2(w: u32) -> [u32; 2] {
+    let lo = ((w & 0xff) << 8) | ((w & 0xff00) << 16);
+    let hi = ((w & 0x00ff_0000) >> 8) | (w & 0xff00_0000);
+    let f = |t: u32| (t & 0x8000_8000) | ((t >> 1) & 0x3f80_3f80);
+    [f(lo), f(hi)]
+}
+
+#[inline(always)]
+unsafe fn bf16x2_to_f16x2(w: u32) -> u32 {
+    pack_f16x2(f32::from_bits(w << 16), f32::from_bits(w & 0xffff_0000))
+}
+
+/// Expand `$body` for constant indices `0..16` `< $lim`.
+macro_rules! gfa_unroll16 {
+    ($i:ident < $lim:expr => $body:block) => {
+        gfa_unroll16!(@go $i, $lim, $body; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
+    };
+    (@go $i:ident, $lim:expr, $body:block; $($n:literal)*) => {
+        $( { let $i: usize = $n; if $i < $lim $body } )*
+    };
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemma_fa_hd512_body<const FP8: bool, const F16_TILE: bool>(
+    out: *mut f32,
+    q: *const f32,
+    k_pool: *const u8,
+    v_pool: *const u8,
+    block_table: *const u32,
+    start_pos: u32,
+    chunk_len: u32,
+    block_size: u32,
+    n_q_heads: u32,
+    n_kv_heads: u32,
+    scale: f32,
+    kv_dtype: u32,
+) {
+    // BM = 64 Q-rows x BN = 32 keys x HD = 512, 8 warps = 4 M-groups (rw=0..4) x 2 D-halves (dw=0..2).
+    // SMEM = 64 KB Q (64x512 f16, swizzled) + 32 KB KV (32x512 f16, swizzled; shared with 16 KB
+    // 2-way Q·Kᵀ reduction) = 96 KB (98,304 B <= 101,376 B opt-in limit on sm_89!).
+    const HD: usize = 512;
+    const BM: usize = 64;
+    const N: usize = 32;
+    const SL: usize = 256; // HD / 2
+
+    let sm_s: u32;
+    core::arch::asm!("mov.u32 {0}, tllm_w8t_smem;", out(reg32) sm_s);
+    let sq = sm_s;
+    let skv = sm_s + (BM * HD * 2) as u32; // +65,536 B
+
+    let kv_h = _block_idx_y() as u32;
+    if kv_h >= n_kv_heads || chunk_len == 0 {
+        return;
+    }
+    let gqa = udiv32(n_q_heads, n_kv_heads);
+    let total = chunk_len * gqa;
+    let tile = _grid_dim_x() as u32 - 1 - _block_idx_x() as u32;
+    let row0 = tile * (BM as u32);
+    if row0 >= total {
+        return;
+    }
+    let tid = _thread_idx_x() as usize;
+    let warp = tid >> 5;
+    let lane = tid & 31;
+    let rw = warp >> 1; // 0..4 (16 Q-rows per M-group)
+    let dw = warp & 1; // 0..2 (256 D-cols per D-half)
+    let g = lane >> 2;
+    let tig = lane & 3;
+
+    let last_row = (if row0 + (BM as u32) < total { row0 + (BM as u32) } else { total }) - 1;
+    let kv_end = start_pos + udiv32(last_row, gqa) + 1;
+    let first_tok_pos = start_pos + udiv32(row0, gqa);
+
+    let ra = row0 + (rw as u32) * 16 + g as u32;
+    let rb = ra + 8;
+    let valid_a = ra < total;
+    let valid_b = rb < total;
+    let pa = if valid_a { start_pos + udiv32(ra, gqa) } else { 0 };
+    let pb = if valid_b { start_pos + udiv32(rb, gqa) } else { 0 };
+
+    let nqh = n_q_heads as usize;
+    let row_base = |r: u32| -> usize { (udiv32(r, gqa) as usize * nqh + (kv_h * gqa + urem32(r, gqa)) as usize) * HD };
+
+    // Scale Q by 16 in `F16_TILE && FP8` so `Q_smem · K_smem` sits right in FP16's normal sweet spot.
+    let q_pre = if F16_TILE && FP8 { 16.0f32 } else { 1.0f32 };
+    // Cooperatively load Q[64, 512] f32 -> swizzled f16 into `sq` (64 KB) ONCE!
+    // 64 rows x 64 chunks of 8 f32 = 4096 chunks / 256 threads = 16 iterations per thread.
+    let q_c = tid & 63; // 0..64 (8 f32 = 16B f16)
+    let q_r0 = tid >> 6; // 0..4
+    let mut qi = 0usize;
+    while qi < 16 {
+        let r = q_r0 + qi * 4;
+        let gr = row0 + r as u32;
+        let v = if gr < total {
+            let p = q.add(row_base(gr) + q_c * 8);
+            let a = ldg_v4(p as *const u8);
+            let b = ldg_v4(p.add(4) as *const u8);
+            [
+                pack_f16x2(f32::from_bits(a[0]) * q_pre, f32::from_bits(a[1]) * q_pre),
+                pack_f16x2(f32::from_bits(a[2]) * q_pre, f32::from_bits(a[3]) * q_pre),
+                pack_f16x2(f32::from_bits(b[0]) * q_pre, f32::from_bits(b[1]) * q_pre),
+                pack_f16x2(f32::from_bits(b[2]) * q_pre, f32::from_bits(b[3]) * q_pre),
+            ]
+        } else {
+            [0u32; 4]
+        };
+        sts_v4(sq + (r * HD * 2 + ((q_c ^ (r & 7)) * 16)) as u32, v);
+        qi += 1;
+    }
+
+    let kscale = if FP8 { 256.0f32 } else { 1.0 };
+    let kscale_q = if F16_TILE && FP8 { 16.0f32 } else { kscale };
+    let bf = kv_dtype == 1;
+    let sc = scale * kscale_q * FA_LOG2E;
+    let kv_stride = (n_kv_heads as usize) * HD;
+    let kv_base = (kv_h as usize) * HD;
+    let bs_is_16 = block_size == 16;
+
+    let mut m_a = f32::NEG_INFINITY;
+    let mut m_b = f32::NEG_INFINITY;
+    let mut l_a = 0.0f32;
+    let mut l_b = 0.0f32;
+    let mut o = [[0.0f32; 4]; 32]; // 128 regs (16 rows x 256 D-cols)
+
+    // For FP8: 32 rows x 512 B = 16 KB -> 4 x ldg_v4 (16 regs total, reused for K then V!).
+    // For F16/BF16: 32 rows x 1024 B = 32 KB -> 8 x ldg_v4 (loaded on demand for K and V).
+    let mut fp8_buf = [[0u32; 4]; 4];
+
+    macro_rules! fetch_fp8 {
+        ($pool:expr, $kt:expr) => {{
+            let kt_v: u32 = $kt;
+            let c16 = lane; // 0..32 (16 FP8 bytes -> 32B f16)
+            if bs_is_16 {
+                let blk0 = (kt_v >> 4) as usize;
+                let phys0 = if kt_v < kv_end { *block_table.add(blk0) as usize } else { 0 };
+                let phys1 = if kt_v + 16 < kv_end { *block_table.add(blk0 + 1) as usize } else { 0 };
+                let b0_base = (phys0 * 16) * kv_stride + kv_base + c16 * 16;
+                let b1_base = (phys1 * 16) * kv_stride + kv_base + c16 * 16;
+                gmm_unroll!(i < 4 => {
+                    let row = warp + i * 8;
+                    let j = kt_v + row as u32;
+                    if j < kv_end {
+                        let off = if i < 2 {
+                            b0_base + row * kv_stride
+                        } else {
+                            b1_base + (row - 16) * kv_stride
+                        };
+                        fp8_buf[i] = ldg_v4($pool.add(off));
+                    } else {
+                        fp8_buf[i] = [0; 4];
+                    }
+                });
+            } else {
+                gmm_unroll!(i < 4 => {
+                    let row = warp + i * 8;
+                    let j = kt_v + row as u32;
+                    if j < kv_end {
+                        let phys = *block_table.add(udiv32(j, block_size) as usize) as usize;
+                        let off = (phys * block_size as usize + urem32(j, block_size) as usize) * kv_stride + kv_base + c16 * 16;
+                        fp8_buf[i] = ldg_v4($pool.add(off));
+                    } else {
+                        fp8_buf[i] = [0; 4];
+                    }
+                });
+            }
+        }};
+    }
+
+    macro_rules! store_fp8 {
+        () => {{
+            let c16 = lane; // 0..32
+            let cf0 = c16 * 2;
+            let cf1 = cf0 + 1;
+            gmm_unroll!(i < 4 => {
+                let row = warp + i * 8;
+                let r_sw = row & 7;
+                let r_base = (row * HD * 2) as u32;
+                let a = e4m3x4_to_f16x2(fp8_buf[i][0]);
+                let b = e4m3x4_to_f16x2(fp8_buf[i][1]);
+                sts_v4(skv + r_base + ((cf0 ^ r_sw) * 16) as u32, [a[0], a[1], b[0], b[1]]);
+                let c = e4m3x4_to_f16x2(fp8_buf[i][2]);
+                let d = e4m3x4_to_f16x2(fp8_buf[i][3]);
+                sts_v4(skv + r_base + ((cf1 ^ r_sw) * 16) as u32, [c[0], c[1], d[0], d[1]]);
+            });
+        }};
+    }
+
+    macro_rules! load_f16_tile {
+        ($pool:expr, $kt:expr) => {{
+            let kt_v: u32 = $kt;
+            let c = tid & 63;
+            let r0 = tid >> 6; // 0..4
+            if bs_is_16 {
+                let blk0 = (kt_v >> 4) as usize;
+                let phys0 = if kt_v < kv_end { *block_table.add(blk0) as usize } else { 0 };
+                let phys1 = if kt_v + 16 < kv_end { *block_table.add(blk0 + 1) as usize } else { 0 };
+                let b0_base = ((phys0 * 16) * kv_stride + kv_base + c * 8) * 2;
+                let b1_base = ((phys1 * 16) * kv_stride + kv_base + c * 8) * 2;
+                gmm_unroll!(i < 8 => {
+                    let row = r0 + i * 4;
+                    let j = kt_v + row as u32;
+                    let mut v = if j < kv_end {
+                        let off = if i < 4 {
+                            b0_base + row * kv_stride * 2
+                        } else {
+                            b1_base + (row - 16) * kv_stride * 2
+                        };
+                        ldg_v4($pool.add(off))
+                    } else {
+                        [0; 4]
+                    };
+                    if bf {
+                        gmm_unroll!(e < 4 => { v[e] = bf16x2_to_f16x2(v[e]); });
+                    }
+                    sts_v4(skv + (row * HD * 2 + ((c ^ (row & 7)) * 16)) as u32, v);
+                });
+            } else {
+                gmm_unroll!(i < 8 => {
+                    let row = r0 + i * 4;
+                    let j = kt_v + row as u32;
+                    let mut v = if j < kv_end {
+                        let phys = *block_table.add(udiv32(j, block_size) as usize) as usize;
+                        let off = ((phys * block_size as usize + urem32(j, block_size) as usize) * kv_stride + kv_base + c * 8) * 2;
+                        ldg_v4($pool.add(off))
+                    } else {
+                        [0; 4]
+                    };
+                    if bf {
+                        gmm_unroll!(e < 4 => { v[e] = bf16x2_to_f16x2(v[e]); });
+                    }
+                    sts_v4(skv + (row * HD * 2 + ((c ^ (row & 7)) * 16)) as u32, v);
+                });
+            }
+        }};
+    }
+
+    // Precompute per-lane ldmatrix base addresses for Q, K, V
+    let q_r = rw * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+    let q_r_sw = q_r & 7;
+    let q_r_base = sq + (q_r * HD * 2) as u32;
+    let q_half = lane >> 4; // 0 or 1
+
+    let k_row_lo = (lane & 7) + ((lane >> 4) & 1) * 8;
+    let k_row_hi = 16 + k_row_lo;
+    let k_sw_lo = k_row_lo & 7;
+    let k_sw_hi = k_row_hi & 7;
+    let k_base_lo = skv + (k_row_lo * HD * 2) as u32;
+    let k_base_hi = skv + (k_row_hi * HD * 2) as u32;
+    let k_half = (lane >> 3) & 1;
+
+    let v_row_lo = (lane & 7) + ((lane >> 3) & 1) * 8;
+    let v_row_hi = 16 + v_row_lo;
+    let v_sw_lo = v_row_lo & 7;
+    let v_sw_hi = v_row_hi & 7;
+    let v_base_lo = skv + (v_row_lo * HD * 2) as u32;
+    let v_base_hi = skv + (v_row_hi * HD * 2) as u32;
+    let v_half = lane >> 4;
+
+    let dw_c0 = dw * 32; // 0 or 32 (in 16B f16 chunks)
+    let bar_rw = (1 + rw) as u32;
+
+    // Issue first K prefetch (overlaps with Q store -> _syncthreads!)
+    let mut kt = 0u32;
+    if FP8 && kt < kv_end {
+        fetch_fp8!(k_pool, kt);
+    }
+
+    while kt < kv_end {
+        // ---- 0. Store K[32, 512] into `skv` --------------------------------------------
+        if FP8 {
+            store_fp8!();
+        } else {
+            load_f16_tile!(k_pool, kt);
+        }
+        _syncthreads(); // Q (first iter) and K ready in SMEM!
+
+        // Immediately prefetch V[32, 512] for this tile (runs during 64 Q·Kᵀ MMAs!)
+        if FP8 {
+            fetch_fp8!(v_pool, kt);
+        }
+
+        // ---- 1. S = Q · Kᵀ over this warp's 256-wide D-half (64 MMAs/warp!) -----------
+        let mut s = [[0.0f32; 4]; 4];
+        if F16_TILE {
+            let mut sh = [[0u32; 2]; 4];
+            gfa_unroll16!(ks < 16 => {
+                let c_q = dw_c0 + ks * 2 + q_half;
+                let a = ldsm_x4(q_r_base + ((c_q ^ q_r_sw) * 16) as u32);
+                let c_k = dw_c0 + ks * 2 + k_half;
+                let b0 = ldsm_x4(k_base_lo + ((c_k ^ k_sw_lo) * 16) as u32);
+                mma_f16_f16(&mut sh[0], &a, b0[0], b0[1]);
+                mma_f16_f16(&mut sh[1], &a, b0[2], b0[3]);
+                let b1 = ldsm_x4(k_base_hi + ((c_k ^ k_sw_hi) * 16) as u32);
+                mma_f16_f16(&mut sh[2], &a, b1[0], b1[1]);
+                mma_f16_f16(&mut sh[3], &a, b1[2], b1[3]);
+            });
+            gmm_unroll!(j < 4 => {
+                let (e0, e1) = f16x2_to_f32x2(sh[j][0]);
+                let (e2, e3) = f16x2_to_f32x2(sh[j][1]);
+                s[j] = [e0, e1, e2, e3];
+            });
+        } else {
+            gfa_unroll16!(ks < 16 => {
+                let c_q = dw_c0 + ks * 2 + q_half;
+                let a = ldsm_x4(q_r_base + ((c_q ^ q_r_sw) * 16) as u32);
+                let c_k = dw_c0 + ks * 2 + k_half;
+                let b0 = ldsm_x4(k_base_lo + ((c_k ^ k_sw_lo) * 16) as u32);
+                mma_f16_f32(&mut s[0], &a, b0[0], b0[1]);
+                mma_f16_f32(&mut s[1], &a, b0[2], b0[3]);
+                let b1 = ldsm_x4(k_base_hi + ((c_k ^ k_sw_hi) * 16) as u32);
+                mma_f16_f32(&mut s[2], &a, b1[0], b1[1]);
+                mma_f16_f32(&mut s[3], &a, b1[2], b1[3]);
+            });
+        }
+
+        // ---- 2. 2-way D-half reduction in `skv[0..16KB]` -------------------------------
+        _syncthreads(); // All warps done reading K from `skv`
+        let slot = |d: usize, j: usize| -> u32 { skv + ((((rw * 2 + d) * 4 + j) * 32 + lane) * 16) as u32 };
+        gmm_unroll!(j < 4 => {
+            sts_v4(slot(dw, j), [s[j][0].to_bits(), s[j][1].to_bits(), s[j][2].to_bits(), s[j][3].to_bits()]);
+        });
+        bar_sync(bar_rw, 64);
+        let peer = dw ^ 1;
+        gmm_unroll!(j < 4 => {
+            let r = lds_v4(slot(peer, j));
+            s[j][0] += f32::from_bits(r[0]);
+            s[j][1] += f32::from_bits(r[1]);
+            s[j][2] += f32::from_bits(r[2]);
+            s[j][3] += f32::from_bits(r[3]);
+        });
+        _syncthreads(); // All warps done reading reduction slots from `skv`
+
+        // ---- 3. Store V[32, 512] into `skv` + prefetch next K --------------------------
+        if FP8 {
+            store_fp8!();
+        } else {
+            load_f16_tile!(v_pool, kt);
+        }
+        _syncthreads();
+        if FP8 && kt + (N as u32) < kv_end {
+            fetch_fp8!(k_pool, kt + N as u32);
+        }
+
+        // ---- 4. Scale + causal mask (fast unmasked interior path!) + online softmax ----
+        let mut mx_a = f32::NEG_INFINITY;
+        let mut mx_b = f32::NEG_INFINITY;
+        if kt + (N as u32) <= first_tok_pos + 1 {
+            gmm_unroll!(j < 4 => {
+                s[j][0] *= sc;
+                s[j][1] *= sc;
+                s[j][2] *= sc;
+                s[j][3] *= sc;
+                if s[j][0] > mx_a { mx_a = s[j][0]; }
+                if s[j][1] > mx_a { mx_a = s[j][1]; }
+                if s[j][2] > mx_b { mx_b = s[j][2]; }
+                if s[j][3] > mx_b { mx_b = s[j][3]; }
+            });
+        } else {
+            gmm_unroll!(j < 4 => {
+                let key0 = kt + (j * 8 + tig * 2) as u32;
+                gmm_unroll!(e < 4 => {
+                    let key = key0 + (e & 1) as u32;
+                    let p = if e < 2 { pa } else { pb };
+                    let x = if key <= p { s[j][e] * sc } else { f32::NEG_INFINITY };
+                    s[j][e] = x;
+                    if e < 2 {
+                        if x > mx_a { mx_a = x; }
+                    } else if x > mx_b {
+                        mx_b = x;
+                    }
+                });
+            });
+        }
+        mx_a = quad_max_f32(mx_a);
+        mx_b = quad_max_f32(mx_b);
+        let mn_a = if mx_a > m_a { mx_a } else { m_a };
+        let mn_b = if mx_b > m_b { mx_b } else { m_b };
+        let mu_a = if mn_a == f32::NEG_INFINITY { 0.0 } else { mn_a };
+        let mu_b = if mn_b == f32::NEG_INFINITY { 0.0 } else { mn_b };
+        let al_a = ex2_ftz(m_a - mu_a);
+        let al_b = ex2_ftz(m_b - mu_b);
+        m_a = mn_a;
+        m_b = mn_b;
+        let p_bias = if F16_TILE && FP8 { 8.0f32 } else { 0.0f32 };
+        let mut sum_a = 0.0f32;
+        let mut sum_b = 0.0f32;
+        gmm_unroll!(j < 4 => {
+            s[j][0] = ex2_ftz(s[j][0] - mu_a + p_bias);
+            s[j][1] = ex2_ftz(s[j][1] - mu_a + p_bias);
+            s[j][2] = ex2_ftz(s[j][2] - mu_b + p_bias);
+            s[j][3] = ex2_ftz(s[j][3] - mu_b + p_bias);
+            sum_a += s[j][0] + s[j][1];
+            sum_b += s[j][2] + s[j][3];
+        });
+        l_a = l_a * al_a + sum_a;
+        l_b = l_b * al_b + sum_b;
+
+        let pf0 = [
+            pack_f16x2(s[0][0], s[0][1]),
+            pack_f16x2(s[0][2], s[0][3]),
+            pack_f16x2(s[1][0], s[1][1]),
+            pack_f16x2(s[1][2], s[1][3]),
+        ];
+        let pf1 = [
+            pack_f16x2(s[2][0], s[2][1]),
+            pack_f16x2(s[2][2], s[2][3]),
+            pack_f16x2(s[3][0], s[3][1]),
+            pack_f16x2(s[3][2], s[3][3]),
+        ];
+
+        // ---- 5. O = O * al + P · V (64 MMAs/warp!) ------------------------------------
+        if F16_TILE {
+            // 4 chunks of 64 D-cols -> only 16 extra regs for `oh` (ZERO register spills!)
+            gmm_unroll!(cg < 4 => {
+                let mut oh = [[0u32; 2]; 8];
+                gmm_unroll!(di < 4 => {
+                    let dp = cg * 4 + di;
+                    let c_v = dw_c0 + dp * 2 + v_half;
+                    let b0 = ldsm_x4_trans(v_base_lo + ((c_v ^ v_sw_lo) * 16) as u32);
+                    mma_f16_f16(&mut oh[2 * di], &pf0, b0[0], b0[1]);
+                    mma_f16_f16(&mut oh[2 * di + 1], &pf0, b0[2], b0[3]);
+                    let b1 = ldsm_x4_trans(v_base_hi + ((c_v ^ v_sw_hi) * 16) as u32);
+                    mma_f16_f16(&mut oh[2 * di], &pf1, b1[0], b1[1]);
+                    mma_f16_f16(&mut oh[2 * di + 1], &pf1, b1[2], b1[3]);
+                });
+                gmm_unroll!(k < 8 => {
+                    let idx = cg * 8 + k;
+                    let (e0, e1) = f16x2_to_f32x2(oh[k][0]);
+                    let (e2, e3) = f16x2_to_f32x2(oh[k][1]);
+                    o[idx][0] = o[idx][0] * al_a + e0;
+                    o[idx][1] = o[idx][1] * al_a + e1;
+                    o[idx][2] = o[idx][2] * al_b + e2;
+                    o[idx][3] = o[idx][3] * al_b + e3;
+                });
+            });
+        } else {
+            gfa_unroll16!(dp < 16 => {
+                o[2 * dp][0] *= al_a;
+                o[2 * dp][1] *= al_a;
+                o[2 * dp][2] *= al_b;
+                o[2 * dp][3] *= al_b;
+                o[2 * dp + 1][0] *= al_a;
+                o[2 * dp + 1][1] *= al_a;
+                o[2 * dp + 1][2] *= al_b;
+                o[2 * dp + 1][3] *= al_b;
+                let c_v = dw_c0 + dp * 2 + v_half;
+                let b0 = ldsm_x4_trans(v_base_lo + ((c_v ^ v_sw_lo) * 16) as u32);
+                mma_f16_f32(&mut o[2 * dp], &pf0, b0[0], b0[1]);
+                mma_f16_f32(&mut o[2 * dp + 1], &pf0, b0[2], b0[3]);
+                let b1 = ldsm_x4_trans(v_base_hi + ((c_v ^ v_sw_hi) * 16) as u32);
+                mma_f16_f32(&mut o[2 * dp], &pf1, b1[0], b1[1]);
+                mma_f16_f32(&mut o[2 * dp + 1], &pf1, b1[2], b1[3]);
+            });
+        }
+        _syncthreads(); // All warps done reading V before next tile writes K into `skv`
+        kt += N as u32;
+    }
+
+    let l_a = quad_sum_f32(l_a);
+    let l_b = quad_sum_f32(l_b);
+    let inv_a = if l_a > 0.0 { kscale / l_a } else { 0.0 };
+    let inv_b = if l_b > 0.0 { kscale / l_b } else { 0.0 };
+    if valid_a {
+        let oa = out.add(row_base(ra) + dw * SL);
+        gfa_unroll16!(dp < 16 => {
+            *(oa.add((2 * dp) * 8 + tig * 2) as *mut [f32; 2]) = [o[2 * dp][0] * inv_a, o[2 * dp][1] * inv_a];
+            *(oa.add((2 * dp + 1) * 8 + tig * 2) as *mut [f32; 2]) = [o[2 * dp + 1][0] * inv_a, o[2 * dp + 1][1] * inv_a];
+        });
+    }
+    if valid_b {
+        let ob = out.add(row_base(rb) + dw * SL);
+        gfa_unroll16!(dp < 16 => {
+            *(ob.add((2 * dp) * 8 + tig * 2) as *mut [f32; 2]) = [o[2 * dp][2] * inv_b, o[2 * dp][3] * inv_b];
+            *(ob.add((2 * dp + 1) * 8 + tig * 2) as *mut [f32; 2]) = [o[2 * dp + 1][2] * inv_b, o[2 * dp + 1][3] * inv_b];
+        });
+    }
+}
+
+/// Global (`head_dim = 512`, `window = 0`, `softcap = 0`) FlashAttention-2 prefill (`N = 32`,
+/// 80 KB dynamic smem, exact FP32 accum).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "ptx-kernel" fn gemma_fa_prefill_hd512_f32(
+    out: *mut f32,
+    q: *const f32,
+    k_pool: *const u8,
+    v_pool: *const u8,
+    block_table: *const u32,
+    start_pos: u32,
+    chunk_len: u32,
+    block_size: u32,
+    n_q_heads: u32,
+    n_kv_heads: u32,
+    scale: f32,
+    kv_dtype: u32,
+) {
+    if kv_dtype >= 2 {
+        gemma_fa_hd512_body::<true, false>(
+            out,
+            q,
+            k_pool,
+            v_pool,
+            block_table,
+            start_pos,
+            chunk_len,
+            block_size,
+            n_q_heads,
+            n_kv_heads,
+            scale,
+            kv_dtype,
+        );
+    } else {
+        gemma_fa_hd512_body::<false, false>(
+            out,
+            q,
+            k_pool,
+            v_pool,
+            block_table,
+            start_pos,
+            chunk_len,
+            block_size,
+            n_q_heads,
+            n_kv_heads,
+            scale,
+            kv_dtype,
+        );
+    }
+}
+
+/// Global (`head_dim = 512`) FlashAttention-2 prefill with FP16 per-tile MMA accum (330 TFLOPS on
+/// RTX 4090) accumulated into FP32 `O` across tiles (`N = 32`, 80 KB dynamic smem).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "ptx-kernel" fn gemma_fa_prefill_hd512_f16t(
+    out: *mut f32,
+    q: *const f32,
+    k_pool: *const u8,
+    v_pool: *const u8,
+    block_table: *const u32,
+    start_pos: u32,
+    chunk_len: u32,
+    block_size: u32,
+    n_q_heads: u32,
+    n_kv_heads: u32,
+    scale: f32,
+    kv_dtype: u32,
+) {
+    if kv_dtype >= 2 {
+        gemma_fa_hd512_body::<true, true>(
+            out,
+            q,
+            k_pool,
+            v_pool,
+            block_table,
+            start_pos,
+            chunk_len,
+            block_size,
+            n_q_heads,
+            n_kv_heads,
+            scale,
+            kv_dtype,
+        );
+    } else {
+        gemma_fa_hd512_body::<false, true>(
+            out,
+            q,
+            k_pool,
+            v_pool,
+            block_table,
+            start_pos,
+            chunk_len,
+            block_size,
+            n_q_heads,
+            n_kv_heads,
+            scale,
+            kv_dtype,
+        );
+    }
+}
