@@ -540,6 +540,10 @@ struct HostAr {
     cap: usize,
     /// Per rank: (`send`: `cap` bf16, `recv`: `(w-1) * seg_cap` bf16, `gather`: contiguous q8 peer slices).
     scratch: Vec<std::sync::Mutex<HostArScratch>>,
+    /// Per-rank fixed device pointers for `send` and `gather[0..2]` (used by direct/CE P2P Q8).
+    send_ptrs: [u64; 8],
+    red_ptrs: [u64; 8],
+    gather1_ptrs: [u64; 8],
     parity: Vec<AtomicUsize>,
 }
 
@@ -599,7 +603,16 @@ impl HostAr {
         } else {
             None
         };
-        let mut me = HostAr { host, hier_hosts, cap, scratch: Vec::new(), parity: Vec::new() };
+        let mut me = HostAr {
+            host,
+            hier_hosts,
+            cap,
+            scratch: Vec::new(),
+            send_ptrs: [0u64; 8],
+            red_ptrs: [0u64; 8],
+            gather1_ptrs: [0u64; 8],
+            parity: Vec::new(),
+        };
         let seg_cap = host_ar_seg(cap, w);
         let recv_elems = if ar_host_cpu_enabled() { 64 } else { (w - 1) * seg_cap };
         let (gather_cnt, gather_u16) = if ar_host_cpu_enabled() || !ar_q8_enabled() {
@@ -611,12 +624,28 @@ impl HostAr {
             (w - 1, q8_packed_stride(seg_cap) / 2)
         };
         let mut scratch = Vec::with_capacity(w);
-        for s in streams {
+        for (g, s) in streams.iter().enumerate() {
             let send = s.alloc_zeros::<u16>(cap).ok()?;
             let recv = s.alloc_zeros::<u16>(recv_elems).ok()?;
             let mut gather = Vec::with_capacity(gather_cnt);
             for _ in 0..gather_cnt {
                 gather.push(s.alloc_zeros::<u16>(gather_u16).ok()?);
+            }
+            me.send_ptrs[g] = {
+                let (p, _g) = send.device_ptr(s);
+                p
+            };
+            if let Some(g0) = gather.first() {
+                me.red_ptrs[g] = {
+                    let (p, _g) = g0.device_ptr(s);
+                    p
+                };
+            }
+            if let Some(g1) = gather.get(1) {
+                me.gather1_ptrs[g] = {
+                    let (p, _g) = g1.device_ptr(s);
+                    p
+                };
             }
             scratch.push(std::sync::Mutex::new((send, recv, gather)));
         }
@@ -845,35 +874,36 @@ fn ar_ll_setting() -> &'static str {
 }
 
 /// Largest message (f32 elements) `TLLM_AR_LL=auto` sends over the LL path (`TLLM_AR_LL_MAX`
-/// overrides). Measured crossover vs the flag-based spin kernels (see `tp_ar_seg_bench AR_SWEEP`).
+/// overrides). Measured crossover vs the flag-based spin kernels.
 fn ll_max_floats(world: usize) -> usize {
     static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let env = *V.get_or_init(|| std::env::var("TLLM_AR_LL_MAX").ok().and_then(|v| v.parse().ok()));
-    env.unwrap_or(if world <= 4 { LL_AUTO_MAX_W4 } else { LL_AUTO_MAX_W8 }).min(LL_CAP_FLOATS)
+    env.unwrap_or(if world <= 4 { LL_AUTO_MAX_W4 } else { LL_AUTO_MAX_W8 })
 }
 
-/// `auto` crossover for `world <= 4` (single-NUMA push into peer VRAM). 4x A5000 PCIe Gen3 (GPUs
-/// shared with live pods, median of 40 graph-replay rounds): 28.7 vs 31.8 us at 2688, 31.9 vs 53.1
-/// at 4096, 52.7 vs 56.2 at 5376; at 6656 the push kernel's min is lower (24.8 vs 43.1), so Glimmer's
-/// one-row all-reduce (hidden 6656) stays on `custom_allreduce_push_1stage_bf16`.
-const LL_AUTO_MAX_W4: usize = 6144;
-/// `auto` crossover for `world > 4` (pinned host, every rank reads every peer's lines). 8x 4090D
-/// dual-NUMA, idle node: 13.3 vs 32.1 us at 2688, 23.2 vs 35.6 at 6656, 38.9 vs 48.4 at 10752,
-/// 48.7 vs 48.1 at 13312 (the flag-based `1stage`/`2stage` host-ring kernels win above).
-const LL_AUTO_MAX_W8: usize = 12_288;
+/// `auto` crossover for `world <= 4` (single-NUMA push into peer VRAM). On 4x RTX A5000 PCIe Gen3,
+/// `ll_allreduce_2stage_bf16` push mode (`poll_ns = 0`, 8 CTAs) beats `custom_allreduce_push_2stage_bf16`
+/// across every decode/verify batch (`6656`: 16.1 vs 40.2 us min, `53248`: 79.5 vs 148.4 us,
+/// `106496`: 149.2 vs 287.1 us, `212992`: 404.7 vs 559.6 us).
+const LL_AUTO_MAX_W4: usize = 262_144;
+/// `auto` crossover for `world > 4` (pinned host). On 8x 4090D dual-NUMA, `ll_allreduce_bf16` wins
+/// for `n <= 12288` (`4096`: 13.8 us, `6144`: 20.7 us) and `ll_allreduce_2stage_bf16` wins at `16384`
+/// (43.0 vs 49.7 us); `custom_allreduce_2stage_bf16` wins for `24576..65536`, and `p2p_ring_bf16`
+/// wins above `81920`.
+const LL_AUTO_MAX_W8: usize = 20_480;
 /// Elements per LL launch (bf16 on the wire, 8 per 16-byte line).
 const LL_CAP_FLOATS: usize = 131_072;
 const LL_SLOT_BYTES: usize = LL_CAP_FLOATS * 2;
 /// Triple-buffered: write `seq % 3`, re-arm `(seq + 1) % 3`, peers may still read `(seq - 1) % 3`.
 const LL_BUFS: usize = 3;
 
-/// `nanosleep` between failed LL polls (`TLLM_AR_LL_POLL_NS` overrides). Spinning flat out is
-/// fastest for one decode row, but from ~6K elements the re-reads of not-yet-landed lines flood
-/// PCIe: 8x 4090D one-shot, 10752 f32 48.6 -> 29.4 us and 13312 69.7 -> 35.3 us with 200 ns.
-fn ll_poll_ns(n: usize) -> u32 {
+/// `nanosleep` between failed LL polls (`TLLM_AR_LL_POLL_NS` overrides).
+/// Push mode (`mode == 1`) polls 100% local VRAM/L2 (zero PCIe reads), so `0` ns minimizes latency;
+/// pinned host mode (`mode == 0`) backs off 200 ns from ~6K elems so spinning doesn't flood PCIe.
+fn ll_poll_ns(n: usize, push: bool) -> u32 {
     static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let env = *V.get_or_init(|| std::env::var("TLLM_AR_LL_POLL_NS").ok().and_then(|v| v.parse().ok()));
-    env.unwrap_or(if n < 6144 { 0 } else { 200 })
+    env.unwrap_or(if push || n < 6144 { 0 } else { 200 })
 }
 
 /// LL CTA size (`TLLM_AR_LL_THREADS`, default 256; the kernel is block-size agnostic).
@@ -885,26 +915,23 @@ fn ll_threads() -> u32 {
     })
 }
 
-/// Upper bound on LL CTAs (`TLLM_AR_LL_CTAS`, default 32, max 64). Every CTA spins on peers, so all
-/// must be co-resident; 64 CTAs fit on every supported GPU (>= 64 SMs).
-fn ll_max_ctas() -> u32 {
-    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("TLLM_AR_LL_CTAS").ok().and_then(|v| v.parse().ok()).unwrap_or(32).clamp(1, 64))
+/// Upper bound on LL CTAs (`TLLM_AR_LL_CTAS`, default 8 for peer-VRAM push / 32 for host, max 64).
+/// On A5000 (`w <= 4`), 8 CTAs avoids BAR1 posted-write queue thrashing (`149 us` vs `246 us` at 106K).
+fn ll_max_ctas(push: bool) -> u32 {
+    static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let env = *V.get_or_init(|| std::env::var("TLLM_AR_LL_CTAS").ok().and_then(|v| v.parse().ok()));
+    env.unwrap_or(if push { 8 } else { 32 }).clamp(1, 64)
 }
 
-/// Just the `ll_allreduce_bf16` / `ll_allreduce_2stage_bf16` entries (plus the module header) cut out of the embedded PTX, so each
-/// context JITs a ~800-line module instead of re-loading the whole kernel library. The entry is
-/// self-contained (no `.func` calls), which `ll_kernel_ptx_is_self_contained` checks.
-///
-/// `TLLM_AR_LL_2STAGE_MIN` (elements, default per world) switches the pinned-host transport from
-/// the one-shot to the two-shot kernel; `0` = always two-shot, huge = never.
+/// `TLLM_AR_LL_2STAGE_MIN` (elements, default per world) switches the LL transport from the
+/// one-shot to the two-shot kernel; `0` = always two-shot, huge = never.
 fn ll_2stage_min(world: usize) -> usize {
     static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let env = *V.get_or_init(|| std::env::var("TLLM_AR_LL_2STAGE_MIN").ok().and_then(|v| v.parse().ok()));
     env.unwrap_or(if world <= 4 { LL_2STAGE_MIN_W4 } else { LL_2STAGE_MIN_W8 })
 }
-const LL_2STAGE_MIN_W4: usize = usize::MAX;
-const LL_2STAGE_MIN_W8: usize = usize::MAX;
+const LL_2STAGE_MIN_W4: usize = 4_096;
+const LL_2STAGE_MIN_W8: usize = 12_289;
 
 fn ll_kernel_ptx() -> Option<String> {
     let src = crate::ptx::KERNELS_PTX;
@@ -916,7 +943,7 @@ fn ll_kernel_ptx() -> Option<String> {
             out.push('\n');
         }
     }
-    for entry in ["ll_allreduce_bf16", "ll_allreduce_2stage_bf16"] {
+    for entry in ["ll_allreduce_bf16", "ll_allreduce_2stage_bf16", "p2p_ring_q8", "p2p_ring_bf16"] {
         let start = src.find(&format!(".visible .entry {entry}("))?;
         let body = &src[start..];
         let end = body.find("\n}\n")? + 3;
@@ -928,7 +955,199 @@ fn ll_kernel_ptx() -> Option<String> {
     Some(out)
 }
 
-/// Sentinel-armed line buffers + per-rank step counters for `ll_allreduce_bf16`.
+/// `TLLM_AR_P2P_RING=0|1|auto`: pipelined SM-push P2P Ring Reduce-Scatter + All-Gather
+/// (`p2p_ring_q8` / `p2p_ring_bf16`) for large prefill collectives (`all_reduce_seg`).
+fn ar_p2p_ring_setting() -> &'static str {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("TLLM_AR_P2P_RING").unwrap_or_else(|_| "auto".into()).trim().to_ascii_lowercase())
+}
+
+/// `TLLM_AR_P2P_RING_FMT=auto|q8|bf16`: wire format for `P2pRingShm` (`auto` uses Q8 when
+/// `ar_q8_enabled()` and `n % 32 == 0`, else BF16).
+fn ar_p2p_ring_fmt() -> &'static str {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        std::env::var("TLLM_AR_P2P_RING_FMT").unwrap_or_else(|_| "auto".into()).trim().to_ascii_lowercase()
+    })
+}
+
+/// Explicit override for P2P Ring CTAs (`TLLM_AR_RING_CTAS`, clamped `1..=32`).
+fn p2p_ring_ctas_override() -> Option<u32> {
+    static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_AR_RING_CTAS").ok().and_then(|v| v.parse().ok()).map(|c: u32| c.clamp(1, 32)))
+}
+
+/// Local-VRAM flag poll backoff (`TLLM_AR_RING_POLL_NS`, default 32 ns).
+fn p2p_ring_poll_ns() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_AR_RING_POLL_NS").ok().and_then(|v| v.parse().ok()).unwrap_or(32))
+}
+
+/// Minimum length (f32 elements) for `all_reduce_gpu_spin` to route through `p2p_ring_bf16`
+/// (`TLLM_AR_RING_SPIN_MIN`). Default: `81_920` on `w > 4` (beats pinned-host 2-stage by 1.95x-3.51x
+/// on 8x 4090D and -14% on 8x A6000 for 16-32 user decode), disabled on `w <= 4`.
+fn p2p_ring_spin_min(world: usize) -> usize {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let env = *V.get_or_init(|| std::env::var("TLLM_AR_RING_SPIN_MIN").ok().and_then(|v| v.parse().ok()));
+    env.unwrap_or(if world > 4 { 81_920 } else { usize::MAX })
+}
+
+/// `TLLM_AR_CE_RING=0|1|auto`: copy-engine (`cuMemcpyPeerAsync`) P2P Ring Q8 for `all_reduce_seg`
+/// (reuses `HostAr`'s GPU scratch with zero extra VRAM).
+fn ar_ce_ring_setting() -> &'static str {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("TLLM_AR_CE_RING").unwrap_or_else(|_| "0".into()).trim().to_ascii_lowercase())
+}
+
+/// `TLLM_AR_CE_RING_PUSH=1` (default) pushes to `next` on sender's stream; `0` pulls from `prev`.
+fn ar_ce_ring_push() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_AR_CE_RING_PUSH").map(|v| v != "0").unwrap_or(true))
+}
+
+/// `TLLM_AR_P2P_DIRECT_Q8=1`: direct all-to-all copy-engine P2P Q8 reduce-scatter + all-gather
+/// (benchmark/comparison mode reusing `HostAr`'s GPU scratch).
+fn ar_p2p_direct_q8_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_AR_P2P_DIRECT_Q8").is_ok_and(|v| v == "1"))
+}
+
+/// Per-GPU `4,206,592 B` (~4.01 MiB) VRAM ring buffer for `p2p_ring_q8` / `p2p_ring_bf16`.
+/// Matches `RING_*` constants in `crates/tllm-kernels/src/kernels/ll_allreduce.rs`.
+const P2P_RING_BUF_BYTES: usize = 4_206_592;
+
+/// Pipelined SM-push P2P Ring transport (NCCL Ring-Simple style, zero host RAM bounce).
+/// Ring order follows rank order `0 -> 1 -> ... -> (w - 1) -> 0`, which on dual-NUMA `w = 8`
+/// (`{0..4}` on NUMA 0, `{4..8}` on NUMA 1) crosses UPI on only 2 of 8 edges (`3->4` and `7->0`).
+struct P2pRingShm {
+    dev_allocs: Vec<(Arc<CudaContext>, cu::CUdeviceptr)>,
+    ptrs: [u64; 8],
+    funcs_q8: Vec<cudarc::driver::CudaFunction>,
+    funcs_bf16: Vec<cudarc::driver::CudaFunction>,
+}
+
+// SAFETY: peer-mapped `cuMemAlloc_v2` buffers touched only by stream-ordered `p2p_ring_*` kernels;
+// freed once on `Drop`.
+unsafe impl Send for P2pRingShm {}
+unsafe impl Sync for P2pRingShm {}
+
+impl P2pRingShm {
+    fn allocate(ctxs: &[Arc<CudaContext>]) -> Option<Self> {
+        let w = ctxs.len();
+        let setting = ar_p2p_ring_setting();
+        // `auto` enables SM-push P2P Ring on `w > 4` (dual-NUMA 8-GPU Gen4 boxes where it beats
+        // `host_q8` by 1.5x-2.0x on prefill and 2.0x-3.5x on large-batch decode); on `w <= 4`
+        // (single-NUMA Gen3 A5000), `host_q8` is faster for prefill unless forced with `=1`.
+        let enabled = match setting {
+            "0" | "off" | "false" => false,
+            "1" | "on" | "true" => true,
+            _ => w > 4,
+        };
+        if !enabled || w <= 1 || w > 8 {
+            return None;
+        }
+        let distinct = (0..w).all(|i| (0..i).all(|j| ctxs[i].cu_device() != ctxs[j].cu_device()));
+        if !distinct || !all_pairs_p2p(ctxs) {
+            return None;
+        }
+        let ptx = ll_kernel_ptx()?;
+        let mut funcs_q8 = Vec::with_capacity(w);
+        let mut funcs_bf16 = Vec::with_capacity(w);
+        for ctx in ctxs {
+            let m = ctx.load_module(cudarc::nvrtc::Ptx::from_src(ptx.clone())).ok()?;
+            funcs_q8.push(m.load_function("p2p_ring_q8").ok()?);
+            funcs_bf16.push(m.load_function("p2p_ring_bf16").ok()?);
+        }
+        unsafe {
+            for i in 0..w {
+                if cu::cuCtxSetCurrent(ctxs[i].cu_ctx()) != cu::CUresult::CUDA_SUCCESS {
+                    return None;
+                }
+                for j in 0..w {
+                    if i == j {
+                        continue;
+                    }
+                    let r = cu::cuCtxEnablePeerAccess(ctxs[j].cu_ctx(), 0);
+                    if r != cu::CUresult::CUDA_SUCCESS && r != cu::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED {
+                        return None;
+                    }
+                }
+            }
+            let mut me = Self { dev_allocs: Vec::with_capacity(w), ptrs: [0u64; 8], funcs_q8, funcs_bf16 };
+            for (g, ctx) in ctxs.iter().enumerate() {
+                let mut p: cu::CUdeviceptr = 0;
+                if cu::cuCtxSetCurrent(ctx.cu_ctx()) != cu::CUresult::CUDA_SUCCESS
+                    || cu::cuMemAlloc_v2(&mut p, P2P_RING_BUF_BYTES) != cu::CUresult::CUDA_SUCCESS
+                {
+                    return None;
+                }
+                me.dev_allocs.push((ctx.clone(), p));
+                if cu::cuMemsetD8_v2(p, 0, P2P_RING_BUF_BYTES) != cu::CUresult::CUDA_SUCCESS
+                    || cu::cuCtxSynchronize() != cu::CUresult::CUDA_SUCCESS
+                {
+                    return None;
+                }
+                me.ptrs[g] = p as u64;
+            }
+            tracing::info!(world = w, bytes_per_gpu = P2P_RING_BUF_BYTES, "tp all-reduce: P2P SM-push ring");
+            Some(me)
+        }
+    }
+
+    fn run(&self, g: usize, w: usize, k: &Kernels, own_buf: &mut CudaSlice<f32>, len: u32, use_q8: bool) -> Result<()> {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let n = len as usize;
+        if n == 0 {
+            return Ok(());
+        }
+        let use_q8 = use_q8 && n.is_multiple_of(32);
+        // Medium messages (`<= 524K`) use the minimum CTAs needed for 1 sub-chunk (`2` CTAs on w=8),
+        // avoiding `membar.sys` serialization across 32 CTAs; large prefills use 32 CTAs for full
+        // PCIe Gen4 posted-write concurrency.
+        let ctas = if let Some(c) = p2p_ring_ctas_override() {
+            c
+        } else if n <= 524_288 {
+            let per_seg = n.div_ceil(w);
+            let chunk_elems = if use_q8 { 49_152 } else { 32_768 };
+            per_seg.div_ceil(chunk_elems).clamp(2, 8) as u32
+        } else {
+            32
+        };
+        let max_valid = if use_q8 { (n / 32) / w } else { n.div_ceil(8) / w };
+        let ctas = ctas.min(max_valid.max(1) as u32).clamp(1, 32);
+        let cfg = LaunchConfig { grid_dim: (ctas, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let next = (g + 1) % w;
+        let prev = (g + w - 1) % w;
+        let (own_base, next_base, prev_base) = (self.ptrs[g], self.ptrs[next], self.ptrs[prev]);
+        let (off_u, rank, wu, poll_ns) = (0u32, g as u32, w as u32, p2p_ring_poll_ns());
+        let func = if use_q8 { &self.funcs_q8[g] } else { &self.funcs_bf16[g] };
+        let mut lb = k.stream().launch_builder(func);
+        lb.arg(&mut *own_buf)
+            .arg(&off_u)
+            .arg(&own_base)
+            .arg(&next_base)
+            .arg(&prev_base)
+            .arg(&rank)
+            .arg(&wu)
+            .arg(&len)
+            .arg(&poll_ns);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+}
+
+impl Drop for P2pRingShm {
+    fn drop(&mut self) {
+        for (ctx, p) in self.dev_allocs.drain(..) {
+            unsafe {
+                let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
+                let _ = cu::cuMemFree_v2(p);
+            }
+        }
+    }
+}
+
+/// Sentinel-armed line buffers + per-rank step counters for `ll_allreduce_bf16` and `ll_allreduce_2stage_bf16`.
 struct LlShm {
     /// `0` = pinned host (each rank publishes once, peers read), `1` = push into peer VRAM inboxes.
     mode: u32,
@@ -940,8 +1159,11 @@ struct LlShm {
     /// Per-rank `[seq, finished_ctas, len0, len1, len2]` device counter (graph-replayable).
     seq: Vec<CudaSlice<u32>>,
     host_base: *mut core::ffi::c_void,
-    /// Two-shot pinned-host transport (`ll_allreduce_2stage_bf16`): own buffers + step counter,
-    /// slot = `[partial lines | reduced lines]`.
+    /// Two-shot transport (`ll_allreduce_2stage_bf16`): `mode2 = 0` (pinned host) or `1` (peer VRAM push).
+    mode2: u32,
+    buf_stride2: u64,
+    r_off2: u64,
+    sender_stride2: u64,
     funcs2: Vec<cudarc::driver::CudaFunction>,
     seq2: Vec<CudaSlice<u32>>,
     ptrs2: [[u64; 8]; 8],
@@ -985,18 +1207,27 @@ impl LlShm {
             funcs,
             seq,
             host_base: core::ptr::null_mut(),
+            mode2: 0,
+            buf_stride2: 0,
+            r_off2: 0,
+            sender_stride2: 0,
             funcs2,
             seq2,
             ptrs2: [[0u64; 8]; 8],
             host2: core::ptr::null_mut(),
             dev_allocs: Vec::new(),
         };
-        // Two-shot buffers: `LL_BUFS x w` slots of `2 * LL_SLOT_BYTES`, armed with bf16 -0.0.
-        me.host2 = alloc_mapped_host(ctxs, LL_BUFS * w * 2 * LL_SLOT_BYTES, 2 * LL_SLOT_BYTES, &mut me.ptrs2)?;
-        if want_push && distinct && all_pairs_p2p(ctxs) && me.alloc_push(ctxs) {
+        let can_push = want_push && distinct && all_pairs_p2p(ctxs);
+        if can_push && me.alloc_push(ctxs) {
             tracing::info!(world = w, "tp all-reduce: LL one-shot (peer VRAM push)");
+            if me.alloc_push2(ctxs) {
+                tracing::info!(world = w, "tp all-reduce: LL two-shot (peer VRAM push)");
+            } else {
+                me.alloc_host2(ctxs)?;
+            }
         } else if me.alloc_host(ctxs) {
             tracing::info!(world = w, "tp all-reduce: LL one-shot (pinned host)");
+            me.alloc_host2(ctxs)?;
         } else {
             return None;
         }
@@ -1004,6 +1235,49 @@ impl LlShm {
             s.synchronize().ok()?;
         }
         Some(me)
+    }
+
+    fn alloc_host2(&mut self, ctxs: &[Arc<CudaContext>]) -> Option<()> {
+        let w = ctxs.len();
+        self.host2 = alloc_mapped_host(ctxs, LL_BUFS * w * 2 * LL_SLOT_BYTES, 2 * LL_SLOT_BYTES, &mut self.ptrs2)?;
+        self.mode2 = 0;
+        self.buf_stride2 = (w * 2 * LL_SLOT_BYTES) as u64;
+        self.r_off2 = LL_SLOT_BYTES as u64;
+        self.sender_stride2 = 0;
+        Some(())
+    }
+
+    fn alloc_push2(&mut self, ctxs: &[Arc<CudaContext>]) -> bool {
+        let w = ctxs.len();
+        // Stage-1 inbox per sender holds `ceil(lines / w) <= LL_CAP_FLOATS / 16` lines = `LL_SLOT_BYTES / 2` bytes.
+        let s1_stride = LL_SLOT_BYTES / 2;
+        let r_off = 8 * s1_stride;
+        let buf_stride = r_off + LL_SLOT_BYTES;
+        let bytes = LL_BUFS * buf_stride; // 3 * 1.25 MiB = 3.75 MiB per GPU
+        unsafe {
+            for (q, ctx) in ctxs.iter().enumerate() {
+                let mut p: cu::CUdeviceptr = 0;
+                if cu::cuCtxSetCurrent(ctx.cu_ctx()) != cu::CUresult::CUDA_SUCCESS
+                    || cu::cuMemAlloc_v2(&mut p, bytes) != cu::CUresult::CUDA_SUCCESS
+                {
+                    return false;
+                }
+                self.dev_allocs.push((ctx.clone(), p));
+                if cu::cuMemsetD16_v2(p, 0x8000, bytes / 2) != cu::CUresult::CUDA_SUCCESS
+                    || cu::cuCtxSynchronize() != cu::CUresult::CUDA_SUCCESS
+                {
+                    return false;
+                }
+                for g in 0..w {
+                    self.ptrs2[g][q] = p as u64;
+                }
+            }
+        }
+        self.mode2 = 1;
+        self.buf_stride2 = buf_stride as u64;
+        self.r_off2 = r_off as u64;
+        self.sender_stride2 = s1_stride as u64;
+        true
     }
 
     fn alloc_push(&mut self, ctxs: &[Arc<CudaContext>]) -> bool {
@@ -1070,15 +1344,15 @@ impl LlShm {
     fn run_2stage(&self, g: usize, w: usize, k: &Kernels, own_buf: &mut CudaSlice<f32>, len: u32) -> Result<()> {
         use cudarc::driver::{LaunchConfig, PushKernelArg};
         let total = len as usize;
-        let (buf_stride, r_off) = ((w * 2 * LL_SLOT_BYTES) as u64, LL_SLOT_BYTES as u64);
+        let push = self.mode2 == 1;
         let mut off = 0usize;
         while off < total {
             let chunk = (total - off).min(LL_CAP_FLOATS);
             let lines = chunk.div_ceil(8) as u32;
             let threads = ll_threads();
-            let ctas = lines.div_ceil(threads).clamp(1, ll_max_ctas());
+            let ctas = lines.div_ceil(threads).clamp(1, ll_max_ctas(push));
             let cfg = LaunchConfig { grid_dim: (ctas, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
-            let (off_u, rank, wu, n, poll_ns) = (off as u32, g as u32, w as u32, chunk as u32, ll_poll_ns(chunk));
+            let (off_u, rank, wu, n, poll_ns) = (off as u32, g as u32, w as u32, chunk as u32, ll_poll_ns(chunk, push));
             let p = &self.ptrs2[g];
             let mut lb = k.stream().launch_builder(&self.funcs2[g]);
             lb.arg(&mut *own_buf)
@@ -1095,8 +1369,10 @@ impl LlShm {
                 .arg(&wu)
                 .arg(&n)
                 .arg(&self.seq2[g])
-                .arg(&buf_stride)
-                .arg(&r_off)
+                .arg(&self.buf_stride2)
+                .arg(&self.r_off2)
+                .arg(&self.sender_stride2)
+                .arg(&self.mode2)
                 .arg(&poll_ns);
             unsafe { lb.launch(cfg) }?;
             off += chunk;
@@ -1108,14 +1384,15 @@ impl LlShm {
     fn run(&self, g: usize, w: usize, k: &Kernels, own_buf: &mut CudaSlice<f32>, len: u32) -> Result<()> {
         use cudarc::driver::{LaunchConfig, PushKernelArg};
         let total = len as usize;
+        let push = self.mode == 1;
         let mut off = 0usize;
         while off < total {
             let chunk = (total - off).min(LL_CAP_FLOATS);
             let lines = chunk.div_ceil(8) as u32;
             let threads = ll_threads();
-            let ctas = lines.div_ceil(threads).clamp(1, ll_max_ctas());
+            let ctas = lines.div_ceil(threads).clamp(1, ll_max_ctas(push));
             let cfg = LaunchConfig { grid_dim: (ctas, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
-            let (off_u, rank, wu, n, poll_ns) = (off as u32, g as u32, w as u32, chunk as u32, ll_poll_ns(chunk));
+            let (off_u, rank, wu, n, poll_ns) = (off as u32, g as u32, w as u32, chunk as u32, ll_poll_ns(chunk, push));
             let p = &self.ptrs[g];
             let mut lb = k.stream().launch_builder(&self.funcs[g]);
             lb.arg(&mut *own_buf)
@@ -1244,8 +1521,10 @@ pub struct TpEventBarrier {
     ring_events: Vec<[RawCudaEvent; SHM_RING_SLOTS]>,
     push_p2p: Option<PushP2pShm>,
     shm: Option<PinnedRingShm>,
-    /// NCCL-LL one-shot transport for small messages (`TLLM_AR_LL`).
+    /// NCCL-LL one-shot / two-shot transport for small messages (`TLLM_AR_LL`).
     ll: Option<LlShm>,
+    /// Pipelined SM-push P2P Ring transport for large prefill messages (`TLLM_AR_P2P_RING`).
+    p2p_ring: Option<P2pRingShm>,
     /// Per-rank device ring counter `[seq, finished_ctas]` for the spin all-reduce (graph-replayable).
     spin_seq: Vec<CudaSlice<u32>>,
     /// Every GPU pair supports peer access (P2P copy-engine segmented all-reduce usable).
@@ -1284,6 +1563,7 @@ impl TpEventBarrier {
         let push_p2p = PushP2pShm::allocate(ctxs);
         let shm = PinnedRingShm::allocate(ctxs);
         let ll = LlShm::allocate(ctxs, streams);
+        let p2p_ring = P2pRingShm::allocate(ctxs);
         let spin_seq = streams.iter().map(|s| s.alloc_zeros::<u32>(2)).collect::<Result<Vec<_>, _>>()?;
         for s in streams {
             s.synchronize()?;
@@ -1296,7 +1576,9 @@ impl TpEventBarrier {
             world = w,
             p2p,
             push_p2p = push_p2p.is_some(),
+            p2p_ring = p2p_ring.is_some(),
             ll = ll.as_ref().map(|l| if l.mode == 1 { "push" } else { "host" }).unwrap_or("off"),
+            ll2 = ll.as_ref().map(|l| if l.mode2 == 1 { "push" } else { "host" }).unwrap_or("off"),
             host_ar_cap = host_ar.as_ref().map(|h| h.cap).unwrap_or(0),
             host_hier = host_ar.as_ref().is_some_and(|h| h.hier_hosts.is_some()),
             host_cpu = ar_host_cpu_enabled(),
@@ -1314,6 +1596,7 @@ impl TpEventBarrier {
             push_p2p,
             shm,
             ll,
+            p2p_ring,
             spin_seq,
             p2p,
             host_ar,
@@ -1365,9 +1648,17 @@ impl TpEventBarrier {
         if strat == 4 {
             return None;
         }
+        let ll_forced = matches!(ar_ll_setting(), "1" | "on" | "true");
+        if !ll_forced {
+            if let Some(ring) = self.p2p_ring.as_ref() {
+                if strat != 3 && len as usize >= p2p_ring_spin_min(w) {
+                    let use_q8 = ar_p2p_ring_fmt() == "q8";
+                    return Some(ring.run(g, w, k, own_buf, len, use_q8));
+                }
+            }
+        }
         if let Some(ll) = self.ll.as_ref() {
-            let forced = matches!(ar_ll_setting(), "1" | "on" | "true");
-            if strat != 3 && (forced || len as usize <= ll_max_floats(w)) {
+            if strat != 3 && (ll_forced || len as usize <= ll_max_floats(w)) {
                 if len as usize >= ll_2stage_min(w) {
                     return Some(ll.run_2stage(g, w, k, own_buf, len));
                 }
@@ -1506,6 +1797,26 @@ impl TpEventBarrier {
         let min = Self::seg_min();
         if w <= 1 || min == 0 || n < min {
             return None;
+        }
+        if !ar_p2p_direct_q8_enabled() && ar_ce_ring_setting() != "1" {
+            if let Some(ring) = self.p2p_ring.as_ref() {
+                let use_q8 = match ar_p2p_ring_fmt() {
+                    "bf16" => false,
+                    "q8" => true,
+                    _ => ar_q8_enabled(),
+                };
+                return Some(ring.run(g, w, k, own, len, use_q8));
+            }
+        }
+        if ar_ce_ring_setting() == "1" && self.p2p && n.is_multiple_of(32) {
+            if let Some(ha) = self.host_ar.as_ref() {
+                return Some(self.all_reduce_p2p_ce_ring_q8(ha, g, w, k, s, own, n, barrier));
+            }
+        }
+        if ar_p2p_direct_q8_enabled() && self.p2p && n.is_multiple_of(32) {
+            if let Some(ha) = self.host_ar.as_ref() {
+                return Some(self.all_reduce_p2p_direct_q8(ha, g, w, k, s, own, n, barrier));
+            }
         }
         if let Some(ha) = self.host_ar.as_ref() {
             return Some(self.all_reduce_host(ha, g, w, k, s, own, n, barrier));
@@ -1690,6 +2001,346 @@ impl TpEventBarrier {
                 }
             }
             k.ar_bf16_to_f32(own, off as u32, send, l as u32)?;
+            off += l;
+        }
+        Ok(())
+    }
+
+    /// Copy-engine (`cuMemcpyPeerAsync`) P2P Ring Q8 reduce-scatter + all-gather (`TLLM_AR_CE_RING=1`):
+    /// zero host RAM bounce and zero extra VRAM (reuses `HostAr`'s GPU `send`/`gather[0..2]` slices).
+    /// Supports push (`TLLM_AR_CE_RING_PUSH=1`, default) and pull (`=0`) around `0->1->...->(w-1)->0`.
+    #[allow(clippy::too_many_arguments)]
+    fn all_reduce_p2p_ce_ring_q8(
+        &self,
+        ha: &HostAr,
+        g: usize,
+        w: usize,
+        k: &Kernels,
+        s: &Arc<CudaStream>,
+        own: &mut CudaSlice<f32>,
+        n: usize,
+        barrier: &std::sync::Barrier,
+    ) -> Result<()> {
+        let cap = ha.cap;
+        let mut guard = ha.scratch[g].lock().map_err(|_| anyhow::anyhow!("host all-reduce scratch poisoned"))?;
+        let (send, recv, gather) = &mut *guard;
+        if gather.len() < 2 {
+            return self.all_reduce_host_q8(ha, g, w, k, s, own, n, barrier);
+        }
+        let raw = s.cu_stream();
+        let my_ctx = self.ctxs[g].cu_ctx();
+        let next = (g + 1) % w;
+        let prev = (g + w - 1) % w;
+        let next_ctx = self.ctxs[next].cu_ctx();
+        let prev_ctx = self.ctxs[prev].cu_ctx();
+        let push = ar_ce_ring_push();
+        let ck = |r: cu::CUresult, what: &str| -> Result<()> {
+            if r != cu::CUresult::CUDA_SUCCESS {
+                bail!("p2p ce ring q8 {what} (rank {g}) failed: {r:?}");
+            }
+            Ok(())
+        };
+        unsafe {
+            let _ = cu::cuCtxSetCurrent(my_ctx);
+        }
+        let recv_ptr = {
+            let (p, _g) = recv.device_ptr(s);
+            p
+        };
+        let mut off = 0usize;
+        while off < n {
+            let l = (n - off).min(cap);
+            let seg = host_ar_seg(l, w);
+            let range = |p: usize| ((p * seg).min(l), ((p + 1) * seg).min(l));
+            let ev_at = |step: usize| -> &[RawCudaEvent] {
+                match step % 3 {
+                    0 => &self.ready,
+                    1 => &self.done,
+                    _ => &self.mid,
+                }
+            };
+            let wait_peer = |evs: &[RawCudaEvent], peer: usize| -> Result<()> {
+                let res = unsafe { cu::cuStreamWaitEvent(raw, evs[peer].0, 0) };
+                if res != cu::CUresult::CUDA_SUCCESS {
+                    bail!("ce ring cuStreamWaitEvent(rank {g} <- {peer}) failed: {res:?}");
+                }
+                Ok(())
+            };
+            let rec = |evs: &[RawCudaEvent]| -> Result<()> {
+                let res = unsafe { cu::cuEventRecord(evs[g].0, raw) };
+                if res != cu::CUresult::CUDA_SUCCESS {
+                    bail!("ce ring cuEventRecord(rank {g}) failed: {res:?}");
+                }
+                Ok(())
+            };
+            let peer_gptr = |peer: usize, slot: usize| -> u64 {
+                if slot == 0 {
+                    ha.red_ptrs[peer]
+                } else {
+                    ha.gather1_ptrs[peer]
+                }
+            };
+
+            let mut step = 0usize;
+            if push {
+                // Prologue: quantize initial segment `g` into `send`.
+                let (a0, b0) = range(g);
+                let m0 = b0 - a0;
+                if m0 > 0 {
+                    k.ar_f32_to_q8(send, m0 as u32, own, (off + a0) as u32, m0 as u32)?;
+                }
+                // Reduce-Scatter (`w - 1` hops): push `send` -> `next`'s `gather[step & 1]`,
+                // wait `prev`'s push into `own`'s `gather[step & 1]`, sum -> `send`.
+                for h in 0..(w - 1) {
+                    let s_out = (g + w - h) % w;
+                    let (ao, bo) = range(s_out);
+                    let mo = bo - ao;
+                    let dst_slot = step & 1;
+                    if step >= 2 {
+                        // `ev_at(step - 1)` on `next` was recorded after `next` finished reading `next.gather[dst_slot]` at `step - 2`.
+                        wait_peer(ev_at(step - 1), next)?;
+                    }
+                    if mo > 0 {
+                        let dst = peer_gptr(next, dst_slot);
+                        ck(
+                            unsafe { cu::cuMemcpyPeerAsync(dst, next_ctx, ha.send_ptrs[g], my_ctx, mo + mo / 8, raw) },
+                            "rs push",
+                        )?;
+                    }
+                    rec(ev_at(step))?;
+                    barrier.wait();
+                    wait_peer(ev_at(step), prev)?;
+                    let s_in = (g + w - 1 - h) % w;
+                    let (ai, bi) = range(s_in);
+                    let mi = bi - ai;
+                    if mi > 0 {
+                        k.ar_q8_seg_sum(
+                            own,
+                            (off + ai) as u32,
+                            &gather[dst_slot],
+                            mi as u32,
+                            1,
+                            mi as u32,
+                            send,
+                            0,
+                            mi as u32,
+                        )?;
+                    }
+                    step += 1;
+                }
+                // All-Gather (`w - 1` hops): push `send` (or last received `gather`) -> `next`'s `gather[step & 1]`.
+                for h in 0..(w - 1) {
+                    let s_out = (g + w + 1 - h) % w;
+                    let (ao, bo) = range(s_out);
+                    let mo = bo - ao;
+                    let dst_slot = step & 1;
+                    if step >= 2 {
+                        wait_peer(ev_at(step - 1), next)?;
+                    }
+                    if mo > 0 {
+                        let src_ptr = if h == 0 { ha.send_ptrs[g] } else { peer_gptr(g, (step - 1) & 1) };
+                        let dst = peer_gptr(next, dst_slot);
+                        ck(
+                            unsafe { cu::cuMemcpyPeerAsync(dst, next_ctx, src_ptr, my_ctx, mo + mo / 8, raw) },
+                            "ag push",
+                        )?;
+                    }
+                    rec(ev_at(step))?;
+                    barrier.wait();
+                    wait_peer(ev_at(step), prev)?;
+                    let s_in = (g + w - h) % w;
+                    let (ai, bi) = range(s_in);
+                    let mi = bi - ai;
+                    if mi > 0 {
+                        k.ar_q8_to_f32(own, (off + ai) as u32, &gather[dst_slot], mi as u32, mi as u32)?;
+                    }
+                    step += 1;
+                }
+                // Final fence so next piece's push into `next.gather[0..2]` never races with trailing reads.
+                rec(ev_at(step))?;
+                barrier.wait();
+                wait_peer(ev_at(step), next)?;
+            } else {
+                // Pull mode: rank `g` produces into `gather[step & 1]` and pulls from `prev.gather[step & 1]` into `recv`.
+                let (a0, b0) = range(g);
+                let m0 = b0 - a0;
+                if m0 > 0 {
+                    k.ar_f32_to_q8(&mut gather[0], m0 as u32, own, (off + a0) as u32, m0 as u32)?;
+                }
+                for h in 0..(w - 1) {
+                    rec(ev_at(step))?;
+                    barrier.wait();
+                    wait_peer(ev_at(step), prev)?;
+                    let s_in = (g + w - 1 - h) % w;
+                    let (ai, bi) = range(s_in);
+                    let mi = bi - ai;
+                    let src_slot = step & 1;
+                    let out_slot = (step + 1) & 1;
+                    if step >= 1 {
+                        wait_peer(ev_at(step), next)?;
+                    }
+                    if mi > 0 {
+                        let src = peer_gptr(prev, src_slot);
+                        ck(
+                            unsafe { cu::cuMemcpyPeerAsync(recv_ptr, my_ctx, src, prev_ctx, mi + mi / 8, raw) },
+                            "rs pull",
+                        )?;
+                        k.ar_q8_seg_sum(
+                            own,
+                            (off + ai) as u32,
+                            recv,
+                            mi as u32,
+                            1,
+                            mi as u32,
+                            &mut gather[out_slot],
+                            0,
+                            mi as u32,
+                        )?;
+                    }
+                    step += 1;
+                }
+                for h in 0..(w - 1) {
+                    rec(ev_at(step))?;
+                    barrier.wait();
+                    wait_peer(ev_at(step), prev)?;
+                    let s_in = (g + w - h) % w;
+                    let (ai, bi) = range(s_in);
+                    let mi = bi - ai;
+                    let src_slot = step & 1;
+                    let out_slot = (step + 1) & 1;
+                    if step >= 1 {
+                        wait_peer(ev_at(step), next)?;
+                    }
+                    if mi > 0 {
+                        let src = peer_gptr(prev, src_slot);
+                        let dst = peer_gptr(g, out_slot);
+                        ck(unsafe { cu::cuMemcpyPeerAsync(dst, my_ctx, src, prev_ctx, mi + mi / 8, raw) }, "ag pull")?;
+                        k.ar_q8_to_f32(own, (off + ai) as u32, &gather[out_slot], mi as u32, mi as u32)?;
+                    }
+                    step += 1;
+                }
+                rec(ev_at(step))?;
+                barrier.wait();
+                wait_peer(ev_at(step), next)?;
+            }
+            off += l;
+        }
+        Ok(())
+    }
+
+    /// Direct all-to-all P2P copy-engine Q8 reduce-scatter + all-gather (`TLLM_AR_P2P_DIRECT_Q8=1`):
+    /// skips host RAM by issuing `cuMemcpyPeerAsync` directly between peer `HostAr` GPU scratch buffers.
+    #[allow(clippy::too_many_arguments)]
+    fn all_reduce_p2p_direct_q8(
+        &self,
+        ha: &HostAr,
+        g: usize,
+        w: usize,
+        k: &Kernels,
+        s: &Arc<CudaStream>,
+        own: &mut CudaSlice<f32>,
+        n: usize,
+        barrier: &std::sync::Barrier,
+    ) -> Result<()> {
+        let cap = ha.cap;
+        let mut guard = ha.scratch[g].lock().map_err(|_| anyhow::anyhow!("host all-reduce scratch poisoned"))?;
+        let (send, recv, gather) = &mut *guard;
+        if gather.is_empty() {
+            return self.all_reduce_host_q8(ha, g, w, k, s, own, n, barrier);
+        }
+        let rp = {
+            let (p, _g) = recv.device_ptr(s);
+            p
+        };
+        let raw = s.cu_stream();
+        let my_ctx = self.ctxs[g].cu_ctx();
+        let ck = |r: cu::CUresult, what: &str| -> Result<()> {
+            if r != cu::CUresult::CUDA_SUCCESS {
+                bail!("p2p direct q8 {what} (rank {g}) failed: {r:?}");
+            }
+            Ok(())
+        };
+        unsafe {
+            let _ = cu::cuCtxSetCurrent(my_ctx);
+        }
+        let seg_cap = host_ar_seg(cap, w);
+        let rs = (w - 1) * seg_cap;
+        let mut off = 0usize;
+        while off < n {
+            let l = (n - off).min(cap);
+            let seg = host_ar_seg(l, w);
+            let range = |p: usize| ((p * seg).min(l), ((p + 1) * seg).min(l));
+            k.ar_f32_to_q8(send, l as u32, own, off as u32, l as u32)?;
+            self.record_ready_cur(g, s)?;
+            barrier.wait();
+            self.wait_all_ready_cur(g, s)?;
+            let (a, bnd) = range(g);
+            let m = bnd - a;
+            if m > 0 {
+                let mut j = 0usize;
+                for p in 0..w {
+                    if p == g {
+                        continue;
+                    }
+                    let dq = rp + (j * m) as u64;
+                    let ds = rp + (rs + j * (m / 32) * 4) as u64;
+                    let sq = ha.send_ptrs[p] + a as u64;
+                    let ss = ha.send_ptrs[p] + (l + (a / 32) * 4) as u64;
+                    let pctx = self.ctxs[p].cu_ctx();
+                    ck(unsafe { cu::cuMemcpyPeerAsync(dq, my_ctx, sq, pctx, m, raw) }, "rs q")?;
+                    ck(unsafe { cu::cuMemcpyPeerAsync(ds, my_ctx, ss, pctx, m / 8, raw) }, "rs s")?;
+                    j += 1;
+                }
+                k.ar_q8_seg_sum(
+                    own,
+                    (off + a) as u32,
+                    recv,
+                    rs as u32,
+                    (w - 1) as u32,
+                    m as u32,
+                    &mut gather[0],
+                    0,
+                    m as u32,
+                )?;
+            }
+            self.record_done_cur(g, s)?;
+            barrier.wait();
+            self.wait_all_done_cur(g, s)?;
+            let mut j = 0usize;
+            for p in 0..w {
+                if p == g {
+                    continue;
+                }
+                let (pa, pb) = range(p);
+                if pb > pa {
+                    let mm = pb - pa;
+                    let dst = ha.send_ptrs[g] + (j * q8_packed_stride(seg)) as u64;
+                    let src = ha.red_ptrs[p];
+                    let pctx = self.ctxs[p].cu_ctx();
+                    ck(unsafe { cu::cuMemcpyPeerAsync(dst, my_ctx, src, pctx, mm + mm / 8, raw) }, "ag q8")?;
+                }
+                j += 1;
+            }
+            self.record_mid_cur(g, s)?;
+            barrier.wait();
+            self.wait_all_mid_cur(g, s)?;
+            let mut j = 0usize;
+            for p in 0..w {
+                if p == g {
+                    continue;
+                }
+                let (pa, pb) = range(p);
+                if pb > pa {
+                    let mm = pb - pa;
+                    let off_u16 = (j * q8_packed_stride(seg)) / 2;
+                    let len_u16 = (mm + mm / 8) / 2;
+                    let slice = send.slice(off_u16..off_u16 + len_u16);
+                    // Re-use `gather[0]` on rank g after mid barrier (all peers done reading `red_ptrs[g]`).
+                    s.memcpy_dtod(&slice, &mut gather[0].slice_mut(0..len_u16))?;
+                    k.ar_q8_to_f32(own, (off + pa) as u32, &gather[0], mm as u32, mm as u32)?;
+                }
+                j += 1;
+            }
             off += l;
         }
         Ok(())
@@ -2706,6 +3357,7 @@ mod tests {
         assert!(ptx.trim_end().ends_with('}'));
         assert!(!ptx.contains(".func"), "LL entry must not call helper functions");
         assert!(ptx.contains(".entry ll_allreduce_bf16(") && ptx.contains(".entry ll_allreduce_2stage_bf16("));
+        assert!(ptx.contains(".entry p2p_ring_q8(") && ptx.contains(".entry p2p_ring_bf16("));
         assert!(LL_CAP_FLOATS.is_multiple_of(4) && ll_max_floats(8) <= LL_CAP_FLOATS);
     }
 
