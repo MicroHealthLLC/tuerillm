@@ -379,8 +379,8 @@ jobs:
         with:
           key: macos-arm64
 
-      - name: Build release binary
-        run: cargo build --release -p tuerillm
+      - name: Build release binary (native Metal via tllm-wgpu, no CUDA)
+        run: cargo build --release -p tuerillm --no-default-features --features ptc
 
       - name: Package macOS arm64 release artifacts
         shell: bash
