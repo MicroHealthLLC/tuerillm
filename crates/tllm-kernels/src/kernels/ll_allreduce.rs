@@ -74,6 +74,15 @@ unsafe fn ld_volatile_u32(ptr: *const u32) -> u32 {
     out
 }
 
+/// Back off between failed polls so spinning readers do not flood PCIe / host memory with
+/// re-reads of lines that have not landed yet (`ns = 0` spins flat out).
+#[inline(always)]
+unsafe fn backoff(ns: u32) {
+    if ns != 0 {
+        core::arch::asm!("nanosleep.u32 {r};", r = in(reg32) ns, options(nostack));
+    }
+}
+
 #[inline(always)]
 fn pick(p0: u64, p1: u64, p2: u64, p3: u64, p4: u64, p5: u64, p6: u64, p7: u64, idx: usize) -> u64 {
     match idx {
@@ -127,6 +136,7 @@ fn has_sentinel(v: [u32; 4]) -> bool {
 /// buffer `b`: host (`mode = 0`) rank `q`'s slot is `p_q + b * buf_stride + 16 i`; push (`mode = 1`)
 /// rank `q`'s inbox from sender `s` is `p_q + b * buf_stride + s * sender_stride + 16 i`.
 /// `ctr_u64` points at this rank's `[seq, finished_ctas, len0, len1, len2]` `u32` device counter.
+/// `poll_ns`: `nanosleep` between failed polls.
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn ll_allreduce_bf16(
     own_buf: *mut f32,
@@ -146,6 +156,7 @@ pub unsafe extern "ptx-kernel" fn ll_allreduce_bf16(
     buf_stride: u64,
     sender_stride: u64,
     mode: u32,
+    poll_ns: u32,
 ) {
     let tid = _thread_idx_x() as usize;
     let cta = _block_idx_x() as usize;
@@ -230,6 +241,7 @@ pub unsafe extern "ptx-kernel" fn ll_allreduce_bf16(
                     pick(p0, p1, p2, p3, p4, p5, p6, p7, p) + cur_off + off
                 };
                 while has_sentinel(v[p]) {
+                    backoff(poll_ns);
                     v[p] = ld_volatile_v4(src);
                 }
                 v[p]
@@ -265,6 +277,170 @@ pub unsafe extern "ptx-kernel" fn ll_allreduce_bf16(
             *fin_ptr = 0;
             *ctr.add(2 + b) = n;
             // `u32::MAX` is a multiple of 3, so wrapping there keeps the `seq % 3` cycle intact.
+            *ctr = if seq + 1 == u32::MAX { 0 } else { seq + 1 };
+        }
+    }
+}
+
+/// Two-shot sentinel BF16 all-reduce over pinned host memory (`block = (256, 1, 1)`, any grid,
+/// all CTAs co-resident): the TensorRT-LLM lamport `twoShotAllReduceKernel` shape
+/// (reduce-scatter + all-gather) with data-as-flag polling in both stages. Every rank reads
+/// `2 (w - 1) / w` of the message instead of `w - 1` copies, which on dual-NUMA boxes (where all
+/// ranks' host reads share one memory controller / UPI link) is what bounds the one-shot kernel.
+///
+/// Slot of rank `q` in buffer `b` is `p_q + b * buf_stride`: partial lines at `+ 16 i`, reduced
+/// lines at `+ r_off + 16 i` (only the owner's segment `[q * seg, (q + 1) * seg)` of lines is
+/// written). Own partial is bf16-rounded, the reduced segment travels as bf16 and every rank
+/// (owner included) uses the bf16-rounded sum, so all ranks end bit-identical — the numerics of
+/// `custom_allreduce_2stage_bf16`. `ctr_u64`: `[seq, finished_ctas, len0, len1, len2]`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ll_allreduce_2stage_bf16(
+    own_buf: *mut f32,
+    buf_off: u32,
+    p0: u64,
+    p1: u64,
+    p2: u64,
+    p3: u64,
+    p4: u64,
+    p5: u64,
+    p6: u64,
+    p7: u64,
+    rank: u32,
+    w: u32,
+    n: u32,
+    ctr_u64: u64,
+    buf_stride: u64,
+    r_off: u64,
+    poll_ns: u32,
+) {
+    let tid = _thread_idx_x() as usize;
+    let cta = _block_idx_x() as usize;
+    let n_ctas = _grid_dim_x() as usize;
+    let nthreads = n_ctas * _block_dim_x() as usize;
+    let gtid = cta * _block_dim_x() as usize + tid;
+    let wu = w as usize;
+    let ru = rank as usize;
+    let nu = n as usize;
+    let lines = nu.div_ceil(8);
+    // `max(1)`s let LLVM prove the divisors non-zero (no panic call in the entry).
+    let wd = wu.max(1);
+    let seg = lines.div_ceil(wd).max(1);
+
+    let ctr = ctr_u64 as *mut u32;
+    let seq = ld_volatile_u32(ctr);
+    let b = (seq % 3) as usize;
+    let c = (b + 1) % 3;
+    let stale_lines = (ld_volatile_u32(ctr.add(2 + c)) as usize).div_ceil(8);
+    let stale_seg = stale_lines.div_ceil(wd);
+    let cur_off = (b as u64) * buf_stride;
+    let arm_off = (c as u64) * buf_stride;
+    let buf = own_buf.add(buf_off as usize) as *const f32;
+    let out = own_buf.add(buf_off as usize);
+    let own_base = pick(p0, p1, p2, p3, p4, p5, p6, p7, ru);
+
+    // Phase 0: re-arm buffer `c` — partial lines and this rank's reduced segment.
+    let (sa, sb) = ((ru * stale_seg).min(stale_lines), ((ru + 1) * stale_seg).min(stale_lines));
+    let mut i = gtid;
+    while i < stale_lines {
+        st_volatile_v4(own_base + arm_off + (i * 16) as u64, SENTINEL_LINE);
+        if i >= sa && i < sb {
+            st_volatile_v4(own_base + arm_off + r_off + (i * 16) as u64, SENTINEL_LINE);
+        }
+        i += nthreads;
+    }
+    core::arch::asm!("membar.sys;", options(nostack));
+
+    // Phase 1: publish the bf16 partial (peers only read their own segment of it).
+    let (ma, mb) = ((ru * seg).min(lines), ((ru + 1) * seg).min(lines));
+    let mut i = gtid;
+    while i < lines {
+        if i < ma || i >= mb {
+            st_volatile_v4(own_base + cur_off + (i * 16) as u64, own_line(buf, i, nu));
+        }
+        i += nthreads;
+    }
+
+    // Phase 2: reduce-scatter — sum this rank's segment over all ranks, publish it as bf16.
+    let mut i = ma + gtid;
+    while i < mb {
+        let off = (i * 16) as u64;
+        let mut v = [[0u32; 4]; 8];
+        u8_unroll!(p, wu, {
+            if p != ru {
+                v[p] = ld_volatile_v4(pick(p0, p1, p2, p3, p4, p5, p6, p7, p) + cur_off + off);
+            }
+        });
+        let own = own_line(buf, i, nu);
+        let mut s = [0.0f32; 8];
+        u8_unroll!(p, wu, {
+            let d = if p == ru {
+                own
+            } else {
+                let src = pick(p0, p1, p2, p3, p4, p5, p6, p7, p) + cur_off + off;
+                while has_sentinel(v[p]) {
+                    backoff(poll_ns);
+                    v[p] = ld_volatile_v4(src);
+                }
+                v[p]
+            };
+            u8_unroll!(k, 4, {
+                s[2 * k] += f32::from_bits(d[k] << 16);
+                s[2 * k + 1] += f32::from_bits(d[k] & 0xffff_0000);
+            });
+        });
+        let mut red = [0u32; 4];
+        u8_unroll!(k, 4, {
+            red[k] = bf16_wire(s[2 * k]) | (bf16_wire(s[2 * k + 1]) << 16);
+        });
+        st_volatile_v4(own_base + cur_off + r_off + off, red);
+        let e = i * 8;
+        u8_unroll!(k, 4, {
+            if e + 2 * k < nu {
+                *out.add(e + 2 * k) = f32::from_bits(red[k] << 16);
+            }
+            if e + 2 * k + 1 < nu {
+                *out.add(e + 2 * k + 1) = f32::from_bits(red[k] & 0xffff_0000);
+            }
+        });
+        i += nthreads;
+    }
+
+    // Phase 3: all-gather — poll each other segment's reduced lines from its owner.
+    let mut i = gtid;
+    while i < lines {
+        if i < ma || i >= mb {
+            let src = pick(p0, p1, p2, p3, p4, p5, p6, p7, i / seg) + cur_off + r_off + (i * 16) as u64;
+            let mut d = ld_volatile_v4(src);
+            while has_sentinel(d) {
+                backoff(poll_ns);
+                d = ld_volatile_v4(src);
+            }
+            let e = i * 8;
+            u8_unroll!(k, 4, {
+                if e + 2 * k < nu {
+                    *out.add(e + 2 * k) = f32::from_bits(d[k] << 16);
+                }
+                if e + 2 * k + 1 < nu {
+                    *out.add(e + 2 * k + 1) = f32::from_bits(d[k] & 0xffff_0000);
+                }
+            });
+        }
+        i += nthreads;
+    }
+
+    _syncthreads();
+    if tid == 0 {
+        let fin_ptr = ctr.add(1);
+        let old: u32;
+        core::arch::asm!(
+            "atom.add.u32 {old}, [{ptr}], 1;",
+            old = out(reg32) old,
+            ptr = in(reg64) fin_ptr,
+            options(nostack),
+        );
+        if old as usize == n_ctas - 1 {
+            *fin_ptr = 0;
+            *ctr.add(2 + b) = n;
             *ctr = if seq + 1 == u32::MAX { 0 } else { seq + 1 };
         }
     }
