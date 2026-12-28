@@ -133,12 +133,62 @@ const fn w8t_smem(rows: u32, toks: u32, stages: u32) -> u32 {
     stages * (rows + toks) * 88
 }
 
+/// Dynamic shared memory for the all-consumer 8-warp (2 CTAs/SM) W8A8 prefill GEMMs (all `<= 43.5 KiB`!).
+const W8AC_SMEM_Q8_64: u32 = 2 * (128 + 64) * 80 + 13_824; // 44,544 B (43.5 KiB)
+const W8AC_SMEM_MX_64: u32 = 2 * (128 * 48 + 64 * 80) + 13_824; // 36,352 B (35.5 KiB)
+const W8AC_SMEM_Q8_32: u32 = 2 * (128 + 32) * 80 + 11_520; // 37,120 B (36.25 KiB)
+const W8AC_SMEM_MX_32: u32 = 2 * (128 * 48 + 32 * 80) + 11_520; // 28,928 B (28.25 KiB)
+/// Dynamic shared memory for 1-barrier 2-stage `cp.async.cg` Split-ActQ8 MoE all-consumer 8-warp
+/// (2 CTAs/SM) GEMMs (`2 × comp + 2 × warp-private raw_A`, all `<= 47.0 KiB`!).
+const W8AC_SPLIT_SMEM_Q8_64: u32 = 2 * 13_824 + 2 * 128 * 80; // 48,128 B (47.0 KiB)
+const W8AC_SPLIT_SMEM_MX_64: u32 = 2 * 13_824 + 2 * 128 * 48; // 39,936 B (39.0 KiB)
+const W8AC_SPLIT_SMEM_Q8_32: u32 = 2 * 11_520 + 2 * 128 * 80; // 43,520 B (42.5 KiB)
+const W8AC_SPLIT_SMEM_MX_32: u32 = 2 * 11_520 + 2 * 128 * 48; // 35,328 B (34.5 KiB)
+
+/// Upgraded W8A8 prefill & MoE GEMM kernels (`w8a8_tiled.rs`).
+struct W8a8AcKernels {
+    dense_ws_q8_128: CudaFunction,
+    dense_ws_mx_128: CudaFunction,
+    dense_q8_64: CudaFunction,
+    dense_mx_64: CudaFunction,
+    dense_q8_32: CudaFunction,
+    dense_mx_32: CudaFunction,
+    moe_q8_64: CudaFunction,
+    moe_mx_64: CudaFunction,
+    moe_q8_32: CudaFunction,
+    moe_mx_32: CudaFunction,
+    moe_build_tiles_64: CudaFunction,
+    quantize_split_q8: CudaFunction,
+    moe_act_quant_split_q8_dev: CudaFunction,
+}
+
+fn patch_launch_bounds(ptx: &mut String, entry: &str, maxntid: u32, minctas: u32) {
+    let key = format!(".visible .entry {entry}(");
+    if let Some(p) = ptx.find(&key) {
+        if let Some(close) = ptx[p..].find("\n)").map(|q| p + q + 2) {
+            if let Some(eol) = ptx[close..].find('\n').map(|e| close + e + 1) {
+                if !ptx[eol..].starts_with(".maxntid") {
+                    ptx.insert_str(eol, &format!(".maxntid {maxntid}, 1, 1\n.minnctapersm {minctas}\n"));
+                }
+            }
+        }
+    }
+}
+
 /// Every compiled smem-staged W8A8 tile, in kernel-handle order.
 pub const W8A8_TILED: [W8a8TiledTile; 3] = [
     W8a8TiledTile { name: "gemm_w8a8_tiled_128x128", rows: 128, toks: 128, smem: w8t_smem(128, 128, 4), threads: 512 },
     W8a8TiledTile { name: "gemm_w8a8_tiled_128x64", rows: 128, toks: 64, smem: w8t_smem(128, 64, 4), threads: 512 },
     W8a8TiledTile { name: "gemm_w8a8_tiled_128x32", rows: 128, toks: 32, smem: w8t_smem(128, 32, 4), threads: 512 },
 ];
+
+/// Persistent activation storage inside [`MoePrefillScratch`]: Split-ActQ8 (10% smaller than
+/// 40B `ActQ8`, 16B-aligned for direct `cp.async.cg`) for the all-consumer path, or packed 40B
+/// `ActQ8` for the legacy fallback (`TLLM_W8A8_AC=0`).
+enum MoeActScratch {
+    Split { zq_qs: CudaSlice<u8>, zq_sc: CudaSlice<f32>, iq_qs: CudaSlice<u8>, iq_sc: CudaSlice<f32> },
+    Packed { zq: CudaSlice<u8>, iq: CudaSlice<u8> },
+}
 
 /// Persistent per-GPU scratch for [`Kernels::moe_prefill_w8a8`] (`0` `cuMemAlloc`s after first call).
 struct MoePrefillScratch {
@@ -149,13 +199,13 @@ struct MoePrefillScratch {
     exp_ff: usize,
     has_gate: bool,
     need_ypair: bool,
-    zq: CudaSlice<u8>,
+    use_split: bool,
+    act: MoeActScratch,
     sorted: CudaSlice<u32>,
     tiles: CudaSlice<u32>,
     n_local: CudaSlice<u32>,
     ubuf: CudaSlice<f32>,
     gbuf: Option<CudaSlice<f32>>,
-    iq: CudaSlice<u8>,
     ypair: Option<CudaSlice<f32>>,
 }
 
@@ -277,6 +327,8 @@ pub struct Kernels {
     w8a8: Option<[CudaFunction; W8A8_TILES.len()]>,
     /// Smem-staged W8A8 prefill GEMMs (`sm_80+`), indexed by [`W8a8TiledTile`].
     w8a8_tiled: Option<[CudaFunction; W8A8_TILED.len()]>,
+    /// All-consumer 8-warp (2 CTAs/SM) W8A8 prefill & MoE GEMMs (`sm_80+`, `TLLM_W8A8_AC=0` off).
+    w8a8_ac: Option<W8a8AcKernels>,
     /// Streaming multiprocessors on the device (tiled-W8A8 wave accounting).
     num_sms: u32,
     /// Growable `ActQ8` scratch for [`Self::gemm_w8a8`] (pre-sized for `m <= 64` decode so the
@@ -384,7 +436,23 @@ impl Kernels {
         // the sm_80 module. On Turing we skip it entirely and fall back cleanly.
         let (cc_major, _cc_minor) = ctx.compute_capability().unwrap_or((0, 0));
         let m80: Option<Arc<CudaModule>> = if cc_major >= 8 {
-            ctx.load_module(Ptx::from_src(KERNELS_PTX_SM80))
+            let mut ptx_sm80 = KERNELS_PTX_SM80.to_string();
+            for entry in ["gemm_w8a8_ws_q8_128x128", "gemm_w8a8_ws_mx_128x128"] {
+                patch_launch_bounds(&mut ptx_sm80, entry, 512, 1);
+            }
+            for entry in [
+                "gemm_w8a8_ac_q8_128x64",
+                "gemm_w8a8_ac_mx_128x64",
+                "gemm_w8a8_ac_q8_128x32",
+                "gemm_w8a8_ac_mx_128x32",
+                "moe_w8a8_ac_split_q8_128x64",
+                "moe_w8a8_ac_split_mx_128x64",
+                "moe_w8a8_ac_split_q8_128x32",
+                "moe_w8a8_ac_split_mx_128x32",
+            ] {
+                patch_launch_bounds(&mut ptx_sm80, entry, 256, 2);
+            }
+            ctx.load_module(Ptx::from_src(ptx_sm80))
                 .map_err(|e| tracing::warn!("sm_80 PTX module failed to load ({e}); tensor-core kernels disabled"))
                 .ok()
         } else {
@@ -458,6 +526,45 @@ impl Kernels {
                     })
                     .collect();
                 v.and_then(|v| v.try_into().ok())
+            }
+            _ => None,
+        };
+        let w8a8_ac: Option<W8a8AcKernels> = match (&m80, &w8a8) {
+            (Some(m80), Some(_))
+                if !std::env::var("TLLM_W8A8_AC").is_ok_and(|v| v == "0" || v == "off")
+                    && !std::env::var("TLLM_W8A8_TILED").is_ok_and(|v| v == "0" || v == "off") =>
+            {
+                (|| {
+                    let dense_ws_q8_128 = m80.load_function("gemm_w8a8_ws_q8_128x128").ok()?;
+                    dense_ws_q8_128
+                        .set_attribute(
+                            cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            w8t_smem(128, 128, 4) as i32,
+                        )
+                        .ok()?;
+                    let dense_ws_mx_128 = m80.load_function("gemm_w8a8_ws_mx_128x128").ok()?;
+                    dense_ws_mx_128
+                        .set_attribute(
+                            cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            w8t_smem(128, 128, 4) as i32,
+                        )
+                        .ok()?;
+                    Some(W8a8AcKernels {
+                        dense_ws_q8_128,
+                        dense_ws_mx_128,
+                        dense_q8_64: m80.load_function("gemm_w8a8_ac_q8_128x64").ok()?,
+                        dense_mx_64: m80.load_function("gemm_w8a8_ac_mx_128x64").ok()?,
+                        dense_q8_32: m80.load_function("gemm_w8a8_ac_q8_128x32").ok()?,
+                        dense_mx_32: m80.load_function("gemm_w8a8_ac_mx_128x32").ok()?,
+                        moe_q8_64: m80.load_function("moe_w8a8_ac_split_q8_128x64").ok()?,
+                        moe_mx_64: m80.load_function("moe_w8a8_ac_split_mx_128x64").ok()?,
+                        moe_q8_32: m80.load_function("moe_w8a8_ac_split_q8_128x32").ok()?,
+                        moe_mx_32: m80.load_function("moe_w8a8_ac_split_mx_128x32").ok()?,
+                        moe_build_tiles_64: m80.load_function("moe_build_tiles_64_u32").ok()?,
+                        quantize_split_q8: m80.load_function("quantize_split_q8_f32").ok()?,
+                        moe_act_quant_split_q8_dev: m80.load_function("moe_act_quant_split_q8_dev_f32").ok()?,
+                    })
+                })()
             }
             _ => None,
         };
@@ -578,6 +685,7 @@ impl Kernels {
             gemm_int8_mma_tiled,
             w8a8,
             w8a8_tiled,
+            w8a8_ac,
             num_sms,
             act_w8a8,
             up_w8a8,
@@ -1173,10 +1281,130 @@ impl Kernels {
         n_out: u32,
         ty: tllm_gguf::GgmlType,
     ) -> Result<()> {
+        if let Some(bn) = self.w8a8_ac_pick(m, n_in, n_out) {
+            return self.gemm_w8a8_ac_act(y, w, x_act, m, n_in, n_out, ty, bn);
+        }
         if let Some(t) = self.w8a8_tiled_pick(m, n_in, n_out) {
             return self.gemm_w8a8_tiled_act(y, w, x_act, m, n_in, n_out, ty, t);
         }
         self.gemm_w8a8_act(y, w, x_act, m, n_in, n_out, ty, self.w8a8_pick_tile(m, n_out))
+    }
+
+    /// `(name, registers/thread, local_bytes, resident CTAs/SM)` of each loaded upgraded W8A8 kernel.
+    pub fn w8a8_ac_info(&self) -> Vec<(&'static str, i32, i32, u32)> {
+        let Some(ac) = &self.w8a8_ac else { return Vec::new() };
+        let items: [(&'static str, &CudaFunction, u32, u32); 10] = [
+            ("gemm_w8a8_ws_q8_128x128", &ac.dense_ws_q8_128, 512, w8t_smem(128, 128, 4)),
+            ("gemm_w8a8_ws_mx_128x128", &ac.dense_ws_mx_128, 512, w8t_smem(128, 128, 4)),
+            ("gemm_w8a8_ac_q8_128x64", &ac.dense_q8_64, 256, W8AC_SMEM_Q8_64),
+            ("gemm_w8a8_ac_mx_128x64", &ac.dense_mx_64, 256, W8AC_SMEM_MX_64),
+            ("gemm_w8a8_ac_q8_128x32", &ac.dense_q8_32, 256, W8AC_SMEM_Q8_32),
+            ("gemm_w8a8_ac_mx_128x32", &ac.dense_mx_32, 256, W8AC_SMEM_MX_32),
+            ("moe_w8a8_ac_split_q8_128x64", &ac.moe_q8_64, 256, W8AC_SPLIT_SMEM_Q8_64),
+            ("moe_w8a8_ac_split_mx_128x64", &ac.moe_mx_64, 256, W8AC_SPLIT_SMEM_MX_64),
+            ("moe_w8a8_ac_split_q8_128x32", &ac.moe_q8_32, 256, W8AC_SPLIT_SMEM_Q8_32),
+            ("moe_w8a8_ac_split_mx_128x32", &ac.moe_mx_32, 256, W8AC_SPLIT_SMEM_MX_32),
+        ];
+        items
+            .iter()
+            .map(|&(name, f, thr, smem)| {
+                let regs = f.num_regs().unwrap_or(-1);
+                let loc = f.local_size_bytes().unwrap_or(0);
+                let occ = f.occupancy_max_active_blocks_per_multiprocessor(thr, smem as usize, None).unwrap_or(0);
+                (name, regs, loc, occ)
+            })
+            .collect()
+    }
+
+    /// Pick the upgraded W8A8 prefill tile (`128` = `ws_128x128`, `64` = `ac_128x64`, `32` = `ac_128x32`),
+    /// or `None` to fall back.
+    pub fn w8a8_ac_pick(&self, m: u32, n_in: u32, n_out: u32) -> Option<u32> {
+        self.w8a8_ac.as_ref()?;
+        if !n_in.is_multiple_of(64) || m < W8A8_TILED_MIN_M {
+            return None;
+        }
+        // Guard `u32` byte offsets used inside the precomputed producer descriptors.
+        let nblk = (n_in as u64) >> 5;
+        if (m as u64).saturating_mul(nblk * 40) > u32::MAX as u64
+            || (n_out as u64).saturating_mul(nblk * 34) > u32::MAX as u64
+        {
+            return None;
+        }
+        // Respect explicit legacy tile override for A/B debugging.
+        if std::env::var("TLLM_W8A8_TILED_TILE").is_ok() {
+            return None;
+        }
+        if let Some(bn) = std::env::var("TLLM_W8A8_AC_TILE").ok().and_then(|v| v.parse::<u32>().ok()) {
+            return Some(if bn >= 128 {
+                128
+            } else if bn <= 32 {
+                32
+            } else {
+                64
+            });
+        }
+        let ctas = |bn: u32| n_out.div_ceil(128) * m.div_ceil(bn);
+        if m >= 128 && ctas(128) >= self.num_sms {
+            return Some(128);
+        }
+        if m <= 48 {
+            let c32 = ctas(32);
+            return (2 * c32 >= self.num_sms).then_some(32);
+        }
+        let c64 = ctas(64);
+        if 2 * c64 >= self.num_sms {
+            return Some(64);
+        }
+        let c32 = ctas(32);
+        (2 * c32 >= self.num_sms).then_some(32)
+    }
+
+    /// Upgraded W8A8 prefill GEMM on `ActQ8` activations (`bn` = `128`, `64`, or `32`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_w8a8_ac_act(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x_act: &CudaSlice<u8>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+        ty: tllm_gguf::GgmlType,
+        bn: u32,
+    ) -> Result<()> {
+        let ac = self.w8a8_ac.as_ref().context("upgraded W8A8 GEMM unavailable")?;
+        anyhow::ensure!(n_in.is_multiple_of(64), "upgraded W8A8 GEMM needs n_in % 64 == 0 (got {n_in})");
+        let is_mx = match ty {
+            tllm_gguf::GgmlType::Q8_0 => false,
+            tllm_gguf::GgmlType::MXFP4 => true,
+            _ => anyhow::bail!("upgraded W8A8 GEMM supports Q8_0 / MXFP4 only (got {ty:?})"),
+        };
+        let (func, thr, smem, rows, toks) = if bn >= 128 {
+            if is_mx {
+                (&ac.dense_ws_mx_128, 512u32, w8t_smem(128, 128, 4), 128u32, 128u32)
+            } else {
+                (&ac.dense_ws_q8_128, 512u32, w8t_smem(128, 128, 4), 128u32, 128u32)
+            }
+        } else if bn <= 32 {
+            if is_mx {
+                (&ac.dense_mx_32, 256u32, W8AC_SMEM_MX_32, 128u32, 32u32)
+            } else {
+                (&ac.dense_q8_32, 256u32, W8AC_SMEM_Q8_32, 128u32, 32u32)
+            }
+        } else if is_mx {
+            (&ac.dense_mx_64, 256u32, W8AC_SMEM_MX_64, 128u32, 64u32)
+        } else {
+            (&ac.dense_q8_64, 256u32, W8AC_SMEM_Q8_64, 128u32, 64u32)
+        };
+        let cfg = LaunchConfig {
+            grid_dim: (m.div_ceil(toks), n_out.div_ceil(rows), 1),
+            block_dim: (thr, 1, 1),
+            shared_mem_bytes: smem,
+        };
+        let mut lb = self.stream.launch_builder(func);
+        lb.arg(y).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out);
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
     }
 
     /// `(name, registers/thread, resident CTAs/SM)` of each loaded smem-staged W8A8 kernel.
@@ -4509,7 +4737,27 @@ impl Kernels {
         let sl = t_n.min(SLICE);
         let max_pairs = sl * top_k;
         let max_tiles = (max_pairs.div_ceil(32) + exp_cnt as usize) as u32;
-        let use_tiled = self.moe_w8a8_tiled.is_some() && exp_in.is_multiple_of(64) && exp_ff.is_multiple_of(64);
+        let use_ac = self.w8a8_ac.is_some()
+            && self.moe_w8a8_tiled.is_some()
+            && exp_in.is_multiple_of(64)
+            && exp_ff.is_multiple_of(64);
+        let use_tiled =
+            use_ac || (self.moe_w8a8_tiled.is_some() && exp_in.is_multiple_of(64) && exp_ff.is_multiple_of(64));
+        let ac_tile_n: u32 = if use_ac {
+            if let Some(bn) = std::env::var("TLLM_MOE_W8A8_AC_TILE").ok().and_then(|v| v.parse::<u32>().ok()) {
+                if bn <= 32 {
+                    32
+                } else {
+                    64
+                }
+            } else if sl >= 1024 {
+                64
+            } else {
+                32
+            }
+        } else {
+            32
+        };
         let has_gate = gate_ptrs.is_some();
         let need_ypair = !use_tiled;
 
@@ -4523,6 +4771,7 @@ impl Kernels {
                     || sc.exp_ff < exp_ff
                     || (!sc.has_gate && has_gate)
                     || (!sc.need_ypair && need_ypair)
+                    || sc.use_split != use_ac
             }
             None => true,
         };
@@ -4530,6 +4779,19 @@ impl Kernels {
             let alloc_sl = sl.max(SLICE);
             let alloc_pairs = alloc_sl * top_k;
             let alloc_tiles = (alloc_pairs.div_ceil(32) + exp_cnt as usize) as u32;
+            let act = if use_ac {
+                MoeActScratch::Split {
+                    zq_qs: s.alloc_zeros::<u8>(alloc_sl * exp_in)?,
+                    zq_sc: s.alloc_zeros::<f32>(alloc_sl * (exp_in / 32))?,
+                    iq_qs: s.alloc_zeros::<u8>(alloc_pairs * exp_ff)?,
+                    iq_sc: s.alloc_zeros::<f32>(alloc_pairs * (exp_ff / 32))?,
+                }
+            } else {
+                MoeActScratch::Packed {
+                    zq: s.alloc_zeros::<u8>(alloc_sl * exp_in / 32 * 40)?,
+                    iq: s.alloc_zeros::<u8>(alloc_pairs * exp_ff / 32 * 40)?,
+                }
+            };
             *guard = Some(MoePrefillScratch {
                 max_sl: alloc_sl,
                 max_pairs: alloc_pairs,
@@ -4538,13 +4800,13 @@ impl Kernels {
                 exp_ff,
                 has_gate,
                 need_ypair,
-                zq: s.alloc_zeros::<u8>(alloc_sl * exp_in / 32 * 40)?,
+                use_split: use_ac,
+                act,
                 sorted: s.alloc_zeros::<u32>(alloc_pairs)?,
                 tiles: s.alloc_zeros::<u32>(3 * alloc_tiles as usize)?,
                 n_local: s.alloc_zeros::<u32>(1)?,
                 ubuf: s.alloc_zeros::<f32>(alloc_pairs * exp_ff)?,
                 gbuf: if has_gate { Some(s.alloc_zeros::<f32>(alloc_pairs * exp_ff)?) } else { None },
-                iq: s.alloc_zeros::<u8>(alloc_pairs * exp_ff / 32 * 40)?,
                 ypair: if need_ypair { Some(s.alloc_zeros::<f32>(alloc_pairs * exp_in)?) } else { None },
             });
         }
@@ -4558,7 +4820,7 @@ impl Kernels {
         while t0 < t_n {
             let cnt = (t_n - t0).min(SLICE);
             let n_pairs = (cnt * top_k) as u32;
-            let cur_tiles = (n_pairs.div_ceil(32) + exp_cnt).min(sc.max_tiles);
+            let cur_tiles = (n_pairs.div_ceil(ac_tile_n) + exp_cnt).min(sc.max_tiles);
             let ids_v = top_ids.slice(t0 * top_k..(t0 + cnt) * top_k);
             let w_v = top_w.slice(t0 * top_k..(t0 + cnt) * top_k);
             let z_v = z.slice(t0 * exp_in..(t0 + cnt) * exp_in);
@@ -4568,12 +4830,14 @@ impl Kernels {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut lb_q = s.launch_builder(&self.quantize_act_q8);
-            lb_q.arg(&mut sc.zq).arg(&z_v).arg(&zq_blks);
-            unsafe { lb_q.launch(q_cfg) }?;
 
             let cfg_b = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
-            let mut lb = s.launch_builder(&self.moe_build_tiles);
+            let build_fn = if use_ac && ac_tile_n == 64 {
+                &self.w8a8_ac.as_ref().unwrap().moe_build_tiles_64
+            } else {
+                &self.moe_build_tiles
+            };
+            let mut lb = s.launch_builder(build_fn);
             lb.arg(&mut sc.sorted)
                 .arg(&mut sc.tiles)
                 .arg(&mut sc.n_local)
@@ -4584,7 +4848,130 @@ impl Kernels {
                 .arg(&cur_tiles);
             unsafe { lb.launch(cfg_b) }?;
 
-            if use_tiled {
+            if use_ac {
+                let ac = self.w8a8_ac.as_ref().unwrap();
+                let MoeActScratch::Split { zq_qs, zq_sc, iq_qs, iq_sc } = &mut sc.act else {
+                    unreachable!("use_ac allocates Split scratch")
+                };
+                {
+                    let mut lb_q = s.launch_builder(&ac.quantize_split_q8);
+                    lb_q.arg(&mut *zq_qs).arg(&mut *zq_sc).arg(&z_v).arg(&zq_blks);
+                    unsafe { lb_q.launch(q_cfg) }?;
+                }
+                let pick_fn = |ty: tllm_gguf::GgmlType| -> (&CudaFunction, u32) {
+                    let is_mx = ty == tllm_gguf::GgmlType::MXFP4;
+                    if ac_tile_n == 64 {
+                        if is_mx {
+                            (&ac.moe_mx_64, W8AC_SPLIT_SMEM_MX_64)
+                        } else {
+                            (&ac.moe_q8_64, W8AC_SPLIT_SMEM_Q8_64)
+                        }
+                    } else if is_mx {
+                        (&ac.moe_mx_32, W8AC_SPLIT_SMEM_MX_32)
+                    } else {
+                        (&ac.moe_q8_32, W8AC_SPLIT_SMEM_Q8_32)
+                    }
+                };
+                {
+                    let (fn_up, smem_up) = pick_fn(tys.0);
+                    let cfg_up = LaunchConfig {
+                        grid_dim: (ef.div_ceil(128), cur_tiles, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: smem_up,
+                    };
+                    let mut lb = s.launch_builder(fn_up);
+                    lb.arg(&mut sc.ubuf)
+                        .arg(up_ptrs)
+                        .arg(&*zq_qs)
+                        .arg(&*zq_sc)
+                        .arg(&sc.sorted)
+                        .arg(&sc.tiles)
+                        .arg(&null_u64)
+                        .arg(&ei)
+                        .arg(&ef)
+                        .arg(&tk)
+                        .arg(&0u32);
+                    unsafe { lb.launch(cfg_up) }?;
+                }
+                let aq_cfg = LaunchConfig {
+                    grid_dim: ((ef / 32).div_ceil(8).max(1), n_pairs.clamp(1, 2048), 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                if let (Some(gp), Some(gb)) = (gate_ptrs, sc.gbuf.as_mut()) {
+                    {
+                        let (fn_g, smem_g) = pick_fn(tys.1);
+                        let cfg_g = LaunchConfig {
+                            grid_dim: (ef.div_ceil(128), cur_tiles, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: smem_g,
+                        };
+                        let mut lb = s.launch_builder(fn_g);
+                        lb.arg(&mut *gb)
+                            .arg(gp)
+                            .arg(&*zq_qs)
+                            .arg(&*zq_sc)
+                            .arg(&sc.sorted)
+                            .arg(&sc.tiles)
+                            .arg(&null_u64)
+                            .arg(&ei)
+                            .arg(&ef)
+                            .arg(&tk)
+                            .arg(&0u32);
+                        unsafe { lb.launch(cfg_g) }?;
+                    }
+                    let mut lb = s.launch_builder(&ac.moe_act_quant_split_q8_dev);
+                    lb.arg(&mut *iq_qs)
+                        .arg(&mut *iq_sc)
+                        .arg(&*gb)
+                        .arg(&sc.ubuf)
+                        .arg(&sc.n_local)
+                        .arg(&ef)
+                        .arg(&act_kind)
+                        .arg(&clamp);
+                    unsafe { lb.launch(aq_cfg) }?;
+                } else {
+                    let mut lb = s.launch_builder(&ac.moe_act_quant_split_q8_dev);
+                    lb.arg(&mut *iq_qs)
+                        .arg(&mut *iq_sc)
+                        .arg(&sc.ubuf)
+                        .arg(&null_u64)
+                        .arg(&sc.n_local)
+                        .arg(&ef)
+                        .arg(&act_kind)
+                        .arg(&clamp);
+                    unsafe { lb.launch(aq_cfg) }?;
+                }
+
+                let mut out_v = out.slice_mut(t0 * exp_in..(t0 + cnt) * exp_in);
+                let (fn_dn, smem_dn) = pick_fn(tys.2);
+                let cfg_dn = LaunchConfig {
+                    grid_dim: (ei.div_ceil(128), cur_tiles, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: smem_dn,
+                };
+                let mut lb = s.launch_builder(fn_dn);
+                lb.arg(&mut out_v)
+                    .arg(down_ptrs)
+                    .arg(&*iq_qs)
+                    .arg(&*iq_sc)
+                    .arg(&sc.sorted)
+                    .arg(&sc.tiles)
+                    .arg(&w_v)
+                    .arg(&ef)
+                    .arg(&ei)
+                    .arg(&tk)
+                    .arg(&1u32);
+                unsafe { lb.launch(cfg_dn) }?;
+            } else if use_tiled {
+                let MoeActScratch::Packed { zq, iq } = &mut sc.act else {
+                    unreachable!("!use_ac allocates Packed scratch")
+                };
+                {
+                    let mut lb_q = s.launch_builder(&self.quantize_act_q8);
+                    lb_q.arg(&mut *zq).arg(&z_v).arg(&zq_blks);
+                    unsafe { lb_q.launch(q_cfg) }?;
+                }
                 let fn_t = self.moe_w8a8_tiled.as_ref().unwrap();
                 let smem = w8t_smem(128, 32, 4);
                 let cfg_up = LaunchConfig {
@@ -4596,7 +4983,7 @@ impl Kernels {
                     let mut lb = s.launch_builder(fn_t);
                     lb.arg(&mut sc.ubuf)
                         .arg(up_ptrs)
-                        .arg(&sc.zq)
+                        .arg(&*zq)
                         .arg(&sc.sorted)
                         .arg(&sc.tiles)
                         .arg(&null_u64)
@@ -4617,7 +5004,7 @@ impl Kernels {
                         let mut lb = s.launch_builder(fn_t);
                         lb.arg(&mut *gb)
                             .arg(gp)
-                            .arg(&sc.zq)
+                            .arg(&*zq)
                             .arg(&sc.sorted)
                             .arg(&sc.tiles)
                             .arg(&null_u64)
@@ -4629,17 +5016,11 @@ impl Kernels {
                         unsafe { lb.launch(cfg_up) }?;
                     }
                     let mut lb = s.launch_builder(&self.moe_act_quant_q8_dev);
-                    lb.arg(&mut sc.iq).arg(&*gb).arg(&sc.ubuf).arg(&sc.n_local).arg(&ef).arg(&act_kind).arg(&clamp);
+                    lb.arg(&mut *iq).arg(&*gb).arg(&sc.ubuf).arg(&sc.n_local).arg(&ef).arg(&act_kind).arg(&clamp);
                     unsafe { lb.launch(aq_cfg) }?;
                 } else {
                     let mut lb = s.launch_builder(&self.moe_act_quant_q8_dev);
-                    lb.arg(&mut sc.iq)
-                        .arg(&sc.ubuf)
-                        .arg(&null_u64)
-                        .arg(&sc.n_local)
-                        .arg(&ef)
-                        .arg(&act_kind)
-                        .arg(&clamp);
+                    lb.arg(&mut *iq).arg(&sc.ubuf).arg(&null_u64).arg(&sc.n_local).arg(&ef).arg(&act_kind).arg(&clamp);
                     unsafe { lb.launch(aq_cfg) }?;
                 }
 
@@ -4652,7 +5033,7 @@ impl Kernels {
                 let mut lb = s.launch_builder(fn_t);
                 lb.arg(&mut out_v)
                     .arg(down_ptrs)
-                    .arg(&sc.iq)
+                    .arg(&*iq)
                     .arg(&sc.sorted)
                     .arg(&sc.tiles)
                     .arg(&w_v)
@@ -4663,6 +5044,14 @@ impl Kernels {
                     .arg(&1u32);
                 unsafe { lb.launch(cfg_dn) }?;
             } else {
+                let MoeActScratch::Packed { zq, iq } = &mut sc.act else {
+                    unreachable!("!use_ac allocates Packed scratch")
+                };
+                {
+                    let mut lb_q = s.launch_builder(&self.quantize_act_q8);
+                    lb_q.arg(&mut *zq).arg(&z_v).arg(&zq_blks);
+                    unsafe { lb_q.launch(q_cfg) }?;
+                }
                 let gemm = |y: &mut CudaSlice<f32>,
                             ptrs: &CudaSlice<u64>,
                             x: &CudaSlice<u8>,
@@ -4693,30 +5082,24 @@ impl Kernels {
                     unsafe { lb.launch(cfg) }?;
                     Ok(())
                 };
-                gemm(&mut sc.ubuf, up_ptrs, &sc.zq, &sc.sorted, &sc.tiles, ei, ef, up_ty, tk, 0)?;
+                gemm(&mut sc.ubuf, up_ptrs, &*zq, &sc.sorted, &sc.tiles, ei, ef, up_ty, tk, 0)?;
                 let aq_cfg = LaunchConfig {
                     grid_dim: ((ef / 32).div_ceil(8).max(1), n_pairs, 1),
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 };
                 if let (Some(gp), Some(gb)) = (gate_ptrs, sc.gbuf.as_mut()) {
-                    gemm(gb, gp, &sc.zq, &sc.sorted, &sc.tiles, ei, ef, gate_ty, tk, 0)?;
+                    gemm(gb, gp, &*zq, &sc.sorted, &sc.tiles, ei, ef, gate_ty, tk, 0)?;
                     let mut lb = s.launch_builder(&self.moe_act_quant_q8_dev);
-                    lb.arg(&mut sc.iq).arg(&*gb).arg(&sc.ubuf).arg(&sc.n_local).arg(&ef).arg(&act_kind).arg(&clamp);
+                    lb.arg(&mut *iq).arg(&*gb).arg(&sc.ubuf).arg(&sc.n_local).arg(&ef).arg(&act_kind).arg(&clamp);
                     unsafe { lb.launch(aq_cfg) }?;
                 } else {
                     let mut lb = s.launch_builder(&self.moe_act_quant_q8_dev);
-                    lb.arg(&mut sc.iq)
-                        .arg(&sc.ubuf)
-                        .arg(&null_u64)
-                        .arg(&sc.n_local)
-                        .arg(&ef)
-                        .arg(&act_kind)
-                        .arg(&clamp);
+                    lb.arg(&mut *iq).arg(&sc.ubuf).arg(&null_u64).arg(&sc.n_local).arg(&ef).arg(&act_kind).arg(&clamp);
                     unsafe { lb.launch(aq_cfg) }?;
                 }
                 let yp = sc.ypair.as_mut().unwrap();
-                gemm(yp, down_ptrs, &sc.iq, &sc.sorted, &sc.tiles, ef, ei, down_ty, 1, 1)?;
+                gemm(yp, down_ptrs, &*iq, &sc.sorted, &sc.tiles, ef, ei, down_ty, 1, 1)?;
                 let mut out_v = out.slice_mut(t0 * exp_in..(t0 + cnt) * exp_in);
                 let red_cfg = LaunchConfig {
                     grid_dim: (ei.div_ceil(256), cnt as u32, 1),
@@ -5487,6 +5870,499 @@ mod gpu_tests {
         }
         // dof 11: p = 1e-4 critical value ~ 35.
         assert!(chi2 < 35.0, "gumbel chi2 {chi2:.1}: counts {counts:?}");
+        Ok(())
+    }
+
+    /// GPU parity test: verify all-consumer 8-warp `128x64` and `128x32` W8A8 dense & MoE
+    /// kernels match the reference warp-specialized `w8a8_tiled` kernels across aligned & tail
+    /// shapes for both `Q8_0` and `MXFP4` (including unpadded weight buffers).
+    #[test]
+    fn gpu_w8a8_ac_matches_tiled() -> Result<()> {
+        use tllm_gguf::GgmlType;
+
+        if !crate::driver_present() {
+            eprintln!("skip gpu_w8a8_ac_matches_tiled: no NVIDIA driver");
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        if k.w8a8_ac.is_none() || k.w8a8_tiled.is_none() {
+            eprintln!("skip gpu_w8a8_ac_matches_tiled: AC or tiled W8A8 unavailable");
+            return Ok(());
+        }
+        let s = k.stream().clone();
+
+        let mut seed = 0xfeed_face_cafe_beefu64;
+        let mut next_u32 = || -> u32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+        let make_weights_exact = |n_in: u32, n_out: u32, ty: GgmlType, rng: &mut dyn FnMut() -> u32| -> Vec<u8> {
+            let nblk = (n_in / 32) as usize;
+            let blk_b = if ty == GgmlType::MXFP4 { 17 } else { 34 };
+            // Exact byte size (NO trailing padding) to stress-test `ldg_v4_tail` bounds!
+            let mut buf = vec![0u8; n_out as usize * nblk * blk_b];
+            for b in 0..n_out as usize * nblk {
+                let off = b * blk_b;
+                if ty == GgmlType::MXFP4 {
+                    buf[off] = 118 + (rng() % 14) as u8;
+                    for i in 0..16 {
+                        buf[off + 1 + i] = rng() as u8;
+                    }
+                } else {
+                    let d = half::f16::from_f32(0.001 + (rng() % 64) as f32 * 1e-4).to_bits().to_le_bytes();
+                    buf[off] = d[0];
+                    buf[off + 1] = d[1];
+                    for i in 0..32 {
+                        buf[off + 2 + i] = rng() as u8;
+                    }
+                }
+            }
+            buf
+        };
+
+        // Dense parity across aligned & tail shapes
+        let dense_cases = [
+            (32u32, 1024u32, 1024u32),
+            (64, 1536, 1536),
+            (100, 1024, 100),   // ragged M and ragged N_out!
+            (100, 1536, 3584),  // Flash MoE dim with ragged M
+            (512, 4096, 4096),  // Nano dense
+            (2048, 4096, 4096), // Nano dense full chunk
+            (64, 6144, 6144),   // Flash dense
+            (64, 4096, 12288),  // Nano QKV/FFN
+        ];
+        for ty in [GgmlType::Q8_0, GgmlType::MXFP4] {
+            for &(m, n_in, n_out) in &dense_cases {
+                let wh = make_weights_exact(n_in, n_out, ty, &mut next_u32);
+                let w = s.clone_htod(&wh)?;
+                let xh: Vec<f32> = (0..(m * n_in) as usize).map(|i| (i % 89) as f32 * 0.02 - 0.9).collect();
+                let x = s.clone_htod(&xh)?;
+                let nblk = (n_in / 32) as usize;
+                let mut act = s.alloc_zeros::<u8>(m as usize * nblk * 40)?;
+                k.quantize_act_q8(&mut act, &x, m * (n_in / 32))?;
+
+                let mut y_ref = s.alloc_zeros::<f32>((m * n_out) as usize)?;
+                k.gemm_w8a8_tiled_act(&mut y_ref, &w, &act, m, n_in, n_out, ty, 0)?;
+
+                for bn in [128u32, 64, 32] {
+                    let mut y_ac = s.alloc_zeros::<f32>((m * n_out) as usize)?;
+                    k.gemm_w8a8_ac_act(&mut y_ac, &w, &act, m, n_in, n_out, ty, bn)?;
+                    s.synchronize()?;
+                    let ref_h = s.clone_dtoh(&y_ref)?;
+                    let got_h = s.clone_dtoh(&y_ac)?;
+                    let mut max_err = 0.0f32;
+                    for (&a, &b) in ref_h.iter().zip(&got_h) {
+                        let e = (a - b).abs();
+                        if e > max_err {
+                            max_err = e;
+                        }
+                    }
+                    assert!(max_err <= 1e-3, "dense {ty:?} bn={bn} ({m}x{n_in}->{n_out}): max_err={max_err}");
+                }
+                // Also verify `gemm_w8a8_auto` dispatch matches reference!
+                {
+                    let mut y_auto = s.alloc_zeros::<f32>((m * n_out) as usize)?;
+                    k.gemm_w8a8_auto(&mut y_auto, &w, &act, m, n_in, n_out, ty)?;
+                    s.synchronize()?;
+                    let ref_h = s.clone_dtoh(&y_ref)?;
+                    let got_h = s.clone_dtoh(&y_auto)?;
+                    let max_err = ref_h.iter().zip(&got_h).fold(0.0f32, |acc, (&a, &b)| acc.max((a - b).abs()));
+                    assert!(max_err <= 1e-3, "dense auto {ty:?} ({m}x{n_in}->{n_out}): max_err={max_err}");
+                }
+            }
+        }
+
+        // MoE parity + `TLLM_W8A8_AC=0` kill-switch verification: compare AC (bn=64 and bn=32) against legacy `moe_w8a8_tiled_128x32`
+        let k_ref = {
+            std::env::set_var("TLLM_W8A8_AC", "0");
+            let kr = Kernels::load(&ctx)?;
+            std::env::remove_var("TLLM_W8A8_AC");
+            assert!(kr.w8a8_ac.is_none(), "TLLM_W8A8_AC=0 must disable upgraded W8A8 AC kernels");
+            kr
+        };
+        let moe_cases = [
+            (GgmlType::Q8_0, 1024usize, 1024usize, false, 2u32, 100usize),
+            (GgmlType::Q8_0, 1024, 2048, true, 0, 512),
+            (GgmlType::MXFP4, 1536, 3584, false, 2, 100),
+            (GgmlType::MXFP4, 1536, 4096, true, 0, 512),
+        ];
+        for &(ty, exp_in, exp_ff, gated, act_kind, t_n) in &moe_cases {
+            let top_k = 4usize;
+            let exp_cnt = 8u32;
+            let mut top_ids_h = vec![0u32; t_n * top_k];
+            let mut top_w_h = vec![0.0f32; t_n * top_k];
+            for tok in 0..t_n {
+                for slot in 0..top_k {
+                    // Skewed + varied counts across experts (some < 32, some 33..64, some > 64!)
+                    let e = ((tok + slot * 3) as u32) % (exp_cnt * 2);
+                    top_ids_h[tok * top_k + slot] = e;
+                    top_w_h[tok * top_k + slot] = 0.1 + 0.05 * slot as f32;
+                }
+            }
+            let top_ids = s.clone_htod(&top_ids_h)?;
+            let top_w = s.clone_htod(&top_w_h)?;
+            let z_h: Vec<f32> = (0..t_n * exp_in).map(|i| (i % 67) as f32 * 0.02 - 0.65).collect();
+            let z = s.clone_htod(&z_h)?;
+
+            let mut up_bufs = Vec::new();
+            let mut gate_bufs = Vec::new();
+            let mut dn_bufs = Vec::new();
+            let mut up_ptrs_h = Vec::new();
+            let mut gate_ptrs_h = Vec::new();
+            let mut dn_ptrs_h = Vec::new();
+            for _ in 0..exp_cnt {
+                let u = s.clone_htod(&make_weights_exact(exp_in as u32, exp_ff as u32, ty, &mut next_u32))?;
+                up_ptrs_h.push(u.device_ptr(&s).0);
+                up_bufs.push(u);
+                if gated {
+                    let g = s.clone_htod(&make_weights_exact(exp_in as u32, exp_ff as u32, ty, &mut next_u32))?;
+                    gate_ptrs_h.push(g.device_ptr(&s).0);
+                    gate_bufs.push(g);
+                }
+                let d = s.clone_htod(&make_weights_exact(exp_ff as u32, exp_in as u32, ty, &mut next_u32))?;
+                dn_ptrs_h.push(d.device_ptr(&s).0);
+                dn_bufs.push(d);
+            }
+            let up_ptrs = s.clone_htod(&up_ptrs_h)?;
+            let gate_ptrs = if gated { Some(s.clone_htod(&gate_ptrs_h)?) } else { None };
+            let dn_ptrs = s.clone_htod(&dn_ptrs_h)?;
+
+            let mut out_ref = s.alloc_zeros::<f32>(t_n * exp_in)?;
+            k_ref.moe_prefill_w8a8(
+                &mut out_ref,
+                &z,
+                &top_ids,
+                &top_w,
+                &up_ptrs,
+                gate_ptrs.as_ref(),
+                &dn_ptrs,
+                0,
+                exp_cnt,
+                t_n,
+                top_k,
+                exp_in,
+                exp_ff,
+                (ty, ty, ty),
+                act_kind,
+                0.0,
+            )?;
+            s.synchronize()?;
+            let ref_h = s.clone_dtoh(&out_ref)?;
+            let amp = ref_h.iter().fold(0.0f32, |a, &v| a.max(v.abs())).max(1.0);
+
+            for tile_s in ["64", "32"] {
+                std::env::set_var("TLLM_MOE_W8A8_AC_TILE", tile_s);
+                let mut out_ac = s.alloc_zeros::<f32>(t_n * exp_in)?;
+                let res = k.moe_prefill_w8a8(
+                    &mut out_ac,
+                    &z,
+                    &top_ids,
+                    &top_w,
+                    &up_ptrs,
+                    gate_ptrs.as_ref(),
+                    &dn_ptrs,
+                    0,
+                    exp_cnt,
+                    t_n,
+                    top_k,
+                    exp_in,
+                    exp_ff,
+                    (ty, ty, ty),
+                    act_kind,
+                    0.0,
+                );
+                std::env::remove_var("TLLM_MOE_W8A8_AC_TILE");
+                res?;
+                s.synchronize()?;
+                let got_h = s.clone_dtoh(&out_ac)?;
+                let mut max_err = 0.0f32;
+                for (&a, &b) in ref_h.iter().zip(&got_h) {
+                    let e = (a - b).abs();
+                    if e > max_err {
+                        max_err = e;
+                    }
+                }
+                assert!(
+                    max_err <= 1e-3 + 1e-5 * amp,
+                    "moe {ty:?} tile={tile_s} gated={gated} ({t_n}x{exp_in}x{exp_ff}): max_err={max_err} (amp={amp})"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_w8a8_prefill_shapes() -> Result<()> {
+        use std::time::Instant;
+        use tllm_gguf::GgmlType;
+
+        if !crate::driver_present() {
+            eprintln!("skip bench_w8a8_prefill_shapes: no NVIDIA driver");
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        let s = k.stream().clone();
+
+        eprintln!("=== W8A8 Tiled (Old) JIT Info (num_sms={}) ===", k.num_sms);
+        for (name, regs, occ) in k.w8a8_tiled_info() {
+            eprintln!("  [jit] {name:28}: regs={regs:3} occ={occ} CTAs/SM");
+        }
+        if let Some(ref f) = k.moe_w8a8_tiled {
+            let regs = f.num_regs().unwrap_or(-1);
+            let loc = f.local_size_bytes().unwrap_or(0);
+            let occ =
+                f.occupancy_max_active_blocks_per_multiprocessor(512, w8t_smem(128, 32, 4) as usize, None).unwrap_or(0);
+            eprintln!("  [jit] {:28}: regs={regs:3} loc={loc}B occ={occ} CTAs/SM", "moe_w8a8_tiled_128x32");
+        }
+        eprintln!("=== W8A8 All-Consumer (New) JIT Info ===");
+        for (name, regs, loc, occ) in k.w8a8_ac_info() {
+            eprintln!("  [jit] {name:28}: regs={regs:3} loc={loc:4}B occ={occ} CTAs/SM");
+        }
+
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_u32 = || -> u32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+        let make_weights = |n_in: u32, n_out: u32, ty: GgmlType, rng: &mut dyn FnMut() -> u32| -> Vec<u8> {
+            let nblk = (n_in / 32) as usize;
+            let blk_b = if ty == GgmlType::MXFP4 { 17 } else { 34 };
+            let mut buf = vec![0u8; n_out as usize * nblk * blk_b + 16];
+            for b in 0..n_out as usize * nblk {
+                let off = b * blk_b;
+                if ty == GgmlType::MXFP4 {
+                    buf[off] = 120 + (rng() % 10) as u8;
+                    for i in 0..16 {
+                        buf[off + 1 + i] = rng() as u8;
+                    }
+                } else {
+                    let d = half::f16::from_f32(0.002 + (rng() % 64) as f32 * 1e-4).to_bits().to_le_bytes();
+                    buf[off] = d[0];
+                    buf[off + 1] = d[1];
+                    for i in 0..32 {
+                        buf[off + 2 + i] = rng() as u8;
+                    }
+                }
+            }
+            buf
+        };
+
+        eprintln!("\n=== Dense Prefill (m=2048): Old 128x128 vs AC 128x64 vs AC 128x32 ===");
+        let m = 2048u32;
+        let dense_shapes = [(4096u32, 4096u32), (4096, 12288), (6144, 6144), (6144, 18432)];
+        for ty in [GgmlType::Q8_0, GgmlType::MXFP4] {
+            for &(n_in, n_out) in &dense_shapes {
+                let wh = make_weights(n_in, n_out, ty, &mut next_u32);
+                let w = s.clone_htod(&wh)?;
+                let xh: Vec<f32> = (0..(m * n_in) as usize).map(|i| (i % 97) as f32 * 0.02 - 1.0).collect();
+                let x = s.clone_htod(&xh)?;
+                let nblk = (n_in / 32) as usize;
+                let mut act = s.alloc_zeros::<u8>(m as usize * nblk * 40)?;
+                k.quantize_act_q8(&mut act, &x, m * (n_in / 32))?;
+                let mut y = s.alloc_zeros::<f32>((m * n_out) as usize)?;
+
+                let flops = 2.0 * (m as f64) * (n_in as f64) * (n_out as f64);
+                let iters = 30;
+                let mut row_str = format!("  {ty:?} {n_in}->{n_out} (m={m}):");
+                for (label, mode) in [("old_128", 0u32), ("new_128", 1), ("old_64", 2), ("ac_64", 3)] {
+                    for _ in 0..5 {
+                        match mode {
+                            0 => k.gemm_w8a8_tiled_act(&mut y, &w, &act, m, n_in, n_out, ty, 0)?,
+                            1 => k.gemm_w8a8_ac_act(&mut y, &w, &act, m, n_in, n_out, ty, 128)?,
+                            2 => k.gemm_w8a8_tiled_act(&mut y, &w, &act, m, n_in, n_out, ty, 1)?,
+                            _ => k.gemm_w8a8_ac_act(&mut y, &w, &act, m, n_in, n_out, ty, 64)?,
+                        }
+                    }
+                    s.synchronize()?;
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        match mode {
+                            0 => k.gemm_w8a8_tiled_act(&mut y, &w, &act, m, n_in, n_out, ty, 0)?,
+                            1 => k.gemm_w8a8_ac_act(&mut y, &w, &act, m, n_in, n_out, ty, 128)?,
+                            2 => k.gemm_w8a8_tiled_act(&mut y, &w, &act, m, n_in, n_out, ty, 1)?,
+                            _ => k.gemm_w8a8_ac_act(&mut y, &w, &act, m, n_in, n_out, ty, 64)?,
+                        }
+                    }
+                    s.synchronize()?;
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                    let tops = flops / (ms * 1e9);
+                    row_str.push_str(&format!("  {label}={ms:.3}ms ({tops:.1}T)"));
+                }
+                eprintln!("{row_str}");
+            }
+        }
+
+        eprintln!("\n=== MoE Prefill (t_n=2048, top_k=10, n_exp=512, exp_cnt=64, ~40 pairs/exp) ===");
+        let k_old = {
+            std::env::set_var("TLLM_W8A8_AC", "0");
+            let ko = Kernels::load(&ctx)?;
+            std::env::remove_var("TLLM_W8A8_AC");
+            ko
+        };
+        let t_n = 2048usize;
+        let top_k = 10usize;
+        let n_exp = 512u32;
+        let exp_cnt = 64u32;
+        let mut top_ids_h = vec![0u32; t_n * top_k];
+        let mut top_w_h = vec![0.1f32; t_n * top_k];
+        for tok in 0..t_n {
+            for slot in 0..top_k {
+                let e = ((tok * top_k + slot) * 7 + slot * 31) as u32 % n_exp;
+                top_ids_h[tok * top_k + slot] = e;
+                top_w_h[tok * top_k + slot] = 0.05 + (slot as f32) * 0.01;
+            }
+        }
+        let top_ids = s.clone_htod(&top_ids_h)?;
+        let top_w = s.clone_htod(&top_w_h)?;
+
+        let moe_shapes = [
+            ("Nano Q8_0 1024x1024 (no gate)", GgmlType::Q8_0, 1024usize, 1024usize, false, 2u32),
+            ("Nano Q8_0 1024x2048 (no gate)", GgmlType::Q8_0, 1024, 2048, false, 2),
+            ("Nano Q8_0 1024x1024 (gated)", GgmlType::Q8_0, 1024, 1024, true, 0),
+            ("Flash MXFP4 1536x3584 (no gate)", GgmlType::MXFP4, 1536, 3584, false, 2),
+            ("Flash MXFP4 1536x4096 (no gate)", GgmlType::MXFP4, 1536, 4096, false, 2),
+            ("Flash MXFP4 1536x3584 (gated)", GgmlType::MXFP4, 1536, 3584, true, 0),
+        ];
+        for &(label, ty, exp_in, exp_ff, gated, act_kind) in &moe_shapes {
+            let z_h: Vec<f32> = (0..t_n * exp_in).map(|i| (i % 73) as f32 * 0.02 - 0.7).collect();
+            let z = s.clone_htod(&z_h)?;
+            let mut out = s.alloc_zeros::<f32>(t_n * exp_in)?;
+
+            let mut up_bufs = Vec::with_capacity(exp_cnt as usize);
+            let mut gate_bufs = Vec::with_capacity(if gated { exp_cnt as usize } else { 0 });
+            let mut dn_bufs = Vec::with_capacity(exp_cnt as usize);
+            let mut up_ptrs_h = Vec::with_capacity(exp_cnt as usize);
+            let mut gate_ptrs_h = Vec::with_capacity(if gated { exp_cnt as usize } else { 0 });
+            let mut dn_ptrs_h = Vec::with_capacity(exp_cnt as usize);
+            let n_uniq = exp_cnt as usize;
+            for _ in 0..n_uniq {
+                let u = s.clone_htod(&make_weights(exp_in as u32, exp_ff as u32, ty, &mut next_u32))?;
+                up_bufs.push(u);
+                if gated {
+                    let g = s.clone_htod(&make_weights(exp_in as u32, exp_ff as u32, ty, &mut next_u32))?;
+                    gate_bufs.push(g);
+                }
+                let d = s.clone_htod(&make_weights(exp_ff as u32, exp_in as u32, ty, &mut next_u32))?;
+                dn_bufs.push(d);
+            }
+            for e in 0..exp_cnt as usize {
+                up_ptrs_h.push(up_bufs[e % n_uniq].device_ptr(&s).0);
+                if gated {
+                    gate_ptrs_h.push(gate_bufs[e % n_uniq].device_ptr(&s).0);
+                }
+                dn_ptrs_h.push(dn_bufs[e % n_uniq].device_ptr(&s).0);
+            }
+            let up_ptrs = s.clone_htod(&up_ptrs_h)?;
+            let gate_ptrs = if gated { Some(s.clone_htod(&gate_ptrs_h)?) } else { None };
+            let dn_ptrs = s.clone_htod(&dn_ptrs_h)?;
+
+            let local_pairs = top_ids_h.iter().filter(|&&e| e < exp_cnt).count() as f64;
+            let n_gemms = if gated { 3.0 } else { 2.0 };
+            let flops = n_gemms * 2.0 * local_pairs * (exp_in as f64) * (exp_ff as f64);
+
+            let iters = 30;
+            let mut row_str = format!("  {label:32}:");
+            for (tag, use_old, tile_s) in [("old32", true, ""), ("ac32", false, "32"), ("ac64", false, "64")] {
+                if !use_old {
+                    std::env::set_var("TLLM_MOE_W8A8_AC_TILE", tile_s);
+                }
+                let kk = if use_old { &k_old } else { &k };
+                for _ in 0..5 {
+                    kk.moe_prefill_w8a8(
+                        &mut out,
+                        &z,
+                        &top_ids,
+                        &top_w,
+                        &up_ptrs,
+                        gate_ptrs.as_ref(),
+                        &dn_ptrs,
+                        0,
+                        exp_cnt,
+                        t_n,
+                        top_k,
+                        exp_in,
+                        exp_ff,
+                        (ty, ty, ty),
+                        act_kind,
+                        0.0,
+                    )?;
+                }
+                s.synchronize()?;
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    kk.moe_prefill_w8a8(
+                        &mut out,
+                        &z,
+                        &top_ids,
+                        &top_w,
+                        &up_ptrs,
+                        gate_ptrs.as_ref(),
+                        &dn_ptrs,
+                        0,
+                        exp_cnt,
+                        t_n,
+                        top_k,
+                        exp_in,
+                        exp_ff,
+                        (ty, ty, ty),
+                        act_kind,
+                        0.0,
+                    )?;
+                }
+                s.synchronize()?;
+                if !use_old {
+                    std::env::remove_var("TLLM_MOE_W8A8_AC_TILE");
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                let tops = flops / (ms * 1e9);
+                row_str.push_str(&format!("  {tag}={ms:.3}ms ({tops:.1}T)"));
+            }
+            eprintln!("{row_str}");
+        }
+
+        // Also check medium-m dense (m=64) where 2-CTA/SM all-consumer 128x64 runs!
+        eprintln!("\n=== Medium-m Dense (m=64): Old 128x64 (1 CTA/SM) vs AC 128x64 (2 CTAs/SM) ===");
+        let m64 = 64u32;
+        for ty in [GgmlType::Q8_0, GgmlType::MXFP4] {
+            for &(n_in, n_out) in &[(4096u32, 4096u32), (6144, 18432)] {
+                let wh = make_weights(n_in, n_out, ty, &mut next_u32);
+                let w = s.clone_htod(&wh)?;
+                let xh: Vec<f32> = (0..(m64 * n_in) as usize).map(|i| (i % 97) as f32 * 0.02 - 1.0).collect();
+                let x = s.clone_htod(&xh)?;
+                let mut act = s.alloc_zeros::<u8>(m64 as usize * (n_in / 32) as usize * 40)?;
+                k.quantize_act_q8(&mut act, &x, m64 * (n_in / 32))?;
+                let mut y = s.alloc_zeros::<f32>((m64 * n_out) as usize)?;
+                let flops = 2.0 * (m64 as f64) * (n_in as f64) * (n_out as f64);
+                let iters = 40;
+                let mut row_str = format!("  {ty:?} {n_in}->{n_out} (m={m64}):");
+                for (label, is_new) in [("old_64", false), ("ac_64", true)] {
+                    for _ in 0..5 {
+                        if is_new {
+                            k.gemm_w8a8_ac_act(&mut y, &w, &act, m64, n_in, n_out, ty, 64)?;
+                        } else {
+                            k.gemm_w8a8_tiled_act(&mut y, &w, &act, m64, n_in, n_out, ty, 1)?;
+                        }
+                    }
+                    s.synchronize()?;
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        if is_new {
+                            k.gemm_w8a8_ac_act(&mut y, &w, &act, m64, n_in, n_out, ty, 64)?;
+                        } else {
+                            k.gemm_w8a8_tiled_act(&mut y, &w, &act, m64, n_in, n_out, ty, 1)?;
+                        }
+                    }
+                    s.synchronize()?;
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                    let tops = flops / (ms * 1e9);
+                    row_str.push_str(&format!("  {label}={ms:.3}ms ({tops:.1}T)"));
+                }
+                eprintln!("{row_str}");
+            }
+        }
         Ok(())
     }
 }
