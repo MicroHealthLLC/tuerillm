@@ -588,6 +588,9 @@ struct GemmaDecodeWorkspace {
     cur_cos: Vec<f64>,
     cur_sin: Vec<f64>,
     argmax_ids_h: Vec<u32>,
+    /// Page-locked (not write-combined) landing buffer for full-logit rows (sampled decode):
+    /// one DMA at full PCIe rate instead of a pageable `clone_dtoh` + a second host copy.
+    logits_h: Option<cudarc::driver::PinnedHostSlice<f32>>,
 }
 
 impl GemmaDecodeWorkspace {
@@ -662,6 +665,7 @@ impl GemmaDecodeWorkspace {
             cur_cos: vec![0.0f64; max_half],
             cur_sin: vec![0.0f64; max_half],
             argmax_ids_h: vec![0u32; b],
+            logits_h: None,
         })
     }
 }
@@ -2745,12 +2749,22 @@ impl GemmaBackend {
             s.memcpy_dtoh(&ws.argmax_ids.slice(0..b_actual), &mut ws.argmax_ids_h[..b_actual])?;
             return Ok(ws.argmax_ids_h[..b_actual].iter().copied().map(StepLogits::GreedyToken).collect());
         }
+        let n = b_actual * c.vocab;
+        if ws.logits_h.as_ref().is_none_or(|p| p.len() < n) {
+            ws.logits_h = None;
+            // SAFETY: plain page-locked allocation; every element read below is first written
+            // by the DMA that precedes the read (`as_slice` waits on its event).
+            ws.logits_h = Some(unsafe { s.context().alloc_pinned_with_flags::<f32>(n, 0)? });
+        }
+        let pinned = ws.logits_h.as_mut().unwrap();
         if b_run == 1 {
-            s.synchronize()?;
-            return Ok(vec![StepLogits::Full(s.clone_dtoh(&ws.logits_1)?)]);
+            s.memcpy_dtoh(&ws.logits_1.slice(0..n), pinned)?;
+        } else {
+            s.memcpy_dtoh(&ws.logits_batch.slice(0..n), pinned)?;
         }
         s.synchronize()?;
-        let all = s.clone_dtoh(&ws.logits_batch.slice(0..b_actual * c.vocab))?;
+        s.context().check_err()?;
+        let all = &pinned.as_slice()?[..n];
         Ok((0..b_actual)
             .map(|bi| {
                 let row = &all[bi * c.vocab..(bi + 1) * c.vocab];
