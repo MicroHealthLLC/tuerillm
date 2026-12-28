@@ -79,6 +79,8 @@ def main():
     ap.add_argument("--prefill", default="8192,32768")
     ap.add_argument("--users", default="5,32")
     ap.add_argument("--single-runs", type=int, default=2)
+    ap.add_argument("--prefill-seed", type=int, default=None,
+                    help="prefill prompt seed (default: random per run, so prefix caching never hits)")
     a = ap.parse_args()
     base = a.base.rstrip("/")
     out = {"model": a.model}
@@ -96,7 +98,8 @@ def main():
     if not a.skip_prefill:
         for target in [int(x) for x in a.prefill.split(",") if x]:
             # ~1.3 tokens/word for these words; calibrate with returned prompt_tokens
-            p = filler(int(target / 1.3), target)
+            p = filler(int(target / 1.3), (a.prefill_seed if a.prefill_seed is not None
+                                           else random.randrange(1 << 30)) + target)
             ttft, total, n, pt = stream_completion(base, a.model, p, 1)
             pt = pt or target
             rate = pt / ttft
