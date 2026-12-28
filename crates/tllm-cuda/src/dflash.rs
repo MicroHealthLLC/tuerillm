@@ -19,6 +19,7 @@ use cudarc::driver::{sys as cu, CudaContext, CudaSlice, CudaStream, DevicePtr};
 use half::f16;
 use tllm_gguf::{GgmlType, Gguf};
 
+use crate::glimmer_tp::qmm;
 use crate::ptx::{rope_neox_tables_at, rope_neox_tables_range, Kernels};
 use crate::quant::{load_f32_vec, IsqMode, QuantWeight};
 use crate::tp::PinnedHostArena;
@@ -951,6 +952,8 @@ pub struct Dflash2Draft {
     /// the target's KV pool is sized around them.
     free: Vec<CtxBufs>,
     cap: usize,
+    /// Small-`m` GEMMs for the block rows (`glim_mmvq`: split-K tensor cores / multi-row GEMV).
+    mmvq: Option<crate::glimmer_tp::GlimMmvq>,
     #[allow(dead_code)]
     g: Gguf,
 }
@@ -1070,7 +1073,9 @@ impl Dflash2Draft {
             None
         };
         s.synchronize()?;
+        let mmvq = crate::glimmer_tp::GlimMmvq::load(ctx)?;
         Ok(Self {
+            mmvq,
             cfg,
             k,
             s,
@@ -1407,6 +1412,7 @@ impl Dflash2Draft {
         let blocks = &self.blocks;
         let output_norm = &self.output_norm;
         let sel_hidden = &self.sel_hidden;
+        let mv = self.mmvq.as_ref();
 
         let run_forward = |kk: &Kernels, ws: &mut Dflash2Workspace| -> Result<()> {
             embd.gather(kk, &mut ws.x, &ws.ids, m)?;
@@ -1418,7 +1424,7 @@ impl Dflash2Draft {
                     kk.rms_norm(&mut ws.normed, &ws.x, &bw.attn_norm, c.eps, m, hu)?;
                     None
                 };
-                bw.attn_conv_proj.matmul(kk, &mut ws.dynb, &ws.normed, act_norm, m)?;
+                qmm(kk, mv, &bw.attn_conv_proj, &mut ws.dynb, &ws.normed, act_norm, m)?;
                 kk.dflash2_conv(&mut ws.conv, &ws.normed, &ws.dynb, &bw.attn_conv_base, m, hu, bu, kern, grp, 0)?;
                 let qkv_dp4a = match &bw.wqkv {
                     Some(w) => w.uses_dp4a(),
@@ -1431,7 +1437,7 @@ impl Dflash2Draft {
                     None
                 };
                 if let Some(wqkv) = &bw.wqkv {
-                    wqkv.matmul(kk, &mut ws.qkv_tmp, &ws.conv, act_conv, m)?;
+                    qmm(kk, mv, wqkv, &mut ws.qkv_tmp, &ws.conv, act_conv, m)?;
                     kk.split3_rows(
                         &mut ws.q,
                         &mut ws.kb,
@@ -1443,9 +1449,9 @@ impl Dflash2Draft {
                         per as u32,
                     )?;
                 } else {
-                    bw.wq.as_ref().context("dflash: split wq dropped")?.matmul(kk, &mut ws.q, &ws.conv, act_conv, m)?;
-                    bw.wk.matmul(kk, &mut ws.kb, &ws.conv, act_conv, m)?;
-                    bw.wv.matmul(kk, &mut ws.vb, &ws.conv, act_conv, m)?;
+                    qmm(kk, mv, bw.wq.as_ref().context("dflash: split wq dropped")?, &mut ws.q, &ws.conv, act_conv, m)?;
+                    qmm(kk, mv, &bw.wk, &mut ws.kb, &ws.conv, act_conv, m)?;
+                    qmm(kk, mv, &bw.wv, &mut ws.vb, &ws.conv, act_conv, m)?;
                 }
                 kk.rms_norm_inplace(&mut ws.q, &bw.q_norm, c.eps, m * nq as u32, hd as u32)?;
                 kk.rms_norm_inplace(&mut ws.kb, &bw.k_norm, c.eps, m * nkv as u32, hd as u32)?;
@@ -1479,7 +1485,7 @@ impl Dflash2Draft {
                 } else {
                     None
                 };
-                bw.wo.matmul(kk, &mut ws.o, &ws.attn, act_attn, m)?;
+                qmm(kk, mv, &bw.wo, &mut ws.o, &ws.attn, act_attn, m)?;
                 kk.dflash2_conv(&mut ws.conv, &ws.o, &ws.dynb, &bw.attn_conv_base, m, hu, bu, kern, grp, 1)?;
                 kk.add_assign(&mut ws.x, &ws.conv, m * hu)?;
 
@@ -1490,7 +1496,7 @@ impl Dflash2Draft {
                     kk.rms_norm(&mut ws.normed, &ws.x, &bw.ffn_norm, c.eps, m, hu)?;
                     None
                 };
-                bw.ffn_conv_proj.matmul(kk, &mut ws.dynb, &ws.normed, act_fnorm, m)?;
+                qmm(kk, mv, &bw.ffn_conv_proj, &mut ws.dynb, &ws.normed, act_fnorm, m)?;
                 kk.dflash2_conv(&mut ws.conv, &ws.normed, &ws.dynb, &bw.ffn_conv_base, m, hu, bu, kern, grp, 0)?;
                 let wgu_dp4a = match &bw.w_gate_up {
                     Some(w) => w.uses_dp4a(),
@@ -1507,7 +1513,7 @@ impl Dflash2Draft {
                 };
                 let down_dp4a = ff_q8 && bw.ffn_down.uses_dp4a();
                 if let Some(w_gu) = &bw.w_gate_up {
-                    w_gu.matmul(kk, &mut ws.gate_up, &ws.conv, act_fconv, m)?;
+                    qmm(kk, mv, w_gu, &mut ws.gate_up, &ws.conv, act_fconv, m)?;
                     if down_dp4a {
                         let out_f32 = if matches!(bw.ffn_down.ty, GgmlType::Q8_0 | GgmlType::MXFP4) {
                             None
@@ -1515,18 +1521,18 @@ impl Dflash2Draft {
                             Some(&mut ws.gate)
                         };
                         kk.gated_mlp_split_quant_q8(&mut ws.x_act, out_f32, &ws.gate_up, m, c.n_ff as u32, 0, 0.0)?;
-                        bw.ffn_down.matmul(kk, &mut ws.o, &ws.gate, Some(&ws.x_act), m)?;
+                        qmm(kk, mv, &bw.ffn_down, &mut ws.o, &ws.gate, Some(&ws.x_act), m)?;
                     } else {
                         kk.gated_mlp_split(&mut ws.gate, &ws.gate_up, m, c.n_ff as u32, 0, 0.0)?;
-                        bw.ffn_down.matmul(kk, &mut ws.o, &ws.gate, None, m)?;
+                        qmm(kk, mv, &bw.ffn_down, &mut ws.o, &ws.gate, None, m)?;
                     }
                 } else {
                     let (fg, fu) = (
                         bw.ffn_gate.as_ref().context("dflash: split ffn_gate dropped")?,
                         bw.ffn_up.as_ref().context("dflash: split ffn_up dropped")?,
                     );
-                    fg.matmul(kk, &mut ws.gate, &ws.conv, act_fconv, m)?;
-                    fu.matmul(kk, &mut ws.gate_up, &ws.conv, act_fconv, m)?;
+                    qmm(kk, mv, fg, &mut ws.gate, &ws.conv, act_fconv, m)?;
+                    qmm(kk, mv, fu, &mut ws.gate_up, &ws.conv, act_fconv, m)?;
                     let ni = m * c.n_ff as u32;
                     kk.silu_inplace(&mut ws.gate, ni)?;
                     kk.mul_assign(&mut ws.gate, &ws.gate_up, ni)?;
@@ -1536,7 +1542,7 @@ impl Dflash2Draft {
                     } else {
                         None
                     };
-                    bw.ffn_down.matmul(kk, &mut ws.o, &ws.gate, act_dn, m)?;
+                    qmm(kk, mv, &bw.ffn_down, &mut ws.o, &ws.gate, act_dn, m)?;
                 }
                 kk.dflash2_conv(&mut ws.conv, &ws.o, &ws.dynb, &bw.ffn_conv_base, m, hu, bu, kern, grp, 1)?;
                 kk.add_assign(&mut ws.x, &ws.conv, m * hu)?;
@@ -1548,7 +1554,7 @@ impl Dflash2Draft {
                 kk.rms_norm(&mut ws.normed, &ws.x, output_norm, c.eps, m, hu)?;
                 None
             };
-            sel_hidden.matmul(kk, &mut ws.gate_dev, &ws.normed, act_out, m)?;
+            qmm(kk, mv, sel_hidden, &mut ws.gate_dev, &ws.normed, act_out, m)?;
             Ok(())
         };
 

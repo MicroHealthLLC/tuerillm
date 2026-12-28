@@ -22,6 +22,277 @@ use crate::ptx::{rope_neox_tables_at, rope_neox_tables_range, Kernels};
 use crate::quant::{load_f32_vec, IsqMode, QuantWeight};
 use crate::tp::{PinnedHostArena, TpEventBarrier, TpGroup};
 
+/// Small-batch (`2 <= m <= 16` rows: speculative verify, DFlash2 draft, batched decode) `Q8_0` x
+/// `ActQ8` GEMMs from `tllm-kernels/src/kernels/glim_mmvq.rs`:
+/// - `glim_sk_t{8,16}_s{2,3,4}` (sm_80+): int8 tensor-core split-K GEMM, llama.cpp `mmq.cuh` port
+///   (via this repo's Gemma `w8a8_sk`, generalized to `n_in % 128 == 0`). Stays on the DRAM
+///   roofline at every `m <= 16`; the dp4a GEMVs are compute-bound there on RTX A5000.
+/// - `glim_mmvq_m{8,16}_r{1,2,4}`: llama.cpp `mmvq.cu` multi-row dp4a GEMV, bit-identical per
+///   element to `gemv_q8_0_v4` (used where the tensor-core kernel is unavailable).
+///
+/// `TLLM_GLIM_MMVQ=0` disables both (falls back to `Kernels::gemm_gguf`, i.e. `gemv_q8_0_v4`);
+/// `TLLM_GLIM_SK=0` disables only the tensor-core path; `TLLM_GLIM_MMVQ_MIN` (default 4) is the
+/// smallest `m` routed here (`gemv_q8_0_v4` is as fast for `m <= 3`).
+pub struct GlimMmvq {
+    /// `[m8_r2, m16_r1, m16_r2, m8_r4]`.
+    fns: Vec<cudarc::driver::CudaFunction>,
+    /// `[t8_s2, t8_s3, t16_s2, t16_s3]` + reduce, with the split-K partials scratch.
+    sk: Option<(Vec<cudarc::driver::CudaFunction>, cudarc::driver::CudaFunction, CudaSlice<f32>)>,
+    min_m: u32,
+    num_sms: u32,
+}
+
+impl GlimMmvq {
+    pub const NAMES: [&'static str; 4] = ["glim_mmvq_m8_r2", "glim_mmvq_m16_r1", "glim_mmvq_m16_r2", "glim_mmvq_m8_r4"];
+    /// Output rows per CTA of each variant (`8 warps x R`).
+    const ROWS: [u32; 4] = [16, 8, 16, 32];
+    const MAX_M: [u32; 4] = [8, 16, 16, 8];
+    pub const SK_NAMES: [&'static str; 4] = ["glim_sk_t8_s2", "glim_sk_t8_s3", "glim_sk_t16_s2", "glim_sk_t16_s3"];
+    /// Dynamic smem `ST * (64 * 304 + NT * 8 * 336)` (mirrors `glim_mmvq.rs`).
+    const SK_SMEM: [u32; 4] = [44_288, 66_432, 49_664, 74_496];
+    const SK_MAX_M: [u32; 4] = [8, 8, 16, 16];
+    /// Split-K partials scratch (4 MiB): `n_splits * m * n_out` floats.
+    pub const SK_PART_FLOATS: usize = 1 << 20;
+
+    /// `None` when disabled or the embedded PTX predates the kernels.
+    pub fn load(ctx: &Arc<cudarc::driver::CudaContext>) -> Result<Option<Self>> {
+        let off = |k: &str| std::env::var(k).is_ok_and(|v| v == "0");
+        if off("TLLM_GLIM_MMVQ") {
+            return Ok(None);
+        }
+        let (major, _) = ctx.compute_capability().unwrap_or((0, 0));
+        let src = if major >= 8 { crate::ptx::KERNELS_PTX_SM80 } else { crate::ptx::KERNELS_PTX };
+        let mut names: Vec<&str> = Self::NAMES.to_vec();
+        let sk_names: Vec<&str> = Self::SK_NAMES.iter().copied().chain(["glim_sk_reduce"]).collect();
+        let has_sk = major >= 8 && !off("TLLM_GLIM_SK") && crate::gemma::gk::extract_entries(src, &sk_names).is_some();
+        if has_sk {
+            names.extend(&sk_names);
+        }
+        let Some(ptx) = crate::gemma::gk::extract_entries(src, &names) else {
+            tracing::warn!("glim_mmvq kernels missing from the embedded PTX; small-m GEMMs use gemm_gguf");
+            return Ok(None);
+        };
+        let module = ctx.load_module(cudarc::nvrtc::Ptx::from_src(ptx)).context("JIT-load glim_mmvq PTX")?;
+        let f = |n: &str| module.load_function(n).with_context(|| format!("glim_mmvq kernel {n}"));
+        let fns = Self::NAMES.iter().map(|n| f(n)).collect::<Result<Vec<_>>>()?;
+        let sk = if has_sk {
+            let fs = Self::SK_NAMES.iter().map(|n| f(n)).collect::<Result<Vec<_>>>()?;
+            for (fun, &bytes) in fs.iter().zip(&Self::SK_SMEM) {
+                fun.set_attribute(
+                    cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    bytes as i32,
+                )
+                .context("glim_sk smem opt-in")?;
+            }
+            let part = ctx.default_stream().alloc_zeros::<f32>(Self::SK_PART_FLOATS)?;
+            ctx.default_stream().synchronize()?;
+            Some((fs, f("glim_sk_reduce")?, part))
+        } else {
+            None
+        };
+        let min_m = std::env::var("TLLM_GLIM_MMVQ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(4u32).max(1);
+        let num_sms = ctx
+            .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+            .map(|v| v as u32)
+            .unwrap_or(64);
+        Ok(Some(Self { fns, sk, min_m, num_sms }))
+    }
+
+    /// True when the tensor-core split-K kernels are loaded.
+    pub fn has_sk(&self) -> bool {
+        self.sk.is_some()
+    }
+
+    /// Variant for `m` rows (`TLLM_GLIM_MMVQ_VARIANT=<idx>` forces one when it covers `m`).
+    fn pick(m: u32) -> usize {
+        static FORCE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let force = *FORCE.get_or_init(|| std::env::var("TLLM_GLIM_MMVQ_VARIANT").ok().and_then(|v| v.parse().ok()));
+        if let Some(v) = force.filter(|&v| v < Self::NAMES.len() && m <= Self::MAX_M[v]) {
+            return v;
+        }
+        if m <= 8 {
+            3
+        } else {
+            2
+        }
+    }
+
+    /// Split-K variant for `m` rows (`TLLM_GLIM_SK_VARIANT=<idx>` forces one when it covers `m`).
+    fn sk_pick(m: u32) -> usize {
+        static FORCE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let force = *FORCE.get_or_init(|| std::env::var("TLLM_GLIM_SK_VARIANT").ok().and_then(|v| v.parse().ok()));
+        if let Some(v) = force.filter(|&v| v < Self::SK_NAMES.len() && m <= Self::SK_MAX_M[v]) {
+            return v;
+        }
+        if m <= 8 {
+            0
+        } else {
+            2
+        }
+    }
+
+    /// K splits: enough CTAs for ~`8 x SMs` (~4 waves at 2 CTAs/SM, so the partial last wave
+    /// costs little; `TLLM_GLIM_SK_CTAS` overrides the target), at least two 8-block chunks per
+    /// split, bounded by the partials scratch.
+    pub fn sk_splits(&self, m: u32, n_in: u32, n_out: u32) -> u32 {
+        static TARGET: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        let target = TARGET
+            .get_or_init(|| std::env::var("TLLM_GLIM_SK_CTAS").ok().and_then(|v| v.parse().ok()))
+            .unwrap_or(8 * self.num_sms);
+        let ctas = n_out.div_ceil(64).max(1);
+        let chunks = (n_in / 32).div_ceil(8);
+        let mut n = target.div_ceil(ctas).min((chunks / 2).max(1)).clamp(1, 16);
+        while n > 1 && (n * m * n_out) as usize > Self::SK_PART_FLOATS {
+            n -= 1;
+        }
+        n
+    }
+
+    /// Tensor-core split-K launch with an explicit variant / split count on `stream`.
+    /// `Ok(false)` when unsupported (no sm_80 kernels, shape, alignment).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sk_variant(
+        &self,
+        stream: &Arc<CudaStream>,
+        variant: usize,
+        splits: Option<u32>,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x_act: &CudaSlice<u8>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<bool> {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let Some((fs, red, part)) = &self.sk else { return Ok(false) };
+        if m == 0 || m > Self::SK_MAX_M[variant] || !n_in.is_multiple_of(32) || n_out == 0 {
+            return Ok(false);
+        }
+        let nblk = n_in as usize / 32;
+        // The last row's final chunk is copied in 16-byte pieces from the boundary below its start
+        // (up to 15 bytes of over-read): uploaded weights carry `WEIGHT_PAD_BYTES` of slack.
+        if w.len() < n_out as usize * nblk * 34 + 15
+            || x_act.len() < m as usize * nblk * 40
+            || y.len() < (m * n_out) as usize
+        {
+            return Ok(false);
+        }
+        let (wp, ap) = {
+            let (p, _g) = w.device_ptr(stream);
+            let (q, _h) = x_act.device_ptr(stream);
+            (p, q)
+        };
+        if wp % 16 != 0 || ap % 8 != 0 {
+            return Ok(false);
+        }
+        let n_splits = splits.unwrap_or_else(|| self.sk_splits(m, n_in, n_out)).clamp(1, 16);
+        if n_splits > 1 && (n_splits * m * n_out) as usize > Self::SK_PART_FLOATS {
+            return Ok(false);
+        }
+        let cfg = LaunchConfig {
+            grid_dim: (n_out.div_ceil(64), n_splits, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: Self::SK_SMEM[variant],
+        };
+        let mut lb = stream.launch_builder(&fs[variant]);
+        lb.arg(&mut *y).arg(part).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out).arg(&n_splits);
+        unsafe { lb.launch(cfg) }?;
+        if n_splits > 1 {
+            let n = m * n_out;
+            let cfg = LaunchConfig { grid_dim: (n.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut lb = stream.launch_builder(red);
+            lb.arg(y).arg(part).arg(&n).arg(&n_splits);
+            unsafe { lb.launch(cfg) }?;
+        }
+        Ok(true)
+    }
+
+    /// `y[m, n_out] = x_act[m, n_in] · Wᵀ` with an explicit multi-row GEMV variant on `stream`.
+    /// Returns `Ok(false)` when the shape / alignment is not supported.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_variant(
+        &self,
+        stream: &Arc<CudaStream>,
+        variant: usize,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x_act: &CudaSlice<u8>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<bool> {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        if m == 0 || m > Self::MAX_M[variant] || !n_in.is_multiple_of(32) || n_out == 0 {
+            return Ok(false);
+        }
+        let nblk = n_in as usize / 32;
+        if w.len() < n_out as usize * nblk * 34
+            || x_act.len() < m as usize * nblk * 40
+            || y.len() < (m * n_out) as usize
+        {
+            return Ok(false);
+        }
+        let aligned = {
+            let (p, _g) = w.device_ptr(stream);
+            p % 16 == 0
+        };
+        if !aligned {
+            return Ok(false);
+        }
+        let cfg = LaunchConfig {
+            grid_dim: (n_out.div_ceil(Self::ROWS[variant]), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut lb = stream.launch_builder(&self.fns[variant]);
+        lb.arg(y).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out);
+        unsafe { lb.launch(cfg) }?;
+        Ok(true)
+    }
+
+    /// Default dispatch on `stream`: split-K tensor cores when available, else the multi-row
+    /// GEMV. `Ok(false)` = not applicable (caller falls back).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv(
+        &self,
+        stream: &Arc<CudaStream>,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x_act: &CudaSlice<u8>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<bool> {
+        if m < self.min_m || m > 16 {
+            return Ok(false);
+        }
+        if self.sk_variant(stream, Self::sk_pick(m), None, y, w, x_act, m, n_in, n_out)? {
+            return Ok(true);
+        }
+        self.gemv_variant(stream, Self::pick(m), y, w, x_act, m, n_in, n_out)
+    }
+}
+
+/// `w.matmul(...)`, routed through [`GlimMmvq`] for `Q8_0` weights with a pre-quantized
+/// activation at `2 <= m <= 16` (on `k`'s stream, so CUDA-graph capture sees it).
+#[inline]
+pub(crate) fn qmm(
+    k: &Kernels,
+    mv: Option<&GlimMmvq>,
+    w: &QuantWeight,
+    y: &mut CudaSlice<f32>,
+    x: &CudaSlice<f32>,
+    x_act: Option<&CudaSlice<u8>>,
+    m: u32,
+) -> Result<()> {
+    if let (Some(mv), Some(act), tllm_gguf::GgmlType::Q8_0) = (mv, x_act, w.ty) {
+        if mv.gemv(k.stream(), y, &w.bytes, act, m, w.n_in as u32, w.n_out as u32)? {
+            return Ok(());
+        }
+    }
+    w.matmul(k, y, x, x_act, m)
+}
+
 const DEFAULT_PREFILL_CHUNK: usize = 2048;
 const MAX_DECODE_BATCH: usize = 64;
 const MAX_DECODE_BLOCKS_PER_SEQ: usize = 65_536;
@@ -288,6 +559,7 @@ fn run_shard_lm_head(
     s: &Arc<CudaStream>,
     out_norm: &CudaSlice<f32>,
     out_w: &QuantWeight,
+    mv: Option<&GlimMmvq>,
     b: &mut GpuBufs,
 ) -> Result<ShardHeadOut> {
     if !need_logits {
@@ -346,7 +618,7 @@ fn run_shard_lm_head(
         k.rms_norm(&mut b.normed, &b.x, out_norm, cfg.eps, lm_rows, hu)?;
         None
     };
-    out_w.matmul(k, &mut b.logits, &b.normed, act_m, lm_rows)?;
+    qmm(k, mv, out_w, &mut b.logits, &b.normed, act_m, lm_rows)?;
     let rows_u = lm_rows as usize;
     let total_lg = rows_u * vocab_sh;
     if (cfg.logit_scale - 1.0).abs() > f32::EPSILON {
@@ -443,6 +715,8 @@ fn unpack_full_logits(steps: Vec<StepLogits>) -> Result<Vec<Vec<f32>>> {
 /// worker thread. Every field is `Sync`, so the bundle is `Send`.
 struct PhaseCtx<'a> {
     k: &'a Kernels,
+    /// Small-`m` (verify / draft rows) GEMM kernels for this GPU (`None`: `gemm_gguf` only).
+    mv: Option<&'a GlimMmvq>,
     s: &'a Arc<CudaStream>,
     layer: &'a LayerShard,
     cfg: &'a GlimmerConfig,
@@ -475,7 +749,7 @@ impl PhaseCtx<'_> {
         };
         match &lw.qkvg {
             GlimmerQkvg::Fused(wqkvg) => {
-                wqkvg.matmul(k, &mut b.qkvg_tmp, &b.normed, act_h, m)?;
+                qmm(k, self.mv, wqkvg, &mut b.qkvg_tmp, &b.normed, act_h, m)?;
                 k.split4_rows(
                     &mut b.q,
                     &mut b.kbuf,
@@ -490,10 +764,10 @@ impl PhaseCtx<'_> {
                 )?;
             }
             GlimmerQkvg::Split { wq, wk, wv, attn_gate } => {
-                wq.matmul(k, &mut b.q, &b.normed, act_h, m)?;
-                wk.matmul(k, &mut b.kbuf, &b.normed, act_h, m)?;
-                wv.matmul(k, &mut b.vbuf, &b.normed, act_h, m)?;
-                attn_gate.matmul(k, &mut b.gatev, &b.normed, act_h, m)?;
+                qmm(k, self.mv, wq, &mut b.q, &b.normed, act_h, m)?;
+                qmm(k, self.mv, wk, &mut b.kbuf, &b.normed, act_h, m)?;
+                qmm(k, self.mv, wv, &mut b.vbuf, &b.normed, act_h, m)?;
+                qmm(k, self.mv, attn_gate, &mut b.gatev, &b.normed, act_h, m)?;
             }
         }
         k.rms_norm_inplace(&mut b.q, &lw.q_norm, c.eps, (t_n * self.nqh_sh) as u32, hd as u32)?;
@@ -514,9 +788,9 @@ impl PhaseCtx<'_> {
         k.mul_assign(&mut b.attn, &b.gatev, qsz)?;
         if q_cols.is_multiple_of(32) && lw.wo.uses_dp4a() {
             k.quantize_act_q8(&mut b.x_act, &b.attn, m * (q_cols as u32 / 32))?;
-            lw.wo.matmul(k, o_part, &b.attn, Some(&b.x_act), m)?;
+            qmm(k, self.mv, &lw.wo, o_part, &b.attn, Some(&b.x_act), m)?;
         } else {
-            lw.wo.matmul(k, o_part, &b.attn, None, m)?;
+            qmm(k, self.mv, &lw.wo, o_part, &b.attn, None, m)?;
         }
         Ok(())
     }
@@ -765,26 +1039,26 @@ impl PhaseCtx<'_> {
         let down_uses_q8 = self.nff_sh.is_multiple_of(32) && lw.ffn_down.uses_dp4a();
         match &lw.ffn {
             GlimmerFfn::Fused(w_gu) => {
-                w_gu.matmul(k, &mut b.gate_up, &b.normed, act_h, m)?;
+                qmm(k, self.mv, w_gu, &mut b.gate_up, &b.normed, act_h, m)?;
                 if down_uses_q8 {
                     k.gated_mlp_split_quant_q8(&mut b.x_act, None, &b.gate_up, m, self.nff_sh as u32, 0, 0.0)?;
-                    lw.ffn_down.matmul(k, down_part, &b.gatef, Some(&b.x_act), m)?;
+                    qmm(k, self.mv, &lw.ffn_down, down_part, &b.gatef, Some(&b.x_act), m)?;
                     return Ok(());
                 }
                 k.gated_mlp_split(&mut b.gatef, &b.gate_up, m, self.nff_sh as u32, 0, 0.0)?;
             }
             GlimmerFfn::Split { gate: wg, up: wu } => {
-                wg.matmul(k, &mut b.gatef, &b.normed, act_h, m)?;
-                wu.matmul(k, &mut b.gate_up, &b.normed, act_h, m)?;
+                qmm(k, self.mv, wg, &mut b.gatef, &b.normed, act_h, m)?;
+                qmm(k, self.mv, wu, &mut b.gate_up, &b.normed, act_h, m)?;
                 k.silu_inplace(&mut b.gatef, ffsz)?;
                 k.mul_assign(&mut b.gatef, &b.gate_up, ffsz)?;
             }
         }
         if down_uses_q8 {
             k.quantize_act_q8(&mut b.x_act, &b.gatef, m * (self.nff_sh as u32 / 32))?;
-            lw.ffn_down.matmul(k, down_part, &b.gatef, Some(&b.x_act), m)?;
+            qmm(k, self.mv, &lw.ffn_down, down_part, &b.gatef, Some(&b.x_act), m)?;
         } else {
-            lw.ffn_down.matmul(k, down_part, &b.gatef, None, m)?;
+            qmm(k, self.mv, &lw.ffn_down, down_part, &b.gatef, None, m)?;
         }
         Ok(())
     }
@@ -818,6 +1092,8 @@ pub struct MuseGlimmerTpBackend {
     fallback_tables: std::collections::HashMap<tllm_core::kv::SeqId, Vec<u32>>,
     next_fallback_block: u32,
     dflash: Option<DflashTp>,
+    /// Per-GPU small-`m` GEMM kernels ([`GlimMmvq`]) for verify / draft rows.
+    mmvq: Vec<Option<GlimMmvq>>,
 }
 
 /// `DFlash2` speculative drafter state for the TP backend (drafter + context caches on GPU 0).
@@ -1291,6 +1567,7 @@ fn dflash_head(
     tp: &TpGroup,
     decode_bufs: &mut [PagedDecodeBufs],
     output: &[QuantWeight],
+    mmvq: &[Option<GlimMmvq>],
     hb: &mut DflashHeadBufs,
     vs: usize,
     h: usize,
@@ -1390,7 +1667,7 @@ fn dflash_head(
         } else {
             None
         };
-        output[gi].matmul(k, &mut db.b.logits, &db.b.normed, act_m, n_eff as u32)?;
+        qmm(k, mmvq[gi].as_ref(), &output[gi], &mut db.b.logits, &db.b.normed, act_m, n_eff as u32)?;
         k.dsa_topk_select_rows(
             idx_g,
             &db.b.logits,
@@ -1456,6 +1733,7 @@ fn dflash_head_dev(
     tp: &TpGroup,
     decode_bufs: &mut [PagedDecodeBufs],
     output: &[QuantWeight],
+    mmvq: &[Option<GlimMmvq>],
     hb: &mut DflashHeadBufs,
     vs: usize,
     h: usize,
@@ -1526,7 +1804,7 @@ fn dflash_head_dev(
         } else {
             None
         };
-        output[gi].matmul(k, &mut db.b.logits, &db.b.normed, act_m, n_eff as u32)?;
+        qmm(k, mmvq[gi].as_ref(), &output[gi], &mut db.b.logits, &db.b.normed, act_m, n_eff as u32)?;
         k.dsa_topk_select_rows(
             &mut hb.idx[gi],
             &db.b.logits,
@@ -1764,6 +2042,15 @@ impl MuseGlimmerTpBackend {
             decode_o_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_DECODE_BATCH * cfg.hidden)?));
             decode_d_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_DECODE_BATCH * cfg.hidden)?));
         }
+        let mmvq = (0..world)
+            .map(|gi| {
+                tp.ctxs[gi].bind_to_thread()?;
+                GlimMmvq::load(&tp.ctxs[gi])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(Some(mv)) = mmvq.first() {
+            tracing::info!(tensor_cores = mv.has_sk(), "glimmer-tp: small-m verify/draft GEMMs (glim_mmvq) loaded");
+        }
 
         Ok(MuseGlimmerTpBackend {
             cfg,
@@ -1793,6 +2080,7 @@ impl MuseGlimmerTpBackend {
             fallback_tables: std::collections::HashMap::new(),
             next_fallback_block: 0,
             dflash: None,
+            mmvq,
         })
     }
 
@@ -2249,6 +2537,7 @@ impl MuseGlimmerTpBackend {
                 .enumerate()
                 .map(|(gi, (b, cache))| {
                     let kernels_g = &self.tp.kernels[gi];
+                    let mv_g = self.mmvq[gi].as_ref();
                     let stream_g = &self.tp.streams[gi];
                     let layers_g = &self.layers[gi];
                     let out_norm_g = &self.output_norm[gi];
@@ -2259,6 +2548,7 @@ impl MuseGlimmerTpBackend {
                         for il in 0..cfg.n_layers {
                             let ctx = PhaseCtx {
                                 k: kernels_g,
+                                mv: mv_g,
                                 s: stream_g,
                                 layer: &layers_g[il],
                                 cfg,
@@ -2313,6 +2603,7 @@ impl MuseGlimmerTpBackend {
                             stream_g,
                             out_norm_g,
                             out_w_g,
+                            mv_g,
                             b,
                         )
                     })
@@ -2407,6 +2698,7 @@ impl MuseGlimmerTpBackend {
                 .enumerate()
                 .map(|(gi, b)| {
                     let kernels_g = &self.tp.kernels[gi];
+                    let mv_g = self.mmvq[gi].as_ref();
                     let stream_g = &self.tp.streams[gi];
                     let layers_g = &self.layers[gi];
                     let out_norm_g = &self.output_norm[gi];
@@ -2420,6 +2712,7 @@ impl MuseGlimmerTpBackend {
                         for il in 0..cfg.n_layers {
                             let ctx = PhaseCtx {
                                 k: kernels_g,
+                                mv: mv_g,
                                 s: stream_g,
                                 layer: &layers_g[il],
                                 cfg,
@@ -2462,7 +2755,8 @@ impl MuseGlimmerTpBackend {
                             kernels_g.add_assign(&mut b.x, d, len)?;
                         }
                         run_shard_lm_head(
-                            gi, vocab_sh, b_n, m, false, true, true, cfg, kernels_g, stream_g, out_norm_g, out_w_g, b,
+                            gi, vocab_sh, b_n, m, false, true, true, cfg, kernels_g, stream_g, out_norm_g, out_w_g,
+                            mv_g, b,
                         )
                     })
                 })
@@ -2686,6 +2980,7 @@ impl MuseGlimmerTpBackend {
 
             let shards = self.tp.parallel_for(|gi| -> Result<ShardHeadOut> {
                 let kernels_g = &self.tp.kernels[gi];
+                let mv_g = self.mmvq[gi].as_ref();
                 let stream_g = &self.tp.streams[gi];
                 let layers_g = &layers_all[gi];
                 let out_norm_g = &out_norm_all[gi];
@@ -2724,8 +3019,17 @@ impl MuseGlimmerTpBackend {
                     let blks = bt_exec as u32;
                     Self::dflash_capture(k, taps_ref, 0, db.dflash_feats.as_mut(), &db.b.x, m_exec, h)?;
                     for il in 0..cfg.n_layers {
-                        let ctx =
-                            PhaseCtx { k, s, layer: &layers_g[il], cfg, il, nqh_sh: nqh, nkvh_sh: nkvh, nff_sh: nff };
+                        let ctx = PhaseCtx {
+                            k,
+                            mv: mv_g,
+                            s,
+                            layer: &layers_g[il],
+                            cfg,
+                            il,
+                            nqh_sh: nqh,
+                            nkvh_sh: nkvh,
+                            nff_sh: nff,
+                        };
                         let o = unsafe { &mut *o_cells[gi].get() };
                         ctx.attn_paged(pos0, m_exec, &mut db.b, o, kv_g, &db.slots, &db.btable_1, sl_opt, blks, graph)?;
                         prof.mark(s, 1);
@@ -2830,6 +3134,7 @@ impl MuseGlimmerTpBackend {
                     stream_g,
                     out_norm_g,
                     out_w_g,
+                    mv_g,
                     &mut db.b,
                 );
                 prof.mark(stream_g, 5);
@@ -2883,6 +3188,7 @@ impl MuseGlimmerTpBackend {
 
             let shards = self.tp.parallel_for(|gi| -> Result<ShardHeadOut> {
                 let kernels_g = &self.tp.kernels[gi];
+                let mv_g = self.mmvq[gi].as_ref();
                 let stream_g = &self.tp.streams[gi];
                 let layers_g = &layers_all[gi];
                 let out_norm_g = &out_norm_all[gi];
@@ -2910,6 +3216,7 @@ impl MuseGlimmerTpBackend {
                 for il in 0..cfg.n_layers {
                     let ctx = PhaseCtx {
                         k: kernels_g,
+                        mv: mv_g,
                         s: stream_g,
                         layer: &layers_g[il],
                         cfg,
@@ -2969,6 +3276,7 @@ impl MuseGlimmerTpBackend {
                     stream_g,
                     out_norm_g,
                     out_w_g,
+                    mv_g,
                     &mut pb.b,
                 );
                 prof.mark(stream_g, 5);
@@ -3043,6 +3351,7 @@ impl MuseGlimmerTpBackend {
                 .enumerate()
                 .map(|(gi, ((((b, kv_g), sl_g), bt_g), feats_g))| {
                     let kernels_g = &self.tp.kernels[gi];
+                    let mv_g = self.mmvq[gi].as_ref();
                     let stream_g = &self.tp.streams[gi];
                     let layers_g = &self.layers[gi];
                     let out_norm_g = &self.output_norm[gi];
@@ -3054,6 +3363,7 @@ impl MuseGlimmerTpBackend {
                         for il in 0..cfg.n_layers {
                             let ctx = PhaseCtx {
                                 k: kernels_g,
+                                mv: mv_g,
                                 s: stream_g,
                                 layer: &layers_g[il],
                                 cfg,
@@ -3113,6 +3423,7 @@ impl MuseGlimmerTpBackend {
                             stream_g,
                             out_norm_g,
                             out_w_g,
+                            mv_g,
                             b,
                         );
                         prof.mark(stream_g, 5);
@@ -3297,6 +3608,7 @@ impl MuseGlimmerTpBackend {
 
         let shards = self.tp.parallel_for(|gi| -> Result<ShardHeadOut> {
             let kernels_g = &self.tp.kernels[gi];
+            let mv_g = self.mmvq[gi].as_ref();
             let stream_g = &self.tp.streams[gi];
             let layers_g = &layers_all[gi];
             let out_norm_g = &out_norm_all[gi];
@@ -3328,7 +3640,17 @@ impl MuseGlimmerTpBackend {
              -> Result<()> {
                 Self::dflash_capture(k, taps_ref, 0, db.dflash_feats.as_mut(), &db.b.x, b_run, h)?;
                 for il in 0..cfg.n_layers {
-                    let ctx = PhaseCtx { k, s, layer: &layers_g[il], cfg, il, nqh_sh: nqh, nkvh_sh: nkvh, nff_sh: nff };
+                    let ctx = PhaseCtx {
+                        k,
+                        mv: mv_g,
+                        s,
+                        layer: &layers_g[il],
+                        cfg,
+                        il,
+                        nqh_sh: nqh,
+                        nkvh_sh: nkvh,
+                        nff_sh: nff,
+                    };
                     let o = unsafe { &mut *o_cells[gi].get() };
                     ctx.attn_paged_batched(
                         b_run,
@@ -3434,6 +3756,7 @@ impl MuseGlimmerTpBackend {
                 stream_g,
                 out_norm_g,
                 out_w_g,
+                mv_g,
                 &mut db.b,
             )
         })?;
@@ -3546,19 +3869,19 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
         }
         let t0 = std::time::Instant::now();
         let (h, vs) = (self.cfg.hidden, self.vocab_sh);
-        let (tp, output, embd0) = (&self.tp, &self.output, &self.token_embd[0]);
+        let (tp, output, embd0, mmvq) = (&self.tp, &self.output, &self.token_embd[0], &self.mmvq);
         // Both heads need the decode buffers + head scratch; only one runs per draft.
         let shared = std::cell::RefCell::new((&mut self.decode_bufs, &mut df.head));
         let mut head = |normed: &CudaSlice<f32>, rows: usize, top_k: usize| {
             let mut g = shared.borrow_mut();
             let (db, hb) = &mut *g;
-            dflash_head(tp, db, output, hb, vs, h, normed, rows, top_k)
+            dflash_head(tp, db, output, mmvq, hb, vs, h, normed, rows, top_k)
         };
         let mut head_dev =
             |normed: &CudaSlice<f32>, rows: usize, top_k: usize, ci: &mut CudaSlice<u32>, cv: &mut CudaSlice<f32>| {
                 let mut g = shared.borrow_mut();
                 let (db, hb) = &mut *g;
-                dflash_head_dev(tp, db, output, hb, vs, h, normed, rows, top_k, ci, cv)
+                dflash_head_dev(tp, db, output, mmvq, hb, vs, h, normed, rows, top_k, ci, cv)
             };
         let draft = df.draft.draft_dev(seq, anchor, tokens.len() - 1, k, embd0, &mut head, Some(&mut head_dev))?;
         if !draft.is_empty() {
@@ -3824,5 +4147,84 @@ mod tests {
         // The same sequence drafting again opens a new round.
         a.pick(0, 15);
         assert_eq!(a.round_seqs, vec![0]);
+    }
+
+    /// GPU: `glim_mmvq` multi-row GEMV is bit-identical to the `m = 1` decode GEMV of each row,
+    /// and the `glim_sk` split-K tensor-core GEMM matches it to float rounding, on random `Q8_0`
+    /// weights (Glimmer TP4 `ffn_down` `n_in = 4992` with 8-byte row starts, ragged `n_out`,
+    /// forced split counts). No-op without a driver.
+    #[test]
+    fn gpu_glim_mmvq_and_sk_match_decode_gemv() -> anyhow::Result<()> {
+        use super::GlimMmvq;
+        use crate::ptx::Kernels;
+        use cudarc::driver::CudaContext;
+        use tllm_gguf::GgmlType;
+        if !crate::driver_present() {
+            eprintln!("skip gpu_glim_mmvq_and_sk_match_decode_gemv: no NVIDIA driver");
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        let s = k.stream().clone();
+        let Some(mv) = GlimMmvq::load(&ctx)? else {
+            eprintln!("skip: glim_mmvq not loaded (stale PTX or disabled)");
+            return Ok(());
+        };
+        let mut seed = 11u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for &(n_in, n_out) in &[(4992u32, 333u32), (1024, 200), (6656, 130), (96, 70)] {
+            let nblk = (n_in / 32) as usize;
+            let mut wh = vec![0u8; n_out as usize * nblk * 34 + 16];
+            for b in 0..n_out as usize * nblk {
+                let d = half::f16::from_f32(0.01 + (rnd() % 64) as f32 * 1e-3).to_bits().to_le_bytes();
+                wh[b * 34] = d[0];
+                wh[b * 34 + 1] = d[1];
+                for i in 0..32 {
+                    wh[b * 34 + 2 + i] = rnd() as u8;
+                }
+            }
+            let w = s.clone_htod(&wh)?;
+            for &m in &[1u32, 2, 5, 8, 9, 16] {
+                let xh: Vec<f32> = (0..(m * n_in) as usize).map(|_| (rnd() % 2001) as f32 * 1e-3 - 1.0).collect();
+                let x = s.clone_htod(&xh)?;
+                let mut act = s.alloc_zeros::<u8>(m as usize * nblk * 40)?;
+                k.quantize_act_q8(&mut act, &x, m * (n_in / 32))?;
+                let mut want = vec![0f32; (m * n_out) as usize];
+                for r in 0..m as usize {
+                    let a1 = s.clone_htod(&s.clone_dtoh(&act.slice(r * nblk * 40..(r + 1) * nblk * 40))?)?;
+                    let mut y1 = s.alloc_zeros::<f32>(n_out as usize)?;
+                    k.gemm_gguf(&mut y1, &w, &x, Some(&a1), 1, n_in, n_out, GgmlType::Q8_0)?;
+                    want[r * n_out as usize..(r + 1) * n_out as usize].copy_from_slice(&s.clone_dtoh(&y1)?);
+                }
+                let scale = want.iter().fold(0.0f32, |a, &v| a.max(v.abs())).max(1e-6);
+                let mut y = s.alloc_zeros::<f32>((m * n_out) as usize)?;
+                for v in 0..GlimMmvq::NAMES.len() {
+                    if mv.gemv_variant(&s, v, &mut y, &w, &act, m, n_in, n_out)? {
+                        let got = s.clone_dtoh(&y)?;
+                        let bad = got.iter().zip(&want).position(|(a, b)| a.to_bits() != b.to_bits());
+                        assert!(bad.is_none(), "{} {n_in}x{n_out} m={m}: not bit-exact at {bad:?}", GlimMmvq::NAMES[v]);
+                    }
+                }
+                for v in 0..GlimMmvq::SK_NAMES.len() {
+                    for splits in [None, Some(1), Some(3)] {
+                        if mv.sk_variant(&s, v, splits, &mut y, &w, &act, m, n_in, n_out)? {
+                            let got = s.clone_dtoh(&y)?;
+                            let err = got.iter().zip(&want).fold(0.0f32, |a, (p, q)| a.max((p - q).abs()));
+                            assert!(
+                                err <= 1e-5 * scale,
+                                "{} {n_in}x{n_out} m={m} splits {splits:?}: max err {err} (|ref| {scale})",
+                                GlimMmvq::SK_NAMES[v]
+                            );
+                        } else {
+                            assert!(!mv.has_sk() || m > 8 && v < 2, "{} refused m={m}", GlimMmvq::SK_NAMES[v]);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
