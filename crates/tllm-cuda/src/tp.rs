@@ -167,9 +167,21 @@ impl PinnedHostArena {
             return Ok(());
         }
         let _ = stream.context().bind_to_thread();
-        // Host waits / event records are not legal inside a graph capture (no caller stages
-        // there today); keep the untracked behaviour in that case.
+        // Host waits / event records are not legal inside a graph capture. A staged upload
+        // captured into a graph is also WRONG: the graph bakes this ring slot's host address and
+        // every replay copies whatever the slot holds by then. Callers must stage before capture;
+        // shout once so a new offender shows up in the logs instead of as corrupted data.
         let tracked = !stream_is_capturing(stream);
+        if !tracked {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::error!(
+                    nbytes,
+                    "PinnedHostArena::upload_async inside a CUDA graph capture: replays will read a \
+                     stale staging slot (stage the upload before capture)"
+                );
+            });
+        }
         let (off, lin_start) = self.place(nbytes);
         if tracked {
             self.wait_reuse(lin_start + nbytes as u64)?;

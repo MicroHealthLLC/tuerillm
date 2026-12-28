@@ -3762,6 +3762,8 @@ fn exec_dsa_attention_batched(
                 *idx_scores = s.alloc_zeros::<f32>(max_sparse_len.next_power_of_two())?;
             }
 
+            // Set when the per-row fallback below overwrites `btable_dev` with one sequence's table.
+            let mut bt_clobbered = false;
             for bi in 0..b_n {
                 if dsa_rows.ready {
                     break;
@@ -3775,6 +3777,7 @@ fn exec_dsa_attention_batched(
                     *btable_dev = s.alloc_zeros::<u32>(block_tables[bi].len().next_power_of_two())?;
                 }
                 pinned.upload_async(s, &block_tables[bi], &mut btable_dev.slice_mut(0..block_tables[bi].len()))?;
+                bt_clobbered = true;
                 let topk = cfg.sparse_topk.min(seq_len);
                 k.dsa_index_multihead_score_fp8_row(
                     idx_scores,
@@ -3793,8 +3796,12 @@ fn exec_dsa_attention_batched(
                 k.dsa_topk_select(&mut dsa_sel_bufs[bi], idx_scores, seq_len as u32, topk as u32)?;
                 dsa_sel_lens[bi] = Some(topk as u32);
             }
-            // Restore `flat_bt` if `btable_dev` was overwritten during sparse indexing.
-            if flat_bt.len() <= btable_dev.len() {
+            // Restore `flat_bt` only if the per-row fallback overwrote `btable_dev`. The batched
+            // `rows_ok` path never touches it, and it is the path CUDA graphs capture: an upload
+            // here would bake a pinned staging-ring HOST address into the graph, and every replay
+            // would copy whatever that ring slot holds by then into the block table (garbage
+            // block ids -> CUDA_ERROR_ILLEGAL_ADDRESS in sparse same-seq verify on Nano).
+            if bt_clobbered && flat_bt.len() <= btable_dev.len() {
                 pinned.upload_async(s, flat_bt, &mut btable_dev.slice_mut(0..flat_bt.len()))?;
             }
         } else {
