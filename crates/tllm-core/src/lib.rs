@@ -8,6 +8,7 @@ pub mod arch;
 pub mod autotune;
 pub mod catalog;
 pub mod config;
+pub mod device_sample;
 pub mod engine;
 pub mod gpu;
 pub mod grammar;

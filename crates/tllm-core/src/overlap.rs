@@ -28,7 +28,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use crate::engine::{Backend, BackendInfo, ForwardItem, StepLogits};
+use crate::device_sample::{sample_candidates, DeviceSampling};
+use crate::engine::{Backend, BackendInfo, ForwardItem, StepLogits, StepOutput};
 use crate::kv::SeqId;
 use crate::sampler::{argmax, sample, Rng, Sampled, SamplingParams};
 
@@ -124,21 +125,48 @@ impl Worker {
     fn forward(&mut self, items: &[StepItem]) -> Result<Vec<(SeqId, Sampled)>> {
         let fi: Vec<ForwardItem> = items.iter().map(|s| s.item.clone()).collect();
         let greedy: Vec<bool> = items.iter().map(|s| s.greedy).collect();
-        let out = self.backend.forward_step(&fi, &greedy)?;
-        let want: Vec<&StepItem> = items.iter().filter(|s| s.item.need_logits).collect();
+        // Device sampling requests for host-sampled rows without penalties (the seed comes from
+        // the sequence's RNG, which the worker owns while pipelining).
+        let mut sampling: Vec<Option<DeviceSampling>> = Vec::with_capacity(items.len());
+        for it in items {
+            let rs = match (&it.sample, it.greedy || !it.item.need_logits) {
+                (Some(spec), false) if spec.hist.is_none() => {
+                    let seq = it.item.seq;
+                    let rng =
+                        self.rngs.entry(seq).or_insert_with(|| spec.rng_init.clone().unwrap_or_else(|| Rng::new(seq)));
+                    DeviceSampling::for_params(&spec.params, rng)
+                }
+                _ => None,
+            };
+            sampling.push(rs);
+        }
+        let out = self.backend.forward_step_sampled(&fi, &greedy, &sampling)?;
+        let want: Vec<(&StepItem, Option<DeviceSampling>)> =
+            items.iter().zip(sampling).filter(|(s, _)| s.item.need_logits).collect();
         anyhow::ensure!(out.len() == want.len(), "backend returned {} rows for {} items", out.len(), want.len());
         // Full rows are sampled on the host, in parallel when there are several (CPU sampling
         // over a 150k-260k vocabulary is ~0.3-1 ms per row).
         let mut jobs: Vec<(usize, Vec<f32>, Option<SampleSpec>, Rng)> = Vec::new();
         let mut res: Vec<Option<Sampled>> = vec![None; want.len()];
-        for (i, (it, row)) in want.iter().zip(out).enumerate() {
+        for (i, ((it, rs), row)) in want.iter().zip(out).enumerate() {
+            let seq = it.item.seq;
+            let take_rng = |rngs: &mut HashMap<SeqId, Rng>| {
+                rngs.remove(&seq).unwrap_or_else(|| {
+                    it.sample.as_ref().and_then(|s| s.rng_init.clone()).unwrap_or_else(|| Rng::new(seq))
+                })
+            };
             match row {
-                StepLogits::GreedyToken(t) => res[i] = Some(Sampled { token: t, logprob: 0.0, top: vec![] }),
-                StepLogits::Full(r) => {
-                    let seq = it.item.seq;
-                    let rng = self.rngs.remove(&seq).unwrap_or_else(|| {
-                        it.sample.as_ref().and_then(|s| s.rng_init.clone()).unwrap_or_else(|| Rng::new(seq))
-                    });
+                StepOutput::Logits(StepLogits::GreedyToken(t)) => {
+                    res[i] = Some(Sampled { token: t, logprob: 0.0, top: vec![] })
+                }
+                StepOutput::Candidates(c) => {
+                    let mut rng = take_rng(&mut self.rngs);
+                    let s = rs.as_ref().and_then(|rs| sample_candidates(&c, rs, &mut rng));
+                    self.rngs.insert(seq, rng);
+                    res[i] = Some(s.ok_or_else(|| anyhow::anyhow!("backend returned unusable sampling candidates"))?);
+                }
+                StepOutput::Logits(StepLogits::Full(r)) => {
+                    let rng = take_rng(&mut self.rngs);
                     jobs.push((i, r, it.sample.clone(), rng));
                 }
             }
@@ -165,13 +193,13 @@ impl Worker {
         };
         for (j, s) in jobs.into_iter().zip(sampled) {
             let (i, _, _, rng) = j;
-            self.rngs.insert(want[i].item.seq, rng);
+            self.rngs.insert(want[i].0.item.seq, rng);
             res[i] = Some(s);
         }
         Ok(want
             .iter()
             .zip(res)
-            .map(|(it, s)| {
+            .map(|((it, _), s)| {
                 let s = s.expect("every row sampled");
                 self.last.insert(it.item.seq, s.token);
                 (it.item.seq, s)
@@ -304,6 +332,15 @@ impl Backend for BackendProxy {
     fn forward_step(&mut self, items: &[ForwardItem], fast_greedy: &[bool]) -> Result<Vec<StepLogits>> {
         let (items, g) = (items.to_vec(), fast_greedy.to_vec());
         call(&self.tx, move |w| w.backend.forward_step(&items, &g))
+    }
+    fn forward_step_sampled(
+        &mut self,
+        items: &[ForwardItem],
+        fast_greedy: &[bool],
+        sampling: &[Option<DeviceSampling>],
+    ) -> Result<Vec<StepOutput>> {
+        let (items, g, sp) = (items.to_vec(), fast_greedy.to_vec(), sampling.to_vec());
+        call(&self.tx, move |w| w.backend.forward_step_sampled(&items, &g, &sp))
     }
     fn mixed_batch(&self) -> bool {
         call(&self.tx, |w| w.backend.mixed_batch())
