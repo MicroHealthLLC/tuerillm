@@ -9,24 +9,182 @@ mod commands;
 mod ops_cli;
 mod tls;
 mod tui;
+
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
 mod wizard;
+#[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+mod wizard {
+    use std::path::Path;
+
+    use anyhow::Result;
+    use dialoguer::theme::ColorfulTheme;
+    use dialoguer::{Confirm, Input, Select};
+    use tllm_core::config::{self, Config, ModelEntry, RunMode};
+    use tllm_core::desktop::recommend_models;
+
+    use crate::cfgcmd::{generate_key, write_path};
+    use crate::commands::{detect_desktop_hardware, fit_tier_badge};
+
+    /// Lightweight cross-platform setup wizard for non-CUDA / macOS Apple Silicon builds.
+    pub async fn run(explicit: Option<&Path>) -> Result<()> {
+        let path = write_path(explicit);
+        let mut c = if path.exists() { Config::load(Some(&path))?.config } else { Config::default() };
+        let theme = ColorfulTheme::default();
+        println!("TueriLLM Setup (Desktop / Cross-Platform) — config: {}", path.display());
+
+        let modes = [
+            "Desktop Mode (recommended: Strata/LocalMaxxer curated models + Ollama /api/* for TueriDev)",
+            "Server Mode (multi-user OpenAI/vLLM API, unrestricted Hugging Face repos)",
+        ];
+        let def_mode = usize::from(c.server.mode == RunMode::Server);
+        let Some(mi) =
+            Select::with_theme(&theme).with_prompt("Operating mode").items(modes).default(def_mode).interact_opt()?
+        else {
+            return Ok(());
+        };
+        c.server.mode = if mi == 0 { RunMode::Desktop } else { RunMode::Server };
+        c.server.ollama_compat = c.server.mode == RunMode::Desktop;
+        if c.server.mode == RunMode::Desktop && c.server.host == "0.0.0.0" && c.server.port == 8080 {
+            c.server.host = "127.0.0.1".into();
+            c.server.port = 11434;
+        }
+
+        let hw = detect_desktop_hardware(&c.cache_dir());
+        let recs = recommend_models(&hw);
+        let mut model_labels: Vec<String> = recs
+            .iter()
+            .map(|r| {
+                let pack = r.best_pack.map(|p| p.name).unwrap_or("-");
+                format!("{}  {}  ({} · {:.1} GiB)", fit_tier_badge(r.tier, false), r.model_label, pack, r.download_gb)
+            })
+            .collect();
+        model_labels.push("Skip model selection for now".into());
+        if let Some(pick) = Select::with_theme(&theme)
+            .with_prompt("Select a default model for your hardware")
+            .items(&model_labels)
+            .default(0)
+            .interact_opt()?
+        {
+            if let Some(rec) = recs.get(pick) {
+                if let Some(pack) = rec.best_pack {
+                    for m in &mut c.models {
+                        m.default = false;
+                    }
+                    c.models.retain(|m| m.name != rec.model_id);
+                    c.models.push(ModelEntry {
+                        name: rec.model_id.into(),
+                        source: pack.source_ref(),
+                        default: true,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+
+        c.server.host = Input::with_theme(&theme).with_prompt("Listen host").default(c.server.host).interact_text()?;
+        c.server.port = Input::with_theme(&theme).with_prompt("Listen port").default(c.server.port).interact_text()?;
+
+        if c.server.api_keys.is_empty()
+            && Confirm::with_theme(&theme)
+                .with_prompt("Generate a SHA-256 hashed API key? (No = open local mode)")
+                .default(false)
+                .interact()?
+        {
+            let k = generate_key();
+            let digest = config::hash_api_key(&k);
+            c.server.api_keys.push(format!("default:{digest}"));
+            println!("\n  Your API key: {k}\n  (Save it now — only its SHA-256 digest is stored on disk)\n");
+        }
+
+        if Confirm::with_theme(&theme)
+            .with_prompt(format!("Save configuration to {}?", path.display()))
+            .default(true)
+            .interact()?
+        {
+            config::write_atomic(&path, &c.to_toml_string()?)?;
+            println!("✓ Saved {}", path.display());
+            println!("  Next: run `tuerillm desktop` for the interactive TUI or `tuerillm desktop serve`.");
+        }
+        Ok(())
+    }
+}
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Args, CommandFactory, Parser, Subcommand};
+use tllm_core::arch::Arch;
+use tllm_core::config::RunMode;
+use tllm_core::gpu::GpuInfo;
 
-const ABOUT: &str = "TueriLLM: pure-Rust multimodal LLM, Omni, STT, TTS, Music, Video & BERT server for NVIDIA GPUs.";
+/// Whether the NVIDIA CUDA driver (`libcuda.so` / `nvcuda.dll`) is available in this build and host.
+pub(crate) fn cuda_driver_present() -> bool {
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    {
+        tllm_cuda::driver_present()
+    }
+    #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+    {
+        false
+    }
+}
+
+/// Enumerate visible NVIDIA CUDA GPUs (empty on macOS, non-CUDA builds, or machines without an NVIDIA driver).
+pub(crate) fn cuda_discover() -> Result<Vec<GpuInfo>> {
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    {
+        tllm_cuda::discover()
+    }
+    #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+    {
+        Ok(vec![])
+    }
+}
+
+/// Verify embedded PTX JIT compilation on CUDA GPU `ordinal`.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+pub(crate) fn cuda_verify_ptx_jit(ordinal: usize) -> Result<()> {
+    tllm_cuda::verify_ptx_jit(ordinal)
+}
+
+#[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+#[allow(dead_code)]
+pub(crate) fn cuda_verify_ptx_jit(_ordinal: usize) -> Result<()> {
+    anyhow::bail!("CUDA support is disabled in this build")
+}
+
+/// Whether the CUDA kernel backend supports `arch` in this build.
+pub(crate) fn cuda_kernels_ready(arch: &Arch) -> bool {
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    {
+        tllm_cuda::backend::kernels_ready(arch)
+    }
+    #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+    {
+        let _ = arch;
+        false
+    }
+}
+
+fn parse_run_mode(s: &str) -> std::result::Result<RunMode, String> {
+    RunMode::parse(s).map_err(|e| e.to_string())
+}
+
+const ABOUT: &str = "TueriLLM: pure-Rust multimodal LLM, Omni, STT, TTS, Music, Video & BERT server (NVIDIA CUDA, Apple Metal, AMD/Intel Vulkan/DX12 & CPU).";
 const AFTER: &str = "\
 Getting started:
   tuerillm                            Launch the interactive TUI Control Center (novice-friendly!)
+  tuerillm desktop                    Launch Desktop Mode TUI (Strata/LocalMaxxer + Ollama API for TueriDev)
+  tuerillm desktop status             Detect GPUs/iGPUs, RAM & disk storage + ranked model fit table
+  tuerillm desktop models             List all 10 curated Strata & LocalMaxxer models with est. tok/s
+  tuerillm desktop serve qwen4-35b-a3b  Start local Desktop server on 127.0.0.1:11434 (Ollama + OpenAI API)
   tuerillm tune Qwen/Qwen3-8B-GGUF    1-step GPU + model AutoTune (max context & max users)
   tuerillm serve Qwen/Qwen3-8B-GGUF --autotune
   tuerillm catalog                    Browse popular Chat, Omni, STT, TTS, Music, Video & BERT models
   tuerillm mcp-serve                  MCP server so AI agents can configure & manage TueriLLM
   tuerillm bench -c 1,4,16            Measure TTFT, ITL, and multi-user tok/s
-  tuerillm doctor                     Verify driver, GPUs, PTX JIT, limits & security
+  tuerillm doctor                     Verify driver, GPUs/iGPUs, PTX JIT, RAM, storage & security
 
 Every config key is also an environment variable: server.port -> TLLM_SERVER_PORT.
 Run `tuerillm config keys` to list them all, `tuerillm <command> --help` for details.";
@@ -37,6 +195,9 @@ struct Cli {
     /// Config file (default: $TLLM_CONFIG, ./tuerillm.toml, ~/.config/tuerillm/config.toml, /etc/tuerillm/config.toml)
     #[arg(long, short = 'c', global = true, env = "TLLM_CONFIG")]
     config: Option<PathBuf>,
+    /// Operating mode: `server` (multi-user datacenter) or `desktop` (Strata/LocalMaxxer + Ollama API)
+    #[arg(long, global = true, env = "TLLM_MODE", value_parser = parse_run_mode)]
+    mode: Option<RunMode>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -46,6 +207,11 @@ enum Cmd {
     /// Launch the novice-friendly interactive TUI Control Center (default when run with no args)
     #[command(visible_aliases = ["menu", "tui", "dashboard"])]
     Ui,
+    /// Local Desktop Mode (Strata/LocalMaxxer curated catalog, hardware fit & Ollama API for TueriDev)
+    Desktop {
+        #[command(subcommand)]
+        action: Option<DesktopAction>,
+    },
     /// Start the OpenAI/vLLM-compatible multimodal & MCP server
     Serve(Box<ServeArgs>),
     /// 1-step GPU + model Detect & AutoTune for best speed, max context window, and max simultaneous users
@@ -88,7 +254,7 @@ enum Cmd {
     },
     /// Plan GPU placement and estimate speed and user capacity
     Plan(PlanArgs),
-    /// List NVIDIA GPUs and what each supports
+    /// List NVIDIA CUDA & wgpu (Apple Metal / AMD / Intel) GPUs and what each supports
     Gpus,
     /// Diagnose driver, GPUs, PTX JIT, host limits, cache, and security configuration
     Doctor,
@@ -103,6 +269,68 @@ enum Cmd {
     Run(RunArgs),
     /// Print shell completions (bash, zsh, fish, powershell, elvish)
     Completions { shell: clap_complete::Shell },
+}
+
+#[derive(Subcommand)]
+pub enum DesktopAction {
+    /// Detect OS, CPU, RAM, free disk storage, GPUs/iGPUs, and ranked Strata/LocalMaxxer model fit table
+    #[command(visible_aliases = ["hardware", "hw"])]
+    Status {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List all 10 curated Strata & LocalMaxxer models with fit tier, best pack, size, and est. tok/s
+    #[command(visible_aliases = ["ls", "list"])]
+    Models {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pull an allowlisted Strata/LocalMaxxer model (checks allowlist and free disk storage first)
+    Pull(DesktopPullArgs),
+    /// Start TueriLLM in Desktop Mode with Ollama `/api/*` + OpenAI `/v1/*` enabled (default 127.0.0.1:11434)
+    Serve(Box<DesktopServeArgs>),
+}
+
+#[derive(Args)]
+pub struct DesktopPullArgs {
+    /// Curated desktop model ID (e.g. `qwen4-35b-a3b`, `lfm2.5-8b-a1b:Q4_K_M`) or allowlisted HF repo
+    pub model: String,
+    /// Only show what would be downloaded without writing weights
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Args, Default)]
+pub struct DesktopServeArgs {
+    /// Optional curated desktop model ID, allowlisted HF repo, or local `.gguf` file path
+    #[arg(value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Listen address (default: 127.0.0.1 for local Desktop/TueriDev use)
+    #[arg(long)]
+    pub host: Option<String>,
+    /// Listen port (default: 11434 — Ollama-compatible port for TueriDev)
+    #[arg(long, short = 'p')]
+    pub port: Option<u16>,
+    /// Compute backend (`auto`, `cuda`, `wgpu`, `cpu`, `mock`)
+    #[arg(long, env = "TLLM_BACKEND", default_value = "auto", value_parser = ["auto", "cuda", "wgpu", "cpu", "mock"])]
+    pub backend: String,
+    /// Maximize context window to the model's full native context length
+    #[arg(long = "max-context")]
+    pub max_context: bool,
+    /// Never contact Hugging Face; serve only cached models
+    #[arg(long)]
+    pub offline: bool,
+    /// Download configured models that are missing, then exit
+    #[arg(long)]
+    pub pull_only: bool,
+    /// Log format
+    #[arg(long, value_parser = ["text", "json"])]
+    pub log_format: Option<String>,
+    /// Log level (error, warn, info, debug, trace)
+    #[arg(long)]
+    pub log_level: Option<String>,
 }
 
 #[derive(Args, Default)]
@@ -267,9 +495,15 @@ pub struct ServeArgs {
     /// vLLM compatibility flag (accepted as a safe no-op; TueriLLM never executes Python)
     #[arg(long = "trust-remote-code")]
     pub trust_remote_code: bool,
-    /// Compute backend. `mock` serves the API with a fake model for integration tests.
-    #[arg(long, default_value = "cuda", value_parser = ["cuda", "mock"])]
+    /// Expose Ollama-compatible `/api/*` endpoints (automatically enabled in Desktop Mode)
+    #[arg(long = "ollama-compat", env = "TLLM_OLLAMA_COMPAT")]
+    pub ollama_compat: bool,
+    /// Compute backend (`auto` picks CUDA on NVIDIA or `wgpu`/tiered CPU on Apple/AMD/Intel; `mock` for tests).
+    #[arg(long, env = "TLLM_BACKEND", default_value = "auto", value_parser = ["auto", "cuda", "wgpu", "cpu", "mock"])]
     pub backend: String,
+    /// Effective run-mode override injected from global `--mode` or `tuerillm desktop serve`
+    #[arg(skip)]
+    pub mode_override: Option<RunMode>,
     /// Log format
     #[arg(long, value_parser = ["text", "json"])]
     pub log_format: Option<String>,
@@ -325,6 +559,9 @@ pub struct CatalogArgs {
     /// Emit machine-readable JSON
     #[arg(long)]
     pub json: bool,
+    /// Effective run-mode override injected from global `--mode`
+    #[arg(skip)]
+    pub mode_override: Option<RunMode>,
 }
 
 #[derive(Args)]
@@ -337,6 +574,9 @@ pub struct PullArgs {
     /// Only show what would be downloaded
     #[arg(long)]
     pub dry_run: bool,
+    /// Effective run-mode override injected from global `--mode` or `tuerillm desktop pull`
+    #[arg(skip)]
+    pub mode_override: Option<RunMode>,
 }
 
 #[derive(Args)]
@@ -356,6 +596,9 @@ pub struct SearchArgs {
     /// Pull a result by its number without prompting (e.g. --pull 1)
     #[arg(long)]
     pub pull: Option<usize>,
+    /// Effective run-mode override injected from global `--mode`
+    #[arg(skip)]
+    pub mode_override: Option<RunMode>,
 }
 
 #[derive(Args)]
@@ -407,49 +650,86 @@ pub struct RunArgs {
     /// Show the model's reasoning
     #[arg(long)]
     pub show_reasoning: bool,
+    /// Effective run-mode override injected from global `--mode`
+    #[arg(skip)]
+    pub mode_override: Option<RunMode>,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let cfg_path = cli.config.clone();
+    let mode_override = cli.mode;
     rt.block_on(async move {
         match cli.cmd {
             None => {
                 if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-                    tui::run(cfg_path.as_deref()).await
+                    tui::run(cfg_path.as_deref(), mode_override).await
                 } else {
                     Cli::command().print_help()?;
                     println!();
                     Ok(())
                 }
             }
-            Some(Cmd::Ui) => tui::run(cfg_path.as_deref()).await,
-            Some(Cmd::Serve(a)) => commands::serve(cfg_path.as_deref(), *a).await,
+            Some(Cmd::Ui) => tui::run(cfg_path.as_deref(), mode_override).await,
+            Some(Cmd::Desktop { action }) => match action {
+                None => tui::run(cfg_path.as_deref(), Some(RunMode::Desktop)).await,
+                Some(DesktopAction::Status { json }) => commands::desktop_status(cfg_path.as_deref(), json),
+                Some(DesktopAction::Models { json }) => commands::desktop_models_cmd(cfg_path.as_deref(), json),
+                Some(DesktopAction::Pull(a)) => {
+                    commands::pull(
+                        cfg_path.as_deref(),
+                        PullArgs {
+                            model: a.model,
+                            allow_low_bit: true,
+                            dry_run: a.dry_run,
+                            mode_override: Some(RunMode::Desktop),
+                        },
+                    )
+                    .await
+                }
+                Some(DesktopAction::Serve(a)) => commands::desktop_serve(cfg_path.as_deref(), *a).await,
+            },
+            Some(Cmd::Serve(mut a)) => {
+                a.mode_override = mode_override;
+                commands::serve(cfg_path.as_deref(), *a).await
+            }
             Some(Cmd::Tune(a)) => commands::tune(cfg_path.as_deref(), a).await,
-            Some(Cmd::Catalog(a)) => commands::catalog_cmd(cfg_path.as_deref(), a).await,
+            Some(Cmd::Catalog(mut a)) => {
+                a.mode_override = mode_override;
+                commands::catalog_cmd(cfg_path.as_deref(), a).await
+            }
             Some(Cmd::McpServe) => {
-                let gpus = tllm_cuda::discover().unwrap_or_default();
+                let gpus = cuda_discover().unwrap_or_default();
                 tllm_server::mcp_admin::run_stdio(cfg_path.as_deref(), gpus).await
             }
             Some(Cmd::Setup) => wizard::run(cfg_path.as_deref()).await,
             Some(Cmd::Config(c)) => cfgcmd::run(cfg_path.as_deref(), c),
-            Some(Cmd::Search(a)) => commands::search(cfg_path.as_deref(), a).await,
-            Some(Cmd::Pull(a)) => commands::pull(cfg_path.as_deref(), a).await,
+            Some(Cmd::Search(mut a)) => {
+                a.mode_override = mode_override;
+                commands::search(cfg_path.as_deref(), a).await
+            }
+            Some(Cmd::Pull(mut a)) => {
+                a.mode_override = mode_override;
+                commands::pull(cfg_path.as_deref(), a).await
+            }
             Some(Cmd::List) => commands::list(cfg_path.as_deref()),
             Some(Cmd::Rm { model }) => commands::rm(cfg_path.as_deref(), &model),
             Some(Cmd::Show { model }) => commands::show(cfg_path.as_deref(), &model).await,
             Some(Cmd::Inspect { model }) => ops_cli::inspect(cfg_path.as_deref(), &model).await,
             Some(Cmd::Plan(a)) => commands::plan(cfg_path.as_deref(), a).await,
             Some(Cmd::Gpus) => commands::gpus(),
-            Some(Cmd::Doctor) => ops_cli::doctor(cfg_path.as_deref()),
+            Some(Cmd::Doctor) => ops_cli::doctor(cfg_path.as_deref(), mode_override),
             Some(Cmd::Ps(mut a)) => {
                 a.once = true;
                 ops_cli::top(cfg_path.as_deref(), a).await
             }
             Some(Cmd::Top(a)) => ops_cli::top(cfg_path.as_deref(), a).await,
             Some(Cmd::Bench(a)) => ops_cli::bench(cfg_path.as_deref(), a).await,
-            Some(Cmd::Run(a)) => commands::run_chat(cfg_path.as_deref(), a).await,
+            Some(Cmd::Run(mut a)) => {
+                a.mode_override = mode_override;
+                commands::run_chat(cfg_path.as_deref(), a).await
+            }
             Some(Cmd::Completions { shell }) => {
                 clap_complete::generate(shell, &mut Cli::command(), "tuerillm", &mut std::io::stdout());
                 Ok(())
@@ -464,8 +744,9 @@ mod tests {
 
     #[test]
     fn cli_is_consistent_and_parses_vllm_sglang_engine_flags() {
-        // `serve` only: `bench --concurrency -c` clashes with the global `--config -c` (pre-existing).
+        // `serve` and `desktop` subcommands: `bench --concurrency -c` clashes with global `--config -c` (pre-existing).
         Cli::command().find_subcommand("serve").expect("serve subcommand").clone().debug_assert();
+        Cli::command().find_subcommand("desktop").expect("desktop subcommand").clone().debug_assert();
         let cli = Cli::try_parse_from([
             "tuerillm",
             "serve",
@@ -500,5 +781,54 @@ mod tests {
         let Some(Cmd::Serve(a)) = cli.cmd else { panic!("expected serve") };
         assert!(a.no_async_scheduling);
         assert_eq!(a.cuda_graph_sizes, vec![1, 4, 16]);
+    }
+
+    #[test]
+    fn cli_parses_desktop_mode_flags_and_subcommands() {
+        let cli = Cli::try_parse_from(["tuerillm", "--mode", "desktop"]).unwrap();
+        assert_eq!(cli.mode, Some(RunMode::Desktop));
+        assert!(cli.cmd.is_none());
+
+        let cli = Cli::try_parse_from(["tuerillm", "serve", "--mode", "desktop", "--ollama-compat", "qwen4-35b-a3b"])
+            .unwrap();
+        assert_eq!(cli.mode, Some(RunMode::Desktop));
+        let Some(Cmd::Serve(a)) = cli.cmd else { panic!("expected serve") };
+        assert!(a.ollama_compat);
+        assert_eq!(a.model_pos.as_deref(), Some("qwen4-35b-a3b"));
+        assert_eq!(a.backend, "auto");
+
+        let cli = Cli::try_parse_from(["tuerillm", "desktop"]).unwrap();
+        assert!(matches!(cli.cmd, Some(Cmd::Desktop { action: None })));
+
+        let cli = Cli::try_parse_from(["tuerillm", "desktop", "hardware", "--json"]).unwrap();
+        assert!(matches!(cli.cmd, Some(Cmd::Desktop { action: Some(DesktopAction::Status { json: true }) })));
+
+        let cli = Cli::try_parse_from(["tuerillm", "desktop", "models"]).unwrap();
+        assert!(matches!(cli.cmd, Some(Cmd::Desktop { action: Some(DesktopAction::Models { json: false }) })));
+
+        let cli = Cli::try_parse_from(["tuerillm", "desktop", "pull", "qwen4-35b-a3b", "--dry-run"]).unwrap();
+        let Some(Cmd::Desktop { action: Some(DesktopAction::Pull(p)) }) = cli.cmd else {
+            panic!("expected desktop pull");
+        };
+        assert_eq!(p.model, "qwen4-35b-a3b");
+        assert!(p.dry_run);
+
+        let cli = Cli::try_parse_from([
+            "tuerillm",
+            "desktop",
+            "serve",
+            "lfm2.5-8b-a1b",
+            "--port",
+            "11434",
+            "--backend",
+            "wgpu",
+        ])
+        .unwrap();
+        let Some(Cmd::Desktop { action: Some(DesktopAction::Serve(s)) }) = cli.cmd else {
+            panic!("expected desktop serve");
+        };
+        assert_eq!(s.model.as_deref(), Some("lfm2.5-8b-a1b"));
+        assert_eq!(s.port, Some(11434));
+        assert_eq!(s.backend, "wgpu");
     }
 }

@@ -14,10 +14,10 @@ use clap::Args;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tllm_core::arch::ModelSpec;
-use tllm_core::config::Config;
+use tllm_core::config::{Config, RunMode};
 use tllm_core::gpu;
 
-use crate::commands::{human, open_for_inspect};
+use crate::commands::{detect_desktop_hardware, human, open_for_inspect, wgpu_adapter_to_desktop_gpu};
 
 #[derive(Args, Clone)]
 pub struct TopArgs {
@@ -196,10 +196,11 @@ pub async fn inspect(explicit: Option<&Path>, model: &str) -> Result<()> {
     Ok(())
 }
 
-/// `tuerillm doctor` — end-to-end environment, GPU, PTX JIT, and security health check.
-pub fn doctor(explicit: Option<&Path>) -> Result<()> {
+/// `tuerillm doctor` — end-to-end environment, GPU/iGPU, RAM, storage, PTX JIT, and security health check.
+pub fn doctor(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Result<()> {
     println!("TueriLLM Doctor (v{})\n", env!("CARGO_PKG_VERSION"));
     let mut warnings = 0usize;
+    let mut cache_dir = tllm_core::config::default_cache_dir();
 
     // 1. Config check
     match Config::load(explicit) {
@@ -214,6 +215,17 @@ pub fn doctor(explicit: Option<&Path>) -> Result<()> {
                 println!("  [FAIL] Configuration errors in {src}: {:?}", errs);
                 warnings += errs.len();
             }
+            let eff_mode = mode_override.unwrap_or(loaded.config.server.mode);
+            let ollama_on = eff_mode == RunMode::Desktop || loaded.config.server.ollama_compat;
+            println!(
+                "  [OK]   Mode: {}  |  Ollama API (/api/*): {}",
+                if eff_mode == RunMode::Desktop {
+                    "desktop (Strata/LocalMaxxer allowlist active)"
+                } else {
+                    "server (multi-user datacenter)"
+                },
+                if ollama_on { "ENABLED" } else { "disabled" }
+            );
             // 2. Security posture
             let pols = loaded.config.resolved_key_policies().unwrap_or_default();
             if pols.is_empty() {
@@ -239,11 +251,11 @@ pub fn doctor(explicit: Option<&Path>) -> Result<()> {
                 println!("  [INFO] TLS: plain HTTP (pass --tls-cert / --tls-key for native rustls HTTPS)");
             }
             // 3. Cache directory
-            let cache = loaded.config.cache_dir();
-            match std::fs::create_dir_all(&cache) {
-                Ok(_) => println!("  [OK]   Model cache writable: {}", cache.display()),
+            cache_dir = loaded.config.cache_dir();
+            match std::fs::create_dir_all(&cache_dir) {
+                Ok(_) => println!("  [OK]   Model cache writable: {}", cache_dir.display()),
                 Err(e) => {
-                    println!("  [WARN] Model cache {} not writable: {e}", cache.display());
+                    println!("  [WARN] Model cache {} not writable: {e}", cache_dir.display());
                     warnings += 1;
                 }
             }
@@ -254,21 +266,67 @@ pub fn doctor(explicit: Option<&Path>) -> Result<()> {
         }
     }
 
-    // 4. Linux memlock check (pinned RAM for tiered MoE offload)
+    // 4. Cross-platform Host Hardware, RAM & Free Storage check
+    let hw = detect_desktop_hardware(&cache_dir);
+    println!(
+        "  [OK]   Host: {}/{} · {} CPU cores · {} avail / {} total RAM",
+        hw.os,
+        hw.arch,
+        hw.cpu_cores,
+        human(hw.avail_ram_bytes.max((hw.total_ram_bytes * 3) / 4)),
+        human(hw.total_ram_bytes)
+    );
+    if hw.storage_total_bytes > 0 {
+        println!(
+            "  [OK]   Storage ({}): {} free / {} total",
+            hw.cache_dir.display(),
+            human(hw.storage_free_bytes),
+            human(hw.storage_total_bytes)
+        );
+    }
+
+    // 5. Linux memlock check (pinned RAM for tiered MoE offload)
+    #[cfg(target_os = "linux")]
     if let Ok(limits_txt) = std::fs::read_to_string("/proc/self/limits") {
         if let Some(line) = limits_txt.lines().find(|l| l.contains("Max locked memory")) {
             println!("  [INFO] Host pinned-RAM limit: {}", line.split_whitespace().collect::<Vec<_>>().join(" "));
         }
     }
 
-    // 5. CUDA Driver & PTX JIT check
-    if !tllm_cuda::driver_present() {
-        println!(
-            "  [WARN] CUDA driver (`libcuda.so`) not detected on this host (CPU commands & `--backend mock` work)"
-        );
-        warnings += 1;
+    // 6. Cross-platform wgpu GPU / iGPU check (Apple Metal, AMD Vulkan/DX12, Intel Vulkan/DX12)
+    let wgpu_adapters = tllm_wgpu::probe_adapters();
+    if !wgpu_adapters.is_empty() {
+        println!("  [OK]   wgpu desktop backend: {} hardware GPU/iGPU adapter(s) detected", wgpu_adapters.len());
+        for a in &wgpu_adapters {
+            let dg = wgpu_adapter_to_desktop_gpu(a);
+            let mem_kind = if dg.unified_memory { "unified" } else { "est. VRAM" };
+            println!(
+                "         [{}] {} ({}/{}, {} {}, ~{:.0} GB/s)",
+                a.index,
+                a.name,
+                dg.vendor,
+                dg.backend,
+                human(dg.vram_bytes),
+                mem_kind,
+                dg.est_bw_gbs
+            );
+        }
+    }
+
+    // 7. NVIDIA CUDA Driver & PTX JIT check
+    if !crate::cuda_driver_present() {
+        if wgpu_adapters.is_empty() {
+            println!(
+                "  [INFO] CUDA driver not detected — Desktop Mode will run via multi-threaded pure-Rust tiered CPU + mmap backend"
+            );
+        } else {
+            println!(
+                "  [INFO] CUDA driver not detected — using native wgpu ({}) + tiered RAM/mmap backend",
+                wgpu_adapter_to_desktop_gpu(&wgpu_adapters[0]).backend
+            );
+        }
     } else {
-        match tllm_cuda::discover() {
+        match crate::cuda_discover() {
             Ok(gpus) if gpus.is_empty() => {
                 println!("  [WARN] CUDA driver loaded, but 0 GPUs visible (check CUDA_VISIBLE_DEVICES)");
                 warnings += 1;
@@ -288,9 +346,9 @@ pub fn doctor(explicit: Option<&Path>) -> Result<()> {
                     );
                 }
                 if let Some(first) = gpus.first().filter(|g| g.supported()) {
-                    match tllm_cuda::verify_ptx_jit(first.ordinal as usize) {
+                    match crate::cuda_verify_ptx_jit(first.ordinal as usize) {
                         Ok(_) => println!(
-                            "  [OK]   PTX JIT verified: all 67 kernels compiled cleanly on GPU [{}]",
+                            "  [OK]   PTX JIT verified: all embedded kernels compiled cleanly on GPU [{}]",
                             first.ordinal
                         ),
                         Err(e) => {

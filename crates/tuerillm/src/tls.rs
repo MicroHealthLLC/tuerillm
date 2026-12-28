@@ -86,6 +86,7 @@ pub fn self_signed_paths(cfg_path: &Path) -> (PathBuf, PathBuf) {
 pub fn default_san_hosts(c: &Config) -> Vec<String> {
     let mut v: Vec<String> = vec!["localhost".into(), "127.0.0.1".into(), "::1".into()];
     let host_name = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
         .ok()
         .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
         .map(|h| h.trim().to_string())

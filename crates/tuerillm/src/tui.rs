@@ -22,11 +22,17 @@ use serde_json::{json, Value};
 use tllm_core::arch::ModelSpec;
 use tllm_core::autotune::{autotune, HostHardware, TuneProfile};
 use tllm_core::catalog;
-use tllm_core::config::{default_write_path, hash_api_key, write_atomic, Config, KeyPolicy, ModelEntry};
+use tllm_core::config::{default_write_path, hash_api_key, write_atomic, Config, KeyPolicy, ModelEntry, RunMode};
+use tllm_core::desktop::{
+    assess_fit, find_desktop_model, recommend_models, resolve_desktop_source, validate_desktop_source, DesktopHardware,
+    FitTier,
+};
 use tllm_gguf::Gguf;
 use tllm_hub::ModelRef;
 
-use crate::commands::{self, human};
+use crate::commands::{
+    self, detect_desktop_hardware, fit_tier_badge, human, print_desktop_hardware_summary, print_desktop_models_table,
+};
 use crate::tls::{self, ClientTls};
 use crate::ServeArgs;
 
@@ -44,30 +50,32 @@ fn short_alias(repo: &str) -> String {
     tail.strip_suffix("-GGUF").or_else(|| tail.strip_suffix("-gguf")).unwrap_or(tail).to_ascii_lowercase()
 }
 
-fn print_dashboard_banner(c: &Config, cfg_path: &Path) {
-    let gpus = tllm_cuda::discover().unwrap_or_default();
-    let hw = HostHardware::detect(gpus);
+fn print_dashboard_banner(c: &Config, cfg_path: &Path, hw: &DesktopHardware, active_mode: RunMode) {
+    let cuda_gpus = crate::cuda_discover().unwrap_or_default();
     let cached = commands::hub(c, true).and_then(|h| Ok(h.list_local()?)).unwrap_or_default();
     let cached_bytes: u64 = cached.iter().map(|m| m.total_bytes).sum();
     let pols = c.resolved_key_policies().unwrap_or_default();
+    let ollama_on = active_mode == RunMode::Desktop || c.server.ollama_compat;
 
     println!("\n\x1b[1;36m╭──────────────────────────────────────────────────────────────────────────────╮\x1b[0m");
     println!(
         "\x1b[1;36m│\x1b[0m  \x1b[1;37mTueriLLM Control Center\x1b[0m  v{:<10}  Pure-Rust Multimodal Inference Engine \x1b[1;36m│\x1b[0m",
         env!("CARGO_PKG_VERSION")
     );
-    println!("\x1b[1;36m├──────────────────────────────────────────────────────────────────────────────┤\x1b[0m");
-
-    if hw.gpus.is_empty() {
+    if active_mode == RunMode::Desktop {
         println!(
-            "\x1b[1;36m│\x1b[0m  \x1b[1;33mGPU:\x1b[0m      No CUDA GPU detected ({} CPU cores, {} host RAM)",
-            hw.cpu_cores,
-            human(hw.total_ram_bytes)
+            "\x1b[1;36m│\x1b[0m  \x1b[1;32m🖥️  DESKTOP MODE\x1b[0m (Strata/LocalMaxxer · Ollama /api/* ON · TueriDev Ready)"
         );
     } else {
-        for g in &hw.gpus {
+        let ollama_tag = if ollama_on { " · Ollama /api/* ON" } else { "" };
+        println!("\x1b[1;36m│\x1b[0m  \x1b[1;34m🏢  SERVER MODE\x1b[0m (Multi-User Datacenter{ollama_tag})");
+    }
+    println!("\x1b[1;36m├──────────────────────────────────────────────────────────────────────────────┤\x1b[0m");
+
+    if !cuda_gpus.is_empty() {
+        for g in &cuda_gpus {
             println!(
-                "\x1b[1;36m│\x1b[0m  \x1b[1;32mGPU [{}]:\x1b[0m  {} ({}, {} free / {} total, ~{:.0} GB/s)",
+                "\x1b[1;36m│\x1b[0m  \x1b[1;32mCUDA [{}]:\x1b[0m {} ({}, {} free / {} total, ~{:.0} GB/s)",
                 g.ordinal,
                 g.name,
                 g.cc,
@@ -76,13 +84,42 @@ fn print_dashboard_banner(c: &Config, cfg_path: &Path) {
                 g.mem_bw_gbs
             );
         }
+    }
+    let non_cuda_gpus: Vec<_> = hw
+        .gpus
+        .iter()
+        .filter(|g| !(g.backend == tllm_core::desktop::ComputeBackend::Cuda && !cuda_gpus.is_empty()))
+        .collect();
+    if !non_cuda_gpus.is_empty() {
+        for (i, g) in non_cuda_gpus.iter().enumerate() {
+            let mem_kind = if g.unified_memory { "unified" } else { "VRAM" };
+            let form = if g.integrated { "iGPU" } else { "dGPU" };
+            println!(
+                "\x1b[1;36m│\x1b[0m  \x1b[1;32mGPU  [{}]:\x1b[0m {} [{}/{} · {}] ({} {}, ~{:.0} GB/s)",
+                i,
+                g.name,
+                g.vendor,
+                g.backend,
+                form,
+                human(g.vram_bytes),
+                mem_kind,
+                g.est_bw_gbs
+            );
+        }
+    } else if cuda_gpus.is_empty() {
         println!(
-            "\x1b[1;36m│\x1b[0m  \x1b[1;34mHost:\x1b[0m     {} RAM ({} avail) · {} CPU cores",
-            human(hw.total_ram_bytes),
-            human(hw.avail_ram_bytes),
-            hw.cpu_cores
+            "\x1b[1;36m│\x1b[0m  \x1b[1;33mGPU:\x1b[0m      No GPU detected — tiered pure-Rust CPU + mmap backend active"
         );
     }
+    println!(
+        "\x1b[1;36m│\x1b[0m  \x1b[1;34mHost:\x1b[0m     {}/{} · {} cores · {} RAM ({} avail) · {} free disk",
+        hw.os,
+        hw.arch,
+        hw.cpu_cores,
+        human(hw.total_ram_bytes),
+        human(hw.avail_ram_bytes.max((hw.total_ram_bytes * 3) / 4)),
+        human(hw.storage_free_bytes)
+    );
 
     println!(
         "\x1b[1;36m│\x1b[0m  \x1b[1;35mModels:\x1b[0m   {} downloaded ({}) · {} configured in server",
@@ -96,67 +133,164 @@ fn print_dashboard_banner(c: &Config, cfg_path: &Path) {
         format!("Protected ({} API key policy/policies active)", pols.len())
     };
     println!("\x1b[1;36m│\x1b[0m  \x1b[1;33mSecurity:\x1b[0m {auth_str}");
+    let api_note = if ollama_on { " (OpenAI /v1/* + Ollama /api/*)" } else { " (OpenAI /v1/*)" };
     println!(
-        "\x1b[1;36m│\x1b[0m  \x1b[2mConfig:   {} · Listen {}://{}:{}\x1b[0m",
+        "\x1b[1;36m│\x1b[0m  \x1b[2mConfig:   {} · Listen {}://{}:{}{}\x1b[0m",
         cfg_path.display(),
         tls::scheme(c),
         c.server.host,
-        c.server.port
+        c.server.port,
+        api_note
     );
     println!("\x1b[1;36m╰──────────────────────────────────────────────────────────────────────────────╯\x1b[0m");
 }
 
-pub async fn run(explicit: Option<&Path>) -> Result<()> {
+fn toggle_mode(c: &mut Config, cfg_path: &Path, session_mode: &mut Option<RunMode>) -> Result<()> {
+    let cur = session_mode.unwrap_or(c.server.mode);
+    let next = if cur == RunMode::Desktop { RunMode::Server } else { RunMode::Desktop };
+    c.server.mode = next;
+    match next {
+        RunMode::Desktop => {
+            c.server.ollama_compat = true;
+            if c.server.host == "0.0.0.0" && c.server.port == 8080 {
+                c.server.host = "127.0.0.1".into();
+                c.server.port = 11434;
+            }
+            println!(
+                "\n✓ Switched to \x1b[1;32mDESKTOP MODE\x1b[0m (Strata/LocalMaxxer allowlist · Ollama API ON · {}:{}).",
+                c.server.host, c.server.port
+            );
+        }
+        RunMode::Server => {
+            c.server.ollama_compat = false;
+            if c.server.host == "127.0.0.1" && c.server.port == 11434 {
+                c.server.host = "0.0.0.0".into();
+                c.server.port = 8080;
+            }
+            println!(
+                "\n✓ Switched to \x1b[1;34mSERVER MODE\x1b[0m (Multi-User Datacenter · full Hugging Face access · {}:{}).",
+                c.server.host, c.server.port
+            );
+        }
+    }
+    write_atomic(cfg_path, &c.to_toml_string()?)?;
+    *session_mode = Some(next);
+    Ok(())
+}
+
+pub async fn run(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Result<()> {
     let cfg_path = resolve_cfg_path(explicit);
+    let mut session_mode = mode_override;
     loop {
         let mut c = Config::load(explicit).map(|l| l.config).unwrap_or_default();
-        print_dashboard_banner(&c, &cfg_path);
+        let active_mode = session_mode.unwrap_or(c.server.mode);
+        let hw = detect_desktop_hardware(&c.cache_dir());
+        print_dashboard_banner(&c, &cfg_path, &hw, active_mode);
 
-        let items = [
-            "🚀 Quick Launch Server       (Pick model → Tune flags → Start serving)",
-            "💬 Chat & Test a Model       (Interactive chat, reasoning trace, live TTFT & tok/s)",
-            "📦 Browse Popular Models     (Chat, Omni, STT, TTS, Music, Video, BERT)",
-            "🔎 Search Hugging Face Hub   (Find & download GGUF, Safetensors, or ONNX)",
-            "⚡ 1-Step Detect & AutoTune  (Max context window + max simultaneous users)",
-            "🎛️  Engine & Speculative Tune (Speculative decoding, KV dtype, CUDA graphs, batching)",
-            "🗂️  Manage Local Models       (Inspect, register, set default, or delete)",
-            "🔐 Security & API Keys       (Optional keys, SHA-256 policies, quotas)",
-            "🤖 AI / MCP Setup Guide      (Let Claude / Cursor / Antigravity configure TueriLLM)",
-            "🩺 System Doctor & Wizard    (Run diagnostics or full config editor)",
-            "🚪 Exit",
-        ];
-
-        let Some(choice) = Select::with_theme(&theme())
-            .with_prompt("Choose an action (↑/↓ arrows, Enter to select, Esc/q to exit)")
-            .items(items)
-            .default(0)
-            .interact_opt()?
-        else {
-            break;
-        };
-
-        match choice {
-            0 => {
-                if quick_launch(explicit, &mut c, &cfg_path).await? {
-                    return Ok(());
+        if active_mode == RunMode::Desktop {
+            let items = [
+                "🚀 Quick Launch Desktop Server (Ollama /api/* + OpenAI /v1/* for TueriDev)",
+                "📦 Browse Strata & LocalMaxxer (Hardware-scored fit tiers, pack sizes & est. tok/s)",
+                "⬇️  Pull by Model ID / HF Repo  (Allowlist-enforced Strata/LocalMaxxer download)",
+                "💬 Chat & Test a Model         (Interactive chat, reasoning trace, live TTFT & tok/s)",
+                "🖥️  Hardware & Model Fit Table  (GPUs/iGPUs, RAM, Free Storage & Ranked Fit)",
+                "🔄 Switch Mode (Desktop ↔ Server) — Switch to Server Mode",
+                "🎛️  Engine & Speculative Tune   (Speculative decoding, KV dtype, batching)",
+                "🗂️  Manage Local Models         (Inspect, register, set default, or delete)",
+                "🔐 Security & API Keys         (Optional keys, SHA-256 policies, TLS)",
+                "🤖 AI / MCP Setup Guide        (Let Claude / Cursor / Antigravity configure TueriLLM)",
+                "🩺 System Doctor & Wizard      (Run diagnostics or full config editor)",
+                "🚪 Exit",
+            ];
+            let Some(choice) = Select::with_theme(&theme())
+                .with_prompt("Desktop Mode — Choose an action (↑/↓ arrows, Enter to select, Esc/q to exit)")
+                .items(items)
+                .default(0)
+                .interact_opt()?
+            else {
+                break;
+            };
+            match choice {
+                0 => {
+                    if quick_launch(explicit, &mut c, &cfg_path, active_mode, &hw).await? {
+                        return Ok(());
+                    }
                 }
+                1 => browse_desktop_models(&mut c, &cfg_path, &hw).await?,
+                2 => desktop_manual_pull(&mut c, &cfg_path, &hw, &mut session_mode).await?,
+                3 => interactive_chat_tester(explicit, &mut c, &cfg_path, active_mode, &hw).await?,
+                4 => {
+                    println!();
+                    print_desktop_hardware_summary(&hw);
+                    print_desktop_models_table(&hw);
+                    let _ = Input::<String>::with_theme(&theme())
+                        .with_prompt("\nPress Enter to return to Control Center")
+                        .allow_empty(true)
+                        .interact_text();
+                }
+                5 => toggle_mode(&mut c, &cfg_path, &mut session_mode)?,
+                6 => interactive_engine_flags(&mut c, &cfg_path)?,
+                7 => manage_local_models(&mut c, &cfg_path).await?,
+                8 => manage_security(&mut c, &cfg_path)?,
+                9 => show_mcp_guide(&c, &cfg_path)?,
+                10 => doctor_or_wizard(explicit, Some(active_mode)).await?,
+                _ => break,
             }
-            1 => interactive_chat_tester(explicit, &mut c, &cfg_path).await?,
-            2 => browse_catalog(&mut c, &cfg_path).await?,
-            3 => interactive_hf_search(&mut c, &cfg_path).await?,
-            4 => interactive_autotune(&mut c, &cfg_path)?,
-            5 => interactive_engine_flags(&mut c, &cfg_path)?,
-            6 => manage_local_models(&mut c, &cfg_path).await?,
-            7 => manage_security(&mut c, &cfg_path)?,
-            8 => show_mcp_guide(&c, &cfg_path)?,
-            9 => doctor_or_wizard(explicit).await?,
-            _ => break,
+        } else {
+            let items = [
+                "🚀 Quick Launch Server       (Pick model → Tune flags → Start serving)",
+                "💬 Chat & Test a Model       (Interactive chat, reasoning trace, live TTFT & tok/s)",
+                "📦 Browse Popular Models     (Chat, Omni, STT, TTS, Music, Video, BERT)",
+                "🔎 Search Hugging Face Hub   (Find & download GGUF, Safetensors, or ONNX)",
+                "🔄 Switch Mode (Desktop ↔ Server) — Switch to Desktop Mode (Strata/LocalMaxxer · Ollama API)",
+                "⚡ 1-Step Detect & AutoTune  (Max context window + max simultaneous users)",
+                "🎛️  Engine & Speculative Tune (Speculative decoding, KV dtype, CUDA graphs, batching)",
+                "🗂️  Manage Local Models       (Inspect, register, set default, or delete)",
+                "🔐 Security & API Keys       (Optional keys, SHA-256 policies, quotas)",
+                "🤖 AI / MCP Setup Guide      (Let Claude / Cursor / Antigravity configure TueriLLM)",
+                "🩺 System Doctor & Wizard    (Run diagnostics or full config editor)",
+                "🚪 Exit",
+            ];
+
+            let Some(choice) = Select::with_theme(&theme())
+                .with_prompt("Server Mode — Choose an action (↑/↓ arrows, Enter to select, Esc/q to exit)")
+                .items(items)
+                .default(0)
+                .interact_opt()?
+            else {
+                break;
+            };
+
+            match choice {
+                0 => {
+                    if quick_launch(explicit, &mut c, &cfg_path, active_mode, &hw).await? {
+                        return Ok(());
+                    }
+                }
+                1 => interactive_chat_tester(explicit, &mut c, &cfg_path, active_mode, &hw).await?,
+                2 => browse_catalog(&mut c, &cfg_path).await?,
+                3 => interactive_hf_search(&mut c, &cfg_path).await?,
+                4 => toggle_mode(&mut c, &cfg_path, &mut session_mode)?,
+                5 => interactive_autotune(&mut c, &cfg_path)?,
+                6 => interactive_engine_flags(&mut c, &cfg_path)?,
+                7 => manage_local_models(&mut c, &cfg_path).await?,
+                8 => manage_security(&mut c, &cfg_path)?,
+                9 => show_mcp_guide(&c, &cfg_path)?,
+                10 => doctor_or_wizard(explicit, Some(active_mode)).await?,
+                _ => break,
+            }
         }
     }
     Ok(())
 }
 
-async fn quick_launch(explicit: Option<&Path>, c: &mut Config, cfg_path: &Path) -> Result<bool> {
+async fn quick_launch(
+    explicit: Option<&Path>,
+    c: &mut Config,
+    cfg_path: &Path,
+    active_mode: RunMode,
+    hw: &DesktopHardware,
+) -> Result<bool> {
     let h = commands::hub(c, true)?;
     let local = h.list_local().unwrap_or_default();
 
@@ -174,11 +308,19 @@ async fn quick_launch(explicit: Option<&Path>, c: &mut Config, cfg_path: &Path) 
             choices.push((format!("[Downloaded] {}  ({})", s, human(lm.total_bytes)), s, String::new()));
         }
     }
-    choices.push((
-        "📦 Pick & download a model from the Popular Catalog first…".into(),
-        "__catalog__".into(),
-        String::new(),
-    ));
+    if active_mode == RunMode::Desktop {
+        choices.push((
+            "📦 Pick & download a Strata / LocalMaxxer model first…".into(),
+            "__catalog__".into(),
+            String::new(),
+        ));
+    } else {
+        choices.push((
+            "📦 Pick & download a model from the Popular Catalog first…".into(),
+            "__catalog__".into(),
+            String::new(),
+        ));
+    }
     choices.push(("↩ Back".into(), "__back__".into(), String::new()));
 
     let labels: Vec<&str> = choices.iter().map(|(l, _, _)| l.as_str()).collect();
@@ -196,22 +338,37 @@ async fn quick_launch(explicit: Option<&Path>, c: &mut Config, cfg_path: &Path) 
         return Ok(false);
     }
     if source == "__catalog__" {
-        browse_catalog(c, cfg_path).await?;
+        if active_mode == RunMode::Desktop {
+            browse_desktop_models(c, cfg_path, hw).await?;
+        } else {
+            browse_catalog(c, cfg_path).await?;
+        }
         return Ok(false);
     }
 
-    let auto = Confirm::with_theme(&theme())
-        .with_prompt("Run 1-Step Detect & AutoTune automatically for your GPU + this model?")
-        .default(true)
-        .interact()?;
+    let auto = if active_mode == RunMode::Desktop {
+        false
+    } else {
+        Confirm::with_theme(&theme())
+            .with_prompt("Run 1-Step Detect & AutoTune automatically for your GPU + this model?")
+            .default(true)
+            .interact()?
+    };
 
     let max_ctx = Confirm::with_theme(&theme())
         .with_prompt("Maximize context window to the model's full native context length?")
         .default(false)
         .interact()?;
 
+    let default_port = if active_mode == RunMode::Desktop && c.server.port == 8080 { 11434 } else { c.server.port };
     let port: u16 =
-        Input::with_theme(&theme()).with_prompt("HTTP port to listen on").default(c.server.port).interact_text()?;
+        Input::with_theme(&theme()).with_prompt("HTTP port to listen on").default(default_port).interact_text()?;
+    let host_override = if active_mode == RunMode::Desktop && c.server.host == "0.0.0.0" {
+        Some("127.0.0.1".to_string())
+    } else {
+        None
+    };
+    let eff_host = host_override.as_deref().unwrap_or(&c.server.host);
 
     let launch_modes = [
         "🌐 Start Server in Foreground (Ctrl+C to stop)",
@@ -221,12 +378,15 @@ async fn quick_launch(explicit: Option<&Path>, c: &mut Config, cfg_path: &Path) 
 
     let serve_args = ServeArgs {
         model_pos: Some(source.clone()),
+        host: host_override.clone(),
         port: Some(port),
         autotune: auto,
         max_context: max_ctx,
         tune_profile: "balanced".into(),
         task: (!task.is_empty()).then(|| task.clone()),
-        backend: "cuda".into(),
+        ollama_compat: active_mode == RunMode::Desktop || c.server.ollama_compat,
+        backend: "auto".into(),
+        mode_override: Some(active_mode),
         ..Default::default()
     };
 
@@ -235,7 +395,12 @@ async fn quick_launch(explicit: Option<&Path>, c: &mut Config, cfg_path: &Path) 
         return Ok(false);
     }
 
-    println!("\nStarting TueriLLM on {}://{}:{port} … (Ctrl+C to stop)\n", tls::scheme(c), c.server.host);
+    println!("\nStarting TueriLLM on {}://{eff_host}:{port} … (Ctrl+C to stop)", tls::scheme(c));
+    if active_mode == RunMode::Desktop {
+        println!("  TueriDev / Ollama API:  {}://{eff_host}:{port}/api/chat", tls::scheme(c));
+        println!("  OpenAI-compatible API:  {}://{eff_host}:{port}/v1/chat/completions", tls::scheme(c));
+    }
+    println!();
     commands::serve(explicit, serve_args).await?;
     Ok(true)
 }
@@ -327,7 +492,13 @@ async fn spawn_background_and_chat(
     Ok(())
 }
 
-async fn interactive_chat_tester(explicit: Option<&Path>, c: &mut Config, cfg_path: &Path) -> Result<()> {
+async fn interactive_chat_tester(
+    explicit: Option<&Path>,
+    c: &mut Config,
+    cfg_path: &Path,
+    active_mode: RunMode,
+    hw: &DesktopHardware,
+) -> Result<()> {
     let local_tls = ClientTls::default();
     let client = local_tls.client(c)?;
     let local_url = default_local_url(c, c.server.port);
@@ -438,8 +609,13 @@ async fn interactive_chat_tester(explicit: Option<&Path>, c: &mut Config, cfg_pa
             }
         }
         if sources.is_empty() {
-            println!("\nNo local models found yet — opening Popular Models catalog first.");
-            browse_catalog(c, cfg_path).await?;
+            if active_mode == RunMode::Desktop {
+                println!("\nNo local models found yet — opening Strata & LocalMaxxer catalog first.");
+                browse_desktop_models(c, cfg_path, hw).await?;
+            } else {
+                println!("\nNo local models found yet — opening Popular Models catalog first.");
+                browse_catalog(c, cfg_path).await?;
+            }
             return Ok(());
         }
         let labels: Vec<&str> = sources.iter().map(|(l, _)| l.as_str()).collect();
@@ -451,14 +627,17 @@ async fn interactive_chat_tester(explicit: Option<&Path>, c: &mut Config, cfg_pa
         else {
             return Ok(());
         };
+        let default_port = if active_mode == RunMode::Desktop && c.server.port == 8080 { 11434 } else { c.server.port };
         let port: u16 =
-            Input::with_theme(&theme()).with_prompt("Local test port").default(c.server.port).interact_text()?;
+            Input::with_theme(&theme()).with_prompt("Local test port").default(default_port).interact_text()?;
         let args = ServeArgs {
             model_pos: Some(sources[mi].1.clone()),
             port: Some(port),
-            autotune: true,
+            autotune: active_mode != RunMode::Desktop,
             tune_profile: "latency".into(),
-            backend: "cuda".into(),
+            ollama_compat: active_mode == RunMode::Desktop || c.server.ollama_compat,
+            backend: "auto".into(),
+            mode_override: Some(active_mode),
             ..Default::default()
         };
         spawn_background_and_chat(explicit, c, port, args).await?;
@@ -945,6 +1124,216 @@ fn interactive_engine_flags(c: &mut Config, cfg_path: &Path) -> Result<()> {
     Ok(())
 }
 
+async fn browse_desktop_models(c: &mut Config, cfg_path: &Path, hw: &DesktopHardware) -> Result<()> {
+    let recs = recommend_models(hw);
+    println!(
+        "\n\x1b[1;36m=== Strata & LocalMaxxer Curated Desktop Models ===\x1b[0m  (VRAM {:.1} GiB · RAM {:.1} GiB · Free Disk {:.1} GiB)\n",
+        hw.total_vram_gb(),
+        hw.total_ram_gb(),
+        hw.free_storage_gb()
+    );
+
+    let mut labels: Vec<String> = recs
+        .iter()
+        .map(|rec| {
+            let badge = fit_tier_badge(rec.tier, true);
+            let pack = rec.best_pack.map(|p| p.name).unwrap_or("-");
+            let tps = if rec.est_tps > 0.0 { format!("~{:.0} tok/s", rec.est_tps) } else { "n/a".into() };
+            format!("{badge:<28}  {:<42}  [{:<12} · {:>5.1} GiB · {:>10}]", rec.model_label, pack, rec.download_gb, tps)
+        })
+        .collect();
+    labels.push("↩ Back".into());
+
+    let Some(mi) = Select::with_theme(&theme())
+        .with_prompt("Select a Strata / LocalMaxxer model to inspect & download")
+        .items(&labels)
+        .default(0)
+        .interact_opt()?
+    else {
+        return Ok(());
+    };
+    if mi >= recs.len() {
+        return Ok(());
+    }
+    let rec = &recs[mi];
+    let Some(model) = find_desktop_model(rec.model_id) else {
+        return Ok(());
+    };
+
+    println!("\n  Model:       {} ({})", model.label, model.params_label);
+    println!("  Origin:      {}  |  Fit: {}", model.origin, fit_tier_badge(rec.tier, true));
+    println!(
+        "  Download:    {:.1} GiB  |  Free Disk: {:.1} GiB  |  Offload: {}  |  Est. Speed: {}",
+        rec.download_gb,
+        rec.free_storage_gb,
+        rec.recommended_offload,
+        if rec.est_tps > 0.0 { format!("~{:.0} tok/s", rec.est_tps) } else { "not runnable on this machine".into() }
+    );
+    println!("  Assessment:  {}", rec.reason);
+    println!("  Summary:     {}\n", model.summary);
+
+    if rec.tier == FitTier::InsufficientStorage {
+        println!(
+            "  \x1b[1;31m✗ Cannot download:\x1b[0m insufficient free disk space at {} (free up space or set `hub.cache_dir`).\n",
+            hw.cache_dir.display()
+        );
+        return Ok(());
+    }
+    if rec.tier == FitTier::Incompatible {
+        let cont = Confirm::with_theme(&theme())
+            .with_prompt(
+                "This model is flagged as Incompatible/Too Large for your detected hardware. Inspect packs anyway?",
+            )
+            .default(false)
+            .interact()?;
+        if !cont {
+            return Ok(());
+        }
+    }
+
+    let rec_pack_name = rec.best_pack.map(|p| p.name).unwrap_or("");
+    let pack_labels: Vec<String> = model
+        .packs
+        .iter()
+        .map(|p| {
+            let star = if p.name == rec_pack_name { " ★ recommended" } else { "" };
+            format!(
+                "{:<14}  {:>5.1} GiB  (min {} GiB VRAM / {} GiB RAM)  {}{}",
+                p.name, p.size_gb, p.min_vram_gb, p.min_ram_gb, p.repo, star
+            )
+        })
+        .collect();
+    let def_pack = model.packs.iter().position(|p| p.name == rec_pack_name).unwrap_or(0);
+    let Some(pi) = Select::with_theme(&theme())
+        .with_prompt(format!("Choose a curated pack for {}", model.id))
+        .items(&pack_labels)
+        .default(def_pack)
+        .interact_opt()?
+    else {
+        return Ok(());
+    };
+    let chosen_pack = &model.packs[pi];
+    let source_ref = chosen_pack.source_ref();
+
+    if !Confirm::with_theme(&theme())
+        .with_prompt(format!("Download {} ({:.1} GiB) and register in config?", source_ref, chosen_pack.size_gb))
+        .default(true)
+        .interact()?
+    {
+        return Ok(());
+    }
+
+    commands::pull(
+        Some(cfg_path),
+        crate::PullArgs {
+            model: source_ref.clone(),
+            allow_low_bit: true,
+            dry_run: false,
+            mode_override: Some(RunMode::Desktop),
+        },
+    )
+    .await?;
+
+    let alias: String = Input::with_theme(&theme())
+        .with_prompt("Served model name (TueriDev / Ollama / OpenAI `model` field)")
+        .default(model.id.to_string())
+        .interact_text()?;
+    let make_default =
+        Confirm::with_theme(&theme()).with_prompt("Make this your default Desktop model?").default(true).interact()?;
+    if make_default {
+        for m in &mut c.models {
+            m.default = false;
+        }
+    }
+    c.models.retain(|m| m.name != alias);
+    c.models.push(ModelEntry {
+        name: alias.clone(),
+        source: source_ref,
+        vision: model.has_vision,
+        default: make_default,
+        ..Default::default()
+    });
+    write_atomic(cfg_path, &c.to_toml_string()?)?;
+    println!("✓ Registered {:?} in {}", alias, cfg_path.display());
+    Ok(())
+}
+
+async fn desktop_manual_pull(
+    c: &mut Config,
+    cfg_path: &Path,
+    hw: &DesktopHardware,
+    session_mode: &mut Option<RunMode>,
+) -> Result<()> {
+    let raw: String = Input::with_theme(&theme())
+        .with_prompt("Enter Strata/LocalMaxxer model ID or HF repo (e.g. 'qwen4-35b-a3b' or 'strata-engine/Qwen4-35B-A3B-Strata:Compact')")
+        .allow_empty(true)
+        .interact_text()?;
+    let input = raw.trim();
+    if input.is_empty() {
+        return Ok(());
+    }
+
+    let dm = match validate_desktop_source(input) {
+        Ok(m) => m,
+        Err(e) => {
+            println!("\n  \x1b[1;31m✗ Blocked in Desktop Mode:\x1b[0m {e}\n");
+            let sw = Confirm::with_theme(&theme())
+                .with_prompt("Switch to Server Mode to search & download arbitrary Hugging Face repositories?")
+                .default(false)
+                .interact()?;
+            if sw {
+                toggle_mode(c, cfg_path, session_mode)?;
+            }
+            return Ok(());
+        }
+    };
+
+    let fit = assess_fit(hw, dm);
+    if fit.tier == FitTier::InsufficientStorage {
+        println!("\n  \x1b[1;31m✗ Insufficient Disk Space:\x1b[0m {}\n", fit.reason);
+        return Ok(());
+    }
+    let resolved = resolve_desktop_source(input, hw)?;
+    println!(
+        "\n  Resolved: {} → {}  [{} · ~{:.1} GiB]",
+        dm.label,
+        resolved,
+        fit_tier_badge(fit.tier, true),
+        fit.download_gb
+    );
+    if !Confirm::with_theme(&theme()).with_prompt("Download now?").default(true).interact()? {
+        return Ok(());
+    }
+
+    commands::pull(
+        Some(cfg_path),
+        crate::PullArgs {
+            model: resolved.clone(),
+            allow_low_bit: true,
+            dry_run: false,
+            mode_override: Some(RunMode::Desktop),
+        },
+    )
+    .await?;
+
+    if Confirm::with_theme(&theme()).with_prompt("Register in config.toml?").default(true).interact()? {
+        let alias: String =
+            Input::with_theme(&theme()).with_prompt("Served model name").default(dm.id.to_string()).interact_text()?;
+        let is_first = c.models.is_empty();
+        c.models.retain(|m| m.name != alias);
+        c.models.push(ModelEntry {
+            name: alias.clone(),
+            source: resolved,
+            vision: dm.has_vision,
+            default: is_first,
+            ..Default::default()
+        });
+        write_atomic(cfg_path, &c.to_toml_string()?)?;
+        println!("✓ Registered {:?} in {}", alias, cfg_path.display());
+    }
+    Ok(())
+}
+
 async fn browse_catalog(c: &mut Config, cfg_path: &Path) -> Result<()> {
     let cats = [
         ("all", "🌟 All Curated Models (28 popular Hugging Face models)"),
@@ -1018,7 +1407,12 @@ async fn browse_catalog(c: &mut Config, cfg_path: &Path) -> Result<()> {
 
     commands::pull(
         Some(cfg_path),
-        crate::PullArgs { model: chosen.source.to_string(), allow_low_bit: true, dry_run: false },
+        crate::PullArgs {
+            model: chosen.source.to_string(),
+            allow_low_bit: true,
+            dry_run: false,
+            mode_override: Some(RunMode::Server),
+        },
     )
     .await?;
 
@@ -1123,7 +1517,12 @@ async fn interactive_hf_search(c: &mut Config, cfg_path: &Path) -> Result<()> {
     }
     commands::pull(
         Some(cfg_path),
-        crate::PullArgs { model: res.model_ref.to_string(), allow_low_bit: true, dry_run: false },
+        crate::PullArgs {
+            model: res.model_ref.to_string(),
+            allow_low_bit: true,
+            dry_run: false,
+            mode_override: Some(RunMode::Server),
+        },
     )
     .await?;
 
@@ -1199,7 +1598,7 @@ fn interactive_autotune(c: &mut Config, cfg_path: &Path) -> Result<()> {
         ModelSpec::from_hf_dir(mpath, task_hint.as_deref())?
     };
 
-    let hw = HostHardware::detect(tllm_cuda::discover().unwrap_or_default());
+    let hw = HostHardware::detect(crate::cuda_discover().unwrap_or_default());
     let rec = autotune(&hw, &spec, profiles[pi].0);
     commands::print_autotune_report(&rec);
 
@@ -1481,9 +1880,9 @@ fn show_mcp_guide(c: &Config, cfg_path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn doctor_or_wizard(explicit: Option<&Path>) -> Result<()> {
+async fn doctor_or_wizard(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Result<()> {
     let opts = [
-        "🩺 Run System Doctor (check GPUs, driver, PTX JIT, security & cache)",
+        "🩺 Run System Doctor (check GPUs/iGPUs, RAM, storage, driver, PTX JIT & security)",
         "🧙 Open Full Settings Wizard (`tuerillm setup`)",
         "↩ Back",
     ];
@@ -1496,7 +1895,7 @@ async fn doctor_or_wizard(explicit: Option<&Path>) -> Result<()> {
         return Ok(());
     };
     match i {
-        0 => crate::ops_cli::doctor(explicit)?,
+        0 => crate::ops_cli::doctor(explicit, mode_override)?,
         1 => crate::wizard::run(explicit).await?,
         _ => {}
     }
