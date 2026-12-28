@@ -8,7 +8,6 @@ pub mod api;
 pub mod gen;
 pub mod mcp_admin;
 pub mod media_api;
-pub mod ollama;
 pub mod vision;
 
 use std::collections::HashMap;
@@ -311,8 +310,7 @@ async fn shutdown_signal() {
 
 pub fn router(state: Arc<AppState>) -> Router {
     let max_body = state.config.server.max_request_mb as usize * 1024 * 1024;
-    let ollama_on = state.config.server.ollama_enabled();
-    let mut v1 = Router::new()
+    let v1 = Router::new()
         .route("/v1/models", get(api::list_models))
         .route("/v1/models/{id}", get(api::get_model))
         .route("/v1/chat/completions", post(api::chat_completions))
@@ -334,32 +332,18 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/detokenize", post(api::detokenize))
         .route("/detokenize", post(api::detokenize))
         .route("/v1/tuerillm/status", get(api::status))
-        .route("/mcp", post(mcp_admin::http_handler));
-    if ollama_on {
-        v1 = v1
-            .route("/api/tags", get(ollama::tags))
-            .route("/api/ps", get(ollama::ps))
-            .route("/api/show", post(ollama::show))
-            .route("/api/chat", post(ollama::chat))
-            .route("/api/generate", post(ollama::generate))
-            .route("/api/embed", post(ollama::embed))
-            .route("/api/embeddings", post(ollama::embeddings))
-            .route("/api/pull", post(ollama::pull));
-    }
-    let v1 = v1
+        .route("/mcp", post(mcp_admin::http_handler))
         .layer(middleware::from_fn_with_state(state.clone(), auth_and_limits))
         .layer(axum::extract::DefaultBodyLimit::max(max_body));
-    let mut app = Router::new()
+    Router::new()
         .merge(v1)
         .route("/version", get(api::version))
         .route("/healthz", get(healthz))
         .route("/health", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/metrics", get(metrics));
-    if ollama_on {
-        app = app.route("/api/version", get(ollama::version));
-    }
-    app.layer(middleware::from_fn_with_state(state.clone(), cors_and_count)).with_state(state)
+        .route("/metrics", get(metrics))
+        .layer(middleware::from_fn_with_state(state.clone(), cors_and_count))
+        .with_state(state)
 }
 
 pub async fn healthz() -> &'static str {

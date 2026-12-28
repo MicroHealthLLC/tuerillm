@@ -186,11 +186,11 @@ flowchart LR
     - In-place repacked `Q8_0` dense prefill GEMMs (`gemma_repack_q8_0` + `gemma_mm_repacked_128x64` / `gemma_gemv_repacked` / `gemma_sk_repacked`, 0 extra VRAM) for NemoChonk's `Q8_0` dense projections.
     - Bucketed MTP sync graph shapes (`total_sync` padded to `4, 8, 16, 24, 32`) to eliminate first-run sync-graph capture stalls in 5u/batched MTP.
     - NemoChonk decode/verify hot-path launch & A6000 TP8 all-reduce threshold tuning.
-- **Phase 8 — Desktop Mode (Strata + LocalMaxxer Approach & TueriDev Ollama-Replacement Prep):** ✅ **Completed**
-  - Dual operating modes: **Server Mode** (`--mode server`, full multi-user datacenter serving with unrestricted Hugging Face downloads) vs. **Desktop Mode** (`--mode desktop` / `tuerillm desktop`, local single-developer TUI workstation prep for replacing Ollama in TueriDev).
+- **Phase 8 — Desktop Mode (Strata + LocalMaxxer Approach for TueriDev):** ✅ **Completed**
+  - Dual operating modes: **Server Mode** (`--mode server`, full multi-user datacenter serving with unrestricted Hugging Face downloads) vs. **Desktop Mode** (`--mode desktop` / `tuerillm desktop`, local single-developer TUI workstation for direct TueriDev integration on TueriLLM's native `/v1/*` API).
   - **Strict Curated Desktop Model Allowlist:** In Desktop Mode, Hugging Face downloads are restricted exclusively to the models supported by **Strata** (`Niko1221/Strata`) and **LocalMaxxer** (`LocalMaxxer/LocalMaxxer`) — DeepSeek-V4.1-Flash-1214 (GSQ-RCO), Meta Muse-Glimmer 1.5 30B (GSQ-RCO/Unsloth/Meta), Mistral 5 NemoChonk Nano 95B-A7B (Strata/Unsloth), Qwen4-35B-A3B (Strata/Unsloth), Qwen3.8-Flash-Next & Coder (GSQ-RCO/Unsloth/Gyro), Qwen3.6-35B-A3B & Ornith-1.5-35B-A3B, Tencent Hy4-Flash (Strata), Ling 3.2 Air (Strata), Inkling 2 Mini (Strata/GSQ-RCO/Unsloth), and LFM2.5-8B-A1B — enforced in both CLI (`pull`/`serve`/`run`) and TUI.
   - **Hardware, RAM, VRAM & Storage Auto-Detection:** Cross-platform probe of OS, CPU cores/arch, total & available system RAM, free disk storage at model cache, and all GPUs/iGPUs (NVIDIA CUDA, Apple Silicon Metal unified memory, AMD Radeon dGPU/APU/iGPU, Intel Arc/iGPU) classifying each Desktop model as **Optimal (VRAM/Unified)**, **Fits with RAM+VRAM Tiering**, **Fits with SSD Streaming**, or **Insufficient RAM/Storage** before download.
-  - **TueriDev Ollama-Compatible HTTP Surface (`tllm-server::ollama`):** Drop-in `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`, and `/api/pull` (enforcing Desktop Mode allowlist) alongside OpenAI `/v1/*` so TueriDev can swap Ollama for TueriLLM seamlessly.
+  - **Native API Only (No Ollama Emulation):** TueriDev will integrate directly with TueriLLM's native OpenAI-compatible `/v1/*` and `/v1/tuerillm/status` endpoints (`127.0.0.1:8080` default in Desktop Mode), keeping `tllm-server` lean.
   - **TUI-Only UX (No GUI):** Instant **Server ↔ Desktop Mode switcher** in the TUI Control Center and CLI launch flags (`--mode desktop|server`, `tuerillm desktop`).
 - **Phase 9 — Cross-Platform Pure-Rust GPU & iGPU Acceleration (`tllm-wgpu`):** ✅ **Completed**
   - New pure-Rust **`crates/tllm-wgpu`** backend crate using `wgpu` + WGSL compute shaders + multi-threaded Rust CPU fallback:
@@ -206,4 +206,4 @@ flowchart LR
     - **macOS `aarch64` (Apple Silicon):** standalone binary + `.tar.gz` (native Metal)
     - **Windows `x86_64`:** standalone `.exe` + `.zip` (NVIDIA CUDA + AMD/Intel DX12/Vulkan + CPU)
     - Unified sorted `SHA256SUMS.txt`.
-  - Comprehensive [README.md](../README.md) update covering Server vs. Desktop Mode, Strata/LocalMaxxer desktop catalog, hardware/RAM/storage detection, cross-platform GPU/iGPU support, TueriDev Ollama-replacement integration, and downloads.
+  - Comprehensive [README.md](../README.md) update covering Server vs. Desktop Mode, Strata/LocalMaxxer desktop catalog, hardware/RAM/storage detection, cross-platform GPU/iGPU support, TueriDev native integration, and downloads.

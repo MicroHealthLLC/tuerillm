@@ -1,8 +1,8 @@
 //! TueriLLM Desktop Mode: Strata & LocalMaxxer curated model catalog, strict download
 //! allowlist, cross-platform hardware/RAM/GPU/storage auto-detector, and tiered fit planner.
 //!
-//! Desktop Mode is designed as a drop-in replacement for Ollama inside TueriDev and on
-//! consumer workstations/laptops (Linux, macOS Apple Silicon, Windows):
+//! Desktop Mode is designed for local TueriDev integration and consumer
+//! workstations/laptops (Linux, macOS Apple Silicon, Windows):
 //!
 //! - **Curated allowlist**: Only verified Strata (`Niko1221/Strata`) and LocalMaxxer
 //!   (`LocalMaxxer/LocalMaxxer`) MoE/hybrid GGUF packs are permitted for download in

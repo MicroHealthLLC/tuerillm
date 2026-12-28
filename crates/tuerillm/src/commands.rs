@@ -270,7 +270,6 @@ pub fn desktop_status(explicit: Option<&Path>, as_json: bool) -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&json!({
                 "mode": c.server.mode,
-                "ollama_compat": c.server.ollama_enabled(),
                 "hardware": hw,
                 "recommendations": recs,
             }))?
@@ -279,7 +278,7 @@ pub fn desktop_status(explicit: Option<&Path>, as_json: bool) -> Result<()> {
     }
     print_desktop_hardware_summary(&hw);
     print_desktop_models_table(&hw);
-    println!("\nTip: `tuerillm desktop pull <model-id>` or `tuerillm desktop serve <model-id>` (Ollama API on :11434)");
+    println!("\nTip: `tuerillm desktop pull <model-id>` or `tuerillm desktop serve <model-id>` (native /v1/* API on 127.0.0.1:8080)");
     Ok(())
 }
 
@@ -314,15 +313,14 @@ pub fn desktop_models_cmd(explicit: Option<&Path>, as_json: bool) -> Result<()> 
     );
     print_desktop_models_table(&hw);
     println!("\nPull any model:   tuerillm desktop pull <model-id>[:<pack>]");
-    println!("Serve for IDE:    tuerillm desktop serve <model-id>   (Ollama /api/* + OpenAI /v1/* on 127.0.0.1:11434)");
+    println!("Serve for IDE:    tuerillm desktop serve <model-id>   (native OpenAI /v1/* API on 127.0.0.1:8080)");
     Ok(())
 }
 
-/// `tuerillm desktop serve [MODEL] [--port 11434]`
+/// `tuerillm desktop serve [MODEL] [--port 8080]`
 pub async fn desktop_serve(explicit: Option<&Path>, a: DesktopServeArgs) -> Result<()> {
     let loaded = Config::load(explicit)?;
-    // Default to loopback + Ollama's standard port 11434 unless the caller explicitly overrode them
-    // (or config already set a custom non-8080 port in Desktop Mode).
+    // Default to loopback + standard port 8080 unless the caller or config explicitly overrode them.
     let host = a.host.unwrap_or_else(|| {
         if loaded.config.server.mode == RunMode::Desktop && !loaded.config.server.host.is_empty() {
             loaded.config.server.host.clone()
@@ -330,20 +328,13 @@ pub async fn desktop_serve(explicit: Option<&Path>, a: DesktopServeArgs) -> Resu
             "127.0.0.1".to_string()
         }
     });
-    let port = a.port.unwrap_or_else(|| {
-        if loaded.config.server.mode == RunMode::Desktop && loaded.config.server.port != 8080 {
-            loaded.config.server.port
-        } else {
-            11434
-        }
-    });
+    let port = a.port.unwrap_or(loaded.config.server.port);
     serve(
         explicit,
         ServeArgs {
             model_pos: a.model,
             host: Some(host),
             port: Some(port),
-            ollama_compat: true,
             backend: a.backend,
             max_context: a.max_context,
             offline: a.offline,
@@ -362,9 +353,6 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
     let mut c = loaded.config;
     if let Some(mode) = a.mode_override {
         c.server.mode = mode;
-    }
-    if a.ollama_compat || c.server.mode == RunMode::Desktop {
-        c.server.ollama_compat = true;
     }
     if let Some(h) = a.host {
         c.server.host = h;
@@ -870,7 +858,6 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
 
     tracing::info!(
         mode = %c.server.mode,
-        ollama_api = c.server.ollama_enabled(),
         endpoint = %format!("{}://{}:{}", crate::tls::scheme(&c), c.server.host, c.server.port),
         "TueriLLM server ready"
     );

@@ -33,7 +33,7 @@ mod wizard {
         println!("TueriLLM Setup (Desktop / Cross-Platform) — config: {}", path.display());
 
         let modes = [
-            "Desktop Mode (recommended: Strata/LocalMaxxer curated models + Ollama /api/* for TueriDev)",
+            "Desktop Mode (recommended: Strata/LocalMaxxer curated models for TueriDev)",
             "Server Mode (multi-user OpenAI/vLLM API, unrestricted Hugging Face repos)",
         ];
         let def_mode = usize::from(c.server.mode == RunMode::Server);
@@ -43,10 +43,8 @@ mod wizard {
             return Ok(());
         };
         c.server.mode = if mi == 0 { RunMode::Desktop } else { RunMode::Server };
-        c.server.ollama_compat = c.server.mode == RunMode::Desktop;
-        if c.server.mode == RunMode::Desktop && c.server.host == "0.0.0.0" && c.server.port == 8080 {
+        if c.server.mode == RunMode::Desktop && c.server.host == "0.0.0.0" {
             c.server.host = "127.0.0.1".into();
-            c.server.port = 11434;
         }
 
         let hw = detect_desktop_hardware(&c.cache_dir());
@@ -175,10 +173,10 @@ const ABOUT: &str = "TueriLLM: pure-Rust multimodal LLM, Omni, STT, TTS, Music, 
 const AFTER: &str = "\
 Getting started:
   tuerillm                            Launch the interactive TUI Control Center (novice-friendly!)
-  tuerillm desktop                    Launch Desktop Mode TUI (Strata/LocalMaxxer + Ollama API for TueriDev)
+  tuerillm desktop                    Launch Desktop Mode TUI (Strata/LocalMaxxer for TueriDev)
   tuerillm desktop status             Detect GPUs/iGPUs, RAM & disk storage + ranked model fit table
   tuerillm desktop models             List all 10 curated Strata & LocalMaxxer models with est. tok/s
-  tuerillm desktop serve qwen4-35b-a3b  Start local Desktop server on 127.0.0.1:11434 (Ollama + OpenAI API)
+  tuerillm desktop serve qwen4-35b-a3b  Start local Desktop server on 127.0.0.1:8080 (native /v1/* API)
   tuerillm tune Qwen/Qwen3-8B-GGUF    1-step GPU + model AutoTune (max context & max users)
   tuerillm serve Qwen/Qwen3-8B-GGUF --autotune
   tuerillm catalog                    Browse popular Chat, Omni, STT, TTS, Music, Video & BERT models
@@ -195,7 +193,7 @@ struct Cli {
     /// Config file (default: $TLLM_CONFIG, ./tuerillm.toml, ~/.config/tuerillm/config.toml, /etc/tuerillm/config.toml)
     #[arg(long, short = 'c', global = true, env = "TLLM_CONFIG")]
     config: Option<PathBuf>,
-    /// Operating mode: `server` (multi-user datacenter) or `desktop` (Strata/LocalMaxxer + Ollama API)
+    /// Operating mode: `server` (multi-user datacenter) or `desktop` (Strata/LocalMaxxer workstation)
     #[arg(long, global = true, env = "TLLM_MODE", value_parser = parse_run_mode)]
     mode: Option<RunMode>,
     #[command(subcommand)]
@@ -207,7 +205,7 @@ enum Cmd {
     /// Launch the novice-friendly interactive TUI Control Center (default when run with no args)
     #[command(visible_aliases = ["menu", "tui", "dashboard"])]
     Ui,
-    /// Local Desktop Mode (Strata/LocalMaxxer curated catalog, hardware fit & Ollama API for TueriDev)
+    /// Local Desktop Mode (Strata/LocalMaxxer curated catalog, hardware fit & local TueriDev serving)
     Desktop {
         #[command(subcommand)]
         action: Option<DesktopAction>,
@@ -289,7 +287,7 @@ pub enum DesktopAction {
     },
     /// Pull an allowlisted Strata/LocalMaxxer model (checks allowlist and free disk storage first)
     Pull(DesktopPullArgs),
-    /// Start TueriLLM in Desktop Mode with Ollama `/api/*` + OpenAI `/v1/*` enabled (default 127.0.0.1:11434)
+    /// Start TueriLLM in Desktop Mode serving native OpenAI `/v1/*` API (default 127.0.0.1:8080)
     Serve(Box<DesktopServeArgs>),
 }
 
@@ -310,7 +308,7 @@ pub struct DesktopServeArgs {
     /// Listen address (default: 127.0.0.1 for local Desktop/TueriDev use)
     #[arg(long)]
     pub host: Option<String>,
-    /// Listen port (default: 11434 — Ollama-compatible port for TueriDev)
+    /// Listen port (default: 8080)
     #[arg(long, short = 'p')]
     pub port: Option<u16>,
     /// Compute backend (`auto`, `cuda`, `wgpu`, `cpu`, `mock`)
@@ -495,9 +493,6 @@ pub struct ServeArgs {
     /// vLLM compatibility flag (accepted as a safe no-op; TueriLLM never executes Python)
     #[arg(long = "trust-remote-code")]
     pub trust_remote_code: bool,
-    /// Expose Ollama-compatible `/api/*` endpoints (automatically enabled in Desktop Mode)
-    #[arg(long = "ollama-compat", env = "TLLM_OLLAMA_COMPAT")]
-    pub ollama_compat: bool,
     /// Compute backend (`auto` picks CUDA on NVIDIA or `wgpu`/tiered CPU on Apple/AMD/Intel; `mock` for tests).
     #[arg(long, env = "TLLM_BACKEND", default_value = "auto", value_parser = ["auto", "cuda", "wgpu", "cpu", "mock"])]
     pub backend: String,
@@ -789,11 +784,9 @@ mod tests {
         assert_eq!(cli.mode, Some(RunMode::Desktop));
         assert!(cli.cmd.is_none());
 
-        let cli = Cli::try_parse_from(["tuerillm", "serve", "--mode", "desktop", "--ollama-compat", "qwen4-35b-a3b"])
-            .unwrap();
+        let cli = Cli::try_parse_from(["tuerillm", "serve", "--mode", "desktop", "qwen4-35b-a3b"]).unwrap();
         assert_eq!(cli.mode, Some(RunMode::Desktop));
         let Some(Cmd::Serve(a)) = cli.cmd else { panic!("expected serve") };
-        assert!(a.ollama_compat);
         assert_eq!(a.model_pos.as_deref(), Some("qwen4-35b-a3b"));
         assert_eq!(a.backend, "auto");
 
@@ -819,7 +812,7 @@ mod tests {
             "serve",
             "lfm2.5-8b-a1b",
             "--port",
-            "11434",
+            "8080",
             "--backend",
             "wgpu",
         ])
@@ -828,7 +821,7 @@ mod tests {
             panic!("expected desktop serve");
         };
         assert_eq!(s.model.as_deref(), Some("lfm2.5-8b-a1b"));
-        assert_eq!(s.port, Some(11434));
+        assert_eq!(s.port, Some(8080));
         assert_eq!(s.backend, "wgpu");
     }
 }

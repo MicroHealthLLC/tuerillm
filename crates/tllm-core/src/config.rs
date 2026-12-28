@@ -31,7 +31,7 @@ pub struct Config {
 }
 
 /// Operating mode of TueriLLM: production multi-tenant `server` (default) or local `desktop`
-/// (Strata + LocalMaxxer curated catalog, tiered VRAM/RAM/SSD fit planner, Ollama-compatible API).
+/// (Strata + LocalMaxxer curated catalog and tiered VRAM/RAM/SSD fit planner).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum RunMode {
@@ -81,9 +81,6 @@ pub struct ServerConfig {
     /// Operating mode: `server` (default) or `desktop` (overridable via `TLLM_MODE`).
     #[serde(default)]
     pub mode: RunMode,
-    /// Expose Ollama-compatible `/api/*` endpoints (always enabled when `mode == RunMode::Desktop`).
-    #[serde(default)]
-    pub ollama_compat: bool,
     pub host: String,
     pub port: u16,
     /// Optional. Empty = no auth (fine behind a gateway or for a lab box).
@@ -108,18 +105,10 @@ pub struct ServerConfig {
     pub tls_key: String,
 }
 
-impl ServerConfig {
-    /// Whether the Ollama-compatible HTTP API surface (`/api/*`) should be mounted.
-    pub fn ollama_enabled(&self) -> bool {
-        self.mode == RunMode::Desktop || self.ollama_compat
-    }
-}
-
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             mode: RunMode::Server,
-            ollama_compat: false,
             host: "0.0.0.0".into(),
             port: 8080,
             api_keys: vec![],
@@ -865,11 +854,6 @@ fn apply_env(doc: &mut toml::Value, vars: impl Iterator<Item = (String, String)>
         set_path(doc, "server.mode", toml::Value::String(parsed.as_str().into()))?;
         applied.push(("TLLM_MODE".into(), "server.mode".into()));
     }
-    if let Some(oc) = vars.get("TLLM_OLLAMA_COMPAT").filter(|_| !vars.contains_key("TLLM_SERVER_OLLAMA_COMPAT")) {
-        let v = coerce(oc, &toml::Value::Boolean(false)).with_context(|| "environment variable TLLM_OLLAMA_COMPAT")?;
-        set_path(doc, "server.ollama_compat", v)?;
-        applied.push(("TLLM_OLLAMA_COMPAT".into(), "server.ollama_compat".into()));
-    }
     if let Some(k) = vars.get("TLLM_API_KEYS") {
         let v = coerce(k, &toml::Value::Array(vec![]))?;
         set_path(doc, "server.api_keys", v)?;
@@ -1006,9 +990,8 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<()> {
 pub fn key_help(path: &str) -> &'static str {
     match path {
         "server.mode" => {
-            "Operating mode: server (production multi-tenant) or desktop (curated Strata/LocalMaxxer + Ollama API)"
+            "Operating mode: server (production multi-tenant) or desktop (curated Strata/LocalMaxxer local workstation)"
         }
-        "server.ollama_compat" => "Mount Ollama-compatible /api/* routes (automatically on in desktop mode)",
         "server.host" => "Address to listen on (0.0.0.0 in containers, 127.0.0.1 for local only)",
         "server.port" => "HTTP port for the OpenAI-compatible API",
         "server.api_keys" => "Optional API keys clients must send as Bearer tokens (\"name:key\" or \"key\")",
@@ -1164,23 +1147,19 @@ mod tests {
         assert_eq!(RunMode::Desktop.to_string(), "desktop");
         assert_eq!(RunMode::Server.to_string(), "server");
 
-        // Backwards compatibility: existing TOML without mode/ollama_compat parses cleanly.
+        // Backwards compatibility: existing TOML without mode parses cleanly.
         let legacy = Config::from_toml_str("[server]\nport = 8081\n").unwrap();
         assert_eq!(legacy.server.mode, RunMode::Server);
-        assert!(!legacy.server.ollama_compat);
-        assert!(!legacy.server.ollama_enabled());
 
-        // Desktop TOML implicitly enables Ollama compat.
+        // Desktop TOML parses cleanly.
         let desk = Config::from_toml_str("[server]\nmode = \"desktop\"\n").unwrap();
         assert_eq!(desk.server.mode, RunMode::Desktop);
-        assert!(desk.server.ollama_enabled());
 
         // TLLM_MODE env override works (case-insensitive) and rejects invalid values.
         let mut doc = toml::Value::try_from(Config::default()).unwrap();
         apply_env(&mut doc, vec![("TLLM_MODE".to_string(), "Desktop".to_string())].into_iter()).unwrap();
         let c: Config = doc.try_into().unwrap();
         assert_eq!(c.server.mode, RunMode::Desktop);
-        assert!(c.server.ollama_enabled());
 
         let mut bad_doc = toml::Value::try_from(Config::default()).unwrap();
         assert!(apply_env(&mut bad_doc, vec![("TLLM_MODE".to_string(), "laptop".to_string())].into_iter()).is_err());

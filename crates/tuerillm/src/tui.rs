@@ -55,7 +55,6 @@ fn print_dashboard_banner(c: &Config, cfg_path: &Path, hw: &DesktopHardware, act
     let cached = commands::hub(c, true).and_then(|h| Ok(h.list_local()?)).unwrap_or_default();
     let cached_bytes: u64 = cached.iter().map(|m| m.total_bytes).sum();
     let pols = c.resolved_key_policies().unwrap_or_default();
-    let ollama_on = active_mode == RunMode::Desktop || c.server.ollama_compat;
 
     println!("\n\x1b[1;36m╭──────────────────────────────────────────────────────────────────────────────╮\x1b[0m");
     println!(
@@ -64,11 +63,10 @@ fn print_dashboard_banner(c: &Config, cfg_path: &Path, hw: &DesktopHardware, act
     );
     if active_mode == RunMode::Desktop {
         println!(
-            "\x1b[1;36m│\x1b[0m  \x1b[1;32m🖥️  DESKTOP MODE\x1b[0m (Strata/LocalMaxxer · Ollama /api/* ON · TueriDev Ready)"
+            "\x1b[1;36m│\x1b[0m  \x1b[1;32m🖥️  DESKTOP MODE\x1b[0m (Strata/LocalMaxxer · Native /v1/* API · TueriDev Ready)"
         );
     } else {
-        let ollama_tag = if ollama_on { " · Ollama /api/* ON" } else { "" };
-        println!("\x1b[1;36m│\x1b[0m  \x1b[1;34m🏢  SERVER MODE\x1b[0m (Multi-User Datacenter{ollama_tag})");
+        println!("\x1b[1;36m│\x1b[0m  \x1b[1;34m🏢  SERVER MODE\x1b[0m (Multi-User Datacenter)");
     }
     println!("\x1b[1;36m├──────────────────────────────────────────────────────────────────────────────┤\x1b[0m");
 
@@ -133,14 +131,12 @@ fn print_dashboard_banner(c: &Config, cfg_path: &Path, hw: &DesktopHardware, act
         format!("Protected ({} API key policy/policies active)", pols.len())
     };
     println!("\x1b[1;36m│\x1b[0m  \x1b[1;33mSecurity:\x1b[0m {auth_str}");
-    let api_note = if ollama_on { " (OpenAI /v1/* + Ollama /api/*)" } else { " (OpenAI /v1/*)" };
     println!(
-        "\x1b[1;36m│\x1b[0m  \x1b[2mConfig:   {} · Listen {}://{}:{}{}\x1b[0m",
+        "\x1b[1;36m│\x1b[0m  \x1b[2mConfig:   {} · Listen {}://{}:{} (OpenAI /v1/*)\x1b[0m",
         cfg_path.display(),
         tls::scheme(c),
         c.server.host,
-        c.server.port,
-        api_note
+        c.server.port
     );
     println!("\x1b[1;36m╰──────────────────────────────────────────────────────────────────────────────╯\x1b[0m");
 }
@@ -151,21 +147,17 @@ fn toggle_mode(c: &mut Config, cfg_path: &Path, session_mode: &mut Option<RunMod
     c.server.mode = next;
     match next {
         RunMode::Desktop => {
-            c.server.ollama_compat = true;
-            if c.server.host == "0.0.0.0" && c.server.port == 8080 {
+            if c.server.host == "0.0.0.0" {
                 c.server.host = "127.0.0.1".into();
-                c.server.port = 11434;
             }
             println!(
-                "\n✓ Switched to \x1b[1;32mDESKTOP MODE\x1b[0m (Strata/LocalMaxxer allowlist · Ollama API ON · {}:{}).",
+                "\n✓ Switched to \x1b[1;32mDESKTOP MODE\x1b[0m (Strata/LocalMaxxer allowlist · {}:{}).",
                 c.server.host, c.server.port
             );
         }
         RunMode::Server => {
-            c.server.ollama_compat = false;
-            if c.server.host == "127.0.0.1" && c.server.port == 11434 {
+            if c.server.host == "127.0.0.1" {
                 c.server.host = "0.0.0.0".into();
-                c.server.port = 8080;
             }
             println!(
                 "\n✓ Switched to \x1b[1;34mSERVER MODE\x1b[0m (Multi-User Datacenter · full Hugging Face access · {}:{}).",
@@ -189,7 +181,7 @@ pub async fn run(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Res
 
         if active_mode == RunMode::Desktop {
             let items = [
-                "🚀 Quick Launch Desktop Server (Ollama /api/* + OpenAI /v1/* for TueriDev)",
+                "🚀 Quick Launch Desktop Server (Native OpenAI /v1/* API for TueriDev)",
                 "📦 Browse Strata & LocalMaxxer (Hardware-scored fit tiers, pack sizes & est. tok/s)",
                 "⬇️  Pull by Model ID / HF Repo  (Allowlist-enforced Strata/LocalMaxxer download)",
                 "💬 Chat & Test a Model         (Interactive chat, reasoning trace, live TTFT & tok/s)",
@@ -242,7 +234,7 @@ pub async fn run(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Res
                 "💬 Chat & Test a Model       (Interactive chat, reasoning trace, live TTFT & tok/s)",
                 "📦 Browse Popular Models     (Chat, Omni, STT, TTS, Music, Video, BERT)",
                 "🔎 Search Hugging Face Hub   (Find & download GGUF, Safetensors, or ONNX)",
-                "🔄 Switch Mode (Desktop ↔ Server) — Switch to Desktop Mode (Strata/LocalMaxxer · Ollama API)",
+                "🔄 Switch Mode (Desktop ↔ Server) — Switch to Desktop Mode (Strata/LocalMaxxer)",
                 "⚡ 1-Step Detect & AutoTune  (Max context window + max simultaneous users)",
                 "🎛️  Engine & Speculative Tune (Speculative decoding, KV dtype, CUDA graphs, batching)",
                 "🗂️  Manage Local Models       (Inspect, register, set default, or delete)",
@@ -360,9 +352,8 @@ async fn quick_launch(
         .default(false)
         .interact()?;
 
-    let default_port = if active_mode == RunMode::Desktop && c.server.port == 8080 { 11434 } else { c.server.port };
     let port: u16 =
-        Input::with_theme(&theme()).with_prompt("HTTP port to listen on").default(default_port).interact_text()?;
+        Input::with_theme(&theme()).with_prompt("HTTP port to listen on").default(c.server.port).interact_text()?;
     let host_override = if active_mode == RunMode::Desktop && c.server.host == "0.0.0.0" {
         Some("127.0.0.1".to_string())
     } else {
@@ -384,7 +375,6 @@ async fn quick_launch(
         max_context: max_ctx,
         tune_profile: "balanced".into(),
         task: (!task.is_empty()).then(|| task.clone()),
-        ollama_compat: active_mode == RunMode::Desktop || c.server.ollama_compat,
         backend: "auto".into(),
         mode_override: Some(active_mode),
         ..Default::default()
@@ -397,8 +387,7 @@ async fn quick_launch(
 
     println!("\nStarting TueriLLM on {}://{eff_host}:{port} … (Ctrl+C to stop)", tls::scheme(c));
     if active_mode == RunMode::Desktop {
-        println!("  TueriDev / Ollama API:  {}://{eff_host}:{port}/api/chat", tls::scheme(c));
-        println!("  OpenAI-compatible API:  {}://{eff_host}:{port}/v1/chat/completions", tls::scheme(c));
+        println!("  TueriDev / OpenAI API:  {}://{eff_host}:{port}/v1/chat/completions", tls::scheme(c));
     }
     println!();
     commands::serve(explicit, serve_args).await?;
@@ -627,15 +616,13 @@ async fn interactive_chat_tester(
         else {
             return Ok(());
         };
-        let default_port = if active_mode == RunMode::Desktop && c.server.port == 8080 { 11434 } else { c.server.port };
         let port: u16 =
-            Input::with_theme(&theme()).with_prompt("Local test port").default(default_port).interact_text()?;
+            Input::with_theme(&theme()).with_prompt("Local test port").default(c.server.port).interact_text()?;
         let args = ServeArgs {
             model_pos: Some(sources[mi].1.clone()),
             port: Some(port),
             autotune: active_mode != RunMode::Desktop,
             tune_profile: "latency".into(),
-            ollama_compat: active_mode == RunMode::Desktop || c.server.ollama_compat,
             backend: "auto".into(),
             mode_override: Some(active_mode),
             ..Default::default()
@@ -1235,7 +1222,7 @@ async fn browse_desktop_models(c: &mut Config, cfg_path: &Path, hw: &DesktopHard
     .await?;
 
     let alias: String = Input::with_theme(&theme())
-        .with_prompt("Served model name (TueriDev / Ollama / OpenAI `model` field)")
+        .with_prompt("Served model name (TueriDev / OpenAI `model` field)")
         .default(model.id.to_string())
         .interact_text()?;
     let make_default =

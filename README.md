@@ -4,7 +4,7 @@
 [![Releases](https://img.shields.io/github/v/release/MicroHealthLLC/tuerillm)](https://github.com/MicroHealthLLC/tuerillm/releases)
 [![Pure Rust](https://img.shields.io/badge/Pure_Rust-Zero_Python_%7C_Zero_CUDA_Toolkit-orange.svg)](#workspace)
 
-Fast, lean, pure-Rust LLM & multimodal inference engine — one standalone binary, **Apache-2.0**, zero Python, zero CUDA toolkit, zero cuBLAS/NCCL. Built to run everywhere from multi-GPU datacenter clusters (**Server Mode**, vLLM replacement) to single-developer laptops and workstations across **NVIDIA, Apple Silicon, AMD Radeon, Intel Arc/iGPU, and CPU** (**Desktop Mode**, drop-in Ollama replacement for **TueriDev**).
+Fast, lean, pure-Rust LLM & multimodal inference engine — one standalone binary, **Apache-2.0**, zero Python, zero CUDA toolkit, zero cuBLAS/NCCL. Built to run everywhere from multi-GPU datacenter clusters (**Server Mode**, vLLM replacement) to single-developer laptops and workstations across **NVIDIA, Apple Silicon, AMD Radeon, Intel Arc/iGPU, and CPU** (**Desktop Mode**, native local runtime for **TueriDev**).
 
 > **Multi-format & multimodal:** Native execution across **20 GGUF bit sizes** (`F32`, `BF16`, `F16`, `FP8`, `Q8_0/1/K`, `Q6_K`, `Q5_K/0/1`, `Q4_K/0/1`, `IQ4_NL/XS`, `Q3_K`, `Q2_K`, `TQ1_0`, `TQ2_0`, lossless `MXFP4`) plus Hugging Face **Safetensors**, **ONNX**, and **GGML** bundles — covering **Chat/Reasoning LLMs**, **Omni** (text + vision + audio), **STT** (`Whisper`, `Parakeet`, `Moonshine`), **TTS** (`Kokoro`, `Orpheus`, `Parler-TTS`, `Bark`), **Music** (`ACE-Step`, `MusicGen`, `Stable Audio`), **Video** (`Wan 2.1`, `LTX-Video`, `CogVideoX`, `HunyuanVideo`), and **BERT Encoders** (`/v1/embeddings`, `/v1/rerank`, `/v1/classify`). See [docs/VLLM_REPLACEMENT.md](docs/VLLM_REPLACEMENT.md).
 
@@ -16,12 +16,12 @@ Switch instantaneously between **Server Mode** and **Desktop Mode** via CLI flag
 
 | Capability | Server Mode (`--mode server`, default) | Desktop Mode (`--mode desktop` / `tuerillm desktop`) |
 |---|---|---|
-| **Target** | Multi-user datacenter & team serving (vLLM replacement) | Local developer workstation / laptop (Ollama replacement for **TueriDev**) |
+| **Target** | Multi-user datacenter & team serving (vLLM replacement) | Local developer workstation / laptop (native local runtime for **TueriDev**) |
 | **UX** | CLI, TOML/env config, interactive TUI Control Center | TUI-only local workstation + zero-flag CLI (`tuerillm desktop`) |
 | **Hugging Face Downloads** | **Unrestricted** — pull any GGUF, Safetensors, or ONNX repo | **Strict curated allowlist** — only verified **Strata** & **LocalMaxxer** desktop models |
 | **Hardware & Memory** | Multi-GPU TP / DP / EP / PP, Paged KV (`FP16`/`BF16`/`FP8`), CUDA graphs | Auto-detects CPU, RAM, VRAM/unified memory & disk; tiered **VRAM → RAM → SSD** placement |
-| **Default Port & APIs** | `:8080` — OpenAI/vLLM `/v1/*`, MCP `/mcp`, Prometheus `/metrics` | `:11434` — **Ollama-compatible `/api/*`** + OpenAI `/v1/*` side-by-side |
-| **Security** | Optional `sha256:` API keys, RBAC/model ACLs, RPM/TPM/daily quotas, native HTTPS/TLS (`--tls-self-signed`), SSRF guards | Localhost (`127.0.0.1:11434`) zero-key developer workflow by default |
+| **Default Port & APIs** | `0.0.0.0:8080` — OpenAI/vLLM `/v1/*`, MCP `/mcp`, Prometheus `/metrics` | `127.0.0.1:8080` — native OpenAI `/v1/*`, MCP `/mcp`, `/healthz` |
+| **Security** | Optional `sha256:` API keys, RBAC/model ACLs, RPM/TPM/daily quotas, native HTTPS/TLS (`--tls-self-signed`), SSRF guards | Localhost (`127.0.0.1:8080`) zero-key developer workflow by default |
 
 ---
 
@@ -36,8 +36,8 @@ Measured on our production multi-GPU cluster (same models, prompts, and concurre
 | Model | Workload Highlights (TueriLLM) | Status vs. vLLM |
 |---|---|---|
 | **Gemma-4** | Wins across single-stream decode, long-context prefill, and multi-user concurrency | **5 / 5 ahead** |
-| **Mistral NemoChonk Flash 422B-A24B** (`MXFP4`) | **137 tok/s** single-stream · **310 tok/s** @ 5 users · **677 tok/s** @ 32 users | **Ahead on all decode tiers** |
-| **Mistral NemoChonk Nano 95B-A7B** (`UD-Q8_K_XL`) | **4,729 tok/s** @ 32k prefill · **894–1,056 tok/s** @ 32 users | **Ahead on 32k prefill & 32u** |
+| **Mistral NemoChonk Flash 422B-A24B** (`MXFP4`) | **135–137 tok/s** single-stream · **4,211 tok/s** 8k prefill · **331 tok/s** @ 5u · **776 tok/s** @ 32u | **4 / 5 ahead** *(32k 98%)* |
+| **Mistral NemoChonk Nano 95B-A7B** (`UD-Q8_K_XL`) | **138.5 tok/s** single · **4,975 tok/s** 32k prefill · **421 tok/s** @ 5u · **1,169 tok/s** @ 32u | **Ahead on 32k prefill, 5u & 32u (+32%)** |
 | **Meta Muse Glimmer 1.5 30B** (`Q8_0` + DFlash) | **1,276 tok/s** prefill · **305 tok/s** @ 32 users (`k7`/`k15` verify `24.2`/`31.3 ms`) | **4 / 5 ahead** |
 
 ### Why Server Mode Is Fast & Production-Ready
@@ -48,7 +48,7 @@ Measured on our production multi-GPU cluster (same models, prompts, and concurre
 
 ---
 
-## Desktop Mode (Strata + LocalMaxxer Approach & TueriDev Ollama Replacement)
+## Desktop Mode (Strata + LocalMaxxer Approach for TueriDev)
 
 Desktop Mode turns TueriLLM into a fast, TUI-driven local model runtime for laptops and workstations — borrowing the **Strata** (`Niko1221/Strata`) and **LocalMaxxer** (`LocalMaxxer/LocalMaxxer`) tiered **VRAM → Host RAM → NVMe/SSD** execution strategy so large sparse MoE models run smoothly even on 4–16 GB GPUs and 8–64 GB laptops without OOMs.
 
@@ -69,13 +69,13 @@ Before downloading a single gigabyte, Desktop Mode probes your CPU, total & avai
 ```bash
 tuerillm desktop hardware      # inspect OS, CPU, RAM, GPUs/iGPUs, unified memory & free disk
 tuerillm desktop models        # list curated catalog with live fit tier & recommended quant for this machine
-tuerillm desktop               # launch TUI Control Center directly in Desktop Mode (port 11434)
+tuerillm desktop               # launch TUI Control Center directly in Desktop Mode (127.0.0.1:8080)
 tuerillm serve --mode desktop qwen4-35b-a3b
 ```
 
 ### Curated Desktop Mode Model Catalog (Strict Allowlist)
 
-> **Download Policy:** In **Desktop Mode**, Hugging Face downloads (`pull`, `serve`, `run`, `/api/pull`, and TUI downloads) are strictly restricted to the verified **Strata** and **LocalMaxxer** models below to guarantee predictable fit, speed, and quality on consumer hardware. Switch to **Server Mode** (`--mode server`) at any time to pull any Hugging Face repository.
+> **Download Policy:** In **Desktop Mode**, Hugging Face downloads (`pull`, `serve`, `run`, and TUI downloads) are strictly restricted to the verified **Strata** and **LocalMaxxer** models below to guarantee predictable fit, speed, and quality on consumer hardware. Switch to **Server Mode** (`--mode server`) at any time to pull any Hugging Face repository.
 
 | # | Model ID | Model & Family | Origin | Params (Active) | Min VRAM | Min RAM | Pack Sizes / Highlights |
 |---:|---|---|---|---|---:|---:|---|
@@ -91,16 +91,9 @@ tuerillm serve --mode desktop qwen4-35b-a3b
 | 10 | `ling-3.2-air` | **Ling 3.2 Air** | Strata | Air MoE (9B) | 12 GiB | 32 GiB | `80.9 GiB` (`SQ-96`) long-horizon coding & reasoning |
 | 11 | `deepseek-v4.1-flash` | **DeepSeek-V4.1-Flash-1214** | Strata + LocalMaxxer | 700B+ MoE (14B) | 8 GiB | 32 GiB | `96.7–129.3 GiB` (GSQ-RCO `IQ1_S`/`IQ1_M`/`IQ2_XXS`, NVMe streaming; Linux/Windows) |
 
-### Drop-In Ollama API for TueriDev (`:11434`)
+### Native Local API for TueriDev (`127.0.0.1:8080`)
 
-When running in Desktop Mode (or with `server.ollama_compat = true`), TueriLLM automatically exposes the **Ollama HTTP API** alongside OpenAI `/v1/*` on `http://127.0.0.1:11434`:
-
-- `GET /api/tags` · `GET /api/ps` · `GET /api/version` · `POST /api/show`
-- `POST /api/chat` & `POST /api/generate` (NDJSON streaming by default, or single JSON with `"stream": false`)
-- `POST /api/embed` & `POST /api/embeddings`
-- `POST /api/pull` (enforces the Desktop Mode allowlist)
-
-Point **TueriDev** or any Ollama-compatible tool at `OLLAMA_HOST=http://127.0.0.1:11434` with zero client changes.
+In Desktop Mode, TueriLLM binds to `127.0.0.1:8080` with zero-key local access and serves its native OpenAI-compatible `/v1/*` endpoints (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/tuerillm/status`, and `/healthz`) for direct **TueriDev** integration.
 
 ---
 
@@ -164,7 +157,7 @@ tuerillm
 tuerillm tune unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --apply
 tuerillm serve unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --autotune --tls-self-signed
 
-# 3. Desktop Mode — detect hardware, check Strata/LocalMaxxer model fit, and serve Ollama + OpenAI APIs
+# 3. Desktop Mode — detect hardware, check Strata/LocalMaxxer model fit, and serve native /v1/* API locally
 tuerillm desktop hardware
 tuerillm desktop models
 tuerillm serve --mode desktop qwen4-35b-a3b
@@ -224,8 +217,6 @@ Run `tuerillm config keys` for the full list with descriptions, or `tuerillm con
   - BERT Encoders: `POST /v1/embeddings` (Matryoshka `dimensions`), `POST /v1/rerank`, `POST /v1/classify`
   - Speech & Audio: `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `POST /v1/audio/speech`, `POST /v1/music/generations`, `POST /v1/audio/generations`
   - Video Generation: `POST /v1/videos/generations`
-- **Ollama-Compatible (`/api/*`, automatic in Desktop Mode or `server.ollama_compat = true`):**
-  - `GET /api/tags`, `GET /api/ps`, `GET /api/version`, `POST /api/show`, `POST /api/chat`, `POST /api/generate`, `POST /api/embed`, `POST /api/embeddings`, `POST /api/pull`
 - **AI Administration (MCP):** `POST /mcp` (Streamable HTTP JSON-RPC 2.0; open in local no-key mode, `role = "admin"` when keys are configured)
 - **Operations:** `GET /v1/models`, `POST /v1/tokenize`, `POST /v1/detokenize`, `/healthz`, `/readyz`, `/metrics` (Prometheus), `/v1/tuerillm/status`.
 
@@ -262,7 +253,7 @@ See [docs/DEPLOY.md](docs/DEPLOY.md) and [docs/MODELS.md](docs/MODELS.md).
 | `tllm-cuda` | Runtime-loaded NVIDIA `libcuda` driver layer, multi-bit GGUF & frontier backends, multi-GPU TP/EP/DP |
 | `tllm-wgpu` | Pure-Rust cross-platform Metal / Vulkan / DX12 GPU & iGPU backend + tiered CPU GGUF fallback |
 | `tllm-tools` | MCP client/hub (stdio & Streamable HTTP) + Boa JS programmatic tool calling sandbox |
-| `tllm-server` | OpenAI/vLLM `/v1/*`, Ollama `/api/*`, MCP `/mcp`, TLS (`rustls`), RBAC/quotas & Prometheus HTTP server |
+| `tllm-server` | OpenAI/vLLM `/v1/*`, MCP `/mcp`, TLS (`rustls`), RBAC/quotas & Prometheus HTTP server |
 | `tuerillm` | CLI, interactive TUI Control Center, Desktop Mode, AutoTune & setup wizard |
 
 "Pure Rust" means all TueriLLM code — including the CUDA PTX kernels and WGSL compute shaders — is Rust. The only non-Rust pieces are host GPU drivers loaded dynamically at runtime (`libcuda`, Metal, Vulkan/DX12) and `ring`'s crypto primitives used by `rustls`.

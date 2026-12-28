@@ -216,15 +216,13 @@ pub fn doctor(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Result
                 warnings += errs.len();
             }
             let eff_mode = mode_override.unwrap_or(loaded.config.server.mode);
-            let ollama_on = eff_mode == RunMode::Desktop || loaded.config.server.ollama_compat;
             println!(
-                "  [OK]   Mode: {}  |  Ollama API (/api/*): {}",
+                "  [OK]   Mode: {}",
                 if eff_mode == RunMode::Desktop {
-                    "desktop (Strata/LocalMaxxer allowlist active)"
+                    "desktop (Strata/LocalMaxxer allowlist active · native /v1/* API)"
                 } else {
-                    "server (multi-user datacenter)"
-                },
-                if ollama_on { "ENABLED" } else { "disabled" }
+                    "server (multi-user datacenter · native /v1/* API)"
+                }
             );
             // 2. Security posture
             let pols = loaded.config.resolved_key_policies().unwrap_or_default();
