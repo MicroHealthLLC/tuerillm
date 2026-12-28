@@ -199,11 +199,11 @@ flowchart LR
     - **Intel Graphics (Linux & Windows — Arc A/B-series, Battlemage, Iris Xe / Lunar Lake iGPUs):** native **Vulkan / DirectX 12** compute backend.
     - **NVIDIA (Linux & Windows):** continues using native Rust-to-PTX `tllm-cuda` first, with `tllm-wgpu` fallback if CUDA driver is unavailable.
     - **Tiered Memory Execution:** Strata/LocalMaxxer-style hot-layer/hot-expert GPU placement with automatic host-RAM and mmap/SSD overflow so consumer 4–16 GB GPUs and 8–64 GB laptops never OOM.
-- **Phase 10 — Multi-OS & Multi-Architecture Automatic GitHub Releases + Docs:** 🚧 **In Progress**
+- **Phase 10 — Multi-OS & Multi-Architecture Automatic GitHub Releases + Docs:** ✅ **Completed**
   - Every push to `main` automatically builds, verifies, and publishes versioned Apache-2.0 GitHub Releases across:
     - **Linux `x86_64`:** standalone binary, `.tar.gz`, `.deb`, `.rpm`, `.AppImage` (NVIDIA CUDA + AMD/Intel Vulkan + CPU)
-    - **Linux `aarch64`:** standalone binary, `.tar.gz`, `.deb`, `.rpm` (ARM64 servers, Jetson, Grace, ARM laptops)
+    - **Linux `aarch64`:** standalone binary, `.tar.gz`, `.deb`, `.rpm`, `.AppImage` (ARM64 servers, Jetson, Grace, ARM laptops)
     - **macOS `aarch64` (Apple Silicon):** standalone binary + `.tar.gz` (native Metal)
     - **Windows `x86_64`:** standalone `.exe` + `.zip` (NVIDIA CUDA + AMD/Intel DX12/Vulkan + CPU)
-    - Unified `SHA256SUMS.txt`.
+    - Unified sorted `SHA256SUMS.txt`.
   - Comprehensive [README.md](../README.md) update covering Server vs. Desktop Mode, Strata/LocalMaxxer desktop catalog, hardware/RAM/storage detection, cross-platform GPU/iGPU support, TueriDev Ollama-replacement integration, and downloads.

@@ -23,6 +23,7 @@ Options:
 Environment overrides:
   NFPM              Path to nfpm binary (default: nfpm on PATH)
   APPIMAGETOOL      Path to appimagetool binary/AppImage (default: appimagetool on PATH)
+  SKIP_APPIMAGE     Set to 1 to skip building and verifying the AppImage artifact
 EOF
 }
 
@@ -108,13 +109,14 @@ BINARY="$(cd "$(dirname "${BINARY}")" && pwd)/$(basename "${BINARY}")"
 
 NFPM_BIN="${NFPM:-$(command -v nfpm || true)}"
 APPIMAGETOOL_BIN="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
+SKIP_APPIMAGE="${SKIP_APPIMAGE:-0}"
 
 if [[ -z "${NFPM_BIN}" || ! -x "${NFPM_BIN}" ]]; then
     echo "error: nfpm not found (install nfpm or set NFPM=/path/to/nfpm)" >&2
     exit 1
 fi
-if [[ -z "${APPIMAGETOOL_BIN}" || ! -x "${APPIMAGETOOL_BIN}" ]]; then
-    echo "error: appimagetool not found (install appimagetool or set APPIMAGETOOL=/path/to/appimagetool)" >&2
+if [[ "${SKIP_APPIMAGE}" != "1" ]] && [[ -z "${APPIMAGETOOL_BIN}" || ! -x "${APPIMAGETOOL_BIN}" ]]; then
+    echo "error: appimagetool not found (install appimagetool, set APPIMAGETOOL=/path/to/appimagetool, or set SKIP_APPIMAGE=1)" >&2
     exit 1
 fi
 
@@ -223,47 +225,54 @@ echo "==> Building RPM package: ${RPM_NAME}"
 )
 
 # 5. AppImage
-echo "==> Building AppImage: ${APPIMAGE_NAME}"
-APPDIR="${WORK_DIR}/TueriLLM.AppDir"
-mkdir -p \
-    "${APPDIR}/usr/bin" \
-    "${APPDIR}/usr/share/applications" \
-    "${APPDIR}/usr/share/icons/hicolor/scalable/apps" \
-    "${APPDIR}/usr/share/doc/tuerillm"
+if [[ "${SKIP_APPIMAGE}" == "1" ]]; then
+    echo "==> Skipping AppImage (SKIP_APPIMAGE=1)"
+else
+    echo "==> Building AppImage: ${APPIMAGE_NAME}"
+    APPDIR="${WORK_DIR}/TueriLLM.AppDir"
+    mkdir -p \
+        "${APPDIR}/usr/bin" \
+        "${APPDIR}/usr/share/applications" \
+        "${APPDIR}/usr/share/icons/hicolor/scalable/apps" \
+        "${APPDIR}/usr/share/doc/tuerillm"
 
-install -m 0755 "${STAGING_DIR}/bin/tuerillm" "${APPDIR}/usr/bin/tuerillm"
-install -m 0644 "${REPO_ROOT}/packaging/tuerillm.desktop" "${APPDIR}/tuerillm.desktop"
-install -m 0644 "${REPO_ROOT}/packaging/tuerillm.desktop" "${APPDIR}/usr/share/applications/tuerillm.desktop"
-install -m 0644 "${REPO_ROOT}/packaging/tuerillm.svg" "${APPDIR}/tuerillm.svg"
-install -m 0644 "${REPO_ROOT}/packaging/tuerillm.svg" "${APPDIR}/usr/share/icons/hicolor/scalable/apps/tuerillm.svg"
-ln -sf "tuerillm.svg" "${APPDIR}/.DirIcon"
-install -m 0644 "${REPO_ROOT}/LICENSE" "${APPDIR}/usr/share/doc/tuerillm/LICENSE"
-install -m 0644 "${REPO_ROOT}/README.md" "${APPDIR}/usr/share/doc/tuerillm/README.md"
-install -m 0644 "${REPO_ROOT}/tuerillm.example.toml" "${APPDIR}/usr/share/doc/tuerillm/tuerillm.example.toml"
+    install -m 0755 "${STAGING_DIR}/bin/tuerillm" "${APPDIR}/usr/bin/tuerillm"
+    install -m 0644 "${REPO_ROOT}/packaging/tuerillm.desktop" "${APPDIR}/tuerillm.desktop"
+    install -m 0644 "${REPO_ROOT}/packaging/tuerillm.desktop" "${APPDIR}/usr/share/applications/tuerillm.desktop"
+    install -m 0644 "${REPO_ROOT}/packaging/tuerillm.svg" "${APPDIR}/tuerillm.svg"
+    install -m 0644 "${REPO_ROOT}/packaging/tuerillm.svg" "${APPDIR}/usr/share/icons/hicolor/scalable/apps/tuerillm.svg"
+    ln -sf "tuerillm.svg" "${APPDIR}/.DirIcon"
+    install -m 0644 "${REPO_ROOT}/LICENSE" "${APPDIR}/usr/share/doc/tuerillm/LICENSE"
+    install -m 0644 "${REPO_ROOT}/README.md" "${APPDIR}/usr/share/doc/tuerillm/README.md"
+    install -m 0644 "${REPO_ROOT}/tuerillm.example.toml" "${APPDIR}/usr/share/doc/tuerillm/tuerillm.example.toml"
 
-cat > "${APPDIR}/AppRun" <<'EOF'
+    cat > "${APPDIR}/AppRun" <<'EOF'
 #!/bin/sh
 set -eu
 HERE="$(dirname "$(readlink -f "$0")")"
 exec "${HERE}/usr/bin/tuerillm" "$@"
 EOF
-chmod 0755 "${APPDIR}/AppRun"
+    chmod 0755 "${APPDIR}/AppRun"
 
-ARCH="${APPIMAGE_ARCH}" APPIMAGE_EXTRACT_AND_RUN=1 \
-    "${APPIMAGETOOL_BIN}" --no-appstream "${APPDIR}" "${APPIMAGE_PATH}"
-chmod 0755 "${APPIMAGE_PATH}"
+    ARCH="${APPIMAGE_ARCH}" APPIMAGE_EXTRACT_AND_RUN=1 \
+        "${APPIMAGETOOL_BIN}" --no-appstream "${APPDIR}" "${APPIMAGE_PATH}"
+    chmod 0755 "${APPIMAGE_PATH}"
+fi
 
 # 6. Checksums
 echo "==> Generating SHA256SUMS.txt"
+SUM_TARGETS=(
+    "${RPM_NAME}"
+    "${TARBALL_NAME}"
+    "${RAW_BIN_NAME}"
+    "${DEB_NAME}"
+)
+if [[ "${SKIP_APPIMAGE}" != "1" ]]; then
+    SUM_TARGETS=("${APPIMAGE_NAME}" "${SUM_TARGETS[@]}")
+fi
 (
     cd "${OUT_DIR}"
-    LC_ALL=C sha256sum \
-        "${APPIMAGE_NAME}" \
-        "${RPM_NAME}" \
-        "${TARBALL_NAME}" \
-        "${RAW_BIN_NAME}" \
-        "${DEB_NAME}" \
-        > "${CHECKSUMS_PATH}"
+    LC_ALL=C sha256sum "${SUM_TARGETS[@]}" | LC_ALL=C sort -k2 > "${CHECKSUMS_PATH}"
 )
 
 # 7. Verify every artifact
@@ -293,8 +302,10 @@ else
     exit 1
 fi
 
-echo "--- AppImage --appimage-extract-and-run --version ---"
-"${APPIMAGE_PATH}" --appimage-extract-and-run --version
+if [[ "${SKIP_APPIMAGE}" != "1" ]]; then
+    echo "--- AppImage --appimage-extract-and-run --version ---"
+    "${APPIMAGE_PATH}" --appimage-extract-and-run --version
+fi
 
 echo "--- SHA256SUMS.txt verification ---"
 (

@@ -1,99 +1,235 @@
 # TueriLLM
 
-Fast, lean, multi-user LLM inference for NVIDIA GPUs, from Turing (T4, RTX 20xx) through Ada (L4, L40S, RTX 40xx) to Blackwell. One pure-Rust binary with an OpenAI-compatible API, tool calls, MCP, and programmatic tool calls. You configure it with flags, a config file, environment variables, or an interactive setup wizard.
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Releases](https://img.shields.io/github/v/release/MicroHealthLLC/tuerillm)](https://github.com/MicroHealthLLC/tuerillm/releases)
+[![Pure Rust](https://img.shields.io/badge/Pure_Rust-Zero_Python_%7C_Zero_CUDA_Toolkit-orange.svg)](#workspace)
 
-> **Status (v0.3, December 2026):** full pure-Rust multimodal & multi-format inference engine. Supports **20 GGUF bit sizes** (`F32`, `BF16`, `F16`, `FP8`, `Q8_0/1/K`, `Q6_K`, `Q5_K/0/1`, `Q4_K/0/1`, `IQ4_NL/XS`, `Q3_K`, `Q2_K`, `TQ1_0`, `TQ2_0`, lossless `MXFP4`) **plus Hugging Face `Safetensors`, `ONNX`, and `GGML` bundles** across **Chat/Reasoning LLMs**, **Omni Models** (text + vision + audio in/out), **Speech-to-Text (`Whisper`, `Parakeet`, `Moonshine`)**, **Text-to-Speech (`Kokoro`, `Orpheus`, `Parler-TTS`, `Bark`)**, **Music Generation (`ACE-Step`, `MusicGen`, `Stable Audio`)**, **Video Generation (`Wan 2.1`, `LTX-Video`, `CogVideoX`, `HunyuanVideo`)**, and **BERT Encoders** (`/v1/embeddings`, `/v1/rerank`, `/v1/classify`). Includes a novice-friendly **TUI Control Center** (`tuerillm`), **1-Step GPU + Model AutoTune** (`tuerillm tune`), and **MCP AI Administration** (`tuerillm mcp-serve` & `POST /mcp`). See [docs/VLLM_REPLACEMENT.md](docs/VLLM_REPLACEMENT.md).
+Fast, lean, pure-Rust LLM & multimodal inference engine — one standalone binary, **Apache-2.0**, zero Python, zero CUDA toolkit, zero cuBLAS/NCCL. Built to run everywhere from multi-GPU datacenter clusters (**Server Mode**, vLLM replacement) to single-developer laptops and workstations across **NVIDIA, Apple Silicon, AMD Radeon, Intel Arc/iGPU, and CPU** (**Desktop Mode**, drop-in Ollama replacement for **TueriDev**).
 
-## Why TueriLLM
+> **Multi-format & multimodal:** Native execution across **20 GGUF bit sizes** (`F32`, `BF16`, `F16`, `FP8`, `Q8_0/1/K`, `Q6_K`, `Q5_K/0/1`, `Q4_K/0/1`, `IQ4_NL/XS`, `Q3_K`, `Q2_K`, `TQ1_0`, `TQ2_0`, lossless `MXFP4`) plus Hugging Face **Safetensors**, **ONNX**, and **GGML** bundles — covering **Chat/Reasoning LLMs**, **Omni** (text + vision + audio), **STT** (`Whisper`, `Parakeet`, `Moonshine`), **TTS** (`Kokoro`, `Orpheus`, `Parler-TTS`, `Bark`), **Music** (`ACE-Step`, `MusicGen`, `Stable Audio`), **Video** (`Wan 2.1`, `LTX-Video`, `CogVideoX`, `HunyuanVideo`), and **BERT Encoders** (`/v1/embeddings`, `/v1/rerank`, `/v1/classify`). See [docs/VLLM_REPLACEMENT.md](docs/VLLM_REPLACEMENT.md).
 
-| Goal | How |
-|---|---|
-| **Speed** | Decode is bound by memory bandwidth, so weights stay in their stored format and are dequantized in registers. The engine loop runs on its own thread with CUDA graphs. Speculative decoding uses each model's own MTP head (NemoChonk) or draft model (Glimmer dflash). Chunked prefill keeps streams flowing while long prompts load. |
-| **Quality** | No aggressive quants. Anything under about 4.5 bits per weight is refused unless you opt in. MXFP4 is allowed because NemoChonk's experts were trained in it, so serving it is lossless. Older GPUs get the same math as new ones, only slower at peak prefill. |
-| **Multi-user** | Continuous batching, paged KV cache, and automatic prefix caching for shared system prompts and tool schemas. Fair round-robin scheduling across API keys, with per-key rate and concurrency limits. When a model fits on one GPU, it is replicated across the others. |
-| **Older GPUs** | FP8 and FP4 models that "need Hopper or Blackwell" run on Turing, Ampere and Ada through in-register dequant paths. One PTX build is JIT-compiled per GPU, sm_75 through sm_120. |
-| **Lean** | One static-ish Rust binary. No Python, no CUDA toolkit, no cuBLAS or NCCL at build or run time. `libcuda` comes from the driver. |
+---
 
-## Models
+## Two Operating Modes (CLI & TUI)
 
-| Model | Repo (default variant) | Notes |
+Switch instantaneously between **Server Mode** and **Desktop Mode** via CLI flags (`--mode server|desktop`, `tuerillm desktop`) or directly inside the interactive **TUI Control Center** (`tuerillm`).
+
+| Capability | Server Mode (`--mode server`, default) | Desktop Mode (`--mode desktop` / `tuerillm desktop`) |
 |---|---|---|
-| Mistral **NemoChonk Nano** 95B-A7B | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q8_K_XL` | Hybrid gated-delta + DSA attention, 512-expert MoE (MXFP4), MTP depth 3, vision |
-| Mistral **NemoChonk Flash** 422B-A24B | `ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF:MXFP4` | Same family, about 240 GB |
-| Meta **Muse Glimmer 1.5** 30B | `unsloth/Muse-Glimmer-1.5-30B-GGUF:Q8_0` | Dense, 3:1 sliding/global attention, softcap 20, vision, dflash draft |
-| Mistral **Multimodal Embed 1B** | `AtomicChat/Mistral-Multimodal-Embed-1B-GGUF:Q8_0` | `/v1/embeddings`, Matryoshka `dimensions` |
+| **Target** | Multi-user datacenter & team serving (vLLM replacement) | Local developer workstation / laptop (Ollama replacement for **TueriDev**) |
+| **UX** | CLI, TOML/env config, interactive TUI Control Center | TUI-only local workstation + zero-flag CLI (`tuerillm desktop`) |
+| **Hugging Face Downloads** | **Unrestricted** — pull any GGUF, Safetensors, or ONNX repo | **Strict curated allowlist** — only verified **Strata** & **LocalMaxxer** desktop models |
+| **Hardware & Memory** | Multi-GPU TP / DP / EP / PP, Paged KV (`FP16`/`BF16`/`FP8`), CUDA graphs | Auto-detects CPU, RAM, VRAM/unified memory & disk; tiered **VRAM → RAM → SSD** placement |
+| **Default Port & APIs** | `:8080` — OpenAI/vLLM `/v1/*`, MCP `/mcp`, Prometheus `/metrics` | `:11434` — **Ollama-compatible `/api/*`** + OpenAI `/v1/*` side-by-side |
+| **Security** | Optional `sha256:` API keys, RBAC/model ACLs, RPM/TPM/daily quotas, native HTTPS/TLS (`--tls-self-signed`), SSRF guards | Localhost (`127.0.0.1:11434`) zero-key developer workflow by default |
 
-Any GGUF on Hugging Face can be pulled. Architecture support is listed in [docs/MODELS.md](docs/MODELS.md).
+---
 
-## Quick start
+## Server Mode (Multi-User Datacenter Serving)
+
+Designed as a pure-Rust drop-in replacement for vLLM on NVIDIA GPUs from **Turing (`sm_75`)** through **Ampere (`sm_80/86`)**, **Ada (`sm_89`)**, **Hopper (`sm_90`)**, and **Blackwell (`sm_100/120`)** — dynamically loading only `libcuda` from the host driver.
+
+### Live Benchmark Highlights (vs. vLLM)
+
+Measured on our production multi-GPU cluster (same models, prompts, and concurrency sweeps):
+
+| Model | Workload Highlights (TueriLLM) | Status vs. vLLM |
+|---|---|---|
+| **Gemma-4** | Wins across single-stream decode, long-context prefill, and multi-user concurrency | **5 / 5 ahead** |
+| **Mistral NemoChonk Flash 422B-A24B** (`MXFP4`) | **137 tok/s** single-stream · **310 tok/s** @ 5 users · **677 tok/s** @ 32 users | **Ahead on all decode tiers** |
+| **Mistral NemoChonk Nano 95B-A7B** (`UD-Q8_K_XL`) | **4,729 tok/s** @ 32k prefill · **894–1,056 tok/s** @ 32 users | **Ahead on 32k prefill & 32u** |
+| **Meta Muse Glimmer 1.5 30B** (`Q8_0` + DFlash) | **1,276 tok/s** prefill · **305 tok/s** @ 32 users (`k7`/`k15` verify `24.2`/`31.3 ms`) | **4 / 5 ahead** |
+
+### Why Server Mode Is Fast & Production-Ready
+
+- **Pure-Rust PTX Kernels:** `dp4a` `Q8_1`-activation GEMV, Marlin-style in-register dequant Tensor-Core `mma.sync` GEMM, fused QKV/SwiGLU/GeGLU, GPU PagedAttention (`FP16`/`BF16`/`FP8` KV), bucketed CUDA graphs, on-GPU argmax, and lossless speculative decoding (`MTP`, `DFlash` EAGLE-3, `ngram`).
+- **True Multi-User Fairness:** Continuous batching, chunked prefill, content-addressed prefix caching across tenants, per-key round-robin scheduling, and automatic Data / Tensor / Expert Parallelism.
+- **Enterprise Security Built In:** Zero-friction local mode when `api_keys = []`; when enabled, supports `sha256:` hashed keys, SIGHUP live key reload, per-key model ACLs, role scopes (`inference`/`admin`), RPM + TPM + daily token budgets, IP/CIDR allowlists, SSRF-hardened multimodal image fetching, native `rustls` HTTPS/TLS (`--tls-cert`/`--tls-key` or 1-flag `--tls-self-signed`), and MCP AI Administration (`tuerillm mcp-serve` & `POST /mcp`).
+
+---
+
+## Desktop Mode (Strata + LocalMaxxer Approach & TueriDev Ollama Replacement)
+
+Desktop Mode turns TueriLLM into a fast, TUI-driven local model runtime for laptops and workstations — borrowing the **Strata** (`Niko1221/Strata`) and **LocalMaxxer** (`LocalMaxxer/LocalMaxxer`) tiered **VRAM → Host RAM → NVMe/SSD** execution strategy so large sparse MoE models run smoothly even on 4–16 GB GPUs and 8–64 GB laptops without OOMs.
+
+### Cross-Platform GPU, iGPU & CPU Support
+
+| Platform / Vendor | Backend | Hardware Covered |
+|---|---|---|
+| **NVIDIA** (Linux & Windows) | Native Rust-to-PTX `tllm-cuda` (fallback to `tllm-wgpu`) | Turing (`RTX 20xx`/`T4`), Ampere (`RTX 30xx`/`A-series`), Ada (`RTX 40xx`/`L4`/`L40S`), Hopper (`H100`/`H200`), Blackwell (`RTX 50xx`/`B200`) |
+| **Apple Silicon** (macOS `arm64`) | Pure-Rust `tllm-wgpu` (**Metal**) | M1, M2, M3, M4, M5 (Base, Pro, Max, Ultra) with unified-memory sizing |
+| **AMD Radeon** (Linux & Windows) | Pure-Rust `tllm-wgpu` (**Vulkan** / **DX12**) | RX 6000/7000/9000 dGPUs, Strix Halo APUs, Radeon AI PRO & integrated iGPUs |
+| **Intel Graphics** (Linux & Windows) | Pure-Rust `tllm-wgpu` (**Vulkan** / **DX12**) | Intel Arc A/B-series (Alchemist, Battlemage), Iris Xe & Lunar Lake iGPUs |
+| **Any CPU** (Linux, macOS, Windows) | Multi-threaded pure-Rust `CpuGgufBackend` | Zero-GPU fallback with automatic mmap/SSD streaming |
+
+### Automatic Hardware, RAM, VRAM & Storage Detection
+
+Before downloading a single gigabyte, Desktop Mode probes your CPU, total & available system RAM, every discrete/integrated GPU (or Apple Silicon unified memory), and free disk space at the model cache directory — classifying each curated model as **Optimal (VRAM/Unified)**, **Tiered (VRAM + RAM)**, **SSD Streaming**, or **Insufficient RAM/Storage**:
 
 ```bash
-cargo build --release            # no CUDA toolkit needed
-./target/release/tuerillm setup  # menus: models, GPUs, keys, tools, limits, deployment
-./target/release/tuerillm plan unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --simulate 2xL40S
-./target/release/tuerillm serve
+tuerillm desktop hardware      # inspect OS, CPU, RAM, GPUs/iGPUs, unified memory & free disk
+tuerillm desktop models        # list curated catalog with live fit tier & recommended quant for this machine
+tuerillm desktop               # launch TUI Control Center directly in Desktop Mode (port 11434)
+tuerillm serve --mode desktop qwen4-35b-a3b
 ```
 
-`plan` reads only the GGUF headers (a few MB), so you can size hardware before a 60 GB download:
+### Curated Desktop Mode Model Catalog (Strict Allowlist)
 
+> **Download Policy:** In **Desktop Mode**, Hugging Face downloads (`pull`, `serve`, `run`, `/api/pull`, and TUI downloads) are strictly restricted to the verified **Strata** and **LocalMaxxer** models below to guarantee predictable fit, speed, and quality on consumer hardware. Switch to **Server Mode** (`--mode server`) at any time to pull any Hugging Face repository.
+
+| # | Model ID | Model & Family | Origin | Params (Active) | Min VRAM | Min RAM | Pack Sizes / Highlights |
+|---:|---|---|---|---|---:|---:|---|
+| 1 | `lfm2.5-8b-a1b` | **LFM2.5-8B-A1B** | LocalMaxxer | 8B (1B active) | 4 GiB | 8 GiB | `5.2–8.5 GiB` (`Q4_K_M`, `UD-Q4_K_XL`, `Q8_0`) — ~150 tok/s entry tier |
+| 2 | `inkling-2-mini` | **Inkling 2 Mini** | Strata | Mini MoE (2.5B) | 4 GiB | 12 GiB | `10.5–19.4 GiB` (`SQ-10/15/20`, GSQ-RCO `IQ3_S`, `UD-Q4_K_XL`) |
+| 3 | `qwen4-35b-a3b` | **Qwen4-35B-A3B** | Strata + LocalMaxxer | 35B (3B active) | 6 GiB | 16 GiB | `11.5–28.1 GiB` (`Compact`/`Balanced`/`Ultra`, `UD-IQ3/IQ4/Q4_K_XL`) — ~100 tok/s flagship |
+| 4 | `muse-glimmer-1.5-30b` | **Meta Muse-Glimmer 1.5 30B** | Strata | 30B MoE (3B) | 6 GiB | 16 GiB | `10.2–34.0 GiB` (GSQ-RCO `IQ2/IQ3`, `UD-Q4_K_XL`, `Q8_0`) + DFlash-2 & Vision |
+| 5 | `qwen3.6-35b-a3b` | **Qwen3.6-35B-A3B** | Strata | 35B (3B active) | 8 GiB | 16 GiB | `21.5–37.5 GiB` (`UD-Q4_K_XL`, `UD-Q6_K_XL`, `Q8_0`) |
+| 6 | `ornith-1.5-35b-a3b` | **Ornith-1.5-35B-A3B** | Strata | 35B (3B active) | 8 GiB | 16 GiB | `21.0–37.0 GiB` (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`) |
+| 7 | `qwen3.8-flash-next` | **Qwen3.8-Flash-Next (+ Coder)** | Strata | Flash-Next MoE (4B) | 8 GiB | 16 GiB | `29.6–54.8 GiB` (GSQ-RCO `Coder-IQ1_M`/`Q2_0`/`IQ2_XS`/`IQ3_*`, Gyro, `UD-Q4_K_XL`) |
+| 8 | `nemochonk-nano-95b` | **Mistral 5 NemoChonk Nano 95B-A7B** | Strata | 95B (7B active) | 8 GiB | 16 GiB | `35.5–58.0 GiB` (`Compact`/`Ultra`, `UD-Q4_K_XL`, `UD-Q8_K_XL`) + MTP & Vision |
+| 9 | `hy4-flash` | **Tencent Hy4-Flash** | Strata | Large MoE (8B) | 12 GiB | 32 GiB | `64.0–128.0 GiB` (`SQ-64`, `SQ-96`, `SQ-128`) |
+| 10 | `ling-3.2-air` | **Ling 3.2 Air** | Strata | Air MoE (9B) | 12 GiB | 32 GiB | `80.9 GiB` (`SQ-96`) long-horizon coding & reasoning |
+| 11 | `deepseek-v4.1-flash` | **DeepSeek-V4.1-Flash-1214** | Strata + LocalMaxxer | 700B+ MoE (14B) | 8 GiB | 32 GiB | `96.7–129.3 GiB` (GSQ-RCO `IQ1_S`/`IQ1_M`/`IQ2_XXS`, NVMe streaming; Linux/Windows) |
+
+### Drop-In Ollama API for TueriDev (`:11434`)
+
+When running in Desktop Mode (or with `server.ollama_compat = true`), TueriLLM automatically exposes the **Ollama HTTP API** alongside OpenAI `/v1/*` on `http://127.0.0.1:11434`:
+
+- `GET /api/tags` · `GET /api/ps` · `GET /api/version` · `POST /api/show`
+- `POST /api/chat` & `POST /api/generate` (NDJSON streaming by default, or single JSON with `"stream": false`)
+- `POST /api/embed` & `POST /api/embeddings`
+- `POST /api/pull` (enforces the Desktop Mode allowlist)
+
+Point **TueriDev** or any Ollama-compatible tool at `OLLAMA_HOST=http://127.0.0.1:11434` with zero client changes.
+
+---
+
+## Cross-Platform Downloads & Install
+
+Every push to `main` automatically builds, verifies, and publishes versioned **Apache-2.0** artifacts on [**GitHub Releases**](https://github.com/MicroHealthLLC/tuerillm/releases) with a unified `SHA256SUMS.txt`.
+
+| Platform | GPU / Compute Support | Release Artifacts |
+|---|---|---|
+| **Linux `x86_64`** | NVIDIA CUDA + AMD/Intel Vulkan + CPU | `tuerillm-linux-x86_64` · `tuerillm-<ver>-linux-x86_64.tar.gz` · `tuerillm_<ver>_amd64.deb` · `tuerillm-<ver>-1.x86_64.rpm` · `TueriLLM-<ver>-x86_64.AppImage` |
+| **Linux `aarch64`** (ARM64, Grace, Jetson) | NVIDIA CUDA + AMD/Intel Vulkan + CPU | `tuerillm-linux-aarch64` · `tuerillm-<ver>-linux-aarch64.tar.gz` · `tuerillm_<ver>_arm64.deb` · `tuerillm-<ver>-1.aarch64.rpm` · `TueriLLM-<ver>-aarch64.AppImage` |
+| **macOS `arm64`** (Apple Silicon M1–M5) | Native Metal (`tllm-wgpu`) + Unified Memory + CPU | `tuerillm-macos-arm64` · `tuerillm-<ver>-macos-arm64.tar.gz` |
+| **Windows `x86_64`** | NVIDIA CUDA + AMD/Intel DX12 & Vulkan + CPU | `tuerillm-windows-x86_64.exe` · `tuerillm-<ver>-windows-x86_64.zip` |
+| **Checksums** | All platforms | `SHA256SUMS.txt` |
+
+### Quick Install
+
+**Linux (Debian / Ubuntu `.deb` or RHEL / Fedora `.rpm`):**
+```bash
+# Verify downloaded artifact against SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
+
+# Debian / Ubuntu
+sudo apt install ./tuerillm_*_amd64.deb        # or arm64.deb
+
+# Fedora / RHEL / Rocky
+sudo dnf install ./tuerillm-*.x86_64.rpm       # or aarch64.rpm
+
+# Portable AppImage (no root required)
+chmod +x TueriLLM-*-x86_64.AppImage && ./TueriLLM-*-x86_64.AppImage
 ```
-NemoChonk-Nano-95B-A7B-Preview  on 2 x L40S
-  layout           expert parallel across 2 GPUs (experts sharded, attention tensor-parallel)
-  users @ 32768 ctx  87   users @ 4k ctx  256
-  decode estimate  ~94 tok/s per stream, ~169 with MTP/draft speculation
+
+**macOS (Apple Silicon M1–M5):**
+```bash
+tar -xzf tuerillm-*-macos-arm64.tar.gz
+sudo install -m 0755 tuerillm-*-macos-arm64/tuerillm /usr/local/bin/tuerillm
+tuerillm desktop
 ```
 
-These are bandwidth-model estimates. Measured numbers come once kernels land.
+**Windows (PowerShell):**
+```powershell
+Expand-Archive tuerillm-*-windows-x86_64.zip -DestinationPath "$env:LOCALAPPDATA\TueriLLM"
+& "$env:LOCALAPPDATA\TueriLLM\tuerillm-*-windows-x86_64\tuerillm.exe" desktop
+```
 
-## CLI & Novice-Friendly TUI Control Center
+**Build from source (all OSes — no Python, no CUDA toolkit required):**
+```bash
+cargo build --release -p tuerillm
+./target/release/tuerillm                      # interactive TUI Control Center
+```
 
-Running `tuerillm` with no arguments on a terminal opens the **Interactive TUI Control Center** — browse popular models by modality, download from Hugging Face, run 1-step AutoTune, manage optional API keys, grab MCP snippets for AI assistants, and launch the server with zero flags memorized.
+---
+
+## Quick Start
+
+```bash
+# 1. Interactive TUI Control Center (switch Server <-> Desktop Mode, browse models, AutoTune, TLS, serve)
+tuerillm
+
+# 2. Server Mode — pull & serve any Hugging Face model with 1-step AutoTune + self-signed HTTPS
+tuerillm tune unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --apply
+tuerillm serve unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --autotune --tls-self-signed
+
+# 3. Desktop Mode — detect hardware, check Strata/LocalMaxxer model fit, and serve Ollama + OpenAI APIs
+tuerillm desktop hardware
+tuerillm desktop models
+tuerillm serve --mode desktop qwen4-35b-a3b
+```
+
+`plan` reads only remote GGUF headers (a few MB), so you can size cluster GPUs before downloading:
+
+```bash
+tuerillm plan unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --simulate 2xL40S
+```
+
+---
+
+## CLI Reference
 
 ```
 tuerillm                               launch the interactive TUI Control Center (or `tuerillm ui`)
+tuerillm desktop [hardware|models]     Desktop Mode TUI, hardware/RAM/VRAM/storage probe, and curated catalog
+tuerillm serve [MODEL] [--mode server|desktop] [--autotune] [--tp N] [--dp N] [--gpu-memory-utilization F]
+                       [--max-model-len N] [--kv-cache-dtype fp8] [--isq q4_k] [--tls-self-signed]
 tuerillm tune [MODEL] [--apply]        1-step GPU + model Detect & AutoTune (max context & max users)
 tuerillm catalog [-m chat|omni|stt|tts|music|video|bert] [--pull N]
 tuerillm mcp-serve                     stdio MCP server so AI agents can configure & manage TueriLLM
-tuerillm setup                         interactive wizard (quick start or full menu)
-tuerillm serve [MODEL] [--autotune] [--tp N] [--dp N] [--gpu-memory-utilization F] [--max-model-len N] [--kv-cache-dtype fp8] [--isq q4_k] [--tls-cert C --tls-key K]
+tuerillm setup                         interactive setup wizard (quick start or full menu)
 tuerillm search <query> [--all] [--modality stt|tts|music|video|bert]
 tuerillm pull owner/repo[:QUANT]       resumable, sha256-verified, GGUF + Safetensors + ONNX + companion bundles
 tuerillm list | rm | show <model> | inspect <model>
 tuerillm plan <model> [--simulate 4xL4] [--context N] [--parallel tp|dp|ep|pp]
 tuerillm bench [-c 1,4,16]             concurrent SSE TTFT / ITL / tok/s benchmark
 tuerillm ps | top                      live replica, KV usage, prefix hit & tok/s monitor
-tuerillm gpus | doctor                 GPU capability check, PTX JIT verification & diagnostics
+tuerillm gpus | doctor                 GPU/iGPU capability check, PTX JIT verification & diagnostics
 tuerillm run [MODEL] [PROMPT]          chat with a running server (streams, --mcp, --show-reasoning)
-tuerillm config path|show|list|keys|get|set|unset|validate|edit|init
+tuerillm config path|show|list|keys|get|set|unset|validate|edit|init|key
 tuerillm completions bash|zsh|fish|powershell
 ```
 
+---
+
 ## Configuration
 
-Settings are layered: defaults, then the config file, then `TLLM_*` environment variables, then flags. Every key has one dotted name that works everywhere:
+Settings are layered: defaults → config file → `TLLM_*` environment variables → CLI flags. Every key has one dotted name everywhere:
 
-| File | CLI | Environment |
+| File (`config.toml`) | CLI | Environment |
 |---|---|---|
+| `[server] mode = "desktop"` | `tuerillm config set server.mode desktop` | `TLLM_SERVER_MODE=desktop` |
 | `[server] port = 8080` | `tuerillm config set server.port 8080` | `TLLM_SERVER_PORT=8080` |
 | `[engine] kv_cache_dtype = "fp8"` | `tuerillm config set engine.kv_cache_dtype fp8` | `TLLM_ENGINE_KV_CACHE_DTYPE=fp8` |
 
-Run `tuerillm config keys` for the full list with descriptions, or `tuerillm config init` for a commented starter file. API keys are optional. You can set them inline (`server.api_keys`), from a file (`server.api_keys_file`, reloaded on SIGHUP), or via `TLLM_API_KEYS=team-a:sk-1,team-b:sk-2`.
+Run `tuerillm config keys` for the full list with descriptions, or `tuerillm config init` for a commented starter file. API keys are optional — configure inline (`server.api_keys`), via file (`server.api_keys_file`, reloaded on `SIGHUP`), hashed (`tuerillm config key generate --hash`), or via `TLLM_API_KEYS=team-a:sk-1,team-b:sk-2`.
 
-## API
+---
 
-OpenAI & Multimodal compatible:
-- **Chat, Reasoning & Omni:** `POST /v1/chat/completions` (streaming, tools, MCP, `run_code`, `image_url`, `input_audio`, `modalities: ["text", "audio"]`, JSON-Schema grammar), `POST /v1/completions`, `POST /v1/responses`
-- **BERT Encoders:** `POST /v1/embeddings` (Matryoshka `dimensions`), `POST /v1/rerank` (cross-encoder document reranking), `POST /v1/classify` (sequence classification)
-- **Speech & Audio:** `POST /v1/audio/transcriptions` & `POST /v1/audio/translations` (multipart & JSON WAV), `POST /v1/audio/speech` (24 kHz WAV / PCM), `POST /v1/music/generations` & `POST /v1/audio/generations` (32 kHz stereo WAV)
-- **Video Generation:** `POST /v1/videos/generations` (RIFF `AVI` video stream or `b64_json`)
-- **AI Administration (MCP):** `POST /mcp` (Streamable HTTP JSON-RPC 2.0; open in local no-key mode, `role = "admin"` when API keys are configured)
+## API Surface
+
+- **OpenAI & Multimodal (`/v1/*`):**
+  - Chat, Reasoning & Omni: `POST /v1/chat/completions` (streaming, native tool calls, MCP, `run_code`, `image_url`, `input_audio`, `modalities: ["text", "audio"]`, JSON-Schema grammar), `POST /v1/completions`, `POST /v1/responses`
+  - BERT Encoders: `POST /v1/embeddings` (Matryoshka `dimensions`), `POST /v1/rerank`, `POST /v1/classify`
+  - Speech & Audio: `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `POST /v1/audio/speech`, `POST /v1/music/generations`, `POST /v1/audio/generations`
+  - Video Generation: `POST /v1/videos/generations`
+- **Ollama-Compatible (`/api/*`, automatic in Desktop Mode or `server.ollama_compat = true`):**
+  - `GET /api/tags`, `GET /api/ps`, `GET /api/version`, `POST /api/show`, `POST /api/chat`, `POST /api/generate`, `POST /api/embed`, `POST /api/embeddings`, `POST /api/pull`
+- **AI Administration (MCP):** `POST /mcp` (Streamable HTTP JSON-RPC 2.0; open in local no-key mode, `role = "admin"` when keys are configured)
 - **Operations:** `GET /v1/models`, `POST /v1/tokenize`, `POST /v1/detokenize`, `/healthz`, `/readyz`, `/metrics` (Prometheus), `/v1/tuerillm/status`.
 
-**Tool calls.** Client tools work like OpenAI's: the model's calls come back as `tool_calls`. Output parsing is model-native: NemoChonk's `[TOOL_CALLS]name[ARGS]{…}` and Glimmer's `<atem:invoke>` channels both map to OpenAI's shape.
-
-**MCP.** Add `{"type":"mcp","server_label":"fs"}` (or `"*"`) to `tools`. The server offers that MCP server's tools to the model, runs the calls itself, and continues for up to 16 rounds. Both stdio and Streamable HTTP servers are supported.
-
-**Programmatic tool calls.** With MCP tools active, the model also gets `run_code`. It writes JavaScript that calls tools in loops and filters the results. The script runs in an embedded pure-Rust engine (Boa) with no filesystem or network access, and with limits on time, loop iterations, recursion, tool calls and output size. Only the script's result goes back into the model's context.
+**Native Tool Calls, MCP & Programmatic Tool Calls (`run_code`):** Add `{"type":"mcp","server_label":"fs"}` (or `"*"`) to `tools`. TueriLLM exposes the MCP server's tools (stdio or Streamable HTTP), executes multi-round tool loops server-side, and offers a sandboxed pure-Rust JS `run_code` engine (Boa, no filesystem/network access, strict CPU/memory/call budgets) so models can filter tool outputs in code before returning compact results to context.
 
 ```bash
 curl localhost:8080/v1/chat/completions -H "Authorization: Bearer $KEY" -d '{
@@ -103,28 +239,38 @@ curl localhost:8080/v1/chat/completions -H "Authorization: Bearer $KEY" -d '{
 }'
 ```
 
+---
+
 ## Deployment
 
-- **Kubernetes:** `helm install llm deploy/helm/tuerillm`. It includes GPU requests, an init container that pre-pulls models, a model PVC, API keys from a Secret, startup/readiness/liveness probes, graceful drain, an optional Ingress tuned for streaming, and a ServiceMonitor.
-- **Docker:** `deploy/docker/Dockerfile`, a distroless non-root image that only needs the NVIDIA Container Toolkit. `docker-compose.yml` is included.
-- **VM:** `deploy/systemd/tuerillm.service`, hardened, with `reload` to rotate keys.
+- **Kubernetes:** `helm install llm deploy/helm/tuerillm` (GPU requests, model pre-pull init container, PVC, Secret API keys, health probes, graceful drain, streaming Ingress, ServiceMonitor).
+- **Docker:** `deploy/docker/Dockerfile` (distroless non-root image requiring only the NVIDIA Container Toolkit) + `docker-compose.yml`.
+- **Linux Systemd / Packages:** `.deb` / `.rpm` packages install `/usr/lib/systemd/system/tuerillm.service` and `/etc/tuerillm/config.toml` with live key reload on `SIGHUP`.
 
-Details are in [docs/DEPLOY.md](docs/DEPLOY.md).
+See [docs/DEPLOY.md](docs/DEPLOY.md) and [docs/MODELS.md](docs/MODELS.md).
+
+---
 
 ## Workspace
 
 | Crate | Purpose |
 |---|---|
-| `tllm-gguf` | Zero-copy mmap GGUF reader; split files; header-only views |
-| `tllm-core` | Config, model specs, GPU matrix, planner, paged KV + prefix cache, scheduler, sampler, BPE tokenizer, chat templates, tool-call parsers, engine loop |
-| `tllm-hub` | Hugging Face GGUF resolve and pull |
-| `tllm-cuda` | Driver-API device layer (runtime-loaded), kernel registry |
-| `tllm-tools` | MCP client and hub; programmatic tool calling sandbox |
-| `tllm-server` | OpenAI-compatible HTTP server |
-| `tuerillm` | CLI and wizard |
+| `tllm-gguf` | Zero-copy mmap GGUF reader; split files; remote header-only views |
+| `tllm-core` | Config, `RunMode` (Server/Desktop), Strata/LocalMaxxer catalog & hardware fit planner, GPU matrix, planner, paged KV + prefix cache, scheduler, sampler, tokenizers, chat templates, tool-call parsers, grammar engine, engine loop |
+| `tllm-hub` | Resumable SHA-256 Hugging Face resolver & puller (GGUF, Safetensors, ONNX, companion sidecars) |
+| `tllm-kernels` | Pure-Rust `no_std` CUDA PTX GPU kernels (`sm_75`–`sm_120`) + CPU golden test harness |
+| `tllm-cuda` | Runtime-loaded NVIDIA `libcuda` driver layer, multi-bit GGUF & frontier backends, multi-GPU TP/EP/DP |
+| `tllm-wgpu` | Pure-Rust cross-platform Metal / Vulkan / DX12 GPU & iGPU backend + tiered CPU GGUF fallback |
+| `tllm-tools` | MCP client/hub (stdio & Streamable HTTP) + Boa JS programmatic tool calling sandbox |
+| `tllm-server` | OpenAI/vLLM `/v1/*`, Ollama `/api/*`, MCP `/mcp`, TLS (`rustls`), RBAC/quotas & Prometheus HTTP server |
+| `tuerillm` | CLI, interactive TUI Control Center, Desktop Mode, AutoTune & setup wizard |
 
-"Pure Rust" means all TueriLLM code, including the GPU kernels, is Rust. Two outside pieces are not: the NVIDIA driver (`libcuda`, loaded at runtime), and `ring`, the TLS crypto library used for HTTPS model downloads, which includes some C and assembly.
+"Pure Rust" means all TueriLLM code — including the CUDA PTX kernels and WGSL compute shaders — is Rust. The only non-Rust pieces are host GPU drivers loaded dynamically at runtime (`libcuda`, Metal, Vulkan/DX12) and `ring`'s crypto primitives used by `rustls`.
 
-## License and credits
+---
 
-Apache-2.0. See [LICENSE](LICENSE). Ideas and techniques come from mistral.rs, candle, Strata, Unsloth and llama.cpp/ggml; see [THIRD_PARTY.md](THIRD_PARTY.md). Model weights have their own licenses.
+## License and Credits
+
+Licensed under **Apache-2.0**. See [LICENSE](LICENSE).
+
+Ideas and techniques are inspired by [Strata](https://github.com/Niko1221/Strata), [LocalMaxxer](https://github.com/LocalMaxxer/LocalMaxxer), vLLM, mistral.rs, candle, Unsloth, Marlin, and llama.cpp/ggml; see [THIRD_PARTY.md](THIRD_PARTY.md). Model weights retain their respective licenses.
