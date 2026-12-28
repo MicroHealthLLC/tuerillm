@@ -45,6 +45,8 @@ mod kernels {
     /// Fused BF16 1-stage & 2-stage PCIe all-reduce, row deinterleavers, `[gate; up]` split+act,
     /// `argmax_rows_val_f32`, and on-GPU Gumbel-Max sampling.
     mod fused_ops;
+    /// NCCL-LL-protocol one-shot BF16 all-reduce over pinned host or peer VRAM (`ll_allreduce_bf16`).
+    mod ll_allreduce;
 
     /// Gemma 4 decode kernels (`gemma_k_*`: FlashInfer-style split-KV decode attention, ...).
     mod gemma_k;

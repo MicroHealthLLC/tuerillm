@@ -15,6 +15,145 @@ use cudarc::driver::{sys as cu, CudaSlice, DevicePtr, DevicePtrMut};
 use tllm_cuda::tp::{TpEventBarrier, TpGroup};
 
 struct Cell(UnsafeCell<CudaSlice<f32>>);
+struct SendGraph(cudarc::driver::CudaGraph);
+// SAFETY: each graph is launched only by its own rank's thread (handles are context-bound, not thread-bound).
+unsafe impl Send for SendGraph {}
+unsafe impl Sync for SendGraph {}
+
+/// `AR_SWEEP=1`: decode-sized latency table. For every `rows x hidden` message, checks one eager
+/// all-reduce (bf16-tolerance + bitwise rank agreement), then captures `AR_GRAPH_K` back-to-back
+/// `all_reduce_gpu_spin` calls into one CUDA graph per rank (exactly how decode replays them) and
+/// reports wall-clock microseconds per all-reduce over `iters` concurrent graph replays.
+fn sweep(grp: &TpGroup, ev: &TpEventBarrier, iters: usize) -> Result<()> {
+    let w = grp.world();
+    let (ctxs, streams, kernels) = (&grp.ctxs, &grp.streams, &grp.kernels);
+    let hiddens: Vec<usize> = std::env::var("AR_HIDDEN")
+        .unwrap_or_else(|_| "2688,4096,6656".into())
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    let rows: Vec<usize> = std::env::var("AR_ROWS")
+        .unwrap_or_else(|_| "1,2,4,8,16".into())
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    let k_per_graph: usize = std::env::var("AR_GRAPH_K").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+    let label = std::env::var("AR_LABEL").unwrap_or_else(|_| "default".into());
+    let max_n = hiddens.iter().max().unwrap() * rows.iter().max().unwrap();
+    let cells: Vec<Cell> =
+        (0..w).map(|g| Ok(Cell(UnsafeCell::new(streams[g].alloc_zeros::<f32>(max_n)?)))).collect::<Result<_>>()?;
+    let mut all_ok = true;
+    for &h in &hiddens {
+        for &r in &rows {
+            let n = h * r;
+            // Correctness: rank g holds (g + 1) * ((i * 7 + 3) % 61 - 30) / 8, exact in bf16.
+            let val = |g: usize, i: usize| (g + 1) as f32 * (((i * 7 + 3) % 61) as f32 - 30.0) / 8.0;
+            for g in 0..w {
+                let host: Vec<f32> = (0..max_n).map(|i| val(g, i)).collect();
+                streams[g].memcpy_htod(&host, unsafe { &mut *cells[g].0.get() })?;
+                streams[g].synchronize()?;
+            }
+            std::thread::scope(|sc| -> Result<()> {
+                let hs: Vec<_> = (0..w)
+                    .map(|g| {
+                        let (k, s, cells) = (&kernels[g], &streams[g], &cells);
+                        sc.spawn(move || -> Result<()> {
+                            ctxs[g].bind_to_thread()?;
+                            let own = unsafe { &mut *cells[g].0.get() };
+                            match ev.all_reduce_gpu_spin(g, w, k, own, n as u32) {
+                                Some(r) => r?,
+                                None => bail!("no spin all-reduce path"),
+                            }
+                            s.synchronize()?;
+                            Ok(())
+                        })
+                    })
+                    .collect();
+                for hd in hs {
+                    hd.join().unwrap()?;
+                }
+                Ok(())
+            })?;
+            let mut ok = true;
+            let r0 = streams[0].clone_dtoh(unsafe { &*cells[0].0.get() })?;
+            for g in 0..w {
+                let got = streams[g].clone_dtoh(unsafe { &*cells[g].0.get() })?;
+                for i in 0..max_n {
+                    let want: f32 = if i < n { (0..w).map(|p| val(p, i)).sum() } else { val(g, i) };
+                    if (got[i] - want).abs() > want.abs() * 0.016 + 1e-6 || got[i].to_bits() != r0[i].to_bits() && i < n
+                    {
+                        println!("  [{label}] rows={r} hidden={h} rank {g} i={i}: got {} want {want}", got[i]);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            all_ok &= ok;
+            // Timing: one graph of `k_per_graph` all-reduces per rank, replayed `iters` times.
+            let graphs: Vec<SendGraph> = std::thread::scope(|sc| -> Result<Vec<_>> {
+                let hs: Vec<_> = (0..w)
+                    .map(|g| {
+                        let (k, s, cells) = (&kernels[g], &streams[g], &cells);
+                        sc.spawn(move || -> Result<SendGraph> {
+                            ctxs[g].bind_to_thread()?;
+                            let own = unsafe { &mut *cells[g].0.get() };
+                            s.begin_capture(cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+                            for _ in 0..k_per_graph {
+                                ev.all_reduce_gpu_spin(g, w, k, own, n as u32).unwrap()?;
+                            }
+                            let gr = s.end_capture(cu::CUgraphInstantiate_flags(0))?.unwrap();
+                            gr.upload()?;
+                            s.synchronize()?;
+                            Ok(SendGraph(gr))
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|hd| hd.join().unwrap()).collect()
+            })?;
+            let replay = |reps: usize| -> Result<f64> {
+                let barrier = std::sync::Barrier::new(w);
+                let t = std::thread::scope(|sc| -> Result<Instant> {
+                    let hs: Vec<_> = (0..w)
+                        .map(|g| {
+                            let (s, gr, barrier) = (&streams[g], &graphs[g], &barrier);
+                            sc.spawn(move || -> Result<()> {
+                                ctxs[g].bind_to_thread()?;
+                                barrier.wait();
+                                for _ in 0..reps {
+                                    gr.0.launch()?;
+                                }
+                                s.synchronize()?;
+                                Ok(())
+                            })
+                        })
+                        .collect();
+                    let t = Instant::now();
+                    for hd in hs {
+                        hd.join().unwrap()?;
+                    }
+                    Ok(t)
+                })?;
+                Ok(t.elapsed().as_secs_f64() * 1e6 / (reps * k_per_graph) as f64)
+            };
+            // Production pods time-slice these GPUs, so report the min and median over `iters`
+            // short rounds (4 graph replays each) instead of one contaminated mean.
+            replay(2)?;
+            let mut t: Vec<f64> = (0..iters).map(|_| replay(4)).collect::<Result<_>>()?;
+            t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            drop(graphs);
+            println!(
+                "AR [{label}] w={w} rows={r:2} hidden={h} n={n:6}: min {:8.2} med {:8.2} us/AR {}",
+                t[0],
+                t[t.len() / 2],
+                if ok { "ok" } else { "WRONG" }
+            );
+        }
+    }
+    if !all_ok {
+        bail!("all-reduce incorrect");
+    }
+    Ok(())
+}
 unsafe impl Sync for Cell {}
 
 /// Large messages travel as bf16 when GPUs lack P2P (relative error <= ~2^-8 per rounding).
@@ -226,6 +365,9 @@ fn main() -> Result<()> {
     }
     let ev_own = TpEventBarrier::new(&grp.ctxs, &grp.streams)?;
     let ev: &TpEventBarrier = &ev_own;
+    if std::env::var("AR_SWEEP").is_ok() {
+        return sweep(&grp, ev, iters);
+    }
     eprintln!("[ar] w={w} gpus={gpus:?} len={n} seg_min={}", TpEventBarrier::seg_min());
     let host: Vec<Vec<f32>> = (0..w).map(|g| (0..n).map(|i| ((g + 1) * (i % 1000)) as f32).collect()).collect();
     let cells: Vec<Cell> =
