@@ -13,12 +13,13 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr};
-use tllm_core::engine::StepLogits;
+use tllm_core::device_sample::{DeviceSampling, SampleCandidates};
+use tllm_core::engine::{StepLogits, StepOutput};
 use tllm_gguf::Gguf;
 
 use crate::glimmer::GlimmerConfig;
 use crate::paged_kv::{KvDtype, PagedKvPool};
-use crate::ptx::{rope_neox_tables_at, rope_neox_tables_range, Kernels};
+use crate::ptx::{parse_sample_row, rope_neox_tables_at, rope_neox_tables_range, Kernels, SAMPLE_OUT_STRIDE};
 use crate::quant::{load_f32_vec, IsqMode, QuantWeight};
 use crate::tp::{PinnedHostArena, TpEventBarrier, TpGroup};
 
@@ -36,8 +37,12 @@ use crate::tp::{PinnedHostArena, TpEventBarrier, TpGroup};
 pub struct GlimMmvq {
     /// `[m8_r2, m16_r1, m16_r2, m8_r4]`.
     fns: Vec<cudarc::driver::CudaFunction>,
-    /// `[t8_s2, t8_s3, t16_s2, t16_s3]` + reduce, with the split-K partials scratch.
-    sk: Option<(Vec<cudarc::driver::CudaFunction>, cudarc::driver::CudaFunction, CudaSlice<f32>)>,
+    /// `[t8_s2, t8_s3, t16_s2, t16_s3]` + reduce.
+    sk: Option<(Vec<cudarc::driver::CudaFunction>, cudarc::driver::CudaFunction)>,
+    /// Coalesced GQA-packed multi-row Split-KV attention for DFlash2 (`g4_hd128` + reduce).
+    df_attn: Option<(cudarc::driver::CudaFunction, cudarc::driver::CudaFunction)>,
+    /// Shared partials scratch (4 MiB): used sequentially by `sk` and `df_attn` on the same stream.
+    part: Option<CudaSlice<f32>>,
     min_m: u32,
     num_sms: u32,
 }
@@ -48,10 +53,13 @@ impl GlimMmvq {
     const ROWS: [u32; 4] = [16, 8, 16, 32];
     const MAX_M: [u32; 4] = [8, 16, 16, 8];
     pub const SK_NAMES: [&'static str; 4] = ["glim_sk_t8_s2", "glim_sk_t8_s3", "glim_sk_t16_s2", "glim_sk_t16_s3"];
-    /// Dynamic smem `ST * (64 * 304 + NT * 8 * 336)` (mirrors `glim_mmvq.rs`).
-    const SK_SMEM: [u32; 4] = [44_288, 66_432, 49_664, 74_496];
+    /// Dynamic smem `ST * (64 * 288 + NT * 8 * 336)` (mirrors `glim_mmvq.rs`; `t16_s2` = 47.6 KiB
+    /// < 48 KiB so 2 CTAs/SM fit on sm_86 RTX A5000!).
+    const SK_SMEM: [u32; 4] = [42_240, 63_360, 47_616, 71_424];
     const SK_MAX_M: [u32; 4] = [8, 8, 16, 16];
-    /// Split-K partials scratch (4 MiB): `n_splits * m * n_out` floats.
+    const DF_ATTN_NAMES: [&'static str; 2] = ["dflash_attn_g4_hd128_f32", "dflash_attn_reduce_f32"];
+    const DF_ATTN_PART_STRIDE: usize = 132;
+    /// Split-K / Split-KV partials scratch (4 MiB): `n_splits * m * n_out` floats.
     pub const SK_PART_FLOATS: usize = 1 << 20;
 
     /// `None` when disabled or the embedded PTX predates the kernels.
@@ -67,6 +75,10 @@ impl GlimMmvq {
         let has_sk = major >= 8 && !off("TLLM_GLIM_SK") && crate::gemma::gk::extract_entries(src, &sk_names).is_some();
         if has_sk {
             names.extend(&sk_names);
+        }
+        let has_df_attn = crate::gemma::gk::extract_entries(src, &Self::DF_ATTN_NAMES).is_some();
+        if has_df_attn {
+            names.extend(&Self::DF_ATTN_NAMES);
         }
         let Some(ptx) = crate::gemma::gk::extract_entries(src, &names) else {
             tracing::warn!("glim_mmvq kernels missing from the embedded PTX; small-m GEMMs use gemm_gguf");
@@ -84,23 +96,87 @@ impl GlimMmvq {
                 )
                 .context("glim_sk smem opt-in")?;
             }
-            let part = ctx.default_stream().alloc_zeros::<f32>(Self::SK_PART_FLOATS)?;
-            ctx.default_stream().synchronize()?;
-            Some((fs, f("glim_sk_reduce")?, part))
+            Some((fs, f("glim_sk_reduce")?))
         } else {
             None
         };
-        let min_m = std::env::var("TLLM_GLIM_MMVQ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(4u32).max(1);
+        let df_attn =
+            if has_df_attn { Some((f("dflash_attn_g4_hd128_f32")?, f("dflash_attn_reduce_f32")?)) } else { None };
+        let part = if sk.is_some() || df_attn.is_some() {
+            let p = ctx.default_stream().alloc_zeros::<f32>(Self::SK_PART_FLOATS)?;
+            ctx.default_stream().synchronize()?;
+            Some(p)
+        } else {
+            None
+        };
+        let min_m = std::env::var("TLLM_GLIM_MMVQ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(3u32).max(1);
         let num_sms = ctx
             .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
             .map(|v| v as u32)
             .unwrap_or(64);
-        Ok(Some(Self { fns, sk, min_m, num_sms }))
+        Ok(Some(Self { fns, sk, df_attn, part, min_m, num_sms }))
     }
 
     /// True when the tensor-core split-K kernels are loaded.
     pub fn has_sk(&self) -> bool {
-        self.sk.is_some()
+        self.sk.is_some() && self.part.is_some()
+    }
+
+    /// True when the coalesced DFlash2 attention kernels are loaded.
+    pub fn has_dflash_attn(&self) -> bool {
+        self.df_attn.is_some() && self.part.is_some()
+    }
+
+    /// Coalesced, GQA-packed, multi-row Split-KV FlashAttention for DFlash2 (`group = 4`, `hd = 128`).
+    /// `meta` holds `[kv_n, start_0, ..., start_{blk-1}]`; `k_base_ptr` / `v_base_ptr` hold the
+    /// device base address of `ctx.k[il]` / `ctx.v[il]` at element 0 (CUDA-graph capturable).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_attn(
+        &self,
+        stream: &Arc<CudaStream>,
+        out: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        k_base_ptr: &CudaSlice<u64>,
+        v_base_ptr: &CudaSlice<u64>,
+        meta: &CudaSlice<u32>,
+        blk: u32,
+        n_kv_heads: u32,
+        scale: f32,
+    ) -> Result<()> {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let (Some((attn_fn, red_fn)), Some(part)) = (&self.df_attn, &self.part) else {
+            bail!("dflash_attn kernels not loaded");
+        };
+        if blk == 0 || n_kv_heads == 0 {
+            return Ok(());
+        }
+        let q_tiles = blk.div_ceil(8);
+        let ctas = n_kv_heads * q_tiles;
+        let total_q = blk * n_kv_heads * 4;
+        let mut n_splits = (2 * self.num_sms).div_ceil(ctas.max(1)).clamp(1, 8);
+        while n_splits > 1 && (n_splits * total_q) as usize * Self::DF_ATTN_PART_STRIDE > Self::SK_PART_FLOATS {
+            n_splits -= 1;
+        }
+        let cfg = LaunchConfig { grid_dim: (ctas, n_splits, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = stream.launch_builder(attn_fn);
+        lb.arg(&mut *out)
+            .arg(part)
+            .arg(q)
+            .arg(k_base_ptr)
+            .arg(v_base_ptr)
+            .arg(meta)
+            .arg(&blk)
+            .arg(&n_kv_heads)
+            .arg(&scale)
+            .arg(&n_splits);
+        unsafe { lb.launch(cfg) }?;
+        if n_splits > 1 {
+            let red_cfg = LaunchConfig { grid_dim: (total_q, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 };
+            let mut lb_r = stream.launch_builder(red_fn);
+            lb_r.arg(out).arg(part).arg(&total_q).arg(&n_splits);
+            unsafe { lb_r.launch(red_cfg) }?;
+        }
+        Ok(())
     }
 
     /// Variant for `m` rows (`TLLM_GLIM_MMVQ_VARIANT=<idx>` forces one when it covers `m`).
@@ -164,7 +240,7 @@ impl GlimMmvq {
         n_out: u32,
     ) -> Result<bool> {
         use cudarc::driver::{LaunchConfig, PushKernelArg};
-        let Some((fs, red, part)) = &self.sk else { return Ok(false) };
+        let (Some((fs, red)), Some(part)) = (&self.sk, &self.part) else { return Ok(false) };
         if m == 0 || m > Self::SK_MAX_M[variant] || !n_in.is_multiple_of(32) || n_out == 0 {
             return Ok(false);
         }
@@ -410,6 +486,28 @@ struct PrefillShardBufs {
     feats: Option<CudaSlice<f32>>,
 }
 
+/// Per-GPU lazy scratch for exact on-device TP sampling (`sample_candidates_f32`).
+struct TpSampleBufs {
+    out: CudaSlice<f32>,
+    inv_t: CudaSlice<f32>,
+    seed: CudaSlice<u64>,
+    out_pin: crate::dflash::PinnedHostD2h,
+}
+
+/// `TLLM_DEVICE_SAMPLE=0` keeps sampled decode on the full-logits host path.
+fn device_sample_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("TLLM_DEVICE_SAMPLE").is_ok_and(|v| v == "0"))
+}
+
+/// Minimum candidate prefix each TP shard gathers (`TLLM_DEVICE_SAMPLE_K`, default 128).
+fn device_sample_kwant() -> u32 {
+    static K: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("TLLM_DEVICE_SAMPLE_K").ok().and_then(|v| v.parse().ok()).unwrap_or(128).clamp(1, 256)
+    })
+}
+
 /// Persistent per-GPU workspace for `m <= MAX_DECODE_BATCH` (`64`), eliminating `cudaMalloc`
 /// churn on single-user decode (`m = 1`), speculative verify (`m = K + 1`), and batch decode (`m = B`).
 struct PagedDecodeBufs {
@@ -423,6 +521,8 @@ struct PagedDecodeBufs {
     /// GPU 0 only, with a `DFlash` drafter attached: `[MAX_DECODE_BATCH, n_taps * hidden]` target-layer
     /// input hiddens of the step's rows (fixed address, so the decode graph writes it too).
     dflash_feats: Option<CudaSlice<f32>>,
+    /// Lazy device-sampling buffers (allocated on the first sampled step, outside graph capture).
+    samp: Option<TpSampleBufs>,
 }
 
 enum TpGraphSlot {
@@ -451,6 +551,8 @@ enum ShardHeadOut {
     None,
     Greedy(Vec<(u32, f32)>),
     Full(Vec<f32>),
+    /// Per-row `(shard_candidates_with_global_ids, shard_gumbel_score)` from `sample_candidates_f32`.
+    Candidates(Vec<(SampleCandidates, f32)>),
 }
 
 /// Disjoint mutable-slice view so rank `gi` of `TpGroup::parallel_for` borrows `&mut slice[gi]`
@@ -562,6 +664,45 @@ fn run_shard_lm_head(
     mv: Option<&GlimMmvq>,
     b: &mut GpuBufs,
 ) -> Result<ShardHeadOut> {
+    run_shard_lm_head_sampled(
+        gi,
+        vocab_sh,
+        t_n,
+        lm_rows,
+        fast_greedy,
+        sync_if_no_logits,
+        need_logits,
+        cfg,
+        k,
+        s,
+        out_norm,
+        out_w,
+        mv,
+        b,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_shard_lm_head_sampled(
+    gi: usize,
+    vocab_sh: usize,
+    t_n: usize,
+    lm_rows: u32,
+    fast_greedy: bool,
+    sync_if_no_logits: bool,
+    need_logits: bool,
+    cfg: &GlimmerConfig,
+    k: &Kernels,
+    s: &Arc<CudaStream>,
+    out_norm: &CudaSlice<f32>,
+    out_w: &QuantWeight,
+    mv: Option<&GlimMmvq>,
+    b: &mut GpuBufs,
+    sampling: Option<&[Option<DeviceSampling>]>,
+    samp_ctx: Option<(&mut Option<TpSampleBufs>, &mut PinnedHostArena)>,
+) -> Result<ShardHeadOut> {
     if !need_logits {
         if sync_if_no_logits {
             s.synchronize()?;
@@ -571,6 +712,13 @@ fn run_shard_lm_head(
     let h = cfg.hidden;
     let hu = h as u32;
     let h_q8 = h.is_multiple_of(32) && out_w.uses_dp4a();
+    let rows_u = lm_rows as usize;
+    let want_dev_sample = !fast_greedy
+        && rows_u <= MAX_DECODE_BATCH
+        && k.has_sample_candidates()
+        && sampling.is_some_and(|sp| sp.iter().take(rows_u).any(Option::is_some))
+        && samp_ctx.is_some();
+
     if lm_rows == 1 {
         let src_x = if t_n > 1 {
             s.memcpy_dtod(&b.x.slice((t_n - 1) * h..t_n * h), &mut b.last_x)?;
@@ -607,6 +755,20 @@ fn run_shard_lm_head(
             s.memcpy_dtoh(&b.argmax_vals.slice(0..1), &mut val_h)?;
             return Ok(ShardHeadOut::Greedy(vec![(id_h[0], val_h[0])]));
         }
+        if want_dev_sample {
+            let (samp_slot, pinned) = samp_ctx.unwrap();
+            return run_shard_sample_candidates(
+                gi,
+                vocab_sh,
+                1,
+                k,
+                s,
+                &b.logits_1,
+                sampling.unwrap(),
+                samp_slot,
+                pinned,
+            );
+        }
         s.synchronize()?;
         return Ok(ShardHeadOut::Full(s.clone_dtoh(&b.logits_1)?));
     }
@@ -619,7 +781,6 @@ fn run_shard_lm_head(
         None
     };
     qmm(k, mv, out_w, &mut b.logits, &b.normed, act_m, lm_rows)?;
-    let rows_u = lm_rows as usize;
     let total_lg = rows_u * vocab_sh;
     if (cfg.logit_scale - 1.0).abs() > f32::EPSILON {
         k.scale(&mut b.logits, cfg.logit_scale, total_lg as u32)?;
@@ -643,8 +804,188 @@ fn run_shard_lm_head(
         let pairs = ids_h.into_iter().zip(vals_h).collect();
         return Ok(ShardHeadOut::Greedy(pairs));
     }
+    if want_dev_sample {
+        let (samp_slot, pinned) = samp_ctx.unwrap();
+        return run_shard_sample_candidates(
+            gi,
+            vocab_sh,
+            rows_u,
+            k,
+            s,
+            &b.logits,
+            sampling.unwrap(),
+            samp_slot,
+            pinned,
+        );
+    }
     s.synchronize()?;
     Ok(ShardHeadOut::Full(s.clone_dtoh(&b.logits.slice(0..total_lg))?))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_shard_sample_candidates(
+    gi: usize,
+    vocab_sh: usize,
+    rows: usize,
+    k: &Kernels,
+    s: &Arc<CudaStream>,
+    logits_dev: &CudaSlice<f32>,
+    sampling: &[Option<DeviceSampling>],
+    samp_slot: &mut Option<TpSampleBufs>,
+    pinned: &mut PinnedHostArena,
+) -> Result<ShardHeadOut> {
+    if samp_slot.is_none() {
+        let ctx = s.context();
+        *samp_slot = Some(TpSampleBufs {
+            out: s.alloc_zeros::<f32>(MAX_DECODE_BATCH * SAMPLE_OUT_STRIDE)?,
+            inv_t: s.alloc_zeros::<f32>(MAX_DECODE_BATCH)?,
+            seed: s.alloc_zeros::<u64>(MAX_DECODE_BATCH)?,
+            out_pin: crate::dflash::PinnedHostD2h::new(ctx, MAX_DECODE_BATCH * SAMPLE_OUT_STRIDE * 4),
+        });
+    }
+    let sb = samp_slot.as_mut().unwrap();
+    let mut inv_t = [1.0f32; MAX_DECODE_BATCH];
+    let mut seeds = [0u64; MAX_DECODE_BATCH];
+    // Distinct deterministic per-rank salt so Gumbel noise is i.i.d. across TP vocab shards.
+    let rank_salt = (gi as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for r in 0..rows {
+        if let Some(Some(rs)) = sampling.get(r) {
+            inv_t[r] = rs.inv_temperature();
+            seeds[r] = rs.seed.wrapping_add(rank_salt);
+        }
+    }
+    pinned.upload_async(s, &inv_t[..rows], &mut sb.inv_t.slice_mut(0..rows))?;
+    pinned.upload_async(s, &seeds[..rows], &mut sb.seed.slice_mut(0..rows))?;
+    let kwant = device_sample_kwant();
+    k.sample_candidates(
+        &mut sb.out,
+        logits_dev,
+        &sb.inv_t,
+        &sb.seed,
+        rows as u32,
+        vocab_sh as u32,
+        vocab_sh as u32,
+        kwant,
+    )?;
+    let words = rows * SAMPLE_OUT_STRIDE;
+    let fallback_buf: Vec<f32>;
+    let raw: &[f32] = if sb.out_pin.is_available() {
+        sb.out_pin.copy_from_slice_async(s, &sb.out, 0, words, 0)?;
+        s.synchronize()?;
+        unsafe { sb.out_pin.slice::<f32>(0, words) }
+    } else {
+        s.synchronize()?;
+        fallback_buf = s.clone_dtoh(&sb.out.slice(0..words))?;
+        &fallback_buf
+    };
+    let vocab_off = (gi * vocab_sh) as u32;
+    let mut out = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let row = &raw[r * SAMPLE_OUT_STRIDE..(r + 1) * SAMPLE_OUT_STRIDE];
+        let mut cand = parse_sample_row(row, vocab_sh);
+        cand.gumbel_token += vocab_off;
+        for id in &mut cand.ids {
+            *id += vocab_off;
+        }
+        let gumbel_score = row[6];
+        out.push((cand, gumbel_score));
+    }
+    Ok(ShardHeadOut::Candidates(out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_sampled_heads(
+    tp: &TpGroup,
+    decode_bufs: &mut [PagedDecodeBufs],
+    shards: Vec<ShardHeadOut>,
+    rows: usize,
+    vocab: usize,
+    vocab_sh: usize,
+    fast_greedy: &[bool],
+    sampling: &[Option<DeviceSampling>],
+    single_row_buf: bool,
+) -> Result<Vec<StepOutput>> {
+    if shards.is_empty() || matches!(shards[0], ShardHeadOut::None) {
+        return Ok(Vec::new());
+    }
+    if !matches!(shards[0], ShardHeadOut::Candidates(_)) {
+        return Ok(merge_shard_heads(shards, rows, vocab, vocab_sh, fast_greedy)
+            .into_iter()
+            .map(StepOutput::Logits)
+            .collect());
+    }
+    let world = shards.len();
+    let per_rank: Vec<Vec<(SampleCandidates, f32)>> = shards
+        .into_iter()
+        .map(|s| match s {
+            ShardHeadOut::Candidates(v) => v,
+            _ => unreachable!("all ranks produce Candidates"),
+        })
+        .collect();
+    let mut out: Vec<Option<StepOutput>> = vec![None; rows];
+    for r in 0..rows {
+        let inv_t = sampling.get(r).and_then(|o| o.as_ref()).map_or(1.0, DeviceSampling::inv_temperature);
+        let merged = if world == 1 {
+            per_rank[0][r].0.clone()
+        } else {
+            let mut rc = Vec::with_capacity(world);
+            let mut sc = Vec::with_capacity(world);
+            for rank in &per_rank {
+                rc.push(rank[r].0.clone());
+                sc.push(rank[r].1);
+            }
+            tllm_core::device_sample::merge_shards(&rc, &sc, inv_t)
+        };
+        if fast_greedy.get(r).copied().unwrap_or(false) {
+            if let Some(&t) = merged.ids.first() {
+                out[r] = Some(StepOutput::Logits(StepLogits::GreedyToken(t)));
+            }
+        } else if let Some(Some(rs)) = sampling.get(r) {
+            if tllm_core::device_sample::plan(&merged, rs).is_some() {
+                out[r] = Some(StepOutput::Candidates(Box::new(merged)));
+            }
+        }
+    }
+    let need: Vec<usize> = (0..rows).filter(|&r| out[r].is_none()).collect();
+    if !need.is_empty() {
+        // Selective fallback: read back ONLY the rows that candidates could not serve (the logits
+        // are still resident in `decode_bufs[gi].b.logits_1` / `logits`).
+        let need_ref = &need;
+        let db_dis = DisjointMut::new(decode_bufs);
+        let streams = &tp.streams;
+        let parts: Vec<Vec<Vec<f32>>> = tp.parallel_for(|gi| {
+            let s = &streams[gi];
+            let db = unsafe { db_dis.get(gi) };
+            let mut rank_rows = Vec::with_capacity(need_ref.len());
+            for &r in need_ref {
+                let slice = if single_row_buf {
+                    s.clone_dtoh(&db.b.logits_1)?
+                } else {
+                    s.clone_dtoh(&db.b.logits.slice(r * vocab_sh..(r + 1) * vocab_sh))?
+                };
+                rank_rows.push(slice);
+            }
+            Ok(rank_rows)
+        })?;
+        for (j, &r) in need.iter().enumerate() {
+            let mut full = vec![0.0f32; vocab];
+            for (gi, rank_rows) in parts.iter().enumerate() {
+                full[gi * vocab_sh..(gi + 1) * vocab_sh].copy_from_slice(&rank_rows[j]);
+            }
+            out[r] = Some(StepOutput::Logits(if fast_greedy.get(r).copied().unwrap_or(false) {
+                let best = full
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+                    .map(|(i, _)| i as u32)
+                    .unwrap_or(0);
+                StepLogits::GreedyToken(best)
+            } else {
+                StepLogits::Full(full)
+            }));
+        }
+    }
+    Ok(out.into_iter().map(|o| o.expect("every row filled")).collect())
 }
 
 fn merge_shard_heads(
@@ -1346,21 +1687,25 @@ impl AdaptiveK {
         self.round_kmax = 0;
     }
 
-    /// One drafter call of `len` tokens took `ms`.
-    fn note_draft(&mut self, len: usize, ms: f64) {
+    /// One drafter call of `len` tokens took `ms`. Only steady-state calls (`steady == true`,
+    /// i.e. CUDA graph replay or graphs off/disabled) update the cost cell.
+    fn note_draft(&mut self, len: usize, ms: f64, steady: bool) {
         if len == 0 || len > AK_MAX_K {
             return;
         }
-        self.draft[len].add(ms);
+        if steady {
+            self.draft[len].add(ms);
+        }
         self.round_drafts += 1;
         self.round_kmax = self.round_kmax.max(len);
     }
 
     /// A verify of `items` sequences / `rows` rows took `ms`. Recorded only when every sequence of
-    /// the round drafted the same `k` (rows = `items * (k + 1)`), so a cell is one shape.
-    fn note_verify(&mut self, items: usize, rows: usize, ms: f64) {
+    /// the round drafted the same `k` (rows = `items * (k + 1)`) AND the step ran at steady state
+    /// (so eager graph warm-up / capture calls at a new `bt_stride` never poison a bucket's EMA).
+    fn note_verify(&mut self, items: usize, rows: usize, ms: f64, steady: bool) {
         let k = self.round_kmax;
-        if items > 0 && k > 0 && self.round_drafts == items && rows == items * (k + 1) {
+        if steady && items > 0 && k > 0 && self.round_drafts == items && rows == items * (k + 1) {
             if let Some(c) = self.cell(items, k) {
                 c.add(ms);
             }
@@ -1370,9 +1715,11 @@ impl AdaptiveK {
     }
 
     /// A plain decode step of `b` single-token rows took `ms` (the `k = 0` cost).
-    fn note_plain(&mut self, b: usize, ms: f64) {
-        if let Some(c) = self.cell(b, 0) {
-            c.add(ms);
+    fn note_plain(&mut self, b: usize, ms: f64, steady: bool) {
+        if steady {
+            if let Some(c) = self.cell(b, 0) {
+                c.add(ms);
+            }
         }
         self.batch = b.max(1);
         self.close_round();
@@ -1780,15 +2127,20 @@ fn dflash_head_dev(
             bail!("dflash_head_dev cuEventRecord failed: {res:?}");
         }
     }
-    s0.memcpy_dtod(&normed.slice(h..rows * h), &mut decode_bufs[0].b.normed.slice_mut(0..n_floats))?;
+    // Queue peer ranks `1..world` BEFORE rank 0's local copy + LM head so every peer starts right
+    // after `ready_ev` without waiting for rank 0's host launch sequence.
     let (split, chunk) = (hb.split, vs / hb.split);
     let (cand_ids_ptr, cand_vals_ptr) = {
         let (a, _ga) = cand_ids.device_ptr(s0);
         let (b, _gb) = cand_vals.device_ptr(s0);
         (a, b)
     };
-    // Launch-only per rank (no syncs), so a plain loop beats waking the TP worker pool.
-    for gi in 0..world {
+    let launch_rank = |gi: usize,
+                       decode_bufs: &mut [PagedDecodeBufs],
+                       hb: &mut DflashHeadBufs,
+                       cand_ids: &mut CudaSlice<u32>,
+                       cand_vals: &mut CudaSlice<f32>|
+     -> Result<()> {
         let (k, s) = (&tp.kernels[gi], &tp.streams[gi]);
         let db = &mut decode_bufs[gi];
         if gi > 0 {
@@ -1797,6 +2149,9 @@ fn dflash_head_dev(
             if res != cu::CUresult::CUDA_SUCCESS {
                 bail!("dflash_head_dev cuStreamWaitEvent failed on gpu {gi}: {res:?}");
             }
+        } else {
+            tp.ctxs[0].bind_to_thread()?;
+            s.memcpy_dtod(&normed.slice(h..rows * h), &mut db.b.normed.slice_mut(0..n_floats))?;
         }
         let act_m = if n_eff <= 16 && h.is_multiple_of(32) && output[gi].uses_dp4a() {
             k.quantize_act_q8(&mut db.b.x_act, &db.b.normed, n_eff as u32 * (h as u32 / 32))?;
@@ -1832,7 +2187,7 @@ fn dflash_head_dev(
         if gi == 0 {
             s.memcpy_dtod(&hb.pk_ids[0].slice(0..list), &mut cand_ids.slice_mut(0..list))?;
             s.memcpy_dtod(&hb.pk_vals[0].slice(0..list), &mut cand_vals.slice_mut(0..list))?;
-            continue;
+            return Ok(());
         }
         tp.ctxs[gi].bind_to_thread()?;
         let ctx_g = tp.ctxs[gi].cu_ctx();
@@ -1853,6 +2208,14 @@ fn dflash_head_dev(
         if res != cu::CUresult::CUDA_SUCCESS {
             bail!("dflash_head_dev list cuEventRecord gpu {gi} failed: {res:?}");
         }
+        Ok(())
+    };
+    for gi in 1..world {
+        launch_rank(gi, decode_bufs, hb, cand_ids, cand_vals)?;
+    }
+    launch_rank(0, decode_bufs, hb, cand_ids, cand_vals)?;
+    for gi in 1..world {
+        let ev = hb.pk_ev[gi - 1].0;
         let res = unsafe { cu::cuStreamWaitEvent(s0.cu_stream(), ev, 0) };
         if res != cu::CUresult::CUDA_SUCCESS {
             bail!("dflash_head_dev list cuStreamWaitEvent gpu {gi} failed: {res:?}");
@@ -2030,6 +2393,7 @@ impl MuseGlimmerTpBackend {
                 btable_1: s.alloc_zeros::<u32>(MAX_DECODE_BLOCKS_PER_SEQ)?,
                 pinned: PinnedHostArena::new(&tp.ctxs[gi]),
                 dflash_feats: None,
+                samp: None,
                 cap: if tp_graph_enabled() && (world == 1 || tp.events.spin_enabled()) {
                     let cs = tp.ctxs[gi].new_stream()?;
                     let mut ck = Kernels::load(&tp.ctxs[gi])?;
@@ -2251,22 +2615,22 @@ impl MuseGlimmerTpBackend {
         Ok(())
     }
 
-    fn note_verify(&mut self, items: usize, rows: usize, t0: std::time::Instant) {
+    fn note_verify(&mut self, items: usize, rows: usize, t0: std::time::Instant, steady: bool) {
         if let Some(df) = self.dflash.as_mut() {
             let ms = t0.elapsed().as_secs_f64() * 1e3;
             df.stats.verifies += 1;
             df.stats.verify_rows += rows as u64;
             df.stats.verify_ms += ms;
             if let Some(ad) = df.stats.adaptive.as_mut() {
-                ad.note_verify(items, rows, ms);
+                ad.note_verify(items, rows, ms, steady);
             }
         }
     }
 
     /// A plain decode step of `b` single-token rows (the `k = 0` cost of [`AdaptiveK`]).
-    fn note_plain(&mut self, b: usize, t0: std::time::Instant) {
+    fn note_plain(&mut self, b: usize, t0: std::time::Instant, steady: bool) {
         if let Some(ad) = self.dflash.as_mut().and_then(|df| df.stats.adaptive.as_mut()) {
-            ad.note_plain(b, t0.elapsed().as_secs_f64() * 1e3);
+            ad.note_plain(b, t0.elapsed().as_secs_f64() * 1e3, steady);
         }
     }
 
@@ -2851,9 +3215,41 @@ impl MuseGlimmerTpBackend {
         need_logits: bool,
         all_logits: bool,
         fast_greedy: bool,
-    ) -> Result<Vec<StepLogits>> {
+    ) -> Result<(Vec<StepLogits>, bool)> {
+        let (outs, steady) = self.step_paged_slice_sampled(
+            seq,
+            pos0,
+            new_tokens,
+            provided_btable,
+            need_logits,
+            all_logits,
+            fast_greedy,
+            None,
+        )?;
+        let logits = outs
+            .into_iter()
+            .map(|o| match o {
+                StepOutput::Logits(l) => l,
+                StepOutput::Candidates(_) => unreachable!("no sampling requested"),
+            })
+            .collect();
+        Ok((logits, steady))
+    }
+
+    #[allow(non_snake_case, clippy::too_many_arguments)]
+    fn step_paged_slice_sampled(
+        &mut self,
+        seq: tllm_core::kv::SeqId,
+        pos0: usize,
+        new_tokens: &[u32],
+        provided_btable: &[u32],
+        need_logits: bool,
+        all_logits: bool,
+        fast_greedy: bool,
+        sampling: Option<&[Option<DeviceSampling>]>,
+    ) -> Result<(Vec<StepOutput>, bool)> {
         if new_tokens.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true));
         }
         let t_n = new_tokens.len();
         let btable = self.ensure_block_table(seq, pos0 + t_n, provided_btable);
@@ -2902,11 +3298,15 @@ impl MuseGlimmerTpBackend {
             } else {
                 t_n
             };
+            // Coarse `bt_stride` buckets: `512` covers the entire 0..8,192-token chat regime in a
+            // single graph per `m_run` (eliminating repeated 64/128/256/512 re-captures on growing
+            // contexts that previously caused rarely-explored `k=15` rounds to run eagerly!).
             let bt_stride = if can_graph_step {
                 if m_run == 1 {
                     MAX_DECODE_BLOCKS_PER_SEQ
                 } else {
-                    btable.len().next_power_of_two().clamp(64, MAX_DECODE_BLOCKS_PER_SEQ / m_run)
+                    let want = if btable.len() <= 512 { 512 } else { btable.len().next_power_of_two() };
+                    want.min(MAX_DECODE_BLOCKS_PER_SEQ / m_run)
                 }
             } else {
                 btable.len().max(1)
@@ -2978,6 +3378,8 @@ impl MuseGlimmerTpBackend {
             let out_w_all = &self.output;
             let cfg = c;
 
+            let all_steady = std::sync::atomic::AtomicBool::new(true);
+            let all_steady_ref = &all_steady;
             let shards = self.tp.parallel_for(|gi| -> Result<ShardHeadOut> {
                 let kernels_g = &self.tp.kernels[gi];
                 let mv_g = self.mmvq[gi].as_ref();
@@ -3081,6 +3483,7 @@ impl MuseGlimmerTpBackend {
                             prof.mark(stream_g, 1);
                         }
                         Some(TpGraphSlot::Warmed) => {
+                            all_steady_ref.store(false, std::sync::atomic::Ordering::Relaxed);
                             cg.s.join(stream_g)?;
                             cg.s.begin_capture(
                                 cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED,
@@ -3113,6 +3516,7 @@ impl MuseGlimmerTpBackend {
                             cg.graphs.insert(gkey, TpGraphSlot::Disabled);
                         }
                         None => {
+                            all_steady_ref.store(false, std::sync::atomic::Ordering::Relaxed);
                             cg.graphs.insert(gkey, TpGraphSlot::Warmed);
                         }
                     }
@@ -3121,7 +3525,7 @@ impl MuseGlimmerTpBackend {
                 if !ran_graph {
                     run_layers(kernels_g, stream_g, false, &mut prof, db, kv_g)?;
                 }
-                let head_out = run_shard_lm_head(
+                let head_out = run_shard_lm_head_sampled(
                     gi,
                     vocab_sh,
                     t_n,
@@ -3136,22 +3540,37 @@ impl MuseGlimmerTpBackend {
                     out_w_g,
                     mv_g,
                     &mut db.b,
+                    sampling,
+                    Some((&mut db.samp, &mut db.pinned)),
                 );
                 prof.mark(stream_g, 5);
                 prof.finish();
                 head_out
             })?;
 
+            let steady = all_steady.load(std::sync::atomic::Ordering::Relaxed);
             if let Some(df) = self.dflash.as_mut() {
                 let feats = self.decode_bufs[0].dflash_feats.as_ref().expect("attach_dflash allocates");
                 df.draft.ingest(feats, t_n, &[crate::dflash::IngestSeg { seq, pos0, row0: 0, n: t_n }])?;
             }
             if !need_logits {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), steady));
             }
             let out_rows = lm_rows as usize;
             let fg = vec![greedy_head; out_rows];
-            return Ok(merge_shard_heads(shards, out_rows, c.vocab, vocab_sh, &fg));
+            let sp = sampling.unwrap_or(&[]);
+            let outs = finish_sampled_heads(
+                &self.tp,
+                &mut self.decode_bufs,
+                shards,
+                out_rows,
+                c.vocab,
+                vocab_sh,
+                &fg,
+                sp,
+                lm_rows == 1,
+            )?;
+            return Ok((outs, steady));
         }
 
         // Prefill chunk path: reuse persistent `self.prefill_bufs` (`0` `cuMemAlloc`s!) whenever eligible.
@@ -3290,11 +3709,17 @@ impl MuseGlimmerTpBackend {
                 }
             }
             if !need_logits {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), true));
             }
             let out_rows = lm_rows as usize;
             let fg = vec![fast_greedy && !all_logits; out_rows];
-            return Ok(merge_shard_heads(shards, out_rows, c.vocab, vocab_sh, &fg));
+            return Ok((
+                merge_shard_heads(shards, out_rows, c.vocab, vocab_sh, &fg)
+                    .into_iter()
+                    .map(StepOutput::Logits)
+                    .collect(),
+                true,
+            ));
         }
         let mut bufs: Vec<GpuBufs> = Vec::with_capacity(W);
         let mut o_cells: Vec<SyncCell> = Vec::with_capacity(W);
@@ -3443,27 +3868,47 @@ impl MuseGlimmerTpBackend {
             df.draft.ingest(feats, t_n, &[crate::dflash::IngestSeg { seq, pos0, row0: 0, n: t_n }])?;
         }
         if !need_logits {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true));
         }
         let out_rows = lm_rows as usize;
         let fg = vec![fast_greedy && !all_logits; out_rows];
-        Ok(merge_shard_heads(shards, out_rows, c.vocab, vocab_sh, &fg))
+        Ok((
+            merge_shard_heads(shards, out_rows, c.vocab, vocab_sh, &fg).into_iter().map(StepOutput::Logits).collect(),
+            true,
+        ))
     }
 
     fn step_paged_item(
         &mut self,
         it: &tllm_core::engine::ForwardItem,
         fast_greedy: bool,
-    ) -> Result<Option<StepLogits>> {
+    ) -> Result<(Option<StepLogits>, bool)> {
+        let (out, steady) = self.step_paged_item_sampled(it, fast_greedy, None)?;
+        let l = out.map(|o| match o {
+            StepOutput::Logits(l) => l,
+            StepOutput::Candidates(_) => unreachable!("no sampling requested"),
+        });
+        Ok((l, steady))
+    }
+
+    fn step_paged_item_sampled(
+        &mut self,
+        it: &tllm_core::engine::ForwardItem,
+        fast_greedy: bool,
+        sampling: Option<DeviceSampling>,
+    ) -> Result<(Option<StepOutput>, bool)> {
         if it.tokens.is_empty() {
-            return Ok(None);
+            return Ok((None, true));
         }
         let mut last = None;
+        let mut all_steady = true;
         let mut off = 0usize;
+        let sp_one = [sampling];
         while off < it.tokens.len() {
             let end = (off + self.prefill_chunk).min(it.tokens.len());
             let want = it.need_logits && end == it.tokens.len();
-            let mut v = self.step_paged_slice(
+            let sp = if want && sampling.is_some() { Some(&sp_one[..]) } else { None };
+            let (mut v, steady) = self.step_paged_slice_sampled(
                 it.seq,
                 it.start_pos + off,
                 &it.tokens[off..end],
@@ -3471,13 +3916,15 @@ impl MuseGlimmerTpBackend {
                 want,
                 false,
                 fast_greedy,
+                sp,
             )?;
+            all_steady &= steady;
             if want {
                 last = v.pop();
             }
             off = end;
         }
-        Ok(last)
+        Ok((last, all_steady))
     }
 
     #[allow(non_snake_case)]
@@ -3485,12 +3932,31 @@ impl MuseGlimmerTpBackend {
         &mut self,
         items: &[tllm_core::engine::ForwardItem],
         fast_greedy: &[bool],
-    ) -> Result<Vec<StepLogits>> {
+    ) -> Result<(Vec<StepLogits>, bool)> {
+        let (outs, steady) = self.forward_batched_paged_step_sampled(items, fast_greedy, &[])?;
+        let logits = outs
+            .into_iter()
+            .map(|o| match o {
+                StepOutput::Logits(l) => l,
+                StepOutput::Candidates(_) => unreachable!("no sampling requested"),
+            })
+            .collect();
+        Ok((logits, steady))
+    }
+
+    #[allow(non_snake_case)]
+    fn forward_batched_paged_step_sampled(
+        &mut self,
+        items: &[tllm_core::engine::ForwardItem],
+        fast_greedy: &[bool],
+        sampling: &[Option<DeviceSampling>],
+    ) -> Result<(Vec<StepOutput>, bool)> {
         // Rows, not items, bound the persistent buffers: an item may carry several tokens (a
         // speculative verify of `[last, d_0..d_{K-1}]`); every token is its own attention row.
         let rows_of = |its: &[tllm_core::engine::ForwardItem]| its.iter().map(|it| it.tokens.len()).sum::<usize>();
         if rows_of(items) > MAX_DECODE_BATCH {
             let mut all = Vec::with_capacity(rows_of(items));
+            let mut all_steady = true;
             let (mut off, mut fg_off) = (0usize, 0usize);
             while off < items.len() {
                 let mut end = off + 1;
@@ -3502,16 +3968,20 @@ impl MuseGlimmerTpBackend {
                     bail!("batched paged step: one item has {r} rows (max {MAX_DECODE_BATCH})");
                 }
                 let fg_slice = if fast_greedy.len() >= fg_off + r { &fast_greedy[fg_off..fg_off + r] } else { &[] };
-                all.extend(self.forward_batched_paged_step(&items[off..end], fg_slice)?);
+                let sp_slice = if sampling.len() >= fg_off + r { &sampling[fg_off..fg_off + r] } else { &[] };
+                let (part, steady) = self.forward_batched_paged_step_sampled(&items[off..end], fg_slice, sp_slice)?;
+                all_steady &= steady;
+                all.extend(part);
                 off = end;
                 fg_off += r;
             }
-            return Ok(all);
+            return Ok((all, all_steady));
         }
 
-        // `b_n` counts rows; `fast_greedy` is per row.
+        // `b_n` counts rows; `fast_greedy` / `sampling` are per row.
         let b_n = rows_of(items);
-        let all_fast_greedy = fast_greedy.len() == b_n && fast_greedy.iter().all(|&g| g);
+        let any_sampling = sampling.iter().take(b_n).any(Option::is_some);
+        let all_fast_greedy = !any_sampling && fast_greedy.len() == b_n && fast_greedy.iter().all(|&g| g);
         let mut btables = Vec::with_capacity(items.len());
         let mut positions = Vec::with_capacity(b_n);
         let mut seq_lens = Vec::with_capacity(b_n);
@@ -3542,7 +4012,15 @@ impl MuseGlimmerTpBackend {
         } else {
             b_n
         };
-        let bt_stride = if can_graph_batch { max_blks.next_power_of_two().max(64) } else { max_blks };
+        let bt_stride = if can_graph_batch {
+            if max_blks <= 512 {
+                512
+            } else {
+                max_blks.next_power_of_two()
+            }
+        } else {
+            max_blks
+        };
         let (sink_blk, sink_slot) = {
             let p0 = &self.kv_pools.as_ref().unwrap()[0];
             (p0.sink_block(), p0.sink_slot())
@@ -3606,6 +4084,9 @@ impl MuseGlimmerTpBackend {
         let out_w_all = &self.output;
         let cfg = c;
 
+        let all_steady = std::sync::atomic::AtomicBool::new(true);
+        let all_steady_ref = &all_steady;
+        let sp_opt = any_sampling.then_some(sampling);
         let shards = self.tp.parallel_for(|gi| -> Result<ShardHeadOut> {
             let kernels_g = &self.tp.kernels[gi];
             let mv_g = self.mmvq[gi].as_ref();
@@ -3706,6 +4187,7 @@ impl MuseGlimmerTpBackend {
                         ran_graph = true;
                     }
                     Some(TpGraphSlot::Warmed) => {
+                        all_steady_ref.store(false, std::sync::atomic::Ordering::Relaxed);
                         cg.s.join(stream_g)?;
                         cg.s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
                         let r = run_layers(&cg.k, &cg.s, true, db, kv_g);
@@ -3734,6 +4216,7 @@ impl MuseGlimmerTpBackend {
                         cg.graphs.insert(gkey, TpGraphSlot::Disabled);
                     }
                     None => {
+                        all_steady_ref.store(false, std::sync::atomic::Ordering::Relaxed);
                         cg.graphs.insert(gkey, TpGraphSlot::Warmed);
                     }
                 }
@@ -3743,7 +4226,7 @@ impl MuseGlimmerTpBackend {
                 run_layers(kernels_g, stream_g, false, db, kv_g)?;
             }
 
-            run_shard_lm_head(
+            run_shard_lm_head_sampled(
                 gi,
                 vocab_sh,
                 b_n,
@@ -3758,9 +4241,12 @@ impl MuseGlimmerTpBackend {
                 out_w_g,
                 mv_g,
                 &mut db.b,
+                sp_opt,
+                Some((&mut db.samp, &mut db.pinned)),
             )
         })?;
 
+        let steady = all_steady.load(std::sync::atomic::Ordering::Relaxed);
         if let Some(df) = self.dflash.as_mut() {
             let feats = self.decode_bufs[0].dflash_feats.as_ref().expect("attach_dflash allocates");
             let mut row0 = 0usize;
@@ -3776,7 +4262,18 @@ impl MuseGlimmerTpBackend {
             df.draft.ingest(feats, b_n, &segs)?;
         }
         let fg = if fast_greedy.len() == b_n { fast_greedy.to_vec() } else { vec![false; b_n] };
-        Ok(merge_shard_heads(shards, b_n, c.vocab, vocab_sh, &fg))
+        let outs = finish_sampled_heads(
+            &self.tp,
+            &mut self.decode_bufs,
+            shards,
+            b_n,
+            c.vocab,
+            vocab_sh,
+            &fg,
+            sampling,
+            m_actual == 1,
+        )?;
+        Ok((outs, steady))
     }
 }
 
@@ -3805,6 +4302,54 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
         unpack_full_logits(self.forward_step(items, &fg)?)
     }
 
+    fn device_sampling(&self) -> bool {
+        self.kv_pools.is_some() && self.tp.kernels.iter().all(|k| k.has_sample_candidates()) && device_sample_enabled()
+    }
+
+    fn forward_step_sampled(
+        &mut self,
+        items: &[tllm_core::engine::ForwardItem],
+        fast_greedy: &[bool],
+        sampling: &[Option<DeviceSampling>],
+    ) -> Result<Vec<StepOutput>> {
+        if !(self.device_sampling() && sampling.iter().any(Option::is_some)) {
+            return Ok(self.forward_step(items, fast_greedy)?.into_iter().map(StepOutput::Logits).collect());
+        }
+        let all_single_decode =
+            items.len() > 1 && items.iter().all(|it| it.tokens.len() == 1 && it.start_pos > 0 && it.need_logits);
+        if all_single_decode {
+            let t0 = std::time::Instant::now();
+            let (out, steady) = self.forward_batched_paged_step_sampled(items, fast_greedy, sampling)?;
+            self.note_plain(items.len(), t0, steady);
+            return Ok(out);
+        }
+        let single_decode =
+            items.len() == 1 && items[0].tokens.len() == 1 && items[0].start_pos > 0 && items[0].need_logits;
+        let t0 = std::time::Instant::now();
+        let mut out = Vec::new();
+        let mut all_steady = true;
+        let mut idx = 0usize;
+        for it in items {
+            let (want_fg, want_sp) = if it.need_logits {
+                let g = fast_greedy.get(idx).copied().unwrap_or(false);
+                let sp = sampling.get(idx).copied().flatten();
+                idx += 1;
+                (g, sp)
+            } else {
+                (false, None)
+            };
+            let (step_out, steady) = self.step_paged_item_sampled(it, want_fg, want_sp)?;
+            all_steady &= steady;
+            if it.need_logits {
+                out.push(step_out.expect("need_logits step must return output"));
+            }
+        }
+        if single_decode {
+            self.note_plain(1, t0, all_steady);
+        }
+        Ok(out)
+    }
+
     fn forward_step(
         &mut self,
         items: &[tllm_core::engine::ForwardItem],
@@ -3815,14 +4360,15 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
         if self.kv_pools.is_some() {
             if all_single_decode {
                 let t0 = std::time::Instant::now();
-                let out = self.forward_batched_paged_step(items, fast_greedy)?;
-                self.note_plain(items.len(), t0);
+                let (out, steady) = self.forward_batched_paged_step(items, fast_greedy)?;
+                self.note_plain(items.len(), t0, steady);
                 return Ok(out);
             }
             let single_decode =
                 items.len() == 1 && items[0].tokens.len() == 1 && items[0].start_pos > 0 && items[0].need_logits;
             let t0 = std::time::Instant::now();
             let mut out = Vec::new();
+            let mut all_steady = true;
             let mut fg_idx = 0usize;
             for it in items {
                 let want_fg = if it.need_logits {
@@ -3832,13 +4378,14 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
                 } else {
                     false
                 };
-                let logits = self.step_paged_item(it, want_fg)?;
+                let (logits, steady) = self.step_paged_item(it, want_fg)?;
+                all_steady &= steady;
                 if it.need_logits {
                     out.push(logits.expect("need_logits step must return logits"));
                 }
             }
             if single_decode {
-                self.note_plain(1, t0);
+                self.note_plain(1, t0, all_steady);
             }
             return Ok(out);
         }
@@ -3883,7 +4430,8 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
                 let (db, hb) = &mut *g;
                 dflash_head_dev(tp, db, output, mmvq, hb, vs, h, normed, rows, top_k, ci, cv)
             };
-        let draft = df.draft.draft_dev(seq, anchor, tokens.len() - 1, k, embd0, &mut head, Some(&mut head_dev))?;
+        let (draft, steady) =
+            df.draft.draft_dev_tracked(seq, anchor, tokens.len() - 1, k, embd0, &mut head, Some(&mut head_dev))?;
         if !draft.is_empty() {
             let st = &mut df.stats;
             let ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -3891,7 +4439,7 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
             st.proposed += draft.len() as u64;
             st.draft_ms += ms;
             if let Some(ad) = st.adaptive.as_mut() {
-                ad.note_draft(draft.len(), ms);
+                ad.note_draft(draft.len(), ms, steady);
             }
             st.last.insert(seq, (tokens.len(), draft.clone()));
             st.maybe_log();
@@ -3908,8 +4456,8 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
     ) -> Result<Vec<Vec<f32>>> {
         if self.kv_pools.is_some() {
             let t0 = std::time::Instant::now();
-            let steps = self.step_paged_slice(seq, start_pos, tokens, block_table, true, true, false)?;
-            self.note_verify(1, tokens.len(), t0);
+            let (steps, steady) = self.step_paged_slice(seq, start_pos, tokens, block_table, true, true, false)?;
+            self.note_verify(1, tokens.len(), t0, steady);
             return unpack_full_logits(steps);
         }
         let mut rows = Vec::with_capacity(tokens.len());
@@ -3929,8 +4477,8 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
     ) -> Result<Vec<u32>> {
         if self.kv_pools.is_some() {
             let t0 = std::time::Instant::now();
-            let steps = self.step_paged_slice(seq, start_pos, tokens, block_table, true, true, true)?;
-            self.note_verify(1, tokens.len(), t0);
+            let (steps, steady) = self.step_paged_slice(seq, start_pos, tokens, block_table, true, true, true)?;
+            self.note_verify(1, tokens.len(), t0, steady);
             return steps
                 .into_iter()
                 .map(|s| match s {
@@ -3975,12 +4523,13 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
         let t0 = std::time::Instant::now();
         let rows: usize = items.iter().map(|it| it.tokens.len()).sum();
         let fg = vec![greedy; rows];
-        let mut flat = self.forward_batched_paged_step(items, &fg)?.into_iter();
+        let (steps, steady) = self.forward_batched_paged_step(items, &fg)?;
+        let mut flat = steps.into_iter();
         let mut out = Vec::with_capacity(items.len());
         for it in items {
             out.push(flat.by_ref().take(it.tokens.len()).collect::<Vec<_>>());
         }
-        self.note_verify(items.len(), rows, t0);
+        self.note_verify(items.len(), rows, t0, steady);
         Ok(out)
     }
 
@@ -4035,13 +4584,13 @@ mod tests {
         for s in 0..b as u64 {
             k = a.pick(s, 15);
             if k > 0 {
-                a.note_draft(k, draft_ms);
+                a.note_draft(k, draft_ms, true);
             }
         }
         if k == 0 {
-            a.note_plain(b, verify_ms(b));
+            a.note_plain(b, verify_ms(b), true);
         } else {
-            a.note_verify(b, b * (k + 1), verify_ms(b * (k + 1)));
+            a.note_verify(b, b * (k + 1), verify_ms(b * (k + 1)), true);
         }
         k
     }
@@ -4087,8 +4636,29 @@ mod tests {
             assert!(a.cost(1, k).is_some(), "k{k} unmeasured");
         }
         // A new batch size is explored on its own, since its costs differ.
-        a.note_plain(3, rows_cost(3));
+        a.note_plain(3, rows_cost(3), true);
         assert_eq!(a.pick(100, 15), 1);
+    }
+
+    #[test]
+    fn adaptive_k_ignores_unsteady_warmup_and_capture_samples() {
+        let mut a = ak(15);
+        set_rate(&mut a, 0.9);
+        // Feed 10 huge eager/capture spikes (`steady = false`) for k=15: CostCell must stay empty!
+        for _ in 0..10 {
+            let _ = a.pick(1, 15);
+            a.note_draft(15, 999.0, false);
+            a.note_verify(1, 16, 999.0, false);
+        }
+        assert!(a.cost(1, 15).is_none(), "unsteady samples must not populate CostCell");
+        // Now feed steady graph-replay samples: CostCell must reflect only the steady latency.
+        for _ in 0..=AdaptiveK::WARMUP {
+            let _ = a.pick(1, 15);
+            a.note_draft(15, 5.0, true);
+            a.note_verify(1, 16, 32.0, true);
+        }
+        let c = a.cost(1, 15).expect("steady samples should populate CostCell");
+        assert!((c - 37.0).abs() < 1e-6, "got {c}, expected 37.0");
     }
 
     #[test]
@@ -4106,7 +4676,7 @@ mod tests {
         set_rate(&mut a, 0.7);
         // Plain decode at B = 3 measured by the steps before the first spec round.
         for _ in 0..3 {
-            a.note_plain(3, rows_cost(3));
+            a.note_plain(3, rows_cost(3), true);
         }
         let ks: Vec<usize> = (0..200).map(|_| round(&mut a, 3, 15.0, rows_cost)).collect();
         let tail = &ks[150..];
@@ -4224,6 +4794,389 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// GPU: `dflash_attn_g4_hd128_f32` (+ reduce) matches `Kernels::attn_decode_batched` to
+    /// float precision across short & full sliding-window contexts (`ctx = 1, 17, 300, 2048`)
+    /// and block sizes (`blk = 2, 4, 8, 16`). No-op without a driver.
+    #[test]
+    fn gpu_dflash_attn_matches_attn_decode_batched() -> anyhow::Result<()> {
+        use super::GlimMmvq;
+        use crate::ptx::Kernels;
+        use cudarc::driver::{CudaContext, DevicePtr};
+        if !crate::driver_present() {
+            eprintln!("skip gpu_dflash_attn_matches_attn_decode_batched: no NVIDIA driver");
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        let s = k.stream().clone();
+        let Some(mv) = GlimMmvq::load(&ctx)? else {
+            eprintln!("skip: GlimMmvq not loaded");
+            return Ok(());
+        };
+        if !mv.has_dflash_attn() {
+            eprintln!("skip: dflash_attn not in embedded PTX");
+            return Ok(());
+        }
+        let (nq, nkv, hd, win) = (32usize, 8usize, 128usize, 2048usize);
+        let per = nkv * hd;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut seed = 42u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        let max_kv = win + 32;
+        let kh: Vec<f32> = (0..max_kv * per).map(|_| rnd()).collect();
+        let vh: Vec<f32> = (0..max_kv * per).map(|_| rnd()).collect();
+        let kd = s.clone_htod(&kh)?;
+        let vd = s.clone_htod(&vh)?;
+        let (kp, vp) = {
+            let (a, _ga) = kd.device_ptr(&s);
+            let (b, _gb) = vd.device_ptr(&s);
+            (a, b)
+        };
+        let k_base_d = s.clone_htod(&[kp])?;
+        let v_base_d = s.clone_htod(&[vp])?;
+
+        for &ctx_len in &[1usize, 17, 300, 2048] {
+            for &blk in &[2usize, 4, 8, 16] {
+                let qh: Vec<f32> = (0..blk * nq * hd).map(|_| rnd()).collect();
+                let qd = s.clone_htod(&qh)?;
+                let kv_n = ctx_len + blk;
+                let starts: Vec<usize> = (0..blk).map(|i| (ctx_len + i).saturating_sub(win - 1)).collect();
+                let pos_h: Vec<u32> = starts.iter().map(|&st| (kv_n - 1 - st) as u32).collect();
+                let kptrs_h: Vec<u64> = starts.iter().map(|&st| kp + (st * per * 4) as u64).collect();
+                let vptrs_h: Vec<u64> = starts.iter().map(|&st| vp + (st * per * 4) as u64).collect();
+                let pos_d = s.clone_htod(&pos_h)?;
+                let kptrs_d = s.clone_htod(&kptrs_h)?;
+                let vptrs_d = s.clone_htod(&vptrs_h)?;
+                let mut meta_h = Vec::with_capacity(blk + 1);
+                meta_h.push(kv_n as u32);
+                for &st in &starts {
+                    meta_h.push(st as u32);
+                }
+                let meta_d = s.clone_htod(&meta_h)?;
+
+                let mut out_ref = s.alloc_zeros::<f32>(blk * nq * hd)?;
+                let mut out_new = s.alloc_zeros::<f32>(blk * nq * hd)?;
+                k.attn_decode_batched(
+                    &mut out_ref,
+                    &qd,
+                    &kptrs_d,
+                    &vptrs_d,
+                    &pos_d,
+                    blk as u32,
+                    nq as u32,
+                    nkv as u32,
+                    hd as u32,
+                    scale,
+                    0,
+                )?;
+                mv.dflash_attn(&s, &mut out_new, &qd, &k_base_d, &v_base_d, &meta_d, blk as u32, nkv as u32, scale)?;
+                s.synchronize()?;
+                let r_h = s.clone_dtoh(&out_ref)?;
+                let n_h = s.clone_dtoh(&out_new)?;
+                let err = r_h.iter().zip(&n_h).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+                assert!(err < 1e-4, "dflash_attn ctx={ctx_len} blk={blk}: max abs err {err}");
+            }
+        }
+        Ok(())
+    }
+
+    /// GPU: TP-sharded `sample_candidates_f32` + `tllm_core::device_sample::merge_shards` matches
+    /// full-logits `sample_candidates` (exact max, sum_exp_t, sum_exp_1, top-prefix, greedy, and
+    /// `plan` / `sample_candidates` filtering). No-op without a driver.
+    #[test]
+    fn gpu_tp_device_sample_merge_matches_full_logits() -> anyhow::Result<()> {
+        use super::{run_shard_sample_candidates, ShardHeadOut, TpSampleBufs};
+        use crate::ptx::Kernels;
+        use crate::tp::PinnedHostArena;
+        use cudarc::driver::CudaContext;
+        use tllm_core::device_sample::{merge_shards, plan, sample_candidates, DeviceSampling};
+        use tllm_core::sampler::{Rng, SamplingParams};
+        if !crate::driver_present() {
+            eprintln!("skip gpu_tp_device_sample_merge_matches_full_logits: no NVIDIA driver");
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        if !k.has_sample_candidates() {
+            eprintln!("skip: sample_candidates_f32 not in embedded PTX");
+            return Ok(());
+        }
+        let s = k.stream().clone();
+        let (world, vocab_sh, rows) = (4usize, 4096usize, 4usize);
+        let vocab = world * vocab_sh;
+        let mut rng = Rng::new(777);
+        let mut full_logits = vec![0.0f32; rows * vocab];
+        for r in 0..rows {
+            for j in 0..vocab {
+                full_logits[r * vocab + j] = (rng.next_f32() * 12.0 - 6.0) * 0.8;
+            }
+            // Plant sharp top tokens across different shards so merge_shards exercises cross-shard sorting.
+            for (sh, &boost) in [9.5f32, 10.2, 8.7, 9.9].iter().enumerate() {
+                full_logits[r * vocab + sh * vocab_sh + 17 + r] = boost + r as f32 * 0.1;
+            }
+        }
+        let params = [
+            SamplingParams { temperature: 0.0, ..Default::default() },
+            SamplingParams { temperature: 0.8, top_k: 40, top_p: 0.9, ..Default::default() },
+            SamplingParams {
+                temperature: 0.7,
+                min_p: 0.05,
+                top_p: 0.95,
+                logprobs: true,
+                top_logprobs: 5,
+                ..Default::default()
+            },
+            SamplingParams { temperature: 1.0, ..Default::default() },
+        ];
+        let reqs: Vec<Option<DeviceSampling>> =
+            params.iter().map(|p| DeviceSampling::for_params(p, &mut rng)).collect();
+        let mut pinned = PinnedHostArena::new(&ctx);
+        let mut per_rank = Vec::with_capacity(world);
+        for gi in 0..world {
+            let mut sh_flat = Vec::with_capacity(rows * vocab_sh);
+            for r in 0..rows {
+                sh_flat.extend_from_slice(&full_logits[r * vocab + gi * vocab_sh..r * vocab + (gi + 1) * vocab_sh]);
+            }
+            let d_logits = s.clone_htod(&sh_flat)?;
+            let mut sb: Option<TpSampleBufs> = None;
+            let out = run_shard_sample_candidates(gi, vocab_sh, rows, &k, &s, &d_logits, &reqs, &mut sb, &mut pinned)?;
+            match out {
+                ShardHeadOut::Candidates(v) => per_rank.push(v),
+                _ => anyhow::bail!("expected Candidates"),
+            }
+        }
+        for r in 0..rows {
+            let rs = reqs[r].unwrap();
+            let inv_t = rs.inv_temperature();
+            let rc: Vec<_> = per_rank.iter().map(|rk| rk[r].0.clone()).collect();
+            let sc: Vec<f32> = per_rank.iter().map(|rk| rk[r].1).collect();
+            let merged = merge_shards(&rc, &sc, inv_t);
+            let row = &full_logits[r * vocab..(r + 1) * vocab];
+            let true_max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let true_st: f32 = row.iter().map(|&l| ((l - true_max) * inv_t).exp()).sum();
+            let true_s1: f32 = row.iter().map(|&l| (l - true_max).exp()).sum();
+            assert!((merged.max - true_max).abs() < 1e-5, "row {r} max mismatch");
+            assert!((merged.sum_exp_t - true_st).abs() / true_st < 2e-3, "row {r} sum_exp_t mismatch");
+            assert!((merged.sum_exp_1 - true_s1).abs() / true_s1 < 2e-3, "row {r} sum_exp_1 mismatch");
+            assert!(merged.ids.len() >= 64, "row {r} merged prefix too short: {}", merged.ids.len());
+            assert!(plan(&merged, &rs).is_some(), "row {r} plan should succeed");
+            // Top-1 id must match exact argmax.
+            let true_argmax =
+                row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0))).unwrap().0 as u32;
+            assert_eq!(merged.ids[0], true_argmax, "row {r} argmax mismatch");
+            let sampled = sample_candidates(&merged, &rs, &mut rng).expect("sample_candidates must succeed");
+            assert!((sampled.token as usize) < vocab);
+            if r == 0 {
+                assert_eq!(sampled.token, true_argmax);
+            }
+            if r == 2 {
+                assert_eq!(sampled.top.len(), 5);
+                let lse = true_s1.ln();
+                let want_lp0 = row[true_argmax as usize] - true_max - lse;
+                assert!((sampled.top[0].1 - want_lp0).abs() < 3e-3, "row 2 top logprob mismatch");
+            }
+        }
+        Ok(())
+    }
+
+    /// End-to-end GPU check gated on `TLLM_GLIM_TEST_GGUF` (+ optional `TLLM_DFLASH_TEST_GGUF`):
+    /// verifies (1) lossless greedy `verify_draft_greedy` == plain `m=1` decode across `k=7,15`,
+    /// (2) `forward_step_sampled` (`B=1` and `B=4` mixed greedy/sampled/fallback) matches full
+    /// logits, and (3) CUDA graph replay reaches steady state (`steady == true`).
+    #[test]
+    fn gpu_glimmer_e2e_spec_and_device_sample() -> anyhow::Result<()> {
+        use super::MuseGlimmerTpBackend;
+        use crate::glimmer::GlimmerConfig;
+        use tllm_core::device_sample::{plan, sample_candidates, DeviceSampling};
+        use tllm_core::engine::{Backend, ForwardItem, StepLogits, StepOutput};
+        use tllm_core::gpu::ComputeCap;
+        use tllm_core::sampler::{Rng, SamplingParams};
+        use tllm_gguf::Gguf;
+        let Ok(model_path) = std::env::var("TLLM_GLIM_TEST_GGUF") else {
+            return Ok(());
+        };
+        if !crate::driver_present() {
+            return Ok(());
+        }
+        let g = Gguf::open(&model_path)?;
+        let cfg = GlimmerConfig::from_gguf(&g)?;
+        let mut be = MuseGlimmerTpBackend::load(&model_path, &[0], cfg)?;
+        if let Ok(df_path) = std::env::var("TLLM_DFLASH_TEST_GGUF") {
+            be.attach_dflash(&df_path)?;
+        }
+        be.enable_paged_kv(ComputeCap { major: 8, minor: 6 }, "fp8", 16, 4096, 0)?;
+        assert!(be.device_sampling(), "device_sampling must be enabled on paged Glimmer");
+
+        let prompt: Vec<u32> = vec![1, 42, 100, 256, 512, 17, 88, 999];
+        let mut plain_toks = prompt.clone();
+        // Plain m=1 greedy decode (seq 1) for 24 tokens.
+        let mut cur = match be
+            .forward_step(
+                &[ForwardItem {
+                    seq: 1,
+                    tokens: prompt.clone(),
+                    start_pos: 0,
+                    block_table: vec![],
+                    need_logits: true,
+                    embed_overrides: vec![],
+                }],
+                &[true],
+            )?
+            .pop()
+            .unwrap()
+        {
+            StepLogits::GreedyToken(t) => t,
+            StepLogits::Full(v) => v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32,
+        };
+        plain_toks.push(cur);
+        for _ in 0..23 {
+            let pos = plain_toks.len() - 1;
+            cur = match be
+                .forward_step(
+                    &[ForwardItem {
+                        seq: 1,
+                        tokens: vec![cur],
+                        start_pos: pos,
+                        block_table: vec![],
+                        need_logits: true,
+                        embed_overrides: vec![],
+                    }],
+                    &[true],
+                )?
+                .pop()
+                .unwrap()
+            {
+                StepLogits::GreedyToken(t) => t,
+                StepLogits::Full(v) => v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32,
+            };
+            plain_toks.push(cur);
+        }
+
+        // Speculative greedy decode (seq 2): propose + verify_draft_greedy must be token-identical!
+        let mut spec_toks = prompt.clone();
+        let first = match be
+            .forward_step(
+                &[ForwardItem {
+                    seq: 2,
+                    tokens: prompt.clone(),
+                    start_pos: 0,
+                    block_table: vec![],
+                    need_logits: true,
+                    embed_overrides: vec![],
+                }],
+                &[true],
+            )?
+            .pop()
+            .unwrap()
+        {
+            StepLogits::GreedyToken(t) => t,
+            StepLogits::Full(v) => v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32,
+        };
+        spec_toks.push(first);
+        while spec_toks.len() < plain_toks.len() {
+            let base_len = spec_toks.len();
+            let draft = be.propose_draft(2, &spec_toks, 15)?;
+            let mut verify_in = Vec::with_capacity(1 + draft.len());
+            verify_in.push(*spec_toks.last().unwrap());
+            verify_in.extend_from_slice(&draft);
+            let verified = be.verify_draft_greedy(2, base_len - 1, &verify_in, &[])?;
+            assert_eq!(verified.len(), verify_in.len());
+            let mut accepted = 0usize;
+            for (i, &d) in draft.iter().enumerate() {
+                if verified[i] == d {
+                    spec_toks.push(d);
+                    accepted += 1;
+                    if spec_toks.len() == plain_toks.len() {
+                        break;
+                    }
+                } else {
+                    spec_toks.push(verified[i]);
+                    break;
+                }
+            }
+            if accepted == draft.len() && spec_toks.len() < plain_toks.len() {
+                spec_toks.push(verified[draft.len()]);
+            }
+            be.truncate_seq(2, spec_toks.len());
+        }
+        assert_eq!(spec_toks, plain_toks, "greedy speculative decode must be token-identical to plain decode");
+
+        // Multi-user forward_step_sampled (B = 4: greedy, top-k/top-p, min-p+logprobs, fallback None).
+        let mut rng = Rng::new(12345);
+        for s_id in 10..14u64 {
+            let _ = be.forward_step(
+                &[ForwardItem {
+                    seq: s_id,
+                    tokens: prompt.clone(),
+                    start_pos: 0,
+                    block_table: vec![],
+                    need_logits: true,
+                    embed_overrides: vec![],
+                }],
+                &[true],
+            )?;
+        }
+        let items: Vec<ForwardItem> = (0..4)
+            .map(|i| ForwardItem {
+                seq: 10 + i as u64,
+                tokens: vec![plain_toks[prompt.len()]],
+                start_pos: prompt.len(),
+                block_table: vec![],
+                need_logits: true,
+                embed_overrides: vec![],
+            })
+            .collect();
+        let p_greedy = SamplingParams { temperature: 0.0, ..Default::default() };
+        let p_chat = SamplingParams { temperature: 0.8, top_k: 40, top_p: 0.9, ..Default::default() };
+        let p_minp = SamplingParams {
+            temperature: 0.7,
+            min_p: 0.05,
+            top_p: 0.95,
+            logprobs: true,
+            top_logprobs: 4,
+            ..Default::default()
+        };
+        let reqs = vec![
+            DeviceSampling::for_params(&p_greedy, &mut rng),
+            DeviceSampling::for_params(&p_chat, &mut rng),
+            DeviceSampling::for_params(&p_minp, &mut rng),
+            None,
+        ];
+        let fg = [true, false, false, false];
+        let outs = be.forward_step_sampled(&items, &fg, &reqs)?;
+        assert_eq!(outs.len(), 4);
+        let want_tok = plain_toks[prompt.len() + 1];
+        match &outs[0] {
+            StepOutput::Logits(StepLogits::GreedyToken(t)) => assert_eq!(*t, want_tok),
+            other => anyhow::bail!("row 0 expected GreedyToken, got {other:?}"),
+        }
+        for (ri, r_out) in outs.iter().enumerate().take(3).skip(1) {
+            match r_out {
+                StepOutput::Candidates(c) => {
+                    assert_eq!(c.ids[0], want_tok, "row {ri} candidate top-1 must match greedy token");
+                    let rs = reqs[ri].unwrap();
+                    assert!(plan(c, &rs).is_some());
+                    let s = sample_candidates(c, &rs, &mut rng).expect("sample must succeed");
+                    if ri == 2 {
+                        assert_eq!(s.top.len(), 4);
+                    }
+                }
+                other => anyhow::bail!("row {ri} expected Candidates, got {other:?}"),
+            }
+        }
+        match &outs[3] {
+            StepOutput::Logits(StepLogits::Full(v)) => {
+                let got = v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+                assert_eq!(got, want_tok, "row 3 fallback full logits argmax mismatch");
+            }
+            other => anyhow::bail!("row 3 expected Full fallback, got {other:?}"),
         }
         Ok(())
     }

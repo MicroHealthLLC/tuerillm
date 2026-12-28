@@ -408,7 +408,7 @@ const SK_ROWS: usize = 64;
 #[cfg(feature = "mma")]
 const SK_WROW: usize = 272; // 8 Q8_0 blocks (global chunk stride per row)
 #[cfg(feature = "mma")]
-const SK_WROW_S: usize = 304; // smem row: up to 14 B misalignment + 272 B, 76 words (12 mod 32: conflict-free rows)
+const SK_WROW_S: usize = 288; // smem row: up to 14 B misalignment + 272 B = 286 B -> 288 B (47.6 KiB for t16_s2 -> 2 CTAs/SM on sm_86!)
 #[cfg(feature = "mma")]
 const SK_AROW: usize = 336; // 8 ActQ8 blocks (320 B) + 16 B pad
 
@@ -641,8 +641,8 @@ macro_rules! glim_sk_kernel {
         }
     };
 }
-// dynamic smem = ST * (64*304 + NT*8*336): t8 stage 22144, t16 stage 24832
-// t8_s2 44288, t8_s3 66432, t16_s2 49664, t16_s3 74496
+// dynamic smem = ST * (64*288 + NT*8*336): t8 stage 21120, t16 stage 23808
+// t8_s2 42240, t8_s3 63360, t16_s2 47616 (< 48 KiB -> 2 CTAs/SM on sm_86!), t16_s3 71424
 glim_sk_kernel!(glim_sk_t8_s2, 1, 2);
 glim_sk_kernel!(glim_sk_t8_s3, 1, 3);
 glim_sk_kernel!(glim_sk_t16_s2, 2, 2);
@@ -663,4 +663,257 @@ pub unsafe extern "ptx-kernel" fn glim_sk_reduce(y: *mut f32, part: *const f32, 
         s += 1;
     }
     *y.add(i) = a;
+}
+
+// =============================================================================================
+// Coalesced, GQA-packed, multi-row Split-KV FlashAttention for DFlash2 (`head_dim = 128`,
+// `group = n_q_heads / n_kv_heads = 4`).
+//
+// Why: `attn_decode_batched_f32` launches 1 CTA per `(row, q_head)` with thread `t` striding
+// across keys (`4096 B` between adjacent threads -> 100% uncoalesced!) and re-reading the entire
+// 2048-token F32 KV cache 512x across 16 rows x 32 heads (~5.1 GB DRAM per draft -> 8 ms on
+// RTX A5000!). Here each 256-thread CTA (8 warps) handles 8 block rows x all 4 Q heads of one
+// KV head (= 32 query vectors sharing one coalesced `v4` K/V load), split across `n_splits` KV
+// partitions, cutting DRAM traffic by >30x (to ~0.15 ms for all 5 blocks!).
+//
+// Launch: `grid = (n_kv_heads * ceil(blk / 8), n_splits, 1)`, `block = (256, 1, 1)`.
+// `meta` holds `[kv_n, start_0, ..., start_{blk-1}]` (device-resident for CUDA-graph capture).
+// Partials stride is `132` floats (`128` acc + `m` + `l` + `2` pad -> 16-byte aligned).
+// =============================================================================================
+
+const DF_ATTN_PART_STRIDE: usize = 132;
+
+#[inline(always)]
+unsafe fn ld_global_nc_v4_f32(p: *const f32) -> [f32; 4] {
+    let (r0, r1, r2, r3): (f32, f32, f32, f32);
+    core::arch::asm!(
+        "ld.global.nc.v4.f32 {{{r0},{r1},{r2},{r3}}}, [{p}];",
+        r0 = out(reg32) r0, r1 = out(reg32) r1, r2 = out(reg32) r2, r3 = out(reg32) r3,
+        p = in(reg64) p,
+        options(readonly, nostack),
+    );
+    [r0, r1, r2, r3]
+}
+
+#[inline(always)]
+unsafe fn st_global_v4_f32(p: *mut f32, v: [f32; 4]) {
+    core::arch::asm!(
+        "st.global.v4.f32 [{p}], {{{x},{y},{z},{w}}};",
+        p = in(reg64) p,
+        x = in(reg32) v[0], y = in(reg32) v[1], z = in(reg32) v[2], w = in(reg32) v[3],
+        options(nostack),
+    );
+}
+
+#[inline(always)]
+unsafe fn st_shared_v4_f32(addr: u32, v: [f32; 4]) {
+    core::arch::asm!(
+        "st.shared.v4.f32 [{a}], {{{x},{y},{z},{w}}};",
+        a = in(reg32) addr,
+        x = in(reg32) v[0], y = in(reg32) v[1], z = in(reg32) v[2], w = in(reg32) v[3],
+        options(nostack),
+    );
+}
+
+#[inline(always)]
+unsafe fn ld_shared_v4_f32(addr: u32) -> [f32; 4] {
+    let (r0, r1, r2, r3): (f32, f32, f32, f32);
+    core::arch::asm!(
+        "ld.shared.v4.f32 {{{r0},{r1},{r2},{r3}}}, [{a}];",
+        r0 = out(reg32) r0, r1 = out(reg32) r1, r2 = out(reg32) r2, r3 = out(reg32) r3,
+        a = in(reg32) addr,
+        options(readonly, nostack),
+    );
+    [r0, r1, r2, r3]
+}
+
+#[inline(always)]
+unsafe fn ex2_approx(x: f32) -> f32 {
+    let y: f32;
+    core::arch::asm!("ex2.approx.ftz.f32 {o}, {i};", o = out(reg32) y, i = in(reg32) x, options(pure, nomem, nostack));
+    y
+}
+
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn dflash_attn_g4_hd128_f32(
+    out: *mut f32,
+    part: *mut f32,
+    q: *const f32,
+    k_base_ptr: *const u64,
+    v_base_ptr: *const u64,
+    meta: *const u32,
+    blk: u32,
+    n_kv_heads: u32,
+    scale: f32,
+    n_splits: u32,
+) {
+    // 16 keys x 128 f32 x 2 (K, V) = 16,384 bytes static smem.
+    let sm_k: u32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 dflash_attn_smem[16384];",
+        "mov.u32 {0}, dflash_attn_smem;",
+        out(reg32) sm_k,
+    );
+    let sm_v = sm_k + 8192;
+
+    let tid = _thread_idx_x() as usize;
+    let warp = tid >> 5;
+    let lane = tid & 31;
+    let bx = _block_idx_x() as usize;
+    let split = _block_idx_y() as usize;
+    let nkv = n_kv_heads as usize;
+    if nkv == 0 || blk == 0 {
+        return;
+    }
+    let row_tile = bx.checked_div(nkv).unwrap_or(0);
+    let kvh = bx.checked_rem(nkv).unwrap_or(0);
+    let r = row_tile * 8 + warp;
+    let valid_row = r < blk as usize;
+
+    let nq = nkv * 4;
+    let kv_stride = nkv * 128;
+    let q_row_stride = nq * 128;
+    let k_base = (*k_base_ptr) as *const f32;
+    let v_base = (*v_base_ptr) as *const f32;
+    let kv_n = (*meta) as usize;
+    let min_start = (*meta.add(1)) as usize;
+    let row_start = if valid_row { (*meta.add(1 + r)) as usize } else { kv_n };
+
+    let ns = if n_splits == 0 { 1 } else { n_splits as usize };
+    let eff = kv_n.saturating_sub(min_start);
+    let per = eff.checked_add(ns - 1).unwrap_or(eff).checked_div(ns).unwrap_or(0);
+    let j_begin = min_start + split * per;
+    let j_end = if j_begin + per < kv_n { j_begin + per } else { kv_n };
+
+    let mut qv = [[0.0f32; 4]; 4];
+    if valid_row {
+        let q_base = r * q_row_stride + kvh * 4 * 128 + lane * 4;
+        gm_unroll!(g < 4 => {
+            qv[g] = ld_global_nc_v4_f32(q.add(q_base + g * 128));
+        });
+    }
+    let mut acc = [[0.0f32; 4]; 4];
+    let mut m = [f32::NEG_INFINITY; 4];
+    let mut l = [0.0f32; 4];
+
+    let mut j0 = j_begin;
+    while j0 < j_end {
+        let tlen = if j_end - j0 < 16 { j_end - j0 } else { 16 };
+        gm_unroll!(p < 2 => {
+            let bj = warp * 2 + p;
+            if bj < tlen {
+                let off = (j0 + bj) * kv_stride + kvh * 128 + lane * 4;
+                let kv = ld_global_nc_v4_f32(k_base.add(off));
+                let vv = ld_global_nc_v4_f32(v_base.add(off));
+                let soff = ((bj * 128 + lane * 4) * 4) as u32;
+                st_shared_v4_f32(sm_k + soff, kv);
+                st_shared_v4_f32(sm_v + soff, vv);
+            }
+        });
+        _syncthreads();
+        if valid_row {
+            let mut bj = 0usize;
+            while bj < tlen {
+                let j = j0 + bj;
+                if j >= row_start {
+                    let soff = ((bj * 128 + lane * 4) * 4) as u32;
+                    let kv = ld_shared_v4_f32(sm_k + soff);
+                    let vv = ld_shared_v4_f32(sm_v + soff);
+                    gm_unroll!(g < 4 => {
+                        let dot = qv[g][0] * kv[0] + qv[g][1] * kv[1] + qv[g][2] * kv[2] + qv[g][3] * kv[3];
+                        let sc = warp_sum(dot) * scale;
+                        let old_m = m[g];
+                        let new_m = if sc > old_m { sc } else { old_m };
+                        let corr = if old_m == f32::NEG_INFINITY {
+                            0.0
+                        } else {
+                            ex2_approx((old_m - new_m) * core::f32::consts::LOG2_E)
+                        };
+                        let pw = ex2_approx((sc - new_m) * core::f32::consts::LOG2_E);
+                        l[g] = l[g] * corr + pw;
+                        m[g] = new_m;
+                        acc[g][0] = acc[g][0] * corr + pw * vv[0];
+                        acc[g][1] = acc[g][1] * corr + pw * vv[1];
+                        acc[g][2] = acc[g][2] * corr + pw * vv[2];
+                        acc[g][3] = acc[g][3] * corr + pw * vv[3];
+                    });
+                }
+                bj += 1;
+            }
+        }
+        _syncthreads();
+        j0 += 16;
+    }
+
+    if valid_row {
+        if ns == 1 {
+            let o_base = r * q_row_stride + kvh * 4 * 128 + lane * 4;
+            gm_unroll!(g < 4 => {
+                let inv_l = if l[g] > 0.0 { 1.0 / l[g] } else { 0.0 };
+                st_global_v4_f32(
+                    out.add(o_base + g * 128),
+                    [acc[g][0] * inv_l, acc[g][1] * inv_l, acc[g][2] * inv_l, acc[g][3] * inv_l],
+                );
+            });
+        } else {
+            let total_q = blk as usize * nq;
+            gm_unroll!(g < 4 => {
+                let qidx = r * nq + kvh * 4 + g;
+                let p_off = (split * total_q + qidx) * DF_ATTN_PART_STRIDE;
+                st_global_v4_f32(part.add(p_off + lane * 4), acc[g]);
+                if lane == 0 {
+                    *part.add(p_off + 128) = m[g];
+                    *part.add(p_off + 129) = l[g];
+                }
+            });
+        }
+    }
+}
+
+/// Split-KV reduction for [`dflash_attn_g4_hd128_f32`]. `grid = (total_q, 1, 1)`, `block = (32, 1, 1)`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn dflash_attn_reduce_f32(out: *mut f32, part: *const f32, total_q: u32, n_splits: u32) {
+    let qidx = _block_idx_x() as usize;
+    if qidx >= total_q as usize {
+        return;
+    }
+    let lane = _thread_idx_x() as usize;
+    let tq = total_q as usize;
+    let ns = n_splits as usize;
+
+    let mut m_max = f32::NEG_INFINITY;
+    let mut sp = 0usize;
+    while sp < ns {
+        let p_off = (sp * tq + qidx) * DF_ATTN_PART_STRIDE;
+        let l_sp = *part.add(p_off + 129);
+        if l_sp > 0.0 {
+            let m_sp = *part.add(p_off + 128);
+            if m_sp > m_max {
+                m_max = m_sp;
+            }
+        }
+        sp += 1;
+    }
+
+    let mut acc = [0.0f32; 4];
+    let mut l_tot = 0.0f32;
+    sp = 0;
+    while sp < ns {
+        let p_off = (sp * tq + qidx) * DF_ATTN_PART_STRIDE;
+        let l_sp = *part.add(p_off + 129);
+        if l_sp > 0.0 {
+            let m_sp = *part.add(p_off + 128);
+            let w = ex2_approx((m_sp - m_max) * core::f32::consts::LOG2_E);
+            l_tot += l_sp * w;
+            let pv = ld_global_nc_v4_f32(part.add(p_off + lane * 4));
+            acc[0] += pv[0] * w;
+            acc[1] += pv[1] * w;
+            acc[2] += pv[2] * w;
+            acc[3] += pv[3] * w;
+        }
+        sp += 1;
+    }
+    let inv_l = if l_tot > 0.0 { 1.0 / l_tot } else { 0.0 };
+    st_global_v4_f32(out.add(qidx * 128 + lane * 4), [acc[0] * inv_l, acc[1] * inv_l, acc[2] * inv_l, acc[3] * inv_l]);
 }

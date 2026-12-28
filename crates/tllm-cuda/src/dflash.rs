@@ -794,6 +794,7 @@ struct Dflash2Workspace {
     ingest_cos: CudaSlice<f32>,
     ingest_sin: CudaSlice<f32>,
     ingest_x: CudaSlice<f32>,
+    ingest_fc_act: CudaSlice<u8>,
     ingest_kv_tmp: CudaSlice<f32>,
     ingest_kb: CudaSlice<f32>,
     ingest_vb: CudaSlice<f32>,
@@ -802,6 +803,7 @@ struct Dflash2Workspace {
     cos: CudaSlice<f32>,
     sin: CudaSlice<f32>,
     pos: CudaSlice<u32>,
+    attn_meta: CudaSlice<u32>,
     write_pos: CudaSlice<u32>,
     kptrs: Vec<CudaSlice<u64>>,
     vptrs: Vec<CudaSlice<u64>>,
@@ -852,6 +854,7 @@ impl Dflash2Workspace {
         let max_cands = blk * top_k + 4;
         let icap = DFLASH2_INGEST_CAP;
         let max_act_dim = h.max(q_dim).max(cfg.n_ff);
+        let feat_w = cfg.target_layers.len() * h;
         let d2h_bytes = ((blk + 2 * max_cands) * rank.max(1) * 4).div_ceil(16) * 16 + 64;
         Ok(Self {
             pinned: PinnedHostArena::with_capacity(ctx, 4 << 20),
@@ -859,6 +862,7 @@ impl Dflash2Workspace {
             ingest_cos: s.alloc_zeros::<f32>(icap * (hd / 2).max(1))?,
             ingest_sin: s.alloc_zeros::<f32>(icap * (hd / 2).max(1))?,
             ingest_x: s.alloc_zeros::<f32>(icap * h)?,
+            ingest_fc_act: s.alloc_zeros::<u8>(blk * feat_w.div_ceil(32).max(1) * 40)?,
             ingest_kv_tmp: s.alloc_zeros::<f32>(icap * 2 * per)?,
             ingest_kb: s.alloc_zeros::<f32>(icap * per)?,
             ingest_vb: s.alloc_zeros::<f32>(icap * per)?,
@@ -867,6 +871,7 @@ impl Dflash2Workspace {
             cos: s.alloc_zeros::<f32>(blk * (hd / 2).max(1))?,
             sin: s.alloc_zeros::<f32>(blk * (hd / 2).max(1))?,
             pos: s.alloc_zeros::<u32>(blk)?,
+            attn_meta: s.alloc_zeros::<u32>(blk + 1)?,
             write_pos: s.alloc_zeros::<u32>(blk)?,
             kptrs: (0..cfg.n_blocks).map(|_| Ok(s.alloc_zeros::<u64>(blk)?)).collect::<Result<Vec<_>>>()?,
             vptrs: (0..cfg.n_blocks).map(|_| Ok(s.alloc_zeros::<u64>(blk)?)).collect::<Result<Vec<_>>>()?,
@@ -1219,12 +1224,20 @@ impl Dflash2Draft {
             }
         }
         let (cos, sin) = rope_neox_tables_at(&positions, hd, c.rope_base, None);
+        let mv = self.mmvq.as_ref();
         if m <= DFLASH2_INGEST_CAP {
             let ws = &mut self.ws;
             ws.pinned.upload_async(&s, &cos, &mut ws.ingest_cos.slice_mut(0..cos.len()))?;
             ws.pinned.upload_async(&s, &sin, &mut ws.ingest_sin.slice_mut(0..sin.len()))?;
-            self.fc.matmul(k, &mut ws.ingest_x, feats, None, mu)?;
             let blk_cap = c.block_size.max(2);
+            let fw = self.fc.n_in;
+            let fc_act = if m <= blk_cap && fw.is_multiple_of(32) && self.fc.uses_dp4a() {
+                k.quantize_act_q8(&mut ws.ingest_fc_act, feats, mu * (fw as u32 / 32))?;
+                Some(&ws.ingest_fc_act)
+            } else {
+                None
+            };
+            qmm(k, mv, &self.fc, &mut ws.ingest_x, feats, fc_act, mu)?;
             let any_kv_dp4a = self.blocks.iter().any(|bw| match &bw.wkv {
                 Some(wkv) => wkv.uses_dp4a(),
                 None => bw.wk.uses_dp4a() || bw.wv.uses_dp4a(),
@@ -1260,11 +1273,11 @@ impl Dflash2Draft {
             };
             for (il, bw) in self.blocks.iter().enumerate() {
                 if let Some(wkv) = &bw.wkv {
-                    wkv.matmul(k, &mut ws.ingest_kv_tmp, &ws.ingest_x, act_in, mu)?;
+                    qmm(k, mv, wkv, &mut ws.ingest_kv_tmp, &ws.ingest_x, act_in, mu)?;
                     k.split2_rows(&mut ws.ingest_kb, &mut ws.ingest_vb, &ws.ingest_kv_tmp, mu, per as u32, per as u32)?;
                 } else {
-                    bw.wk.matmul(k, &mut ws.ingest_kb, &ws.ingest_x, act_in, mu)?;
-                    bw.wv.matmul(k, &mut ws.ingest_vb, &ws.ingest_x, act_in, mu)?;
+                    qmm(k, mv, &bw.wk, &mut ws.ingest_kb, &ws.ingest_x, act_in, mu)?;
+                    qmm(k, mv, &bw.wv, &mut ws.ingest_vb, &ws.ingest_x, act_in, mu)?;
                 }
                 k.rms_norm_inplace(&mut ws.ingest_kb, &bw.k_norm, c.eps, mu * nkv as u32, hd as u32)?;
                 k.rope_neox(&mut ws.ingest_kb, &ws.ingest_cos, &ws.ingest_sin, mu, nkv as u32, hd as u32)?;
@@ -1340,12 +1353,29 @@ impl Dflash2Draft {
         head: &mut DraftHead<'_>,
         head_dev: Option<&mut DraftHeadDev<'_>>,
     ) -> Result<Vec<u32>> {
+        Ok(self.draft_dev_tracked(seq, anchor, anchor_pos, n_draft, embd, head, head_dev)?.0)
+    }
+
+    /// [`Self::draft_dev`] returning `(tokens, steady)`, where `steady` is `true` when the forward
+    /// ran at steady state (replayed a captured CUDA graph, or graphs are off / bucket disabled)
+    /// and `false` on a one-time eager warm-up or graph-capture step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_dev_tracked(
+        &mut self,
+        seq: tllm_core::kv::SeqId,
+        anchor: u32,
+        anchor_pos: usize,
+        n_draft: usize,
+        embd: &QuantWeight,
+        head: &mut DraftHead<'_>,
+        head_dev: Option<&mut DraftHeadDev<'_>>,
+    ) -> Result<(Vec<u32>, bool)> {
         let prof = dflash_prof();
         let t_start = std::time::Instant::now();
         let c = self.cfg.clone();
         let n_draft = n_draft.min(c.block_size - 1);
         if n_draft == 0 {
-            return Ok(vec![]);
+            return Ok((vec![], true));
         }
         let per = self.per();
         let win = c.sliding_window as usize;
@@ -1354,14 +1384,14 @@ impl Dflash2Draft {
         let blk = n_draft + 1;
         {
             let Some(ctx) = self.ctxs.get_mut(&seq) else {
-                return Ok(vec![]);
+                return Ok((vec![], true));
             };
             if anchor_pos < ctx.base {
-                return Ok(vec![]);
+                return Ok((vec![], true));
             }
             ctx.len = ctx.len.min(anchor_pos - ctx.base);
             if ctx.len == 0 {
-                return Ok(vec![]);
+                return Ok((vec![], true));
             }
             Self::reserve(&s, &mut self.ws.reserve_tmp, ctx, cap, per, win, blk)?;
         }
@@ -1369,6 +1399,11 @@ impl Dflash2Draft {
         let (h, hd, nq, nkv) = (c.hidden, c.head_dim, c.n_q_heads, c.n_kv_heads);
         let q_dim = nq * hd;
         let (m, hu) = (blk as u32, h as u32);
+        let use_dflash_attn = self.mmvq.as_ref().is_some_and(|mv| mv.has_dflash_attn())
+            && nq == nkv * 4
+            && hd == 128
+            && blk <= 16
+            && dflash_attn_enabled();
 
         let mut ids = vec![c.mask_token_id; blk];
         ids[0] = anchor;
@@ -1376,16 +1411,32 @@ impl Dflash2Draft {
         let (cos, sin) = rope_neox_tables_at(&positions, hd, c.rope_base, None);
         let kv_n = ctx_len + blk;
         let starts: Vec<usize> = (0..blk).map(|i| (ctx_len + i).saturating_sub(win.saturating_sub(1))).collect();
-        let pos_h: Vec<u32> = starts.iter().map(|&st| (kv_n - 1 - st) as u32).collect();
         let write_pos_h: Vec<u32> = (0..blk).map(|i| (ctx_len + i) as u32).collect();
 
         let ws = &mut self.ws;
         ws.pinned.upload_async(&s, &ids, &mut ws.ids.slice_mut(0..blk))?;
         ws.pinned.upload_async(&s, &cos, &mut ws.cos.slice_mut(0..cos.len()))?;
         ws.pinned.upload_async(&s, &sin, &mut ws.sin.slice_mut(0..sin.len()))?;
-        ws.pinned.upload_async(&s, &pos_h, &mut ws.pos.slice_mut(0..blk))?;
         ws.pinned.upload_async(&s, &write_pos_h, &mut ws.write_pos.slice_mut(0..blk))?;
-        {
+        if use_dflash_attn {
+            let mut meta_h = Vec::with_capacity(blk + 1);
+            meta_h.push(kv_n as u32);
+            for &st in &starts {
+                meta_h.push(st as u32);
+            }
+            ws.pinned.upload_async(&s, &meta_h, &mut ws.attn_meta.slice_mut(0..blk + 1))?;
+            let ctx = self.ctxs.get(&seq).expect("checked");
+            for il in 0..self.blocks.len() {
+                let (kp, _gk) = ctx.k[il].device_ptr(&s);
+                let (vp, _gv) = ctx.v[il].device_ptr(&s);
+                let kw = vec![kp; blk];
+                let vw = vec![vp; blk];
+                ws.pinned.upload_async(&s, &kw, &mut ws.k_write_ptrs[il].slice_mut(0..blk))?;
+                ws.pinned.upload_async(&s, &vw, &mut ws.v_write_ptrs[il].slice_mut(0..blk))?;
+            }
+        } else {
+            let pos_h: Vec<u32> = starts.iter().map(|&st| (kv_n - 1 - st) as u32).collect();
+            ws.pinned.upload_async(&s, &pos_h, &mut ws.pos.slice_mut(0..blk))?;
             let ctx = self.ctxs.get(&seq).expect("checked");
             for il in 0..self.blocks.len() {
                 let base = |b: &CudaSlice<f32>| {
@@ -1466,19 +1517,33 @@ impl Dflash2Draft {
                     m,
                     per as u32,
                 )?;
-                kk.attn_decode_batched(
-                    &mut ws.attn,
-                    &ws.q,
-                    &ws.kptrs[il],
-                    &ws.vptrs[il],
-                    &ws.pos,
-                    m,
-                    nq as u32,
-                    nkv as u32,
-                    hd as u32,
-                    scale,
-                    0,
-                )?;
+                if use_dflash_attn {
+                    mv.expect("checked").dflash_attn(
+                        kk.stream(),
+                        &mut ws.attn,
+                        &ws.q,
+                        &ws.k_write_ptrs[il],
+                        &ws.v_write_ptrs[il],
+                        &ws.attn_meta,
+                        m,
+                        nkv as u32,
+                        scale,
+                    )?;
+                } else {
+                    kk.attn_decode_batched(
+                        &mut ws.attn,
+                        &ws.q,
+                        &ws.kptrs[il],
+                        &ws.vptrs[il],
+                        &ws.pos,
+                        m,
+                        nq as u32,
+                        nkv as u32,
+                        hd as u32,
+                        scale,
+                        0,
+                    )?;
+                }
                 let act_attn = if q_q8 && bw.wo.uses_dp4a() {
                     kk.quantize_act_q8(&mut ws.x_act, &ws.attn, m * (q_dim as u32 / 32))?;
                     Some(&ws.x_act)
@@ -1564,6 +1629,7 @@ impl Dflash2Draft {
         };
         let gkey = (blk, embd_ptr);
         let mut ran_graph = false;
+        let mut steady = true;
         let mut graph_err: Option<anyhow::Error> = None;
         let mut cap_opt = self.cap_graph.take();
         if let Some(cg) = cap_opt.as_mut() {
@@ -1584,6 +1650,7 @@ impl Dflash2Draft {
                     }
                 }
                 Some(DflashGraphSlot::Warmed) => {
+                    steady = false;
                     let join_res = cg.s.join(&s);
                     if join_res.is_ok() {
                         if cg.s.begin_capture(cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).is_ok() {
@@ -1620,6 +1687,7 @@ impl Dflash2Draft {
                     cg.graphs.insert(gkey, DflashGraphSlot::Disabled);
                 }
                 None => {
+                    steady = false;
                     cg.graphs.insert(gkey, DflashGraphSlot::Warmed);
                 }
             }
@@ -1673,7 +1741,7 @@ impl Dflash2Draft {
                         t_all - t_fwd
                     );
                 }
-                return Ok(out);
+                return Ok((out, steady));
             }
         }
         let gate_len = (blk - 1) * rank;
@@ -1765,8 +1833,14 @@ impl Dflash2Draft {
                 t_all - t_head
             );
         }
-        Ok(out)
+        Ok((out, steady))
     }
+}
+
+/// `TLLM_DFLASH_ATTN=0`: fall back to legacy `attn_decode_batched` instead of coalesced `dflash_attn`.
+fn dflash_attn_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_DFLASH_ATTN").map(|v| v != "0").unwrap_or(true))
 }
 
 /// `TLLM_DFLASH_PROF=1`: synchronize and log per-phase draft timings on every draft.
