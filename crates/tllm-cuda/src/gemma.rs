@@ -631,7 +631,9 @@ impl GemmaDecodeWorkspace {
             logits_1: s.alloc_zeros::<f32>(cfg.vocab)?,
             logits_batch: s.alloc_zeros::<f32>(b * cfg.vocab)?,
             argmax_ids: s.alloc_zeros::<u32>(b)?,
-            pinned: PinnedHostArena::with_capacity(ctx, 16 << 20),
+            // Room for ~2.5 un-synced 8192-token prefill chunks of RoPE tables + ids / slots
+            // before the ring has to wait for the GPU to drain a previous lap.
+            pinned: PinnedHostArena::with_capacity(ctx, 64 << 20),
             decode_graphs: std::collections::HashMap::new(),
             tokens_pad_h: vec![0u32; b],
             slots_pad_h: vec![0u32; b],
@@ -4536,6 +4538,12 @@ pub mod gk {
             self.qkv_post.is_some() && (head_dim == 256 || head_dim == 512)
         }
 
+        /// Drop the fused QKV epilogue (callers fall back to the unfused chain), for A/B tests.
+        #[cfg(test)]
+        pub fn disable_qkv_post(&mut self) {
+            self.qkv_post = None;
+        }
+
         /// Fused per-head q/k/v RMSNorm + NEOX RoPE + paged KV write (see `gemma_k.rs`).
         /// `src_*` / pools are raw device addresses (`src_q` may alias `q_out`); `own_kv == false`
         /// touches only the q heads (pools / k / v sources ignored).
@@ -4807,6 +4815,85 @@ mod tests {
         fn f(&mut self) -> f32 {
             (self.next() as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
         }
+    }
+
+    /// GPU + real model (`TLLM_GEMMA_GGUF=<gemma-4 gguf>`; skipped when unset): the live crash
+    /// shape. FP8 paged KV, `prefill_chunk = 4096`, an 8385-token prompt submitted the way the
+    /// engine does (one 8192-token step = two un-synced 4096 chunks, then 193 tokens at
+    /// `pos0 = 8192`) on offset block ids, then greedy decode. The prompt repeats a random
+    /// 5000-token pattern, so the continuation is known and needs recall across chunk boundaries
+    /// through FP8 pages (incl. the KV-shared layers, whose q-only epilogue reads pages the own-KV
+    /// layers wrote in earlier chunks). Fused and unfused QKV epilogues must both reproduce the
+    /// pattern and agree on the logits; the fused path rerun must be bit-identical.
+    #[test]
+    fn gpu_gemma_fused_prefill_fp8_chunks_match_unfused() -> Result<()> {
+        use tllm_core::engine::{Backend, ForwardItem};
+        let Ok(path) = std::env::var("TLLM_GEMMA_GGUF") else {
+            eprintln!("skip gpu_gemma_fused_prefill_fp8_chunks_match_unfused: set TLLM_GEMMA_GGUF");
+            return Ok(());
+        };
+        if !crate::driver_present() {
+            eprintln!("skip gpu_gemma_fused_prefill_fp8_chunks_match_unfused: no NVIDIA driver");
+            return Ok(());
+        }
+        let cfg = GemmaConfig::from_gguf(&Gguf::open(&path)?)?;
+        assert!(cfg.own_kv_layers < cfg.n_layers, "test wants a model with KV-shared layers");
+        let vocab = cfg.vocab as u32;
+        let mut be = GemmaBackend::load(&path, 0, cfg)?;
+        be.configure_runtime(true, 0, 4096)?;
+        // A sub-GiB budget is honoured as-is (keeps the test small on a shared card).
+        be.enable_paged_kv(tllm_core::gpu::ComputeCap::new(8, 9), "fp8", 16, 16384, 768 << 20)?;
+        assert_eq!(be.paged_kv.as_ref().unwrap().dtype, KvDtype::FP8E4M3);
+        if !be.gk.as_ref().is_some_and(|g| g.has_qkv_post(256)) || be.prefill_ws.as_ref().is_none_or(|w| w.cap < 4096) {
+            eprintln!("skip: qkv_post kernels or the 4096-token prefill workspace unavailable");
+            return Ok(());
+        }
+        let mut rng = Lcg(77);
+        let n = 8385usize;
+        let period = 5000usize;
+        let pat: Vec<u32> = (0..period).map(|_| 100 + rng.next() % (vocab - 1000)).collect();
+        let prompt: Vec<u32> = (0..n).map(|i| pat[i % period]).collect();
+        let expect: Vec<u32> = (n..n + 5).map(|i| pat[i % period]).collect();
+        let bt: Vec<u32> = (0..(n + 16).div_ceil(16) as u32).map(|b| 37 + b).collect();
+        let item = |start: usize, toks: Vec<u32>, need_logits: bool| ForwardItem {
+            seq: 1,
+            tokens: toks,
+            start_pos: start,
+            block_table: bt.clone(),
+            need_logits,
+            embed_overrides: vec![],
+        };
+        let run = |be: &mut GemmaBackend| -> Result<(Vec<f32>, Vec<u32>)> {
+            assert!(be.forward_step(&[item(0, prompt[..8192].to_vec(), false)], &[false])?.is_empty());
+            let r = be.forward_step(&[item(8192, prompt[8192..].to_vec(), true)], &[false])?;
+            let Some(StepLogits::Full(logits)) = r.into_iter().next() else { bail!("expected full logits") };
+            let mut toks = vec![argmax_u32(&logits)];
+            for i in 0..4 {
+                let r = be.forward_step(&[item(n + i, vec![*toks.last().unwrap()], true)], &[true])?;
+                toks.push(match &r[0] {
+                    StepLogits::GreedyToken(t) => *t,
+                    StepLogits::Full(v) => argmax_u32(v),
+                });
+            }
+            be.release(1);
+            Ok((logits, toks))
+        };
+        let (l_fused, t_fused) = run(&mut be)?;
+        // Same path twice must be bit-identical (catches host/GPU staging races).
+        let (l_again, t_again) = run(&mut be)?;
+        assert!(l_fused == l_again && t_fused == t_again, "fused prefill is not deterministic");
+        be.gk.as_mut().unwrap().disable_qkv_post();
+        be.ws.decode_graphs.clear();
+        let (l_ref, t_ref) = run(&mut be)?;
+        let err = l_fused.iter().zip(&l_ref).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+        let amp = l_ref.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+        eprintln!("fused vs unfused prefill logits: max |diff| {err:.4} (max |logit| {amp:.2}); tokens {t_fused:?} / {t_ref:?}");
+        assert!(l_fused.iter().all(|x| x.is_finite()), "non-finite fused logits");
+        assert_eq!(t_ref, expect, "unfused path lost the repeated pattern");
+        assert_eq!(t_fused, expect, "fused path lost the repeated pattern");
+        // Measured ~0.04: tail-logit noise from the W8A8 activation rounding + FP8 KV.
+        assert!(err <= 0.1 * amp, "fused prefill logits diverge: max |diff| {err} vs max |logit| {amp}");
+        Ok(())
     }
 
     /// GPU: split-K small-batch W8A8 GEMM matches the shared dispatcher on random `Q8_0` weights

@@ -4,7 +4,9 @@
 //! env: PROMPT (prompt tokens per sequence, default 512), N (decode steps, default 64),
 //!      BS (comma list of decode batch sizes, default "1,5,32"), PREFILL (comma list of prefill
 //!      lengths to time, default "8192,32768"), GREEDY (1 = fast-greedy argmax on device, default 1),
-//!      KV_GB (paged KV budget in GiB, default 6), CHUNK (prefill chunk, default 8192).
+//!      KV_GB (paged KV budget in GiB, default 6), CHUNK (prefill chunk, default 8192),
+//!      KV_DTYPE (auto | bf16 | f16 | fp8, default auto), BLK0 (first KV block id handed out, default 0),
+//!      POST (1 = re-run each prefill length cold after the decode runs, default 0).
 //! Reports prefill tok/s per length, per-B decode ms/step + aggregate tok/s, and checks that every
 //! batched sequence emits the same greedy tokens as B=1 (all sequences share the prompt).
 
@@ -79,6 +81,8 @@ fn main() -> Result<()> {
     let chunk = env_usize("CHUNK", 8192);
     let bss = env_list("BS", "1,5,32");
     let pres = env_list("PREFILL", "8192,32768");
+    let kv_dtype = std::env::var("KV_DTYPE").unwrap_or_else(|_| "auto".into());
+    let blk0 = env_usize("BLK0", 0) as u32;
 
     let g = Gguf::open(&path)?;
     let cfg = GemmaConfig::from_gguf(&g)?;
@@ -86,8 +90,9 @@ fn main() -> Result<()> {
     let mut be = GemmaBackend::load(&path, ordinal, cfg)?;
     be.configure_runtime(true, 0, chunk)?;
     let max_ctx = pres.iter().copied().max().unwrap_or(0).max(prompt + n + 16) + 64;
-    be.enable_paged_kv(tllm_core::gpu::ComputeCap::new(8, 9), "auto", 16, max_ctx, (kv_gb as u64) << 30)?;
+    be.enable_paged_kv(tllm_core::gpu::ComputeCap::new(8, 9), &kv_dtype, 16, max_ctx, (kv_gb as u64) << 30)?;
     let bs = be.info().block_size;
+    println!("[kv] {kv_dtype}: {} blocks x {bs}, first block id {blk0}", be.info().num_kv_blocks);
     let mut seed = 12345u64;
     let mut rand_tok = || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -98,7 +103,7 @@ fn main() -> Result<()> {
     let mut seq_id = 1000u64;
     for &p in &pres {
         let toks: Vec<u32> = (0..p).map(|_| rand_tok()).collect();
-        let mut al = Alloc { next: 0, bs };
+        let mut al = Alloc { next: blk0, bs };
         let bt = al.table(p + 1);
         // warm (also captures prefill-workspace paths)
         prefill(&mut be, seq_id, &toks[..p.min(1024)], &bt, chunk, greedy)?;
@@ -121,7 +126,7 @@ fn main() -> Result<()> {
     let prompt = ptoks.len();
     let mut ref_toks: Vec<u32> = vec![];
     for &b in &bss {
-        let mut al = Alloc { next: 0, bs };
+        let mut al = Alloc { next: blk0, bs };
         let mut tables = vec![];
         let mut cur = vec![];
         let seqs: Vec<u64> = (0..b as u64).map(|i| seq_id + i).collect();
@@ -185,5 +190,20 @@ fn main() -> Result<()> {
         }
     }
     println!("[decode] B=1 tokens: {:?}", &ref_toks[..ref_toks.len().min(48)]);
+
+    // POST=1: one more cold prefill per PREFILL length after the decode runs (the live-bench order:
+    // decode traffic first, then a long uncached prompt).
+    if env_usize("POST", 0) == 1 {
+        for &p in &pres {
+            let toks: Vec<u32> = (0..p).map(|_| rand_tok()).collect();
+            let bt = Alloc { next: blk0, bs }.table(p + 1);
+            let t0 = Instant::now();
+            prefill(&mut be, seq_id, &toks, &bt, chunk, greedy)?;
+            let dt = t0.elapsed().as_secs_f64();
+            be.release(seq_id);
+            seq_id += 1;
+            println!("[post-prefill] {p} tokens: {:.1} ms -> {:.0} tok/s", dt * 1e3, p as f64 / dt);
+        }
+    }
     Ok(())
 }

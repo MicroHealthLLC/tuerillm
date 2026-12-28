@@ -37,14 +37,29 @@ const SHM_SLOT_FLOATS: usize = 524_288;
 const FLAG_SLOT_BYTES: usize = 16_384;
 /// Default `PinnedHostArena` ring capacity (`4 MiB`), wrapping only once every ~1,000+ decode steps!
 const PINNED_ARENA_BYTES: usize = 4 << 20;
+/// Reuse-tracking granularity of a [`PinnedHostArena`]: one completion event per `cap / 16` bytes.
+const PINNED_ARENA_SEGMENTS: u64 = 16;
 
 /// Page-locked host staging ring buffer (`cuMemHostAlloc`) that issues genuinely asynchronous
 /// `cuMemcpyHtoDAsync_v2` transfers with **ZERO `cuStreamSynchronize` host stalls** (bypassing
 /// `cudarc::CudaStream::memcpy_htod`'s `SyncOnDrop::Sync` stream drain on pageable `&[T]`!).
+///
+/// Staged bytes must stay untouched until the GPU has executed the copy, which can be far in
+/// the future: the copy is queued behind every kernel already on the stream (a whole un-synced
+/// prefill chunk, ~250 ms at 4096 tokens). So before the ring wraps onto bytes staged during the
+/// previous lap, the host waits on a completion event recorded after those copies (one event per
+/// `cap / 16` segment, re-recorded in place). Without this, a wrap overwrote still-queued `slots` /
+/// `ids` staging with RoPE tables and the paged KV write scattered to garbage slots
+/// (`CUDA_ERROR_ILLEGAL_ADDRESS` on long Gemma prefills).
 pub struct PinnedHostArena {
     base: *mut u8,
     cap: usize,
     cursor: usize,
+    /// Linear (never-wrapping) byte position of the current lap's offset `0`.
+    lap: u64,
+    /// `(linear start of the segment's first copy, event recorded after its latest copy)`, oldest first.
+    pending: std::collections::VecDeque<(u64, RawCudaEvent)>,
+    spare: Vec<RawCudaEvent>,
 }
 
 // SAFETY: Owned page-locked host allocation accessed exclusively through `&mut self` and freed once on `Drop`.
@@ -65,11 +80,76 @@ impl PinnedHostArena {
                 ptr = core::ptr::null_mut();
             }
         }
-        Self { base: ptr as *mut u8, cap: if ptr.is_null() { 0 } else { cap }, cursor: 0 }
+        Self {
+            base: ptr as *mut u8,
+            cap: if ptr.is_null() { 0 } else { cap },
+            cursor: 0,
+            lap: 0,
+            pending: std::collections::VecDeque::new(),
+            spare: Vec::new(),
+        }
+    }
+
+    /// Ring placement `(offset, linear start)` of the next `nbytes` copy (`nbytes <= cap`).
+    fn place(&mut self, nbytes: usize) -> (usize, u64) {
+        let aligned = (self.cursor + 15) & !15usize;
+        let off = if aligned + nbytes <= self.cap {
+            aligned
+        } else {
+            self.lap += self.cap as u64;
+            0
+        };
+        self.cursor = off + nbytes;
+        (off, self.lap + off as u64)
+    }
+
+    /// Block until every copy that staged from the bytes about to be reused (linear
+    /// `[lin_end - cap, ..)` of the previous lap) has executed on the GPU.
+    fn wait_reuse(&mut self, lin_end: u64) -> Result<()> {
+        let limit = lin_end.saturating_sub(self.cap as u64);
+        let mut last: Option<RawCudaEvent> = None;
+        while self.pending.front().is_some_and(|(start, _)| *start < limit) {
+            let (_, ev) = self.pending.pop_front().unwrap();
+            if let Some(old) = last.replace(ev) {
+                self.spare.push(old);
+            }
+        }
+        if let Some(ev) = last {
+            // Events complete in stream order: the newest one covers every older segment.
+            let res = unsafe { cu::cuEventSynchronize(ev.0) };
+            self.spare.push(ev);
+            if res != cu::CUresult::CUDA_SUCCESS {
+                bail!("pinned arena cuEventSynchronize failed: {:?}", res);
+            }
+        }
+        Ok(())
+    }
+
+    /// Record completion of the copy staged at linear `lin_start` (merged into its segment's event).
+    fn track(&mut self, stream: &Arc<CudaStream>, lin_start: u64) -> Result<()> {
+        let seg = (self.cap as u64 / PINNED_ARENA_SEGMENTS).max(1);
+        let same_seg = self.pending.back().is_some_and(|(start, _)| start / seg == lin_start / seg);
+        let ev = if same_seg {
+            self.pending.back().map(|(_, ev)| ev.0).unwrap()
+        } else {
+            let ev = match self.spare.pop() {
+                Some(ev) => ev,
+                None => RawCudaEvent::new_disable_timing(stream.context())?,
+            };
+            let raw = ev.0;
+            self.pending.push_back((lin_start, ev));
+            raw
+        };
+        let res = unsafe { cu::cuEventRecord(ev, stream.cu_stream()) };
+        if res != cu::CUresult::CUDA_SUCCESS {
+            bail!("pinned arena cuEventRecord failed: {:?}", res);
+        }
+        Ok(())
     }
 
     /// Asynchronously stage `src` through page-locked memory onto `dst` on `stream` without
-    /// draining `stream` (`0` `cuStreamSynchronize` calls!).
+    /// draining `stream` (`0` `cuStreamSynchronize` calls; the host only waits when the ring
+    /// wraps onto bytes whose copies the GPU has not executed yet).
     #[inline]
     pub fn upload_async<T: Copy, D: DevicePtrMut<T>>(
         &mut self,
@@ -86,11 +166,15 @@ impl PinnedHostArena {
             stream.memcpy_htod_fallback(src, dst)?;
             return Ok(());
         }
-        let aligned = (self.cursor + 15) & !15usize;
-        let off = if aligned + nbytes <= self.cap { aligned } else { 0 };
-        self.cursor = off + nbytes;
+        let _ = stream.context().bind_to_thread();
+        // Host waits / event records are not legal inside a graph capture (no caller stages
+        // there today); keep the untracked behaviour in that case.
+        let tracked = !stream_is_capturing(stream);
+        let (off, lin_start) = self.place(nbytes);
+        if tracked {
+            self.wait_reuse(lin_start + nbytes as u64)?;
+        }
         unsafe {
-            let _ = stream.context().bind_to_thread();
             let stage = self.base.add(off);
             core::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, stage, nbytes);
             let (dst_ptr, _guard) = dst.device_ptr_mut(stream);
@@ -99,8 +183,18 @@ impl PinnedHostArena {
                 bail!("cuMemcpyHtoDAsync_v2({nbytes} B) failed: {:?}", res);
             }
         }
+        if tracked {
+            self.track(stream, lin_start)?;
+        }
         Ok(())
     }
+}
+
+/// True while `stream` is being captured into a CUDA graph.
+fn stream_is_capturing(stream: &CudaStream) -> bool {
+    let mut st = cu::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+    let res = unsafe { cu::cuStreamIsCapturing(stream.cu_stream(), &mut st) };
+    res != cu::CUresult::CUDA_SUCCESS || st != cu::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
 }
 
 trait FallbackHtod<T> {
@@ -108,14 +202,19 @@ trait FallbackHtod<T> {
 }
 
 impl<T: Copy> FallbackHtod<T> for Arc<CudaStream> {
+    /// Stream-ordered copy from pageable memory: the driver stages `src` before returning, and
+    /// the DMA runs after the work already queued on this stream (a plain `cuMemcpyHtoD` would
+    /// run on the legacy stream, unordered against this non-blocking stream, and could overwrite
+    /// a buffer queued kernels have not read yet).
     fn memcpy_htod_fallback<D: DevicePtrMut<T>>(&self, src: &[T], dst: &mut D) -> Result<()> {
         let nbytes = core::mem::size_of_val(src);
         unsafe {
             let _ = self.context().bind_to_thread();
             let (dst_ptr, _guard) = dst.device_ptr_mut(self);
-            let res = cu::cuMemcpyHtoD_v2(dst_ptr, src.as_ptr() as *const core::ffi::c_void, nbytes);
+            let res =
+                cu::cuMemcpyHtoDAsync_v2(dst_ptr, src.as_ptr() as *const core::ffi::c_void, nbytes, self.cu_stream());
             if res != cu::CUresult::CUDA_SUCCESS {
-                bail!("cuMemcpyHtoD_v2({nbytes} B) failed: {:?}", res);
+                bail!("cuMemcpyHtoDAsync_v2(pageable, {nbytes} B) failed: {:?}", res);
             }
         }
         Ok(())
@@ -124,6 +223,13 @@ impl<T: Copy> FallbackHtod<T> for Arc<CudaStream> {
 
 impl Drop for PinnedHostArena {
     fn drop(&mut self) {
+        // Queued copies may still read the staging ring: let them finish before freeing it.
+        if let Some((_, ev)) = self.pending.back() {
+            unsafe {
+                let _ = cu::cuEventSynchronize(ev.0);
+            }
+        }
+        self.pending.clear();
         if !self.base.is_null() {
             unsafe {
                 let _ = cu::cuMemFreeHost(self.base as *mut core::ffi::c_void);
@@ -2094,6 +2200,51 @@ impl TpGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GPU: the pinned staging ring must not reuse bytes whose copy is still queued behind GPU
+    /// work. Twelve 16 KiB uploads through a 64 KiB ring while the stream is busy wrap it three
+    /// times; every destination must still receive its own bytes (before the fix, uploads 0..8
+    /// were silently replaced by later ones — the Gemma long-prefill `ILLEGAL_ADDRESS`).
+    #[test]
+    fn gpu_pinned_arena_wrap_waits_for_queued_copies() -> Result<()> {
+        if !crate::driver_present() {
+            eprintln!("skip gpu_pinned_arena_wrap_waits_for_queued_copies: no NVIDIA driver");
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        let s = k.stream().clone();
+        let mut arena = PinnedHostArena::with_capacity(&ctx, 64 << 10);
+        let n = 4096usize;
+        let busy_n = 32u32 << 20;
+        let mut busy = s.alloc_zeros::<f32>(busy_n as usize)?;
+        let mut dsts = (0..12).map(|_| s.alloc_zeros::<u32>(n)).collect::<Result<Vec<_>, _>>()?;
+        s.synchronize()?;
+        // ~50 ms of queued kernels: the copies below stay pending while the host races ahead.
+        for _ in 0..200 {
+            k.scale(&mut busy, 1.0, busy_n)?;
+        }
+        let pat = |i: usize, j: usize| ((i as u32) << 24) | j as u32;
+        for (i, d) in dsts.iter_mut().enumerate() {
+            let src: Vec<u32> = (0..n).map(|j| pat(i, j)).collect();
+            arena.upload_async(&s, &src, d)?;
+        }
+        // Larger than the ring: the pageable fallback must be stream-ordered too.
+        let big: Vec<u32> = (0..(32 << 10)).collect();
+        let mut big_d = s.alloc_zeros::<u32>(big.len())?;
+        for _ in 0..50 {
+            k.scale(&mut busy, 1.0, busy_n)?;
+        }
+        arena.upload_async(&s, &big, &mut big_d)?;
+        s.synchronize()?;
+        for (i, d) in dsts.iter().enumerate() {
+            let got = s.clone_dtoh(d)?;
+            let bad = got.iter().enumerate().filter(|&(j, &v)| v != pat(i, j)).count();
+            assert_eq!(bad, 0, "upload {i}: {bad}/{n} words overwritten by staging-ring reuse");
+        }
+        assert_eq!(s.clone_dtoh(&big_d)?, big);
+        Ok(())
+    }
 
     #[test]
     fn q8_packed_stride_alignment_and_bounds() {
