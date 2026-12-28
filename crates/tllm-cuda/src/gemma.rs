@@ -350,12 +350,22 @@ impl LayerWeights {
         gate: &mut CudaSlice<f32>,
         gate_up_tmp: &mut CudaSlice<f32>,
         down: &mut CudaSlice<f32>,
+        gated_out: Option<&mut CudaSlice<u8>>,
     ) -> Result<()> {
         let iu = inter as u32;
         let i_n = m * iu;
         let act_in = has_norm_act.then_some(&*x_act);
         match &self.ffn {
             GemmaFfn::Fused(w_gu) => {
+                // Prefill: GEMM + GeGLU + ActQ8 in one launch (no `[m, 2·inter]` f32 round trip).
+                if let (Some(g), Some(a_in), Some(out)) = (gk, act_in, gated_out) {
+                    if w_gu.ty == GgmlType::Q8_0
+                        && self.ffn_down.uses_dp4a()
+                        && g.ffn_gated(out, &w_gu.bytes, a_in, m, h as u32, iu)?
+                    {
+                        return qmm(k, gk, &self.ffn_down, down, gate, Some(&*out), m);
+                    }
+                }
                 qmm(k, gk, w_gu, gate_up_tmp, normed, act_in, m)?;
                 if self.ffn_down.uses_dp4a() && inter.is_multiple_of(32) {
                     k.gated_mlp_split_quant_q8(x_act, None, gate_up_tmp, m, iu, 1, 0.0)?;
@@ -449,6 +459,8 @@ struct GemmaPrefillWorkspace {
     o: CudaSlice<f32>,
     gate: CudaSlice<f32>,
     gate_up: CudaSlice<f32>,
+    /// ActQ8 output of the fused GeGLU `gate_up` GEMM (`[cap, imax/32]` blocks).
+    ffn_act: CudaSlice<u8>,
     pe: CudaSlice<f32>,
     ple_proj_full: CudaSlice<f32>,
     ple_tok_full: CudaSlice<f32>,
@@ -505,6 +517,7 @@ impl GemmaPrefillWorkspace {
             o: s.alloc_zeros::<f32>(cap * h)?,
             gate: s.alloc_zeros::<f32>(cap * imax)?,
             gate_up: s.alloc_zeros::<f32>(cap * 2 * imax)?,
+            ffn_act: s.alloc_zeros::<u8>(cap * imax.div_ceil(32).max(1) * 40)?,
             pe: s.alloc_zeros::<f32>(if no_ple { 1 } else { cap * np })?,
             ple_proj_full: s.alloc_zeros::<f32>(ple_n)?,
             ple_tok_full: s.alloc_zeros::<f32>(ple_n)?,
@@ -883,7 +896,7 @@ impl SecProf {
             steps: 0,
             b_sum: 0,
             label,
-            every,
+            every: std::env::var("TLLM_GEMMA_PROF_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(every),
         }
     }
     fn mark(&mut self, s: &Arc<CudaStream>, sec: usize) {
@@ -2576,6 +2589,7 @@ impl GemmaBackend {
                     &mut ws.gate,
                     &mut ws.gate_up,
                     &mut ws.down,
+                    None,
                 )?;
                 let unit_scale = (lw.out_scale - 1.0).abs() <= f32::EPSILON;
                 let next_norm_q8 = if m > 1 && unit_scale && h.is_multiple_of(32) {
@@ -3069,6 +3083,7 @@ impl GemmaBackend {
                     &mut ws.gate,
                     &mut ws.gate_up,
                     &mut ws.down,
+                    None,
                 )?;
                 let unit_scale = (lw.out_scale - 1.0).abs() <= f32::EPSILON;
                 let next_norm_q8 = if m > 1 && unit_scale && h.is_multiple_of(32) && il + 1 < c.n_layers {
@@ -3422,6 +3437,7 @@ impl GemmaBackend {
                     &mut pws.gate,
                     &mut pws.gate_up,
                     &mut pws.o,
+                    Some(&mut pws.ffn_act),
                 )?;
                 let unit_scale = (lw.out_scale - 1.0).abs() <= f32::EPSILON;
                 let next_norm_q8 = if unit_scale && h.is_multiple_of(32) {
@@ -4418,6 +4434,11 @@ pub mod gk {
     /// Dynamic smem of the split-K GEMM tiles `[t16, t32, t64]` (mirrors `gemma_k.rs`).
     const SK_SMEM: [u32; 3] = [91_136, 84_480, 77_824];
     const SK_NAMES: [&str; 3] = ["gemma_k_w8a8_sk_t16", "gemma_k_w8a8_sk_t32", "gemma_k_w8a8_sk_t64"];
+    /// Fused GeGLU `gate_up` prefill GEMM (`kernels/gemma_mm.rs`): 4 stages × 256 rows × 88 B.
+    const GATED_NAME: &str = "gemma_mm_gated_128x128";
+    const GATED_SMEM: u32 = 4 * 256 * 88;
+    /// Smallest token count routed to the fused GeGLU GEMM (its only tile is 128 × 128).
+    pub const GATED_MIN_M: u32 = 256;
 
     /// Cut `names` (`.visible .entry` blocks) plus the module header and module-scope
     /// `.extern .shared` declarations out of a PTX listing. `None` if an entry is missing or not
@@ -4460,6 +4481,8 @@ pub mod gk {
         sk_part: Option<CudaSlice<f32>>,
         /// Fused decode QKV epilogue `[hd 256, hd 512]` (`TLLM_GEMMA_QKV_FUSE=0` off).
         qkv_post: Option<[CudaFunction; 2]>,
+        /// Prefill FFN `gate_up` GEMM with fused GeGLU + `ActQ8` epilogue (`TLLM_GEMMA_FFN_FUSE=0` off).
+        gated: Option<CudaFunction>,
         num_sms: u32,
         /// `cp.async` multi-stage attention variant loaded (sm_80+).
         pub pipelined: bool,
@@ -4495,11 +4518,28 @@ pub mod gk {
             if has_qp {
                 names.extend(qp_names);
             }
+            let has_gated =
+                major >= 8 && !env_is("TLLM_GEMMA_FFN_FUSE", "0") && extract_entries(src, &[GATED_NAME]).is_some();
+            if has_gated {
+                names.push(GATED_NAME);
+            }
             if names.is_empty() {
                 tracing::warn!("gemma_k kernels missing from the embedded PTX (or disabled); using shared kernels");
                 return Ok(None);
             }
-            let ptx = extract_entries(src, &names).context("gemma_k PTX extraction")?;
+            let mut ptx = extract_entries(src, &names).context("gemma_k PTX extraction")?;
+            if has_gated {
+                // Rust has no PTX launch-bounds attribute: cap registers for the 512-thread CTA
+                // (what `build-ptx.sh` does for `gemm_w8a8_tiled_*`).
+                let key = format!(".visible .entry {GATED_NAME}(");
+                if let Some(p) = ptx.find(&key) {
+                    // The param list closes with `)` (plus a trailing `// @name` comment).
+                    let close = ptx[p..].find("\n)").map(|q| p + q + 2);
+                    if let Some(eol) = close.and_then(|c| ptx[c..].find('\n').map(|e| c + e + 1)) {
+                        ptx.insert_str(eol, ".maxntid 512, 1, 1\n.minnctapersm 1\n");
+                    }
+                }
+            }
             let m = ctx.load_module(Ptx::from_src(ptx)).context("JIT-load gemma_k PTX")?;
             let f = |n: &str| m.load_function(n).with_context(|| format!("gemma_k kernel {n}"));
             let num_sms = ctx
@@ -4521,9 +4561,21 @@ pub mod gk {
                 None
             };
             let qkv_post = if has_qp { Some([f(qp_names[0])?, f(qp_names[1])?]) } else { None };
+            let gated = if has_gated {
+                let fun = f(GATED_NAME)?;
+                fun.set_attribute(
+                    cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    GATED_SMEM as i32,
+                )
+                .context("gemma_mm gated smem opt-in")?;
+                Some(fun)
+            } else {
+                None
+            };
             Ok(Some(Self {
                 stream: stream.clone(),
                 qkv_post,
+                gated,
                 decode_attn,
                 partials: stream.alloc_zeros::<f32>(if has_attn { PARTIALS_FLOATS } else { 1 })?,
                 sk_part: if has_sk { Some(stream.alloc_zeros::<f32>(SK_PART_FLOATS)?) } else { None },
@@ -4603,6 +4655,40 @@ pub mod gk {
                 .arg(&kv_dtype);
             unsafe { lb.launch(cfg) }?;
             Ok(())
+        }
+
+        /// `out_act[m, inter/32]` (ActQ8) = `quant(gelu_tanh(x·Wgᵀ) · (x·Wuᵀ))` for a fused
+        /// `[gate; up]` `Q8_0` weight `w` (`2·inter` rows of `n_in`) and ActQ8 `x_act`, in one
+        /// launch. `Ok(false)` = not applicable (caller runs GEMM + `gated_mlp_split_quant_q8`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn ffn_gated(
+            &self,
+            out_act: &mut CudaSlice<u8>,
+            w: &CudaSlice<u8>,
+            x_act: &CudaSlice<u8>,
+            m: u32,
+            n_in: u32,
+            inter: u32,
+        ) -> Result<bool> {
+            let Some(fun) = &self.gated else { return Ok(false) };
+            if m < GATED_MIN_M || !n_in.is_multiple_of(64) || !inter.is_multiple_of(64) {
+                return Ok(false);
+            }
+            let need_w = 2 * inter as usize * (n_in as usize / 32) * 34;
+            let need_a = m as usize * (n_in as usize / 32) * 40;
+            let need_o = m as usize * (inter as usize / 32) * 40;
+            if w.len() < need_w || x_act.len() < need_a || out_act.len() < need_o {
+                return Ok(false);
+            }
+            let cfg = LaunchConfig {
+                grid_dim: (m.div_ceil(128), inter / 64, 1),
+                block_dim: (512, 1, 1),
+                shared_mem_bytes: GATED_SMEM,
+            };
+            let mut lb = self.stream.launch_builder(fun);
+            lb.arg(out_act).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&inter);
+            unsafe { lb.launch(cfg) }?;
+            Ok(true)
         }
 
         /// True when the split-K GEMM is loaded.
@@ -4939,6 +5025,62 @@ mod tests {
                 let err = a.iter().zip(&b).fold(0.0f32, |acc, (p, q)| acc.max((p - q).abs()));
                 assert!(err <= 1e-4 * scale, "w8a8_sk {n_in}x{n_out} m={m}: max err {err} (|ref| {scale})");
             }
+        }
+        Ok(())
+    }
+
+    /// GPU: fused GeGLU `gate_up` GEMM (`gemma_mm_gated_128x128`) is byte-identical to the
+    /// smem-tiled W8A8 GEMM + `gated_mlp_split_quant_q8` (gelu) it replaces (ragged `m`).
+    #[test]
+    fn gpu_gemma_ffn_gated_matches_unfused() -> Result<()> {
+        if !crate::driver_present() {
+            eprintln!("skip gpu_gemma_ffn_gated_matches_unfused: no NVIDIA driver");
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        let s = k.stream().clone();
+        let Some(g) = gk::GemmaK::load(&ctx, &s)? else {
+            eprintln!("skip: gemma_k not loaded");
+            return Ok(());
+        };
+        if !k.has_w8a8_tiled() {
+            eprintln!("skip: tiled W8A8 GEMM not loaded (pre-sm_80)");
+            return Ok(());
+        }
+        let mut rng = Lcg(23);
+        let (n_in, inter) = (2560u32, 640u32);
+        let n_out = 2 * inter;
+        let nblk = (n_in / 32) as usize;
+        let mut wh = vec![0u8; n_out as usize * nblk * 34 + 16];
+        for b in 0..n_out as usize * nblk {
+            let d = half::f16::from_f32(0.002 + (rng.next() % 64) as f32 * 1e-4).to_bits().to_le_bytes();
+            wh[b * 34] = d[0];
+            wh[b * 34 + 1] = d[1];
+            for i in 0..32 {
+                wh[b * 34 + 2 + i] = rng.next() as u8;
+            }
+        }
+        let w = s.clone_htod(&wh)?;
+        for &m in &[256u32, 300, 1000] {
+            let xh: Vec<f32> = (0..(m * n_in) as usize).map(|_| rng.f()).collect();
+            let x = s.clone_htod(&xh)?;
+            let mut act = s.alloc_zeros::<u8>(m as usize * nblk * 40)?;
+            k.quantize_act_q8(&mut act, &x, m * (n_in / 32))?;
+            let out_len = m as usize * (inter as usize / 32) * 40;
+            let mut y = s.alloc_zeros::<f32>((m * n_out) as usize)?;
+            let mut ref_act = s.alloc_zeros::<u8>(out_len)?;
+            k.gemm_w8a8_tiled_act(&mut y, &w, &act, m, n_in, n_out, GgmlType::Q8_0, 0)?;
+            k.gated_mlp_split_quant_q8(&mut ref_act, None, &y, m, inter, 1, 0.0)?;
+            let mut got = s.alloc_zeros::<u8>(out_len)?;
+            if !g.ffn_gated(&mut got, &w, &act, m, n_in, inter)? {
+                eprintln!("skip: fused GeGLU GEMM not loaded (stale PTX)");
+                return Ok(());
+            }
+            s.synchronize()?;
+            let (a, b) = (s.clone_dtoh(&ref_act)?, s.clone_dtoh(&got)?);
+            let bad = a.iter().zip(&b).filter(|(p, q)| p != q).count();
+            assert_eq!(bad, 0, "ffn_gated m={m}: {bad}/{} bytes differ", a.len());
         }
         Ok(())
     }

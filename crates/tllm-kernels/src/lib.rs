@@ -38,6 +38,10 @@ mod kernels {
     #[cfg(feature = "mma")]
     mod w8a8_tiled;
 
+    /// Gemma prefill FFN `gate_up` GEMM with fused GeGLU + `ActQ8` epilogue (`gemma_mm_*`).
+    #[cfg(feature = "mma")]
+    mod gemma_mm;
+
     /// Fused `NemoChonk` wide-residual (hyper-connection) readout / readout+RMSNorm / write mix
     /// (`nc_hc_*`), bit-identical to the eager `memcpy` + `scale` + `add_assign` chains.
     mod nc_fused;
