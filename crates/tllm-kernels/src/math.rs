@@ -12,6 +12,21 @@
 
 use half::{bf16, f16};
 
+/// Counter-based uniform for device sampling (`sample_k`): a splitmix64 finalizer of
+/// `(seed, token)` mapped to `v` in `(0, 1]` with ~2^-64 resolution near 0, so the exponential
+/// variate `E = -ln(1 - v)` (and the Gumbel noise `-ln E`) has no visible truncation even over a
+/// 262k vocabulary. Deterministic for a given request seed and token id.
+#[inline(always)]
+pub fn sample_uniform(seed: u64, token: u32) -> f32 {
+    let mut z = seed ^ (token as u64).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let (h1, h2) = ((z >> 32) as u32, z as u32);
+    const INV32: f32 = 1.0 / 4_294_967_296.0;
+    (h1 as f32 + (h2 as f32 + 0.5) * INV32) * INV32
+}
+
 /// MXFP4 (OCP microscaling, ggml layout) code points. Mirrors `tllm_core::ops`.
 pub const MXFP4_VALUES: [f32; 16] =
     [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];

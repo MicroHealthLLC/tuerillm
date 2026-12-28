@@ -28,6 +28,28 @@ pub const KERNELS_PTX: &str = include_str!("../../tllm-kernels/ptx/kernels.sm_75
 /// older GPUs keep running the universal [`KERNELS_PTX`] alone.
 pub const KERNELS_PTX_SM80: &str = include_str!("../../tllm-kernels/ptx/kernels.sm_80.ptx");
 
+/// Most candidates per row of [`Kernels::sample_candidates`].
+pub const SAMPLE_MAX_CANDIDATES: usize = 256;
+/// f32 words per output row of [`Kernels::sample_candidates`].
+pub const SAMPLE_OUT_STRIDE: usize = 8 + 2 * SAMPLE_MAX_CANDIDATES;
+
+/// Decode one `sample_candidates_f32` output row (layout in `tllm-kernels/src/kernels/sample_k.rs`).
+pub fn parse_sample_row(row: &[f32], vocab: usize) -> tllm_core::device_sample::SampleCandidates {
+    let n = (row[5].to_bits() as usize).min(SAMPLE_MAX_CANDIDATES);
+    let ids = &row[8..8 + SAMPLE_MAX_CANDIDATES];
+    let logits = &row[8 + SAMPLE_MAX_CANDIDATES..8 + 2 * SAMPLE_MAX_CANDIDATES];
+    tllm_core::device_sample::SampleCandidates {
+        vocab: vocab as u32,
+        max: row[0],
+        sum_exp_t: row[1],
+        sum_exp_1: row[2],
+        gumbel_token: row[3].to_bits(),
+        gumbel_logit: row[4],
+        ids: ids[..n].iter().map(|x| x.to_bits()).collect(),
+        logits: logits[..n].to_vec(),
+    }
+}
+
 const THREADS: u32 = 256;
 /// Persistent split-K / Split-KV partials scratch capacity (`32 * 16 * 520` `f32` = `1.04 MiB`).
 const PARTIALS_CAP: usize = 266_240;
@@ -332,6 +354,8 @@ pub struct Kernels {
     split4_rows: CudaFunction,
     argmax_rows_val: CudaFunction,
     gumbel_max_rows: CudaFunction,
+    /// Exact device sampling reduction (`sample_k.rs`); `None` on a PTX that predates it.
+    sample_candidates: Option<CudaFunction>,
     gemm_dp4a_b8: CudaFunction,
     ple_extract_layer: CudaFunction,
     ple_transpose: CudaFunction,
@@ -626,6 +650,7 @@ impl Kernels {
             split4_rows: f("split4_rows_f32")?,
             argmax_rows_val: f("argmax_rows_val_f32")?,
             gumbel_max_rows: f("gumbel_max_rows_f32")?,
+            sample_candidates: module.load_function("sample_candidates_f32").ok(),
             gemm_dp4a_b8: f("gemm_dp4a_b8_f32")?,
             ple_extract_layer: f("ple_extract_layer_f32")?,
             ple_transpose: f("ple_transpose_f32")?,
@@ -4316,6 +4341,40 @@ impl Kernels {
         unsafe { lb.launch(grid_rows(n_rows)) }?;
         Ok(())
     }
+    /// True when [`Kernels::sample_candidates`] is available.
+    pub fn has_sample_candidates(&self) -> bool {
+        self.sample_candidates.is_some()
+    }
+
+    /// Exact device sampling reduction over `n_rows` logits rows (`ld` floats apart): per row the
+    /// max, sum-exps at `inv_temp[r]` and at 1, a sorted complete top prefix of `>= kwant` (at most
+    /// [`SAMPLE_MAX_CANDIDATES`]) logits and a Gumbel-max winner seeded by `seeds[r]`, written to
+    /// `out[r * SAMPLE_OUT_STRIDE ..]` (layout in `tllm-kernels/src/kernels/sample_k.rs`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_candidates(
+        &self,
+        out: &mut CudaSlice<f32>,
+        logits: &CudaSlice<f32>,
+        inv_temp: &CudaSlice<f32>,
+        seeds: &CudaSlice<u64>,
+        n_rows: u32,
+        vocab: u32,
+        ld: u32,
+        kwant: u32,
+    ) -> Result<()> {
+        let f = self.sample_candidates.as_ref().context("sample_candidates_f32 missing from PTX")?;
+        if n_rows == 0 || vocab == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(out.len() >= n_rows as usize * SAMPLE_OUT_STRIDE, "sample_candidates: out too small");
+        let kwant = kwant.clamp(1, SAMPLE_MAX_CANDIDATES as u32);
+        let mut lb = self.stream.launch_builder(f);
+        lb.arg(out).arg(logits).arg(inv_temp).arg(seeds).arg(&n_rows).arg(&vocab).arg(&ld).arg(&kwant);
+        let cfg = LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
     /// Single-launch PLE transpose `[t_n, n_layers, n_ple]` -> `[n_layers, t_n, n_ple]`.
     pub fn ple_transpose(
         &self,
@@ -5337,6 +5396,97 @@ mod gpu_tests {
         s.synchronize()?;
         let gn = s.clone_dtoh(&dn)?;
         assert!((gn[0] - 0.6).abs() < 1e-5 && (gn[1] - 0.8).abs() < 1e-5 && gn[2].abs() < 1e-6, "l2norm");
+        Ok(())
+    }
+
+    /// `sample_candidates_f32`: max / sum-exps / complete sorted prefix match a CPU reference, and
+    /// the Gumbel winner's frequencies match `softmax(l / T)` (chi-square).
+    #[test]
+    fn gpu_sample_candidates() -> Result<()> {
+        if !crate::driver_present() {
+            eprintln!("skip gpu_sample_candidates: no NVIDIA driver on this host");
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        let s = k.stream();
+        let mut rng = tllm_core::sampler::Rng::new(11);
+        // Reductions + prefix on a Gemma-sized vocab: random, peaked, all-tied, partly masked.
+        let vocab = 262_144usize;
+        let rows = 4usize;
+        let mut host = vec![0f32; rows * vocab];
+        for j in 0..vocab {
+            // Exponential tails (sparse near the max, like real logits).
+            host[j] = -(rng.next_f32().max(1e-30)).ln() * 2.0 - 20.0;
+            host[vocab + j] = if j % 9973 == 0 { 25.0 - (j / 9973) as f32 * 0.37 } else { rng.next_f32() * 4.0 };
+            host[2 * vocab + j] = 1.5;
+            host[3 * vocab + j] = if j % 3 == 0 { f32::NEG_INFINITY } else { -(rng.next_f32().max(1e-30)).ln() * 1.5 };
+        }
+        let inv_t = [1.0f32 / 0.7, 1.0, 1.0, 1.0 / 1.3];
+        let d_logits = s.clone_htod(&host)?;
+        let d_inv = s.clone_htod(&inv_t)?;
+        let d_seed = s.clone_htod(&[1u64, 2, 3, 4])?;
+        let mut d_out = s.alloc_zeros::<f32>(rows * SAMPLE_OUT_STRIDE)?;
+        k.sample_candidates(&mut d_out, &d_logits, &d_inv, &d_seed, rows as u32, vocab as u32, vocab as u32, 128)?;
+        let out = s.clone_dtoh(&d_out)?;
+        for r in 0..rows {
+            let row = &host[r * vocab..(r + 1) * vocab];
+            let got = parse_sample_row(&out[r * SAMPLE_OUT_STRIDE..(r + 1) * SAMPLE_OUT_STRIDE], vocab);
+            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert_eq!(got.max, max, "row {r} max");
+            let st: f64 = row.iter().map(|&l| (((l - max) * inv_t[r]) as f64).exp()).sum();
+            let s1: f64 = row.iter().map(|&l| ((l - max) as f64).exp()).sum();
+            assert!((got.sum_exp_t as f64 / st - 1.0).abs() < 1e-4, "row {r} sum_t {} vs {st}", got.sum_exp_t);
+            assert!((got.sum_exp_1 as f64 / s1 - 1.0).abs() < 1e-4, "row {r} sum_1 {} vs {s1}", got.sum_exp_1);
+            assert!(row[got.gumbel_token as usize] == got.gumbel_logit, "row {r} gumbel logit");
+            if r == 2 {
+                assert!(got.ids.is_empty(), "all-tied row must report no valid prefix");
+                continue;
+            }
+            let mut idx: Vec<u32> = (0..vocab as u32).collect();
+            idx.sort_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b)));
+            let n = got.ids.len();
+            assert!((1..=SAMPLE_MAX_CANDIDATES).contains(&n), "row {r} n {n}");
+            assert!(n >= 27, "row {r} prefix too short: {n}");
+            assert_eq!(&got.ids[..], &idx[..n], "row {r} prefix ids");
+            for (i, &id) in got.ids.iter().enumerate() {
+                assert_eq!(got.logits[i], row[id as usize]);
+            }
+            // Complete: the next token is strictly below the prefix's last logit.
+            if n < vocab {
+                assert!(row[idx[n] as usize] < got.logits[n - 1], "row {r} prefix not complete");
+            }
+        }
+        // Gumbel frequencies on a small vocab: 1024 rows per launch with distinct seeds.
+        let v = 12usize;
+        let logits: Vec<f32> = (0..v).map(|j| (j as f32 * 0.7).sin() * 2.0).collect();
+        let t = 0.8f32;
+        let nr = 1024usize;
+        let d_l = s.clone_htod(&logits.repeat(nr))?;
+        let d_inv = s.clone_htod(&vec![1.0 / t; nr])?;
+        let mut d_out = s.alloc_zeros::<f32>(nr * SAMPLE_OUT_STRIDE)?;
+        let mut counts = vec![0u64; v];
+        for launch in 0..40u64 {
+            let seeds: Vec<u64> =
+                (0..nr as u64).map(|i| (launch << 32 | i).wrapping_mul(0x2545_f491_4f6c_dd1d)).collect();
+            let d_seed = s.clone_htod(&seeds)?;
+            k.sample_candidates(&mut d_out, &d_l, &d_inv, &d_seed, nr as u32, v as u32, v as u32, 128)?;
+            let out = s.clone_dtoh(&d_out)?;
+            for r in 0..nr {
+                counts[out[r * SAMPLE_OUT_STRIDE + 3].to_bits() as usize] += 1;
+            }
+        }
+        let total: u64 = counts.iter().sum();
+        let m = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let w: Vec<f64> = logits.iter().map(|&l| (((l - m) / t) as f64).exp()).collect();
+        let z: f64 = w.iter().sum();
+        let mut chi2 = 0.0;
+        for j in 0..v {
+            let e = w[j] / z * total as f64;
+            chi2 += (counts[j] as f64 - e).powi(2) / e;
+        }
+        // dof 11: p = 1e-4 critical value ~ 35.
+        assert!(chi2 < 35.0, "gumbel chi2 {chi2:.1}: counts {counts:?}");
         Ok(())
     }
 }

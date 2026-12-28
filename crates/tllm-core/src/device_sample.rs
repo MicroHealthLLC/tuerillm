@@ -191,8 +191,8 @@ pub fn sample_candidates(c: &SampleCandidates, rs: &DeviceSampling, rng: &mut Rn
             let l0 = c.logits[0];
             let mut r = rng.next_f32() * total;
             let mut chosen = n - 1;
-            for i in 0..n {
-                let q = ((c.logits[i] - l0) * inv_t).exp();
+            for (i, &l) in c.logits[..n].iter().enumerate() {
+                let q = ((l - l0) * inv_t).exp();
                 if r < q {
                     chosen = i;
                     break;

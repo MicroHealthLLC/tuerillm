@@ -56,6 +56,9 @@ mod kernels {
     mod moe_grouped;
     /// Device-resident cross-rank greedy pick for the `NemoChonk` MTP draft chain (`nc_mtp_*`).
     mod nc_graph;
+    /// Exact device sampling reduction: max / sum-exps / complete top prefix / Gumbel winner
+    /// per row (`sample_candidates_f32`, FlashInfer `sampling.cuh` + vLLM v1 sampler port).
+    mod sample_k;
     /// Speculative decoding: `DFlash2` draft-head top-K pack + on-device selector walk (`spec_k_*`).
     mod spec_k;
 

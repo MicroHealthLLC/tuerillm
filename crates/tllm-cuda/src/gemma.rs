@@ -18,10 +18,13 @@ use cudarc::driver::{sys, CudaContext, CudaGraph, CudaSlice, CudaStream, DeviceP
 use tllm_gguf::{GgmlType, Gguf};
 
 use crate::paged_kv::{KvDtype, PagedKvPool};
-use crate::ptx::{rope_neox_tables, rope_neox_tables_at, rope_neox_tables_range, Kernels};
+use crate::ptx::{
+    parse_sample_row, rope_neox_tables, rope_neox_tables_at, rope_neox_tables_range, Kernels, SAMPLE_OUT_STRIDE,
+};
 use crate::quant::{load_f32_vec, IsqMode, QuantWeight};
 use crate::tp::PinnedHostArena;
-use tllm_core::engine::StepLogits;
+use tllm_core::device_sample::DeviceSampling;
+use tllm_core::engine::{StepLogits, StepOutput};
 
 const DEFAULT_PREFILL_CHUNK: usize = 4096;
 const MAX_DECODE_BATCH: usize = 64;
@@ -591,6 +594,30 @@ struct GemmaDecodeWorkspace {
     /// Page-locked (not write-combined) landing buffer for full-logit rows (sampled decode):
     /// one DMA at full PCIe rate instead of a pageable `clone_dtoh` + a second host copy.
     logits_h: Option<cudarc::driver::PinnedHostSlice<f32>>,
+    /// Device sampling buffers (lazily allocated on the first sampled decode step).
+    samp: Option<SampleBufs>,
+}
+
+/// Per-step buffers of the exact device sampler (`sample_candidates_f32`).
+struct SampleBufs {
+    out: CudaSlice<f32>,
+    inv_t: CudaSlice<f32>,
+    seed: CudaSlice<u64>,
+    out_h: Vec<f32>,
+}
+
+/// `TLLM_DEVICE_SAMPLE=0` keeps sampled decode on the full-logits host path.
+fn device_sample_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("TLLM_DEVICE_SAMPLE").is_ok_and(|v| v == "0"))
+}
+
+/// Minimum candidate prefix the device sampler gathers (`TLLM_DEVICE_SAMPLE_K`, default 128).
+fn device_sample_kwant() -> u32 {
+    static K: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("TLLM_DEVICE_SAMPLE_K").ok().and_then(|v| v.parse().ok()).unwrap_or(128).clamp(1, 256)
+    })
 }
 
 impl GemmaDecodeWorkspace {
@@ -666,6 +693,7 @@ impl GemmaDecodeWorkspace {
             cur_sin: vec![0.0f64; max_half],
             argmax_ids_h: vec![0u32; b],
             logits_h: None,
+            samp: None,
         })
     }
 }
@@ -2287,6 +2315,30 @@ impl GemmaBackend {
         btables: &[&[u32]],
         fast_greedy: &[bool],
     ) -> Result<Vec<StepLogits>> {
+        let out = self.run_decode_batch_step_s(tokens, positions, seq_lens, all_slots, btables, fast_greedy, &[])?;
+        Ok(out
+            .into_iter()
+            .map(|o| match o {
+                StepOutput::Logits(l) => l,
+                StepOutput::Candidates(_) => unreachable!("no device sampling requested"),
+            })
+            .collect())
+    }
+
+    /// The batched decode step, plus exact device sampling for rows with `sampling[bi]` set
+    /// (`sample_candidates_f32` after the graph; only `O(K)` floats per row come back, and full
+    /// rows are downloaded only for rows whose filters the candidates cannot prove).
+    #[allow(clippy::too_many_arguments)]
+    fn run_decode_batch_step_s(
+        &mut self,
+        tokens: &[u32],
+        positions: &[u32],
+        seq_lens: &[u32],
+        all_slots: &[u32],
+        btables: &[&[u32]],
+        fast_greedy: &[bool],
+        sampling: &[Option<DeviceSampling>],
+    ) -> Result<Vec<StepOutput>> {
         let b_actual = tokens.len();
         let all_fast_greedy = fast_greedy.len() == b_actual && fast_greedy.iter().all(|&fg| fg);
         let max_blks = btables.iter().map(|t| t.len()).max().unwrap_or(1).max(1);
@@ -2747,34 +2799,94 @@ impl GemmaBackend {
 
         if all_fast_greedy {
             s.memcpy_dtoh(&ws.argmax_ids.slice(0..b_actual), &mut ws.argmax_ids_h[..b_actual])?;
-            return Ok(ws.argmax_ids_h[..b_actual].iter().copied().map(StepLogits::GreedyToken).collect());
+            return Ok(ws.argmax_ids_h[..b_actual]
+                .iter()
+                .map(|&t| StepOutput::Logits(StepLogits::GreedyToken(t)))
+                .collect());
         }
-        let n = b_actual * c.vocab;
-        if ws.logits_h.as_ref().is_none_or(|p| p.len() < n) {
-            ws.logits_h = None;
-            // SAFETY: plain page-locked allocation; every element read below is first written
-            // by the DMA that precedes the read (`as_slice` waits on its event).
-            ws.logits_h = Some(unsafe { s.context().alloc_pinned_with_flags::<f32>(n, 0)? });
-        }
-        let pinned = ws.logits_h.as_mut().unwrap();
-        if b_run == 1 {
-            s.memcpy_dtoh(&ws.logits_1.slice(0..n), pinned)?;
-        } else {
-            s.memcpy_dtoh(&ws.logits_batch.slice(0..n), pinned)?;
-        }
-        s.synchronize()?;
-        s.context().check_err()?;
-        let all = &pinned.as_slice()?[..n];
-        Ok((0..b_actual)
-            .map(|bi| {
-                let row = &all[bi * c.vocab..(bi + 1) * c.vocab];
+        let v = c.vocab;
+        let logits_dev = if b_run == 1 { &ws.logits_1 } else { &ws.logits_batch };
+        let mut out: Vec<Option<StepOutput>> = vec![None; b_actual];
+        let use_dev = sampling.iter().take(b_actual).any(Option::is_some) && k.has_sample_candidates();
+        if use_dev {
+            if ws.samp.is_none() {
+                ws.samp = Some(SampleBufs {
+                    out: s.alloc_zeros::<f32>(MAX_DECODE_BATCH * SAMPLE_OUT_STRIDE)?,
+                    inv_t: s.alloc_zeros::<f32>(MAX_DECODE_BATCH)?,
+                    seed: s.alloc_zeros::<u64>(MAX_DECODE_BATCH)?,
+                    out_h: vec![0.0; MAX_DECODE_BATCH * SAMPLE_OUT_STRIDE],
+                });
+            }
+            let sb = ws.samp.as_mut().unwrap();
+            let mut inv_t = [1.0f32; MAX_DECODE_BATCH];
+            let mut seeds = [0u64; MAX_DECODE_BATCH];
+            for bi in 0..b_actual {
+                if let Some(Some(rs)) = sampling.get(bi) {
+                    inv_t[bi] = rs.inv_temperature();
+                    seeds[bi] = rs.seed;
+                }
+            }
+            ws.pinned.upload_async(s, &inv_t[..b_actual], &mut sb.inv_t.slice_mut(0..b_actual))?;
+            ws.pinned.upload_async(s, &seeds[..b_actual], &mut sb.seed.slice_mut(0..b_actual))?;
+            let kwant = device_sample_kwant();
+            k.sample_candidates(
+                &mut sb.out,
+                logits_dev,
+                &sb.inv_t,
+                &sb.seed,
+                b_actual as u32,
+                v as u32,
+                v as u32,
+                kwant,
+            )?;
+            let words = b_actual * SAMPLE_OUT_STRIDE;
+            s.memcpy_dtoh(&sb.out.slice(0..words), &mut sb.out_h[..words])?;
+            s.synchronize()?;
+            for (bi, slot) in out.iter_mut().enumerate() {
+                let cand = parse_sample_row(&sb.out_h[bi * SAMPLE_OUT_STRIDE..(bi + 1) * SAMPLE_OUT_STRIDE], v);
                 if fast_greedy.get(bi).copied().unwrap_or(false) {
+                    if let Some(&t) = cand.ids.first() {
+                        *slot = Some(StepOutput::Logits(StepLogits::GreedyToken(t)));
+                    }
+                } else if let Some(Some(rs)) = sampling.get(bi) {
+                    if tllm_core::device_sample::plan(&cand, rs).is_some() {
+                        *slot = Some(StepOutput::Candidates(Box::new(cand)));
+                    }
+                }
+            }
+        }
+        let need: Vec<usize> = (0..b_actual).filter(|&bi| out[bi].is_none()).collect();
+        if !need.is_empty() {
+            let n = need.len() * v;
+            if ws.logits_h.as_ref().is_none_or(|p| p.len() < b_actual * v) {
+                ws.logits_h = None;
+                // SAFETY: plain page-locked allocation; every element read below is first written
+                // by the DMA that precedes the read (`as_slice` waits on its event).
+                ws.logits_h = Some(unsafe { s.context().alloc_pinned_with_flags::<f32>(b_actual * v, 0)? });
+            }
+            let pinned = ws.logits_h.as_mut().unwrap();
+            if need.len() == b_actual {
+                s.memcpy_dtoh(&logits_dev.slice(0..n), pinned)?;
+            } else {
+                // Only the rows the candidates could not serve (one DMA per row).
+                let dst = pinned.as_mut_slice()?;
+                for (j, &bi) in need.iter().enumerate() {
+                    s.memcpy_dtoh(&logits_dev.slice(bi * v..(bi + 1) * v), &mut dst[j * v..(j + 1) * v])?;
+                }
+            }
+            s.synchronize()?;
+            s.context().check_err()?;
+            let all = &pinned.as_slice()?[..n];
+            for (j, &bi) in need.iter().enumerate() {
+                let row = &all[j * v..(j + 1) * v];
+                out[bi] = Some(StepOutput::Logits(if fast_greedy.get(bi).copied().unwrap_or(false) {
                     StepLogits::GreedyToken(argmax_u32(row))
                 } else {
                     StepLogits::Full(row.to_vec())
-                }
-            })
-            .collect())
+                }));
+            }
+        }
+        Ok(out.into_iter().map(|o| o.expect("every row filled")).collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4303,6 +4415,62 @@ impl tllm_core::engine::Backend for GemmaBackend {
             }
         }
         Ok(out)
+    }
+
+    fn device_sampling(&self) -> bool {
+        self.paged_kv.is_some() && self.k.has_sample_candidates() && device_sample_enabled()
+    }
+
+    fn forward_step_sampled(
+        &mut self,
+        items: &[tllm_core::engine::ForwardItem],
+        fast_greedy: &[bool],
+        sampling: &[Option<DeviceSampling>],
+    ) -> Result<Vec<StepOutput>> {
+        let decode_only = !items.is_empty()
+            && items.len() <= MAX_DECODE_BATCH
+            && items.iter().all(|it| {
+                it.tokens.len() == 1
+                    && it.start_pos > 0
+                    && it.need_logits
+                    && it.embed_overrides.is_empty()
+                    && !it.block_table.is_empty()
+            });
+        if !(decode_only && sampling.iter().any(Option::is_some) && self.device_sampling()) {
+            return Ok(self.forward_step(items, fast_greedy)?.into_iter().map(StepOutput::Logits).collect());
+        }
+        let b = items.len();
+        let bs = self.paged_kv.as_ref().unwrap().block_size;
+        let mut tokens = [0u32; MAX_DECODE_BATCH];
+        let mut positions = [0u32; MAX_DECODE_BATCH];
+        let mut seq_lens = [0u32; MAX_DECODE_BATCH];
+        let mut all_slots = [0u32; MAX_DECODE_BATCH];
+        let mut btables: [&[u32]; MAX_DECODE_BATCH] = [&[]; MAX_DECODE_BATCH];
+        for (bi, it) in items.iter().enumerate() {
+            let tok = it.tokens[0];
+            if tok as usize >= self.cfg.vocab {
+                bail!("token {tok} >= vocab {}", self.cfg.vocab);
+            }
+            let pos = it.start_pos;
+            let b_idx = pos / bs;
+            if b_idx >= it.block_table.len() {
+                bail!("paged kv slot out of bounds: pos {pos} >= {} blocks * {bs}", it.block_table.len());
+            }
+            tokens[bi] = tok;
+            positions[bi] = pos as u32;
+            seq_lens[bi] = (pos + 1) as u32;
+            all_slots[bi] = it.block_table[b_idx] * (bs as u32) + ((pos % bs) as u32);
+            btables[bi] = &it.block_table;
+        }
+        self.run_decode_batch_step_s(
+            &tokens[..b],
+            &positions[..b],
+            &seq_lens[..b],
+            &all_slots[..b],
+            &btables[..b],
+            fast_greedy,
+            sampling,
+        )
     }
 
     fn forward_step(
