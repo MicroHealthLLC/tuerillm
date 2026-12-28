@@ -834,6 +834,367 @@ impl Drop for PinnedRingShm {
     }
 }
 
+/// `TLLM_AR_LL=auto|0|1|host|push`: sentinel ("Lamport") one-shot all-reduce (`ll_allreduce_bf16`,
+/// TensorRT-LLM / NCCL-LL style: data is its own ready flag) for small
+/// (decode-sized) messages. `auto` (default) routes `len <= ll_max_floats(world)` to it, using peer
+/// VRAM (`push`) on single-NUMA `world <= 4` boxes with full P2P and pinned host memory otherwise;
+/// `1` forces it for every message up to [`LL_CAP_FLOATS`] per launch; `0` disables it.
+fn ar_ll_setting() -> &'static str {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("TLLM_AR_LL").unwrap_or_else(|_| "auto".into()).trim().to_ascii_lowercase())
+}
+
+/// Largest message (f32 elements) `TLLM_AR_LL=auto` sends over the LL path (`TLLM_AR_LL_MAX`
+/// overrides). Measured crossover vs the flag-based spin kernels (see `tp_ar_seg_bench AR_SWEEP`).
+fn ll_max_floats(world: usize) -> usize {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let env = *V.get_or_init(|| std::env::var("TLLM_AR_LL_MAX").ok().and_then(|v| v.parse().ok()));
+    env.unwrap_or(if world <= 4 { LL_AUTO_MAX_W4 } else { LL_AUTO_MAX_W8 }).min(LL_CAP_FLOATS)
+}
+
+/// `auto` crossover for `world <= 4` (single-NUMA push into peer VRAM). 4x A5000 PCIe Gen3 (GPUs
+/// shared with live pods, median of 40 graph-replay rounds): 28.7 vs 31.8 us at 2688, 31.9 vs 53.1
+/// at 4096, 52.7 vs 56.2 at 5376; at 6656 the push kernel's min is lower (24.8 vs 43.1), so Glimmer's
+/// one-row all-reduce (hidden 6656) stays on `custom_allreduce_push_1stage_bf16`.
+const LL_AUTO_MAX_W4: usize = 6144;
+/// `auto` crossover for `world > 4` (pinned host, every rank reads every peer's lines). 8x 4090D
+/// dual-NUMA, idle node: 13.3 vs 32.1 us at 2688, 23.2 vs 35.6 at 6656, 38.9 vs 48.4 at 10752,
+/// 48.7 vs 48.1 at 13312 (the flag-based `1stage`/`2stage` host-ring kernels win above).
+const LL_AUTO_MAX_W8: usize = 12_288;
+/// Elements per LL launch (bf16 on the wire, 8 per 16-byte line).
+const LL_CAP_FLOATS: usize = 131_072;
+const LL_SLOT_BYTES: usize = LL_CAP_FLOATS * 2;
+/// Triple-buffered: write `seq % 3`, re-arm `(seq + 1) % 3`, peers may still read `(seq - 1) % 3`.
+const LL_BUFS: usize = 3;
+
+/// `nanosleep` between failed LL polls (`TLLM_AR_LL_POLL_NS` overrides). Spinning flat out is
+/// fastest for one decode row, but from ~6K elements the re-reads of not-yet-landed lines flood
+/// PCIe: 8x 4090D one-shot, 10752 f32 48.6 -> 29.4 us and 13312 69.7 -> 35.3 us with 200 ns.
+fn ll_poll_ns(n: usize) -> u32 {
+    static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let env = *V.get_or_init(|| std::env::var("TLLM_AR_LL_POLL_NS").ok().and_then(|v| v.parse().ok()));
+    env.unwrap_or(if n < 6144 { 0 } else { 200 })
+}
+
+/// LL CTA size (`TLLM_AR_LL_THREADS`, default 256; the kernel is block-size agnostic).
+fn ll_threads() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("TLLM_AR_LL_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(256u32).clamp(32, 1024) / 32
+            * 32
+    })
+}
+
+/// Upper bound on LL CTAs (`TLLM_AR_LL_CTAS`, default 32, max 64). Every CTA spins on peers, so all
+/// must be co-resident; 64 CTAs fit on every supported GPU (>= 64 SMs).
+fn ll_max_ctas() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_AR_LL_CTAS").ok().and_then(|v| v.parse().ok()).unwrap_or(32).clamp(1, 64))
+}
+
+/// Just the `ll_allreduce_bf16` / `ll_allreduce_2stage_bf16` entries (plus the module header) cut out of the embedded PTX, so each
+/// context JITs a ~800-line module instead of re-loading the whole kernel library. The entry is
+/// self-contained (no `.func` calls), which `ll_kernel_ptx_is_self_contained` checks.
+///
+/// `TLLM_AR_LL_2STAGE_MIN` (elements, default per world) switches the pinned-host transport from
+/// the one-shot to the two-shot kernel; `0` = always two-shot, huge = never.
+fn ll_2stage_min(world: usize) -> usize {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let env = *V.get_or_init(|| std::env::var("TLLM_AR_LL_2STAGE_MIN").ok().and_then(|v| v.parse().ok()));
+    env.unwrap_or(if world <= 4 { LL_2STAGE_MIN_W4 } else { LL_2STAGE_MIN_W8 })
+}
+const LL_2STAGE_MIN_W4: usize = usize::MAX;
+const LL_2STAGE_MIN_W8: usize = usize::MAX;
+
+fn ll_kernel_ptx() -> Option<String> {
+    let src = crate::ptx::KERNELS_PTX;
+    let mut out = String::new();
+    for line in src.lines().take(64) {
+        let t = line.trim_start();
+        if t.starts_with(".version") || t.starts_with(".target") || t.starts_with(".address_size") {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    for entry in ["ll_allreduce_bf16", "ll_allreduce_2stage_bf16"] {
+        let start = src.find(&format!(".visible .entry {entry}("))?;
+        let body = &src[start..];
+        let end = body.find("\n}\n")? + 3;
+        out.push_str(&body[..end]);
+    }
+    if out.contains("call.uni") || out.contains("call ") {
+        return None;
+    }
+    Some(out)
+}
+
+/// Sentinel-armed line buffers + per-rank step counters for `ll_allreduce_bf16`.
+struct LlShm {
+    /// `0` = pinned host (each rank publishes once, peers read), `1` = push into peer VRAM inboxes.
+    mode: u32,
+    /// `ptrs[g][p]`: rank `p`'s base pointer as seen from rank `g`'s context.
+    ptrs: [[u64; 8]; 8],
+    buf_stride: u64,
+    sender_stride: u64,
+    funcs: Vec<cudarc::driver::CudaFunction>,
+    /// Per-rank `[seq, finished_ctas, len0, len1, len2]` device counter (graph-replayable).
+    seq: Vec<CudaSlice<u32>>,
+    host_base: *mut core::ffi::c_void,
+    /// Two-shot pinned-host transport (`ll_allreduce_2stage_bf16`): own buffers + step counter,
+    /// slot = `[partial lines | reduced lines]`.
+    funcs2: Vec<cudarc::driver::CudaFunction>,
+    seq2: Vec<CudaSlice<u32>>,
+    ptrs2: [[u64; 8]; 8],
+    host2: *mut core::ffi::c_void,
+    dev_allocs: Vec<(Arc<CudaContext>, cu::CUdeviceptr)>,
+}
+
+// SAFETY: raw buffers are only touched by `ll_allreduce_bf16` launches ordered on each rank's stream
+// (LL flags order cross-rank access); freed once on `Drop`.
+unsafe impl Send for LlShm {}
+unsafe impl Sync for LlShm {}
+
+impl LlShm {
+    fn allocate(ctxs: &[Arc<CudaContext>], streams: &[Arc<CudaStream>]) -> Option<Self> {
+        let w = ctxs.len();
+        let setting = ar_ll_setting();
+        if w <= 1 || w > 8 || matches!(setting, "0" | "off" | "false") {
+            return None;
+        }
+        let distinct = (0..w).all(|i| (0..i).all(|j| ctxs[i].cu_device() != ctxs[j].cu_device()));
+        let want_push = match std::env::var("TLLM_AR_LL_MODE").ok().as_deref() {
+            Some("push") => true,
+            Some("host") => false,
+            _ => setting == "push" || (setting != "host" && w <= 4),
+        };
+        let ptx = ll_kernel_ptx()?;
+        let mut funcs = Vec::with_capacity(w);
+        let mut funcs2 = Vec::with_capacity(w);
+        for ctx in ctxs {
+            let m = ctx.load_module(cudarc::nvrtc::Ptx::from_src(ptx.clone())).ok()?;
+            funcs.push(m.load_function("ll_allreduce_bf16").ok()?);
+            funcs2.push(m.load_function("ll_allreduce_2stage_bf16").ok()?);
+        }
+        let seq = streams.iter().map(|s| s.alloc_zeros::<u32>(5)).collect::<Result<Vec<_>, _>>().ok()?;
+        let seq2 = streams.iter().map(|s| s.alloc_zeros::<u32>(5)).collect::<Result<Vec<_>, _>>().ok()?;
+        let mut me = Self {
+            mode: 0,
+            ptrs: [[0u64; 8]; 8],
+            buf_stride: 0,
+            sender_stride: 0,
+            funcs,
+            seq,
+            host_base: core::ptr::null_mut(),
+            funcs2,
+            seq2,
+            ptrs2: [[0u64; 8]; 8],
+            host2: core::ptr::null_mut(),
+            dev_allocs: Vec::new(),
+        };
+        // Two-shot buffers: `LL_BUFS x w` slots of `2 * LL_SLOT_BYTES`, armed with bf16 -0.0.
+        me.host2 = alloc_mapped_host(ctxs, LL_BUFS * w * 2 * LL_SLOT_BYTES, 2 * LL_SLOT_BYTES, &mut me.ptrs2)?;
+        if want_push && distinct && all_pairs_p2p(ctxs) && me.alloc_push(ctxs) {
+            tracing::info!(world = w, "tp all-reduce: LL one-shot (peer VRAM push)");
+        } else if me.alloc_host(ctxs) {
+            tracing::info!(world = w, "tp all-reduce: LL one-shot (pinned host)");
+        } else {
+            return None;
+        }
+        for s in streams {
+            s.synchronize().ok()?;
+        }
+        Some(me)
+    }
+
+    fn alloc_push(&mut self, ctxs: &[Arc<CudaContext>]) -> bool {
+        let w = ctxs.len();
+        let bytes = LL_BUFS * 8 * LL_SLOT_BYTES;
+        unsafe {
+            for i in 0..w {
+                if cu::cuCtxSetCurrent(ctxs[i].cu_ctx()) != cu::CUresult::CUDA_SUCCESS {
+                    return false;
+                }
+                for j in 0..w {
+                    if i == j {
+                        continue;
+                    }
+                    let r = cu::cuCtxEnablePeerAccess(ctxs[j].cu_ctx(), 0);
+                    if r != cu::CUresult::CUDA_SUCCESS && r != cu::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED {
+                        return false;
+                    }
+                }
+            }
+            for (q, ctx) in ctxs.iter().enumerate() {
+                let mut p: cu::CUdeviceptr = 0;
+                if cu::cuCtxSetCurrent(ctx.cu_ctx()) != cu::CUresult::CUDA_SUCCESS
+                    || cu::cuMemAlloc_v2(&mut p, bytes) != cu::CUresult::CUDA_SUCCESS
+                {
+                    return false; // `Drop` frees the earlier inboxes
+                }
+                self.dev_allocs.push((ctx.clone(), p));
+                if cu::cuMemsetD16_v2(p, 0x8000, bytes / 2) != cu::CUresult::CUDA_SUCCESS
+                    || cu::cuCtxSynchronize() != cu::CUresult::CUDA_SUCCESS
+                {
+                    return false;
+                }
+                for g in 0..w {
+                    self.ptrs[g][q] = p as u64;
+                }
+            }
+        }
+        self.mode = 1;
+        self.buf_stride = (8 * LL_SLOT_BYTES) as u64;
+        self.sender_stride = LL_SLOT_BYTES as u64;
+        true
+    }
+
+    fn alloc_host(&mut self, ctxs: &[Arc<CudaContext>]) -> bool {
+        for (ctx, p) in self.dev_allocs.drain(..) {
+            unsafe {
+                let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
+                let _ = cu::cuMemFree_v2(p);
+            }
+        }
+        let w = ctxs.len();
+        match alloc_mapped_host(ctxs, LL_BUFS * w * LL_SLOT_BYTES, LL_SLOT_BYTES, &mut self.ptrs) {
+            Some(h) => self.host_base = h,
+            None => return false,
+        }
+        self.mode = 0;
+        self.buf_stride = (w * LL_SLOT_BYTES) as u64;
+        self.sender_stride = 0;
+        true
+    }
+
+    /// One two-shot launch per `<= LL_CAP_FLOATS` chunk on rank `g`'s kernel stream.
+    fn run_2stage(&self, g: usize, w: usize, k: &Kernels, own_buf: &mut CudaSlice<f32>, len: u32) -> Result<()> {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let total = len as usize;
+        let (buf_stride, r_off) = ((w * 2 * LL_SLOT_BYTES) as u64, LL_SLOT_BYTES as u64);
+        let mut off = 0usize;
+        while off < total {
+            let chunk = (total - off).min(LL_CAP_FLOATS);
+            let lines = chunk.div_ceil(8) as u32;
+            let threads = ll_threads();
+            let ctas = lines.div_ceil(threads).clamp(1, ll_max_ctas());
+            let cfg = LaunchConfig { grid_dim: (ctas, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
+            let (off_u, rank, wu, n, poll_ns) = (off as u32, g as u32, w as u32, chunk as u32, ll_poll_ns(chunk));
+            let p = &self.ptrs2[g];
+            let mut lb = k.stream().launch_builder(&self.funcs2[g]);
+            lb.arg(&mut *own_buf)
+                .arg(&off_u)
+                .arg(&p[0])
+                .arg(&p[1])
+                .arg(&p[2])
+                .arg(&p[3])
+                .arg(&p[4])
+                .arg(&p[5])
+                .arg(&p[6])
+                .arg(&p[7])
+                .arg(&rank)
+                .arg(&wu)
+                .arg(&n)
+                .arg(&self.seq2[g])
+                .arg(&buf_stride)
+                .arg(&r_off)
+                .arg(&poll_ns);
+            unsafe { lb.launch(cfg) }?;
+            off += chunk;
+        }
+        Ok(())
+    }
+
+    /// One LL launch per `<= LL_CAP_FLOATS` chunk on rank `g`'s kernel stream.
+    fn run(&self, g: usize, w: usize, k: &Kernels, own_buf: &mut CudaSlice<f32>, len: u32) -> Result<()> {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let total = len as usize;
+        let mut off = 0usize;
+        while off < total {
+            let chunk = (total - off).min(LL_CAP_FLOATS);
+            let lines = chunk.div_ceil(8) as u32;
+            let threads = ll_threads();
+            let ctas = lines.div_ceil(threads).clamp(1, ll_max_ctas());
+            let cfg = LaunchConfig { grid_dim: (ctas, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
+            let (off_u, rank, wu, n, poll_ns) = (off as u32, g as u32, w as u32, chunk as u32, ll_poll_ns(chunk));
+            let p = &self.ptrs[g];
+            let mut lb = k.stream().launch_builder(&self.funcs[g]);
+            lb.arg(&mut *own_buf)
+                .arg(&off_u)
+                .arg(&p[0])
+                .arg(&p[1])
+                .arg(&p[2])
+                .arg(&p[3])
+                .arg(&p[4])
+                .arg(&p[5])
+                .arg(&p[6])
+                .arg(&p[7])
+                .arg(&rank)
+                .arg(&wu)
+                .arg(&n)
+                .arg(&self.seq[g])
+                .arg(&self.buf_stride)
+                .arg(&self.sender_stride)
+                .arg(&self.mode)
+                .arg(&poll_ns);
+            unsafe { lb.launch(cfg) }?;
+            off += chunk;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LlShm {
+    fn drop(&mut self) {
+        for (ctx, p) in self.dev_allocs.drain(..) {
+            unsafe {
+                let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
+                let _ = cu::cuMemFree_v2(p);
+            }
+        }
+        for h in [self.host_base, self.host2] {
+            if !h.is_null() {
+                unsafe {
+                    let _ = cu::cuMemFreeHost(h);
+                }
+            }
+        }
+    }
+}
+
+/// Portable device-mapped pinned allocation of `bytes`, armed with bf16 `-0.0` (`0x8000`);
+/// `ptrs[g][p]` = rank `p`'s slot (`base + p * slot_bytes`) as seen from rank `g`'s context.
+fn alloc_mapped_host(
+    ctxs: &[Arc<CudaContext>],
+    bytes: usize,
+    slot_bytes: usize,
+    ptrs: &mut [[u64; 8]; 8],
+) -> Option<*mut core::ffi::c_void> {
+    let mut base: *mut core::ffi::c_void = core::ptr::null_mut();
+    unsafe {
+        if cu::cuCtxSetCurrent(ctxs[0].cu_ctx()) != cu::CUresult::CUDA_SUCCESS
+            || cu::cuMemHostAlloc(&mut base, bytes, CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP) != cu::CUresult::CUDA_SUCCESS
+            || base.is_null()
+        {
+            return None;
+        }
+        core::slice::from_raw_parts_mut(base as *mut u16, bytes / 2).fill(0x8000);
+        for (g, ctx) in ctxs.iter().enumerate() {
+            for (p, slot) in ptrs[g].iter_mut().enumerate().take(ctxs.len()) {
+                let h = (base as *mut u8).add(p * slot_bytes) as *mut core::ffi::c_void;
+                let mut d: cu::CUdeviceptr = 0;
+                if cu::cuCtxSetCurrent(ctx.cu_ctx()) != cu::CUresult::CUDA_SUCCESS
+                    || cu::cuMemHostGetDevicePointer_v2(&mut d, h, 0) != cu::CUresult::CUDA_SUCCESS
+                {
+                    let _ = cu::cuMemFreeHost(base);
+                    return None;
+                }
+                *slot = d as u64;
+            }
+        }
+    }
+    Some(base)
+}
+
 struct RawCudaEvent(cu::CUevent);
 
 // SAFETY: `CUevent` handles are thread-safe across CUDA streams/contexts; lifetime is tied to `TpEventBarrier`.
@@ -883,6 +1244,8 @@ pub struct TpEventBarrier {
     ring_events: Vec<[RawCudaEvent; SHM_RING_SLOTS]>,
     push_p2p: Option<PushP2pShm>,
     shm: Option<PinnedRingShm>,
+    /// NCCL-LL one-shot transport for small messages (`TLLM_AR_LL`).
+    ll: Option<LlShm>,
     /// Per-rank device ring counter `[seq, finished_ctas]` for the spin all-reduce (graph-replayable).
     spin_seq: Vec<CudaSlice<u32>>,
     /// Every GPU pair supports peer access (P2P copy-engine segmented all-reduce usable).
@@ -920,6 +1283,7 @@ impl TpEventBarrier {
         }
         let push_p2p = PushP2pShm::allocate(ctxs);
         let shm = PinnedRingShm::allocate(ctxs);
+        let ll = LlShm::allocate(ctxs, streams);
         let spin_seq = streams.iter().map(|s| s.alloc_zeros::<u32>(2)).collect::<Result<Vec<_>, _>>()?;
         for s in streams {
             s.synchronize()?;
@@ -932,6 +1296,7 @@ impl TpEventBarrier {
             world = w,
             p2p,
             push_p2p = push_p2p.is_some(),
+            ll = ll.as_ref().map(|l| if l.mode == 1 { "push" } else { "host" }).unwrap_or("off"),
             host_ar_cap = host_ar.as_ref().map(|h| h.cap).unwrap_or(0),
             host_hier = host_ar.as_ref().is_some_and(|h| h.hier_hosts.is_some()),
             host_cpu = ar_host_cpu_enabled(),
@@ -948,6 +1313,7 @@ impl TpEventBarrier {
             ring_events,
             push_p2p,
             shm,
+            ll,
             spin_seq,
             p2p,
             host_ar,
@@ -977,7 +1343,8 @@ impl TpEventBarrier {
 
     #[inline]
     pub fn spin_enabled(&self) -> bool {
-        (self.push_p2p.is_some() || self.shm.is_some()) && self.spin_strategy.load(Ordering::Relaxed) != 4
+        (self.push_p2p.is_some() || self.shm.is_some() || self.ll.is_some())
+            && self.spin_strategy.load(Ordering::Relaxed) != 4
     }
 
     /// `vLLM` `custom_all_reduce.cuh`-style single-kernel GPU-spinning 1-stage / 2-stage PCIe all-reduce:
@@ -997,6 +1364,15 @@ impl TpEventBarrier {
         let strat = self.spin_strategy.load(Ordering::Relaxed);
         if strat == 4 {
             return None;
+        }
+        if let Some(ll) = self.ll.as_ref() {
+            let forced = matches!(ar_ll_setting(), "1" | "on" | "true");
+            if strat != 3 && (forced || len as usize <= ll_max_floats(w)) {
+                if len as usize >= ll_2stage_min(w) {
+                    return Some(ll.run_2stage(g, w, k, own_buf, len));
+                }
+                return Some(ll.run(g, w, k, own_buf, len));
+            }
         }
         let use_bf16 = strat != 3 && ar_bf16_enabled();
         let allow_2stage = strat != 1 && ar_2stage_enabled();
@@ -2321,6 +2697,16 @@ mod tests {
                 assert_eq!(covered, l);
             }
         }
+    }
+
+    #[test]
+    fn ll_kernel_ptx_is_self_contained() {
+        let ptx = ll_kernel_ptx().expect("ll_allreduce_bf16 entry extractable from embedded PTX");
+        assert!(ptx.contains(".target sm_75") && ptx.contains(".address_size 64"));
+        assert!(ptx.trim_end().ends_with('}'));
+        assert!(!ptx.contains(".func"), "LL entry must not call helper functions");
+        assert!(ptx.contains(".entry ll_allreduce_bf16(") && ptx.contains(".entry ll_allreduce_2stage_bf16("));
+        assert!(LL_CAP_FLOATS.is_multiple_of(4) && ll_max_floats(8) <= LL_CAP_FLOATS);
     }
 
     #[test]
