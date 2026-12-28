@@ -128,9 +128,10 @@ impl Worker {
         // Device sampling requests for host-sampled rows without penalties (the seed comes from
         // the sequence's RNG, which the worker owns while pipelining).
         let mut sampling: Vec<Option<DeviceSampling>> = Vec::with_capacity(items.len());
+        let device = self.backend.device_sampling();
         for it in items {
             let rs = match (&it.sample, it.greedy || !it.item.need_logits) {
-                (Some(spec), false) if spec.hist.is_none() => {
+                (Some(spec), false) if device && spec.hist.is_none() => {
                     let seq = it.item.seq;
                     let rng =
                         self.rngs.entry(seq).or_insert_with(|| spec.rng_init.clone().unwrap_or_else(|| Rng::new(seq)));
@@ -341,6 +342,9 @@ impl Backend for BackendProxy {
     ) -> Result<Vec<StepOutput>> {
         let (items, g, sp) = (items.to_vec(), fast_greedy.to_vec(), sampling.to_vec());
         call(&self.tx, move |w| w.backend.forward_step_sampled(&items, &g, &sp))
+    }
+    fn device_sampling(&self) -> bool {
+        call(&self.tx, |w| w.backend.device_sampling())
     }
     fn mixed_batch(&self) -> bool {
         call(&self.tx, |w| w.backend.mixed_batch())

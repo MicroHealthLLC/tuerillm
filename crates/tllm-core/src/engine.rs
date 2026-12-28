@@ -102,6 +102,11 @@ pub trait Backend: Send {
     ) -> Result<Vec<StepOutput>> {
         Ok(self.forward_step(items, fast_greedy)?.into_iter().map(StepOutput::Logits).collect())
     }
+    /// True when [`Backend::forward_step_sampled`] can return [`StepOutput::Candidates`]; the
+    /// engine only draws device-noise seeds from request RNGs for such backends.
+    fn device_sampling(&self) -> bool {
+        false
+    }
     fn embed(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>>;
     /// Propose up to `max_draft` candidate future tokens using a model-native draft (`DFlash` / `MTP`).
     fn propose_draft(&mut self, _seq: SeqId, _tokens: &[u32], _max_draft: usize) -> Result<Vec<u32>> {
@@ -775,6 +780,7 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
             };
             let backend_batched_verify = max_spec_cfg > 0 && backend.batched_verify();
             let backend_mixed = backend.mixed_batch();
+            let backend_device_sampling = backend.device_sampling();
             tracing::info!(
                 "engine {name_owned}: async_scheduling={} spec_in_step={} mixed_forward={} max_batch_tokens={} max_seqs={}",
                 opts.async_scheduling,
@@ -1064,7 +1070,7 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                 };
                 // Device sampling request for a host-sampled row (no grammar / penalties / bias).
                 let device_sampling = |need_logits: bool, greedy: bool, c: &mut SeqCtx| {
-                    (need_logits && !greedy && c.grammar.is_none())
+                    (backend_device_sampling && need_logits && !greedy && c.grammar.is_none())
                         .then(|| DeviceSampling::for_params(&c.req.params, &mut c.rng))
                         .flatten()
                 };
