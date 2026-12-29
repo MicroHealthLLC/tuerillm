@@ -3117,8 +3117,12 @@ name = "tllm-wgpu"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "block",
  "bytemuck",
+ "foreign-types-shared",
  "half",
+ "libc",
+ "metal",
  "naga",
  "pollster",
  "serde",

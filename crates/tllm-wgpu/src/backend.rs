@@ -18,10 +18,9 @@ use crate::cpu::{
 use crate::device::{open_device, WgpuAdapterInfo};
 use crate::gpu_decode::GpuDecoder;
 use crate::gpu_inkling::InklingGpuDecoder;
+use crate::metal_mem::{upload_weight, Backing};
 use crate::moe_shaders::{has_wgsl_mul_mat_id, pack_grouped_moe_jobs, MulMatIdParams};
-use crate::shaders::{
-    has_wgsl_matvec_for, tiled_workgroups, upload_packed_weight, ElemParams, SituParams, WgpuComputePipelines,
-};
+use crate::shaders::{has_wgsl_matvec_for, tiled_workgroups, ElemParams, SituParams, WgpuComputePipelines};
 
 pub(crate) struct GpuWeightBuffer {
     pub(crate) ty: GgmlType,
@@ -119,7 +118,10 @@ impl WgpuAccel {
         vram_exps: usize,
         full: &[u8],
         max_single_buf: u64,
+        rewritable: bool,
     ) -> GpuExpertBank {
+        // Banks the VRAM arena rewrites at run time must never alias the read-only GGUF mmap.
+        let direct = if rewritable { Backing::Owned } else { Backing::Mmap };
         let exp_bytes = ty.bytes_for(n_in as u64) * n_out;
         let exp_stride_bytes = exp_bytes.div_ceil(4) * 4;
         let experts_per_chunk = (max_single_buf as usize / exp_stride_bytes.max(1)).max(1).min(vram_exps);
@@ -130,7 +132,7 @@ impl WgpuAccel {
             if exp_stride_bytes == exp_bytes {
                 let s = e0 * exp_bytes;
                 let e = (e0 + count) * exp_bytes;
-                chunks.push(upload_packed_weight(device, &format!("{name}#c{}", chunks.len()), &full[s..e]));
+                chunks.push(upload_weight(device, &format!("{name}#c{}", chunks.len()), &full[s..e], direct));
             } else {
                 let mut buf_bytes = vec![0u8; count * exp_stride_bytes];
                 for i in 0..count {
@@ -138,7 +140,7 @@ impl WgpuAccel {
                     let dst = i * exp_stride_bytes;
                     buf_bytes[dst..dst + exp_bytes].copy_from_slice(&full[src..src + exp_bytes]);
                 }
-                chunks.push(upload_packed_weight(device, &format!("{name}#c{}", chunks.len()), &buf_bytes));
+                chunks.push(upload_weight(device, &format!("{name}#c{}", chunks.len()), &buf_bytes, Backing::Owned));
             }
             e0 += count;
         }
@@ -898,6 +900,9 @@ impl WgpuBackend {
                 "ram_bytes": p.ram_used,
                 "ssd_bytes": p.mmap_bytes,
                 "path": self.path_name(),
+                "metal_mem": crate::metal_mem::stats().map(|m| {
+                    serde_json::json!({"no_copy_bytes": m.no_copy_bytes, "slab_bytes": m.slab_bytes, "wired_bytes": m.wired_bytes})
+                }),
                 "note": self.gpu_note,
                 "expert_cache": self
                     .ink_decoder
@@ -949,6 +954,8 @@ impl WgpuBackend {
             plan = plan_tiered_placement(&gguf, &cfg, reduced, max_single_buf)?;
         }
         let pipelines = WgpuComputePipelines::compile(&device);
+        // Apple Silicon: wire/no-copy GPU-tier weights, never more than the GPU budget (no-op elsewhere).
+        crate::metal_mem::configure(effective_budget.vram_bytes);
 
         // Upload every tensor placed in `Tier::GpuVram` directly as packed GGUF bytes.
         let mut weights = HashMap::new();
@@ -982,14 +989,19 @@ impl WgpuBackend {
                             vram_exps,
                             full,
                             max_single_buf,
+                            vram_exps < t.dims[2] as usize,
                         );
                         expert_banks.insert(t.name.clone(), bank);
                     } else {
                         let exp_bytes = t.ty.bytes_for(n_in as u64) * n_out;
                         for e in 0..vram_exps {
                             let s = e * exp_bytes;
-                            let buf =
-                                upload_packed_weight(&device, &format!("{}#e{e}", t.name), &full[s..s + exp_bytes]);
+                            let buf = upload_weight(
+                                &device,
+                                &format!("{}#e{e}", t.name),
+                                &full[s..s + exp_bytes],
+                                Backing::Mmap,
+                            );
                             experts_fallback.insert((t.name.clone(), e), GpuWeightBuffer::single(t.ty, buf, n_out));
                         }
                     }
@@ -1002,7 +1014,7 @@ impl WgpuBackend {
                 let n_out = t.dims[1] as usize;
                 gpu_bytes += bytes.len() as u64;
                 if bytes.len() as u64 <= max_single_buf {
-                    let buf = upload_packed_weight(&device, &t.name, bytes);
+                    let buf = upload_weight(&device, &t.name, bytes, Backing::Mmap);
                     weights.insert(t.name.clone(), GpuWeightBuffer::single(t.ty, buf, n_out));
                 } else {
                     let row_bytes = t.ty.bytes_for(t.dims[0]);
@@ -1012,7 +1024,7 @@ impl WgpuBackend {
                     while start < n_out {
                         let rows = rows_per.min(n_out - start);
                         let slice = &bytes[start * row_bytes..(start + rows) * row_bytes];
-                        chunks.push(WeightChunk { buf: upload_packed_weight(&device, &t.name, slice), rows });
+                        chunks.push(WeightChunk { buf: upload_weight(&device, &t.name, slice, Backing::Mmap), rows });
                         start += rows;
                     }
                     weights.insert(t.name.clone(), GpuWeightBuffer { ty: t.ty, chunks });
@@ -1437,6 +1449,7 @@ fn self_check(
 mod tests {
     use super::*;
     use crate::cpu::tests::build_synthetic_llama_gguf;
+    use crate::shaders::upload_packed_weight;
 
     #[test]
     fn wgpu_backend_matches_cpu_golden_when_adapter_present() {

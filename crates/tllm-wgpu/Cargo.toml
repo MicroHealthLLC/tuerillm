@@ -20,3 +20,10 @@ wgpu = "24"
 
 [dev-dependencies]
 naga = { version = "24", features = ["wgsl-in"] }
+
+# Apple-Silicon unified-memory handling (no-copy weight buffers, wiring); versions match wgpu-hal 24's.
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = "0.31"
+block = "0.1"
+libc = "0.2"
+foreign-types-shared = "0.3"
