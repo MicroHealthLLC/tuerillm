@@ -207,3 +207,7 @@ flowchart LR
     - **Windows `x86_64`:** standalone `.exe` + `.zip` (NVIDIA CUDA + AMD/Intel DX12/Vulkan + CPU)
     - Unified sorted `SHA256SUMS.txt`.
   - Comprehensive [README.md](../README.md) update covering Server vs. Desktop Mode, Strata/LocalMaxxer desktop catalog, hardware/RAM/storage detection, cross-platform GPU/iGPU support, TueriDev native integration, and downloads.
+- **Phase 11 — Colibri Curated Catalog & Hierarchical NVMe/SSD Streaming Guidance:** ✅ **Completed**
+  - Expanded `CatalogOrigin` with backwards-compatible `snake_case` variants (`colibri`, `strata_and_colibri`, `local_maxxer_and_colibri`, `strata_local_maxxer_and_colibri`) while preserving existing `strata`, `local_maxxer`, and `strata_and_local_maxxer` serialization for TueriDev.
+  - Added 10 verified **`JustVugg/colibri`** GGUF frontier MoE entries to `DESKTOP_MODELS` (zero duplicates; 21 total curated models) and tagged shared entries (`inkling-2-mini`, `qwen4-35b-a3b`, `qwen3.6-35b-a3b`, `qwen3.8-flash-next`, `deepseek-v4.1-flash` + Unsloth Dynamic Engram packs): `qwen3-coder-30b-a3b`, `qwen3-coder-next`, `glm-5.3-flash`, `mimo-v2.6-flash`, `glm-5.2`, `glm-5.3`, `mistral-large-4-1t`, `mimo-v2.6-pro`, `kimi-k3`, and `kimi-k3.1-pro`.
+  - Enriched `FitTier::SsdStreaming` guidance with concrete Colibri-style hierarchical memory estimates (GPU hot cache + resident dense layers in RAM + cold expert overflow streamed from NVMe) without altering the `tuerillm desktop models --json` schema.

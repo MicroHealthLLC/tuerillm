@@ -1,12 +1,13 @@
-//! TueriLLM Desktop Mode: Strata & LocalMaxxer curated model catalog, strict download
+//! TueriLLM Desktop Mode: Strata, LocalMaxxer & Colibri curated model catalog, strict download
 //! allowlist, cross-platform hardware/RAM/GPU/storage auto-detector, and tiered fit planner.
 //!
 //! Desktop Mode is designed for local TueriDev integration and consumer
 //! workstations/laptops (Linux, macOS Apple Silicon, Windows):
 //!
-//! - **Curated allowlist**: Only verified Strata (`Niko1221/Strata`) and LocalMaxxer
-//!   (`LocalMaxxer/LocalMaxxer`) MoE/hybrid GGUF packs are permitted for download in
-//!   Desktop Mode. Arbitrary Hugging Face repos remain available in `--mode server`.
+//! - **Curated allowlist**: Only verified Strata (`Niko1221/Strata`), LocalMaxxer
+//!   (`LocalMaxxer/LocalMaxxer`), and Colibri (`JustVugg/colibri`) MoE/hybrid GGUF packs
+//!   are permitted for download in Desktop Mode. Arbitrary Hugging Face repos remain
+//!   available in `--mode server`.
 //! - **Cross-platform detection**: Probes CPU cores, total/available RAM, free storage at
 //!   the model cache directory, and NVIDIA/Apple/AMD/Intel GPUs (deduplicated with any
 //!   explicitly probed CUDA/WGPU devices).
@@ -37,6 +38,10 @@ pub enum CatalogOrigin {
     Strata,
     LocalMaxxer,
     StrataAndLocalMaxxer,
+    Colibri,
+    StrataAndColibri,
+    LocalMaxxerAndColibri,
+    StrataLocalMaxxerAndColibri,
 }
 
 impl fmt::Display for CatalogOrigin {
@@ -45,6 +50,10 @@ impl fmt::Display for CatalogOrigin {
             Self::Strata => f.write_str("Strata"),
             Self::LocalMaxxer => f.write_str("LocalMaxxer"),
             Self::StrataAndLocalMaxxer => f.write_str("Strata + LocalMaxxer"),
+            Self::Colibri => f.write_str("Colibri"),
+            Self::StrataAndColibri => f.write_str("Strata + Colibri"),
+            Self::LocalMaxxerAndColibri => f.write_str("LocalMaxxer + Colibri"),
+            Self::StrataLocalMaxxerAndColibri => f.write_str("Strata + LocalMaxxer + Colibri"),
         }
     }
 }
@@ -99,7 +108,7 @@ pub struct DesktopModel {
     pub summary: &'static str,
 }
 
-/// Strict Strata & LocalMaxxer curated Desktop Mode model catalog.
+/// Strict Strata, LocalMaxxer & Colibri curated Desktop Mode model catalog.
 pub const DESKTOP_MODELS: &[DesktopModel] = &[
     // 1. LFM2.5-8B-A1B (LocalMaxxer 8 GB RAM / 4 GB VRAM entry tier)
     DesktopModel {
@@ -148,13 +157,13 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         ],
         summary: "LocalMaxxer 8 GB RAM / 4 GB VRAM entry tier — ultra-fast ~150 tok/s coding and chat",
     },
-    // 2. Inkling 2 Mini (Strata 4–24 GiB GPU)
+    // 2. Inkling 2 Mini (Strata & Colibri 4–24 GiB GPU)
     DesktopModel {
         id: "inkling-2-mini",
         aliases: &["inkling2-mini", "inkling-2", "inkling"],
-        label: "Inkling 2 Mini (Strata MoE)",
+        label: "Inkling 2 Mini (Strata & Colibri MoE)",
         family: "inkling",
-        origin: CatalogOrigin::Strata,
+        origin: CatalogOrigin::StrataAndColibri,
         params_label: "Mini MoE",
         active_params_b: 2.5,
         min_vram_gb: 4,
@@ -217,13 +226,13 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         ],
         summary: "Strata 4–24 GiB GPU sweet-spot assistant with SQ-10/15/20, GSQ-RCO IQ3_S, and UD-Q4_K_XL packs",
     },
-    // 3. Qwen4-35B-A3B (Strata & LocalMaxxer flagship — 100 tok/s on 8 GB GPU / 16 GB+ Mac)
+    // 3. Qwen4-35B-A3B (Strata, LocalMaxxer & Colibri flagship — 100 tok/s on 8 GB GPU / 16 GB+ Mac)
     DesktopModel {
         id: "qwen4-35b-a3b",
         aliases: &["qwen4-35b", "qwen4"],
-        label: "Qwen4-35B-A3B (Strata & LocalMaxxer Flagship)",
+        label: "Qwen4-35B-A3B (Strata, LocalMaxxer & Colibri Flagship)",
         family: "qwen4",
-        origin: CatalogOrigin::StrataAndLocalMaxxer,
+        origin: CatalogOrigin::StrataLocalMaxxerAndColibri,
         params_label: "35B (3B active)",
         active_params_b: 3.0,
         min_vram_gb: 6,
@@ -378,13 +387,13 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         ],
         summary: "1M-context multimodal reasoning flagship with lossless DFlash-2 speculative & Vision sidecars",
     },
-    // 5a. Qwen3.6-35B-A3B (Strata)
+    // 5a. Qwen3.6-35B-A3B (Strata & Colibri)
     DesktopModel {
         id: "qwen3.6-35b-a3b",
         aliases: &["qwen3.6-35b", "qwen3.6"],
-        label: "Qwen3.6-35B-A3B (Strata Coding/Agent MoE)",
+        label: "Qwen3.6-35B-A3B (Strata & Colibri Coding/Agent MoE)",
         family: "qwen3",
-        origin: CatalogOrigin::Strata,
+        origin: CatalogOrigin::StrataAndColibri,
         params_label: "35B (3B active)",
         active_params_b: 3.0,
         min_vram_gb: 8,
@@ -481,13 +490,13 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         ],
         summary: "Strata Ornith 1.5 35B-A3B MoE tuned for coding and structured problem solving",
     },
-    // 6. Qwen3.8-Flash-Next (+ Coder) (Strata)
+    // 6. Qwen3.8-Flash-Next (+ Coder) (Strata & Colibri)
     DesktopModel {
         id: "qwen3.8-flash-next",
         aliases: &["qwen3.8-flash", "qwen3.8-coder", "qwen3.8"],
         label: "Qwen3.8-Flash-Next (+ Coder)",
         family: "qwen3",
-        origin: CatalogOrigin::Strata,
+        origin: CatalogOrigin::StrataAndColibri,
         params_label: "Flash-Next MoE",
         active_params_b: 4.0,
         min_vram_gb: 8,
@@ -702,13 +711,13 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         }],
         summary: "Strata Ling 3.2 Air SQ-96 (80.9 GiB) long-horizon coding and reasoning MoE",
     },
-    // 10. DeepSeek-V4.1-Flash-1214 (Strata & LocalMaxxer 700B+ MoE)
+    // 10. DeepSeek-V4.1-Flash-1214 (Strata, LocalMaxxer & Colibri 700B+ MoE)
     DesktopModel {
         id: "deepseek-v4.1-flash",
         aliases: &["deepseek-v4.1-flash-1214", "deepseek-v4.1", "deepseek-v4"],
         label: "DeepSeek-V4.1-Flash-1214 (700B+ Frontier MoE)",
         family: "deepseek",
-        origin: CatalogOrigin::StrataAndLocalMaxxer,
+        origin: CatalogOrigin::StrataLocalMaxxerAndColibri,
         params_label: "700B+ MoE",
         active_params_b: 14.0,
         min_vram_gb: 8,
@@ -717,7 +726,10 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         has_vision: false,
         has_speculative: false,
         macos_supported: false,
-        allowlisted_repos: &["ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"],
+        allowlisted_repos: &[
+            "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+            "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+        ],
         packs: &[
             ModelPack {
                 name: "IQ1_S",
@@ -746,8 +758,522 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_ram_gb: 64,
                 quality: 95,
             },
+            ModelPack {
+                name: "UD-IQ1_S",
+                repo: "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+                quant: "UD-IQ1_S",
+                size_gb: 217.0,
+                min_vram_gb: 12,
+                min_ram_gb: 64,
+                quality: 84,
+            },
+            ModelPack {
+                name: "UD-IQ1_M",
+                repo: "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+                quant: "UD-IQ1_M",
+                size_gb: 233.2,
+                min_vram_gb: 16,
+                min_ram_gb: 64,
+                quality: 90,
+            },
         ],
-        summary: "Strata & LocalMaxxer 700B+ MoE via GSQ-RCO (IQ1_S 96.7 GiB .. IQ2_XXS 129.3 GiB) with NVMe streaming",
+        summary:
+            "Strata, LocalMaxxer & Colibri 700B+ MoE via GSQ-RCO & Unsloth Dynamic (incl. Engram) with NVMe streaming",
+    },
+    // 11. Qwen3-Coder-30B-A3B-Instruct (Colibri coding MoE)
+    DesktopModel {
+        id: "qwen3-coder-30b-a3b",
+        aliases: &["qwen3-coder-30b", "qwen3-coder"],
+        label: "Qwen3-Coder-30B-A3B-Instruct (Colibri Coding MoE)",
+        family: "qwen3",
+        origin: CatalogOrigin::Colibri,
+        params_label: "30B (3B active)",
+        active_params_b: 3.0,
+        min_vram_gb: 8,
+        min_ram_gb: 24,
+        base_tps: 96.0,
+        has_vision: false,
+        has_speculative: false,
+        macos_supported: true,
+        allowlisted_repos: &["unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF"],
+        packs: &[
+            ModelPack {
+                name: "UD-Q4_K_XL",
+                repo: "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+                quant: "UD-Q4_K_XL",
+                size_gb: 16.5,
+                min_vram_gb: 8,
+                min_ram_gb: 24,
+                quality: 88,
+            },
+            ModelPack {
+                name: "Q4_K_M",
+                repo: "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+                quant: "Q4_K_M",
+                size_gb: 17.3,
+                min_vram_gb: 8,
+                min_ram_gb: 24,
+                quality: 90,
+            },
+            ModelPack {
+                name: "Q8_0",
+                repo: "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+                quant: "Q8_0",
+                size_gb: 30.3,
+                min_vram_gb: 16,
+                min_ram_gb: 40,
+                quality: 98,
+            },
+        ],
+        summary: "Colibri 30B-A3B agentic coding MoE (256K native context) via Unsloth GGUF",
+    },
+    // 12. Qwen3-Coder-Next (Colibri 80B-A3B coding MoE)
+    DesktopModel {
+        id: "qwen3-coder-next",
+        aliases: &["qwen3-coder-80b"],
+        label: "Qwen3-Coder-Next 80B-A3B (Colibri Coding MoE)",
+        family: "qwen3",
+        origin: CatalogOrigin::Colibri,
+        params_label: "80B (3B active)",
+        active_params_b: 3.0,
+        min_vram_gb: 8,
+        min_ram_gb: 24,
+        base_tps: 84.0,
+        has_vision: false,
+        has_speculative: false,
+        macos_supported: true,
+        allowlisted_repos: &["unsloth/Qwen3-Coder-Next-GGUF"],
+        packs: &[
+            ModelPack {
+                name: "UD-IQ3_XXS",
+                repo: "unsloth/Qwen3-Coder-Next-GGUF",
+                quant: "UD-IQ3_XXS",
+                size_gb: 26.5,
+                min_vram_gb: 8,
+                min_ram_gb: 24,
+                quality: 78,
+            },
+            ModelPack {
+                name: "UD-IQ4_XS",
+                repo: "unsloth/Qwen3-Coder-Next-GGUF",
+                quant: "UD-IQ4_XS",
+                size_gb: 35.8,
+                min_vram_gb: 8,
+                min_ram_gb: 32,
+                quality: 86,
+            },
+            ModelPack {
+                name: "Q4_K_M",
+                repo: "unsloth/Qwen3-Coder-Next-GGUF",
+                quant: "Q4_K_M",
+                size_gb: 45.2,
+                min_vram_gb: 12,
+                min_ram_gb: 32,
+                quality: 92,
+            },
+            ModelPack {
+                name: "UD-Q4_K_XL",
+                repo: "unsloth/Qwen3-Coder-Next-GGUF",
+                quant: "UD-Q4_K_XL",
+                size_gb: 46.2,
+                min_vram_gb: 12,
+                min_ram_gb: 32,
+                quality: 95,
+            },
+        ],
+        summary: "Colibri 80B-A3B 512-expert coding MoE (256K native context) via Unsloth Dynamic GGUF",
+    },
+    // 13. GLM-5.3-Flash (Colibri 320B-A18B multimodal MoE)
+    DesktopModel {
+        id: "glm-5.3-flash",
+        aliases: &["glm5.3-flash", "glm-5.3f"],
+        label: "GLM-5.3-Flash (Colibri 320B-A18B Multimodal MoE)",
+        family: "glm5",
+        origin: CatalogOrigin::Colibri,
+        params_label: "320B (18B active)",
+        active_params_b: 18.0,
+        min_vram_gb: 8,
+        min_ram_gb: 32,
+        base_tps: 32.0,
+        has_vision: true,
+        has_speculative: false,
+        macos_supported: true,
+        allowlisted_repos: &["unsloth/GLM-5.3-Flash-GGUF", "ggml-org/GLM-5.3-Flash-GGUF"],
+        packs: &[
+            ModelPack {
+                name: "UD-IQ1_S",
+                repo: "unsloth/GLM-5.3-Flash-GGUF",
+                quant: "UD-IQ1_S",
+                size_gb: 86.7,
+                min_vram_gb: 8,
+                min_ram_gb: 32,
+                quality: 76,
+            },
+            ModelPack {
+                name: "UD-IQ2_XXS",
+                repo: "unsloth/GLM-5.3-Flash-GGUF",
+                quant: "UD-IQ2_XXS",
+                size_gb: 94.8,
+                min_vram_gb: 12,
+                min_ram_gb: 32,
+                quality: 82,
+            },
+            ModelPack {
+                name: "UD-Q2_K_XL",
+                repo: "unsloth/GLM-5.3-Flash-GGUF",
+                quant: "UD-Q2_K_XL",
+                size_gb: 101.2,
+                min_vram_gb: 12,
+                min_ram_gb: 48,
+                quality: 86,
+            },
+            ModelPack {
+                name: "UD-Q4_K_XL",
+                repo: "unsloth/GLM-5.3-Flash-GGUF",
+                quant: "UD-Q4_K_XL",
+                size_gb: 186.0,
+                min_vram_gb: 16,
+                min_ram_gb: 64,
+                quality: 94,
+            },
+        ],
+        summary: "Colibri hybrid sparse/linear-attention multimodal MoE (mmproj vision sidecar) with NVMe streaming",
+    },
+    // 14. MiMo-V2.6-Flash (Colibri 309B-A15B omnimodal MoE)
+    DesktopModel {
+        id: "mimo-v2.6-flash",
+        aliases: &["mimo-v2.6", "mimo-flash"],
+        label: "MiMo-V2.6-Flash (Colibri 309B-A15B Omnimodal MoE)",
+        family: "mimo",
+        origin: CatalogOrigin::Colibri,
+        params_label: "309B (15B active)",
+        active_params_b: 15.0,
+        min_vram_gb: 12,
+        min_ram_gb: 32,
+        base_tps: 34.0,
+        has_vision: true,
+        has_speculative: false,
+        macos_supported: true,
+        allowlisted_repos: &["ggml-org/MiMo-V2.6-Flash-RL-GGUF", "ggml-org/MiMo-V2.6-Flash-MOPD-GGUF"],
+        packs: &[
+            ModelPack {
+                name: "Q2_K",
+                repo: "ggml-org/MiMo-V2.6-Flash-RL-GGUF",
+                quant: "Q2_K",
+                size_gb: 117.3,
+                min_vram_gb: 12,
+                min_ram_gb: 32,
+                quality: 80,
+            },
+            ModelPack {
+                name: "Q4_K_M",
+                repo: "ggml-org/MiMo-V2.6-Flash-RL-GGUF",
+                quant: "Q4_K_M",
+                size_gb: 172.3,
+                min_vram_gb: 16,
+                min_ram_gb: 64,
+                quality: 92,
+            },
+        ],
+        summary: "Colibri Xiaomi MiMo-V2.6-Flash omnimodal MoE (RL & MOPD GGUF) with NVMe expert streaming",
+    },
+    // 15. GLM-5.2 (Colibri 744B-A40B reasoning/coding MoE)
+    DesktopModel {
+        id: "glm-5.2",
+        aliases: &["glm5.2"],
+        label: "GLM-5.2 (Colibri 744B-A40B Frontier MoE)",
+        family: "glm5",
+        origin: CatalogOrigin::Colibri,
+        params_label: "744B (40B active)",
+        active_params_b: 40.0,
+        min_vram_gb: 12,
+        min_ram_gb: 48,
+        base_tps: 20.0,
+        has_vision: false,
+        has_speculative: false,
+        macos_supported: true,
+        allowlisted_repos: &["unsloth/GLM-5.2-GGUF"],
+        packs: &[
+            ModelPack {
+                name: "UD-IQ1_S",
+                repo: "unsloth/GLM-5.2-GGUF",
+                quant: "UD-IQ1_S",
+                size_gb: 202.1,
+                min_vram_gb: 12,
+                min_ram_gb: 48,
+                quality: 78,
+            },
+            ModelPack {
+                name: "UD-IQ1_M",
+                repo: "unsloth/GLM-5.2-GGUF",
+                quant: "UD-IQ1_M",
+                size_gb: 212.3,
+                min_vram_gb: 12,
+                min_ram_gb: 48,
+                quality: 82,
+            },
+            ModelPack {
+                name: "UD-IQ2_XXS",
+                repo: "unsloth/GLM-5.2-GGUF",
+                quant: "UD-IQ2_XXS",
+                size_gb: 221.7,
+                min_vram_gb: 16,
+                min_ram_gb: 64,
+                quality: 86,
+            },
+            ModelPack {
+                name: "UD-IQ2_M",
+                repo: "unsloth/GLM-5.2-GGUF",
+                quant: "UD-IQ2_M",
+                size_gb: 222.6,
+                min_vram_gb: 16,
+                min_ram_gb: 64,
+                quality: 89,
+            },
+        ],
+        summary: "Colibri 744B-A40B DSA sparse-attention MoE (1M context) via Unsloth Dynamic GGUF",
+    },
+    // 16. GLM-5.3 (Colibri 744B-A40B agentic MoE)
+    DesktopModel {
+        id: "glm-5.3",
+        aliases: &["glm5.3"],
+        label: "GLM-5.3 (Colibri 744B-A40B Agentic MoE)",
+        family: "glm5",
+        origin: CatalogOrigin::Colibri,
+        params_label: "744B (40B active)",
+        active_params_b: 40.0,
+        min_vram_gb: 12,
+        min_ram_gb: 48,
+        base_tps: 20.0,
+        has_vision: false,
+        has_speculative: false,
+        macos_supported: true,
+        allowlisted_repos: &["unsloth/GLM-5.3-GGUF"],
+        packs: &[
+            ModelPack {
+                name: "UD-IQ1_S",
+                repo: "unsloth/GLM-5.3-GGUF",
+                quant: "UD-IQ1_S",
+                size_gb: 202.1,
+                min_vram_gb: 12,
+                min_ram_gb: 48,
+                quality: 80,
+            },
+            ModelPack {
+                name: "UD-IQ1_M",
+                repo: "unsloth/GLM-5.3-GGUF",
+                quant: "UD-IQ1_M",
+                size_gb: 212.3,
+                min_vram_gb: 12,
+                min_ram_gb: 48,
+                quality: 84,
+            },
+            ModelPack {
+                name: "UD-IQ2_XXS",
+                repo: "unsloth/GLM-5.3-GGUF",
+                quant: "UD-IQ2_XXS",
+                size_gb: 221.7,
+                min_vram_gb: 16,
+                min_ram_gb: 64,
+                quality: 88,
+            },
+            ModelPack {
+                name: "UD-IQ2_M",
+                repo: "unsloth/GLM-5.3-GGUF",
+                quant: "UD-IQ2_M",
+                size_gb: 222.6,
+                min_vram_gb: 16,
+                min_ram_gb: 64,
+                quality: 91,
+            },
+        ],
+        summary: "Colibri 744B-A40B agentic & terminal-coding MoE (1M context) via Unsloth Dynamic GGUF",
+    },
+    // 17. Mistral Large 4 1T-A52B (Colibri frontier MoE)
+    DesktopModel {
+        id: "mistral-large-4-1t",
+        aliases: &["mistral-large-4", "le-chonk"],
+        label: "Mistral Large 4 1T-A52B (Colibri Frontier MoE)",
+        family: "mistral",
+        origin: CatalogOrigin::Colibri,
+        params_label: "1T (52B active)",
+        active_params_b: 52.0,
+        min_vram_gb: 16,
+        min_ram_gb: 64,
+        base_tps: 16.0,
+        has_vision: false,
+        has_speculative: false,
+        macos_supported: true,
+        allowlisted_repos: &["unsloth/Mistral-Large-4-1T-A52B-GGUF"],
+        packs: &[
+            ModelPack {
+                name: "UD-IQ1_S",
+                repo: "unsloth/Mistral-Large-4-1T-A52B-GGUF",
+                quant: "UD-IQ1_S",
+                size_gb: 217.0,
+                min_vram_gb: 16,
+                min_ram_gb: 64,
+                quality: 78,
+            },
+            ModelPack {
+                name: "UD-IQ1_M",
+                repo: "unsloth/Mistral-Large-4-1T-A52B-GGUF",
+                quant: "UD-IQ1_M",
+                size_gb: 242.1,
+                min_vram_gb: 16,
+                min_ram_gb: 64,
+                quality: 82,
+            },
+            ModelPack {
+                name: "UD-IQ2_XXS",
+                repo: "unsloth/Mistral-Large-4-1T-A52B-GGUF",
+                quant: "UD-IQ2_XXS",
+                size_gb: 281.3,
+                min_vram_gb: 16,
+                min_ram_gb: 96,
+                quality: 88,
+            },
+            ModelPack {
+                name: "UD-Q2_K_XL",
+                repo: "unsloth/Mistral-Large-4-1T-A52B-GGUF",
+                quant: "UD-Q2_K_XL",
+                size_gb: 352.0,
+                min_vram_gb: 24,
+                min_ram_gb: 128,
+                quality: 94,
+            },
+        ],
+        summary: "Colibri 1T-A52B frontier MoE via Unsloth Dynamic GGUF with hierarchical NVMe expert streaming",
+    },
+    // 18. MiMo-V2.6-Pro (Colibri 1.02T-A42B flagship MoE)
+    DesktopModel {
+        id: "mimo-v2.6-pro",
+        aliases: &["mimo-pro"],
+        label: "MiMo-V2.6-Pro (Colibri 1.02T-A42B MoE)",
+        family: "mimo",
+        origin: CatalogOrigin::Colibri,
+        params_label: "1.02T (42B active)",
+        active_params_b: 42.0,
+        min_vram_gb: 16,
+        min_ram_gb: 96,
+        base_tps: 16.0,
+        has_vision: false,
+        has_speculative: false,
+        macos_supported: true,
+        allowlisted_repos: &["ggml-org/MiMo-V2.6-Pro-RL-GGUF", "ggml-org/MiMo-V2.6-Pro-MOPD-GGUF"],
+        packs: &[ModelPack {
+            name: "Q2_K",
+            repo: "ggml-org/MiMo-V2.6-Pro-RL-GGUF",
+            quant: "Q2_K",
+            size_gb: 390.2,
+            min_vram_gb: 16,
+            min_ram_gb: 96,
+            quality: 88,
+        }],
+        summary: "Colibri Xiaomi MiMo-V2.6-Pro 1.02T-A42B frontier MoE (RL & MOPD GGUF) with NVMe streaming",
+    },
+    // 19. Kimi-K3 (Colibri 2.8T-A104B multimodal frontier MoE)
+    DesktopModel {
+        id: "kimi-k3",
+        aliases: &["kimi3"],
+        label: "Kimi-K3 (Colibri 2.8T-A104B Multimodal MoE)",
+        family: "kimi",
+        origin: CatalogOrigin::Colibri,
+        params_label: "2.8T (104B active)",
+        active_params_b: 104.0,
+        min_vram_gb: 24,
+        min_ram_gb: 128,
+        base_tps: 9.0,
+        has_vision: true,
+        has_speculative: false,
+        macos_supported: false,
+        allowlisted_repos: &["unsloth/Kimi-K3-GGUF"],
+        packs: &[
+            ModelPack {
+                name: "UD-IQ1_S",
+                repo: "unsloth/Kimi-K3-GGUF",
+                quant: "UD-IQ1_S",
+                size_gb: 553.2,
+                min_vram_gb: 24,
+                min_ram_gb: 128,
+                quality: 78,
+            },
+            ModelPack {
+                name: "UD-IQ1_M",
+                repo: "unsloth/Kimi-K3-GGUF",
+                quant: "UD-IQ1_M",
+                size_gb: 604.3,
+                min_vram_gb: 24,
+                min_ram_gb: 128,
+                quality: 83,
+            },
+            ModelPack {
+                name: "UD-IQ2_XXS",
+                repo: "unsloth/Kimi-K3-GGUF",
+                quant: "UD-IQ2_XXS",
+                size_gb: 662.3,
+                min_vram_gb: 24,
+                min_ram_gb: 192,
+                quality: 88,
+            },
+            ModelPack {
+                name: "UD-Q2_K_XL",
+                repo: "unsloth/Kimi-K3-GGUF",
+                quant: "UD-Q2_K_XL",
+                size_gb: 802.1,
+                min_vram_gb: 32,
+                min_ram_gb: 256,
+                quality: 94,
+            },
+        ],
+        summary: "Colibri Moonshot Kimi-K3 2.8T-A104B sparse-attention multimodal MoE via Unsloth Dynamic GGUF",
+    },
+    // 20. Kimi-K3.1-Pro (Colibri 2.8T-A104B multimodal frontier MoE)
+    DesktopModel {
+        id: "kimi-k3.1-pro",
+        aliases: &["kimi-k3.1", "kimi3.1-pro"],
+        label: "Kimi-K3.1-Pro (Colibri 2.8T-A104B Multimodal MoE)",
+        family: "kimi",
+        origin: CatalogOrigin::Colibri,
+        params_label: "2.8T (104B active)",
+        active_params_b: 104.0,
+        min_vram_gb: 24,
+        min_ram_gb: 128,
+        base_tps: 9.0,
+        has_vision: true,
+        has_speculative: false,
+        macos_supported: false,
+        allowlisted_repos: &["KarLexAI/Kimi-K3.1-Pro-GGUF"],
+        packs: &[
+            ModelPack {
+                name: "KLX-IQ1_S",
+                repo: "KarLexAI/Kimi-K3.1-Pro-GGUF",
+                quant: "KLX-IQ1_S",
+                size_gb: 552.0,
+                min_vram_gb: 24,
+                min_ram_gb: 128,
+                quality: 80,
+            },
+            ModelPack {
+                name: "KLX-IQ1_M",
+                repo: "KarLexAI/Kimi-K3.1-Pro-GGUF",
+                quant: "KLX-IQ1_M",
+                size_gb: 603.4,
+                min_vram_gb: 24,
+                min_ram_gb: 128,
+                quality: 85,
+            },
+            ModelPack {
+                name: "KLX-IQ2_XXS",
+                repo: "KarLexAI/Kimi-K3.1-Pro-GGUF",
+                quant: "KLX-IQ2_XXS",
+                size_gb: 661.1,
+                min_vram_gb: 24,
+                min_ram_gb: 192,
+                quality: 90,
+            },
+        ],
+        summary: "Colibri Moonshot Kimi-K3.1-Pro 2.8T-A104B multimodal MoE (KLX ultra-low-bit GGUF) for NVMe streaming",
     },
 ];
 
@@ -796,14 +1322,14 @@ fn extract_hf_repo(source: &str) -> Option<String> {
 /// Accepts either:
 /// - A curated catalog ID or alias (optionally with `:pack` / `:quant`, e.g. `qwen4-35b-a3b:Compact`), OR
 /// - A Hugging Face repo reference `<owner>/<repo>[@rev][:quant]` whose `<owner>/<repo>`
-///   matches (case-insensitively) one of the allowlisted Strata or LocalMaxxer repositories.
+///   matches (case-insensitively) one of the allowlisted Strata, LocalMaxxer, or Colibri repositories.
 ///
 /// Rejects any non-allowlisted Hugging Face repo with an actionable error.
 pub fn validate_desktop_source(source: &str) -> Result<&'static DesktopModel> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         bail!(
-            "Desktop Mode requires a model ID or allowlisted Strata/LocalMaxxer Hugging Face repo \
+            "Desktop Mode requires a model ID or allowlisted Strata/LocalMaxxer/Colibri Hugging Face repo \
              (run `tuerillm desktop models` to list curated models)"
         );
     }
@@ -827,8 +1353,8 @@ pub fn validate_desktop_source(source: &str) -> Result<&'static DesktopModel> {
 
     let ids: Vec<&str> = DESKTOP_MODELS.iter().map(|m| m.id).collect();
     bail!(
-        "Desktop Mode download blocked: {trimmed:?} is not in the curated Strata & LocalMaxxer allowlist. \
-         Desktop Mode only downloads verified Strata/LocalMaxxer models ({}). \
+        "Desktop Mode download blocked: {trimmed:?} is not in the curated Strata, LocalMaxxer & Colibri allowlist. \
+         Desktop Mode only downloads verified Strata/LocalMaxxer/Colibri models ({}). \
          Run `tuerillm desktop models` to inspect allowed models and fit tiers, or switch to Server Mode \
          (`--mode server` or `TLLM_MODE=server`) to pull arbitrary Hugging Face repositories.",
         ids.join(", ")
@@ -1601,7 +2127,7 @@ pub enum FitTier {
     OptimalVram,
     /// Hot layers/experts in VRAM + overflow experts in System RAM (Strata tiered approach).
     TieredRamVram,
-    /// Fits with VRAM + RAM + NVMe/SSD mmap streaming (LocalMaxxer Turbo / Strata low-RAM mode).
+    /// Fits with VRAM + RAM + NVMe/SSD mmap streaming (Colibri / LocalMaxxer Turbo / Strata low-RAM mode).
     SsdStreaming,
     /// Hardware could run the model, but there is not enough free disk space at `cache_dir`.
     InsufficientStorage,
@@ -1733,13 +2259,15 @@ fn classify_pack(hw: &DesktopHardware, model: &DesktopModel, pack: &ModelPack) -
         );
     }
 
-    // 3. SsdStreaming: LocalMaxxer Turbo / Strata low-RAM mmap NVMe streaming.
+    // 3. SsdStreaming: Colibri / LocalMaxxer Turbo / Strata low-RAM NVMe/SSD expert streaming.
+    let overflow_gb = (size_gb - (vram_gb + avail_ram_gb).min(size_gb)).max(0.0);
+    let ram_budget_gb = (avail_ram_gb - TIERED_OS_MARGIN_GB).max(0.0);
     (
         FitTier::SsdStreaming,
         (size_gb + TIERED_OS_MARGIN_GB) as f32,
         format!(
-            "runs via SSD/NVMe mmap streaming + {:.1} GiB GPU hot cache ({} {:.1} GiB, {:.1} GiB free disk)",
-            vram_gb, pack.name, size_gb, free_storage_gb
+            "runs via Colibri-style SSD/NVMe mmap streaming + {:.1} GiB GPU hot cache ({} {:.1} GiB, {:.1} GiB free disk; keep dense layers in {:.1} GiB RAM & stream ~{:.1} GiB cold experts from NVMe)",
+            vram_gb, pack.name, size_gb, free_storage_gb, ram_budget_gb, overflow_gb
         ),
     )
 }
@@ -2069,5 +2597,52 @@ mod tests {
         let hw = DesktopHardware::detect(&tmp, extra);
         assert!(hw.cpu_cores >= 1);
         assert_eq!(hw.gpus.iter().filter(|g| g.name.eq_ignore_ascii_case("test gpu")).count(), 1);
+    }
+
+    #[test]
+    fn colibri_origins_serde_and_unique_ids() {
+        let mut ids = std::collections::HashSet::new();
+        for m in DESKTOP_MODELS {
+            assert!(ids.insert(m.id), "duplicate desktop model id: {}", m.id);
+        }
+
+        // Backwards-compatible snake_case serde for existing variants + new Colibri variants.
+        for (variant, expected_json, expected_display) in [
+            (CatalogOrigin::Strata, "\"strata\"", "Strata"),
+            (CatalogOrigin::LocalMaxxer, "\"local_maxxer\"", "LocalMaxxer"),
+            (CatalogOrigin::StrataAndLocalMaxxer, "\"strata_and_local_maxxer\"", "Strata + LocalMaxxer"),
+            (CatalogOrigin::Colibri, "\"colibri\"", "Colibri"),
+            (CatalogOrigin::StrataAndColibri, "\"strata_and_colibri\"", "Strata + Colibri"),
+            (CatalogOrigin::LocalMaxxerAndColibri, "\"local_maxxer_and_colibri\"", "LocalMaxxer + Colibri"),
+            (
+                CatalogOrigin::StrataLocalMaxxerAndColibri,
+                "\"strata_local_maxxer_and_colibri\"",
+                "Strata + LocalMaxxer + Colibri",
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
+            assert_eq!(serde_json::from_str::<CatalogOrigin>(expected_json).unwrap(), variant);
+            assert_eq!(variant.to_string(), expected_display);
+        }
+
+        // Verify shared models and newly added Colibri frontier models are registered.
+        assert_eq!(find_desktop_model("qwen4-35b-a3b").unwrap().origin, CatalogOrigin::StrataLocalMaxxerAndColibri);
+        assert_eq!(
+            find_desktop_model("deepseek-v4.1-flash").unwrap().origin,
+            CatalogOrigin::StrataLocalMaxxerAndColibri
+        );
+        assert_eq!(find_desktop_model("glm-5.3-flash").unwrap().origin, CatalogOrigin::Colibri);
+        assert_eq!(find_desktop_model("mimo-v2.6-flash").unwrap().origin, CatalogOrigin::Colibri);
+        assert_eq!(find_desktop_model("kimi-k3").unwrap().origin, CatalogOrigin::Colibri);
+        assert_eq!(find_desktop_model("qwen3-coder-next").unwrap().origin, CatalogOrigin::Colibri);
+    }
+
+    #[test]
+    fn ssd_streaming_reason_includes_colibri_guidance() {
+        let hw = hw_24gb_gpu_64gb_ram();
+        let ds = assess_fit(&hw, find_desktop_model("deepseek-v4.1-flash").unwrap());
+        assert_eq!(ds.tier, FitTier::SsdStreaming);
+        assert!(ds.reason.contains("Colibri-style SSD/NVMe mmap streaming"));
+        assert!(ds.reason.contains("cold experts from NVMe"));
     }
 }

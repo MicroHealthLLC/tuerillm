@@ -18,7 +18,7 @@ Switch instantaneously between **Server Mode** and **Desktop Mode** via CLI flag
 |---|---|---|
 | **Target** | Multi-user datacenter & team serving (vLLM replacement) | Local developer workstation / laptop (native local runtime for **TueriDev**) |
 | **UX** | CLI, TOML/env config, interactive TUI Control Center | TUI-only local workstation + zero-flag CLI (`tuerillm desktop`) |
-| **Hugging Face Downloads** | **Unrestricted** — pull any GGUF, Safetensors, or ONNX repo | **Strict curated allowlist** — only verified **Strata** & **LocalMaxxer** desktop models |
+| **Hugging Face Downloads** | **Unrestricted** — pull any GGUF, Safetensors, or ONNX repo | **Strict curated allowlist** — only verified **Strata**, **LocalMaxxer** & **Colibri** desktop models |
 | **Hardware & Memory** | Multi-GPU TP / DP / EP / PP, Paged KV (`FP16`/`BF16`/`FP8`), CUDA graphs | Auto-detects CPU, RAM, VRAM/unified memory & disk; tiered **VRAM → RAM → SSD** placement |
 | **Default Port & APIs** | `0.0.0.0:8080` — OpenAI/vLLM `/v1/*`, MCP `/mcp`, Prometheus `/metrics` | `127.0.0.1:8080` — native OpenAI `/v1/*`, MCP `/mcp`, `/healthz` |
 | **Security** | Optional `sha256:` API keys, RBAC/model ACLs, RPM/TPM/daily quotas, native HTTPS/TLS (`--tls-self-signed`), SSRF guards | Localhost (`127.0.0.1:8080`) zero-key developer workflow by default |
@@ -48,9 +48,9 @@ Measured on our production multi-GPU cluster (same models, prompts, and concurre
 
 ---
 
-## Desktop Mode (Strata + LocalMaxxer Approach for TueriDev)
+## Desktop Mode (Strata + LocalMaxxer + Colibri Approach for TueriDev)
 
-Desktop Mode turns TueriLLM into a fast, TUI-driven local model runtime for laptops and workstations — borrowing the **Strata** (`Niko1221/Strata`) and **LocalMaxxer** (`LocalMaxxer/LocalMaxxer`) tiered **VRAM → Host RAM → NVMe/SSD** execution strategy so large sparse MoE models run smoothly even on 4–16 GB GPUs and 8–64 GB laptops without OOMs.
+Desktop Mode turns TueriLLM into a fast, TUI-driven local model runtime for laptops and workstations — borrowing the **Strata** (`Niko1221/Strata`), **LocalMaxxer** (`LocalMaxxer/LocalMaxxer`), and **Colibri** (`JustVugg/colibri`) hierarchical **VRAM → Host RAM → NVMe/SSD** execution strategy so large sparse MoE models run smoothly even on 4–24 GB GPUs and 8–64+ GB workstations without OOMs, across **Apple Silicon (Metal)**, **AMD Radeon (Vulkan/DX12)**, **Intel Arc & iGPU (Vulkan/DX12)**, and **NVIDIA (CUDA/WGPU)**.
 
 ### Cross-Platform GPU, iGPU & CPU Support
 
@@ -75,21 +75,31 @@ tuerillm serve --mode desktop qwen4-35b-a3b
 
 ### Curated Desktop Mode Model Catalog (Strict Allowlist)
 
-> **Download Policy:** In **Desktop Mode**, Hugging Face downloads (`pull`, `serve`, `run`, and TUI downloads) are strictly restricted to the verified **Strata** and **LocalMaxxer** models below to guarantee predictable fit, speed, and quality on consumer hardware. Switch to **Server Mode** (`--mode server`) at any time to pull any Hugging Face repository.
+> **Download Policy:** In **Desktop Mode**, Hugging Face downloads (`pull`, `serve`, `run`, and TUI downloads) are strictly restricted to the verified **Strata**, **LocalMaxxer**, and **Colibri** models below to guarantee predictable fit, speed, and quality on consumer hardware. Switch to **Server Mode** (`--mode server`) at any time to pull any Hugging Face repository.
 
 | # | Model ID | Model & Family | Origin | Params (Active) | Min VRAM | Min RAM | Pack Sizes / Highlights |
 |---:|---|---|---|---|---:|---:|---|
 | 1 | `lfm2.5-8b-a1b` | **LFM2.5-8B-A1B** | LocalMaxxer | 8B (1B active) | 4 GiB | 8 GiB | `5.2–8.5 GiB` (`Q4_K_M`, `UD-Q4_K_XL`, `Q8_0`) — ~150 tok/s entry tier |
-| 2 | `inkling-2-mini` | **Inkling 2 Mini** | Strata | Mini MoE (2.5B) | 4 GiB | 12 GiB | `10.5–19.4 GiB` (`SQ-10/15/20`, GSQ-RCO `IQ3_S`, `UD-Q4_K_XL`) |
-| 3 | `qwen4-35b-a3b` | **Qwen4-35B-A3B** | Strata + LocalMaxxer | 35B (3B active) | 6 GiB | 16 GiB | `11.5–28.1 GiB` (`Compact`/`Balanced`/`Ultra`, `UD-IQ3/IQ4/Q4_K_XL`) — ~100 tok/s flagship |
+| 2 | `inkling-2-mini` | **Inkling 2 Mini** | Strata + Colibri | Mini MoE (2.5B) | 4 GiB | 12 GiB | `10.5–19.4 GiB` (`SQ-10/15/20`, GSQ-RCO `IQ3_S`, `UD-Q4_K_XL`) |
+| 3 | `qwen4-35b-a3b` | **Qwen4-35B-A3B** | Strata + LocalMaxxer + Colibri | 35B (3B active) | 6 GiB | 16 GiB | `11.5–28.1 GiB` (`Compact`/`Balanced`/`Ultra`, `UD-IQ3/IQ4/Q4_K_XL`) — ~100 tok/s flagship |
 | 4 | `muse-glimmer-1.5-30b` | **Meta Muse-Glimmer 1.5 30B** | Strata | 30B MoE (3B) | 6 GiB | 16 GiB | `10.2–34.0 GiB` (GSQ-RCO `IQ2/IQ3`, `UD-Q4_K_XL`, `Q8_0`) + DFlash-2 & Vision |
-| 5 | `qwen3.6-35b-a3b` | **Qwen3.6-35B-A3B** | Strata | 35B (3B active) | 8 GiB | 16 GiB | `21.5–37.5 GiB` (`UD-Q4_K_XL`, `UD-Q6_K_XL`, `Q8_0`) |
+| 5 | `qwen3.6-35b-a3b` | **Qwen3.6-35B-A3B** | Strata + Colibri | 35B (3B active) | 8 GiB | 16 GiB | `21.5–37.5 GiB` (`UD-Q4_K_XL`, `UD-Q6_K_XL`, `Q8_0`) |
 | 6 | `ornith-1.5-35b-a3b` | **Ornith-1.5-35B-A3B** | Strata | 35B (3B active) | 8 GiB | 16 GiB | `21.0–37.0 GiB` (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`) |
-| 7 | `qwen3.8-flash-next` | **Qwen3.8-Flash-Next (+ Coder)** | Strata | Flash-Next MoE (4B) | 8 GiB | 16 GiB | `29.6–54.8 GiB` (GSQ-RCO `Coder-IQ1_M`/`Q2_0`/`IQ2_XS`/`IQ3_*`, Gyro, `UD-Q4_K_XL`) |
+| 7 | `qwen3.8-flash-next` | **Qwen3.8-Flash-Next (+ Coder)** | Strata + Colibri | Flash-Next MoE (4B) | 8 GiB | 16 GiB | `29.6–54.8 GiB` (GSQ-RCO `Coder-IQ1_M`/`Q2_0`/`IQ2_XS`/`IQ3_*`, Gyro, `UD-Q4_K_XL`) |
 | 8 | `nemochonk-nano-95b` | **Mistral 5 NemoChonk Nano 95B-A7B** | Strata | 95B (7B active) | 8 GiB | 16 GiB | `35.5–58.0 GiB` (`Compact`/`Ultra`, `UD-Q4_K_XL`, `UD-Q8_K_XL`) + MTP & Vision |
 | 9 | `hy4-flash` | **Tencent Hy4-Flash** | Strata | Large MoE (8B) | 12 GiB | 32 GiB | `64.0–128.0 GiB` (`SQ-64`, `SQ-96`, `SQ-128`) |
 | 10 | `ling-3.2-air` | **Ling 3.2 Air** | Strata | Air MoE (9B) | 12 GiB | 32 GiB | `80.9 GiB` (`SQ-96`) long-horizon coding & reasoning |
-| 11 | `deepseek-v4.1-flash` | **DeepSeek-V4.1-Flash-1214** | Strata + LocalMaxxer | 700B+ MoE (14B) | 8 GiB | 32 GiB | `96.7–129.3 GiB` (GSQ-RCO `IQ1_S`/`IQ1_M`/`IQ2_XXS`, NVMe streaming; Linux/Windows) |
+| 11 | `deepseek-v4.1-flash` | **DeepSeek-V4.1-Flash-1214** | Strata + LocalMaxxer + Colibri | 700B+ MoE (14B) | 8 GiB | 32 GiB | `96.7–233.2 GiB` (GSQ-RCO `IQ1_S`/`IQ1_M`/`IQ2_XXS`, Unsloth `UD-IQ1_S`/`M` w/ Engram; NVMe streaming) |
+| 12 | `qwen3-coder-30b-a3b` | **Qwen3-Coder-30B-A3B-Instruct** | Colibri | 30B (3B active) | 8 GiB | 24 GiB | `16.5–30.3 GiB` (`UD-Q4_K_XL`, `Q4_K_M`, `Q8_0`) — 256K coding MoE |
+| 13 | `qwen3-coder-next` | **Qwen3-Coder-Next** | Colibri | 80B (3B active) | 8 GiB | 24 GiB | `26.5–46.2 GiB` (`UD-IQ3_XXS`, `UD-IQ4_XS`, `Q4_K_M`, `UD-Q4_K_XL`) |
+| 14 | `glm-5.3-flash` | **GLM-5.3-Flash** | Colibri | 320B (18B active) | 8 GiB | 32 GiB | `86.7–186.0 GiB` (`UD-IQ1_S`/`IQ2_XXS`/`Q2_K_XL`/`Q4_K_XL`) + Vision `mmproj` |
+| 15 | `mimo-v2.6-flash` | **MiMo-V2.6-Flash** | Colibri | 309B (15B active) | 12 GiB | 32 GiB | `117.3–172.3 GiB` (`Q2_K`, `Q4_K_M`, RL & MOPD) omnimodal MoE |
+| 16 | `glm-5.2` | **GLM-5.2** | Colibri | 744B (40B active) | 12 GiB | 48 GiB | `202.1–222.6 GiB` (`UD-IQ1_S`/`IQ1_M`/`IQ2_XXS`/`IQ2_M`) — 1M context |
+| 17 | `glm-5.3` | **GLM-5.3** | Colibri | 744B (40B active) | 12 GiB | 48 GiB | `202.1–222.6 GiB` (`UD-IQ1_S`/`IQ1_M`/`IQ2_XXS`/`IQ2_M`) — agentic MoE |
+| 18 | `mistral-large-4-1t` | **Mistral Large 4 1T-A52B** | Colibri | 1T (52B active) | 16 GiB | 64 GiB | `217.0–352.0 GiB` (`UD-IQ1_S`/`IQ1_M`/`IQ2_XXS`/`Q2_K_XL`) |
+| 19 | `mimo-v2.6-pro` | **MiMo-V2.6-Pro** | Colibri | 1.02T (42B active) | 16 GiB | 96 GiB | `390.2 GiB` (`Q2_K`, RL & MOPD) frontier MoE |
+| 20 | `kimi-k3` | **Kimi-K3** | Colibri | 2.8T (104B active) | 24 GiB | 128 GiB | `553.2–802.1 GiB` (`UD-IQ1_S`/`IQ1_M`/`IQ2_XXS`/`Q2_K_XL`) multimodal MoE |
+| 21 | `kimi-k3.1-pro` | **Kimi-K3.1-Pro** | Colibri | 2.8T (104B active) | 24 GiB | 128 GiB | `552.0–661.1 GiB` (`KLX-IQ1_S`/`IQ1_M`/`IQ2_XXS`) multimodal MoE |
 
 ### Native Local API for TueriDev (`127.0.0.1:8080`)
 
@@ -274,7 +284,7 @@ See [docs/DEPLOY.md](docs/DEPLOY.md) and [docs/MODELS.md](docs/MODELS.md).
 | Crate | Purpose |
 |---|---|
 | `tllm-gguf` | Zero-copy mmap GGUF reader; split files; remote header-only views |
-| `tllm-core` | Config, `RunMode` (Server/Desktop), Strata/LocalMaxxer catalog & hardware fit planner, GPU matrix, planner, paged KV + prefix cache, scheduler, sampler, tokenizers, chat templates, tool-call parsers, grammar engine, engine loop |
+| `tllm-core` | Config, `RunMode` (Server/Desktop), Strata/LocalMaxxer/Colibri catalog & hardware fit planner, GPU matrix, planner, paged KV + prefix cache, scheduler, sampler, tokenizers, chat templates, tool-call parsers, grammar engine, engine loop |
 | `tllm-hub` | Resumable SHA-256 Hugging Face resolver & puller (GGUF, Safetensors, ONNX, companion sidecars) |
 | `tllm-kernels` | Pure-Rust `no_std` CUDA PTX GPU kernels (`sm_75`–`sm_120`) + CPU golden test harness |
 | `tllm-cuda` | Runtime-loaded NVIDIA `libcuda` driver layer, multi-bit GGUF & frontier backends, multi-GPU TP/EP/DP |
@@ -291,4 +301,4 @@ See [docs/DEPLOY.md](docs/DEPLOY.md) and [docs/MODELS.md](docs/MODELS.md).
 
 Licensed under **Apache-2.0**. See [LICENSE](LICENSE).
 
-Ideas and techniques are inspired by [Strata](https://github.com/Niko1221/Strata), [LocalMaxxer](https://github.com/LocalMaxxer/LocalMaxxer), vLLM, mistral.rs, candle, Unsloth, Marlin, and llama.cpp/ggml; see [THIRD_PARTY.md](THIRD_PARTY.md). Model weights retain their respective licenses.
+Ideas and techniques are inspired by [Strata](https://github.com/Niko1221/Strata), [LocalMaxxer](https://github.com/LocalMaxxer/LocalMaxxer), [Colibri](https://github.com/JustVugg/colibri), vLLM, mistral.rs, candle, Unsloth, Marlin, and llama.cpp/ggml; see [THIRD_PARTY.md](THIRD_PARTY.md). Model weights retain their respective licenses.
