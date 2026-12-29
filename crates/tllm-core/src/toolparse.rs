@@ -24,13 +24,26 @@ pub trait OutputParser: Send {
 }
 
 pub fn parser_for(arch: &crate::arch::Arch, tools: Option<&Value>) -> Box<dyn OutputParser> {
+    parser_for_prompt(arch, tools, false)
+}
+
+/// Like [`parser_for`], told whether the rendered prompt already ended inside an open `<think>` block
+/// (Qwen3.x / Nemotron-H templates end the generation prompt with `<think>`), so the model's first
+/// tokens are reasoning that is closed by a bare `</think>`.
+pub fn parser_for_prompt(arch: &crate::arch::Arch, tools: Option<&Value>, think_open: bool) -> Box<dyn OutputParser> {
     match arch {
         crate::arch::Arch::MuseGlimmer => Box::new(GlimmerParser::new(tools.cloned())),
         crate::arch::Arch::Gemma4 | crate::arch::Arch::Gemma => Box::new(GemmaParser::new(tools.cloned())),
         crate::arch::Arch::NemoChonk => Box::new(MistralParser::default()),
         crate::arch::Arch::Inkling2 => Box::new(InklingParser::default()),
-        _ => Box::new(HermesQwenParser::default()),
+        _ => Box::new(HermesQwenParser::new(tools.cloned(), think_open)),
     }
+}
+
+/// True when `prompt_tail` (the decoded end of the rendered prompt) leaves a `<think>` block open.
+pub fn prompt_opens_think(prompt_tail: &str) -> bool {
+    let t = prompt_tail.trim_end();
+    t.ends_with(HQ_THINK)
 }
 
 fn call_id() -> String {
@@ -842,6 +855,7 @@ fn strip_quotes(s: &str) -> String {
 
 #[derive(Default)]
 pub struct HermesQwenParser {
+    tools: Option<Value>,
     buf: String,
     in_think: Option<&'static str>, // closing tag `</think>` or `[/THINK]`
     in_mistral_tool: bool,
@@ -856,6 +870,77 @@ const HQ_CALL_CLOSE: &str = "</tool_call>";
 const HQ_PYTAG: &str = "<|python_tag|>";
 
 impl HermesQwenParser {
+    pub fn new(tools: Option<Value>, think_open: bool) -> Self {
+        Self { tools, in_think: think_open.then_some(HQ_END_THINK), ..Self::default() }
+    }
+
+    /// JSON schema `type` of parameter `param` of function `func` from the request's `tools`.
+    fn param_type(&self, func: &str, param: &str) -> Option<String> {
+        let tools = self.tools.as_ref()?.as_array()?;
+        for t in tools {
+            let f = t.get("function").unwrap_or(t);
+            if f.get("name").and_then(Value::as_str) == Some(func) {
+                let ty = f.get("parameters")?.get("properties")?.get(param)?.get("type")?;
+                return Some(match ty {
+                    Value::String(s) => s.clone(),
+                    Value::Array(a) => a.iter().filter_map(Value::as_str).find(|s| *s != "null")?.to_string(),
+                    _ => return None,
+                });
+            }
+        }
+        None
+    }
+
+    /// Qwen3-Coder / Nemotron-H XML call: `<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>`.
+    fn emit_xml_tool(&mut self, raw: &str, out: &mut Vec<Delta>) -> bool {
+        let Some(fpos) = raw.find("<function=") else { return false };
+        let rest = &raw[fpos + "<function=".len()..];
+        let Some(gt) = rest.find('>') else { return false };
+        let name = rest[..gt].trim().to_string();
+        if name.is_empty() {
+            return false;
+        }
+        let mut body = &rest[gt + 1..];
+        let mut args = Map::new();
+        while let Some(pp) = body.find("<parameter=") {
+            let after = &body[pp + "<parameter=".len()..];
+            let Some(pgt) = after.find('>') else { break };
+            let key = after[..pgt].trim().to_string();
+            let val_src = &after[pgt + 1..];
+            let (val, next) = match val_src.find("</parameter>") {
+                Some(e) => (&val_src[..e], &val_src[e + "</parameter>".len()..]),
+                None => (val_src.trim_end_matches("</function>"), ""),
+            };
+            let val = val.strip_prefix('\n').unwrap_or(val);
+            let val = val.strip_suffix('\n').unwrap_or(val);
+            let json_val = match self.param_type(&name, &key).as_deref() {
+                Some("string") => Value::String(val.to_string()),
+                Some(_) => serde_json::from_str::<Value>(val.trim()).unwrap_or_else(|_| Value::String(val.to_string())),
+                None => {
+                    let t = val.trim();
+                    match serde_json::from_str::<Value>(t) {
+                        Ok(v @ (Value::Object(_) | Value::Array(_) | Value::Bool(_) | Value::Number(_))) => v,
+                        _ => Value::String(val.to_string()),
+                    }
+                }
+            };
+            args.insert(key, json_val);
+            body = next;
+        }
+        out.push(Delta::ToolCall {
+            index: self.calls,
+            id: call_id(),
+            name,
+            arguments: Value::Object(args).to_string(),
+        });
+        self.calls += 1;
+        true
+    }
+
+    fn emit_tool(&mut self, raw: &str, out: &mut Vec<Delta>) -> bool {
+        self.emit_json_tool(raw, out) || self.emit_xml_tool(raw, out)
+    }
+
     fn emit_json_tool(&mut self, raw: &str, out: &mut Vec<Delta>) -> bool {
         let trimmed = raw.trim();
         let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
@@ -959,13 +1044,13 @@ impl HermesQwenParser {
                             let body_start = p + m.len();
                             if let Some(rel_end) = self.buf[body_start..].find(HQ_CALL_CLOSE) {
                                 let body = self.buf[body_start..body_start + rel_end].to_string();
-                                let _ = self.emit_json_tool(&body, out);
+                                let _ = self.emit_tool(&body, out);
                                 self.buf.drain(..body_start + rel_end + HQ_CALL_CLOSE.len());
                             } else {
                                 self.buf.drain(..p);
                                 if eof {
                                     let body = self.buf[m.len()..].to_string();
-                                    let _ = self.emit_json_tool(&body, out);
+                                    let _ = self.emit_tool(&body, out);
                                     self.buf.clear();
                                 }
                                 return;
@@ -1172,5 +1257,24 @@ mod tests {
             assert!(c.trim().is_empty(), "content {c:?} chunk={chunk}");
             assert_eq!(t, vec![("get_weather".into(), json!({"city": "Oslo"}))], "chunk={chunk}");
         }
+    }
+
+    #[test]
+    fn nemotron_h_open_think_and_xml_tool_call_any_chunking() {
+        // Generation prompt ends with `<think>`; reasoning closes with a bare `</think>`; calls use the
+        // Qwen3-Coder XML layout from the Nemotron-H chat template.
+        let tools = json!([{"type":"function","function":{"name":"get_weather",
+            "parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}}]);
+        let s = "Need the weather.\n</think>\n\nChecking.\n<tool_call>\n<function=get_weather>\n<parameter=city>\n007\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
+        for chunk in [1, 3, 7, 200] {
+            let mut p = parser_for_prompt(&crate::arch::Arch::NemotronH, Some(&tools), true);
+            let (c, r, t) = collapse(feed(p.as_mut(), s, chunk));
+            assert_eq!(r.trim(), "Need the weather.", "chunk={chunk}");
+            assert_eq!(c.trim(), "Checking.", "chunk={chunk}");
+            assert_eq!(t, vec![("get_weather".into(), json!({"city": "007", "days": 3}))], "chunk={chunk}");
+        }
+        assert!(prompt_opens_think("<|im_start|>assistant\n<think>"));
+        assert!(prompt_opens_think("<|im_start|>assistant\n<think>\n"));
+        assert!(!prompt_opens_think("<|im_start|>assistant\n<think></think>"));
     }
 }

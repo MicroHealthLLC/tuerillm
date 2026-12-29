@@ -30,7 +30,9 @@ impl ChatTemplate {
             Err(Error::new(ErrorKind::InvalidOperation, msg))
         });
         env.add_function("strftime_now", |fmt: String| -> String { strftime_now(&fmt) });
-        env.set_trim_blocks(false);
+        // HF `apply_chat_template` compiles with `trim_blocks=True, lstrip_blocks=True`; templates are written for it.
+        env.set_trim_blocks(true);
+        env.set_lstrip_blocks(true);
         // HF's `{% generation %}…{% endgeneration %}` only marks assistant spans for
         // training masks; it has no effect on rendering, so drop the tags.
         let tags = fancy_regex::Regex::new(r"\{%-?\s*(end)?generation\s*-?%\}").expect("static regex");
@@ -178,6 +180,47 @@ mod tests {
             )
             .unwrap();
         assert_eq!(plain, "<|im_start|>system\nS<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n");
+    }
+
+    /// Nemotron-Labs-Cascade-3 (Nemotron-H) ChatML template: thinking vs instruct generation prompts,
+    /// Qwen3-Coder XML tool schema/calls, and tool responses.
+    #[test]
+    fn nemotron_h_template_renders_think_modes_tools_and_calls() {
+        let src = include_str!("../tests/data/nemotron_h_chat_template.jinja");
+        let t = ChatTemplate::new(src, "<s>", "<|im_end|>").unwrap();
+        let tools = json!([{"type": "function", "function": {"name": "get_weather", "description": "Weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City"}}, "required": ["city"]}}}]);
+        let msgs = json!([
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Weather in Oslo?"},
+            {"role": "assistant", "content": "", "reasoning_content": "Need a tool.",
+             "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Oslo\"}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "4C"}
+        ]);
+        let out = t
+            .render(&msgs, &RenderOptions { add_generation_prompt: true, tools: Some(tools), ..Default::default() })
+            .unwrap();
+        assert!(out.starts_with("<|im_start|>system\nBe brief.\n\n# Tools\n"), "{out}");
+        assert!(out.contains("<function>\n<name>get_weather</name>"), "{out}");
+        assert!(out.contains("<required>[\"city\"]</required>"), "{out}");
+        assert!(
+            out.contains("<|im_start|>assistant\n<think>Need a tool.</think>\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>\n<|im_end|>\n"),
+            "{out}"
+        );
+        assert!(out.contains("<|im_start|>tool\n<tool_response>\n4C\n</tool_response>\n<|im_end|>\n"), "{out}");
+        assert!(out.ends_with("<|im_start|>assistant\n<think>"), "{out}");
+        let mut extra = serde_json::Map::new();
+        extra.insert("enable_thinking".into(), json!(false));
+        let plain = t
+            .render(
+                &json!([{"role": "user", "content": "hi"}]),
+                &RenderOptions { add_generation_prompt: true, extra, ..Default::default() },
+            )
+            .unwrap();
+        assert_eq!(
+            plain,
+            "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        );
     }
 
     #[test]

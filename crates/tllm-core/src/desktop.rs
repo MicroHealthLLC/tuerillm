@@ -42,6 +42,8 @@ pub enum CatalogOrigin {
     StrataAndColibri,
     LocalMaxxerAndColibri,
     StrataLocalMaxxerAndColibri,
+    /// Vetted community GGUF repack outside the Strata/LocalMaxxer/Colibri catalogs (e.g. bartowski quants).
+    Community,
 }
 
 impl fmt::Display for CatalogOrigin {
@@ -54,6 +56,7 @@ impl fmt::Display for CatalogOrigin {
             Self::StrataAndColibri => f.write_str("Strata + Colibri"),
             Self::LocalMaxxerAndColibri => f.write_str("LocalMaxxer + Colibri"),
             Self::StrataLocalMaxxerAndColibri => f.write_str("Strata + LocalMaxxer + Colibri"),
+            Self::Community => f.write_str("Community"),
         }
     }
 }
@@ -490,6 +493,64 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
             },
         ],
         summary: "Strata Ornith 1.5 35B-A3B MoE tuned for coding and structured problem solving",
+    },
+    // 5c. Nemotron-Labs-Cascade-3-30B-A3B (NVIDIA Nemotron-H hybrid: Mamba-2 + NoPE attention + sigmoid MoE)
+    DesktopModel {
+        id: "nemotron-cascade-3-30b-a3b",
+        aliases: &["nemotron-cascade-3", "cascade-3-30b", "nemotron-labs-cascade-3", "nemotron-3-nano"],
+        label: "Nemotron-Labs-Cascade-3-30B-A3B (NVIDIA Mamba-2 + MoE Agentic Coding)",
+        family: "nemotron",
+        origin: CatalogOrigin::Community,
+        params_label: "30B (3.5B active)",
+        active_params_b: 3.5,
+        min_vram_gb: 8,
+        min_ram_gb: 16,
+        base_tps: 85.0,
+        has_vision: false,
+        has_speculative: false,
+        macos_supported: true,
+        allowlisted_repos: &["bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"],
+        packs: &[
+            // The 2688-wide hidden / 1856-wide expert dims are not multiples of 256, so llama.cpp's
+            // quantizer falls back to legacy Q4_0/Q4_1/Q5_0/Q8_0 blocks for most tensors even in the "K" files.
+            ModelPack {
+                name: "Q4_0",
+                repo: "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF",
+                quant: "Q4_0",
+                size_gb: 17.0,
+                min_vram_gb: 8,
+                min_ram_gb: 16,
+                quality: 86,
+            },
+            ModelPack {
+                name: "Q4_K_M",
+                repo: "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF",
+                quant: "Q4_K_M",
+                size_gb: 23.0,
+                min_vram_gb: 12,
+                min_ram_gb: 24,
+                quality: 91,
+            },
+            ModelPack {
+                name: "Q5_K_M",
+                repo: "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF",
+                quant: "Q5_K_M",
+                size_gb: 24.4,
+                min_vram_gb: 12,
+                min_ram_gb: 32,
+                quality: 94,
+            },
+            ModelPack {
+                name: "Q8_0",
+                repo: "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF",
+                quant: "Q8_0",
+                size_gb: 31.3,
+                min_vram_gb: 16,
+                min_ram_gb: 48,
+                quality: 99,
+            },
+        ],
+        summary: "NVIDIA Nemotron-3-Nano hybrid (23 Mamba-2 + 23 MoE + 6 attention layers), OpenMDW-1.1 licensed, strong agentic coding; bartowski GGUF quants",
     },
     // 6. Qwen3.8-Flash-Next (+ Coder) (Strata & Colibri)
     DesktopModel {
@@ -2614,6 +2675,7 @@ mod tests {
             (CatalogOrigin::LocalMaxxer, "\"local_maxxer\"", "LocalMaxxer"),
             (CatalogOrigin::StrataAndLocalMaxxer, "\"strata_and_local_maxxer\"", "Strata + LocalMaxxer"),
             (CatalogOrigin::Colibri, "\"colibri\"", "Colibri"),
+            (CatalogOrigin::Community, "\"community\"", "Community"),
             (CatalogOrigin::StrataAndColibri, "\"strata_and_colibri\"", "Strata + Colibri"),
             (CatalogOrigin::LocalMaxxerAndColibri, "\"local_maxxer_and_colibri\"", "LocalMaxxer + Colibri"),
             (

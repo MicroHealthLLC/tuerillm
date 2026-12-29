@@ -47,6 +47,9 @@ pub enum Arch {
     DeepSeek2,
     /// Inkling-2 / Inkling-2-Mini (`inkling2`, `inkling2_loop`: depth-attention residuals, looped core, relative-bias attention, SiTU-GLU MoE).
     Inkling2,
+    /// NVIDIA Nemotron-H hybrids (`nemotron_h`, `nemotron_h_moe`: Nemotron-3-Nano / Nemotron-Labs-Cascade-3):
+    /// one block per layer (Mamba-2 SSM, NoPE GQA attention, or sigmoid-routed squared-ReLU MoE).
+    NemotronH,
     /// Omni multimodal models (`qwen2_5_omni`, `qwen2_audio`, `minicpmo`, `ultravox`, `phi4mm`, `glm4voice`).
     Omni,
     /// Encoder BERT family (`bert`, `roberta`, `xlm-roberta`, `modernbert`, `deberta`, `nomic-bert`, `bge`, `jina-bert`):
@@ -80,6 +83,7 @@ impl Arch {
             "starcoder" | "starcoder2" => Arch::StarCoder2,
             "deepseek" | "deepseek2" => Arch::DeepSeek2,
             "inkling2" | "inkling2_loop" => Arch::Inkling2,
+            "nemotron_h" | "nemotron_h_moe" | "nemotron-h" | "nemotronh" => Arch::NemotronH,
             "qwen2_5_omni" | "qwen2_audio" | "qwen2-omni" | "minicpmo" | "minicpm-o" | "ultravox" | "phi4mm"
             | "phi4_multimodal" | "glm4voice" => Arch::Omni,
             "bert" | "nomic-bert" | "nomic-bert-moe" | "jina-bert-v2" | "jina-bert-v3" | "bge" | "bge-m3"
@@ -112,6 +116,7 @@ impl Arch {
             Arch::StarCoder2 => "starcoder2",
             Arch::DeepSeek2 => "deepseek2",
             Arch::Inkling2 => "inkling2",
+            Arch::NemotronH => "nemotron_h",
             Arch::Omni => "omni",
             Arch::GgufEmbed => "bert",
             Arch::Whisper => "whisper",
@@ -339,6 +344,10 @@ impl ModelSpec {
         let linear_state =
             ssm_heads * ssm_state * head_v * 4 + (conv - 1) * (2 * ssm_heads * ssm_state + ssm_inner) * 2;
 
+        // Mamba-2 (Nemotron-H): f32 SSM state `[inner, d_state]` plus the conv window `[d_conv-1, inner + 2*groups*d_state]`.
+        let ssm_groups = u("ssm.group_count").unwrap_or(1);
+        let mamba_state = ssm_inner * ssm_state * 4 + (conv - 1) * (ssm_inner + 2 * ssm_groups * ssm_state) * 4;
+
         let mut layers = Vec::with_capacity(n_layers);
         for i in 0..n_layers {
             let is_swa = if !swa_pattern.is_empty() {
@@ -349,7 +358,12 @@ impl ModelSpec {
             } else {
                 window.is_some()
             };
-            let mixer = if arch == Arch::NemoChonk && kv_heads[i] == 0 {
+            // Nemotron-H: one block per layer. `head_count_kv == 0` marks a non-attention block: a Mamba-2
+            // SSM (`feed_forward_length == 0`, fixed state) or an FFN/MoE block (no state, no KV).
+            let nemotron_h = arch == Arch::NemotronH;
+            let mixer = if nemotron_h && kv_heads[i] == 0 {
+                Mixer::Linear { state_bytes: if ff[i] == 0 { mamba_state } else { 0 } }
+            } else if arch == Arch::NemoChonk && kv_heads[i] == 0 {
                 Mixer::Linear { state_bytes: linear_state }
             } else {
                 Mixer::Attention {
@@ -364,7 +378,9 @@ impl ModelSpec {
                     shares_kv: arch == Arch::Gemma4 && i >= own_kv_layers,
                 }
             };
-            let ffn = if expert_ff[i] > 0 && experts > 0 {
+            let ffn = if nemotron_h && (kv_heads[i] != 0 || ff[i] == 0) {
+                Ffn::None
+            } else if expert_ff[i] > 0 && experts > 0 {
                 Ffn::Moe
             } else if ff[i] > 0 {
                 Ffn::Dense

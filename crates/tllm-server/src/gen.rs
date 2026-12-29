@@ -7,7 +7,7 @@ use tllm_core::engine::{FinishReason, GenEvent, GenRequest};
 use tllm_core::grammar::GrammarConstraint;
 use tllm_core::sampler::SamplingParams;
 use tllm_core::tokenizer::StreamDecoder;
-use tllm_core::toolparse::{parser_for, Delta};
+use tllm_core::toolparse::{parser_for_prompt, prompt_opens_think, Delta};
 use tokio::sync::mpsc;
 
 use crate::ModelRuntime;
@@ -48,6 +48,11 @@ pub fn start(model: &Arc<ModelRuntime>, spec: GenSpec) -> mpsc::UnboundedReceive
     let engine = model.pick_replica();
     let has_grammar = spec.grammar.is_some();
     let prompt_tokens = spec.prompt.len();
+    // Templates that end the generation prompt with `<think>` (Qwen3.x, Nemotron-H) start the reply inside reasoning.
+    let think_open = {
+        let tail = &spec.prompt[spec.prompt.len().saturating_sub(4)..];
+        !spec.raw && prompt_opens_think(&model.tokenizer.decode(tail, false))
+    };
     let want_logprobs = spec.params.logprobs;
     let ignore_eos = spec.ignore_eos;
     let stop_token_ids = if ignore_eos { Vec::new() } else { model.stop_ids.clone() };
@@ -66,7 +71,7 @@ pub fn start(model: &Arc<ModelRuntime>, spec: GenSpec) -> mpsc::UnboundedReceive
     tokio::spawn(async move {
         let tok = &model.tokenizer;
         let mut dec = StreamDecoder::default();
-        let mut parser = (!spec.raw).then(|| parser_for(&model.arch, spec.tools.as_ref()));
+        let mut parser = (!spec.raw).then(|| parser_for_prompt(&model.arch, spec.tools.as_ref(), think_open));
         let mut stops = StopMatcher::new(spec.stop);
         let mut saw_tool = false;
         let mut emitted_tokens = 0usize;
