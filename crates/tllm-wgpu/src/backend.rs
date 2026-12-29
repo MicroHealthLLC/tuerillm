@@ -1599,6 +1599,113 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
+    /// Nemotron-H under shrinking VRAM budgets (experts spill to the CPU tier): every budget that still
+    /// loads must match the CPU reference.
+    #[test]
+    fn nemotron_h_matches_cpu_under_small_vram_budgets() {
+        if crate::device::probe_adapters().is_empty() {
+            return;
+        }
+        let path = crate::cpu::nemotron_h_test::build_synthetic_nemotron_h_gguf("gpu-small", false, false);
+        let big = TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        let item = |tokens: Vec<u32>, start_pos: usize| ForwardItem {
+            seq: 1,
+            tokens,
+            start_pos,
+            block_table: vec![0],
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        let mut ran = 0;
+        for kib in [260usize, 200, 150, 110, 80] {
+            let small = TieredBudget { vram_bytes: (kib * 1024) as u64, ..big };
+            let Ok(mut gpu) = WgpuBackend::load(&path, small, None) else { continue };
+            let mut cpu = CpuGgufBackend::load(&path, big).unwrap();
+            let c = cpu.forward(&[item(vec![1, 3, 5, 7], 0)]).unwrap();
+            let g = gpu.forward(&[item(vec![1, 3, 5, 7], 0)]).unwrap();
+            let (cos, _) = logits_agree(&c[0], &g[0]);
+            assert!(cos >= 0.9999, "budget {kib} KiB prefill: cosine {cos}");
+            for (pos, tok) in (4usize..).zip([2u32, 6, 9]) {
+                let c = cpu.forward(&[item(vec![tok], pos)]).unwrap();
+                let g = gpu.forward(&[item(vec![tok], pos)]).unwrap();
+                let (cos, _) = logits_agree(&c[0], &g[0]);
+                assert!(cos >= 0.9999, "budget {kib} KiB decode pos {pos}: cosine {cos}");
+            }
+            eprintln!("nemotron small budget {kib} KiB ok (resident graph: {})", gpu.decoder.is_some());
+            ran += 1;
+        }
+        assert!(ran > 0, "no budget loaded");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// Nemotron-H (Mamba-2 + NoPE attention + ungated relu^2 MoE with a shared expert) must run in the
+    /// resident graph with GPU-only SSM state and match the CPU reference across prefill, decode,
+    /// verify, checkpoint rollback and replay rollback, for f32 and legacy-quant (Q4_1/Q5_0/Q5_1) weights.
+    #[test]
+    fn resident_decode_matches_cpu_for_nemotron_h_mamba2_verify_and_rollback() {
+        if crate::device::probe_adapters().is_empty() {
+            return;
+        }
+        for quant in [false, true] {
+            let path = crate::cpu::nemotron_h_test::build_synthetic_nemotron_h_gguf("gpu", quant, false);
+            let budget =
+                TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+            let mut cpu = CpuGgufBackend::load(&path, budget).unwrap();
+            let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+            assert!(gpu.accel.enabled, "load-time self-check must agree with the CPU (quant={quant})");
+            assert!(gpu.decoder.is_some(), "nemotron_h must use the resident GPU graph (quant={quant})");
+            assert!(gpu.decoder.as_ref().unwrap().has_gpu_only_state());
+
+            let item = |tokens: Vec<u32>, start_pos: usize| ForwardItem {
+                seq: 1,
+                tokens,
+                start_pos,
+                block_table: vec![0],
+                need_logits: true,
+                embed_overrides: vec![],
+            };
+            let close = |a: &[f32], b: &[f32], what: &str| {
+                assert_eq!(a.len(), b.len());
+                // The quantized CPU path rounds activations to Q8 (the GPU keeps them in f32; both match
+                // llama.cpp at cosine >= 0.99999), which can flip a near-tied expert, so compare loosely.
+                if quant {
+                    let (cos, top3) = logits_agree(a, b);
+                    assert!(cos >= 0.99 && top3, "{what} (quant=true): cosine {cos}");
+                } else {
+                    let scale = a.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+                    for (x, y) in a.iter().zip(b) {
+                        assert!((x - y).abs() <= 3e-3 * scale, "{what}: cpu={x} gpu={y}");
+                    }
+                }
+            };
+            let c = cpu.forward(&[item(vec![1, 3, 5, 7], 0)]).unwrap();
+            let g = gpu.forward(&[item(vec![1, 3, 5, 7], 0)]).unwrap();
+            close(&c[0], &g[0], "prefill");
+            for (pos, tok) in (4usize..).zip([2u32, 4, 6, 8, 10, 1]) {
+                let c = cpu.forward(&[item(vec![tok], pos)]).unwrap();
+                let g = gpu.forward(&[item(vec![tok], pos)]).unwrap();
+                close(&c[0], &g[0], &format!("decode pos {pos}"));
+            }
+            let c_ver = cpu.verify_draft(1, 10, &[7, 2, 9], &[0]).unwrap();
+            let g_ver = gpu.verify_draft(1, 10, &[7, 2, 9], &[0]).unwrap();
+            for i in 0..3 {
+                close(&c_ver[i], &g_ver[i], &format!("verify_draft row {i}"));
+            }
+            cpu.truncate_seq(1, 11);
+            gpu.truncate_seq(1, 11);
+            let c = cpu.forward(&[item(vec![3], 11)]).unwrap();
+            let g = gpu.forward(&[item(vec![3], 11)]).unwrap();
+            close(&c[0], &g[0], "decode after checkpoint rollback");
+            cpu.truncate_seq(1, 5);
+            gpu.truncate_seq(1, 5);
+            let c = cpu.forward(&[item(vec![9, 4], 5)]).unwrap();
+            let g = gpu.forward(&[item(vec![9, 4], 5)]).unwrap();
+            close(&c[0], &g[0], "prefill after replay rollback");
+            assert!(gpu.decoder.is_some(), "resident graph must still be active");
+            std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        }
+    }
+
     /// The Inkling-2 resident graph (depth mixes, looped core with control gates, dynamic short convs,
     /// relative-bias sink attention, sigmoid-routed SiTU-GLU MoE) must reproduce the CPU reference across
     /// prefill -> decode -> verify_draft -> truncate_seq -> decode, with all experts resident and with

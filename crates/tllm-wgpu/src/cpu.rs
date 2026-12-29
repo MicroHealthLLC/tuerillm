@@ -18,6 +18,9 @@ use tllm_gguf::{GgmlType, Gguf};
 
 mod decode_api;
 mod inkling2;
+pub(crate) mod nemotron_h;
+#[cfg(test)]
+pub(crate) mod nemotron_h_test;
 pub(crate) use decode_api::{DecodeDesc, DecodeFfn, DecodeMixer};
 #[doc(hidden)]
 pub use inkling2::build_synthetic_inkling2_loop_gguf;
@@ -969,8 +972,11 @@ enum FfnProj {
         gate_exps: Option<HostExpertBank>,
         up_exps: HostExpertBank,
         down_exps: HostExpertBank,
-        shared: Option<(HostWeight, HostWeight, HostWeight, Option<HostWeight>)>,
+        /// `(gate, up, down, scalar_gate)`; Nemotron-H's shared expert has no `gate` (squared-ReLU on `up`).
+        shared: Option<(Option<HostWeight>, HostWeight, HostWeight, Option<HostWeight>)>,
     },
+    /// Attention / SSM blocks of a Nemotron-H model carry no FFN.
+    None,
 }
 
 enum AttnGateProj {
@@ -1027,6 +1033,10 @@ enum MixerProj {
     Attention(AttentionMixer),
     ShortConv(ShortConvMixer),
     DeltaNet(DeltaNetMixer),
+    /// Nemotron-H Mamba-2 selective state-space mixer.
+    Mamba2(nemotron_h::Mamba2Mixer),
+    /// Nemotron-H FFN/MoE blocks carry no sequence mixer.
+    None,
 }
 
 struct DesktopLayer {
@@ -1200,6 +1210,15 @@ impl CpuGgufBackend {
         }
 
         for i in 0..if inkling2_model.is_some() { 0 } else { cfg.n_layers } {
+            if cfg.family == Family::NemotronH {
+                let (layer, kv_dim, rec, snap) = nemotron_h::load_layer(&gguf, &cfg, &plan, i, &mut next_bank_id)?;
+                has_recurrent |= rec.is_some();
+                snapshot_bytes += snap;
+                kv_dims.push(kv_dim);
+                initial_recurrent.push(rec);
+                layers.push(layer);
+                continue;
+            }
             let p = format!("blk.{i}");
             let has_pre_attn_norm = gguf.has_tensor(&format!("{p}.attn_norm.weight"));
             let attn_norm_w = load_opt_f32_vec(&gguf, &format!("{p}.attn_norm.weight"))?
@@ -1384,7 +1403,7 @@ impl CpuGgufBackend {
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.post_attention_norm.bias"))?);
                     (None, None, ffn_nw, ffn_nb)
                 }
-                Family::Lfm2 | Family::Inkling2 => (
+                Family::Lfm2 | Family::Inkling2 | Family::NemotronH => (
                     None,
                     None,
                     load_opt_f32_vec(&gguf, &format!("{p}.ffn_norm.weight"))?,
@@ -1443,7 +1462,10 @@ impl CpuGgufBackend {
                 )?;
                 let n_experts = up_exps.n_experts;
                 let shared = if gguf.has_tensor(&format!("{p}.ffn_up_shexp.weight")) {
-                    let sg = HostWeight::load(&gguf, &format!("{p}.ffn_gate_shexp.weight"), &plan)?;
+                    let sg = gguf
+                        .has_tensor(&format!("{p}.ffn_gate_shexp.weight"))
+                        .then(|| HostWeight::load(&gguf, &format!("{p}.ffn_gate_shexp.weight"), &plan))
+                        .transpose()?;
                     let su = HostWeight::load(&gguf, &format!("{p}.ffn_up_shexp.weight"), &plan)?;
                     let sd = HostWeight::load(&gguf, &format!("{p}.ffn_down_shexp.weight"), &plan)?;
                     let s_inp = gguf
@@ -1469,7 +1491,7 @@ impl CpuGgufBackend {
             };
 
             let (post_ffn_norm_w, post_ffn_norm_b) = match cfg.family {
-                Family::Qwen35 | Family::Lfm2 | Family::Inkling2 => (None, None),
+                Family::Qwen35 | Family::Lfm2 | Family::Inkling2 | Family::NemotronH => (None, None),
                 Family::MuseGlimmer | Family::Ripple | Family::Generic => {
                     let w = load_opt_f32_vec(&gguf, &format!("{p}.post_ffw_norm.weight"))?
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.ffn_post_norm.weight"))?)
@@ -2082,6 +2104,7 @@ impl CpuGgufBackend {
                 }
                 Ok(out)
             }
+            FfnProj::None => Ok(Vec::new()),
             FfnProj::Moe { router, router_bias, n_experts, gate_exps, up_exps, down_exps, shared } => {
                 let n_exp = (*n_experts).max(1);
                 let top_k = self.cfg.n_experts_used.clamp(1, n_exp);
@@ -2175,9 +2198,14 @@ impl CpuGgufBackend {
                 }
 
                 if let Some((sg, su, sd, s_inp)) = shared {
-                    let g = sg.matmul(&self.gguf, accel, inp, m, self.n_threads)?;
-                    let u = su.matmul(&self.gguf, accel, inp, m, self.n_threads)?;
-                    let mid = self.apply_gated_act(accel, &g, &u)?;
+                    let mut u = su.matmul(&self.gguf, accel, inp, m, self.n_threads)?;
+                    let mid = if let Some(sg) = sg {
+                        let g = sg.matmul(&self.gguf, accel, inp, m, self.n_threads)?;
+                        self.apply_gated_act(accel, &g, &u)?
+                    } else {
+                        self.apply_act_inplace(&mut u);
+                        u
+                    };
                     let sh_out = sd.matmul(&self.gguf, accel, &mid, m, self.n_threads)?;
                     if let Some(gate_w) = s_inp {
                         let sg_logits = gate_w.matmul(&self.gguf, accel, inp, m, self.n_threads)?;
@@ -2349,7 +2377,9 @@ impl CpuGgufBackend {
                 }
             }
             let lw = &self.layers[il];
-            let mixer_in = if lw.has_pre_attn_norm {
+            let mixer_in = if matches!(lw.mixer, MixerProj::None) {
+                Vec::new()
+            } else if lw.has_pre_attn_norm {
                 self.apply_norm(accel, &x, &lw.attn_norm_w, lw.attn_norm_b.as_deref(), t_n, h, self.cfg.eps)?
             } else {
                 x.clone()
@@ -2483,6 +2513,15 @@ impl CpuGgufBackend {
                     self.kv_caches.get_mut(&it.seq).unwrap().recurrent[il] = Some(rec);
                     res?
                 }
+                MixerProj::Mamba2(mx) => {
+                    let mut rec = self.kv_caches.get_mut(&it.seq).unwrap().recurrent[il]
+                        .take()
+                        .context("missing Mamba-2 state")?;
+                    let res = self.run_mamba2(mx, &mut rec, accel, &mixer_in, t_n);
+                    self.kv_caches.get_mut(&it.seq).unwrap().recurrent[il] = Some(rec);
+                    res?
+                }
+                MixerProj::None => Vec::new(),
             };
 
             if lw.has_pre_attn_norm {
@@ -2513,6 +2552,9 @@ impl CpuGgufBackend {
                 }
             }
 
+            if matches!(lw.ffn, FfnProj::None) {
+                continue;
+            }
             let has_pre_ffn = lw.ffn_norm_w.is_some();
             let ffn_in = if let Some(fnw) = &lw.ffn_norm_w {
                 self.apply_norm(accel, &x, fnw, lw.ffn_norm_b.as_deref(), t_n, h, self.cfg.eps)?

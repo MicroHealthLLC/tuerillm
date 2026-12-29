@@ -4,6 +4,7 @@
 //! llama.cpp's model graphs, which are the reference the outputs are checked against:
 //! - `lfm2moe`: `src/models/lfm2moe.cpp`, `src/models/lfm2.cpp`, `src/models/lfm-base.cpp`
 //! - `qwen35moe` / `qwen35`: `src/models/qwen35moe.cpp`, `src/models/delta-net-base.cpp`
+//! - `nemotron_h` / `nemotron_h_moe`: `src/models/nemotron-h.cpp`, `src/models/mamba-base.cpp` (`build_mamba2_layer`)
 //! - `muse-glimmer`: `src/models/muse-glimmer.cpp`
 //! - MoE routing: `llm_graph_context::build_moe_ffn` in `src/llama-graph.cpp`
 //!
@@ -59,6 +60,19 @@ pub enum Family {
     /// Inkling-2 / Inkling-2-Mini (`inkling2`, `inkling2_loop`): depth-attention residuals, looped core,
     /// causal short-convs, relative-position bias attention with sink, and SiTU-GLU MoE.
     Inkling2,
+    /// NVIDIA Nemotron-H (`nemotron_h`, `nemotron_h_moe`; Nemotron-3-Nano, Nemotron-Labs-Cascade-3): every
+    /// layer is ONE pre-norm residual block, either a Mamba-2 SSM, a NoPE GQA attention, or a
+    /// sigmoid-routed squared-ReLU MoE (+ ungated shared expert).
+    NemotronH,
+}
+
+/// What a Nemotron-H layer is (one residual block per layer, unlike the other families).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NemotronLayer {
+    Mamba,
+    Attention,
+    /// Squared-ReLU FFN: MoE when the model has experts, else a dense `ffn_up`/`ffn_down` MLP.
+    Ffn,
 }
 
 impl Family {
@@ -69,6 +83,7 @@ impl Family {
             "muse-glimmer" | "muse_glimmer" => Self::MuseGlimmer,
             "ricursive" | "ripple" => Self::Ripple,
             "inkling2" | "inkling2_loop" => Self::Inkling2,
+            "nemotron_h" | "nemotron_h_moe" => Self::NemotronH,
             _ => Self::Generic,
         }
     }
@@ -95,6 +110,8 @@ pub fn is_supported_architecture(arch: &str) -> bool {
             | "ricursive"
             | "inkling2"
             | "inkling2_loop"
+            | "nemotron_h"
+            | "nemotron_h_moe"
     )
 }
 
@@ -147,6 +164,8 @@ pub struct DesktopModelConfig {
     pub is_swa: Vec<bool>,
     /// Per layer: recurrent mixer (LFM2 short-conv or Qwen3.5 Gated DeltaNet) instead of attention.
     pub is_recurrent: Vec<bool>,
+    /// Nemotron-H only: the kind of each layer (empty for every other family).
+    pub nemotron_layers: Vec<NemotronLayer>,
     pub n_experts: usize,
     pub n_experts_used: usize,
     pub moe_norm_weights: bool,
@@ -225,7 +244,25 @@ impl DesktopModelConfig {
 
         // Recurrent layers: LFM2 marks them with `head_count_kv == 0`; Qwen3.5 uses
         // `full_attention_interval` (every N-th layer is full attention).
+        let ff_per_layer: Vec<u64> = match g.arch_key("feed_forward_length") {
+            Some(Value::Array(a)) => a.iter().map(|v| v.as_u64().unwrap_or(0)).collect(),
+            Some(v) => vec![v.as_u64().unwrap_or(0); n_layers_all],
+            None => vec![0; n_layers_all],
+        };
+        // Nemotron-H: `head_count_kv > 0` = attention; `== 0 && feed_forward_length == 0` = Mamba-2; else FFN/MoE.
+        let nemotron_layers: Vec<NemotronLayer> = if family == Family::NemotronH {
+            (0..n_layers)
+                .map(|i| match (n_kv_heads_per_layer.get(i).copied().unwrap_or(0), ff_per_layer.get(i).copied()) {
+                    (kv, _) if kv > 0 => NemotronLayer::Attention,
+                    (_, Some(0) | None) => NemotronLayer::Mamba,
+                    _ => NemotronLayer::Ffn,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let is_recurrent: Vec<bool> = match family {
+            Family::NemotronH => nemotron_layers.iter().map(|&k| k == NemotronLayer::Mamba).collect(),
             Family::Lfm2 => n_kv_heads_per_layer.iter().map(|&k| k == 0).collect(),
             Family::Qwen35 => {
                 let interval = u("full_attention_interval").unwrap_or(4).max(1) as usize;
@@ -234,7 +271,7 @@ impl DesktopModelConfig {
             _ => vec![false; n_layers],
         };
         for (k, &rec) in n_kv_heads_per_layer.iter_mut().zip(&is_recurrent) {
-            if *k == 0 && !rec {
+            if *k == 0 && !rec && family != Family::NemotronH {
                 *k = n_q_heads;
             }
         }
@@ -244,7 +281,7 @@ impl DesktopModelConfig {
             Family::Lfm2 | Family::Qwen35 => RopeKind::Neox,
             Family::MuseGlimmer => RopeKind::Norm,
             Family::Ripple => RopeKind::Neox,
-            Family::Inkling2 => RopeKind::None,
+            Family::Inkling2 | Family::NemotronH => RopeKind::None,
             Family::Generic => {
                 if matches!(
                     arch_str,
@@ -307,7 +344,7 @@ impl DesktopModelConfig {
             "gemma" | "gemma2" | "gemma3" | "gemma4" | "starcoder2" | "bert" | "jina-bert-v2" | "bge" | "phi2" => {
                 ActKind::GeluTanh
             }
-            "nemochonk" => ActKind::SqRelu,
+            "nemochonk" | "nemotron_h" | "nemotron_h_moe" => ActKind::SqRelu,
             _ => ActKind::Silu,
         };
 
@@ -356,18 +393,20 @@ impl DesktopModelConfig {
             Family::MuseGlimmer => is_swa.clone(),
             // Only the sliding layers rotate; the global layers are NoPE (`attention.rope_pattern` == SWA pattern).
             Family::Ripple => is_swa.clone(),
-            Family::Inkling2 => vec![false; n_layers],
+            Family::Inkling2 | Family::NemotronH => vec![false; n_layers],
             _ => vec![rope_dim > 0; n_layers],
         };
 
         let n_experts = u("expert_count").unwrap_or(0) as usize;
         let n_experts_used = g.arch_key("expert_used_count").and_then(u64_or_first_nonzero).unwrap_or(0) as usize;
         let gating_raw = u("expert_gating_func").unwrap_or(1);
-        let moe_gating = if gating_raw == 2 || arch == Arch::NemoChonk || family == Family::Inkling2 {
-            MoeGating::Sigmoid
-        } else {
-            MoeGating::Softmax
-        };
+        // llama.cpp hard-codes sigmoid gating for Nemotron-H (the GGUF carries no `expert_gating_func`).
+        let moe_gating =
+            if gating_raw == 2 || arch == Arch::NemoChonk || matches!(family, Family::Inkling2 | Family::NemotronH) {
+                MoeGating::Sigmoid
+            } else {
+                MoeGating::Softmax
+            };
         // `norm_w` is chosen per architecture in llama.cpp's graph builders.
         let moe_norm_weights = match arch_str {
             "qwen2moe" => false,
@@ -444,6 +483,7 @@ impl DesktopModelConfig {
             sliding_window,
             is_swa,
             is_recurrent,
+            nemotron_layers,
             n_experts,
             n_experts_used,
             moe_norm_weights,
@@ -482,7 +522,7 @@ impl DesktopModelConfig {
         if !is_supported_architecture(&self.arch_raw) {
             anyhow::bail!(
                 "unsupported Desktop Mode GGUF architecture '{}' (rejected by tllm_wgpu::config::is_supported_architecture). \
-                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, muse-glimmer, ricursive, inkling2, inkling2_loop.",
+                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe.",
                 self.arch_raw
             );
         }

@@ -1505,6 +1505,9 @@ pub fn has_wgsl_mul_mat_id(ty: GgmlType) -> bool {
             | GgmlType::F16
             | GgmlType::Q2_0
             | GgmlType::Q4_0
+            | GgmlType::Q4_1
+            | GgmlType::Q5_0
+            | GgmlType::Q5_1
             | GgmlType::Q8_0
             | GgmlType::Q4K
             | GgmlType::Q5K
@@ -1562,6 +1565,9 @@ pub(crate) struct MoePipelines {
     pub(crate) mul_mat_id_mxfp4: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_q2_0: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_q4_0: wgpu::ComputePipeline,
+    pub(crate) mul_mat_id_q4_1: wgpu::ComputePipeline,
+    pub(crate) mul_mat_id_q5_0: wgpu::ComputePipeline,
+    pub(crate) mul_mat_id_q5_1: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_iq3_s: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_iq2_xxs: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_iq2_xs: wgpu::ComputePipeline,
@@ -1638,6 +1644,9 @@ impl MoePipelines {
             mul_mat_id_mxfp4: make("mul_mat_id_mxfp4", MUL_MAT_ID_MXFP4_WGSL, layout_ro3_rw),
             mul_mat_id_q2_0: make("mul_mat_id_q2_0", MUL_MAT_ID_Q2_0_WGSL, layout_ro3_rw),
             mul_mat_id_q4_0: make("mul_mat_id_q4_0", MUL_MAT_ID_Q4_0_WGSL, layout_ro3_rw),
+            mul_mat_id_q4_1: make("mul_mat_id_q4_1", &crate::moe_legacy_shaders::mul_mat_id_q4_1_wgsl(), layout_ro3_rw),
+            mul_mat_id_q5_0: make("mul_mat_id_q5_0", &crate::moe_legacy_shaders::mul_mat_id_q5_0_wgsl(), layout_ro3_rw),
+            mul_mat_id_q5_1: make("mul_mat_id_q5_1", &crate::moe_legacy_shaders::mul_mat_id_q5_1_wgsl(), layout_ro3_rw),
             mul_mat_id_iq3_s: make("mul_mat_id_iq3_s", &mul_mat_id_iq3_s_wgsl(), layout_ro3_rw),
             mul_mat_id_iq2_xxs: make("mul_mat_id_iq2_xxs", &mul_mat_id_iq2_xxs_wgsl(), layout_ro3_rw),
             mul_mat_id_iq2_xs: make("mul_mat_id_iq2_xs", &mul_mat_id_iq2_xs_wgsl(), layout_ro3_rw),
@@ -1663,6 +1672,9 @@ impl MoePipelines {
             GgmlType::MXFP4 => Some(&self.mul_mat_id_mxfp4),
             GgmlType::Q2_0 => Some(&self.mul_mat_id_q2_0),
             GgmlType::Q4_0 => Some(&self.mul_mat_id_q4_0),
+            GgmlType::Q4_1 => Some(&self.mul_mat_id_q4_1),
+            GgmlType::Q5_0 => Some(&self.mul_mat_id_q5_0),
+            GgmlType::Q5_1 => Some(&self.mul_mat_id_q5_1),
             GgmlType::IQ3S => Some(&self.mul_mat_id_iq3_s),
             GgmlType::IQ2XXS => Some(&self.mul_mat_id_iq2_xxs),
             GgmlType::IQ2XS => Some(&self.mul_mat_id_iq2_xs),

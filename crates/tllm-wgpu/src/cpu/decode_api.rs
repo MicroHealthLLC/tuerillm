@@ -12,15 +12,19 @@ pub(crate) enum DecodeFfn {
         down: String,
         inter: usize,
     },
+    /// Nemotron-H attention / SSM blocks: no FFN in this layer.
+    None,
     Moe {
         router: String,
         router_bias: Option<Vec<f32>>,
         n_experts: usize,
         top_k: usize,
+        /// Empty for ungated (squared-ReLU, Nemotron-H) experts.
         gate_exps: String,
         up_exps: String,
         down_exps: String,
         expert_inter: usize,
+        /// `(gate, up, down, inter)`; `gate` is empty for the ungated Nemotron-H shared expert.
         shared: Option<(String, String, String, usize)>,
         /// Qwen3.5/Qwen3-Next shared expert scalar gate `ffn_gate_inp_shexp` (`[hidden]`):
         /// the shared expert output is scaled by `sigmoid(dot(x, w))` per token.
@@ -73,6 +77,27 @@ pub(crate) enum DecodeMixer {
         head_k_dim: usize,
         head_v_dim: usize,
     },
+    /// Nemotron-H Mamba-2 selective state-space mixer (see `cpu/nemotron_h.rs`).
+    Mamba2 {
+        in_proj: String,
+        out_proj: String,
+        /// Depthwise causal conv kernel `[conv_dim, d_conv]`.
+        conv_w: Vec<f32>,
+        conv_b: Option<Vec<f32>>,
+        dt_bias: Vec<f32>,
+        /// `-exp(A_log)` per head.
+        a: Vec<f32>,
+        d: Vec<f32>,
+        /// Grouped RMS-norm weight `[d_inner]`.
+        norm_w: Vec<f32>,
+        d_conv: usize,
+        d_inner: usize,
+        d_state: usize,
+        n_group: usize,
+        n_head: usize,
+    },
+    /// Nemotron-H FFN/MoE blocks: no sequence mixer in this layer.
+    None,
 }
 
 /// Per-layer tensor names and small host-side vectors for the resident GPU graph.
@@ -133,9 +158,12 @@ impl CpuGgufBackend {
     /// as one GPU command buffer.
     pub(crate) fn decode_desc(&self) -> Option<DecodeDesc> {
         let cfg = &self.cfg;
-        if !matches!(cfg.family, Family::Generic | Family::MuseGlimmer | Family::Lfm2 | Family::Qwen35)
-            || cfg.norm_kind != NormKind::RmsNorm
-            || cfg.act_kind == ActKind::SqRelu
+        let nemotron = cfg.family == Family::NemotronH;
+        if !matches!(
+            cfg.family,
+            Family::Generic | Family::MuseGlimmer | Family::Lfm2 | Family::Qwen35 | Family::NemotronH
+        ) || cfg.norm_kind != NormKind::RmsNorm
+            || (cfg.act_kind == ActKind::SqRelu && !nemotron)
             || cfg.n_experts > 1024
             || cfg.head_dim > 256
             || !cfg.head_dim.is_multiple_of(2)
@@ -153,7 +181,7 @@ impl CpuGgufBackend {
         let mut max_experts = 0usize;
         let mut max_top_k = 0usize;
         for (il, lw) in self.layers.iter().enumerate() {
-            if !lw.has_pre_attn_norm || lw.attn_norm_b.is_some() || lw.post_attn_norm_b.is_some() {
+            if (!lw.has_pre_attn_norm && !nemotron) || lw.attn_norm_b.is_some() || lw.post_attn_norm_b.is_some() {
                 return None;
             }
             let swa = cfg.is_swa.get(il).copied().unwrap_or(false);
@@ -192,6 +220,28 @@ impl CpuGgufBackend {
                     conv_b: sc.conv_b.clone(),
                     l_cache: sc.l_cache,
                 },
+                MixerProj::None => DecodeMixer::None,
+                MixerProj::Mamba2(mx) => {
+                    // The scan kernel keeps `d_state / 32` state elements per lane (<= 8) and 4 rows per workgroup.
+                    if mx.d_state % 32 != 0 || mx.d_state > 256 || mx.head_dim % 4 != 0 || mx.d_conv < 2 {
+                        return None;
+                    }
+                    DecodeMixer::Mamba2 {
+                        in_proj: mx.in_proj.name.clone(),
+                        out_proj: mx.out_proj.name.clone(),
+                        conv_w: mx.conv_w.clone(),
+                        conv_b: mx.conv_b.clone(),
+                        dt_bias: mx.dt_bias.clone(),
+                        a: mx.a.clone(),
+                        d: mx.d.clone(),
+                        norm_w: mx.norm_w.clone(),
+                        d_conv: mx.d_conv,
+                        d_inner: mx.d_inner,
+                        d_state: mx.d_state,
+                        n_group: mx.n_group,
+                        n_head: mx.n_head,
+                    }
+                }
                 MixerProj::DeltaNet(dn) => {
                     // The GPU recurrence keeps a `head_k_dim x head_v_dim` state tile in registers
                     // (LocalMaxxer `gdn_step`): square heads, multiple of 32, at most 256.
@@ -222,11 +272,16 @@ impl CpuGgufBackend {
                     }
                 }
             };
-            let ffn_norm = lw.ffn_norm_w.clone()?;
+            let ffn_norm = match (&lw.ffn_norm_w, &lw.ffn) {
+                (Some(w), _) => w.clone(),
+                (None, FfnProj::None) => vec![0.0; 4],
+                (None, _) => return None,
+            };
             if lw.ffn_norm_b.is_some() || lw.post_ffn_norm_b.is_some() {
                 return None;
             }
             let ffn = match &lw.ffn {
+                FfnProj::None => DecodeFfn::None,
                 FfnProj::Dense { gate: Some(g), up, down, b_up: None, b_down: None, fused_gate_up: false } => {
                     max_dense_inter = max_dense_inter.max(down.n_in);
                     DecodeFfn::Dense {
@@ -236,7 +291,10 @@ impl CpuGgufBackend {
                         inter: down.n_in,
                     }
                 }
-                FfnProj::Moe { router, router_bias, n_experts, gate_exps: Some(ge), up_exps, down_exps, shared } => {
+                FfnProj::Moe { router, router_bias, n_experts, gate_exps, up_exps, down_exps, shared } => {
+                    if gate_exps.is_none() && !nemotron {
+                        return None;
+                    }
                     let n_exp = (*n_experts).max(1);
                     if n_exp > 1024 {
                         return None;
@@ -255,7 +313,8 @@ impl CpuGgufBackend {
                                 }
                                 Some(_) => return None,
                             };
-                            (Some((sg.name.clone(), su.name.clone(), sd.name.clone(), sd.n_in)), gate_vec)
+                            let sg_name = sg.as_ref().map_or_else(String::new, |w| w.name.clone());
+                            (Some((sg_name, su.name.clone(), sd.name.clone(), sd.n_in)), gate_vec)
                         }
                     };
                     max_expert_inter = max_expert_inter.max(down_exps.n_in);
@@ -266,7 +325,7 @@ impl CpuGgufBackend {
                         router_bias: router_bias.clone(),
                         n_experts: n_exp,
                         top_k,
-                        gate_exps: ge.name.clone(),
+                        gate_exps: gate_exps.as_ref().map_or_else(String::new, |g| g.name.clone()),
                         up_exps: up_exps.name.clone(),
                         down_exps: down_exps.name.clone(),
                         expert_inter: down_exps.n_in,
@@ -434,8 +493,8 @@ impl CpuGgufBackend {
     ) -> Result<Vec<f32>> {
         let h = self.cfg.hidden;
         let mut out = vec![0.0f32; m * h];
-        let FfnProj::Moe { gate_exps: Some(ge), up_exps, down_exps, .. } = &self.layers[il].ffn else {
-            bail!("layer {il} is not a gated MoE layer");
+        let FfnProj::Moe { gate_exps, up_exps, down_exps, .. } = &self.layers[il].ffn else {
+            bail!("layer {il} is not a MoE layer");
         };
         let accel = &CpuOnlyAccel;
         let mut by_exp: std::collections::BTreeMap<usize, Vec<(usize, f32)>> = std::collections::BTreeMap::new();
@@ -449,8 +508,14 @@ impl CpuGgufBackend {
                 gx.extend_from_slice(&inp[r * h..(r + 1) * h]);
             }
             let u = up_exps.matmul_expert(&self.gguf, accel, &self.expert_lru, exp_id, &gx, g_m, self.n_threads)?;
-            let g = ge.matmul_expert(&self.gguf, accel, &self.expert_lru, exp_id, &gx, g_m, self.n_threads)?;
-            let mid = self.apply_gated_act(accel, &g, &u)?;
+            let mid = if let Some(ge) = gate_exps {
+                let g = ge.matmul_expert(&self.gguf, accel, &self.expert_lru, exp_id, &gx, g_m, self.n_threads)?;
+                self.apply_gated_act(accel, &g, &u)?
+            } else {
+                let mut v = u;
+                self.apply_act_inplace(&mut v);
+                v
+            };
             let d = down_exps.matmul_expert(&self.gguf, accel, &self.expert_lru, exp_id, &mid, g_m, self.n_threads)?;
             for (gi, &(r, w)) in rows.iter().enumerate() {
                 for (o, &dv) in out[r * h..(r + 1) * h].iter_mut().zip(&d[gi * h..(gi + 1) * h]) {

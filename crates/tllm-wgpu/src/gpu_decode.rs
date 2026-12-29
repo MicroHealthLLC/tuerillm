@@ -26,6 +26,8 @@ use crate::shaders::{
     GEMM_MIN_ROWS,
 };
 
+mod ssm;
+
 pub(crate) const PARAM_SLOT: u64 = 256;
 pub(crate) const PARAM_SLOTS: usize = 8192;
 /// Maximum prompt tokens executed in one GPU command buffer (caps scratch VRAM to ~32 MiB).
@@ -818,9 +820,9 @@ struct LayerBufs {
 #[derive(Clone, Copy)]
 struct DnDims {
     qkv_dim: usize,
-    v_dim: usize,
-    nv: usize,
     d_conv: usize,
+    /// Recurrent state floats (DeltaNet `nv * dk * dv`, Mamba-2 `n_head * head_dim * d_state`).
+    state: usize,
 }
 
 impl DnDims {
@@ -828,7 +830,7 @@ impl DnDims {
         (self.d_conv - 1) * self.qkv_dim
     }
     fn state_floats(&self) -> usize {
-        self.v_dim * (self.v_dim / self.nv)
+        self.state
     }
 }
 
@@ -960,6 +962,12 @@ impl Scratch {
                     dn_v = dn_v.max(n_v_heads * head_v_dim);
                     dn_nv = dn_nv.max(*n_v_heads);
                 }
+                // Mamba-2 reuses the DeltaNet scratch: `dn_qkv` = in_proj output, `dn_c` = conv output,
+                // `dn_o` / `dn_y` = scan / gated-norm output.
+                DecodeMixer::Mamba2 { d_inner, d_state, n_group, n_head, .. } => {
+                    dn_qkv = dn_qkv.max(2 * d_inner + 2 * n_group * d_state + n_head);
+                    dn_v = dn_v.max(*d_inner);
+                }
                 DecodeMixer::Attention { gate_packed: true, .. } => packed = true,
                 _ => {}
             }
@@ -1027,6 +1035,8 @@ impl Scratch {
 pub(crate) struct GpuDecoder {
     desc: DecodeDesc,
     pipes: Pipes,
+    /// Nemotron-H Mamba-2 / squared-ReLU kernels.
+    ssm: ssm::SsmPipes,
     layers: Vec<LayerBufs>,
     dummy_bias: wgpu::Buffer,
     /// Writable placeholder for unused read-write bindings (never aliases `dummy_bias`).
@@ -1335,7 +1345,9 @@ pub(crate) fn check_kquant_align(ty: GgmlType, n_in: usize) -> bool {
         | GgmlType::IQ4XS => n_in.is_multiple_of(256),
         GgmlType::IQ4NL => n_in.is_multiple_of(32),
         GgmlType::Q2_0 => n_in.is_multiple_of(64),
-        GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::MXFP4 => n_in.is_multiple_of(32),
+        GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::MXFP4 => {
+            n_in.is_multiple_of(32)
+        }
         _ => true,
     }
 }
@@ -1372,15 +1384,22 @@ impl GpuDecoder {
                 DecodeMixer::DeltaNet { qkv, z, alpha, beta, out, .. } => {
                     dense_names.extend([qkv.as_str(), z.as_str(), alpha.as_str(), beta.as_str(), out.as_str()]);
                 }
+                DecodeMixer::Mamba2 { in_proj, out_proj, .. } => {
+                    dense_names.extend([in_proj.as_str(), out_proj.as_str()]);
+                }
+                DecodeMixer::None => {}
             }
             match &l.ffn {
                 DecodeFfn::Dense { gate, up, down, .. } => {
                     dense_names.extend([gate.as_str(), up.as_str(), down.as_str()]);
                 }
+                DecodeFfn::None => {}
                 DecodeFfn::Moe { router, shared, .. } => {
                     dense_names.push(router.as_str());
                     if let Some((sg, su, sd, _)) = shared {
-                        dense_names.extend([sg.as_str(), su.as_str(), sd.as_str()]);
+                        // The Nemotron-H shared expert is ungated (empty gate name).
+                        dense_names
+                            .extend([sg.as_str(), su.as_str(), sd.as_str()].into_iter().filter(|n| !n.is_empty()));
                     }
                 }
             }
@@ -1423,7 +1442,7 @@ impl GpuDecoder {
                     return usize::MAX;
                 };
                 let mut hot = *n_experts;
-                for name in [gate_exps, up_exps, down_exps] {
+                for name in [gate_exps, up_exps, down_exps].into_iter().filter(|n| !n.is_empty()) {
                     hot = match accel.expert_banks.get(name.as_str()) {
                         Some(b)
                             if b.chunks.len() == 1
@@ -1451,10 +1470,12 @@ impl GpuDecoder {
             .map(|l| match &l.mixer {
                 DecodeMixer::DeltaNet { n_k_heads, n_v_heads, head_k_dim, head_v_dim, d_conv, .. } => Some(DnDims {
                     qkv_dim: 2 * n_k_heads * head_k_dim + n_v_heads * head_v_dim,
-                    v_dim: n_v_heads * head_v_dim,
-                    nv: *n_v_heads,
                     d_conv: *d_conv,
+                    state: n_v_heads * head_v_dim * head_v_dim,
                 }),
+                DecodeMixer::Mamba2 { d_inner, d_state, n_group, d_conv, .. } => {
+                    Some(DnDims { qkv_dim: d_inner + 2 * n_group * d_state, d_conv: *d_conv, state: d_inner * d_state })
+                }
                 _ => None,
             })
             .collect();
@@ -1494,12 +1515,13 @@ impl GpuDecoder {
                         Some(f32_buf(device, "shortconv_w", conv_w)),
                         conv_b.as_ref().map(|b| f32_buf(device, "shortconv_b", b)),
                     ),
-                    DecodeMixer::DeltaNet { conv_w, conv_b, .. } => (
+                    DecodeMixer::DeltaNet { conv_w, conv_b, .. } | DecodeMixer::Mamba2 { conv_w, conv_b, .. } => (
                         None,
                         None,
                         Some(f32_buf(device, "dn_conv_w", conv_w)),
                         conv_b.as_ref().map(|b| f32_buf(device, "dn_conv_b", b)),
                     ),
+                    DecodeMixer::None => (None, None, None, None),
                 };
                 let (dn_adt, dn_norm_w) = match &l.mixer {
                     DecodeMixer::DeltaNet { a_neg, dt_bias, norm_w, n_v_heads, .. } => {
@@ -1510,6 +1532,11 @@ impl GpuDecoder {
                             None => adt.extend(std::iter::repeat_n(0.0, *n_v_heads)),
                         }
                         (Some(f32_buf(device, "dn_adt", &adt)), Some(f32_buf(device, "dn_norm_w", norm_w)))
+                    }
+                    // Mamba-2: `[A | dt_bias | D]` per head.
+                    DecodeMixer::Mamba2 { a, dt_bias, d, norm_w, .. } => {
+                        let adt: Vec<f32> = a.iter().chain(dt_bias).chain(d).copied().collect();
+                        (Some(f32_buf(device, "mamba_adt", &adt)), Some(f32_buf(device, "mamba_norm_w", norm_w)))
                     }
                     _ => (None, None),
                 };
@@ -1550,9 +1577,12 @@ impl GpuDecoder {
                 DecodeFfn::Moe { n_experts, .. } if hot != usize::MAX => Some((*n_experts, hot)),
                 _ => None,
             })));
+        let pipes = Pipes::new(device);
+        let ssm = ssm::SsmPipes::new(device, &pipes);
         Some(Self {
             desc,
-            pipes: Pipes::new(device),
+            pipes,
+            ssm,
             layers,
             dummy_bias,
             dummy_rw,
@@ -1793,6 +1823,8 @@ impl GpuDecoder {
                     }
                     DecodeMixer::ShortConv { in_proj, out_proj, .. } => vec![in_proj, out_proj],
                     DecodeMixer::DeltaNet { qkv, z, alpha, beta, out, .. } => vec![qkv, z, alpha, beta, out],
+                    DecodeMixer::Mamba2 { in_proj, out_proj, .. } => vec![in_proj, out_proj],
+                    DecodeMixer::None => vec![],
                 };
                 if let DecodeFfn::Dense { gate, up, down, .. } = &l.ffn {
                     check.extend([gate, up, down]);
@@ -2136,8 +2168,42 @@ impl GpuDecoder {
                 }
 
                 let lb = &self.layers[il];
-                rms(&mut r, &s.x, &lb.attn_norm, &s.xn, m, hidden, d.eps)?;
+                let has_mixer = !matches!(l.mixer, DecodeMixer::None);
+                if has_mixer {
+                    rms(&mut r, &s.x, &lb.attn_norm, &s.xn, m, hidden, d.eps)?;
+                }
                 match &l.mixer {
+                    DecodeMixer::None => {}
+                    DecodeMixer::Mamba2 { in_proj, out_proj, d_conv, d_inner, d_state, n_group, n_head, .. } => {
+                        let dn = gs.dn.as_ref().context("missing Mamba-2 sequence state")?;
+                        let geom = ssm::MambaGeom {
+                            in_proj,
+                            out_proj,
+                            d_conv: *d_conv,
+                            d_inner: *d_inner,
+                            d_state: *d_state,
+                            n_group: *n_group,
+                            n_head: *n_head,
+                        };
+                        ssm::encode_mamba2(
+                            &mut r,
+                            p,
+                            &self.ssm,
+                            s,
+                            lb,
+                            &geom,
+                            dn.conv[il].as_ref().context("missing Mamba-2 conv state")?,
+                            dn.s[il].as_ref().context("missing Mamba-2 state")?,
+                            if ck_on { dn.ck_conv[il].as_ref() } else { None },
+                            if ck_on { dn.ck_s[il].as_ref() } else { None },
+                            &self.dummy_bias,
+                            &self.dummy_rw,
+                            hidden,
+                            d.eps,
+                            m,
+                            &matmul,
+                        )?;
+                    }
                     DecodeMixer::Attention {
                         wq,
                         wk,
@@ -2376,15 +2442,21 @@ impl GpuDecoder {
                         matmul(&mut r, out, &s.dn_y, &s.o, v_dim, hidden, m)?;
                     }
                 }
-                if let Some(w) = &lb.post_attn_norm {
+                if !has_mixer {
+                    // Nemotron-H FFN block: no mixer, so nothing to add to the residual stream here.
+                } else if let Some(w) = &lb.post_attn_norm {
                     rms(&mut r, &s.o, w, &s.on, m, hidden, d.post_norm_eps)?;
                     add(&mut r, &s.x, &s.on, m * hidden)?;
                 } else {
                     add(&mut r, &s.x, &s.o, m * hidden)?;
                 }
 
+                if matches!(l.ffn, DecodeFfn::None) {
+                    continue;
+                }
                 rms(&mut r, &s.x, &lb.ffn_norm, &s.xn, m, hidden, d.eps)?;
                 match &l.ffn {
+                    DecodeFfn::None => {}
                     DecodeFfn::Dense { gate, up, down, inter } => {
                         matmul(&mut r, gate, &s.xn, &s.fg, hidden, *inter, m)?;
                         matmul(&mut r, up, &s.xn, &s.fu, hidden, *inter, m)?;
@@ -2476,7 +2548,10 @@ impl GpuDecoder {
                                 hot,
                                 &mut route,
                                 *top_k,
-                                &[gate_exps, up_exps, down_exps],
+                                &[gate_exps, up_exps, down_exps]
+                                    .into_iter()
+                                    .filter(|n| !n.is_empty())
+                                    .collect::<Vec<_>>(),
                                 inner,
                                 accel,
                             )?;
@@ -2509,19 +2584,25 @@ impl GpuDecoder {
                                 bytemuck::bytes_of(&pj0),
                                 ((n_slots as u32).div_ceil(64), 1, 1),
                             )?;
-                            mul_mat_id(&mut r, gate_exps, &s.xn, &s.moe_jobs, &s.moe_fg, n_slots)?;
-                            mul_mat_id(&mut r, up_exps, &s.xn, &s.moe_jobs, &s.moe_fu, n_slots)?;
-                            // 4. Fused gated activation over all n_slots * expert_inter elements
                             let act_len = n_slots * *expert_inter;
-                            let g = r.elem_groups(act_len);
-                            let aprm = ElemParams { len: act_len as u32, wg_x: g.0, _p1: 0, _p2: 0 };
-                            r.dispatch(
-                                pipe,
-                                &pl.layout_ro_ro_rw,
-                                &[&s.moe_fg, &s.moe_fu, &s.moe_fm],
-                                bytemuck::bytes_of(&aprm),
-                                (g.0, g.1, 1),
-                            )?;
+                            if gate_exps.is_empty() {
+                                // Ungated squared-ReLU experts (Nemotron-H): `down(relu2(up(x)))`.
+                                mul_mat_id(&mut r, up_exps, &s.xn, &s.moe_jobs, &s.moe_fm, n_slots)?;
+                                self.ssm.relu2(&mut r, p, &s.moe_fm, act_len)?;
+                            } else {
+                                mul_mat_id(&mut r, gate_exps, &s.xn, &s.moe_jobs, &s.moe_fg, n_slots)?;
+                                mul_mat_id(&mut r, up_exps, &s.xn, &s.moe_jobs, &s.moe_fu, n_slots)?;
+                                // 4. Fused gated activation over all n_slots * expert_inter elements
+                                let g = r.elem_groups(act_len);
+                                let aprm = ElemParams { len: act_len as u32, wg_x: g.0, _p1: 0, _p2: 0 };
+                                r.dispatch(
+                                    pipe,
+                                    &pl.layout_ro_ro_rw,
+                                    &[&s.moe_fg, &s.moe_fu, &s.moe_fm],
+                                    bytemuck::bytes_of(&aprm),
+                                    (g.0, g.1, 1),
+                                )?;
+                            }
                             // 5. Pack down job table & run single-dispatch MUL_MAT_ID for down
                             let pj1 = MoePackJobsParams { n_tokens: m as u32, top_k: *top_k as u32, mode: 1, _p: 0 };
                             r.dispatch(
@@ -2554,18 +2635,23 @@ impl GpuDecoder {
                         }
                         // 7. Optional shared expert added into `s.fo`
                         if let Some((sg, su, sd, s_inter)) = shared {
-                            matmul(&mut r, sg, &s.xn, &s.fg, hidden, *s_inter, m)?;
-                            matmul(&mut r, su, &s.xn, &s.fu, hidden, *s_inter, m)?;
                             let slen = m * *s_inter;
-                            let sg_wg = r.elem_groups(slen);
-                            let sprm = ElemParams { len: slen as u32, wg_x: sg_wg.0, _p1: 0, _p2: 0 };
-                            r.dispatch(
-                                pipe,
-                                &pl.layout_ro_ro_rw,
-                                &[&s.fg, &s.fu, &s.fm],
-                                bytemuck::bytes_of(&sprm),
-                                (sg_wg.0, sg_wg.1, 1),
-                            )?;
+                            if sg.is_empty() {
+                                matmul(&mut r, su, &s.xn, &s.fm, hidden, *s_inter, m)?;
+                                self.ssm.relu2(&mut r, p, &s.fm, slen)?;
+                            } else {
+                                matmul(&mut r, sg, &s.xn, &s.fg, hidden, *s_inter, m)?;
+                                matmul(&mut r, su, &s.xn, &s.fu, hidden, *s_inter, m)?;
+                                let sg_wg = r.elem_groups(slen);
+                                let sprm = ElemParams { len: slen as u32, wg_x: sg_wg.0, _p1: 0, _p2: 0 };
+                                r.dispatch(
+                                    pipe,
+                                    &pl.layout_ro_ro_rw,
+                                    &[&s.fg, &s.fu, &s.fm],
+                                    bytemuck::bytes_of(&sprm),
+                                    (sg_wg.0, sg_wg.1, 1),
+                                )?;
+                            }
                             matmul(&mut r, sd, &s.fm, &s.moe_shared_fo, *s_inter, hidden, m)?;
                             if let Some(gw) = &lb.shared_gate {
                                 let gprm = SharedGateParams { hidden: hidden as u32, _p1: 0, _p2: 0, _p3: 0 };

@@ -4773,7 +4773,10 @@ pub(crate) mod iq_test_util {
         [GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S, GgmlType::IQ3XXS, GgmlType::IQ1S, GgmlType::IQ1M];
 
     /// Every type that has a grouped `MUL_MAT_ID` kernel because of the i-quant port.
-    pub(crate) const NEW_MOE_TYPES: [GgmlType; 10] = [
+    pub(crate) const NEW_MOE_TYPES: [GgmlType; 13] = [
+        GgmlType::Q4_1,
+        GgmlType::Q5_0,
+        GgmlType::Q5_1,
         GgmlType::IQ2XXS,
         GgmlType::IQ2XS,
         GgmlType::IQ2S,
@@ -4819,6 +4822,10 @@ pub(crate) mod iq_test_util {
                         let lo = blk[49 + 2 * k] & 0x0f;
                         blk[49 + 2 * k] = lo | ((((bits >> (4 * k)) & 0xf) as u8) << 4);
                     }
+                }
+                GgmlType::Q4_1 | GgmlType::Q5_1 => {
+                    blk[0..2].copy_from_slice(&scale.to_le_bytes());
+                    blk[2..4].copy_from_slice(&f16::from_f32(rnd(seed) * 0.1).to_le_bytes());
                 }
                 _ => blk[0..2].copy_from_slice(&scale.to_le_bytes()),
             }
