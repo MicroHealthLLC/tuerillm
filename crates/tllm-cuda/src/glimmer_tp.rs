@@ -20,7 +20,7 @@ use tllm_gguf::Gguf;
 use crate::glimmer::GlimmerConfig;
 use crate::paged_kv::{KvDtype, PagedKvPool};
 use crate::ptx::{parse_sample_row, rope_neox_tables_at, rope_neox_tables_range, Kernels, SAMPLE_OUT_STRIDE};
-use crate::quant::{load_f32_vec, IsqMode, QuantWeight};
+use crate::quant::{load_f32_vec, window_mask_supported, IsqMode, QuantWeight};
 use crate::tp::{PinnedHostArena, TpEventBarrier, TpGroup};
 
 /// Fused Glimmer / DFlash2 elementwise & norm-quant kernels loaded from `glim_mmvq.rs`.
@@ -56,6 +56,8 @@ pub struct GlimMmvq {
     df_attn16: Option<(cudarc::driver::CudaFunction, cudarc::driver::CudaFunction)>,
     /// Fused Glimmer / DFlash2 kernels (guarded by `TLLM_GLIM_FUSE!=0`).
     fused: Option<GlimFusedFns>,
+    /// Multi-row `Q4_K` / `Q6_K` dp4a GEMVs (`KQ_NAMES`; opt-in via `TLLM_GLIM_KQ_MROWS=1`).
+    kq: Option<Vec<cudarc::driver::CudaFunction>>,
     /// Shared partials scratch (16 MiB): used sequentially by `sk` and `df_attn` on the same stream.
     part: Option<CudaSlice<f32>>,
     min_m: u32,
@@ -72,6 +74,15 @@ impl GlimMmvq {
     /// Dynamic smem per variant (mirrors `glim_mmvq.rs`; `<= 49,152 B` fits 2 CTAs/SM on sm_86/sm_89).
     const SK_SMEM: [u32; 5] = [42_240, 63_360, 47_616, 71_424, 47_616];
     const SK_MAX_M: [u32; 5] = [8, 8, 16, 16, 32];
+    /// `[q4_k m4, m8, m16, q6_k m4, m8, m16]` (`crates/tllm-kernels/src/kernels/gemv_kq_rows.rs`).
+    pub const KQ_NAMES: [&'static str; 6] = [
+        "gemv_q4_k_dp4a_m4_f32",
+        "gemv_q4_k_dp4a_m8_f32",
+        "gemv_q4_k_dp4a_m16_f32",
+        "gemv_q6_k_dp4a_m4_f32",
+        "gemv_q6_k_dp4a_m8_f32",
+        "gemv_q6_k_dp4a_m16_f32",
+    ];
     const DF_ATTN_NAMES: [&'static str; 2] = ["dflash_attn_g4_hd128_f32", "dflash_attn_reduce_f32"];
     const DF_ATTN16_NAMES: [&'static str; 2] = ["dflash_attn16_g4_hd128_f32", "dflash_attn16_reduce_f32"];
     const FUSED_NAMES: [&'static str; 5] = [
@@ -87,6 +98,12 @@ impl GlimMmvq {
 
     /// `None` when disabled or the embedded PTX predates the kernels.
     pub fn load(ctx: &Arc<cudarc::driver::CudaContext>) -> Result<Option<Self>> {
+        let want_kq = std::env::var("TLLM_GLIM_KQ_MROWS").is_ok_and(|v| v != "0" && !v.is_empty());
+        Self::load_opts(ctx, want_kq)
+    }
+
+    /// [`Self::load`] with the multi-row K-quant GEMVs (`TLLM_GLIM_KQ_MROWS`) forced on / off.
+    pub fn load_opts(ctx: &Arc<cudarc::driver::CudaContext>, want_kq: bool) -> Result<Option<Self>> {
         let off = |k: &str| std::env::var(k).is_ok_and(|v| v == "0");
         if off("TLLM_GLIM_MMVQ") {
             return Ok(None);
@@ -118,6 +135,13 @@ impl GlimMmvq {
         if has_df_attn16 {
             names.extend(&Self::DF_ATTN16_NAMES);
         }
+        let has_kq = want_kq && crate::gemma::gk::extract_entries(src, &Self::KQ_NAMES).is_some();
+        if want_kq && !has_kq {
+            tracing::warn!("TLLM_GLIM_KQ_MROWS=1 but the embedded PTX predates gemv_kq_rows; run build-ptx.sh");
+        }
+        if has_kq {
+            names.extend(&Self::KQ_NAMES);
+        }
         let has_fused = !off("TLLM_GLIM_FUSE") && crate::gemma::gk::extract_entries(src, &Self::FUSED_NAMES).is_some();
         if has_fused {
             names.extend(&Self::FUSED_NAMES);
@@ -146,6 +170,7 @@ impl GlimMmvq {
             if has_df_attn { Some((f("dflash_attn_g4_hd128_f32")?, f("dflash_attn_reduce_f32")?)) } else { None };
         let df_attn16 =
             if has_df_attn16 { Some((f("dflash_attn16_g4_hd128_f32")?, f("dflash_attn16_reduce_f32")?)) } else { None };
+        let kq = if has_kq { Some(Self::KQ_NAMES.iter().map(|n| f(n)).collect::<Result<Vec<_>>>()?) } else { None };
         let fused = if has_fused {
             Some(GlimFusedFns {
                 post_norm_add_pre_norm_quant_q8: f("glim_post_norm_add_pre_norm_quant_q8")?,
@@ -169,7 +194,7 @@ impl GlimMmvq {
             .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
             .map(|v| v as u32)
             .unwrap_or(64);
-        Ok(Some(Self { fns, sk, df_attn, df_attn16, fused, part, min_m, num_sms }))
+        Ok(Some(Self { fns, sk, df_attn, df_attn16, fused, kq, part, min_m, num_sms }))
     }
 
     /// True when the tensor-core split-K kernels are loaded.
@@ -683,6 +708,56 @@ impl GlimMmvq {
         Ok(true)
     }
 
+    /// True when [`Self::gemv_kq`] serves a `ty` weight (`Q4_K` / `Q6_K`, `n_in % 256 == 0`) at `m` rows.
+    pub fn kq_covers(&self, ty: tllm_gguf::GgmlType, n_in: usize, m: u32) -> bool {
+        self.kq.is_some()
+            && (2..=16).contains(&m)
+            && n_in.is_multiple_of(256)
+            && matches!(ty, tllm_gguf::GgmlType::Q4K | tllm_gguf::GgmlType::Q6K)
+    }
+
+    /// Multi-row `Q4_K` / `Q6_K` x `ActQ8` dp4a GEMV (`2 <= m <= 16`): one weight pass serves every
+    /// row, bit-identical per row to the `m = 1` kernels. `Ok(false)` when unsupported.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_kq(
+        &self,
+        stream: &Arc<CudaStream>,
+        ty: tllm_gguf::GgmlType,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x_act: &CudaSlice<u8>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<bool> {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let Some(fns) = &self.kq else { return Ok(false) };
+        if !self.kq_covers(ty, n_in as usize, m) || n_out == 0 {
+            return Ok(false);
+        }
+        let (base, blk_bytes) = if ty == tllm_gguf::GgmlType::Q4K { (0, 144usize) } else { (3, 210usize) };
+        let nblk = n_in as usize / 32;
+        if w.len() < n_out as usize * (n_in as usize / 256) * blk_bytes
+            || x_act.len() < m as usize * nblk * 40
+            || y.len() < (m * n_out) as usize
+        {
+            return Ok(false);
+        }
+        let variant = base
+            + if m <= 4 {
+                0
+            } else if m <= 8 {
+                1
+            } else {
+                2
+            };
+        let cfg = LaunchConfig { grid_dim: (n_out.div_ceil(4), 1, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 };
+        let mut lb = stream.launch_builder(&fns[variant]);
+        lb.arg(y).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out);
+        unsafe { lb.launch(cfg) }?;
+        Ok(true)
+    }
+
     /// Default dispatch on `stream`: for `m <= 8` on very wide shapes (`>= 16384` along either
     /// axis), multi-row dp4a GEMV (`m8_r2`/`m8_r4`) beats split-K with zero partials and bit-exact
     /// `m=1` parity; otherwise tensor-core split-K (`m <= 32`) with fallback to multi-row GEMV.
@@ -732,12 +807,33 @@ pub(crate) fn qmm(
     x_act: Option<&CudaSlice<u8>>,
     m: u32,
 ) -> Result<()> {
-    if let (Some(mv), Some(act), tllm_gguf::GgmlType::Q8_0) = (mv, x_act, w.ty) {
-        if mv.gemv(k.stream(), y, &w.bytes, act, m, w.n_in as u32, w.n_out as u32)? {
+    if let (Some(mv), Some(act)) = (mv, x_act) {
+        if w.ty == tllm_gguf::GgmlType::Q8_0 {
+            if mv.gemv(k.stream(), y, &w.bytes, act, m, w.n_in as u32, w.n_out as u32)? {
+                return Ok(());
+            }
+        } else if m >= 2 && mv.gemv_kq(k.stream(), w.ty, y, &w.bytes, act, m, w.n_in as u32, w.n_out as u32)? {
             return Ok(());
         }
     }
     w.matmul(k, y, x, x_act, m)
+}
+
+/// True when [`qmm`] can consume a pre-quantized `ActQ8` activation for `w` at `m` rows. The fused
+/// norm kernels that produce `ActQ8` do NOT write the f32 `normed` buffer, and `Kernels::gemm_gguf`
+/// reads `ActQ8` only at `m == 1` (any dp4a type) or for `Q8_0` / `MXFP4` (all `m`); a `Q4_K` /
+/// `Q6_K` / `Q4_0` / `Q5_0` / `Q5_K` weight at `m >= 2` would silently read a STALE `normed`.
+/// `TLLM_GLIM_ACT_GATE=0` restores the previous (unconditional `uses_dp4a`) behavior.
+#[inline]
+pub(crate) fn act_q8_ok(w: &QuantWeight, mv: Option<&GlimMmvq>, m: u32) -> bool {
+    static GATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*GATE.get_or_init(|| std::env::var("TLLM_GLIM_ACT_GATE").map_or(true, |v| v != "0")) {
+        return w.uses_dp4a();
+    }
+    w.uses_dp4a()
+        && (m == 1
+            || matches!(w.ty, tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::MXFP4)
+            || mv.is_some_and(|mv| mv.kq_covers(w.ty, w.n_in, m)))
 }
 
 const DEFAULT_PREFILL_CHUNK: usize = 2048;
@@ -1082,7 +1178,7 @@ fn run_shard_lm_head_sampled(
     }
     let h = cfg.hidden;
     let hu = h as u32;
-    let h_q8 = h.is_multiple_of(32) && out_w.uses_dp4a();
+    let h_q8 = h.is_multiple_of(32) && act_q8_ok(out_w, mv, lm_rows);
     let rows_u = lm_rows as usize;
     let want_dev_sample = !fast_greedy
         && rows_u <= MAX_DECODE_BATCH
@@ -1440,11 +1536,11 @@ struct PhaseCtx<'a> {
 
 impl LayerShard {
     #[inline]
-    fn qkv_uses_q8(&self) -> bool {
+    fn qkv_uses_q8(&self, mv: Option<&GlimMmvq>, m: u32) -> bool {
         match &self.qkvg {
-            GlimmerQkvg::Fused(w) => w.uses_dp4a(),
+            GlimmerQkvg::Fused(w) => act_q8_ok(w, mv, m),
             GlimmerQkvg::Split { wq, wk, wv, attn_gate } => {
-                wq.uses_dp4a() && wk.uses_dp4a() && wv.uses_dp4a() && attn_gate.uses_dp4a()
+                act_q8_ok(wq, mv, m) && act_q8_ok(wk, mv, m) && act_q8_ok(wv, mv, m) && act_q8_ok(attn_gate, mv, m)
             }
         }
     }
@@ -1466,7 +1562,7 @@ fn finish_layer_ffn(
     let hu = cfg.hidden as u32;
     if cfg.hidden.is_multiple_of(32) {
         if let Some(mv) = mv.filter(|mv| mv.has_fused()) {
-            let next_q8 = il + 1 < layers.len() && layers[il + 1].qkv_uses_q8();
+            let next_q8 = il + 1 < layers.len() && layers[il + 1].qkv_uses_q8(Some(mv), m);
             if next_q8 {
                 mv.post_norm_add_pre_norm_quant_q8(
                     k.stream(),
@@ -1510,7 +1606,7 @@ impl PhaseCtx<'_> {
         let kv_cols = (self.nkvh_sh * hd) as u32;
         let (m, hu) = (t_n as u32, c.hidden as u32);
         let (k, lw) = (self.k, self.layer);
-        let qkv_uses_q8 = lw.qkv_uses_q8();
+        let qkv_uses_q8 = lw.qkv_uses_q8(self.mv, m);
         let act_h = if pre_quantized && c.hidden.is_multiple_of(32) && qkv_uses_q8 {
             Some(&b.x_act)
         } else if c.hidden.is_multiple_of(32) && qkv_uses_q8 {
@@ -1580,7 +1676,7 @@ impl PhaseCtx<'_> {
         let m = t_n as u32;
         let qsz = (t_n * q_cols) as u32;
         let (k, lw) = (self.k, self.layer);
-        if q_cols.is_multiple_of(32) && lw.wo.uses_dp4a() {
+        if q_cols.is_multiple_of(32) && act_q8_ok(&lw.wo, self.mv, m) {
             if let Some(mv) = self.mv.filter(|mv| mv.has_fused()) {
                 mv.attn_gate_quant_q8(k.stream(), &mut b.x_act, &b.attn, &b.gatev, m * (q_cols as u32 / 32))?;
                 qmm(k, self.mv, &lw.wo, o_part, &b.attn, Some(&b.x_act), m)?;
@@ -1831,8 +1927,8 @@ impl PhaseCtx<'_> {
         let ffsz = (t_n * self.nff_sh) as u32;
         let (k, lw) = (self.k, self.layer);
         let ffn_uses_q8 = match &lw.ffn {
-            GlimmerFfn::Fused(w) => w.uses_dp4a(),
-            GlimmerFfn::Split { gate, up } => gate.uses_dp4a() && up.uses_dp4a(),
+            GlimmerFfn::Fused(w) => act_q8_ok(w, self.mv, m),
+            GlimmerFfn::Split { gate, up } => act_q8_ok(gate, self.mv, m) && act_q8_ok(up, self.mv, m),
         };
         let act_h = if h.is_multiple_of(32) && ffn_uses_q8 {
             if let Some(mv) = self.mv.filter(|mv| mv.has_fused()) {
@@ -1860,7 +1956,7 @@ impl PhaseCtx<'_> {
             k.rms_norm(&mut b.normed, &b.x, &lw.ffn_norm, c.eps, m, hu)?;
             None
         };
-        let down_uses_q8 = self.nff_sh.is_multiple_of(32) && lw.ffn_down.uses_dp4a();
+        let down_uses_q8 = self.nff_sh.is_multiple_of(32) && act_q8_ok(&lw.ffn_down, self.mv, m);
         match &lw.ffn {
             GlimmerFfn::Fused(w_gu) => {
                 qmm(k, self.mv, w_gu, &mut b.gate_up, &b.normed, act_h, m)?;
@@ -2462,6 +2558,78 @@ impl TpProf {
     }
 }
 
+/// CUDA-event step timing of the decode / verify step on GPU 0 (`TLLM_STEP_PROFILE_EV=N`: one step
+/// in every `N`; off by default). Unlike [`TpProf`] it never synchronizes mid-step, so it measures
+/// the step exactly as production runs it (CUDA-graph replay included): the GPU timeline is split
+/// into `pre` (embed + H2D uploads), `layers` (all layers incl. all-reduces; one graph replay when
+/// graphed) and `head` (final norm + LM head + readback), next to the host wall time spent issuing
+/// each part. `host total - gpu total` is the host/launch overhead that CUDA graphs and the async
+/// scheduler are meant to hide. For a per-kernel breakdown (GEMV vs attention vs all-reduce) run
+/// `nsys profile --cuda-graph-trace=node` over a few decode steps.
+struct StepEv {
+    evs: Vec<cudarc::driver::CudaEvent>,
+    host: [f64; 4],
+    t0: std::time::Instant,
+    t_n: usize,
+    graph: bool,
+}
+
+static STEP_EV_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl StepEv {
+    fn every() -> u64 {
+        static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("TLLM_STEP_PROFILE_EV").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+
+    /// `Some` on every `N`-th call of the lead rank when enabled; records the start event.
+    fn sample(lead: bool, ctx: &Arc<cudarc::driver::CudaContext>, s: &Arc<CudaStream>, t_n: usize) -> Option<Self> {
+        let every = Self::every();
+        if !lead
+            || every == 0
+            || !STEP_EV_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(every)
+        {
+            return None;
+        }
+        let mut me =
+            Self { evs: Vec::with_capacity(4), host: [0.0; 4], t0: std::time::Instant::now(), t_n, graph: false };
+        me.mark(ctx, s, 0);
+        Some(me)
+    }
+
+    /// Record point `i` (`0` start, `1` uploads issued, `2` layers done, `3` head done).
+    fn mark(&mut self, ctx: &Arc<cudarc::driver::CudaContext>, s: &Arc<CudaStream>, i: usize) {
+        self.host[i] = self.t0.elapsed().as_secs_f64() * 1e3;
+        if let Ok(ev) = ctx.new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT)) {
+            if ev.record(s).is_ok() {
+                self.evs.push(ev);
+            }
+        }
+    }
+
+    fn finish(self) {
+        if self.evs.len() != 4 {
+            return;
+        }
+        let ms = |a: usize, b: usize| self.evs[a].elapsed_ms(&self.evs[b]).unwrap_or(f32::NAN);
+        let h = &self.host;
+        tracing::info!(
+            "glimmer-step-ev t_n={} graph={} gpu_ms: pre {:.3} layers {:.3} head {:.3} total {:.3} | host_ms: pre {:.3} \
+             layers-issue {:.3} head+sync {:.3} total {:.3}",
+            self.t_n,
+            self.graph,
+            ms(0, 1),
+            ms(1, 2),
+            ms(2, 3),
+            ms(0, 3),
+            h[1] - h[0],
+            h[2] - h[1],
+            h[3] - h[2],
+            h[3]
+        );
+    }
+}
+
 /// Target LM head over the drafter's block rows on every TP rank (vocab-sharded), returning the
 /// global top-`top_k` `(token, logit)` per row. `normed` lives on GPU 0's stream.
 /// Row 0 (the anchor row) is skipped because `Dflash2Draft::draft` never inspects `cands[0]`,
@@ -2565,7 +2733,7 @@ fn dflash_head(
                 db.pinned.upload_async(s, host_ref.expect("world > 1"), &mut db.b.normed.slice_mut(0..n_floats))?;
             }
         }
-        let act_m = if n_eff <= 16 && h.is_multiple_of(32) && output[gi].uses_dp4a() {
+        let act_m = if n_eff <= 16 && h.is_multiple_of(32) && act_q8_ok(&output[gi], mmvq[gi].as_ref(), n_eff as u32) {
             k.quantize_act_q8(&mut db.b.x_act, &db.b.normed, n_eff as u32 * (h as u32 / 32))?;
             Some(&db.b.x_act)
         } else {
@@ -2744,7 +2912,7 @@ fn dflash_head_dev(
         }
         let act_m = if use_q8_bcast {
             Some(&db.b.x_act)
-        } else if n_eff <= 32 && h.is_multiple_of(32) && output[gi].uses_dp4a() {
+        } else if n_eff <= 32 && h.is_multiple_of(32) && act_q8_ok(&output[gi], mmvq[gi].as_ref(), n_eff as u32) {
             k.quantize_act_q8(&mut db.b.x_act, &db.b.normed, n_eff as u32 * (h as u32 / 32))?;
             Some(&db.b.x_act)
         } else {
@@ -2820,6 +2988,55 @@ fn dev_addr(s: &CudaStream, sl: &CudaSlice<f32>) -> u64 {
     p
 }
 
+/// Super-block-aligned FFN windows per TP rank (see [`ffn_window_plan`]).
+struct FfnWindowPlan {
+    /// Intermediate width computed by every rank (`>= n_ff / world`).
+    width: usize,
+    /// First intermediate row / `ffn_down` column of each rank's window.
+    win_start: Vec<usize>,
+}
+
+fn kq_ffn_shard_enabled() -> bool {
+    std::env::var("TLLM_GLIM_KQ_FFN_SHARD").is_ok_and(|v| v != "0" && !v.is_empty())
+}
+
+/// `Some` when `TLLM_GLIM_KQ_FFN_SHARD` is set, `n_ff / world` splits 256-element super-blocks, at
+/// least one layer's `ffn_down` is a K-quant that the legacy path would repack to `Q8_0`, every
+/// `ffn_down` is a type `mask_window_row_bytes` can zero exactly, and all ranks get the same window
+/// width. Rank `g` then computes gate/up rows `win_start[g]..win_start[g] + width` (a few redundant
+/// rows) and its `ffn_down` window zeroes every column outside its natural shard.
+fn ffn_window_plan(g: &Gguf, cfg: &GlimmerConfig, world: usize) -> Option<FfnWindowPlan> {
+    if !kq_ffn_shard_enabled() || world <= 1 {
+        return None;
+    }
+    let nat = cfg.n_ff / world;
+    if nat.is_multiple_of(256) || !nat.is_multiple_of(32) || !cfg.n_ff.is_multiple_of(world) {
+        return None;
+    }
+    let mut any_k = false;
+    for i in 0..cfg.n_layers {
+        let t = g.tensor(&format!("blk.{i}.ffn_down.weight")).ok()?;
+        if !window_mask_supported(t.ty) || t.dims.len() < 2 || t.dims[0] as usize != cfg.n_ff {
+            return None;
+        }
+        any_k |= matches!(t.ty, tllm_gguf::GgmlType::Q4K | tllm_gguf::GgmlType::Q5K | tllm_gguf::GgmlType::Q6K);
+    }
+    if !any_k {
+        return None;
+    }
+    let mut width = None;
+    let mut win_start = Vec::with_capacity(world);
+    for gi in 0..world {
+        let (vs, ve) = (gi * nat, (gi + 1) * nat);
+        let (ws, we) = (vs / 256 * 256, ve.div_ceil(256) * 256);
+        if we > cfg.n_ff || *width.get_or_insert(we - ws) != we - ws {
+            return None;
+        }
+        win_start.push(ws);
+    }
+    Some(FfnWindowPlan { width: width?, win_start })
+}
+
 impl MuseGlimmerTpBackend {
     pub fn load(
         path: impl AsRef<std::path::Path>,
@@ -2850,7 +3067,15 @@ impl MuseGlimmerTpBackend {
             );
         }
         let nkvh_sh = (cfg.n_kv_heads / world).max(1);
-        let (nqh_sh, nff_sh, vocab_sh) = (cfg.n_q_heads / world, cfg.n_ff / world, cfg.vocab / world);
+        let (nqh_sh, nff_nat, vocab_sh) = (cfg.n_q_heads / world, cfg.n_ff / world, cfg.vocab / world);
+        // K-quant `ffn_down` row shards that would split a 256-element super-block (TP4: 19968 / 4 =
+        // 4992 = 19.5 x 256) otherwise fall back to a dequantize + `Q8_0` repack (+89% weight bytes
+        // on the largest tensor class). `TLLM_GLIM_KQ_FFN_SHARD=1` ships exact masked windows instead.
+        let ffn_window = ffn_window_plan(&g, &cfg, world);
+        let nff_sh = ffn_window.as_ref().map_or(nff_nat, |p| p.width);
+        if let Some(p) = &ffn_window {
+            tracing::info!(width = p.width, natural = nff_nat, "glimmer-tp: K-quant ffn_down window shards");
+        }
 
         let f32_rep = |name: &str| -> Result<Vec<CudaSlice<f32>>> {
             let v = load_f32_vec(&g, &tp.streams[0], name)?.1;
@@ -2885,7 +3110,7 @@ impl MuseGlimmerTpBackend {
                 let s = &tp.streams[gi];
                 let q_start = gi * q_rows;
                 let kv_start = (gi * cfg.n_kv_heads / world) * hd;
-                let ff_start = gi * nff_sh;
+                let ff_start = ffn_window.as_ref().map_or(gi * nff_sh, |p| p.win_start[gi]);
                 let qkvg = if allow_fused {
                     match QuantWeight::concat_2d_col_shards(
                         &g,
@@ -2949,14 +3174,26 @@ impl MuseGlimmerTpBackend {
                     post_attn_norm: pan[gi].clone(),
                     ffn_norm: fn_[gi].clone(),
                     ffn,
-                    ffn_down: QuantWeight::load_2d_row_shard(
-                        &g,
-                        s,
-                        &format!("{p}.ffn_down.weight"),
-                        IsqMode::None,
-                        ff_start,
-                        nff_sh,
-                    )?,
+                    ffn_down: if let Some(pl) = &ffn_window {
+                        QuantWeight::load_2d_row_shard_window(
+                            &g,
+                            s,
+                            &format!("{p}.ffn_down.weight"),
+                            pl.win_start[gi],
+                            pl.width,
+                            gi * nff_nat,
+                            nff_nat,
+                        )?
+                    } else {
+                        QuantWeight::load_2d_row_shard(
+                            &g,
+                            s,
+                            &format!("{p}.ffn_down.weight"),
+                            IsqMode::None,
+                            ff_start,
+                            nff_sh,
+                        )?
+                    },
                     post_ffn_norm: pfn[gi].clone(),
                 });
             }
@@ -3981,6 +4218,7 @@ impl MuseGlimmerTpBackend {
                 let db = unsafe { db_dis.get(gi) };
                 let kv_g = unsafe { kv_dis.get(gi) };
                 let mut prof = TpProf::sample(gi == 0 && t_n == 1, stream_g);
+                let mut sev = StepEv::sample(gi == 0 && (t_n == 1 || verify_decode), &self.tp.ctxs[0], stream_g, t_n);
                 Self::embed_tokens_on_gpu(
                     kernels_g,
                     stream_g,
@@ -4072,6 +4310,9 @@ impl MuseGlimmerTpBackend {
                     Ok(())
                 };
                 prof.mark(stream_g, 0);
+                if let Some(e) = sev.as_mut() {
+                    e.mark(&self.tp.ctxs[0], stream_g, 1);
+                }
                 let gkey = (m_exec, bt_exec);
                 let mut cap = if use_graph { db.cap.take() } else { None };
                 let mut ran_graph = false;
@@ -4128,6 +4369,10 @@ impl MuseGlimmerTpBackend {
                 if !ran_graph {
                     run_layers(kernels_g, stream_g, false, &mut prof, db, kv_g)?;
                 }
+                if let Some(e) = sev.as_mut() {
+                    e.graph = ran_graph;
+                    e.mark(&self.tp.ctxs[0], stream_g, 2);
+                }
                 let head_out = run_shard_lm_head_sampled(
                     gi,
                     vocab_sh,
@@ -4148,6 +4393,10 @@ impl MuseGlimmerTpBackend {
                 );
                 prof.mark(stream_g, 5);
                 prof.finish();
+                if let Some(mut e) = sev.take() {
+                    e.mark(&self.tp.ctxs[0], stream_g, 3);
+                    e.finish();
+                }
                 head_out
             })?;
 
@@ -5465,6 +5714,77 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// GPU: the multi-row `Q4_K` / `Q6_K` dp4a GEMVs (`m = 2..=16`) are bit-identical, row by row, to
+    /// the `m = 1` dp4a kernels on random weights (ragged `n_out`). No-op without a driver or when the
+    /// embedded PTX predates `gemv_kq_rows` (rebuild with `crates/tllm-kernels/build-ptx.sh`).
+    #[test]
+    fn gpu_glim_kq_mrows_match_m1() -> anyhow::Result<()> {
+        use super::GlimMmvq;
+        use crate::ptx::Kernels;
+        use cudarc::driver::CudaContext;
+        use tllm_gguf::GgmlType;
+        if !crate::driver_present() {
+            eprintln!("skip gpu_glim_kq_mrows_match_m1: no NVIDIA driver");
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        let s = k.stream().clone();
+        let Some(mv) = GlimMmvq::load_opts(&ctx, true)? else {
+            eprintln!("skip: glim_mmvq not loaded");
+            return Ok(());
+        };
+        if !mv.kq_covers(GgmlType::Q4K, 256, 2) {
+            eprintln!("skip: gemv_kq_rows kernels missing from the embedded PTX");
+            return Ok(());
+        }
+        let mut seed = 5u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for (ty, blk_bytes, d_offs) in [(GgmlType::Q4K, 144usize, &[0usize, 2][..]), (GgmlType::Q6K, 210, &[208][..])] {
+            for &(n_in, n_out) in &[(6656u32, 131u32), (5120, 70), (1024, 9)] {
+                let nsb = (n_in / 256) as usize;
+                let nblk = (n_in / 32) as usize;
+                let mut wh = vec![0u8; n_out as usize * nsb * blk_bytes + 16];
+                for b in 0..n_out as usize * nsb {
+                    for i in 0..blk_bytes {
+                        wh[b * blk_bytes + i] = rnd() as u8;
+                    }
+                    for &o in d_offs {
+                        let d = half::f16::from_f32(0.002 + (rnd() % 64) as f32 * 1e-4).to_bits().to_le_bytes();
+                        wh[b * blk_bytes + o] = d[0];
+                        wh[b * blk_bytes + o + 1] = d[1];
+                    }
+                }
+                let w = s.clone_htod(&wh)?;
+                for &m in &[2u32, 3, 4, 5, 8, 9, 13, 16] {
+                    let xh: Vec<f32> = (0..(m * n_in) as usize).map(|_| (rnd() % 2001) as f32 * 1e-3 - 1.0).collect();
+                    let x = s.clone_htod(&xh)?;
+                    let mut act = s.alloc_zeros::<u8>(m as usize * nblk * 40)?;
+                    k.quantize_act_q8(&mut act, &x, m * (n_in / 32))?;
+                    let mut want = vec![0f32; (m * n_out) as usize];
+                    for r in 0..m as usize {
+                        let a1 = s.clone_htod(&s.clone_dtoh(&act.slice(r * nblk * 40..(r + 1) * nblk * 40))?)?;
+                        let mut y1 = s.alloc_zeros::<f32>(n_out as usize)?;
+                        k.gemm_gguf(&mut y1, &w, &x, Some(&a1), 1, n_in, n_out, ty)?;
+                        want[r * n_out as usize..(r + 1) * n_out as usize].copy_from_slice(&s.clone_dtoh(&y1)?);
+                    }
+                    let mut y = s.alloc_zeros::<f32>((m * n_out) as usize)?;
+                    assert!(
+                        mv.gemv_kq(&s, ty, &mut y, &w, &act, m, n_in, n_out)?,
+                        "{ty:?} {n_in}x{n_out} m={m} refused"
+                    );
+                    let got = s.clone_dtoh(&y)?;
+                    let bad = got.iter().zip(&want).position(|(a, b)| a.to_bits() != b.to_bits());
+                    assert!(bad.is_none(), "{ty:?} {n_in}x{n_out} m={m}: not bit-exact at {bad:?}");
                 }
             }
         }

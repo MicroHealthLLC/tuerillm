@@ -322,6 +322,43 @@ impl QuantWeight {
         Ok(Self { bytes: upload_padded(stream, &packed)?, ty: GgmlType::Q8_0, n_in: col_count, n_out })
     }
 
+    /// Row-parallel shard whose natural boundary `valid_start..valid_start + valid_count` splits a
+    /// 256-element K-quant super-block (`n_ff / world` not a multiple of 256, e.g. Glimmer TP4
+    /// `4992 = 19.5 x 256`). Instead of dequantizing and re-quantizing to `Q8_0` (+89% weight bytes),
+    /// ship the super-block-aligned window `win_start..win_start + win_count` bit-exactly and zero the
+    /// per-sub-block scales outside the valid range ([`mask_window_row_bytes`]), so the extra columns
+    /// contribute exactly `0`. The caller computes the matching activation columns (a few redundant
+    /// gate/up rows) so the dot product equals the unsharded one up to f32 summation order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_2d_row_shard_window(
+        g: &Gguf,
+        stream: &Arc<CudaStream>,
+        name: &str,
+        win_start: usize,
+        win_count: usize,
+        valid_start: usize,
+        valid_count: usize,
+    ) -> Result<Self> {
+        let t = g.tensor(name)?;
+        if t.dims.len() < 2 || t.dims[2..].iter().any(|&d| d != 1) {
+            bail!("{name}: expected 2-D tensor, got dims {:?}", t.dims);
+        }
+        let n_in = t.dims[0] as usize;
+        let n_out = t.dims[1] as usize;
+        let bytes = mask_window_row_bytes(
+            t.ty,
+            g.tensor_bytes(t)?,
+            n_in,
+            n_out,
+            win_start,
+            win_count,
+            valid_start,
+            valid_start + valid_count,
+        )
+        .with_context(|| format!("window row shard {name}"))?;
+        Ok(Self { bytes: upload_padded(stream, &bytes)?, ty: t.ty, n_in: win_count, n_out })
+    }
+
     /// Upload each expert slice `[n_in, n_out]` from a 3-D GGUF MoE tensor (`dims = [n_in, n_out, n_experts]`).
     pub fn load_3d_experts(g: &Gguf, stream: &Arc<CudaStream>, name: &str, isq: IsqMode) -> Result<Vec<Self>> {
         let t = g.tensor(name)?;
@@ -409,6 +446,91 @@ impl QuantWeight {
     }
 }
 
+/// Block types [`mask_window_row_bytes`] can zero at sub-block granularity.
+pub fn window_mask_supported(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0)
+}
+
+/// Zero the 6-bit `(scale, min)` pair of sub-block `j` (`0..8`) in a `Q4_K` / `Q5_K` `scales[12]`
+/// field (`get_scale_min_k4` packing), leaving every other sub-block untouched.
+fn zero_k4_sub_block(sc: &mut [u8], j: usize) {
+    if j < 4 {
+        sc[j] &= 0xC0;
+        sc[j + 4] &= 0xC0;
+    } else {
+        sc[j + 4] = 0;
+        sc[j - 4] &= 0x3F;
+        sc[j] &= 0x3F;
+    }
+}
+
+/// Copy the columns `win_start..win_start + win_count` of every row of a `[n_out, n_in]` block-quantized
+/// tensor and zero the scale of every sub-block that lies outside `valid_start..valid_end`, so that a
+/// dot product over the window equals the dot product over the valid range exactly. `win_start` and
+/// `win_count` must be whole blocks; the valid range must be whole sub-blocks (32 elements, or 16 for
+/// `Q6_K`) inside the window.
+#[allow(clippy::too_many_arguments)]
+pub fn mask_window_row_bytes(
+    ty: GgmlType,
+    raw: &[u8],
+    n_in: usize,
+    n_out: usize,
+    win_start: usize,
+    win_count: usize,
+    valid_start: usize,
+    valid_end: usize,
+) -> Result<Vec<u8>> {
+    if !window_mask_supported(ty) {
+        bail!("window mask: unsupported type {ty:?}");
+    }
+    let (blk_elems, blk_b) = ty.block();
+    let (blk, blk_b) = (blk_elems as usize, blk_b as usize);
+    let sg = if ty == GgmlType::Q6K { 16 } else { 32 };
+    if !win_start.is_multiple_of(blk)
+        || !win_count.is_multiple_of(blk)
+        || win_start + win_count > n_in
+        || valid_start < win_start
+        || valid_end > win_start + win_count
+        || valid_start > valid_end
+        || !valid_start.is_multiple_of(sg)
+        || !valid_end.is_multiple_of(sg)
+    {
+        bail!(
+            "window mask: bad ranges (n_in {n_in}, window {win_start}+{win_count}, valid {valid_start}..{valid_end}, \
+             block {blk}, sub-block {sg})"
+        );
+    }
+    let full_row_bytes = ty.bytes_for(n_in as u64);
+    if raw.len() < n_out * full_row_bytes {
+        bail!("window mask: tensor has {} bytes, need {}", raw.len(), n_out * full_row_bytes);
+    }
+    let nblk = win_count / blk;
+    let mut out = Vec::with_capacity(n_out * nblk * blk_b);
+    for r in 0..n_out {
+        let src = &raw[r * full_row_bytes + (win_start / blk) * blk_b..][..nblk * blk_b];
+        let base = out.len();
+        out.extend_from_slice(src);
+        for bi in 0..nblk {
+            let b = &mut out[base + bi * blk_b..base + (bi + 1) * blk_b];
+            for s in 0..blk / sg {
+                let e0 = win_start + bi * blk + s * sg;
+                if e0 >= valid_start && e0 + sg <= valid_end {
+                    continue;
+                }
+                match ty {
+                    GgmlType::Q4K | GgmlType::Q5K => zero_k4_sub_block(&mut b[4..16], s),
+                    GgmlType::Q6K => b[192 + s] = 0,
+                    _ => {
+                        b[0] = 0;
+                        b[1] = 0;
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Bytes of zero slack after every uploaded weight: vector-load kernels (`gemv_q8_0_v4`) may
 /// read up to 15 bytes past the last row when rows are not 16-byte multiples.
 pub const WEIGHT_PAD_BYTES: usize = 16;
@@ -437,4 +559,92 @@ pub fn load_opt_f32_vec(g: &Gguf, stream: &Arc<CudaStream>, name: &str) -> Resul
         return Ok(None);
     }
     Ok(Some(load_f32_vec(g, stream, name)?.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lcg(seed: &mut u64) -> u8 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*seed >> 33) as u8
+    }
+
+    /// Random block bytes with a finite small f16 `d` / `dmin` so dequantization is well defined.
+    fn random_tensor(ty: GgmlType, n_in: usize, n_out: usize, seed: u64) -> Vec<u8> {
+        let (blk, blk_b) = ty.block();
+        let (blk, blk_b) = (blk as usize, blk_b as usize);
+        let mut s = seed;
+        let mut raw: Vec<u8> = (0..n_out * (n_in / blk) * blk_b).map(|_| lcg(&mut s)).collect();
+        let d_off: &[usize] = match ty {
+            GgmlType::Q4K | GgmlType::Q5K => &[0, 2],
+            GgmlType::Q6K => &[208],
+            _ => &[0],
+        };
+        for blk_bytes in raw.chunks_mut(blk_b) {
+            for &o in d_off {
+                let v = half::f16::from_f32(0.01 + (lcg(&mut s) as f32) * 1e-4);
+                blk_bytes[o..o + 2].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        raw
+    }
+
+    /// For every rank `g` of a `world`-way row split, the masked window shard dequantizes to the
+    /// original values inside the rank's valid range and to exactly `0` outside it, so the per-rank
+    /// dot products sum to the unsharded dot product.
+    fn check_window_shards(ty: GgmlType, n_in: usize, world: usize) {
+        let n_out = 3;
+        let raw = random_tensor(ty, n_in, n_out, 7 + ty as u64);
+        let rb = ty.bytes_for(n_in as u64);
+        let mut seed = 99u64;
+        let x: Vec<f32> = (0..n_in).map(|_| (lcg(&mut seed) as f32 - 128.0) / 64.0).collect();
+        let per = n_in / world;
+        let mut full = vec![vec![0f32; n_in]; n_out];
+        for r in 0..n_out {
+            ops::dequant_gguf_row(ty, &raw[r * rb..(r + 1) * rb], &mut full[r]).unwrap();
+        }
+        let mut width = None;
+        let mut sums = vec![0f64; n_out];
+        for g in 0..world {
+            let (vs, ve) = (g * per, (g + 1) * per);
+            let ws = vs / 256 * 256;
+            let we = ve.div_ceil(256) * 256;
+            assert_eq!(*width.get_or_insert(we - ws), we - ws, "uniform window width");
+            let bytes = mask_window_row_bytes(ty, &raw, n_in, n_out, ws, we - ws, vs, ve).unwrap();
+            let wrb = ty.bytes_for((we - ws) as u64);
+            assert_eq!(bytes.len(), n_out * wrb);
+            for r in 0..n_out {
+                let mut row = vec![0f32; we - ws];
+                ops::dequant_gguf_row(ty, &bytes[r * wrb..(r + 1) * wrb], &mut row).unwrap();
+                for (c, &w) in row.iter().enumerate() {
+                    let col = ws + c;
+                    let want = if col >= vs && col < ve { full[r][col] } else { 0.0 };
+                    assert_eq!(w, want, "{ty:?} rank {g} row {r} col {col}");
+                    sums[r] += (w * x[col]) as f64;
+                }
+            }
+        }
+        for r in 0..n_out {
+            let want: f64 = (0..n_in).map(|c| (full[r][c] * x[c]) as f64).sum();
+            assert!((sums[r] - want).abs() <= 1e-3 * want.abs().max(1.0), "{ty:?} row {r}: {} vs {want}", sums[r]);
+        }
+    }
+
+    #[test]
+    fn window_shard_is_exact_for_split_superblocks() {
+        // Glimmer TP4 ffn_down: n_ff = 19968 -> 4992 per rank = 19.5 super-blocks.
+        for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q5_0] {
+            check_window_shards(ty, 19968, 4);
+        }
+        check_window_shards(GgmlType::Q4K, 3 * 1280, 3); // aligned shards: the window is a plain slice
+    }
+
+    #[test]
+    fn window_mask_rejects_bad_ranges() {
+        let raw = random_tensor(GgmlType::Q4K, 512, 1, 1);
+        assert!(mask_window_row_bytes(GgmlType::Q4K, &raw, 512, 1, 0, 256, 0, 250).is_err());
+        assert!(mask_window_row_bytes(GgmlType::Q4K, &raw, 512, 1, 16, 256, 16, 256).is_err());
+        assert!(mask_window_row_bytes(GgmlType::F32, &[0u8; 2048], 512, 1, 0, 256, 0, 256).is_err());
+    }
 }
