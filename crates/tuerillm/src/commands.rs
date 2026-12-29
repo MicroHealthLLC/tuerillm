@@ -871,7 +871,25 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
                         );
                     }
                 }
-                let backend = tllm_wgpu::load_desktop_backend(path, budget, None)
+                let spec_mode_req = if m.draft.eq_ignore_ascii_case("off") || m.draft.eq_ignore_ascii_case("none") {
+                    "off".to_string()
+                } else if !m.speculative.is_empty() {
+                    tllm_core::config::normalize_speculative_mode(&m.speculative)
+                } else {
+                    tllm_core::config::normalize_speculative_mode(&c.engine.speculative)
+                };
+                let explicit_draft = if !c.engine.spec_draft_model.is_empty() {
+                    let dp = Path::new(&c.engine.spec_draft_model);
+                    dp.is_file().then(|| dp.to_path_buf())
+                } else {
+                    None
+                };
+                let draft_path = if spec_mode_req == "off" || spec_mode_req == "ngram" {
+                    None
+                } else {
+                    explicit_draft.or_else(|| loc.draft.clone())
+                };
+                let backend = tllm_wgpu::load_desktop_backend_with_draft(path, budget, None, draft_path.as_deref())
                     .with_context(|| format!("loading {} with tllm-wgpu desktop backend", m.name))?;
                 // `tllm-wgpu` uses per-sequence contiguous KV storage, so disable block-level prefix sharing.
                 runtimes.push(runtime_from(&c, m, &g, &spec, vec![backend], chat_template_override.as_deref(), false)?);
@@ -1092,14 +1110,24 @@ fn runtime_from(
         tllm_core::config::normalize_speculative_mode(&c.engine.speculative)
     };
     let spec_tok_cnt = (if m.spec_tokens > 0 { m.spec_tokens } else { c.engine.spec_tokens }) as usize;
-    let ngram_spec_tokens = if spec_mode_str == "ngram" { spec_tok_cnt } else { 0 };
+    let is_desktop_runtime = !allow_prefix_cache && c.server.mode == RunMode::Desktop;
+    // On Desktop Mode in `auto`/`on`, enable zero-VRAM n-gram prompt-lookup fallback alongside
+    // neural drafters (`propose_draft` runs first; when no draft GGUF is loaded, `ngram` activates
+    // automatically with adaptive-K shrinking and zero overhead when there is no n-gram match).
+    let ngram_spec_tokens = if spec_mode_str == "ngram" {
+        spec_tok_cnt
+    } else if is_desktop_runtime && matches!(spec_mode_str.as_str(), "auto" | "on") {
+        spec_tok_cnt.clamp(4, 8)
+    } else {
+        0
+    };
     let model_spec_tokens =
         if matches!(spec_mode_str.as_str(), "auto" | "on" | "dflash" | "mtp" | "draft") { spec_tok_cnt } else { 0 };
     // Model-native drafters (`DFlash2` block-diffusion on `MuseGlimmer` and 1-layer `MTP` on
     // `NemoChonk`) always propose their full `spec_tok_cnt` depth: `verify_draft` runs `K + 1`
     // rows in a single weight-bandwidth-bound `gemv_*_v4` pass, whereas adaptive shrinking is
     // reserved for zero-model `ngram` lookup.
-    let is_fixed_model_spec = model_spec_tokens > 0;
+    let is_fixed_model_spec = model_spec_tokens > 0 && ngram_spec_tokens == 0;
     let eff_max_batch = (if m.max_batch_tokens > 0 { m.max_batch_tokens } else { c.engine.max_batch_tokens }) as usize;
     let eff_max_seqs = (if m.max_seqs > 0 { m.max_seqs } else { c.engine.max_seqs }) as usize;
     let sched_policy = tllm_core::scheduler::SchedulePolicy::parse(&c.engine.schedule_policy);

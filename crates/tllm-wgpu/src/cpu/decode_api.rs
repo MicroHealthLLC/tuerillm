@@ -1,10 +1,31 @@
-//! Narrow, data-only view of a dense-attention model for the GPU-resident decode pipeline
-//! ([`crate::gpu_decode`]). Lives in a child module of `cpu` so it can read the private layer
-//! structures without widening their visibility.
+//! Narrow, data-only view of a dense-attention or MoE-attention model for the GPU-resident
+//! decode/prefill/verify pipeline ([`crate::gpu_decode`]). Lives in a child module of `cpu` so it
+//! can read the private layer structures without widening their visibility.
 
 use super::*;
 
-/// Per-layer tensor names and small host-side vectors for the resident decode graph.
+/// Per-layer FFN descriptor for the GPU-resident graph.
+pub(crate) enum DecodeFfn {
+    Dense {
+        gate: String,
+        up: String,
+        down: String,
+        inter: usize,
+    },
+    Moe {
+        router: String,
+        router_bias: Option<Vec<f32>>,
+        n_experts: usize,
+        top_k: usize,
+        gate_exps: String,
+        up_exps: String,
+        down_exps: String,
+        expert_inter: usize,
+        shared: Option<(String, String, String, usize)>,
+    },
+}
+
+/// Per-layer tensor names and small host-side vectors for the resident GPU graph.
 pub(crate) struct DecodeLayer {
     pub attn_norm: Vec<f32>,
     pub post_attn_norm: Option<Vec<f32>>,
@@ -17,9 +38,7 @@ pub(crate) struct DecodeLayer {
     pub wv: String,
     pub wo: String,
     pub w_attn_gate: Option<String>,
-    pub ffn_gate: String,
-    pub ffn_up: String,
-    pub ffn_down: String,
+    pub ffn: DecodeFfn,
     pub n_kv_heads: usize,
     pub use_rope: bool,
     /// `true` selects the sliding-window RoPE table.
@@ -44,13 +63,24 @@ pub(crate) struct DecodeDesc {
     pub final_softcap: f32,
     pub gelu: bool,
     pub vocab: usize,
-    pub inter: usize,
+    /// Largest dense/shared FFN intermediate dimension across all layers.
+    pub max_dense_inter: usize,
+    /// Largest routed-expert FFN intermediate dimension across all MoE layers (`0` if dense).
+    pub max_expert_inter: usize,
+    /// Largest `n_experts` across MoE layers (`0` if dense).
+    pub max_experts: usize,
+    /// Largest `top_k` across MoE layers (`0` if dense).
+    pub max_top_k: usize,
+    pub moe_use_sigmoid: bool,
+    pub moe_norm_weights: bool,
+    pub expert_weights_scale: f32,
 }
 
-/// Host-side inputs of one decode step (token embedding already normalized/scaled, RoPE tables).
+/// Host-side inputs of one GPU-resident batch (1 token for decode, `m` tokens for prefill/verify).
 pub(crate) struct DecodeBegin {
     pub x: Vec<f32>,
-    pub pos: usize,
+    pub start_pos: usize,
+    pub n_tokens: usize,
     pub cos_g: Vec<f32>,
     pub sin_g: Vec<f32>,
     pub cos_s: Vec<f32>,
@@ -58,15 +88,15 @@ pub(crate) struct DecodeBegin {
 }
 
 impl CpuGgufBackend {
-    /// `Some` when every layer is plain RMS-normed GQA attention + dense gated FFN without biases
-    /// (llama / qwen2-no-bias / qwen3 / mistral / muse-glimmer style), i.e. when the whole token
-    /// can run as one GPU command buffer.
+    /// `Some` when every layer is plain RMS-normed GQA attention + dense gated FFN or MoE gated
+    /// FFN without biases (llama / qwen2-no-bias / qwen3 / qwen3-moe / mixtral / mistral /
+    /// muse-glimmer style), i.e. when the whole forward pass can run as one GPU command buffer.
     pub(crate) fn decode_desc(&self) -> Option<DecodeDesc> {
         let cfg = &self.cfg;
         if !matches!(cfg.family, Family::Generic | Family::MuseGlimmer)
             || cfg.norm_kind != NormKind::RmsNorm
             || cfg.act_kind == ActKind::SqRelu
-            || cfg.n_experts > 0
+            || cfg.n_experts > 1024
             || cfg.head_dim > 256
             || !cfg.head_dim.is_multiple_of(2)
             || self.pos_embd.is_some()
@@ -78,7 +108,10 @@ impl CpuGgufBackend {
         let output_norm = self.output_norm_w.clone()?;
         let lm_head = self.output.as_ref().unwrap_or(&self.token_embd).name.clone();
         let mut layers = Vec::with_capacity(self.layers.len());
-        let mut inter = 0usize;
+        let mut max_dense_inter = 0usize;
+        let mut max_expert_inter = 0usize;
+        let mut max_experts = 0usize;
+        let mut max_top_k = 0usize;
         for (il, lw) in self.layers.iter().enumerate() {
             let MixerProj::Attention(attn) = &lw.mixer else { return None };
             let QkvProj::Separate { wq, wk, wv, bq: None, bk: None, bv: None } = &attn.qkv else { return None };
@@ -90,15 +123,60 @@ impl CpuGgufBackend {
                 Some(AttnGateProj::Separate(w)) => Some(w.name.clone()),
                 Some(AttnGateProj::PackedInQ) => return None,
             };
-            let FfnProj::Dense { gate: Some(g), up, down, b_up: None, b_down: None, fused_gate_up: false } = &lw.ffn
-            else {
-                return None;
-            };
             let ffn_norm = lw.ffn_norm_w.clone()?;
             if lw.ffn_norm_b.is_some() || lw.post_ffn_norm_b.is_some() {
                 return None;
             }
-            inter = down.n_in;
+            let ffn = match &lw.ffn {
+                FfnProj::Dense { gate: Some(g), up, down, b_up: None, b_down: None, fused_gate_up: false } => {
+                    max_dense_inter = max_dense_inter.max(down.n_in);
+                    DecodeFfn::Dense {
+                        gate: g.name.clone(),
+                        up: up.name.clone(),
+                        down: down.name.clone(),
+                        inter: down.n_in,
+                    }
+                }
+                FfnProj::Moe {
+                    router,
+                    router_bias,
+                    n_experts,
+                    gate_exps: Some(ge),
+                    up_exps,
+                    down_exps,
+                    shared,
+                } => {
+                    let n_exp = (*n_experts).max(1);
+                    if n_exp > 1024 {
+                        return None;
+                    }
+                    let top_k = cfg.n_experts_used.clamp(1, n_exp);
+                    let shared_desc = match shared {
+                        None => None,
+                        Some((sg, su, sd, None)) => {
+                            max_dense_inter = max_dense_inter.max(sd.n_in);
+                            Some((sg.name.clone(), su.name.clone(), sd.name.clone(), sd.n_in))
+                        }
+                        // Shared expert with scalar sigmoid gate stays on the grouped per-op path.
+                        Some((_, _, _, Some(_))) => return None,
+                    };
+                    max_expert_inter = max_expert_inter.max(down_exps.n_in);
+                    max_experts = max_experts.max(n_exp);
+                    max_top_k = max_top_k.max(top_k);
+                    DecodeFfn::Moe {
+                        router: router.name.clone(),
+                        router_bias: router_bias.clone(),
+                        n_experts: n_exp,
+                        top_k,
+                        gate_exps: ge.name.clone(),
+                        up_exps: up_exps.name.clone(),
+                        down_exps: down_exps.name.clone(),
+                        expert_inter: down_exps.n_in,
+                        shared: shared_desc,
+                    }
+                }
+                _ => return None,
+            };
             let swa = cfg.is_swa.get(il).copied().unwrap_or(false);
             layers.push(DecodeLayer {
                 attn_norm: lw.attn_norm_w.clone(),
@@ -112,9 +190,7 @@ impl CpuGgufBackend {
                 wv: wv.name.clone(),
                 wo: attn.wo.name.clone(),
                 w_attn_gate,
-                ffn_gate: g.name.clone(),
-                ffn_up: up.name.clone(),
-                ffn_down: down.name.clone(),
+                ffn,
                 n_kv_heads: attn.n_kv_heads,
                 use_rope: cfg.has_rope.get(il).copied().unwrap_or(cfg.rope_dim > 0) && cfg.rope_dim > 0,
                 swa,
@@ -138,28 +214,44 @@ impl CpuGgufBackend {
             final_softcap: cfg.final_softcap,
             gelu: cfg.act_kind == ActKind::GeluTanh,
             vocab: cfg.vocab,
-            inter,
+            max_dense_inter,
+            max_expert_inter,
+            max_experts,
+            max_top_k,
+            moe_use_sigmoid: cfg.moe_gating == MoeGating::Sigmoid,
+            moe_norm_weights: cfg.moe_norm_weights,
+            expert_weights_scale: cfg.expert_weights_scale,
         })
     }
 
-    /// Prepare one single-token decode step on the host: embedding row (+ scale / embedding norm),
-    /// RoPE tables, and a KV cache consistent with `it.start_pos` (rolled back if needed).
-    pub(crate) fn decode_begin(&mut self, it: &ForwardItem) -> Result<DecodeBegin> {
-        let h = self.cfg.hidden;
-        let tok = it.tokens[0];
-        if tok as usize >= self.cfg.vocab {
-            bail!("token {tok} >= vocab {}", self.cfg.vocab);
+    /// Prepare a GPU-resident batch of `m >= 1` tokens on the host: embedding rows (+ scale /
+    /// embedding norm), RoPE tables, and a KV cache consistent with `start_pos` (rolled back if needed).
+    pub(crate) fn decode_begin_batch(
+        &mut self,
+        seq: SeqId,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<DecodeBegin> {
+        let m = tokens.len();
+        if m == 0 {
+            bail!("decode_begin_batch: empty tokens");
         }
-        let mut x = vec![0.0f32; h];
-        self.token_embd.gather_row(&self.gguf, tok as usize, &mut x)?;
+        let h = self.cfg.hidden;
+        let mut x = vec![0.0f32; m * h];
+        for (ti, &tok) in tokens.iter().enumerate() {
+            if tok as usize >= self.cfg.vocab {
+                bail!("token {tok} >= vocab {}", self.cfg.vocab);
+            }
+            self.token_embd.gather_row(&self.gguf, tok as usize, &mut x[ti * h..(ti + 1) * h])?;
+        }
         if self.cfg.scale_embd_sqrt {
             let sc = (h as f32).sqrt();
             x.iter_mut().for_each(|v| *v *= sc);
         }
         if let Some(enw) = &self.embd_norm_w {
-            x = self.apply_norm(&CpuOnlyAccel, &x, enw, self.embd_norm_b.as_deref(), 1, h, self.cfg.eps)?;
+            x = self.apply_norm(&CpuOnlyAccel, &x, enw, self.embd_norm_b.as_deref(), m, h, self.cfg.eps)?;
         }
-        let positions = [it.start_pos];
+        let positions: Vec<usize> = (0..m).map(|i| start_pos + i).collect();
         let (cos_g, sin_g) = self.build_rope_tables(&positions, false);
         let (cos_s, sin_s) = if (self.cfg.rope_base_swa - self.cfg.rope_base).abs() > 1e-6 {
             self.build_rope_tables(&positions, true)
@@ -167,21 +259,21 @@ impl CpuGgufBackend {
             (cos_g.clone(), sin_g.clone())
         };
         let n_layers = self.cfg.n_layers;
-        let cache = self.kv_caches.entry(it.seq).or_insert_with(|| SeqState::new(n_layers, &self.initial_recurrent));
-        if cache.len > it.start_pos {
-            cache.truncate(it.start_pos, &self.kv_dims, self.has_recurrent, &self.initial_recurrent);
+        let cache = self.kv_caches.entry(seq).or_insert_with(|| SeqState::new(n_layers, &self.initial_recurrent));
+        if cache.len > start_pos {
+            cache.truncate(start_pos, &self.kv_dims, self.has_recurrent, &self.initial_recurrent);
         }
-        if cache.len != it.start_pos {
-            bail!("decode_begin: KV length {} != start_pos {}", cache.len, it.start_pos);
+        if cache.len != start_pos {
+            bail!("decode_begin_batch: KV length {} != start_pos {}", cache.len, start_pos);
         }
-        let target_len = it.start_pos + 1;
+        let target_len = start_pos + m;
         for (il, &kv_dim) in self.kv_dims.iter().enumerate() {
             if kv_dim > 0 && cache.k[il].len() < target_len * kv_dim {
                 cache.k[il].resize(target_len * kv_dim, 0.0);
                 cache.v[il].resize(target_len * kv_dim, 0.0);
             }
         }
-        Ok(DecodeBegin { x, pos: it.start_pos, cos_g, sin_g, cos_s, sin_s })
+        Ok(DecodeBegin { x, start_pos, n_tokens: m, cos_g, sin_g, cos_s, sin_s })
     }
 
     /// Host KV rows `[from, to)` of layer `il` for `seq` (used to mirror prefill KV onto the GPU).
@@ -196,20 +288,54 @@ impl CpuGgufBackend {
         &self.kv_dims
     }
 
-    /// Append the GPU-computed K/V rows of the token at `pos` to the host cache (the host copy stays
-    /// authoritative so prefill, `truncate_seq` and CPU fallback keep working). `rows` is the
-    /// layer-major concatenation `[k_il (kv_dim), v_il (kv_dim)]`.
-    pub(crate) fn decode_finish(&mut self, seq: SeqId, pos: usize, rows: &[f32]) {
+    /// Append the GPU-computed K/V rows of `n_tokens` tokens starting at `start_pos` to the host
+    /// cache. `rows` is layer-major `[k_il (n_tokens * kv_dim), v_il (n_tokens * kv_dim)]`.
+    pub(crate) fn decode_finish_batch(&mut self, seq: SeqId, start_pos: usize, n_tokens: usize, rows: &[f32]) {
         let Some(cache) = self.kv_caches.get_mut(&seq) else { return };
         let mut off = 0usize;
         for (il, &d) in self.kv_dims.iter().enumerate() {
             if d == 0 {
                 continue;
             }
-            cache.k[il][pos * d..(pos + 1) * d].copy_from_slice(&rows[off..off + d]);
-            cache.v[il][pos * d..(pos + 1) * d].copy_from_slice(&rows[off + d..off + 2 * d]);
-            off += 2 * d;
+            let span = n_tokens * d;
+            cache.k[il][start_pos * d..(start_pos + n_tokens) * d].copy_from_slice(&rows[off..off + span]);
+            cache.v[il][start_pos * d..(start_pos + n_tokens) * d].copy_from_slice(&rows[off + span..off + 2 * span]);
+            off += 2 * span;
         }
-        cache.len = pos + 1;
+        cache.len = start_pos + n_tokens;
+    }
+
+    /// Gather raw (un-normalized) target token embeddings for `tokens` (used by DFlash-2 draft).
+    pub(crate) fn gather_raw_embeddings(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let h = self.cfg.hidden;
+        let mut out = vec![0.0f32; tokens.len() * h];
+        for (i, &tok) in tokens.iter().enumerate() {
+            if tok as usize >= self.cfg.vocab {
+                bail!("token {tok} >= vocab {}", self.cfg.vocab);
+            }
+            self.token_embd.gather_row(&self.gguf, tok as usize, &mut out[i * h..(i + 1) * h])?;
+        }
+        Ok(out)
+    }
+
+    /// Score hidden rows `[m, hidden]` through the target model's output norm + LM head + scale/softcap.
+    pub(crate) fn score_lm_head(&self, accel: &dyn ComputeAccel, hidden_rows: &[f32], m: usize) -> Result<Vec<f32>> {
+        let h = self.cfg.hidden;
+        let normed = if let Some(onw) = &self.output_norm_w {
+            self.apply_norm(accel, hidden_rows, onw, self.output_norm_b.as_deref(), m, h, self.cfg.eps)?
+        } else {
+            hidden_rows.to_vec()
+        };
+        let lm_head = self.output.as_ref().unwrap_or(&self.token_embd);
+        let mut logits = lm_head.matmul(&self.gguf, accel, &normed, m, self.n_threads)?;
+        if (self.cfg.logit_scale - 1.0).abs() > f32::EPSILON {
+            for v in &mut logits {
+                *v *= self.cfg.logit_scale;
+            }
+        }
+        if self.cfg.final_softcap > 0.0 {
+            softcap(&mut logits, self.cfg.final_softcap);
+        }
+        Ok(logits)
     }
 }

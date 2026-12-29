@@ -17,7 +17,7 @@ use tllm_core::ops::{dequant_gguf_row, rms_norm, silu, softcap, squared_relu_cla
 use tllm_gguf::{GgmlType, Gguf};
 
 mod decode_api;
-pub(crate) use decode_api::DecodeDesc;
+pub(crate) use decode_api::{DecodeDesc, DecodeFfn};
 
 pub use crate::config::{
     is_supported_architecture, ActKind, DesktopModelConfig, Family, MoeGating, NormKind, RopeKind,
@@ -502,6 +502,46 @@ pub(crate) trait ComputeAccel {
         _neox: bool,
     ) -> Result<Option<Vec<f32>>> {
         Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_causal_attention(
+        &self,
+        _q: &[f32],
+        _k_hist: &[f32],
+        _v_hist: &[f32],
+        _n_tokens: usize,
+        _start_pos: usize,
+        _n_qh: usize,
+        _n_kvh: usize,
+        _hd: usize,
+        _window: usize,
+        _scale: f32,
+        _softcap: f32,
+    ) -> Result<Option<Vec<f32>>> {
+        Ok(None)
+    }
+
+    fn has_gpu_expert(&self, _name: &str, _expert_idx: usize) -> bool {
+        false
+    }
+
+    /// Execute a batch of `(token_row, expert_id, weight)` MoE FFN assignments on GPU in ONE
+    /// command buffer (`gate` + `up` + gated activation + `down`), adding weighted results into `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_moe_ffn_batch(
+        &self,
+        _gate_name: &str,
+        _up_name: &str,
+        _down_name: &str,
+        _inp: &[f32],
+        _hidden: usize,
+        _inter: usize,
+        _use_gelu: bool,
+        _assignments: &[(usize, usize, f32)],
+        _out: &mut [f32],
+    ) -> Result<bool> {
+        Ok(false)
     }
 }
 
@@ -1007,6 +1047,8 @@ impl SeqState {
     }
 }
 
+pub(crate) type ForwardOut = (Vec<Vec<f32>>, Option<Vec<f32>>);
+
 /// Multi-threaded pure-Rust GGUF CPU backend with Strata/LocalMaxxer tiered RAM + mmap support.
 pub struct CpuGgufBackend {
     pub(crate) gguf: Arc<Gguf>,
@@ -1027,6 +1069,7 @@ pub struct CpuGgufBackend {
     max_recurrent_snapshots: usize,
     kv_caches: HashMap<SeqId, SeqState>,
     expert_lru: Mutex<ExpertLruCache>,
+    drafter: Option<crate::spec::DesktopDrafter>,
     n_threads: usize,
     num_kv_blocks: usize,
     block_size: usize,
@@ -1383,6 +1426,7 @@ impl CpuGgufBackend {
             max_recurrent_snapshots,
             kv_caches: HashMap::new(),
             expert_lru: Mutex::new(ExpertLruCache::new(expert_lru_bytes)),
+            drafter: None,
             n_threads,
             num_kv_blocks,
             block_size,
@@ -1403,7 +1447,22 @@ impl CpuGgufBackend {
 
     /// Release per-sequence KV cache (alias of [`Backend::release`]).
     pub fn free_seq(&mut self, seq: SeqId) {
+        if let Some(dr) = self.drafter.as_mut() {
+            dr.release(seq);
+        }
         self.kv_caches.remove(&seq);
+    }
+
+    /// Attach a desktop speculative drafter (DFlash-2 or standalone draft GGUF) for CPU-tier runs.
+    pub fn attach_drafter(&mut self, draft_path: &Path, budget: TieredBudget) -> Result<()> {
+        let d = crate::spec::DesktopDrafter::load(draft_path, &self.cfg, budget, None)?;
+        tracing::info!(kind = d.kind_name(), path = %draft_path.display(), "attached CPU desktop speculative drafter");
+        self.drafter = Some(d);
+        Ok(())
+    }
+
+    pub fn has_drafter(&self) -> bool {
+        self.drafter.is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1906,8 +1965,13 @@ impl CpuGgufBackend {
                 let r_logits = router.matmul(&self.gguf, accel, inp, m, self.n_threads)?;
                 let mut out = vec![0.0f32; m * h];
 
+                let can_gpu_batch = gate_exps.is_some()
+                    && matches!(self.cfg.act_kind, ActKind::Silu | ActKind::GeluTanh);
+                let mut gpu_assigns: Vec<(usize, usize, f32)> = Vec::new();
+                let mut cpu_by_exp: std::collections::BTreeMap<usize, Vec<(usize, f32)>> =
+                    std::collections::BTreeMap::new();
+
                 for r in 0..m {
-                    let row_x = &inp[r * h..(r + 1) * h];
                     let selected = route_experts(
                         &r_logits[r * n_exp..(r + 1) * n_exp],
                         router_bias.as_deref(),
@@ -1916,43 +1980,86 @@ impl CpuGgufBackend {
                         self.cfg.moe_norm_weights,
                         self.cfg.expert_weights_scale,
                     );
-                    let dst = &mut out[r * h..(r + 1) * h];
                     for (exp_id, weight) in selected {
-                        let u = up_exps.matmul_expert(
-                            &self.gguf,
-                            accel,
-                            &self.expert_lru,
-                            exp_id,
-                            row_x,
-                            1,
-                            self.n_threads,
-                        )?;
-                        let mid = if let Some(ge) = gate_exps {
-                            let g = ge.matmul_expert(
-                                &self.gguf,
-                                accel,
-                                &self.expert_lru,
-                                exp_id,
-                                row_x,
-                                1,
-                                self.n_threads,
-                            )?;
-                            self.apply_gated_act(accel, &g, &u)?
+                        let on_gpu = can_gpu_batch
+                            && gate_exps.as_ref().is_some_and(|ge| accel.has_gpu_expert(&ge.name, exp_id))
+                            && accel.has_gpu_expert(&up_exps.name, exp_id)
+                            && accel.has_gpu_expert(&down_exps.name, exp_id);
+                        if on_gpu {
+                            gpu_assigns.push((r, exp_id, weight));
                         } else {
-                            let mut v = u;
-                            self.apply_act_inplace(&mut v);
-                            v
-                        };
-                        let d = down_exps.matmul_expert(
+                            cpu_by_exp.entry(exp_id).or_default().push((r, weight));
+                        }
+                    }
+                }
+
+                // Single-command-buffer grouped GPU dispatch for all VRAM-resident expert assignments.
+                if !gpu_assigns.is_empty() {
+                    let ge = gate_exps.as_ref().unwrap();
+                    let handled = accel.try_moe_ffn_batch(
+                        &ge.name,
+                        &up_exps.name,
+                        &down_exps.name,
+                        inp,
+                        h,
+                        down_exps.n_in,
+                        self.cfg.act_kind == ActKind::GeluTanh,
+                        &gpu_assigns,
+                        &mut out,
+                    )?;
+                    if !handled {
+                        for (r, exp_id, weight) in gpu_assigns {
+                            cpu_by_exp.entry(exp_id).or_default().push((r, weight));
+                        }
+                    }
+                }
+
+                // Grouped CPU/RAM/mmap execution: each cold expert is loaded & multiplied ONCE across
+                // all prompt rows routed to it, instead of once per token.
+                for (exp_id, rows) in cpu_by_exp {
+                    let g_m = rows.len();
+                    let mut gx = Vec::with_capacity(g_m * h);
+                    for &(r, _) in &rows {
+                        gx.extend_from_slice(&inp[r * h..(r + 1) * h]);
+                    }
+                    let u = up_exps.matmul_expert(
+                        &self.gguf,
+                        accel,
+                        &self.expert_lru,
+                        exp_id,
+                        &gx,
+                        g_m,
+                        self.n_threads,
+                    )?;
+                    let mid = if let Some(ge) = gate_exps {
+                        let g = ge.matmul_expert(
                             &self.gguf,
                             accel,
                             &self.expert_lru,
                             exp_id,
-                            &mid,
-                            1,
+                            &gx,
+                            g_m,
                             self.n_threads,
                         )?;
-                        for (o, &dv) in dst.iter_mut().zip(&d) {
+                        self.apply_gated_act(accel, &g, &u)?
+                    } else {
+                        let mut v = u;
+                        self.apply_act_inplace(&mut v);
+                        v
+                    };
+                    let d = down_exps.matmul_expert(
+                        &self.gguf,
+                        accel,
+                        &self.expert_lru,
+                        exp_id,
+                        &mid,
+                        g_m,
+                        self.n_threads,
+                    )?;
+                    for (gi, &(r, weight)) in rows.iter().enumerate() {
+                        let dst = &mut out[r * h..(r + 1) * h];
+                        let src = &d[gi * h..(gi + 1) * h];
+                        for (o, &dv) in dst.iter_mut().zip(src) {
                             *o += weight * dv;
                         }
                     }
@@ -2000,14 +2107,30 @@ impl CpuGgufBackend {
     }
 
     fn forward_one(&mut self, it: &ForwardItem, accel: &dyn ComputeAccel) -> Result<Option<Vec<f32>>> {
+        let (mut rows, _) = self.forward_one_with_opts(it, accel, false, &[])?;
+        Ok(rows.pop())
+    }
+
+    /// Batched forward over `it.tokens` returning either the last token's logits (`all_logits = false`)
+    /// or all `t_n` logit rows (`all_logits = true`, for single-pass speculative verification), plus
+    /// optional `[t_n, tap_layers.len() * hidden]` layer-input hidden taps (for DFlash-2 drafting).
+    pub(crate) fn forward_one_with_opts(
+        &mut self,
+        it: &ForwardItem,
+        accel: &dyn ComputeAccel,
+        all_logits: bool,
+        tap_layers: &[usize],
+    ) -> Result<ForwardOut> {
         if it.tokens.is_empty() {
-            return Ok(None);
+            return Ok((vec![], None));
         }
         let t_n = it.tokens.len();
         let h = self.cfg.hidden;
         let q_dim = self.cfg.n_q_heads * self.cfg.head_dim;
         let hd = self.cfg.head_dim;
         let n_qh = self.cfg.n_q_heads;
+        let n_taps = tap_layers.len();
+        let mut taps = if n_taps > 0 { Some(vec![0.0f32; t_n * n_taps * h]) } else { None };
 
         // Gather token embeddings + apply multimodal overrides if any.
         let mut x = vec![0.0f32; t_n * h];
@@ -2068,6 +2191,16 @@ impl CpuGgufBackend {
         }
 
         for il in 0..n_layers {
+            if let Some(tbuf) = taps.as_mut() {
+                for (ti_idx, &tl) in tap_layers.iter().enumerate() {
+                    if tl == il {
+                        for ri in 0..t_n {
+                            let dst_off = (ri * n_taps + ti_idx) * h;
+                            tbuf[dst_off..dst_off + h].copy_from_slice(&x[ri * h..(ri + 1) * h]);
+                        }
+                    }
+                }
+            }
             let lw = &self.layers[il];
             let mixer_in = if lw.has_pre_attn_norm {
                 self.apply_norm(accel, &x, &lw.attn_norm_w, lw.attn_norm_b.as_deref(), t_n, h, self.cfg.eps)?
@@ -2096,14 +2229,28 @@ impl CpuGgufBackend {
                     cache.k[il][dst_off..dst_off + t_n * kv_dim].copy_from_slice(&k);
                     cache.v[il][dst_off..dst_off + t_n * kv_dim].copy_from_slice(&v);
 
-                    // Causal GQA attention (with optional sliding window + attention logit softcap).
+                    // Causal GQA attention (GPU Flash-Attention when available, else parallel CPU pool).
                     let k_hist = &cache.k[il];
                     let v_hist = &cache.v[il];
                     let window = if swa && self.cfg.sliding_window > 0 { Some(self.cfg.sliding_window) } else { None };
-                    let mut attn_out = vec![0.0f32; t_n * q_dim];
-                    {
+                    let mut attn_out = if let Some(gpu_a) = accel.try_causal_attention(
+                        &q,
+                        k_hist,
+                        v_hist,
+                        t_n,
+                        it.start_pos,
+                        n_qh,
+                        n_kvh,
+                        hd,
+                        window.unwrap_or(0),
+                        self.cfg.attn_scale,
+                        self.cfg.attn_softcap,
+                    )? {
+                        gpu_a
+                    } else {
+                        let mut cpu_out = vec![0.0f32; t_n * q_dim];
                         // One pool task per (token, query head); each writes its own `hd` slice.
-                        let out_ptr = crate::pool::SyncMutPtr(attn_out.as_mut_ptr());
+                        let out_ptr = crate::pool::SyncMutPtr(cpu_out.as_mut_ptr());
                         let (attn_scale, attn_softcap, start_pos) =
                             (self.cfg.attn_scale, self.cfg.attn_softcap, it.start_pos);
                         let q_ref = &q;
@@ -2142,7 +2289,7 @@ impl CpuGgufBackend {
                                 sum_exp += *s;
                             }
                             let inv = 1.0 / sum_exp.max(1e-12);
-                            // SAFETY: tasks write disjoint `hd`-sized slices of `attn_out`.
+                            // SAFETY: tasks write disjoint `hd`-sized slices of `cpu_out`.
                             let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.ptr().add(idx * hd), hd) };
                             for (si, kp) in (k_start..k_end).enumerate() {
                                 let p = scores[si] * inv;
@@ -2158,7 +2305,8 @@ impl CpuGgufBackend {
                         } else {
                             crate::pool::global_pool().run(n_tasks, task);
                         }
-                    }
+                        cpu_out
+                    };
 
                     if let Some(gate) = gate_opt {
                         for (a, &g) in attn_out.iter_mut().zip(&gate) {
@@ -2247,6 +2395,17 @@ impl CpuGgufBackend {
             }
         }
 
+        if let Some(tbuf) = taps.as_mut() {
+            for (ti_idx, &tl) in tap_layers.iter().enumerate() {
+                if tl == n_layers {
+                    for ri in 0..t_n {
+                        let dst_off = (ri * n_taps + ti_idx) * h;
+                        tbuf[dst_off..dst_off + h].copy_from_slice(&x[ri * h..(ri + 1) * h]);
+                    }
+                }
+            }
+        }
+
         if let Some(cache) = self.kv_caches.get_mut(&it.seq) {
             cache.len = target_len;
             if self.has_recurrent {
@@ -2255,27 +2414,15 @@ impl CpuGgufBackend {
         }
 
         if !it.need_logits {
-            return Ok(None);
+            return Ok((vec![], taps));
         }
 
-        // Compute logits for the final token of this forward item.
-        let last_x = &x[(t_n - 1) * h..t_n * h];
-        let last_normed = if let Some(onw) = &self.output_norm_w {
-            self.apply_norm(accel, last_x, onw, self.output_norm_b.as_deref(), 1, h, self.cfg.eps)?
-        } else {
-            last_x.to_vec()
-        };
-        let lm_head = self.output.as_ref().unwrap_or(&self.token_embd);
-        let mut logits = lm_head.matmul(&self.gguf, accel, &last_normed, 1, self.n_threads)?;
-        if (self.cfg.logit_scale - 1.0).abs() > f32::EPSILON {
-            for v in &mut logits {
-                *v *= self.cfg.logit_scale;
-            }
-        }
-        if self.cfg.final_softcap > 0.0 {
-            softcap(&mut logits, self.cfg.final_softcap);
-        }
-        Ok(Some(logits))
+        let vocab = self.cfg.vocab;
+        let rows_in = if all_logits { &x[..] } else { &x[(t_n - 1) * h..t_n * h] };
+        let n_logit_rows = if all_logits { t_n } else { 1 };
+        let flat_logits = self.score_lm_head(accel, rows_in, n_logit_rows)?;
+        let out_rows = flat_logits.chunks_exact(vocab).map(|c| c.to_vec()).collect();
+        Ok((out_rows, taps))
     }
 
     pub(crate) fn embed_with_accel(&mut self, inputs: &[Vec<u32>], accel: &dyn ComputeAccel) -> Result<Vec<Vec<f32>>> {
@@ -2457,7 +2604,61 @@ impl Backend for CpuGgufBackend {
 
     fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
         let accel = CpuOnlyAccel;
-        self.forward_with_accel(items, &accel)
+        let tap_layers: Vec<usize> = self
+            .drafter
+            .as_ref()
+            .map(|d| d.target_layers().to_vec())
+            .unwrap_or_default();
+        if tap_layers.is_empty() {
+            return self.forward_with_accel(items, &accel);
+        }
+        let mut results = Vec::new();
+        for it in items {
+            let (mut rows, taps) = self.forward_one_with_opts(it, &accel, false, &tap_layers)?;
+            if let (Some(dr), Some(tbuf)) = (self.drafter.as_mut(), taps) {
+                dr.ingest_hidden(it.seq, it.start_pos, it.tokens.len(), &tbuf)?;
+            }
+            if let Some(last) = rows.pop() {
+                results.push(last);
+            }
+        }
+        Ok(results)
+    }
+
+    fn propose_draft(&mut self, seq: SeqId, tokens: &[u32], max_draft: usize) -> Result<Vec<u32>> {
+        let Some(mut dr) = self.drafter.take() else {
+            return Ok(vec![]);
+        };
+        let res = dr.propose_cpu(seq, tokens, max_draft, self);
+        self.drafter = Some(dr);
+        res
+    }
+
+    fn verify_draft(
+        &mut self,
+        seq: SeqId,
+        start_pos: usize,
+        tokens: &[u32],
+        block_table: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        let item = ForwardItem {
+            seq,
+            tokens: tokens.to_vec(),
+            start_pos,
+            block_table: block_table.to_vec(),
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        let tap_layers: Vec<usize> = self
+            .drafter
+            .as_ref()
+            .map(|d| d.target_layers().to_vec())
+            .unwrap_or_default();
+        let (rows, taps) = self.forward_one_with_opts(&item, &CpuOnlyAccel, true, &tap_layers)?;
+        if let (Some(dr), Some(tbuf)) = (self.drafter.as_mut(), taps) {
+            dr.ingest_hidden(seq, start_pos, tokens.len(), &tbuf)?;
+        }
+        Ok(rows)
     }
 
     fn embed(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
@@ -2466,6 +2667,9 @@ impl Backend for CpuGgufBackend {
     }
 
     fn truncate_seq(&mut self, seq: SeqId, new_computed_len: usize) {
+        if let Some(dr) = self.drafter.as_mut() {
+            dr.truncate(seq, new_computed_len);
+        }
         if let Some(cache) = self.kv_caches.get_mut(&seq) {
             cache.truncate(new_computed_len, &self.kv_dims, self.has_recurrent, &self.initial_recurrent);
         }

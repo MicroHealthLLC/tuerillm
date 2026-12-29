@@ -9,9 +9,11 @@ pub mod config;
 pub mod cpu;
 pub mod device;
 pub(crate) mod gpu_decode;
+pub(crate) mod moe_shaders;
 pub mod pool;
 pub mod qdot;
 pub mod shaders;
+pub mod spec;
 
 use std::path::Path;
 
@@ -40,11 +42,33 @@ pub fn load_desktop_backend(
     budget: TieredBudget,
     prefer_gpu_idx: Option<usize>,
 ) -> Result<Box<dyn Backend>> {
+    load_desktop_backend_with_draft(path, budget, prefer_gpu_idx, None)
+}
+
+/// Load the best available Desktop Mode backend for a GGUF model, optionally attaching a
+/// speculative drafter GGUF (`DFlash-2` / `DFlash-1` or a smaller standalone draft model).
+pub fn load_desktop_backend_with_draft(
+    path: &Path,
+    budget: TieredBudget,
+    prefer_gpu_idx: Option<usize>,
+    draft_path: Option<&Path>,
+) -> Result<Box<dyn Backend>> {
     if budget.vram_bytes > 0 {
         let adapters = probe_adapters();
         if let Some(chosen) = select_best_adapter(&adapters, prefer_gpu_idx) {
             match WgpuBackend::load(path, budget, Some(chosen)) {
-                Ok(wgpu_backend) => return Ok(Box::new(wgpu_backend)),
+                Ok(mut wgpu_backend) => {
+                    if let Some(dp) = draft_path {
+                        if let Err(err) = wgpu_backend.attach_drafter(dp, budget) {
+                            tracing::warn!(
+                                error = %err,
+                                draft = %dp.display(),
+                                "desktop speculative drafter failed to load; continuing without neural draft"
+                            );
+                        }
+                    }
+                    return Ok(Box::new(wgpu_backend));
+                }
                 Err(err) => {
                     tracing::warn!(
                         error = %err,
@@ -55,7 +79,17 @@ pub fn load_desktop_backend(
         }
     }
     tracing::info!("using multi-threaded pure-Rust CpuGgufBackend");
-    Ok(Box::new(CpuGgufBackend::load(path, budget)?))
+    let mut cpu = CpuGgufBackend::load(path, budget)?;
+    if let Some(dp) = draft_path {
+        if let Err(err) = cpu.attach_drafter(dp, budget) {
+            tracing::warn!(
+                error = %err,
+                draft = %dp.display(),
+                "desktop speculative drafter failed to load on CPU tier; continuing without neural draft"
+            );
+        }
+    }
+    Ok(Box::new(cpu))
 }
 
 #[cfg(test)]

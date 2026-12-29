@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use tllm_core::engine::{Backend, BackendInfo, ForwardItem};
 use tllm_core::kv::SeqId;
 use tllm_gguf::{GgmlType, Gguf};
+use wgpu::util::DeviceExt;
 
 use crate::cpu::{
     plan_tiered_placement, ComputeAccel, CpuGgufBackend, CpuOnlyAccel, DesktopModelConfig, ExpertCacheStats, Tier,
@@ -16,7 +17,8 @@ use crate::cpu::{
 };
 use crate::device::{open_device, WgpuAdapterInfo};
 use crate::gpu_decode::GpuDecoder;
-use crate::shaders::{has_wgsl_matvec, upload_packed_weight, WgpuComputePipelines};
+use crate::moe_shaders::{has_wgsl_mul_mat_id, pack_grouped_moe_jobs, MulMatIdParams};
+use crate::shaders::{has_wgsl_matvec, tiled_workgroups, upload_packed_weight, ElemParams, WgpuComputePipelines};
 
 pub(crate) struct GpuWeightBuffer {
     pub(crate) ty: GgmlType,
@@ -29,6 +31,20 @@ pub(crate) struct GpuWeightBuffer {
 pub(crate) struct WeightChunk {
     pub(crate) buf: wgpu::Buffer,
     pub(crate) rows: usize,
+}
+
+/// Contiguous GPU storage bank for `0..n_vram_experts` of one 3D MoE tensor (`*_exps.weight`).
+/// Enables single-dispatch `MUL_MAT_ID` across all active experts instead of one GPU call per expert.
+pub(crate) struct GpuExpertBank {
+    pub(crate) ty: GgmlType,
+    pub(crate) n_in: usize,
+    pub(crate) n_out: usize,
+    pub(crate) n_vram_experts: usize,
+    /// Padded byte stride between consecutive experts (always a multiple of 4).
+    pub(crate) exp_stride_bytes: usize,
+    /// Number of experts per buffer chunk (`== n_vram_experts` when the bank fits in one buffer).
+    pub(crate) experts_per_chunk: usize,
+    pub(crate) chunks: Vec<wgpu::Buffer>,
 }
 
 /// Row granularity of weight chunks (4 B * 256 rows = 1 KiB output alignment).
@@ -76,8 +92,10 @@ pub(crate) struct WgpuAccel {
     /// Cleared when the load-time self-check finds the adapter disagreeing with the CPU reference.
     pub(crate) enabled: bool,
     pub(crate) weights: HashMap<String, GpuWeightBuffer>,
-    /// Hot MoE experts uploaded to GPU storage buffers, keyed by `(tensor_name, expert_idx)`.
-    experts: HashMap<(String, usize), GpuWeightBuffer>,
+    /// Contiguous GPU expert banks for `MUL_MAT_ID` single-dispatch MoE (keyed by tensor name).
+    pub(crate) expert_banks: HashMap<String, GpuExpertBank>,
+    /// Fallback per-expert buffers for quant formats without a `MUL_MAT_ID` kernel.
+    experts_fallback: HashMap<(String, usize), GpuWeightBuffer>,
 }
 
 impl WgpuAccel {
@@ -85,6 +103,43 @@ impl WgpuAccel {
         let x_bytes = (n_rows as u64).saturating_mul(n_in as u64).saturating_mul(4);
         let out_bytes = (n_rows as u64).saturating_mul(n_out as u64).saturating_mul(4);
         x_bytes <= self.max_single_buf && out_bytes <= self.max_single_buf
+    }
+
+    /// Upload a `GpuExpertBank` covering experts `0..vram_exps` in contiguous 4-byte-aligned chunks.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_expert_bank(
+        device: &wgpu::Device,
+        name: &str,
+        ty: GgmlType,
+        n_in: usize,
+        n_out: usize,
+        vram_exps: usize,
+        full: &[u8],
+        max_single_buf: u64,
+    ) -> GpuExpertBank {
+        let exp_bytes = ty.bytes_for(n_in as u64) * n_out;
+        let exp_stride_bytes = exp_bytes.div_ceil(4) * 4;
+        let experts_per_chunk = (max_single_buf as usize / exp_stride_bytes.max(1)).max(1).min(vram_exps);
+        let mut chunks = Vec::new();
+        let mut e0 = 0usize;
+        while e0 < vram_exps {
+            let count = (vram_exps - e0).min(experts_per_chunk);
+            if exp_stride_bytes == exp_bytes {
+                let s = e0 * exp_bytes;
+                let e = (e0 + count) * exp_bytes;
+                chunks.push(upload_packed_weight(device, &format!("{name}#c{}", chunks.len()), &full[s..e]));
+            } else {
+                let mut buf_bytes = vec![0u8; count * exp_stride_bytes];
+                for i in 0..count {
+                    let src = (e0 + i) * exp_bytes;
+                    let dst = i * exp_stride_bytes;
+                    buf_bytes[dst..dst + exp_bytes].copy_from_slice(&full[src..src + exp_bytes]);
+                }
+                chunks.push(upload_packed_weight(device, &format!("{name}#c{}", chunks.len()), &buf_bytes));
+            }
+            e0 += count;
+        }
+        GpuExpertBank { ty, n_in, n_out, n_vram_experts: vram_exps, exp_stride_bytes, experts_per_chunk, chunks }
     }
 }
 
@@ -112,17 +167,307 @@ impl ComputeAccel for WgpuAccel {
         n_out: usize,
         n_rows: usize,
     ) -> Result<Option<Vec<f32>>> {
-        if !self.enabled {
+        if !self.enabled || !self.matmul_fits_device(n_in, n_out, n_rows) {
             return Ok(None);
         }
-        let Some(gw) = self.experts.get(&(name.to_string(), expert_idx)) else {
+        if let Some(gw) = self.experts_fallback.get(&(name.to_string(), expert_idx)) {
+            return Ok(Some(gw.matmul(self, x, n_in, n_out, n_rows)?));
+        }
+        let Some(bank) = self.expert_banks.get(name) else {
             return Ok(None);
         };
-        if !self.matmul_fits_device(n_in, n_out, n_rows) {
+        if expert_idx >= bank.n_vram_experts {
             return Ok(None);
         }
-        let out = gw.matmul(self, x, n_in, n_out, n_rows)?;
+        let Some(pipe) = self.pipelines.moe.mul_mat_id_pipeline(bank.ty) else {
+            return Ok(None);
+        };
+        let chunk_idx = expert_idx / bank.experts_per_chunk;
+        let local_exp = expert_idx % bank.experts_per_chunk;
+        let assigns: Vec<(usize, usize, usize)> = (0..n_rows).map(|r| (local_exp, r, r)).collect();
+        let (jobs, n_groups) = pack_grouped_moe_jobs(&assigns);
+        let (gx, gy) = tiled_workgroups(n_out as u32, self.pipelines.max_workgroups_per_dim);
+        let prm = MulMatIdParams {
+            n_in: n_in as u32,
+            n_out: n_out as u32,
+            n_groups: n_groups as u32,
+            out_tile_x: gx,
+            exp_stride_bytes: bank.exp_stride_bytes as u32,
+            _p1: 0,
+            _p2: 0,
+            _p3: 0,
+        };
+        let p_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("exp_mm_prm"),
+            contents: bytemuck::bytes_of(&prm),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let x_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("exp_mm_x"),
+            contents: bytemuck::cast_slice(x),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let j_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("exp_mm_jobs"),
+            contents: bytemuck::cast_slice(&jobs),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let out_floats = n_rows * n_out;
+        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("exp_mm_out"),
+            size: ((out_floats * 4) as u64).max(4),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("exp_mm_bg"),
+            layout: &self.pipelines.layout_ro3_rw,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: x_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: bank.chunks[chunk_idx].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: j_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: out_buf.as_entire_binding() },
+            ],
+        });
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("exp_mm") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(gx, gy, n_groups as u32);
+        }
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("exp_mm_stg"),
+            size: ((out_floats * 4) as u64).max(4),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        enc.copy_buffer_to_buffer(&out_buf, 0, &staging, 0, (out_floats * 4) as u64);
+        self.queue.submit(Some(enc.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv().context("wgpu map closed")?.context("exp_mm map failed")?;
+        let out: Vec<f32> = bytemuck::cast_slice(&staging.slice(..).get_mapped_range()).to_vec();
+        staging.unmap();
         Ok(Some(out))
+    }
+
+    fn has_gpu_expert(&self, name: &str, expert_idx: usize) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        self.expert_banks.get(name).is_some_and(|b| expert_idx < b.n_vram_experts)
+    }
+
+    fn try_moe_ffn_batch(
+        &self,
+        gate_name: &str,
+        up_name: &str,
+        down_name: &str,
+        inp: &[f32],
+        hidden: usize,
+        inter: usize,
+        use_gelu: bool,
+        assignments: &[(usize, usize, f32)],
+        out: &mut [f32],
+    ) -> Result<bool> {
+        if !self.enabled || assignments.is_empty() {
+            return Ok(false);
+        }
+        let (Some(gb), Some(ub), Some(db)) = (
+            self.expert_banks.get(gate_name),
+            self.expert_banks.get(up_name),
+            self.expert_banks.get(down_name),
+        ) else {
+            return Ok(false);
+        };
+        let (Some(gp), Some(up_p), Some(dp)) = (
+            self.pipelines.moe.mul_mat_id_pipeline(gb.ty),
+            self.pipelines.moe.mul_mat_id_pipeline(ub.ty),
+            self.pipelines.moe.mul_mat_id_pipeline(db.ty),
+        ) else {
+            return Ok(false);
+        };
+        let n_slots = assignments.len();
+        let max_buf = self.max_single_buf;
+        if (inp.len() * 4) as u64 > max_buf
+            || (n_slots * inter * 4) as u64 > max_buf
+            || (n_slots * hidden * 4) as u64 > max_buf
+        {
+            return Ok(false);
+        }
+
+        // Upload shared input `x` once; allocate intermediate gate/up/mid/down buffers once.
+        let x_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("moe_x"),
+            contents: bytemuck::cast_slice(inp),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let mk_sto = |label, floats: usize, copy_src: bool| {
+            let mut usage = wgpu::BufferUsages::STORAGE;
+            if copy_src {
+                usage |= wgpu::BufferUsages::COPY_SRC;
+            }
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: ((floats.div_ceil(4) * 4) * 4).max(16) as u64,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let fg_buf = mk_sto("moe_fg", n_slots * inter, false);
+        let fu_buf = mk_sto("moe_fu", n_slots * inter, false);
+        let fm_buf = mk_sto("moe_fm", n_slots * inter, false);
+        let fd_buf = mk_sto("moe_fd", n_slots * hidden, true);
+
+        let max_wg = self.pipelines.max_workgroups_per_dim;
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("moe_batch") });
+
+        // Helper to prepare grouped job buffers per chunk for one expert bank.
+        let build_chunk_dispatches = |bank: &GpuExpertBank, mode_down: bool| -> Vec<(usize, wgpu::Buffer, wgpu::Buffer, u32, u32, u32)> {
+            let mut per_chunk: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); bank.chunks.len()];
+            for (slot, &(tok_r, exp_id, _)) in assignments.iter().enumerate() {
+                let ci = exp_id / bank.experts_per_chunk;
+                let le = exp_id % bank.experts_per_chunk;
+                let xr = if mode_down { slot } else { tok_r };
+                per_chunk[ci].push((le, xr, slot));
+            }
+            let (gx, gy) = tiled_workgroups(bank.n_out as u32, max_wg);
+            let mut out_d = Vec::new();
+            for (ci, items) in per_chunk.into_iter().enumerate() {
+                if items.is_empty() {
+                    continue;
+                }
+                let (jobs, n_groups) = pack_grouped_moe_jobs(&items);
+                let prm = MulMatIdParams {
+                    n_in: bank.n_in as u32,
+                    n_out: bank.n_out as u32,
+                    n_groups: n_groups as u32,
+                    out_tile_x: gx,
+                    exp_stride_bytes: bank.exp_stride_bytes as u32,
+                    _p1: 0,
+                    _p2: 0,
+                    _p3: 0,
+                };
+                let p_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("moe_prm"),
+                    contents: bytemuck::bytes_of(&prm),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let j_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("moe_jobs"),
+                    contents: bytemuck::cast_slice(&jobs),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+                out_d.push((ci, p_buf, j_buf, gx, gy, n_groups as u32));
+            }
+            out_d
+        };
+
+        let gate_dispatches = build_chunk_dispatches(gb, false);
+        let up_dispatches = build_chunk_dispatches(ub, false);
+        let down_dispatches = build_chunk_dispatches(db, true);
+
+        let act_len = n_slots * inter;
+        let (agx, agy) = tiled_workgroups((act_len as u32).div_ceil(256), max_wg);
+        let act_prm = ElemParams { len: act_len as u32, wg_x: agx, _p1: 0, _p2: 0 };
+        let act_pbuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("moe_act_prm"),
+            contents: bytemuck::bytes_of(&act_prm),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let act_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("moe_act_bg"),
+            layout: &self.pipelines.layout_ro_ro_rw,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: act_pbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: fg_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: fu_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: fm_buf.as_entire_binding() },
+            ],
+        });
+
+        let make_mm_bgs = |bank: &GpuExpertBank,
+                           disps: &[(usize, wgpu::Buffer, wgpu::Buffer, u32, u32, u32)],
+                           in_b: &wgpu::Buffer,
+                           out_b: &wgpu::Buffer| {
+            disps
+                .iter()
+                .map(|(ci, p_buf, j_buf, gx, gy, gz)| {
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &self.pipelines.layout_ro3_rw,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: in_b.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: bank.chunks[*ci].as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 3, resource: j_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 4, resource: out_b.as_entire_binding() },
+                        ],
+                    });
+                    (bg, *gx, *gy, *gz)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let gate_bgs = make_mm_bgs(gb, &gate_dispatches, &x_buf, &fg_buf);
+        let up_bgs = make_mm_bgs(ub, &up_dispatches, &x_buf, &fu_buf);
+        let down_bgs = make_mm_bgs(db, &down_dispatches, &fm_buf, &fd_buf);
+
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(gp);
+            for (bg, gx, gy, gz) in &gate_bgs {
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(*gx, *gy, *gz);
+            }
+            pass.set_pipeline(up_p);
+            for (bg, gx, gy, gz) in &up_bgs {
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(*gx, *gy, *gz);
+            }
+            pass.set_pipeline(if use_gelu { &self.pipelines.gelu_mul } else { &self.pipelines.silu_mul });
+            pass.set_bind_group(0, &act_bg, &[]);
+            pass.dispatch_workgroups(agx, agy, 1);
+            pass.set_pipeline(dp);
+            for (bg, gx, gy, gz) in &down_bgs {
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(*gx, *gy, *gz);
+            }
+        }
+
+        let fd_floats = n_slots * hidden;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("moe_fd_stg"),
+            size: ((fd_floats * 4) as u64).max(4),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        enc.copy_buffer_to_buffer(&fd_buf, 0, &staging, 0, (fd_floats * 4) as u64);
+        self.queue.submit(Some(enc.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv().context("wgpu map closed")?.context("moe_batch map failed")?;
+        {
+            let mapped = staging.slice(..).get_mapped_range();
+            let fd_host: &[f32] = bytemuck::cast_slice(&mapped);
+            for (slot, &(tok_r, _, weight)) in assignments.iter().enumerate() {
+                let dst = &mut out[tok_r * hidden..(tok_r + 1) * hidden];
+                let src = &fd_host[slot * hidden..(slot + 1) * hidden];
+                for (o, &dv) in dst.iter_mut().zip(src) {
+                    *o += weight * dv;
+                }
+            }
+        }
+        staging.unmap();
+        Ok(true)
     }
 
     fn try_rms_norm(&self, x: &[f32], w: &[f32], n_rows: usize, dim: usize, eps: f32) -> Result<Option<Vec<f32>>> {
@@ -167,15 +512,59 @@ impl ComputeAccel for WgpuAccel {
             neox,
         )?))
     }
+
+    fn try_causal_attention(
+        &self,
+        q: &[f32],
+        k_hist: &[f32],
+        v_hist: &[f32],
+        n_tokens: usize,
+        start_pos: usize,
+        n_qh: usize,
+        n_kvh: usize,
+        hd: usize,
+        window: usize,
+        scale: f32,
+        softcap: f32,
+    ) -> Result<Option<Vec<f32>>> {
+        if !self.enabled || n_tokens < 4 || hd > 256 || n_qh > self.pipelines.max_workgroups_per_dim as usize {
+            return Ok(None);
+        }
+        let kv_bytes = ((start_pos + n_tokens) as u64)
+            .saturating_mul(n_kvh as u64)
+            .saturating_mul(hd as u64)
+            .saturating_mul(4);
+        let q_bytes = (q.len() as u64).saturating_mul(4);
+        if kv_bytes > self.max_single_buf || q_bytes > self.max_single_buf {
+            return Ok(None);
+        }
+        Ok(Some(self.pipelines.causal_attention(
+            &self.device,
+            &self.queue,
+            q,
+            k_hist,
+            v_hist,
+            n_tokens,
+            start_pos,
+            n_qh,
+            n_kvh,
+            hd,
+            window,
+            scale,
+            softcap,
+        )?))
+    }
 }
 
 /// Cross-platform pure-Rust `wgpu` backend (Metal, Vulkan, DX12) with Strata/LocalMaxxer tiered memory.
 pub struct WgpuBackend {
     adapter: WgpuAdapterInfo,
-    accel: WgpuAccel,
-    inner: CpuGgufBackend,
-    /// GPU-resident single-token decode graph (dense attention models fully resident in VRAM).
-    decoder: Option<GpuDecoder>,
+    pub(crate) accel: WgpuAccel,
+    pub(crate) inner: CpuGgufBackend,
+    /// GPU-resident single-command-buffer forward graph (dense and MoE attention models fully in VRAM).
+    pub(crate) decoder: Option<GpuDecoder>,
+    /// Optional desktop speculative drafter (DFlash-2 block diffusion or small draft GGUF).
+    pub(crate) drafter: Option<crate::spec::DesktopDrafter>,
 }
 
 impl WgpuBackend {
@@ -197,10 +586,7 @@ impl WgpuBackend {
         };
         let mut plan = plan_tiered_placement(&gguf, &cfg, effective_budget, max_single_buf)?;
         // Unified-memory adapters (Apple Silicon, APUs, iGPUs) draw "VRAM" and host RAM from the *same*
-        // physical pool, but the caller sizes both budgets from the machine's RAM independently
-        // (e.g. 0.75 x RAM for the GPU plus all available RAM for host copies = 1.75x RAM). That
-        // oversubscribes memory, pushes macOS into swap and turns decoding into minutes per token.
-        // Re-plan with the host-RAM tier limited to what the GPU tier left over.
+        // physical pool, so subtract GPU-resident bytes from the host-RAM tier to prevent swap.
         if adapter.unified_memory && plan.vram_used > 0 {
             let reduced = host_budget_after_gpu(effective_budget, true, plan.vram_used);
             plan = plan_tiered_placement(&gguf, &cfg, reduced, max_single_buf)?;
@@ -209,7 +595,9 @@ impl WgpuBackend {
 
         // Upload every tensor placed in `Tier::GpuVram` directly as packed GGUF bytes.
         let mut weights = HashMap::new();
-        let mut experts = HashMap::new();
+        let mut expert_banks = HashMap::new();
+        let mut experts_fallback = HashMap::new();
+        let mut total_gpu_experts = 0usize;
 
         for t in &gguf.tensors {
             if t.name.contains("_exps") && t.dims.len() >= 3 {
@@ -223,12 +611,27 @@ impl WgpuBackend {
                 if vram_exps > 0 && has_wgsl_matvec(t.ty) {
                     let n_in = t.dims[0] as usize;
                     let n_out = t.dims[1] as usize;
-                    let exp_bytes = t.ty.bytes_for(n_in as u64) * n_out;
                     let full = gguf.tensor_bytes(t)?;
-                    for e in 0..vram_exps {
-                        let s = e * exp_bytes;
-                        let buf = upload_packed_weight(&device, &format!("{}#e{e}", t.name), &full[s..s + exp_bytes]);
-                        experts.insert((t.name.clone(), e), GpuWeightBuffer::single(t.ty, buf, n_out));
+                    total_gpu_experts += vram_exps;
+                    if has_wgsl_mul_mat_id(t.ty) {
+                        let bank = WgpuAccel::upload_expert_bank(
+                            &device,
+                            &t.name,
+                            t.ty,
+                            n_in,
+                            n_out,
+                            vram_exps,
+                            full,
+                            max_single_buf,
+                        );
+                        expert_banks.insert(t.name.clone(), bank);
+                    } else {
+                        let exp_bytes = t.ty.bytes_for(n_in as u64) * n_out;
+                        for e in 0..vram_exps {
+                            let s = e * exp_bytes;
+                            let buf = upload_packed_weight(&device, &format!("{}#e{e}", t.name), &full[s..s + exp_bytes]);
+                            experts_fallback.insert((t.name.clone(), e), GpuWeightBuffer::single(t.ty, buf, n_out));
+                        }
                     }
                 }
             } else if plan.tier_of(&t.name) == Tier::GpuVram && has_wgsl_matvec(t.ty) && t.dims.len() >= 2 {
@@ -258,7 +661,8 @@ impl WgpuBackend {
             backend = ?adapter.backend,
             vendor = ?adapter.vendor,
             gpu_tensors = weights.len(),
-            gpu_experts = experts.len(),
+            gpu_expert_banks = expert_banks.len(),
+            gpu_experts = total_gpu_experts,
             vram_mb = plan.vram_used / (1024 * 1024),
             ram_mb = plan.ram_used / (1024 * 1024),
             mmap_mb = plan.mmap_bytes / (1024 * 1024),
@@ -266,18 +670,35 @@ impl WgpuBackend {
         );
 
         let mut inner = CpuGgufBackend::from_parts(gguf, cfg, plan)?;
-        let mut accel = WgpuAccel { device, queue, pipelines, max_single_buf, enabled: true, weights, experts };
+        let mut accel = WgpuAccel {
+            device,
+            queue,
+            pipelines,
+            max_single_buf,
+            enabled: true,
+            weights,
+            expert_banks,
+            experts_fallback,
+        };
         let mut decoder = GpuDecoder::new(&inner, &accel);
         if decoder.is_some() {
-            tracing::info!("GPU-resident single-token decode enabled (one command buffer per token)");
+            tracing::info!("GPU-resident single-command-buffer graph enabled (decode, prefill, verify)");
         }
         if std::env::var_os("TLLM_WGPU_NO_SELFCHECK").is_none() && inner.placement().mmap_bytes < (2u64 << 30) {
             self_check(&mut inner, &mut accel, &mut decoder);
         }
-        Ok(Self { adapter, accel, inner, decoder })
+        Ok(Self { adapter, accel, inner, decoder, drafter: None })
     }
 
-    /// Whether single-token decode runs as one GPU-resident command buffer per token.
+    /// Attach a desktop speculative drafter (DFlash-2 or standalone small draft GGUF).
+    pub fn attach_drafter(&mut self, draft_path: &Path, budget: TieredBudget) -> Result<()> {
+        let d = crate::spec::DesktopDrafter::load(draft_path, self.inner.config(), budget, Some(&self.accel))?;
+        tracing::info!(kind = d.kind_name(), path = %draft_path.display(), "attached desktop speculative drafter");
+        self.drafter = Some(d);
+        Ok(())
+    }
+
+    /// Whether the single-command-buffer GPU-resident graph is active.
     pub fn resident_decode_active(&self) -> bool {
         self.decoder.is_some()
     }
@@ -285,6 +706,11 @@ impl WgpuBackend {
     /// Whether GPU kernels are enabled (cleared when the load-time self-check disagreed with the CPU).
     pub fn gpu_compute_enabled(&self) -> bool {
         self.accel.enabled
+    }
+
+    /// Whether a neural speculative drafter (DFlash-2 or draft GGUF) is attached.
+    pub fn has_drafter(&self) -> bool {
+        self.drafter.is_some()
     }
 
     pub fn adapter_info(&self) -> &WgpuAdapterInfo {
@@ -304,7 +730,56 @@ impl WgpuBackend {
     }
 
     pub fn free_seq(&mut self, seq: SeqId) {
+        if let Some(d) = self.decoder.as_mut() {
+            d.free_seq(seq);
+        }
+        if let Some(dr) = self.drafter.as_mut() {
+            dr.release(seq);
+        }
         self.inner.free_seq(seq);
+    }
+
+    fn run_item(
+        &mut self,
+        it: &ForwardItem,
+        all_logits: bool,
+    ) -> Result<Vec<Vec<f32>>> {
+        let tap_layers: Vec<usize> = self
+            .drafter
+            .as_ref()
+            .map(|d| d.target_layers().to_vec())
+            .unwrap_or_default();
+
+        let (logits, taps) = if let Some(dec) = self.decoder.as_mut() {
+            if it.embed_overrides.is_empty() && !it.tokens.is_empty() {
+                match dec.forward_tokens(
+                    &mut self.inner,
+                    &self.accel,
+                    it.seq,
+                    &it.tokens,
+                    it.start_pos,
+                    it.need_logits,
+                    all_logits,
+                    &tap_layers,
+                ) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "GPU-resident forward failed; falling back to per-op path");
+                        self.decoder = None;
+                        self.inner.forward_one_with_opts(it, &self.accel, all_logits, &tap_layers)?
+                    }
+                }
+            } else {
+                self.inner.forward_one_with_opts(it, &self.accel, all_logits, &tap_layers)?
+            }
+        } else {
+            self.inner.forward_one_with_opts(it, &self.accel, all_logits, &tap_layers)?
+        };
+
+        if let (Some(dr), Some(tbuf)) = (self.drafter.as_mut(), taps) {
+            dr.ingest_hidden(it.seq, it.start_pos, it.tokens.len(), &tbuf)?;
+        }
+        Ok(logits)
     }
 }
 
@@ -314,31 +789,41 @@ impl Backend for WgpuBackend {
     }
 
     fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
-        if let Some(dec) = self.decoder.as_mut() {
-            if !items.is_empty()
-                && items.iter().all(|it| it.tokens.len() == 1 && it.need_logits && it.embed_overrides.is_empty())
-            {
-                let mut out = Vec::with_capacity(items.len());
-                let mut failure = None;
-                for it in items {
-                    match dec.step(&mut self.inner, &self.accel, it) {
-                        Ok(l) => out.push(l),
-                        Err(e) => {
-                            failure = Some(e);
-                            break;
-                        }
-                    }
-                }
-                match failure {
-                    None => return Ok(out),
-                    Some(e) => {
-                        tracing::warn!(error = %e, "GPU-resident decode failed; falling back to per-op path");
-                        self.decoder = None;
-                    }
-                }
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            let mut rows = self.run_item(it, false)?;
+            if let Some(last) = rows.pop() {
+                out.push(last);
             }
         }
-        self.inner.forward_with_accel(items, &self.accel)
+        Ok(out)
+    }
+
+    fn propose_draft(&mut self, seq: SeqId, tokens: &[u32], max_draft: usize) -> Result<Vec<u32>> {
+        let Some(mut dr) = self.drafter.take() else {
+            return Ok(vec![]);
+        };
+        let res = dr.propose(seq, tokens, max_draft, &self.inner, &self.accel);
+        self.drafter = Some(dr);
+        res
+    }
+
+    fn verify_draft(
+        &mut self,
+        seq: SeqId,
+        start_pos: usize,
+        tokens: &[u32],
+        block_table: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        let item = ForwardItem {
+            seq,
+            tokens: tokens.to_vec(),
+            start_pos,
+            block_table: block_table.to_vec(),
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        self.run_item(&item, true)
     }
 
     fn embed(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
@@ -349,12 +834,18 @@ impl Backend for WgpuBackend {
         if let Some(d) = self.decoder.as_mut() {
             d.truncate_seq(seq, new_computed_len);
         }
+        if let Some(dr) = self.drafter.as_mut() {
+            dr.truncate(seq, new_computed_len);
+        }
         self.inner.truncate_seq(seq, new_computed_len);
     }
 
     fn release(&mut self, seq: SeqId) {
         if let Some(d) = self.decoder.as_mut() {
             d.free_seq(seq);
+        }
+        if let Some(dr) = self.drafter.as_mut() {
+            dr.release(seq);
         }
         self.inner.release(seq);
     }
@@ -388,12 +879,12 @@ fn logits_agree(reference: &[f32], got: &[f32]) -> (f32, bool) {
 }
 
 /// Load-time golden check of the live adapter against the verified CPU reference: a short prefill
-/// (per-op GPU kernels incl. the batched matmuls) and one decode step (resident graph) on the real
-/// weights. A mismatching driver/shader combination (the symptom on the user's Mac was gibberish
-/// tokens) is disabled instead of silently producing garbage; the CPU tier takes over.
+/// (per-op GPU kernels incl. batched matmuls / MoE) and resident-graph prefill + decode on the real
+/// weights. Any mismatching driver/shader combination is disabled instead of producing gibberish.
 fn self_check(inner: &mut CpuGgufBackend, accel: &mut WgpuAccel, decoder: &mut Option<GpuDecoder>) {
     const SEQ_REF: SeqId = u64::MAX - 1;
     const SEQ_GPU: SeqId = u64::MAX - 2;
+    const SEQ_RES: SeqId = u64::MAX - 3;
     let vocab = inner.config().vocab.max(8) as u32;
     let toks: Vec<u32> = vec![3 % vocab, 17 % vocab, 29 % vocab];
     let next: u32 = 41 % vocab;
@@ -432,29 +923,39 @@ fn self_check(inner: &mut CpuGgufBackend, accel: &mut WgpuAccel, decoder: &mut O
         accel.enabled = false;
         *decoder = None;
     } else if let Some(dec) = decoder.as_mut() {
-        let r = run(inner, item(SEQ_REF, vec![next], toks.len()), &CpuOnlyAccel);
-        let g = dec.step(inner, accel, &item(SEQ_GPU, vec![next], toks.len())).ok();
-        let ok = match (r, g) {
-            (Some(r), Some(g)) => {
-                let (cos, top_ok) = logits_agree(&r, &g);
-                tracing::info!(cosine = cos, top_ok, "GPU resident-decode self-check vs CPU reference");
+        // Check resident multi-token prefill AND single-token decode against CPU.
+        let r_dec = run(inner, item(SEQ_REF, vec![next], toks.len()), &CpuOnlyAccel);
+        let g_pre = dec
+            .forward_tokens(inner, accel, SEQ_RES, &toks, 0, true, false, &[])
+            .ok()
+            .and_then(|(mut v, _)| v.pop());
+        let g_dec = dec
+            .forward_tokens(inner, accel, SEQ_RES, &[next], toks.len(), true, false, &[])
+            .ok()
+            .and_then(|(mut v, _)| v.pop());
+        let ok = match (g_pre, r_dec, g_dec) {
+            (Some(gp), Some(rd), Some(gd)) => {
+                let (c1, t1) = logits_agree(&reference, &gp);
+                let (c2, t2) = logits_agree(&rd, &gd);
+                tracing::info!(prefill_cos = c1, decode_cos = c2, "GPU resident-graph self-check vs CPU reference");
                 if std::env::var_os("TLLM_WGPU_DEBUG").is_some() {
-                    eprintln!("[tllm-wgpu] decode self-check cosine={cos} top_ok={top_ok}");
+                    eprintln!("[tllm-wgpu] resident prefill cos={c1} top={t1}, decode cos={c2} top={t2}");
                 }
-                cos >= 0.95 && top_ok
+                c1 >= 0.95 && t1 && c2 >= 0.95 && t2
             }
             _ => false,
         };
         if !ok {
-            tracing::warn!("GPU-resident decode disagrees with the CPU reference; using the per-op path");
+            tracing::warn!("GPU-resident graph disagrees with the CPU reference; using the per-op path");
             *decoder = None;
         }
-    }
-    if let Some(d) = decoder.as_mut() {
-        d.free_seq(SEQ_GPU);
+        if let Some(d) = decoder.as_mut() {
+            d.free_seq(SEQ_RES);
+        }
     }
     inner.free_seq(SEQ_REF);
     inner.free_seq(SEQ_GPU);
+    inner.free_seq(SEQ_RES);
     tracing::info!(ms = t0.elapsed().as_millis() as u64, "GPU self-check finished");
 }
 
@@ -509,8 +1010,8 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
-    /// The resident single-command-buffer decode graph must reproduce the CPU reference on a gated,
-    /// sandwich-normed, SWA + NoPE model, across prefill -> decode mirroring and `truncate_seq` rollback.
+    /// The resident single-command-buffer graph must reproduce the CPU reference on a gated,
+    /// sandwich-normed, SWA + NoPE model, across prefill -> decode -> verify_draft -> truncate_seq.
     #[test]
     fn resident_decode_matches_cpu_for_glimmer_prefill_decode_truncate() {
         if crate::device::probe_adapters().is_empty() {
@@ -521,7 +1022,7 @@ mod tests {
             TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
         let mut cpu = CpuGgufBackend::load(&path, budget).unwrap();
         let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
-        assert!(gpu.decoder.is_some(), "dense glimmer model must use the resident decode graph");
+        assert!(gpu.decoder.is_some(), "dense glimmer model must use the resident GPU graph");
 
         let item = |tokens: Vec<u32>, start_pos: usize| ForwardItem {
             seq: 1,
@@ -546,19 +1047,19 @@ mod tests {
             let g = gpu.forward(&[item(vec![tok], pos)]).unwrap();
             close(&c[0], &g[0], &format!("decode pos {pos}"));
         }
-        // Roll back (speculative-decoding style) and re-decode a different token at the same position.
+        // Roll back (speculative-decoding style) and verify a multi-token draft in one GPU pass.
         cpu.truncate_seq(1, 4);
         gpu.truncate_seq(1, 4);
-        let c = cpu.forward(&[item(vec![7], 4)]).unwrap();
-        let g = gpu.forward(&[item(vec![7], 4)]).unwrap();
-        close(&c[0], &g[0], "decode after truncate");
-        // A second prefill chunk after decoding must be mirrored onto the GPU lazily.
-        let c = cpu.forward(&[item(vec![2, 9], 5)]).unwrap();
-        let g = gpu.forward(&[item(vec![2, 9], 5)]).unwrap();
-        close(&c[0], &g[0], "chunked prefill");
+        let c_ver = cpu.verify_draft(1, 4, &[7, 2, 9], &[0]).unwrap();
+        let g_ver = gpu.verify_draft(1, 4, &[7, 2, 9], &[0]).unwrap();
+        assert_eq!(c_ver.len(), 3);
+        assert_eq!(g_ver.len(), 3);
+        for i in 0..3 {
+            close(&c_ver[i], &g_ver[i], &format!("verify_draft row {i}"));
+        }
         let c = cpu.forward(&[item(vec![3], 7)]).unwrap();
         let g = gpu.forward(&[item(vec![3], 7)]).unwrap();
-        close(&c[0], &g[0], "decode after chunked prefill");
+        close(&c[0], &g[0], "decode after verify_draft");
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
@@ -577,7 +1078,8 @@ mod tests {
             max_single_buf,
             enabled: true,
             weights: HashMap::new(),
-            experts: HashMap::new(),
+            expert_banks: HashMap::new(),
+            experts_fallback: HashMap::new(),
         };
         let (n_in, n_out, n_rows) = (8usize, 600usize, 3usize);
         let w: Vec<f32> = (0..n_in * n_out).map(|i| ((i as f32) * 0.37).sin()).collect();
@@ -623,5 +1125,151 @@ mod tests {
         assert_eq!(r.vram_bytes, 12 * GIB);
         assert_eq!(host_budget_after_gpu(b, true, 20 * GIB).ram_bytes, 0);
         assert_eq!(host_budget_after_gpu(b, false, 10 * GIB).ram_bytes, 14 * GIB);
+    }
+
+    /// Build a small synthetic Qwen3-MoE GGUF (gated MoE with 4 experts, top_k=2, F32 weights)
+    /// and verify both CPU grouped MoE execution and (when an adapter is present) GPU-resident
+    /// single-command-buffer MoE + `GpuExpertBank` + `verify_draft` match bit-closely.
+    #[test]
+    fn moe_grouped_and_resident_gpu_graph_match_cpu_reference() {
+        use tllm_gguf::write::Builder;
+        use tllm_gguf::Value;
+        let hidden = 32usize;
+        let n_ff = 16usize;
+        let n_experts = 4usize;
+        let top_k = 2usize;
+        let vocab = 16usize;
+        let n_q_heads = 2usize;
+        let n_kv_heads = 1usize;
+        let head_dim = 16usize;
+        let q_dim = n_q_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+        let pat = |len: usize, seed: f32| -> Vec<u8> {
+            let v: Vec<f32> = (0..len).map(|i| (((i as f32 + seed) * 0.17).sin()) * 0.25).collect();
+            bytemuck::cast_slice(&v).to_vec()
+        };
+        let ones = |len: usize| -> Vec<u8> { bytemuck::cast_slice(&vec![1.0f32; len]).to_vec() };
+
+        let b = Builder::new()
+            .kv("general.architecture", Value::String("qwen3moe".into()))
+            .kv("qwen3moe.block_count", Value::U32(1))
+            .kv("qwen3moe.embedding_length", Value::U32(hidden as u32))
+            .kv("qwen3moe.attention.head_count", Value::U32(n_q_heads as u32))
+            .kv("qwen3moe.attention.head_count_kv", Value::U32(n_kv_heads as u32))
+            .kv("qwen3moe.attention.key_length", Value::U32(head_dim as u32))
+            .kv("qwen3moe.expert_feed_forward_length", Value::U32(n_ff as u32))
+            .kv("qwen3moe.expert_count", Value::U32(n_experts as u32))
+            .kv("qwen3moe.expert_used_count", Value::U32(top_k as u32))
+            .kv("qwen3moe.vocab_size", Value::U32(vocab as u32))
+            .kv("qwen3moe.context_length", Value::U32(64))
+            .kv("qwen3moe.rope.freq_base", Value::F32(10_000.0))
+            .kv("qwen3moe.attention.layer_norm_rms_epsilon", Value::F32(1e-5))
+            .tensor("token_embd.weight", &[hidden as u64, vocab as u64], GgmlType::F32, pat(hidden * vocab, 1.0))
+            .tensor("blk.0.attn_norm.weight", &[hidden as u64], GgmlType::F32, ones(hidden))
+            .tensor("blk.0.attn_q.weight", &[hidden as u64, q_dim as u64], GgmlType::F32, pat(hidden * q_dim, 2.0))
+            .tensor("blk.0.attn_k.weight", &[hidden as u64, kv_dim as u64], GgmlType::F32, pat(hidden * kv_dim, 3.0))
+            .tensor("blk.0.attn_v.weight", &[hidden as u64, kv_dim as u64], GgmlType::F32, pat(hidden * kv_dim, 4.0))
+            .tensor("blk.0.attn_output.weight", &[q_dim as u64, hidden as u64], GgmlType::F32, pat(q_dim * hidden, 5.0))
+            .tensor("blk.0.ffn_norm.weight", &[hidden as u64], GgmlType::F32, ones(hidden))
+            .tensor(
+                "blk.0.ffn_gate_inp.weight",
+                &[hidden as u64, n_experts as u64],
+                GgmlType::F32,
+                pat(hidden * n_experts, 6.0),
+            )
+            .tensor(
+                "blk.0.ffn_gate_exps.weight",
+                &[hidden as u64, n_ff as u64, n_experts as u64],
+                GgmlType::F32,
+                pat(hidden * n_ff * n_experts, 7.0),
+            )
+            .tensor(
+                "blk.0.ffn_up_exps.weight",
+                &[hidden as u64, n_ff as u64, n_experts as u64],
+                GgmlType::F32,
+                pat(hidden * n_ff * n_experts, 8.0),
+            )
+            .tensor(
+                "blk.0.ffn_down_exps.weight",
+                &[n_ff as u64, hidden as u64, n_experts as u64],
+                GgmlType::F32,
+                pat(n_ff * hidden * n_experts, 9.0),
+            )
+            .tensor("output_norm.weight", &[hidden as u64], GgmlType::F32, ones(hidden))
+            .tensor("output.weight", &[hidden as u64, vocab as u64], GgmlType::F32, pat(hidden * vocab, 10.0));
+
+        let dir = std::env::temp_dir().join(format!("tllm-moe-resident-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("moe.gguf");
+        std::fs::write(&path, b.build()).unwrap();
+
+        let budget =
+            TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        let mut cpu = CpuGgufBackend::load(&path, budget).unwrap();
+
+        // Multi-token prefill (10 tokens -> exercises grouped CPU MoE + tiled GEMM on GPU) vs 1-by-1 decode.
+        let prompt = vec![1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let full = cpu
+            .forward(&[ForwardItem {
+                seq: 1,
+                tokens: prompt.clone(),
+                start_pos: 0,
+                block_table: vec![],
+                need_logits: true,
+                embed_overrides: vec![],
+            }])
+            .unwrap();
+        let mut seq2_last = vec![];
+        for (pos, &tok) in prompt.iter().enumerate() {
+            let r = cpu
+                .forward(&[ForwardItem {
+                    seq: 2,
+                    tokens: vec![tok],
+                    start_pos: pos,
+                    block_table: vec![],
+                    need_logits: pos + 1 == prompt.len(),
+                    embed_overrides: vec![],
+                }])
+                .unwrap();
+            if let Some(l) = r.into_iter().next() {
+                seq2_last = l;
+            }
+        }
+        for (a, b) in full[0].iter().zip(&seq2_last) {
+            assert!((a - b).abs() < 1e-4, "CPU grouped MoE prefill vs decode mismatch: {a} vs {b}");
+        }
+
+        // Verify `decode_desc` accepts this MoE model for the resident GPU graph.
+        assert!(cpu.decode_desc().is_some(), "MoE model should qualify for resident GPU graph");
+
+        // When a GPU adapter is present, verify WgpuBackend uses GpuExpertBank + resident MoE graph
+        // and matches CPU across prefill, decode, and verify_draft.
+        if !crate::device::probe_adapters().is_empty() {
+            let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+            assert!(!gpu.accel.expert_banks.is_empty(), "MoE experts must load into contiguous GpuExpertBank");
+            assert!(gpu.resident_decode_active(), "resident GPU MoE graph must be active");
+            let g_full = gpu
+                .forward(&[ForwardItem {
+                    seq: 1,
+                    tokens: prompt.clone(),
+                    start_pos: 0,
+                    block_table: vec![],
+                    need_logits: true,
+                    embed_overrides: vec![],
+                }])
+                .unwrap();
+            for (c, g) in full[0].iter().zip(&g_full[0]) {
+                assert!((c - g).abs() < 1e-3, "GPU MoE prefill mismatch: cpu={c} gpu={g}");
+            }
+            let c_ver = cpu.verify_draft(1, prompt.len(), &[11, 12, 13], &[]).unwrap();
+            let g_ver = gpu.verify_draft(1, prompt.len(), &[11, 12, 13], &[]).unwrap();
+            for i in 0..3 {
+                for (c, g) in c_ver[i].iter().zip(&g_ver[i]) {
+                    assert!((c - g).abs() < 1e-3, "GPU MoE verify row {i} mismatch: cpu={c} gpu={g}");
+                }
+            }
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
