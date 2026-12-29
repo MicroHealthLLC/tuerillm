@@ -39,9 +39,9 @@ fn status_text(app: &App) -> (String, String) {
     } else if !app.slash_menu().is_empty() {
         "↑↓ choose · Tab complete · Enter run · Esc close "
     } else if app.busy.is_some() {
-        "esc stop "
+        "^O thinking · esc stop "
     } else {
-        "F10 menus · / commands · ^D exit "
+        "F10 menus · / commands · ^O thinking · ^D exit "
     };
     (left, right.to_owned())
 }
@@ -76,6 +76,19 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             })
             .collect();
         frame.render_widget(Paragraph::new(bar), areas.scroll_bar);
+    }
+
+    // The system monitor.
+    if areas.monitor.height > 0 {
+        if let Some(panel) = &app.monitor {
+            let lines: Vec<Line<'_>> = panel
+                .lines(width, theme)
+                .into_iter()
+                .take(usize::from(areas.monitor.height))
+                .map(|row| Line::from(row.into_iter().map(|(st, t)| Span::styled(t, st)).collect::<Vec<_>>()))
+                .collect();
+            frame.render_widget(Paragraph::new(lines), areas.monitor);
+        }
     }
 
     // The working indicator.

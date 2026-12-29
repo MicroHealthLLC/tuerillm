@@ -1776,7 +1776,8 @@ fn estimate_intel_bw(name: &str, integrated: bool) -> f64 {
     256.0
 }
 
-fn detect_ram_bytes() -> (u64, u64) {
+/// `(total, available)` RAM in bytes, cheap enough to sample every second (the TUI monitor).
+pub fn detect_ram_bytes() -> (u64, u64) {
     #[cfg(target_os = "linux")]
     {
         if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {

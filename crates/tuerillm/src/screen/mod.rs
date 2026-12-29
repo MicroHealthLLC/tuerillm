@@ -18,6 +18,7 @@ mod cells;
 mod commands;
 mod markdown;
 mod menu_bar;
+mod monitor;
 mod state;
 mod terminal;
 mod view;
@@ -26,7 +27,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -42,7 +43,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::tls::ClientTls;
 use crate::tui::{default_local_url, default_plain_key, discover_desktop_session, fetch_live_models};
 use commands::Run;
-use state::{App, Busy, Effect, Entry, Level, Picker, Purpose};
+use state::{App, Busy, Effect, Entry, Level, Picker, Purpose, ThinkSplit};
 
 type Term = Terminal<cells::Painter<CrosstermBackend<std::io::Stdout>>>;
 
@@ -61,6 +62,7 @@ enum Msg {
     Markdown(String),
     Update(Option<String>),
     Pick(Picker),
+    Monitor(monitor::Sample),
 }
 
 /// The server the chat talks to.
@@ -85,6 +87,51 @@ struct Chat {
     tools: bool,
     /// The reply being streamed: its entry, its task.
     live: Option<(usize, tokio::task::JoinHandle<()>)>,
+    /// How the reply streaming now is going.
+    progress: Option<Progress>,
+}
+
+/// The live reply's numbers, for the working line: what phase it is in and how fast it goes.
+struct Progress {
+    sent: Instant,
+    first: Option<Instant>,
+    /// When the answer (not the thinking) started.
+    answer: Option<Instant>,
+    chunks: usize,
+    split: ThinkSplit,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self { sent: Instant::now(), first: None, answer: None, chunks: 0, split: ThinkSplit::default() }
+    }
+
+    /// The working line's tail: waiting for the first token, thinking, or writing, with the rate.
+    fn activity(&self) -> String {
+        let Some(first) = self.first else {
+            let wait = self.sent.elapsed().as_secs();
+            return if wait >= 15 {
+                "waiting for the first token (prompt prefill) · Monitor ▸ System monitor shows the server's load".into()
+            } else {
+                "waiting for the first token (prompt prefill)".into()
+            };
+        };
+        let phase = if self.answer.is_some() { "writing" } else { "thinking" };
+        let gen = first.elapsed().as_secs_f64();
+        let tps = if self.chunks > 1 && gen > 0.2 { (self.chunks - 1) as f64 / gen } else { 0.0 };
+        format!(
+            "{phase} · {} tokens · {tps:.1} tok/s · first token after {:.1}s",
+            self.chunks,
+            first.duration_since(self.sent).as_secs_f64()
+        )
+    }
+}
+
+/// What the monitor samples: the server the chat talks to, and its process.
+#[derive(Clone, Default)]
+struct MonitorTarget {
+    conn: Option<(reqwest::Client, String, Option<String>)>,
+    pid: Option<u32>,
 }
 
 /// The server this screen started.
@@ -92,6 +139,7 @@ struct Server {
     cancel: Option<oneshot::Sender<()>>,
     model: String,
     log: PathBuf,
+    pid: Option<u32>,
 }
 
 /// Reads keys on its own thread; pauses (and stops reading stdin) while a guided flow runs.
@@ -154,6 +202,9 @@ struct Session {
     command: Option<(usize, oneshot::Sender<()>)>,
     mouse: bool,
     quit: bool,
+    /// The system monitor's sampling task, while the panel is on.
+    monitor: Option<tokio::task::JoinHandle<()>>,
+    monitor_target: Arc<Mutex<MonitorTarget>>,
 }
 
 fn data_dir() -> PathBuf {
@@ -184,11 +235,14 @@ pub async fn run(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Res
             show_reasoning: true,
             tools: false,
             live: None,
+            progress: None,
         },
         server: None,
         command: None,
         mouse: true,
         quit: false,
+        monitor: None,
+        monitor_target: Arc::new(Mutex::new(MonitorTarget::default())),
     };
     s.app.version = crate::update::CURRENT_VERSION.to_owned();
     s.refresh_status();
@@ -244,6 +298,7 @@ pub async fn run(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Res
                 dirty = true;
             }
             _ = tick.tick() => {
+                s.tick();
                 dirty |= s.app.busy.is_some();
             }
         }
@@ -268,6 +323,34 @@ impl Session {
             (None, Some(s)) => format!("loading {}", s.model),
             (None, None) => String::new(),
         };
+        if let Ok(mut t) = self.monitor_target.lock() {
+            t.conn = self.conn.as_ref().map(|c| (c.client.clone(), c.url.clone(), c.key.clone()));
+            t.pid = self.server.as_ref().and_then(|s| s.pid);
+        }
+    }
+
+    /// Every spinner frame: the live reply's phase and rate on the working line.
+    fn tick(&mut self) {
+        if self.app.busy == Some(Busy::Reply) {
+            if let Some(p) = &self.chat.progress {
+                self.app.activity = p.activity();
+            }
+        }
+    }
+
+    /// Monitor ▸ System monitor and `/monitor`: the live panel on or off.
+    fn toggle_monitor(&mut self) {
+        if let Some(h) = self.monitor.take() {
+            h.abort();
+            self.app.monitor = None;
+            self.app.notice(Level::Ok, "System monitor off.");
+            return;
+        }
+        self.app.monitor = Some(monitor::Panel::default());
+        let tx = self.tx.clone();
+        let target = self.monitor_target.clone();
+        self.monitor = Some(tokio::spawn(monitor_loop(target, tx)));
+        self.app.notice(Level::Ok, "System monitor on: CPU, RAM, GPU, the server process and its tok/s, every second.");
     }
 
     fn welcome(&mut self) {
@@ -335,22 +418,7 @@ impl Session {
 
     fn message(&mut self, m: Msg) {
         match m {
-            Msg::Reply { reasoning, text } => {
-                if let Some((i, _)) = &self.chat.live {
-                    let show = self.chat.show_reasoning;
-                    self.app.edit(*i, |e| {
-                        if let Entry::Assistant { reasoning: r, content, .. } = e {
-                            if reasoning {
-                                if show {
-                                    r.push_str(&text);
-                                }
-                            } else {
-                                content.push_str(&text);
-                            }
-                        }
-                    });
-                }
-            }
+            Msg::Reply { reasoning, text } => self.reply_text(reasoning, &text),
             Msg::ReplyDone { stats } => self.finish_reply(stats),
             Msg::ReplyError(e) => {
                 self.finish_reply(String::new());
@@ -427,6 +495,11 @@ impl Session {
                 }
                 self.app.update = v;
             }
+            Msg::Monitor(sample) => {
+                if let Some(panel) = &mut self.app.monitor {
+                    panel.update(sample);
+                }
+            }
             Msg::Pick(p) => {
                 if p.items.is_empty() {
                     self.app.notice(Level::Warn, format!("{}: nothing to choose from.", p.title));
@@ -450,17 +523,70 @@ impl Session {
         self.refresh_status();
     }
 
+    /// A piece of the reply streaming in: the thinking (from the server, or
+    /// split out of `<think>` tags here) or the answer.
+    fn reply_text(&mut self, reasoning: bool, text: &str) {
+        let Some((i, _)) = &self.chat.live else { return };
+        let i = *i;
+        let Some(p) = &mut self.chat.progress else { return };
+        let now = Instant::now();
+        p.first.get_or_insert(now);
+        p.chunks += 1;
+        let split = if reasoning {
+            p.split.mark_answered();
+            state::Split { reasoning: text.to_owned(), ..Default::default() }
+        } else {
+            p.split.push(text)
+        };
+        if !split.content.trim().is_empty() && p.answer.is_none() {
+            p.answer = Some(now);
+        }
+        let started = p.first;
+        let answer = p.answer;
+        let show = self.chat.show_reasoning;
+        self.app.edit(i, |e| {
+            if let Entry::Assistant { reasoning: r, content, thought_for, .. } = e {
+                if split.reclassify {
+                    let moved = std::mem::take(content);
+                    r.push_str(&moved);
+                }
+                if show {
+                    r.push_str(&split.reasoning);
+                }
+                content.push_str(&split.content);
+                if let (Some(a), Some(f), None, false) = (answer, started, *thought_for, r.trim().is_empty()) {
+                    *thought_for = Some(a.duration_since(f));
+                }
+            }
+        });
+    }
+
     fn finish_reply(&mut self, stats: String) {
         let Some((i, handle)) = self.chat.live.take() else { return };
         handle.abort();
+        let progress = self.chat.progress.take();
+        let rest = progress.as_ref().map(|p| p.split.clone().finish()).unwrap_or_default();
+        let show = self.chat.show_reasoning;
         let mut answer = String::new();
         self.app.edit(i, |e| {
-            if let Entry::Assistant { content, streaming, stats: st, .. } = e {
+            if let Entry::Assistant { content, reasoning, streaming, stats: st, thought_for, .. } = e {
+                if show {
+                    reasoning.push_str(&rest.reasoning);
+                }
+                content.push_str(&rest.content);
+                if thought_for.is_none() && !reasoning.trim().is_empty() {
+                    *thought_for = progress.as_ref().and_then(|p| p.first.map(|f| f.elapsed()));
+                }
                 *streaming = false;
-                *st = stats;
+                *st = stats.clone();
                 answer = content.clone();
             }
         });
+        if let Some(panel) = &mut self.app.monitor {
+            if stats.starts_with('⚡') {
+                panel.last_reply = stats.trim_start_matches('⚡').trim().to_owned();
+            }
+        }
         if !answer.is_empty() {
             self.chat.messages.push(json!({"role": "assistant", "content": answer}));
         } else if self.chat.messages.last().is_some_and(|m| m["role"] == "user") {
@@ -468,6 +594,7 @@ impl Session {
         }
         if self.app.busy == Some(Busy::Reply) {
             self.app.busy = None;
+            self.app.activity.clear();
         }
     }
 
@@ -538,10 +665,13 @@ impl Session {
             content: String::new(),
             streaming: true,
             stats: String::new(),
+            thought_for: None,
         });
         let tx = self.tx.clone();
         let handle = tokio::spawn(stream_reply(conn, body, tx));
         self.chat.live = Some((entry, handle));
+        self.chat.progress = Some(Progress::new());
+        self.app.activity = "waiting for the first token (prompt prefill)".into();
         self.app.busy = Some(Busy::Reply);
         self.app.busy_since = Instant::now();
         self.app.anchor = None;
@@ -609,6 +739,8 @@ impl Session {
                 self.chat.show_reasoning = !self.chat.show_reasoning;
                 self.app.notice(Level::Ok, format!("Reasoning shown: {}", on_off(self.chat.show_reasoning)));
             }
+            "expand" => self.app.toggle_thinking(),
+            "monitor" => self.toggle_monitor(),
             "tools" => {
                 self.chat.tools = !self.chat.tools;
                 self.app.notice(Level::Ok, format!("Server-side MCP tools: {}", on_off(self.chat.tools)));
@@ -914,7 +1046,8 @@ impl Session {
             Err(e) => return self.app.notice(Level::Error, format!("starting the server: {e}")),
         };
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-        self.server = Some(Server { cancel: Some(cancel_tx), model: source.to_owned(), log: log.clone() });
+        let pid = child.id();
+        self.server = Some(Server { cancel: Some(cancel_tx), model: source.to_owned(), log: log.clone(), pid });
         self.app.notice(Level::Info, format!("Starting {source} on {url} (log: {})", log.display()));
         self.app.busy = Some(Busy::Loading(source.to_owned()));
         self.app.busy_since = Instant::now();
@@ -1111,6 +1244,9 @@ impl Session {
     }
 
     async fn shutdown(&mut self) {
+        if let Some(h) = self.monitor.take() {
+            h.abort();
+        }
         if let Some((_, h)) = self.chat.live.take() {
             h.abort();
         }
@@ -1130,6 +1266,70 @@ fn on_off(b: bool) -> &'static str {
         "on"
     } else {
         "off"
+    }
+}
+
+/// The monitor's sampling loop: the OS numbers off the async threads, the
+/// server's counters over HTTP, one [`monitor::Sample`] a second.
+async fn monitor_loop(target: Arc<Mutex<MonitorTarget>>, tx: mpsc::UnboundedSender<Msg>) {
+    let mut sampler = monitor::Sampler::default();
+    // A server this screen did not start: its process, found once per URL.
+    let mut found: Option<(String, Option<u32>)> = None;
+    let mut last_url = String::new();
+    loop {
+        let t = target.lock().map(|t| t.clone()).unwrap_or_default();
+        let url = t.conn.as_ref().map(|c| c.1.clone()).unwrap_or_default();
+        if url != last_url {
+            sampler.reset_server();
+            last_url = url.clone();
+        }
+        let pid = match t.pid {
+            Some(p) => Some(p),
+            None if !url.is_empty() => match &found {
+                Some((u, p)) if *u == url => *p,
+                _ => {
+                    let local = reqwest::Url::parse(&url)
+                        .ok()
+                        .filter(|u| matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "::1" | "[::1]")));
+                    let port = local.and_then(|u| u.port_or_known_default());
+                    let p = match port {
+                        Some(port) => {
+                            tokio::task::spawn_blocking(move || monitor::pid_on_port(port)).await.ok().flatten()
+                        }
+                        None => None,
+                    };
+                    found = Some((url.clone(), p));
+                    p
+                }
+            },
+            None => None,
+        };
+        let Ok((mut sample, back)) = tokio::task::spawn_blocking(move || {
+            let s = sampler.system(pid);
+            (s, sampler)
+        })
+        .await
+        else {
+            return;
+        };
+        sampler = back;
+        if let Some((client, url, key)) = &t.conn {
+            let mut req = client.get(format!("{url}/v1/tuerillm/status")).timeout(Duration::from_secs(2));
+            if let Some(k) = key {
+                req = req.bearer_auth(k);
+            }
+            if let Ok(r) = req.send().await {
+                if let Ok(v) = r.json::<Value>().await {
+                    if v.get("models").is_some() {
+                        sample.server = Some(sampler.server(&v));
+                    }
+                }
+            }
+        }
+        if tx.send(Msg::Monitor(sample)).is_err() {
+            return;
+        }
+        tokio::time::sleep(monitor::PERIOD).await;
     }
 }
 

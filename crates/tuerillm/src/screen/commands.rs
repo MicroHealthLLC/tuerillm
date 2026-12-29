@@ -45,6 +45,7 @@ pub const COMMANDS: &[Command] = &[
     b("temp", "<0.0-2.0>", "Sampling temperature"),
     b("max", "<tokens>", "Max tokens per reply"),
     b("think", "", "Show the model's reasoning on or off"),
+    b("expand", "", "Expand or collapse the model's thinking (Ctrl+O)"),
     b("tools", "", "Server-side MCP tool execution on or off"),
     b("export", "<file.md>", "Save the conversation as Markdown"),
     b("exit", "", "Quit (stops a server started here)"),
@@ -57,6 +58,7 @@ pub const COMMANDS: &[Command] = &[
     b("status", "", "Live server status: KV cache, streams, speculative stats"),
     b("bench", "", "Quick TTFT and tok/s benchmark against the current model"),
     b("log", "", "The last lines of the server log"),
+    b("monitor", "", "Live system monitor: CPU, RAM, GPU, server process and tok/s"),
     // Models
     cli("models", "", "Curated desktop models with fit tier and est. tok/s", &["desktop", "models"]),
     cli("catalog", "[--modality chat|omni|stt|tts|music|video|bert]", "Popular models by modality", &["catalog"]),
@@ -161,6 +163,7 @@ pub fn help_markdown() -> String {
          - **F10** or **Alt+letter** opens a menu; arrows move, **Enter** chooses, **Esc** closes\n\
          - **Enter** sends · **Alt+Enter** or **Ctrl+J** adds a line · **↑/↓** recall what you sent\n\
          - **Esc** stops a reply · **PgUp/PgDn** or the mouse wheel scroll · **Ctrl+D** quits\n\
+         - **Ctrl+O** expands or collapses the model's thinking · `/monitor` shows the live system monitor\n\
          - Type `/` for the command list; **Tab** completes\n\
          - `/cli <subcommand> …` runs any `tuerillm` subcommand here\n",
     );

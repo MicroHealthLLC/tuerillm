@@ -81,6 +81,7 @@ pub const MENUS: &[Menu] = &[
             ask("&Temperature…", "/temp "),
             ask("&Max tokens…", "/max "),
             run("Show &reasoning on or off", "/think"),
+            keyed("E&xpand or collapse thinking", "/expand", "Ctrl-O"),
             run("Server-side MCP t&ools on or off", "/tools"),
             ask("&Export to Markdown…", "/export "),
             SEP,
@@ -127,6 +128,16 @@ pub const MENUS: &[Menu] = &[
             run("&Doctor", "/doctor"),
             ask("&AutoTune a model…", "/tune "),
             run("AutoTune (g&uided)", "/autotune"),
+        ],
+    },
+    Menu {
+        title: "Mo&nitor",
+        items: &[
+            run("&System monitor on or off (CPU, RAM, GPU, tok/s)", "/monitor"),
+            run("Live server st&atus (KV, streams, speculative)", "/status"),
+            run("&Benchmark (TTFT, tok/s)", "/bench"),
+            run("Server &log", "/log"),
+            run("&GPUs", "/gpus"),
         ],
     },
     Menu {

@@ -36,6 +36,8 @@ pub enum Entry {
         content: String,
         streaming: bool,
         stats: String,
+        /// How long the model thought (set once its answer starts, or when it ends).
+        thought_for: Option<std::time::Duration>,
     },
     /// A command's output: finished lines, the unfinished last line (a progress bar), and how it ended.
     Output {
@@ -98,6 +100,7 @@ pub struct Areas {
     pub header: Rect,
     pub conversation: Rect,
     pub scroll_bar: Rect,
+    pub monitor: Rect,
     pub activity: Rect,
     pub rule: Rect,
     pub input: Rect,
@@ -107,6 +110,8 @@ pub struct Areas {
 }
 
 pub const MAX_INPUT_ROWS: usize = 6;
+/// Lines of the thinking shown while it streams (collapsed view).
+pub const THINKING_TAIL_ROWS: usize = 6;
 pub const MAX_PANEL_ROWS: usize = 10;
 
 pub struct Theme {
@@ -168,6 +173,10 @@ pub struct App {
     pub version: String,
     pub update: Option<String>,
     pub activity: String,
+    /// Ctrl+O: the model's thinking shown in full instead of one line.
+    pub expand_thinking: bool,
+    /// The live system monitor panel (Monitor ▸ System monitor), when on.
+    pub monitor: Option<super::monitor::Panel>,
 }
 
 impl App {
@@ -196,7 +205,21 @@ impl App {
             version: String::new(),
             update: None,
             activity: String::new(),
+            expand_thinking: false,
+            monitor: None,
         }
+    }
+
+    /// Ctrl+O and `/expand`: thinking shown in full or folded to one line.
+    pub fn toggle_thinking(&mut self) {
+        self.expand_thinking = !self.expand_thinking;
+        // How finished replies look changed: lay every entry out again.
+        self.cache.borrow_mut().entries.clear();
+        self.hint = if self.expand_thinking {
+            "Thinking expanded · Ctrl+O to collapse".into()
+        } else {
+            "Thinking collapsed · Ctrl+O to expand".into()
+        };
     }
 
     // ── The transcript ──────────────────────────────────────────────────────
@@ -312,14 +335,14 @@ impl App {
         let mut rows: Vec<Row> = if i == 0 { Vec::new() } else { vec![Vec::new()] };
         match &self.entries[i] {
             Entry::User(text) => rows.extend(Self::plain_rows(text, Style::default(), width, "› ", "  ", t.user)),
-            Entry::Assistant { model, reasoning, content, streaming, stats } => {
+            Entry::Assistant { model, reasoning, content, streaming, stats, thought_for } => {
                 rows.push(vec![
                     (t.success, "● ".into()),
                     (Style::default().add_modifier(Modifier::BOLD), model.clone()),
                 ]);
+                let reasoning = reasoning.trim();
                 if !reasoning.is_empty() {
-                    let style = t.muted.add_modifier(Modifier::ITALIC);
-                    rows.extend(Self::plain_rows(reasoning.trim(), style, width, "  💭 ", "     ", t.muted));
+                    rows.extend(self.thinking_rows(reasoning, *streaming && content.is_empty(), *thought_for, width));
                     if !content.is_empty() {
                         rows.push(Vec::new());
                     }
@@ -368,6 +391,37 @@ impl App {
             Entry::Markdown(text) => rows.extend(self.markdown_rows(text, false, width, 0)),
         }
         rows
+    }
+
+    /// The thinking block, as TueriDev shows it: while the model is still
+    /// thinking, a header and the newest lines streaming in; once it answers,
+    /// one folded line (`Ctrl+O` shows it all).
+    fn thinking_rows(
+        &self,
+        reasoning: &str,
+        live: bool,
+        thought_for: Option<std::time::Duration>,
+        width: usize,
+    ) -> Vec<Row> {
+        let t = &self.theme;
+        let body = t.muted.add_modifier(Modifier::ITALIC);
+        let key = if self.expand_thinking { "Ctrl+O to collapse" } else { "Ctrl+O to expand" };
+        let head = if live {
+            format!("✻ Thinking… ({key})")
+        } else {
+            let secs = thought_for.map(|d| format!(" for {}", fmt_secs(d))).unwrap_or_default();
+            let words = reasoning.split_whitespace().count();
+            format!("✻ Thought{secs} · {words} words ({key})")
+        };
+        let mut out = vec![vec![(Style::default(), "  ".into()), (t.accent.add_modifier(Modifier::ITALIC), head)]];
+        if self.expand_thinking {
+            out.extend(Self::plain_rows(reasoning, body, width, "  │ ", "  │ ", t.muted));
+        } else if live {
+            let all = Self::plain_rows(reasoning, body, width, "  │ ", "  │ ", t.muted);
+            let skip = all.len().saturating_sub(THINKING_TAIL_ROWS);
+            out.extend(all.into_iter().skip(skip));
+        }
+        out
     }
 
     /// All rows at `width`, re-laying out only entries that changed.
@@ -461,11 +515,12 @@ impl App {
         let input = take(self.input_rows() as u16);
         let rule = take(1);
         let activity = take(u16::from(self.busy.is_some()));
+        let monitor = take(self.monitor.as_ref().map_or(0, |m| m.rows() as u16).min(h.saturating_sub(10)));
         let header = Rect::new(0, 0, w, 1.min(h));
-        let conv_h = activity.y.saturating_sub(1);
+        let conv_h = monitor.y.saturating_sub(1);
         let conversation = Rect::new(0, 1, w.saturating_sub(1), conv_h);
         let scroll_bar = Rect::new(w.saturating_sub(1), 1, 1.min(w), conv_h);
-        Areas { header, conversation, scroll_bar, activity, rule, input, rule_below, panel, status }
+        Areas { header, conversation, scroll_bar, monitor, activity, rule, input, rule_below, panel, status }
     }
 
     // ── Input ───────────────────────────────────────────────────────────────
@@ -672,6 +727,7 @@ impl App {
             }
             KeyCode::Char('w') if ctrl => self.delete_word_back(),
             KeyCode::Char('l') if ctrl => self.anchor = None,
+            KeyCode::Char('o') if ctrl => self.toggle_thinking(),
             KeyCode::Char(c) if !ctrl => self.insert(&c.to_string()),
             KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => self.insert("\n"),
             KeyCode::Enter => {
@@ -805,6 +861,111 @@ fn list_hang(line: &markdown::StyledLine) -> usize {
         return indent + digits + 2;
     }
     0
+}
+
+fn fmt_secs(d: std::time::Duration) -> String {
+    let s = d.as_secs_f64();
+    if s < 10.0 {
+        format!("{s:.1}s")
+    } else if s < 60.0 {
+        format!("{s:.0}s")
+    } else {
+        format!("{}m {:02}s", d.as_secs() / 60, d.as_secs() % 60)
+    }
+}
+
+/// Splits `<think>…</think>` out of streamed reply text, for servers (or chat
+/// templates) that leave reasoning in `content`. Fed chunk by chunk; holds a
+/// possibly-partial tag back until it can tell.
+#[derive(Debug, Default, Clone)]
+pub struct ThinkSplit {
+    held: String,
+    in_think: bool,
+    /// Whether any visible answer text has been seen yet.
+    answered: bool,
+}
+
+const THINK_OPEN: &str = "<think>";
+const THINK_CLOSE: &str = "</think>";
+
+impl ThinkSplit {
+    /// Feed `text`; returns `(reasoning, content)` that can be shown now. A
+    /// `</think>` with no `<think>` before it (the template opened it in the
+    /// prompt) is reported by `reclassify`: everything shown as answer so far
+    /// was thinking.
+    pub fn push(&mut self, text: &str) -> Split {
+        self.held.push_str(text);
+        let mut out = Split::default();
+        loop {
+            // A bare close tag before any answer: the chat template opened the thinking in the prompt.
+            if !self.in_think && !self.answered {
+                let open = self.held.find(THINK_OPEN).unwrap_or(usize::MAX);
+                if let Some(p) = self.held.find(THINK_CLOSE).filter(|&p| p < open) {
+                    let before: String = self.held.drain(..p + THINK_CLOSE.len()).take(p).collect();
+                    self.answered = true;
+                    out.reclassify = true;
+                    out.reasoning = std::mem::take(&mut out.content) + &out.reasoning + &before;
+                    continue;
+                }
+            }
+            let tag = if self.in_think { THINK_CLOSE } else { THINK_OPEN };
+            if let Some(p) = self.held.find(tag) {
+                let before: String = self.held.drain(..p + tag.len()).take(p).collect();
+                if self.in_think {
+                    out.reasoning.push_str(&before);
+                } else {
+                    out.content.push_str(&before);
+                }
+                self.in_think = !self.in_think;
+                // Once a thinking block has opened or closed, a later `</think>` is only text.
+                self.answered = true;
+                continue;
+            }
+            let hold = [THINK_OPEN, THINK_CLOSE].iter().map(|t| partial_suffix(&self.held, t)).max().unwrap_or(0);
+            let cut = self.held.len() - hold;
+            let ready: String = self.held.drain(..cut).collect();
+            if self.in_think {
+                out.reasoning.push_str(&ready);
+            } else {
+                out.content.push_str(&ready);
+            }
+            return out;
+        }
+    }
+
+    /// The rest, at the end of the reply.
+    pub fn finish(&mut self) -> Split {
+        let rest = std::mem::take(&mut self.held);
+        let mut out = Split::default();
+        if self.in_think {
+            out.reasoning = rest;
+        } else {
+            out.content = rest;
+        }
+        out
+    }
+
+    /// The server already separates reasoning: a stray `</think>` is only text.
+    pub fn mark_answered(&mut self) {
+        self.answered = true;
+    }
+}
+
+/// What [`ThinkSplit::push`] found.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Split {
+    pub reasoning: String,
+    pub content: String,
+    /// Move the reply's content so far into its reasoning (a bare `</think>` came).
+    pub reclassify: bool,
+}
+
+/// The longest suffix of `s` that is a proper prefix of `tag`.
+fn partial_suffix(s: &str, tag: &str) -> usize {
+    (1..tag.len())
+        .rev()
+        .find(|&l| l <= s.len() && s.is_char_boundary(s.len() - l) && tag.starts_with(&s[s.len() - l..]))
+        .unwrap_or(0)
 }
 
 /// The scroll bar's thumb: (first row, rows), or `None` when all fits.
@@ -985,11 +1146,83 @@ mod tests {
             content: "# Title\n\n- a long list item that has to wrap onto the next row\n\n```\ncode\n```".into(),
             streaming: false,
             stats: String::new(),
+            thought_for: None,
         });
         let rows = app.visible_rows(39, 0, 50);
         let text: Vec<String> = rows.iter().map(|r| r.iter().map(|(_, t)| t.as_str()).collect()).collect();
         assert_eq!(text[0], "● m");
         assert!(text.iter().all(|t| cells::width(t) <= 39), "{text:?}");
         assert!(text.iter().any(|t| t.starts_with("    ")), "list rows hang under their text: {text:?}");
+    }
+
+    fn feed(split: &mut ThinkSplit, text: &str, chunk: usize) -> (String, String) {
+        let (mut r, mut c) = (String::new(), String::new());
+        let chars: Vec<char> = text.chars().collect();
+        for piece in chars.chunks(chunk) {
+            let out = split.push(&piece.iter().collect::<String>());
+            if out.reclassify {
+                r.push_str(&std::mem::take(&mut c));
+            }
+            r.push_str(&out.reasoning);
+            c.push_str(&out.content);
+        }
+        let out = split.finish();
+        r.push_str(&out.reasoning);
+        c.push_str(&out.content);
+        (r, c)
+    }
+
+    #[test]
+    fn think_tags_are_split_out_of_streamed_content() {
+        for chunk in [1, 2, 5, 100] {
+            let (r, c) = feed(&mut ThinkSplit::default(), "<think>weigh it</think>The answer.", chunk);
+            assert_eq!((r.as_str(), c.as_str()), ("weigh it", "The answer."), "chunk {chunk}");
+            // The template opened the thinking in the prompt: only the close tag streams.
+            let (r, c) = feed(&mut ThinkSplit::default(), "weigh it\n</think>\n\nThe answer.", chunk);
+            assert_eq!((r.trim(), c.trim()), ("weigh it", "The answer."), "chunk {chunk}");
+            // No tags: all answer, nothing held back at the end.
+            let (r, c) = feed(&mut ThinkSplit::default(), "a < b and <thin", chunk);
+            assert_eq!((r.as_str(), c.as_str()), ("", "a < b and <thin"), "chunk {chunk}");
+        }
+        // Reasoning the server separated already: a later `</think>` is just text.
+        let mut s = ThinkSplit::default();
+        s.mark_answered();
+        assert_eq!(feed(&mut s, "x</think>y", 3), (String::new(), "x</think>y".into()));
+    }
+
+    #[test]
+    fn thinking_streams_its_tail_then_folds_and_ctrl_o_expands_it() {
+        let mut app = App::new((60, 30));
+        let thought: String = (1..=20).map(|n| format!("step {n}\n")).collect();
+        let i = app.push(Entry::Assistant {
+            model: "m".into(),
+            reasoning: thought.clone(),
+            content: String::new(),
+            streaming: true,
+            stats: String::new(),
+            thought_for: None,
+        });
+        let text = |app: &App| -> Vec<String> {
+            app.visible_rows(59, 0, 200).iter().map(|r| r.iter().map(|(_, t)| t.as_str()).collect()).collect()
+        };
+        let live = text(&app);
+        assert!(live[1].contains("Thinking…"), "{live:?}");
+        assert!(live.iter().any(|l| l.contains("step 20")), "the newest thinking streams: {live:?}");
+        assert!(!live.iter().any(|l| l.contains("step 1\u{0}") || l.ends_with("step 1")), "only the tail: {live:?}");
+        app.edit(i, |e| {
+            if let Entry::Assistant { content, streaming, thought_for, .. } = e {
+                *content = "Done.".into();
+                *streaming = false;
+                *thought_for = Some(std::time::Duration::from_secs(3));
+            }
+        });
+        let folded = text(&app);
+        assert!(folded[1].contains("Thought for 3.0s"), "{folded:?}");
+        assert!(!folded.iter().any(|l| l.contains("step 20")), "folded: {folded:?}");
+        app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(app.expand_thinking);
+        let open = text(&app);
+        assert!(open.iter().any(|l| l.ends_with("step 1")) && open.iter().any(|l| l.contains("step 20")), "{open:?}");
+        assert!(open.iter().any(|l| l.contains("Done.")));
     }
 }
