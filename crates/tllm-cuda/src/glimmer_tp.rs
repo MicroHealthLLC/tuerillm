@@ -2778,8 +2778,10 @@ impl AdaptiveK {
     }
 }
 
+type FineProf = Option<(std::time::Instant, Vec<(&'static str, f64)>)>;
+
 thread_local! {
-    static FINE_PROF: std::cell::RefCell<Option<(std::time::Instant, Vec<(&'static str, f64)>)>> =
+    static FINE_PROF: std::cell::RefCell<FineProf> =
         const { std::cell::RefCell::new(None) };
 }
 
