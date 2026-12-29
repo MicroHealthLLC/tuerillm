@@ -54,7 +54,14 @@ pub unsafe extern "ptx-kernel" fn ink_ctrl_apply_f32(
 }
 
 #[no_mangle]
-pub unsafe extern "ptx-kernel" fn ink_situ_f32(mid: *mut f32, gu: *const f32, n: u32, n_ff: u32, beta: f32, lin_beta: f32) {
+pub unsafe extern "ptx-kernel" fn ink_situ_f32(
+    mid: *mut f32,
+    gu: *const f32,
+    n: u32,
+    n_ff: u32,
+    beta: f32,
+    lin_beta: f32,
+) {
     let i = gid();
     if i < n as usize {
         ink::e_situ(i, mid, gu, n_ff, beta, lin_beta);
@@ -137,7 +144,25 @@ pub unsafe extern "ptx-kernel" fn ink_attn_f32(
     kv_dtype: u32,
 ) {
     ink::k_attn(
-        out, q, r_cur, sinks, rel_bias, k_pool, v_pool, block_tables, tok_item, tok_pos, max_blocks, block_size,
-        n_q_heads, n_kv_heads, head_dim, n_rel, n_extent, window, scale, kv_dtype,
+        out,
+        q,
+        r_cur,
+        sinks,
+        rel_bias,
+        k_pool,
+        v_pool,
+        block_tables,
+        tok_item,
+        tok_pos,
+        max_blocks,
+        block_size,
+        n_q_heads,
+        n_kv_heads,
+        head_dim,
+        n_rel,
+        n_extent,
+        window,
+        scale,
+        kv_dtype,
     )
 }

@@ -1333,8 +1333,9 @@ fn route_experts_eps(
 
 /// Synthetic `inkling2_loop` GGUF (3 physical layers, SWA + full attention, looped core `[1, 2)` x 2
 /// passes, Q2_0 gate_up + IQ3_S down experts, padded/unpadded vocab). Returns the written path.
-#[cfg(test)]
-pub(crate) fn build_synthetic_inkling2_loop_gguf(tag: &str) -> std::path::PathBuf {
+/// Public (hidden) so other backends' parity tests (`tllm-cuda`) can compare against the CPU reference.
+#[doc(hidden)]
+pub fn build_synthetic_inkling2_loop_gguf(tag: &str) -> std::path::PathBuf {
     use tllm_gguf::write::Builder;
     use tllm_gguf::Value;
     let hidden = 64usize; // multiple of 64 for Q2_0

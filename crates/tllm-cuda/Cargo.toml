@@ -18,6 +18,8 @@ serde_json.workspace = true
 [dev-dependencies]
 # examples/embed_run.rs reads/writes token-id and embedding JSON
 serde_json.workspace = true
+# GPU parity tests compare against the CPU reference (`CpuGgufBackend`) on a synthetic GGUF.
+tllm-wgpu.workspace = true
 
 # GPU/kernel code: a loop index is often a device ordinal or a shard id (not an
 # iterator), kernel-launch wrappers mirror the kernel's parameter list, and the

@@ -19,6 +19,7 @@ pub mod gemma;
 pub mod gemma_vision;
 pub mod glimmer;
 pub mod glimmer_tp;
+pub mod inkling;
 pub mod media_st;
 pub mod moe;
 pub mod nemochonk;

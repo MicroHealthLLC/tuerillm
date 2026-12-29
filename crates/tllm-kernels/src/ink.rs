@@ -12,7 +12,7 @@
 //! depth-attention `mix`, causal short convolutions with optional dynamic per-head taps, L2 clip,
 //! NoPE relative-position-bias attention with a per-query sink logit, SiTU-GLU.
 
-#![allow(clippy::too_many_arguments)]
+#![allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 
 use crate::math;
 
@@ -184,6 +184,7 @@ pub unsafe fn k_mix(
     h: u32,
     eps: f32,
 ) {
+    let _ = m;
     let r = bid_x();
     let q = bid_y();
     let t = tid();
@@ -406,14 +407,7 @@ pub unsafe fn k_convolve(
 /// so its L2 norm is at most `thr`, then multiplies by `tau[token]` (nullable). In place on
 /// `data[token][head][vec_dim]`. Launch: grid `(n_tokens * n_heads, 1)`, block 128.
 #[inline(always)]
-pub unsafe fn k_l2_clip(
-    data: *mut f32,
-    scale: *const f32,
-    tau: *const f32,
-    n_heads: u32,
-    vec_dim: u32,
-    thr: f32,
-) {
+pub unsafe fn k_l2_clip(data: *mut f32, scale: *const f32, tau: *const f32, n_heads: u32, vec_dim: u32, thr: f32) {
     let row = bid_x();
     let t = tid();
     let bd = bdim();
@@ -522,8 +516,7 @@ pub unsafe fn k_attn(
         let j = base + t as usize;
         let mut s = f32::NEG_INFINITY;
         if j < k_end {
-            let slot = *bt.add(j as usize / block_size as usize) as usize * block_size as usize
-                + j as usize % block_size as usize;
+            let slot = *bt.add(j / block_size as usize) as usize * block_size as usize + j % block_size as usize;
             let kb = slot * kv_dim + kvh * hd;
             let mut dot = 0.0f32;
             for dd in 0..hd {
@@ -552,8 +545,8 @@ pub unsafe fn k_attn(
                 let mut a = acc[i] * corr;
                 for jj in 0..tile_n {
                     let jp = base + jj;
-                    let slot = *bt.add(jp / block_size as usize) as usize * block_size as usize
-                        + jp % block_size as usize;
+                    let slot =
+                        *bt.add(jp / block_size as usize) as usize * block_size as usize + jp % block_size as usize;
                     a += *ps.add(jj) * math::read_kv_elem(v_pool, slot * kv_dim + kvh * hd + dd, kv_dtype);
                 }
                 acc[i] = a;

@@ -1107,11 +1107,11 @@ fn runtime_from(
     stop_ids.dedup();
     // `UniversalBackend`, `GemmaBackend` (`enable_paged_kv`), and `MuseGlimmerTpBackend` (`enable_paged_kv`)
     // honor `block_table` through `PagedKvPool`, so automatic prefix caching works end-to-end!
-    // Only recurrent-SSM `NemoChonk` (and single-GPU contiguous `MuseGlimmer` fallback) disable it.
+    // Only recurrent-state `NemoChonk` / `Inkling2` (causal-conv state; and single-GPU contiguous `MuseGlimmer` fallback) disable it.
     let single_gpu_glimmer = spec.arch == tllm_core::arch::Arch::MuseGlimmer && c.engine.parallel == "dp1";
     let prefix_cache = allow_prefix_cache
         && c.engine.prefix_cache
-        && !matches!(spec.arch, tllm_core::arch::Arch::NemoChonk)
+        && !matches!(spec.arch, tllm_core::arch::Arch::NemoChonk | tllm_core::arch::Arch::Inkling2)
         && !single_gpu_glimmer;
     let spec_mode_str = if m.draft.eq_ignore_ascii_case("off") || m.draft.eq_ignore_ascii_case("none") {
         "off".to_string()

@@ -24,8 +24,8 @@ use tllm_core::engine::Backend;
 pub use backend::WgpuBackend;
 pub use config::{is_supported_architecture, ActKind, DesktopModelConfig, Family, MoeGating, NormKind, RopeKind};
 pub use cpu::{
-    plan_tiered_placement, CpuGgufBackend, ExpertCacheKey, ExpertCacheStats, ExpertLruCache, TensorPlacement, Tier,
-    TieredBudget, TieredPlan,
+    build_synthetic_inkling2_loop_gguf, plan_tiered_placement, CpuGgufBackend, ExpertCacheKey, ExpertCacheStats,
+    ExpertLruCache, TensorPlacement, Tier, TieredBudget, TieredPlan,
 };
 pub use device::{
     apple_silicon_bandwidth_gbs, estimate_bandwidth_gbs, estimate_vram_bytes, probe_adapters, select_best_adapter,

@@ -19,8 +19,8 @@ use tllm_gguf::{GgmlType, Gguf};
 mod decode_api;
 mod inkling2;
 pub(crate) use decode_api::{DecodeDesc, DecodeFfn, DecodeMixer};
-#[cfg(test)]
-pub(crate) use inkling2::build_synthetic_inkling2_loop_gguf;
+#[doc(hidden)]
+pub use inkling2::build_synthetic_inkling2_loop_gguf;
 pub(crate) use inkling2::{InkDesc, InkLayerDesc, InkWRef};
 
 pub use crate::config::{

@@ -320,8 +320,7 @@ fn attn_ref(c: &AttnCase) -> Vec<f32> {
             for d in 0..hd {
                 let mut a = 0.0;
                 for (i, j) in (k_start..=p).enumerate() {
-                    a += e[i] / den
-                        * unsafe { math::read_kv_elem(c.vp.as_ptr(), slot(j) * kv_dim + kvh * hd + d, 0) };
+                    a += e[i] / den * unsafe { math::read_kv_elem(c.vp.as_ptr(), slot(j) * kv_dim + kvh * hd + d, 0) };
                 }
                 out[(t * nq + qh) * hd + d] = a;
             }
