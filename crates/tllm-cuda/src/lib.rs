@@ -13,6 +13,7 @@ use tllm_core::gpu::{bandwidth_gbs, ComputeCap, GpuInfo};
 
 pub mod backend;
 pub mod dflash;
+pub mod dory2;
 pub mod embed;
 pub mod expert_cache;
 pub mod gemma;
