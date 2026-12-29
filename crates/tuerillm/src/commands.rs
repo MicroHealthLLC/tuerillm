@@ -119,7 +119,7 @@ pub(crate) fn detect_desktop_hardware(cache_dir: &Path) -> DesktopHardware {
     DesktopHardware::detect(cache_dir, extra_gpus)
 }
 
-/// Build a Strata/LocalMaxxer [`tllm_wgpu::TieredBudget`] from detected [`DesktopHardware`].
+/// Build a Strata/LocalMaxxer/Colibri [`tllm_wgpu::TieredBudget`] from detected [`DesktopHardware`].
 pub(crate) fn build_desktop_tiered_budget(
     hw: &DesktopHardware,
     c: &Config,
@@ -149,7 +149,7 @@ pub(crate) fn build_desktop_tiered_budget(
 
 /// Strict Desktop Mode download guard:
 /// - Existing local `.gguf` file paths / directories on disk are allowed untouched.
-/// - Every Hugging Face repo or short ID is validated against the curated Strata/LocalMaxxer
+/// - Every Hugging Face repo or short ID is validated against the curated Strata/LocalMaxxer/Colibri
 ///   allowlist via [`validate_desktop_source`] and resolved via [`resolve_desktop_source`].
 /// - When `check_storage` is true, rejects downloads that exceed available free disk space.
 pub(crate) fn guard_and_resolve_desktop_source(
@@ -283,7 +283,7 @@ pub fn desktop_status(explicit: Option<&Path>, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `tuerillm desktop models` — list all 10 curated Strata & LocalMaxxer models with fit tiers.
+/// `tuerillm desktop models` — list all curated Strata, LocalMaxxer & Colibri models with fit tiers.
 pub fn desktop_models_cmd(explicit: Option<&Path>, as_json: bool) -> Result<()> {
     let c = Config::load(explicit)?.config;
     let hw = detect_desktop_hardware(&c.cache_dir());
@@ -307,7 +307,7 @@ pub fn desktop_models_cmd(explicit: Option<&Path>, as_json: bool) -> Result<()> 
         return Ok(());
     }
     println!(
-        "Strata & LocalMaxxer Curated Desktop Catalog ({} models)  ·  VRAM {:.1} GiB  ·  RAM {:.1} GiB  ·  Free Disk {:.1} GiB",
+        "Strata, LocalMaxxer & Colibri Curated Desktop Catalog ({} models)  ·  VRAM {:.1} GiB  ·  RAM {:.1} GiB  ·  Free Disk {:.1} GiB",
         desktop_models().len(),
         hw.total_vram_gb(),
         hw.total_ram_gb(),
@@ -1308,7 +1308,7 @@ pub async fn search(explicit: Option<&Path>, a: SearchArgs) -> Result<()> {
     let eff_mode = a.mode_override.unwrap_or(c.server.mode);
     if eff_mode == RunMode::Desktop {
         println!(
-            "Note: Desktop Mode restricts downloads to curated Strata & LocalMaxxer models \
+            "Note: Desktop Mode restricts downloads to curated Strata, LocalMaxxer & Colibri models \
              (run `tuerillm desktop models`, or pass `--mode server` to pull arbitrary Hugging Face repos).\n"
         );
     }

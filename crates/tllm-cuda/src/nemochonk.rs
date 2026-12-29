@@ -12038,7 +12038,8 @@ mod fold_gpu_tests {
         let mut rng = Lcg(0xCAFE_BABE_1234_5678);
         let rv = |rng: &mut Lcg, n: usize, scale: f32| -> Vec<f32> { (0..n).map(|_| rng.f() * scale).collect() };
 
-        let cases: Vec<(&str, usize, usize, usize, usize, usize, Vec<usize>, bool, usize, usize)> = vec![
+        type GdpFastCase = (&'static str, usize, usize, usize, usize, usize, Vec<usize>, bool, usize, usize);
+        let cases: Vec<GdpFastCase> = vec![
             ("Nano  decode B=1 m=1", 3, 3, 128, 64, 4, vec![1], false, 50, 300),
             ("Nano  verify B=1 m=4", 3, 3, 128, 64, 4, vec![4], true, 40, 200),
             ("Nano  verify B=1 m=5", 3, 3, 128, 64, 4, vec![5], true, 40, 200),

@@ -65,7 +65,7 @@ fn print_dashboard_banner(c: &Config, cfg_path: &Path, hw: &DesktopHardware, act
     );
     if active_mode == RunMode::Desktop {
         println!(
-            "\x1b[1;36m│\x1b[0m  \x1b[1;32m🖥️  DESKTOP MODE\x1b[0m (Strata/LocalMaxxer · Native /v1/* API · TueriDev Ready)"
+            "\x1b[1;36m│\x1b[0m  \x1b[1;32m🖥️  DESKTOP MODE\x1b[0m (Strata/LocalMaxxer/Colibri · Native /v1/* API · TueriDev Ready)"
         );
     } else {
         println!("\x1b[1;36m│\x1b[0m  \x1b[1;34m🏢  SERVER MODE\x1b[0m (Multi-User Datacenter)");
@@ -153,7 +153,7 @@ fn toggle_mode(c: &mut Config, cfg_path: &Path, session_mode: &mut Option<RunMod
                 c.server.host = "127.0.0.1".into();
             }
             println!(
-                "\n✓ Switched to \x1b[1;32mDESKTOP MODE\x1b[0m (Strata/LocalMaxxer allowlist · {}:{}).",
+                "\n✓ Switched to \x1b[1;32mDESKTOP MODE\x1b[0m (Strata/LocalMaxxer/Colibri allowlist · {}:{}).",
                 c.server.host, c.server.port
             );
         }
@@ -184,8 +184,8 @@ pub async fn run(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Res
         if active_mode == RunMode::Desktop {
             let items = [
                 "🚀 Quick Launch Desktop Server (Native OpenAI /v1/* API for TueriDev)",
-                "📦 Browse Strata & LocalMaxxer (Hardware-scored fit tiers, pack sizes & est. tok/s)",
-                "⬇️  Pull by Model ID / HF Repo  (Allowlist-enforced Strata/LocalMaxxer download)",
+                "📦 Browse Strata / LocalMaxxer / Colibri (Fit tiers, pack sizes & est. tok/s)",
+                "⬇️  Pull by Model ID / HF Repo  (Allowlist-enforced Desktop Mode download)",
                 "💬 Chat & Test a Model         (Interactive chat, reasoning trace, live TTFT & tok/s)",
                 "🖥️  Hardware & Model Fit Table  (GPUs/iGPUs, RAM, Free Storage & Ranked Fit)",
                 "🔄 Switch Mode (Desktop ↔ Server) — Switch to Server Mode",
@@ -236,7 +236,7 @@ pub async fn run(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Res
                 "💬 Chat & Test a Model       (Interactive chat, reasoning trace, live TTFT & tok/s)",
                 "📦 Browse Popular Models     (Chat, Omni, STT, TTS, Music, Video, BERT)",
                 "🔎 Search Hugging Face Hub   (Find & download GGUF, Safetensors, or ONNX)",
-                "🔄 Switch Mode (Desktop ↔ Server) — Switch to Desktop Mode (Strata/LocalMaxxer)",
+                "🔄 Switch Mode (Desktop ↔ Server) — Switch to Desktop Mode (Strata/LocalMaxxer/Colibri)",
                 "⚡ 1-Step Detect & AutoTune  (Max context window + max simultaneous users)",
                 "🎛️  Engine & Speculative Tune (Speculative decoding, KV dtype, CUDA graphs, batching)",
                 "🗂️  Manage Local Models       (Inspect, register, set default, or delete)",
@@ -304,7 +304,7 @@ async fn quick_launch(
     }
     if active_mode == RunMode::Desktop {
         choices.push((
-            "📦 Pick & download a Strata / LocalMaxxer model first…".into(),
+            "📦 Pick & download a Strata / LocalMaxxer / Colibri model first…".into(),
             "__catalog__".into(),
             String::new(),
         ));
@@ -631,7 +631,7 @@ async fn interactive_chat_tester(
         }
         if sources.is_empty() {
             if active_mode == RunMode::Desktop {
-                println!("\nNo local models found yet — opening Strata & LocalMaxxer catalog first.");
+                println!("\nNo local models found yet — opening Strata, LocalMaxxer & Colibri catalog first.");
                 browse_desktop_models(c, cfg_path, hw).await?;
             } else {
                 println!("\nNo local models found yet — opening Popular Models catalog first.");
@@ -1146,7 +1146,7 @@ fn interactive_engine_flags(c: &mut Config, cfg_path: &Path) -> Result<()> {
 async fn browse_desktop_models(c: &mut Config, cfg_path: &Path, hw: &DesktopHardware) -> Result<()> {
     let recs = recommend_models(hw);
     println!(
-        "\n\x1b[1;36m=== Strata & LocalMaxxer Curated Desktop Models ===\x1b[0m  (VRAM {:.1} GiB · RAM {:.1} GiB · Free Disk {:.1} GiB)\n",
+        "\n\x1b[1;36m=== Strata, LocalMaxxer & Colibri Curated Desktop Models ===\x1b[0m  (VRAM {:.1} GiB · RAM {:.1} GiB · Free Disk {:.1} GiB)\n",
         hw.total_vram_gb(),
         hw.total_ram_gb(),
         hw.free_storage_gb()
@@ -1164,7 +1164,7 @@ async fn browse_desktop_models(c: &mut Config, cfg_path: &Path, hw: &DesktopHard
     labels.push("↩ Back".into());
 
     let Some(mi) = Select::with_theme(&theme())
-        .with_prompt("Select a Strata / LocalMaxxer model to inspect & download")
+        .with_prompt("Select a Strata / LocalMaxxer / Colibri model to inspect & download")
         .items(&labels)
         .default(0)
         .interact_opt()?
@@ -1284,7 +1284,7 @@ async fn desktop_manual_pull(
     session_mode: &mut Option<RunMode>,
 ) -> Result<()> {
     let raw: String = Input::with_theme(&theme())
-        .with_prompt("Enter Strata/LocalMaxxer model ID or HF repo (e.g. 'qwen4-35b-a3b' or 'strata-engine/Qwen4-35B-A3B-Strata:Compact')")
+        .with_prompt("Enter Strata/LocalMaxxer/Colibri model ID or HF repo (e.g. 'qwen4-35b-a3b' or 'unsloth/GLM-5.3-Flash-GGUF:UD-IQ1_S')")
         .allow_empty(true)
         .interact_text()?;
     let input = raw.trim();

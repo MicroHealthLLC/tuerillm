@@ -33,7 +33,7 @@ mod wizard {
         println!("TueriLLM Setup (Desktop / Cross-Platform) — config: {}", path.display());
 
         let modes = [
-            "Desktop Mode (recommended: Strata/LocalMaxxer curated models for TueriDev)",
+            "Desktop Mode (recommended: Strata/LocalMaxxer/Colibri curated models for TueriDev)",
             "Server Mode (multi-user OpenAI/vLLM API, unrestricted Hugging Face repos)",
         ];
         let def_mode = usize::from(c.server.mode == RunMode::Server);
@@ -173,9 +173,9 @@ const ABOUT: &str = "TueriLLM: pure-Rust multimodal LLM, Omni, STT, TTS, Music, 
 const AFTER: &str = "\
 Getting started:
   tuerillm                            Launch the interactive TUI Control Center (novice-friendly!)
-  tuerillm desktop                    Launch Desktop Mode TUI (Strata/LocalMaxxer for TueriDev)
+  tuerillm desktop                    Launch Desktop Mode TUI (Strata/LocalMaxxer/Colibri for TueriDev)
   tuerillm desktop status             Detect GPUs/iGPUs, RAM & disk storage + ranked model fit table
-  tuerillm desktop models             List all 10 curated Strata & LocalMaxxer models with est. tok/s
+  tuerillm desktop models             List all curated Strata, LocalMaxxer & Colibri models with est. tok/s
   tuerillm desktop serve qwen4-35b-a3b  Start local Desktop server on 127.0.0.1:8080 (native /v1/* API)
   tuerillm tune Qwen/Qwen3-8B-GGUF    1-step GPU + model AutoTune (max context & max users)
   tuerillm serve Qwen/Qwen3-8B-GGUF --autotune
@@ -193,7 +193,7 @@ struct Cli {
     /// Config file (default: $TLLM_CONFIG, ./tuerillm.toml, ~/.config/tuerillm/config.toml, /etc/tuerillm/config.toml)
     #[arg(long, short = 'c', global = true, env = "TLLM_CONFIG")]
     config: Option<PathBuf>,
-    /// Operating mode: `server` (multi-user datacenter) or `desktop` (Strata/LocalMaxxer workstation)
+    /// Operating mode: `server` (multi-user datacenter) or `desktop` (Strata/LocalMaxxer/Colibri workstation)
     #[arg(long, global = true, env = "TLLM_MODE", value_parser = parse_run_mode)]
     mode: Option<RunMode>,
     #[command(subcommand)]
@@ -205,7 +205,7 @@ enum Cmd {
     /// Launch the novice-friendly interactive TUI Control Center (default when run with no args)
     #[command(visible_aliases = ["menu", "tui", "dashboard"])]
     Ui,
-    /// Local Desktop Mode (Strata/LocalMaxxer curated catalog, hardware fit & local TueriDev serving)
+    /// Local Desktop Mode (Strata/LocalMaxxer/Colibri curated catalog, hardware fit & local TueriDev serving)
     Desktop {
         #[command(subcommand)]
         action: Option<DesktopAction>,
@@ -275,21 +275,21 @@ enum Cmd {
 
 #[derive(Subcommand)]
 pub enum DesktopAction {
-    /// Detect OS, CPU, RAM, free disk storage, GPUs/iGPUs, and ranked Strata/LocalMaxxer model fit table
+    /// Detect OS, CPU, RAM, free disk storage, GPUs/iGPUs, and ranked Strata/LocalMaxxer/Colibri model fit table
     #[command(visible_aliases = ["hardware", "hw"])]
     Status {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
     },
-    /// List all 10 curated Strata & LocalMaxxer models with fit tier, best pack, size, and est. tok/s
+    /// List all curated Strata, LocalMaxxer & Colibri models with fit tier, best pack, size, and est. tok/s
     #[command(visible_aliases = ["ls", "list"])]
     Models {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
     },
-    /// Pull an allowlisted Strata/LocalMaxxer model (checks allowlist and free disk storage first)
+    /// Pull an allowlisted Strata/LocalMaxxer/Colibri model (checks allowlist and free disk storage first)
     Pull(DesktopPullArgs),
     /// Start TueriLLM in Desktop Mode serving native OpenAI `/v1/*` API (default 127.0.0.1:8080)
     Serve(Box<DesktopServeArgs>),
