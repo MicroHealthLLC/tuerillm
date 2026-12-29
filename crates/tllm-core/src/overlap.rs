@@ -425,6 +425,9 @@ impl Backend for BackendProxy {
         let p = prompt.to_string();
         call(&self.tx, move |w| w.backend.generate_video(&p, width, height, fps, num_frames))
     }
+    fn set_seq_loops(&mut self, seq: SeqId, loops: Option<u32>) {
+        let _ = self.tx.send(Job::Call(Box::new(move |w| w.backend.set_seq_loops(seq, loops))));
+    }
     fn release(&mut self, seq: SeqId) {
         let _ = self.tx.send(Job::Call(Box::new(move |w| {
             w.backend.release(seq);

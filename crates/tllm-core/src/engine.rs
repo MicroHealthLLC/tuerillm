@@ -30,6 +30,8 @@ pub struct GenRequest {
     /// Optional multimodal soft-token embedding overrides `(prompt_offset, flat_embeds)` where
     /// `flat_embeds` holds `n_soft * hidden` floats produced by `Backend::encode_image`.
     pub embed_overrides: Vec<(usize, Arc<Vec<f32>>)>,
+    /// Per-request recurrent loop count (looped models such as Dory2, 1..=4); `None` = backend default.
+    pub loops: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,6 +251,10 @@ pub trait Backend: Send {
     ) -> Result<Vec<u8>> {
         anyhow::bail!("model does not support video generation")
     }
+    /// Per-sequence recurrent loop count for looped models. Called once when a sequence is
+    /// admitted (and again after a preemption release), before its first forward item.
+    /// `None` means the backend's model default.
+    fn set_seq_loops(&mut self, _seq: SeqId, _loops: Option<u32>) {}
     /// Called when a sequence ends so per-sequence state (linear-attention state) can go.
     fn release(&mut self, _seq: SeqId) {}
 }
@@ -894,6 +900,7 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                                 continue;
                             }
                             let id = next_id.fetch_add(1, Ordering::Relaxed);
+                            backend.set_seq_loops(id, req.loops);
                             let max_new = req.max_tokens.min(info.max_context - req.prompt.len());
                             let prefix_limit = req.embed_overrides.iter().map(|&(pos, _)| pos).min();
                             sched.add(NewSeq {
@@ -982,6 +989,9 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                     let step = sched.schedule();
                     for &ev in &step.preempted {
                         backend.release(ev);
+                        if let Some(l) = seqs.get(&ev).and_then(|c| c.req.loops) {
+                            backend.set_seq_loops(ev, Some(l));
+                        }
                         // The worker dropped its RNG with the release; the engine copy takes over.
                         if let Some(c) = seqs.get_mut(&ev) {
                             c.rng_in_worker = false;
@@ -1104,6 +1114,9 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                 let step = sched.schedule();
                 for &ev in &step.preempted {
                     backend.release(ev);
+                    if let Some(l) = seqs.get(&ev).and_then(|c| c.req.loops) {
+                        backend.set_seq_loops(ev, Some(l));
+                    }
                 }
                 st.preemptions.fetch_add(step.preempted.len() as u64, Ordering::Relaxed);
                 if step.is_empty() {
@@ -1672,6 +1685,7 @@ mod tests {
                 vocab_pieces: None,
                 special_mask: None,
                 embed_overrides: vec![],
+                loops: None,
             }));
         }
         for (i, mut rx) in rxs.into_iter().enumerate() {
@@ -1711,6 +1725,7 @@ mod tests {
             vocab_pieces: None,
             special_mask: None,
             embed_overrides: vec![],
+            loops: None,
         });
         let mut n = 0;
         while let Some(ev) = rx.recv().await {
@@ -1734,6 +1749,7 @@ mod tests {
             vocab_pieces: None,
             special_mask: None,
             embed_overrides: vec![],
+            loops: None,
         });
         drop(rx); // client disconnect must not wedge the engine
         let mut rx = h.generate(GenRequest {
@@ -1746,6 +1762,7 @@ mod tests {
             vocab_pieces: None,
             special_mask: None,
             embed_overrides: vec![],
+            loops: None,
         });
         assert!(matches!(rx.recv().await, Some(GenEvent::Token { id: 2, .. })));
     }
@@ -1804,6 +1821,7 @@ mod tests {
                 vocab_pieces: None,
                 special_mask: None,
                 embed_overrides: vec![],
+                loops: None,
             });
             let mut toks = Vec::new();
             while let Some(ev) = rx.recv().await {
@@ -1883,6 +1901,7 @@ mod tests {
             vocab_pieces: None,
             special_mask: None,
             embed_overrides: vec![],
+            loops: None,
         });
         // Wait for rx1 to enter decode, then submit a multi-chunk prefill request concurrently!
         let first_tok = rx1.recv().await.unwrap();
@@ -1897,6 +1916,7 @@ mod tests {
             vocab_pieces: None,
             special_mask: None,
             embed_overrides: vec![],
+            loops: None,
         });
         while !matches!(rx1.recv().await.unwrap(), GenEvent::Done { .. }) {}
         let mut saw_neg_lp = false;
@@ -1933,6 +1953,7 @@ mod tests {
                 vocab_pieces: None,
                 special_mask: None,
                 embed_overrides: overrides.clone(),
+                loops: None,
             });
             while let Some(ev) = rx.recv().await {
                 if let GenEvent::Done { cached_tokens, .. } = ev {
@@ -2014,6 +2035,7 @@ mod tests {
                         vocab_pieces: None,
                         special_mask: None,
                         embed_overrides: vec![],
+                        loops: None,
                     })
                 })
                 .collect();
@@ -2126,6 +2148,7 @@ mod tests {
                         vocab_pieces: None,
                         special_mask: None,
                         embed_overrides: vec![],
+                        loops: None,
                     })
                 })
                 .collect();
@@ -2338,6 +2361,7 @@ mod tests {
                 vocab_pieces: None,
                 special_mask: None,
                 embed_overrides: vec![],
+                loops: None,
             })
             .collect()
     }
@@ -2446,6 +2470,66 @@ mod tests {
             if async_scheduling {
                 assert!(h.stats.async_steps.load(Ordering::Relaxed) > 0, "never pipelined above spec_max_batch");
             }
+        }
+    }
+    #[tokio::test]
+    async fn set_seq_loops_called_once_before_first_forward() {
+        use std::sync::Mutex;
+        #[derive(Debug, PartialEq)]
+        enum Ev {
+            Loops(SeqId, Option<u32>),
+            Forward(SeqId),
+        }
+        struct LoopsBackend {
+            inner: MockBackend,
+            log: Arc<Mutex<Vec<Ev>>>,
+        }
+        impl Backend for LoopsBackend {
+            fn info(&self) -> BackendInfo {
+                self.inner.info()
+            }
+            fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+                let mut log = self.log.lock().unwrap();
+                log.extend(items.iter().map(|i| Ev::Forward(i.seq)));
+                drop(log);
+                self.inner.forward(items)
+            }
+            fn embed(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+                self.inner.embed(inputs)
+            }
+            fn set_seq_loops(&mut self, seq: SeqId, loops: Option<u32>) {
+                self.log.lock().unwrap().push(Ev::Loops(seq, loops));
+            }
+        }
+        let log = Arc::new(Mutex::new(vec![]));
+        let h = spawn(
+            Box::new(LoopsBackend { inner: MockBackend::new(100), log: log.clone() }),
+            EngineOptions::default(),
+            "t",
+        );
+        for loops in [Some(2), None] {
+            let mut rx = h.generate(GenRequest {
+                tenant: "a".into(),
+                prompt: vec![1, 2, 3],
+                params: SamplingParams { temperature: 0.0, ..Default::default() },
+                max_tokens: 3,
+                stop_token_ids: vec![],
+                grammar: None,
+                vocab_pieces: None,
+                special_mask: None,
+                embed_overrides: vec![],
+                loops,
+            });
+            while !matches!(rx.recv().await.unwrap(), GenEvent::Done { .. }) {}
+        }
+        let log = log.lock().unwrap();
+        let calls: Vec<_> = log.iter().filter(|e| matches!(e, Ev::Loops(..))).collect();
+        assert_eq!(calls, vec![&Ev::Loops(1, Some(2)), &Ev::Loops(2, None)]);
+        for seq in [1, 2] {
+            let first_loops =
+                log.iter().position(|e| *e == Ev::Loops(seq, if seq == 1 { Some(2) } else { None })).unwrap();
+            let first_fwd = log.iter().position(|e| *e == Ev::Forward(seq)).unwrap();
+            assert!(first_loops < first_fwd);
         }
     }
 }

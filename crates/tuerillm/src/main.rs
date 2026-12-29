@@ -346,6 +346,9 @@ pub struct DesktopServeArgs {
     /// Auto-unload and shut down after N idle seconds with no active requests (0 = disabled)
     #[arg(long = "idle-timeout-secs", env = "TLLM_IDLE_TIMEOUT_SECS")]
     pub idle_timeout_secs: Option<u64>,
+    /// Default recurrent loop count for looped models such as Dory2 (1-4); requests may override with `loops`
+    #[arg(long = "loops", env = "TLLM_LOOPS", value_parser = clap::value_parser!(u32).range(1..=4))]
+    pub loops: Option<u32>,
     /// Native HTTPS/TLS PEM certificate chain file
     #[arg(long = "tls-cert")]
     pub tls_cert: Option<String>,
@@ -552,6 +555,9 @@ pub struct ServeArgs {
     /// Auto-unload and shut down after N idle seconds with no active requests (0 = disabled)
     #[arg(long = "idle-timeout-secs", env = "TLLM_IDLE_TIMEOUT_SECS")]
     pub idle_timeout_secs: Option<u64>,
+    /// Default recurrent loop count for looped models such as Dory2 (1-4); requests may override with `loops`
+    #[arg(long = "loops", env = "TLLM_LOOPS", value_parser = clap::value_parser!(u32).range(1..=4))]
+    pub loops: Option<u32>,
     /// Compute backend (`auto` picks CUDA on NVIDIA or `wgpu`/tiered CPU on Apple/AMD/Intel; `mock` for tests).
     #[arg(long, env = "TLLM_BACKEND", default_value = "auto", value_parser = ["auto", "cuda", "wgpu", "cpu", "mock"])]
     pub backend: String,

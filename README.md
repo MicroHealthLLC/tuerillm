@@ -264,7 +264,7 @@ tuerillm update [--check] [--json] [-y]  update to the latest GitHub release (sh
 tuerillm install | uninstall           add / remove `tuerillm` and the short name `tllm` on your PATH
 tuerillm desktop [hardware|models]     Desktop Mode TUI, hardware/RAM/VRAM/storage probe, and curated catalog
 tuerillm serve [MODEL] [--mode server|desktop] [--autotune] [--tp N] [--dp N] [--gpu-memory-utilization F]
-                       [--max-model-len N] [--kv-cache-dtype fp8] [--isq q4_k] [--mcp-api-key KEY] [--tls-self-signed]
+                       [--max-model-len N] [--kv-cache-dtype fp8] [--loops 1-4] [--isq q4_k] [--mcp-api-key KEY] [--tls-self-signed]
 tuerillm tune [MODEL] [--apply]        1-step GPU + model Detect & AutoTune (max context & max users)
 tuerillm catalog [-m chat|omni|stt|tts|music|video|bert] [--pull N]
 tuerillm mcp-serve                     stdio MCP server so AI agents can configure & manage TueriLLM
@@ -302,6 +302,7 @@ Run `tuerillm config keys` for the full list with descriptions, or `tuerillm con
 
 - **OpenAI & Multimodal (`/v1/*`):**
   - Chat, Reasoning & Omni: `POST /v1/chat/completions` (streaming, native tool calls, MCP, `run_code`, `image_url`, `input_audio`, `modalities: ["text", "audio"]`, JSON-Schema grammar), `POST /v1/completions`, `POST /v1/responses`
+  - Looped models (NVIDIA Dory2): chat, completions, and responses accept an optional integer `loops` (1-4) selecting the recurrent loop count per request; values outside 1-4 return a 400 `invalid_request_error`. When omitted, the server default (`tuerillm serve --loops N` or `TLLM_LOOPS`) applies, otherwise the model default (4).
   - BERT Encoders: `POST /v1/embeddings` (Matryoshka `dimensions`), `POST /v1/rerank`, `POST /v1/classify`
   - Speech & Audio: `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `POST /v1/audio/speech`, `POST /v1/music/generations`, `POST /v1/audio/generations`
   - Video Generation: `POST /v1/videos/generations`

@@ -38,6 +38,8 @@ pub struct GenSpec {
     pub tools: Option<serde_json::Value>,
     pub grammar: Option<GrammarConstraint>,
     pub embed_overrides: Vec<(usize, Arc<Vec<f32>>)>,
+    /// Effective recurrent loop count (request value or server default); `None` = backend default.
+    pub loops: Option<u32>,
     /// Raw text mode (/v1/completions): no tool/reasoning parsing.
     pub raw: bool,
 }
@@ -66,6 +68,7 @@ pub fn start(model: &Arc<ModelRuntime>, spec: GenSpec) -> mpsc::UnboundedReceive
         vocab_pieces: has_grammar.then(|| model.grammar_pieces.clone()),
         special_mask: has_grammar.then(|| model.special_mask.clone()),
         embed_overrides: spec.embed_overrides,
+        loops: spec.loops,
     });
     let model = model.clone();
     tokio::spawn(async move {
