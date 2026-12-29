@@ -2,3 +2,4 @@
 *.gguf
 /models
 .env
+.claude/worktrees/
