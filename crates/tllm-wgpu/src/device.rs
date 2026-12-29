@@ -473,10 +473,12 @@ pub(crate) fn compute_device_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limi
     wgpu::Limits {
         max_buffer_size: adapter_limits.max_buffer_size,
         max_storage_buffer_binding_size: max_binding,
-        max_storage_buffers_per_shader_stage: base
+        // Resident-graph kernels bind up to 8 storage buffers (ShortConv: 5, DeltaNet: 6+).
+        // Downlevel defaults allow only 4, so ask for what the adapter really has (Metal: 31).
+        max_storage_buffers_per_shader_stage: adapter_limits
             .max_storage_buffers_per_shader_stage
-            .max(4)
-            .min(adapter_limits.max_storage_buffers_per_shader_stage),
+            .min(16)
+            .max(base.max_storage_buffers_per_shader_stage.min(adapter_limits.max_storage_buffers_per_shader_stage)),
         max_uniform_buffers_per_shader_stage: base
             .max_uniform_buffers_per_shader_stage
             .max(1)
