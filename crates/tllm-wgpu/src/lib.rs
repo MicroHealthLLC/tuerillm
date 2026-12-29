@@ -54,6 +54,7 @@ pub fn load_desktop_backend_with_draft(
     prefer_gpu_idx: Option<usize>,
     draft_path: Option<&Path>,
 ) -> Result<Box<dyn Backend>> {
+    let mut gpu_error = String::new();
     if budget.vram_bytes > 0 {
         let adapters = probe_adapters();
         if let Some(chosen) = select_best_adapter(&adapters, prefer_gpu_idx) {
@@ -75,12 +76,26 @@ pub fn load_desktop_backend_with_draft(
                         error = %err,
                         "wgpu GPU initialization failed; falling back to multi-threaded CpuGgufBackend"
                     );
+                    gpu_error = format!("{err:#}");
                 }
             }
         }
     }
-    tracing::info!("using multi-threaded pure-Rust CpuGgufBackend");
+    let why = if budget.vram_bytes == 0 {
+        "GPU budget is 0 (backend=cpu or no GPU memory detected)".to_owned()
+    } else if gpu_error.is_empty() {
+        "no hardware Metal/Vulkan/DX12 GPU adapter found".to_owned()
+    } else {
+        format!("GPU initialization failed: {gpu_error}")
+    };
+    tracing::warn!(reason = %why, "using multi-threaded pure-Rust CpuGgufBackend (CPU only)");
     let mut cpu = CpuGgufBackend::load(path, budget)?;
+    let p = cpu.placement();
+    tllm_core::engine::set_engine_report(
+        &path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(),
+        serde_json::json!({"backend": "cpu", "device": "CPU", "gpu_bytes": 0, "ram_bytes": p.ram_used,
+                           "ssd_bytes": p.mmap_bytes, "path": "CPU only", "note": why}),
+    );
     if let Some(dp) = draft_path {
         if let Err(err) = cpu.attach_drafter(dp, budget) {
             tracing::warn!(

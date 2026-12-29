@@ -38,6 +38,21 @@ pub struct ServerSample {
     pub gen_tps: f64,
     pub prompt_tps: f64,
     pub uptime_secs: u64,
+    /// What the engine runs on, one per loaded model (from the status `engine` report).
+    pub engine: Vec<EngineReport>,
+}
+
+/// Where a model's weights sit and which compute path it takes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EngineReport {
+    pub device: String,
+    pub path: String,
+    pub gpu_bytes: u64,
+    pub ram_bytes: u64,
+    pub ssd_bytes: u64,
+    pub note: String,
+    /// Routed expert uses on MoE layers larger than VRAM: (already on GPU, copied to GPU, on CPU).
+    pub experts: Option<(u64, u64, u64)>,
 }
 
 /// One reading of everything.
@@ -74,7 +89,14 @@ impl Panel {
 
     /// Rows the panel takes: a title rule, CPU/RAM, one per GPU (at least one), the server.
     pub fn rows(&self) -> usize {
-        3 + self.sample.gpus.len().clamp(1, 4)
+        3 + self.sample.gpus.len().clamp(1, 4) + self.engine_rows()
+    }
+
+    fn engine_rows(&self) -> usize {
+        self.sample
+            .server
+            .as_ref()
+            .map_or(0, |v| v.engine.iter().take(2).map(|e| 1 + usize::from(!e.note.is_empty())).sum())
     }
 
     /// The panel's rows at `width`.
@@ -153,6 +175,37 @@ impl Panel {
             row.push((t.muted, format!(" · last reply {}", self.last_reply)));
         }
         out.push(row);
+
+        // Where the weights sit and which path a token takes: a model that is slow because it
+        // runs on the CPU or streams from the SSD says so here.
+        for e in s.server.iter().flat_map(|v| v.engine.iter().take(2)) {
+            let on_gpu = e.path.starts_with("GPU graph") && e.ssd_bytes == 0;
+            out.push(vec![
+                (label, " Engine ".into()),
+                (Style::default(), format!("{} · ", e.device)),
+                (if on_gpu { t.success } else { t.warning }, e.path.clone()),
+                (t.muted, " · on GPU ".into()),
+                (Style::default(), gib(e.gpu_bytes)),
+                (t.muted, " · RAM ".into()),
+                (Style::default(), gib(e.ram_bytes)),
+                (t.muted, " · mmap from SSD ".into()),
+                (if e.ssd_bytes > 0 { t.warning } else { Style::default() }, gib(e.ssd_bytes)),
+            ]);
+            if let Some((hit, load, cpu)) = e.experts.filter(|&(a, b, c)| a + b + c > 0) {
+                let tot = (hit + load + cpu) as f64;
+                let pct = |v: u64| 100.0 * v as f64 / tot;
+                if let Some(last) = out.last_mut() {
+                    last.push((t.muted, " · experts ".into()));
+                    last.push((
+                        Style::default(),
+                        format!("{:.0}% in VRAM, {:.0}% copied in, {:.0}% CPU", pct(hit), pct(load), pct(cpu)),
+                    ));
+                }
+            }
+            if !e.note.is_empty() {
+                out.push(vec![(label, "        ".into()), (t.warning, e.note.clone())]);
+            }
+        }
         out.into_iter().map(|r| clip_row(r, width)).collect()
     }
 }
@@ -272,6 +325,22 @@ impl Sampler {
                 s.kv_usage = s.kv_usage.max(r["kv_usage"].as_f64().unwrap_or(0.0));
                 gen += r["generated_tokens"].as_u64().unwrap_or(0);
                 prompt += r["prompt_tokens"].as_u64().unwrap_or(0);
+            }
+        }
+        if let Some(map) = status["engine"].as_object() {
+            for e in map.values() {
+                s.engine.push(EngineReport {
+                    device: e["device"].as_str().unwrap_or("").to_owned(),
+                    path: e["path"].as_str().unwrap_or("").to_owned(),
+                    gpu_bytes: e["gpu_bytes"].as_u64().unwrap_or(0),
+                    ram_bytes: e["ram_bytes"].as_u64().unwrap_or(0),
+                    ssd_bytes: e["ssd_bytes"].as_u64().unwrap_or(0),
+                    note: e["note"].as_str().unwrap_or("").to_owned(),
+                    experts: e["expert_cache"].as_object().map(|c| {
+                        let n = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
+                        (n("hits"), n("loads"), n("cpu"))
+                    }),
+                });
             }
         }
         let now = Instant::now();

@@ -130,8 +130,17 @@ pub(crate) fn build_desktop_tiered_budget(
     } else {
         let raw_vram = hw.total_vram_bytes();
         let frac = c.engine.gpu_memory_fraction.clamp(0.1, 0.95);
-        if hw.has_unified_memory() {
-            // Preserve OS + compositor headroom on unified-memory machines (Apple Silicon / APUs).
+        let apple = hw.gpus.iter().any(|g| g.vendor == tllm_core::desktop::GpuVendor::Apple);
+        if apple && hw.has_unified_memory() {
+            // Strata `arena_budget.h`: Metal's recommendedMaxWorkingSetSize (2/3 of RAM below
+            // 36 GiB, 3/4 above) less a 2 GiB keep-free reserve on Macs under 32 GiB.
+            const GIB: u64 = 1 << 30;
+            let ram = hw.total_ram_bytes.max(raw_vram);
+            let working_set = if ram < 36 * GIB { ram / 3 * 2 } else { ram / 4 * 3 };
+            let reserve = if ram < 32 * GIB { 2 * GIB } else { 0 };
+            working_set.saturating_sub(reserve).min(((raw_vram as f64) * frac) as u64)
+        } else if hw.has_unified_memory() {
+            // Preserve OS + compositor headroom on unified-memory machines (APUs / iGPUs).
             ((raw_vram as f64) * frac.min(0.75)) as u64
         } else {
             ((raw_vram as f64) * frac) as u64
@@ -2108,8 +2117,13 @@ mod tests {
         // Tiered budget respects unified memory cap and `--backend cpu` (vram_bytes = 0).
         let cfg = Config::default();
         let b_gpu = build_desktop_tiered_budget(&hw, &cfg, false);
-        assert_eq!(b_gpu.vram_bytes, gib(18)); // 75% of 24 GiB unified
+        // Apple: recommendedMaxWorkingSetSize (2/3 of 24 GiB = 16 GiB) less the 2 GiB reserve.
+        assert_eq!(b_gpu.vram_bytes, gib(14));
         assert_eq!(b_gpu.ram_bytes, gib(18));
+        let mut mac16 = hw.clone();
+        mac16.total_ram_bytes = gib(16);
+        mac16.gpus[0].vram_bytes = gib(16);
+        assert_eq!(build_desktop_tiered_budget(&mac16, &cfg, false).vram_bytes, gib(16) / 3 * 2 - gib(2));
         assert!(b_gpu.allow_mmap_stream);
 
         let b_cpu = build_desktop_tiered_budget(&hw, &cfg, true);

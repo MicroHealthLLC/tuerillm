@@ -854,6 +854,8 @@ pub(crate) struct InklingGpuDecoder {
     steps: Vec<Step>,
     /// Per layer: experts `0..hot` run on the GPU (`usize::MAX` = all of them).
     moe_hot: Vec<usize>,
+    /// VRAM expert arenas of the split layers (which expert sits in which slot follows use).
+    moe_cache: std::sync::Mutex<crate::gpu_decode::MoeCache>,
     dims: Dims,
     base: Pipes,
     ip: InkPipes,
@@ -1160,8 +1162,12 @@ impl InklingGpuDecoder {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let moe_cache = std::sync::Mutex::new(crate::gpu_decode::MoeCache::new(
+            moe_hot.iter().map(|&h| (h != usize::MAX).then_some((desc.n_experts, h))),
+        ));
         Some(Self {
             steps,
+            moe_cache,
             moe_hot,
             dims,
             base: Pipes::new(device),
@@ -1184,6 +1190,10 @@ impl InklingGpuDecoder {
     }
 
     /// Number of MoE layers whose non-resident experts run on the CPU.
+    pub(crate) fn expert_arena_stats(&self) -> crate::gpu_decode::ExpertArenaStats {
+        self.moe_cache.lock().map(|g| g.stats).unwrap_or_default()
+    }
+
     pub(crate) fn split_layers(&self) -> usize {
         self.moe_hot.iter().filter(|&&h| h != usize::MAX).count()
     }
@@ -2127,15 +2137,18 @@ impl<'a, 'r> Gb<'a, 'r> {
                 (words[..n_slots * 2].to_vec(), words[n_slots * 2..].iter().map(|&w| f32::from_bits(w)).collect())
             };
             s.staging_seg.unmap();
-            let mut cold = Vec::new();
-            for slot_i in 0..n_slots {
-                let e = route[slot_i * 2] as usize;
-                if e >= hot {
-                    cold.push((slot_i / top_k, e, f32::from_bits(route[slot_i * 2 + 1])));
-                    route[slot_i * 2] = 0;
-                    route[slot_i * 2 + 1] = 0f32.to_bits();
-                }
-            }
+            // Route onto this layer's VRAM expert arena (copying in what is missing); the rest
+            // runs on the CPU.
+            let cold = crate::gpu_decode::arena_route(
+                &d.moe_cache,
+                ip,
+                hot,
+                &mut route,
+                top_k,
+                &[&l.gate_up, &l.down],
+                self.inner,
+                accel,
+            )?;
             let cold_out =
                 if cold.is_empty() { None } else { Some(self.inner.ink_moe_cold_experts(ip, &xn_host, m, &cold)?) };
             if hot == 0 {

@@ -241,6 +241,23 @@ impl Gguf {
         mmap.get(t.offset..end).ok_or(GgufError::Truncated(end))
     }
 
+    /// Ask the OS to start reading `len` bytes at `start` within tensor `t` from disk now
+    /// (`madvise(WILLNEED)`), so a later copy of that range is one large read rather than a
+    /// page fault per 16 KiB. No-op where unsupported.
+    pub fn prefetch(&self, t: &TensorInfo, start: usize, len: usize) {
+        #[cfg(unix)]
+        if let Some(mmap) = self.shards.get(t.shard).and_then(|s| s.mmap.as_ref()) {
+            let page = 16 * 1024;
+            let off = (t.offset + start) / page * page;
+            let end = (t.offset + start + len).min(mmap.len());
+            if end > off {
+                let _ = mmap.advise_range(memmap2::Advice::WillNeed, off, end - off);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (t, start, len);
+    }
+
     /// Total bytes of tensor data, across shards.
     pub fn total_tensor_bytes(&self) -> u64 {
         self.tensors.iter().map(|t| t.n_bytes() as u64).sum()
@@ -263,9 +280,11 @@ fn parse_shard(path: &Path, shard_idx: usize) -> Result<ParsedShard> {
     let file = File::open(path).map_err(io)?;
     // SAFETY: model files are treated as read-only for the lifetime of the server.
     let mmap = unsafe { Mmap::map(&file) }.map_err(io)?;
+    // Normal read-ahead, not `Sequential`: routed experts are re-read in random order, and
+    // sequential advice lets the kernel drop pages right behind the reader.
     #[cfg(unix)]
     {
-        let _ = mmap.advise(memmap2::Advice::Sequential);
+        let _ = mmap.advise(memmap2::Advice::Normal);
     }
     let (version, metadata, mut tensors, data_start) = parse_header(&mmap, path)?;
     for t in &mut tensors {

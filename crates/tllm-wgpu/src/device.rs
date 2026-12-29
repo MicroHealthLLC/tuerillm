@@ -304,7 +304,24 @@ pub fn estimate_vram_bytes(
         || n.contains("140v")
         || n.contains("130v");
 
-    // Known discrete desktop/workstation VRAM sizes (GB).
+    if let Some(bytes) = named_vram_bytes(vendor, name) {
+        return (bytes, unified);
+    }
+
+    // Fall back to `max_buffer_size` (on Metal, macOS exposes ~66-75% of unified RAM as max buffer /
+    // recommended working set for Apple Silicon, and ~1.5 GiB for Intel Mac iGPUs — preserve that
+    // directly instead of over-clamping small iGPUs up to 2 GiB).
+    let est =
+        if unified { max_buffer_size.clamp(512 * MIB, 192 * GIB) } else { max_buffer_size.clamp(512 * MIB, 64 * GIB) };
+    (est, unified)
+}
+
+/// VRAM of known discrete desktop/workstation GPUs by name. `None` when unknown: wgpu exposes no
+/// memory size, and its `max_buffer_size` is a per-buffer limit (Metal `maxBufferLength`, 2 GiB on
+/// Mesa, `u64::MAX` on NVIDIA), not a memory budget, so callers should prefer the OS-detected VRAM.
+pub fn named_vram_bytes(vendor: GpuVendor, name: &str) -> Option<u64> {
+    const GIB: u64 = 1 << 30;
+    let n = name.to_ascii_lowercase();
     let named_gib: Option<u64> = if vendor == GpuVendor::Amd {
         if n.contains("ai pro r9700")
             || n.contains("w7900")
@@ -358,16 +375,7 @@ pub fn estimate_vram_bytes(
         None
     };
 
-    if let Some(gib) = named_gib {
-        return (gib * GIB, unified);
-    }
-
-    // Fall back to `max_buffer_size` (on Metal, macOS exposes ~66-75% of unified RAM as max buffer /
-    // recommended working set for Apple Silicon, and ~1.5 GiB for Intel Mac iGPUs — preserve that
-    // directly instead of over-clamping small iGPUs up to 2 GiB).
-    let est =
-        if unified { max_buffer_size.clamp(512 * MIB, 192 * GIB) } else { max_buffer_size.clamp(512 * MIB, 64 * GIB) };
-    (est, unified)
+    named_gib.map(|g| g * GIB)
 }
 
 fn hardware_backends() -> wgpu::Backends {

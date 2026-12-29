@@ -858,9 +858,65 @@ pub struct WgpuBackend {
     pub(crate) ink_decoder: Option<InklingGpuDecoder>,
     /// Optional desktop speculative drafter (DFlash-2 block diffusion or small draft GGUF).
     pub(crate) drafter: Option<crate::spec::DesktopDrafter>,
+    /// Engine report for `/v1/tuerillm/status` (model file name, bytes actually uploaded to the GPU,
+    /// and why the GPU path was reduced, if it was).
+    report_key: String,
+    gpu_bytes: u64,
+    gpu_note: String,
+    /// Forward calls since the report was last refreshed.
+    report_age: u32,
 }
 
 impl WgpuBackend {
+    /// The compute path a decode step takes now.
+    fn path_name(&self) -> String {
+        let cold =
+            |n: usize| if n > 0 { format!(" + CPU for experts not in VRAM ({n} layers)") } else { String::new() };
+        if let Some(d) = &self.ink_decoder {
+            format!("GPU graph{}", cold(d.split_layers()))
+        } else if let Some(d) = &self.decoder {
+            format!("GPU graph{}", cold(d.moe_split_stats().0))
+        } else if self.accel.enabled {
+            "GPU per-op (one GPU submit per matmul; slower)".to_owned()
+        } else {
+            "CPU only".to_owned()
+        }
+    }
+
+    /// Publish what this backend runs on to the process-wide engine report.
+    fn publish_report(&self) {
+        let p = self.inner.placement();
+        tllm_core::engine::set_engine_report(
+            &self.report_key,
+            serde_json::json!({
+                "backend": "wgpu",
+                "device": self.adapter.name,
+                "api": format!("{:?}", self.adapter.backend),
+                "unified_memory": self.adapter.unified_memory,
+                "gpu_budget_bytes": self.adapter.estimated_vram_bytes,
+                "gpu_bytes": self.gpu_bytes,
+                "ram_bytes": p.ram_used,
+                "ssd_bytes": p.mmap_bytes,
+                "path": self.path_name(),
+                "note": self.gpu_note,
+                "expert_cache": self
+                    .ink_decoder
+                    .as_ref()
+                    .map(|d| d.expert_arena_stats())
+                    .or_else(|| self.decoder.as_ref().map(|d| d.expert_arena_stats()))
+                    .map(|a| {
+                    serde_json::json!({"hits": a.hits, "loads": a.loads, "cpu": a.cpu, "bytes_loaded": a.bytes_loaded})
+                }),
+            }),
+        );
+    }
+
+    /// The GPU path got smaller at run time: say why in the engine report.
+    fn note_downgrade(&mut self, why: String) {
+        self.gpu_note = why;
+        self.publish_report();
+    }
+
     /// Load a GGUF model onto the selected `wgpu` GPU/iGPU adapter with tiered VRAM/RAM/mmap placement.
     pub fn load(path: &Path, budget: TieredBudget, prefer_gpu_idx: Option<usize>) -> Result<Self> {
         let (adapter, device, queue) = open_device(prefer_gpu_idx)?;
@@ -873,7 +929,15 @@ impl WgpuBackend {
         let dev_limits = device.limits();
         let max_single_buf = dev_limits.max_buffer_size.min(dev_limits.max_storage_buffer_binding_size as u64);
         let effective_budget = TieredBudget {
-            vram_bytes: budget.vram_bytes.min(adapter.estimated_vram_bytes),
+            // The caller's budget comes from the OS-detected VRAM (nvidia-smi, sysfs, Apple's
+            // working-set formula); the adapter's own estimate only caps it when it is a real size.
+            vram_bytes: budget.vram_bytes.min(
+                crate::device::named_vram_bytes(adapter.vendor, &adapter.name)
+                    .or_else(|| {
+                        std::env::var("TLLM_WGPU_VRAM_GIB").ok().and_then(|v| v.parse::<u64>().ok()).map(|g| g << 30)
+                    })
+                    .unwrap_or(u64::MAX),
+            ),
             ram_bytes: budget.ram_bytes,
             allow_mmap_stream: budget.allow_mmap_stream,
         };
@@ -891,6 +955,7 @@ impl WgpuBackend {
         let mut expert_banks = HashMap::new();
         let mut experts_fallback = HashMap::new();
         let mut total_gpu_experts = 0usize;
+        let mut gpu_bytes = 0u64;
 
         for t in &gguf.tensors {
             if t.name.contains("_exps") && t.dims.len() >= 3 {
@@ -906,6 +971,7 @@ impl WgpuBackend {
                     let n_out = t.dims[1] as usize;
                     let full = gguf.tensor_bytes(t)?;
                     total_gpu_experts += vram_exps;
+                    gpu_bytes += (t.ty.bytes_for(n_in as u64) * n_out * vram_exps) as u64;
                     if has_wgsl_mul_mat_id(t.ty) {
                         let bank = WgpuAccel::upload_expert_bank(
                             &device,
@@ -934,6 +1000,7 @@ impl WgpuBackend {
             {
                 let bytes = gguf.tensor_bytes(t)?;
                 let n_out = t.dims[1] as usize;
+                gpu_bytes += bytes.len() as u64;
                 if bytes.len() as u64 <= max_single_buf {
                     let buf = upload_packed_weight(&device, &t.name, bytes);
                     weights.insert(t.name.clone(), GpuWeightBuffer::single(t.ty, buf, n_out));
@@ -993,10 +1060,35 @@ impl WgpuBackend {
                 "Inkling GPU-resident graph enabled (decode, prefill, verify)"
             );
         }
+        let mut gpu_note = String::new();
         if std::env::var_os("TLLM_WGPU_NO_SELFCHECK").is_none() && inner.placement().mmap_bytes < (2u64 << 30) {
-            self_check(&mut inner, &mut accel, &mut decoder, &mut ink_decoder);
+            gpu_note = self_check(&mut inner, &mut accel, &mut decoder, &mut ink_decoder);
         }
-        Ok(Self { adapter, accel, inner, decoder, ink_decoder, drafter: None })
+        if decoder.is_none() && ink_decoder.is_none() && gpu_note.is_empty() {
+            let why = crate::gpu_decode::reject_reason();
+            if !why.is_empty() {
+                gpu_note = format!("GPU graph off: {why}");
+            }
+        }
+        if gpu_bytes == 0 && gpu_note.is_empty() {
+            gpu_note = "no weights fit the GPU budget or have a GPU kernel for their quant type".to_owned();
+        }
+        let report_key = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        let me = Self {
+            adapter,
+            accel,
+            inner,
+            decoder,
+            ink_decoder,
+            drafter: None,
+            report_key,
+            gpu_bytes,
+            gpu_note,
+            report_age: 0,
+        };
+        me.publish_report();
+        tracing::info!(path = %me.path_name(), gpu_gib = me.gpu_bytes as f64 / (1u64 << 30) as f64, "desktop engine path");
+        Ok(me)
     }
 
     /// Attach a desktop speculative drafter (DFlash-2 or standalone small draft GGUF).
@@ -1057,6 +1149,11 @@ impl WgpuBackend {
     }
 
     fn run_item(&mut self, it: &ForwardItem, all_logits: bool) -> Result<Vec<Vec<f32>>> {
+        self.report_age += 1;
+        if self.report_age >= 32 {
+            self.report_age = 0;
+            self.publish_report();
+        }
         let tap_layers: Vec<usize> = self.drafter.as_ref().map(|d| d.target_layers().to_vec()).unwrap_or_default();
 
         if let Some(dec) = self.ink_decoder.as_mut() {
@@ -1075,6 +1172,9 @@ impl WgpuBackend {
                     Err(e) => {
                         tracing::warn!(error = %e, "Inkling GPU-resident forward failed; falling back to per-op path");
                         self.ink_decoder = None;
+                        self.note_downgrade(format!(
+                            "the Inkling GPU graph failed at run time ({e:#}); now on the per-op path"
+                        ));
                     }
                 }
             }
@@ -1096,6 +1196,9 @@ impl WgpuBackend {
                         tracing::warn!(error = %e, "GPU-resident forward failed; falling back to per-op path");
                         let gpu_only_state = dec.has_gpu_only_state();
                         self.decoder = None;
+                        self.note_downgrade(format!(
+                            "the GPU graph failed at run time ({e:#}); now on the per-op path"
+                        ));
                         if gpu_only_state && it.start_pos > 0 {
                             // DeltaNet state of this sequence lived only on the GPU: continuing on
                             // the host would produce garbage, so fail this request; new ones run
@@ -1228,7 +1331,8 @@ fn self_check(
     accel: &mut WgpuAccel,
     decoder: &mut Option<GpuDecoder>,
     ink: &mut Option<InklingGpuDecoder>,
-) {
+) -> String {
+    let mut note = String::new();
     const SEQ_REF: SeqId = u64::MAX - 1;
     const SEQ_GPU: SeqId = u64::MAX - 2;
     const SEQ_RES: SeqId = u64::MAX - 3;
@@ -1249,29 +1353,27 @@ fn self_check(
     };
     let reference = run(inner, item(SEQ_REF, toks.clone(), 0), &CpuOnlyAccel);
     let gpu = run(inner, item(SEQ_GPU, toks.clone(), 0), &*accel);
-    let (Some(reference), Some(gpu)) = (reference, gpu) else {
-        tracing::warn!("GPU self-check could not run; disabling GPU kernels");
-        accel.enabled = false;
-        *decoder = None;
-        *ink = None;
+    let Some(reference) = reference else {
         inner.free_seq(SEQ_REF);
         inner.free_seq(SEQ_GPU);
-        return;
+        return String::new();
     };
-    let (cos, top_ok) = logits_agree(&reference, &gpu);
-    tracing::info!(cosine = cos, top_ok, "GPU prefill self-check vs CPU reference");
+    // The per-op kernels and the resident graphs are checked separately: a fault in one must not
+    // take the other (usually the fast one) down with it.
+    let per_op = gpu.map(|g| logits_agree(&reference, &g));
+    tracing::info!(per_op = ?per_op, "GPU per-op self-check vs CPU reference");
     if std::env::var_os("TLLM_WGPU_DEBUG").is_some() {
-        eprintln!("[tllm-wgpu] prefill self-check cosine={cos} top_ok={top_ok}");
+        eprintln!("[tllm-wgpu] per-op self-check (cosine, top_ok) = {per_op:?}");
     }
-    if cos < 0.95 || !top_ok {
-        tracing::warn!(
-            cosine = cos,
-            "GPU kernels disagree with the CPU reference on this adapter/driver; disabling GPU compute and using the CPU tier"
-        );
+    if !matches!(per_op, Some((cos, true)) if cos >= 0.95) {
+        tracing::warn!(per_op = ?per_op, "GPU per-op kernels disagree with the CPU reference; per-op GPU path disabled");
         accel.enabled = false;
-        *decoder = None;
-        *ink = None;
-    } else if let Some(dec) = ink.as_mut() {
+        note = match per_op {
+            Some((cos, _)) => format!("per-op GPU kernels failed the load check (cosine {cos:.3}); disabled"),
+            None => "per-op GPU kernels failed to run at load; disabled".to_owned(),
+        };
+    }
+    if let Some(dec) = ink.as_mut() {
         // Inkling resident graph: multi-token prefill and single-token decode vs the CPU reference.
         let r_dec = run(inner, item(SEQ_REF, vec![next], toks.len()), &CpuOnlyAccel);
         let g_pre = dec.forward_tokens(inner, accel, SEQ_RES, &toks, 0, true, false).ok().and_then(|mut v| v.pop());
@@ -1289,6 +1391,7 @@ fn self_check(
         if !ok {
             tracing::warn!("Inkling GPU graph disagrees with the CPU reference; using the per-op path");
             *ink = None;
+            note = "the Inkling GPU graph failed the load check against the CPU reference; disabled".to_owned();
         }
         if let Some(d) = ink.as_mut() {
             d.free_seq(SEQ_RES);
@@ -1317,6 +1420,7 @@ fn self_check(
         if !ok {
             tracing::warn!("GPU-resident graph disagrees with the CPU reference; using the per-op path");
             *decoder = None;
+            note = "the GPU graph failed the load check against the CPU reference; disabled".to_owned();
         }
         if let Some(d) = decoder.as_mut() {
             d.free_seq(SEQ_RES);
@@ -1326,6 +1430,7 @@ fn self_check(
     inner.free_seq(SEQ_GPU);
     inner.free_seq(SEQ_RES);
     tracing::info!(ms = t0.elapsed().as_millis() as u64, "GPU self-check finished");
+    note
 }
 
 #[cfg(test)]
@@ -1836,6 +1941,11 @@ mod tests {
                     }
                 }
                 assert!(g2.resident_decode_active(), "split MoE must keep the resident graph");
+                if min_hot > 0 {
+                    // Routed experts outside the initial VRAM set were copied into arena slots.
+                    let a = g2.decoder.as_ref().unwrap().expert_arena_stats();
+                    assert!(a.loads > 0 && a.bytes_loaded > 0, "expert arena never swapped an expert in: {a:?}");
+                }
                 seen_partial |= min_hot > 0;
                 seen_none |= min_hot == 0;
             }

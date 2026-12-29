@@ -11,6 +11,7 @@ tllm-core = { workspace = true }
 tllm-gguf = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 tracing = { workspace = true }
 half = { workspace = true }
 bytemuck = { version = "1", features = ["derive"] }

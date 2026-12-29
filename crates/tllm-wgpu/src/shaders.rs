@@ -4068,7 +4068,7 @@ pub fn upload_packed_weight(device: &wgpu::Device, label: &str, bytes: &[u8]) ->
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: bytes,
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         })
     } else {
         let mut padded = Vec::with_capacity(padded_len.max(4));
@@ -4077,7 +4077,7 @@ pub fn upload_packed_weight(device: &wgpu::Device, label: &str, bytes: &[u8]) ->
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: &padded,
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         })
     }
 }

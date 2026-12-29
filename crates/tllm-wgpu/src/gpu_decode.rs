@@ -1043,9 +1043,190 @@ pub(crate) struct GpuDecoder {
     dn_dims: Vec<Option<DnDims>>,
     /// Per layer: number of VRAM-resident routed experts when the layer splits, else `usize::MAX`.
     moe_hot: Vec<usize>,
+    /// Which expert sits in which VRAM slot of each split MoE layer (see [`ExpertSlots`]).
+    moe_cache: std::sync::Mutex<MoeCache>,
     max_kv: usize,
     kv_out_per_tok: usize,
     max_tokens: usize,
+}
+
+static REJECT_REASON: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn set_reject_reason(why: &str) {
+    if !why.is_empty() {
+        tracing::warn!(reason = why, "GPU graph disabled; tokens take the slower per-op path");
+    }
+    if let Ok(mut g) = REJECT_REASON.lock() {
+        *g = why.to_owned();
+    }
+}
+
+/// Why the last [`GpuDecoder::new`] returned `None` (empty when it did not, or gave no reason).
+pub(crate) fn reject_reason() -> String {
+    REJECT_REASON.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+/// The VRAM expert arena of one split MoE layer (Strata `expert arena` / LocalMaxxer expert
+/// cache): the layer's banks hold `slots` experts, and which expert sits in which slot follows use.
+/// An expert the router picks that is not resident is copied into the least recently used slot
+/// (from RAM or the mmapped file) and computed on the GPU; only when every slot is taken by an
+/// expert this same step needs does it fall back to the CPU.
+pub(crate) struct ExpertSlots {
+    /// Expert id -> slot (`u32::MAX` when not resident).
+    slot_of: Vec<u32>,
+    /// Slot -> expert id.
+    owner: Vec<u32>,
+    /// Slot -> last step that used it.
+    last_use: Vec<u64>,
+}
+
+impl ExpertSlots {
+    /// Slots `0..hot` start out holding experts `0..hot` (what the loader uploaded).
+    fn new(n_experts: usize, hot: usize) -> Self {
+        let mut slot_of = vec![u32::MAX; n_experts];
+        for (e, s) in slot_of.iter_mut().enumerate().take(hot) {
+            *s = e as u32;
+        }
+        Self { slot_of, owner: (0..hot as u32).collect(), last_use: vec![0; hot] }
+    }
+
+    /// Plan one step: `needed` are the experts the router picked. Returns the experts to copy in
+    /// as `(expert, slot)`; afterwards every needed expert that got a slot maps through `slot_of`.
+    fn plan(&mut self, needed: &[usize], tick: u64) -> Vec<(usize, usize)> {
+        for &e in needed {
+            if let Some(&s) = self.slot_of.get(e).filter(|&&s| s != u32::MAX) {
+                self.last_use[s as usize] = tick;
+            }
+        }
+        let mut loads = Vec::new();
+        for &e in needed {
+            if self.slot_of[e] != u32::MAX {
+                continue;
+            }
+            let victim = (0..self.owner.len()).filter(|&s| self.last_use[s] < tick).min_by_key(|&s| self.last_use[s]);
+            let Some(v) = victim else { break };
+            self.slot_of[self.owner[v] as usize] = u32::MAX;
+            self.owner[v] = e as u32;
+            self.slot_of[e] = v as u32;
+            self.last_use[v] = tick;
+            loads.push((e, v));
+        }
+        loads
+    }
+}
+
+/// Expert arenas of every split MoE layer, plus hit counters for the engine report.
+#[derive(Default)]
+pub(crate) struct MoeCache {
+    layers: Vec<Option<ExpertSlots>>,
+    tick: u64,
+    pub(crate) stats: ExpertArenaStats,
+}
+
+/// Routed expert uses on split layers: already in VRAM, copied into VRAM, or run on the CPU.
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ExpertArenaStats {
+    pub(crate) hits: u64,
+    pub(crate) loads: u64,
+    pub(crate) cpu: u64,
+    pub(crate) bytes_loaded: u64,
+}
+
+/// Map one split layer's routing onto its VRAM arena: copy routed experts that are not resident
+/// into the least recently used slots, rewrite `route` (`[expert u32, weight f32]` per slot) to
+/// slot indices, and return the assignments `(token, expert, weight)` left for the CPU (those
+/// are masked in `route`: weight 0, slot 0).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn arena_route(
+    cache: &std::sync::Mutex<MoeCache>,
+    il: usize,
+    hot: usize,
+    route: &mut [u32],
+    top_k: usize,
+    banks: &[&String],
+    inner: &CpuGgufBackend,
+    accel: &WgpuAccel,
+) -> Result<Vec<(usize, usize, f32)>> {
+    let n_slots = route.len() / 2;
+    let mut mc = cache.lock().unwrap_or_else(|p| p.into_inner());
+    mc.tick += 1;
+    let tick = mc.tick;
+    let MoeCache { layers, stats, .. } = &mut *mc;
+    let arena = layers.get_mut(il).and_then(Option::as_mut).context("split MoE layer without an expert arena")?;
+    let mut needed: Vec<usize> = (0..n_slots).map(|k| route[k * 2] as usize).collect();
+    needed.sort_unstable();
+    needed.dedup();
+    needed.retain(|&e| e < arena.slot_of.len());
+    let resident_before: std::collections::HashSet<usize> =
+        needed.iter().copied().filter(|&e| arena.slot_of[e] != u32::MAX).collect();
+    if hot > 0 {
+        let loads = arena.plan(&needed, tick);
+        // Start every disk read first so they overlap, then copy.
+        for &(e, _) in &loads {
+            for name in banks {
+                prefetch_expert(inner, accel, name, e);
+            }
+        }
+        for (e, slot) in loads {
+            for name in banks {
+                stats.bytes_loaded += load_expert_slot(inner, accel, name, e, slot)?;
+            }
+        }
+    }
+    let mut cold = Vec::new();
+    for k in 0..n_slots {
+        let e = route[k * 2] as usize;
+        match arena.slot_of.get(e).copied().filter(|&sl| sl != u32::MAX && hot > 0) {
+            Some(sl) => {
+                if resident_before.contains(&e) {
+                    stats.hits += 1;
+                } else {
+                    stats.loads += 1;
+                }
+                route[k * 2] = sl;
+            }
+            None => {
+                stats.cpu += 1;
+                cold.push((k / top_k, e, f32::from_bits(route[k * 2 + 1])));
+                route[k * 2] = 0;
+                route[k * 2 + 1] = 0f32.to_bits();
+            }
+        }
+    }
+    Ok(cold)
+}
+
+impl MoeCache {
+    /// One arena per layer that splits: `Some((n_experts, hot))`.
+    pub(crate) fn new(layers: impl Iterator<Item = Option<(usize, usize)>>) -> Self {
+        Self { layers: layers.map(|l| l.map(|(n, hot)| ExpertSlots::new(n, hot))).collect(), ..Default::default() }
+    }
+}
+
+/// Start reading routed expert `e` of bank `name` from disk.
+fn prefetch_expert(inner: &CpuGgufBackend, accel: &WgpuAccel, name: &str, e: usize) {
+    if let (Some(bank), Ok(t)) = (accel.expert_banks.get(name), inner.gguf.tensor(name)) {
+        let eb = bank.ty.bytes_for(bank.n_in as u64) * bank.n_out;
+        inner.gguf.prefetch(t, e * eb, eb);
+    }
+}
+
+/// Copy routed expert `e` of bank `name` into VRAM slot `slot`.
+fn load_expert_slot(inner: &CpuGgufBackend, accel: &WgpuAccel, name: &str, e: usize, slot: usize) -> Result<u64> {
+    let bank = accel.expert_banks.get(name).with_context(|| format!("no expert bank {name}"))?;
+    let t = inner.gguf.tensor(name)?;
+    let full = inner.gguf.tensor_bytes(t)?;
+    let eb = bank.ty.bytes_for(bank.n_in as u64) * bank.n_out;
+    let src = full.get(e * eb..(e + 1) * eb).with_context(|| format!("expert {e} out of range in {name}"))?;
+    let off = (slot * bank.exp_stride_bytes) as u64;
+    if eb % 4 == 0 {
+        accel.queue.write_buffer(&bank.chunks[0], off, src);
+    } else {
+        let mut v = src.to_vec();
+        v.resize(eb.div_ceil(4) * 4, 0);
+        accel.queue.write_buffer(&bank.chunks[0], off, &v);
+    }
+    Ok(eb as u64)
 }
 
 pub(crate) fn f32_buf(device: &wgpu::Device, label: &str, data: &[f32]) -> wgpu::Buffer {
@@ -1163,10 +1344,18 @@ impl GpuDecoder {
     /// Build the GPU-resident decoder/prefiller when every layer weight (and, for MoE models,
     /// every routed expert bank in a single contiguous GPU buffer) is resident in VRAM.
     pub(crate) fn new(inner: &CpuGgufBackend, accel: &WgpuAccel) -> Option<Self> {
+        set_reject_reason("");
         if std::env::var_os("TLLM_WGPU_NO_RESIDENT_DECODE").is_some() {
+            set_reject_reason("TLLM_WGPU_NO_RESIDENT_DECODE is set");
             return None;
         }
-        let desc = inner.decode_desc()?;
+        let Some(desc) = inner.decode_desc() else {
+            // Not a warning: Inkling-2 has its own graph, checked next by the caller.
+            if let Ok(mut g) = REJECT_REASON.lock() {
+                *g = "this model's layer layout has no GPU graph yet".to_owned();
+            }
+            return None;
+        };
         let device = &accel.device;
         let mut dense_names: Vec<&str> = vec![desc.lm_head.as_str()];
         for l in &desc.layers {
@@ -1197,14 +1386,28 @@ impl GpuDecoder {
             }
         }
         for n in &dense_names {
+            let ty = inner.gguf.tensor(n).map(|t| format!("{:?}", t.ty)).unwrap_or_default();
             let Some(w) = accel.weights.get(*n) else {
-                tracing::info!(tensor = %n, "resident GPU graph disabled: weight not resident in VRAM");
+                let why = if inner
+                    .gguf
+                    .tensor(n)
+                    .is_ok_and(|t| !crate::shaders::has_wgsl_matvec_for(t.ty, t.dims[0] as usize))
+                {
+                    format!("{n} ({ty}) has no GPU kernel for its quant type")
+                } else {
+                    format!("{n} ({ty}) did not fit the GPU budget")
+                };
+                set_reject_reason(&why);
                 return None;
             };
-            accel.pipelines.matvec_pipeline(w.ty)?;
+            if accel.pipelines.matvec_pipeline(w.ty).is_none() {
+                set_reject_reason(&format!("{n} ({ty}) has no GPU matvec pipeline"));
+                return None;
+            }
             let t = inner.gguf.tensor(n).ok()?;
             let n_in = *t.dims.first()? as usize;
             if !check_kquant_align(w.ty, n_in) {
+                set_reject_reason(&format!("{n} ({ty}) row length {n_in} is not a whole number of quant blocks"));
                 return None;
             }
         }
@@ -1342,6 +1545,11 @@ impl GpuDecoder {
         let out_norm = f32_buf(device, "output_norm", &desc.output_norm);
         let dummy_bias = f32_buf(device, "dummy_bias", &[0.0; 4]);
         let dummy_rw = scratch_buf(device, "dummy_rw", 4);
+        let moe_cache =
+            std::sync::Mutex::new(MoeCache::new(desc.layers.iter().zip(&moe_hot).map(|(l, &hot)| match &l.ffn {
+                DecodeFfn::Moe { n_experts, .. } if hot != usize::MAX => Some((*n_experts, hot)),
+                _ => None,
+            })));
         Some(Self {
             desc,
             pipes: Pipes::new(device),
@@ -1357,6 +1565,7 @@ impl GpuDecoder {
             conv_total_floats,
             has_shortconv,
             dn_dims: if has_deltanet { dn_dims } else { Vec::new() },
+            moe_cache,
             moe_hot,
             max_kv,
             kv_out_per_tok,
@@ -1409,6 +1618,11 @@ impl GpuDecoder {
             Some(dn) => dn.hist.len() >= start_pos,
             None => start_pos == 0,
         }
+    }
+
+    /// Expert arena counters of the split MoE layers since load.
+    pub(crate) fn expert_arena_stats(&self) -> ExpertArenaStats {
+        self.moe_cache.lock().map(|g| g.stats).unwrap_or_default()
     }
 
     /// `(split MoE layers, smallest resident expert count among them)`.
@@ -2254,15 +2468,18 @@ impl GpuDecoder {
                                 )
                             };
                             s.staging_seg.unmap();
-                            let mut cold = Vec::new();
-                            for slot in 0..n_slots {
-                                let e = route[slot * 2] as usize;
-                                if e >= hot {
-                                    cold.push((slot / *top_k, e, f32::from_bits(route[slot * 2 + 1])));
-                                    route[slot * 2] = 0;
-                                    route[slot * 2 + 1] = 0f32.to_bits();
-                                }
-                            }
+                            // Bring the routed experts into this layer's VRAM arena (LRU), then
+                            // point the routing at slots; whatever still has no slot runs on the CPU.
+                            let cold = arena_route(
+                                &self.moe_cache,
+                                il,
+                                hot,
+                                &mut route,
+                                *top_k,
+                                &[gate_exps, up_exps, down_exps],
+                                inner,
+                                accel,
+                            )?;
                             if !cold.is_empty() {
                                 let cold_out = inner.decode_moe_cold_experts(il, &xn_host, m, &cold)?;
                                 if hot == 0 {

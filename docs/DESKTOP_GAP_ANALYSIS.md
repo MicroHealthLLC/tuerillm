@@ -47,6 +47,26 @@ Status: DONE = implemented + tested; PARTIAL; OPEN = not done.
 | Router gating / norm / weight layout vs reference | llama.cpp `build_moe_ffn` | `cpu.rs` `route_experts`, `moe_shaders.rs` `MOE_ROUTE_WGSL` | DONE | Correctness |
 | Muse-Glimmer graph (embd norm, QK-norm, sigmoid attn gate, sandwich norms eps 1e-8, SWA 3:1, NoPE global layers, logit scale + softcap 20) | llama.cpp `muse-glimmer.cpp` | `config.rs`, `cpu.rs`, `gpu_decode.rs` | DONE | Correctness |
 
+## Round 3 (2026-12-29): memory budget, expert paging, visibility
+
+A second code-level survey of Strata (`engine/metal`), LocalMaxxer (`engine/src`), colibri and llama.cpp
+(ggml-metal / ggml-vulkan) against `tllm-wgpu` for two user-reported cases on a 16 GB M4: models that fit
+running ~1 tok/s, and a 10.6 GB MoE that does not fit running 0.5 tok/s with 2.3 GiB on the GPU.
+
+| # | Technique | Reference | Ours | Status |
+|---|---|---|---|---|
+| 1 | Real GPU budget: Apple `recommendedMaxWorkingSetSize` (2/3 RAM < 36 GiB, else 3/4) less a 2 GiB reserve under 32 GiB; OS-detected VRAM on discrete GPUs, not wgpu `max_buffer_size` (a per-buffer limit: Metal `maxBufferLength`, 2 GiB on Mesa, `u64::MAX` on NVIDIA) | Strata `arena_budget.h`, LocalMaxxer `hw/gpu.rs`, llama.cpp `ggml-metal-device.m` | `commands.rs` `build_desktop_tiered_budget`, `device.rs` `named_vram_bytes`, `backend.rs` load | DONE (Metal formula + OS-detected VRAM); OPEN: `VK_EXT_memory_budget` / DXGI live budget, OOM shrink-and-retry |
+| 2 | Expert paging I/O: no `MADV_SEQUENTIAL` on random expert reads; `WILLNEED` read-ahead of every missed expert before copying | llama.cpp `llama-mmap.cpp`, LocalMaxxer `posix.rs` | `tllm-gguf` `Advice::Normal` + `Gguf::prefetch`; `gpu_decode.rs` `arena_route` | DONE; OPEN: parallel `pread` I/O threads with `F_NOCACHE` (Strata `stream.cpp`), RAM-sized copy cache |
+| 3 | Dynamic VRAM expert arena: slots whose owner follows use (LRU), missed experts copied into the least recently used slot and run on the GPU; CPU only when every slot is needed in the same step | Strata `stream.h` / `moe.metal` `smap`, LocalMaxxer `gmodel.rs` `trade` | `gpu_decode.rs` `ExpertSlots`, `MoeCache`, `arena_route` (both the standard and the Inkling-2 graph) | DONE (host-side remap at the split readback); OPEN: decayed-count policy with hysteresis, persisted usage profile |
+| 4 | Next-layer expert prediction + read-ahead | Strata `stream.cpp` `ahead()` | none | OPEN |
+| 5 | Overlap CPU cold experts with GPU hot experts | colibri `docs/metal.md`, LocalMaxxer relay | split layer is serial | OPEN |
+| 6 | Subgroup multi-row decode matvec (`subgroupAdd`, 2-4 rows per subgroup, no barrier tree) | llama.cpp `mul_mv.metal`, `mul_mat_vec_base.glsl`; Strata `gemv.metal` | `shaders.rs` 1 row / 64-thread WG + 7 barriers | OPEN |
+| 7 | Cache-biased routing (opt-in, lossy) | LocalMaxxer `model.rs` `route_biased` | none | OPEN |
+| 8 | Host overhead: cached bind groups, GPU argmax/top-k instead of full-vocab readback, skip per-token KV mirror | Strata `sample.metal`, llama.cpp `argmax.comp` | per-dispatch bind group, full logits readback | OPEN |
+| 9 | No silent fallbacks: engine report (device, GPU/RAM/SSD bytes, decode path, why the GPU graph is off, expert hit rate) in `/v1/tuerillm/status` and the TUI monitor; a failed per-op self-check no longer disables the resident graph | Strata report, LocalMaxxer load line | `tllm-core` `engine::set_engine_report`, `backend.rs` `publish_report`, `screen/monitor.rs` | DONE |
+| 10 | Apple no-copy `MTLBuffer` over mmap + residency set / `mlock` | colibri `backend_metal.mm`, llama.cpp `ggml_metal_buffer_map` | copy upload | OPEN |
+| - | GPU kernels for Q2_K / Q3_K (dense tensors in these types turn the whole GPU graph off) | llama.cpp `kernel_mul_mv_q{2,3}_K_f32` | none | OPEN |
+
 ## Developer switches
 
 `TLLM_WGPU_ALLOW_SOFTWARE=1` (accept llvmpipe/lavapipe adapters), `TLLM_WGPU_VRAM_GIB=<n>` (override estimated VRAM),

@@ -126,7 +126,8 @@ pub async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
         .collect();
     let mcp: Vec<String> = st.mcp.as_ref().map(|h| h.servers()).unwrap_or_default();
     Json(json!({"version": env!("CARGO_PKG_VERSION"), "uptime_secs": st.started.elapsed().as_secs(),
-                "ready": st.ready.load(Relaxed), "models": models, "mcp_servers": mcp}))
+                "ready": st.ready.load(Relaxed), "models": models, "mcp_servers": mcp,
+                "engine": tllm_core::engine::engine_reports()}))
 }
 
 /// Admin-only graceful unload & shutdown endpoint (`POST /v1/tuerillm/shutdown`), used by

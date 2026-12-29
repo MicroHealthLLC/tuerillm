@@ -74,6 +74,36 @@ pub enum StepOutput {
     Candidates(Box<crate::device_sample::SampleCandidates>),
 }
 
+/// What a loaded backend actually runs on (device, where the weights sit, which compute path),
+/// published by the backend at load time and whenever it changes path, so `/v1/tuerillm/status`
+/// and the TUI monitor show why a model is fast or slow. Keyed by model file name.
+static ENGINE_REPORTS: std::sync::Mutex<Vec<(String, serde_json::Value)>> = std::sync::Mutex::new(Vec::new());
+
+/// Publish (or replace) the engine report for `key`.
+pub fn set_engine_report(key: &str, report: serde_json::Value) {
+    if let Ok(mut g) = ENGINE_REPORTS.lock() {
+        match g.iter_mut().find(|(k, _)| k == key) {
+            Some(slot) => slot.1 = report,
+            None => g.push((key.to_owned(), report)),
+        }
+    }
+}
+
+/// Every published engine report, `{key: report}`.
+pub fn engine_reports() -> serde_json::Value {
+    let g = ENGINE_REPORTS.lock().map(|g| g.clone()).unwrap_or_default();
+    serde_json::Value::Object(g.into_iter().collect())
+}
+
+/// Merge `fields` into the published report for `key` (no-op when none was published).
+pub fn update_engine_report(key: &str, fields: serde_json::Value) {
+    if let (Ok(mut g), serde_json::Value::Object(f)) = (ENGINE_REPORTS.lock(), fields) {
+        if let Some((_, serde_json::Value::Object(r))) = g.iter_mut().find(|(k, _)| k == key) {
+            r.extend(f);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct BackendInfo {
     pub num_kv_blocks: usize,
