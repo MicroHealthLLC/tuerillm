@@ -90,15 +90,15 @@ fn scale_min(sc: &[u32; 3], j: usize) -> (u32, u32) {
 
 /// One super-block of the two rows a lane serves.
 #[derive(Clone, Copy)]
-struct Sb {
-    hdr0: [u32; 4], // d|dmin, scales[0..12] of row g
-    hdr1: [u32; 4], // ... of row g + 8
-    q0: [[u32; 2]; 4],
-    q1: [[u32; 2]; 4],
+pub(super) struct Sb {
+    pub(super) hdr0: [u32; 4], // d|dmin, scales[0..12] of row g
+    pub(super) hdr1: [u32; 4], // ... of row g + 8
+    pub(super) q0: [[u32; 2]; 4],
+    pub(super) q1: [[u32; 2]; 4],
 }
 
 #[inline(always)]
-unsafe fn load_sb(w0: *const u8, w1: *const u8, sb: usize, t: usize) -> Sb {
+pub(super) unsafe fn load_sb(w0: *const u8, w1: *const u8, sb: usize, t: usize) -> Sb {
     let p0 = w0.add(sb * 144);
     let p1 = w1.add(sb * 144);
     let hdr0 = ld_nc_v4_u32(p0);

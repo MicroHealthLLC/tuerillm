@@ -40,6 +40,10 @@ mod kernels {
     #[cfg(feature = "mma")]
     mod gemv_kq_mma;
 
+    /// fp16 tensor-core `Q4_K` GEMV for `9 <= m <= 32` (`gemv_q4_k_f16_nt{1,2,4}_f32`) + `actq8_to_f16_frag_f32`.
+    #[cfg(feature = "mma")]
+    mod gemv_kq_f16;
+
     /// Dequantize-to-bf16 + `cp.async`-pipelined bf16 tensor-core GEMM for large `m` (`gemm_bf16_pipe_f32`).
     #[cfg(feature = "mma")]
     mod gemm_pipe;
