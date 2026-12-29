@@ -5,6 +5,7 @@
 //! and dispatching all active `(expert, token_group)` jobs for `gate`, `up`, and `down` in one
 //! compute dispatch each (and inside one single command buffer for the whole layer or whole token).
 
+use crate::shaders::{iq_kernel_wgsl, IqKind};
 use bytemuck::{Pod, Zeroable};
 use tllm_gguf::GgmlType;
 
@@ -1243,6 +1244,122 @@ fn main(
 }
 "#;
 
+/// Single-dispatch grouped `MUL_MAT_ID` for `BF16` (two bf16 per `u32` word).
+pub const MUL_MAT_ID_BF16_WGSL: &str = r#"
+struct Params {
+    n_in: u32,
+    n_out: u32,
+    n_groups: u32,
+    out_tile_x: u32,
+    exp_stride_bytes: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w_u32: array<u32>;
+@group(0) @binding(3) var<storage, read> jobs: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+
+var<workgroup> smem: array<vec4<f32>, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let o = wg.y * params.out_tile_x + wg.x;
+    let g = wg.z;
+    if (o >= params.n_out || g >= params.n_groups) {
+        return;
+    }
+    let jb = g * 10u;
+    let exp_id = jobs[jb];
+    let nr = jobs[jb + 1u];
+    let xr0 = jobs[jb + 2u] * params.n_in;
+    let xr1 = jobs[jb + 3u] * params.n_in;
+    let xr2 = jobs[jb + 4u] * params.n_in;
+    let xr3 = jobs[jb + 5u] * params.n_in;
+    let tid = lid.x;
+    let exp_h = exp_id * (params.exp_stride_bytes >> 1u);
+    let row_h = exp_h + o * params.n_in;
+
+    var acc = vec4<f32>(0.0);
+    var k: u32 = tid * 2u;
+    while (k + 1u < params.n_in) {
+        let h_idx = row_h + k;
+        let word = w_u32[h_idx >> 1u];
+        let w0 = bitcast<f32>(word << 16u);
+        let w1 = bitcast<f32>(word & 0xffff0000u);
+        acc.x = acc.x + x[xr0 + k] * w0 + x[xr0 + k + 1u] * w1;
+        if (nr > 1u) { acc.y = acc.y + x[xr1 + k] * w0 + x[xr1 + k + 1u] * w1; }
+        if (nr > 2u) { acc.z = acc.z + x[xr2 + k] * w0 + x[xr2 + k + 1u] * w1; }
+        if (nr > 3u) { acc.w = acc.w + x[xr3 + k] * w0 + x[xr3 + k + 1u] * w1; }
+        k = k + 128u;
+    }
+
+    smem[tid] = acc;
+    workgroupBarrier();
+    var s: u32 = 32u;
+    while (s > 0u) {
+        if (tid < s) {
+            smem[tid] = smem[tid] + smem[tid + s];
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+    if (tid == 0u) {
+        let r = smem[0];
+        out[jobs[jb + 6u] * params.n_out + o] = r.x;
+        if (nr > 1u) { out[jobs[jb + 7u] * params.n_out + o] = r.y; }
+        if (nr > 2u) { out[jobs[jb + 8u] * params.n_out + o] = r.z; }
+        if (nr > 3u) { out[jobs[jb + 9u] * params.n_out + o] = r.w; }
+    }
+}
+"#;
+
+/// Build WGSL source for single-dispatch grouped `MUL_MAT_ID` on `IQ2_XXS`.
+pub fn mul_mat_id_iq2_xxs_wgsl() -> String {
+    iq_kernel_wgsl(IqKind::Iq2Xxs, true)
+}
+
+/// Build WGSL source for single-dispatch grouped `MUL_MAT_ID` on `IQ2_XS`.
+pub fn mul_mat_id_iq2_xs_wgsl() -> String {
+    iq_kernel_wgsl(IqKind::Iq2Xs, true)
+}
+
+/// Build WGSL source for single-dispatch grouped `MUL_MAT_ID` on `IQ2_S`.
+pub fn mul_mat_id_iq2_s_wgsl() -> String {
+    iq_kernel_wgsl(IqKind::Iq2S, true)
+}
+
+/// Build WGSL source for single-dispatch grouped `MUL_MAT_ID` on `IQ3_XXS`.
+pub fn mul_mat_id_iq3_xxs_wgsl() -> String {
+    iq_kernel_wgsl(IqKind::Iq3Xxs, true)
+}
+
+/// Build WGSL source for single-dispatch grouped `MUL_MAT_ID` on `IQ1_S`.
+pub fn mul_mat_id_iq1_s_wgsl() -> String {
+    iq_kernel_wgsl(IqKind::Iq1S, true)
+}
+
+/// Build WGSL source for single-dispatch grouped `MUL_MAT_ID` on `IQ1_M`.
+pub fn mul_mat_id_iq1_m_wgsl() -> String {
+    iq_kernel_wgsl(IqKind::Iq1M, true)
+}
+
+/// Build WGSL source for single-dispatch grouped `MUL_MAT_ID` on `IQ4_NL`.
+pub fn mul_mat_id_iq4_nl_wgsl() -> String {
+    iq_kernel_wgsl(IqKind::Iq4Nl, true)
+}
+
+/// Build WGSL source for single-dispatch grouped `MUL_MAT_ID` on `IQ4_XS`.
+pub fn mul_mat_id_iq4_xs_wgsl() -> String {
+    iq_kernel_wgsl(IqKind::Iq4Xs, true)
+}
+
 /// Build WGSL source for single-dispatch grouped `MUL_MAT_ID` on `IQ3_S`.
 pub fn mul_mat_id_iq3_s_wgsl() -> String {
     let mut grid = String::with_capacity(6200);
@@ -1393,6 +1510,15 @@ pub fn has_wgsl_mul_mat_id(ty: GgmlType) -> bool {
             | GgmlType::Q5K
             | GgmlType::Q6K
             | GgmlType::IQ3S
+            | GgmlType::IQ2XXS
+            | GgmlType::IQ2XS
+            | GgmlType::IQ2S
+            | GgmlType::IQ3XXS
+            | GgmlType::IQ1S
+            | GgmlType::IQ1M
+            | GgmlType::IQ4NL
+            | GgmlType::IQ4XS
+            | GgmlType::BF16
             | GgmlType::MXFP4
     )
 }
@@ -1437,6 +1563,15 @@ pub(crate) struct MoePipelines {
     pub(crate) mul_mat_id_q2_0: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_q4_0: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_iq3_s: wgpu::ComputePipeline,
+    pub(crate) mul_mat_id_iq2_xxs: wgpu::ComputePipeline,
+    pub(crate) mul_mat_id_iq2_xs: wgpu::ComputePipeline,
+    pub(crate) mul_mat_id_iq2_s: wgpu::ComputePipeline,
+    pub(crate) mul_mat_id_iq3_xxs: wgpu::ComputePipeline,
+    pub(crate) mul_mat_id_iq1_s: wgpu::ComputePipeline,
+    pub(crate) mul_mat_id_iq1_m: wgpu::ComputePipeline,
+    pub(crate) mul_mat_id_iq4_nl: wgpu::ComputePipeline,
+    pub(crate) mul_mat_id_iq4_xs: wgpu::ComputePipeline,
+    pub(crate) mul_mat_id_bf16: wgpu::ComputePipeline,
     /// `(uniform, ro, rw)` layout for `pack_jobs`.
     pub(crate) layout_ro_rw: wgpu::BindGroupLayout,
 }
@@ -1504,6 +1639,15 @@ impl MoePipelines {
             mul_mat_id_q2_0: make("mul_mat_id_q2_0", MUL_MAT_ID_Q2_0_WGSL, layout_ro3_rw),
             mul_mat_id_q4_0: make("mul_mat_id_q4_0", MUL_MAT_ID_Q4_0_WGSL, layout_ro3_rw),
             mul_mat_id_iq3_s: make("mul_mat_id_iq3_s", &mul_mat_id_iq3_s_wgsl(), layout_ro3_rw),
+            mul_mat_id_iq2_xxs: make("mul_mat_id_iq2_xxs", &mul_mat_id_iq2_xxs_wgsl(), layout_ro3_rw),
+            mul_mat_id_iq2_xs: make("mul_mat_id_iq2_xs", &mul_mat_id_iq2_xs_wgsl(), layout_ro3_rw),
+            mul_mat_id_iq2_s: make("mul_mat_id_iq2_s", &mul_mat_id_iq2_s_wgsl(), layout_ro3_rw),
+            mul_mat_id_iq3_xxs: make("mul_mat_id_iq3_xxs", &mul_mat_id_iq3_xxs_wgsl(), layout_ro3_rw),
+            mul_mat_id_iq1_s: make("mul_mat_id_iq1_s", &mul_mat_id_iq1_s_wgsl(), layout_ro3_rw),
+            mul_mat_id_iq1_m: make("mul_mat_id_iq1_m", &mul_mat_id_iq1_m_wgsl(), layout_ro3_rw),
+            mul_mat_id_iq4_nl: make("mul_mat_id_iq4_nl", &mul_mat_id_iq4_nl_wgsl(), layout_ro3_rw),
+            mul_mat_id_iq4_xs: make("mul_mat_id_iq4_xs", &mul_mat_id_iq4_xs_wgsl(), layout_ro3_rw),
+            mul_mat_id_bf16: make("mul_mat_id_bf16", MUL_MAT_ID_BF16_WGSL, layout_ro3_rw),
             layout_ro_rw,
         }
     }
@@ -1520,6 +1664,15 @@ impl MoePipelines {
             GgmlType::Q2_0 => Some(&self.mul_mat_id_q2_0),
             GgmlType::Q4_0 => Some(&self.mul_mat_id_q4_0),
             GgmlType::IQ3S => Some(&self.mul_mat_id_iq3_s),
+            GgmlType::IQ2XXS => Some(&self.mul_mat_id_iq2_xxs),
+            GgmlType::IQ2XS => Some(&self.mul_mat_id_iq2_xs),
+            GgmlType::IQ2S => Some(&self.mul_mat_id_iq2_s),
+            GgmlType::IQ3XXS => Some(&self.mul_mat_id_iq3_xxs),
+            GgmlType::IQ1S => Some(&self.mul_mat_id_iq1_s),
+            GgmlType::IQ1M => Some(&self.mul_mat_id_iq1_m),
+            GgmlType::IQ4NL => Some(&self.mul_mat_id_iq4_nl),
+            GgmlType::IQ4XS => Some(&self.mul_mat_id_iq4_xs),
+            GgmlType::BF16 => Some(&self.mul_mat_id_bf16),
             _ => None,
         }
     }
@@ -1552,12 +1705,20 @@ mod tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
         }
-        let iq3s_src = mul_mat_id_iq3_s_wgsl();
-        let module = naga::front::wgsl::parse_str(&iq3s_src)
-            .unwrap_or_else(|e| panic!("WGSL parse failed for MUL_MAT_ID_IQ3_S:\n{}", e.emit_to_string(&iq3s_src)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("WGSL validation failed for MUL_MAT_ID_IQ3_S:\n{e:#?}"));
+        let mut generated = vec![
+            ("MUL_MAT_ID_IQ3_S".to_string(), mul_mat_id_iq3_s_wgsl()),
+            ("MUL_MAT_ID_BF16".to_string(), MUL_MAT_ID_BF16_WGSL.to_string()),
+        ];
+        for kind in crate::shaders::ALL_IQ_KINDS {
+            generated.push((format!("MUL_MAT_ID_{kind:?}"), iq_kernel_wgsl(kind, true)));
+        }
+        for (name, src) in &generated {
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
+        }
     }
 
     #[test]
@@ -1582,5 +1743,141 @@ mod tests {
         assert_eq!(jobs[21], 1);
         assert_eq!(jobs[22], 0);
         assert_eq!(jobs[26], 0);
+    }
+}
+
+#[cfg(test)]
+mod iq_moe_gpu_tests {
+    use super::*;
+    use crate::shaders::iq_test_util::*;
+    use crate::shaders::{tiled_workgroups, upload_packed_weight, WgpuComputePipelines};
+    use wgpu::util::DeviceExt;
+
+    /// Run the grouped `MUL_MAT_ID` kernel for `ty` over a 2-expert bank and compare every output
+    /// slot against CPU `dequant_gguf_row` + dot of the routed expert.
+    fn run_case(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipes: &WgpuComputePipelines,
+        ty: GgmlType,
+        assigns: &[(usize, usize, usize)],
+        n_x_rows: usize,
+        seed: &mut u64,
+    ) -> f32 {
+        let (n_in, n_out) = (512usize, 9usize);
+        let row_bytes = ty.bytes_for(n_in as u64);
+        let exp_bytes = row_bytes * n_out;
+        let exp_stride = exp_bytes.div_ceil(4) * 4; // same padding as `upload_expert_bank`
+        let mut experts = Vec::new();
+        let mut bank = vec![0u8; 2 * exp_stride];
+        for e in 0..2 {
+            let mut w = Vec::new();
+            for _ in 0..n_out {
+                w.extend_from_slice(&random_blocks(ty, n_in, seed));
+            }
+            bank[e * exp_stride..e * exp_stride + exp_bytes].copy_from_slice(&w);
+            experts.push(w);
+        }
+        let w_buf = upload_packed_weight(device, "iq_moe_bank", &bank);
+        let x: Vec<f32> = (0..n_x_rows * n_in).map(|_| rnd(seed) * 2.0).collect();
+        let n_slots = assigns.iter().map(|a| a.2).max().unwrap() + 1;
+
+        let (jobs, n_groups) = pack_grouped_moe_jobs(assigns);
+        let pipe = pipes.moe.mul_mat_id_pipeline(ty).expect("mul_mat_id pipeline");
+        let (gx, gy) = tiled_workgroups(n_out as u32, pipes.max_workgroups_per_dim);
+        let prm = MulMatIdParams {
+            n_in: n_in as u32,
+            n_out: n_out as u32,
+            n_groups: n_groups as u32,
+            out_tile_x: gx,
+            exp_stride_bytes: exp_stride as u32,
+            _p1: 0,
+            _p2: 0,
+            _p3: 0,
+        };
+        let mk = |label, contents: &[u8], usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage })
+        };
+        let p_buf = mk("p", bytemuck::bytes_of(&prm), wgpu::BufferUsages::UNIFORM);
+        let x_buf = mk("x", bytemuck::cast_slice(&x), wgpu::BufferUsages::STORAGE);
+        let j_buf = mk("j", bytemuck::cast_slice(&jobs), wgpu::BufferUsages::STORAGE);
+        let out_bytes = (n_slots * n_out * 4) as u64;
+        let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("out"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let stg = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stg"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipes.layout_ro3_rw,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: x_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: w_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: j_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: out_buf.as_entire_binding() },
+            ],
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(gx, gy, n_groups as u32);
+        }
+        enc.copy_buffer_to_buffer(&out_buf, 0, &stg, 0, out_bytes);
+        queue.submit(Some(enc.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        stg.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let gpu: Vec<f32> = bytemuck::cast_slice(&stg.slice(..).get_mapped_range()).to_vec();
+        stg.unmap();
+
+        let mut max_rel = 0.0f32;
+        let mut deq = vec![0.0f32; n_in];
+        for &(e, xr, slot) in assigns {
+            let xrow = &x[xr * n_in..(xr + 1) * n_in];
+            for o in 0..n_out {
+                tllm_core::ops::dequant_gguf_row(ty, &experts[e][o * row_bytes..(o + 1) * row_bytes], &mut deq)
+                    .unwrap();
+                let cpu: f32 = deq.iter().zip(xrow).map(|(a, b)| a * b).sum();
+                let scale: f32 = deq.iter().zip(xrow).map(|(a, b)| (a * b).abs()).sum();
+                let g = gpu[slot * n_out + o];
+                let err = rel_err(g, cpu, scale);
+                max_rel = max_rel.max(err);
+                assert!(err <= 1e-3, "{ty:?} exp={e} xr={xr} slot={slot} o={o}: gpu={g} cpu={cpu} rel={err}");
+                assert!(scale > 0.0);
+            }
+        }
+        max_rel
+    }
+
+    /// Grouped `MUL_MAT_ID` for every i-quant/BF16 type: 1 job row, 3 job rows, and a mixed grouped
+    /// case (2 experts, 7 assignments -> groups of 4+1 and 2).
+    #[test]
+    fn iq_mul_mat_id_matches_cpu_dequant_dot() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let pipes = WgpuComputePipelines::compile(&device);
+        let mut seed = 0xfeed_f00du64;
+        for ty in NEW_MOE_TYPES {
+            assert!(has_wgsl_mul_mat_id(ty), "{ty:?}");
+            let one = run_case(&device, &queue, &pipes, ty, &[(1, 0, 0)], 1, &mut seed);
+            let three = run_case(&device, &queue, &pipes, ty, &[(0, 0, 0), (0, 1, 1), (0, 2, 2)], 3, &mut seed);
+            let mixed = [(0, 0, 0), (1, 1, 1), (0, 2, 2), (0, 3, 3), (1, 4, 4), (0, 5, 5), (0, 6, 6)];
+            let grouped = run_case(&device, &queue, &pipes, ty, &mixed, 7, &mut seed);
+            eprintln!("iq mul_mat_id {ty:?}: max rel err n1={one:e} n3={three:e} grouped={grouped:e}");
+        }
     }
 }

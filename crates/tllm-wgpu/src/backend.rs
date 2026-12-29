@@ -19,7 +19,7 @@ use crate::device::{open_device, WgpuAdapterInfo};
 use crate::gpu_decode::GpuDecoder;
 use crate::moe_shaders::{has_wgsl_mul_mat_id, pack_grouped_moe_jobs, MulMatIdParams};
 use crate::shaders::{
-    has_wgsl_matvec, tiled_workgroups, upload_packed_weight, ElemParams, SituParams, WgpuComputePipelines,
+    has_wgsl_matvec_for, tiled_workgroups, upload_packed_weight, ElemParams, SituParams, WgpuComputePipelines,
 };
 
 pub(crate) struct GpuWeightBuffer {
@@ -898,7 +898,7 @@ impl WgpuBackend {
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(0);
                 let vram_exps = plan.vram_experts_for(&t.name, lid);
-                if vram_exps > 0 && has_wgsl_matvec(t.ty) {
+                if vram_exps > 0 && has_wgsl_matvec_for(t.ty, t.dims[0] as usize) {
                     let n_in = t.dims[0] as usize;
                     let n_out = t.dims[1] as usize;
                     let full = gguf.tensor_bytes(t)?;
@@ -925,7 +925,10 @@ impl WgpuBackend {
                         }
                     }
                 }
-            } else if plan.tier_of(&t.name) == Tier::GpuVram && has_wgsl_matvec(t.ty) && t.dims.len() >= 2 {
+            } else if plan.tier_of(&t.name) == Tier::GpuVram
+                && t.dims.len() >= 2
+                && has_wgsl_matvec_for(t.ty, t.dims[0] as usize)
+            {
                 let bytes = gguf.tensor_bytes(t)?;
                 let n_out = t.dims[1] as usize;
                 if bytes.len() as u64 <= max_single_buf {

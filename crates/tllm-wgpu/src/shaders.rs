@@ -1767,6 +1767,502 @@ fn main(
     )
 }
 
+/// i-quant kernel families generated from one shared WGSL skeleton (dense matvec and grouped
+/// `MUL_MAT_ID`). Block layouts and decode formulas are ported from llama.cpp (`ggml-common.h`,
+/// `dequant_funcs.glsl`) and mirror `tllm_core::ops::dequant_iq*` exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IqKind {
+    Iq2Xxs,
+    Iq2Xs,
+    Iq2S,
+    Iq3Xxs,
+    Iq1S,
+    Iq1M,
+    Iq4Nl,
+    Iq4Xs,
+}
+
+/// Append a `const NAME = array<u32, N>(...)` WGSL table built from a Rust `u32` table.
+fn wgsl_u32_table(dst: &mut String, name: &str, table: &[u32]) {
+    dst.push_str(&format!("const {name} = array<u32, {}>(\n", table.len()));
+    for (i, &v) in table.iter().enumerate() {
+        if i % 8 == 0 {
+            dst.push_str("    ");
+        }
+        dst.push_str(&format!("0x{v:08x}u"));
+        if i + 1 < table.len() {
+            dst.push_str(if i % 8 == 7 { ",\n" } else { ", " });
+        } else {
+            dst.push_str("\n);\n");
+        }
+    }
+}
+
+const IQ_COMMON_WGSL: &str = r#"
+var<workgroup> smem: array<vec4<f32>, 64>;
+var<private> g_xb: vec4<u32>;
+var<private> g_nr: u32;
+
+fn load_u8(byte_off: u32) -> u32 {
+    let w = w_u32[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xffu;
+}
+
+fn load_u32_2b(byte_off: u32) -> u32 {
+    let w = byte_off >> 2u;
+    if ((byte_off & 2u) == 0u) {
+        return w_u32[w];
+    }
+    return (w_u32[w] >> 16u) | (w_u32[w + 1u] << 16u);
+}
+
+fn load_u16(byte_off: u32) -> u32 {
+    let w = w_u32[byte_off >> 2u];
+    return select(w & 0xffffu, w >> 16u, (byte_off & 2u) != 0u);
+}
+
+fn load_f16_2b(byte_off: u32) -> f32 {
+    return unpack2x16float(load_u16(byte_off)).x;
+}
+
+fn unpack_g4(g: u32, signs: u32, sh: u32) -> vec4<f32> {
+    let s0 = select(1.0, -1.0, ((signs >> sh) & 1u) != 0u);
+    let s1 = select(1.0, -1.0, ((signs >> (sh + 1u)) & 1u) != 0u);
+    let s2 = select(1.0, -1.0, ((signs >> (sh + 2u)) & 1u) != 0u);
+    let s3 = select(1.0, -1.0, ((signs >> (sh + 3u)) & 1u) != 0u);
+    return vec4<f32>(
+        f32(g & 0xffu) * s0,
+        f32((g >> 8u) & 0xffu) * s1,
+        f32((g >> 16u) & 0xffu) * s2,
+        f32(g >> 24u) * s3,
+    );
+}
+
+// Per-row dot of one 4-weight vector against activation vec4 `xi` of up to four rows.
+fn xdot(q: vec4<f32>, xi: u32) -> vec4<f32> {
+    var r = vec4<f32>(0.0);
+    r.x = dot(q, x4[g_xb.x + xi]);
+    if (g_nr > 1u) { r.y = dot(q, x4[g_xb.y + xi]); }
+    if (g_nr > 2u) { r.z = dot(q, x4[g_xb.z + xi]); }
+    if (g_nr > 3u) { r.w = dot(q, x4[g_xb.w + xi]); }
+    return r;
+}
+"#;
+
+const IQ_KSIGNS_WGSL: &str = r#"
+fn ksign(i: u32) -> u32 {
+    return (ksigns_iq2xs[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu;
+}
+"#;
+
+const IQ_IQ1_WGSL: &str = r#"
+// Four grid values (2-bit sign-extended, 8 per entry) of IQ1 grid entry `idx`, half 0 or 4.
+fn iq1_vals(idx: u32, half: u32) -> vec4<f32> {
+    let word = iq1_grid[idx >> 1u];
+    let sh = (idx & 1u) * 16u + half * 2u;
+    return vec4<f32>(
+        f32(i32((word >> sh) << 30u) >> 30u),
+        f32(i32((word >> (sh + 2u)) << 30u) >> 30u),
+        f32(i32((word >> (sh + 4u)) << 30u) >> 30u),
+        f32(i32((word >> (sh + 6u)) << 30u) >> 30u),
+    );
+}
+
+fn iq1_part(idx: u32, neg: bool, xi: u32) -> vec4<f32> {
+    let delta = select(0.125, -0.125, neg);
+    return xdot(iq1_vals(idx, 0u) + vec4<f32>(delta), xi) + xdot(iq1_vals(idx, 4u) + vec4<f32>(delta), xi + 1u);
+}
+"#;
+
+const IQ_IQ4_WGSL: &str = r#"
+const kvalues_iq4nl = array<i32, 16>(-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+
+fn kv4(word: u32, sh: u32) -> vec4<f32> {
+    return vec4<f32>(
+        f32(kvalues_iq4nl[(word >> sh) & 15u]),
+        f32(kvalues_iq4nl[(word >> (sh + 8u)) & 15u]),
+        f32(kvalues_iq4nl[(word >> (sh + 16u)) & 15u]),
+        f32(kvalues_iq4nl[(word >> (sh + 24u)) & 15u]),
+    );
+}
+
+// 32 weights: 16 nibble-bytes at `qoff`; low nibbles are weights 0..16, high nibbles 16..32.
+fn iq4_group(qoff: u32, xi0: u32) -> vec4<f32> {
+    var s = vec4<f32>(0.0);
+    for (var w: u32 = 0u; w < 4u; w = w + 1u) {
+        let word = load_u32_2b(qoff + w * 4u);
+        s = s + xdot(kv4(word, 0u), xi0 + w) + xdot(kv4(word, 4u), xi0 + 4u + w);
+    }
+    return s;
+}
+"#;
+
+impl IqKind {
+    /// `(block bytes, weights per block, 32-weight items per block, per-item WGSL body)`.
+    fn spec(self) -> (u32, u32, u32, &'static str) {
+        match self {
+            IqKind::Iq2Xxs => (
+                66,
+                256,
+                8,
+                r#"
+        let d = load_f16_2b(b_off);
+        let off = b_off + 2u + it * 8u;
+        let qw = load_u32_2b(off);
+        let aux = load_u32_2b(off + 4u);
+        let db = d * (0.5 + f32(aux >> 28u)) * 0.25;
+        var bs = vec4<f32>(0.0);
+        for (var l: u32 = 0u; l < 4u; l = l + 1u) {
+            let gi = ((qw >> (8u * l)) & 0xffu) * 2u;
+            let signs = ksign((aux >> (7u * l)) & 127u);
+            let xi = xi0 + 2u * l;
+            bs = bs + xdot(unpack_g4(iq2xxs_grid[gi], signs, 0u), xi)
+                + xdot(unpack_g4(iq2xxs_grid[gi + 1u], signs, 4u), xi + 1u);
+        }
+        acc = acc + db * bs;
+"#,
+            ),
+            IqKind::Iq2Xs => (
+                74,
+                256,
+                8,
+                r#"
+        let d = load_f16_2b(b_off);
+        let off = b_off + 2u + it * 8u;
+        let q0 = load_u32_2b(off);
+        let q1 = load_u32_2b(off + 4u);
+        let sc = load_u8(b_off + 66u + it);
+        let db0 = d * (0.5 + f32(sc & 15u)) * 0.25;
+        let db1 = d * (0.5 + f32(sc >> 4u)) * 0.25;
+        for (var l: u32 = 0u; l < 4u; l = l + 1u) {
+            let qw = select(q0, q1, l >= 2u);
+            let q = (qw >> (16u * (l & 1u))) & 0xffffu;
+            let gi = (q & 511u) * 2u;
+            let signs = ksign(q >> 9u);
+            let dl = select(db0, db1, l >= 2u);
+            let xi = xi0 + 2u * l;
+            acc = acc + dl * (xdot(unpack_g4(iq2xs_grid[gi], signs, 0u), xi)
+                + xdot(unpack_g4(iq2xs_grid[gi + 1u], signs, 4u), xi + 1u));
+        }
+"#,
+            ),
+            IqKind::Iq2S => (
+                82,
+                256,
+                8,
+                r#"
+        let d = load_f16_2b(b_off);
+        let qsw = load_u32_2b(b_off + 2u + it * 4u);
+        let sgw = load_u32_2b(b_off + 34u + it * 4u);
+        let qh = load_u8(b_off + 66u + it);
+        let sc = load_u8(b_off + 74u + it);
+        let db0 = d * (0.5 + f32(sc & 15u)) * 0.25;
+        let db1 = d * (0.5 + f32(sc >> 4u)) * 0.25;
+        for (var l: u32 = 0u; l < 4u; l = l + 1u) {
+            let gi = (((qsw >> (8u * l)) & 0xffu) | ((qh << (8u - 2u * l)) & 0x300u)) * 2u;
+            let signs = (sgw >> (8u * l)) & 0xffu;
+            let dl = select(db0, db1, l >= 2u);
+            let xi = xi0 + 2u * l;
+            acc = acc + dl * (xdot(unpack_g4(iq2s_grid[gi], signs, 0u), xi)
+                + xdot(unpack_g4(iq2s_grid[gi + 1u], signs, 4u), xi + 1u));
+        }
+"#,
+            ),
+            IqKind::Iq3Xxs => (
+                98,
+                256,
+                8,
+                r#"
+        let d = load_f16_2b(b_off);
+        let off = b_off + 2u + it * 8u;
+        let qa = load_u32_2b(off);
+        let qb = load_u32_2b(off + 4u);
+        let aux = load_u32_2b(b_off + 66u + it * 4u);
+        let db = d * (0.5 + f32(aux >> 28u)) * 0.5;
+        var bs = vec4<f32>(0.0);
+        for (var l: u32 = 0u; l < 4u; l = l + 1u) {
+            let qw = select(qa, qb, l >= 2u);
+            let sh = 16u * (l & 1u);
+            let i1 = (qw >> sh) & 0xffu;
+            let i2 = (qw >> (sh + 8u)) & 0xffu;
+            let signs = ksign((aux >> (7u * l)) & 127u);
+            let xi = xi0 + 2u * l;
+            bs = bs + xdot(unpack_g4(iq3xxs_grid[i1], signs, 0u), xi)
+                + xdot(unpack_g4(iq3xxs_grid[i2], signs, 4u), xi + 1u);
+        }
+        acc = acc + db * bs;
+"#,
+            ),
+            IqKind::Iq1S => (
+                50,
+                256,
+                8,
+                r#"
+        let d = load_f16_2b(b_off);
+        let qh = load_u16(b_off + 34u + it * 2u);
+        let qsw = load_u32_2b(b_off + 2u + it * 4u);
+        let dl = d * f32(2u * ((qh >> 12u) & 7u) + 1u);
+        let neg = (qh & 0x8000u) != 0u;
+        var bs = vec4<f32>(0.0);
+        for (var l: u32 = 0u; l < 4u; l = l + 1u) {
+            let idx = ((qsw >> (8u * l)) & 0xffu) | (((qh >> (3u * l)) & 7u) << 8u);
+            bs = bs + iq1_part(idx, neg, xi0 + 2u * l);
+        }
+        acc = acc + dl * bs;
+"#,
+            ),
+            IqKind::Iq1M => (
+                56,
+                256,
+                8,
+                r#"
+        let s0 = load_u16(b_off + 48u);
+        let s1 = load_u16(b_off + 50u);
+        let s2 = load_u16(b_off + 52u);
+        let s3 = load_u16(b_off + 54u);
+        let scale_bits = (s0 >> 12u) | ((s1 >> 8u) & 0x00f0u) | ((s2 >> 4u) & 0x0f00u) | (s3 & 0xf000u);
+        let d = unpack2x16float(scale_bits).x;
+        let sw = select(select(s0, s1, it >= 2u), select(s2, s3, it >= 6u), it >= 4u);
+        let sh = 6u * (it & 1u);
+        let dl1 = d * f32(2u * ((sw >> sh) & 7u) + 1u);
+        let dl2 = d * f32(2u * ((sw >> (sh + 3u)) & 7u) + 1u);
+        let qsw = load_u32_2b(b_off + it * 4u);
+        let qh = load_u16(b_off + 32u + it * 2u);
+        let qh0 = qh & 0xffu;
+        let qh1 = qh >> 8u;
+        let i0 = (qsw & 0xffu) | ((qh0 << 8u) & 0x700u);
+        let i1 = ((qsw >> 8u) & 0xffu) | ((qh0 << 4u) & 0x700u);
+        let i2 = ((qsw >> 16u) & 0xffu) | ((qh1 << 8u) & 0x700u);
+        let i3 = (qsw >> 24u) | ((qh1 << 4u) & 0x700u);
+        acc = acc + dl1 * (iq1_part(i0, (qh0 & 0x08u) != 0u, xi0) + iq1_part(i1, (qh0 & 0x80u) != 0u, xi0 + 2u))
+            + dl2 * (iq1_part(i2, (qh1 & 0x08u) != 0u, xi0 + 4u) + iq1_part(i3, (qh1 & 0x80u) != 0u, xi0 + 6u));
+"#,
+            ),
+            IqKind::Iq4Nl => (
+                18,
+                32,
+                1,
+                r#"
+        let d = load_f16_2b(b_off);
+        acc = acc + d * iq4_group(b_off + 2u, xi0);
+"#,
+            ),
+            IqKind::Iq4Xs => (
+                136,
+                256,
+                8,
+                r#"
+        let d = load_f16_2b(b_off);
+        let sh = load_u16(b_off + 2u);
+        let sl = load_u8(b_off + 4u + (it >> 1u));
+        let ls = ((sl >> (4u * (it & 1u))) & 15u) | (((sh >> (2u * it)) & 3u) << 4u);
+        let dl = d * f32(i32(ls) - 32);
+        acc = acc + dl * iq4_group(b_off + 8u + it * 16u, xi0);
+"#,
+            ),
+        }
+    }
+
+    fn tables(self, dst: &mut String) {
+        use tllm_core::iq_grids as g;
+        match self {
+            IqKind::Iq2Xxs => wgsl_u32_table(dst, "iq2xxs_grid", &g::IQ2XXS_GRID),
+            IqKind::Iq2Xs => wgsl_u32_table(dst, "iq2xs_grid", &g::IQ2XS_GRID),
+            IqKind::Iq2S => wgsl_u32_table(dst, "iq2s_grid", &g::IQ2S_GRID),
+            IqKind::Iq3Xxs => wgsl_u32_table(dst, "iq3xxs_grid", &g::IQ3XXS_GRID),
+            IqKind::Iq1S | IqKind::Iq1M => wgsl_u32_table(dst, "iq1_grid", &g::IQ1_GRID),
+            IqKind::Iq4Nl | IqKind::Iq4Xs => {}
+        }
+        if matches!(self, IqKind::Iq2Xxs | IqKind::Iq2Xs | IqKind::Iq3Xxs) {
+            wgsl_u32_table(dst, "ksigns_iq2xs", &g::KSIGNS_IQ2XS);
+            dst.push_str(IQ_KSIGNS_WGSL);
+        }
+        match self {
+            IqKind::Iq1S | IqKind::Iq1M => dst.push_str(IQ_IQ1_WGSL),
+            IqKind::Iq4Nl | IqKind::Iq4Xs => dst.push_str(IQ_IQ4_WGSL),
+            _ => {}
+        }
+    }
+}
+
+/// Build the WGSL for an i-quant kernel: dense matvec (`moe == false`, 4 bindings, 4 activation
+/// rows per workgroup) or single-dispatch grouped `MUL_MAT_ID` (`moe == true`, 5 bindings).
+/// Each 64-thread workgroup produces one output row; threads stride over 32-weight items.
+pub(crate) fn iq_kernel_wgsl(kind: IqKind, moe: bool) -> String {
+    let (block_bytes, block_w, items, body) = kind.spec();
+    let mut s = String::with_capacity(16 * 1024);
+    if moe {
+        s.push_str(
+            r#"
+struct Params {
+    n_in: u32,
+    n_out: u32,
+    n_groups: u32,
+    out_tile_x: u32,
+    exp_stride_bytes: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w_u32: array<u32>;
+@group(0) @binding(3) var<storage, read> jobs: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+"#,
+        );
+    } else {
+        s.push_str(
+            r#"
+struct Params {
+    n_in: u32,
+    n_out: u32,
+    n_rows: u32,
+    out_tile_x: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w_u32: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+"#,
+        );
+    }
+    s.push_str(IQ_COMMON_WGSL);
+    kind.tables(&mut s);
+    s.push_str(
+        r#"
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let o = wg.y * params.out_tile_x + wg.x;
+    let xs4 = params.n_in / 4u;
+"#,
+    );
+    if moe {
+        s.push_str(
+            r#"
+    let g = wg.z;
+    if (o >= params.n_out || g >= params.n_groups) {
+        return;
+    }
+    let jb = g * 10u;
+    let exp_id = jobs[jb];
+    g_nr = jobs[jb + 1u];
+    g_xb = vec4<u32>(jobs[jb + 2u] * xs4, jobs[jb + 3u] * xs4, jobs[jb + 4u] * xs4, jobs[jb + 5u] * xs4);
+    let row_base = exp_id * params.exp_stride_bytes + o * (params.n_in / @BW@u) * @BB@u;
+"#,
+        );
+    } else {
+        s.push_str(
+            r#"
+    let r0 = wg.z * 4u;
+    if (o >= params.n_out || r0 >= params.n_rows) {
+        return;
+    }
+    g_nr = min(4u, params.n_rows - r0);
+    g_xb = vec4<u32>(r0 * xs4, (r0 + 1u) * xs4, (r0 + 2u) * xs4, (r0 + 3u) * xs4);
+    let row_base = o * (params.n_in / @BW@u) * @BB@u;
+"#,
+        );
+    }
+    s.push_str(
+        r#"
+    let tid = lid.x;
+    let total = (params.n_in / @BW@u) * @ITEMS@u;
+
+    var acc = vec4<f32>(0.0);
+    var item = tid;
+    while (item < total) {
+        let sb = item / @ITEMS@u;
+        let it = item % @ITEMS@u;
+        let b_off = row_base + sb * @BB@u;
+        let xi0 = (sb * @BW@u + it * 32u) / 4u;
+"#,
+    );
+    s.push_str(body);
+    s.push_str(
+        r#"
+        item = item + 64u;
+    }
+
+    smem[tid] = acc;
+    workgroupBarrier();
+    var s: u32 = 32u;
+    while (s > 0u) {
+        if (tid < s) {
+            smem[tid] = smem[tid] + smem[tid + s];
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+    if (tid == 0u) {
+        let r = smem[0];
+"#,
+    );
+    if moe {
+        s.push_str(
+            r#"
+        out[jobs[jb + 6u] * params.n_out + o] = r.x;
+        if (g_nr > 1u) { out[jobs[jb + 7u] * params.n_out + o] = r.y; }
+        if (g_nr > 2u) { out[jobs[jb + 8u] * params.n_out + o] = r.z; }
+        if (g_nr > 3u) { out[jobs[jb + 9u] * params.n_out + o] = r.w; }
+    }
+}
+"#,
+        );
+    } else {
+        s.push_str(
+            r#"
+        out[r0 * params.n_out + o] = r.x;
+        if (g_nr > 1u) { out[(r0 + 1u) * params.n_out + o] = r.y; }
+        if (g_nr > 2u) { out[(r0 + 2u) * params.n_out + o] = r.z; }
+        if (g_nr > 3u) { out[(r0 + 3u) * params.n_out + o] = r.w; }
+    }
+}
+"#,
+        );
+    }
+    s.replace("@BB@", &block_bytes.to_string())
+        .replace("@BW@", &block_w.to_string())
+        .replace("@ITEMS@", &items.to_string())
+}
+
+/// Dense matvec WGSL for `IQ2_XXS`.
+pub fn matvec_iq2_xxs_wgsl() -> String {
+    iq_kernel_wgsl(IqKind::Iq2Xxs, false)
+}
+/// Dense matvec WGSL for `IQ2_XS`.
+pub fn matvec_iq2_xs_wgsl() -> String {
+    iq_kernel_wgsl(IqKind::Iq2Xs, false)
+}
+/// Dense matvec WGSL for `IQ2_S`.
+pub fn matvec_iq2_s_wgsl() -> String {
+    iq_kernel_wgsl(IqKind::Iq2S, false)
+}
+/// Dense matvec WGSL for `IQ3_XXS`.
+pub fn matvec_iq3_xxs_wgsl() -> String {
+    iq_kernel_wgsl(IqKind::Iq3Xxs, false)
+}
+/// Dense matvec WGSL for `IQ1_S`.
+pub fn matvec_iq1_s_wgsl() -> String {
+    iq_kernel_wgsl(IqKind::Iq1S, false)
+}
+/// Dense matvec WGSL for `IQ1_M`.
+pub fn matvec_iq1_m_wgsl() -> String {
+    iq_kernel_wgsl(IqKind::Iq1M, false)
+}
+
+/// True when `ty` has a WGSL matvec kernel AND `n_in` is a whole number of its blocks
+/// (the kernels read whole blocks, so a misaligned row would read out of bounds / the wrong data).
+/// Use this where tensors are uploaded so misaligned tensors fall back to the CPU.
+pub fn has_wgsl_matvec_for(ty: tllm_gguf::GgmlType, n_in: usize) -> bool {
+    has_wgsl_matvec(ty) && (n_in as u64).is_multiple_of(ty.block().0)
+}
+
 /// Minimum activation rows to switch from matvec to the tiled shared-memory prefill GEMM.
 pub const GEMM_MIN_ROWS: usize = 8;
 /// Prompt/activation rows per tiled GEMM workgroup.
@@ -2887,6 +3383,12 @@ pub struct WgpuComputePipelines {
     pub(crate) matvec_iq4_nl: wgpu::ComputePipeline,
     pub(crate) matvec_iq4_xs: wgpu::ComputePipeline,
     pub(crate) matvec_iq3_s: wgpu::ComputePipeline,
+    pub(crate) matvec_iq2_xxs: wgpu::ComputePipeline,
+    pub(crate) matvec_iq2_xs: wgpu::ComputePipeline,
+    pub(crate) matvec_iq2_s: wgpu::ComputePipeline,
+    pub(crate) matvec_iq3_xxs: wgpu::ComputePipeline,
+    pub(crate) matvec_iq1_s: wgpu::ComputePipeline,
+    pub(crate) matvec_iq1_m: wgpu::ComputePipeline,
     pub(crate) matvec_mxfp4: wgpu::ComputePipeline,
     pub(crate) gemm_q4_k: wgpu::ComputePipeline,
     pub(crate) gemm_q5_k: wgpu::ComputePipeline,
@@ -2990,6 +3492,12 @@ impl WgpuComputePipelines {
             matvec_iq4_nl: make("matvec_iq4_nl", MATVEC_IQ4_NL_WGSL, &layout_ro_ro_rw),
             matvec_iq4_xs: make("matvec_iq4_xs", MATVEC_IQ4_XS_WGSL, &layout_ro_ro_rw),
             matvec_iq3_s: make("matvec_iq3_s", &matvec_iq3_s_wgsl(), &layout_ro_ro_rw),
+            matvec_iq2_xxs: make("matvec_iq2_xxs", &matvec_iq2_xxs_wgsl(), &layout_ro_ro_rw),
+            matvec_iq2_xs: make("matvec_iq2_xs", &matvec_iq2_xs_wgsl(), &layout_ro_ro_rw),
+            matvec_iq2_s: make("matvec_iq2_s", &matvec_iq2_s_wgsl(), &layout_ro_ro_rw),
+            matvec_iq3_xxs: make("matvec_iq3_xxs", &matvec_iq3_xxs_wgsl(), &layout_ro_ro_rw),
+            matvec_iq1_s: make("matvec_iq1_s", &matvec_iq1_s_wgsl(), &layout_ro_ro_rw),
+            matvec_iq1_m: make("matvec_iq1_m", &matvec_iq1_m_wgsl(), &layout_ro_ro_rw),
             matvec_mxfp4: make("matvec_mxfp4", MATVEC_MXFP4_WGSL, &layout_ro_ro_rw),
             gemm_q4_k: make("gemm_q4_k", GEMM_Q4_K_WGSL, &layout_ro_ro_rw),
             gemm_q5_k: make("gemm_q5_k", GEMM_Q5_K_WGSL, &layout_ro_ro_rw),
@@ -3083,6 +3591,12 @@ impl WgpuComputePipelines {
             T::IQ4NL => &self.matvec_iq4_nl,
             T::IQ4XS => &self.matvec_iq4_xs,
             T::IQ3S => return Some((&self.matvec_iq3_s, 4)),
+            T::IQ2XXS => return Some((&self.matvec_iq2_xxs, 4)),
+            T::IQ2XS => return Some((&self.matvec_iq2_xs, 4)),
+            T::IQ2S => return Some((&self.matvec_iq2_s, 4)),
+            T::IQ3XXS => return Some((&self.matvec_iq3_xxs, 4)),
+            T::IQ1S => return Some((&self.matvec_iq1_s, 4)),
+            T::IQ1M => return Some((&self.matvec_iq1_m, 4)),
             T::MXFP4 => &self.matvec_mxfp4,
             _ => return None,
         };
@@ -3173,7 +3687,7 @@ impl WgpuComputePipelines {
         n_out: usize,
         n_rows: usize,
     ) -> bool {
-        if n_out == 0 || n_rows == 0 {
+        if n_out == 0 || n_rows == 0 || !has_wgsl_matvec_for(ty, n_in) {
             return false;
         }
         let gemm = if n_rows >= GEMM_MIN_ROWS { self.gemm_pipeline(ty, n_in) } else { None };
@@ -3235,6 +3749,10 @@ impl WgpuComputePipelines {
         if n_out == 0 || n_rows == 0 {
             return Ok(vec![]);
         }
+        anyhow::ensure!(
+            has_wgsl_matvec_for(ty, n_in),
+            "WGSL matvec for {ty:?} requires n_in ({n_in}) to be a multiple of its block size"
+        );
         if n_rows >= GEMM_MIN_ROWS {
             if let Some(gemm) = self.gemm_pipeline(ty, n_in) {
                 let row_chunk = (self.max_workgroups_per_dim as usize) * (GEMM_BM as usize);
@@ -3581,6 +4099,12 @@ pub fn has_wgsl_matvec(ty: tllm_gguf::GgmlType) -> bool {
             | tllm_gguf::GgmlType::Q5K
             | tllm_gguf::GgmlType::Q6K
             | tllm_gguf::GgmlType::IQ3S
+            | tllm_gguf::GgmlType::IQ2XXS
+            | tllm_gguf::GgmlType::IQ2XS
+            | tllm_gguf::GgmlType::IQ2S
+            | tllm_gguf::GgmlType::IQ3XXS
+            | tllm_gguf::GgmlType::IQ1S
+            | tllm_gguf::GgmlType::IQ1M
             | tllm_gguf::GgmlType::IQ4NL
             | tllm_gguf::GgmlType::IQ4XS
             | tllm_gguf::GgmlType::MXFP4
@@ -3624,6 +4148,18 @@ fn readback_f32(
 }
 
 #[cfg(test)]
+pub(crate) const ALL_IQ_KINDS: [IqKind; 8] = [
+    IqKind::Iq2Xxs,
+    IqKind::Iq2Xs,
+    IqKind::Iq2S,
+    IqKind::Iq3Xxs,
+    IqKind::Iq1S,
+    IqKind::Iq1M,
+    IqKind::Iq4Nl,
+    IqKind::Iq4Xs,
+];
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tllm_gguf::GgmlType;
@@ -3650,8 +4186,11 @@ mod tests {
         ] {
             assert!(has_wgsl_matvec(ty), "expected WGSL kernel support for {ty:?}");
         }
-        assert!(!has_wgsl_matvec(GgmlType::IQ2XXS));
-        assert!(!has_wgsl_matvec(GgmlType::IQ1S));
+        for ty in [GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S, GgmlType::IQ3XXS, GgmlType::IQ1S, GgmlType::IQ1M]
+        {
+            assert!(has_wgsl_matvec(ty), "expected WGSL kernel support for {ty:?}");
+        }
+        assert!(!has_wgsl_matvec(GgmlType::TQ1_0));
     }
 
     #[test]
@@ -3707,12 +4246,17 @@ mod tests {
                 naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty());
             validator.validate(&module).unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
         }
-        let iq3s_src = matvec_iq3_s_wgsl();
-        let module = naga::front::wgsl::parse_str(&iq3s_src)
-            .unwrap_or_else(|e| panic!("WGSL parse failed for MATVEC_IQ3_S:\n{}", e.emit_to_string(&iq3s_src)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("WGSL validation failed for MATVEC_IQ3_S:\n{e:#?}"));
+        let mut generated = vec![("MATVEC_IQ3_S".to_string(), matvec_iq3_s_wgsl())];
+        for kind in ALL_IQ_KINDS {
+            generated.push((format!("MATVEC_{kind:?}"), iq_kernel_wgsl(kind, false)));
+        }
+        for (name, src) in &generated {
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
+        }
     }
 
     /// Build deterministic synthetic packed buffers for every newly-added WGSL quant type and
@@ -4214,5 +4758,154 @@ mod tests {
                 assert!(dot.is_finite(), "{ty:?} dot product non-finite");
             }
         }
+    }
+}
+
+/// Shared helpers for the i-quant GPU-vs-CPU parity tests (dense matvec here, `MUL_MAT_ID` in
+/// `moe_shaders`).
+#[cfg(test)]
+pub(crate) mod iq_test_util {
+    use half::f16;
+    use tllm_gguf::GgmlType;
+
+    /// Every type that gained a dense WGSL matvec kernel in the i-quant port.
+    pub(crate) const NEW_DENSE_TYPES: [GgmlType; 6] =
+        [GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S, GgmlType::IQ3XXS, GgmlType::IQ1S, GgmlType::IQ1M];
+
+    /// Every type that has a grouped `MUL_MAT_ID` kernel because of the i-quant port.
+    pub(crate) const NEW_MOE_TYPES: [GgmlType; 10] = [
+        GgmlType::IQ2XXS,
+        GgmlType::IQ2XS,
+        GgmlType::IQ2S,
+        GgmlType::IQ3XXS,
+        GgmlType::IQ1S,
+        GgmlType::IQ1M,
+        GgmlType::IQ3S,
+        GgmlType::IQ4NL,
+        GgmlType::IQ4XS,
+        GgmlType::BF16,
+    ];
+
+    pub(crate) fn rnd(seed: &mut u64) -> f32 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+    }
+
+    fn rnd_byte(seed: &mut u64) -> u8 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*seed >> 40) as u8
+    }
+
+    /// Random-but-valid blocks: uniformly random payload bytes (every bit pattern is a valid
+    /// i-quant code) with a sane f16 super-scale so dequantized magnitudes stay O(1).
+    pub(crate) fn random_blocks(ty: GgmlType, n_in: usize, seed: &mut u64) -> Vec<u8> {
+        let (bw, bb) = {
+            let (e, b) = ty.block();
+            (e as usize, b as usize)
+        };
+        let mut out = Vec::new();
+        for _ in 0..n_in / bw {
+            if ty == GgmlType::BF16 {
+                out.extend_from_slice(&half::bf16::from_f32(rnd(seed)).to_le_bytes());
+                continue;
+            }
+            let mut blk: Vec<u8> = (0..bb).map(|_| rnd_byte(seed)).collect();
+            let scale = f16::from_f32(0.01 * (1.0 + rnd(seed).abs()));
+            match ty {
+                GgmlType::IQ1M => {
+                    // The f16 super-scale is spread over the top nibbles of the four u16 scales.
+                    let bits = scale.to_bits();
+                    for k in 0..4 {
+                        let lo = blk[49 + 2 * k] & 0x0f;
+                        blk[49 + 2 * k] = lo | ((((bits >> (4 * k)) & 0xf) as u8) << 4);
+                    }
+                }
+                _ => blk[0..2].copy_from_slice(&scale.to_le_bytes()),
+            }
+            out.extend_from_slice(&blk);
+        }
+        out
+    }
+
+    /// Open the test device, honouring `TLLM_WGPU_ALLOW_SOFTWARE`. Returns `None` (test skipped)
+    /// when no adapter exists, unless `TLLM_REQUIRE_GPU_TESTS` is set, in which case it panics so
+    /// a silently-skipped GPU test cannot hide broken kernels.
+    pub(crate) fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        match crate::device::open_device(None) {
+            Ok((info, device, queue)) => {
+                eprintln!("GPU test adapter: {info:?}");
+                Some((device, queue))
+            }
+            Err(e) => {
+                assert!(
+                    std::env::var_os("TLLM_REQUIRE_GPU_TESTS").is_none(),
+                    "TLLM_REQUIRE_GPU_TESTS set but no wgpu adapter available: {e:#}"
+                );
+                None
+            }
+        }
+    }
+
+    /// `|gpu - cpu|` relative to the sum of absolute dot-product terms (the natural f32 scale).
+    pub(crate) fn rel_err(gpu: f32, cpu: f32, scale: f32) -> f32 {
+        (gpu - cpu).abs() / scale.max(1e-3)
+    }
+}
+
+#[cfg(test)]
+mod iq_gpu_tests {
+    use super::iq_test_util::*;
+    use super::*;
+    use tllm_gguf::GgmlType;
+
+    /// Dense GPU matvec for each new i-quant type vs CPU dequant + dot, n_in = 512, several output
+    /// rows, 1 and 3 activation rows (partial row group).
+    #[test]
+    fn iq_dense_matvec_matches_cpu_dequant_dot() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let pipes = WgpuComputePipelines::compile(&device);
+        let (n_in, n_out) = (512usize, 13usize);
+        let mut seed = 0x1234_5678u64;
+        for ty in NEW_DENSE_TYPES {
+            assert!(has_wgsl_matvec_for(ty, n_in));
+            let row_bytes = ty.bytes_for(n_in as u64);
+            let mut w = Vec::new();
+            for _ in 0..n_out {
+                w.extend_from_slice(&random_blocks(ty, n_in, &mut seed));
+            }
+            let buf = upload_packed_weight(&device, &format!("iq_dense_{ty:?}"), &w);
+            let mut max_rel = 0.0f32;
+            for n_rows in [1usize, 3] {
+                let x: Vec<f32> = (0..n_rows * n_in).map(|_| rnd(&mut seed) * 2.0).collect();
+                let gpu = pipes.matmul_packed(&device, &queue, ty, &buf, &x, n_in, n_out, n_rows).unwrap();
+                assert_eq!(gpu.len(), n_rows * n_out);
+                let mut deq = vec![0.0f32; n_in];
+                for o in 0..n_out {
+                    tllm_core::ops::dequant_gguf_row(ty, &w[o * row_bytes..(o + 1) * row_bytes], &mut deq).unwrap();
+                    for r in 0..n_rows {
+                        let xr = &x[r * n_in..(r + 1) * n_in];
+                        let cpu: f32 = deq.iter().zip(xr).map(|(a, b)| a * b).sum();
+                        let scale: f32 = deq.iter().zip(xr).map(|(a, b)| (a * b).abs()).sum();
+                        let g = gpu[r * n_out + o];
+                        let e = rel_err(g, cpu, scale);
+                        max_rel = max_rel.max(e);
+                        assert!(e <= 1e-3, "{ty:?} rows={n_rows} r={r} o={o}: gpu={g} cpu={cpu} rel={e}");
+                        assert!(scale > 0.0, "{ty:?}: degenerate all-zero reference");
+                    }
+                }
+            }
+            eprintln!("iq dense matvec {ty:?}: max rel err {max_rel:e}");
+        }
+    }
+
+    #[test]
+    fn matvec_alignment_gate_rejects_partial_blocks() {
+        assert!(has_wgsl_matvec_for(GgmlType::IQ2XXS, 512));
+        assert!(!has_wgsl_matvec_for(GgmlType::IQ2XXS, 288));
+        assert!(has_wgsl_matvec_for(GgmlType::IQ4NL, 96));
+        assert!(!has_wgsl_matvec_for(GgmlType::IQ4XS, 96));
+        assert!(!has_wgsl_matvec_for(GgmlType::IQ1M, 100));
     }
 }
