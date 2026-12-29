@@ -74,7 +74,7 @@ fn main() -> anyhow::Result<()> {
             Ok(t.elapsed().as_secs_f64() * 1e3 / iters as f64)
         };
         let t_tree = time(&tree)?;
-        let t_sg = sg.as_ref().map(&time).transpose()?;
+        let t_sg = sg.as_ref().map(time).transpose()?;
         let best = t_sg.unwrap_or(t_tree).min(t_tree);
         let gbs = (n_out * row_bytes) as f64 / (best * 1e-3) / 1e9;
         match t_sg {
