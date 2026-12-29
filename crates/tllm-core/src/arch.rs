@@ -36,6 +36,8 @@ pub enum Arch {
     StarCoder2,
     /// DeepSeek-V2 / V3 / R1 (`deepseek2`).
     DeepSeek2,
+    /// Inkling-2 / Inkling-2-Mini (`inkling2`, `inkling2_loop`: depth-attention residuals, looped core, relative-bias attention, SiTU-GLU MoE).
+    Inkling2,
     /// Omni multimodal models (`qwen2_5_omni`, `qwen2_audio`, `minicpmo`, `ultravox`, `phi4mm`, `glm4voice`).
     Omni,
     /// Encoder BERT family (`bert`, `roberta`, `xlm-roberta`, `modernbert`, `deberta`, `nomic-bert`, `bge`, `jina-bert`):
@@ -67,6 +69,7 @@ impl Arch {
             "command-r" | "cohere" | "cohere2" => Arch::CommandR,
             "starcoder" | "starcoder2" => Arch::StarCoder2,
             "deepseek" | "deepseek2" => Arch::DeepSeek2,
+            "inkling2" | "inkling2_loop" => Arch::Inkling2,
             "qwen2_5_omni" | "qwen2_audio" | "qwen2-omni" | "minicpmo" | "minicpm-o" | "ultravox" | "phi4mm"
             | "phi4_multimodal" | "glm4voice" => Arch::Omni,
             "bert" | "nomic-bert" | "nomic-bert-moe" | "jina-bert-v2" | "jina-bert-v3" | "bge" | "bge-m3"
@@ -97,6 +100,7 @@ impl Arch {
             Arch::CommandR => "command-r",
             Arch::StarCoder2 => "starcoder2",
             Arch::DeepSeek2 => "deepseek2",
+            Arch::Inkling2 => "inkling2",
             Arch::Omni => "omni",
             Arch::GgufEmbed => "bert",
             Arch::Whisper => "whisper",
@@ -293,7 +297,11 @@ impl ModelSpec {
         };
         let n_layers = u("block_count").unwrap_or(0) as usize;
         let hidden = u("embedding_length").unwrap_or(0) as u32;
-        let n_heads = u("attention.head_count").unwrap_or(0) as u32;
+        let n_heads = match g.arch_key("attention.head_count") {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).find(|&x| x > 0).unwrap_or(0),
+            Some(v) => v.as_u64().unwrap_or(0),
+            None => 0,
+        } as u32;
         let head_dim = u("attention.key_length").unwrap_or(hidden.checked_div(n_heads).unwrap_or(0) as u64) as u32;
         let kv_heads = per_layer("attention.head_count_kv", n_layers);
         let ff = per_layer("feed_forward_length", n_layers);
@@ -357,7 +365,11 @@ impl ModelSpec {
 
         let moe = (experts > 0).then(|| MoeSpec {
             experts,
-            used: u("expert_used_count").unwrap_or(0) as u32,
+            used: match g.arch_key("expert_used_count") {
+                Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).find(|&x| x > 0).unwrap_or(0),
+                Some(v) => v.as_u64().unwrap_or(0),
+                None => 0,
+            } as u32,
             shared: u("expert_shared_count").unwrap_or(0) as u32,
         });
 

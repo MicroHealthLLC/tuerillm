@@ -469,8 +469,19 @@ impl Session {
                     self.chat.model.clear();
                 }
                 if !why.is_empty() {
+                    let clean: String = why
+                        .lines()
+                        .map(|line| {
+                            ansi::parse_line(line, Default::default())
+                                .0
+                                .into_iter()
+                                .map(|(_, t)| t)
+                                .collect::<String>()
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     self.app.push(Entry::Notice(Level::Error, "The server stopped:".into()));
-                    self.app.push(Entry::Markdown(format!("```\n{why}\n```")));
+                    self.app.push(Entry::Markdown(format!("```\n{clean}\n```")));
                 }
                 self.refresh_status();
             }
@@ -1040,7 +1051,7 @@ impl Session {
             RunMode::Desktop => cmd.args(["desktop", "serve", source, "--port", &port.to_string()]),
             RunMode::Server => cmd.args(["serve", source, "--port", &port.to_string(), "--autotune"]),
         };
-        cmd.stdin(Stdio::null()).stdout(out).stderr(err).kill_on_drop(true);
+        cmd.env("NO_COLOR", "1").stdin(Stdio::null()).stdout(out).stderr(err).kill_on_drop(true);
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => return self.app.notice(Level::Error, format!("starting the server: {e}")),

@@ -1135,17 +1135,264 @@ fn main(
 }
 "#;
 
+/// Single-dispatch grouped `MUL_MAT_ID` for `Q2_0` (ggml type 42, 18-byte blocks -> 64 weights).
+pub const MUL_MAT_ID_Q2_0_WGSL: &str = r#"
+struct Params {
+    n_in: u32,
+    n_out: u32,
+    n_groups: u32,
+    out_tile_x: u32,
+    exp_stride_bytes: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w_u32: array<u32>;
+@group(0) @binding(3) var<storage, read> jobs: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+
+var<workgroup> smem: array<vec4<f32>, 64>;
+
+fn load_u32_2b(byte_off: u32) -> u32 {
+    let w = byte_off >> 2u;
+    if ((byte_off & 2u) == 0u) {
+        return w_u32[w];
+    }
+    return (w_u32[w] >> 16u) | (w_u32[w + 1u] << 16u);
+}
+
+fn load_f16_2b(byte_off: u32) -> f32 {
+    let w = w_u32[byte_off >> 2u];
+    let bits = select(w & 0xffffu, w >> 16u, (byte_off & 2u) != 0u);
+    return unpack2x16float(bits).x;
+}
+
+fn unpack_q2_byte(qb: u32) -> vec4<f32> {
+    return vec4<f32>(
+        f32(i32(qb & 3u) - 1),
+        f32(i32((qb >> 2u) & 3u) - 1),
+        f32(i32((qb >> 4u) & 3u) - 1),
+        f32(i32((qb >> 6u) & 3u) - 1),
+    );
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let o = wg.y * params.out_tile_x + wg.x;
+    let g = wg.z;
+    if (o >= params.n_out || g >= params.n_groups) {
+        return;
+    }
+    let jb = g * 10u;
+    let exp_id = jobs[jb];
+    let nr = jobs[jb + 1u];
+    let xr0 = jobs[jb + 2u];
+    let xr1 = jobs[jb + 3u];
+    let xr2 = jobs[jb + 4u];
+    let xr3 = jobs[jb + 5u];
+    let tid = lid.x;
+    let n_blk = params.n_in / 64u;
+    let row_base = exp_id * params.exp_stride_bytes + o * n_blk * 18u;
+    let xs4 = params.n_in / 4u;
+
+    var acc = vec4<f32>(0.0);
+    var blk = tid;
+    while (blk < n_blk) {
+        let b_off = row_base + blk * 18u;
+        let d = load_f16_2b(b_off);
+        let xi0 = blk * 16u;
+        var bs = vec4<f32>(0.0);
+        for (var wi: u32 = 0u; wi < 4u; wi = wi + 1u) {
+            let word = load_u32_2b(b_off + 2u + wi * 4u);
+            for (var bi: u32 = 0u; bi < 4u; bi = bi + 1u) {
+                let qv = unpack_q2_byte((word >> (bi * 8u)) & 0xffu);
+                let xi = xi0 + wi * 4u + bi;
+                bs.x = bs.x + dot(qv, x4[xr0 * xs4 + xi]);
+                if (nr > 1u) { bs.y = bs.y + dot(qv, x4[xr1 * xs4 + xi]); }
+                if (nr > 2u) { bs.z = bs.z + dot(qv, x4[xr2 * xs4 + xi]); }
+                if (nr > 3u) { bs.w = bs.w + dot(qv, x4[xr3 * xs4 + xi]); }
+            }
+        }
+        acc = acc + d * bs;
+        blk = blk + 64u;
+    }
+
+    smem[tid] = acc;
+    workgroupBarrier();
+    var s: u32 = 32u;
+    while (s > 0u) {
+        if (tid < s) {
+            smem[tid] = smem[tid] + smem[tid + s];
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+    if (tid == 0u) {
+        let r = smem[0];
+        out[jobs[jb + 6u] * params.n_out + o] = r.x;
+        if (nr > 1u) { out[jobs[jb + 7u] * params.n_out + o] = r.y; }
+        if (nr > 2u) { out[jobs[jb + 8u] * params.n_out + o] = r.z; }
+        if (nr > 3u) { out[jobs[jb + 9u] * params.n_out + o] = r.w; }
+    }
+}
+"#;
+
+/// Build WGSL source for single-dispatch grouped `MUL_MAT_ID` on `IQ3_S`.
+pub fn mul_mat_id_iq3_s_wgsl() -> String {
+    let mut grid = String::with_capacity(6200);
+    grid.push_str("const iq3s_grid = array<u32, 512>(\n");
+    for (i, &v) in tllm_core::iq_grids::IQ3S_GRID.iter().enumerate() {
+        if i % 8 == 0 {
+            grid.push_str("    ");
+        }
+        grid.push_str(&format!("0x{v:08x}u"));
+        if i + 1 < 512 {
+            grid.push_str(if i % 8 == 7 { ",\n" } else { ", " });
+        } else {
+            grid.push_str("\n);\n");
+        }
+    }
+    format!(
+        r#"
+struct Params {{
+    n_in: u32,
+    n_out: u32,
+    n_groups: u32,
+    out_tile_x: u32,
+    exp_stride_bytes: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+}};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w_u32: array<u32>;
+@group(0) @binding(3) var<storage, read> jobs: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+
+var<workgroup> smem: array<vec4<f32>, 64>;
+
+{grid}
+fn load_u8(byte_off: u32) -> u32 {{
+    let w = w_u32[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xffu;
+}}
+
+fn load_f16_2b(byte_off: u32) -> f32 {{
+    let w = w_u32[byte_off >> 2u];
+    let bits = select(w & 0xffffu, w >> 16u, (byte_off & 2u) != 0u);
+    return unpack2x16float(bits).x;
+}}
+
+fn unpack_g4(g: u32, signs: u32, sh: u32) -> vec4<f32> {{
+    let s0 = select(1.0, -1.0, ((signs >> sh) & 1u) != 0u);
+    let s1 = select(1.0, -1.0, ((signs >> (sh + 1u)) & 1u) != 0u);
+    let s2 = select(1.0, -1.0, ((signs >> (sh + 2u)) & 1u) != 0u);
+    let s3 = select(1.0, -1.0, ((signs >> (sh + 3u)) & 1u) != 0u);
+    return vec4<f32>(
+        f32(g & 0xffu) * s0,
+        f32((g >> 8u) & 0xffu) * s1,
+        f32((g >> 16u) & 0xffu) * s2,
+        f32(g >> 24u) * s3,
+    );
+}}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {{
+    let o = wg.y * params.out_tile_x + wg.x;
+    let g = wg.z;
+    if (o >= params.n_out || g >= params.n_groups) {{
+        return;
+    }}
+    let jb = g * 10u;
+    let exp_id = jobs[jb];
+    let nr = jobs[jb + 1u];
+    let xr0 = jobs[jb + 2u];
+    let xr1 = jobs[jb + 3u];
+    let xr2 = jobs[jb + 4u];
+    let xr3 = jobs[jb + 5u];
+    let tid = lid.x;
+    let n_sb = params.n_in / 256u;
+    let row_base = exp_id * params.exp_stride_bytes + o * n_sb * 110u;
+    let xs4 = params.n_in / 4u;
+    let total = n_sb * 8u;
+
+    var acc = vec4<f32>(0.0);
+    var item = tid;
+    while (item < total) {{
+        let sb = item >> 3u;
+        let ib32 = item & 7u;
+        let b_off = row_base + sb * 110u;
+        let d = load_f16_2b(b_off);
+        let sc_b = load_u8(b_off + 106u + (ib32 >> 1u));
+        let sc = select(sc_b & 0x0fu, sc_b >> 4u, (ib32 & 1u) != 0u);
+        let db = d * f32(1u + 2u * sc);
+        let qh = load_u8(b_off + 66u + ib32);
+        let xi0 = (sb * 256u + ib32 * 32u) / 4u;
+        var bs = vec4<f32>(0.0);
+        for (var l: u32 = 0u; l < 4u; l = l + 1u) {{
+            let qs0 = load_u8(b_off + 2u + ib32 * 8u + 2u * l);
+            let qs1 = load_u8(b_off + 2u + ib32 * 8u + 2u * l + 1u);
+            let signs = load_u8(b_off + 74u + ib32 * 4u + l);
+            let g1 = iq3s_grid[qs0 | ((qh << (8u - 2u * l)) & 256u)];
+            let g2 = iq3s_grid[qs1 | ((qh << (7u - 2u * l)) & 256u)];
+            let qv0 = unpack_g4(g1, signs, 0u);
+            let qv1 = unpack_g4(g2, signs, 4u);
+            let xi = xi0 + 2u * l;
+            bs.x = bs.x + dot(qv0, x4[xr0 * xs4 + xi]) + dot(qv1, x4[xr0 * xs4 + xi + 1u]);
+            if (nr > 1u) {{ bs.y = bs.y + dot(qv0, x4[xr1 * xs4 + xi]) + dot(qv1, x4[xr1 * xs4 + xi + 1u]); }}
+            if (nr > 2u) {{ bs.z = bs.z + dot(qv0, x4[xr2 * xs4 + xi]) + dot(qv1, x4[xr2 * xs4 + xi + 1u]); }}
+            if (nr > 3u) {{ bs.w = bs.w + dot(qv0, x4[xr3 * xs4 + xi]) + dot(qv1, x4[xr3 * xs4 + xi + 1u]); }}
+        }}
+        acc = acc + db * bs;
+        item = item + 64u;
+    }}
+
+    smem[tid] = acc;
+    workgroupBarrier();
+    var s: u32 = 32u;
+    while (s > 0u) {{
+        if (tid < s) {{
+            smem[tid] = smem[tid] + smem[tid + s];
+        }}
+        workgroupBarrier();
+        s = s >> 1u;
+    }}
+    if (tid == 0u) {{
+        let r = smem[0];
+        out[jobs[jb + 6u] * params.n_out + o] = r.x;
+        if (nr > 1u) {{ out[jobs[jb + 7u] * params.n_out + o] = r.y; }}
+        if (nr > 2u) {{ out[jobs[jb + 8u] * params.n_out + o] = r.z; }}
+        if (nr > 3u) {{ out[jobs[jb + 9u] * params.n_out + o] = r.w; }}
+    }}
+}}
+"#
+    )
+}
+
 /// True when `ty` has a single-dispatch grouped `MUL_MAT_ID` WGSL kernel.
 pub fn has_wgsl_mul_mat_id(ty: GgmlType) -> bool {
     matches!(
         ty,
         GgmlType::F32
             | GgmlType::F16
+            | GgmlType::Q2_0
             | GgmlType::Q4_0
             | GgmlType::Q8_0
             | GgmlType::Q4K
             | GgmlType::Q5K
             | GgmlType::Q6K
+            | GgmlType::IQ3S
             | GgmlType::MXFP4
     )
 }
@@ -1187,7 +1434,9 @@ pub(crate) struct MoePipelines {
     pub(crate) mul_mat_id_f16: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_f32: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_mxfp4: wgpu::ComputePipeline,
+    pub(crate) mul_mat_id_q2_0: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_q4_0: wgpu::ComputePipeline,
+    pub(crate) mul_mat_id_iq3_s: wgpu::ComputePipeline,
     /// `(uniform, ro, rw)` layout for `pack_jobs`.
     pub(crate) layout_ro_rw: wgpu::BindGroupLayout,
 }
@@ -1252,7 +1501,9 @@ impl MoePipelines {
             mul_mat_id_f16: make("mul_mat_id_f16", MUL_MAT_ID_F16_WGSL, layout_ro3_rw),
             mul_mat_id_f32: make("mul_mat_id_f32", MUL_MAT_ID_F32_WGSL, layout_ro3_rw),
             mul_mat_id_mxfp4: make("mul_mat_id_mxfp4", MUL_MAT_ID_MXFP4_WGSL, layout_ro3_rw),
+            mul_mat_id_q2_0: make("mul_mat_id_q2_0", MUL_MAT_ID_Q2_0_WGSL, layout_ro3_rw),
             mul_mat_id_q4_0: make("mul_mat_id_q4_0", MUL_MAT_ID_Q4_0_WGSL, layout_ro3_rw),
+            mul_mat_id_iq3_s: make("mul_mat_id_iq3_s", &mul_mat_id_iq3_s_wgsl(), layout_ro3_rw),
             layout_ro_rw,
         }
     }
@@ -1266,7 +1517,9 @@ impl MoePipelines {
             GgmlType::F16 => Some(&self.mul_mat_id_f16),
             GgmlType::F32 => Some(&self.mul_mat_id_f32),
             GgmlType::MXFP4 => Some(&self.mul_mat_id_mxfp4),
+            GgmlType::Q2_0 => Some(&self.mul_mat_id_q2_0),
             GgmlType::Q4_0 => Some(&self.mul_mat_id_q4_0),
+            GgmlType::IQ3S => Some(&self.mul_mat_id_iq3_s),
             _ => None,
         }
     }
@@ -1289,6 +1542,7 @@ mod tests {
             ("MUL_MAT_ID_F16_WGSL", MUL_MAT_ID_F16_WGSL),
             ("MUL_MAT_ID_F32_WGSL", MUL_MAT_ID_F32_WGSL),
             ("MUL_MAT_ID_MXFP4_WGSL", MUL_MAT_ID_MXFP4_WGSL),
+            ("MUL_MAT_ID_Q2_0_WGSL", MUL_MAT_ID_Q2_0_WGSL),
             ("MUL_MAT_ID_Q4_0_WGSL", MUL_MAT_ID_Q4_0_WGSL),
         ];
         for (name, src) in shaders {
@@ -1298,6 +1552,12 @@ mod tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
         }
+        let iq3s_src = mul_mat_id_iq3_s_wgsl();
+        let module = naga::front::wgsl::parse_str(&iq3s_src)
+            .unwrap_or_else(|e| panic!("WGSL parse failed for MUL_MAT_ID_IQ3_S:\n{}", e.emit_to_string(&iq3s_src)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for MUL_MAT_ID_IQ3_S:\n{e:#?}"));
     }
 
     #[test]

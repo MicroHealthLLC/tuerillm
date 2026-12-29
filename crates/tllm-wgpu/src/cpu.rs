@@ -17,6 +17,7 @@ use tllm_core::ops::{dequant_gguf_row, rms_norm, silu, softcap, squared_relu_cla
 use tllm_gguf::{GgmlType, Gguf};
 
 mod decode_api;
+mod inkling2;
 pub(crate) use decode_api::{DecodeDesc, DecodeFfn};
 
 pub use crate::config::{
@@ -1059,6 +1060,7 @@ pub struct CpuGgufBackend {
     embd_norm_w: Option<Vec<f32>>,
     embd_norm_b: Option<Vec<f32>>,
     layers: Vec<DesktopLayer>,
+    inkling2: Option<inkling2::Inkling2Model>,
     output_norm_w: Option<Vec<f32>>,
     output_norm_b: Option<Vec<f32>>,
     output: Option<HostWeight>,
@@ -1106,8 +1108,18 @@ impl CpuGgufBackend {
         let mut has_recurrent = false;
         let mut snapshot_bytes = 0usize;
         let mut next_bank_id = 0usize;
+        let mut inkling2_model = None;
 
-        for i in 0..cfg.n_layers {
+        if cfg.family == Family::Inkling2 {
+            let m = inkling2::Inkling2Model::load(&gguf, &cfg, &plan)?;
+            kv_dims = m.slot_kv_dims().to_vec();
+            initial_recurrent = m.initial_recurrent().to_vec();
+            has_recurrent = true;
+            snapshot_bytes = m.snapshot_bytes();
+            inkling2_model = Some(m);
+        }
+
+        for i in 0..if inkling2_model.is_some() { 0 } else { cfg.n_layers } {
             let p = format!("blk.{i}");
             let has_pre_attn_norm = gguf.has_tensor(&format!("{p}.attn_norm.weight"));
             let attn_norm_w = load_opt_f32_vec(&gguf, &format!("{p}.attn_norm.weight"))?
@@ -1276,7 +1288,7 @@ impl CpuGgufBackend {
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.post_attention_norm.bias"))?);
                     (None, None, ffn_nw, ffn_nb)
                 }
-                Family::Lfm2 => (
+                Family::Lfm2 | Family::Inkling2 => (
                     None,
                     None,
                     load_opt_f32_vec(&gguf, &format!("{p}.ffn_norm.weight"))?,
@@ -1361,7 +1373,7 @@ impl CpuGgufBackend {
             };
 
             let (post_ffn_norm_w, post_ffn_norm_b) = match cfg.family {
-                Family::Qwen35 | Family::Lfm2 => (None, None),
+                Family::Qwen35 | Family::Lfm2 | Family::Inkling2 => (None, None),
                 Family::MuseGlimmer | Family::Generic => {
                     let w = load_opt_f32_vec(&gguf, &format!("{p}.post_ffw_norm.weight"))?
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.ffn_post_norm.weight"))?)
@@ -1416,6 +1428,7 @@ impl CpuGgufBackend {
             embd_norm_w,
             embd_norm_b,
             layers,
+            inkling2: inkling2_model,
             output_norm_w,
             output_norm_b,
             output,
@@ -2124,6 +2137,9 @@ impl CpuGgufBackend {
         if it.tokens.is_empty() {
             return Ok((vec![], None));
         }
+        if self.inkling2.is_some() {
+            return self.forward_inkling2(it, accel, all_logits);
+        }
         let t_n = it.tokens.len();
         let h = self.cfg.hidden;
         let q_dim = self.cfg.n_q_heads * self.cfg.head_dim;
@@ -2597,7 +2613,7 @@ impl Backend for CpuGgufBackend {
         BackendInfo {
             num_kv_blocks: self.num_kv_blocks,
             block_size: self.block_size,
-            vocab: self.cfg.vocab,
+            vocab: if self.cfg.family == Family::Inkling2 { self.cfg.vocab_unpadded } else { self.cfg.vocab },
             max_context: self.cfg.max_context,
         }
     }

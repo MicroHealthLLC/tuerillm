@@ -52,6 +52,9 @@ pub enum Family {
     Qwen35,
     /// Meta Muse-Glimmer: dense, gated attention, sandwich norms, SWA (RoPE) / global (NoPE).
     MuseGlimmer,
+    /// Inkling-2 / Inkling-2-Mini (`inkling2`, `inkling2_loop`): depth-attention residuals, looped core,
+    /// causal short-convs, relative-position bias attention with sink, and SiTU-GLU MoE.
+    Inkling2,
 }
 
 impl Family {
@@ -60,6 +63,7 @@ impl Family {
             "lfm2" | "lfm2moe" => Self::Lfm2,
             "qwen35" | "qwen35moe" => Self::Qwen35,
             "muse-glimmer" | "muse_glimmer" => Self::MuseGlimmer,
+            "inkling2" | "inkling2_loop" => Self::Inkling2,
             _ => Self::Generic,
         }
     }
@@ -83,6 +87,8 @@ pub fn is_supported_architecture(arch: &str) -> bool {
             | "qwen35moe"
             | "muse-glimmer"
             | "muse_glimmer"
+            | "inkling2"
+            | "inkling2_loop"
     )
 }
 
@@ -145,6 +151,23 @@ pub struct DesktopModelConfig {
     pub ssm_d_inner: usize,
     pub pooling_type: u32,
     pub eos_token_id: u32,
+    // Inkling-2 / Inkling-2-Mini (`inkling2`, `inkling2_loop`) hyper-parameters:
+    pub vocab_unpadded: usize,
+    pub qk_clip: f32,
+    pub attn_res_block_size: usize,
+    pub n_relative: usize,
+    pub n_relative_extent: usize,
+    pub relative_clip: f32,
+    pub log_scale_floor: f32,
+    pub log_scale_alpha: f32,
+    pub situ_beta: f32,
+    pub situ_linear_beta: f32,
+    pub loop_start: usize,
+    pub loop_end: usize,
+    pub loop_count: usize,
+    pub loop_gate_rank: usize,
+    pub n_q_heads_per_layer: Vec<usize>,
+    pub n_experts_used_per_layer: Vec<usize>,
 }
 
 fn u64_or_first_nonzero(v: &Value) -> Option<u64> {
@@ -207,6 +230,7 @@ impl DesktopModelConfig {
         let rope_kind = match family {
             Family::Lfm2 | Family::Qwen35 => RopeKind::Neox,
             Family::MuseGlimmer => RopeKind::Norm,
+            Family::Inkling2 => RopeKind::None,
             Family::Generic => {
                 if matches!(
                     arch_str,
@@ -303,18 +327,22 @@ impl DesktopModelConfig {
         let has_rope: Vec<bool> = match family {
             // llama.cpp `load_swa_pattern(ml, 4); rope_pattern = is_swa` -> global layers are NoPE.
             Family::MuseGlimmer => is_swa.clone(),
+            Family::Inkling2 => vec![false; n_layers],
             _ => vec![rope_dim > 0; n_layers],
         };
 
         let n_experts = u("expert_count").unwrap_or(0) as usize;
-        let n_experts_used = u("expert_used_count").unwrap_or(0) as usize;
+        let n_experts_used = g.arch_key("expert_used_count").and_then(u64_or_first_nonzero).unwrap_or(0) as usize;
         let gating_raw = u("expert_gating_func").unwrap_or(1);
-        let moe_gating =
-            if gating_raw == 2 || arch == Arch::NemoChonk { MoeGating::Sigmoid } else { MoeGating::Softmax };
+        let moe_gating = if gating_raw == 2 || arch == Arch::NemoChonk || family == Family::Inkling2 {
+            MoeGating::Sigmoid
+        } else {
+            MoeGating::Softmax
+        };
         // `norm_w` is chosen per architecture in llama.cpp's graph builders.
         let moe_norm_weights = match arch_str {
             "qwen2moe" => false,
-            "lfm2moe" | "qwen3moe" | "qwen35moe" => true,
+            "lfm2moe" | "qwen3moe" | "qwen35moe" | "inkling2" | "inkling2_loop" => true,
             _ => b("expert_weights_norm").unwrap_or(true),
         };
         let expert_weights_scale = f("expert_weights_scale").unwrap_or(0.0) as f32;
@@ -331,6 +359,24 @@ impl DesktopModelConfig {
         let ssm_n_group = u("ssm.group_count").unwrap_or(16) as usize;
         let ssm_dt_rank = u("ssm.time_step_rank").unwrap_or(32) as usize;
         let ssm_d_inner = u("ssm.inner_size").unwrap_or((ssm_dt_rank * ssm_d_state) as u64) as usize;
+
+        let vocab_unpadded = u("vocab_size_unpadded").map(|v| v as usize).unwrap_or(vocab).min(vocab);
+        let mut n_q_heads_per_layer: Vec<usize> = match g.arch_key("attention.head_count") {
+            Some(Value::Array(a)) => a.iter().map(|v| v.as_u64().unwrap_or(n_q_heads as u64) as usize).collect(),
+            _ => vec![n_q_heads; n_layers],
+        };
+        n_q_heads_per_layer.resize(n_layers, n_q_heads);
+        let mut n_experts_used_per_layer: Vec<usize> = match g.arch_key("expert_used_count") {
+            Some(Value::Array(a)) => a.iter().map(|v| v.as_u64().unwrap_or(n_experts_used as u64) as usize).collect(),
+            _ => vec![n_experts_used; n_layers],
+        };
+        n_experts_used_per_layer.resize(n_layers, n_experts_used);
+
+        let is_loop = arch_str == "inkling2_loop";
+        let loop_start = if is_loop { u("loop.start").unwrap_or(0) as usize } else { 0 };
+        let loop_end = if is_loop { u("loop.end").unwrap_or(0) as usize } else { 0 };
+        let loop_count = if is_loop { u("loop.count").unwrap_or(1) as usize } else { 1 };
+        let loop_gate_rank = if is_loop { u("loop.gate_rank").unwrap_or(0) as usize } else { 0 };
 
         Ok(Self {
             arch_raw: arch_str.to_string(),
@@ -380,6 +426,22 @@ impl DesktopModelConfig {
             ssm_d_inner,
             pooling_type,
             eos_token_id,
+            vocab_unpadded,
+            qk_clip: f("attention.qk_clip").unwrap_or(1.0) as f32,
+            attn_res_block_size: u("attn_res.block_size").unwrap_or(1).max(1) as usize,
+            n_relative: u("attention.relative_length").unwrap_or(0) as usize,
+            n_relative_extent: u("attention.relative_extent").unwrap_or(0) as usize,
+            relative_clip: f("attention.relative_clip").unwrap_or(1.0) as f32,
+            log_scale_floor: f("attention.log_scale_floor").unwrap_or(1.0) as f32,
+            log_scale_alpha: f("attention.log_scale_alpha").unwrap_or(0.0) as f32,
+            situ_beta: f("activation.situ_beta").unwrap_or(4.0) as f32,
+            situ_linear_beta: f("activation.situ_linear_beta").unwrap_or(25.0) as f32,
+            loop_start,
+            loop_end,
+            loop_count,
+            loop_gate_rank,
+            n_q_heads_per_layer,
+            n_experts_used_per_layer,
         })
     }
 
@@ -388,7 +450,7 @@ impl DesktopModelConfig {
         if !is_supported_architecture(&self.arch_raw) {
             anyhow::bail!(
                 "unsupported Desktop Mode GGUF architecture '{}' (rejected by tllm_wgpu::config::is_supported_architecture). \
-                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, muse-glimmer.",
+                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, muse-glimmer, inkling2, inkling2_loop.",
                 self.arch_raw
             );
         }

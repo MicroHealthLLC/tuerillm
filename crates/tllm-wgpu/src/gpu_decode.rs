@@ -572,7 +572,8 @@ impl<'a> Rec<'a> {
 
 fn check_kquant_align(ty: GgmlType, n_in: usize) -> bool {
     match ty {
-        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => n_in.is_multiple_of(256),
+        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ3S => n_in.is_multiple_of(256),
+        GgmlType::Q2_0 => n_in.is_multiple_of(64),
         GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::MXFP4 => n_in.is_multiple_of(32),
         _ => true,
     }

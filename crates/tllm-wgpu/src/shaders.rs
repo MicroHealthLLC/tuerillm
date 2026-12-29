@@ -1483,6 +1483,233 @@ fn main(
 }
 "#;
 
+/// Activation rows handled per workgroup by the Q2_0 matmul kernel.
+pub const Q2_0_ROWS_PER_WG: u32 = 4;
+
+/// Packed GGUF `Q2_0` (ggml type 42) matrix-vector / batched matmul directly on raw 18-byte blocks
+/// (`f16 d`, `qs[16]` -> 64 2-bit weights, `(q - 1) * d`). Exact match to `tllm_core::ops::dequant_q2_0`.
+pub const MATVEC_Q2_0_WGSL: &str = r#"
+struct Params {
+    n_in: u32,
+    n_out: u32,
+    n_rows: u32,
+    out_tile_x: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w_u32: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+var<workgroup> smem: array<vec4<f32>, 64>;
+
+fn load_u32_2b(byte_off: u32) -> u32 {
+    let w = byte_off >> 2u;
+    if ((byte_off & 2u) == 0u) {
+        return w_u32[w];
+    }
+    return (w_u32[w] >> 16u) | (w_u32[w + 1u] << 16u);
+}
+
+fn load_f16_2b(byte_off: u32) -> f32 {
+    let w = w_u32[byte_off >> 2u];
+    let bits = select(w & 0xffffu, w >> 16u, (byte_off & 2u) != 0u);
+    return unpack2x16float(bits).x;
+}
+
+fn unpack_q2_byte(qb: u32) -> vec4<f32> {
+    return vec4<f32>(
+        f32(i32(qb & 3u) - 1),
+        f32(i32((qb >> 2u) & 3u) - 1),
+        f32(i32((qb >> 4u) & 3u) - 1),
+        f32(i32((qb >> 6u) & 3u) - 1),
+    );
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let o = wg.y * params.out_tile_x + wg.x;
+    let r0 = wg.z * 4u;
+    if (o >= params.n_out || r0 >= params.n_rows) {
+        return;
+    }
+    let nr = min(4u, params.n_rows - r0);
+    let tid = lid.x;
+    let n_blk = params.n_in / 64u;
+    let row_base = o * n_blk * 18u;
+    let xs4 = params.n_in / 4u;
+
+    var acc = vec4<f32>(0.0);
+    var blk = tid;
+    while (blk < n_blk) {
+        let b_off = row_base + blk * 18u;
+        let d = load_f16_2b(b_off);
+        let xi0 = blk * 16u;
+        var bs = vec4<f32>(0.0);
+        for (var wi: u32 = 0u; wi < 4u; wi = wi + 1u) {
+            let word = load_u32_2b(b_off + 2u + wi * 4u);
+            for (var bi: u32 = 0u; bi < 4u; bi = bi + 1u) {
+                let qv = unpack_q2_byte((word >> (bi * 8u)) & 0xffu);
+                let xi = xi0 + wi * 4u + bi;
+                bs.x = bs.x + dot(qv, x4[r0 * xs4 + xi]);
+                if (nr > 1u) { bs.y = bs.y + dot(qv, x4[(r0 + 1u) * xs4 + xi]); }
+                if (nr > 2u) { bs.z = bs.z + dot(qv, x4[(r0 + 2u) * xs4 + xi]); }
+                if (nr > 3u) { bs.w = bs.w + dot(qv, x4[(r0 + 3u) * xs4 + xi]); }
+            }
+        }
+        acc = acc + d * bs;
+        blk = blk + 64u;
+    }
+
+    smem[tid] = acc;
+    workgroupBarrier();
+    var s: u32 = 32u;
+    while (s > 0u) {
+        if (tid < s) {
+            smem[tid] = smem[tid] + smem[tid + s];
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+    if (tid == 0u) {
+        let r = smem[0];
+        out[r0 * params.n_out + o] = r.x;
+        if (nr > 1u) { out[(r0 + 1u) * params.n_out + o] = r.y; }
+        if (nr > 2u) { out[(r0 + 2u) * params.n_out + o] = r.z; }
+        if (nr > 3u) { out[(r0 + 3u) * params.n_out + o] = r.w; }
+    }
+}
+"#;
+
+/// Build WGSL source for `IQ3_S` matvec (embedding `tllm_core::iq_grids::IQ3S_GRID` directly).
+pub fn matvec_iq3_s_wgsl() -> String {
+    let mut grid = String::with_capacity(6200);
+    grid.push_str("const iq3s_grid = array<u32, 512>(\n");
+    for (i, &v) in tllm_core::iq_grids::IQ3S_GRID.iter().enumerate() {
+        if i % 8 == 0 {
+            grid.push_str("    ");
+        }
+        grid.push_str(&format!("0x{v:08x}u"));
+        if i + 1 < 512 {
+            grid.push_str(if i % 8 == 7 { ",\n" } else { ", " });
+        } else {
+            grid.push_str("\n);\n");
+        }
+    }
+    format!(
+        r#"
+struct Params {{
+    n_in: u32,
+    n_out: u32,
+    n_rows: u32,
+    out_tile_x: u32,
+}};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w_u32: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+var<workgroup> smem: array<vec4<f32>, 64>;
+
+{grid}
+fn load_u8(byte_off: u32) -> u32 {{
+    let w = w_u32[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xffu;
+}}
+
+fn load_f16_2b(byte_off: u32) -> f32 {{
+    let w = w_u32[byte_off >> 2u];
+    let bits = select(w & 0xffffu, w >> 16u, (byte_off & 2u) != 0u);
+    return unpack2x16float(bits).x;
+}}
+
+fn unpack_g4(g: u32, signs: u32, sh: u32) -> vec4<f32> {{
+    let s0 = select(1.0, -1.0, ((signs >> sh) & 1u) != 0u);
+    let s1 = select(1.0, -1.0, ((signs >> (sh + 1u)) & 1u) != 0u);
+    let s2 = select(1.0, -1.0, ((signs >> (sh + 2u)) & 1u) != 0u);
+    let s3 = select(1.0, -1.0, ((signs >> (sh + 3u)) & 1u) != 0u);
+    return vec4<f32>(
+        f32(g & 0xffu) * s0,
+        f32((g >> 8u) & 0xffu) * s1,
+        f32((g >> 16u) & 0xffu) * s2,
+        f32(g >> 24u) * s3,
+    );
+}}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {{
+    let o = wg.y * params.out_tile_x + wg.x;
+    let r0 = wg.z * 4u;
+    if (o >= params.n_out || r0 >= params.n_rows) {{
+        return;
+    }}
+    let nr = min(4u, params.n_rows - r0);
+    let tid = lid.x;
+    let n_sb = params.n_in / 256u;
+    let row_base = o * n_sb * 110u;
+    let xs4 = params.n_in / 4u;
+    let total = n_sb * 8u;
+
+    var acc = vec4<f32>(0.0);
+    var item = tid;
+    while (item < total) {{
+        let sb = item >> 3u;
+        let ib32 = item & 7u;
+        let b_off = row_base + sb * 110u;
+        let d = load_f16_2b(b_off);
+        let sc_b = load_u8(b_off + 106u + (ib32 >> 1u));
+        let sc = select(sc_b & 0x0fu, sc_b >> 4u, (ib32 & 1u) != 0u);
+        let db = d * f32(1u + 2u * sc);
+        let qh = load_u8(b_off + 66u + ib32);
+        let xi0 = (sb * 256u + ib32 * 32u) / 4u;
+        var bs = vec4<f32>(0.0);
+        for (var l: u32 = 0u; l < 4u; l = l + 1u) {{
+            let qs0 = load_u8(b_off + 2u + ib32 * 8u + 2u * l);
+            let qs1 = load_u8(b_off + 2u + ib32 * 8u + 2u * l + 1u);
+            let signs = load_u8(b_off + 74u + ib32 * 4u + l);
+            let g1 = iq3s_grid[qs0 | ((qh << (8u - 2u * l)) & 256u)];
+            let g2 = iq3s_grid[qs1 | ((qh << (7u - 2u * l)) & 256u)];
+            let qv0 = unpack_g4(g1, signs, 0u);
+            let qv1 = unpack_g4(g2, signs, 4u);
+            let xi = xi0 + 2u * l;
+            bs.x = bs.x + dot(qv0, x4[r0 * xs4 + xi]) + dot(qv1, x4[r0 * xs4 + xi + 1u]);
+            if (nr > 1u) {{ bs.y = bs.y + dot(qv0, x4[(r0 + 1u) * xs4 + xi]) + dot(qv1, x4[(r0 + 1u) * xs4 + xi + 1u]); }}
+            if (nr > 2u) {{ bs.z = bs.z + dot(qv0, x4[(r0 + 2u) * xs4 + xi]) + dot(qv1, x4[(r0 + 2u) * xs4 + xi + 1u]); }}
+            if (nr > 3u) {{ bs.w = bs.w + dot(qv0, x4[(r0 + 3u) * xs4 + xi]) + dot(qv1, x4[(r0 + 3u) * xs4 + xi + 1u]); }}
+        }}
+        acc = acc + db * bs;
+        item = item + 64u;
+    }}
+
+    smem[tid] = acc;
+    workgroupBarrier();
+    var s: u32 = 32u;
+    while (s > 0u) {{
+        if (tid < s) {{
+            smem[tid] = smem[tid] + smem[tid + s];
+        }}
+        workgroupBarrier();
+        s = s >> 1u;
+    }}
+    if (tid == 0u) {{
+        let r = smem[0];
+        out[r0 * params.n_out + o] = r.x;
+        if (nr > 1u) {{ out[(r0 + 1u) * params.n_out + o] = r.y; }}
+        if (nr > 2u) {{ out[(r0 + 2u) * params.n_out + o] = r.z; }}
+        if (nr > 3u) {{ out[(r0 + 3u) * params.n_out + o] = r.w; }}
+    }}
+}}
+"#
+    )
+}
+
 /// Minimum activation rows to switch from matvec to the tiled shared-memory prefill GEMM.
 pub const GEMM_MIN_ROWS: usize = 8;
 /// Prompt/activation rows per tiled GEMM workgroup.
@@ -2591,6 +2818,7 @@ pub struct WgpuComputePipelines {
     pub(crate) matvec_f32: wgpu::ComputePipeline,
     pub(crate) matvec_f16: wgpu::ComputePipeline,
     pub(crate) matvec_bf16: wgpu::ComputePipeline,
+    pub(crate) matvec_q2_0: wgpu::ComputePipeline,
     pub(crate) matvec_q4_0: wgpu::ComputePipeline,
     pub(crate) matvec_q4_1: wgpu::ComputePipeline,
     pub(crate) matvec_q5_0: wgpu::ComputePipeline,
@@ -2601,6 +2829,7 @@ pub struct WgpuComputePipelines {
     pub(crate) matvec_q6_k: wgpu::ComputePipeline,
     pub(crate) matvec_iq4_nl: wgpu::ComputePipeline,
     pub(crate) matvec_iq4_xs: wgpu::ComputePipeline,
+    pub(crate) matvec_iq3_s: wgpu::ComputePipeline,
     pub(crate) matvec_mxfp4: wgpu::ComputePipeline,
     pub(crate) gemm_q4_k: wgpu::ComputePipeline,
     pub(crate) gemm_q5_k: wgpu::ComputePipeline,
@@ -2691,6 +2920,7 @@ impl WgpuComputePipelines {
             matvec_f32: make("matvec_f32", MATVEC_F32_WGSL, &layout_ro_ro_rw),
             matvec_f16: make("matvec_f16", MATVEC_F16_WGSL, &layout_ro_ro_rw),
             matvec_bf16: make("matvec_bf16", MATVEC_BF16_WGSL, &layout_ro_ro_rw),
+            matvec_q2_0: make("matvec_q2_0", MATVEC_Q2_0_WGSL, &layout_ro_ro_rw),
             matvec_q4_0: make("matvec_q4_0", MATVEC_Q4_0_WGSL, &layout_ro_ro_rw),
             matvec_q4_1: make("matvec_q4_1", MATVEC_Q4_1_WGSL, &layout_ro_ro_rw),
             matvec_q5_0: make("matvec_q5_0", MATVEC_Q5_0_WGSL, &layout_ro_ro_rw),
@@ -2701,6 +2931,7 @@ impl WgpuComputePipelines {
             matvec_q6_k: make("matvec_q6_k", MATVEC_Q6_K_WGSL, &layout_ro_ro_rw),
             matvec_iq4_nl: make("matvec_iq4_nl", MATVEC_IQ4_NL_WGSL, &layout_ro_ro_rw),
             matvec_iq4_xs: make("matvec_iq4_xs", MATVEC_IQ4_XS_WGSL, &layout_ro_ro_rw),
+            matvec_iq3_s: make("matvec_iq3_s", &matvec_iq3_s_wgsl(), &layout_ro_ro_rw),
             matvec_mxfp4: make("matvec_mxfp4", MATVEC_MXFP4_WGSL, &layout_ro_ro_rw),
             gemm_q4_k: make("gemm_q4_k", GEMM_Q4_K_WGSL, &layout_ro_ro_rw),
             gemm_q5_k: make("gemm_q5_k", GEMM_Q5_K_WGSL, &layout_ro_ro_rw),
@@ -2781,6 +3012,7 @@ impl WgpuComputePipelines {
             T::F32 => &self.matvec_f32,
             T::F16 => &self.matvec_f16,
             T::BF16 => &self.matvec_bf16,
+            T::Q2_0 => return Some((&self.matvec_q2_0, Q2_0_ROWS_PER_WG)),
             T::Q4_0 => &self.matvec_q4_0,
             T::Q4_1 => &self.matvec_q4_1,
             T::Q5_0 => &self.matvec_q5_0,
@@ -2791,6 +3023,7 @@ impl WgpuComputePipelines {
             T::Q6K => return Some((&self.matvec_q6_k, Q6K_ROWS_PER_WG)),
             T::IQ4NL => &self.matvec_iq4_nl,
             T::IQ4XS => &self.matvec_iq4_xs,
+            T::IQ3S => return Some((&self.matvec_iq3_s, 4)),
             T::MXFP4 => &self.matvec_mxfp4,
             _ => return None,
         };
@@ -3217,6 +3450,7 @@ pub fn has_wgsl_matvec(ty: tllm_gguf::GgmlType) -> bool {
         tllm_gguf::GgmlType::F32
             | tllm_gguf::GgmlType::F16
             | tllm_gguf::GgmlType::BF16
+            | tllm_gguf::GgmlType::Q2_0
             | tllm_gguf::GgmlType::Q4_0
             | tllm_gguf::GgmlType::Q4_1
             | tllm_gguf::GgmlType::Q5_0
@@ -3225,6 +3459,7 @@ pub fn has_wgsl_matvec(ty: tllm_gguf::GgmlType) -> bool {
             | tllm_gguf::GgmlType::Q4K
             | tllm_gguf::GgmlType::Q5K
             | tllm_gguf::GgmlType::Q6K
+            | tllm_gguf::GgmlType::IQ3S
             | tllm_gguf::GgmlType::IQ4NL
             | tllm_gguf::GgmlType::IQ4XS
             | tllm_gguf::GgmlType::MXFP4
@@ -3278,6 +3513,7 @@ mod tests {
             GgmlType::F32,
             GgmlType::F16,
             GgmlType::BF16,
+            GgmlType::Q2_0,
             GgmlType::Q4_0,
             GgmlType::Q4_1,
             GgmlType::Q5_0,
@@ -3286,6 +3522,7 @@ mod tests {
             GgmlType::Q4K,
             GgmlType::Q5K,
             GgmlType::Q6K,
+            GgmlType::IQ3S,
             GgmlType::IQ4NL,
             GgmlType::IQ4XS,
             GgmlType::MXFP4,
@@ -3293,7 +3530,7 @@ mod tests {
             assert!(has_wgsl_matvec(ty), "expected WGSL kernel support for {ty:?}");
         }
         assert!(!has_wgsl_matvec(GgmlType::IQ2XXS));
-        assert!(!has_wgsl_matvec(GgmlType::IQ3S));
+        assert!(!has_wgsl_matvec(GgmlType::IQ1S));
     }
 
     #[test]
@@ -3318,6 +3555,7 @@ mod tests {
             ("MATVEC_F32_WGSL", MATVEC_F32_WGSL),
             ("MATVEC_F16_WGSL", MATVEC_F16_WGSL),
             ("MATVEC_BF16_WGSL", MATVEC_BF16_WGSL),
+            ("MATVEC_Q2_0_WGSL", MATVEC_Q2_0_WGSL),
             ("MATVEC_Q4_0_WGSL", MATVEC_Q4_0_WGSL),
             ("MATVEC_Q4_1_WGSL", MATVEC_Q4_1_WGSL),
             ("MATVEC_Q5_0_WGSL", MATVEC_Q5_0_WGSL),
@@ -3347,6 +3585,12 @@ mod tests {
                 naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty());
             validator.validate(&module).unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
         }
+        let iq3s_src = matvec_iq3_s_wgsl();
+        let module = naga::front::wgsl::parse_str(&iq3s_src)
+            .unwrap_or_else(|e| panic!("WGSL parse failed for MATVEC_IQ3_S:\n{}", e.emit_to_string(&iq3s_src)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for MATVEC_IQ3_S:\n{e:#?}"));
     }
 
     /// Build deterministic synthetic packed buffers for every newly-added WGSL quant type and

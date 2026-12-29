@@ -441,6 +441,262 @@ pub fn dequant_tq2_0(blocks: &[u8], out: &mut [f32]) {
     }
 }
 
+/// Q1_0: 128 1-bit weights per 18-byte block (`f16 d`, `qs[16]`; `bit ? d : -d`).
+pub fn dequant_q1_0(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 18 * 128, out.len());
+    for (b, o) in blocks.as_chunks::<18>().0.iter().zip(out.as_chunks_mut::<128>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let neg_d = -d;
+        for (j, dst) in o.iter_mut().enumerate() {
+            let bit = (b[2 + (j >> 3)] >> (j & 7)) & 1;
+            *dst = if bit != 0 { d } else { neg_d };
+        }
+    }
+}
+
+/// Q2_0: 64 2-bit weights per 18-byte block (`f16 d`, `qs[16]`; `(q - 1) * d` for `q in 0..4`).
+pub fn dequant_q2_0(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 18 * 64, out.len());
+    for (b, o) in blocks.as_chunks::<18>().0.iter().zip(out.as_chunks_mut::<64>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        for (j, dst) in o.iter_mut().enumerate() {
+            let q = ((b[2 + (j >> 2)] >> ((j & 3) * 2)) & 0x03) as i32;
+            *dst = ((q - 1) as f32) * d;
+        }
+    }
+}
+
+#[inline]
+fn ksign_iq2xs(idx: usize) -> u8 {
+    let w = crate::iq_grids::KSIGNS_IQ2XS[idx >> 2];
+    ((w >> ((idx & 3) * 8)) & 0xff) as u8
+}
+
+#[inline]
+fn iq1_grid_val(idx: usize, j: usize) -> f32 {
+    let bit_pos = idx * 8 + j;
+    let gw = crate::iq_grids::IQ1_GRID[bit_pos >> 4];
+    let g = (gw >> ((bit_pos & 15) * 2)) & 3;
+    (((g << 30) as i32) >> 30) as f32
+}
+
+/// IQ2_XXS: 256 weights per 66-byte block (`f16 d`, `qs[64]`).
+pub fn dequant_iq2_xxs(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 66 * 256, out.len());
+    for (b, o) in blocks.as_chunks::<66>().0.iter().zip(out.as_chunks_mut::<256>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let mut y = 0usize;
+        for ib32 in 0..8 {
+            let off = 2 + ib32 * 8;
+            let aux1 = u32::from_le_bytes([b[off + 4], b[off + 5], b[off + 6], b[off + 7]]);
+            let db = d * (0.5 + (aux1 >> 28) as f32) * 0.25;
+            for l in 0..4 {
+                let grid_idx = b[off + l] as usize;
+                let signs = ksign_iq2xs(((aux1 >> (7 * l)) & 127) as usize);
+                let g0 = crate::iq_grids::IQ2XXS_GRID[grid_idx * 2];
+                let g1 = crate::iq_grids::IQ2XXS_GRID[grid_idx * 2 + 1];
+                for j in 0..4 {
+                    let gv = ((g0 >> (j * 8)) & 0xff) as f32;
+                    o[y + j] = db * gv * if (signs & (1 << j)) != 0 { -1.0 } else { 1.0 };
+                }
+                for j in 0..4 {
+                    let gv = ((g1 >> (j * 8)) & 0xff) as f32;
+                    o[y + 4 + j] = db * gv * if (signs & (1 << (4 + j))) != 0 { -1.0 } else { 1.0 };
+                }
+                y += 8;
+            }
+        }
+    }
+}
+
+/// IQ2_XS: 256 weights per 74-byte block (`f16 d`, `u16 qs[32]`, `scales[8]`).
+pub fn dequant_iq2_xs(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 74 * 256, out.len());
+    for (b, o) in blocks.as_chunks::<74>().0.iter().zip(out.as_chunks_mut::<256>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let mut y = 0usize;
+        for ib32 in 0..8 {
+            let sc = b[66 + ib32];
+            let db = [d * (0.5 + (sc & 0x0f) as f32) * 0.25, d * (0.5 + (sc >> 4) as f32) * 0.25];
+            for l in 0..4 {
+                let q_off = 2 + (4 * ib32 + l) * 2;
+                let q = u16::from_le_bytes([b[q_off], b[q_off + 1]]);
+                let grid_idx = (q & 511) as usize;
+                let signs = ksign_iq2xs((q >> 9) as usize);
+                let g0 = crate::iq_grids::IQ2XS_GRID[grid_idx * 2];
+                let g1 = crate::iq_grids::IQ2XS_GRID[grid_idx * 2 + 1];
+                let dl = db[l / 2];
+                for j in 0..4 {
+                    let gv = ((g0 >> (j * 8)) & 0xff) as f32;
+                    o[y + j] = dl * gv * if (signs & (1 << j)) != 0 { -1.0 } else { 1.0 };
+                }
+                for j in 0..4 {
+                    let gv = ((g1 >> (j * 8)) & 0xff) as f32;
+                    o[y + 4 + j] = dl * gv * if (signs & (1 << (4 + j))) != 0 { -1.0 } else { 1.0 };
+                }
+                y += 8;
+            }
+        }
+    }
+}
+
+/// IQ2_S: 256 weights per 82-byte block (`f16 d`, `qs[32]`, `signs[32]`, `qh[8]`, `scales[8]`).
+pub fn dequant_iq2_s(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 82 * 256, out.len());
+    for (b, o) in blocks.as_chunks::<82>().0.iter().zip(out.as_chunks_mut::<256>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let mut y = 0usize;
+        for ib32 in 0..8 {
+            let sc = b[74 + ib32];
+            let db = [d * (0.5 + (sc & 0x0f) as f32) * 0.25, d * (0.5 + (sc >> 4) as f32) * 0.25];
+            let qh = b[66 + ib32] as usize;
+            for l in 0..4 {
+                let qs = b[2 + ib32 * 4 + l] as usize;
+                let signs = b[34 + ib32 * 4 + l];
+                let grid_idx = qs | ((qh << (8 - 2 * l)) & 0x300);
+                let g0 = crate::iq_grids::IQ2S_GRID[grid_idx * 2];
+                let g1 = crate::iq_grids::IQ2S_GRID[grid_idx * 2 + 1];
+                let dl = db[l / 2];
+                for j in 0..4 {
+                    let gv = ((g0 >> (j * 8)) & 0xff) as f32;
+                    o[y + j] = dl * gv * if (signs & (1 << j)) != 0 { -1.0 } else { 1.0 };
+                }
+                for j in 0..4 {
+                    let gv = ((g1 >> (j * 8)) & 0xff) as f32;
+                    o[y + 4 + j] = dl * gv * if (signs & (1 << (4 + j))) != 0 { -1.0 } else { 1.0 };
+                }
+                y += 8;
+            }
+        }
+    }
+}
+
+/// IQ3_XXS: 256 weights per 98-byte block (`f16 d`, `qs[64]`, `scales_and_signs[32]`).
+pub fn dequant_iq3_xxs(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 98 * 256, out.len());
+    for (b, o) in blocks.as_chunks::<98>().0.iter().zip(out.as_chunks_mut::<256>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let mut y = 0usize;
+        for ib32 in 0..8 {
+            let ss_off = 66 + 4 * ib32;
+            let aux32 = u32::from_le_bytes([b[ss_off], b[ss_off + 1], b[ss_off + 2], b[ss_off + 3]]);
+            let db = d * (0.5 + (aux32 >> 28) as f32) * 0.5;
+            for l in 0..4 {
+                let signs = ksign_iq2xs(((aux32 >> (7 * l)) & 127) as usize);
+                let g1 = crate::iq_grids::IQ3XXS_GRID[b[2 + ib32 * 8 + 2 * l] as usize];
+                let g2 = crate::iq_grids::IQ3XXS_GRID[b[2 + ib32 * 8 + 2 * l + 1] as usize];
+                for j in 0..4 {
+                    let v1 = ((g1 >> (j * 8)) & 0xff) as f32;
+                    let v2 = ((g2 >> (j * 8)) & 0xff) as f32;
+                    o[y + j] = db * v1 * if (signs & (1 << j)) != 0 { -1.0 } else { 1.0 };
+                    o[y + 4 + j] = db * v2 * if (signs & (1 << (4 + j))) != 0 { -1.0 } else { 1.0 };
+                }
+                y += 8;
+            }
+        }
+    }
+}
+
+/// IQ3_S: 256 weights per 110-byte block (`f16 d`, `qs[64]`, `qh[8]`, `signs[32]`, `scales[4]`).
+pub fn dequant_iq3_s(blocks: &[u8], out: &mut [f32]) {
+    assert_eq!(blocks.len() / 110 * 256, out.len());
+    for (b, o) in blocks.as_chunks::<110>().0.iter().zip(out.as_chunks_mut::<256>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let mut y = 0usize;
+        for ib in 0..4 {
+            let sc = b[106 + ib];
+            let dbs = [d * (1 + 2 * (sc & 0x0f)) as f32, d * (1 + 2 * (sc >> 4)) as f32];
+            for (sub, &db) in dbs.iter().enumerate() {
+                let ib32 = ib * 2 + sub;
+                let qh = b[66 + ib32] as usize;
+                for l in 0..4 {
+                    let qs0 = b[2 + ib32 * 8 + 2 * l] as usize;
+                    let qs1 = b[2 + ib32 * 8 + 2 * l + 1] as usize;
+                    let signs = b[74 + ib32 * 4 + l];
+                    let g1 = crate::iq_grids::IQ3S_GRID[qs0 | ((qh << (8 - 2 * l)) & 256)];
+                    let g2 = crate::iq_grids::IQ3S_GRID[qs1 | ((qh << (7 - 2 * l)) & 256)];
+                    for j in 0..4 {
+                        let v1 = ((g1 >> (j * 8)) & 0xff) as f32;
+                        let v2 = ((g2 >> (j * 8)) & 0xff) as f32;
+                        o[y + j] = db * v1 * if (signs & (1 << j)) != 0 { -1.0 } else { 1.0 };
+                        o[y + 4 + j] = db * v2 * if (signs & (1 << (4 + j))) != 0 { -1.0 } else { 1.0 };
+                    }
+                    y += 8;
+                }
+            }
+        }
+    }
+}
+
+/// IQ1_S: 256 weights per 50-byte block (`f16 d`, `qs[32]`, `u16 qh[8]`).
+pub fn dequant_iq1_s(blocks: &[u8], out: &mut [f32]) {
+    const DELTA: f32 = 0.125;
+    assert_eq!(blocks.len() / 50 * 256, out.len());
+    for (b, o) in blocks.as_chunks::<50>().0.iter().zip(out.as_chunks_mut::<256>().0.iter_mut()) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let mut y = 0usize;
+        for ib in 0..8 {
+            let qh = u16::from_le_bytes([b[34 + ib * 2], b[35 + ib * 2]]);
+            let dl = d * (2 * ((qh >> 12) & 7) + 1) as f32;
+            let delta = if (qh & 0x8000) != 0 { -DELTA } else { DELTA };
+            for l in 0..4 {
+                let idx = (b[2 + ib * 4 + l] as usize) | ((((qh >> (3 * l)) & 7) as usize) << 8);
+                for j in 0..8 {
+                    o[y + j] = dl * (iq1_grid_val(idx, j) + delta);
+                }
+                y += 8;
+            }
+        }
+    }
+}
+
+/// IQ1_M: 256 weights per 56-byte block (`qs[32]`, `qh[16]`, `u16 scales[4]`).
+pub fn dequant_iq1_m(blocks: &[u8], out: &mut [f32]) {
+    const DELTA: f32 = 0.125;
+    assert_eq!(blocks.len() / 56 * 256, out.len());
+    for (b, o) in blocks.as_chunks::<56>().0.iter().zip(out.as_chunks_mut::<256>().0.iter_mut()) {
+        let sc = [
+            u16::from_le_bytes([b[48], b[49]]),
+            u16::from_le_bytes([b[50], b[51]]),
+            u16::from_le_bytes([b[52], b[53]]),
+            u16::from_le_bytes([b[54], b[55]]),
+        ];
+        let scale_bits = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+        let d = f16::from_bits(scale_bits).to_f32();
+        let mut y = 0usize;
+        for ib in 0..8 {
+            let dl1 = d * (2 * ((sc[ib / 2] >> (6 * (ib % 2))) & 7) + 1) as f32;
+            let dl2 = d * (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 7) + 1) as f32;
+            let qh0 = b[32 + ib * 2] as usize;
+            let qh1 = b[33 + ib * 2] as usize;
+            let idx = [
+                (b[ib * 4] as usize) | ((qh0 << 8) & 0x700),
+                (b[ib * 4 + 1] as usize) | ((qh0 << 4) & 0x700),
+                (b[ib * 4 + 2] as usize) | ((qh1 << 8) & 0x700),
+                (b[ib * 4 + 3] as usize) | ((qh1 << 4) & 0x700),
+            ];
+            let delta = [
+                if (qh0 & 0x08) != 0 { -DELTA } else { DELTA },
+                if (qh0 & 0x80) != 0 { -DELTA } else { DELTA },
+                if (qh1 & 0x08) != 0 { -DELTA } else { DELTA },
+                if (qh1 & 0x80) != 0 { -DELTA } else { DELTA },
+            ];
+            for l in 0..2 {
+                for j in 0..8 {
+                    o[y + j] = dl1 * (iq1_grid_val(idx[l], j) + delta[l]);
+                }
+                y += 8;
+            }
+            for l in 2..4 {
+                for j in 0..8 {
+                    o[y + j] = dl2 * (iq1_grid_val(idx[l], j) + delta[l]);
+                }
+                y += 8;
+            }
+        }
+    }
+}
+
 /// Dequantize any supported `GgmlType` row (`n` elements) into `out` (CPU reference & fallback).
 pub fn dequant_gguf_row(ty: tllm_gguf::GgmlType, bytes: &[u8], out: &mut [f32]) -> anyhow::Result<()> {
     use tllm_gguf::GgmlType::*;
@@ -453,6 +709,8 @@ pub fn dequant_gguf_row(ty: tllm_gguf::GgmlType, bytes: &[u8], out: &mut [f32]) 
         F16 => f16_to_f32(bytes, out),
         BF16 => bf16_to_f32(bytes, out),
         FP8E4M3 => dequant_fp8_e4m3(bytes, out),
+        Q1_0 => dequant_q1_0(bytes, out),
+        Q2_0 => dequant_q2_0(bytes, out),
         Q4_0 => dequant_q4_0(bytes, out),
         Q4_1 => dequant_q4_1(bytes, out),
         Q5_0 => dequant_q5_0(bytes, out),
@@ -465,6 +723,13 @@ pub fn dequant_gguf_row(ty: tllm_gguf::GgmlType, bytes: &[u8], out: &mut [f32]) 
         Q4K => dequant_q4_k(bytes, out),
         Q3K => dequant_q3_k(bytes, out),
         Q2K => dequant_q2_k(bytes, out),
+        IQ2XXS => dequant_iq2_xxs(bytes, out),
+        IQ2XS => dequant_iq2_xs(bytes, out),
+        IQ2S => dequant_iq2_s(bytes, out),
+        IQ3XXS => dequant_iq3_xxs(bytes, out),
+        IQ3S => dequant_iq3_s(bytes, out),
+        IQ1S => dequant_iq1_s(bytes, out),
+        IQ1M => dequant_iq1_m(bytes, out),
         IQ4NL => dequant_iq4_nl(bytes, out),
         IQ4XS => dequant_iq4_xs(bytes, out),
         TQ1_0 => dequant_tq1_0(bytes, out),
@@ -763,5 +1028,85 @@ mod tests {
         let mut l = vec![100.0];
         softcap(&mut l, 20.0);
         assert!(l[0] < 20.0 && l[0] > 19.9);
+    }
+
+    #[test]
+    fn q1_0_and_q2_0_blocks() {
+        use tllm_gguf::GgmlType;
+        assert_eq!(GgmlType::from_u32(41), Some(GgmlType::Q1_0));
+        assert_eq!(GgmlType::from_u32(42), Some(GgmlType::Q2_0));
+        assert_eq!(GgmlType::from_u32(43), Some(GgmlType::FP8E4M3));
+
+        // Q1_0: 128 elems / 18 bytes, bit ? d : -d
+        let mut b1 = [0u8; 18];
+        b1[..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        b1[2] = 0b0000_0101; // elems 0,2 = +0.5; elems 1,3..7 = -0.5
+        let mut o1 = vec![0f32; 128];
+        dequant_gguf_row(GgmlType::Q1_0, &b1, &mut o1).unwrap();
+        assert_eq!(&o1[..4], &[0.5, -0.5, 0.5, -0.5]);
+        assert!(o1[8..].iter().all(|&v| v == -0.5));
+
+        // Q2_0: 64 elems / 18 bytes, (q - 1) * d for q in 0..4 => -d, 0, +d, +2d
+        let mut b2 = [0u8; 18];
+        b2[..2].copy_from_slice(&f16::from_f32(0.25).to_le_bytes());
+        b2[2] = 0b11_10_01_00; // q = 0, 1, 2, 3
+        let mut o2 = vec![0f32; 64];
+        dequant_gguf_row(GgmlType::Q2_0, &b2, &mut o2).unwrap();
+        assert_eq!(&o2[..4], &[-0.25, 0.0, 0.25, 0.5]);
+    }
+
+    #[test]
+    fn iq1_iq2_iq3_dequant_rows() {
+        use tllm_gguf::GgmlType;
+        let cases = [
+            (GgmlType::IQ2XXS, 66usize),
+            (GgmlType::IQ2XS, 74),
+            (GgmlType::IQ2S, 82),
+            (GgmlType::IQ3XXS, 98),
+            (GgmlType::IQ3S, 110),
+            (GgmlType::IQ1S, 50),
+            (GgmlType::IQ1M, 56),
+        ];
+        for (ty, bbytes) in cases {
+            let mut b = vec![0u8; bbytes];
+            if ty != GgmlType::IQ1M {
+                b[..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+            } else {
+                // IQ1_M stores f16 super-scale across the top 4 bits of each u16 in scales[32..40].
+                let d_bits = f16::from_f32(0.5).to_bits();
+                for i in 0..4 {
+                    let nib = ((d_bits >> (4 * i)) & 0x0f) << 12;
+                    let w = 0x0111u16 | nib;
+                    b[32 + i * 2..34 + i * 2].copy_from_slice(&w.to_le_bytes());
+                }
+            }
+            for (idx, byte) in b.iter_mut().enumerate().skip(2) {
+                if ty == GgmlType::IQ1M && (32..40).contains(&idx) {
+                    continue;
+                }
+                *byte = ((idx * 37 + 13) & 0xff) as u8;
+            }
+            let mut out = vec![0f32; 256];
+            dequant_gguf_row(ty, &b, &mut out).unwrap();
+            assert!(out.iter().all(|v| v.is_finite()), "{ty:?} produced non-finite value");
+            assert!(out.iter().any(|&v| v != 0.0), "{ty:?} produced all zeros");
+        }
+
+        // Exact IQ3_S check: d = 0.5, scale nibble = 1 => db = 0.5 * (1 + 2*1) = 1.5;
+        // qs0 = 0 => IQ3S_GRID[0], signs = 0b0000_0101 => negate j=0 and j=2.
+        let mut bs = [0u8; 110];
+        bs[..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        bs[106] = 0x01; // ib=0, sub=0 scale nibble = 1
+        bs[74] = 0b0000_0101;
+        let mut os = vec![0f32; 256];
+        dequant_iq3_s(&bs, &mut os);
+        let g0 = crate::iq_grids::IQ3S_GRID[0];
+        let exp0 = [
+            -1.5 * ((g0 & 0xff) as f32),
+            1.5 * (((g0 >> 8) & 0xff) as f32),
+            -1.5 * (((g0 >> 16) & 0xff) as f32),
+            1.5 * (((g0 >> 24) & 0xff) as f32),
+        ];
+        assert_eq!(&os[..4], &exp0);
     }
 }
