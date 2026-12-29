@@ -261,6 +261,18 @@ pub struct NcHcWrite {
 // Some handles (older GEMM/GEMV/attn variants) are kept loaded but superseded by
 // faster paths on the hot routes; retained so every kernel stays reachable.
 #[allow(dead_code)]
+/// Dynamic shared memory of `gemm_bf16_pipe_f32`: 3 stages x (128 + 128) rows x 80 B.
+const GEMM_PIPE_SMEM: u32 = 3 * 256 * 80;
+
+/// Kernels of the large-`m` dequantize-to-bf16 + tensor-core GEMM path (`gemm_pipe.rs`).
+struct GemmPipeFns {
+    gemm: CudaFunction,
+    cvt: CudaFunction,
+    deq_q4k: CudaFunction,
+    deq_q6k: CudaFunction,
+    min_m: u32,
+}
+
 pub struct Kernels {
     stream: Arc<CudaStream>,
     add: CudaFunction,
@@ -348,6 +360,10 @@ pub struct Kernels {
     gemm_gguf_mma: Option<CudaFunction>,
     gemm_gguf_mma_tiled: Option<CudaFunction>,
     gemm_int8_mma_tiled: Option<CudaFunction>,
+    /// Dequantize-to-bf16 + pipelined bf16 tensor-core GEMM for K-quant prefill (`sm_80+`, `TLLM_GEMM_PIPE=0` off).
+    gemm_pipe: Option<GemmPipeFns>,
+    /// bf16 weight / activation scratch of [`Self::gemm_pipe`], reserved once per GPU by [`Self::reserve_gemm_pipe`].
+    gemm_pipe_scratch: std::sync::OnceLock<(CudaSlice<u16>, CudaSlice<u16>)>,
     /// W8A8 int8 tensor-core GEMMs (`sm_80+`), indexed by [`W8a8Tile`].
     w8a8: Option<[CudaFunction; W8A8_TILES.len()]>,
     /// Smem-staged W8A8 prefill GEMMs (`sm_80+`), indexed by [`W8a8TiledTile`].
@@ -489,6 +505,25 @@ impl Kernels {
         let flash_prefill_mma =
             ["flash_prefill_mma_hd128_f32", "flash_prefill_mma_hd256_f32", "flash_prefill_mma_hd512_f32"]
                 .map(|n| m80.as_ref().and_then(|m| m.load_function(n).ok()));
+        let gemm_pipe = if cc_major >= 8 && !std::env::var("TLLM_GEMM_PIPE").is_ok_and(|v| v == "0" || v == "off") {
+            m80.as_ref().and_then(|m| {
+                let gemm = m.load_function("gemm_bf16_pipe_f32").ok()?;
+                gemm.set_attribute(
+                    cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    GEMM_PIPE_SMEM as i32,
+                )
+                .ok()?;
+                Some(GemmPipeFns {
+                    gemm,
+                    cvt: m.load_function("cvt_f32_bf16_f32").ok()?,
+                    deq_q4k: m.load_function("dequant_q4_k_bf16_f32").ok()?,
+                    deq_q6k: m.load_function("dequant_q6_k_bf16_f32").ok()?,
+                    min_m: std::env::var("TLLM_GEMM_PIPE_MIN_M").ok().and_then(|v| v.parse().ok()).unwrap_or(48),
+                })
+            })
+        } else {
+            None
+        };
         let (gemm_bf16_mma, gemm_gguf_mma, gemm_gguf_mma_tiled, gemm_int8_mma_tiled, w8a8) = if cc_major >= 8 {
             match m80.clone() {
                 Some(m80) => {
@@ -741,6 +776,8 @@ impl Kernels {
             gemm_gguf_mma,
             gemm_gguf_mma_tiled,
             gemm_int8_mma_tiled,
+            gemm_pipe,
+            gemm_pipe_scratch: std::sync::OnceLock::new(),
             w8a8,
             w8a8_tiled,
             w8a8_ac,
@@ -2683,6 +2720,10 @@ impl Kernels {
             return self.gemm_w8a8(y, w, x, m, n_in, n_out, ty);
         }
 
+        if self.gemm_pipe_ok(ty, m, n_in, n_out) {
+            return self.gemm_pipe(y, w, x, m, n_in, n_out, ty);
+        }
+
         let tid = ty as u32;
         if m > 8 {
             if let Some(fn_tiled) = &self.gemm_gguf_mma_tiled {
@@ -2742,6 +2783,70 @@ impl Kernels {
         let mut lb = self.stream.launch_builder(&self.gemm_gguf_reg);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
         unsafe { lb.launch(grid_gemm_reg(m, n_out)) }?;
+        Ok(())
+    }
+
+    /// Reserve the bf16 scratch of the dequantize + pipelined-GEMM path: `w_elems` weight elements (`n_in * n_out`
+    /// of the largest K-quant matrix) and `x_elems` activation elements (`m * n_in`). No-op when the path is
+    /// unavailable or already reserved. Call before KV-pool sizing so the pool leaves room for it.
+    pub fn reserve_gemm_pipe(&self, w_elems: usize, x_elems: usize) -> Result<()> {
+        if self.gemm_pipe.is_none() || self.gemm_pipe_scratch.get().is_some() {
+            return Ok(());
+        }
+        let w = self.stream.alloc_zeros::<u16>(w_elems.max(8))?;
+        let x = self.stream.alloc_zeros::<u16>(x_elems.max(8))?;
+        let _ = self.gemm_pipe_scratch.set((w, x));
+        Ok(())
+    }
+
+    /// True when `(ty, m, n_in, n_out)` is served by [`Self::gemm_pipe`].
+    pub fn gemm_pipe_ok(&self, ty: tllm_gguf::GgmlType, m: u32, n_in: u32, n_out: u32) -> bool {
+        use tllm_gguf::GgmlType::*;
+        let (Some(p), Some((ws, xs))) = (&self.gemm_pipe, self.gemm_pipe_scratch.get()) else { return false };
+        m >= p.min_m
+            && matches!(ty, Q4K | Q6K)
+            && n_in.is_multiple_of(256)
+            && n_out.is_multiple_of(8)
+            && (n_in as usize) * (n_out as usize) <= ws.len()
+            && (m as usize) * (n_in as usize) <= xs.len()
+    }
+
+    /// `y[m, n_out] = x[m, n_in] · Wᵀ` for a `Q4_K` / `Q6_K` weight: dequantize `w` to a bf16 scratch, convert `x`
+    /// to bf16, run the 128x128x32 3-stage `cp.async` bf16 tensor-core GEMM. See [`Self::gemm_pipe_ok`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_pipe(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+        ty: tllm_gguf::GgmlType,
+    ) -> Result<()> {
+        let (Some(p), Some((ws, xs))) = (&self.gemm_pipe, self.gemm_pipe_scratch.get()) else {
+            anyhow::bail!("gemm_pipe: not available")
+        };
+        let n_w8 = (n_in as u64 * n_out as u64 / 8).div_ceil(256) as u32;
+        let deq = if ty == tllm_gguf::GgmlType::Q4K { &p.deq_q4k } else { &p.deq_q6k };
+        let mut lb = self.stream.launch_builder(deq);
+        lb.arg(ws).arg(w).arg(&n_in).arg(&n_out);
+        unsafe { lb.launch(LaunchConfig { grid_dim: (n_w8, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }?;
+        let n_x = m * n_in;
+        let mut lb = self.stream.launch_builder(&p.cvt);
+        lb.arg(xs).arg(x).arg(&n_x);
+        unsafe {
+            lb.launch(LaunchConfig { grid_dim: (n_x.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        }?;
+        let mut lb = self.stream.launch_builder(&p.gemm);
+        lb.arg(y).arg(xs).arg(ws).arg(&m).arg(&n_in).arg(&n_out);
+        unsafe {
+            lb.launch(LaunchConfig {
+                grid_dim: (m.div_ceil(128), n_out.div_ceil(128), 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: GEMM_PIPE_SMEM,
+            })
+        }?;
         Ok(())
     }
 
@@ -6110,6 +6215,112 @@ mod gpu_tests {
         }
         // dof 11: p = 1e-4 critical value ~ 35.
         assert!(chi2 < 35.0, "gumbel chi2 {chi2:.1}: counts {counts:?}");
+        Ok(())
+    }
+
+    /// GPU: the dequantize-to-bf16 + pipelined tensor-core GEMM (`gemm_pipe`) matches the in-register-dequant
+    /// 64x64 tensor-core tile (`gemm_gguf_mma_tiled`) on random `Q4_K` / `Q6_K` weights, ragged `m` / `n_out`.
+    #[test]
+    fn gpu_gemm_pipe_matches_mma_tiled() -> Result<()> {
+        use tllm_gguf::GgmlType;
+        if !crate::driver_present() {
+            eprintln!("skip gpu_gemm_pipe_matches_mma_tiled: no NVIDIA driver");
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        let s = k.stream().clone();
+        k.reserve_gemm_pipe(1536 * 1024, 300 * 1536)?;
+        if !k.gemm_pipe_ok(GgmlType::Q4K, 128, 1536, 1024) {
+            eprintln!("skip: gemm_pipe kernels unavailable (sm < 80 or PTX predates gemm_pipe.rs)");
+            return Ok(());
+        }
+        let mut seed = 11u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for (ty, blk_bytes, d_offs) in [(GgmlType::Q4K, 144usize, &[0usize, 2][..]), (GgmlType::Q6K, 210, &[208][..])] {
+            for &(n_in, n_out, m) in &[(1536u32, 1024u32, 300u32), (512, 200, 77), (1536, 8, 130)] {
+                let nsb = (n_in / 256) as usize;
+                let mut wh = vec![0u8; n_out as usize * nsb * blk_bytes + 16];
+                for b in 0..n_out as usize * nsb {
+                    for i in 0..blk_bytes {
+                        wh[b * blk_bytes + i] = rnd() as u8;
+                    }
+                    for &o in d_offs {
+                        let d = half::f16::from_f32(0.002 + (rnd() % 64) as f32 * 1e-4).to_bits().to_le_bytes();
+                        wh[b * blk_bytes + o] = d[0];
+                        wh[b * blk_bytes + o + 1] = d[1];
+                    }
+                }
+                let w = s.clone_htod(&wh)?;
+                let xh: Vec<f32> = (0..(m * n_in) as usize).map(|_| (rnd() % 2001) as f32 * 1e-3 - 1.0).collect();
+                let x = s.clone_htod(&xh)?;
+                let mut want = s.alloc_zeros::<f32>((m * n_out) as usize)?;
+                k.gemm_gguf_mma_tiled(&mut want, &w, &x, m, n_in, n_out, ty)?;
+                let mut got = s.alloc_zeros::<f32>((m * n_out) as usize)?;
+                assert!(k.gemm_pipe_ok(ty, m, n_in, n_out), "{ty:?} {m}x{n_in}x{n_out} not covered");
+                k.gemm_pipe(&mut got, &w, &x, m, n_in, n_out, ty)?;
+                let (want, got) = (s.clone_dtoh(&want)?, s.clone_dtoh(&got)?);
+                let scale = want.iter().fold(0f32, |a, b| a.max(b.abs())).max(1e-3);
+                let (mut worst, mut at) = (0f32, 0usize);
+                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                    if (a - b).abs() > worst {
+                        (worst, at) = ((a - b).abs(), i);
+                    }
+                }
+                assert!(
+                    worst <= 5e-3 * scale,
+                    "{ty:?} m={m} n_in={n_in} n_out={n_out}: max err {worst} at {at} (scale {scale}): got {} want {}",
+                    got[at],
+                    want[at]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// GPU micro-benchmark (`--ignored --nocapture`): K-quant prefill GEMM, `gemm_pipe` vs `gemm_gguf_mma_tiled`, on the
+    /// Ripple-65B TP2 FFN shapes (`TLLM_BENCH_M` rows, default 2048).
+    #[test]
+    #[ignore = "benchmark"]
+    fn gpu_gemm_pipe_bench() -> Result<()> {
+        use tllm_gguf::GgmlType;
+        if !crate::driver_present() {
+            return Ok(());
+        }
+        let m: u32 = std::env::var("TLLM_BENCH_M").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        let s = k.stream().clone();
+        k.reserve_gemm_pipe(5120 * 40960, m as usize * 20480)?;
+        let time = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
+            f()?;
+            s.synchronize()?;
+            let t = std::time::Instant::now();
+            for _ in 0..5 {
+                f()?;
+            }
+            s.synchronize()?;
+            Ok(t.elapsed().as_secs_f64() * 1e3 / 5.0)
+        };
+        for (ty, blk_bytes) in [(GgmlType::Q4K, 144usize), (GgmlType::Q6K, 210)] {
+            for &(n_in, n_out) in &[(5120u32, 40960u32), (20480, 5120)] {
+                let wh = vec![0x37u8; n_out as usize * (n_in as usize / 256) * blk_bytes + 16];
+                let w = s.clone_htod(&wh)?;
+                let x = s.clone_htod(&vec![0.5f32; (m * n_in) as usize])?;
+                let mut y = s.alloc_zeros::<f32>((m * n_out) as usize)?;
+                let flop = 2.0 * m as f64 * n_in as f64 * n_out as f64;
+                let t_pipe = time(&mut || k.gemm_pipe(&mut y, &w, &x, m, n_in, n_out, ty))?;
+                let t_old = time(&mut || k.gemm_gguf_mma_tiled(&mut y, &w, &x, m, n_in, n_out, ty))?;
+                eprintln!(
+                    "{ty:?} m={m} {n_in}x{n_out}: pipe {t_pipe:.2} ms ({:.1} TFLOP/s)  mma_tiled {t_old:.2} ms ({:.1} TFLOP/s)",
+                    flop / t_pipe / 1e9,
+                    flop / t_old / 1e9
+                );
+            }
+        }
         Ok(())
     }
 

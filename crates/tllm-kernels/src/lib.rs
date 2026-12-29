@@ -33,6 +33,13 @@ mod kernels {
     /// Multi-row `Q4_K` / `Q6_K` x `ActQ8` `dp4a` GEMV for `2 <= m <= 16` (`gemv_{q4_k,q6_k}_dp4a_m{4,8,16}_f32`).
     mod gemv_kq_rows;
 
+    /// Bandwidth-oriented `Q4_K` / `Q6_K` x `ActQ8` `dp4a` GEMV for `1 <= m <= 16` (`gemv_{q4_k,q6_k}_v2_m{1,4,8,16}_f32`).
+    mod gemv_kq_v2;
+
+    /// Dequantize-to-bf16 + `cp.async`-pipelined bf16 tensor-core GEMM for large `m` (`gemm_bf16_pipe_f32`).
+    #[cfg(feature = "mma")]
+    mod gemm_pipe;
+
     /// Tensor-core FlashAttention-2 paged prefill (`flash_prefill_mma_hd{128,256,512}_f32`).
     #[cfg(feature = "mma")]
     mod flash_mma;

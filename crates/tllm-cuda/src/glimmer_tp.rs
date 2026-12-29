@@ -58,6 +58,9 @@ pub struct GlimMmvq {
     fused: Option<GlimFusedFns>,
     /// Multi-row `Q4_K` / `Q6_K` dp4a GEMVs (`KQ_NAMES`; opt-in via `TLLM_GLIM_KQ_MROWS=1`).
     kq: Option<Vec<cudarc::driver::CudaFunction>>,
+    /// Bandwidth-oriented `Q4_K` / `Q6_K` GEMVs for `1 <= m <= 16` (`KQ2_NAMES`, `gemv_kq_v2.rs`); default on
+    /// (`TLLM_GLIM_KQ2=0` disables), supersedes `kq` and also serves `m == 1`.
+    kq2: Option<Vec<cudarc::driver::CudaFunction>>,
     /// Shared partials scratch (16 MiB): used sequentially by `sk` and `df_attn` on the same stream.
     part: Option<CudaSlice<f32>>,
     min_m: u32,
@@ -82,6 +85,17 @@ impl GlimMmvq {
         "gemv_q6_k_dp4a_m4_f32",
         "gemv_q6_k_dp4a_m8_f32",
         "gemv_q6_k_dp4a_m16_f32",
+    ];
+    /// `[q4_k m1, m4, m8, m16, q6_k m1, m4, m8, m16]` (`crates/tllm-kernels/src/kernels/gemv_kq_v2.rs`).
+    pub const KQ2_NAMES: [&'static str; 8] = [
+        "gemv_q4_k_v2_m1_f32",
+        "gemv_q4_k_v2_m4_f32",
+        "gemv_q4_k_v2_m8_f32",
+        "gemv_q4_k_v2_m16_f32",
+        "gemv_q6_k_v2_m1_f32",
+        "gemv_q6_k_v2_m4_f32",
+        "gemv_q6_k_v2_m8_f32",
+        "gemv_q6_k_v2_m16_f32",
     ];
     const DF_ATTN_NAMES: [&'static str; 2] = ["dflash_attn_g4_hd128_f32", "dflash_attn_reduce_f32"];
     const DF_ATTN16_NAMES: [&'static str; 2] = ["dflash_attn16_g4_hd128_f32", "dflash_attn16_reduce_f32"];
@@ -142,6 +156,10 @@ impl GlimMmvq {
         if has_kq {
             names.extend(&Self::KQ_NAMES);
         }
+        let has_kq2 = !off("TLLM_GLIM_KQ2") && crate::gemma::gk::extract_entries(src, &Self::KQ2_NAMES).is_some();
+        if has_kq2 {
+            names.extend(&Self::KQ2_NAMES);
+        }
         let has_fused = !off("TLLM_GLIM_FUSE") && crate::gemma::gk::extract_entries(src, &Self::FUSED_NAMES).is_some();
         if has_fused {
             names.extend(&Self::FUSED_NAMES);
@@ -171,6 +189,7 @@ impl GlimMmvq {
         let df_attn16 =
             if has_df_attn16 { Some((f("dflash_attn16_g4_hd128_f32")?, f("dflash_attn16_reduce_f32")?)) } else { None };
         let kq = if has_kq { Some(Self::KQ_NAMES.iter().map(|n| f(n)).collect::<Result<Vec<_>>>()?) } else { None };
+        let kq2 = if has_kq2 { Some(Self::KQ2_NAMES.iter().map(|n| f(n)).collect::<Result<Vec<_>>>()?) } else { None };
         let fused = if has_fused {
             Some(GlimFusedFns {
                 post_norm_add_pre_norm_quant_q8: f("glim_post_norm_add_pre_norm_quant_q8")?,
@@ -194,7 +213,7 @@ impl GlimMmvq {
             .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
             .map(|v| v as u32)
             .unwrap_or(64);
-        Ok(Some(Self { fns, sk, df_attn, df_attn16, fused, kq, part, min_m, num_sms }))
+        Ok(Some(Self { fns, sk, df_attn, df_attn16, fused, kq, kq2, part, min_m, num_sms }))
     }
 
     /// True when the tensor-core split-K kernels are loaded.
@@ -710,8 +729,8 @@ impl GlimMmvq {
 
     /// True when [`Self::gemv_kq`] serves a `ty` weight (`Q4_K` / `Q6_K`, `n_in % 256 == 0`) at `m` rows.
     pub fn kq_covers(&self, ty: tllm_gguf::GgmlType, n_in: usize, m: u32) -> bool {
-        self.kq.is_some()
-            && (2..=16).contains(&m)
+        (self.kq2.is_some() || self.kq.is_some())
+            && (if self.kq2.is_some() { 1..=16 } else { 2..=16 }).contains(&m)
             && n_in.is_multiple_of(256)
             && matches!(ty, tllm_gguf::GgmlType::Q4K | tllm_gguf::GgmlType::Q6K)
     }
@@ -731,7 +750,7 @@ impl GlimMmvq {
         n_out: u32,
     ) -> Result<bool> {
         use cudarc::driver::{LaunchConfig, PushKernelArg};
-        let Some(fns) = &self.kq else { return Ok(false) };
+        let Some(fns) = self.kq2.as_ref().or(self.kq.as_ref()) else { return Ok(false) };
         if !self.kq_covers(ty, n_in as usize, m) || n_out == 0 {
             return Ok(false);
         }
@@ -743,14 +762,27 @@ impl GlimMmvq {
         {
             return Ok(false);
         }
-        let variant = base
-            + if m <= 4 {
+        let variant = if self.kq2.is_some() {
+            // `[m1, m4, m8, m16]` per type.
+            (if ty == tllm_gguf::GgmlType::Q4K { 0 } else { 4 })
+                + if m == 1 {
+                    0
+                } else if m <= 4 {
+                    1
+                } else if m <= 8 {
+                    2
+                } else {
+                    3
+                }
+        } else {
+            base + if m <= 4 {
                 0
             } else if m <= 8 {
                 1
             } else {
                 2
-            };
+            }
+        };
         let cfg = LaunchConfig { grid_dim: (n_out.div_ceil(4), 1, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 };
         let mut lb = stream.launch_builder(&fns[variant]);
         lb.arg(y).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out);
@@ -812,7 +844,9 @@ pub(crate) fn qmm(
             if mv.gemv(k.stream(), y, &w.bytes, act, m, w.n_in as u32, w.n_out as u32)? {
                 return Ok(());
             }
-        } else if m >= 2 && mv.gemv_kq(k.stream(), w.ty, y, &w.bytes, act, m, w.n_in as u32, w.n_out as u32)? {
+        } else if mv.kq_covers(w.ty, w.n_in, m)
+            && mv.gemv_kq(k.stream(), w.ty, y, &w.bytes, act, m, w.n_in as u32, w.n_out as u32)?
+        {
             return Ok(());
         }
     }
@@ -3591,6 +3625,13 @@ impl MuseGlimmerTpBackend {
             } else {
                 None
             };
+            {
+                let (h, hd) = (self.cfg.hidden, self.cfg.head_dim);
+                let w_elems =
+                    (2 * self.nff_sh * h).max((2 * self.nqh_sh + 2 * self.nkvh_sh) * hd * h).max(h * self.nqh_sh * hd);
+                let x_elems = pf_cap * h.max(self.nff_sh).max(self.nqh_sh * hd);
+                self.tp.kernels[gi].reserve_gemm_pipe(w_elems, x_elems)?;
+            }
             pbufs.push(PrefillShardBufs {
                 cap: pf_cap,
                 b: GpuBufs::allocate(s, &self.cfg, self.nqh_sh, self.nkvh_sh, self.nff_sh, self.vocab_sh, pf_cap, 1)?,
@@ -5834,7 +5875,7 @@ mod tests {
                     }
                 }
                 let w = s.clone_htod(&wh)?;
-                for &m in &[2u32, 3, 4, 5, 8, 9, 13, 16] {
+                for &m in &[1u32, 2, 3, 4, 5, 8, 9, 13, 16] {
                     let xh: Vec<f32> = (0..(m * n_in) as usize).map(|_| (rnd() % 2001) as f32 * 1e-3 - 1.0).collect();
                     let x = s.clone_htod(&xh)?;
                     let mut act = s.alloc_zeros::<u8>(m as usize * nblk * 40)?;
@@ -5852,6 +5893,25 @@ mod tests {
                         "{ty:?} {n_in}x{n_out} m={m} refused"
                     );
                     let got = s.clone_dtoh(&y)?;
+                    if mv.kq2.is_some() {
+                        // v2 kernels sum in a different order than the legacy m = 1 kernels: tolerance vs the legacy
+                        // result, and bit-exact row by row against the v2 m = 1 call (verify == plain decode).
+                        let scale = want.iter().fold(0f32, |a, b| a.max(b.abs())).max(1e-3);
+                        let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                        assert!(err <= 2e-4 * scale, "{ty:?} {n_in}x{n_out} m={m}: err {err} (scale {scale})");
+                        for r in 0..m as usize {
+                            let a1 = s.clone_htod(&s.clone_dtoh(&act.slice(r * nblk * 40..(r + 1) * nblk * 40))?)?;
+                            let mut y1 = s.alloc_zeros::<f32>(n_out as usize)?;
+                            assert!(mv.gemv_kq(&s, ty, &mut y1, &w, &a1, 1, n_in, n_out)?);
+                            let row = s.clone_dtoh(&y1)?;
+                            let bad = row
+                                .iter()
+                                .zip(&got[r * n_out as usize..])
+                                .position(|(a, b)| a.to_bits() != b.to_bits());
+                            assert!(bad.is_none(), "{ty:?} {n_in}x{n_out} m={m} row {r}: m-row != m=1 at {bad:?}");
+                        }
+                        continue;
+                    }
                     let bad = got.iter().zip(&want).position(|(a, b)| a.to_bits() != b.to_bits());
                     assert!(bad.is_none(), "{ty:?} {n_in}x{n_out} m={m}: not bit-exact at {bad:?}");
                 }
