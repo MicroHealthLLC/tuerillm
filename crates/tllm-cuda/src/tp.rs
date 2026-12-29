@@ -1026,12 +1026,13 @@ fn p2p_ring_poll_ns() -> u32 {
     *V.get_or_init(|| std::env::var("TLLM_AR_RING_POLL_NS").ok().and_then(|v| v.parse().ok()).unwrap_or(32))
 }
 
-/// Bidirectional dual-ring mode (`TLLM_AR_RING_BIDIR=0` restores unidirectional CW-only ring).
-/// Even CTAs push clockwise (`g -> (g+1)%w`) and odd CTAs push counter-clockwise (`g -> (g+w-1)%w`),
-/// balancing cross-NUMA / cross-root-port traffic across both ring neighbors with zero extra flags.
+/// Bidirectional dual-ring mode (opt-in `TLLM_AR_RING_BIDIR=1`; default `0` unidirectional CW-only ring).
+/// Measured live on 2026-12-28: `bidir=1` collapsed dual-NUMA Gen4 prefill (Nano `1,940` vs `7,610 tok/s`,
+/// Flash `805` vs `5,242 tok/s`) due to cross-link posted-write flow-control contention; unidirectional
+/// CW-only 4-slot coalesced ring (`bidir=0`) wins decisively across both 8× A6000 and 8× 4090D.
 fn p2p_ring_bidir() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| if std::env::var("TLLM_AR_RING_BIDIR").is_ok_and(|v| v == "0") { 0 } else { 1 })
+    *V.get_or_init(|| if std::env::var("TLLM_AR_RING_BIDIR").is_ok_and(|v| v == "1") { 1 } else { 0 })
 }
 
 /// Minimum length (f32 elements) for `all_reduce_gpu_spin` to route through `p2p_ring_bf16`
@@ -1087,15 +1088,17 @@ impl P2pRingShm {
     fn allocate(ctxs: &[Arc<CudaContext>]) -> Option<Self> {
         let w = ctxs.len();
         let setting = ar_p2p_ring_setting();
-        // `auto` enables SM-push P2P Ring on `w >= 4` prefill (`all_reduce_seg`):
-        // - Dual-NUMA `w > 4` Gen4: beats `host_q8` by 1.5x-2.0x on prefill and 2.0x-3.5x on large-batch decode.
-        // - Single-NUMA `w == 4` Gen3 (e.g. 4x A5000 `0,1,2` PIX + `3` PHB): cuts switch root-port
-        //   traffic 2.7x vs `host_q8` (`19.0 MB` full-duplex vs `51.5 MB` 4-phase half-duplex + `68.6 MB` DDR4).
-        // `TLLM_AR_P2P_RING=0` cleanly restores `host_q8`.
+        // `auto` enables SM-push P2P Ring on `w > 4` prefill (`all_reduce_seg`):
+        // - Dual-NUMA `w > 4` Gen4: beats `host_q8` by 1.5x-2.0x on prefill and 2.0x-3.5x on large-batch decode
+        //   (Flash `5,242 / 4,619 tok/s`, Nano `7,610 / 6,412 tok/s` with `bidir=0`).
+        // - Single-NUMA `w == 4` Gen3 (4x A5000 `0,1,2` PIX + `3` PHB): measured live 2026-12-28,
+        //   `host_q8` beat `p2p_ring` (`1,281 / 1,277` vs `1,095 / 1,093 tok/s`, `attn-ar+ffn-ar`
+        //   `1,132` vs `1,394 ms`, single `39.1` vs `26.5 tok/s`).
+        // `TLLM_AR_P2P_RING=1` forces on; `=0` forces off.
         let enabled = match setting {
             "0" | "off" | "false" => false,
             "1" | "on" | "true" => true,
-            _ => w >= 4,
+            _ => w > 4,
         };
         if !enabled || w <= 1 || w > 8 {
             return None;
