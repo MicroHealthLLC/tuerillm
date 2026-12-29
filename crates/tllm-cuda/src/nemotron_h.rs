@@ -856,6 +856,13 @@ struct MoeScratch {
     inter_act: CudaSlice<u8>,
 }
 
+/// `TLLM_NH_W8A8_MIN`: batches of at least this many rows use the expert-sorted int8 tensor-core
+/// kernels (`moe_prefill_w8a8`) instead of the grouped GEMV (default: only above `MAX_TOKENS`).
+fn nh_w8a8_min() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_NH_W8A8_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX))
+}
+
 pub struct NemotronHBackend {
     cfg: NhConfig,
     s: Arc<CudaStream>,
@@ -1332,7 +1339,7 @@ impl NemotronHBackend {
             act_kind: 2,
             clamp: 0.0,
         };
-        if m <= crate::moe::MAX_TOKENS {
+        if m <= crate::moe::MAX_TOKENS && m < nh_w8a8_min() {
             let mut sc = self.moe_bufs.borrow_mut();
             let sc = &mut *sc;
             self.gm.forward(
@@ -1356,7 +1363,7 @@ impl NemotronHBackend {
                 },
             )?;
         } else if self.k.moe_w8a8_supports(&[w.up.ty, w.down.ty], h, c.moe_ff, ne)
-            && !crate::moe::prefill_prefers_grouped(&shape, m)
+            && (m >= nh_w8a8_min() || !crate::moe::prefill_prefers_grouped(&shape, m))
         {
             self.k.moe_prefill_w8a8(
                 &mut out,

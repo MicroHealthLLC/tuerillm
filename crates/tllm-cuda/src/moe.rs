@@ -706,4 +706,175 @@ mod tests {
         }
         Ok(())
     }
+
+    /// Achieved bandwidth of the grouped decode kernels at the Nemotron-H shape (2688 -> 1856 sqrelu,
+    /// 128 experts, top-6, Q8_0 or MXFP4): `cargo test --release -p tllm-cuda --lib bench_nemotron_moe -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "GPU micro-benchmark"]
+    fn bench_nemotron_moe() -> Result<()> {
+        if !crate::driver_present() {
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        let s = k.stream().clone();
+        let gm = GroupedMoe::for_stream(&s)?;
+        let (n_in, n_ff, n_exp, top_k) = (2688usize, 1856usize, 128usize, 6usize);
+        let ty = if std::env::var("BENCH_TY").is_ok_and(|v| v == "mxfp4") { GgmlType::MXFP4 } else { GgmlType::Q8_0 };
+        let mut rng = Lcg(7);
+        let mut keep = Vec::new();
+        let mut mk = |rows: usize, cols: usize, rng: &mut Lcg| -> Result<(CudaSlice<u64>, usize)> {
+            let bb = if ty == GgmlType::MXFP4 { 17 } else { 34 };
+            let per = rows * (cols / 32) * bb;
+            let mut blob = vec![0u8; per];
+            for (i, b) in blob.iter_mut().enumerate() {
+                *b = (rng.next() >> 3) as u8 ^ (i as u8);
+            }
+            // Keep scales sane: Q8_0 f16 scale / MXFP4 e8m0 at the block start.
+            for blk in blob.chunks_mut(bb) {
+                if ty == GgmlType::MXFP4 {
+                    blk[0] = 120;
+                } else {
+                    blk[..2].copy_from_slice(&half::f16::from_f32(0.003).to_bits().to_le_bytes());
+                }
+            }
+            let mut p = Vec::new();
+            for _ in 0..n_exp {
+                let b = s.clone_htod(&blob)?;
+                p.push(b.device_ptr(&s).0);
+                keep.push(b);
+            }
+            Ok((s.clone_htod(&p)?, per))
+        };
+        let (up, up_b) = mk(n_ff, n_in, &mut rng)?;
+        let (down, down_b) = mk(n_in, n_ff, &mut rng)?;
+        let shape = MoeShape {
+            exp_start: 0,
+            exp_cnt: n_exp as u32,
+            n_exp_total: n_exp as u32,
+            top_k: top_k as u32,
+            n_in: n_in as u32,
+            n_ff: n_ff as u32,
+            up_ty: ty,
+            gate_ty: ty,
+            down_ty: ty,
+            act_kind: 2,
+            clamp: 0.0,
+        };
+        let pool: usize = std::env::var("BENCH_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(n_exp);
+        for &t_n in &[1usize, 2, 4, 8, 16, 32, 64] {
+            let mut ids = Vec::new();
+            for _ in 0..t_n {
+                let mut picked: Vec<u32> = Vec::new();
+                while picked.len() < top_k {
+                    let e = rng.next() % pool.min(n_exp) as u32;
+                    if !picked.contains(&e) {
+                        picked.push(e);
+                    }
+                }
+                ids.extend_from_slice(&picked);
+            }
+            let touched = {
+                let mut v = ids.clone();
+                v.sort_unstable();
+                v.dedup();
+                v.len()
+            };
+            let ws: Vec<f32> = (0..t_n * top_k).map(|_| 0.3).collect();
+            let z: Vec<f32> = (0..t_n * n_in).map(|_| rng.f()).collect();
+            let (ids_d, w_d, z_d) = (s.clone_htod(&ids)?, s.clone_htod(&ws)?, s.clone_htod(&z)?);
+            let mut out = s.alloc_zeros::<f32>(t_n * n_in)?;
+            let mut z_act = s.alloc_zeros::<u8>(64 * n_in / 32 * 40)?;
+            let mut counts = s.alloc_zeros::<u32>(1024)?;
+            let mut pairs = s.alloc_zeros::<u32>(1024 * 64)?;
+            let mut active = s.alloc_zeros::<u32>(1024)?;
+            let mut n_active = s.alloc_zeros::<u32>(1)?;
+            let mut inter_act = s.alloc_zeros::<u8>(64 * top_k * n_ff / 32 * 40)?;
+            let mut time = |stages: u32| -> Result<f64> {
+                let mut run = |out: &mut CudaSlice<f32>| -> Result<()> {
+                    gm.forward_stages(
+                        &s,
+                        out,
+                        &z_d,
+                        &ids_d,
+                        &w_d,
+                        &up,
+                        None,
+                        &down,
+                        &shape,
+                        t_n,
+                        MoeBufs {
+                            z_act: &mut z_act,
+                            exp_counts: &mut counts,
+                            exp_pairs: &mut pairs,
+                            active: &mut active,
+                            n_active: &mut n_active,
+                            inter_act: &mut inter_act,
+                        },
+                        stages,
+                    )
+                };
+                for _ in 0..5 {
+                    run(&mut out)?;
+                }
+                s.synchronize()?;
+                let t0 = std::time::Instant::now();
+                let n = 40;
+                for _ in 0..n {
+                    run(&mut out)?;
+                }
+                s.synchronize()?;
+                Ok(t0.elapsed().as_secs_f64() * 1e3 / n as f64)
+            };
+            if ty == GgmlType::Q8_0 {
+                let mut out2 = s.alloc_zeros::<f32>(t_n * n_in)?;
+                let mut tm = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
+                    for _ in 0..5 {
+                        f()?;
+                    }
+                    s.synchronize()?;
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..40 {
+                        f()?;
+                    }
+                    s.synchronize()?;
+                    Ok(t0.elapsed().as_secs_f64() * 1e3 / 40.0)
+                };
+                let ms = tm(&mut || {
+                    k.moe_prefill_w8a8(
+                        &mut out2,
+                        &z_d,
+                        &ids_d,
+                        &w_d,
+                        &up,
+                        None,
+                        &down,
+                        0,
+                        n_exp as u32,
+                        t_n,
+                        top_k,
+                        n_in,
+                        n_ff,
+                        (ty, ty, ty),
+                        2,
+                        0.0,
+                    )
+                })?;
+                eprintln!(
+                    "    w8a8 tiled: {ms:.3} ms {:.0} GB/s",
+                    touched as f64 * (up_b + down_b) as f64 / (ms * 1e-3) / 1e9
+                );
+            }
+            let (t1, t2, t3) = (time(1)?, time(2)?, time(3)?);
+            let (tu, td) = (t2 - t1, t3 - t2);
+            let gb = |bytes: usize, ms: f64| bytes as f64 / (ms * 1e-3) / 1e9;
+            eprintln!(
+                "t_n {t_n:3} touched {touched:3}: prep {t1:.3} ms | up {tu:.3} ms {:.0} GB/s | down {td:.3} ms {:.0} GB/s | total {t3:.3} ms {:.0} GB/s",
+                gb(touched * up_b, tu),
+                gb(touched * down_b, td),
+                gb(touched * (up_b + down_b), t3),
+            );
+        }
+        Ok(())
+    }
 }
