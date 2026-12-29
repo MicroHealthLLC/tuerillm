@@ -25,6 +25,7 @@
 //! (identical to what the CPU path now records), so `truncate_seq` into the middle of a verified
 //! draft is exact.
 
+use crate::expert_arena::{arena_ahead_copy, arena_ahead_plan, arena_route, pred_k, read_seg, Ahead, PRED_ROWS};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 
@@ -819,6 +820,9 @@ struct Scratch {
     moe_fd: wgpu::Buffer,
     moe_out: wgpu::Buffer,
     moe_cold: wgpu::Buffer,
+    /// Next layer's router logits on this layer's FFN input, and the predicted route.
+    moe_pred: wgpu::Buffer,
+    moe_pred_route: wgpu::Buffer,
     staging_seg: wgpu::Buffer,
     blocks: wgpu::Buffer,
     bank: wgpu::Buffer,
@@ -917,7 +921,13 @@ impl Scratch {
             moe_fd: b("ink_moe_fd", m * dm.max_topk * h),
             moe_out: b("ink_moe_out", mh),
             moe_cold: b("ink_moe_cold", mh),
-            staging_seg: staging_buf(device, "ink_staging_seg", m * dm.max_topk * 2 + mh),
+            moe_pred: b("ink_moe_pred", PRED_ROWS * d.n_experts),
+            moe_pred_route: b("ink_moe_pred_route", PRED_ROWS * 2 * dm.max_topk * 2),
+            staging_seg: staging_buf(
+                device,
+                "ink_staging_seg",
+                m * dm.max_topk * 2 + mh + PRED_ROWS * 2 * dm.max_topk * 2,
+            ),
             blocks: b("ink_blocks", dm.max_blocks.max(1) * mh),
             bank: b("ink_bank", dm.max_bank.max(1) * mh),
             emb: b("ink_emb", mh),
@@ -1883,7 +1893,7 @@ impl<'a, 'r> Gb<'a, 'r> {
         }
         let mut cur = 0usize;
         let mut st = GState { nblocks: 0, prelude: 0, prelude_n: 0, bank_n: 0, bank_out: usize::MAX };
-        for step in d.steps.clone() {
+        for (si, step) in d.steps.clone().into_iter().enumerate() {
             match step {
                 Step::PassStart(0) => {
                     st.prelude = cur;
@@ -1903,7 +1913,12 @@ impl<'a, 'r> Gb<'a, 'r> {
                 }
                 Step::Layer { slot, ip, loop_idx } => {
                     let out = Self::pick(&[cur, st.prelude, st.bank_out]);
-                    self.layer(gs, slot, ip, cur, out, loop_idx, &mut st)?;
+                    // The next scheduled layer: its experts are predicted from this layer's input.
+                    let next_ip = d.steps[si + 1..].iter().find_map(|n| match n {
+                        Step::Layer { ip, .. } => Some(*ip),
+                        Step::PassStart(_) => None,
+                    });
+                    self.layer(gs, slot, ip, cur, out, loop_idx, next_ip, &mut st)?;
                     cur = out;
                 }
             }
@@ -1929,6 +1944,7 @@ impl<'a, 'r> Gb<'a, 'r> {
         x: usize,
         out: usize,
         loop_idx: Option<usize>,
+        next_ip: Option<usize>,
         st: &mut GState,
     ) -> Result<()> {
         let d = self.d;
@@ -2105,78 +2121,16 @@ impl<'a, 'r> Gb<'a, 'r> {
         };
         let accel = self.accel;
         let hot = d.moe_hot[ip];
-        let mut has_cold = false;
-        let mut cold_direct = false;
-        if hot != usize::MAX {
-            // Split layer: experts >= `hot` are not in VRAM. End this segment, read back the routing and
-            // the normed FFN input, compute those experts on the CPU, continue with them masked out
-            // (weight 0, remapped to resident expert 0).
-            let device = &accel.device;
-            let queue = &accel.queue;
-            self.r.pass = None;
-            let route_bytes = (n_slots * 2 * 4) as u64;
-            let xn_bytes = (m * h * 4) as u64;
-            self.enc.copy_buffer_to_buffer(&s.moe_route, 0, &s.staging_seg, 0, route_bytes);
-            self.enc.copy_buffer_to_buffer(xn, 0, &s.staging_seg, route_bytes, xn_bytes);
-            let done = std::mem::replace(
-                &mut *self.enc,
-                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ink_forward_seg") }),
-            );
-            queue.submit(Some(done.finish()));
-            let slice = s.staging_seg.slice(..route_bytes + xn_bytes);
-            let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
-            });
-            device.poll(wgpu::Maintain::Wait);
-            rx.recv().context("wgpu map channel closed")?.context("mapping split-MoE readback")?;
-            let (mut route, xn_host): (Vec<u32>, Vec<f32>) = {
-                let mapped = slice.get_mapped_range();
-                let words: &[u32] = bytemuck::cast_slice(&mapped);
-                (words[..n_slots * 2].to_vec(), words[n_slots * 2..].iter().map(|&w| f32::from_bits(w)).collect())
-            };
-            s.staging_seg.unmap();
-            // Route onto this layer's VRAM expert arena (copying in what is missing); the rest
-            // runs on the CPU.
-            let cold = crate::gpu_decode::arena_route(
-                &d.moe_cache,
-                ip,
-                hot,
-                &mut route,
-                top_k,
-                &[&l.gate_up, &l.down],
-                self.inner,
-                accel,
-            )?;
-            let cold_out =
-                if cold.is_empty() { None } else { Some(self.inner.ink_moe_cold_experts(ip, &xn_host, m, &cold)?) };
-            if hot == 0 {
-                let out_host = cold_out.unwrap_or_else(|| vec![0.0; m * h]);
-                queue.write_buffer(&s.moe_out, 0, bytemuck::cast_slice(&out_host));
-                cold_direct = true;
-            } else if let Some(c) = cold_out {
-                queue.write_buffer(&s.moe_cold, 0, bytemuck::cast_slice(&c));
-                has_cold = true;
-            }
-            queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&route));
-            self.r.pass = Some(
-                self.enc
-                    .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("ink_forward_seg"),
-                        timestamp_writes: None,
-                    })
-                    .forget_lifetime(),
-            );
-        }
-        if !cold_direct {
+        // The resident experts' work: gate/up, SiTU, down, weighted combine into `moe_out`.
+        let routed = |gb: &mut Self| -> Result<()> {
             let gu_bank = &accel.expert_banks[&l.gate_up];
             let dn_bank = &accel.expert_banks[&l.down];
-            pack(self, 0)?;
-            self.mul_mat_id(gu_bank, xn, &s.moe_jobs, &s.moe_gu, n_slots)?;
+            pack(gb, 0)?;
+            gb.mul_mat_id(gu_bank, xn, &s.moe_jobs, &s.moe_gu, n_slots)?;
             {
-                let pl = &self.accel.pipelines;
+                let pl = &gb.accel.pipelines;
                 let len = n_slots * l.n_ff;
-                let g = self.r.elem_groups(len);
+                let g = gb.r.elem_groups(len);
                 let prm = SituParams {
                     len: len as u32,
                     wg_x: g.0,
@@ -2187,7 +2141,7 @@ impl<'a, 'r> Gb<'a, 'r> {
                     _p2: 0.0,
                     _p3: 0.0,
                 };
-                self.r.dispatch(
+                gb.r.dispatch(
                     &pl.situ_glu,
                     &pl.layout_ro_ro_rw,
                     &[&s.moe_gu, &s.moe_gu, &s.moe_mid],
@@ -2195,14 +2149,14 @@ impl<'a, 'r> Gb<'a, 'r> {
                     (g.0, g.1, 1),
                 )?;
             }
-            pack(self, 1)?;
-            self.mul_mat_id(dn_bank, &s.moe_mid, &s.moe_jobs, &s.moe_fd, n_slots)?;
+            pack(gb, 1)?;
+            gb.mul_mat_id(dn_bank, &s.moe_mid, &s.moe_jobs, &s.moe_fd, n_slots)?;
             {
-                let pl = &self.accel.pipelines;
+                let pl = &gb.accel.pipelines;
                 let len = m * h;
-                let g = self.r.elem_groups(len);
+                let g = gb.r.elem_groups(len);
                 let prm = MoeCombineParams { n_tokens: m as u32, hidden: h as u32, top_k: top_k as u32, wg_x: g.0 };
-                self.r.dispatch(
+                gb.r.dispatch(
                     &pl.moe.combine,
                     &pl.layout_ro_ro_rw,
                     &[&s.moe_fd, &s.moe_route, &s.moe_out],
@@ -2210,6 +2164,115 @@ impl<'a, 'r> Gb<'a, 'r> {
                     (g.0, g.1, 1),
                 )?;
             }
+            Ok(())
+        };
+        if hot == usize::MAX {
+            routed(self)?;
+        } else {
+            // Split layer: experts outside the VRAM arena are computed on the CPU. Predict the next
+            // layer's routing on the GPU (its router applied to this FFN input; Strata `ahead()`),
+            // end this segment and read back routing, the normed FFN input and the prediction.
+            let device = &accel.device;
+            let queue = &accel.queue;
+            let mut pred_next: Option<(usize, usize)> = None;
+            if let Some(np) = next_ip.filter(|&np| m <= PRED_ROWS && d.moe_hot[np] != usize::MAX) {
+                let l2 = &desc.layers[np];
+                let kp = pred_k(l2.top_k, desc.n_experts);
+                if kp > 0 {
+                    self.matmul(&l2.router, xn, &s.moe_pred, m)?;
+                    let pl = &self.accel.pipelines;
+                    let prm = MoeRouteParams {
+                        n_tokens: m as u32,
+                        n_experts: desc.n_experts as u32,
+                        top_k: kp as u32,
+                        use_sigmoid: 1,
+                        norm_weights: 1,
+                        has_bias: u32::from(d.layers[np].router_bias.is_some()),
+                        weights_scale: desc.weights_scale,
+                        _p: 0,
+                    };
+                    let bias2 = d.layers[np].router_bias.as_ref().unwrap_or(&d.dummy[0]);
+                    self.r.dispatch(
+                        &pl.moe.route,
+                        &pl.layout_ro_ro_rw,
+                        &[&s.moe_pred, bias2, &s.moe_pred_route],
+                        bytemuck::bytes_of(&prm),
+                        (m as u32, 1, 1),
+                    )?;
+                    pred_next = Some((np, m * kp * 2));
+                }
+            }
+            self.r.pass = None;
+            let route_words = n_slots * 2;
+            let xn_words = m * h;
+            let pred_words = pred_next.map_or(0, |p| p.1);
+            self.enc.copy_buffer_to_buffer(&s.moe_route, 0, &s.staging_seg, 0, (route_words * 4) as u64);
+            self.enc.copy_buffer_to_buffer(xn, 0, &s.staging_seg, (route_words * 4) as u64, (xn_words * 4) as u64);
+            if pred_words > 0 {
+                self.enc.copy_buffer_to_buffer(
+                    &s.moe_pred_route,
+                    0,
+                    &s.staging_seg,
+                    ((route_words + xn_words) * 4) as u64,
+                    (pred_words * 4) as u64,
+                );
+            }
+            let done = std::mem::replace(
+                &mut *self.enc,
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ink_forward_seg") }),
+            );
+            queue.submit(Some(done.finish()));
+            let seg = read_seg(device, &s.staging_seg, route_words, xn_words, pred_words)?;
+            let (xn_host, mut route) = (seg.xn, seg.route);
+            // Route onto this layer's VRAM expert arena (copying in what the slot policy admits);
+            // the rest runs on the CPU.
+            let banks = [&l.gate_up, &l.down];
+            let cold = arena_route(&d.moe_cache, ip, hot, &mut route, top_k, &banks, self.inner, accel)?;
+            queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&route));
+            let next_banks = pred_next.map(|(np, _)| (np, [&desc.layers[np].gate_up, &desc.layers[np].down]));
+            let ahead = match &next_banks {
+                Some((np, nb)) => arena_ahead_plan(&d.moe_cache, *np, d.moe_hot[*np], &seg.pred, nb, self.inner, accel),
+                None => Ahead::none(),
+            };
+            let mut has_cold = false;
+            let begin = |enc: &mut wgpu::CommandEncoder| {
+                enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("ink_forward_seg"),
+                    timestamp_writes: None,
+                })
+                .forget_lifetime()
+            };
+            // Submit the resident experts' work now so the GPU runs it while the CPU computes the
+            // cold experts (colibri / LocalMaxxer relay).
+            if hot != 0 {
+                self.r.pass = Some(begin(&mut *self.enc));
+                routed(self)?;
+                self.r.pass = None;
+                if !cold.is_empty() || !ahead.is_empty() {
+                    let done = std::mem::replace(
+                        &mut *self.enc,
+                        device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ink_forward_seg") }),
+                    );
+                    queue.submit(Some(done.finish()));
+                    if !cold.is_empty() {
+                        d.moe_cache.lock().unwrap_or_else(|e| e.into_inner()).count_overlap();
+                    }
+                }
+            }
+            let cold_out =
+                if cold.is_empty() { None } else { Some(self.inner.ink_moe_cold_experts(ip, &xn_host, m, &cold)?) };
+            if hot == 0 {
+                let out_host = cold_out.unwrap_or_else(|| vec![0.0; m * h]);
+                queue.write_buffer(&s.moe_out, 0, bytemuck::cast_slice(&out_host));
+            } else if let Some(c) = cold_out {
+                queue.write_buffer(&s.moe_cold, 0, bytemuck::cast_slice(&c));
+                has_cold = true;
+            }
+            if let Some((_, nb)) = &next_banks {
+                arena_ahead_copy(&d.moe_cache, &ahead, nb, self.inner, accel)?;
+            }
+            self.r.pass = Some(begin(&mut *self.enc));
             if has_cold {
                 self.add(&s.moe_out, &s.moe_cold, m * h)?;
             }

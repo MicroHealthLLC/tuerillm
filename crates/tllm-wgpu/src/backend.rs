@@ -6,7 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use tllm_core::engine::{Backend, BackendInfo, ForwardItem};
+use tllm_core::device_sample::{plan, DeviceSampling};
+use tllm_core::engine::{Backend, BackendInfo, ForwardItem, StepLogits, StepOutput};
 use tllm_core::kv::SeqId;
 use tllm_gguf::{GgmlType, Gguf};
 use wgpu::util::DeviceExt;
@@ -18,6 +19,7 @@ use crate::cpu::{
 use crate::device::{open_device, WgpuAdapterInfo};
 use crate::gpu_decode::GpuDecoder;
 use crate::gpu_inkling::InklingGpuDecoder;
+use crate::gpu_sample::SampleReq;
 use crate::metal_mem::{upload_weight, Backing};
 use crate::moe_shaders::{has_wgsl_mul_mat_id, pack_grouped_moe_jobs, MulMatIdParams};
 use crate::shaders::{has_wgsl_matvec_for, tiled_workgroups, ElemParams, SituParams, WgpuComputePipelines};
@@ -910,7 +912,12 @@ impl WgpuBackend {
                     .map(|d| d.expert_arena_stats())
                     .or_else(|| self.decoder.as_ref().map(|d| d.expert_arena_stats()))
                     .map(|a| {
-                    serde_json::json!({"hits": a.hits, "loads": a.loads, "cpu": a.cpu, "bytes_loaded": a.bytes_loaded})
+                    serde_json::json!({
+                        "hits": a.hits, "loads": a.loads, "cpu": a.cpu, "bytes_loaded": a.bytes_loaded,
+                        "pred_needed": a.pred_needed, "pred_hits": a.pred_hits, "pred_loads": a.pred_loads,
+                        "pred_load_hits": a.pred_load_hits, "pred_prefetch": a.pred_prefetch,
+                        "overlapped": a.overlapped,
+                    })
                 }),
             }),
         );
@@ -1116,6 +1123,15 @@ impl WgpuBackend {
         self.decoder.is_some() || self.ink_decoder.is_some()
     }
 
+    /// Whether decode steps may reduce the logits on the GPU (`TLLM_WGPU_GPU_SAMPLE=0` disables).
+    fn gpu_sampling_ok(&self) -> bool {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !*OFF.get_or_init(|| std::env::var("TLLM_WGPU_GPU_SAMPLE").is_ok_and(|v| v == "0"))
+            && self.drafter.is_none()
+            && self.ink_decoder.is_none()
+            && self.decoder.as_ref().is_some_and(|d| d.can_sample())
+    }
+
     /// Whether the Inkling-2 GPU-resident graph is active.
     pub fn inkling_decode_active(&self) -> bool {
         self.ink_decoder.is_some()
@@ -1245,6 +1261,82 @@ impl Backend for WgpuBackend {
             let mut rows = self.run_item(it, false)?;
             if let Some(last) = rows.pop() {
                 out.push(last);
+            }
+        }
+        Ok(out)
+    }
+
+    fn device_sampling(&self) -> bool {
+        self.gpu_sampling_ok()
+    }
+
+    fn forward_step(&mut self, items: &[ForwardItem], fast_greedy: &[bool]) -> Result<Vec<StepLogits>> {
+        let none = vec![None; items.len()];
+        self.forward_step_sampled(items, fast_greedy, &none)?
+            .into_iter()
+            .map(|o| match o {
+                StepOutput::Logits(l) => Ok(l),
+                StepOutput::Candidates(_) => anyhow::bail!("device candidates were not requested"),
+            })
+            .collect()
+    }
+
+    /// Single-row decode steps of the resident graph reduce the logits on the GPU (argmax for
+    /// greedy rows, the `tllm_core::device_sample` candidate record for sampled rows) so only a
+    /// few hundred bytes cross back. Rows the reduction cannot serve exactly (penalties, logit
+    /// bias, a prefix too short for the filters or logprobs) get the full logits row, read from
+    /// the GPU after the step; everything else (prefill, verify, drafters) takes the full path.
+    fn forward_step_sampled(
+        &mut self,
+        items: &[ForwardItem],
+        fast_greedy: &[bool],
+        sampling: &[Option<DeviceSampling>],
+    ) -> Result<Vec<StepOutput>> {
+        let mut out = Vec::with_capacity(items.len());
+        for (i, it) in items.iter().enumerate() {
+            let greedy = fast_greedy.get(i).copied().unwrap_or(false);
+            let ds = sampling.get(i).copied().flatten();
+            let eligible = self.gpu_sampling_ok()
+                && (greedy || ds.is_some())
+                && it.tokens.len() == 1
+                && it.need_logits
+                && it.embed_overrides.is_empty()
+                && self.decoder.as_ref().is_some_and(|d| d.can_continue(it.seq, it.start_pos));
+            if !eligible {
+                if let Some(row) = self.run_item(it, false)?.pop() {
+                    out.push(StepOutput::Logits(StepLogits::Full(row)));
+                }
+                continue;
+            }
+            let req = match (greedy, ds) {
+                (false, Some(d)) => SampleReq::sampled(d.inv_temperature(), d.seed),
+                _ => SampleReq::greedy(),
+            };
+            if let Some(dec) = self.decoder.as_mut() {
+                dec.set_sample_request(Some(req));
+            }
+            let rows = self.run_item(it, false);
+            let cands = self.decoder.as_mut().and_then(|d| d.take_sample_result());
+            let mut rows = rows?;
+            match cands {
+                Some(c) if greedy => {
+                    out.push(StepOutput::Logits(StepLogits::GreedyToken(c.ids.first().copied().unwrap_or(0))))
+                }
+                Some(c) => {
+                    let d = ds.context("sampled row without a request")?;
+                    if plan(&c, &d).is_some() {
+                        out.push(StepOutput::Candidates(Box::new(c)));
+                    } else {
+                        let dec = self.decoder.as_ref().context("GPU decoder vanished after sampling")?;
+                        out.push(StepOutput::Logits(StepLogits::Full(dec.read_logits_row(&self.accel)?)));
+                    }
+                }
+                None => {
+                    // The step ran on another path (the GPU graph failed or declined): full logits.
+                    if let Some(row) = rows.pop() {
+                        out.push(StepOutput::Logits(StepLogits::Full(row)));
+                    }
+                }
             }
         }
         Ok(out)
@@ -1808,7 +1900,15 @@ mod tests {
                 continue;
             }
             drop(probe);
-            run_case(small, 20 + kib as u64, &format!("split(hot={min_hot})"));
+            let g = run_case(small, 20 + kib as u64, &format!("split(hot={min_hot})"));
+            // Next-layer prediction and the GPU/CPU overlap ran on the split layers (outputs above
+            // already matched the CPU reference with them active).
+            let a = g.ink_decoder.as_ref().unwrap().expert_arena_stats();
+            assert!(a.pred_needed > 0 && a.pred_hits <= a.pred_needed, "hot={min_hot}: prediction stats {a:?}");
+            assert!(a.pred_prefetch > 0, "hot={min_hot}: no read-ahead started: {a:?}");
+            if min_hot > 0 && a.cpu > 0 {
+                assert!(a.overlapped > 0, "hot={min_hot}: cold experts never overlapped resident work: {a:?}");
+            }
             seen_partial |= min_hot > 0;
             seen_none |= min_hot == 0;
         }
@@ -1893,6 +1993,7 @@ mod tests {
         let n_experts = 4usize;
         let top_k = 2usize;
         let vocab = 16usize;
+        let n_layers = 3usize;
         let n_q_heads = 2usize;
         let n_kv_heads = 1usize;
         let head_dim = 16usize;
@@ -1906,7 +2007,7 @@ mod tests {
 
         let b = Builder::new()
             .kv("general.architecture", Value::String("qwen3moe".into()))
-            .kv("qwen3moe.block_count", Value::U32(1))
+            .kv("qwen3moe.block_count", Value::U32(n_layers as u32))
             .kv("qwen3moe.embedding_length", Value::U32(hidden as u32))
             .kv("qwen3moe.attention.head_count", Value::U32(n_q_heads as u32))
             .kv("qwen3moe.attention.head_count_kv", Value::U32(n_kv_heads as u32))
@@ -1918,39 +2019,68 @@ mod tests {
             .kv("qwen3moe.context_length", Value::U32(64))
             .kv("qwen3moe.rope.freq_base", Value::F32(10_000.0))
             .kv("qwen3moe.attention.layer_norm_rms_epsilon", Value::F32(1e-5))
-            .tensor("token_embd.weight", &[hidden as u64, vocab as u64], GgmlType::F32, pat(hidden * vocab, 1.0))
-            .tensor("blk.0.attn_norm.weight", &[hidden as u64], GgmlType::F32, ones(hidden))
-            .tensor("blk.0.attn_q.weight", &[hidden as u64, q_dim as u64], GgmlType::F32, pat(hidden * q_dim, 2.0))
-            .tensor("blk.0.attn_k.weight", &[hidden as u64, kv_dim as u64], GgmlType::F32, pat(hidden * kv_dim, 3.0))
-            .tensor("blk.0.attn_v.weight", &[hidden as u64, kv_dim as u64], GgmlType::F32, pat(hidden * kv_dim, 4.0))
-            .tensor("blk.0.attn_output.weight", &[q_dim as u64, hidden as u64], GgmlType::F32, pat(q_dim * hidden, 5.0))
-            .tensor("blk.0.ffn_norm.weight", &[hidden as u64], GgmlType::F32, ones(hidden))
-            .tensor(
-                "blk.0.ffn_gate_inp.weight",
-                &[hidden as u64, n_experts as u64],
-                GgmlType::F32,
-                pat(hidden * n_experts, 6.0),
-            )
-            .tensor(
-                "blk.0.ffn_gate_exps.weight",
-                &[hidden as u64, n_ff as u64, n_experts as u64],
-                GgmlType::F32,
-                pat(hidden * n_ff * n_experts, 7.0),
-            )
-            .tensor(
-                "blk.0.ffn_up_exps.weight",
-                &[hidden as u64, n_ff as u64, n_experts as u64],
-                GgmlType::F32,
-                pat(hidden * n_ff * n_experts, 8.0),
-            )
-            .tensor(
-                "blk.0.ffn_down_exps.weight",
-                &[n_ff as u64, hidden as u64, n_experts as u64],
-                GgmlType::F32,
-                pat(n_ff * hidden * n_experts, 9.0),
-            )
-            .tensor("output_norm.weight", &[hidden as u64], GgmlType::F32, ones(hidden))
-            .tensor("output.weight", &[hidden as u64, vocab as u64], GgmlType::F32, pat(hidden * vocab, 10.0));
+            .tensor("token_embd.weight", &[hidden as u64, vocab as u64], GgmlType::F32, pat(hidden * vocab, 1.0));
+        let mut b = b;
+        for l in 0..n_layers {
+            let sd = l as f32 * 0.37;
+            b = b
+                .tensor(&format!("blk.{l}.attn_norm.weight"), &[hidden as u64], GgmlType::F32, ones(hidden))
+                .tensor(
+                    &format!("blk.{l}.attn_q.weight"),
+                    &[hidden as u64, q_dim as u64],
+                    GgmlType::F32,
+                    pat(hidden * q_dim, 2.0 + sd),
+                )
+                .tensor(
+                    &format!("blk.{l}.attn_k.weight"),
+                    &[hidden as u64, kv_dim as u64],
+                    GgmlType::F32,
+                    pat(hidden * kv_dim, 3.0 + sd),
+                )
+                .tensor(
+                    &format!("blk.{l}.attn_v.weight"),
+                    &[hidden as u64, kv_dim as u64],
+                    GgmlType::F32,
+                    pat(hidden * kv_dim, 4.0 + sd),
+                )
+                .tensor(
+                    &format!("blk.{l}.attn_output.weight"),
+                    &[q_dim as u64, hidden as u64],
+                    GgmlType::F32,
+                    pat(q_dim * hidden, 5.0 + sd),
+                )
+                .tensor(&format!("blk.{l}.ffn_norm.weight"), &[hidden as u64], GgmlType::F32, ones(hidden))
+                .tensor(
+                    &format!("blk.{l}.ffn_gate_inp.weight"),
+                    &[hidden as u64, n_experts as u64],
+                    GgmlType::F32,
+                    pat(hidden * n_experts, 6.0 + sd),
+                )
+                .tensor(
+                    &format!("blk.{l}.ffn_gate_exps.weight"),
+                    &[hidden as u64, n_ff as u64, n_experts as u64],
+                    GgmlType::F32,
+                    pat(hidden * n_ff * n_experts, 7.0 + sd),
+                )
+                .tensor(
+                    &format!("blk.{l}.ffn_up_exps.weight"),
+                    &[hidden as u64, n_ff as u64, n_experts as u64],
+                    GgmlType::F32,
+                    pat(hidden * n_ff * n_experts, 8.0 + sd),
+                )
+                .tensor(
+                    &format!("blk.{l}.ffn_down_exps.weight"),
+                    &[n_ff as u64, hidden as u64, n_experts as u64],
+                    GgmlType::F32,
+                    pat(n_ff * hidden * n_experts, 9.0 + sd),
+                );
+        }
+        let b = b.tensor("output_norm.weight", &[hidden as u64], GgmlType::F32, ones(hidden)).tensor(
+            "output.weight",
+            &[hidden as u64, vocab as u64],
+            GgmlType::F32,
+            pat(hidden * vocab, 10.0),
+        );
 
         let dir = std::env::temp_dir().join(format!("tllm-moe-resident-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2023,6 +2153,68 @@ mod tests {
                 }
             }
 
+            // GPU sampling: argmax / candidates computed on the device equal the CPU result on the
+            // same logits, and rows the reduction cannot serve fall back to the full row.
+            {
+                let sitem = |seq: u64, tokens: Vec<u32>, start_pos: usize| ForwardItem {
+                    seq,
+                    tokens,
+                    start_pos,
+                    block_table: vec![],
+                    need_logits: true,
+                    embed_overrides: vec![],
+                };
+                assert!(gpu.device_sampling(), "resident graph must offer device sampling");
+                let want = {
+                    cpu.forward(&[sitem(70, prompt.clone(), 0)]).unwrap();
+                    cpu.forward(&[sitem(70, vec![5], prompt.len())]).unwrap().remove(0)
+                };
+                let top = want.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                for seq in 71..75u64 {
+                    gpu.forward(&[sitem(seq, prompt.clone(), 0)]).unwrap();
+                }
+                let step = |seq| sitem(seq, vec![5], prompt.len());
+                // Greedy row: 4 bytes of payload, the argmax of the CPU logits.
+                let out = gpu.forward_step_sampled(&[step(71)], &[true], &[None]).unwrap();
+                let StepOutput::Logits(StepLogits::GreedyToken(t)) = &out[0] else { panic!("greedy row: {out:?}") };
+                assert!(want[*t as usize] >= top - 1e-3, "GPU argmax {t} is not the CPU argmax");
+                // Sampled row: candidates (vocab 16 < 64: the complete sorted row) match the CPU logits.
+                let sp = tllm_core::sampler::SamplingParams { temperature: 0.8, top_k: 5, ..Default::default() };
+                let ds = DeviceSampling::for_params(&sp, &mut tllm_core::sampler::Rng::new(5)).unwrap();
+                let out = gpu.forward_step_sampled(&[step(72)], &[false], &[Some(ds)]).unwrap();
+                let StepOutput::Candidates(c) = &out[0] else { panic!("sampled row: {out:?}") };
+                assert_eq!(c.ids.len(), vocab);
+                for (id, l) in c.ids.iter().zip(&c.logits) {
+                    assert!((want[*id as usize] - l).abs() < 1e-3, "candidate {id}: {l} vs {}", want[*id as usize]);
+                }
+                assert!(c.logits.windows(2).all(|w| w[0] >= w[1]), "candidates must be sorted best first");
+                assert!((c.max - top).abs() < 1e-3);
+                // The token sampled from the candidates is one the full-logits path may also draw.
+                let got = tllm_core::device_sample::sample_candidates(c, &ds, &mut tllm_core::sampler::Rng::new(9));
+                let top5: Vec<usize> = {
+                    let mut idx: Vec<usize> = (0..vocab).collect();
+                    idx.sort_by(|&a, &b| want[b].total_cmp(&want[a]));
+                    idx[..6].to_vec()
+                };
+                assert!(top5.contains(&(got.unwrap().token as usize)));
+                // A request the candidates cannot serve (more logprobs than candidates) and a row
+                // that needs penalties both come back as the full logits row.
+                let sp = tllm_core::sampler::SamplingParams { top_logprobs: 20, logprobs: true, ..Default::default() };
+                let ds_lp = DeviceSampling::for_params(&sp, &mut tllm_core::sampler::Rng::new(6)).unwrap();
+                let out = gpu.forward_step_sampled(&[step(73)], &[false], &[Some(ds_lp)]).unwrap();
+                let StepOutput::Logits(StepLogits::Full(row)) = &out[0] else { panic!("logprobs row: {out:?}") };
+                for (a, b) in row.iter().zip(&want) {
+                    assert!((a - b).abs() < 1e-3, "fallback logits differ: {a} vs {b}");
+                }
+                let sp = tllm_core::sampler::SamplingParams { repetition_penalty: 1.2, ..Default::default() };
+                assert!(DeviceSampling::for_params(&sp, &mut tllm_core::sampler::Rng::new(7)).is_none());
+                let out = gpu.forward_step_sampled(&[step(74)], &[false], &[None]).unwrap();
+                let StepOutput::Logits(StepLogits::Full(row)) = &out[0] else { panic!("penalty row: {out:?}") };
+                for (a, b) in row.iter().zip(&want) {
+                    assert!((a - b).abs() < 1e-3, "full-path logits differ: {a} vs {b}");
+                }
+            }
+
             // Model larger than VRAM: shrink the budget until only some experts (and then none)
             // are resident. The resident graph must stay on and split the MoE layer.
             let mut seen_partial = false;
@@ -2053,7 +2245,7 @@ mod tests {
                 for (a, b) in c[0].iter().zip(&g[0]) {
                     assert!((a - b).abs() < 1e-3, "split MoE (hot={min_hot}) prefill: cpu={a} gpu={b}");
                 }
-                for (pos, tok) in (prompt.len()..).zip([3u32, 9, 14]) {
+                for (pos, tok) in (prompt.len()..).zip([3u32, 9, 14, 5, 11, 2, 7, 13, 1, 8, 15, 6]) {
                     let c = cpu.forward(&[item(vec![tok], pos)]).unwrap();
                     let g = g2.forward(&[item(vec![tok], pos)]).unwrap();
                     for (a, b) in c[0].iter().zip(&g[0]) {
@@ -2065,6 +2257,18 @@ mod tests {
                     // Routed experts outside the initial VRAM set were copied into arena slots.
                     let a = g2.decoder.as_ref().unwrap().expert_arena_stats();
                     assert!(a.loads > 0 && a.bytes_loaded > 0, "expert arena never swapped an expert in: {a:?}");
+                }
+                // Next-layer prediction ran (3 layers: layers 0 and 1 predict their successor), is
+                // counted, and the GPU/CPU overlap happened whenever some expert had to run on the CPU.
+                let a = g2.decoder.as_ref().unwrap().expert_arena_stats();
+                assert!(a.pred_needed > 0, "no prediction was ever settled: {a:?}");
+                assert!(a.pred_hits > 0 && a.pred_hits <= a.pred_needed, "prediction hits out of range: {a:?}");
+                assert!(a.pred_prefetch > 0, "no read-ahead was started: {a:?}");
+                if min_hot > 0 {
+                    assert!(a.pred_loads >= a.pred_load_hits, "{a:?}");
+                    if a.cpu > 0 {
+                        assert!(a.overlapped > 0, "cold experts never overlapped with resident work: {a:?}");
+                    }
                 }
                 seen_partial |= min_hot > 0;
                 seen_none |= min_hot == 0;
