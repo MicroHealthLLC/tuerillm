@@ -472,11 +472,7 @@ impl Session {
                     let clean: String = why
                         .lines()
                         .map(|line| {
-                            ansi::parse_line(line, Default::default())
-                                .0
-                                .into_iter()
-                                .map(|(_, t)| t)
-                                .collect::<String>()
+                            ansi::parse_line(line, Default::default()).0.into_iter().map(|(_, t)| t).collect::<String>()
                         })
                         .collect::<Vec<_>>()
                         .join("\n");

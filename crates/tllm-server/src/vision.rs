@@ -591,7 +591,7 @@ fn zlib_decompress(zlib: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     }
     let cmf = zlib[0];
     let flg = zlib[1];
-    if (cmf & 0x0f) != 8 || ((cmf as u16 * 256 + flg as u16) % 31) != 0 {
+    if (cmf & 0x0f) != 8 || !(cmf as u16 * 256 + flg as u16).is_multiple_of(31) {
         return Err("invalid zlib header".into());
     }
     let start = if (flg & 0x20) != 0 { 6 } else { 2 };

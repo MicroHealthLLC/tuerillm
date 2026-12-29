@@ -594,7 +594,7 @@ mod tests {
                     let mut picked: Vec<u32> = Vec::new();
                     while picked.len() < top_k {
                         // Bias toward local experts so most pairs do work.
-                        let e = if rng.next() % 4 == 0 {
+                        let e = if rng.next().is_multiple_of(4) {
                             rng.next() % n_exp as u32
                         } else {
                             (exp_start as u32) + rng.next() % exp_cnt as u32

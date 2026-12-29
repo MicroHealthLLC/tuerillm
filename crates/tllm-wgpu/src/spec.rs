@@ -105,16 +105,9 @@ impl DraftWeight {
                 let x_b = (n_rows * self.n_in * 4) as u64;
                 let o_b = (n_rows * self.n_out * 4) as u64;
                 if x_b <= a.max_single_buf && o_b <= a.max_single_buf {
-                    return a.pipelines.matmul_packed(
-                        &a.device,
-                        &a.queue,
-                        self.ty,
-                        buf,
-                        x,
-                        self.n_in,
-                        self.n_out,
-                        n_rows,
-                    );
+                    return a
+                        .pipelines
+                        .matmul_packed(&a.device, &a.queue, self.ty, buf, x, self.n_in, self.n_out, n_rows);
                 }
             }
         }
@@ -760,13 +753,8 @@ impl DflashDrafter {
             }
             rms_norm(&mut x, &self.output_norm, c.eps);
             let lg = target.score_lm_head(accel, &x, 1)?;
-            let tok = lg
-                .iter()
-                .copied()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(i, _)| i as u32)
-                .unwrap_or(0);
+            let tok =
+                lg.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i as u32).unwrap_or(0);
             out.push(tok);
             if step + 1 < n_draft && (tok as usize) < vocab {
                 x = target.gather_raw_embeddings(&[tok])?;
@@ -845,13 +833,8 @@ impl DraftModelDrafter {
         let base_pos = tokens.len();
         for step in 0..max_draft {
             let Some(lg) = last_logits.take() else { break };
-            let tok = lg
-                .iter()
-                .copied()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(i, _)| i as u32)
-                .unwrap_or(0);
+            let tok =
+                lg.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i as u32).unwrap_or(0);
             if tok as usize >= target_vocab {
                 break;
             }
@@ -931,13 +914,7 @@ impl DesktopDrafter {
         }
     }
 
-    pub(crate) fn ingest_hidden(
-        &mut self,
-        seq: SeqId,
-        start_pos: usize,
-        m: usize,
-        taps: &[f32],
-    ) -> Result<()> {
+    pub(crate) fn ingest_hidden(&mut self, seq: SeqId, start_pos: usize, m: usize, taps: &[f32]) -> Result<()> {
         match self {
             Self::Dflash(d) => d.ingest_hidden(seq, start_pos, m, taps, None),
             Self::DraftModel(_) => Ok(()),
@@ -1142,12 +1119,7 @@ mod tests {
             .tensor("blk.0.attn_q.weight", &[hidden as u64, q_dim as u64], GgmlType::F32, pat(hidden * q_dim, 2.0))
             .tensor("blk.0.attn_k.weight", &[hidden as u64, kv_dim as u64], GgmlType::F32, pat(hidden * kv_dim, 3.0))
             .tensor("blk.0.attn_v.weight", &[hidden as u64, kv_dim as u64], GgmlType::F32, pat(hidden * kv_dim, 4.0))
-            .tensor(
-                "blk.0.attn_output.weight",
-                &[q_dim as u64, hidden as u64],
-                GgmlType::F32,
-                pat(q_dim * hidden, 5.0),
-            )
+            .tensor("blk.0.attn_output.weight", &[q_dim as u64, hidden as u64], GgmlType::F32, pat(q_dim * hidden, 5.0))
             .tensor("blk.0.attn_q_norm.weight", &[head_dim as u64], GgmlType::F32, ones(head_dim))
             .tensor("blk.0.attn_k_norm.weight", &[head_dim as u64], GgmlType::F32, ones(head_dim))
             .tensor(
@@ -1178,24 +1150,9 @@ mod tests {
                 GgmlType::F32,
                 pat(hidden * dyn_out, 12.0),
             )
-            .tensor(
-                "selector_hidden.weight",
-                &[hidden as u64, rank as u64],
-                GgmlType::F32,
-                pat(hidden * rank, 13.0),
-            )
-            .tensor(
-                "selector_predecessor.weight",
-                &[rank as u64, vocab as u64],
-                GgmlType::F32,
-                pat(rank * vocab, 14.0),
-            )
-            .tensor(
-                "selector_successor.weight",
-                &[rank as u64, vocab as u64],
-                GgmlType::F32,
-                pat(rank * vocab, 15.0),
-            );
+            .tensor("selector_hidden.weight", &[hidden as u64, rank as u64], GgmlType::F32, pat(hidden * rank, 13.0))
+            .tensor("selector_predecessor.weight", &[rank as u64, vocab as u64], GgmlType::F32, pat(rank * vocab, 14.0))
+            .tensor("selector_successor.weight", &[rank as u64, vocab as u64], GgmlType::F32, pat(rank * vocab, 15.0));
 
         let dir = std::env::temp_dir().join(format!("tllm-dflash2-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

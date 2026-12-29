@@ -47,7 +47,7 @@ fn bf16(x: f32) -> f32 {
 
 fn val(g: usize, i: usize, step: usize) -> f32 {
     let h = (i as u64 * 2_654_435_761 + g as u64 * 40_503 + step as u64 * 9_973) % 20_011;
-    if h % 97 == 0 {
+    if h.is_multiple_of(97) {
         -0.0
     } else {
         (h as f32 - 10_005.0) / 317.0
@@ -82,14 +82,14 @@ fn edge_val(g: usize, i: usize, step: usize) -> f32 {
                 0 => val(g, i, step) * 1e15,
                 1 => val(g, i, step) * 1e-15,
                 2 => {
-                    if (i + g) % 2 == 0 {
+                    if (i + g).is_multiple_of(2) {
                         0.0
                     } else {
                         -0.0
                     }
                 }
                 3 => {
-                    if i % 14 == 0 {
+                    if i.is_multiple_of(14) {
                         1.0
                     } else {
                         val(g, i, step) * 0.01

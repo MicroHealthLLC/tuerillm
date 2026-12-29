@@ -3125,7 +3125,8 @@ impl WgpuComputePipelines {
                 for row_start in (0..n_rows).step_by(row_chunk) {
                     let chunk_rows = (n_rows - row_start).min(row_chunk);
                     let x_slice = &x[row_start * n_in..(row_start + chunk_rows) * n_in];
-                    let part = self.dispatch_gemm_chunk(device, queue, gemm, w_buf, x_slice, n_in, n_out, chunk_rows)?;
+                    let part =
+                        self.dispatch_gemm_chunk(device, queue, gemm, w_buf, x_slice, n_in, n_out, chunk_rows)?;
                     out.extend_from_slice(&part);
                 }
                 return Ok(out);
@@ -3900,7 +3901,13 @@ mod tests {
         };
         let sext_i8 = |b: u32| -> f32 { (((b & 0xff) << 24) as i32 >> 24) as f32 };
         let sc_byte = |k: u32, s0: u32, s1: u32, s2: u32| -> u32 {
-            let w = if k < 4 { s0 } else if k < 8 { s1 } else { s2 };
+            let w = if k < 4 {
+                s0
+            } else if k < 8 {
+                s1
+            } else {
+                s2
+            };
             (w >> ((k & 3) * 8)) & 0xff
         };
 
@@ -3930,7 +3937,10 @@ mod tests {
                     (sc_byte(j, s0, s1, s2) & 63, sc_byte(j + 4, s0, s1, s2) & 63)
                 } else {
                     let qj4 = sc_byte(j + 4, s0, s1, s2);
-                    ((qj4 & 0x0f) | ((sc_byte(j - 4, s0, s1, s2) >> 6) << 4), (qj4 >> 4) | ((sc_byte(j, s0, s1, s2) >> 6) << 4))
+                    (
+                        (qj4 & 0x0f) | ((sc_byte(j - 4, s0, s1, s2) >> 6) << 4),
+                        (qj4 >> 4) | ((sc_byte(j, s0, s1, s2) >> 6) << 4),
+                    )
                 };
                 let (mut dq, mut sx) = (0.0f32, 0.0f32);
                 for i in 0..8usize {

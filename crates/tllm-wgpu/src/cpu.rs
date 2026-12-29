@@ -1986,8 +1986,8 @@ impl CpuGgufBackend {
                 let r_logits = router.matmul(&self.gguf, accel, inp, m, self.n_threads)?;
                 let mut out = vec![0.0f32; m * h];
 
-                let can_gpu_batch = gate_exps.is_some()
-                    && matches!(self.cfg.act_kind, ActKind::Silu | ActKind::GeluTanh);
+                let can_gpu_batch =
+                    gate_exps.is_some() && matches!(self.cfg.act_kind, ActKind::Silu | ActKind::GeluTanh);
                 let mut gpu_assigns: Vec<(usize, usize, f32)> = Vec::new();
                 let mut cpu_by_exp: std::collections::BTreeMap<usize, Vec<(usize, f32)>> =
                     std::collections::BTreeMap::new();
@@ -2043,25 +2043,11 @@ impl CpuGgufBackend {
                     for &(r, _) in &rows {
                         gx.extend_from_slice(&inp[r * h..(r + 1) * h]);
                     }
-                    let u = up_exps.matmul_expert(
-                        &self.gguf,
-                        accel,
-                        &self.expert_lru,
-                        exp_id,
-                        &gx,
-                        g_m,
-                        self.n_threads,
-                    )?;
+                    let u =
+                        up_exps.matmul_expert(&self.gguf, accel, &self.expert_lru, exp_id, &gx, g_m, self.n_threads)?;
                     let mid = if let Some(ge) = gate_exps {
-                        let g = ge.matmul_expert(
-                            &self.gguf,
-                            accel,
-                            &self.expert_lru,
-                            exp_id,
-                            &gx,
-                            g_m,
-                            self.n_threads,
-                        )?;
+                        let g =
+                            ge.matmul_expert(&self.gguf, accel, &self.expert_lru, exp_id, &gx, g_m, self.n_threads)?;
                         self.apply_gated_act(accel, &g, &u)?
                     } else {
                         let mut v = u;
@@ -2628,11 +2614,7 @@ impl Backend for CpuGgufBackend {
 
     fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
         let accel = CpuOnlyAccel;
-        let tap_layers: Vec<usize> = self
-            .drafter
-            .as_ref()
-            .map(|d| d.target_layers().to_vec())
-            .unwrap_or_default();
+        let tap_layers: Vec<usize> = self.drafter.as_ref().map(|d| d.target_layers().to_vec()).unwrap_or_default();
         if tap_layers.is_empty() {
             return self.forward_with_accel(items, &accel);
         }
@@ -2673,11 +2655,7 @@ impl Backend for CpuGgufBackend {
             need_logits: true,
             embed_overrides: vec![],
         };
-        let tap_layers: Vec<usize> = self
-            .drafter
-            .as_ref()
-            .map(|d| d.target_layers().to_vec())
-            .unwrap_or_default();
+        let tap_layers: Vec<usize> = self.drafter.as_ref().map(|d| d.target_layers().to_vec()).unwrap_or_default();
         let (rows, taps) = self.forward_one_with_opts(&item, &CpuOnlyAccel, true, &tap_layers)?;
         if let (Some(dr), Some(tbuf)) = (self.drafter.as_mut(), taps) {
             dr.ingest_hidden(seq, start_pos, tokens.len(), &tbuf)?;

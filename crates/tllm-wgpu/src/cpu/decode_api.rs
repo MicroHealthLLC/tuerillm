@@ -182,15 +182,7 @@ impl CpuGgufBackend {
                         inter: down.n_in,
                     }
                 }
-                FfnProj::Moe {
-                    router,
-                    router_bias,
-                    n_experts,
-                    gate_exps: Some(ge),
-                    up_exps,
-                    down_exps,
-                    shared,
-                } => {
+                FfnProj::Moe { router, router_bias, n_experts, gate_exps: Some(ge), up_exps, down_exps, shared } => {
                     let n_exp = (*n_experts).max(1);
                     if n_exp > 1024 {
                         return None;
@@ -260,12 +252,7 @@ impl CpuGgufBackend {
 
     /// Prepare a GPU-resident batch of `m >= 1` tokens on the host: embedding rows (+ scale /
     /// embedding norm), RoPE tables, and a KV cache consistent with `start_pos` (rolled back if needed).
-    pub(crate) fn decode_begin_batch(
-        &mut self,
-        seq: SeqId,
-        tokens: &[u32],
-        start_pos: usize,
-    ) -> Result<DecodeBegin> {
+    pub(crate) fn decode_begin_batch(&mut self, seq: SeqId, tokens: &[u32], start_pos: usize) -> Result<DecodeBegin> {
         let m = tokens.len();
         if m == 0 {
             bail!("decode_begin_batch: empty tokens");
@@ -352,7 +339,8 @@ impl CpuGgufBackend {
             }
             let span = n_tokens * d;
             cache.k[il][start_pos * d..(start_pos + n_tokens) * d].copy_from_slice(&kv_rows[off..off + span]);
-            cache.v[il][start_pos * d..(start_pos + n_tokens) * d].copy_from_slice(&kv_rows[off + span..off + 2 * span]);
+            cache.v[il][start_pos * d..(start_pos + n_tokens) * d]
+                .copy_from_slice(&kv_rows[off + span..off + 2 * span]);
             off += 2 * span;
         }
         if !conv_rows.is_empty() {

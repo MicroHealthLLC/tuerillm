@@ -2569,7 +2569,7 @@ impl Kernels {
         }
         if m == 1 {
             if let Some(act) = x_act {
-                if n_in % 32 == 0 {
+                if n_in.is_multiple_of(32) {
                     match ty {
                         Q8_0 => {
                             if self.gemv_q8_0_v4(y, w, act, 1, n_in, n_out)? {
@@ -2585,9 +2585,9 @@ impl Kernels {
                             }
                             return self.gemv_mxfp4_dp4a(y, w, act, n_in, n_out);
                         }
-                        Q4K if n_in % 256 == 0 => return self.gemv_q4_k_dp4a(y, w, act, n_in, n_out),
-                        Q5K if n_in % 256 == 0 => return self.gemv_q5_k_dp4a(y, w, act, n_in, n_out),
-                        Q6K if n_in % 256 == 0 => return self.gemv_q6_k_dp4a(y, w, act, n_in, n_out),
+                        Q4K if n_in.is_multiple_of(256) => return self.gemv_q4_k_dp4a(y, w, act, n_in, n_out),
+                        Q5K if n_in.is_multiple_of(256) => return self.gemv_q5_k_dp4a(y, w, act, n_in, n_out),
+                        Q6K if n_in.is_multiple_of(256) => return self.gemv_q6_k_dp4a(y, w, act, n_in, n_out),
                         _ => {}
                     }
                 }
@@ -2710,7 +2710,7 @@ impl Kernels {
             return Ok(());
         }
 
-        if ty == Q8_0 && n_in % 32 == 0 && m <= 32 {
+        if ty == Q8_0 && n_in.is_multiple_of(32) && m <= 32 {
             return self.gemm_q8_0(y, w, x, m, n_in, n_out);
         }
         if ty == BF16 {

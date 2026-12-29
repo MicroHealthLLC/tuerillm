@@ -70,12 +70,12 @@ fn quantize_host_if_isq(
     isq: IsqMode,
 ) -> Result<Option<(GgmlType, Vec<u8>)>> {
     let can_isq =
-        isq != IsqMode::None && matches!(ty, GgmlType::F32 | GgmlType::BF16 | GgmlType::F16) && n_in % 32 == 0;
+        isq != IsqMode::None && matches!(ty, GgmlType::F32 | GgmlType::BF16 | GgmlType::F16) && n_in.is_multiple_of(32);
     if !can_isq {
         return Ok(None);
     }
     let row_src = ty.bytes_for(n_in as u64);
-    let effective_isq = if isq == IsqMode::Q4K && n_in % 256 != 0 { IsqMode::Q4_0 } else { isq };
+    let effective_isq = if isq == IsqMode::Q4K && !n_in.is_multiple_of(256) { IsqMode::Q4_0 } else { isq };
     let target_ty = match effective_isq {
         IsqMode::Q8_0 => GgmlType::Q8_0,
         IsqMode::Q4K => GgmlType::Q4K,
@@ -403,8 +403,9 @@ impl QuantWeight {
     /// True if `m == 1` matmul uses the `ActQ8` `dp4a` fast path when `x_act` is supplied.
     #[inline]
     pub fn uses_dp4a(&self) -> bool {
-        (self.n_in % 32 == 0 && matches!(self.ty, GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::MXFP4))
-            || (self.n_in % 256 == 0 && matches!(self.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K))
+        (self.n_in.is_multiple_of(32)
+            && matches!(self.ty, GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::MXFP4))
+            || (self.n_in.is_multiple_of(256) && matches!(self.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K))
     }
 }
 

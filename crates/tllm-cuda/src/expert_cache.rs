@@ -159,10 +159,11 @@ impl PackedExpertHost {
             bail!("{name}: byte size {} != {} * {n_exp}", raw.len(), src_per_exp);
         }
 
-        let can_isq =
-            isq != IsqMode::None && matches!(t.ty, GgmlType::F32 | GgmlType::BF16 | GgmlType::F16) && n_in % 32 == 0;
+        let can_isq = isq != IsqMode::None
+            && matches!(t.ty, GgmlType::F32 | GgmlType::BF16 | GgmlType::F16)
+            && n_in.is_multiple_of(32);
         if can_isq {
-            let eff = if isq == IsqMode::Q4K && n_in % 256 != 0 { IsqMode::Q4_0 } else { isq };
+            let eff = if isq == IsqMode::Q4K && !n_in.is_multiple_of(256) { IsqMode::Q4_0 } else { isq };
             let target_ty = match eff {
                 IsqMode::Q8_0 => GgmlType::Q8_0,
                 IsqMode::Q4K => GgmlType::Q4K,

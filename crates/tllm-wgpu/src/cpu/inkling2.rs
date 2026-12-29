@@ -154,7 +154,11 @@ impl Inkling2Model {
                 attn_v_inp_norm,
                 attn_k_conv_proj,
                 attn_v_conv_proj,
-                attn_res_query: if i > 0 { Some(load_f32_vec(gguf, &format!("{p}.attn_res_query.weight"))?) } else { None },
+                attn_res_query: if i > 0 {
+                    Some(load_f32_vec(gguf, &format!("{p}.attn_res_query.weight"))?)
+                } else {
+                    None
+                },
                 ffn_res_query: load_f32_vec(gguf, &format!("{p}.ffn_res_query.weight"))?,
                 ffn_norm: load_f32_vec(gguf, &format!("{p}.ffn_norm.weight"))?,
                 router: HostWeight::load(gguf, &format!("{p}.ffn_gate_inp.weight"), plan)?,
@@ -250,7 +254,14 @@ fn rms_norm_unit(x: &[f32], m: usize, dim: usize, eps: f32) -> Vec<f32> {
 
 /// Per-row L2 clip: optionally multiplies by `scale` (`[n_heads * vec_dim]`, broadcast over tokens),
 /// then scales each `[vec_dim]` row so its L2 norm is at most `threshold`.
-fn l2_clip_heads(data: &mut [f32], scale: Option<&[f32]>, n_tokens: usize, n_heads: usize, vec_dim: usize, threshold: f32) {
+fn l2_clip_heads(
+    data: &mut [f32],
+    scale: Option<&[f32]>,
+    n_tokens: usize,
+    n_heads: usize,
+    vec_dim: usize,
+    threshold: f32,
+) {
     let head_stride = n_heads * vec_dim;
     for t in 0..n_tokens {
         for h in 0..n_heads {
@@ -275,7 +286,14 @@ fn l2_clip_heads(data: &mut [f32], scale: Option<&[f32]>, n_tokens: usize, n_hea
 /// Depth-attention mix (`inkling2.cpp::mix`): computes RMS-normalized states `[norm(blocks[..]), norm(cur)]`,
 /// scores them against `n_queries` learned queries (`[n_queries * hidden]`), applies softmax with
 /// `1 / sqrt(hidden)`, and returns `n_queries` mixed `[m, hidden]` tensors.
-fn inkling2_mix(blocks: &[Vec<f32>], cur: &[f32], query: &[f32], n_queries: usize, m: usize, h: usize) -> Vec<Vec<f32>> {
+fn inkling2_mix(
+    blocks: &[Vec<f32>],
+    cur: &[f32],
+    query: &[f32],
+    n_queries: usize,
+    m: usize,
+    h: usize,
+) -> Vec<Vec<f32>> {
     // States order: [norm(blocks[last]), ..., norm(blocks[0]), norm(cur)]
     let n_states = blocks.len() + 1;
     let mut norm_states: Vec<Vec<f32>> = Vec::with_capacity(n_states);
@@ -419,10 +437,7 @@ impl CpuGgufBackend {
 
         // Ensure KV cache + recurrent conv state for all `n_slots`.
         let n_slots = ink.n_slots;
-        let cache = self
-            .kv_caches
-            .entry(it.seq)
-            .or_insert_with(|| SeqState::new(n_slots, &self.initial_recurrent));
+        let cache = self.kv_caches.entry(it.seq).or_insert_with(|| SeqState::new(n_slots, &self.initial_recurrent));
         if cache.len > it.start_pos {
             cache.truncate(it.start_pos, &self.kv_dims, true, &self.initial_recurrent);
         }
@@ -442,11 +457,41 @@ impl CpuGgufBackend {
 
         if !is_loop {
             for il in 0..n_phys {
-                cur = self.run_inkling2_layer(it.seq, it.start_pos, il, il, &cur, &mut blocks, None, None, &tau, accel, t_n, hd, n_conv, past_len)?;
+                cur = self.run_inkling2_layer(
+                    it.seq,
+                    it.start_pos,
+                    il,
+                    il,
+                    &cur,
+                    &mut blocks,
+                    None,
+                    None,
+                    &tau,
+                    accel,
+                    t_n,
+                    hd,
+                    n_conv,
+                    past_len,
+                )?;
             }
         } else {
             for il in 0..core_start {
-                cur = self.run_inkling2_layer(it.seq, it.start_pos, il, il, &cur, &mut blocks, None, None, &tau, accel, t_n, hd, n_conv, past_len)?;
+                cur = self.run_inkling2_layer(
+                    it.seq,
+                    it.start_pos,
+                    il,
+                    il,
+                    &cur,
+                    &mut blocks,
+                    None,
+                    None,
+                    &tau,
+                    accel,
+                    t_n,
+                    hd,
+                    n_conv,
+                    past_len,
+                )?;
             }
             let prelude = cur.clone();
             let prelude_blocks = blocks.clone();
@@ -460,21 +505,67 @@ impl CpuGgufBackend {
                     blocks = prelude_blocks.clone();
                 }
                 for ip in core_start..core_end {
-                    let slot = if pass == 0 { ip } else { n_phys + (pass - 1) * (core_end - core_start) + (ip - core_start) };
+                    let slot =
+                        if pass == 0 { ip } else { n_phys + (pass - 1) * (core_end - core_start) + (ip - core_start) };
                     if pass == 0 {
-                        cur = self.run_inkling2_layer(it.seq, it.start_pos, slot, ip, &cur, &mut blocks, None, None, &tau, accel, t_n, hd, n_conv, past_len)?;
+                        cur = self.run_inkling2_layer(
+                            it.seq,
+                            it.start_pos,
+                            slot,
+                            ip,
+                            &cur,
+                            &mut blocks,
+                            None,
+                            None,
+                            &tau,
+                            accel,
+                            t_n,
+                            hd,
+                            n_conv,
+                            past_len,
+                        )?;
                     } else {
                         let loop_idx = ip - core_start;
                         let msgs = {
                             let ink = self.inkling2.as_ref().unwrap();
                             inkling2_mix(&bank, &bank_out, &ink.loop_layers[loop_idx].msg_query, 4, t_n, h)
                         };
-                        cur = self.run_inkling2_layer(it.seq, it.start_pos, slot, ip, &cur, &mut blocks, Some(&msgs), Some(loop_idx), &tau, accel, t_n, hd, n_conv, past_len)?;
+                        cur = self.run_inkling2_layer(
+                            it.seq,
+                            it.start_pos,
+                            slot,
+                            ip,
+                            &cur,
+                            &mut blocks,
+                            Some(&msgs),
+                            Some(loop_idx),
+                            &tau,
+                            accel,
+                            t_n,
+                            hd,
+                            n_conv,
+                            past_len,
+                        )?;
                     }
                 }
             }
             for il in core_end..n_phys {
-                cur = self.run_inkling2_layer(it.seq, it.start_pos, il, il, &cur, &mut blocks, None, None, &tau, accel, t_n, hd, n_conv, past_len)?;
+                cur = self.run_inkling2_layer(
+                    it.seq,
+                    it.start_pos,
+                    il,
+                    il,
+                    &cur,
+                    &mut blocks,
+                    None,
+                    None,
+                    &tau,
+                    accel,
+                    t_n,
+                    hd,
+                    n_conv,
+                    past_len,
+                )?;
             }
         }
 
@@ -495,10 +586,7 @@ impl CpuGgufBackend {
         let padded_vocab = self.cfg.vocab;
         let unpadded_vocab = self.cfg.vocab_unpadded;
         let flat_logits = self.score_lm_head(accel, rows_in, n_logit_rows)?;
-        let out_rows = flat_logits
-            .chunks_exact(padded_vocab)
-            .map(|row| row[..unpadded_vocab].to_vec())
-            .collect();
+        let out_rows = flat_logits.chunks_exact(padded_vocab).map(|row| row[..unpadded_vocab].to_vec()).collect();
         Ok((out_rows, None))
     }
 
@@ -562,13 +650,8 @@ impl CpuGgufBackend {
         let rel_clip = self.cfg.relative_clip;
 
         // Pull out this slot's recurrent conv buffer temporarily to satisfy borrow checker cleanly.
-        let mut conv_state = self
-            .kv_caches
-            .get_mut(&seq)
-            .unwrap()
-            .recurrent[slot]
-            .take()
-            .context("missing inkling2 conv state")?;
+        let mut conv_state =
+            self.kv_caches.get_mut(&seq).unwrap().recurrent[slot].take().context("missing inkling2 conv state")?;
 
         let (is_swa, n_qh, n_kvh, n_extent, top_k) = {
             let l = &self.inkling2.as_ref().unwrap().phys_layers[ip];
@@ -849,15 +932,8 @@ impl CpuGgufBackend {
                         dst[i] = act * uv;
                     }
                 }
-                let dn = l.down_exps.matmul_expert(
-                    &self.gguf,
-                    accel,
-                    &self.expert_lru,
-                    exp_id,
-                    &mid,
-                    gm,
-                    self.n_threads,
-                )?;
+                let dn =
+                    l.down_exps.matmul_expert(&self.gguf, accel, &self.expert_lru, exp_id, &mid, gm, self.n_threads)?;
                 for (gi, &(r, w)) in rows.iter().enumerate() {
                     let dst = &mut out[r * h..(r + 1) * h];
                     let src = &dn[gi * h..(gi + 1) * h];
@@ -1020,7 +1096,12 @@ mod tests {
             .kv("inkling2_loop.loop.end", Value::U32(2))
             .kv("inkling2_loop.loop.count", Value::U32(2))
             .kv("inkling2_loop.loop.gate_rank", Value::U32(rank as u32))
-            .tensor("token_embd.weight", &[hidden as u64, vocab_pad as u64], GgmlType::F32, f32b(hidden * vocab_pad, 1.0))
+            .tensor(
+                "token_embd.weight",
+                &[hidden as u64, vocab_pad as u64],
+                GgmlType::F32,
+                f32b(hidden * vocab_pad, 1.0),
+            )
             .tensor("token_embd_norm.weight", &[hidden as u64], GgmlType::F32, ones(hidden))
             .tensor("output_res_query.weight", &[hidden as u64], GgmlType::F32, f32b(hidden, 2.0))
             .tensor("output_norm.weight", &[hidden as u64], GgmlType::F32, ones(hidden))
@@ -1031,23 +1112,98 @@ mod tests {
             let s = (i + 1) as f32 * 10.0;
             let ext = if swa { n_swa } else { n_rel_ext };
             b = b
-                .tensor(&format!("{p}.attn_q.weight"), &[hidden as u64, q_dim as u64], GgmlType::F32, f32b(hidden * q_dim, s + 1.0))
-                .tensor(&format!("{p}.attn_k.weight"), &[hidden as u64, kv_dim as u64], GgmlType::F32, f32b(hidden * kv_dim, s + 2.0))
-                .tensor(&format!("{p}.attn_v.weight"), &[hidden as u64, kv_dim as u64], GgmlType::F32, f32b(hidden * kv_dim, s + 3.0))
-                .tensor(&format!("{p}.attn_output.weight"), &[q_dim as u64, hidden as u64], GgmlType::F32, f32b(q_dim * hidden, s + 4.0))
-                .tensor(&format!("{p}.attn_gate.weight"), &[hidden as u64, q_dim as u64], GgmlType::F32, f32b(hidden * q_dim, s + 5.0))
-                .tensor(&format!("{p}.attn_q_clip.weight"), &[head_dim as u64, n_head as u64], GgmlType::F32, ones(q_dim))
-                .tensor(&format!("{p}.attn_sink_proj.weight"), &[hidden as u64, n_head as u64], GgmlType::F32, f32b(hidden * n_head, s + 6.0))
-                .tensor(&format!("{p}.attn_rel.weight"), &[hidden as u64, (n_rel * n_head) as u64], GgmlType::F32, f32b(hidden * n_rel * n_head, s + 7.0))
-                .tensor(&format!("{p}.attn_rel_bias.weight"), &[n_rel as u64, ext as u64], GgmlType::F32, f32b(n_rel * ext, s + 8.0))
-                .tensor(&format!("{p}.attn_rel_clip.weight"), &[n_rel as u64, n_head as u64], GgmlType::F32, ones(n_rel * n_head))
-                .tensor(&format!("{p}.attn_k_conv.weight"), &[n_conv as u64, kv_dim as u64], GgmlType::F32, f32b(n_conv * kv_dim, s + 9.0))
-                .tensor(&format!("{p}.attn_v_conv.weight"), &[n_conv as u64, kv_dim as u64], GgmlType::F32, f32b(n_conv * kv_dim, s + 10.0))
-                .tensor(&format!("{p}.attn_post_conv.weight"), &[n_conv as u64, hidden as u64], GgmlType::F32, f32b(n_conv * hidden, s + 11.0))
-                .tensor(&format!("{p}.ffn_post_conv.weight"), &[n_conv as u64, hidden as u64], GgmlType::F32, f32b(n_conv * hidden, s + 12.0))
+                .tensor(
+                    &format!("{p}.attn_q.weight"),
+                    &[hidden as u64, q_dim as u64],
+                    GgmlType::F32,
+                    f32b(hidden * q_dim, s + 1.0),
+                )
+                .tensor(
+                    &format!("{p}.attn_k.weight"),
+                    &[hidden as u64, kv_dim as u64],
+                    GgmlType::F32,
+                    f32b(hidden * kv_dim, s + 2.0),
+                )
+                .tensor(
+                    &format!("{p}.attn_v.weight"),
+                    &[hidden as u64, kv_dim as u64],
+                    GgmlType::F32,
+                    f32b(hidden * kv_dim, s + 3.0),
+                )
+                .tensor(
+                    &format!("{p}.attn_output.weight"),
+                    &[q_dim as u64, hidden as u64],
+                    GgmlType::F32,
+                    f32b(q_dim * hidden, s + 4.0),
+                )
+                .tensor(
+                    &format!("{p}.attn_gate.weight"),
+                    &[hidden as u64, q_dim as u64],
+                    GgmlType::F32,
+                    f32b(hidden * q_dim, s + 5.0),
+                )
+                .tensor(
+                    &format!("{p}.attn_q_clip.weight"),
+                    &[head_dim as u64, n_head as u64],
+                    GgmlType::F32,
+                    ones(q_dim),
+                )
+                .tensor(
+                    &format!("{p}.attn_sink_proj.weight"),
+                    &[hidden as u64, n_head as u64],
+                    GgmlType::F32,
+                    f32b(hidden * n_head, s + 6.0),
+                )
+                .tensor(
+                    &format!("{p}.attn_rel.weight"),
+                    &[hidden as u64, (n_rel * n_head) as u64],
+                    GgmlType::F32,
+                    f32b(hidden * n_rel * n_head, s + 7.0),
+                )
+                .tensor(
+                    &format!("{p}.attn_rel_bias.weight"),
+                    &[n_rel as u64, ext as u64],
+                    GgmlType::F32,
+                    f32b(n_rel * ext, s + 8.0),
+                )
+                .tensor(
+                    &format!("{p}.attn_rel_clip.weight"),
+                    &[n_rel as u64, n_head as u64],
+                    GgmlType::F32,
+                    ones(n_rel * n_head),
+                )
+                .tensor(
+                    &format!("{p}.attn_k_conv.weight"),
+                    &[n_conv as u64, kv_dim as u64],
+                    GgmlType::F32,
+                    f32b(n_conv * kv_dim, s + 9.0),
+                )
+                .tensor(
+                    &format!("{p}.attn_v_conv.weight"),
+                    &[n_conv as u64, kv_dim as u64],
+                    GgmlType::F32,
+                    f32b(n_conv * kv_dim, s + 10.0),
+                )
+                .tensor(
+                    &format!("{p}.attn_post_conv.weight"),
+                    &[n_conv as u64, hidden as u64],
+                    GgmlType::F32,
+                    f32b(n_conv * hidden, s + 11.0),
+                )
+                .tensor(
+                    &format!("{p}.ffn_post_conv.weight"),
+                    &[n_conv as u64, hidden as u64],
+                    GgmlType::F32,
+                    f32b(n_conv * hidden, s + 12.0),
+                )
                 .tensor(&format!("{p}.ffn_res_query.weight"), &[hidden as u64], GgmlType::F32, f32b(hidden, s + 13.0))
                 .tensor(&format!("{p}.ffn_norm.weight"), &[hidden as u64], GgmlType::F32, ones(hidden))
-                .tensor(&format!("{p}.ffn_gate_inp.weight"), &[hidden as u64, n_experts as u64], GgmlType::F32, f32b(hidden * n_experts, s + 14.0))
+                .tensor(
+                    &format!("{p}.ffn_gate_inp.weight"),
+                    &[hidden as u64, n_experts as u64],
+                    GgmlType::F32,
+                    f32b(hidden * n_experts, s + 14.0),
+                )
                 // Mix Q2_0 (ggml type 42!) and IQ3_S (ggml type 21!) directly inside MoE experts!
                 .tensor(
                     &format!("{p}.ffn_gate_up_exps.weight"),
@@ -1068,21 +1224,56 @@ mod tests {
                     .tensor(&format!("{p}.attn_q_inp_norm.weight"), &[hidden as u64], GgmlType::F32, ones(hidden))
                     .tensor(&format!("{p}.attn_k_inp_norm.weight"), &[hidden as u64], GgmlType::F32, ones(hidden))
                     .tensor(&format!("{p}.attn_v_inp_norm.weight"), &[hidden as u64], GgmlType::F32, ones(hidden))
-                    .tensor(&format!("{p}.attn_k_conv_proj.weight"), &[hidden as u64, (n_conv * n_head_kv) as u64], GgmlType::F32, f32b(hidden * n_conv * n_head_kv, s + 15.0))
-                    .tensor(&format!("{p}.attn_v_conv_proj.weight"), &[hidden as u64, (n_conv * n_head_kv) as u64], GgmlType::F32, f32b(hidden * n_conv * n_head_kv, s + 16.0));
+                    .tensor(
+                        &format!("{p}.attn_k_conv_proj.weight"),
+                        &[hidden as u64, (n_conv * n_head_kv) as u64],
+                        GgmlType::F32,
+                        f32b(hidden * n_conv * n_head_kv, s + 15.0),
+                    )
+                    .tensor(
+                        &format!("{p}.attn_v_conv_proj.weight"),
+                        &[hidden as u64, (n_conv * n_head_kv) as u64],
+                        GgmlType::F32,
+                        f32b(hidden * n_conv * n_head_kv, s + 16.0),
+                    );
             }
             if i > 0 {
                 let nq = if swa { 1 } else { 3 };
-                b = b.tensor(&format!("{p}.attn_res_query.weight"), &[hidden as u64, nq as u64], GgmlType::F32, f32b(hidden * nq, s + 17.0));
+                b = b.tensor(
+                    &format!("{p}.attn_res_query.weight"),
+                    &[hidden as u64, nq as u64],
+                    GgmlType::F32,
+                    f32b(hidden * nq, s + 17.0),
+                );
             }
             if i == 1 {
-                b = b.tensor(&format!("{p}.loop_msg_query.weight"), &[hidden as u64, 4], GgmlType::F32, f32b(hidden * 4, s + 18.0));
+                b = b.tensor(
+                    &format!("{p}.loop_msg_query.weight"),
+                    &[hidden as u64, 4],
+                    GgmlType::F32,
+                    f32b(hidden * 4, s + 18.0),
+                );
                 for (ci, cn) in ["q", "k", "v", "ffn"].iter().enumerate() {
                     let cs = s + 20.0 + ci as f32 * 3.0;
                     b = b
-                        .tensor(&format!("{p}.loop_{cn}_ctrl_down.weight"), &[(2 * hidden) as u64, rank as u64], GgmlType::F32, f32b(2 * hidden * rank, cs))
-                        .tensor(&format!("{p}.loop_{cn}_ctrl_gain.weight"), &[rank as u64, hidden as u64], GgmlType::F32, f32b(rank * hidden, cs + 1.0))
-                        .tensor(&format!("{p}.loop_{cn}_ctrl_forget.weight"), &[rank as u64, hidden as u64], GgmlType::F32, f32b(rank * hidden, cs + 2.0));
+                        .tensor(
+                            &format!("{p}.loop_{cn}_ctrl_down.weight"),
+                            &[(2 * hidden) as u64, rank as u64],
+                            GgmlType::F32,
+                            f32b(2 * hidden * rank, cs),
+                        )
+                        .tensor(
+                            &format!("{p}.loop_{cn}_ctrl_gain.weight"),
+                            &[rank as u64, hidden as u64],
+                            GgmlType::F32,
+                            f32b(rank * hidden, cs + 1.0),
+                        )
+                        .tensor(
+                            &format!("{p}.loop_{cn}_ctrl_forget.weight"),
+                            &[rank as u64, hidden as u64],
+                            GgmlType::F32,
+                            f32b(rank * hidden, cs + 2.0),
+                        );
                 }
             }
         }
@@ -1132,8 +1323,26 @@ mod tests {
 
         // Snapshot rollback via `truncate_seq` must reproduce the exact same logits when re-decoded!
         be.truncate_seq(2, 3);
-        let _ = be.forward(&[ForwardItem { seq: 2, tokens: vec![prompt[3]], start_pos: 3, block_table: vec![], need_logits: false, embed_overrides: vec![] }]).unwrap();
-        let after_trunc = be.forward(&[ForwardItem { seq: 2, tokens: vec![prompt[4]], start_pos: 4, block_table: vec![], need_logits: true, embed_overrides: vec![] }]).unwrap();
+        let _ = be
+            .forward(&[ForwardItem {
+                seq: 2,
+                tokens: vec![prompt[3]],
+                start_pos: 3,
+                block_table: vec![],
+                need_logits: false,
+                embed_overrides: vec![],
+            }])
+            .unwrap();
+        let after_trunc = be
+            .forward(&[ForwardItem {
+                seq: 2,
+                tokens: vec![prompt[4]],
+                start_pos: 4,
+                block_table: vec![],
+                need_logits: true,
+                embed_overrides: vec![],
+            }])
+            .unwrap();
         for (a, b) in full[0].iter().zip(&after_trunc[0]) {
             assert!((a - b).abs() < 1e-4, "inkling2_loop truncate rollback mismatch: {a} vs {b}");
         }

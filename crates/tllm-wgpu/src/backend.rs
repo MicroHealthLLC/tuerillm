@@ -278,11 +278,9 @@ impl ComputeAccel for WgpuAccel {
         if !self.enabled || assignments.is_empty() {
             return Ok(false);
         }
-        let (Some(gb), Some(ub), Some(db)) = (
-            self.expert_banks.get(gate_name),
-            self.expert_banks.get(up_name),
-            self.expert_banks.get(down_name),
-        ) else {
+        let (Some(gb), Some(ub), Some(db)) =
+            (self.expert_banks.get(gate_name), self.expert_banks.get(up_name), self.expert_banks.get(down_name))
+        else {
             return Ok(false);
         };
         let (Some(gp), Some(up_p), Some(dp)) = (
@@ -328,45 +326,46 @@ impl ComputeAccel for WgpuAccel {
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("moe_batch") });
 
         // Helper to prepare grouped job buffers per chunk for one expert bank.
-        let build_chunk_dispatches = |bank: &GpuExpertBank, mode_down: bool| -> Vec<(usize, wgpu::Buffer, wgpu::Buffer, u32, u32, u32)> {
-            let mut per_chunk: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); bank.chunks.len()];
-            for (slot, &(tok_r, exp_id, _)) in assignments.iter().enumerate() {
-                let ci = exp_id / bank.experts_per_chunk;
-                let le = exp_id % bank.experts_per_chunk;
-                let xr = if mode_down { slot } else { tok_r };
-                per_chunk[ci].push((le, xr, slot));
-            }
-            let (gx, gy) = tiled_workgroups(bank.n_out as u32, max_wg);
-            let mut out_d = Vec::new();
-            for (ci, items) in per_chunk.into_iter().enumerate() {
-                if items.is_empty() {
-                    continue;
+        let build_chunk_dispatches =
+            |bank: &GpuExpertBank, mode_down: bool| -> Vec<(usize, wgpu::Buffer, wgpu::Buffer, u32, u32, u32)> {
+                let mut per_chunk: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); bank.chunks.len()];
+                for (slot, &(tok_r, exp_id, _)) in assignments.iter().enumerate() {
+                    let ci = exp_id / bank.experts_per_chunk;
+                    let le = exp_id % bank.experts_per_chunk;
+                    let xr = if mode_down { slot } else { tok_r };
+                    per_chunk[ci].push((le, xr, slot));
                 }
-                let (jobs, n_groups) = pack_grouped_moe_jobs(&items);
-                let prm = MulMatIdParams {
-                    n_in: bank.n_in as u32,
-                    n_out: bank.n_out as u32,
-                    n_groups: n_groups as u32,
-                    out_tile_x: gx,
-                    exp_stride_bytes: bank.exp_stride_bytes as u32,
-                    _p1: 0,
-                    _p2: 0,
-                    _p3: 0,
-                };
-                let p_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("moe_prm"),
-                    contents: bytemuck::bytes_of(&prm),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
-                let j_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("moe_jobs"),
-                    contents: bytemuck::cast_slice(&jobs),
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
-                out_d.push((ci, p_buf, j_buf, gx, gy, n_groups as u32));
-            }
-            out_d
-        };
+                let (gx, gy) = tiled_workgroups(bank.n_out as u32, max_wg);
+                let mut out_d = Vec::new();
+                for (ci, items) in per_chunk.into_iter().enumerate() {
+                    if items.is_empty() {
+                        continue;
+                    }
+                    let (jobs, n_groups) = pack_grouped_moe_jobs(&items);
+                    let prm = MulMatIdParams {
+                        n_in: bank.n_in as u32,
+                        n_out: bank.n_out as u32,
+                        n_groups: n_groups as u32,
+                        out_tile_x: gx,
+                        exp_stride_bytes: bank.exp_stride_bytes as u32,
+                        _p1: 0,
+                        _p2: 0,
+                        _p3: 0,
+                    };
+                    let p_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("moe_prm"),
+                        contents: bytemuck::bytes_of(&prm),
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    });
+                    let j_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("moe_jobs"),
+                        contents: bytemuck::cast_slice(&jobs),
+                        usage: wgpu::BufferUsages::STORAGE,
+                    });
+                    out_d.push((ci, p_buf, j_buf, gx, gy, n_groups as u32));
+                }
+                out_d
+            };
 
         let gate_dispatches = build_chunk_dispatches(gb, false);
         let up_dispatches = build_chunk_dispatches(ub, false);
@@ -531,10 +530,8 @@ impl ComputeAccel for WgpuAccel {
         if !self.enabled || n_tokens < 4 || hd > 256 || n_qh > self.pipelines.max_workgroups_per_dim as usize {
             return Ok(None);
         }
-        let kv_bytes = ((start_pos + n_tokens) as u64)
-            .saturating_mul(n_kvh as u64)
-            .saturating_mul(hd as u64)
-            .saturating_mul(4);
+        let kv_bytes =
+            ((start_pos + n_tokens) as u64).saturating_mul(n_kvh as u64).saturating_mul(hd as u64).saturating_mul(4);
         let q_bytes = (q.len() as u64).saturating_mul(4);
         if kv_bytes > self.max_single_buf || q_bytes > self.max_single_buf {
             return Ok(None);
@@ -630,7 +627,8 @@ impl WgpuBackend {
                         let exp_bytes = t.ty.bytes_for(n_in as u64) * n_out;
                         for e in 0..vram_exps {
                             let s = e * exp_bytes;
-                            let buf = upload_packed_weight(&device, &format!("{}#e{e}", t.name), &full[s..s + exp_bytes]);
+                            let buf =
+                                upload_packed_weight(&device, &format!("{}#e{e}", t.name), &full[s..s + exp_bytes]);
                             experts_fallback.insert((t.name.clone(), e), GpuWeightBuffer::single(t.ty, buf, n_out));
                         }
                     }
@@ -740,16 +738,8 @@ impl WgpuBackend {
         self.inner.free_seq(seq);
     }
 
-    fn run_item(
-        &mut self,
-        it: &ForwardItem,
-        all_logits: bool,
-    ) -> Result<Vec<Vec<f32>>> {
-        let tap_layers: Vec<usize> = self
-            .drafter
-            .as_ref()
-            .map(|d| d.target_layers().to_vec())
-            .unwrap_or_default();
+    fn run_item(&mut self, it: &ForwardItem, all_logits: bool) -> Result<Vec<Vec<f32>>> {
+        let tap_layers: Vec<usize> = self.drafter.as_ref().map(|d| d.target_layers().to_vec()).unwrap_or_default();
 
         let (logits, taps) = if let Some(dec) = self.decoder.as_mut() {
             if it.embed_overrides.is_empty() && !it.tokens.is_empty() {
@@ -926,10 +916,8 @@ fn self_check(inner: &mut CpuGgufBackend, accel: &mut WgpuAccel, decoder: &mut O
     } else if let Some(dec) = decoder.as_mut() {
         // Check resident multi-token prefill AND single-token decode against CPU.
         let r_dec = run(inner, item(SEQ_REF, vec![next], toks.len()), &CpuOnlyAccel);
-        let g_pre = dec
-            .forward_tokens(inner, accel, SEQ_RES, &toks, 0, true, false, &[])
-            .ok()
-            .and_then(|(mut v, _)| v.pop());
+        let g_pre =
+            dec.forward_tokens(inner, accel, SEQ_RES, &toks, 0, true, false, &[]).ok().and_then(|(mut v, _)| v.pop());
         let g_dec = dec
             .forward_tokens(inner, accel, SEQ_RES, &[next], toks.len(), true, false, &[])
             .ok()

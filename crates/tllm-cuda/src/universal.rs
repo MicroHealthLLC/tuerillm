@@ -958,7 +958,8 @@ impl UniversalBackend {
         let mut attn = self.s.alloc_zeros::<f32>(b * q_dim)?;
         let mut o = self.s.alloc_zeros::<f32>(b * h)?;
         let mut ffn_out = self.s.alloc_zeros::<f32>(b * h)?;
-        let mut x_act = (b == 1 && h % 32 == 0).then(|| self.s.alloc_zeros::<u8>((h / 32) * 40)).transpose()?;
+        let mut x_act =
+            (b == 1 && h.is_multiple_of(32)).then(|| self.s.alloc_zeros::<u8>((h / 32) * 40)).transpose()?;
 
         for il in 0..self.cfg.n_layers {
             let swa = self.cfg.is_swa[il];

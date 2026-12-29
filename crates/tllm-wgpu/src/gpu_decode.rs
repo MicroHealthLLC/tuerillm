@@ -20,9 +20,7 @@ use wgpu::util::DeviceExt;
 
 use crate::backend::WgpuAccel;
 use crate::cpu::{CpuGgufBackend, DecodeDesc, DecodeFfn, DecodeMixer, ForwardOut};
-use crate::moe_shaders::{
-    MoeCombineParams, MoePackJobsParams, MoeRouteParams, MulMatIdParams, MOE_JOB_STRIDE,
-};
+use crate::moe_shaders::{MoeCombineParams, MoePackJobsParams, MoeRouteParams, MulMatIdParams, MOE_JOB_STRIDE};
 use crate::shaders::{
     tiled_workgroups, ElemParams, MatvecParams, PrefillAttnParams, RmsNormParams, RopeParams, GEMM_BM, GEMM_BN,
     GEMM_MIN_ROWS,
@@ -825,10 +823,7 @@ impl GpuDecoder {
     fn ensure_scratch(&mut self, accel: &WgpuAccel, m: usize, logits_rows: usize, tap_floats: usize) -> Result<()> {
         let need_m = m.max(1);
         let need_lr = logits_rows.max(1);
-        if self.s.batch_cap >= need_m
-            && self.s.logits_rows_cap >= need_lr
-            && self.s.tap_floats_cap >= tap_floats
-        {
+        if self.s.batch_cap >= need_m && self.s.logits_rows_cap >= need_lr && self.s.tap_floats_cap >= tap_floats {
             return Ok(());
         }
         let new_m = self.s.batch_cap.max(need_m);
@@ -869,10 +864,8 @@ impl GpuDecoder {
         let device = &accel.device;
         let conv_dims = &self.conv_dims;
         let entry = self.seqs.entry(seq).or_insert_with(|| {
-            let conv = conv_dims
-                .iter()
-                .map(|&cd| (cd > 0).then(|| scratch_buf(device, "shortconv_state", cd)))
-                .collect();
+            let conv =
+                conv_dims.iter().map(|&cd| (cd > 0).then(|| scratch_buf(device, "shortconv_state", cd))).collect();
             GpuSeq { k: vec![], v: vec![], conv, conv_dirty: true, cap: 0, len: 0 }
         });
         if entry.cap >= need {
@@ -1028,9 +1021,8 @@ impl GpuDecoder {
                     if d == 0 {
                         continue;
                     }
-                    let (k, v) = inner
-                        .decode_kv_range(seq, il, gs.len, pos)
-                        .context("host KV cache missing for GPU mirror")?;
+                    let (k, v) =
+                        inner.decode_kv_range(seq, il, gs.len, pos).context("host KV cache missing for GPU mirror")?;
                     queue.write_buffer(&gs.k[il], (gs.len * d * 4) as u64, bytemuck::cast_slice(k));
                     queue.write_buffer(&gs.v[il], (gs.len * d * 4) as u64, bytemuck::cast_slice(v));
                 }
@@ -1085,17 +1077,13 @@ impl GpuDecoder {
                 let prm = RmsNormParams { n_rows: rows as u32, dim: dim as u32, eps, wg_x: gx };
                 r.dispatch(&pl.rms_norm, &pl.layout_ro_ro_rw, &[x, w, out], bytemuck::bytes_of(&prm), (gx, gy, 1))
             };
-            let copy = |r: &mut Rec,
-                        src: &wgpu::Buffer,
-                        dst: &wgpu::Buffer,
-                        len: usize,
-                        src_off: usize,
-                        dst_off: usize| {
-                let g = r.elem_groups(len);
-                let prm =
-                    CopyParams { len: len as u32, src_off: src_off as u32, dst_off: dst_off as u32, wg_x: g.0 };
-                r.dispatch(&p.copy, &p.l_ro_rw, &[src, dst], bytemuck::bytes_of(&prm), (g.0, g.1, 1))
-            };
+            let copy =
+                |r: &mut Rec, src: &wgpu::Buffer, dst: &wgpu::Buffer, len: usize, src_off: usize, dst_off: usize| {
+                    let g = r.elem_groups(len);
+                    let prm =
+                        CopyParams { len: len as u32, src_off: src_off as u32, dst_off: dst_off as u32, wg_x: g.0 };
+                    r.dispatch(&p.copy, &p.l_ro_rw, &[src, dst], bytemuck::bytes_of(&prm), (g.0, g.1, 1))
+                };
             let matmul = |r: &mut Rec,
                           name: &str,
                           x: &wgpu::Buffer,
@@ -1128,12 +1116,8 @@ impl GpuDecoder {
                 let (pipe, rpw) = pl.matvec_pipeline(w.ty).context("no matvec kernel")?;
                 if w.chunks.len() == 1 {
                     let (gx, gy) = tiled_workgroups(n_out as u32, max_wg);
-                    let prm = MatvecParams {
-                        n_in: n_in as u32,
-                        n_out: n_out as u32,
-                        n_rows: rows as u32,
-                        out_tile_x: gx,
-                    };
+                    let prm =
+                        MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: rows as u32, out_tile_x: gx };
                     return r.dispatch(
                         pipe,
                         &pl.layout_ro_ro_rw,
@@ -1147,8 +1131,7 @@ impl GpuDecoder {
                     let mut row_start = 0usize;
                     for c in &w.chunks {
                         let (gx, gy) = tiled_workgroups(c.rows as u32, max_wg);
-                        let prm =
-                            MatvecParams { n_in: n_in as u32, n_out: c.rows as u32, n_rows: 1, out_tile_x: gx };
+                        let prm = MatvecParams { n_in: n_in as u32, n_out: c.rows as u32, n_rows: 1, out_tile_x: gx };
                         let out_res = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: out,
                             offset: (row_start * 4) as u64,
@@ -1172,8 +1155,7 @@ impl GpuDecoder {
                     let mut row_start = 0usize;
                     for c in &w.chunks {
                         let (gx, gy) = tiled_workgroups(c.rows as u32, max_wg);
-                        let prm =
-                            MatvecParams { n_in: n_in as u32, n_out: c.rows as u32, n_rows: 1, out_tile_x: gx };
+                        let prm = MatvecParams { n_in: n_in as u32, n_out: c.rows as u32, n_rows: 1, out_tile_x: gx };
                         let out_res = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: &s.logits_one,
                             offset: (row_start * 4) as u64,
@@ -1241,16 +1223,7 @@ impl GpuDecoder {
                 rms(&mut r, &s.x, &lb.attn_norm, &s.xn, m, hidden, d.eps)?;
                 match &l.mixer {
                     DecodeMixer::Attention {
-                        wq,
-                        wk,
-                        wv,
-                        wo,
-                        w_attn_gate,
-                        n_kv_heads,
-                        use_rope,
-                        swa,
-                        window,
-                        ..
+                        wq, wk, wv, wo, w_attn_gate, n_kv_heads, use_rope, swa, window, ..
                     } => {
                         let kv_dim = *n_kv_heads * hd;
                         matmul(&mut r, wq, &s.xn, &s.q, hidden, q_dim, m)?;
@@ -1602,30 +1575,25 @@ impl GpuDecoder {
             res.with_context(|| format!("mapping {name} readback"))?;
         }
         let logits_vec = if logits_floats > 0 {
-            let raw: Vec<f32> = bytemuck::cast_slice(
-                &s.staging_logits.slice(..(logits_floats * 4) as u64).get_mapped_range(),
-            )
-            .to_vec();
+            let raw: Vec<f32> =
+                bytemuck::cast_slice(&s.staging_logits.slice(..(logits_floats * 4) as u64).get_mapped_range()).to_vec();
             s.staging_logits.unmap();
             raw.chunks_exact(d.vocab).map(|c| c.to_vec()).collect()
         } else {
             vec![]
         };
         let kv_rows = if kv_total_floats > 0 {
-            let v: Vec<f32> = bytemuck::cast_slice(
-                &s.staging_kv.slice(..(kv_total_floats * 4) as u64).get_mapped_range(),
-            )
-            .to_vec();
+            let v: Vec<f32> =
+                bytemuck::cast_slice(&s.staging_kv.slice(..(kv_total_floats * 4) as u64).get_mapped_range()).to_vec();
             s.staging_kv.unmap();
             v
         } else {
             vec![]
         };
         let conv_rows = if conv_total_floats > 0 {
-            let v: Vec<f32> = bytemuck::cast_slice(
-                &s.staging_conv.slice(..(conv_total_floats * 4) as u64).get_mapped_range(),
-            )
-            .to_vec();
+            let v: Vec<f32> =
+                bytemuck::cast_slice(&s.staging_conv.slice(..(conv_total_floats * 4) as u64).get_mapped_range())
+                    .to_vec();
             s.staging_conv.unmap();
             v
         } else {
@@ -1635,10 +1603,8 @@ impl GpuDecoder {
             inner.decode_finish_batch(seq, pos, m, &kv_rows, &conv_rows);
         }
         let tap_vec = if tap_floats > 0 {
-            let raw: Vec<f32> = bytemuck::cast_slice(
-                &s.staging_tap.slice(..(tap_floats * 4) as u64).get_mapped_range(),
-            )
-            .to_vec();
+            let raw: Vec<f32> =
+                bytemuck::cast_slice(&s.staging_tap.slice(..(tap_floats * 4) as u64).get_mapped_range()).to_vec();
             s.staging_tap.unmap();
             Some(raw)
         } else {
