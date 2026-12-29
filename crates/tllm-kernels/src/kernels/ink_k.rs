@@ -104,8 +104,37 @@ pub unsafe extern "ptx-kernel" fn ink_convolve_f32(
     n_ch: u32,
     n_conv: u32,
     n_heads_dyn: u32,
+    t_chunk: u32,
+    n_slices: u32,
 ) {
-    ink::k_convolve(out, cur, weight, dyn_taps, state_ptrs, hist_off, item_start, item_len, n_ch, n_conv, n_heads_dyn)
+    ink::k_convolve(
+        out,
+        cur,
+        weight,
+        dyn_taps,
+        state_ptrs,
+        hist_off,
+        item_start,
+        item_len,
+        n_ch,
+        n_conv,
+        n_heads_dyn,
+        t_chunk,
+        n_slices,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_conv_hist_f32(
+    cur: *const f32,
+    state_ptrs: *const u64,
+    hist_off: u32,
+    item_start: *const u32,
+    item_len: *const u32,
+    n_ch: u32,
+    n_conv: u32,
+) {
+    ink::k_conv_hist(cur, state_ptrs, hist_off, item_start, item_len, n_ch, n_conv)
 }
 
 #[no_mangle]

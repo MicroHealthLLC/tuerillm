@@ -243,8 +243,15 @@ pub struct InkKernels {
     gather_rows: CudaFunction,
     scatter_add_w: CudaFunction,
     convolve: CudaFunction,
+    conv_hist: CudaFunction,
     l2_clip: CudaFunction,
     attn: CudaFunction,
+    /// Tensor-core FA2 prefill with relative bias + sink (sm_80 module, `head_dim == 128`, `d_rel == 16`).
+    fa: Option<CudaFunction>,
+    /// Grouped tensor-core NVFP4 expert GEMMs for prefill rows (sm_80 module): up+SiTU, down, tile builder.
+    pf: Option<(CudaFunction, CudaFunction, CudaFunction)>,
+    /// `moe_mmvq_align` (expert-sorted pair list).
+    align: CudaFunction,
     route: CudaFunction,
     moe_up: CudaFunction,
     moe_down: CudaFunction,
@@ -261,8 +268,28 @@ impl InkKernels {
                 )
             })
         };
+        let m80 = if s.context().compute_capability().map(|c| c.0 >= 8).unwrap_or(false) {
+            s.context().load_module(Ptx::from_src(crate::ptx::KERNELS_PTX_SM80)).ok()
+        } else {
+            None
+        };
+        let off = |k: &str| std::env::var(k).is_ok_and(|v| v == "0" || v == "off");
+        let fa = m80
+            .as_ref()
+            .filter(|_| !off("TLLM_INK_FA"))
+            .and_then(|m| m.load_function("ink_flash_prefill_hd128_f32").ok());
+        let pf = m80.as_ref().filter(|_| !off("TLLM_INK_PF_MOE")).and_then(|m| {
+            Some((
+                m.load_function("ink_moe_pf_up_f32").ok()?,
+                m.load_function("ink_moe_pf_down_f32").ok()?,
+                m.load_function("ink_moe_tiles_f32").ok()?,
+            ))
+        });
         Ok(Self {
             s: s.clone(),
+            fa,
+            pf,
+            align: f("moe_mmvq_align")?,
             mix: f("ink_mix_w_f32")?,
             cat_norm2: f("ink_cat_norm2_f32")?,
             ctrl_apply: f("ink_ctrl_apply_f32")?,
@@ -270,6 +297,7 @@ impl InkKernels {
             gather_rows: f("ink_gather_rows_f32")?,
             scatter_add_w: f("ink_scatter_add_w_f32")?,
             convolve: f("ink_convolve_f32")?,
+            conv_hist: f("ink_conv_hist_f32")?,
             l2_clip: f("ink_l2_clip_f32")?,
             attn: f("ink_attn_f32")?,
             route: f("ink_route_f32")?,
@@ -471,6 +499,17 @@ impl InkKernels {
     ) -> Result<()> {
         let null = 0u64;
         let nd = if dyn_taps.is_some() { n_heads_dyn } else { 0 };
+        // Prefill: split each item's rows into time slices so the grid fills the GPU (history advanced afterwards).
+        const T_CHUNK: usize = 64;
+        let max_len = b.items.iter().map(|x| x.1).max().unwrap_or(0);
+        let (t_chunk, n_slices) = if max_len > 2 * T_CHUNK
+            && n_conv as usize - 1 <= T_CHUNK
+            && !std::env::var("TLLM_INK_CONV_SLICE").is_ok_and(|v| v == "0")
+        {
+            (T_CHUNK as u32, max_len.div_ceil(T_CHUNK) as u32)
+        } else {
+            (0u32, 1u32)
+        };
         let mut lb = self.s.launch_builder(&self.convolve);
         lb.arg(out).arg(cur).arg(weight);
         match dyn_taps {
@@ -478,12 +517,23 @@ impl InkKernels {
             None => lb.arg(&null),
         };
         lb.arg(&b.state_ptrs).arg(&hist_off).arg(&b.item_start).arg(&b.item_len).arg(&n_ch).arg(&n_conv).arg(&nd);
+        lb.arg(&t_chunk).arg(&n_slices);
         let cfg = LaunchConfig {
-            grid_dim: (n_ch.div_ceil(128), b.n_items as u32, 1),
+            grid_dim: (n_ch.div_ceil(128), b.n_items as u32 * n_slices, 1),
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
         unsafe { lb.launch(cfg) }?;
+        if t_chunk != 0 {
+            let mut lb = self.s.launch_builder(&self.conv_hist);
+            lb.arg(cur).arg(&b.state_ptrs).arg(&hist_off).arg(&b.item_start).arg(&b.item_len).arg(&n_ch).arg(&n_conv);
+            let cfg = LaunchConfig {
+                grid_dim: (n_ch.div_ceil(128), b.n_items as u32, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { lb.launch(cfg) }?;
+        }
         Ok(())
     }
 
@@ -516,6 +566,88 @@ impl InkKernels {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Whether the grouped tensor-core prefill MoE applies to these expert sets / sizes.
+    fn pf_moe_ok(&self, gate_up: &ExpertSet, down: &ExpertSet, h: usize, n_ff: usize, n_exp: usize) -> bool {
+        self.pf.is_some()
+            && gate_up.ty() == GgmlType::NVFP4
+            && down.ty() == GgmlType::NVFP4
+            && h % 64 == 0
+            && n_ff % 64 == 0
+            && n_exp <= 1024
+    }
+
+    /// Grouped prefill MoE: align -> tiles -> up GEMM + SiTU -> down GEMM (accumulates into zeroed `out`).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_prefill(
+        &self,
+        out: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        sc: &mut PfScratch,
+        gate_up: &ExpertSet,
+        down: &ExpertSet,
+        m: usize,
+        h: usize,
+        n_ff: usize,
+        n_exp: usize,
+        top_k: usize,
+        beta: f32,
+        lin_beta: f32,
+    ) -> Result<()> {
+        let (up_f, down_f, tiles_f) = self.pf.as_ref().unwrap();
+        let s = &self.s;
+        let pairs = m * top_k;
+        let max_tiles = pairs / 64 + n_exp + 1;
+        let PfScratch { ids, wts, sorted, mid, counts, offs, active, n_active, t_exp, t_off, t_cnt, n_tiles, .. } = sc;
+        let (np, ne, zero) = (pairs as u32, n_exp as u32, 0u32);
+        {
+            let mut lb = s.launch_builder(&self.align);
+            lb.arg(&mut *counts).arg(&mut *offs).arg(&mut *sorted).arg(&mut *active).arg(&mut *n_active);
+            lb.arg(&*ids).arg(&np).arg(&zero).arg(&ne);
+            unsafe { lb.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 }) }?;
+        }
+        {
+            let mut lb = s.launch_builder(tiles_f);
+            lb.arg(&mut *t_exp).arg(&mut *t_off).arg(&mut *t_cnt).arg(&mut *n_tiles).arg(&*counts).arg(&*offs).arg(&ne);
+            unsafe { lb.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }) }?;
+        }
+        let null = 0u64;
+        let (nin_up, nff, hh, tk) = (h as u32, n_ff as u32, h as u32, top_k as u32);
+        {
+            let mut lb = s.launch_builder(up_f);
+            lb.arg(&mut *mid).arg(x).arg(&*sorted).arg(&*t_exp).arg(&*t_off).arg(&*t_cnt).arg(&*n_tiles);
+            lb.arg(&gate_up.ptrs);
+            match &gate_up.scale_dev {
+                Some(sc) => lb.arg(sc),
+                None => lb.arg(&null),
+            };
+            lb.arg(&nin_up).arg(&nff).arg(&tk).arg(&beta).arg(&lin_beta);
+            let cfg = LaunchConfig {
+                grid_dim: ((n_ff / 32) as u32, max_tiles as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { lb.launch(cfg) }?;
+        }
+        {
+            let mut lb = s.launch_builder(down_f);
+            lb.arg(&mut *out).arg(&*mid).arg(&*sorted).arg(&*t_exp).arg(&*t_off).arg(&*t_cnt).arg(&*n_tiles);
+            lb.arg(&down.ptrs);
+            match &down.scale_dev {
+                Some(sc) => lb.arg(sc),
+                None => lb.arg(&null),
+            };
+            lb.arg(&*wts).arg(&nff).arg(&hh).arg(&tk);
+            let cfg = LaunchConfig {
+                grid_dim: ((h / 64) as u32, max_tiles as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { lb.launch(cfg) }?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn attn(
         &self,
         out: &mut CudaSlice<f32>,
@@ -531,10 +663,83 @@ impl InkKernels {
         scale: f32,
         kv_dtype: u32,
     ) -> Result<()> {
-        let (max_blocks, n_tokens) = (b.max_blocks as u32, b.m as u32);
+        let fa_ok = self.fa.is_some()
+            && !b.items.is_empty()
+            && dims.head_dim == 128
+            && dims.n_rel == 16
+            && dims.n_kv > 0
+            && dims.n_q % dims.n_kv == 0;
+        if !fa_ok {
+            return self
+                .attn_naive(out, q, r, sinks, rel_bias, k_pool, v_pool, b, block_size, dims, scale, kv_dtype, 0, b.m);
+        }
+        let fa = self.fa.as_ref().unwrap();
+        let (nq, hd, nr) = (dims.n_q as usize, dims.head_dim as usize, dims.n_rel as usize);
+        let gqa = dims.n_q / dims.n_kv;
+        let mut short_from: Option<usize> = None;
+        let flush = |this: &Self, upto: usize, from: &mut Option<usize>, out: &mut CudaSlice<f32>| -> Result<()> {
+            if let Some(r0) = from.take() {
+                this.attn_naive(
+                    out, q, r, sinks, rel_bias, k_pool, v_pool, b, block_size, dims, scale, kv_dtype, r0, upto,
+                )?;
+            }
+            Ok(())
+        };
+        for (i, &(row0, len, start_pos)) in b.items.iter().enumerate() {
+            if len < 16 {
+                short_from.get_or_insert(row0);
+                continue;
+            }
+            flush(self, row0, &mut short_from, out)?;
+            let (chunk_len, start_pos_u) = (len as u32, start_pos as u32);
+            let bt = b.btables.slice(i * b.max_blocks..(i + 1) * b.max_blocks);
+            let (qv, rv, sv) = (q.slice(row0 * nq * hd..), r.slice(row0 * nq * nr..), sinks.slice(row0 * nq..));
+            let mut ov = out.slice_mut(row0 * nq * hd..);
+            let mut lb = self.s.launch_builder(fa);
+            lb.arg(&mut ov).arg(&qv).arg(k_pool).arg(v_pool).arg(&bt);
+            lb.arg(&start_pos_u).arg(&chunk_len).arg(&block_size).arg(&dims.n_q).arg(&dims.n_kv);
+            lb.arg(&scale).arg(&dims.window).arg(&kv_dtype).arg(rel_bias).arg(&rv).arg(&sv).arg(&dims.n_extent);
+            let cfg = LaunchConfig {
+                grid_dim: ((chunk_len * gqa).div_ceil(128), dims.n_kv, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { lb.launch(cfg) }?;
+        }
+        flush(self, b.m, &mut short_from, out)
+    }
+
+    /// Scalar reference attention over rows `[r0, r1)` (decode rows, odd shapes, `TLLM_INK_FA=0`).
+    #[allow(clippy::too_many_arguments)]
+    fn attn_naive(
+        &self,
+        out: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        r: &CudaSlice<f32>,
+        sinks: &CudaSlice<f32>,
+        rel_bias: &CudaSlice<f32>,
+        k_pool: &CudaSlice<u8>,
+        v_pool: &CudaSlice<u8>,
+        b: &Batch,
+        block_size: u32,
+        dims: AttnDims,
+        scale: f32,
+        kv_dtype: u32,
+        r0: usize,
+        r1: usize,
+    ) -> Result<()> {
+        if r1 <= r0 {
+            return Ok(());
+        }
+        let max_blocks = b.max_blocks as u32;
+        let n_tokens = (r1 - r0) as u32;
+        let (nq, hd, nr) = (dims.n_q as usize, dims.head_dim as usize, dims.n_rel as usize);
+        let mut ov = out.slice_mut(r0 * nq * hd..);
+        let (qv, rv, sv) = (q.slice(r0 * nq * hd..), r.slice(r0 * nq * nr..), sinks.slice(r0 * nq..));
+        let (ti, tp) = (b.tok_item.slice(r0..), b.tok_pos.slice(r0..));
         let mut lb = self.s.launch_builder(&self.attn);
-        lb.arg(out).arg(q).arg(r).arg(sinks).arg(rel_bias).arg(k_pool).arg(v_pool);
-        lb.arg(&b.btables).arg(&b.tok_item).arg(&b.tok_pos).arg(&max_blocks).arg(&block_size);
+        lb.arg(&mut ov).arg(&qv).arg(&rv).arg(&sv).arg(rel_bias).arg(k_pool).arg(v_pool);
+        lb.arg(&b.btables).arg(&ti).arg(&tp).arg(&max_blocks).arg(&block_size);
         lb.arg(&dims.n_q).arg(&dims.n_kv).arg(&dims.head_dim).arg(&dims.n_rel).arg(&dims.n_extent).arg(&dims.window);
         lb.arg(&scale).arg(&kv_dtype);
         let cfg = LaunchConfig { grid_dim: (n_tokens, dims.n_q, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
@@ -697,6 +902,49 @@ pub struct InkLoadOpts {
 // Batch + per-sequence state
 // ---------------------------------------------------------------------------------------------
 
+/// Persistent scratch of the grouped prefill MoE (freeing device buffers blocks the host until the
+/// stream drains, so nothing is allocated per layer).
+struct PfScratch {
+    cap_pairs: usize,
+    cap_exp: usize,
+    cap_ff: usize,
+    ids: CudaSlice<u32>,
+    wts: CudaSlice<f32>,
+    sorted: CudaSlice<u32>,
+    mid: CudaSlice<f32>,
+    counts: CudaSlice<u32>,
+    offs: CudaSlice<u32>,
+    active: CudaSlice<u32>,
+    n_active: CudaSlice<u32>,
+    t_exp: CudaSlice<u32>,
+    t_off: CudaSlice<u32>,
+    t_cnt: CudaSlice<u32>,
+    n_tiles: CudaSlice<u32>,
+}
+
+impl PfScratch {
+    fn new(s: &Arc<CudaStream>, pairs: usize, n_exp: usize, n_ff: usize) -> Result<Self> {
+        let max_tiles = pairs / 64 + n_exp + 1;
+        Ok(Self {
+            cap_pairs: pairs,
+            cap_exp: n_exp,
+            cap_ff: n_ff,
+            ids: s.alloc_zeros(pairs)?,
+            wts: s.alloc_zeros(pairs)?,
+            sorted: s.alloc_zeros(pairs)?,
+            mid: s.alloc_zeros(pairs * n_ff)?,
+            counts: s.alloc_zeros(n_exp)?,
+            offs: s.alloc_zeros(n_exp)?,
+            active: s.alloc_zeros(n_exp)?,
+            n_active: s.alloc_zeros(1)?,
+            t_exp: s.alloc_zeros(max_tiles)?,
+            t_off: s.alloc_zeros(max_tiles)?,
+            t_cnt: s.alloc_zeros(max_tiles)?,
+            n_tiles: s.alloc_zeros(1)?,
+        })
+    }
+}
+
 struct SeqState {
     /// Positions whose K/V and conv state are folded in.
     len: usize,
@@ -724,6 +972,8 @@ struct Batch {
     max_blocks: usize,
     tau: CudaSlice<f32>,
     ids: CudaSlice<u32>,
+    /// Host copy of the item layout `(first row, rows, start position)`; empty for graph batches.
+    items: Vec<(usize, usize, usize)>,
 }
 
 type Blk = Arc<CudaSlice<f32>>;
@@ -830,6 +1080,7 @@ pub struct InklingBackend {
     moe_ids: RefCell<CudaSlice<u32>>,
     moe_wts: RefCell<CudaSlice<f32>>,
     moe_mid: RefCell<CudaSlice<f32>>,
+    pf_scr: RefCell<Option<PfScratch>>,
 }
 
 impl InklingBackend {
@@ -1007,6 +1258,7 @@ impl InklingBackend {
                     max_blocks,
                     tau: s.alloc_zeros(DEC_ROWS)?,
                     ids: s.alloc_zeros(DEC_ROWS)?,
+                    items: Vec::new(),
                 }),
                 graphs: RefCell::new(HashMap::new()),
                 warmed: RefCell::new(Default::default()),
@@ -1059,13 +1311,23 @@ impl InklingBackend {
             moe_ids,
             moe_wts,
             moe_mid,
+            pf_scr: RefCell::new(None),
         })
+    }
+
+    /// Rows profiled: single-row decode, or (`TLLM_INK_PROFILE=pf`) prefill batches above the decode graph size.
+    fn prof_rows(&self, m: usize) -> bool {
+        if std::env::var("TLLM_INK_PROFILE").is_ok_and(|v| v == "pf") {
+            m > DEC_ROWS
+        } else {
+            m == 1
+        }
     }
 
     /// Close the current profiling phase under `name` (no-op unless `TLLM_INK_PROFILE` is set).
     fn lap(&self, b: &Batch, name: &'static str) {
         let Some(p) = &self.prof else { return };
-        if b.m != 1 {
+        if !self.prof_rows(b.m) {
             return;
         }
         if let Ok(ev) = self.s.context().new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT)) {
@@ -1259,6 +1521,46 @@ impl InklingBackend {
             self.lap(b, if l.gate_up.ty() == GgmlType::NVFP4 { "c5a moe up nvfp4" } else { "c5a moe up other" });
             self.ik.moe_down(&mut out, &mid, &ids, &wts, &l.down, m as u32, n_ff as u32, h as u32, top_k as u32)?;
             self.lap(b, if l.down.ty() == GgmlType::NVFP4 { "c5b moe down nvfp4" } else { "c5b moe down other" });
+            return Ok(out);
+        }
+        if m > DEC_ROWS && self.device_moe && self.ik.pf_moe_ok(&l.gate_up, &l.down, h, n_ff, n_exp) {
+            let top_k = l.top_k;
+            let pairs = m * top_k;
+            let mut slot = self.pf_scr.borrow_mut();
+            if slot.as_ref().is_none_or(|c| c.cap_pairs < pairs || c.cap_exp < n_exp || c.cap_ff < n_ff) {
+                let cap = pairs.max(self.max_rows * top_k);
+                *slot = Some(PfScratch::new(&self.s, cap, n_exp, n_ff)?);
+            }
+            let sc = slot.as_mut().unwrap();
+            self.ik.route(
+                &mut sc.ids,
+                &mut sc.wts,
+                &logits,
+                l.router_bias_dev.as_ref(),
+                m as u32,
+                n_exp as u32,
+                top_k as u32,
+                self.cfg.weights_scale,
+            )?;
+            self.give(logits);
+            self.lap(b, "c4 route");
+            let mut out = self.buf(h)?;
+            self.s.memset_zeros(&mut out)?;
+            self.ik.moe_prefill(
+                &mut out,
+                ffn_normed,
+                sc,
+                &l.gate_up,
+                &l.down,
+                m,
+                h,
+                n_ff,
+                n_exp,
+                top_k,
+                self.cfg.situ_beta,
+                self.cfg.situ_linear_beta,
+            )?;
+            self.lap(b, "c5 moe prefill");
             return Ok(out);
         }
         let mut host = vec![0.0f32; m * n_exp];
@@ -1514,8 +1816,10 @@ impl InklingBackend {
         self.give(ffn_x);
         self.lap(b, "c2 ffn norm");
         let moe = self.run_moe(b, l, &ffn_normed)?;
+        self.lap(b, "c5z after moe");
         self.give(ffn_normed);
         let mut moe_conv = self.buf(h)?;
+        self.lap(b, "c5y buf");
         self.ik.convolve(&mut moe_conv, &moe, &l.ffn_post_conv, None, b, ffn_post_off as u32, h as u32, n_conv, 0)?;
         self.give(moe);
         self.lap(b, "c6 ffn post conv");
@@ -1968,9 +2272,20 @@ impl InklingBackend {
             max_blocks,
             tau: s.clone_htod(&tau)?,
             ids: s.clone_htod(&ids)?,
+            items: {
+                let mut row = 0;
+                items
+                    .iter()
+                    .map(|it| {
+                        let r = (row, it.tokens.len(), it.start_pos);
+                        row += it.tokens.len();
+                        r
+                    })
+                    .collect()
+            },
         };
         if let Some(p) = &self.prof {
-            if m == 1 {
+            if self.prof_rows(m) {
                 p.borrow_mut().evs.clear();
             }
         }
@@ -2007,7 +2322,7 @@ impl InklingBackend {
             self.lap(&b, "A lm head+dtoh");
         }
         if let Some(p) = &self.prof {
-            if m == 1 {
+            if self.prof_rows(m) {
                 let _ = self.s.synchronize();
                 let mut p = p.borrow_mut();
                 let evs = std::mem::take(&mut p.evs);
@@ -2018,7 +2333,7 @@ impl InklingBackend {
                     }
                 }
                 p.steps += 1;
-                if p.steps.is_multiple_of(20) {
+                if p.steps.is_multiple_of(20) || self.prof_rows(DEC_ROWS + 1) && p.steps.is_multiple_of(4) {
                     let n = p.steps as f64;
                     let mut line =
                         format!("Inkling-2 step profile ({} steps, {:.2} ms/step GPU):", p.steps, p.total / n);
@@ -2350,6 +2665,113 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// Tensor-core FA2 prefill (relative bias + sink) vs the scalar reference kernel: GQA 3, window and full
+    /// attention, mid-sequence chunk, multi-item batch with short (naive-routed) items, f16 and FP8 KV.
+    #[test]
+    fn flash_prefill_matches_scalar_attention() {
+        if !crate::driver_present() {
+            eprintln!("skip flash_prefill_matches_scalar_attention: no NVIDIA driver on this host");
+            return;
+        }
+        let ctx = CudaContext::new(0).unwrap();
+        let s = ctx.default_stream();
+        let ik = InkKernels::load(&s).unwrap();
+        if ik.fa.is_none() {
+            eprintln!("skip flash_prefill_matches_scalar_attention: no sm_80 module");
+            return;
+        }
+        let (nq, nkv, hd, nr) = (12usize, 4usize, 128usize, 16usize);
+        let (bs, nblocks, extent) = (16u32, 64usize, 200usize);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as u32) as f32 / (1u64 << 31) as f32 - 0.5
+        };
+        // Items: (rows, start_pos): a long mid-sequence chunk, two decode rows, a second long chunk.
+        let layout = [(150usize, 40usize), (1, 300), (1, 17), (70, 0)];
+        let m: usize = layout.iter().map(|x| x.0).sum();
+        let max_blocks = 24usize;
+        for (fp8, window) in [(false, 0u32), (false, 96), (true, 0), (true, 96)] {
+            let pool_elems = nblocks * bs as usize * nkv * hd;
+            let (kb, vb): (Vec<u8>, Vec<u8>) = if fp8 {
+                // Random E4M3 bytes in a tame exponent range (sign + exp 5..9 + mantissa).
+                let mut g = |_: usize| -> u8 {
+                    let e = 4 + ((rnd().abs() * 12.0) as u8 % 5);
+                    (if rnd() < 0.0 { 0x80 } else { 0 }) | (e << 3) | ((rnd().abs() * 16.0) as u8 & 7)
+                };
+                ((0..pool_elems).map(&mut g).collect(), (0..pool_elems).map(&mut g).collect())
+            } else {
+                let mut g = |_: usize| -> [u8; 2] { half::f16::from_f32(rnd() * 2.0).to_le_bytes() };
+                ((0..pool_elems).flat_map(&mut g).collect(), (0..pool_elems).flat_map(&mut g).collect())
+            };
+            let (k_pool, v_pool) = (s.clone_htod(&kb).unwrap(), s.clone_htod(&vb).unwrap());
+            let q_h: Vec<f32> = (0..m * nq * hd).map(|_| rnd() * 3.0).collect();
+            let r_h: Vec<f32> = (0..m * nq * nr).map(|_| rnd() * 4.0).collect();
+            let sink_h: Vec<f32> = (0..m * nq).map(|_| rnd() * 6.0).collect();
+            let rel_h: Vec<f32> = (0..extent * nr).map(|_| rnd() * 0.5).collect();
+            let (mut tok_item, mut tok_pos, mut items, mut bt) =
+                (vec![], vec![], vec![], vec![0u32; layout.len() * max_blocks]);
+            let mut row = 0;
+            for (i, &(len, sp)) in layout.iter().enumerate() {
+                items.push((row, len, sp));
+                for t in 0..len {
+                    tok_item.push(i as u32);
+                    tok_pos.push((sp + t) as u32);
+                }
+                row += len;
+                for j in 0..max_blocks {
+                    bt[i * max_blocks + j] = ((i * 7 + j * 5) % nblocks) as u32;
+                }
+            }
+            let b = Batch {
+                m,
+                n_items: layout.len(),
+                tok_item: s.clone_htod(&tok_item).unwrap(),
+                tok_pos: s.clone_htod(&tok_pos).unwrap(),
+                item_start: s.alloc_zeros(layout.len()).unwrap(),
+                item_len: s.alloc_zeros(layout.len()).unwrap(),
+                state_ptrs: s.alloc_zeros(layout.len()).unwrap(),
+                slots: s.alloc_zeros(m).unwrap(),
+                btables: s.clone_htod(&bt).unwrap(),
+                max_blocks,
+                tau: s.alloc_zeros(m).unwrap(),
+                ids: s.alloc_zeros(m).unwrap(),
+                items,
+            };
+            let (q, r_cur, sinks, rel) = (
+                s.clone_htod(&q_h).unwrap(),
+                s.clone_htod(&r_h).unwrap(),
+                s.clone_htod(&sink_h).unwrap(),
+                s.clone_htod(&rel_h).unwrap(),
+            );
+            let dims = AttnDims {
+                n_q: nq as u32,
+                n_kv: nkv as u32,
+                head_dim: hd as u32,
+                n_rel: nr as u32,
+                n_extent: extent as u32,
+                window,
+            };
+            let dtype = if fp8 { 2 } else { 0 };
+            let scale = 1.0 / (hd as f32).sqrt();
+            let mut out_fa: CudaSlice<f32> = s.alloc_zeros(m * nq * hd).unwrap();
+            ik.attn(&mut out_fa, &q, &r_cur, &sinks, &rel, &k_pool, &v_pool, &b, bs, dims, scale, dtype).unwrap();
+            let mut out_ref: CudaSlice<f32> = s.alloc_zeros(m * nq * hd).unwrap();
+            ik.attn_naive(&mut out_ref, &q, &r_cur, &sinks, &rel, &k_pool, &v_pool, &b, bs, dims, scale, dtype, 0, m)
+                .unwrap();
+            s.synchronize().unwrap();
+            let (a, c) = (s.clone_dtoh(&out_fa).unwrap(), s.clone_dtoh(&out_ref).unwrap());
+            let (mut worst, mut norm) = (0f32, 0f32);
+            for (x, y) in a.iter().zip(&c) {
+                assert!(x.is_finite(), "non-finite FA output (fp8={fp8}, window={window})");
+                worst = worst.max((x - y).abs());
+                norm = norm.max(y.abs());
+            }
+            eprintln!("flash vs scalar (fp8={fp8}, window={window}): max abs diff {worst:.5} (max |ref| {norm:.4})");
+            assert!(worst <= 0.02 * norm.max(1.0), "fp8={fp8} window={window}: max diff {worst} vs ref scale {norm}");
+        }
+    }
+
     /// On-device routing + fused expert GEMVs (NVFP4 and Q8_0 experts, per-expert tensor scales) against the
     /// host reference (`route_experts` + dequantized dense math).
     #[test]
@@ -2451,6 +2873,34 @@ mod tests {
                 for c in 0..h {
                     let (a, b) = (want[c], got[t * h + c]);
                     assert!((a - b).abs() <= 2e-3 * (1.0 + a.abs()), "{ty:?} token {t} col {c}: {a} vs {b}");
+                }
+            }
+            if ty == GgmlType::NVFP4 && ik.pf.is_some() {
+                // Grouped tensor-core prefill path over 700 rows cycling the 3 test rows (multi-tile experts).
+                for m2 in [3usize, 700] {
+                    let x2: Vec<f32> = (0..m2 * h).map(|i| x[(i / h % m) * h + i % h]).collect();
+                    let l2: Vec<f32> = (0..m2 * n_exp).map(|i| logits[(i / n_exp % m) * n_exp + i % n_exp]).collect();
+                    let (x2d, l2d) = (s.clone_htod(&x2).unwrap(), s.clone_htod(&l2).unwrap());
+                    let mut scr = PfScratch::new(&s, m2 * top_k, n_exp, n_ff).unwrap();
+                    let mut out2 = s.alloc_zeros::<f32>(m2 * h).unwrap();
+                    ik.route(&mut scr.ids, &mut scr.wts, &l2d, Some(&bd), m2 as u32, n_exp as u32, top_k as u32, 2.5)
+                        .unwrap();
+                    ik.moe_prefill(&mut out2, &x2d, &mut scr, &gu, &dn, m2, h, n_ff, n_exp, top_k, 4.0, 25.0).unwrap();
+                    s.synchronize().unwrap();
+                    let got2 = s.clone_dtoh(&out2).unwrap();
+                    let (mut worst, mut mx) = (0f32, 1e-6f32);
+                    for t in 0..m2 {
+                        for c in 0..h {
+                            let (a, b) = (got[(t % m) * h + c], got2[t * h + c]);
+                            worst = worst.max((a - b).abs());
+                            mx = mx.max(a.abs());
+                        }
+                    }
+                    eprintln!(
+                        "prefill MoE vs decode MoE (m={m2}): worst abs diff {worst:.4} (max {mx:.1})  sample {} vs {}",
+                        got[0], got2[0]
+                    );
+                    assert!(worst < 2e-2 * mx, "prefill MoE mismatch {worst} vs scale {mx}");
                 }
             }
         }

@@ -44,6 +44,8 @@ macro_rules! fa_unroll {
 }
 
 const LOG2E: f32 = core::f32::consts::LOG2_E;
+/// Distance columns of the per-warp relative-bias tile (16 rows + 32 keys).
+const NWD: usize = 48;
 
 #[inline(always)]
 unsafe fn mma_f16(c: &mut [f32; 4], a: &[u32; 4], b0: u32, b1: u32) {
@@ -151,6 +153,29 @@ unsafe fn pack_f16x2(lo: f32, hi: f32) -> u32 {
         options(pure, nomem, nostack),
     );
     r
+}
+
+/// Load one f16 from shared memory as f32.
+#[inline(always)]
+unsafe fn ld_shared_f16(addr: u32) -> f32 {
+    let r: u32;
+    core::arch::asm!(
+        "{{ .reg .b16 t; .reg .f32 f; ld.shared.b16 t, [{a}]; cvt.f32.f16 f, t; mov.b32 {r}, f; }}",
+        a = in(reg32) addr,
+        r = out(reg32) r,
+        options(readonly, nostack),
+    );
+    f32::from_bits(r)
+}
+
+#[inline(always)]
+unsafe fn st_shared_b32(addr: u32, v: u32) {
+    core::arch::asm!("st.shared.b32 [{a}], {v};", a = in(reg32) addr, v = in(reg32) v, options(nostack));
+}
+
+#[inline(always)]
+unsafe fn warp_sync() {
+    core::arch::asm!("bar.warp.sync 0xffffffff;", options(nostack));
 }
 
 #[inline(always)]
@@ -304,6 +329,7 @@ unsafe fn flash_prefill_mma_body<
     const T: usize,
     const FP8: bool,
     const PF: bool,
+    const INK: bool,
 >(
     sm_gen: u64,
     sm_s: u32,
@@ -321,6 +347,10 @@ unsafe fn flash_prefill_mma_body<
     window: u32,
     softcap: f32,
     kv_dtype: u32,
+    ink_bias: *const f32,
+    ink_r: *const f32,
+    ink_sinks: *const f32,
+    ink_extent: u32,
 ) {
     let sl: usize = HD / DW; // head-dim slice per warp (≤ 128)
     let m_rows = (16 * RW) as u32;
@@ -415,6 +445,40 @@ unsafe fn flash_prefill_mma_body<
     let mut l_b = 0.0f32;
     let mut o = [[0.0f32; 4]; 16];
 
+    // Inkling-2 extras: relative-position bias (d_rel = 16, via one mma per 8 distances of the
+    // Toeplitz tile) and the per-(token, head) sink logit (an implicit key with score 0 after
+    // subtracting the sink: running max 0, denominator 1).
+    let mut rf = [0u32; 4];
+    let mut sink_a = 0.0f32;
+    let mut sink_b = 0.0f32;
+    let wbase = red + if DW > 1 { (DW * RW * (N / 8) * 512) as u32 } else { 0 } + (warp as u32) * (16 * NWD * 2) as u32;
+    if INK {
+        m_a = 0.0;
+        m_b = 0.0;
+        if tig == 0 {
+            l_a = 1.0;
+            l_b = 1.0;
+        }
+        let idx = |r: u32| -> usize { (r / gqa) as usize * nqh + (kv_h * gqa + r % gqa) as usize };
+        if valid_a {
+            sink_a = *ink_sinks.add(idx(ra)) * LOG2E;
+            let rp = ink_r.add(idx(ra) * 16);
+            rf[0] = pack_f16x2(*rp.add(tig * 2), *rp.add(tig * 2 + 1));
+            rf[2] = pack_f16x2(*rp.add(tig * 2 + 8), *rp.add(tig * 2 + 9));
+        }
+        if valid_b {
+            sink_b = *ink_sinks.add(idx(rb)) * LOG2E;
+            let rp = ink_r.add(idx(rb) * 16);
+            rf[1] = pack_f16x2(*rp.add(tig * 2), *rp.add(tig * 2 + 1));
+            rf[3] = pack_f16x2(*rp.add(tig * 2 + 8), *rp.add(tig * 2 + 9));
+        }
+    }
+    // Warp's query-position span (rows are (token, head) pairs; positions are non-decreasing).
+    let w_row0 = row0 + (rw as u32) * 16;
+    let w_live = w_row0 < total;
+    let p_lo = start_pos + w_row0 / gqa;
+    let p_hi = start_pos + (if w_row0 + 15 < total { w_row0 + 15 } else { total - 1 }) / gqa;
+
     // K/V staging registers. With `PF` the next tile's global loads are issued right after
     // the current tile lands in smem, so their latency hides behind this tile's mma work.
     let mut kr = [[0u32; 4]; 8];
@@ -506,6 +570,31 @@ unsafe fn flash_prefill_mma_body<
             s = tot;
         }
 
+        // ---- Inkling relative-position bias tile (distances dmin .. dmin + nbn * 8) --------
+        let dmin = p_lo as i32 - (kt as i32 + N as i32 - 1);
+        let mut have_bias = false;
+        if INK && w_live && dmin < ink_extent as i32 && p_hi + 1 > kt {
+            have_bias = true;
+            let nbn = (p_hi - p_lo + N as u32 + 7) / 8;
+            fa_unroll!(nb < NWD / 8 => {
+                if (nb as u32) < nbn {
+                    let dist = dmin + (nb * 8) as i32 + g as i32;
+                    let mut b0 = 0u32;
+                    let mut b1 = 0u32;
+                    if dist >= 0 && (dist as u32) < ink_extent {
+                        let bp = ink_bias.add(dist as usize * 16);
+                        b0 = pack_f16x2(*bp.add(tig * 2), *bp.add(tig * 2 + 1));
+                        b1 = pack_f16x2(*bp.add(tig * 2 + 8), *bp.add(tig * 2 + 9));
+                    }
+                    let mut w = [0.0f32; 4];
+                    mma_f16(&mut w, &rf, b0, b1);
+                    st_shared_b32(wbase + ((g * NWD + nb * 8 + tig * 2) * 2) as u32, pack_f16x2(w[0], w[1]));
+                    st_shared_b32(wbase + (((g + 8) * NWD + nb * 8 + tig * 2) * 2) as u32, pack_f16x2(w[2], w[3]));
+                }
+            });
+            warp_sync();
+        }
+
         // ---- scale / softcap / causal+window mask, online softmax ---------------------
         let mut mx_a = f32::NEG_INFINITY;
         let mut mx_b = f32::NEG_INFINITY;
@@ -516,6 +605,17 @@ unsafe fn flash_prefill_mma_body<
                 let mut x = s[j][e] * sc;
                 if use_cap {
                     x = math::softcap_one(x, softcap) * LOG2E;
+                }
+                if INK {
+                    let (p, sk) = if e < 2 { (pa, sink_a) } else { (pb, sink_b) };
+                    let dist = p as i32 - key as i32;
+                    let mut bias = 0.0f32;
+                    if have_bias && dist >= 0 && (dist as u32) < ink_extent {
+                        let row = if e < 2 { g } else { g + 8 };
+                        let di = (dist - dmin) as usize;
+                        bias = ld_shared_f16(wbase + ((row * NWD + di) * 2) as u32) * LOG2E;
+                    }
+                    x += bias - sk;
                 }
                 let (st, p) = if e < 2 { (sta, pa) } else { (stb, pb) };
                 let ok = key >= st && key <= p;
@@ -628,14 +728,16 @@ macro_rules! fa_entry {
                 out(reg32) s,
             );
             if kv_dtype >= 2 {
-                flash_prefill_mma_body::<$hd, $dw, $rw, $n, { $dw * $rw * 32 }, true, $pf>(
+                flash_prefill_mma_body::<$hd, $dw, $rw, $n, { $dw * $rw * 32 }, true, $pf, false>(
                     g, s, out, q, k_pool, v_pool, block_table, start_pos, chunk_len, block_size, n_q_heads,
-                    n_kv_heads, scale, window, softcap, kv_dtype,
+                    n_kv_heads, scale, window, softcap, kv_dtype, core::ptr::null(), core::ptr::null(),
+                    core::ptr::null(), 0,
                 );
             } else {
-                flash_prefill_mma_body::<$hd, $dw, $rw, $n, { $dw * $rw * 32 }, false, $pf>(
+                flash_prefill_mma_body::<$hd, $dw, $rw, $n, { $dw * $rw * 32 }, false, $pf, false>(
                     g, s, out, q, k_pool, v_pool, block_table, start_pos, chunk_len, block_size, n_q_heads,
-                    n_kv_heads, scale, window, softcap, kv_dtype,
+                    n_kv_heads, scale, window, softcap, kv_dtype, core::ptr::null(), core::ptr::null(),
+                    core::ptr::null(), 0,
                 );
             }
         }
@@ -646,6 +748,89 @@ macro_rules! fa_entry {
 fa_entry!(flash_prefill_mma_hd128_f32, tllm_fa128_smem, 32768, 128, 1, 8, 32, true);
 fa_entry!(flash_prefill_mma_hd256_f32, tllm_fa256_smem, 49152, 256, 2, 4, 32, true);
 fa_entry!(flash_prefill_mma_hd512_f32, tllm_fa512_smem, 40960, 512, 4, 2, 16, true);
+
+/// Inkling-2 tensor-core FA2 prefill (head_dim 128, d_rel 16): causal/windowed attention with the
+/// relative-position bias `sum_r rel_bias[dist, r] * r_cur[tok, head, r]` (dist < `n_extent`) and the
+/// per-(token, head) sink logit. `q`/`out`/`r_cur`/`sinks` are chunk-local (`[tok, head, ..]`).
+/// Launch: `block = (256, 1, 1)`, `grid = (ceil(chunk_len * gqa / 128), n_kv_heads, 1)`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "ptx-kernel" fn ink_flash_prefill_hd128_f32(
+    out: *mut f32,
+    q: *const f32,
+    k_pool: *const u8,
+    v_pool: *const u8,
+    block_table: *const u32,
+    start_pos: u32,
+    chunk_len: u32,
+    block_size: u32,
+    n_q_heads: u32,
+    n_kv_heads: u32,
+    scale: f32,
+    window: u32,
+    kv_dtype: u32,
+    rel_bias: *const f32,
+    r_cur: *const f32,
+    sinks: *const f32,
+    n_extent: u32,
+) {
+    let g: u64;
+    let s: u32;
+    core::arch::asm!(
+        ".shared .align 128 .b8 tllm_inkfa_smem[45056];",
+        "cvta.shared.u64 {0}, tllm_inkfa_smem;",
+        "mov.u32 {1}, tllm_inkfa_smem;",
+        out(reg64) g,
+        out(reg32) s,
+    );
+    if kv_dtype >= 2 {
+        flash_prefill_mma_body::<128, 1, 8, 32, 256, true, true, true>(
+            g,
+            s,
+            out,
+            q,
+            k_pool,
+            v_pool,
+            block_table,
+            start_pos,
+            chunk_len,
+            block_size,
+            n_q_heads,
+            n_kv_heads,
+            scale,
+            window,
+            0.0,
+            kv_dtype,
+            rel_bias,
+            r_cur,
+            sinks,
+            n_extent,
+        );
+    } else {
+        flash_prefill_mma_body::<128, 1, 8, 32, 256, false, true, true>(
+            g,
+            s,
+            out,
+            q,
+            k_pool,
+            v_pool,
+            block_table,
+            start_pos,
+            chunk_len,
+            block_size,
+            n_q_heads,
+            n_kv_heads,
+            scale,
+            window,
+            0.0,
+            kv_dtype,
+            rel_bias,
+            r_cur,
+            sinks,
+            n_extent,
+        );
+    }
+}
 
 // ---------------------------------------------------------------------------------------
 // DSA sparse (per-row selected keys) tensor-core attention.
@@ -990,3 +1175,312 @@ macro_rules! fa_sparse_entry {
 // smem = 2·N·HD·2 (K + V f16) + DW·N·64 (split-K partials).
 fa_sparse_entry!(flash_sparse_mma_hd128_f32, tllm_fs128_smem, 20480, 128, 2, 32);
 fa_sparse_entry!(flash_sparse_mma_hd256_f32, tllm_fs256_smem, 40960, 256, 4, 32);
+
+// ---------------------------------------------------------------------------------------
+// Inkling-2 grouped MoE prefill GEMM (NVFP4 experts, f16 tensor cores).
+// ---------------------------------------------------------------------------------------
+//
+// vLLM `fused_moe` shape: pairs `(token, expert)` are sorted by expert (`moe_mmvq_align`), cut into
+// tiles of at most `MPF_M` pairs of one expert (`ink_moe_tiles`), and one CTA computes a
+// `MPF_M x 64` tile of `A * W^T` with the NVFP4 weights dequantized to f16 straight into
+// XOR-swizzled shared memory (`mma.sync.m16n8k16`, f32 accumulate). The up kernel owns 32 `n_ff`
+// outputs per CTA (16 gate rows + the matching 16 up rows per warp) so SiTU-GLU fuses into the
+// epilogue; the down kernel scales by `expert_scale * routed_weight` and `red.add`s into the token row.
+// Static shared memory: two stages of A (f16 `[64][64]`) and W (f16 `[64][64]`) = 32 KB.
+
+const MPF_M: usize = 64;
+const MPF_KB: usize = 64;
+
+/// Doubled E2M1 magnitude of a 4-bit code, signed.
+#[inline(always)]
+fn fp4_doubled(n: u32) -> f32 {
+    let mag = (0xC864_3210u32 >> ((n & 7) * 4)) & 0xF;
+    let v = mag as f32;
+    if n & 8 != 0 {
+        -v
+    } else {
+        v
+    }
+}
+
+#[inline(always)]
+unsafe fn ldg_u32_mm(p: *const u8) -> u32 {
+    let r: u32;
+    core::arch::asm!("ld.global.nc.u32 {r}, [{p}];", r = out(reg32) r, p = in(reg64) p, options(readonly, nostack));
+    r
+}
+
+#[inline(always)]
+unsafe fn red_add_f32(p: *mut f32, v: f32) {
+    core::arch::asm!("red.global.add.f32 [{p}], {v};", p = in(reg64) p, v = in(reg32) v.to_bits(), options(nostack));
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn ink_moe_pf_body<const GATED: bool>(
+    sm_s: u32,
+    dst: *mut f32,
+    a: *const f32,
+    sorted: *const u32,
+    tile_exp: *const u32,
+    tile_off: *const u32,
+    tile_cnt: *const u32,
+    n_tiles: *const u32,
+    eptrs: *const u64,
+    escale: *const f32,
+    top_w: *const f32,
+    n_in: u32,
+    n_out: u32,
+    top_k: u32,
+    beta: f32,
+    lin_beta: f32,
+) {
+    let by = _block_idx_y() as u32;
+    if by >= *n_tiles {
+        return;
+    }
+    let bx = _block_idx_x() as usize;
+    let tid = _thread_idx_x() as usize;
+    let warp = tid >> 5;
+    let lane = tid & 31;
+    let (wm, wn) = (warp & 3, warp >> 2);
+    let (g, tig) = (lane >> 2, lane & 3);
+    let e = *tile_exp.add(by as usize) as usize;
+    let off = *tile_off.add(by as usize) as usize;
+    let cnt = *tile_cnt.add(by as usize) as usize;
+    let base = *eptrs.add(e) as *const u8;
+    let s_exp = if escale.is_null() { 1.0 } else { *escale.add(e) };
+    let nk = (n_in as usize) / MPF_KB;
+    let rb = nk * 36;
+
+    // This thread's loader row / quarter.
+    let r = tid >> 2;
+    let part = tid & 3;
+    let a_valid = r < cnt;
+    let pair = if a_valid { *sorted.add(off + r) as usize } else { 0 };
+    let a_row = if GATED { pair / top_k as usize } else { pair };
+    let a_ptr = a.add(a_row * n_in as usize + part * 16);
+    let w_row = if GATED {
+        let (wg, i) = (r >> 5, r & 31);
+        let n0 = bx * 32 + wg * 16;
+        if i < 16 {
+            n0 + i
+        } else {
+            n_out as usize + n0 + (i - 16)
+        }
+    } else {
+        bx * 64 + r
+    };
+    let w_ptr = base.add(w_row * rb);
+
+    let stage_bytes = 2 * 64 * 128; // A + W
+    let swz = |row: usize, chunk: usize| -> u32 { (row * 128 + ((chunk ^ (row & 7)) * 16)) as u32 };
+
+    let mut ar = [[0.0f32; 4]; 4];
+    let mut w0 = 0u32;
+    let mut w1 = 0u32;
+    let mut sc = 0u32;
+    let load = |kc: usize, ar: &mut [[f32; 4]; 4], w0: &mut u32, w1: &mut u32, sc: &mut u32| {
+        if a_valid {
+            let p = a_ptr.add(kc * MPF_KB);
+            fa_unroll!(i < 4 => {
+                ar[i] = *(p.add(i * 4) as *const [f32; 4]);
+            });
+        }
+        let blk = w_ptr.add(kc * 36);
+        *sc = *blk.add(part) as u32;
+        let q = blk.add(4 + part * 8);
+        *w0 = ldg_u32_mm(q);
+        *w1 = ldg_u32_mm(q.add(4));
+    };
+    let store = |stage: usize, ar: &[[f32; 4]; 4], w0: u32, w1: u32, sc: u32| {
+        let sa = sm_s + (stage * stage_bytes) as u32;
+        let sw = sa + (64 * 128) as u32;
+        st_shared_v4(
+            sa + swz(r, part * 2),
+            [
+                pack_f16x2(ar[0][0], ar[0][1]),
+                pack_f16x2(ar[0][2], ar[0][3]),
+                pack_f16x2(ar[1][0], ar[1][1]),
+                pack_f16x2(ar[1][2], ar[1][3]),
+            ],
+        );
+        st_shared_v4(
+            sa + swz(r, part * 2 + 1),
+            [
+                pack_f16x2(ar[2][0], ar[2][1]),
+                pack_f16x2(ar[2][2], ar[2][3]),
+                pack_f16x2(ar[3][0], ar[3][1]),
+                pack_f16x2(ar[3][2], ar[3][3]),
+            ],
+        );
+        let d = math::ue4m3_half(sc as u8);
+        let byte = |j: usize| -> u32 { (if j < 4 { w0 >> (8 * j) } else { w1 >> (8 * (j - 4)) }) & 0xff };
+        let mut lo = [0u32; 4];
+        let mut hi = [0u32; 4];
+        fa_unroll!(p < 4 => {
+            let (b0, b1) = (byte(2 * p), byte(2 * p + 1));
+            lo[p] = pack_f16x2(fp4_doubled(b0 & 0xf) * d, fp4_doubled(b1 & 0xf) * d);
+            hi[p] = pack_f16x2(fp4_doubled(b0 >> 4) * d, fp4_doubled(b1 >> 4) * d);
+        });
+        st_shared_v4(sw + swz(r, part * 2), lo);
+        st_shared_v4(sw + swz(r, part * 2 + 1), hi);
+    };
+
+    let mut acc = [[0.0f32; 4]; 4];
+    load(0, &mut ar, &mut w0, &mut w1, &mut sc);
+    store(0, &ar, w0, w1, sc);
+    _syncthreads();
+    let mut kc = 0usize;
+    while kc < nk {
+        let cur = kc & 1;
+        if kc + 1 < nk {
+            load(kc + 1, &mut ar, &mut w0, &mut w1, &mut sc);
+        }
+        let sa = sm_s + (cur * stage_bytes) as u32;
+        let sw = sa + (64 * 128) as u32;
+        fa_unroll!(ks < 4 => {
+            let arow = wm * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+            let af = ldsm_x4(sa + swz(arow, ks * 2 + (lane >> 4)));
+            fa_unroll!(np < 2 => {
+                let brow = wn * 32 + np * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+                let bf = ldsm_x4(sw + swz(brow, ks * 2 + ((lane >> 3) & 1)));
+                mma_f16(&mut acc[2 * np], &af, bf[0], bf[1]);
+                mma_f16(&mut acc[2 * np + 1], &af, bf[2], bf[3]);
+            });
+        });
+        if kc + 1 < nk {
+            store(cur ^ 1, &ar, w0, w1, sc);
+        }
+        _syncthreads();
+        kc += 1;
+    }
+
+    // Epilogue.
+    fa_unroll!(rr < 2 => {
+        let row = wm * 16 + g + rr * 8;
+        if row < cnt {
+            let pr = *sorted.add(off + row) as usize;
+            if GATED {
+                fa_unroll!(nb < 2 => {
+                    fa_unroll!(ee < 2 => {
+                        let col = bx * 32 + wn * 16 + nb * 8 + tig * 2 + ee;
+                        let gate = acc[nb][rr * 2 + ee] * s_exp;
+                        let up = acc[2 + nb][rr * 2 + ee] * s_exp;
+                        let act = beta * math::libm_tanhf(gate / beta) * math::sigmoid_one(gate);
+                        let uv = if lin_beta > 0.0 { lin_beta * math::libm_tanhf(up / lin_beta) } else { up };
+                        *dst.add(pr * n_out as usize + col) = act * uv;
+                    });
+                });
+            } else {
+                let coef = s_exp * *top_w.add(pr);
+                let tok = pr / top_k as usize;
+                fa_unroll!(nb < 4 => {
+                    fa_unroll!(ee < 2 => {
+                        let col = bx * 64 + wn * 32 + nb * 8 + tig * 2 + ee;
+                        red_add_f32(dst.add(tok * n_out as usize + col), acc[nb][rr * 2 + ee] * coef);
+                    });
+                });
+            }
+        }
+    });
+}
+
+/// Up GEMM + SiTU-GLU: grid `(n_ff / 32, max_tiles)`, block 256. `mid[pair, n_ff]`; `n_in % 64 == 0`, `n_ff % 32 == 0`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "ptx-kernel" fn ink_moe_pf_up_f32(
+    mid: *mut f32,
+    x: *const f32,
+    sorted: *const u32,
+    tile_exp: *const u32,
+    tile_off: *const u32,
+    tile_cnt: *const u32,
+    n_tiles: *const u32,
+    eptrs: *const u64,
+    escale: *const f32,
+    n_in: u32,
+    n_ff: u32,
+    top_k: u32,
+    beta: f32,
+    lin_beta: f32,
+) {
+    let s: u32;
+    core::arch::asm!(".shared .align 128 .b8 tllm_inkmoe_up_smem[32768];", "mov.u32 {0}, tllm_inkmoe_up_smem;", out(reg32) s);
+    ink_moe_pf_body::<true>(
+        s,
+        mid,
+        x,
+        sorted,
+        tile_exp,
+        tile_off,
+        tile_cnt,
+        n_tiles,
+        eptrs,
+        escale,
+        core::ptr::null(),
+        n_in,
+        n_ff,
+        top_k,
+        beta,
+        lin_beta,
+    );
+}
+
+/// Down GEMM with fused routed-weight multiply and expert sum (`red.add` into the zeroed `out[tok, h]`):
+/// grid `(h / 64, max_tiles)`, block 256. `n_in % 64 == 0`, `h % 64 == 0`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "ptx-kernel" fn ink_moe_pf_down_f32(
+    out: *mut f32,
+    mid: *const f32,
+    sorted: *const u32,
+    tile_exp: *const u32,
+    tile_off: *const u32,
+    tile_cnt: *const u32,
+    n_tiles: *const u32,
+    eptrs: *const u64,
+    escale: *const f32,
+    wts: *const f32,
+    n_in: u32,
+    h: u32,
+    top_k: u32,
+) {
+    let s: u32;
+    core::arch::asm!(".shared .align 128 .b8 tllm_inkmoe_dn_smem[32768];", "mov.u32 {0}, tllm_inkmoe_dn_smem;", out(reg32) s);
+    ink_moe_pf_body::<false>(
+        s, out, mid, sorted, tile_exp, tile_off, tile_cnt, n_tiles, eptrs, escale, wts, n_in, h, top_k, 0.0, 0.0,
+    );
+}
+
+/// Cut the expert-sorted pairs into tiles of at most 64 pairs of one expert. One thread; `n_exp <= 1024`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_moe_tiles_f32(
+    tile_exp: *mut u32,
+    tile_off: *mut u32,
+    tile_cnt: *mut u32,
+    n_tiles: *mut u32,
+    exp_counts: *const u32,
+    exp_offs: *const u32,
+    n_exp: u32,
+) {
+    if _thread_idx_x() != 0 {
+        return;
+    }
+    let mut nt = 0usize;
+    let mut e = 0usize;
+    while e < n_exp as usize {
+        let c = *exp_counts.add(e) as usize;
+        let o = *exp_offs.add(e) as usize;
+        let mut r = 0usize;
+        while r < c {
+            *tile_exp.add(nt) = e as u32;
+            *tile_off.add(nt) = (o + r) as u32;
+            *tile_cnt.add(nt) = if c - r < MPF_M { (c - r) as u32 } else { MPF_M as u32 };
+            nt += 1;
+            r += MPF_M;
+        }
+        e += 1;
+    }
+    *n_tiles = nt as u32;
+}
