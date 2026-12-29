@@ -25,7 +25,10 @@
 //! (identical to what the CPU path now records), so `truncate_seq` into the middle of a verified
 //! draft is exact.
 
-use crate::expert_arena::{arena_ahead_copy, arena_ahead_plan, arena_route, pred_k, read_seg, Ahead, PRED_ROWS};
+use crate::expert_arena::{
+    arena_ahead_copy, arena_ahead_plan, arena_route, pred_cands, read_seg, Ahead, PredTarget, PRED_ROWS,
+};
+use crate::expert_predict::MAX_LEAD;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 
@@ -822,7 +825,8 @@ struct Scratch {
     moe_cold: wgpu::Buffer,
     /// Next layer's router logits on this layer's FFN input, and the predicted route.
     moe_pred: wgpu::Buffer,
-    moe_pred_route: wgpu::Buffer,
+    moe_pred_xn: wgpu::Buffer,
+    moe_pred_route: Vec<wgpu::Buffer>,
     staging_seg: wgpu::Buffer,
     blocks: wgpu::Buffer,
     bank: wgpu::Buffer,
@@ -922,11 +926,14 @@ impl Scratch {
             moe_out: b("ink_moe_out", mh),
             moe_cold: b("ink_moe_cold", mh),
             moe_pred: b("ink_moe_pred", PRED_ROWS * d.n_experts),
-            moe_pred_route: b("ink_moe_pred_route", PRED_ROWS * 2 * dm.max_topk * 2),
+            moe_pred_xn: b("ink_moe_pred_xn", PRED_ROWS * h),
+            moe_pred_route: (0..MAX_LEAD)
+                .map(|_| b("ink_moe_pred_route", PRED_ROWS * 2 * pred_cands(dm.max_topk, d.n_experts).max(1)))
+                .collect(),
             staging_seg: staging_buf(
                 device,
                 "ink_staging_seg",
-                m * dm.max_topk * 2 + mh + PRED_ROWS * 2 * dm.max_topk * 2,
+                m * dm.max_topk * 2 + mh + MAX_LEAD * PRED_ROWS * 2 * pred_cands(dm.max_topk, d.n_experts).max(1),
             ),
             blocks: b("ink_blocks", dm.max_blocks.max(1) * mh),
             bank: b("ink_bank", dm.max_bank.max(1) * mh),
@@ -1173,7 +1180,10 @@ impl InklingGpuDecoder {
             mapped_at_creation: false,
         });
         let moe_cache = std::sync::Mutex::new(crate::gpu_decode::MoeCache::new(
-            moe_hot.iter().map(|&h| (h != usize::MAX).then_some((desc.n_experts, h))),
+            moe_hot
+                .iter()
+                .enumerate()
+                .map(|(il, &h)| (h != usize::MAX).then(|| (desc.n_experts, h, desc.layers[il].top_k))),
         ));
         Some(Self {
             steps,
@@ -1913,12 +1923,19 @@ impl<'a, 'r> Gb<'a, 'r> {
                 }
                 Step::Layer { slot, ip, loop_idx } => {
                     let out = Self::pick(&[cur, st.prelude, st.bank_out]);
-                    // The next scheduled layer: its experts are predicted from this layer's input.
-                    let next_ip = d.steps[si + 1..].iter().find_map(|n| match n {
-                        Step::Layer { ip, .. } => Some(*ip),
-                        Step::PassStart(_) => None,
-                    });
-                    self.layer(gs, slot, ip, cur, out, loop_idx, next_ip, &mut st)?;
+                    // The next scheduled split layers (up to the lookahead): their experts are
+                    // predicted from this layer's residual.
+                    let la = crate::expert_predict::params().lookahead.min(MAX_LEAD);
+                    let next_ips: Vec<usize> = d.steps[si + 1..]
+                        .iter()
+                        .map_while(|n| match n {
+                            Step::Layer { ip, .. } => Some(*ip),
+                            Step::PassStart(_) => None,
+                        })
+                        .filter(|&np| d.moe_hot[np] != usize::MAX)
+                        .take(la)
+                        .collect();
+                    self.layer(gs, slot, ip, cur, out, loop_idx, &next_ips, &mut st)?;
                     cur = out;
                 }
             }
@@ -1944,7 +1961,7 @@ impl<'a, 'r> Gb<'a, 'r> {
         x: usize,
         out: usize,
         loop_idx: Option<usize>,
-        next_ip: Option<usize>,
+        next_ips: &[usize],
         st: &mut GState,
     ) -> Result<()> {
         let d = self.d;
@@ -2174,48 +2191,61 @@ impl<'a, 'r> Gb<'a, 'r> {
             // end this segment and read back routing, the normed FFN input and the prediction.
             let device = &accel.device;
             let queue = &accel.queue;
-            let mut pred_next: Option<(usize, usize)> = None;
-            if let Some(np) = next_ip.filter(|&np| m <= PRED_ROWS && d.moe_hot[np] != usize::MAX) {
-                let l2 = &desc.layers[np];
-                let kp = pred_k(l2.top_k, desc.n_experts);
-                if kp > 0 {
-                    self.matmul(&l2.router, xn, &s.moe_pred, m)?;
+            let mut pred_meta: Vec<(usize, usize, usize)> = Vec::new();
+            let pm = m.min(PRED_ROWS);
+            {
+                for (lead0, &np) in next_ips.iter().enumerate() {
+                    let l2 = &desc.layers[np];
+                    let kc = pred_cands(l2.top_k, desc.n_experts);
+                    if kc == 0 {
+                        continue;
+                    }
+                    let src = if crate::expert_predict::pred_from_residual() {
+                        self.rms(fx, &d.layers[np].ffn_norm, &s.moe_pred_xn, pm, h, eps)?;
+                        &s.moe_pred_xn
+                    } else {
+                        xn
+                    };
+                    self.matmul(&l2.router, src, &s.moe_pred, pm)?;
                     let pl = &self.accel.pipelines;
                     let prm = MoeRouteParams {
-                        n_tokens: m as u32,
+                        n_tokens: pm as u32,
                         n_experts: desc.n_experts as u32,
-                        top_k: kp as u32,
+                        top_k: kc as u32,
                         use_sigmoid: 1,
-                        norm_weights: 1,
+                        // Raw gate probabilities: the host fuses and normalizes.
+                        norm_weights: 0,
                         has_bias: u32::from(d.layers[np].router_bias.is_some()),
-                        weights_scale: desc.weights_scale,
+                        weights_scale: 0.0,
                         _p: 0,
                     };
                     let bias2 = d.layers[np].router_bias.as_ref().unwrap_or(&d.dummy[0]);
                     self.r.dispatch(
                         &pl.moe.route,
                         &pl.layout_ro_ro_rw,
-                        &[&s.moe_pred, bias2, &s.moe_pred_route],
+                        &[&s.moe_pred, bias2, &s.moe_pred_route[lead0]],
                         bytemuck::bytes_of(&prm),
-                        (m as u32, 1, 1),
+                        (pm as u32, 1, 1),
                     )?;
-                    pred_next = Some((np, m * kp * 2));
+                    pred_meta.push((np, lead0 + 1, pm * kc * 2));
                 }
             }
             self.r.pass = None;
             let route_words = n_slots * 2;
             let xn_words = m * h;
-            let pred_words = pred_next.map_or(0, |p| p.1);
+            let pred_words: usize = pred_meta.iter().map(|p| p.2).sum();
             self.enc.copy_buffer_to_buffer(&s.moe_route, 0, &s.staging_seg, 0, (route_words * 4) as u64);
             self.enc.copy_buffer_to_buffer(xn, 0, &s.staging_seg, (route_words * 4) as u64, (xn_words * 4) as u64);
-            if pred_words > 0 {
+            let mut pred_off = route_words + xn_words;
+            for &(_, lead, words) in &pred_meta {
                 self.enc.copy_buffer_to_buffer(
-                    &s.moe_pred_route,
+                    &s.moe_pred_route[lead - 1],
                     0,
                     &s.staging_seg,
-                    ((route_words + xn_words) * 4) as u64,
-                    (pred_words * 4) as u64,
+                    (pred_off * 4) as u64,
+                    (words * 4) as u64,
                 );
+                pred_off += words;
             }
             let done = std::mem::replace(
                 &mut *self.enc,
@@ -2229,10 +2259,22 @@ impl<'a, 'r> Gb<'a, 'r> {
             let banks = [&l.gate_up, &l.down];
             let cold = arena_route(&d.moe_cache, ip, hot, &mut route, top_k, &banks, self.inner, accel)?;
             queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&route));
-            let next_banks = pred_next.map(|(np, _)| (np, [&desc.layers[np].gate_up, &desc.layers[np].down]));
-            let ahead = match &next_banks {
-                Some((np, nb)) => arena_ahead_plan(&d.moe_cache, *np, d.moe_hot[*np], &seg.pred, nb, self.inner, accel),
-                None => Ahead::none(),
+            let ahead = if pred_meta.is_empty() {
+                Ahead::none()
+            } else {
+                let mut at = 0;
+                let mut targets = Vec::with_capacity(pred_meta.len());
+                for &(np, lead, words) in &pred_meta {
+                    targets.push(PredTarget {
+                        il: np,
+                        lead,
+                        hot: d.moe_hot[np],
+                        banks: vec![&desc.layers[np].gate_up, &desc.layers[np].down],
+                        words: &seg.pred[at..at + words],
+                    });
+                    at += words;
+                }
+                arena_ahead_plan(&d.moe_cache, &targets, m.min(PRED_ROWS), self.inner, accel)
             };
             let mut has_cold = false;
             let begin = |enc: &mut wgpu::CommandEncoder| {
@@ -2269,9 +2311,7 @@ impl<'a, 'r> Gb<'a, 'r> {
                 queue.write_buffer(&s.moe_cold, 0, bytemuck::cast_slice(&c));
                 has_cold = true;
             }
-            if let Some((_, nb)) = &next_banks {
-                arena_ahead_copy(&d.moe_cache, &ahead, nb, self.inner, accel)?;
-            }
+            arena_ahead_copy(&d.moe_cache, &ahead, self.inner, accel)?;
             self.r.pass = Some(begin(&mut *self.enc));
             if has_cold {
                 self.add(&s.moe_out, &s.moe_cold, m * h)?;

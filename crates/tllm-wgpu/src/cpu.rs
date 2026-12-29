@@ -955,6 +955,16 @@ enum QkvProj {
     },
 }
 
+/// One MoE layer's FFN input rows as seen by the CPU reference forward pass.
+pub struct MoeTraceRec {
+    pub layer: usize,
+    pub rows: usize,
+    /// Residual stream before the pre-FFN norm (`rows x hidden`).
+    pub resid: Vec<f32>,
+    /// Normed FFN input the router saw (`rows x hidden`).
+    pub xn: Vec<f32>,
+}
+
 #[allow(clippy::large_enum_variant)]
 enum FfnProj {
     Dense {
@@ -1160,6 +1170,7 @@ pub struct CpuGgufBackend {
     max_recurrent_snapshots: usize,
     kv_caches: HashMap<SeqId, SeqState>,
     expert_lru: Mutex<ExpertLruCache>,
+    moe_trace: Mutex<Option<Vec<MoeTraceRec>>>,
     drafter: Option<crate::spec::DesktopDrafter>,
     n_threads: usize,
     num_kv_blocks: usize,
@@ -1186,7 +1197,12 @@ impl CpuGgufBackend {
             .has_tensor("position_embd.weight")
             .then(|| HostWeight::load(&gguf, "position_embd.weight", &plan))
             .transpose()?;
-        let embd_norm_w = load_opt_f32_vec(&gguf, "token_embd_norm.weight")?
+        // LiquidAI's LFM2 GGUFs name the final norm `token_embd_norm` (llama.cpp `tok_norm`, applied
+        // to the last hidden state as `result_norm`); there is no `output_norm` tensor.
+        let lfm2_final_norm = cfg.family == Family::Lfm2
+            && gguf.has_tensor("token_embd_norm.weight")
+            && !gguf.has_tensor("output_norm.weight");
+        let embd_norm_w = if lfm2_final_norm { None } else { load_opt_f32_vec(&gguf, "token_embd_norm.weight")? }
             .or_else(|| cfg.embd_rms_norm.then(|| vec![1.0f32; cfg.hidden]));
         let embd_norm_b = load_opt_f32_vec(&gguf, "token_embd_norm.bias")?;
         let rope_freqs = load_opt_f32_vec(&gguf, "rope_freqs.weight")?;
@@ -1519,7 +1535,11 @@ impl CpuGgufBackend {
             });
         }
 
-        let output_norm_w = load_opt_f32_vec(&gguf, "output_norm.weight")?;
+        let output_norm_w = if lfm2_final_norm {
+            load_opt_f32_vec(&gguf, "token_embd_norm.weight")?
+        } else {
+            load_opt_f32_vec(&gguf, "output_norm.weight")?
+        };
         let output_norm_b = load_opt_f32_vec(&gguf, "output_norm.bias")?;
         let output = if gguf.has_tensor("output.weight") {
             Some(HostWeight::load(&gguf, "output.weight", &plan)?)
@@ -1558,6 +1578,7 @@ impl CpuGgufBackend {
             max_recurrent_snapshots,
             kv_caches: HashMap::new(),
             expert_lru: Mutex::new(ExpertLruCache::new(expert_lru_bytes)),
+            moe_trace: Mutex::new(None),
             drafter: None,
             n_threads,
             num_kv_blocks,
@@ -1571,6 +1592,62 @@ impl CpuGgufBackend {
 
     pub fn placement(&self) -> &TieredPlan {
         &self.plan
+    }
+
+    /// Start (or stop with `false`) recording the MoE routing inputs of every forward pass, for
+    /// offline expert-predictor evaluation (`examples/expert_trace.rs`).
+    pub fn set_moe_trace(&self, on: bool) {
+        *self.moe_trace.lock().unwrap_or_else(|e| e.into_inner()) = on.then(Vec::new);
+    }
+
+    /// Take the records gathered since [`Self::set_moe_trace`] (one per MoE layer per forward call).
+    pub fn take_moe_trace(&self) -> Vec<MoeTraceRec> {
+        self.moe_trace.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// `(n_experts, top_k)` of every layer; `None` for layers without routed experts.
+    pub fn moe_layer_shapes(&self) -> Vec<Option<(usize, usize)>> {
+        self.layers
+            .iter()
+            .map(|l| match &l.ffn {
+                FfnProj::Moe { n_experts, .. } => Some((*n_experts, self.cfg.n_experts_used.clamp(1, *n_experts))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Router outputs MoE layer `layer` computes for the already-normed FFN inputs `xn`
+    /// (`rows x hidden`): `(ranks, probs)`, `n_experts` per row each. `ranks` (probability plus
+    /// selection bias) is what the top-k is taken over; `probs` is the gate weight.
+    pub fn moe_router_scores(&self, layer: usize, xn: &[f32], rows: usize) -> Result<(Vec<f32>, Vec<f32>)> {
+        let FfnProj::Moe { router, router_bias, n_experts, .. } = &self.layers[layer].ffn else {
+            bail!("layer {layer} is not a MoE layer");
+        };
+        let logits = router.matmul(&self.gguf, &CpuOnlyAccel, xn, rows, self.n_threads)?;
+        let sigmoid = self.cfg.moe_gating == MoeGating::Sigmoid;
+        let mut ranks = Vec::with_capacity(rows * n_experts);
+        let mut probs = Vec::with_capacity(rows * n_experts);
+        for r in 0..rows {
+            let l = &logits[r * n_experts..(r + 1) * n_experts];
+            let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f32 = l.iter().map(|&v| (v - mx).exp()).sum::<f32>().max(1e-12);
+            for (i, &v) in l.iter().enumerate() {
+                let p = if sigmoid { sigmoid_f32(v) } else { (v - mx).exp() / sum };
+                probs.push(p);
+                ranks.push(p + router_bias.as_ref().and_then(|b| b.get(i).copied()).unwrap_or(0.0));
+            }
+        }
+        Ok((ranks, probs))
+    }
+
+    /// `layer`'s pre-FFN norm applied to residual rows `x` (`rows x hidden`).
+    pub fn moe_ffn_norm(&self, layer: usize, x: &[f32], rows: usize) -> Result<Vec<f32>> {
+        let lw = &self.layers[layer];
+        let h = self.cfg.hidden;
+        match &lw.ffn_norm_w {
+            Some(w) => self.apply_norm(&CpuOnlyAccel, x, w, lw.ffn_norm_b.as_deref(), rows, h, self.cfg.eps),
+            None => Ok(x.to_vec()),
+        }
     }
 
     pub fn expert_cache_stats(&self) -> ExpertCacheStats {
@@ -2561,6 +2638,11 @@ impl CpuGgufBackend {
             } else {
                 x.clone()
             };
+            if matches!(lw.ffn, FfnProj::Moe { .. }) {
+                if let Some(tr) = self.moe_trace.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    tr.push(MoeTraceRec { layer: il, rows: t_n, resid: x.clone(), xn: ffn_in.clone() });
+                }
+            }
             let mut ffn_out = self.run_ffn(lw, accel, &ffn_in, t_n)?;
             if has_pre_ffn {
                 if let Some(pfn) = &lw.post_ffn_norm_w {

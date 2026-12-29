@@ -20,8 +20,9 @@ use wgpu::util::DeviceExt;
 
 use crate::backend::WgpuAccel;
 use crate::cpu::{CpuGgufBackend, DecodeDesc, DecodeFfn, DecodeMixer, ForwardOut};
-use crate::expert_arena::{arena_ahead_copy, arena_ahead_plan, pred_k, read_seg, Ahead, PRED_ROWS};
+use crate::expert_arena::{arena_ahead_copy, arena_ahead_plan, pred_cands, read_seg, Ahead, PredTarget, PRED_ROWS};
 pub(crate) use crate::expert_arena::{arena_route, ExpertArenaStats, MoeCache};
+use crate::expert_predict::MAX_LEAD;
 use crate::gpu_sample::{GpuSampler, SampleReq};
 use crate::moe_shaders::{MoeCombineParams, MoePackJobsParams, MoeRouteParams, MulMatIdParams, MOE_JOB_STRIDE};
 use crate::shaders::{
@@ -914,7 +915,10 @@ struct Scratch {
     moe_cold: wgpu::Buffer,
     /// Next layer's router logits applied to this layer's FFN input, and the predicted route.
     moe_pred: wgpu::Buffer,
-    moe_pred_route: wgpu::Buffer,
+    /// Residual passed through a target layer's pre-FFN norm (`[PRED_ROWS, hidden]`).
+    moe_pred_xn: wgpu::Buffer,
+    /// Gate candidates per lead (`MAX_LEAD` buffers of `[PRED_ROWS, cands, 2]` words).
+    moe_pred_route: Vec<wgpu::Buffer>,
     /// Split-MoE readback: route `[m * top_k * 2]` then layer input `[m, hidden]`.
     staging_seg: wgpu::Buffer,
     // Final norm / LM head scratch
@@ -958,6 +962,7 @@ impl Scratch {
         let moe_slots = (m * d.max_top_k).max(1);
         let moe_inter = d.max_expert_inter.max(1);
         let moe_exp = d.max_experts.max(1);
+        let pred_cand_cap = pred_cands(d.max_top_k.max(1), moe_exp).max(1);
         let has_moe = d.max_experts > 0;
         let moe_sz = |n: usize| if has_moe { n } else { 4 };
         let sc_sz = |n: usize| if has_shortconv { n } else { 4 };
@@ -1019,11 +1024,14 @@ impl Scratch {
             moe_shared_fo: scratch_buf(device, "moe_shared_fo", moe_sz(m * h)),
             moe_cold: scratch_buf(device, "moe_cold", moe_sz(m * h)),
             moe_pred: scratch_buf(device, "moe_pred", moe_sz(PRED_ROWS * moe_exp)),
-            moe_pred_route: scratch_buf(device, "moe_pred_route", moe_sz(PRED_ROWS * 2 * d.max_top_k.max(1) * 2)),
+            moe_pred_xn: scratch_buf(device, "moe_pred_xn", moe_sz(PRED_ROWS * h)),
+            moe_pred_route: (0..MAX_LEAD)
+                .map(|_| scratch_buf(device, "moe_pred_route", moe_sz(PRED_ROWS * 2 * pred_cand_cap)))
+                .collect(),
             staging_seg: staging_buf(
                 device,
                 "staging_seg",
-                moe_sz(moe_slots * 2 + m * h + PRED_ROWS * 2 * d.max_top_k.max(1) * 2),
+                moe_sz(moe_slots * 2 + m * h + MAX_LEAD * PRED_ROWS * 2 * pred_cand_cap),
             ),
             xf_in: scratch_buf(device, "xf_in", lr * h),
             xf: scratch_buf(device, "xf", lr * h),
@@ -1432,7 +1440,7 @@ impl GpuDecoder {
         let dummy_rw = scratch_buf(device, "dummy_rw", 4);
         let moe_cache =
             std::sync::Mutex::new(MoeCache::new(desc.layers.iter().zip(&moe_hot).map(|(l, &hot)| match &l.ffn {
-                DecodeFfn::Moe { n_experts, .. } if hot != usize::MAX => Some((*n_experts, hot)),
+                DecodeFfn::Moe { n_experts, top_k, .. } if hot != usize::MAX => Some((*n_experts, hot, *top_k)),
                 _ => None,
             })));
         let pipes = Pipes::new(device);
@@ -2517,12 +2525,16 @@ impl GpuDecoder {
                             routed(&mut r)?;
                         } else {
                             // Split layer: experts outside the VRAM arena are computed on the CPU.
-                            // Predict the next split layer's routing on the GPU (its router applied
-                            // to this layer's FFN input; Strata `ahead()`), end this segment and
-                            // read back routing, layer input and prediction.
-                            let mut pred_next: Option<(usize, Vec<&String>, usize)> = None;
-                            if m <= PRED_ROWS && il + 1 < d.layers.len() && self.moe_hot[il + 1] != usize::MAX {
-                                if let DecodeFfn::Moe {
+                            // Predict the next split layers' routing on the GPU (their routers
+                            // applied to this layer's residual through their own pre-FFN norm,
+                            // Pre-gated MoE / Strata `ahead()` generalized to several MoE layers),
+                            // end this segment and read back routing, layer input and the gate
+                            // candidates; the host fuses them with its priors.
+                            let mut pred_meta: Vec<(usize, usize, usize, Vec<&String>)> = Vec::new();
+                            let pm = m.min(PRED_ROWS);
+                            let pred_targets = self.moe_cache.lock().unwrap_or_else(|e| e.into_inner()).lookahead(il);
+                            for (il2, lead) in pred_targets {
+                                let DecodeFfn::Moe {
                                     router: router2,
                                     n_experts: ne2,
                                     top_k: tk2,
@@ -2530,39 +2542,47 @@ impl GpuDecoder {
                                     up_exps: u2,
                                     down_exps: d2,
                                     ..
-                                } = &d.layers[il + 1].ffn
-                                {
-                                    let kp = pred_k(*tk2, *ne2);
-                                    if kp > 0 {
-                                        matmul(&mut r, router2, &s.xn, &s.moe_pred, hidden, *ne2, m)?;
-                                        let p_prm = MoeRouteParams {
-                                            n_tokens: m as u32,
-                                            n_experts: *ne2 as u32,
-                                            top_k: kp as u32,
-                                            use_sigmoid: u32::from(d.moe_use_sigmoid),
-                                            norm_weights: u32::from(d.moe_norm_weights),
-                                            has_bias: u32::from(self.layers[il + 1].router_bias.is_some()),
-                                            weights_scale: d.expert_weights_scale,
-                                            _p: 0,
-                                        };
-                                        let bias2 =
-                                            self.layers[il + 1].router_bias.as_ref().unwrap_or(&self.dummy_bias);
-                                        r.dispatch(
-                                            &pl.moe.route,
-                                            &pl.layout_ro_ro_rw,
-                                            &[&s.moe_pred, bias2, &s.moe_pred_route],
-                                            bytemuck::bytes_of(&p_prm),
-                                            (m as u32, 1, 1),
-                                        )?;
-                                        let nb = [g2, u2, d2].into_iter().filter(|n| !n.is_empty()).collect();
-                                        pred_next = Some((il + 1, nb, m * kp * 2));
-                                    }
+                                } = &d.layers[il2].ffn
+                                else {
+                                    continue;
+                                };
+                                let kc = pred_cands(*tk2, *ne2);
+                                if kc == 0 {
+                                    continue;
                                 }
+                                let src = if crate::expert_predict::pred_from_residual() {
+                                    rms(&mut r, &s.x, &self.layers[il2].ffn_norm, &s.moe_pred_xn, pm, hidden, d.eps)?;
+                                    &s.moe_pred_xn
+                                } else {
+                                    &s.xn
+                                };
+                                matmul(&mut r, router2, src, &s.moe_pred, hidden, *ne2, pm)?;
+                                let p_prm = MoeRouteParams {
+                                    n_tokens: pm as u32,
+                                    n_experts: *ne2 as u32,
+                                    top_k: kc as u32,
+                                    use_sigmoid: u32::from(d.moe_use_sigmoid),
+                                    // Raw gate probabilities: the host fuses and normalizes.
+                                    norm_weights: 0,
+                                    has_bias: u32::from(self.layers[il2].router_bias.is_some()),
+                                    weights_scale: 0.0,
+                                    _p: 0,
+                                };
+                                let bias2 = self.layers[il2].router_bias.as_ref().unwrap_or(&self.dummy_bias);
+                                r.dispatch(
+                                    &pl.moe.route,
+                                    &pl.layout_ro_ro_rw,
+                                    &[&s.moe_pred, bias2, &s.moe_pred_route[lead - 1]],
+                                    bytemuck::bytes_of(&p_prm),
+                                    (pm as u32, 1, 1),
+                                )?;
+                                let nb = [g2, u2, d2].into_iter().filter(|n| !n.is_empty()).collect();
+                                pred_meta.push((il2, lead, pm * kc * 2, nb));
                             }
                             r.pass = None;
                             let route_words = n_slots * 2;
                             let xn_words = m * hidden;
-                            let pred_words = pred_next.as_ref().map_or(0, |p| p.2);
+                            let pred_words: usize = pred_meta.iter().map(|p| p.2).sum();
                             enc.copy_buffer_to_buffer(&s.moe_route, 0, &s.staging_seg, 0, (route_words * 4) as u64);
                             enc.copy_buffer_to_buffer(
                                 &s.xn,
@@ -2571,14 +2591,16 @@ impl GpuDecoder {
                                 (route_words * 4) as u64,
                                 (xn_words * 4) as u64,
                             );
-                            if pred_words > 0 {
+                            let mut pred_off = route_words + xn_words;
+                            for (_, lead, words, _) in &pred_meta {
                                 enc.copy_buffer_to_buffer(
-                                    &s.moe_pred_route,
+                                    &s.moe_pred_route[lead - 1],
                                     0,
                                     &s.staging_seg,
-                                    ((route_words + xn_words) * 4) as u64,
-                                    (pred_words * 4) as u64,
+                                    (pred_off * 4) as u64,
+                                    (words * 4) as u64,
                                 );
+                                pred_off += words;
                             }
                             let done = std::mem::replace(
                                 &mut enc,
@@ -2597,17 +2619,22 @@ impl GpuDecoder {
                             let cold = arena_route(&self.moe_cache, il, hot, &mut route, *top_k, &banks, inner, accel)?;
                             queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&route));
                             // Read-ahead for the next split layer's predicted experts.
-                            let ahead = match &pred_next {
-                                Some((il2, nb, _)) => arena_ahead_plan(
-                                    &self.moe_cache,
-                                    *il2,
-                                    self.moe_hot[*il2],
-                                    &seg.pred,
-                                    nb,
-                                    inner,
-                                    accel,
-                                ),
-                                None => Ahead::none(),
+                            let ahead = if pred_meta.is_empty() {
+                                Ahead::none()
+                            } else {
+                                let mut at = 0;
+                                let mut targets = Vec::with_capacity(pred_meta.len());
+                                for (il2, lead, words, nb) in &pred_meta {
+                                    targets.push(PredTarget {
+                                        il: *il2,
+                                        lead: *lead,
+                                        hot: self.moe_hot[*il2],
+                                        banks: nb.clone(),
+                                        words: &seg.pred[at..at + words],
+                                    });
+                                    at += words;
+                                }
+                                arena_ahead_plan(&self.moe_cache, &targets, m.min(PRED_ROWS), inner, accel)
                             };
                             // Submit the resident experts' work now so the GPU runs it while the
                             // CPU computes the cold experts (colibri / LocalMaxxer relay).
@@ -2638,9 +2665,7 @@ impl GpuDecoder {
                                     has_cold = true;
                                 }
                             }
-                            if let Some((_, nb, _)) = &pred_next {
-                                arena_ahead_copy(&self.moe_cache, &ahead, nb, inner, accel)?;
-                            }
+                            arena_ahead_copy(&self.moe_cache, &ahead, inner, accel)?;
                             r.pass = Some(begin_pass(&mut enc));
                             if has_cold {
                                 add(&mut r, &s.fo, &s.moe_cold, m * hidden)?;

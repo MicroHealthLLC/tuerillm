@@ -8,7 +8,10 @@ pub mod backend;
 pub mod config;
 pub mod cpu;
 pub mod device;
-pub(crate) mod expert_arena;
+#[doc(hidden)]
+pub mod expert_arena;
+#[doc(hidden)]
+pub mod expert_predict;
 pub(crate) mod gpu_decode;
 pub(crate) mod gpu_inkling;
 pub(crate) mod gpu_sample;
@@ -30,7 +33,7 @@ pub use backend::WgpuBackend;
 pub use config::{is_supported_architecture, ActKind, DesktopModelConfig, Family, MoeGating, NormKind, RopeKind};
 pub use cpu::{
     build_synthetic_inkling2_loop_gguf, plan_tiered_placement, CpuGgufBackend, ExpertCacheKey, ExpertCacheStats,
-    ExpertLruCache, TensorPlacement, Tier, TieredBudget, TieredPlan,
+    ExpertLruCache, MoeTraceRec, TensorPlacement, Tier, TieredBudget, TieredPlan,
 };
 pub use device::{
     apple_silicon_bandwidth_gbs, estimate_bandwidth_gbs, estimate_vram_bytes, probe_adapters, select_best_adapter,

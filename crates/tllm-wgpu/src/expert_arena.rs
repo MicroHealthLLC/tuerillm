@@ -8,16 +8,20 @@
 //!   `gmodel.rs:2369`). A routed expert that is not resident takes the slot of the lowest-count
 //!   expert this step does not use, but only when its count beats the victim's by a margin
 //!   (`victim * 1.5 + 0.5`, hysteresis from `gmodel.rs:2395-2425`); otherwise it runs on the CPU.
-//! * **Prediction + read-ahead** (Strata `ExpertStream::ahead()`, `stream.cpp:917-960`). While
-//!   layer `l`'s segment is read back, layer `l + 1`'s router has already been applied to layer
-//!   `l`'s FFN input on the GPU. Its top experts get `madvise(WILLNEED)` read-ahead and, when
-//!   they beat the slot policy, a VRAM copy before the layer's own routing arrives. Hits are
-//!   counted in [`ExpertArenaStats`].
+//! * **Prediction + read-ahead** (Strata `ExpertStream::ahead()` generalized, see
+//!   [`crate::expert_predict`]). While split layer `l`'s segment is read back, the routers of the
+//!   next few *split* layers (not just `l + 1`, and across dense / Mamba / attention layers in
+//!   between) have already been applied to `l`'s residual on the GPU. The host fuses those gate
+//!   candidates with per-sequence frequency and cross-layer co-activation priors, sizes the staged
+//!   set by confidence, starts `madvise(WILLNEED)` read-ahead for every lead and copies into free
+//!   VRAM slots for the nearest leads, before the target layer's own routing arrives. Hits, lead
+//!   and coverage are counted in [`ExpertArenaStats`].
 
 use anyhow::{Context, Result};
 
 use crate::backend::WgpuAccel;
 use crate::cpu::CpuGgufBackend;
+use crate::expert_predict::{ExpertPredictor, MAX_LEAD};
 
 /// Per-token decay of the expert use counts (LocalMaxxer `gmodel.rs:2369`).
 pub(crate) const DECAY: f32 = 0.995;
@@ -26,22 +30,48 @@ const HYST: f32 = 1.5;
 const MARGIN: f32 = 0.5;
 /// A predicted expert counts as this many uses when competing for a slot.
 const SPEC_CREDIT: f32 = 1.0;
-/// Prediction runs for decode-sized steps only: a prefill chunk touches nearly every expert.
-pub(crate) const PRED_ROWS: usize = 4;
+
+/// Slot policy knobs (defaults are LocalMaxxer's `gmodel.rs` values).
+#[derive(Clone, Copy, Debug)]
+pub struct SlotPolicy {
+    /// Per-token decay of the use counts.
+    pub decay: f32,
+    /// A newcomer needs `count > victim * hyst + margin`.
+    pub hyst: f32,
+    pub margin: f32,
+    /// Early (predicted) copies: `Some(m)` admits an expert when its predicted use probability beats
+    /// the victim's per-token use rate by `m` (expected benefit of the copy vs. the eviction).
+    /// `None` keeps the count-credit rule.
+    pub early_margin: Option<f32>,
+}
+
+impl Default for SlotPolicy {
+    fn default() -> Self {
+        Self { decay: DECAY, hyst: HYST, margin: MARGIN, early_margin: None }
+    }
+}
+/// Rows of a step the GPU predicts from: decode and speculative-verify steps use every row, a
+/// prefill chunk uses its first `PRED_ROWS` rows (the staged set grows with the rows, see
+/// [`ExpertPredictor::budget`]).
+pub(crate) const PRED_ROWS: usize = 32;
 
 fn env_usize(name: &str) -> Option<usize> {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok())
 }
 
-/// Experts to predict per row for a layer with `top_k` picks (`TLLM_EXPERT_PREFETCH`, `0` turns
-/// prediction off; default 1.5 x top_k like Strata's `pre_k` 6-10 for top-8 models).
-pub(crate) fn pred_k(top_k: usize, n_experts: usize) -> usize {
-    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let v = ENV.get_or_init(|| env_usize("TLLM_EXPERT_PREFETCH")).unwrap_or(top_k + top_k / 2);
-    if v == 0 {
+/// Gate candidates the GPU returns per row for a target layer with `top_k` picks; `0` turns
+/// prediction off (`TLLM_EXPERT_PREFETCH=0`).
+pub(crate) fn pred_cands(top_k: usize, n_experts: usize) -> usize {
+    if crate::expert_predict::params().lookahead == 0 {
         return 0;
     }
-    v.clamp(top_k, 2 * top_k).min(n_experts)
+    (crate::expert_predict::params().cand_mul * top_k).min(n_experts)
+}
+
+/// `TLLM_EXPERT_PREFETCH=n` caps the staged experts per row at `n` (in units of `top_k`).
+fn pred_cap_mul(top_k: usize) -> Option<f32> {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| env_usize("TLLM_EXPERT_PREFETCH")).filter(|&v| v > 0).map(|v| v as f32 / top_k.max(1) as f32)
 }
 
 /// Most speculative VRAM copies per predicted layer (`TLLM_EXPERT_PREFETCH_LOADS`, Strata `pre_max`).
@@ -51,7 +81,7 @@ fn pred_loads_max() -> usize {
 }
 
 /// The VRAM expert arena of one split MoE layer: the layer's banks hold `slots` experts.
-pub(crate) struct ExpertSlots {
+pub struct ExpertSlots {
     /// Expert id -> slot (`u32::MAX` when not resident).
     slot_of: Vec<u32>,
     /// Slot -> expert id.
@@ -64,11 +94,20 @@ pub(crate) struct ExpertSlots {
     predicted: Vec<bool>,
     /// Experts copied in ahead of their routing and not used yet.
     spec: Vec<bool>,
+    /// Longest lead (layers) of any prediction that staged the expert for the coming routing.
+    lead_of: Vec<u8>,
+    policy: SlotPolicy,
+    /// Decayed number of tokens seen (denominator of the per-token use rate).
+    tokens: f32,
 }
 
 impl ExpertSlots {
     /// Slots `0..hot` start out holding experts `0..hot` (what the loader uploaded).
-    pub(crate) fn new(n_experts: usize, hot: usize) -> Self {
+    pub fn new(n_experts: usize, hot: usize) -> Self {
+        Self::with_policy(n_experts, hot, SlotPolicy::default())
+    }
+
+    pub fn with_policy(n_experts: usize, hot: usize, policy: SlotPolicy) -> Self {
         let mut slot_of = vec![u32::MAX; n_experts];
         for (e, s) in slot_of.iter_mut().enumerate().take(hot) {
             *s = e as u32;
@@ -80,10 +119,40 @@ impl ExpertSlots {
             counts: vec![0.0; n_experts],
             predicted: vec![false; n_experts],
             spec: vec![false; n_experts],
+            lead_of: vec![0; n_experts],
+            policy,
+            tokens: 0.0,
         }
     }
 
-    pub(crate) fn is_resident(&self, e: usize) -> bool {
+    /// Decayed per-token use probability of expert `e`.
+    fn rate(&self, e: usize) -> f32 {
+        self.counts[e] / self.tokens.max(1.0)
+    }
+
+    /// Record that a prediction `lead` layers ahead staged `experts` for the coming routing.
+    pub(crate) fn note_lead(&mut self, experts: &[usize], lead: usize) {
+        for &e in experts {
+            if e < self.lead_of.len() {
+                self.lead_of[e] = self.lead_of[e].max(lead.min(255) as u8);
+            }
+        }
+    }
+
+    /// `(needed experts any prediction had staged, sum of their leads)`; clears the lead marks.
+    pub(crate) fn take_lead_stats(&mut self, needed: &[usize]) -> (u64, u64) {
+        let (mut cov, mut sum) = (0, 0);
+        for &e in needed {
+            if self.lead_of[e] > 0 {
+                cov += 1;
+                sum += u64::from(self.lead_of[e]);
+            }
+        }
+        self.lead_of.fill(0);
+        (cov, sum)
+    }
+
+    pub fn is_resident(&self, e: usize) -> bool {
         self.slot_of.get(e).is_some_and(|&s| s != u32::MAX)
     }
 
@@ -104,7 +173,7 @@ impl ExpertSlots {
 
     /// Settle the prediction made for this step against what the router really picked.
     /// `needed` are the distinct routed experts; returns `(hits, spec_hits)`.
-    pub(crate) fn consume_prediction(&mut self, needed: &[usize]) -> (u64, u64) {
+    pub fn consume_prediction(&mut self, needed: &[usize]) -> (u64, u64) {
         let (mut hits, mut spec_hits) = (0, 0);
         for &e in needed {
             hits += u64::from(self.predicted[e]);
@@ -119,11 +188,12 @@ impl ExpertSlots {
     /// top-k position) for `n_tokens` tokens. Returns the experts to copy in as `(expert, slot)`;
     /// afterwards every needed expert that got a slot maps through `slot_of`, the rest is left to
     /// the CPU.
-    pub(crate) fn plan(&mut self, picks: &[usize], n_tokens: usize, tick: u64) -> Vec<(usize, usize)> {
-        let decay = DECAY.powi(n_tokens.min(i32::MAX as usize) as i32);
+    pub fn plan(&mut self, picks: &[usize], n_tokens: usize, tick: u64) -> Vec<(usize, usize)> {
+        let decay = self.policy.decay.powi(n_tokens.min(i32::MAX as usize) as i32);
         for c in &mut self.counts {
             *c *= decay;
         }
+        self.tokens = self.tokens * decay + n_tokens as f32;
         let mut needed: Vec<usize> = picks.iter().copied().filter(|&e| e < self.counts.len()).collect();
         for &e in &needed {
             self.counts[e] += 1.0;
@@ -140,7 +210,7 @@ impl ExpertSlots {
         let mut loads = Vec::new();
         for e in missing {
             let Some(v) = self.victim(|s| self.last_use[s] < tick) else { break };
-            if self.counts[e] <= self.counts[self.owner[v] as usize] * HYST + MARGIN {
+            if self.counts[e] <= self.counts[self.owner[v] as usize] * self.policy.hyst + self.policy.margin {
                 continue;
             }
             self.assign(e, v, tick);
@@ -149,12 +219,46 @@ impl ExpertSlots {
         loads
     }
 
+    /// Like [`Self::plan_ahead`] for predictions with a use probability: `predicted` holds
+    /// `(expert, p_use)` best first. Under [`SlotPolicy::early_margin`] an expert takes the slot of
+    /// the coldest unpredicted expert only when `p_use` beats that expert's per-token use rate by
+    /// the margin (what the copy saves now vs. what the eviction costs later).
+    pub fn plan_ahead_conf(&mut self, predicted: &[(usize, f32)], max_loads: usize, tick: u64) -> Vec<(usize, usize)> {
+        let Some(margin) = self.policy.early_margin else {
+            let ids: Vec<usize> = predicted.iter().map(|p| p.0).collect();
+            return self.plan_ahead(&ids, max_loads, tick);
+        };
+        self.predicted.fill(false);
+        for &(e, _) in predicted {
+            self.predicted[e] = true;
+        }
+        let mut loads = Vec::new();
+        for &(e, p) in predicted {
+            if loads.len() >= max_loads {
+                break;
+            }
+            if self.slot_of[e] != u32::MAX {
+                continue;
+            }
+            let Some(v) = self.victim(|s| self.last_use[s] < tick && !self.predicted[self.owner[s] as usize]) else {
+                break;
+            };
+            if p <= self.rate(self.owner[v] as usize) + margin {
+                continue;
+            }
+            self.assign(e, v, tick);
+            self.spec[e] = true;
+            loads.push((e, v));
+        }
+        loads
+    }
+
     /// Mark `predicted` (distinct, best first) as expected for this layer's next routing and
     /// choose up to `max_loads` of the non-resident ones to copy in early. Slots used at `tick`
     /// and slots holding other predicted experts are never taken. Returns `(expert, slot)`.
-    pub(crate) fn plan_ahead(&mut self, predicted: &[usize], max_loads: usize, tick: u64) -> Vec<(usize, usize)> {
+    pub fn plan_ahead(&mut self, predicted: &[usize], max_loads: usize, tick: u64) -> Vec<(usize, usize)> {
+        // Early copies from an earlier, longer-lead prediction stay marked until the routing settles them.
         self.predicted.fill(false);
-        self.spec.fill(false);
         for &e in predicted {
             self.predicted[e] = true;
         }
@@ -180,16 +284,23 @@ impl ExpertSlots {
     }
 }
 
-/// Expert arenas of every split MoE layer, plus hit counters for the engine report.
+/// Expert arenas of every split MoE layer, the predictor over them, plus hit counters for the
+/// engine report.
 #[derive(Default)]
 pub(crate) struct MoeCache {
     layers: Vec<Option<ExpertSlots>>,
     tick: u64,
     pub(crate) stats: ExpertArenaStats,
+    /// Predictor over the split layers (ordinal = position among split layers).
+    predictor: Option<ExpertPredictor>,
+    ord_of: Vec<Option<usize>>,
+    layer_of: Vec<usize>,
+    /// `top_k` per split-layer ordinal.
+    top_k: Vec<usize>,
 }
 
 /// Routed expert uses on split layers: already in VRAM, copied into VRAM, or run on the CPU; plus
-/// how well the next-layer prediction did and how many host turns overlapped the GPU.
+/// how well the multi-layer prediction did and how many host turns overlapped the GPU.
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct ExpertArenaStats {
     pub(crate) hits: u64,
@@ -198,7 +309,7 @@ pub(crate) struct ExpertArenaStats {
     pub(crate) bytes_loaded: u64,
     /// Distinct routed experts on layers that had a prediction made for them.
     pub(crate) pred_needed: u64,
-    /// Of those, experts the previous layer's step had predicted.
+    /// Of those, experts the nearest prediction had staged.
     pub(crate) pred_hits: u64,
     /// Experts copied into VRAM ahead of their routing.
     pub(crate) pred_loads: u64,
@@ -208,16 +319,59 @@ pub(crate) struct ExpertArenaStats {
     pub(crate) pred_prefetch: u64,
     /// Split layers whose resident-expert work was submitted before the CPU computed the rest.
     pub(crate) overlapped: u64,
+    /// Decode-sized routings on split layers, and those that had at least one prediction.
+    pub(crate) routings: u64,
+    pub(crate) routings_predicted: u64,
+    /// Routed experts that any prediction (of any lead) had staged, and the sum of their leads in
+    /// split layers (`pred_lead_sum / pred_covered` = mean lead of correct predictions).
+    pub(crate) pred_covered: u64,
+    pub(crate) pred_lead_sum: u64,
+    /// Predictions issued with a lead of more than one layer.
+    pub(crate) pred_far: u64,
 }
 
 impl MoeCache {
-    /// One arena per layer that splits: `Some((n_experts, hot))`.
-    pub(crate) fn new(layers: impl Iterator<Item = Option<(usize, usize)>>) -> Self {
-        Self { layers: layers.map(|l| l.map(|(n, hot)| ExpertSlots::new(n, hot))).collect(), ..Default::default() }
+    /// One arena per layer that splits: `Some((n_experts, hot, top_k))`.
+    pub(crate) fn new(layers: impl Iterator<Item = Option<(usize, usize, usize)>>) -> Self {
+        Self::with_policy(
+            layers,
+            SlotPolicy { early_margin: crate::expert_predict::params().early_margin, ..SlotPolicy::default() },
+        )
+    }
+
+    pub(crate) fn with_policy(layers: impl Iterator<Item = Option<(usize, usize, usize)>>, policy: SlotPolicy) -> Self {
+        let layers: Vec<Option<(usize, usize, usize)>> = layers.collect();
+        let mut ord_of = vec![None; layers.len()];
+        let mut layer_of = Vec::new();
+        let mut shapes = Vec::new();
+        for (il, l) in layers.iter().enumerate() {
+            if let Some((n, _, k)) = *l {
+                ord_of[il] = Some(layer_of.len());
+                layer_of.push(il);
+                shapes.push((n, k));
+            }
+        }
+        let predictor =
+            (!shapes.is_empty()).then(|| ExpertPredictor::new(&shapes, crate::expert_predict::params().clone()));
+        Self {
+            layers: layers.iter().map(|l| l.map(|(n, hot, _)| ExpertSlots::with_policy(n, hot, policy))).collect(),
+            predictor,
+            ord_of,
+            layer_of,
+            top_k: shapes.iter().map(|s| s.1).collect(),
+            ..Default::default()
+        }
     }
 
     pub(crate) fn count_overlap(&mut self) {
         self.stats.overlapped += 1;
+    }
+
+    /// Next split layers after `il` worth predicting, as `(layer, lead in split layers)`.
+    pub(crate) fn lookahead(&self, il: usize) -> Vec<(usize, usize)> {
+        let Some(Some(o)) = self.ord_of.get(il) else { return Vec::new() };
+        let la = crate::expert_predict::params().lookahead.min(MAX_LEAD);
+        (1..=la).filter_map(|d| self.layer_of.get(o + d).map(|&l| (l, d))).collect()
     }
 }
 
@@ -240,21 +394,27 @@ pub(crate) fn arena_route(
     let mut mc = cache.lock().unwrap_or_else(|p| p.into_inner());
     mc.tick += 1;
     let tick = mc.tick;
-    let MoeCache { layers, stats, .. } = &mut *mc;
+    let MoeCache { layers, stats, predictor, ord_of, .. } = &mut *mc;
     let arena = layers.get_mut(il).and_then(Option::as_mut).context("split MoE layer without an expert arena")?;
     let picks: Vec<usize> = (0..n_slots).map(|k| route[k * 2] as usize).collect();
+    if let (Some(pr), Some(Some(o))) = (predictor.as_mut(), ord_of.get(il)) {
+        pr.observe(*o, &picks, n_slots / top_k.max(1));
+    }
     let mut needed = picks.clone();
     needed.sort_unstable();
     needed.dedup();
     needed.retain(|&e| e < arena.slot_of.len());
     let resident_before: std::collections::HashSet<usize> =
         needed.iter().copied().filter(|&e| arena.is_resident(e)).collect();
+    let (covered, lead_sum) = arena.take_lead_stats(&needed);
     let (pred_hits, pred_load_hits) = arena.consume_prediction(&needed);
-    if n_slots / top_k.max(1) <= PRED_ROWS {
-        stats.pred_needed += needed.len() as u64;
-        stats.pred_hits += pred_hits;
-        stats.pred_load_hits += pred_load_hits;
-    }
+    stats.routings += 1;
+    stats.routings_predicted += u64::from(pred_hits > 0 || covered > 0 || pred_load_hits > 0);
+    stats.pred_needed += needed.len() as u64;
+    stats.pred_hits += pred_hits;
+    stats.pred_load_hits += pred_load_hits;
+    stats.pred_covered += covered;
+    stats.pred_lead_sum += lead_sum;
     if hot > 0 {
         let loads = arena.plan(&picks, n_slots / top_k.max(1), tick);
         // Start every disk read first so they overlap, then copy.
@@ -292,79 +452,116 @@ pub(crate) fn arena_route(
     Ok(cold)
 }
 
-/// Early copies chosen for the next layer (see [`arena_ahead_plan`]).
+/// `(layer, [(expert, slot)], bank names)` of one layer's early copies.
+type AheadItem = (usize, Vec<(usize, usize)>, Vec<String>);
+
+/// Early copies chosen for upcoming layers (see [`arena_ahead_plan`]).
 pub(crate) struct Ahead {
-    il: usize,
-    loads: Vec<(usize, usize)>,
+    /// `(layer, [(expert, slot)], bank names)`.
+    items: Vec<AheadItem>,
 }
 
 impl Ahead {
     pub(crate) fn none() -> Self {
-        Self { il: usize::MAX, loads: Vec::new() }
+        Self { items: Vec::new() }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.loads.is_empty()
+        self.items.iter().all(|i| i.1.is_empty())
     }
 }
 
-/// Take the predicted routing of layer `il` (`pred` is its route record `[expert, weight]` per
-/// slot, rows of `top_k_pred` picks): start disk read-ahead for every predicted expert that is not
-/// resident and pick the ones worth an early VRAM copy. `tick_layer` is the layer being executed.
-/// The copies themselves run in [`arena_ahead_copy`], after the CPU's own work, so the read-ahead
-/// has time to land.
-#[allow(clippy::too_many_arguments)]
+/// One predicted layer: the GPU's gate candidates for it (`rows x cands` `[expert, prob]` words).
+pub(crate) struct PredTarget<'a> {
+    pub(crate) il: usize,
+    /// Lead in split layers.
+    pub(crate) lead: usize,
+    /// VRAM slots of the target layer (`0` = none: read-ahead only).
+    pub(crate) hot: usize,
+    pub(crate) banks: Vec<&'a String>,
+    pub(crate) words: &'a [u32],
+}
+
+/// Fuse the GPU's gate candidates for each target layer with the predictor's priors, start disk
+/// read-ahead for the staged experts (every lead) and pick VRAM copies for the near leads.
+/// `rows` is the step's token count. The copies run in [`arena_ahead_copy`], after the CPU's own
+/// work, so the read-ahead has time to land.
 pub(crate) fn arena_ahead_plan(
     cache: &std::sync::Mutex<MoeCache>,
-    il: usize,
-    hot: usize,
-    pred: &[u32],
-    banks: &[&String],
+    targets: &[PredTarget],
+    rows: usize,
     inner: &CpuGgufBackend,
     accel: &WgpuAccel,
 ) -> Ahead {
     let mut mc = cache.lock().unwrap_or_else(|p| p.into_inner());
     let tick = mc.tick;
-    let MoeCache { layers, stats, .. } = &mut *mc;
-    let Some(arena) = layers.get_mut(il).and_then(Option::as_mut) else { return Ahead::none() };
-    let mut ids: Vec<usize> = Vec::new();
-    for pair in pred.as_chunks::<2>().0 {
-        let e = pair[0] as usize;
-        if e < arena.slot_of.len() && !ids.contains(&e) {
-            ids.push(e);
-        }
-    }
-    // Layers with no VRAM slots still record the prediction (hit counting) and get read-ahead.
-    let loads = arena.plan_ahead(&ids, if hot > 0 { pred_loads_max() } else { 0 }, tick);
-    for &e in &ids {
-        if !arena.is_resident(e) || loads.iter().any(|&(le, _)| le == e) {
-            stats.pred_prefetch += 1;
-            for name in banks {
-                prefetch_expert(inner, accel, name, e);
+    let MoeCache { layers, stats, predictor, ord_of, top_k, .. } = &mut *mc;
+    let mut out = Ahead::none();
+    let Some(pr) = predictor.as_ref() else { return out };
+    let vram_lead = pr.params.vram_lead;
+    // Farthest first: the nearest (most accurate) prediction settles the slot flags last.
+    let mut order: Vec<&PredTarget> = targets.iter().collect();
+    order.sort_by_key(|a| std::cmp::Reverse(a.lead));
+    for t in order {
+        let (Some(Some(o)), Some(arena)) = (ord_of.get(t.il), layers.get_mut(t.il).and_then(Option::as_mut)) else {
+            continue;
+        };
+        let n = arena.slot_of.len();
+        let mut gate: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
+        for pair in t.words.as_chunks::<2>().0 {
+            let e = pair[0] as usize;
+            if e < n {
+                *gate.entry(e).or_default() += f32::from_bits(pair[1]).max(0.0);
             }
         }
+        let mut gate: Vec<(usize, f32)> = gate.into_iter().collect();
+        gate.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let ranked = pr.rank(*o, t.lead, &gate);
+        let k = pr.budget(*o, &ranked, rows, pred_cap_mul(top_k[*o]));
+        let sel: Vec<usize> = ranked.iter().take(k).map(|r| r.0).collect();
+        if sel.is_empty() {
+            continue;
+        }
+        stats.pred_far += u64::from(t.lead > 1);
+        arena.note_lead(&sel, t.lead);
+        let max_loads = if t.hot > 0 && t.lead <= vram_lead { pred_loads_max() } else { 0 };
+        // Predicted use probability of each staged expert (the scores sum to 1 over `top_k` picks).
+        let tk = top_k[*o] as f32;
+        let scored: Vec<(usize, f32)> = ranked.iter().take(k).map(|r| (r.0, (r.1 * tk).min(1.0))).collect();
+        let loads = arena.plan_ahead_conf(&scored, max_loads, tick);
+        for &e in &sel {
+            if !arena.is_resident(e) || loads.iter().any(|&(le, _)| le == e) {
+                stats.pred_prefetch += 1;
+                for name in &t.banks {
+                    prefetch_expert(inner, accel, name, e);
+                }
+            }
+        }
+        if !loads.is_empty() {
+            out.items.push((t.il, loads, t.banks.iter().map(|n| (*n).clone()).collect()));
+        }
     }
-    Ahead { il, loads }
+    out
 }
 
 /// Run the early VRAM copies planned by [`arena_ahead_plan`].
 pub(crate) fn arena_ahead_copy(
     cache: &std::sync::Mutex<MoeCache>,
     ahead: &Ahead,
-    banks: &[&String],
     inner: &CpuGgufBackend,
     accel: &WgpuAccel,
 ) -> Result<()> {
-    if ahead.loads.is_empty() {
+    if ahead.is_empty() {
         return Ok(());
     }
     let mut mc = cache.lock().unwrap_or_else(|p| p.into_inner());
-    debug_assert!(ahead.il != usize::MAX);
-    for &(e, slot) in &ahead.loads {
-        for name in banks {
-            mc.stats.bytes_loaded += load_expert_slot(inner, accel, name, e, slot)?;
+    for (_, loads, banks) in &ahead.items {
+        for &(e, slot) in loads {
+            for name in banks {
+                mc.stats.bytes_loaded += load_expert_slot(inner, accel, name, e, slot)?;
+            }
+            mc.stats.pred_loads += 1;
         }
-        mc.stats.pred_loads += 1;
     }
     Ok(())
 }
@@ -514,5 +711,28 @@ mod tests {
         let c0 = a.counts[0];
         a.plan(&[], 100, 2);
         assert!(a.counts[0] < c0 * 0.7, "100 tokens of decay must shrink counts: {c0} -> {}", a.counts[0]);
+    }
+
+    #[test]
+    fn lead_stats_credit_the_longest_lead_and_clear() {
+        let mut a = ExpertSlots::new(8, 2);
+        a.note_lead(&[1, 2, 3], 1);
+        a.note_lead(&[2, 3], 3);
+        // Needed 2 (lead 3), 3 (lead 3), 5 (never staged).
+        assert_eq!(a.take_lead_stats(&[2, 3, 5]), (2, 6));
+        assert_eq!(a.take_lead_stats(&[2, 3, 5]), (0, 0), "marks are cleared once taken");
+    }
+
+    #[test]
+    fn lookahead_skips_layers_without_a_split_arena() {
+        // Layers: 0 dense, 1 split, 2 mamba/attention (no MoE), 3 fully resident MoE, 4 split, 5 split.
+        let layers = vec![None, Some((8, 2, 2)), None, None, Some((8, 2, 2)), Some((8, 2, 2))];
+        let c = MoeCache::new(layers.into_iter());
+        let la = crate::expert_predict::params().lookahead;
+        if la >= 2 {
+            assert_eq!(&c.lookahead(1)[..2], &[(4, 1), (5, 2)], "leads count split layers, not il + 1");
+        }
+        assert!(c.lookahead(0).is_empty(), "layer 0 is not split");
+        assert!(c.lookahead(5).is_empty(), "nothing after the last split layer");
     }
 }

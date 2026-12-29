@@ -917,6 +917,11 @@ impl WgpuBackend {
                         "pred_needed": a.pred_needed, "pred_hits": a.pred_hits, "pred_loads": a.pred_loads,
                         "pred_load_hits": a.pred_load_hits, "pred_prefetch": a.pred_prefetch,
                         "overlapped": a.overlapped,
+                        "routings": a.routings, "routings_predicted": a.routings_predicted,
+                        "pred_covered": a.pred_covered, "pred_lead_sum": a.pred_lead_sum,
+                        "pred_far": a.pred_far,
+                        "pred_recall": a.pred_covered as f64 / a.pred_needed.max(1) as f64,
+                        "pred_mean_lead": a.pred_lead_sum as f64 / a.pred_covered.max(1) as f64,
                     })
                 }),
             }),
