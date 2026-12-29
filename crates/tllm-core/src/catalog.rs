@@ -100,6 +100,30 @@ pub const CATALOG: &[CatalogEntry] = &[
         min_vram_gb: 48,
         summary: "Dense 65B thin-and-deep agentic-coding model: 1024-window SWA + global NoPE, gated attention, value residuals (2x48 GB with TP; BF16 needs 4x48 GB)",
     },
+    // --- NemotronH (nemotron_h / nemotron_h_moe) ---
+    CatalogEntry {
+        id: "nemotron-cascade-3-30b",
+        category: "chat",
+        kind: ModelKind::Chat,
+        label: "NVIDIA Nemotron-Labs Cascade 3 30B-A3B (Q4_K_M)",
+        source: "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF:Q4_K_M",
+        format: "GGUF",
+        approx_gb: 24.5,
+        min_vram_gb: 32,
+        summary: "Hybrid Mamba-2 + attention + 128-expert MoE (3B active) reasoning and agentic-coding model, 1M context (Q8_0 and the BF16 safetensors also load)",
+    },
+    CatalogEntry {
+        id: "nemotron-cascade-3-30b-bf16",
+        category: "chat",
+        kind: ModelKind::Chat,
+        label: "NVIDIA Nemotron-Labs Cascade 3 30B-A3B (BF16 safetensors)",
+        source: "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
+        format: "SAFETENSORS",
+        approx_gb: 63.2,
+        min_vram_gb: 48,
+        summary: "Original BF16 checkpoint of Nemotron Cascade 3 (quantized on load; fits one 48 GB GPU as Q8_0)",
+    },
+    // --- end NemotronH ---
     CatalogEntry {
         id: "nemochonk-95b",
         category: "chat",

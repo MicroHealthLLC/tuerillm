@@ -17,6 +17,7 @@ pub mod iq_grids;
 pub mod jwt;
 pub mod kv;
 pub mod media;
+pub mod nemotron_h_ref;
 pub mod ngram;
 pub mod ops;
 pub mod overlap;
