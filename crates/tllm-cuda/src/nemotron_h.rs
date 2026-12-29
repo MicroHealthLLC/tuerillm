@@ -545,9 +545,46 @@ impl Src {
     }
 }
 
-/// `Q8_0` bytes of `raw` (borrowed when already `Q8_0`), converted on all cores.
-fn to_q8_0<'a>(raw: &'a Raw2D<'a>) -> Result<Cow<'a, [u8]>> {
-    if raw.ty == GgmlType::Q8_0 {
+/// MXFP4 (OCP E8M0 scale + 32 x E2M1, ggml layout) of one row of f32 values; the block scale is the
+/// better (lower squared error) of the two power-of-two candidates around `amax / 6`.
+fn quantize_mxfp4(row: &[f32], out: &mut Vec<u8>) {
+    for blk in row.chunks_exact(32) {
+        let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let base = if amax > 0.0 { (amax / 6.0).log2().ceil() as i32 } else { 0 };
+        let mut best = (f32::INFINITY, 127u8, [0u8; 32]);
+        for e in [base - 1, base] {
+            let eb = (e + 127).clamp(1, 254) as u8;
+            let d = ops::e8m0_to_f32(eb);
+            let mut codes = [0u8; 32];
+            let mut err = 0f32;
+            for (j, &v) in blk.iter().enumerate() {
+                let x = (v / d).abs();
+                let (mut bi, mut be) = (0usize, f32::INFINITY);
+                for (k, &c) in ops::MXFP4_VALUES[..8].iter().enumerate() {
+                    let ee = (x - c).abs();
+                    if ee < be {
+                        be = ee;
+                        bi = k;
+                    }
+                }
+                codes[j] = bi as u8 | if v < 0.0 { 8 } else { 0 };
+                let rec = ops::MXFP4_VALUES[bi] * d;
+                err += (v.abs() - rec) * (v.abs() - rec);
+            }
+            if err < best.0 {
+                best = (err, eb, codes);
+            }
+        }
+        out.push(best.1);
+        for j in 0..16 {
+            out.push(best.2[j] | (best.2[j + 16] << 4));
+        }
+    }
+}
+
+/// `Q8_0` (or MXFP4 when `mx`) bytes of `raw` (borrowed when already `Q8_0`), converted on all cores.
+fn to_q8_0<'a>(raw: &'a Raw2D<'a>, mx: bool) -> Result<Cow<'a, [u8]>> {
+    if raw.ty == GgmlType::Q8_0 && !mx {
         return Ok(Cow::Borrowed(&raw.bytes));
     }
     ensure!(raw.n_in.is_multiple_of(32), "cannot re-quantize n_in {} (not a multiple of 32)", raw.n_in);
@@ -562,9 +599,14 @@ fn to_q8_0<'a>(raw: &'a Raw2D<'a>) -> Result<Cow<'a, [u8]>> {
                     let (r0, r1) = ((t * per).min(raw.n_out), ((t + 1) * per).min(raw.n_out));
                     let mut row = vec![0.0f32; raw.n_in];
                     let mut out = Vec::with_capacity((r1 - r0) * raw.n_in / 32 * 34);
+                    let _ = mx;
                     for r in r0..r1 {
                         ops::dequant_gguf_row(raw.ty, &raw.bytes[r * row_src..(r + 1) * row_src], &mut row)?;
-                        ops::quantize_q8_0(&row, &mut out);
+                        if mx {
+                            quantize_mxfp4(&row, &mut out);
+                        } else {
+                            ops::quantize_q8_0(&row, &mut out);
+                        }
                     }
                     Ok(out)
                 })
@@ -572,7 +614,7 @@ fn to_q8_0<'a>(raw: &'a Raw2D<'a>) -> Result<Cow<'a, [u8]>> {
             .collect();
         hs.into_iter().map(|h| h.join().expect("requant thread panicked")).collect()
     });
-    let mut all = Vec::with_capacity(raw.n_out * raw.n_in / 32 * 34);
+    let mut all = Vec::with_capacity(raw.n_out * raw.n_in / 32 * if mx { 17 } else { 34 });
     for p in parts {
         all.extend_from_slice(&p?);
     }
@@ -589,7 +631,7 @@ fn upload_bytes(s: &Arc<CudaStream>, bytes: &[u8]) -> Result<CudaSlice<u8>> {
 }
 
 /// Upload a dense weight: `Q8_0` when `n_in` allows it (the tuned path), else its native type.
-fn upload_weight(s: &Arc<CudaStream>, raw: &Raw2D<'_>, keep_native: bool) -> Result<QuantWeight> {
+fn upload_weight(s: &Arc<CudaStream>, raw: &Raw2D<'_>, keep_native: bool, mx: bool) -> Result<QuantWeight> {
     if keep_native || !raw.n_in.is_multiple_of(32) {
         let (ty, bytes): (GgmlType, Cow<[u8]>) = if raw.ty.has_gpu_kernel() {
             (raw.ty, Cow::Borrowed(&raw.bytes))
@@ -608,23 +650,35 @@ fn upload_weight(s: &Arc<CudaStream>, raw: &Raw2D<'_>, keep_native: bool) -> Res
         };
         return Ok(QuantWeight { bytes: upload_bytes(s, &bytes)?, ty, n_in: raw.n_in, n_out: raw.n_out });
     }
-    let q = to_q8_0(raw)?;
-    Ok(QuantWeight { bytes: upload_bytes(s, &q)?, ty: GgmlType::Q8_0, n_in: raw.n_in, n_out: raw.n_out })
+    let q = to_q8_0(raw, mx)?;
+    let ty = if mx { GgmlType::MXFP4 } else { GgmlType::Q8_0 };
+    Ok(QuantWeight { bytes: upload_bytes(s, &q)?, ty, n_in: raw.n_in, n_out: raw.n_out })
 }
 
 /// One MoE projection of every expert: a single slab of `Q8_0` rows plus the device pointer table.
 struct Bank {
     _bytes: CudaSlice<u8>,
     ptrs: CudaSlice<u64>,
+    ty: GgmlType,
 }
 
-fn load_bank(s: &Arc<CudaStream>, src: &Src, layer: usize, up: bool, n_exp: usize) -> Result<Bank> {
+/// `TLLM_NH_QUANT`: `q8_0` (default), `mxfp4` (routed experts in MXFP4, half the bytes) or `mxfp4-all`
+/// (also the Mamba / shared-expert / MLP projections). Returns `(experts, dense)`.
+fn nh_quant_mode() -> (bool, bool) {
+    match std::env::var("TLLM_NH_QUANT").as_deref() {
+        Ok("mxfp4") => (true, false),
+        Ok("mxfp4-all") => (true, true),
+        _ => (false, false),
+    }
+}
+
+fn load_bank(s: &Arc<CudaStream>, src: &Src, layer: usize, up: bool, n_exp: usize, mx: bool) -> Result<Bank> {
     let mut slab: Vec<u8> = Vec::new();
     let mut per = 0usize;
     for e in 0..n_exp {
         let raw = src.expert(layer, up, e)?;
         ensure!(raw.n_in.is_multiple_of(32), "expert width {} must be a multiple of 32", raw.n_in);
-        let q = to_q8_0(&raw)?;
+        let q = to_q8_0(&raw, mx)?;
         if e == 0 {
             per = q.len();
             slab.reserve(per * n_exp);
@@ -635,7 +689,7 @@ fn load_bank(s: &Arc<CudaStream>, src: &Src, layer: usize, up: bool, n_exp: usiz
     let dev = upload_bytes(s, &slab)?;
     let base = dev.device_ptr(s).0;
     let ptrs: Vec<u64> = (0..n_exp).map(|e| base + (e * per) as u64).collect();
-    Ok(Bank { _bytes: dev, ptrs: s.clone_htod(&ptrs)? })
+    Ok(Bank { _bytes: dev, ptrs: s.clone_htod(&ptrs)?, ty: if mx { GgmlType::MXFP4 } else { GgmlType::Q8_0 } })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -857,12 +911,16 @@ impl NemotronHBackend {
         let h = cfg.hidden;
         let fvec = |name: &str| -> Result<CudaSlice<f32>> { Ok(s.clone_htod(&src.vec_f32(name)?)?) };
 
-        let embd = upload_weight(&s, &src.raw2d(&src.global("embd"))?, false)?;
+        let (mx_exp, mx_dense) = nh_quant_mode();
+        if mx_exp {
+            tracing::info!("Nemotron-H: MXFP4 weights (experts{})", if mx_dense { " + dense projections" } else { "" });
+        }
+        let embd = upload_weight(&s, &src.raw2d(&src.global("embd"))?, false, false)?;
         ensure!(embd.n_in == h, "embedding width {} != hidden {h}", embd.n_in);
         let out_norm = fvec(&src.global("norm"))?;
         let lm_head = {
             let n = src.global("out");
-            src.has(&n).then(|| src.raw2d(&n).and_then(|r| upload_weight(&s, &r, false))).transpose()?
+            src.has(&n).then(|| src.raw2d(&n).and_then(|r| upload_weight(&s, &r, false, false))).transpose()?
         };
 
         let n = cfg.n_layers();
@@ -870,7 +928,9 @@ impl NemotronHBackend {
         let mut ord = Vec::with_capacity(n);
         let (mut nm, mut na) = (0usize, 0usize);
         for i in 0..n {
-            let w = |key: K| -> Result<QuantWeight> { upload_weight(&s, &src.raw2d(&src.name(i, key))?, false) };
+            let w = |key: K| -> Result<QuantWeight> { upload_weight(&s, &src.raw2d(&src.name(i, key))?, false, false) };
+            let wd =
+                |key: K| -> Result<QuantWeight> { upload_weight(&s, &src.raw2d(&src.name(i, key))?, false, mx_dense) };
             let v = |key: K| fvec(&src.name(i, key));
             let norm = v(K::Norm)?;
             let layer = match cfg.kinds[i] {
@@ -887,14 +947,14 @@ impl NemotronHBackend {
                     ensure!(conv_w.len() == cfg.conv_dim() * cfg.conv_k, "layer {i}: conv weight size mismatch");
                     LayerW::Mamba(MambaW {
                         norm,
-                        in_proj: w(K::SsmIn)?,
+                        in_proj: wd(K::SsmIn)?,
                         conv_w: s.clone_htod(&conv_w)?,
                         conv_b: v(K::ConvB)?,
                         dt_bias: v(K::DtBias)?,
                         a: s.clone_htod(&a)?,
                         d: v(K::D)?,
                         gnorm: v(K::SsmNorm)?,
-                        out_proj: w(K::SsmOut)?,
+                        out_proj: wd(K::SsmOut)?,
                     })
                 }
                 NhKind::Attn => {
@@ -904,20 +964,20 @@ impl NemotronHBackend {
                 }
                 NhKind::Moe => {
                     ord.push(0);
-                    let router = upload_weight(&s, &src.raw2d(&src.name(i, K::Router))?, true)?;
+                    let router = upload_weight(&s, &src.raw2d(&src.name(i, K::Router))?, true, false)?;
                     LayerW::Moe(MoeW {
                         norm,
                         router,
                         bias: v(K::RouterBias)?,
-                        up: load_bank(&s, &src, i, true, cfg.n_exp)?,
-                        down: load_bank(&s, &src, i, false, cfg.n_exp)?,
-                        up_sh: w(K::UpSh)?,
-                        down_sh: w(K::DownSh)?,
+                        up: load_bank(&s, &src, i, true, cfg.n_exp, mx_exp)?,
+                        down: load_bank(&s, &src, i, false, cfg.n_exp, mx_exp)?,
+                        up_sh: wd(K::UpSh)?,
+                        down_sh: wd(K::DownSh)?,
                     })
                 }
                 NhKind::Mlp => {
                     ord.push(0);
-                    LayerW::Mlp(MlpW { norm, up: w(K::Up)?, down: w(K::Down)? })
+                    LayerW::Mlp(MlpW { norm, up: wd(K::Up)?, down: wd(K::Down)? })
                 }
             };
             layers.push(layer);
@@ -1266,9 +1326,9 @@ impl NemotronHBackend {
             top_k: tk as u32,
             n_in: h as u32,
             n_ff: c.moe_ff as u32,
-            up_ty: GgmlType::Q8_0,
-            gate_ty: GgmlType::Q8_0,
-            down_ty: GgmlType::Q8_0,
+            up_ty: w.up.ty,
+            gate_ty: w.up.ty,
+            down_ty: w.down.ty,
             act_kind: 2,
             clamp: 0.0,
         };
@@ -1295,7 +1355,7 @@ impl NemotronHBackend {
                     inter_act: &mut sc.inter_act,
                 },
             )?;
-        } else if self.k.moe_w8a8_supports(&[GgmlType::Q8_0], h, c.moe_ff, ne)
+        } else if self.k.moe_w8a8_supports(&[w.up.ty, w.down.ty], h, c.moe_ff, ne)
             && !crate::moe::prefill_prefers_grouped(&shape, m)
         {
             self.k.moe_prefill_w8a8(
@@ -1312,7 +1372,7 @@ impl NemotronHBackend {
                 tk,
                 h,
                 c.moe_ff,
-                (GgmlType::Q8_0, GgmlType::Q8_0, GgmlType::Q8_0),
+                (w.up.ty, w.up.ty, w.down.ty),
                 2,
                 0.0,
             )?;
@@ -1962,6 +2022,19 @@ mod tests {
         let mut idx: Vec<usize> = (0..g.len()).collect();
         idx.sort_by(|&x, &y| g[y].total_cmp(&g[x]));
         assert!(idx.iter().take(3).any(|&i| i == am(c)), "{what}: CPU argmax {} not in GPU top-3", am(c));
+    }
+
+    #[test]
+    fn mxfp4_requant_round_trips_within_tolerance() {
+        let row: Vec<f32> = (0..128).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.013).collect();
+        let mut q = Vec::new();
+        quantize_mxfp4(&row, &mut q);
+        assert_eq!(q.len(), 4 * 17);
+        let mut back = vec![0f32; 128];
+        ops::dequant_mxfp4(&q, &mut back);
+        let rms = (row.iter().map(|v| v * v).sum::<f32>() / 128.0).sqrt();
+        let err = (row.iter().zip(&back).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / 128.0).sqrt();
+        assert!(err < 0.2 * rms, "mxfp4 rms error {err} vs signal {rms}");
     }
 
     #[test]
