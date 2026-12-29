@@ -148,6 +148,24 @@ Every push to `main` automatically builds, verifies, and publishes versioned **A
 
 ### Quick Install
 
+**One line (recommended).** This installs the `tuerillm` command and its short name `tllm` in your user bin folder and adds that folder to PATH. Then `tuerillm update` keeps it current.
+
+```bash
+# Linux and macOS
+curl -fsSL https://github.com/MicroHealthLLC/tuerillm/releases/latest/download/install.sh | sh
+```
+```powershell
+# Windows (PowerShell)
+irm https://github.com/MicroHealthLLC/tuerillm/releases/latest/download/install.ps1 | iex
+```
+
+The installer downloads the standalone binary for your OS and CPU, checks it against `SHA256SUMS.txt`, and runs `tuerillm install`:
+
+- **Linux and macOS:** copies it to `~/.local/bin` (`/usr/local/bin` as root), links `tllm`, and adds a marked block to `~/.bashrc`, `~/.zshrc`, `~/.profile` and fish.
+- **Windows:** copies it to `%LOCALAPPDATA%\Programs\TueriLLM\bin`, writes `tllm.cmd` next to it, and adds that folder to your user Path.
+
+Downloaded the app, AppImage, zip or tarball instead? TueriLLM registers itself the same way the first time you open its TUI. You can also run `tuerillm install` yourself. `tuerillm uninstall` undoes either one. The `.deb`, `.rpm` and macOS `.pkg` install `tuerillm` and `tllm` system-wide.
+
 **Linux (Debian / Ubuntu `.deb` or RHEL / Fedora `.rpm`):**
 ```bash
 # Verify downloaded artifact against SHA256SUMS.txt
@@ -170,7 +188,9 @@ chmod +x TueriLLM-*-x86_64.AppImage && ./TueriLLM-*-x86_64.AppImage
    binary with native Metal support) and opens Terminal running the TUI Control Center.
 2. Open **TueriLLM** from Applications or Launchpad.
 
-Optional CLI installer (adds `/usr/local/bin/tuerillm` and zsh/bash/fish completions; also good for scripts/MDM):
+The first time it opens, the app registers `tuerillm` and `tllm` in `~/.local/bin` (see above). From then on, the app runs that copy, so `tuerillm update` keeps both current.
+
+Optional CLI installer (adds `/usr/local/bin/tuerillm`, `/usr/local/bin/tllm` and zsh/bash/fish completions; also good for scripts/MDM):
 ```bash
 sudo installer -pkg TueriLLM-*-macos-universal.pkg -target /
 tuerillm desktop status
@@ -197,9 +217,10 @@ home directory are kept).
 
 **Windows (PowerShell):**
 ```powershell
-Expand-Archive tuerillm-*-windows-x86_64.zip -DestinationPath "$env:LOCALAPPDATA\TueriLLM"
-& "$env:LOCALAPPDATA\TueriLLM\tuerillm-*-windows-x86_64\tuerillm.exe" desktop
+irm https://github.com/MicroHealthLLC/tuerillm/releases/latest/download/install.ps1 | iex
+tllm            # or: tuerillm (in a new terminal)
 ```
+Or unzip `tuerillm-*-windows-x86_64.zip` and run `tuerillm.exe` once: it registers itself (`tuerillm install`).
 
 **Build from source (all OSes — no Python, no CUDA toolkit required):**
 ```bash
@@ -239,6 +260,7 @@ tuerillm plan unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --simulate 2xL40S
 tuerillm                               full-screen TUI: menu bar, chat & command output (or `tuerillm ui`)
 tuerillm classic                       the classic step-by-step menu Control Center
 tuerillm update [--check] [--json] [-y]  update to the latest GitHub release (sha256-verified, in place)
+tuerillm install | uninstall           add / remove `tuerillm` and the short name `tllm` on your PATH
 tuerillm desktop [hardware|models]     Desktop Mode TUI, hardware/RAM/VRAM/storage probe, and curated catalog
 tuerillm serve [MODEL] [--mode server|desktop] [--autotune] [--tp N] [--dp N] [--gpu-memory-utilization F]
                        [--max-model-len N] [--kv-cache-dtype fp8] [--isq q4_k] [--mcp-api-key KEY] [--tls-self-signed]

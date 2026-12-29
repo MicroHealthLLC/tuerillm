@@ -158,6 +158,7 @@ pub const MENUS: &[Menu] = &[
             run("&Version", "/version"),
             run("Check for &updates", "/update check"),
             run("Update &TueriLLM", "/update"),
+            run("Add tuerillm and tllm to &PATH", "/install"),
         ],
     },
 ];

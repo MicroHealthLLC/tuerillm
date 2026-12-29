@@ -9,6 +9,7 @@ fi
 
 for link_path in \
     /usr/local/bin/tuerillm \
+    /usr/local/bin/tllm \
     /usr/local/share/zsh/site-functions/_tuerillm \
     /usr/local/etc/bash_completion.d/tuerillm \
     /usr/local/share/fish/vendor_completions.d/tuerillm.fish; do

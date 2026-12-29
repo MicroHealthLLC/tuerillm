@@ -20,6 +20,11 @@ contents:
     file_info:
       mode: 0755
 
+  # The short name: `tllm` runs the same binary.
+  - src: /usr/bin/tuerillm
+    dst: /usr/bin/tllm
+    type: symlink
+
   - src: ${STAGING_DIR}/systemd/tuerillm.service
     dst: /usr/lib/systemd/system/tuerillm.service
     file_info:

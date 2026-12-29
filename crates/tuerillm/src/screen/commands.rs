@@ -93,6 +93,7 @@ pub const COMMANDS: &[Command] = &[
     g("classic", "The classic menu Control Center"),
     b("version", "", "This TueriLLM's version"),
     b("update", "[check]", "Check GitHub for a new release and install it"),
+    b("install", "", "Add `tuerillm` and the short name `tllm` to your PATH"),
     hide(cli("cli", "<subcommand> [args]", "Run any tuerillm subcommand here", &[])),
 ];
 

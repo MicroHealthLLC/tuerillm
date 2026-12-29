@@ -1,12 +1,14 @@
 #!/bin/bash
 # Run by Terminal.app when TueriLLM.app is opened.
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+# The registered copy first (`tuerillm install`, done automatically on first launch):
+# `tuerillm update` keeps it current, so the app opens the newest version.
 for candidate in \
-    "${SELF_DIR}/tuerillm" \
+    "${HOME}/.local/bin/tuerillm" \
     /usr/local/bin/tuerillm \
     /usr/local/tuerillm/bin/tuerillm \
+    "${SELF_DIR}/tuerillm" \
     /opt/homebrew/bin/tuerillm \
-    "${HOME}/.local/bin/tuerillm" \
     "$(command -v tuerillm 2>/dev/null)"; do
     if [[ -n "${candidate}" && -x "${candidate}" ]]; then
         clear

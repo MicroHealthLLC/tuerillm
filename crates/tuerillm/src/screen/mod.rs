@@ -193,6 +193,9 @@ pub async fn run(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Res
     s.app.version = crate::update::CURRENT_VERSION.to_owned();
     s.refresh_status();
     s.welcome();
+    if let Some(msg) = crate::install::auto_register() {
+        s.app.notice(if msg.starts_with("Could not") { Level::Warn } else { Level::Ok }, msg);
+    }
     s.spawn_startup_tasks();
 
     terminal::install_panic_hook();
@@ -660,6 +663,14 @@ impl Session {
                 );
             }
             "version" => self.app.notice(Level::Info, format!("TueriLLM {}", crate::update::CURRENT_VERSION)),
+            "install" => match crate::install::install(&crate::install::InstallArgs::default()) {
+                Ok(lines) => {
+                    for l in lines {
+                        self.app.notice(Level::Ok, l);
+                    }
+                }
+                Err(e) => self.app.notice(Level::Error, format!("{e:#}")),
+            },
             "update" => {
                 if rest == "check" {
                     let tx = self.tx.clone();

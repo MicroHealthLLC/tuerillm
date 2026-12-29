@@ -12,6 +12,7 @@ link() {
 }
 
 link "${PREFIX}/bin/tuerillm"                  "/usr/local/bin/tuerillm"
+link "${PREFIX}/bin/tuerillm"                  "/usr/local/bin/tllm"
 link "${PREFIX}/completions/_tuerillm"         "/usr/local/share/zsh/site-functions/_tuerillm"
 link "${PREFIX}/completions/tuerillm.bash"     "/usr/local/etc/bash_completion.d/tuerillm"
 link "${PREFIX}/completions/tuerillm.fish"     "/usr/local/share/fish/vendor_completions.d/tuerillm.fish"

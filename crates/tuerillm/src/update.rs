@@ -143,11 +143,7 @@ async fn fetch_latest_once(client: &reqwest::Client) -> Result<Release> {
 }
 
 fn cache_path() -> PathBuf {
-    let home = std::env::var_os("USERPROFILE")
-        .filter(|_| cfg!(windows))
-        .map(PathBuf::from)
-        .unwrap_or_else(tllm_core::config::home_dir);
-    home.join(".tuerillm").join("update-check.json")
+    crate::install::user_home().join(".tuerillm").join("update-check.json")
 }
 
 fn now_secs() -> u64 {
@@ -258,10 +254,12 @@ fn detect_install() -> Result<InstallKind> {
             return Ok(InstallKind::Rpm);
         }
     }
-    if cfg!(target_os = "macos")
-        && (exe_s.contains(".app/Contents/MacOS/")
-            || command_succeeds("pkgutil", &["--pkg-info", "com.microhealth.tuerillm"]))
-    {
+    if cfg!(target_os = "macos") && (exe_s.starts_with("/usr/local/tuerillm/") || exe_s.contains(".app/Contents/")) {
+        // The pkg's copy, or the one inside TueriLLM.app. When `tuerillm install` registered a
+        // copy of its own (~/.local/bin), update that one: no sudo, and the app launcher runs it.
+        if let Some(bin) = crate::install::registered_binary() {
+            return Ok(InstallKind::Binary(bin));
+        }
         return Ok(InstallKind::MacPkg);
     }
     Ok(InstallKind::Binary(exe))

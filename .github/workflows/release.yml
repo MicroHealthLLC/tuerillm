@@ -505,6 +505,8 @@ jobs:
           echo "--- Installed files ---"
           ls -la /usr/local/bin/tuerillm /usr/local/tuerillm /usr/local/tuerillm/bin
           test -x /usr/local/bin/tuerillm
+          test -x /usr/local/bin/tllm
+          /usr/local/bin/tllm --version
           test -d /Applications/TueriLLM.app
           test -x /Applications/TueriLLM.app/Contents/MacOS/TueriLLM
           test -x /Applications/TueriLLM.app/Contents/Resources/tuerillm
@@ -635,6 +637,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository (installer scripts)
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+
       - name: Download Linux x86_64 artifacts
         uses: actions/download-artifact@v4
         with:
@@ -676,6 +683,10 @@ jobs:
               cp -p "${f}" "dist/${base}"
             done
           done
+
+          echo "==> Adding the one-line installers (install.sh, install.ps1)"
+          install -m 0755 scripts/install.sh dist/install.sh
+          install -m 0644 scripts/install.ps1 dist/install.ps1
 
           echo "==> Generating unified sorted SHA256SUMS.txt"
           (
