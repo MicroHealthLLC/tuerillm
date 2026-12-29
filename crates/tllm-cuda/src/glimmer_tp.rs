@@ -6927,8 +6927,9 @@ mod tests {
                     check(&out[0], &reference[t], &format!("{tag} decode {t}"));
                 }
                 // Batched decode of two sequences at different positions (batch-2 path).
+                // One logits row per item that asks for logits: none here.
                 let o1 = be.forward(&[item(3, &tokens[..8], 0, false), item(4, &tokens[..5], 0, false)])?;
-                assert_eq!(o1.len(), 2);
+                assert!(o1.is_empty());
                 let o2 = be.forward(&[item(3, &tokens[8..9], 8, true), item(4, &tokens[5..6], 5, true)])?;
                 check(&o2[0], &reference[8], &format!("{tag} batched seq3"));
                 check(&o2[1], &reference[5], &format!("{tag} batched seq4"));
