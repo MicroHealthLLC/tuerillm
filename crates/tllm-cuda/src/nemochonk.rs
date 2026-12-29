@@ -44,9 +44,9 @@ use crate::quant::{load_f32_vec, load_opt_f32_vec, IsqMode, PreQuantizedHost, Qu
 use crate::tp::{PinnedHostArena, TpEventBarrier, TpGroup};
 
 /// Default prefill sub-chunk size (`TLLM_NC_PREFILL_SUBCHUNK` overrides, clamped `128..=4096`).
-/// `2048` matches `moe_prefill_w8a8`'s native `SLICE = 2048` for peak `W8A8` MMA tile occupancy
-/// while `allocate_kv_pools` checks free VRAM headroom and automatically falls back if tight.
-const PREFILL_SUBCHUNK: usize = 2048;
+/// Prefers `4096` when VRAM headroom permits (halving TP ARs, launch overhead, and dense weight
+/// reads vs `2048`), with automatic fallback `4096 -> 2048 -> 1024 -> 512` in `allocate_kv_pools`.
+const PREFILL_SUBCHUNK: usize = 4096;
 
 fn prefill_subchunk_override() -> Option<usize> {
     std::env::var("TLLM_NC_PREFILL_SUBCHUNK").ok().and_then(|v| v.parse::<usize>().ok()).map(|n| n.clamp(128, 4096))
@@ -1205,6 +1205,13 @@ fn nc_gdp_fast_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("TLLM_NC_GDP_FAST").map_or(true, |v| v != "0"))
 }
 
+/// `TLLM_NC_GDP_CHUNK=0` reverts single-sequence GDP prefill (`t_n >= 16`) from the chunkwise
+/// parallel WY representation back to `gdp_prefill_par`.
+fn nc_gdp_chunk_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_NC_GDP_CHUNK").map_or(true, |v| v != "0"))
+}
+
 /// `TLLM_NC_BATCH_MTP=0` disables batched MTP speculative verification (`batched_verify`) at `B >= 2`.
 fn nc_batch_mtp_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1257,6 +1264,7 @@ fn shard_seed(seed: u64, gi: usize) -> u64 {
 /// snapshot & multi-copy restore kernels.
 struct NcFuseK {
     _module: Arc<CudaModule>,
+    _module_sm80: Option<Arc<CudaModule>>,
     write_read2: CudaFunction,
     /// `nc_hc_write_read2_norm_quant_f32`: post-AR hc write + 1..2 readouts + RMSNorm + ActQ8.
     write_read2_quant: Option<CudaFunction>,
@@ -1268,6 +1276,13 @@ struct NcFuseK {
     gdp_verify_prep: Option<CudaFunction>,
     /// `nc_gdp_scan_tj8_ks16_f32`: coalesced register-resident GDP delta-rule scan (`HK == 128`).
     gdp_scan_tj8_ks16: Option<CudaFunction>,
+    /// Existing prefill prologue & conv-state commit (reused with chunked WY scan).
+    gdp_prep_tokens: Option<CudaFunction>,
+    gdp_prep_chunk: Option<CudaFunction>,
+    gdp_conv_commit: Option<CudaFunction>,
+    /// Tensor-core (`mma.sync.m16n8k16.f32.f16.f16.f32`, `sm_80+`) chunkwise GDP WY + scan.
+    gdp_chunk_wy_f16: Option<CudaFunction>,
+    gdp_chunk_scan_mma: Option<CudaFunction>,
     /// `nc_copy_multi_f32`: single-launch restore of all GDP layers' `(conv_state, delta_state)`.
     copy_multi: Option<CudaFunction>,
     /// `nc_mtp_gather_h_f32`: gather rows from `MtpHead::h_ring` or `ws.mtp_x`.
@@ -1312,6 +1327,30 @@ impl NcFuseK {
         let gdp_verify_snap = module.load_function("nc_gdp_verify_snap_f32").ok();
         let gdp_verify_prep = module.load_function("nc_gdp_verify_prep_f32").ok();
         let gdp_scan_tj8_ks16 = module.load_function("nc_gdp_scan_tj8_ks16_f32").ok();
+        let gdp_prep_tokens = module.load_function("gdp_prep_tokens_f32").ok();
+        let gdp_prep_chunk = module.load_function("nc_gdp_prep_chunk_f32").ok();
+        let gdp_conv_commit = module.load_function("gdp_conv_state_commit_f32").ok();
+        let (module_sm80, gdp_chunk_wy_f16, gdp_chunk_scan_mma) = {
+            let major = s
+                .context()
+                .attribute(cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+                .unwrap_or(0);
+            if major >= 8 {
+                match s.context().load_module(cudarc::nvrtc::Ptx::from_src(crate::ptx::KERNELS_PTX_SM80)) {
+                    Ok(m80) => {
+                        let wy = m80.load_function("nc_gdp_chunk_wy_f16_f32").ok();
+                        let sc = m80.load_function("nc_gdp_chunk_scan_mma_f16").ok();
+                        (Some(m80), wy, sc)
+                    }
+                    Err(e) => {
+                        tracing::warn!("NcFuseK sm_80 module load failed ({e:#}); using fallback GDP prefill");
+                        (None, None, None)
+                    }
+                }
+            } else {
+                (None, None, None)
+            }
+        };
         let copy_multi = module.load_function("nc_copy_multi_f32").ok();
         let mtp_gather_h = module.load_function("nc_mtp_gather_h_f32").ok();
         let mtp_scatter_h = module.load_function("nc_mtp_scatter_h_f32").ok();
@@ -1319,12 +1358,18 @@ impl NcFuseK {
         let mtp_pick_batch = module.load_function("nc_mtp_pick_best_batch_f32").ok();
         let f = Arc::new(Self {
             _module: module,
+            _module_sm80: module_sm80,
             write_read2,
             write_read2_quant,
             add,
             gdp_verify_snap,
             gdp_verify_prep,
             gdp_scan_tj8_ks16,
+            gdp_prep_tokens,
+            gdp_prep_chunk,
+            gdp_conv_commit,
+            gdp_chunk_wy_f16,
+            gdp_chunk_scan_mma,
             copy_multi,
             mtp_gather_h,
             mtp_scatter_h,
@@ -1341,6 +1386,199 @@ impl NcFuseK {
 
     fn has_gdp_fast(&self) -> bool {
         self.gdp_verify_prep.is_some() && self.gdp_scan_tj8_ks16.is_some()
+    }
+
+    fn has_gdp_chunk_mma(&self) -> bool {
+        (self.gdp_prep_chunk.is_some() || self.gdp_prep_tokens.is_some())
+            && self.gdp_conv_commit.is_some()
+            && self.gdp_chunk_wy_f16.is_some()
+            && self.gdp_chunk_scan_mma.is_some()
+    }
+
+    /// Extra f32 elements required after `conv_out + ab_out` for Tensor-Core chunkwise WY (`f16`).
+    #[inline]
+    fn gdp_chunk_mma_elems(t_n: usize, nh_sh: usize, head_v: usize) -> usize {
+        let n_chunks = t_n.div_ceil(16);
+        let n_ch = nh_sh * n_chunks;
+        // w[48*128] + kt[128*48] + u[48*hv] + q[16*128] + p[16*48] in f16 (half f32) + alpha f32
+        let f16_elems = n_ch * (48 * 128 + 128 * 48 + 48 * head_v + 16 * 128 + 16 * 48);
+        3 + f16_elems.div_ceil(2) + n_ch
+    }
+
+    /// Launch `nc_gdp_prep_chunk_f32` (or `gdp_prep_tokens_f32`) + `gdp_conv_state_commit_f32`.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_gdp_prep_and_commit(
+        &self,
+        s: &Arc<CudaStream>,
+        scratch: &mut CudaSlice<f32>,
+        conv_out_elems: usize,
+        qkvg_all: &CudaSlice<f32>,
+        ab_all: &CudaSlice<f32>,
+        conv_w: Option<&CudaSlice<f32>>,
+        conv_b: Option<&CudaSlice<f32>>,
+        a_neg_exp: &CudaSlice<f32>,
+        dt_bias: &CudaSlice<f32>,
+        conv_state_ptrs: &CudaSlice<u64>,
+        t_n: u32,
+        nh_sh: u32,
+        num_hh: u32,
+        head_k: u32,
+        head_v: u32,
+        kernel_size: u32,
+        decay_min: Option<f32>,
+    ) -> Result<()> {
+        let f_commit = self.gdp_conv_commit.as_ref().context("gdp_conv_state_commit_f32 missing")?;
+        let conv_out_ptr: u64 = dev_addr_f32(s, scratch);
+        let ab_out_ptr: u64 = conv_out_ptr + (conv_out_elems * 4) as u64;
+        let cw_ptr: u64 = conv_w.map_or(0, |b| dev_addr_f32(s, b));
+        let cb_ptr: u64 = conv_b.map_or(0, |b| dev_addr_f32(s, b));
+        let (has_dmin, dmin): (u32, f32) = match decay_min {
+            Some(v) => (1, v),
+            None => (0, 0.0),
+        };
+        let batched: u32 = 0;
+        if let (Some(f_chunk), true) =
+            (self.gdp_prep_chunk.as_ref(), head_k <= 128 && head_v <= 128 && num_hh <= 4 && kernel_size <= 4)
+        {
+            let mut lb = s.launch_builder(f_chunk);
+            lb.arg(&conv_out_ptr)
+                .arg(&ab_out_ptr)
+                .arg(qkvg_all)
+                .arg(ab_all)
+                .arg(&cw_ptr)
+                .arg(&cb_ptr)
+                .arg(a_neg_exp)
+                .arg(dt_bias)
+                .arg(conv_state_ptrs)
+                .arg(&t_n)
+                .arg(&nh_sh)
+                .arg(&num_hh)
+                .arg(&head_k)
+                .arg(&head_v)
+                .arg(&kernel_size)
+                .arg(&has_dmin)
+                .arg(&dmin);
+            unsafe {
+                lb.launch(LaunchConfig {
+                    grid_dim: (nh_sh, t_n.div_ceil(16), 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 8_192,
+                })
+            }?;
+        } else {
+            let f_prep = self.gdp_prep_tokens.as_ref().context("gdp_prep_tokens_f32 missing")?;
+            let mut lb = s.launch_builder(f_prep);
+            lb.arg(&conv_out_ptr)
+                .arg(&ab_out_ptr)
+                .arg(qkvg_all)
+                .arg(ab_all)
+                .arg(&cw_ptr)
+                .arg(&cb_ptr)
+                .arg(a_neg_exp)
+                .arg(dt_bias)
+                .arg(conv_state_ptrs)
+                .arg(&nh_sh)
+                .arg(&num_hh)
+                .arg(&head_k)
+                .arg(&head_v)
+                .arg(&kernel_size)
+                .arg(&has_dmin)
+                .arg(&dmin)
+                .arg(&batched);
+            unsafe {
+                lb.launch(LaunchConfig { grid_dim: (nh_sh, t_n, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+            }?;
+        }
+
+        if kernel_size > 1 {
+            let q_dim = nh_sh * head_k;
+            let conv_dim = q_dim + num_hh * q_dim + num_hh * nh_sh * head_v;
+            let total_qkvg = conv_dim + nh_sh * head_v;
+            let null_u64 = 0u64;
+            let mut lbc = s.launch_builder(f_commit);
+            lbc.arg(conv_state_ptrs)
+                .arg(&null_u64)
+                .arg(qkvg_all)
+                .arg(&t_n)
+                .arg(&conv_dim)
+                .arg(&total_qkvg)
+                .arg(&kernel_size)
+                .arg(&batched);
+            unsafe {
+                lbc.launch(LaunchConfig {
+                    grid_dim: (conv_dim.div_ceil(256).max(1), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }?;
+        }
+        Ok(())
+    }
+
+    /// Launch `nc_gdp_chunk_wy_f16_f32` + `nc_gdp_chunk_scan_mma_f16`.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_gdp_chunk_mma(
+        &self,
+        s: &Arc<CudaStream>,
+        v_out: &mut CudaSlice<f32>,
+        scratch: &mut CudaSlice<f32>,
+        conv_out_elems: usize,
+        ab_out_elems: usize,
+        delta_state_ptrs: &CudaSlice<u64>,
+        t_n: u32,
+        nh_sh: u32,
+        head_v: u32,
+    ) -> Result<()> {
+        let f_wy = self.gdp_chunk_wy_f16.as_ref().context("nc_gdp_chunk_wy_f16_f32 missing")?;
+        let f_scan = self.gdp_chunk_scan_mma.as_ref().context("nc_gdp_chunk_scan_mma_f16 missing")?;
+        let n_chunks = t_n.div_ceil(16);
+        let n_ch = (nh_sh * n_chunks) as usize;
+        let base = dev_addr_f32(s, scratch);
+        let conv_out_ptr = base;
+        let ab_out_ptr = base + (conv_out_elems * 4) as u64;
+        let w_ptr = (ab_out_ptr + (ab_out_elems * 4) as u64 + 15) & !15;
+        let kt_ptr = w_ptr + (n_ch * 48 * 128 * 2) as u64;
+        let u_ptr = kt_ptr + (n_ch * 128 * 48 * 2) as u64;
+        let q_ptr = u_ptr + (n_ch * 48 * head_v as usize * 2) as u64;
+        let p_ptr = q_ptr + (n_ch * 16 * 128 * 2) as u64;
+        let alpha_ptr = p_ptr + (n_ch * 16 * 48 * 2) as u64;
+
+        let mut lb = s.launch_builder(f_wy);
+        lb.arg(&w_ptr)
+            .arg(&kt_ptr)
+            .arg(&u_ptr)
+            .arg(&q_ptr)
+            .arg(&p_ptr)
+            .arg(&alpha_ptr)
+            .arg(&conv_out_ptr)
+            .arg(&ab_out_ptr)
+            .arg(&t_n)
+            .arg(&nh_sh)
+            .arg(&head_v);
+        unsafe {
+            lb.launch(LaunchConfig { grid_dim: (nh_sh, n_chunks, 1), block_dim: (256, 1, 1), shared_mem_bytes: 44_992 })
+        }?;
+
+        let mut lbs = s.launch_builder(f_scan);
+        lbs.arg(v_out)
+            .arg(&w_ptr)
+            .arg(&kt_ptr)
+            .arg(&u_ptr)
+            .arg(&q_ptr)
+            .arg(&p_ptr)
+            .arg(&alpha_ptr)
+            .arg(delta_state_ptrs)
+            .arg(&t_n)
+            .arg(&nh_sh)
+            .arg(&head_v);
+        unsafe {
+            lbs.launch(LaunchConfig {
+                grid_dim: (nh_sh, head_v.div_ceil(8), 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 33_792,
+            })
+        }?;
+        Ok(())
     }
 
     fn has_copy_multi(&self) -> bool {
@@ -3396,13 +3634,16 @@ impl NemoChonkBackend {
                         min_budget = Some(min_budget.map_or(budget, |cur| cur.min(budget)));
                     }
                 }
-                let kv_floor: u64 = 1536 << 20; // 1.5 GiB minimum KV pool headroom
+                let kv_floor_4k: u64 = 2560 << 20; // 2.5 GiB minimum KV pool headroom at 4096
+                let kv_floor: u64 = 1536 << 20; // 1.5 GiB minimum KV pool headroom at 2048
                 let est = |c: usize| -> u64 {
                     NcGpuWorkspace::estimate_prefill_bytes(&self.cfg, &self.layers[0], self.world, c)
                 };
                 if let Some(budget) = min_budget {
-                    if est(PREFILL_SUBCHUNK) + scratch_reserve + kv_floor <= budget {
-                        PREFILL_SUBCHUNK
+                    if est(4096) + scratch_reserve + kv_floor_4k <= budget {
+                        4096
+                    } else if est(2048) + scratch_reserve + kv_floor <= budget {
+                        2048
                     } else if est(1024) + scratch_reserve + (512 << 20) <= budget {
                         1024
                     } else {
@@ -4283,11 +4524,73 @@ fn exec_gdp_tokens(
             )?;
         }
     } else {
+        let chunk_mma_ok = !batched_seqs
+            && t_n >= 16
+            && nc_gdp_chunk_enabled()
+            && head_k == 128
+            && head_v == 64
+            && num_hh == 3
+            && fuse.is_some_and(NcFuseK::has_gdp_chunk_mma);
         let par = !batched_seqs
             && t_n > 1
             && gdp_par_enabled()
             && Kernels::gdp_par_supported(num_hh as u32, head_k as u32, cfg.ssm_conv_kernel as u32);
-        if par {
+        if chunk_mma_ok {
+            // Slice to <= 2048 tokens per WY+scan pass so Flash's conv_out + f16 WY factors stay
+            // 100% resident in RTX 4090's 72 MiB L2 cache and `gdp_scratch` stays half-sized at m=4096!
+            const GDP_WY_SLICE: usize = 2048;
+            let fz = fuse.unwrap();
+            let ab_dim = nh_sh + num_hh * nh_sh;
+            let max_sl = t_n.min(GDP_WY_SLICE);
+            let need = max_sl * conv_dim + max_sl * ab_dim + NcFuseK::gdp_chunk_mma_elems(max_sl, nh_sh, head_v);
+            if gdp_scratch.len() < need {
+                *gdp_scratch = s.alloc_zeros::<f32>(need.next_power_of_two())?;
+            }
+            let mut t0 = 0usize;
+            while t0 < t_n {
+                let sl = (t_n - t0).min(GDP_WY_SLICE);
+                let conv_out_elems = sl * conv_dim;
+                let ab_out_elems = sl * ab_dim;
+                let sl_u = sl as u32;
+                with_device_subslice(s, qkvg_all, t0 * total_qkvg, sl * total_qkvg, |q_sl| {
+                    with_device_subslice(s, ab_all, t0 * ab_dim, sl * ab_dim, |ab_sl| {
+                        with_device_subslice_mut(s, all_v_out, t0 * gate_dim, sl * gate_dim, |v_sl| {
+                            fz.launch_gdp_prep_and_commit(
+                                s,
+                                gdp_scratch,
+                                conv_out_elems,
+                                q_sl,
+                                ab_sl,
+                                conv_w,
+                                conv_b,
+                                a_neg_exp_dev,
+                                dt_bias_dev,
+                                conv_ptrs_dev,
+                                sl_u,
+                                nh_sh as u32,
+                                num_hh as u32,
+                                head_k as u32,
+                                head_v as u32,
+                                cfg.ssm_conv_kernel as u32,
+                                cfg.ssm_decay_min,
+                            )?;
+                            fz.launch_gdp_chunk_mma(
+                                s,
+                                v_sl,
+                                gdp_scratch,
+                                conv_out_elems,
+                                ab_out_elems,
+                                delta_ptrs_dev,
+                                sl_u,
+                                nh_sh as u32,
+                                head_v as u32,
+                            )
+                        })
+                    })
+                })?;
+                t0 += sl;
+            }
+        } else if par {
             let ab_dim = nh_sh + num_hh * nh_sh;
             let need = t_n * (conv_dim + ab_dim);
             if gdp_scratch.len() < need {
@@ -13316,5 +13619,430 @@ mod fold_gpu_tests {
             hc_unfused_ms / hc_fused_ms.max(1e-6),
             (hc_fused_ms - hc_unfused_ms) * 40.0,
         );
+    }
+
+    #[test]
+    fn gdp_chunk_prefill_parity_and_bench() {
+        use cudarc::driver::sys as cu;
+        let ctx = match std::panic::catch_unwind(|| cudarc::driver::CudaContext::new(0)) {
+            Ok(Ok(c)) => c,
+            _ => {
+                eprintln!("no CUDA device; skipping");
+                return;
+            }
+        };
+        let k = Kernels::load(&ctx).unwrap();
+        let s = k.stream().clone();
+        let fz = NcFuseK::for_stream(&s).unwrap();
+        assert!(fz.has_gdp_chunk_mma(), "Tensor-Core chunked GDP WY kernels missing from sm_80 PTX");
+
+        let attr = |name: &str, f: &CudaFunction| {
+            let (mut regs, mut loc, mut shm, mut maxt) = (0i32, 0i32, 0i32, 0i32);
+            unsafe {
+                let cf = f.cu_function();
+                let _ = cu::cuFuncGetAttribute(&mut regs, cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_NUM_REGS, cf);
+                let _ =
+                    cu::cuFuncGetAttribute(&mut loc, cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, cf);
+                let _ =
+                    cu::cuFuncGetAttribute(&mut shm, cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, cf);
+                let _ = cu::cuFuncGetAttribute(
+                    &mut maxt,
+                    cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+                    cf,
+                );
+            }
+            eprintln!("  attr {name:32} regs={regs:3} local_B={loc:4} smem_B={shm:5} max_thr={maxt}");
+        };
+        eprintln!("=== Chunked GDP kernel attributes ===");
+        attr("nc_gdp_prep_chunk_f32", fz.gdp_prep_chunk.as_ref().unwrap());
+        attr("nc_gdp_chunk_wy_f16_f32", fz.gdp_chunk_wy_f16.as_ref().unwrap());
+        attr("nc_gdp_chunk_scan_mma_f16", fz.gdp_chunk_scan_mma.as_ref().unwrap());
+
+        let mut ev0: cu::CUevent = std::ptr::null_mut();
+        let mut ev1: cu::CUevent = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(cu::cuEventCreate(&mut ev0, 0), cu::cudaError_enum::CUDA_SUCCESS);
+            assert_eq!(cu::cuEventCreate(&mut ev1, 0), cu::cudaError_enum::CUDA_SUCCESS);
+        }
+        let time_us = |warmup: usize, iters: usize, op: &mut dyn FnMut()| -> f64 {
+            for _ in 0..warmup {
+                op();
+            }
+            s.synchronize().unwrap();
+            let trials = 5usize;
+            let mut gpus = Vec::with_capacity(trials);
+            for _ in 0..trials {
+                unsafe {
+                    let _ = cu::cuEventRecord(ev0, s.cu_stream());
+                }
+                for _ in 0..iters {
+                    op();
+                }
+                unsafe {
+                    let _ = cu::cuEventRecord(ev1, s.cu_stream());
+                }
+                s.synchronize().unwrap();
+                let mut ms = 0.0f32;
+                unsafe {
+                    let _ = cu::cuEventElapsedTime(&mut ms, ev0, ev1);
+                }
+                gpus.push((ms as f64 * 1e3) / iters as f64);
+            }
+            gpus.sort_by(|a, b| a.total_cmp(b));
+            gpus[trials / 2]
+        };
+
+        // Warm GPU clocks.
+        {
+            let mut wc = s.alloc_zeros::<f32>(1 << 20).unwrap();
+            for _ in 0..300 {
+                k.scale(&mut wc, 1.0001, 1 << 20).unwrap();
+            }
+            s.synchronize().unwrap();
+        }
+
+        let max_err = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b).map(|(&x, &y)| (x - y).abs()).fold(0.0f32, |m, d| if d.is_nan() || d > m { d } else { m })
+        };
+
+        let mut rng = Lcg(0xDEAD_BEEF_95B0_422B);
+        let rv = |rng: &mut Lcg, n: usize, scale: f32| -> Vec<f32> { (0..n).map(|_| rng.f() * scale).collect() };
+
+        // 1. Parity checks across shapes, tails, alpha==0 reset, and full m=2048 chunks.
+        let parity_cases: [(&str, usize, usize, usize, usize, bool); 8] = [
+            ("Nano  t=15", 3, 3, 64, 15, false),
+            ("Nano  t=16", 3, 3, 64, 16, false),
+            ("Nano  t=17", 3, 3, 64, 17, false),
+            ("Nano  t=37", 3, 3, 64, 37, false),
+            ("Nano  t=64 alpha0", 3, 3, 64, 64, true),
+            ("Flash t=100", 5, 3, 64, 100, false),
+            ("Nano  t=2048", 3, 3, 64, 2048, false),
+            ("Flash t=2048", 5, 3, 64, 2048, false),
+        ];
+        for (label, nh, nhh, hv, tn, force_zero_alpha) in parity_cases {
+            let hk = 128usize;
+            let ks = 4usize;
+            let hist = ks - 1;
+            let q_dim = nh * hk;
+            let k_dim = nhh * q_dim;
+            let v_dim = nhh * nh * hv;
+            let gate_dim = nh * hv;
+            let conv_dim = q_dim + k_dim + v_dim;
+            let total_qkvg = conv_dim + gate_dim;
+            let ab_dim = nh + nhh * nh;
+
+            let conv_w = s.clone_htod(&rv(&mut rng, conv_dim * ks, 0.3)).unwrap();
+            let conv_b = s.clone_htod(&rv(&mut rng, conv_dim, 0.1)).unwrap();
+            let a_neg: Vec<f32> = (0..nh)
+                .map(|i| if force_zero_alpha && i == 1 { -1000.0 } else { -0.5 - 2.0 * rng.f().abs() })
+                .collect();
+            let a_neg_dev = s.clone_htod(&a_neg).unwrap();
+            let dt_bias_dev = s.clone_htod(&rv(&mut rng, nh, 0.5)).unwrap();
+            let qkvg_dev = s.clone_htod(&rv(&mut rng, tn * total_qkvg, 0.5)).unwrap();
+            let ab_dev = s.clone_htod(&rv(&mut rng, tn * ab_dim, 0.5)).unwrap();
+            let init_c = rv(&mut rng, hist * conv_dim, 0.4);
+            let init_d = rv(&mut rng, nh * hk * hv, 0.2);
+
+            let conv_out_elems = tn * conv_dim;
+            let ab_out_elems = tn * ab_dim;
+
+            // Reference: gdp_prefill_par.
+            let ref_c = s.clone_htod(&init_c).unwrap();
+            let mut ref_d = s.clone_htod(&init_d).unwrap();
+            let ref_cp = s.clone_htod(&[dev_addr_f32(&s, &ref_c)]).unwrap();
+            let ref_dp = s.clone_htod(&[dev_addr_f32(&s, &ref_d)]).unwrap();
+            let mut ref_v = s.alloc_zeros::<f32>(tn * gate_dim).unwrap();
+            let mut ref_sc = s.alloc_zeros::<f32>(conv_out_elems + ab_out_elems).unwrap();
+            k.gdp_prefill_par(
+                &mut ref_v,
+                &mut ref_sc,
+                &qkvg_dev,
+                &ab_dev,
+                Some(&conv_w),
+                Some(&conv_b),
+                &a_neg_dev,
+                &dt_bias_dev,
+                &ref_cp,
+                &ref_dp,
+                tn as u32,
+                nh as u32,
+                nhh as u32,
+                hk as u32,
+                hv as u32,
+                ks as u32,
+                Some(-20.0),
+            )
+            .unwrap();
+            let rv_h = s.clone_dtoh(&ref_v).unwrap();
+            let rc_h = s.clone_dtoh(&ref_c).unwrap();
+            let rd_h = s.clone_dtoh(&ref_d).unwrap();
+            let _ = &mut ref_d;
+
+            let c_buf = s.clone_htod(&init_c).unwrap();
+            let d_buf = s.clone_htod(&init_d).unwrap();
+            let cp = s.clone_htod(&[dev_addr_f32(&s, &c_buf)]).unwrap();
+            let dp = s.clone_htod(&[dev_addr_f32(&s, &d_buf)]).unwrap();
+            let mut v_out = s.alloc_zeros::<f32>(tn * gate_dim).unwrap();
+            let mma_elems = NcFuseK::gdp_chunk_mma_elems(tn, nh, hv);
+            let mut sc = s.alloc_zeros::<f32>(conv_out_elems + ab_out_elems + mma_elems).unwrap();
+            fz.launch_gdp_prep_and_commit(
+                &s,
+                &mut sc,
+                conv_out_elems,
+                &qkvg_dev,
+                &ab_dev,
+                Some(&conv_w),
+                Some(&conv_b),
+                &a_neg_dev,
+                &dt_bias_dev,
+                &cp,
+                tn as u32,
+                nh as u32,
+                nhh as u32,
+                hk as u32,
+                hv as u32,
+                ks as u32,
+                Some(-20.0),
+            )
+            .unwrap();
+            fz.launch_gdp_chunk_mma(
+                &s,
+                &mut v_out,
+                &mut sc,
+                conv_out_elems,
+                ab_out_elems,
+                &dp,
+                tn as u32,
+                nh as u32,
+                hv as u32,
+            )
+            .unwrap();
+            let ev = max_err(&rv_h, &s.clone_dtoh(&v_out).unwrap());
+            let ec = max_err(&rc_h, &s.clone_dtoh(&c_buf).unwrap());
+            let ed = max_err(&rd_h, &s.clone_dtoh(&d_buf).unwrap());
+            eprintln!("  mma_f16 {label:18}: max_err v={ev:.3e} c={ec:.3e} d={ed:.3e}");
+            assert!(ev <= 1e-4 && ec == 0.0 && ed <= 1e-4, "{label} mma_f16: err v={ev:.3e} c={ec:.3e} d={ed:.3e}");
+        }
+
+        // 2. Exact microbench breakdown: GDP (par vs chunk MMA_F16), gate+norm+quant_split, MoE W8A8.
+        eprintln!("=== GDP prefill microbench (RTX 4090 GPU 5, CUDA events) ===");
+        for &(model, nh, nhh, hv, layers) in
+            &[("Nano-95B", 3usize, 3usize, 64usize, 32usize), ("Flash-422B", 5, 3, 64, 40)]
+        {
+            for &tn in &[2048usize, 4096] {
+                let hk = 128usize;
+                let ks = 4usize;
+                let hist = ks - 1;
+                let q_dim = nh * hk;
+                let k_dim = nhh * q_dim;
+                let v_dim = nhh * nh * hv;
+                let gate_dim = nh * hv;
+                let conv_dim = q_dim + k_dim + v_dim;
+                let total_qkvg = conv_dim + gate_dim;
+                let ab_dim = nh + nhh * nh;
+
+                let conv_w = s.clone_htod(&rv(&mut rng, conv_dim * ks, 0.3)).unwrap();
+                let conv_b = s.clone_htod(&rv(&mut rng, conv_dim, 0.1)).unwrap();
+                let a_neg_dev = s.clone_htod(&(0..nh).map(|_| -0.5 - 2.0 * rng.f().abs()).collect::<Vec<_>>()).unwrap();
+                let dt_bias_dev = s.clone_htod(&rv(&mut rng, nh, 0.5)).unwrap();
+                let qkvg_dev = s.clone_htod(&rv(&mut rng, tn * total_qkvg, 0.5)).unwrap();
+                let ab_dev = s.clone_htod(&rv(&mut rng, tn * ab_dim, 0.5)).unwrap();
+                let c_buf = s.alloc_zeros::<f32>(hist * conv_dim).unwrap();
+                let d_buf = s.alloc_zeros::<f32>(nh * hk * hv).unwrap();
+                let cp = s.clone_htod(&[dev_addr_f32(&s, &c_buf)]).unwrap();
+                let dp = s.clone_htod(&[dev_addr_f32(&s, &d_buf)]).unwrap();
+                let mut v_out = s.alloc_zeros::<f32>(tn * gate_dim).unwrap();
+                let conv_out_elems = tn * conv_dim;
+                let ab_out_elems = tn * ab_dim;
+                let mma_elems = NcFuseK::gdp_chunk_mma_elems(tn, nh, hv);
+                let mut sc = s.alloc_zeros::<f32>(conv_out_elems + ab_out_elems + mma_elems).unwrap();
+
+                let par_us = time_us(5, 20, &mut || {
+                    k.gdp_prefill_par(
+                        &mut v_out,
+                        &mut sc,
+                        &qkvg_dev,
+                        &ab_dev,
+                        Some(&conv_w),
+                        Some(&conv_b),
+                        &a_neg_dev,
+                        &dt_bias_dev,
+                        &cp,
+                        &dp,
+                        tn as u32,
+                        nh as u32,
+                        nhh as u32,
+                        hk as u32,
+                        hv as u32,
+                        ks as u32,
+                        Some(-20.0),
+                    )
+                    .unwrap();
+                });
+                let prep_us = time_us(10, 50, &mut || {
+                    fz.launch_gdp_prep_and_commit(
+                        &s,
+                        &mut sc,
+                        conv_out_elems,
+                        &qkvg_dev,
+                        &ab_dev,
+                        Some(&conv_w),
+                        Some(&conv_b),
+                        &a_neg_dev,
+                        &dt_bias_dev,
+                        &cp,
+                        tn as u32,
+                        nh as u32,
+                        nhh as u32,
+                        hk as u32,
+                        hv as u32,
+                        ks as u32,
+                        Some(-20.0),
+                    )
+                    .unwrap();
+                });
+                let f_wy = fz.gdp_chunk_wy_f16.as_ref().unwrap();
+                let f_sc = fz.gdp_chunk_scan_mma.as_ref().unwrap();
+                let n_chunks = (tn as u32).div_ceil(16);
+                let n_ch = nh * n_chunks as usize;
+                let base = dev_addr_f32(&s, &sc);
+                let ab_ptr = base + (conv_out_elems * 4) as u64;
+                let w_ptr = (ab_ptr + (ab_out_elems * 4) as u64 + 15) & !15;
+                let kt_ptr = w_ptr + (n_ch * 48 * 128 * 2) as u64;
+                let u_ptr = kt_ptr + (n_ch * 128 * 48 * 2) as u64;
+                let q_ptr = u_ptr + (n_ch * 48 * hv * 2) as u64;
+                let p_ptr = q_ptr + (n_ch * 16 * 128 * 2) as u64;
+                let a_ptr = p_ptr + (n_ch * 16 * 48 * 2) as u64;
+                let (t_u, nh_u, hv_u) = (tn as u32, nh as u32, hv as u32);
+                let wy_mma_us = time_us(10, 50, &mut || {
+                    let mut lb = s.launch_builder(f_wy);
+                    lb.arg(&w_ptr)
+                        .arg(&kt_ptr)
+                        .arg(&u_ptr)
+                        .arg(&q_ptr)
+                        .arg(&p_ptr)
+                        .arg(&a_ptr)
+                        .arg(&base)
+                        .arg(&ab_ptr)
+                        .arg(&t_u)
+                        .arg(&nh_u)
+                        .arg(&hv_u);
+                    unsafe {
+                        lb.launch(LaunchConfig {
+                            grid_dim: (nh_u, n_chunks, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 44_992,
+                        })
+                    }
+                    .unwrap();
+                });
+                let scan_mma_us = time_us(10, 50, &mut || {
+                    let mut lb = s.launch_builder(f_sc);
+                    lb.arg(&mut v_out)
+                        .arg(&w_ptr)
+                        .arg(&kt_ptr)
+                        .arg(&u_ptr)
+                        .arg(&q_ptr)
+                        .arg(&p_ptr)
+                        .arg(&a_ptr)
+                        .arg(&dp)
+                        .arg(&t_u)
+                        .arg(&nh_u)
+                        .arg(&hv_u);
+                    unsafe {
+                        lb.launch(LaunchConfig {
+                            grid_dim: (nh_u, hv_u.div_ceil(8), 1),
+                            block_dim: (128, 1, 1),
+                            shared_mem_bytes: 33_792,
+                        })
+                    }
+                    .unwrap();
+                });
+                let tot_mma = prep_us + wy_mma_us + scan_mma_us;
+                let saved_mma = (par_us - tot_mma) * layers as f64 / 1e3;
+                eprintln!(
+                    "  >>> {model:10} m={tn:4} MMA_F16: par={par_us:7.1} us -> prep={prep_us:5.1} + wy_f16={wy_mma_us:5.1} + scan_mma={scan_mma_us:5.1} = {tot_mma:6.1} us ({:.2}x, {layers}L delta={:+.1} ms) <<<",
+                    par_us / tot_mma, -saved_mma
+                );
+
+                // Also time gate+norm + quant_split_q8_repacked for `wo` input.
+                let nw = s.alloc_zeros::<f32>(hv).unwrap();
+                let mut qs_wo = s.alloc_zeros::<u8>(tn * gate_dim).unwrap();
+                let mut sc_wo = s.alloc_zeros::<f32>((gate_dim / 64).max(1) * tn * 2).unwrap();
+                let gn_us = time_us(5, 30, &mut || {
+                    k.gdp_gate_norm_quant_q8(
+                        None,
+                        &mut v_out,
+                        &qkvg_dev,
+                        Some(&nw),
+                        1e-5,
+                        tn as u32,
+                        nh as u32,
+                        hv as u32,
+                        total_qkvg as u32,
+                        conv_dim as u32,
+                    )
+                    .unwrap();
+                });
+                let qwo_us = if k.has_repack_q8() {
+                    time_us(5, 30, &mut || {
+                        k.quant_split_q8_repacked(&mut qs_wo, &mut sc_wo, &v_out, tn as u32, gate_dim as u32).unwrap();
+                    })
+                } else {
+                    0.0
+                };
+                eprintln!("    gate+norm={gn_us:5.1} us  quant_split_wo={qwo_us:5.1} us");
+            }
+        }
+
+        // 3. MoE W8A8 prefill benchmark (Nano-95B & Flash-422B EP8 shapes at m=2048 and m=4096).
+        eprintln!("=== MoE W8A8 prefill microbench (RTX 4090 GPU 5, CUDA events) ===");
+        for &(model, exp_in, exp_ff, exp_cnt, top_k, n_exp_tot, n_moe_layers) in &[
+            ("Nano-95B", 768usize, 512usize, 64usize, 10usize, 512usize, 39usize),
+            ("Flash-422B", 1536usize, 1024usize, 64usize, 10usize, 512usize, 48usize),
+        ] {
+            let row_b = (exp_in / 32) * 17;
+            let row_b_dn = (exp_ff / 32) * 17;
+            let up_raw = vec![0x33u8; exp_ff * row_b];
+            let dn_raw = vec![0x33u8; exp_in * row_b_dn];
+            let up_bufs: Vec<CudaSlice<u8>> = (0..exp_cnt).map(|_| s.clone_htod(&up_raw).unwrap()).collect();
+            let dn_bufs: Vec<CudaSlice<u8>> = (0..exp_cnt).map(|_| s.clone_htod(&dn_raw).unwrap()).collect();
+            let up_ptrs = s.clone_htod(&up_bufs.iter().map(|b| b.device_ptr(&s).0).collect::<Vec<_>>()).unwrap();
+            let dn_ptrs = s.clone_htod(&dn_bufs.iter().map(|b| b.device_ptr(&s).0).collect::<Vec<_>>()).unwrap();
+            for &tn in &[2048usize, 4096] {
+                let z = s.alloc_zeros::<f32>(tn * exp_in).unwrap();
+                let mut out = s.alloc_zeros::<f32>(tn * exp_in).unwrap();
+                let ids_h: Vec<u32> = (0..tn * top_k).map(|i| ((i * 7) % n_exp_tot) as u32).collect();
+                let ws_h: Vec<f32> = vec![1.0 / top_k as f32; tn * top_k];
+                let ids = s.clone_htod(&ids_h).unwrap();
+                let ws = s.clone_htod(&ws_h).unwrap();
+                let us = time_us(3, 15, &mut || {
+                    k.moe_prefill_w8a8(
+                        &mut out,
+                        &z,
+                        &ids,
+                        &ws,
+                        &up_ptrs,
+                        None,
+                        &dn_ptrs,
+                        0,
+                        exp_cnt as u32,
+                        tn,
+                        top_k,
+                        exp_in,
+                        exp_ff,
+                        (GgmlType::MXFP4, GgmlType::MXFP4, GgmlType::MXFP4),
+                        2,
+                        16.0,
+                    )
+                    .unwrap();
+                });
+                eprintln!(
+                    "  {model:10} MoE MXFP4 m={tn:4}: {us:7.1} us/layer ({n_moe_layers}L = {:.1} ms/chunk, {:.1} ms per 2048 tok)",
+                    us * n_moe_layers as f64 / 1e3,
+                    us * n_moe_layers as f64 / 1e3 * (2048.0 / tn as f64),
+                );
+            }
+        }
     }
 }

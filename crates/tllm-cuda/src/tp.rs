@@ -1026,6 +1026,14 @@ fn p2p_ring_poll_ns() -> u32 {
     *V.get_or_init(|| std::env::var("TLLM_AR_RING_POLL_NS").ok().and_then(|v| v.parse().ok()).unwrap_or(32))
 }
 
+/// Bidirectional dual-ring mode (`TLLM_AR_RING_BIDIR=0` restores unidirectional CW-only ring).
+/// Even CTAs push clockwise (`g -> (g+1)%w`) and odd CTAs push counter-clockwise (`g -> (g+w-1)%w`),
+/// balancing cross-NUMA / cross-root-port traffic across both ring neighbors with zero extra flags.
+fn p2p_ring_bidir() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| if std::env::var("TLLM_AR_RING_BIDIR").is_ok_and(|v| v == "0") { 0 } else { 1 })
+}
+
 /// Minimum length (f32 elements) for `all_reduce_gpu_spin` to route through `p2p_ring_bf16`
 /// (`TLLM_AR_RING_SPIN_MIN`). Default: `49_152` on `w > 4` (beats pinned-host LL Q8 above 49K:
 /// `65536`: 69 vs 89 us, `81920`: 73 us, `122880`: 80 us, `196608`: 92.6 us), disabled on `w <= 4`.
@@ -1055,9 +1063,10 @@ fn ar_p2p_direct_q8_enabled() -> bool {
     *V.get_or_init(|| std::env::var("TLLM_AR_P2P_DIRECT_Q8").is_ok_and(|v| v == "1"))
 }
 
-/// Per-GPU `4,206,592 B` (~4.01 MiB) VRAM ring buffer for `p2p_ring_q8` / `p2p_ring_bf16`.
-/// Matches `RING_*` constants in `crates/tllm-kernels/src/kernels/ll_allreduce.rs`.
-const P2P_RING_BUF_BYTES: usize = 4_206_592;
+/// Per-GPU `8,400,896 B` (~8.01 MiB) VRAM ring buffer for `p2p_ring_q8` / `p2p_ring_bf16`.
+/// Matches `RING_*` constants (`32 CTAs * 4 slots * 64 KiB + 12 KiB flags`) in
+/// `crates/tllm-kernels/src/kernels/ll_allreduce.rs`.
+const P2P_RING_BUF_BYTES: usize = 8_400_896;
 
 /// Pipelined SM-push P2P Ring transport (NCCL Ring-Simple style, zero host RAM bounce).
 /// Ring order follows rank order `0 -> 1 -> ... -> (w - 1) -> 0`, which on dual-NUMA `w = 8`
@@ -1078,13 +1087,15 @@ impl P2pRingShm {
     fn allocate(ctxs: &[Arc<CudaContext>]) -> Option<Self> {
         let w = ctxs.len();
         let setting = ar_p2p_ring_setting();
-        // `auto` enables SM-push P2P Ring on `w > 4` (dual-NUMA 8-GPU Gen4 boxes where it beats
-        // `host_q8` by 1.5x-2.0x on prefill and 2.0x-3.5x on large-batch decode); on `w <= 4`
-        // (single-NUMA Gen3 A5000), `host_q8` is faster for prefill unless forced with `=1`.
+        // `auto` enables SM-push P2P Ring on `w >= 4` prefill (`all_reduce_seg`):
+        // - Dual-NUMA `w > 4` Gen4: beats `host_q8` by 1.5x-2.0x on prefill and 2.0x-3.5x on large-batch decode.
+        // - Single-NUMA `w == 4` Gen3 (e.g. 4x A5000 `0,1,2` PIX + `3` PHB): cuts switch root-port
+        //   traffic 2.7x vs `host_q8` (`19.0 MB` full-duplex vs `51.5 MB` 4-phase half-duplex + `68.6 MB` DDR4).
+        // `TLLM_AR_P2P_RING=0` cleanly restores `host_q8`.
         let enabled = match setting {
             "0" | "off" | "false" => false,
             "1" | "on" | "true" => true,
-            _ => w > 4,
+            _ => w >= 4,
         };
         if !enabled || w <= 1 || w > 8 {
             return None;
@@ -1155,8 +1166,12 @@ impl P2pRingShm {
         } else {
             32
         };
+        let bidir = p2p_ring_bidir();
         let max_valid = if use_q8 { n.div_ceil(LL_Q8_LINE_ELEMS) / w } else { n.div_ceil(8) / w };
-        let ctas = ctas.min(max_valid.max(1) as u32).clamp(1, 32);
+        let mut ctas = ctas.min(max_valid.max(1) as u32).clamp(1, 32);
+        if bidir != 0 && ctas >= 2 && (ctas & 1) != 0 {
+            ctas = if ctas < 32 && ctas < max_valid as u32 { ctas + 1 } else { ctas - 1 };
+        }
         let cfg = LaunchConfig { grid_dim: (ctas, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let next = (g + 1) % w;
         let prev = (g + w - 1) % w;
@@ -1172,7 +1187,8 @@ impl P2pRingShm {
             .arg(&rank)
             .arg(&wu)
             .arg(&len)
-            .arg(&poll_ns);
+            .arg(&poll_ns)
+            .arg(&bidir);
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -3586,5 +3602,23 @@ mod tests {
         assert_eq!(TpEventBarrier::parse_strategy_code("2stage"), 2);
         assert_eq!(TpEventBarrier::parse_strategy_code("f32"), 3);
         assert_eq!(TpEventBarrier::parse_strategy_code("host"), 4);
+    }
+
+    #[test]
+    fn p2p_ring_layout_and_bidir_bijection() {
+        // 32 CTAs * 4 slots * 65_536 B + 3 * 4_096 B flags.
+        assert_eq!(P2P_RING_BUF_BYTES, 32 * 4 * 65_536 + 3 * 4_096);
+        for w in 2..=8usize {
+            let mut seen = vec![false; w];
+            for g in 0..w {
+                let rr = w - 1 - g;
+                assert!(!seen[rr]);
+                seen[rr] = true;
+                let phys_prev = (g + w - 1) % w;
+                let phys_next = (g + 1) % w;
+                assert_eq!(w - 1 - phys_prev, (rr + 1) % w, "w={w} g={g} next mismatch");
+                assert_eq!(w - 1 - phys_next, (rr + w - 1) % w, "w={w} g={g} prev mismatch");
+            }
+        }
     }
 }

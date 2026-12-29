@@ -14,6 +14,10 @@
 //!   and GB/s algbw) for `all_reduce_seg` (`p2p_ring_q8`, `p2p_ring_bf16`, `host_q8`,
 //!   `p2p_direct_rsag_q8` controlled by `TLLM_AR_*` env vars). Keeps GPU allocations tiny
 //!   (`4 * max_n` bytes/GPU) so large prefill sizes fit even when live pods leave <500 MiB free.
+//! * `ring_sim`: single-GPU multi-stream execution of the actual `p2p_ring_q8` and `p2p_ring_bf16`
+//!   PTX kernels across `AR_WORLD` (default 4, also 2/8) with both `bidir=0` and `bidir=1`,
+//!   checking bit-identical ranks (`wrong == 0`) on odd tails, `n_sub > 1`, `m=8`, `m=16`, and
+//!   `t_n=1354 * 4096 = 5,545,984`. Safe on one free GPU (`CUDA_VISIBLE_DEVICES=5`).
 //! * `spin_bench`: correctness + CUDA-graph-captured timing (`min`/`med` us/AR) of
 //!   `all_reduce_gpu_spin` across `AR_SIZES`.
 
@@ -434,7 +438,153 @@ fn run_spin_bench(grp: &TpGroup, sizes: &[usize], iters: usize) -> Result<()> {
     Ok(())
 }
 
+fn run_ring_sim(sizes: &[usize]) -> Result<()> {
+    use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
+    const RING_BUF_BYTES: usize = 8_400_896; // matches P2P_RING_BUF_BYTES in tp.rs
+    let w: usize = std::env::var("AR_WORLD").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    let ctas: u32 = std::env::var("AR_RING_CTAS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    let iters: usize = std::env::var("AR_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let ctx = CudaContext::new(0)?;
+    let ptx_src = tllm_cuda::ptx::KERNELS_PTX;
+    let mut mini = String::new();
+    for line in ptx_src.lines().take(64) {
+        let t = line.trim_start();
+        if t.starts_with(".version") || t.starts_with(".target") || t.starts_with(".address_size") {
+            mini.push_str(line);
+            mini.push('\n');
+        }
+    }
+    for entry in ["p2p_ring_q8", "p2p_ring_bf16"] {
+        let start = ptx_src.find(&format!(".visible .entry {entry}(")).expect("entry in PTX");
+        let body = &ptx_src[start..];
+        let end = body.find("\n}\n").expect("entry end") + 3;
+        mini.push_str(&body[..end]);
+    }
+    let module = ctx.load_module(cudarc::nvrtc::Ptx::from_src(mini))?;
+    let f_q8 = module.load_function("p2p_ring_q8")?;
+    let f_bf16 = module.load_function("p2p_ring_bf16")?;
+    let streams: Vec<_> = (0..w).map(|_| ctx.new_stream()).collect::<Result<_, _>>()?;
+    let mut ring_bufs: Vec<CudaSlice<u8>> =
+        (0..w).map(|g| streams[g].alloc_zeros::<u8>(RING_BUF_BYTES)).collect::<Result<_, _>>()?;
+    let ring_ptrs: Vec<u64> = ring_bufs
+        .iter()
+        .enumerate()
+        .map(|(g, b)| {
+            let (p, _guard) = cudarc::driver::DevicePtr::device_ptr(b, &streams[g]);
+            p
+        })
+        .collect();
+    let max_n = *sizes.iter().max().unwrap();
+    let mut data_bufs: Vec<CudaSlice<f32>> =
+        (0..w).map(|g| streams[g].alloc_zeros::<f32>(max_n)).collect::<Result<_, _>>()?;
+    for s in &streams {
+        s.synchronize()?;
+    }
+    let mut total_wrong = 0usize;
+    for (fmt, func) in [("q8", &f_q8), ("bf16", &f_bf16)] {
+        for bidir in [0u32, 1u32] {
+            for b in &mut ring_bufs {
+                unsafe {
+                    let (p, _g) = cudarc::driver::DevicePtrMut::device_ptr_mut(b, &streams[0]);
+                    cu::cuMemsetD8_v2(p, 0, RING_BUF_BYTES);
+                }
+            }
+            streams[0].synchronize()?;
+            for (step, &n) in sizes.iter().enumerate() {
+                for g in 0..w {
+                    let host: Vec<f32> = (0..n).map(|i| val(g, i, step)).collect();
+                    streams[g].memcpy_htod(&host, &mut data_bufs[g].slice_mut(0..n))?;
+                    streams[g].synchronize()?;
+                }
+                let lines = if fmt == "q8" { n.div_ceil(14) } else { n.div_ceil(8) };
+                let mut g_ctas = ctas.min((lines / w).max(1) as u32).clamp(1, 32);
+                if bidir != 0 && g_ctas >= 2 && (g_ctas & 1) != 0 {
+                    g_ctas = if g_ctas < 32 && g_ctas < (lines / w) as u32 { g_ctas + 1 } else { g_ctas - 1 };
+                }
+                let cfg = LaunchConfig { grid_dim: (g_ctas, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let launch_once = |data_bufs: &mut [CudaSlice<f32>]| -> Result<()> {
+                    for (g, buf) in data_bufs.iter_mut().enumerate() {
+                        let own = ring_ptrs[g];
+                        let next = ring_ptrs[(g + 1) % w];
+                        let prev = ring_ptrs[(g + w - 1) % w];
+                        let (off_u, rank, wu, nu, poll_ns) = (0u32, g as u32, w as u32, n as u32, 0u32);
+                        let mut lb = streams[g].launch_builder(func);
+                        lb.arg(&mut *buf)
+                            .arg(&off_u)
+                            .arg(&own)
+                            .arg(&next)
+                            .arg(&prev)
+                            .arg(&rank)
+                            .arg(&wu)
+                            .arg(&nu)
+                            .arg(&poll_ns)
+                            .arg(&bidir);
+                        unsafe { lb.launch(cfg) }?;
+                    }
+                    for s in &streams {
+                        s.synchronize()?;
+                    }
+                    Ok(())
+                };
+                launch_once(&mut data_bufs)?;
+                let r0 = streams[0].clone_dtoh(&data_bufs[0].slice(0..n))?;
+                let mut wrong = 0usize;
+                for g in 1..w {
+                    let got = streams[g].clone_dtoh(&data_bufs[g].slice(0..n))?;
+                    for i in 0..n {
+                        if got[i].to_bits() != r0[i].to_bits() {
+                            wrong += 1;
+                            if wrong <= 5 {
+                                println!(
+                                    "RING_SIM [{fmt} bidir={bidir}] w={w} n={n} rank={g} i={i}: {} != {}",
+                                    got[i], r0[i]
+                                );
+                            }
+                        }
+                    }
+                }
+                let mut sum_sq = 0.0f64;
+                let mut ref_sq = 0.0f64;
+                for i in 0..n {
+                    let want: f64 = (0..w).map(|p| val(p, i, step) as f64).sum();
+                    let err = r0[i] as f64 - want;
+                    sum_sq += err * err;
+                    ref_sq += want * want;
+                }
+                let rel_rms = (sum_sq / ref_sq.max(1e-12)).sqrt();
+                total_wrong += wrong;
+                let tol = if fmt == "q8" { 0.03 } else { 0.015 };
+                if wrong > 0 || rel_rms > tol {
+                    bail!("RING_SIM [{fmt} bidir={bidir}] w={w} n={n} FAILED: wrong={wrong} rel_rms={rel_rms:.5}");
+                }
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    launch_once(&mut data_bufs)?;
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+                println!(
+                    "RING_SIM [{fmt:4} bidir={bidir}] w={w} ctas={g_ctas:2} n={n:9}: {ms:7.3} ms | rel_rms={rel_rms:.5} wrong=0 BIT-EXACT"
+                );
+            }
+        }
+    }
+    if total_wrong > 0 {
+        bail!("ring_sim failed with {total_wrong} wrong elements");
+    }
+    println!("RING_SIM ALL PASSED: w={w} wrong=0");
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    let mode = std::env::var("AR_MODE").unwrap_or_else(|_| "check".into());
+    let sizes: Vec<usize> = std::env::var("AR_SIZES")
+        .unwrap_or_else(|_| "2688,1,6657,7,12288,8,5376,4096,13,6656,131077".into())
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    if mode == "ring_sim" {
+        return run_ring_sim(&sizes);
+    }
     let gpus: Vec<usize> = std::env::var("TP_GPUS")
         .unwrap_or_else(|_| "0,1".into())
         .split(',')
@@ -447,12 +597,6 @@ fn main() -> Result<()> {
         grp.kernels[g].set_stream(st.clone());
         grp.streams[g] = st;
     }
-    let sizes: Vec<usize> = std::env::var("AR_SIZES")
-        .unwrap_or_else(|_| "2688,1,6657,7,12288,8,5376,4096,13,6656,131077".into())
-        .split(',')
-        .map(|s| s.trim().parse().unwrap())
-        .collect();
-    let mode = std::env::var("AR_MODE").unwrap_or_else(|_| "check".into());
     if mode == "q8_check" {
         let steps: usize = std::env::var("AR_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
         return run_q8_check(&grp, steps);

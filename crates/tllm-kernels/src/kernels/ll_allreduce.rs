@@ -46,6 +46,162 @@ macro_rules! u8_unroll {
 }
 
 #[inline(always)]
+unsafe fn syncwarp() {
+    core::arch::asm!("bar.warp.sync 0xffffffff;", options(nostack));
+}
+
+#[inline(always)]
+unsafe fn st_shared_f32(addr: u32, v: f32) {
+    core::arch::asm!("st.shared.f32 [{a}], {v};", a = in(reg32) addr, v = in(reg32) v, options(nostack));
+}
+
+#[inline(always)]
+unsafe fn ld_shared_f32(addr: u32) -> f32 {
+    let r: f32;
+    core::arch::asm!("ld.shared.f32 {r}, [{a}];", r = out(reg32) r, a = in(reg32) addr, options(readonly, nostack));
+    r
+}
+
+/// Warp-uniform coalesced load of 32 consecutive 14-element lines (`448` contiguous `f32`s)
+/// from `buf + base_e` into per-warp shared memory (`w_smem`, `448 * 4` bytes), then per-lane
+/// gather. Eliminates 14x stride-56B cache-line amplification.
+#[inline(always)]
+unsafe fn load_own_14_coop(w_smem: u32, buf: *const f32, base_e: usize, lane: usize) -> [f32; 14] {
+    let base_ptr = buf.add(base_e);
+    let mut k = 0usize;
+    while k < 14 {
+        let idx = k * 32 + lane;
+        st_shared_f32(w_smem + (idx * 4) as u32, *base_ptr.add(idx));
+        k += 1;
+    }
+    syncwarp();
+    let l_off = w_smem + (lane * 14 * 4) as u32;
+    let out = [
+        ld_shared_f32(l_off),
+        ld_shared_f32(l_off + 4),
+        ld_shared_f32(l_off + 8),
+        ld_shared_f32(l_off + 12),
+        ld_shared_f32(l_off + 16),
+        ld_shared_f32(l_off + 20),
+        ld_shared_f32(l_off + 24),
+        ld_shared_f32(l_off + 28),
+        ld_shared_f32(l_off + 32),
+        ld_shared_f32(l_off + 36),
+        ld_shared_f32(l_off + 40),
+        ld_shared_f32(l_off + 44),
+        ld_shared_f32(l_off + 48),
+        ld_shared_f32(l_off + 52),
+    ];
+    syncwarp();
+    out
+}
+
+/// Warp-uniform coalesced dequant + store of 32 consecutive 14-element Q8 lines (`448` contiguous
+/// `f32`s) to `buf + base_e` through `w_smem`.
+#[inline(always)]
+unsafe fn store_q8_14_coop(w_smem: u32, buf: *mut f32, base_e: usize, lane: usize, d: [u32; 4]) {
+    let scale = f32::from_bits(d[0] << 16);
+    let l_off = w_smem + (lane * 14 * 4) as u32;
+    st_shared_f32(l_off, ((d[0] >> 16) as i8 as f32) * scale);
+    st_shared_f32(l_off + 4, ((d[0] >> 24) as i8 as f32) * scale);
+    st_shared_f32(l_off + 8, (d[1] as i8 as f32) * scale);
+    st_shared_f32(l_off + 12, ((d[1] >> 8) as i8 as f32) * scale);
+    st_shared_f32(l_off + 16, ((d[1] >> 16) as i8 as f32) * scale);
+    st_shared_f32(l_off + 20, ((d[1] >> 24) as i8 as f32) * scale);
+    st_shared_f32(l_off + 24, (d[2] as i8 as f32) * scale);
+    st_shared_f32(l_off + 28, ((d[2] >> 8) as i8 as f32) * scale);
+    st_shared_f32(l_off + 32, ((d[2] >> 16) as i8 as f32) * scale);
+    st_shared_f32(l_off + 36, ((d[2] >> 24) as i8 as f32) * scale);
+    st_shared_f32(l_off + 40, (d[3] as i8 as f32) * scale);
+    st_shared_f32(l_off + 44, ((d[3] >> 8) as i8 as f32) * scale);
+    st_shared_f32(l_off + 48, ((d[3] >> 16) as i8 as f32) * scale);
+    st_shared_f32(l_off + 52, ((d[3] >> 24) as i8 as f32) * scale);
+    syncwarp();
+    let base_ptr = buf.add(base_e);
+    let mut k = 0usize;
+    while k < 14 {
+        let idx = k * 32 + lane;
+        *base_ptr.add(idx) = ld_shared_f32(w_smem + (idx * 4) as u32);
+        k += 1;
+    }
+    syncwarp();
+}
+
+/// Warp-uniform coalesced load of 32 consecutive 8-element lines (`256` contiguous `f32`s)
+/// packed as bf16 pairs through `w_smem` (`256 * 4` bytes).
+#[inline(always)]
+unsafe fn pack_own_bf16x8_coop(w_smem: u32, buf: *const f32, base_e: usize, lane: usize) -> [u32; 4] {
+    let base_ptr = buf.add(base_e);
+    let mut k = 0usize;
+    while k < 8 {
+        let idx = k * 32 + lane;
+        st_shared_f32(w_smem + (idx * 4) as u32, *base_ptr.add(idx));
+        k += 1;
+    }
+    syncwarp();
+    let l_off = w_smem + (lane * 8 * 4) as u32;
+    let p0 = (math::f32_to_bf16_bits(ld_shared_f32(l_off)) as u32)
+        | ((math::f32_to_bf16_bits(ld_shared_f32(l_off + 4)) as u32) << 16);
+    let p1 = (math::f32_to_bf16_bits(ld_shared_f32(l_off + 8)) as u32)
+        | ((math::f32_to_bf16_bits(ld_shared_f32(l_off + 12)) as u32) << 16);
+    let p2 = (math::f32_to_bf16_bits(ld_shared_f32(l_off + 16)) as u32)
+        | ((math::f32_to_bf16_bits(ld_shared_f32(l_off + 20)) as u32) << 16);
+    let p3 = (math::f32_to_bf16_bits(ld_shared_f32(l_off + 24)) as u32)
+        | ((math::f32_to_bf16_bits(ld_shared_f32(l_off + 28)) as u32) << 16);
+    syncwarp();
+    [p0, p1, p2, p3]
+}
+
+/// Warp-uniform coalesced load of 32 consecutive 8-element `f32` lines through `w_smem`.
+#[inline(always)]
+unsafe fn load_own_8_coop(w_smem: u32, buf: *const f32, base_e: usize, lane: usize) -> [f32; 8] {
+    let base_ptr = buf.add(base_e);
+    let mut k = 0usize;
+    while k < 8 {
+        let idx = k * 32 + lane;
+        st_shared_f32(w_smem + (idx * 4) as u32, *base_ptr.add(idx));
+        k += 1;
+    }
+    syncwarp();
+    let l_off = w_smem + (lane * 8 * 4) as u32;
+    let out = [
+        ld_shared_f32(l_off),
+        ld_shared_f32(l_off + 4),
+        ld_shared_f32(l_off + 8),
+        ld_shared_f32(l_off + 12),
+        ld_shared_f32(l_off + 16),
+        ld_shared_f32(l_off + 20),
+        ld_shared_f32(l_off + 24),
+        ld_shared_f32(l_off + 28),
+    ];
+    syncwarp();
+    out
+}
+
+/// Warp-uniform coalesced store of 32 consecutive 8-element bf16 lines as `f32` through `w_smem`.
+#[inline(always)]
+unsafe fn store_bf16x8_coop(w_smem: u32, buf: *mut f32, base_e: usize, lane: usize, d: [u32; 4]) {
+    let l_off = w_smem + (lane * 8 * 4) as u32;
+    st_shared_f32(l_off, f32::from_bits(d[0] << 16));
+    st_shared_f32(l_off + 4, f32::from_bits(d[0] & 0xffff_0000));
+    st_shared_f32(l_off + 8, f32::from_bits(d[1] << 16));
+    st_shared_f32(l_off + 12, f32::from_bits(d[1] & 0xffff_0000));
+    st_shared_f32(l_off + 16, f32::from_bits(d[2] << 16));
+    st_shared_f32(l_off + 20, f32::from_bits(d[2] & 0xffff_0000));
+    st_shared_f32(l_off + 24, f32::from_bits(d[3] << 16));
+    st_shared_f32(l_off + 28, f32::from_bits(d[3] & 0xffff_0000));
+    syncwarp();
+    let base_ptr = buf.add(base_e);
+    let mut k = 0usize;
+    while k < 8 {
+        let idx = k * 32 + lane;
+        *base_ptr.add(idx) = ld_shared_f32(w_smem + (idx * 4) as u32);
+        k += 1;
+    }
+    syncwarp();
+}
+
+#[inline(always)]
 unsafe fn ld_volatile_v4(ptr: u64) -> [u32; 4] {
     let (r0, r1, r2, r3): (u32, u32, u32, u32);
     core::arch::asm!(
@@ -840,15 +996,18 @@ pub unsafe extern "ptx-kernel" fn ll_allreduce_2stage_q8(
     let (sa, sb) = ((ru * stale_seg).min(stale_lines), ((ru + 1) * stale_seg).min(stale_lines));
     if push {
         let stale_cnt = sb - sa;
-        let mut li = gtid;
-        while li < stale_cnt {
-            let off = (li * 16) as u64;
-            u8_unroll!(s, wu, {
-                if s != ru {
-                    st_wt_v4(own_base + arm_off + (s as u64) * sender_stride + off, Q8_SENT_LINE);
+        // Outer loop over sender `s` so each warp emits contiguous local re-arm bursts.
+        let mut s = 0usize;
+        while s < wu {
+            if s != ru {
+                let dst = own_base + arm_off + (s as u64) * sender_stride;
+                let mut li = gtid;
+                while li < stale_cnt {
+                    st_wt_v4(dst + (li * 16) as u64, Q8_SENT_LINE);
+                    li += nthreads;
                 }
-            });
-            li += nthreads;
+            }
+            s += 1;
         }
         let mut i = gtid;
         while i < stale_lines {
@@ -871,10 +1030,12 @@ pub unsafe extern "ptx-kernel" fn ll_allreduce_2stage_q8(
     _syncthreads();
     core::arch::asm!("membar.sys;", options(nostack));
 
-    // Phase 1: publish this rank's Q8 partials (outer-over-peer in push mode for coalesced bursts).
+    // Phase 1: publish this rank's Q8 partials (outer-over-peer loop in push mode avoids 8x PTX
+    // code duplication of `own_q8_14_line` while preserving contiguous PCIe posted-write bursts).
     let (ma, mb) = ((ru * seg).min(lines), ((ru + 1) * seg).min(lines));
     if push {
-        u8_unroll!(q, wu, {
+        let mut q = 0usize;
+        while q < wu {
             if q != ru {
                 let (qa, qb) = ((q * seg).min(lines), ((q + 1) * seg).min(lines));
                 let qcnt = qb - qa;
@@ -885,7 +1046,8 @@ pub unsafe extern "ptx-kernel" fn ll_allreduce_2stage_q8(
                     li += nthreads;
                 }
             }
-        });
+            q += 1;
+        }
     } else {
         let mut i = gtid;
         while i < lines {
@@ -988,22 +1150,25 @@ pub unsafe extern "ptx-kernel" fn ll_allreduce_2stage_q8(
 // Pipelined SM-Push P2P Ring All-Reduce (NCCL Ring-Simple style, zero host RAM)
 // ============================================================================
 //
-// Per-GPU VRAM ring buffer (`cuMemAlloc_v2`, 4,206,592 B = ~4.01 MiB, peer-mapped across all GPUs):
-//   [0 .. 4,194,304) : data slots `[RING_MAX_CTAS = 32][RING_SLOTS = 2][64 KiB]`
+// Per-GPU VRAM ring buffer (`cuMemAlloc_v2`, 8,400,896 B = ~8.01 MiB, peer-mapped across all GPUs):
+//   [0 .. 8,388,608) : data slots `[RING_MAX_CTAS = 32][RING_SLOTS = 4][64 KiB]`
 //                      - `p2p_ring_q8`   : `[0..64 KiB)` 14-elem Q8 lines (4,096 lines = 57,344 elems).
 //                      - `p2p_ring_bf16` : `[0..64 KiB)` 8-elem bf16 lines (4,096 lines = 32,768 elems).
-//   [4,194,304 .. +4096) : `recv_ready[32]` (`128 B` stride; written by `prev`, polled locally)
-//   [4,198,400 .. +4096) : `recv_done[32]`  (`128 B` stride; written by `next`, polled locally)
-//   [4,202,496 .. +4096) : `step_ctr[32]`   (`128 B` stride; local CTA persistent step counter)
+//   [8,388,608 .. +4096) : `recv_ready[32]` (`128 B` stride; written by `prev`, polled locally)
+//   [8,392,704 .. +4096) : `recv_done[32]`  (`128 B` stride; written by `next`, polled locally)
+//   [8,396,800 .. +4096) : `step_ctr[32]`   (`128 B` stride; local CTA persistent step counter)
 //
 // Every CTA `c` is an independent ring channel with its own flags and step counter, so arbitrary
 // message sizes and CTA counts interleave cleanly and launches are 100% CUDA-graph replayable.
+// When `bidir != 0`, even CTAs run clockwise (`g -> (g+1)%w`) and odd CTAs run counter-clockwise
+// (`g -> (g+w-1)%w`, virtual rank `w - 1 - g`), spreading cross-NUMA / cross-root-port traffic
+// evenly across both ring neighbors with zero extra flags or cross-CTA synchronization.
 // All cross-GPU traffic is 100% 32-thread coalesced 128-bit PCIe Posted Writes (`st.global.wt.v4`)
-// to ONE neighbor (`next_base`), and all polling/reads execute 100% in local VRAM (`ld.global.cv`).
+// and all polling/reads execute 100% in local VRAM (`ld.global.cv`).
 
-const RING_SLOTS: u32 = 2;
+const RING_SLOTS: u32 = 4;
 const RING_SLOT_BYTES: u64 = 65_536;
-const RING_FLAGS_OFF: u64 = 4_194_304;
+const RING_FLAGS_OFF: u64 = 8_388_608;
 const RING_READY_OFF: u64 = RING_FLAGS_OFF;
 const RING_DONE_OFF: u64 = RING_FLAGS_OFF + 4_096;
 const RING_STEP_OFF: u64 = RING_FLAGS_OFF + 8_192;
@@ -1042,27 +1207,40 @@ unsafe fn ring_wait_ready(own_ready: u64, step: u32, tid: usize, poll_ns: u32) {
 
 /// Pipelined SM-push P2P Ring Q8 all-reduce (`block = (256, 1, 1)`, `1 <= grid <= 32`, any `n`).
 ///
-/// Packs 14 elements per 16-byte line (`1.143 B/elem`), so all 32 lanes of every warp emit
-/// contiguous 512-byte PCIe Posted Write bursts (`st.global.wt.v4.u32`) with zero split scale
-/// writes and zero warp shuffles. Every rank ends with bit-identical `f32` outputs.
+/// Packs 14 elements per 16-byte line (`1.143 B/elem`), staging `own_buf` reads/writes cooperatively
+/// through per-warp shared memory (100% coalesced 128B global transactions, zero stride-56B
+/// amplification). Supports optional dual-ring bidirectional mode (`bidir != 0`: even CTAs CW,
+/// odd CTAs CCW). Every rank ends with bit-identical `f32` outputs.
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn p2p_ring_q8(
     own_buf: *mut f32,
     buf_off: u32,
     own_base: u64,
-    next_base: u64,
-    prev_base: u64,
+    next_base_cw: u64,
+    prev_base_cw: u64,
     rank: u32,
     w: u32,
     n: u32,
     poll_ns: u32,
+    bidir: u32,
 ) {
+    let smem_base: u32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 p2p_ring_q8_smem[14336];",
+        "mov.u32 {0}, p2p_ring_q8_smem;",
+        out(reg32) smem_base,
+    );
     let tid = _thread_idx_x() as usize;
+    let warp = tid >> 5;
+    let lane = tid & 31;
+    let w_smem = smem_base + (warp as u32) * (448 * 4);
     let cta = _block_idx_x() as usize;
     let n_ctas = _grid_dim_x() as usize;
     let bdim = _block_dim_x() as usize;
     let wu = (w as usize).max(2);
-    let ru = rank as usize;
+    let ccw = bidir != 0 && (cta & 1) != 0;
+    let ru = if ccw { wu - 1 - (rank as usize) } else { rank as usize };
+    let (next_base, prev_base) = if ccw { (prev_base_cw, next_base_cw) } else { (next_base_cw, prev_base_cw) };
     let nu = n as usize;
     let n_lines = nu.div_ceil(Q8_LINE_ELEMS);
     let cta_a = (cta * n_lines) / n_ctas;
@@ -1096,10 +1274,18 @@ pub unsafe extern "ptx-kernel" fn p2p_ring_q8(
             let sub_b = (seg_a + (m + 1) * RING_Q8_CHUNK_LINES).min(seg_b);
             let cnt = sub_b - sub_a;
             let dst_slot = ring_slot_ptr(next_base, cta, step);
-            let mut l = tid;
-            while l < cnt {
-                st_wt_v4(dst_slot + (l * 16) as u64, own_q8_14_line(buf, sub_a + l, nu));
-                l += bdim;
+            let mut l_base = warp * 32;
+            while l_base < cnt {
+                let l = l_base + lane;
+                let base_line = sub_a + l_base;
+                let base_e = base_line * Q8_LINE_ELEMS;
+                if l_base + 32 <= cnt && base_e + 448 <= nu {
+                    let x = load_own_14_coop(w_smem, buf, base_e, lane);
+                    st_wt_v4(dst_slot + (l * 16) as u64, pack_q8_14(x));
+                } else if l < cnt {
+                    st_wt_v4(dst_slot + (l * 16) as u64, own_q8_14_line(buf, sub_a + l, nu));
+                }
+                l_base += bdim;
             }
         }
         _syncthreads();
@@ -1122,18 +1308,32 @@ pub unsafe extern "ptx-kernel" fn p2p_ring_q8(
             let src_slot = ring_slot_ptr(own_base, cta, step);
             let dst_slot = ring_slot_ptr(next_base, cta, step + 1);
             let is_final = h == wu - 2;
-            let mut l = tid;
-            while l < cnt {
-                let d_in = ld_cv_v4(src_slot + (l * 16) as u64);
-                let line = sub_a + l;
-                let mut acc = load_own_14(buf, line, nu);
-                q8_14_add_line(&mut acc, d_in);
-                let out_v = pack_q8_14(acc);
-                if is_final {
-                    store_q8_14_to_f32(buf, line, nu, out_v);
+            let mut l_base = warp * 32;
+            while l_base < cnt {
+                let l = l_base + lane;
+                let base_line = sub_a + l_base;
+                let base_e = base_line * Q8_LINE_ELEMS;
+                if l_base + 32 <= cnt && base_e + 448 <= nu {
+                    let d_in = ld_cv_v4(src_slot + (l * 16) as u64);
+                    let mut acc = load_own_14_coop(w_smem, buf, base_e, lane);
+                    q8_14_add_line(&mut acc, d_in);
+                    let out_v = pack_q8_14(acc);
+                    st_wt_v4(dst_slot + (l * 16) as u64, out_v);
+                    if is_final {
+                        store_q8_14_coop(w_smem, buf, base_e, lane, out_v);
+                    }
+                } else if l < cnt {
+                    let d_in = ld_cv_v4(src_slot + (l * 16) as u64);
+                    let line = sub_a + l;
+                    let mut acc = load_own_14(buf, line, nu);
+                    q8_14_add_line(&mut acc, d_in);
+                    let out_v = pack_q8_14(acc);
+                    st_wt_v4(dst_slot + (l * 16) as u64, out_v);
+                    if is_final {
+                        store_q8_14_to_f32(buf, line, nu, out_v);
+                    }
                 }
-                st_wt_v4(dst_slot + (l * 16) as u64, out_v);
-                l += bdim;
+                l_base += bdim;
             }
             _syncthreads();
             if tid == 0 {
@@ -1161,14 +1361,25 @@ pub unsafe extern "ptx-kernel" fn p2p_ring_q8(
             let cnt = sub_b - sub_a;
             let src_slot = ring_slot_ptr(own_base, cta, step);
             let dst_slot = ring_slot_ptr(next_base, cta, step + 1);
-            let mut l = tid;
-            while l < cnt {
-                let d_in = ld_cv_v4(src_slot + (l * 16) as u64);
-                if fwd {
-                    st_wt_v4(dst_slot + (l * 16) as u64, d_in);
+            let mut l_base = warp * 32;
+            while l_base < cnt {
+                let l = l_base + lane;
+                let base_line = sub_a + l_base;
+                let base_e = base_line * Q8_LINE_ELEMS;
+                if l_base + 32 <= cnt && base_e + 448 <= nu {
+                    let d_in = ld_cv_v4(src_slot + (l * 16) as u64);
+                    if fwd {
+                        st_wt_v4(dst_slot + (l * 16) as u64, d_in);
+                    }
+                    store_q8_14_coop(w_smem, buf, base_e, lane, d_in);
+                } else if l < cnt {
+                    let d_in = ld_cv_v4(src_slot + (l * 16) as u64);
+                    if fwd {
+                        st_wt_v4(dst_slot + (l * 16) as u64, d_in);
+                    }
+                    store_q8_14_to_f32(buf, sub_a + l, nu, d_in);
                 }
-                store_q8_14_to_f32(buf, sub_a + l, nu, d_in);
-                l += bdim;
+                l_base += bdim;
             }
             _syncthreads();
             if tid == 0 {
@@ -1213,27 +1424,40 @@ unsafe fn store_bf16x8_to_f32(buf: *mut f32, line: usize, nu: usize, d: [u32; 4]
 
 /// Pipelined SM-push P2P Ring BF16 all-reduce (`block = (256, 1, 1)`, `1 <= grid <= 32`, any `n`).
 ///
-/// Shares the exact same `4.01 MiB`/GPU ring buffer & flag layout as `p2p_ring_q8`, transferring
-/// `2.0 B/elem` (bf16) via 128-bit `st.global.wt.v4.u32` PCIe Posted Writes with bit-identical
-/// outputs across all ranks and full CUDA-graph replayability.
+/// Shares the exact same `8.01 MiB`/GPU ring buffer & flag layout as `p2p_ring_q8`, transferring
+/// `2.0 B/elem` (bf16) via 128-bit `st.global.wt.v4.u32` PCIe Posted Writes with warp-coalesced
+/// shared-memory staging, optional bidirectional dual-ring (`bidir != 0`), bit-identical outputs
+/// across all ranks, and full CUDA-graph replayability.
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn p2p_ring_bf16(
     own_buf: *mut f32,
     buf_off: u32,
     own_base: u64,
-    next_base: u64,
-    prev_base: u64,
+    next_base_cw: u64,
+    prev_base_cw: u64,
     rank: u32,
     w: u32,
     n: u32,
     poll_ns: u32,
+    bidir: u32,
 ) {
+    let smem_base: u32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 p2p_ring_bf16_smem[8192];",
+        "mov.u32 {0}, p2p_ring_bf16_smem;",
+        out(reg32) smem_base,
+    );
     let tid = _thread_idx_x() as usize;
+    let warp = tid >> 5;
+    let lane = tid & 31;
+    let w_smem = smem_base + (warp as u32) * (256 * 4);
     let cta = _block_idx_x() as usize;
     let n_ctas = _grid_dim_x() as usize;
     let bdim = _block_dim_x() as usize;
     let wu = (w as usize).max(2);
-    let ru = rank as usize;
+    let ccw = bidir != 0 && (cta & 1) != 0;
+    let ru = if ccw { wu - 1 - (rank as usize) } else { rank as usize };
+    let (next_base, prev_base) = if ccw { (prev_base_cw, next_base_cw) } else { (next_base_cw, prev_base_cw) };
     let nu = n as usize;
     let n_lines = nu.div_ceil(8);
     let cta_a = (cta * n_lines) / n_ctas;
@@ -1267,10 +1491,16 @@ pub unsafe extern "ptx-kernel" fn p2p_ring_bf16(
             let sub_b = (seg_a + (m + 1) * RING_BF16_CHUNK_LINES).min(seg_b);
             let cnt = sub_b - sub_a;
             let dst_slot = ring_slot_ptr(next_base, cta, step);
-            let mut l = tid;
-            while l < cnt {
-                st_wt_v4(dst_slot + (l * 16) as u64, pack_own_bf16x8(buf, sub_a + l, nu));
-                l += bdim;
+            let mut l_base = warp * 32;
+            while l_base < cnt {
+                let l = l_base + lane;
+                let base_e = (sub_a + l_base) * 8;
+                if l_base + 32 <= cnt && base_e + 256 <= nu {
+                    st_wt_v4(dst_slot + (l * 16) as u64, pack_own_bf16x8_coop(w_smem, buf, base_e, lane));
+                } else if l < cnt {
+                    st_wt_v4(dst_slot + (l * 16) as u64, pack_own_bf16x8(buf, sub_a + l, nu));
+                }
+                l_base += bdim;
             }
         }
         _syncthreads();
@@ -1293,24 +1523,41 @@ pub unsafe extern "ptx-kernel" fn p2p_ring_bf16(
             let src_slot = ring_slot_ptr(own_base, cta, step);
             let dst_slot = ring_slot_ptr(next_base, cta, step + 1);
             let is_final = h == wu - 2;
-            let mut l = tid;
-            while l < cnt {
-                let d_in = ld_cv_v4(src_slot + (l * 16) as u64);
-                let line = sub_a + l;
-                let e = line * 8;
-                let mut out_v = [0u32; 4];
-                u8_unroll!(k, 4, {
-                    let a0 = if e + 2 * k < nu { *buf.add(e + 2 * k) } else { 0.0 };
-                    let a1 = if e + 2 * k + 1 < nu { *buf.add(e + 2 * k + 1) } else { 0.0 };
-                    let s0 = a0 + f32::from_bits(d_in[k] << 16);
-                    let s1 = a1 + f32::from_bits(d_in[k] & 0xffff_0000);
-                    out_v[k] = (math::f32_to_bf16_bits(s0) as u32) | ((math::f32_to_bf16_bits(s1) as u32) << 16);
-                });
-                if is_final {
-                    store_bf16x8_to_f32(buf, line, nu, out_v);
+            let mut l_base = warp * 32;
+            while l_base < cnt {
+                let l = l_base + lane;
+                let base_e = (sub_a + l_base) * 8;
+                if l_base + 32 <= cnt && base_e + 256 <= nu {
+                    let d_in = ld_cv_v4(src_slot + (l * 16) as u64);
+                    let a = load_own_8_coop(w_smem, buf, base_e, lane);
+                    let mut out_v = [0u32; 4];
+                    u8_unroll!(k, 4, {
+                        let s0 = a[2 * k] + f32::from_bits(d_in[k] << 16);
+                        let s1 = a[2 * k + 1] + f32::from_bits(d_in[k] & 0xffff_0000);
+                        out_v[k] = (math::f32_to_bf16_bits(s0) as u32) | ((math::f32_to_bf16_bits(s1) as u32) << 16);
+                    });
+                    st_wt_v4(dst_slot + (l * 16) as u64, out_v);
+                    if is_final {
+                        store_bf16x8_coop(w_smem, buf, base_e, lane, out_v);
+                    }
+                } else if l < cnt {
+                    let d_in = ld_cv_v4(src_slot + (l * 16) as u64);
+                    let line = sub_a + l;
+                    let e = line * 8;
+                    let mut out_v = [0u32; 4];
+                    u8_unroll!(k, 4, {
+                        let a0 = if e + 2 * k < nu { *buf.add(e + 2 * k) } else { 0.0 };
+                        let a1 = if e + 2 * k + 1 < nu { *buf.add(e + 2 * k + 1) } else { 0.0 };
+                        let s0 = a0 + f32::from_bits(d_in[k] << 16);
+                        let s1 = a1 + f32::from_bits(d_in[k] & 0xffff_0000);
+                        out_v[k] = (math::f32_to_bf16_bits(s0) as u32) | ((math::f32_to_bf16_bits(s1) as u32) << 16);
+                    });
+                    st_wt_v4(dst_slot + (l * 16) as u64, out_v);
+                    if is_final {
+                        store_bf16x8_to_f32(buf, line, nu, out_v);
+                    }
                 }
-                st_wt_v4(dst_slot + (l * 16) as u64, out_v);
-                l += bdim;
+                l_base += bdim;
             }
             _syncthreads();
             if tid == 0 {
@@ -1338,14 +1585,24 @@ pub unsafe extern "ptx-kernel" fn p2p_ring_bf16(
             let cnt = sub_b - sub_a;
             let src_slot = ring_slot_ptr(own_base, cta, step);
             let dst_slot = ring_slot_ptr(next_base, cta, step + 1);
-            let mut l = tid;
-            while l < cnt {
-                let d_in = ld_cv_v4(src_slot + (l * 16) as u64);
-                if fwd {
-                    st_wt_v4(dst_slot + (l * 16) as u64, d_in);
+            let mut l_base = warp * 32;
+            while l_base < cnt {
+                let l = l_base + lane;
+                let base_e = (sub_a + l_base) * 8;
+                if l_base + 32 <= cnt && base_e + 256 <= nu {
+                    let d_in = ld_cv_v4(src_slot + (l * 16) as u64);
+                    if fwd {
+                        st_wt_v4(dst_slot + (l * 16) as u64, d_in);
+                    }
+                    store_bf16x8_coop(w_smem, buf, base_e, lane, d_in);
+                } else if l < cnt {
+                    let d_in = ld_cv_v4(src_slot + (l * 16) as u64);
+                    if fwd {
+                        st_wt_v4(dst_slot + (l * 16) as u64, d_in);
+                    }
+                    store_bf16x8_to_f32(buf, sub_a + l, nu, d_in);
                 }
-                store_bf16x8_to_f32(buf, sub_a + l, nu, d_in);
-                l += bdim;
+                l_base += bdim;
             }
             _syncthreads();
             if tid == 0 {

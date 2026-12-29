@@ -164,7 +164,7 @@ impl GlimMmvq {
         } else {
             None
         };
-        let min_m = std::env::var("TLLM_GLIM_MMVQ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(5u32).max(1);
+        let min_m = std::env::var("TLLM_GLIM_MMVQ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(4u32).max(1);
         let num_sms = ctx
             .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
             .map(|v| v as u32)
@@ -235,7 +235,7 @@ impl GlimMmvq {
             bail!("dflash_attn partials not allocated");
         };
         if let Some((attn16_fn, red16_fn)) = &self.df_attn16 {
-            let q_tiles = blk.div_ceil(8);
+            let q_tiles = if blk <= 16 { 1 } else { blk.div_ceil(8) };
             let ctas = n_kv_heads * q_tiles;
             let total_q = blk * n_kv_heads * 4;
             let mut n_splits = (2 * self.num_sms).div_ceil(ctas.max(1)).clamp(1, 16);
@@ -550,21 +550,30 @@ impl GlimMmvq {
         }
     }
 
-    /// K splits: enough CTAs for ~`8 x SMs` (~4 waves at 2 CTAs/SM, so the partial last wave
-    /// costs little; `TLLM_GLIM_SK_CTAS` overrides the target), at least two 8-block chunks per
-    /// split, skipping split-K when `ctas >= 4 * num_sms` (already >= 4 full waves on SMs -> avoids
-    /// a pointless `glim_sk_reduce` round-trip on wide LM heads!).
+    /// K splits: empirical sweep on RTX 4090 / A5000 shows `s=1` strictly wins whenever
+    /// `ctas >= 0.75 * num_sms` (avoiding `glim_sk_reduce` and `(2*s+1)*m*n_out*4 B` partial
+    /// traffic — saving ~1.2 ms at `m=32` on 4090 and eliminating 156-208 reduce launches/step
+    /// on A5000!). Below that, target `0.75 * num_sms` CTAs capped at `4` for `n_out >= 1024`.
+    /// `TLLM_GLIM_SK_CTAS` overrides the target when explicitly set.
     pub fn sk_splits(&self, m: u32, n_in: u32, n_out: u32) -> u32 {
         static TARGET: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-        let target = TARGET
-            .get_or_init(|| std::env::var("TLLM_GLIM_SK_CTAS").ok().and_then(|v| v.parse().ok()))
-            .unwrap_or(8 * self.num_sms);
         let ctas = n_out.div_ceil(64).max(1);
-        if ctas >= 4 * self.num_sms {
-            return 1;
-        }
         let chunks = (n_in / 32).div_ceil(8);
-        let mut n = target.div_ceil(ctas).min((chunks / 2).max(1)).clamp(1, 16);
+        let mut n = if let Some(target) =
+            *TARGET.get_or_init(|| std::env::var("TLLM_GLIM_SK_CTAS").ok().and_then(|v| v.parse().ok()))
+        {
+            if ctas >= 4 * self.num_sms {
+                return 1;
+            }
+            target.div_ceil(ctas).min((chunks / 2).max(1)).clamp(1, 16)
+        } else {
+            let thr = (3 * self.num_sms) / 4;
+            if ctas >= thr.max(1) {
+                return 1;
+            }
+            let cap = if n_out >= 1024 { 4 } else { 16 };
+            thr.div_ceil(ctas).min((chunks / 2).max(1)).clamp(1, cap)
+        };
         while n > 1 && (n * m * n_out) as usize > Self::SK_PART_FLOATS {
             n -= 1;
         }
@@ -674,8 +683,9 @@ impl GlimMmvq {
         Ok(true)
     }
 
-    /// Default dispatch on `stream`: split-K tensor cores when available (up to `m <= 32`), else
-    /// the multi-row GEMV (`m <= 16`). `Ok(false)` = not applicable (caller falls back).
+    /// Default dispatch on `stream`: for `m <= 8` on very wide shapes (`>= 16384` along either
+    /// axis), multi-row dp4a GEMV (`m8_r2`/`m8_r4`) beats split-K with zero partials and bit-exact
+    /// `m=1` parity; otherwise tensor-core split-K (`m <= 32`) with fallback to multi-row GEMV.
     #[allow(clippy::too_many_arguments)]
     pub fn gemv(
         &self,
@@ -689,6 +699,16 @@ impl GlimMmvq {
     ) -> Result<bool> {
         if m < self.min_m || m > 32 {
             return Ok(false);
+        }
+        static SK_FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if m <= 8
+            && ((n_out >= 16384 && n_in >= 4096) || (n_in >= 16384 && n_out >= 4096))
+            && !*SK_FORCED.get_or_init(|| std::env::var_os("TLLM_GLIM_SK_VARIANT").is_some())
+        {
+            let v = if n_out >= 32768 { 0 } else { 3 }; // m8_r2 for huge n_out, m8_r4 for wide n_in
+            if self.gemv_variant(stream, v, y, w, x_act, m, n_in, n_out)? {
+                return Ok(true);
+            }
         }
         if self.sk_variant(stream, self.sk_pick(m), None, y, w, x_act, m, n_in, n_out)? {
             return Ok(true);

@@ -1340,3 +1340,1006 @@ pub unsafe extern "ptx-kernel" fn nc_gdp_scan_tj8_ks16_f32(
         head_v,
     );
 }
+
+// ----------------------------------------------------------------------------
+// Chunkwise Parallel Gated DeltaProduct v2 (zero-spill, coalesced float4, BT = 16, HK = 128)
+// ----------------------------------------------------------------------------
+
+core::arch::global_asm!(".extern .shared .align 16 .b8 gdp_ck_smem[];");
+
+/// Dynamic shared memory helper (generic address space, 16-byte aligned).
+#[inline(always)]
+unsafe fn gdp_dyn_smem_f32() -> *mut f32 {
+    let p: u64;
+    core::arch::asm!(
+        "cvta.shared.u64 {0}, gdp_ck_smem;",
+        out(reg64) p,
+    );
+    p as *mut f32
+}
+
+#[inline(always)]
+unsafe fn gdp_lds_v4(p: *const f32) -> [f32; 4] {
+    let (a, b, c, d): (u32, u32, u32, u32);
+    core::arch::asm!(
+        "ld.v4.b32 {{{a},{b},{c},{d}}}, [{p}];",
+        a = out(reg32) a, b = out(reg32) b, c = out(reg32) c, d = out(reg32) d,
+        p = in(reg64) p,
+        options(readonly, nostack),
+    );
+    [f32::from_bits(a), f32::from_bits(b), f32::from_bits(c), f32::from_bits(d)]
+}
+
+#[inline(always)]
+unsafe fn gdp_sts_v4(p: *mut f32, v: [f32; 4]) {
+    core::arch::asm!(
+        "st.v4.b32 [{p}], {{{a},{b},{c},{d}}};",
+        p = in(reg64) p,
+        a = in(reg32) v[0].to_bits(), b = in(reg32) v[1].to_bits(),
+        c = in(reg32) v[2].to_bits(), d = in(reg32) v[3].to_bits(),
+        options(nostack),
+    );
+}
+
+#[inline(always)]
+unsafe fn gdp_ldg_v4(p: *const f32) -> [f32; 4] {
+    let (a, b, c, d): (u32, u32, u32, u32);
+    core::arch::asm!(
+        "ld.global.nc.v4.b32 {{{a},{b},{c},{d}}}, [{p}];",
+        a = out(reg32) a, b = out(reg32) b, c = out(reg32) c, d = out(reg32) d,
+        p = in(reg64) p,
+        options(readonly, nostack),
+    );
+    [f32::from_bits(a), f32::from_bits(b), f32::from_bits(c), f32::from_bits(d)]
+}
+
+/// Chunk-parallel `GDP` prologue (`BT = 16`, `HK = 128`, `head_v <= 128`, `ks <= 4`, `nhh <= 4`):
+/// loads `conv_w`/`conv_b` and initial `hist` taps ONCE per 16 tokens, slides history in registers,
+/// buffers all 16 convolved tokens in registers to collapse 16 L2-norm barriers into 1!
+/// Also commits `conv_state` when processing the final chunk (`c == n_chunks - 1`).
+///
+/// Launch: `grid = (nh_sh, ceil(t_n / 16), 1)`, `block = (128, 1, 1)`, `shared_mem_bytes = 0`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments, unused_assignments)]
+pub unsafe extern "ptx-kernel" fn nc_gdp_prep_chunk_f32(
+    conv_out: *mut f32,
+    ab_out: *mut f32,
+    qkvg_all: *const f32,
+    ab_all: *const f32,
+    conv_w: *const f32,
+    conv_b: *const f32,
+    a_neg_exp: *const f32,
+    dt_bias: *const f32,
+    conv_state_ptrs: *const u64,
+    t_n: u32,
+    nh_sh: u32,
+    num_hh: u32,
+    head_k: u32,
+    head_v: u32,
+    kernel_size: u32,
+    has_decay_min: u32,
+    decay_min: f32,
+) {
+    const BT: usize = 16;
+    let h = _block_idx_x() as usize;
+    let c = _block_idx_y() as usize;
+    let nh = nh_sh as usize;
+    let nhh = num_hh as usize;
+    let tn = t_n as usize;
+    let hk = head_k as usize;
+    let hv = head_v as usize;
+    if h >= nh || nhh == 0 || nhh > 4 || hk > 128 || hv > 128 {
+        return;
+    }
+    let t0 = c * BT;
+    if t0 >= tn {
+        return;
+    }
+    let n_tok = (tn - t0).min(BT);
+    let ks = kernel_size as usize;
+    let hist = ks.saturating_sub(1);
+    if ks > 4 {
+        return;
+    }
+    let has_cw = !conv_w.is_null();
+    let has_cb = !conv_b.is_null();
+    let has_dmin = has_decay_min != 0;
+
+    let q_dim = nh * hk;
+    let k_dim = nhh * q_dim;
+    let v_dim = nhh * nh * hv;
+    let gate_dim = nh * hv;
+    let conv_dim = q_dim + k_dim + v_dim;
+    let total_qkvg = conv_dim + gate_dim;
+    let ab_dim = nh + nhh * nh;
+
+    let tid = _thread_idx_x() as usize;
+    let wid = tid >> 5;
+    let lane = tid & 31;
+    let conv_state = (*conv_state_ptrs) as *const f32;
+    let q_scale = 1.0 / math::sqrtf(hk as f32);
+
+    // Static smem: [BT * 4] warp sums + [BT] inv_norm = 80 f32 (320 B << 8 KiB).
+    let sm = super::smem_f32();
+    let wsum_sm = sm;
+    let inv_sm = sm.add(BT * 4);
+    // Remaining static smem: 8192 - 320 = 7872 B; use dyn smem (8512 B) for ys_sm [16 * 128] -> local_B = 0!
+    let ys_sm = gdp_dyn_smem_f32();
+
+    // Helper: convolve 1 channel for all `n_tok` tokens in registers, write to `conv_out`.
+    let run_normed_group = |chan0: usize, scale: f32| {
+        let ch = chan0 + tid;
+        let ok = tid < hk;
+        let mut h0 = 0.0f32;
+        let mut h1 = 0.0f32;
+        let mut h2 = 0.0f32;
+        let mut w0 = 0.0f32;
+        let mut w1 = 0.0f32;
+        let mut w2 = 0.0f32;
+        let mut w3 = 0.0f32;
+        let mut b = 0.0f32;
+        if ok && has_cw {
+            let wp = conv_w.add(ch * ks);
+            if hist >= 1 {
+                w0 = *wp.add(0);
+                let p = t0;
+                h0 = if p < hist {
+                    *conv_state.add(p * conv_dim + ch)
+                } else {
+                    *qkvg_all.add((p - hist) * total_qkvg + ch)
+                };
+            }
+            if hist >= 2 {
+                w1 = *wp.add(1);
+                let p = t0 + 1;
+                h1 = if p < hist {
+                    *conv_state.add(p * conv_dim + ch)
+                } else {
+                    *qkvg_all.add((p - hist) * total_qkvg + ch)
+                };
+            }
+            if hist >= 3 {
+                w2 = *wp.add(2);
+                let p = t0 + 2;
+                h2 = if p < hist {
+                    *conv_state.add(p * conv_dim + ch)
+                } else {
+                    *qkvg_all.add((p - hist) * total_qkvg + ch)
+                };
+            }
+            w3 = *wp.add(hist);
+            if has_cb {
+                b = *conv_b.add(ch);
+            }
+        }
+        let mut tau = 0usize;
+        while tau < n_tok {
+            let y = if ok {
+                let xv = *qkvg_all.add((t0 + tau) * total_qkvg + ch);
+                if has_cw {
+                    let mut acc = b;
+                    if hist >= 1 {
+                        acc += h0 * w0;
+                    }
+                    if hist >= 2 {
+                        acc += h1 * w1;
+                    }
+                    if hist >= 3 {
+                        acc += h2 * w2;
+                    }
+                    acc += xv * w3;
+                    if hist == 3 {
+                        h0 = h1;
+                        h1 = h2;
+                        h2 = xv;
+                    } else if hist == 2 {
+                        h0 = h1;
+                        h1 = xv;
+                    } else if hist == 1 {
+                        h0 = xv;
+                    }
+                    math::silu_one(acc)
+                } else {
+                    math::silu_one(xv)
+                }
+            } else {
+                0.0
+            };
+            *ys_sm.add(tau * 128 + tid) = y;
+            let ws = super::warp_sum_f32(y * y);
+            if lane == 0 {
+                *wsum_sm.add(tau * 4 + wid) = ws;
+            }
+            tau += 1;
+        }
+        _syncthreads();
+        if tid < n_tok {
+            let st = *wsum_sm.add(tid * 4)
+                + *wsum_sm.add(tid * 4 + 1)
+                + *wsum_sm.add(tid * 4 + 2)
+                + *wsum_sm.add(tid * 4 + 3);
+            let sn = math::sqrtf(st);
+            *inv_sm.add(tid) = scale / (if sn > 1e-6 { sn } else { 1e-6 });
+        }
+        _syncthreads();
+        if ok {
+            let mut tau = 0usize;
+            while tau < n_tok {
+                *conv_out.add((t0 + tau) * conv_dim + ch) = *ys_sm.add(tau * 128 + tid) * *inv_sm.add(tau);
+                tau += 1;
+            }
+        }
+    };
+
+    // q
+    run_normed_group(h * hk, q_scale);
+
+    // k[0..nhh] and v[0..nhh]
+    u4!(r, nhh, {
+        run_normed_group(q_dim + (r * nh + h) * hk, 1.0);
+        if tid < hv {
+            let ch = q_dim + k_dim + (r * nh + h) * hv + tid;
+            let mut h0 = 0.0f32;
+            let mut h1 = 0.0f32;
+            let mut h2 = 0.0f32;
+            let mut w0 = 0.0f32;
+            let mut w1 = 0.0f32;
+            let mut w2 = 0.0f32;
+            let mut w3 = 0.0f32;
+            let mut b = 0.0f32;
+            if has_cw {
+                let wp = conv_w.add(ch * ks);
+                if hist >= 1 {
+                    w0 = *wp.add(0);
+                    let p = t0;
+                    h0 = if p < hist {
+                        *conv_state.add(p * conv_dim + ch)
+                    } else {
+                        *qkvg_all.add((p - hist) * total_qkvg + ch)
+                    };
+                }
+                if hist >= 2 {
+                    w1 = *wp.add(1);
+                    let p = t0 + 1;
+                    h1 = if p < hist {
+                        *conv_state.add(p * conv_dim + ch)
+                    } else {
+                        *qkvg_all.add((p - hist) * total_qkvg + ch)
+                    };
+                }
+                if hist >= 3 {
+                    w2 = *wp.add(2);
+                    let p = t0 + 2;
+                    h2 = if p < hist {
+                        *conv_state.add(p * conv_dim + ch)
+                    } else {
+                        *qkvg_all.add((p - hist) * total_qkvg + ch)
+                    };
+                }
+                w3 = *wp.add(hist);
+                if has_cb {
+                    b = *conv_b.add(ch);
+                }
+            }
+            let mut tau = 0usize;
+            while tau < n_tok {
+                let xv = *qkvg_all.add((t0 + tau) * total_qkvg + ch);
+                let y = if has_cw {
+                    let mut acc = b;
+                    if hist >= 1 {
+                        acc += h0 * w0;
+                    }
+                    if hist >= 2 {
+                        acc += h1 * w1;
+                    }
+                    if hist >= 3 {
+                        acc += h2 * w2;
+                    }
+                    acc += xv * w3;
+                    if hist == 3 {
+                        h0 = h1;
+                        h1 = h2;
+                        h2 = xv;
+                    } else if hist == 2 {
+                        h0 = h1;
+                        h1 = xv;
+                    } else if hist == 1 {
+                        h0 = xv;
+                    }
+                    math::silu_one(acc)
+                } else {
+                    math::silu_one(xv)
+                };
+                *conv_out.add((t0 + tau) * conv_dim + ch) = y;
+                tau += 1;
+            }
+        }
+    });
+
+    // alpha & beta for all `n_tok` tokens in parallel!
+    if tid < n_tok {
+        let a_val = *a_neg_exp.add(h);
+        let dt_b = *dt_bias.add(h);
+        let ab_r = ab_all.add((t0 + tid) * ab_dim);
+        let ab_o = ab_out.add((t0 + tid) * ab_dim);
+        *ab_o.add(h) = math::compute_gdp_decay(a_val, *ab_r.add(h), dt_b, has_dmin, decay_min);
+        u4!(r, nhh, {
+            *ab_o.add(nh + r * nh + h) = math::sigmoid_one(*ab_r.add(nh + r * nh + h));
+        });
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Tensor-Core Chunkwise Gated DeltaProduct (sm_80+, mma.sync.m16n8k16.f32.f16.f16.f32)
+// Exact FP32 WY factor solve (stored as compact f16) + 100% MMA state recurrence & output!
+// Zero shfl.sync, zero warp_sum, zero integer div, FP32 state S kept in registers!
+// ----------------------------------------------------------------------------
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+fn gdp_pack_f16x2(a: f32, b: f32) -> u32 {
+    let r: u32;
+    unsafe {
+        // PTX `cvt.rn.f16x2.f32 d, a, b`: high16 = cvt(a), low16 = cvt(b).
+        core::arch::asm!(
+            "cvt.rn.f16x2.f32 {r}, {b}, {a};",
+            r = out(reg32) r,
+            a = in(reg32) a,
+            b = in(reg32) b,
+            options(pure, nomem, nostack),
+        );
+    }
+    r
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+fn gdp_unpack_f16x2(v: u32) -> (f32, f32) {
+    let (a, b): (u32, u32);
+    unsafe {
+        core::arch::asm!(
+            "{{ .reg .b16 %h0, %h1; .reg .f32 %f0, %f1; mov.b32 {{%h0, %h1}}, {v}; cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1; mov.b32 {a}, %f0; mov.b32 {b}, %f1; }}",
+            v = in(reg32) v,
+            a = out(reg32) a,
+            b = out(reg32) b,
+            options(pure, nomem, nostack),
+        );
+    }
+    (f32::from_bits(a), f32::from_bits(b))
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn gdp_mma_f16(c: &mut [f32; 4], a: [u32; 4], b0: u32, b1: u32) {
+    let (mut c0, mut c1, mut c2, mut c3) = (c[0].to_bits(), c[1].to_bits(), c[2].to_bits(), c[3].to_bits());
+    core::arch::asm!(
+        "{{",
+        ".reg .f32 %cf0, %cf1, %cf2, %cf3;",
+        "mov.b32 %cf0, {c0};",
+        "mov.b32 %cf1, {c1};",
+        "mov.b32 %cf2, {c2};",
+        "mov.b32 %cf3, {c3};",
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{%cf0,%cf1,%cf2,%cf3}}, {{{a0},{a1},{a2},{a3}}}, {{{b0},{b1}}}, {{%cf0,%cf1,%cf2,%cf3}};",
+        "mov.b32 {c0}, %cf0;",
+        "mov.b32 {c1}, %cf1;",
+        "mov.b32 {c2}, %cf2;",
+        "mov.b32 {c3}, %cf3;",
+        "}}",
+        c0 = inout(reg32) c0, c1 = inout(reg32) c1, c2 = inout(reg32) c2, c3 = inout(reg32) c3,
+        a0 = in(reg32) a[0], a1 = in(reg32) a[1], a2 = in(reg32) a[2], a3 = in(reg32) a[3],
+        b0 = in(reg32) b0, b1 = in(reg32) b1,
+        options(pure, nomem, nostack),
+    );
+    *c = [f32::from_bits(c0), f32::from_bits(c1), f32::from_bits(c2), f32::from_bits(c3)];
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn gdp_ldg_u32x4(p: *const u32) -> [u32; 4] {
+    let (a, b, c, d): (u32, u32, u32, u32);
+    core::arch::asm!(
+        "ld.global.nc.v4.b32 {{{a},{b},{c},{d}}}, [{p}];",
+        a = out(reg32) a, b = out(reg32) b, c = out(reg32) c, d = out(reg32) d,
+        p = in(reg64) p,
+        options(readonly, nostack),
+    );
+    [a, b, c, d]
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn gdp_stg_u32(p: *mut u32, v: u32) {
+    core::arch::asm!("st.global.b32 [{p}], {v};", p = in(reg64) p, v = in(reg32) v, options(nostack));
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn gdp_sts_u32x4(p: *mut u32, v: [u32; 4]) {
+    core::arch::asm!(
+        "st.v4.b32 [{p}], {{{a},{b},{c},{d}}};",
+        p = in(reg64) p,
+        a = in(reg32) v[0], b = in(reg32) v[1], c = in(reg32) v[2], d = in(reg32) v[3],
+        options(nostack),
+    );
+}
+
+/// Tensor-core-ready chunkwise WY factor builder (`BT = 16`, `HK = 128`, `num_hh == 3`, `L = 48`):
+/// Solves `A`, `T = (I+A)^{-1}`, `W`, `U`, `P` in **exact FP32** and packs compact `f16` matrices
+/// (half the L2/HBM footprint!) directly into the exact layouts consumed by
+/// `nc_gdp_chunk_scan_mma_f16`:
+/// - `w_f16`:  `[n_ch, 48, 128]` f16 (row-major `[i, k]`)
+/// - `kt_f16`: `[n_ch, 128, 48]` f16 (pre-transposed & pre-scaled by `tail[tau]`, `[k, i]`)
+/// - `u_f16`:  `[n_ch, 48, hv]`  f16 (row-major `[i, v]`)
+/// - `q_f16`:  `[n_ch, 16, 128]` f16 (pre-scaled by `pref[tau]`, `[tau, k]`)
+/// - `p_f16`:  `[n_ch, 16, 48]`  f16 (row-major `[tau, i]`)
+/// - `alpha_f32`: `[n_ch]` f32 (`pref[n_tok - 1]`)
+///
+/// Launch: `grid = (nh_sh, ceil(t_n / 16), 1)`, `block = (256, 1, 1)`, `shared_mem_bytes = 44_992`.
+#[cfg(feature = "mma")]
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "ptx-kernel" fn nc_gdp_chunk_wy_f16_f32(
+    w_f16: *mut u16,
+    kt_f16: *mut u16,
+    u_f16: *mut u16,
+    q_f16: *mut u16,
+    p_f16: *mut u16,
+    alpha_f32: *mut f32,
+    conv_out: *const f32,
+    ab_out: *const f32,
+    t_n: u32,
+    nh_sh: u32,
+    head_v: u32,
+) {
+    const BT: usize = 16;
+    const R: usize = 3;
+    const L: usize = 48;
+    const L_STRIDE: usize = 49;
+    const HK: usize = 128;
+
+    let h = _block_idx_x() as usize;
+    let c = _block_idx_y() as usize;
+    let nh = nh_sh as usize;
+    let tn = t_n as usize;
+    let hv = head_v as usize;
+    if h >= nh {
+        return;
+    }
+    let t0 = c * BT;
+    if t0 >= tn {
+        return;
+    }
+    let n_chunks = tn.div_ceil(BT);
+    let n_tok = (tn - t0).min(BT);
+    let l_act = n_tok * R;
+    let ch = h * n_chunks + c;
+
+    let q_dim = nh * HK;
+    let k_dim = R * q_dim;
+    let conv_dim = q_dim + k_dim + R * nh * hv;
+    let ab_dim = nh + R * nh;
+
+    let sm = gdp_dyn_smem_f32();
+    let k_sm = sm; // [48 * 128] = 24,576 B (reused for v_sm [48 * 64])
+    let a_sm = sm.add(L * HK); // [48 * 49] = 9,408 B (reused for q_sm [16 * 128])
+    let t_sm = a_sm.add(L * L_STRIDE); // [48 * 49] = 9,408 B
+    let d_mat = t_sm.add(L * L_STRIDE); // [16 * 16] = 1,024 B
+    let alpha_sm = d_mat.add(BT * BT);
+    let pref_sm = alpha_sm.add(BT);
+    let tail_sm = pref_sm.add(BT);
+    let beta_sm = tail_sm.add(BT);
+    let bp_sm = beta_sm.add(L);
+
+    let tid = _thread_idx_x() as usize;
+    let wid = tid >> 5;
+    let lane = tid & 31;
+
+    // 1. Load alpha, beta, K_c (ZERO div: R = 3 constant!).
+    if tid < BT {
+        *alpha_sm.add(tid) = if tid < n_tok { *ab_out.add((t0 + tid) * ab_dim + h) } else { 1.0 };
+    }
+    if tid < L {
+        let tau = tid / R;
+        let r = tid - tau * R;
+        *beta_sm.add(tid) = if tid < l_act { *ab_out.add((t0 + tau) * ab_dim + nh + r * nh + h) } else { 0.0 };
+    }
+    let mut i = wid;
+    while i < L {
+        if i < l_act {
+            let tau = i / R;
+            let r = i - tau * R;
+            let kv = gdp_ldg_v4(conv_out.add((t0 + tau) * conv_dim + q_dim + (r * nh + h) * HK + lane * 4));
+            gdp_sts_v4(k_sm.add(i * HK + lane * 4), kv);
+        } else {
+            gdp_sts_v4(k_sm.add(i * HK + lane * 4), [0.0, 0.0, 0.0, 0.0]);
+        }
+        i += 8;
+    }
+    _syncthreads();
+
+    // 2. Build exact decay matrix d_mat, pref, tail, bp.
+    if tid < BT {
+        let tj = tid;
+        let mut prod = 1.0f32;
+        let mut ti = 0usize;
+        while ti < BT {
+            let v = if ti < tj {
+                0.0
+            } else if ti == tj {
+                1.0
+            } else {
+                prod *= *alpha_sm.add(ti);
+                prod
+            };
+            *d_mat.add(ti * BT + tj) = v;
+            ti += 1;
+        }
+        if tj == 0 {
+            let mut p = 1.0f32;
+            let mut ti2 = 0usize;
+            while ti2 < BT {
+                p *= *alpha_sm.add(ti2);
+                *pref_sm.add(ti2) = p;
+                ti2 += 1;
+            }
+        }
+    }
+    _syncthreads();
+    if tid < BT {
+        let last_tok = n_tok - 1;
+        *tail_sm.add(tid) = if tid < n_tok { *d_mat.add(last_tok * BT + tid) } else { 0.0 };
+        if tid == 0 {
+            *alpha_f32.add(ch) = *pref_sm.add(last_tok);
+        }
+    }
+    if tid < L {
+        let tau = tid / R;
+        *bp_sm.add(tid) = *beta_sm.add(tid) * *pref_sm.add(tau);
+    }
+    let mut ri = wid;
+    while ri < L {
+        let row_t = t_sm.add(ri * L_STRIDE);
+        let mut cj = lane;
+        while cj < L {
+            *row_t.add(cj) = if ri == cj { 1.0 } else { 0.0 };
+            cj += 32;
+        }
+        ri += 8;
+    }
+
+    // 3. A[i, j] = beta[i] * d_mat[i/3, j/3] * dot(k_i, k_j) (warp-cooperative float4).
+    let mut i = wid;
+    while i < l_act {
+        if i > 0 {
+            let ki = gdp_lds_v4(k_sm.add(i * HK + lane * 4));
+            let d_row = d_mat.add((i / R) * BT);
+            let bi = *beta_sm.add(i);
+            let mut j = 0usize;
+            let mut tau_j = 0usize;
+            let mut r_j = 0usize;
+            while j < i {
+                let kj = gdp_lds_v4(k_sm.add(j * HK + lane * 4));
+                let dot = super::warp_sum_f32(ki[0] * kj[0] + ki[1] * kj[1] + ki[2] * kj[2] + ki[3] * kj[3]);
+                if lane == 0 {
+                    *a_sm.add(i * L_STRIDE + j) = bi * *d_row.add(tau_j) * dot;
+                }
+                j += 1;
+                r_j += 1;
+                if r_j == R {
+                    r_j = 0;
+                    tau_j += 1;
+                }
+            }
+        }
+        i += 8;
+    }
+    _syncthreads();
+
+    // 4. Solve unit lower-triangular (I + A) * T = I row-by-row (exact FP32).
+    let mut i = 1usize;
+    while i < l_act {
+        if tid < i {
+            let j = tid;
+            let a_row = a_sm.add(i * L_STRIDE);
+            let mut s = -*a_row.add(j);
+            let mut m = j + 1;
+            while m < i {
+                s -= *a_row.add(m) * *t_sm.add(m * L_STRIDE + j);
+                m += 1;
+            }
+            *t_sm.add(i * L_STRIDE + j) = s;
+        }
+        _syncthreads();
+        i += 1;
+    }
+
+    // 5a. Write W_f16 [48, 128] (padded with 0 for i >= l_act!).
+    let w_out = w_f16.add(ch * L * HK) as *mut u32;
+    let mut i = wid;
+    while i < L {
+        if i < l_act {
+            let t_row = t_sm.add(i * L_STRIDE);
+            let mut a0 = 0.0f32;
+            let mut a1 = 0.0f32;
+            let mut a2 = 0.0f32;
+            let mut a3 = 0.0f32;
+            let mut j = 0usize;
+            while j <= i {
+                let sc = *t_row.add(j) * *bp_sm.add(j);
+                let kv = gdp_lds_v4(k_sm.add(j * HK + lane * 4));
+                a0 += sc * kv[0];
+                a1 += sc * kv[1];
+                a2 += sc * kv[2];
+                a3 += sc * kv[3];
+                j += 1;
+            }
+            gdp_stg_u32(w_out.add(i * 64 + lane * 2), gdp_pack_f16x2(a0, a1));
+            gdp_stg_u32(w_out.add(i * 64 + lane * 2 + 1), gdp_pack_f16x2(a2, a3));
+        } else {
+            gdp_stg_u32(w_out.add(i * 64 + lane * 2), 0);
+            gdp_stg_u32(w_out.add(i * 64 + lane * 2 + 1), 0);
+        }
+        i += 8;
+    }
+
+    // 5b. Write pre-transposed, pre-scaled KT_f16 [128, 48] (padded with 0 for i >= l_act!).
+    //     128 rows * 24 u32 pairs = 3072 u32 -> 12 u32 per thread (256 threads).
+    let kt_out = kt_f16.add(ch * HK * L) as *mut u32;
+    let mut idx = tid;
+    while idx < HK * (L / 2) {
+        let kk = idx / (L / 2);
+        let j2 = (idx % (L / 2)) * 2;
+        let v0 = if j2 < l_act { *k_sm.add(j2 * HK + kk) * *tail_sm.add(j2 / R) } else { 0.0 };
+        let v1 = if j2 + 1 < l_act { *k_sm.add((j2 + 1) * HK + kk) * *tail_sm.add((j2 + 1) / R) } else { 0.0 };
+        gdp_stg_u32(kt_out.add(idx), gdp_pack_f16x2(v0, v1));
+        idx += 256;
+    }
+
+    // 6. Reuse a_sm for Q_c, write Q_f16 [16, 128] (pre-scaled by pref[tau]!) and P_f16 [16, 48]!
+    let q_sm = a_sm;
+    let q_out = q_f16.add(ch * BT * HK) as *mut u32;
+    let mut tau = wid;
+    while tau < BT {
+        if tau < n_tok {
+            let qv = gdp_ldg_v4(conv_out.add((t0 + tau) * conv_dim + h * HK + lane * 4));
+            gdp_sts_v4(q_sm.add(tau * HK + lane * 4), qv);
+            let pf = *pref_sm.add(tau);
+            gdp_stg_u32(q_out.add(tau * 64 + lane * 2), gdp_pack_f16x2(qv[0] * pf, qv[1] * pf));
+            gdp_stg_u32(q_out.add(tau * 64 + lane * 2 + 1), gdp_pack_f16x2(qv[2] * pf, qv[3] * pf));
+        } else {
+            gdp_sts_v4(q_sm.add(tau * HK + lane * 4), [0.0, 0.0, 0.0, 0.0]);
+            gdp_stg_u32(q_out.add(tau * 64 + lane * 2), 0);
+            gdp_stg_u32(q_out.add(tau * 64 + lane * 2 + 1), 0);
+        }
+        tau += 8;
+    }
+    _syncthreads();
+    let p_out = p_f16.add(ch * BT * L);
+    let mut tau_q = wid;
+    while tau_q < BT {
+        if tau_q < n_tok {
+            let qv = gdp_lds_v4(q_sm.add(tau_q * HK + lane * 4));
+            let d_row = d_mat.add(tau_q * BT);
+            let lim = (tau_q + 1) * R;
+            let mut j = 0usize;
+            let mut tau_j = 0usize;
+            let mut r_j = 0usize;
+            while j < lim {
+                let kj = gdp_lds_v4(k_sm.add(j * HK + lane * 4));
+                let dot = super::warp_sum_f32(qv[0] * kj[0] + qv[1] * kj[1] + qv[2] * kj[2] + qv[3] * kj[3]);
+                if lane == 0 {
+                    let pv = *d_row.add(tau_j) * dot;
+                    let bits = gdp_pack_f16x2(pv, 0.0) as u16;
+                    *p_out.add(tau_q * L + j) = bits;
+                }
+                j += 1;
+                r_j += 1;
+                if r_j == R {
+                    r_j = 0;
+                    tau_j += 1;
+                }
+            }
+            if lane < L && lane >= lim {
+                *p_out.add(tau_q * L + lane) = 0;
+            }
+            if lane + 32 < L && lane + 32 >= lim {
+                *p_out.add(tau_q * L + lane + 32) = 0;
+            }
+        } else {
+            if lane < L {
+                *p_out.add(tau_q * L + lane) = 0;
+            }
+            if lane + 32 < L {
+                *p_out.add(tau_q * L + lane + 32) = 0;
+            }
+        }
+        tau_q += 8;
+    }
+    _syncthreads();
+
+    // 7. Reuse k_sm for V_c tiles of width 64 and write U_f16 [48, hv] (padded with 0 for i >= l_act!).
+    let v_sm = k_sm;
+    let u_out = u_f16.add(ch * L * hv) as *mut u32;
+    let hw = tid >> 4;
+    let l16 = tid & 15;
+    let mut v0 = 0usize;
+    while v0 < hv {
+        let vw = (hv - v0).min(64);
+        if vw == 64 {
+            let mut i = hw;
+            while i < L {
+                if i < l_act {
+                    let tau = i / R;
+                    let r = i - tau * R;
+                    let vv = gdp_ldg_v4(
+                        conv_out.add((t0 + tau) * conv_dim + q_dim + k_dim + (r * nh + h) * hv + v0 + l16 * 4),
+                    );
+                    gdp_sts_v4(v_sm.add(i * 64 + l16 * 4), vv);
+                } else {
+                    gdp_sts_v4(v_sm.add(i * 64 + l16 * 4), [0.0, 0.0, 0.0, 0.0]);
+                }
+                i += 16;
+            }
+            _syncthreads();
+            let mut i = hw;
+            while i < L {
+                if i < l_act {
+                    let t_row = t_sm.add(i * L_STRIDE);
+                    let mut a0 = 0.0f32;
+                    let mut a1 = 0.0f32;
+                    let mut a2 = 0.0f32;
+                    let mut a3 = 0.0f32;
+                    let mut j = 0usize;
+                    while j <= i {
+                        let sc = *t_row.add(j) * *beta_sm.add(j);
+                        let vv = gdp_lds_v4(v_sm.add(j * 64 + l16 * 4));
+                        a0 += sc * vv[0];
+                        a1 += sc * vv[1];
+                        a2 += sc * vv[2];
+                        a3 += sc * vv[3];
+                        j += 1;
+                    }
+                    gdp_stg_u32(u_out.add(i * (hv / 2) + v0 / 2 + l16 * 2), gdp_pack_f16x2(a0, a1));
+                    gdp_stg_u32(u_out.add(i * (hv / 2) + v0 / 2 + l16 * 2 + 1), gdp_pack_f16x2(a2, a3));
+                } else {
+                    gdp_stg_u32(u_out.add(i * (hv / 2) + v0 / 2 + l16 * 2), 0);
+                    gdp_stg_u32(u_out.add(i * (hv / 2) + v0 / 2 + l16 * 2 + 1), 0);
+                }
+                i += 16;
+            }
+        }
+        _syncthreads();
+        v0 += 64;
+    }
+}
+
+/// 100% Tensor-Core chunkwise Gated DeltaProduct state recurrence + fused output `o_c`
+/// (`BT = 16`, `R = 3`, `L = 48`, `HK = 128`, `TJ = 8`, `mma.sync.m16n8k16.f32.f16.f16.f32`).
+///
+/// - **Zero `shfl.sync`**, **zero `warp_sum`**, **zero `div`**, **zero local spills**!
+/// - Recurrent state `S[128, 8]` lives 100% in **FP32 `mma` C-fragment registers** across ALL chunks!
+/// - Critical path per 16 tokens: **14 `mma.sync.m16n8k16` instructions + 2 `_syncthreads()`**!
+///
+/// Launch: `grid = (nh_sh, ceil(head_v / 8), 1)`, `block = (128, 1, 1)`, `shared_mem_bytes = 33_792`.
+#[cfg(feature = "mma")]
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "ptx-kernel" fn nc_gdp_chunk_scan_mma_f16(
+    v_out: *mut f32,
+    w_f16: *const u16,
+    kt_f16: *const u16,
+    u_f16: *const u16,
+    q_f16: *const u16,
+    p_f16: *const u16,
+    alpha_f32: *const f32,
+    delta_state_ptrs: *const u64,
+    t_n: u32,
+    nh_sh: u32,
+    head_v: u32,
+) {
+    const BT: usize = 16;
+    const L: usize = 48;
+    const HK: usize = 128;
+
+    let h = _block_idx_x() as usize;
+    let j0 = _block_idx_y() as usize * 8;
+    let nh = nh_sh as usize;
+    let tn = t_n as usize;
+    let hv = head_v as usize;
+    if h >= nh || j0 >= hv || tn == 0 {
+        return;
+    }
+    let tid = _thread_idx_x() as usize; // 0..128 (4 warps)
+    let wid = tid >> 5; // 0..4
+    let lane = tid & 31;
+    let mg = lane >> 2; // 0..8
+    let mt = lane & 3; // 0..4 (col pair offset = mt * 2)
+
+    let n_chunks = tn.div_ceil(BT);
+    let gate_dim = nh * hv;
+    let delta_state = (*delta_state_ptrs) as *mut f32;
+
+    // Dynamic smem (33,792 B = 33 KiB << 48 KiB default!):
+    //   w_sm   [48 * 128] f16 = 12,288 B (u32 [48 * 64])
+    //   k_sm   [128 * 48] f16 = 12,288 B (u32 [128 * 24])
+    //   q_sm   [16 * 128] f16 =  4,096 B (u32 [16 * 64])
+    //   p_sm   [16 * 48]  f16 =  1,536 B (u32 [16 * 24])
+    //   s_sm   [8 * 128]  f16 =  2,048 B (u32 [8 * 64], transposed [j, k]!)
+    //   vtt_sm [8 * 48]   f16 =    768 B (u32 [8 * 24], transposed [j, i]!)
+    //   (total = 33,024 B!)
+    let base_u32 = gdp_dyn_smem_f32() as *mut u32;
+    let w_sm = base_u32;
+    let k_sm = w_sm.add(L * 64);
+    let q_sm = k_sm.add(HK * 24);
+    let p_sm = q_sm.add(BT * 64);
+    let s_sm = p_sm.add(BT * 24);
+    let vtt_sm = s_sm.add(8 * 64);
+
+    // Each warp owns 2 tiles of S[128, 8]: k = wid*32 + {0..16, 16..32}, j = 0..8!
+    let k_w0 = wid * 32;
+    let k_w1 = k_w0 + 16;
+    let s_head = delta_state.add(h * HK * hv + j0);
+    let mut s0 = [
+        *s_head.add((k_w0 + mg) * hv + mt * 2),
+        *s_head.add((k_w0 + mg) * hv + mt * 2 + 1),
+        *s_head.add((k_w0 + mg + 8) * hv + mt * 2),
+        *s_head.add((k_w0 + mg + 8) * hv + mt * 2 + 1),
+    ];
+    let mut s1 = [
+        *s_head.add((k_w1 + mg) * hv + mt * 2),
+        *s_head.add((k_w1 + mg) * hv + mt * 2 + 1),
+        *s_head.add((k_w1 + mg + 8) * hv + mt * 2),
+        *s_head.add((k_w1 + mg + 8) * hv + mt * 2 + 1),
+    ];
+
+    let mut c = 0usize;
+    while c < n_chunks {
+        let ch = h * n_chunks + c;
+        let t0 = c * BT;
+        let n_tok = (tn - t0).min(BT);
+
+        // Cooperatively load W_c (12 KB), KT_c (12 KB), Q_c (4 KB), P_c (1.5 KB) using v4 (16 B)!
+        let wg = w_f16.add(ch * L * HK) as *const u32;
+        let kg = kt_f16.add(ch * HK * L) as *const u32;
+        let qg = q_f16.add(ch * BT * HK) as *const u32;
+        let pg = p_f16.add(ch * BT * L) as *const u32;
+
+        // 12,288 B / 16 B = 768 v4 -> 6 v4/thread (128 threads)
+        let mut idx = tid;
+        while idx < 768 {
+            gdp_sts_u32x4(w_sm.add(idx * 4), gdp_ldg_u32x4(wg.add(idx * 4)));
+            gdp_sts_u32x4(k_sm.add(idx * 4), gdp_ldg_u32x4(kg.add(idx * 4)));
+            idx += 128;
+        }
+        // Q_c: 4,096 B / 16 B = 256 v4 -> 2 v4/thread
+        gdp_sts_u32x4(q_sm.add(tid * 4), gdp_ldg_u32x4(qg.add(tid * 4)));
+        gdp_sts_u32x4(q_sm.add((tid + 128) * 4), gdp_ldg_u32x4(qg.add((tid + 128) * 4)));
+        // P_c: 1,536 B / 16 B = 96 v4
+        if tid < 96 {
+            gdp_sts_u32x4(p_sm.add(tid * 4), gdp_ldg_u32x4(pg.add(tid * 4)));
+        }
+
+        // Write transposed S_sm[j, k] (f16) from s0, s1 registers!
+        let sm_j0 = s_sm as *mut u16;
+        let jb0 = (mt * 2) * HK;
+        let jb1 = (mt * 2 + 1) * HK;
+        *sm_j0.add(jb0 + k_w0 + mg) = gdp_pack_f16x2(s0[0], 0.0) as u16;
+        *sm_j0.add(jb1 + k_w0 + mg) = gdp_pack_f16x2(s0[1], 0.0) as u16;
+        *sm_j0.add(jb0 + k_w0 + mg + 8) = gdp_pack_f16x2(s0[2], 0.0) as u16;
+        *sm_j0.add(jb1 + k_w0 + mg + 8) = gdp_pack_f16x2(s0[3], 0.0) as u16;
+        *sm_j0.add(jb0 + k_w1 + mg) = gdp_pack_f16x2(s1[0], 0.0) as u16;
+        *sm_j0.add(jb1 + k_w1 + mg) = gdp_pack_f16x2(s1[1], 0.0) as u16;
+        *sm_j0.add(jb0 + k_w1 + mg + 8) = gdp_pack_f16x2(s1[2], 0.0) as u16;
+        *sm_j0.add(jb1 + k_w1 + mg + 8) = gdp_pack_f16x2(s1[3], 0.0) as u16;
+
+        // Barrier #1: W_sm, K_sm, Q_sm, P_sm, S_sm all ready!
+        _syncthreads();
+
+        // Step 2 (IN PARALLEL across all 4 warps!):
+        //   warps 0..2: acc = W_c[wid*16..+16, 128] @ S[128, 8]
+        //   warp  3:    acc = Q_c[0..16, 128]       @ S[128, 8]  (pref-scaled Q!)
+        let a_src = if wid < 3 { w_sm.add(wid * 16 * 64) } else { q_sm };
+        let mut acc = [0.0f32; 4];
+        let mut kk = 0usize; // in u32 (pairs of f16): 0, 8, 16, ..., 56 (8 steps of k=16)
+        while kk < 64 {
+            let a0 = *a_src.add(mg * 64 + kk + mt);
+            let a1 = *a_src.add((mg + 8) * 64 + kk + mt);
+            let a2 = *a_src.add(mg * 64 + kk + mt + 4);
+            let a3 = *a_src.add((mg + 8) * 64 + kk + mt + 4);
+            let b0 = *s_sm.add(mg * 64 + kk + mt);
+            let b1 = *s_sm.add(mg * 64 + kk + mt + 4);
+            gdp_mma_f16(&mut acc, [a0, a1, a2, a3], b0, b1);
+            kk += 8;
+        }
+
+        // Warps 0..2 compute VT = U - acc and write transposed VTT_sm[j, i] (f16)!
+        if wid < 3 {
+            let ug = u_f16.add(ch * L * hv + (wid * 16) * hv + j0) as *const u32;
+            let hv2 = hv / 2;
+            let (u0, u1) = gdp_unpack_f16x2(*ug.add(mg * hv2 + mt));
+            let (u2, u3) = gdp_unpack_f16x2(*ug.add((mg + 8) * hv2 + mt));
+            let vt_ptr = vtt_sm as *mut u16;
+            let i0 = wid * 16 + mg;
+            let i1 = i0 + 8;
+            *vt_ptr.add((mt * 2) * L + i0) = gdp_pack_f16x2(u0 - acc[0], 0.0) as u16;
+            *vt_ptr.add((mt * 2 + 1) * L + i0) = gdp_pack_f16x2(u1 - acc[1], 0.0) as u16;
+            *vt_ptr.add((mt * 2) * L + i1) = gdp_pack_f16x2(u2 - acc[2], 0.0) as u16;
+            *vt_ptr.add((mt * 2 + 1) * L + i1) = gdp_pack_f16x2(u3 - acc[3], 0.0) as u16;
+        }
+
+        // Barrier #2: VTT_sm ready for warp 3 (P @ VT) AND warps 0..3 (KT @ VT)!
+        _syncthreads();
+
+        // Step 3 (warp 3 IN PARALLEL with Step 4!): o_c = acc + P_c[16, 48] @ VT[48, 8]!
+        if wid == 3 {
+            let mut l = 0usize; // in u32: 0, 8, 16 (3 steps of k=16)
+            while l < 24 {
+                let a0 = *p_sm.add(mg * 24 + l + mt);
+                let a1 = *p_sm.add((mg + 8) * 24 + l + mt);
+                let a2 = *p_sm.add(mg * 24 + l + mt + 4);
+                let a3 = *p_sm.add((mg + 8) * 24 + l + mt + 4);
+                let b0 = *vtt_sm.add(mg * 24 + l + mt);
+                let b1 = *vtt_sm.add(mg * 24 + l + mt + 4);
+                gdp_mma_f16(&mut acc, [a0, a1, a2, a3], b0, b1);
+                l += 8;
+            }
+            if mg < n_tok {
+                *v_out.add((t0 + mg) * gate_dim + h * hv + j0 + mt * 2) = acc[0];
+                *v_out.add((t0 + mg) * gate_dim + h * hv + j0 + mt * 2 + 1) = acc[1];
+            }
+            if mg + 8 < n_tok {
+                *v_out.add((t0 + mg + 8) * gate_dim + h * hv + j0 + mt * 2) = acc[2];
+                *v_out.add((t0 + mg + 8) * gate_dim + h * hv + j0 + mt * 2 + 1) = acc[3];
+            }
+        }
+
+        // Step 4 (ALL 4 warps!): S_reg = chunk_alpha * S_reg + KT_c[128, 48] @ VT[48, 8]!
+        let ca = *alpha_f32.add(ch);
+        s0[0] *= ca;
+        s0[1] *= ca;
+        s0[2] *= ca;
+        s0[3] *= ca;
+        s1[0] *= ca;
+        s1[1] *= ca;
+        s1[2] *= ca;
+        s1[3] *= ca;
+        let k_p0 = k_sm.add(k_w0 * 24);
+        let k_p1 = k_sm.add(k_w1 * 24);
+        let mut l = 0usize;
+        while l < 24 {
+            let b0 = *vtt_sm.add(mg * 24 + l + mt);
+            let b1 = *vtt_sm.add(mg * 24 + l + mt + 4);
+            let a0 = [
+                *k_p0.add(mg * 24 + l + mt),
+                *k_p0.add((mg + 8) * 24 + l + mt),
+                *k_p0.add(mg * 24 + l + mt + 4),
+                *k_p0.add((mg + 8) * 24 + l + mt + 4),
+            ];
+            let a1 = [
+                *k_p1.add(mg * 24 + l + mt),
+                *k_p1.add((mg + 8) * 24 + l + mt),
+                *k_p1.add(mg * 24 + l + mt + 4),
+                *k_p1.add((mg + 8) * 24 + l + mt + 4),
+            ];
+            gdp_mma_f16(&mut s0, a0, b0, b1);
+            gdp_mma_f16(&mut s1, a1, b0, b1);
+            l += 8;
+        }
+
+        c += 1;
+        if c < n_chunks {
+            // Ensure all warps finished reading smem before next chunk overwrites it.
+            _syncthreads();
+        }
+    }
+
+    // Write final FP32 state S[128, 8] back to global memory!
+    *s_head.add((k_w0 + mg) * hv + mt * 2) = s0[0];
+    *s_head.add((k_w0 + mg) * hv + mt * 2 + 1) = s0[1];
+    *s_head.add((k_w0 + mg + 8) * hv + mt * 2) = s0[2];
+    *s_head.add((k_w0 + mg + 8) * hv + mt * 2 + 1) = s0[3];
+    *s_head.add((k_w1 + mg) * hv + mt * 2) = s1[0];
+    *s_head.add((k_w1 + mg) * hv + mt * 2 + 1) = s1[1];
+    *s_head.add((k_w1 + mg + 8) * hv + mt * 2) = s1[2];
+    *s_head.add((k_w1 + mg + 8) * hv + mt * 2 + 1) = s1[3];
+}

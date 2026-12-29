@@ -786,6 +786,13 @@ impl SpecK {
 /// Maximum TP ranks whose candidate lists [`Dflash2Draft`] can merge on device.
 pub const DEV_WALK_MAX_LISTS: usize = 8;
 
+/// Cached `k_write_ptrs`/`v_write_ptrs` identity so repeat drafts skip 10 `cuMemcpyHtoDAsync` uploads.
+struct CachedKvPtrs {
+    seq: tllm_core::kv::SeqId,
+    blk: usize,
+    ptrs: Vec<(u64, u64)>,
+}
+
 /// Persistent GPU scratch + pinned host arena for [`Dflash2Draft`], eliminating all ~29
 /// `cuMemAlloc` / `cuMemFree` and stream-synchronizing pageable `clone_htod` calls per draft!
 struct Dflash2Workspace {
@@ -831,6 +838,9 @@ struct Dflash2Workspace {
     cand_ids: CudaSlice<u32>,
     cand_vals: CudaSlice<f32>,
     draft_dev: CudaSlice<u32>,
+    /// Cached `k_write_ptrs`/`v_write_ptrs` identity so repeat drafts skip 10 `cuMemcpyHtoDAsync`
+    /// uploads + 10 `vec!` allocs per draft.
+    cached_kv_ptrs: Option<CachedKvPtrs>,
 }
 
 impl Dflash2Workspace {
@@ -898,6 +908,7 @@ impl Dflash2Workspace {
             cand_ids: s.alloc_zeros::<u32>(DEV_WALK_MAX_LISTS * blk * top_k)?,
             cand_vals: s.alloc_zeros::<f32>(DEV_WALK_MAX_LISTS * blk * top_k)?,
             draft_dev: s.alloc_zeros::<u32>(blk)?,
+            cached_kv_ptrs: None,
         })
     }
 }
@@ -1457,20 +1468,41 @@ impl Dflash2Draft {
         ws.pinned.upload_async(&s, &sin, &mut ws.sin.slice_mut(0..sin.len()))?;
         ws.pinned.upload_async(&s, &write_pos_h, &mut ws.write_pos.slice_mut(0..blk))?;
         if use_dflash_attn {
-            let mut meta_h = Vec::with_capacity(blk + 1);
-            meta_h.push(kv_n as u32);
-            for &st in &starts {
-                meta_h.push(st as u32);
+            let mut meta_h = [0u32; 17];
+            meta_h[0] = kv_n as u32;
+            for (i, &st) in starts.iter().enumerate() {
+                meta_h[1 + i] = st as u32;
             }
-            ws.pinned.upload_async(&s, &meta_h, &mut ws.attn_meta.slice_mut(0..blk + 1))?;
+            ws.pinned.upload_async(&s, &meta_h[..blk + 1], &mut ws.attn_meta.slice_mut(0..blk + 1))?;
             let ctx = self.ctxs.get(&seq).expect("checked");
-            for il in 0..self.blocks.len() {
-                let (kp, _gk) = ctx.k[il].device_ptr(&s);
-                let (vp, _gv) = ctx.v[il].device_ptr(&s);
-                let kw = vec![kp; blk];
-                let vw = vec![vp; blk];
-                ws.pinned.upload_async(&s, &kw, &mut ws.k_write_ptrs[il].slice_mut(0..blk))?;
-                ws.pinned.upload_async(&s, &vw, &mut ws.v_write_ptrs[il].slice_mut(0..blk))?;
+            let nb = self.blocks.len();
+            let mut same =
+                ws.cached_kv_ptrs.as_ref().is_some_and(|c| c.seq == seq && c.blk == blk && c.ptrs.len() == nb);
+            if same {
+                let cp = &ws.cached_kv_ptrs.as_ref().unwrap().ptrs;
+                for il in 0..nb {
+                    let (kp, _gk) = ctx.k[il].device_ptr(&s);
+                    let (vp, _gv) = ctx.v[il].device_ptr(&s);
+                    if cp[il] != (kp, vp) {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if !same {
+                let mut ptrs = Vec::with_capacity(nb);
+                let mut kw = [0u64; 16];
+                let mut vw = [0u64; 16];
+                for il in 0..nb {
+                    let (kp, _gk) = ctx.k[il].device_ptr(&s);
+                    let (vp, _gv) = ctx.v[il].device_ptr(&s);
+                    ptrs.push((kp, vp));
+                    kw[..blk].fill(kp);
+                    vw[..blk].fill(vp);
+                    ws.pinned.upload_async(&s, &kw[..blk], &mut ws.k_write_ptrs[il].slice_mut(0..blk))?;
+                    ws.pinned.upload_async(&s, &vw[..blk], &mut ws.v_write_ptrs[il].slice_mut(0..blk))?;
+                }
+                ws.cached_kv_ptrs = Some(CachedKvPtrs { seq, blk, ptrs });
             }
         } else {
             let pos_h: Vec<u32> = starts.iter().map(|&st| (kv_n - 1 - st) as u32).collect();

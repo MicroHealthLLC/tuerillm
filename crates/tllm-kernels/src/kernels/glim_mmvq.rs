@@ -494,35 +494,11 @@ unsafe fn glim_sk_core<const NT: usize, const ST: usize>(
     let c_end = if c_begin + per < n_chunks { c_begin + per } else { n_chunks };
     let n_my = c_end.saturating_sub(c_begin);
     let row_bytes = nblk * 34;
+    let even_nblk = (nblk & 1) == 0;
     let a_stride = nblk * 40;
     let mm = m as usize;
     let no = n_out as usize;
-
-    // Precompute this thread's 9 fixed `(r, col)` weight cp.async16 slots (`64*18/128 = 9`) and
-    // up to 5 fixed `(tok, blk, piece)` activation cp.async8 slots (`NT <= 2 => ntok*40 <= 640`).
-    let mut wr = [0usize; 9];
-    let mut wcol = [0usize; 9];
-    gm_unroll!(j < 9 => {
-        let idx = t + j * 128;
-        wr[j] = idx / 18;
-        wcol[j] = idx - wr[j] * 18;
-    });
-    let mut atok = [0usize; 5];
-    let mut ablk = [0usize; 5];
-    let mut apiece = [0usize; 5];
-    gm_unroll!(j < 5 => {
-        let idx = t + j * 128;
-        if idx < ntok * 40 {
-            let tok = idx / 40;
-            let rem = idx - tok * 40;
-            let blk = rem / 5;
-            atok[j] = tok;
-            ablk[j] = blk;
-            apiece[j] = rem - blk * 5;
-        } else {
-            atok[j] = ntok;
-        }
-    });
+    let t_u = t as u32;
 
     macro_rules! issue {
         ($ci:expr) => {{
@@ -531,30 +507,40 @@ unsafe fn glim_sk_core<const NT: usize, const ST: usize>(
                 let c = c_begin + ci;
                 let nb = if nblk - c * 8 < 8 { nblk - c * 8 } else { 8 };
                 let base = sm_s + (urem(ci, ST) * stage) as u32;
+                let w_end_b = (nb * 34) as u32;
                 // Each row's chunk is copied with 16-byte `cp.async` from the 16-byte boundary at
-                // or below its start (`delta = row_off & 15`, the same for every chunk since
-                // 272 % 16 == 0), like `gemv_q8_0_v4`; the consumer skips `delta` bytes.
+                // or below its start (`delta = row_off & 15`, constant across chunks since
+                // 272 % 16 == 0). Computing `(r, col)` in `u32` keeps live regs low.
                 gm_unroll!(j < 9 => {
-                    let r = wr[j];
-                    let col = wcol[j];
-                    if row0 + r < no {
-                        let off = (row0 + r) * row_bytes + c * SK_WROW;
+                    let idx = t_u + (j * 128) as u32;
+                    let r = idx / 18;
+                    let col = idx - r * 18;
+                    let row = row0 + r as usize;
+                    if row < no {
+                        let off = row * row_bytes + c * SK_WROW;
                         let d = off & 15;
-                        if col * 16 < d + nb * 34 {
-                            cp_async16(base + (r * SK_WROW_S + col * 16) as u32, w.add(off - d + col * 16));
+                        let co = col * 16;
+                        if co < d as u32 + w_end_b {
+                            cp_async16(base + r * SK_WROW_S as u32 + co, w.add(off - d + co as usize));
                         }
                     }
                 });
                 let abase = base + (SK_ROWS * SK_WROW_S) as u32;
+                let max_a = (ntok * 40) as u32;
                 gm_unroll!(j < 5 => {
-                    let tok = atok[j];
-                    let blk = ablk[j];
-                    if tok < mm && blk < nb {
-                        let piece = apiece[j];
-                        cp_async8(
-                            abase + (tok * SK_AROW + blk * 40 + piece * 8) as u32,
-                            x_act.add(tok * a_stride + (c * 8 + blk) * 40 + piece * 8),
-                        );
+                    let idx = t_u + (j * 128) as u32;
+                    if idx < max_a {
+                        let tok = idx / 40;
+                        let rem = idx - tok * 40;
+                        let blk = rem / 5;
+                        if (tok as usize) < mm && (blk as usize) < nb {
+                            let piece = rem - blk * 5;
+                            let a_off = blk * 40 + piece * 8;
+                            cp_async8(
+                                abase + tok * SK_AROW as u32 + a_off,
+                                x_act.add(tok as usize * a_stride + c * 320 + a_off as usize),
+                            );
+                        }
                     }
                 });
             }
@@ -568,6 +554,12 @@ unsafe fn glim_sk_core<const NT: usize, const ST: usize>(
             issue!(st);
         }
     });
+    let r_lo = row0 + wid * 16 + group;
+    let d_lo = ((r_lo * row_bytes) & 15) as u32;
+    let d_hi = if even_nblk { d_lo } else { (((r_lo + 8) * row_bytes) & 15) as u32 };
+    let tig4 = (tig * 4) as u32;
+    let wlo_rel = ((wid * 16 + group) * SK_WROW_S) as u32 + d_lo;
+    let whi_rel = ((wid * 16 + group + 8) * SK_WROW_S) as u32 + d_hi;
     let mut ci = 0usize;
     while ci < n_my {
         issue!(ci + ST - 1);
@@ -581,21 +573,27 @@ unsafe fn glim_sk_core<const NT: usize, const ST: usize>(
         let c = c_begin + ci;
         let nb = if nblk - c * 8 < 8 { nblk - c * 8 } else { 8 };
         let base = sm_s + (urem(ci, ST) * stage) as u32;
-        let r_lo = row0 + wid * 16 + group;
-        let d_lo = ((r_lo * row_bytes) & 15) as u32;
-        let d_hi = (((r_lo + 8) * row_bytes) & 15) as u32;
-        let wlo = base + ((wid * 16 + group) * SK_WROW_S) as u32 + d_lo;
-        let whi = base + ((wid * 16 + group + 8) * SK_WROW_S) as u32 + d_hi;
+        let wlo = base + wlo_rel;
+        let whi = base + whi_rel;
         let abase = base + (SK_ROWS * SK_WROW_S) as u32;
         gm_unroll!(blk < 8 => {
             if blk < nb {
                 let bo = (blk * 34) as u32;
-                let a = [
-                    ld_shared_u32_b2(wlo + bo + 2 + (tig * 4) as u32),
-                    ld_shared_u32_b2(whi + bo + 2 + (tig * 4) as u32),
-                    ld_shared_u32_b2(wlo + bo + 18 + (tig * 4) as u32),
-                    ld_shared_u32_b2(whi + bo + 18 + (tig * 4) as u32),
-                ];
+                let a = if even_nblk && (blk & 1) == 1 {
+                    [
+                        ld_shared_u32(wlo + bo + 2 + tig4),
+                        ld_shared_u32(whi + bo + 2 + tig4),
+                        ld_shared_u32(wlo + bo + 18 + tig4),
+                        ld_shared_u32(whi + bo + 18 + tig4),
+                    ]
+                } else {
+                    [
+                        ld_shared_u32_b2(wlo + bo + 2 + tig4),
+                        ld_shared_u32_b2(whi + bo + 2 + tig4),
+                        ld_shared_u32_b2(wlo + bo + 18 + tig4),
+                        ld_shared_u32_b2(whi + bo + 18 + tig4),
+                    ]
+                };
                 let sw0 = ld_shared_f16_as_f32(wlo + bo);
                 let sw1 = ld_shared_f16_as_f32(whi + bo);
                 gm_unroll!(nt < NT => {
@@ -618,7 +616,6 @@ unsafe fn glim_sk_core<const NT: usize, const ST: usize>(
     cp_async_wait::<0>();
 
     let dst = if n_splits > 1 { part.add(split * mm * no) } else { y };
-    let r_lo = row0 + wid * 16 + group;
     gm_unroll!(nt < NT => {
         let t0 = nt * 8 + tig * 2;
         let v = acc[nt];
@@ -707,34 +704,11 @@ unsafe fn glim_sk_a1_core<const NT: usize>(
     let c_end = if c_begin + per < n_chunks { c_begin + per } else { n_chunks };
     let n_my = c_end.saturating_sub(c_begin);
     let row_bytes = nblk * 34;
+    let even_nblk = (nblk & 1) == 0;
     let a_stride = nblk * 40;
     let mm = m as usize;
     let no = n_out as usize;
-
-    let mut wr = [0usize; 9];
-    let mut wcol = [0usize; 9];
-    gm_unroll!(j < 9 => {
-        let idx = t + j * 128;
-        wr[j] = idx / 18;
-        wcol[j] = idx - wr[j] * 18;
-    });
-    // `NT = 4 => ntok * 40 = 1280 = 10 * 128` exact cp.async8 slots per thread.
-    let mut atok = [0usize; 10];
-    let mut ablk = [0usize; 10];
-    let mut apiece = [0usize; 10];
-    gm_unroll!(j < 10 => {
-        let idx = t + j * 128;
-        if idx < ntok * 40 {
-            let tok = idx / 40;
-            let rem = idx - tok * 40;
-            let blk = rem / 5;
-            atok[j] = tok;
-            ablk[j] = blk;
-            apiece[j] = rem - blk * 5;
-        } else {
-            atok[j] = ntok;
-        }
-    });
+    let t_u = t as u32;
 
     macro_rules! issue_w {
         ($ci:expr) => {{
@@ -743,14 +717,18 @@ unsafe fn glim_sk_a1_core<const NT: usize>(
                 let c = c_begin + ci;
                 let nb = if nblk - c * 8 < 8 { nblk - c * 8 } else { 8 };
                 let base = sm_s + ((ci & 1) * w_stage) as u32;
+                let w_end_b = (nb * 34) as u32;
                 gm_unroll!(j < 9 => {
-                    let r = wr[j];
-                    let col = wcol[j];
-                    if row0 + r < no {
-                        let off = (row0 + r) * row_bytes + c * SK_WROW;
+                    let idx = t_u + (j * 128) as u32;
+                    let r = idx / 18;
+                    let col = idx - r * 18;
+                    let row = row0 + r as usize;
+                    if row < no {
+                        let off = row * row_bytes + c * SK_WROW;
                         let d = off & 15;
-                        if col * 16 < d + nb * 34 {
-                            cp_async16(base + (r * SK_WROW_S + col * 16) as u32, w.add(off - d + col * 16));
+                        let co = col * 16;
+                        if co < d as u32 + w_end_b {
+                            cp_async16(base + r * SK_WROW_S as u32 + co, w.add(off - d + co as usize));
                         }
                     }
                 });
@@ -766,13 +744,16 @@ unsafe fn glim_sk_a1_core<const NT: usize>(
                 let c = c_begin + ci;
                 let nb = if nblk - c * 8 < 8 { nblk - c * 8 } else { 8 };
                 gm_unroll!(j < 10 => {
-                    let tok = atok[j];
-                    let blk = ablk[j];
-                    if tok < mm && blk < nb {
-                        let piece = apiece[j];
+                    let idx = t_u + (j * 128) as u32;
+                    let tok = idx / 40;
+                    let rem = idx - tok * 40;
+                    let blk = rem / 5;
+                    if (tok as usize) < mm && (blk as usize) < nb {
+                        let piece = rem - blk * 5;
+                        let a_off = blk * 40 + piece * 8;
                         cp_async8(
-                            abase + (tok * SK_AROW + blk * 40 + piece * 8) as u32,
-                            x_act.add(tok * a_stride + (c * 8 + blk) * 40 + piece * 8),
+                            abase + tok * SK_AROW as u32 + a_off,
+                            x_act.add(tok as usize * a_stride + c * 320 + a_off as usize),
                         );
                     }
                 });
@@ -785,7 +766,10 @@ unsafe fn glim_sk_a1_core<const NT: usize>(
     issue_w!(0);
     let r_lo = row0 + wid * 16 + group;
     let d_lo = ((r_lo * row_bytes) & 15) as u32;
-    let d_hi = (((r_lo + 8) * row_bytes) & 15) as u32;
+    let d_hi = if even_nblk { d_lo } else { (((r_lo + 8) * row_bytes) & 15) as u32 };
+    let tig4 = (tig * 4) as u32;
+    let wlo_rel = ((wid * 16 + group) * SK_WROW_S) as u32 + d_lo;
+    let whi_rel = ((wid * 16 + group + 8) * SK_WROW_S) as u32 + d_hi;
     let mut ci = 0usize;
     while ci < n_my {
         issue_a!(ci);
@@ -795,17 +779,26 @@ unsafe fn glim_sk_a1_core<const NT: usize>(
         let c = c_begin + ci;
         let nb = if nblk - c * 8 < 8 { nblk - c * 8 } else { 8 };
         let base = sm_s + ((ci & 1) * w_stage) as u32;
-        let wlo = base + ((wid * 16 + group) * SK_WROW_S) as u32 + d_lo;
-        let whi = base + ((wid * 16 + group + 8) * SK_WROW_S) as u32 + d_hi;
+        let wlo = base + wlo_rel;
+        let whi = base + whi_rel;
         gm_unroll!(blk < 8 => {
             if blk < nb {
                 let bo = (blk * 34) as u32;
-                let a = [
-                    ld_shared_u32_b2(wlo + bo + 2 + (tig * 4) as u32),
-                    ld_shared_u32_b2(whi + bo + 2 + (tig * 4) as u32),
-                    ld_shared_u32_b2(wlo + bo + 18 + (tig * 4) as u32),
-                    ld_shared_u32_b2(whi + bo + 18 + (tig * 4) as u32),
-                ];
+                let a = if even_nblk && (blk & 1) == 1 {
+                    [
+                        ld_shared_u32(wlo + bo + 2 + tig4),
+                        ld_shared_u32(whi + bo + 2 + tig4),
+                        ld_shared_u32(wlo + bo + 18 + tig4),
+                        ld_shared_u32(whi + bo + 18 + tig4),
+                    ]
+                } else {
+                    [
+                        ld_shared_u32_b2(wlo + bo + 2 + tig4),
+                        ld_shared_u32_b2(whi + bo + 2 + tig4),
+                        ld_shared_u32_b2(wlo + bo + 18 + tig4),
+                        ld_shared_u32_b2(whi + bo + 18 + tig4),
+                    ]
+                };
                 let sw0 = ld_shared_f16_as_f32(wlo + bo);
                 let sw1 = ld_shared_f16_as_f32(whi + bo);
                 gm_unroll!(nt < NT => {
@@ -1257,10 +1250,11 @@ unsafe fn st_shared_f32(addr: u32, v: f32) {
     core::arch::asm!("st.shared.f32 [{a}], {v};", a = in(reg32) addr, v = in(reg32) v, options(nostack));
 }
 
-/// Zero-spill 8-row CTA Split-KV FlashAttention (`v4` smem loads, 2 CTAs/SM via `n_splits <= 16`)
-/// with optional fused `ActQ8` output quantization (`out_act` non-null; `out` nullable when
-/// `out_act` is non-null to skip writing F32!).
-/// Launch: `grid = (n_kv_heads * ceil(blk / 8), n_splits, 1)`, `block = (256, 1, 1)`.
+/// Double-buffered `cp.async` 16-row CTA Split-KV FlashAttention (`2` rows/warp when `blk > 8`,
+/// halving KV DRAM reads from 2x to 1x vs 8-row CTAs!), pre-scaled `q * scale * log2(e)`,
+/// unmasked fast path, and optional fused `ActQ8` output quantization (`out_act` non-null; `out`
+/// nullable when `out_act` is non-null to skip writing F32!).
+/// Launch: `grid = (n_kv_heads, n_splits, 1)`, `block = (256, 1, 1)` for `blk <= 16`.
 #[allow(clippy::too_many_arguments)]
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn dflash_attn16_g4_hd128_f32(
@@ -1276,14 +1270,13 @@ pub unsafe extern "ptx-kernel" fn dflash_attn16_g4_hd128_f32(
     scale: f32,
     n_splits: u32,
 ) {
-    let sm_k: u32;
+    // 2 stages x 8 keys x 128 f32 x 2 (K, V) = 16,384 bytes static smem.
+    let sm_base: u32;
     core::arch::asm!(
         ".shared .align 16 .b8 dflash_attn16_smem[16384];",
         "mov.u32 {0}, dflash_attn16_smem;",
-        out(reg32) sm_k,
+        out(reg32) sm_base,
     );
-    let sm_v = sm_k + 8192;
-
     let tid = _thread_idx_x() as usize;
     let warp = tid >> 5;
     let lane = tid & 31;
@@ -1295,8 +1288,12 @@ pub unsafe extern "ptx-kernel" fn dflash_attn16_g4_hd128_f32(
     }
     let row_tile = bx.checked_div(nkv).unwrap_or(0);
     let kvh = bx.checked_rem(nkv).unwrap_or(0);
-    let r = row_tile * 8 + warp;
-    let valid_row = r < blk as usize;
+    let blk_u = blk as usize;
+    let two_rows = blk_u > 8;
+    let r0 = if two_rows { warp } else { row_tile * 8 + warp };
+    let r1 = warp + 8;
+    let valid0 = r0 < blk_u;
+    let valid1 = two_rows && r1 < blk_u;
 
     let nq = nkv * 4;
     let kv_stride = nkv * 128;
@@ -1305,107 +1302,179 @@ pub unsafe extern "ptx-kernel" fn dflash_attn16_g4_hd128_f32(
     let v_base = (*v_base_ptr) as *const f32;
     let kv_n = (*meta) as usize;
     let min_start = (*meta.add(1)) as usize;
-    let row_start = if valid_row { (*meta.add(1 + r)) as usize } else { kv_n };
+    let start0 = if valid0 { (*meta.add(1 + r0)) as usize } else { kv_n };
+    let start1 = if valid1 { (*meta.add(1 + r1)) as usize } else { kv_n };
+    let max_start = if valid1 && start1 > start0 { start1 } else { start0 };
 
     let ns = if n_splits == 0 { 1 } else { n_splits as usize };
     let eff = kv_n.saturating_sub(min_start);
     let per = eff.checked_add(ns - 1).unwrap_or(eff).checked_div(ns).unwrap_or(0);
     let j_begin = min_start + split * per;
     let j_end = if j_begin + per < kv_n { j_begin + per } else { kv_n };
+    let sc_log2 = scale * core::f32::consts::LOG2_E;
 
-    let mut qv = [[0.0f32; 4]; 4];
-    if valid_row {
-        let q_base = r * q_row_stride + kvh * 4 * 128 + lane * 4;
+    let mut qv0 = [[0.0f32; 4]; 4];
+    if valid0 {
+        let q_base = r0 * q_row_stride + kvh * 4 * 128 + lane * 4;
         gm_unroll!(g < 4 => {
-            qv[g] = ld_global_nc_v4_f32(q.add(q_base + g * 128));
+            let v = ld_global_nc_v4_f32(q.add(q_base + g * 128));
+            qv0[g] = [v[0] * sc_log2, v[1] * sc_log2, v[2] * sc_log2, v[3] * sc_log2];
         });
     }
-    let mut acc = [[0.0f32; 4]; 4];
-    let mut m = [f32::NEG_INFINITY; 4];
-    let mut l = [0.0f32; 4];
+    let mut acc0 = [[0.0f32; 4]; 4];
+    let mut m0 = [f32::NEG_INFINITY; 4];
+    let mut l0 = [0.0f32; 4];
 
-    let mut j0 = j_begin;
-    while j0 < j_end {
-        let tlen = if j_end - j0 < 16 { j_end - j0 } else { 16 };
-        gm_unroll!(p < 2 => {
-            let bj = warp * 2 + p;
-            if bj < tlen {
-                let off = (j0 + bj) * kv_stride + kvh * 128 + lane * 4;
-                let kv = ld_global_nc_v4_f32(k_base.add(off));
-                let vv = ld_global_nc_v4_f32(v_base.add(off));
-                let soff = ((bj * 128 + lane * 4) * 4) as u32;
-                st_shared_v4_f32(sm_k + soff, kv);
-                st_shared_v4_f32(sm_v + soff, vv);
-            }
+    let mut qv1 = [[0.0f32; 4]; 4];
+    if valid1 {
+        let q_base = r1 * q_row_stride + kvh * 4 * 128 + lane * 4;
+        gm_unroll!(g < 4 => {
+            let v = ld_global_nc_v4_f32(q.add(q_base + g * 128));
+            qv1[g] = [v[0] * sc_log2, v[1] * sc_log2, v[2] * sc_log2, v[3] * sc_log2];
         });
+    }
+    let mut acc1 = [[0.0f32; 4]; 4];
+    let mut m1 = [f32::NEG_INFINITY; 4];
+    let mut l1 = [0.0f32; 4];
+
+    // Stage layout: 8 keys x 128 f32 = 4096 B K, 4096 B V -> 8192 B per stage.
+    let kv_off_lane = kvh * 128 + lane * 4;
+    let soff_lane = ((warp * 128 + lane * 4) * 4) as u32;
+    let n_tiles = if j_end > j_begin { (j_end - j_begin + 7) >> 3 } else { 0 };
+
+    macro_rules! load_tile {
+        ($ti:expr) => {{
+            let ti: usize = $ti;
+            if ti < n_tiles {
+                let j0 = j_begin + ti * 8;
+                let st_base = sm_base + ((ti & 1) * 8192) as u32;
+                let bj = warp;
+                if j0 + bj < j_end {
+                    let off = (j0 + bj) * kv_stride + kv_off_lane;
+                    #[cfg(feature = "mma")]
+                    {
+                        cp_async16(st_base + soff_lane, k_base.add(off) as *const u8);
+                        cp_async16(st_base + 4096 + soff_lane, v_base.add(off) as *const u8);
+                    }
+                    #[cfg(not(feature = "mma"))]
+                    {
+                        st_shared_v4_f32(st_base + soff_lane, ld_global_nc_v4_f32(k_base.add(off)));
+                        st_shared_v4_f32(st_base + 4096 + soff_lane, ld_global_nc_v4_f32(v_base.add(off)));
+                    }
+                }
+            }
+            #[cfg(feature = "mma")]
+            cp_async_commit();
+        }};
+    }
+
+    macro_rules! update_row {
+        ($qv:ident, $acc:ident, $m:ident, $l:ident, $kv:ident, $vv:ident) => {
+            gm_unroll!(g < 4 => {
+                let dot = $qv[g][0] * $kv[0] + $qv[g][1] * $kv[1] + $qv[g][2] * $kv[2] + $qv[g][3] * $kv[3];
+                let sc = warp_sum(dot);
+                let old_m = $m[g];
+                let new_m = if sc > old_m { sc } else { old_m };
+                let corr = ex2_approx(old_m - new_m);
+                let pw = ex2_approx(sc - new_m);
+                $l[g] = $l[g] * corr + pw;
+                $m[g] = new_m;
+                $acc[g][0] = $acc[g][0] * corr + pw * $vv[0];
+                $acc[g][1] = $acc[g][1] * corr + pw * $vv[1];
+                $acc[g][2] = $acc[g][2] * corr + pw * $vv[2];
+                $acc[g][3] = $acc[g][3] * corr + pw * $vv[3];
+            });
+        };
+    }
+
+    if n_tiles > 0 {
+        load_tile!(0);
+    }
+    let mut ti = 0usize;
+    while ti < n_tiles {
+        load_tile!(ti + 1);
+        #[cfg(feature = "mma")]
+        cp_async_wait::<1>();
         _syncthreads();
-        if valid_row {
+        let j0 = j_begin + ti * 8;
+        let tlen = if j_end - j0 < 8 { j_end - j0 } else { 8 };
+        let st_base = sm_base + ((ti & 1) * 8192) as u32;
+        if j0 >= max_start {
+            // Fast unmasked path: every key in this tile is visible to both rows.
+            let mut bj = 0usize;
+            while bj < tlen {
+                let soff = ((bj * 128 + lane * 4) * 4) as u32;
+                let kv = ld_shared_v4_f32(st_base + soff);
+                let vv = ld_shared_v4_f32(st_base + 4096 + soff);
+                if valid0 {
+                    update_row!(qv0, acc0, m0, l0, kv, vv);
+                }
+                if valid1 {
+                    update_row!(qv1, acc1, m1, l1, kv, vv);
+                }
+                bj += 1;
+            }
+        } else {
             let mut bj = 0usize;
             while bj < tlen {
                 let j = j0 + bj;
-                if j >= row_start {
-                    let soff = ((bj * 128 + lane * 4) * 4) as u32;
-                    let kv = ld_shared_v4_f32(sm_k + soff);
-                    let vv = ld_shared_v4_f32(sm_v + soff);
-                    gm_unroll!(g < 4 => {
-                        let dot = qv[g][0] * kv[0] + qv[g][1] * kv[1] + qv[g][2] * kv[2] + qv[g][3] * kv[3];
-                        let sc = warp_sum(dot) * scale;
-                        let old_m = m[g];
-                        let new_m = if sc > old_m { sc } else { old_m };
-                        let corr = if old_m == f32::NEG_INFINITY {
-                            0.0
-                        } else {
-                            ex2_approx((old_m - new_m) * core::f32::consts::LOG2_E)
-                        };
-                        let pw = ex2_approx((sc - new_m) * core::f32::consts::LOG2_E);
-                        l[g] = l[g] * corr + pw;
-                        m[g] = new_m;
-                        acc[g][0] = acc[g][0] * corr + pw * vv[0];
-                        acc[g][1] = acc[g][1] * corr + pw * vv[1];
-                        acc[g][2] = acc[g][2] * corr + pw * vv[2];
-                        acc[g][3] = acc[g][3] * corr + pw * vv[3];
-                    });
+                let soff = ((bj * 128 + lane * 4) * 4) as u32;
+                let kv = ld_shared_v4_f32(st_base + soff);
+                let vv = ld_shared_v4_f32(st_base + 4096 + soff);
+                if valid0 && j >= start0 {
+                    update_row!(qv0, acc0, m0, l0, kv, vv);
+                }
+                if valid1 && j >= start1 {
+                    update_row!(qv1, acc1, m1, l1, kv, vv);
                 }
                 bj += 1;
             }
         }
         _syncthreads();
-        j0 += 16;
+        ti += 1;
     }
+    #[cfg(feature = "mma")]
+    cp_async_wait::<0>();
 
-    if valid_row {
-        if ns == 1 {
-            let o_base = r * q_row_stride + kvh * 4 * 128 + lane * 4;
-            let w_sm = sm_k + (warp * 512) as u32; // reuse sm_k (8 warps x 512 B = 4 KiB)
-            gm_unroll!(g < 4 => {
-                let inv_l = if l[g] > 0.0 { 1.0 / l[g] } else { 0.0 };
-                let ov = [acc[g][0] * inv_l, acc[g][1] * inv_l, acc[g][2] * inv_l, acc[g][3] * inv_l];
-                if !out.is_null() {
-                    st_global_v4_f32(out.add(o_base + g * 128), ov);
-                }
-                if !out_act.is_null() {
-                    st_shared_v4_f32(w_sm + (lane * 16) as u32, ov);
-                    syncwarp();
-                    let qidx = r * nq + kvh * 4 + g;
-                    gm_unroll!(b < 4 => {
-                        let val = ld_shared_f32(w_sm + ((b * 32 + lane) * 4) as u32);
-                        gm_warp_quantize_q8_store(out_act.add((qidx * 4 + b) * 40), lane as u32, val);
+    let total_q = blk_u * nq;
+    let w_sm = sm_base + (warp * 512) as u32;
+    macro_rules! emit_row {
+        ($valid:ident, $r:ident, $acc:ident, $m:ident, $l:ident) => {
+            if $valid {
+                if ns == 1 {
+                    let o_base = $r * q_row_stride + kvh * 4 * 128 + lane * 4;
+                    gm_unroll!(g < 4 => {
+                        let inv_l = if $l[g] > 0.0 { 1.0 / $l[g] } else { 0.0 };
+                        let ov = [$acc[g][0] * inv_l, $acc[g][1] * inv_l, $acc[g][2] * inv_l, $acc[g][3] * inv_l];
+                        if !out.is_null() {
+                            st_global_v4_f32(out.add(o_base + g * 128), ov);
+                        }
+                        if !out_act.is_null() {
+                            st_shared_v4_f32(w_sm + (lane * 16) as u32, ov);
+                            syncwarp();
+                            let qidx = $r * nq + kvh * 4 + g;
+                            gm_unroll!(b < 4 => {
+                                let val = ld_shared_f32(w_sm + ((b * 32 + lane) * 4) as u32);
+                                gm_warp_quantize_q8_store(out_act.add((qidx * 4 + b) * 40), lane as u32, val);
+                            });
+                        }
+                    });
+                } else {
+                    gm_unroll!(g < 4 => {
+                        let qidx = $r * nq + kvh * 4 + g;
+                        let p_off = (split * total_q + qidx) * DF_ATTN_PART_STRIDE;
+                        st_global_v4_f32(part.add(p_off + lane * 4), $acc[g]);
+                        if lane == 0 {
+                            *part.add(p_off + 128) = $m[g];
+                            *part.add(p_off + 129) = $l[g];
+                        }
                     });
                 }
-            });
-        } else {
-            let total_q = blk as usize * nq;
-            gm_unroll!(g < 4 => {
-                let qidx = r * nq + kvh * 4 + g;
-                let p_off = (split * total_q + qidx) * DF_ATTN_PART_STRIDE;
-                st_global_v4_f32(part.add(p_off + lane * 4), acc[g]);
-                if lane == 0 {
-                    *part.add(p_off + 128) = m[g];
-                    *part.add(p_off + 129) = l[g];
-                }
-            });
-        }
+            }
+        };
     }
+    emit_row!(valid0, r0, acc0, m0, l0);
+    emit_row!(valid1, r1, acc1, m1, l1);
 }
 
 /// Split-KV reduction for [`dflash_attn16_g4_hd128_f32`] with `v4` loads and optional fused `ActQ8`
@@ -1455,7 +1524,8 @@ pub unsafe extern "ptx-kernel" fn dflash_attn16_reduce_f32(
         let l_sp = *part.add(p_off + 129);
         if l_sp > 0.0 {
             let m_sp = *part.add(p_off + 128);
-            let w = ex2_approx((m_sp - m_max) * core::f32::consts::LOG2_E);
+            // `dflash_attn16_g4_hd128_f32` stores `m` pre-scaled in base-2 (`scale * log2(e)`).
+            let w = ex2_approx(m_sp - m_max);
             l_tot += l_sp * w;
             let pv = ld_global_nc_v4_f32(part.add(p_off + lane * 4));
             acc[0] += pv[0] * w;
