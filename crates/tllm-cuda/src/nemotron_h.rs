@@ -186,7 +186,8 @@ impl NhConfig {
         ensure!(c.get("model_type").and_then(|v| v.as_str()) == Some("nemotron_h"), "not a nemotron_h config");
         let u = |k: &str| c.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
         let f = |k: &str| c.get(k).and_then(|v| v.as_f64());
-        let pat = c.get("hybrid_override_pattern").and_then(|v| v.as_str()).context("missing hybrid_override_pattern")?;
+        let pat =
+            c.get("hybrid_override_pattern").and_then(|v| v.as_str()).context("missing hybrid_override_pattern")?;
         let kinds = pat
             .chars()
             .map(|ch| match ch {
@@ -245,10 +246,7 @@ impl NhConfig {
             ensure!(self.n_q > 0 && self.n_kv > 0 && self.n_q.is_multiple_of(self.n_kv), "bad attention heads");
         }
         if self.kinds.contains(&NhKind::Moe) {
-            ensure!(
-                self.n_exp > 0 && self.top_k > 0 && self.top_k <= self.n_exp && self.top_k <= 32,
-                "bad MoE config"
-            );
+            ensure!(self.n_exp > 0 && self.top_k > 0 && self.top_k <= self.n_exp && self.top_k <= 32, "bad MoE config");
         }
         Ok(())
     }
@@ -1073,11 +1071,8 @@ impl NemotronHBackend {
             let (diu, gs, pu, zo, eps) = (di as u32, (di / c.groups) as u32, p_dim as u32, 0u32, c.eps);
             let mut lb = s.launch_builder(&self.nk.gate_norm);
             lb.arg(&mut yn).arg(&y).arg(&proj).arg(&w.gnorm).arg(&diu).arg(&gs).arg(&pu).arg(&zo).arg(&eps);
-            let cfg = LaunchConfig {
-                grid_dim: (m as u32, c.groups as u32, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            };
+            let cfg =
+                LaunchConfig { grid_dim: (m as u32, c.groups as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             unsafe { lb.launch(cfg) }?;
         }
         self.lap("gate_norm");
@@ -1727,7 +1722,8 @@ impl NemotronHBackend {
         let mut per_item: Vec<Option<StepLogits>> = vec![None; items.len()];
         let mut piece = 0usize;
         for g in &groups {
-            let greedy: Vec<bool> = (0..g.len()).map(|j| fast_greedy.get(owner[piece + j]).copied().unwrap_or(false)).collect();
+            let greedy: Vec<bool> =
+                (0..g.len()).map(|j| fast_greedy.get(owner[piece + j]).copied().unwrap_or(false)).collect();
             let res = self.forward_group(g, false, false, &greedy)?;
             for r in res {
                 if let Some(row) = r.into_iter().next() {
