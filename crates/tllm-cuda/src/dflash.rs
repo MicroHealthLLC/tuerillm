@@ -46,6 +46,9 @@ pub struct DflashConfig {
     /// DFlash2 dynamic grouped conv kernel size / channel group size (`0` = no conv).
     pub conv_kernel: usize,
     pub conv_group: usize,
+    /// Per draft layer: apply RoPE to q/k (`<arch>.attention.rope_pattern`). The Ripple-65B DFlash2 drafter's last
+    /// layer is global NoPE; Glimmer's drafter rotates every layer (the default when the key is absent).
+    pub rope_layers: Vec<bool>,
 }
 
 impl DflashConfig {
@@ -59,9 +62,16 @@ impl DflashConfig {
             Some(tllm_gguf::Value::Array(a)) => a.iter().filter_map(|v| v.as_u64().map(|x| x as usize)).collect(),
             _ => vec![2, 14, 26, 38, 50],
         };
+        let n_blocks = u("block_count").context("block_count")? as usize;
+        let rope_layers: Vec<bool> = match g.arch_key("attention.rope_pattern") {
+            Some(tllm_gguf::Value::Array(a)) if a.len() == n_blocks => {
+                a.iter().map(|v| v.as_bool().unwrap_or(true)).collect()
+            }
+            _ => vec![true; n_blocks],
+        };
         Ok(DflashConfig {
             hidden: u("embedding_length").context("embedding_length")? as usize,
-            n_blocks: u("block_count").context("block_count")? as usize,
+            n_blocks,
             n_q_heads: u("attention.head_count").context("head_count")? as usize,
             n_kv_heads: u("attention.head_count_kv").context("head_count_kv")? as usize,
             head_dim: u("attention.key_length").context("key_length")? as usize,
@@ -76,6 +86,7 @@ impl DflashConfig {
             mask_token_id: g.get("tokenizer.ggml.mask_token_id").and_then(|v| v.as_u64()).unwrap_or(201_818) as u32,
             conv_kernel: u("conv_kernel_size").unwrap_or(0) as usize,
             conv_group: u("conv_group_size").unwrap_or(0) as usize,
+            rope_layers,
         })
     }
 }
@@ -1304,7 +1315,9 @@ impl Dflash2Draft {
                     qmm(k, mv, &bw.wv, &mut ws.ingest_vb, &ws.ingest_x, act_in, mu)?;
                 }
                 k.rms_norm_inplace(&mut ws.ingest_kb, &bw.k_norm, c.eps, mu * nkv as u32, hd as u32)?;
-                k.rope_neox(&mut ws.ingest_kb, &ws.ingest_cos, &ws.ingest_sin, mu, nkv as u32, hd as u32)?;
+                if c.rope_layers[il] {
+                    k.rope_neox(&mut ws.ingest_kb, &ws.ingest_cos, &ws.ingest_sin, mu, nkv as u32, hd as u32)?;
+                }
                 for &(seq, src, at, n) in &dst {
                     let Some(ctx) = self.ctxs.get_mut(&seq) else {
                         continue;
@@ -1331,7 +1344,9 @@ impl Dflash2Draft {
             bw.wk.matmul(k, &mut kb, &x, None, mu)?;
             bw.wv.matmul(k, &mut vb, &x, None, mu)?;
             k.rms_norm_inplace(&mut kb, &bw.k_norm, c.eps, mu * nkv as u32, hd as u32)?;
-            k.rope_neox(&mut kb, &cos, &sin, mu, nkv as u32, hd as u32)?;
+            if c.rope_layers[il] {
+                k.rope_neox(&mut kb, &cos, &sin, mu, nkv as u32, hd as u32)?;
+            }
             for &(seq, src, at, n) in &dst {
                 let Some(ctx) = self.ctxs.get_mut(&seq) else {
                     continue;
@@ -1622,7 +1637,7 @@ impl Dflash2Draft {
                                 m,
                                 nq as u32,
                                 nkv as u32,
-                                2, // NEOX RoPE
+                                if c.rope_layers[il] { 2 } else { 0 }, // NEOX RoPE (0 = NoPE layer)
                             )?;
                         } else {
                             kk.split3_rows(
@@ -1637,8 +1652,10 @@ impl Dflash2Draft {
                             )?;
                             kk.rms_norm_inplace(&mut ws.q, &bw.q_norm, c.eps, m * nq as u32, hd as u32)?;
                             kk.rms_norm_inplace(&mut ws.kb, &bw.k_norm, c.eps, m * nkv as u32, hd as u32)?;
-                            kk.rope_neox(&mut ws.q, &ws.cos, &ws.sin, m, nq as u32, hd as u32)?;
-                            kk.rope_neox(&mut ws.kb, &ws.cos, &ws.sin, m, nkv as u32, hd as u32)?;
+                            if c.rope_layers[il] {
+                                kk.rope_neox(&mut ws.q, &ws.cos, &ws.sin, m, nq as u32, hd as u32)?;
+                                kk.rope_neox(&mut ws.kb, &ws.cos, &ws.sin, m, nkv as u32, hd as u32)?;
+                            }
                         }
                     } else {
                         kk.split3_rows(
@@ -1653,8 +1670,10 @@ impl Dflash2Draft {
                         )?;
                         kk.rms_norm_inplace(&mut ws.q, &bw.q_norm, c.eps, m * nq as u32, hd as u32)?;
                         kk.rms_norm_inplace(&mut ws.kb, &bw.k_norm, c.eps, m * nkv as u32, hd as u32)?;
-                        kk.rope_neox(&mut ws.q, &ws.cos, &ws.sin, m, nq as u32, hd as u32)?;
-                        kk.rope_neox(&mut ws.kb, &ws.cos, &ws.sin, m, nkv as u32, hd as u32)?;
+                        if c.rope_layers[il] {
+                            kk.rope_neox(&mut ws.q, &ws.cos, &ws.sin, m, nq as u32, hd as u32)?;
+                            kk.rope_neox(&mut ws.kb, &ws.cos, &ws.sin, m, nkv as u32, hd as u32)?;
+                        }
                     }
                 } else {
                     qmm(kk, mv, bw.wq.as_ref().context("dflash: split wq dropped")?, &mut ws.q, &ws.conv, act_conv, m)?;
@@ -1662,8 +1681,10 @@ impl Dflash2Draft {
                     qmm(kk, mv, &bw.wv, &mut ws.vb, &ws.conv, act_conv, m)?;
                     kk.rms_norm_inplace(&mut ws.q, &bw.q_norm, c.eps, m * nq as u32, hd as u32)?;
                     kk.rms_norm_inplace(&mut ws.kb, &bw.k_norm, c.eps, m * nkv as u32, hd as u32)?;
-                    kk.rope_neox(&mut ws.q, &ws.cos, &ws.sin, m, nq as u32, hd as u32)?;
-                    kk.rope_neox(&mut ws.kb, &ws.cos, &ws.sin, m, nkv as u32, hd as u32)?;
+                    if c.rope_layers[il] {
+                        kk.rope_neox(&mut ws.q, &ws.cos, &ws.sin, m, nq as u32, hd as u32)?;
+                        kk.rope_neox(&mut ws.kb, &ws.cos, &ws.sin, m, nkv as u32, hd as u32)?;
+                    }
                 }
                 kk.kv_append_batched(
                     &ws.k_write_ptrs[il],
