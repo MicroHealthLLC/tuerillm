@@ -14,6 +14,7 @@
 #![cfg_attr(target_arch = "nvptx64", no_std)]
 #![cfg_attr(target_arch = "nvptx64", feature(abi_ptx, stdarch_nvptx, asm_experimental_arch))]
 
+pub mod ink;
 pub mod math;
 
 // ----------------------------------------------------------------------------
@@ -52,6 +53,9 @@ mod kernels {
     /// Fused `NemoChonk` wide-residual (hyper-connection) readout / readout+RMSNorm / write mix
     /// (`nc_hc_*`), bit-identical to the eager `memcpy` + `scale` + `add_assign` chains.
     mod nc_fused;
+
+    /// Inkling-2 kernels (`ink_*`): depth mix, short conv, L2 clip, rel-bias attention, SiTU-GLU.
+    mod ink_k;
 
     /// Fused BF16 1-stage & 2-stage PCIe all-reduce, row deinterleavers, `[gate; up]` split+act,
     /// `argmax_rows_val_f32`, and on-GPU Gumbel-Max sampling.
