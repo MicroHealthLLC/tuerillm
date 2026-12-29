@@ -1,11 +1,17 @@
 //! Nemotron-H (`nemotron_h` / `nemotron_h_moe`, e.g. Nemotron-Cascade-3-30B-A3B) Mamba-2 kernels
-//! (`nemh_*`): causal depthwise conv + SiLU with per-sequence state, the sequential SSD recurrence
-//! (state = state * exp(dt * A) + dt * x * B ; y = C . state + D * x), and the gated group RMSNorm.
+//! (`nemh_*`): causal depthwise conv + SiLU with per-sequence state, the SSD recurrence
+//! (state = state * exp(dt * A) + dt * x * B ; y = C . state + D * x) as a sequential kernel for
+//! decode / short rows and a chunked three-phase scan for long prefill rows, and the gated group
+//! RMSNorm.
 //!
-//! All three take a flat token batch (items concatenated) described by `item_start` / `item_len`
-//! and one device pointer per item to that sequence's recurrent state for the layer, so decode rows,
-//! prefill chunks and speculative-verify rows share one launch. Semantics follow HF
-//! `modeling_nemotron_h.py` (`NemotronHMamba2Mixer.torch_forward`) and llama.cpp `build_mamba2_layer`.
+//! All kernels take a flat token batch (items concatenated) and one device pointer per item to that
+//! sequence's recurrent state for the layer, so decode rows, prefill chunks and speculative-verify
+//! rows share one launch. Long rows are split into chunks (`chunk_*` tables) the way Mamba-2's SSD
+//! algorithm does (`mamba_chunk_scan_combined`, vLLM `mamba_ssm`): (1) every chunk computes its final
+//! state from a zero initial state, (2) a tiny sequential pass over the chunks of each item carries the
+//! state across chunk boundaries, (3) every chunk re-runs the recurrence from its true initial state
+//! and emits the outputs. Semantics follow HF `modeling_nemotron_h.py`
+//! (`NemotronHMamba2Mixer.torch_forward`) and llama.cpp `build_mamba2_layer`.
 
 #![allow(clippy::too_many_arguments)]
 
@@ -14,8 +20,6 @@ use core::arch::nvptx::*;
 
 /// Largest conv kernel kept in registers (`conv_kernel - 1` history values).
 const MAX_K: usize = 8;
-/// Per-thread SSM state registers (each of the 2 threads of a channel owns `n_state / 2`).
-const MAX_HALF: usize = 64;
 
 #[inline(always)]
 unsafe fn shfl_xor(v: f32, lane_mask: u32) -> f32 {
@@ -40,16 +44,88 @@ unsafe fn smem_f32() -> *mut f32 {
     p as *mut f32
 }
 
-/// Causal depthwise conv1d (kernel `k`) + bias + SiLU over `xBC` of every item, updating each item's
-/// conv state `[conv_dim, k - 1]` (channel-major, oldest first). `proj` rows are `p_stride` floats;
-/// `xBC` starts at column `x_off`. `w` is `[conv_dim, k]`.
-/// Launch: `grid = (ceil(conv_dim / 128), n_items, 1), block = (128, 1, 1)`.
+/// Causal depthwise conv1d (kernel `k`) + bias + SiLU over `xBC`, parallel over token chunks (the conv
+/// reads only the raw inputs, so a chunk needs no result of its predecessor). Chunk `c` covers tokens
+/// `[t0[c], t0[c] + len[c])` of item `item[c]`, whose first row is `item_start[item]`; positions before
+/// the item start come from the conv state `[conv_dim, k - 1]` (channel-major, oldest first). The state is
+/// NOT updated here (see [`nemh_conv_state_f32`]). `proj` rows are `p_stride` floats; `xBC` starts at
+/// column `x_off`. `w` is `[conv_dim, k]`.
+/// Launch: `grid = (ceil(conv_dim / 128), n_chunks, 1), block = (128, 1, 1)`.
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn nemh_conv_silu_f32(
     out: *mut f32,
     proj: *const f32,
     w: *const f32,
     bias: *const f32,
+    state_ptrs: *const u64,
+    chunk_item: *const u32,
+    chunk_t0: *const u32,
+    chunk_len: *const u32,
+    item_start: *const u32,
+    conv_dim: u32,
+    k: u32,
+    p_stride: u32,
+    x_off: u32,
+) {
+    let c = (_block_idx_x() as u32 * _block_dim_x() as u32 + _thread_idx_x() as u32) as usize;
+    if c >= conv_dim as usize {
+        return;
+    }
+    let ch = _block_idx_y() as usize;
+    let item = *chunk_item.add(ch) as usize;
+    let t0 = *chunk_t0.add(ch) as usize;
+    let len = *chunk_len.add(ch) as usize;
+    let start = *item_start.add(item) as usize;
+    let st = *state_ptrs.add(item) as *const f32;
+    let kk = (k as usize).min(MAX_K);
+    let hist = kk - 1;
+    let mut taps = [0.0f32; MAX_K];
+    let mut win = [0.0f32; MAX_K];
+    let mut j = 0usize;
+    while j < kk {
+        taps[j] = *w.add(c * kk + j);
+        j += 1;
+    }
+    // Window entries for tokens t0 - hist .. t0 - 1 (history), then the current one.
+    j = 0;
+    while j < hist {
+        // position within the item of window slot j (before the current token)
+        let pos = t0 as isize - hist as isize + j as isize;
+        win[j] = if pos >= 0 {
+            *proj.add((start + pos as usize) * p_stride as usize + x_off as usize + c)
+        } else {
+            // pos in [-hist, -1]: index hist + pos into the stored history
+            *st.add(c * hist + (hist as isize + pos) as usize)
+        };
+        j += 1;
+    }
+    let b = if (bias as usize) != 0 { *bias.add(c) } else { 0.0 };
+    let mut t = 0usize;
+    while t < len {
+        let x = *proj.add((start + t0 + t) * p_stride as usize + x_off as usize + c);
+        win[hist] = x;
+        let mut acc = b;
+        j = 0;
+        while j < kk {
+            acc += taps[j] * win[j];
+            j += 1;
+        }
+        *out.add((start + t0 + t) * conv_dim as usize + c) = math::silu_one(acc);
+        j = 0;
+        while j < hist {
+            win[j] = win[j + 1];
+            j += 1;
+        }
+        t += 1;
+    }
+}
+
+/// New conv state of every item: the last `k - 1` raw inputs (older ones from the previous state when
+/// the item is shorter than `k - 1`). Run after [`nemh_conv_silu_f32`].
+/// Launch: `grid = (ceil(conv_dim / 128), n_items, 1), block = (128, 1, 1)`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nemh_conv_state_f32(
+    proj: *const f32,
     state_ptrs: *const u64,
     item_start: *const u32,
     item_len: *const u32,
@@ -66,44 +142,117 @@ pub unsafe extern "ptx-kernel" fn nemh_conv_silu_f32(
     let start = *item_start.add(item) as usize;
     let len = *item_len.add(item) as usize;
     let st = *state_ptrs.add(item) as *mut f32;
-    let kk = (k as usize).min(MAX_K);
-    let hist = kk - 1;
-    let mut taps = [0.0f32; MAX_K];
-    let mut win = [0.0f32; MAX_K];
+    let hist = (k as usize).min(MAX_K) - 1;
+    let mut nw = [0.0f32; MAX_K];
     let mut j = 0usize;
-    while j < kk {
-        taps[j] = *w.add(c * kk + j);
+    while j < hist {
+        let pos = len as isize - hist as isize + j as isize;
+        nw[j] = if pos >= 0 {
+            *proj.add((start + pos as usize) * p_stride as usize + x_off as usize + c)
+        } else {
+            *st.add(c * hist + (hist as isize + pos) as usize)
+        };
         j += 1;
     }
     j = 0;
     while j < hist {
-        win[j] = *st.add(c * hist + j);
+        *st.add(c * hist + j) = nw[j];
         j += 1;
     }
-    let b = if (bias as usize) != 0 { *bias.add(c) } else { 0.0 };
-    let mut t = 0usize;
-    while t < len {
-        let x = *proj.add((start + t) * p_stride as usize + x_off as usize + c);
-        win[hist] = x;
-        let mut acc = b;
-        j = 0;
-        while j < kk {
-            acc += taps[j] * win[j];
-            j += 1;
+}
+
+/// `if C < HN { body with i = C }` for one constant index.
+macro_rules! at_i {
+    ($c:expr, $hn:expr, $i:ident, $body:block) => {
+        if $c < $hn {
+            let $i: usize = $c;
+            $body
         }
-        *out.add((start + t) * conv_dim as usize + c) = math::silu_one(acc);
-        j = 0;
-        while j < hist {
-            win[j] = win[j + 1];
-            j += 1;
+    };
+}
+
+/// Fully unrolled `for i in 0..HN` (HN <= 64, a const generic): the state array is indexed with
+/// constants only, so it lives in registers instead of local memory.
+macro_rules! unroll_hn {
+    ($hn:expr, $i:ident, $body:block) => {
+        at_i!(0, $hn, $i, $body);
+        at_i!(1, $hn, $i, $body);
+        at_i!(2, $hn, $i, $body);
+        at_i!(3, $hn, $i, $body);
+        at_i!(4, $hn, $i, $body);
+        at_i!(5, $hn, $i, $body);
+        at_i!(6, $hn, $i, $body);
+        at_i!(7, $hn, $i, $body);
+        at_i!(8, $hn, $i, $body);
+        at_i!(9, $hn, $i, $body);
+        at_i!(10, $hn, $i, $body);
+        at_i!(11, $hn, $i, $body);
+        at_i!(12, $hn, $i, $body);
+        at_i!(13, $hn, $i, $body);
+        at_i!(14, $hn, $i, $body);
+        at_i!(15, $hn, $i, $body);
+        at_i!(16, $hn, $i, $body);
+        at_i!(17, $hn, $i, $body);
+        at_i!(18, $hn, $i, $body);
+        at_i!(19, $hn, $i, $body);
+        at_i!(20, $hn, $i, $body);
+        at_i!(21, $hn, $i, $body);
+        at_i!(22, $hn, $i, $body);
+        at_i!(23, $hn, $i, $body);
+        at_i!(24, $hn, $i, $body);
+        at_i!(25, $hn, $i, $body);
+        at_i!(26, $hn, $i, $body);
+        at_i!(27, $hn, $i, $body);
+        at_i!(28, $hn, $i, $body);
+        at_i!(29, $hn, $i, $body);
+        at_i!(30, $hn, $i, $body);
+        at_i!(31, $hn, $i, $body);
+        at_i!(32, $hn, $i, $body);
+        at_i!(33, $hn, $i, $body);
+        at_i!(34, $hn, $i, $body);
+        at_i!(35, $hn, $i, $body);
+        at_i!(36, $hn, $i, $body);
+        at_i!(37, $hn, $i, $body);
+        at_i!(38, $hn, $i, $body);
+        at_i!(39, $hn, $i, $body);
+        at_i!(40, $hn, $i, $body);
+        at_i!(41, $hn, $i, $body);
+        at_i!(42, $hn, $i, $body);
+        at_i!(43, $hn, $i, $body);
+        at_i!(44, $hn, $i, $body);
+        at_i!(45, $hn, $i, $body);
+        at_i!(46, $hn, $i, $body);
+        at_i!(47, $hn, $i, $body);
+        at_i!(48, $hn, $i, $body);
+        at_i!(49, $hn, $i, $body);
+        at_i!(50, $hn, $i, $body);
+        at_i!(51, $hn, $i, $body);
+        at_i!(52, $hn, $i, $body);
+        at_i!(53, $hn, $i, $body);
+        at_i!(54, $hn, $i, $body);
+        at_i!(55, $hn, $i, $body);
+        at_i!(56, $hn, $i, $body);
+        at_i!(57, $hn, $i, $body);
+        at_i!(58, $hn, $i, $body);
+        at_i!(59, $hn, $i, $body);
+        at_i!(60, $hn, $i, $body);
+        at_i!(61, $hn, $i, $body);
+        at_i!(62, $hn, $i, $body);
+        at_i!(63, $hn, $i, $body);
+    };
+}
+
+/// Dispatch a const-generic body on the per-thread state width (`n_state / 2`): fixed trip counts let the
+/// compiler keep the state in registers (a runtime-bounded loop spills the array to local memory).
+macro_rules! by_half {
+    ($hn:expr, $f:ident, ($($arg:expr),*)) => {
+        match $hn {
+            64 => $f::<64>($($arg),*),
+            32 => $f::<32>($($arg),*),
+            16 => $f::<16>($($arg),*),
+            _ => $f::<8>($($arg),*),
         }
-        t += 1;
-    }
-    j = 0;
-    while j < hist {
-        *st.add(c * hist + j) = win[j];
-        j += 1;
-    }
+    };
 }
 
 /// Sequential SSD recurrence per (item, head). Two threads own one `(head, p)` channel, each holding
@@ -131,6 +280,36 @@ pub unsafe extern "ptx-kernel" fn nemh_ssm_f32(
     dt_off: u32,
     d_inner: u32,
 ) {
+    by_half!(
+        n_state / 2,
+        ssm_seq,
+        (
+            y, xbc, proj, dt_bias, a, d, state_ptrs, item_start, item_len, heads, head_dim, n_state, groups, conv_dim,
+            p_stride, dt_off, d_inner
+        )
+    )
+}
+
+#[inline(always)]
+unsafe fn ssm_seq<const HN: usize>(
+    y: *mut f32,
+    xbc: *const f32,
+    proj: *const f32,
+    dt_bias: *const f32,
+    a: *const f32,
+    d: *const f32,
+    state_ptrs: *const u64,
+    item_start: *const u32,
+    item_len: *const u32,
+    heads: u32,
+    head_dim: u32,
+    n_state: u32,
+    groups: u32,
+    conv_dim: u32,
+    p_stride: u32,
+    dt_off: u32,
+    d_inner: u32,
+) {
     let h = _block_idx_x() as usize;
     let item = _block_idx_y() as usize;
     let tid = _thread_idx_x() as usize;
@@ -138,17 +317,15 @@ pub unsafe extern "ptx-kernel" fn nemh_ssm_f32(
     let half = tid & 1;
     let hd = head_dim as usize;
     let ns = n_state as usize;
-    let hn = (ns / 2).min(MAX_HALF);
+    let hn = HN;
     let g = h / (heads as usize / groups as usize);
     let start = *item_start.add(item) as usize;
     let len = *item_len.add(item) as usize;
     let st = (*state_ptrs.add(item) as *mut f32).add((h * hd + p) * ns + half * hn);
-    let mut s = [0.0f32; MAX_HALF];
-    let mut i = 0usize;
-    while i < hn {
+    let mut s = [0.0f32; HN];
+    unroll_hn!(HN, i, {
         s[i] = *st.add(i);
-        i += 1;
-    }
+    });
     let a_h = *a.add(h);
     let d_h = *d.add(h);
     let dtb = *dt_bias.add(h);
@@ -164,23 +341,242 @@ pub unsafe extern "ptx-kernel" fn nemh_ssm_f32(
         let bp = xbc.add(row * conv_dim as usize + b_off);
         let cp = xbc.add(row * conv_dim as usize + c_off);
         let mut acc = 0.0f32;
-        i = 0;
-        while i < hn {
+        unroll_hn!(HN, i, {
             let sv = s[i] * da + dtx * *bp.add(i);
             s[i] = sv;
             acc += sv * *cp.add(i);
-            i += 1;
-        }
+        });
         acc += shfl_xor(acc, 1);
         if half == 0 {
             *y.add(row * d_inner as usize + h * hd + p) = acc + d_h * x;
         }
         t += 1;
     }
-    i = 0;
-    while i < hn {
+    unroll_hn!(HN, i, {
         *st.add(i) = s[i];
-        i += 1;
+    });
+}
+
+/// SSD phase 1: final state of every chunk from a ZERO initial state, plus the chunk's total decay
+/// `exp(A * sum(dt))`. `sbuf[(chunk * heads + h) * head_dim * n_state + p * n_state + n]`,
+/// `dbuf[chunk * heads + h]`. Chunk `c` covers rows `[chunk_row0[c], chunk_row0[c] + chunk_len[c])`.
+/// Launch: `grid = (heads, n_chunks, 1), block = (head_dim * 2, 1, 1)`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nemh_ssm_chunk_state_f32(
+    sbuf: *mut f32,
+    dbuf: *mut f32,
+    xbc: *const f32,
+    proj: *const f32,
+    dt_bias: *const f32,
+    a: *const f32,
+    chunk_row0: *const u32,
+    chunk_len: *const u32,
+    heads: u32,
+    head_dim: u32,
+    n_state: u32,
+    groups: u32,
+    conv_dim: u32,
+    p_stride: u32,
+    dt_off: u32,
+    d_inner: u32,
+) {
+    by_half!(
+        n_state / 2,
+        chunk_state,
+        (
+            sbuf, dbuf, xbc, proj, dt_bias, a, chunk_row0, chunk_len, heads, head_dim, n_state, groups, conv_dim,
+            p_stride, dt_off, d_inner
+        )
+    )
+}
+
+#[inline(always)]
+unsafe fn chunk_state<const HN: usize>(
+    sbuf: *mut f32,
+    dbuf: *mut f32,
+    xbc: *const f32,
+    proj: *const f32,
+    dt_bias: *const f32,
+    a: *const f32,
+    chunk_row0: *const u32,
+    chunk_len: *const u32,
+    heads: u32,
+    head_dim: u32,
+    n_state: u32,
+    groups: u32,
+    conv_dim: u32,
+    p_stride: u32,
+    dt_off: u32,
+    d_inner: u32,
+) {
+    let h = _block_idx_x() as usize;
+    let ch = _block_idx_y() as usize;
+    let tid = _thread_idx_x() as usize;
+    let p = tid >> 1;
+    let half = tid & 1;
+    let hd = head_dim as usize;
+    let ns = n_state as usize;
+    let hn = HN;
+    let g = h / (heads as usize / groups as usize);
+    let row0 = *chunk_row0.add(ch) as usize;
+    let len = *chunk_len.add(ch) as usize;
+    let a_h = *a.add(h);
+    let dtb = *dt_bias.add(h);
+    let b_off = d_inner as usize + g * ns + half * hn;
+    let mut s = [0.0f32; HN];
+    let mut dt_sum = 0.0f32;
+    let mut t = 0usize;
+    while t < len {
+        let row = row0 + t;
+        let dt = math::softplus_one(*proj.add(row * p_stride as usize + dt_off as usize + h) + dtb);
+        dt_sum += dt;
+        let da = math::expf(dt * a_h);
+        let dtx = dt * *xbc.add(row * conv_dim as usize + h * hd + p);
+        let bp = xbc.add(row * conv_dim as usize + b_off);
+        unroll_hn!(HN, i, {
+            s[i] = s[i] * da + dtx * *bp.add(i);
+        });
+        t += 1;
+    }
+    let out = sbuf.add((ch * heads as usize + h) * hd * ns + p * ns + half * hn);
+    unroll_hn!(HN, i, {
+        *out.add(i) = s[i];
+    });
+    if tid == 0 {
+        *dbuf.add(ch * heads as usize + h) = math::expf(a_h * dt_sum);
+    }
+}
+
+/// SSD phase 2: carry the state across the chunks of each item. For chunk `c` of an item (in order):
+/// `S_in[c] = running; running = running * dbuf[c] + S[c]` where `running` starts at the item's stored
+/// state; `sbuf[c]` is overwritten with `S_in[c]` and the item's state is updated to the final `running`.
+/// Launch: `grid = (ceil(heads * head_dim * n_state / 256), n_items, 1), block = (256, 1, 1)`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nemh_ssm_chunk_combine_f32(
+    sbuf: *mut f32,
+    dbuf: *const f32,
+    state_ptrs: *const u64,
+    item_first_chunk: *const u32,
+    item_n_chunks: *const u32,
+    heads: u32,
+    per_head: u32,
+) {
+    let e = (_block_idx_x() as u32 * _block_dim_x() as u32 + _thread_idx_x() as u32) as usize;
+    let total = (heads * per_head) as usize;
+    if e >= total {
+        return;
+    }
+    let item = _block_idx_y() as usize;
+    let first = *item_first_chunk.add(item) as usize;
+    let nc = *item_n_chunks.add(item) as usize;
+    let st = (*state_ptrs.add(item) as *mut f32).add(e);
+    let h = e / per_head as usize;
+    let mut run = *st;
+    let mut c = 0usize;
+    while c < nc {
+        let idx = (first + c) * total + e;
+        let s_c = *sbuf.add(idx);
+        *sbuf.add(idx) = run;
+        run = run * *dbuf.add((first + c) * heads as usize + h) + s_c;
+        c += 1;
+    }
+    *st = run;
+}
+
+/// SSD phase 3: like [`nemh_ssm_f32`] but per chunk, starting from `sbuf[chunk]` (the state entering the
+/// chunk, from phase 2); does not touch the stored item state.
+/// Launch: `grid = (heads, n_chunks, 1), block = (head_dim * 2, 1, 1)`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nemh_ssm_chunk_scan_f32(
+    y: *mut f32,
+    xbc: *const f32,
+    proj: *const f32,
+    dt_bias: *const f32,
+    a: *const f32,
+    d: *const f32,
+    sbuf: *const f32,
+    chunk_row0: *const u32,
+    chunk_len: *const u32,
+    heads: u32,
+    head_dim: u32,
+    n_state: u32,
+    groups: u32,
+    conv_dim: u32,
+    p_stride: u32,
+    dt_off: u32,
+    d_inner: u32,
+) {
+    by_half!(
+        n_state / 2,
+        chunk_scan,
+        (
+            y, xbc, proj, dt_bias, a, d, sbuf, chunk_row0, chunk_len, heads, head_dim, n_state, groups, conv_dim,
+            p_stride, dt_off, d_inner
+        )
+    )
+}
+
+#[inline(always)]
+unsafe fn chunk_scan<const HN: usize>(
+    y: *mut f32,
+    xbc: *const f32,
+    proj: *const f32,
+    dt_bias: *const f32,
+    a: *const f32,
+    d: *const f32,
+    sbuf: *const f32,
+    chunk_row0: *const u32,
+    chunk_len: *const u32,
+    heads: u32,
+    head_dim: u32,
+    n_state: u32,
+    groups: u32,
+    conv_dim: u32,
+    p_stride: u32,
+    dt_off: u32,
+    d_inner: u32,
+) {
+    let h = _block_idx_x() as usize;
+    let ch = _block_idx_y() as usize;
+    let tid = _thread_idx_x() as usize;
+    let p = tid >> 1;
+    let half = tid & 1;
+    let hd = head_dim as usize;
+    let ns = n_state as usize;
+    let hn = HN;
+    let g = h / (heads as usize / groups as usize);
+    let row0 = *chunk_row0.add(ch) as usize;
+    let len = *chunk_len.add(ch) as usize;
+    let st = sbuf.add((ch * heads as usize + h) * hd * ns + p * ns + half * hn);
+    let mut s = [0.0f32; HN];
+    unroll_hn!(HN, i, {
+        s[i] = *st.add(i);
+    });
+    let a_h = *a.add(h);
+    let d_h = *d.add(h);
+    let dtb = *dt_bias.add(h);
+    let b_off = d_inner as usize + g * ns + half * hn;
+    let c_off = d_inner as usize + groups as usize * ns + g * ns + half * hn;
+    let mut t = 0usize;
+    while t < len {
+        let row = row0 + t;
+        let dt = math::softplus_one(*proj.add(row * p_stride as usize + dt_off as usize + h) + dtb);
+        let da = math::expf(dt * a_h);
+        let x = *xbc.add(row * conv_dim as usize + h * hd + p);
+        let dtx = dt * x;
+        let bp = xbc.add(row * conv_dim as usize + b_off);
+        let cp = xbc.add(row * conv_dim as usize + c_off);
+        let mut acc = 0.0f32;
+        unroll_hn!(HN, i, {
+            let sv = s[i] * da + dtx * *bp.add(i);
+            s[i] = sv;
+            acc += sv * *cp.add(i);
+        });
+        acc += shfl_xor(acc, 1);
+        if half == 0 {
+            *y.add(row * d_inner as usize + h * hd + p) = acc + d_h * x;
+        }
+        t += 1;
     }
 }
 

@@ -236,8 +236,8 @@ impl NhConfig {
         );
         ensure!(self.m_head_dim <= 128, "mamba head_dim {} > 128", self.m_head_dim);
         ensure!(
-            self.n_state.is_multiple_of(2) && self.n_state <= 128,
-            "ssm state size {} must be even and <= 128",
+            matches!(self.n_state, 16 | 32 | 64 | 128),
+            "ssm state size {} must be 16, 32, 64 or 128",
             self.n_state
         );
         ensure!(self.d_inner().is_multiple_of(self.groups), "d_inner not divisible by groups");
@@ -254,6 +254,39 @@ impl NhConfig {
     }
 }
 
+/// `TLLM_NH_PROFILE=1`: synchronize after every layer and print the per-kind time of small batches.
+fn nh_profile() -> bool {
+    nh_profile_level() > 0
+}
+
+/// 1 = per-kind totals for decode-sized batches, 2 = also prefill batches plus per-op totals.
+fn nh_profile_level() -> u32 {
+    static ON: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_NH_PROFILE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+type OpMap = std::collections::BTreeMap<&'static str, f64>;
+
+thread_local! {
+    static OP_MS: RefCell<OpMap> = const { RefCell::new(OpMap::new()) };
+    static OP_T: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+impl NemotronHBackend {
+    /// Profiling lap: synchronize and charge the time since the previous lap to `name`.
+    fn lap(&self, name: &'static str) {
+        if nh_profile_level() < 2 {
+            return;
+        }
+        let _ = self.s.synchronize();
+        let now = std::time::Instant::now();
+        if let Some(t) = OP_T.get() {
+            OP_MS.with(|m| *m.borrow_mut().entry(name).or_default() += t.elapsed().as_secs_f64() * 1e3);
+        }
+        OP_T.set(Some(now));
+    }
+}
+
 /// Sequences the recurrent-state reservation is sized for (`TLLM_NH_MAX_SEQS`, default 64).
 pub fn default_max_seqs() -> usize {
     std::env::var("TLLM_NH_MAX_SEQS").ok().and_then(|v| v.parse().ok()).unwrap_or(64)
@@ -267,8 +300,24 @@ pub fn default_max_seqs() -> usize {
 pub struct NhKernels {
     s: Arc<CudaStream>,
     conv: CudaFunction,
+    conv_state: CudaFunction,
     ssm: CudaFunction,
+    chunk_state: CudaFunction,
+    chunk_combine: CudaFunction,
+    chunk_scan: CudaFunction,
     gate_norm: CudaFunction,
+}
+
+/// Tokens per SSD chunk of long rows (`TLLM_NH_CHUNK`, default 64) and the row length above which the
+/// chunked three-phase scan replaces the sequential recurrence.
+fn nh_chunk() -> usize {
+    static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("TLLM_NH_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(64).max(8))
+}
+/// Rows longer than this take the chunked scan (`TLLM_NH_SEQ_SSM_MAX`, default 32).
+fn seq_ssm_max() -> usize {
+    static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("TLLM_NH_SEQ_SSM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(32))
 }
 
 impl NhKernels {
@@ -285,7 +334,11 @@ impl NhKernels {
         Ok(Self {
             s: s.clone(),
             conv: f("nemh_conv_silu_f32")?,
+            conv_state: f("nemh_conv_state_f32")?,
             ssm: f("nemh_ssm_f32")?,
+            chunk_state: f("nemh_ssm_chunk_state_f32")?,
+            chunk_combine: f("nemh_ssm_chunk_combine_f32")?,
+            chunk_scan: f("nemh_ssm_chunk_scan_f32")?,
             gate_norm: f("nemh_gate_norm_f32")?,
         })
     }
@@ -468,7 +521,11 @@ impl Src {
             Src::Gguf(g) => {
                 let name = format!("blk.{i}.ffn_{}_exps.weight", if up { "up" } else { "down" });
                 let t = g.tensor(&name)?;
-                ensure!(t.dims.len() == 3, "{name}: expected 3-D expert tensor, got {:?}", t.dims);
+                ensure!(
+                    t.dims.len() >= 3 && t.dims[3..].iter().all(|&d| d == 1),
+                    "{name}: expected 3-D expert tensor, got {:?}",
+                    t.dims
+                );
                 let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
                 ensure!(e < n_exp, "{name}: expert {e} >= {n_exp}");
                 let raw = g.tensor_bytes(t)?;
@@ -661,6 +718,16 @@ struct Batch {
     all_decode: bool,
     item_start: CudaSlice<u32>,
     item_len: CudaSlice<u32>,
+    /// SSD chunk table: per chunk its item, token offset in the item, first row and length.
+    n_chunks: usize,
+    chunk_item: CudaSlice<u32>,
+    chunk_t0: CudaSlice<u32>,
+    chunk_row0: CudaSlice<u32>,
+    chunk_len: CudaSlice<u32>,
+    item_first_chunk: CudaSlice<u32>,
+    item_n_chunks: CudaSlice<u32>,
+    /// Use the chunked three-phase SSD scan (some row is longer than [`seq_ssm_max`]).
+    chunked_ssm: bool,
     /// `[n_mamba, n_items]` device addresses of each item's conv / SSM state.
     conv_ptrs: CudaSlice<u64>,
     ssm_ptrs: CudaSlice<u64>,
@@ -710,6 +777,9 @@ pub struct NemotronHBackend {
     top_ids: RefCell<CudaSlice<u32>>,
     top_w: RefCell<CudaSlice<f32>>,
     moe_bufs: RefCell<MoeScratch>,
+    /// SSD chunk states `[n_chunks, heads * head_dim * n_state]` and chunk decays `[n_chunks, heads]`.
+    ssd_s: RefCell<CudaSlice<f32>>,
+    ssd_d: RefCell<CudaSlice<f32>>,
 }
 
 impl NemotronHBackend {
@@ -851,6 +921,8 @@ impl NemotronHBackend {
             top_ids: RefCell::new(s.alloc_zeros::<u32>(max_rows * tk)?),
             top_w: RefCell::new(s.alloc_zeros::<f32>(max_rows * tk)?),
             moe_bufs: RefCell::new(moe_bufs),
+            ssd_s: RefCell::new(s.alloc_zeros::<f32>(1)?),
+            ssd_d: RefCell::new(s.alloc_zeros::<f32>(1)?),
             cfg,
             s,
             k,
@@ -912,7 +984,9 @@ impl NemotronHBackend {
         let c = &self.cfg;
         let (m, p_dim, cd, di) = (b.m, c.proj_dim(), c.conv_dim(), c.d_inner());
         ensure!(w.in_proj.n_out == p_dim, "in_proj width {} != {p_dim}", w.in_proj.n_out);
+        self.lap("pre");
         let proj = self.proj(b, &w.in_proj, normed)?;
+        self.lap("in_proj");
         let ni = b.n_items;
         let conv_ptrs = b.conv_ptrs.slice(j * ni..(j + 1) * ni);
         let ssm_ptrs = b.ssm_ptrs.slice(j * ni..(j + 1) * ni);
@@ -923,7 +997,16 @@ impl NemotronHBackend {
             let (cdu, ku, pu, xo) = (cd as u32, c.conv_k as u32, p_dim as u32, di as u32);
             let mut lb = s.launch_builder(&self.nk.conv);
             lb.arg(&mut xbc).arg(&proj).arg(&w.conv_w).arg(&w.conv_b).arg(&conv_ptrs);
-            lb.arg(&b.item_start).arg(&b.item_len).arg(&cdu).arg(&ku).arg(&pu).arg(&xo);
+            lb.arg(&b.chunk_item).arg(&b.chunk_t0).arg(&b.chunk_len).arg(&b.item_start);
+            lb.arg(&cdu).arg(&ku).arg(&pu).arg(&xo);
+            let cfg = LaunchConfig {
+                grid_dim: ((cd as u32).div_ceil(128), b.n_chunks as u32, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { lb.launch(cfg) }?;
+            let mut lb = s.launch_builder(&self.nk.conv_state);
+            lb.arg(&proj).arg(&conv_ptrs).arg(&b.item_start).arg(&b.item_len).arg(&cdu).arg(&ku).arg(&pu).arg(&xo);
             let cfg = LaunchConfig {
                 grid_dim: ((cd as u32).div_ceil(128), ni as u32, 1),
                 block_dim: (128, 1, 1),
@@ -931,6 +1014,7 @@ impl NemotronHBackend {
             };
             unsafe { lb.launch(cfg) }?;
         }
+        self.lap("conv");
         let mut y = self.buf(di)?;
         {
             let (hu, hdu, nsu, gu, cdu, pu, dto, diu) = (
@@ -943,17 +1027,46 @@ impl NemotronHBackend {
                 (di + cd) as u32,
                 di as u32,
             );
-            let mut lb = s.launch_builder(&self.nk.ssm);
-            lb.arg(&mut y).arg(&xbc).arg(&proj).arg(&w.dt_bias).arg(&w.a).arg(&w.d).arg(&ssm_ptrs);
-            lb.arg(&b.item_start).arg(&b.item_len);
-            lb.arg(&hu).arg(&hdu).arg(&nsu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
-            let cfg = LaunchConfig {
-                grid_dim: (c.m_heads as u32, ni as u32, 1),
-                block_dim: (c.m_head_dim as u32 * 2, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            unsafe { lb.launch(cfg) }?;
+            let block = (c.m_head_dim as u32 * 2, 1, 1);
+            if !b.chunked_ssm {
+                let mut lb = s.launch_builder(&self.nk.ssm);
+                lb.arg(&mut y).arg(&xbc).arg(&proj).arg(&w.dt_bias).arg(&w.a).arg(&w.d).arg(&ssm_ptrs);
+                lb.arg(&b.item_start).arg(&b.item_len);
+                lb.arg(&hu).arg(&hdu).arg(&nsu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
+                let cfg = LaunchConfig { grid_dim: (hu, ni as u32, 1), block_dim: block, shared_mem_bytes: 0 };
+                unsafe { lb.launch(cfg) }?;
+            } else {
+                let mut sb = self.ssd_s.borrow_mut();
+                let mut db = self.ssd_d.borrow_mut();
+                let nc = b.n_chunks as u32;
+                let per_head = (c.m_head_dim * c.n_state) as u32;
+                // 1. per-chunk final state from a zero initial state (+ chunk decay)
+                let mut lb = s.launch_builder(&self.nk.chunk_state);
+                lb.arg(&mut *sb).arg(&mut *db).arg(&xbc).arg(&proj).arg(&w.dt_bias).arg(&w.a);
+                lb.arg(&b.chunk_row0).arg(&b.chunk_len);
+                lb.arg(&hu).arg(&hdu).arg(&nsu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
+                let cfg = LaunchConfig { grid_dim: (hu, nc, 1), block_dim: block, shared_mem_bytes: 0 };
+                unsafe { lb.launch(cfg) }?;
+                // 2. carry the state across the chunks of every item (updates the item states)
+                let mut lb = s.launch_builder(&self.nk.chunk_combine);
+                lb.arg(&mut *sb).arg(&*db).arg(&ssm_ptrs).arg(&b.item_first_chunk).arg(&b.item_n_chunks);
+                lb.arg(&hu).arg(&per_head);
+                let cfg = LaunchConfig {
+                    grid_dim: ((hu * per_head).div_ceil(256), ni as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe { lb.launch(cfg) }?;
+                // 3. per-chunk outputs from the carried-in state
+                let mut lb = s.launch_builder(&self.nk.chunk_scan);
+                lb.arg(&mut y).arg(&xbc).arg(&proj).arg(&w.dt_bias).arg(&w.a).arg(&w.d).arg(&*sb);
+                lb.arg(&b.chunk_row0).arg(&b.chunk_len);
+                lb.arg(&hu).arg(&hdu).arg(&nsu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
+                let cfg = LaunchConfig { grid_dim: (hu, nc, 1), block_dim: block, shared_mem_bytes: 0 };
+                unsafe { lb.launch(cfg) }?;
+            }
         }
+        self.lap("ssm");
         self.give(xbc);
         let mut yn = self.buf(di)?;
         {
@@ -967,9 +1080,11 @@ impl NemotronHBackend {
             };
             unsafe { lb.launch(cfg) }?;
         }
+        self.lap("gate_norm");
         self.give(y);
         self.give(proj);
         let out = self.proj(b, &w.out_proj, &yn)?;
+        self.lap("out_proj");
         self.give(yn);
         Ok(out)
     }
@@ -981,6 +1096,7 @@ impl NemotronHBackend {
         let q = self.proj(b, &w.q, normed)?;
         let kk = self.proj(b, &w.k, normed)?;
         let vv = self.proj(b, &w.v, normed)?;
+        self.lap("attn_qkv");
         let mut attn = self.buf(q_dim)?;
         let scale = 1.0 / (hd as f32).sqrt();
         {
@@ -1056,10 +1172,12 @@ impl NemotronHBackend {
                 }
             }
         }
+        self.lap("attn_core");
         for t in [q, kk, vv] {
             self.give(t);
         }
         let out = self.proj(b, &w.o, &attn)?;
+        self.lap("attn_o");
         self.give(attn);
         Ok(out)
     }
@@ -1067,6 +1185,7 @@ impl NemotronHBackend {
     fn run_moe(&self, b: &Batch, w: &MoeW, normed: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let c = &self.cfg;
         let (m, h, ne, tk) = (b.m, c.hidden, c.n_exp, c.top_k);
+        self.lap("pre");
         let mut logits = self.buf(ne)?;
         w.router.matmul(&self.k, &mut logits, normed, None, m as u32)?;
         let mut ids = self.top_ids.borrow_mut();
@@ -1085,6 +1204,7 @@ impl NemotronHBackend {
             c.route_scale,
         )?;
         self.give(logits);
+        self.lap("route");
         let mut out = self.buf(h)?;
         self.s.memset_zeros(&mut out)?;
         let shape = MoeShape {
@@ -1148,6 +1268,7 @@ impl NemotronHBackend {
             self.gm.forward_prefill(&self.s, &mut out, normed, &ids, &tw, &w.up.ptrs, None, &w.down.ptrs, &shape, m)?;
         }
         drop((ids, tw));
+        self.lap("experts");
         // Shared expert: down(relu(up(x))^2).
         let mut sh = self.proj(b, &w.up_sh, normed)?;
         self.k.sqrelu_inplace(&mut sh, 0.0, (m * c.shared_ff) as u32)?;
@@ -1155,6 +1276,7 @@ impl NemotronHBackend {
         self.give(sh);
         self.k.add_assign(&mut out, &shd, (m * h) as u32)?;
         self.give(shd);
+        self.lap("shared");
         Ok(out)
     }
 
@@ -1171,6 +1293,9 @@ impl NemotronHBackend {
         let (m, h) = (b.m, self.cfg.hidden);
         let mut x = self.buf(h)?;
         self.embd.gather(&self.k, &mut x, &b.ids, m as u32)?;
+        let prof = nh_profile();
+        let mut t0 = std::time::Instant::now();
+        let mut acc = [0f64; 4];
         for (i, layer) in self.layers.iter().enumerate() {
             let norm_w = match layer {
                 LayerW::Mamba(w) => &w.norm,
@@ -1188,12 +1313,39 @@ impl NemotronHBackend {
             self.give(normed);
             self.k.add_assign(&mut x, &out, (m * h) as u32)?;
             self.give(out);
+            if prof {
+                self.s.synchronize()?;
+                let kind = match layer {
+                    LayerW::Mamba(_) => 0,
+                    LayerW::Attn(_) => 1,
+                    LayerW::Moe(_) => 2,
+                    LayerW::Mlp(_) => 3,
+                };
+                acc[kind] += t0.elapsed().as_secs_f64() * 1e3;
+                t0 = std::time::Instant::now();
+            }
+        }
+        if prof && (m <= 64 || nh_profile_level() >= 2) {
+            eprintln!(
+                "NH_PROF m={m} mamba {:.2} ms attn {:.2} ms moe {:.2} ms mlp {:.2} ms",
+                acc[0], acc[1], acc[2], acc[3]
+            );
+            if nh_profile_level() >= 2 {
+                OP_MS.with(|o| {
+                    let mut o = o.borrow_mut();
+                    let line: Vec<String> = o.iter().map(|(k, v)| format!("{k} {v:.2}")).collect();
+                    eprintln!("NH_OPS m={m} {}", line.join(" | "));
+                    o.clear();
+                });
+                OP_T.set(None);
+            }
         }
         Ok(x)
     }
 
-    /// Output norm + LM head for the selected rows -> host logits.
-    fn lm_rows(&self, x: &CudaSlice<f32>, rows: &[usize]) -> Result<Vec<Vec<f32>>> {
+    /// Output norm + LM head for the selected rows; rows with `greedy[i]` return only the argmax token
+    /// (device argmax: no vocab-sized readback), the rest return host logits.
+    fn lm_rows(&self, x: &CudaSlice<f32>, rows: &[usize], greedy: &[bool]) -> Result<Vec<StepLogits>> {
         let (h, v) = (self.cfg.hidden, self.cfg.vocab);
         let n = rows.len();
         let mut sel = self.s.alloc_zeros::<f32>(n * h)?;
@@ -1204,9 +1356,26 @@ impl NemotronHBackend {
         self.k.rms_norm(&mut normed, &sel, &self.out_norm, self.cfg.eps, n as u32, h as u32)?;
         let mut logits = self.s.alloc_zeros::<f32>(n * v)?;
         self.lm_head.as_ref().unwrap_or(&self.embd).matmul(&self.k, &mut logits, &normed, None, n as u32)?;
+        self.lap("lm_head");
+        let mut ids_dev = self.s.alloc_zeros::<u32>(n)?;
+        if greedy.iter().any(|&g| g) {
+            self.k.argmax_rows(&mut ids_dev, &logits, n as u32, v as u32)?;
+        }
         self.s.synchronize()?;
-        let all = self.s.clone_dtoh(&logits)?;
-        Ok(all.chunks_exact(v).map(|r| r.to_vec()).collect())
+        let ids = if greedy.iter().any(|&g| g) { self.s.clone_dtoh(&ids_dev)? } else { vec![] };
+        let all_greedy = greedy.len() == n && greedy.iter().all(|&g| g);
+        let host = if all_greedy { vec![] } else { self.s.clone_dtoh(&logits)? };
+        let out = (0..n)
+            .map(|i| {
+                if greedy.get(i).copied().unwrap_or(false) {
+                    StepLogits::GreedyToken(ids[i])
+                } else {
+                    StepLogits::Full(host[i * v..(i + 1) * v].to_vec())
+                }
+            })
+            .collect();
+        self.lap("logits_dtoh");
+        Ok(out)
     }
 
     // ---- sequence state --------------------------------------------------------------------
@@ -1254,7 +1423,8 @@ impl NemotronHBackend {
         items: &[ForwardItem],
         all_rows: bool,
         record_pending: bool,
-    ) -> Result<Vec<Vec<Vec<f32>>>> {
+        greedy: &[bool],
+    ) -> Result<Vec<Vec<StepLogits>>> {
         if items.is_empty() {
             return Ok(vec![]);
         }
@@ -1294,7 +1464,7 @@ impl NemotronHBackend {
                 );
             }
         }
-        let res = self.run_group(items, all_rows);
+        let res = self.run_group(items, all_rows, greedy);
         if res.is_err() {
             for it in items {
                 if let Some(st) = self.states.remove(&it.seq) {
@@ -1312,7 +1482,7 @@ impl NemotronHBackend {
         res
     }
 
-    fn run_group(&self, items: &[ForwardItem], all_rows: bool) -> Result<Vec<Vec<Vec<f32>>>> {
+    fn run_group(&self, items: &[ForwardItem], all_rows: bool, greedy: &[bool]) -> Result<Vec<Vec<StepLogits>>> {
         let cfg = &self.cfg;
         let m: usize = items.iter().map(|it| it.tokens.len()).sum();
         let n_items = items.len();
@@ -1347,6 +1517,31 @@ impl NemotronHBackend {
                 }
             }
         }
+        let cl = nh_chunk();
+        let (mut ch_item, mut ch_t0, mut ch_row0, mut ch_len) = (vec![], vec![], vec![], vec![]);
+        let (mut first_chunk, mut n_chunks_item) = (vec![], vec![]);
+        for (i, it) in items.iter().enumerate() {
+            let len = it.tokens.len();
+            first_chunk.push(ch_item.len() as u32);
+            n_chunks_item.push(len.div_ceil(cl) as u32);
+            let mut t0 = 0usize;
+            while t0 < len {
+                ch_item.push(i as u32);
+                ch_t0.push(t0 as u32);
+                ch_row0.push(item_start[i] + t0 as u32);
+                ch_len.push((len - t0).min(cl) as u32);
+                t0 += cl;
+            }
+        }
+        let n_chunks = ch_item.len();
+        let chunked_ssm = items.iter().any(|it| it.tokens.len() > seq_ssm_max());
+        if chunked_ssm {
+            let need_s = n_chunks * cfg.ssm_floats();
+            if self.ssd_s.borrow().len() < need_s {
+                *self.ssd_s.borrow_mut() = self.s.alloc_zeros::<f32>(need_s)?;
+                *self.ssd_d.borrow_mut() = self.s.alloc_zeros::<f32>(n_chunks * cfg.m_heads)?;
+            }
+        }
         let s = &self.s;
         let b = Batch {
             m,
@@ -1354,6 +1549,14 @@ impl NemotronHBackend {
             all_decode: items.iter().all(|it| it.tokens.len() == 1),
             item_start: s.clone_htod(&item_start)?,
             item_len: s.clone_htod(&item_len)?,
+            n_chunks,
+            chunk_item: s.clone_htod(&ch_item)?,
+            chunk_t0: s.clone_htod(&ch_t0)?,
+            chunk_row0: s.clone_htod(&ch_row0)?,
+            chunk_len: s.clone_htod(&ch_len)?,
+            item_first_chunk: s.clone_htod(&first_chunk)?,
+            item_n_chunks: s.clone_htod(&n_chunks_item)?,
+            chunked_ssm,
             conv_ptrs: s.clone_htod(&conv_ptrs)?,
             ssm_ptrs: s.clone_htod(&ssm_ptrs)?,
             slots: s.clone_htod(&slots)?,
@@ -1367,17 +1570,21 @@ impl NemotronHBackend {
         };
         let x = self.run_layers(&b)?;
         let mut sel = Vec::new();
+        let mut sel_greedy = Vec::new();
         let mut row0 = 0usize;
         let mut counts = Vec::with_capacity(items.len());
-        for it in items {
+        for (idx, it) in items.iter().enumerate() {
             let n = it.tokens.len();
             let mut c = 0;
+            let g = !all_rows && greedy.get(idx).copied().unwrap_or(false);
             if it.need_logits {
                 if all_rows {
                     sel.extend(row0..row0 + n);
+                    sel_greedy.extend(std::iter::repeat_n(false, n));
                     c = n;
                 } else {
                     sel.push(row0 + n - 1);
+                    sel_greedy.push(g);
                     c = 1;
                 }
             }
@@ -1389,7 +1596,7 @@ impl NemotronHBackend {
             s.synchronize()?;
             out.resize(items.len(), vec![]);
         } else {
-            let mut rows = self.lm_rows(&x, &sel)?.into_iter();
+            let mut rows = self.lm_rows(&x, &sel, &sel_greedy)?.into_iter();
             for c in counts {
                 out.push(rows.by_ref().take(c).collect());
             }
@@ -1430,33 +1637,11 @@ impl Backend for NemotronHBackend {
     }
 
     fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
-        let mut groups: Vec<Vec<ForwardItem>> = vec![vec![]];
-        let mut rows = 0usize;
-        let mut owner: Vec<usize> = Vec::new();
-        for (i, it) in items.iter().enumerate() {
-            let pieces = if it.tokens.len() > self.max_rows { self.split_item(it) } else { vec![it.clone()] };
-            for p in pieces {
-                if rows + p.tokens.len() > self.max_rows && !groups.last().unwrap().is_empty() {
-                    groups.push(vec![]);
-                    rows = 0;
-                }
-                rows += p.tokens.len();
-                groups.last_mut().unwrap().push(p);
-                owner.push(i);
-            }
-        }
-        let mut per_item: Vec<Option<Vec<f32>>> = vec![None; items.len()];
-        let mut piece = 0usize;
-        for g in &groups {
-            let res = self.forward_group(g, false, false)?;
-            for r in res {
-                if let Some(row) = r.into_iter().next() {
-                    per_item[owner[piece]] = Some(row);
-                }
-                piece += 1;
-            }
-        }
-        Ok(items.iter().zip(per_item).filter(|(it, _)| it.need_logits).map(|(_, r)| r.unwrap_or_default()).collect())
+        Ok(self.forward_steps(items, &[])?.into_iter().map(full).collect())
+    }
+
+    fn forward_step(&mut self, items: &[ForwardItem], fast_greedy: &[bool]) -> Result<Vec<StepLogits>> {
+        self.forward_steps(items, fast_greedy)
     }
 
     fn mixed_batch(&self) -> bool {
@@ -1482,7 +1667,8 @@ impl Backend for NemotronHBackend {
             need_logits: true,
             embed_overrides: vec![],
         };
-        Ok(self.forward_group(&[it], true, true)?.pop().unwrap_or_default())
+        let rows = self.forward_group(&[it], true, true, &[])?.pop().unwrap_or_default();
+        Ok(rows.into_iter().map(full).collect())
     }
 
     fn verify_batch(&mut self, items: &[ForwardItem], _greedy: bool) -> Result<Vec<Vec<StepLogits>>> {
@@ -1494,13 +1680,73 @@ impl Backend for NemotronHBackend {
                 it
             })
             .collect();
-        let rows = self.forward_group(&items, true, true)?;
-        Ok(rows.into_iter().map(|r| r.into_iter().map(StepLogits::Full).collect()).collect())
+        self.forward_group(&items, true, true, &[])
+    }
+
+    fn truncate_seq(&mut self, seq: SeqId, new_computed_len: usize) {
+        self.truncate(seq, new_computed_len)
+    }
+
+    fn embed(&mut self, _inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+        bail!("Nemotron-H is a chat/completion model; use /v1/chat/completions")
+    }
+
+    fn release(&mut self, seq: SeqId) {
+        if let Some(st) = self.states.remove(&seq) {
+            self.free_slabs.push(st.slab);
+        }
+        self.pending.remove(&seq);
+    }
+}
+
+fn full(r: StepLogits) -> Vec<f32> {
+    match r {
+        StepLogits::Full(v) => v,
+        StepLogits::GreedyToken(_) => unreachable!("full logits requested"),
+    }
+}
+
+impl NemotronHBackend {
+    /// Pack items into groups of `<= max_rows` rows (long prefills are split) and run them in order.
+    fn forward_steps(&mut self, items: &[ForwardItem], fast_greedy: &[bool]) -> Result<Vec<StepLogits>> {
+        let mut groups: Vec<Vec<ForwardItem>> = vec![vec![]];
+        let mut rows = 0usize;
+        let mut owner: Vec<usize> = Vec::new();
+        for (i, it) in items.iter().enumerate() {
+            let pieces = if it.tokens.len() > self.max_rows { self.split_item(it) } else { vec![it.clone()] };
+            for p in pieces {
+                if rows + p.tokens.len() > self.max_rows && !groups.last().unwrap().is_empty() {
+                    groups.push(vec![]);
+                    rows = 0;
+                }
+                rows += p.tokens.len();
+                groups.last_mut().unwrap().push(p);
+                owner.push(i);
+            }
+        }
+        let mut per_item: Vec<Option<StepLogits>> = vec![None; items.len()];
+        let mut piece = 0usize;
+        for g in &groups {
+            let greedy: Vec<bool> = (0..g.len()).map(|j| fast_greedy.get(owner[piece + j]).copied().unwrap_or(false)).collect();
+            let res = self.forward_group(g, false, false, &greedy)?;
+            for r in res {
+                if let Some(row) = r.into_iter().next() {
+                    per_item[owner[piece]] = Some(row);
+                }
+                piece += 1;
+            }
+        }
+        Ok(items
+            .iter()
+            .zip(per_item)
+            .filter(|(it, _)| it.need_logits)
+            .map(|(_, r)| r.unwrap_or(StepLogits::Full(vec![])))
+            .collect())
     }
 
     /// Roll the recurrent state back after speculative rejection: restore the pre-verify snapshot and
     /// replay the accepted prefix. (K/V rows past `new_computed_len` are overwritten later.)
-    fn truncate_seq(&mut self, seq: SeqId, new_computed_len: usize) {
+    fn truncate(&mut self, seq: SeqId, new_computed_len: usize) {
         let Some(p) = self.pending.remove(&seq) else { return };
         let full_end = p.start_pos + p.tokens.len();
         if new_computed_len >= full_end {
@@ -1535,21 +1781,10 @@ impl Backend for NemotronHBackend {
                 need_logits: false,
                 embed_overrides: vec![],
             };
-            if let Err(e) = self.forward_group(&[it], false, false) {
+            if let Err(e) = self.forward_group(&[it], false, false, &[]) {
                 tracing::warn!(seq, "Nemotron-H rollback replay failed: {e:#}");
             }
         }
-    }
-
-    fn embed(&mut self, _inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
-        bail!("Nemotron-H is a chat/completion model; use /v1/chat/completions")
-    }
-
-    fn release(&mut self, seq: SeqId) {
-        if let Some(st) = self.states.remove(&seq) {
-            self.free_slabs.push(st.slab);
-        }
-        self.pending.remove(&seq);
     }
 }
 
@@ -1594,6 +1829,9 @@ mod tests {
             eprintln!("skip cuda_matches_reference_prefill_decode_verify_truncate: no NVIDIA driver on this host");
             return;
         }
+        // Tiny chunks so the 8-row prefill pieces take the multi-chunk three-phase SSD scan.
+        std::env::set_var("TLLM_NH_CHUNK", "8");
+        std::env::set_var("TLLM_NH_SEQ_SSM_MAX", "4");
         let path = build_synthetic_nemotron_h_gguf("cuda-nh-parity");
         let oracle = NemotronHRef::load(&path).unwrap();
         let g = Gguf::open(&path).unwrap();
@@ -1606,7 +1844,7 @@ mod tests {
             kv_cache_dtype: "f16".into(),
             kv_block_size: 8,
             max_context: 64,
-            max_rows: 8,
+            max_rows: 12,
             max_seqs: 4,
         };
         let mut gpu = NemotronHBackend::load_gguf(&path, cfg, opts).unwrap();
@@ -1621,7 +1859,7 @@ mod tests {
         };
         let mut st = oracle.new_state();
         let seq = 1u64;
-        let prompt = vec![1u32, 3, 5, 7, 2, 4, 6, 8, 9, 10]; // > max_rows: chunked prefill
+        let prompt: Vec<u32> = (0..20u32).map(|i| (i * 7 + 1) % 31 + 1).collect(); // > max_rows: split + multi-chunk scan
         let c = oracle.forward(&mut st, &prompt);
         let o = gpu.forward(&[item(seq, prompt.clone(), 0)]).unwrap();
         agree(c.last().unwrap(), &o[0], "prefill");
