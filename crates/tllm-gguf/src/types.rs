@@ -37,15 +37,17 @@ pub enum GgmlType {
     /// OCP microscaling FP4 (E2M1 + shared E8M0 scale per 32). NemoChonk's routed experts
     /// ship in this format natively, so running it is lossless versus the release weights.
     MXFP4 = 39,
-    /// OCP 8-bit floating point E4M3FN (1 byte per element).
+    /// OCP 8-bit floating point E4M3FN (1 byte per element). Discriminant 40 is the internal kernel id;
+    /// on disk this repo reads it from id 43 (upstream id 40 is NVFP4).
     FP8E4M3 = 40,
     /// 1-bit per weight block quant (`QK1_0 = 128`, 18 B = `f16 d` + `qs[16]`, ggml id 41).
     Q1_0 = 41,
     /// 2-bit per weight block quant (`QK2_0 = 64`, 18 B = `f16 d` + `qs[16]`, ggml id 42).
     Q2_0 = 42,
-    /// NVIDIA NVFP4 (ggml id 40 upstream): 64 weights / 36 B = 4 x UE4M3 sub-block scales (16 weights)
-    /// and 32 B of E2M1 nibbles. Id 40 is read as `FP8E4M3` by `from_u32`; the Inkling-2 loader re-types
-    /// those tensors (`FP8E4M3` + a sibling `.scale` tensor) to this internal id (44).
+    /// NVIDIA NVFP4 (`GGML_TYPE_NVFP4` = 40 upstream): 64 weights / 36 B = 4 x UE4M3 sub-block scales
+    /// (16 weights each) and 32 B of E2M1 nibbles. The discriminant (44) is this repo's internal kernel
+    /// id; on disk the type is id 40 (see [`GgmlType::from_u32`] / [`GgmlType::wire_id`]). A tensor-wide
+    /// (per-expert for `*_exps`) F32 multiplier may ride in a sibling `<name>.scale` tensor.
     NVFP4 = 44,
 }
 
@@ -85,11 +87,21 @@ impl GgmlType {
             34 => TQ1_0,
             35 => TQ2_0,
             39 => MXFP4,
-            40 | 43 => FP8E4M3,
+            40 => NVFP4,
+            43 => FP8E4M3,
             41 => Q1_0,
             42 => Q2_0,
             _ => return None,
         })
+    }
+
+    /// The id this type has in a GGUF file (differs from the discriminant for `NVFP4` / `FP8E4M3`).
+    pub fn wire_id(self) -> u32 {
+        match self {
+            GgmlType::NVFP4 => 40,
+            GgmlType::FP8E4M3 => 43,
+            t => t as u32,
+        }
     }
 
     /// (elements per block, bytes per block)
@@ -240,5 +252,23 @@ impl GgmlType {
             Q2_0 => "Q2_0",
             NVFP4 => "NVFP4",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_ids_match_ggml_and_round_trip() {
+        // ggml.h: MXFP4 = 39, NVFP4 = 40, Q1_0 = 41, Q2_0 = 42; FP8 E4M3 keeps its own id 43 here.
+        assert_eq!(GgmlType::from_u32(40), Some(GgmlType::NVFP4));
+        assert_eq!(GgmlType::from_u32(43), Some(GgmlType::FP8E4M3));
+        for id in 0..64u32 {
+            if let Some(t) = GgmlType::from_u32(id) {
+                assert_eq!(t.wire_id(), id, "{t:?}");
+            }
+        }
+        assert_eq!(GgmlType::NVFP4.block(), (64, 36));
     }
 }

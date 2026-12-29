@@ -1497,6 +1497,14 @@ fn main(
     )
 }
 
+/// Byte stride between consecutive experts of a bank: the experts' rows padded to 4 bytes, and for
+/// `NVFP4` plus a 4-byte tail holding the expert's F32 `.scale` multiplier (read by the grouped kernel,
+/// 1.0 when the GGUF has no `.scale` tensor).
+pub(crate) fn moe_expert_stride(ty: GgmlType, exp_bytes: usize) -> usize {
+    let tail = if ty == GgmlType::NVFP4 { 4 } else { 0 };
+    (exp_bytes + tail).div_ceil(4) * 4
+}
+
 /// True when `ty` has a single-dispatch grouped `MUL_MAT_ID` WGSL kernel.
 pub fn has_wgsl_mul_mat_id(ty: GgmlType) -> bool {
     matches!(
@@ -1525,6 +1533,7 @@ pub fn has_wgsl_mul_mat_id(ty: GgmlType) -> bool {
             | GgmlType::IQ4XS
             | GgmlType::BF16
             | GgmlType::MXFP4
+            | GgmlType::NVFP4
     )
 }
 
@@ -1561,6 +1570,7 @@ pub(crate) struct SubgroupMulMatId {
     pub(crate) q5_k: wgpu::ComputePipeline,
     pub(crate) q6_k: wgpu::ComputePipeline,
     pub(crate) q8_0: wgpu::ComputePipeline,
+    pub(crate) nvfp4: wgpu::ComputePipeline,
 }
 
 /// Compiled `wgpu` compute pipelines for grouped single-dispatch MoE execution.
@@ -1592,6 +1602,7 @@ pub(crate) struct MoePipelines {
     pub(crate) mul_mat_id_bf16: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_q2_k: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_q3_k: wgpu::ComputePipeline,
+    pub(crate) mul_mat_id_nvfp4: wgpu::ComputePipeline,
     /// Subgroup-reduction variants (device opened with `Features::SUBGROUP`), preferred when present.
     pub(crate) sg: Option<SubgroupMulMatId>,
     /// `(uniform, ro, rw)` layout for `pack_jobs`.
@@ -1685,6 +1696,11 @@ impl MoePipelines {
                 &matvec_wgsl(QKind::Q3K, Layout::Moe, Reduce::Tree),
                 layout_ro3_rw,
             ),
+            mul_mat_id_nvfp4: make(
+                "mul_mat_id_nvfp4",
+                &matvec_wgsl(QKind::NVFP4, Layout::Moe, Reduce::Tree),
+                layout_ro3_rw,
+            ),
             sg: use_subgroups.then(|| {
                 let sg = |k| make("mul_mat_id_sg", &matvec_wgsl(k, Layout::Moe, Reduce::Subgroup), layout_ro3_rw);
                 SubgroupMulMatId {
@@ -1694,6 +1710,7 @@ impl MoePipelines {
                     q5_k: sg(QKind::Q5K),
                     q6_k: sg(QKind::Q6K),
                     q8_0: sg(QKind::Q8_0),
+                    nvfp4: sg(QKind::NVFP4),
                 }
             }),
             layout_ro_rw,
@@ -1716,6 +1733,7 @@ impl MoePipelines {
             GgmlType::Q5K => Some(&sg.q5_k),
             GgmlType::Q6K => Some(&sg.q6_k),
             GgmlType::Q8_0 => Some(&sg.q8_0),
+            GgmlType::NVFP4 => Some(&sg.nvfp4),
             _ => None,
         }
     }
@@ -1727,6 +1745,7 @@ impl MoePipelines {
         match ty {
             GgmlType::Q2K => Some(&self.mul_mat_id_q2_k),
             GgmlType::Q3K => Some(&self.mul_mat_id_q3_k),
+            GgmlType::NVFP4 => Some(&self.mul_mat_id_nvfp4),
             GgmlType::Q4K => Some(&self.mul_mat_id_q4_k),
             GgmlType::Q5K => Some(&self.mul_mat_id_q5_k),
             GgmlType::Q6K => Some(&self.mul_mat_id_q6_k),
@@ -1843,7 +1862,8 @@ mod iq_moe_gpu_tests {
         let (n_in, n_out) = (512usize, 9usize);
         let row_bytes = ty.bytes_for(n_in as u64);
         let exp_bytes = row_bytes * n_out;
-        let exp_stride = exp_bytes.div_ceil(4) * 4; // same padding as `upload_expert_bank`
+        let exp_stride = moe_expert_stride(ty, exp_bytes); // same layout as `upload_expert_bank`
+        let ex_scale = |e: usize| if ty == GgmlType::NVFP4 { 0.5 + 1.25 * e as f32 } else { 1.0 };
         let mut experts = Vec::new();
         let mut bank = vec![0u8; 2 * exp_stride];
         for e in 0..2 {
@@ -1852,6 +1872,10 @@ mod iq_moe_gpu_tests {
                 w.extend_from_slice(&random_blocks(ty, n_in, seed));
             }
             bank[e * exp_stride..e * exp_stride + exp_bytes].copy_from_slice(&w);
+            if ty == GgmlType::NVFP4 {
+                bank[e * exp_stride + exp_bytes..e * exp_stride + exp_bytes + 4]
+                    .copy_from_slice(&ex_scale(e).to_le_bytes());
+            }
             experts.push(w);
         }
         let w_buf = upload_packed_weight(device, "iq_moe_bank", &bank);
@@ -1926,8 +1950,8 @@ mod iq_moe_gpu_tests {
             for o in 0..n_out {
                 tllm_core::ops::dequant_gguf_row(ty, &experts[e][o * row_bytes..(o + 1) * row_bytes], &mut deq)
                     .unwrap();
-                let cpu: f32 = deq.iter().zip(xrow).map(|(a, b)| a * b).sum();
-                let scale: f32 = deq.iter().zip(xrow).map(|(a, b)| (a * b).abs()).sum();
+                let cpu: f32 = deq.iter().zip(xrow).map(|(a, b)| a * b).sum::<f32>() * ex_scale(e);
+                let scale: f32 = deq.iter().zip(xrow).map(|(a, b)| (a * b).abs()).sum::<f32>() * ex_scale(e).abs();
                 let g = gpu[slot * n_out + o];
                 let err = rel_err(g, cpu, scale);
                 max_rel = max_rel.max(err);

@@ -13,8 +13,8 @@ use tllm_gguf::{GgmlType, Gguf};
 use wgpu::util::DeviceExt;
 
 use crate::cpu::{
-    plan_tiered_placement, ComputeAccel, CpuGgufBackend, CpuOnlyAccel, DesktopModelConfig, ExpertCacheStats, Tier,
-    TieredBudget, TieredPlan,
+    expert_scales, plan_tiered_placement, ComputeAccel, CpuGgufBackend, CpuOnlyAccel, DesktopModelConfig,
+    ExpertCacheStats, Tier, TieredBudget, TieredPlan,
 };
 use crate::device::{open_device, WgpuAdapterInfo};
 use crate::gpu_decode::GpuDecoder;
@@ -49,6 +49,27 @@ pub(crate) struct GpuExpertBank {
     /// Number of experts per buffer chunk (`== n_vram_experts` when the bank fits in one buffer).
     pub(crate) experts_per_chunk: usize,
     pub(crate) chunks: Vec<wgpu::Buffer>,
+    /// Per-expert F32 output multipliers (`<name>.scale` tensor) of an `NVFP4` bank, indexed by expert id
+    /// (all experts, not only the resident ones; empty for other types). Stored in each expert's 4-byte
+    /// tail, where the grouped kernel reads them.
+    pub(crate) scales: Vec<f32>,
+}
+
+impl GpuExpertBank {
+    /// Bytes of expert `e` as stored in a bank slot: its rows from `src`, zero padding to the stride
+    /// and, for `NVFP4`, the expert's scale in the tail. Borrows `src` when no repacking is needed.
+    pub(crate) fn pack_expert<'a>(&self, e: usize, src: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        if src.len() == self.exp_stride_bytes {
+            return std::borrow::Cow::Borrowed(src);
+        }
+        let mut v = vec![0u8; self.exp_stride_bytes];
+        v[..src.len()].copy_from_slice(src);
+        if self.ty == GgmlType::NVFP4 {
+            let sc = self.scales.get(e).copied().unwrap_or(1.0);
+            v[src.len()..src.len() + 4].copy_from_slice(&sc.to_le_bytes());
+        }
+        std::borrow::Cow::Owned(v)
+    }
 }
 
 /// Row granularity of weight chunks (4 B * 256 rows = 1 KiB output alignment).
@@ -119,14 +140,26 @@ impl WgpuAccel {
         n_out: usize,
         vram_exps: usize,
         full: &[u8],
+        scales: Option<Vec<f32>>,
         max_single_buf: u64,
         rewritable: bool,
     ) -> GpuExpertBank {
         // Banks the VRAM arena rewrites at run time must never alias the read-only GGUF mmap.
         let direct = if rewritable { Backing::Owned } else { Backing::Mmap };
         let exp_bytes = ty.bytes_for(n_in as u64) * n_out;
-        let exp_stride_bytes = exp_bytes.div_ceil(4) * 4;
+        let exp_stride_bytes = crate::moe_shaders::moe_expert_stride(ty, exp_bytes);
+        let scales = if ty == GgmlType::NVFP4 { scales.unwrap_or_default() } else { Vec::new() };
         let experts_per_chunk = (max_single_buf as usize / exp_stride_bytes.max(1)).max(1).min(vram_exps);
+        let mut bank = GpuExpertBank {
+            ty,
+            n_in,
+            n_out,
+            n_vram_experts: vram_exps,
+            exp_stride_bytes,
+            experts_per_chunk,
+            chunks: Vec::new(),
+            scales,
+        };
         let mut chunks = Vec::new();
         let mut e0 = 0usize;
         while e0 < vram_exps {
@@ -140,13 +173,15 @@ impl WgpuAccel {
                 for i in 0..count {
                     let src = (e0 + i) * exp_bytes;
                     let dst = i * exp_stride_bytes;
-                    buf_bytes[dst..dst + exp_bytes].copy_from_slice(&full[src..src + exp_bytes]);
+                    let packed = bank.pack_expert(e0 + i, &full[src..src + exp_bytes]);
+                    buf_bytes[dst..dst + exp_stride_bytes].copy_from_slice(&packed);
                 }
                 chunks.push(upload_weight(device, &format!("{name}#c{}", chunks.len()), &buf_bytes, Backing::Owned));
             }
             e0 += count;
         }
-        GpuExpertBank { ty, n_in, n_out, n_vram_experts: vram_exps, exp_stride_bytes, experts_per_chunk, chunks }
+        bank.chunks = chunks;
+        bank
     }
 }
 
@@ -985,7 +1020,11 @@ impl WgpuBackend {
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(0);
                 let vram_exps = plan.vram_experts_for(&t.name, lid);
-                if vram_exps > 0 && has_wgsl_matvec_for(t.ty, t.dims[0] as usize) {
+                // Only the NVFP4 grouped kernel applies a `.scale` multiplier; a scaled expert tensor of
+                // any other type stays on the CPU (which does).
+                let unscaled_ok =
+                    t.ty == GgmlType::NVFP4 || expert_scales(&gguf, &t.name, t.dims[2] as usize)?.is_none();
+                if vram_exps > 0 && unscaled_ok && has_wgsl_matvec_for(t.ty, t.dims[0] as usize) {
                     let n_in = t.dims[0] as usize;
                     let n_out = t.dims[1] as usize;
                     let full = gguf.tensor_bytes(t)?;
@@ -1000,6 +1039,7 @@ impl WgpuBackend {
                             n_out,
                             vram_exps,
                             full,
+                            expert_scales(&gguf, &t.name, t.dims[2] as usize)?,
                             max_single_buf,
                             vram_exps < t.dims[2] as usize,
                         );
@@ -1822,11 +1862,26 @@ mod tests {
     /// MoE layers split between GPU and CPU experts.
     #[test]
     fn inkling_resident_graph_matches_cpu_prefill_decode_verify_truncate() {
+        inkling_graph_parity(crate::cpu::build_synthetic_inkling2_loop_gguf("gpu"));
+    }
+
+    /// The same Inkling-2 graph parity with NVFP4 (ggml id 40) routed experts carrying per-expert `.scale`
+    /// tensors, resident and split between GPU slots and CPU experts (the arena copies the scale tail).
+    #[test]
+    fn inkling_nvfp4_experts_resident_graph_matches_cpu_prefill_decode_verify_truncate() {
+        let path = crate::cpu::build_synthetic_inkling2_nvfp4_gguf("gpu-nvfp4");
+        let g = tllm_gguf::Gguf::open(&path).unwrap();
+        assert_eq!(g.tensor("blk.1.ffn_down_exps.weight").unwrap().ty, GgmlType::NVFP4);
+        assert!(g.tensor("blk.1.ffn_gate_up_exps.scale").is_ok());
+        drop(g);
+        inkling_graph_parity(path);
+    }
+
+    fn inkling_graph_parity(path: std::path::PathBuf) {
         if crate::device::probe_adapters().is_empty() {
             eprintln!("inkling resident graph test SKIPPED: no wgpu adapter");
             return;
         }
-        let path = crate::cpu::build_synthetic_inkling2_loop_gguf("gpu");
         let budget =
             TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
         let item = |seq: u64, tokens: Vec<u32>, start_pos: usize| ForwardItem {
@@ -1893,7 +1948,7 @@ mod tests {
         // Model larger than VRAM: shrink the budget until MoE layers are partially, then not at all, resident.
         let mut seen_partial = false;
         let mut seen_none = false;
-        for kib in (100..700usize).rev().step_by(4) {
+        for kib in (100..900usize).rev().step_by(4) {
             if seen_partial && seen_none {
                 break;
             }

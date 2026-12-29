@@ -1059,6 +1059,44 @@ mod tests {
         assert!(l[0] < 20.0 && l[0] > 19.9);
     }
 
+    /// ggml `GGML_TYPE_NVFP4` (id 40): `dequantize_row_nvfp4` golden block, hand-evaluated from llama.cpp
+    /// (`kvalues_mxfp4` = {0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12}, `ggml_ue4m3_to_fp32` = UE4M3 * 0.5).
+    #[test]
+    fn nvfp4_block_matches_llama_cpp_golden() {
+        use tllm_gguf::GgmlType;
+        assert_eq!(GgmlType::from_u32(40), Some(GgmlType::NVFP4));
+        assert_eq!(GgmlType::NVFP4.wire_id(), 40);
+        assert_eq!(GgmlType::FP8E4M3.wire_id(), 43);
+        assert_eq!(GgmlType::NVFP4.block(), (64, 36));
+        // UE4M3: 0x38 = 1.0 (-> 0.5), 0x30 = 0.5 (-> 0.25), 0x40 = 2.0 (-> 1.0), 0x01 = 2^-9 (-> 2^-10).
+        let mut blk = [0u8; 36];
+        blk[..4].copy_from_slice(&[0x38, 0x30, 0x40, 0x01]);
+        // Sub-block 0: byte j = (high nibble j + 8 -> low nibble j); nibble code = (j + s) % 16.
+        for s in 0..4usize {
+            for j in 0..8usize {
+                let lo = (j + s) % 16;
+                let hi = (j + 8 + s) % 16;
+                blk[4 + s * 8 + j] = (lo | (hi << 4)) as u8;
+            }
+        }
+        let mut out = [0f32; 64];
+        dequant_gguf_row(GgmlType::NVFP4, &blk, &mut out).unwrap();
+        const KV: [f32; 16] = [0., 1., 2., 3., 4., 6., 8., 12., 0., -1., -2., -3., -4., -6., -8., -12.];
+        let d = [0.5f32, 0.25, 1.0, 2f32.powi(-10)];
+        for s in 0..4usize {
+            for j in 0..8usize {
+                assert_eq!(out[s * 16 + j], KV[(j + s) % 16] * d[s], "sub {s} lo {j}");
+                assert_eq!(out[s * 16 + j + 8], KV[(j + 8 + s) % 16] * d[s], "sub {s} hi {j}");
+            }
+        }
+        // Spot values from the layout: sub-block 0 low nibbles 0..7 -> 0, .5, 1, 1.5, 2, 3, 4, 6.
+        assert_eq!(&out[..8], &[0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]);
+        // UE4M3 NaN (0x7f) and zero decode to a zero scale like ggml.
+        assert_eq!(ue4m3_half(0x7f), 0.0);
+        assert_eq!(ue4m3_half(0x00), 0.0);
+        assert_eq!(ue4m3_half(0x7e), 448.0 * 0.5);
+    }
+
     #[test]
     fn q1_0_and_q2_0_blocks() {
         use tllm_gguf::GgmlType;

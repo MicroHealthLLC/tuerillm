@@ -582,13 +582,8 @@ fn load_expert_slot(inner: &CpuGgufBackend, accel: &WgpuAccel, name: &str, e: us
     let eb = bank.ty.bytes_for(bank.n_in as u64) * bank.n_out;
     let src = full.get(e * eb..(e + 1) * eb).with_context(|| format!("expert {e} out of range in {name}"))?;
     let off = (slot * bank.exp_stride_bytes) as u64;
-    if eb % 4 == 0 {
-        accel.queue.write_buffer(&bank.chunks[0], off, src);
-    } else {
-        let mut v = src.to_vec();
-        v.resize(eb.div_ceil(4) * 4, 0);
-        accel.queue.write_buffer(&bank.chunks[0], off, &v);
-    }
+    // Pads to the bank stride and appends the NVFP4 expert's scale tail.
+    accel.queue.write_buffer(&bank.chunks[0], off, &bank.pack_expert(e, src));
     Ok(eb as u64)
 }
 

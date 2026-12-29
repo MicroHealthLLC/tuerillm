@@ -1336,6 +1336,17 @@ fn route_experts_eps(
 /// Public (hidden) so other backends' parity tests (`tllm-cuda`) can compare against the CPU reference.
 #[doc(hidden)]
 pub fn build_synthetic_inkling2_loop_gguf(tag: &str) -> std::path::PathBuf {
+    build_synthetic_inkling2_loop_gguf_with(tag, false)
+}
+
+/// [`build_synthetic_inkling2_loop_gguf`] with NVFP4 (ggml id 40) routed experts and per-expert F32
+/// `.scale` tensors (`blk.N.ffn_gate_up_exps.scale` / `ffn_down_exps.scale`), the unsloth Inkling-2 layout.
+#[doc(hidden)]
+pub fn build_synthetic_inkling2_nvfp4_gguf(tag: &str) -> std::path::PathBuf {
+    build_synthetic_inkling2_loop_gguf_with(tag, true)
+}
+
+fn build_synthetic_inkling2_loop_gguf_with(tag: &str, nvfp4: bool) -> std::path::PathBuf {
     use tllm_gguf::write::Builder;
     use tllm_gguf::Value;
     let hidden = 64usize; // multiple of 64 for Q2_0
@@ -1386,6 +1397,25 @@ pub fn build_synthetic_inkling2_loop_gguf(tag: &str) -> std::path::PathBuf {
             }
         }
         out
+    };
+
+    let nvfp4_bytes = |n_in: usize, n_out: usize, n_exp: usize, seed: usize| -> Vec<u8> {
+        let nb = (n_in / 64) * n_out * n_exp;
+        let mut out = vec![0u8; nb * 36];
+        for b in 0..nb {
+            for s in 0..4 {
+                // UE4M3 scales 0x20..0x27 (2^-4 .. 2^-3 before the 0.5 factor).
+                out[b * 36 + s] = 0x20 + ((b + s + seed) % 8) as u8;
+            }
+            for j in 0..32 {
+                out[b * 36 + 4 + j] = ((b * 29 + j * 17 + seed * 11) & 0xff) as u8;
+            }
+        }
+        out
+    };
+    let scale_bytes = |n_exp: usize, seed: usize| -> Vec<u8> {
+        let v: Vec<f32> = (0..n_exp).map(|e| 0.5 + ((e * 7 + seed * 3) % 11) as f32 * 0.25).collect();
+        bytemuck::cast_slice(&v).to_vec()
     };
 
     let mut b = Builder::new()
@@ -1519,20 +1549,49 @@ pub fn build_synthetic_inkling2_loop_gguf(tag: &str) -> std::path::PathBuf {
                 &[hidden as u64, n_experts as u64],
                 GgmlType::F32,
                 f32b(hidden * n_experts, s + 14.0),
-            )
-            // Mix Q2_0 (ggml type 42!) and IQ3_S (ggml type 21!) directly inside MoE experts!
-            .tensor(
-                &format!("{p}.ffn_gate_up_exps.weight"),
-                &[hidden as u64, (2 * n_ff_exp) as u64, n_experts as u64],
-                GgmlType::Q2_0,
-                q2_0_bytes(hidden, 2 * n_ff_exp, n_experts, i + 1),
-            )
-            .tensor(
-                &format!("{p}.ffn_down_exps.weight"),
-                &[n_ff_exp as u64, hidden as u64, n_experts as u64],
-                GgmlType::IQ3S,
-                iq3_s_bytes(n_ff_exp, hidden, n_experts, i + 1),
             );
+        if nvfp4 {
+            b = b
+                .tensor(
+                    &format!("{p}.ffn_gate_up_exps.weight"),
+                    &[hidden as u64, (2 * n_ff_exp) as u64, n_experts as u64],
+                    GgmlType::NVFP4,
+                    nvfp4_bytes(hidden, 2 * n_ff_exp, n_experts, i + 1),
+                )
+                .tensor(
+                    &format!("{p}.ffn_down_exps.weight"),
+                    &[n_ff_exp as u64, hidden as u64, n_experts as u64],
+                    GgmlType::NVFP4,
+                    nvfp4_bytes(n_ff_exp, hidden, n_experts, i + 3),
+                )
+                .tensor(
+                    &format!("{p}.ffn_gate_up_exps.scale"),
+                    &[n_experts as u64],
+                    GgmlType::F32,
+                    scale_bytes(n_experts, i + 1),
+                )
+                .tensor(
+                    &format!("{p}.ffn_down_exps.scale"),
+                    &[n_experts as u64],
+                    GgmlType::F32,
+                    scale_bytes(n_experts, i + 5),
+                );
+        } else {
+            // Mix Q2_0 (ggml type 42!) and IQ3_S (ggml type 21!) directly inside MoE experts!
+            b = b
+                .tensor(
+                    &format!("{p}.ffn_gate_up_exps.weight"),
+                    &[hidden as u64, (2 * n_ff_exp) as u64, n_experts as u64],
+                    GgmlType::Q2_0,
+                    q2_0_bytes(hidden, 2 * n_ff_exp, n_experts, i + 1),
+                )
+                .tensor(
+                    &format!("{p}.ffn_down_exps.weight"),
+                    &[n_ff_exp as u64, hidden as u64, n_experts as u64],
+                    GgmlType::IQ3S,
+                    iq3_s_bytes(n_ff_exp, hidden, n_experts, i + 1),
+                );
+        }
         if swa {
             b = b.tensor(&format!("{p}.attn_norm.weight"), &[hidden as u64], GgmlType::F32, ones(hidden));
         } else {

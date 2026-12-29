@@ -23,7 +23,7 @@ pub(crate) mod nemotron_h;
 pub(crate) mod nemotron_h_test;
 pub(crate) use decode_api::{DecodeDesc, DecodeFfn, DecodeMixer};
 #[doc(hidden)]
-pub use inkling2::build_synthetic_inkling2_loop_gguf;
+pub use inkling2::{build_synthetic_inkling2_loop_gguf, build_synthetic_inkling2_nvfp4_gguf};
 pub(crate) use inkling2::{InkDesc, InkLayerDesc, InkWRef};
 
 pub use crate::config::{
@@ -698,6 +698,24 @@ struct HostExpertBank {
     expert_bytes: usize,
     /// Optional RAM-cached experts keyed by expert index.
     ram_experts: HashMap<usize, Vec<u8>>,
+    /// Per-expert output multipliers (`.scale` tensor), applied to every CPU result.
+    scales: Option<Vec<f32>>,
+}
+
+/// The per-expert F32 output multipliers of expert tensor `name` (`blk.N.ffn_down_exps.weight` ->
+/// sibling `blk.N.ffn_down_exps.scale`, llama.cpp's `ffn_*_exps_s`): `Ok(None)` when the GGUF has none.
+pub(crate) fn expert_scales(g: &Gguf, name: &str, n_experts: usize) -> Result<Option<Vec<f32>>> {
+    let Some(base) = name.strip_suffix(".weight") else {
+        return Ok(None);
+    };
+    let Ok(t) = g.tensor(&format!("{base}.scale")) else {
+        return Ok(None);
+    };
+    let n = t.dims.iter().product::<u64>() as usize;
+    anyhow::ensure!(n == n_experts, "{base}.scale has {n} entries, expected one per expert ({n_experts})");
+    let mut out = vec![0.0f32; n];
+    dequant_gguf_row(t.ty, g.tensor_bytes(t)?, &mut out)?;
+    Ok(Some(out))
 }
 
 impl HostExpertBank {
@@ -725,6 +743,7 @@ impl HostExpertBank {
             row_bytes,
             expert_bytes,
             ram_experts,
+            scales: expert_scales(g, name, n_experts)?,
         })
     }
 
@@ -745,6 +764,23 @@ impl HostExpertBank {
         if let Some(gpu_out) = accel.try_expert_matmul(&self.name, expert_idx, x, self.n_in, self.n_out, n_rows)? {
             return Ok(gpu_out);
         }
+        let mut out = self.matmul_expert_cpu(g, lru, expert_idx, x, n_rows, n_threads)?;
+        if let Some(s) = self.scales.as_ref().map(|v| v[expert_idx]).filter(|&s| s != 1.0) {
+            out.iter_mut().for_each(|v| *v *= s);
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_expert_cpu(
+        &self,
+        g: &Gguf,
+        lru: &Mutex<ExpertLruCache>,
+        expert_idx: usize,
+        x: &[f32],
+        n_rows: usize,
+        n_threads: usize,
+    ) -> Result<Vec<f32>> {
         if let Some(buf) = self.ram_experts.get(&expert_idx) {
             return matmul_cpu_mt(self.ty, buf.as_slice(), self.n_in, self.n_out, self.row_bytes, x, n_rows, n_threads);
         }
@@ -3191,7 +3227,7 @@ pub(crate) mod tests {
             for d in dims {
                 o.extend_from_slice(&d.to_le_bytes());
             }
-            o.extend_from_slice(&(ty as u32).to_le_bytes());
+            o.extend_from_slice(&ty.wire_id().to_le_bytes());
             o.extend_from_slice(&off.to_le_bytes());
             let sz = ty.bytes_for(dims.iter().product::<u64>()) as u64;
             off += sz.div_ceil(32) * 32;
@@ -4396,7 +4432,7 @@ pub(crate) mod tests {
             for d in dims {
                 o.extend_from_slice(&d.to_le_bytes());
             }
-            o.extend_from_slice(&(ty as u32).to_le_bytes());
+            o.extend_from_slice(&ty.wire_id().to_le_bytes());
             o.extend_from_slice(&off.to_le_bytes());
             let sz = ty.bytes_for(dims.iter().product::<u64>()) as u64;
             off += sz.div_ceil(32) * 32;
@@ -4493,7 +4529,7 @@ pub(crate) mod tests {
             for d in dims {
                 o.extend_from_slice(&d.to_le_bytes());
             }
-            o.extend_from_slice(&(ty as u32).to_le_bytes());
+            o.extend_from_slice(&ty.wire_id().to_le_bytes());
             o.extend_from_slice(&off.to_le_bytes());
             let sz = ty.bytes_for(dims.iter().product::<u64>()) as u64;
             off += sz.div_ceil(32) * 32;

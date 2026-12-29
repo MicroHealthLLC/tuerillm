@@ -25,6 +25,9 @@ pub(crate) enum QKind {
     Q5K,
     Q6K,
     Q8_0,
+    /// NVIDIA NVFP4 (ggml id 40): 64 weights / 36 B. Expert banks carry the per-expert F32 `.scale`
+    /// multiplier in a 4-byte tail after each expert's rows (see [`QKind::has_expert_scale`]).
+    NVFP4,
 }
 
 /// Dense `matvec` (`x4, w, out`) or grouped `mul_mat_id` (`x4, w, jobs, out`) binding layout.
@@ -55,6 +58,7 @@ impl QKind {
             QKind::Q5K => (256, 176, 8),
             QKind::Q6K => (256, 210, 4),
             QKind::Q8_0 => (32, 34, 1),
+            QKind::NVFP4 => (64, 36, 4),
         }
     }
 
@@ -66,7 +70,14 @@ impl QKind {
             QKind::Q5K => Q5K_ITEM,
             QKind::Q6K => Q6K_ITEM,
             QKind::Q8_0 => Q8_0_ITEM,
+            QKind::NVFP4 => NVFP4_ITEM,
         }
+    }
+
+    /// Grouped (`Layout::Moe`) kernels of this kind multiply each expert's output by the F32 scale
+    /// stored right after the expert's weight rows (`exp_stride_bytes >= rows + 4`).
+    fn has_expert_scale(self) -> bool {
+        self == QKind::NVFP4
     }
 }
 
@@ -301,6 +312,59 @@ fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
 }
 "#;
 
+/// NVFP4 decode helpers (ggml `ggml_ue4m3_to_fp32` and `kvalues_mxfp4`): the E2M1 code points are
+/// doubled integers (`0 1 2 3 4 6 8 12`, sign in bit 3) and the UE4M3 sub-block scale is halved.
+pub(crate) const NVFP4_HELPERS: &str = r#"
+fn nvfp4_kv(n: u32) -> f32 {
+    let m = n & 7u;
+    let e = m >> 1u;
+    let t = m & 1u;
+    var v = f32(t);
+    if (e > 0u) {
+        v = f32(2u + t) * f32(1u << (e - 1u));
+    }
+    return select(v, -v, (n & 8u) != 0u);
+}
+
+fn nvfp4_kv4(w: u32) -> vec4<f32> {
+    return vec4<f32>(nvfp4_kv(w), nvfp4_kv(w >> 8u), nvfp4_kv(w >> 16u), nvfp4_kv(w >> 24u));
+}
+
+fn nvfp4_scale(x: u32) -> f32 {
+    if (x == 0u || x == 0x7fu) {
+        return 0.0;
+    }
+    let e = (x >> 3u) & 0xfu;
+    let man = x & 7u;
+    if (e == 0u) {
+        return f32(man) * (0.5 / 512.0);
+    }
+    return bitcast<f32>(((e + 120u) << 23u) | (man << 20u)) * 0.5;
+}
+"#;
+
+/// NVFP4: one 16-weight sub-block per item (4 per 36-byte block, all word aligned). Sub-block `j`
+/// has UE4M3 scale byte `j` and 8 bytes of nibbles: byte `i` holds weight `i` (low) and `i + 8` (high).
+const NVFP4_ITEM: &str = r#"
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let bw = b >> 2u;
+    let d = nvfp4_scale((w_u32[bw] >> (j * 8u)) & 0xffu);
+    let q0 = w_u32[bw + 1u + j * 2u];
+    let q1 = w_u32[bw + 2u + j * 2u];
+    let lo0 = nvfp4_kv4(q0 & 0x0f0f0f0fu);
+    let lo1 = nvfp4_kv4(q1 & 0x0f0f0f0fu);
+    let hi0 = nvfp4_kv4((q0 >> 4u) & 0x0f0f0f0fu);
+    let hi1 = nvfp4_kv4((q1 >> 4u) & 0x0f0f0f0fu);
+    let xb = j * 4u;
+    var s = vec4<f32>(0.0);
+    s.x = dot(lo0, x4[xi.x + xb]) + dot(lo1, x4[xi.x + xb + 1u]) + dot(hi0, x4[xi.x + xb + 2u]) + dot(hi1, x4[xi.x + xb + 3u]);
+    if (nr > 1u) { s.y = dot(lo0, x4[xi.y + xb]) + dot(lo1, x4[xi.y + xb + 1u]) + dot(hi0, x4[xi.y + xb + 2u]) + dot(hi1, x4[xi.y + xb + 3u]); }
+    if (nr > 2u) { s.z = dot(lo0, x4[xi.z + xb]) + dot(lo1, x4[xi.z + xb + 1u]) + dot(hi0, x4[xi.z + xb + 2u]) + dot(hi1, x4[xi.z + xb + 3u]); }
+    if (nr > 3u) { s.w = dot(lo0, x4[xi.w + xb]) + dot(lo1, x4[xi.w + xb + 1u]) + dot(hi0, x4[xi.w + xb + 2u]) + dot(hi1, x4[xi.w + xb + 3u]); }
+    return d * s;
+}
+"#;
+
 /// Q2_K (84-byte blocks: `scales[16]`, `qs[64]`, `f16 d`, `f16 dmin`): item `j = half * 4 + shift`
 /// covers 32 values = two 16-value groups, each with its own `(scale, min)` nibble pair.
 /// 84 is a multiple of 4, so every block is word aligned.
@@ -485,7 +549,7 @@ const TREE_BODY: &str = r#"
         s = s >> 1u;
     }
     if (tid == 0u) {
-        store4(ob, o, nr, smem[0]);
+        store4(ob, o, nr, smem[0]@ESC@);
     }
 }
 "#;
@@ -515,9 +579,9 @@ const SG_BODY: &str = r#"
             let s0 = subgroupAdd(a0);
             let s1 = subgroupAdd(a1);
             if (lane == 0u) {
-                store4(ob, o, nr, s0);
+                store4(ob, o, nr, s0@ESC@);
                 if (o + 1u < params.n_out) {
-                    store4(ob, o + 1u, nr, s1);
+                    store4(ob, o + 1u, nr, s1@ESC@);
                 }
             }
         }
@@ -537,8 +601,17 @@ pub(crate) fn matvec_wgsl(kind: QKind, layout: Layout, reduce: Reduce) -> String
         s.push_str("\nvar<workgroup> smem: array<vec4<f32>, 64>;\n");
     }
     s.push_str(HELPERS);
+    if kind == QKind::NVFP4 {
+        s.push_str(NVFP4_HELPERS);
+    }
     s.push_str(STORE_FN);
     s.push_str(kind.item_src());
+    // Per-expert output multiplier: an F32 right after the expert's `n_out` rows.
+    let (esc_def, esc_use) = if kind.has_expert_scale() && layout == Layout::Moe {
+        ("    let esc = bitcast<f32>(w_u32[(exp_off + params.n_out * n_blk * @BB@u) >> 2u]);\n", " * esc")
+    } else {
+        ("", "")
+    };
     let setup = match layout {
         Layout::Dense => DENSE_SETUP,
         Layout::Moe => MOE_SETUP,
@@ -551,6 +624,7 @@ pub(crate) fn matvec_wgsl(kind: QKind, layout: Layout, reduce: Reduce) -> String
             );
             s.push_str(&setup.replace("@O_UNIT@", "1"));
             s.push_str("    let n_blk = params.n_in / @BE@u;\n");
+            s.push_str(esc_def);
             s.push_str(TREE_BODY);
         }
         Reduce::Subgroup => {
@@ -561,10 +635,12 @@ pub(crate) fn matvec_wgsl(kind: QKind, layout: Layout, reduce: Reduce) -> String
             );
             s.push_str(&setup.replace("@O_UNIT@", &SG_OUT_PER_WG.to_string()));
             s.push_str("    let n_blk = params.n_in / @BE@u;\n");
+            s.push_str(esc_def);
             s.push_str(SG_BODY);
         }
     }
-    s.replace("@BE4@", &(be / 4).to_string())
+    s.replace("@ESC@", esc_use)
+        .replace("@BE4@", &(be / 4).to_string())
         .replace("@BE@", &be.to_string())
         .replace("@BB@", &bb.to_string())
         .replace("@IPB@", &ipb.to_string())
@@ -572,7 +648,7 @@ pub(crate) fn matvec_wgsl(kind: QKind, layout: Layout, reduce: Reduce) -> String
         .replace("@SGR@", &SG_ROWS.to_string())
 }
 
-/// Tiled prefill GEMM (`BM=64, BN=32, BK=32`) for `Q2_K` / `Q3_K`, spliced from the `Q6_K` GEMM so
+/// Tiled prefill GEMM (`BM=64, BN=32, BK=32`) for `Q2_K` / `Q3_K` / `NVFP4`, spliced from the `Q6_K` GEMM so
 /// the tiling, shared-memory layout and epilogue stay identical; only the weight-dequantisation
 /// stage (writing one 32-value slice of 8 values per lane into `sb`) differs.
 pub(crate) fn gemm_wgsl(kind: QKind, q6_gemm: &str) -> String {
@@ -634,10 +710,36 @@ pub(crate) fn gemm_wgsl(kind: QKind, q6_gemm: &str) -> String {
             sb[bdst + 7u] = dl * (f32(t1 >> 24u) - 4.0);
 "#,
         ),
-        _ => unreachable!("gemm_wgsl only generates Q2_K / Q3_K"),
+        QKind::NVFP4 => (
+            36u32,
+            // `k0` is a multiple of 32: half a 64-weight block = two 16-weight sub-blocks; lane `l` covers
+            // 8 weights = the low (even lane) or high (odd lane) nibbles of one sub-block's 8 bytes.
+            r#"            let sb_i = k0 >> 6u;
+            let hf = (k0 >> 5u) & 1u;
+            let bw = (row_b + sb_i * 36u) >> 2u;
+            let sidx = hf * 2u + (lane >> 1u);
+            let dl = nvfp4_scale((w_u32[bw] >> (sidx * 8u)) & 0xffu);
+            let qw = bw + 1u + sidx * 2u;
+            let nsh = (lane & 1u) * 4u;
+            let n0 = (w_u32[qw] >> nsh) & 0x0f0f0f0fu;
+            let n1 = (w_u32[qw + 1u] >> nsh) & 0x0f0f0f0fu;
+            let v0 = nvfp4_kv4(n0) * dl;
+            let v1 = nvfp4_kv4(n1) * dl;
+            sb[bdst] = v0.x; sb[bdst + 1u] = v0.y; sb[bdst + 2u] = v0.z; sb[bdst + 3u] = v0.w;
+            sb[bdst + 4u] = v1.x; sb[bdst + 5u] = v1.y; sb[bdst + 6u] = v1.z; sb[bdst + 7u] = v1.w;
+"#,
+        ),
+        _ => unreachable!("gemm_wgsl only generates Q2_K / Q3_K / NVFP4"),
     };
     // Splice 1: the `Q6_K` row stride.
-    let src = q6_gemm.replace("let row_b = og * n_sb * 210u;", &format!("let row_b = og * n_sb * {row_stride}u;"));
+    let mut src = q6_gemm.replace("let row_b = og * n_sb * 210u;", &format!("let row_b = og * n_sb * {row_stride}u;"));
+    if kind == QKind::NVFP4 {
+        // 64-weight blocks (the K-quant GEMMs count 256-weight super-blocks) + the decode helpers.
+        src = src.replace("let n_sb = params.n_in >> 8u;", "let n_sb = params.n_in >> 6u;").replace(
+            "@compute @workgroup_size(16, 8, 1)",
+            &format!("{NVFP4_HELPERS}\n@compute @workgroup_size(16, 8, 1)"),
+        );
+    }
     // Splice 2: the dequantisation stage between its first statement and the zero-fill `else`.
     let start_marker = "            let sb_i = k0 >> 8u;";
     let end_marker = "        } else {\n            sb[bdst] = 0.0;";
@@ -653,7 +755,7 @@ mod tests {
     use crate::shaders::{has_wgsl_matvec_for, upload_packed_weight, WgpuComputePipelines, GEMM_MIN_ROWS};
     use tllm_gguf::GgmlType;
 
-    const ALL: [QKind; 6] = [QKind::Q2K, QKind::Q3K, QKind::Q4K, QKind::Q5K, QKind::Q6K, QKind::Q8_0];
+    const ALL: [QKind; 7] = [QKind::Q2K, QKind::Q3K, QKind::Q4K, QKind::Q5K, QKind::Q6K, QKind::Q8_0, QKind::NVFP4];
 
     fn validate(name: &str, src: &str, subgroups: bool) {
         let module = naga::front::wgsl::parse_str(src)
@@ -682,7 +784,7 @@ mod tests {
                 assert!(!sg.contains("workgroupBarrier"));
             }
         }
-        for kind in [QKind::Q2K, QKind::Q3K] {
+        for kind in [QKind::Q2K, QKind::Q3K, QKind::NVFP4] {
             validate(&format!("GEMM {kind:?}"), &gemm_wgsl(kind, crate::shaders::GEMM_Q6_K_WGSL), false);
         }
     }
@@ -737,6 +839,15 @@ mod tests {
                 eprintln!("kquant dense {ty:?} sg={use_sg}: max rel err {max_rel:e}");
             }
         }
+    }
+
+    #[test]
+    fn nvfp4_alignment_gate() {
+        assert!(has_wgsl_matvec_for(GgmlType::NVFP4, 2304));
+        assert!(has_wgsl_matvec_for(GgmlType::NVFP4, 1152));
+        assert!(!has_wgsl_matvec_for(GgmlType::NVFP4, 96));
+        assert!(crate::gpu_decode::check_kquant_align(GgmlType::NVFP4, 1152));
+        assert!(!crate::gpu_decode::check_kquant_align(GgmlType::NVFP4, 96));
     }
 
     #[test]

@@ -614,9 +614,8 @@ fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<ExpertSet> 
         Some(sn) if g.has_tensor(sn) => Some(load_f32_vec(g, s, sn)?.1),
         _ => None,
     };
-    // ggml id 40 is NVFP4 upstream; this repo's `GgmlType` reads it as FP8-E4M3. Expert tensors that carry
-    // a per-expert `.scale` tensor are NVFP4 (4.5 bpw), the FP8 reading would be 8 bpw.
-    let ty = if t.ty == GgmlType::FP8E4M3 && scale_host.is_some() { GgmlType::NVFP4 } else { t.ty };
+    // ggml id 40 is NVFP4 (4.5 bpw); `GgmlType::from_u32` maps it directly.
+    let ty = t.ty;
     let per = ty.bytes_for((n_in * n_out) as u64);
     let raw = g.tensor_bytes(t)?;
     ensure!(raw.len() >= per * n_exp, "{name}: byte size {} < {per} * {n_exp}", raw.len());

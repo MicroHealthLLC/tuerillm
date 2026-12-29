@@ -3376,6 +3376,7 @@ pub(crate) struct SubgroupMatvecPipelines {
     pub(crate) q5_k: wgpu::ComputePipeline,
     pub(crate) q6_k: wgpu::ComputePipeline,
     pub(crate) q8_0: wgpu::ComputePipeline,
+    pub(crate) nvfp4: wgpu::ComputePipeline,
 }
 
 /// True when subgroup kernels should be used on `device`: it was opened with `Features::SUBGROUP`
@@ -3412,6 +3413,8 @@ pub struct WgpuComputePipelines {
     pub(crate) matvec_iq1_s: wgpu::ComputePipeline,
     pub(crate) matvec_iq1_m: wgpu::ComputePipeline,
     pub(crate) matvec_mxfp4: wgpu::ComputePipeline,
+    pub(crate) matvec_nvfp4: wgpu::ComputePipeline,
+    pub(crate) gemm_nvfp4: wgpu::ComputePipeline,
     pub(crate) gemm_q4_k: wgpu::ComputePipeline,
     pub(crate) gemm_q5_k: wgpu::ComputePipeline,
     pub(crate) gemm_q6_k: wgpu::ComputePipeline,
@@ -3536,6 +3539,12 @@ impl WgpuComputePipelines {
             matvec_iq1_s: make("matvec_iq1_s", &matvec_iq1_s_wgsl(), &layout_ro_ro_rw),
             matvec_iq1_m: make("matvec_iq1_m", &matvec_iq1_m_wgsl(), &layout_ro_ro_rw),
             matvec_mxfp4: make("matvec_mxfp4", MATVEC_MXFP4_WGSL, &layout_ro_ro_rw),
+            matvec_nvfp4: make(
+                "matvec_nvfp4",
+                &matvec_wgsl(QKind::NVFP4, Layout::Dense, Reduce::Tree),
+                &layout_ro_ro_rw,
+            ),
+            gemm_nvfp4: make("gemm_nvfp4", &gemm_wgsl(QKind::NVFP4, GEMM_Q6_K_WGSL), &layout_ro_ro_rw),
             gemm_q4_k: make("gemm_q4_k", GEMM_Q4_K_WGSL, &layout_ro_ro_rw),
             gemm_q5_k: make("gemm_q5_k", GEMM_Q5_K_WGSL, &layout_ro_ro_rw),
             gemm_q6_k: make("gemm_q6_k", GEMM_Q6_K_WGSL, &layout_ro_ro_rw),
@@ -3559,6 +3568,7 @@ impl WgpuComputePipelines {
                     q5_k: sg(QKind::Q5K),
                     q6_k: sg(QKind::Q6K),
                     q8_0: sg(QKind::Q8_0),
+                    nvfp4: sg(QKind::NVFP4),
                 }
             }),
             layout_ro_ro_rw,
@@ -3634,6 +3644,7 @@ impl WgpuComputePipelines {
                 T::Q5K => Some(&sg.q5_k),
                 T::Q6K => Some(&sg.q6_k),
                 T::Q8_0 => Some(&sg.q8_0),
+                T::NVFP4 => Some(&sg.nvfp4),
                 _ => None,
             };
             if let Some(p) = p {
@@ -3665,6 +3676,7 @@ impl WgpuComputePipelines {
             T::IQ1S => return Some((&self.matvec_iq1_s, 4)),
             T::IQ1M => return Some((&self.matvec_iq1_m, 4)),
             T::MXFP4 => &self.matvec_mxfp4,
+            T::NVFP4 => return Some((&self.matvec_nvfp4, 4)),
             _ => return None,
         };
         Some((p, 1))
@@ -3683,6 +3695,7 @@ impl WgpuComputePipelines {
                     | tllm_gguf::GgmlType::Q5K
                     | tllm_gguf::GgmlType::Q6K
                     | tllm_gguf::GgmlType::Q8_0
+                    | tllm_gguf::GgmlType::NVFP4
             ) {
             crate::kquant_shaders::SG_OUT_PER_WG
         } else {
@@ -3701,6 +3714,7 @@ impl WgpuComputePipelines {
             T::Q2K if n_in.is_multiple_of(256) => Some(&self.gemm_q2_k),
             T::Q3K if n_in.is_multiple_of(256) => Some(&self.gemm_q3_k),
             T::Q8_0 if n_in.is_multiple_of(32) => Some(&self.gemm_q8_0),
+            T::NVFP4 if n_in.is_multiple_of(64) => Some(&self.gemm_nvfp4),
             T::F16 if n_in.is_multiple_of(32) => Some(&self.gemm_f16),
             T::F32 if n_in.is_multiple_of(32) => Some(&self.gemm_f32),
             _ => None,
@@ -4201,6 +4215,7 @@ pub fn has_wgsl_matvec(ty: tllm_gguf::GgmlType) -> bool {
             | tllm_gguf::GgmlType::IQ4NL
             | tllm_gguf::GgmlType::IQ4XS
             | tllm_gguf::GgmlType::MXFP4
+            | tllm_gguf::GgmlType::NVFP4
     )
 }
 
@@ -4883,8 +4898,8 @@ pub(crate) mod iq_test_util {
     ];
 
     /// K-quant / Q8_0 types with generated decode matvec / `MUL_MAT_ID` kernels.
-    pub(crate) const KQUANT_TYPES: [GgmlType; 6] =
-        [GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0];
+    pub(crate) const KQUANT_TYPES: [GgmlType; 7] =
+        [GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0, GgmlType::NVFP4];
 
     pub(crate) fn rnd(seed: &mut u64) -> f32 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -4934,6 +4949,12 @@ pub(crate) mod iq_test_util {
                     blk[2..4].copy_from_slice(&f16::from_f32(0.01 * (1.0 + rnd(seed).abs())).to_le_bytes());
                 }
                 GgmlType::Q6K => blk[208..210].copy_from_slice(&scale.to_le_bytes()),
+                GgmlType::NVFP4 => {
+                    // UE4M3 sub-block scales around 2^-6 .. 2^-4 (valid, finite, never 0x7f).
+                    for b in &mut blk[0..4] {
+                        *b = 0x10 + (*b & 0x0f);
+                    }
+                }
                 _ => blk[0..2].copy_from_slice(&scale.to_le_bytes()),
             }
             out.extend_from_slice(&blk);

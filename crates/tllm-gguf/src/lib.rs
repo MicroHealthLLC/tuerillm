@@ -446,7 +446,7 @@ pub mod write {
                 for d in dims {
                     o.extend_from_slice(&d.to_le_bytes());
                 }
-                o.extend_from_slice(&(*ty as u32).to_le_bytes());
+                o.extend_from_slice(&ty.wire_id().to_le_bytes());
                 o.extend_from_slice(&off.to_le_bytes());
                 off += (data.len() as u64).div_ceil(32) * 32;
             }
