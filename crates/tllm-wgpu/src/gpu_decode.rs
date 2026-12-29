@@ -1332,7 +1332,9 @@ impl<'a> Rec<'a> {
 
 pub(crate) fn check_kquant_align(ty: GgmlType, n_in: usize) -> bool {
     match ty {
-        GgmlType::Q4K
+        GgmlType::Q2K
+        | GgmlType::Q3K
+        | GgmlType::Q4K
         | GgmlType::Q5K
         | GgmlType::Q6K
         | GgmlType::IQ3S
@@ -2063,7 +2065,7 @@ impl GpuDecoder {
                 }
                 let (pipe, rpw) = pl.matvec_pipeline(w.ty).context("no matvec kernel")?;
                 if w.chunks.len() == 1 {
-                    let (gx, gy) = tiled_workgroups(n_out as u32, max_wg);
+                    let (gx, gy) = pl.matvec_groups(w.ty, n_out);
                     let prm =
                         MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: rows as u32, out_tile_x: gx };
                     return r.dispatch(
@@ -2078,7 +2080,7 @@ impl GpuDecoder {
                 if rows == 1 {
                     let mut row_start = 0usize;
                     for c in &w.chunks {
-                        let (gx, gy) = tiled_workgroups(c.rows as u32, max_wg);
+                        let (gx, gy) = pl.matvec_groups(w.ty, c.rows);
                         let prm = MatvecParams { n_in: n_in as u32, n_out: c.rows as u32, n_rows: 1, out_tile_x: gx };
                         let out_res = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: out,
@@ -2102,7 +2104,7 @@ impl GpuDecoder {
                     copy(r, x, &s.xf_one, n_in, ri * n_in, 0)?;
                     let mut row_start = 0usize;
                     for c in &w.chunks {
-                        let (gx, gy) = tiled_workgroups(c.rows as u32, max_wg);
+                        let (gx, gy) = pl.matvec_groups(w.ty, c.rows);
                         let prm = MatvecParams { n_in: n_in as u32, n_out: c.rows as u32, n_rows: 1, out_tile_x: gx };
                         let out_res = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: &s.logits_one,
@@ -2136,7 +2138,7 @@ impl GpuDecoder {
              -> Result<()> {
                 let bank = accel.expert_banks.get(bank_name).context("resident expert bank missing")?;
                 let pipe = pl.moe.mul_mat_id_pipeline(bank.ty).context("no mul_mat_id pipeline")?;
-                let (gx, gy) = tiled_workgroups(bank.n_out as u32, max_wg);
+                let (gx, gy) = pl.moe.mul_mat_id_groups(bank.ty, bank.n_out, max_wg);
                 let prm = MulMatIdParams {
                     n_in: bank.n_in as u32,
                     n_out: bank.n_out as u32,

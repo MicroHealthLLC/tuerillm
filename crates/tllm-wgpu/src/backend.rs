@@ -189,7 +189,7 @@ impl ComputeAccel for WgpuAccel {
         let local_exp = expert_idx % bank.experts_per_chunk;
         let assigns: Vec<(usize, usize, usize)> = (0..n_rows).map(|r| (local_exp, r, r)).collect();
         let (jobs, n_groups) = pack_grouped_moe_jobs(&assigns);
-        let (gx, gy) = tiled_workgroups(n_out as u32, self.pipelines.max_workgroups_per_dim);
+        let (gx, gy) = self.pipelines.moe.mul_mat_id_groups(bank.ty, n_out, self.pipelines.max_workgroups_per_dim);
         let prm = MulMatIdParams {
             n_in: n_in as u32,
             n_out: n_out as u32,
@@ -438,7 +438,7 @@ impl ComputeAccel for WgpuAccel {
                     slot,
                 ));
             }
-            let (gx, gy) = tiled_workgroups(bank.n_out as u32, max_wg);
+            let (gx, gy) = self.pipelines.moe.mul_mat_id_groups(bank.ty, bank.n_out, max_wg);
             let mut v = Vec::new();
             for (ci, items) in per_chunk.into_iter().enumerate() {
                 if items.is_empty() {
@@ -628,7 +628,7 @@ impl ComputeAccel for WgpuAccel {
                     let xr = if mode_down { slot } else { tok_r };
                     per_chunk[ci].push((le, xr, slot));
                 }
-                let (gx, gy) = tiled_workgroups(bank.n_out as u32, max_wg);
+                let (gx, gy) = self.pipelines.moe.mul_mat_id_groups(bank.ty, bank.n_out, max_wg);
                 let mut out_d = Vec::new();
                 for (ci, items) in per_chunk.into_iter().enumerate() {
                     if items.is_empty() {

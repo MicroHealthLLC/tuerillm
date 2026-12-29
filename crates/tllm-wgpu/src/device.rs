@@ -528,10 +528,19 @@ pub(crate) fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterI
     let adapter_limits = adapter.limits();
     let limits = compute_device_limits(&adapter_limits);
 
+    // Subgroup reductions (`subgroupAdd`) drive the fast decode matvec kernels; optional, the
+    // tree-reduction kernels are the fallback when the adapter (or the opt-out env var) lacks them.
+    let mut required_features = wgpu::Features::empty();
+    if adapter.features().contains(wgpu::Features::SUBGROUP)
+        && !std::env::var_os("TLLM_WGPU_NO_SUBGROUP").is_some_and(|v| v != "0")
+    {
+        required_features |= wgpu::Features::SUBGROUP;
+    }
+
     let (device, queue) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("tllm-wgpu-compute"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: limits,
             memory_hints: wgpu::MemoryHints::Performance,
         },

@@ -1640,7 +1640,7 @@ impl<'a, 'r> Gb<'a, 'r> {
             }
         }
         let (pipe, rpw) = pl.matvec_pipeline(gw.ty).context("no matvec kernel")?;
-        let (gx, gy) = tiled_workgroups(n_out as u32, max_wg);
+        let (gx, gy) = pl.matvec_groups(gw.ty, n_out);
         let prm = MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: rows as u32, out_tile_x: gx };
         self.r.dispatch(
             pipe,
@@ -1654,13 +1654,12 @@ impl<'a, 'r> Gb<'a, 'r> {
     /// Single-row LM head over a possibly row-chunked weight into `logits_one`.
     fn lm_head(&mut self, x: &wgpu::Buffer, out: &wgpu::Buffer) -> Result<()> {
         let pl = &self.accel.pipelines;
-        let max_wg = self.r.max_wg;
         let w = &self.d.desc.lm_head;
         let gw = self.accel.weights.get(&w.name).context("resident LM head missing")?;
         let (pipe, _) = pl.matvec_pipeline(gw.ty).context("no matvec kernel")?;
         let mut row_start = 0usize;
         for c in &gw.chunks {
-            let (gx, gy) = tiled_workgroups(c.rows as u32, max_wg);
+            let (gx, gy) = pl.matvec_groups(gw.ty, c.rows);
             let prm = MatvecParams { n_in: w.n_in as u32, n_out: c.rows as u32, n_rows: 1, out_tile_x: gx };
             let out_res = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: out,
@@ -1689,7 +1688,7 @@ impl<'a, 'r> Gb<'a, 'r> {
     ) -> Result<()> {
         let pl = &self.accel.pipelines;
         let pipe = pl.moe.mul_mat_id_pipeline(bank.ty).context("no mul_mat_id pipeline")?;
-        let (gx, gy) = tiled_workgroups(bank.n_out as u32, self.r.max_wg);
+        let (gx, gy) = pl.moe.mul_mat_id_groups(bank.ty, bank.n_out, self.r.max_wg);
         let prm = MulMatIdParams {
             n_in: bank.n_in as u32,
             n_out: bank.n_out as u32,

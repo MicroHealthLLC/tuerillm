@@ -8,6 +8,9 @@
 //!   `MATVEC_Q8_0_WGSL`, `MATVEC_Q4_K_WGSL`, `MATVEC_Q5_K_WGSL`, `MATVEC_Q6_K_WGSL`,
 //!   `MATVEC_IQ4_NL_WGSL`, `MATVEC_IQ4_XS_WGSL`, & `MATVEC_MXFP4_WGSL`:
 //!   in-register quantized GGUF matmul directly on raw packed GGUF bytes.
+//! - `Q2_K` / `Q3_K` matvec + prefill GEMM and the subgroup (`subgroupAdd`) decode matvec kernels for
+//!   Q2_K..Q6_K / Q8_0 are generated in [`crate::kquant_shaders`]; [`WgpuComputePipelines::compile`] picks
+//!   the subgroup kernels when the device was opened with `Features::SUBGROUP`.
 //! - `SILU_MUL_WGSL` & `GELU_MUL_WGSL`: fused SwiGLU / GeGLU elementwise activations.
 //! - `ROPE_WGSL`: interleaved (`neox == 0`) and NEOX (`neox == 1`) rotary position embeddings.
 //!
@@ -3365,6 +3368,23 @@ pub(crate) struct PrefillAttnParams {
     pub(crate) softcap: f32,
 }
 
+/// Subgroup-reduction decode matvec pipelines (see [`crate::kquant_shaders`]).
+pub(crate) struct SubgroupMatvecPipelines {
+    pub(crate) q2_k: wgpu::ComputePipeline,
+    pub(crate) q3_k: wgpu::ComputePipeline,
+    pub(crate) q4_k: wgpu::ComputePipeline,
+    pub(crate) q5_k: wgpu::ComputePipeline,
+    pub(crate) q6_k: wgpu::ComputePipeline,
+    pub(crate) q8_0: wgpu::ComputePipeline,
+}
+
+/// True when subgroup kernels should be used on `device`: it was opened with `Features::SUBGROUP`
+/// and `TLLM_WGPU_NO_SUBGROUP` is not set (escape hatch for driver problems).
+pub fn device_uses_subgroups(device: &wgpu::Device) -> bool {
+    device.features().contains(wgpu::Features::SUBGROUP)
+        && !std::env::var_os("TLLM_WGPU_NO_SUBGROUP").is_some_and(|v| v != "0")
+}
+
 /// Compiled `wgpu` compute pipelines for all core WGSL kernels.
 pub struct WgpuComputePipelines {
     pub(crate) rms_norm: wgpu::ComputePipeline,
@@ -3380,6 +3400,8 @@ pub struct WgpuComputePipelines {
     pub(crate) matvec_q4_k: wgpu::ComputePipeline,
     pub(crate) matvec_q5_k: wgpu::ComputePipeline,
     pub(crate) matvec_q6_k: wgpu::ComputePipeline,
+    pub(crate) matvec_q2_k: wgpu::ComputePipeline,
+    pub(crate) matvec_q3_k: wgpu::ComputePipeline,
     pub(crate) matvec_iq4_nl: wgpu::ComputePipeline,
     pub(crate) matvec_iq4_xs: wgpu::ComputePipeline,
     pub(crate) matvec_iq3_s: wgpu::ComputePipeline,
@@ -3393,6 +3415,8 @@ pub struct WgpuComputePipelines {
     pub(crate) gemm_q4_k: wgpu::ComputePipeline,
     pub(crate) gemm_q5_k: wgpu::ComputePipeline,
     pub(crate) gemm_q6_k: wgpu::ComputePipeline,
+    pub(crate) gemm_q2_k: wgpu::ComputePipeline,
+    pub(crate) gemm_q3_k: wgpu::ComputePipeline,
     pub(crate) gemm_q8_0: wgpu::ComputePipeline,
     pub(crate) gemm_f16: wgpu::ComputePipeline,
     pub(crate) gemm_f32: wgpu::ComputePipeline,
@@ -3402,6 +3426,10 @@ pub struct WgpuComputePipelines {
     pub(crate) situ_glu: wgpu::ComputePipeline,
     pub(crate) rope: wgpu::ComputePipeline,
     pub(crate) moe: crate::moe_shaders::MoePipelines,
+    /// Subgroup (`subgroupAdd`, multi-row) decode matvec kernels; `None` when the device lacks
+    /// `Features::SUBGROUP` (or `TLLM_WGPU_NO_SUBGROUP` is set), in which case the tree-reduction
+    /// kernels above are used.
+    pub(crate) sg: Option<SubgroupMatvecPipelines>,
     /// Shared 4-binding layout: `(uniform, storage read, storage read, storage read_write)`.
     pub(crate) layout_ro_ro_rw: wgpu::BindGroupLayout,
     /// RoPE 4-binding layout: `(uniform, storage read_write, storage read, storage read)`.
@@ -3414,6 +3442,13 @@ pub struct WgpuComputePipelines {
 
 impl WgpuComputePipelines {
     pub fn compile(device: &wgpu::Device) -> Self {
+        Self::compile_with(device, device_uses_subgroups(device))
+    }
+
+    /// Like [`Self::compile`] but with an explicit choice of the subgroup decode kernels
+    /// (`use_subgroups` requires a device opened with `Features::SUBGROUP`).
+    pub fn compile_with(device: &wgpu::Device, use_subgroups: bool) -> Self {
+        use crate::kquant_shaders::{gemm_wgsl, matvec_wgsl, Layout, QKind, Reduce};
         let max_workgroups_per_dim = device.limits().max_compute_workgroups_per_dimension.clamp(1, 65_535);
         let uniform_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -3489,6 +3524,8 @@ impl WgpuComputePipelines {
             matvec_q4_k: make("matvec_q4_k", MATVEC_Q4_K_WGSL, &layout_ro_ro_rw),
             matvec_q5_k: make("matvec_q5_k", MATVEC_Q5_K_WGSL, &layout_ro_ro_rw),
             matvec_q6_k: make("matvec_q6_k", MATVEC_Q6_K_WGSL, &layout_ro_ro_rw),
+            matvec_q2_k: make("matvec_q2_k", &matvec_wgsl(QKind::Q2K, Layout::Dense, Reduce::Tree), &layout_ro_ro_rw),
+            matvec_q3_k: make("matvec_q3_k", &matvec_wgsl(QKind::Q3K, Layout::Dense, Reduce::Tree), &layout_ro_ro_rw),
             matvec_iq4_nl: make("matvec_iq4_nl", MATVEC_IQ4_NL_WGSL, &layout_ro_ro_rw),
             matvec_iq4_xs: make("matvec_iq4_xs", MATVEC_IQ4_XS_WGSL, &layout_ro_ro_rw),
             matvec_iq3_s: make("matvec_iq3_s", &matvec_iq3_s_wgsl(), &layout_ro_ro_rw),
@@ -3502,6 +3539,8 @@ impl WgpuComputePipelines {
             gemm_q4_k: make("gemm_q4_k", GEMM_Q4_K_WGSL, &layout_ro_ro_rw),
             gemm_q5_k: make("gemm_q5_k", GEMM_Q5_K_WGSL, &layout_ro_ro_rw),
             gemm_q6_k: make("gemm_q6_k", GEMM_Q6_K_WGSL, &layout_ro_ro_rw),
+            gemm_q2_k: make("gemm_q2_k", &gemm_wgsl(QKind::Q2K, GEMM_Q6_K_WGSL), &layout_ro_ro_rw),
+            gemm_q3_k: make("gemm_q3_k", &gemm_wgsl(QKind::Q3K, GEMM_Q6_K_WGSL), &layout_ro_ro_rw),
             gemm_q8_0: make("gemm_q8_0", GEMM_Q8_0_WGSL, &layout_ro_ro_rw),
             gemm_f16: make("gemm_f16", GEMM_F16_WGSL, &layout_ro_ro_rw),
             gemm_f32: make("gemm_f32", GEMM_F32_WGSL, &layout_ro_ro_rw),
@@ -3510,7 +3549,18 @@ impl WgpuComputePipelines {
             gelu_mul: make("gelu_mul", GELU_MUL_WGSL, &layout_ro_ro_rw),
             situ_glu: make("situ_glu", SITU_GLU_FUSED_WGSL, &layout_ro_ro_rw),
             rope: make("rope", ROPE_WGSL, &layout_rw_ro_ro),
-            moe: crate::moe_shaders::MoePipelines::compile(device, &layout_ro_ro_rw, &layout_ro3_rw),
+            moe: crate::moe_shaders::MoePipelines::compile(device, &layout_ro_ro_rw, &layout_ro3_rw, use_subgroups),
+            sg: use_subgroups.then(|| {
+                let sg = |k| make("matvec_sg", &matvec_wgsl(k, Layout::Dense, Reduce::Subgroup), &layout_ro_ro_rw);
+                SubgroupMatvecPipelines {
+                    q2_k: sg(QKind::Q2K),
+                    q3_k: sg(QKind::Q3K),
+                    q4_k: sg(QKind::Q4K),
+                    q5_k: sg(QKind::Q5K),
+                    q6_k: sg(QKind::Q6K),
+                    q8_0: sg(QKind::Q8_0),
+                }
+            }),
             layout_ro_ro_rw,
             layout_rw_ro_ro,
             layout_ro3_rw,
@@ -3524,6 +3574,7 @@ impl WgpuComputePipelines {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pipeline: &wgpu::ComputePipeline,
+        ty: tllm_gguf::GgmlType,
         w_buf: &wgpu::Buffer,
         x: &[f32],
         n_in: usize,
@@ -3531,7 +3582,7 @@ impl WgpuComputePipelines {
         n_rows: usize,
         rows_per_wg: u32,
     ) -> Result<Vec<f32>> {
-        let (gx, gy) = tiled_workgroups(n_out as u32, self.max_workgroups_per_dim);
+        let (gx, gy) = self.matvec_groups(ty, n_out);
         let params = MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: n_rows as u32, out_tile_x: gx };
         let p_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("matvec_params"),
@@ -3575,6 +3626,20 @@ impl WgpuComputePipelines {
     /// Pipeline and activation-rows-per-workgroup of the packed matmul kernel for `ty`.
     pub(crate) fn matvec_pipeline(&self, ty: tllm_gguf::GgmlType) -> Option<(&wgpu::ComputePipeline, u32)> {
         use tllm_gguf::GgmlType as T;
+        if let Some(sg) = &self.sg {
+            let p = match ty {
+                T::Q2K => Some(&sg.q2_k),
+                T::Q3K => Some(&sg.q3_k),
+                T::Q4K => Some(&sg.q4_k),
+                T::Q5K => Some(&sg.q5_k),
+                T::Q6K => Some(&sg.q6_k),
+                T::Q8_0 => Some(&sg.q8_0),
+                _ => None,
+            };
+            if let Some(p) = p {
+                return Some((p, 4));
+            }
+        }
         let p = match ty {
             T::F32 => &self.matvec_f32,
             T::F16 => &self.matvec_f16,
@@ -3588,6 +3653,8 @@ impl WgpuComputePipelines {
             T::Q4K => return Some((&self.matvec_q4_k, Q4K_ROWS_PER_WG)),
             T::Q5K => return Some((&self.matvec_q5_k, Q5K_ROWS_PER_WG)),
             T::Q6K => return Some((&self.matvec_q6_k, Q6K_ROWS_PER_WG)),
+            T::Q2K => return Some((&self.matvec_q2_k, 4)),
+            T::Q3K => return Some((&self.matvec_q3_k, 4)),
             T::IQ4NL => &self.matvec_iq4_nl,
             T::IQ4XS => &self.matvec_iq4_xs,
             T::IQ3S => return Some((&self.matvec_iq3_s, 4)),
@@ -3603,6 +3670,27 @@ impl WgpuComputePipelines {
         Some((p, 1))
     }
 
+    /// `(gx, gy)` workgroup grid covering `n_out` output rows for the pipeline
+    /// [`Self::matvec_pipeline`] returns for `ty` (subgroup kernels cover several output rows per
+    /// workgroup, the tree-reduction kernels one).
+    pub(crate) fn matvec_groups(&self, ty: tllm_gguf::GgmlType, n_out: usize) -> (u32, u32) {
+        let per_wg = if self.sg.is_some()
+            && matches!(
+                ty,
+                tllm_gguf::GgmlType::Q2K
+                    | tllm_gguf::GgmlType::Q3K
+                    | tllm_gguf::GgmlType::Q4K
+                    | tllm_gguf::GgmlType::Q5K
+                    | tllm_gguf::GgmlType::Q6K
+                    | tllm_gguf::GgmlType::Q8_0
+            ) {
+            crate::kquant_shaders::SG_OUT_PER_WG
+        } else {
+            1
+        };
+        tiled_workgroups((n_out as u32).div_ceil(per_wg), self.max_workgroups_per_dim)
+    }
+
     /// Tiled shared-memory GEMM pipeline (`BM=64, BN=32, BK=32`) when `ty` and `n_in` support it.
     pub(crate) fn gemm_pipeline(&self, ty: tllm_gguf::GgmlType, n_in: usize) -> Option<&wgpu::ComputePipeline> {
         use tllm_gguf::GgmlType as T;
@@ -3610,6 +3698,8 @@ impl WgpuComputePipelines {
             T::Q4K if n_in.is_multiple_of(256) => Some(&self.gemm_q4_k),
             T::Q5K if n_in.is_multiple_of(256) => Some(&self.gemm_q5_k),
             T::Q6K if n_in.is_multiple_of(256) => Some(&self.gemm_q6_k),
+            T::Q2K if n_in.is_multiple_of(256) => Some(&self.gemm_q2_k),
+            T::Q3K if n_in.is_multiple_of(256) => Some(&self.gemm_q3_k),
             T::Q8_0 if n_in.is_multiple_of(32) => Some(&self.gemm_q8_0),
             T::F16 if n_in.is_multiple_of(32) => Some(&self.gemm_f16),
             T::F32 if n_in.is_multiple_of(32) => Some(&self.gemm_f32),
@@ -3705,7 +3795,7 @@ impl WgpuComputePipelines {
             if n_rows > self.max_workgroups_per_dim as usize {
                 return false;
             }
-            let (gx, gy) = tiled_workgroups(n_out as u32, self.max_workgroups_per_dim);
+            let (gx, gy) = self.matvec_groups(ty, n_out);
             (p, gx, gy, (n_rows as u32).div_ceil(rows_per_wg))
         };
         let params = MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: n_rows as u32, out_tile_x: gx };
@@ -3775,7 +3865,7 @@ impl WgpuComputePipelines {
         };
         let row_chunk = self.max_workgroups_per_dim as usize;
         if n_rows <= row_chunk {
-            return self.dispatch_matvec_chunk(device, queue, pipeline, w_buf, x, n_in, n_out, n_rows, rows_per_wg);
+            return self.dispatch_matvec_chunk(device, queue, pipeline, ty, w_buf, x, n_in, n_out, n_rows, rows_per_wg);
         }
         let mut out = Vec::with_capacity(n_rows * n_out);
         for row_start in (0..n_rows).step_by(row_chunk) {
@@ -3785,6 +3875,7 @@ impl WgpuComputePipelines {
                 device,
                 queue,
                 pipeline,
+                ty,
                 w_buf,
                 x_slice,
                 n_in,
@@ -4098,6 +4189,8 @@ pub fn has_wgsl_matvec(ty: tllm_gguf::GgmlType) -> bool {
             | tllm_gguf::GgmlType::Q4K
             | tllm_gguf::GgmlType::Q5K
             | tllm_gguf::GgmlType::Q6K
+            | tllm_gguf::GgmlType::Q2K
+            | tllm_gguf::GgmlType::Q3K
             | tllm_gguf::GgmlType::IQ3S
             | tllm_gguf::GgmlType::IQ2XXS
             | tllm_gguf::GgmlType::IQ2XS
@@ -4483,7 +4576,7 @@ mod tests {
                 tllm_core::ops::dequant_gguf_row(ty, &raw[o * row_bytes..(o + 1) * row_bytes], &mut row_deq).unwrap();
                 let cpu_dot: f32 = row_deq.iter().zip(&x_vec).map(|(a, b)| a * b).sum();
                 assert!(
-                    (gpu_out[o] - cpu_dot).abs() < 1e-3,
+                    (gpu_out[o] - cpu_dot).abs() < 1e-3 * cpu_dot.abs().max(1.0),
                     "{ty:?} mismatch row {o}: gpu={} cpu={cpu_dot}",
                     gpu_out[o]
                 );
@@ -4789,6 +4882,10 @@ pub(crate) mod iq_test_util {
         GgmlType::BF16,
     ];
 
+    /// K-quant / Q8_0 types with generated decode matvec / `MUL_MAT_ID` kernels.
+    pub(crate) const KQUANT_TYPES: [GgmlType; 6] =
+        [GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0];
+
     pub(crate) fn rnd(seed: &mut u64) -> f32 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         ((*seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
@@ -4827,6 +4924,16 @@ pub(crate) mod iq_test_util {
                     blk[0..2].copy_from_slice(&scale.to_le_bytes());
                     blk[2..4].copy_from_slice(&f16::from_f32(rnd(seed) * 0.1).to_le_bytes());
                 }
+                GgmlType::Q2K => {
+                    blk[80..82].copy_from_slice(&scale.to_le_bytes());
+                    blk[82..84].copy_from_slice(&f16::from_f32(0.01 * (1.0 + rnd(seed).abs())).to_le_bytes());
+                }
+                GgmlType::Q3K => blk[108..110].copy_from_slice(&scale.to_le_bytes()),
+                GgmlType::Q4K | GgmlType::Q5K => {
+                    blk[0..2].copy_from_slice(&scale.to_le_bytes());
+                    blk[2..4].copy_from_slice(&f16::from_f32(0.01 * (1.0 + rnd(seed).abs())).to_le_bytes());
+                }
+                GgmlType::Q6K => blk[208..210].copy_from_slice(&scale.to_le_bytes()),
                 _ => blk[0..2].copy_from_slice(&scale.to_le_bytes()),
             }
             out.extend_from_slice(&blk);

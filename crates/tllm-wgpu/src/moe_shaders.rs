@@ -1512,6 +1512,8 @@ pub fn has_wgsl_mul_mat_id(ty: GgmlType) -> bool {
             | GgmlType::Q4K
             | GgmlType::Q5K
             | GgmlType::Q6K
+            | GgmlType::Q2K
+            | GgmlType::Q3K
             | GgmlType::IQ3S
             | GgmlType::IQ2XXS
             | GgmlType::IQ2XS
@@ -1551,6 +1553,16 @@ pub fn pack_grouped_moe_jobs(assignments: &[(usize, usize, usize)]) -> (Vec<u32>
     (jobs, n_groups)
 }
 
+/// Subgroup grouped `MUL_MAT_ID` pipelines (see [`crate::kquant_shaders`]).
+pub(crate) struct SubgroupMulMatId {
+    pub(crate) q2_k: wgpu::ComputePipeline,
+    pub(crate) q3_k: wgpu::ComputePipeline,
+    pub(crate) q4_k: wgpu::ComputePipeline,
+    pub(crate) q5_k: wgpu::ComputePipeline,
+    pub(crate) q6_k: wgpu::ComputePipeline,
+    pub(crate) q8_0: wgpu::ComputePipeline,
+}
+
 /// Compiled `wgpu` compute pipelines for grouped single-dispatch MoE execution.
 pub(crate) struct MoePipelines {
     pub(crate) route: wgpu::ComputePipeline,
@@ -1578,6 +1590,10 @@ pub(crate) struct MoePipelines {
     pub(crate) mul_mat_id_iq4_nl: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_iq4_xs: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_bf16: wgpu::ComputePipeline,
+    pub(crate) mul_mat_id_q2_k: wgpu::ComputePipeline,
+    pub(crate) mul_mat_id_q3_k: wgpu::ComputePipeline,
+    /// Subgroup-reduction variants (device opened with `Features::SUBGROUP`), preferred when present.
+    pub(crate) sg: Option<SubgroupMulMatId>,
     /// `(uniform, ro, rw)` layout for `pack_jobs`.
     pub(crate) layout_ro_rw: wgpu::BindGroupLayout,
 }
@@ -1587,7 +1603,9 @@ impl MoePipelines {
         device: &wgpu::Device,
         layout_ro_ro_rw: &wgpu::BindGroupLayout,
         layout_ro3_rw: &wgpu::BindGroupLayout,
+        use_subgroups: bool,
     ) -> Self {
+        use crate::kquant_shaders::{matvec_wgsl, Layout, QKind, Reduce};
         let uni = |b| wgpu::BindGroupLayoutEntry {
             binding: b,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -1657,12 +1675,58 @@ impl MoePipelines {
             mul_mat_id_iq4_nl: make("mul_mat_id_iq4_nl", &mul_mat_id_iq4_nl_wgsl(), layout_ro3_rw),
             mul_mat_id_iq4_xs: make("mul_mat_id_iq4_xs", &mul_mat_id_iq4_xs_wgsl(), layout_ro3_rw),
             mul_mat_id_bf16: make("mul_mat_id_bf16", MUL_MAT_ID_BF16_WGSL, layout_ro3_rw),
+            mul_mat_id_q2_k: make(
+                "mul_mat_id_q2_k",
+                &matvec_wgsl(QKind::Q2K, Layout::Moe, Reduce::Tree),
+                layout_ro3_rw,
+            ),
+            mul_mat_id_q3_k: make(
+                "mul_mat_id_q3_k",
+                &matvec_wgsl(QKind::Q3K, Layout::Moe, Reduce::Tree),
+                layout_ro3_rw,
+            ),
+            sg: use_subgroups.then(|| {
+                let sg = |k| make("mul_mat_id_sg", &matvec_wgsl(k, Layout::Moe, Reduce::Subgroup), layout_ro3_rw);
+                SubgroupMulMatId {
+                    q2_k: sg(QKind::Q2K),
+                    q3_k: sg(QKind::Q3K),
+                    q4_k: sg(QKind::Q4K),
+                    q5_k: sg(QKind::Q5K),
+                    q6_k: sg(QKind::Q6K),
+                    q8_0: sg(QKind::Q8_0),
+                }
+            }),
             layout_ro_rw,
         }
     }
 
-    pub(crate) fn mul_mat_id_pipeline(&self, ty: GgmlType) -> Option<&wgpu::ComputePipeline> {
+    /// `(gx, gy)` workgroup grid covering `n_out` output rows for [`Self::mul_mat_id_pipeline`]`(ty)`
+    /// (subgroup kernels cover [`crate::kquant_shaders::SG_OUT_PER_WG`] rows per workgroup).
+    pub(crate) fn mul_mat_id_groups(&self, ty: GgmlType, n_out: usize, max_wg: u32) -> (u32, u32) {
+        let per_wg = if self.sg_pipeline(ty).is_some() { crate::kquant_shaders::SG_OUT_PER_WG } else { 1 };
+        crate::shaders::tiled_workgroups((n_out as u32).div_ceil(per_wg), max_wg)
+    }
+
+    fn sg_pipeline(&self, ty: GgmlType) -> Option<&wgpu::ComputePipeline> {
+        let sg = self.sg.as_ref()?;
         match ty {
+            GgmlType::Q2K => Some(&sg.q2_k),
+            GgmlType::Q3K => Some(&sg.q3_k),
+            GgmlType::Q4K => Some(&sg.q4_k),
+            GgmlType::Q5K => Some(&sg.q5_k),
+            GgmlType::Q6K => Some(&sg.q6_k),
+            GgmlType::Q8_0 => Some(&sg.q8_0),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn mul_mat_id_pipeline(&self, ty: GgmlType) -> Option<&wgpu::ComputePipeline> {
+        if let Some(p) = self.sg_pipeline(ty) {
+            return Some(p);
+        }
+        match ty {
+            GgmlType::Q2K => Some(&self.mul_mat_id_q2_k),
+            GgmlType::Q3K => Some(&self.mul_mat_id_q3_k),
             GgmlType::Q4K => Some(&self.mul_mat_id_q4_k),
             GgmlType::Q5K => Some(&self.mul_mat_id_q5_k),
             GgmlType::Q6K => Some(&self.mul_mat_id_q6_k),
@@ -1762,7 +1826,7 @@ mod tests {
 mod iq_moe_gpu_tests {
     use super::*;
     use crate::shaders::iq_test_util::*;
-    use crate::shaders::{tiled_workgroups, upload_packed_weight, WgpuComputePipelines};
+    use crate::shaders::{upload_packed_weight, WgpuComputePipelines};
     use wgpu::util::DeviceExt;
 
     /// Run the grouped `MUL_MAT_ID` kernel for `ty` over a 2-expert bank and compare every output
@@ -1796,7 +1860,7 @@ mod iq_moe_gpu_tests {
 
         let (jobs, n_groups) = pack_grouped_moe_jobs(assigns);
         let pipe = pipes.moe.mul_mat_id_pipeline(ty).expect("mul_mat_id pipeline");
-        let (gx, gy) = tiled_workgroups(n_out as u32, pipes.max_workgroups_per_dim);
+        let (gx, gy) = pipes.moe.mul_mat_id_groups(ty, n_out, pipes.max_workgroups_per_dim);
         let prm = MulMatIdParams {
             n_in: n_in as u32,
             n_out: n_out as u32,
@@ -1890,6 +1954,35 @@ mod iq_moe_gpu_tests {
             let mixed = [(0, 0, 0), (1, 1, 1), (0, 2, 2), (0, 3, 3), (1, 4, 4), (0, 5, 5), (0, 6, 6)];
             let grouped = run_case(&device, &queue, &pipes, ty, &mixed, 7, &mut seed);
             eprintln!("iq mul_mat_id {ty:?}: max rel err n1={one:e} n3={three:e} grouped={grouped:e}");
+        }
+    }
+
+    /// Grouped `MUL_MAT_ID` for the K-quants / Q8_0 (incl. the new Q2_K / Q3_K), with both the
+    /// tree-reduction kernels and (when the device has `SUBGROUP`) the subgroup kernels, over the
+    /// same job shapes as the i-quant test (1 row, 3 rows, grouped 4+1 / 2, partial group).
+    #[test]
+    fn kquant_mul_mat_id_matches_cpu_dequant_dot_tree_and_subgroup() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let has_sg = device.features().contains(wgpu::Features::SUBGROUP);
+        eprintln!("device has SUBGROUP: {has_sg}");
+        let mut seed = 0xabcd_1234u64;
+        for use_sg in [false, true] {
+            if use_sg && !has_sg {
+                continue;
+            }
+            let pipes = WgpuComputePipelines::compile_with(&device, use_sg);
+            for ty in KQUANT_TYPES {
+                assert!(has_wgsl_mul_mat_id(ty), "{ty:?}");
+                let one = run_case(&device, &queue, &pipes, ty, &[(1, 0, 0)], 1, &mut seed);
+                let three = run_case(&device, &queue, &pipes, ty, &[(0, 0, 0), (0, 1, 1), (0, 2, 2)], 3, &mut seed);
+                let mixed = [(0, 0, 0), (1, 1, 1), (0, 2, 2), (0, 3, 3), (1, 4, 4), (0, 5, 5), (0, 6, 6)];
+                let grouped = run_case(&device, &queue, &pipes, ty, &mixed, 7, &mut seed);
+                eprintln!(
+                    "kquant mul_mat_id {ty:?} sg={use_sg}: max rel err n1={one:e} n3={three:e} grouped={grouped:e}"
+                );
+            }
         }
     }
 }

@@ -11,6 +11,7 @@ pub mod device;
 pub(crate) mod gpu_decode;
 pub(crate) mod gpu_inkling;
 pub(crate) mod moe_legacy_shaders;
+pub(crate) mod kquant_shaders;
 pub(crate) mod moe_shaders;
 pub mod pool;
 pub mod qdot;
