@@ -972,8 +972,13 @@ impl WgpuBackend {
             experts_fallback,
         };
         let mut decoder = GpuDecoder::new(&inner, &accel);
-        if decoder.is_some() {
-            tracing::info!("GPU-resident single-command-buffer graph enabled (decode, prefill, verify)");
+        if let Some(d) = &decoder {
+            let (split_layers, min_resident_experts) = d.moe_split_stats();
+            tracing::info!(
+                split_layers,
+                min_resident_experts,
+                "GPU-resident graph enabled (decode, prefill, verify); split MoE layers run non-resident experts on CPU"
+            );
         }
         if std::env::var_os("TLLM_WGPU_NO_SELFCHECK").is_none() && inner.placement().mmap_bytes < (2u64 << 30) {
             self_check(&mut inner, &mut accel, &mut decoder);
@@ -1618,6 +1623,50 @@ mod tests {
                     assert!((c - g).abs() < 1e-3, "GPU MoE verify row {i} mismatch: cpu={c} gpu={g}");
                 }
             }
+
+            // Model larger than VRAM: shrink the budget until only some experts (and then none)
+            // are resident. The resident graph must stay on and split the MoE layer.
+            let mut seen_partial = false;
+            let mut seen_none = false;
+            for kib in (8..64usize).rev() {
+                if seen_partial && seen_none {
+                    break;
+                }
+                let small = TieredBudget { vram_bytes: (kib * 1024) as u64, ..budget };
+                let Ok(mut g2) = WgpuBackend::load(&path, small, None) else { continue };
+                let Some(dec) = g2.decoder.as_ref() else { continue };
+                let (n_split, min_hot) = dec.moe_split_stats();
+                if n_split == 0 || (min_hot > 0 && seen_partial) || (min_hot == 0 && seen_none) {
+                    continue;
+                }
+                assert!(g2.accel.enabled, "self-check must pass with a split MoE layer");
+                let seq = 10 + kib as u64;
+                let item = |tokens: Vec<u32>, start_pos: usize| ForwardItem {
+                    seq,
+                    tokens,
+                    start_pos,
+                    block_table: vec![],
+                    need_logits: true,
+                    embed_overrides: vec![],
+                };
+                let c = cpu.forward(&[item(prompt.clone(), 0)]).unwrap();
+                let g = g2.forward(&[item(prompt.clone(), 0)]).unwrap();
+                for (a, b) in c[0].iter().zip(&g[0]) {
+                    assert!((a - b).abs() < 1e-3, "split MoE (hot={min_hot}) prefill: cpu={a} gpu={b}");
+                }
+                for (pos, tok) in (prompt.len()..).zip([3u32, 9, 14]) {
+                    let c = cpu.forward(&[item(vec![tok], pos)]).unwrap();
+                    let g = g2.forward(&[item(vec![tok], pos)]).unwrap();
+                    for (a, b) in c[0].iter().zip(&g[0]) {
+                        assert!((a - b).abs() < 1e-3, "split MoE (hot={min_hot}) decode {pos}: cpu={a} gpu={b}");
+                    }
+                }
+                assert!(g2.resident_decode_active(), "split MoE must keep the resident graph");
+                seen_partial |= min_hot > 0;
+                seen_none |= min_hot == 0;
+            }
+            assert!(seen_partial, "no budget produced a partially resident MoE layer");
+            assert!(seen_none, "no budget produced a MoE layer with all experts on the CPU");
         }
 
         std::fs::remove_dir_all(&dir).ok();

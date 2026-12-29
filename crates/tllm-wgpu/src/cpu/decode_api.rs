@@ -421,6 +421,46 @@ impl CpuGgufBackend {
         }
     }
 
+    /// Routed experts of MoE layer `il` that are not resident in VRAM, computed on the CPU for
+    /// the resident GPU graph's split MoE segment (Strata stream mode / LocalMaxxer relay):
+    /// `inp` is the layer's normed FFN input `[m, hidden]`, `assigns` are `(row, expert, weight)`.
+    /// Each expert is loaded once for all rows routed to it. Returns the weighted sum `[m, hidden]`.
+    pub(crate) fn decode_moe_cold_experts(
+        &self,
+        il: usize,
+        inp: &[f32],
+        m: usize,
+        assigns: &[(usize, usize, f32)],
+    ) -> Result<Vec<f32>> {
+        let h = self.cfg.hidden;
+        let mut out = vec![0.0f32; m * h];
+        let FfnProj::Moe { gate_exps: Some(ge), up_exps, down_exps, .. } = &self.layers[il].ffn else {
+            bail!("layer {il} is not a gated MoE layer");
+        };
+        let accel = &CpuOnlyAccel;
+        let mut by_exp: std::collections::BTreeMap<usize, Vec<(usize, f32)>> = std::collections::BTreeMap::new();
+        for &(r, e, w) in assigns {
+            by_exp.entry(e).or_default().push((r, w));
+        }
+        for (exp_id, rows) in by_exp {
+            let g_m = rows.len();
+            let mut gx = Vec::with_capacity(g_m * h);
+            for &(r, _) in &rows {
+                gx.extend_from_slice(&inp[r * h..(r + 1) * h]);
+            }
+            let u = up_exps.matmul_expert(&self.gguf, accel, &self.expert_lru, exp_id, &gx, g_m, self.n_threads)?;
+            let g = ge.matmul_expert(&self.gguf, accel, &self.expert_lru, exp_id, &gx, g_m, self.n_threads)?;
+            let mid = self.apply_gated_act(accel, &g, &u)?;
+            let d = down_exps.matmul_expert(&self.gguf, accel, &self.expert_lru, exp_id, &mid, g_m, self.n_threads)?;
+            for (gi, &(r, w)) in rows.iter().enumerate() {
+                for (o, &dv) in out[r * h..(r + 1) * h].iter_mut().zip(&d[gi * h..(gi + 1) * h]) {
+                    *o += w * dv;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Gather raw (un-normalized) target token embeddings for `tokens` (used by DFlash-2 draft).
     pub(crate) fn gather_raw_embeddings(&self, tokens: &[u32]) -> Result<Vec<f32>> {
         let h = self.cfg.hidden;

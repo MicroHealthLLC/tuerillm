@@ -904,6 +904,10 @@ struct Scratch {
     moe_fm: wgpu::Buffer,
     moe_fd: wgpu::Buffer,
     moe_shared_fo: wgpu::Buffer,
+    /// CPU-computed non-resident expert output `[m, hidden]` of a split MoE layer.
+    moe_cold: wgpu::Buffer,
+    /// Split-MoE readback: route `[m * top_k * 2]` then layer input `[m, hidden]`.
+    staging_seg: wgpu::Buffer,
     // Final norm / LM head scratch
     xf_in: wgpu::Buffer,
     xf: wgpu::Buffer,
@@ -998,6 +1002,8 @@ impl Scratch {
             moe_fm: scratch_buf(device, "moe_fm", moe_sz(moe_slots * moe_inter)),
             moe_fd: scratch_buf(device, "moe_fd", moe_sz(moe_slots * h)),
             moe_shared_fo: scratch_buf(device, "moe_shared_fo", moe_sz(m * h)),
+            moe_cold: scratch_buf(device, "moe_cold", moe_sz(m * h)),
+            staging_seg: staging_buf(device, "staging_seg", moe_sz(moe_slots * 2 + m * h)),
             xf_in: scratch_buf(device, "xf_in", lr * h),
             xf: scratch_buf(device, "xf", lr * h),
             xf_one: scratch_buf(device, "xf_one", h),
@@ -1035,6 +1041,8 @@ pub(crate) struct GpuDecoder {
     has_shortconv: bool,
     /// Per-layer DeltaNet geometry (empty when the model has no DeltaNet layers).
     dn_dims: Vec<Option<DnDims>>,
+    /// Per layer: number of VRAM-resident routed experts when the layer splits, else `usize::MAX`.
+    moe_hot: Vec<usize>,
     max_kv: usize,
     kv_out_per_tok: usize,
     max_tokens: usize,
@@ -1073,7 +1081,8 @@ struct Rec<'a> {
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
     params: &'a wgpu::Buffer,
-    pass: wgpu::ComputePass<'a>,
+    /// `None` only while a split MoE segment is being read back.
+    pass: Option<wgpu::ComputePass<'static>>,
     slot: usize,
     max_wg: u32,
 }
@@ -1118,9 +1127,10 @@ impl<'a> Rec<'a> {
             entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: b });
         }
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries });
-        self.pass.set_pipeline(pipeline);
-        self.pass.set_bind_group(0, &bg, &[]);
-        self.pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+        let pass = self.pass.as_mut().context("compute pass closed")?;
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups(groups.0, groups.1, groups.2);
         Ok(())
     }
 
@@ -1148,7 +1158,6 @@ impl GpuDecoder {
         let desc = inner.decode_desc()?;
         let device = &accel.device;
         let mut dense_names: Vec<&str> = vec![desc.lm_head.as_str()];
-        let mut moe_banks: Vec<(&str, usize)> = Vec::new();
         for l in &desc.layers {
             match &l.mixer {
                 DecodeMixer::Attention { wq, wk, wv, wo, w_attn_gate, .. } => {
@@ -1168,11 +1177,8 @@ impl GpuDecoder {
                 DecodeFfn::Dense { gate, up, down, .. } => {
                     dense_names.extend([gate.as_str(), up.as_str(), down.as_str()]);
                 }
-                DecodeFfn::Moe { router, n_experts, gate_exps, up_exps, down_exps, shared, .. } => {
+                DecodeFfn::Moe { router, shared, .. } => {
                     dense_names.push(router.as_str());
-                    moe_banks.push((gate_exps.as_str(), *n_experts));
-                    moe_banks.push((up_exps.as_str(), *n_experts));
-                    moe_banks.push((down_exps.as_str(), *n_experts));
                     if let Some((sg, su, sd, _)) = shared {
                         dense_names.extend([sg.as_str(), su.as_str(), sd.as_str()]);
                     }
@@ -1191,27 +1197,38 @@ impl GpuDecoder {
                 return None;
             }
         }
-        for (bank_name, n_exp) in &moe_banks {
-            let Some(bank) = accel.expert_banks.get(*bank_name) else {
-                tracing::info!(tensor = %bank_name, "resident GPU MoE graph disabled: expert bank not in VRAM");
-                return None;
-            };
-            // Resident single-command-buffer MoE requires all experts in one contiguous GPU buffer.
-            if bank.n_vram_experts < *n_exp || bank.chunks.len() != 1 {
-                tracing::info!(
-                    tensor = %bank_name,
-                    vram_exps = bank.n_vram_experts,
-                    total_exps = *n_exp,
-                    chunks = bank.chunks.len(),
-                    "resident GPU MoE graph disabled: using grouped per-op GPU/CPU path"
-                );
-                return None;
-            }
-            accel.pipelines.moe.mul_mat_id_pipeline(bank.ty)?;
-            if !check_kquant_align(bank.ty, bank.n_in) {
-                return None;
-            }
-        }
+        // Experts `0..moe_hot[il]` of each MoE layer run inside the GPU graph; when a layer's
+        // banks do not hold every expert (model larger than VRAM), the graph splits there
+        // (Strata stream mode / LocalMaxxer macOS relay): it reads back only the routing and the
+        // layer input, the CPU computes the non-resident experts, and the GPU continues.
+        let moe_hot: Vec<usize> = desc
+            .layers
+            .iter()
+            .map(|l| {
+                let DecodeFfn::Moe { gate_exps, up_exps, down_exps, n_experts, .. } = &l.ffn else {
+                    return usize::MAX;
+                };
+                let mut hot = *n_experts;
+                for name in [gate_exps, up_exps, down_exps] {
+                    hot = match accel.expert_banks.get(name.as_str()) {
+                        Some(b)
+                            if b.chunks.len() == 1
+                                && accel.pipelines.moe.mul_mat_id_pipeline(b.ty).is_some()
+                                && check_kquant_align(b.ty, b.n_in) =>
+                        {
+                            hot.min(b.n_vram_experts)
+                        }
+                        _ => 0,
+                    };
+                }
+                if hot >= *n_experts {
+                    usize::MAX
+                } else {
+                    tracing::info!(resident = hot, total = n_experts, "MoE layer split: non-resident experts on CPU");
+                    hot
+                }
+            })
+            .collect();
         let hd = desc.head_dim;
         let kv_dims: Vec<usize> = inner.decode_kv_dims().to_vec();
         let dn_dims: Vec<Option<DnDims>> = desc
@@ -1329,6 +1346,7 @@ impl GpuDecoder {
             conv_total_floats,
             has_shortconv,
             dn_dims: if has_deltanet { dn_dims } else { Vec::new() },
+            moe_hot,
             max_kv,
             kv_out_per_tok,
             max_tokens,
@@ -1380,6 +1398,12 @@ impl GpuDecoder {
             Some(dn) => dn.hist.len() >= start_pos,
             None => start_pos == 0,
         }
+    }
+
+    /// `(split MoE layers, smallest resident expert count among them)`.
+    pub(crate) fn moe_split_stats(&self) -> (usize, usize) {
+        let split: Vec<usize> = self.moe_hot.iter().copied().filter(|&h| h != usize::MAX).collect();
+        (split.len(), split.iter().copied().min().unwrap_or(usize::MAX))
     }
 
     /// Whether this graph keeps recurrent state the host cannot reproduce (DeltaNet).
@@ -1727,11 +1751,10 @@ impl GpuDecoder {
             }
         }
         {
-            let pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("gpu_forward"),
-                timestamp_writes: None,
-            });
-            let mut r = Rec { device, queue, params: &self.params, pass, slot: 0, max_wg };
+            let pass = enc
+                .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gpu_forward"), timestamp_writes: None })
+                .forget_lifetime();
+            let mut r = Rec { device, queue, params: &self.params, pass: Some(pass), slot: 0, max_wg };
             let pl = &accel.pipelines;
 
             let rms = |r: &mut Rec,
@@ -2186,55 +2209,121 @@ impl GpuDecoder {
                             bytemuck::bytes_of(&r_prm),
                             (m as u32, 1, 1),
                         )?;
-                        // 3. Pack gate/up job table on GPU & run single-dispatch MUL_MAT_ID for gate + up
-                        let pj0 = MoePackJobsParams { n_tokens: m as u32, top_k: *top_k as u32, mode: 0, _p: 0 };
-                        r.dispatch(
-                            &pl.moe.pack_jobs,
-                            &pl.moe.layout_ro_rw,
-                            &[&s.moe_route, &s.moe_jobs],
-                            bytemuck::bytes_of(&pj0),
-                            ((n_slots as u32).div_ceil(64), 1, 1),
-                        )?;
-                        mul_mat_id(&mut r, gate_exps, &s.xn, &s.moe_jobs, &s.moe_fg, n_slots)?;
-                        mul_mat_id(&mut r, up_exps, &s.xn, &s.moe_jobs, &s.moe_fu, n_slots)?;
-                        // 4. Fused gated activation over all n_slots * expert_inter elements
-                        let act_len = n_slots * *expert_inter;
-                        let g = r.elem_groups(act_len);
-                        let aprm = ElemParams { len: act_len as u32, wg_x: g.0, _p1: 0, _p2: 0 };
+                        // Split layer: experts >= `hot` are not in VRAM. End this segment, read back
+                        // the routing and the layer input, compute those experts on the CPU, and
+                        // continue with them masked out (weight 0, remapped to resident expert 0).
+                        let hot = self.moe_hot[il];
+                        let mut has_cold = false;
+                        if hot != usize::MAX {
+                            r.pass = None;
+                            let route_bytes = (n_slots * 2 * 4) as u64;
+                            let xn_bytes = (m * hidden * 4) as u64;
+                            enc.copy_buffer_to_buffer(&s.moe_route, 0, &s.staging_seg, 0, route_bytes);
+                            enc.copy_buffer_to_buffer(&s.xn, 0, &s.staging_seg, route_bytes, xn_bytes);
+                            let done = std::mem::replace(
+                                &mut enc,
+                                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                    label: Some("gpu_forward_seg"),
+                                }),
+                            );
+                            queue.submit(Some(done.finish()));
+                            let slice = s.staging_seg.slice(..route_bytes + xn_bytes);
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            slice.map_async(wgpu::MapMode::Read, move |res| {
+                                let _ = tx.send(res);
+                            });
+                            device.poll(wgpu::Maintain::Wait);
+                            rx.recv().context("wgpu map channel closed")?.context("mapping split-MoE readback")?;
+                            let (mut route, xn_host): (Vec<u32>, Vec<f32>) = {
+                                let mapped = slice.get_mapped_range();
+                                let words: &[u32] = bytemuck::cast_slice(&mapped);
+                                (
+                                    words[..n_slots * 2].to_vec(),
+                                    words[n_slots * 2..].iter().map(|&w| f32::from_bits(w)).collect(),
+                                )
+                            };
+                            s.staging_seg.unmap();
+                            let mut cold = Vec::new();
+                            for slot in 0..n_slots {
+                                let e = route[slot * 2] as usize;
+                                if e >= hot {
+                                    cold.push((slot / *top_k, e, f32::from_bits(route[slot * 2 + 1])));
+                                    route[slot * 2] = 0;
+                                    route[slot * 2 + 1] = 0f32.to_bits();
+                                }
+                            }
+                            if !cold.is_empty() {
+                                let cold_out = inner.decode_moe_cold_experts(il, &xn_host, m, &cold)?;
+                                if hot == 0 {
+                                    queue.write_buffer(&s.fo, 0, bytemuck::cast_slice(&cold_out));
+                                } else {
+                                    queue.write_buffer(&s.moe_cold, 0, bytemuck::cast_slice(&cold_out));
+                                    has_cold = true;
+                                }
+                            }
+                            queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&route));
+                            r.pass = Some(
+                                enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("gpu_forward_seg"),
+                                    timestamp_writes: None,
+                                })
+                                .forget_lifetime(),
+                            );
+                        }
                         let pipe = if d.gelu { &pl.gelu_mul } else { &pl.silu_mul };
-                        r.dispatch(
-                            pipe,
-                            &pl.layout_ro_ro_rw,
-                            &[&s.moe_fg, &s.moe_fu, &s.moe_fm],
-                            bytemuck::bytes_of(&aprm),
-                            (g.0, g.1, 1),
-                        )?;
-                        // 5. Pack down job table & run single-dispatch MUL_MAT_ID for down
-                        let pj1 = MoePackJobsParams { n_tokens: m as u32, top_k: *top_k as u32, mode: 1, _p: 0 };
-                        r.dispatch(
-                            &pl.moe.pack_jobs,
-                            &pl.moe.layout_ro_rw,
-                            &[&s.moe_route, &s.moe_jobs],
-                            bytemuck::bytes_of(&pj1),
-                            ((n_slots as u32).div_ceil(64), 1, 1),
-                        )?;
-                        mul_mat_id(&mut r, down_exps, &s.moe_fm, &s.moe_jobs, &s.moe_fd, n_slots)?;
-                        // 6. Weighted combine over top_k into `s.fo`
-                        let comb_len = m * hidden;
-                        let cg = r.elem_groups(comb_len);
-                        let cprm = MoeCombineParams {
-                            n_tokens: m as u32,
-                            hidden: hidden as u32,
-                            top_k: *top_k as u32,
-                            wg_x: cg.0,
-                        };
-                        r.dispatch(
-                            &pl.moe.combine,
-                            &pl.layout_ro_ro_rw,
-                            &[&s.moe_fd, &s.moe_route, &s.fo],
-                            bytemuck::bytes_of(&cprm),
-                            (cg.0, cg.1, 1),
-                        )?;
+                        if hot != 0 {
+                            // 3. Pack gate/up job table on GPU & run single-dispatch MUL_MAT_ID for gate + up
+                            let pj0 = MoePackJobsParams { n_tokens: m as u32, top_k: *top_k as u32, mode: 0, _p: 0 };
+                            r.dispatch(
+                                &pl.moe.pack_jobs,
+                                &pl.moe.layout_ro_rw,
+                                &[&s.moe_route, &s.moe_jobs],
+                                bytemuck::bytes_of(&pj0),
+                                ((n_slots as u32).div_ceil(64), 1, 1),
+                            )?;
+                            mul_mat_id(&mut r, gate_exps, &s.xn, &s.moe_jobs, &s.moe_fg, n_slots)?;
+                            mul_mat_id(&mut r, up_exps, &s.xn, &s.moe_jobs, &s.moe_fu, n_slots)?;
+                            // 4. Fused gated activation over all n_slots * expert_inter elements
+                            let act_len = n_slots * *expert_inter;
+                            let g = r.elem_groups(act_len);
+                            let aprm = ElemParams { len: act_len as u32, wg_x: g.0, _p1: 0, _p2: 0 };
+                            r.dispatch(
+                                pipe,
+                                &pl.layout_ro_ro_rw,
+                                &[&s.moe_fg, &s.moe_fu, &s.moe_fm],
+                                bytemuck::bytes_of(&aprm),
+                                (g.0, g.1, 1),
+                            )?;
+                            // 5. Pack down job table & run single-dispatch MUL_MAT_ID for down
+                            let pj1 = MoePackJobsParams { n_tokens: m as u32, top_k: *top_k as u32, mode: 1, _p: 0 };
+                            r.dispatch(
+                                &pl.moe.pack_jobs,
+                                &pl.moe.layout_ro_rw,
+                                &[&s.moe_route, &s.moe_jobs],
+                                bytemuck::bytes_of(&pj1),
+                                ((n_slots as u32).div_ceil(64), 1, 1),
+                            )?;
+                            mul_mat_id(&mut r, down_exps, &s.moe_fm, &s.moe_jobs, &s.moe_fd, n_slots)?;
+                            // 6. Weighted combine over top_k into `s.fo`
+                            let comb_len = m * hidden;
+                            let cg = r.elem_groups(comb_len);
+                            let cprm = MoeCombineParams {
+                                n_tokens: m as u32,
+                                hidden: hidden as u32,
+                                top_k: *top_k as u32,
+                                wg_x: cg.0,
+                            };
+                            r.dispatch(
+                                &pl.moe.combine,
+                                &pl.layout_ro_ro_rw,
+                                &[&s.moe_fd, &s.moe_route, &s.fo],
+                                bytemuck::bytes_of(&cprm),
+                                (cg.0, cg.1, 1),
+                            )?;
+                            if has_cold {
+                                add(&mut r, &s.fo, &s.moe_cold, m * hidden)?;
+                            }
+                        }
                         // 7. Optional shared expert added into `s.fo`
                         if let Some((sg, su, sd, s_inter)) = shared {
                             matmul(&mut r, sg, &s.xn, &s.fg, hidden, *s_inter, m)?;
