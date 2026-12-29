@@ -259,10 +259,14 @@ pub struct NcHcWrite {
 
 /// Dynamic shared memory of `gemm_bf16_pipe_f32`: 3 stages x (128 + 128) rows x 80 B.
 const GEMM_PIPE_SMEM: u32 = 3 * 256 * 80;
+/// Dynamic shared memory of `gemm_bf16_pipe256_f32`: 3 stages x (128 + 256) rows x 80 B.
+const GEMM_PIPE256_SMEM: u32 = 3 * 384 * 80;
 
 /// Kernels of the large-`m` dequantize-to-bf16 + tensor-core GEMM path (`gemm_pipe.rs`).
 struct GemmPipeFns {
     gemm: CudaFunction,
+    /// 128x256 CTA tile variant (`TLLM_GEMM_PIPE256=0` disables).
+    gemm256: Option<CudaFunction>,
     cvt: CudaFunction,
     deq_q4k: CudaFunction,
     deq_q6k: CudaFunction,
@@ -513,8 +517,20 @@ impl Kernels {
                     GEMM_PIPE_SMEM as i32,
                 )
                 .ok()?;
+                let gemm256 = if std::env::var("TLLM_GEMM_PIPE256").is_ok_and(|v| v == "0") {
+                    None
+                } else {
+                    m.load_function("gemm_bf16_pipe256_f32").ok().filter(|f| {
+                        f.set_attribute(
+                            cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            GEMM_PIPE256_SMEM as i32,
+                        )
+                        .is_ok()
+                    })
+                };
                 Some(GemmPipeFns {
                     gemm,
+                    gemm256,
                     cvt: m.load_function("cvt_f32_bf16_f32").ok()?,
                     deq_q4k: m.load_function("dequant_q4_k_bf16_f32").ok()?,
                     deq_q6k: m.load_function("dequant_q6_k_bf16_f32").ok()?,
@@ -2838,6 +2854,18 @@ impl Kernels {
         unsafe {
             lb.launch(LaunchConfig { grid_dim: (n_x.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
         }?;
+        if let Some(g256) = p.gemm256.as_ref().filter(|_| n_out >= 256) {
+            let mut lb = self.stream.launch_builder(g256);
+            lb.arg(y).arg(xs).arg(ws).arg(&m).arg(&n_in).arg(&n_out);
+            unsafe {
+                lb.launch(LaunchConfig {
+                    grid_dim: (m.div_ceil(128), n_out.div_ceil(256), 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: GEMM_PIPE256_SMEM,
+                })
+            }?;
+            return Ok(());
+        }
         let mut lb = self.stream.launch_builder(&p.gemm);
         lb.arg(y).arg(xs).arg(ws).arg(&m).arg(&n_in).arg(&n_out);
         unsafe {

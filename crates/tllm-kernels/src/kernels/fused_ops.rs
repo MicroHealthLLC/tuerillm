@@ -995,8 +995,13 @@ pub unsafe extern "ptx-kernel" fn gated_mlp_split_quant_q8_f32(
     let col = blk * 32 + lane as usize;
     let iu = inter as usize;
     let base = row * (2 * iu);
-    let g = *gate_up.add(base + col);
-    let u = *gate_up.add(base + iu + col);
+    let mut g = *gate_up.add(base + col);
+    let mut u = *gate_up.add(base + iu + col);
+    if act_kind == 3 {
+        // Clamped SwiGLU (Ripple): `silu(min(g, c)) * clamp(u, -c, c)`.
+        g = g.min(clamp);
+        u = u.max(-clamp).min(clamp);
+    }
     let ag = match act_kind {
         1 => math::gelu_tanh_one(g),
         2 => math::squared_relu_clamped_one(g, clamp),
@@ -1011,7 +1016,7 @@ pub unsafe extern "ptx-kernel" fn gated_mlp_split_quant_q8_f32(
 
 /// Fused gated-MLP activation on concatenated `[gate; up]` rows (`gate_up: [m, 2 * inter] -> out: [m, inter]`):
 /// `out[r, c] = act(gate_up[r, c]) * gate_up[r, inter + c]`, where `act_kind`:
-/// `0 = silu`, `1 = gelu_tanh`, `2 = sqrelu` (with optional `clamp > 0`).
+/// `0 = silu`, `1 = gelu_tanh`, `2 = sqrelu` (with optional `clamp > 0`), `3 = silu` with Ripple's clamp (`gate <= clamp`, `|up| <= clamp`).
 /// Launch `grid(m * inter)`.
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn gated_mlp_split_f32(
@@ -1031,8 +1036,12 @@ pub unsafe extern "ptx-kernel" fn gated_mlp_split_f32(
     let c = (idx % inter) as usize;
     let iu = inter as usize;
     let base = r * (2 * iu);
-    let g = *gate_up.add(base + c);
-    let u = *gate_up.add(base + iu + c);
+    let mut g = *gate_up.add(base + c);
+    let mut u = *gate_up.add(base + iu + c);
+    if act_kind == 3 {
+        g = g.min(clamp);
+        u = u.max(-clamp).min(clamp);
+    }
     let ag = match act_kind {
         1 => math::gelu_tanh_one(g),
         2 => math::squared_relu_clamped_one(g, clamp),

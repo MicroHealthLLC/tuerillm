@@ -66,6 +66,8 @@ pub struct GlimMmvq {
     kq_mma: Option<Vec<cudarc::driver::CudaFunction>>,
     /// Shared partials scratch (16 MiB): used sequentially by `sk` and `df_attn` on the same stream.
     part: Option<CudaSlice<f32>>,
+    /// Fragment-ordered activation scratch for the `_rp` int8 tensor-core GEMVs (`actq8_repack_mma_f32`).
+    xrp: std::sync::Mutex<Option<CudaSlice<u8>>>,
     min_m: u32,
     num_sms: u32,
 }
@@ -101,13 +103,20 @@ impl GlimMmvq {
         "gemv_q6_k_v2_m16_f32",
     ];
     /// `[nt1 (m <= 8), nt2 (m <= 16), nt4 (m <= 32)]` (`crates/tllm-kernels/src/kernels/gemv_kq_mma.rs`).
-    pub const KQ_MMA_NAMES: [&'static str; 6] = [
+    /// Scratch for 32 repacked `ActQ8` rows of up to `n_in = 40960`.
+    const XRP_BYTES: usize = 32 * (40960 / 32) * 40;
+    pub const KQ_MMA_NAMES: [&'static str; 11] = [
         "gemv_q4_k_mma_nt1_f32",
         "gemv_q4_k_mma_nt2_f32",
         "gemv_q4_k_mma_nt4_f32",
         "gemv_q6_k_mma_nt1_f32",
         "gemv_q6_k_mma_nt2_f32",
         "gemv_q6_k_mma_nt4_f32",
+        "gemv_q4_k_mma_rp_nt2_f32",
+        "gemv_q4_k_mma_rp_nt4_f32",
+        "gemv_q6_k_mma_rp_nt2_f32",
+        "gemv_q6_k_mma_rp_nt4_f32",
+        "actq8_repack_mma_f32",
     ];
     const DF_ATTN_NAMES: [&'static str; 2] = ["dflash_attn_g4_hd128_f32", "dflash_attn_reduce_f32"];
     const DF_ATTN16_NAMES: [&'static str; 2] = ["dflash_attn16_g4_hd128_f32", "dflash_attn16_reduce_f32"];
@@ -233,7 +242,27 @@ impl GlimMmvq {
             .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
             .map(|v| v as u32)
             .unwrap_or(64);
-        Ok(Some(Self { fns, sk, df_attn, df_attn16, fused, kq, kq2, kq_mma, part, min_m, num_sms }))
+        let xrp = if kq_mma.is_some() {
+            let b = ctx.default_stream().alloc_zeros::<u8>(Self::XRP_BYTES)?;
+            ctx.default_stream().synchronize()?;
+            Some(b)
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            fns,
+            sk,
+            df_attn,
+            df_attn16,
+            fused,
+            kq,
+            kq2,
+            kq_mma,
+            part,
+            xrp: std::sync::Mutex::new(xrp),
+            min_m,
+            num_sms,
+        }))
     }
 
     /// True when the tensor-core split-K kernels are loaded.
@@ -812,10 +841,33 @@ impl GlimMmvq {
                 } else {
                     2
                 };
+            // m > 8: the activations are first re-laid out in fragment order (`actq8_repack_mma_f32`) so every
+            // B-fragment / epilogue load of a warp is a few contiguous lines instead of 8..16 scattered ones.
+            static RP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let nt = if m <= 16 { 2u32 } else { 4 };
+            let rp_need = nblk * nt as usize * 8 * 40;
+            let mut guard = self.xrp.lock().map_err(|_| anyhow::anyhow!("xrp lock poisoned"))?;
+            let rp_on = m > 8 && *RP.get_or_init(|| std::env::var("TLLM_GLIM_KQ_RP").map(|s| s != "0").unwrap_or(true));
+            let rp_buf = if rp_on { guard.as_mut().filter(|b| b.len() >= rp_need) } else { None };
+            let (xin, v): (&CudaSlice<u8>, usize) = if let Some(buf) = rp_buf {
+                let nb = nblk as u32;
+                let mode = u32::from(ty != tllm_gguf::GgmlType::Q4K);
+                let rcfg = LaunchConfig {
+                    grid_dim: ((nb * nt * 32).div_ceil(128).max(1), 1, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut rb = stream.launch_builder(&mma[10]);
+                rb.arg(&mut *buf).arg(x_act).arg(&m).arg(&nb).arg(&nt).arg(&mode);
+                unsafe { rb.launch(rcfg) }?;
+                (&*buf, 6 + if ty == tllm_gguf::GgmlType::Q4K { 0 } else { 2 } + usize::from(m > 16))
+            } else {
+                (x_act, v)
+            };
             let cfg =
                 LaunchConfig { grid_dim: (n_out.div_ceil(16), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
             let mut lb = stream.launch_builder(&mma[v]);
-            lb.arg(y).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out);
+            lb.arg(y).arg(w).arg(xin).arg(&m).arg(&n_in).arg(&n_out);
             unsafe { lb.launch(cfg) }?;
             return Ok(true);
         }
@@ -2110,18 +2162,14 @@ impl PhaseCtx<'_> {
         match &lw.ffn {
             GlimmerFfn::Fused(w_gu) => {
                 qmm(k, self.mv, w_gu, &mut b.gate_up, &b.normed, act_h, m)?;
-                if c.swiglu_clamp > 0.0 {
-                    // Ripple clamps `gate <= c` and `-c <= up <= c`. The fused `[gate | up]` rows are clamped with
-                    // one flat `[-c, c]` pass: the extra lower bound on `gate` only changes `silu(gate)` for
-                    // gate < -c (|silu| <= c * sigmoid(-c) ~ 4e-8 at c = 20), far below bf16 resolution.
-                    k.clamp(&mut b.gate_up, -c.swiglu_clamp, c.swiglu_clamp, m * 2 * self.nff_sh as u32)?;
-                }
+                // Ripple clamps `gate <= c` and `-c <= up <= c`: fused into the activation kernel (`act_kind` 3).
+                let (act_kind, clamp) = if c.swiglu_clamp > 0.0 { (3, c.swiglu_clamp) } else { (0, 0.0) };
                 if down_uses_q8 {
-                    k.gated_mlp_split_quant_q8(&mut b.x_act, None, &b.gate_up, m, self.nff_sh as u32, 0, 0.0)?;
+                    k.gated_mlp_split_quant_q8(&mut b.x_act, None, &b.gate_up, m, self.nff_sh as u32, act_kind, clamp)?;
                     qmm(k, self.mv, &lw.ffn_down, down_part, &b.gatef, Some(&b.x_act), m)?;
                     return Ok(());
                 }
-                k.gated_mlp_split(&mut b.gatef, &b.gate_up, m, self.nff_sh as u32, 0, 0.0)?;
+                k.gated_mlp_split(&mut b.gatef, &b.gate_up, m, self.nff_sh as u32, act_kind, clamp)?;
             }
             GlimmerFfn::Split { gate: wg, up: wu } => {
                 qmm(k, self.mv, wg, &mut b.gatef, &b.normed, act_h, m)?;

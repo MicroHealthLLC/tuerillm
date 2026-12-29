@@ -119,13 +119,21 @@ unsafe fn load_sb(w0: *const u8, w1: *const u8, sb: usize, t: usize) -> Sb {
 }
 
 #[inline(always)]
-unsafe fn q4_k_mma<const NT: usize>(y: *mut f32, w: *const u8, x_act: *const u8, m: u32, n_in: u32, n_out: u32) {
+unsafe fn q4_k_mma<const NT: usize, const RP: bool>(
+    y: *mut f32,
+    w: *const u8,
+    x_act: *const u8,
+    m: u32,
+    n_in: u32,
+    n_out: u32,
+) {
     let tid = _thread_idx_x() as u32;
     let lane = tid & 31;
     let g = (lane >> 2) as usize;
     let t = (lane & 3) as usize;
-    let row_base = _block_idx_x() as u32 * 16;
     let wp = (tid >> 5) as usize;
+    let row_base = _block_idx_x() as u32 * 16;
+    let (sb0, stp) = (wp, 4usize);
     if row_base >= n_out {
         return;
     }
@@ -138,6 +146,7 @@ unsafe fn q4_k_mma<const NT: usize>(y: *mut f32, w: *const u8, x_act: *const u8,
     let w1 = w.add(r1 as usize * rb);
     let xstride = (n_in as usize >> 5) * 40;
     let mlast = m - 1;
+    let sbase = (n_in as usize >> 5) * NT * 256;
     // Per token tile: B-fragment row (`8j + g`) and the two epilogue tokens (`8j + 2t`, `8j + 2t + 1`).
     let mut xb = [x_act; NT];
     let mut xe0 = [x_act; NT];
@@ -148,10 +157,35 @@ unsafe fn q4_k_mma<const NT: usize>(y: *mut f32, w: *const u8, x_act: *const u8,
         xe1[j] = x_act.add((((8 * j + 2 * t + 1) as u32).min(mlast)) as usize * xstride);
     });
     let mut acc = [[0.0f32; 4]; NT];
-    let mut cur = load_sb(w0, w1, wp.min(nsb - 1), t);
-    let mut sb = wp;
+    let mut cur = load_sb(w0, w1, sb0.min(nsb - 1), t);
+    let mut sb = sb0;
+    // The activation fragments of sub-block `s + 1` are loaded while sub-block `s` is consumed (the loads are
+    // volatile asm, so program order is issue order): without this every sub-block pays one full L2 round trip.
+    let ldx = |sb: usize, sub: usize| -> ([[u32; 2]; NT], [[u32; 2]; NT], [[u32; 2]; NT]) {
+        let blk = (sb * 8 + sub) * 40;
+        let mut bq = [[0u32; 2]; NT];
+        let mut eq0 = [[0u32; 2]; NT];
+        let mut eq1 = [[0u32; 2]; NT];
+        if RP {
+            let bi = sb * 8 + sub;
+            unr!(j < NT => {
+                bq[j] = ld_v2(x_act.add((bi * NT + j) * 256 + lane as usize * 8));
+                let e = ld_nc_v4_u32(x_act.add(sbase + (bi * NT + j) * 64 + 16 * t));
+                eq0[j] = [e[0], e[1]];
+                eq1[j] = [e[2], e[3]];
+            });
+        } else {
+            unr!(j < NT => {
+                bq[j] = ld_v2(xb[j].add(blk + 8 + 8 * t));
+                eq0[j] = ld_v2(xe0[j].add(blk));
+                eq1[j] = ld_v2(xe1[j].add(blk));
+            });
+        }
+        (bq, eq0, eq1)
+    };
+    let mut xc = ldx(sb0.min(nsb - 1), 0);
     while sb < nsb {
-        let nxt = if sb + 4 < nsb { load_sb(w0, w1, sb + 4, t) } else { cur };
+        let nxt = if sb + stp < nsb { load_sb(w0, w1, sb + stp, t) } else { cur };
         let (d0, dmin0) = f16x2(cur.hdr0[0]);
         let (d1, dmin1) = f16x2(cur.hdr1[0]);
         let s0 = [cur.hdr0[1], cur.hdr0[2], cur.hdr0[3]];
@@ -170,17 +204,14 @@ unsafe fn q4_k_mma<const NT: usize>(y: *mut f32, w: *const u8, x_act: *const u8,
                 let (sc1, mn1) = scale_min(&s1, sub);
                 let (dsc0, dmn0) = (d0 * sc0 as f32, dmin0 * mn0 as f32);
                 let (dsc1, dmn1) = (d1 * sc1 as f32, dmin1 * mn1 as f32);
-                let blk = (sb * 8 + sub) * 40;
-                // All activation loads of the sub-block are issued before any `mma` consumes them (the loads are
-                // volatile asm, so program order is issue order): their latencies overlap instead of chaining.
-                let mut bq = [[0u32; 2]; NT];
-                let mut eq0 = [[0u32; 2]; NT];
-                let mut eq1 = [[0u32; 2]; NT];
-                unr!(j < NT => {
-                    bq[j] = ld_v2(xb[j].add(blk + 8 + 8 * t));
-                    eq0[j] = ld_v2(xe0[j].add(blk));
-                    eq1[j] = ld_v2(xe1[j].add(blk));
-                });
+                let (bq, eq0, eq1) = xc;
+                xc = if sub < 7 {
+                    ldx(sb, sub + 1)
+                } else if sb + stp < nsb {
+                    ldx(sb + stp, 0)
+                } else {
+                    xc
+                };
                 unr!(j < NT => {
                     let (b, ea, eb) = (bq[j], eq0[j], eq1[j]);
                     let ci = mma_s8(a, b);
@@ -194,7 +225,7 @@ unsafe fn q4_k_mma<const NT: usize>(y: *mut f32, w: *const u8, x_act: *const u8,
             });
         });
         cur = nxt;
-        sb += 4;
+        sb += stp;
     }
     // Split-K across the CTA's 4 warps: warps 1..3 park their partials in shared memory, warp 0 sums and stores.
     let red = smem_f32();
@@ -310,13 +341,21 @@ unsafe fn load_sb6(w: *const u8, sb: usize, t: usize) -> Sb6 {
 }
 
 #[inline(always)]
-unsafe fn q6_k_mma<const NT: usize>(y: *mut f32, w: *const u8, x_act: *const u8, m: u32, n_in: u32, n_out: u32) {
+unsafe fn q6_k_mma<const NT: usize, const RP: bool>(
+    y: *mut f32,
+    w: *const u8,
+    x_act: *const u8,
+    m: u32,
+    n_in: u32,
+    n_out: u32,
+) {
     let tid = _thread_idx_x() as u32;
     let lane = tid & 31;
     let g = (lane >> 2) as usize;
     let t = (lane & 3) as usize;
-    let row_base = _block_idx_x() as u32 * 16;
     let wp = (tid >> 5) as usize;
+    let row_base = _block_idx_x() as u32 * 16;
+    let (sb0, stp) = (wp, 4usize);
     if row_base >= n_out {
         return;
     }
@@ -329,6 +368,7 @@ unsafe fn q6_k_mma<const NT: usize>(y: *mut f32, w: *const u8, x_act: *const u8,
     let w1 = w.add(r1 as usize * rb);
     let xstride = (n_in as usize >> 5) * 40;
     let mlast = m - 1;
+    let sbase = (n_in as usize >> 5) * NT * 256;
     let mut xb = [x_act; NT];
     let mut xe0 = [x_act; NT];
     let mut xe1 = [x_act; NT];
@@ -338,15 +378,36 @@ unsafe fn q6_k_mma<const NT: usize>(y: *mut f32, w: *const u8, x_act: *const u8,
         xe1[j] = x_act.add((((8 * j + 2 * t + 1) as u32).min(mlast)) as usize * xstride);
     });
     let mut acc = [[0.0f32; 4]; NT];
-    let c0 = wp.min(nsb - 1);
+    let c0 = sb0.min(nsb - 1);
     let mut cur = (load_sb6(w0, c0, t), load_sb6(w1, c0, t));
-    let mut sb = wp;
+    let mut sb = sb0;
+    // Activation fragments of step `s + 1` are loaded while step `s` is consumed (see `q4_k_mma`).
+    let ldx = |sb: usize, st: usize| -> ([[u32; 2]; NT], [[f32; 2]; NT]) {
+        let blk = (sb * 8 + st) * 40;
+        let mut bq = [[0u32; 2]; NT];
+        let mut dq = [[0.0f32; 2]; NT];
+        if RP {
+            let bi = sb * 8 + st;
+            unr!(j < NT => {
+                bq[j] = ld_v2(x_act.add((bi * NT + j) * 256 + lane as usize * 8));
+                let e = ld_nc_v4_u32(x_act.add(sbase + (bi * NT + j) * 64 + 16 * t));
+                dq[j] = [f32::from_bits(e[0]), f32::from_bits(e[2])];
+            });
+        } else {
+            unr!(j < NT => {
+                bq[j] = [ld_nc_u32(xb[j].add(blk + 8 + 4 * t)), ld_nc_u32(xb[j].add(blk + 24 + 4 * t))];
+                dq[j] = [ld_nc_f32(xe0[j].add(blk)), ld_nc_f32(xe1[j].add(blk))];
+            });
+        }
+        (bq, dq)
+    };
+    let mut xc = ldx(c0, 0);
     while sb < nsb {
-        let nxt = if sb + 4 < nsb { (load_sb6(w0, sb + 4, t), load_sb6(w1, sb + 4, t)) } else { cur };
+        let nxt = if sb + stp < nsb { (load_sb6(w0, sb + stp, t), load_sb6(w1, sb + stp, t)) } else { cur };
         let (s0, s1) = cur;
         unr!(n < 2 => {
             unr!(gg < 4 => {
-                let blk = (sb * 8 + 4 * n + gg) * 40;
+                let st = 4 * n + gg;
                 let jq = 2 * (gg & 1);
                 // A fragments of both k16 halves (h = 0 / 1) for both rows.
                 let a00 = q6_w4(s0.ql[n][jq], s0.qh[n][0], gg);
@@ -357,12 +418,14 @@ unsafe fn q6_k_mma<const NT: usize>(y: *mut f32, w: *const u8, x_act: *const u8,
                 let sc01 = q6_sc(&s0.sc, 8 * n + 2 * gg + 1);
                 let sc10 = q6_sc(&s1.sc, 8 * n + 2 * gg);
                 let sc11 = q6_sc(&s1.sc, 8 * n + 2 * gg + 1);
-                let mut bq = [[0u32; 2]; NT];
-                let mut dq = [[0.0f32; 2]; NT];
-                unr!(j < NT => {
-                    bq[j] = [ld_nc_u32(xb[j].add(blk + 8 + 4 * t)), ld_nc_u32(xb[j].add(blk + 24 + 4 * t))];
-                    dq[j] = [ld_nc_f32(xe0[j].add(blk)), ld_nc_f32(xe1[j].add(blk))];
-                });
+                let (bq, dq) = xc;
+                xc = if st < 7 {
+                    ldx(sb, st + 1)
+                } else if sb + stp < nsb {
+                    ldx(sb + stp, 0)
+                } else {
+                    xc
+                };
                 unr!(j < NT => {
                     let (b0, b1) = (bq[j][0], bq[j][1]);
                     let (dxa, dxb) = (dq[j][0], dq[j][1]);
@@ -380,7 +443,7 @@ unsafe fn q6_k_mma<const NT: usize>(y: *mut f32, w: *const u8, x_act: *const u8,
             });
         });
         cur = nxt;
-        sb += 4;
+        sb += stp;
     }
     // Split-K across the CTA's 4 warps: warps 1..3 park their partials in shared memory, warp 0 sums and stores.
     let red = smem_f32();
@@ -431,7 +494,7 @@ unsafe fn q6_k_mma<const NT: usize>(y: *mut f32, w: *const u8, x_act: *const u8,
 }
 
 macro_rules! mma_entry {
-    ($name:ident, $imp:ident, $nt:literal) => {
+    ($name:ident, $imp:ident, $nt:literal, $rt:literal) => {
         /// `Q4_K x ActQ8` int8 tensor-core GEMV for up to
         #[doc = concat!(stringify!($nt), " token tiles of 8 rows (see module docs).")]
         #[no_mangle]
@@ -443,14 +506,70 @@ macro_rules! mma_entry {
             n_in: u32,
             n_out: u32,
         ) {
-            $imp::<$nt>(y, w, x_act, m, n_in, n_out)
+            $imp::<$nt, $rt>(y, w, x_act, m, n_in, n_out)
         }
     };
 }
 
-mma_entry!(gemv_q4_k_mma_nt1_f32, q4_k_mma, 1);
-mma_entry!(gemv_q4_k_mma_nt2_f32, q4_k_mma, 2);
-mma_entry!(gemv_q4_k_mma_nt4_f32, q4_k_mma, 4);
-mma_entry!(gemv_q6_k_mma_nt1_f32, q6_k_mma, 1);
-mma_entry!(gemv_q6_k_mma_nt2_f32, q6_k_mma, 2);
-mma_entry!(gemv_q6_k_mma_nt4_f32, q6_k_mma, 4);
+mma_entry!(gemv_q4_k_mma_nt1_f32, q4_k_mma, 1, false);
+mma_entry!(gemv_q4_k_mma_nt2_f32, q4_k_mma, 2, false);
+mma_entry!(gemv_q4_k_mma_nt4_f32, q4_k_mma, 4, false);
+mma_entry!(gemv_q6_k_mma_nt1_f32, q6_k_mma, 1, false);
+mma_entry!(gemv_q6_k_mma_nt2_f32, q6_k_mma, 2, false);
+mma_entry!(gemv_q6_k_mma_nt4_f32, q6_k_mma, 4, false);
+// `_rp`: `x_act` is the fragment-ordered copy made by `actq8_repack_mma_f32` (see its docs).
+mma_entry!(gemv_q4_k_mma_rp_nt2_f32, q4_k_mma, 2, true);
+mma_entry!(gemv_q4_k_mma_rp_nt4_f32, q4_k_mma, 4, true);
+mma_entry!(gemv_q6_k_mma_rp_nt2_f32, q6_k_mma, 2, true);
+mma_entry!(gemv_q6_k_mma_rp_nt4_f32, q6_k_mma, 4, true);
+
+/// Re-lays out `m` `ActQ8` rows (`[m][nblk]` x 40 B) as the fragment-ordered buffer the `_rp` GEMVs read, for
+/// `nt` token tiles of 8 (tokens `>= m` become zero blocks). Per `(block, tile)`: a 256 B `qs` slab (token `g`
+/// at `32 g`, lane chunk `t` at `+ 8 t`; `mode 0` = `Q4_K` chunk `qs[8t..8t+8)`, `mode 1` = `Q6_K` chunk
+/// `qs[4t..4t+4) ++ qs[16+4t..16+4t+4)`) so one warp load covers 256 contiguous bytes, followed (after all
+/// `qs` slabs, at byte `nblk * nt * 256`) by a 64 B `{dx, sumq}` x 8 tokens slab.
+/// Launch `grid = ceil(nblk * nt * 32 / 128)`, `block = 128`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn actq8_repack_mma_f32(
+    dst: *mut u8,
+    src: *const u8,
+    m: u32,
+    nblk: u32,
+    nt: u32,
+    mode: u32,
+) {
+    let i = super::gid();
+    let total = nblk * nt * 32;
+    if i >= total {
+        return;
+    }
+    let t = (i & 3) as usize;
+    let g = ((i >> 2) & 7) as usize;
+    let bt = i >> 5;
+    // `nt` is a power of two (2 or 4): no division, which would drag in a panic call.
+    let tile = (bt & (nt - 1)) as usize;
+    let blk = (bt >> nt.trailing_zeros()) as usize;
+    let tok = tile * 8 + g;
+    let qd = dst.add((bt as usize) * 256 + g * 32 + t * 8) as *mut u32;
+    let (mut w0, mut w1, mut dx, mut sq) = (0u32, 0u32, 0u32, 0u32);
+    if (tok as u32) < m {
+        let b = src.add((tok * nblk as usize + blk) * 40);
+        let q = b.add(8) as *const u32;
+        if mode == 0 {
+            w0 = *q.add(2 * t);
+            w1 = *q.add(2 * t + 1);
+        } else {
+            w0 = *q.add(t);
+            w1 = *q.add(4 + t);
+        }
+        dx = *(b as *const u32);
+        sq = *(b as *const u32).add(1);
+    }
+    *qd = w0;
+    *qd.add(1) = w1;
+    if t == 0 {
+        let sd = dst.add(nblk as usize * nt as usize * 256 + bt as usize * 64 + g * 8) as *mut u32;
+        *sd = dx;
+        *sd.add(1) = sq;
+    }
+}

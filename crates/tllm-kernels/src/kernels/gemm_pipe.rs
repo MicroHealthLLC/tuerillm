@@ -31,6 +31,7 @@ core::arch::global_asm!(".extern .shared .align 128 .b8 tllm_pipe_smem[];");
 macro_rules! unr {
     ($i:ident < 2 => $body:block) => { unr!(@go $i, $body; 0 1) };
     ($i:ident < 4 => $body:block) => { unr!(@go $i, $body; 0 1 2 3) };
+    ($i:ident < 8 => $body:block) => { unr!(@go $i, $body; 0 1 2 3 4 5 6 7) };
     (@go $i:ident, $body:block; $($n:literal)*) => { $( { let $i: usize = $n; $body } )* };
 }
 
@@ -355,6 +356,131 @@ pub unsafe extern "ptx-kernel" fn gemm_bf16_pipe_f32(
         let r0 = bm + warp_m * 64 + im as u32 * 16 + g;
         unr!(jn < 4 => {
             let col = bn + warp_n * 32 + jn as u32 * 8 + 2 * t;
+            if col < n_out {
+                if r0 < m {
+                    st_v2_f32(y.add(r0 as usize * n_out as usize + col as usize), acc[im][jn][0], acc[im][jn][1]);
+                }
+                if r0 + 8 < m {
+                    st_v2_f32(y.add((r0 + 8) as usize * n_out as usize + col as usize), acc[im][jn][2], acc[im][jn][3]);
+                }
+            }
+        });
+    });
+}
+
+// ---- 128 x 256 x 32 variant: warp tile 64 x 64 (halves the shared-memory traffic per `mma` and the barriers per
+// `mma` vs the 64 x 32 warp tile above) ----
+
+const BN2: usize = 256;
+const STAGE2_B: usize = (BM + BN2) * ROW_B; // 30720
+
+#[inline(always)]
+unsafe fn load_stage2(
+    sbase: u32,
+    slot: usize,
+    a: *const u8,
+    w: *const u8,
+    m: u32,
+    k: u32,
+    n_out: u32,
+    bm: u32,
+    bn: u32,
+    kt: u32,
+    tid: u32,
+) {
+    let st = sbase + (slot * STAGE2_B) as u32;
+    let k0 = kt * BK as u32;
+    let mut i = 0u32;
+    while i < 6 {
+        let id = tid + i * 256; // 0..1536: 0..512 -> A (128 rows), 512..1536 -> B (256 rows)
+        let is_b = id >= 512;
+        let cid = if is_b { id - 512 } else { id };
+        let row = cid >> 2;
+        let ch = cid & 3;
+        let (base, rows_ok, grow) = if is_b { (w, bn + row < n_out, bn + row) } else { (a, bm + row < m, bm + row) };
+        let src =
+            if rows_ok { base.add((grow as usize * k as usize + k0 as usize + ch as usize * 8) * 2) } else { base };
+        let dst = st + if is_b { (BM * ROW_B) as u32 } else { 0 } + row * ROW_B as u32 + ch * 16;
+        cp_async16(dst, src, rows_ok);
+        i += 1;
+    }
+}
+
+/// Same contract as `gemm_bf16_pipe_f32` with CTA tile 128 x 256: `grid = (ceil(m / 128), ceil(n_out / 256))`,
+/// `block = 256` (8 warps 2 x 4, warp tile 64 x 64), dynamic shared memory `3 * 30720` bytes.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn gemm_bf16_pipe256_f32(
+    y: *mut f32,
+    a: *const u16,
+    w: *const u16,
+    m: u32,
+    k: u32,
+    n_out: u32,
+) {
+    let tid = _thread_idx_x() as u32;
+    let wid = tid >> 5;
+    let lane = tid & 31;
+    let warp_m = wid >> 2;
+    let warp_n = wid & 3; // 64 weight rows each
+    let bm = _block_idx_x() as u32 * BM as u32;
+    let bn = _block_idx_y() as u32 * BN2 as u32;
+    let sbase = smem_base();
+    let nk = k / BK as u32;
+    let a8 = a as *const u8;
+    let w8 = w as *const u8;
+
+    let mut acc = [[[0u32; 4]; 8]; 4];
+
+    let mut s = 0usize;
+    while s < STAGES - 1 {
+        if (s as u32) < nk {
+            load_stage2(sbase, s, a8, w8, m, k, n_out, bm, bn, s as u32, tid);
+        }
+        cp_async_commit();
+        s += 1;
+    }
+
+    let mi = lane >> 3;
+    let lr = lane & 7;
+    let a_off = ((warp_m * 64 + (mi & 1) * 8 + lr) as usize * ROW_B + (mi >> 1) as usize * 16) as u32;
+    let b_off = (BM * ROW_B + (warp_n * 64 + (mi >> 1) * 8 + lr) as usize * ROW_B + (mi & 1) as usize * 16) as u32;
+
+    let mut kt = 0u32;
+    while kt < nk {
+        cp_async_wait::<{ STAGES as u32 - 2 }>();
+        _syncthreads();
+        let nxt = kt + STAGES as u32 - 1;
+        if nxt < nk {
+            load_stage2(sbase, (nxt as usize) % STAGES, a8, w8, m, k, n_out, bm, bn, nxt, tid);
+        }
+        cp_async_commit();
+
+        let st = sbase + ((kt as usize % STAGES) * STAGE2_B) as u32;
+        unr!(ks < 2 => {
+            let koff = ks as u32 * 32;
+            let mut bf = [[0u32; 2]; 8];
+            unr!(jp < 4 => {
+                let r = ldsm_x4(st + b_off + jp as u32 * 16 * ROW_B as u32 + koff);
+                bf[2 * jp] = [r[0], r[1]];
+                bf[2 * jp + 1] = [r[2], r[3]];
+            });
+            unr!(im < 4 => {
+                let af = ldsm_x4(st + a_off + im as u32 * 16 * ROW_B as u32 + koff);
+                unr!(jn < 8 => {
+                    acc[im][jn] = mma_bf16(acc[im][jn], af, bf[jn]);
+                });
+            });
+        });
+        kt += 1;
+    }
+    cp_async_wait::<0>();
+
+    let g = lane >> 2;
+    let t = lane & 3;
+    unr!(im < 4 => {
+        let r0 = bm + warp_m * 64 + im as u32 * 16 + g;
+        unr!(jn < 8 => {
+            let col = bn + warp_n * 64 + jn as u32 * 8 + 2 * t;
             if col < n_out {
                 if r0 < m {
                     st_v2_f32(y.add(r0 as usize * n_out as usize + col as usize), acc[im][jn][0], acc[im][jn][1]);
