@@ -175,11 +175,15 @@ fn toggle_mode(c: &mut Config, cfg_path: &Path, session_mode: &mut Option<RunMod
 pub async fn run(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Result<()> {
     let cfg_path = resolve_cfg_path(explicit);
     let mut session_mode = mode_override;
+    let mut latest = crate::update::latest_cached(Duration::from_secs(3)).await;
     loop {
         let mut c = Config::load(explicit).map(|l| l.config).unwrap_or_default();
         let active_mode = session_mode.unwrap_or(c.server.mode);
         let hw = detect_desktop_hardware(&c.cache_dir());
         print_dashboard_banner(&c, &cfg_path, &hw, active_mode);
+        if let Some(line) = latest.as_ref().and_then(crate::update::notice_line) {
+            println!("{}", line.replace("Run `tuerillm update`", "Choose \"Update TueriLLM\" below"));
+        }
 
         if active_mode == RunMode::Desktop {
             let items = [
@@ -194,6 +198,7 @@ pub async fn run(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Res
                 "🔐 Security & API Keys         (Optional keys, SHA-256 policies, TLS)",
                 "🤖 AI / MCP Setup & API Keys    (Set MCP API key, outbound MCP servers & snippets)",
                 "🩺 System Doctor & Wizard      (Run diagnostics or full config editor)",
+                "⬆️  Update TueriLLM            (Check GitHub for a new release & install it)",
                 "🚪 Exit",
             ];
             let Some(choice) = Select::with_theme(&theme())
@@ -228,6 +233,11 @@ pub async fn run(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Res
                 8 => manage_security(&mut c, &cfg_path)?,
                 9 => show_mcp_guide(&mut c, &cfg_path)?,
                 10 => doctor_or_wizard(explicit, Some(active_mode)).await?,
+                11 => {
+                    if tui_update(&mut latest).await {
+                        return Ok(());
+                    }
+                }
                 _ => break,
             }
         } else {
@@ -243,6 +253,7 @@ pub async fn run(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Res
                 "🔐 Security & API Keys       (Optional keys, SHA-256 policies, quotas)",
                 "🤖 AI / MCP Setup & API Keys  (Set MCP API key, outbound MCP servers & snippets)",
                 "🩺 System Doctor & Wizard    (Run diagnostics or full config editor)",
+                "⬆️  Update TueriLLM            (Check GitHub for a new release & install it)",
                 "🚪 Exit",
             ];
 
@@ -271,11 +282,41 @@ pub async fn run(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Res
                 8 => manage_security(&mut c, &cfg_path)?,
                 9 => show_mcp_guide(&mut c, &cfg_path)?,
                 10 => doctor_or_wizard(explicit, Some(active_mode)).await?,
+                11 => {
+                    if tui_update(&mut latest).await {
+                        return Ok(());
+                    }
+                }
                 _ => break,
             }
         }
     }
     Ok(())
+}
+
+/// TUI "Update TueriLLM" action. Returns `true` when a new version was installed, so the
+/// Control Center exits and the user restarts into the new binary.
+async fn tui_update(latest: &mut Option<crate::update::Release>) -> bool {
+    println!();
+    let installed = match crate::update::check_and_install(false, false).await {
+        Ok(installed) => installed,
+        Err(e) => {
+            println!("  ✗ Update failed: {e:#}");
+            false
+        }
+    };
+    if !installed {
+        *latest = crate::update::latest_cached(Duration::from_secs(3)).await;
+    }
+    let _ = Input::<String>::with_theme(&theme())
+        .with_prompt(if installed {
+            "\nPress Enter to exit, then run tuerillm again"
+        } else {
+            "\nPress Enter to return to Control Center"
+        })
+        .allow_empty(true)
+        .interact_text();
+    installed
 }
 
 async fn quick_launch(

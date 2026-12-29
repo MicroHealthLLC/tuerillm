@@ -9,6 +9,7 @@ mod commands;
 mod ops_cli;
 mod tls;
 mod tui;
+mod update;
 
 #[cfg(all(feature = "cuda", not(target_os = "macos")))]
 mod wizard;
@@ -183,6 +184,7 @@ Getting started:
   tuerillm mcp-serve                  MCP server so AI agents can configure & manage TueriLLM
   tuerillm bench -c 1,4,16            Measure TTFT, ITL, and multi-user tok/s
   tuerillm doctor                     Verify driver, GPUs/iGPUs, PTX JIT, RAM, storage & security
+  tuerillm update                     Update to the latest GitHub release (`--check` to only check)
 
 Every config key is also an environment variable: server.port -> TLLM_SERVER_PORT.
 Run `tuerillm config keys` to list them all, `tuerillm <command> --help` for details.";
@@ -269,6 +271,9 @@ enum Cmd {
     /// Chat interactively with a model on a running server (`tuerillm run` / `tuerillm chat`)
     #[command(visible_alias = "chat")]
     Run(RunArgs),
+    /// Check GitHub for a newer TueriLLM release and update this installation in place
+    #[command(visible_alias = "upgrade")]
+    Update(update::UpdateArgs),
     /// Print shell completions (bash, zsh, fish, powershell, elvish)
     Completions { shell: clap_complete::Shell },
 }
@@ -699,7 +704,20 @@ fn main() -> Result<()> {
     let cfg_path = cli.config.clone();
     let mode_override = cli.mode;
     rt.block_on(async move {
-        match cli.cmd {
+        // Post-command "update available" notice for interactive one-shot commands. The TUI
+        // shows its own; long-running servers, MCP stdio, completions and `update` skip it.
+        let notice = match &cli.cmd {
+            None
+            | Some(Cmd::Ui)
+            | Some(Cmd::Desktop { action: None | Some(DesktopAction::Serve(_)) })
+            | Some(Cmd::Serve(_))
+            | Some(Cmd::McpServe)
+            | Some(Cmd::Top(_))
+            | Some(Cmd::Update(_))
+            | Some(Cmd::Completions { .. }) => None,
+            _ => update::spawn_background_check(),
+        };
+        let result = match cli.cmd {
             None => {
                 if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
                     tui::run(cfg_path.as_deref(), mode_override).await
@@ -768,11 +786,16 @@ fn main() -> Result<()> {
                 a.mode_override = mode_override;
                 commands::run_chat(cfg_path.as_deref(), a).await
             }
+            Some(Cmd::Update(a)) => update::run(a).await,
             Some(Cmd::Completions { shell }) => {
                 clap_complete::generate(shell, &mut Cli::command(), "tuerillm", &mut std::io::stdout());
                 Ok(())
             }
+        };
+        if result.is_ok() {
+            update::print_background_notice(notice).await;
         }
+        result
     })
 }
 
@@ -842,6 +865,11 @@ mod tests {
         assert_eq!(a.mcp_api_key.as_deref(), Some("sk-mcp-1"));
         assert_eq!(a.model_pos.as_deref(), Some("qwen4-35b-a3b"));
         assert_eq!(a.backend, "auto");
+
+        let cli = Cli::try_parse_from(["tuerillm", "upgrade", "--check"]).unwrap();
+        assert!(matches!(cli.cmd, Some(Cmd::Update(update::UpdateArgs { check: true, yes: false, .. }))));
+        let cli = Cli::try_parse_from(["tuerillm", "update", "-y"]).unwrap();
+        assert!(matches!(cli.cmd, Some(Cmd::Update(update::UpdateArgs { yes: true, .. }))));
 
         let cli = Cli::try_parse_from(["tuerillm", "desktop"]).unwrap();
         assert!(matches!(cli.cmd, Some(Cmd::Desktop { action: None })));

@@ -35,6 +35,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 reqwest.workspace = true
 futures-util.workspace = true
+sha2.workspace = true
+hex.workspace = true
 uuid.workspace = true
 # Self-signed HTTPS certificates for `serve --tls-self-signed` and the TUI (pure Rust, ring).
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
