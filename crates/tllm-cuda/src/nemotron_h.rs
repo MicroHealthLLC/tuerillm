@@ -1,0 +1,1664 @@
+//! Nemotron-H (`nemotron_h` / `nemotron_h_moe`) CUDA backend, e.g. NVIDIA Nemotron-Cascade-3-30B-A3B.
+//!
+//! A hybrid stack where every layer is `x += mixer(rmsnorm(x))` with exactly one mixer:
+//! Mamba-2 (`M`), grouped-query attention without positional encoding (`*`), a sigmoid-routed
+//! squared-ReLU MoE with one shared expert (`E`), or a plain squared-ReLU MLP (`-`).
+//!
+//! Weights come from the llama.cpp-layout GGUF (`nemotron_h_moe`, every quant type) or the original
+//! Hugging Face safetensors checkpoint (BF16, sharded; names mapped in [`hf_name`]). Dense and expert
+//! weights run as `Q8_0` on the GPU (re-quantized at load when stored in another type or in BF16) so
+//! the tuned `Q8_0` GEMV / W8A8 tensor-core / grouped-MoE kernels serve every shape:
+//!
+//! * dense projections / LM head: [`QuantWeight`] (`gemm_gguf`),
+//! * routed experts: device top-k router (`moe_route_topk`) + [`GroupedMoe`] (decode) /
+//!   `moe_prefill_w8a8` (prefill), activation = squared ReLU, no gate,
+//! * attention: paged KV pool (attention layers only) + `paged_attn_decode` / `paged_attn_prefill`,
+//! * Mamba-2: the `nemh_*` kernels in `tllm-kernels/src/kernels/nemh_k.rs` (conv + SiLU with state, SSD
+//!   recurrence, gated group RMSNorm) over per-sequence recurrent state slabs; speculative verification
+//!   snapshots the slab and `truncate_seq` restores it and replays the accepted prefix.
+//!
+//! Recurrent state cannot be rebuilt from a prefix-cache hit, so prefix caching is off (see commands.rs).
+
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{bail, ensure, Context, Result};
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::nvrtc::Ptx;
+use tllm_core::engine::{Backend, BackendInfo, ForwardItem, StepLogits};
+use tllm_core::gpu::ComputeCap;
+use tllm_core::kv::SeqId;
+use tllm_core::ops;
+use tllm_core::safetensors::{Dtype, SafeTensorsBundle};
+use tllm_gguf::{GgmlType, Gguf, Value};
+
+use crate::moe::{GroupedMoe, MoeBufs, MoeShape};
+use crate::paged_kv::{KvDtype, PagedKvPool};
+use crate::ptx::{Kernels, KERNELS_PTX};
+use crate::quant::QuantWeight;
+
+// ---------------------------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NhKind {
+    Mamba,
+    Attn,
+    Moe,
+    Mlp,
+}
+
+#[derive(Debug, Clone)]
+pub struct NhConfig {
+    pub hidden: usize,
+    pub kinds: Vec<NhKind>,
+    pub vocab: usize,
+    pub eps: f32,
+    pub max_context: usize,
+    // Mamba-2
+    pub m_heads: usize,
+    pub m_head_dim: usize,
+    pub n_state: usize,
+    pub groups: usize,
+    pub conv_k: usize,
+    // attention
+    pub n_q: usize,
+    pub n_kv: usize,
+    pub attn_hd: usize,
+    // MoE / MLP
+    pub n_exp: usize,
+    pub top_k: usize,
+    pub moe_ff: usize,
+    pub shared_ff: usize,
+    pub mlp_ff: usize,
+    pub route_scale: f32,
+    pub route_norm: bool,
+}
+
+const MAX_K: usize = 8;
+
+impl NhConfig {
+    pub fn n_layers(&self) -> usize {
+        self.kinds.len()
+    }
+    pub fn d_inner(&self) -> usize {
+        self.m_heads * self.m_head_dim
+    }
+    pub fn conv_dim(&self) -> usize {
+        self.d_inner() + 2 * self.groups * self.n_state
+    }
+    pub fn proj_dim(&self) -> usize {
+        self.d_inner() + self.conv_dim() + self.m_heads
+    }
+    pub fn n_mamba(&self) -> usize {
+        self.kinds.iter().filter(|k| **k == NhKind::Mamba).count()
+    }
+    pub fn n_attn(&self) -> usize {
+        self.kinds.iter().filter(|k| **k == NhKind::Attn).count()
+    }
+    /// f32 conv-state floats of one Mamba layer of one sequence.
+    pub fn conv_floats(&self) -> usize {
+        self.conv_dim() * (self.conv_k - 1)
+    }
+    /// f32 SSM-state floats of one Mamba layer of one sequence.
+    pub fn ssm_floats(&self) -> usize {
+        self.m_heads * self.m_head_dim * self.n_state
+    }
+    /// f32 recurrent-state floats of one sequence (all Mamba layers).
+    pub fn state_floats(&self) -> usize {
+        self.n_mamba() * (self.conv_floats() + self.ssm_floats())
+    }
+
+    pub fn from_gguf(g: &Gguf) -> Result<Self> {
+        let arch = g.architecture().unwrap_or("");
+        ensure!(matches!(arch, "nemotron_h" | "nemotron_h_moe"), "not a Nemotron-H GGUF (architecture {arch:?})");
+        let u = |k: &str| g.arch_key(k).and_then(Value::as_u64);
+        let f = |k: &str| g.arch_key(k).and_then(Value::as_f64);
+        let n = u("block_count").context("missing block_count")? as usize;
+        let hidden = u("embedding_length").context("missing embedding_length")? as usize;
+        let arr = |k: &str| -> Vec<u64> {
+            match g.arch_key(k) {
+                Some(Value::Array(a)) => a.iter().map(|v| v.as_u64().unwrap_or(0)).collect(),
+                Some(v) => vec![v.as_u64().unwrap_or(0); n],
+                None => vec![0; n],
+            }
+        };
+        let kv = arr("attention.head_count_kv");
+        let ff = arr("feed_forward_length");
+        let n_exp = u("expert_count").unwrap_or(0) as usize;
+        let kinds: Vec<NhKind> = (0..n)
+            .map(|i| {
+                if kv.get(i).copied().unwrap_or(0) > 0 {
+                    NhKind::Attn
+                } else if ff.get(i).copied().unwrap_or(0) > 0 {
+                    if n_exp > 0 {
+                        NhKind::Moe
+                    } else {
+                        NhKind::Mlp
+                    }
+                } else {
+                    NhKind::Mamba
+                }
+            })
+            .collect();
+        let n_kv = kv.iter().copied().find(|&x| x > 0).unwrap_or(0) as usize;
+        let n_q = match g.arch_key("attention.head_count") {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).find(|&x| x > 0).unwrap_or(0),
+            Some(v) => v.as_u64().unwrap_or(0),
+            None => 0,
+        } as usize;
+        let m_heads = u("ssm.time_step_rank").context("missing ssm.time_step_rank")? as usize;
+        let d_inner = u("ssm.inner_size").context("missing ssm.inner_size")? as usize;
+        let cfg = Self {
+            hidden,
+            kinds,
+            vocab: u("vocab_size")
+                .or_else(|| g.tensor("token_embd.weight").ok().and_then(|t| t.dims.get(1).copied()))
+                .context("missing vocab_size")? as usize,
+            eps: f("attention.layer_norm_rms_epsilon").or(f("attention.layer_norm_epsilon")).unwrap_or(1e-5) as f32,
+            max_context: u("context_length").unwrap_or(8192) as usize,
+            m_heads,
+            m_head_dim: d_inner / m_heads.max(1),
+            n_state: u("ssm.state_size").context("missing ssm.state_size")? as usize,
+            groups: u("ssm.group_count").unwrap_or(1).max(1) as usize,
+            conv_k: u("ssm.conv_kernel").unwrap_or(4) as usize,
+            n_q,
+            n_kv,
+            attn_hd: u("attention.key_length").map(|v| v as usize).unwrap_or(hidden / n_q.max(1)),
+            n_exp,
+            top_k: u("expert_used_count").unwrap_or(0) as usize,
+            moe_ff: u("expert_feed_forward_length").unwrap_or(0) as usize,
+            shared_ff: u("expert_shared_feed_forward_length").unwrap_or(0) as usize,
+            mlp_ff: ff.iter().copied().find(|&x| x > 0).unwrap_or(0) as usize,
+            route_scale: f("expert_weights_scale").unwrap_or(1.0) as f32,
+            route_norm: g.arch_key("expert_weights_norm").and_then(Value::as_bool).unwrap_or(true),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// From an HF `config.json` (`model_type = nemotron_h`; `hybrid_override_pattern` of `M E * -`).
+    pub fn from_hf_json(c: &serde_json::Value) -> Result<Self> {
+        ensure!(c.get("model_type").and_then(|v| v.as_str()) == Some("nemotron_h"), "not a nemotron_h config");
+        let u = |k: &str| c.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
+        let f = |k: &str| c.get(k).and_then(|v| v.as_f64());
+        let pat = c.get("hybrid_override_pattern").and_then(|v| v.as_str()).context("missing hybrid_override_pattern")?;
+        let kinds = pat
+            .chars()
+            .map(|ch| match ch {
+                'M' => Ok(NhKind::Mamba),
+                '*' => Ok(NhKind::Attn),
+                'E' => Ok(NhKind::Moe),
+                '-' => Ok(NhKind::Mlp),
+                o => bail!("unknown hybrid_override_pattern layer {o:?}"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let hidden = u("hidden_size").context("hidden_size")?;
+        let n_q = u("num_attention_heads").unwrap_or(0);
+        let cfg = Self {
+            hidden,
+            kinds,
+            vocab: u("vocab_size").context("vocab_size")?,
+            eps: f("layer_norm_epsilon").unwrap_or(1e-5) as f32,
+            max_context: u("max_position_embeddings").unwrap_or(8192),
+            m_heads: u("mamba_num_heads").context("mamba_num_heads")?,
+            m_head_dim: u("mamba_head_dim").context("mamba_head_dim")?,
+            n_state: u("ssm_state_size").context("ssm_state_size")?,
+            groups: u("n_groups").unwrap_or(1),
+            conv_k: u("conv_kernel").unwrap_or(4),
+            n_q,
+            n_kv: u("num_key_value_heads").unwrap_or(n_q),
+            attn_hd: u("head_dim").unwrap_or(hidden / n_q.max(1)),
+            n_exp: u("n_routed_experts").unwrap_or(0),
+            top_k: u("num_experts_per_tok").unwrap_or(0),
+            moe_ff: u("moe_intermediate_size").unwrap_or(0),
+            shared_ff: u("moe_shared_expert_intermediate_size").unwrap_or(0),
+            mlp_ff: u("intermediate_size").unwrap_or(0),
+            route_scale: f("routed_scaling_factor").unwrap_or(1.0) as f32,
+            route_norm: c.get("norm_topk_prob").and_then(|v| v.as_bool()).unwrap_or(true),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(self.n_layers() > 0 && self.hidden > 0 && self.vocab > 0, "empty Nemotron-H config");
+        ensure!(self.conv_k >= 2 && self.conv_k <= MAX_K, "ssm conv kernel {} unsupported", self.conv_k);
+        ensure!(
+            self.m_heads > 0 && self.groups > 0 && self.m_heads.is_multiple_of(self.groups),
+            "mamba heads {} not divisible by groups {}",
+            self.m_heads,
+            self.groups
+        );
+        ensure!(self.m_head_dim <= 128, "mamba head_dim {} > 128", self.m_head_dim);
+        ensure!(
+            self.n_state.is_multiple_of(2) && self.n_state <= 128,
+            "ssm state size {} must be even and <= 128",
+            self.n_state
+        );
+        ensure!(self.d_inner().is_multiple_of(self.groups), "d_inner not divisible by groups");
+        if self.kinds.contains(&NhKind::Attn) {
+            ensure!(self.n_q > 0 && self.n_kv > 0 && self.n_q.is_multiple_of(self.n_kv), "bad attention heads");
+        }
+        if self.kinds.contains(&NhKind::Moe) {
+            ensure!(
+                self.n_exp > 0 && self.top_k > 0 && self.top_k <= self.n_exp && self.top_k <= 32,
+                "bad MoE config"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Sequences the recurrent-state reservation is sized for (`TLLM_NH_MAX_SEQS`, default 64).
+pub fn default_max_seqs() -> usize {
+    std::env::var("TLLM_NH_MAX_SEQS").ok().and_then(|v| v.parse().ok()).unwrap_or(64)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Kernels
+// ---------------------------------------------------------------------------------------------
+
+/// Entry points of the Nemotron-H Mamba-2 kernels, resolved from the common PTX module.
+pub struct NhKernels {
+    s: Arc<CudaStream>,
+    conv: CudaFunction,
+    ssm: CudaFunction,
+    gate_norm: CudaFunction,
+}
+
+impl NhKernels {
+    pub fn load(s: &Arc<CudaStream>) -> Result<Self> {
+        let module = s.context().load_module(Ptx::from_src(KERNELS_PTX)).context("JIT-load common-ops PTX")?;
+        let f = |n: &str| {
+            module.load_function(n).with_context(|| {
+                format!(
+                    "kernel `{n}` missing from the embedded PTX: regenerate it with \
+                     `crates/tllm-kernels/build-ptx.sh` (the Nemotron-H kernels live in tllm-kernels/src/kernels/nemh_k.rs)"
+                )
+            })
+        };
+        Ok(Self {
+            s: s.clone(),
+            conv: f("nemh_conv_silu_f32")?,
+            ssm: f("nemh_ssm_f32")?,
+            gate_norm: f("nemh_gate_norm_f32")?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Weight sources
+// ---------------------------------------------------------------------------------------------
+
+/// Which logical tensor of a layer.
+#[derive(Clone, Copy, Debug)]
+enum K {
+    Norm,
+    SsmIn,
+    ConvW,
+    ConvB,
+    DtBias,
+    A,
+    D,
+    SsmNorm,
+    SsmOut,
+    Q,
+    Kk,
+    V,
+    O,
+    Router,
+    RouterBias,
+    UpSh,
+    DownSh,
+    Up,
+    Down,
+}
+
+/// llama.cpp GGUF tensor name.
+fn gguf_name(i: usize, k: K) -> String {
+    let s = match k {
+        K::Norm => "attn_norm.weight",
+        K::SsmIn => "ssm_in.weight",
+        K::ConvW => "ssm_conv1d.weight",
+        K::ConvB => "ssm_conv1d.bias",
+        K::DtBias => "ssm_dt.bias",
+        K::A => "ssm_a",
+        K::D => "ssm_d",
+        K::SsmNorm => "ssm_norm.weight",
+        K::SsmOut => "ssm_out.weight",
+        K::Q => "attn_q.weight",
+        K::Kk => "attn_k.weight",
+        K::V => "attn_v.weight",
+        K::O => "attn_output.weight",
+        K::Router => "ffn_gate_inp.weight",
+        K::RouterBias => "exp_probs_b.bias",
+        K::UpSh => "ffn_up_shexp.weight",
+        K::DownSh => "ffn_down_shexp.weight",
+        K::Up => "ffn_up.weight",
+        K::Down => "ffn_down.weight",
+    };
+    format!("blk.{i}.{s}")
+}
+
+/// Hugging Face `NemotronHForCausalLM` tensor name.
+fn hf_name(i: usize, k: K) -> String {
+    let s = match k {
+        K::Norm => "norm.weight",
+        K::SsmIn => "mixer.in_proj.weight",
+        K::ConvW => "mixer.conv1d.weight",
+        K::ConvB => "mixer.conv1d.bias",
+        K::DtBias => "mixer.dt_bias",
+        K::A => "mixer.A_log",
+        K::D => "mixer.D",
+        K::SsmNorm => "mixer.norm.weight",
+        K::SsmOut => "mixer.out_proj.weight",
+        K::Q => "mixer.q_proj.weight",
+        K::Kk => "mixer.k_proj.weight",
+        K::V => "mixer.v_proj.weight",
+        K::O => "mixer.o_proj.weight",
+        K::Router => "mixer.gate.weight",
+        K::RouterBias => "mixer.gate.e_score_correction_bias",
+        K::UpSh => "mixer.shared_experts.up_proj.weight",
+        K::DownSh => "mixer.shared_experts.down_proj.weight",
+        K::Up => "mixer.up_proj.weight",
+        K::Down => "mixer.down_proj.weight",
+    };
+    format!("backbone.layers.{i}.{s}")
+}
+
+/// A 2-D weight as stored: `[n_out, n_in]` row-major in `ty`.
+struct Raw2D<'a> {
+    ty: GgmlType,
+    bytes: Cow<'a, [u8]>,
+    n_in: usize,
+    n_out: usize,
+}
+
+enum Src {
+    Gguf(Gguf),
+    Hf(SafeTensorsBundle),
+}
+
+impl Src {
+    fn is_hf(&self) -> bool {
+        matches!(self, Src::Hf(_))
+    }
+
+    fn name(&self, i: usize, k: K) -> String {
+        if self.is_hf() {
+            hf_name(i, k)
+        } else {
+            gguf_name(i, k)
+        }
+    }
+
+    fn global(&self, what: &str) -> String {
+        match (self.is_hf(), what) {
+            (true, "embd") => "backbone.embeddings.weight",
+            (true, "norm") => "backbone.norm_f.weight",
+            (true, "out") => "lm_head.weight",
+            (false, "embd") => "token_embd.weight",
+            (false, "norm") => "output_norm.weight",
+            (false, "out") => "output.weight",
+            _ => unreachable!(),
+        }
+        .to_string()
+    }
+
+    fn has(&self, name: &str) -> bool {
+        match self {
+            Src::Gguf(g) => g.has_tensor(name),
+            Src::Hf(b) => b.contains(name),
+        }
+    }
+
+    /// A 1-D (or any) tensor as host f32.
+    fn vec_f32(&self, name: &str) -> Result<Vec<f32>> {
+        match self {
+            Src::Gguf(g) => {
+                let t = g.tensor(name)?;
+                let n: usize = t.dims.iter().product::<u64>() as usize;
+                let mut host = vec![0.0f32; n];
+                ops::dequant_gguf_row(t.ty, g.tensor_bytes(t)?, &mut host)
+                    .with_context(|| format!("{name}: expected a float vector, got {:?}", t.ty))?;
+                Ok(host)
+            }
+            Src::Hf(b) => Ok(b.tensor_f32(name)?.1),
+        }
+    }
+
+    fn raw2d(&self, name: &str) -> Result<Raw2D<'_>> {
+        match self {
+            Src::Gguf(g) => {
+                let t = g.tensor(name)?;
+                ensure!(
+                    t.dims.len() >= 2 && t.dims[2..].iter().all(|&d| d == 1),
+                    "{name}: expected 2-D, got {:?}",
+                    t.dims
+                );
+                Ok(Raw2D {
+                    ty: t.ty,
+                    bytes: Cow::Borrowed(g.tensor_bytes(t)?),
+                    n_in: t.dims[0] as usize,
+                    n_out: t.dims[1] as usize,
+                })
+            }
+            Src::Hf(b) => {
+                let tv = b.tensor(name)?;
+                ensure!(tv.shape.len() == 2, "{name}: expected 2-D, got {:?}", tv.shape);
+                let ty = match tv.dtype {
+                    Dtype::BF16 => GgmlType::BF16,
+                    Dtype::F16 => GgmlType::F16,
+                    Dtype::F32 => GgmlType::F32,
+                    d => bail!("{name}: unsupported safetensors dtype {d:?}"),
+                };
+                Ok(Raw2D { ty, bytes: Cow::Borrowed(tv.data), n_in: tv.shape[1], n_out: tv.shape[0] })
+            }
+        }
+    }
+
+    /// Expert `e` of the `up` / `down` projection of MoE layer `i`.
+    fn expert(&self, i: usize, up: bool, e: usize) -> Result<Raw2D<'_>> {
+        match self {
+            Src::Gguf(g) => {
+                let name = format!("blk.{i}.ffn_{}_exps.weight", if up { "up" } else { "down" });
+                let t = g.tensor(&name)?;
+                ensure!(t.dims.len() == 3, "{name}: expected 3-D expert tensor, got {:?}", t.dims);
+                let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
+                ensure!(e < n_exp, "{name}: expert {e} >= {n_exp}");
+                let raw = g.tensor_bytes(t)?;
+                let per = t.ty.bytes_for((n_in * n_out) as u64);
+                ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
+                Ok(Raw2D { ty: t.ty, bytes: Cow::Borrowed(&raw[e * per..(e + 1) * per]), n_in, n_out })
+            }
+            Src::Hf(_) => self.raw2d(&format!(
+                "backbone.layers.{i}.mixer.experts.{e}.{}_proj.weight",
+                if up { "up" } else { "down" }
+            )),
+        }
+    }
+}
+
+/// `Q8_0` bytes of `raw` (borrowed when already `Q8_0`), converted on all cores.
+fn to_q8_0<'a>(raw: &'a Raw2D<'a>) -> Result<Cow<'a, [u8]>> {
+    if raw.ty == GgmlType::Q8_0 {
+        return Ok(Cow::Borrowed(&raw.bytes));
+    }
+    ensure!(raw.n_in.is_multiple_of(32), "cannot re-quantize n_in {} (not a multiple of 32)", raw.n_in);
+    let row_src = raw.ty.bytes_for(raw.n_in as u64);
+    ensure!(raw.bytes.len() >= row_src * raw.n_out, "short tensor data for {:?}", raw.ty);
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(raw.n_out.max(1));
+    let per = raw.n_out.div_ceil(threads);
+    let parts: Vec<Result<Vec<u8>>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..threads)
+            .map(|t| {
+                sc.spawn(move || -> Result<Vec<u8>> {
+                    let (r0, r1) = ((t * per).min(raw.n_out), ((t + 1) * per).min(raw.n_out));
+                    let mut row = vec![0.0f32; raw.n_in];
+                    let mut out = Vec::with_capacity((r1 - r0) * raw.n_in / 32 * 34);
+                    for r in r0..r1 {
+                        ops::dequant_gguf_row(raw.ty, &raw.bytes[r * row_src..(r + 1) * row_src], &mut row)?;
+                        ops::quantize_q8_0(&row, &mut out);
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().expect("requant thread panicked")).collect()
+    });
+    let mut all = Vec::with_capacity(raw.n_out * raw.n_in / 32 * 34);
+    for p in parts {
+        all.extend_from_slice(&p?);
+    }
+    Ok(Cow::Owned(all))
+}
+
+/// Pad (kernels read whole blocks / vector loads past the last row).
+const PAD: usize = 4096;
+
+fn upload_bytes(s: &Arc<CudaStream>, bytes: &[u8]) -> Result<CudaSlice<u8>> {
+    let mut dev = s.alloc_zeros::<u8>(bytes.len() + PAD)?;
+    s.memcpy_htod(bytes, &mut dev.slice_mut(0..bytes.len()))?;
+    Ok(dev)
+}
+
+/// Upload a dense weight: `Q8_0` when `n_in` allows it (the tuned path), else its native type.
+fn upload_weight(s: &Arc<CudaStream>, raw: &Raw2D<'_>, keep_native: bool) -> Result<QuantWeight> {
+    if keep_native || !raw.n_in.is_multiple_of(32) {
+        let (ty, bytes): (GgmlType, Cow<[u8]>) = if raw.ty.has_gpu_kernel() {
+            (raw.ty, Cow::Borrowed(&raw.bytes))
+        } else {
+            // No GPU kernel for this type and a width Q8_0 cannot take: expand to F32.
+            let mut f = vec![0.0f32; raw.n_in * raw.n_out];
+            let rb = raw.ty.bytes_for(raw.n_in as u64);
+            for r in 0..raw.n_out {
+                ops::dequant_gguf_row(
+                    raw.ty,
+                    &raw.bytes[r * rb..(r + 1) * rb],
+                    &mut f[r * raw.n_in..(r + 1) * raw.n_in],
+                )?;
+            }
+            (GgmlType::F32, Cow::Owned(f.iter().flat_map(|v| v.to_le_bytes()).collect()))
+        };
+        return Ok(QuantWeight { bytes: upload_bytes(s, &bytes)?, ty, n_in: raw.n_in, n_out: raw.n_out });
+    }
+    let q = to_q8_0(raw)?;
+    Ok(QuantWeight { bytes: upload_bytes(s, &q)?, ty: GgmlType::Q8_0, n_in: raw.n_in, n_out: raw.n_out })
+}
+
+/// One MoE projection of every expert: a single slab of `Q8_0` rows plus the device pointer table.
+struct Bank {
+    _bytes: CudaSlice<u8>,
+    ptrs: CudaSlice<u64>,
+}
+
+fn load_bank(s: &Arc<CudaStream>, src: &Src, layer: usize, up: bool, n_exp: usize) -> Result<Bank> {
+    let mut slab: Vec<u8> = Vec::new();
+    let mut per = 0usize;
+    for e in 0..n_exp {
+        let raw = src.expert(layer, up, e)?;
+        ensure!(raw.n_in.is_multiple_of(32), "expert width {} must be a multiple of 32", raw.n_in);
+        let q = to_q8_0(&raw)?;
+        if e == 0 {
+            per = q.len();
+            slab.reserve(per * n_exp);
+        }
+        ensure!(q.len() == per, "expert {e} of layer {layer} has a different size");
+        slab.extend_from_slice(&q);
+    }
+    let dev = upload_bytes(s, &slab)?;
+    let base = dev.device_ptr(s).0;
+    let ptrs: Vec<u64> = (0..n_exp).map(|e| base + (e * per) as u64).collect();
+    Ok(Bank { _bytes: dev, ptrs: s.clone_htod(&ptrs)? })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Layers
+// ---------------------------------------------------------------------------------------------
+
+struct MambaW {
+    norm: CudaSlice<f32>,
+    in_proj: QuantWeight,
+    conv_w: CudaSlice<f32>,
+    conv_b: CudaSlice<f32>,
+    dt_bias: CudaSlice<f32>,
+    a: CudaSlice<f32>,
+    d: CudaSlice<f32>,
+    gnorm: CudaSlice<f32>,
+    out_proj: QuantWeight,
+}
+
+struct AttnW {
+    norm: CudaSlice<f32>,
+    q: QuantWeight,
+    k: QuantWeight,
+    v: QuantWeight,
+    o: QuantWeight,
+}
+
+struct MoeW {
+    norm: CudaSlice<f32>,
+    router: QuantWeight,
+    bias: CudaSlice<f32>,
+    up: Bank,
+    down: Bank,
+    up_sh: QuantWeight,
+    down_sh: QuantWeight,
+}
+
+struct MlpW {
+    norm: CudaSlice<f32>,
+    up: QuantWeight,
+    down: QuantWeight,
+}
+
+enum LayerW {
+    Mamba(MambaW),
+    Attn(AttnW),
+    Moe(MoeW),
+    Mlp(MlpW),
+}
+
+#[derive(Clone)]
+pub struct NhLoadOpts {
+    pub ordinal: usize,
+    pub cc: ComputeCap,
+    pub kv_bytes_budget: u64,
+    pub kv_cache_dtype: String,
+    pub kv_block_size: usize,
+    pub max_context: usize,
+    /// Most token rows one forward pass handles (longer prefill chunks are split).
+    pub max_rows: usize,
+    /// Sequences the recurrent-state reservation is sized for.
+    pub max_seqs: usize,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Batch + per-sequence state
+// ---------------------------------------------------------------------------------------------
+
+struct SeqState {
+    /// Positions whose recurrent state is folded in.
+    len: usize,
+    slab: CudaSlice<f32>,
+}
+
+struct Pending {
+    snap: CudaSlice<f32>,
+    start_pos: usize,
+    tokens: Vec<u32>,
+    block_table: Vec<u32>,
+}
+
+struct Batch {
+    m: usize,
+    n_items: usize,
+    all_decode: bool,
+    item_start: CudaSlice<u32>,
+    item_len: CudaSlice<u32>,
+    /// `[n_mamba, n_items]` device addresses of each item's conv / SSM state.
+    conv_ptrs: CudaSlice<u64>,
+    ssm_ptrs: CudaSlice<u64>,
+    slots: CudaSlice<u32>,
+    btables: CudaSlice<u32>,
+    seq_lens: CudaSlice<u32>,
+    max_blocks: usize,
+    ids: CudaSlice<u32>,
+    /// Host copies of the per-item geometry (prefill attention launches per item).
+    start_pos: Vec<usize>,
+    lens: Vec<usize>,
+    tables: Vec<Vec<u32>>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Backend
+// ---------------------------------------------------------------------------------------------
+
+struct MoeScratch {
+    z_act: CudaSlice<u8>,
+    counts: CudaSlice<u32>,
+    pairs: CudaSlice<u32>,
+    active: CudaSlice<u32>,
+    n_active: CudaSlice<u32>,
+    inter_act: CudaSlice<u8>,
+}
+
+pub struct NemotronHBackend {
+    cfg: NhConfig,
+    s: Arc<CudaStream>,
+    k: Kernels,
+    nk: NhKernels,
+    gm: Arc<GroupedMoe>,
+    embd: QuantWeight,
+    out_norm: CudaSlice<f32>,
+    lm_head: Option<QuantWeight>,
+    layers: Vec<LayerW>,
+    /// Per layer: ordinal among the layers of its kind (Mamba / attention).
+    ord: Vec<usize>,
+    kv_pool: RefCell<PagedKvPool>,
+    states: HashMap<SeqId, SeqState>,
+    free_slabs: Vec<CudaSlice<f32>>,
+    pending: HashMap<SeqId, Pending>,
+    pool: RefCell<HashMap<usize, Vec<CudaSlice<f32>>>>,
+    rows_cap: Cell<usize>,
+    max_rows: usize,
+    top_ids: RefCell<CudaSlice<u32>>,
+    top_w: RefCell<CudaSlice<f32>>,
+    moe_bufs: RefCell<MoeScratch>,
+}
+
+impl NemotronHBackend {
+    /// Load from a GGUF file.
+    pub fn load_gguf(path: impl AsRef<Path>, cfg: NhConfig, opts: NhLoadOpts) -> Result<Self> {
+        let g = Gguf::open(&path)?;
+        Self::load_src(Src::Gguf(g), cfg, opts)
+    }
+
+    /// Load from a Hugging Face directory (`config.json` + `model-*.safetensors`), quantizing BF16 to `Q8_0`.
+    pub fn load_hf(dir: impl AsRef<Path>, cfg: NhConfig, opts: NhLoadOpts) -> Result<Self> {
+        let b = SafeTensorsBundle::open(dir.as_ref())?;
+        Self::load_src(Src::Hf(b), cfg, opts)
+    }
+
+    fn load_src(src: Src, cfg: NhConfig, opts: NhLoadOpts) -> Result<Self> {
+        let ctx = CudaContext::new(opts.ordinal).context("create CUDA context")?;
+        let k = Kernels::load(&ctx)?;
+        let s = ctx.default_stream();
+        let nk = NhKernels::load(&s)?;
+        let gm = GroupedMoe::for_stream(&s)?;
+        let h = cfg.hidden;
+        let fvec = |name: &str| -> Result<CudaSlice<f32>> { Ok(s.clone_htod(&src.vec_f32(name)?)?) };
+
+        let embd = upload_weight(&s, &src.raw2d(&src.global("embd"))?, false)?;
+        ensure!(embd.n_in == h, "embedding width {} != hidden {h}", embd.n_in);
+        let out_norm = fvec(&src.global("norm"))?;
+        let lm_head = {
+            let n = src.global("out");
+            src.has(&n).then(|| src.raw2d(&n).and_then(|r| upload_weight(&s, &r, false))).transpose()?
+        };
+
+        let n = cfg.n_layers();
+        let mut layers = Vec::with_capacity(n);
+        let mut ord = Vec::with_capacity(n);
+        let (mut nm, mut na) = (0usize, 0usize);
+        for i in 0..n {
+            let w = |key: K| -> Result<QuantWeight> { upload_weight(&s, &src.raw2d(&src.name(i, key))?, false) };
+            let v = |key: K| fvec(&src.name(i, key));
+            let norm = v(K::Norm)?;
+            let layer = match cfg.kinds[i] {
+                NhKind::Mamba => {
+                    ord.push(nm);
+                    nm += 1;
+                    let mut a = src.vec_f32(&src.name(i, K::A))?;
+                    if src.is_hf() {
+                        for x in &mut a {
+                            *x = -x.exp();
+                        }
+                    }
+                    let conv_w = src.vec_f32(&src.name(i, K::ConvW))?;
+                    ensure!(conv_w.len() == cfg.conv_dim() * cfg.conv_k, "layer {i}: conv weight size mismatch");
+                    LayerW::Mamba(MambaW {
+                        norm,
+                        in_proj: w(K::SsmIn)?,
+                        conv_w: s.clone_htod(&conv_w)?,
+                        conv_b: v(K::ConvB)?,
+                        dt_bias: v(K::DtBias)?,
+                        a: s.clone_htod(&a)?,
+                        d: v(K::D)?,
+                        gnorm: v(K::SsmNorm)?,
+                        out_proj: w(K::SsmOut)?,
+                    })
+                }
+                NhKind::Attn => {
+                    ord.push(na);
+                    na += 1;
+                    LayerW::Attn(AttnW { norm, q: w(K::Q)?, k: w(K::Kk)?, v: w(K::V)?, o: w(K::O)? })
+                }
+                NhKind::Moe => {
+                    ord.push(0);
+                    let router = upload_weight(&s, &src.raw2d(&src.name(i, K::Router))?, true)?;
+                    LayerW::Moe(MoeW {
+                        norm,
+                        router,
+                        bias: v(K::RouterBias)?,
+                        up: load_bank(&s, &src, i, true, cfg.n_exp)?,
+                        down: load_bank(&s, &src, i, false, cfg.n_exp)?,
+                        up_sh: w(K::UpSh)?,
+                        down_sh: w(K::DownSh)?,
+                    })
+                }
+                NhKind::Mlp => {
+                    ord.push(0);
+                    LayerW::Mlp(MlpW { norm, up: w(K::Up)?, down: w(K::Down)? })
+                }
+            };
+            layers.push(layer);
+            if (i + 1) % 8 == 0 || i + 1 == n {
+                tracing::info!("Nemotron-H: loaded {}/{n} layers", i + 1);
+            }
+        }
+
+        // KV pool for the attention layers only; reserve room for the recurrent-state slabs.
+        let kv_dtype = KvDtype::resolve(&opts.kv_cache_dtype, opts.cc)?;
+        let block_size = opts.kv_block_size.max(8);
+        let kv_dims = vec![cfg.n_kv * cfg.attn_hd; cfg.n_attn()];
+        let bytes_per_block: usize =
+            kv_dims.iter().map(|d| 2 * block_size * d * kv_dtype.bytes_per_elem()).sum::<usize>().max(1);
+        let state_bytes = cfg.state_floats() * 4;
+        let reserve = state_bytes as u64 * opts.max_seqs.max(1) as u64 + (2u64 << 30);
+        let free_budget = ctx.mem_get_info().ok().map(|(f, _)| (f as f64 * 0.92) as u64);
+        let budget = match (opts.kv_bytes_budget, free_budget) {
+            (0, Some(f)) => f.saturating_sub(reserve) / 2,
+            (b, Some(f)) => b.min(f.saturating_sub(reserve)),
+            (b, None) => b,
+        };
+        let num_blocks = if budget == 0 || cfg.n_attn() == 0 {
+            ((opts.max_context / block_size + 1) * 16).clamp(64, 32768)
+        } else {
+            ((budget as usize) / bytes_per_block).clamp(64, 1 << 20)
+        };
+        let kv_pool = PagedKvPool::allocate(&s, num_blocks, block_size, kv_dims, kv_dtype)?;
+        tracing::info!(
+            "Nemotron-H: {} Mamba + {} attention layers, {num_blocks} KV blocks x {block_size} tokens ({:.1} GiB), \
+             recurrent state {:.1} MiB/seq",
+            cfg.n_mamba(),
+            cfg.n_attn(),
+            (num_blocks * bytes_per_block) as f64 / (1u64 << 30) as f64,
+            state_bytes as f64 / (1u64 << 20) as f64
+        );
+
+        let max_rows = opts.max_rows.max(64);
+        let mut cfg = cfg;
+        if opts.max_context > 0 {
+            cfg.max_context = opts.max_context.min(cfg.max_context);
+        }
+        let (ne, tk) = (cfg.n_exp.max(1), cfg.top_k.max(1));
+        let moe_ff = cfg.moe_ff.max(32);
+        let moe_bufs = MoeScratch {
+            z_act: s.alloc_zeros::<u8>(64 * h.div_ceil(32) * 40)?,
+            counts: s.alloc_zeros::<u32>(ne.max(1024))?,
+            pairs: s.alloc_zeros::<u32>(ne.max(1024) * 64)?,
+            active: s.alloc_zeros::<u32>(ne.max(1024))?,
+            n_active: s.alloc_zeros::<u32>(1)?,
+            inter_act: s.alloc_zeros::<u8>(64 * tk * moe_ff.div_ceil(32) * 40)?,
+        };
+        Ok(Self {
+            top_ids: RefCell::new(s.alloc_zeros::<u32>(max_rows * tk)?),
+            top_w: RefCell::new(s.alloc_zeros::<f32>(max_rows * tk)?),
+            moe_bufs: RefCell::new(moe_bufs),
+            cfg,
+            s,
+            k,
+            nk,
+            gm,
+            embd,
+            out_norm,
+            lm_head,
+            layers,
+            ord,
+            kv_pool: RefCell::new(kv_pool),
+            states: HashMap::new(),
+            free_slabs: Vec::new(),
+            pending: HashMap::new(),
+            pool: RefCell::new(HashMap::new()),
+            rows_cap: Cell::new(0),
+            max_rows,
+        })
+    }
+
+    // ---- scratch buffers -------------------------------------------------------------------
+
+    fn ensure_rows(&self, m: usize) {
+        if m > self.rows_cap.get() {
+            self.pool.borrow_mut().clear();
+            self.rows_cap.set(m.max(64).next_power_of_two());
+        }
+    }
+
+    /// A `[rows_cap, dim]` f32 scratch buffer (contents unspecified).
+    fn buf(&self, dim: usize) -> Result<CudaSlice<f32>> {
+        let len = self.rows_cap.get() * dim;
+        if let Some(b) = self.pool.borrow_mut().get_mut(&len).and_then(|v| v.pop()) {
+            return Ok(b);
+        }
+        Ok(self.s.alloc_zeros::<f32>(len)?)
+    }
+
+    fn give(&self, b: CudaSlice<f32>) {
+        self.pool.borrow_mut().entry(b.len()).or_default().push(b);
+    }
+
+    fn norm(&self, b: &Batch, x: &CudaSlice<f32>, w: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        let h = self.cfg.hidden;
+        let mut out = self.buf(h)?;
+        self.k.rms_norm(&mut out, x, w, self.cfg.eps, b.m as u32, h as u32)?;
+        Ok(out)
+    }
+
+    fn proj(&self, b: &Batch, w: &QuantWeight, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        let mut out = self.buf(w.n_out)?;
+        w.matmul(&self.k, &mut out, x, None, b.m as u32)?;
+        Ok(out)
+    }
+
+    // ---- mixers ----------------------------------------------------------------------------
+
+    fn run_mamba(&self, b: &Batch, w: &MambaW, j: usize, normed: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        let c = &self.cfg;
+        let (m, p_dim, cd, di) = (b.m, c.proj_dim(), c.conv_dim(), c.d_inner());
+        ensure!(w.in_proj.n_out == p_dim, "in_proj width {} != {p_dim}", w.in_proj.n_out);
+        let proj = self.proj(b, &w.in_proj, normed)?;
+        let ni = b.n_items;
+        let conv_ptrs = b.conv_ptrs.slice(j * ni..(j + 1) * ni);
+        let ssm_ptrs = b.ssm_ptrs.slice(j * ni..(j + 1) * ni);
+        let s = &self.nk.s;
+
+        let mut xbc = self.buf(cd)?;
+        {
+            let (cdu, ku, pu, xo) = (cd as u32, c.conv_k as u32, p_dim as u32, di as u32);
+            let mut lb = s.launch_builder(&self.nk.conv);
+            lb.arg(&mut xbc).arg(&proj).arg(&w.conv_w).arg(&w.conv_b).arg(&conv_ptrs);
+            lb.arg(&b.item_start).arg(&b.item_len).arg(&cdu).arg(&ku).arg(&pu).arg(&xo);
+            let cfg = LaunchConfig {
+                grid_dim: ((cd as u32).div_ceil(128), ni as u32, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { lb.launch(cfg) }?;
+        }
+        let mut y = self.buf(di)?;
+        {
+            let (hu, hdu, nsu, gu, cdu, pu, dto, diu) = (
+                c.m_heads as u32,
+                c.m_head_dim as u32,
+                c.n_state as u32,
+                c.groups as u32,
+                cd as u32,
+                p_dim as u32,
+                (di + cd) as u32,
+                di as u32,
+            );
+            let mut lb = s.launch_builder(&self.nk.ssm);
+            lb.arg(&mut y).arg(&xbc).arg(&proj).arg(&w.dt_bias).arg(&w.a).arg(&w.d).arg(&ssm_ptrs);
+            lb.arg(&b.item_start).arg(&b.item_len);
+            lb.arg(&hu).arg(&hdu).arg(&nsu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
+            let cfg = LaunchConfig {
+                grid_dim: (c.m_heads as u32, ni as u32, 1),
+                block_dim: (c.m_head_dim as u32 * 2, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { lb.launch(cfg) }?;
+        }
+        self.give(xbc);
+        let mut yn = self.buf(di)?;
+        {
+            let (diu, gs, pu, zo, eps) = (di as u32, (di / c.groups) as u32, p_dim as u32, 0u32, c.eps);
+            let mut lb = s.launch_builder(&self.nk.gate_norm);
+            lb.arg(&mut yn).arg(&y).arg(&proj).arg(&w.gnorm).arg(&diu).arg(&gs).arg(&pu).arg(&zo).arg(&eps);
+            let cfg = LaunchConfig {
+                grid_dim: (m as u32, c.groups as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { lb.launch(cfg) }?;
+        }
+        self.give(y);
+        self.give(proj);
+        let out = self.proj(b, &w.out_proj, &yn)?;
+        self.give(yn);
+        Ok(out)
+    }
+
+    fn run_attn(&self, b: &Batch, w: &AttnW, a: usize, normed: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        let c = &self.cfg;
+        let (m, hd) = (b.m, c.attn_hd);
+        let q_dim = c.n_q * hd;
+        let q = self.proj(b, &w.q, normed)?;
+        let kk = self.proj(b, &w.k, normed)?;
+        let vv = self.proj(b, &w.v, normed)?;
+        let mut attn = self.buf(q_dim)?;
+        let scale = 1.0 / (hd as f32).sqrt();
+        {
+            let mut pool = self.kv_pool.borrow_mut();
+            pool.write_layer(&self.k, a, &kk, &vv, &b.slots, m as u32)?;
+            let (bs, dt) = (pool.block_size as u32, pool.dtype.code());
+            if b.all_decode {
+                self.k.paged_attn_decode(
+                    &mut attn,
+                    &q,
+                    &pool.k_pools[a],
+                    &pool.v_pools[a],
+                    &b.btables,
+                    &b.seq_lens,
+                    m as u32,
+                    b.max_blocks as u32,
+                    bs,
+                    c.n_q as u32,
+                    c.n_kv as u32,
+                    hd as u32,
+                    scale,
+                    0,
+                    0.0,
+                    dt,
+                )?;
+            } else {
+                let mut row0 = 0usize;
+                for i in 0..b.n_items {
+                    let len = b.lens[i];
+                    let table = self.s.clone_htod(&b.tables[i])?;
+                    if b.n_items == 1 {
+                        self.k.paged_attn_prefill(
+                            &mut attn,
+                            &q,
+                            &pool.k_pools[a],
+                            &pool.v_pools[a],
+                            &table,
+                            b.start_pos[i] as u32,
+                            len as u32,
+                            bs,
+                            c.n_q as u32,
+                            c.n_kv as u32,
+                            hd as u32,
+                            scale,
+                            0,
+                            0.0,
+                            dt,
+                        )?;
+                    } else {
+                        let mut qi = self.s.alloc_zeros::<f32>(len * q_dim)?;
+                        let mut oi = self.s.alloc_zeros::<f32>(len * q_dim)?;
+                        self.s.memcpy_dtod(&q.slice(row0 * q_dim..(row0 + len) * q_dim), &mut qi)?;
+                        self.k.paged_attn_prefill(
+                            &mut oi,
+                            &qi,
+                            &pool.k_pools[a],
+                            &pool.v_pools[a],
+                            &table,
+                            b.start_pos[i] as u32,
+                            len as u32,
+                            bs,
+                            c.n_q as u32,
+                            c.n_kv as u32,
+                            hd as u32,
+                            scale,
+                            0,
+                            0.0,
+                            dt,
+                        )?;
+                        self.s.memcpy_dtod(&oi, &mut attn.slice_mut(row0 * q_dim..(row0 + len) * q_dim))?;
+                    }
+                    row0 += len;
+                }
+            }
+        }
+        for t in [q, kk, vv] {
+            self.give(t);
+        }
+        let out = self.proj(b, &w.o, &attn)?;
+        self.give(attn);
+        Ok(out)
+    }
+
+    fn run_moe(&self, b: &Batch, w: &MoeW, normed: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        let c = &self.cfg;
+        let (m, h, ne, tk) = (b.m, c.hidden, c.n_exp, c.top_k);
+        let mut logits = self.buf(ne)?;
+        w.router.matmul(&self.k, &mut logits, normed, None, m as u32)?;
+        let mut ids = self.top_ids.borrow_mut();
+        let mut tw = self.top_w.borrow_mut();
+        self.k.moe_route_topk(
+            &mut ids,
+            &mut tw,
+            &logits,
+            Some(&w.bias),
+            m as u32,
+            ne as u32,
+            tk as u32,
+            true,
+            c.route_norm,
+            false,
+            c.route_scale,
+        )?;
+        self.give(logits);
+        let mut out = self.buf(h)?;
+        self.s.memset_zeros(&mut out)?;
+        let shape = MoeShape {
+            exp_start: 0,
+            exp_cnt: ne as u32,
+            n_exp_total: ne as u32,
+            top_k: tk as u32,
+            n_in: h as u32,
+            n_ff: c.moe_ff as u32,
+            up_ty: GgmlType::Q8_0,
+            gate_ty: GgmlType::Q8_0,
+            down_ty: GgmlType::Q8_0,
+            act_kind: 2,
+            clamp: 0.0,
+        };
+        if m <= crate::moe::MAX_TOKENS {
+            let mut sc = self.moe_bufs.borrow_mut();
+            let sc = &mut *sc;
+            self.gm.forward(
+                &self.s,
+                &mut out,
+                normed,
+                &ids,
+                &tw,
+                &w.up.ptrs,
+                None,
+                &w.down.ptrs,
+                &shape,
+                m,
+                MoeBufs {
+                    z_act: &mut sc.z_act,
+                    exp_counts: &mut sc.counts,
+                    exp_pairs: &mut sc.pairs,
+                    active: &mut sc.active,
+                    n_active: &mut sc.n_active,
+                    inter_act: &mut sc.inter_act,
+                },
+            )?;
+        } else if self.k.moe_w8a8_supports(&[GgmlType::Q8_0], h, c.moe_ff, ne)
+            && !crate::moe::prefill_prefers_grouped(&shape, m)
+        {
+            self.k.moe_prefill_w8a8(
+                &mut out,
+                normed,
+                &ids,
+                &tw,
+                &w.up.ptrs,
+                None,
+                &w.down.ptrs,
+                0,
+                ne as u32,
+                m,
+                tk,
+                h,
+                c.moe_ff,
+                (GgmlType::Q8_0, GgmlType::Q8_0, GgmlType::Q8_0),
+                2,
+                0.0,
+            )?;
+        } else {
+            self.gm.forward_prefill(&self.s, &mut out, normed, &ids, &tw, &w.up.ptrs, None, &w.down.ptrs, &shape, m)?;
+        }
+        drop((ids, tw));
+        // Shared expert: down(relu(up(x))^2).
+        let mut sh = self.proj(b, &w.up_sh, normed)?;
+        self.k.sqrelu_inplace(&mut sh, 0.0, (m * c.shared_ff) as u32)?;
+        let shd = self.proj(b, &w.down_sh, &sh)?;
+        self.give(sh);
+        self.k.add_assign(&mut out, &shd, (m * h) as u32)?;
+        self.give(shd);
+        Ok(out)
+    }
+
+    fn run_mlp(&self, b: &Batch, w: &MlpW, normed: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        let mut up = self.proj(b, &w.up, normed)?;
+        self.k.sqrelu_inplace(&mut up, 0.0, (b.m * w.up.n_out) as u32)?;
+        let out = self.proj(b, &w.down, &up)?;
+        self.give(up);
+        Ok(out)
+    }
+
+    /// Embedding gather + all layers; returns the final residual stream `[m, hidden]`.
+    fn run_layers(&self, b: &Batch) -> Result<CudaSlice<f32>> {
+        let (m, h) = (b.m, self.cfg.hidden);
+        let mut x = self.buf(h)?;
+        self.embd.gather(&self.k, &mut x, &b.ids, m as u32)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            let norm_w = match layer {
+                LayerW::Mamba(w) => &w.norm,
+                LayerW::Attn(w) => &w.norm,
+                LayerW::Moe(w) => &w.norm,
+                LayerW::Mlp(w) => &w.norm,
+            };
+            let normed = self.norm(b, &x, norm_w)?;
+            let out = match layer {
+                LayerW::Mamba(w) => self.run_mamba(b, w, self.ord[i], &normed)?,
+                LayerW::Attn(w) => self.run_attn(b, w, self.ord[i], &normed)?,
+                LayerW::Moe(w) => self.run_moe(b, w, &normed)?,
+                LayerW::Mlp(w) => self.run_mlp(b, w, &normed)?,
+            };
+            self.give(normed);
+            self.k.add_assign(&mut x, &out, (m * h) as u32)?;
+            self.give(out);
+        }
+        Ok(x)
+    }
+
+    /// Output norm + LM head for the selected rows -> host logits.
+    fn lm_rows(&self, x: &CudaSlice<f32>, rows: &[usize]) -> Result<Vec<Vec<f32>>> {
+        let (h, v) = (self.cfg.hidden, self.cfg.vocab);
+        let n = rows.len();
+        let mut sel = self.s.alloc_zeros::<f32>(n * h)?;
+        for (i, &r) in rows.iter().enumerate() {
+            self.s.memcpy_dtod(&x.slice(r * h..(r + 1) * h), &mut sel.slice_mut(i * h..(i + 1) * h))?;
+        }
+        let mut normed = self.s.alloc_zeros::<f32>(n * h)?;
+        self.k.rms_norm(&mut normed, &sel, &self.out_norm, self.cfg.eps, n as u32, h as u32)?;
+        let mut logits = self.s.alloc_zeros::<f32>(n * v)?;
+        self.lm_head.as_ref().unwrap_or(&self.embd).matmul(&self.k, &mut logits, &normed, None, n as u32)?;
+        self.s.synchronize()?;
+        let all = self.s.clone_dtoh(&logits)?;
+        Ok(all.chunks_exact(v).map(|r| r.to_vec()).collect())
+    }
+
+    // ---- sequence state --------------------------------------------------------------------
+
+    fn alloc_slab(&mut self) -> Result<CudaSlice<f32>> {
+        if let Some(mut s) = self.free_slabs.pop() {
+            self.s.memset_zeros(&mut s)?;
+            return Ok(s);
+        }
+        Ok(self.s.alloc_zeros::<f32>(self.cfg.state_floats().max(1))?)
+    }
+
+    fn ensure_state(&mut self, seq: SeqId, start_pos: usize) -> Result<()> {
+        if !self.states.contains_key(&seq) {
+            let slab = self.alloc_slab()?;
+            self.states.insert(seq, SeqState { len: 0, slab });
+        }
+        let st = self.states.get_mut(&seq).unwrap();
+        if st.len == start_pos {
+            return Ok(());
+        }
+        if start_pos == 0 {
+            self.s.memset_zeros(&mut st.slab)?;
+            st.len = 0;
+            return Ok(());
+        }
+        bail!(
+            "Nemotron-H recurrent state of seq {seq} is at position {} but the forward starts at {start_pos}: \
+             it cannot be rebuilt from a prefix-cache hit (run with prefix caching off)",
+            st.len
+        )
+    }
+
+    fn snapshot(&self, seq: SeqId) -> Result<CudaSlice<f32>> {
+        let st = &self.states[&seq];
+        let mut snap = self.s.alloc_zeros::<f32>(st.slab.len())?;
+        self.s.memcpy_dtod(&st.slab, &mut snap)?;
+        Ok(snap)
+    }
+
+    // ---- forward ---------------------------------------------------------------------------
+
+    fn forward_group(
+        &mut self,
+        items: &[ForwardItem],
+        all_rows: bool,
+        record_pending: bool,
+    ) -> Result<Vec<Vec<Vec<f32>>>> {
+        if items.is_empty() {
+            return Ok(vec![]);
+        }
+        let m: usize = items.iter().map(|it| it.tokens.len()).sum();
+        ensure!(items.iter().all(|it| !it.tokens.is_empty()), "empty forward item");
+        ensure!(m <= self.max_rows || all_rows, "forward group of {m} rows exceeds the {} row limit", self.max_rows);
+        for (i, it) in items.iter().enumerate() {
+            ensure!(items[..i].iter().all(|o| o.seq != it.seq), "sequence {} appears twice in one forward", it.seq);
+            for &tok in &it.tokens {
+                ensure!((tok as usize) < self.cfg.vocab, "token {tok} >= vocab {}", self.cfg.vocab);
+            }
+        }
+        self.ensure_rows(m);
+        {
+            // Routing scratch must cover verify groups larger than `max_rows`.
+            let tk = self.cfg.top_k.max(1);
+            if self.top_ids.borrow().len() < m * tk {
+                *self.top_ids.borrow_mut() = self.s.alloc_zeros::<u32>(m * tk)?;
+                *self.top_w.borrow_mut() = self.s.alloc_zeros::<f32>(m * tk)?;
+            }
+        }
+        for it in items {
+            if !record_pending {
+                self.pending.remove(&it.seq);
+            }
+            self.ensure_state(it.seq, it.start_pos)?;
+            if record_pending {
+                let snap = self.snapshot(it.seq)?;
+                self.pending.insert(
+                    it.seq,
+                    Pending {
+                        snap,
+                        start_pos: it.start_pos,
+                        tokens: it.tokens.clone(),
+                        block_table: it.block_table.clone(),
+                    },
+                );
+            }
+        }
+        let res = self.run_group(items, all_rows);
+        if res.is_err() {
+            for it in items {
+                if let Some(st) = self.states.remove(&it.seq) {
+                    self.free_slabs.push(st.slab);
+                }
+                self.pending.remove(&it.seq);
+            }
+        } else {
+            for it in items {
+                if let Some(st) = self.states.get_mut(&it.seq) {
+                    st.len = it.start_pos + it.tokens.len();
+                }
+            }
+        }
+        res
+    }
+
+    fn run_group(&self, items: &[ForwardItem], all_rows: bool) -> Result<Vec<Vec<Vec<f32>>>> {
+        let cfg = &self.cfg;
+        let m: usize = items.iter().map(|it| it.tokens.len()).sum();
+        let n_items = items.len();
+        let max_blocks = items.iter().map(|it| it.block_table.len()).max().unwrap_or(1).max(1);
+        let (mut ids, mut slots) = (vec![], vec![]);
+        let (mut item_start, mut item_len, mut seq_lens) = (vec![], vec![], vec![]);
+        let mut btables = vec![0u32; n_items * max_blocks];
+        let n_mamba = cfg.n_mamba();
+        let mut conv_ptrs = vec![0u64; (n_mamba * n_items).max(1)];
+        let mut ssm_ptrs = vec![0u64; (n_mamba * n_items).max(1)];
+        {
+            let pool = self.kv_pool.borrow();
+            let mut row = 0u32;
+            for (i, it) in items.iter().enumerate() {
+                ids.extend_from_slice(&it.tokens);
+                if cfg.n_attn() > 0 {
+                    slots.extend(pool.build_slots(&it.block_table, it.start_pos, it.tokens.len())?);
+                    btables[i * max_blocks..i * max_blocks + it.block_table.len()].copy_from_slice(&it.block_table);
+                } else {
+                    slots.extend(std::iter::repeat_n(0u32, it.tokens.len()));
+                }
+                item_start.push(row);
+                item_len.push(it.tokens.len() as u32);
+                seq_lens.push((it.start_pos + it.tokens.len()) as u32);
+                row += it.tokens.len() as u32;
+                let slab = &self.states[&it.seq].slab;
+                let base = slab.device_ptr(&self.s).0;
+                let per = (cfg.conv_floats() + cfg.ssm_floats()) as u64 * 4;
+                for j in 0..n_mamba {
+                    conv_ptrs[j * n_items + i] = base + j as u64 * per;
+                    ssm_ptrs[j * n_items + i] = base + j as u64 * per + cfg.conv_floats() as u64 * 4;
+                }
+            }
+        }
+        let s = &self.s;
+        let b = Batch {
+            m,
+            n_items,
+            all_decode: items.iter().all(|it| it.tokens.len() == 1),
+            item_start: s.clone_htod(&item_start)?,
+            item_len: s.clone_htod(&item_len)?,
+            conv_ptrs: s.clone_htod(&conv_ptrs)?,
+            ssm_ptrs: s.clone_htod(&ssm_ptrs)?,
+            slots: s.clone_htod(&slots)?,
+            btables: s.clone_htod(&btables)?,
+            seq_lens: s.clone_htod(&seq_lens)?,
+            max_blocks,
+            ids: s.clone_htod(&ids)?,
+            start_pos: items.iter().map(|it| it.start_pos).collect(),
+            lens: items.iter().map(|it| it.tokens.len()).collect(),
+            tables: items.iter().map(|it| it.block_table.clone()).collect(),
+        };
+        let x = self.run_layers(&b)?;
+        let mut sel = Vec::new();
+        let mut row0 = 0usize;
+        let mut counts = Vec::with_capacity(items.len());
+        for it in items {
+            let n = it.tokens.len();
+            let mut c = 0;
+            if it.need_logits {
+                if all_rows {
+                    sel.extend(row0..row0 + n);
+                    c = n;
+                } else {
+                    sel.push(row0 + n - 1);
+                    c = 1;
+                }
+            }
+            counts.push(c);
+            row0 += n;
+        }
+        let mut out = Vec::with_capacity(items.len());
+        if sel.is_empty() {
+            s.synchronize()?;
+            out.resize(items.len(), vec![]);
+        } else {
+            let mut rows = self.lm_rows(&x, &sel)?.into_iter();
+            for c in counts {
+                out.push(rows.by_ref().take(c).collect());
+            }
+        }
+        self.give(x);
+        Ok(out)
+    }
+
+    fn split_item(&self, it: &ForwardItem) -> Vec<ForwardItem> {
+        let n = it.tokens.len();
+        let mut out = Vec::new();
+        let mut c0 = 0;
+        while c0 < n {
+            let c1 = (c0 + self.max_rows).min(n);
+            out.push(ForwardItem {
+                seq: it.seq,
+                tokens: it.tokens[c0..c1].to_vec(),
+                start_pos: it.start_pos + c0,
+                block_table: it.block_table.clone(),
+                need_logits: it.need_logits && c1 == n,
+                embed_overrides: vec![],
+            });
+            c0 = c1;
+        }
+        out
+    }
+}
+
+impl Backend for NemotronHBackend {
+    fn info(&self) -> BackendInfo {
+        let pool = self.kv_pool.borrow();
+        BackendInfo {
+            num_kv_blocks: pool.num_blocks,
+            block_size: pool.block_size,
+            vocab: self.cfg.vocab,
+            max_context: self.cfg.max_context,
+        }
+    }
+
+    fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let mut groups: Vec<Vec<ForwardItem>> = vec![vec![]];
+        let mut rows = 0usize;
+        let mut owner: Vec<usize> = Vec::new();
+        for (i, it) in items.iter().enumerate() {
+            let pieces = if it.tokens.len() > self.max_rows { self.split_item(it) } else { vec![it.clone()] };
+            for p in pieces {
+                if rows + p.tokens.len() > self.max_rows && !groups.last().unwrap().is_empty() {
+                    groups.push(vec![]);
+                    rows = 0;
+                }
+                rows += p.tokens.len();
+                groups.last_mut().unwrap().push(p);
+                owner.push(i);
+            }
+        }
+        let mut per_item: Vec<Option<Vec<f32>>> = vec![None; items.len()];
+        let mut piece = 0usize;
+        for g in &groups {
+            let res = self.forward_group(g, false, false)?;
+            for r in res {
+                if let Some(row) = r.into_iter().next() {
+                    per_item[owner[piece]] = Some(row);
+                }
+                piece += 1;
+            }
+        }
+        Ok(items.iter().zip(per_item).filter(|(it, _)| it.need_logits).map(|(_, r)| r.unwrap_or_default()).collect())
+    }
+
+    fn mixed_batch(&self) -> bool {
+        true
+    }
+
+    fn batched_verify(&self) -> bool {
+        true
+    }
+
+    fn verify_draft(
+        &mut self,
+        seq: SeqId,
+        start_pos: usize,
+        tokens: &[u32],
+        block_table: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        let it = ForwardItem {
+            seq,
+            tokens: tokens.to_vec(),
+            start_pos,
+            block_table: block_table.to_vec(),
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        Ok(self.forward_group(&[it], true, true)?.pop().unwrap_or_default())
+    }
+
+    fn verify_batch(&mut self, items: &[ForwardItem], _greedy: bool) -> Result<Vec<Vec<StepLogits>>> {
+        let items: Vec<ForwardItem> = items
+            .iter()
+            .cloned()
+            .map(|mut it| {
+                it.need_logits = true;
+                it
+            })
+            .collect();
+        let rows = self.forward_group(&items, true, true)?;
+        Ok(rows.into_iter().map(|r| r.into_iter().map(StepLogits::Full).collect()).collect())
+    }
+
+    /// Roll the recurrent state back after speculative rejection: restore the pre-verify snapshot and
+    /// replay the accepted prefix. (K/V rows past `new_computed_len` are overwritten later.)
+    fn truncate_seq(&mut self, seq: SeqId, new_computed_len: usize) {
+        let Some(p) = self.pending.remove(&seq) else { return };
+        let full_end = p.start_pos + p.tokens.len();
+        if new_computed_len >= full_end {
+            return;
+        }
+        let n_keep = new_computed_len.saturating_sub(p.start_pos);
+        let restored = match self.states.get_mut(&seq) {
+            Some(st) => match self.s.memcpy_dtod(&p.snap, &mut st.slab) {
+                Ok(()) => {
+                    st.len = p.start_pos;
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(seq, "Nemotron-H snapshot restore failed: {e:#}");
+                    false
+                }
+            },
+            None => false,
+        };
+        if !restored {
+            if let Some(st) = self.states.remove(&seq) {
+                self.free_slabs.push(st.slab);
+            }
+            return;
+        }
+        if n_keep > 0 {
+            let it = ForwardItem {
+                seq,
+                tokens: p.tokens[..n_keep].to_vec(),
+                start_pos: p.start_pos,
+                block_table: p.block_table,
+                need_logits: false,
+                embed_overrides: vec![],
+            };
+            if let Err(e) = self.forward_group(&[it], false, false) {
+                tracing::warn!(seq, "Nemotron-H rollback replay failed: {e:#}");
+            }
+        }
+    }
+
+    fn embed(&mut self, _inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+        bail!("Nemotron-H is a chat/completion model; use /v1/chat/completions")
+    }
+
+    fn release(&mut self, seq: SeqId) {
+        if let Some(st) = self.states.remove(&seq) {
+            self.free_slabs.push(st.slab);
+        }
+        self.pending.remove(&seq);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tllm_core::nemotron_h_ref::{build_synthetic_nemotron_h_gguf, NemotronHRef};
+
+    fn agree(c: &[f32], g: &[f32], what: &str) {
+        assert_eq!(c.len(), g.len(), "{what}: logits length");
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&a, &b) in c.iter().zip(g) {
+            dot += a as f64 * b as f64;
+            na += a as f64 * a as f64;
+            nb += b as f64 * b as f64;
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt());
+        assert!(g.iter().all(|v| v.is_finite()), "{what}: non-finite logits");
+        let am = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap();
+        assert!(cos >= 0.999, "{what}: cosine {cos}");
+        let mut idx: Vec<usize> = (0..g.len()).collect();
+        idx.sort_by(|&x, &y| g[y].total_cmp(&g[x]));
+        assert!(idx.iter().take(3).any(|&i| i == am(c)), "{what}: CPU argmax {} not in GPU top-3", am(c));
+    }
+
+    #[test]
+    fn config_from_synthetic_gguf() {
+        let path = build_synthetic_nemotron_h_gguf("cuda-nh-cfg");
+        let g = Gguf::open(&path).unwrap();
+        let cfg = NhConfig::from_gguf(&g).unwrap();
+        assert_eq!(cfg.n_layers(), 8);
+        assert_eq!((cfg.n_mamba(), cfg.n_attn()), (4, 1));
+        assert_eq!((cfg.conv_dim(), cfg.proj_dim(), cfg.d_inner()), (128, 64 + 128 + 4, 64));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// GPU logits vs the naive f32 oracle on the synthetic model across prefill, decode, speculative
+    /// verify + truncate (snapshot / replay), and a two-sequence mixed batch. Skips without a driver.
+    #[test]
+    fn cuda_matches_reference_prefill_decode_verify_truncate() {
+        if !crate::driver_present() {
+            eprintln!("skip cuda_matches_reference_prefill_decode_verify_truncate: no NVIDIA driver on this host");
+            return;
+        }
+        let path = build_synthetic_nemotron_h_gguf("cuda-nh-parity");
+        let oracle = NemotronHRef::load(&path).unwrap();
+        let g = Gguf::open(&path).unwrap();
+        let cfg = NhConfig::from_gguf(&g).unwrap();
+        drop(g);
+        let opts = NhLoadOpts {
+            ordinal: 0,
+            cc: ComputeCap::new(8, 0),
+            kv_bytes_budget: 0,
+            kv_cache_dtype: "f16".into(),
+            kv_block_size: 8,
+            max_context: 64,
+            max_rows: 8,
+            max_seqs: 4,
+        };
+        let mut gpu = NemotronHBackend::load_gguf(&path, cfg, opts).unwrap();
+        let bt: Vec<u32> = (0..8).collect();
+        let item = |seq: u64, tokens: Vec<u32>, start_pos: usize| ForwardItem {
+            seq,
+            tokens,
+            start_pos,
+            block_table: bt.clone(),
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        let mut st = oracle.new_state();
+        let seq = 1u64;
+        let prompt = vec![1u32, 3, 5, 7, 2, 4, 6, 8, 9, 10]; // > max_rows: chunked prefill
+        let c = oracle.forward(&mut st, &prompt);
+        let o = gpu.forward(&[item(seq, prompt.clone(), 0)]).unwrap();
+        agree(c.last().unwrap(), &o[0], "prefill");
+        let mut pos = prompt.len();
+        for tok in [6u32, 8, 10, 9, 11, 3] {
+            let c = oracle.forward(&mut st, &[tok]);
+            let o = gpu.forward(&[item(seq, vec![tok], pos)]).unwrap();
+            agree(&c[0], &o[0], &format!("decode pos {pos}"));
+            pos += 1;
+        }
+        // Verify 3 rows, accept 1 (reject the rest), then keep decoding.
+        let snap = st.clone();
+        let c_ver = oracle.forward(&mut st, &[5, 7, 9]);
+        let g_ver = gpu.verify_draft(seq, pos, &[5, 7, 9], &bt).unwrap();
+        assert_eq!(g_ver.len(), 3);
+        for i in 0..3 {
+            agree(&c_ver[i], &g_ver[i], &format!("verify row {i}"));
+        }
+        st = snap;
+        let _ = oracle.forward(&mut st, &[5]);
+        pos += 1;
+        gpu.truncate_seq(seq, pos);
+        for tok in [4u32, 12, 13] {
+            let c = oracle.forward(&mut st, &[tok]);
+            let o = gpu.forward(&[item(seq, vec![tok], pos)]).unwrap();
+            agree(&c[0], &o[0], &format!("decode after truncate pos {pos}"));
+            pos += 1;
+        }
+        // Mixed batch: a second sequence prefills while the first decodes.
+        let mut st2 = oracle.new_state();
+        let c1 = oracle.forward(&mut st, &[2]);
+        let c2 = oracle.forward(&mut st2, &[1, 2, 3, 4]);
+        let o = gpu.forward(&[item(seq, vec![2], pos), item(2, vec![1, 2, 3, 4], 0)]).unwrap();
+        agree(&c1[0], &o[0], "mixed batch decode row");
+        agree(c2.last().unwrap(), &o[1], "mixed batch prefill row");
+        gpu.release(seq);
+        gpu.release(2);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}

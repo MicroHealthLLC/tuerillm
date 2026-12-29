@@ -292,6 +292,33 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
             be.allocate_kv_pools(&opts)?;
             Ok(Box::new(be))
         }
+        Arch::NemotronH => {
+            let cfg = crate::nemotron_h::NhConfig::from_gguf(req.gguf)?;
+            if req.cuda_graphs {
+                tracing::info!("Nemotron-H: CUDA-graph decode capture is not implemented yet; running eagerly");
+            }
+            if req.gpus.len() > 1 {
+                tracing::warn!(
+                    "Nemotron-H: tensor parallelism is not implemented; using GPU {ordinal} only ({} GPUs visible)",
+                    req.gpus.len()
+                );
+            }
+            let be = crate::nemotron_h::NemotronHBackend::load_gguf(
+                req.path,
+                cfg,
+                crate::nemotron_h::NhLoadOpts {
+                    ordinal,
+                    cc,
+                    kv_bytes_budget: req.plan.kv_bytes,
+                    kv_cache_dtype: req.kv_cache_dtype.to_string(),
+                    kv_block_size: req.kv_block_size,
+                    max_context: req.plan.context as usize,
+                    max_rows: if req.chunked_prefill_size > 0 { req.chunked_prefill_size } else { 2048 },
+                    max_seqs: crate::nemotron_h::default_max_seqs(),
+                },
+            )?;
+            Ok(Box::new(be))
+        }
         Arch::Inkling2 => {
             let cfg = crate::inkling::InkConfig::from_gguf(req.gguf)?;
             if req.cuda_graphs {

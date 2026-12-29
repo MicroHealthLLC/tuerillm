@@ -654,6 +654,10 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
                 locals.push(HubResolvedPaths { main: dir.join("model.safetensors"), mmproj: None, draft: None });
                 continue;
             }
+            if let Some(dir) = hf_chat_model_dir(m) {
+                locals.push(HubResolvedPaths { main: dir.join("config.json"), mmproj: None, draft: None });
+                continue;
+            }
             locals.push(ensure_local(&h, &c, m, is_desktop.then_some(&desktop_hw)).await?);
         }
     }
@@ -722,6 +726,10 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
                     let path = &loc.main;
                     if let Some(dir) = embed_model_dir(m) {
                         runtimes.push(hf_non_gguf_runtime(&c, m, &dir, &gpus_all)?);
+                        continue;
+                    }
+                    if let Some(dir) = hf_chat_model_dir(m) {
+                        runtimes.push(hf_chat_runtime(&c, m, &dir, &gpus_all)?);
                         continue;
                     }
                     if path.extension().and_then(|s| s.to_str()) != Some("gguf") {
@@ -985,6 +993,100 @@ fn infer_mock_kind(m: &ModelEntry) -> ModelKind {
     }
 }
 
+/// A local Hugging Face directory holding a Nemotron-H checkpoint (`config.json` with
+/// `model_type = nemotron_h`, sharded `model-*.safetensors`, `tokenizer.json`): served by the CUDA
+/// Nemotron-H backend straight from the BF16 safetensors (quantized to `Q8_0` on load).
+fn hf_chat_model_dir(m: &ModelEntry) -> Option<PathBuf> {
+    let dir = PathBuf::from(&m.source);
+    if !dir.is_dir() || !dir.join("tokenizer.json").is_file() {
+        return None;
+    }
+    let cfg: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
+    (cfg.get("model_type")?.as_str()? == "nemotron_h").then_some(dir)
+}
+
+/// Runtime for a Hugging Face Nemotron-H safetensors directory (see [`hf_chat_model_dir`]).
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+fn hf_chat_runtime(c: &Config, m: &ModelEntry, dir: &Path, gpus_all: &[GpuInfo]) -> Result<tllm_server::ModelRuntime> {
+    use tllm_core::engine::{spawn, EngineOptions};
+    let spec = ModelSpec::from_hf_dir(dir, None)?;
+    let cfg_json: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+    let cfg = tllm_cuda::nemotron_h::NhConfig::from_hf_json(&cfg_json)?;
+    let tok = tllm_core::tokenizer::Tokenizer::from_hf_dir(dir)?;
+    let grammar_pieces = Arc::new(tok.grammar_pieces());
+    let special_mask = Arc::new(tok.special_mask().to_vec());
+    let bos = tok.bos.map(|b| tok.decode(&[b], false)).unwrap_or_default();
+    let eos = tok.eos.map(|b| tok.decode(&[b], false)).unwrap_or_default();
+    let tmpl_src = std::fs::read_to_string(dir.join("chat_template.jinja")).ok().or_else(|| {
+        let tc: Value = serde_json::from_slice(&std::fs::read(dir.join("tokenizer_config.json")).ok()?).ok()?;
+        tc.get("chat_template")?.as_str().map(str::to_string)
+    });
+    let template = match tmpl_src {
+        Some(src) => Some(tllm_core::template::ChatTemplate::new(&src, &bos, &eos)?),
+        None => None,
+    };
+    let mut stop_ids: Vec<u32> = tok.eos.into_iter().collect();
+    for s in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>"] {
+        if let Some(id) = tok.token_id(s) {
+            stop_ids.push(id);
+        }
+    }
+    stop_ids.sort_unstable();
+    stop_ids.dedup();
+
+    let sel = gpu::select(gpus_all, if m.gpus.is_empty() { &c.engine.gpus } else { &m.gpus });
+    let first = sel.first().or_else(|| gpus_all.first());
+    let ordinal = first.map(|g| g.ordinal as usize).unwrap_or(0);
+    let cc = first.map(|g| g.cc).unwrap_or_else(|| ComputeCap::new(8, 0));
+    let context = effective_context(c, m, &spec) as usize;
+    let kv_dtype = if m.kv_cache_dtype.is_empty() { c.engine.kv_cache_dtype.as_str() } else { m.kv_cache_dtype.as_str() };
+    let be = tllm_cuda::nemotron_h::NemotronHBackend::load_hf(
+        dir,
+        cfg,
+        tllm_cuda::nemotron_h::NhLoadOpts {
+            ordinal,
+            cc,
+            kv_bytes_budget: 0,
+            kv_cache_dtype: tllm_core::config::normalize_kv_cache_dtype(kv_dtype).to_string(),
+            kv_block_size: c.engine.kv_block_size as usize,
+            max_context: context,
+            max_rows: if c.engine.chunked_prefill_size > 0 { c.engine.chunked_prefill_size as usize } else { 2048 },
+            max_seqs: tllm_cuda::nemotron_h::default_max_seqs(),
+        },
+    )
+    .with_context(|| format!("load Nemotron-H safetensors model {}", m.name))?;
+    tracing::info!("{}: loaded Nemotron-H from safetensors {}", m.name, dir.display());
+    let replica = spawn(
+        Box::new(be),
+        EngineOptions {
+            max_batch_tokens: (if m.max_batch_tokens > 0 { m.max_batch_tokens } else { c.engine.max_batch_tokens })
+                as usize,
+            max_seqs: (if m.max_seqs > 0 { m.max_seqs } else { c.engine.max_seqs }) as usize,
+            prefix_cache: false,
+            enable_mixed_chunk: c.engine.enable_mixed_chunk,
+            schedule_policy: tllm_core::scheduler::SchedulePolicy::parse(&c.engine.schedule_policy),
+            async_scheduling: c.engine.async_scheduling,
+            long_prefill_token_threshold: c.engine.long_prefill_token_threshold as usize,
+            ..Default::default()
+        },
+        &m.name,
+    );
+    Ok(tllm_server::ModelRuntime {
+        name: m.name.clone(),
+        arch: spec.arch.clone(),
+        kind: spec.kind,
+        tokenizer: Arc::new(tok),
+        grammar_pieces,
+        special_mask,
+        template,
+        replicas: vec![replica],
+        stop_ids,
+        max_context: context,
+        created: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        source: m.source.clone(),
+    })
+}
+
 /// Build a servable runtime for any non-GGUF Hugging Face model directory (`Safetensors`, `ONNX`, `BIN`):
 /// Mistral Embed tower, BERT/RoBERTa/XLM-R/ModernBERT/BGE embeddings & rerankers & classifiers,
 /// Whisper/Moonshine STT, Kokoro/Parler/Orpheus TTS, ACE-Step/MusicGen, and Wan2.1/LTX-Video!
@@ -1111,7 +1213,10 @@ fn runtime_from(
     let single_gpu_glimmer = spec.arch == tllm_core::arch::Arch::MuseGlimmer && c.engine.parallel == "dp1";
     let prefix_cache = allow_prefix_cache
         && c.engine.prefix_cache
-        && !matches!(spec.arch, tllm_core::arch::Arch::NemoChonk | tllm_core::arch::Arch::Inkling2)
+        && !matches!(
+            spec.arch,
+            tllm_core::arch::Arch::NemoChonk | tllm_core::arch::Arch::Inkling2 | tllm_core::arch::Arch::NemotronH
+        )
         && !single_gpu_glimmer;
     let spec_mode_str = if m.draft.eq_ignore_ascii_case("off") || m.draft.eq_ignore_ascii_case("none") {
         "off".to_string()

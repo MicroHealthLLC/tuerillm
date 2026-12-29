@@ -72,6 +72,9 @@ mod kernels {
     /// `ink_moe_up_f32` with fused SiTU-GLU, `ink_moe_down_f32` with fused routed-weight sum).
     mod ink_moe;
 
+    /// Nemotron-H Mamba-2 kernels (`nemh_*`): conv + SiLU with state, SSD recurrence, gated group RMSNorm.
+    mod nemh_k;
+
     /// Fused BF16 1-stage & 2-stage PCIe all-reduce, row deinterleavers, `[gate; up]` split+act,
     /// `argmax_rows_val_f32`, and on-GPU Gumbel-Max sampling.
     mod fused_ops;
