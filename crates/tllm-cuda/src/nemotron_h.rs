@@ -660,6 +660,14 @@ struct Bank {
     _bytes: CudaSlice<u8>,
     ptrs: CudaSlice<u64>,
     ty: GgmlType,
+    /// Fragment-ordered `Q8_0` (`moe::repack_q8_frag`) for the tensor-core grouped kernels.
+    frag: bool,
+}
+
+/// `TLLM_NH_MOE=legacy` keeps the plain `Q8_0` expert layout (dp4a grouped GEMV / W8A8 prefill tiles).
+fn nh_frag_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("TLLM_NH_MOE").is_ok_and(|v| v == "legacy"))
 }
 
 /// `TLLM_NH_QUANT`: `q8_0` (default), `mxfp4` (routed experts in MXFP4, half the bytes) or `mxfp4-all`
@@ -672,13 +680,22 @@ fn nh_quant_mode() -> (bool, bool) {
     }
 }
 
-fn load_bank(s: &Arc<CudaStream>, src: &Src, layer: usize, up: bool, n_exp: usize, mx: bool) -> Result<Bank> {
+fn load_bank(
+    s: &Arc<CudaStream>,
+    src: &Src,
+    layer: usize,
+    up: bool,
+    n_exp: usize,
+    mx: bool,
+    frag: bool,
+) -> Result<Bank> {
     let mut slab: Vec<u8> = Vec::new();
     let mut per = 0usize;
     for e in 0..n_exp {
         let raw = src.expert(layer, up, e)?;
         ensure!(raw.n_in.is_multiple_of(32), "expert width {} must be a multiple of 32", raw.n_in);
         let q = to_q8_0(&raw, mx)?;
+        let q: Cow<[u8]> = if frag { Cow::Owned(crate::moe::repack_q8_frag(&q, raw.n_out, raw.n_in)) } else { q };
         if e == 0 {
             per = q.len();
             slab.reserve(per * n_exp);
@@ -689,7 +706,7 @@ fn load_bank(s: &Arc<CudaStream>, src: &Src, layer: usize, up: bool, n_exp: usiz
     let dev = upload_bytes(s, &slab)?;
     let base = dev.device_ptr(s).0;
     let ptrs: Vec<u64> = (0..n_exp).map(|e| base + (e * per) as u64).collect();
-    Ok(Bank { _bytes: dev, ptrs: s.clone_htod(&ptrs)?, ty: if mx { GgmlType::MXFP4 } else { GgmlType::Q8_0 } })
+    Ok(Bank { _bytes: dev, ptrs: s.clone_htod(&ptrs)?, ty: if mx { GgmlType::MXFP4 } else { GgmlType::Q8_0 }, frag })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -919,6 +936,14 @@ impl NemotronHBackend {
         let fvec = |name: &str| -> Result<CudaSlice<f32>> { Ok(s.clone_htod(&src.vec_f32(name)?)?) };
 
         let (mx_exp, mx_dense) = nh_quant_mode();
+        let frag_exp = !mx_exp
+            && nh_frag_enabled()
+            && gm.has_frag()
+            && cfg.kinds.contains(&NhKind::Moe)
+            && crate::moe::frag_shape_ok(cfg.hidden, cfg.moe_ff);
+        if frag_exp {
+            tracing::info!("Nemotron-H: fragment-ordered Q8_0 experts (int8 tensor-core grouped MoE)");
+        }
         if mx_exp {
             tracing::info!("Nemotron-H: MXFP4 weights (experts{})", if mx_dense { " + dense projections" } else { "" });
         }
@@ -976,8 +1001,8 @@ impl NemotronHBackend {
                         norm,
                         router,
                         bias: v(K::RouterBias)?,
-                        up: load_bank(&s, &src, i, true, cfg.n_exp, mx_exp)?,
-                        down: load_bank(&s, &src, i, false, cfg.n_exp, mx_exp)?,
+                        up: load_bank(&s, &src, i, true, cfg.n_exp, mx_exp, frag_exp)?,
+                        down: load_bank(&s, &src, i, false, cfg.n_exp, mx_exp, frag_exp)?,
                         up_sh: wd(K::UpSh)?,
                         down_sh: wd(K::DownSh)?,
                     })
@@ -1338,8 +1363,47 @@ impl NemotronHBackend {
             down_ty: w.down.ty,
             act_kind: 2,
             clamp: 0.0,
+            frag: w.up.frag,
         };
-        if m <= crate::moe::MAX_TOKENS && m < nh_w8a8_min() {
+        if w.up.frag {
+            if m <= crate::moe::MAX_TOKENS {
+                let mut sc = self.moe_bufs.borrow_mut();
+                let sc = &mut *sc;
+                self.gm.forward(
+                    &self.s,
+                    &mut out,
+                    normed,
+                    &ids,
+                    &tw,
+                    &w.up.ptrs,
+                    None,
+                    &w.down.ptrs,
+                    &shape,
+                    m,
+                    MoeBufs {
+                        z_act: &mut sc.z_act,
+                        exp_counts: &mut sc.counts,
+                        exp_pairs: &mut sc.pairs,
+                        active: &mut sc.active,
+                        n_active: &mut sc.n_active,
+                        inter_act: &mut sc.inter_act,
+                    },
+                )?;
+            } else {
+                self.gm.forward_prefill(
+                    &self.s,
+                    &mut out,
+                    normed,
+                    &ids,
+                    &tw,
+                    &w.up.ptrs,
+                    None,
+                    &w.down.ptrs,
+                    &shape,
+                    m,
+                )?;
+            }
+        } else if m <= crate::moe::MAX_TOKENS && m < nh_w8a8_min() {
             let mut sc = self.moe_bufs.borrow_mut();
             let sc = &mut *sc;
             self.gm.forward(

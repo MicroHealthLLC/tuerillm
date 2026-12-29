@@ -65,6 +65,9 @@ pub struct MoeShape {
     /// `2` = clamped squared ReLU (`clamp > 0` softcaps), else SiLU (gate-activated when gated).
     pub act_kind: u32,
     pub clamp: f32,
+    /// Expert weights are in the fragment-ordered `Q8_0` layout (`nemh_moe`, `repack_q8_frag`): the
+    /// `m16n8k32` tensor-core kernels serve up / down (sqrelu experts, `Q8_0` only).
+    pub frag: bool,
 }
 
 /// Caller-owned device buffers (the `NemoChonk` workspace already holds all of them).
@@ -88,6 +91,12 @@ pub struct GroupedMoe {
     down_mx: CudaFunction,
     down_q8: CudaFunction,
     align: CudaFunction,
+    /// `nemh_moe_*` (sm_80+ PTX only).
+    frag_up: Option<CudaFunction>,
+    frag_down: Option<CudaFunction>,
+    /// 32-pair dynamic-shared-memory variants for prefill-sized expert batches.
+    frag_up4: Option<CudaFunction>,
+    frag_down4: Option<CudaFunction>,
     n_sm: u32,
     scratch: Mutex<Option<PrefillScratch>>,
 }
@@ -106,6 +115,91 @@ const UP_VARIANTS: [(&str, bool, bool, u32, u32); 8] = [
 /// Down kernels: 32 lanes per row, 4 rows per lane -> 256 threads.
 const DOWN_THREADS: u32 = 256;
 
+/// Staged-activation bytes of the fragment kernels (16 pairs of `K + 16` quants plus their scales).
+fn frag4_attr(f: CudaFunction) -> Option<CudaFunction> {
+    f.set_attribute(
+        cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+        frag_smem4(2688) as i32,
+    )
+    .ok()?;
+    Some(f)
+}
+
+/// Dynamic shared memory of the 32-pair variants.
+fn frag_smem4(k: u32) -> usize {
+    32 * (k as usize + 16) + 32 * (k as usize / 32) * 4
+}
+
+fn frag_smem(k: u32) -> usize {
+    16 * (k as usize + 16) + 16 * (k as usize / 32) * 4
+}
+
+/// The fragment-layout kernels cover ungated squared-ReLU `Q8_0` experts whose widths are
+/// multiples of 32 and whose staged activations fit the 48 KiB static shared memory.
+fn frag_supported(shape: &MoeShape, has_gate: bool) -> bool {
+    !has_gate
+        && shape.act_kind == 2
+        && shape.up_ty == GgmlType::Q8_0
+        && shape.down_ty == GgmlType::Q8_0
+        && frag_smem(shape.n_in) <= 49152
+        && frag_smem(shape.n_ff) <= 49152
+}
+
+/// Whether an ungated sqrelu `Q8_0` expert block of this geometry can use the fragment kernels.
+pub fn frag_shape_ok(n_in: usize, n_ff: usize) -> bool {
+    n_in.is_multiple_of(32)
+        && n_ff.is_multiple_of(32)
+        && frag_smem(n_in as u32) <= 49152
+        && frag_smem(n_ff as u32) <= 49152
+}
+
+/// Repack plain `Q8_0` rows (`n_rows x (n_in / 32)` blocks of 34 bytes) into the fragment order of
+/// the `nemh_moe` kernels (see `nemh_moe.rs`). `n_rows` and `n_in` must be multiples of 32.
+pub fn repack_q8_frag(src: &[u8], n_rows: usize, n_in: usize) -> Vec<u8> {
+    assert!(n_rows.is_multiple_of(32) && n_in.is_multiple_of(32), "fragment repack needs 32-aligned shapes");
+    let nkb = n_in / 32;
+    let row_bytes = nkb * 34;
+    assert!(src.len() >= n_rows * row_bytes, "short Q8_0 tensor");
+    let mut out = vec![0u8; n_rows * row_bytes];
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(n_rows / 32).max(1);
+    let units = n_rows / 32;
+    let per = units.div_ceil(threads);
+    std::thread::scope(|sc| {
+        for (ci, chunk) in out.chunks_mut(per * nkb * 1088).enumerate() {
+            sc.spawn(move || {
+                for (ui, unit) in chunk.chunks_mut(nkb * 1088).enumerate() {
+                    let u = ci * per + ui;
+                    for kb in 0..nkb {
+                        let rec = &mut unit[kb * 1088..(kb + 1) * 1088];
+                        let qs = |row: usize, k: usize| -> [u8; 4] {
+                            let o = (u * 32 + row) * row_bytes + kb * 34 + 2 + k;
+                            [src[o], src[o + 1], src[o + 2], src[o + 3]]
+                        };
+                        for t in 0..2 {
+                            for lane in 0..32 {
+                                let (g, q) = (lane / 4, lane % 4);
+                                let (r0, r1) = (16 * t + g, 16 * t + g + 8);
+                                let o = t * 512 + lane * 16;
+                                rec[o..o + 4].copy_from_slice(&qs(r0, 4 * q));
+                                rec[o + 4..o + 8].copy_from_slice(&qs(r1, 4 * q));
+                                rec[o + 8..o + 12].copy_from_slice(&qs(r0, 16 + 4 * q));
+                                rec[o + 12..o + 16].copy_from_slice(&qs(r1, 16 + 4 * q));
+                            }
+                            for g in 0..8 {
+                                let so = |row: usize| (u * 32 + row) * row_bytes + kb * 34;
+                                let o = 1024 + t * 32 + g * 4;
+                                rec[o..o + 2].copy_from_slice(&src[so(16 * t + g)..so(16 * t + g) + 2]);
+                                rec[o + 2..o + 4].copy_from_slice(&src[so(16 * t + g + 8)..so(16 * t + g + 8) + 2]);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
 fn is_quant(t: GgmlType) -> bool {
     matches!(t, GgmlType::MXFP4 | GgmlType::Q8_0)
 }
@@ -120,6 +214,12 @@ impl GroupedMoe {
             .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
             .unwrap_or(80)
             .max(1) as u32;
+        // The tensor-core fragment kernels live in the sm_80 artifact (Ampere+ only).
+        let m80 = if ctx.compute_capability().map(|c| c.0).unwrap_or(0) >= 8 {
+            ctx.load_module(Ptx::from_src(crate::ptx::KERNELS_PTX_SM80)).ok()
+        } else {
+            None
+        };
         Ok(Self {
             prep: f("moe_mmvq_prep")?,
             up: UP_VARIANTS
@@ -129,9 +229,18 @@ impl GroupedMoe {
             down_mx: f("moe_mmvq_down_mx")?,
             down_q8: f("moe_mmvq_down_q8")?,
             align: f("moe_mmvq_align")?,
+            frag_up: m80.as_ref().and_then(|m| m.load_function("nemh_moe_up_f32").ok()),
+            frag_down: m80.as_ref().and_then(|m| m.load_function("nemh_moe_down_f32").ok()),
+            frag_up4: m80.as_ref().and_then(|m| m.load_function("nemh_moe_up4_f32").ok()).and_then(frag4_attr),
+            frag_down4: m80.as_ref().and_then(|m| m.load_function("nemh_moe_down4_f32").ok()).and_then(frag4_attr),
             n_sm,
             scratch: Mutex::new(None),
         })
+    }
+
+    /// Whether the fragment-layout tensor-core kernels are present (sm_80+ PTX).
+    pub fn has_frag(&self) -> bool {
+        self.frag_up.is_some() && self.frag_down.is_some()
     }
 
     /// The per-context instance for `stream` (loaded once per context, then shared).
@@ -164,7 +273,8 @@ impl GroupedMoe {
 
     /// Whether [`Self::forward`] serves this layer at `t_n` tokens (`t_n > 64` = prefill path).
     pub fn supports(shape: &MoeShape, has_gate: bool, t_n: usize) -> bool {
-        t_n >= 1
+        (!shape.frag || frag_supported(shape, has_gate))
+            && t_n >= 1
             && shape.n_in.is_multiple_of(32)
             && shape.n_ff.is_multiple_of(32)
             && shape.n_in > 0
@@ -408,6 +518,34 @@ impl GroupedMoe {
     fn launch_up(&self, st: &Arc<CudaStream>, p: &Ptrs, shape: &MoeShape, n_pairs: u32) -> Result<()> {
         // Expert rows of the grid: no more than pairs or local experts (the rest exit at once).
         let rows_y = n_pairs.min(shape.exp_cnt).max(1);
+        if shape.frag {
+            let cfg = LaunchConfig {
+                grid_dim: ((shape.n_ff / 32).div_ceil(4), rows_y, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let big = n_pairs as usize > 16 * shape.exp_cnt as usize
+                && self.frag_up4.is_some()
+                && frag_smem4(shape.n_in) <= 99_000;
+            let (f, smem) =
+                if big { (self.frag_up4.as_ref(), frag_smem4(shape.n_in) as u32) } else { (self.frag_up.as_ref(), 0) };
+            let cfg = LaunchConfig { shared_mem_bytes: smem, ..cfg };
+            let mut lb = st.launch_builder(f.context("fragment MoE kernels need the sm_80 PTX")?);
+            lb.arg(&p.inter_act)
+                .arg(&p.z_act)
+                .arg(&p.up)
+                .arg(&p.counts)
+                .arg(&p.pairs)
+                .arg(&p.offs)
+                .arg(&p.active)
+                .arg(&p.n_active)
+                .arg(&shape.top_k)
+                .arg(&shape.n_in)
+                .arg(&shape.n_ff)
+                .arg(&shape.clamp);
+            unsafe { lb.launch(cfg) }?;
+            return Ok(());
+        }
         let mx = shape.up_ty == GgmlType::MXFP4;
         let (func, threads) = self.up_variant(mx, p.gate != 0, shape.n_in);
         let cfg =
@@ -433,6 +571,37 @@ impl GroupedMoe {
 
     fn launch_down(&self, st: &Arc<CudaStream>, p: &Ptrs, shape: &MoeShape, n_pairs: u32) -> Result<()> {
         let rows_y = n_pairs.min(shape.exp_cnt).max(1);
+        if shape.frag {
+            let cfg = LaunchConfig {
+                grid_dim: ((shape.n_in / 32).div_ceil(4), rows_y, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let big = n_pairs as usize > 16 * shape.exp_cnt as usize
+                && self.frag_down4.is_some()
+                && frag_smem4(shape.n_ff) <= 99_000;
+            let (f, smem) = if big {
+                (self.frag_down4.as_ref(), frag_smem4(shape.n_ff) as u32)
+            } else {
+                (self.frag_down.as_ref(), 0)
+            };
+            let cfg = LaunchConfig { shared_mem_bytes: smem, ..cfg };
+            let mut lb = st.launch_builder(f.context("fragment MoE kernels need the sm_80 PTX")?);
+            lb.arg(&p.out)
+                .arg(&p.inter_act)
+                .arg(&p.down)
+                .arg(&p.counts)
+                .arg(&p.pairs)
+                .arg(&p.offs)
+                .arg(&p.top_w)
+                .arg(&p.active)
+                .arg(&p.n_active)
+                .arg(&shape.top_k)
+                .arg(&shape.n_ff)
+                .arg(&shape.n_in);
+            unsafe { lb.launch(cfg) }?;
+            return Ok(());
+        }
         let func = if shape.down_ty == GgmlType::MXFP4 { &self.down_mx } else { &self.down_q8 };
         // Split K when few experts are active so the grid still fills the GPU.
         let tiles = shape.n_in.div_ceil(32);
@@ -587,6 +756,7 @@ mod tests {
                 down_ty: ty,
                 act_kind,
                 clamp: 16.0,
+                frag: false,
             };
             for &t_n in &[1usize, 5, 33, 64, 300] {
                 let mut ids = Vec::new();
@@ -723,7 +893,7 @@ mod tests {
         let ty = if std::env::var("BENCH_TY").is_ok_and(|v| v == "mxfp4") { GgmlType::MXFP4 } else { GgmlType::Q8_0 };
         let mut rng = Lcg(7);
         let mut keep = Vec::new();
-        let mut mk = |rows: usize, cols: usize, rng: &mut Lcg| -> Result<(CudaSlice<u64>, usize)> {
+        let mut mk = |rows: usize, cols: usize, rng: &mut Lcg| -> Result<(CudaSlice<u64>, CudaSlice<u64>, usize)> {
             let bb = if ty == GgmlType::MXFP4 { 17 } else { 34 };
             let per = rows * (cols / 32) * bb;
             let mut blob = vec![0u8; per];
@@ -739,15 +909,23 @@ mod tests {
                 }
             }
             let mut p = Vec::new();
+            let mut pf = Vec::new();
+            let fragged = if ty == GgmlType::Q8_0 { repack_q8_frag(&blob, rows, cols) } else { Vec::new() };
             for _ in 0..n_exp {
                 let b = s.clone_htod(&blob)?;
                 p.push(b.device_ptr(&s).0);
                 keep.push(b);
+                if !fragged.is_empty() {
+                    let bf = s.clone_htod(&fragged)?;
+                    pf.push(bf.device_ptr(&s).0);
+                    keep.push(bf);
+                }
             }
-            Ok((s.clone_htod(&p)?, per))
+            let pf_d = if pf.is_empty() { s.clone_htod(&p)? } else { s.clone_htod(&pf)? };
+            Ok((s.clone_htod(&p)?, pf_d, per))
         };
-        let (up, up_b) = mk(n_ff, n_in, &mut rng)?;
-        let (down, down_b) = mk(n_in, n_ff, &mut rng)?;
+        let (up, up_f, up_b) = mk(n_ff, n_in, &mut rng)?;
+        let (down, down_f, down_b) = mk(n_in, n_ff, &mut rng)?;
         let shape = MoeShape {
             exp_start: 0,
             exp_cnt: n_exp as u32,
@@ -760,7 +938,10 @@ mod tests {
             down_ty: ty,
             act_kind: 2,
             clamp: 0.0,
+            frag: false,
         };
+        let mut shape_f = shape;
+        shape_f.frag = ty == GgmlType::Q8_0;
         let pool: usize = std::env::var("BENCH_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(n_exp);
         for &t_n in &[1usize, 2, 4, 8, 16, 32, 64] {
             let mut ids = Vec::new();
@@ -790,7 +971,7 @@ mod tests {
             let mut active = s.alloc_zeros::<u32>(1024)?;
             let mut n_active = s.alloc_zeros::<u32>(1)?;
             let mut inter_act = s.alloc_zeros::<u8>(64 * top_k * n_ff / 32 * 40)?;
-            let mut time = |stages: u32| -> Result<f64> {
+            let mut time = |stages: u32, fragged: bool| -> Result<f64> {
                 let mut run = |out: &mut CudaSlice<f32>| -> Result<()> {
                     gm.forward_stages(
                         &s,
@@ -798,10 +979,10 @@ mod tests {
                         &z_d,
                         &ids_d,
                         &w_d,
-                        &up,
+                        if fragged { &up_f } else { &up },
                         None,
-                        &down,
-                        &shape,
+                        if fragged { &down_f } else { &down },
+                        if fragged { &shape_f } else { &shape },
                         t_n,
                         MoeBufs {
                             z_act: &mut z_act,
@@ -828,7 +1009,7 @@ mod tests {
             };
             if ty == GgmlType::Q8_0 {
                 let mut out2 = s.alloc_zeros::<f32>(t_n * n_in)?;
-                let mut tm = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
+                let tm = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
                     for _ in 0..5 {
                         f()?;
                     }
@@ -865,7 +1046,19 @@ mod tests {
                     touched as f64 * (up_b + down_b) as f64 / (ms * 1e-3) / 1e9
                 );
             }
-            let (t1, t2, t3) = (time(1)?, time(2)?, time(3)?);
+            if ty == GgmlType::Q8_0 {
+                let (f1, f2, f3) = (time(1, true)?, time(2, true)?, time(3, true)?);
+                let g = |bytes: usize, ms: f64| bytes as f64 / (ms * 1e-3) / 1e9;
+                eprintln!(
+                    "    frag: up {:.3} ms {:.0} GB/s | down {:.3} ms {:.0} GB/s | total {f3:.3} ms {:.0} GB/s",
+                    f2 - f1,
+                    g(touched * up_b, f2 - f1),
+                    f3 - f2,
+                    g(touched * down_b, f3 - f2),
+                    g(touched * (up_b + down_b), f3)
+                );
+            }
+            let (t1, t2, t3) = (time(1, false)?, time(2, false)?, time(3, false)?);
             let (tu, td) = (t2 - t1, t3 - t2);
             let gb = |bytes: usize, ms: f64| bytes as f64 / (ms * 1e-3) / 1e9;
             eprintln!(
@@ -874,6 +1067,108 @@ mod tests {
                 gb(touched * down_b, td),
                 gb(touched * (up_b + down_b), t3),
             );
+        }
+        Ok(())
+    }
+
+    /// Fragment-layout tensor-core experts (`nemh_moe_*`) vs the plain-layout dp4a grouped path on the
+    /// same random `Q8_0` weights and routing: decode buckets (<= 64 tokens) and the sorted prefill path.
+    #[test]
+    fn frag_moe_matches_grouped() -> Result<()> {
+        if !crate::driver_present() {
+            eprintln!("skip frag_moe_matches_grouped: no NVIDIA driver on this host");
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        let s = k.stream().clone();
+        let gm = GroupedMoe::for_stream(&s)?;
+        let mut rng = Lcg(0xf4a9);
+        let (n_in, n_ff, n_exp, top_k) = (544usize, 288usize, 24usize, 4usize);
+        let mut keep = Vec::new();
+        let mut banks = |rows: usize, cols: usize, rng: &mut Lcg| -> Result<(CudaSlice<u64>, CudaSlice<u64>)> {
+            let (mut plain, mut frag) = (Vec::new(), Vec::new());
+            for _ in 0..n_exp {
+                let w = rand_weights(rng, rows, cols, GgmlType::Q8_0);
+                let f = repack_q8_frag(&w, rows, cols);
+                let (bw, bf) = (s.clone_htod(&w)?, s.clone_htod(&f)?);
+                plain.push(bw.device_ptr(&s).0);
+                frag.push(bf.device_ptr(&s).0);
+                keep.push(bw);
+                keep.push(bf);
+            }
+            Ok((s.clone_htod(&plain)?, s.clone_htod(&frag)?))
+        };
+        let (up_p, up_f) = banks(n_ff, n_in, &mut rng)?;
+        let (down_p, down_f) = banks(n_in, n_ff, &mut rng)?;
+        let mut shape = MoeShape {
+            exp_start: 0,
+            exp_cnt: n_exp as u32,
+            n_exp_total: n_exp as u32,
+            top_k: top_k as u32,
+            n_in: n_in as u32,
+            n_ff: n_ff as u32,
+            up_ty: GgmlType::Q8_0,
+            gate_ty: GgmlType::Q8_0,
+            down_ty: GgmlType::Q8_0,
+            act_kind: 2,
+            clamp: 0.0,
+            frag: false,
+        };
+        for &t_n in &[1usize, 3, 9, 33, 64, 150, 700, 2600] {
+            let mut ids = Vec::new();
+            for _ in 0..t_n {
+                let mut picked: Vec<u32> = Vec::new();
+                while picked.len() < top_k {
+                    // Skewed routing so some experts see more than one 16-pair chunk.
+                    let e = if rng.next().is_multiple_of(2) { rng.next() % 4 } else { rng.next() % n_exp as u32 };
+                    if !picked.contains(&e) {
+                        picked.push(e);
+                    }
+                }
+                ids.extend_from_slice(&picked);
+            }
+            let ws: Vec<f32> = (0..t_n * top_k).map(|_| 0.2 + 0.5 * rng.f().abs()).collect();
+            let z: Vec<f32> = (0..t_n * n_in).map(|_| rng.f()).collect();
+            let (ids_d, w_d, z_d) = (s.clone_htod(&ids)?, s.clone_htod(&ws)?, s.clone_htod(&z)?);
+            let mut run = |frag: bool, up: &CudaSlice<u64>, down: &CudaSlice<u64>| -> Result<Vec<f32>> {
+                shape.frag = frag;
+                let mut out = s.alloc_zeros::<f32>(t_n * n_in)?;
+                let mut z_act = s.alloc_zeros::<u8>(t_n * n_in / 32 * 40)?;
+                let mut counts = s.alloc_zeros::<u32>(n_exp)?;
+                let mut pairs = s.alloc_zeros::<u32>(n_exp * 64)?;
+                let mut active = s.alloc_zeros::<u32>(n_exp)?;
+                let mut n_active = s.alloc_zeros::<u32>(1)?;
+                let mut inter_act = s.alloc_zeros::<u8>(t_n * top_k * n_ff / 32 * 40)?;
+                gm.forward(
+                    &s,
+                    &mut out,
+                    &z_d,
+                    &ids_d,
+                    &w_d,
+                    up,
+                    None,
+                    down,
+                    &shape,
+                    t_n,
+                    MoeBufs {
+                        z_act: &mut z_act,
+                        exp_counts: &mut counts,
+                        exp_pairs: &mut pairs,
+                        active: &mut active,
+                        n_active: &mut n_active,
+                        inter_act: &mut inter_act,
+                    },
+                )?;
+                Ok(s.clone_dtoh(&out)?)
+            };
+            let want = run(false, &up_p, &down_p)?;
+            let got = run(true, &up_f, &down_f)?;
+            let mag = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+            let diff = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(mag > 0.0 && got.iter().all(|v| v.is_finite()), "t_n {t_n}: degenerate output");
+            assert!(diff <= 2e-3 * mag, "frag MoE t_n {t_n}: max diff {diff} vs mag {mag}");
+            eprintln!("frag MoE t_n {t_n}: rel diff {:.2e}", diff / mag);
         }
         Ok(())
     }

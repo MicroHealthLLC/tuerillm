@@ -74,6 +74,9 @@ mod kernels {
 
     /// Nemotron-H Mamba-2 kernels (`nemh_*`): conv + SiLU with state, SSD recurrence, gated group RMSNorm.
     mod nemh_k;
+    /// Nemotron-H fragment-ordered Q8_0 grouped MoE experts on int8 tensor cores (`nemh_moe_up_f32`, `nemh_moe_down_f32`).
+    #[cfg(feature = "mma")]
+    mod nemh_moe;
 
     /// Fused BF16 1-stage & 2-stage PCIe all-reduce, row deinterleavers, `[gate; up]` split+act,
     /// `argmax_rows_val_f32`, and on-GPU Gumbel-Max sampling.
