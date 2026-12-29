@@ -255,6 +255,13 @@ pub struct InkKernels {
     route: CudaFunction,
     moe_up: CudaFunction,
     moe_down: CudaFunction,
+    /// dp4a NVFP4 decode kernels: int8 activation quantizer, up (+SiTU), down.
+    q16: CudaFunction,
+    moe_up_q: CudaFunction,
+    moe_down_q: CudaFunction,
+    /// Int8 activation scratch (`[bytes]`, `[scales]`) for the expert input and the SiTU intermediate.
+    qx: RefCell<(CudaSlice<u8>, CudaSlice<f32>)>,
+    qm: RefCell<(CudaSlice<u8>, CudaSlice<f32>)>,
 }
 
 impl InkKernels {
@@ -303,6 +310,11 @@ impl InkKernels {
             route: f("ink_route_f32")?,
             moe_up: f("ink_moe_up_f32")?,
             moe_down: f("ink_moe_down_f32")?,
+            q16: f("ink_quant16_f32")?,
+            moe_up_q: f("ink_moe_up_q_f32")?,
+            moe_down_q: f("ink_moe_down_q_f32")?,
+            qx: RefCell::new((s.alloc_zeros(16)?, s.alloc_zeros(1)?)),
+            qm: RefCell::new((s.alloc_zeros(16)?, s.alloc_zeros(1)?)),
         })
     }
 
@@ -427,6 +439,25 @@ impl InkKernels {
         Ok(())
     }
 
+    /// Size the int8 activation scratch of the dp4a NVFP4 kernels (must precede CUDA-graph capture).
+    fn reserve_q(&self, x_elems: usize, mid_elems: usize) -> Result<()> {
+        let (x_elems, mid_elems) = (x_elems.div_ceil(16) * 16, mid_elems.div_ceil(16) * 16);
+        *self.qx.borrow_mut() = (self.s.alloc_zeros(x_elems)?, self.s.alloc_zeros(x_elems / 16)?);
+        *self.qm.borrow_mut() = (self.s.alloc_zeros(mid_elems)?, self.s.alloc_zeros(mid_elems / 16)?);
+        Ok(())
+    }
+
+    fn quant16(&self, q: &mut (CudaSlice<u8>, CudaSlice<f32>), x: &CudaSlice<f32>, elems: usize) -> Result<()> {
+        ensure!(q.0.len() >= elems, "int8 activation scratch too small ({} < {elems})", q.0.len());
+        let nb = (elems / 16) as u32;
+        let mut lb = self.s.launch_builder(&self.q16);
+        lb.arg(&mut q.0).arg(&mut q.1).arg(x).arg(&nb);
+        unsafe {
+            lb.launch(LaunchConfig { grid_dim: (nb.div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+        }?;
+        Ok(())
+    }
+
     /// Fused gate_up GEMV + SiTU for every `(token, expert)` pair.
     #[allow(clippy::too_many_arguments)]
     fn moe_up(
@@ -444,6 +475,23 @@ impl InkKernels {
     ) -> Result<()> {
         let null = 0u64;
         let ty = ex.ty() as u32;
+        if ty == GgmlType::NVFP4 as u32 && n_in % 64 == 0 && !std::env::var("TLLM_INK_NO_DP4A").is_ok_and(|v| v == "1")
+        {
+            let rows = pairs as usize / top_k as usize;
+            let mut q = self.qx.borrow_mut();
+            self.quant16(&mut q, x, rows * n_in as usize)?;
+            let mut lb = self.s.launch_builder(&self.moe_up_q);
+            lb.arg(mid).arg(&q.0).arg(&q.1).arg(ids).arg(&ex.ptrs);
+            match &ex.scale_dev {
+                Some(sc) => lb.arg(sc),
+                None => lb.arg(&null),
+            };
+            lb.arg(&n_in).arg(&n_ff).arg(&top_k).arg(&beta).arg(&lin_beta);
+            let cfg =
+                LaunchConfig { grid_dim: (n_ff.div_ceil(16), pairs, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            unsafe { lb.launch(cfg) }?;
+            return Ok(());
+        }
         let mut lb = self.s.launch_builder(&self.moe_up);
         lb.arg(mid).arg(x).arg(ids).arg(&ex.ptrs);
         match &ex.scale_dev {
@@ -472,6 +520,21 @@ impl InkKernels {
     ) -> Result<()> {
         let null = 0u64;
         let ty = ex.ty() as u32;
+        if ty == GgmlType::NVFP4 as u32 && n_in % 64 == 0 && !std::env::var("TLLM_INK_NO_DP4A").is_ok_and(|v| v == "1")
+        {
+            let mut q = self.qm.borrow_mut();
+            self.quant16(&mut q, mid, (m * top_k * n_in) as usize)?;
+            let mut lb = self.s.launch_builder(&self.moe_down_q);
+            lb.arg(out).arg(&q.0).arg(&q.1).arg(ids).arg(wts).arg(&ex.ptrs);
+            match &ex.scale_dev {
+                Some(sc) => lb.arg(sc),
+                None => lb.arg(&null),
+            };
+            lb.arg(&n_in).arg(&h).arg(&top_k);
+            let cfg = LaunchConfig { grid_dim: (h.div_ceil(8), m, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            unsafe { lb.launch(cfg) }?;
+            return Ok(());
+        }
         let mut lb = self.s.launch_builder(&self.moe_down);
         lb.arg(out).arg(mid).arg(ids).arg(wts).arg(&ex.ptrs);
         match &ex.scale_dev {
@@ -1277,6 +1340,7 @@ impl InklingBackend {
         let moe_ids = RefCell::new(s.alloc_zeros::<u32>(DEC_ROWS * max_top)?);
         let moe_wts = RefCell::new(s.alloc_zeros::<f32>(DEC_ROWS * max_top)?);
         let moe_mid = RefCell::new(s.alloc_zeros::<f32>(DEC_ROWS * max_top * max_ff)?);
+        ik.reserve_q(DEC_ROWS * cfg.hidden, DEC_ROWS * max_top * max_ff)?;
 
         let mut cfg = cfg;
         if opts.max_context > 0 {
@@ -2784,6 +2848,8 @@ mod tests {
         let s = ctx.default_stream();
         let ik = InkKernels::load(&s).unwrap();
         let (h, n_ff, n_exp, top_k, m) = (128usize, 64usize, 24usize, 4usize, 3usize);
+        ik.reserve_q(700 * h, 700 * top_k * n_ff).unwrap();
+        let (h, n_ff, n_exp, top_k, m) = (128usize, 64usize, 24usize, 4usize, 3usize);
         let mut seed = 0x1234_5678_9abc_def1u64;
         let mut rnd = move || {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -2872,7 +2938,11 @@ mod tests {
                 }
                 for c in 0..h {
                     let (a, b) = (want[c], got[t * h + c]);
-                    assert!((a - b).abs() <= 2e-3 * (1.0 + a.abs()), "{ty:?} token {t} col {c}: {a} vs {b}");
+                    // int8 activations (NVFP4): error scales with the row's magnitude, not the element's.
+                    let scale =
+                        if ty == GgmlType::NVFP4 { want.iter().fold(0f32, |m, v| m.max(v.abs())) } else { a.abs() };
+                    let tol = if ty == GgmlType::NVFP4 { 1.5e-2 } else { 2e-3 };
+                    assert!((a - b).abs() <= tol * (1.0 + scale), "{ty:?} token {t} col {c}: {a} vs {b}");
                 }
             }
             if ty == GgmlType::NVFP4 && ik.pf.is_some() {
