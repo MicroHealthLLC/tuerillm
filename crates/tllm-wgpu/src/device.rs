@@ -538,6 +538,15 @@ pub(crate) fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterI
 mod tests {
     use super::*;
 
+    /// CI's lavapipe job sets `TLLM_WGPU_REQUIRE_ADAPTER=1`: the GPU tests skip silently when no
+    /// adapter is found, so there this must fail instead of reporting a green run that tested nothing.
+    #[test]
+    fn adapter_present_when_required() {
+        if std::env::var_os("TLLM_WGPU_REQUIRE_ADAPTER").is_some_and(|v| v != "0") {
+            assert!(!probe_adapters().is_empty(), "TLLM_WGPU_REQUIRE_ADAPTER is set but no GPU adapter was found");
+        }
+    }
+
     #[test]
     fn vendor_pci_classification() {
         assert_eq!(GpuVendor::classify(0x106B, "Apple M4 Max"), GpuVendor::Apple);
