@@ -1034,7 +1034,7 @@ impl WgpuBackend {
         let tap_layers: Vec<usize> = self.drafter.as_ref().map(|d| d.target_layers().to_vec()).unwrap_or_default();
 
         let (logits, taps) = if let Some(dec) = self.decoder.as_mut() {
-            if it.embed_overrides.is_empty() && !it.tokens.is_empty() {
+            if it.embed_overrides.is_empty() && !it.tokens.is_empty() && dec.can_continue(it.seq, it.start_pos) {
                 match dec.forward_tokens(
                     &mut self.inner,
                     &self.accel,
@@ -1048,7 +1048,14 @@ impl WgpuBackend {
                     Ok(res) => res,
                     Err(e) => {
                         tracing::warn!(error = %e, "GPU-resident forward failed; falling back to per-op path");
+                        let gpu_only_state = dec.has_gpu_only_state();
                         self.decoder = None;
+                        if gpu_only_state && it.start_pos > 0 {
+                            // DeltaNet state of this sequence lived only on the GPU: continuing on
+                            // the host would produce garbage, so fail this request; new ones run
+                            // on the per-op path.
+                            return Err(e.context("GPU-resident DeltaNet state lost; please resend the request"));
+                        }
                         self.inner.forward_one_with_opts(it, &self.accel, all_logits, &tap_layers)?
                     }
                 }
@@ -1341,6 +1348,68 @@ mod tests {
         let c = cpu.forward(&[item(vec![3], 7)]).unwrap();
         let g = gpu.forward(&[item(vec![3], 7)]).unwrap();
         close(&c[0], &g[0], "decode after verify_draft");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// Qwen3.5 (Gated DeltaNet + packed-gate attention + MoE with a scalar-gated shared expert)
+    /// must run in the resident graph and match the CPU reference across prefill, decode, a
+    /// verify pass, rollback inside the verified window (checkpoint restore), and rollback past
+    /// it (token replay).
+    #[test]
+    fn resident_decode_matches_cpu_for_qwen35_deltanet_verify_and_rollback() {
+        if crate::device::probe_adapters().is_empty() {
+            return;
+        }
+        let path = crate::cpu::tests::build_synthetic_qwen35_gguf(32, "gpu");
+        let budget =
+            TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        let mut cpu = CpuGgufBackend::load(&path, budget).unwrap();
+        let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+        assert!(gpu.accel.enabled, "load-time self-check must agree with the CPU");
+        assert!(gpu.decoder.is_some(), "qwen35 must use the resident GPU graph");
+        assert!(gpu.decoder.as_ref().unwrap().has_gpu_only_state());
+
+        let item = |tokens: Vec<u32>, start_pos: usize| ForwardItem {
+            seq: 1,
+            tokens,
+            start_pos,
+            block_table: vec![0],
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        let close = |a: &[f32], b: &[f32], what: &str| {
+            assert_eq!(a.len(), b.len());
+            let scale = a.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+            for (x, y) in a.iter().zip(b) {
+                assert!((x - y).abs() <= 2e-3 * scale, "{what}: cpu={x} gpu={y}");
+            }
+        };
+        let c = cpu.forward(&[item(vec![1, 3, 5, 7], 0)]).unwrap();
+        let g = gpu.forward(&[item(vec![1, 3, 5, 7], 0)]).unwrap();
+        close(&c[0], &g[0], "prefill");
+        for (pos, tok) in (4usize..).zip([2u32, 4, 6, 8, 10, 1]) {
+            let c = cpu.forward(&[item(vec![tok], pos)]).unwrap();
+            let g = gpu.forward(&[item(vec![tok], pos)]).unwrap();
+            close(&c[0], &g[0], &format!("decode pos {pos}"));
+        }
+        let c_ver = cpu.verify_draft(1, 10, &[7, 2, 9], &[0]).unwrap();
+        let g_ver = gpu.verify_draft(1, 10, &[7, 2, 9], &[0]).unwrap();
+        for i in 0..3 {
+            close(&c_ver[i], &g_ver[i], &format!("verify_draft row {i}"));
+        }
+        // Accept one draft token: the GPU restores the checkpoint after token 11.
+        cpu.truncate_seq(1, 11);
+        gpu.truncate_seq(1, 11);
+        let c = cpu.forward(&[item(vec![3], 11)]).unwrap();
+        let g = gpu.forward(&[item(vec![3], 11)]).unwrap();
+        close(&c[0], &g[0], "decode after checkpoint rollback");
+        // Roll back past the verified window: the GPU replays its recorded tokens.
+        cpu.truncate_seq(1, 5);
+        gpu.truncate_seq(1, 5);
+        let c = cpu.forward(&[item(vec![9, 4], 5)]).unwrap();
+        let g = gpu.forward(&[item(vec![9, 4], 5)]).unwrap();
+        close(&c[0], &g[0], "prefill after replay rollback");
+        assert!(gpu.decoder.is_some(), "resident graph must still be active");
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 

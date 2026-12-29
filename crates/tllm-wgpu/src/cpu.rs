@@ -2192,6 +2192,33 @@ impl CpuGgufBackend {
         if it.tokens.is_empty() {
             return Ok((vec![], None));
         }
+        // Recurrent models keep one state snapshot per forward call, so a speculative verify
+        // batch must step one token at a time: `truncate_seq` to any accepted length then finds
+        // an exact snapshot instead of resetting the recurrent state to zero (garbage output).
+        if all_logits
+            && it.tokens.len() > 1
+            && it.embed_overrides.is_empty()
+            && (self.has_recurrent || self.inkling2.is_some())
+        {
+            let mut rows = Vec::with_capacity(it.tokens.len());
+            let mut taps: Option<Vec<f32>> = None;
+            for (i, &tok) in it.tokens.iter().enumerate() {
+                let sub = ForwardItem {
+                    seq: it.seq,
+                    tokens: vec![tok],
+                    start_pos: it.start_pos + i,
+                    block_table: it.block_table.clone(),
+                    need_logits: it.need_logits,
+                    embed_overrides: vec![],
+                };
+                let (r, t) = self.forward_one_with_opts(&sub, accel, true, tap_layers)?;
+                rows.extend(r);
+                if let Some(t) = t {
+                    taps.get_or_insert_with(Vec::new).extend(t);
+                }
+            }
+            return Ok((rows, taps));
+        }
         if self.inkling2.is_some() {
             return self.forward_inkling2(it, accel, all_logits);
         }
@@ -3541,8 +3568,9 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    #[test]
-    fn synthetic_qwen35moe_prefill_decode_and_truncate_parity() {
+    /// Synthetic 2-layer `qwen35moe` GGUF: layer 0 Gated DeltaNet (`dn_head`-wide heads) + MoE
+    /// with a scalar-gated shared expert, layer 1 packed-gate full attention + dense SwiGLU.
+    pub(crate) fn build_synthetic_qwen35_gguf(dn_head: usize, tag: &str) -> std::path::PathBuf {
         let hidden = 16usize;
         let n_ff = 16usize;
         let n_experts = 4usize;
@@ -3555,10 +3583,10 @@ pub(crate) mod tests {
         let kv_dim = n_kv_heads * head_dim; // 8
                                             // Gated DeltaNet hyperparams (layer 0)
         let d_conv = 4usize;
-        let d_state = 4usize; // head_k_dim
+        let d_state = dn_head; // head_k_dim
         let n_k_heads = 2usize;
         let n_v_heads = 4usize;
-        let head_v_dim = 4usize;
+        let head_v_dim = dn_head;
         let d_inner = n_v_heads * head_v_dim; // 16
         let k_dim = n_k_heads * d_state; // 8
         let qkv_dim = 2 * k_dim + d_inner; // 32
@@ -3740,10 +3768,19 @@ pub(crate) mod tests {
             )
             .build();
 
-        let dir = std::env::temp_dir().join(format!("tllm-wgpu-qwen35-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tllm-wgpu-qwen35-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("qwen35moe.gguf");
         std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn synthetic_qwen35moe_prefill_decode_and_truncate_parity() {
+        let vocab = 12usize;
+        let kv_dim = 8usize;
+        let path = build_synthetic_qwen35_gguf(4, "cpu");
+        let dir = path.parent().unwrap().to_path_buf();
 
         let mut backend = CpuGgufBackend::load(&path, TieredBudget::default()).unwrap();
         assert_eq!(backend.cfg.family, Family::Qwen35);

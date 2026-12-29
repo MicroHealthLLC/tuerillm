@@ -22,6 +22,9 @@ pub(crate) enum DecodeFfn {
         down_exps: String,
         expert_inter: usize,
         shared: Option<(String, String, String, usize)>,
+        /// Qwen3.5/Qwen3-Next shared expert scalar gate `ffn_gate_inp_shexp` (`[hidden]`):
+        /// the shared expert output is scaled by `sigmoid(dot(x, w))` per token.
+        shared_gate: Option<Vec<f32>>,
     },
 }
 
@@ -35,6 +38,8 @@ pub(crate) enum DecodeMixer {
         wv: String,
         wo: String,
         w_attn_gate: Option<String>,
+        /// Qwen3.5 gated attention: `wq` emits `[n_q_heads][q | gate]` interleaved per head.
+        gate_packed: bool,
         n_kv_heads: usize,
         use_rope: bool,
         /// `true` selects the sliding-window RoPE table.
@@ -47,6 +52,26 @@ pub(crate) enum DecodeMixer {
         conv_w: Vec<f32>,
         conv_b: Option<Vec<f32>>,
         l_cache: usize,
+    },
+    /// Qwen3.5 / Qwen3.6 Gated DeltaNet linear-attention mixer.
+    DeltaNet {
+        qkv: String,
+        z: String,
+        alpha: String,
+        beta: String,
+        out: String,
+        /// `-exp(A_log)` per value head.
+        a_neg: Vec<f32>,
+        dt_bias: Option<Vec<f32>>,
+        /// Depthwise causal conv1d kernel `[qkv_dim, d_conv]`.
+        conv_w: Vec<f32>,
+        conv_b: Option<Vec<f32>>,
+        norm_w: Vec<f32>,
+        d_conv: usize,
+        n_k_heads: usize,
+        n_v_heads: usize,
+        head_k_dim: usize,
+        head_v_dim: usize,
     },
 }
 
@@ -108,7 +133,7 @@ impl CpuGgufBackend {
     /// as one GPU command buffer.
     pub(crate) fn decode_desc(&self) -> Option<DecodeDesc> {
         let cfg = &self.cfg;
-        if !matches!(cfg.family, Family::Generic | Family::MuseGlimmer | Family::Lfm2)
+        if !matches!(cfg.family, Family::Generic | Family::MuseGlimmer | Family::Lfm2 | Family::Qwen35)
             || cfg.norm_kind != NormKind::RmsNorm
             || cfg.act_kind == ActKind::SqRelu
             || cfg.n_experts > 1024
@@ -140,10 +165,10 @@ impl CpuGgufBackend {
                     if attn.bo.is_some() {
                         return None;
                     }
-                    let w_attn_gate = match &attn.attn_gate {
-                        None => None,
-                        Some(AttnGateProj::Separate(w)) => Some(w.name.clone()),
-                        Some(AttnGateProj::PackedInQ) => return None,
+                    let (w_attn_gate, gate_packed) = match &attn.attn_gate {
+                        None => (None, false),
+                        Some(AttnGateProj::Separate(w)) => (Some(w.name.clone()), false),
+                        Some(AttnGateProj::PackedInQ) => (None, true),
                     };
                     DecodeMixer::Attention {
                         q_norm: attn.q_norm.clone(),
@@ -153,6 +178,7 @@ impl CpuGgufBackend {
                         wv: wv.name.clone(),
                         wo: attn.wo.name.clone(),
                         w_attn_gate,
+                        gate_packed,
                         n_kv_heads: attn.n_kv_heads,
                         use_rope: cfg.has_rope.get(il).copied().unwrap_or(cfg.rope_dim > 0) && cfg.rope_dim > 0,
                         swa,
@@ -166,7 +192,35 @@ impl CpuGgufBackend {
                     conv_b: sc.conv_b.clone(),
                     l_cache: sc.l_cache,
                 },
-                MixerProj::DeltaNet(_) => return None,
+                MixerProj::DeltaNet(dn) => {
+                    // The GPU recurrence keeps a `head_k_dim x head_v_dim` state tile in registers
+                    // (LocalMaxxer `gdn_step`): square heads, multiple of 32, at most 256.
+                    if dn.head_k_dim != dn.head_v_dim
+                        || !dn.head_v_dim.is_multiple_of(32)
+                        || dn.head_v_dim > 256
+                        || dn.d_conv < 2
+                        || dn.n_k_heads == 0
+                    {
+                        return None;
+                    }
+                    DecodeMixer::DeltaNet {
+                        qkv: dn.attn_qkv.name.clone(),
+                        z: dn.attn_gate.name.clone(),
+                        alpha: dn.ssm_alpha.name.clone(),
+                        beta: dn.ssm_beta.name.clone(),
+                        out: dn.ssm_out.name.clone(),
+                        a_neg: dn.ssm_a.clone(),
+                        dt_bias: dn.ssm_dt_bias.clone(),
+                        conv_w: dn.ssm_conv1d_w.clone(),
+                        conv_b: dn.ssm_conv1d_b.clone(),
+                        norm_w: dn.ssm_norm_w.clone(),
+                        d_conv: dn.d_conv,
+                        n_k_heads: dn.n_k_heads,
+                        n_v_heads: dn.n_v_heads,
+                        head_k_dim: dn.head_k_dim,
+                        head_v_dim: dn.head_v_dim,
+                    }
+                }
             };
             let ffn_norm = lw.ffn_norm_w.clone()?;
             if lw.ffn_norm_b.is_some() || lw.post_ffn_norm_b.is_some() {
@@ -188,14 +242,21 @@ impl CpuGgufBackend {
                         return None;
                     }
                     let top_k = cfg.n_experts_used.clamp(1, n_exp);
-                    let shared_desc = match shared {
-                        None => None,
-                        Some((sg, su, sd, None)) => {
+                    let (shared_desc, shared_gate) = match shared {
+                        None => (None, None),
+                        Some((sg, su, sd, gate)) => {
                             max_dense_inter = max_dense_inter.max(sd.n_in);
-                            Some((sg.name.clone(), su.name.clone(), sd.name.clone(), sd.n_in))
+                            let gate_vec = match gate {
+                                None => None,
+                                Some(gw) if gw.n_out == 1 && gw.n_in == cfg.hidden => {
+                                    let mut v = vec![0.0f32; gw.n_in];
+                                    gw.gather_row(&self.gguf, 0, &mut v).ok()?;
+                                    Some(v)
+                                }
+                                Some(_) => return None,
+                            };
+                            (Some((sg.name.clone(), su.name.clone(), sd.name.clone(), sd.n_in)), gate_vec)
                         }
-                        // Shared expert with scalar sigmoid gate stays on the grouped per-op path.
-                        Some((_, _, _, Some(_))) => return None,
                     };
                     max_expert_inter = max_expert_inter.max(down_exps.n_in);
                     max_experts = max_experts.max(n_exp);
@@ -210,6 +271,7 @@ impl CpuGgufBackend {
                         down_exps: down_exps.name.clone(),
                         expert_inter: down_exps.n_in,
                         shared: shared_desc,
+                        shared_gate,
                     }
                 }
                 _ => return None,

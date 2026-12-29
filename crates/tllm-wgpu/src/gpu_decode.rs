@@ -282,6 +282,365 @@ fn main(
 }
 "#;
 
+/// Gated DeltaNet causal depthwise conv1d + SiLU over `qkv_dim` channels (port of LocalMaxxer
+/// `conv_silu.comp`). `state` holds the previous `d_conv - 1` raw inputs `[j][ch]` (oldest
+/// first, the CPU `LayerRecurrentState::conv` layout). With `ck_on`, the rolling state after
+/// token `t` is also written to checkpoint slot `t + 1` (slot 0 = state before the chunk) so a
+/// speculative rollback restores it with one buffer copy.
+pub const DN_CONV_WGSL: &str = r#"
+struct Params {
+    ch: u32,
+    k: u32,
+    n_tok: u32,
+    has_bias: u32,
+    ck_on: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> inp: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read> b: array<f32>;
+@group(0) @binding(4) var<storage, read_write> state: array<f32>;
+@group(0) @binding(5) var<storage, read_write> y: array<f32>;
+@group(0) @binding(6) var<storage, read_write> ck: array<f32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let c = wg.x * 256u + lid.x;
+    if (c >= p.ch) {
+        return;
+    }
+    let hist = p.k - 1u;
+    let st = hist * p.ch;
+    for (var t: u32 = 0u; t < p.n_tok; t = t + 1u) {
+        let cur = inp[t * p.ch + c];
+        var acc = select(0.0, b[c], p.has_bias != 0u);
+        for (var j: u32 = 0u; j < hist; j = j + 1u) {
+            acc = acc + w[c * p.k + j] * state[j * p.ch + c];
+        }
+        acc = acc + w[c * p.k + hist] * cur;
+        for (var j: u32 = 0u; j + 1u < hist; j = j + 1u) {
+            state[j * p.ch + c] = state[(j + 1u) * p.ch + c];
+        }
+        state[(hist - 1u) * p.ch + c] = cur;
+        y[t * p.ch + c] = acc / (1.0 + exp(-acc));
+        if (p.ck_on != 0u) {
+            for (var j: u32 = 0u; j < hist; j = j + 1u) {
+                ck[(t + 1u) * st + j * p.ch + c] = state[j * p.ch + c];
+            }
+        }
+    }
+}
+"#;
+
+/// In-place per-head L2 normalization of the DeltaNet Q and K blocks of the conv output
+/// `[t][q (nk*d) | k (nk*d) | v]`; Q is also scaled by `q_scale` (`x / max(|x|, 1e-6)`, as the
+/// CPU reference). One workgroup per `(token, head)` with head in `0..2*nk`.
+pub const DN_L2NORM_WGSL: &str = r#"
+struct Params {
+    d: u32,
+    nk: u32,
+    stride: u32,
+    q_scale: f32,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read_write> x: array<f32>;
+var<workgroup> red: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let heads = 2u * p.nk;
+    let t = wg.x / heads;
+    let hh = wg.x % heads;
+    let base = t * p.stride + hh * p.d;
+    var ss = 0.0;
+    for (var i: u32 = lid.x; i < p.d; i = i + 64u) {
+        let v = x[base + i];
+        ss = ss + v * v;
+    }
+    red[lid.x] = ss;
+    workgroupBarrier();
+    for (var off: u32 = 32u; off > 0u; off = off >> 1u) {
+        if (lid.x < off) {
+            red[lid.x] = red[lid.x] + red[lid.x + off];
+        }
+        workgroupBarrier();
+    }
+    let scale = select(1.0, p.q_scale, hh < p.nk);
+    let r = scale / max(sqrt(red[0]), 1e-6);
+    for (var i: u32 = lid.x; i < p.d; i = i + 64u) {
+        x[base + i] = x[base + i] * r;
+    }
+}
+"#;
+
+/// Gated DeltaNet recurrence (port of LocalMaxxer `gdn_step.comp`): one workgroup per
+/// `(value head, 32-column tile)`; 4 row-groups of `d / 4` state rows each live in registers.
+///   decay = exp(a_neg * softplus(alpha + dt_bias)), beta = sigmoid(beta_raw)
+///   S <- decay * S;  S <- S + k (beta * (v - S^T k))^T;  o = S^T q
+/// `qkv` is the L2-normalized conv output `[t][q | k | v]`. Value head `n` reads key head
+/// `min(n / (nv / nk), nk - 1)` (the CPU reference grouping). With `ck_on`, the state after token
+/// `t` is written to checkpoint slot `t + 1`.
+pub const DN_STEP_WGSL: &str = r#"
+struct Params {
+    d: u32,
+    nk: u32,
+    nv: u32,
+    n_tok: u32,
+    qkv_stride: u32,
+    ck_on: u32,
+    _p1: u32,
+    _p2: u32,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> qkv: array<f32>;
+@group(0) @binding(2) var<storage, read> alpha: array<f32>;
+@group(0) @binding(3) var<storage, read> beta: array<f32>;
+@group(0) @binding(4) var<storage, read> adt: array<f32>;
+@group(0) @binding(5) var<storage, read_write> state: array<f32>;
+@group(0) @binding(6) var<storage, read_write> o: array<f32>;
+@group(0) @binding(7) var<storage, read_write> ck: array<f32>;
+
+var<workgroup> qs: array<f32, 256>;
+var<workgroup> ks: array<f32, 256>;
+var<workgroup> rkv: array<f32, 128>;
+var<workgroup> ro: array<f32, 128>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lidv: vec3<u32>) {
+    let lid = lidv.x;
+    let d = p.d;
+    let tiles = d / 32u;
+    let n = wg.x / tiles;
+    let lc = lid & 31u;
+    let rg = lid >> 5u;
+    let j = (wg.x % tiles) * 32u + lc;
+    let group = max(p.nv / p.nk, 1u);
+    let kh = min(n / group, p.nk - 1u);
+    let qk = p.nk * d;
+    let rows = d / 4u;
+    let r0 = rg * rows;
+    let sbase = n * d * d;
+    let total = p.nv * d * d;
+    let an = adt[n];
+    let dtb = adt[p.nv + n];
+    var st: array<f32, 64>;
+    for (var i: u32 = 0u; i < rows; i = i + 1u) {
+        st[i] = state[sbase + (r0 + i) * d + j];
+    }
+    for (var t: u32 = 0u; t < p.n_tok; t = t + 1u) {
+        let qb = t * p.qkv_stride;
+        workgroupBarrier();
+        for (var i: u32 = lid; i < d; i = i + 128u) {
+            qs[i] = qkv[qb + kh * d + i];
+            ks[i] = qkv[qb + qk + kh * d + i];
+        }
+        workgroupBarrier();
+        let bt = 1.0 / (1.0 + exp(-beta[t * p.nv + n]));
+        let xa = alpha[t * p.nv + n] + dtb;
+        let sp = select(log(1.0 + exp(xa)), xa, xa > 20.0);
+        let decay = exp(an * sp);
+        var kv = 0.0;
+        for (var i: u32 = 0u; i < rows; i = i + 1u) {
+            kv = kv + st[i] * decay * ks[r0 + i];
+        }
+        rkv[lid] = kv;
+        workgroupBarrier();
+        kv = rkv[lc] + rkv[32u + lc] + rkv[64u + lc] + rkv[96u + lc];
+        let vj = qkv[qb + 2u * qk + n * d + j];
+        let delta = bt * (vj - kv);
+        var acc = 0.0;
+        for (var i: u32 = 0u; i < rows; i = i + 1u) {
+            let sv = st[i] * decay + ks[r0 + i] * delta;
+            st[i] = sv;
+            acc = acc + sv * qs[r0 + i];
+        }
+        ro[lid] = acc;
+        workgroupBarrier();
+        if (rg == 0u) {
+            o[t * p.nv * d + n * d + j] = ro[lc] + ro[32u + lc] + ro[64u + lc] + ro[96u + lc];
+        }
+        if (p.ck_on != 0u) {
+            for (var i: u32 = 0u; i < rows; i = i + 1u) {
+                ck[(t + 1u) * total + sbase + (r0 + i) * d + j] = st[i];
+            }
+        }
+    }
+    for (var i: u32 = 0u; i < rows; i = i + 1u) {
+        state[sbase + (r0 + i) * d + j] = st[i];
+    }
+}
+"#;
+
+/// DeltaNet output gate: `y = w * rms_norm(o_head) * silu(z)` per `(token, value head)`
+/// (port of LocalMaxxer `gated_norm.comp` with `silu = 1`).
+pub const DN_GATED_NORM_WGSL: &str = r#"
+struct Params {
+    d: u32,
+    nv: u32,
+    eps: f32,
+    _p: u32,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> o: array<f32>;
+@group(0) @binding(2) var<storage, read> z: array<f32>;
+@group(0) @binding(3) var<storage, read> w: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+var<workgroup> red: array<f32, 128>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let base = wg.x * p.d;
+    var ss = 0.0;
+    for (var i: u32 = lid.x; i < p.d; i = i + 128u) {
+        let v = o[base + i];
+        ss = ss + v * v;
+    }
+    red[lid.x] = ss;
+    workgroupBarrier();
+    for (var off: u32 = 64u; off > 0u; off = off >> 1u) {
+        if (lid.x < off) {
+            red[lid.x] = red[lid.x] + red[lid.x + off];
+        }
+        workgroupBarrier();
+    }
+    let r = 1.0 / sqrt(red[0] / f32(p.d) + p.eps);
+    for (var i: u32 = lid.x; i < p.d; i = i + 128u) {
+        let zv = z[base + i];
+        y[base + i] = w[i] * o[base + i] * r * (zv / (1.0 + exp(-zv)));
+    }
+}
+"#;
+
+/// Split a packed Qwen3.5 gated-attention Q projection `[t][head][q (hd) | gate (hd)]` into
+/// `q [t][head][hd]` and `g [t][head][hd]`.
+pub const SPLIT_QGATE_WGSL: &str = r#"
+struct Params {
+    len: u32,
+    hd: u32,
+    wg_x: u32,
+    _p: u32,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read_write> q: array<f32>;
+@group(0) @binding(3) var<storage, read_write> g: array<f32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wg.y * p.wg_x + wg.x) * 256u + lid.x;
+    if (i >= p.len) {
+        return;
+    }
+    let row = i / p.hd;
+    let c = i % p.hd;
+    q[i] = src[row * 2u * p.hd + c];
+    g[i] = src[row * 2u * p.hd + p.hd + c];
+}
+"#;
+
+/// Shared expert with a scalar sigmoid gate (Qwen3.5 MoE `ffn_gate_inp_shexp`):
+/// `fo[r] += sigmoid(dot(x[r], w)) * sh[r]`, one workgroup per token row.
+pub const SHARED_GATE_ADD_WGSL: &str = r#"
+struct Params {
+    hidden: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read> sh: array<f32>;
+@group(0) @binding(4) var<storage, read_write> fo: array<f32>;
+var<workgroup> red: array<f32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let base = wg.x * p.hidden;
+    var acc = 0.0;
+    for (var i: u32 = lid.x; i < p.hidden; i = i + 256u) {
+        acc = acc + x[base + i] * w[i];
+    }
+    red[lid.x] = acc;
+    workgroupBarrier();
+    for (var off: u32 = 128u; off > 0u; off = off >> 1u) {
+        if (lid.x < off) {
+            red[lid.x] = red[lid.x] + red[lid.x + off];
+        }
+        workgroupBarrier();
+    }
+    let a = 1.0 / (1.0 + exp(-red[0]));
+    for (var i: u32 = lid.x; i < p.hidden; i = i + 256u) {
+        fo[base + i] = fo[base + i] + a * sh[base + i];
+    }
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DnConvParams {
+    ch: u32,
+    k: u32,
+    n_tok: u32,
+    has_bias: u32,
+    ck_on: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DnL2Params {
+    d: u32,
+    nk: u32,
+    stride: u32,
+    q_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DnStepParams {
+    d: u32,
+    nk: u32,
+    nv: u32,
+    n_tok: u32,
+    qkv_stride: u32,
+    ck_on: u32,
+    _p1: u32,
+    _p2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DnNormParams {
+    d: u32,
+    nv: u32,
+    eps: f32,
+    _p: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SplitQGateParams {
+    len: u32,
+    hd: u32,
+    wg_x: u32,
+    _p: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SharedGateParams {
+    hidden: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ShortConvParams {
@@ -329,7 +688,16 @@ struct Pipes {
     add: wgpu::ComputePipeline,
     sigmoid_mul: wgpu::ComputePipeline,
     scale_softcap: wgpu::ComputePipeline,
+    dn_conv: wgpu::ComputePipeline,
+    dn_l2: wgpu::ComputePipeline,
+    dn_step: wgpu::ComputePipeline,
+    dn_norm: wgpu::ComputePipeline,
+    split_qgate: wgpu::ComputePipeline,
+    shared_gate: wgpu::ComputePipeline,
     l_attn: wgpu::BindGroupLayout,
+    l_dn_conv: wgpu::BindGroupLayout,
+    l_dn_step: wgpu::BindGroupLayout,
+    l_ro_rw_rw: wgpu::BindGroupLayout,
     l_shortconv: wgpu::BindGroupLayout,
     l_ro_rw: wgpu::BindGroupLayout,
     l_rw_ro: wgpu::BindGroupLayout,
@@ -367,6 +735,24 @@ impl Pipes {
         let l_ro_rw = layout("dec-ro-rw", &[uni(0), sto(1, true), sto(2, false)]);
         let l_rw_ro = layout("dec-rw-ro", &[uni(0), sto(1, false), sto(2, true)]);
         let l_rw = layout("dec-rw", &[uni(0), sto(1, false)]);
+        let l_dn_conv = layout(
+            "dec-dn-conv",
+            &[uni(0), sto(1, true), sto(2, true), sto(3, true), sto(4, false), sto(5, false), sto(6, false)],
+        );
+        let l_dn_step = layout(
+            "dec-dn-step",
+            &[
+                uni(0),
+                sto(1, true),
+                sto(2, true),
+                sto(3, true),
+                sto(4, true),
+                sto(5, false),
+                sto(6, false),
+                sto(7, false),
+            ],
+        );
+        let l_ro_rw_rw = layout("dec-ro-rw-rw", &[uni(0), sto(1, true), sto(2, false), sto(3, false)]);
         let make = |label: &str, wgsl: &str, l: &wgpu::BindGroupLayout| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
@@ -393,7 +779,16 @@ impl Pipes {
             add: make("dec-add", ADD_WGSL, &l_rw_ro),
             sigmoid_mul: make("dec-sigmoid-mul", SIGMOID_MUL_WGSL, &l_rw_ro),
             scale_softcap: make("dec-scale-softcap", SCALE_SOFTCAP_WGSL, &l_rw),
+            dn_conv: make("dec-dn-conv", DN_CONV_WGSL, &l_dn_conv),
+            dn_l2: make("dec-dn-l2", DN_L2NORM_WGSL, &l_rw),
+            dn_step: make("dec-dn-step", DN_STEP_WGSL, &l_dn_step),
+            dn_norm: make("dec-dn-norm", DN_GATED_NORM_WGSL, &l_attn),
+            split_qgate: make("dec-split-qgate", SPLIT_QGATE_WGSL, &l_ro_rw_rw),
+            shared_gate: make("dec-shared-gate", SHARED_GATE_ADD_WGSL, &l_attn),
             l_attn,
+            l_dn_conv,
+            l_dn_step,
+            l_ro_rw_rw,
             l_shortconv,
             l_ro_rw,
             l_rw_ro,
@@ -412,12 +807,59 @@ struct LayerBufs {
     conv_w: Option<wgpu::Buffer>,
     conv_b: Option<wgpu::Buffer>,
     router_bias: Option<wgpu::Buffer>,
+    /// DeltaNet: `[a_neg (nv) | dt_bias (nv)]` and the gated-norm weight.
+    dn_adt: Option<wgpu::Buffer>,
+    dn_norm_w: Option<wgpu::Buffer>,
+    /// Qwen3.5 MoE shared-expert scalar gate weight `[hidden]`.
+    shared_gate: Option<wgpu::Buffer>,
+}
+
+/// Per-layer DeltaNet geometry (`None` for attention / ShortConv layers).
+#[derive(Clone, Copy)]
+struct DnDims {
+    qkv_dim: usize,
+    v_dim: usize,
+    nv: usize,
+    d_conv: usize,
+}
+
+impl DnDims {
+    fn conv_floats(&self) -> usize {
+        (self.d_conv - 1) * self.qkv_dim
+    }
+    fn state_floats(&self) -> usize {
+        self.v_dim * (self.v_dim / self.nv)
+    }
+}
+
+/// GPU-resident Gated DeltaNet state of one sequence. The GPU copy is authoritative (the
+/// per-token state is megabytes, so it is never mirrored to the host). Rollback uses
+/// per-token checkpoints written during verify chunks (LocalMaxxer `gdn_step` `ck`), and
+/// otherwise replays the sequence's own tokens from the last valid state.
+struct DnSeq {
+    s: Vec<Option<wgpu::Buffer>>,
+    conv: Vec<Option<wgpu::Buffer>>,
+    ck_s: Vec<Option<wgpu::Buffer>>,
+    ck_conv: Vec<Option<wgpu::Buffer>>,
+    /// Checkpoint slots allocated per layer (slot `i` = state after `i` tokens of the chunk).
+    ck_cap: usize,
+    /// `(chunk_start, n_slots)` of the checkpoints written by the last verify chunk.
+    ck: Option<(usize, usize)>,
+    /// Checkpoint slot to copy back into the live state before the next chunk.
+    restore: Option<usize>,
+    /// Zero the live state before the next chunk (replay from position 0).
+    reset: bool,
+    /// Tokens whose effect is in the live state.
+    len: usize,
+    /// Every token fed to this sequence, for replay after an uncovered rollback.
+    hist: Vec<u32>,
 }
 
 struct GpuSeq {
     k: Vec<wgpu::Buffer>,
     v: Vec<wgpu::Buffer>,
     conv: Vec<Option<wgpu::Buffer>>,
+    dn: Option<DnSeq>,
     conv_dirty: bool,
     cap: usize,
     len: usize,
@@ -438,6 +880,14 @@ struct Scratch {
     attn: wgpu::Buffer,
     sc_bcx: wgpu::Buffer,
     sc_y: wgpu::Buffer,
+    q_packed: wgpu::Buffer,
+    dn_qkv: wgpu::Buffer,
+    dn_c: wgpu::Buffer,
+    dn_z: wgpu::Buffer,
+    dn_a: wgpu::Buffer,
+    dn_b: wgpu::Buffer,
+    dn_o: wgpu::Buffer,
+    dn_y: wgpu::Buffer,
     o: wgpu::Buffer,
     on: wgpu::Buffer,
     fg: wgpu::Buffer,
@@ -498,6 +948,18 @@ impl Scratch {
         let has_moe = d.max_experts > 0;
         let moe_sz = |n: usize| if has_moe { n } else { 4 };
         let sc_sz = |n: usize| if has_shortconv { n } else { 4 };
+        let (mut dn_qkv, mut dn_v, mut dn_nv, mut packed) = (0usize, 0usize, 0usize, false);
+        for l in &d.layers {
+            match &l.mixer {
+                DecodeMixer::DeltaNet { n_k_heads, n_v_heads, head_k_dim, head_v_dim, .. } => {
+                    dn_qkv = dn_qkv.max(2 * n_k_heads * head_k_dim + n_v_heads * head_v_dim);
+                    dn_v = dn_v.max(n_v_heads * head_v_dim);
+                    dn_nv = dn_nv.max(*n_v_heads);
+                }
+                DecodeMixer::Attention { gate_packed: true, .. } => packed = true,
+                _ => {}
+            }
+        }
         Self {
             batch_cap: m,
             logits_rows_cap: lr,
@@ -513,6 +975,14 @@ impl Scratch {
             attn: scratch_buf(device, "attn", m * q_dim),
             sc_bcx: scratch_buf(device, "sc_bcx", sc_sz(m * 3 * h)),
             sc_y: scratch_buf(device, "sc_y", sc_sz(m * h)),
+            q_packed: scratch_buf(device, "q_packed", if packed { m * 2 * q_dim } else { 4 }),
+            dn_qkv: scratch_buf(device, "dn_qkv", (m * dn_qkv).max(4)),
+            dn_c: scratch_buf(device, "dn_c", (m * dn_qkv).max(4)),
+            dn_z: scratch_buf(device, "dn_z", (m * dn_v).max(4)),
+            dn_a: scratch_buf(device, "dn_a", (m * dn_nv).max(4)),
+            dn_b: scratch_buf(device, "dn_b", (m * dn_nv).max(4)),
+            dn_o: scratch_buf(device, "dn_o", (m * dn_v).max(4)),
+            dn_y: scratch_buf(device, "dn_y", (m * dn_v).max(4)),
             o: scratch_buf(device, "o", m * h),
             on: scratch_buf(device, "on", m * h),
             fg: scratch_buf(device, "fg", m * dense_inter),
@@ -553,6 +1023,8 @@ pub(crate) struct GpuDecoder {
     pipes: Pipes,
     layers: Vec<LayerBufs>,
     dummy_bias: wgpu::Buffer,
+    /// Writable placeholder for unused read-write bindings (never aliases `dummy_bias`).
+    dummy_rw: wgpu::Buffer,
     out_norm: wgpu::Buffer,
     s: Scratch,
     params: wgpu::Buffer,
@@ -561,6 +1033,8 @@ pub(crate) struct GpuDecoder {
     conv_dims: Vec<usize>,
     conv_total_floats: usize,
     has_shortconv: bool,
+    /// Per-layer DeltaNet geometry (empty when the model has no DeltaNet layers).
+    dn_dims: Vec<Option<DnDims>>,
     max_kv: usize,
     kv_out_per_tok: usize,
     max_tokens: usize,
@@ -686,6 +1160,9 @@ impl GpuDecoder {
                 DecodeMixer::ShortConv { in_proj, out_proj, .. } => {
                     dense_names.extend([in_proj.as_str(), out_proj.as_str()]);
                 }
+                DecodeMixer::DeltaNet { qkv, z, alpha, beta, out, .. } => {
+                    dense_names.extend([qkv.as_str(), z.as_str(), alpha.as_str(), beta.as_str(), out.as_str()]);
+                }
             }
             match &l.ffn {
                 DecodeFfn::Dense { gate, up, down, .. } => {
@@ -737,9 +1214,32 @@ impl GpuDecoder {
         }
         let hd = desc.head_dim;
         let kv_dims: Vec<usize> = inner.decode_kv_dims().to_vec();
-        let conv_dims: Vec<usize> = inner.decode_conv_dims();
-        let conv_total_floats: usize = conv_dims.iter().sum();
+        let dn_dims: Vec<Option<DnDims>> = desc
+            .layers
+            .iter()
+            .map(|l| match &l.mixer {
+                DecodeMixer::DeltaNet { n_k_heads, n_v_heads, head_k_dim, head_v_dim, d_conv, .. } => Some(DnDims {
+                    qkv_dim: 2 * n_k_heads * head_k_dim + n_v_heads * head_v_dim,
+                    v_dim: n_v_heads * head_v_dim,
+                    nv: *n_v_heads,
+                    d_conv: *d_conv,
+                }),
+                _ => None,
+            })
+            .collect();
+        let has_deltanet = dn_dims.iter().any(Option::is_some);
         let has_shortconv = desc.layers.iter().any(|l| matches!(l.mixer, DecodeMixer::ShortConv { .. }));
+        if has_deltanet && has_shortconv {
+            return None;
+        }
+        // DeltaNet conv/state live only on the GPU (see `DnSeq`), so they are not host-mirrored.
+        let conv_dims: Vec<usize> = inner
+            .decode_conv_dims()
+            .into_iter()
+            .zip(&dn_dims)
+            .map(|(c, dn)| if dn.is_some() { 0 } else { c })
+            .collect();
+        let conv_total_floats: usize = conv_dims.iter().sum();
         let max_kv = kv_dims.iter().copied().max().unwrap_or(hd).max(1);
         let kv_out_per_tok: usize = kv_dims.iter().map(|d| 2 * d).sum();
         let layers = desc
@@ -763,6 +1263,28 @@ impl GpuDecoder {
                         Some(f32_buf(device, "shortconv_w", conv_w)),
                         conv_b.as_ref().map(|b| f32_buf(device, "shortconv_b", b)),
                     ),
+                    DecodeMixer::DeltaNet { conv_w, conv_b, .. } => (
+                        None,
+                        None,
+                        Some(f32_buf(device, "dn_conv_w", conv_w)),
+                        conv_b.as_ref().map(|b| f32_buf(device, "dn_conv_b", b)),
+                    ),
+                };
+                let (dn_adt, dn_norm_w) = match &l.mixer {
+                    DecodeMixer::DeltaNet { a_neg, dt_bias, norm_w, n_v_heads, .. } => {
+                        let mut adt = a_neg.clone();
+                        adt.resize(*n_v_heads, 0.0);
+                        match dt_bias {
+                            Some(b) => adt.extend(b.iter().copied().chain(std::iter::repeat(0.0)).take(*n_v_heads)),
+                            None => adt.extend(std::iter::repeat_n(0.0, *n_v_heads)),
+                        }
+                        (Some(f32_buf(device, "dn_adt", &adt)), Some(f32_buf(device, "dn_norm_w", norm_w)))
+                    }
+                    _ => (None, None),
+                };
+                let shared_gate = match &l.ffn {
+                    DecodeFfn::Moe { shared_gate: Some(w), .. } => Some(f32_buf(device, "shared_gate", w)),
+                    _ => None,
                 };
                 LayerBufs {
                     attn_norm: f32_buf(device, "attn_norm", &l.attn_norm),
@@ -774,6 +1296,9 @@ impl GpuDecoder {
                     conv_w,
                     conv_b,
                     router_bias,
+                    dn_adt,
+                    dn_norm_w,
+                    shared_gate,
                 }
             })
             .collect();
@@ -788,11 +1313,13 @@ impl GpuDecoder {
         let max_tokens = (accel.max_single_buf as usize / (widest_kv * 4)).max(1);
         let out_norm = f32_buf(device, "output_norm", &desc.output_norm);
         let dummy_bias = f32_buf(device, "dummy_bias", &[0.0; 4]);
+        let dummy_rw = scratch_buf(device, "dummy_rw", 4);
         Some(Self {
             desc,
             pipes: Pipes::new(device),
             layers,
             dummy_bias,
+            dummy_rw,
             out_norm,
             s,
             params,
@@ -801,6 +1328,7 @@ impl GpuDecoder {
             conv_dims,
             conv_total_floats,
             has_shortconv,
+            dn_dims: if has_deltanet { dn_dims } else { Vec::new() },
             max_kv,
             kv_out_per_tok,
             max_tokens,
@@ -817,7 +1345,46 @@ impl GpuDecoder {
                 s.len = new_len;
                 s.conv_dirty = true;
             }
+            if let Some(dn) = s.dn.as_mut() {
+                dn.hist.truncate(new_len);
+                if new_len < dn.len {
+                    match dn.ck {
+                        // A verify chunk checkpointed this position: one buffer copy restores it.
+                        Some((start, n)) if new_len >= start && new_len - start < n => {
+                            dn.restore = Some(new_len - start);
+                            dn.ck = Some((start, new_len - start + 1));
+                            dn.len = new_len;
+                        }
+                        // Otherwise restart from zero and replay `hist` on the next forward.
+                        _ => {
+                            dn.restore = None;
+                            dn.ck = None;
+                            dn.reset = true;
+                            dn.len = 0;
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    /// Whether the resident graph can continue `seq` at `start_pos`. DeltaNet state exists
+    /// only on the GPU, so a sequence must have started here (or be replayable from its
+    /// recorded tokens); sequences prefilled elsewhere (e.g. with image embeddings) stay on the
+    /// per-op path, whose host state is the one that is up to date.
+    pub(crate) fn can_continue(&self, seq: SeqId, start_pos: usize) -> bool {
+        if self.dn_dims.is_empty() {
+            return true;
+        }
+        match self.seqs.get(&seq).and_then(|s| s.dn.as_ref()) {
+            Some(dn) => dn.hist.len() >= start_pos,
+            None => start_pos == 0,
+        }
+    }
+
+    /// Whether this graph keeps recurrent state the host cannot reproduce (DeltaNet).
+    pub(crate) fn has_gpu_only_state(&self) -> bool {
+        !self.dn_dims.is_empty()
     }
 
     fn ensure_scratch(&mut self, accel: &WgpuAccel, m: usize, logits_rows: usize, tap_floats: usize) -> Result<()> {
@@ -857,16 +1424,54 @@ impl GpuDecoder {
         Ok(())
     }
 
+    /// Allocate `slots` DeltaNet checkpoint slots per layer for `seq`. Returns `false` (rollback
+    /// then replays tokens instead) when they would exceed 1 GiB or a single GPU buffer.
+    fn ensure_dn_ck(&mut self, accel: &WgpuAccel, seq: SeqId, slots: usize) -> bool {
+        let per_slot: usize = self.dn_dims.iter().flatten().map(|d| d.state_floats() + d.conv_floats()).sum();
+        let widest = self.dn_dims.iter().flatten().map(|d| d.state_floats().max(d.conv_floats())).max().unwrap_or(0);
+        if (slots * per_slot * 4) as u64 > (1u64 << 30) || (slots * widest * 4) as u64 > accel.max_single_buf {
+            return false;
+        }
+        let device = &accel.device;
+        let dims = &self.dn_dims;
+        let Some(dn) = self.seqs.get_mut(&seq).and_then(|g| g.dn.as_mut()) else {
+            return false;
+        };
+        if dn.ck_cap >= slots {
+            return true;
+        }
+        dn.ck_s = dims.iter().map(|d| d.map(|d| scratch_buf(device, "dn_ck_s", slots * d.state_floats()))).collect();
+        dn.ck_conv =
+            dims.iter().map(|d| d.map(|d| scratch_buf(device, "dn_ck_conv", slots * d.conv_floats()))).collect();
+        dn.ck_cap = slots;
+        dn.ck = None;
+        true
+    }
+
     fn ensure_seq(&mut self, accel: &WgpuAccel, seq: SeqId, need: usize) -> Result<()> {
         if need > self.max_tokens {
             bail!("context {need} exceeds the GPU KV buffer limit ({} tokens)", self.max_tokens);
         }
         let device = &accel.device;
         let conv_dims = &self.conv_dims;
+        let dn_dims = &self.dn_dims;
         let entry = self.seqs.entry(seq).or_insert_with(|| {
             let conv =
                 conv_dims.iter().map(|&cd| (cd > 0).then(|| scratch_buf(device, "shortconv_state", cd))).collect();
-            GpuSeq { k: vec![], v: vec![], conv, conv_dirty: true, cap: 0, len: 0 }
+            // wgpu zero-initializes buffers: a fresh DeltaNet state is all zeros, as on the CPU.
+            let dn = (!dn_dims.is_empty()).then(|| DnSeq {
+                s: dn_dims.iter().map(|d| d.map(|d| scratch_buf(device, "dn_state", d.state_floats()))).collect(),
+                conv: dn_dims.iter().map(|d| d.map(|d| scratch_buf(device, "dn_conv", d.conv_floats()))).collect(),
+                ck_s: vec![],
+                ck_conv: vec![],
+                ck_cap: 0,
+                ck: None,
+                restore: None,
+                reset: false,
+                len: 0,
+                hist: Vec::new(),
+            });
+            GpuSeq { k: vec![], v: vec![], conv, dn, conv_dirty: true, cap: 0, len: 0 }
         });
         if entry.cap >= need {
             return Ok(());
@@ -938,6 +1543,7 @@ impl GpuDecoder {
                         v
                     }
                     DecodeMixer::ShortConv { in_proj, out_proj, .. } => vec![in_proj, out_proj],
+                    DecodeMixer::DeltaNet { qkv, z, alpha, beta, out, .. } => vec![qkv, z, alpha, beta, out],
                 };
                 if let DecodeFfn::Dense { gate, up, down, .. } = &l.ffn {
                     check.extend([gate, up, down]);
@@ -947,6 +1553,31 @@ impl GpuDecoder {
                         bail!("chunked layer weight {name} requires per-op prefill path");
                     }
                 }
+            }
+        }
+        // DeltaNet: bring the GPU state to `start_pos` first (re-feed after a rewind, or replay
+        // the recorded tokens after a rollback no checkpoint covers).
+        if !self.dn_dims.is_empty() {
+            let dn_len = self.seqs.get(&seq).and_then(|s| s.dn.as_ref()).map_or(0, |d| d.len);
+            if start_pos < dn_len {
+                self.truncate_seq(seq, start_pos);
+            }
+            let (dn_len, replay) = match self.seqs.get(&seq).and_then(|s| s.dn.as_ref()) {
+                Some(d) if d.len < start_pos => {
+                    if d.hist.len() < start_pos {
+                        bail!("DeltaNet state for seq {seq} cannot be rebuilt at position {start_pos}");
+                    }
+                    (d.len, d.hist[d.len..start_pos].to_vec())
+                }
+                Some(d) => (d.len, Vec::new()),
+                None if start_pos == 0 => (0, Vec::new()),
+                None => bail!("DeltaNet seq {seq} starts at {start_pos} without GPU state"),
+            };
+            let mut off = 0usize;
+            while off < replay.len() {
+                let n = (replay.len() - off).min(GPU_PREFILL_CHUNK);
+                self.run_chunk(inner, accel, seq, &replay[off..off + n], dn_len + off, false, false, &[])?;
+                off += n;
             }
         }
         // When verifying draft tokens (`all_logits`) on recurrent ShortConv models, step 1 token
@@ -1009,6 +1640,18 @@ impl GpuDecoder {
         let tap_floats = m * n_taps * self.desc.hidden;
         self.ensure_scratch(accel, m, logits_rows.max(1), tap_floats)?;
         self.ensure_seq(accel, seq, pos + m)?;
+        // DeltaNet: checkpoint every token of a verify chunk so a rejected draft rolls back with
+        // one copy; consume any pending reset / restore recorded by `truncate_seq`.
+        let ck_on = all_logits && !self.dn_dims.is_empty() && self.ensure_dn_ck(accel, seq, m + 1);
+        let (dn_reset, dn_restore) = match self.seqs.get_mut(&seq).and_then(|g| g.dn.as_mut()) {
+            Some(dn) => {
+                let r = (dn.reset, dn.restore);
+                dn.reset = false;
+                dn.restore = None;
+                r
+            }
+            None => (false, None),
+        };
 
         let queue = &accel.queue;
         let device = &accel.device;
@@ -1058,6 +1701,31 @@ impl GpuDecoder {
         let kv_total_floats = m * self.kv_out_per_tok;
 
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_forward") });
+        if let Some(dn) = gs.dn.as_ref() {
+            for (il, dd) in self.dn_dims.iter().enumerate() {
+                let (Some(dd), Some(sb), Some(cb)) = (dd, dn.s[il].as_ref(), dn.conv[il].as_ref()) else {
+                    continue;
+                };
+                let sbytes = (dd.state_floats() * 4) as u64;
+                let cbytes = (dd.conv_floats() * 4) as u64;
+                if dn_reset {
+                    enc.clear_buffer(sb, 0, None);
+                    enc.clear_buffer(cb, 0, None);
+                }
+                if let (Some(slot), Some(cks), Some(ckc)) =
+                    (dn_restore, dn.ck_s.get(il).and_then(Option::as_ref), dn.ck_conv.get(il).and_then(Option::as_ref))
+                {
+                    enc.copy_buffer_to_buffer(cks, slot as u64 * sbytes, sb, 0, sbytes);
+                    enc.copy_buffer_to_buffer(ckc, slot as u64 * cbytes, cb, 0, cbytes);
+                }
+                if ck_on {
+                    if let (Some(cks), Some(ckc)) = (&dn.ck_s[il], &dn.ck_conv[il]) {
+                        enc.copy_buffer_to_buffer(sb, 0, cks, 0, sbytes);
+                        enc.copy_buffer_to_buffer(cb, 0, ckc, 0, cbytes);
+                    }
+                }
+            }
+        }
         {
             let pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("gpu_forward"),
@@ -1223,10 +1891,34 @@ impl GpuDecoder {
                 rms(&mut r, &s.x, &lb.attn_norm, &s.xn, m, hidden, d.eps)?;
                 match &l.mixer {
                     DecodeMixer::Attention {
-                        wq, wk, wv, wo, w_attn_gate, n_kv_heads, use_rope, swa, window, ..
+                        wq,
+                        wk,
+                        wv,
+                        wo,
+                        w_attn_gate,
+                        gate_packed,
+                        n_kv_heads,
+                        use_rope,
+                        swa,
+                        window,
+                        ..
                     } => {
                         let kv_dim = *n_kv_heads * hd;
-                        matmul(&mut r, wq, &s.xn, &s.q, hidden, q_dim, m)?;
+                        if *gate_packed {
+                            matmul(&mut r, wq, &s.xn, &s.q_packed, hidden, 2 * q_dim, m)?;
+                            let len = m * q_dim;
+                            let g = r.elem_groups(len);
+                            let prm = SplitQGateParams { len: len as u32, hd: hd as u32, wg_x: g.0, _p: 0 };
+                            r.dispatch(
+                                &p.split_qgate,
+                                &p.l_ro_rw_rw,
+                                &[&s.q_packed, &s.q, &s.g],
+                                bytemuck::bytes_of(&prm),
+                                (g.0, g.1, 1),
+                            )?;
+                        } else {
+                            matmul(&mut r, wq, &s.xn, &s.q, hidden, q_dim, m)?;
+                        }
                         matmul(&mut r, wk, &s.xn, &s.k, hidden, kv_dim, m)?;
                         matmul(&mut r, wv, &s.xn, &s.v, hidden, kv_dim, m)?;
                         if let Some(wg) = w_attn_gate {
@@ -1315,7 +2007,7 @@ impl GpuDecoder {
                                 (n_qh as u32, m as u32, 1),
                             )?;
                         }
-                        if w_attn_gate.is_some() {
+                        if w_attn_gate.is_some() || *gate_packed {
                             let len = m * q_dim;
                             let g = r.elem_groups(len);
                             let prm = ElemParams { len: len as u32, wg_x: g.0, _p1: 0, _p2: 0 };
@@ -1348,6 +2040,92 @@ impl GpuDecoder {
                             ((hidden as u32).div_ceil(256), 1, 1),
                         )?;
                         matmul(&mut r, out_proj, &s.sc_y, &s.o, hidden, hidden, m)?;
+                    }
+                    DecodeMixer::DeltaNet {
+                        qkv,
+                        z,
+                        alpha,
+                        beta,
+                        out,
+                        n_k_heads,
+                        n_v_heads,
+                        head_k_dim,
+                        head_v_dim,
+                        d_conv,
+                        ..
+                    } => {
+                        let dn = gs.dn.as_ref().context("missing DeltaNet sequence state")?;
+                        let (nk, nv, dk, dv) = (*n_k_heads, *n_v_heads, *head_k_dim, *head_v_dim);
+                        let qkv_dim = 2 * nk * dk + nv * dv;
+                        let v_dim = nv * dv;
+                        matmul(&mut r, qkv, &s.xn, &s.dn_qkv, hidden, qkv_dim, m)?;
+                        matmul(&mut r, z, &s.xn, &s.dn_z, hidden, v_dim, m)?;
+                        matmul(&mut r, alpha, &s.xn, &s.dn_a, hidden, nv, m)?;
+                        matmul(&mut r, beta, &s.xn, &s.dn_b, hidden, nv, m)?;
+                        let conv_w = lb.conv_w.as_ref().context("missing DeltaNet conv weight")?;
+                        let conv_b = lb.conv_b.as_ref().unwrap_or(&self.dummy_bias);
+                        let st_conv = dn.conv[il].as_ref().context("missing DeltaNet conv state")?;
+                        let st_s = dn.s[il].as_ref().context("missing DeltaNet state")?;
+                        let ck_conv = if ck_on { dn.ck_conv[il].as_ref() } else { None };
+                        let ck_s = if ck_on { dn.ck_s[il].as_ref() } else { None };
+                        let cprm = DnConvParams {
+                            ch: qkv_dim as u32,
+                            k: *d_conv as u32,
+                            n_tok: m as u32,
+                            has_bias: u32::from(lb.conv_b.is_some()),
+                            ck_on: u32::from(ck_conv.is_some()),
+                            _p1: 0,
+                            _p2: 0,
+                            _p3: 0,
+                        };
+                        r.dispatch(
+                            &p.dn_conv,
+                            &p.l_dn_conv,
+                            &[&s.dn_qkv, conv_w, conv_b, st_conv, &s.dn_c, ck_conv.unwrap_or(&self.dummy_rw)],
+                            bytemuck::bytes_of(&cprm),
+                            ((qkv_dim as u32).div_ceil(256), 1, 1),
+                        )?;
+                        let lprm = DnL2Params {
+                            d: dk as u32,
+                            nk: nk as u32,
+                            stride: qkv_dim as u32,
+                            q_scale: 1.0 / (dk as f32).sqrt(),
+                        };
+                        r.dispatch(
+                            &p.dn_l2,
+                            &p.l_rw,
+                            &[&s.dn_c],
+                            bytemuck::bytes_of(&lprm),
+                            ((m * 2 * nk) as u32, 1, 1),
+                        )?;
+                        let adt = lb.dn_adt.as_ref().context("missing DeltaNet a/dt buffer")?;
+                        let sprm = DnStepParams {
+                            d: dv as u32,
+                            nk: nk as u32,
+                            nv: nv as u32,
+                            n_tok: m as u32,
+                            qkv_stride: qkv_dim as u32,
+                            ck_on: u32::from(ck_s.is_some()),
+                            _p1: 0,
+                            _p2: 0,
+                        };
+                        r.dispatch(
+                            &p.dn_step,
+                            &p.l_dn_step,
+                            &[&s.dn_c, &s.dn_a, &s.dn_b, adt, st_s, &s.dn_o, ck_s.unwrap_or(&self.dummy_rw)],
+                            bytemuck::bytes_of(&sprm),
+                            ((nv * (dv / 32)) as u32, 1, 1),
+                        )?;
+                        let norm_w = lb.dn_norm_w.as_ref().context("missing DeltaNet norm weight")?;
+                        let nprm = DnNormParams { d: dv as u32, nv: nv as u32, eps: d.eps, _p: 0 };
+                        r.dispatch(
+                            &p.dn_norm,
+                            &p.l_attn,
+                            &[&s.dn_o, &s.dn_z, norm_w, &s.dn_y],
+                            bytemuck::bytes_of(&nprm),
+                            ((m * nv) as u32, 1, 1),
+                        )?;
+                        matmul(&mut r, out, &s.dn_y, &s.o, v_dim, hidden, m)?;
                     }
                 }
                 if let Some(w) = &lb.post_attn_norm {
@@ -1472,7 +2250,18 @@ impl GpuDecoder {
                                 (sg_wg.0, sg_wg.1, 1),
                             )?;
                             matmul(&mut r, sd, &s.fm, &s.moe_shared_fo, *s_inter, hidden, m)?;
-                            add(&mut r, &s.fo, &s.moe_shared_fo, m * hidden)?;
+                            if let Some(gw) = &lb.shared_gate {
+                                let gprm = SharedGateParams { hidden: hidden as u32, _p1: 0, _p2: 0, _p3: 0 };
+                                r.dispatch(
+                                    &p.shared_gate,
+                                    &p.l_attn,
+                                    &[&s.xn, gw, &s.moe_shared_fo, &s.fo],
+                                    bytemuck::bytes_of(&gprm),
+                                    (m as u32, 1, 1),
+                                )?;
+                            } else {
+                                add(&mut r, &s.fo, &s.moe_shared_fo, m * hidden)?;
+                            }
                         }
                     }
                 }
@@ -1602,6 +2391,12 @@ impl GpuDecoder {
         if kv_total_floats > 0 || conv_total_floats > 0 {
             inner.decode_finish_batch(seq, pos, m, &kv_rows, &conv_rows);
         }
+        if let Some(dn) = self.seqs.get_mut(&seq).and_then(|g| g.dn.as_mut()) {
+            dn.hist.truncate(pos);
+            dn.hist.extend_from_slice(tokens);
+            dn.len = pos + m;
+            dn.ck = ck_on.then_some((pos, m + 1));
+        }
         let tap_vec = if tap_floats > 0 {
             let raw: Vec<f32> =
                 bytemuck::cast_slice(&s.staging_tap.slice(..(tap_floats * 4) as u64).get_mapped_range()).to_vec();
@@ -1628,6 +2423,12 @@ mod tests {
             ("ADD_WGSL", ADD_WGSL),
             ("SIGMOID_MUL_WGSL", SIGMOID_MUL_WGSL),
             ("SCALE_SOFTCAP_WGSL", SCALE_SOFTCAP_WGSL),
+            ("DN_CONV_WGSL", DN_CONV_WGSL),
+            ("DN_L2NORM_WGSL", DN_L2NORM_WGSL),
+            ("DN_STEP_WGSL", DN_STEP_WGSL),
+            ("DN_GATED_NORM_WGSL", DN_GATED_NORM_WGSL),
+            ("SPLIT_QGATE_WGSL", SPLIT_QGATE_WGSL),
+            ("SHARED_GATE_ADD_WGSL", SHARED_GATE_ADD_WGSL),
         ] {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
