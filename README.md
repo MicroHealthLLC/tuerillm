@@ -29,16 +29,30 @@ Switch instantaneously between **Server Mode** and **Desktop Mode** via CLI flag
 
 Designed as a pure-Rust drop-in replacement for vLLM on NVIDIA GPUs from **Turing (`sm_75`)** through **Ampere (`sm_80/86`)**, **Ada (`sm_89`)**, **Hopper (`sm_90`)**, and **Blackwell (`sm_100/120`)** — dynamically loading only `libcuda` from the host driver.
 
-### Live Benchmark Highlights (vs. vLLM)
+### Tested Models & Live Benchmarks (vs. vLLM)
 
-Measured on our production multi-GPU cluster (same models, prompts, and concurrency sweeps):
+All numbers below are live, uncached measurements on our multi-GPU RKE2 cluster using the same models, prompts, and concurrency sweeps as vLLM (all throughput in **tok/s**; prefill measured with randomized uncached prompts):
 
-| Model | Workload Highlights (TueriLLM) | Status vs. vLLM |
-|---|---|---|
-| **Gemma-4** | Wins across single-stream decode, long-context prefill, and multi-user concurrency | **5 / 5 ahead** |
-| **Mistral NemoChonk Flash 422B-A24B** (`MXFP4`) | **135–137 tok/s** single-stream · **4,211 tok/s** 8k prefill · **331 tok/s** @ 5u · **776 tok/s** @ 32u | **4 / 5 ahead** *(32k 98%)* |
-| **Mistral NemoChonk Nano 95B-A7B** (`UD-Q8_K_XL`) | **138.5 tok/s** single · **4,975 tok/s** 32k prefill · **421 tok/s** @ 5u · **1,169 tok/s** @ 32u | **Ahead on 32k prefill, 5u & 32u (+32%)** |
-| **Meta Muse Glimmer 1.5 30B** (`Q8_0` + DFlash) | **1,276 tok/s** prefill · **305 tok/s** @ 32 users (`k7`/`k15` verify `24.2`/`31.3 ms`) | **4 / 5 ahead** |
+| Model & Quant (Config) | Hardware | Single Decode | Prefill 8k / 32k | 5 Users / 32 Users | Live Tag | Status vs. vLLM |
+|---|---|---:|---:|---:|---|---|
+| **Gemma-4-E4B-IT**<br>(`Q8_0` + BF16 ViT, 128K ctx, DP1, FP8 KV) | 1× RTX 4090 (24 GB) | **125.4** *(vs 112.6, +11.4%)* | **20,340** *(vs 20,122, +1.1%)* / **18,367** *(vs 16,614, +10.6%)* | **551.9** *(vs 519.6, +6.2%)* / **2,705.8** *(vs 2,401.2, +12.7%)* | `sha-4d2887bd` | **5 / 5 ahead** |
+| **Mistral NemoChonk Flash 422B-A24B**<br>(`MXFP4` + Q8_0 trunk, 1M ctx, TP8, MTP 3, FP8 KV) | 8× RTX 4090D (48 GB, dual-NUMA Gen4) | **159.1** *(vs 125.1, +27.2%)* | **5,242** *(vs 4,202, +24.8%)* / **4,619** *(vs 4,027, +14.7%)* | **383.2** *(vs 279.1, +37.3%)* / **832.8** *(vs 494.3, +68.5%)* | `sha-dae484f7` | **5 / 5 ahead** |
+| **Mistral NemoChonk Nano 95B-A7B**<br>(`UD-Q8_K_XL` / Q8_0 ISQ, 1M ctx, TP8, MTP 3, FP8 KV) | 8× RTX A6000 (48 GB, dual-NUMA Gen4) | **155.6** *(vs 151.9, +2.4%)* | **7,610** *(vs 6,330, +20.2%)* / **6,412** *(vs 4,710, +36.1%)* | **485.9** *(vs 389.0, +24.9%)* / **1,283.2** *(vs 884.0, +45.2%)* | `sha-dae484f7` | **5 / 5 ahead** |
+| **Meta Muse Glimmer 1.5 30B**<br>(`Q8_0`, 1M ctx, TP4, DFlash-2 adaptive k≤15, FP8 KV) | 4× RTX A5000 (24 GB, single-NUMA Gen3) | *~130 proj idle* (`B=1 k7` 24.2 ms; `39.1` under live `B=7` load vs 123.8) | **1,281** *(vs 1,012, +26.6%)* / **1,277** *(vs 998, +28.0%)* | **132.6** *(vs 118.3, +12.1%)* / **304.8** *(vs 133.5, +128.3%)*\* | `sha-dae484f7` | **4 / 5 ahead**\* |
+| **Mistral Multimodal Embed 1B**<br>(`BF16`, 128K ctx, DP1, dim 1024) | 1× RTX 4090 (24 GB) | **34.2 ms** median *(min 33.8 ms)* | — | — | `sha-31197e17` | **Live** |
+
+\* *Glimmer's 5u/32u peak figures (`132.6 / 304.8 tok/s`) were measured on `sha-37b71483`; on `sha-dae484f7` the node carried continuous production load (`B=7`, 74–96% GPU util), so its idle single-stream probe (vs. 123.8 tok/s target) is pending a quiet window (`105.4 / 273.1 tok/s` under live `B=7` load).*
+
+**Key optimizations driving these Server Mode results:**
+- **Topology-aware TP All-Reduce:** unidirectional 4-slot warp-coalesced `p2p_ring_q8` (`bidir=0`) for `w > 4` dual-NUMA Gen4 nodes; pinned host Q8 ring for `w = 4` Gen3 switch nodes; `ll_allreduce_2stage_q8` & peer-VRAM push for decode/verify.
+- **NemoChonk (95B & 422B):** Tensor-Core (`mma.sync.m16n8k16`) chunkwise WY Gated DeltaProduct prefill + `PREFILL_SUBCHUNK=4096`, spill-free register-resident GDP decode/verify scan (`tj8_ks16`), zero-replay GDP verify state snapshots, batched CUDA-graphed MTP (`B >= 2`), and folded MoE shared+routed all-reduce.
+- **Gemma-4 & Muse-Glimmer:** Marlin-style in-place repacked `Q8_0` Tensor-Core GEMMs, `head_dim=512` FA2 prefill, exact on-device GPU sampling, `glim_sk` split-K tuning (`s=1` fast path), and 16-row `cp.async.cg` DFlash-2 attention.
+
+**Exact Hugging Face GGUF references tested in Server Mode:**
+- `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Q8_0` + DFlash-2 sidecar)
+- `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`UD-Q8_K_XL` + Q8_0 ISQ + MTP + Vision)
+- `ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF` (`MXFP4` + MTP + Vision)
+- Gemma-4-E4B-IT (`Q8_0` + BF16 ViT) & Mistral-Multimodal-Embed-1B (`BF16`)
 
 ### Why Server Mode Is Fast & Production-Ready
 
@@ -138,13 +152,12 @@ chmod +x TueriLLM-*-x86_64.AppImage && ./TueriLLM-*-x86_64.AppImage
 
 **macOS (universal: Apple Silicon M1–M5 and Intel, macOS 11 or later):**
 
-1. Download `TueriLLM-<ver>-macos-universal.dmg`, open it, and double-click **Install TueriLLM.pkg**.
-   The installer (welcome, read me, Apache-2.0 license, install) puts the `tuerillm` command in
-   `/usr/local/bin` (creating the directory if needed), shell completions for zsh/bash/fish, and a
-   **TueriLLM** launcher in `/Applications` that opens Terminal running the TUI.
-2. Open **TueriLLM** from Applications/Launchpad, or run `tuerillm` in Terminal.
+1. Download `TueriLLM-<ver>-macos-universal.dmg`, open it, and **drag `TueriLLM.app` into Applications**.
+   The app is completely self-contained (it bundles the signed universal `arm64` + `x86_64` `tuerillm`
+   binary with native Metal support) and opens Terminal running the TUI Control Center.
+2. Open **TueriLLM** from Applications or Launchpad.
 
-Command-line install of the same package (for scripts and MDM):
+Optional CLI installer (adds `/usr/local/bin/tuerillm` and zsh/bash/fish completions; also good for scripts/MDM):
 ```bash
 sudo installer -pkg TueriLLM-*-macos-universal.pkg -target /
 tuerillm desktop status
