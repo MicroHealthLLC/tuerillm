@@ -54,7 +54,7 @@ pub struct BenchArgs {
     #[command(flatten)]
     pub tls: crate::tls::ClientTls,
     /// Comma-separated concurrency levels to sweep, e.g. `1,4,16`
-    #[arg(long, short = 'c', default_value = "1,4,16")]
+    #[arg(long, default_value = "1,4,16")]
     pub concurrency: String,
     /// Total requests per concurrency level (0 = 2 × concurrency, min 4)
     #[arg(long, short = 'n', default_value_t = 0)]

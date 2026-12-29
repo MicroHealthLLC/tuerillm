@@ -37,6 +37,13 @@ reqwest.workspace = true
 futures-util.workspace = true
 sha2.workspace = true
 hex.workspace = true
+# The full-screen session (menu bar, chat transcript, input box), the same stack as TueriDev's.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
+crossterm = { version = "0.29", default-features = false, features = ["events", "bracketed-paste"] }
+unicode-segmentation = "1"
 uuid.workspace = true
 # Self-signed HTTPS certificates for `serve --tls-self-signed` and the TUI (pure Rust, ring).
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+
+[dev-dependencies]
+unicode-width = "0.2"

@@ -42,7 +42,7 @@ fn theme() -> ColorfulTheme {
     ColorfulTheme::default()
 }
 
-fn resolve_cfg_path(explicit: Option<&Path>) -> PathBuf {
+pub(crate) fn resolve_cfg_path(explicit: Option<&Path>) -> PathBuf {
     explicit.map(Path::to_path_buf).unwrap_or_else(default_write_path)
 }
 
@@ -143,7 +143,7 @@ fn print_dashboard_banner(c: &Config, cfg_path: &Path, hw: &DesktopHardware, act
     println!("\x1b[1;36m╰──────────────────────────────────────────────────────────────────────────────╯\x1b[0m");
 }
 
-fn toggle_mode(c: &mut Config, cfg_path: &Path, session_mode: &mut Option<RunMode>) -> Result<()> {
+pub(crate) fn toggle_mode(c: &mut Config, cfg_path: &Path, session_mode: &mut Option<RunMode>) -> Result<()> {
     let cur = session_mode.unwrap_or(c.server.mode);
     let next = if cur == RunMode::Desktop { RunMode::Server } else { RunMode::Desktop };
     c.server.mode = next;
@@ -437,12 +437,12 @@ async fn quick_launch(
     Ok(true)
 }
 
-fn default_local_url(c: &Config, port: u16) -> String {
+pub(crate) fn default_local_url(c: &Config, port: u16) -> String {
     let host = if c.server.host == "0.0.0.0" { "127.0.0.1" } else { c.server.host.as_str() };
     format!("{}://{host}:{port}", tls::scheme(c))
 }
 
-fn default_plain_key(c: &Config) -> Option<String> {
+pub(crate) fn default_plain_key(c: &Config) -> Option<String> {
     c.resolved_key_policies()
         .ok()?
         .into_iter()
@@ -450,7 +450,7 @@ fn default_plain_key(c: &Config) -> Option<String> {
         .map(|p| p.secret_or_hash)
 }
 
-async fn fetch_live_models(client: &reqwest::Client, url: &str, key: Option<&str>) -> Result<Vec<String>> {
+pub(crate) async fn fetch_live_models(client: &reqwest::Client, url: &str, key: Option<&str>) -> Result<Vec<String>> {
     let mut req = client.get(format!("{}/v1/models", url.trim_end_matches('/')));
     if let Some(k) = key.filter(|s| !s.is_empty()) {
         req = req.bearer_auth(k);
@@ -524,7 +524,32 @@ async fn spawn_background_and_chat(
     Ok(())
 }
 
-async fn interactive_chat_tester(
+/// A live secure Desktop Mode session (e.g. managed by TueriDev with TLS + HS256 JWT), so the
+/// owner can chat with it using the owner-only 0600 session secret: (TLS, URL, bearer, badge).
+pub(crate) async fn discover_desktop_session(c: &Config) -> Option<(ClientTls, String, Option<String>, String)> {
+    let sess = tllm_core::jwt::read_session(&tllm_core::jwt::default_desktop_session_path())?;
+    let mut sess_tls = ClientTls::default();
+    if let Some(ref cert) = sess.tls_cert {
+        sess_tls.cacert = Some(cert.clone());
+    }
+    let sess_key = if sess.auth == "jwt" {
+        sess.jwt_secret_file.as_deref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|raw| {
+            let claims = tllm_core::jwt::JwtClaims::new("tuerillm-tui", "tuerillm-tui", "inference", 3600);
+            tllm_core::jwt::sign_hs256(raw.trim().as_bytes(), &claims).ok()
+        })
+    } else {
+        default_plain_key(c)
+    };
+    let client = sess_tls.client(c).ok()?;
+    let models = fetch_live_models(&client, &sess.url, sess_key.as_deref()).await.ok()?;
+    if models.is_empty() {
+        return None;
+    }
+    let badge = if sess.auth == "jwt" { " · TLS+JWT Desktop Session".into() } else { String::new() };
+    Some((sess_tls, sess.url, sess_key, badge))
+}
+
+pub(crate) async fn interactive_chat_tester(
     explicit: Option<&Path>,
     c: &mut Config,
     cfg_path: &Path,
@@ -536,32 +561,11 @@ async fn interactive_chat_tester(
     let mut key = default_plain_key(c);
     let mut session_badge = String::new();
 
-    // Auto-discover a live secure Desktop Mode session (e.g. managed by TueriDev with TLS + HS256 JWT)
-    // so the owner can seamlessly chat with it in the TUI using the owner-only 0600 session secret.
-    if let Some(sess) = tllm_core::jwt::read_session(&tllm_core::jwt::default_desktop_session_path()) {
-        let mut sess_tls = ClientTls::default();
-        if let Some(ref cert) = sess.tls_cert {
-            sess_tls.cacert = Some(cert.clone());
-        }
-        let sess_key = if sess.auth == "jwt" {
-            sess.jwt_secret_file.as_deref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|raw| {
-                let claims = tllm_core::jwt::JwtClaims::new("tuerillm-tui", "tuerillm-tui", "inference", 3600);
-                tllm_core::jwt::sign_hs256(raw.trim().as_bytes(), &claims).ok()
-            })
-        } else {
-            key.clone()
-        };
-        if let Ok(sess_client) = sess_tls.client(c) {
-            if let Ok(models) = fetch_live_models(&sess_client, &sess.url, sess_key.as_deref()).await {
-                if !models.is_empty() {
-                    local_tls = sess_tls;
-                    local_url = sess.url.clone();
-                    key = sess_key;
-                    session_badge =
-                        if sess.auth == "jwt" { " · TLS+JWT Desktop Session".into() } else { String::new() };
-                }
-            }
-        }
+    if let Some((sess_tls, sess_url, sess_key, badge)) = discover_desktop_session(c).await {
+        local_tls = sess_tls;
+        local_url = sess_url;
+        key = sess_key;
+        session_badge = badge;
     }
 
     let client = local_tls.client(c)?;
@@ -999,7 +1003,7 @@ async fn chat_repl(
     Ok(())
 }
 
-fn interactive_engine_flags(c: &mut Config, cfg_path: &Path) -> Result<()> {
+pub(crate) fn interactive_engine_flags(c: &mut Config, cfg_path: &Path) -> Result<()> {
     loop {
         println!("\n\x1b[1;36m=== Engine & vLLM / SGLang Performance Tuning ===\x1b[0m");
         let items = [
@@ -1184,7 +1188,7 @@ fn interactive_engine_flags(c: &mut Config, cfg_path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn browse_desktop_models(c: &mut Config, cfg_path: &Path, hw: &DesktopHardware) -> Result<()> {
+pub(crate) async fn browse_desktop_models(c: &mut Config, cfg_path: &Path, hw: &DesktopHardware) -> Result<()> {
     let recs = recommend_models(hw);
     println!(
         "\n\x1b[1;36m=== Strata, LocalMaxxer & Colibri Curated Desktop Models ===\x1b[0m  (VRAM {:.1} GiB · RAM {:.1} GiB · Free Disk {:.1} GiB)\n",
@@ -1318,7 +1322,7 @@ async fn browse_desktop_models(c: &mut Config, cfg_path: &Path, hw: &DesktopHard
     Ok(())
 }
 
-async fn desktop_manual_pull(
+pub(crate) async fn desktop_manual_pull(
     c: &mut Config,
     cfg_path: &Path,
     hw: &DesktopHardware,
@@ -1394,7 +1398,7 @@ async fn desktop_manual_pull(
     Ok(())
 }
 
-async fn browse_catalog(c: &mut Config, cfg_path: &Path) -> Result<()> {
+pub(crate) async fn browse_catalog(c: &mut Config, cfg_path: &Path) -> Result<()> {
     let cats = [
         ("all", "🌟 All Curated Models (28 popular Hugging Face models)"),
         ("chat", "💬 Chat, Coding & Reasoning LLMs (Qwen 3, Llama 3.3, Gemma 4, DeepSeek R1)"),
@@ -1504,7 +1508,7 @@ async fn browse_catalog(c: &mut Config, cfg_path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn interactive_hf_search(c: &mut Config, cfg_path: &Path) -> Result<()> {
+pub(crate) async fn interactive_hf_search(c: &mut Config, cfg_path: &Path) -> Result<()> {
     let query: String = Input::with_theme(&theme())
         .with_prompt("Search Hugging Face (e.g. 'whisper', 'kokoro', 'wan2.1', 'bge-reranker', 'qwen3')")
         .interact_text()?;
@@ -1604,7 +1608,7 @@ async fn interactive_hf_search(c: &mut Config, cfg_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn interactive_autotune(c: &mut Config, cfg_path: &Path) -> Result<()> {
+pub(crate) fn interactive_autotune(c: &mut Config, cfg_path: &Path) -> Result<()> {
     let h = commands::hub(c, true)?;
     let local = h.list_local().unwrap_or_default();
     let mut candidates: Vec<(String, PathBuf, Option<String>)> = Vec::new();
@@ -1674,7 +1678,7 @@ fn interactive_autotune(c: &mut Config, cfg_path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn manage_local_models(c: &mut Config, cfg_path: &Path) -> Result<()> {
+pub(crate) async fn manage_local_models(c: &mut Config, cfg_path: &Path) -> Result<()> {
     let h = commands::hub(c, true)?;
     let local = h.list_local()?;
     if local.is_empty() {
@@ -1743,7 +1747,7 @@ async fn manage_local_models(c: &mut Config, cfg_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn manage_security(c: &mut Config, cfg_path: &Path) -> Result<()> {
+pub(crate) fn manage_security(c: &mut Config, cfg_path: &Path) -> Result<()> {
     let pols = c.resolved_key_policies().unwrap_or_default();
     println!("\nCurrent Security Mode:");
     if pols.is_empty() {
@@ -1838,7 +1842,7 @@ fn manage_security(c: &mut Config, cfg_path: &Path) -> Result<()> {
 
 /// Security menu → HTTPS / TLS: generate a self-signed pair, point at your own PEM files, or
 /// turn TLS off. Saved to `server.tls_cert` / `server.tls_key`; takes effect on next start.
-fn manage_tls(c: &mut Config, cfg_path: &Path) -> Result<()> {
+pub(crate) fn manage_tls(c: &mut Config, cfg_path: &Path) -> Result<()> {
     let items = [
         "🪪 Generate a self-signed certificate & enable HTTPS (lab / internal use)",
         "📄 Use my own certificate chain + private key (PEM files)",
@@ -1914,7 +1918,7 @@ fn manage_tls(c: &mut Config, cfg_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn show_mcp_guide(c: &mut Config, cfg_path: &Path) -> Result<()> {
+pub(crate) fn show_mcp_guide(c: &mut Config, cfg_path: &Path) -> Result<()> {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tuerillm"));
     loop {
         let host = if c.server.host == "0.0.0.0" { "127.0.0.1" } else { c.server.host.as_str() };
@@ -2164,7 +2168,7 @@ fn manage_outbound_mcp_servers(c: &mut Config, cfg_path: &Path) -> Result<()> {
     }
 }
 
-async fn doctor_or_wizard(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Result<()> {
+pub(crate) async fn doctor_or_wizard(explicit: Option<&Path>, mode_override: Option<RunMode>) -> Result<()> {
     let opts = [
         "🩺 Run System Doctor (check GPUs/iGPUs, RAM, storage, driver, PTX JIT & security)",
         "🧙 Open Full Settings Wizard (`tuerillm setup`)",

@@ -23,6 +23,19 @@ Switch instantaneously between **Server Mode** and **Desktop Mode** via CLI flag
 | **Default Port & APIs** | `0.0.0.0:8080` — OpenAI/vLLM `/v1/*`, MCP `/mcp`, Prometheus `/metrics` | `127.0.0.1:8080` — native OpenAI `/v1/*`, MCP `/mcp`, `/healthz` |
 | **Security** | Optional `sha256:` API keys, RBAC/model ACLs, RPM/TPM/daily quotas, native HTTPS/TLS (`--tls-self-signed`), SSRF guards | Localhost (`127.0.0.1:8080`) zero-key developer workflow by default |
 
+### The TUI
+
+Running `tuerillm` opens a full-screen terminal interface in the same style as TueriDev:
+
+- **A menu bar on top.** Chat · Server · Models · Hardware · Config · View · Help. Open it with **F10**, **Alt+letter**, or a mouse click.
+- **A chat window.** Chat with the model you start (**Server ▸ Start a model**) or connect to (`/connect <url>`). Replies stream in as formatted Markdown (headings, lists, code blocks, tables), with the reasoning trace and TTFT and tok/s for each reply.
+- **Command output in the same window.** Menu items and `/commands` (`/hw`, `/models`, `/pull`, `/doctor`, `/bench`, `/status`, …) run there, colors and progress bars included. Type `/` to see the list.
+- **Guided flows when needed.** Setup, security, TLS, engine tuning and updates open the step-by-step menus, then return to the full screen.
+
+### Updates
+
+Every push to `main` publishes a GitHub Release. TueriLLM checks for a new one at most once a day. The TUI shows a **⬆ available** badge, and interactive CLI commands print a one-line notice. `tuerillm update` (or **Help ▸ Update TueriLLM**) picks the download that matches how TueriLLM was installed: the standalone binary, AppImage, `.deb`, `.rpm`, or macOS `.pkg`. It checks the file's SHA-256 against `SHA256SUMS.txt` before installing, and uses `sudo` for package installs. Set `TLLM_NO_UPDATE_CHECK=1` to turn off the background check, for example on air-gapped hosts.
+
 ---
 
 ## Server Mode (Multi-User Datacenter Serving)
@@ -223,7 +236,9 @@ tuerillm plan unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --simulate 2xL40S
 ## CLI Reference
 
 ```
-tuerillm                               launch the interactive TUI Control Center (or `tuerillm ui`)
+tuerillm                               full-screen TUI: menu bar, chat & command output (or `tuerillm ui`)
+tuerillm classic                       the classic step-by-step menu Control Center
+tuerillm update [--check] [--json] [-y]  update to the latest GitHub release (sha256-verified, in place)
 tuerillm desktop [hardware|models]     Desktop Mode TUI, hardware/RAM/VRAM/storage probe, and curated catalog
 tuerillm serve [MODEL] [--mode server|desktop] [--autotune] [--tp N] [--dp N] [--gpu-memory-utilization F]
                        [--max-model-len N] [--kv-cache-dtype fp8] [--isq q4_k] [--mcp-api-key KEY] [--tls-self-signed]
@@ -235,7 +250,7 @@ tuerillm search <query> [--all] [--modality stt|tts|music|video|bert]
 tuerillm pull owner/repo[:QUANT]       resumable, sha256-verified, GGUF + Safetensors + ONNX + companion bundles
 tuerillm list | rm | show <model> | inspect <model>
 tuerillm plan <model> [--simulate 4xL4] [--context N] [--parallel tp|dp|ep|pp]
-tuerillm bench [-c 1,4,16]             concurrent SSE TTFT / ITL / tok/s benchmark
+tuerillm bench [--concurrency 1,4,16]  concurrent SSE TTFT / ITL / tok/s benchmark
 tuerillm ps | top                      live replica, KV usage, prefix hit & tok/s monitor
 tuerillm gpus | doctor                 GPU/iGPU capability check, PTX JIT verification & diagnostics
 tuerillm run [MODEL] [PROMPT]          chat with a running server (streams, --mcp, --show-reasoning)

@@ -7,6 +7,7 @@
 mod cfgcmd;
 mod commands;
 mod ops_cli;
+mod screen;
 mod tls;
 mod tui;
 mod update;
@@ -173,7 +174,8 @@ fn parse_run_mode(s: &str) -> std::result::Result<RunMode, String> {
 const ABOUT: &str = "TueriLLM: pure-Rust multimodal LLM, Omni, STT, TTS, Music, Video & BERT server (NVIDIA CUDA, Apple Metal, AMD/Intel Vulkan/DX12 & CPU).";
 const AFTER: &str = "\
 Getting started:
-  tuerillm                            Launch the interactive TUI Control Center (novice-friendly!)
+  tuerillm                            Launch the full-screen TUI: menus, chat & command output
+  tuerillm classic                    The classic step-by-step menu Control Center
   tuerillm desktop                    Launch Desktop Mode TUI (Strata/LocalMaxxer/Colibri for TueriDev)
   tuerillm desktop status             Detect GPUs/iGPUs, RAM & disk storage + ranked model fit table
   tuerillm desktop models             List all curated Strata, LocalMaxxer & Colibri models with est. tok/s
@@ -182,7 +184,7 @@ Getting started:
   tuerillm serve Qwen/Qwen3-8B-GGUF --autotune
   tuerillm catalog                    Browse popular Chat, Omni, STT, TTS, Music, Video & BERT models
   tuerillm mcp-serve                  MCP server so AI agents can configure & manage TueriLLM
-  tuerillm bench -c 1,4,16            Measure TTFT, ITL, and multi-user tok/s
+  tuerillm bench --concurrency 1,4,16 Measure TTFT, ITL, and multi-user tok/s
   tuerillm doctor                     Verify driver, GPUs/iGPUs, PTX JIT, RAM, storage & security
   tuerillm update                     Update to the latest GitHub release (`--check` to only check)
 
@@ -204,9 +206,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Launch the novice-friendly interactive TUI Control Center (default when run with no args)
-    #[command(visible_aliases = ["menu", "tui", "dashboard"])]
+    /// Launch the full-screen TUI: menus, chat and command output (default when run with no args)
+    #[command(visible_aliases = ["tui", "dashboard"])]
     Ui,
+    /// The classic menu-driven Control Center (step-by-step prompts)
+    #[command(visible_alias = "menu")]
+    Classic,
     /// Local Desktop Mode (Strata/LocalMaxxer/Colibri curated catalog, hardware fit & local TueriDev serving)
     Desktop {
         #[command(subcommand)]
@@ -709,6 +714,7 @@ fn main() -> Result<()> {
         let notice = match &cli.cmd {
             None
             | Some(Cmd::Ui)
+            | Some(Cmd::Classic)
             | Some(Cmd::Desktop { action: None | Some(DesktopAction::Serve(_)) })
             | Some(Cmd::Serve(_))
             | Some(Cmd::McpServe)
@@ -720,16 +726,17 @@ fn main() -> Result<()> {
         let result = match cli.cmd {
             None => {
                 if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-                    tui::run(cfg_path.as_deref(), mode_override).await
+                    screen::run(cfg_path.as_deref(), mode_override).await
                 } else {
                     Cli::command().print_help()?;
                     println!();
                     Ok(())
                 }
             }
-            Some(Cmd::Ui) => tui::run(cfg_path.as_deref(), mode_override).await,
+            Some(Cmd::Ui) => screen::run(cfg_path.as_deref(), mode_override).await,
+            Some(Cmd::Classic) => tui::run(cfg_path.as_deref(), mode_override).await,
             Some(Cmd::Desktop { action }) => match action {
-                None => tui::run(cfg_path.as_deref(), Some(RunMode::Desktop)).await,
+                None => screen::run(cfg_path.as_deref(), Some(RunMode::Desktop)).await,
                 Some(DesktopAction::Status { json }) => commands::desktop_status(cfg_path.as_deref(), json),
                 Some(DesktopAction::Models { json }) => commands::desktop_models_cmd(cfg_path.as_deref(), json),
                 Some(DesktopAction::Pull(a)) => {
@@ -805,9 +812,8 @@ mod tests {
 
     #[test]
     fn cli_is_consistent_and_parses_vllm_sglang_engine_flags() {
-        // `serve` and `desktop` subcommands: `bench --concurrency -c` clashes with global `--config -c` (pre-existing).
-        Cli::command().find_subcommand("serve").expect("serve subcommand").clone().debug_assert();
-        Cli::command().find_subcommand("desktop").expect("desktop subcommand").clone().debug_assert();
+        // Every subcommand: short/long flags unique against the global `--config -c` / `--mode`.
+        Cli::command().debug_assert();
         let cli = Cli::try_parse_from([
             "tuerillm",
             "serve",
