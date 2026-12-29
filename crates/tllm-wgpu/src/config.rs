@@ -52,6 +52,10 @@ pub enum Family {
     Qwen35,
     /// Meta Muse-Glimmer: dense, gated attention, sandwich norms, SWA (RoPE) / global (NoPE).
     MuseGlimmer,
+    /// Ricursive Ripple-65B (`ricursive`): peri-norm dense stack, SWA (NEOX RoPE) / global (NoPE) attention,
+    /// sigmoid attention gate, value residual (V reads `lerp(x0, attn_norm(x), sigmoid(lambda))`),
+    /// clamped SwiGLU and a `sqrt(d)` embedding scale.
+    Ripple,
     /// Inkling-2 / Inkling-2-Mini (`inkling2`, `inkling2_loop`): depth-attention residuals, looped core,
     /// causal short-convs, relative-position bias attention with sink, and SiTU-GLU MoE.
     Inkling2,
@@ -63,6 +67,7 @@ impl Family {
             "lfm2" | "lfm2moe" => Self::Lfm2,
             "qwen35" | "qwen35moe" => Self::Qwen35,
             "muse-glimmer" | "muse_glimmer" => Self::MuseGlimmer,
+            "ricursive" | "ripple" => Self::Ripple,
             "inkling2" | "inkling2_loop" => Self::Inkling2,
             _ => Self::Generic,
         }
@@ -87,6 +92,7 @@ pub fn is_supported_architecture(arch: &str) -> bool {
             | "qwen35moe"
             | "muse-glimmer"
             | "muse_glimmer"
+            | "ricursive"
             | "inkling2"
             | "inkling2_loop"
     )
@@ -124,6 +130,13 @@ pub struct DesktopModelConfig {
     pub norm_kind: NormKind,
     pub act_kind: ActKind,
     pub scale_embd_sqrt: bool,
+    /// Constant multiplier on the gathered token embeddings (`<arch>.embedding_scale`; Ripple: `sqrt(5120)`). `1.0` = none.
+    pub embd_scale: f32,
+    /// SwiGLU clamp (`<arch>.swiglu_clamp` / `ffn_clamp_threshold`): `gate <= c`, `-c <= up <= c`. `0.0` = none.
+    pub swiglu_clamp: f32,
+    /// Per-layer value-residual blend `sigmoid(lambda)` read from metadata (`attention.value_residual_blend`);
+    /// empty when absent. A `blk.N.attn_vres_lambda.weight` tensor overrides it at load time.
+    pub vres_blend: Vec<f32>,
     /// Unweighted RMSNorm of token embeddings before layer 0 (Muse-Glimmer).
     pub embd_rms_norm: bool,
     pub attn_scale: f32,
@@ -230,6 +243,7 @@ impl DesktopModelConfig {
         let rope_kind = match family {
             Family::Lfm2 | Family::Qwen35 => RopeKind::Neox,
             Family::MuseGlimmer => RopeKind::Norm,
+            Family::Ripple => RopeKind::Neox,
             Family::Inkling2 => RopeKind::None,
             Family::Generic => {
                 if matches!(
@@ -299,6 +313,16 @@ impl DesktopModelConfig {
 
         let scale_embd_sqrt = matches!(arch, Arch::Gemma | Arch::Gemma4);
         let embd_rms_norm = family == Family::MuseGlimmer;
+        let embd_scale = f("embedding_scale").unwrap_or(1.0) as f32;
+        let swiglu_clamp = match g.arch_key("swiglu_clamp") {
+            Some(Value::Array(a)) => a.first().and_then(Value::as_f64).unwrap_or(0.0),
+            Some(v) => v.as_f64().unwrap_or(0.0),
+            None => f("ffn_clamp_threshold").unwrap_or(0.0),
+        } as f32;
+        let vres_blend: Vec<f32> = match g.arch_key("attention.value_residual_blend") {
+            Some(Value::Array(a)) => a.iter().map(|v| v.as_f64().unwrap_or(-1.0) as f32).collect(),
+            _ => vec![],
+        };
         let attn_scale = f("attention.scale").map(|x| x as f32).unwrap_or_else(|| 1.0 / (head_dim as f32).sqrt());
         let attn_softcap = f("attn_logit_softcapping").unwrap_or(0.0) as f32;
         let final_softcap = f("final_logit_softcapping").unwrap_or(0.0) as f32;
@@ -317,6 +341,9 @@ impl DesktopModelConfig {
                         (il + 1) % 6 != 0
                     } else if family == Family::MuseGlimmer {
                         (il + 1) % 4 != 0
+                    } else if family == Family::Ripple {
+                        // RicursiveConfig layer_types: full attention iff i % 5 == 4.
+                        (il + 1) % 5 != 0
                     } else {
                         true
                     }
@@ -327,6 +354,8 @@ impl DesktopModelConfig {
         let has_rope: Vec<bool> = match family {
             // llama.cpp `load_swa_pattern(ml, 4); rope_pattern = is_swa` -> global layers are NoPE.
             Family::MuseGlimmer => is_swa.clone(),
+            // Only the sliding layers rotate; the global layers are NoPE (`attention.rope_pattern` == SWA pattern).
+            Family::Ripple => is_swa.clone(),
             Family::Inkling2 => vec![false; n_layers],
             _ => vec![rope_dim > 0; n_layers],
         };
@@ -404,6 +433,9 @@ impl DesktopModelConfig {
             norm_kind,
             act_kind,
             scale_embd_sqrt,
+            embd_scale,
+            swiglu_clamp,
+            vres_blend,
             embd_rms_norm,
             attn_scale,
             attn_softcap,
@@ -450,7 +482,7 @@ impl DesktopModelConfig {
         if !is_supported_architecture(&self.arch_raw) {
             anyhow::bail!(
                 "unsupported Desktop Mode GGUF architecture '{}' (rejected by tllm_wgpu::config::is_supported_architecture). \
-                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, muse-glimmer, inkling2, inkling2_loop.",
+                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, muse-glimmer, ricursive, inkling2, inkling2_loop.",
                 self.arch_raw
             );
         }

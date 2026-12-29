@@ -37,6 +37,16 @@ pub struct GlimmerConfig {
     pub final_softcap: f32,
     pub logit_scale: f32,
     pub is_swa: Vec<bool>, // per-layer: true = sliding window, false = global
+    /// Ricursive Ripple-65B (`ricursive`) instead of Muse Glimmer: NEOX RoPE on the sliding layers only,
+    /// `embed_scale` instead of the weightless embedding RMSNorm, value residual, clamped SwiGLU.
+    pub ripple: bool,
+    /// Constant multiplier on the gathered embeddings (Ripple: `sqrt(hidden)`); `1.0` = none.
+    pub embed_scale: f32,
+    /// SwiGLU clamp (`gate <= c`, `|up| <= c`); `0.0` = none.
+    pub swiglu_clamp: f32,
+    /// Per-layer value-residual blend `sigmoid(lambda)` (V reads `lerp(x0, attn_norm(x), blend)`);
+    /// empty = no value residual.
+    pub vres_blend: Vec<f32>,
 }
 
 impl GlimmerConfig {
@@ -44,8 +54,11 @@ impl GlimmerConfig {
         let u = |k: &str| g.arch_key(k).and_then(|v| v.as_u64());
         let f = |k: &str| g.arch_key(k).and_then(|v| v.as_f64());
         let n_layers = u("block_count").context("block_count")? as usize;
+        let ripple = g.architecture() == Some("ricursive");
         let is_swa: Vec<bool> = match g.arch_key("attention.sliding_window_pattern") {
             Some(tllm_gguf::Value::Array(a)) => a.iter().map(|v| v.as_bool().unwrap_or(false)).collect(),
+            // RicursiveConfig layer_types default: full attention iff i % 5 == 4.
+            _ if ripple => (0..n_layers).map(|i| i % 5 != 4).collect(),
             _ => bail!("muse-glimmer: missing attention.sliding_window_pattern"),
         };
         if is_swa.len() != n_layers {
@@ -58,6 +71,36 @@ impl GlimmerConfig {
                 v => v.as_u64(),
             })
             .context("head_count_kv")? as usize;
+        let eps = f("attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32;
+        let embed_scale = if ripple { f("embedding_scale").unwrap_or(1.0) as f32 } else { 1.0 };
+        let swiglu_clamp = if ripple {
+            let c = match g.arch_key("swiglu_clamp") {
+                Some(tllm_gguf::Value::Array(a)) => a.first().and_then(|v| v.as_f64()).unwrap_or(0.0),
+                Some(v) => v.as_f64().unwrap_or(0.0),
+                None => f("ffn_clamp_threshold").unwrap_or(0.0),
+            };
+            c as f32
+        } else {
+            0.0
+        };
+        // Value residual: raw `lambda` tensors (llama.cpp mainline) or pre-computed `sigmoid(lambda)` metadata.
+        let mut vres_blend = Vec::new();
+        if ripple {
+            if g.has_tensor("blk.0.attn_vres_lambda.weight") {
+                for il in 0..n_layers {
+                    let t = g.tensor(&format!("blk.{il}.attn_vres_lambda.weight"))?;
+                    let mut l = [0.0f32; 1];
+                    tllm_core::ops::dequant_gguf_row(t.ty, g.tensor_bytes(t)?, &mut l)
+                        .with_context(|| format!("blk.{il}.attn_vres_lambda.weight"))?;
+                    vres_blend.push(1.0 / (1.0 + (-l[0]).exp()));
+                }
+            } else if let Some(tllm_gguf::Value::Array(a)) = g.arch_key("attention.value_residual_blend") {
+                vres_blend = a.iter().map(|v| v.as_f64().unwrap_or(-1.0) as f32).collect();
+                if vres_blend.len() != n_layers || vres_blend.iter().any(|&b| !(0.0..=1.0).contains(&b)) {
+                    bail!("ricursive: attention.value_residual_blend must have {n_layers} entries in [0, 1]");
+                }
+            }
+        }
         Ok(GlimmerConfig {
             hidden: u("embedding_length").context("embedding_length")? as usize,
             n_layers,
@@ -72,14 +115,23 @@ impl GlimmerConfig {
                 .map(|x| x as usize)
                 .or_else(|| g.get("tokenizer.ggml.tokens").and_then(|v| v.as_array()).map(|a| a.len()))
                 .context("vocab size")?,
-            sliding_window: u("attention.sliding_window").unwrap_or(2048) as u32,
-            rope_base: f("rope.freq_base").unwrap_or(500000.0),
-            eps: f("attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32,
-            post_eps: 1e-8,
+            sliding_window: u("attention.sliding_window").unwrap_or(if ripple { 1024 } else { 2048 }) as u32,
+            rope_base: f("rope.freq_base").unwrap_or(if ripple { 10000.0 } else { 500000.0 }),
+            eps,
+            post_eps: if ripple { eps } else { 1e-8 },
             final_softcap: f("final_logit_softcapping").unwrap_or(0.0) as f32,
             logit_scale: f("logit_scale").unwrap_or(1.0) as f32,
             is_swa,
+            ripple,
+            embed_scale,
+            swiglu_clamp,
+            vres_blend,
         })
+    }
+
+    /// Value residual active (Ripple with `use_valres`).
+    pub fn has_vres(&self) -> bool {
+        !self.vres_blend.is_empty()
     }
 }
 
@@ -521,5 +573,37 @@ impl tllm_core::engine::Backend for MuseGlimmerBackend {
     fn release(&mut self, seq: tllm_core::kv::SeqId) {
         self.caches.remove(&seq);
         self.fused_hiddens.remove(&seq);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tllm_core::ripple_ref::{RippleDims, RippleWeights, VresStyle};
+    use tllm_gguf::GgmlType;
+
+    /// Both Ripple GGUF conventions (raw `attn_vres_lambda` tensors + `swiglu_clamp`, or pre-computed
+    /// `value_residual_blend` + `ffn_clamp_threshold`) must yield the same runtime config. No GPU needed.
+    #[test]
+    fn ripple_config_parses_both_gguf_conventions() {
+        let d = RippleDims::tiny_gpu();
+        let w = RippleWeights::synthetic(d.clone(), false);
+        let dir = std::env::temp_dir().join(format!("tllm-cuda-ripple-cfg-{}", std::process::id()));
+        for style in [VresStyle::Tensor, VresStyle::Metadata] {
+            let path = w.write_gguf(&dir.join(format!("{style:?}")), style, GgmlType::F32);
+            let cfg = GlimmerConfig::from_gguf(&Gguf::open(&path).unwrap()).unwrap();
+            assert!(cfg.ripple && cfg.has_vres());
+            assert_eq!((cfg.hidden, cfg.n_layers, cfg.n_q_heads, cfg.n_kv_heads, cfg.head_dim), (256, 5, 4, 2, 128));
+            assert_eq!(cfg.sliding_window as usize, d.window);
+            assert_eq!(cfg.is_swa, d.is_swa);
+            assert_eq!(cfg.post_eps, cfg.eps, "Ripple post-norms share the model epsilon (Glimmer uses 1e-8)");
+            assert!((cfg.embed_scale - d.embed_scale).abs() < 1e-6);
+            assert!((cfg.swiglu_clamp - d.clamp).abs() < 1e-6);
+            assert_eq!((cfg.final_softcap, cfg.logit_scale), (0.0, 1.0));
+            for il in 0..d.n_layers {
+                assert!((cfg.vres_blend[il] - w.blend(il).unwrap()).abs() < 1e-6, "layer {il}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -9,6 +9,12 @@
 //! - `muse-glimmer` — Meta Muse Glimmer 1.5 30B. Dense, 52 layers, 3:1 sliding-window
 //!   (2048) to global attention, GQA with 2 KV heads, QK-norm, gated attention, final
 //!   logit softcap 20, plus a vision tower (mmproj) and a dflash draft model.
+//! - `ricursive` — Ricursive Ripple-65B Preview. Dense 80-layer thin-and-deep transformer (hidden
+//!   5120, 80 Q / 8 KV heads, head_dim 128, FFN 40960): 4:1 sliding-window (1024, NEOX RoPE) to
+//!   global-NoPE attention, peri-norm (RMSNorm before *and* after attention and FFN), per-head
+//!   QK-norm, sigmoid attention-output gate, value residual (V reads
+//!   `lerp(embedding, attn_norm(x), sigmoid(lambda_l))`), clamped SwiGLU (gate <= 20, |up| <= 20),
+//!   `sqrt(d)` embedding scale, untied head, and a DFlash2 drafter.
 //! - `mistral-contrastive` — Mistral Multimodal Embed 1B (text + vision towers → 1024-d).
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +27,9 @@ pub enum Arch {
     MistralContrastive,
     /// Google Gemma 4 E2B/E4B (Per-Layer Embeddings + KV sharing + dual head dims).
     Gemma4,
+    /// Ricursive Ripple-65B Preview (`ricursive`): dense peri-norm SWA/NoPE-global stack with
+    /// gated attention, value residual and clamped SwiGLU. See the module docs.
+    Ripple,
     /// Universal Llama/Mistral/Mixtral/Yi/Solar/Granite/Falcon3/SmolLM2/OLMo2 GGUF family
     /// (dense and Mixtral-style MoE).
     Llama,
@@ -61,6 +70,7 @@ impl Arch {
             "muse-glimmer" | "muse_glimmer" => Arch::MuseGlimmer,
             "mistral-contrastive" | "mistral_contrastive" | "clipstral" => Arch::MistralContrastive,
             "gemma4" => Arch::Gemma4,
+            "ricursive" | "ripple" => Arch::Ripple,
             "gemma" | "gemma2" | "gemma3" => Arch::Gemma,
             "llama" | "llama4" | "mistral" | "mixtral" | "yi" | "solar" | "granite" | "granitemoe" | "falcon3"
             | "internlm2" | "exaone" | "olmo2" | "smollm" | "smollm2" | "arctic" | "baichuan" => Arch::Llama,
@@ -93,6 +103,7 @@ impl Arch {
             Arch::MuseGlimmer => "muse-glimmer",
             Arch::MistralContrastive => "mistral-contrastive",
             Arch::Gemma4 => "gemma4",
+            Arch::Ripple => "ricursive",
             Arch::Llama => "llama",
             Arch::Qwen => "qwen",
             Arch::Phi => "phi",
@@ -702,6 +713,59 @@ mod tests {
         let p = dir.join("g.gguf");
         std::fs::write(&p, bytes).unwrap();
         Gguf::open(&p).unwrap()
+    }
+
+    fn ripple_like() -> Gguf {
+        // 10 layers, 4:1 sliding/global (global at il=4, 9), GQA 8 KV heads, dense FFN.
+        let n = 10u32;
+        let pat: Vec<Value> = (0..n).map(|i| Value::Bool(i % 5 != 4)).collect();
+        let bytes = Builder::new()
+            .kv("general.architecture", Value::String("ricursive".into()))
+            .kv("ricursive.block_count", Value::U32(n))
+            .kv("ricursive.context_length", Value::U32(2_097_152))
+            .kv("ricursive.embedding_length", Value::U32(5120))
+            .kv("ricursive.attention.head_count", Value::U32(80))
+            .kv("ricursive.attention.head_count_kv", Value::U32(8))
+            .kv("ricursive.attention.key_length", Value::U32(128))
+            .kv("ricursive.attention.sliding_window", Value::U32(1024))
+            .kv("ricursive.attention.sliding_window_pattern", Value::Array(pat))
+            .kv("ricursive.feed_forward_length", Value::U32(40960))
+            .kv("ricursive.vocab_size", Value::U32(32))
+            .tensor("token_embd.weight", &[5120, 32], GgmlType::Q8_0, vec![0; 5120 * 32 / 32 * 34])
+            .build();
+        let dir = std::env::temp_dir().join(format!("tllm-arch-ripple-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("r.gguf");
+        std::fs::write(&p, bytes).unwrap();
+        Gguf::open(&p).unwrap()
+    }
+
+    #[test]
+    fn ripple_detection_and_hybrid_cache() {
+        assert_eq!(Arch::from_name("ricursive"), Arch::Ripple);
+        assert_eq!(Arch::from_name("Ripple"), Arch::Ripple);
+        assert!(!Arch::Ripple.uses_universal_backend());
+        let s = ModelSpec::from_gguf(&ripple_like()).unwrap();
+        assert_eq!(s.arch, Arch::Ripple);
+        assert_eq!(s.kind, ModelKind::Chat);
+        assert!(s.supported());
+        assert_eq!(s.n_attention_layers(), 10);
+        for (i, l) in s.layers.iter().enumerate() {
+            assert_eq!(l.ffn, Ffn::Dense);
+            match l.mixer {
+                Mixer::Attention { kv_heads, head_dim, window, .. } => {
+                    assert_eq!((kv_heads, head_dim), (8, 128));
+                    assert_eq!(window, if i % 5 == 4 { None } else { Some(1024) }, "layer {i}");
+                }
+                _ => panic!("expected attention"),
+            }
+        }
+        // Only the 2 global layers grow with context: 2 * (2 * 8 heads * 128 * 2 B).
+        assert_eq!(s.kv_bytes_per_token(2), 2 * 2 * 8 * 128 * 2);
+        // 1M tokens: 8 SWA layers cap at the window, 2 global layers grow.
+        let long = s.seq_cache_bytes(1_000_000, 2);
+        let per_tok = 2 * 8 * 128 * 2u64;
+        assert_eq!(long, 8 * 1024 * per_tok + 2 * 1_000_000 * per_tok);
     }
 
     #[test]

@@ -144,6 +144,42 @@ mod tests {
         assert!(out.contains("[TOOL_CALLS]f[ARGS]{\"x\":1}"), "{out}");
     }
 
+    /// Ripple-65B-Preview's ChatML template (system + tools, reasoning re-injection, tool calls/responses).
+    #[test]
+    fn ripple_template_renders_tools_reasoning_and_tool_calls() {
+        let src = include_str!("../tests/data/ripple_chat_template.jinja");
+        let t = ChatTemplate::new(src, "<|endoftext|>", "<|im_end|>").unwrap();
+        let tools =
+            json!([{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]);
+        let msgs = json!([
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Weather in Oslo?"},
+            {"role": "assistant", "content": "", "reasoning_content": "Need a tool.",
+             "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Oslo\"}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "4C"}
+        ]);
+        let out = t
+            .render(&msgs, &RenderOptions { add_generation_prompt: true, tools: Some(tools), ..Default::default() })
+            .unwrap();
+        assert!(out.starts_with("<|im_start|>system\nBe brief.\n\n# Tools\n"), "{out}");
+        assert!(out.contains("<|im_start|>user\nWeather in Oslo?<|im_end|>\n"), "{out}");
+        // minijinja's `tojson` is compact (`{"city":"Oslo"}`); HF/Python renders `{"city": "Oslo"}`.
+        assert!(
+            out.contains("<|im_start|>assistant\n<think>\nNeed a tool.\n</think>\n\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\":\"Oslo\"}}\n</tool_call><|im_end|>\n"),
+            "{out}"
+        );
+        assert!(out.contains("<|im_start|>user\n<tool_response>\n4C\n</tool_response><|im_end|>\n"), "{out}");
+        assert!(out.ends_with("<|im_start|>assistant\n"), "{out}");
+        // No tools: plain system turn, no `# Tools` block.
+        let plain = t
+            .render(
+                &json!([{"role": "system", "content": "S"}, {"role": "user", "content": "hi"}]),
+                &RenderOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(plain, "<|im_start|>system\nS<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n");
+    }
+
     #[test]
     fn raise_exception_surfaces() {
         let t = ChatTemplate::new("{{ raise_exception('nope') }}", "", "").unwrap();

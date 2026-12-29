@@ -851,6 +851,12 @@ enum GlimmerFfn {
     Split { gate: QuantWeight, up: QuantWeight },
 }
 
+/// Ripple value residual for one layer: V is projected from `lerp(x0, attn_norm(x), blend)`.
+struct VresShard {
+    wv: QuantWeight, // col-parallel [kv_rows, hidden], same shard as the (unused) V rows of the fused QKVG
+    blend: f32,      // sigmoid(lambda)
+}
+
 /// Per-GPU shard of one layer's weights (supports `Q8_0`, `BF16`, `F16`, `Q4_K`, `Q6_K`, `UD-*`, etc.).
 struct LayerShard {
     attn_norm: CudaSlice<f32>, // replicated
@@ -863,6 +869,7 @@ struct LayerShard {
     ffn: GlimmerFfn,       // col-parallel [2 * n_ff/W, hidden]
     ffn_down: QuantWeight, // row-parallel [hidden, n_ff/W]
     post_ffn_norm: CudaSlice<f32>,
+    vres: Option<VresShard>, // Ripple only
 }
 
 struct KvCache {
@@ -876,6 +883,10 @@ struct KvCache {
 /// thread owns exactly one `&mut`, letting the step drive all GPUs concurrently.
 struct GpuBufs {
     x: CudaSlice<f32>, // running hidden state (persists across layers)
+    /// Ripple value-residual source `x0` (scaled token embeddings, all layers) and its negation `-x0`
+    /// (so `lerp(x0, a, w) = x0 + w * (a + nx0)` needs only `add`/`scale` kernels). `1` element when unused.
+    x0: CudaSlice<f32>,
+    nx0: CudaSlice<f32>,
     last_x: CudaSlice<f32>,
     ids: CudaSlice<u32>,
     cos: CudaSlice<f32>, // rope tables (persist across layers)
@@ -919,6 +930,8 @@ impl GpuBufs {
         let max_act_dim = h.max(q_cols).max(nff_sh);
         Ok(Self {
             x: s.alloc_zeros::<f32>(r * h)?,
+            x0: s.alloc_zeros::<f32>(if cfg.has_vres() { r * h } else { 1 })?,
+            nx0: s.alloc_zeros::<f32>(if cfg.has_vres() { r * h } else { 1 })?,
             last_x: s.alloc_zeros::<f32>(h)?,
             ids: s.alloc_zeros::<u32>(r)?,
             cos: s.alloc_zeros::<f32>(r * (hd / 2).max(1))?,
@@ -1562,7 +1575,9 @@ fn finish_layer_ffn(
     let hu = cfg.hidden as u32;
     if cfg.hidden.is_multiple_of(32) {
         if let Some(mv) = mv.filter(|mv| mv.has_fused()) {
-            let next_q8 = il + 1 < layers.len() && layers[il + 1].qkv_uses_q8(Some(mv), m);
+            // The value residual needs the next layer's normed input in f32 (`b.normed`), which the fused
+            // post-norm + pre-norm + quantize kernel does not write: the next layer norms itself.
+            let next_q8 = il + 1 < layers.len() && layers[il + 1].qkv_uses_q8(Some(mv), m) && !cfg.has_vres();
             if next_q8 {
                 mv.post_norm_add_pre_norm_quant_q8(
                     k.stream(),
@@ -1599,7 +1614,35 @@ fn finish_layer_ffn(
 }
 
 impl PhaseCtx<'_> {
+    /// Projects q/k/v (+ attention gate), applies QK-norm and RoPE; for Ripple the V rows are then
+    /// recomputed from the value-residual input.
     fn project_qkv_and_rope(&self, t_n: usize, b: &mut GpuBufs, pre_quantized: bool) -> Result<()> {
+        self.project_qkvg_norm_rope(t_n, b, pre_quantized)?;
+        self.apply_value_residual(t_n, b)
+    }
+
+    /// Ripple value residual: `v = Wv @ lerp(x0, a, sigmoid(lambda))` with `a = attn_norm(x)` (still in
+    /// `b.normed`, f32) and `x0` the scaled token embedding. `lerp(x0, a, w) = x0 + w * (a + (-x0))`.
+    /// Overwrites the throwaway V slot of the fused projection in `b.vbuf`.
+    fn apply_value_residual(&self, t_n: usize, b: &mut GpuBufs) -> Result<()> {
+        let Some(vr) = &self.layer.vres else {
+            return Ok(());
+        };
+        let (k, c) = (self.k, self.cfg);
+        let (m, n) = (t_n as u32, (t_n * c.hidden) as u32);
+        k.add_assign(&mut b.normed, &b.nx0, n)?;
+        k.scale(&mut b.normed, vr.blend, n)?;
+        k.add_assign(&mut b.normed, &b.x0, n)?;
+        if c.hidden.is_multiple_of(32) && vr.wv.uses_dp4a() {
+            k.quantize_act_q8(&mut b.x_act, &b.normed, m * (c.hidden as u32 / 32))?;
+            qmm(k, self.mv, &vr.wv, &mut b.vbuf, &b.normed, Some(&b.x_act), m)?;
+        } else {
+            qmm(k, self.mv, &vr.wv, &mut b.vbuf, &b.normed, None, m)?;
+        }
+        Ok(())
+    }
+
+    fn project_qkvg_norm_rope(&self, t_n: usize, b: &mut GpuBufs, pre_quantized: bool) -> Result<()> {
         let c = self.cfg;
         let hd = c.head_dim;
         let q_cols = (self.nqh_sh * hd) as u32;
@@ -1610,7 +1653,9 @@ impl PhaseCtx<'_> {
         let act_h = if pre_quantized && c.hidden.is_multiple_of(32) && qkv_uses_q8 {
             Some(&b.x_act)
         } else if c.hidden.is_multiple_of(32) && qkv_uses_q8 {
-            k.rms_norm_quantize_q8(&mut b.x_act, None, &b.x, &lw.attn_norm, c.eps, m, hu)?;
+            // The value residual re-reads the normed input in f32 (`b.normed`).
+            let norm_out = c.has_vres().then_some(&mut b.normed);
+            k.rms_norm_quantize_q8(&mut b.x_act, norm_out, &b.x, &lw.attn_norm, c.eps, m, hu)?;
             Some(&b.x_act)
         } else {
             k.rms_norm(&mut b.normed, &b.x, &lw.attn_norm, c.eps, m, hu)?;
@@ -1621,7 +1666,13 @@ impl PhaseCtx<'_> {
                 qmm(k, self.mv, wqkvg, &mut b.qkvg_tmp, &b.normed, act_h, m)?;
                 if hd == 128 {
                     if let Some(mv) = self.mv.filter(|mv| mv.has_fused()) {
-                        let rope_mode = if c.is_swa[self.il] { 1 } else { 0 };
+                        // Glimmer: interleaved RoPE on sliding layers; Ripple: NEOX (`rotate_half`) on sliding layers.
+                        // Global layers are NoPE in both.
+                        let rope_mode = match (c.is_swa[self.il], c.ripple) {
+                            (false, _) => 0,
+                            (true, false) => 1,
+                            (true, true) => 2,
+                        };
                         mv.qkvg_split_norm_rope(
                             k.stream(),
                             &mut b.q,
@@ -1665,8 +1716,13 @@ impl PhaseCtx<'_> {
         k.rms_norm_inplace(&mut b.q, &lw.q_norm, c.eps, (t_n * self.nqh_sh) as u32, hd as u32)?;
         k.rms_norm_inplace(&mut b.kbuf, &lw.k_norm, c.eps, (t_n * self.nkvh_sh) as u32, hd as u32)?;
         if c.is_swa[self.il] {
-            k.rope(&mut b.q, &b.cos, &b.sin, m, self.nqh_sh as u32, hd as u32)?;
-            k.rope(&mut b.kbuf, &b.cos, &b.sin, m, self.nkvh_sh as u32, hd as u32)?;
+            if c.ripple {
+                k.rope_neox(&mut b.q, &b.cos, &b.sin, m, self.nqh_sh as u32, hd as u32)?;
+                k.rope_neox(&mut b.kbuf, &b.cos, &b.sin, m, self.nkvh_sh as u32, hd as u32)?;
+            } else {
+                k.rope(&mut b.q, &b.cos, &b.sin, m, self.nqh_sh as u32, hd as u32)?;
+                k.rope(&mut b.kbuf, &b.cos, &b.sin, m, self.nkvh_sh as u32, hd as u32)?;
+            }
         }
         Ok(())
     }
@@ -1960,6 +2016,12 @@ impl PhaseCtx<'_> {
         match &lw.ffn {
             GlimmerFfn::Fused(w_gu) => {
                 qmm(k, self.mv, w_gu, &mut b.gate_up, &b.normed, act_h, m)?;
+                if c.swiglu_clamp > 0.0 {
+                    // Ripple clamps `gate <= c` and `-c <= up <= c`. The fused `[gate | up]` rows are clamped with
+                    // one flat `[-c, c]` pass: the extra lower bound on `gate` only changes `silu(gate)` for
+                    // gate < -c (|silu| <= c * sigmoid(-c) ~ 4e-8 at c = 20), far below bf16 resolution.
+                    k.clamp(&mut b.gate_up, -c.swiglu_clamp, c.swiglu_clamp, m * 2 * self.nff_sh as u32)?;
+                }
                 if down_uses_q8 {
                     k.gated_mlp_split_quant_q8(&mut b.x_act, None, &b.gate_up, m, self.nff_sh as u32, 0, 0.0)?;
                     qmm(k, self.mv, &lw.ffn_down, down_part, &b.gatef, Some(&b.x_act), m)?;
@@ -1970,6 +2032,10 @@ impl PhaseCtx<'_> {
             GlimmerFfn::Split { gate: wg, up: wu } => {
                 qmm(k, self.mv, wg, &mut b.gatef, &b.normed, act_h, m)?;
                 qmm(k, self.mv, wu, &mut b.gate_up, &b.normed, act_h, m)?;
+                if c.swiglu_clamp > 0.0 {
+                    k.clamp(&mut b.gatef, f32::MIN, c.swiglu_clamp, ffsz)?;
+                    k.clamp(&mut b.gate_up, -c.swiglu_clamp, c.swiglu_clamp, ffsz)?;
+                }
                 k.silu_inplace(&mut b.gatef, ffsz)?;
                 k.mul_assign(&mut b.gatef, &b.gate_up, ffsz)?;
             }
@@ -3111,6 +3177,10 @@ impl MuseGlimmerTpBackend {
                 let q_start = gi * q_rows;
                 let kv_start = (gi * cfg.n_kv_heads / world) * hd;
                 let ff_start = ffn_window.as_ref().map_or(gi * nff_sh, |p| p.win_start[gi]);
+                // Ripple: V is projected from the value-residual input, so the fused GEMM's V slot is a throwaway
+                // duplicate of the K rows (same dtype as q/k/gate even when `attn_v` is a different quant, e.g.
+                // Q6_K in Q4_K_M files); the real V overwrites it in `apply_value_residual`.
+                let v_slot_name = if cfg.has_vres() { &k_name } else { &v_name };
                 let qkvg = if allow_fused {
                     match QuantWeight::concat_2d_col_shards(
                         &g,
@@ -3118,7 +3188,7 @@ impl MuseGlimmerTpBackend {
                         &[
                             (&q_name, q_start, q_rows),
                             (&k_name, kv_start, kv_rows),
-                            (&v_name, kv_start, kv_rows),
+                            (v_slot_name, kv_start, kv_rows),
                             (&g_name, q_start, q_rows),
                         ],
                         IsqMode::None,
@@ -3158,6 +3228,14 @@ impl MuseGlimmerTpBackend {
                         up: QuantWeight::load_2d_col_shard(&g, s, &fu_name, IsqMode::None, ff_start, nff_sh)?,
                     }
                 };
+                let vres = if cfg.has_vres() {
+                    Some(VresShard {
+                        wv: QuantWeight::load_2d_col_shard(&g, s, &v_name, IsqMode::None, kv_start, kv_rows)?,
+                        blend: cfg.vres_blend[i],
+                    })
+                } else {
+                    None
+                };
                 lv.push(LayerShard {
                     attn_norm: an[gi].clone(),
                     qkvg,
@@ -3195,6 +3273,7 @@ impl MuseGlimmerTpBackend {
                         )?
                     },
                     post_ffn_norm: pfn[gi].clone(),
+                    vres,
                 });
             }
         }
@@ -3591,10 +3670,10 @@ impl MuseGlimmerTpBackend {
         ones_hidden: &CudaSlice<f32>,
         cfg: &GlimmerConfig,
         tokens: &[u32],
-        ids_buf: &mut CudaSlice<u32>,
-        x_buf: &mut CudaSlice<f32>,
+        b: &mut GpuBufs,
     ) -> Result<()> {
         let t_n = tokens.len();
+        let (ids_buf, x_buf) = (&mut b.ids, &mut b.x);
         for &tok in tokens {
             if tok as usize >= cfg.vocab {
                 bail!("token {tok} >= vocab {}", cfg.vocab);
@@ -3606,7 +3685,21 @@ impl MuseGlimmerTpBackend {
             s.memcpy_htod(tokens, &mut ids_buf.slice_mut(0..t_n))?;
         }
         k.embed_gather_gguf(x_buf, &embd.bytes, ids_buf, cfg.hidden as u32, t_n as u32, embd.ty)?;
-        k.rms_norm_inplace(x_buf, ones_hidden, cfg.eps, t_n as u32, cfg.hidden as u32)?;
+        if cfg.ripple {
+            // Ripple: `x = embed[tok] * embed_scale` (`modeling_ricursive.py`); the scaled embedding is also the
+            // value-residual source `x0` of every layer.
+            let n = t_n * cfg.hidden;
+            if (cfg.embed_scale - 1.0).abs() > f32::EPSILON {
+                k.scale(x_buf, cfg.embed_scale, n as u32)?;
+            }
+            if cfg.has_vres() {
+                s.memcpy_dtod(&x_buf.slice(0..n), &mut b.x0.slice_mut(0..n))?;
+                s.memcpy_dtod(&x_buf.slice(0..n), &mut b.nx0.slice_mut(0..n))?;
+                k.scale(&mut b.nx0, -1.0, n as u32)?;
+            }
+        } else {
+            k.rms_norm_inplace(x_buf, ones_hidden, cfg.eps, t_n as u32, cfg.hidden as u32)?;
+        }
         Ok(())
     }
 
@@ -3697,17 +3790,7 @@ impl MuseGlimmerTpBackend {
             let s = &self.tp.streams[gi];
             let k = &self.tp.kernels[gi];
             let mut b = GpuBufs::allocate(s, c, self.nqh_sh, self.nkvh_sh, self.nff_sh, self.vocab_sh, t_n, 1)?;
-            Self::embed_tokens_on_gpu(
-                k,
-                s,
-                None,
-                &self.token_embd[gi],
-                &self.ones_hidden[gi],
-                c,
-                new_tokens,
-                &mut b.ids,
-                &mut b.x,
-            )?;
+            Self::embed_tokens_on_gpu(k, s, None, &self.token_embd[gi], &self.ones_hidden[gi], c, new_tokens, &mut b)?;
             s.memcpy_htod(&cos_h, &mut b.cos.slice_mut(0..cos_h.len()))?;
             s.memcpy_htod(&sin_h, &mut b.sin.slice_mut(0..sin_h.len()))?;
             bufs.push(b);
@@ -3845,17 +3928,7 @@ impl MuseGlimmerTpBackend {
             let s = &self.tp.streams[gi];
             let k = &self.tp.kernels[gi];
             let mut b = GpuBufs::allocate(s, c, self.nqh_sh, self.nkvh_sh, self.nff_sh, self.vocab_sh, b_n, b_n)?;
-            Self::embed_tokens_on_gpu(
-                k,
-                s,
-                None,
-                &self.token_embd[gi],
-                &self.ones_hidden[gi],
-                c,
-                tokens,
-                &mut b.ids,
-                &mut b.x,
-            )?;
+            Self::embed_tokens_on_gpu(k, s, None, &self.token_embd[gi], &self.ones_hidden[gi], c, tokens, &mut b)?;
             s.memcpy_htod(&cos_h, &mut b.cos.slice_mut(0..cos_h.len()))?;
             s.memcpy_htod(&sin_h, &mut b.sin.slice_mut(0..sin_h.len()))?;
             bufs.push(b);
@@ -4227,8 +4300,7 @@ impl MuseGlimmerTpBackend {
                     &ones_ref[gi],
                     cfg,
                     toks_ref,
-                    &mut db.b.ids,
-                    &mut db.b.x,
+                    &mut db.b,
                 )?;
                 db.pinned.upload_async(stream_g, cos_ref, &mut db.b.cos.slice_mut(0..cos_ref.len()))?;
                 db.pinned.upload_async(stream_g, sin_ref, &mut db.b.sin.slice_mut(0..sin_ref.len()))?;
@@ -4476,8 +4548,7 @@ impl MuseGlimmerTpBackend {
                     &ones_ref[gi],
                     cfg,
                     new_tokens,
-                    &mut pb.b.ids,
-                    &mut pb.b.x,
+                    &mut pb.b,
                 )?;
                 db.pinned.upload_async(stream_g, cos_ref, &mut pb.b.cos.slice_mut(0..cos_ref.len()))?;
                 db.pinned.upload_async(stream_g, sin_ref, &mut pb.b.sin.slice_mut(0..sin_ref.len()))?;
@@ -4594,8 +4665,7 @@ impl MuseGlimmerTpBackend {
                 &self.ones_hidden[gi],
                 c,
                 new_tokens,
-                &mut b.ids,
-                &mut b.x,
+                &mut b,
             )?;
             pa.upload_async(s, &cos_h, &mut b.cos.slice_mut(0..cos_h.len()))?;
             pa.upload_async(s, &sin_h, &mut b.sin.slice_mut(0..sin_h.len()))?;
@@ -4958,8 +5028,7 @@ impl MuseGlimmerTpBackend {
                 &ones_ref[gi],
                 cfg,
                 toks_ref,
-                &mut db.b.ids,
-                &mut db.b.x,
+                &mut db.b,
             )?;
             db.pinned.upload_async(stream_g, cos_ref, &mut db.b.cos.slice_mut(0..cos_ref.len()))?;
             db.pinned.upload_async(stream_g, sin_ref, &mut db.b.sin.slice_mut(0..sin_ref.len()))?;
@@ -6792,6 +6861,80 @@ mod tests {
             );
         }
         let _ = IsqMode::None;
+        Ok(())
+    }
+    /// Ripple-65B GPU parity: the paged TP backend (fused QKVG with the V slot overwritten by the value
+    /// residual, NoPE global layers, NEOX RoPE, embedding scale, clamped SwiGLU, sliding window, CUDA-graph
+    /// decode) against the naive f32 oracle `tllm_core::ripple_ref`, on a tiny Q8_0 synthetic `ricursive` GGUF
+    /// in both GGUF conventions, at TP1 and (with >= 2 GPUs) TP2. Skips without an NVIDIA driver.
+    #[test]
+    fn gpu_ripple_matches_reference_forward() -> anyhow::Result<()> {
+        use super::MuseGlimmerTpBackend;
+        use crate::glimmer::GlimmerConfig;
+        use tllm_core::engine::{Backend, ForwardItem};
+        use tllm_core::gpu::ComputeCap;
+        use tllm_core::ripple_ref::{RippleDims, RippleWeights, VresStyle};
+        use tllm_gguf::{GgmlType, Gguf};
+        if !crate::driver_present() {
+            eprintln!("skip: no NVIDIA driver");
+            return Ok(());
+        }
+        let n_gpu = crate::discover()?.len();
+        if n_gpu == 0 {
+            eprintln!("skip: no CUDA device");
+            return Ok(());
+        }
+        let tokens: Vec<u32> = vec![3, 17, 5, 41, 9, 60, 2, 33, 8, 21, 14, 50];
+        let dir = std::env::temp_dir().join(format!("tllm-cuda-ripple-{}", std::process::id()));
+        let item = |seq: u64, toks: &[u32], start: usize, need: bool| ForwardItem {
+            seq,
+            tokens: toks.to_vec(),
+            start_pos: start,
+            block_table: vec![],
+            need_logits: need,
+            embed_overrides: vec![],
+        };
+        let w = RippleWeights::synthetic(RippleDims::tiny_gpu(), true);
+        let reference = w.forward_logits(&tokens);
+        let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        let check = |got: &[f32], want: &[f32], what: &str| {
+            let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-3);
+            let err = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(err < 0.06 * scale + 0.02, "{what}: max abs err {err} (logit scale {scale})");
+        };
+        for style in [VresStyle::Tensor, VresStyle::Metadata] {
+            let path = w.write_gguf(&dir.join(format!("{style:?}")), style, GgmlType::Q8_0);
+            let cfg = GlimmerConfig::from_gguf(&Gguf::open(&path)?)?;
+            assert!(cfg.ripple && cfg.has_vres());
+            assert_eq!(cfg.post_eps, cfg.eps);
+            for world in [1usize, 2] {
+                if world > n_gpu {
+                    continue;
+                }
+                let ords: Vec<usize> = (0..world).collect();
+                let mut be = MuseGlimmerTpBackend::load(&path, &ords, cfg.clone())?;
+                be.enable_paged_kv(ComputeCap { major: 8, minor: 6 }, "f16", 16, 256, 0)?;
+                let tag = format!("{style:?} TP{world}");
+                // Whole-prompt prefill.
+                let out = be.forward(&[item(1, &tokens, 0, true)])?;
+                check(&out[0], &reference[tokens.len() - 1], &format!("{tag} prefill"));
+                assert_eq!(argmax(&out[0]), argmax(&reference[tokens.len() - 1]), "{tag} prefill argmax");
+                // Chunked prefill + token-by-token decode across the sliding window (window = 6).
+                be.forward(&[item(2, &tokens[..4], 0, false)])?;
+                be.forward(&[item(2, &tokens[4..7], 4, false)])?;
+                for t in 7..tokens.len() {
+                    let out = be.forward(&[item(2, &tokens[t..t + 1], t, true)])?;
+                    check(&out[0], &reference[t], &format!("{tag} decode {t}"));
+                }
+                // Batched decode of two sequences at different positions (batch-2 path).
+                let o1 = be.forward(&[item(3, &tokens[..8], 0, false), item(4, &tokens[..5], 0, false)])?;
+                assert_eq!(o1.len(), 2);
+                let o2 = be.forward(&[item(3, &tokens[8..9], 8, true), item(4, &tokens[5..6], 5, true)])?;
+                check(&o2[0], &reference[8], &format!("{tag} batched seq3"));
+                check(&o2[1], &reference[5], &format!("{tag} batched seq4"));
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
         Ok(())
     }
 }

@@ -21,6 +21,7 @@ pub mod ngram;
 pub mod ops;
 pub mod overlap;
 pub mod planner;
+pub mod ripple_ref;
 pub mod safetensors;
 pub mod sampler;
 pub mod scheduler;

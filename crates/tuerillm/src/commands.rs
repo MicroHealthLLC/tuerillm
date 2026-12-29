@@ -1147,7 +1147,9 @@ fn runtime_from(
     // decode) when spec does not pay, so B = 2..spec_max_batch is safe; production always has
     // background sequences, so B = 1-only spec would never run. `TLLM_SPEC_IN_STEP=0` opts out.
     let spec_in_step = c.engine.spec_in_step
-        || (spec.arch == tllm_core::arch::Arch::MuseGlimmer && model_spec_tokens > 0 && !single_gpu_glimmer);
+        || (matches!(spec.arch, tllm_core::arch::Arch::MuseGlimmer | tllm_core::arch::Arch::Ripple)
+            && model_spec_tokens > 0
+            && !single_gpu_glimmer);
     let replicas = backends
         .into_iter()
         .enumerate()

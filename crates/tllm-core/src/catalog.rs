@@ -90,6 +90,17 @@ pub const CATALOG: &[CatalogEntry] = &[
         summary: "1M-context flagship with lossless EAGLE-3 DFlash speculative decoding",
     },
     CatalogEntry {
+        id: "ripple-65b",
+        category: "chat",
+        kind: ModelKind::Chat,
+        label: "Ricursive Ripple-65B Preview (Q4_K_M)",
+        source: "mrfakename/Ripple-65B-Preview-GGUF:Q4_K_M",
+        format: "GGUF",
+        approx_gb: 38.8,
+        min_vram_gb: 48,
+        summary: "Dense 65B thin-and-deep agentic-coding model: 1024-window SWA + global NoPE, gated attention, value residuals (2x48 GB with TP; BF16 needs 4x48 GB)",
+    },
+    CatalogEntry {
         id: "nemochonk-95b",
         category: "chat",
         kind: ModelKind::Chat,

@@ -1160,4 +1160,17 @@ mod tests {
             assert_eq!(t, vec![("get_weather".into(), json!({"city": "Tokyo"}))], "chunk={chunk}");
         }
     }
+
+    #[test]
+    fn ripple_layout_think_and_tool_call_any_chunking() {
+        // `<think>\n{reasoning}\n</think>\n\n<tool_call>\n{json}\n</tool_call>` (Ripple chat_template.jinja).
+        let s = "<think>\nNeed the weather.\n</think>\n\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\"}}\n</tool_call>";
+        for chunk in [1, 3, 7, 200] {
+            let mut p = parser_for(&crate::arch::Arch::Ripple, None);
+            let (c, r, t) = collapse(feed(p.as_mut(), s, chunk));
+            assert_eq!(r.trim(), "Need the weather.", "chunk={chunk}");
+            assert!(c.trim().is_empty(), "content {c:?} chunk={chunk}");
+            assert_eq!(t, vec![("get_weather".into(), json!({"city": "Oslo"}))], "chunk={chunk}");
+        }
+    }
 }

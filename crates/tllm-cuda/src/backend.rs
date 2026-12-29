@@ -164,9 +164,35 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
             )?;
             Ok(Box::new(be))
         }
-        Arch::MuseGlimmer => {
+        Arch::MuseGlimmer | Arch::Ripple => {
             let cfg = crate::glimmer::GlimmerConfig::from_gguf(req.gguf)?;
+            let is_ripple = req.spec.arch == Arch::Ripple;
             let mut ords: Vec<usize> = req.gpus.iter().map(|g| g.ordinal as usize).collect();
+            if is_ripple {
+                // Ripple-65B always runs the paged TP backend (it does not fit one GPU in any usable quant, and the
+                // value-residual / NoPE / clamp support lives there). Use the largest GPU count the model shards on.
+                if ords.is_empty() {
+                    ords.push(ordinal);
+                }
+                let shardable = |w: usize| {
+                    cfg.n_q_heads.is_multiple_of(w)
+                        && (cfg.n_kv_heads.is_multiple_of(w) || w.is_multiple_of(cfg.n_kv_heads))
+                        && cfg.n_ff.is_multiple_of(w)
+                        && cfg.vocab.is_multiple_of(w)
+                };
+                let usable = (1..=ords.len()).rev().find(|&w| shardable(w)).unwrap_or(1);
+                if usable < ords.len() {
+                    tracing::warn!(
+                        "{}: {} GPUs visible but the model shards on {usable} (heads {}/{}, ff {}); using the first {usable}",
+                        req.spec.name,
+                        ords.len(),
+                        cfg.n_q_heads,
+                        cfg.n_kv_heads,
+                        cfg.n_ff
+                    );
+                    ords.truncate(usable);
+                }
+            }
             // `TLLM_GLIMMER_TP=1` runs the paged TP backend even on one GPU (same code path as
             // multi-GPU production; useful for single-card profiling). `TLLM_GLIMMER_TP=N` (N >= 2)
             // on a single GPU runs N TP ranks on that one device (test hook for the all-reduce and
@@ -177,7 +203,7 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
             if tp_env >= 2 && ords.len() == 1 {
                 ords = vec![ords[0]; tp_env];
             }
-            let force_tp = tp_env >= 1;
+            let force_tp = tp_env >= 1 || is_ripple;
             if ords.len() > 1 || (force_tp && !ords.is_empty()) {
                 let same_gpu_ranks = if tp_env >= 2 && req.gpus.len() == 1 { tp_env as u64 } else { 1 };
                 let mut be = crate::glimmer_tp::MuseGlimmerTpBackend::load(req.path, &ords, cfg)?;

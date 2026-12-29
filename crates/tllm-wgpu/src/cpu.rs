@@ -988,6 +988,9 @@ struct AttentionMixer {
     attn_gate: Option<AttnGateProj>,
     wo: HostWeight,
     bo: Option<Vec<f32>>,
+    /// Ripple value residual: V is projected from `lerp(x0, attn_norm(x), blend)` instead of `attn_norm(x)`,
+    /// where `x0` is the (scaled) token embedding and `blend = sigmoid(attn_vres_lambda)`.
+    vres_blend: Option<f32>,
 }
 
 struct ShortConvMixer {
@@ -1135,6 +1138,8 @@ pub struct CpuGgufBackend {
     embd_norm_b: Option<Vec<f32>>,
     layers: Vec<DesktopLayer>,
     inkling2: Option<inkling2::Inkling2Model>,
+    /// Some layer reads a value residual (Ripple): the forward keeps the scaled embeddings as `x0`.
+    has_vres: bool,
     output_norm_w: Option<Vec<f32>>,
     output_norm_b: Option<Vec<f32>>,
     output: Option<HostWeight>,
@@ -1183,6 +1188,7 @@ impl CpuGgufBackend {
         let mut snapshot_bytes = 0usize;
         let mut next_bank_id = 0usize;
         let mut inkling2_model = None;
+        let mut has_vres = false;
 
         if cfg.family == Family::Inkling2 {
             let m = inkling2::Inkling2Model::load(&gguf, &cfg, &plan)?;
@@ -1343,8 +1349,24 @@ impl CpuGgufBackend {
                 };
                 let wo = HostWeight::load(&gguf, &format!("{p}.attn_output.weight"), &plan)?;
                 let bo = load_opt_f32_vec(&gguf, &format!("{p}.attn_output.bias"))?;
+                // Ripple value residual: `sigmoid(lambda)` from the per-layer scalar tensor, else the
+                // pre-computed `attention.value_residual_blend[il]` metadata (negative = disabled).
+                let vres_blend = match load_opt_f32_vec(&gguf, &format!("{p}.attn_vres_lambda.weight"))? {
+                    Some(l) if !l.is_empty() => Some(1.0 / (1.0 + (-l[0]).exp())),
+                    _ => cfg.vres_blend.get(i).copied().filter(|&b| b >= 0.0),
+                };
+                has_vres |= vres_blend.is_some();
                 (
-                    MixerProj::Attention(AttentionMixer { n_kv_heads: n_kv, qkv, q_norm, k_norm, attn_gate, wo, bo }),
+                    MixerProj::Attention(AttentionMixer {
+                        n_kv_heads: n_kv,
+                        qkv,
+                        q_norm,
+                        k_norm,
+                        attn_gate,
+                        wo,
+                        bo,
+                        vres_blend,
+                    }),
                     n_kv * cfg.head_dim,
                     None,
                 )
@@ -1368,7 +1390,7 @@ impl CpuGgufBackend {
                     load_opt_f32_vec(&gguf, &format!("{p}.ffn_norm.weight"))?,
                     load_opt_f32_vec(&gguf, &format!("{p}.ffn_norm.bias"))?,
                 ),
-                Family::MuseGlimmer | Family::Generic => {
+                Family::MuseGlimmer | Family::Ripple | Family::Generic => {
                     let pan_w = load_opt_f32_vec(&gguf, &format!("{p}.post_attention_norm.weight"))?
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.attn_post_norm.weight"))?)
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.attn_output_norm.weight"))?);
@@ -1448,7 +1470,7 @@ impl CpuGgufBackend {
 
             let (post_ffn_norm_w, post_ffn_norm_b) = match cfg.family {
                 Family::Qwen35 | Family::Lfm2 | Family::Inkling2 => (None, None),
-                Family::MuseGlimmer | Family::Generic => {
+                Family::MuseGlimmer | Family::Ripple | Family::Generic => {
                     let w = load_opt_f32_vec(&gguf, &format!("{p}.post_ffw_norm.weight"))?
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.ffn_post_norm.weight"))?)
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.layer_output_norm.weight"))?);
@@ -1503,6 +1525,7 @@ impl CpuGgufBackend {
             embd_norm_b,
             layers,
             inkling2: inkling2_model,
+            has_vres,
             output_norm_w,
             output_norm_b,
             output,
@@ -1667,6 +1690,7 @@ impl CpuGgufBackend {
         accel: &dyn ComputeAccel,
         inp: &[f32],
         m: usize,
+        x0: Option<&[f32]>,
     ) -> Result<(Vec<f32>, Option<Vec<f32>>, Vec<f32>, Vec<f32>)> {
         let hd = self.cfg.head_dim;
         let n_qh = self.cfg.n_q_heads;
@@ -1692,7 +1716,14 @@ impl CpuGgufBackend {
                     (q_raw, None)
                 };
                 let mut k = wk.matmul(&self.gguf, accel, inp, m, self.n_threads)?;
-                let mut v = wv.matmul(&self.gguf, accel, inp, m, self.n_threads)?;
+                // `torch.lerp(x0, a, w) = x0 + w * (a - x0)` (value residual).
+                let v_in: std::borrow::Cow<[f32]> = match (attn.vres_blend, x0) {
+                    (Some(w), Some(x0)) => {
+                        std::borrow::Cow::Owned(inp.iter().zip(x0).map(|(&a, &z)| z + w * (a - z)).collect())
+                    }
+                    _ => std::borrow::Cow::Borrowed(inp),
+                };
+                let mut v = wv.matmul(&self.gguf, accel, &v_in, m, self.n_threads)?;
                 if let Some(b) = bq {
                     if !packed_gate {
                         add_bias_rows(&mut q, b, m, q_dim);
@@ -1967,6 +1998,11 @@ impl CpuGgufBackend {
     }
 
     fn apply_gated_act(&self, accel: &dyn ComputeAccel, gate: &[f32], up: &[f32]) -> Result<Vec<f32>> {
+        let clamp = self.cfg.swiglu_clamp;
+        if clamp > 0.0 && self.cfg.act_kind == ActKind::Silu {
+            // Ripple clamped SwiGLU: `silu(min(gate, c)) * clamp(up, -c, c)`.
+            return Ok(gate.iter().zip(up).map(|(&g, &u)| silu(g.min(clamp)) * u.clamp(-clamp, clamp)).collect());
+        }
         match self.cfg.act_kind {
             ActKind::Silu => {
                 if let Some(gpu) = accel.try_gated_act_mul(gate, up, false)? {
@@ -2258,6 +2294,11 @@ impl CpuGgufBackend {
                 *v *= sc;
             }
         }
+        if self.cfg.embd_scale != 1.0 {
+            for v in &mut x {
+                *v *= self.cfg.embd_scale;
+            }
+        }
         if let Some(pe) = &self.pos_embd {
             let mut prow = vec![0.0f32; h];
             for ti in 0..t_n {
@@ -2270,6 +2311,9 @@ impl CpuGgufBackend {
         if let Some(enw) = &self.embd_norm_w {
             x = self.apply_norm(accel, &x, enw, self.embd_norm_b.as_deref(), t_n, h, self.cfg.eps)?;
         }
+
+        // Value-residual source: the scaled embeddings, shared by all layers (modeling_ricursive.py).
+        let x0: Option<Vec<f32>> = self.has_vres.then(|| x.clone());
 
         let positions: Vec<usize> = (0..t_n).map(|i| it.start_pos + i).collect();
         let (cos_global, sin_global) = self.build_rope_tables(&positions, false);
@@ -2316,7 +2360,7 @@ impl CpuGgufBackend {
                     let n_kvh = attn.n_kv_heads;
                     let kv_dim = n_kvh * hd;
                     let gqa_group = (n_qh / n_kvh.max(1)).max(1);
-                    let (mut q, gate_opt, mut k, v) = self.project_qkv(attn, accel, &mixer_in, t_n)?;
+                    let (mut q, gate_opt, mut k, v) = self.project_qkv(attn, accel, &mixer_in, t_n, x0.as_deref())?;
 
                     let swa = self.cfg.is_swa.get(il).copied().unwrap_or(false);
                     let use_rope = self.cfg.has_rope.get(il).copied().unwrap_or(self.cfg.rope_dim > 0);
@@ -2585,7 +2629,7 @@ impl CpuGgufBackend {
             } else {
                 x.clone()
             };
-            let (mut q, gate_opt, mut k, v) = self.project_qkv(attn, accel, &qkv_in, t_n)?;
+            let (mut q, gate_opt, mut k, v) = self.project_qkv(attn, accel, &qkv_in, t_n, None)?;
             let use_rope = self.cfg.has_rope.get(il).copied().unwrap_or(self.cfg.rope_dim > 0);
             if self.pos_embd.is_none() && use_rope {
                 self.apply_rope(accel, &mut q, &cos, &sin, t_n, n_qh)?;
@@ -4002,6 +4046,70 @@ pub(crate) mod tests {
         let path = dir.join("glimmer.gguf");
         std::fs::write(&path, bytes).unwrap();
         path
+    }
+
+    /// Ripple-65B (`ricursive`): the CPU forward must match the naive transcription of `modeling_ricursive.py`
+    /// (value residual, NoPE global layers, NEOX RoPE on SWA layers, clamped SwiGLU, embedding scale), for both
+    /// GGUF conventions (`attn_vres_lambda` tensor vs `value_residual_blend` metadata) and F32 / Q8_0 storage.
+    #[test]
+    fn synthetic_ricursive_matches_reference_forward() {
+        use tllm_core::ripple_ref::{RippleDims, RippleWeights, VresStyle};
+        let tokens: Vec<u32> = vec![3, 7, 1, 19, 5, 11, 2, 23, 8];
+        let dir = std::env::temp_dir().join(format!("tllm-wgpu-ripple-{}", std::process::id()));
+        let item = |seq: u64, toks: &[u32], start: usize| ForwardItem {
+            seq,
+            tokens: toks.to_vec(),
+            start_pos: start,
+            block_table: vec![0],
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        for (style, quant, tol) in [
+            (VresStyle::Tensor, GgmlType::F32, 2e-4f32),
+            (VresStyle::Metadata, GgmlType::F32, 2e-4),
+            (VresStyle::Tensor, GgmlType::Q8_0, 1e-1),
+        ] {
+            let w = RippleWeights::synthetic(RippleDims::tiny_cpu(), quant == GgmlType::Q8_0);
+            let sub = dir.join(format!("{style:?}-{quant:?}"));
+            let path = w.write_gguf(&sub, style, quant);
+            let mut be = CpuGgufBackend::load(&path, TieredBudget::default()).unwrap();
+            assert_eq!(be.cfg.family, Family::Ripple);
+            assert_eq!(be.cfg.rope_kind, RopeKind::Neox);
+            assert_eq!(be.cfg.has_rope, vec![true, true, false, true, false]);
+            assert_eq!(be.cfg.post_norm_eps, be.cfg.eps);
+            assert!(be.has_vres);
+            let reference = w.forward_logits(&tokens);
+            // Whole-prompt prefill: last-position logits.
+            let got = be.forward(&[item(1, &tokens, 0)]).unwrap();
+            let want = &reference[tokens.len() - 1];
+            let max_err = got[0].iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(max_err < tol, "{style:?}/{quant:?}: prefill max err {max_err}");
+            // Incremental decode across the sliding window (window = 3): prefill 5, then one token at a time.
+            be.forward(&[ForwardItem { need_logits: false, ..item(2, &tokens[..5], 0) }]).unwrap();
+            for t in 5..tokens.len() {
+                let step = be.forward(&[item(2, &tokens[t..t + 1], t)]).unwrap();
+                let err = step[0].iter().zip(&reference[t]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(err < tol, "{style:?}/{quant:?}: decode step {t} err {err}");
+            }
+            std::fs::remove_dir_all(&sub).ok();
+        }
+
+        // Each Ripple-specific mechanism must actually change the logits (the oracle is not vacuous).
+        let base = RippleWeights::synthetic(RippleDims::tiny_cpu(), false);
+        let ref_base = base.forward_logits(&tokens);
+        let last = tokens.len() - 1;
+        let differs = |d: RippleDims| {
+            let w = RippleWeights::synthetic(d, false);
+            w.forward_logits(&tokens)[last].iter().zip(&ref_base[last]).any(|(a, b)| (a - b).abs() > 1e-3)
+        };
+        assert!(differs(RippleDims { clamp: 0.0, ..RippleDims::tiny_cpu() }), "swiglu clamp must matter");
+        assert!(differs(RippleDims { value_residual: false, ..RippleDims::tiny_cpu() }), "value residual must matter");
+        assert!(
+            differs(RippleDims { is_swa: vec![true; 5], ..RippleDims::tiny_cpu() }),
+            "NoPE global layers must matter"
+        );
+        assert!(differs(RippleDims { window: 100, ..RippleDims::tiny_cpu() }), "sliding window must matter");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
