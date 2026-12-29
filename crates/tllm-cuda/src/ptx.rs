@@ -257,10 +257,6 @@ pub struct NcHcWrite {
     pub w: [f32; 4],
 }
 
-/// Loaded common-ops kernels bound to one device/stream.
-// Some handles (older GEMM/GEMV/attn variants) are kept loaded but superseded by
-// faster paths on the hot routes; retained so every kernel stays reachable.
-#[allow(dead_code)]
 /// Dynamic shared memory of `gemm_bf16_pipe_f32`: 3 stages x (128 + 128) rows x 80 B.
 const GEMM_PIPE_SMEM: u32 = 3 * 256 * 80;
 
@@ -273,6 +269,10 @@ struct GemmPipeFns {
     min_m: u32,
 }
 
+/// Loaded common-ops kernels bound to one device/stream.
+// Some handles (older GEMM/GEMV/attn variants) are kept loaded but superseded by
+// faster paths on the hot routes; retained so every kernel stays reachable.
+#[allow(dead_code)]
 pub struct Kernels {
     stream: Arc<CudaStream>,
     add: CudaFunction,
@@ -518,7 +518,7 @@ impl Kernels {
                     cvt: m.load_function("cvt_f32_bf16_f32").ok()?,
                     deq_q4k: m.load_function("dequant_q4_k_bf16_f32").ok()?,
                     deq_q6k: m.load_function("dequant_q6_k_bf16_f32").ok()?,
-                    min_m: std::env::var("TLLM_GEMM_PIPE_MIN_M").ok().and_then(|v| v.parse().ok()).unwrap_or(48),
+                    min_m: std::env::var("TLLM_GEMM_PIPE_MIN_M").ok().and_then(|v| v.parse().ok()).unwrap_or(33),
                 })
             })
         } else {
