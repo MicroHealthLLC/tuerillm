@@ -1039,7 +1039,8 @@ fn hf_chat_runtime(c: &Config, m: &ModelEntry, dir: &Path, gpus_all: &[GpuInfo])
     let ordinal = first.map(|g| g.ordinal as usize).unwrap_or(0);
     let cc = first.map(|g| g.cc).unwrap_or_else(|| ComputeCap::new(8, 0));
     let context = effective_context(c, m, &spec) as usize;
-    let kv_dtype = if m.kv_cache_dtype.is_empty() { c.engine.kv_cache_dtype.as_str() } else { m.kv_cache_dtype.as_str() };
+    let kv_dtype =
+        if m.kv_cache_dtype.is_empty() { c.engine.kv_cache_dtype.as_str() } else { m.kv_cache_dtype.as_str() };
     let be = tllm_cuda::nemotron_h::NemotronHBackend::load_hf(
         dir,
         cfg,
