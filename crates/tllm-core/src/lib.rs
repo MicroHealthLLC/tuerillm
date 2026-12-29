@@ -10,6 +10,7 @@ pub mod catalog;
 pub mod config;
 pub mod desktop;
 pub mod device_sample;
+pub mod dory2_ref;
 pub mod engine;
 pub mod gpu;
 pub mod grammar;
