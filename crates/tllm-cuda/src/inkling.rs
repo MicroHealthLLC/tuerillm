@@ -731,7 +731,7 @@ impl InkKernels {
             && dims.head_dim == 128
             && dims.n_rel == 16
             && dims.n_kv > 0
-            && dims.n_q % dims.n_kv == 0;
+            && dims.n_q.is_multiple_of(dims.n_kv);
         if !fa_ok {
             return self
                 .attn_naive(out, q, r, sinks, rel_bias, k_pool, v_pool, b, block_size, dims, scale, kv_dtype, 0, b.m);
@@ -2849,7 +2849,6 @@ mod tests {
         let ik = InkKernels::load(&s).unwrap();
         let (h, n_ff, n_exp, top_k, m) = (128usize, 64usize, 24usize, 4usize, 3usize);
         ik.reserve_q(700 * h, 700 * top_k * n_ff).unwrap();
-        let (h, n_ff, n_exp, top_k, m) = (128usize, 64usize, 24usize, 4usize, 3usize);
         let mut seed = 0x1234_5678_9abc_def1u64;
         let mut rnd = move || {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

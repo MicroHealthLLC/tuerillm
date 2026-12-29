@@ -626,7 +626,6 @@ pub unsafe extern "ptx-kernel" fn ink_quant16_f32(xq: *mut u8, xd: *mut f32, x: 
     *(xq.add(b as usize * 16) as *mut [u32; 4]) = w;
 }
 
-
 /// Fully unrolled constant-index loop (keeps the small fragment arrays in registers, not `.local`).
 macro_rules! un {
     ($i:ident < $lim:expr => $body:block) => {
