@@ -533,6 +533,9 @@ struct MlpW {
     up: Proj,
     down: Proj,
 }
+type GraphKey = (usize, usize, usize, usize, u8);
+
+#[allow(clippy::large_enum_variant)]
 enum Mixer {
     Gdp(GdpW),
     Attn(AttnW),
@@ -716,6 +719,15 @@ pub struct Dory2LoadOpts {
     pub draft_loops: usize,
 }
 
+/// Drafter loop count for a speculative mode string: `loop_draft` (and `auto`/`on`) enable the
+/// self-speculative drafter with `TLLM_DORY_DRAFT_LOOPS` (default 1) loops; `off`/`none`/`false` disable it.
+pub fn draft_loops_for(mode: &str) -> usize {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "false" | "ngram" | "0" => 0,
+        _ => std::env::var("TLLM_DORY_DRAFT_LOOPS").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
+    }
+}
+
 pub fn default_max_seqs() -> usize {
     std::env::var("TLLM_DORY_MAX_SEQS").ok().and_then(|v| v.parse().ok()).unwrap_or(64)
 }
@@ -748,7 +760,7 @@ pub struct Dory2Backend {
     pending: HashMap<SeqId, Pending>,
     pool: RefCell<HashMap<usize, Vec<CudaSlice<f32>>>>,
     rows_cap: Cell<usize>,
-    dec_graphs: RefCell<HashMap<(usize, usize, usize, usize, u8), GraphSlot>>,
+    dec_graphs: RefCell<HashMap<GraphKey, GraphSlot>>,
     max_rows: usize,
 }
 
@@ -850,7 +862,7 @@ impl Dory2Backend {
                     }
                     let conv_w = src.vec_f32(&nm("conv"))?;
                     ensure!(conv_w.len() == cfg.conv_dim() * cfg.conv_k, "layer {i}: conv weight size mismatch");
-                    let in_proj = load_proj(&s, &src, &["z", "v", "k", "q", "b", "a"].map(|w| nm(w)))?;
+                    let in_proj = load_proj(&s, &src, &["z", "v", "k", "q", "b", "a"].map(&nm))?;
                     ensure!(
                         in_proj.n_out == cfg.proj_dim(),
                         "layer {i}: in_proj width {} != {}",
@@ -869,7 +881,7 @@ impl Dory2Backend {
                 }
                 D2Kind::Attn => Mixer::Attn(AttnW {
                     norm,
-                    qkv: load_proj(&s, &src, &["q", "k", "v"].map(|w| nm(w)))?,
+                    qkv: load_proj(&s, &src, &["q", "k", "v"].map(&nm))?,
                     o: load_proj(&s, &src, &[nm("o")])?,
                 }),
                 D2Kind::Mlp => Mixer::Mlp(MlpW {
@@ -2222,10 +2234,10 @@ mod tests {
     fn cuda_matches_reference_mixed_loop_batch() {
         let Some((mut be, rf)) = backend("d2-gpu-b", 0) else { return };
         let prompts: Vec<Vec<u32>> =
-            (0..4).map(|s| (0..(9 + 3 * s as u32)).map(|i| (i * 5 + s * 11 + 1) % 90).collect()).collect();
+            (0..4).map(|s| (0..(9 + 3 * s)).map(|i| (i * 5 + s * 11 + 1) % 90).collect()).collect();
         let ks = [1usize, 4, 2, 3];
         let mut sts: Vec<_> = (0..4).map(|_| rf.new_state(4)).collect();
-        let mut nexts = vec![0u32; 4];
+        let mut nexts = [0u32; 4];
         for s in 0..4 {
             be.set_seq_loops(s as SeqId + 1, Some(ks[s] as u32));
         }

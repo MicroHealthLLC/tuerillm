@@ -1004,16 +1004,16 @@ fn hf_chat_model_dir(m: &ModelEntry) -> Option<PathBuf> {
         return None;
     }
     let cfg: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
-    (cfg.get("model_type")?.as_str()? == "nemotron_h").then_some(dir)
+    matches!(cfg.get("model_type")?.as_str()?, "nemotron_h" | "dory2").then_some(dir)
 }
 
 /// Runtime for a Hugging Face Nemotron-H safetensors directory (see [`hf_chat_model_dir`]).
 #[cfg(all(feature = "cuda", not(target_os = "macos")))]
 fn hf_chat_runtime(c: &Config, m: &ModelEntry, dir: &Path, gpus_all: &[GpuInfo]) -> Result<tllm_server::ModelRuntime> {
-    use tllm_core::engine::{spawn, EngineOptions};
+    use tllm_core::engine::{spawn, Backend, EngineOptions};
     let spec = ModelSpec::from_hf_dir(dir, None)?;
     let cfg_json: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
-    let cfg = tllm_cuda::nemotron_h::NhConfig::from_hf_json(&cfg_json)?;
+    let is_dory2 = spec.arch == tllm_core::arch::Arch::Dory2;
     let tok = tllm_core::tokenizer::Tokenizer::from_hf_dir(dir)?;
     let grammar_pieces = Arc::new(tok.grammar_pieces());
     let special_mask = Arc::new(tok.special_mask().to_vec());
@@ -1043,29 +1043,66 @@ fn hf_chat_runtime(c: &Config, m: &ModelEntry, dir: &Path, gpus_all: &[GpuInfo])
     let context = effective_context(c, m, &spec) as usize;
     let kv_dtype =
         if m.kv_cache_dtype.is_empty() { c.engine.kv_cache_dtype.as_str() } else { m.kv_cache_dtype.as_str() };
-    let be = tllm_cuda::nemotron_h::NemotronHBackend::load_hf(
-        dir,
-        cfg,
-        tllm_cuda::nemotron_h::NhLoadOpts {
-            ordinal,
-            cc,
-            kv_bytes_budget: 0,
-            kv_cache_dtype: tllm_core::config::normalize_kv_cache_dtype(kv_dtype).to_string(),
-            kv_block_size: c.engine.kv_block_size as usize,
-            max_context: context,
-            max_rows: if c.engine.chunked_prefill_size > 0 { c.engine.chunked_prefill_size as usize } else { 2048 },
-            max_seqs: tllm_cuda::nemotron_h::default_max_seqs(),
-        },
-    )
-    .with_context(|| format!("load Nemotron-H safetensors model {}", m.name))?;
-    tracing::info!("{}: loaded Nemotron-H from safetensors {}", m.name, dir.display());
+    let max_rows = if c.engine.chunked_prefill_size > 0 { c.engine.chunked_prefill_size as usize } else { 2048 };
+    let kv_cache_dtype = tllm_core::config::normalize_kv_cache_dtype(kv_dtype).to_string();
+    let spec_mode = if m.draft.eq_ignore_ascii_case("off") || m.draft.eq_ignore_ascii_case("none") {
+        "off".to_string()
+    } else if !m.speculative.is_empty() {
+        tllm_core::config::normalize_speculative_mode(&m.speculative)
+    } else {
+        tllm_core::config::normalize_speculative_mode(&c.engine.speculative)
+    };
+    let (be, model_spec_tokens): (Box<dyn Backend>, usize) = if is_dory2 {
+        let cfg = tllm_cuda::dory2::Dory2Config::from_hf_json(&cfg_json)?;
+        let draft_loops = tllm_cuda::dory2::draft_loops_for(&spec_mode);
+        let be = tllm_cuda::dory2::Dory2Backend::load_hf(
+            dir,
+            cfg,
+            tllm_cuda::dory2::Dory2LoadOpts {
+                ordinal,
+                cc,
+                kv_bytes_budget: 0,
+                kv_cache_dtype,
+                kv_block_size: c.engine.kv_block_size as usize,
+                max_context: context,
+                max_rows,
+                max_seqs: tllm_cuda::dory2::default_max_seqs(),
+                draft_loops,
+            },
+        )
+        .with_context(|| format!("load Dory2 safetensors model {}", m.name))?;
+        tracing::info!("{}: loaded Dory2 from safetensors {}", m.name, dir.display());
+        let spec_tok = (if m.spec_tokens > 0 { m.spec_tokens } else { c.engine.spec_tokens }) as usize;
+        (Box::new(be), if draft_loops > 0 { spec_tok.max(1) } else { 0 })
+    } else {
+        let cfg = tllm_cuda::nemotron_h::NhConfig::from_hf_json(&cfg_json)?;
+        let be = tllm_cuda::nemotron_h::NemotronHBackend::load_hf(
+            dir,
+            cfg,
+            tllm_cuda::nemotron_h::NhLoadOpts {
+                ordinal,
+                cc,
+                kv_bytes_budget: 0,
+                kv_cache_dtype,
+                kv_block_size: c.engine.kv_block_size as usize,
+                max_context: context,
+                max_rows,
+                max_seqs: tllm_cuda::nemotron_h::default_max_seqs(),
+            },
+        )
+        .with_context(|| format!("load Nemotron-H safetensors model {}", m.name))?;
+        tracing::info!("{}: loaded Nemotron-H from safetensors {}", m.name, dir.display());
+        (Box::new(be), 0)
+    };
     let replica = spawn(
-        Box::new(be),
+        be,
         EngineOptions {
             max_batch_tokens: (if m.max_batch_tokens > 0 { m.max_batch_tokens } else { c.engine.max_batch_tokens })
                 as usize,
             max_seqs: (if m.max_seqs > 0 { m.max_seqs } else { c.engine.max_seqs }) as usize,
             prefix_cache: false,
+            model_spec_tokens,
+            fixed_spec_block: model_spec_tokens > 0,
             enable_mixed_chunk: c.engine.enable_mixed_chunk,
             schedule_policy: tllm_core::scheduler::SchedulePolicy::parse(&c.engine.schedule_policy),
             async_scheduling: c.engine.async_scheduling,
@@ -1218,7 +1255,10 @@ fn runtime_from(
         && c.engine.prefix_cache
         && !matches!(
             spec.arch,
-            tllm_core::arch::Arch::NemoChonk | tllm_core::arch::Arch::Inkling2 | tllm_core::arch::Arch::NemotronH
+            tllm_core::arch::Arch::NemoChonk
+                | tllm_core::arch::Arch::Inkling2
+                | tllm_core::arch::Arch::NemotronH
+                | tllm_core::arch::Arch::Dory2
         )
         && !single_gpu_glimmer;
     let spec_mode_str = if m.draft.eq_ignore_ascii_case("off") || m.draft.eq_ignore_ascii_case("none") {
@@ -1241,7 +1281,11 @@ fn runtime_from(
         0
     };
     let model_spec_tokens =
-        if matches!(spec_mode_str.as_str(), "auto" | "on" | "dflash" | "mtp" | "draft") { spec_tok_cnt } else { 0 };
+        if matches!(spec_mode_str.as_str(), "auto" | "on" | "dflash" | "mtp" | "draft" | "loop_draft") {
+            spec_tok_cnt
+        } else {
+            0
+        };
     // Model-native drafters (`DFlash2` block-diffusion on `MuseGlimmer` and 1-layer `MTP` on
     // `NemoChonk`) always propose their full `spec_tok_cnt` depth: `verify_draft` runs `K + 1`
     // rows in a single weight-bandwidth-bound `gemv_*_v4` pass, whereas adaptive shrinking is
