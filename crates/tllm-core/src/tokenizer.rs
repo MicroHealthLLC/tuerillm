@@ -426,7 +426,9 @@ impl Tokenizer {
         let n = max_id as usize + 1;
 
         // 2. WordPiece (`model.type == "WordPiece"` or `continuing_subword_prefix` present, e.g. BERT, BGE, Electra)
-        if model_type == "WordPiece" || model.get("continuing_subword_prefix").is_some() {
+        if model_type == "WordPiece"
+            || (model_type != "BPE" && model.get("continuing_subword_prefix").and_then(J::as_str).is_some())
+        {
             let wp_prefix = model.get("continuing_subword_prefix").and_then(J::as_str).unwrap_or("##").to_string();
             let unk_tok = model.get("unk_token").and_then(J::as_str).unwrap_or("[UNK]");
             let wp_lowercase = v
@@ -1024,6 +1026,17 @@ impl StreamDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HF byte-level BPE files carry `"continuing_subword_prefix": null`; that must not select WordPiece.
+    #[test]
+    fn hf_bpe_with_null_subword_prefix_stays_byte_level() {
+        let v = serde_json::json!({
+            "model": {"type": "BPE", "continuing_subword_prefix": null, "vocab": {"a": 0, "\u{120}": 1, "\u{120}a": 2}, "merges": ["\u{120} a"]},
+            "added_tokens": [],
+        });
+        let t = Tokenizer::from_hf_json(&v).unwrap();
+        assert_eq!(t.token_bytes(2), b" a");
+    }
 
     fn tiny() -> Tokenizer {
         let (fwd, _) = byte_unicode();
