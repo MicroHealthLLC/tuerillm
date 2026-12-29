@@ -3,9 +3,9 @@
 //! Reuses `tllm_core::ops` and zero-copy `tllm_gguf::Gguf` mmaps so consumer desktops
 //! (4–16 GB VRAM, 8–64 GB RAM) can run dense and MoE GGUF models without ever OOMing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use half::f16;
@@ -63,16 +63,159 @@ pub struct TieredPlan {
     pub ram_used: u64,
     pub mmap_bytes: u64,
     pub placements: HashMap<String, Tier>,
-    /// Number of leading routed experts per MoE layer placed in GPU VRAM.
+    /// Number of leading routed experts per MoE layer placed in GPU VRAM (max across tensors in the layer;
+    /// use [`Self::vram_experts_for`] for exact per-tensor placement on mixed-quant MoE layers).
     pub vram_experts_per_layer: HashMap<usize, usize>,
-    /// Number of additional routed experts per MoE layer cached in host RAM (rest stream via mmap).
+    /// Number of additional routed experts per MoE layer cached in host RAM (max across tensors in the layer;
+    /// use [`Self::ram_experts_for`] for exact per-tensor placement on mixed-quant MoE layers).
     pub ram_experts_per_layer: HashMap<usize, usize>,
+    /// Exact number of leading routed experts placed in GPU VRAM for each MoE expert tensor name.
+    #[serde(default)]
+    pub vram_experts_per_tensor: HashMap<String, usize>,
+    /// Exact number of additional routed experts cached in host RAM for each MoE expert tensor name.
+    #[serde(default)]
+    pub ram_experts_per_tensor: HashMap<String, usize>,
     pub summary: Vec<TensorPlacement>,
 }
 
 impl TieredPlan {
     pub fn tier_of(&self, name: &str) -> Tier {
         self.placements.get(name).copied().unwrap_or(Tier::MmapStream)
+    }
+
+    /// Exact leading expert count placed in GPU VRAM for `tensor_name`, falling back to `layer_id`.
+    pub fn vram_experts_for(&self, tensor_name: &str, layer_id: usize) -> usize {
+        self.vram_experts_per_tensor
+            .get(tensor_name)
+            .copied()
+            .or_else(|| self.vram_experts_per_layer.get(&layer_id).copied())
+            .unwrap_or(0)
+    }
+
+    /// Exact additional expert count cached in host RAM for `tensor_name`, falling back to `layer_id`.
+    pub fn ram_experts_for(&self, tensor_name: &str, layer_id: usize) -> usize {
+        self.ram_experts_per_tensor
+            .get(tensor_name)
+            .copied()
+            .or_else(|| self.ram_experts_per_layer.get(&layer_id).copied())
+            .unwrap_or(0)
+    }
+}
+
+/// Key identifying a single routed MoE expert slice across all banks: `(bank_id, expert_idx)`.
+pub type ExpertCacheKey = (usize, usize);
+
+/// Runtime telemetry snapshot from [`ExpertLruCache`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpertCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub used_bytes: usize,
+    pub max_bytes: usize,
+    pub entry_count: usize,
+}
+
+/// Colibri-style bounded byte-budgeted LRU cache for cold MoE expert slices streamed from `Tier::MmapStream`.
+///
+/// Keeps recently activated routed experts resident in owned host RAM (`Arc<[u8]>`) so repeated
+/// token-to-token routing hits avoid cold mmap page faults. 100% safe pure Rust with zero extra deps.
+#[derive(Debug)]
+pub struct ExpertLruCache {
+    max_bytes: usize,
+    used_bytes: usize,
+    tick: u64,
+    entries: HashMap<ExpertCacheKey, (u64, Arc<[u8]>)>,
+    order: BTreeSet<(u64, ExpertCacheKey)>,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl ExpertLruCache {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: 0,
+            tick: 0,
+            entries: HashMap::new(),
+            order: BTreeSet::new(),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn stats(&self) -> ExpertCacheStats {
+        ExpertCacheStats {
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+            used_bytes: self.used_bytes,
+            max_bytes: self.max_bytes,
+            entry_count: self.entries.len(),
+        }
+    }
+
+    /// Look up a cached expert slice, promoting it to most-recently-used on hit.
+    pub fn get(&mut self, key: ExpertCacheKey) -> Option<Arc<[u8]>> {
+        if let Some((old_tick, data)) = self.entries.get_mut(&key) {
+            self.order.remove(&(*old_tick, key));
+            self.tick = self.tick.wrapping_add(1);
+            *old_tick = self.tick;
+            self.order.insert((self.tick, key));
+            self.hits += 1;
+            Some(Arc::clone(data))
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    /// Insert an expert slice into the LRU cache, evicting least-recently-used entries until it fits.
+    /// Returns `None` if `bytes.len() > max_bytes` (or caching is disabled).
+    pub fn insert(&mut self, key: ExpertCacheKey, bytes: &[u8]) -> Option<Arc<[u8]>> {
+        let len = bytes.len();
+        if self.max_bytes == 0 || len == 0 || len > self.max_bytes {
+            return None;
+        }
+        if let Some((old_tick, old_data)) = self.entries.remove(&key) {
+            self.order.remove(&(old_tick, key));
+            self.used_bytes = self.used_bytes.saturating_sub(old_data.len());
+        }
+        while self.used_bytes.saturating_add(len) > self.max_bytes {
+            let Some(&victim) = self.order.iter().next() else {
+                break;
+            };
+            self.order.remove(&victim);
+            if let Some((_, evicted)) = self.entries.remove(&victim.1) {
+                self.used_bytes = self.used_bytes.saturating_sub(evicted.len());
+                self.evictions += 1;
+            }
+        }
+        let arc: Arc<[u8]> = Arc::from(bytes);
+        self.tick = self.tick.wrapping_add(1);
+        self.order.insert((self.tick, key));
+        self.entries.insert(key, (self.tick, Arc::clone(&arc)));
+        self.used_bytes += len;
+        Some(arc)
+    }
+
+    /// Best-effort cache warm/prefetch for a raw expert slice without perturbing hit/miss counters.
+    pub fn prefetch(&mut self, key: ExpertCacheKey, bytes: &[u8]) {
+        if !self.entries.contains_key(&key) {
+            let _ = self.insert(key, bytes);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.used_bytes = 0;
     }
 }
 
@@ -111,7 +254,7 @@ fn tensor_priority(name: &str) -> u8 {
 /// per layer as fit — overflowing cold layers/experts into host RAM and zero-copy mmap without OOM.
 pub fn plan_tiered_placement(
     g: &Gguf,
-    cfg: &DesktopModelConfig,
+    _cfg: &DesktopModelConfig,
     budget: TieredBudget,
     max_single_gpu_buffer: u64,
 ) -> Result<TieredPlan> {
@@ -123,14 +266,14 @@ pub fn plan_tiered_placement(
 
     // Separate non-MoE-expert tensors from 3D routed expert banks (`*_exps.weight`).
     let mut regular: Vec<(u8, usize, String, u64, GgmlType)> = Vec::new();
-    let mut moe_layers: HashMap<usize, Vec<(String, u64, usize)>> = HashMap::new();
+    let mut moe_layers: HashMap<usize, Vec<(String, u64, usize, GgmlType)>> = HashMap::new();
 
     for t in &g.tensors {
         let bytes = t.n_bytes() as u64;
         if t.name.contains("_exps") && t.dims.len() >= 3 {
             let layer = parse_block_index(&t.name).unwrap_or(0);
             let n_exp = t.dims[2] as usize;
-            moe_layers.entry(layer).or_default().push((t.name.clone(), bytes, n_exp));
+            moe_layers.entry(layer).or_default().push((t.name.clone(), bytes, n_exp, t.ty));
         } else {
             let prio = tensor_priority(&t.name);
             let layer = parse_block_index(&t.name).unwrap_or(usize::MAX);
@@ -164,9 +307,14 @@ pub fn plan_tiered_placement(
         summary.push(TensorPlacement { name, tier, bytes, priority: prio });
     }
 
-    // Now allocate remaining VRAM -> RAM -> mmap evenly across MoE layers (expert-level slicing!).
+    // Allocate remaining VRAM -> RAM -> mmap evenly across MoE layers with **per-tensor** GPU
+    // eligibility so mixed-quant models (e.g., Unsloth UD-Q4_K_XL combining Q4_K / Q5_K / Q6_K /
+    // IQ4_XS / Q8_0 / IQ2_*) keep every WGSL-supported expert tensor hot on GPU instead of
+    // kicking the whole layer off Metal/Vulkan/DX12 when one tensor uses an exotic quant.
     let mut vram_experts_per_layer = HashMap::new();
     let mut ram_experts_per_layer = HashMap::new();
+    let mut vram_experts_per_tensor = HashMap::new();
+    let mut ram_experts_per_tensor = HashMap::new();
     if !moe_layers.is_empty() {
         let mut layer_ids: Vec<usize> = moe_layers.keys().copied().collect();
         layer_ids.sort_unstable();
@@ -178,50 +326,108 @@ pub fn plan_tiered_placement(
 
         for lid in layer_ids {
             let tensors = &moe_layers[&lid];
-            let n_exp = tensors.first().map(|x| x.2).unwrap_or(cfg.n_experts.max(1)).max(1);
-            let total_layer_exp_bytes: u64 = tensors.iter().map(|x| x.1).sum();
-            let bytes_per_exp = (total_layer_exp_bytes / n_exp as u64).max(1);
-
-            let vram_exps = if budget.vram_bytes > 0 {
-                let all_gpu_ok = tensors.iter().all(|(nm, b, ne)| {
-                    let per = b / (*ne as u64).max(1);
-                    g.tensor(nm).is_ok_and(|ti| crate::shaders::has_wgsl_matvec(ti.ty)) && per <= max_single_gpu_buffer
-                });
-                if all_gpu_ok {
-                    ((per_layer_vram / bytes_per_exp) as usize).min(n_exp)
-                } else {
-                    0
+            let mut gpu_ok_bytes_per_exp = 0u64;
+            let mut per_tensor_meta: Vec<(usize, u64, bool)> = Vec::with_capacity(tensors.len());
+            for (_nm, bytes, ne, ty) in tensors {
+                let n_exp = (*ne).max(1);
+                let per_exp = (bytes / n_exp as u64).max(1);
+                let ok =
+                    budget.vram_bytes > 0 && crate::shaders::has_wgsl_matvec(*ty) && per_exp <= max_single_gpu_buffer;
+                if ok {
+                    gpu_ok_bytes_per_exp = gpu_ok_bytes_per_exp.saturating_add(per_exp);
                 }
-            } else {
-                0
-            };
-            let after_vram = n_exp - vram_exps;
-            let ram_exps = ((per_layer_ram / bytes_per_exp) as usize).min(after_vram);
-            let mmap_exps = after_vram - ram_exps;
-            if mmap_exps > 0 && !budget.allow_mmap_stream {
-                bail!(
-                    "MoE layer {lid} needs {mmap_exps} cold experts streamed from mmap, but mmap streaming is disabled"
-                );
+                per_tensor_meta.push((n_exp, per_exp, ok));
             }
 
-            vram_used += (vram_exps as u64) * bytes_per_exp;
-            ram_used += (ram_exps as u64) * bytes_per_exp;
-            mmap_bytes += (mmap_exps as u64) * bytes_per_exp;
-
-            vram_experts_per_layer.insert(lid, vram_exps);
-            ram_experts_per_layer.insert(lid, ram_exps);
-
-            let dominant_tier = if vram_exps == n_exp {
-                Tier::GpuVram
-            } else if vram_exps + ram_exps == n_exp {
-                Tier::HostRam
-            } else {
-                Tier::MmapStream
-            };
-            for (nm, bytes, _) in tensors {
-                placements.insert(nm.clone(), dominant_tier);
-                summary.push(TensorPlacement { name: nm.clone(), tier: dominant_tier, bytes: *bytes, priority: 4 });
+            // 1. Per-tensor GPU VRAM allocation (uniform expert prefix across all GPU-eligible tensors).
+            let mut vram_counts = vec![0usize; tensors.len()];
+            let mut layer_vram_spent = 0u64;
+            if let Some(shared_vram_exps) = per_layer_vram.checked_div(gpu_ok_bytes_per_exp) {
+                let shared_vram_exps = shared_vram_exps as usize;
+                for (idx, &(n_exp, per_exp, ok)) in per_tensor_meta.iter().enumerate() {
+                    if ok {
+                        let take = shared_vram_exps.min(n_exp);
+                        vram_counts[idx] = take;
+                        layer_vram_spent += (take as u64) * per_exp;
+                    }
+                }
+                // Spend any leftover per-layer VRAM on GPU-eligible tensors that still have room.
+                let mut vram_left = per_layer_vram.saturating_sub(layer_vram_spent);
+                for (idx, &(n_exp, per_exp, ok)) in per_tensor_meta.iter().enumerate() {
+                    if ok && vram_counts[idx] < n_exp && vram_left >= per_exp {
+                        let extra = ((vram_left / per_exp) as usize).min(n_exp - vram_counts[idx]);
+                        vram_counts[idx] += extra;
+                        let cost = (extra as u64) * per_exp;
+                        vram_left -= cost;
+                    }
+                }
             }
+
+            // 2. Per-tensor Host RAM allocation for remaining experts.
+            let mut ram_counts = vec![0usize; tensors.len()];
+            let mut rem_bytes_per_exp = 0u64;
+            for (idx, &(n_exp, per_exp, _)) in per_tensor_meta.iter().enumerate() {
+                if vram_counts[idx] < n_exp {
+                    rem_bytes_per_exp = rem_bytes_per_exp.saturating_add(per_exp);
+                }
+            }
+            let mut layer_ram_spent = 0u64;
+            if let Some(shared_ram_exps) = per_layer_ram.checked_div(rem_bytes_per_exp) {
+                let shared_ram_exps = shared_ram_exps as usize;
+                for (idx, &(n_exp, per_exp, _)) in per_tensor_meta.iter().enumerate() {
+                    let after_vram = n_exp - vram_counts[idx];
+                    let take = shared_ram_exps.min(after_vram);
+                    ram_counts[idx] = take;
+                    layer_ram_spent += (take as u64) * per_exp;
+                }
+                // Top up remaining per-layer RAM across any tensor that still has cold experts.
+                let mut ram_left = per_layer_ram.saturating_sub(layer_ram_spent);
+                for (idx, &(n_exp, per_exp, _)) in per_tensor_meta.iter().enumerate() {
+                    let after = n_exp - vram_counts[idx] - ram_counts[idx];
+                    if after > 0 && ram_left >= per_exp {
+                        let extra = ((ram_left / per_exp) as usize).min(after);
+                        ram_counts[idx] += extra;
+                        let cost = (extra as u64) * per_exp;
+                        ram_left -= cost;
+                    }
+                }
+            }
+
+            // 3. Record per-tensor & per-layer summaries + enforce `allow_mmap_stream`.
+            let mut max_vram_exps = 0usize;
+            let mut max_ram_exps = 0usize;
+            for (idx, (nm, bytes, _, _)) in tensors.iter().enumerate() {
+                let (n_exp, per_exp, _) = per_tensor_meta[idx];
+                let v = vram_counts[idx];
+                let r = ram_counts[idx];
+                let mm = n_exp - v - r;
+                if mm > 0 && !budget.allow_mmap_stream {
+                    bail!(
+                        "MoE tensor '{nm}' (layer {lid}) needs {mm} cold experts streamed from mmap, \
+                         but mmap streaming is disabled"
+                    );
+                }
+                vram_used += (v as u64) * per_exp;
+                ram_used += (r as u64) * per_exp;
+                mmap_bytes += (mm as u64) * per_exp;
+                vram_experts_per_tensor.insert(nm.clone(), v);
+                ram_experts_per_tensor.insert(nm.clone(), r);
+                max_vram_exps = max_vram_exps.max(v);
+                max_ram_exps = max_ram_exps.max(r);
+
+                let tier = if v == n_exp {
+                    Tier::GpuVram
+                } else if v + r == n_exp {
+                    Tier::HostRam
+                } else {
+                    Tier::MmapStream
+                };
+                placements.insert(nm.clone(), tier);
+                summary.push(TensorPlacement { name: nm.clone(), tier, bytes: *bytes, priority: 4 });
+            }
+
+            vram_experts_per_layer.insert(lid, max_vram_exps);
+            ram_experts_per_layer.insert(lid, max_ram_exps);
         }
     }
 
@@ -232,6 +438,8 @@ pub fn plan_tiered_placement(
         placements,
         vram_experts_per_layer,
         ram_experts_per_layer,
+        vram_experts_per_tensor,
+        ram_experts_per_tensor,
         summary,
     })
 }
@@ -353,6 +561,7 @@ impl HostWeight {
 /// 3D MoE expert bank `[n_in, n_out, n_experts]` with partial host-RAM caching + zero-copy mmap overflow.
 #[derive(Debug)]
 struct HostExpertBank {
+    bank_id: usize,
     name: String,
     ty: GgmlType,
     n_in: usize,
@@ -365,7 +574,7 @@ struct HostExpertBank {
 }
 
 impl HostExpertBank {
-    fn load(g: &Gguf, name: &str, vram_exps: usize, ram_exps: usize) -> Result<Self> {
+    fn load(g: &Gguf, name: &str, bank_id: usize, vram_exps: usize, ram_exps: usize) -> Result<Self> {
         let t = g.tensor(name).with_context(|| format!("missing expert tensor {name}"))?;
         let n_in = *t.dims.first().context("0-d expert")? as usize;
         let n_out = *t.dims.get(1).context("1-d expert")? as usize;
@@ -379,13 +588,25 @@ impl HostExpertBank {
             let s = e * expert_bytes;
             ram_experts.insert(e, full[s..s + expert_bytes].to_vec());
         }
-        Ok(Self { name: name.to_string(), ty: t.ty, n_in, n_out, n_experts, row_bytes, expert_bytes, ram_experts })
+        Ok(Self {
+            bank_id,
+            name: name.to_string(),
+            ty: t.ty,
+            n_in,
+            n_out,
+            n_experts,
+            row_bytes,
+            expert_bytes,
+            ram_experts,
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn matmul_expert(
         &self,
         g: &Gguf,
         accel: &dyn ComputeAccel,
+        lru: &Mutex<ExpertLruCache>,
         expert_idx: usize,
         x: &[f32],
         n_rows: usize,
@@ -397,15 +618,38 @@ impl HostExpertBank {
         if let Some(gpu_out) = accel.try_expert_matmul(&self.name, expert_idx, x, self.n_in, self.n_out, n_rows)? {
             return Ok(gpu_out);
         }
-        let slice = if let Some(buf) = self.ram_experts.get(&expert_idx) {
-            buf.as_slice()
+        if let Some(buf) = self.ram_experts.get(&expert_idx) {
+            return matmul_cpu_mt(self.ty, buf.as_slice(), self.n_in, self.n_out, self.row_bytes, x, n_rows, n_threads);
+        }
+        // Cold `Tier::MmapStream` expert: check Colibri bounded LRU cache before touching mmap.
+        let key = (self.bank_id, expert_idx);
+        if let Ok(mut guard) = lru.lock() {
+            if guard.max_bytes() > 0 {
+                if let Some(cached) = guard.get(key) {
+                    drop(guard);
+                    return matmul_cpu_mt(
+                        self.ty,
+                        &cached,
+                        self.n_in,
+                        self.n_out,
+                        self.row_bytes,
+                        x,
+                        n_rows,
+                        n_threads,
+                    );
+                }
+            }
+        }
+        let t = g.tensor(&self.name)?;
+        let full = g.tensor_bytes(t)?;
+        let s = expert_idx * self.expert_bytes;
+        let slice = &full[s..s + self.expert_bytes];
+        let cached = lru.lock().ok().and_then(|mut guard| guard.insert(key, slice));
+        if let Some(buf) = cached {
+            matmul_cpu_mt(self.ty, &buf, self.n_in, self.n_out, self.row_bytes, x, n_rows, n_threads)
         } else {
-            let t = g.tensor(&self.name)?;
-            let full = g.tensor_bytes(t)?;
-            let s = expert_idx * self.expert_bytes;
-            &full[s..s + self.expert_bytes]
-        };
-        matmul_cpu_mt(self.ty, slice, self.n_in, self.n_out, self.row_bytes, x, n_rows, n_threads)
+            matmul_cpu_mt(self.ty, slice, self.n_in, self.n_out, self.row_bytes, x, n_rows, n_threads)
+        }
     }
 }
 
@@ -754,6 +998,7 @@ pub struct CpuGgufBackend {
     initial_recurrent: Vec<Option<LayerRecurrentState>>,
     max_recurrent_snapshots: usize,
     kv_caches: HashMap<SeqId, SeqState>,
+    expert_lru: Mutex<ExpertLruCache>,
     n_threads: usize,
     num_kv_blocks: usize,
     block_size: usize,
@@ -789,6 +1034,7 @@ impl CpuGgufBackend {
         let mut initial_recurrent = Vec::with_capacity(cfg.n_layers);
         let mut has_recurrent = false;
         let mut snapshot_bytes = 0usize;
+        let mut next_bank_id = 0usize;
 
         for i in 0..cfg.n_layers {
             let p = format!("blk.{i}");
@@ -982,14 +1228,40 @@ impl CpuGgufBackend {
             {
                 let router = HostWeight::load(&gguf, &format!("{p}.ffn_gate_inp.weight"), &plan)?;
                 let router_bias = load_opt_f32_vec(&gguf, &format!("{p}.exp_probs_b.bias"))?;
-                let vram_exps = plan.vram_experts_per_layer.get(&i).copied().unwrap_or(0);
-                let ram_exps = plan.ram_experts_per_layer.get(&i).copied().unwrap_or(0);
-                let gate_exps = gguf
-                    .has_tensor(&format!("{p}.ffn_gate_exps.weight"))
-                    .then(|| HostExpertBank::load(&gguf, &format!("{p}.ffn_gate_exps.weight"), vram_exps, ram_exps))
-                    .transpose()?;
-                let up_exps = HostExpertBank::load(&gguf, &format!("{p}.ffn_up_exps.weight"), vram_exps, ram_exps)?;
-                let down_exps = HostExpertBank::load(&gguf, &format!("{p}.ffn_down_exps.weight"), vram_exps, ram_exps)?;
+                let gate_name = format!("{p}.ffn_gate_exps.weight");
+                let up_name = format!("{p}.ffn_up_exps.weight");
+                let down_name = format!("{p}.ffn_down_exps.weight");
+                let gate_exps = if gguf.has_tensor(&gate_name) {
+                    let bid = next_bank_id;
+                    next_bank_id += 1;
+                    Some(HostExpertBank::load(
+                        &gguf,
+                        &gate_name,
+                        bid,
+                        plan.vram_experts_for(&gate_name, i),
+                        plan.ram_experts_for(&gate_name, i),
+                    )?)
+                } else {
+                    None
+                };
+                let up_bid = next_bank_id;
+                next_bank_id += 1;
+                let up_exps = HostExpertBank::load(
+                    &gguf,
+                    &up_name,
+                    up_bid,
+                    plan.vram_experts_for(&up_name, i),
+                    plan.ram_experts_for(&up_name, i),
+                )?;
+                let down_bid = next_bank_id;
+                next_bank_id += 1;
+                let down_exps = HostExpertBank::load(
+                    &gguf,
+                    &down_name,
+                    down_bid,
+                    plan.vram_experts_for(&down_name, i),
+                    plan.ram_experts_for(&down_name, i),
+                )?;
                 let n_experts = up_exps.n_experts;
                 let shared = if gguf.has_tensor(&format!("{p}.ffn_up_shexp.weight")) {
                     let sg = HostWeight::load(&gguf, &format!("{p}.ffn_gate_shexp.weight"), &plan)?;
@@ -1058,6 +1330,7 @@ impl CpuGgufBackend {
 
         let max_recurrent_snapshots =
             if has_recurrent { ((256 * 1024 * 1024) / snapshot_bytes.max(1)).clamp(2, 64) } else { 0 };
+        let expert_lru_bytes = if plan.mmap_bytes > 0 { (plan.mmap_bytes as usize).min(128 * 1024 * 1024) } else { 0 };
 
         let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         let block_size = 16usize;
@@ -1081,6 +1354,7 @@ impl CpuGgufBackend {
             initial_recurrent,
             max_recurrent_snapshots,
             kv_caches: HashMap::new(),
+            expert_lru: Mutex::new(ExpertLruCache::new(expert_lru_bytes)),
             n_threads,
             num_kv_blocks,
             block_size,
@@ -1093,6 +1367,10 @@ impl CpuGgufBackend {
 
     pub fn placement(&self) -> &TieredPlan {
         &self.plan
+    }
+
+    pub fn expert_cache_stats(&self) -> ExpertCacheStats {
+        self.expert_lru.lock().map(|g| g.stats()).unwrap_or_default()
     }
 
     /// Release per-sequence KV cache (alias of [`Backend::release`]).
@@ -1612,16 +1890,40 @@ impl CpuGgufBackend {
                     );
                     let dst = &mut out[r * h..(r + 1) * h];
                     for (exp_id, weight) in selected {
-                        let u = up_exps.matmul_expert(&self.gguf, accel, exp_id, row_x, 1, self.n_threads)?;
+                        let u = up_exps.matmul_expert(
+                            &self.gguf,
+                            accel,
+                            &self.expert_lru,
+                            exp_id,
+                            row_x,
+                            1,
+                            self.n_threads,
+                        )?;
                         let mid = if let Some(ge) = gate_exps {
-                            let g = ge.matmul_expert(&self.gguf, accel, exp_id, row_x, 1, self.n_threads)?;
+                            let g = ge.matmul_expert(
+                                &self.gguf,
+                                accel,
+                                &self.expert_lru,
+                                exp_id,
+                                row_x,
+                                1,
+                                self.n_threads,
+                            )?;
                             self.apply_gated_act(accel, &g, &u)?
                         } else {
                             let mut v = u;
                             self.apply_act_inplace(&mut v);
                             v
                         };
-                        let d = down_exps.matmul_expert(&self.gguf, accel, exp_id, &mid, 1, self.n_threads)?;
+                        let d = down_exps.matmul_expert(
+                            &self.gguf,
+                            accel,
+                            &self.expert_lru,
+                            exp_id,
+                            &mid,
+                            1,
+                            self.n_threads,
+                        )?;
                         for (o, &dv) in dst.iter_mut().zip(&d) {
                             *o += weight * dv;
                         }
@@ -2620,6 +2922,8 @@ pub(crate) mod tests {
                 embed_overrides: vec![],
             }])
             .unwrap();
+        let cstats = backend.expert_cache_stats();
+        assert!(cstats.hits + cstats.misses > 0, "cold mmap MoE routing must consult ExpertLruCache (got {cstats:?})");
         assert_eq!(logits.len(), 1);
         assert_eq!(logits[0].len(), vocab);
         assert!(logits[0].iter().all(|v| v.is_finite()));
@@ -3430,5 +3734,219 @@ pub(crate) mod tests {
         dequant_gguf_row(GgmlType::MXFP4, &mx, &mut deq).unwrap();
         let exp_mx: f32 = deq.iter().zip(&x).map(|(a, b)| a * b).sum();
         assert!((got_mx - exp_mx).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ud_q4_k_xl_lfm2moe_fits_apple_m1_6gib_with_gpu_experts() {
+        // Simulate real-world `unsloth/LFM2.5-8B-A1B-GGUF:UD-Q4_K_XL` (~5.1 GB total) on a
+        // 6.0 GiB unified Apple M1 Metal budget! Previously, missing Q5_K/IQ4_XS kernels + the
+        // all-or-nothing `all_gpu_ok` gate yielded `gpu_experts=0` and `vram_mb=158`.
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let hidden = 2048u64;
+        let n_ff = 1792u64;
+        let n_experts = 32u64;
+        let n_layers = 24usize;
+        let vocab = 65_536u64;
+
+        let mut o = Vec::new();
+        o.extend_from_slice(b"GGUF");
+        o.extend_from_slice(&3u32.to_le_bytes());
+        let n_tensors = 3 + n_layers * 10;
+        o.extend_from_slice(&(n_tensors as u64).to_le_bytes());
+        let kvs: Vec<(&str, Value)> = vec![
+            ("general.architecture", Value::String("lfm2moe".into())),
+            ("lfm2moe.block_count", Value::U32(n_layers as u32)),
+            ("lfm2moe.embedding_length", Value::U32(hidden as u32)),
+            ("lfm2moe.attention.head_count", Value::U32(16)),
+            ("lfm2moe.attention.head_count_kv", Value::U32(8)),
+            ("lfm2moe.feed_forward_length", Value::U32(n_ff as u32)),
+            ("lfm2moe.expert_count", Value::U32(n_experts as u32)),
+            ("lfm2moe.expert_used_count", Value::U32(4)),
+            ("lfm2moe.vocab_size", Value::U32(vocab as u32)),
+        ];
+        o.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+        let put_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        for (k, v) in &kvs {
+            put_str(&mut o, k);
+            match v {
+                Value::String(s) => {
+                    o.extend_from_slice(&8u32.to_le_bytes());
+                    put_str(&mut o, s);
+                }
+                Value::U32(x) => {
+                    o.extend_from_slice(&4u32.to_le_bytes());
+                    o.extend_from_slice(&x.to_le_bytes());
+                }
+                _ => unreachable!(),
+            }
+        }
+        let mut off = 0u64;
+        let mut add_t = |name: &str, dims: &[u64], ty: GgmlType| {
+            put_str(&mut o, name);
+            o.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                o.extend_from_slice(&d.to_le_bytes());
+            }
+            o.extend_from_slice(&(ty as u32).to_le_bytes());
+            o.extend_from_slice(&off.to_le_bytes());
+            let sz = ty.bytes_for(dims.iter().product::<u64>()) as u64;
+            off += sz.div_ceil(32) * 32;
+        };
+        add_t("token_embd.weight", &[hidden, vocab], GgmlType::Q6K);
+        add_t("output_norm.weight", &[hidden], GgmlType::F32);
+        add_t("output.weight", &[hidden, vocab], GgmlType::Q6K);
+        for il in 0..n_layers {
+            let p = format!("blk.{il}");
+            add_t(&format!("{p}.attn_norm.weight"), &[hidden], GgmlType::F32);
+            add_t(&format!("{p}.attn_q.weight"), &[hidden, hidden], GgmlType::Q8_0);
+            add_t(&format!("{p}.attn_k.weight"), &[hidden, 1024], GgmlType::Q8_0);
+            add_t(&format!("{p}.attn_v.weight"), &[hidden, 1024], GgmlType::Q8_0);
+            add_t(&format!("{p}.attn_output.weight"), &[hidden, hidden], GgmlType::Q8_0);
+            add_t(&format!("{p}.ffn_norm.weight"), &[hidden], GgmlType::F32);
+            add_t(&format!("{p}.ffn_gate_inp.weight"), &[hidden, n_experts], GgmlType::F32);
+            // Mixed UD-Q4_K_XL expert quantizations (Q4_K, Q5_K, IQ4_XS, Q6_K, Q4_0, Q5_0, IQ4_NL).
+            let (g_ty, u_ty, d_ty) = match il % 3 {
+                0 => (GgmlType::Q4K, GgmlType::Q5K, GgmlType::IQ4XS),
+                1 => (GgmlType::IQ4XS, GgmlType::Q4K, GgmlType::Q6K),
+                _ => (GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::IQ4NL),
+            };
+            add_t(&format!("{p}.ffn_gate_exps.weight"), &[hidden, n_ff, n_experts], g_ty);
+            add_t(&format!("{p}.ffn_up_exps.weight"), &[hidden, n_ff, n_experts], u_ty);
+            add_t(&format!("{p}.ffn_down_exps.weight"), &[n_ff, hidden, n_experts], d_ty);
+        }
+        while o.len() % 32 != 0 {
+            o.push(0);
+        }
+
+        let g = Gguf::from_header_bytes(&[("ud-q4-k-xl.gguf".to_string(), o)]).unwrap();
+        let cfg = DesktopModelConfig::from_gguf(&g).unwrap();
+        let budget = TieredBudget { vram_bytes: 6 * GIB, ram_bytes: 8 * GIB, allow_mmap_stream: true };
+        let plan = plan_tiered_placement(&g, &cfg, budget, 4 * GIB).unwrap();
+        let total_gpu_experts: usize = plan.vram_experts_per_tensor.values().sum();
+        eprintln!(
+            "UD-Q4_K_XL Apple M1 6GiB placement: gpu_experts={total_gpu_experts} vram_mb={} ram_mb={} mmap_mb={}",
+            plan.vram_used / MIB,
+            plan.ram_used / MIB,
+            plan.mmap_bytes / MIB,
+        );
+        assert!(total_gpu_experts > 0, "Apple M1 6 GiB must place UD-Q4_K_XL experts in GPU VRAM");
+        assert!(plan.vram_used > 2 * GIB, "expected most of UD-Q4_K_XL in VRAM, got {} MiB", plan.vram_used / MIB);
+        for il in 0..n_layers {
+            assert_eq!(plan.vram_experts_for(&format!("blk.{il}.ffn_gate_exps.weight"), il), n_experts as usize);
+            assert_eq!(plan.vram_experts_for(&format!("blk.{il}.ffn_up_exps.weight"), il), n_experts as usize);
+            assert_eq!(plan.vram_experts_for(&format!("blk.{il}.ffn_down_exps.weight"), il), n_experts as usize);
+        }
+        assert_eq!(plan.tier_of("blk.0.ffn_down_exps.weight"), Tier::GpuVram);
+    }
+
+    #[test]
+    fn mixed_moe_layer_keeps_supported_tensors_on_gpu_even_with_iq2_sibling() {
+        const MIB: u64 = 1024 * 1024;
+        let hidden = 1024u64;
+        let n_ff = 1024u64;
+        let n_experts = 16u64;
+        let mut o = Vec::new();
+        o.extend_from_slice(b"GGUF");
+        o.extend_from_slice(&3u32.to_le_bytes());
+        o.extend_from_slice(&5u64.to_le_bytes()); // 5 tensors
+        let kvs: Vec<(&str, Value)> = vec![
+            ("general.architecture", Value::String("lfm2moe".into())),
+            ("lfm2moe.block_count", Value::U32(1)),
+            ("lfm2moe.embedding_length", Value::U32(hidden as u32)),
+            ("lfm2moe.attention.head_count", Value::U32(8)),
+            ("lfm2moe.expert_count", Value::U32(n_experts as u32)),
+            ("lfm2moe.expert_used_count", Value::U32(2)),
+            ("lfm2moe.vocab_size", Value::U32(1024)),
+        ];
+        o.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+        let put_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        for (k, v) in &kvs {
+            put_str(&mut o, k);
+            match v {
+                Value::String(s) => {
+                    o.extend_from_slice(&8u32.to_le_bytes());
+                    put_str(&mut o, s);
+                }
+                Value::U32(x) => {
+                    o.extend_from_slice(&4u32.to_le_bytes());
+                    o.extend_from_slice(&x.to_le_bytes());
+                }
+                _ => unreachable!(),
+            }
+        }
+        let mut off = 0u64;
+        let mut add_t = |name: &str, dims: &[u64], ty: GgmlType| {
+            put_str(&mut o, name);
+            o.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                o.extend_from_slice(&d.to_le_bytes());
+            }
+            o.extend_from_slice(&(ty as u32).to_le_bytes());
+            o.extend_from_slice(&off.to_le_bytes());
+            let sz = ty.bytes_for(dims.iter().product::<u64>()) as u64;
+            off += sz.div_ceil(32) * 32;
+        };
+        add_t("token_embd.weight", &[hidden, 1024], GgmlType::Q8_0);
+        add_t("blk.0.ffn_gate_inp.weight", &[hidden, n_experts], GgmlType::F32);
+        add_t("blk.0.ffn_gate_exps.weight", &[hidden, n_ff, n_experts], GgmlType::Q4K);
+        add_t("blk.0.ffn_up_exps.weight", &[hidden, n_ff, n_experts], GgmlType::Q5K);
+        add_t("blk.0.ffn_down_exps.weight", &[n_ff, hidden, n_experts], GgmlType::IQ2XXS); // unsupported exotic quant!
+        while o.len() % 32 != 0 {
+            o.push(0);
+        }
+
+        let g = Gguf::from_header_bytes(&[("mixed-iq2.gguf".to_string(), o)]).unwrap();
+        let cfg = DesktopModelConfig::from_gguf(&g).unwrap();
+        let budget = TieredBudget { vram_bytes: 512 * MIB, ram_bytes: 512 * MIB, allow_mmap_stream: true };
+        let plan = plan_tiered_placement(&g, &cfg, budget, 256 * MIB).unwrap();
+
+        // Supported tensors stay in GPU VRAM even though their sibling `down_exps` is IQ2_XXS!
+        assert_eq!(plan.vram_experts_for("blk.0.ffn_gate_exps.weight", 0), n_experts as usize);
+        assert_eq!(plan.vram_experts_for("blk.0.ffn_up_exps.weight", 0), n_experts as usize);
+        assert_eq!(plan.vram_experts_for("blk.0.ffn_down_exps.weight", 0), 0);
+        assert_eq!(plan.tier_of("blk.0.ffn_gate_exps.weight"), Tier::GpuVram);
+        assert_eq!(plan.tier_of("blk.0.ffn_up_exps.weight"), Tier::GpuVram);
+        assert_eq!(plan.tier_of("blk.0.ffn_down_exps.weight"), Tier::HostRam);
+        assert_eq!(plan.ram_experts_for("blk.0.ffn_down_exps.weight", 0), n_experts as usize);
+    }
+
+    #[test]
+    fn expert_lru_cache_hits_evicts_and_skips_oversized() {
+        let mut cache = ExpertLruCache::new(10);
+        assert!(cache.get((0, 0)).is_none());
+        assert_eq!(cache.stats().misses, 1);
+
+        // Insert 4 bytes (0, 0) and 4 bytes (0, 1) -> used = 8.
+        assert!(cache.insert((0, 0), &[1, 2, 3, 4]).is_some());
+        assert!(cache.insert((0, 1), &[5, 6, 7, 8]).is_some());
+        assert_eq!(cache.stats().used_bytes, 8);
+
+        // Touch (0, 0) so (0, 1) becomes LRU.
+        assert_eq!(&*cache.get((0, 0)).unwrap(), &[1, 2, 3, 4]);
+        assert_eq!(cache.stats().hits, 1);
+
+        // Insert 4 bytes (0, 2) -> must evict (0, 1), keep (0, 0) and (0, 2).
+        assert!(cache.insert((0, 2), &[9, 10, 11, 12]).is_some());
+        assert_eq!(cache.stats().evictions, 1);
+        assert!(cache.get((0, 1)).is_none());
+        assert!(cache.get((0, 0)).is_some());
+        assert!(cache.get((0, 2)).is_some());
+
+        // Oversized item is skipped safely.
+        assert!(cache.insert((1, 0), &[0u8; 16]).is_none());
+        // Prefetch warms without changing hit/miss counters.
+        let prev_hits = cache.stats().hits;
+        let prev_misses = cache.stats().misses;
+        cache.prefetch((2, 0), &[42, 43]);
+        assert_eq!(cache.stats().hits, prev_hits);
+        assert_eq!(cache.stats().misses, prev_misses);
+        assert_eq!(&*cache.get((2, 0)).unwrap(), &[42, 43]);
     }
 }

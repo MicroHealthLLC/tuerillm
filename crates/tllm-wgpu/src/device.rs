@@ -453,6 +453,41 @@ pub fn select_best_adapter(adapters: &[WgpuAdapterInfo], prefer_idx: Option<usiz
         .map(|a| a.index)
 }
 
+/// Compute safe `wgpu::Limits` tailored for Apple Silicon Metal, AMD Radeon Vulkan/DX12, and
+/// tighter Intel Arc / Iris Xe / Lunar Lake iGPU drivers so `request_device` never fails on
+/// mismatched alignment, binding size, or workgroup limits.
+pub(crate) fn compute_device_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
+    let base = wgpu::Limits::downlevel_defaults();
+    let max_binding =
+        adapter_limits.max_storage_buffer_binding_size.min(adapter_limits.max_buffer_size.min(u32::MAX as u64) as u32);
+    wgpu::Limits {
+        max_buffer_size: adapter_limits.max_buffer_size,
+        max_storage_buffer_binding_size: max_binding,
+        max_storage_buffers_per_shader_stage: base
+            .max_storage_buffers_per_shader_stage
+            .max(4)
+            .min(adapter_limits.max_storage_buffers_per_shader_stage),
+        max_uniform_buffers_per_shader_stage: base
+            .max_uniform_buffers_per_shader_stage
+            .max(1)
+            .min(adapter_limits.max_uniform_buffers_per_shader_stage),
+        max_bind_groups: base.max_bind_groups.min(adapter_limits.max_bind_groups),
+        max_compute_workgroup_storage_size: adapter_limits.max_compute_workgroup_storage_size,
+        max_compute_invocations_per_workgroup: adapter_limits.max_compute_invocations_per_workgroup,
+        max_compute_workgroup_size_x: adapter_limits.max_compute_workgroup_size_x,
+        max_compute_workgroup_size_y: adapter_limits.max_compute_workgroup_size_y,
+        max_compute_workgroup_size_z: adapter_limits.max_compute_workgroup_size_z,
+        max_compute_workgroups_per_dimension: adapter_limits.max_compute_workgroups_per_dimension.max(1),
+        min_uniform_buffer_offset_alignment: base
+            .min_uniform_buffer_offset_alignment
+            .max(adapter_limits.min_uniform_buffer_offset_alignment),
+        min_storage_buffer_offset_alignment: base
+            .min_storage_buffer_offset_alignment
+            .max(adapter_limits.min_storage_buffer_offset_alignment),
+        ..base
+    }
+}
+
 /// Open a `wgpu::Device` + `wgpu::Queue` for the selected hardware adapter.
 pub(crate) fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterInfo, wgpu::Device, wgpu::Queue)> {
     let instance =
@@ -471,15 +506,7 @@ pub(crate) fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterI
     let info = adapter_to_info(chosen_idx, &adapter);
 
     let adapter_limits = adapter.limits();
-    let limits = wgpu::Limits {
-        max_buffer_size: adapter_limits.max_buffer_size,
-        max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
-        max_compute_workgroup_storage_size: adapter_limits.max_compute_workgroup_storage_size,
-        max_compute_invocations_per_workgroup: adapter_limits.max_compute_invocations_per_workgroup,
-        max_compute_workgroup_size_x: adapter_limits.max_compute_workgroup_size_x,
-        max_compute_workgroups_per_dimension: adapter_limits.max_compute_workgroups_per_dimension,
-        ..wgpu::Limits::downlevel_defaults()
-    };
+    let limits = compute_device_limits(&adapter_limits);
 
     let (device, queue) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
@@ -673,6 +700,44 @@ mod tests {
         // Software rasterizer is never selected even if preferred.
         assert!(!list[0].is_hardware_gpu());
         assert_eq!(select_best_adapter(&list, Some(0)), Some(2));
+    }
+
+    #[test]
+    fn compute_device_limits_handles_apple_amd_and_tight_intel_igpu() {
+        // 1. Apple M1 Metal (6 GiB max_buffer_size, 4 GiB-1 binding, 1024 threads/wg).
+        let apple_m1 = wgpu::Limits {
+            max_buffer_size: 6 * (1u64 << 30),
+            max_storage_buffer_binding_size: u32::MAX,
+            max_compute_workgroup_size_x: 1024,
+            max_compute_invocations_per_workgroup: 1024,
+            max_compute_workgroups_per_dimension: 65_535,
+            ..Default::default()
+        };
+        let req = compute_device_limits(&apple_m1);
+        assert!(req.check_limits(&apple_m1), "Apple M1 limits check failed");
+
+        // 2. Tight Intel Iris Xe / Lunar Lake iGPU (128 MiB binding limit, smaller buffer, 256 alignment).
+        let mut intel_igpu = wgpu::Limits::downlevel_defaults();
+        intel_igpu.max_buffer_size = 2 * (1u64 << 30);
+        intel_igpu.max_storage_buffer_binding_size = 128 * (1u32 << 20);
+        intel_igpu.max_compute_workgroup_size_x = 256;
+        intel_igpu.max_compute_invocations_per_workgroup = 256;
+        intel_igpu.max_compute_workgroups_per_dimension = 65_535;
+        intel_igpu.min_storage_buffer_offset_alignment = 512;
+        intel_igpu.min_uniform_buffer_offset_alignment = 512;
+        let req_intel = compute_device_limits(&intel_igpu);
+        assert!(req_intel.check_limits(&intel_igpu), "Intel iGPU limits check failed");
+        assert_eq!(req_intel.min_storage_buffer_offset_alignment, 512);
+        assert_eq!(req_intel.min_uniform_buffer_offset_alignment, 512);
+        assert_eq!(req_intel.max_storage_buffer_binding_size, 128 * (1u32 << 20));
+
+        // 3. Odd driver reporting binding size > max_buffer_size must be clamped safely.
+        let mut odd_amd = wgpu::Limits::downlevel_defaults();
+        odd_amd.max_buffer_size = 256 * (1u64 << 20);
+        odd_amd.max_storage_buffer_binding_size = 1024 * (1u32 << 20);
+        let req_amd = compute_device_limits(&odd_amd);
+        assert_eq!(req_amd.max_storage_buffer_binding_size, 256 * (1u32 << 20));
+        assert!(req_amd.check_limits(&odd_amd), "AMD clamped binding limits check failed");
     }
 
     #[test]

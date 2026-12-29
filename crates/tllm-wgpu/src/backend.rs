@@ -11,7 +11,8 @@ use tllm_core::kv::SeqId;
 use tllm_gguf::{GgmlType, Gguf};
 
 use crate::cpu::{
-    plan_tiered_placement, ComputeAccel, CpuGgufBackend, DesktopModelConfig, Tier, TieredBudget, TieredPlan,
+    plan_tiered_placement, ComputeAccel, CpuGgufBackend, DesktopModelConfig, ExpertCacheStats, Tier, TieredBudget,
+    TieredPlan,
 };
 use crate::device::{open_device, WgpuAdapterInfo};
 use crate::shaders::{has_wgsl_matvec, upload_packed_weight, WgpuComputePipelines};
@@ -25,9 +26,18 @@ struct WgpuAccel {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipelines: WgpuComputePipelines,
+    max_single_buf: u64,
     weights: HashMap<String, GpuWeightBuffer>,
     /// Hot MoE experts uploaded to GPU storage buffers, keyed by `(tensor_name, expert_idx)`.
     experts: HashMap<(String, usize), GpuWeightBuffer>,
+}
+
+impl WgpuAccel {
+    fn matmul_fits_device(&self, n_in: usize, n_out: usize, n_rows: usize) -> bool {
+        let x_bytes = (n_rows as u64).saturating_mul(n_in as u64).saturating_mul(4);
+        let out_bytes = (n_rows as u64).saturating_mul(n_out as u64).saturating_mul(4);
+        x_bytes <= self.max_single_buf && out_bytes <= self.max_single_buf
+    }
 }
 
 impl ComputeAccel for WgpuAccel {
@@ -35,6 +45,9 @@ impl ComputeAccel for WgpuAccel {
         let Some(gw) = self.weights.get(name) else {
             return Ok(None);
         };
+        if !self.matmul_fits_device(n_in, n_out, n_rows) {
+            return Ok(None);
+        }
         let out = self.pipelines.matmul_packed(&self.device, &self.queue, gw.ty, &gw.buf, x, n_in, n_out, n_rows)?;
         Ok(Some(out))
     }
@@ -51,6 +64,9 @@ impl ComputeAccel for WgpuAccel {
         let Some(gw) = self.experts.get(&(name.to_string(), expert_idx)) else {
             return Ok(None);
         };
+        if !self.matmul_fits_device(n_in, n_out, n_rows) {
+            return Ok(None);
+        }
         let out = self.pipelines.matmul_packed(&self.device, &self.queue, gw.ty, &gw.buf, x, n_in, n_out, n_rows)?;
         Ok(Some(out))
     }
@@ -115,8 +131,9 @@ impl WgpuBackend {
         cfg.ensure_supported()?;
 
         // Cap VRAM budget to the adapter's estimated VRAM when caller passes an oversized budget,
-        // and cap single buffer uploads to `min(max_buffer_size, max_storage_buffer_binding_size)`.
-        let max_single_buf = adapter.max_buffer_size.min(adapter.max_storage_buffer_binding_size as u64);
+        // and cap single buffer uploads to the live device's `min(max_buffer_size, max_storage_buffer_binding_size)`.
+        let dev_limits = device.limits();
+        let max_single_buf = dev_limits.max_buffer_size.min(dev_limits.max_storage_buffer_binding_size as u64);
         let effective_budget = TieredBudget {
             vram_bytes: budget.vram_bytes.min(adapter.estimated_vram_bytes),
             ram_bytes: budget.ram_bytes,
@@ -137,7 +154,7 @@ impl WgpuBackend {
                     .and_then(|r| r.split('.').next())
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(0);
-                let vram_exps = plan.vram_experts_per_layer.get(&lid).copied().unwrap_or(0);
+                let vram_exps = plan.vram_experts_for(&t.name, lid);
                 if vram_exps > 0 && has_wgsl_matvec(t.ty) {
                     let n_in = t.dims[0] as usize;
                     let n_out = t.dims[1] as usize;
@@ -169,7 +186,7 @@ impl WgpuBackend {
         );
 
         let inner = CpuGgufBackend::from_parts(gguf, cfg, plan)?;
-        let accel = WgpuAccel { device, queue, pipelines, weights, experts };
+        let accel = WgpuAccel { device, queue, pipelines, max_single_buf, weights, experts };
         Ok(Self { adapter, accel, inner })
     }
 
@@ -179,6 +196,10 @@ impl WgpuBackend {
 
     pub fn placement(&self) -> &TieredPlan {
         self.inner.placement()
+    }
+
+    pub fn expert_cache_stats(&self) -> ExpertCacheStats {
+        self.inner.expert_cache_stats()
     }
 
     pub fn config(&self) -> &DesktopModelConfig {
