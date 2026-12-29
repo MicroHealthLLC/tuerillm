@@ -1,6 +1,8 @@
 #!/bin/bash
 # Run by Terminal.app when TueriLLM.app is opened.
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 for candidate in \
+    "${SELF_DIR}/tuerillm" \
     /usr/local/bin/tuerillm \
     /usr/local/tuerillm/bin/tuerillm \
     /opt/homebrew/bin/tuerillm \
@@ -12,10 +14,10 @@ for candidate in \
     fi
 done
 
-echo "TueriLLM is not installed yet."
+echo "TueriLLM binary not found."
 echo
-echo "Open the TueriLLM disk image and double-click \"Install TueriLLM.pkg\","
-echo "or copy the tuerillm binary to /usr/local/bin."
+echo "Drag TueriLLM.app from the disk image into your Applications folder,"
+echo "or install the CLI package (TueriLLM-*-macos-universal.pkg)."
 echo
 read -r -n 1 -s -p "Press any key to close this window..."
 echo

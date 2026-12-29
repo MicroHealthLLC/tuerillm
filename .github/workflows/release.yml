@@ -478,19 +478,27 @@ jobs:
           tar -tzf dist/tuerillm-*-macos-universal.tar.gz
 
           DMG="$(ls dist/TueriLLM-*-macos-universal.dmg)"
+          PKG="$(ls dist/TueriLLM-*-macos-universal.pkg)"
           MNT="$(mktemp -d "${RUNNER_TEMP}/tuerillm-dmg.XXXXXX")"
           hdiutil attach -nobrowse -readonly -mountpoint "${MNT}" "${DMG}"
           trap 'hdiutil detach "${MNT}" -force >/dev/null 2>&1 || true' EXIT
           echo "--- DMG contents ---"
           ls -la "${MNT}"
-          test -f "${MNT}/Install TueriLLM.pkg"
           test -d "${MNT}/TueriLLM.app"
-          test -f "${MNT}/README.txt"
+          test -L "${MNT}/Applications"
+          test -x "${MNT}/TueriLLM.app/Contents/Resources/tuerillm"
+          test -s "${MNT}/TueriLLM.app/Contents/Resources/TueriLLM.icns"
+          test -s "${MNT}/.background/background.tiff"
+          test -s "${MNT}/.VolumeIcon.icns"
+          # Drag-to-Applications DMG must stay clean (no pkg/README clutter inside).
+          ! test -e "${MNT}/Install TueriLLM.pkg"
           codesign --verify --deep --strict --verbose=2 "${MNT}/TueriLLM.app"
-          pkgutil --check-signature "${MNT}/Install TueriLLM.pkg" || true
+          echo "--- Standalone bundled binary inside DMG app ---"
+          "${MNT}/TueriLLM.app/Contents/Resources/tuerillm" --version | grep -Fq "${EXPECTED_VER}"
+          pkgutil --check-signature "${PKG}" || true
 
-          echo "--- Installing pkg ---"
-          sudo installer -pkg "${MNT}/Install TueriLLM.pkg" -target / -verboseR
+          echo "--- Installing standalone pkg ---"
+          sudo installer -pkg "${PKG}" -target / -verboseR
           pkgutil --pkg-info com.microhealth.tuerillm
           pkgutil --files com.microhealth.tuerillm
 
@@ -499,6 +507,8 @@ jobs:
           test -x /usr/local/bin/tuerillm
           test -d /Applications/TueriLLM.app
           test -x /Applications/TueriLLM.app/Contents/MacOS/TueriLLM
+          test -x /Applications/TueriLLM.app/Contents/Resources/tuerillm
+          test -s /Applications/TueriLLM.app/Contents/Resources/TueriLLM.icns
           codesign --verify --deep --strict --verbose=2 /Applications/TueriLLM.app
           test -L /usr/local/share/zsh/site-functions/_tuerillm
 
@@ -525,7 +535,7 @@ jobs:
 
           if [[ -n "${MACOS_SIGN_APP_IDENTITY:-}" ]]; then
             echo "--- Gatekeeper assessment (Developer ID signed) ---"
-            spctl --assess --type install -vv "${MNT}/Install TueriLLM.pkg"
+            spctl --assess --type install -vv "${PKG}"
             spctl --assess --type execute -vv /Applications/TueriLLM.app
           fi
 

@@ -1,30 +1,27 @@
 TueriLLM @VERSION@ for macOS (universal: Apple Silicon + Intel)
 ================================================================
 
-1. Double-click "Install TueriLLM.pkg" and follow the installer.
-   It installs the `tuerillm` command to /usr/local/bin and the
-   TueriLLM launcher to /Applications.
+Install by dragging TueriLLM.app into Applications. The app is completely
+self-contained — open it from Applications or Launchpad and it launches
+the TueriLLM interactive Control Center in Terminal.
 
-2. Start TueriLLM:
-     - open "TueriLLM" from Applications or Launchpad (opens Terminal), or
-     - open Terminal and run:   tuerillm
+Optional CLI installer:
+  If you want `tuerillm` on your PATH and shell completions, install the
+  companion TueriLLM-@VERSION@-macos-universal.pkg from the GitHub Release,
+  or symlink the bundled binary yourself:
 
-   Useful commands:
-     tuerillm                  interactive TUI Control Center
-     tuerillm desktop status   detect GPU / RAM / disk and check model fit
-     tuerillm desktop serve    OpenAI-compatible /v1/* API on 127.0.0.1:8080
+    sudo ln -sfn /Applications/TueriLLM.app/Contents/Resources/tuerillm /usr/local/bin/tuerillm
 
-The TueriLLM.app in this disk image is the same launcher the installer
-places in /Applications; you can also drag it to the Applications folder
-yourself. It needs the `tuerillm` command installed by the package.
+Useful commands:
+  tuerillm                  interactive TUI Control Center
+  tuerillm desktop status   detect GPU / RAM / disk and check model fit
+  tuerillm desktop serve    OpenAI-compatible /v1/* API on 127.0.0.1:8080
 
-If macOS says the package or app "cannot be opened because it is from an
-unidentified developer" (unsigned builds), right-click (Control-click) it
-and choose Open, or clear the quarantine flag in Terminal:
+If macOS says the app "cannot be opened because it is from an unidentified
+developer" (unsigned builds), right-click (Control-click) it and choose Open,
+or clear the quarantine flag in Terminal:
 
-    xattr -d com.apple.quarantine ~/Downloads/TueriLLM-*.dmg
+  xattr -d com.apple.quarantine /Applications/TueriLLM.app
 
-Uninstall:   sudo /usr/local/tuerillm/uninstall.sh
-
-License: Apache License 2.0 (see LICENSE.txt)
+License: Apache License 2.0
 https://github.com/MicroHealthLLC/tuerillm

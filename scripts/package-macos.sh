@@ -10,7 +10,7 @@ lipo'd arm64+x86_64 binary):
   - tuerillm-macos-<arch>                      standalone binary
   - tuerillm-<ver>-macos-<arch>.tar.gz         binary + completions + docs
   - TueriLLM-<ver>-macos-<arch>.pkg            installer (/usr/local/bin/tuerillm + /Applications/TueriLLM.app)
-  - TueriLLM-<ver>-macos-<arch>.dmg            disk image: installer pkg + TueriLLM.app + README
+  - TueriLLM-<ver>-macos-<arch>.dmg            drag-to-Applications disk image (self-contained TueriLLM.app)
   - SHA256SUMS.txt
 
 Options:
@@ -243,9 +243,9 @@ echo "==> Building tarball: ${TARBALL_NAME}"
 COPYFILE_DISABLE=1 tar -czf "${TARBALL_PATH}" -C "${WORK_DIR}/tar" "${TAR_ROOT}"
 
 # ---------------------------------------------------------------------------
-# 3. TueriLLM.app launcher (opens Terminal running `tuerillm`)
+# 3. Self-contained TueriLLM.app (bundles signed universal binary + HIG icon)
 # ---------------------------------------------------------------------------
-echo "==> Building TueriLLM.app launcher"
+echo "==> Building self-contained TueriLLM.app"
 APP_DIR="${WORK_DIR}/app/TueriLLM.app"
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 subst "${PKG_SRC}/app/Info.plist.in" "${APP_DIR}/Contents/Info.plist"
@@ -253,32 +253,114 @@ plutil -lint "${APP_DIR}/Contents/Info.plist"
 printf 'APPL????' > "${APP_DIR}/Contents/PkgInfo"
 install -m 0755 "${PKG_SRC}/app/TueriLLM" "${APP_DIR}/Contents/MacOS/TueriLLM"
 install -m 0755 "${PKG_SRC}/app/tuerillm.command" "${APP_DIR}/Contents/Resources/tuerillm.command"
+# Bundle the signed binary inside Contents/Resources so drag-to-Applications works standalone.
+install -m 0755 "${SIGNED_BIN}" "${APP_DIR}/Contents/Resources/tuerillm"
+codesign_path "${APP_DIR}/Contents/Resources/tuerillm"
 
-# Best-effort icon from packaging/tuerillm.svg (Quick Look renders SVG; skipped if unavailable).
-ICON_SRC="${REPO_ROOT}/packaging/tuerillm.svg"
+# Render proper Apple HIG rounded-squircle .icns (824x824 centered inside 1024x1024
+# transparent RGBA canvas with subtle drop shadow — zero qlmanage white-box artifacts).
+ICON_SRC="${PKG_SRC}/tuerillm-icon.jpg"
+if [[ ! -f "${ICON_SRC}" ]]; then
+    echo "error: icon source missing: ${ICON_SRC}" >&2
+    exit 1
+fi
 ICON_WORK="${WORK_DIR}/icon"
 mkdir -p "${ICON_WORK}"
-if perl -e 'alarm 60; exec @ARGV' qlmanage -t -s 1024 -o "${ICON_WORK}" "${ICON_SRC}" >/dev/null 2>&1 \
-    && [[ -s "${ICON_WORK}/tuerillm.svg.png" ]]; then
-    ICONSET="${ICON_WORK}/TueriLLM.iconset"
-    mkdir -p "${ICONSET}"
-    icon_ok="true"
-    for size in 16 32 128 256 512; do
-        sips -z "${size}" "${size}" "${ICON_WORK}/tuerillm.svg.png" \
-            --out "${ICONSET}/icon_${size}x${size}.png" >/dev/null || icon_ok="false"
-        sips -z "$((size * 2))" "$((size * 2))" "${ICON_WORK}/tuerillm.svg.png" \
-            --out "${ICONSET}/icon_${size}x${size}@2x.png" >/dev/null || icon_ok="false"
-    done
-    if [[ "${icon_ok}" == "true" ]] \
-        && iconutil -c icns -o "${APP_DIR}/Contents/Resources/TueriLLM.icns" "${ICONSET}"; then
-        echo "    app icon generated"
-    else
-        echo "    warning: icon conversion failed; app will use the generic icon" >&2
-        rm -f "${APP_DIR}/Contents/Resources/TueriLLM.icns"
-    fi
-else
-    echo "    warning: could not render ${ICON_SRC}; app will use the generic icon" >&2
+SQUIRCLE_PNG="${ICON_WORK}/TueriLLM-1024.png"
+
+swift - "${ICON_SRC}" "${SQUIRCLE_PNG}" <<'SWIFT'
+import AppKit
+import Foundation
+
+let srcPath = CommandLine.arguments[1]
+let dstPath = CommandLine.arguments[2]
+
+guard let srcImage = NSImage(contentsOfFile: srcPath),
+      let srcRep = NSBitmapImageRep(data: srcImage.tiffRepresentation!) else {
+    fputs("error: failed to load icon source\n", stderr)
+    exit(1)
+}
+
+let canvas: CGFloat = 1024
+let inset: CGFloat = 100 // Apple HIG: 824x824 icon centered in 1024x1024
+let iconRect = NSRect(x: inset, y: inset, width: canvas - 2 * inset, height: canvas - 2 * inset)
+let radius: CGFloat = iconRect.width * 0.2237
+
+guard let rep = NSBitmapImageRep(
+    bitmapDataPlanes: nil,
+    pixelsWide: Int(canvas),
+    pixelsHigh: Int(canvas),
+    bitsPerSample: 8,
+    samplesPerPixel: 4,
+    hasAlpha: true,
+    isPlanar: false,
+    colorSpaceName: .deviceRGB,
+    bytesPerRow: 0,
+    bitsPerPixel: 0
+) else {
+    fputs("error: failed to create bitmap context\n", stderr)
+    exit(1)
+}
+rep.size = NSSize(width: canvas, height: canvas)
+
+NSGraphicsContext.saveGraphicsState()
+NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+let ctx = NSGraphicsContext.current!.cgContext
+ctx.setAllowsAntialiasing(true)
+ctx.setShouldAntialias(true)
+ctx.interpolationQuality = .high
+ctx.clear(NSRect(x: 0, y: 0, width: canvas, height: canvas))
+
+// Subtle soft macOS icon shadow
+let shadow = NSShadow()
+shadow.shadowOffset = NSSize(width: 0, height: -12)
+shadow.shadowBlurRadius = 24
+shadow.shadowColor = NSColor(calibratedWhite: 0.0, alpha: 0.36)
+
+let shape = NSBezierPath(roundedRect: iconRect, xRadius: radius, yRadius: radius)
+NSGraphicsContext.saveGraphicsState()
+shadow.set()
+NSColor(calibratedRed: 0.04, green: 0.08, blue: 0.16, alpha: 1.0).setFill()
+shape.fill()
+NSGraphicsContext.restoreGraphicsState()
+
+// Clip full-bleed artwork cleanly inside the squircle
+NSGraphicsContext.saveGraphicsState()
+shape.addClip()
+srcRep.draw(in: iconRect)
+NSGraphicsContext.restoreGraphicsState()
+
+// Subtle 1.5px inner rim highlight for crisp dark-mode / Liquid Glass edge definition
+let rimRect = iconRect.insetBy(dx: 0.75, dy: 0.75)
+let rim = NSBezierPath(roundedRect: rimRect, xRadius: radius - 0.75, yRadius: radius - 0.75)
+rim.lineWidth = 1.5
+NSColor(calibratedWhite: 1.0, alpha: 0.18).setStroke()
+rim.stroke()
+
+NSGraphicsContext.restoreGraphicsState()
+
+guard let png = rep.representation(using: .png, properties: [:]) else {
+    fputs("error: failed to encode PNG\n", stderr)
+    exit(1)
+}
+try png.write(to: URL(fileURLWithPath: dstPath))
+SWIFT
+
+ICONSET="${ICON_WORK}/TueriLLM.iconset"
+mkdir -p "${ICONSET}"
+for size in 16 32 128 256 512; do
+    sips -z "${size}" "${size}" "${SQUIRCLE_PNG}" \
+        --out "${ICONSET}/icon_${size}x${size}.png" >/dev/null
+    sips -z "$((size * 2))" "$((size * 2))" "${SQUIRCLE_PNG}" \
+        --out "${ICONSET}/icon_${size}x${size}@2x.png" >/dev/null
+done
+ICNS_PATH="${APP_DIR}/Contents/Resources/TueriLLM.icns"
+iconutil -c icns -o "${ICNS_PATH}" "${ICONSET}"
+if [[ ! -s "${ICNS_PATH}" ]]; then
+    echo "error: failed to generate ${ICNS_PATH}" >&2
+    exit 1
 fi
+echo "    app icon generated ($(du -h "${ICNS_PATH}" | cut -f1))"
 
 codesign_path "${APP_DIR}"
 
@@ -356,36 +438,130 @@ if [[ "${NOTARIZE}" == "true" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 5. Disk image
+# 5. Styled drag-to-Applications disk image (self-contained TueriLLM.app)
 # ---------------------------------------------------------------------------
-echo "==> Building disk image: ${DMG_NAME}"
+echo "==> Building drag-to-Applications disk image: ${DMG_NAME}"
+VOL_NAME="TueriLLM"
 DMG_STAGE="${WORK_DIR}/dmg"
-mkdir -p "${DMG_STAGE}"
-cp -p "${PKG_PATH}" "${DMG_STAGE}/Install TueriLLM.pkg"
+mkdir -p "${DMG_STAGE}/.background"
 ditto "${APP_DIR}" "${DMG_STAGE}/TueriLLM.app"
 ln -s /Applications "${DMG_STAGE}/Applications"
-subst "${PKG_SRC}/dmg/README.txt" "${DMG_STAGE}/README.txt"
-install -m 0644 "${REPO_ROOT}/LICENSE" "${DMG_STAGE}/LICENSE.txt"
 
-rm -f "${DMG_PATH}"
-# hdiutil occasionally fails with "Resource busy" on CI runners; retry a few times.
+# Custom mounted-volume icon matching TueriLLM.app
+cp "${ICNS_PATH}" "${DMG_STAGE}/.VolumeIcon.icns"
+
+# Build Retina multi-resolution background TIFF (660x440 @1x + 1320x880 @2x, exact 3:2 match)
+BG_SRC="${PKG_SRC}/dmg/background.jpg"
+if [[ ! -f "${BG_SRC}" ]]; then
+    echo "error: DMG background missing: ${BG_SRC}" >&2
+    exit 1
+fi
+BG_1X="${WORK_DIR}/dmg-bg-1x.png"
+BG_2X="${WORK_DIR}/dmg-bg-2x.png"
+sips -s format png -z 440 660 "${BG_SRC}" --out "${BG_1X}" >/dev/null
+sips -s format png -z 880 1320 "${BG_SRC}" --out "${BG_2X}" >/dev/null
+tiffutil -cathidpicheck "${BG_1X}" "${BG_2X}" -out "${DMG_STAGE}/.background/background.tiff" >/dev/null
+
+# Stage into a writable UDRW DMG so Finder can persist exact icon positions & background (.DS_Store)
+RW_DMG="${WORK_DIR}/tuerillm-rw.dmg"
+rm -f "${RW_DMG}" "${DMG_PATH}"
+# Size generously: staged contents + 32 MiB headroom for HFS+ metadata/.DS_Store.
+STAGED_MB="$(du -sm "${DMG_STAGE}" | awk '{print $1}')"
+DMG_MB=$((STAGED_MB + 32))
 for attempt in 1 2 3 4 5; do
     if hdiutil create \
-        -volname "TueriLLM ${VERSION}" \
+        -volname "${VOL_NAME}" \
         -srcfolder "${DMG_STAGE}" \
         -fs HFS+ \
-        -format UDZO \
-        -imagekey zlib-level=9 \
+        -fsargs "-c c=64,a=16,e=16" \
+        -size "${DMG_MB}m" \
+        -format UDRW \
         -ov \
-        "${DMG_PATH}"; then
+        "${RW_DMG}"; then
         break
     fi
     if [[ "${attempt}" -eq 5 ]]; then
-        echo "error: hdiutil create failed after ${attempt} attempts" >&2
+        echo "error: hdiutil create (UDRW) failed after ${attempt} attempts" >&2
         exit 1
     fi
     echo "    hdiutil create failed (attempt ${attempt}); retrying in 10s" >&2
     sleep 10
+done
+
+DMG_MNT="${WORK_DIR}/dmg-mnt"
+mkdir -p "${DMG_MNT}"
+hdiutil attach -readwrite -noverify -noautoopen -mountpoint "${DMG_MNT}" "${RW_DMG}"
+
+# Enable custom volume icon bit (SetFile lives in Xcode CLT; non-fatal if absent)
+if command -v SetFile >/dev/null 2>&1; then
+    SetFile -c icnC "${DMG_MNT}/.VolumeIcon.icns" || true
+    SetFile -a C "${DMG_MNT}" || true
+elif [[ -x /usr/bin/SetFile ]]; then
+    /usr/bin/SetFile -c icnC "${DMG_MNT}/.VolumeIcon.icns" || true
+    /usr/bin/SetFile -a C "${DMG_MNT}" || true
+fi
+
+# Style the Finder window (clean 660x440 icon view, zero chrome, TueriLLM.app -> Applications)
+if perl -e 'alarm 90; exec @ARGV' osascript - "${VOL_NAME}" <<'APPLESCRIPT'
+on run argv
+    set volName to item 1 of argv
+    tell application "Finder"
+        tell disk volName
+            open
+            set current view of container window to icon view
+            set toolbar visible of container window to false
+            set statusbar visible of container window to false
+            set bounds of container window to {200, 120, 860, 560}
+            set theViewOptions to the icon view options of container window
+            set arrangement of theViewOptions to not arranged
+            set icon size of theViewOptions to 128
+            set text size of theViewOptions to 13
+            set background picture of theViewOptions to file ".background:background.tiff"
+            set position of item "TueriLLM.app" of container window to {165, 215}
+            set position of item "Applications" of container window to {495, 215}
+            close
+            open
+            update without registering applications
+            delay 2
+            close
+        end tell
+    end tell
+end run
+APPLESCRIPT
+then
+    echo "    Finder DMG layout applied"
+else
+    echo "    warning: Finder AppleScript styling failed or timed out (headless CI?); continuing with clean DMG" >&2
+fi
+
+# Keep .background / .VolumeIcon.icns / .fseventsd hidden and flush metadata
+chflags hidden "${DMG_MNT}/.background" "${DMG_MNT}/.VolumeIcon.icns" 2>/dev/null || true
+chmod -Rf go-w "${DMG_MNT}" 2>/dev/null || true
+sync
+for attempt in 1 2 3 4 5; do
+    if hdiutil detach "${DMG_MNT}"; then
+        break
+    fi
+    if [[ "${attempt}" -eq 5 ]]; then
+        hdiutil detach "${DMG_MNT}" -force
+        break
+    fi
+    sleep 3
+done
+
+# Convert to compressed read-only UDZO DMG
+for attempt in 1 2 3 4 5; do
+    if hdiutil convert "${RW_DMG}" \
+        -format UDZO \
+        -imagekey zlib-level=9 \
+        -o "${DMG_PATH}"; then
+        break
+    fi
+    if [[ "${attempt}" -eq 5 ]]; then
+        echo "error: hdiutil convert (UDZO) failed after ${attempt} attempts" >&2
+        exit 1
+    fi
+    sleep 5
 done
 
 if [[ "${APP_IDENTITY}" != "-" ]]; then
