@@ -133,7 +133,13 @@ pub struct WgpuAdapterInfo {
 
 impl WgpuAdapterInfo {
     /// True when this adapter is a real GPU/iGPU (not a software CPU rasterizer such as llvmpipe).
+    ///
+    /// Set `TLLM_WGPU_ALLOW_SOFTWARE=1` to also accept software rasterizers (development / CI
+    /// validation of the WGSL kernels on machines without a GPU).
     pub fn is_hardware_gpu(&self) -> bool {
+        if std::env::var_os("TLLM_WGPU_ALLOW_SOFTWARE").is_some_and(|v| v != "0") {
+            return true;
+        }
         if self.device_type == WgpuDeviceKind::Cpu {
             return false;
         }
@@ -374,8 +380,12 @@ fn adapter_to_info(index: usize, adapter: &wgpu::Adapter) -> WgpuAdapterInfo {
     let vendor = GpuVendor::classify(raw.vendor, &raw.name);
     let backend = WgpuBackendKind::from(raw.backend);
     let device_type = WgpuDeviceKind::from(raw.device_type);
-    let (estimated_vram_bytes, unified_memory) =
+    let (mut estimated_vram_bytes, unified_memory) =
         estimate_vram_bytes(vendor, &raw.name, device_type, limits.max_buffer_size);
+    // Development override (e.g. to exercise full GPU placement on a software rasterizer).
+    if let Some(gib) = std::env::var("TLLM_WGPU_VRAM_GIB").ok().and_then(|v| v.parse::<u64>().ok()) {
+        estimated_vram_bytes = gib << 30;
+    }
     let estimated_bandwidth_gbs = estimate_bandwidth_gbs(vendor, &raw.name, device_type);
 
     WgpuAdapterInfo {
@@ -697,9 +707,12 @@ mod tests {
         ];
         assert_eq!(select_best_adapter(&list, None), Some(2));
         assert_eq!(select_best_adapter(&list, Some(1)), Some(1));
-        // Software rasterizer is never selected even if preferred.
-        assert!(!list[0].is_hardware_gpu());
-        assert_eq!(select_best_adapter(&list, Some(0)), Some(2));
+        // Software rasterizer is never selected even if preferred (unless a developer opted in via
+        // `TLLM_WGPU_ALLOW_SOFTWARE`, which this assertion must not depend on).
+        if std::env::var_os("TLLM_WGPU_ALLOW_SOFTWARE").is_none() {
+            assert!(!list[0].is_hardware_gpu());
+            assert_eq!(select_best_adapter(&list, Some(0)), Some(2));
+        }
     }
 
     #[test]

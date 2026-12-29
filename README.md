@@ -109,7 +109,7 @@ tuerillm serve --mode desktop qwen4-35b-a3b
 | 1 | `lfm2.5-8b-a1b` | **LFM2.5-8B-A1B** | LocalMaxxer | 8B (1B active) | 4 GiB | 8 GiB | `5.2–8.5 GiB` (`Q4_K_M`, `UD-Q4_K_XL`, `Q8_0`) — ~150 tok/s entry tier |
 | 2 | `inkling-2-mini` | **Inkling 2 Mini** | Strata + Colibri | Mini MoE (2.5B) | 4 GiB | 12 GiB | `10.5–19.4 GiB` (`SQ-10/15/20`, GSQ-RCO `IQ3_S`, `UD-Q4_K_XL`) |
 | 3 | `qwen4-35b-a3b` | **Qwen4-35B-A3B** | Strata + LocalMaxxer + Colibri | 35B (3B active) | 6 GiB | 16 GiB | `11.5–28.1 GiB` (`Compact`/`Balanced`/`Ultra`, `UD-IQ3/IQ4/Q4_K_XL`) — ~100 tok/s flagship |
-| 4 | `muse-glimmer-1.5-30b` | **Meta Muse-Glimmer 1.5 30B** | Strata | 30B MoE (3B) | 6 GiB | 16 GiB | `10.2–34.0 GiB` (GSQ-RCO `IQ2/IQ3`, `UD-Q4_K_XL`, `Q8_0`) + DFlash-2 & Vision |
+| 4 | `muse-glimmer-1.5-30b` | **Meta Muse-Glimmer 1.5 30B** | Strata | 28B dense | 6 GiB | 16 GiB | `10.2–34.0 GiB` (GSQ-RCO `IQ2/IQ3`, `UD-Q4_K_XL`, `Q8_0`) + DFlash-2 & Vision |
 | 5 | `qwen3.6-35b-a3b` | **Qwen3.6-35B-A3B** | Strata + Colibri | 35B (3B active) | 8 GiB | 16 GiB | `21.5–37.5 GiB` (`UD-Q4_K_XL`, `UD-Q6_K_XL`, `Q8_0`) |
 | 6 | `ornith-1.5-35b-a3b` | **Ornith-1.5-35B-A3B** | Strata | 35B (3B active) | 8 GiB | 16 GiB | `21.0–37.0 GiB` (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`) |
 | 7 | `qwen3.8-flash-next` | **Qwen3.8-Flash-Next (+ Coder)** | Strata + Colibri | Flash-Next MoE (4B) | 8 GiB | 16 GiB | `29.6–54.8 GiB` (GSQ-RCO `Coder-IQ1_M`/`Q2_0`/`IQ2_XS`/`IQ3_*`, Gyro, `UD-Q4_K_XL`) |

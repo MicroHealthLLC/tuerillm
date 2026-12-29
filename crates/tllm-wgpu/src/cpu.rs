@@ -16,6 +16,9 @@ use tllm_core::kv::SeqId;
 use tllm_core::ops::{dequant_gguf_row, rms_norm, silu, softcap, squared_relu_clamped};
 use tllm_gguf::{GgmlType, Gguf};
 
+mod decode_api;
+pub(crate) use decode_api::DecodeDesc;
+
 pub use crate::config::{
     is_supported_architecture, ActKind, DesktopModelConfig, Family, MoeGating, NormKind, RopeKind,
 };
@@ -265,7 +268,7 @@ pub fn plan_tiered_placement(
     let mut summary = Vec::with_capacity(g.tensors.len());
 
     // Separate non-MoE-expert tensors from 3D routed expert banks (`*_exps.weight`).
-    let mut regular: Vec<(u8, usize, String, u64, GgmlType)> = Vec::new();
+    let mut regular: Vec<(u8, usize, String, u64, GgmlType, bool)> = Vec::new();
     let mut moe_layers: HashMap<usize, Vec<(String, u64, usize, GgmlType)>> = HashMap::new();
 
     for t in &g.tensors {
@@ -277,16 +280,22 @@ pub fn plan_tiered_placement(
         } else {
             let prio = tensor_priority(&t.name);
             let layer = parse_block_index(&t.name).unwrap_or(usize::MAX);
-            regular.push((prio, layer, t.name.clone(), bytes, t.ty));
+            // A 2-D weight larger than the storage-binding limit is uploaded as row chunks
+            // (`backend::CHUNK_ROW_ALIGN` rows each) as long as one such chunk fits.
+            let chunkable =
+                t.dims.len() == 2 && (t.ty.bytes_for(t.dims[0]) as u64).saturating_mul(256) <= max_single_gpu_buffer;
+            regular.push((prio, layer, t.name.clone(), bytes, t.ty, chunkable));
         }
     }
 
     // Sort by (priority, layer_index, name) so hot layers & shared structures always win VRAM.
     regular.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
 
-    for (prio, _layer, name, bytes, ty) in regular {
-        let gpu_eligible =
-            budget.vram_bytes > 0 && bytes <= max_single_gpu_buffer && crate::shaders::has_wgsl_matvec(ty) && prio <= 2; // Keep token embeddings in RAM/mmap unless small; hot matmuls get VRAM first.
+    for (prio, _layer, name, bytes, ty, chunkable) in regular {
+        let gpu_eligible = budget.vram_bytes > 0
+            && (bytes <= max_single_gpu_buffer || chunkable)
+            && crate::shaders::has_wgsl_matvec(ty)
+            && prio <= 2; // Keep token embeddings in RAM/mmap unless small; hot matmuls get VRAM first.
         let tier = if gpu_eligible && vram_used.saturating_add(bytes) <= budget.vram_bytes {
             vram_used += bytes;
             Tier::GpuVram
@@ -496,7 +505,7 @@ pub(crate) trait ComputeAccel {
     }
 }
 
-struct CpuOnlyAccel;
+pub(crate) struct CpuOnlyAccel;
 impl ComputeAccel for CpuOnlyAccel {}
 
 /// 2D GGUF weight stored either in owned host RAM or borrowed zero-copy from the `Gguf` mmap.
@@ -653,6 +662,7 @@ impl HostExpertBank {
     }
 }
 
+#[allow(dead_code)]
 /// Fast SIMD-friendly single-row dot product for common GGUF types, with universal fallback via `dequant_gguf_row`.
 #[inline]
 fn dot_gguf_row(ty: GgmlType, row_bytes: &[u8], x: &[f32], scratch: &mut [f32]) -> Result<f32> {
@@ -707,7 +717,14 @@ fn dot_gguf_row(ty: GgmlType, row_bytes: &[u8], x: &[f32], scratch: &mut [f32]) 
     }
 }
 
-/// Multi-threaded pure-Rust matrix multiply `out[r, o] = dot(w[o, :], x[r, :])` using `std::thread::scope`.
+/// Multi-threaded pure-Rust matrix multiply `out[r, o] = dot(w[o, :], x[r, :])`.
+///
+/// Work is split into small groups of output rows that are pulled dynamically from the shared
+/// [`crate::pool`] (no per-call thread spawns, balanced across heterogeneous cores). Each weight
+/// row is read from memory **once** and applied to every prompt row, and `Q4_K` / `Q5_K` / `Q6_K` /
+/// `Q8_0` use the fused integer kernels in [`crate::qdot`] (activation quantized once to `Q8_K` /
+/// `Q8_0`, exactly like llama.cpp). Other quant types dequantize one weight row to `f32` once per
+/// row group and reuse it for all activation rows.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn matmul_cpu_mt(
     ty: GgmlType,
@@ -719,53 +736,64 @@ pub(crate) fn matmul_cpu_mt(
     n_rows: usize,
     n_threads: usize,
 ) -> Result<Vec<f32>> {
+    use crate::pool::{global_pool, SyncMutPtr};
     let mut out = vec![0.0f32; n_rows * n_out];
-    let threads = n_threads.max(1).min(n_out.max(1));
-    // Avoid thread-spawn overhead on tiny matrices.
-    if threads == 1 || n_out * n_in < 16_384 {
-        let mut scratch = vec![0.0f32; n_in];
-        for r in 0..n_rows {
-            let xr = &x[r * n_in..(r + 1) * n_in];
-            let or = &mut out[r * n_out..(r + 1) * n_out];
-            for o in 0..n_out {
-                let wb = &w_bytes[o * row_bytes..(o + 1) * row_bytes];
-                or[o] = dot_gguf_row(ty, wb, xr, &mut scratch)?;
-            }
-        }
+    if n_rows == 0 || n_out == 0 {
         return Ok(out);
     }
-
-    // Parallelize output rows per token row (or split across n_out chunks for single-row decode).
-    let chunk_out = n_out.div_ceil(threads);
-    let mut err: Option<anyhow::Error> = None;
-    for r in 0..n_rows {
-        let xr = &x[r * n_in..(r + 1) * n_in];
-        let or = &mut out[r * n_out..(r + 1) * n_out];
-        let results: Vec<Result<()>> = std::thread::scope(|s| {
-            let mut handles = Vec::new();
-            for (ci, out_chunk) in or.chunks_mut(chunk_out).enumerate() {
-                let o_start = ci * chunk_out;
-                handles.push(s.spawn(move || -> Result<()> {
-                    let mut scratch = vec![0.0f32; n_in];
-                    for (local_o, dst) in out_chunk.iter_mut().enumerate() {
-                        let o = o_start + local_o;
-                        let wb = &w_bytes[o * row_bytes..(o + 1) * row_bytes];
-                        *dst = dot_gguf_row(ty, wb, xr, &mut scratch)?;
+    if w_bytes.len() < n_out * row_bytes {
+        bail!("weight buffer too small: {} < {}", w_bytes.len(), n_out * row_bytes);
+    }
+    let fused = crate::qdot::has_fused_kernel(ty, n_in);
+    let acts = fused.then(|| crate::qdot::QuantActs::new(ty, x, n_in, n_rows));
+    // Group size: a few weight rows per task keeps tasks ~50-100 us while staying L1/L2 resident.
+    let group = if n_in * n_out >= (1 << 24) { 8 } else { 4 }.min(n_out);
+    let n_tasks = n_out.div_ceil(group);
+    let optr = SyncMutPtr(out.as_mut_ptr());
+    let err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let body = |task: usize| {
+        let o0 = task * group;
+        let o1 = (o0 + group).min(n_out);
+        let mut scratch: Vec<f32> = if acts.is_some() { Vec::new() } else { vec![0.0f32; n_in] };
+        for o in o0..o1 {
+            let wb = &w_bytes[o * row_bytes..(o + 1) * row_bytes];
+            if let Some(a) = &acts {
+                for r in 0..n_rows {
+                    // SAFETY: each `(r, o)` cell is written by exactly one task (`o` ranges are disjoint).
+                    unsafe { *optr.ptr().add(r * n_out + o) = a.dot(ty, wb, r) };
+                }
+            } else {
+                if let Err(e) = dequant_gguf_row(ty, wb, &mut scratch) {
+                    *err.lock().unwrap() = Some(e);
+                    return;
+                }
+                for r in 0..n_rows {
+                    let xr = &x[r * n_in..(r + 1) * n_in];
+                    let mut acc = [0.0f32; 8];
+                    let (sc, xc) = (scratch.as_chunks::<8>(), xr.as_chunks::<8>());
+                    for (s8, x8) in sc.0.iter().zip(xc.0) {
+                        for k in 0..8 {
+                            acc[k] += s8[k] * x8[k];
+                        }
                     }
-                    Ok(())
-                }));
-            }
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("worker panicked")))).collect()
-        });
-        for res in results {
-            if let Err(e) = res {
-                err = Some(e);
-                break;
+                    let mut tail = 0.0f32;
+                    for (s, xv) in sc.1.iter().zip(xc.1) {
+                        tail += s * xv;
+                    }
+                    let v = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7])) + tail;
+                    // SAFETY: as above.
+                    unsafe { *optr.ptr().add(r * n_out + o) = v };
+                }
             }
         }
-        if let Some(e) = err {
-            return Err(e);
-        }
+    };
+    if n_threads <= 1 || n_tasks == 1 || n_in * n_out < 16_384 {
+        (0..n_tasks).for_each(body);
+    } else {
+        global_pool().run(n_tasks, body);
+    }
+    if let Some(e) = err.into_inner().unwrap() {
+        return Err(e);
     }
     Ok(out)
 }
@@ -2073,27 +2101,35 @@ impl CpuGgufBackend {
                     let v_hist = &cache.v[il];
                     let window = if swa && self.cfg.sliding_window > 0 { Some(self.cfg.sliding_window) } else { None };
                     let mut attn_out = vec![0.0f32; t_n * q_dim];
-
-                    for ti in 0..t_n {
-                        let abs_pos = it.start_pos + ti;
-                        let k_start = window.map_or(0, |w| abs_pos.saturating_sub(w.saturating_sub(1)));
-                        let k_end = abs_pos + 1;
-                        let span = k_end - k_start;
-                        let mut scores = vec![0.0f32; span];
-
-                        for qh in 0..n_qh {
+                    {
+                        // One pool task per (token, query head); each writes its own `hd` slice.
+                        let out_ptr = crate::pool::SyncMutPtr(attn_out.as_mut_ptr());
+                        let (attn_scale, attn_softcap, start_pos) =
+                            (self.cfg.attn_scale, self.cfg.attn_softcap, it.start_pos);
+                        let q_ref = &q;
+                        let task = |idx: usize| {
+                            let (ti, qh) = (idx / n_qh, idx % n_qh);
+                            let abs_pos = start_pos + ti;
+                            let k_start = window.map_or(0, |w| abs_pos.saturating_sub(w.saturating_sub(1)));
+                            let k_end = abs_pos + 1;
+                            let span = k_end - k_start;
                             let kvh = (qh / gqa_group).min(n_kvh - 1);
-                            let q_vec = &q[(ti * n_qh + qh) * hd..(ti * n_qh + qh + 1) * hd];
+                            let q_vec = &q_ref[(ti * n_qh + qh) * hd..(ti * n_qh + qh + 1) * hd];
+                            let mut scores = vec![0.0f32; span];
                             let mut max_s = f32::NEG_INFINITY;
                             for (si, kp) in (k_start..k_end).enumerate() {
                                 let k_vec = &k_hist[(kp * n_kvh + kvh) * hd..(kp * n_kvh + kvh + 1) * hd];
-                                let mut dot = 0.0f32;
-                                for d in 0..hd {
-                                    dot += q_vec[d] * k_vec[d];
+                                let mut acc = [0.0f32; 8];
+                                for (qc, kc) in q_vec.as_chunks::<8>().0.iter().zip(k_vec.as_chunks::<8>().0) {
+                                    for l in 0..8 {
+                                        acc[l] += qc[l] * kc[l];
+                                    }
                                 }
-                                let mut sc = dot * self.cfg.attn_scale;
-                                if self.cfg.attn_softcap > 0.0 {
-                                    sc = self.cfg.attn_softcap * (sc / self.cfg.attn_softcap).tanh();
+                                let dot =
+                                    ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+                                let mut sc = dot * attn_scale;
+                                if attn_softcap > 0.0 {
+                                    sc = attn_softcap * (sc / attn_softcap).tanh();
                                 }
                                 scores[si] = sc;
                                 if sc > max_s {
@@ -2106,7 +2142,8 @@ impl CpuGgufBackend {
                                 sum_exp += *s;
                             }
                             let inv = 1.0 / sum_exp.max(1e-12);
-                            let dst = &mut attn_out[(ti * n_qh + qh) * hd..(ti * n_qh + qh + 1) * hd];
+                            // SAFETY: tasks write disjoint `hd`-sized slices of `attn_out`.
+                            let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.ptr().add(idx * hd), hd) };
                             for (si, kp) in (k_start..k_end).enumerate() {
                                 let p = scores[si] * inv;
                                 let v_vec = &v_hist[(kp * n_kvh + kvh) * hd..(kp * n_kvh + kvh + 1) * hd];
@@ -2114,6 +2151,12 @@ impl CpuGgufBackend {
                                     dst[d] += p * v_vec[d];
                                 }
                             }
+                        };
+                        let n_tasks = t_n * n_qh;
+                        if n_tasks * hd * (it.start_pos + t_n) < 200_000 {
+                            (0..n_tasks).for_each(task);
+                        } else {
+                            crate::pool::global_pool().run(n_tasks, task);
                         }
                     }
 
@@ -3497,143 +3540,145 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// Synthetic Muse-Glimmer GGUF (sandwich norms, gated attention, SWA/NoPE pattern) for tests.
+    pub(crate) fn build_synthetic_glimmer_gguf(
+        is_swa: Vec<bool>,
+        rope_base: f64,
+        post_scale: f32,
+    ) -> std::path::PathBuf {
+        let hidden = 16usize;
+        let n_ff = 24usize;
+        let vocab = 12usize;
+        let n_q_heads = 2usize;
+        let n_kv_heads = 1usize;
+        let head_dim = 8usize;
+        let q_dim = n_q_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+        let n_layers = is_swa.len();
+        let pat = |len: usize, seed: f32| -> Vec<f32> {
+            (0..len).map(|i| (((i as f32 + seed) * 0.23).sin()) * 0.3).collect()
+        };
+        let ones_h = vec![1.0f32; hidden];
+        let post_w = vec![post_scale; hidden];
+
+        let mut b = Builder::new()
+            .kv("general.architecture", Value::String("muse-glimmer".into()))
+            .kv("muse-glimmer.block_count", Value::U32(n_layers as u32))
+            .kv("muse-glimmer.embedding_length", Value::U32(hidden as u32))
+            .kv("muse-glimmer.attention.head_count", Value::U32(n_q_heads as u32))
+            .kv("muse-glimmer.attention.head_count_kv", Value::U32(n_kv_heads as u32))
+            .kv("muse-glimmer.attention.key_length", Value::U32(head_dim as u32))
+            .kv("muse-glimmer.feed_forward_length", Value::U32(n_ff as u32))
+            .kv("muse-glimmer.vocab_size", Value::U32(vocab as u32))
+            .kv("muse-glimmer.context_length", Value::U32(64))
+            .kv("muse-glimmer.attention.sliding_window", Value::U32(2))
+            .kv(
+                "muse-glimmer.attention.sliding_window_pattern",
+                Value::Array(is_swa.iter().map(|&v| Value::Bool(v)).collect()),
+            )
+            .kv("muse-glimmer.rope.freq_base", Value::F32(rope_base as f32))
+            .kv("muse-glimmer.attention.layer_norm_rms_epsilon", Value::F32(1e-5))
+            .kv("muse-glimmer.logit_scale", Value::F32(0.5))
+            .kv("muse-glimmer.final_logit_softcapping", Value::F32(20.0))
+            .tensor(
+                "token_embd.weight",
+                &[hidden as u64, vocab as u64],
+                GgmlType::F32,
+                f32_bytes(&pat(hidden * vocab, 1.0)),
+            );
+        for il in 0..n_layers {
+            let p = format!("blk.{il}");
+            let s = (il + 1) as f32 * 5.0;
+            b = b
+                .tensor(&format!("{p}.attn_norm.weight"), &[hidden as u64], GgmlType::F32, f32_bytes(&ones_h))
+                .tensor(
+                    &format!("{p}.attn_q.weight"),
+                    &[hidden as u64, q_dim as u64],
+                    GgmlType::F32,
+                    f32_bytes(&pat(hidden * q_dim, s + 1.0)),
+                )
+                .tensor(
+                    &format!("{p}.attn_k.weight"),
+                    &[hidden as u64, kv_dim as u64],
+                    GgmlType::F32,
+                    f32_bytes(&pat(hidden * kv_dim, s + 2.0)),
+                )
+                .tensor(
+                    &format!("{p}.attn_v.weight"),
+                    &[hidden as u64, kv_dim as u64],
+                    GgmlType::F32,
+                    f32_bytes(&pat(hidden * kv_dim, s + 3.0)),
+                )
+                .tensor(
+                    &format!("{p}.attn_gate.weight"),
+                    &[hidden as u64, q_dim as u64],
+                    GgmlType::F32,
+                    f32_bytes(&pat(hidden * q_dim, s + 4.0)),
+                )
+                .tensor(
+                    &format!("{p}.attn_output.weight"),
+                    &[q_dim as u64, hidden as u64],
+                    GgmlType::F32,
+                    f32_bytes(&pat(q_dim * hidden, s + 5.0)),
+                )
+                .tensor(
+                    &format!("{p}.attn_q_norm.weight"),
+                    &[head_dim as u64],
+                    GgmlType::F32,
+                    f32_bytes(&vec![1.0; head_dim]),
+                )
+                .tensor(
+                    &format!("{p}.attn_k_norm.weight"),
+                    &[head_dim as u64],
+                    GgmlType::F32,
+                    f32_bytes(&vec![1.0; head_dim]),
+                )
+                .tensor(&format!("{p}.post_attention_norm.weight"), &[hidden as u64], GgmlType::F32, f32_bytes(&post_w))
+                .tensor(&format!("{p}.ffn_norm.weight"), &[hidden as u64], GgmlType::F32, f32_bytes(&ones_h))
+                .tensor(
+                    &format!("{p}.ffn_gate.weight"),
+                    &[hidden as u64, n_ff as u64],
+                    GgmlType::F32,
+                    f32_bytes(&pat(hidden * n_ff, s + 6.0)),
+                )
+                .tensor(
+                    &format!("{p}.ffn_up.weight"),
+                    &[hidden as u64, n_ff as u64],
+                    GgmlType::F32,
+                    f32_bytes(&pat(hidden * n_ff, s + 7.0)),
+                )
+                .tensor(
+                    &format!("{p}.ffn_down.weight"),
+                    &[n_ff as u64, hidden as u64],
+                    GgmlType::F32,
+                    f32_bytes(&pat(n_ff * hidden, s + 8.0)),
+                )
+                .tensor(&format!("{p}.post_ffw_norm.weight"), &[hidden as u64], GgmlType::F32, f32_bytes(&post_w));
+        }
+        let bytes = b
+            .tensor("output_norm.weight", &[hidden as u64], GgmlType::F32, f32_bytes(&ones_h))
+            .tensor(
+                "output.weight",
+                &[hidden as u64, vocab as u64],
+                GgmlType::F32,
+                f32_bytes(&pat(hidden * vocab, 99.0)),
+            )
+            .build();
+        let dir = std::env::temp_dir().join(format!(
+            "tllm-wgpu-glimmer-{}-{}-{}",
+            n_layers,
+            rope_base as u64,
+            (post_scale * 100.0) as u32
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("glimmer.gguf");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
     #[test]
     fn synthetic_muse_glimmer_sandwich_norm_and_nope_global_layer() {
-        let build_glimmer = |is_swa: Vec<bool>, rope_base: f64, post_scale: f32| -> std::path::PathBuf {
-            let hidden = 16usize;
-            let n_ff = 24usize;
-            let vocab = 12usize;
-            let n_q_heads = 2usize;
-            let n_kv_heads = 1usize;
-            let head_dim = 8usize;
-            let q_dim = n_q_heads * head_dim;
-            let kv_dim = n_kv_heads * head_dim;
-            let n_layers = is_swa.len();
-            let pat = |len: usize, seed: f32| -> Vec<f32> {
-                (0..len).map(|i| (((i as f32 + seed) * 0.23).sin()) * 0.3).collect()
-            };
-            let ones_h = vec![1.0f32; hidden];
-            let post_w = vec![post_scale; hidden];
-
-            let mut b = Builder::new()
-                .kv("general.architecture", Value::String("muse-glimmer".into()))
-                .kv("muse-glimmer.block_count", Value::U32(n_layers as u32))
-                .kv("muse-glimmer.embedding_length", Value::U32(hidden as u32))
-                .kv("muse-glimmer.attention.head_count", Value::U32(n_q_heads as u32))
-                .kv("muse-glimmer.attention.head_count_kv", Value::U32(n_kv_heads as u32))
-                .kv("muse-glimmer.attention.key_length", Value::U32(head_dim as u32))
-                .kv("muse-glimmer.feed_forward_length", Value::U32(n_ff as u32))
-                .kv("muse-glimmer.vocab_size", Value::U32(vocab as u32))
-                .kv("muse-glimmer.context_length", Value::U32(64))
-                .kv("muse-glimmer.attention.sliding_window", Value::U32(2))
-                .kv(
-                    "muse-glimmer.attention.sliding_window_pattern",
-                    Value::Array(is_swa.iter().map(|&v| Value::Bool(v)).collect()),
-                )
-                .kv("muse-glimmer.rope.freq_base", Value::F32(rope_base as f32))
-                .kv("muse-glimmer.attention.layer_norm_rms_epsilon", Value::F32(1e-5))
-                .kv("muse-glimmer.logit_scale", Value::F32(0.5))
-                .kv("muse-glimmer.final_logit_softcapping", Value::F32(20.0))
-                .tensor(
-                    "token_embd.weight",
-                    &[hidden as u64, vocab as u64],
-                    GgmlType::F32,
-                    f32_bytes(&pat(hidden * vocab, 1.0)),
-                );
-            for il in 0..n_layers {
-                let p = format!("blk.{il}");
-                let s = (il + 1) as f32 * 5.0;
-                b = b
-                    .tensor(&format!("{p}.attn_norm.weight"), &[hidden as u64], GgmlType::F32, f32_bytes(&ones_h))
-                    .tensor(
-                        &format!("{p}.attn_q.weight"),
-                        &[hidden as u64, q_dim as u64],
-                        GgmlType::F32,
-                        f32_bytes(&pat(hidden * q_dim, s + 1.0)),
-                    )
-                    .tensor(
-                        &format!("{p}.attn_k.weight"),
-                        &[hidden as u64, kv_dim as u64],
-                        GgmlType::F32,
-                        f32_bytes(&pat(hidden * kv_dim, s + 2.0)),
-                    )
-                    .tensor(
-                        &format!("{p}.attn_v.weight"),
-                        &[hidden as u64, kv_dim as u64],
-                        GgmlType::F32,
-                        f32_bytes(&pat(hidden * kv_dim, s + 3.0)),
-                    )
-                    .tensor(
-                        &format!("{p}.attn_gate.weight"),
-                        &[hidden as u64, q_dim as u64],
-                        GgmlType::F32,
-                        f32_bytes(&pat(hidden * q_dim, s + 4.0)),
-                    )
-                    .tensor(
-                        &format!("{p}.attn_output.weight"),
-                        &[q_dim as u64, hidden as u64],
-                        GgmlType::F32,
-                        f32_bytes(&pat(q_dim * hidden, s + 5.0)),
-                    )
-                    .tensor(
-                        &format!("{p}.attn_q_norm.weight"),
-                        &[head_dim as u64],
-                        GgmlType::F32,
-                        f32_bytes(&vec![1.0; head_dim]),
-                    )
-                    .tensor(
-                        &format!("{p}.attn_k_norm.weight"),
-                        &[head_dim as u64],
-                        GgmlType::F32,
-                        f32_bytes(&vec![1.0; head_dim]),
-                    )
-                    .tensor(
-                        &format!("{p}.post_attention_norm.weight"),
-                        &[hidden as u64],
-                        GgmlType::F32,
-                        f32_bytes(&post_w),
-                    )
-                    .tensor(&format!("{p}.ffn_norm.weight"), &[hidden as u64], GgmlType::F32, f32_bytes(&ones_h))
-                    .tensor(
-                        &format!("{p}.ffn_gate.weight"),
-                        &[hidden as u64, n_ff as u64],
-                        GgmlType::F32,
-                        f32_bytes(&pat(hidden * n_ff, s + 6.0)),
-                    )
-                    .tensor(
-                        &format!("{p}.ffn_up.weight"),
-                        &[hidden as u64, n_ff as u64],
-                        GgmlType::F32,
-                        f32_bytes(&pat(hidden * n_ff, s + 7.0)),
-                    )
-                    .tensor(
-                        &format!("{p}.ffn_down.weight"),
-                        &[n_ff as u64, hidden as u64],
-                        GgmlType::F32,
-                        f32_bytes(&pat(n_ff * hidden, s + 8.0)),
-                    )
-                    .tensor(&format!("{p}.post_ffw_norm.weight"), &[hidden as u64], GgmlType::F32, f32_bytes(&post_w));
-            }
-            let bytes = b
-                .tensor("output_norm.weight", &[hidden as u64], GgmlType::F32, f32_bytes(&ones_h))
-                .tensor(
-                    "output.weight",
-                    &[hidden as u64, vocab as u64],
-                    GgmlType::F32,
-                    f32_bytes(&pat(hidden * vocab, 99.0)),
-                )
-                .build();
-            let dir = std::env::temp_dir().join(format!(
-                "tllm-wgpu-glimmer-{}-{}-{}",
-                n_layers,
-                rope_base as u64,
-                (post_scale * 100.0) as u32
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("glimmer.gguf");
-            std::fs::write(&path, bytes).unwrap();
-            path
-        };
+        let build_glimmer = build_synthetic_glimmer_gguf;
 
         // 1. Global-only layer (`is_swa = [false]`) MUST be NoPE: changing rope_base gives exact same logits!
         let p_nope_a = build_glimmer(vec![false], 10_000.0, 1.0);

@@ -8,6 +8,9 @@ pub mod backend;
 pub mod config;
 pub mod cpu;
 pub mod device;
+pub(crate) mod gpu_decode;
+pub mod pool;
+pub mod qdot;
 pub mod shaders;
 
 use std::path::Path;

@@ -703,8 +703,17 @@ fn main(
 }
 "#;
 
-/// Packed GGUF `Q4_K` matrix-vector / small-batch matmul directly on raw 144-byte super-blocks
+/// Activation rows handled per workgroup by the Q4_K matmul kernel.
+pub const Q4K_ROWS_PER_WG: u32 = 4;
+
+/// Packed GGUF `Q4_K` matrix-vector / batched matmul directly on raw 144-byte super-blocks
 /// (`f16 d`, `f16 dmin`, `scales[12]`, `qs[128]` -> 256 weights). Exact match to `tllm_core::ops::dequant_q4_k`.
+///
+/// Layout of the work: one workgroup (64 threads) per output row and per group of up to
+/// [`Q4K_ROWS_PER_WG`] activation rows, so each packed weight word is fetched **once** and applied to
+/// all rows of the group (prefill streams the weights `n_rows / 4` times instead of `n_rows` times).
+/// Threads split a row into 32-value sub-blocks (`superblock * 8 + j`) and read the weights as aligned
+/// `u32` words and the activations as `vec4<f32>` (the previous kernel issued one `u32` load per byte).
 pub const MATVEC_Q4_K_WGSL: &str = r#"
 struct Params {
     n_in: u32,
@@ -714,34 +723,15 @@ struct Params {
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> x4: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> w_u32: array<u32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 
-var<workgroup> smem: array<f32, 64>;
+var<workgroup> smem: array<vec4<f32>, 64>;
 
-fn load_u8(byte_off: u32) -> u32 {
-    let word = w_u32[byte_off >> 2u];
-    return (word >> ((byte_off & 3u) * 8u)) & 0xffu;
-}
-
-fn load_u16(byte_off: u32) -> u32 {
-    return load_u8(byte_off) | (load_u8(byte_off + 1u) << 8u);
-}
-
-fn get_scale_min_k4(j: u32, sc_off: u32) -> vec2<u32> {
-    if (j < 4u) {
-        let sc = load_u8(sc_off + j) & 63u;
-        let mn = load_u8(sc_off + j + 4u) & 63u;
-        return vec2<u32>(sc, mn);
-    } else {
-        let q_j4 = load_u8(sc_off + j + 4u);
-        let q_jm4 = load_u8(sc_off + j - 4u);
-        let q_j = load_u8(sc_off + j);
-        let sc = (q_j4 & 0x0fu) | ((q_jm4 >> 6u) << 4u);
-        let mn = (q_j4 >> 4u) | ((q_j >> 6u) << 4u);
-        return vec2<u32>(sc, mn);
-    }
+fn sc_byte(k: u32, s0: u32, s1: u32, s2: u32) -> u32 {
+    let w = select(select(s2, s1, k < 8u), s0, k < 4u);
+    return (w >> ((k & 3u) * 8u)) & 0xffu;
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -750,50 +740,79 @@ fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
     let o = wg.y * params.out_tile_x + wg.x;
-    let r = wg.z;
-    if (o >= params.n_out || r >= params.n_rows) {
+    let r0 = wg.z * 4u;
+    if (o >= params.n_out || r0 >= params.n_rows) {
         return;
     }
+    let nr = min(4u, params.n_rows - r0);
     let tid = lid.x;
-    let n_in = params.n_in;
-    let n_sb = n_in / 256u;
-    let row_bytes = n_sb * 144u;
-    let row_base = o * row_bytes;
-    let x_base = r * n_in;
+    let n_sb = params.n_in / 256u;
+    let row_w = o * n_sb * 36u;
+    let xs4 = params.n_in / 4u;
+    let total = n_sb * 8u;
 
-    var acc: f32 = 0.0;
-    var sb: u32 = tid;
-    while (sb < n_sb) {
-        let b_off = row_base + sb * 144u;
-        let d = unpack2x16float(load_u16(b_off)).x;
-        let dmin = unpack2x16float(load_u16(b_off + 2u)).x;
-        let sc_off = b_off + 4u;
-        let qs_off = b_off + 16u;
-        let x_sb = x_base + sb * 256u;
-
-        for (var chunk: u32 = 0u; chunk < 4u; chunk = chunk + 1u) {
-            let sm1 = get_scale_min_k4(2u * chunk, sc_off);
-            let sm2 = get_scale_min_k4(2u * chunk + 1u, sc_off);
-            let d1 = d * f32(sm1.x);
-            let min1 = dmin * f32(sm1.y);
-            let d2 = d * f32(sm2.x);
-            let min2 = dmin * f32(sm2.y);
-
-            let q_chunk = qs_off + chunk * 32u;
-            let x_chunk = x_sb + chunk * 64u;
-            for (var l: u32 = 0u; l < 32u; l = l + 1u) {
-                let qb = load_u8(q_chunk + l);
-                let w0 = d1 * f32(qb & 0x0fu) - min1;
-                let w1 = d2 * f32(qb >> 4u) - min2;
-                acc = acc + x[x_chunk + l] * w0 + x[x_chunk + 32u + l] * w1;
+    var acc = vec4<f32>(0.0);
+    var item = tid;
+    while (item < total) {
+        let sb = item >> 3u;
+        let j = item & 7u;
+        let c = j >> 1u;
+        let hi = j & 1u;
+        let bw = row_w + sb * 36u;
+        let dd = unpack2x16float(w_u32[bw]);
+        let s0 = w_u32[bw + 1u];
+        let s1 = w_u32[bw + 2u];
+        let s2 = w_u32[bw + 3u];
+        var sc: u32;
+        var mn: u32;
+        if (j < 4u) {
+            sc = sc_byte(j, s0, s1, s2) & 63u;
+            mn = sc_byte(j + 4u, s0, s1, s2) & 63u;
+        } else {
+            let q_j4 = sc_byte(j + 4u, s0, s1, s2);
+            let q_jm4 = sc_byte(j - 4u, s0, s1, s2);
+            let q_j = sc_byte(j, s0, s1, s2);
+            sc = (q_j4 & 0x0fu) | ((q_jm4 >> 6u) << 4u);
+            mn = (q_j4 >> 4u) | ((q_j >> 6u) << 4u);
+        }
+        let qbase = bw + 4u + c * 8u;
+        let xi0 = (sb * 256u + c * 64u + hi * 32u) / 4u;
+        var dq = vec4<f32>(0.0);
+        var sx = vec4<f32>(0.0);
+        for (var i: u32 = 0u; i < 8u; i = i + 1u) {
+            let wv = w_u32[qbase + i];
+            let nib = select(wv, wv >> 4u, hi == 1u) & 0x0f0f0f0fu;
+            let qv = vec4<f32>(
+                f32(nib & 0xffu),
+                f32((nib >> 8u) & 0xffu),
+                f32((nib >> 16u) & 0xffu),
+                f32(nib >> 24u),
+            );
+            let xv0 = x4[r0 * xs4 + xi0 + i];
+            dq.x = dq.x + dot(qv, xv0);
+            sx.x = sx.x + dot(xv0, vec4<f32>(1.0));
+            if (nr > 1u) {
+                let xv1 = x4[(r0 + 1u) * xs4 + xi0 + i];
+                dq.y = dq.y + dot(qv, xv1);
+                sx.y = sx.y + dot(xv1, vec4<f32>(1.0));
+            }
+            if (nr > 2u) {
+                let xv2 = x4[(r0 + 2u) * xs4 + xi0 + i];
+                dq.z = dq.z + dot(qv, xv2);
+                sx.z = sx.z + dot(xv2, vec4<f32>(1.0));
+            }
+            if (nr > 3u) {
+                let xv3 = x4[(r0 + 3u) * xs4 + xi0 + i];
+                dq.w = dq.w + dot(qv, xv3);
+                sx.w = sx.w + dot(xv3, vec4<f32>(1.0));
             }
         }
-        sb = sb + 64u;
+        acc = acc + (dd.x * f32(sc)) * dq - (dd.y * f32(mn)) * sx;
+        item = item + 64u;
     }
 
     smem[tid] = acc;
     workgroupBarrier();
-
     var s: u32 = 32u;
     while (s > 0u) {
         if (tid < s) {
@@ -803,7 +822,11 @@ fn main(
         s = s >> 1u;
     }
     if (tid == 0u) {
-        out[r * params.n_out + o] = smem[0];
+        let r = smem[0];
+        out[r0 * params.n_out + o] = r.x;
+        if (nr > 1u) { out[(r0 + 1u) * params.n_out + o] = r.y; }
+        if (nr > 2u) { out[(r0 + 2u) * params.n_out + o] = r.z; }
+        if (nr > 3u) { out[(r0 + 3u) * params.n_out + o] = r.w; }
     }
 }
 "#;
@@ -1460,70 +1483,70 @@ pub(crate) fn tiled_workgroups(total: u32, max_wg: u32) -> (u32, u32) {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct RmsNormParams {
-    n_rows: u32,
-    dim: u32,
-    eps: f32,
-    wg_x: u32,
+pub(crate) struct RmsNormParams {
+    pub(crate) n_rows: u32,
+    pub(crate) dim: u32,
+    pub(crate) eps: f32,
+    pub(crate) wg_x: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct MatvecParams {
-    n_in: u32,
-    n_out: u32,
-    n_rows: u32,
-    out_tile_x: u32,
+pub(crate) struct MatvecParams {
+    pub(crate) n_in: u32,
+    pub(crate) n_out: u32,
+    pub(crate) n_rows: u32,
+    pub(crate) out_tile_x: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct ElemParams {
-    len: u32,
-    wg_x: u32,
-    _p1: u32,
-    _p2: u32,
+pub(crate) struct ElemParams {
+    pub(crate) len: u32,
+    pub(crate) wg_x: u32,
+    pub(crate) _p1: u32,
+    pub(crate) _p2: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct RopeParams {
-    n_tokens: u32,
-    n_heads: u32,
-    head_dim: u32,
-    rope_dim: u32,
-    neox: u32,
-    wg_x: u32,
-    _p1: u32,
-    _p2: u32,
+pub(crate) struct RopeParams {
+    pub(crate) n_tokens: u32,
+    pub(crate) n_heads: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) rope_dim: u32,
+    pub(crate) neox: u32,
+    pub(crate) wg_x: u32,
+    pub(crate) _p1: u32,
+    pub(crate) _p2: u32,
 }
 
 /// Compiled `wgpu` compute pipelines for all core WGSL kernels.
 pub struct WgpuComputePipelines {
-    rms_norm: wgpu::ComputePipeline,
-    matvec_f32: wgpu::ComputePipeline,
-    matvec_f16: wgpu::ComputePipeline,
-    matvec_bf16: wgpu::ComputePipeline,
-    matvec_q4_0: wgpu::ComputePipeline,
-    matvec_q4_1: wgpu::ComputePipeline,
-    matvec_q5_0: wgpu::ComputePipeline,
-    matvec_q5_1: wgpu::ComputePipeline,
-    matvec_q8_0: wgpu::ComputePipeline,
-    matvec_q4_k: wgpu::ComputePipeline,
-    matvec_q5_k: wgpu::ComputePipeline,
-    matvec_q6_k: wgpu::ComputePipeline,
-    matvec_iq4_nl: wgpu::ComputePipeline,
-    matvec_iq4_xs: wgpu::ComputePipeline,
-    matvec_mxfp4: wgpu::ComputePipeline,
-    silu_mul: wgpu::ComputePipeline,
-    gelu_mul: wgpu::ComputePipeline,
-    rope: wgpu::ComputePipeline,
+    pub(crate) rms_norm: wgpu::ComputePipeline,
+    pub(crate) matvec_f32: wgpu::ComputePipeline,
+    pub(crate) matvec_f16: wgpu::ComputePipeline,
+    pub(crate) matvec_bf16: wgpu::ComputePipeline,
+    pub(crate) matvec_q4_0: wgpu::ComputePipeline,
+    pub(crate) matvec_q4_1: wgpu::ComputePipeline,
+    pub(crate) matvec_q5_0: wgpu::ComputePipeline,
+    pub(crate) matvec_q5_1: wgpu::ComputePipeline,
+    pub(crate) matvec_q8_0: wgpu::ComputePipeline,
+    pub(crate) matvec_q4_k: wgpu::ComputePipeline,
+    pub(crate) matvec_q5_k: wgpu::ComputePipeline,
+    pub(crate) matvec_q6_k: wgpu::ComputePipeline,
+    pub(crate) matvec_iq4_nl: wgpu::ComputePipeline,
+    pub(crate) matvec_iq4_xs: wgpu::ComputePipeline,
+    pub(crate) matvec_mxfp4: wgpu::ComputePipeline,
+    pub(crate) silu_mul: wgpu::ComputePipeline,
+    pub(crate) gelu_mul: wgpu::ComputePipeline,
+    pub(crate) rope: wgpu::ComputePipeline,
     /// Shared 4-binding layout: `(uniform, storage read, storage read, storage read_write)`.
-    layout_ro_ro_rw: wgpu::BindGroupLayout,
+    pub(crate) layout_ro_ro_rw: wgpu::BindGroupLayout,
     /// RoPE 4-binding layout: `(uniform, storage read_write, storage read, storage read)`.
-    layout_rw_ro_ro: wgpu::BindGroupLayout,
+    pub(crate) layout_rw_ro_ro: wgpu::BindGroupLayout,
     /// Maximum workgroups per dispatch dimension (clamped to `<= 65535`).
-    max_workgroups_per_dim: u32,
+    pub(crate) max_workgroups_per_dim: u32,
 }
 
 impl WgpuComputePipelines {
@@ -1615,6 +1638,7 @@ impl WgpuComputePipelines {
         n_in: usize,
         n_out: usize,
         n_rows: usize,
+        rows_per_wg: u32,
     ) -> Result<Vec<f32>> {
         let (gx, gy) = tiled_workgroups(n_out as u32, self.max_workgroups_per_dim);
         let params = MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: n_rows as u32, out_tile_x: gx };
@@ -1652,9 +1676,32 @@ impl WgpuComputePipelines {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(gx, gy, n_rows as u32);
+            pass.dispatch_workgroups(gx, gy, (n_rows as u32).div_ceil(rows_per_wg));
         }
         readback_f32(device, queue, enc, &out_buf, n_rows * n_out)
+    }
+
+    /// Pipeline and activation-rows-per-workgroup of the packed matmul kernel for `ty`.
+    pub(crate) fn matvec_pipeline(&self, ty: tllm_gguf::GgmlType) -> Option<(&wgpu::ComputePipeline, u32)> {
+        use tllm_gguf::GgmlType as T;
+        let p = match ty {
+            T::F32 => &self.matvec_f32,
+            T::F16 => &self.matvec_f16,
+            T::BF16 => &self.matvec_bf16,
+            T::Q4_0 => &self.matvec_q4_0,
+            T::Q4_1 => &self.matvec_q4_1,
+            T::Q5_0 => &self.matvec_q5_0,
+            T::Q5_1 => &self.matvec_q5_1,
+            T::Q8_0 => &self.matvec_q8_0,
+            T::Q4K => return Some((&self.matvec_q4_k, Q4K_ROWS_PER_WG)),
+            T::Q5K => &self.matvec_q5_k,
+            T::Q6K => &self.matvec_q6_k,
+            T::IQ4NL => &self.matvec_iq4_nl,
+            T::IQ4XS => &self.matvec_iq4_xs,
+            T::MXFP4 => &self.matvec_mxfp4,
+            _ => return None,
+        };
+        Some((p, 1))
     }
 
     /// Execute a GPU matmul against a pre-uploaded packed weight buffer.
@@ -1675,32 +1722,28 @@ impl WgpuComputePipelines {
         if n_out == 0 || n_rows == 0 {
             return Ok(vec![]);
         }
-        let pipeline = match ty {
-            tllm_gguf::GgmlType::F32 => &self.matvec_f32,
-            tllm_gguf::GgmlType::F16 => &self.matvec_f16,
-            tllm_gguf::GgmlType::BF16 => &self.matvec_bf16,
-            tllm_gguf::GgmlType::Q4_0 => &self.matvec_q4_0,
-            tllm_gguf::GgmlType::Q4_1 => &self.matvec_q4_1,
-            tllm_gguf::GgmlType::Q5_0 => &self.matvec_q5_0,
-            tllm_gguf::GgmlType::Q5_1 => &self.matvec_q5_1,
-            tllm_gguf::GgmlType::Q8_0 => &self.matvec_q8_0,
-            tllm_gguf::GgmlType::Q4K => &self.matvec_q4_k,
-            tllm_gguf::GgmlType::Q5K => &self.matvec_q5_k,
-            tllm_gguf::GgmlType::Q6K => &self.matvec_q6_k,
-            tllm_gguf::GgmlType::IQ4NL => &self.matvec_iq4_nl,
-            tllm_gguf::GgmlType::IQ4XS => &self.matvec_iq4_xs,
-            tllm_gguf::GgmlType::MXFP4 => &self.matvec_mxfp4,
-            other => anyhow::bail!("no WGSL matvec kernel for {:?}", other),
+        let Some((pipeline, rows_per_wg)) = self.matvec_pipeline(ty) else {
+            anyhow::bail!("no WGSL matvec kernel for {:?}", ty);
         };
         let row_chunk = self.max_workgroups_per_dim as usize;
         if n_rows <= row_chunk {
-            return self.dispatch_matvec_chunk(device, queue, pipeline, w_buf, x, n_in, n_out, n_rows);
+            return self.dispatch_matvec_chunk(device, queue, pipeline, w_buf, x, n_in, n_out, n_rows, rows_per_wg);
         }
         let mut out = Vec::with_capacity(n_rows * n_out);
         for row_start in (0..n_rows).step_by(row_chunk) {
             let chunk_rows = (n_rows - row_start).min(row_chunk);
             let x_slice = &x[row_start * n_in..(row_start + chunk_rows) * n_in];
-            let part = self.dispatch_matvec_chunk(device, queue, pipeline, w_buf, x_slice, n_in, n_out, chunk_rows)?;
+            let part = self.dispatch_matvec_chunk(
+                device,
+                queue,
+                pipeline,
+                w_buf,
+                x_slice,
+                n_in,
+                n_out,
+                chunk_rows,
+                rows_per_wg,
+            )?;
             out.extend_from_slice(&part);
         }
         Ok(out)
@@ -2283,6 +2326,42 @@ mod tests {
     }
 
     /// Reference bit-exact test for the 8 new quant fixture decoders even on headless CI hosts.
+    /// The batched Q4_K kernel (4 activation rows per workgroup) must match `dequant -> f32 dot`
+    /// for every row count, including partial row groups.
+    #[test]
+    fn q4k_batched_kernel_matches_cpu_for_any_row_count() {
+        use crate::qdot::test_util::{random_blocks, rnd};
+        let Ok((_info, device, queue)) = crate::device::open_device(None) else {
+            return;
+        };
+        let pipes = WgpuComputePipelines::compile(&device);
+        let mut seed = 7u64;
+        let (n_in, n_out) = (1024usize, 37usize);
+        let mut w = Vec::new();
+        for _ in 0..n_out {
+            w.extend_from_slice(&random_blocks(GgmlType::Q4K, n_in, &mut seed));
+        }
+        let buf = upload_packed_weight(&device, "q4k_batched", &w);
+        let row_bytes = n_in / 256 * 144;
+        for n_rows in [1usize, 2, 3, 4, 5, 9] {
+            let x: Vec<f32> = (0..n_rows * n_in).map(|_| rnd(&mut seed) * 2.0).collect();
+            let gpu = pipes.matmul_packed(&device, &queue, GgmlType::Q4K, &buf, &x, n_in, n_out, n_rows).unwrap();
+            assert_eq!(gpu.len(), n_rows * n_out);
+            let mut deq = vec![0.0f32; n_in];
+            for o in 0..n_out {
+                tllm_core::ops::dequant_gguf_row(GgmlType::Q4K, &w[o * row_bytes..(o + 1) * row_bytes], &mut deq)
+                    .unwrap();
+                for r in 0..n_rows {
+                    let xr = &x[r * n_in..(r + 1) * n_in];
+                    let cpu: f32 = deq.iter().zip(xr).map(|(a, b)| a * b).sum();
+                    let scale: f32 = deq.iter().zip(xr).map(|(a, b)| (a * b).abs()).sum();
+                    let g = gpu[r * n_out + o];
+                    assert!((g - cpu).abs() <= 1e-4 * scale.max(1.0), "rows={n_rows} r={r} o={o}: gpu={g} cpu={cpu}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn new_quant_fixtures_decode_cleanly_via_dequant_gguf_row() {
         let n_in = 256usize;
