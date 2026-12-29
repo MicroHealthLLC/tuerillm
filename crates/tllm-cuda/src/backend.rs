@@ -295,7 +295,7 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
         Arch::NemotronH => {
             let cfg = crate::nemotron_h::NhConfig::from_gguf(req.gguf)?;
             if req.cuda_graphs {
-                tracing::info!("Nemotron-H: CUDA-graph decode capture is not implemented yet; running eagerly");
+                tracing::info!("Nemotron-H: CUDA-graph decode replay enabled (TLLM_NH_GRAPH=0 disables)");
             }
             if req.gpus.len() > 1 {
                 tracing::warn!(

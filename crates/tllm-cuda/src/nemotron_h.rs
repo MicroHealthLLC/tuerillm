@@ -26,7 +26,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{
+    sys, CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
+};
 use cudarc::nvrtc::Ptx;
 use tllm_core::engine::{Backend, BackendInfo, ForwardItem, StepLogits};
 use tllm_core::gpu::ComputeCap;
@@ -242,6 +244,10 @@ impl NhConfig {
             self.n_state
         );
         ensure!(self.d_inner().is_multiple_of(self.groups), "d_inner not divisible by groups");
+        ensure!(
+            self.d_inner().is_multiple_of(4) && (self.conv_dim() * (self.conv_k - 1)).is_multiple_of(4),
+            "SSM kernels need 16-byte aligned rows (d_inner and conv state multiples of 4)"
+        );
         if self.kinds.contains(&NhKind::Attn) {
             ensure!(self.n_q > 0 && self.n_kv > 0 && self.n_q.is_multiple_of(self.n_kv), "bad attention heads");
         }
@@ -710,6 +716,49 @@ struct Pending {
     block_table: Vec<u32>,
 }
 
+/// A captured pure-decode layer loop (`n_items` single-token rows) with its persistent batch tables
+/// and output hidden-state buffer (all device addresses are baked into the graph).
+struct DecGraph {
+    batch: Batch,
+    x: CudaSlice<f32>,
+    graph: SendGraph,
+}
+
+struct SendGraph(CudaGraph);
+// SAFETY: a graph exec is launched only from the thread that owns the backend (`&self` methods run
+// on the engine worker thread) after binding the stream's context to it.
+unsafe impl Send for SendGraph {}
+
+enum GraphSlot {
+    Warmed,
+    Captured(Box<DecGraph>),
+    Disabled,
+}
+
+/// `TLLM_NH_GRAPH=0` disables CUDA-graph replay of the pure-decode layer loop.
+fn nh_graph_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_NH_GRAPH").map_or(true, |v| v != "0"))
+}
+
+/// Host-side per-step tables, uploaded into a fresh [`Batch`] or refilled into a captured one.
+struct HostTables {
+    ids: Vec<u32>,
+    slots: Vec<u32>,
+    item_start: Vec<u32>,
+    item_len: Vec<u32>,
+    seq_lens: Vec<u32>,
+    btables: Vec<u32>,
+    conv_ptrs: Vec<u64>,
+    ssm_ptrs: Vec<u64>,
+    ch_item: Vec<u32>,
+    ch_t0: Vec<u32>,
+    ch_row0: Vec<u32>,
+    ch_len: Vec<u32>,
+    first_chunk: Vec<u32>,
+    n_chunks_item: Vec<u32>,
+}
+
 struct Batch {
     m: usize,
     n_items: usize,
@@ -771,6 +820,7 @@ pub struct NemotronHBackend {
     pending: HashMap<SeqId, Pending>,
     pool: RefCell<HashMap<usize, Vec<CudaSlice<f32>>>>,
     rows_cap: Cell<usize>,
+    dec_graphs: RefCell<HashMap<(usize, usize), GraphSlot>>,
     max_rows: usize,
     top_ids: RefCell<CudaSlice<u32>>,
     top_w: RefCell<CudaSlice<f32>>,
@@ -795,8 +845,13 @@ impl NemotronHBackend {
 
     fn load_src(src: Src, cfg: NhConfig, opts: NhLoadOpts) -> Result<Self> {
         let ctx = CudaContext::new(opts.ordinal).context("create CUDA context")?;
-        let k = Kernels::load(&ctx)?;
-        let s = ctx.default_stream();
+        // Everything runs on one stream; without cross-stream event tracking the decode loop is capturable.
+        // SAFETY: no buffer is shared between streams (all allocation and launches use `s` below).
+        unsafe { ctx.disable_event_tracking() };
+        let mut k = Kernels::load(&ctx)?;
+        // A dedicated stream (the legacy default stream cannot be captured into a CUDA graph).
+        let s = ctx.new_stream()?;
+        k.set_stream(s.clone());
         let nk = NhKernels::load(&s)?;
         let gm = GroupedMoe::for_stream(&s)?;
         let h = cfg.hidden;
@@ -937,6 +992,7 @@ impl NemotronHBackend {
             pending: HashMap::new(),
             pool: RefCell::new(HashMap::new()),
             rows_cap: Cell::new(0),
+            dec_graphs: RefCell::new(HashMap::new()),
             max_rows,
         })
     }
@@ -945,6 +1001,7 @@ impl NemotronHBackend {
 
     fn ensure_rows(&self, m: usize) {
         if m > self.rows_cap.get() {
+            self.dec_graphs.borrow_mut().clear();
             self.pool.borrow_mut().clear();
             self.rows_cap.set(m.max(64).next_power_of_two());
         }
@@ -1481,7 +1538,10 @@ impl NemotronHBackend {
         let cfg = &self.cfg;
         let m: usize = items.iter().map(|it| it.tokens.len()).sum();
         let n_items = items.len();
-        let max_blocks = items.iter().map(|it| it.block_table.len()).max().unwrap_or(1).max(1);
+        let mut max_blocks = items.iter().map(|it| it.block_table.len()).max().unwrap_or(1).max(1);
+        if items.iter().all(|it| it.tokens.len() == 1) {
+            max_blocks = max_blocks.next_power_of_two();
+        }
         let (mut ids, mut slots) = (vec![], vec![]);
         let (mut item_start, mut item_len, mut seq_lens) = (vec![], vec![], vec![]);
         let mut btables = vec![0u32; n_items * max_blocks];
@@ -1537,33 +1597,126 @@ impl NemotronHBackend {
                 *self.ssd_d.borrow_mut() = self.s.alloc_zeros::<f32>(n_chunks * cfg.m_heads)?;
             }
         }
-        let s = &self.s;
-        let b = Batch {
-            m,
-            n_items,
-            all_decode: items.iter().all(|it| it.tokens.len() == 1),
-            item_start: s.clone_htod(&item_start)?,
-            item_len: s.clone_htod(&item_len)?,
-            n_chunks,
-            chunk_item: s.clone_htod(&ch_item)?,
-            chunk_t0: s.clone_htod(&ch_t0)?,
-            chunk_row0: s.clone_htod(&ch_row0)?,
-            chunk_len: s.clone_htod(&ch_len)?,
-            item_first_chunk: s.clone_htod(&first_chunk)?,
-            item_n_chunks: s.clone_htod(&n_chunks_item)?,
-            chunked_ssm,
-            conv_ptrs: s.clone_htod(&conv_ptrs)?,
-            ssm_ptrs: s.clone_htod(&ssm_ptrs)?,
-            slots: s.clone_htod(&slots)?,
-            btables: s.clone_htod(&btables)?,
-            seq_lens: s.clone_htod(&seq_lens)?,
-            max_blocks,
-            ids: s.clone_htod(&ids)?,
-            start_pos: items.iter().map(|it| it.start_pos).collect(),
-            lens: items.iter().map(|it| it.tokens.len()).collect(),
-            tables: items.iter().map(|it| it.block_table.clone()).collect(),
+        let host = HostTables {
+            ids,
+            slots,
+            item_start,
+            item_len,
+            seq_lens,
+            btables,
+            conv_ptrs,
+            ssm_ptrs,
+            ch_item,
+            ch_t0,
+            ch_row0,
+            ch_len,
+            first_chunk,
+            n_chunks_item,
         };
-        let x = self.run_layers(&b)?;
+        let starts: Vec<usize> = items.iter().map(|it| it.start_pos).collect();
+        let lens: Vec<usize> = items.iter().map(|it| it.tokens.len()).collect();
+        let tables: Vec<Vec<u32>> = items.iter().map(|it| it.block_table.clone()).collect();
+        let all_decode = lens.iter().all(|&l| l == 1);
+        let s = &self.s;
+        let mk = |h: &HostTables| -> Result<Batch> {
+            Ok(Batch {
+                m,
+                n_items,
+                all_decode,
+                item_start: s.clone_htod(&h.item_start)?,
+                item_len: s.clone_htod(&h.item_len)?,
+                n_chunks,
+                chunk_item: s.clone_htod(&h.ch_item)?,
+                chunk_t0: s.clone_htod(&h.ch_t0)?,
+                chunk_row0: s.clone_htod(&h.ch_row0)?,
+                chunk_len: s.clone_htod(&h.ch_len)?,
+                item_first_chunk: s.clone_htod(&h.first_chunk)?,
+                item_n_chunks: s.clone_htod(&h.n_chunks_item)?,
+                chunked_ssm,
+                conv_ptrs: s.clone_htod(&h.conv_ptrs)?,
+                ssm_ptrs: s.clone_htod(&h.ssm_ptrs)?,
+                slots: s.clone_htod(&h.slots)?,
+                btables: s.clone_htod(&h.btables)?,
+                seq_lens: s.clone_htod(&h.seq_lens)?,
+                max_blocks,
+                ids: s.clone_htod(&h.ids)?,
+                start_pos: starts.clone(),
+                lens: lens.clone(),
+                tables: tables.clone(),
+            })
+        };
+        let gkey = (all_decode && nh_graph_enabled() && !nh_profile() && !chunked_ssm).then_some((n_items, max_blocks));
+        let mut dg: Option<Box<DecGraph>> = None;
+        let mut x_eager: Option<CudaSlice<f32>> = None;
+        match gkey {
+            None => {
+                let b = mk(&host)?;
+                x_eager = Some(self.run_layers(&b)?);
+            }
+            Some(key) => {
+                let slot = self.dec_graphs.borrow_mut().remove(&key);
+                match slot {
+                    Some(GraphSlot::Captured(mut d)) => {
+                        let h = &host;
+                        s.memcpy_htod(&h.item_start, &mut d.batch.item_start)?;
+                        s.memcpy_htod(&h.item_len, &mut d.batch.item_len)?;
+                        s.memcpy_htod(&h.ch_item, &mut d.batch.chunk_item)?;
+                        s.memcpy_htod(&h.ch_t0, &mut d.batch.chunk_t0)?;
+                        s.memcpy_htod(&h.ch_row0, &mut d.batch.chunk_row0)?;
+                        s.memcpy_htod(&h.ch_len, &mut d.batch.chunk_len)?;
+                        s.memcpy_htod(&h.first_chunk, &mut d.batch.item_first_chunk)?;
+                        s.memcpy_htod(&h.n_chunks_item, &mut d.batch.item_n_chunks)?;
+                        s.memcpy_htod(&h.conv_ptrs, &mut d.batch.conv_ptrs)?;
+                        s.memcpy_htod(&h.ssm_ptrs, &mut d.batch.ssm_ptrs)?;
+                        s.memcpy_htod(&h.slots, &mut d.batch.slots)?;
+                        s.memcpy_htod(&h.btables, &mut d.batch.btables)?;
+                        s.memcpy_htod(&h.seq_lens, &mut d.batch.seq_lens)?;
+                        s.memcpy_htod(&h.ids, &mut d.batch.ids)?;
+                        s.context().bind_to_thread()?;
+                        d.graph.0.launch()?;
+                        dg = Some(d);
+                    }
+                    Some(GraphSlot::Warmed) => {
+                        let b = mk(&host)?;
+                        s.synchronize()?;
+                        s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+                        let rec = self.run_layers(&b);
+                        let cap = s.end_capture(sys::CUgraphInstantiate_flags(0));
+                        match (rec, cap) {
+                            (Ok(xg), Ok(Some(gr))) => {
+                                s.context().bind_to_thread()?;
+                                gr.launch()?;
+                                dg = Some(Box::new(DecGraph { batch: b, x: xg, graph: SendGraph(gr) }));
+                            }
+                            (r, c) => {
+                                tracing::warn!(
+                                    "Nemotron-H decode graph ({}, {}) disabled: {:?} / {:?}",
+                                    key.0,
+                                    key.1,
+                                    r.as_ref().err(),
+                                    c.err()
+                                );
+                                if let Ok(xg) = r {
+                                    self.give(xg);
+                                }
+                                self.dec_graphs.borrow_mut().insert(key, GraphSlot::Disabled);
+                                x_eager = Some(self.run_layers(&b)?);
+                            }
+                        }
+                    }
+                    other => {
+                        let b = mk(&host)?;
+                        x_eager = Some(self.run_layers(&b)?);
+                        self.dec_graphs.borrow_mut().insert(key, other.unwrap_or(GraphSlot::Warmed));
+                    }
+                }
+            }
+        }
+        let x: &CudaSlice<f32> = match (&dg, &x_eager) {
+            (Some(d), _) => &d.x,
+            (_, Some(x)) => x,
+            _ => unreachable!("decode produced no hidden state"),
+        };
         let mut sel = Vec::new();
         let mut sel_greedy = Vec::new();
         let mut row0 = 0usize;
@@ -1591,12 +1744,17 @@ impl NemotronHBackend {
             s.synchronize()?;
             out.resize(items.len(), vec![]);
         } else {
-            let mut rows = self.lm_rows(&x, &sel, &sel_greedy)?.into_iter();
+            let mut rows = self.lm_rows(x, &sel, &sel_greedy)?.into_iter();
             for c in counts {
                 out.push(rows.by_ref().take(c).collect());
             }
         }
-        self.give(x);
+        if let (Some(d), Some(key)) = (dg, gkey) {
+            self.dec_graphs.borrow_mut().insert(key, GraphSlot::Captured(d));
+        }
+        if let Some(x) = x_eager {
+            self.give(x);
+        }
         Ok(out)
     }
 

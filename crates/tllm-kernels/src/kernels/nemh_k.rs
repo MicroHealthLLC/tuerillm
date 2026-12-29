@@ -161,84 +161,39 @@ pub unsafe extern "ptx-kernel" fn nemh_conv_state_f32(
     }
 }
 
-/// `if C < HN { body with i = C }` for one constant index.
-macro_rules! at_i {
-    ($c:expr, $hn:expr, $i:ident, $body:block) => {
-        if $c < $hn {
-            let $i: usize = $c;
+/// 16-byte vector access (state / B / C rows are 16-byte aligned): one `ld.v4` / `st.v4` per 4 floats.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct F4(f32, f32, f32, f32);
+
+macro_rules! at_j {
+    ($c:expr, $hn:expr, $j:ident, $body:block) => {
+        if 4 * $c < $hn {
+            let $j: usize = 4 * $c;
             $body
         }
     };
 }
 
-/// Fully unrolled `for i in 0..HN` (HN <= 64, a const generic): the state array is indexed with
-/// constants only, so it lives in registers instead of local memory.
-macro_rules! unroll_hn {
-    ($hn:expr, $i:ident, $body:block) => {
-        at_i!(0, $hn, $i, $body);
-        at_i!(1, $hn, $i, $body);
-        at_i!(2, $hn, $i, $body);
-        at_i!(3, $hn, $i, $body);
-        at_i!(4, $hn, $i, $body);
-        at_i!(5, $hn, $i, $body);
-        at_i!(6, $hn, $i, $body);
-        at_i!(7, $hn, $i, $body);
-        at_i!(8, $hn, $i, $body);
-        at_i!(9, $hn, $i, $body);
-        at_i!(10, $hn, $i, $body);
-        at_i!(11, $hn, $i, $body);
-        at_i!(12, $hn, $i, $body);
-        at_i!(13, $hn, $i, $body);
-        at_i!(14, $hn, $i, $body);
-        at_i!(15, $hn, $i, $body);
-        at_i!(16, $hn, $i, $body);
-        at_i!(17, $hn, $i, $body);
-        at_i!(18, $hn, $i, $body);
-        at_i!(19, $hn, $i, $body);
-        at_i!(20, $hn, $i, $body);
-        at_i!(21, $hn, $i, $body);
-        at_i!(22, $hn, $i, $body);
-        at_i!(23, $hn, $i, $body);
-        at_i!(24, $hn, $i, $body);
-        at_i!(25, $hn, $i, $body);
-        at_i!(26, $hn, $i, $body);
-        at_i!(27, $hn, $i, $body);
-        at_i!(28, $hn, $i, $body);
-        at_i!(29, $hn, $i, $body);
-        at_i!(30, $hn, $i, $body);
-        at_i!(31, $hn, $i, $body);
-        at_i!(32, $hn, $i, $body);
-        at_i!(33, $hn, $i, $body);
-        at_i!(34, $hn, $i, $body);
-        at_i!(35, $hn, $i, $body);
-        at_i!(36, $hn, $i, $body);
-        at_i!(37, $hn, $i, $body);
-        at_i!(38, $hn, $i, $body);
-        at_i!(39, $hn, $i, $body);
-        at_i!(40, $hn, $i, $body);
-        at_i!(41, $hn, $i, $body);
-        at_i!(42, $hn, $i, $body);
-        at_i!(43, $hn, $i, $body);
-        at_i!(44, $hn, $i, $body);
-        at_i!(45, $hn, $i, $body);
-        at_i!(46, $hn, $i, $body);
-        at_i!(47, $hn, $i, $body);
-        at_i!(48, $hn, $i, $body);
-        at_i!(49, $hn, $i, $body);
-        at_i!(50, $hn, $i, $body);
-        at_i!(51, $hn, $i, $body);
-        at_i!(52, $hn, $i, $body);
-        at_i!(53, $hn, $i, $body);
-        at_i!(54, $hn, $i, $body);
-        at_i!(55, $hn, $i, $body);
-        at_i!(56, $hn, $i, $body);
-        at_i!(57, $hn, $i, $body);
-        at_i!(58, $hn, $i, $body);
-        at_i!(59, $hn, $i, $body);
-        at_i!(60, $hn, $i, $body);
-        at_i!(61, $hn, $i, $body);
-        at_i!(62, $hn, $i, $body);
-        at_i!(63, $hn, $i, $body);
+/// Fully unrolled `for j in (0..HN).step_by(4)` (`$j` is the first of four consecutive indices).
+macro_rules! unroll_hn4 {
+    ($hn:expr, $j:ident, $body:block) => {
+        at_j!(0, $hn, $j, $body);
+        at_j!(1, $hn, $j, $body);
+        at_j!(2, $hn, $j, $body);
+        at_j!(3, $hn, $j, $body);
+        at_j!(4, $hn, $j, $body);
+        at_j!(5, $hn, $j, $body);
+        at_j!(6, $hn, $j, $body);
+        at_j!(7, $hn, $j, $body);
+        at_j!(8, $hn, $j, $body);
+        at_j!(9, $hn, $j, $body);
+        at_j!(10, $hn, $j, $body);
+        at_j!(11, $hn, $j, $body);
+        at_j!(12, $hn, $j, $body);
+        at_j!(13, $hn, $j, $body);
+        at_j!(14, $hn, $j, $body);
+        at_j!(15, $hn, $j, $body);
     };
 }
 
@@ -323,8 +278,12 @@ unsafe fn ssm_seq<const HN: usize>(
     let len = *item_len.add(item) as usize;
     let st = (*state_ptrs.add(item) as *mut f32).add((h * hd + p) * ns + half * hn);
     let mut s = [0.0f32; HN];
-    unroll_hn!(HN, i, {
-        s[i] = *st.add(i);
+    unroll_hn4!(HN, i, {
+        let v = *(st.add(i) as *const F4);
+        s[i] = v.0;
+        s[i + 1] = v.1;
+        s[i + 2] = v.2;
+        s[i + 3] = v.3;
     });
     let a_h = *a.add(h);
     let d_h = *d.add(h);
@@ -341,10 +300,18 @@ unsafe fn ssm_seq<const HN: usize>(
         let bp = xbc.add(row * conv_dim as usize + b_off);
         let cp = xbc.add(row * conv_dim as usize + c_off);
         let mut acc = 0.0f32;
-        unroll_hn!(HN, i, {
-            let sv = s[i] * da + dtx * *bp.add(i);
-            s[i] = sv;
-            acc += sv * *cp.add(i);
+        unroll_hn4!(HN, i, {
+            let bv = *(bp.add(i) as *const F4);
+            let cv = *(cp.add(i) as *const F4);
+            let s0 = s[i] * da + dtx * bv.0;
+            let s1 = s[i + 1] * da + dtx * bv.1;
+            let s2 = s[i + 2] * da + dtx * bv.2;
+            let s3 = s[i + 3] * da + dtx * bv.3;
+            s[i] = s0;
+            s[i + 1] = s1;
+            s[i + 2] = s2;
+            s[i + 3] = s3;
+            acc += s0 * cv.0 + s1 * cv.1 + s2 * cv.2 + s3 * cv.3;
         });
         acc += shfl_xor(acc, 1);
         if half == 0 {
@@ -352,8 +319,8 @@ unsafe fn ssm_seq<const HN: usize>(
         }
         t += 1;
     }
-    unroll_hn!(HN, i, {
-        *st.add(i) = s[i];
+    unroll_hn4!(HN, i, {
+        *(st.add(i) as *mut F4) = F4(s[i], s[i + 1], s[i + 2], s[i + 3]);
     });
 }
 
@@ -433,14 +400,18 @@ unsafe fn chunk_state<const HN: usize>(
         let da = math::expf(dt * a_h);
         let dtx = dt * *xbc.add(row * conv_dim as usize + h * hd + p);
         let bp = xbc.add(row * conv_dim as usize + b_off);
-        unroll_hn!(HN, i, {
-            s[i] = s[i] * da + dtx * *bp.add(i);
+        unroll_hn4!(HN, i, {
+            let bv = *(bp.add(i) as *const F4);
+            s[i] = s[i] * da + dtx * bv.0;
+            s[i + 1] = s[i + 1] * da + dtx * bv.1;
+            s[i + 2] = s[i + 2] * da + dtx * bv.2;
+            s[i + 3] = s[i + 3] * da + dtx * bv.3;
         });
         t += 1;
     }
     let out = sbuf.add((ch * heads as usize + h) * hd * ns + p * ns + half * hn);
-    unroll_hn!(HN, i, {
-        *out.add(i) = s[i];
+    unroll_hn4!(HN, i, {
+        *(out.add(i) as *mut F4) = F4(s[i], s[i + 1], s[i + 2], s[i + 3]);
     });
     if tid == 0 {
         *dbuf.add(ch * heads as usize + h) = math::expf(a_h * dt_sum);
@@ -549,8 +520,12 @@ unsafe fn chunk_scan<const HN: usize>(
     let len = *chunk_len.add(ch) as usize;
     let st = sbuf.add((ch * heads as usize + h) * hd * ns + p * ns + half * hn);
     let mut s = [0.0f32; HN];
-    unroll_hn!(HN, i, {
-        s[i] = *st.add(i);
+    unroll_hn4!(HN, i, {
+        let v = *(st.add(i) as *const F4);
+        s[i] = v.0;
+        s[i + 1] = v.1;
+        s[i + 2] = v.2;
+        s[i + 3] = v.3;
     });
     let a_h = *a.add(h);
     let d_h = *d.add(h);
@@ -567,10 +542,18 @@ unsafe fn chunk_scan<const HN: usize>(
         let bp = xbc.add(row * conv_dim as usize + b_off);
         let cp = xbc.add(row * conv_dim as usize + c_off);
         let mut acc = 0.0f32;
-        unroll_hn!(HN, i, {
-            let sv = s[i] * da + dtx * *bp.add(i);
-            s[i] = sv;
-            acc += sv * *cp.add(i);
+        unroll_hn4!(HN, i, {
+            let bv = *(bp.add(i) as *const F4);
+            let cv = *(cp.add(i) as *const F4);
+            let s0 = s[i] * da + dtx * bv.0;
+            let s1 = s[i + 1] * da + dtx * bv.1;
+            let s2 = s[i + 2] * da + dtx * bv.2;
+            let s3 = s[i + 3] * da + dtx * bv.3;
+            s[i] = s0;
+            s[i + 1] = s1;
+            s[i + 2] = s2;
+            s[i + 3] = s3;
+            acc += s0 * cv.0 + s1 * cv.1 + s2 * cv.2 + s3 * cv.3;
         });
         acc += shfl_xor(acc, 1);
         if half == 0 {
