@@ -1452,6 +1452,63 @@ fn main(
 }
 "#;
 
+/// Inkling-2 SiTU-GLU over a fused `gate_up` row layout `[slot][gate(n_ff) | up(n_ff)]`:
+/// `out[s, j] = beta * tanh(g / beta) * sigmoid(g) * (lb > 0 ? lb * tanh(u / lb) : u)`.
+/// `tanh` arguments are clamped to +-15 (exact in f32) so fast-math backends never overflow.
+pub const SITU_GLU_FUSED_WGSL: &str = r#"
+struct Params {
+    len: u32,
+    wg_x: u32,
+    n_ff: u32,
+    _p1: u32,
+    beta: f32,
+    lb: f32,
+    _p2: f32,
+    _p3: f32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> gu: array<f32>;
+@group(0) @binding(2) var<storage, read> unused_ro: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let i = (wg.y * params.wg_x + wg.x) * 256u + lid.x;
+    if (i >= params.len) {
+        return;
+    }
+    let s = i / params.n_ff;
+    let j = i % params.n_ff;
+    let base = s * 2u * params.n_ff;
+    let g = gu[base + j];
+    let u = gu[base + params.n_ff + j];
+    let act = params.beta * tanh(clamp(g / params.beta, -15.0, 15.0)) / (1.0 + exp(-g));
+    var uv = u;
+    if (params.lb > 0.0) {
+        uv = params.lb * tanh(clamp(u / params.lb, -15.0, 15.0));
+    }
+    out[i] = act * uv;
+}
+"#;
+
+/// Uniform parameters of [`SITU_GLU_FUSED_WGSL`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(crate) struct SituParams {
+    pub len: u32,
+    pub wg_x: u32,
+    pub n_ff: u32,
+    pub _p1: u32,
+    pub beta: f32,
+    pub lb: f32,
+    pub _p2: f32,
+    pub _p3: f32,
+}
+
 /// Fused GeGLU elementwise activation (tanh approximation): `out[i] = gelu_tanh(gate[i]) * up[i]`.
 pub const GELU_MUL_WGSL: &str = r#"
 struct Params {
@@ -2840,6 +2897,7 @@ pub struct WgpuComputePipelines {
     pub(crate) attn_prefill: wgpu::ComputePipeline,
     pub(crate) silu_mul: wgpu::ComputePipeline,
     pub(crate) gelu_mul: wgpu::ComputePipeline,
+    pub(crate) situ_glu: wgpu::ComputePipeline,
     pub(crate) rope: wgpu::ComputePipeline,
     pub(crate) moe: crate::moe_shaders::MoePipelines,
     /// Shared 4-binding layout: `(uniform, storage read, storage read, storage read_write)`.
@@ -2942,6 +3000,7 @@ impl WgpuComputePipelines {
             attn_prefill: make("attn_prefill", ATTN_PREFILL_WGSL, &layout_ro3_rw),
             silu_mul: make("silu_mul", SILU_MUL_WGSL, &layout_ro_ro_rw),
             gelu_mul: make("gelu_mul", GELU_MUL_WGSL, &layout_ro_ro_rw),
+            situ_glu: make("situ_glu", SITU_GLU_FUSED_WGSL, &layout_ro_ro_rw),
             rope: make("rope", ROPE_WGSL, &layout_rw_ro_ro),
             moe: crate::moe_shaders::MoePipelines::compile(device, &layout_ro_ro_rw, &layout_ro3_rw),
             layout_ro_ro_rw,
@@ -3095,6 +3154,67 @@ impl WgpuComputePipelines {
             pass.dispatch_workgroups(gx, gy, gz);
         }
         readback_f32(device, queue, enc, &out_buf, n_rows * n_out)
+    }
+
+    /// Record one matmul (`x_buf` already on the GPU) into `pass`, writing `[n_rows][n_out]` into
+    /// `out_buf`. Returns `false` (nothing recorded) when the shape needs row chunking or `ty`
+    /// has no kernel, so the caller can fall back to [`Self::matmul_packed`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_matmul(
+        &self,
+        device: &wgpu::Device,
+        pass: &mut wgpu::ComputePass<'_>,
+        keep: &mut Vec<wgpu::BindGroup>,
+        ty: tllm_gguf::GgmlType,
+        w_buf: &wgpu::Buffer,
+        x_buf: &wgpu::Buffer,
+        out_buf: &wgpu::Buffer,
+        n_in: usize,
+        n_out: usize,
+        n_rows: usize,
+    ) -> bool {
+        if n_out == 0 || n_rows == 0 {
+            return false;
+        }
+        let gemm = if n_rows >= GEMM_MIN_ROWS { self.gemm_pipeline(ty, n_in) } else { None };
+        let (pipeline, gx, gy, gz) = if let Some(g) = gemm {
+            let gz = (n_rows as u32).div_ceil(GEMM_BM);
+            if gz > self.max_workgroups_per_dim {
+                return false;
+            }
+            let (gx, gy) = tiled_workgroups((n_out as u32).div_ceil(GEMM_BN), self.max_workgroups_per_dim);
+            (g, gx, gy, gz)
+        } else {
+            let Some((p, rows_per_wg)) = self.matvec_pipeline(ty) else {
+                return false;
+            };
+            if n_rows > self.max_workgroups_per_dim as usize {
+                return false;
+            }
+            let (gx, gy) = tiled_workgroups(n_out as u32, self.max_workgroups_per_dim);
+            (p, gx, gy, (n_rows as u32).div_ceil(rows_per_wg))
+        };
+        let params = MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: n_rows as u32, out_tile_x: gx };
+        let p_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("mm_multi_params"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mm_multi_bg"),
+            layout: &self.layout_ro_ro_rw,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: x_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: w_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: out_buf.as_entire_binding() },
+            ],
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups(gx, gy, gz);
+        keep.push(bg);
+        true
     }
 
     /// Execute a GPU matmul against a pre-uploaded packed weight buffer.
@@ -3576,6 +3696,7 @@ mod tests {
             ("GEMM_F32_WGSL", GEMM_F32_WGSL),
             ("ATTN_PREFILL_WGSL", ATTN_PREFILL_WGSL),
             ("SILU_MUL_WGSL", SILU_MUL_WGSL),
+            ("SITU_GLU_FUSED_WGSL", SITU_GLU_FUSED_WGSL),
             ("GELU_MUL_WGSL", GELU_MUL_WGSL),
             ("ROPE_WGSL", ROPE_WGSL),
         ];

@@ -535,6 +535,36 @@ pub(crate) trait ComputeAccel {
         false
     }
 
+    /// Run several matmuls that share `n_rows` in ONE GPU command buffer with one readback.
+    /// `jobs[i] = (tensor_name, index into xs, n_in, n_out)`. Returns one entry per job:
+    /// `Some(out)` when it ran on the GPU, `None` for jobs the caller must run itself.
+    fn try_matmul_multi(
+        &self,
+        jobs: &[(&str, usize, usize, usize)],
+        _xs: &[&[f32]],
+        _n_rows: usize,
+    ) -> Result<Vec<Option<Vec<f32>>>> {
+        Ok(vec![None; jobs.len()])
+    }
+
+    /// Inkling-2 MoE in ONE command buffer: fused `gate_up` bank, SiTU-GLU, `down` bank, then
+    /// weighted accumulation of `(token_row, expert_id, weight)` results into `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_moe_situ_batch(
+        &self,
+        _gate_up_name: &str,
+        _down_name: &str,
+        _inp: &[f32],
+        _hidden: usize,
+        _n_ff: usize,
+        _beta: f32,
+        _linear_beta: f32,
+        _assignments: &[(usize, usize, f32)],
+        _out: &mut [f32],
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Execute a batch of `(token_row, expert_id, weight)` MoE FFN assignments on GPU in ONE
     /// command buffer (`gate` + `up` + gated activation + `down`), adding weighted results into `out`.
     #[allow(clippy::too_many_arguments)]
@@ -613,6 +643,37 @@ impl HostWeight {
         }
         let data = self.bytes(g)?;
         matmul_cpu_mt(self.ty, data, self.n_in, self.n_out, self.row_bytes, x, n_rows, n_threads)
+    }
+
+    /// Several matmuls over `n_rows` inputs in one GPU submit where possible (one sync instead
+    /// of one per weight); anything the GPU cannot take runs through [`Self::matmul`].
+    pub(crate) fn matmul_multi(
+        g: &Gguf,
+        accel: &dyn ComputeAccel,
+        jobs: &[(&HostWeight, &[f32])],
+        n_rows: usize,
+        n_threads: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        let mut xs: Vec<&[f32]> = Vec::new();
+        let mut spec = Vec::with_capacity(jobs.len());
+        for (w, x) in jobs {
+            let xi = match xs.iter().position(|e| std::ptr::eq(e.as_ptr(), x.as_ptr()) && e.len() == x.len()) {
+                Some(i) => i,
+                None => {
+                    xs.push(x);
+                    xs.len() - 1
+                }
+            };
+            spec.push((w.name.as_str(), xi, w.n_in, w.n_out));
+        }
+        let gpu = accel.try_matmul_multi(&spec, &xs, n_rows)?;
+        jobs.iter()
+            .zip(gpu)
+            .map(|((w, x), out)| match out {
+                Some(o) => Ok(o),
+                None => w.matmul(g, accel, x, n_rows, n_threads),
+            })
+            .collect()
     }
 }
 

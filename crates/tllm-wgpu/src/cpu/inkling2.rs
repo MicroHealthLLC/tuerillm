@@ -707,22 +707,32 @@ impl CpuGgufBackend {
             }
         }
 
-        // 2. Q, K (+conv), V (+conv), R, sinks projections (GPU-accelerated!).
+        // 2. Q, K (+conv), V (+conv), R, sinks and output-gate projections.
+        let attn_gate: Vec<f32>;
         let (mut q, mut k, mut v, mut r_cur, sinks) = {
             let l = &self.inkling2.as_ref().unwrap().phys_layers[ip];
-            let q = l.wq.matmul(&self.gguf, accel, &inputs[0], m, self.n_threads)?;
-            let k_raw = l.wk.matmul(&self.gguf, accel, &inputs[1], m, self.n_threads)?;
-            let v_raw = l.wv.matmul(&self.gguf, accel, &inputs[2], m, self.n_threads)?;
-            let k_dyn = if !is_swa {
-                Some(l.attn_k_conv_proj.as_ref().unwrap().matmul(&self.gguf, accel, &inputs[1], m, self.n_threads)?)
-            } else {
-                None
-            };
-            let v_dyn = if !is_swa {
-                Some(l.attn_v_conv_proj.as_ref().unwrap().matmul(&self.gguf, accel, &inputs[2], m, self.n_threads)?)
-            } else {
-                None
-            };
+            // Every projection of this layer in one GPU submit (one sync instead of up to 8).
+            let mut jobs: Vec<(&HostWeight, &[f32])> = vec![
+                (&l.wq, &inputs[0]),
+                (&l.wk, &inputs[1]),
+                (&l.wv, &inputs[2]),
+                (&l.attn_rel, &inputs[0]),
+                (&l.attn_sink_proj, &inputs[0]),
+                (&l.w_gate, &inputs[0]),
+            ];
+            if !is_swa {
+                jobs.push((l.attn_k_conv_proj.as_ref().unwrap(), &inputs[1]));
+                jobs.push((l.attn_v_conv_proj.as_ref().unwrap(), &inputs[2]));
+            }
+            let mut outs = HostWeight::matmul_multi(&self.gguf, accel, &jobs, m, self.n_threads)?.into_iter();
+            let q = outs.next().unwrap();
+            let k_raw = outs.next().unwrap();
+            let v_raw = outs.next().unwrap();
+            let r_cur = outs.next().unwrap();
+            let sinks = outs.next().unwrap();
+            attn_gate = outs.next().unwrap();
+            let k_dyn = outs.next();
+            let v_dyn = outs.next();
             let k = inkling2_convolve(
                 &k_raw,
                 &l.attn_k_conv,
@@ -741,8 +751,6 @@ impl CpuGgufBackend {
                 kv_dim,
                 n_conv,
             );
-            let r_cur = l.attn_rel.matmul(&self.gguf, accel, &inputs[0], m, self.n_threads)?;
-            let sinks = l.attn_sink_proj.matmul(&self.gguf, accel, &inputs[0], m, self.n_threads)?;
             (q, k, v, r_cur, sinks)
         };
 
@@ -843,8 +851,7 @@ impl CpuGgufBackend {
         // 4. Attention sigmoid gate + wo + attn_post_conv.
         let attn_o = {
             let l = &self.inkling2.as_ref().unwrap().phys_layers[ip];
-            let gate = l.w_gate.matmul(&self.gguf, accel, &inputs[0], m, self.n_threads)?;
-            for (a, &g) in attn_out.iter_mut().zip(&gate) {
+            for (a, &g) in attn_out.iter_mut().zip(&attn_gate) {
                 *a *= sigmoid_f32(g);
             }
             let wo_out = l.wo.matmul(&self.gguf, accel, &attn_out, m, self.n_threads)?;
@@ -905,6 +912,22 @@ impl CpuGgufBackend {
             let lb = self.cfg.situ_linear_beta;
             let n_ff = l.down_exps.n_in;
             let mut out = vec![0.0f32; m * h];
+            // All VRAM-resident experts of this layer in ONE command buffer (gate_up, SiTU, down).
+            let assignments: Vec<(usize, usize, f32)> =
+                by_exp.iter().flat_map(|(&e, rows)| rows.iter().map(move |&(r, w)| (r, e, w))).collect();
+            if accel.try_moe_situ_batch(
+                &l.gate_up_exps.name,
+                &l.down_exps.name,
+                &ffn_normed,
+                h,
+                n_ff,
+                beta,
+                lb,
+                &assignments,
+                &mut out,
+            )? {
+                by_exp.clear();
+            }
             for (exp_id, rows) in by_exp {
                 let gm = rows.len();
                 let mut gx = Vec::with_capacity(gm * h);

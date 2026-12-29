@@ -28,6 +28,7 @@ pub fn parser_for(arch: &crate::arch::Arch, tools: Option<&Value>) -> Box<dyn Ou
         crate::arch::Arch::MuseGlimmer => Box::new(GlimmerParser::new(tools.cloned())),
         crate::arch::Arch::Gemma4 | crate::arch::Arch::Gemma => Box::new(GemmaParser::new(tools.cloned())),
         crate::arch::Arch::NemoChonk => Box::new(MistralParser::default()),
+        crate::arch::Arch::Inkling2 => Box::new(InklingParser::default()),
         _ => Box::new(HermesQwenParser::default()),
     }
 }
@@ -458,6 +459,156 @@ impl OutputParser for GlimmerParser {
     }
 }
 
+// ---------------------------------------------------------------- Inkling 1 / 2
+
+/// Parser for the Inkling assistant turn (port of llama.cpp `common/parsers/inkling.cpp`): a
+/// list of blocks, each closed by `<|end_message|>`, and the turn ends with
+/// `<|content_model_end_sampling|>`:
+///   `<|message_model|><|content_thinking|>…<|end_message|>`        -> reasoning
+///   `<|message_model|><|content_text|>…<|end_message|>`            -> content
+///   `<|message_model|>NAME<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>` -> tool call
+/// The generation prompt already ends with `<|message_model|>`, so the first block has no header.
+#[derive(Default)]
+pub struct InklingParser {
+    buf: String,
+    state: IState,
+    calls: usize,
+}
+
+#[derive(Debug, Default, PartialEq)]
+enum IState {
+    /// Between blocks: expecting a header and/or a content-kind marker.
+    #[default]
+    Between,
+    Think,
+    Text,
+    Tool,
+    Done,
+}
+
+const I_HEADER: &str = "<|message_model|>";
+const I_THINK: &str = "<|content_thinking|>";
+const I_TEXT: &str = "<|content_text|>";
+const I_TOOL: &str = "<|content_invoke_tool_json|>";
+const I_END: &str = "<|end_message|>";
+const I_END_TURN: &str = "<|content_model_end_sampling|>";
+/// A tool name between header and `<|content_invoke_tool_json|>` is short; anything longer
+/// without a marker is plain text the model wrote outside a block.
+const I_MAX_PENDING: usize = 256;
+
+impl InklingParser {
+    fn tool_call(&mut self, out: &mut Vec<Delta>, body: &str) {
+        let body = body.trim();
+        let parsed: Option<Value> = serde_json::from_str(body).ok();
+        let (name, args) = match parsed.as_ref().and_then(Value::as_object) {
+            Some(o) => (
+                o.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
+                o.get("args").or_else(|| o.get("arguments")).cloned().unwrap_or(Value::Object(Map::new())),
+            ),
+            None => {
+                push_text(out, false, body);
+                return;
+            }
+        };
+        let arguments = match args {
+            Value::String(s) => s,
+            v => v.to_string(),
+        };
+        out.push(Delta::ToolCall { index: self.calls, id: call_id(), name, arguments });
+        self.calls += 1;
+    }
+
+    fn run(&mut self, out: &mut Vec<Delta>, last: bool) {
+        loop {
+            match self.state {
+                IState::Done => {
+                    self.buf.clear();
+                    return;
+                }
+                IState::Between => {
+                    let markers = [I_HEADER, I_THINK, I_TEXT, I_TOOL, I_END_TURN, I_END];
+                    match find_marker(&self.buf, &markers) {
+                        Some((pos, mi)) => {
+                            let pending = self.buf[..pos].to_string();
+                            self.buf.drain(..pos + markers[mi].len());
+                            match markers[mi] {
+                                I_THINK => self.state = IState::Think,
+                                I_TEXT => self.state = IState::Text,
+                                I_TOOL => self.state = IState::Tool,
+                                I_END_TURN => self.state = IState::Done,
+                                _ => {}
+                            }
+                            // Text before a tool marker is the tool's name (it is also in the JSON).
+                            if markers[mi] != I_TOOL {
+                                push_text(out, false, &pending);
+                            }
+                        }
+                        None => {
+                            if last || self.buf.len() > I_MAX_PENDING {
+                                let t = std::mem::take(&mut self.buf);
+                                push_text(out, false, &t);
+                            }
+                            return;
+                        }
+                    }
+                }
+                IState::Think | IState::Text => {
+                    let reasoning = self.state == IState::Think;
+                    // A block is closed by `<|end_message|>`; tolerate a missing close.
+                    let ends = [I_END, I_HEADER, I_END_TURN];
+                    match find_marker(&self.buf, &ends) {
+                        Some((pos, mi)) => {
+                            let t = self.buf[..pos].to_string();
+                            push_text(out, reasoning, &t);
+                            let consume = if ends[mi] == I_END { pos + I_END.len() } else { pos };
+                            self.buf.drain(..consume);
+                            self.state = IState::Between;
+                        }
+                        None => {
+                            let hold = if last { 0 } else { held_suffix(&self.buf, &ends) };
+                            let cut = self.buf.len() - hold;
+                            let t: String = self.buf.drain(..cut).collect();
+                            push_text(out, reasoning, &t);
+                            return;
+                        }
+                    }
+                }
+                IState::Tool => match self.buf.find(I_END) {
+                    Some(pos) => {
+                        let body = self.buf[..pos].to_string();
+                        self.buf.drain(..pos + I_END.len());
+                        self.tool_call(out, &body);
+                        self.state = IState::Between;
+                    }
+                    None => {
+                        if last {
+                            let body = std::mem::take(&mut self.buf);
+                            let body = body.split(I_END_TURN).next().unwrap_or_default().to_string();
+                            self.tool_call(out, &body);
+                            self.state = IState::Done;
+                        }
+                        return;
+                    }
+                },
+            }
+        }
+    }
+}
+
+impl OutputParser for InklingParser {
+    fn push(&mut self, text: &str) -> Vec<Delta> {
+        self.buf.push_str(text);
+        let mut out = vec![];
+        self.run(&mut out, false);
+        out
+    }
+    fn finish(&mut self) -> Vec<Delta> {
+        let mut out = vec![];
+        self.run(&mut out, true);
+        out
+    }
+}
+
 // ---------------------------------------------------------------- Gemma
 
 /// Parser for Gemma's native tool-call DSL (from its chat template):
@@ -875,6 +1026,26 @@ impl OutputParser for HermesQwenParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inkling_blocks_split_into_reasoning_content_and_tools() {
+        let s = "<|content_thinking|>The user said hello.<|end_message|><|message_model|><|content_text|>Hi **there**!<|end_message|><|content_model_end_sampling|>";
+        for chunk in [1, 3, 7, 64] {
+            let (c, r, t) = collapse(feed(&mut InklingParser::default(), s, chunk));
+            assert_eq!(r, "The user said hello.", "chunk {chunk}");
+            assert_eq!(c, "Hi **there**!", "chunk {chunk}");
+            assert!(t.is_empty());
+        }
+        // Header echoed at the start (as in the TUI screenshot) is consumed too.
+        let s2 = "<|message_model|><|content_thinking|>think<|end_message|><|message_model|><|content_text|>ok<|end_message|>";
+        let (c, r, _) = collapse(feed(&mut InklingParser::default(), s2, 5));
+        assert_eq!((c.as_str(), r.as_str()), ("ok", "think"));
+        let s3 = "<|content_thinking|>need weather<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Oslo\"}}<|end_message|><|content_model_end_sampling|>";
+        let (c, r, t) = collapse(feed(&mut InklingParser::default(), s3, 4));
+        assert_eq!(r, "need weather");
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(t, vec![("get_weather".to_string(), json!({"city": "Oslo"}))]);
+    }
     use serde_json::json;
 
     fn feed(p: &mut dyn OutputParser, s: &str, chunk: usize) -> Vec<Delta> {

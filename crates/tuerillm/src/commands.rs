@@ -1087,6 +1087,8 @@ fn runtime_from(
         "<|tool_response>",
         "<|END_OF_TURN_TOKEN|>",
         "<｜end▁of▁sentence｜>",
+        // Inkling 1 / 2: the assistant turn ends with this (each block ends with `<|end_message|>`).
+        "<|content_model_end_sampling|>",
     ] {
         if let Some(id) = tid(s) {
             stop_ids.push(id);

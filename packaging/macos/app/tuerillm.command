@@ -12,7 +12,11 @@ for candidate in \
     "$(command -v tuerillm 2>/dev/null)"; do
     if [[ -n "${candidate}" && -x "${candidate}" ]]; then
         clear
-        exec "${candidate}" "$@"
+        # Run (not exec) so quitting TueriLLM drops you at a normal shell prompt in
+        # this window instead of ending the Terminal session ("[Process completed]").
+        "${candidate}" "$@"
+        cd "${HOME}" || true
+        exec "${SHELL:-/bin/zsh}" -l
     fi
 done
 

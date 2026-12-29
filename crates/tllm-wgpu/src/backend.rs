@@ -18,7 +18,9 @@ use crate::cpu::{
 use crate::device::{open_device, WgpuAdapterInfo};
 use crate::gpu_decode::GpuDecoder;
 use crate::moe_shaders::{has_wgsl_mul_mat_id, pack_grouped_moe_jobs, MulMatIdParams};
-use crate::shaders::{has_wgsl_matvec, tiled_workgroups, upload_packed_weight, ElemParams, WgpuComputePipelines};
+use crate::shaders::{
+    has_wgsl_matvec, tiled_workgroups, upload_packed_weight, ElemParams, SituParams, WgpuComputePipelines,
+};
 
 pub(crate) struct GpuWeightBuffer {
     pub(crate) ty: GgmlType,
@@ -261,6 +263,296 @@ impl ComputeAccel for WgpuAccel {
             return false;
         }
         self.expert_banks.get(name).is_some_and(|b| expert_idx < b.n_vram_experts)
+    }
+
+    fn try_matmul_multi(
+        &self,
+        jobs: &[(&str, usize, usize, usize)],
+        xs: &[&[f32]],
+        n_rows: usize,
+    ) -> Result<Vec<Option<Vec<f32>>>> {
+        let mut res: Vec<Option<Vec<f32>>> = vec![None; jobs.len()];
+        if !self.enabled || jobs.is_empty() || n_rows == 0 {
+            return Ok(res);
+        }
+        // Only single-chunk resident weights whose shapes fit one dispatch are batched.
+        let eligible: Vec<usize> = (0..jobs.len())
+            .filter(|&i| {
+                let (name, _, n_in, n_out) = jobs[i];
+                self.weights.get(name).is_some_and(|w| w.chunks.len() == 1)
+                    && self.matmul_fits_device(n_in, n_out, n_rows)
+            })
+            .collect();
+        if eligible.len() < 2 {
+            return Ok(res);
+        }
+        let x_bufs: Vec<Option<wgpu::Buffer>> = xs
+            .iter()
+            .enumerate()
+            .map(|(xi, x)| {
+                eligible.iter().any(|&i| jobs[i].1 == xi).then(|| {
+                    self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("mm_multi_x"),
+                        contents: bytemuck::cast_slice(x),
+                        usage: wgpu::BufferUsages::STORAGE,
+                    })
+                })
+            })
+            .collect();
+        let mut outs: Vec<(usize, wgpu::Buffer, u64)> = Vec::new();
+        let mut keep = Vec::new();
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mm_multi") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            for &i in &eligible {
+                let (name, xi, n_in, n_out) = jobs[i];
+                let w = &self.weights[name];
+                let bytes = (n_rows * n_out * 4) as u64;
+                let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("mm_multi_out"),
+                    size: bytes.max(4),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                let Some(x_buf) = x_bufs[xi].as_ref() else { continue };
+                if self.pipelines.encode_matmul(
+                    &self.device,
+                    &mut pass,
+                    &mut keep,
+                    w.ty,
+                    &w.chunks[0].buf,
+                    x_buf,
+                    &out_buf,
+                    n_in,
+                    n_out,
+                    n_rows,
+                ) {
+                    outs.push((i, out_buf, bytes));
+                }
+            }
+        }
+        if outs.is_empty() {
+            return Ok(res);
+        }
+        // One staging buffer, one copy per output (offsets 4-byte aligned), one map.
+        let total: u64 = outs.iter().map(|o| o.2).sum();
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mm_multi_stg"),
+            size: total.max(4),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut off = 0u64;
+        for (_, b, bytes) in &outs {
+            enc.copy_buffer_to_buffer(b, 0, &staging, off, *bytes);
+            off += bytes;
+        }
+        self.queue.submit(Some(enc.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv().context("wgpu map closed")?.context("mm_multi map failed")?;
+        {
+            let mapped = staging.slice(..).get_mapped_range();
+            let all: &[f32] = bytemuck::cast_slice(&mapped);
+            let mut f_off = 0usize;
+            for (i, _, bytes) in &outs {
+                let n = (*bytes / 4) as usize;
+                res[*i] = Some(all[f_off..f_off + n].to_vec());
+                f_off += n;
+            }
+        }
+        staging.unmap();
+        Ok(res)
+    }
+
+    fn try_moe_situ_batch(
+        &self,
+        gate_up_name: &str,
+        down_name: &str,
+        inp: &[f32],
+        hidden: usize,
+        n_ff: usize,
+        beta: f32,
+        linear_beta: f32,
+        assignments: &[(usize, usize, f32)],
+        out: &mut [f32],
+    ) -> Result<bool> {
+        if !self.enabled || assignments.is_empty() {
+            return Ok(false);
+        }
+        let (Some(gub), Some(db)) = (self.expert_banks.get(gate_up_name), self.expert_banks.get(down_name)) else {
+            return Ok(false);
+        };
+        if gub.n_out != 2 * n_ff || db.n_in != n_ff || db.n_out != hidden {
+            return Ok(false);
+        }
+        if assignments.iter().any(|&(_, e, _)| e >= gub.n_vram_experts || e >= db.n_vram_experts) {
+            return Ok(false);
+        }
+        let (Some(gup), Some(dp)) =
+            (self.pipelines.moe.mul_mat_id_pipeline(gub.ty), self.pipelines.moe.mul_mat_id_pipeline(db.ty))
+        else {
+            return Ok(false);
+        };
+        let n_slots = assignments.len();
+        let max_buf = self.max_single_buf;
+        if (inp.len() * 4) as u64 > max_buf
+            || (n_slots * 2 * n_ff * 4) as u64 > max_buf
+            || (n_slots * hidden * 4) as u64 > max_buf
+        {
+            return Ok(false);
+        }
+        let x_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("situ_x"),
+            contents: bytemuck::cast_slice(inp),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let mk = |label, floats: usize, copy_src: bool| {
+            let mut usage = wgpu::BufferUsages::STORAGE;
+            if copy_src {
+                usage |= wgpu::BufferUsages::COPY_SRC;
+            }
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: ((floats.div_ceil(4) * 4) * 4).max(16) as u64,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let gu_buf = mk("situ_gu", n_slots * 2 * n_ff, false);
+        let mid_buf = mk("situ_mid", n_slots * n_ff, false);
+        let dn_buf = mk("situ_dn", n_slots * hidden, true);
+        let max_wg = self.pipelines.max_workgroups_per_dim;
+
+        // Grouped `MUL_MAT_ID` dispatches per bank chunk (same packing as `try_moe_ffn_batch`).
+        let dispatches = |bank: &GpuExpertBank, down: bool, in_b: &wgpu::Buffer, out_b: &wgpu::Buffer| {
+            let mut per_chunk: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); bank.chunks.len()];
+            for (slot, &(tok_r, exp_id, _)) in assignments.iter().enumerate() {
+                per_chunk[exp_id / bank.experts_per_chunk].push((
+                    exp_id % bank.experts_per_chunk,
+                    if down { slot } else { tok_r },
+                    slot,
+                ));
+            }
+            let (gx, gy) = tiled_workgroups(bank.n_out as u32, max_wg);
+            let mut v = Vec::new();
+            for (ci, items) in per_chunk.into_iter().enumerate() {
+                if items.is_empty() {
+                    continue;
+                }
+                let (jobs, n_groups) = pack_grouped_moe_jobs(&items);
+                let prm = MulMatIdParams {
+                    n_in: bank.n_in as u32,
+                    n_out: bank.n_out as u32,
+                    n_groups: n_groups as u32,
+                    out_tile_x: gx,
+                    exp_stride_bytes: bank.exp_stride_bytes as u32,
+                    _p1: 0,
+                    _p2: 0,
+                    _p3: 0,
+                };
+                let p_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("situ_prm"),
+                    contents: bytemuck::bytes_of(&prm),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let j_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("situ_jobs"),
+                    contents: bytemuck::cast_slice(&jobs),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.pipelines.layout_ro3_rw,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: in_b.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: bank.chunks[ci].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: j_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 4, resource: out_b.as_entire_binding() },
+                    ],
+                });
+                v.push((bg, gx, gy, n_groups as u32));
+            }
+            v
+        };
+        let gu_d = dispatches(gub, false, &x_buf, &gu_buf);
+        let dn_d = dispatches(db, true, &mid_buf, &dn_buf);
+
+        let act_len = n_slots * n_ff;
+        let (agx, agy) = tiled_workgroups((act_len as u32).div_ceil(256), max_wg);
+        let prm = SituParams {
+            len: act_len as u32,
+            wg_x: agx,
+            n_ff: n_ff as u32,
+            _p1: 0,
+            beta,
+            lb: linear_beta,
+            _p2: 0.0,
+            _p3: 0.0,
+        };
+        let act_p = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("situ_act_prm"),
+            contents: bytemuck::bytes_of(&prm),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let act_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("situ_act_bg"),
+            layout: &self.pipelines.layout_ro_ro_rw,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: act_p.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: gu_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: gu_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: mid_buf.as_entire_binding() },
+            ],
+        });
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("situ_moe") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(gup);
+            for (bg, gx, gy, gz) in &gu_d {
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(*gx, *gy, *gz);
+            }
+            pass.set_pipeline(&self.pipelines.situ_glu);
+            pass.set_bind_group(0, &act_bg, &[]);
+            pass.dispatch_workgroups(agx, agy, 1);
+            pass.set_pipeline(dp);
+            for (bg, gx, gy, gz) in &dn_d {
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(*gx, *gy, *gz);
+            }
+        }
+        let fd = n_slots * hidden;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("situ_stg"),
+            size: ((fd * 4) as u64).max(4),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        enc.copy_buffer_to_buffer(&dn_buf, 0, &staging, 0, (fd * 4) as u64);
+        self.queue.submit(Some(enc.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv().context("wgpu map closed")?.context("situ_moe map failed")?;
+        {
+            let mapped = staging.slice(..).get_mapped_range();
+            let host: &[f32] = bytemuck::cast_slice(&mapped);
+            for (slot, &(tok_r, _, w)) in assignments.iter().enumerate() {
+                let dst = &mut out[tok_r * hidden..(tok_r + 1) * hidden];
+                for (o, &v) in dst.iter_mut().zip(&host[slot * hidden..(slot + 1) * hidden]) {
+                    *o += w * v;
+                }
+            }
+        }
+        staging.unmap();
+        Ok(true)
     }
 
     fn try_moe_ffn_batch(
