@@ -38,6 +38,8 @@ pub struct GenSpec {
     pub tools: Option<serde_json::Value>,
     pub grammar: Option<GrammarConstraint>,
     pub embed_overrides: Vec<(usize, Arc<Vec<f32>>)>,
+    /// Effective recurrent loop count (request value or server default); `None` = backend default.
+    pub loops: Option<u32>,
     /// Raw text mode (/v1/completions): no tool/reasoning parsing.
     pub raw: bool,
 }
@@ -56,10 +58,14 @@ pub fn start(model: &Arc<ModelRuntime>, spec: GenSpec) -> mpsc::UnboundedReceive
     let want_logprobs = spec.params.logprobs;
     let ignore_eos = spec.ignore_eos;
     let stop_token_ids = if ignore_eos { Vec::new() } else { model.stop_ids.clone() };
+    let mut params = spec.params;
+    if spec.loops.is_some() {
+        params.loops = spec.loops;
+    }
     let mut events = engine.generate(GenRequest {
         tenant: spec.tenant,
         prompt: spec.prompt,
-        params: spec.params,
+        params,
         max_tokens: spec.max_tokens,
         stop_token_ids,
         grammar: spec.grammar,

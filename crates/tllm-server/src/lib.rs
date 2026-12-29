@@ -68,6 +68,9 @@ pub struct AppState {
     pub gpus: Vec<tllm_core::gpu::GpuInfo>,
     pub models: std::collections::BTreeMap<String, Arc<ModelRuntime>>,
     pub default_model: Option<String>,
+    /// Server-wide default recurrent loop count (`--loops` / `TLLM_LOOPS`, 1..=4); a request's
+    /// `loops` overrides it. `None` = the backend's model default (4 for Dory2).
+    pub default_loops: Option<u32>,
     /// Resolved tenant key policies (plaintext or `sha256:` hashed). Empty = auth disabled.
     pub keys: RwLock<Vec<ResolvedKeyPolicy>>,
     /// Optional HS256 JWT secret (raw bytes) enforcing JWT auth on `/v1/*` and `/mcp`.
@@ -896,10 +899,11 @@ pub fn build_state_with_meta(
     models: Vec<ModelRuntime>,
     mcp: Option<Arc<McpHub>>,
 ) -> Result<Arc<AppState>> {
-    build_state_with_runtime(config, config_file, gpus, models, mcp, None, None)
+    build_state_with_runtime(config, config_file, gpus, models, mcp, None, None, None)
 }
 
 /// Build the shared state with optional desktop session file and parent-PID watchdog.
+#[allow(clippy::too_many_arguments)]
 pub fn build_state_with_runtime(
     config: Config,
     config_file: Option<std::path::PathBuf>,
@@ -908,6 +912,7 @@ pub fn build_state_with_runtime(
     mcp: Option<Arc<McpHub>>,
     session_file: Option<std::path::PathBuf>,
     parent_pid: Option<u32>,
+    default_loops: Option<u32>,
 ) -> Result<Arc<AppState>> {
     let keys = config.resolved_key_policies()?;
     let (jwt_secret, jwt_secret_file) = match resolve_jwt_secret(&config.server.jwt_secret)? {
@@ -926,6 +931,7 @@ pub fn build_state_with_runtime(
         gpus,
         models: models.into_iter().map(|m| (m.name.clone(), Arc::new(m))).collect(),
         default_model,
+        default_loops,
         keys: RwLock::new(keys),
         jwt_secret,
         jwt_secret_file,

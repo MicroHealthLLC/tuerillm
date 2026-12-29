@@ -350,6 +350,7 @@ pub async fn desktop_serve(explicit: Option<&Path>, a: DesktopServeArgs) -> Resu
             jwt_secret_file: a.jwt_secret_file,
             session_file: a.session_file,
             parent_pid: a.parent_pid,
+            loops: a.loops,
             idle_timeout_secs: a.idle_timeout_secs,
             tls_cert: a.tls_cert,
             tls_key: a.tls_key,
@@ -945,6 +946,7 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
         mcp,
         session_file,
         a.parent_pid,
+        a.loops,
     )?;
     tllm_server::run(state).await
 }

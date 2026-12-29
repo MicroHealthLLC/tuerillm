@@ -445,6 +445,7 @@ pub async fn chat_completions(
             "n > 1 with stream=true is not supported; use stream=false or parallel requests",
         ));
     }
+    let loops = resolve_loops(req.loops, st.default_loops)?;
     let params = sampling(&req)?;
     let ignore_eos = req.ignore_eos.unwrap_or(false);
     let stop = req.stop.map(StopField::into_vec).unwrap_or_default();
@@ -649,6 +650,7 @@ pub async fn chat_completions(
                     tools: opts.tools.clone(),
                     grammar: grammar.clone(),
                     embed_overrides: if round == 0 { initial_embed_overrides.clone() } else { vec![] },
+                    loops,
                     raw: false,
                 };
                 let srv = server.clone();
@@ -695,6 +697,7 @@ pub async fn chat_completions(
                 tools: opts.tools.clone(),
                 grammar: grammar.clone(),
                 embed_overrides: initial_embed_overrides.clone(),
+                loops,
                 raw: false,
             };
             run_turn(&model, spec, None, &mk_chunk, &|_| false)
@@ -751,6 +754,7 @@ pub async fn chat_completions(
             tools: opts.tools.clone(),
             grammar: grammar.clone(),
             embed_overrides: if round == 0 { initial_embed_overrides.clone() } else { vec![] },
+            loops,
             raw: false,
         };
         let turn = run_turn(&model, spec, None, &mk_chunk, &|_| false).await?;
@@ -888,6 +892,7 @@ pub async fn completions(
         Some(rf) => GrammarConstraint::from_response_format(rf).map_err(|e| ApiError::bad_request(e.to_string()))?,
         None => None,
     };
+    let loops = resolve_loops(req.rest.loops, st.default_loops)?;
     let params = sampling(&req.rest)?;
     let cap = st.config.limits.max_tokens_cap as usize;
     let max_tokens = req
@@ -911,6 +916,7 @@ pub async fn completions(
         tools: None,
         grammar,
         embed_overrides: vec![],
+        loops,
         raw: true,
     };
     let mut rx = gen::start(&model, spec);
@@ -1107,6 +1113,19 @@ pub struct ResponsesRequest {
     pub top_p: Option<f32>,
     pub ignore_eos: Option<bool>,
     pub text: Option<Value>,
+    /// Recurrent loop count for looped models (integer 1..=4); omitted = server default.
+    pub loops: Option<u32>,
+}
+
+/// Validate a request's `loops` (1..=4) and apply the server default when absent.
+/// `None` result means the backend picks its model default.
+pub(crate) fn resolve_loops(req: Option<u32>, server_default: Option<u32>) -> Result<Option<u32>, ApiError> {
+    if let Some(l) = req {
+        if !(1..=4).contains(&l) {
+            return Err(ApiError::bad_request("loops must be between 1 and 4"));
+        }
+    }
+    Ok(req.or(server_default))
 }
 
 /// OpenAI `/v1/responses` compatibility endpoint.
@@ -1143,6 +1162,7 @@ pub async fn responses(
     };
     let chat_like =
         ChatRequest { model: req.model.clone(), temperature: req.temperature, top_p: req.top_p, ..Default::default() };
+    let loops = resolve_loops(req.loops, st.default_loops)?;
     let params = sampling(&chat_like)?;
     let opts = RenderOptions { add_generation_prompt: true, ..Default::default() };
     let prompt = build_prompt(&model, &Value::Array(messages), &opts)?;
@@ -1159,6 +1179,7 @@ pub async fn responses(
         tools: None,
         grammar,
         embed_overrides: vec![],
+        loops,
         raw: false,
     };
     let dummy_chunk = |_: Value, _: Option<&str>| Value::Null;
@@ -1202,6 +1223,36 @@ fn b64(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn loops_parse_and_validate() {
+        let none: ChatRequest = serde_json::from_str(r#"{"messages":[]}"#).unwrap();
+        assert_eq!(none.loops, None);
+        for l in 1..=4u32 {
+            let r: ChatRequest = serde_json::from_str(&format!(r#"{{"messages":[],"loops":{l}}}"#)).unwrap();
+            assert_eq!(resolve_loops(r.loops, None).unwrap(), Some(l));
+        }
+        for bad in [0u32, 5] {
+            let e = resolve_loops(Some(bad), None).unwrap_err();
+            assert_eq!(e.status, StatusCode::BAD_REQUEST);
+            // The server default is not consulted for an invalid request value.
+            assert!(resolve_loops(Some(bad), Some(2)).is_err());
+        }
+        let c: CompletionRequest = serde_json::from_str(r#"{"prompt":"hi","loops":3}"#).unwrap();
+        assert_eq!(c.rest.loops, Some(3));
+        let r: ResponsesRequest = serde_json::from_str(r#"{"input":"hi","loops":2}"#).unwrap();
+        assert_eq!(r.loops, Some(2));
+    }
+
+    #[test]
+    fn loops_default_and_override() {
+        assert_eq!(resolve_loops(None, None).unwrap(), None);
+        assert_eq!(resolve_loops(None, Some(3)).unwrap(), Some(3));
+        assert_eq!(resolve_loops(Some(1), Some(3)).unwrap(), Some(1));
+        assert_eq!(resolve_loops(Some(4), None).unwrap(), Some(4));
+    }
+
     #[test]
     fn base64() {
         assert_eq!(super::b64(b"Man"), "TWFu");

@@ -1033,6 +1033,11 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                     }
                     for ch in &step.prefill {
                         let c = seqs.get_mut(&ch.seq).unwrap();
+                        if ch.start == 0 {
+                            if let Some(l) = c.req.params.loops {
+                                backend.set_seq_loops(ch.seq, l);
+                            }
+                        }
                         if ch.start > 0 && c.cached == 0 && ch.start == ch.start / info.block_size * info.block_size {
                             c.cached = ch.start;
                         }
