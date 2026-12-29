@@ -48,7 +48,9 @@ const MAX_N_REL: usize = 64;
 /// Most depth-attention states a mix can score (`tllm_kernels::ink::MAX_MIX_STATES`).
 const MAX_MIX_STATES: usize = 512;
 /// Capacity of the per-forward device pointer table (mix inputs/outputs).
-const TAB_CAP: usize = 1 << 16;
+const TAB_CAP: usize = (1 << 16) + 16 * (1 << 14);
+/// Largest forward (rows) that takes the fully on-device MoE path.
+const DEC_ROWS: usize = 64;
 
 // ---------------------------------------------------------------------------------------------
 // Config
@@ -243,6 +245,9 @@ pub struct InkKernels {
     convolve: CudaFunction,
     l2_clip: CudaFunction,
     attn: CudaFunction,
+    route: CudaFunction,
+    moe_up: CudaFunction,
+    moe_down: CudaFunction,
 }
 
 impl InkKernels {
@@ -258,7 +263,7 @@ impl InkKernels {
         };
         Ok(Self {
             s: s.clone(),
-            mix: f("ink_mix_f32")?,
+            mix: f("ink_mix_w_f32")?,
             cat_norm2: f("ink_cat_norm2_f32")?,
             ctrl_apply: f("ink_ctrl_apply_f32")?,
             situ: f("ink_situ_f32")?,
@@ -267,6 +272,9 @@ impl InkKernels {
             convolve: f("ink_convolve_f32")?,
             l2_clip: f("ink_l2_clip_f32")?,
             attn: f("ink_attn_f32")?,
+            route: f("ink_route_f32")?,
+            moe_up: f("ink_moe_up_f32")?,
+            moe_down: f("ink_moe_down_f32")?,
         })
     }
 
@@ -362,6 +370,89 @@ impl InkKernels {
         let mut lb = self.s.launch_builder(&self.scatter_add_w);
         lb.arg(out).arg(y).arg(idx).arg(w).arg(&n).arg(&h);
         unsafe { lb.launch(elem_cfg(n)) }?;
+        Ok(())
+    }
+
+    /// On-device sigmoid top-k routing of `m` rows of router logits.
+    #[allow(clippy::too_many_arguments)]
+    fn route(
+        &self,
+        ids: &mut CudaSlice<u32>,
+        wts: &mut CudaSlice<f32>,
+        logits: &CudaSlice<f32>,
+        bias: Option<&CudaSlice<f32>>,
+        m: u32,
+        n_exp: u32,
+        top_k: u32,
+        weights_scale: f32,
+    ) -> Result<()> {
+        let null = 0u64;
+        let mut lb = self.s.launch_builder(&self.route);
+        lb.arg(ids).arg(wts).arg(logits);
+        match bias {
+            Some(b) => lb.arg(b),
+            None => lb.arg(&null),
+        };
+        lb.arg(&n_exp).arg(&top_k).arg(&weights_scale);
+        let cfg = LaunchConfig { grid_dim: (m, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Fused gate_up GEMV + SiTU for every `(token, expert)` pair.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_up(
+        &self,
+        mid: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        ids: &CudaSlice<u32>,
+        ex: &ExpertSet,
+        pairs: u32,
+        n_in: u32,
+        n_ff: u32,
+        top_k: u32,
+        beta: f32,
+        lin_beta: f32,
+    ) -> Result<()> {
+        let null = 0u64;
+        let ty = ex.ty() as u32;
+        let mut lb = self.s.launch_builder(&self.moe_up);
+        lb.arg(mid).arg(x).arg(ids).arg(&ex.ptrs);
+        match &ex.scale_dev {
+            Some(sc) => lb.arg(sc),
+            None => lb.arg(&null),
+        };
+        lb.arg(&n_in).arg(&n_ff).arg(&top_k).arg(&ty).arg(&beta).arg(&lin_beta);
+        let cfg = LaunchConfig { grid_dim: (n_ff.div_ceil(16), pairs, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// down GEMV with fused routed-weight multiply and expert sum (`out[m, h]` is written, not accumulated).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_down(
+        &self,
+        out: &mut CudaSlice<f32>,
+        mid: &CudaSlice<f32>,
+        ids: &CudaSlice<u32>,
+        wts: &CudaSlice<f32>,
+        ex: &ExpertSet,
+        m: u32,
+        n_in: u32,
+        h: u32,
+        top_k: u32,
+    ) -> Result<()> {
+        let null = 0u64;
+        let ty = ex.ty() as u32;
+        let mut lb = self.s.launch_builder(&self.moe_down);
+        lb.arg(out).arg(mid).arg(ids).arg(wts).arg(&ex.ptrs);
+        match &ex.scale_dev {
+            Some(sc) => lb.arg(sc),
+            None => lb.arg(&null),
+        };
+        lb.arg(&n_in).arg(&h).arg(&top_k).arg(&ty);
+        let cfg = LaunchConfig { grid_dim: (h.div_ceil(8), m, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe { lb.launch(cfg) }?;
         Ok(())
     }
 
@@ -495,17 +586,57 @@ fn load_w(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<QuantWeight> {
         .with_context(|| format!("uploading {name} ({:?})", t.ty))
 }
 
-fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<Vec<QuantWeight>> {
+/// All experts of one `[n_exp, n_out, n_in]` tensor, one device allocation per expert, plus the device
+/// pointer table the on-device MoE kernels index and the optional per-expert tensor scales
+/// (NVFP4 `.scale` tensors).
+struct ExpertSet {
+    w: Vec<QuantWeight>,
+    ptrs: CudaSlice<u64>,
+    scale_dev: Option<CudaSlice<f32>>,
+    scale_host: Option<Vec<f32>>,
+}
+
+impl ExpertSet {
+    fn ty(&self) -> GgmlType {
+        self.w[0].ty
+    }
+    fn scale(&self, e: usize) -> f32 {
+        self.scale_host.as_ref().map_or(1.0, |v| v[e])
+    }
+}
+
+fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<ExpertSet> {
     let t = g.tensor(name)?;
     ensure!(t.dims.len() == 3, "{name}: expected 3-D expert tensor, got {:?}", t.dims);
     let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
+    let scale_name = name.strip_suffix(".weight").map(|b| format!("{b}.scale"));
+    let scale_host = match &scale_name {
+        Some(sn) if g.has_tensor(sn) => Some(load_f32_vec(g, s, sn)?.1),
+        _ => None,
+    };
+    // ggml id 40 is NVFP4 upstream; this repo's `GgmlType` reads it as FP8-E4M3. Expert tensors that carry
+    // a per-expert `.scale` tensor are NVFP4 (4.5 bpw), the FP8 reading would be 8 bpw.
+    let ty = if t.ty == GgmlType::FP8E4M3 && scale_host.is_some() { GgmlType::NVFP4 } else { t.ty };
+    let per = ty.bytes_for((n_in * n_out) as u64);
     let raw = g.tensor_bytes(t)?;
-    let per = t.ty.bytes_for((n_in * n_out) as u64);
-    ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
-    (0..n_exp)
-        .map(|e| qw_from_raw(t.ty, &raw[e * per..(e + 1) * per], n_in, n_out, s))
+    ensure!(raw.len() >= per * n_exp, "{name}: byte size {} < {per} * {n_exp}", raw.len());
+    if ty == t.ty {
+        ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
+    }
+    let w = (0..n_exp)
+        .map(|e| qw_from_raw(ty, &raw[e * per..(e + 1) * per], n_in, n_out, s))
         .collect::<Result<Vec<_>>>()
-        .with_context(|| format!("uploading experts {name} ({:?})", t.ty))
+        .with_context(|| format!("uploading experts {name} ({ty:?})"))?;
+    if let Some(sc) = &scale_host {
+        ensure!(sc.len() == n_exp, "{name}: scale length {} != {n_exp}", sc.len());
+    }
+    let host_ptrs: Vec<u64> = w.iter().map(|q| q.bytes.device_ptr(s).0).collect();
+    Ok(ExpertSet {
+        ptrs: s.clone_htod(&host_ptrs)?,
+        scale_dev: scale_host.as_ref().map(|v| s.clone_htod(v)).transpose()?,
+        scale_host,
+        w,
+    })
 }
 
 struct InkLayer {
@@ -539,8 +670,9 @@ struct InkLayer {
     ffn_norm: CudaSlice<f32>,
     router: QuantWeight,
     router_bias: Option<Vec<f32>>,
-    gate_up: Vec<QuantWeight>,
-    down: Vec<QuantWeight>,
+    router_bias_dev: Option<CudaSlice<f32>>,
+    gate_up: ExpertSet,
+    down: ExpertSet,
     n_ff: usize,
 }
 
@@ -596,6 +728,8 @@ struct Batch {
 }
 
 type Blk = Arc<CudaSlice<f32>>;
+/// Scratch buffers keyed by `(rows_cap, len)`.
+type ScratchPool = HashMap<(usize, usize), Vec<CudaSlice<f32>>>;
 
 /// Host routing identical to the CPU reference (`route_experts_eps`): sigmoid scores, selection on
 /// `score + bias`, weights = scores renormalized (`+ 1e-20`) and scaled by `weights_scale`.
@@ -626,6 +760,47 @@ pub fn route_experts(logits: &[f32], bias: Option<&[f32]>, top_k: usize, weights
 // Backend
 // ---------------------------------------------------------------------------------------------
 
+thread_local! {
+    static GPROF: RefCell<(f64, u64)> = const { RefCell::new((0.0, 0)) };
+}
+
+struct SendGraph(cudarc::driver::CudaGraph);
+// SAFETY: a CUDA graph exec is only ever launched from the engine thread that owns the backend.
+unsafe impl Send for SendGraph {}
+
+/// Row buckets decode steps are padded to (each gets its own captured graph).
+const GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 24, 32, 64];
+/// Device pointer-table entries reserved per captured graph (the mix tables of one decode step).
+const GRAPH_TAB: usize = 1 << 14;
+
+struct DecGraphs {
+    /// Persistent batch description (capacity `DEC_ROWS` rows / `DEC_ROWS + 1` items).
+    batch: RefCell<Batch>,
+    graphs: RefCell<HashMap<usize, SendGraph>>,
+    /// Buckets whose first (eager) run populated the scratch pools / lazily-grown kernel scratch.
+    warmed: RefCell<std::collections::HashSet<usize>>,
+    logits: RefCell<CudaSlice<f32>>,
+    normed: RefCell<CudaSlice<f32>>,
+    dummy_state: CudaSlice<f32>,
+    dummy_block: u32,
+    /// Fixed block-table row stride of the persistent batch.
+    max_blocks: usize,
+    capturing: Cell<bool>,
+    /// Pointer-table uploads recorded during capture, applied after `end_capture`.
+    tab_pending: RefCell<Vec<(usize, Vec<u64>)>>,
+    tab_limit: Cell<usize>,
+}
+
+/// `TLLM_INK_PROFILE=1`: per-phase GPU time of single-row decode forwards (CUDA events between phases;
+/// runs eagerly, no graphs). Logged every 20 steps.
+#[derive(Default)]
+struct Prof {
+    evs: Vec<(&'static str, cudarc::driver::CudaEvent)>,
+    acc: BTreeMap<&'static str, f64>,
+    steps: usize,
+    total: f64,
+}
+
 pub struct InklingBackend {
     cfg: InkConfig,
     s: Arc<CudaStream>,
@@ -644,18 +819,32 @@ pub struct InklingBackend {
     state_floats: usize,
     states: HashMap<SeqId, SeqState>,
     pending: HashMap<SeqId, Pending>,
-    pool: RefCell<HashMap<usize, Vec<CudaSlice<f32>>>>,
+    pool: RefCell<ScratchPool>,
     rows_cap: Cell<usize>,
     tab: RefCell<CudaSlice<u64>>,
     tab_cursor: Cell<usize>,
     max_rows: usize,
+    device_moe: bool,
+    /// CUDA-graph decode: persistent batch buffers, per-bucket graphs, dummy state/block for padding rows.
+    dg: Option<DecGraphs>,
+    prof: Option<RefCell<Prof>>,
+    moe_ids: RefCell<CudaSlice<u32>>,
+    moe_wts: RefCell<CudaSlice<f32>>,
+    moe_mid: RefCell<CudaSlice<f32>>,
 }
 
 impl InklingBackend {
     pub fn load(path: impl AsRef<std::path::Path>, cfg: InkConfig, opts: InkLoadOpts) -> Result<Self> {
         let ctx = CudaContext::new(opts.ordinal).context("create CUDA context")?;
-        let k = Kernels::load(&ctx)?;
-        let s = ctx.default_stream();
+        // Single stream: cross-stream event tracking is pure overhead and breaks CUDA-graph capture.
+        unsafe { ctx.disable_event_tracking() };
+        // CUDA-graph capture needs a real (non-default) stream.
+        let (s, capturable) = match ctx.new_stream() {
+            Ok(ns) => (ns, true),
+            Err(_) => (ctx.default_stream(), false),
+        };
+        let mut k = Kernels::load(&ctx)?;
+        k.set_stream(s.clone());
         let ik = InkKernels::load(&s)?;
         let g = Gguf::open(&path)?;
         let h = cfg.hidden;
@@ -680,9 +869,9 @@ impl InklingBackend {
             let v = |suffix: &str| fvec(&format!("{p}.{suffix}"));
             let gate_up = load_experts(&g, &s, &format!("{p}.ffn_gate_up_exps.weight"))?;
             let down = load_experts(&g, &s, &format!("{p}.ffn_down_exps.weight"))?;
-            ensure!(gate_up.len() == cfg.n_experts && down.len() == cfg.n_experts, "{p}: expert count mismatch");
-            let n_ff = down[0].n_in;
-            ensure!(gate_up[0].n_out == 2 * n_ff, "{p}: fused gate_up width {} != 2 * {n_ff}", gate_up[0].n_out);
+            ensure!(gate_up.w.len() == cfg.n_experts && down.w.len() == cfg.n_experts, "{p}: expert count mismatch");
+            let n_ff = down.w[0].n_in;
+            ensure!(gate_up.w[0].n_out == 2 * n_ff, "{p}: fused gate_up width {} != 2 * {n_ff}", gate_up.w[0].n_out);
             layers.push(InkLayer {
                 is_swa,
                 n_head: cfg.n_q_heads[i],
@@ -717,10 +906,13 @@ impl InklingBackend {
                     .has_tensor(&format!("{p}.exp_probs_b.bias"))
                     .then(|| load_f32_vec(&g, &s, &format!("{p}.exp_probs_b.bias")).map(|(_, h)| h))
                     .transpose()?,
+                router_bias_dev: None,
                 gate_up,
                 down,
                 n_ff,
             });
+            let li = layers.last_mut().unwrap();
+            li.router_bias_dev = li.router_bias.as_ref().map(|b| s.clone_htod(b)).transpose()?;
             if (i + 1) % 8 == 0 || i + 1 == cfg.n_layers {
                 tracing::info!("Inkling-2: loaded {}/{} layers", i + 1, cfg.n_layers);
             }
@@ -756,7 +948,9 @@ impl InklingBackend {
         let free_budget = ctx.mem_get_info().ok().map(|(f, _)| (f as f64 * 0.8) as u64);
         let budget = match (opts.kv_bytes_budget, free_budget) {
             (0, Some(f)) => f / 2,
-            (b, Some(f)) => b.min(f),
+            // The planner sizes weights from the nominal GGUF types (NVFP4 experts read as 8-bit), so its KV
+            // budget is far too small; the weights are resident by now, so size KV from the real free VRAM.
+            (b, Some(f)) => b.max(f * 9 / 10).min(f),
             (b, None) => b,
         };
         let num_blocks = if budget == 0 {
@@ -772,6 +966,67 @@ impl InklingBackend {
         );
         let ones = s.clone_htod(&vec![1.0f32; cfg.head_dim.max(1)])?;
         let tab = s.alloc_zeros::<u64>(TAB_CAP)?;
+        let max_top = layers.iter().map(|l| l.top_k).max().unwrap_or(1);
+        let max_ff = layers.iter().map(|l| l.n_ff).max().unwrap_or(1);
+        let device_moe = max_top <= 64
+            && cfg.hidden % 64 == 0
+            && layers.iter().all(|l| l.n_ff % 64 == 0)
+            && cfg.n_experts <= 512
+            && std::env::var("TLLM_INK_HOST_MOE").is_err()
+            && layers.iter().all(|l| {
+                [l.gate_up.ty(), l.down.ty()].iter().all(|t| {
+                    matches!(
+                        t,
+                        GgmlType::NVFP4
+                            | GgmlType::Q8_0
+                            | GgmlType::Q5K
+                            | GgmlType::Q4K
+                            | GgmlType::Q6K
+                            | GgmlType::MXFP4
+                    )
+                })
+            });
+        let dg = if device_moe
+            && capturable
+            && std::env::var("TLLM_INK_NO_GRAPH").is_err()
+            && std::env::var("TLLM_INK_PROFILE").is_err()
+        {
+            let n_blocks = kv_pool.num_blocks;
+            let max_blocks = (opts.max_context.max(1).div_ceil(block_size) + 1).min(n_blocks).max(1);
+            let cap_i = DEC_ROWS + 1;
+            Some(DecGraphs {
+                batch: RefCell::new(Batch {
+                    m: 0,
+                    n_items: 0,
+                    tok_item: s.alloc_zeros(DEC_ROWS)?,
+                    tok_pos: s.alloc_zeros(DEC_ROWS)?,
+                    item_start: s.alloc_zeros(cap_i)?,
+                    item_len: s.alloc_zeros(cap_i)?,
+                    state_ptrs: s.alloc_zeros(cap_i)?,
+                    slots: s.alloc_zeros(DEC_ROWS)?,
+                    btables: s.alloc_zeros(cap_i * max_blocks)?,
+                    max_blocks,
+                    tau: s.alloc_zeros(DEC_ROWS)?,
+                    ids: s.alloc_zeros(DEC_ROWS)?,
+                }),
+                graphs: RefCell::new(HashMap::new()),
+                warmed: RefCell::new(Default::default()),
+                logits: RefCell::new(s.alloc_zeros(DEC_ROWS * cfg.vocab)?),
+                normed: RefCell::new(s.alloc_zeros(DEC_ROWS * cfg.hidden)?),
+                dummy_state: s.alloc_zeros(state_floats)?,
+                dummy_block: (n_blocks - 1) as u32,
+                max_blocks,
+                capturing: Cell::new(false),
+                tab_pending: RefCell::new(Vec::new()),
+                tab_limit: Cell::new(0),
+            })
+        } else {
+            None
+        };
+        let moe_ids = RefCell::new(s.alloc_zeros::<u32>(DEC_ROWS * max_top)?);
+        let moe_wts = RefCell::new(s.alloc_zeros::<f32>(DEC_ROWS * max_top)?);
+        let moe_mid = RefCell::new(s.alloc_zeros::<f32>(DEC_ROWS * max_top * max_ff)?);
+
         let mut cfg = cfg;
         if opts.max_context > 0 {
             cfg.max_context = opts.max_context.min(cfg.max_context);
@@ -799,29 +1054,69 @@ impl InklingBackend {
             tab: RefCell::new(tab),
             tab_cursor: Cell::new(0),
             max_rows: opts.max_rows.max(64),
+            device_moe,
+            dg,
+            prof: std::env::var("TLLM_INK_PROFILE").ok().map(|_| RefCell::new(Prof::default())),
+            moe_ids,
+            moe_wts,
+            moe_mid,
         })
+    }
+
+    /// Close the current profiling phase under `name` (no-op unless `TLLM_INK_PROFILE` is set).
+    fn lap(&self, b: &Batch, name: &'static str) {
+        let Some(p) = &self.prof else { return };
+        if b.m != 1 {
+            return;
+        }
+        if let Ok(ev) = self.s.context().new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT)) {
+            if ev.record(&self.s).is_ok() {
+                p.borrow_mut().evs.push((name, ev));
+            }
+        }
     }
 
     // ---- scratch buffers -------------------------------------------------------------------
 
     fn ensure_rows(&self, m: usize) {
-        if m > self.rows_cap.get() {
-            self.pool.borrow_mut().clear();
-            self.rows_cap.set(m.max(64).next_power_of_two());
+        // Decode-sized forwards (<= DEC_ROWS rows) always use 64-row buffers, which are never freed: the
+        // CUDA-graph decode steps bake their addresses. Larger (prefill) forwards use power-of-two caps and
+        // drop the previous big cap's buffers when they grow.
+        let want = if m <= DEC_ROWS { DEC_ROWS } else { m.next_power_of_two() };
+        let cur = self.rows_cap.get();
+        if want != cur {
+            if cur > DEC_ROWS && want > cur {
+                self.pool.borrow_mut().retain(|k, _| k.0 != cur);
+            }
+            self.rows_cap.set(want);
         }
     }
 
     /// A `[rows_cap, dim]` f32 scratch buffer (contents unspecified).
     fn buf(&self, dim: usize) -> Result<CudaSlice<f32>> {
         let len = self.rows_cap.get() * dim;
-        if let Some(b) = self.pool.borrow_mut().get_mut(&len).and_then(|v| v.pop()) {
+        if let Some(b) = self.pool.borrow_mut().get_mut(&(self.rows_cap.get(), len)).and_then(|v| v.pop()) {
             return Ok(b);
+        }
+        if self.dg.as_ref().is_some_and(|d| d.capturing.get()) {
+            bail!("scratch pool miss during CUDA-graph capture (dim {dim}, rows {})", self.rows_cap.get());
         }
         Ok(self.s.alloc_zeros::<f32>(len)?)
     }
 
     fn give(&self, b: CudaSlice<f32>) {
-        self.pool.borrow_mut().entry(b.len()).or_default().push(b);
+        let key = (self.rows_cap.get(), b.len());
+        self.pool.borrow_mut().entry(key).or_default().push(b);
+    }
+
+    /// Return the buffers of depth-attention blocks no longer referenced elsewhere to the scratch pool
+    /// (dropping them instead would free device memory mid-forward, which CUDA-graph capture forbids).
+    fn recycle(&self, blocks: Vec<Blk>) {
+        for bl in blocks {
+            if let Ok(buf) = Arc::try_unwrap(bl) {
+                self.give(buf);
+            }
+        }
     }
 
     fn copy_buf(&self, src: &CudaSlice<f32>, dim: usize) -> Result<CudaSlice<f32>> {
@@ -856,10 +1151,19 @@ impl InklingBackend {
         }
         host.extend(blocks.iter().map(|bl| self.ptr_of(bl)));
         let off = self.tab_cursor.get();
-        ensure!(off + host.len() <= TAB_CAP, "device pointer table exhausted");
+        let capturing = self.dg.as_ref().is_some_and(|d| d.capturing.get());
+        let limit = if capturing { self.dg.as_ref().map_or(0, |d| d.tab_limit.get()) } else { 1 << 16 };
+        ensure!(off + host.len() <= limit.min(TAB_CAP), "device pointer table exhausted");
         self.tab_cursor.set(off + host.len());
         let mut tab = self.tab.borrow_mut();
-        self.s.memcpy_htod(&host, &mut tab.slice_mut(off..off + host.len()))?;
+        if capturing {
+            // Pointer values are fixed for the lifetime of the graph: upload them after capture ends.
+            if let Some(d) = &self.dg {
+                d.tab_pending.borrow_mut().push((off, host.clone()));
+            }
+        } else {
+            self.s.memcpy_htod(&host, &mut tab.slice_mut(off..off + host.len()))?;
+        }
         self.ik.mix(
             &tab.slice(off..off + host.len()),
             n_q as u32,
@@ -915,10 +1219,49 @@ impl InklingBackend {
     }
 
     /// Routed experts of one layer; returns `[m, hidden]` (before the FFN post-conv).
+    ///
+    /// Up to [`DEC_ROWS`] rows (decode / verify steps) run entirely on the device: router logits ->
+    /// `ink_route` -> fused gate_up+SiTU GEMV -> fused down GEMV with the routed-weight sum. Larger
+    /// groups (prefill chunks) read the router logits back and run each active expert as a batched GEMM.
     fn run_moe(&self, b: &Batch, l: &InkLayer, ffn_normed: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let (m, h, n_exp, n_ff) = (b.m, self.cfg.hidden, self.cfg.n_experts, l.n_ff);
         let mut logits = self.buf(n_exp)?;
         l.router.matmul(&self.k, &mut logits, ffn_normed, None, m as u32)?;
+        self.lap(b, "c3 router");
+        if m <= DEC_ROWS && self.device_moe {
+            let top_k = l.top_k;
+            let mut out = self.buf(h)?;
+            let (mut ids, mut wts, mut mid) =
+                (self.moe_ids.borrow_mut(), self.moe_wts.borrow_mut(), self.moe_mid.borrow_mut());
+            self.ik.route(
+                &mut ids,
+                &mut wts,
+                &logits,
+                l.router_bias_dev.as_ref(),
+                m as u32,
+                n_exp as u32,
+                top_k as u32,
+                self.cfg.weights_scale,
+            )?;
+            self.give(logits);
+            self.lap(b, "c4 route");
+            self.ik.moe_up(
+                &mut mid,
+                ffn_normed,
+                &ids,
+                &l.gate_up,
+                (m * top_k) as u32,
+                h as u32,
+                n_ff as u32,
+                top_k as u32,
+                self.cfg.situ_beta,
+                self.cfg.situ_linear_beta,
+            )?;
+            self.lap(b, if l.gate_up.ty() == GgmlType::NVFP4 { "c5a moe up nvfp4" } else { "c5a moe up other" });
+            self.ik.moe_down(&mut out, &mid, &ids, &wts, &l.down, m as u32, n_ff as u32, h as u32, top_k as u32)?;
+            self.lap(b, if l.down.ty() == GgmlType::NVFP4 { "c5b moe down nvfp4" } else { "c5b moe down other" });
+            return Ok(out);
+        }
         let mut host = vec![0.0f32; m * n_exp];
         self.s.memcpy_dtoh(&logits.slice(0..m * n_exp), &mut host)?;
         self.s.synchronize()?;
@@ -931,7 +1274,7 @@ impl InklingBackend {
                 l.top_k,
                 self.cfg.weights_scale,
             ) {
-                by_exp.entry(e).or_default().push((r as u32, w));
+                by_exp.entry(e).or_default().push((r as u32, w * l.down.scale(e)));
             }
         }
         let mut out = self.buf(h)?;
@@ -952,7 +1295,11 @@ impl InklingBackend {
             let n = z - a;
             let (idx, w) = (idx_dev.slice(a..z), w_dev.slice(a..z));
             self.ik.gather_rows(&mut gx, ffn_normed, &idx, (n * h) as u32, h as u32)?;
-            l.gate_up[e].matmul(&self.k, &mut gu, &gx, None, n as u32)?;
+            l.gate_up.w[e].matmul(&self.k, &mut gu, &gx, None, n as u32)?;
+            let gs = l.gate_up.scale(e);
+            if gs != 1.0 {
+                self.k.scale(&mut gu, gs, (n * 2 * n_ff) as u32)?;
+            }
             self.ik.situ(
                 &mut mid,
                 &gu,
@@ -961,7 +1308,7 @@ impl InklingBackend {
                 self.cfg.situ_beta,
                 self.cfg.situ_linear_beta,
             )?;
-            l.down[e].matmul(&self.k, &mut dn, &mid, None, n as u32)?;
+            l.down.w[e].matmul(&self.k, &mut dn, &mid, None, n as u32)?;
             self.ik.scatter_add_w(&mut out, &dn, &idx, &w, (n * h) as u32, h as u32)?;
         }
         for t in [gx, gu, mid, dn] {
@@ -1012,6 +1359,7 @@ impl InklingBackend {
             }
             raw = ctl;
         }
+        self.lap(b, "a1 attn mix");
         let ins: Vec<CudaSlice<f32>> = if l.is_swa {
             let w = l.attn_norm.as_ref().context("SWA layer missing attn_norm")?;
             let v: Vec<_> = raw.iter().map(|r| self.norm(b, r, w)).collect::<Result<_>>()?;
@@ -1029,15 +1377,18 @@ impl InklingBackend {
         for r in raw {
             self.give(r);
         }
+        self.lap(b, "a2 attn in norm");
         let inp = |j: usize| &ins[if ins.len() == 1 { 0 } else { j }];
 
         // 2. projections.
         let mut q = self.proj(b, &l.wq, inp(0))?;
         let k_raw = self.proj(b, &l.wk, inp(1))?;
         let v_raw = self.proj(b, &l.wv, inp(2))?;
+        self.lap(b, "a3 proj q,k,v");
         let mut r_cur = self.proj(b, &l.rel, inp(0))?;
         let sinks = self.proj(b, &l.sink_proj, inp(0))?;
         let mut attn_gate = self.proj(b, &l.w_gate, inp(0))?;
+        self.lap(b, "a4 proj rel,sink,gate");
         let (k_dyn, v_dyn) = match (&l.k_conv_proj, &l.v_conv_proj) {
             (Some(kp), Some(vp)) => (Some(self.proj(b, kp, inp(1))?), Some(self.proj(b, vp, inp(2))?)),
             _ => (None, None),
@@ -1045,6 +1396,7 @@ impl InklingBackend {
         for t in ins {
             self.give(t);
         }
+        self.lap(b, "a5 proj dyn taps");
         let n_conv = cfg.n_conv as u32;
         let mut k = self.buf(kv_dim)?;
         let mut v = self.buf(kv_dim)?;
@@ -1074,6 +1426,7 @@ impl InklingBackend {
             self.give(t);
         }
 
+        self.lap(b, "a6 k/v conv");
         // 3. clip / normalize; full-attention layers also apply the log-scaled position multiplier.
         let tau = (!l.is_swa).then_some(&b.tau);
         self.ik.l2_clip(&mut q, Some(&l.q_clip), tau, mu, nqh as u32, hd as u32, cfg.qk_clip)?;
@@ -1081,6 +1434,7 @@ impl InklingBackend {
         self.k.rms_norm_inplace(&mut v, &self.ones, cfg.eps, (m * nkvh) as u32, hd as u32)?;
         self.ik.l2_clip(&mut r_cur, Some(&l.rel_clip), tau, mu, nqh as u32, n_rel as u32, cfg.rel_clip)?;
 
+        self.lap(b, "a7 clips+norms");
         // 4. K/V into the paged pool and relative-bias sink attention.
         let mut attn_out = self.buf(q_dim)?;
         {
@@ -1096,6 +1450,7 @@ impl InklingBackend {
                 n_extent: l.n_extent as u32,
                 window: if l.is_swa { cfg.sliding_window as u32 } else { 0 },
             };
+            self.lap(b, "a8 kv write");
             self.ik.attn(
                 &mut attn_out,
                 &q,
@@ -1115,11 +1470,14 @@ impl InklingBackend {
             self.give(t);
         }
 
+        self.lap(b, "a9 attention");
         // 5. sigmoid output gate, wo, post-conv.
         self.k.sigmoid_inplace(&mut attn_gate, (m * q_dim) as u32)?;
         self.k.mul_assign(&mut attn_out, &attn_gate, (m * q_dim) as u32)?;
         self.give(attn_gate);
+        self.lap(b, "b1 gate mul");
         let wo_out = self.proj(b, &l.wo, &attn_out)?;
+        self.lap(b, "b2 wo");
         self.give(attn_out);
         let mut attn_o = self.buf(h)?;
         self.ik.convolve(
@@ -1135,6 +1493,7 @@ impl InklingBackend {
         )?;
         self.give(wo_out);
 
+        self.lap(b, "b3 wo post conv");
         // 6. block attention residual boundary.
         let ffn_inp = if ip.is_multiple_of(cfg.attn_res_block_size) {
             blocks.push(Arc::new(self.copy_buf(cur_in, h)?));
@@ -1145,21 +1504,26 @@ impl InklingBackend {
         };
 
         // 7. MoE FFN: depth mix, optional loop control, norm, routed SiTU-GLU experts, post-conv.
+        self.lap(b, "b4 residual");
         let mut ffn_x = self.mix(b, blocks, &ffn_inp, &l.ffn_res_query, 1)?.pop().context("mix returned no output")?;
         if let (Some(msgs), Some(lp)) = (msgs, lp) {
             let c = self.control(b, &ffn_x, &msgs[3], lp, 3)?;
             self.give(std::mem::replace(&mut ffn_x, c));
         }
+        self.lap(b, "c1 ffn mix");
         let ffn_normed = self.norm(b, &ffn_x, &l.ffn_norm)?;
         self.give(ffn_x);
+        self.lap(b, "c2 ffn norm");
         let moe = self.run_moe(b, l, &ffn_normed)?;
         self.give(ffn_normed);
         let mut moe_conv = self.buf(h)?;
         self.ik.convolve(&mut moe_conv, &moe, &l.ffn_post_conv, None, b, ffn_post_off as u32, h as u32, n_conv, 0)?;
         self.give(moe);
+        self.lap(b, "c6 ffn post conv");
         let mut out = ffn_inp;
         self.k.add_assign(&mut out, &moe_conv, (m * h) as u32)?;
         self.give(moe_conv);
+        self.lap(b, "c7 add");
         Ok(out)
     }
 
@@ -1171,7 +1535,15 @@ impl InklingBackend {
         // Items with multimodal soft-token overrides skip the embedding norm (CPU-reference behavior).
         let normed = self.norm(b, &x, &self.tok_norm)?;
         let mut row0 = 0usize;
-        for it in items {
+        let no_overrides = items.iter().all(|it| it.embed_overrides.is_empty());
+        let normed = if no_overrides {
+            self.give(std::mem::replace(&mut x, normed));
+            None
+        } else {
+            Some(normed)
+        };
+        for it in items.iter().filter(|_| !no_overrides) {
+            let normed = normed.as_ref().context("embed norm")?;
             let n = it.tokens.len();
             if it.embed_overrides.is_empty() {
                 self.s
@@ -1189,7 +1561,9 @@ impl InklingBackend {
             }
             row0 += n;
         }
-        self.give(normed);
+        if let Some(n) = normed {
+            self.give(n);
+        }
 
         let cfg = &self.cfg;
         let mut blocks: Vec<Blk> = Vec::new();
@@ -1222,7 +1596,8 @@ impl InklingBackend {
                 if pass > 0 {
                     bank = blocks.get(prelude_blocks.len() + 1..).map(|s| s.to_vec()).unwrap_or_default();
                     bank_out = Some(std::mem::replace(&mut cur, self.copy_buf(&prelude, h)?));
-                    blocks = prelude_blocks.clone();
+                    let old = std::mem::replace(&mut blocks, prelude_blocks.clone());
+                    self.recycle(old);
                 }
                 for ip in cfg.core_start..cfg.core_end {
                     if pass == 0 {
@@ -1241,7 +1616,9 @@ impl InklingBackend {
                 if let Some(bo) = bank_out {
                     self.give(bo);
                 }
+                self.recycle(bank);
             }
+            self.recycle(prelude_blocks);
             self.give(prelude);
             for il in cfg.core_end..cfg.n_layers {
                 step(&mut cur, il, il, &mut blocks, None, None)?;
@@ -1249,11 +1626,7 @@ impl InklingBackend {
         }
         let mixed = self.mix(b, &blocks, &cur, &self.output_res_query, 1)?.pop().context("mix returned no output")?;
         self.give(cur);
-        for bl in blocks {
-            if let Ok(buf) = Arc::try_unwrap(bl) {
-                self.give(buf);
-            }
-        }
+        self.recycle(blocks);
         Ok(mixed)
     }
 
@@ -1356,7 +1729,11 @@ impl InklingBackend {
                 );
             }
         }
-        let res = self.run_group(items, all_rows);
+        let res = if self.graph_eligible(items) {
+            self.run_group_graph(items, all_rows)
+        } else {
+            self.run_group(items, all_rows)
+        };
         if res.is_err() {
             for it in items {
                 self.states.remove(&it.seq);
@@ -1370,6 +1747,185 @@ impl InklingBackend {
             }
         }
         res
+    }
+
+    fn graph_eligible(&self, items: &[ForwardItem]) -> bool {
+        let Some(d) = &self.dg else { return false };
+        let m: usize = items.iter().map(|it| it.tokens.len()).sum();
+        m <= DEC_ROWS
+            && items.len() < DEC_ROWS
+            && items.iter().all(|it| it.embed_overrides.is_empty() && it.block_table.len() <= d.max_blocks)
+    }
+
+    /// Decode / verify forwards of up to [`DEC_ROWS`] rows: the whole layer stack + LM head replayed from a
+    /// CUDA graph captured per row bucket (the second time a bucket is seen; the first run is eager).
+    fn run_group_graph(&self, items: &[ForwardItem], all_rows: bool) -> Result<Vec<Vec<Vec<f32>>>> {
+        let d = self.dg.as_ref().context("graph state")?;
+        let cfg = &self.cfg;
+        let (s, h, v) = (&self.s, cfg.hidden, cfg.vocab);
+        let m: usize = items.iter().map(|it| it.tokens.len()).sum();
+        let bucket = *GRAPH_BUCKETS.iter().find(|&&b| b >= m).context("no graph bucket")?;
+        let pad = bucket - m;
+        let gmb = d.max_blocks;
+        let ni = items.len() + usize::from(pad > 0);
+        let (mut ids, mut tok_item, mut tok_pos, mut slots, mut tau) = (vec![], vec![], vec![], vec![], vec![]);
+        let (mut item_start, mut item_len, mut sptrs) = (vec![], vec![], vec![]);
+        let mut btables = vec![0u32; ni * gmb];
+        {
+            let pool = self.kv_pool.borrow();
+            let bs = pool.block_size as u32;
+            let mut row = 0u32;
+            for (i, it) in items.iter().enumerate() {
+                ids.extend_from_slice(&it.tokens);
+                slots.extend(pool.build_slots(&it.block_table, it.start_pos, it.tokens.len())?);
+                btables[i * gmb..i * gmb + it.block_table.len()].copy_from_slice(&it.block_table);
+                item_start.push(row);
+                item_len.push(it.tokens.len() as u32);
+                row += it.tokens.len() as u32;
+                for t in 0..it.tokens.len() {
+                    let pos = it.start_pos + t;
+                    tok_item.push(i as u32);
+                    tok_pos.push(pos as u32);
+                    let ratio = ((pos + 1) as f32 / cfg.log_scale_floor.max(1e-6)).max(1.0);
+                    tau.push(1.0 + cfg.log_scale_alpha * ratio.ln());
+                }
+                sptrs.push(self.states[&it.seq].conv.device_ptr(s).0);
+            }
+            if pad > 0 {
+                // Padding rows form one pseudo-item over a scratch conv state and the reserved KV block.
+                btables[items.len() * gmb] = d.dummy_block;
+                item_start.push(m as u32);
+                item_len.push(pad as u32);
+                sptrs.push(d.dummy_state.device_ptr(s).0);
+                for _ in 0..pad {
+                    ids.push(0);
+                    tok_item.push(items.len() as u32);
+                    tok_pos.push(0);
+                    slots.push(d.dummy_block * bs);
+                    tau.push(1.0);
+                }
+            }
+        }
+        {
+            let mut b = d.batch.borrow_mut();
+            s.memcpy_htod(&ids, &mut b.ids.slice_mut(0..bucket))?;
+            s.memcpy_htod(&tok_item, &mut b.tok_item.slice_mut(0..bucket))?;
+            s.memcpy_htod(&tok_pos, &mut b.tok_pos.slice_mut(0..bucket))?;
+            s.memcpy_htod(&slots, &mut b.slots.slice_mut(0..bucket))?;
+            s.memcpy_htod(&tau, &mut b.tau.slice_mut(0..bucket))?;
+            s.memcpy_htod(&item_start, &mut b.item_start.slice_mut(0..ni))?;
+            s.memcpy_htod(&item_len, &mut b.item_len.slice_mut(0..ni))?;
+            s.memcpy_htod(&sptrs, &mut b.state_ptrs.slice_mut(0..ni))?;
+            s.memcpy_htod(&btables, &mut b.btables.slice_mut(0..ni * gmb))?;
+            b.m = bucket;
+            b.n_items = ni;
+            b.max_blocks = gmb;
+        }
+        self.ensure_rows(bucket);
+        let gprof = std::env::var("TLLM_INK_GPROF").is_ok();
+        let ev0 = if gprof {
+            self.s.context().new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT)).ok()
+        } else {
+            None
+        };
+        if let Some(e) = &ev0 {
+            e.record(s)?;
+        }
+        let launched = d.graphs.borrow().get(&bucket).map(|g| g.0.launch()).transpose()?.is_some();
+        if let (Some(e0), true) = (&ev0, launched) {
+            if let Ok(e1) = self.s.context().new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT)) {
+                e1.record(s)?;
+                e1.synchronize()?;
+                if let Ok(ms) = e0.elapsed_ms(&e1) {
+                    GPROF.with(|g| {
+                        let mut g = g.borrow_mut();
+                        g.0 += ms as f64;
+                        g.1 += 1;
+                        if g.1 % 50 == 0 {
+                            tracing::info!(
+                                "Inkling-2 graph replay: {:.2} ms GPU per step over {} steps (bucket {bucket})",
+                                g.0 / g.1 as f64,
+                                g.1
+                            );
+                        }
+                    });
+                }
+            }
+        }
+        if !launched {
+            let idx = GRAPH_BUCKETS.iter().position(|&b| b == bucket).unwrap_or(0);
+            let capture = d.warmed.borrow().contains(&bucket);
+            if capture {
+                self.tab_cursor.set((1 << 16) + idx * GRAPH_TAB);
+                d.tab_limit.set((1 << 16) + (idx + 1) * GRAPH_TAB);
+                d.tab_pending.borrow_mut().clear();
+                d.capturing.set(true);
+                s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+                let body = self.graph_body(items, bucket);
+                let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
+                d.capturing.set(false);
+                body?;
+                let g = g?.context("empty decode graph")?;
+                {
+                    let mut tab = self.tab.borrow_mut();
+                    for (off, host) in d.tab_pending.borrow().iter() {
+                        s.memcpy_htod(host, &mut tab.slice_mut(*off..*off + host.len()))?;
+                    }
+                }
+                g.launch()?;
+                d.graphs.borrow_mut().insert(bucket, SendGraph(g));
+                tracing::info!("Inkling-2: captured decode CUDA graph for {bucket} rows");
+            } else {
+                self.tab_cursor.set(0);
+                self.graph_body(items, bucket)?;
+                d.warmed.borrow_mut().insert(bucket);
+            }
+        }
+        // Read back the requested rows.
+        let mut out = Vec::with_capacity(items.len());
+        let lg = d.logits.borrow();
+        s.synchronize()?;
+        let mut row0 = 0usize;
+        for it in items {
+            let n = it.tokens.len();
+            let rows: Vec<usize> = if !it.need_logits {
+                vec![]
+            } else if all_rows {
+                (row0..row0 + n).collect()
+            } else {
+                vec![row0 + n - 1]
+            };
+            let mut vecs = Vec::with_capacity(rows.len());
+            for r in rows {
+                let mut host = vec![0.0f32; cfg.vocab_unpadded];
+                s.memcpy_dtoh(&lg.slice(r * v..r * v + cfg.vocab_unpadded), &mut host)?;
+                vecs.push(host);
+            }
+            out.push(vecs);
+            row0 += n;
+        }
+        let _ = h;
+        Ok(out)
+    }
+
+    /// Layer stack + output norm + LM head for the persistent batch, into the persistent logits buffer.
+    fn graph_body(&self, items: &[ForwardItem], bucket: usize) -> Result<()> {
+        let d = self.dg.as_ref().context("graph state")?;
+        let b = d.batch.borrow();
+        let (h, v) = (self.cfg.hidden, self.cfg.vocab);
+        let mixed = self.run_layers(&b, items)?;
+        let mut normed = d.normed.borrow_mut();
+        let mut logits = d.logits.borrow_mut();
+        self.k.rms_norm(&mut normed, &mixed, &self.output_norm, self.cfg.eps, bucket as u32, h as u32)?;
+        self.lm_head.as_ref().unwrap_or(&self.token_embd).matmul(&self.k, &mut logits, &normed, None, bucket as u32)?;
+        if (self.cfg.logit_scale - 1.0).abs() > f32::EPSILON {
+            self.k.scale(&mut logits, self.cfg.logit_scale, (bucket * v) as u32)?;
+        }
+        if self.cfg.final_softcap > 0.0 {
+            self.k.softcap(&mut logits, self.cfg.final_softcap, (bucket * v) as u32)?;
+        }
+        self.give(mixed);
+        Ok(())
     }
 
     fn run_group(&self, items: &[ForwardItem], all_rows: bool) -> Result<Vec<Vec<Vec<f32>>>> {
@@ -1414,7 +1970,14 @@ impl InklingBackend {
             tau: s.clone_htod(&tau)?,
             ids: s.clone_htod(&ids)?,
         };
+        if let Some(p) = &self.prof {
+            if m == 1 {
+                p.borrow_mut().evs.clear();
+            }
+        }
+        self.lap(&b, "start");
         let mixed = self.run_layers(&b, items)?;
+        self.lap(&b, "9 output mix");
         let mut sel = Vec::new();
         let mut row0 = 0usize;
         let mut counts = Vec::with_capacity(items.len());
@@ -1441,6 +2004,30 @@ impl InklingBackend {
             let mut rows = self.lm_rows(&mixed, &sel)?.into_iter();
             for c in counts {
                 out.push(rows.by_ref().take(c).collect());
+            }
+            self.lap(&b, "A lm head+dtoh");
+        }
+        if let Some(p) = &self.prof {
+            if m == 1 {
+                let _ = self.s.synchronize();
+                let mut p = p.borrow_mut();
+                let evs = std::mem::take(&mut p.evs);
+                for w in evs.windows(2) {
+                    if let Ok(ms) = w[0].1.elapsed_ms(&w[1].1) {
+                        *p.acc.entry(w[1].0).or_default() += ms as f64;
+                        p.total += ms as f64;
+                    }
+                }
+                p.steps += 1;
+                if p.steps.is_multiple_of(20) {
+                    let n = p.steps as f64;
+                    let mut line =
+                        format!("Inkling-2 step profile ({} steps, {:.2} ms/step GPU):", p.steps, p.total / n);
+                    for (k, v) in &p.acc {
+                        line.push_str(&format!(" [{k} {:.3}]", v / n));
+                    }
+                    tracing::info!("{line}");
+                }
             }
         }
         self.give(mixed);
@@ -1482,7 +2069,7 @@ impl Backend for InklingBackend {
     fn info(&self) -> BackendInfo {
         let pool = self.kv_pool.borrow();
         BackendInfo {
-            num_kv_blocks: pool.num_blocks,
+            num_kv_blocks: pool.num_blocks - usize::from(self.dg.is_some()),
             block_size: pool.block_size,
             vocab: self.cfg.vocab_unpadded,
             max_context: self.cfg.max_context,
@@ -1762,5 +2349,222 @@ mod tests {
         gpu.release(seq);
         gpu.release(2);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// On-device routing + fused expert GEMVs (NVFP4 and Q8_0 experts, per-expert tensor scales) against the
+    /// host reference (`route_experts` + dequantized dense math).
+    #[test]
+    fn device_moe_kernels_match_host_reference() {
+        if !crate::driver_present() {
+            eprintln!("skip device_moe_kernels_match_host_reference: no NVIDIA driver on this host");
+            return;
+        }
+        let ctx = CudaContext::new(0).unwrap();
+        let s = ctx.default_stream();
+        let ik = InkKernels::load(&s).unwrap();
+        let (h, n_ff, n_exp, top_k, m) = (128usize, 64usize, 24usize, 4usize, 3usize);
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as u32) as f32 / (1u64 << 31) as f32 - 0.5
+        };
+        for ty in [GgmlType::NVFP4, GgmlType::Q8_0] {
+            let mk = |n_out: usize, n_in: usize, rnd: &mut dyn FnMut() -> f32| -> (Vec<QuantWeight>, Vec<f32>) {
+                let mut ws = Vec::new();
+                let mut deq = Vec::new();
+                for _ in 0..n_exp {
+                    let raw: Vec<u8> = if ty == GgmlType::NVFP4 {
+                        let nb = n_in / 64 * n_out;
+                        let mut r = vec![0u8; nb * 36];
+                        for b in 0..nb {
+                            for j in 0..4 {
+                                r[b * 36 + j] = 0x30 + ((rnd().abs() * 64.0) as u8 & 0x0f);
+                            }
+                            for j in 0..32 {
+                                r[b * 36 + 4 + j] = ((rnd() + 0.5) * 255.0) as u8;
+                            }
+                        }
+                        r
+                    } else {
+                        let vals: Vec<f32> = (0..n_in * n_out).map(|_| rnd() * 0.2).collect();
+                        let mut r = Vec::new();
+                        ops::quantize_q8_0(&vals, &mut r);
+                        r
+                    };
+                    let mut d = vec![0f32; n_in * n_out];
+                    for (rr, dd) in raw.chunks(ty.bytes_for(n_in as u64)).zip(d.chunks_mut(n_in)) {
+                        ops::dequant_gguf_row(ty, rr, dd).unwrap();
+                    }
+                    deq.extend(d);
+                    ws.push(QuantWeight { bytes: crate::quant::upload_padded(&s, &raw).unwrap(), ty, n_in, n_out });
+                }
+                (ws, deq)
+            };
+            let (gu_w, gu_d) = mk(2 * n_ff, h, &mut rnd);
+            let (dn_w, dn_d) = mk(h, n_ff, &mut rnd);
+            let scales: Vec<f32> = (0..n_exp).map(|i| 0.5 + i as f32 * 0.05).collect();
+            let set = |w: Vec<QuantWeight>| {
+                let hp: Vec<u64> = w.iter().map(|q| q.bytes.device_ptr(&s).0).collect();
+                ExpertSet {
+                    ptrs: s.clone_htod(&hp).unwrap(),
+                    scale_dev: Some(s.clone_htod(&scales).unwrap()),
+                    scale_host: Some(scales.clone()),
+                    w,
+                }
+            };
+            let (gu, dn) = (set(gu_w), set(dn_w));
+            let x: Vec<f32> = (0..m * h).map(|_| rnd() * 2.0).collect();
+            let logits: Vec<f32> = (0..m * n_exp).map(|_| rnd() * 8.0).collect();
+            let bias: Vec<f32> = (0..n_exp).map(|_| rnd() * 0.1).collect();
+            let (xd, ld, bd) =
+                (s.clone_htod(&x).unwrap(), s.clone_htod(&logits).unwrap(), s.clone_htod(&bias).unwrap());
+            let mut ids = s.alloc_zeros::<u32>(m * top_k).unwrap();
+            let mut wts = s.alloc_zeros::<f32>(m * top_k).unwrap();
+            let mut mid = s.alloc_zeros::<f32>(m * top_k * n_ff).unwrap();
+            let mut out = s.alloc_zeros::<f32>(m * h).unwrap();
+            ik.route(&mut ids, &mut wts, &ld, Some(&bd), m as u32, n_exp as u32, top_k as u32, 2.5).unwrap();
+            ik.moe_up(&mut mid, &xd, &ids, &gu, (m * top_k) as u32, h as u32, n_ff as u32, top_k as u32, 4.0, 25.0)
+                .unwrap();
+            ik.moe_down(&mut out, &mid, &ids, &wts, &dn, m as u32, n_ff as u32, h as u32, top_k as u32).unwrap();
+            s.synchronize().unwrap();
+            let (got_ids, got_w, got) =
+                (s.clone_dtoh(&ids).unwrap(), s.clone_dtoh(&wts).unwrap(), s.clone_dtoh(&out).unwrap());
+            let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
+            for t in 0..m {
+                let r = route_experts(&logits[t * n_exp..(t + 1) * n_exp], Some(&bias), top_k, 2.5);
+                let mut want = vec![0f32; h];
+                for (k, &(e, w)) in r.iter().enumerate() {
+                    assert_eq!(got_ids[t * top_k + k] as usize, e, "{ty:?} route token {t} slot {k}");
+                    assert!((got_w[t * top_k + k] - w).abs() < 1e-5, "{ty:?} route weight");
+                    let mut mid_h = vec![0f32; n_ff];
+                    for i in 0..n_ff {
+                        let dot = |row: usize| -> f32 {
+                            (0..h).map(|c| x[t * h + c] * gu_d[(e * 2 * n_ff + row) * h + c]).sum::<f32>() * scales[e]
+                        };
+                        let (g, u) = (dot(i), dot(n_ff + i));
+                        mid_h[i] = 4.0 * (g / 4.0).tanh() * sig(g) * 25.0 * (u / 25.0).tanh();
+                    }
+                    for (r_i, wv) in want.iter_mut().enumerate() {
+                        let d: f32 = (0..n_ff).map(|c| mid_h[c] * dn_d[(e * h + r_i) * n_ff + c]).sum();
+                        *wv += d * scales[e] * w;
+                    }
+                }
+                for c in 0..h {
+                    let (a, b) = (want[c], got[t * h + c]);
+                    assert!((a - b).abs() <= 2e-3 * (1.0 + a.abs()), "{ty:?} token {t} col {c}: {a} vs {b}");
+                }
+            }
+        }
+    }
+
+    /// Kernel micro-benchmarks at Inkling-2-Mini shapes (`cargo test --release -p tllm-cuda --lib bench_ink -- --ignored
+    /// --nocapture`). Weights span a whole layer's worth of experts and routings rotate so the L2 stays cold.
+    #[test]
+    #[ignore]
+    fn bench_ink_kernels() {
+        if !crate::driver_present() {
+            return;
+        }
+        let ctx = CudaContext::new(0).unwrap();
+        let s = ctx.default_stream();
+        let ik = InkKernels::load(&s).unwrap();
+        let k = Kernels::load(&ctx).unwrap();
+        let (h, n_ff, n_exp, top_k) = (2304usize, 1152usize, 128usize, 8usize);
+        let mut seed = 7u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let mkset = |n_out: usize, n_in: usize, rnd: &mut dyn FnMut() -> u32| -> ExpertSet {
+            let per = GgmlType::NVFP4.bytes_for((n_in * n_out) as u64);
+            let raw: Vec<u8> = (0..per).map(|i| (rnd() as u8) & if i % 36 < 4 { 0x3f } else { 0xff }).collect();
+            let w: Vec<QuantWeight> = (0..n_exp)
+                .map(|_| QuantWeight {
+                    bytes: crate::quant::upload_padded(&s, &raw).unwrap(),
+                    ty: GgmlType::NVFP4,
+                    n_in,
+                    n_out,
+                })
+                .collect();
+            let hp: Vec<u64> = w.iter().map(|q| q.bytes.device_ptr(&s).0).collect();
+            ExpertSet { ptrs: s.clone_htod(&hp).unwrap(), scale_dev: None, scale_host: None, w }
+        };
+        let gu = mkset(2 * n_ff, h, &mut rnd);
+        let dn = mkset(h, n_ff, &mut rnd);
+        let timeit = |name: &str, bytes: f64, f: &mut dyn FnMut(usize)| {
+            for i in 0..8 {
+                f(i);
+            }
+            s.synchronize().unwrap();
+            let e0 = ctx.new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT)).unwrap();
+            let e1 = ctx.new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT)).unwrap();
+            e0.record(&s).unwrap();
+            let n = 200;
+            for i in 0..n {
+                f(i);
+            }
+            e1.record(&s).unwrap();
+            e1.synchronize().unwrap();
+            let us = e0.elapsed_ms(&e1).unwrap() as f64 * 1000.0 / n as f64;
+            eprintln!("BENCH {name:<34} {us:8.1} us  {:6.0} GB/s", bytes / us / 1e3);
+        };
+        for m in [1usize, 16] {
+            let pairs = m * top_k;
+            let ids_h: Vec<u32> = (0..64 * pairs).map(|_| rnd() % n_exp as u32).collect();
+            let ids = s.clone_htod(&ids_h).unwrap();
+            let wts = s.clone_htod(&vec![0.125f32; pairs]).unwrap();
+            let x = s.clone_htod(&(0..m * h).map(|i| (i % 7) as f32 * 0.1).collect::<Vec<f32>>()).unwrap();
+            let mut mid = s.alloc_zeros::<f32>(pairs * n_ff).unwrap();
+            let mut out = s.alloc_zeros::<f32>(m * h).unwrap();
+            let up_bytes = (pairs * 2 * n_ff * h) as f64 * 4.5 / 8.0;
+            let dn_bytes = (pairs * h * n_ff) as f64 * 4.5 / 8.0;
+            timeit(&format!("moe_up   m={m}"), up_bytes, &mut |i| {
+                let ids_v = ids.slice((i % 64) * pairs..(i % 64 + 1) * pairs);
+                let mut lb = ik.s.launch_builder(&ik.moe_up);
+                let (nin, nff, tk, ty, b, lb2) =
+                    (h as u32, n_ff as u32, top_k as u32, GgmlType::NVFP4 as u32, 4.0f32, 25.0f32);
+                let null = 0u64;
+                lb.arg(&mut mid)
+                    .arg(&x)
+                    .arg(&ids_v)
+                    .arg(&gu.ptrs)
+                    .arg(&null)
+                    .arg(&nin)
+                    .arg(&nff)
+                    .arg(&tk)
+                    .arg(&ty)
+                    .arg(&b)
+                    .arg(&lb2);
+                let cfg = LaunchConfig {
+                    grid_dim: (nff.div_ceil(16), pairs as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe { lb.launch(cfg) }.unwrap();
+            });
+            timeit(&format!("moe_down m={m}"), dn_bytes, &mut |i| {
+                let ids_v = ids.slice((i % 64) * pairs..(i % 64 + 1) * pairs);
+                let mut lb = ik.s.launch_builder(&ik.moe_down);
+                let (nin, hh, tk, ty) = (n_ff as u32, h as u32, top_k as u32, GgmlType::NVFP4 as u32);
+                let null = 0u64;
+                lb.arg(&mut out)
+                    .arg(&mid)
+                    .arg(&ids_v)
+                    .arg(&wts)
+                    .arg(&dn.ptrs)
+                    .arg(&null)
+                    .arg(&nin)
+                    .arg(&hh)
+                    .arg(&tk)
+                    .arg(&ty);
+                let cfg = LaunchConfig {
+                    grid_dim: (hh.div_ceil(8), m as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe { lb.launch(cfg) }.unwrap();
+            });
+        }
+        let _ = (&k, &ik);
     }
 }

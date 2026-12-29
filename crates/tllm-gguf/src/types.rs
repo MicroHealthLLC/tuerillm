@@ -43,6 +43,10 @@ pub enum GgmlType {
     Q1_0 = 41,
     /// 2-bit per weight block quant (`QK2_0 = 64`, 18 B = `f16 d` + `qs[16]`, ggml id 42).
     Q2_0 = 42,
+    /// NVIDIA NVFP4 (ggml id 40 upstream): 64 weights / 36 B = 4 x UE4M3 sub-block scales (16 weights)
+    /// and 32 B of E2M1 nibbles. Id 40 is read as `FP8E4M3` by `from_u32`; the Inkling-2 loader re-types
+    /// those tensors (`FP8E4M3` + a sibling `.scale` tensor) to this internal id (44).
+    NVFP4 = 44,
 }
 
 impl GgmlType {
@@ -99,6 +103,7 @@ impl GgmlType {
             Q4_0 | IQ4NL => (32, 18),
             Q1_0 => (128, 18),
             Q2_0 => (64, 18),
+            NVFP4 => (64, 36),
             Q4_1 => (32, 20),
             Q5_0 => (32, 22),
             Q5_1 => (32, 24),
@@ -162,6 +167,7 @@ impl GgmlType {
                 | IQ4NL
                 | IQ4XS
                 | MXFP4
+                | NVFP4
         )
     }
 
@@ -190,6 +196,7 @@ impl GgmlType {
                 | TQ1_0
                 | TQ2_0
                 | MXFP4
+                | NVFP4
         )
     }
 
@@ -231,6 +238,7 @@ impl GgmlType {
             FP8E4M3 => "FP8_E4M3",
             Q1_0 => "Q1_0",
             Q2_0 => "Q2_0",
+            NVFP4 => "NVFP4",
         }
     }
 }

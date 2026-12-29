@@ -441,6 +441,34 @@ pub fn dequant_tq2_0(blocks: &[u8], out: &mut [f32]) {
     }
 }
 
+/// UE4M3 (unsigned E4M3, bias 7) NVFP4 sub-block scale, halved to match the doubled E2M1 code points.
+#[inline]
+pub fn ue4m3_half(x: u8) -> f32 {
+    if x == 0 || x == 0x7f {
+        return 0.0;
+    }
+    let (exp, man) = ((x >> 3) & 0xf, (x & 7) as f32);
+    let raw = if exp == 0 { man * (1.0 / 512.0) } else { (1.0 + man / 8.0) * f32::from_bits((exp as u32 + 120) << 23) };
+    raw * 0.5
+}
+
+/// NVFP4: 64 weights per 36-byte block (`d[4]` UE4M3 scales per 16 weights, `qs[32]`; within a 16-weight
+/// sub-block byte `j` holds weight `j` in the low nibble and `j + 8` in the high nibble).
+pub fn dequant_nvfp4(blocks: &[u8], out: &mut [f32]) {
+    const KV: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+    assert_eq!(blocks.len() / 36 * 64, out.len());
+    for (b, o) in blocks.as_chunks::<36>().0.iter().zip(out.as_chunks_mut::<64>().0.iter_mut()) {
+        for s in 0..4 {
+            let d = ue4m3_half(b[s]);
+            for j in 0..8 {
+                let q = b[4 + s * 8 + j];
+                o[s * 16 + j] = KV[(q & 0xf) as usize] as f32 * d;
+                o[s * 16 + j + 8] = KV[(q >> 4) as usize] as f32 * d;
+            }
+        }
+    }
+}
+
 /// Q1_0: 128 1-bit weights per 18-byte block (`f16 d`, `qs[16]`; `bit ? d : -d`).
 pub fn dequant_q1_0(blocks: &[u8], out: &mut [f32]) {
     assert_eq!(blocks.len() / 18 * 128, out.len());
@@ -735,6 +763,7 @@ pub fn dequant_gguf_row(ty: tllm_gguf::GgmlType, bytes: &[u8], out: &mut [f32]) 
         TQ1_0 => dequant_tq1_0(bytes, out),
         TQ2_0 => dequant_tq2_0(bytes, out),
         MXFP4 => dequant_mxfp4(bytes, out),
+        NVFP4 => dequant_nvfp4(bytes, out),
         other => anyhow::bail!("unsupported GGUF weight type {:?}", other),
     }
     Ok(())

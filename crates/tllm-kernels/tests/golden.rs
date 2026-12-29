@@ -515,6 +515,7 @@ fn all_multibit_gguf_dequant_elem_match_ops_bit_exact() {
         (GgmlType::TQ1_0, 34),
         (GgmlType::TQ2_0, 35),
         (GgmlType::MXFP4, 39),
+        (GgmlType::NVFP4, 44),
     ];
 
     for &(ty, id) in cases {

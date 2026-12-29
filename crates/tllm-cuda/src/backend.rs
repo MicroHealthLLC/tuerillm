@@ -296,7 +296,7 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
             let cfg = crate::inkling::InkConfig::from_gguf(req.gguf)?;
             if req.cuda_graphs {
                 tracing::info!(
-                    "Inkling-2: CUDA-graph decode capture is not implemented for this backend; running eagerly"
+                    "Inkling-2: Inkling-2 decode graphs are captured inside the backend (TLLM_INK_NO_GRAPH=1 disables)"
                 );
             }
             if req.gpus.len() > 1 {

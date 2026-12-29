@@ -68,6 +68,10 @@ mod kernels {
     /// Inkling-2 kernels (`ink_*`): depth mix, short conv, L2 clip, rel-bias attention, SiTU-GLU.
     mod ink_k;
 
+    /// Inkling-2 on-device MoE: sigmoid top-k routing + warp-per-row grouped expert GEMVs (`ink_route_f32`,
+    /// `ink_moe_up_f32` with fused SiTU-GLU, `ink_moe_down_f32` with fused routed-weight sum).
+    mod ink_moe;
+
     /// Fused BF16 1-stage & 2-stage PCIe all-reduce, row deinterleavers, `[gate; up]` split+act,
     /// `argmax_rows_val_f32`, and on-GPU Gumbel-Max sampling.
     mod fused_ops;

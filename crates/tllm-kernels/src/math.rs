@@ -216,6 +216,7 @@ pub fn gguf_row_bytes(n_in: usize, ggml_type: u32) -> usize {
         34 => n_in / 256 * 54,    // TQ1_0
         35 => n_in / 256 * 66,    // TQ2_0
         39 => n_in / 32 * 17,     // MXFP4
+        44 => n_in / 64 * 36,     // NVFP4
         _ => 0,
     }
 }
@@ -451,8 +452,30 @@ pub unsafe fn dequant_gguf_elem(w: *const u8, e: usize, ggml_type: u32) -> f32 {
             let nib = if j < 16 { qb & 0x0f } else { qb >> 4 };
             MXFP4_VALUES[nib as usize] * d
         }
+        44 => {
+            // NVFP4: 64 elems / 36 B (4 UE4M3 sub-block scales + 32 B nibbles)
+            let base = (e / 64) * 36;
+            let j = e & 63;
+            let (s, r) = (j >> 4, j & 15);
+            let d = ue4m3_half(*w.add(base + s));
+            let qb = *w.add(base + 4 + s * 8 + (r & 7));
+            let nib = if r < 8 { qb & 0x0f } else { qb >> 4 };
+            MXFP4_VALUES[nib as usize] * 2.0 * d
+        }
         _ => 0.0,
     }
+}
+
+/// UE4M3 NVFP4 sub-block scale, halved (matches the doubled E2M1 code points; `0` / `0x7f` -> 0).
+#[inline]
+pub fn ue4m3_half(x: u8) -> f32 {
+    if x == 0 || x == 0x7f {
+        return 0.0;
+    }
+    let exp = ((x >> 3) & 0xf) as u32;
+    let man = (x & 7) as f32;
+    let raw = if exp == 0 { man * (1.0 / 512.0) } else { (1.0 + man * 0.125) * f32::from_bits((exp + 120) << 23) };
+    raw * 0.5
 }
 
 /// Read one KV element from a physical paged KV pool (`kv_dtype`: 0 = F16, 1 = BF16, 2 = FP8_E4M3).
