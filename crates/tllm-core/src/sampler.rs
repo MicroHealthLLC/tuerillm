@@ -22,6 +22,9 @@ pub struct SamplingParams {
     pub logprobs: bool,
     /// Number of top logprobs to return per token (0 = none).
     pub top_logprobs: u32,
+    /// Recurrent loop count of a looped model (Dory2.0), `1..=4`; `None` = the engine default (`TLLM_LOOPS`, else 4).
+    #[serde(default)]
+    pub loops: Option<u32>,
 }
 
 impl Default for SamplingParams {
@@ -38,6 +41,7 @@ impl Default for SamplingParams {
             logit_bias: HashMap::new(),
             logprobs: false,
             top_logprobs: 0,
+            loops: None,
         }
     }
 }

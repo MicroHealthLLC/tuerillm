@@ -17,11 +17,15 @@ use tllm_core::ops::{dequant_gguf_row, rms_norm, silu, softcap, squared_relu_cla
 use tllm_gguf::{GgmlType, Gguf};
 
 mod decode_api;
+mod dory2;
+#[cfg(test)]
+pub(crate) mod dory2_test;
 mod inkling2;
 pub(crate) mod nemotron_h;
 #[cfg(test)]
 pub(crate) mod nemotron_h_test;
 pub(crate) use decode_api::{DecodeDesc, DecodeFfn, DecodeMixer};
+pub(crate) use dory2::Dory2Model;
 #[doc(hidden)]
 pub use inkling2::{build_synthetic_inkling2_loop_gguf, build_synthetic_inkling2_nvfp4_gguf};
 pub(crate) use inkling2::{InkDesc, InkLayerDesc, InkWRef};
@@ -253,6 +257,8 @@ fn tensor_priority(name: &str, has_separate_output: bool) -> u8 {
         || name.contains("control_")
         // Inkling-2 looped-core control gates (`loop_{q,k,v,ffn}_ctrl_{down,gain,forget}`): small, hot every pass.
         || name.contains("loop_")
+        // Dory2.0 loop-seam state update (`state_update.weight`): applied once per loop.
+        || name.starts_with("state_update")
     {
         1
     } else if name.contains("_exps") {
@@ -604,6 +610,22 @@ pub(crate) struct HostWeight {
     pub n_out: usize,
     pub row_bytes: usize,
     pub ram: Option<Vec<u8>>,
+    /// Per-tensor F32 output multiplier of an NVFP4 weight (its `<name>.scale` sibling, llama.cpp `*_s`); `1.0` otherwise.
+    pub scale: f32,
+}
+
+/// The `<name>.scale` multiplier of an NVFP4 dense weight (`1.0` when the GGUF has none or the type is not NVFP4).
+pub(crate) fn dense_weight_scale(g: &Gguf, name: &str, ty: GgmlType) -> f32 {
+    if ty != GgmlType::NVFP4 {
+        return 1.0;
+    }
+    let Some(base) = name.strip_suffix(".weight") else { return 1.0 };
+    let Ok(t) = g.tensor(&format!("{base}.scale")) else { return 1.0 };
+    let mut v = [0.0f32; 1];
+    match g.tensor_bytes(t).ok().and_then(|b| dequant_gguf_row(t.ty, b, &mut v).ok()) {
+        Some(()) => v[0],
+        None => 1.0,
+    }
 }
 
 impl HostWeight {
@@ -616,7 +638,15 @@ impl HostWeight {
             Tier::HostRam => Some(g.tensor_bytes(t)?.to_vec()),
             Tier::GpuVram | Tier::MmapStream => None,
         };
-        Ok(Self { name: name.to_string(), ty: t.ty, n_in, n_out, row_bytes, ram })
+        Ok(Self {
+            name: name.to_string(),
+            ty: t.ty,
+            n_in,
+            n_out,
+            row_bytes,
+            ram,
+            scale: dense_weight_scale(g, name, t.ty),
+        })
     }
 
     fn bytes<'a>(&'a self, g: &'a Gguf) -> Result<&'a [u8]> {
@@ -646,11 +676,16 @@ impl HostWeight {
         n_rows: usize,
         n_threads: usize,
     ) -> Result<Vec<f32>> {
-        if let Some(gpu_out) = accel.try_matmul(&self.name, x, self.n_in, self.n_out, n_rows)? {
-            return Ok(gpu_out);
+        let mut out = if let Some(gpu_out) = accel.try_matmul(&self.name, x, self.n_in, self.n_out, n_rows)? {
+            gpu_out
+        } else {
+            let data = self.bytes(g)?;
+            matmul_cpu_mt(self.ty, data, self.n_in, self.n_out, self.row_bytes, x, n_rows, n_threads)?
+        };
+        if self.scale != 1.0 {
+            out.iter_mut().for_each(|v| *v *= self.scale);
         }
-        let data = self.bytes(g)?;
-        matmul_cpu_mt(self.ty, data, self.n_in, self.n_out, self.row_bytes, x, n_rows, n_threads)
+        Ok(out)
     }
 
     /// Several matmuls over `n_rows` inputs in one GPU submit where possible (one sync instead
@@ -678,7 +713,12 @@ impl HostWeight {
         jobs.iter()
             .zip(gpu)
             .map(|((w, x), out)| match out {
-                Some(o) => Ok(o),
+                Some(mut o) => {
+                    if w.scale != 1.0 {
+                        o.iter_mut().for_each(|v| *v *= w.scale);
+                    }
+                    Ok(o)
+                }
                 None => w.matmul(g, accel, x, n_rows, n_threads),
             })
             .collect()
@@ -1081,6 +1121,8 @@ enum MixerProj {
     DeltaNet(DeltaNetMixer),
     /// Nemotron-H Mamba-2 selective state-space mixer.
     Mamba2(nemotron_h::Mamba2Mixer),
+    /// Dory2.0 Gated DeltaProduct (multi-Householder delta rule) mixer.
+    DeltaProduct(dory2::DeltaProductMixer),
     /// Nemotron-H FFN/MoE blocks carry no sequence mixer.
     None,
 }
@@ -1194,6 +1236,10 @@ pub struct CpuGgufBackend {
     embd_norm_b: Option<Vec<f32>>,
     layers: Vec<DesktopLayer>,
     inkling2: Option<inkling2::Inkling2Model>,
+    /// Dory2.0 loop machinery; `layers` stay physical while `kv_dims` / `initial_recurrent` / `SeqState` are per *virtual* layer.
+    dory2: Option<Dory2Model>,
+    /// Per-sequence Dory2 loop count `K`.
+    seq_loops: HashMap<SeqId, usize>,
     /// Some layer reads a value residual (Ripple): the forward keeps the scaled embeddings as `x0`.
     has_vres: bool,
     output_norm_w: Option<Vec<f32>>,
@@ -1252,6 +1298,16 @@ impl CpuGgufBackend {
         let mut inkling2_model = None;
         let mut has_vres = false;
 
+        let mut dory2_model = None;
+        if cfg.family == Family::Dory2 {
+            let (l, m, kvd, init, snap) = dory2::load(&gguf, &cfg, &plan)?;
+            layers = l;
+            kv_dims = kvd;
+            initial_recurrent = init;
+            snapshot_bytes = snap;
+            has_recurrent = true;
+            dory2_model = Some(m);
+        }
         if cfg.family == Family::Inkling2 {
             let m = inkling2::Inkling2Model::load(&gguf, &cfg, &plan)?;
             kv_dims = m.slot_kv_dims().to_vec();
@@ -1261,7 +1317,7 @@ impl CpuGgufBackend {
             inkling2_model = Some(m);
         }
 
-        for i in 0..if inkling2_model.is_some() { 0 } else { cfg.n_layers } {
+        for i in 0..if inkling2_model.is_some() || dory2_model.is_some() { 0 } else { cfg.n_layers } {
             if cfg.family == Family::NemotronH {
                 let (layer, kv_dim, rec, snap) = nemotron_h::load_layer(&gguf, &cfg, &plan, i, &mut next_bank_id)?;
                 has_recurrent |= rec.is_some();
@@ -1455,7 +1511,7 @@ impl CpuGgufBackend {
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.post_attention_norm.bias"))?);
                     (None, None, ffn_nw, ffn_nb)
                 }
-                Family::Lfm2 | Family::Inkling2 | Family::NemotronH => (
+                Family::Lfm2 | Family::Inkling2 | Family::NemotronH | Family::Dory2 => (
                     None,
                     None,
                     load_opt_f32_vec(&gguf, &format!("{p}.ffn_norm.weight"))?,
@@ -1543,7 +1599,7 @@ impl CpuGgufBackend {
             };
 
             let (post_ffn_norm_w, post_ffn_norm_b) = match cfg.family {
-                Family::Qwen35 | Family::Lfm2 | Family::Inkling2 | Family::NemotronH => (None, None),
+                Family::Qwen35 | Family::Lfm2 | Family::Inkling2 | Family::NemotronH | Family::Dory2 => (None, None),
                 Family::MuseGlimmer | Family::Ripple | Family::Generic => {
                     let w = load_opt_f32_vec(&gguf, &format!("{p}.post_ffw_norm.weight"))?
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.ffn_post_norm.weight"))?)
@@ -1603,6 +1659,8 @@ impl CpuGgufBackend {
             embd_norm_b,
             layers,
             inkling2: inkling2_model,
+            dory2: dory2_model,
+            seq_loops: HashMap::new(),
             has_vres,
             output_norm_w,
             output_norm_b,
@@ -1696,6 +1754,7 @@ impl CpuGgufBackend {
             dr.release(seq);
         }
         self.kv_caches.remove(&seq);
+        self.seq_loops.remove(&seq);
     }
 
     /// Attach a desktop speculative drafter (DFlash-2 or standalone draft GGUF) for CPU-tier runs.
@@ -1819,6 +1878,98 @@ impl CpuGgufBackend {
     }
 
     #[allow(clippy::type_complexity)]
+    /// Causal GQA attention of `t_n` new tokens (positions `start_pos..`) over the full K/V history `[len, n_kvh, hd]`:
+    /// the GPU Flash-Attention kernel when the accelerator takes it, else the parallel CPU pool.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn causal_attention(
+        cfg: &DesktopModelConfig,
+        accel: &dyn ComputeAccel,
+        q: &[f32],
+        k_hist: &[f32],
+        v_hist: &[f32],
+        t_n: usize,
+        start_pos: usize,
+        n_qh: usize,
+        n_kvh: usize,
+        window: Option<usize>,
+    ) -> Result<Vec<f32>> {
+        let hd = cfg.head_dim;
+        let q_dim = n_qh * hd;
+        let gqa_group = (n_qh / n_kvh.max(1)).max(1);
+        if let Some(gpu_a) = accel.try_causal_attention(
+            q,
+            k_hist,
+            v_hist,
+            t_n,
+            start_pos,
+            n_qh,
+            n_kvh,
+            hd,
+            window.unwrap_or(0),
+            cfg.attn_scale,
+            cfg.attn_softcap,
+        )? {
+            Ok(gpu_a)
+        } else {
+            let mut cpu_out = vec![0.0f32; t_n * q_dim];
+            // One pool task per (token, query head); each writes its own `hd` slice.
+            let out_ptr = crate::pool::SyncMutPtr(cpu_out.as_mut_ptr());
+            let (attn_scale, attn_softcap) = (cfg.attn_scale, cfg.attn_softcap);
+            let q_ref = q;
+            let task = |idx: usize| {
+                let (ti, qh) = (idx / n_qh, idx % n_qh);
+                let abs_pos = start_pos + ti;
+                let k_start = window.map_or(0, |w| abs_pos.saturating_sub(w.saturating_sub(1)));
+                let k_end = abs_pos + 1;
+                let span = k_end - k_start;
+                let kvh = (qh / gqa_group).min(n_kvh - 1);
+                let q_vec = &q_ref[(ti * n_qh + qh) * hd..(ti * n_qh + qh + 1) * hd];
+                let mut scores = vec![0.0f32; span];
+                let mut max_s = f32::NEG_INFINITY;
+                for (si, kp) in (k_start..k_end).enumerate() {
+                    let k_vec = &k_hist[(kp * n_kvh + kvh) * hd..(kp * n_kvh + kvh + 1) * hd];
+                    let mut acc = [0.0f32; 8];
+                    for (qc, kc) in q_vec.as_chunks::<8>().0.iter().zip(k_vec.as_chunks::<8>().0) {
+                        for l in 0..8 {
+                            acc[l] += qc[l] * kc[l];
+                        }
+                    }
+                    let dot = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+                    let mut sc = dot * attn_scale;
+                    if attn_softcap > 0.0 {
+                        sc = attn_softcap * (sc / attn_softcap).tanh();
+                    }
+                    scores[si] = sc;
+                    if sc > max_s {
+                        max_s = sc;
+                    }
+                }
+                let mut sum_exp = 0.0f32;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    sum_exp += *s;
+                }
+                let inv = 1.0 / sum_exp.max(1e-12);
+                // SAFETY: tasks write disjoint `hd`-sized slices of `cpu_out`.
+                let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.ptr().add(idx * hd), hd) };
+                for (si, kp) in (k_start..k_end).enumerate() {
+                    let p = scores[si] * inv;
+                    let v_vec = &v_hist[(kp * n_kvh + kvh) * hd..(kp * n_kvh + kvh + 1) * hd];
+                    for d in 0..hd {
+                        dst[d] += p * v_vec[d];
+                    }
+                }
+            };
+            let n_tasks = t_n * n_qh;
+            if n_tasks * hd * (start_pos + t_n) < 200_000 {
+                (0..n_tasks).for_each(task);
+            } else {
+                crate::pool::global_pool().run(n_tasks, task);
+            }
+            Ok(cpu_out)
+        }
+    }
+
     fn project_qkv(
         &self,
         attn: &AttentionMixer,
@@ -2380,7 +2531,7 @@ impl CpuGgufBackend {
         if all_logits
             && it.tokens.len() > 1
             && it.embed_overrides.is_empty()
-            && (self.has_recurrent || self.inkling2.is_some())
+            && (self.has_recurrent || self.inkling2.is_some() || self.dory2.is_some())
         {
             let mut rows = Vec::with_capacity(it.tokens.len());
             let mut taps: Option<Vec<f32>> = None;
@@ -2404,9 +2555,11 @@ impl CpuGgufBackend {
         if self.inkling2.is_some() {
             return self.forward_inkling2(it, accel, all_logits);
         }
+        if self.dory2.is_some() {
+            return self.forward_dory2(it, accel, all_logits);
+        }
         let t_n = it.tokens.len();
         let h = self.cfg.hidden;
-        let q_dim = self.cfg.n_q_heads * self.cfg.head_dim;
         let hd = self.cfg.head_dim;
         let n_qh = self.cfg.n_q_heads;
         let n_taps = tap_layers.len();
@@ -2502,7 +2655,6 @@ impl CpuGgufBackend {
                 MixerProj::Attention(attn) => {
                     let n_kvh = attn.n_kv_heads;
                     let kv_dim = n_kvh * hd;
-                    let gqa_group = (n_qh / n_kvh.max(1)).max(1);
                     let (mut q, gate_opt, mut k, v) = self.project_qkv(attn, accel, &mixer_in, t_n, x0.as_deref())?;
 
                     let swa = self.cfg.is_swa.get(il).copied().unwrap_or(false);
@@ -2523,7 +2675,9 @@ impl CpuGgufBackend {
                     let k_hist = &cache.k[il];
                     let v_hist = &cache.v[il];
                     let window = if swa && self.cfg.sliding_window > 0 { Some(self.cfg.sliding_window) } else { None };
-                    let mut attn_out = if let Some(gpu_a) = accel.try_causal_attention(
+                    let mut attn_out = Self::causal_attention(
+                        &self.cfg,
+                        accel,
                         &q,
                         k_hist,
                         v_hist,
@@ -2531,72 +2685,8 @@ impl CpuGgufBackend {
                         it.start_pos,
                         n_qh,
                         n_kvh,
-                        hd,
-                        window.unwrap_or(0),
-                        self.cfg.attn_scale,
-                        self.cfg.attn_softcap,
-                    )? {
-                        gpu_a
-                    } else {
-                        let mut cpu_out = vec![0.0f32; t_n * q_dim];
-                        // One pool task per (token, query head); each writes its own `hd` slice.
-                        let out_ptr = crate::pool::SyncMutPtr(cpu_out.as_mut_ptr());
-                        let (attn_scale, attn_softcap, start_pos) =
-                            (self.cfg.attn_scale, self.cfg.attn_softcap, it.start_pos);
-                        let q_ref = &q;
-                        let task = |idx: usize| {
-                            let (ti, qh) = (idx / n_qh, idx % n_qh);
-                            let abs_pos = start_pos + ti;
-                            let k_start = window.map_or(0, |w| abs_pos.saturating_sub(w.saturating_sub(1)));
-                            let k_end = abs_pos + 1;
-                            let span = k_end - k_start;
-                            let kvh = (qh / gqa_group).min(n_kvh - 1);
-                            let q_vec = &q_ref[(ti * n_qh + qh) * hd..(ti * n_qh + qh + 1) * hd];
-                            let mut scores = vec![0.0f32; span];
-                            let mut max_s = f32::NEG_INFINITY;
-                            for (si, kp) in (k_start..k_end).enumerate() {
-                                let k_vec = &k_hist[(kp * n_kvh + kvh) * hd..(kp * n_kvh + kvh + 1) * hd];
-                                let mut acc = [0.0f32; 8];
-                                for (qc, kc) in q_vec.as_chunks::<8>().0.iter().zip(k_vec.as_chunks::<8>().0) {
-                                    for l in 0..8 {
-                                        acc[l] += qc[l] * kc[l];
-                                    }
-                                }
-                                let dot =
-                                    ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
-                                let mut sc = dot * attn_scale;
-                                if attn_softcap > 0.0 {
-                                    sc = attn_softcap * (sc / attn_softcap).tanh();
-                                }
-                                scores[si] = sc;
-                                if sc > max_s {
-                                    max_s = sc;
-                                }
-                            }
-                            let mut sum_exp = 0.0f32;
-                            for s in &mut scores {
-                                *s = (*s - max_s).exp();
-                                sum_exp += *s;
-                            }
-                            let inv = 1.0 / sum_exp.max(1e-12);
-                            // SAFETY: tasks write disjoint `hd`-sized slices of `cpu_out`.
-                            let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.ptr().add(idx * hd), hd) };
-                            for (si, kp) in (k_start..k_end).enumerate() {
-                                let p = scores[si] * inv;
-                                let v_vec = &v_hist[(kp * n_kvh + kvh) * hd..(kp * n_kvh + kvh + 1) * hd];
-                                for d in 0..hd {
-                                    dst[d] += p * v_vec[d];
-                                }
-                            }
-                        };
-                        let n_tasks = t_n * n_qh;
-                        if n_tasks * hd * (it.start_pos + t_n) < 200_000 {
-                            (0..n_tasks).for_each(task);
-                        } else {
-                            crate::pool::global_pool().run(n_tasks, task);
-                        }
-                        cpu_out
-                    };
+                        window,
+                    )?;
 
                     if let Some(gate) = gate_opt {
                         for (a, &g) in attn_out.iter_mut().zip(&gate) {
@@ -2634,6 +2724,7 @@ impl CpuGgufBackend {
                     self.kv_caches.get_mut(&it.seq).unwrap().recurrent[il] = Some(rec);
                     res?
                 }
+                MixerProj::DeltaProduct(_) => bail!("Dory2 layers run through forward_dory2"),
                 MixerProj::None => Vec::new(),
             };
 

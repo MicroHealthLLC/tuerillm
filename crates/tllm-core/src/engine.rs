@@ -251,6 +251,9 @@ pub trait Backend: Send {
     }
     /// Called when a sequence ends so per-sequence state (linear-attention state) can go.
     fn release(&mut self, _seq: SeqId) {}
+    /// Set the recurrent loop count (`1..=4`) of a looped model for `seq`, before its first forward.
+    /// Ignored by models without loops and once the sequence has started.
+    fn set_seq_loops(&mut self, _seq: SeqId, _loops: u32) {}
 }
 
 type EncodedImageReply = Result<Option<(usize, Vec<f32>)>>;
@@ -1156,6 +1159,11 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                 let mut prefill_sampling: Vec<Option<DeviceSampling>> = Vec::with_capacity(step.prefill.len());
                 for ch in &step.prefill {
                     let c = seqs.get_mut(&ch.seq).unwrap();
+                    if ch.start == 0 {
+                        if let Some(l) = c.req.params.loops {
+                            backend.set_seq_loops(ch.seq, l);
+                        }
+                    }
                     if ch.start > 0 && c.cached == 0 && ch.start == ch.start / info.block_size * info.block_size {
                         c.cached = ch.start;
                     }

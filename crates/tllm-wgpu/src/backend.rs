@@ -30,6 +30,9 @@ pub(crate) struct GpuWeightBuffer {
     /// limit, e.g. a 750 MB LM head on a 128 MiB-binding adapter). Chunk row counts are multiples
     /// of [`CHUNK_ROW_ALIGN`] so each chunk's output slice is a legal storage-buffer binding offset.
     pub(crate) chunks: Vec<WeightChunk>,
+    /// Per-tensor F32 output multiplier (NVFP4 `<name>.scale`); `1.0` otherwise. The resident graph applies it
+    /// after the matvec; the per-op path applies it in `HostWeight::matmul`, so [`Self::matmul`] is unscaled.
+    pub(crate) scale: f32,
 }
 
 pub(crate) struct WeightChunk {
@@ -77,7 +80,7 @@ pub(crate) const CHUNK_ROW_ALIGN: usize = 256;
 
 impl GpuWeightBuffer {
     fn single(ty: GgmlType, buf: wgpu::Buffer, rows: usize) -> Self {
-        Self { ty, chunks: vec![WeightChunk { buf, rows }] }
+        Self { ty, chunks: vec![WeightChunk { buf, rows }], scale: 1.0 }
     }
 
     /// Matmul over all chunks, interleaving the per-chunk outputs back into `[row][n_out]`.
@@ -1067,7 +1070,9 @@ impl WgpuBackend {
                 gpu_bytes += bytes.len() as u64;
                 if bytes.len() as u64 <= max_single_buf {
                     let buf = upload_weight(&device, &t.name, bytes, Backing::Mmap);
-                    weights.insert(t.name.clone(), GpuWeightBuffer::single(t.ty, buf, n_out));
+                    let mut gw = GpuWeightBuffer::single(t.ty, buf, n_out);
+                    gw.scale = crate::cpu::dense_weight_scale(&gguf, &t.name, t.ty);
+                    weights.insert(t.name.clone(), gw);
                 } else {
                     let row_bytes = t.ty.bytes_for(t.dims[0]);
                     let rows_per = (max_single_buf as usize / row_bytes.max(1)) / CHUNK_ROW_ALIGN * CHUNK_ROW_ALIGN;
@@ -1079,7 +1084,14 @@ impl WgpuBackend {
                         chunks.push(WeightChunk { buf: upload_weight(&device, &t.name, slice, Backing::Mmap), rows });
                         start += rows;
                     }
-                    weights.insert(t.name.clone(), GpuWeightBuffer { ty: t.ty, chunks });
+                    weights.insert(
+                        t.name.clone(),
+                        GpuWeightBuffer {
+                            ty: t.ty,
+                            chunks,
+                            scale: crate::cpu::dense_weight_scale(&gguf, &t.name, t.ty),
+                        },
+                    );
                 }
             }
         }
@@ -1416,6 +1428,10 @@ impl Backend for WgpuBackend {
 
     fn embed(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
         self.inner.embed_with_accel(inputs, &self.accel)
+    }
+
+    fn set_seq_loops(&mut self, seq: SeqId, loops: u32) {
+        self.inner.dory_set_seq_loops(seq, loops as usize);
     }
 
     fn truncate_seq(&mut self, seq: SeqId, new_computed_len: usize) {
@@ -1856,6 +1872,74 @@ mod tests {
         }
     }
 
+    /// Dory2.0 (Gated DeltaProduct + NoPE attention + squared-ReLU MLP, looped recurrent block with loop
+    /// conditioning) in the resident graph: GPU-only per-loop state, one submit per token over all `K` loops. Must match
+    /// the CPU reference across prefill, decode, verify, checkpoint rollback and replay rollback at every loop count,
+    /// for f32 and NVFP4 (+ `.scale`) / BF16 weights, with per-loop and last-loop KV caches.
+    #[test]
+    fn resident_decode_matches_cpu_for_dory2_all_loop_counts_verify_and_rollback() {
+        if crate::device::probe_adapters().is_empty() {
+            return;
+        }
+        for (quant, last_loop) in [(false, false), (true, false), (false, true)] {
+            let path = crate::cpu::dory2_test::build_synthetic_dory2_gguf("gpu", quant, last_loop);
+            let budget =
+                TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+            for k in 1..=3u32 {
+                let mut cpu = CpuGgufBackend::load(&path, budget).unwrap();
+                let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+                assert!(gpu.accel.enabled, "load-time self-check must agree with the CPU (quant={quant})");
+                assert!(
+                    gpu.decoder.is_some(),
+                    "dory2 must use the resident GPU graph (quant={quant}, K={k}): {}",
+                    format!("{} / {}", crate::gpu_decode::reject_reason(), gpu.gpu_note)
+                );
+                assert!(gpu.decoder.as_ref().unwrap().has_gpu_only_state());
+                cpu.dory_set_seq_loops(1, k as usize);
+                Backend::set_seq_loops(&mut gpu, 1, k);
+                let what = |w: &str| format!("{w} (quant={quant}, last_loop={last_loop}, K={k})");
+                let close = |a: &[f32], b: &[f32], w: &str| {
+                    assert_eq!(a.len(), b.len());
+                    if quant {
+                        let (cos, top3) = logits_agree(a, b);
+                        assert!(cos >= 0.99 && top3, "{}: cosine {cos}", what(w));
+                    } else {
+                        let scale = a.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+                        for (x, y) in a.iter().zip(b) {
+                            assert!((x - y).abs() <= 3e-3 * scale, "{}: cpu={x} gpu={y}", what(w));
+                        }
+                    }
+                };
+                let item = crate::cpu::dory2_test::item;
+                let c = cpu.forward(&[item(1, vec![1, 3, 5, 7], 0)]).unwrap();
+                let g = gpu.forward(&[item(1, vec![1, 3, 5, 7], 0)]).unwrap();
+                close(&c[0], &g[0], "prefill");
+                for (pos, tok) in (4usize..).zip([2u32, 4, 6, 8, 10, 1]) {
+                    let c = cpu.forward(&[item(1, vec![tok], pos)]).unwrap();
+                    let g = gpu.forward(&[item(1, vec![tok], pos)]).unwrap();
+                    close(&c[0], &g[0], &format!("decode pos {pos}"));
+                }
+                let c_ver = cpu.verify_draft(1, 10, &[7, 2, 9], &[0]).unwrap();
+                let g_ver = gpu.verify_draft(1, 10, &[7, 2, 9], &[0]).unwrap();
+                for i in 0..3 {
+                    close(&c_ver[i], &g_ver[i], &format!("verify_draft row {i}"));
+                }
+                cpu.truncate_seq(1, 11);
+                gpu.truncate_seq(1, 11);
+                let c = cpu.forward(&[item(1, vec![3], 11)]).unwrap();
+                let g = gpu.forward(&[item(1, vec![3], 11)]).unwrap();
+                close(&c[0], &g[0], "decode after checkpoint rollback");
+                cpu.truncate_seq(1, 5);
+                gpu.truncate_seq(1, 5);
+                let c = cpu.forward(&[item(1, vec![9, 4], 5)]).unwrap();
+                let g = gpu.forward(&[item(1, vec![9, 4], 5)]).unwrap();
+                close(&c[0], &g[0], "prefill after replay rollback");
+                assert!(gpu.decoder.is_some(), "resident graph must still be active: {}", gpu.gpu_note);
+            }
+            std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        }
+    }
+
     /// The Inkling-2 resident graph (depth mixes, looped core with control gates, dynamic short convs,
     /// relative-bias sink attention, sigmoid-routed SiTU-GLU MoE) must reproduce the CPU reference across
     /// prefill -> decode -> verify_draft -> truncate_seq -> decode, with all experts resident and with
@@ -2015,7 +2099,7 @@ mod tests {
             });
             start += rows;
         }
-        let chunked = GpuWeightBuffer { ty: GgmlType::F32, chunks };
+        let chunked = GpuWeightBuffer { ty: GgmlType::F32, chunks, scale: 1.0 };
         let a = single.matmul(&accel, &x, n_in, n_out, n_rows).unwrap();
         let b = chunked.matmul(&accel, &x, n_in, n_out, n_rows).unwrap();
         for (p, q) in a.iter().zip(&b) {

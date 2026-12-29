@@ -64,6 +64,63 @@ pub enum Family {
     /// layer is ONE pre-norm residual block, either a Mamba-2 SSM, a NoPE GQA attention, or a
     /// sigmoid-routed squared-ReLU MoE (+ ungated shared expert).
     NemotronH,
+    /// NVIDIA Nemotron-Labs Dory2.0 (`dory2`): a looped hybrid of Gated DeltaProduct (multi-Householder delta rule),
+    /// NoPE GQA attention and squared-ReLU MLP sublayers; the middle block of layers runs `K` times with loop
+    /// conditioning (FiLM + low-rank adapters) and a gated state blend. Every sublayer is one residual block.
+    Dory2,
+}
+
+/// Dory2.0 loop / layer metadata (`dory2.*` GGUF keys; llama.cpp `src/models/dory2.cpp`).
+#[derive(Debug, Clone)]
+pub struct DoryCfg {
+    pub n_input: usize,
+    pub n_recurrent: usize,
+    pub n_output: usize,
+    /// The model's native loop count (`dory2.num_loops`); the engine default for `K`.
+    pub n_loops: usize,
+    /// `loop_conditioning.max_loops`: the loop budget is normalized by this.
+    pub max_loops: usize,
+    /// Per physical layer: `'M'` Gated DeltaProduct, `'*'` attention, `'-'` squared-ReLU MLP.
+    pub pattern: Vec<char>,
+    /// `recurrent_kv_cache_mode == "last_loop"`: the loops of a recurrent attention layer share one KV cache.
+    pub last_loop_kv: bool,
+    pub n_cond: usize,
+    pub adapter_rank: usize,
+    pub input_mixing: bool,
+    pub householder: usize,
+}
+
+impl DoryCfg {
+    /// Number of virtual layers (physical layers with the recurrent block repeated `n_loops` times).
+    pub fn n_virtual(&self) -> usize {
+        self.n_input + self.n_recurrent * self.n_loops + self.n_output
+    }
+    /// Physical layer index of virtual layer `v`.
+    pub fn physical(&self, v: usize) -> usize {
+        if v < self.n_input {
+            v
+        } else if v < self.n_input + self.n_recurrent * self.n_loops {
+            self.n_input + (v - self.n_input) % self.n_recurrent
+        } else {
+            self.n_input + self.n_recurrent + (v - self.n_input - self.n_recurrent * self.n_loops)
+        }
+    }
+    /// Loop index of virtual layer `v` when it sits in the recurrent block.
+    pub fn loop_of(&self, v: usize) -> Option<usize> {
+        (v >= self.n_input && v < self.n_input + self.n_recurrent * self.n_loops)
+            .then(|| (v - self.n_input) / self.n_recurrent)
+    }
+    /// Whether virtual layer `v` runs when the forward uses `k` loops (loops `k..n_loops` are skipped).
+    pub fn is_active(&self, v: usize, k: usize) -> bool {
+        self.loop_of(v).is_none_or(|l| l < k)
+    }
+    /// Cache slot (virtual index) of virtual layer `v`: itself, or loop 0's copy when the KV cache is shared.
+    pub fn cache_slot(&self, v: usize) -> usize {
+        match self.loop_of(v) {
+            Some(k) if self.last_loop_kv && self.pattern[self.physical(v)] == '*' => v - k * self.n_recurrent,
+            _ => v,
+        }
+    }
 }
 
 /// What a Nemotron-H layer is (one residual block per layer, unlike the other families).
@@ -84,6 +141,7 @@ impl Family {
             "ricursive" | "ripple" => Self::Ripple,
             "inkling2" | "inkling2_loop" => Self::Inkling2,
             "nemotron_h" | "nemotron_h_moe" => Self::NemotronH,
+            "dory2" => Self::Dory2,
             _ => Self::Generic,
         }
     }
@@ -112,6 +170,7 @@ pub fn is_supported_architecture(arch: &str) -> bool {
             | "inkling2_loop"
             | "nemotron_h"
             | "nemotron_h_moe"
+            | "dory2"
     )
 }
 
@@ -166,6 +225,8 @@ pub struct DesktopModelConfig {
     pub is_recurrent: Vec<bool>,
     /// Nemotron-H only: the kind of each layer (empty for every other family).
     pub nemotron_layers: Vec<NemotronLayer>,
+    /// Dory2.0 only: loop structure and conditioning sizes.
+    pub dory: Option<DoryCfg>,
     pub n_experts: usize,
     pub n_experts_used: usize,
     pub moe_norm_weights: bool,
@@ -261,7 +322,56 @@ impl DesktopModelConfig {
         } else {
             Vec::new()
         };
+        let dory: Option<DoryCfg> = if family == Family::Dory2 {
+            let pattern: Vec<char> = g
+                .arch_key("layer_pattern")
+                .and_then(Value::as_str)
+                .context("dory2: missing layer_pattern")?
+                .chars()
+                .collect();
+            let need = |k: &str| u(k).with_context(|| format!("dory2: missing {k}"));
+            let cfg = DoryCfg {
+                n_input: need("input_layer_count")? as usize,
+                n_recurrent: need("recurrent_layer_count")? as usize,
+                n_output: need("output_layer_count")? as usize,
+                n_loops: need("num_loops")? as usize,
+                max_loops: need("loop_conditioning.max_loops")? as usize,
+                pattern,
+                last_loop_kv: match g.arch_key("recurrent_kv_cache_mode").and_then(Value::as_str) {
+                    Some("last_loop") => true,
+                    Some("per_loop") | None => false,
+                    Some(o) => anyhow::bail!("dory2: recurrent_kv_cache_mode must be per_loop or last_loop, got {o}"),
+                },
+                n_cond: need("loop_conditioning.hidden_size")? as usize,
+                adapter_rank: u("loop_adapter_rank").unwrap_or(0) as usize,
+                input_mixing: b("loop_input_mixing").unwrap_or(false),
+                householder: need("ssm.householder_count")? as usize,
+            };
+            anyhow::ensure!(
+                cfg.pattern.len() == n_layers
+                    && cfg.n_input + cfg.n_recurrent + cfg.n_output == n_layers
+                    && cfg.pattern.iter().all(|c| matches!(c, 'M' | '*' | '-'))
+                    && cfg.n_recurrent > 0
+                    && cfg.n_loops > 0
+                    && cfg.max_loops > 0
+                    && cfg.n_cond > 0
+                    && cfg.n_cond.is_multiple_of(2)
+                    && cfg.n_cond <= hidden
+                    && cfg.householder > 0
+                    && cfg.householder <= 16,
+                "dory2: invalid recurrence metadata"
+            );
+            for (kv, c) in n_kv_heads_per_layer.iter_mut().zip(&cfg.pattern) {
+                if *c != '*' {
+                    *kv = 0;
+                }
+            }
+            Some(cfg)
+        } else {
+            None
+        };
         let is_recurrent: Vec<bool> = match family {
+            Family::Dory2 => dory.as_ref().map_or_else(Vec::new, |d| d.pattern.iter().map(|&c| c == 'M').collect()),
             Family::NemotronH => nemotron_layers.iter().map(|&k| k == NemotronLayer::Mamba).collect(),
             Family::Lfm2 => n_kv_heads_per_layer.iter().map(|&k| k == 0).collect(),
             Family::Qwen35 => {
@@ -271,7 +381,7 @@ impl DesktopModelConfig {
             _ => vec![false; n_layers],
         };
         for (k, &rec) in n_kv_heads_per_layer.iter_mut().zip(&is_recurrent) {
-            if *k == 0 && !rec && family != Family::NemotronH {
+            if *k == 0 && !rec && !matches!(family, Family::NemotronH | Family::Dory2) {
                 *k = n_q_heads;
             }
         }
@@ -281,7 +391,7 @@ impl DesktopModelConfig {
             Family::Lfm2 | Family::Qwen35 => RopeKind::Neox,
             Family::MuseGlimmer => RopeKind::Norm,
             Family::Ripple => RopeKind::Neox,
-            Family::Inkling2 | Family::NemotronH => RopeKind::None,
+            Family::Inkling2 | Family::NemotronH | Family::Dory2 => RopeKind::None,
             Family::Generic => {
                 if matches!(
                     arch_str,
@@ -344,7 +454,7 @@ impl DesktopModelConfig {
             "gemma" | "gemma2" | "gemma3" | "gemma4" | "starcoder2" | "bert" | "jina-bert-v2" | "bge" | "phi2" => {
                 ActKind::GeluTanh
             }
-            "nemochonk" | "nemotron_h" | "nemotron_h_moe" => ActKind::SqRelu,
+            "nemochonk" | "nemotron_h" | "nemotron_h_moe" | "dory2" => ActKind::SqRelu,
             _ => ActKind::Silu,
         };
 
@@ -393,7 +503,7 @@ impl DesktopModelConfig {
             Family::MuseGlimmer => is_swa.clone(),
             // Only the sliding layers rotate; the global layers are NoPE (`attention.rope_pattern` == SWA pattern).
             Family::Ripple => is_swa.clone(),
-            Family::Inkling2 | Family::NemotronH => vec![false; n_layers],
+            Family::Inkling2 | Family::NemotronH | Family::Dory2 => vec![false; n_layers],
             _ => vec![rope_dim > 0; n_layers],
         };
 
@@ -484,6 +594,7 @@ impl DesktopModelConfig {
             is_swa,
             is_recurrent,
             nemotron_layers,
+            dory,
             n_experts,
             n_experts_used,
             moe_norm_weights,
@@ -522,7 +633,7 @@ impl DesktopModelConfig {
         if !is_supported_architecture(&self.arch_raw) {
             anyhow::bail!(
                 "unsupported Desktop Mode GGUF architecture '{}' (rejected by tllm_wgpu::config::is_supported_architecture). \
-                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe.",
+                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2.",
                 self.arch_raw
             );
         }

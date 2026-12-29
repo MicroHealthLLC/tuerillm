@@ -193,6 +193,8 @@ pub struct ChatRequest {
     pub tool_choice: Option<Value>,
     pub logprobs: Option<bool>,
     pub top_logprobs: Option<u32>,
+    /// Recurrent loop count for looped models (Dory2.0), `1..=4`; the server default otherwise.
+    pub loops: Option<u32>,
     pub logit_bias: Option<HashMap<String, f32>>,
     pub response_format: Option<Value>,
     pub reasoning_effort: Option<String>,
@@ -225,6 +227,12 @@ fn sampling(r: &ChatRequest) -> Result<SamplingParams, ApiError> {
     p.frequency_penalty = r.frequency_penalty.unwrap_or(0.0);
     p.repetition_penalty = r.repetition_penalty.unwrap_or(1.0);
     p.seed = r.seed;
+    if let Some(l) = r.loops {
+        if !(1..=4).contains(&l) {
+            return Err(ApiError::bad_request("loops must be between 1 and 4"));
+        }
+        p.loops = Some(l);
+    }
     p.logprobs = r.logprobs.unwrap_or(false) || r.top_logprobs.unwrap_or(0) > 0;
     if p.logprobs {
         p.top_logprobs = r.top_logprobs.unwrap_or(0).min(20);

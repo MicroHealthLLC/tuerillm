@@ -32,6 +32,24 @@ pub(crate) enum DecodeFfn {
     },
 }
 
+/// Separate key / query projection names of a Gated DeltaProduct layer.
+pub(crate) struct DpWeights {
+    pub wk: String,
+    pub wq: String,
+}
+
+/// Dory2.0 loop machinery for the resident graph (tensor names and the small host vectors).
+pub(crate) struct DoryDesc {
+    pub cfg: crate::config::DoryCfg,
+    pub entry_norm: Vec<f32>,
+    /// `softplus(state_alpha)`.
+    pub alpha_sp: Vec<f32>,
+    pub state_update: String,
+    pub state_update_bias: Vec<f32>,
+    /// Per physical layer: `(adapter_down, adapter_up)` weight names of the conditioned layers.
+    pub adapters: Vec<Option<(String, String)>>,
+}
+
 /// Per-layer sequence mixer descriptor for the GPU-resident graph.
 pub(crate) enum DecodeMixer {
     Attention {
@@ -76,6 +94,11 @@ pub(crate) enum DecodeMixer {
         n_v_heads: usize,
         head_k_dim: usize,
         head_v_dim: usize,
+        /// Delta-rule steps per token: `1` for Qwen3.5, `linear_num_householder` for Dory2.0 Gated DeltaProduct.
+        householder: usize,
+        /// Dory2.0 only: `qkv` is the value projection and the key / query projections are separate weights
+        /// (`wk`, `wq`); the gated norm runs over key-head groups of `o * silu(z)`.
+        dp: Option<DpWeights>,
     },
     /// Nemotron-H Mamba-2 selective state-space mixer (see `cpu/nemotron_h.rs`).
     Mamba2 {
@@ -111,7 +134,9 @@ pub(crate) struct DecodeLayer {
 }
 
 pub(crate) struct DecodeDesc {
+    /// Physical layers (Dory2.0 virtual layers reuse them through [`DoryDesc::cfg`]).
     pub layers: Vec<DecodeLayer>,
+    pub dory: Option<DoryDesc>,
     pub output_norm: Vec<f32>,
     pub lm_head: String,
     pub hidden: usize,
@@ -158,10 +183,10 @@ impl CpuGgufBackend {
     /// as one GPU command buffer.
     pub(crate) fn decode_desc(&self) -> Option<DecodeDesc> {
         let cfg = &self.cfg;
-        let nemotron = cfg.family == Family::NemotronH;
+        let nemotron = matches!(cfg.family, Family::NemotronH | Family::Dory2);
         if !matches!(
             cfg.family,
-            Family::Generic | Family::MuseGlimmer | Family::Lfm2 | Family::Qwen35 | Family::NemotronH
+            Family::Generic | Family::MuseGlimmer | Family::Lfm2 | Family::Qwen35 | Family::NemotronH | Family::Dory2
         ) || cfg.norm_kind != NormKind::RmsNorm
             || (cfg.act_kind == ActKind::SqRelu && !nemotron)
             || cfg.n_experts > 1024
@@ -269,6 +294,39 @@ impl CpuGgufBackend {
                         n_v_heads: dn.n_v_heads,
                         head_k_dim: dn.head_k_dim,
                         head_v_dim: dn.head_v_dim,
+                        householder: 1,
+                        dp: None,
+                    }
+                }
+                MixerProj::DeltaProduct(dp) => {
+                    // 4 row groups of `dk / 4` state rows per lane group, `dv` columns in 32-wide tiles.
+                    if !dp.head_k_dim.is_multiple_of(4)
+                        || dp.head_k_dim > 256
+                        || !dp.head_v_dim.is_multiple_of(32)
+                        || dp.d_conv < 2
+                        || dp.householder > 16
+                        || !dp.value_dim().is_multiple_of(dp.n_k_heads)
+                    {
+                        return None;
+                    }
+                    DecodeMixer::DeltaNet {
+                        qkv: dp.wv.name.clone(),
+                        z: dp.wz.name.clone(),
+                        alpha: dp.w_alpha.name.clone(),
+                        beta: dp.w_beta.name.clone(),
+                        out: dp.w_out.name.clone(),
+                        a_neg: dp.a_neg.clone(),
+                        dt_bias: Some(dp.dt_bias.clone()),
+                        conv_w: dp.conv_w.clone(),
+                        conv_b: None,
+                        norm_w: dp.norm_w.clone(),
+                        d_conv: dp.d_conv,
+                        n_k_heads: dp.n_k_heads,
+                        n_v_heads: dp.n_v_heads,
+                        head_k_dim: dp.head_k_dim,
+                        head_v_dim: dp.head_v_dim,
+                        householder: dp.householder,
+                        dp: Some(DpWeights { wk: dp.wk.name.clone(), wq: dp.wq.name.clone() }),
                     }
                 }
             };
@@ -282,10 +340,13 @@ impl CpuGgufBackend {
             }
             let ffn = match &lw.ffn {
                 FfnProj::None => DecodeFfn::None,
-                FfnProj::Dense { gate: Some(g), up, down, b_up: None, b_down: None, fused_gate_up: false } => {
+                FfnProj::Dense { gate, up, down, b_up: None, b_down: None, fused_gate_up: false }
+                    if gate.is_some() || nemotron =>
+                {
                     max_dense_inter = max_dense_inter.max(down.n_in);
                     DecodeFfn::Dense {
-                        gate: g.name.clone(),
+                        // Ungated squared-ReLU MLP (Dory2.0): an empty gate name.
+                        gate: gate.as_ref().map_or_else(String::new, |g| g.name.clone()),
                         up: up.name.clone(),
                         down: down.name.clone(),
                         inter: down.n_in,
@@ -344,8 +405,28 @@ impl CpuGgufBackend {
                 ffn,
             });
         }
+        let dory = match (&self.dory2, cfg.dory.as_ref()) {
+            (Some(m), Some(d)) => Some(DoryDesc {
+                cfg: d.clone(),
+                entry_norm: m.entry_norm.clone(),
+                alpha_sp: m.alpha_sp.clone(),
+                state_update: m.state_update.w.name.clone(),
+                state_update_bias: m.state_update.b.clone(),
+                adapters: m
+                    .layer_cond
+                    .iter()
+                    .map(|c| {
+                        c.as_ref()
+                            .and_then(|c| c.adapter.as_ref())
+                            .map(|(_, up, down)| (down.name.clone(), up.name.clone()))
+                    })
+                    .collect(),
+            }),
+            _ => None,
+        };
         Some(DecodeDesc {
             layers,
+            dory,
             output_norm,
             lm_head,
             hidden: cfg.hidden,
@@ -400,7 +481,7 @@ impl CpuGgufBackend {
         } else {
             (cos_g.clone(), sin_g.clone())
         };
-        let n_layers = self.cfg.n_layers;
+        let n_layers = self.kv_dims.len();
         let cache = self.kv_caches.entry(seq).or_insert_with(|| SeqState::new(n_layers, &self.initial_recurrent));
         if cache.len > start_pos {
             cache.truncate(start_pos, &self.kv_dims, self.has_recurrent, &self.initial_recurrent);
@@ -475,7 +556,8 @@ impl CpuGgufBackend {
             }
         }
         cache.len = start_pos + n_tokens;
-        if self.has_recurrent {
+        // Dory2.0's recurrent state lives only on the GPU (the host copy is never advanced), so there is nothing to snapshot.
+        if self.has_recurrent && self.dory2.is_none() {
             cache.save_snapshot(cache.len, self.max_recurrent_snapshots);
         }
     }

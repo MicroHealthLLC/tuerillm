@@ -50,6 +50,9 @@ pub enum Arch {
     /// NVIDIA Nemotron-H hybrids (`nemotron_h`, `nemotron_h_moe`: Nemotron-3-Nano / Nemotron-Labs-Cascade-3):
     /// one block per layer (Mamba-2 SSM, NoPE GQA attention, or sigmoid-routed squared-ReLU MoE).
     NemotronH,
+    /// NVIDIA Nemotron-Labs Dory2.0 (`dory2`): looped hybrid of Gated DeltaProduct, NoPE attention and squared-ReLU MLP
+    /// sublayers; the recurrent block of layers runs `num_loops` times with per-loop KV caches and states.
+    Dory2,
     /// Omni multimodal models (`qwen2_5_omni`, `qwen2_audio`, `minicpmo`, `ultravox`, `phi4mm`, `glm4voice`).
     Omni,
     /// Encoder BERT family (`bert`, `roberta`, `xlm-roberta`, `modernbert`, `deberta`, `nomic-bert`, `bge`, `jina-bert`):
@@ -84,6 +87,7 @@ impl Arch {
             "deepseek" | "deepseek2" => Arch::DeepSeek2,
             "inkling2" | "inkling2_loop" => Arch::Inkling2,
             "nemotron_h" | "nemotron_h_moe" | "nemotron-h" | "nemotronh" => Arch::NemotronH,
+            "dory2" | "dory-2" => Arch::Dory2,
             "qwen2_5_omni" | "qwen2_audio" | "qwen2-omni" | "minicpmo" | "minicpm-o" | "ultravox" | "phi4mm"
             | "phi4_multimodal" | "glm4voice" => Arch::Omni,
             "bert" | "nomic-bert" | "nomic-bert-moe" | "jina-bert-v2" | "jina-bert-v3" | "bge" | "bge-m3"
@@ -117,6 +121,7 @@ impl Arch {
             Arch::DeepSeek2 => "deepseek2",
             Arch::Inkling2 => "inkling2",
             Arch::NemotronH => "nemotron_h",
+            Arch::Dory2 => "dory2",
             Arch::Omni => "omni",
             Arch::GgufEmbed => "bert",
             Arch::Whisper => "whisper",
@@ -348,8 +353,59 @@ impl ModelSpec {
         let ssm_groups = u("ssm.group_count").unwrap_or(1);
         let mamba_state = ssm_inner * ssm_state * 4 + (conv - 1) * (ssm_inner + 2 * ssm_groups * ssm_state) * 4;
 
+        // Dory2.0: the recurrent block of the 52 physical layers runs `num_loops` times, and every loop keeps its own
+        // KV cache and recurrent state (`per_loop` mode; `last_loop` shares attention KV), so a model spec lists the
+        // *virtual* layers: input block, `num_loops` x recurrent block, output block.
+        let dory_virtual: Option<Vec<usize>> = (arch == Arch::Dory2).then(|| {
+            let (ni, nr, no) = (
+                u("input_layer_count").unwrap_or(0) as usize,
+                u("recurrent_layer_count").unwrap_or(0) as usize,
+                u("output_layer_count").unwrap_or(0) as usize,
+            );
+            let loops = u("num_loops").unwrap_or(1).max(1) as usize;
+            let mut v: Vec<usize> = (0..ni).collect();
+            for _ in 0..loops {
+                v.extend(ni..ni + nr);
+            }
+            v.extend(ni + nr..ni + nr + no);
+            v
+        });
+        let dory_pattern: Vec<char> =
+            g.arch_key("layer_pattern").and_then(Value::as_str).unwrap_or("").chars().collect();
+        let dory_last_loop = g.arch_key("recurrent_kv_cache_mode").and_then(Value::as_str) == Some("last_loop");
+        // Gated DeltaProduct state: `nv * dk * dv` f32 plus the conv window `[d_conv-1, m*value + (m+1)*key]`.
+        let dory_state = {
+            let m = u("ssm.householder_count").unwrap_or(1);
+            let dk = ssm_state;
+            let dv = ssm_inner.checked_div(ssm_heads).unwrap_or(0);
+            ssm_heads * dk * dv * 4 + (conv - 1) * (m * ssm_inner + (m + 1) * ssm_groups * ssm_state) * 4
+        };
         let mut layers = Vec::with_capacity(n_layers);
-        for i in 0..n_layers {
+        if let Some(virt) = &dory_virtual {
+            let (ni, nr) =
+                (u("input_layer_count").unwrap_or(0) as usize, u("recurrent_layer_count").unwrap_or(0) as usize);
+            let loops = u("num_loops").unwrap_or(1).max(1) as usize;
+            for (vi, &p) in virt.iter().enumerate() {
+                let kind = dory_pattern.get(p).copied().unwrap_or('-');
+                let in_loop = vi >= ni && vi < ni + nr * loops;
+                let shared_copy = dory_last_loop && kind == '*' && in_loop && vi >= ni + nr;
+                let mixer = match kind {
+                    'M' => Mixer::Linear { state_bytes: dory_state },
+                    '*' => Mixer::Attention {
+                        kv_heads: kv_heads.first().copied().unwrap_or(n_heads as u64).max(1) as u32,
+                        head_dim,
+                        window: None,
+                        sparse_topk: None,
+                        indexer_dim: 0,
+                        shares_kv: shared_copy,
+                    },
+                    _ => Mixer::Linear { state_bytes: 0 },
+                };
+                let ffn = if kind == '-' { Ffn::Dense } else { Ffn::None };
+                layers.push(Layer { mixer, ffn });
+            }
+        }
+        for i in 0..if dory_virtual.is_some() { 0 } else { n_layers } {
             let is_swa = if !swa_pattern.is_empty() {
                 swa_pattern.get(i).copied().unwrap_or(false)
             } else if arch == Arch::Gemma {
