@@ -9,6 +9,7 @@ pub mod config;
 pub mod cpu;
 pub mod device;
 pub(crate) mod gpu_decode;
+pub(crate) mod gpu_inkling;
 pub(crate) mod moe_shaders;
 pub mod pool;
 pub mod qdot;

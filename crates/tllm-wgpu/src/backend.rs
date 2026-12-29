@@ -17,6 +17,7 @@ use crate::cpu::{
 };
 use crate::device::{open_device, WgpuAdapterInfo};
 use crate::gpu_decode::GpuDecoder;
+use crate::gpu_inkling::InklingGpuDecoder;
 use crate::moe_shaders::{has_wgsl_mul_mat_id, pack_grouped_moe_jobs, MulMatIdParams};
 use crate::shaders::{
     has_wgsl_matvec_for, tiled_workgroups, upload_packed_weight, ElemParams, SituParams, WgpuComputePipelines,
@@ -853,6 +854,8 @@ pub struct WgpuBackend {
     pub(crate) inner: CpuGgufBackend,
     /// GPU-resident single-command-buffer forward graph (dense and MoE attention models fully in VRAM).
     pub(crate) decoder: Option<GpuDecoder>,
+    /// GPU-resident single-command-buffer forward graph for Inkling-2 / Inkling-2-Mini.
+    pub(crate) ink_decoder: Option<InklingGpuDecoder>,
     /// Optional desktop speculative drafter (DFlash-2 block diffusion or small draft GGUF).
     pub(crate) drafter: Option<crate::spec::DesktopDrafter>,
 }
@@ -983,10 +986,17 @@ impl WgpuBackend {
                 "GPU-resident graph enabled (decode, prefill, verify); split MoE layers run non-resident experts on CPU"
             );
         }
-        if std::env::var_os("TLLM_WGPU_NO_SELFCHECK").is_none() && inner.placement().mmap_bytes < (2u64 << 30) {
-            self_check(&mut inner, &mut accel, &mut decoder);
+        let mut ink_decoder = InklingGpuDecoder::new(&inner, &accel);
+        if let Some(d) = &ink_decoder {
+            tracing::info!(
+                split_layers = d.split_layers(),
+                "Inkling GPU-resident graph enabled (decode, prefill, verify)"
+            );
         }
-        Ok(Self { adapter, accel, inner, decoder, drafter: None })
+        if std::env::var_os("TLLM_WGPU_NO_SELFCHECK").is_none() && inner.placement().mmap_bytes < (2u64 << 30) {
+            self_check(&mut inner, &mut accel, &mut decoder, &mut ink_decoder);
+        }
+        Ok(Self { adapter, accel, inner, decoder, ink_decoder, drafter: None })
     }
 
     /// Attach a desktop speculative drafter (DFlash-2 or standalone small draft GGUF).
@@ -999,7 +1009,12 @@ impl WgpuBackend {
 
     /// Whether the single-command-buffer GPU-resident graph is active.
     pub fn resident_decode_active(&self) -> bool {
-        self.decoder.is_some()
+        self.decoder.is_some() || self.ink_decoder.is_some()
+    }
+
+    /// Whether the Inkling-2 GPU-resident graph is active.
+    pub fn inkling_decode_active(&self) -> bool {
+        self.ink_decoder.is_some()
     }
 
     /// Whether GPU kernels are enabled (cleared when the load-time self-check disagreed with the CPU).
@@ -1032,6 +1047,9 @@ impl WgpuBackend {
         if let Some(d) = self.decoder.as_mut() {
             d.free_seq(seq);
         }
+        if let Some(d) = self.ink_decoder.as_mut() {
+            d.free_seq(seq);
+        }
         if let Some(dr) = self.drafter.as_mut() {
             dr.release(seq);
         }
@@ -1041,6 +1059,26 @@ impl WgpuBackend {
     fn run_item(&mut self, it: &ForwardItem, all_logits: bool) -> Result<Vec<Vec<f32>>> {
         let tap_layers: Vec<usize> = self.drafter.as_ref().map(|d| d.target_layers().to_vec()).unwrap_or_default();
 
+        if let Some(dec) = self.ink_decoder.as_mut() {
+            if it.embed_overrides.is_empty() && !it.tokens.is_empty() {
+                match dec.forward_tokens(
+                    &mut self.inner,
+                    &self.accel,
+                    it.seq,
+                    &it.tokens,
+                    it.start_pos,
+                    it.need_logits,
+                    all_logits,
+                ) {
+                    // Host KV / conv snapshots are authoritative and already updated.
+                    Ok(rows) => return Ok(rows),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Inkling GPU-resident forward failed; falling back to per-op path");
+                        self.ink_decoder = None;
+                    }
+                }
+            }
+        }
         let (logits, taps) = if let Some(dec) = self.decoder.as_mut() {
             if it.embed_overrides.is_empty() && !it.tokens.is_empty() && dec.can_continue(it.seq, it.start_pos) {
                 match dec.forward_tokens(
@@ -1132,6 +1170,9 @@ impl Backend for WgpuBackend {
         if let Some(d) = self.decoder.as_mut() {
             d.truncate_seq(seq, new_computed_len);
         }
+        if let Some(d) = self.ink_decoder.as_mut() {
+            d.truncate_seq(seq, new_computed_len);
+        }
         if let Some(dr) = self.drafter.as_mut() {
             dr.truncate(seq, new_computed_len);
         }
@@ -1140,6 +1181,9 @@ impl Backend for WgpuBackend {
 
     fn release(&mut self, seq: SeqId) {
         if let Some(d) = self.decoder.as_mut() {
+            d.free_seq(seq);
+        }
+        if let Some(d) = self.ink_decoder.as_mut() {
             d.free_seq(seq);
         }
         if let Some(dr) = self.drafter.as_mut() {
@@ -1179,7 +1223,12 @@ fn logits_agree(reference: &[f32], got: &[f32]) -> (f32, bool) {
 /// Load-time golden check of the live adapter against the verified CPU reference: a short prefill
 /// (per-op GPU kernels incl. batched matmuls / MoE) and resident-graph prefill + decode on the real
 /// weights. Any mismatching driver/shader combination is disabled instead of producing gibberish.
-fn self_check(inner: &mut CpuGgufBackend, accel: &mut WgpuAccel, decoder: &mut Option<GpuDecoder>) {
+fn self_check(
+    inner: &mut CpuGgufBackend,
+    accel: &mut WgpuAccel,
+    decoder: &mut Option<GpuDecoder>,
+    ink: &mut Option<InklingGpuDecoder>,
+) {
     const SEQ_REF: SeqId = u64::MAX - 1;
     const SEQ_GPU: SeqId = u64::MAX - 2;
     const SEQ_RES: SeqId = u64::MAX - 3;
@@ -1204,6 +1253,7 @@ fn self_check(inner: &mut CpuGgufBackend, accel: &mut WgpuAccel, decoder: &mut O
         tracing::warn!("GPU self-check could not run; disabling GPU kernels");
         accel.enabled = false;
         *decoder = None;
+        *ink = None;
         inner.free_seq(SEQ_REF);
         inner.free_seq(SEQ_GPU);
         return;
@@ -1220,6 +1270,29 @@ fn self_check(inner: &mut CpuGgufBackend, accel: &mut WgpuAccel, decoder: &mut O
         );
         accel.enabled = false;
         *decoder = None;
+        *ink = None;
+    } else if let Some(dec) = ink.as_mut() {
+        // Inkling resident graph: multi-token prefill and single-token decode vs the CPU reference.
+        let r_dec = run(inner, item(SEQ_REF, vec![next], toks.len()), &CpuOnlyAccel);
+        let g_pre = dec.forward_tokens(inner, accel, SEQ_RES, &toks, 0, true, false).ok().and_then(|mut v| v.pop());
+        let g_dec =
+            dec.forward_tokens(inner, accel, SEQ_RES, &[next], toks.len(), true, false).ok().and_then(|mut v| v.pop());
+        let ok = match (g_pre, r_dec, g_dec) {
+            (Some(gp), Some(rd), Some(gd)) => {
+                let (c1, t1) = logits_agree(&reference, &gp);
+                let (c2, t2) = logits_agree(&rd, &gd);
+                tracing::info!(prefill_cos = c1, decode_cos = c2, "Inkling GPU graph self-check vs CPU reference");
+                c1 >= 0.95 && t1 && c2 >= 0.95 && t2
+            }
+            _ => false,
+        };
+        if !ok {
+            tracing::warn!("Inkling GPU graph disagrees with the CPU reference; using the per-op path");
+            *ink = None;
+        }
+        if let Some(d) = ink.as_mut() {
+            d.free_seq(SEQ_RES);
+        }
     } else if let Some(dec) = decoder.as_mut() {
         // Check resident multi-token prefill AND single-token decode against CPU.
         let r_dec = run(inner, item(SEQ_REF, vec![next], toks.len()), &CpuOnlyAccel);
@@ -1418,6 +1491,104 @@ mod tests {
         let g = gpu.forward(&[item(vec![9, 4], 5)]).unwrap();
         close(&c[0], &g[0], "prefill after replay rollback");
         assert!(gpu.decoder.is_some(), "resident graph must still be active");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// The Inkling-2 resident graph (depth mixes, looped core with control gates, dynamic short convs,
+    /// relative-bias sink attention, sigmoid-routed SiTU-GLU MoE) must reproduce the CPU reference across
+    /// prefill -> decode -> verify_draft -> truncate_seq -> decode, with all experts resident and with
+    /// MoE layers split between GPU and CPU experts.
+    #[test]
+    fn inkling_resident_graph_matches_cpu_prefill_decode_verify_truncate() {
+        if crate::device::probe_adapters().is_empty() {
+            eprintln!("inkling resident graph test SKIPPED: no wgpu adapter");
+            return;
+        }
+        let path = crate::cpu::build_synthetic_inkling2_loop_gguf("gpu");
+        let budget =
+            TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        let item = |seq: u64, tokens: Vec<u32>, start_pos: usize| ForwardItem {
+            seq,
+            tokens,
+            start_pos,
+            block_table: vec![0],
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        let agree = |c: &[f32], g: &[f32], what: &str| {
+            assert_eq!(c.len(), g.len(), "{what}: logits length");
+            let (cos, _) = logits_agree(c, g);
+            let am = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap();
+            assert!(cos >= 0.999, "{what}: cosine {cos}");
+            assert_eq!(am(c), am(g), "{what}: argmax");
+        };
+        let run_case = |gpu_budget: TieredBudget, seq: u64, label: &str| {
+            let mut cpu = CpuGgufBackend::load(&path, budget).unwrap();
+            let mut gpu = WgpuBackend::load(&path, gpu_budget, None).unwrap();
+            assert!(gpu.inkling_decode_active(), "{label}: Inkling GPU graph must be active");
+            let prompt = vec![1u32, 3, 5, 7, 2, 4];
+            let c = cpu.forward(&[item(seq, prompt.clone(), 0)]).unwrap();
+            let g = gpu.forward(&[item(seq, prompt.clone(), 0)]).unwrap();
+            agree(&c[0], &g[0], &format!("{label} prefill"));
+            let mut pos = prompt.len();
+            for tok in [6u32, 8, 10, 9, 11, 3] {
+                let c = cpu.forward(&[item(seq, vec![tok], pos)]).unwrap();
+                let g = gpu.forward(&[item(seq, vec![tok], pos)]).unwrap();
+                agree(&c[0], &g[0], &format!("{label} decode pos {pos}"));
+                pos += 1;
+            }
+            // Speculative verify of 3 tokens, then accept 1 and roll back.
+            let c_ver = cpu.verify_draft(seq, pos, &[5, 7, 9], &[0]).unwrap();
+            let g_ver = gpu.verify_draft(seq, pos, &[5, 7, 9], &[0]).unwrap();
+            assert_eq!(g_ver.len(), 3);
+            for i in 0..3 {
+                agree(&c_ver[i], &g_ver[i], &format!("{label} verify row {i}"));
+            }
+            pos += 1;
+            cpu.truncate_seq(seq, pos);
+            gpu.truncate_seq(seq, pos);
+            for tok in [4u32, 12, 13] {
+                let c = cpu.forward(&[item(seq, vec![tok], pos)]).unwrap();
+                let g = gpu.forward(&[item(seq, vec![tok], pos)]).unwrap();
+                agree(&c[0], &g[0], &format!("{label} decode after truncate pos {pos}"));
+                pos += 1;
+            }
+            // Roll back further into earlier decode history and re-decode; also a multi-token chunk.
+            cpu.truncate_seq(seq, 9);
+            gpu.truncate_seq(seq, 9);
+            let c = cpu.forward(&[item(seq, vec![2, 14, 1], 9)]).unwrap();
+            let g = gpu.forward(&[item(seq, vec![2, 14, 1], 9)]).unwrap();
+            agree(&c[0], &g[0], &format!("{label} chunk after deep truncate"));
+            let c = cpu.forward(&[item(seq, vec![7], 12)]).unwrap();
+            let g = gpu.forward(&[item(seq, vec![7], 12)]).unwrap();
+            agree(&c[0], &g[0], &format!("{label} decode after chunk"));
+            assert!(gpu.inkling_decode_active(), "{label}: graph must stay active (no fallback)");
+            gpu
+        };
+        let full = run_case(budget, 1, "resident");
+        assert_eq!(full.ink_decoder.as_ref().unwrap().moe_split_stats().0, 0, "all experts should be resident");
+
+        // Model larger than VRAM: shrink the budget until MoE layers are partially, then not at all, resident.
+        let mut seen_partial = false;
+        let mut seen_none = false;
+        for kib in (100..700usize).rev().step_by(4) {
+            if seen_partial && seen_none {
+                break;
+            }
+            let small = TieredBudget { vram_bytes: (kib * 1024) as u64, ..budget };
+            let Ok(probe) = WgpuBackend::load(&path, small, None) else { continue };
+            let Some(dec) = probe.ink_decoder.as_ref() else { continue };
+            let (n_split, min_hot) = dec.moe_split_stats();
+            if n_split == 0 || (min_hot > 0 && seen_partial) || (min_hot == 0 && seen_none) {
+                continue;
+            }
+            drop(probe);
+            run_case(small, 20 + kib as u64, &format!("split(hot={min_hot})"));
+            seen_partial |= min_hot > 0;
+            seen_none |= min_hot == 0;
+        }
+        assert!(seen_partial, "no budget produced a partially resident Inkling MoE layer");
+        assert!(seen_none, "no budget produced an Inkling MoE layer with all experts on the CPU");
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 

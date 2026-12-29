@@ -19,6 +19,9 @@ use tllm_gguf::{GgmlType, Gguf};
 mod decode_api;
 mod inkling2;
 pub(crate) use decode_api::{DecodeDesc, DecodeFfn, DecodeMixer};
+#[cfg(test)]
+pub(crate) use inkling2::build_synthetic_inkling2_loop_gguf;
+pub(crate) use inkling2::{InkDesc, InkLayerDesc, InkWRef};
 
 pub use crate::config::{
     is_supported_architecture, ActKind, DesktopModelConfig, Family, MoeGating, NormKind, RopeKind,
@@ -245,6 +248,8 @@ fn tensor_priority(name: &str, has_separate_output: bool) -> u8 {
         || name.contains("short_conv")
         || name.contains("ssm_")
         || name.contains("control_")
+        // Inkling-2 looped-core control gates (`loop_{q,k,v,ffn}_ctrl_{down,gain,forget}`): small, hot every pass.
+        || name.contains("loop_")
     {
         1
     } else if name.contains("_exps") {

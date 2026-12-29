@@ -26,8 +26,8 @@ use crate::shaders::{
     GEMM_MIN_ROWS,
 };
 
-const PARAM_SLOT: u64 = 256;
-const PARAM_SLOTS: usize = 8192;
+pub(crate) const PARAM_SLOT: u64 = 256;
+pub(crate) const PARAM_SLOTS: usize = 8192;
 /// Maximum prompt tokens executed in one GPU command buffer (caps scratch VRAM to ~32 MiB).
 pub(crate) const GPU_PREFILL_CHUNK: usize = 128;
 
@@ -665,29 +665,29 @@ struct AttnParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct CopyParams {
-    len: u32,
-    src_off: u32,
-    dst_off: u32,
-    wg_x: u32,
+pub(crate) struct CopyParams {
+    pub(crate) len: u32,
+    pub(crate) src_off: u32,
+    pub(crate) dst_off: u32,
+    pub(crate) wg_x: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct ScaleParams {
-    len: u32,
-    wg_x: u32,
-    scale: f32,
-    cap: f32,
+pub(crate) struct ScaleParams {
+    pub(crate) len: u32,
+    pub(crate) wg_x: u32,
+    pub(crate) scale: f32,
+    pub(crate) cap: f32,
 }
 
-struct Pipes {
+pub(crate) struct Pipes {
     attn: wgpu::ComputePipeline,
     shortconv: wgpu::ComputePipeline,
-    copy: wgpu::ComputePipeline,
-    add: wgpu::ComputePipeline,
+    pub(crate) copy: wgpu::ComputePipeline,
+    pub(crate) add: wgpu::ComputePipeline,
     sigmoid_mul: wgpu::ComputePipeline,
-    scale_softcap: wgpu::ComputePipeline,
+    pub(crate) scale_softcap: wgpu::ComputePipeline,
     dn_conv: wgpu::ComputePipeline,
     dn_l2: wgpu::ComputePipeline,
     dn_step: wgpu::ComputePipeline,
@@ -699,13 +699,13 @@ struct Pipes {
     l_dn_step: wgpu::BindGroupLayout,
     l_ro_rw_rw: wgpu::BindGroupLayout,
     l_shortconv: wgpu::BindGroupLayout,
-    l_ro_rw: wgpu::BindGroupLayout,
-    l_rw_ro: wgpu::BindGroupLayout,
-    l_rw: wgpu::BindGroupLayout,
+    pub(crate) l_ro_rw: wgpu::BindGroupLayout,
+    pub(crate) l_rw_ro: wgpu::BindGroupLayout,
+    pub(crate) l_rw: wgpu::BindGroupLayout,
 }
 
 impl Pipes {
-    fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
         let uni = |b| wgpu::BindGroupLayoutEntry {
             binding: b,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -1048,7 +1048,7 @@ pub(crate) struct GpuDecoder {
     max_tokens: usize,
 }
 
-fn f32_buf(device: &wgpu::Device, label: &str, data: &[f32]) -> wgpu::Buffer {
+pub(crate) fn f32_buf(device: &wgpu::Device, label: &str, data: &[f32]) -> wgpu::Buffer {
     let mut v = data.to_vec();
     v.resize(v.len().div_ceil(4) * 4, 0.0);
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1058,7 +1058,7 @@ fn f32_buf(device: &wgpu::Device, label: &str, data: &[f32]) -> wgpu::Buffer {
     })
 }
 
-fn scratch_buf(device: &wgpu::Device, label: &str, floats: usize) -> wgpu::Buffer {
+pub(crate) fn scratch_buf(device: &wgpu::Device, label: &str, floats: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: ((floats.div_ceil(4) * 4) * 4).max(16) as u64,
@@ -1067,7 +1067,7 @@ fn scratch_buf(device: &wgpu::Device, label: &str, floats: usize) -> wgpu::Buffe
     })
 }
 
-fn staging_buf(device: &wgpu::Device, label: &str, floats: usize) -> wgpu::Buffer {
+pub(crate) fn staging_buf(device: &wgpu::Device, label: &str, floats: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: ((floats * 4).max(4)) as u64,
@@ -1077,18 +1077,18 @@ fn staging_buf(device: &wgpu::Device, label: &str, floats: usize) -> wgpu::Buffe
 }
 
 /// Records all dispatches of one forward batch into a single compute pass.
-struct Rec<'a> {
-    device: &'a wgpu::Device,
-    queue: &'a wgpu::Queue,
-    params: &'a wgpu::Buffer,
+pub(crate) struct Rec<'a> {
+    pub(crate) device: &'a wgpu::Device,
+    pub(crate) queue: &'a wgpu::Queue,
+    pub(crate) params: &'a wgpu::Buffer,
     /// `None` only while a split MoE segment is being read back.
-    pass: Option<wgpu::ComputePass<'static>>,
-    slot: usize,
-    max_wg: u32,
+    pub(crate) pass: Option<wgpu::ComputePass<'static>>,
+    pub(crate) slot: usize,
+    pub(crate) max_wg: u32,
 }
 
 impl<'a> Rec<'a> {
-    fn dispatch(
+    pub(crate) fn dispatch(
         &mut self,
         pipeline: &wgpu::ComputePipeline,
         layout: &wgpu::BindGroupLayout,
@@ -1100,7 +1100,7 @@ impl<'a> Rec<'a> {
         self.dispatch_res(pipeline, layout, res, param, groups)
     }
 
-    fn dispatch_res(
+    pub(crate) fn dispatch_res(
         &mut self,
         pipeline: &wgpu::ComputePipeline,
         layout: &wgpu::BindGroupLayout,
@@ -1134,12 +1134,12 @@ impl<'a> Rec<'a> {
         Ok(())
     }
 
-    fn elem_groups(&self, len: usize) -> (u32, u32) {
+    pub(crate) fn elem_groups(&self, len: usize) -> (u32, u32) {
         tiled_workgroups((len as u32).div_ceil(256), self.max_wg)
     }
 }
 
-fn check_kquant_align(ty: GgmlType, n_in: usize) -> bool {
+pub(crate) fn check_kquant_align(ty: GgmlType, n_in: usize) -> bool {
     match ty {
         GgmlType::Q4K
         | GgmlType::Q5K
