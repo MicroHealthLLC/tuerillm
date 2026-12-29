@@ -25,25 +25,39 @@ pub(crate) enum DecodeFfn {
     },
 }
 
+/// Per-layer sequence mixer descriptor for the GPU-resident graph.
+pub(crate) enum DecodeMixer {
+    Attention {
+        q_norm: Option<Vec<f32>>,
+        k_norm: Option<Vec<f32>>,
+        wq: String,
+        wk: String,
+        wv: String,
+        wo: String,
+        w_attn_gate: Option<String>,
+        n_kv_heads: usize,
+        use_rope: bool,
+        /// `true` selects the sliding-window RoPE table.
+        swa: bool,
+        window: Option<usize>,
+    },
+    ShortConv {
+        in_proj: String,
+        out_proj: String,
+        conv_w: Vec<f32>,
+        conv_b: Option<Vec<f32>>,
+        l_cache: usize,
+    },
+}
+
 /// Per-layer tensor names and small host-side vectors for the resident GPU graph.
 pub(crate) struct DecodeLayer {
     pub attn_norm: Vec<f32>,
     pub post_attn_norm: Option<Vec<f32>>,
     pub ffn_norm: Vec<f32>,
     pub post_ffn_norm: Option<Vec<f32>>,
-    pub q_norm: Option<Vec<f32>>,
-    pub k_norm: Option<Vec<f32>>,
-    pub wq: String,
-    pub wk: String,
-    pub wv: String,
-    pub wo: String,
-    pub w_attn_gate: Option<String>,
+    pub mixer: DecodeMixer,
     pub ffn: DecodeFfn,
-    pub n_kv_heads: usize,
-    pub use_rope: bool,
-    /// `true` selects the sliding-window RoPE table.
-    pub swa: bool,
-    pub window: Option<usize>,
 }
 
 pub(crate) struct DecodeDesc {
@@ -88,12 +102,13 @@ pub(crate) struct DecodeBegin {
 }
 
 impl CpuGgufBackend {
-    /// `Some` when every layer is plain RMS-normed GQA attention + dense gated FFN or MoE gated
-    /// FFN without biases (llama / qwen2-no-bias / qwen3 / qwen3-moe / mixtral / mistral /
-    /// muse-glimmer style), i.e. when the whole forward pass can run as one GPU command buffer.
+    /// `Some` when every layer is plain RMS-normed GQA attention or LFM2 ShortConv + dense gated
+    /// FFN or MoE gated FFN without biases (llama / qwen2-no-bias / qwen3 / qwen3-moe / mixtral /
+    /// mistral / muse-glimmer / lfm2 / lfm2moe style), i.e. when the whole forward pass can run
+    /// as one GPU command buffer.
     pub(crate) fn decode_desc(&self) -> Option<DecodeDesc> {
         let cfg = &self.cfg;
-        if !matches!(cfg.family, Family::Generic | Family::MuseGlimmer)
+        if !matches!(cfg.family, Family::Generic | Family::MuseGlimmer | Family::Lfm2)
             || cfg.norm_kind != NormKind::RmsNorm
             || cfg.act_kind == ActKind::SqRelu
             || cfg.n_experts > 1024
@@ -113,15 +128,45 @@ impl CpuGgufBackend {
         let mut max_experts = 0usize;
         let mut max_top_k = 0usize;
         for (il, lw) in self.layers.iter().enumerate() {
-            let MixerProj::Attention(attn) = &lw.mixer else { return None };
-            let QkvProj::Separate { wq, wk, wv, bq: None, bk: None, bv: None } = &attn.qkv else { return None };
-            if attn.bo.is_some() || !lw.has_pre_attn_norm || lw.attn_norm_b.is_some() || lw.post_attn_norm_b.is_some() {
+            if !lw.has_pre_attn_norm || lw.attn_norm_b.is_some() || lw.post_attn_norm_b.is_some() {
                 return None;
             }
-            let w_attn_gate = match &attn.attn_gate {
-                None => None,
-                Some(AttnGateProj::Separate(w)) => Some(w.name.clone()),
-                Some(AttnGateProj::PackedInQ) => return None,
+            let swa = cfg.is_swa.get(il).copied().unwrap_or(false);
+            let mixer = match &lw.mixer {
+                MixerProj::Attention(attn) => {
+                    let QkvProj::Separate { wq, wk, wv, bq: None, bk: None, bv: None } = &attn.qkv else {
+                        return None;
+                    };
+                    if attn.bo.is_some() {
+                        return None;
+                    }
+                    let w_attn_gate = match &attn.attn_gate {
+                        None => None,
+                        Some(AttnGateProj::Separate(w)) => Some(w.name.clone()),
+                        Some(AttnGateProj::PackedInQ) => return None,
+                    };
+                    DecodeMixer::Attention {
+                        q_norm: attn.q_norm.clone(),
+                        k_norm: attn.k_norm.clone(),
+                        wq: wq.name.clone(),
+                        wk: wk.name.clone(),
+                        wv: wv.name.clone(),
+                        wo: attn.wo.name.clone(),
+                        w_attn_gate,
+                        n_kv_heads: attn.n_kv_heads,
+                        use_rope: cfg.has_rope.get(il).copied().unwrap_or(cfg.rope_dim > 0) && cfg.rope_dim > 0,
+                        swa,
+                        window: (swa && cfg.sliding_window > 0).then_some(cfg.sliding_window),
+                    }
+                }
+                MixerProj::ShortConv(sc) => DecodeMixer::ShortConv {
+                    in_proj: sc.in_proj.name.clone(),
+                    out_proj: sc.out_proj.name.clone(),
+                    conv_w: sc.conv_w.clone(),
+                    conv_b: sc.conv_b.clone(),
+                    l_cache: sc.l_cache,
+                },
+                MixerProj::DeltaNet(_) => return None,
             };
             let ffn_norm = lw.ffn_norm_w.clone()?;
             if lw.ffn_norm_b.is_some() || lw.post_ffn_norm_b.is_some() {
@@ -177,24 +222,13 @@ impl CpuGgufBackend {
                 }
                 _ => return None,
             };
-            let swa = cfg.is_swa.get(il).copied().unwrap_or(false);
             layers.push(DecodeLayer {
                 attn_norm: lw.attn_norm_w.clone(),
                 post_attn_norm: lw.post_attn_norm_w.clone(),
                 ffn_norm,
                 post_ffn_norm: lw.post_ffn_norm_w.clone(),
-                q_norm: attn.q_norm.clone(),
-                k_norm: attn.k_norm.clone(),
-                wq: wq.name.clone(),
-                wk: wk.name.clone(),
-                wv: wv.name.clone(),
-                wo: attn.wo.name.clone(),
-                w_attn_gate,
+                mixer,
                 ffn,
-                n_kv_heads: attn.n_kv_heads,
-                use_rope: cfg.has_rope.get(il).copied().unwrap_or(cfg.rope_dim > 0) && cfg.rope_dim > 0,
-                swa,
-                window: (swa && cfg.sliding_window > 0).then_some(cfg.sliding_window),
             });
         }
         Some(DecodeDesc {
@@ -283,14 +317,33 @@ impl CpuGgufBackend {
         Some((&c.k[il][from * d..to * d], &c.v[il][from * d..to * d]))
     }
 
-    /// Per-layer KV width in floats (`n_kv_heads * head_dim`).
+    /// Per-layer KV width in floats (`n_kv_heads * head_dim`, or `0` for ShortConv layers).
     pub(crate) fn decode_kv_dims(&self) -> &[usize] {
         &self.kv_dims
     }
 
-    /// Append the GPU-computed K/V rows of `n_tokens` tokens starting at `start_pos` to the host
-    /// cache. `rows` is layer-major `[k_il (n_tokens * kv_dim), v_il (n_tokens * kv_dim)]`.
-    pub(crate) fn decode_finish_batch(&mut self, seq: SeqId, start_pos: usize, n_tokens: usize, rows: &[f32]) {
+    /// Per-layer ShortConv rolling state length in floats (`(l_cache - 1) * hidden`, or `0`).
+    pub(crate) fn decode_conv_dims(&self) -> Vec<usize> {
+        self.initial_recurrent.iter().map(|r| r.as_ref().map_or(0, |s| s.conv.len())).collect()
+    }
+
+    /// Host ShortConv rolling state for `(seq, il)` (used to mirror/rollback onto the GPU).
+    pub(crate) fn decode_conv_state(&self, seq: SeqId, il: usize) -> Option<&[f32]> {
+        self.kv_caches.get(&seq)?.recurrent.get(il)?.as_ref().map(|r| r.conv.as_slice())
+    }
+
+    /// Append the GPU-computed K/V rows (and updated ShortConv rolling states, if any) of
+    /// `n_tokens` tokens starting at `start_pos` to the host cache. `kv_rows` is layer-major
+    /// `[k_il (n_tokens * kv_dim), v_il (n_tokens * kv_dim)]`; `conv_rows` is concatenated final
+    /// `conv` buffers across all layers with `conv_dims[il] > 0`.
+    pub(crate) fn decode_finish_batch(
+        &mut self,
+        seq: SeqId,
+        start_pos: usize,
+        n_tokens: usize,
+        kv_rows: &[f32],
+        conv_rows: &[f32],
+    ) {
         let Some(cache) = self.kv_caches.get_mut(&seq) else { return };
         let mut off = 0usize;
         for (il, &d) in self.kv_dims.iter().enumerate() {
@@ -298,11 +351,24 @@ impl CpuGgufBackend {
                 continue;
             }
             let span = n_tokens * d;
-            cache.k[il][start_pos * d..(start_pos + n_tokens) * d].copy_from_slice(&rows[off..off + span]);
-            cache.v[il][start_pos * d..(start_pos + n_tokens) * d].copy_from_slice(&rows[off + span..off + 2 * span]);
+            cache.k[il][start_pos * d..(start_pos + n_tokens) * d].copy_from_slice(&kv_rows[off..off + span]);
+            cache.v[il][start_pos * d..(start_pos + n_tokens) * d].copy_from_slice(&kv_rows[off + span..off + 2 * span]);
             off += 2 * span;
         }
+        if !conv_rows.is_empty() {
+            let mut coff = 0usize;
+            for rec in cache.recurrent.iter_mut().flatten() {
+                let n = rec.conv.len();
+                if n > 0 && coff + n <= conv_rows.len() {
+                    rec.conv.copy_from_slice(&conv_rows[coff..coff + n]);
+                    coff += n;
+                }
+            }
+        }
         cache.len = start_pos + n_tokens;
+        if self.has_recurrent {
+            cache.save_snapshot(cache.len, self.max_recurrent_snapshots);
+        }
     }
 
     /// Gather raw (un-normalized) target token embeddings for `tokens` (used by DFlash-2 draft).

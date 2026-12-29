@@ -18,7 +18,7 @@ use tllm_gguf::{GgmlType, Gguf};
 
 mod decode_api;
 mod inkling2;
-pub(crate) use decode_api::{DecodeDesc, DecodeFfn};
+pub(crate) use decode_api::{DecodeDesc, DecodeFfn, DecodeMixer};
 
 pub use crate::config::{
     is_supported_architecture, ActKind, DesktopModelConfig, Family, MoeGating, NormKind, RopeKind,
@@ -230,32 +230,39 @@ fn parse_block_index(name: &str) -> Option<usize> {
 }
 
 /// Assign a Strata/LocalMaxxer placement priority (`0` = hottest, `4` = coldest).
-fn tensor_priority(name: &str) -> u8 {
+fn tensor_priority(name: &str, has_separate_output: bool) -> u8 {
     if name.contains("norm")
         || name.ends_with(".bias")
         || name == "output.weight"
+        || (!has_separate_output && name == "token_embd.weight")
         || name == "text_projection.weight"
         || name.contains("ffn_gate_inp")
         || name.contains("shexp")
     {
         0
-    } else if name.contains("attn_") {
+    } else if name.contains("attn_")
+        || name.contains("shortconv")
+        || name.contains("short_conv")
+        || name.contains("ssm_")
+        || name.contains("control_")
+    {
         1
     } else if name.contains("_exps") {
         4
     } else if name.contains("ffn_") {
         2
     } else {
-        // Embeddings (`token_embd.weight`, `position_embd.weight`, etc.): cheap row gather from RAM/mmap.
+        // Untied embeddings (`token_embd.weight`, `position_embd.weight`, etc.): cheap row gather from RAM/mmap.
         3
     }
 }
 
 /// Plan Strata/LocalMaxxer tiered residency across GPU VRAM, host RAM, and zero-copy GGUF mmap.
 ///
-/// Guarantees hot dense projections (`norms`, `lm_head`, `routers`, `shared experts`, `attention`)
-/// get GPU VRAM first, followed by dense FFN layers in order, followed by as many routed MoE experts
-/// per layer as fit — overflowing cold layers/experts into host RAM and zero-copy mmap without OOM.
+/// Guarantees hot dense projections (`norms`, `lm_head`, `routers`, `shared experts`, `attention`,
+/// `shortconv`/`ssm` mixers) get GPU VRAM first, followed by dense FFN layers in order, followed by
+/// as many routed MoE experts per layer as fit — overflowing cold layers/experts into host RAM and
+/// zero-copy mmap without OOM.
 pub fn plan_tiered_placement(
     g: &Gguf,
     _cfg: &DesktopModelConfig,
@@ -267,6 +274,7 @@ pub fn plan_tiered_placement(
     let mut mmap_bytes = 0u64;
     let mut placements = HashMap::with_capacity(g.tensors.len());
     let mut summary = Vec::with_capacity(g.tensors.len());
+    let has_separate_output = g.has_tensor("output.weight");
 
     // Separate non-MoE-expert tensors from 3D routed expert banks (`*_exps.weight`).
     let mut regular: Vec<(u8, usize, String, u64, GgmlType, bool)> = Vec::new();
@@ -279,7 +287,7 @@ pub fn plan_tiered_placement(
             let n_exp = t.dims[2] as usize;
             moe_layers.entry(layer).or_default().push((t.name.clone(), bytes, n_exp, t.ty));
         } else {
-            let prio = tensor_priority(&t.name);
+            let prio = tensor_priority(&t.name, has_separate_output);
             let layer = parse_block_index(&t.name).unwrap_or(usize::MAX);
             // A 2-D weight larger than the storage-binding limit is uploaded as row chunks
             // (`backend::CHUNK_ROW_ALIGN` rows each) as long as one such chunk fits.
@@ -3402,6 +3410,25 @@ pub(crate) mod tests {
         assert_eq!(backend.cfg.moe_gating, MoeGating::Sigmoid);
         assert!(backend.cfg.moe_norm_weights);
         assert_eq!(backend.kv_dims, vec![0, kv_dim]);
+
+        // Tied `token_embd.weight` (no separate `output.weight`) + `shortconv` projections + MoE
+        // banks must all be placed in GPU VRAM and qualify for the single-command-buffer GpuDecoder!
+        let vram_plan = plan_tiered_placement(
+            &backend.gguf,
+            &backend.cfg,
+            TieredBudget { vram_bytes: 64 * 1024 * 1024, ram_bytes: 64 * 1024 * 1024, allow_mmap_stream: false },
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        assert_eq!(vram_plan.tier_of("token_embd.weight"), Tier::GpuVram);
+        assert_eq!(vram_plan.tier_of("blk.0.shortconv.in_proj.weight"), Tier::GpuVram);
+        assert_eq!(vram_plan.tier_of("blk.0.shortconv.out_proj.weight"), Tier::GpuVram);
+        assert_eq!(vram_plan.tier_of("blk.0.ffn_gate_exps.weight"), Tier::GpuVram);
+        assert_eq!(vram_plan.tier_of("blk.1.attn_q.weight"), Tier::GpuVram);
+        let desc = backend.decode_desc().expect("lfm2moe should qualify for GPU-resident GpuDecoder");
+        assert!(matches!(desc.layers[0].mixer, DecodeMixer::ShortConv { .. }));
+        assert!(matches!(desc.layers[1].mixer, DecodeMixer::Attention { .. }));
+        assert_eq!(desc.lm_head, "token_embd.weight");
 
         let prompt = vec![1u32, 3, 5, 7];
         let full = backend

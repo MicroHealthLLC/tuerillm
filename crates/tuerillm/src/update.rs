@@ -254,12 +254,15 @@ fn detect_install() -> Result<InstallKind> {
             return Ok(InstallKind::Rpm);
         }
     }
-    if cfg!(target_os = "macos") && (exe_s.starts_with("/usr/local/tuerillm/") || exe_s.contains(".app/Contents/")) {
-        // The pkg's copy, or the one inside TueriLLM.app. When `tuerillm install` registered a
-        // copy of its own (~/.local/bin), update that one: no sudo, and the app launcher runs it.
+    if cfg!(target_os = "macos") && exe_s.contains(".app/Contents/") {
+        // Running from inside TueriLLM.app. When `tuerillm install` registered a copy of its own
+        // (~/.local/bin), update that one: no sudo, and the app launcher runs it.
         if let Some(bin) = crate::install::registered_binary() {
             return Ok(InstallKind::Binary(bin));
         }
+        return Ok(InstallKind::MacPkg);
+    }
+    if cfg!(target_os = "macos") && exe_s.starts_with("/usr/local/tuerillm/") {
         return Ok(InstallKind::MacPkg);
     }
     Ok(InstallKind::Binary(exe))

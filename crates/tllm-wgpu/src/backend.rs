@@ -471,15 +471,16 @@ impl ComputeAccel for WgpuAccel {
     }
 
     fn try_rms_norm(&self, x: &[f32], w: &[f32], n_rows: usize, dim: usize, eps: f32) -> Result<Option<Vec<f32>>> {
-        // Avoid PCIe/queue roundtrip overhead on tiny vectors; offload substantial norms to GPU.
-        if !self.enabled || n_rows * dim < 2048 {
+        // Avoid synchronous queue/readback roundtrip stalls on small decode/per-op vectors;
+        // `GpuDecoder` executes all norms fused on GPU without stalls.
+        if !self.enabled || n_rows * dim < 65_536 {
             return Ok(None);
         }
         Ok(Some(self.pipelines.rms_norm(&self.device, &self.queue, x, w, n_rows, dim, eps)?))
     }
 
     fn try_gated_act_mul(&self, gate: &[f32], up: &[f32], use_gelu: bool) -> Result<Option<Vec<f32>>> {
-        if !self.enabled || gate.len() < 4096 {
+        if !self.enabled || gate.len() < 65_536 {
             return Ok(None);
         }
         Ok(Some(self.pipelines.gated_act_mul(&self.device, &self.queue, gate, up, use_gelu)?))
@@ -496,7 +497,7 @@ impl ComputeAccel for WgpuAccel {
         rope_dim: usize,
         neox: bool,
     ) -> Result<Option<Vec<f32>>> {
-        if !self.enabled || data.len() < 4096 {
+        if !self.enabled || data.len() < 65_536 {
             return Ok(None);
         }
         Ok(Some(self.pipelines.rope(

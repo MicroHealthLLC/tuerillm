@@ -19,7 +19,7 @@ use tllm_gguf::GgmlType;
 use wgpu::util::DeviceExt;
 
 use crate::backend::WgpuAccel;
-use crate::cpu::{CpuGgufBackend, DecodeDesc, DecodeFfn, ForwardOut};
+use crate::cpu::{CpuGgufBackend, DecodeDesc, DecodeFfn, DecodeMixer, ForwardOut};
 use crate::moe_shaders::{
     MoeCombineParams, MoePackJobsParams, MoeRouteParams, MulMatIdParams, MOE_JOB_STRIDE,
 };
@@ -231,6 +231,68 @@ fn main(
 }
 "#;
 
+pub const SHORTCONV_WGSL: &str = r#"
+struct Params {
+    hidden: u32,
+    n_tokens: u32,
+    l_cache: u32,
+    has_bias: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> bcx: array<f32>;
+@group(0) @binding(2) var<storage, read> conv_w: array<f32>;
+@group(0) @binding(3) var<storage, read> conv_b: array<f32>;
+@group(0) @binding(4) var<storage, read_write> state: array<f32>;
+@group(0) @binding(5) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let d = wg.x * 256u + lid.x;
+    let h = params.hidden;
+    if (d >= h) {
+        return;
+    }
+    let lc = params.l_cache;
+    let hist = select(0u, lc - 1u, lc > 1u);
+    let w_base = d * lc;
+    let bias = select(0.0, conv_b[d], params.has_bias != 0u);
+
+    for (var ti: u32 = 0u; ti < params.n_tokens; ti = ti + 1u) {
+        let base = ti * 3u * h;
+        let b = bcx[base + d];
+        let c = bcx[base + h + d];
+        let x = bcx[base + 2u * h + d];
+        let bx = b * x;
+
+        var acc: f32 = bias;
+        for (var k: u32 = 0u; k < hist; k = k + 1u) {
+            acc = acc + conv_w[w_base + k] * state[k * h + d];
+        }
+        acc = acc + conv_w[w_base + hist] * bx;
+        out[ti * h + d] = c * acc;
+
+        if (hist > 0u) {
+            for (var k: u32 = 0u; k + 1u < hist; k = k + 1u) {
+                state[k * h + d] = state[(k + 1u) * h + d];
+            }
+            state[(hist - 1u) * h + d] = bx;
+        }
+    }
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ShortConvParams {
+    hidden: u32,
+    n_tokens: u32,
+    l_cache: u32,
+    has_bias: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct AttnParams {
@@ -264,11 +326,13 @@ struct ScaleParams {
 
 struct Pipes {
     attn: wgpu::ComputePipeline,
+    shortconv: wgpu::ComputePipeline,
     copy: wgpu::ComputePipeline,
     add: wgpu::ComputePipeline,
     sigmoid_mul: wgpu::ComputePipeline,
     scale_softcap: wgpu::ComputePipeline,
     l_attn: wgpu::BindGroupLayout,
+    l_shortconv: wgpu::BindGroupLayout,
     l_ro_rw: wgpu::BindGroupLayout,
     l_rw_ro: wgpu::BindGroupLayout,
     l_rw: wgpu::BindGroupLayout,
@@ -300,6 +364,8 @@ impl Pipes {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
         };
         let l_attn = layout("dec-attn", &[uni(0), sto(1, true), sto(2, true), sto(3, true), sto(4, false)]);
+        let l_shortconv =
+            layout("dec-shortconv", &[uni(0), sto(1, true), sto(2, true), sto(3, true), sto(4, false), sto(5, false)]);
         let l_ro_rw = layout("dec-ro-rw", &[uni(0), sto(1, true), sto(2, false)]);
         let l_rw_ro = layout("dec-rw-ro", &[uni(0), sto(1, false), sto(2, true)]);
         let l_rw = layout("dec-rw", &[uni(0), sto(1, false)]);
@@ -324,11 +390,13 @@ impl Pipes {
         };
         Self {
             attn: make("dec-attn", ATTN_DECODE_WGSL, &l_attn),
+            shortconv: make("dec-shortconv", SHORTCONV_WGSL, &l_shortconv),
             copy: make("dec-copy", COPY_WGSL, &l_ro_rw),
             add: make("dec-add", ADD_WGSL, &l_rw_ro),
             sigmoid_mul: make("dec-sigmoid-mul", SIGMOID_MUL_WGSL, &l_rw_ro),
             scale_softcap: make("dec-scale-softcap", SCALE_SOFTCAP_WGSL, &l_rw),
             l_attn,
+            l_shortconv,
             l_ro_rw,
             l_rw_ro,
             l_rw,
@@ -343,12 +411,16 @@ struct LayerBufs {
     post_ffn_norm: Option<wgpu::Buffer>,
     q_norm: Option<wgpu::Buffer>,
     k_norm: Option<wgpu::Buffer>,
+    conv_w: Option<wgpu::Buffer>,
+    conv_b: Option<wgpu::Buffer>,
     router_bias: Option<wgpu::Buffer>,
 }
 
 struct GpuSeq {
     k: Vec<wgpu::Buffer>,
     v: Vec<wgpu::Buffer>,
+    conv: Vec<Option<wgpu::Buffer>>,
+    conv_dirty: bool,
     cap: usize,
     len: usize,
 }
@@ -366,6 +438,8 @@ struct Scratch {
     v: wgpu::Buffer,
     g: wgpu::Buffer,
     attn: wgpu::Buffer,
+    sc_bcx: wgpu::Buffer,
+    sc_y: wgpu::Buffer,
     o: wgpu::Buffer,
     on: wgpu::Buffer,
     fg: wgpu::Buffer,
@@ -389,6 +463,7 @@ struct Scratch {
     logits_one: wgpu::Buffer,
     logits: wgpu::Buffer,
     kv_out: wgpu::Buffer,
+    conv_out: wgpu::Buffer,
     cos_g: wgpu::Buffer,
     sin_g: wgpu::Buffer,
     cos_s: wgpu::Buffer,
@@ -396,15 +471,19 @@ struct Scratch {
     tap_out: wgpu::Buffer,
     staging_logits: wgpu::Buffer,
     staging_kv: wgpu::Buffer,
+    staging_conv: wgpu::Buffer,
     staging_tap: wgpu::Buffer,
 }
 
 impl Scratch {
+    #[allow(clippy::too_many_arguments)]
     fn allocate(
         device: &wgpu::Device,
         d: &DecodeDesc,
         max_kv: usize,
         kv_out_per_tok: usize,
+        conv_total_floats: usize,
+        has_shortconv: bool,
         batch_cap: usize,
         logits_rows_cap: usize,
         tap_floats_cap: usize,
@@ -420,6 +499,7 @@ impl Scratch {
         let moe_exp = d.max_experts.max(1);
         let has_moe = d.max_experts > 0;
         let moe_sz = |n: usize| if has_moe { n } else { 4 };
+        let sc_sz = |n: usize| if has_shortconv { n } else { 4 };
         Self {
             batch_cap: m,
             logits_rows_cap: lr,
@@ -433,6 +513,8 @@ impl Scratch {
             v: scratch_buf(device, "v", m * max_kv),
             g: scratch_buf(device, "g", m * q_dim),
             attn: scratch_buf(device, "attn", m * q_dim),
+            sc_bcx: scratch_buf(device, "sc_bcx", sc_sz(m * 3 * h)),
+            sc_y: scratch_buf(device, "sc_y", sc_sz(m * h)),
             o: scratch_buf(device, "o", m * h),
             on: scratch_buf(device, "on", m * h),
             fg: scratch_buf(device, "fg", m * dense_inter),
@@ -453,14 +535,16 @@ impl Scratch {
             xf_one: scratch_buf(device, "xf_one", h),
             logits_one: scratch_buf(device, "logits_one", d.vocab),
             logits: scratch_buf(device, "logits", lr * d.vocab),
-            kv_out: scratch_buf(device, "kv_out", m * kv_out_per_tok),
+            kv_out: scratch_buf(device, "kv_out", (m * kv_out_per_tok).max(4)),
+            conv_out: scratch_buf(device, "conv_out", conv_total_floats.max(4)),
             cos_g: scratch_buf(device, "cos_g", m * half),
             sin_g: scratch_buf(device, "sin_g", m * half),
             cos_s: scratch_buf(device, "cos_s", m * half),
             sin_s: scratch_buf(device, "sin_s", m * half),
             tap_out: scratch_buf(device, "tap_out", tap_floats_cap.max(4)),
             staging_logits: staging_buf(device, "staging_logits", lr * d.vocab),
-            staging_kv: staging_buf(device, "staging_kv", m * kv_out_per_tok),
+            staging_kv: staging_buf(device, "staging_kv", (m * kv_out_per_tok).max(4)),
+            staging_conv: staging_buf(device, "staging_conv", conv_total_floats.max(4)),
             staging_tap: staging_buf(device, "staging_tap", tap_floats_cap.max(4)),
         }
     }
@@ -476,6 +560,9 @@ pub(crate) struct GpuDecoder {
     params: wgpu::Buffer,
     seqs: HashMap<SeqId, GpuSeq>,
     kv_dims: Vec<usize>,
+    conv_dims: Vec<usize>,
+    conv_total_floats: usize,
+    has_shortconv: bool,
     max_kv: usize,
     kv_out_per_tok: usize,
     max_tokens: usize,
@@ -591,9 +678,16 @@ impl GpuDecoder {
         let mut dense_names: Vec<&str> = vec![desc.lm_head.as_str()];
         let mut moe_banks: Vec<(&str, usize)> = Vec::new();
         for l in &desc.layers {
-            dense_names.extend([l.wq.as_str(), l.wk.as_str(), l.wv.as_str(), l.wo.as_str()]);
-            if let Some(g) = &l.w_attn_gate {
-                dense_names.push(g.as_str());
+            match &l.mixer {
+                DecodeMixer::Attention { wq, wk, wv, wo, w_attn_gate, .. } => {
+                    dense_names.extend([wq.as_str(), wk.as_str(), wv.as_str(), wo.as_str()]);
+                    if let Some(g) = w_attn_gate {
+                        dense_names.push(g.as_str());
+                    }
+                }
+                DecodeMixer::ShortConv { in_proj, out_proj, .. } => {
+                    dense_names.extend([in_proj.as_str(), out_proj.as_str()]);
+                }
             }
             match &l.ffn {
                 DecodeFfn::Dense { gate, up, down, .. } => {
@@ -645,7 +739,10 @@ impl GpuDecoder {
         }
         let hd = desc.head_dim;
         let kv_dims: Vec<usize> = inner.decode_kv_dims().to_vec();
-        let max_kv = kv_dims.iter().copied().max().unwrap_or(hd);
+        let conv_dims: Vec<usize> = inner.decode_conv_dims();
+        let conv_total_floats: usize = conv_dims.iter().sum();
+        let has_shortconv = desc.layers.iter().any(|l| matches!(l.mixer, DecodeMixer::ShortConv { .. }));
+        let max_kv = kv_dims.iter().copied().max().unwrap_or(hd).max(1);
         let kv_out_per_tok: usize = kv_dims.iter().map(|d| 2 * d).sum();
         let layers = desc
             .layers
@@ -655,18 +752,34 @@ impl GpuDecoder {
                     DecodeFfn::Moe { router_bias: Some(b), .. } => Some(f32_buf(device, "router_bias", b)),
                     _ => None,
                 };
+                let (q_norm, k_norm, conv_w, conv_b) = match &l.mixer {
+                    DecodeMixer::Attention { q_norm, k_norm, .. } => (
+                        q_norm.as_ref().map(|w| f32_buf(device, "q_norm", w)),
+                        k_norm.as_ref().map(|w| f32_buf(device, "k_norm", w)),
+                        None,
+                        None,
+                    ),
+                    DecodeMixer::ShortConv { conv_w, conv_b, .. } => (
+                        None,
+                        None,
+                        Some(f32_buf(device, "shortconv_w", conv_w)),
+                        conv_b.as_ref().map(|b| f32_buf(device, "shortconv_b", b)),
+                    ),
+                };
                 LayerBufs {
                     attn_norm: f32_buf(device, "attn_norm", &l.attn_norm),
                     post_attn_norm: l.post_attn_norm.as_ref().map(|w| f32_buf(device, "post_attn_norm", w)),
                     ffn_norm: f32_buf(device, "ffn_norm", &l.ffn_norm),
                     post_ffn_norm: l.post_ffn_norm.as_ref().map(|w| f32_buf(device, "post_ffn_norm", w)),
-                    q_norm: l.q_norm.as_ref().map(|w| f32_buf(device, "q_norm", w)),
-                    k_norm: l.k_norm.as_ref().map(|w| f32_buf(device, "k_norm", w)),
+                    q_norm,
+                    k_norm,
+                    conv_w,
+                    conv_b,
                     router_bias,
                 }
             })
             .collect();
-        let s = Scratch::allocate(device, &desc, max_kv, kv_out_per_tok, 1, 1, 0);
+        let s = Scratch::allocate(device, &desc, max_kv, kv_out_per_tok, conv_total_floats, has_shortconv, 1, 1, 0);
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("decode_params"),
             size: PARAM_SLOT * PARAM_SLOTS as u64,
@@ -687,6 +800,9 @@ impl GpuDecoder {
             params,
             seqs: HashMap::new(),
             kv_dims,
+            conv_dims,
+            conv_total_floats,
+            has_shortconv,
             max_kv,
             kv_out_per_tok,
             max_tokens,
@@ -699,7 +815,10 @@ impl GpuDecoder {
 
     pub(crate) fn truncate_seq(&mut self, seq: SeqId, new_len: usize) {
         if let Some(s) = self.seqs.get_mut(&seq) {
-            s.len = s.len.min(new_len);
+            if new_len < s.len {
+                s.len = new_len;
+                s.conv_dirty = true;
+            }
         }
     }
 
@@ -721,6 +840,7 @@ impl GpuDecoder {
             (new_m * self.desc.max_dense_inter.max(1) * 4) as u64,
             (new_m * self.desc.max_top_k.max(1) * self.desc.max_expert_inter.max(1) * 4) as u64,
             (new_m * self.kv_out_per_tok * 4) as u64,
+            if self.has_shortconv { (new_m * 3 * self.desc.hidden * 4) as u64 } else { 0 },
         ]
         .into_iter()
         .max()
@@ -733,6 +853,8 @@ impl GpuDecoder {
             &self.desc,
             self.max_kv,
             self.kv_out_per_tok,
+            self.conv_total_floats,
+            self.has_shortconv,
             new_m,
             new_lr,
             new_tap,
@@ -745,7 +867,14 @@ impl GpuDecoder {
             bail!("context {need} exceeds the GPU KV buffer limit ({} tokens)", self.max_tokens);
         }
         let device = &accel.device;
-        let entry = self.seqs.entry(seq).or_insert_with(|| GpuSeq { k: vec![], v: vec![], cap: 0, len: 0 });
+        let conv_dims = &self.conv_dims;
+        let entry = self.seqs.entry(seq).or_insert_with(|| {
+            let conv = conv_dims
+                .iter()
+                .map(|&cd| (cd > 0).then(|| scratch_buf(device, "shortconv_state", cd)))
+                .collect();
+            GpuSeq { k: vec![], v: vec![], conv, conv_dirty: true, cap: 0, len: 0 }
+        });
         if entry.cap >= need {
             return Ok(());
         }
@@ -762,12 +891,19 @@ impl GpuDecoder {
         let nv: Vec<wgpu::Buffer> = self.kv_dims.iter().map(|&d| mk(d, "vcache")).collect();
         if entry.len > 0 {
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("kv_grow") });
+            let mut any_copy = false;
             for (il, &d) in self.kv_dims.iter().enumerate() {
+                if d == 0 {
+                    continue;
+                }
                 let bytes = (entry.len * d * 4) as u64;
                 enc.copy_buffer_to_buffer(&entry.k[il], 0, &nk[il], 0, bytes);
                 enc.copy_buffer_to_buffer(&entry.v[il], 0, &nv[il], 0, bytes);
+                any_copy = true;
             }
-            accel.queue.submit(Some(enc.finish()));
+            if any_copy {
+                accel.queue.submit(Some(enc.finish()));
+            }
         }
         entry.k = nk;
         entry.v = nv;
@@ -800,10 +936,16 @@ impl GpuDecoder {
         // Check that all non-lm_head weights are single-chunk when running multi-token `m > 1`.
         if tokens.len() > 1 {
             for l in &self.desc.layers {
-                let mut check = [&l.wq, &l.wk, &l.wv, &l.wo].into_iter().collect::<Vec<_>>();
-                if let Some(g) = &l.w_attn_gate {
-                    check.push(g);
-                }
+                let mut check: Vec<&String> = match &l.mixer {
+                    DecodeMixer::Attention { wq, wk, wv, wo, w_attn_gate, .. } => {
+                        let mut v = vec![wq, wk, wv, wo];
+                        if let Some(g) = w_attn_gate {
+                            v.push(g);
+                        }
+                        v
+                    }
+                    DecodeMixer::ShortConv { in_proj, out_proj, .. } => vec![in_proj, out_proj],
+                };
                 if let DecodeFfn::Dense { gate, up, down, .. } = &l.ffn {
                     check.extend([gate, up, down]);
                 }
@@ -814,13 +956,16 @@ impl GpuDecoder {
                 }
             }
         }
+        // When verifying draft tokens (`all_logits`) on recurrent ShortConv models, step 1 token
+        // per chunk so the host recurrent snapshot table records every intermediate rollback point.
+        let max_chunk = if all_logits && self.has_shortconv { 1 } else { GPU_PREFILL_CHUNK };
         let n_taps = tap_layers.len();
         let h = self.desc.hidden;
         let mut all_taps = if n_taps > 0 { Some(vec![0.0f32; tokens.len() * n_taps * h]) } else { None };
         let mut out_logits = Vec::new();
         let mut off = 0usize;
         while off < tokens.len() {
-            let chunk_len = (tokens.len() - off).min(GPU_PREFILL_CHUNK);
+            let chunk_len = (tokens.len() - off).min(max_chunk);
             let is_last = off + chunk_len == tokens.len();
             let chunk_need_logits = need_logits && (all_logits || is_last);
             let (chunk_logits, chunk_taps) = self.run_chunk(
@@ -876,9 +1021,13 @@ impl GpuDecoder {
         let device = &accel.device;
         {
             let gs = self.seqs.get_mut(&seq).unwrap();
+            let need_conv_sync = gs.conv_dirty || gs.len != pos;
             gs.len = gs.len.min(pos);
             if gs.len < pos {
                 for (il, &d) in self.kv_dims.iter().enumerate() {
+                    if d == 0 {
+                        continue;
+                    }
                     let (k, v) = inner
                         .decode_kv_range(seq, il, gs.len, pos)
                         .context("host KV cache missing for GPU mirror")?;
@@ -886,6 +1035,17 @@ impl GpuDecoder {
                     queue.write_buffer(&gs.v[il], (gs.len * d * 4) as u64, bytemuck::cast_slice(v));
                 }
                 gs.len = pos;
+            }
+            if need_conv_sync && self.conv_total_floats > 0 {
+                for (il, &cd) in self.conv_dims.iter().enumerate() {
+                    if cd == 0 {
+                        continue;
+                    }
+                    if let (Some(buf), Some(host)) = (&gs.conv[il], inner.decode_conv_state(seq, il)) {
+                        queue.write_buffer(buf, 0, bytemuck::cast_slice(host));
+                    }
+                }
+                gs.conv_dirty = false;
             }
         }
         queue.write_buffer(&self.s.x, 0, bytemuck::cast_slice(&begin.x));
@@ -1078,104 +1238,145 @@ impl GpuDecoder {
                 }
 
                 let lb = &self.layers[il];
-                let kv_dim = l.n_kv_heads * hd;
                 rms(&mut r, &s.x, &lb.attn_norm, &s.xn, m, hidden, d.eps)?;
-                matmul(&mut r, &l.wq, &s.xn, &s.q, hidden, q_dim, m)?;
-                matmul(&mut r, &l.wk, &s.xn, &s.k, hidden, kv_dim, m)?;
-                matmul(&mut r, &l.wv, &s.xn, &s.v, hidden, kv_dim, m)?;
-                if let Some(wg) = &l.w_attn_gate {
-                    matmul(&mut r, wg, &s.xn, &s.g, hidden, q_dim, m)?;
-                }
-                let cur_q = if let Some(w) = &lb.q_norm {
-                    rms(&mut r, &s.q, w, &s.qn, m * n_qh, hd, d.eps)?;
-                    &s.qn
-                } else {
-                    &s.q
-                };
-                let cur_k = if let Some(w) = &lb.k_norm {
-                    rms(&mut r, &s.k, w, &s.kn, m * l.n_kv_heads, hd, d.eps)?;
-                    &s.kn
-                } else {
-                    &s.k
-                };
-                if l.use_rope {
-                    let (cos, sin) = if l.swa { (&s.cos_s, &s.sin_s) } else { (&s.cos_g, &s.sin_g) };
-                    let half = d.rope_dim / 2;
-                    for (buf, heads) in [(cur_q, n_qh), (cur_k, l.n_kv_heads)] {
-                        let total = m * heads * half;
-                        let g = r.elem_groups(total);
-                        let prm = RopeParams {
+                match &l.mixer {
+                    DecodeMixer::Attention {
+                        wq,
+                        wk,
+                        wv,
+                        wo,
+                        w_attn_gate,
+                        n_kv_heads,
+                        use_rope,
+                        swa,
+                        window,
+                        ..
+                    } => {
+                        let kv_dim = *n_kv_heads * hd;
+                        matmul(&mut r, wq, &s.xn, &s.q, hidden, q_dim, m)?;
+                        matmul(&mut r, wk, &s.xn, &s.k, hidden, kv_dim, m)?;
+                        matmul(&mut r, wv, &s.xn, &s.v, hidden, kv_dim, m)?;
+                        if let Some(wg) = w_attn_gate {
+                            matmul(&mut r, wg, &s.xn, &s.g, hidden, q_dim, m)?;
+                        }
+                        let cur_q = if let Some(w) = &lb.q_norm {
+                            rms(&mut r, &s.q, w, &s.qn, m * n_qh, hd, d.eps)?;
+                            &s.qn
+                        } else {
+                            &s.q
+                        };
+                        let cur_k = if let Some(w) = &lb.k_norm {
+                            rms(&mut r, &s.k, w, &s.kn, m * *n_kv_heads, hd, d.eps)?;
+                            &s.kn
+                        } else {
+                            &s.k
+                        };
+                        if *use_rope {
+                            let (cos, sin) = if *swa { (&s.cos_s, &s.sin_s) } else { (&s.cos_g, &s.sin_g) };
+                            let half = d.rope_dim / 2;
+                            for (buf, heads) in [(cur_q, n_qh), (cur_k, *n_kv_heads)] {
+                                let total = m * heads * half;
+                                let g = r.elem_groups(total);
+                                let prm = RopeParams {
+                                    n_tokens: m as u32,
+                                    n_heads: heads as u32,
+                                    head_dim: hd as u32,
+                                    rope_dim: d.rope_dim as u32,
+                                    neox: d.rope_neox as u32,
+                                    wg_x: g.0,
+                                    _p1: 0,
+                                    _p2: 0,
+                                };
+                                r.dispatch(
+                                    &pl.rope,
+                                    &pl.layout_rw_ro_ro,
+                                    &[buf, cos, sin],
+                                    bytemuck::bytes_of(&prm),
+                                    (g.0, g.1, 1),
+                                )?;
+                            }
+                        }
+                        let kv_span = m * kv_dim;
+                        copy(&mut r, cur_k, &gs.k[il], kv_span, 0, pos * kv_dim)?;
+                        copy(&mut r, &s.v, &gs.v[il], kv_span, 0, pos * kv_dim)?;
+                        copy(&mut r, cur_k, &s.kv_out, kv_span, 0, kv_off)?;
+                        copy(&mut r, &s.v, &s.kv_out, kv_span, 0, kv_off + kv_span)?;
+                        kv_off += 2 * kv_span;
+
+                        if m == 1 {
+                            let len = pos + 1;
+                            let k_start = window.map_or(0, |w| pos.saturating_sub(w.saturating_sub(1)));
+                            let prm = AttnParams {
+                                n_qh: n_qh as u32,
+                                n_kvh: *n_kv_heads as u32,
+                                hd: hd as u32,
+                                len: len as u32,
+                                k_start: k_start as u32,
+                                scale: d.attn_scale,
+                                softcap: d.attn_softcap,
+                                _p: 0,
+                            };
+                            r.dispatch(
+                                &p.attn,
+                                &p.l_attn,
+                                &[cur_q, &gs.k[il], &gs.v[il], &s.attn],
+                                bytemuck::bytes_of(&prm),
+                                (n_qh as u32, 1, 1),
+                            )?;
+                        } else {
+                            let prm = PrefillAttnParams {
+                                n_qh: n_qh as u32,
+                                n_kvh: *n_kv_heads as u32,
+                                hd: hd as u32,
+                                n_tokens: m as u32,
+                                start_pos: pos as u32,
+                                window: window.unwrap_or(0) as u32,
+                                scale: d.attn_scale,
+                                softcap: d.attn_softcap,
+                            };
+                            r.dispatch(
+                                &pl.attn_prefill,
+                                &pl.layout_ro3_rw,
+                                &[cur_q, &gs.k[il], &gs.v[il], &s.attn],
+                                bytemuck::bytes_of(&prm),
+                                (n_qh as u32, m as u32, 1),
+                            )?;
+                        }
+                        if w_attn_gate.is_some() {
+                            let len = m * q_dim;
+                            let g = r.elem_groups(len);
+                            let prm = ElemParams { len: len as u32, wg_x: g.0, _p1: 0, _p2: 0 };
+                            r.dispatch(
+                                &p.sigmoid_mul,
+                                &p.l_rw_ro,
+                                &[&s.attn, &s.g],
+                                bytemuck::bytes_of(&prm),
+                                (g.0, g.1, 1),
+                            )?;
+                        }
+                        matmul(&mut r, wo, &s.attn, &s.o, q_dim, hidden, m)?;
+                    }
+                    DecodeMixer::ShortConv { in_proj, out_proj, l_cache, .. } => {
+                        matmul(&mut r, in_proj, &s.xn, &s.sc_bcx, hidden, 3 * hidden, m)?;
+                        let conv_w = lb.conv_w.as_ref().context("missing shortconv_w buffer")?;
+                        let conv_b = lb.conv_b.as_ref().unwrap_or(&self.dummy_bias);
+                        let state_buf = gs.conv[il].as_ref().unwrap_or(&self.dummy_bias);
+                        let sc_prm = ShortConvParams {
+                            hidden: hidden as u32,
                             n_tokens: m as u32,
-                            n_heads: heads as u32,
-                            head_dim: hd as u32,
-                            rope_dim: d.rope_dim as u32,
-                            neox: d.rope_neox as u32,
-                            wg_x: g.0,
-                            _p1: 0,
-                            _p2: 0,
+                            l_cache: *l_cache as u32,
+                            has_bias: u32::from(lb.conv_b.is_some()),
                         };
                         r.dispatch(
-                            &pl.rope,
-                            &pl.layout_rw_ro_ro,
-                            &[buf, cos, sin],
-                            bytemuck::bytes_of(&prm),
-                            (g.0, g.1, 1),
+                            &p.shortconv,
+                            &p.l_shortconv,
+                            &[&s.sc_bcx, conv_w, conv_b, state_buf, &s.sc_y],
+                            bytemuck::bytes_of(&sc_prm),
+                            ((hidden as u32).div_ceil(256), 1, 1),
                         )?;
+                        matmul(&mut r, out_proj, &s.sc_y, &s.o, hidden, hidden, m)?;
                     }
                 }
-                let kv_span = m * kv_dim;
-                copy(&mut r, cur_k, &gs.k[il], kv_span, 0, pos * kv_dim)?;
-                copy(&mut r, &s.v, &gs.v[il], kv_span, 0, pos * kv_dim)?;
-                copy(&mut r, cur_k, &s.kv_out, kv_span, 0, kv_off)?;
-                copy(&mut r, &s.v, &s.kv_out, kv_span, 0, kv_off + kv_span)?;
-                kv_off += 2 * kv_span;
-
-                if m == 1 {
-                    let len = pos + 1;
-                    let k_start = l.window.map_or(0, |w| pos.saturating_sub(w.saturating_sub(1)));
-                    let prm = AttnParams {
-                        n_qh: n_qh as u32,
-                        n_kvh: l.n_kv_heads as u32,
-                        hd: hd as u32,
-                        len: len as u32,
-                        k_start: k_start as u32,
-                        scale: d.attn_scale,
-                        softcap: d.attn_softcap,
-                        _p: 0,
-                    };
-                    r.dispatch(
-                        &p.attn,
-                        &p.l_attn,
-                        &[cur_q, &gs.k[il], &gs.v[il], &s.attn],
-                        bytemuck::bytes_of(&prm),
-                        (n_qh as u32, 1, 1),
-                    )?;
-                } else {
-                    let prm = PrefillAttnParams {
-                        n_qh: n_qh as u32,
-                        n_kvh: l.n_kv_heads as u32,
-                        hd: hd as u32,
-                        n_tokens: m as u32,
-                        start_pos: pos as u32,
-                        window: l.window.unwrap_or(0) as u32,
-                        scale: d.attn_scale,
-                        softcap: d.attn_softcap,
-                    };
-                    r.dispatch(
-                        &pl.attn_prefill,
-                        &pl.layout_ro3_rw,
-                        &[cur_q, &gs.k[il], &gs.v[il], &s.attn],
-                        bytemuck::bytes_of(&prm),
-                        (n_qh as u32, m as u32, 1),
-                    )?;
-                }
-                if l.w_attn_gate.is_some() {
-                    let len = m * q_dim;
-                    let g = r.elem_groups(len);
-                    let prm = ElemParams { len: len as u32, wg_x: g.0, _p1: 0, _p2: 0 };
-                    r.dispatch(&p.sigmoid_mul, &p.l_rw_ro, &[&s.attn, &s.g], bytemuck::bytes_of(&prm), (g.0, g.1, 1))?;
-                }
-                matmul(&mut r, &l.wo, &s.attn, &s.o, q_dim, hidden, m)?;
                 if let Some(w) = &lb.post_attn_norm {
                     rms(&mut r, &s.o, w, &s.on, m, hidden, d.post_norm_eps)?;
                     add(&mut r, &s.x, &s.on, m * hidden)?;
@@ -1339,11 +1540,26 @@ impl GpuDecoder {
         }
 
         let logits_floats = logits_rows * d.vocab;
+        let conv_total_floats = self.conv_total_floats;
         if logits_floats > 0 {
             enc.copy_buffer_to_buffer(&s.logits, 0, &s.staging_logits, 0, (logits_floats * 4) as u64);
         }
         if kv_total_floats > 0 {
             enc.copy_buffer_to_buffer(&s.kv_out, 0, &s.staging_kv, 0, (kv_total_floats * 4) as u64);
+        }
+        if conv_total_floats > 0 {
+            let mut coff = 0u64;
+            for (il, &cd) in self.conv_dims.iter().enumerate() {
+                if cd == 0 {
+                    continue;
+                }
+                if let Some(buf) = &gs.conv[il] {
+                    let bytes = (cd * 4) as u64;
+                    enc.copy_buffer_to_buffer(buf, 0, &s.conv_out, coff, bytes);
+                    coff += bytes;
+                }
+            }
+            enc.copy_buffer_to_buffer(&s.conv_out, 0, &s.staging_conv, 0, (conv_total_floats * 4) as u64);
         }
         if tap_floats > 0 {
             enc.copy_buffer_to_buffer(&s.tap_out, 0, &s.staging_tap, 0, (tap_floats * 4) as u64);
@@ -1363,6 +1579,13 @@ impl GpuDecoder {
             let tx = tx.clone();
             s.staging_kv.slice(..(kv_total_floats * 4) as u64).map_async(wgpu::MapMode::Read, move |res| {
                 let _ = tx.send(("kv", res));
+            });
+            pending += 1;
+        }
+        if conv_total_floats > 0 {
+            let tx = tx.clone();
+            s.staging_conv.slice(..(conv_total_floats * 4) as u64).map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(("conv", res));
             });
             pending += 1;
         }
@@ -1388,13 +1611,28 @@ impl GpuDecoder {
         } else {
             vec![]
         };
-        if kv_total_floats > 0 {
-            let kv_rows: Vec<f32> = bytemuck::cast_slice(
+        let kv_rows = if kv_total_floats > 0 {
+            let v: Vec<f32> = bytemuck::cast_slice(
                 &s.staging_kv.slice(..(kv_total_floats * 4) as u64).get_mapped_range(),
             )
             .to_vec();
             s.staging_kv.unmap();
-            inner.decode_finish_batch(seq, pos, m, &kv_rows);
+            v
+        } else {
+            vec![]
+        };
+        let conv_rows = if conv_total_floats > 0 {
+            let v: Vec<f32> = bytemuck::cast_slice(
+                &s.staging_conv.slice(..(conv_total_floats * 4) as u64).get_mapped_range(),
+            )
+            .to_vec();
+            s.staging_conv.unmap();
+            v
+        } else {
+            vec![]
+        };
+        if kv_total_floats > 0 || conv_total_floats > 0 {
+            inner.decode_finish_batch(seq, pos, m, &kv_rows, &conv_rows);
         }
         let tap_vec = if tap_floats > 0 {
             let raw: Vec<f32> = bytemuck::cast_slice(
@@ -1419,6 +1657,7 @@ mod tests {
     fn decode_kernels_parse_and_validate_with_naga() {
         for (name, src) in [
             ("ATTN_DECODE_WGSL", ATTN_DECODE_WGSL),
+            ("SHORTCONV_WGSL", SHORTCONV_WGSL),
             ("COPY_WGSL", COPY_WGSL),
             ("ADD_WGSL", ADD_WGSL),
             ("SIGMOID_MUL_WGSL", SIGMOID_MUL_WGSL),
