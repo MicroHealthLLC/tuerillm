@@ -548,7 +548,7 @@ impl Src {
 /// MXFP4 (OCP E8M0 scale + 32 x E2M1, ggml layout) of one row of f32 values; the block scale is the
 /// better (lower squared error) of the two power-of-two candidates around `amax / 6`.
 fn quantize_mxfp4(row: &[f32], out: &mut Vec<u8>) {
-    for blk in row.chunks_exact(32) {
+    for blk in row.as_chunks::<32>().0 {
         let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
         let base = if amax > 0.0 { (amax / 6.0).log2().ceil() as i32 } else { 0 };
         let mut best = (f32::INFINITY, 127u8, [0u8; 32]);
