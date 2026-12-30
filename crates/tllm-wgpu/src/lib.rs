@@ -12,6 +12,7 @@ pub mod device;
 pub mod expert_arena;
 #[doc(hidden)]
 pub mod expert_predict;
+pub(crate) mod file_views;
 pub(crate) mod gpu_decode;
 pub(crate) mod gpu_inkling;
 pub(crate) mod gpu_sample;
@@ -20,9 +21,12 @@ pub mod metal_mem;
 pub(crate) mod moe_legacy_shaders;
 pub(crate) mod moe_shaders;
 pub mod pool;
+pub(crate) mod profile;
 pub mod qdot;
 pub mod shaders;
 pub mod spec;
+pub(crate) mod uma_mem;
+pub mod wview;
 
 use std::path::Path;
 
@@ -114,6 +118,12 @@ pub fn load_desktop_backend_with_draft(
         }
     }
     Ok(Box::new(cpu))
+}
+
+/// Process + thread unique tag for test fixture directories (the file-view suites re-run the same fixtures in parallel).
+#[allow(dead_code)]
+pub(crate) fn test_uid() -> String {
+    format!("{}-{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')'], "")
 }
 
 #[cfg(test)]

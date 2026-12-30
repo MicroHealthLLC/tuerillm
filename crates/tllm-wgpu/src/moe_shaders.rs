@@ -22,7 +22,8 @@ pub(crate) struct MulMatIdParams {
     pub(crate) out_tile_x: u32,
     /// Byte stride between consecutive experts in `w_u32` (always a multiple of 4).
     pub(crate) exp_stride_bytes: u32,
-    pub(crate) _p1: u32,
+    /// `u32` words from the bound start of the bank binding to the bank (see `wview`).
+    pub(crate) w_off: u32,
     pub(crate) _p2: u32,
     pub(crate) _p3: u32,
 }
@@ -1644,7 +1645,7 @@ impl MoePipelines {
         let make = |label: &str, wgsl: &str, layout: &wgpu::BindGroupLayout| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+                source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, wgsl).into_owned().into()),
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
@@ -1845,7 +1846,7 @@ mod tests {
 mod iq_moe_gpu_tests {
     use super::*;
     use crate::shaders::iq_test_util::*;
-    use crate::shaders::{upload_packed_weight, WgpuComputePipelines};
+    use crate::shaders::WgpuComputePipelines;
     use wgpu::util::DeviceExt;
 
     /// Run the grouped `MUL_MAT_ID` kernel for `ty` over a 2-expert bank and compare every output
@@ -1878,7 +1879,7 @@ mod iq_moe_gpu_tests {
             }
             experts.push(w);
         }
-        let w_buf = upload_packed_weight(device, "iq_moe_bank", &bank);
+        let w_buf = crate::shaders::iq_test_util::upload_at_offset(device, "iq_moe_bank", &bank, 352);
         let x: Vec<f32> = (0..n_x_rows * n_in).map(|_| rnd(seed) * 2.0).collect();
         let n_slots = assigns.iter().map(|a| a.2).max().unwrap() + 1;
 
@@ -1891,7 +1892,7 @@ mod iq_moe_gpu_tests {
             n_groups: n_groups as u32,
             out_tile_x: gx,
             exp_stride_bytes: exp_stride as u32,
-            _p1: 0,
+            w_off: w_buf.w_off(),
             _p2: 0,
             _p3: 0,
         };
@@ -1920,7 +1921,7 @@ mod iq_moe_gpu_tests {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: x_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: w_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: w_buf.binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: j_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: out_buf.as_entire_binding() },
             ],
