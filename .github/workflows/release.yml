@@ -48,7 +48,7 @@ jobs:
       make_latest: ${{ steps.meta.outputs.make_latest }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -146,7 +146,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Stamp workspace version for release build
         shell: bash
@@ -173,10 +173,10 @@ jobs:
           grep -A3 '^\[workspace\.package\]' Cargo.toml
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: linux-x86_64
 
@@ -234,7 +234,7 @@ jobs:
           (cd dist && sha256sum -c SHA256SUMS.txt)
 
       - name: Upload Linux x86_64 artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tuerillm-linux-x86_64
           path: dist/*
@@ -248,7 +248,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Stamp workspace version for release build
         shell: bash
@@ -275,10 +275,10 @@ jobs:
           grep -A3 '^\[workspace\.package\]' Cargo.toml
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: linux-aarch64
 
@@ -336,7 +336,7 @@ jobs:
           (cd dist && sha256sum -c SHA256SUMS.txt)
 
       - name: Upload Linux aarch64 artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tuerillm-linux-aarch64
           path: dist/*
@@ -353,7 +353,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Stamp workspace version for release build
         shell: bash
@@ -380,12 +380,12 @@ jobs:
           grep -A3 '^\[workspace\.package\]' Cargo.toml
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: macos-universal
 
@@ -492,7 +492,7 @@ jobs:
           test -s "${MNT}/.VolumeIcon.icns"
           test -x "${MNT}/Uninstall TueriLLM.command"
           # Drag-to-Applications DMG must stay clean (no pkg/README clutter inside).
-          ! test -e "${MNT}/Install TueriLLM.pkg"
+          if test -e "${MNT}/Install TueriLLM.pkg"; then echo "error: the DMG contains the pkg" >&2; exit 1; fi
           codesign --verify --deep --strict --verbose=2 "${MNT}/TueriLLM.app"
           echo "--- Standalone bundled binary inside DMG app ---"
           "${MNT}/TueriLLM.app/Contents/Resources/tuerillm" --version | grep -Fq "${EXPECTED_VER}"
@@ -553,7 +553,7 @@ jobs:
           fi
 
       - name: Upload macOS universal artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tuerillm-macos-universal
           path: dist/*
@@ -567,7 +567,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Stamp workspace version for release build
         shell: pwsh
@@ -587,10 +587,10 @@ jobs:
           Select-String -Path Cargo.toml -Pattern '^\[workspace\.package\]' -Context 0,3
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: windows-x86_64
 
@@ -620,7 +620,7 @@ jobs:
           }
 
       - name: Upload Windows x86_64 artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tuerillm-windows-x86_64
           path: dist/*
@@ -641,30 +641,30 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository (installer scripts)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           sparse-checkout: scripts
 
       - name: Download Linux x86_64 artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: tuerillm-linux-x86_64
           path: staging/linux-x86_64
 
       - name: Download Linux aarch64 artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: tuerillm-linux-aarch64
           path: staging/linux-aarch64
 
       - name: Download macOS universal artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: tuerillm-macos-universal
           path: staging/macos-universal
 
       - name: Download Windows x86_64 artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: tuerillm-windows-x86_64
           path: staging/windows-x86_64
@@ -708,7 +708,7 @@ jobs:
           ls -lh dist
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
           target_commitish: ${{ github.sha }}

@@ -1,34 +1,188 @@
+# Every pull request and every push to main. `lockfile` runs first; the gates
+# then run in parallel, and `container` (slow: the release profile uses fat
+# LTO) waits for them. Release binaries for every OS are built by release.yml.
+#
+#   lockfile ─┬→ lint           rustfmt, clippy
+#             ├→ unit-tests     the workspace
+#             ├→ gpu-tests      tllm-wgpu on a software Vulkan driver
+#             ├→ platforms      type-check on macOS and Windows, and without CUDA
+#             ├→ dependencies   cargo-deny: advisories, licenses, sources
+#             └→ deploy-files   workflows, shell scripts, Helm chart
+#                    └→ container   deploy/docker/Dockerfile (pull requests, manual)
+#
+# Security scanning is security-scan.yml.
 name: ci
+
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned: a new stable's clippy lints must not turn an unrelated change red.
+  RUST_VERSION: "1.101.0"
+
 jobs:
-  test:
+  lockfile:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with: { components: "clippy, rustfmt" }
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Cargo.lock matches the manifests
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+  lint:
+    needs: lockfile
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  unit-tests:
+    needs: lockfile
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --workspace --locked
+
   # The desktop GPU engine's tests skip without a Vulkan adapter, so on a plain runner every GPU
   # kernel and the resident graph go untested (a storage-binding-limit panic shipped that way).
   # Mesa lavapipe is a real, conformant Vulkan driver on the CPU: run tllm-wgpu's GPU-vs-CPU
   # golden tests on it.
   gpu-tests:
+    needs: lockfile
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
       - name: tllm-wgpu on lavapipe
         env:
           TLLM_WGPU_ALLOW_SOFTWARE: "1"
           TLLM_WGPU_REQUIRE_ADAPTER: "1"
         run: |
-          export VK_ICD_FILENAMES="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)"
+          VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          export VK_ICD_FILENAMES
           echo "Vulkan ICD: $VK_ICD_FILENAMES"
-          cargo test -p tllm-wgpu
+          cargo test -p tllm-wgpu --locked
+
+  # Before this, macOS and Windows were first compiled by release.yml, after the merge.
+  platforms:
+    name: platforms (${{ matrix.name }})
+    needs: lockfile
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos, os: macos-15, args: "--no-default-features --features ptc" }
+          - { name: windows, os: windows-latest, args: "" }
+          - { name: linux without cuda or ptc, os: ubuntu-latest, args: "--no-default-features" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check -p tuerillm --locked ${{ matrix.args }}
+
+  dependencies:
+    needs: lockfile
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CARGO_DENY_VERSION: "0.22.3"
+      CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Install cargo-deny
+        run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/deny.tgz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          echo "${CARGO_DENY_SHA256}  $RUNNER_TEMP/deny.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/deny.tgz" -C "$RUNNER_TEMP/bin" --strip-components=1
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: cargo-deny --locked check
+
+  deploy-files:
+    needs: lockfile
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ACTIONLINT_VERSION: "1.7.12"
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Workflows (actionlint)
+        run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/actionlint.tgz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/actionlint.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$RUNNER_TEMP" actionlint
+          # Style-only shellcheck notes (grouped redirects, ls, ./dist/*.AppImage) are not failures.
+          "$RUNNER_TEMP/actionlint" -color -ignore 'SC(2129|2012|2211):'
+      - name: Every action is pinned to a commit
+        # The one exception is MicroHealth's shared scan, called @main by design.
+        run: |
+          if grep -rnE '^\s*(-\s+)?uses:' .github/workflows \
+              | grep -vE '@[0-9a-f]{40}( |$)|uses: \./|MicroHealthLLC/threat-signatures/\.github/workflows/security-scan\.yml@main'; then
+            echo "::error::Pin the actions above to a full commit SHA."
+            exit 1
+          fi
+      - name: Shell scripts (shellcheck)
+        run: git ls-files -z '*.sh' packaging/macos/scripts/postinstall | xargs -0 shellcheck --severity=warning
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.22.1
+      - name: Helm chart lints and renders
+        run: |
+          helm lint --strict deploy/helm/tuerillm
+          helm template t deploy/helm/tuerillm > /dev/null
+          # Every optional template on.
+          helm template t deploy/helm/tuerillm \
+            --set ingress.enabled=true,serviceMonitor.enabled=true,hfTokenSecret=hf \
+            --set 'apiKeys={team-a:example}' > /dev/null
+
+  container:
+    needs: [lint, unit-tests, gpu-tests, platforms, dependencies, deploy-files]
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build -f deploy/docker/Dockerfile -t tuerillm:ci .
+      - name: The image starts
+        run: docker run --rm --read-only tuerillm:ci --version

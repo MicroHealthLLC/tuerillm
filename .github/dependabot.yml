@@ -1,0 +1,22 @@
+# Cargo: security updates only, in one grouped pull request (limit 0 turns
+# version updates off; security updates need "Dependabot security updates" on
+# in the repository settings). Actions are pinned by commit, so Dependabot
+# moves the pins.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule: { interval: daily }
+    open-pull-requests-limit: 0
+    commit-message: { prefix: deps }
+    groups:
+      cargo-security:
+        applies-to: security-updates
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+    commit-message: { prefix: ci }
+    groups:
+      actions:
+        patterns: ["*"]
