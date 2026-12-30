@@ -24,7 +24,7 @@ mod inkling2;
 pub(crate) mod nemotron_h;
 #[cfg(test)]
 pub(crate) mod nemotron_h_test;
-pub(crate) use decode_api::{DecodeDesc, DecodeFfn, DecodeMixer};
+pub(crate) use decode_api::{DecodeDesc, DecodeFfn, DecodeLayer, DecodeMixer};
 pub(crate) use dory2::Dory2Model;
 #[doc(hidden)]
 pub use inkling2::{build_synthetic_inkling2_loop_gguf, build_synthetic_inkling2_nvfp4_gguf};
@@ -312,7 +312,11 @@ pub fn plan_tiered_placement(
     }
 
     // Sort by (priority, layer_index, name) so hot layers & shared structures always win VRAM.
-    regular.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    // Tensors outside any block (`blk.N`: LM head, loop-seam / conditioning weights) rank before the
+    // blocks of the same priority: every layer needs them, so they never end up streamed or on the CPU.
+    regular.sort_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| a.1.wrapping_add(1).cmp(&b.1.wrapping_add(1))).then_with(|| a.2.cmp(&b.2))
+    });
 
     for (prio, _layer, name, bytes, ty, chunkable) in regular {
         let gpu_eligible = budget.vram_bytes > 0

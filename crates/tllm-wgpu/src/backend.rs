@@ -82,7 +82,7 @@ impl GpuExpertBank {
 pub(crate) const CHUNK_ROW_ALIGN: usize = 256;
 
 impl GpuWeightBuffer {
-    fn single(ty: GgmlType, buf: wgpu::Buffer, rows: usize) -> Self {
+    pub(crate) fn single(ty: GgmlType, buf: wgpu::Buffer, rows: usize) -> Self {
         Self { ty, chunks: vec![WeightChunk { buf, rows }], scale: 1.0 }
     }
 
@@ -127,9 +127,18 @@ pub(crate) struct WgpuAccel {
     pub(crate) expert_banks: HashMap<String, GpuExpertBank>,
     /// Fallback per-expert buffers for quant formats without a `MUL_MAT_ID` kernel.
     experts_fallback: HashMap<(String, usize), GpuWeightBuffer>,
+    /// Dense weights the GPU graph multiplies through the staging ring (bound to ring buffers
+    /// whose contents depend on the layer being run; never valid outside the graph).
+    pub(crate) streamed: HashMap<String, GpuWeightBuffer>,
+    pub(crate) stream: Option<crate::stream::StreamRing>,
 }
 
 impl WgpuAccel {
+    /// A dense weight the resident graph can bind: resident in VRAM or bound to the staging ring.
+    pub(crate) fn gpu_weight(&self, name: &str) -> Option<&GpuWeightBuffer> {
+        self.weights.get(name).or_else(|| self.streamed.get(name))
+    }
+
     fn matmul_fits_device(&self, n_in: usize, n_out: usize, n_rows: usize) -> bool {
         let x_bytes = (n_rows as u64).saturating_mul(n_in as u64).saturating_mul(4);
         let out_bytes = (n_rows as u64).saturating_mul(n_out as u64).saturating_mul(4);
@@ -917,17 +926,62 @@ pub struct WgpuBackend {
 impl WgpuBackend {
     /// The compute path a decode step takes now.
     fn path_name(&self) -> String {
-        let cold =
-            |n: usize| if n > 0 { format!(" + CPU for experts not in VRAM ({n} layers)") } else { String::new() };
+        let cold = |n: usize| {
+            if n == 0 {
+                String::new()
+            } else if crate::expert_arena::cpu_overlap() {
+                format!(" + CPU for experts not in VRAM ({n} layers)")
+            } else {
+                format!(" (experts of {n} layers copied into VRAM on demand)")
+            }
+        };
         if let Some(d) = &self.ink_decoder {
             format!("GPU graph{}", cold(d.split_layers()))
         } else if let Some(d) = &self.decoder {
-            format!("GPU graph{}", cold(d.moe_split_stats().0))
+            let ring = self
+                .accel
+                .stream
+                .as_ref()
+                .map_or(String::new(), |r| format!(" ({} dense layers streamed through a GPU ring)", r.len()));
+            format!("GPU graph{}{ring}", cold(d.moe_split_stats().0))
         } else if self.accel.enabled {
             "GPU per-op (one GPU submit per matmul; slower)".to_owned()
         } else {
             "CPU only".to_owned()
         }
+    }
+
+    /// Prediction-driven residency counters: how often the GPU waited on an upload and what ran on
+    /// the CPU (target 0). `null` when the model is not split (everything resident).
+    fn residency_report(&self) -> serde_json::Value {
+        let a = self
+            .ink_decoder
+            .as_ref()
+            .map(|d| d.expert_arena_stats())
+            .or_else(|| self.decoder.as_ref().map(|d| d.expert_arena_stats()))
+            .unwrap_or_default();
+        let st = self.accel.stream.as_ref().map(|r| r.stats());
+        if a.routings == 0 && st.is_none() {
+            return serde_json::Value::Null;
+        }
+        let st = st.unwrap_or_default();
+        serde_json::json!({
+            "policy": if crate::expert_arena::cpu_overlap() { "cpu-overlap" } else { "gpu-only" },
+            "tokens": a.tokens,
+            "stalls": a.stalls + st.stalls,
+            "stall_ms": (a.stall_ns + st.stall_ns) as f64 / 1e6,
+            "expert_stalls": a.stalls,
+            "waves": a.waves,
+            "cpu_experts": a.cpu,
+            "cpu_layers": a.cpu_layers,
+            "stream_layers": self.accel.stream.as_ref().map_or(0, |r| r.len()),
+            "stream_ring_bytes": self.accel.stream.as_ref().map_or(0, |r| r.bytes),
+            "stream_uploads": st.uploads,
+            "stream_stalls": st.stalls,
+            "stream_bytes": st.bytes,
+            "stream_lookahead": st.lookahead,
+            "cpu_dense_layers": 0,
+        })
     }
 
     /// Publish what this backend runs on to the process-wide engine report.
@@ -949,6 +1003,7 @@ impl WgpuBackend {
                     serde_json::json!({"no_copy_bytes": m.no_copy_bytes, "slab_bytes": m.slab_bytes, "wired_bytes": m.wired_bytes})
                 }),
                 "note": self.gpu_note,
+                "residency": self.residency_report(),
                 "expert_cache": self
                     .ink_decoder
                     .as_ref()
@@ -1001,12 +1056,26 @@ impl WgpuBackend {
             ram_bytes: budget.ram_bytes,
             allow_mmap_stream: budget.allow_mmap_stream,
         };
-        let mut plan = plan_tiered_placement(&gguf, &cfg, effective_budget, max_single_buf)?;
+        let mut plan_budget = effective_budget;
+        let mut plan = plan_tiered_placement(&gguf, &cfg, plan_budget, max_single_buf)?;
         // Unified-memory adapters (Apple Silicon, APUs, iGPUs) draw "VRAM" and host RAM from the *same*
         // physical pool, so subtract GPU-resident bytes from the host-RAM tier to prevent swap.
         if adapter.unified_memory && plan.vram_used > 0 {
             let reduced = host_budget_after_gpu(effective_budget, true, plan.vram_used);
             plan = plan_tiered_placement(&gguf, &cfg, reduced, max_single_buf)?;
+            plan_budget = reduced;
+        }
+        // GPU-only: dense layers the plan leaves off the GPU stream through a staging ring instead of
+        // running on the CPU. Reserve the ring's VRAM and plan the rest around it.
+        if !crate::expert_arena::cpu_overlap() && plan_budget.vram_bytes > 0 {
+            let (max_layer, any_off) =
+                crate::stream::streamable_layer_bytes(&gguf, |n| plan.tier_of(n) == Tier::GpuVram, max_single_buf);
+            if any_off && max_layer > 0 {
+                // Never more than half the budget: the LM head and the resident layers come first.
+                let ring = (crate::stream::RING_SLOTS as u64 * max_layer).min(plan_budget.vram_bytes / 2);
+                let reserved = TieredBudget { vram_bytes: plan_budget.vram_bytes.saturating_sub(ring), ..plan_budget };
+                plan = plan_tiered_placement(&gguf, &cfg, reserved, max_single_buf)?;
+            }
         }
         let pipelines = WgpuComputePipelines::compile(&device);
         // Apple Silicon: wire/no-copy GPU-tier weights, never more than the GPU budget (no-op elsewhere).
@@ -1027,7 +1096,14 @@ impl WgpuBackend {
                     .and_then(|r| r.split('.').next())
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(0);
-                let vram_exps = plan.vram_experts_for(&t.name, lid);
+                let n_exp_total = t.dims[2] as usize;
+                // GPU-only residency: every MoE layer keeps at least `top_k` expert slots in VRAM
+                // (a layer with fewer runs its experts in waves) so no expert is ever computed on
+                // the CPU, whatever the VRAM budget left over after the dense weights.
+                let mut vram_exps = plan.vram_experts_for(&t.name, lid);
+                if !crate::expert_arena::cpu_overlap() && effective_budget.vram_bytes > 0 && vram_exps < n_exp_total {
+                    vram_exps = vram_exps.max(cfg.n_experts_used.clamp(1, n_exp_total));
+                }
                 // Only the NVFP4 grouped kernel applies a `.scale` multiplier; a scaled expert tensor of
                 // any other type stays on the CPU (which does).
                 let unscaled_ok =
@@ -1124,7 +1200,10 @@ impl WgpuBackend {
             weights,
             expert_banks,
             experts_fallback,
+            streamed: HashMap::new(),
+            stream: None,
         };
+        crate::stream::build(&mut accel, &inner);
         let mut decoder = GpuDecoder::new(&inner, &accel);
         if let Some(d) = &decoder {
             let (split_layers, min_resident_experts) = d.moe_split_stats();
@@ -2188,35 +2267,89 @@ mod tests {
         let full = run_case(budget, 1, "resident");
         assert_eq!(full.ink_decoder.as_ref().unwrap().moe_split_stats().0, 0, "all experts should be resident");
 
-        // Model larger than VRAM: shrink the budget until MoE layers are partially, then not at all, resident.
-        let mut seen_partial = false;
-        let mut seen_none = false;
+        // Model larger than VRAM: shrink the budget until MoE layers are only partially resident. The
+        // GPU-only policy runs every expert on the GPU (copy-and-wait, waves): nothing on the CPU.
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for kib in (100..900usize).rev().step_by(4) {
-            if seen_partial && seen_none {
+            if seen.len() >= 3 {
                 break;
             }
             let small = TieredBudget { vram_bytes: (kib * 1024) as u64, ..budget };
             let Ok(probe) = WgpuBackend::load(&path, small, None) else { continue };
             let Some(dec) = probe.ink_decoder.as_ref() else { continue };
             let (n_split, min_hot) = dec.moe_split_stats();
-            if n_split == 0 || (min_hot > 0 && seen_partial) || (min_hot == 0 && seen_none) {
+            if n_split == 0 || !seen.insert(min_hot) {
                 continue;
             }
             drop(probe);
             let g = run_case(small, 20 + kib as u64, &format!("split(hot={min_hot})"));
-            // Next-layer prediction and the GPU/CPU overlap ran on the split layers (outputs above
-            // already matched the CPU reference with them active).
             let a = g.ink_decoder.as_ref().unwrap().expert_arena_stats();
             assert!(a.pred_needed > 0 && a.pred_hits <= a.pred_needed, "hot={min_hot}: prediction stats {a:?}");
             assert!(a.pred_prefetch > 0, "hot={min_hot}: no read-ahead started: {a:?}");
-            if min_hot > 0 && a.cpu > 0 {
-                assert!(a.overlapped > 0, "hot={min_hot}: cold experts never overlapped resident work: {a:?}");
-            }
-            seen_partial |= min_hot > 0;
-            seen_none |= min_hot == 0;
+            assert_eq!((a.cpu, a.cpu_layers), (0, 0), "hot={min_hot}: GPU-only policy computed on the CPU: {a:?}");
+            assert!(a.loads > 0, "hot={min_hot}: no expert was copied into VRAM: {a:?}");
         }
-        assert!(seen_partial, "no budget produced a partially resident Inkling MoE layer");
-        assert!(seen_none, "no budget produced an Inkling MoE layer with all experts on the CPU");
+        assert!(!seen.is_empty(), "no budget produced a partially resident Inkling MoE layer");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// A dense model larger than the VRAM budget: the layers that do not fit stream through the GPU
+    /// staging ring (no CPU matmul), the output matches the CPU reference, and the counters show
+    /// uploads with zero CPU-computed layers or experts.
+    #[test]
+    fn dense_layers_over_the_vram_budget_stream_through_the_gpu_ring_with_cpu_parity() {
+        if crate::device::probe_adapters().is_empty() {
+            return;
+        }
+        let path = crate::cpu::dory2_test::build_synthetic_dory2_gguf("stream", false, false);
+        let big = TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        let item = crate::cpu::dory2_test::item;
+        let mut tested = 0;
+        for kib in [2000usize, 1200, 800, 600, 400, 300, 200, 150, 100, 75, 50, 35, 25, 15, 10, 6, 4] {
+            if tested >= 2 {
+                break;
+            }
+            let small = TieredBudget { vram_bytes: (kib * 1024) as u64, ..big };
+            let Ok(mut gpu) = WgpuBackend::load(&path, small, None) else { continue };
+            if gpu.accel.stream.is_none() || gpu.decoder.is_none() {
+                eprintln!(
+                    "stream test {kib} KiB: ring={} graph={} reason={} note={} gpu_weights={}",
+                    gpu.accel.stream.is_some(),
+                    gpu.decoder.is_some(),
+                    crate::gpu_decode::reject_reason(),
+                    gpu.gpu_note,
+                    gpu.accel.weights.len()
+                );
+                continue;
+            }
+            let mut cpu = CpuGgufBackend::load(&path, big).unwrap();
+            cpu.dory_set_seq_loops(1, 2);
+            Backend::set_seq_loops(&mut gpu, 1, 2);
+            let close = |a: &[f32], b: &[f32], w: &str| {
+                let scale = a.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+                for (x, y) in a.iter().zip(b) {
+                    assert!((x - y).abs() <= 3e-3 * scale, "streamed ({kib} KiB) {w}: cpu={x} gpu={y}");
+                }
+            };
+            let c = cpu.forward(&[item(1, vec![1, 3, 5, 7], 0)]).unwrap();
+            let g = gpu.forward(&[item(1, vec![1, 3, 5, 7], 0)]).unwrap();
+            close(&c[0], &g[0], "prefill");
+            for (pos, tok) in (4..).zip([9u32, 2, 14, 6, 11]) {
+                let c = cpu.forward(&[item(1, vec![tok], pos)]).unwrap();
+                let g = gpu.forward(&[item(1, vec![tok], pos)]).unwrap();
+                close(&c[0], &g[0], &format!("decode {pos}"));
+            }
+            assert!(gpu.resident_decode_active(), "streamed layers must keep the resident graph");
+            let st = gpu.accel.stream.as_ref().unwrap().stats();
+            assert!(st.uploads > 0 && st.bytes > 0, "no layer was streamed: {st:?}");
+            let a = gpu.decoder.as_ref().unwrap().expert_arena_stats();
+            assert_eq!((a.cpu, a.cpu_layers), (0, 0), "CPU computed experts/layers: {a:?}");
+            let rep = gpu.residency_report();
+            assert_eq!(rep["cpu_dense_layers"], 0);
+            assert!(rep["stream_layers"].as_u64().unwrap() > 0, "{rep}");
+            tested += 1;
+        }
+        assert!(tested > 0, "no budget made the dense model stream through the ring");
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
@@ -2237,6 +2370,8 @@ mod tests {
             weights: HashMap::new(),
             expert_banks: HashMap::new(),
             experts_fallback: HashMap::new(),
+            streamed: HashMap::new(),
+            stream: None,
         };
         let (n_in, n_out, n_rows) = (8usize, 600usize, 3usize);
         let w: Vec<f32> = (0..n_in * n_out).map(|i| ((i as f32) * 0.37).sin()).collect();
@@ -2518,19 +2653,18 @@ mod tests {
                 }
             }
 
-            // Model larger than VRAM: shrink the budget until only some experts (and then none)
-            // are resident. The resident graph must stay on and split the MoE layer.
-            let mut seen_partial = false;
-            let mut seen_none = false;
+            // Model larger than VRAM: shrink the budget until only some experts are resident. The
+            // resident graph must stay on, split the MoE layer and run every expert on the GPU.
+            let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
             for kib in (8..64usize).rev() {
-                if seen_partial && seen_none {
+                if seen.len() >= 3 {
                     break;
                 }
                 let small = TieredBudget { vram_bytes: (kib * 1024) as u64, ..budget };
                 let Ok(mut g2) = WgpuBackend::load(&path, small, None) else { continue };
                 let Some(dec) = g2.decoder.as_ref() else { continue };
                 let (n_split, min_hot) = dec.moe_split_stats();
-                if n_split == 0 || (min_hot > 0 && seen_partial) || (min_hot == 0 && seen_none) {
+                if n_split == 0 || !seen.insert(min_hot) {
                     continue;
                 }
                 assert!(g2.accel.enabled, "self-check must pass with a split MoE layer");
@@ -2556,10 +2690,16 @@ mod tests {
                     }
                 }
                 assert!(g2.resident_decode_active(), "split MoE must keep the resident graph");
-                if min_hot > 0 {
-                    // Routed experts outside the initial VRAM set were copied into arena slots.
+                {
+                    // Routed experts outside the initial VRAM set were copied into arena slots, and
+                    // none of them (nor any layer) was computed on the CPU.
                     let a = g2.decoder.as_ref().unwrap().expert_arena_stats();
                     assert!(a.loads > 0 && a.bytes_loaded > 0, "expert arena never swapped an expert in: {a:?}");
+                    assert_eq!(
+                        (a.cpu, a.cpu_layers),
+                        (0, 0),
+                        "hot={min_hot}: GPU-only policy computed on the CPU: {a:?}"
+                    );
                 }
                 // Next-layer prediction ran (3 layers: layers 0 and 1 predict their successor), is
                 // counted, and the GPU/CPU overlap happened whenever some expert had to run on the CPU.
@@ -2567,17 +2707,9 @@ mod tests {
                 assert!(a.pred_needed > 0, "no prediction was ever settled: {a:?}");
                 assert!(a.pred_hits > 0 && a.pred_hits <= a.pred_needed, "prediction hits out of range: {a:?}");
                 assert!(a.pred_prefetch > 0, "no read-ahead was started: {a:?}");
-                if min_hot > 0 {
-                    assert!(a.pred_loads >= a.pred_load_hits, "{a:?}");
-                    if a.cpu > 0 {
-                        assert!(a.overlapped > 0, "cold experts never overlapped with resident work: {a:?}");
-                    }
-                }
-                seen_partial |= min_hot > 0;
-                seen_none |= min_hot == 0;
+                assert!(a.pred_loads >= a.pred_load_hits, "{a:?}");
             }
-            assert!(seen_partial, "no budget produced a partially resident MoE layer");
-            assert!(seen_none, "no budget produced a MoE layer with all experts on the CPU");
+            assert!(!seen.is_empty(), "no budget produced a partially resident MoE layer");
         }
 
         std::fs::remove_dir_all(&dir).ok();

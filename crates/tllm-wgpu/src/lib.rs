@@ -23,6 +23,7 @@ pub mod pool;
 pub mod qdot;
 pub mod shaders;
 pub mod spec;
+pub(crate) mod stream;
 
 use std::path::Path;
 
