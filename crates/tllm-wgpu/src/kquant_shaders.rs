@@ -25,6 +25,8 @@ pub(crate) enum QKind {
     Q5K,
     Q6K,
     Q8_0,
+    BF16,
+    F16,
     /// NVIDIA NVFP4 (ggml id 40): 64 weights / 36 B. Expert banks carry the per-expert F32 `.scale`
     /// multiplier in a 4-byte tail after each expert's rows (see [`QKind::has_expert_scale`]).
     NVFP4,
@@ -58,6 +60,7 @@ impl QKind {
             QKind::Q5K => (256, 176, 8),
             QKind::Q6K => (256, 210, 4),
             QKind::Q8_0 => (32, 34, 1),
+            QKind::BF16 | QKind::F16 => (32, 64, 4),
             QKind::NVFP4 => (64, 36, 4),
         }
     }
@@ -70,6 +73,8 @@ impl QKind {
             QKind::Q5K => Q5K_ITEM,
             QKind::Q6K => Q6K_ITEM,
             QKind::Q8_0 => Q8_0_ITEM,
+            QKind::BF16 => BF16_ITEM,
+            QKind::F16 => F16_ITEM,
             QKind::NVFP4 => NVFP4_ITEM,
         }
     }
@@ -312,17 +317,62 @@ fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
 }
 "#;
 
+/// BF16: 8 weights = 4 `u32` words (16 contiguous bytes) per item, 4 items per 32-weight block.
+/// Blocks are 64 bytes so every `w_u32` load is 4-byte aligned when `n_in % 32 == 0`.
+const BF16_ITEM: &str = r#"
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let bw = (b >> 2u) + j * 4u;
+    let w0 = w_u32[bw];
+    let w1 = w_u32[bw + 1u];
+    let w2 = w_u32[bw + 2u];
+    let w3 = w_u32[bw + 3u];
+    let q0 = vec4<f32>(
+        bitcast<f32>((w0 & 0xffffu) << 16u),
+        bitcast<f32>(w0 & 0xffff0000u),
+        bitcast<f32>((w1 & 0xffffu) << 16u),
+        bitcast<f32>(w1 & 0xffff0000u),
+    );
+    let q1 = vec4<f32>(
+        bitcast<f32>((w2 & 0xffffu) << 16u),
+        bitcast<f32>(w2 & 0xffff0000u),
+        bitcast<f32>((w3 & 0xffffu) << 16u),
+        bitcast<f32>(w3 & 0xffff0000u),
+    );
+    let xo = j * 2u;
+    var s = vec4<f32>(0.0);
+    s.x = dot(q0, x4[xi.x + xo]) + dot(q1, x4[xi.x + xo + 1u]);
+    if (nr > 1u) { s.y = dot(q0, x4[xi.y + xo]) + dot(q1, x4[xi.y + xo + 1u]); }
+    if (nr > 2u) { s.z = dot(q0, x4[xi.z + xo]) + dot(q1, x4[xi.z + xo + 1u]); }
+    if (nr > 3u) { s.w = dot(q0, x4[xi.w + xo]) + dot(q1, x4[xi.w + xo + 1u]); }
+    return s;
+}
+"#;
+
+/// F16: 8 weights = 4 `u32` words (16 contiguous bytes) per item, 4 items per 32-weight block.
+const F16_ITEM: &str = r#"
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let bw = (b >> 2u) + j * 4u;
+    let q0 = vec4<f32>(unpack2x16float(w_u32[bw]), unpack2x16float(w_u32[bw + 1u]));
+    let q1 = vec4<f32>(unpack2x16float(w_u32[bw + 2u]), unpack2x16float(w_u32[bw + 3u]));
+    let xo = j * 2u;
+    var s = vec4<f32>(0.0);
+    s.x = dot(q0, x4[xi.x + xo]) + dot(q1, x4[xi.x + xo + 1u]);
+    if (nr > 1u) { s.y = dot(q0, x4[xi.y + xo]) + dot(q1, x4[xi.y + xo + 1u]); }
+    if (nr > 2u) { s.z = dot(q0, x4[xi.z + xo]) + dot(q1, x4[xi.z + xo + 1u]); }
+    if (nr > 3u) { s.w = dot(q0, x4[xi.w + xo]) + dot(q1, x4[xi.w + xo + 1u]); }
+    return s;
+}
+"#;
+
 /// NVFP4 decode helpers (ggml `ggml_ue4m3_to_fp32` and `kvalues_mxfp4`): the E2M1 code points are
 /// doubled integers (`0 1 2 3 4 6 8 12`, sign in bit 3) and the UE4M3 sub-block scale is halved.
+/// Uses a branchless packed-`u32` byte lookup (`0x03020100` / `0x0c080604`) so the inner loop has
+/// zero branches and zero private-array spills.
 pub(crate) const NVFP4_HELPERS: &str = r#"
 fn nvfp4_kv(n: u32) -> f32 {
     let m = n & 7u;
-    let e = m >> 1u;
-    let t = m & 1u;
-    var v = f32(t);
-    if (e > 0u) {
-        v = f32(2u + t) * f32(1u << (e - 1u));
-    }
+    let w = select(0x03020100u, 0x0c080604u, (m & 4u) != 0u);
+    let v = f32((w >> ((m & 3u) * 8u)) & 0xffu);
     return select(v, -v, (n & 8u) != 0u);
 }
 
@@ -755,7 +805,17 @@ mod tests {
     use crate::shaders::{has_wgsl_matvec_for, upload_packed_weight, WgpuComputePipelines, GEMM_MIN_ROWS};
     use tllm_gguf::GgmlType;
 
-    const ALL: [QKind; 7] = [QKind::Q2K, QKind::Q3K, QKind::Q4K, QKind::Q5K, QKind::Q6K, QKind::Q8_0, QKind::NVFP4];
+    const ALL: [QKind; 9] = [
+        QKind::Q2K,
+        QKind::Q3K,
+        QKind::Q4K,
+        QKind::Q5K,
+        QKind::Q6K,
+        QKind::Q8_0,
+        QKind::BF16,
+        QKind::F16,
+        QKind::NVFP4,
+    ];
 
     fn validate(name: &str, src: &str, subgroups: bool) {
         let module = naga::front::wgsl::parse_str(src)
@@ -787,6 +847,7 @@ mod tests {
         for kind in [QKind::Q2K, QKind::Q3K, QKind::NVFP4] {
             validate(&format!("GEMM {kind:?}"), &gemm_wgsl(kind, crate::shaders::GEMM_Q6_K_WGSL), false);
         }
+        validate("GEMM BF16", &crate::shaders::gemm_bf16_wgsl(), false);
     }
 
     /// Dense decode matvec (1..=17 activation rows -> matvec and tiled GEMM paths) for every

@@ -3019,6 +3019,24 @@ fn main(
 }
 "#;
 
+/// Tiled shared-memory prefill GEMM for `BF16` (`BM=64, BN=32, BK=32`), derived from [`GEMM_F16_WGSL`].
+pub(crate) fn gemm_bf16_wgsl() -> String {
+    GEMM_F16_WGSL.replace(
+        r#"            let p0 = unpack2x16float(w_u32[wb]);
+            let p1 = unpack2x16float(w_u32[wb + 1u]);
+            let p2 = unpack2x16float(w_u32[wb + 2u]);
+            let p3 = unpack2x16float(w_u32[wb + 3u]);"#,
+        r#"            let u0 = w_u32[wb];
+            let u1 = w_u32[wb + 1u];
+            let u2 = w_u32[wb + 2u];
+            let u3 = w_u32[wb + 3u];
+            let p0 = vec2<f32>(bitcast<f32>((u0 & 0xffffu) << 16u), bitcast<f32>(u0 & 0xffff0000u));
+            let p1 = vec2<f32>(bitcast<f32>((u1 & 0xffffu) << 16u), bitcast<f32>(u1 & 0xffff0000u));
+            let p2 = vec2<f32>(bitcast<f32>((u2 & 0xffffu) << 16u), bitcast<f32>(u2 & 0xffff0000u));
+            let p3 = vec2<f32>(bitcast<f32>((u3 & 0xffffu) << 16u), bitcast<f32>(u3 & 0xffff0000u));"#,
+    )
+}
+
 /// Tiled shared-memory prefill GEMM for `F32` (`BM=64, BN=32, BK=32`).
 pub const GEMM_F32_WGSL: &str = r#"
 struct Params {
@@ -3378,6 +3396,8 @@ pub(crate) struct SubgroupMatvecPipelines {
     pub(crate) q5_k: wgpu::ComputePipeline,
     pub(crate) q6_k: wgpu::ComputePipeline,
     pub(crate) q8_0: wgpu::ComputePipeline,
+    pub(crate) bf16: wgpu::ComputePipeline,
+    pub(crate) f16: wgpu::ComputePipeline,
     pub(crate) nvfp4: wgpu::ComputePipeline,
 }
 
@@ -3393,7 +3413,9 @@ pub struct WgpuComputePipelines {
     pub(crate) rms_norm: wgpu::ComputePipeline,
     pub(crate) matvec_f32: wgpu::ComputePipeline,
     pub(crate) matvec_f16: wgpu::ComputePipeline,
+    pub(crate) matvec_f16_4r: wgpu::ComputePipeline,
     pub(crate) matvec_bf16: wgpu::ComputePipeline,
+    pub(crate) matvec_bf16_4r: wgpu::ComputePipeline,
     pub(crate) matvec_q2_0: wgpu::ComputePipeline,
     pub(crate) matvec_q4_0: wgpu::ComputePipeline,
     pub(crate) matvec_q4_1: wgpu::ComputePipeline,
@@ -3424,6 +3446,7 @@ pub struct WgpuComputePipelines {
     pub(crate) gemm_q3_k: wgpu::ComputePipeline,
     pub(crate) gemm_q8_0: wgpu::ComputePipeline,
     pub(crate) gemm_f16: wgpu::ComputePipeline,
+    pub(crate) gemm_bf16: wgpu::ComputePipeline,
     pub(crate) gemm_f32: wgpu::ComputePipeline,
     pub(crate) attn_prefill: wgpu::ComputePipeline,
     pub(crate) silu_mul: wgpu::ComputePipeline,
@@ -3519,7 +3542,17 @@ impl WgpuComputePipelines {
             rms_norm: make("rms_norm", RMS_NORM_WGSL, &layout_ro_ro_rw),
             matvec_f32: make("matvec_f32", MATVEC_F32_WGSL, &layout_ro_ro_rw),
             matvec_f16: make("matvec_f16", MATVEC_F16_WGSL, &layout_ro_ro_rw),
+            matvec_f16_4r: make(
+                "matvec_f16_4r",
+                &matvec_wgsl(QKind::F16, Layout::Dense, Reduce::Tree),
+                &layout_ro_ro_rw,
+            ),
             matvec_bf16: make("matvec_bf16", MATVEC_BF16_WGSL, &layout_ro_ro_rw),
+            matvec_bf16_4r: make(
+                "matvec_bf16_4r",
+                &matvec_wgsl(QKind::BF16, Layout::Dense, Reduce::Tree),
+                &layout_ro_ro_rw,
+            ),
             matvec_q2_0: make("matvec_q2_0", MATVEC_Q2_0_WGSL, &layout_ro_ro_rw),
             matvec_q4_0: make("matvec_q4_0", MATVEC_Q4_0_WGSL, &layout_ro_ro_rw),
             matvec_q4_1: make("matvec_q4_1", MATVEC_Q4_1_WGSL, &layout_ro_ro_rw),
@@ -3554,6 +3587,7 @@ impl WgpuComputePipelines {
             gemm_q3_k: make("gemm_q3_k", &gemm_wgsl(QKind::Q3K, GEMM_Q6_K_WGSL), &layout_ro_ro_rw),
             gemm_q8_0: make("gemm_q8_0", GEMM_Q8_0_WGSL, &layout_ro_ro_rw),
             gemm_f16: make("gemm_f16", GEMM_F16_WGSL, &layout_ro_ro_rw),
+            gemm_bf16: make("gemm_bf16", &gemm_bf16_wgsl(), &layout_ro_ro_rw),
             gemm_f32: make("gemm_f32", GEMM_F32_WGSL, &layout_ro_ro_rw),
             attn_prefill: make("attn_prefill", ATTN_PREFILL_WGSL, &layout_ro3_rw),
             silu_mul: make("silu_mul", SILU_MUL_WGSL, &layout_ro_ro_rw),
@@ -3570,6 +3604,8 @@ impl WgpuComputePipelines {
                     q5_k: sg(QKind::Q5K),
                     q6_k: sg(QKind::Q6K),
                     q8_0: sg(QKind::Q8_0),
+                    bf16: sg(QKind::BF16),
+                    f16: sg(QKind::F16),
                     nvfp4: sg(QKind::NVFP4),
                 }
             }),
@@ -3594,7 +3630,7 @@ impl WgpuComputePipelines {
         n_rows: usize,
         rows_per_wg: u32,
     ) -> Result<Vec<f32>> {
-        let (gx, gy) = self.matvec_groups(ty, n_out);
+        let (gx, gy) = self.matvec_groups_for(ty, n_out, n_in);
         let params = MatvecParams {
             n_in: n_in as u32,
             n_out: n_out as u32,
@@ -3690,12 +3726,43 @@ impl WgpuComputePipelines {
         Some((p, 1))
     }
 
-    /// `(gx, gy)` workgroup grid covering `n_out` output rows for the pipeline
-    /// [`Self::matvec_pipeline`] returns for `ty` (subgroup kernels cover several output rows per
-    /// workgroup, the tree-reduction kernels one).
-    pub(crate) fn matvec_groups(&self, ty: tllm_gguf::GgmlType, n_out: usize) -> (u32, u32) {
+    /// Pipeline and activation-rows-per-workgroup of the packed matmul kernel for `ty` and `n_in`.
+    /// `BF16` and `F16` use the coalesced 4-row (and subgroup when available) kernels when `n_in % 32 == 0`,
+    /// falling back to the portable 1-row kernels for smaller/unaligned widths.
+    pub(crate) fn matvec_pipeline_for(
+        &self,
+        ty: tllm_gguf::GgmlType,
+        n_in: usize,
+    ) -> Option<(&wgpu::ComputePipeline, u32)> {
+        use tllm_gguf::GgmlType as T;
+        let bf_f16_fast = matches!(ty, T::BF16 | T::F16) && n_in.is_multiple_of(32);
+        if let Some(sg) = &self.sg {
+            let p = match ty {
+                T::Q2K => Some(&sg.q2_k),
+                T::Q3K => Some(&sg.q3_k),
+                T::Q4K => Some(&sg.q4_k),
+                T::Q5K => Some(&sg.q5_k),
+                T::Q6K => Some(&sg.q6_k),
+                T::Q8_0 => Some(&sg.q8_0),
+                T::BF16 if bf_f16_fast => Some(&sg.bf16),
+                T::F16 if bf_f16_fast => Some(&sg.f16),
+                T::NVFP4 => Some(&sg.nvfp4),
+                _ => None,
+            };
+            if let Some(p) = p {
+                return Some((p, 4));
+            }
+        }
+        if bf_f16_fast {
+            return Some((if ty == T::BF16 { &self.matvec_bf16_4r } else { &self.matvec_f16_4r }, 4));
+        }
+        self.matvec_pipeline(ty)
+    }
+
+    /// `(gx, gy)` workgroup grid covering `n_out` output rows for [`Self::matvec_pipeline_for`].
+    pub(crate) fn matvec_groups_for(&self, ty: tllm_gguf::GgmlType, n_out: usize, n_in: usize) -> (u32, u32) {
         let per_wg = if self.sg.is_some()
-            && matches!(
+            && (matches!(
                 ty,
                 tllm_gguf::GgmlType::Q2K
                     | tllm_gguf::GgmlType::Q3K
@@ -3704,7 +3771,8 @@ impl WgpuComputePipelines {
                     | tllm_gguf::GgmlType::Q6K
                     | tllm_gguf::GgmlType::Q8_0
                     | tllm_gguf::GgmlType::NVFP4
-            ) {
+            ) || (matches!(ty, tllm_gguf::GgmlType::BF16 | tllm_gguf::GgmlType::F16) && n_in.is_multiple_of(32)))
+        {
             crate::kquant_shaders::SG_OUT_PER_WG
         } else {
             1
@@ -3724,6 +3792,7 @@ impl WgpuComputePipelines {
             T::Q8_0 if n_in.is_multiple_of(32) => Some(&self.gemm_q8_0),
             T::NVFP4 if n_in.is_multiple_of(64) => Some(&self.gemm_nvfp4),
             T::F16 if n_in.is_multiple_of(32) => Some(&self.gemm_f16),
+            T::BF16 if n_in.is_multiple_of(32) => Some(&self.gemm_bf16),
             T::F32 if n_in.is_multiple_of(32) => Some(&self.gemm_f32),
             _ => None,
         }
@@ -3817,13 +3886,13 @@ impl WgpuComputePipelines {
             let (gx, gy) = tiled_workgroups((n_out as u32).div_ceil(GEMM_BN), self.max_workgroups_per_dim);
             (g, gx, gy, gz)
         } else {
-            let Some((p, rows_per_wg)) = self.matvec_pipeline(ty) else {
+            let Some((p, rows_per_wg)) = self.matvec_pipeline_for(ty, n_in) else {
                 return false;
             };
             if n_rows > self.max_workgroups_per_dim as usize {
                 return false;
             }
-            let (gx, gy) = self.matvec_groups(ty, n_out);
+            let (gx, gy) = self.matvec_groups_for(ty, n_out, n_in);
             (p, gx, gy, (n_rows as u32).div_ceil(rows_per_wg))
         };
         let params = MatvecParams {
@@ -3894,7 +3963,7 @@ impl WgpuComputePipelines {
                 return Ok(out);
             }
         }
-        let Some((pipeline, rows_per_wg)) = self.matvec_pipeline(ty) else {
+        let Some((pipeline, rows_per_wg)) = self.matvec_pipeline_for(ty, n_in) else {
             anyhow::bail!("no WGSL matvec kernel for {:?}", ty);
         };
         let row_chunk = self.max_workgroups_per_dim as usize;
@@ -4917,9 +4986,18 @@ pub(crate) mod iq_test_util {
         GgmlType::BF16,
     ];
 
-    /// K-quant / Q8_0 types with generated decode matvec / `MUL_MAT_ID` kernels.
-    pub(crate) const KQUANT_TYPES: [GgmlType; 7] =
-        [GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0, GgmlType::NVFP4];
+    /// K-quant / Q8_0 / BF16 / F16 types with generated decode matvec / `MUL_MAT_ID` kernels.
+    pub(crate) const KQUANT_TYPES: [GgmlType; 9] = [
+        GgmlType::Q2K,
+        GgmlType::Q3K,
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+        GgmlType::Q8_0,
+        GgmlType::BF16,
+        GgmlType::F16,
+        GgmlType::NVFP4,
+    ];
 
     /// `bytes` placed `prefix` bytes into a larger buffer (garbage before and after), as a [`WeightView`]: the
     /// kernels must start at `w_off` words past the 256-aligned binding start (file-view layout).
@@ -4957,6 +5035,10 @@ pub(crate) mod iq_test_util {
         for _ in 0..n_in / bw {
             if ty == GgmlType::BF16 {
                 out.extend_from_slice(&half::bf16::from_f32(rnd(seed)).to_le_bytes());
+                continue;
+            }
+            if ty == GgmlType::F16 {
+                out.extend_from_slice(&f16::from_f32(rnd(seed)).to_le_bytes());
                 continue;
             }
             let mut blk: Vec<u8> = (0..bb).map(|_| rnd_byte(seed)).collect();

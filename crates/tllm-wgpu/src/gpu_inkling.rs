@@ -1728,8 +1728,8 @@ impl<'a, 'r> Gb<'a, 'r> {
                 );
             }
         }
-        let (pipe, rpw) = pl.matvec_pipeline(gw.ty).context("no matvec kernel")?;
-        let (gx, gy) = pl.matvec_groups(gw.ty, n_out);
+        let (pipe, rpw) = pl.matvec_pipeline_for(gw.ty, n_in).context("no matvec kernel")?;
+        let (gx, gy) = pl.matvec_groups_for(gw.ty, n_out, n_in);
         let prm = MatvecParams {
             n_in: n_in as u32,
             n_out: n_out as u32,
@@ -1751,10 +1751,10 @@ impl<'a, 'r> Gb<'a, 'r> {
         let pl = &self.accel.pipelines;
         let w = &self.d.desc.lm_head;
         let gw = self.accel.weights.get(&w.name).context("resident LM head missing")?;
-        let (pipe, _) = pl.matvec_pipeline(gw.ty).context("no matvec kernel")?;
+        let (pipe, _) = pl.matvec_pipeline_for(gw.ty, w.n_in).context("no matvec kernel")?;
         let mut row_start = 0usize;
         for c in &gw.chunks {
-            let (gx, gy) = pl.matvec_groups(gw.ty, c.rows);
+            let (gx, gy) = pl.matvec_groups_for(gw.ty, c.rows, w.n_in);
             let prm = MatvecParams {
                 n_in: w.n_in as u32,
                 n_out: c.rows as u32,

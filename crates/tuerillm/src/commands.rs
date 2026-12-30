@@ -1714,10 +1714,15 @@ fn forget_configured(file: &Path, name: &str, sources: &[String]) -> Result<usiz
     let mut on_disk = Config::from_toml_str(&text)?;
     let before = on_disk.models.len();
     let lc = name.to_ascii_lowercase();
-    let repo = |s: &str| s.split(':').next().unwrap_or(s).to_owned();
+    let repo = |s: &str| s.split(':').next().unwrap_or(s).to_ascii_lowercase();
     on_disk.models.retain(|m| {
+        let ms = m.source.to_ascii_lowercase();
+        let mr = repo(&m.source);
         !(m.name.to_ascii_lowercase() == lc
-            || sources.iter().any(|src| m.source == *src || (!src.contains(':') && repo(&m.source) == *src)))
+            || sources.iter().any(|src| {
+                let sl = src.to_ascii_lowercase();
+                ms == sl || (!sl.contains(':') && mr == sl)
+            }))
     });
     let removed = before - on_disk.models.len();
     if removed > 0 {

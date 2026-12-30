@@ -1365,7 +1365,7 @@ impl WgpuBackend {
             gpu_note,
             report_age: 0,
         };
-        if std::env::var("TLLM_LOOP_DRAFT").is_ok_and(|v| v != "0") {
+        if std::env::var("TLLM_LOOP_DRAFT").ok().is_none_or(|v| v != "0") {
             me.set_loop_draft(true);
         }
         me.publish_report();

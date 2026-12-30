@@ -2252,9 +2252,9 @@ impl GpuDecoder {
                         );
                     }
                 }
-                let (pipe, rpw) = pl.matvec_pipeline(w.ty).context("no matvec kernel")?;
+                let (pipe, rpw) = pl.matvec_pipeline_for(w.ty, n_in).context("no matvec kernel")?;
                 if w.chunks.len() == 1 {
-                    let (gx, gy) = pl.matvec_groups(w.ty, n_out);
+                    let (gx, gy) = pl.matvec_groups_for(w.ty, n_out, n_in);
                     let prm = MatvecParams {
                         n_in: n_in as u32,
                         n_out: n_out as u32,
@@ -2274,7 +2274,7 @@ impl GpuDecoder {
                 if rows == 1 {
                     let mut row_start = 0usize;
                     for c in &w.chunks {
-                        let (gx, gy) = pl.matvec_groups(w.ty, c.rows);
+                        let (gx, gy) = pl.matvec_groups_for(w.ty, c.rows, n_in);
                         let prm = MatvecParams {
                             n_in: n_in as u32,
                             n_out: c.rows as u32,
@@ -2304,7 +2304,7 @@ impl GpuDecoder {
                     copy(r, x, &s.xf_one, n_in, ri * n_in, 0)?;
                     let mut row_start = 0usize;
                     for c in &w.chunks {
-                        let (gx, gy) = pl.matvec_groups(w.ty, c.rows);
+                        let (gx, gy) = pl.matvec_groups_for(w.ty, c.rows, n_in);
                         let prm = MatvecParams {
                             n_in: n_in as u32,
                             n_out: c.rows as u32,
