@@ -80,15 +80,20 @@ struct Params {
     row0: u32,
     inv_sqrt_h: f32,
     eps: f32,
+    norm: u32,
+    neps: f32,
+    _a: u32,
+    _b: u32,
 };
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> blocks: array<f32>;
 @group(0) @binding(2) var<storage, read> cur: array<f32>;
 @group(0) @binding(3) var<storage, read> query: array<f32>;
-@group(0) @binding(4) var<storage, read_write> out0: array<f32>;
-@group(0) @binding(5) var<storage, read_write> out1: array<f32>;
-@group(0) @binding(6) var<storage, read_write> out2: array<f32>;
-@group(0) @binding(7) var<storage, read_write> out3: array<f32>;
+@group(0) @binding(4) var<storage, read> norm_w: array<f32>;
+@group(0) @binding(5) var<storage, read_write> out0: array<f32>;
+@group(0) @binding(6) var<storage, read_write> out1: array<f32>;
+@group(0) @binding(7) var<storage, read_write> out2: array<f32>;
+@group(0) @binding(8) var<storage, read_write> out3: array<f32>;
 
 var<workgroup> red: array<f32, 1280>;
 var<workgroup> sc: array<f32, 512>;
@@ -113,19 +118,26 @@ fn main(
     let ns = p.n_blocks + 1u;
     let nq = p.nq;
 
-    for (var s: u32 = 0u; s < ns; s = s + 1u) {
+    // Eight 32-lane groups score eight states at a time (each reduction runs within its group), so the
+    // barrier chain is ceil(ns / 8) * 5 instead of ns * 8.
+    let grp = tid / 32u;
+    let lane = tid % 32u;
+    for (var it: u32 = 0u; it < ns; it = it + 8u) {
+        let s = it + grp;
         var ss: f32 = 0.0;
         var a0: f32 = 0.0;
         var a1: f32 = 0.0;
         var a2: f32 = 0.0;
         var a3: f32 = 0.0;
-        for (var d: u32 = tid; d < h; d = d + 256u) {
-            let x = load_state(s, row, d);
-            ss = ss + x * x;
-            a0 = a0 + x * query[d];
-            if (nq > 1u) { a1 = a1 + x * query[h + d]; }
-            if (nq > 2u) { a2 = a2 + x * query[2u * h + d]; }
-            if (nq > 3u) { a3 = a3 + x * query[3u * h + d]; }
+        if (s < ns) {
+            for (var d: u32 = lane; d < h; d = d + 32u) {
+                let x = load_state(s, row, d);
+                ss = ss + x * x;
+                a0 = a0 + x * query[d];
+                if (nq > 1u) { a1 = a1 + x * query[h + d]; }
+                if (nq > 2u) { a2 = a2 + x * query[2u * h + d]; }
+                if (nq > 3u) { a3 = a3 + x * query[3u * h + d]; }
+            }
         }
         red[tid] = ss;
         red[256u + tid] = a0;
@@ -133,10 +145,10 @@ fn main(
         red[768u + tid] = a2;
         red[1024u + tid] = a3;
         workgroupBarrier();
-        var st: u32 = 128u;
+        var st: u32 = 16u;
         loop {
             if (st == 0u) { break; }
-            if (tid < st) {
+            if (lane < st) {
                 for (var j: u32 = 0u; j < 5u; j = j + 1u) {
                     red[j * 256u + tid] = red[j * 256u + tid] + red[j * 256u + tid + st];
                 }
@@ -144,13 +156,13 @@ fn main(
             workgroupBarrier();
             st = st >> 1u;
         }
-        if (tid == 0u) {
-            let iv = inverseSqrt(red[0] / f32(h) + p.eps);
+        if (lane == 0u && s < ns) {
+            let iv = inverseSqrt(red[grp * 32u] / f32(h) + p.eps);
             invs[s] = iv;
-            sc[s] = red[256] * iv * p.inv_sqrt_h;
-            sc[128u + s] = red[512] * iv * p.inv_sqrt_h;
-            sc[256u + s] = red[768] * iv * p.inv_sqrt_h;
-            sc[384u + s] = red[1024] * iv * p.inv_sqrt_h;
+            sc[s] = red[256u + grp * 32u] * iv * p.inv_sqrt_h;
+            sc[128u + s] = red[512u + grp * 32u] * iv * p.inv_sqrt_h;
+            sc[256u + s] = red[768u + grp * 32u] * iv * p.inv_sqrt_h;
+            sc[384u + s] = red[1024u + grp * 32u] * iv * p.inv_sqrt_h;
         }
         workgroupBarrier();
     }
@@ -174,6 +186,9 @@ fn main(
     }
     workgroupBarrier();
 
+    var n0: f32 = 0.0;
+    var n1: f32 = 0.0;
+    var n2: f32 = 0.0;
     for (var d: u32 = tid; d < h; d = d + 256u) {
         var o0: f32 = 0.0;
         var o1: f32 = 0.0;
@@ -190,6 +205,35 @@ fn main(
         if (nq > 1u) { out1[r * h + d] = o1; }
         if (nq > 2u) { out2[r * h + d] = o2; }
         if (nq > 3u) { out3[r * h + d] = o3; }
+        n0 = n0 + o0 * o0;
+        n1 = n1 + o1 * o1;
+        n2 = n2 + o2 * o2;
+    }
+    if (p.norm != 0u) {
+        // Fused RMSNorm of outputs 0..2 with `norm_w[q * h + d]` (each thread rescales the elements it wrote).
+        red[tid] = n0;
+        red[256u + tid] = n1;
+        red[512u + tid] = n2;
+        workgroupBarrier();
+        var st: u32 = 128u;
+        loop {
+            if (st == 0u) { break; }
+            if (tid < st) {
+                for (var j: u32 = 0u; j < 3u; j = j + 1u) {
+                    red[j * 256u + tid] = red[j * 256u + tid] + red[j * 256u + tid + st];
+                }
+            }
+            workgroupBarrier();
+            st = st >> 1u;
+        }
+        let i0 = inverseSqrt(red[0] / f32(h) + p.neps);
+        let i1 = inverseSqrt(red[256] / f32(h) + p.neps);
+        let i2 = inverseSqrt(red[512] / f32(h) + p.neps);
+        for (var d: u32 = tid; d < h; d = d + 256u) {
+            out0[r * h + d] = out0[r * h + d] * i0 * norm_w[d];
+            if (nq > 1u) { out1[r * h + d] = out1[r * h + d] * i1 * norm_w[h + d]; }
+            if (nq > 2u) { out2[r * h + d] = out2[r * h + d] * i2 * norm_w[2u * h + d]; }
+        }
     }
 }
 "#;
@@ -695,6 +739,88 @@ fn main(
 }
 "#;
 
+/// Expert-grouped `MUL_MAT_ID` job tables for batches (prefill / verify): slots are counted per expert and packed
+/// up to 4 rows per job, so each expert's weights are read once per 4 rows instead of once per slot. Also writes the
+/// two indirect dispatch records (`[gx, gy, groups]` for the gate/up and the down bank). One workgroup.
+pub const INK_GROUP_JOBS_WGSL: &str = r#"
+struct Params {
+    n_slots: u32,
+    top_k: u32,
+    n_exp: u32,
+    gx_gu: u32,
+    gy_gu: u32,
+    gx_dn: u32,
+    gy_dn: u32,
+    _p: u32,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> route: array<u32>;
+@group(0) @binding(2) var<storage, read_write> jobs_gu: array<u32>;
+@group(0) @binding(3) var<storage, read_write> jobs_dn: array<u32>;
+@group(0) @binding(4) var<storage, read_write> args: array<u32>;
+
+var<workgroup> cnt: array<atomic<u32>, 1024>;
+var<workgroup> fill: array<atomic<u32>, 1024>;
+var<workgroup> goff: array<u32, 1024>;
+var<workgroup> total: u32;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let n_exp = min(p.n_exp, 1024u);
+    for (var e: u32 = tid; e < n_exp; e = e + 256u) {
+        atomicStore(&cnt[e], 0u);
+        atomicStore(&fill[e], 0u);
+    }
+    workgroupBarrier();
+    for (var s: u32 = tid; s < p.n_slots; s = s + 256u) {
+        atomicAdd(&cnt[min(route[s * 2u], 1023u)], 1u);
+    }
+    workgroupBarrier();
+    if (tid == 0u) {
+        var g: u32 = 0u;
+        for (var e: u32 = 0u; e < n_exp; e = e + 1u) {
+            goff[e] = g;
+            g = g + (atomicLoad(&cnt[e]) + 3u) / 4u;
+        }
+        total = g;
+        args[0] = p.gx_gu;
+        args[1] = p.gy_gu;
+        args[2] = g;
+        args[3] = 0u;
+        args[4] = p.gx_dn;
+        args[5] = p.gy_dn;
+        args[6] = g;
+        args[7] = 0u;
+    }
+    workgroupBarrier();
+    let g_total = total;
+    for (var j: u32 = tid; j < g_total; j = j + 256u) {
+        for (var z: u32 = 0u; z < 10u; z = z + 1u) {
+            jobs_gu[j * 10u + z] = 0u;
+            jobs_dn[j * 10u + z] = 0u;
+        }
+    }
+    storageBarrier();
+    workgroupBarrier();
+    for (var s: u32 = tid; s < p.n_slots; s = s + 256u) {
+        let e = min(route[s * 2u], 1023u);
+        let k = atomicAdd(&fill[e], 1u);
+        let jb = (goff[e] + k / 4u) * 10u;
+        let lane = k % 4u;
+        let nr = min(4u, atomicLoad(&cnt[e]) - (k / 4u) * 4u);
+        jobs_gu[jb] = e;
+        jobs_gu[jb + 1u] = nr;
+        jobs_gu[jb + 2u + lane] = s / p.top_k;
+        jobs_gu[jb + 6u + lane] = s;
+        jobs_dn[jb] = e;
+        jobs_dn[jb + 1u] = nr;
+        jobs_dn[jb + 2u + lane] = s;
+        jobs_dn[jb + 6u + lane] = s;
+    }
+}
+"#;
+
 /// Loop-control input: `[rmsnorm(cur) | rmsnorm(msg)]` per row (`[rows, 2h]`), unit weights.
 pub const INK_CTRL_CAT_WGSL: &str = r#"
 struct Params {
@@ -822,7 +948,8 @@ fn ink_route_fused_wgsl() -> String {
         "@group(0) @binding(3) var<storage, read_write> route_out: array<u32>;",
         "@group(0) @binding(3) var<storage, read_write> route_out: array<u32>;\n\
          @group(0) @binding(4) var<storage, read_write> jobs_gu: array<u32>;\n\
-         @group(0) @binding(5) var<storage, read_write> jobs_dn: array<u32>;",
+         @group(0) @binding(5) var<storage, read_write> jobs_dn: array<u32>;\n\
+         @group(0) @binding(6) var<storage, read_write> hist: array<u32>;",
     );
     let anchor = "            route_out[out_base + k * 2u] = best_i;\n";
     assert!(src.contains(anchor), "route shader anchor moved");
@@ -836,6 +963,7 @@ fn ink_route_fused_wgsl() -> String {
              \x20               jobs_dn[jb] = best_i; jobs_dn[jb + 1u] = 1u; jobs_dn[jb + 2u] = slot;\n\
              \x20               for (var z: u32 = 3u; z < 10u; z = z + 1u) {{ jobs_gu[jb + z] = 0u; jobs_dn[jb + z] = 0u; }}\n\
              \x20               jobs_gu[jb + 6u] = slot; jobs_dn[jb + 6u] = slot;\n\
+             \x20               if (r + 1u == params.n_tokens) {{ hist[params._p + k] = best_i; }}\n\
              \x20           }}\n"
         ),
     )
@@ -852,6 +980,10 @@ struct MixParams {
     row0: u32,
     inv_sqrt_h: f32,
     eps: f32,
+    norm: u32,
+    neps: f32,
+    _a: u32,
+    _b: u32,
 }
 
 #[repr(C)]
@@ -925,6 +1057,8 @@ struct InkPipes {
     ctrl_apply_rms: wgpu::ComputePipeline,
     l_apply_rms: wgpu::BindGroupLayout,
     route: wgpu::ComputePipeline,
+    group_jobs: wgpu::ComputePipeline,
+    l_group_jobs: wgpu::BindGroupLayout,
     l_route: wgpu::BindGroupLayout,
     l_mix: wgpu::BindGroupLayout,
     l_conv: wgpu::BindGroupLayout,
@@ -981,13 +1115,14 @@ impl InkPipes {
                 cache: None,
             })
         };
-        let l_mix = layout("ink-mix", &[true, true, true, false, false, false, false]);
+        let l_mix = layout("ink-mix", &[true, true, true, true, false, false, false, false]);
         let l_conv = layout("ink-conv", &[true, true, true, false, false]);
         let l_attn = layout("ink-attn", &[true, true, true, true, true, true, true, false]);
         let l_attn_split = layout("ink-attn-split", &[true, true, true, true, true, true, false]);
         let l_attn_combine = layout("ink-attn-combine", &[true, true, false]);
         let l_apply_rms = layout("ink-apply-rms", &[true, true, true, true, true, false, false]);
-        let l_route = layout("ink-route", &[true, true, false, false, false]);
+        let l_group_jobs = layout("ink-group-jobs", &[true, false, false, false]);
+        let l_route = layout("ink-route", &[true, true, false, false, false, false]);
         Self {
             mix: make("ink-mix", INK_MIX_WGSL, &l_mix),
             conv: make("ink-conv", INK_CONV_WGSL, &l_conv),
@@ -998,6 +1133,8 @@ impl InkPipes {
             ctrl_cat: make("ink-ctrl-cat", INK_CTRL_CAT_WGSL, &base.layout_ro_ro_rw),
             ctrl_apply_rms: make("ink-ctrl-apply-rms", INK_CTRL_APPLY_RMS_WGSL, &l_apply_rms),
             l_apply_rms,
+            group_jobs: make("ink-group-jobs", INK_GROUP_JOBS_WGSL, &l_group_jobs),
+            l_group_jobs,
             route: make("ink-route", &ink_route_fused_wgsl(), &l_route),
             l_route,
             l_mix,
@@ -1080,6 +1217,8 @@ struct LayerBufs {
     attn_post_conv: wgpu::Buffer,
     ffn_post_conv: wgpu::Buffer,
     attn_norm: Option<wgpu::Buffer>,
+    /// `[q_inp_norm | k_inp_norm | v_inp_norm]` (first `hidden` of each) for the fused mix + RMSNorm.
+    qkv_norm: Option<wgpu::Buffer>,
     q_inp_norm: Option<wgpu::Buffer>,
     k_inp_norm: Option<wgpu::Buffer>,
     v_inp_norm: Option<wgpu::Buffer>,
@@ -1128,6 +1267,11 @@ struct Scratch {
     moe_route: wgpu::Buffer,
     moe_jobs: wgpu::Buffer,
     moe_jobs_dn: wgpu::Buffer,
+    /// Last token's routed expert ids per layer (`[layer][max_topk]`), for next-token page-cache read-ahead.
+    route_hist: wgpu::Buffer,
+    staging_hist: wgpu::Buffer,
+    /// Indirect dispatch records of the grouped `mul_mat_id` (gate/up at 0, down at 16).
+    moe_args: wgpu::Buffer,
     attn_part: wgpu::Buffer,
     moe_gu: wgpu::Buffer,
     moe_mid: wgpu::Buffer,
@@ -1236,6 +1380,14 @@ impl Scratch {
             moe_route: b("ink_moe_route", m * dm.max_topk * 2),
             moe_jobs: b("ink_moe_jobs", m * dm.max_topk * crate::moe_shaders::MOE_JOB_STRIDE),
             attn_part: b("ink_attn_part", dm.max_nh * ATTN_MAX_SPLITS * (d.head_dim + 2)),
+            route_hist: b("ink_route_hist", d.layers.len() * dm.max_topk),
+            staging_hist: staging_buf(device, "ink_staging_hist", d.layers.len() * dm.max_topk),
+            moe_args: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink_moe_args"),
+                size: 32,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
             moe_jobs_dn: b("ink_moe_jobs_dn", m * dm.max_topk * crate::moe_shaders::MOE_JOB_STRIDE),
             moe_gu: b("ink_moe_gu", m * dm.max_topk * 2 * dm.max_ff),
             moe_mid: b("ink_moe_mid", m * dm.max_topk * dm.max_ff),
@@ -1476,6 +1628,13 @@ impl InklingGpuDecoder {
                 attn_post_conv: fb("ink_attn_post_conv", &l.attn_post_conv),
                 ffn_post_conv: fb("ink_ffn_post_conv", &l.ffn_post_conv),
                 attn_norm: l.attn_norm.as_ref().map(|v| fb("ink_attn_norm", v)),
+                qkv_norm: match (&l.q_inp_norm, &l.k_inp_norm, &l.v_inp_norm) {
+                    (Some(q), Some(k), Some(v)) => {
+                        let cat: Vec<f32> = [q, k, v].iter().flat_map(|n| n[..h].iter().copied()).collect();
+                        Some(fb("ink_qkv_norm", &cat))
+                    }
+                    _ => None,
+                },
                 q_inp_norm: l.q_inp_norm.as_ref().map(|v| fb("ink_q_inp_norm", v)),
                 k_inp_norm: l.k_inp_norm.as_ref().map(|v| fb("ink_k_inp_norm", v)),
                 v_inp_norm: l.v_inp_norm.as_ref().map(|v| fb("ink_v_inp_norm", v)),
@@ -1870,6 +2029,16 @@ impl InklingGpuDecoder {
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
             sampler.copy_out(&mut enc);
         }
+        // Decode on a mapped (no-copy) GGUF: bring back which experts each layer used so their pages can be read
+        // ahead for the next token (the GPU pages them in from the SSD as it touches them otherwise).
+        let want_hist = n == 1
+            && !per_token
+            && (accel.file_views.as_ref().is_some_and(|f| f.no_copy)
+                || std::env::var_os("TLLM_WGPU_INK_PREFETCH").is_some_and(|v| v != "0"));
+        if want_hist {
+            let bytes = (self.desc.layers.len() * self.dims.max_topk * 4) as u64;
+            enc.copy_buffer_to_buffer(&s.route_hist, 0, &s.staging_hist, 0, bytes);
+        }
         let prof_buf = timer.as_ref().and_then(|t| t.resolve(device, &mut enc));
         crate::profile::submit(queue, enc.finish());
         let (stx, srx) = std::sync::mpsc::channel();
@@ -1885,13 +2054,21 @@ impl InklingGpuDecoder {
         if n_rows > 0 {
             reads.push((&s.staging_logits, n_rows * vocab));
         }
+        if want_hist {
+            reads.push((&s.staging_hist, self.desc.layers.len() * self.dims.max_topk));
+        }
         let mut res = read_staging(device, &reads)?.into_iter();
         if let (Some(t), Some(buf)) = (timer.take(), prof_buf) {
             t.collect(device, &buf);
         }
         let kv_rows = res.next().unwrap();
         let conv_rows = res.next().unwrap();
-        let logits = res.next();
+        let logits = if n_rows > 0 { res.next() } else { None };
+        if want_hist {
+            if let Some(hist) = res.next() {
+                self.prefetch_routed(inner, accel, &hist);
+            }
+        }
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
             srx.recv().context("wgpu map channel closed")?.context("mapping sample record")?;
             self.sample_out = Some(sampler.finish_read());
@@ -1910,6 +2087,30 @@ impl InklingGpuDecoder {
         Ok((rows, consumed))
     }
 
+    /// Start OS read-ahead of the experts the last token routed to, layer by layer in execution order: consecutive
+    /// tokens reuse many experts, so the next token's pages are (mostly) already in flight when its GPU graph
+    /// reaches them (Strata / LocalMaxxer style temporal prediction; llama.cpp relies on plain mmap faults here).
+    fn prefetch_routed(&self, inner: &CpuGgufBackend, accel: &WgpuAccel, hist: &[f32]) {
+        let max_topk = self.dims.max_topk;
+        for (il, l) in self.desc.layers.iter().enumerate() {
+            if self.moe_hot[il] != usize::MAX {
+                continue;
+            }
+            for name in [&l.gate_up, &l.down] {
+                let (Some(bank), Ok(t)) = (accel.expert_banks.get(name), inner.gguf.tensor(name)) else {
+                    continue;
+                };
+                let eb = bank.ty.bytes_for(bank.n_in as u64) * bank.n_out;
+                for k in 0..l.top_k.min(max_topk) {
+                    let e = hist[il * max_topk + k].to_bits() as usize;
+                    if e < self.desc.n_experts {
+                        inner.gguf.prefetch(t, e * eb, eb);
+                    }
+                }
+            }
+        }
+    }
+
     /// Pipeline-address -> `group/kernel` names for `TLLM_WGPU_PROFILE=kernels`.
     fn kernel_names(&self, accel: &WgpuAccel) -> HashMap<usize, String> {
         let mut out = HashMap::new();
@@ -1926,6 +2127,7 @@ impl InklingGpuDecoder {
             (&ip.ctrl_cat, "ctrl/cat"),
             (&ip.ctrl_apply_rms, "ctrl/apply_rms"),
             (&ip.route, "moe/route_fused"),
+            (&ip.group_jobs, "moe/group_jobs"),
         ] {
             out.insert(p as *const wgpu::ComputePipeline as usize, n.to_owned());
         }
@@ -1933,6 +2135,7 @@ impl InklingGpuDecoder {
     }
 
     /// Record the whole graph of `a.m` tokens into `r`'s compute pass; returns the parameter slots used.
+    #[allow(clippy::too_many_arguments)]
     fn record_graph(
         &self,
         accel: &WgpuAccel,
@@ -2162,6 +2365,7 @@ impl<'a, 'r> Gb<'a, 'r> {
         jobs: &wgpu::Buffer,
         out: &wgpu::Buffer,
         n_groups: usize,
+        indirect_at: Option<u64>,
     ) -> Result<()> {
         let pl = &self.accel.pipelines;
         let pipe = pl.moe.mul_mat_id_pipeline_for(bank.ty, bank.n_in).context("no mul_mat_id pipeline")?;
@@ -2176,12 +2380,40 @@ impl<'a, 'r> Gb<'a, 'r> {
             _p2: 0,
             _p3: 0,
         };
+        if let Some(at) = indirect_at {
+            // Expert-grouped jobs: the group count is data dependent, the grouping kernel wrote it.
+            return self.r.dispatch_indirect(
+                pipe,
+                &pl.layout_ro3_rw,
+                &[x, &bank.chunks[0], jobs, out],
+                bytemuck::bytes_of(&prm),
+                &self.d.s.moe_args,
+                at,
+            );
+        }
         self.r.dispatch(
             pipe,
             &pl.layout_ro3_rw,
             &[x, &bank.chunks[0], jobs, out],
             bytemuck::bytes_of(&prm),
             (gx, gy, n_groups as u32),
+        )
+    }
+
+    /// Expert-grouped job tables + indirect dispatch records for a batch (`m > 1`).
+    fn group_jobs(&mut self, gu: &GpuExpertBank, dn: &GpuExpertBank, n_slots: usize, top_k: usize) -> Result<()> {
+        let d = self.d;
+        let s = &d.s;
+        let pl = &self.accel.pipelines;
+        let (gx_gu, gy_gu) = pl.moe.mul_mat_id_groups_for(gu.ty, gu.n_out, gu.n_in, self.r.max_wg);
+        let (gx_dn, gy_dn) = pl.moe.mul_mat_id_groups_for(dn.ty, dn.n_out, dn.n_in, self.r.max_wg);
+        let prm = [n_slots as u32, top_k as u32, d.desc.n_experts as u32, gx_gu, gy_gu, gx_dn, gy_dn, 0u32];
+        self.r.dispatch(
+            &d.ip.group_jobs,
+            &d.ip.l_group_jobs,
+            &[&s.moe_route, &s.moe_jobs, &s.moe_jobs_dn, &s.moe_args],
+            bytemuck::bytes_of(&prm),
+            (1, 1, 1),
         )
     }
 
@@ -2197,6 +2429,7 @@ impl<'a, 'r> Gb<'a, 'r> {
         outs: [&wgpu::Buffer; 4],
         row0: usize,
         n_rows: usize,
+        norm: Option<&wgpu::Buffer>,
     ) -> Result<()> {
         let d = self.d;
         let h = d.desc.hidden;
@@ -2209,11 +2442,15 @@ impl<'a, 'r> Gb<'a, 'r> {
             row0: row0 as u32,
             inv_sqrt_h: 1.0 / (h as f32).sqrt(),
             eps: 1e-6,
+            norm: u32::from(norm.is_some()),
+            neps: d.desc.eps,
+            _a: 0,
+            _b: 0,
         };
         self.r.dispatch(
             &d.ip.mix,
             &d.ip.l_mix,
-            &[blocks, cur, query, outs[0], outs[1], outs[2], outs[3]],
+            &[blocks, cur, query, norm.unwrap_or(&d.dummy[0]), outs[0], outs[1], outs[2], outs[3]],
             bytemuck::bytes_of(&prm),
             (n_rows as u32, 1, 1),
         )
@@ -2409,9 +2646,8 @@ impl<'a, 'r> Gb<'a, 'r> {
 
         if let Some(row) = a.logits_row {
             // Last token's depth-mixed output row -> output norm -> LM head.
-            let outs = [&s.mo[0], dm_unused[0], dm_unused[1], dm_unused[2]];
-            self.mix(&s.blocks, st.nblocks, &s.t[cur], &d.out_res_query, 1, outs, m - 1, 1)?;
-            self.rms(&s.mo[0], &d.out_norm, &s.xf, 1, h, desc.eps)?;
+            let outs = [&s.xf, dm_unused[0], dm_unused[1], dm_unused[2]];
+            self.mix(&s.blocks, st.nblocks, &s.t[cur], &d.out_res_query, 1, outs, m - 1, 1, Some(&d.out_norm))?;
             if row == 0 {
                 // Row 0 of `logits` starts at offset 0 (always aligned): skip the `logits_one` bounce copy.
                 self.lm_head(&s.xf, &s.logits)?;
@@ -2453,14 +2689,30 @@ impl<'a, 'r> Gb<'a, 'r> {
         // 1. Attention inputs: depth mix, optional loop control, RMSNorm.
         if let Some(li) = loop_idx {
             let outs = [&s.mg[0], &s.mg[1], &s.mg[2], &s.mg[3]];
-            self.mix(&s.bank, st.bank_n, &s.t[st.bank_out], &d.loop_queries[li], 4, outs, 0, m)?;
+            self.mix(&s.bank, st.bank_n, &s.t[st.bank_out], &d.loop_queries[li], 4, outs, 0, m, None)?;
         }
-        let srcs: [&wgpu::Buffer; 3] = if let Some(qb) = &lb.attn_res_query {
+        // Without loop control the mix output only feeds the input RMSNorm: normalize inside the mix kernel.
+        let fused_in: Option<[&wgpu::Buffer; 3]> = match (&lb.attn_res_query, loop_idx) {
+            (Some(qb), None) if swa => {
+                let w = lb.attn_norm.as_ref().context("attn_norm")?;
+                self.mix(&s.blocks, st.nblocks, xb, qb, 1, [&s.a[0], dm[0], dm[1], dm[2]], 0, m, Some(w))?;
+                Some([&s.a[0], &s.a[0], &s.a[0]])
+            }
+            (Some(qb), None) => {
+                let w = lb.qkv_norm.as_ref().context("qkv_norm")?;
+                self.mix(&s.blocks, st.nblocks, xb, qb, 3, [&s.a[0], &s.a[1], &s.a[2], dm[2]], 0, m, Some(w))?;
+                Some([&s.a[0], &s.a[1], &s.a[2]])
+            }
+            _ => None,
+        };
+        let srcs: [&wgpu::Buffer; 3] = if fused_in.is_some() {
+            [xb, xb, xb]
+        } else if let Some(qb) = &lb.attn_res_query {
             if swa {
-                self.mix(&s.blocks, st.nblocks, xb, qb, 1, [&s.mo[0], dm[0], dm[1], dm[2]], 0, m)?;
+                self.mix(&s.blocks, st.nblocks, xb, qb, 1, [&s.mo[0], dm[0], dm[1], dm[2]], 0, m, None)?;
                 [&s.mo[0], &s.mo[0], &s.mo[0]]
             } else {
-                self.mix(&s.blocks, st.nblocks, xb, qb, 3, [&s.mo[0], &s.mo[1], &s.mo[2], dm[2]], 0, m)?;
+                self.mix(&s.blocks, st.nblocks, xb, qb, 3, [&s.mo[0], &s.mo[1], &s.mo[2], dm[2]], 0, m, None)?;
                 [&s.mo[0], &s.mo[1], &s.mo[2]]
             }
         } else {
@@ -2476,7 +2728,9 @@ impl<'a, 'r> Gb<'a, 'r> {
                 lb.v_inp_norm.as_ref().context("v_inp_norm")?,
             ]
         };
-        let ins: [&wgpu::Buffer; 3] = if let Some(li) = loop_idx {
+        let ins: [&wgpu::Buffer; 3] = if let Some(f) = fused_in {
+            f
+        } else if let Some(li) = loop_idx {
             for j in 0..3 {
                 self.control(srcs[j], &s.mg[j], li, j, norms[j], &s.a[j])?;
             }
@@ -2588,11 +2842,17 @@ impl<'a, 'r> Gb<'a, 'r> {
         }
 
         // 6. MoE FFN.
-        self.mix(&s.blocks, st.nblocks, ob, &lb.ffn_res_query, 1, [&s.mo[0], dm[0], dm[1], dm[2]], 0, m)?;
         let fx = if let Some(li) = loop_idx {
+            self.mix(&s.blocks, st.nblocks, ob, &lb.ffn_res_query, 1, [&s.mo[0], dm[0], dm[1], dm[2]], 0, m, None)?;
             self.control(&s.mo[0], &s.mg[3], li, 3, &lb.ffn_norm, &s.a[0])?;
             &s.co
+        } else if d.moe_hot[ip] == usize::MAX {
+            // Resident layer: the mix kernel also applies the FFN RMSNorm (nothing reads the raw mix).
+            let outs = [&s.a[0], dm[0], dm[1], dm[2]];
+            self.mix(&s.blocks, st.nblocks, ob, &lb.ffn_res_query, 1, outs, 0, m, Some(&lb.ffn_norm))?;
+            &s.mo[0]
         } else {
+            self.mix(&s.blocks, st.nblocks, ob, &lb.ffn_res_query, 1, [&s.mo[0], dm[0], dm[1], dm[2]], 0, m, None)?;
             self.rms(&s.mo[0], &lb.ffn_norm, &s.a[0], m, h, eps)?;
             &s.mo[0]
         };
@@ -2601,6 +2861,9 @@ impl<'a, 'r> Gb<'a, 'r> {
         let n_slots = m * top_k;
         self.matmul(&l.router, xn, &s.moe_logits, m)?;
         let split = d.moe_hot[ip] != usize::MAX;
+        // Batches read every expert once per 4 rows (GPU grouping + indirect dispatch); decode keeps one job per slot.
+        let grouped =
+            m > 1 && n_slots as u32 <= self.r.max_wg && std::env::var_os("TLLM_WGPU_NO_MOE_GROUPING").is_none();
         {
             // Router top-k; resident layers also get both job tables from the same dispatch. Split layers
             // re-route through the arena on the host, so they re-pack the tables from the final route.
@@ -2612,13 +2875,13 @@ impl<'a, 'r> Gb<'a, 'r> {
                 norm_weights: 1,
                 has_bias: u32::from(lb.router_bias.is_some()),
                 weights_scale: desc.weights_scale,
-                _p: 0,
+                _p: (ip * d.dims.max_topk) as u32,
             };
             let bias = lb.router_bias.as_ref().unwrap_or(&d.dummy[0]);
             self.r.dispatch(
                 &d.ip.route,
                 &d.ip.l_route,
-                &[&s.moe_logits, bias, &s.moe_route, &s.moe_jobs, &s.moe_jobs_dn],
+                &[&s.moe_logits, bias, &s.moe_route, &s.moe_jobs, &s.moe_jobs_dn, &s.route_hist],
                 bytemuck::bytes_of(&prm),
                 (m as u32, 1, 1),
             )?;
@@ -2641,11 +2904,13 @@ impl<'a, 'r> Gb<'a, 'r> {
         let routed = |gb: &mut Self| -> Result<()> {
             let gu_bank = &accel.expert_banks[&l.gate_up];
             let dn_bank = &accel.expert_banks[&l.down];
-            if split {
+            if grouped {
+                gb.group_jobs(gu_bank, dn_bank, n_slots, top_k)?;
+            } else if split {
                 pack(gb, 0)?;
                 pack(gb, 1)?;
             }
-            gb.mul_mat_id(gu_bank, xn, &s.moe_jobs, &s.moe_gu, n_slots)?;
+            gb.mul_mat_id(gu_bank, xn, &s.moe_jobs, &s.moe_gu, n_slots, grouped.then_some(0))?;
             {
                 let pl = &gb.accel.pipelines;
                 let len = n_slots * l.n_ff;
@@ -2668,7 +2933,7 @@ impl<'a, 'r> Gb<'a, 'r> {
                     (g.0, g.1, 1),
                 )?;
             }
-            gb.mul_mat_id(dn_bank, &s.moe_mid, &s.moe_jobs_dn, &s.moe_fd, n_slots)?;
+            gb.mul_mat_id(dn_bank, &s.moe_mid, &s.moe_jobs_dn, &s.moe_fd, n_slots, grouped.then_some(16))?;
             {
                 let pl = &gb.accel.pipelines;
                 let len = m * h;
@@ -2860,6 +3125,7 @@ mod tests {
         let route = ink_route_fused_wgsl();
         for (name, src) in [
             ("INK_ROUTE_FUSED_WGSL", route.as_str()),
+            ("INK_GROUP_JOBS_WGSL", INK_GROUP_JOBS_WGSL),
             ("INK_MIX_WGSL", INK_MIX_WGSL),
             ("INK_CONV_WGSL", INK_CONV_WGSL),
             ("INK_HEADNORM_WGSL", INK_HEADNORM_WGSL),

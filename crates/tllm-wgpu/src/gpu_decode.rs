@@ -1358,6 +1358,11 @@ pub(crate) fn base_kernel_names(pl: &crate::shaders::WgpuComputePipelines, out: 
     }
 }
 
+enum Dispatch<'a> {
+    Direct((u32, u32, u32)),
+    Indirect(&'a wgpu::Buffer, u64),
+}
+
 impl<'a> Rec<'a> {
     /// The encoder (decode graph only; valid while no compute pass is open on it).
     pub(crate) fn enc(&mut self) -> &mut wgpu::CommandEncoder {
@@ -1405,6 +1410,32 @@ impl<'a> Rec<'a> {
         param: &[u8],
         groups: (u32, u32, u32),
     ) -> Result<()> {
+        self.dispatch_any(pipeline, layout, bufs, param, Dispatch::Direct(groups))
+    }
+
+    /// Like [`Self::dispatch`] with the workgroup counts read by the GPU from `args` at byte `offset`
+    /// (3 x `u32`; the buffer needs `INDIRECT` usage).
+    pub(crate) fn dispatch_indirect(
+        &mut self,
+        pipeline: &wgpu::ComputePipeline,
+        layout: &wgpu::BindGroupLayout,
+        bufs: &[&dyn crate::wview::AsWeight],
+        param: &[u8],
+        args: &wgpu::Buffer,
+        offset: u64,
+    ) -> Result<()> {
+        let res: Vec<wgpu::BindingResource> = bufs.iter().map(|b| b.binding()).collect();
+        self.dispatch_any(pipeline, layout, res, param, Dispatch::Indirect(args, offset))
+    }
+
+    fn dispatch_any(
+        &mut self,
+        pipeline: &wgpu::ComputePipeline,
+        layout: &wgpu::BindGroupLayout,
+        bufs: Vec<wgpu::BindingResource<'_>>,
+        param: &[u8],
+        how: Dispatch<'_>,
+    ) -> Result<()> {
         if self.slot >= PARAM_SLOTS {
             bail!("decode graph exceeds the parameter ring ({PARAM_SLOTS} dispatches)");
         }
@@ -1430,7 +1461,10 @@ impl<'a> Rec<'a> {
         let pass = self.pass.as_mut().context("compute pass closed")?;
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+        match how {
+            Dispatch::Direct(g) => pass.dispatch_workgroups(g.0, g.1, g.2),
+            Dispatch::Indirect(buf, off) => pass.dispatch_workgroups_indirect(buf, off),
+        }
         Ok(())
     }
 
