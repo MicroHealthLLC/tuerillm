@@ -18,7 +18,7 @@ mod cells;
 mod commands;
 mod markdown;
 mod menu_bar;
-mod monitor;
+pub(crate) mod monitor;
 mod state;
 mod terminal;
 mod view;

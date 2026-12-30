@@ -530,6 +530,46 @@ pub fn is_tuerillm_process(pid: u32) -> bool {
     })
 }
 
+/// PIDs of this user's running `tuerillm` server processes (`serve` / `desktop serve`), excluding
+/// this process.
+pub fn tuerillm_server_pids() -> Vec<u32> {
+    let me = std::process::id();
+    #[cfg(windows)]
+    let out = run("tasklist", &["/FI", "IMAGENAME eq tuerillm.exe", "/FO", "CSV", "/NH"]).unwrap_or_default();
+    #[cfg(windows)]
+    return out
+        .lines()
+        .filter_map(|l| l.split(',').nth(1))
+        .filter_map(|p| p.trim_matches('"').parse().ok())
+        .filter(|&p| p != me)
+        .collect();
+    #[cfg(not(windows))]
+    {
+        let user = std::env::var("USER").unwrap_or_default();
+        let mut args = vec!["-o", "pid=,args="];
+        if !user.is_empty() {
+            args.extend(["-U", user.as_str()]);
+        } else {
+            args.push("-e");
+        }
+        run("ps", &args)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim();
+                let (pid, cmd) = l.split_once(char::is_whitespace)?;
+                let pid: u32 = pid.parse().ok()?;
+                let mut words = cmd.split_whitespace();
+                let exe = words.next()?;
+                let is_bin =
+                    std::path::Path::new(exe).file_name().is_some_and(|n| n.to_string_lossy().starts_with("tuerillm"));
+                let serving = cmd.split_whitespace().any(|w| w == "serve");
+                (is_bin && serving && pid != me).then_some(pid)
+            })
+            .collect()
+    }
+}
+
 /// Graceful terminate (SIGTERM on Unix: the server drains, unloads and exits; `taskkill` on Windows).
 pub fn terminate(pid: u32) -> std::io::Result<()> {
     #[cfg(windows)]

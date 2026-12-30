@@ -625,3 +625,55 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
     let idx = ((sorted.len() - 1) as f64 * q).round() as usize;
     sorted[idx.min(sorted.len() - 1)]
 }
+
+#[derive(Debug, Args)]
+pub struct StopArgs {
+    /// Port of the server to stop (default: server.port from the config)
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// Stop every TueriLLM server process of this user, whatever port it listens on
+    #[arg(long)]
+    pub all: bool,
+}
+
+/// `tuerillm stop`: graceful terminate of the local TueriLLM server (it drains, unloads and exits).
+pub async fn stop(explicit: Option<&Path>, a: StopArgs) -> Result<()> {
+    use crate::screen::monitor::{is_tuerillm_process, pid_on_port, terminate, tuerillm_server_pids};
+    let pids: Vec<(u32, String)> = if a.all {
+        tuerillm_server_pids().into_iter().map(|p| (p, "any port".to_owned())).collect()
+    } else {
+        let port = match a.port {
+            Some(p) => p,
+            None => Config::load(explicit).map(|c| c.config.server.port).unwrap_or(8080),
+        };
+        match pid_on_port(port) {
+            Some(pid) if is_tuerillm_process(pid) => vec![(pid, format!("port {port}"))],
+            Some(pid) => bail!("port {port} is served by pid {pid}, which is not TueriLLM; not stopping it"),
+            None => {
+                println!("No server is listening on port {port}. (`tuerillm stop --all` stops every TueriLLM server.)");
+                return Ok(());
+            }
+        }
+    };
+    if pids.is_empty() {
+        println!("No TueriLLM server is running.");
+        return Ok(());
+    }
+    for (pid, what) in &pids {
+        terminate(*pid).with_context(|| format!("stopping pid {pid}"))?;
+        println!("Stopping the TueriLLM server on {what} (pid {pid})…");
+    }
+    // Wait for the drain/unload to finish (the server's shutdown grace period bounds it).
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let alive = |pid: u32| is_tuerillm_process(pid);
+    while Instant::now() < deadline && pids.iter().any(|(p, _)| alive(*p)) {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let left: Vec<u32> = pids.iter().map(|(p, _)| *p).filter(|p| alive(*p)).collect();
+    if left.is_empty() {
+        println!("✓ Stopped.");
+        Ok(())
+    } else {
+        bail!("still running after 40 s: pid(s) {left:?} (check `tuerillm ps`)")
+    }
+}

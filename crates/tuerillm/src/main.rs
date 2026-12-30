@@ -187,6 +187,7 @@ Getting started:
   tuerillm mcp-serve                  MCP server so AI agents can configure & manage TueriLLM
   tuerillm bench --concurrency 1,4,16 Measure TTFT, ITL, and multi-user tok/s
   tuerillm doctor                     Verify driver, GPUs/iGPUs, PTX JIT, RAM, storage & security
+  tuerillm stop                       Stop the local server (unloads the model; `--port N`, `--all`)
   tuerillm update                     Update to the latest GitHub release (`--check` to only check)
   tuerillm install                    Add `tuerillm` and its short name `tllm` to your PATH
 
@@ -278,6 +279,8 @@ enum Cmd {
     /// Chat interactively with a model on a running server (`tuerillm run` / `tuerillm chat`)
     #[command(visible_alias = "chat")]
     Run(RunArgs),
+    /// Stop a local TueriLLM server (unloads the model and exits; default port from the config)
+    Stop(ops_cli::StopArgs),
     /// Check GitHub for a newer TueriLLM release and update this installation in place
     #[command(visible_alias = "upgrade")]
     Update(update::UpdateArgs),
@@ -807,6 +810,7 @@ fn main() -> Result<()> {
                 a.mode_override = mode_override;
                 commands::run_chat(cfg_path.as_deref(), a).await
             }
+            Some(Cmd::Stop(a)) => ops_cli::stop(cfg_path.as_deref(), a).await,
             Some(Cmd::Update(a)) => update::run(a).await,
             Some(Cmd::Install(a)) => install::run_install(a),
             Some(Cmd::Uninstall) => install::run_uninstall(),

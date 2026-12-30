@@ -52,7 +52,7 @@ pub const COMMANDS: &[Command] = &[
     hide(b("quit", "", "Quit")),
     // Server
     b("serve", "[model]", "Start a downloaded or configured model and chat with it"),
-    b("stop", "", "Stop the server started here"),
+    b("stop", "", "Stop the local server (also one started earlier)"),
     b("connect", "<url> [api-key]", "Chat with a TueriLLM / OpenAI-compatible server"),
     b("model", "[name]", "Switch to another model the server serves"),
     b("status", "", "Live server status: KV cache, streams, speculative stats"),
