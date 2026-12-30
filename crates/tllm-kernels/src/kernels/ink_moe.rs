@@ -536,3 +536,843 @@ pub unsafe extern "ptx-kernel" fn ink_mix_w_f32(
         j += 256;
     }
 }
+
+/// Split depth mix, stage 1: score one `(token, state)` against all `n_q` queries (`n_q <= 4`).
+/// Scratch layout per token (`stride = (n_q + 1) * n_states`): `[q * n_states + s]` = pre-softmax score,
+/// `[n_q * n_states + s]` = 1/rms of the state row. Launch: grid `(n_states, m)`, block 128, `h % 4 == 0`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_mix_score_f32(
+    scratch: *mut f32,
+    ptrs: *const u64,
+    n_q: u32,
+    n_blocks: u32,
+    cur: *const f32,
+    query: *const f32,
+    h: u32,
+    eps: f32,
+) {
+    let s = _block_idx_x() as u32;
+    let r = _block_idx_y() as u32;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let warp = t >> 5;
+    let n_states = n_blocks + 1;
+    let sm: *mut f32;
+    core::arch::asm!(
+        ".shared .align 8 .b8 ink_mixs_smem[80];",
+        "cvta.shared.u64 {0}, ink_mixs_smem;",
+        out(reg64) sm,
+    );
+    let row = if s < n_blocks {
+        (*ptrs.add((n_q + s) as usize) as *const f32).add((r * h) as usize)
+    } else {
+        cur.add((r * h) as usize)
+    } as *const [f32; 4];
+    let nv = h / 4;
+    let mut ss = 0.0f32;
+    let mut dots = [0.0f32; 4];
+    let mut j = t;
+    while j < nv {
+        let v = *row.add(j as usize);
+        ss += v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+        let mut q = 0u32;
+        while q < 4 {
+            if q < n_q {
+                let w = *(query.add((q * h) as usize) as *const [f32; 4]).add(j as usize);
+                dots[q as usize] += v[0] * w[0] + v[1] * w[1] + v[2] * w[2] + v[3] * w[3];
+            }
+            q += 1;
+        }
+        j += 128;
+    }
+    ss = warp_sum(ss);
+    let mut q = 0u32;
+    while q < 4 {
+        dots[q as usize] = warp_sum(dots[q as usize]);
+        q += 1;
+    }
+    if lane == 0 {
+        *sm.add((warp * 5) as usize) = ss;
+        let mut q = 0u32;
+        while q < 4 {
+            *sm.add((warp * 5 + 1 + q) as usize) = dots[q as usize];
+            q += 1;
+        }
+    }
+    _syncthreads();
+    if t == 0 {
+        let mut tot = [0.0f32; 5];
+        let mut w = 0u32;
+        while w < 4 {
+            let mut k = 0u32;
+            while k < 5 {
+                tot[k as usize] += *sm.add((w * 5 + k) as usize);
+                k += 1;
+            }
+            w += 1;
+        }
+        let inv_rms = math::rms_scale(tot[0], h as f32, eps);
+        let inv_sqrt_h = 1.0 / math::sqrtf(h as f32);
+        let base = scratch.add((r * (n_q + 1) * n_states) as usize);
+        let mut q = 0u32;
+        while q < n_q {
+            *base.add((q * n_states + s) as usize) = tot[1 + q as usize] * inv_rms * inv_sqrt_h;
+            q += 1;
+        }
+        *base.add((n_q * n_states + s) as usize) = inv_rms;
+    }
+}
+
+/// Split depth mix, stage 2: softmax over the states of `(token, q)` (warp 0, results in shared memory),
+/// then `out[q][r][j] = sum_s w_s * state_s[r][j]` with `w_s = softmax_s * inv_rms_s`.
+/// Launch: grid `(ceil(h / 256), m, n_q)`, block 256.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_mix_apply_f32(
+    scratch: *const f32,
+    ptrs: *const u64,
+    n_q: u32,
+    n_blocks: u32,
+    cur: *const f32,
+    h: u32,
+) {
+    let jb = _block_idx_x() as u32;
+    let r = _block_idx_y() as u32;
+    let q = _block_idx_z() as u32;
+    let t = _thread_idx_x() as u32;
+    let n_states = n_blocks + 1;
+    let sm: *mut f32;
+    core::arch::asm!(
+        ".shared .align 8 .b8 ink_mixa_smem[2048];",
+        "cvta.shared.u64 {0}, ink_mixa_smem;",
+        out(reg64) sm,
+    );
+    let base = scratch.add((r * (n_q + 1) * n_states) as usize);
+    if t < 32 {
+        let lane = t;
+        let mut mx = f32::NEG_INFINITY;
+        let mut s = lane;
+        while s < n_states {
+            let v = *base.add((q * n_states + s) as usize);
+            if v > mx {
+                mx = v;
+            }
+            s += 32;
+        }
+        let mut off = 16;
+        while off > 0 {
+            let o = f32::from_bits(shfl_bfly_u(mx.to_bits(), off));
+            if o > mx {
+                mx = o;
+            }
+            off >>= 1;
+        }
+        let mut sum = 0.0f32;
+        s = lane;
+        while s < n_states {
+            let e = math::expf(*base.add((q * n_states + s) as usize) - mx);
+            *sm.add(s as usize) = e;
+            sum += e;
+            s += 32;
+        }
+        let sum = warp_sum(sum);
+        let rinv = 1.0 / if sum > 1e-12 { sum } else { 1e-12 };
+        s = lane;
+        while s < n_states {
+            *sm.add(s as usize) = *sm.add(s as usize) * rinv * *base.add((n_q * n_states + s) as usize);
+            s += 32;
+        }
+    }
+    _syncthreads();
+    let j = jb * 256 + t;
+    if j < h {
+        let mut acc = 0.0f32;
+        let mut k = 0u32;
+        while k < n_states {
+            let row = if k < n_blocks {
+                (*ptrs.add((n_q + k) as usize) as *const f32).add((r * h) as usize)
+            } else {
+                cur.add((r * h) as usize)
+            };
+            acc += *sm.add(k as usize) * *row.add(j as usize);
+            k += 1;
+        }
+        *(*ptrs.add(q as usize) as *mut f32).add((r * h + j) as usize) = acc;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// dp4a NVFP4 path: int8 activations (per-16 scale) x E2M1 weights expanded to int8 with `prmt` LUTs.
+// ---------------------------------------------------------------------------------------------
+
+#[inline(always)]
+unsafe fn prmt(a: u32, b: u32, sel: u32) -> u32 {
+    let d: u32;
+    core::arch::asm!("prmt.b32 {d}, {a}, {b}, {s};", d = out(reg32) d, a = in(reg32) a, b = in(reg32) b, s = in(reg32) sel, options(pure, nomem, nostack));
+    d
+}
+
+#[inline(always)]
+unsafe fn dp4a(a: u32, b: u32, c: i32) -> i32 {
+    let d: i32;
+    core::arch::asm!("dp4a.s32.s32 {d}, {a}, {b}, {c};", d = out(reg32) d, a = in(reg32) a, b = in(reg32) b, c = in(reg32) c, options(pure, nomem, nostack));
+    d
+}
+
+/// Doubled-E2M1 table as four int8x4 words (codes 0..15).
+const FP4_T0: u32 = 0x0302_0100;
+const FP4_T1: u32 = 0x0C08_0604;
+const FP4_T2: u32 = 0xFDFE_FF00;
+const FP4_T3: u32 = 0xF4F8_FAFC;
+
+/// Expand 8 nibbles (4 bytes) into `(low nibbles of bytes 0..3, high nibbles of bytes 0..3)` as int8x4 each.
+/// The first-level selectors are masked to 3 bits (the `prmt` selector msb means "replicate sign").
+#[inline(always)]
+unsafe fn fp4_expand(q4: u32) -> (u32, u32) {
+    let sel = q4 & 0x7777_7777;
+    let hs = 0x3210_3210u32 | ((q4 & 0x8888_8888) >> 1);
+    let l0 = prmt(FP4_T0, FP4_T1, sel);
+    let h0 = prmt(FP4_T2, FP4_T3, sel);
+    let t0 = prmt(l0, h0, hs);
+    let l1 = prmt(FP4_T0, FP4_T1, sel >> 16);
+    let h1 = prmt(FP4_T2, FP4_T3, sel >> 16);
+    let t1 = prmt(l1, h1, hs >> 16);
+    (prmt(t0, t1, 0x6420), prmt(t0, t1, 0x7531))
+}
+
+#[inline(always)]
+unsafe fn ldg_u32x4(p: *const u8) -> [u32; 4] {
+    let (a, b, c, d): (u32, u32, u32, u32);
+    core::arch::asm!(
+        "ld.global.nc.v4.u32 {{{a},{b},{c},{d}}}, [{p}];",
+        a = out(reg32) a, b = out(reg32) b, c = out(reg32) c, d = out(reg32) d, p = in(reg64) p as usize,
+        options(pure, readonly, nostack),
+    );
+    [a, b, c, d]
+}
+
+/// Quantize `n_blocks` blocks of 16 floats to int8 with a per-block scale (`xd = amax / 127`).
+/// One thread per block: grid `ceil(n_blocks / 128)`, block 128.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_quant16_f32(xq: *mut u8, xd: *mut f32, x: *const f32, n_blocks: u32) {
+    let b = _block_idx_x() as u32 * _block_dim_x() as u32 + _thread_idx_x() as u32;
+    if b >= n_blocks {
+        return;
+    }
+    let p = x.add(b as usize * 16);
+    let mut v = [0.0f32; 16];
+    let mut amax = 0.0f32;
+    let mut i = 0;
+    while i < 4 {
+        let f = ldg_f4(p.add(i * 4));
+        let mut j = 0;
+        while j < 4 {
+            v[i * 4 + j] = f[j];
+            let a = if f[j] < 0.0 { -f[j] } else { f[j] };
+            if a > amax {
+                amax = a;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    let d = amax / 127.0;
+    let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+    *xd.add(b as usize) = d;
+    let mut w = [0u32; 4];
+    i = 0;
+    while i < 16 {
+        let sc = v[i] * id;
+        let q = if sc >= 0.0 { (sc + 0.5) as i32 } else { (sc - 0.5) as i32 };
+        w[i >> 2] |= ((q.clamp(-127, 127) as u32) & 0xff) << (8 * (i & 3) as u32);
+        i += 1;
+    }
+    *(xq.add(b as usize * 16) as *mut [u32; 4]) = w;
+}
+
+/// Fully unrolled constant-index loop (keeps the small fragment arrays in registers, not `.local`).
+macro_rules! un {
+    ($i:ident < $lim:expr => $body:block) => {
+        un!(@go $i, $lim, $body; 0 1 2 3 4 5 6 7)
+    };
+    (@go $i:ident, $lim:expr, $body:block; $($n:literal)*) => {
+        $( { let $i: usize = $n; if $i < $lim $body } )*
+    };
+}
+
+/// Int8-activation NVFP4 dot products of `R` weight rows with `R` activation vectors (`xq[r]`, `xd[r]`).
+/// Same lane / sub-block walk as [`nv_dot_rows`].
+#[inline(always)]
+unsafe fn nv_dot_rows_q<const R: usize>(
+    rows: [*const u8; R],
+    xq: [*const u8; R],
+    xd: [*const f32; R],
+    n_in: u32,
+    lane: u32,
+) -> [f32; R] {
+    let nsb = n_in / 16;
+    let mut acc = [0.0f32; R];
+    let mut base = lane;
+    while base < nsb {
+        let mut sc = [[0u32; U]; R];
+        let mut w0 = [[0u32; U]; R];
+        let mut w1 = [[0u32; U]; R];
+        let mut valid = [false; U];
+        let mut idxs = [0u32; U];
+        un!(u < U => {
+            let idx = base + 32 * u as u32;
+            valid[u] = idx < nsb;
+            idxs[u] = if idx < nsb { idx } else { base };
+        });
+        un!(r < R => {
+            un!(u < U => {
+                let idx = idxs[u];
+                let b = rows[r].add((idx >> 2) as usize * 36);
+                let s = (idx & 3) as usize;
+                sc[r][u] = *b.add(s) as u32;
+                let q = b.add(4 + s * 8);
+                w0[r][u] = ldg_u32(q);
+                w1[r][u] = ldg_u32(q.add(4));
+            });
+        });
+        un!(r < R => {
+            un!(u < U => {
+                if valid[u] {
+                    let idx = idxs[u] as usize;
+                    let x = ldg_u32x4(xq[r].add(idx * 16));
+                    let dx = *xd[r].add(idx);
+                    let (l0, h0) = fp4_expand(w0[r][u]);
+                    let (l1, h1) = fp4_expand(w1[r][u]);
+                    let mut t = dp4a(x[0], l0, 0);
+                    t = dp4a(x[1], l1, t);
+                    t = dp4a(x[2], h0, t);
+                    t = dp4a(x[3], h1, t);
+                    acc[r] += t as f32 * (math::ue4m3_half(sc[r][u] as u8) * dx);
+                }
+            });
+        });
+        base += 32 * U as u32;
+    }
+    acc
+}
+
+/// [`ink_moe_up_f32`] for NVFP4 experts with int8 activations (`xq[tok, n_in]`, `xd[tok, n_in / 16]`).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_moe_up_q_f32(
+    mid: *mut f32,
+    xq: *const u8,
+    xd: *const f32,
+    ids: *const u32,
+    eptrs: *const u64,
+    escale: *const f32,
+    n_in: u32,
+    n_ff: u32,
+    top_k: u32,
+    beta: f32,
+    lin_beta: f32,
+) {
+    let pair = _block_idx_y() as u32;
+    let tok = (pair / top_k) as usize;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let i0 = _block_idx_x() as u32 * 16 + (t >> 5) * 2;
+    if i0 >= n_ff {
+        return;
+    }
+    let e = *ids.add(pair as usize) as usize;
+    let base = *eptrs.add(e) as *const u8;
+    let s = if escale.is_null() { 1.0 } else { *escale.add(e) };
+    let rb = (n_in as usize / 64) * 36;
+    let (xqr, xdr) = (xq.add(tok * n_in as usize), xd.add(tok * (n_in as usize / 16)));
+    let i1 = if i0 + 1 < n_ff { i0 + 1 } else { i0 };
+    let rows = [
+        base.add(i0 as usize * rb),
+        base.add((n_ff + i0) as usize * rb),
+        base.add(i1 as usize * rb),
+        base.add((n_ff + i1) as usize * rb),
+    ];
+    let a = nv_dot_rows_q::<4>(rows, [xqr; 4], [xdr; 4], n_in, lane);
+    let (g0, u0, g1, u1) = (warp_sum(a[0]), warp_sum(a[1]), warp_sum(a[2]), warp_sum(a[3]));
+    if lane == 0 {
+        let o = mid.add(pair as usize * n_ff as usize);
+        let (g, u) = (g0 * s, u0 * s);
+        let act = beta * math::libm_tanhf(g / beta) * math::sigmoid_one(g);
+        let uv = if lin_beta > 0.0 { lin_beta * math::libm_tanhf(u / lin_beta) } else { u };
+        *o.add(i0 as usize) = act * uv;
+        if i1 != i0 {
+            let (g, u) = (g1 * s, u1 * s);
+            let act = beta * math::libm_tanhf(g / beta) * math::sigmoid_one(g);
+            let uv = if lin_beta > 0.0 { lin_beta * math::libm_tanhf(u / lin_beta) } else { u };
+            *o.add(i1 as usize) = act * uv;
+        }
+    }
+}
+
+/// [`ink_moe_down_f32`] for NVFP4 experts with int8 activations (`mq[pair, n_in]`, `md[pair, n_in / 16]`).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_moe_down_q_f32(
+    out: *mut f32,
+    mq: *const u8,
+    md: *const f32,
+    ids: *const u32,
+    wts: *const f32,
+    eptrs: *const u64,
+    escale: *const f32,
+    n_in: u32,
+    h: u32,
+    top_k: u32,
+) {
+    let tok = _block_idx_y() as u32;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let r = _block_idx_x() as u32 * 8 + (t >> 5);
+    if r >= h {
+        return;
+    }
+    let rb = (n_in as usize / 64) * 36;
+    let mut total = 0.0f32;
+    let mut k0 = 0;
+    while k0 < top_k {
+        let mut rows = [core::ptr::null::<u8>(); 4];
+        let mut xs = [core::ptr::null::<u8>(); 4];
+        let mut ds = [core::ptr::null::<f32>(); 4];
+        let mut coef = [0.0f32; 4];
+        un!(j < 4 => {
+            let kj = k0 + j as u32;
+            let kk = if kj < top_k { kj } else { k0 };
+            let pair = (tok * top_k + kk) as usize;
+            let e = *ids.add(pair) as usize;
+            rows[j] = (*eptrs.add(e) as *const u8).add(r as usize * rb);
+            xs[j] = mq.add(pair * n_in as usize);
+            ds[j] = md.add(pair * (n_in as usize / 16));
+            let sc = if escale.is_null() { 1.0 } else { *escale.add(e) };
+            coef[j] = if kj < top_k { sc * *wts.add(pair) } else { 0.0 };
+        });
+        let a = nv_dot_rows_q::<4>(rows, xs, ds, n_in, lane);
+        total += a[0] * coef[0] + a[1] * coef[1] + a[2] * coef[2] + a[3] * coef[3];
+        k0 += 4;
+    }
+    total = warp_sum(total);
+    if lane == 0 {
+        *out.add(tok as usize * h as usize + r as usize) = total;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Expert-grouped decode kernels: every active expert's weights are read once for all of its tokens
+// (pairs sorted by expert, `moe_mmvq_align`), up to 4 tokens per pass (more tokens loop).
+// ---------------------------------------------------------------------------------------------
+
+#[inline(always)]
+unsafe fn shfl_xor_f(v: f32, off: u32) -> f32 {
+    f32::from_bits(shfl_bfly_u(v.to_bits(), off))
+}
+
+/// Sum 16 per-lane values across the warp with 16 shuffles (transposed butterfly). Returns the fully
+/// reduced value of index `((lane >> 1) & 15)`; lanes `2k` and `2k + 1` hold the same value.
+#[inline(always)]
+unsafe fn reduce16(v: [f32; 16], lane: u32) -> f32 {
+    let mut a = [0.0f32; 8];
+    let hi = lane & 16 != 0;
+    un!(i < 8 => {
+        let (keep, send) = if hi { (v[i + 8], v[i]) } else { (v[i], v[i + 8]) };
+        a[i] = keep + shfl_xor_f(send, 16);
+    });
+    let mut b = [0.0f32; 4];
+    let hi = lane & 8 != 0;
+    un!(i < 4 => {
+        let (keep, send) = if hi { (a[i + 4], a[i]) } else { (a[i], a[i + 4]) };
+        b[i] = keep + shfl_xor_f(send, 8);
+    });
+    let mut c = [0.0f32; 2];
+    let hi = lane & 4 != 0;
+    un!(i < 2 => {
+        let (keep, send) = if hi { (b[i + 2], b[i]) } else { (b[i], b[i + 2]) };
+        c[i] = keep + shfl_xor_f(send, 4);
+    });
+    let hi = lane & 2 != 0;
+    let (keep, send) = if hi { (c[1], c[0]) } else { (c[0], c[1]) };
+    let d = keep + shfl_xor_f(send, 2);
+    d + shfl_xor_f(d, 1)
+}
+
+/// Dot products of 4 weight rows with up to 4 activation vectors (`nt` valid); result index `j * 4 + r`.
+#[inline(always)]
+unsafe fn nv_dot_g(
+    rows: [*const u8; 4],
+    xq: [*const u8; 4],
+    xd: [*const f32; 4],
+    nt: u32,
+    n_in: u32,
+    lane: u32,
+) -> [f32; 16] {
+    let nsb = n_in / 16;
+    let mut acc = [0.0f32; 16];
+    let mut base = lane;
+    while base < nsb {
+        let mut sc = [[0u32; U]; 4];
+        let mut w0 = [[0u32; U]; 4];
+        let mut w1 = [[0u32; U]; 4];
+        let mut valid = [false; U];
+        let mut idxs = [0u32; U];
+        un!(u < U => {
+            let idx = base + 32 * u as u32;
+            valid[u] = idx < nsb;
+            idxs[u] = if idx < nsb { idx } else { base };
+        });
+        un!(r < 4 => {
+            un!(u < U => {
+                let idx = idxs[u];
+                let b = rows[r].add((idx >> 2) as usize * 36);
+                let s = (idx & 3) as usize;
+                sc[r][u] = *b.add(s) as u32;
+                let q = b.add(4 + s * 8);
+                w0[r][u] = ldg_u32(q);
+                w1[r][u] = ldg_u32(q.add(4));
+            });
+        });
+        un!(u < U => {
+            if valid[u] {
+                let idx = idxs[u] as usize;
+                let mut l0 = [0u32; 4];
+                let mut l1 = [0u32; 4];
+                let mut h0 = [0u32; 4];
+                let mut h1 = [0u32; 4];
+                let mut sf = [0.0f32; 4];
+                un!(r < 4 => {
+                    let (a, b) = fp4_expand(w0[r][u]);
+                    let (c, d) = fp4_expand(w1[r][u]);
+                    l0[r] = a;
+                    h0[r] = b;
+                    l1[r] = c;
+                    h1[r] = d;
+                    sf[r] = math::ue4m3_half(sc[r][u] as u8);
+                });
+                un!(j < 4 => {
+                    if (j as u32) < nt {
+                        let x = ldg_u32x4(xq[j].add(idx * 16));
+                        let dx = *xd[j].add(idx);
+                        un!(r < 4 => {
+                            let mut t = dp4a(x[0], l0[r], 0);
+                            t = dp4a(x[1], l1[r], t);
+                            t = dp4a(x[2], h0[r], t);
+                            t = dp4a(x[3], h1[r], t);
+                            acc[j * 4 + r] += t as f32 * (sf[r] * dx);
+                        });
+                    }
+                });
+            }
+        });
+        base += 32 * U as u32;
+    }
+    acc
+}
+
+#[inline(always)]
+unsafe fn ldg_u16(p: *const u8) -> u32 {
+    let r: u32;
+    core::arch::asm!(
+        "{{ .reg .u16 h; ld.global.nc.u16 h, [{p}]; cvt.u32.u16 {r}, h; }}",
+        r = out(reg32) r, p = in(reg64) p as usize,
+        options(pure, readonly, nostack),
+    );
+    r
+}
+
+/// 4-byte load from a 2-byte aligned address.
+#[inline(always)]
+unsafe fn ldg_u32_b2(p: *const u8) -> u32 {
+    let a = (p as usize & !3) as *const u8;
+    let lo = ldg_u32(a);
+    if (p as usize) & 2 != 0 {
+        let hi = ldg_u32(a.add(4));
+        (lo >> 16) | (hi << 16)
+    } else {
+        lo
+    }
+}
+
+/// [`nv_dot_g`] for Q8_0 weights (34 B / 32 elements): a lane owns 4 consecutive elements of one block.
+#[inline(always)]
+unsafe fn q8_dot_g(
+    rows: [*const u8; 4],
+    xq: [*const u8; 4],
+    xd: [*const f32; 4],
+    nt: u32,
+    n_in: u32,
+    lane: u32,
+) -> [f32; 16] {
+    let nblk = n_in / 32;
+    let sl = (lane & 7) as usize * 4;
+    let mut acc = [0.0f32; 16];
+    let mut blk = lane >> 3;
+    while blk < nblk {
+        let mut x4 = [0u32; 4];
+        let mut dx = [0.0f32; 4];
+        un!(j < 4 => {
+            if (j as u32) < nt {
+                x4[j] = ldg_u32(xq[j].add(blk as usize * 32 + sl));
+                dx[j] = *xd[j].add(blk as usize * 2 + (sl >> 4));
+            }
+        });
+        let mut w4 = [0u32; 4];
+        let mut dw = [0.0f32; 4];
+        un!(r < 4 => {
+            let b = rows[r].add(blk as usize * 34);
+            let d = ldg_u16(b);
+            dw[r] = math::f16_to_f32(d as u8, (d >> 8) as u8);
+            w4[r] = ldg_u32_b2(b.add(2 + sl));
+        });
+        un!(j < 4 => {
+            if (j as u32) < nt {
+                un!(r < 4 => {
+                    acc[j * 4 + r] += dp4a(x4[j], w4[r], 0) as f32 * (dw[r] * dx[j]);
+                });
+            }
+        });
+        blk += 4;
+    }
+    acc
+}
+
+/// [`nv_dot_g`] for Q5_K weights (176 B / 256 elements): a lane owns 4 consecutive elements of one 32-block.
+#[inline(always)]
+unsafe fn q5k_dot_g(
+    rows: [*const u8; 4],
+    xq: [*const u8; 4],
+    xd: [*const f32; 4],
+    nt: u32,
+    n_in: u32,
+    lane: u32,
+) -> [f32; 16] {
+    let nblk = n_in / 32;
+    let l0 = (lane & 7) as usize * 4;
+    let mut acc = [0.0f32; 16];
+    let mut blk = lane >> 3;
+    while blk < nblk {
+        let sb = (blk >> 3) as usize;
+        let is = (blk & 7) as usize;
+        let chunk = is >> 1;
+        let high = (is & 1) as u32 * 4;
+        let mut x4 = [0u32; 4];
+        let mut dx = [0.0f32; 4];
+        let mut sq = [0i32; 4];
+        un!(j < 4 => {
+            if (j as u32) < nt {
+                x4[j] = ldg_u32(xq[j].add(blk as usize * 32 + l0));
+                dx[j] = *xd[j].add(blk as usize * 2 + (l0 >> 4));
+                sq[j] = dp4a(x4[j], 0x0101_0101, 0);
+            }
+        });
+        let mut w4 = [0u32; 4];
+        let mut dw = [0.0f32; 4];
+        let mut dm = [0.0f32; 4];
+        un!(r < 4 => {
+            let wsb = rows[r].add(sb * 176);
+            let dd = ldg_u32(wsb);
+            let hb4 = ldg_u32(wsb.add(16 + l0));
+            let raw4 = ldg_u32(wsb.add(48 + chunk * 32 + l0));
+            w4[r] = ((raw4 >> high) & 0x0f0f_0f0f) | (((hb4 >> is as u32) & 0x0101_0101) << 4);
+            let d = math::f16_to_f32(dd as u8, (dd >> 8) as u8);
+            let dmin = math::f16_to_f32((dd >> 16) as u8, (dd >> 24) as u8);
+            let (sc, m) = math::scale_min_k4_ptr(wsb.add(4), is);
+            dw[r] = d * sc as f32;
+            dm[r] = dmin * m as f32;
+        });
+        un!(j < 4 => {
+            if (j as u32) < nt {
+                un!(r < 4 => {
+                    let t = dp4a(x4[j], w4[r], 0);
+                    acc[j * 4 + r] += dx[j] * (dw[r] * t as f32 - dm[r] * sq[j] as f32);
+                });
+            }
+        });
+        blk += 4;
+    }
+    acc
+}
+
+#[inline(always)]
+unsafe fn dot_g(
+    ty: u32,
+    rows: [*const u8; 4],
+    xq: [*const u8; 4],
+    xd: [*const f32; 4],
+    nt: u32,
+    n_in: u32,
+    lane: u32,
+) -> [f32; 16] {
+    if ty == 44 {
+        nv_dot_g(rows, xq, xd, nt, n_in, lane)
+    } else if ty == 8 {
+        q8_dot_g(rows, xq, xd, nt, n_in, lane)
+    } else {
+        q5k_dot_g(rows, xq, xd, nt, n_in, lane)
+    }
+}
+
+#[inline(always)]
+unsafe fn sel4<T: Copy>(a: [T; 4], i: u32) -> T {
+    if i == 0 {
+        a[0]
+    } else if i == 1 {
+        a[1]
+    } else if i == 2 {
+        a[2]
+    } else {
+        a[3]
+    }
+}
+
+/// Grouped [`ink_moe_up_q_f32`]: grid `(ceil(n_ff / 16), n_slots)`, block 256; slot `y` is the `y`-th active
+/// expert (`active[y]`, early exit past `*n_active`).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_moe_up_g_f32(
+    mid: *mut f32,
+    xq: *const u8,
+    xd: *const f32,
+    sorted: *const u32,
+    offs: *const u32,
+    counts: *const u32,
+    active: *const u32,
+    n_active: *const u32,
+    eptrs: *const u64,
+    escale: *const f32,
+    n_in: u32,
+    n_ff: u32,
+    top_k: u32,
+    ty: u32,
+    beta: f32,
+    lin_beta: f32,
+) {
+    let slot = _block_idx_y() as u32;
+    if slot >= *n_active {
+        return;
+    }
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let i0 = _block_idx_x() as u32 * 16 + (t >> 5) * 2;
+    if i0 >= n_ff {
+        return;
+    }
+    let e = *active.add(slot as usize) as usize;
+    let cnt = *counts.add(e);
+    let off = *offs.add(e);
+    let base = *eptrs.add(e) as *const u8;
+    let s = if escale.is_null() { 1.0 } else { *escale.add(e) };
+    let rb = math::gguf_row_bytes(n_in as usize, ty);
+    let i1 = if i0 + 1 < n_ff { i0 + 1 } else { i0 };
+    let rows = [
+        base.add(i0 as usize * rb),
+        base.add((n_ff + i0) as usize * rb),
+        base.add(i1 as usize * rb),
+        base.add((n_ff + i1) as usize * rb),
+    ];
+    let v = (lane >> 1) & 15;
+    let (jj, ifl, upf) = (v >> 2, (v >> 1) & 1, v & 1);
+    let mut g = 0u32;
+    while g < cnt {
+        let nt = if cnt - g < 4 { cnt - g } else { 4 };
+        let mut pr = [0u32; 4];
+        let mut xs = [core::ptr::null::<u8>(); 4];
+        let mut ds = [core::ptr::null::<f32>(); 4];
+        un!(j < 4 => {
+            let p = if (j as u32) < nt { *sorted.add((off + g) as usize + j) } else { *sorted.add(off as usize + g as usize) };
+            pr[j] = p;
+            let tok = (p / top_k) as usize;
+            xs[j] = xq.add(tok * n_in as usize);
+            ds[j] = xd.add(tok * (n_in as usize / 16));
+        });
+        let acc = dot_g(ty, rows, xs, ds, nt, n_in, lane);
+        let val = reduce16(acc, lane);
+        let partner = shfl_xor_f(val, 2);
+        if upf == 0 && lane & 1 == 0 && jj < nt && (ifl == 0 || i1 != i0) {
+            let (gv, uv0) = (val * s, partner * s);
+            let act = beta * math::libm_tanhf(gv / beta) * math::sigmoid_one(gv);
+            let uv = if lin_beta > 0.0 { lin_beta * math::libm_tanhf(uv0 / lin_beta) } else { uv0 };
+            *mid.add(sel4(pr, jj) as usize * n_ff as usize + (i0 + ifl) as usize) = act * uv;
+        }
+        g += 4;
+    }
+}
+
+/// Grouped down projection: writes `y[pair, h] = expert_scale * w_pair * (W_e mid[pair])` (no accumulation; the
+/// per-token expert sum is [`ink_moe_sum_f32`]). Grid `(ceil(h / 32), n_slots)`, block 256 (warp = 4 rows).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_moe_down_g_f32(
+    y: *mut f32,
+    mq: *const u8,
+    md: *const f32,
+    sorted: *const u32,
+    offs: *const u32,
+    counts: *const u32,
+    active: *const u32,
+    n_active: *const u32,
+    wts: *const f32,
+    eptrs: *const u64,
+    escale: *const f32,
+    n_in: u32,
+    h: u32,
+    ty: u32,
+) {
+    let slot = _block_idx_y() as u32;
+    if slot >= *n_active {
+        return;
+    }
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let r0 = _block_idx_x() as u32 * 32 + (t >> 5) * 4;
+    if r0 >= h {
+        return;
+    }
+    let e = *active.add(slot as usize) as usize;
+    let cnt = *counts.add(e);
+    let off = *offs.add(e);
+    let base = *eptrs.add(e) as *const u8;
+    let s = if escale.is_null() { 1.0 } else { *escale.add(e) };
+    let rb = math::gguf_row_bytes(n_in as usize, ty);
+    let rows = [
+        base.add(r0 as usize * rb),
+        base.add((r0 + 1).min(h - 1) as usize * rb),
+        base.add((r0 + 2).min(h - 1) as usize * rb),
+        base.add((r0 + 3).min(h - 1) as usize * rb),
+    ];
+    let v = (lane >> 1) & 15;
+    let (jj, rr) = (v >> 2, v & 3);
+    let mut g = 0u32;
+    while g < cnt {
+        let nt = if cnt - g < 4 { cnt - g } else { 4 };
+        let mut pr = [0u32; 4];
+        let mut xs = [core::ptr::null::<u8>(); 4];
+        let mut ds = [core::ptr::null::<f32>(); 4];
+        un!(j < 4 => {
+            let p = if (j as u32) < nt { *sorted.add((off + g) as usize + j) } else { *sorted.add(off as usize + g as usize) };
+            pr[j] = p;
+            xs[j] = mq.add(p as usize * n_in as usize);
+            ds[j] = md.add(p as usize * (n_in as usize / 16));
+        });
+        let acc = dot_g(ty, rows, xs, ds, nt, n_in, lane);
+        let val = reduce16(acc, lane);
+        if lane & 1 == 0 && jj < nt && r0 + rr < h {
+            let p = sel4(pr, jj) as usize;
+            *y.add(p * h as usize + (r0 + rr) as usize) = val * s * *wts.add(p);
+        }
+        g += 4;
+    }
+}
+
+/// `out[tok, j] = sum_k y[tok * top_k + k, j]`. Grid `(ceil(h / 256), m)`, block 256.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_moe_sum_f32(out: *mut f32, y: *const f32, top_k: u32, h: u32) {
+    let j = _block_idx_x() as u32 * 256 + _thread_idx_x() as u32;
+    let tok = _block_idx_y() as u32;
+    if j >= h {
+        return;
+    }
+    let mut a = 0.0f32;
+    let mut k = 0;
+    while k < top_k {
+        a += *y.add(((tok * top_k + k) * h + j) as usize);
+        k += 1;
+    }
+    *out.add((tok * h + j) as usize) = a;
+}

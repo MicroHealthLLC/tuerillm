@@ -352,12 +352,15 @@ pub unsafe fn k_convolve(
     n_ch: u32,
     n_conv: u32,
     n_heads_dyn: u32,
+    t_chunk: u32,
+    n_slices: u32,
 ) {
     let c = bid_x() * bdim() + tid();
     if c >= n_ch {
         return;
     }
-    let it = bid_y() as usize;
+    let it = (bid_y() / n_slices) as usize;
+    let slice = (bid_y() % n_slices) as usize;
     let past = (n_conv - 1) as usize;
     let nc = n_conv as usize;
     let start = *item_start.add(it) as usize;
@@ -379,7 +382,14 @@ pub unsafe fn k_convolve(
             *cur.add((start + u - past) * n_ch as usize + c as usize)
         }
     };
-    for t in 0..len {
+    // `t_chunk > 0`: this CTA (grid z) covers one time slice; the history is advanced by `k_conv_hist`.
+    let (t_lo, t_hi) = if t_chunk == 0 {
+        (0, len)
+    } else {
+        let lo = slice * t_chunk as usize;
+        (lo, if lo + (t_chunk as usize) < len { lo + t_chunk as usize } else { len })
+    };
+    for t in t_lo..t_hi {
         let mut acc = 0.0f32;
         for k in 0..nc {
             acc += *w.add(k) * xat(t + k);
@@ -393,10 +403,47 @@ pub unsafe fn k_convolve(
         let row = (start + t) * n_ch as usize + c as usize;
         *out.add(row) = (*cur.add(row) + acc) * scale;
     }
+    if t_chunk != 0 {
+        return;
+    }
     // New history = the last `past` values of the concatenated series.
     let mut fresh = [0.0f32; MAX_CONV];
     for k in 0..past {
         fresh[k] = xat(len + k);
+    }
+    for k in 0..past {
+        *hist.add(k) = fresh[k];
+    }
+}
+
+/// Advance the conv history after a time-sliced `k_convolve` (`t_chunk > 0`). Grid `(ceil(n_ch / 128), n_items)`.
+#[inline(always)]
+pub unsafe fn k_conv_hist(
+    cur: *const f32,
+    state_ptrs: *const u64,
+    hist_off: u32,
+    item_start: *const u32,
+    item_len: *const u32,
+    n_ch: u32,
+    n_conv: u32,
+) {
+    let c = bid_x() * bdim() + tid();
+    if c >= n_ch {
+        return;
+    }
+    let it = bid_y() as usize;
+    let past = (n_conv - 1) as usize;
+    let start = *item_start.add(it) as usize;
+    let len = *item_len.add(it) as usize;
+    let hist = (*state_ptrs.add(it) as *mut f32).add(hist_off as usize + c as usize * past);
+    let mut old = [0.0f32; MAX_CONV];
+    for k in 0..past {
+        old[k] = *hist.add(k);
+    }
+    let mut fresh = [0.0f32; MAX_CONV];
+    for k in 0..past {
+        let u = len + k;
+        fresh[k] = if u < past { old[u] } else { *cur.add((start + u - past) * n_ch as usize + c as usize) };
     }
     for k in 0..past {
         *hist.add(k) = fresh[k];

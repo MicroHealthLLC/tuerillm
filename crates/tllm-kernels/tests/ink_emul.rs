@@ -165,6 +165,8 @@ fn convolve_multi_item_with_and_without_dynamic_taps() {
                 n_ch as u32,
                 n_conv as u32,
                 if use_dyn { n_heads as u32 } else { 0 },
+                0,
+                1,
             )
         });
         for it in 0..3 {
