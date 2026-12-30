@@ -2724,6 +2724,15 @@ impl AdaptiveK {
         // The plain (`k = 0`) cost is the baseline every draft length must beat; at `B >= 2` measure
         // it first (a few plain rounds) so a losing speculation never runs unmeasured.
         let bf = b as f64;
+        // Prior from measured verify cost: on 2x A6000 Ripple-65B DFlash-2 beats plain decode up
+        // to B = 3 (2 users 81.7 vs 43.8 tok/s) and loses at B >= 4 (5 users 87-93 vs 103) once the
+        // verify GEMMs leave the weight-bound regime. `TLLM_DFLASH_MAX_B` overrides.
+        static MAX_B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let max_b =
+            *MAX_B.get_or_init(|| std::env::var("TLLM_DFLASH_MAX_B").ok().and_then(|v| v.parse().ok()).unwrap_or(2));
+        if b > max_b {
+            return 0;
+        }
         if b >= 2 && self.cost(b, 0).is_none() {
             return 0;
         }
@@ -2858,6 +2867,7 @@ impl TpProf {
         let on = lead && t_n >= 256 && std::env::var("TLLM_STEP_PROFILE").is_ok_and(|v| v != "0" && !v.is_empty());
         if on {
             let _ = s.synchronize();
+            FINE_PROF.with(|f| *f.borrow_mut() = Some((std::time::Instant::now(), Vec::new())));
         }
         Self { on, t: std::time::Instant::now(), acc: [0.0; 6], t_n }
     }
@@ -6016,6 +6026,14 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
                 r.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i as u32).unwrap_or(0)
             })
             .collect())
+    }
+
+    fn spec_max_batch_hint(&self) -> Option<usize> {
+        // Measured on 2x A6000 Ripple-65B (DFlash-2 on GPU 0): spec wins at 1-2 live sequences and
+        // loses to plain graphed decode from 3 (3 users 42.6 vs ~75 tok/s, 5 users 87 vs 100).
+        self.dflash
+            .as_ref()
+            .map(|_| std::env::var("TLLM_DFLASH_MAX_B").ok().and_then(|v| v.parse().ok()).unwrap_or(2usize))
     }
 
     fn batched_verify(&self) -> bool {
