@@ -243,13 +243,40 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         has_vision: false,
         has_speculative: false,
         macos_supported: true,
-        allowlisted_repos: &["ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "unsloth/Qwen4-35B-A3B-GGUF"],
+        allowlisted_repos: &["ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"],
         packs: &[
             ModelPack {
                 name: "IQ2_S",
                 repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
                 quant: "IQ2_S",
                 size_gb: 12.5,
+                min_vram_gb: 6,
+                min_ram_gb: 16,
+                quality: 72,
+            },
+            ModelPack {
+                name: "Q2_K_XL",
+                repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                quant: "Q2_K_XL",
+                size_gb: 13.5,
+                min_vram_gb: 6,
+                min_ram_gb: 16,
+                quality: 76,
+            },
+            ModelPack {
+                name: "IQ3_XXS",
+                repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                quant: "IQ3_XXS",
+                size_gb: 14.5,
+                min_vram_gb: 6,
+                min_ram_gb: 16,
+                quality: 80,
+            },
+            ModelPack {
+                name: "Q3_K_XXS",
+                repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                quant: "Q3_K_XXS",
+                size_gb: 13.5,
                 min_vram_gb: 6,
                 min_ram_gb: 16,
                 quality: 78,
@@ -261,7 +288,25 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 size_gb: 15.5,
                 min_vram_gb: 6,
                 min_ram_gb: 16,
-                quality: 83,
+                quality: 84,
+            },
+            ModelPack {
+                name: "Q3_K",
+                repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                quant: "Q3_K",
+                size_gb: 15.5,
+                min_vram_gb: 6,
+                min_ram_gb: 16,
+                quality: 86,
+            },
+            ModelPack {
+                name: "Q3_K_XL",
+                repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                quant: "Q3_K_XL",
+                size_gb: 17.5,
+                min_vram_gb: 8,
+                min_ram_gb: 20,
+                quality: 90,
             },
             ModelPack {
                 name: "Q4_K_S",
@@ -270,37 +315,10 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 size_gb: 19.5,
                 min_vram_gb: 8,
                 min_ram_gb: 24,
-                quality: 88,
-            },
-            ModelPack {
-                name: "UD-IQ3_XXS",
-                repo: "unsloth/Qwen4-35B-A3B-GGUF",
-                quant: "UD-IQ3_XXS",
-                size_gb: 26.8,
-                min_vram_gb: 8,
-                min_ram_gb: 32,
-                quality: 85,
-            },
-            ModelPack {
-                name: "UD-IQ4_XS",
-                repo: "unsloth/Qwen4-35B-A3B-GGUF",
-                quant: "UD-IQ4_XS",
-                size_gb: 29.8,
-                min_vram_gb: 12,
-                min_ram_gb: 32,
-                quality: 92,
-            },
-            ModelPack {
-                name: "UD-Q4_K_XL",
-                repo: "unsloth/Qwen4-35B-A3B-GGUF",
-                quant: "UD-Q4_K_XL",
-                size_gb: 34.1,
-                min_vram_gb: 16,
-                min_ram_gb: 40,
-                quality: 96,
+                quality: 94,
             },
         ],
-        summary: "Strata & LocalMaxxer flagship — coding, tool calling & reasoning via verified GSQ-RCO and Unsloth GGUF packs",
+        summary: "Strata & LocalMaxxer flagship — coding, tool calling & reasoning via the eight ISTA-DASLab GSQ-RCO GGUF builds (IQ2_S..Q4_K_S; Q3_K recommended) plus the shared n-gram table (BF16, or Q8_0 when disk is short)",
     },
     // 4. Meta Muse-Glimmer 1.5 30B (Strata, + DFlash-2 & Vision sidecars)
     DesktopModel {
@@ -2592,7 +2610,7 @@ mod tests {
             }
         }
         // Case-insensitive match & short aliases.
-        assert_eq!(validate_desktop_source("UNSLOTH/qwen4-35b-a3b-gguf:UD-Q4_K_XL").unwrap().id, "qwen4-35b-a3b");
+        assert_eq!(validate_desktop_source("ista-daslab/qwen4-35b-a3b-gsq-rco-gguf:Q3_K").unwrap().id, "qwen4-35b-a3b");
         assert_eq!(validate_desktop_source("glimmer-30b").unwrap().id, "muse-glimmer-1.5-30b");
         assert_eq!(validate_desktop_source("deepseek-v4.1-flash").unwrap().id, "deepseek-v4.1-flash");
 
@@ -2693,7 +2711,7 @@ mod tests {
 
         let qwen4 = assess_fit(&hw, find_desktop_model("qwen4-35b-a3b").unwrap());
         assert_eq!(qwen4.tier, FitTier::SsdStreaming);
-        assert_eq!(qwen4.best_pack.unwrap().name, "IQ3_S");
+        assert_eq!(qwen4.best_pack.unwrap().name, "Q3_K");
 
         // DeepSeek-V4.1 is unsupported on macOS unified 16 GB.
         let ds = assess_fit(&hw, find_desktop_model("deepseek-v4.1-flash").unwrap());

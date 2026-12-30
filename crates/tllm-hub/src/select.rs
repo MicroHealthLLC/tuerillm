@@ -113,6 +113,8 @@ enum Kind {
     Mmproj,
     Mtp,
     Dflash,
+    /// Qwen4 n-gram (PLE) embedding table, shared by every build in the repo.
+    Ngram,
     Ignore,
 }
 
@@ -126,7 +128,9 @@ fn classify(path: &str) -> Kind {
     let has = |prefix: &str| {
         base.starts_with(&format!("{prefix}-")) || base.starts_with(&format!("{prefix}_")) || dirs.contains(&prefix)
     };
-    if base.starts_with("mmproj") || dirs.contains(&"mmproj") {
+    if base.contains("-ngram-") && dirs.contains(&"ngram") {
+        Kind::Ngram
+    } else if base.starts_with("mmproj") || dirs.contains(&"mmproj") {
         Kind::Mmproj
     } else if has("mtp") {
         Kind::Mtp
@@ -144,6 +148,8 @@ pub(crate) struct Layout {
     pub mmproj: Vec<RemoteFile>,
     /// (0 = mtp, 1 = dflash, file)
     pub drafts: Vec<(u8, RemoteFile)>,
+    /// n-gram (PLE) tables, e.g. `ngram/<model>-ngram-BF16.gguf` and `...-Q8_0.gguf`.
+    pub ngrams: Vec<RemoteFile>,
 }
 
 pub(crate) fn analyze(files: &[RemoteFile]) -> Layout {
@@ -151,6 +157,7 @@ pub(crate) fn analyze(files: &[RemoteFile]) -> Layout {
     for f in files {
         match classify(&f.path) {
             Kind::Ignore => {}
+            Kind::Ngram => layout.ngrams.push(f.clone()),
             Kind::Mmproj => layout.mmproj.push(f.clone()),
             Kind::Mtp => layout.drafts.push((0, f.clone())),
             Kind::Dflash => layout.drafts.push((1, f.clone())),
@@ -394,8 +401,33 @@ fn resolve_non_gguf(r: &ModelRef, files: &[RemoteFile]) -> Result<Resolved> {
     })
 }
 
+/// Pick the n-gram table: BF16 unless `small` (disk is short), then Q8_0 (falling back to the other).
+pub(crate) fn choose_ngram(layout: &Layout, small: bool) -> Option<RemoteFile> {
+    let order: &[&str] = if small { &["Q8_0", "BF16"] } else { &["BF16", "Q8_0"] };
+    order
+        .iter()
+        .find_map(|want| {
+            layout.ngrams.iter().find(|f| quant_tag(&f.path).is_some_and(|t| t.eq_ignore_ascii_case(want)))
+        })
+        .cloned()
+}
+
 /// Resolve a reference against a repo listing (no network).
+#[cfg(test)]
 pub(crate) fn resolve_listing(r: &ModelRef, files: &[RemoteFile], allow_low_bit: bool) -> Result<Resolved> {
+    resolve_listing_ex(r, files, allow_low_bit, false)
+}
+
+/// Like [`resolve_listing`]; `small_ngram` prefers the Q8_0 n-gram table over BF16.
+///
+/// A build that is `...-00001-of-00002.gguf` with no sibling shard 2 in the repo gets the shared
+/// n-gram table appended to `files` (the puller links it as the `-00002-of-00002` shard).
+pub(crate) fn resolve_listing_ex(
+    r: &ModelRef,
+    files: &[RemoteFile],
+    allow_low_bit: bool,
+    small_ngram: bool,
+) -> Result<Resolved> {
     let layout = analyze(files);
     let force_non_gguf = matches!(
         r.quant.as_deref().map(str::to_ascii_uppercase).as_deref(),
@@ -439,6 +471,16 @@ pub(crate) fn resolve_listing(r: &ModelRef, files: &[RemoteFile], allow_low_bit:
         layout.variants[idx].clone()
     };
 
+    let mut main_files = main_files;
+    if let Some(first) = main_files.first() {
+        if let Some((1, 2)) = split_shard(strip_gguf(basename(&first.path))).1 {
+            if main_files.len() == 1 {
+                if let Some(n) = choose_ngram(&layout, small_ngram) {
+                    main_files.push(n);
+                }
+            }
+        }
+    }
     Ok(Resolved {
         model_ref: r.clone(),
         quant,
@@ -500,6 +542,27 @@ mod tests {
             format!("mmproj-{G}-Q8_0.gguf"),
         ];
         listing(&p.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn qwen4_ngram_companion() {
+        let q = "Qwen4-35B-A3B-GSQ-RCO";
+        let mut p: Vec<String> =
+            ["IQ2_S", "IQ3_S", "Q3_K", "Q4_K_S"].iter().map(|t| format!("{q}-{t}-00001-of-00002.gguf")).collect();
+        p.push("ngram/Qwen4-35B-A3B-ngram-BF16.gguf".into());
+        p.push("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf".into());
+        p.push("mmproj-Qwen4-35B-A3B-BF16.gguf".into());
+        let l = listing(&p.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut r = ModelRef::parse("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:Q3_K").unwrap();
+        r.quant = Some("Q3_K".into());
+        let res = resolve_listing_ex(&r, &l, true, false).unwrap();
+        assert_eq!(res.quant, "Q3_K");
+        assert_eq!(res.files.len(), 2);
+        assert!(res.files[0].path.ends_with("Q3_K-00001-of-00002.gguf"));
+        assert!(res.files[1].path.ends_with("ngram-BF16.gguf"));
+        let res = resolve_listing_ex(&r, &l, true, true).unwrap();
+        assert!(res.files[1].path.ends_with("ngram-Q8_0.gguf"));
+        assert!(!res.variants.iter().any(|v| v == "BF16"));
     }
 
     #[test]
