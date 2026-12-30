@@ -37,6 +37,7 @@ spec:
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          resources: {{- toYaml .Values.models.pullResources | nindent 12 }}
           volumeMounts:
             - { name: config, mountPath: /etc/tuerillm/config.toml, subPath: config.toml }
             - { name: models, mountPath: /models }

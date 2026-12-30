@@ -17,7 +17,7 @@ runtimeClassName: ""   # e.g. "nvidia" when the GPU Operator requires it
 
 resources:
   requests: { cpu: "4", memory: 32Gi }
-  limits: { memory: 128Gi }   # include pinned host RAM for expert offload
+  limits: { cpu: "16", memory: 128Gi }   # include pinned host RAM for expert offload
 
 # Rendered into /etc/tuerillm/config.toml. Any key can also be set via env below.
 config: |
@@ -62,6 +62,9 @@ models:
     existingClaim: ""
   # Download models in an init container before the server starts.
   pullOnStart: true
+  pullResources:
+    requests: { cpu: "500m", memory: 1Gi }
+    limits: { cpu: "2", memory: 4Gi }
 
 service:
   type: ClusterIP
@@ -82,10 +85,12 @@ terminationGracePeriodSeconds: 45
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532
+  runAsGroup: 65532
   fsGroup: 65532
   seccompProfile: { type: RuntimeDefault }
 # Both containers. The server writes only to /models, /dev/shm and /tmp, which are volumes.
 containerSecurityContext:
+  runAsGroup: 65532
   readOnlyRootFilesystem: true
   allowPrivilegeEscalation: false
   capabilities: { drop: ["ALL"] }
