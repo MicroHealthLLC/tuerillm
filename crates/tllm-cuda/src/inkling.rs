@@ -1292,7 +1292,7 @@ struct SendGraph(cudarc::driver::CudaGraph);
 unsafe impl Send for SendGraph {}
 
 /// Row buckets decode steps are padded to (each gets its own captured graph).
-const GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 24, 32, 64];
+const GRAPH_BUCKETS: [usize; 15] = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 48, 64];
 /// Device pointer-table entries reserved per captured graph (the mix tables of one decode step).
 const GRAPH_TAB: usize = 1 << 14;
 
