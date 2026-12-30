@@ -300,6 +300,7 @@ fn frags<const Q5: bool>(r: &Raw) -> [[u32; 4]; 2] {
 unsafe fn kb_step<const U: usize, const NT: usize, const Q5: bool>(
     wbase: usize,
     kb: usize,
+    kl: usize,
     lane: usize,
     smem: u32,
     sd_base: u32,
@@ -314,7 +315,7 @@ unsafe fn kb_step<const U: usize, const NT: usize, const Q5: bool>(
         raw[j] = load_raw::<Q5, false>(wbase + (kb + j) * rec_bytes::<Q5>(), lane);
     });
     unr!(j < U => {
-        let kk = kb + j;
+        let kk = kl + j;
         let fr = frags::<Q5>(&raw[j]);
         let sc = raw[j].sc;
         let dw = [[f16_lo(sc[0]), f16_lo(sc[0] >> 16)], [f16_lo(sc[1]), f16_lo(sc[1] >> 16)]];
@@ -417,6 +418,7 @@ unsafe fn body<const UP: bool, const NT: usize, const Q5: bool>(
     k_dim: u32,
     n_rows: u32,
     clamp: f32,
+    ksplit: u32,
 ) {
     const { assert!(NT == 2 || NT == 4) };
     let ch = NT * 8;
@@ -425,11 +427,16 @@ unsafe fn body<const UP: bool, const NT: usize, const Q5: bool>(
     let lane = tid & 31;
     let g = lane >> 2;
     let q = lane & 3;
-    let nkb = (k_dim >> 5) as usize;
-    let kp = k_dim as usize + PAD;
+    let nkb_tot = (k_dim >> 5) as usize;
+    // Split-K (dense projections): this CTA covers K-blocks `kb0..kb0 + nkb` of its row tile.
+    let ks = ksplit.max(1) as usize;
+    let per = nkb_tot.div_ceil(ks);
+    let kb0 = (_block_idx_z() as usize % ks) * per;
+    let nkb = nkb_tot.saturating_sub(kb0).min(per);
+    let kp = nkb * 32 + PAD;
     let sd_base = smem + (ch * kp) as u32;
     let units = (n_rows >> 5) as usize;
-    let u = _block_idx_z() as usize * NW + warp;
+    let u = (_block_idx_z() as usize / ks) * NW + warp;
     let live = u < units;
     let na = *n_active as usize;
     let gy = _grid_dim_y() as usize;
@@ -452,7 +459,7 @@ unsafe fn body<const UP: bool, const NT: usize, const Q5: bool>(
                 let kb = it - j * nkb;
                 let pr = *plist.add(p0 + j) as usize;
                 let row = if UP { pr / top_k as usize } else { pr };
-                let rec = src.add((row * nkb + kb) * 40);
+                let rec = src.add((row * nkb_tot + kb0 + kb) * 40);
                 sts_u32(sd_base + ((j * nkb + kb) * 4) as u32, *(rec as *const u32));
                 let qa = smem + (j * kp + kb * 32) as u32;
                 let mut i = 0usize;
@@ -464,15 +471,15 @@ unsafe fn body<const UP: bool, const NT: usize, const Q5: bool>(
             }
             _syncthreads();
             if live {
-                let wbase = w + u * nkb * rec_bytes::<Q5>();
+                let wbase = w + u * nkb_tot * rec_bytes::<Q5>();
                 let mut acc = [[[0.0f32; 4]; 2]; NT];
                 let mut kb = 0usize;
                 while kb + 4 <= nkb {
-                    kb_step::<4, NT, Q5>(wbase, kb, lane, smem, sd_base, kp, nkb, &mut acc);
+                    kb_step::<4, NT, Q5>(wbase, kb0 + kb, kb, lane, smem, sd_base, kp, nkb, &mut acc);
                     kb += 4;
                 }
                 while kb < nkb {
-                    kb_step::<1, NT, Q5>(wbase, kb, lane, smem, sd_base, kp, nkb, &mut acc);
+                    kb_step::<1, NT, Q5>(wbase, kb0 + kb, kb, lane, smem, sd_base, kp, nkb, &mut acc);
                     kb += 1;
                 }
                 epilogue::<UP, NT>(&acc, dst, plist, top_w, p0, tc, u, units, top_k, n_rows, clamp, g, q);
@@ -521,6 +528,7 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_up_f32(
         n_in,
         n_ff,
         clamp,
+        1,
     );
 }
 
@@ -540,6 +548,7 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_down_f32(
     top_k: u32,
     n_ff: u32,
     n_out: u32,
+    ksplit: u32,
 ) {
     let smem: u32;
     core::arch::asm!(
@@ -562,6 +571,7 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_down_f32(
         n_ff,
         n_out,
         0.0,
+        ksplit,
     );
 }
 
@@ -601,6 +611,7 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_up4_f32(
         n_in,
         n_ff,
         clamp,
+        1,
     );
 }
 
@@ -619,6 +630,7 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_down4_f32(
     top_k: u32,
     n_ff: u32,
     n_out: u32,
+    ksplit: u32,
 ) {
     let smem: u32;
     core::arch::asm!("mov.u32 {0}, nemh_moe_dyn;", out(reg32) smem);
@@ -637,6 +649,7 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_down4_f32(
         n_ff,
         n_out,
         0.0,
+        ksplit,
     );
 }
 
@@ -926,6 +939,7 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_up5_f32(
         n_in,
         n_ff,
         clamp,
+        1,
     );
 }
 
@@ -944,6 +958,7 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_down5_f32(
     top_k: u32,
     n_ff: u32,
     n_out: u32,
+    ksplit: u32,
 ) {
     let smem: u32;
     core::arch::asm!(
@@ -966,6 +981,7 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_down5_f32(
         n_ff,
         n_out,
         0.0,
+        ksplit,
     );
 }
 
@@ -1002,6 +1018,7 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_up45_f32(
         n_in,
         n_ff,
         clamp,
+        1,
     );
 }
 
@@ -1020,6 +1037,7 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_down45_f32(
     top_k: u32,
     n_ff: u32,
     n_out: u32,
+    ksplit: u32,
 ) {
     let smem: u32;
     core::arch::asm!("mov.u32 {0}, nemh_moe_dyn;", out(reg32) smem);
@@ -1038,6 +1056,7 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_down45_f32(
         n_ff,
         n_out,
         0.0,
+        ksplit,
     );
 }
 

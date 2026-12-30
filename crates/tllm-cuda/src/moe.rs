@@ -523,6 +523,62 @@ impl GroupedMoe {
         self.launch_down(st, &ptrs, shape, n_pairs)
     }
 
+    /// Dense projection `out[m, n_out] = x[m, n_in] . W^T` (`m <= 64`) on the fragment kernels: the weight
+    /// is one "expert" (`w_ptr` = a one-entry device pointer table), every token one pair (`zero_ids`: `>= 64`
+    /// zeros, `ones_w`: `>= 64` ones), K split across CTAs. `out` is zeroed here. `bufs.z_act` must hold
+    /// `m * n_in / 32 * 40` bytes. `ty`: `Q8_0` or native `Q5_0` fragment layout.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dense(
+        &self,
+        stream: &Arc<CudaStream>,
+        out: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        w_ptr: &CudaSlice<u64>,
+        zero_ids: &CudaSlice<u32>,
+        ones_w: &CudaSlice<f32>,
+        n_out: u32,
+        n_in: u32,
+        ty: GgmlType,
+        m: usize,
+        bufs: MoeBufs<'_>,
+    ) -> Result<()> {
+        anyhow::ensure!((1..=MAX_TOKENS).contains(&m) && n_out % 32 == 0 && n_in % 32 == 0, "dense frag: bad shape");
+        let shape = MoeShape {
+            exp_start: 0,
+            exp_cnt: 1,
+            n_exp_total: 1,
+            top_k: 1,
+            n_in: n_out,
+            n_ff: n_in,
+            up_ty: ty,
+            gate_ty: ty,
+            down_ty: ty,
+            act_kind: 2,
+            clamp: 0.0,
+            frag: true,
+        };
+        let st = stream;
+        stream.memset_zeros(&mut out.slice_mut(0..m * n_out as usize))?;
+        let ptrs = Ptrs {
+            out: dptr(out, st),
+            z: dptr(x, st),
+            top_ids: dptr(zero_ids, st),
+            top_w: dptr(ones_w, st),
+            up: 0,
+            gate: 0,
+            down: dptr(w_ptr, st),
+            z_act: dptr(&*bufs.z_act, st),
+            inter_act: dptr(&*bufs.z_act, st),
+            counts: dptr(&*bufs.exp_counts, st),
+            pairs: dptr(&*bufs.exp_pairs, st),
+            offs: 0,
+            active: dptr(&*bufs.active, st),
+            n_active: dptr(&*bufs.n_active, st),
+        };
+        self.launch_prep(st, &ptrs, (m as u32) * n_in / 32, m as u32, 0, 1)?;
+        self.launch_down(st, &ptrs, &shape, m as u32)
+    }
+
     /// Prefill (`t_n > 64`): per `<= PREFILL_SLICE`-token slice, quantize z, expert-sort the
     /// pairs (`moe_mmvq_align`, vLLM `moe_align_block_size`), then the same grouped up / down
     /// kernels walking each expert's sorted pair list `TP` tokens per weight pass.
@@ -749,20 +805,30 @@ impl GroupedMoe {
         let rows_y = n_pairs.min(shape.exp_cnt).max(1);
         if shape.frag {
             let q5 = shape.down_ty == GgmlType::Q5_0;
-            let cfg = LaunchConfig {
-                grid_dim: (1, rows_y, (shape.n_in / 32).div_ceil(4)),
-                block_dim: (128, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let big = n_pairs as usize > 16 * shape.exp_cnt as usize
-                && self.ff("down", "4", q5).is_some()
-                && frag_smem4(shape.n_ff) <= 99_000;
-            let (f, smem) = if big {
-                (self.ff("down", "4", q5), frag_smem4(shape.n_ff) as u32)
-            } else {
-                (self.ff("down", "", q5), 0)
-            };
-            let pf = pf_min() > 0
+            // Dense projection (one "expert", one pair per token): split K across CTAs so the grid fills the GPU.
+            let dense = shape.exp_cnt == 1;
+            let nkb = shape.n_ff / 32;
+            let tiles = (shape.n_in / 32).div_ceil(4);
+            let big_want = n_pairs as usize > 16 * shape.exp_cnt as usize && self.ff("down", "4", q5).is_some();
+            let mut ks = if dense { (3 * self.n_sm).div_ceil(tiles).clamp(1, (nkb / 4).max(1)) } else { 1 };
+            if dense {
+                while ks < nkb
+                    && if big_want {
+                        frag_smem4(nkb.div_ceil(ks) * 32) > 99_000
+                    } else {
+                        frag_smem(nkb.div_ceil(ks) * 32) > 49152
+                    }
+                {
+                    ks += 1;
+                }
+            }
+            let kloc = nkb.div_ceil(ks) * 32;
+            let cfg = LaunchConfig { grid_dim: (1, rows_y, tiles * ks), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            let big = big_want && frag_smem4(kloc) <= 99_000;
+            let (f, smem) =
+                if big { (self.ff("down", "4", q5), frag_smem4(kloc) as u32) } else { (self.ff("down", "", q5), 0) };
+            let pf = !dense
+                && pf_min() > 0
                 && (shape.n_ff / 32) % 2 == 0
                 && n_pairs / shape.exp_cnt.max(1) >= pf_min()
                 && self.ff("down", "8", q5).is_some();
@@ -790,6 +856,9 @@ impl GroupedMoe {
                 .arg(&shape.top_k)
                 .arg(&shape.n_ff)
                 .arg(&shape.n_in);
+            if !pf {
+                lb.arg(&ks);
+            }
             unsafe { lb.launch(cfg) }?;
             return Ok(());
         }
@@ -1409,6 +1478,72 @@ mod tests {
                 assert!(mag > 0.0 && got.iter().all(|v| v.is_finite()), "t_n {t_n} {name}: degenerate output");
                 assert!(diff <= 1e-4 * mag, "Q5 frag MoE t_n {t_n} {name}: max diff {diff} vs mag {mag}");
                 eprintln!("Q5 frag MoE t_n {t_n} {name}: rel diff {:.2e}", diff / mag);
+            }
+        }
+        Ok(())
+    }
+
+    /// Dense split-K fragment projection vs the regular `gemm_gguf` path on random `Q8_0` weights.
+    #[test]
+    fn dense_frag_matches_gemm() -> Result<()> {
+        if !crate::driver_present() {
+            eprintln!("skip dense_frag_matches_gemm: no NVIDIA driver on this host");
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        let s = k.stream().clone();
+        let gm = GroupedMoe::for_stream(&s)?;
+        if !gm.has_frag() {
+            eprintln!("skip dense_frag_matches_gemm: no sm_80 kernels");
+            return Ok(());
+        }
+        let mut rng = Lcg(0xd3a5);
+        let zero_ids = s.alloc_zeros::<u32>(64)?;
+        let ones_w = s.clone_htod(&[1.0f32; 64])?;
+        for &(n_out, n_in) in &[(544usize, 1024usize), (96, 4096), (2688, 3712)] {
+            let w = rand_weights(&mut rng, n_out, n_in, GgmlType::Q8_0);
+            let wf = repack_q8_frag(&w, n_out, n_in);
+            let (w_d, wf_d) = (s.clone_htod(&w)?, s.clone_htod(&wf)?);
+            let ptr = s.clone_htod(&[wf_d.device_ptr(&s).0])?;
+            for &m in &[2usize, 5, 16, 17, 40, 64] {
+                let x: Vec<f32> = (0..m * n_in).map(|_| rng.f()).collect();
+                let x_d = s.clone_htod(&x)?;
+                let mut want = s.alloc_zeros::<f32>(m * n_out)?;
+                k.gemm_gguf(&mut want, &w_d, &x_d, None, m as u32, n_in as u32, n_out as u32, GgmlType::Q8_0)?;
+                let mut got = s.alloc_zeros::<f32>(m * n_out)?;
+                let mut z_act = s.alloc_zeros::<u8>(64 * 4096 / 32 * 40)?;
+                let mut counts = s.alloc_zeros::<u32>(8)?;
+                let mut pairs = s.alloc_zeros::<u32>(8 * 64)?;
+                let mut active = s.alloc_zeros::<u32>(8)?;
+                let mut n_active = s.alloc_zeros::<u32>(1)?;
+                let mut inter = s.alloc_zeros::<u8>(64)?;
+                gm.dense(
+                    &s,
+                    &mut got,
+                    &x_d,
+                    &ptr,
+                    &zero_ids,
+                    &ones_w,
+                    n_out as u32,
+                    n_in as u32,
+                    GgmlType::Q8_0,
+                    m,
+                    MoeBufs {
+                        z_act: &mut z_act,
+                        exp_counts: &mut counts,
+                        exp_pairs: &mut pairs,
+                        active: &mut active,
+                        n_active: &mut n_active,
+                        inter_act: &mut inter,
+                    },
+                )?;
+                let (want, got) = (s.clone_dtoh(&want)?, s.clone_dtoh(&got)?);
+                let mag = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+                let diff = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(mag > 0.0 && got.iter().all(|v| v.is_finite()), "dense {n_out}x{n_in} m {m}: degenerate");
+                assert!(diff <= 2e-3 * mag, "dense {n_out}x{n_in} m {m}: max diff {diff} vs mag {mag}");
+                eprintln!("dense frag {n_out}x{n_in} m {m}: rel diff {:.2e}", diff / mag);
             }
         }
         Ok(())

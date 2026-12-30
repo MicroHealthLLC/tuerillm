@@ -690,6 +690,34 @@ fn upload_weight(s: &Arc<CudaStream>, raw: &Raw2D<'_>, keep_native: bool, mx: bo
     Ok(QuantWeight { bytes: upload_bytes(s, &q)?, ty, n_in: raw.n_in, n_out: raw.n_out })
 }
 
+/// Widest dense projection input the fragment kernels take (sizes the shared activation scratch).
+const DENSE_MAX_K: usize = 8192;
+
+/// [`upload_weight`] for a dense projection; `Q8_0` results also get a fragment-layout copy registered in
+/// `frag` (keyed by the plain weight's device address) when `want_frag`.
+fn upload_dense(
+    s: &Arc<CudaStream>,
+    raw: &Raw2D<'_>,
+    mx: bool,
+    want_frag: bool,
+    frag: &RefCell<HashMap<u64, FragDense>>,
+) -> Result<QuantWeight> {
+    let w = upload_weight(s, raw, false, mx)?;
+    if want_frag
+        && w.ty == GgmlType::Q8_0
+        && w.n_in.is_multiple_of(32)
+        && w.n_out.is_multiple_of(32)
+        && w.n_in <= DENSE_MAX_K
+    {
+        let q = to_q8_0(raw, false)?;
+        let f = crate::moe::repack_q8_frag(&q, w.n_out, w.n_in);
+        let bytes = upload_bytes(s, &f)?;
+        let ptr = s.clone_htod(&[bytes.device_ptr(s).0])?;
+        frag.borrow_mut().insert(w.bytes.device_ptr(s).0, FragDense { _bytes: bytes, ptr });
+    }
+    Ok(w)
+}
+
 /// One MoE projection of every expert: a single slab of `Q8_0` rows plus the device pointer table.
 struct Bank {
     _bytes: CudaSlice<u8>,
@@ -927,6 +955,19 @@ struct Batch {
 // Backend
 // ---------------------------------------------------------------------------------------------
 
+/// Fragment-layout copy of a dense `Q8_0` projection plus its one-entry device pointer table.
+struct FragDense {
+    _bytes: CudaSlice<u8>,
+    ptr: CudaSlice<u64>,
+}
+
+/// `TLLM_NH_DENSE=<min rows>` (default 2; `0` off): decode batches of at least this many rows (<= 64) use
+/// the fragment-layout split-K kernels for the dense projections.
+fn nh_dense_min() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_NH_DENSE").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
+}
+
 struct MoeScratch {
     z_act: CudaSlice<u8>,
     counts: CudaSlice<u32>,
@@ -966,6 +1007,11 @@ pub struct NemotronHBackend {
     top_ids: RefCell<CudaSlice<u32>>,
     top_w: RefCell<CudaSlice<f32>>,
     moe_bufs: RefCell<MoeScratch>,
+    /// Fragment-ordered `Q8_0` copies of the dense projections keyed by the plain weight's device address
+    /// (decode batches of 2..=64 rows run them on the split-K tensor-core kernels).
+    dense_frag: HashMap<u64, FragDense>,
+    zero_ids: CudaSlice<u32>,
+    ones_w: CudaSlice<f32>,
     /// SSD chunk states `[n_chunks, heads * head_dim * n_state]` and chunk decays `[n_chunks, heads]`.
     ssd_s: RefCell<CudaSlice<f32>>,
     ssd_d: RefCell<CudaSlice<f32>>,
@@ -1018,14 +1064,19 @@ impl NemotronHBackend {
             src.has(&n).then(|| src.raw2d(&n).and_then(|r| upload_weight(&s, &r, false, false))).transpose()?
         };
 
+        let want_dense_frag = nh_dense_min() > 0 && gm.has_frag();
+        let dense_frag: RefCell<HashMap<u64, FragDense>> = RefCell::new(HashMap::new());
         let n = cfg.n_layers();
         let mut layers = Vec::with_capacity(n);
         let mut ord = Vec::with_capacity(n);
         let (mut nm, mut na) = (0usize, 0usize);
         for i in 0..n {
-            let w = |key: K| -> Result<QuantWeight> { upload_weight(&s, &src.raw2d(&src.name(i, key))?, false, false) };
-            let wd =
-                |key: K| -> Result<QuantWeight> { upload_weight(&s, &src.raw2d(&src.name(i, key))?, false, mx_dense) };
+            let w = |key: K| -> Result<QuantWeight> {
+                upload_dense(&s, &src.raw2d(&src.name(i, key))?, false, want_dense_frag, &dense_frag)
+            };
+            let wd = |key: K| -> Result<QuantWeight> {
+                upload_dense(&s, &src.raw2d(&src.name(i, key))?, mx_dense, want_dense_frag, &dense_frag)
+            };
             let v = |key: K| fvec(&src.name(i, key));
             let norm = v(K::Norm)?;
             let layer = match cfg.kinds[i] {
@@ -1118,7 +1169,7 @@ impl NemotronHBackend {
         let (ne, tk) = (cfg.n_exp.max(1), cfg.top_k.max(1));
         let moe_ff = cfg.moe_ff.max(32);
         let moe_bufs = MoeScratch {
-            z_act: s.alloc_zeros::<u8>(64 * h.div_ceil(32) * 40)?,
+            z_act: s.alloc_zeros::<u8>(64 * DENSE_MAX_K.div_ceil(32).max(h.div_ceil(32)) * 40)?,
             counts: s.alloc_zeros::<u32>(ne.max(1024))?,
             pairs: s.alloc_zeros::<u32>(ne.max(1024) * 64)?,
             active: s.alloc_zeros::<u32>(ne.max(1024))?,
@@ -1129,6 +1180,9 @@ impl NemotronHBackend {
             top_ids: RefCell::new(s.alloc_zeros::<u32>(max_rows * tk)?),
             top_w: RefCell::new(s.alloc_zeros::<f32>(max_rows * tk)?),
             moe_bufs: RefCell::new(moe_bufs),
+            dense_frag: dense_frag.into_inner(),
+            zero_ids: s.alloc_zeros::<u32>(64)?,
+            ones_w: s.clone_htod(&[1.0f32; 64])?,
             ssd_s: RefCell::new(s.alloc_zeros::<f32>(1)?),
             ssd_d: RefCell::new(s.alloc_zeros::<f32>(1)?),
             cfg,
@@ -1184,6 +1238,34 @@ impl NemotronHBackend {
 
     fn proj(&self, b: &Batch, w: &QuantWeight, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let mut out = self.buf(w.n_out)?;
+        let dm = nh_dense_min();
+        if dm > 0 && (dm..=crate::moe::MAX_TOKENS).contains(&b.m) && !self.dense_frag.is_empty() {
+            if let Some(fd) = self.dense_frag.get(&w.bytes.device_ptr(&self.s).0) {
+                let mut sc = self.moe_bufs.borrow_mut();
+                let sc = &mut *sc;
+                self.gm.dense(
+                    &self.s,
+                    &mut out,
+                    x,
+                    &fd.ptr,
+                    &self.zero_ids,
+                    &self.ones_w,
+                    w.n_out as u32,
+                    w.n_in as u32,
+                    GgmlType::Q8_0,
+                    b.m,
+                    crate::moe::MoeBufs {
+                        z_act: &mut sc.z_act,
+                        exp_counts: &mut sc.counts,
+                        exp_pairs: &mut sc.pairs,
+                        active: &mut sc.active,
+                        n_active: &mut sc.n_active,
+                        inter_act: &mut sc.inter_act,
+                    },
+                )?;
+                return Ok(out);
+            }
+        }
         w.matmul(&self.k, &mut out, x, None, b.m as u32)?;
         Ok(out)
     }
