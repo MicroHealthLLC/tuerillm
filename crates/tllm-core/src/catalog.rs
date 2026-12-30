@@ -124,6 +124,30 @@ pub const CATALOG: &[CatalogEntry] = &[
         summary: "Original BF16 checkpoint of Nemotron Cascade 3 (quantized on load; fits one 48 GB GPU as Q8_0)",
     },
     // --- end NemotronH ---
+    // --- Dory2 (dory2) ---
+    CatalogEntry {
+        id: "dory2-4b",
+        category: "chat",
+        kind: ModelKind::Chat,
+        label: "NVIDIA Nemotron-Labs Dory2.0 4B (BF16)",
+        source: "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF",
+        format: "GGUF",
+        approx_gb: 8.3,
+        min_vram_gb: 12,
+        summary: "Looped hybrid (Gated DeltaProduct + attention + MLP) reasoning model: the recurrent block runs up to 4 loops per token (per-request `loops`), with self-speculative loop_draft",
+    },
+    CatalogEntry {
+        id: "dory2-4b-nvfp4",
+        category: "chat",
+        kind: ModelKind::Chat,
+        label: "NVIDIA Nemotron-Labs Dory2.0 4B (NVFP4)",
+        source: "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4-GGUF",
+        format: "GGUF",
+        approx_gb: 4.6,
+        min_vram_gb: 8,
+        summary: "NVFP4 build of Dory2.0 4B (mixed BF16 / NVFP4 per matrix)",
+    },
+    // --- end Dory2 ---
     CatalogEntry {
         id: "nemochonk-95b",
         category: "chat",

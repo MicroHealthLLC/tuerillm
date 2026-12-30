@@ -456,6 +456,7 @@ pub fn normalize_speculative_mode(s: &str) -> String {
         "nextn" => "mtp".into(),
         "prompt_lookup" | "lookup" | "lookahead" | "suffix" => "ngram".into(),
         "standalone" | "medusa" => "draft".into(),
+        "loop-draft" | "loopdraft" => "loop_draft".into(),
         other => other.into(),
     }
 }
@@ -570,8 +571,8 @@ impl Config {
             p.push("engine.kv_block_size must be a power of two <= 256".into());
         }
         let spec_norm = normalize_speculative_mode(&e.speculative);
-        if !["auto", "off", "mtp", "draft", "dflash", "ngram"].contains(&spec_norm.as_str()) {
-            p.push("engine.speculative must be auto, off, mtp, draft, dflash or ngram".into());
+        if !["auto", "off", "mtp", "draft", "dflash", "ngram", "loop_draft"].contains(&spec_norm.as_str()) {
+            p.push("engine.speculative must be auto, off, mtp, draft, dflash, ngram or loop_draft".into());
         }
         if !["fair", "fcfs", "lpm"].contains(&e.schedule_policy.to_ascii_lowercase().as_str()) {
             p.push("engine.schedule_policy must be fair, fcfs or lpm".into());

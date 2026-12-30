@@ -79,6 +79,10 @@ mod kernels {
     /// Nemotron-H Mamba-2 kernels (`nemh_*`): conv + SiLU with state, SSD recurrence, gated group RMSNorm.
     mod nemh_k;
 
+    /// NVIDIA Dory2.0 kernels (`dory_*`): grouped-value-head Gated DeltaProduct recurrence with state
+    /// snapshots, loop-conditioning FiLM norm / re-entry / gated residual / loop state update.
+    mod dory_k;
+
     /// Fused BF16 1-stage & 2-stage PCIe all-reduce, row deinterleavers, `[gate; up]` split+act,
     /// `argmax_rows_val_f32`, and on-GPU Gumbel-Max sampling.
     mod fused_ops;

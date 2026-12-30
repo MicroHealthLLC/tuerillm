@@ -429,20 +429,20 @@ fn hf_name(i: usize, k: K) -> String {
 }
 
 /// A 2-D weight as stored: `[n_out, n_in]` row-major in `ty`.
-struct Raw2D<'a> {
-    ty: GgmlType,
-    bytes: Cow<'a, [u8]>,
-    n_in: usize,
-    n_out: usize,
+pub(crate) struct Raw2D<'a> {
+    pub(crate) ty: GgmlType,
+    pub(crate) bytes: Cow<'a, [u8]>,
+    pub(crate) n_in: usize,
+    pub(crate) n_out: usize,
 }
 
-enum Src {
+pub(crate) enum Src {
     Gguf(Gguf),
     Hf(SafeTensorsBundle),
 }
 
 impl Src {
-    fn is_hf(&self) -> bool {
+    pub(crate) fn is_hf(&self) -> bool {
         matches!(self, Src::Hf(_))
     }
 
@@ -467,7 +467,7 @@ impl Src {
         .to_string()
     }
 
-    fn has(&self, name: &str) -> bool {
+    pub(crate) fn has(&self, name: &str) -> bool {
         match self {
             Src::Gguf(g) => g.has_tensor(name),
             Src::Hf(b) => b.contains(name),
@@ -475,7 +475,7 @@ impl Src {
     }
 
     /// A 1-D (or any) tensor as host f32.
-    fn vec_f32(&self, name: &str) -> Result<Vec<f32>> {
+    pub(crate) fn vec_f32(&self, name: &str) -> Result<Vec<f32>> {
         match self {
             Src::Gguf(g) => {
                 let t = g.tensor(name)?;
@@ -489,7 +489,7 @@ impl Src {
         }
     }
 
-    fn raw2d(&self, name: &str) -> Result<Raw2D<'_>> {
+    pub(crate) fn raw2d(&self, name: &str) -> Result<Raw2D<'_>> {
         match self {
             Src::Gguf(g) => {
                 let t = g.tensor(name)?;
@@ -583,7 +583,7 @@ fn quantize_mxfp4(row: &[f32], out: &mut Vec<u8>) {
 }
 
 /// `Q8_0` (or MXFP4 when `mx`) bytes of `raw` (borrowed when already `Q8_0`), converted on all cores.
-fn to_q8_0<'a>(raw: &'a Raw2D<'a>, mx: bool) -> Result<Cow<'a, [u8]>> {
+pub(crate) fn to_q8_0<'a>(raw: &'a Raw2D<'a>, mx: bool) -> Result<Cow<'a, [u8]>> {
     if raw.ty == GgmlType::Q8_0 && !mx {
         return Ok(Cow::Borrowed(&raw.bytes));
     }
@@ -624,14 +624,14 @@ fn to_q8_0<'a>(raw: &'a Raw2D<'a>, mx: bool) -> Result<Cow<'a, [u8]>> {
 /// Pad (kernels read whole blocks / vector loads past the last row).
 const PAD: usize = 4096;
 
-fn upload_bytes(s: &Arc<CudaStream>, bytes: &[u8]) -> Result<CudaSlice<u8>> {
+pub(crate) fn upload_bytes(s: &Arc<CudaStream>, bytes: &[u8]) -> Result<CudaSlice<u8>> {
     let mut dev = s.alloc_zeros::<u8>(bytes.len() + PAD)?;
     s.memcpy_htod(bytes, &mut dev.slice_mut(0..bytes.len()))?;
     Ok(dev)
 }
 
 /// Upload a dense weight: `Q8_0` when `n_in` allows it (the tuned path), else its native type.
-fn upload_weight(s: &Arc<CudaStream>, raw: &Raw2D<'_>, keep_native: bool, mx: bool) -> Result<QuantWeight> {
+pub(crate) fn upload_weight(s: &Arc<CudaStream>, raw: &Raw2D<'_>, keep_native: bool, mx: bool) -> Result<QuantWeight> {
     if keep_native || !raw.n_in.is_multiple_of(32) {
         let (ty, bytes): (GgmlType, Cow<[u8]>) = if raw.ty.has_gpu_kernel() {
             (raw.ty, Cow::Borrowed(&raw.bytes))
