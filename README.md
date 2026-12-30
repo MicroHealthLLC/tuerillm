@@ -303,7 +303,12 @@ Run `tuerillm config keys` for the full list with descriptions, or `tuerillm con
 
 - **OpenAI & Multimodal (`/v1/*`):**
   - Chat, Reasoning & Omni: `POST /v1/chat/completions` (streaming, native tool calls, MCP, `run_code`, `image_url`, `input_audio`, `modalities: ["text", "audio"]`, JSON-Schema grammar), `POST /v1/completions`, `POST /v1/responses`
-  - Looped models (NVIDIA Dory2): chat, completions, and responses accept an optional integer `loops` (1-4) selecting the recurrent loop count per request; values outside 1-4 return a 400 `invalid_request_error`. When omitted, the server default (`tuerillm serve --loops N` or `TLLM_LOOPS`) applies, otherwise the model default (4).
+  - Looped models (NVIDIA Dory2): the recurrent loop count K (1-4) is chosen per request, in priority order: (1) `loops` (integer) in the request body; (2) vLLM's `extra_body` form `"vllm_xargs": {"num_loops": K}` (chat, completions, responses); (3) a model-name routing alias `<model>:kK` (also `<model>@kK`, `<model>@loops=K`) that targets the same loaded model with K preset, listed in `GET /v1/models` as `<model>:k1` ... `<model>:k4` (`tuerillm.alias_of`, `tuerillm.loops`). When none is given the server default (`tuerillm serve --loops N` or `TLLM_LOOPS`) applies, otherwise the model default (4). Out-of-range values return a 400 `invalid_request_error`; non-looped models ignore `loops` and have no aliases. The effective K is reported in `usage.loops` and the `x-tuerillm-loops` response header. Requests with different K batch together; each keeps its own K through prefill, decode, and speculative verify, and the prefix cache is kept separate per K. With `loop_draft` self-speculation the draft runs at 1 loop and verifies at the request's K, so K=1 requests skip drafting.
+    ```
+    curl :8080/v1/chat/completions -d '{"model":"nemotron-dory2-4b:k2","messages":[...]}'
+    curl :8080/v1/chat/completions -d '{"model":"nemotron-dory2-4b","vllm_xargs":{"num_loops":2},"messages":[...]}'
+    curl :8080/v1/chat/completions -d '{"model":"nemotron-dory2-4b","loops":2,"messages":[...]}'
+    ```
   - BERT Encoders: `POST /v1/embeddings` (Matryoshka `dimensions`), `POST /v1/rerank`, `POST /v1/classify`
   - Speech & Audio: `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `POST /v1/audio/speech`, `POST /v1/music/generations`, `POST /v1/audio/generations`
   - Video Generation: `POST /v1/videos/generations`

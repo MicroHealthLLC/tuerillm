@@ -70,6 +70,11 @@ pub enum Arch {
 }
 
 impl Arch {
+    /// Models whose recurrent loop count K is chosen per request (Dory2.0: 1..=4).
+    pub fn is_looped(&self) -> bool {
+        matches!(self, Arch::Dory2)
+    }
+
     pub fn from_name(s: &str) -> Arch {
         match s.to_ascii_lowercase().as_str() {
             "nemochonk" => Arch::NemoChonk,

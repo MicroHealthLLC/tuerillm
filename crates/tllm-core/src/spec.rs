@@ -79,8 +79,23 @@ fn sample_probs(p: &[f32], rng: &mut Rng) -> u32 {
     p.len().saturating_sub(1) as u32
 }
 
+/// Dory2.0 `loop_draft`: the draft runs at `draft_loops` and the target verifies at the request's K, so a
+/// sequence only drafts when `draft_loops < target_loops` (vLLM: "draft_loops must be below n_recurrent_loops").
+/// A K=1 request therefore skips drafting and decodes plainly.
+pub fn loop_draft_applies(target_loops: usize, draft_loops: usize) -> bool {
+    draft_loops >= 1 && draft_loops < target_loops
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn loop_draft_needs_draft_below_target() {
+        use super::loop_draft_applies as a;
+        assert!(!a(1, 1), "K=1 skips drafting");
+        assert!(a(2, 1) && a(3, 1) && a(4, 1));
+        assert!(!a(2, 2) && !a(1, 2) && !a(4, 0));
+    }
+
     use super::*;
 
     fn hist(n: usize, mut f: impl FnMut() -> u32) -> Vec<f64> {

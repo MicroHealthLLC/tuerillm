@@ -137,6 +137,26 @@ impl AppState {
         }
     }
 
+    /// Resolve a request's `model` to a loaded model plus the loop count a routing alias presets.
+    /// Aliases (looped models only): `<model>:k2`, `<model>@k2`, `<model>@loops=2`. An exact name wins.
+    pub fn model_routed(&self, name: Option<&str>) -> Result<(Arc<ModelRuntime>, Option<u32>), api::ApiError> {
+        if let Some(n) = name.filter(|n| !n.is_empty()) {
+            if !self.models.contains_key(n) {
+                if let Some((base, k)) = parse_loops_alias(n) {
+                    if let Some(m) = self.models.get(base).filter(|m| m.arch.is_looped()) {
+                        if !(1..=4).contains(&k) {
+                            return Err(api::ApiError::bad_request(format!(
+                                "model alias {n:?}: loop count must be between 1 and 4"
+                            )));
+                        }
+                        return Ok((m.clone(), Some(k)));
+                    }
+                }
+            }
+        }
+        self.model(name).map(|m| (m, None))
+    }
+
     pub fn record_tokens(&self, tenant: &str, tokens: u64) {
         if tokens == 0 {
             return;
@@ -155,6 +175,16 @@ impl AppState {
         u.tokens_in_window = u.tokens_in_window.saturating_add(tokens);
         u.tokens_in_day = u.tokens_in_day.saturating_add(tokens);
     }
+}
+
+/// Split `<model>:k2` / `<model>@k2` / `<model>@loops=2` into `(model, K)` (K unvalidated).
+pub(crate) fn parse_loops_alias(name: &str) -> Option<(&str, u32)> {
+    let (base, suffix) = name.rsplit_once([':', '@'])?;
+    let digits = suffix.strip_prefix("loops=").or_else(|| suffix.strip_prefix('k'))?;
+    if base.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((base, digits.parse().ok()?))
 }
 
 struct TlsListener {

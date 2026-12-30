@@ -961,3 +961,115 @@ async fn async_scheduling_streams_identically_over_http() {
     assert_eq!(got, want);
     assert!(want.iter().all(|s| !s.is_empty()));
 }
+
+/// Backend that records the loop count each sequence is given.
+struct LoopSpy {
+    inner: tllm_core::engine::MockBackend,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+}
+
+impl tllm_core::engine::Backend for LoopSpy {
+    fn info(&self) -> tllm_core::engine::BackendInfo {
+        self.inner.info()
+    }
+    fn forward(&mut self, items: &[tllm_core::engine::ForwardItem]) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.inner.forward(items)
+    }
+    fn embed(&mut self, inputs: &[Vec<u32>]) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.inner.embed(inputs)
+    }
+    fn set_seq_loops(&mut self, _seq: u64, loops: u32) {
+        self.seen.lock().unwrap().push(loops);
+    }
+}
+
+#[tokio::test]
+async fn loop_count_routing_fields_aliases_and_reporting() {
+    use tllm_core::engine::{spawn, EngineOptions, MockBackend};
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tok = tllm_core::tokenizer::Tokenizer::bytes_only();
+    let rep = spawn(
+        Box::new(LoopSpy { inner: MockBackend::new(tok.vocab_size()), seen: seen.clone() }),
+        EngineOptions::default(),
+        "dory-0",
+    );
+    let looped = tllm_server::ModelRuntime {
+        name: "dory".into(),
+        arch: tllm_core::arch::Arch::Dory2,
+        kind: ModelKind::Chat,
+        stop_ids: vec![],
+        grammar_pieces: std::sync::Arc::new(tok.grammar_pieces()),
+        special_mask: std::sync::Arc::new(tok.special_mask().to_vec()),
+        tokenizer: std::sync::Arc::new(tok),
+        template: None,
+        max_context: rep.info.max_context,
+        replicas: vec![rep],
+        created: 0,
+        source: "mock".into(),
+    };
+    let mut cfg = Config::default();
+    cfg.server.default_model = "dory".into();
+    let models = vec![looped, mock_runtime("plain", ModelKind::Chat, 1)];
+    let st = tllm_server::build_state_with_runtime(cfg, None, vec![], models, None, None, None, Some(3)).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, router(st)).await.unwrap() });
+    let c = reqwest::Client::new();
+
+    // Aliases are listed for looped models only.
+    let models: Value = c.get(format!("{base}/v1/models")).send().await.unwrap().json().await.unwrap();
+    let ids: Vec<&str> = models["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["dory", "dory:k1", "dory:k2", "dory:k3", "dory:k4", "plain"]);
+
+    let post = |body: Value| {
+        let c = c.clone();
+        let url = format!("{base}/v1/chat/completions");
+        async move { c.post(url).json(&body).send().await.unwrap() }
+    };
+    let msg = json!([{"role": "user", "content": "hi"}]);
+    // (request body, expected K): priority loops > vllm_xargs > alias > server default (3).
+    let cases = [
+        (json!({"model": "dory", "messages": msg, "max_tokens": 2}), 3),
+        (json!({"model": "dory:k2", "messages": msg, "max_tokens": 2}), 2),
+        (json!({"model": "dory@loops=1", "messages": msg, "max_tokens": 2}), 1),
+        (json!({"model": "dory", "messages": msg, "max_tokens": 2, "vllm_xargs": {"num_loops": 4}}), 4),
+        (json!({"model": "dory:k2", "messages": msg, "max_tokens": 2, "vllm_xargs": {"num_loops": "4"}}), 4),
+        (json!({"model": "dory:k2", "messages": msg, "max_tokens": 2, "vllm_xargs": {"num_loops": 4}, "loops": 1}), 1),
+    ];
+    for (i, (body, k)) in cases.iter().enumerate() {
+        let r = post(body.clone()).await;
+        assert_eq!(r.headers()["x-tuerillm-loops"], k.to_string().as_str(), "case {i}");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["usage"]["loops"], *k, "case {i}");
+        assert_eq!(*seen.lock().unwrap().last().unwrap(), *k as u32, "case {i}");
+    }
+    // /v1/completions and streaming also accept xargs and report K.
+    let r = c
+        .post(format!("{base}/v1/completions"))
+        .json(&json!({"model": "dory", "prompt": "hi", "max_tokens": 2, "vllm_xargs": {"num_loops": 2}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["x-tuerillm-loops"], "2");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["usage"]["loops"], 2);
+    let r = post(json!({"model": "dory:k1", "messages": msg, "max_tokens": 2, "stream": true})).await;
+    assert_eq!(r.headers()["x-tuerillm-loops"], "1");
+
+    // Out of range is a clear 400.
+    for body in [
+        json!({"model": "dory", "messages": msg, "loops": 5}),
+        json!({"model": "dory", "messages": msg, "vllm_xargs": {"num_loops": 0}}),
+        json!({"model": "dory", "messages": msg, "vllm_xargs": {"num_loops": "x"}}),
+        json!({"model": "dory:k9", "messages": msg}),
+    ] {
+        let r = post(body.clone()).await;
+        assert_eq!(r.status(), 400, "{body}");
+    }
+    // Non-looped models: no alias, no K reporting; `loops` stays ignored.
+    assert_eq!(post(json!({"model": "plain:k2", "messages": msg})).await.status(), 404);
+    let r = post(json!({"model": "plain", "messages": msg, "max_tokens": 2, "loops": 2})).await;
+    assert!(r.headers().get("x-tuerillm-loops").is_none());
+    let v: Value = r.json().await.unwrap();
+    assert!(v["usage"].get("loops").is_none());
+}

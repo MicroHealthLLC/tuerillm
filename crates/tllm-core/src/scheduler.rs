@@ -70,6 +70,8 @@ pub struct NewSeq {
     pub prompt: Vec<u32>,
     pub max_new_tokens: usize,
     pub prefix_cache_limit: Option<usize>,
+    /// Prefix-cache partition ([`crate::kv::prefix_key`] of the request's loop count).
+    pub prefix_key: u64,
 }
 
 #[derive(Debug)]
@@ -83,6 +85,7 @@ struct Running {
     max_new_tokens: usize,
     admitted_at: u64,
     prefix_cache_limit: Option<usize>,
+    prefix_key: u64,
     /// Hit `max_new_tokens` with a commit whose output is still in flight (async scheduling):
     /// never schedule it again; the engine finishes it when the output lands.
     exhausted: bool,
@@ -296,7 +299,7 @@ impl Scheduler {
                     let mut best: Option<LpmPick> = None;
                     for (t, q) in &self.queues {
                         for (idx, s) in q.iter().enumerate().take(8) {
-                            let hit = self.kv.cached_prefix_len(&s.prompt, s.prefix_cache_limit);
+                            let hit = self.kv.cached_prefix_len_keyed(&s.prompt, s.prefix_cache_limit, s.prefix_key);
                             let key = (hit, std::cmp::Reverse(s.id));
                             if best.as_ref().is_none_or(|b| key > b.0) {
                                 best = Some((key, t.clone(), idx));
@@ -311,7 +314,7 @@ impl Scheduler {
             let Some(s) = q.get(q_idx) else {
                 continue;
             };
-            match self.kv.allocate(s.id, &s.prompt, s.prefix_cache_limit) {
+            match self.kv.allocate_keyed(s.id, &s.prompt, s.prefix_cache_limit, s.prefix_key) {
                 Ok(cached) => {
                     let s = q.remove(q_idx).unwrap();
                     if q.is_empty() {
@@ -336,6 +339,7 @@ impl Scheduler {
                         max_new_tokens: s.max_new_tokens,
                         admitted_at: self.clock,
                         prefix_cache_limit: s.prefix_cache_limit,
+                        prefix_key: s.prefix_key,
                         exhausted: false,
                     });
                 }
@@ -359,6 +363,7 @@ impl Scheduler {
             prompt: r.tokens,
             max_new_tokens: r.max_new_tokens.saturating_sub(generated),
             prefix_cache_limit: r.prefix_cache_limit,
+            prefix_key: r.prefix_key,
         };
         let q = self.queues.entry(r.tenant.clone()).or_default();
         q.push_front(s);
@@ -387,6 +392,7 @@ mod tests {
             prompt: (0..n as u32).map(|x| x + id as u32 * 1000).collect(),
             max_new_tokens: 4,
             prefix_cache_limit: None,
+            prefix_key: 0,
         }
     }
 

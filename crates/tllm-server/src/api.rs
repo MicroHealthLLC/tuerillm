@@ -79,18 +79,39 @@ fn now() -> u64 {
 }
 
 pub async fn list_models(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let data: Vec<Value> = st.models.values().map(|m| model_json(m)).collect();
+    let mut data: Vec<Value> = Vec::new();
+    for m in st.models.values() {
+        data.push(model_json(m));
+        if m.arch.is_looped() {
+            // Routing aliases: the same loaded model with K preset (`<model>:k2`).
+            for k in 1..=4u32 {
+                let mut v = model_json(m);
+                v["id"] = json!(format!("{}:k{k}", m.name));
+                v["tuerillm"]["loops"] = json!(k);
+                v["tuerillm"]["alias_of"] = json!(m.name);
+                data.push(v);
+            }
+        }
+    }
     Json(json!({"object": "list", "data": data}))
 }
 
 pub async fn get_model(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(model_json(&*st.model(Some(&id))?)))
+    let (m, k) = st.model_routed(Some(&id))?;
+    let mut v = model_json(&m);
+    if let Some(k) = k {
+        v["id"] = json!(id);
+        v["tuerillm"]["loops"] = json!(k);
+        v["tuerillm"]["alias_of"] = json!(m.name);
+    }
+    Ok(Json(v))
 }
 
 fn model_json(m: &ModelRuntime) -> Value {
     json!({"id": m.name, "object": "model", "created": m.created, "owned_by": "tuerillm",
            "tuerillm": {"arch": m.arch.name(), "kind": m.kind.as_str(),
-                        "max_context": m.max_context, "replicas": m.replicas.len(), "source": m.source}})
+                        "max_context": m.max_context, "replicas": m.replicas.len(), "source": m.source,
+                        "looped": m.arch.is_looped()}})
 }
 
 pub async fn version() -> Json<Value> {
@@ -195,6 +216,8 @@ pub struct ChatRequest {
     pub top_logprobs: Option<u32>,
     /// Recurrent loop count for looped models (Dory2.0), `1..=4`; the server default otherwise.
     pub loops: Option<u32>,
+    /// vLLM `extra_body` form: `{"num_loops": K}` (lower priority than `loops`).
+    pub vllm_xargs: Option<Map<String, Value>>,
     pub logit_bias: Option<HashMap<String, f32>>,
     pub response_format: Option<Value>,
     pub reasoning_effort: Option<String>,
@@ -419,7 +442,7 @@ pub async fn chat_completions(
     Extension(auth): Extension<TenantAuth>,
     Json(req): Json<ChatRequest>,
 ) -> Result<Response, ApiError> {
-    let model = st.model(req.model.as_deref())?;
+    let (model, alias_loops) = st.model_routed(req.model.as_deref())?;
     if !auth.can_use_model(&model.name) {
         return Err(ApiError::forbidden(
             "model_access_denied",
@@ -445,7 +468,8 @@ pub async fn chat_completions(
             "n > 1 with stream=true is not supported; use stream=false or parallel requests",
         ));
     }
-    let loops = resolve_loops(req.loops, st.default_loops)?;
+    let loops = resolve_loops_routed(req.loops, req.vllm_xargs.as_ref(), alias_loops, st.default_loops)?;
+    let report_loops = effective_loops(&model, loops);
     let params = sampling(&req)?;
     let ignore_eos = req.ignore_eos.unwrap_or(false);
     let stop = req.stop.map(StopField::into_vec).unwrap_or_default();
@@ -672,10 +696,10 @@ pub async fn chat_completions(
             }
             let _ = tx.send(mk_chunk(json!({}), Some(finish)));
             if include_usage {
-                let _ = tx.send(json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model_name, "choices": [], "usage": usage_json(&total)}));
+                let _ = tx.send(json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model_name, "choices": [], "usage": usage_json(&total, report_loops)}));
             }
         });
-        return Ok(sse(rx).into_response());
+        return Ok(with_loops_header(sse(rx).into_response(), report_loops));
     }
 
     if n > 1 {
@@ -722,9 +746,10 @@ pub async fn chat_completions(
         }
         return Ok(Json(json!({
             "id": id, "object": "chat.completion", "created": created, "model": model_name,
-            "choices": choices, "usage": usage_json(&total),
+            "choices": choices, "usage": usage_json(&total, report_loops),
         }))
-        .into_response());
+        .into_response()
+        .pipe_loops(report_loops));
     }
 
     let mut total = Usage::default();
@@ -801,9 +826,10 @@ pub async fn chat_completions(
     Ok(Json(json!({
         "id": id, "object": "chat.completion", "created": created, "model": model_name,
         "choices": [{"index": 0, "message": msg, "finish_reason": t.finish, "logprobs": logprobs}],
-        "usage": usage_json(&total),
+        "usage": usage_json(&total, report_loops),
     }))
-    .into_response())
+    .into_response()
+    .pipe_loops(report_loops))
 }
 
 async fn append_tool_round(messages: &mut Vec<Value>, turn: &Turn, server: &ServerTools, st: &AppState) {
@@ -833,9 +859,13 @@ fn add_usage(total: &mut Usage, u: &Usage) {
     total.cached_tokens += u.cached_tokens;
 }
 
-fn usage_json(u: &Usage) -> Value {
-    json!({"prompt_tokens": u.prompt_tokens, "completion_tokens": u.completion_tokens, "total_tokens": u.total_tokens,
-           "prompt_tokens_details": {"cached_tokens": u.cached_tokens}})
+fn usage_json(u: &Usage, loops: Option<u32>) -> Value {
+    let mut v = json!({"prompt_tokens": u.prompt_tokens, "completion_tokens": u.completion_tokens, "total_tokens": u.total_tokens,
+           "prompt_tokens_details": {"cached_tokens": u.cached_tokens}});
+    if let Some(k) = loops {
+        v["loops"] = json!(k);
+    }
+    v
 }
 
 fn sse(rx: mpsc::UnboundedReceiver<Value>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
@@ -868,7 +898,7 @@ pub async fn completions(
     Extension(auth): Extension<TenantAuth>,
     Json(req): Json<CompletionRequest>,
 ) -> Result<Response, ApiError> {
-    let model = st.model(req.model.as_deref())?;
+    let (model, alias_loops) = st.model_routed(req.model.as_deref())?;
     if !auth.can_use_model(&model.name) {
         return Err(ApiError::forbidden(
             "model_access_denied",
@@ -892,7 +922,8 @@ pub async fn completions(
         Some(rf) => GrammarConstraint::from_response_format(rf).map_err(|e| ApiError::bad_request(e.to_string()))?,
         None => None,
     };
-    let loops = resolve_loops(req.rest.loops, st.default_loops)?;
+    let loops = resolve_loops_routed(req.rest.loops, req.rest.vllm_xargs.as_ref(), alias_loops, st.default_loops)?;
+    let report_loops = effective_loops(&model, loops);
     let params = sampling(&req.rest)?;
     let cap = st.config.limits.max_tokens_cap as usize;
     let max_tokens = req
@@ -937,7 +968,7 @@ pub async fn completions(
                         st2.record_tokens(&tname, u.total_tokens as u64);
                         let _ = tx.send(chunk("", Some(r)));
                         if include_usage {
-                            let _ = tx.send(json!({"id": id, "object": "text_completion", "created": created, "model": name, "choices": [], "usage": usage_json(&u)}));
+                            let _ = tx.send(json!({"id": id, "object": "text_completion", "created": created, "model": name, "choices": [], "usage": usage_json(&u, report_loops)}));
                         }
                     }
                     Out::Error(e) => {
@@ -947,7 +978,7 @@ pub async fn completions(
                 }
             }
         });
-        return Ok(sse(out).into_response());
+        return Ok(with_loops_header(sse(out).into_response(), report_loops));
     }
     let mut text = String::new();
     let mut usage = Usage::default();
@@ -965,8 +996,9 @@ pub async fn completions(
     }
     st.record_tokens(&tenant.0, usage.total_tokens as u64);
     Ok(Json(json!({"id": id, "object": "text_completion", "created": created, "model": model.name,
-                   "choices": [{"index": 0, "text": text, "finish_reason": finish, "logprobs": null}], "usage": usage_json(&usage)}))
-    .into_response())
+                   "choices": [{"index": 0, "text": text, "finish_reason": finish, "logprobs": null}], "usage": usage_json(&usage, report_loops)}))
+    .into_response()
+    .pipe_loops(report_loops))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1115,6 +1147,8 @@ pub struct ResponsesRequest {
     pub text: Option<Value>,
     /// Recurrent loop count for looped models (integer 1..=4); omitted = server default.
     pub loops: Option<u32>,
+    /// vLLM `extra_body` form: `{"num_loops": K}` (lower priority than `loops`).
+    pub vllm_xargs: Option<Map<String, Value>>,
 }
 
 /// Validate a request's `loops` (1..=4) and apply the server default when absent.
@@ -1128,6 +1162,55 @@ pub(crate) fn resolve_loops(req: Option<u32>, server_default: Option<u32>) -> Re
     Ok(req.or(server_default))
 }
 
+/// Parse vLLM's `vllm_xargs.num_loops` (integer, or a numeric string as vLLM's xargs allow).
+fn xargs_loops(x: Option<&Map<String, Value>>) -> Result<Option<u32>, ApiError> {
+    let Some(v) = x.and_then(|m| m.get("num_loops")) else { return Ok(None) };
+    let k = match v {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    };
+    match k {
+        Some(k) if (1..=4).contains(&k) => Ok(Some(k as u32)),
+        _ => Err(ApiError::bad_request("vllm_xargs.num_loops must be an integer between 1 and 4")),
+    }
+}
+
+/// Effective K for a request, in priority order: the `loops` field, `vllm_xargs.num_loops`, the model-name
+/// alias (`<model>:k2`), the server default. `None` = the backend's model default.
+pub(crate) fn resolve_loops_routed(
+    req: Option<u32>,
+    xargs: Option<&Map<String, Value>>,
+    alias: Option<u32>,
+    server_default: Option<u32>,
+) -> Result<Option<u32>, ApiError> {
+    let x = xargs_loops(xargs)?;
+    resolve_loops(req.or(x).or(alias), server_default)
+}
+
+/// K reported to the client: only for looped models; falls back to the model's full depth (4).
+pub(crate) fn effective_loops(model: &ModelRuntime, loops: Option<u32>) -> Option<u32> {
+    model.arch.is_looped().then(|| loops.unwrap_or(4))
+}
+
+/// Attach `x-tuerillm-loops` to a response for looped models.
+fn with_loops_header(mut resp: Response, loops: Option<u32>) -> Response {
+    if let Some(k) = loops {
+        resp.headers_mut().insert("x-tuerillm-loops", axum::http::HeaderValue::from(k));
+    }
+    resp
+}
+
+trait PipeLoops {
+    fn pipe_loops(self, loops: Option<u32>) -> Response;
+}
+
+impl PipeLoops for Response {
+    fn pipe_loops(self, loops: Option<u32>) -> Response {
+        with_loops_header(self, loops)
+    }
+}
+
 /// OpenAI `/v1/responses` compatibility endpoint.
 pub async fn responses(
     State(st): State<Arc<AppState>>,
@@ -1135,7 +1218,7 @@ pub async fn responses(
     Extension(auth): Extension<TenantAuth>,
     Json(req): Json<ResponsesRequest>,
 ) -> Result<Response, ApiError> {
-    let model = st.model(req.model.as_deref())?;
+    let (model, alias_loops) = st.model_routed(req.model.as_deref())?;
     if !auth.can_use_model(&model.name) {
         return Err(ApiError::forbidden("model_access_denied", "API key not authorized for model"));
     }
@@ -1162,7 +1245,8 @@ pub async fn responses(
     };
     let chat_like =
         ChatRequest { model: req.model.clone(), temperature: req.temperature, top_p: req.top_p, ..Default::default() };
-    let loops = resolve_loops(req.loops, st.default_loops)?;
+    let loops = resolve_loops_routed(req.loops, req.vllm_xargs.as_ref(), alias_loops, st.default_loops)?;
+    let report_loops = effective_loops(&model, loops);
     let params = sampling(&chat_like)?;
     let opts = RenderOptions { add_generation_prompt: true, ..Default::default() };
     let prompt = build_prompt(&model, &Value::Array(messages), &opts)?;
@@ -1203,9 +1287,11 @@ pub async fn responses(
             "input_tokens": t.usage.prompt_tokens,
             "output_tokens": t.usage.completion_tokens,
             "total_tokens": t.usage.total_tokens,
+            "loops": report_loops,
         }
     }))
-    .into_response())
+    .into_response()
+    .pipe_loops(report_loops))
 }
 
 fn b64(data: &[u8]) -> String {
@@ -1243,6 +1329,25 @@ mod tests {
         assert_eq!(c.rest.loops, Some(3));
         let r: ResponsesRequest = serde_json::from_str(r#"{"input":"hi","loops":2}"#).unwrap();
         assert_eq!(r.loops, Some(2));
+    }
+
+    #[test]
+    fn loops_alias_and_xargs_parse() {
+        use crate::parse_loops_alias as p;
+        assert_eq!(p("dory:k2"), Some(("dory", 2)));
+        assert_eq!(p("dory@k3"), Some(("dory", 3)));
+        assert_eq!(p("org/dory-4b@loops=4"), Some(("org/dory-4b", 4)));
+        assert_eq!(p("dory:k"), None);
+        assert_eq!(p("dory:latest"), None);
+        assert_eq!(p("dory"), None);
+        let x = |v: Value| v.as_object().cloned();
+        let r = |req, xa: Option<Map<String, Value>>, al, d| resolve_loops_routed(req, xa.as_ref(), al, d);
+        assert_eq!(r(None, x(json!({"num_loops": 2})), Some(3), Some(4)).unwrap(), Some(2));
+        assert_eq!(r(Some(1), x(json!({"num_loops": 2})), Some(3), Some(4)).unwrap(), Some(1));
+        assert_eq!(r(None, None, Some(3), Some(4)).unwrap(), Some(3));
+        assert_eq!(r(None, x(json!({"other": 1})), None, Some(4)).unwrap(), Some(4));
+        assert!(r(None, x(json!({"num_loops": 5})), None, None).is_err());
+        assert!(r(None, x(json!({"num_loops": 1.5})), None, None).is_err());
     }
 
     #[test]
