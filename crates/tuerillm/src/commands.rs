@@ -1004,7 +1004,7 @@ fn hf_chat_model_dir(m: &ModelEntry) -> Option<PathBuf> {
         return None;
     }
     let cfg: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
-    matches!(cfg.get("model_type")?.as_str()?, "nemotron_h" | "dory2").then_some(dir)
+    matches!(cfg.get("model_type")?.as_str()?, "nemotron_h" | "dory2" | "inkling2" | "inkling2_loop").then_some(dir)
 }
 
 /// Runtime for a Hugging Face Nemotron-H safetensors directory (see [`hf_chat_model_dir`]).
@@ -1014,6 +1014,7 @@ fn hf_chat_runtime(c: &Config, m: &ModelEntry, dir: &Path, gpus_all: &[GpuInfo])
     let spec = ModelSpec::from_hf_dir(dir, None)?;
     let cfg_json: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
     let is_dory2 = spec.arch == tllm_core::arch::Arch::Dory2;
+    let is_inkling = matches!(cfg_json.get("model_type").and_then(Value::as_str), Some("inkling2" | "inkling2_loop"));
     let tok = tllm_core::tokenizer::Tokenizer::from_hf_dir(dir)?;
     let grammar_pieces = Arc::new(tok.grammar_pieces());
     let special_mask = Arc::new(tok.special_mask().to_vec());
@@ -1074,6 +1075,24 @@ fn hf_chat_runtime(c: &Config, m: &ModelEntry, dir: &Path, gpus_all: &[GpuInfo])
         tracing::info!("{}: loaded Dory2 from safetensors {}", m.name, dir.display());
         let spec_tok = (if m.spec_tokens > 0 { m.spec_tokens } else { c.engine.spec_tokens }) as usize;
         (Box::new(be), if draft_loops > 0 { spec_tok.max(1) } else { 0 })
+    } else if is_inkling {
+        let cfg = tllm_cuda::inkling::InkConfig::from_hf_json(&cfg_json)?;
+        let be = tllm_cuda::inkling::InklingBackend::load_hf(
+            dir,
+            cfg,
+            tllm_cuda::inkling::InkLoadOpts {
+                ordinal,
+                cc,
+                kv_bytes_budget: 0,
+                kv_cache_dtype,
+                kv_block_size: c.engine.kv_block_size as usize,
+                max_context: context,
+                max_rows,
+            },
+        )
+        .with_context(|| format!("load Inkling-2 safetensors model {}", m.name))?;
+        tracing::info!("{}: loaded Inkling-2 from safetensors {}", m.name, dir.display());
+        (Box::new(be), 0)
     } else {
         let cfg = tllm_cuda::nemotron_h::NhConfig::from_hf_json(&cfg_json)?;
         let be = tllm_cuda::nemotron_h::NemotronHBackend::load_hf(

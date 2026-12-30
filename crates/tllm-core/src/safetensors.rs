@@ -32,6 +32,7 @@ pub enum Dtype {
     I16,
     I8,
     U8,
+    F8E4M3,
     Bool,
 }
 
@@ -47,6 +48,7 @@ impl Dtype {
             "I16" => Dtype::I16,
             "I8" => Dtype::I8,
             "U8" => Dtype::U8,
+            "F8_E4M3" => Dtype::F8E4M3,
             "BOOL" => Dtype::Bool,
             o => bail!("unsupported safetensors dtype {o}"),
         })
@@ -58,7 +60,7 @@ impl Dtype {
             Dtype::F64 | Dtype::I64 => 8,
             Dtype::F32 | Dtype::I32 => 4,
             Dtype::F16 | Dtype::BF16 | Dtype::I16 => 2,
-            Dtype::I8 | Dtype::U8 | Dtype::Bool => 1,
+            Dtype::I8 | Dtype::U8 | Dtype::F8E4M3 | Dtype::Bool => 1,
         }
     }
 }
@@ -254,6 +256,11 @@ impl SafeTensorsBundle {
                     *o = half::bf16::from_le_bytes(*c).to_f32();
                 }
             }
+            Dtype::F8E4M3 => {
+                for (&b, o) in tv.data.iter().zip(&mut out) {
+                    *o = f8e4m3_to_f32(b);
+                }
+            }
             Dtype::F64 => {
                 for (c, o) in tv.data.as_chunks::<8>().0.iter().zip(&mut out) {
                     *o = f64::from_le_bytes(*c) as f32;
@@ -289,6 +296,21 @@ fn collect_safetensor_files(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
     }
     files.sort();
     Ok(files)
+}
+
+/// Convert IEEE/OCP FP8 E4M3fn byte (finite + NaN at 0x7F/0xFF) to f32.
+#[inline]
+pub fn f8e4m3_to_f32(b: u8) -> f32 {
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = ((b >> 3) & 0x0f) as i32;
+    let mant = (b & 0x07) as f32;
+    if exp == 0 {
+        sign * (mant * 0.125) * 2.0f32.powi(-6)
+    } else if exp == 15 && mant == 7.0 {
+        f32::NAN
+    } else {
+        sign * (1.0 + mant * 0.125) * 2.0f32.powi(exp - 7)
+    }
 }
 
 #[cfg(test)]

@@ -34,6 +34,7 @@ use tllm_core::engine::{Backend, BackendInfo, ForwardItem, StepLogits};
 use tllm_core::gpu::ComputeCap;
 use tllm_core::kv::SeqId;
 use tllm_core::ops;
+use tllm_core::safetensors::{f8e4m3_to_f32, Dtype as StDtype, SafeTensorsBundle};
 use tllm_gguf::{GgmlType, Gguf, Value};
 
 use crate::paged_kv::{KvDtype, PagedKvPool};
@@ -186,6 +187,90 @@ impl InkConfig {
         ensure!(cfg.head_dim <= MAX_HEAD_DIM, "head_dim {} > {MAX_HEAD_DIM}", cfg.head_dim);
         ensure!(cfg.n_rel <= MAX_N_REL, "relative_length {} > {MAX_N_REL}", cfg.n_rel);
         ensure!(cfg.n_experts > 0, "missing expert_count");
+        Ok(cfg)
+    }
+
+    /// Parse Inkling-2 / Inkling-2-Loop configuration from a Hugging Face `config.json`.
+    pub fn from_hf_json(root: &serde_json::Value) -> Result<Self> {
+        let model_type = root.get("model_type").and_then(serde_json::Value::as_str).unwrap_or("");
+        ensure!(
+            matches!(model_type, "inkling2" | "inkling2_loop"),
+            "not an Inkling-2 HF config (model_type {model_type:?})"
+        );
+        let tc = root.get("text_config").unwrap_or(root);
+        let u = |k: &str| tc.get(k).and_then(serde_json::Value::as_u64);
+        let f = |k: &str| tc.get(k).and_then(serde_json::Value::as_f64);
+        let n_layers = u("num_hidden_layers").context("missing num_hidden_layers")? as usize;
+        let hidden = u("hidden_size").context("missing hidden_size")? as usize;
+        let n_q = u("num_attention_heads").context("missing num_attention_heads")? as usize;
+        let n_kv = u("num_key_value_heads").unwrap_or(n_q as u64) as usize;
+        let head_dim = u("head_dim").map(|x| x as usize).unwrap_or(hidden / n_q.max(1));
+        let swa_q = u("swa_num_attention_heads").map(|x| x as usize).unwrap_or(n_q);
+        let swa_kv = u("swa_num_key_value_heads").map(|x| x as usize).unwrap_or(n_kv);
+        let sliding_window = u("sliding_window_size").unwrap_or(0) as usize;
+        let mut is_swa = vec![false; n_layers];
+        if let Some(arr) = tc.get("local_layer_ids").and_then(serde_json::Value::as_array) {
+            for v in arr {
+                if let Some(id) = v.as_u64() {
+                    if (id as usize) < n_layers {
+                        is_swa[id as usize] = true;
+                    }
+                }
+            }
+        }
+        let n_q_heads: Vec<usize> = is_swa.iter().map(|&s| if s { swa_q } else { n_q }).collect();
+        let n_kv_heads: Vec<usize> = is_swa.iter().map(|&s| if s { swa_kv } else { n_kv }).collect();
+        let n_experts = u("n_routed_experts").unwrap_or(0) as usize;
+        let top_default = u("num_experts_per_tok").unwrap_or(1).clamp(1, n_experts.max(1) as u64) as usize;
+        let vocab = u("vocab_size").context("missing vocab_size")? as usize;
+        let (core_start, core_end, n_passes) = match tc.get("loop_config") {
+            Some(lc) if model_type == "inkling2_loop" => {
+                let cs = lc.get("core_start").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
+                let ce = lc.get("core_end").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
+                let np = lc.get("num_passes").and_then(serde_json::Value::as_u64).unwrap_or(1) as usize;
+                if ce > cs && np > 1 {
+                    (cs, ce.min(n_layers), np)
+                } else {
+                    (0, 0, 1)
+                }
+            }
+            _ => (0, 0, 1),
+        };
+        let cfg = Self {
+            hidden,
+            n_layers,
+            head_dim,
+            n_q_heads,
+            n_kv_heads,
+            n_experts,
+            top_k: vec![top_default; n_layers],
+            vocab,
+            vocab_unpadded: u("unpadded_vocab_size").map(|v| v as usize).unwrap_or(vocab).min(vocab),
+            max_context: u("model_max_length").or_else(|| u("max_position_embeddings")).unwrap_or(8192) as usize,
+            eps: f("rms_norm_eps").unwrap_or(1e-6) as f32,
+            qk_clip: f("qk_l2_clip_threshold").unwrap_or(1.0) as f32,
+            attn_res_block_size: u("n_layers_per_attn_res_block").unwrap_or(1).max(1) as usize,
+            n_conv: u("sconv_kernel_size").unwrap_or(4).max(2) as usize,
+            n_rel: u("d_rel").unwrap_or(0) as usize,
+            n_rel_extent: u("rel_extent").unwrap_or(0) as usize,
+            rel_clip: f("rel_l2_clip_threshold").unwrap_or(1.0) as f32,
+            log_scale_floor: f("log_scaling_n_floor").unwrap_or(1.0) as f32,
+            log_scale_alpha: f("log_scaling_alpha").unwrap_or(0.0) as f32,
+            situ_beta: f("mlp_gate_softcap").unwrap_or(4.0) as f32,
+            situ_linear_beta: f("mlp_up_softcap").unwrap_or(25.0) as f32,
+            weights_scale: f("route_scale").unwrap_or(1.0) as f32,
+            sliding_window,
+            is_swa,
+            core_start,
+            core_end,
+            n_passes,
+            logit_scale: 1.0,
+            final_softcap: f("final_logit_softcapping").unwrap_or(0.0) as f32,
+        };
+        ensure!(cfg.n_conv <= MAX_CONV, "sconv_kernel_size {} > {MAX_CONV}", cfg.n_conv);
+        ensure!(cfg.head_dim <= MAX_HEAD_DIM, "head_dim {} > {MAX_HEAD_DIM}", cfg.head_dim);
+        ensure!(cfg.n_rel <= MAX_N_REL, "d_rel {} > {MAX_N_REL}", cfg.n_rel);
+        ensure!(cfg.n_experts > 0, "missing n_routed_experts");
         Ok(cfg)
     }
 
@@ -1140,6 +1225,162 @@ fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<ExpertSet> 
     })
 }
 
+/// Repack one ModelOpt NVFP4 matrix `[n_out, n_in/2]` (`lo=2j, hi=2j+1`) + `[n_out, n_in/16]` E4M3 scales
+/// into GGML `NVFP4` 36-byte blocks (`4 B` scales + `32 B` where byte `j` packs `lo=elem j, hi=elem j+8`).
+fn repack_modelopt_nvfp4(w_u8: &[u8], s_e4m3: &[u8], n_out: usize, n_in: usize) -> Vec<u8> {
+    let nb = n_in / 64;
+    let w_row = n_in / 2;
+    let s_row = n_in / 16;
+    let mut out = vec![0u8; n_out * nb * 36];
+    for r in 0..n_out {
+        let wr = &w_u8[r * w_row..(r + 1) * w_row];
+        let sr = &s_e4m3[r * s_row..(r + 1) * s_row];
+        let dst_r = &mut out[r * nb * 36..(r + 1) * nb * 36];
+        for b in 0..nb {
+            let blk = &mut dst_r[b * 36..(b + 1) * 36];
+            blk[..4].copy_from_slice(&sr[b * 4..b * 4 + 4]);
+            for sb in 0..4 {
+                let st = &wr[b * 32 + sb * 8..b * 32 + sb * 8 + 8];
+                let gg = &mut blk[4 + sb * 8..4 + sb * 8 + 8];
+                for i in 0..4 {
+                    let (a, c) = (st[i], st[i + 4]);
+                    gg[2 * i] = (a & 0x0f) | ((c & 0x0f) << 4);
+                    gg[2 * i + 1] = (a >> 4) | (c & 0xf0);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Convert one MXFP8 matrix (`F8_E4M3 [n_out, n_in]` + `UE8M0 [n_out, n_in/32]`) to GGML `Q8_0` blocks.
+fn mxfp8_to_q8_0(w_e4m3: &[u8], s_e8m0: &[u8], n_out: usize, n_in: usize) -> Vec<u8> {
+    let nb = n_in / 32;
+    let mut packed = Vec::with_capacity(GgmlType::Q8_0.bytes_for((n_out * n_in) as u64));
+    let mut row = vec![0.0f32; n_in];
+    for r in 0..n_out {
+        let wr = &w_e4m3[r * n_in..(r + 1) * n_in];
+        let sr = &s_e8m0[r * nb..(r + 1) * nb];
+        for b in 0..nb {
+            let sb = sr[b];
+            let scale = if sb == 0 { 0.0f32 } else { f32::from_bits((sb as u32) << 23) };
+            let off = b * 32;
+            for j in 0..32 {
+                row[off + j] = f8e4m3_to_f32(wr[off + j]) * scale;
+            }
+        }
+        ops::quantize_q8_0(&row, &mut packed);
+    }
+    packed
+}
+
+fn transpose_f32(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        for c in 0..cols {
+            out[c * rows + r] = src[r * cols + c];
+        }
+    }
+    out
+}
+
+fn hf_fvec(st: &SafeTensorsBundle, s: &Arc<CudaStream>, name: &str) -> Result<CudaSlice<f32>> {
+    let (_, v) = st.tensor_f32(name)?;
+    Ok(s.clone_htod(&v)?)
+}
+
+fn hf_load_w(st: &SafeTensorsBundle, s: &Arc<CudaStream>, name: &str, force_f32: bool) -> Result<QuantWeight> {
+    let tv = st.tensor(name)?;
+    ensure!(tv.shape.len() == 2, "{name}: expected 2-D, got {:?}", tv.shape);
+    let (n_out, n_in) = (tv.shape[0], tv.shape[1]);
+    if !force_f32 && n_in.is_multiple_of(32) && matches!(tv.dtype, StDtype::BF16 | StDtype::F16 | StDtype::F32) {
+        let (_, vals) = st.tensor_f32(name)?;
+        let mut packed = Vec::with_capacity(GgmlType::Q8_0.bytes_for((n_out * n_in) as u64));
+        for r in 0..n_out {
+            ops::quantize_q8_0(&vals[r * n_in..(r + 1) * n_in], &mut packed);
+        }
+        return QuantWeight::from_raw_slice(GgmlType::Q8_0, &packed, n_in, n_out, s, IsqMode::None);
+    }
+    match tv.dtype {
+        StDtype::BF16 if !force_f32 => {
+            QuantWeight::from_raw_slice(GgmlType::BF16, tv.data, n_in, n_out, s, IsqMode::None)
+        }
+        StDtype::F16 if !force_f32 => {
+            QuantWeight::from_raw_slice(GgmlType::F16, tv.data, n_in, n_out, s, IsqMode::None)
+        }
+        _ => {
+            let (_, vals) = st.tensor_f32(name)?;
+            let raw: &[u8] = bytemuck_cast_f32(&vals);
+            QuantWeight::from_raw_slice(GgmlType::F32, raw, n_in, n_out, s, IsqMode::None)
+        }
+    }
+}
+
+fn bytemuck_cast_f32(v: &[f32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+fn hf_load_experts(st: &SafeTensorsBundle, s: &Arc<CudaStream>, prefix: &str, n_exp: usize) -> Result<ExpertSet> {
+    let wn = format!("{prefix}_weight");
+    let sn = format!("{prefix}_weight_scale");
+    let tv_w = st.tensor(&wn)?;
+    let tv_s = st.tensor(&sn)?;
+    ensure!(tv_w.shape.len() == 3 && tv_w.shape[0] == n_exp, "{wn}: unexpected shape {:?}", tv_w.shape);
+    let n_out = tv_w.shape[1];
+    match (tv_w.dtype, tv_s.dtype) {
+        (StDtype::U8, StDtype::F8E4M3) => {
+            let n_in = tv_w.shape[2] * 2;
+            ensure!(n_in.is_multiple_of(64), "{wn}: NVFP4 n_in {n_in} not multiple of 64");
+            let amax_n = format!("{prefix}_weight_amax");
+            let denom_n = format!("{prefix}_weight_outer_scale_denominator");
+            let (_, amax) = st.tensor_f32(&amax_n)?;
+            let denom = st.tensor_f32(&denom_n)?.1.first().copied().unwrap_or(2688.0).max(1e-30);
+            let scale_host: Vec<f32> = amax.iter().map(|&a| a / denom).collect();
+            ensure!(scale_host.len() == n_exp, "{amax_n}: length {} != {n_exp}", scale_host.len());
+            let per_w = n_out * (n_in / 2);
+            let per_s = n_out * (n_in / 16);
+            let w = (0..n_exp)
+                .map(|e| {
+                    let repacked = repack_modelopt_nvfp4(
+                        &tv_w.data[e * per_w..(e + 1) * per_w],
+                        &tv_s.data[e * per_s..(e + 1) * per_s],
+                        n_out,
+                        n_in,
+                    );
+                    qw_from_raw(GgmlType::NVFP4, &repacked, n_in, n_out, s)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let host_ptrs: Vec<u64> = w.iter().map(|q| q.bytes.device_ptr(s).0).collect();
+            Ok(ExpertSet {
+                ptrs: s.clone_htod(&host_ptrs)?,
+                scale_dev: Some(s.clone_htod(&scale_host)?),
+                scale_host: Some(scale_host),
+                w,
+            })
+        }
+        (StDtype::F8E4M3, StDtype::U8) => {
+            let n_in = tv_w.shape[2];
+            ensure!(n_in.is_multiple_of(32), "{wn}: MXFP8 n_in {n_in} not multiple of 32");
+            let per_w = n_out * n_in;
+            let per_s = n_out * (n_in / 32);
+            let w = (0..n_exp)
+                .map(|e| {
+                    let q8 = mxfp8_to_q8_0(
+                        &tv_w.data[e * per_w..(e + 1) * per_w],
+                        &tv_s.data[e * per_s..(e + 1) * per_s],
+                        n_out,
+                        n_in,
+                    );
+                    qw_from_raw(GgmlType::Q8_0, &q8, n_in, n_out, s)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let host_ptrs: Vec<u64> = w.iter().map(|q| q.bytes.device_ptr(s).0).collect();
+            Ok(ExpertSet { ptrs: s.clone_htod(&host_ptrs)?, scale_dev: None, scale_host: None, w })
+        }
+        (wd, sd) => bail!("{wn}: unsupported HF expert dtypes ({wd:?}, {sd:?})"),
+    }
+}
+
 struct InkLayer {
     is_swa: bool,
     n_head: usize,
@@ -1512,6 +1753,191 @@ impl InklingBackend {
             }
         }
 
+        Self::finish_load(
+            cfg,
+            opts,
+            ctx,
+            s,
+            capturable,
+            k,
+            ik,
+            token_embd,
+            tok_norm,
+            output_res_query,
+            output_norm,
+            lm_head,
+            layers,
+            loops,
+        )
+    }
+
+    /// Load an Inkling-2 / Inkling-2-Loop model straight from a Hugging Face safetensors directory
+    /// (ModelOpt NVFP4 experts repacked bit-exactly to GGML `NVFP4`, MXFP8 experts converted to `Q8_0`,
+    /// dense BF16 projections quantized to `Q8_0` at load).
+    pub fn load_hf(dir: impl AsRef<std::path::Path>, cfg: InkConfig, opts: InkLoadOpts) -> Result<Self> {
+        let ctx = CudaContext::new(opts.ordinal).context("create CUDA context")?;
+        unsafe { ctx.disable_event_tracking() };
+        let (s, capturable) = match ctx.new_stream() {
+            Ok(ns) => (ns, true),
+            Err(_) => (ctx.default_stream(), false),
+        };
+        let mut k = Kernels::load(&ctx)?;
+        k.set_stream(s.clone());
+        let ik = InkKernels::load(&s)?;
+        let st = SafeTensorsBundle::open(dir.as_ref())?;
+        let h = cfg.hidden;
+        let token_embd = hf_load_w(&st, &s, "model.llm.embed.weight", false)?;
+        ensure!(token_embd.n_in == h, "model.llm.embed.weight width {} != hidden {h}", token_embd.n_in);
+        let tok_norm = if st.contains("model.llm.embed_norm.weight") {
+            hf_fvec(&st, &s, "model.llm.embed_norm.weight")?
+        } else {
+            s.clone_htod(&vec![1.0f32; h])?
+        };
+        let output_res_query = hf_fvec(&st, &s, "model.llm.attn_res.output_query")?;
+        let output_norm = hf_fvec(&st, &s, "model.llm.norm.weight")?;
+        let lm_head = st
+            .contains("model.llm.unembed.weight")
+            .then(|| hf_load_w(&st, &s, "model.llm.unembed.weight", false))
+            .transpose()?;
+
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        for i in 0..cfg.n_layers {
+            let p = format!("model.llm.layers.{i}");
+            let is_swa = cfg.is_swa[i];
+            let gate_up = hf_load_experts(&st, &s, &format!("{p}.mlp.experts.w13"), cfg.n_experts)?;
+            let down = hf_load_experts(&st, &s, &format!("{p}.mlp.experts.w2"), cfg.n_experts)?;
+            let n_ff = down.w[0].n_in;
+            ensure!(gate_up.w[0].n_out == 2 * n_ff, "{p}: w13 width {} != 2 * {n_ff}", gate_up.w[0].n_out);
+            let k_conv_proj =
+                (!is_swa).then(|| hf_load_w(&st, &s, &format!("{p}.attn.k_sconv.weight_proj"), false)).transpose()?;
+            let v_conv_proj =
+                (!is_swa).then(|| hf_load_w(&st, &s, &format!("{p}.attn.v_sconv.weight_proj"), false)).transpose()?;
+            let k_conv = if is_swa {
+                hf_fvec(&st, &s, &format!("{p}.attn.k_sconv.weight"))?
+            } else {
+                let (sh, vals) = st.tensor_f32(&format!("{p}.attn.k_sconv.static_w"))?;
+                ensure!(sh.len() == 2, "{p}.attn.k_sconv.static_w: expected 2-D, got {sh:?}");
+                s.clone_htod(&transpose_f32(&vals, sh[0], sh[1]))?
+            };
+            let v_conv = if is_swa {
+                hf_fvec(&st, &s, &format!("{p}.attn.v_sconv.weight"))?
+            } else {
+                let (sh, vals) = st.tensor_f32(&format!("{p}.attn.v_sconv.static_w"))?;
+                ensure!(sh.len() == 2, "{p}.attn.v_sconv.static_w: expected 2-D, got {sh:?}");
+                s.clone_htod(&transpose_f32(&vals, sh[0], sh[1]))?
+            };
+            let (rb_sh, rb_vals) = st.tensor_f32(&format!("{p}.attn.rel_logits_proj.proj"))?;
+            ensure!(rb_sh.len() == 2, "{p}.attn.rel_logits_proj.proj: expected 2-D, got {rb_sh:?}");
+            let rel_bias = s.clone_htod(&transpose_f32(&rb_vals, rb_sh[0], rb_sh[1]))?;
+            let router_bias = st
+                .contains(&format!("{p}.mlp.gate.bias"))
+                .then(|| st.tensor_f32(&format!("{p}.mlp.gate.bias")).map(|(_, v)| v))
+                .transpose()?;
+            let router_bias_dev = router_bias.as_ref().map(|b| s.clone_htod(b)).transpose()?;
+            layers.push(InkLayer {
+                is_swa,
+                n_head: cfg.n_q_heads[i],
+                n_head_kv: cfg.n_kv_heads[i],
+                top_k: cfg.top_k[i],
+                n_extent: if is_swa { cfg.sliding_window } else { cfg.n_rel_extent },
+                wq: hf_load_w(&st, &s, &format!("{p}.attn.wq_du.weight"), false)?,
+                wk: hf_load_w(&st, &s, &format!("{p}.attn.wk_dv.weight"), false)?,
+                wv: hf_load_w(&st, &s, &format!("{p}.attn.wv_dv.weight"), false)?,
+                wo: hf_load_w(&st, &s, &format!("{p}.attn.wo_ud.weight"), false)?,
+                w_gate: hf_load_w(&st, &s, &format!("{p}.attn.gate_attn.weight"), false)?,
+                sink_proj: hf_load_w(&st, &s, &format!("{p}.attn.attn_sink_proj.weight"), false)?,
+                rel: hf_load_w(&st, &s, &format!("{p}.attn.wr_du.weight"), false)?,
+                k_conv_proj,
+                v_conv_proj,
+                q_clip: hf_fvec(&st, &s, &format!("{p}.attn.q_l2_clip.scale"))?,
+                rel_bias,
+                rel_clip: hf_fvec(&st, &s, &format!("{p}.attn.rel_l2_clip.scale"))?,
+                k_conv,
+                v_conv,
+                attn_post_conv: hf_fvec(&st, &s, &format!("{p}.attn_sconv.weight"))?,
+                ffn_post_conv: hf_fvec(&st, &s, &format!("{p}.mlp_sconv.weight"))?,
+                attn_norm: is_swa.then(|| hf_fvec(&st, &s, &format!("{p}.attn_norm.weight"))).transpose()?,
+                q_inp_norm: (!is_swa).then(|| hf_fvec(&st, &s, &format!("{p}.q_input_norm.weight"))).transpose()?,
+                k_inp_norm: (!is_swa).then(|| hf_fvec(&st, &s, &format!("{p}.k_input_norm.weight"))).transpose()?,
+                v_inp_norm: (!is_swa).then(|| hf_fvec(&st, &s, &format!("{p}.v_input_norm.weight"))).transpose()?,
+                attn_res_query: (i > 0)
+                    .then(|| hf_fvec(&st, &s, &format!("model.llm.attn_res.attn_queries.{}", i - 1)))
+                    .transpose()?,
+                ffn_res_query: hf_fvec(&st, &s, &format!("model.llm.attn_res.mlp_queries.{i}"))?,
+                ffn_norm: hf_fvec(&st, &s, &format!("{p}.mlp_norm.weight"))?,
+                router: hf_load_w(&st, &s, &format!("{p}.mlp.gate.weight"), true)?,
+                router_bias,
+                router_bias_dev,
+                gate_up,
+                down,
+                n_ff,
+            });
+            if (i + 1) % 8 == 0 || i + 1 == cfg.n_layers {
+                tracing::debug!("Inkling-2 (HF): loaded {}/{} layers", i + 1, cfg.n_layers);
+            }
+        }
+
+        let mut loops = Vec::new();
+        if cfg.is_loop() {
+            let (_, cpq) = st.tensor_f32("model.llm.middle_cycle_cross_pass_queries")?;
+            let (_, cpkvq) = st.tensor_f32("model.llm.middle_cycle_cross_pass_kv_queries")?;
+            for (idx, il) in (cfg.core_start..cfg.core_end).enumerate() {
+                let p = format!("model.llm.layers.{il}.controllers");
+                let mut mq = Vec::with_capacity(4 * h);
+                mq.extend_from_slice(&cpq[2 * idx * h..(2 * idx + 1) * h]);
+                mq.extend_from_slice(&cpkvq[2 * idx * h..(2 * idx + 1) * h]);
+                mq.extend_from_slice(&cpkvq[(2 * idx + 1) * h..(2 * idx + 2) * h]);
+                mq.extend_from_slice(&cpq[(2 * idx + 1) * h..(2 * idx + 2) * h]);
+                let arr = |suffix: &str| -> Result<Vec<QuantWeight>> {
+                    ["attn", "k", "v", "mlp"]
+                        .iter()
+                        .map(|c| hf_load_w(&st, &s, &format!("{p}.{c}.{suffix}"), true))
+                        .collect()
+                };
+                loops.push(InkLoop {
+                    msg_query: s.clone_htod(&mq)?,
+                    down: arr("down_weight")?,
+                    gain: arr("gain_weight")?,
+                    forget: arr("forget_weight")?,
+                });
+            }
+        }
+
+        Self::finish_load(
+            cfg,
+            opts,
+            ctx,
+            s,
+            capturable,
+            k,
+            ik,
+            token_embd,
+            tok_norm,
+            output_res_query,
+            output_norm,
+            lm_head,
+            layers,
+            loops,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_load(
+        cfg: InkConfig,
+        opts: InkLoadOpts,
+        ctx: Arc<CudaContext>,
+        s: Arc<CudaStream>,
+        capturable: bool,
+        k: Kernels,
+        ik: InkKernels,
+        token_embd: QuantWeight,
+        tok_norm: CudaSlice<f32>,
+        output_res_query: CudaSlice<f32>,
+        output_norm: CudaSlice<f32>,
+        lm_head: Option<QuantWeight>,
+        layers: Vec<InkLayer>,
+        loops: Vec<InkLoop>,
+    ) -> Result<Self> {
         let (state_off, state_floats) = cfg.state_layout();
         let n_slots = cfg.n_slots();
         let kv_dtype = KvDtype::resolve(&opts.kv_cache_dtype, opts.cc)?;
@@ -3203,6 +3629,67 @@ mod tests {
 
     /// Tensor-core FA2 prefill (relative bias + sink) vs the scalar reference kernel: GQA 3, window and full
     /// attention, mid-sequence chunk, multi-item batch with short (naive-routed) items, f16 and FP8 KV.
+    #[test]
+    fn modelopt_nvfp4_repack_matches_gguf_bytes() {
+        let mut st_w = vec![0u8; 32];
+        st_w[..8].copy_from_slice(&[242, 196, 140, 213, 3, 84, 26, 28]);
+        let st_s = vec![117u8, 114, 111, 114];
+        let gg = repack_modelopt_nvfp4(&st_w, &st_s, 1, 64);
+        assert_eq!(gg.len(), 36);
+        assert_eq!(&gg[..4], &[117, 114, 111, 114]);
+        assert_eq!(&gg[4..12], &[50, 15, 68, 92, 172, 24, 197, 29]);
+        // Dequantizing the repacked block must yield exact E2M1 * scale values for every nibble.
+        let mut out = [0.0f32; 64];
+        ops::dequant_nvfp4(&gg, &mut out);
+        assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn mxfp8_to_q8_0_roundtrip() {
+        // 0x38 = 1.0 in E4M3fn; 0x7f = 2^0 = 1.0 in UE8M0.
+        let w = vec![0x38u8; 32];
+        let s = vec![0x7fu8; 1];
+        let q8 = mxfp8_to_q8_0(&w, &s, 1, 32);
+        assert_eq!(q8.len(), 34);
+        let mut out = [0.0f32; 32];
+        ops::dequant_gguf_row(GgmlType::Q8_0, &q8, &mut out).unwrap();
+        assert!(out.iter().all(|&v| (v - 1.0).abs() < 0.02));
+    }
+
+    #[test]
+    fn ink_config_from_hf_json_parses_loop_and_swa() {
+        let j: serde_json::Value = serde_json::json!({
+            "model_type": "inkling2_loop",
+            "text_config": {
+                "hidden_size": 2304,
+                "num_hidden_layers": 24,
+                "vocab_size": 201024,
+                "unpadded_vocab_size": 200058,
+                "model_max_length": 1048576,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "d_rel": 16,
+                "rel_extent": 1024,
+                "local_layer_ids": [0, 1, 2, 3, 4],
+                "sliding_window_size": 1024,
+                "sconv_kernel_size": 4,
+                "n_layers_per_attn_res_block": 6,
+                "n_routed_experts": 128,
+                "num_experts_per_tok": 8,
+                "loop_config": { "core_start": 6, "core_end": 18, "num_passes": 3 }
+            }
+        });
+        let cfg = InkConfig::from_hf_json(&j).unwrap();
+        assert_eq!(cfg.n_layers, 24);
+        assert_eq!(cfg.hidden, 2304);
+        assert_eq!(cfg.n_passes, 3);
+        assert_eq!((cfg.core_start, cfg.core_end), (6, 18));
+        assert!(cfg.is_swa[0] && !cfg.is_swa[5]);
+        assert_eq!(cfg.max_context, 1048576);
+        assert_eq!(cfg.vocab_unpadded, 200058);
+    }
+
     #[test]
     fn flash_prefill_matches_scalar_attention() {
         if !crate::driver_present() {

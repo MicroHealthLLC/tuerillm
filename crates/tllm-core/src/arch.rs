@@ -668,14 +668,18 @@ impl ModelSpec {
             kind = ov;
         }
 
-        let u = |k: &str| cfg.get(k).and_then(|v| v.as_u64());
+        let tc = cfg.get("text_config").unwrap_or(&cfg);
+        let u = |k: &str| tc.get(k).or_else(|| cfg.get(k)).and_then(|v| v.as_u64());
         let hidden = u("hidden_size").or_else(|| u("d_model")).unwrap_or(1024) as u32;
         let n_layers = u("num_hidden_layers").or_else(|| u("encoder_layers")).unwrap_or(12) as usize;
         let n_heads = u("num_attention_heads").or_else(|| u("encoder_attention_heads")).unwrap_or(16) as u32;
         let kv_heads = u("num_key_value_heads").unwrap_or(n_heads as u64) as u32;
-        let head_dim = hidden.checked_div(n_heads.max(1)).unwrap_or(64);
+        let head_dim = u("head_dim").unwrap_or_else(|| hidden.checked_div(n_heads.max(1)).unwrap_or(64) as u64) as u32;
         let vocab = u("vocab_size").unwrap_or(32000) as u32;
-        let max_context = u("max_position_embeddings").or_else(|| u("max_source_positions")).unwrap_or(8192);
+        let max_context = u("max_position_embeddings")
+            .or_else(|| u("model_max_length"))
+            .or_else(|| u("max_source_positions"))
+            .unwrap_or(8192);
 
         let layer = Layer {
             mixer: Mixer::Attention {
