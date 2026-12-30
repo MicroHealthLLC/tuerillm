@@ -34,6 +34,7 @@ use crate::shaders::{
 use tllm_core::device_sample::SampleCandidates;
 
 mod dory;
+mod nemh;
 mod ssm;
 
 pub(crate) const PARAM_SLOT: u64 = 256;
@@ -986,6 +987,9 @@ struct Scratch {
     moe_logits: wgpu::Buffer,
     moe_route: wgpu::Buffer,
     moe_jobs: wgpu::Buffer,
+    /// Second (down-bank) job table and the indirect dispatch records of the Nemotron-H expert-grouped path.
+    moe_jobs_dn: wgpu::Buffer,
+    moe_args: wgpu::Buffer,
     moe_fg: wgpu::Buffer,
     moe_fu: wgpu::Buffer,
     moe_fm: wgpu::Buffer,
@@ -1114,6 +1118,13 @@ impl Scratch {
             moe_logits: scratch_buf(device, "moe_logits", moe_sz(m * moe_exp)),
             moe_route: scratch_buf(device, "moe_route", moe_sz(moe_slots * 2)),
             moe_jobs: scratch_buf(device, "moe_jobs", moe_sz(moe_slots * MOE_JOB_STRIDE)),
+            moe_jobs_dn: scratch_buf(device, "moe_jobs_dn", moe_sz(moe_slots * MOE_JOB_STRIDE)),
+            moe_args: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("moe_args"),
+                size: 32,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
             moe_fg: scratch_buf(device, "moe_fg", moe_sz(moe_slots * moe_inter)),
             moe_fu: scratch_buf(device, "moe_fu", moe_sz(moe_slots * moe_inter)),
             moe_fm: scratch_buf(device, "moe_fm", moe_sz(moe_slots * moe_inter)),
@@ -1173,6 +1184,10 @@ pub(crate) struct GpuDecoder {
     pipes: Pipes,
     /// Nemotron-H Mamba-2 / squared-ReLU kernels.
     ssm: ssm::SsmPipes,
+    /// Nemotron-H fusions (add+RMSNorm, fused router+jobs, expert-grouped jobs, relu2/combine fusions).
+    nemh: nemh::NemhPipes,
+    /// Dispatches recorded by the latest forward (tests and `TLLM_WGPU_DEBUG`).
+    pub(crate) last_dispatches: std::sync::atomic::AtomicUsize,
     /// Dory2.0 loop-conditioning / DeltaProduct kernels.
     dory: dory::DoryPipes,
     /// Per-`K` Dory2.0 conditioning tables (layer rows, loop seam rows, `state_update` bias, `softplus(state_alpha)`).
@@ -1296,6 +1311,7 @@ impl GpuDecoder {
         let mut out = HashMap::new();
         self.pipes.names(&mut out);
         self.ssm.names(&mut out);
+        self.nemh.names(&mut out);
         self.dory.names(&mut out);
         base_kernel_names(&accel.pipelines, &mut out);
         out
@@ -1772,6 +1788,7 @@ impl GpuDecoder {
             })));
         let pipes = Pipes::new(device);
         let ssm = ssm::SsmPipes::new(device, &pipes);
+        let nemh = nemh::NemhPipes::new(device);
         let dory = dory::DoryPipes::new(device, &pipes);
         let dory_entry_norm = desc.dory.as_ref().map(|dy| f32_buf(device, "dory_entry_norm", &dy.entry_norm));
         let desc_vocab = desc.vocab;
@@ -1779,6 +1796,8 @@ impl GpuDecoder {
             desc,
             pipes,
             ssm,
+            nemh,
+            last_dispatches: std::sync::atomic::AtomicUsize::new(0),
             dory,
             dory_tabs: HashMap::new(),
             dory_entry_norm,
@@ -2556,6 +2575,41 @@ impl GpuDecoder {
                 )
             };
 
+            // `mul_mat_id` with the group count optionally read from `moe_args` at byte `indirect` (expert-grouped jobs).
+            let nemh_mul_mat_id = |r: &mut Rec,
+                                   bank_name: &str,
+                                   x: &wgpu::Buffer,
+                                   jobs: &wgpu::Buffer,
+                                   out: &wgpu::Buffer,
+                                   n_groups: usize,
+                                   indirect: Option<u64>|
+             -> Result<()> {
+                let Some(at) = indirect else {
+                    return mul_mat_id(r, bank_name, x, jobs, out, n_groups);
+                };
+                let bank = accel.expert_banks.get(bank_name).context("resident expert bank missing")?;
+                let pipe = pl.moe.mul_mat_id_pipeline_for(bank.ty, bank.n_in).context("no mul_mat_id pipeline")?;
+                let (gx, _) = pl.moe.mul_mat_id_groups_for(bank.ty, bank.n_out, bank.n_in, max_wg);
+                let prm = MulMatIdParams {
+                    n_in: bank.n_in as u32,
+                    n_out: bank.n_out as u32,
+                    n_groups: n_groups as u32,
+                    out_tile_x: gx,
+                    exp_stride_bytes: bank.exp_stride_bytes as u32,
+                    w_off: bank.chunks[0].w_off(),
+                    _p2: 0,
+                    _p3: 0,
+                };
+                r.dispatch_indirect(
+                    pipe,
+                    &pl.layout_ro3_rw,
+                    &[x, &bank.chunks[0], jobs, out],
+                    bytemuck::bytes_of(&prm),
+                    &s.moe_args,
+                    at,
+                )
+            };
+
             let dory_cfg = d.dory.as_ref().map(|dy| &dy.cfg);
             let tab = self.dory_tabs.get(&k_loops).unwrap_or(&self.dummy_bias);
             let row_len = dory_cfg.map_or(0, |c| 3 * hidden + c.adapter_rank);
@@ -2601,6 +2655,26 @@ impl GpuDecoder {
                     }
                 }
                 Ok(())
+            };
+            // Nemotron-H graph fusions: every layer is exactly one block (Mamba-2 / attention / MoE), so the
+            // residual add of a block folds into the next block's RMSNorm, and MoE layers use fused routing,
+            // expert-grouped batches and fused epilogues. `TLLM_WGPU_NO_NEMH_FUSE` restores the plain graph.
+            let nemh_model = d.dory.is_none()
+                && std::env::var_os("TLLM_WGPU_NO_NEMH_FUSE").is_none()
+                && d.layers.iter().any(|l| matches!(l.mixer, DecodeMixer::Mamba2 { .. }))
+                && d.layers.iter().zip(&self.layers).all(|(l, lb)| {
+                    matches!(l.mixer, DecodeMixer::None) != matches!(l.ffn, DecodeFfn::None)
+                        && lb.post_attn_norm.is_none()
+                        && lb.post_ffn_norm.is_none()
+                });
+            let nemh_fuse = nemh_model && tap_layers.is_empty();
+            let mut res_pending: Option<&wgpu::Buffer> = None;
+            // Block-input norm: `x += pending; xn = rms(x) * w` when the previous block's add is still owed.
+            let norm_in = |r: &mut Rec, pending: &mut Option<&wgpu::Buffer>, w: &wgpu::Buffer| -> Result<()> {
+                match pending.take() {
+                    Some(o) => self.nemh.add_rms(r, &s.x, o, w, &s.xn, m, hidden, d.eps),
+                    None => rms(r, &s.x, w, &s.xn, m, hidden, d.eps),
+                }
             };
             let mut seg_t0 = std::time::Instant::now();
             for step in &steps {
@@ -2687,7 +2761,7 @@ impl GpuDecoder {
                 let lb = &self.layers[ph];
                 let has_mixer = !matches!(l.mixer, DecodeMixer::None);
                 if has_mixer {
-                    rms(&mut r, &s.x, &lb.attn_norm, &s.xn, m, hidden, d.eps)?;
+                    norm_in(&mut r, &mut res_pending, &lb.attn_norm)?;
                     if let Some(row) = cond {
                         cond_pre(&mut r, row, ph)?;
                     }
@@ -3016,6 +3090,8 @@ impl GpuDecoder {
                 } else if let Some(w) = &lb.post_attn_norm {
                     rms(&mut r, &s.o, w, &s.on, m, hidden, d.post_norm_eps)?;
                     add(&mut r, &s.x, &s.on, m * hidden)?;
+                } else if nemh_fuse {
+                    res_pending = Some(&s.o);
                 } else {
                     add(&mut r, &s.x, &s.o, m * hidden)?;
                 }
@@ -3023,7 +3099,7 @@ impl GpuDecoder {
                 if matches!(l.ffn, DecodeFfn::None) {
                     continue;
                 }
-                rms(&mut r, &s.x, &lb.ffn_norm, &s.xn, m, hidden, d.eps)?;
+                norm_in(&mut r, &mut res_pending, &lb.ffn_norm)?;
                 if let Some(row) = cond {
                     cond_pre(&mut r, row, ph)?;
                 }
@@ -3063,6 +3139,17 @@ impl GpuDecoder {
                         ..
                     } => {
                         let n_slots = m * *top_k;
+                        // Nemotron-H resident MoE layer: fused router + job tables, expert-grouped batches
+                        // (indirect dispatch), shared + routed activation in one pass, fused epilogue.
+                        let nemh_moe = nemh_model
+                            && gate_exps.is_empty()
+                            && self.moe_hot[il] == usize::MAX
+                            && lb.shared_gate.is_none()
+                            && shared.as_ref().is_none_or(|(sg, ..)| sg.is_empty());
+                        let grouped = nemh_moe
+                            && m > 1
+                            && n_slots as u32 <= max_wg
+                            && std::env::var_os("TLLM_WGPU_NO_MOE_GROUPING").is_none();
                         // 1. Router matmul -> [m, n_experts]
                         matmul(&mut r, router, &s.xn, &s.moe_logits, hidden, *n_experts, m)?;
                         // 2. GPU top-k routing -> route_out[m * top_k * 2]
@@ -3077,18 +3164,92 @@ impl GpuDecoder {
                             _p: 0,
                         };
                         let bias_buf = lb.router_bias.as_ref().unwrap_or(&self.dummy_bias);
-                        r.dispatch(
-                            &pl.moe.route,
-                            &pl.layout_ro_ro_rw,
-                            &[&s.moe_logits, bias_buf, &s.moe_route],
-                            bytemuck::bytes_of(&r_prm),
-                            (m as u32, 1, 1),
-                        )?;
+                        if nemh_moe {
+                            self.nemh.route_jobs(
+                                &mut r,
+                                &r_prm,
+                                &s.moe_logits,
+                                bias_buf,
+                                &s.moe_route,
+                                &s.moe_jobs,
+                                &s.moe_jobs_dn,
+                                m,
+                            )?;
+                            if grouped {
+                                let ub = accel.expert_banks.get(up_exps).context("resident expert bank missing")?;
+                                let db = accel.expert_banks.get(down_exps).context("resident expert bank missing")?;
+                                self.nemh.group_jobs(
+                                    &mut r,
+                                    &s.moe_route,
+                                    &s.moe_jobs,
+                                    &s.moe_jobs_dn,
+                                    &s.moe_args,
+                                    n_slots,
+                                    *top_k,
+                                    *n_experts,
+                                    pl.moe.mul_mat_id_groups_for(ub.ty, ub.n_out, ub.n_in, max_wg),
+                                    pl.moe.mul_mat_id_groups_for(db.ty, db.n_out, db.n_in, max_wg),
+                                )?;
+                            }
+                        } else {
+                            r.dispatch(
+                                &pl.moe.route,
+                                &pl.layout_ro_ro_rw,
+                                &[&s.moe_logits, bias_buf, &s.moe_route],
+                                bytemuck::bytes_of(&r_prm),
+                                (m as u32, 1, 1),
+                            )?;
+                        }
                         let hot = self.moe_hot[il];
                         let pipe = if d.gelu { &pl.gelu_mul } else { &pl.silu_mul };
                         // The resident experts' work (gate/up, gated activation, down, weighted
                         // combine into `fo`) and the shared expert.
                         let routed = |r: &mut Rec, with_shared: bool| -> Result<()> {
+                            if nemh_moe {
+                                let sh = shared.as_ref().filter(|_| with_shared);
+                                if let Some((_, su, _, s_inter)) = sh {
+                                    matmul(r, su, &s.xn, &s.fm, hidden, *s_inter, m)?;
+                                }
+                                nemh_mul_mat_id(
+                                    r,
+                                    up_exps,
+                                    &s.xn,
+                                    &s.moe_jobs,
+                                    &s.moe_fm,
+                                    n_slots,
+                                    grouped.then_some(0),
+                                )?;
+                                let act_len = n_slots * *expert_inter;
+                                match sh {
+                                    Some((_, _, _, s_inter)) => {
+                                        self.nemh.relu2_dual(r, &s.fm, m * *s_inter, &s.moe_fm, act_len)?
+                                    }
+                                    None => self.ssm.relu2(r, p, &s.moe_fm, act_len)?,
+                                }
+                                if let Some((_, _, sd, s_inter)) = sh {
+                                    matmul(r, sd, &s.fm, &s.moe_shared_fo, *s_inter, hidden, m)?;
+                                }
+                                nemh_mul_mat_id(
+                                    r,
+                                    down_exps,
+                                    &s.moe_fm,
+                                    &s.moe_jobs_dn,
+                                    &s.moe_fd,
+                                    n_slots,
+                                    grouped.then_some(16),
+                                )?;
+                                return self.nemh.finish(
+                                    r,
+                                    &s.moe_fd,
+                                    &s.moe_route,
+                                    sh.map(|_| &s.moe_shared_fo),
+                                    &self.dummy_bias,
+                                    &s.fo,
+                                    m,
+                                    hidden,
+                                    *top_k,
+                                );
+                            }
                             if hot != 0 {
                                 // 3. Pack gate/up job table on GPU & run single-dispatch MUL_MAT_ID for gate + up
                                 let pj0 =
@@ -3383,8 +3544,21 @@ impl GpuDecoder {
                 if let Some(w) = &lb.post_ffn_norm {
                     rms(&mut r, &s.fo, w, &s.fon, m, hidden, d.post_norm_eps)?;
                     add(&mut r, &s.x, &s.fon, m * hidden)?;
+                } else if nemh_fuse {
+                    res_pending = Some(&s.fo);
                 } else {
                     add(&mut r, &s.x, &s.fo, m * hidden)?;
+                }
+            }
+
+            // The last block's residual add: folded into the output norm when that norm runs on every row.
+            let mut fused_final = false;
+            if let Some(o) = res_pending.take() {
+                if logits_rows > 0 && (all_logits || m == 1) {
+                    self.nemh.add_rms(&mut r, &s.x, o, &self.out_norm, &s.xf, m, hidden, d.eps)?;
+                    fused_final = true;
+                } else {
+                    add(&mut r, &s.x, o, m * hidden)?;
                 }
             }
 
@@ -3398,7 +3572,9 @@ impl GpuDecoder {
             }
 
             if logits_rows > 0 {
-                if all_logits {
+                if fused_final {
+                    // `xf` already holds the normalized rows.
+                } else if all_logits {
                     rms(&mut r, &s.x, &self.out_norm, &s.xf, m, hidden, d.eps)?;
                 } else if m == 1 {
                     rms(&mut r, &s.x, &self.out_norm, &s.xf, 1, hidden, d.eps)?;
@@ -3422,6 +3598,7 @@ impl GpuDecoder {
                 eprintln!("[tllm-wgpu] resident chunk m={m} recorded {} dispatches (ring {PARAM_SLOTS})", r.slot);
             }
             crate::profile::note_dispatches(r.slot);
+            self.last_dispatches.store(r.slot, std::sync::atomic::Ordering::Relaxed);
             r.pass = None;
             (r.enc.take().context("decode encoder lost")?, r.timer.take())
         };

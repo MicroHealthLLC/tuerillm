@@ -2306,9 +2306,19 @@ mod tests {
             let c = cpu.forward(&[item(vec![1, 3, 5, 7], 0)]).unwrap();
             let g = gpu.forward(&[item(vec![1, 3, 5, 7], 0)]).unwrap();
             close(&c[0], &g[0], "prefill");
+            let dispatches = |gpu: &WgpuBackend| {
+                gpu.decoder.as_ref().unwrap().last_dispatches.load(std::sync::atomic::Ordering::Relaxed)
+            };
+            eprintln!(
+                "nemotron_h synthetic (6 layers M E * E M E) quant={quant}: prefill m=4 dispatches {}",
+                dispatches(&gpu)
+            );
             for (pos, tok) in (4usize..).zip([2u32, 4, 6, 8, 10, 1]) {
                 let c = cpu.forward(&[item(vec![tok], pos)]).unwrap();
                 let g = gpu.forward(&[item(vec![tok], pos)]).unwrap();
+                if pos == 4 {
+                    eprintln!("nemotron_h synthetic quant={quant}: decode m=1 dispatches/token {}", dispatches(&gpu));
+                }
                 close(&c[0], &g[0], &format!("decode pos {pos}"));
             }
             let c_ver = cpu.verify_draft(1, 10, &[7, 2, 9], &[0]).unwrap();

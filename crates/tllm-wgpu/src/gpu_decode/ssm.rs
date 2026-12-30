@@ -922,6 +922,7 @@ mod tests {
                 srcs.push((format!("{n}/{chunk}"), ssd_src(s, chunk)));
             }
         }
+        srcs.extend(crate::gpu_decode::nemh::all_sources().into_iter().map(|(n, s)| (n.to_string(), s)));
         for (name, src) in &srcs {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
