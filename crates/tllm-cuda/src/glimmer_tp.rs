@@ -2630,7 +2630,10 @@ impl AdaptiveK {
     /// (so eager graph warm-up / capture calls at a new `bt_stride` never poison a bucket's EMA).
     fn note_verify(&mut self, items: usize, rows: usize, ms: f64, steady: bool) {
         let k = self.round_kmax;
-        if steady && items > 0 && k > 0 && self.round_drafts == items && rows == items * (k + 1) {
+        // A sequence may draft nothing (drafter not yet primed, budget exhausted) without making
+        // the round unrepresentative: accept rounds where at least 3/4 of the sequences drafted.
+        let drafted = self.round_drafts;
+        if steady && items > 0 && k > 0 && drafted <= items && drafted * 4 >= items * 3 && rows == items + drafted * k {
             if let Some(c) = self.cell(items, k) {
                 c.add(ms);
             }
@@ -2714,10 +2717,28 @@ impl AdaptiveK {
         cands.push(hi);
         // Force-explore: measure every unmeasured (or anomaly-reset) draft length at this batch
         // size, smallest first. (`k = 0` is measured for free by the plain steps between spec rounds.)
-        if let Some(&k) = cands.iter().find(|&&k| k > 0 && self.cost(b, k).is_none()) {
-            return k;
-        }
+        // The plain (`k = 0`) cost is the baseline every draft length must beat; at `B >= 2` measure
+        // it first (a few plain rounds) so a losing speculation never runs unmeasured.
         let bf = b as f64;
+        if b >= 2 && self.cost(b, 0).is_none() {
+            return 0;
+        }
+        // If the shortest draft already loses to plain decode at this batch size, longer
+        // drafts (which only add verify rows and drafter time) are not force-explored; the periodic
+        // re-measure below keeps the decision fresh.
+        let k1_loses = b >= 2
+            && match (self.cost(b, 0), self.cost(b, cands.get(1).copied().unwrap_or(1))) {
+                (Some(c0), Some(c1)) => {
+                    let k1 = cands.get(1).copied().unwrap_or(1);
+                    bf * self.expected(k1) / c1 < bf / c0
+                }
+                _ => false,
+            };
+        if !k1_loses {
+            if let Some(&k) = cands.iter().find(|&&k| k > 0 && self.cost(b, k).is_none()) {
+                return k;
+            }
+        }
         let mut scored: Vec<(f64, usize)> = cands
             .iter()
             .filter_map(|&k| {
@@ -5820,8 +5841,27 @@ mod tests {
             assert!(a.cost(1, k).is_some(), "k{k} unmeasured");
         }
         // A new batch size is explored on its own, since its costs differ.
+        // The plain baseline is measured first (k = 0 until it has real samples), then k = 1.
         a.note_plain(3, rows_cost(3), true);
+        for _ in 0..AdaptiveK::WARMUP {
+            assert_eq!(a.pick(100, 15), 0);
+            a.note_plain(3, rows_cost(3), true);
+        }
         assert_eq!(a.pick(100, 15), 1);
+    }
+
+    #[test]
+    fn adaptive_k_stops_exploring_when_k1_loses_to_plain() {
+        let mut a = ak(15);
+        set_rate(&mut a, 0.7);
+        // B = 5: plain 47 ms, any draft adds 8 ms/seq drafter time on top of a 50 ms verify.
+        let mut ks = Vec::new();
+        a.batch = 5;
+        for _ in 0..40 {
+            ks.push(round(&mut a, 5, 8.0, |r| if r == 5 { 47.0 } else { 50.0 }));
+        }
+        assert!(ks.iter().all(|&k| k <= 1), "explored beyond k1 although k1 loses: {ks:?}");
+        assert_eq!(*ks.last().unwrap(), 0);
     }
 
     #[test]
