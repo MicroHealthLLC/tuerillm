@@ -5035,6 +5035,59 @@ mod iq_gpu_tests {
         }
     }
 
+    /// Nemotron Cascade-3 has `hidden = 2688`, routed `ffn = 1856`, shared `ffn = 3712`: none a multiple of
+    /// 256, so llama.cpp stores those tensors of Q3_K / IQ2_XXS / IQ3_S (and Q4_K / Q5_K / Q6_K) files in the
+    /// 32-wide fallback types (IQ4_NL, Q5_0, Q5_1, Q8_0). They must run at those widths, with both the
+    /// tree-reduction and the subgroup kernels, for decode (1 row), a partial row group (3) and prefill rows.
+    #[test]
+    fn nemotron_fallback_quant_types_match_cpu_at_non_256_widths() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let has_sg = device.features().contains(wgpu::Features::SUBGROUP);
+        let n_out = 70usize;
+        let mut seed = 0x0c45_cade3u64;
+        for use_sg in [false, true] {
+            if use_sg && !has_sg {
+                continue;
+            }
+            let pipes = WgpuComputePipelines::compile_with(&device, use_sg);
+            for ty in [GgmlType::IQ4NL, GgmlType::Q5_0, GgmlType::Q5_1, GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4_1]
+            {
+                for n_in in [2688usize, 1856, 3712] {
+                    assert!(has_wgsl_matvec_for(ty, n_in), "{ty:?} n_in={n_in}");
+                    assert!(crate::gpu_decode::check_kquant_align(ty, n_in), "{ty:?} n_in={n_in}");
+                    let row_bytes = ty.bytes_for(n_in as u64);
+                    let mut w = Vec::new();
+                    for _ in 0..n_out {
+                        w.extend_from_slice(&random_blocks(ty, n_in, &mut seed));
+                    }
+                    let buf = upload_packed_weight(&device, "fallback_dense", &w);
+                    for n_rows in [1usize, 3, 40] {
+                        let x: Vec<f32> = (0..n_rows * n_in).map(|_| rnd(&mut seed) * 2.0).collect();
+                        let gpu = pipes.matmul_packed(&device, &queue, ty, &buf, &x, n_in, n_out, n_rows).unwrap();
+                        let mut deq = vec![0.0f32; n_in];
+                        for o in 0..n_out {
+                            tllm_core::ops::dequant_gguf_row(ty, &w[o * row_bytes..(o + 1) * row_bytes], &mut deq)
+                                .unwrap();
+                            for r in 0..n_rows {
+                                let xr = &x[r * n_in..(r + 1) * n_in];
+                                let cpu: f32 = deq.iter().zip(xr).map(|(a, b)| a * b).sum();
+                                let scale: f32 = deq.iter().zip(xr).map(|(a, b)| (a * b).abs()).sum();
+                                let g = gpu[r * n_out + o];
+                                let e = rel_err(g, cpu, scale);
+                                assert!(
+                                    e <= 1e-3,
+                                    "{ty:?} sg={use_sg} n_in={n_in} rows={n_rows} r={r} o={o}: gpu={g} cpu={cpu} rel={e}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn matvec_alignment_gate_rejects_partial_blocks() {
         assert!(has_wgsl_matvec_for(GgmlType::IQ2XXS, 512));
