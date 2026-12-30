@@ -659,11 +659,19 @@ impl Session {
             return;
         }
         let Some(conn) = self.conn.clone() else {
-            self.app.push(Entry::User(text));
-            self.app.notice(
-                Level::Warn,
-                "No model is being served yet. Use Server ▸ Start a model (/serve), or /connect <url>.",
-            );
+            self.app.push(Entry::User(text.clone()));
+            let trimmed = text.trim();
+            if trimmed.starts_with("tuerillm ") || trimmed.starts_with("tllm ") {
+                self.app.notice(
+                    Level::Warn,
+                    "That looks like a shell command. Inside the TUI, use slash commands like /pull <id>, /serve <id>, /models, or /cli <subcommand>.",
+                );
+            } else {
+                self.app.notice(
+                    Level::Warn,
+                    "No model is being served yet. Use Server ▸ Start a model (/serve), or /connect <url>.",
+                );
+            }
             return;
         };
         self.app.push(Entry::User(text.clone()));

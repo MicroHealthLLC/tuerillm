@@ -64,7 +64,7 @@ impl fmt::Display for CatalogOrigin {
 /// A concrete downloadable quantization / pack of a curated desktop model.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct ModelPack {
-    /// Human-readable pack or quant label (e.g. `"Compact"`, `"SQ-10"`, `"UD-Q4_K_XL"`).
+    /// Human-readable pack or quant label (e.g. `"IQ3_S"`, `"UD-Q4_K_XL"`, `"KLX-IQ1_S"`).
     pub name: &'static str,
     /// Exact allowlisted Hugging Face repository (`owner/repo`).
     pub repo: &'static str,
@@ -160,7 +160,7 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         ],
         summary: "LocalMaxxer 8 GB RAM / 4 GB VRAM entry tier — ultra-fast ~150 tok/s coding and chat",
     },
-    // 2. Inkling 2 Mini (Strata & Colibri 4–24 GiB GPU)
+    // 2. Inkling 2 Mini (Strata & Colibri 4–24 GiB GPU — verified GGUF packs)
     DesktopModel {
         id: "inkling-2-mini",
         aliases: &["inkling2-mini", "inkling-2", "inkling"],
@@ -176,16 +176,15 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         has_speculative: false,
         macos_supported: true,
         allowlisted_repos: &[
-            "strata-engine/Inkling-2-Mini-Strata",
             "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
             "unsloth/Inkling-2-Mini-GGUF",
         ],
         packs: &[
             ModelPack {
-                name: "SQ-10",
-                repo: "strata-engine/Inkling-2-Mini-Strata",
-                quant: "SQ-10",
-                size_gb: 10.5,
+                name: "Q2_K_XL",
+                repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+                quant: "Q2_K_XL",
+                size_gb: 9.1,
                 min_vram_gb: 4,
                 min_ram_gb: 12,
                 quality: 74,
@@ -194,16 +193,16 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 name: "IQ3_S",
                 repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
                 quant: "IQ3_S",
-                size_gb: 11.4,
+                size_gb: 10.6,
                 min_vram_gb: 4,
                 min_ram_gb: 12,
                 quality: 78,
             },
             ModelPack {
-                name: "SQ-15",
-                repo: "strata-engine/Inkling-2-Mini-Strata",
-                quant: "SQ-15",
-                size_gb: 14.4,
+                name: "UD-IQ4_XS",
+                repo: "unsloth/Inkling-2-Mini-GGUF",
+                quant: "UD-IQ4_XS",
+                size_gb: 14.7,
                 min_vram_gb: 6,
                 min_ram_gb: 16,
                 quality: 86,
@@ -212,24 +211,24 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 name: "UD-Q4_K_XL",
                 repo: "unsloth/Inkling-2-Mini-GGUF",
                 quant: "UD-Q4_K_XL",
-                size_gb: 17.6,
+                size_gb: 16.4,
                 min_vram_gb: 8,
                 min_ram_gb: 20,
                 quality: 92,
             },
             ModelPack {
-                name: "SQ-20",
-                repo: "strata-engine/Inkling-2-Mini-Strata",
-                quant: "SQ-20",
-                size_gb: 19.4,
-                min_vram_gb: 8,
-                min_ram_gb: 24,
-                quality: 95,
+                name: "UD-Q8_K_XL",
+                repo: "unsloth/Inkling-2-Mini-GGUF",
+                quant: "UD-Q8_K_XL",
+                size_gb: 21.3,
+                min_vram_gb: 12,
+                min_ram_gb: 28,
+                quality: 98,
             },
         ],
-        summary: "Strata 4–24 GiB GPU sweet-spot assistant with SQ-10/15/20, GSQ-RCO IQ3_S, and UD-Q4_K_XL packs",
+        summary: "4–24 GiB GPU sweet-spot assistant with GSQ-RCO Q2_K_XL/IQ3_S and Unsloth UD-IQ4_XS/UD-Q4_K_XL/UD-Q8_K_XL GGUF packs",
     },
-    // 3. Qwen4-35B-A3B (Strata, LocalMaxxer & Colibri flagship — 100 tok/s on 8 GB GPU / 16 GB+ Mac)
+    // 3. Qwen4-35B-A3B (Strata, LocalMaxxer & Colibri flagship — verified GGUF packs)
     DesktopModel {
         id: "qwen4-35b-a3b",
         aliases: &["qwen4-35b", "qwen4"],
@@ -244,64 +243,64 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         has_vision: false,
         has_speculative: false,
         macos_supported: true,
-        allowlisted_repos: &["strata-engine/Qwen4-35B-A3B-Strata", "unsloth/Qwen4-35B-A3B-GGUF"],
+        allowlisted_repos: &["ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "unsloth/Qwen4-35B-A3B-GGUF"],
         packs: &[
             ModelPack {
-                name: "Compact",
-                repo: "strata-engine/Qwen4-35B-A3B-Strata",
-                quant: "Compact",
-                size_gb: 11.5,
+                name: "IQ2_S",
+                repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                quant: "IQ2_S",
+                size_gb: 12.5,
                 min_vram_gb: 6,
                 min_ram_gb: 16,
-                quality: 80,
+                quality: 78,
             },
             ModelPack {
-                name: "UD-IQ3_XXS",
-                repo: "unsloth/Qwen4-35B-A3B-GGUF",
-                quant: "UD-IQ3_XXS",
-                size_gb: 13.0,
+                name: "IQ3_S",
+                repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                quant: "IQ3_S",
+                size_gb: 15.5,
                 min_vram_gb: 6,
                 min_ram_gb: 16,
-                quality: 82,
+                quality: 83,
             },
             ModelPack {
-                name: "UD-IQ4_XS",
-                repo: "unsloth/Qwen4-35B-A3B-GGUF",
-                quant: "UD-IQ4_XS",
-                size_gb: 18.5,
+                name: "Q4_K_S",
+                repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                quant: "Q4_K_S",
+                size_gb: 19.5,
                 min_vram_gb: 8,
                 min_ram_gb: 24,
                 quality: 88,
             },
             ModelPack {
-                name: "UD-Q4_K_XL",
+                name: "UD-IQ3_XXS",
                 repo: "unsloth/Qwen4-35B-A3B-GGUF",
-                quant: "UD-Q4_K_XL",
-                size_gb: 22.0,
+                quant: "UD-IQ3_XXS",
+                size_gb: 26.8,
                 min_vram_gb: 8,
-                min_ram_gb: 24,
+                min_ram_gb: 32,
+                quality: 85,
+            },
+            ModelPack {
+                name: "UD-IQ4_XS",
+                repo: "unsloth/Qwen4-35B-A3B-GGUF",
+                quant: "UD-IQ4_XS",
+                size_gb: 29.8,
+                min_vram_gb: 12,
+                min_ram_gb: 32,
                 quality: 92,
             },
             ModelPack {
-                name: "Balanced",
-                repo: "strata-engine/Qwen4-35B-A3B-Strata",
-                quant: "Balanced",
-                size_gb: 22.6,
-                min_vram_gb: 8,
-                min_ram_gb: 24,
-                quality: 94,
-            },
-            ModelPack {
-                name: "Ultra",
-                repo: "strata-engine/Qwen4-35B-A3B-Strata",
-                quant: "Ultra",
-                size_gb: 28.1,
-                min_vram_gb: 12,
-                min_ram_gb: 32,
-                quality: 98,
+                name: "UD-Q4_K_XL",
+                repo: "unsloth/Qwen4-35B-A3B-GGUF",
+                quant: "UD-Q4_K_XL",
+                size_gb: 34.1,
+                min_vram_gb: 16,
+                min_ram_gb: 40,
+                quality: 96,
             },
         ],
-        summary: "Strata & LocalMaxxer flagship — ~100 tok/s coding, tool calling & reasoning on 8 GB GPU / 16 GB+ Mac",
+        summary: "Strata & LocalMaxxer flagship — coding, tool calling & reasoning via verified GSQ-RCO and Unsloth GGUF packs",
     },
     // 4. Meta Muse-Glimmer 1.5 30B (Strata, + DFlash-2 & Vision sidecars)
     DesktopModel {
@@ -373,8 +372,8 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
             ModelPack {
                 name: "INT4-Q4_K",
                 repo: "meta-models/Muse-Glimmer-1.5-30B-GGUF",
-                quant: "INT4-Q4_K",
-                size_gb: 15.5,
+                quant: "Q4_K",
+                size_gb: 14.6,
                 min_vram_gb: 8,
                 min_ram_gb: 16,
                 quality: 91,
@@ -383,7 +382,7 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 name: "Q8_0",
                 repo: "unsloth/Muse-Glimmer-1.5-30B-GGUF",
                 quant: "Q8_0",
-                size_gb: 34.0,
+                size_gb: 27.6,
                 min_vram_gb: 16,
                 min_ram_gb: 32,
                 quality: 99,
@@ -610,14 +609,13 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
             "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
             "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF",
             "unsloth/Qwen3.8-Flash-Next-GGUF",
-            "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF",
         ],
         packs: &[
             ModelPack {
                 name: "Coder-IQ1_M",
                 repo: "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF",
                 quant: "IQ1_M",
-                size_gb: 29.6,
+                size_gb: 54.4,
                 min_vram_gb: 8,
                 min_ram_gb: 16,
                 quality: 74,
@@ -626,7 +624,7 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 name: "Q2_0",
                 repo: "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
                 quant: "Q2_0",
-                size_gb: 37.6,
+                size_gb: 61.9,
                 min_vram_gb: 8,
                 min_ram_gb: 24,
                 quality: 79,
@@ -635,51 +633,51 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 name: "IQ2_XS",
                 repo: "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
                 quant: "IQ2_XS",
-                size_gb: 39.2,
+                size_gb: 63.4,
                 min_vram_gb: 8,
                 min_ram_gb: 24,
                 quality: 81,
             },
             ModelPack {
-                name: "Gyro-Q4_K_M",
-                repo: "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF",
-                quant: "Q4_K_M",
-                size_gb: 46.0,
-                min_vram_gb: 12,
-                min_ram_gb: 32,
-                quality: 87,
-            },
-            ModelPack {
                 name: "IQ3_XXS",
                 repo: "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
                 quant: "IQ3_XXS",
-                size_gb: 47.0,
+                size_gb: 70.6,
                 min_vram_gb: 12,
                 min_ram_gb: 32,
                 quality: 88,
             },
             ModelPack {
-                name: "UD-Q4_K_XL",
+                name: "UD-Q2_K_XL",
                 repo: "unsloth/Qwen3.8-Flash-Next-GGUF",
-                quant: "UD-Q4_K_XL",
-                size_gb: 48.0,
+                quant: "UD-Q2_K_XL",
+                size_gb: 74.1,
                 min_vram_gb: 12,
                 min_ram_gb: 32,
-                quality: 91,
+                quality: 85,
             },
             ModelPack {
                 name: "IQ3_S",
                 repo: "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
                 quant: "IQ3_S",
-                size_gb: 54.8,
+                size_gb: 77.9,
                 min_vram_gb: 16,
                 min_ram_gb: 48,
                 quality: 94,
             },
+            ModelPack {
+                name: "UD-Q4_K_XL",
+                repo: "unsloth/Qwen3.8-Flash-Next-GGUF",
+                quant: "UD-Q4_K_XL",
+                size_gb: 103.7,
+                min_vram_gb: 16,
+                min_ram_gb: 48,
+                quality: 96,
+            },
         ],
-        summary: "Strata Qwen3.8-Flash-Next & Coder specialist with GSQ-RCO, Unsloth, and Gyro GGUF packs",
+        summary: "Strata Qwen3.8-Flash-Next & Coder specialist with verified GSQ-RCO and Unsloth GGUF packs",
     },
-    // 7. Mistral 5 NemoChonk Nano 95B-A7B (Strata, + MTP & Vision sidecars)
+    // 7. Mistral 5 NemoChonk Nano 95B-A7B (Strata, + MTP & Vision sidecars — verified GGUF packs)
     DesktopModel {
         id: "nemochonk-nano-95b",
         aliases: &["nemochonk-95b", "nemochonk", "nano-95b"],
@@ -694,34 +692,40 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         has_vision: true,
         has_speculative: true,
         macos_supported: true,
-        allowlisted_repos: &[
-            "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata",
-            "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
-        ],
+        allowlisted_repos: &["unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"],
         packs: &[
             ModelPack {
-                name: "Compact",
-                repo: "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata",
-                quant: "Compact",
-                size_gb: 35.5,
+                name: "UD-IQ2_XXS",
+                repo: "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+                quant: "UD-IQ2_XXS",
+                size_gb: 24.9,
                 min_vram_gb: 8,
                 min_ram_gb: 16,
-                quality: 82,
+                quality: 80,
             },
             ModelPack {
-                name: "Ultra",
-                repo: "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata",
-                quant: "Ultra",
-                size_gb: 47.2,
+                name: "UD-Q2_K_XL",
+                repo: "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+                quant: "UD-Q2_K_XL",
+                size_gb: 35.7,
+                min_vram_gb: 8,
+                min_ram_gb: 24,
+                quality: 84,
+            },
+            ModelPack {
+                name: "UD-IQ3_XXS",
+                repo: "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+                quant: "UD-IQ3_XXS",
+                size_gb: 38.6,
                 min_vram_gb: 12,
                 min_ram_gb: 32,
-                quality: 90,
+                quality: 88,
             },
             ModelPack {
                 name: "UD-Q4_K_XL",
                 repo: "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
                 quant: "UD-Q4_K_XL",
-                size_gb: 52.0,
+                size_gb: 49.7,
                 min_vram_gb: 16,
                 min_ram_gb: 48,
                 quality: 94,
@@ -730,7 +734,7 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 name: "UD-Q8_K_XL",
                 repo: "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
                 quant: "UD-Q8_K_XL",
-                size_gb: 58.0,
+                size_gb: 54.0,
                 min_vram_gb: 24,
                 min_ram_gb: 64,
                 quality: 99,
@@ -738,7 +742,7 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         ],
         summary: "Hybrid Gated-DeltaNet + DSA sparse attention + 512-expert MoE with MTP & Vision sidecars",
     },
-    // 8. Tencent Hy4-Flash (Strata)
+    // 8. Tencent Hy4-Flash (Strata — verified GGUF packs)
     DesktopModel {
         id: "hy4-flash",
         aliases: &["tencent-hy4-flash", "hy4"],
@@ -753,43 +757,61 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         has_vision: false,
         has_speculative: false,
         macos_supported: true,
-        allowlisted_repos: &["strata-engine/Hy4-Flash-Strata"],
+        allowlisted_repos: &["ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF", "AngelSlim/Hy4-flash-GGUF"],
         packs: &[
             ModelPack {
-                name: "SQ-64",
-                repo: "strata-engine/Hy4-Flash-Strata",
-                quant: "SQ-64",
-                size_gb: 64.0,
+                name: "IQ2_XXS",
+                repo: "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF",
+                quant: "IQ2_XXS",
+                size_gb: 41.4,
+                min_vram_gb: 12,
+                min_ram_gb: 32,
+                quality: 80,
+            },
+            ModelPack {
+                name: "IQ2_S",
+                repo: "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF",
+                quant: "IQ2_S",
+                size_gb: 50.4,
                 min_vram_gb: 12,
                 min_ram_gb: 32,
                 quality: 84,
             },
             ModelPack {
-                name: "SQ-96",
-                repo: "strata-engine/Hy4-Flash-Strata",
-                quant: "SQ-96",
-                size_gb: 96.0,
+                name: "Q2_K_XL",
+                repo: "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF",
+                quant: "Q2_K_XL",
+                size_gb: 54.9,
+                min_vram_gb: 16,
+                min_ram_gb: 48,
+                quality: 88,
+            },
+            ModelPack {
+                name: "Q3_K_S",
+                repo: "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF",
+                quant: "Q3_K_S",
+                size_gb: 64.0,
                 min_vram_gb: 16,
                 min_ram_gb: 48,
                 quality: 92,
             },
             ModelPack {
-                name: "SQ-128",
-                repo: "strata-engine/Hy4-Flash-Strata",
-                quant: "SQ-128",
-                size_gb: 128.0,
+                name: "Q4_K_M",
+                repo: "AngelSlim/Hy4-flash-GGUF",
+                quant: "Q4_K_M",
+                size_gb: 156.8,
                 min_vram_gb: 24,
                 min_ram_gb: 64,
-                quality: 98,
+                quality: 97,
             },
         ],
-        summary: "Strata Tencent Hy4-Flash high-capacity workstation MoE (SQ-64 / SQ-96 / SQ-128)",
+        summary: "Tencent Hy4-Flash high-capacity workstation MoE via verified GSQ-RCO and AngelSlim GGUF packs",
     },
-    // 9. Ling 3.2 Air (Strata)
+    // 9. Ling 3.2 Air (Strata — verified GGUF packs)
     DesktopModel {
         id: "ling-3.2-air",
         aliases: &["ling-3.2", "ling"],
-        label: "Ling 3.2 Air (Strata SQ-96)",
+        label: "Ling 3.2 Air (Air MoE)",
         family: "ling",
         origin: CatalogOrigin::Strata,
         params_label: "Air MoE",
@@ -800,17 +822,46 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         has_vision: false,
         has_speculative: false,
         macos_supported: true,
-        allowlisted_repos: &["strata-engine/Ling-3.2-Air-Strata"],
-        packs: &[ModelPack {
-            name: "SQ-96",
-            repo: "strata-engine/Ling-3.2-Air-Strata",
-            quant: "SQ-96",
-            size_gb: 80.9,
-            min_vram_gb: 12,
-            min_ram_gb: 32,
-            quality: 94,
-        }],
-        summary: "Strata Ling 3.2 Air SQ-96 (80.9 GiB) long-horizon coding and reasoning MoE",
+        allowlisted_repos: &["bartowski/Ling-3.2-air-GGUF"],
+        packs: &[
+            ModelPack {
+                name: "IQ2_XXS",
+                repo: "bartowski/Ling-3.2-air-GGUF",
+                quant: "IQ2_XXS",
+                size_gb: 35.8,
+                min_vram_gb: 12,
+                min_ram_gb: 32,
+                quality: 80,
+            },
+            ModelPack {
+                name: "IQ3_XXS",
+                repo: "bartowski/Ling-3.2-air-GGUF",
+                quant: "IQ3_XXS",
+                size_gb: 51.9,
+                min_vram_gb: 12,
+                min_ram_gb: 32,
+                quality: 86,
+            },
+            ModelPack {
+                name: "Q4_K_M",
+                repo: "bartowski/Ling-3.2-air-GGUF",
+                quant: "Q4_K_M",
+                size_gb: 74.9,
+                min_vram_gb: 16,
+                min_ram_gb: 48,
+                quality: 94,
+            },
+            ModelPack {
+                name: "Q5_K_M",
+                repo: "bartowski/Ling-3.2-air-GGUF",
+                quant: "Q5_K_M",
+                size_gb: 90.9,
+                min_vram_gb: 24,
+                min_ram_gb: 64,
+                quality: 98,
+            },
+        ],
+        summary: "Ling 3.2 Air long-horizon coding and reasoning MoE via verified bartowski GGUF packs",
     },
     // 10. DeepSeek-V4.1-Flash-1214 (Strata, LocalMaxxer & Colibri 700B+ MoE)
     DesktopModel {
@@ -1067,10 +1118,10 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 quality: 80,
             },
             ModelPack {
-                name: "Q4_K_M",
+                name: "MXFP4",
                 repo: "ggml-org/MiMo-V2.6-Flash-RL-GGUF",
-                quant: "Q4_K_M",
-                size_gb: 172.3,
+                quant: "MXFP4",
+                size_gb: 155.9,
                 min_vram_gb: 16,
                 min_ram_gb: 64,
                 quality: 92,
@@ -1170,22 +1221,22 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 quality: 84,
             },
             ModelPack {
-                name: "UD-IQ2_XXS",
+                name: "UD-Q2_K_XL",
                 repo: "unsloth/GLM-5.3-GGUF",
-                quant: "UD-IQ2_XXS",
-                size_gb: 221.7,
+                quant: "UD-Q2_K_XL",
+                size_gb: 236.4,
                 min_vram_gb: 16,
                 min_ram_gb: 64,
-                quality: 88,
+                quality: 91,
             },
             ModelPack {
                 name: "UD-IQ2_M",
                 repo: "unsloth/GLM-5.3-GGUF",
                 quant: "UD-IQ2_M",
-                size_gb: 222.6,
+                size_gb: 222.2,
                 min_vram_gb: 16,
                 min_ram_gb: 64,
-                quality: 91,
+                quality: 88,
             },
         ],
         summary: "Colibri 744B-A40B agentic & terminal-coding MoE (1M context) via Unsloth Dynamic GGUF",
@@ -1349,7 +1400,7 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
             ModelPack {
                 name: "KLX-IQ1_S",
                 repo: "KarLexAI/Kimi-K3.1-Pro-GGUF",
-                quant: "KLX-IQ1_S",
+                quant: "IQ1_S",
                 size_gb: 552.0,
                 min_vram_gb: 24,
                 min_ram_gb: 128,
@@ -1358,7 +1409,7 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
             ModelPack {
                 name: "KLX-IQ1_M",
                 repo: "KarLexAI/Kimi-K3.1-Pro-GGUF",
-                quant: "KLX-IQ1_M",
+                quant: "IQ1_M",
                 size_gb: 603.4,
                 min_vram_gb: 24,
                 min_ram_gb: 128,
@@ -1367,7 +1418,7 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
             ModelPack {
                 name: "KLX-IQ2_XXS",
                 repo: "KarLexAI/Kimi-K3.1-Pro-GGUF",
-                quant: "KLX-IQ2_XXS",
+                quant: "IQ2_XXS",
                 size_gb: 661.1,
                 min_vram_gb: 24,
                 min_ram_gb: 192,
@@ -2541,7 +2592,7 @@ mod tests {
             }
         }
         // Case-insensitive match & short aliases.
-        assert_eq!(validate_desktop_source("STRATA-ENGINE/qwen4-35b-a3b-strata:Compact").unwrap().id, "qwen4-35b-a3b");
+        assert_eq!(validate_desktop_source("UNSLOTH/qwen4-35b-a3b-gguf:UD-Q4_K_XL").unwrap().id, "qwen4-35b-a3b");
         assert_eq!(validate_desktop_source("glimmer-30b").unwrap().id, "muse-glimmer-1.5-30b");
         assert_eq!(validate_desktop_source("deepseek-v4.1-flash").unwrap().id, "deepseek-v4.1-flash");
 
@@ -2568,14 +2619,16 @@ mod tests {
 
         // Short ID resolves to a concrete `owner/repo:quant` suited to the machine.
         let r8 = resolve_desktop_source("qwen4-35b-a3b", &hw8).unwrap();
-        assert!(r8.starts_with("strata-engine/Qwen4-35B-A3B-Strata:") || r8.starts_with("unsloth/Qwen4-35B-A3B-GGUF:"));
+        assert!(
+            r8.starts_with("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:") || r8.starts_with("unsloth/Qwen4-35B-A3B-GGUF:")
+        );
         let r24 = resolve_desktop_source("qwen4-35b-a3b", &hw24).unwrap();
-        assert_eq!(r24, "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL");
+        assert_eq!(r24, "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:Q4_K_S");
 
         // Explicit pack selector on catalog ID works.
         assert_eq!(
-            resolve_desktop_source("qwen4-35b-a3b:Compact", &hw24).unwrap(),
-            "strata-engine/Qwen4-35B-A3B-Strata:Compact"
+            resolve_desktop_source("qwen4-35b-a3b:IQ3_S", &hw24).unwrap(),
+            "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ3_S"
         );
         // Explicit HF repo with quant is preserved.
         assert_eq!(
@@ -2583,8 +2636,8 @@ mod tests {
             "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF:IQ3_S"
         );
         // Bare allowlisted repo picks a quant from that repo.
-        let bare = resolve_desktop_source("strata-engine/Inkling-2-Mini-Strata", &hw24).unwrap();
-        assert_eq!(bare, "strata-engine/Inkling-2-Mini-Strata:SQ-20");
+        let bare = resolve_desktop_source("unsloth/Inkling-2-Mini-GGUF", &hw24).unwrap();
+        assert_eq!(bare, "unsloth/Inkling-2-Mini-GGUF:UD-Q8_K_XL");
     }
 
     #[test]
@@ -2614,7 +2667,7 @@ mod tests {
         let hw = hw_24gb_gpu_64gb_ram();
         let qwen4 = assess_fit(&hw, find_desktop_model("qwen4-35b-a3b").unwrap());
         assert_eq!(qwen4.tier, FitTier::OptimalVram);
-        assert_eq!(qwen4.best_pack.unwrap().name, "UD-Q4_K_XL");
+        assert_eq!(qwen4.best_pack.unwrap().name, "Q4_K_S");
 
         let nano = assess_fit(&hw, find_desktop_model("nemochonk-nano-95b").unwrap());
         assert_eq!(nano.tier, FitTier::TieredRamVram);
@@ -2639,8 +2692,8 @@ mod tests {
         assert_eq!(lfm.tier, FitTier::OptimalVram);
 
         let qwen4 = assess_fit(&hw, find_desktop_model("qwen4-35b-a3b").unwrap());
-        assert_eq!(qwen4.tier, FitTier::OptimalVram);
-        assert_eq!(qwen4.best_pack.unwrap().name, "Compact");
+        assert_eq!(qwen4.tier, FitTier::SsdStreaming);
+        assert_eq!(qwen4.best_pack.unwrap().name, "IQ3_S");
 
         // DeepSeek-V4.1 is unsupported on macOS unified 16 GB.
         let ds = assess_fit(&hw, find_desktop_model("deepseek-v4.1-flash").unwrap());

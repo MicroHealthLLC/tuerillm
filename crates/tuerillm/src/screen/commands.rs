@@ -66,7 +66,7 @@ pub const COMMANDS: &[Command] = &[
     cli("models", "", "Curated desktop models with fit tier and est. tok/s", &["desktop", "models"]),
     cli("catalog", "[--modality chat|omni|stt|tts|music|video|bert]", "Popular models by modality", &["catalog"]),
     cli("search", "<words>", "Search Hugging Face for models", &["search"]),
-    cli("pull", "<owner/repo[:QUANT]>", "Download a model", &["pull"]),
+    cli("pull", "<id or owner/repo:QUANT>", "Download a model", &["pull"]),
     cli("list", "", "Downloaded models", &["list"]),
     cli("show", "<model>", "A model's architecture, size and memory needs", &["show"]),
     cli("inspect", "<model>", "GGUF tensors, mixed quantization and KV cache", &["inspect"]),

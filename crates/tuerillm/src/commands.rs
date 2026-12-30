@@ -323,7 +323,9 @@ pub fn desktop_models_cmd(explicit: Option<&Path>, as_json: bool) -> Result<()> 
         hw.free_storage_gb()
     );
     print_desktop_models_table(&hw);
-    println!("\nPull any model:   tuerillm desktop pull <model-id>[:<pack>]");
+    println!(
+        "\nPull any model:   tuerillm desktop pull <model-id>   (or <model-id>:<pack>, e.g. qwen4-35b-a3b:UD-IQ3_XXS)"
+    );
     println!("Serve for IDE:    tuerillm desktop serve <model-id>   (native OpenAI /v1/* API on 127.0.0.1:8080)");
     Ok(())
 }
@@ -1491,6 +1493,10 @@ fn progress_printer() -> impl Fn(tllm_hub::Progress) + Send + Sync {
 }
 
 pub async fn pull(explicit: Option<&Path>, a: PullArgs) -> Result<()> {
+    if a.model.contains('[') || a.model.contains(']') {
+        let cleaned = a.model.replace(['[', ']'], "");
+        bail!("invalid model reference `{}`: remove the square brackets (try `{cleaned}`)", a.model);
+    }
     let c = Config::load(explicit)?.config;
     let eff_mode = a.mode_override.unwrap_or(c.server.mode);
     let (source_ref, allow_low_bit) = if eff_mode == RunMode::Desktop {
@@ -1501,8 +1507,21 @@ pub async fn pull(explicit: Option<&Path>, a: PullArgs) -> Result<()> {
             println!("Desktop Mode: {}  →  {}  [{}]", dm.label, resolved, fit_tier_badge(fit.tier, false));
         }
         (resolved, true)
-    } else {
+    } else if ModelRef::parse(&a.model).is_ok() {
         (a.model, a.allow_low_bit)
+    } else if let Some(entry) = tllm_core::catalog::find_by_id_or_source(&a.model) {
+        println!("Catalog: {}  →  {}", entry.label, entry.source);
+        (entry.source.to_string(), true)
+    } else {
+        let base = a.model.split(':').next().unwrap_or(&a.model).trim();
+        if let Some(dm) = find_desktop_model(base) {
+            let hw = detect_desktop_hardware(&c.cache_dir());
+            let resolved = resolve_desktop_source(&a.model, &hw)?;
+            println!("Curated model: {}  →  {}", dm.label, resolved);
+            (resolved, true)
+        } else {
+            (a.model, a.allow_low_bit)
+        }
     };
     let h = hub(&c, allow_low_bit)?;
     let r = ModelRef::parse(&source_ref)?;
