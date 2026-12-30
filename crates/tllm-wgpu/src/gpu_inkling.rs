@@ -26,7 +26,7 @@
 //! draft is exact.
 
 use crate::expert_arena::{
-    arena_ahead_copy, arena_ahead_plan, arena_route, pred_cands, read_seg, Ahead, PredTarget, PRED_ROWS,
+    arena_ahead_copy, arena_ahead_plan, arena_route, arena_wave_load, pred_cands, read_seg, Ahead, PredTarget, PRED_ROWS,
 };
 use crate::expert_predict::MAX_LEAD;
 use std::collections::HashMap;
@@ -2257,7 +2257,8 @@ impl<'a, 'r> Gb<'a, 'r> {
             // Route onto this layer's VRAM expert arena (copying in what the slot policy admits);
             // the rest runs on the CPU.
             let banks = [&l.gate_up, &l.down];
-            let cold = arena_route(&d.moe_cache, ip, hot, &mut route, top_k, &banks, self.inner, accel)?;
+            let ro = arena_route(&d.moe_cache, ip, hot, &mut route, top_k, &banks, self.inner, accel)?;
+            let (cold, waves) = (ro.cold, ro.waves);
             queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&route));
             let ahead = if pred_meta.is_empty() {
                 Ahead::none()
@@ -2289,6 +2290,26 @@ impl<'a, 'r> Gb<'a, 'r> {
             if hot != 0 {
                 self.r.pass = Some(begin(&mut *self.enc));
                 routed(self)?;
+                if !waves.is_empty() {
+                    // More distinct experts than slots: accumulate the waves in `moe_cold`.
+                    self.copy(&s.moe_out, &s.moe_cold, m * h, 0, 0)?;
+                    for wave in &waves {
+                        self.r.pass = None;
+                        let done = std::mem::replace(
+                            &mut *self.enc,
+                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("ink_forward_seg"),
+                            }),
+                        );
+                        queue.submit(Some(done.finish()));
+                        arena_wave_load(&d.moe_cache, wave, &banks, self.inner, accel)?;
+                        queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&wave.route));
+                        self.r.pass = Some(begin(&mut *self.enc));
+                        routed(self)?;
+                        self.add(&s.moe_cold, &s.moe_out, m * h)?;
+                    }
+                    self.copy(&s.moe_cold, &s.moe_out, m * h, 0, 0)?;
+                }
                 self.r.pass = None;
                 if !cold.is_empty() || !ahead.is_empty() {
                     let done = std::mem::replace(

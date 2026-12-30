@@ -20,7 +20,9 @@ use wgpu::util::DeviceExt;
 
 use crate::backend::WgpuAccel;
 use crate::cpu::{CpuGgufBackend, DecodeDesc, DecodeFfn, DecodeMixer, ForwardOut};
-use crate::expert_arena::{arena_ahead_copy, arena_ahead_plan, pred_cands, read_seg, Ahead, PredTarget, PRED_ROWS};
+use crate::expert_arena::{
+    arena_ahead_copy, arena_ahead_plan, arena_wave_load, pred_cands, read_seg, Ahead, PredTarget, PRED_ROWS,
+};
 pub(crate) use crate::expert_arena::{arena_route, ExpertArenaStats, MoeCache};
 use crate::expert_predict::MAX_LEAD;
 use crate::gpu_sample::{GpuSampler, SampleReq};
@@ -2105,6 +2107,7 @@ impl GpuDecoder {
         };
 
         let queue = &accel.queue;
+        self.moe_cache.lock().unwrap_or_else(|e| e.into_inner()).stats.tokens += m as u64;
         let device = &accel.device;
         {
             let gs = self.seqs.get_mut(&seq).unwrap();
@@ -2393,6 +2396,7 @@ impl GpuDecoder {
                 }
                 Ok(())
             };
+            let mut seg_t0 = std::time::Instant::now();
             for step in &steps {
                 let (ph, il, cond) = match *step {
                     Step::Layer { ph, v, cond } => (ph, v, cond),
@@ -2852,7 +2856,7 @@ impl GpuDecoder {
                         let pipe = if d.gelu { &pl.gelu_mul } else { &pl.silu_mul };
                         // The resident experts' work (gate/up, gated activation, down, weighted
                         // combine into `fo`) and the shared expert.
-                        let routed = |r: &mut Rec| -> Result<()> {
+                        let routed = |r: &mut Rec, with_shared: bool| -> Result<()> {
                             if hot != 0 {
                                 // 3. Pack gate/up job table on GPU & run single-dispatch MUL_MAT_ID for gate + up
                                 let pj0 =
@@ -2912,7 +2916,7 @@ impl GpuDecoder {
                                 )?;
                             }
                             // 7. Optional shared expert added into `s.fo`
-                            if let Some((sg, su, sd, s_inter)) = shared {
+                            if let (true, Some((sg, su, sd, s_inter))) = (with_shared, shared) {
                                 let slen = m * *s_inter;
                                 if sg.is_empty() {
                                     matmul(r, su, &s.xn, &s.fm, hidden, *s_inter, m)?;
@@ -2954,9 +2958,11 @@ impl GpuDecoder {
                             .forget_lifetime()
                         };
                         if hot == usize::MAX {
-                            routed(&mut r)?;
+                            routed(&mut r, true)?;
                         } else {
-                            // Split layer: experts outside the VRAM arena are computed on the CPU.
+                            // Split layer. GPU-only policy (default): experts outside the VRAM arena are
+                            // copied into a slot the GPU then waits for (or run in waves); with
+                            // `TLLM_EXPERT_CPU_OVERLAP` they are computed on the CPU instead.
                             // Predict the next split layers' routing on the GPU (their routers
                             // applied to this layer's residual through their own pre-FFN norm,
                             // Pre-gated MoE / Strata `ahead()` generalized to several MoE layers),
@@ -3048,7 +3054,13 @@ impl GpuDecoder {
                             // slot runs on the CPU.
                             let banks: Vec<&String> =
                                 [gate_exps, up_exps, down_exps].into_iter().filter(|n| !n.is_empty()).collect();
-                            let cold = arena_route(&self.moe_cache, il, hot, &mut route, *top_k, &banks, inner, accel)?;
+                            let t_seg = seg_t0.elapsed().as_nanos() as u64;
+                            let ro = arena_route(&self.moe_cache, il, hot, &mut route, *top_k, &banks, inner, accel)?;
+                            self.moe_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .note_timing(ro.copies, ro.copy_ns, t_seg);
+                            let (cold, waves) = (ro.cold, ro.waves);
                             queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&route));
                             // Read-ahead for the next split layer's predicted experts.
                             let ahead = if pred_meta.is_empty() {
@@ -3073,7 +3085,28 @@ impl GpuDecoder {
                             let mut has_cold = false;
                             if hot != 0 {
                                 r.pass = Some(begin_pass(&mut enc));
-                                routed(&mut r)?;
+                                routed(&mut r, true)?;
+                                if !waves.is_empty() {
+                                    // More distinct experts than slots: save this wave's output, then
+                                    // copy the next group in (the GPU waits for it) and run it.
+                                    copy(&mut r, &s.fo, &s.moe_cold, m * hidden, 0, 0)?;
+                                    for wave in &waves {
+                                        r.pass = None;
+                                        let done = std::mem::replace(
+                                            &mut enc,
+                                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                                label: Some("gpu_forward_seg"),
+                                            }),
+                                        );
+                                        queue.submit(Some(done.finish()));
+                                        arena_wave_load(&self.moe_cache, wave, &banks, inner, accel)?;
+                                        queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&wave.route));
+                                        r.pass = Some(begin_pass(&mut enc));
+                                        routed(&mut r, false)?;
+                                        add(&mut r, &s.moe_cold, &s.fo, m * hidden)?;
+                                    }
+                                    copy(&mut r, &s.moe_cold, &s.fo, m * hidden, 0, 0)?;
+                                }
                                 r.pass = None;
                                 if !cold.is_empty() || !ahead.is_empty() {
                                     let done = std::mem::replace(
@@ -3098,12 +3131,13 @@ impl GpuDecoder {
                                 }
                             }
                             arena_ahead_copy(&self.moe_cache, &ahead, inner, accel)?;
+                            seg_t0 = std::time::Instant::now();
                             r.pass = Some(begin_pass(&mut enc));
                             if has_cold {
                                 add(&mut r, &s.fo, &s.moe_cold, m * hidden)?;
                             }
                             if hot == 0 {
-                                routed(&mut r)?;
+                                routed(&mut r, true)?;
                             }
                         }
                     }
