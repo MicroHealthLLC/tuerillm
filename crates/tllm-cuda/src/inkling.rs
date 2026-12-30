@@ -345,6 +345,7 @@ pub struct InkKernels {
     /// `moe_mmvq_align` (expert-sorted pair list).
     align: CudaFunction,
     route: CudaFunction,
+    route_w32: CudaFunction,
     moe_up: CudaFunction,
     moe_down: CudaFunction,
     /// dp4a decode kernels: int8 activation quantizer, NVFP4 up/down, direct m=1 Q8_0 up/down.
@@ -440,6 +441,7 @@ impl InkKernels {
             l2_clip: f("ink_l2_clip_f32")?,
             attn: f("ink_attn_f32")?,
             route: f("ink_route_f32")?,
+            route_w32: f("ink_route_w32_f32")?,
             moe_up: f("ink_moe_up_f32")?,
             moe_down: f("ink_moe_down_f32")?,
             q16: f("ink_quant16_f32")?,
@@ -661,6 +663,17 @@ impl InkKernels {
         weights_scale: f32,
     ) -> Result<()> {
         let null = 0u64;
+        if n_exp <= 128 && top_k <= 64 {
+            let mut lb = self.s.launch_builder(&self.route_w32);
+            lb.arg(ids).arg(wts).arg(logits);
+            match bias {
+                Some(b) => lb.arg(b),
+                None => lb.arg(&null),
+            };
+            lb.arg(&n_exp).arg(&top_k).arg(&weights_scale);
+            unsafe { lb.launch(LaunchConfig { grid_dim: (m, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }) }?;
+            return Ok(());
+        }
         let mut lb = self.s.launch_builder(&self.route);
         lb.arg(ids).arg(wts).arg(logits);
         match bias {

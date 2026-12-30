@@ -890,25 +890,31 @@ unsafe fn fast_tanhf(x: f32) -> f32 {
 }
 
 /// Int8-activation NVFP4 dot products of 4 weight rows sharing one activation vector (`xq`, `xd`).
-/// Loads `xq`/`xd` once per sub-block instead of four times.
+/// Loads `xq`/`xd` once per sub-block instead of four times; `NU` sets the unroll factor.
 #[inline(always)]
-unsafe fn nv_dot_4rows_same_x_q(rows: [*const u8; 4], xq: *const u8, xd: *const f32, n_in: u32, lane: u32) -> [f32; 4] {
+unsafe fn nv_dot_4rows_same_x_q_u<const NU: usize>(
+    rows: [*const u8; 4],
+    xq: *const u8,
+    xd: *const f32,
+    n_in: u32,
+    lane: u32,
+) -> [f32; 4] {
     let nsb = n_in / 16;
     let mut acc = [0.0f32; 4];
     let mut base = lane;
     while base < nsb {
-        let mut sc = [[0u32; U]; 4];
-        let mut w0 = [[0u32; U]; 4];
-        let mut w1 = [[0u32; U]; 4];
-        let mut valid = [false; U];
-        let mut idxs = [0u32; U];
-        un!(u < U => {
+        let mut sc = [[0u32; NU]; 4];
+        let mut w0 = [[0u32; NU]; 4];
+        let mut w1 = [[0u32; NU]; 4];
+        let mut valid = [false; NU];
+        let mut idxs = [0u32; NU];
+        un!(u < NU => {
             let idx = base + 32 * u as u32;
             valid[u] = idx < nsb;
             idxs[u] = if idx < nsb { idx } else { base };
         });
         un!(r < 4 => {
-            un!(u < U => {
+            un!(u < NU => {
                 let idx = idxs[u];
                 let b = rows[r].add((idx >> 2) as usize * 36);
                 let s = (idx & 3) as usize;
@@ -918,7 +924,7 @@ unsafe fn nv_dot_4rows_same_x_q(rows: [*const u8; 4], xq: *const u8, xd: *const 
                 w1[r][u] = ldg_u32(q.add(4));
             });
         });
-        un!(u < U => {
+        un!(u < NU => {
             if valid[u] {
                 let idx = idxs[u] as usize;
                 let x = ldg_u32x4(xq.add(idx * 16));
@@ -934,9 +940,14 @@ unsafe fn nv_dot_4rows_same_x_q(rows: [*const u8; 4], xq: *const u8, xd: *const 
                 });
             }
         });
-        base += 32 * U as u32;
+        base += 32 * NU as u32;
     }
     acc
+}
+
+#[inline(always)]
+unsafe fn nv_dot_4rows_same_x_q(rows: [*const u8; 4], xq: *const u8, xd: *const f32, n_in: u32, lane: u32) -> [f32; 4] {
+    nv_dot_4rows_same_x_q_u::<U>(rows, xq, xd, n_in, lane)
 }
 
 /// [`ink_moe_up_f32`] for NVFP4 experts with int8 activations (`xq[tok, n_in]`, `xd[tok, n_in / 16]`).
@@ -2157,7 +2168,11 @@ pub unsafe extern "ptx-kernel" fn ink_moe_down_q_split_f32(
     ];
     let xqr = mq.add(pair * n_in as usize);
     let xdr = md.add(pair * (n_in as usize / 16));
-    let a = nv_dot_4rows_same_x_q(rows, xqr, xdr, n_in, lane);
+    let a = if n_in / 16 <= 72 {
+        nv_dot_4rows_same_x_q_u::<2>(rows, xqr, xdr, n_in, lane)
+    } else {
+        nv_dot_4rows_same_x_q_u::<3>(rows, xqr, xdr, n_in, lane)
+    };
     un!(j < 4 => {
         let s = warp_sum(a[j]);
         let r = r0 + j as u32;
@@ -2282,5 +2297,105 @@ pub unsafe extern "ptx-kernel" fn ink_router_f32(
     _syncthreads();
     if t == 0 {
         *logits.add((tok * n_out + o) as usize) = *sm.add(0) + *sm.add(1) + *sm.add(2) + *sm.add(3);
+    }
+}
+
+#[inline(always)]
+unsafe fn shfl_idx_u(v: u32, src: u32) -> u32 {
+    let r: u32;
+    core::arch::asm!(
+        "shfl.sync.idx.b32 {r}, {v}, {s}, 0x1f, 0xffffffff;",
+        r = out(reg32) r,
+        v = in(reg32) v,
+        s = in(reg32) src,
+        options(pure, nomem, nostack),
+    );
+    r
+}
+
+/// Single-warp top-k router for `n_exp <= 128`: zero `__syncthreads()`, zero shared memory.
+/// Grid `(m, 1, 1)`, block `32`. Bit-exact tie-breaking (lowest expert index wins).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_route_w32_f32(
+    ids: *mut u32,
+    wts: *mut f32,
+    logits: *const f32,
+    bias: *const f32,
+    n_exp: u32,
+    top_k: u32,
+    weights_scale: f32,
+) {
+    let tok = _block_idx_x() as u32;
+    let lane = _thread_idx_x() as u32;
+    let lg = logits.add((tok * n_exp) as usize);
+    let mut key = [f32::NEG_INFINITY; 4];
+    let mut prob = [0.0f32; 4];
+    un!(c < 4 => {
+        let e = lane + c as u32 * 32;
+        if e < n_exp {
+            let p = math::sigmoid_one(*lg.add(e as usize));
+            prob[c] = p;
+            key[c] = p + if bias.is_null() { 0.0 } else { *bias.add(e as usize) };
+        }
+    });
+    let mut sum = 0.0f32;
+    let mut it = 0u32;
+    while it < top_k {
+        let mut bk = key[0];
+        let mut bc = 0u32;
+        if key[1] > bk {
+            bk = key[1];
+            bc = 1;
+        }
+        if key[2] > bk {
+            bk = key[2];
+            bc = 2;
+        }
+        if key[3] > bk {
+            bk = key[3];
+            bc = 3;
+        }
+        let mut bi = lane + bc * 32;
+        let mut off = 16u32;
+        while off > 0 {
+            let ok = f32::from_bits(shfl_bfly_u(bk.to_bits(), off));
+            let oi = shfl_bfly_u(bi, off);
+            if ok > bk || (ok == bk && oi < bi) {
+                bk = ok;
+                bi = oi;
+            }
+            off >>= 1;
+        }
+        let owner = bi & 31;
+        let mut wp = 0.0f32;
+        if owner == lane {
+            let slot = bi >> 5;
+            if slot == 0 {
+                wp = prob[0];
+                key[0] = f32::NEG_INFINITY;
+            } else if slot == 1 {
+                wp = prob[1];
+                key[1] = f32::NEG_INFINITY;
+            } else if slot == 2 {
+                wp = prob[2];
+                key[2] = f32::NEG_INFINITY;
+            } else {
+                wp = prob[3];
+                key[3] = f32::NEG_INFINITY;
+            }
+        }
+        let win_p = f32::from_bits(shfl_idx_u(wp.to_bits(), owner));
+        sum += win_p;
+        if lane == 0 {
+            *ids.add((tok * top_k + it) as usize) = bi;
+            *wts.add((tok * top_k + it) as usize) = win_p;
+        }
+        it += 1;
+    }
+    let scale = if weights_scale != 0.0 { weights_scale / (sum + 1e-20) } else { 1.0 / (sum + 1e-20) };
+    let mut k = lane;
+    while k < top_k {
+        *wts.add((tok * top_k + k) as usize) *= scale;
+        k += 32;
     }
 }
