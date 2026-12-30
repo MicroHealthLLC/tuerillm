@@ -53,6 +53,10 @@ pub enum Arch {
     /// NVIDIA Nemotron-Labs Dory2.0 (`dory2`): looped hybrid of Gated DeltaProduct, NoPE attention and squared-ReLU MLP
     /// sublayers; the recurrent block of layers runs `num_loops` times with per-loop KV caches and states.
     Dory2,
+    /// Alibaba Qwen4-35B-A3B (`qwen4exp` GGUF / `qwen4_moe` HF): 3:1 Gated-DeltaNet : QSA sparse-attention hybrid,
+    /// 256-expert top-8 MoE + shared expert, `hc_count`=4 hyper-connection residual streams, a 20B-parameter n-gram
+    /// PLE hash-embedding table (host-resident lookup) and a one-layer MTP head.
+    Qwen4,
     /// Omni multimodal models (`qwen2_5_omni`, `qwen2_audio`, `minicpmo`, `ultravox`, `phi4mm`, `glm4voice`).
     Omni,
     /// Encoder BERT family (`bert`, `roberta`, `xlm-roberta`, `modernbert`, `deberta`, `nomic-bert`, `bge`, `jina-bert`):
@@ -93,6 +97,7 @@ impl Arch {
             "inkling2" | "inkling2_loop" => Arch::Inkling2,
             "nemotron_h" | "nemotron_h_moe" | "nemotron-h" | "nemotronh" => Arch::NemotronH,
             "dory2" | "dory-2" => Arch::Dory2,
+            "qwen4exp" | "qwen4" | "qwen4_moe" | "qwen4moe" | "qwen4_exp" => Arch::Qwen4,
             "qwen2_5_omni" | "qwen2_audio" | "qwen2-omni" | "minicpmo" | "minicpm-o" | "ultravox" | "phi4mm"
             | "phi4_multimodal" | "glm4voice" => Arch::Omni,
             "bert" | "nomic-bert" | "nomic-bert-moe" | "jina-bert-v2" | "jina-bert-v3" | "bge" | "bge-m3"
@@ -127,6 +132,7 @@ impl Arch {
             Arch::Inkling2 => "inkling2",
             Arch::NemotronH => "nemotron_h",
             Arch::Dory2 => "dory2",
+            Arch::Qwen4 => "qwen4exp",
             Arch::Omni => "omni",
             Arch::GgufEmbed => "bert",
             Arch::Whisper => "whisper",
@@ -923,6 +929,7 @@ mod tests {
         for (arch_str, expected, kind) in [
             ("llama", Arch::Llama, ModelKind::Chat),
             ("qwen3moe", Arch::Qwen, ModelKind::Chat),
+            ("qwen4exp", Arch::Qwen4, ModelKind::Chat),
             ("phi3", Arch::Phi, ModelKind::Chat),
             ("gemma2", Arch::Gemma, ModelKind::Chat),
             ("nomic-bert", Arch::GgufEmbed, ModelKind::Embedding),
