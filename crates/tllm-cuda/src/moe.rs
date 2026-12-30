@@ -94,11 +94,8 @@ pub struct GroupedMoe {
     /// `nemh_moe_*` (sm_80+ PTX only).
     frag_up: Option<CudaFunction>,
     frag_down: Option<CudaFunction>,
-    /// 32-pair dynamic-shared-memory variants for prefill-sized expert batches.
-    frag_up4: Option<CudaFunction>,
-    frag_down4: Option<CudaFunction>,
-    frag_up8: Option<CudaFunction>,
-    frag_down8: Option<CudaFunction>,
+    /// Every fragment kernel by name (`nemh_moe_{up,down}{,4,8}{,5}_f32`: 16- / 32- / 64-pair, `Q8_0` / native `Q5_0`).
+    frag_fns: HashMap<String, CudaFunction>,
     n_sm: u32,
     scratch: Mutex<Option<PrefillScratch>>,
 }
@@ -164,8 +161,8 @@ fn frag_smem(k: u32) -> usize {
 fn frag_supported(shape: &MoeShape, has_gate: bool) -> bool {
     !has_gate
         && shape.act_kind == 2
-        && shape.up_ty == GgmlType::Q8_0
-        && shape.down_ty == GgmlType::Q8_0
+        && matches!(shape.up_ty, GgmlType::Q8_0 | GgmlType::Q5_0)
+        && matches!(shape.down_ty, GgmlType::Q8_0 | GgmlType::Q5_0)
         && frag_smem(shape.n_in) <= 49152
         && frag_smem(shape.n_ff) <= 49152
 }
@@ -225,6 +222,95 @@ pub fn repack_q8_frag(src: &[u8], n_rows: usize, n_in: usize) -> Vec<u8> {
     out
 }
 
+/// Repack plain `Q5_0` rows (`n_rows x (n_in / 32)` blocks of 22 bytes: f16 `d`, `u32` high bits, 16 nibble
+/// bytes) into the native-`Q5_0` fragment order of the `nemh_moe_*5` kernels: per 32-row unit and K-block a
+/// 704-byte record `[tile0 nibbles 256 B][tile1 nibbles 256 B][inverted high bits 128 B][scales 64 B]`.
+/// Lane `l` of a tile holds two words `N0` (bytes `lo4(a0[b]) | lo4(a1[b]) << 4`) and `N1` (same for `a2`,
+/// `a3`) where `a0..a3` are the `m16n8k32` A registers of `repack_q8_frag`; the lane's high-bit word has, in
+/// byte `b`, bit `4t + r` = NOT the 5th bit of register `r` byte `b` of tile `t`. Scales as in the `Q8_0` layout.
+pub fn repack_q5_frag(src: &[u8], n_rows: usize, n_in: usize) -> Vec<u8> {
+    assert!(n_rows.is_multiple_of(32) && n_in.is_multiple_of(32), "fragment repack needs 32-aligned shapes");
+    let nkb = n_in / 32;
+    let row_bytes = nkb * 22;
+    assert!(src.len() >= n_rows * row_bytes, "short Q5_0 tensor");
+    let mut out = vec![0u8; n_rows * nkb * 22];
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(n_rows / 32).max(1);
+    let units = n_rows / 32;
+    let per = units.div_ceil(threads);
+    std::thread::scope(|sc| {
+        for (ci, chunk) in out.chunks_mut(per * nkb * 704).enumerate() {
+            sc.spawn(move || {
+                for (ui, unit) in chunk.chunks_mut(nkb * 704).enumerate() {
+                    let u = ci * per + ui;
+                    for kb in 0..nkb {
+                        let rec = &mut unit[kb * 704..(kb + 1) * 704];
+                        // 5-bit values of the 32 rows of this unit and block.
+                        let mut u5 = [[0u8; 32]; 32];
+                        for (row, v) in u5.iter_mut().enumerate() {
+                            let o = (u * 32 + row) * row_bytes + kb * 22;
+                            let qh = u32::from_le_bytes([src[o + 2], src[o + 3], src[o + 4], src[o + 5]]);
+                            for (e, x) in v.iter_mut().enumerate() {
+                                let lo = if e < 16 { src[o + 6 + e] & 0xF } else { src[o + 6 + e - 16] >> 4 };
+                                *x = lo | (((qh >> e) & 1) as u8) << 4;
+                            }
+                        }
+                        for lane in 0..32 {
+                            let (g, q) = (lane / 4, lane % 4);
+                            let mut h = [0u8; 4];
+                            for t in 0..2 {
+                                let (r0, r1) = (16 * t + g, 16 * t + g + 8);
+                                let mut n = [[0u8; 4]; 2];
+                                for b in 0..4 {
+                                    let regs = [
+                                        u5[r0][4 * q + b],
+                                        u5[r1][4 * q + b],
+                                        u5[r0][16 + 4 * q + b],
+                                        u5[r1][16 + 4 * q + b],
+                                    ];
+                                    n[0][b] = (regs[0] & 0xF) | ((regs[1] & 0xF) << 4);
+                                    n[1][b] = (regs[2] & 0xF) | ((regs[3] & 0xF) << 4);
+                                    for (r, v) in regs.iter().enumerate() {
+                                        h[b] |= (((v >> 4) & 1) ^ 1) << (4 * t + r);
+                                    }
+                                }
+                                let o = t * 256 + lane * 8;
+                                rec[o..o + 4].copy_from_slice(&n[0]);
+                                rec[o + 4..o + 8].copy_from_slice(&n[1]);
+                            }
+                            rec[512 + lane * 4..512 + lane * 4 + 4].copy_from_slice(&h);
+                        }
+                        for t in 0..2 {
+                            for g in 0..8 {
+                                let so = |row: usize| (u * 32 + row) * row_bytes + kb * 22;
+                                let o = 640 + t * 32 + g * 4;
+                                rec[o..o + 2].copy_from_slice(&src[so(16 * t + g)..so(16 * t + g) + 2]);
+                                rec[o + 2..o + 4].copy_from_slice(&src[so(16 * t + g + 8)..so(16 * t + g + 8) + 2]);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+/// Exact `Q8_0` image of plain `Q5_0` rows (`(q5 - 16) * d` fits int8 with the same scale).
+pub fn q5_to_q8(src: &[u8], n_rows: usize, n_in: usize) -> Vec<u8> {
+    let nkb = n_in / 32;
+    let mut out = Vec::with_capacity(n_rows * nkb * 34);
+    for blk in src[..n_rows * nkb * 22].as_chunks::<22>().0 {
+        out.extend_from_slice(&blk[..2]);
+        let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+        for e in 0..32 {
+            let lo = if e < 16 { blk[6 + e] & 0xF } else { blk[6 + e - 16] >> 4 };
+            let v = (lo | (((qh >> e) & 1) as u8) << 4) as i32 - 16;
+            out.push(v as i8 as u8);
+        }
+    }
+    out
+}
+
 fn is_quant(t: GgmlType) -> bool {
     matches!(t, GgmlType::MXFP4 | GgmlType::Q8_0)
 }
@@ -256,16 +342,39 @@ impl GroupedMoe {
             align: f("moe_mmvq_align")?,
             frag_up: m80.as_ref().and_then(|m| m.load_function("nemh_moe_up_f32").ok()),
             frag_down: m80.as_ref().and_then(|m| m.load_function("nemh_moe_down_f32").ok()),
-            frag_up4: m80.as_ref().and_then(|m| m.load_function("nemh_moe_up4_f32").ok()).and_then(frag4_attr),
-            frag_down4: m80.as_ref().and_then(|m| m.load_function("nemh_moe_down4_f32").ok()).and_then(frag4_attr),
-            frag_up8: m80.as_ref().and_then(|m| m.load_function("nemh_moe_up8_f32").ok()),
-            frag_down8: m80.as_ref().and_then(|m| m.load_function("nemh_moe_down8_f32").ok()),
+            frag_fns: {
+                let mut fns = HashMap::new();
+                if let Some(m) = m80.as_ref() {
+                    for kind in ["up", "down"] {
+                        for sz in ["", "4", "8"] {
+                            for q5 in ["", "5"] {
+                                let name = format!("nemh_moe_{kind}{sz}{q5}_f32");
+                                let f = m.load_function(&name).ok().and_then(|f| {
+                                    if sz == "4" {
+                                        frag4_attr(f)
+                                    } else {
+                                        Some(f)
+                                    }
+                                });
+                                if let Some(f) = f {
+                                    fns.insert(name, f);
+                                }
+                            }
+                        }
+                    }
+                }
+                fns
+            },
             n_sm,
             scratch: Mutex::new(None),
         })
     }
 
     /// Whether the fragment-layout tensor-core kernels are present (sm_80+ PTX).
+    fn ff(&self, kind: &str, sz: &str, q5: bool) -> Option<&CudaFunction> {
+        self.frag_fns.get(&format!("nemh_moe_{kind}{sz}{}_f32", if q5 { "5" } else { "" }))
+    }
+
     pub fn has_frag(&self) -> bool {
         self.frag_up.is_some() && self.frag_down.is_some()
     }
@@ -307,8 +416,8 @@ impl GroupedMoe {
             && shape.n_in > 0
             && shape.n_ff > 0
             && (1..=Kernels::MOE_ACTIVE_MAX_LOCAL).contains(&shape.exp_cnt)
-            && is_quant(shape.up_ty)
-            && is_quant(shape.down_ty)
+            && (is_quant(shape.up_ty) || (shape.frag && shape.up_ty == GgmlType::Q5_0))
+            && (is_quant(shape.down_ty) || (shape.frag && shape.down_ty == GgmlType::Q5_0))
             && (!has_gate || shape.gate_ty == shape.up_ty)
     }
 
@@ -371,7 +480,9 @@ impl GroupedMoe {
         stages: u32,
     ) -> Result<()> {
         if t_n > MAX_TOKENS {
-            return self.forward_prefill_stages(stream, out, z, top_ids, top_w, up_ptrs, gate_ptrs, down_ptrs, shape, t_n, stages);
+            return self.forward_prefill_stages(
+                stream, out, z, top_ids, top_w, up_ptrs, gate_ptrs, down_ptrs, shape, t_n, stages,
+            );
         }
         anyhow::ensure!(
             Self::supports(shape, gate_ptrs.is_some(), t_n),
@@ -569,18 +680,22 @@ impl GroupedMoe {
         // Expert rows of the grid: no more than pairs or local experts (the rest exit at once).
         let rows_y = n_pairs.min(shape.exp_cnt).max(1);
         if shape.frag {
+            let q5 = shape.up_ty == GgmlType::Q5_0;
             let cfg = LaunchConfig {
                 grid_dim: (1, rows_y, (shape.n_ff / 32).div_ceil(4)),
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };
             let big = n_pairs as usize > 16 * shape.exp_cnt as usize
-                && self.frag_up4.is_some()
+                && self.ff("up", "4", q5).is_some()
                 && frag_smem4(shape.n_in) <= 99_000;
             let (f, smem) =
-                if big { (self.frag_up4.as_ref(), frag_smem4(shape.n_in) as u32) } else { (self.frag_up.as_ref(), 0) };
-            let pf = pf_min() > 0 && (shape.n_in / 32) % 2 == 0 && n_pairs / shape.exp_cnt.max(1) >= pf_min() && self.frag_up8.is_some();
-            let (f, smem) = if pf { (self.frag_up8.as_ref(), PF_SMEM) } else { (f, smem) };
+                if big { (self.ff("up", "4", q5), frag_smem4(shape.n_in) as u32) } else { (self.ff("up", "", q5), 0) };
+            let pf = pf_min() > 0
+                && (shape.n_in / 32) % 2 == 0
+                && n_pairs / shape.exp_cnt.max(1) >= pf_min()
+                && self.ff("up", "8", q5).is_some();
+            let (f, smem) = if pf { (self.ff("up", "8", q5), PF_SMEM) } else { (f, smem) };
             let big = big || pf;
             let cfg = LaunchConfig {
                 shared_mem_bytes: smem,
@@ -633,21 +748,25 @@ impl GroupedMoe {
     fn launch_down(&self, st: &Arc<CudaStream>, p: &Ptrs, shape: &MoeShape, n_pairs: u32) -> Result<()> {
         let rows_y = n_pairs.min(shape.exp_cnt).max(1);
         if shape.frag {
+            let q5 = shape.down_ty == GgmlType::Q5_0;
             let cfg = LaunchConfig {
                 grid_dim: (1, rows_y, (shape.n_in / 32).div_ceil(4)),
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };
             let big = n_pairs as usize > 16 * shape.exp_cnt as usize
-                && self.frag_down4.is_some()
+                && self.ff("down", "4", q5).is_some()
                 && frag_smem4(shape.n_ff) <= 99_000;
             let (f, smem) = if big {
-                (self.frag_down4.as_ref(), frag_smem4(shape.n_ff) as u32)
+                (self.ff("down", "4", q5), frag_smem4(shape.n_ff) as u32)
             } else {
-                (self.frag_down.as_ref(), 0)
+                (self.ff("down", "", q5), 0)
             };
-            let pf = pf_min() > 0 && (shape.n_ff / 32) % 2 == 0 && n_pairs / shape.exp_cnt.max(1) >= pf_min() && self.frag_down8.is_some();
-            let (f, smem) = if pf { (self.frag_down8.as_ref(), PF_SMEM) } else { (f, smem) };
+            let pf = pf_min() > 0
+                && (shape.n_ff / 32) % 2 == 0
+                && n_pairs / shape.exp_cnt.max(1) >= pf_min()
+                && self.ff("down", "8", q5).is_some();
+            let (f, smem) = if pf { (self.ff("down", "8", q5), PF_SMEM) } else { (f, smem) };
             let big = big || pf;
             let cfg = LaunchConfig {
                 shared_mem_bytes: smem,
@@ -1022,7 +1141,14 @@ mod tests {
         };
         let mut shape_f = shape;
         shape_f.frag = ty == GgmlType::Q8_0;
-        for (n, f) in [("up8", &gm.frag_up8), ("down8", &gm.frag_down8), ("up4", &gm.frag_up4)] {
+        for (n, f) in [
+            ("up8", gm.ff("up", "8", false)),
+            ("down8", gm.ff("down", "8", false)),
+            ("up45", gm.ff("up", "4", true)),
+            ("up85", gm.ff("up", "8", true)),
+            ("up5", gm.ff("up", "", true)),
+            ("down5", gm.ff("down", "", true)),
+        ] {
             if let Some(f) = f {
                 eprintln!(
                     "{n}: regs {:?} local {:?} occ {:?}",
@@ -1138,7 +1264,11 @@ mod tests {
             }
             if ty == GgmlType::Q8_0 && t_n > 64 {
                 let (f1, f2, f3) = (time(1, true)?, time(2, true)?, time(3, true)?);
-                eprintln!("t_n {t_n} (prefill) frag: prep+align {f1:.3} up {:.3} down {:.3} total {f3:.3} ms", f2 - f1, f3 - f2);
+                eprintln!(
+                    "t_n {t_n} (prefill) frag: prep+align {f1:.3} up {:.3} down {:.3} total {f3:.3} ms",
+                    f2 - f1,
+                    f3 - f2
+                );
                 continue;
             }
             if ty == GgmlType::Q8_0 {
@@ -1162,6 +1292,124 @@ mod tests {
                 gb(touched * down_b, td),
                 gb(touched * (up_b + down_b), t3),
             );
+        }
+        Ok(())
+    }
+
+    /// Native `Q5_0` fragment kernels vs the `Q8_0` fragment kernels on the exact `Q8_0` image of the same
+    /// random `Q5_0` weights (identical integer dots and scales), incl. a mixed up-`Q5_0` / down-`Q8_0` layer.
+    #[test]
+    fn frag_q5_matches_q8_frag() -> Result<()> {
+        if !crate::driver_present() {
+            eprintln!("skip frag_q5_matches_q8_frag: no NVIDIA driver on this host");
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let k = Kernels::load(&ctx)?;
+        let s = k.stream().clone();
+        let gm = GroupedMoe::for_stream(&s)?;
+        if gm.ff("up", "", true).is_none() {
+            eprintln!("skip frag_q5_matches_q8_frag: no sm_80 kernels");
+            return Ok(());
+        }
+        let mut rng = Lcg(0x5a5a);
+        let (n_in, n_ff, n_exp, top_k) = (544usize, 288usize, 24usize, 4usize);
+        let mut keep = Vec::new();
+        // (q8 frag ptrs, q5 frag ptrs)
+        let mut banks = |rows: usize, cols: usize, rng: &mut Lcg| -> Result<(CudaSlice<u64>, CudaSlice<u64>)> {
+            let (mut p8, mut p5) = (Vec::new(), Vec::new());
+            for _ in 0..n_exp {
+                let mut w = vec![0u8; rows * (cols / 32) * 22];
+                for blk in w.chunks_mut(22) {
+                    let d = half::f16::from_f32(0.002 + 0.004 * rng.f().abs()).to_bits();
+                    blk[..2].copy_from_slice(&d.to_le_bytes());
+                    for b in &mut blk[2..] {
+                        *b = rng.next() as u8;
+                    }
+                }
+                let f8 = repack_q8_frag(&q5_to_q8(&w, rows, cols), rows, cols);
+                let f5 = repack_q5_frag(&w, rows, cols);
+                let (b8, b5) = (s.clone_htod(&f8)?, s.clone_htod(&f5)?);
+                p8.push(b8.device_ptr(&s).0);
+                p5.push(b5.device_ptr(&s).0);
+                keep.push(b8);
+                keep.push(b5);
+            }
+            Ok((s.clone_htod(&p8)?, s.clone_htod(&p5)?))
+        };
+        let (up8, up5) = banks(n_ff, n_in, &mut rng)?;
+        let (down8, down5) = banks(n_in, n_ff, &mut rng)?;
+        let mut shape = MoeShape {
+            exp_start: 0,
+            exp_cnt: n_exp as u32,
+            n_exp_total: n_exp as u32,
+            top_k: top_k as u32,
+            n_in: n_in as u32,
+            n_ff: n_ff as u32,
+            up_ty: GgmlType::Q8_0,
+            gate_ty: GgmlType::Q8_0,
+            down_ty: GgmlType::Q8_0,
+            act_kind: 2,
+            clamp: 0.0,
+            frag: true,
+        };
+        for &t_n in &[1usize, 3, 9, 33, 150, 1200, 2600] {
+            let mut ids = Vec::new();
+            for _ in 0..t_n {
+                let mut picked: Vec<u32> = Vec::new();
+                while picked.len() < top_k {
+                    let e = if rng.next().is_multiple_of(2) { rng.next() % 4 } else { rng.next() % n_exp as u32 };
+                    if !picked.contains(&e) {
+                        picked.push(e);
+                    }
+                }
+                ids.extend_from_slice(&picked);
+            }
+            let ws: Vec<f32> = (0..t_n * top_k).map(|_| 0.2 + 0.5 * rng.f().abs()).collect();
+            let z: Vec<f32> = (0..t_n * n_in).map(|_| rng.f()).collect();
+            let (ids_d, w_d, z_d) = (s.clone_htod(&ids)?, s.clone_htod(&ws)?, s.clone_htod(&z)?);
+            let mut run = |tys: (GgmlType, GgmlType), up: &CudaSlice<u64>, down: &CudaSlice<u64>| -> Result<Vec<f32>> {
+                shape.up_ty = tys.0;
+                shape.down_ty = tys.1;
+                let mut out = s.alloc_zeros::<f32>(t_n * n_in)?;
+                let mut z_act = s.alloc_zeros::<u8>(t_n * n_in / 32 * 40)?;
+                let mut counts = s.alloc_zeros::<u32>(n_exp)?;
+                let mut pairs = s.alloc_zeros::<u32>(n_exp * 64)?;
+                let mut active = s.alloc_zeros::<u32>(n_exp)?;
+                let mut n_active = s.alloc_zeros::<u32>(1)?;
+                let mut inter_act = s.alloc_zeros::<u8>(t_n * top_k * n_ff / 32 * 40)?;
+                gm.forward(
+                    &s,
+                    &mut out,
+                    &z_d,
+                    &ids_d,
+                    &w_d,
+                    up,
+                    None,
+                    down,
+                    &shape,
+                    t_n,
+                    MoeBufs {
+                        z_act: &mut z_act,
+                        exp_counts: &mut counts,
+                        exp_pairs: &mut pairs,
+                        active: &mut active,
+                        n_active: &mut n_active,
+                        inter_act: &mut inter_act,
+                    },
+                )?;
+                Ok(s.clone_dtoh(&out)?)
+            };
+            let (q8, q5) = (GgmlType::Q8_0, GgmlType::Q5_0);
+            let want = run((q8, q8), &up8, &down8)?;
+            for (name, tys, up, down) in [("q5/q5", (q5, q5), &up5, &down5), ("q5/q8", (q5, q8), &up5, &down8)] {
+                let got = run(tys, up, down)?;
+                let mag = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+                let diff = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(mag > 0.0 && got.iter().all(|v| v.is_finite()), "t_n {t_n} {name}: degenerate output");
+                assert!(diff <= 1e-4 * mag, "Q5 frag MoE t_n {t_n} {name}: max diff {diff} vs mag {mag}");
+                eprintln!("Q5 frag MoE t_n {t_n} {name}: rel diff {:.2e}", diff / mag);
+            }
         }
         Ok(())
     }

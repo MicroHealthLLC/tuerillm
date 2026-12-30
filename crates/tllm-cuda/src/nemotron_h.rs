@@ -338,7 +338,11 @@ fn seq_ssm_max() -> usize {
 }
 
 fn ssd_attr(f: CudaFunction, bytes: u32) -> Option<CudaFunction> {
-    f.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as i32).ok()?;
+    f.set_attribute(
+        cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+        bytes as i32,
+    )
+    .ok()?;
     Some(f)
 }
 
@@ -366,8 +370,14 @@ impl NhKernels {
             chunk_state: f("nemh_ssm_chunk_state_f32")?,
             chunk_combine: f("nemh_ssm_chunk_combine_f32")?,
             chunk_scan: f("nemh_ssm_chunk_scan_f32")?,
-            ssd_state: m80.as_ref().and_then(|m| m.load_function("nemh_ssd_state_tc").ok()).and_then(|f| ssd_attr(f, SSD_STATE_SMEM)),
-            ssd_scan: m80.as_ref().and_then(|m| m.load_function("nemh_ssd_scan_tc").ok()).and_then(|f| ssd_attr(f, SSD_SCAN_SMEM)),
+            ssd_state: m80
+                .as_ref()
+                .and_then(|m| m.load_function("nemh_ssd_state_tc").ok())
+                .and_then(|f| ssd_attr(f, SSD_STATE_SMEM)),
+            ssd_scan: m80
+                .as_ref()
+                .and_then(|m| m.load_function("nemh_ssd_scan_tc").ok())
+                .and_then(|f| ssd_attr(f, SSD_SCAN_SMEM)),
             gate_norm: f("nemh_gate_norm_f32")?,
         })
     }
@@ -716,11 +726,26 @@ fn load_bank(
 ) -> Result<Bank> {
     let mut slab: Vec<u8> = Vec::new();
     let mut per = 0usize;
+    let mut q5_native = false;
     for e in 0..n_exp {
         let raw = src.expert(layer, up, e)?;
         ensure!(raw.n_in.is_multiple_of(32), "expert width {} must be a multiple of 32", raw.n_in);
-        let q = to_q8_0(&raw, mx)?;
-        let q: Cow<[u8]> = if frag { Cow::Owned(crate::moe::repack_q8_frag(&q, raw.n_out, raw.n_in)) } else { q };
+        // Native Q5_0 fragment layout (a third fewer bytes than the Q8_0 re-encode); `TLLM_NH_Q5=0` re-encodes.
+        let native = frag && !mx && raw.ty == GgmlType::Q5_0 && nh_q5_native();
+        if e == 0 {
+            q5_native = native;
+        }
+        ensure!(native == q5_native, "expert {e} of layer {layer} has a different type");
+        let q: Cow<[u8]> = if native {
+            Cow::Owned(crate::moe::repack_q5_frag(&raw.bytes, raw.n_out, raw.n_in))
+        } else {
+            let q = to_q8_0(&raw, mx)?;
+            if frag {
+                Cow::Owned(crate::moe::repack_q8_frag(&q, raw.n_out, raw.n_in))
+            } else {
+                q
+            }
+        };
         if e == 0 {
             per = q.len();
             slab.reserve(per * n_exp);
@@ -731,7 +756,20 @@ fn load_bank(
     let dev = upload_bytes(s, &slab)?;
     let base = dev.device_ptr(s).0;
     let ptrs: Vec<u64> = (0..n_exp).map(|e| base + (e * per) as u64).collect();
-    Ok(Bank { _bytes: dev, ptrs: s.clone_htod(&ptrs)?, ty: if mx { GgmlType::MXFP4 } else { GgmlType::Q8_0 }, frag })
+    let ty = if mx {
+        GgmlType::MXFP4
+    } else if q5_native {
+        GgmlType::Q5_0
+    } else {
+        GgmlType::Q8_0
+    };
+    Ok(Bank { _bytes: dev, ptrs: s.clone_htod(&ptrs)?, ty, frag })
+}
+
+/// `TLLM_NH_Q5=0` re-encodes `Q5_0` experts to `Q8_0` instead of using the native 5-bit fragment layout.
+fn nh_q5_native() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("TLLM_NH_Q5").is_ok_and(|v| v == "0"))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1224,7 +1262,11 @@ impl NemotronHBackend {
                     lb.arg(&mut *sb).arg(&mut *db).arg(&xbc).arg(&proj).arg(&w.dt_bias).arg(&w.a);
                     lb.arg(&b.chunk_row0).arg(&b.chunk_len);
                     lb.arg(&hu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
-                    let cfg = LaunchConfig { grid_dim: (hu, nc, 1), block_dim: (256, 1, 1), shared_mem_bytes: SSD_STATE_SMEM };
+                    let cfg = LaunchConfig {
+                        grid_dim: (hu, nc, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: SSD_STATE_SMEM,
+                    };
                     unsafe { lb.launch(cfg) }?;
                 } else {
                     let mut lb = s.launch_builder(&self.nk.chunk_state);
@@ -1250,7 +1292,8 @@ impl NemotronHBackend {
                     lb.arg(&mut y).arg(&xbc).arg(&proj).arg(&w.dt_bias).arg(&w.a).arg(&w.d).arg(&*sb);
                     lb.arg(&b.chunk_row0).arg(&b.chunk_len);
                     lb.arg(&hu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
-                    let cfg = LaunchConfig { grid_dim: (hu, nc, 1), block_dim: (256, 1, 1), shared_mem_bytes: SSD_SCAN_SMEM };
+                    let cfg =
+                        LaunchConfig { grid_dim: (hu, nc, 1), block_dim: (256, 1, 1), shared_mem_bytes: SSD_SCAN_SMEM };
                     unsafe { lb.launch(cfg) }?;
                 } else {
                     let mut lb = s.launch_builder(&self.nk.chunk_scan);
