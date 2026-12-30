@@ -716,6 +716,7 @@ fn pareto(path: &str, frac: f32) -> anyhow::Result<()> {
 }
 
 fn main() -> anyhow::Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
         Some("capture") => capture(

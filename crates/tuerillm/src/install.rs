@@ -126,6 +126,7 @@ fn source_binary() -> Result<PathBuf> {
     if let Some(app) = std::env::var_os("APPIMAGE") {
         return Ok(PathBuf::from(app));
     }
+    // noopengrep: mh.opengrep.rust.lang.security.current-exe.current-exe — locates own binary to install or check if dev build/on PATH; no untrusted security decision
     Ok(canon(&std::env::current_exe().context("locating the running tuerillm")?))
 }
 
@@ -439,6 +440,7 @@ pub fn install(a: &InstallArgs) -> Result<Vec<String>> {
 /// app, an AppImage, a zip or tarball), and make sure `tllm` sits next to an
 /// install this module made. Returns what to tell the person, if anything.
 pub fn auto_register() -> Option<String> {
+    // noopengrep: mh.opengrep.rust.lang.security.current-exe.current-exe — locates own binary to install or check if dev build/on PATH; no untrusted security decision
     let exe = canon(&std::env::current_exe().ok()?);
     if is_dev_build(&exe) {
         return None;
@@ -487,6 +489,7 @@ mod tests {
 
     #[test]
     fn a_block_is_written_once_refreshed_in_place_and_removed() {
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-install-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let rc = dir.join(".bashrc");
@@ -525,6 +528,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn alias_links_to_tuerillm_and_respects_foreign_files() {
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-alias-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut report = Vec::new();

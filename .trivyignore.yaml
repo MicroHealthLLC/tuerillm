@@ -1,0 +1,13 @@
+misconfigurations:
+  - id: DS-0026
+    paths:
+      - deploy/docker/Dockerfile
+    statement: Distroless runtime image has no shell, curl, or wget; orchestrators probe /healthz and /readyz directly.
+  - id: KSV-0110
+    paths:
+      - deploy/helm/tuerillm/templates/deployment.yaml
+    statement: Helm chart omits metadata.namespace so callers deploy into their chosen namespace via helm install --namespace; Trivy renders templates without one as default.
+  - id: KSV-0125
+    paths:
+      - deploy/helm/tuerillm/templates/deployment.yaml
+    statement: Official image is published to ghcr.io/microhealthllc/tuerillm, which is the trusted registry for this repository.

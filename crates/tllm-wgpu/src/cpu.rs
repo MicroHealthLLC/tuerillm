@@ -958,6 +958,7 @@ pub(crate) fn matmul_cpu_mt(
             if let Some(a) = &acts {
                 for r in 0..n_rows {
                     // SAFETY: each `(r, o)` cell is written by exactly one task (`o` ranges are disjoint).
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — disjoint per-row worker write in parallel CPU matvec thread pool
                     unsafe { *optr.ptr().add(r * n_out + o) = a.dot(ty, wb, r) };
                 }
             } else {
@@ -980,6 +981,7 @@ pub(crate) fn matmul_cpu_mt(
                     }
                     let v = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7])) + tail;
                     // SAFETY: as above.
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — disjoint per-row worker write in parallel CPU matvec thread pool
                     unsafe { *optr.ptr().add(r * n_out + o) = v };
                 }
             }
@@ -1955,6 +1957,7 @@ impl CpuGgufBackend {
                 }
                 let inv = 1.0 / sum_exp.max(1e-12);
                 // SAFETY: tasks write disjoint `hd`-sized slices of `cpu_out`.
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — disjoint per-row worker write in parallel CPU matvec thread pool
                 let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.ptr().add(idx * hd), hd) };
                 for (si, kp) in (k_start..k_end).enumerate() {
                     let p = scores[si] * inv;
@@ -3261,6 +3264,7 @@ pub(crate) mod tests {
             )
             .build();
 
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-wgpu-{tag}-{}", crate::test_uid()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("model.gguf");
@@ -3544,6 +3548,7 @@ pub(crate) mod tests {
             )
             .build();
 
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-wgpu-moe-{}", crate::test_uid()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("moe.gguf");
@@ -3597,6 +3602,7 @@ pub(crate) mod tests {
                 f32_bytes(&vec![0.1; hidden * vocab]),
             )
             .build();
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-wgpu-unsup-{}", crate::test_uid()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bad.gguf");
@@ -3769,6 +3775,7 @@ pub(crate) mod tests {
             .tensor("output_norm.weight", &[hidden as u64], GgmlType::F32, f32_bytes(&ones_h))
             .build();
 
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-wgpu-lfm2-{}", crate::test_uid()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("lfm2moe.gguf");
@@ -4073,6 +4080,7 @@ pub(crate) mod tests {
             )
             .build();
 
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-wgpu-qwen35-{tag}-{}", crate::test_uid()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("qwen35moe.gguf");
@@ -4292,6 +4300,7 @@ pub(crate) mod tests {
                 f32_bytes(&pat(hidden * vocab, 99.0)),
             )
             .build();
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!(
             "tllm-wgpu-glimmer-{}-{}-{}-{}",
             n_layers,
@@ -4312,6 +4321,7 @@ pub(crate) mod tests {
     fn synthetic_ricursive_matches_reference_forward() {
         use tllm_core::ripple_ref::{RippleDims, RippleWeights, VresStyle};
         let tokens: Vec<u32> = vec![3, 7, 1, 19, 5, 11, 2, 23, 8];
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-wgpu-ripple-{}", crate::test_uid()));
         let item = |seq: u64, toks: &[u32], start: usize| ForwardItem {
             seq,

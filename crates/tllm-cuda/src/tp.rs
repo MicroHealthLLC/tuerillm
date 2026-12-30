@@ -74,6 +74,7 @@ impl PinnedHostArena {
     pub fn with_capacity(ctx: &CudaContext, cap: usize) -> Self {
         let cap = cap.max(64 << 10);
         let mut ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
             if cu::cuMemHostAlloc(&mut ptr, cap, CU_MEMHOSTALLOC_PORTABLE) != cu::CUresult::CUDA_SUCCESS {
@@ -116,6 +117,7 @@ impl PinnedHostArena {
         }
         if let Some(ev) = last {
             // Events complete in stream order: the newest one covers every older segment.
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             let res = unsafe { cu::cuEventSynchronize(ev.0) };
             self.spare.push(ev);
             if res != cu::CUresult::CUDA_SUCCESS {
@@ -140,6 +142,7 @@ impl PinnedHostArena {
             self.pending.push_back((lin_start, ev));
             raw
         };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         let res = unsafe { cu::cuEventRecord(ev, stream.cu_stream()) };
         if res != cu::CUresult::CUDA_SUCCESS {
             bail!("pinned arena cuEventRecord failed: {:?}", res);
@@ -186,6 +189,7 @@ impl PinnedHostArena {
         if tracked {
             self.wait_reuse(lin_start + nbytes as u64)?;
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             let stage = self.base.add(off);
             core::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, stage, nbytes);
@@ -205,6 +209,7 @@ impl PinnedHostArena {
 /// True while `stream` is being captured into a CUDA graph.
 fn stream_is_capturing(stream: &CudaStream) -> bool {
     let mut st = cu::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
     let res = unsafe { cu::cuStreamIsCapturing(stream.cu_stream(), &mut st) };
     res != cu::CUresult::CUDA_SUCCESS || st != cu::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
 }
@@ -220,6 +225,7 @@ impl<T: Copy> FallbackHtod<T> for Arc<CudaStream> {
     /// a buffer queued kernels have not read yet).
     fn memcpy_htod_fallback<D: DevicePtrMut<T>>(&self, src: &[T], dst: &mut D) -> Result<()> {
         let nbytes = core::mem::size_of_val(src);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             let _ = self.context().bind_to_thread();
             let (dst_ptr, _guard) = dst.device_ptr_mut(self);
@@ -237,12 +243,14 @@ impl Drop for PinnedHostArena {
     fn drop(&mut self) {
         // Queued copies may still read the staging ring: let them finish before freeing it.
         if let Some((_, ev)) = self.pending.back() {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             unsafe {
                 let _ = cu::cuEventSynchronize(ev.0);
             }
         }
         self.pending.clear();
         if !self.base.is_null() {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             unsafe {
                 let _ = cu::cuMemFreeHost(self.base as *mut core::ffi::c_void);
             }
@@ -266,6 +274,7 @@ fn all_pairs_p2p(ctxs: &[Arc<CudaContext>]) -> bool {
                 continue;
             }
             let mut ok = 0i32;
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             if unsafe { cu::cuDeviceCanAccessPeer(&mut ok, di, dj) } != cu::CUresult::CUDA_SUCCESS || ok == 0 {
                 return false;
             }
@@ -361,6 +370,7 @@ impl PushP2pShm {
         if !ar_push_p2p_enabled(w) || w <= 1 || w > 8 {
             return None;
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             for i in 0..w {
                 for j in 0..w {
@@ -417,6 +427,7 @@ impl PushP2pShm {
 impl Drop for PushP2pShm {
     fn drop(&mut self) {
         for (ctx, p) in self.dev_allocs.drain(..) {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             unsafe {
                 let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
                 let _ = cu::cuMemFree_v2(p);
@@ -558,6 +569,7 @@ impl HostAr {
         let slots_per_parity = w + 1;
         let mut cap = HOST_AR_CAP_DEFAULT;
         let mut host: *mut core::ffi::c_void = core::ptr::null_mut();
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             if cu::cuCtxSetCurrent(ctxs[0].cu_ctx()) != cu::CUresult::CUDA_SUCCESS {
                 return None;
@@ -578,6 +590,7 @@ impl HostAr {
         }
         let hier_hosts = if w == 8 && ar_hier_enabled() && !ar_host_cpu_enabled() && ar_q8_enabled() {
             let group_bytes = 2 * 5 * cap * 2;
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             unsafe {
                 let mut h0: *mut core::ffi::c_void = core::ptr::null_mut();
                 let mut h1: *mut core::ffi::c_void = core::ptr::null_mut();
@@ -658,11 +671,13 @@ impl HostAr {
 impl Drop for HostAr {
     fn drop(&mut self) {
         if !self.host.is_null() {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             unsafe {
                 let _ = cu::cuMemFreeHost(self.host);
             }
         }
         if let Some([h0, h1]) = self.hier_hosts {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             unsafe {
                 if !h0.is_null() {
                     let _ = cu::cuMemFreeHost(h0);
@@ -717,6 +732,7 @@ impl PinnedRingShm {
         if w <= 1 || w > 8 {
             return None;
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             for i in 0..w {
                 for j in 0..w {
@@ -798,6 +814,7 @@ impl PinnedRingShm {
         let flags_bytes = 2 * SHM_RING_SLOTS * FLAG_SLOT_BYTES;
         let total_bytes = payload_bytes + flags_bytes;
         let mut host_base: *mut core::ffi::c_void = core::ptr::null_mut();
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             if cu::cuCtxSetCurrent(ctxs[0].cu_ctx()) != cu::CUresult::CUDA_SUCCESS {
                 return None;
@@ -850,12 +867,14 @@ impl PinnedRingShm {
 impl Drop for PinnedRingShm {
     fn drop(&mut self) {
         for (ctx, p) in self.dev_allocs.drain(..) {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             unsafe {
                 let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
                 let _ = cu::cuMemFree_v2(p);
             }
         }
         if !self.host_base.is_null() {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             unsafe {
                 let _ = cu::cuMemFreeHost(self.host_base);
             }
@@ -1117,6 +1136,7 @@ impl P2pRingShm {
             funcs_q8.push(m.load_function("p2p_ring_q8").ok()?);
             funcs_bf16.push(m.load_function("p2p_ring_bf16").ok()?);
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             for i in 0..w {
                 if cu::cuCtxSetCurrent(ctxs[i].cu_ctx()) != cu::CUresult::CUDA_SUCCESS {
@@ -1194,6 +1214,7 @@ impl P2pRingShm {
             .arg(&len)
             .arg(&poll_ns)
             .arg(&bidir);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1202,6 +1223,7 @@ impl P2pRingShm {
 impl Drop for P2pRingShm {
     fn drop(&mut self) {
         for (ctx, p) in self.dev_allocs.drain(..) {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             unsafe {
                 let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
                 let _ = cu::cuMemFree_v2(p);
@@ -1360,6 +1382,7 @@ impl LlShm {
         let r_off = w * s1_stride;
         let buf_stride = r_off + LL_Q8_SLOT_BYTES;
         let bytes = LL_BUFS * buf_stride;
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             for (q, ctx) in ctxs.iter().enumerate() {
                 let mut p: cu::CUdeviceptr = 0;
@@ -1404,6 +1427,8 @@ impl LlShm {
         let r_off = 8 * s1_stride;
         let buf_stride = r_off + LL_SLOT_BYTES;
         let bytes = LL_BUFS * buf_stride; // 3 * 1.25 MiB = 3.75 MiB per GPU
+
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             for (q, ctx) in ctxs.iter().enumerate() {
                 let mut p: cu::CUdeviceptr = 0;
@@ -1433,6 +1458,7 @@ impl LlShm {
     fn alloc_push(&mut self, ctxs: &[Arc<CudaContext>]) -> bool {
         let w = ctxs.len();
         let bytes = LL_BUFS * 8 * LL_SLOT_BYTES;
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             for i in 0..w {
                 if cu::cuCtxSetCurrent(ctxs[i].cu_ctx()) != cu::CUresult::CUDA_SUCCESS {
@@ -1474,6 +1500,7 @@ impl LlShm {
 
     fn alloc_host(&mut self, ctxs: &[Arc<CudaContext>]) -> bool {
         for (ctx, p) in self.dev_allocs.drain(..) {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             unsafe {
                 let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
                 let _ = cu::cuMemFree_v2(p);
@@ -1527,6 +1554,7 @@ impl LlShm {
                 .arg(&self.sender_stride_q8)
                 .arg(&self.mode_q8)
                 .arg(&poll_ns);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             unsafe { lb.launch(cfg) }?;
             off += chunk;
         }
@@ -1567,6 +1595,7 @@ impl LlShm {
                 .arg(&self.sender_stride2)
                 .arg(&self.mode2)
                 .arg(&poll_ns);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             unsafe { lb.launch(cfg) }?;
             off += chunk;
         }
@@ -1606,6 +1635,7 @@ impl LlShm {
                 .arg(&self.sender_stride)
                 .arg(&self.mode)
                 .arg(&poll_ns);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             unsafe { lb.launch(cfg) }?;
             off += chunk;
         }
@@ -1616,6 +1646,7 @@ impl LlShm {
 impl Drop for LlShm {
     fn drop(&mut self) {
         for (ctx, p) in self.dev_allocs.drain(..) {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             unsafe {
                 let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
                 let _ = cu::cuMemFree_v2(p);
@@ -1623,6 +1654,7 @@ impl Drop for LlShm {
         }
         for h in [self.host_base, self.host2, self.host_q8] {
             if !h.is_null() {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 unsafe {
                     let _ = cu::cuMemFreeHost(h);
                 }
@@ -1640,6 +1672,7 @@ fn alloc_mapped_host_bytes(
     ptrs: &mut [[u64; 8]; 8],
 ) -> Option<*mut core::ffi::c_void> {
     let mut base: *mut core::ffi::c_void = core::ptr::null_mut();
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
     unsafe {
         if cu::cuCtxSetCurrent(ctxs[0].cu_ctx()) != cu::CUresult::CUDA_SUCCESS
             || cu::cuMemHostAlloc(&mut base, bytes, CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP) != cu::CUresult::CUDA_SUCCESS
@@ -1674,6 +1707,7 @@ fn alloc_mapped_host(
     ptrs: &mut [[u64; 8]; 8],
 ) -> Option<*mut core::ffi::c_void> {
     let mut base: *mut core::ffi::c_void = core::ptr::null_mut();
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
     unsafe {
         if cu::cuCtxSetCurrent(ctxs[0].cu_ctx()) != cu::CUresult::CUDA_SUCCESS
             || cu::cuMemHostAlloc(&mut base, bytes, CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP) != cu::CUresult::CUDA_SUCCESS
@@ -1708,6 +1742,7 @@ unsafe impl Sync for RawCudaEvent {}
 impl RawCudaEvent {
     fn new_disable_timing(ctx: &CudaContext) -> Result<Self> {
         let mut ev: cu::CUevent = std::ptr::null_mut();
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             let set_res = cu::cuCtxSetCurrent(ctx.cu_ctx());
             if set_res != cu::CUresult::CUDA_SUCCESS {
@@ -1725,6 +1760,7 @@ impl RawCudaEvent {
 impl Drop for RawCudaEvent {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             unsafe {
                 let _ = cu::cuEventDestroy_v2(self.0);
             }
@@ -2140,6 +2176,7 @@ impl TpEventBarrier {
             }
             Ok(())
         };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             let _ = cu::cuCtxSetCurrent(self.ctxs[g].cu_ctx());
         }
@@ -2148,8 +2185,10 @@ impl TpEventBarrier {
             while off < n {
                 let l = (n - off).min(cap);
                 let b = ha.parity[g].fetch_add(1, Ordering::Relaxed) & 1;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 let slot = |r: usize| unsafe { (ha.host as *mut u16).add((b * slots_per_p + r) * cap) };
                 k.ar_f32_to_bf16(send, own, off as u32, l as u32)?;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 ck(unsafe { cu::cuMemcpyDtoHAsync_v2(slot(g).cast(), sp, l * 2, raw) }, "upload")?;
                 s.synchronize()?;
                 barrier.wait();
@@ -2162,13 +2201,16 @@ impl TpEventBarrier {
                     for (p, slot_p) in ptrs.iter_mut().enumerate().take(w) {
                         *slot_p = slot(p) as *const u16;
                     }
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                     unsafe { reduce_bf16_slice_avx2(&ptrs[..w], out_s, i_a, i_b) };
                 } else {
                     for idx in i_a..i_b {
                         let mut sum = 0.0f32;
                         for p in 0..w {
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                             sum += host_bf16_bits_to_f32(unsafe { *slot(p).add(idx) });
                         }
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                         unsafe {
                             *out_s.add(idx) = host_f32_to_bf16_bits(sum);
                         }
@@ -2178,13 +2220,16 @@ impl TpEventBarrier {
                 for idx in i_a..i_b {
                     let mut sum = 0.0f32;
                     for p in 0..w {
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                         sum += host_bf16_bits_to_f32(unsafe { *slot(p).add(idx) });
                     }
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                     unsafe {
                         *out_s.add(idx) = host_f32_to_bf16_bits(sum);
                     }
                 }
                 barrier.wait();
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 ck(unsafe { cu::cuMemcpyHtoDAsync_v2(sp, out_s.cast(), l * 2, raw) }, "download")?;
                 k.ar_bf16_to_f32(own, off as u32, send, l as u32)?;
                 off += l;
@@ -2199,10 +2244,12 @@ impl TpEventBarrier {
         while off < n {
             let l = (n - off).min(cap);
             let b = ha.parity[g].fetch_add(1, Ordering::Relaxed) & 1;
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             let slot = |r: usize| unsafe { (ha.host as *mut u16).add((b * slots_per_p + r) * cap) };
             let seg = host_ar_seg(l, w);
             let range = |p: usize| ((p * seg).min(l), ((p + 1) * seg).min(l));
             k.ar_f32_to_bf16(send, own, off as u32, l as u32)?;
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             ck(unsafe { cu::cuMemcpyDtoHAsync_v2(slot(g).cast(), sp, l * 2, raw) }, "upload")?;
             self.record_ready_cur(g, s)?;
             barrier.wait();
@@ -2216,11 +2263,13 @@ impl TpEventBarrier {
                         continue;
                     }
                     let dst = rp + (j * m * 2) as u64;
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                     ck(unsafe { cu::cuMemcpyHtoDAsync_v2(dst, slot(p).add(a).cast(), m * 2, raw) }, "seg download")?;
                     j += 1;
                 }
                 k.ar_bf16_seg_sum(own, (off + a) as u32, recv, (w - 1) as u32, m as u32, send, a as u32)?;
                 let src = sp + (a * 2) as u64;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 ck(unsafe { cu::cuMemcpyDtoHAsync_v2(slot(g).add(a).cast(), src, m * 2, raw) }, "seg upload")?;
             }
             self.record_done_cur(g, s)?;
@@ -2233,6 +2282,7 @@ impl TpEventBarrier {
                 let (pa, pb) = range(p);
                 if pb > pa {
                     let dst = sp + (pa * 2) as u64;
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                     ck(unsafe { cu::cuMemcpyHtoDAsync_v2(dst, slot(p).add(pa).cast(), (pb - pa) * 2, raw) }, "gather")?;
                 }
             }
@@ -2276,6 +2326,7 @@ impl TpEventBarrier {
             }
             Ok(())
         };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             let _ = cu::cuCtxSetCurrent(my_ctx);
         }
@@ -2296,6 +2347,7 @@ impl TpEventBarrier {
                 }
             };
             let wait_peer = |evs: &[RawCudaEvent], peer: usize| -> Result<()> {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 let res = unsafe { cu::cuStreamWaitEvent(raw, evs[peer].0, 0) };
                 if res != cu::CUresult::CUDA_SUCCESS {
                     bail!("ce ring cuStreamWaitEvent(rank {g} <- {peer}) failed: {res:?}");
@@ -2303,6 +2355,7 @@ impl TpEventBarrier {
                 Ok(())
             };
             let rec = |evs: &[RawCudaEvent]| -> Result<()> {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 let res = unsafe { cu::cuEventRecord(evs[g].0, raw) };
                 if res != cu::CUresult::CUDA_SUCCESS {
                     bail!("ce ring cuEventRecord(rank {g}) failed: {res:?}");
@@ -2339,6 +2392,7 @@ impl TpEventBarrier {
                     if mo > 0 {
                         let dst = peer_gptr(next, dst_slot);
                         ck(
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                             unsafe { cu::cuMemcpyPeerAsync(dst, next_ctx, ha.send_ptrs[g], my_ctx, mo + mo / 8, raw) },
                             "rs push",
                         )?;
@@ -2377,6 +2431,7 @@ impl TpEventBarrier {
                         let src_ptr = if h == 0 { ha.send_ptrs[g] } else { peer_gptr(g, (step - 1) & 1) };
                         let dst = peer_gptr(next, dst_slot);
                         ck(
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                             unsafe { cu::cuMemcpyPeerAsync(dst, next_ctx, src_ptr, my_ctx, mo + mo / 8, raw) },
                             "ag push",
                         )?;
@@ -2418,6 +2473,7 @@ impl TpEventBarrier {
                     if mi > 0 {
                         let src = peer_gptr(prev, src_slot);
                         ck(
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                             unsafe { cu::cuMemcpyPeerAsync(recv_ptr, my_ctx, src, prev_ctx, mi + mi / 8, raw) },
                             "rs pull",
                         )?;
@@ -2450,6 +2506,7 @@ impl TpEventBarrier {
                     if mi > 0 {
                         let src = peer_gptr(prev, src_slot);
                         let dst = peer_gptr(g, out_slot);
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                         ck(unsafe { cu::cuMemcpyPeerAsync(dst, my_ctx, src, prev_ctx, mi + mi / 8, raw) }, "ag pull")?;
                         k.ar_q8_to_f32(own, (off + ai) as u32, &gather[out_slot], mi as u32, mi as u32)?;
                     }
@@ -2496,6 +2553,7 @@ impl TpEventBarrier {
             }
             Ok(())
         };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             let _ = cu::cuCtxSetCurrent(my_ctx);
         }
@@ -2523,7 +2581,9 @@ impl TpEventBarrier {
                     let sq = ha.send_ptrs[p] + a as u64;
                     let ss = ha.send_ptrs[p] + (l + (a / 32) * 4) as u64;
                     let pctx = self.ctxs[p].cu_ctx();
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                     ck(unsafe { cu::cuMemcpyPeerAsync(dq, my_ctx, sq, pctx, m, raw) }, "rs q")?;
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                     ck(unsafe { cu::cuMemcpyPeerAsync(ds, my_ctx, ss, pctx, m / 8, raw) }, "rs s")?;
                     j += 1;
                 }
@@ -2553,6 +2613,7 @@ impl TpEventBarrier {
                     let dst = ha.send_ptrs[g] + (j * q8_packed_stride(seg)) as u64;
                     let src = ha.red_ptrs[p];
                     let pctx = self.ctxs[p].cu_ctx();
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                     ck(unsafe { cu::cuMemcpyPeerAsync(dst, my_ctx, src, pctx, mm + mm / 8, raw) }, "ag q8")?;
                 }
                 j += 1;
@@ -2619,6 +2680,7 @@ impl TpEventBarrier {
             }
             Ok(())
         };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             let _ = cu::cuCtxSetCurrent(self.ctxs[g].cu_ctx());
         }
@@ -2628,8 +2690,10 @@ impl TpEventBarrier {
                 let l = (n - off).min(cap);
                 let q8_bytes = l + (l / 8); // contiguous `[l i8 quants | (l/32) f32 scales]`
                 let b = ha.parity[g].fetch_add(1, Ordering::Relaxed) & 1;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 let slot = |r: usize| unsafe { (ha.host as *mut u8).add((b * slots_per_p + r) * cap * 2) };
                 k.ar_f32_to_q8(send, l as u32, own, off as u32, l as u32)?;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 ck(unsafe { cu::cuMemcpyDtoHAsync_v2(slot(g).cast(), sp, q8_bytes, raw) }, "upload q8")?;
                 s.synchronize()?;
                 barrier.wait();
@@ -2650,6 +2714,7 @@ impl TpEventBarrier {
                         for (p, slot_p) in ptrs.iter_mut().enumerate().take(w) {
                             *slot_p = slot(p) as *const u8;
                         }
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                         unsafe { reduce_q8_blocks_avx2(&ptrs[..w], out_s, l, blk_a, blk_b) };
                     }
                 } else {
@@ -2657,9 +2722,12 @@ impl TpEventBarrier {
                         let mut acc = [0.0f32; 32];
                         for p in 0..w {
                             let ps_base = slot(p);
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                             let pq = unsafe { (ps_base as *const i8).add(bi * 32) };
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                             let d = unsafe { *(ps_base.add(l + bi * 4) as *const f32) };
                             for (lane, a_lane) in acc.iter_mut().enumerate() {
+                                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                                 *a_lane += (unsafe { *pq.add(lane) } as f32) * d;
                             }
                         }
@@ -2672,6 +2740,7 @@ impl TpEventBarrier {
                         }
                         let out_d = amax / 127.0;
                         let inv_d = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                         unsafe {
                             *(out_s.add(l + bi * 4) as *mut f32) = out_d;
                             let oq = (out_s as *mut i8).add(bi * 32);
@@ -2686,6 +2755,7 @@ impl TpEventBarrier {
                 }
                 barrier.wait();
 
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 ck(unsafe { cu::cuMemcpyHtoDAsync_v2(sp, out_s.cast(), q8_bytes, raw) }, "download q8")?;
                 k.ar_q8_to_f32(own, off as u32, send, l as u32, l as u32)?;
                 off += l;
@@ -2710,12 +2780,14 @@ impl TpEventBarrier {
             let l = (n - off).min(cap);
             let q8_bytes = l + l / 8;
             let b = ha.parity[g].fetch_add(1, Ordering::Relaxed) & 1;
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             let slot = |r: usize| unsafe { (ha.host as *mut u8).add((b * slots_per_p + r) * cap * 2) };
             let seg = host_ar_seg(l, w);
             let seg_pack = q8_packed_stride(seg);
             debug_assert!(w * seg_pack <= cap * 2);
             let range = |p: usize| ((p * seg).min(l), ((p + 1) * seg).min(l));
             k.ar_f32_to_q8(send, l as u32, own, off as u32, l as u32)?;
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             ck(unsafe { cu::cuMemcpyDtoHAsync_v2(slot(g).cast(), sp, q8_bytes, raw) }, "upload q8")?;
             self.record_ready_cur(g, s)?;
             barrier.wait();
@@ -2730,13 +2802,18 @@ impl TpEventBarrier {
                     }
                     let dq = rp + (j * m) as u64;
                     let ds = rp + (rs + j * (m / 32) * 4) as u64;
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                     ck(unsafe { cu::cuMemcpyHtoDAsync_v2(dq, slot(p).add(a).cast(), m, raw) }, "seg download q")?;
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                     let src_s = unsafe { slot(p).add(l + (a / 32) * 4) };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                     ck(unsafe { cu::cuMemcpyHtoDAsync_v2(ds, src_s.cast(), m / 8, raw) }, "seg download s")?;
                     j += 1;
                 }
                 k.ar_q8_seg_sum(own, (off + a) as u32, recv, rs as u32, (w - 1) as u32, m as u32, send, 0, m as u32)?;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 let dst_w = unsafe { slot(w).add(g * seg_pack) };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 ck(unsafe { cu::cuMemcpyDtoHAsync_v2(dst_w.cast(), sp, m + m / 8, raw) }, "seg upload q8")?;
             }
             self.record_done_cur(g, s)?;
@@ -2750,11 +2827,13 @@ impl TpEventBarrier {
                 let (pa, pb) = range(p);
                 if pb > pa {
                     let mm = pb - pa;
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                     let src_w = unsafe { slot(w).add(p * seg_pack) };
                     let gp = {
                         let (ptr, _g) = gather[j].device_ptr(s);
                         ptr
                     };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                     ck(unsafe { cu::cuMemcpyHtoDAsync_v2(gp, src_w.cast(), mm + mm / 8, raw) }, "gather q8")?;
                 }
                 j += 1;
@@ -2820,6 +2899,7 @@ impl TpEventBarrier {
             }
             Ok(())
         };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             let _ = cu::cuCtxSetCurrent(self.ctxs[g].cu_ctx());
         }
@@ -2828,6 +2908,7 @@ impl TpEventBarrier {
             let l = (n - off).min(cap);
             let q8_bytes = l + l / 8;
             let b = ha.parity[g].fetch_add(1, Ordering::Relaxed) & 1;
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             let hslot = |hg: usize, r: usize| unsafe { (hier_hosts[hg] as *mut u8).add((b * 5 + r) * cap * 2) };
             let seg4 = host_ar_seg(l, 4);
             let seg4_pack = q8_packed_stride(seg4);
@@ -2838,6 +2919,7 @@ impl TpEventBarrier {
 
             // Step 1: NUMA-local contiguous Q8 upload.
             k.ar_f32_to_q8(send, l as u32, own, off as u32, l as u32)?;
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             ck(unsafe { cu::cuMemcpyDtoHAsync_v2(hslot(grp, sub).cast(), sp, q8_bytes, raw) }, "hier upload q8")?;
             self.record_ready_cur(g, s)?;
             barrier.wait();
@@ -2854,14 +2936,20 @@ impl TpEventBarrier {
                     }
                     let dq = rp + (j * m) as u64;
                     let ds = rp + (rs3 + j * (m / 32) * 4) as u64;
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                     let src_q = unsafe { hslot(grp, p).add(a) };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                     let src_s = unsafe { hslot(grp, p).add(l + (a / 32) * 4) };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                     ck(unsafe { cu::cuMemcpyHtoDAsync_v2(dq, src_q.cast(), m, raw) }, "hier seg dl q")?;
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                     ck(unsafe { cu::cuMemcpyHtoDAsync_v2(ds, src_s.cast(), m / 8, raw) }, "hier seg dl s")?;
                     j += 1;
                 }
                 k.ar_q8_seg_sum(own, (off + a) as u32, recv, rs3 as u32, 3, m as u32, send, 0, m as u32)?;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 let dst_b = unsafe { hslot(grp, 4).add(sub * seg4_pack) };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 ck(unsafe { cu::cuMemcpyDtoHAsync_v2(dst_b.cast(), sp, m + m / 8, raw) }, "hier bridge ul")?;
             }
             self.record_done_cur(g, s)?;
@@ -2870,12 +2958,17 @@ impl TpEventBarrier {
 
             // Step 3: Cross-NUMA partner exchange (`g ^ 4`, `nsrc = 1`) -> NUMA-local `slot(sub)`.
             if m > 0 {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 let src_b = unsafe { hslot(other, 4).add(sub * seg4_pack) };
                 let ds = rp + seg4 as u64;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 ck(unsafe { cu::cuMemcpyHtoDAsync_v2(rp, src_b.cast(), m, raw) }, "hier xnuma dl q")?;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 let src_bs = unsafe { src_b.add(m) };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 ck(unsafe { cu::cuMemcpyHtoDAsync_v2(ds, src_bs.cast(), m / 8, raw) }, "hier xnuma dl s")?;
                 k.ar_q8_seg_sum(own, (off + a) as u32, recv, seg4 as u32, 1, m as u32, send, 0, m as u32)?;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 ck(unsafe { cu::cuMemcpyDtoHAsync_v2(hslot(grp, sub).cast(), sp, m + m / 8, raw) }, "hier final ul")?;
             }
             self.record_mid_cur(g, s)?;
@@ -2896,6 +2989,7 @@ impl TpEventBarrier {
                         let (ptr, _g) = gather[j].device_ptr(s);
                         ptr
                     };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                     ck(unsafe { cu::cuMemcpyHtoDAsync_v2(gp, src_g.cast(), mm + mm / 8, raw) }, "hier gather")?;
                 }
                 j += 1;
@@ -2936,6 +3030,7 @@ impl TpEventBarrier {
             return Some(Ok(()));
         }
         let mut run = || -> Result<()> {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             unsafe {
                 let _ = cu::cuCtxSetCurrent(self.ctxs[g].cu_ctx());
             }
@@ -2945,6 +3040,7 @@ impl TpEventBarrier {
                 let chunk = (total - off).min(SHM_SLOT_FLOATS);
                 let slot = self.per_rank_seq[g].fetch_add(1, Ordering::Relaxed) & (SHM_RING_SLOTS - 1);
                 k.shm_write(shm.dev_ptrs[slot][g], own_buf, off as u32, chunk as u32)?;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 unsafe {
                     let res = cu::cuEventRecord(self.ring_events[g][slot].0, s.cu_stream());
                     if res != cu::CUresult::CUDA_SUCCESS {
@@ -2952,6 +3048,7 @@ impl TpEventBarrier {
                     }
                 }
                 barrier.wait();
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 unsafe {
                     let raw_s = s.cu_stream();
                     for p in 0..w {
@@ -2989,6 +3086,7 @@ impl TpEventBarrier {
         if self.world() <= 1 {
             return Ok(());
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         let res = unsafe { cu::cuEventRecord(evs[gi].0, stream.cu_stream()) };
         if res != cu::CUresult::CUDA_SUCCESS {
             bail!("cuEventRecord({name}[{gi}]) failed: {:?}", res);
@@ -3008,6 +3106,7 @@ impl TpEventBarrier {
             if p == gi {
                 continue;
             }
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             let res = unsafe { cu::cuStreamWaitEvent(raw_s, evs[p].0, 0) };
             if res != cu::CUresult::CUDA_SUCCESS {
                 bail!("cuStreamWaitEvent(stream[{gi}] <- {name}[{p}]) failed: {:?}", res);
@@ -3052,6 +3151,7 @@ impl TpEventBarrier {
         if self.world() <= 1 {
             return Ok(());
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             let _ = cu::cuCtxSetCurrent(self.ctxs[gi].cu_ctx());
         }
@@ -3070,6 +3170,7 @@ impl TpEventBarrier {
         if self.world() <= 1 {
             return Ok(());
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             let _ = cu::cuCtxSetCurrent(self.ctxs[gi].cu_ctx());
         }
@@ -3088,6 +3189,7 @@ impl TpEventBarrier {
         if self.world() <= 1 {
             return Ok(());
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             let _ = cu::cuCtxSetCurrent(self.ctxs[gi].cu_ctx());
         }
@@ -3106,6 +3208,7 @@ impl TpEventBarrier {
         if self.world() <= 1 {
             return Ok(());
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             let _ = cu::cuCtxSetCurrent(self.ctxs[gi].cu_ctx());
         }
@@ -3155,6 +3258,7 @@ impl TpScopePool {
             let hdl = std::thread::Builder::new()
                 .name(format!("tllm-tp-{idx}"))
                 .spawn(move || {
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                     unsafe {
                         let _ = cu::cuCtxSetCurrent(ctx_w.cu_ctx());
                     }
@@ -3171,6 +3275,7 @@ impl TpScopePool {
                             last_gen = st.gen;
                             (last_gen, st.data, st.call.unwrap())
                         };
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                             call(data, idx);
                         }));
@@ -3195,6 +3300,7 @@ impl TpScopePool {
         if w == 0 {
             return Ok(Vec::new());
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
         unsafe {
             let _ = cu::cuCtxSetCurrent(self.ctxs[0].cu_ctx());
         }
@@ -3300,6 +3406,7 @@ impl TpGroup {
         let shared = (1..ordinals.len()).any(|i| ordinals[..i].contains(&ordinals[i]));
         for &o in ordinals {
             let ctx = CudaContext::new(o)?;
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             unsafe { ctx.disable_event_tracking() };
             let mut k = Kernels::load(&ctx)?;
             if shared {
@@ -3372,6 +3479,7 @@ impl TpGroup {
             return;
         }
         for i in 0..self.world() {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
             if unsafe { cu::cuCtxSetCurrent(self.ctxs[i].cu_ctx()) } != cu::CUresult::CUDA_SUCCESS {
                 continue;
             }
@@ -3379,6 +3487,7 @@ impl TpGroup {
                 if i == j {
                     continue;
                 }
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel events, peer access, IPC, or sync
                 unsafe { cu::cuCtxEnablePeerAccess(self.ctxs[j].cu_ctx(), 0) };
             }
         }

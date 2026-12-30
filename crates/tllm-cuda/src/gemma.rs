@@ -144,6 +144,7 @@ fn with_device_subslice<T, R>(
 ) -> R {
     assert!(off.checked_add(len).is_some_and(|end| end <= base.len()));
     let (ptr, _guard) = base.device_ptr(s);
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
     let view = core::mem::ManuallyDrop::new(unsafe {
         s.upgrade_device_ptr::<T>(ptr + (off * core::mem::size_of::<T>()) as u64, len)
     });
@@ -1462,6 +1463,7 @@ impl GemmaBackend {
         isq: IsqMode,
     ) -> Result<GemmaBackend> {
         let ctx = CudaContext::new(ordinal).context("create CUDA context")?;
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
         unsafe { ctx.disable_event_tracking() };
         let (s, is_capturable) = match ctx.new_stream() {
             Ok(ns) => (ns, true),
@@ -1581,6 +1583,7 @@ impl GemmaBackend {
             // Drain stream-ordered frees of raw Q8_0 weights and trim the default mempool so
             // KV pool sizing sees 100% of freed VRAM (zero extra VRAM for repacked weights!).
             s.synchronize()?;
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe {
                 let mut pool: sys::CUmemoryPool = std::ptr::null_mut();
                 if sys::cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device()) == sys::CUresult::CUDA_SUCCESS
@@ -3180,6 +3183,7 @@ impl GemmaBackend {
                 ws.logits_h = None;
                 // SAFETY: plain page-locked allocation; every element read below is first written
                 // by the DMA that precedes the read (`as_slice` waits on its event).
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
                 ws.logits_h = Some(unsafe { s.context().alloc_pinned_with_flags::<f32>(b_actual * v, 0)? });
             }
             let pinned = ws.logits_h.as_mut().unwrap();
@@ -4899,6 +4903,7 @@ impl GemmaBackend {
             stream: stream.clone(),
         };
 
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
         unsafe { self.ctx.disable_event_tracking() };
         stream.synchronize()?;
         stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
@@ -5737,6 +5742,7 @@ pub mod gk {
             let cfg = LaunchConfig { grid_dim: (n_out.div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             let mut lb = self.stream.launch_builder(&rk.gemv[vi]);
             lb.arg(y).arg(&w.qs).arg(&w.scales).arg(x_act).arg(&m).arg(&n_in).arg(&n_out).arg(&n_out_al);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             Ok(())
         }
@@ -5772,6 +5778,7 @@ pub mod gk {
                 .arg(&n_out)
                 .arg(&n_out_al)
                 .arg(&n_splits);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             if n_splits > 1 {
                 let n = m * n_out;
@@ -5779,6 +5786,7 @@ pub mod gk {
                     LaunchConfig { grid_dim: (n.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
                 let mut lb = self.stream.launch_builder(&rk.sk_red);
                 lb.arg(y).arg(part).arg(&n).arg(&n_splits);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
                 unsafe { lb.launch(cfg) }?;
             }
             Ok(())
@@ -5824,6 +5832,7 @@ pub mod gk {
                 .arg(&n_kv_heads)
                 .arg(&scale)
                 .arg(&kv_dtype);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             Ok(())
         }
@@ -5846,6 +5855,7 @@ pub mod gk {
             let n_out_al_u = n_out_al as u32;
             let mut lb = self.stream.launch_builder(&rk.repack);
             lb.arg(&mut qs).arg(&mut scales).arg(w_raw).arg(&n_in_u).arg(&n_out_u).arg(&n_out_al_u);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             Ok(Some(RepackedQ8 { qs, scales, n_in, n_out, n_out_al }))
         }
@@ -5865,6 +5875,7 @@ pub mod gk {
                 LaunchConfig { grid_dim: (total_blks.div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             let mut lb = self.stream.launch_builder(&rk.quant_split);
             lb.arg(a_qs).arg(a_scales).arg(x).arg(&m).arg(&n_in).arg(&m_al);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             Ok(())
         }
@@ -5885,6 +5896,7 @@ pub mod gk {
             let cfg = LaunchConfig { grid_dim: (m, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             let mut lb = self.stream.launch_builder(&rk.norm_quant_split);
             lb.arg(a_qs).arg(a_scales).arg(x).arg(weight).arg(&eps).arg(&m).arg(&n_in).arg(&m_al);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             Ok(())
         }
@@ -5906,6 +5918,7 @@ pub mod gk {
             let cfg = LaunchConfig { grid_dim: (m, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             let mut lb = self.stream.launch_builder(&rk.norm_add_quant_split);
             lb.arg(a_qs).arg(a_scales).arg(x_io).arg(add_in).arg(weight).arg(&eps).arg(&m).arg(&n_in).arg(&m_al);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             Ok(())
         }
@@ -5937,6 +5950,7 @@ pub mod gk {
                 .arg(&m)
                 .arg(&n_in)
                 .arg(&m_al);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             Ok(())
         }
@@ -5958,6 +5972,7 @@ pub mod gk {
             let cfg = LaunchConfig { grid_dim: (m, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             let mut lb = self.stream.launch_builder(&rk.post_add_quant_split);
             lb.arg(a_qs).arg(a_scales).arg(x_io).arg(o_in).arg(post_w).arg(&eps).arg(&m).arg(&n_in).arg(&m_al);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             Ok(())
         }
@@ -5979,6 +5994,7 @@ pub mod gk {
                 LaunchConfig { grid_dim: (total_blks.div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             let mut lb = self.stream.launch_builder(&rk.gelu_mul_quant_split);
             lb.arg(a_qs).arg(a_scales).arg(pe).arg(ple_tok).arg(&m).arg(&n_in).arg(&m_al);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             Ok(())
         }
@@ -6013,6 +6029,7 @@ pub mod gk {
                 .arg(&n_out)
                 .arg(&n_out_al)
                 .arg(&m_al);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             Ok(())
         }
@@ -6050,6 +6067,7 @@ pub mod gk {
                 .arg(&inter)
                 .arg(&n_out_al)
                 .arg(&m_al);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             Ok(())
         }
@@ -6122,6 +6140,7 @@ pub mod gk {
                 .arg(&own)
                 .arg(&eps)
                 .arg(&kv_dtype);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             Ok(())
         }
@@ -6156,6 +6175,7 @@ pub mod gk {
             };
             let mut lb = self.stream.launch_builder(fun);
             lb.arg(out_act).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&inter);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             Ok(true)
         }
@@ -6212,6 +6232,7 @@ pub mod gk {
             };
             let mut lb = self.stream.launch_builder(&fs[vi]);
             lb.arg(&mut *y).arg(part).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out).arg(&n_splits);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             if n_splits > 1 {
                 let n = m * n_out;
@@ -6219,6 +6240,7 @@ pub mod gk {
                     LaunchConfig { grid_dim: (n.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
                 let mut lb = self.stream.launch_builder(red);
                 lb.arg(y).arg(part).arg(&n).arg(&n_splits);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
                 unsafe { lb.launch(cfg) }?;
             }
             Ok(true)
@@ -6357,12 +6379,14 @@ pub mod gk {
                 .arg(&softcap)
                 .arg(&kv_dtype)
                 .arg(&n_splits);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             if n_splits > 1 {
                 let total_q = batch * n_q_heads;
                 let cfg = LaunchConfig { grid_dim: (total_q, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
                 let mut lb = self.stream.launch_builder(attn_red);
                 lb.arg(out).arg(&self.partials).arg(&total_q).arg(&n_splits).arg(&head_dim);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
                 unsafe { lb.launch(cfg) }?;
             }
             Ok(())

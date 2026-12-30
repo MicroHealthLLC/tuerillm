@@ -204,6 +204,7 @@ pub(crate) fn build_synthetic_nemotron_h_gguf(tag: &str, quant: bool, tokenizer:
     }
     b = b.tensor("output_norm.weight", &[hidden as u64], GgmlType::F32, f32_bytes(&ones_h));
     b = b.tensor("output.weight", &[hidden as u64, vocab as u64], GgmlType::F32, f32_bytes(&pat(hidden * vocab, 99.0)));
+    // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
     let dir = std::env::temp_dir().join(format!("tllm-wgpu-nemotron-{tag}-{}", crate::test_uid()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("nemotron_h_moe.gguf");

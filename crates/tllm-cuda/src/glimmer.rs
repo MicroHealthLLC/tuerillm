@@ -588,6 +588,7 @@ mod tests {
     fn ripple_config_parses_both_gguf_conventions() {
         let d = RippleDims::tiny_gpu();
         let w = RippleWeights::synthetic(d.clone(), false);
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-cuda-ripple-cfg-{}", std::process::id()));
         for style in [VresStyle::Tensor, VresStyle::Metadata] {
             let path = w.write_gguf(&dir.join(format!("{style:?}")), style, GgmlType::F32);

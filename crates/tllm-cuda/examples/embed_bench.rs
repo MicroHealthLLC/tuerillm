@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use tllm_cuda::embed::{EmbedBackend, EmbedConfig};
 
 fn main() -> Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let mut args = std::env::args().skip(1);
     let path = args.next().context("usage: embed_bench <model.safetensors> [seq_len] [batch] [iters]")?;
     let seq_len: usize = args.next().map(|s| s.parse()).transpose()?.unwrap_or(128);

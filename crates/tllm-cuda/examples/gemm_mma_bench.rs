@@ -13,6 +13,7 @@ use cudarc::driver::CudaContext;
 use tllm_cuda::ptx::Kernels;
 
 fn main() -> Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let seq: u32 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(256);
 
     let ctx = CudaContext::new(0)?;

@@ -644,6 +644,7 @@ impl Env {
             extra_config_dirs,
             bin_dirs,
             rc_files,
+            // noopengrep: mh.opengrep.rust.lang.security.current-exe.current-exe — identifies running executable so uninstall can skip/warn before removing it
             running_exe: std::env::current_exe().ok().map(|p| canon(&p)),
             keep_models,
             owner: package_owner,
@@ -1022,6 +1023,7 @@ mod tests {
     }
     impl T {
         fn new(tag: &str) -> T {
+            // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
             let dir = std::env::temp_dir().join(format!("tllm-un-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(dir.join("home")).unwrap();

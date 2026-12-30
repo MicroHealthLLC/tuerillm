@@ -1679,6 +1679,7 @@ pub unsafe extern "ptx-kernel" fn nc_gdp_prep_chunk_f32(
 #[inline(always)]
 fn gdp_pack_f16x2(a: f32, b: f32) -> u32 {
     let r: u32;
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         // PTX `cvt.rn.f16x2.f32 d, a, b`: high16 = cvt(a), low16 = cvt(b).
         core::arch::asm!(
@@ -1696,6 +1697,7 @@ fn gdp_pack_f16x2(a: f32, b: f32) -> u32 {
 #[inline(always)]
 fn gdp_unpack_f16x2(v: u32) -> (f32, f32) {
     let (a, b): (u32, u32);
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "{{ .reg .b16 %h0, %h1; .reg .f32 %f0, %f1; mov.b32 {{%h0, %h1}}, {v}; cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1; mov.b32 {a}, %f0; mov.b32 {b}, %f1; }}",

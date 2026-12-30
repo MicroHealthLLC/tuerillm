@@ -213,6 +213,7 @@ pub fn build_synthetic_nemotron_h_gguf(tag: &str) -> PathBuf {
 
 /// Like [`build_synthetic_nemotron_h_gguf`] with an explicit weight type (`F32` or `Q8_0`).
 pub fn build_synthetic_nemotron_h_gguf_ex(tag: &str, quant: GgmlType) -> PathBuf {
+    // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
     let dir = std::env::temp_dir().join(format!("tllm-nh-{tag}-{}", std::process::id()));
     write_nemotron_h_gguf(&NhDims::tiny(), &dir, quant)
 }

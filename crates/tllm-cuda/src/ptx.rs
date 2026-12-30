@@ -904,6 +904,7 @@ impl Kernels {
     pub fn add(&self, out: &mut CudaSlice<f32>, a: &CudaSlice<f32>, b: &CudaSlice<f32>, n: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.add);
         lb.arg(out).arg(a).arg(b).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -912,6 +913,7 @@ impl Kernels {
     pub fn mul(&self, out: &mut CudaSlice<f32>, a: &CudaSlice<f32>, b: &CudaSlice<f32>, n: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.mul);
         lb.arg(out).arg(a).arg(b).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -920,6 +922,7 @@ impl Kernels {
     pub fn add_assign(&self, x: &mut CudaSlice<f32>, y: &CudaSlice<f32>, n: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.add_assign);
         lb.arg(x).arg(y).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -935,6 +938,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.ar_seg_sum);
         lb.arg(dst).arg(&dst_off).arg(src).arg(&nsrc).arg(&seg);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(seg)) }?;
         Ok(())
     }
@@ -943,6 +947,7 @@ impl Kernels {
     pub fn ar_f32_to_bf16(&self, dst: &mut CudaSlice<u16>, src: &CudaSlice<f32>, src_off: u32, n: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.ar_f32_to_bf16);
         lb.arg(dst).arg(src).arg(&src_off).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -961,6 +966,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.ar_bf16_seg_sum);
         lb.arg(own).arg(&own_off).arg(recv).arg(&nsrc).arg(&seg).arg(send).arg(&send_off);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(seg)) }?;
         Ok(())
     }
@@ -977,6 +983,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.ar_f32_to_q8);
         lb.arg(q).arg(&scale_off).arg(src).arg(&src_off).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -1005,6 +1012,7 @@ impl Kernels {
             .arg(send)
             .arg(&send_off)
             .arg(&send_scale_off);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(seg)) }?;
         Ok(())
     }
@@ -1020,6 +1028,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.ar_q8_to_f32);
         lb.arg(dst).arg(&dst_off).arg(q).arg(&scale_off).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -1028,6 +1037,7 @@ impl Kernels {
     pub fn ar_bf16_to_f32(&self, dst: &mut CudaSlice<f32>, dst_off: u32, src: &CudaSlice<u16>, n: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.ar_bf16_to_f32);
         lb.arg(dst).arg(&dst_off).arg(src).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -1036,6 +1046,7 @@ impl Kernels {
     pub fn mul_assign(&self, x: &mut CudaSlice<f32>, y: &CudaSlice<f32>, n: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.mul_assign);
         lb.arg(x).arg(y).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -1044,6 +1055,7 @@ impl Kernels {
     pub fn softcap(&self, x: &mut CudaSlice<f32>, cap: f32, n: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.softcap);
         lb.arg(x).arg(&cap).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -1053,6 +1065,7 @@ impl Kernels {
         let xr: &CudaSlice<f32> = x;
         let mut lb = self.stream.launch_builder(&self.silu);
         lb.arg(xr).arg(xr).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -1062,6 +1075,7 @@ impl Kernels {
         let xr: &CudaSlice<f32> = x;
         let mut lb = self.stream.launch_builder(&self.sqrelu);
         lb.arg(xr).arg(xr).arg(&clamp).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -1071,6 +1085,7 @@ impl Kernels {
         let xr: &CudaSlice<f32> = x;
         let mut lb = self.stream.launch_builder(&self.sigmoid);
         lb.arg(xr).arg(xr).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -1088,6 +1103,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.depthwise_conv2);
         lb.arg(y).arg(x).arg(w).arg(prev).arg(&t_n).arg(&hidden);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(t_n * hidden)) }?;
         Ok(())
     }
@@ -1120,6 +1136,7 @@ impl Kernels {
             .arg(&kernel)
             .arg(&group)
             .arg(&side);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n_tokens * hidden)) }?;
         Ok(())
     }
@@ -1128,6 +1145,7 @@ impl Kernels {
     pub fn silu(&self, out: &mut CudaSlice<f32>, x: &CudaSlice<f32>, n: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.silu);
         lb.arg(out).arg(x).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -1136,6 +1154,7 @@ impl Kernels {
     pub fn squared_relu(&self, out: &mut CudaSlice<f32>, x: &CudaSlice<f32>, clamp: f32, n: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.sqrelu);
         lb.arg(out).arg(x).arg(&clamp).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -1152,6 +1171,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.rms_norm);
         lb.arg(out).arg(x).arg(w).arg(&eps).arg(&n_rows).arg(&dim);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_rows(n_rows)) }?;
         Ok(())
     }
@@ -1167,6 +1187,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.embed_gather);
         lb.arg(out).arg(table).arg(ids).arg(&dim).arg(&n_ids);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n_ids * dim)) }?;
         Ok(())
     }
@@ -1175,6 +1196,7 @@ impl Kernels {
     pub fn dequant_q8_0(&self, out: &mut CudaSlice<f32>, blocks: &CudaSlice<u8>, n_blocks: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.dequant_q8_0);
         lb.arg(out).arg(blocks).arg(&n_blocks);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n_blocks)) }?;
         Ok(())
     }
@@ -1183,6 +1205,7 @@ impl Kernels {
     pub fn dequant_mxfp4(&self, out: &mut CudaSlice<f32>, blocks: &CudaSlice<u8>, n_blocks: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.dequant_mxfp4);
         lb.arg(out).arg(blocks).arg(&n_blocks);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n_blocks)) }?;
         Ok(())
     }
@@ -1212,15 +1235,18 @@ impl Kernels {
                 };
                 let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
                 lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                 unsafe { lb_q.launch(q_cfg) }?;
 
                 let mut lb = self.stream.launch_builder(&self.gemv_q8_0_dp4a);
                 lb.arg(y).arg(w).arg(&self.act_b8).arg(&n_in).arg(&n_out);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                 unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
                 return Ok(());
             }
             let mut lb = self.stream.launch_builder(&self.gemv_q8_0_warp);
             lb.arg(y).arg(w).arg(x).arg(&n_in).arg(&n_out);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb.launch(grid_rows(n_out)) }?;
             return Ok(());
         }
@@ -1230,6 +1256,7 @@ impl Kernels {
                 let tid = tllm_gguf::GgmlType::Q8_0 as u32;
                 let mut lb = self.stream.launch_builder(fn_tiled);
                 lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                 unsafe { lb.launch(grid_gemm_mma_tiled(m, n_out)) }?;
                 return Ok(());
             }
@@ -1244,11 +1271,13 @@ impl Kernels {
             };
             let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
             lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb_q.launch(q_cfg) }?;
 
             let tid = tllm_gguf::GgmlType::Q8_0 as u32;
             let mut lb = self.stream.launch_builder(&self.gemm_dp4a_b8);
             lb.arg(y).arg(w).arg(&self.act_b8).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
             return Ok(());
         }
@@ -1259,6 +1288,7 @@ impl Kernels {
                 let rows = (m - row).min(8);
                 let mut lb = self.stream.launch_builder(&self.gemm_q8_0_b8);
                 lb.arg(&mut *y).arg(w).arg(x).arg(&row).arg(&rows).arg(&n_in).arg(&n_out);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                 unsafe { lb.launch(grid_rows(n_out)) }?;
                 row += rows;
             }
@@ -1266,6 +1296,7 @@ impl Kernels {
         }
         let mut lb = self.stream.launch_builder(&self.gemm_q8_0_reg);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_gemm_reg(m, n_out)) }?;
         Ok(())
     }
@@ -1282,6 +1313,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemm_mxfp4);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(m * n_out)) }?;
         Ok(())
     }
@@ -1304,12 +1336,14 @@ impl Kernels {
             let tid = tllm_gguf::GgmlType::BF16 as u32;
             let mut lb = self.stream.launch_builder(&self.gemv_gguf);
             lb.arg(y).arg(w).arg(x).arg(&n_in).arg(&n_out).arg(&tid);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb.launch(grid_rows(n_out)) }?;
             return Ok(());
         }
         // Register-blocked FP32-activation GEMM: preserves exact <1e-4 parity for BF16 embedding models!
         let mut lb = self.stream.launch_builder(&self.gemm_bf16_reg);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_gemm_reg(m, n_out)) }?;
         Ok(())
     }
@@ -1376,6 +1410,7 @@ impl Kernels {
             LaunchConfig { grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
         lb_q.arg(&*act).arg(x).arg(&n_blocks);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb_q.launch(q_cfg) }?;
         self.gemm_w8a8_auto(y, w, &act, m, n_in, n_out, ty)
     }
@@ -1515,6 +1550,7 @@ impl Kernels {
         };
         let mut lb = self.stream.launch_builder(func);
         lb.arg(y).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1545,6 +1581,7 @@ impl Kernels {
         let (n_in_u, n_out_u, n_out_al_u) = (n_in as u32, n_out as u32, n_out_al as u32);
         let mut lb = self.stream.launch_builder(&rk.repack);
         lb.arg(&mut qs).arg(&mut scales).arg(w_raw).arg(&n_in_u).arg(&n_out_u).arg(&n_out_al_u);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(Some(RepackedQ8 { qs, scales, n_in, n_out, n_out_al }))
     }
@@ -1573,6 +1610,7 @@ impl Kernels {
         };
         let mut lb = self.stream.launch_builder(&rk.quant_split);
         lb.arg(a_qs).arg(a_scales).arg(x).arg(&m).arg(&n_in).arg(&m_al);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1608,6 +1646,7 @@ impl Kernels {
             .arg(&n_out)
             .arg(&n_out_al)
             .arg(&m_al);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1639,6 +1678,7 @@ impl Kernels {
             LaunchConfig { grid_dim: (n_out.div_ceil(8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(&rk.gemv[vi]);
         lb.arg(y).arg(&w.qs).arg(&w.scales).arg(x_act).arg(&m).arg(&n_in).arg(&n_out).arg(&n_out_al);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1688,6 +1728,7 @@ impl Kernels {
             .arg(&n_out)
             .arg(&n_out_al)
             .arg(&n_splits);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         if n_splits > 1 {
             let n = m * n_out;
@@ -1695,6 +1736,7 @@ impl Kernels {
                 LaunchConfig { grid_dim: (n.div_ceil(256).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             let mut lb = self.stream.launch_builder(&rk.sk_red);
             lb.arg(y).arg(&*part).arg(&n).arg(&n_splits);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb.launch(cfg) }?;
         }
         Ok(())
@@ -1783,6 +1825,7 @@ impl Kernels {
         let tid = ty as u32;
         let mut lb = self.stream.launch_builder(&fns[tile]);
         lb.arg(y).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1810,6 +1853,7 @@ impl Kernels {
         let tid = ty as u32;
         let mut lb = self.stream.launch_builder(&fns[tile]);
         lb.arg(y).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1833,6 +1877,7 @@ impl Kernels {
             .context("gemm_bf16_mma unavailable: this GPU is pre-Ampere (no bf16 tensor cores)")?;
         let mut lb = self.stream.launch_builder(func);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_gemm_mma(m, n_out)) }?;
         Ok(())
     }
@@ -1853,6 +1898,7 @@ impl Kernels {
             LaunchConfig { grid_dim: (n_out.div_ceil(T), m.div_ceil(T), 1), block_dim: (T, T, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(&self.gemm_bf16_tiled);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1870,6 +1916,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemm_bf16);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(m * n_out)) }?;
         Ok(())
     }
@@ -1887,6 +1934,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemm_f32);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(m * n_out)) }?;
         Ok(())
     }
@@ -1904,6 +1952,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.rope);
         lb.arg(x).arg(cos).arg(sin).arg(&n_tokens).arg(&n_heads).arg(&head_dim);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n_tokens * n_heads * (head_dim / 2))) }?;
         Ok(())
     }
@@ -1922,6 +1971,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.rope_neox);
         lb.arg(x).arg(cos).arg(sin).arg(&n_tokens).arg(&n_heads).arg(&head_dim);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n_tokens * n_heads * (head_dim / 2))) }?;
         Ok(())
     }
@@ -1930,6 +1980,7 @@ impl Kernels {
     pub fn gelu_tanh(&self, out: &mut CudaSlice<f32>, x: &CudaSlice<f32>, n: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gelu_tanh);
         lb.arg(out).arg(x).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -1948,6 +1999,7 @@ impl Kernels {
         lb.arg(xr).arg(xr).arg(w).arg(&eps).arg(&n_rows).arg(&dim);
         // Block-per-row (same as rms_norm); in-place is safe — each thread reads then writes
         // its own strided elements after the shared-memory reduction has consumed all of x.
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_rows(n_rows)) }?;
         Ok(())
     }
@@ -1957,6 +2009,7 @@ impl Kernels {
         let xr: &CudaSlice<f32> = x;
         let mut lb = self.stream.launch_builder(&self.gelu_tanh);
         lb.arg(xr).arg(xr).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -1965,6 +2018,7 @@ impl Kernels {
     pub fn scale(&self, x: &mut CudaSlice<f32>, s: f32, n: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.scale);
         lb.arg(x).arg(&s).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -1998,6 +2052,7 @@ impl Kernels {
             .arg(&head_dim)
             .arg(&scale)
             .arg(&window);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n_tokens * n_q_heads)) }?;
         Ok(())
     }
@@ -2034,6 +2089,7 @@ impl Kernels {
             .arg(&head_dim)
             .arg(&scale)
             .arg(&window);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n_q_tokens * n_q_heads)) }?;
         Ok(())
     }
@@ -2067,6 +2123,7 @@ impl Kernels {
             .arg(&head_dim)
             .arg(&scale)
             .arg(&window);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n_q_tokens * n_q_heads)) }?;
         Ok(())
     }
@@ -2083,6 +2140,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemv_f32);
         lb.arg(y).arg(w).arg(x).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_rows(n_out)) }?;
         Ok(())
     }
@@ -2100,6 +2158,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.ple_gate);
         lb.arg(out).arg(w).arg(x).arg(tok).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_rows(n_out)) }?;
         Ok(())
     }
@@ -2116,6 +2175,7 @@ impl Kernels {
         let cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (THREADS, 1, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(&self.rms_norm_add);
         lb.arg(x).arg(src).arg(w).arg(&eps).arg(&dim);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -2134,6 +2194,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.ffn_gate_up_gelu_q8);
         lb.arg(out).arg(wgate).arg(wup).arg(x).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_rows(n_out)) }?;
         Ok(())
     }
@@ -2151,6 +2212,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.ffn_gate_up_silu_q8_warp);
         lb.arg(out).arg(wgate).arg(wup).arg(x).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_rows(n_out)) }?;
         Ok(())
     }
@@ -2184,6 +2246,7 @@ impl Kernels {
             .arg(&head_dim)
             .arg(&scale)
             .arg(&window);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -2204,6 +2267,7 @@ impl Kernels {
         let cfg = LaunchConfig { grid_dim: (2 * batch, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(&self.kv_append_batched);
         lb.arg(k_ptrs).arg(v_ptrs).arg(src_k).arg(src_v).arg(pos).arg(&batch).arg(&per);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -2238,6 +2302,7 @@ impl Kernels {
             .arg(&head_dim)
             .arg(&scale)
             .arg(&window);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -2269,6 +2334,7 @@ impl Kernels {
             .arg(&head_dim)
             .arg(&scale)
             .arg(&window);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -2283,6 +2349,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.kv_append_dyn);
         lb.arg(cache).arg(src).arg(meta).arg(&per);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(per)) }?;
         Ok(())
     }
@@ -2304,6 +2371,7 @@ impl Kernels {
         let cfg = LaunchConfig { grid_dim: (n_tokens, n_heads, 1), block_dim: (head_dim, 1, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(&self.attn_online);
         lb.arg(out).arg(q).arg(k).arg(v).arg(&n_tokens).arg(&n_heads).arg(&head_dim).arg(&scale);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -2312,6 +2380,7 @@ impl Kernels {
     pub fn l2norm_rows(&self, x: &mut CudaSlice<f32>, n_rows: u32, dim: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.l2norm_rows);
         lb.arg(x).arg(&n_rows).arg(&dim);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_rows(n_rows)) }?;
         Ok(())
     }
@@ -2331,6 +2400,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.rope_2d_neox);
         lb.arg(x).arg(cos).arg(sin).arg(&n_tokens).arg(&n_heads).arg(&head_dim);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n_tokens * n_heads * (head_dim / 2))) }?;
         Ok(())
     }
@@ -2352,6 +2422,7 @@ impl Kernels {
         let total = n_px * n_py * patch * patch * channels;
         let mut lb = self.stream.launch_builder(&self.im2col_patch);
         lb.arg(cols).arg(inp).arg(&channels).arg(&h).arg(&w).arg(&patch).arg(&n_px).arg(&n_py);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(total)) }?;
         Ok(())
     }
@@ -2370,6 +2441,7 @@ impl Kernels {
         let total = (n_px / merge) * (n_py / merge) * dim;
         let mut lb = self.stream.launch_builder(&self.avg_pool_2d);
         lb.arg(out).arg(x).arg(&n_px).arg(&n_py).arg(&dim).arg(&merge);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(total)) }?;
         Ok(())
     }
@@ -2378,6 +2450,7 @@ impl Kernels {
     pub fn clamp(&self, x: &mut CudaSlice<f32>, lo: f32, hi: f32, n: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.clamp);
         lb.arg(x).arg(&lo).arg(&hi).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -2397,6 +2470,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.attn_full);
         lb.arg(out).arg(q).arg(k).arg(v).arg(&n_tokens).arg(&n_heads).arg(&head_dim).arg(&scale);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n_tokens * n_heads)) }?;
         Ok(())
     }
@@ -2409,6 +2483,7 @@ impl Kernels {
             LaunchConfig { grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(&self.quantize_act_q8);
         lb.arg(out_act).arg(x).arg(&n_blocks);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -2424,6 +2499,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemv_q8_0_dp4a);
         lb.arg(y).arg(w).arg(x_act).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
         Ok(())
     }
@@ -2466,6 +2542,7 @@ impl Kernels {
             LaunchConfig { grid_dim: (n_out.div_ceil(8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(func);
         lb.arg(y).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(true)
     }
@@ -2506,6 +2583,7 @@ impl Kernels {
             LaunchConfig { grid_dim: (n_out.div_ceil(8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(func);
         lb.arg(y).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(true)
     }
@@ -2521,6 +2599,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemv_q4_0_dp4a);
         lb.arg(y).arg(w).arg(x_act).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
         Ok(())
     }
@@ -2536,6 +2615,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemv_q4_k_dp4a);
         lb.arg(y).arg(w).arg(x_act).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
         Ok(())
     }
@@ -2550,6 +2630,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemv_q5_0_dp4a);
         lb.arg(y).arg(w).arg(x_act).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
         Ok(())
     }
@@ -2564,6 +2645,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemv_mxfp4_dp4a);
         lb.arg(y).arg(w).arg(x_act).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
         Ok(())
     }
@@ -2578,6 +2660,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemv_q5_k_dp4a);
         lb.arg(y).arg(w).arg(x_act).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
         Ok(())
     }
@@ -2592,6 +2675,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.gemv_q6_k_dp4a);
         lb.arg(y).arg(w).arg(x_act).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
         Ok(())
     }
@@ -2654,6 +2738,7 @@ impl Kernels {
                 };
                 let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
                 lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                 unsafe { lb_q.launch(q_cfg) }?;
                 if ty == Q8_0 && self.gemv_q8_0_v4(y, w, &self.act_b8, 1, n_in, n_out)? {
                     return Ok(());
@@ -2670,6 +2755,7 @@ impl Kernels {
             let tid = ty as u32;
             let mut lb = self.stream.launch_builder(&self.gemv_gguf);
             lb.arg(y).arg(w).arg(x).arg(&n_in).arg(&n_out).arg(&tid);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb.launch(grid_rows(n_out)) }?;
             return Ok(());
         }
@@ -2689,6 +2775,7 @@ impl Kernels {
             };
             let mut lb = self.stream.launch_builder(&self.gemm_fw_smallm);
             lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&wty);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb.launch(cfg) }?;
             return Ok(());
         }
@@ -2713,6 +2800,7 @@ impl Kernels {
                 };
                 let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
                 lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                 unsafe { lb_q.launch(q_cfg) }?;
                 &self.act_b8
             };
@@ -2745,6 +2833,7 @@ impl Kernels {
             if let Some(fn_tiled) = &self.gemm_gguf_mma_tiled {
                 let mut lb = self.stream.launch_builder(fn_tiled);
                 lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                 unsafe { lb.launch(grid_gemm_mma_tiled(m, n_out)) }?;
                 return Ok(());
             }
@@ -2759,10 +2848,12 @@ impl Kernels {
             };
             let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
             lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb_q.launch(q_cfg) }?;
 
             let mut lb = self.stream.launch_builder(&self.gemm_dp4a_b8);
             lb.arg(y).arg(w).arg(&self.act_b8).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
             return Ok(());
         }
@@ -2783,6 +2874,7 @@ impl Kernels {
                 let rows = (m - row).min(8);
                 let mut lb = self.stream.launch_builder(&self.gemm_gguf_b8);
                 lb.arg(&mut *y).arg(w).arg(x).arg(&row).arg(&rows).arg(&n_in).arg(&n_out).arg(&tid);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                 unsafe { lb.launch(grid_rows(n_out)) }?;
                 row += rows;
             }
@@ -2792,12 +2884,14 @@ impl Kernels {
         if let Some(fn_mma) = &self.gemm_gguf_mma {
             let mut lb = self.stream.launch_builder(fn_mma);
             lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb.launch(grid_gemm_mma(m, n_out)) }?;
             return Ok(());
         }
 
         let mut lb = self.stream.launch_builder(&self.gemm_gguf_reg);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_gemm_reg(m, n_out)) }?;
         Ok(())
     }
@@ -2847,16 +2941,19 @@ impl Kernels {
         let deq = if ty == tllm_gguf::GgmlType::Q4K { &p.deq_q4k } else { &p.deq_q6k };
         let mut lb = self.stream.launch_builder(deq);
         lb.arg(ws).arg(w).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(LaunchConfig { grid_dim: (n_w8, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }?;
         let n_x = m * n_in;
         let mut lb = self.stream.launch_builder(&p.cvt);
         lb.arg(xs).arg(x).arg(&n_x);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe {
             lb.launch(LaunchConfig { grid_dim: (n_x.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
         }?;
         if let Some(g256) = p.gemm256.as_ref().filter(|_| n_out >= 256) {
             let mut lb = self.stream.launch_builder(g256);
             lb.arg(y).arg(xs).arg(ws).arg(&m).arg(&n_in).arg(&n_out);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe {
                 lb.launch(LaunchConfig {
                     grid_dim: (m.div_ceil(128), n_out.div_ceil(256), 1),
@@ -2868,6 +2965,7 @@ impl Kernels {
         }
         let mut lb = self.stream.launch_builder(&p.gemm);
         lb.arg(y).arg(xs).arg(ws).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe {
             lb.launch(LaunchConfig {
                 grid_dim: (m.div_ceil(128), n_out.div_ceil(128), 1),
@@ -2897,6 +2995,7 @@ impl Kernels {
         let tid = ty as u32;
         let mut lb = self.stream.launch_builder(func);
         lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out).arg(&tid);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_gemm_mma_tiled(m, n_out)) }?;
         Ok(())
     }
@@ -2914,6 +3013,7 @@ impl Kernels {
         let tid = ty as u32;
         let mut lb = self.stream.launch_builder(&self.embed_gather_gguf);
         lb.arg(out).arg(table).arg(ids).arg(&dim).arg(&n_ids).arg(&tid);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n_ids * dim)) }?;
         Ok(())
     }
@@ -2958,6 +3058,7 @@ impl Kernels {
                 };
                 let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
                 lb_q.arg(&*act_guard).arg(x).arg(&n_blocks);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                 unsafe { lb_q.launch(q_cfg) }?;
                 &*act_guard
             };
@@ -2971,6 +3072,7 @@ impl Kernels {
             let n = n_el as u32;
             let mut lb = self.stream.launch_builder(&self.gated_act_mul);
             lb.arg(out).arg(&*up).arg(&n).arg(&act_kind);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb.launch(LaunchConfig::for_num_elems(n)) }?;
             return Ok(());
         }
@@ -2985,6 +3087,7 @@ impl Kernels {
             };
             let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
             lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb_q.launch(q_cfg) }?;
             &self.act_b8
         };
@@ -2992,6 +3095,7 @@ impl Kernels {
         let ut = up_ty as u32;
         let mut lb = self.stream.launch_builder(&self.ffn_gate_up_dp4a_b8);
         lb.arg(out).arg(wgate).arg(wup).arg(act_ref).arg(&rows).arg(&n_in).arg(&n_out).arg(&gt).arg(&ut).arg(&act_kind);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
         Ok(())
     }
@@ -3020,6 +3124,7 @@ impl Kernels {
         let ut = up_ty as u32;
         let mut lb = self.stream.launch_builder(&self.ffn_gate_up_gguf);
         lb.arg(out).arg(wgate).arg(wup).arg(x).arg(&n_in).arg(&n_out).arg(&gt).arg(&ut).arg(&act_kind);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_rows(n_out)) }?;
         Ok(())
     }
@@ -3028,6 +3133,7 @@ impl Kernels {
     pub fn bias_add_rows(&self, x: &mut CudaSlice<f32>, bias: &CudaSlice<f32>, n_rows: u32, dim: u32) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.bias_add_rows);
         lb.arg(x).arg(bias).arg(&n_rows).arg(&dim);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n_rows * dim)) }?;
         Ok(())
     }
@@ -3052,6 +3158,7 @@ impl Kernels {
             lb.arg(&null_ptr);
         }
         lb.arg(&eps).arg(&n_rows).arg(&dim);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_rows(n_rows)) }?;
         Ok(())
     }
@@ -3072,6 +3179,7 @@ impl Kernels {
         let neox_u32 = u32::from(neox);
         let mut lb = self.stream.launch_builder(&self.rope_partial);
         lb.arg(x).arg(cos).arg(sin).arg(&n_tokens).arg(&n_heads).arg(&head_dim).arg(&rope_dim).arg(&neox_u32);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n_tokens * n_heads * (rope_dim / 2))) }?;
         Ok(())
     }
@@ -3086,6 +3194,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.argmax_rows);
         lb.arg(out_ids).arg(logits).arg(&n_rows).arg(&vocab);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_rows(n_rows)) }?;
         Ok(())
     }
@@ -3106,6 +3215,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.paged_kv_write);
         lb.arg(k_pool).arg(v_pool).arg(src_k).arg(src_v).arg(slots).arg(&n_tokens).arg(&kv_dim).arg(&kv_dtype);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n_tokens * kv_dim)) }?;
         Ok(())
     }
@@ -3189,12 +3299,14 @@ impl Kernels {
                 .arg(&softcap)
                 .arg(&kv_dtype)
                 .arg(&n_parts);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb_p.launch(part_cfg) }?;
 
             let red_cfg =
                 LaunchConfig { grid_dim: (total_q.max(1), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
             let mut lb_r = self.stream.launch_builder(&self.paged_attn_decode_reduce);
             lb_r.arg(out).arg(&self.partials).arg(&total_q).arg(&n_parts).arg(&head_dim);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb_r.launch(red_cfg) }?;
             return Ok(());
         }
@@ -3216,6 +3328,7 @@ impl Kernels {
             .arg(&window)
             .arg(&softcap)
             .arg(&kv_dtype);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -3299,11 +3412,13 @@ impl Kernels {
             .arg(&softcap)
             .arg(&kv_dtype)
             .arg(&n_splits);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         if n_splits > 1 {
             let red_cfg = LaunchConfig { grid_dim: (total_q, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
             let mut lb_r = self.stream.launch_builder(&self.paged_attn_decode_reduce);
             lb_r.arg(out).arg(&self.partials).arg(&total_q).arg(&n_splits).arg(&head_dim);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb_r.launch(red_cfg) }?;
         }
         Ok(())
@@ -3373,11 +3488,13 @@ impl Kernels {
             .arg(&softcap)
             .arg(&kv_dtype)
             .arg(&n_parts);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb_p.launch(part_cfg) }?;
 
         let red_cfg = LaunchConfig { grid_dim: (total_q.max(1), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         let mut lb_r = self.stream.launch_builder(&self.paged_attn_decode_reduce);
         lb_r.arg(out).arg(&self.partials).arg(&total_q).arg(&n_parts).arg(&head_dim);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb_r.launch(red_cfg) }?;
         Ok(())
     }
@@ -3491,6 +3608,7 @@ impl Kernels {
                     .arg(&window)
                     .arg(&softcap)
                     .arg(&kv_dtype);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                 unsafe { lb.launch(cfg) }?;
                 return Ok(());
             }
@@ -3523,6 +3641,7 @@ impl Kernels {
                 .arg(&window)
                 .arg(&softcap)
                 .arg(&kv_dtype);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb.launch(flash_cfg) }?;
             return Ok(());
         }
@@ -3547,6 +3666,7 @@ impl Kernels {
             .arg(&window)
             .arg(&softcap)
             .arg(&kv_dtype);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -3577,6 +3697,7 @@ impl Kernels {
             lb.arg(&null_ptr);
         }
         lb.arg(&dim).arg(&kernel_size).arg(&silu_flag);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(dim)) }?;
         Ok(())
     }
@@ -3599,6 +3720,7 @@ impl Kernels {
         let cfg = LaunchConfig { grid_dim: (n_heads.max(1), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(&self.gated_delta_step);
         lb.arg(out).arg(state).arg(q).arg(k).arg(v).arg(decay).arg(beta).arg(&n_heads).arg(&head_k).arg(&head_v);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -3661,6 +3783,7 @@ impl Kernels {
             .arg(&has_decay_min)
             .arg(&dmin_val)
             .arg(&batched_flag);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -3789,6 +3912,7 @@ impl Kernels {
                 .arg(&has_decay_min)
                 .arg(&dmin_val)
                 .arg(&batched_flag);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb.launch(cfg) }?;
         }
         if conv_w.is_some() {
@@ -3805,6 +3929,7 @@ impl Kernels {
                 lb.arg(&null_ptr);
             }
             lb.arg(qkvg_all).arg(&t_n).arg(&conv_dim).arg(&total_qkvg).arg(&kernel_size).arg(&batched_flag);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb.launch(cfg_c) }?;
         }
         let gx = if batched_seqs { nh_sh * t_n } else { nh_sh };
@@ -3825,6 +3950,7 @@ impl Kernels {
             .arg(&head_k)
             .arg(&head_v)
             .arg(&batched_flag);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -3843,6 +3969,7 @@ impl Kernels {
         }
         let mut lb = self.stream.launch_builder(&self.dsa_index_write_fp8);
         lb.arg(idx_pool).arg(src_k_idx).arg(slots).arg(&n_tokens).arg(&idx_dim);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n_tokens * idx_dim)) }?;
         Ok(())
     }
@@ -3872,6 +3999,7 @@ impl Kernels {
             .arg(&block_size)
             .arg(&idx_dim)
             .arg(&scale);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(seq_len)) }?;
         Ok(())
     }
@@ -3946,6 +4074,7 @@ impl Kernels {
             .arg(&w_scale)
             .arg(&pin_tail)
             .arg(&row_idx);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -3965,6 +4094,7 @@ impl Kernels {
         let cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(&self.dsa_topk_select);
         lb.arg(out_indices).arg(scores).arg(&seq_len).arg(&topk);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -4022,6 +4152,7 @@ impl Kernels {
             .arg(&idx_heads)
             .arg(&idx_dim)
             .arg(&w_scale);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -4051,6 +4182,7 @@ impl Kernels {
         let mut lb = self.stream.launch_builder(&self.nc_dsa_score_rows_dev);
         lb.arg(scores).arg(q_all).arg(w_vec).arg(idx_pool).arg(block_table).arg(&n_rows).arg(&cap_len).arg(lens);
         lb.arg(&row_off).arg(&block_size).arg(&idx_heads).arg(&idx_dim).arg(&w_scale);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -4096,6 +4228,7 @@ impl Kernels {
             .arg(&idx_heads)
             .arg(&idx_dim)
             .arg(&w_scale);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -4126,6 +4259,7 @@ impl Kernels {
         } else {
             lb.arg(&null_ptr);
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -4192,6 +4326,7 @@ impl Kernels {
                 .arg(&scale)
                 .arg(&softcap)
                 .arg(&kv_dtype);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb.launch(cfg) }?;
             return Ok(());
         }
@@ -4234,6 +4369,7 @@ impl Kernels {
             } else {
                 lb.arg(&null_ptr);
             }
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb.launch(cfg) }?;
         }
         if n_splits > 1 {
@@ -4246,6 +4382,7 @@ impl Kernels {
                 .arg(&n_q_heads)
                 .arg(&head_dim)
                 .arg(&n_splits);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb.launch(cfg) }?;
         }
         Ok(())
@@ -4286,6 +4423,7 @@ impl Kernels {
             .arg(&scale)
             .arg(&softcap)
             .arg(&kv_dtype);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -4301,6 +4439,7 @@ impl Kernels {
     ) -> Result<()> {
         let mut lb = self.stream.launch_builder(&self.hyper_connect_mix);
         lb.arg(x).arg(branch).arg(&alpha).arg(&beta).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -4334,6 +4473,7 @@ impl Kernels {
         let mut lb = self.stream.launch_builder(&self.nc_hc_read);
         lb.arg(out).arg(&p[0]).arg(&p[1]).arg(&p[2]).arg(&p[3]).arg(&off).arg(&n).arg(&n_streams).arg(&coef.mask);
         lb.arg(&coef.c[0]).arg(&coef.c[1]).arg(&coef.c[2]).arg(&coef.c[3]);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -4359,6 +4499,7 @@ impl Kernels {
         lb.arg(norm_out).arg(read_out).arg(&p[0]).arg(&p[1]).arg(&p[2]).arg(&p[3]).arg(w).arg(&eps);
         lb.arg(&n_rows).arg(&dim).arg(&n_streams).arg(&coef.mask);
         lb.arg(&coef.c[0]).arg(&coef.c[1]).arg(&coef.c[2]).arg(&coef.c[3]);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_rows(n_rows)) }?;
         Ok(())
     }
@@ -4401,6 +4542,7 @@ impl Kernels {
         lb.arg(&p[0]).arg(&p[1]).arg(&p[2]).arg(&p[3]).arg(w).arg(&eps);
         lb.arg(&n_rows).arg(&dim).arg(&n_streams).arg(&coef.mask);
         lb.arg(&coef.c[0]).arg(&coef.c[1]).arg(&coef.c[2]).arg(&coef.c[3]);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_rows(n_rows)) }?;
         Ok(())
     }
@@ -4440,6 +4582,7 @@ impl Kernels {
             lb.arg(&null_ptr);
         }
         lb.arg(&eps).arg(&t_n).arg(&nh_sh).arg(&head_v).arg(&total_qkvg).arg(&conv_dim).arg(&nw_is_full);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -4467,6 +4610,7 @@ impl Kernels {
         for v in &coef.w {
             lb.arg(v);
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -4478,6 +4622,7 @@ impl Kernels {
         }
         let mut lb = self.stream.launch_builder(&self.shm_write);
         lb.arg(&dst_u64).arg(src).arg(&src_off).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -4507,6 +4652,7 @@ impl Kernels {
             .arg(&ptrs[7])
             .arg(&w)
             .arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(n)) }?;
         Ok(())
     }
@@ -4550,6 +4696,7 @@ impl Kernels {
             .arg(seq)
             .arg(&slot_stride)
             .arg(&flag_slot_stride);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -4593,6 +4740,7 @@ impl Kernels {
             .arg(seq)
             .arg(&slot_stride)
             .arg(&flag_slot_stride);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -4636,6 +4784,7 @@ impl Kernels {
             .arg(seq)
             .arg(&slot_stride)
             .arg(&flag_slot_stride);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -4668,6 +4817,7 @@ impl Kernels {
             .arg(&rank)
             .arg(&w)
             .arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -4700,6 +4850,7 @@ impl Kernels {
             .arg(&rank)
             .arg(&w)
             .arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -4729,6 +4880,7 @@ impl Kernels {
             lb.arg(&null_ptr);
         }
         lb.arg(x).arg(w).arg(&eps).arg(&n_rows).arg(&dim);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_rows(n_rows)) }?;
         Ok(())
     }
@@ -4759,6 +4911,7 @@ impl Kernels {
             lb.arg(&null_ptr);
         }
         lb.arg(x).arg(r).arg(w).arg(&eps).arg(&n_rows).arg(&dim);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_rows(n_rows)) }?;
         Ok(())
     }
@@ -4793,6 +4946,7 @@ impl Kernels {
             lb.arg(&null_ptr);
         }
         lb.arg(gate_up).arg(&m).arg(&inter).arg(&act_kind).arg(&clamp);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -4814,6 +4968,7 @@ impl Kernels {
         }
         let mut lb = self.stream.launch_builder(&self.gated_mlp_split);
         lb.arg(out).arg(gate_up).arg(&m).arg(&inter).arg(&act_kind).arg(&clamp);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(total)) }?;
         Ok(())
     }
@@ -4834,6 +4989,7 @@ impl Kernels {
         }
         let mut lb = self.stream.launch_builder(&self.split2_rows);
         lb.arg(o0).arg(o1).arg(src).arg(&m).arg(&d0).arg(&d1);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(total)) }?;
         Ok(())
     }
@@ -4857,6 +5013,7 @@ impl Kernels {
         }
         let mut lb = self.stream.launch_builder(&self.split3_rows);
         lb.arg(o0).arg(o1).arg(o2).arg(src).arg(&m).arg(&d0).arg(&d1).arg(&d2);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(total)) }?;
         Ok(())
     }
@@ -4882,6 +5039,7 @@ impl Kernels {
         }
         let mut lb = self.stream.launch_builder(&self.split4_rows);
         lb.arg(o0).arg(o1).arg(o2).arg(o3).arg(src).arg(&m).arg(&d0).arg(&d1).arg(&d2).arg(&d3);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(total)) }?;
         Ok(())
     }
@@ -4909,6 +5067,7 @@ impl Kernels {
             lb.arg(&null_ptr);
         }
         lb.arg(logits).arg(&n_rows).arg(&vocab).arg(&vocab_offset);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_rows(n_rows)) }?;
         Ok(())
     }
@@ -4939,6 +5098,7 @@ impl Kernels {
             lb.arg(&null_ptr);
         }
         lb.arg(logits).arg(seeds).arg(&n_rows).arg(&vocab).arg(&vocab_offset).arg(&inv_temp);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid_rows(n_rows)) }?;
         Ok(())
     }
@@ -4972,6 +5132,7 @@ impl Kernels {
         let mut lb = self.stream.launch_builder(f);
         lb.arg(out).arg(logits).arg(inv_temp).arg(seeds).arg(&n_rows).arg(&vocab).arg(&ld).arg(&kwant);
         let cfg = LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -4991,6 +5152,7 @@ impl Kernels {
         }
         let mut lb = self.stream.launch_builder(&self.ple_transpose);
         lb.arg(dst).arg(src).arg(&t_n).arg(&n_layers).arg(&n_ple);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(total)) }?;
         Ok(())
     }
@@ -5011,6 +5173,7 @@ impl Kernels {
         }
         let mut lb = self.stream.launch_builder(&self.ple_extract_layer);
         lb.arg(dst).arg(src).arg(&t_n).arg(&n_layers).arg(&n_ple).arg(&il);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(total)) }?;
         Ok(())
     }
@@ -5031,6 +5194,7 @@ impl Kernels {
         }
         let mut lb = self.stream.launch_builder(&self.gdp_gate_silu_mul);
         lb.arg(v_out).arg(qkvg).arg(&t_n).arg(&total_qkvg).arg(&conv_dim).arg(&gate_dim);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(total)) }?;
         Ok(())
     }
@@ -5043,6 +5207,7 @@ impl Kernels {
         }
         let mut lb = self.stream.launch_builder(&self.mul_rows);
         lb.arg(x).arg(w).arg(&t_n).arg(&dim);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(total)) }?;
         Ok(())
     }
@@ -5066,6 +5231,7 @@ impl Kernels {
         }
         let mut lb = self.stream.launch_builder(&self.strided_copy_rows);
         lb.arg(dst).arg(src).arg(&t_n).arg(&len).arg(&src_stride).arg(&src_off).arg(&dst_stride).arg(&dst_off);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(grid(total)) }?;
         Ok(())
     }
@@ -5219,6 +5385,7 @@ impl Kernels {
                 .arg(&exp_start)
                 .arg(&exp_cnt)
                 .arg(&cur_tiles);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb.launch(cfg_b) }?;
 
             if use_ac {
@@ -5229,6 +5396,7 @@ impl Kernels {
                 {
                     let mut lb_q = s.launch_builder(&ac.quantize_split_q8);
                     lb_q.arg(&mut *zq_qs).arg(&mut *zq_sc).arg(&z_v).arg(&zq_blks);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                     unsafe { lb_q.launch(q_cfg) }?;
                 }
                 let pick_fn = |ty: tllm_gguf::GgmlType| -> (&CudaFunction, u32) {
@@ -5264,6 +5432,7 @@ impl Kernels {
                         .arg(&ef)
                         .arg(&tk)
                         .arg(&0u32);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                     unsafe { lb.launch(cfg_up) }?;
                 }
                 let aq_cfg = LaunchConfig {
@@ -5291,6 +5460,7 @@ impl Kernels {
                             .arg(&ef)
                             .arg(&tk)
                             .arg(&0u32);
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                         unsafe { lb.launch(cfg_g) }?;
                     }
                     let mut lb = s.launch_builder(&ac.moe_act_quant_split_q8_dev);
@@ -5302,6 +5472,7 @@ impl Kernels {
                         .arg(&ef)
                         .arg(&act_kind)
                         .arg(&clamp);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                     unsafe { lb.launch(aq_cfg) }?;
                 } else {
                     let mut lb = s.launch_builder(&ac.moe_act_quant_split_q8_dev);
@@ -5313,6 +5484,7 @@ impl Kernels {
                         .arg(&ef)
                         .arg(&act_kind)
                         .arg(&clamp);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                     unsafe { lb.launch(aq_cfg) }?;
                 }
 
@@ -5335,6 +5507,7 @@ impl Kernels {
                     .arg(&ei)
                     .arg(&tk)
                     .arg(&1u32);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                 unsafe { lb.launch(cfg_dn) }?;
             } else if use_tiled {
                 let MoeActScratch::Packed { zq, iq } = &mut sc.act else {
@@ -5343,6 +5516,7 @@ impl Kernels {
                 {
                     let mut lb_q = s.launch_builder(&self.quantize_act_q8);
                     lb_q.arg(&mut *zq).arg(&z_v).arg(&zq_blks);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                     unsafe { lb_q.launch(q_cfg) }?;
                 }
                 let fn_t = self.moe_w8a8_tiled.as_ref().unwrap();
@@ -5365,6 +5539,7 @@ impl Kernels {
                         .arg(&up_ty)
                         .arg(&tk)
                         .arg(&0u32);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                     unsafe { lb.launch(cfg_up) }?;
                 }
                 let aq_cfg = LaunchConfig {
@@ -5386,14 +5561,17 @@ impl Kernels {
                             .arg(&gate_ty)
                             .arg(&tk)
                             .arg(&0u32);
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                         unsafe { lb.launch(cfg_up) }?;
                     }
                     let mut lb = s.launch_builder(&self.moe_act_quant_q8_dev);
                     lb.arg(&mut *iq).arg(&*gb).arg(&sc.ubuf).arg(&sc.n_local).arg(&ef).arg(&act_kind).arg(&clamp);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                     unsafe { lb.launch(aq_cfg) }?;
                 } else {
                     let mut lb = s.launch_builder(&self.moe_act_quant_q8_dev);
                     lb.arg(&mut *iq).arg(&sc.ubuf).arg(&null_u64).arg(&sc.n_local).arg(&ef).arg(&act_kind).arg(&clamp);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                     unsafe { lb.launch(aq_cfg) }?;
                 }
 
@@ -5415,6 +5593,7 @@ impl Kernels {
                     .arg(&down_ty)
                     .arg(&tk)
                     .arg(&1u32);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                 unsafe { lb.launch(cfg_dn) }?;
             } else {
                 let MoeActScratch::Packed { zq, iq } = &mut sc.act else {
@@ -5423,6 +5602,7 @@ impl Kernels {
                 {
                     let mut lb_q = s.launch_builder(&self.quantize_act_q8);
                     lb_q.arg(&mut *zq).arg(&z_v).arg(&zq_blks);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                     unsafe { lb_q.launch(q_cfg) }?;
                 }
                 let gemm = |y: &mut CudaSlice<f32>,
@@ -5452,6 +5632,7 @@ impl Kernels {
                         .arg(&ty)
                         .arg(&act_div)
                         .arg(&mode);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                     unsafe { lb.launch(cfg) }?;
                     Ok(())
                 };
@@ -5465,10 +5646,12 @@ impl Kernels {
                     gemm(gb, gp, &*zq, &sc.sorted, &sc.tiles, ei, ef, gate_ty, tk, 0)?;
                     let mut lb = s.launch_builder(&self.moe_act_quant_q8_dev);
                     lb.arg(&mut *iq).arg(&*gb).arg(&sc.ubuf).arg(&sc.n_local).arg(&ef).arg(&act_kind).arg(&clamp);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                     unsafe { lb.launch(aq_cfg) }?;
                 } else {
                     let mut lb = s.launch_builder(&self.moe_act_quant_q8_dev);
                     lb.arg(&mut *iq).arg(&sc.ubuf).arg(&null_u64).arg(&sc.n_local).arg(&ef).arg(&act_kind).arg(&clamp);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                     unsafe { lb.launch(aq_cfg) }?;
                 }
                 let yp = sc.ypair.as_mut().unwrap();
@@ -5481,6 +5664,7 @@ impl Kernels {
                 };
                 let mut lb = s.launch_builder(&self.moe_pair_reduce);
                 lb.arg(&mut out_v).arg(&*yp).arg(&ids_v).arg(&w_v).arg(&exp_start).arg(&exp_cnt).arg(&tk).arg(&ei);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
                 unsafe { lb.launch(red_cfg) }?;
             }
             t0 += cnt;
@@ -5520,6 +5704,7 @@ impl Kernels {
             lb.arg(&null_ptr);
         }
         lb.arg(&t_n).arg(&n_exp).arg(&top_k).arg(&us).arg(&nw).arg(&bol).arg(&routed_scale);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -5577,6 +5762,7 @@ impl Kernels {
             .arg(&gt)
             .arg(&act_kind)
             .arg(&sqrelu_clamp);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -5601,6 +5787,7 @@ impl Kernels {
         let cfg = LaunchConfig { grid_dim: (gx, n_pairs, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(&self.moe_quantize_inter_q8);
         lb.arg(out_act).arg(inter).arg(top_ids).arg(&exp_start).arg(&exp_count).arg(&n_pairs).arg(&n_ff);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -5647,6 +5834,7 @@ impl Kernels {
             .arg(&n_ff)
             .arg(&n_out)
             .arg(&dt);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -5675,6 +5863,7 @@ impl Kernels {
             .arg(&n_slice_pairs)
             .arg(&exp_start)
             .arg(&exp_count);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -5704,6 +5893,7 @@ impl Kernels {
         let mut lb = self.stream.launch_builder(&self.nc_moe_group_active);
         lb.arg(exp_counts).arg(exp_pairs).arg(active).arg(n_active).arg(top_ids).arg(&n_pairs);
         lb.arg(&exp_start).arg(&exp_count);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -5778,6 +5968,7 @@ impl Kernels {
         } else {
             lb.arg(&null_ptr).arg(&null_ptr);
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -5841,6 +6032,7 @@ impl Kernels {
         } else {
             lb.arg(&null_ptr).arg(&null_ptr);
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }

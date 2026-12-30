@@ -11,6 +11,7 @@ use tllm_cuda::gemma::{GemmaBackend, GemmaConfig};
 use tllm_gguf::Gguf;
 
 fn main() -> Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let path = std::env::args().nth(1).context("usage: gemma_run <model.gguf> < ids.json")?;
     let ordinal: usize = std::env::var("TLLM_GPU").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
 

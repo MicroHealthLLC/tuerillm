@@ -2378,6 +2378,7 @@ mod tests {
             avail_ram_bytes: gib(18),
             storage_free_bytes: gib(200),
             storage_total_bytes: gib(512),
+            // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
             cache_dir: std::env::temp_dir(),
             gpus: vec![DesktopGpu {
                 name: "Apple M4 Pro GPU".into(),
@@ -2399,6 +2400,7 @@ mod tests {
         assert!(guard_and_resolve_desktop_source("meta-llama/Llama-3.3-70B-Instruct", &hw, true).is_err());
 
         // Existing local file path stays allowed in Desktop Mode.
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let tmp_file = std::env::temp_dir().join(format!("tllm-local-guard-{}.gguf", uuid::Uuid::new_v4().simple()));
         std::fs::write(&tmp_file, b"GGUF").unwrap();
         let (local_res, local_dm) = guard_and_resolve_desktop_source(tmp_file.to_str().unwrap(), &hw, true).unwrap();

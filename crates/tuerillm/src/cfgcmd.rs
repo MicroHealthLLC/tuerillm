@@ -579,6 +579,7 @@ mod tests {
 
     #[test]
     fn model_and_key_commands() {
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-cli-{}", std::process::id()));
         let p = dir.join("c.toml");
         model_cmd(

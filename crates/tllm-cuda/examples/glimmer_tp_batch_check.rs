@@ -23,6 +23,7 @@ fn maxdiff(a: &[f32], b: &[f32]) -> f32 {
 }
 
 fn main() -> Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let path = std::env::args().nth(1).context("usage: glimmer_tp_batch_check <model.gguf> < ids.json")?;
     let gpus: Vec<usize> = std::env::var("TP_GPUS")
         .unwrap_or_else(|_| "0,1,2,3".into())

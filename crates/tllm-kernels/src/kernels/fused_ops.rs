@@ -517,6 +517,7 @@ const PUSH_SEQ_BASE_OFF: u64 = 9_699_328;
 
 #[inline(always)]
 fn push_flag_ptr(base: u64, table_off: u64, slot: usize, cta: usize, sender: usize) -> *mut u32 {
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe { ((base + table_off) as *mut u32).add(((slot * 32 + cta) * 8 + sender) * 32) }
 }
 

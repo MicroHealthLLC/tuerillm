@@ -1138,6 +1138,7 @@ impl CpuGgufBackend {
                 }
                 let inv = 1.0 / sum_exp.max(1e-12);
                 // SAFETY: disjoint `hd`-sized slices per `(ti, qh)`.
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — disjoint per-(token, head) output slice in parallel CPU attention
                 let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.ptr().add(idx * hd), hd) };
                 for (si, kp) in (k_start..k_end).enumerate() {
                     let p = scores[si] * inv;
@@ -1653,6 +1654,7 @@ fn build_synthetic_inkling2_loop_gguf_with(tag: &str, nvfp4: bool) -> std::path:
         }
     }
 
+    // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
     let dir = std::env::temp_dir().join(format!("tllm-inkling2-loop-{tag}-{}", crate::test_uid()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("inkling2_loop.gguf");

@@ -12,6 +12,7 @@ use tllm_gguf::GgmlType;
 use tllm_wgpu::shaders::{upload_packed_weight, WgpuComputePipelines};
 
 fn main() -> anyhow::Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let a: Vec<String> = std::env::args().collect();
     let n_in: usize = a.get(1).and_then(|s| s.parse().ok()).unwrap_or(4096);
     let n_out: usize = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(4096);

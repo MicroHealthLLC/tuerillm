@@ -11,6 +11,7 @@ use cudarc::driver::CudaContext;
 use tllm_cuda::ptx::Kernels;
 
 fn main() -> Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let seq: u32 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(256);
     let (h, inter, nh, hd) = (1792u32, 4864u32, 14u32, 128u32);
     let layers = 14u32;

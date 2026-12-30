@@ -692,6 +692,7 @@ impl GroupedMoe {
                     .arg(&n_pairs)
                     .arg(&shape.exp_start)
                     .arg(&shape.exp_cnt);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch for MoE routing/GEMV
                 unsafe { lb.launch(cfg) }?;
             }
             if stages >= 2 {
@@ -728,6 +729,7 @@ impl GroupedMoe {
             .arg(&n_pairs)
             .arg(&exp_start)
             .arg(&exp_cnt);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch for MoE routing/GEMV
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -775,6 +777,7 @@ impl GroupedMoe {
                 .arg(&shape.n_in)
                 .arg(&shape.n_ff)
                 .arg(&shape.clamp);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch for MoE routing/GEMV
             unsafe { lb.launch(cfg) }?;
             return Ok(());
         }
@@ -797,6 +800,7 @@ impl GroupedMoe {
             .arg(&shape.n_ff)
             .arg(&shape.act_kind)
             .arg(&shape.clamp);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch for MoE routing/GEMV
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -859,6 +863,7 @@ impl GroupedMoe {
             if !pf {
                 lb.arg(&ks);
             }
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch for MoE routing/GEMV
             unsafe { lb.launch(cfg) }?;
             return Ok(());
         }
@@ -883,6 +888,7 @@ impl GroupedMoe {
             .arg(&shape.top_k)
             .arg(&shape.n_ff)
             .arg(&shape.n_in);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch for MoE routing/GEMV
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }

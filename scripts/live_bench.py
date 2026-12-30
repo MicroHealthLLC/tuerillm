@@ -11,14 +11,20 @@ usage: live_bench.py BASE_URL MODEL [--decode N] [--skip-prefill] [--users 5,32]
 import argparse
 import json
 import random
+import secrets
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 
 def post(url, body, stream=False, timeout=1800):
+    scheme = urllib.parse.urlparse(url).scheme
+    if scheme not in ("http", "https"):
+        raise ValueError(f"unsupported URL scheme: {scheme!r}")
     req = urllib.request.Request(url, data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
+    # noopengrep: mh.gitlab.python_urlopen_rule-urllib-urlopen, mh.opengrep.python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected — URL scheme restricted to http/https above; CLI benchmark tool
     return urllib.request.urlopen(req, timeout=timeout)
 
 
@@ -99,7 +105,7 @@ def main():
         for target in [int(x) for x in a.prefill.split(",") if x]:
             # ~1.3 tokens/word for these words; calibrate with returned prompt_tokens
             p = filler(int(target / 1.3), (a.prefill_seed if a.prefill_seed is not None
-                                           else random.randrange(1 << 30)) + target)
+                                           else secrets.randbelow(1 << 30)) + target)
             ttft, total, n, pt = stream_completion(base, a.model, p, 1)
             pt = pt or target
             rate = pt / ttft

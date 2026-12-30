@@ -150,6 +150,7 @@ mod tests {
 
     #[test]
     fn self_signed_pair_loads_as_server_identity_and_client_root() {
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-tls-test-{}", uuid::Uuid::new_v4().simple()));
         let (cert, key) = self_signed_paths(&dir.join("config.toml"));
         generate_self_signed(&cert, &key, &["localhost".into(), "127.0.0.1".into()]).unwrap();

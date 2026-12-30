@@ -19,6 +19,7 @@ use tllm_cuda::quant::{IsqMode, QuantWeight};
 use tllm_gguf::Gguf;
 
 fn main() -> Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let a: Vec<String> = std::env::args().collect();
     let df_path = a.get(1).context("usage: dflash_dev_check <dflash.gguf> <target.gguf>")?;
     let tgt_path = a.get(2).context("target gguf")?;

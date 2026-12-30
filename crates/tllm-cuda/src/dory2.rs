@@ -827,6 +827,7 @@ impl Dory2Backend {
     fn load_src(src: Src, cfg: Dory2Config, opts: Dory2LoadOpts) -> Result<Self> {
         let ctx = CudaContext::new(opts.ordinal).context("create CUDA context")?;
         // SAFETY: everything runs on the single stream below.
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
         unsafe { ctx.disable_event_tracking() };
         let mut k = Kernels::load(&ctx)?;
         let s = ctx.new_stream()?;
@@ -1168,6 +1169,7 @@ impl Dory2Backend {
         let nb = (m * n_in / 16) as u32;
         let mut lb = self.s.launch_builder(&self.dk.quant16);
         lb.arg(&mut xq).arg(&mut xd).arg(x).arg(&nb);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
         unsafe { lb.launch(LaunchConfig::for_num_elems(nb)) }?;
         let f = &self.dk.nv_gemv[match m {
             1 => 0,
@@ -1182,6 +1184,7 @@ impl Dory2Backend {
             let mut lb = self.s.launch_builder(f);
             lb.arg(&mut y).arg(&w.bytes).arg(&xq).arg(&xd).arg(&mu).arg(&ni).arg(&no).arg(&ldy).arg(sc);
             let grid = no.div_ceil(8);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
             unsafe { lb.launch(LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }?;
             col += w.n_out;
         }
@@ -1265,6 +1268,7 @@ impl Dory2Backend {
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
             unsafe { lb.launch(cfg) }?;
             let cfg = LaunchConfig {
                 grid_dim: ((cd as u32).div_ceil(128), ni as u32, 1),
@@ -1276,10 +1280,12 @@ impl Dory2Backend {
                 let mut lb = s.launch_builder(&self.dk.conv_snap);
                 lb.arg(&proj).arg(&conv_ptrs).arg(&snap_ptrs).arg(&b.item_start).arg(&b.item_len);
                 lb.arg(&cdu).arg(&ku).arg(&pu).arg(&xo).arg(&blk);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
                 unsafe { lb.launch(cfg) }?;
             }
             let mut lb = s.launch_builder(&self.dk.conv_state);
             lb.arg(&proj).arg(&conv_ptrs).arg(&b.item_start).arg(&b.item_len).arg(&cdu).arg(&ku).arg(&pu).arg(&xo);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
             unsafe { lb.launch(cfg) }?;
         }
         self.tick("gdp.conv");
@@ -1297,12 +1303,14 @@ impl Dory2Backend {
             lb.arg(&mut xbc).arg(&mut gram).arg(&mut gate).arg(&proj).arg(&w.a_neg).arg(&w.dt_bias);
             lb.arg(&grp).arg(&kd).arg(&hh).arg(&v_all).arg(&cdu).arg(&hv).arg(&pu).arg(&b_off).arg(&a_off);
             let cfg = LaunchConfig { grid_dim: (m as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
             unsafe { lb.launch(cfg) }?;
             let mut lb = s.launch_builder(&self.dk.scan);
             lb.arg(&mut y).arg(&xbc).arg(&gram).arg(&gate).arg(&ssm_ptrs).arg(&snap_ptrs);
             lb.arg(&b.item_start).arg(&b.item_len);
             lb.arg(&hv).arg(&grp).arg(&vd).arg(&kd).arg(&hh).arg(&cdu).arg(&blk).arg(&snap_off);
             let cfg = LaunchConfig { grid_dim: (hv, ni as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
             unsafe { lb.launch(cfg) }?;
         }
         self.give(gram);
@@ -1316,6 +1324,7 @@ impl Dory2Backend {
             lb.arg(&mut yn).arg(&y).arg(&proj).arg(&w.gnorm).arg(&vtu).arg(&gs).arg(&pu).arg(&zo).arg(&eps);
             let cfg =
                 LaunchConfig { grid_dim: (m as u32, c.k_heads as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
             unsafe { lb.launch(cfg) }?;
         }
         self.tick("gdp.gnorm");
@@ -1472,6 +1481,7 @@ impl Dory2Backend {
                 let (hu, eps) = (h as u32, c.eps);
                 let mut lb = self.s.launch_builder(&self.dk.norm_film);
                 lb.arg(&mut normed).arg(&*x).arg(norm_w).arg(&sc).arg(&sh).arg(&hu).arg(&eps);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
                 unsafe {
                     lb.launch(LaunchConfig { grid_dim: (m as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
                 }?;
@@ -1483,6 +1493,7 @@ impl Dory2Backend {
                     let (ru, n) = (c.rank as u32, (m * c.rank) as u32);
                     let mut lb = self.s.launch_builder(&self.dk.mul_rows);
                     lb.arg(&mut a).arg(&ag).arg(&ru).arg(&n);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
                     unsafe { lb.launch(LaunchConfig::for_num_elems(n)) }?;
                     self.tick("cond.mul");
                     let u = self.proj(up, &a, m)?;
@@ -1508,6 +1519,7 @@ impl Dory2Backend {
                 let (hu, n) = (h as u32, (m * h) as u32);
                 let mut lb = self.s.launch_builder(&self.dk.scale_add);
                 lb.arg(&mut *x).arg(&out).arg(&g).arg(&hu).arg(&n);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
                 unsafe { lb.launch(LaunchConfig::for_num_elems(n)) }?;
             }
         }
@@ -1554,6 +1566,7 @@ impl Dory2Backend {
                     lb.arg(&nullp);
                 }
                 lb.arg(&hu).arg(&eps);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
                 unsafe {
                     lb.launch(LaunchConfig { grid_dim: (m as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
                 }?;
@@ -1569,6 +1582,7 @@ impl Dory2Backend {
                 let hu = h as u32;
                 let mut lb = self.s.launch_builder(&self.dk.state_update);
                 lb.arg(&mut state).arg(&x).arg(&sp).arg(&self.su.bias).arg(&self.su.alpha).arg(&eg).arg(&hu).arg(&n);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
                 unsafe { lb.launch(LaunchConfig::for_num_elems(n)) }?;
             }
             self.give(sp);

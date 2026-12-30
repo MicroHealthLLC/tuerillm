@@ -1154,6 +1154,7 @@ mod tests {
             .tensor("selector_predecessor.weight", &[rank as u64, vocab as u64], GgmlType::F32, pat(rank * vocab, 14.0))
             .tensor("selector_successor.weight", &[rank as u64, vocab as u64], GgmlType::F32, pat(rank * vocab, 15.0));
 
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-dflash2-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("dflash2.gguf");

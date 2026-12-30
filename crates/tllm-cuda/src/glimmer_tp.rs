@@ -381,6 +381,7 @@ impl GlimMmvq {
                     .arg(&n_kv_heads)
                     .arg(&scale)
                     .arg(&n_splits);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                 unsafe { lb.launch(cfg) }?;
             }
             if n_splits > 1 {
@@ -397,6 +398,7 @@ impl GlimMmvq {
                     lb_r.arg(&null_ptr);
                 }
                 lb_r.arg(part).arg(&total_q).arg(&n_splits);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                 unsafe { lb_r.launch(red_cfg) }?;
             }
             return Ok(());
@@ -423,11 +425,13 @@ impl GlimMmvq {
             .arg(&n_kv_heads)
             .arg(&scale)
             .arg(&n_splits);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         unsafe { lb.launch(cfg) }?;
         if n_splits > 1 {
             let red_cfg = LaunchConfig { grid_dim: (total_q, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 };
             let mut lb_r = stream.launch_builder(red_fn);
             lb_r.arg(out).arg(part).arg(&total_q).arg(&n_splits);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
             unsafe { lb_r.launch(red_cfg) }?;
         }
         Ok(())
@@ -473,6 +477,7 @@ impl GlimMmvq {
             lb.arg(&null_ptr);
         }
         lb.arg(&pre_eps).arg(&n_rows).arg(&dim);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -495,6 +500,7 @@ impl GlimMmvq {
             LaunchConfig { grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let mut lb = stream.launch_builder(&f.attn_gate_quant_q8);
         lb.arg(out_act).arg(attn).arg(gate).arg(&n_blocks);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -537,6 +543,7 @@ impl GlimMmvq {
             lb.arg(&null_ptr);
         }
         lb.arg(qkvg).arg(q_norm).arg(k_norm).arg(cos).arg(sin).arg(&eps).arg(&m).arg(&nq).arg(&nkv).arg(&rope_mode);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -577,6 +584,7 @@ impl GlimMmvq {
             lb.arg(&null_ptr);
         }
         lb.arg(x).arg(dynamic).arg(base).arg(&n_tokens).arg(&hidden).arg(&block).arg(&kernel).arg(&group);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -629,6 +637,7 @@ impl GlimMmvq {
             .arg(&block)
             .arg(&kernel)
             .arg(&group);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -742,6 +751,7 @@ impl GlimMmvq {
         };
         let mut lb = stream.launch_builder(&fs[variant]);
         lb.arg(&mut *y).arg(part).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out).arg(&n_splits);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         unsafe { lb.launch(cfg) }?;
         if n_splits > 1 {
             let n = m * n_out;
@@ -749,6 +759,7 @@ impl GlimMmvq {
             let cfg = LaunchConfig { grid_dim: (red_grid.max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             let mut lb = stream.launch_builder(red);
             lb.arg(y).arg(part).arg(&n).arg(&n_splits);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
             unsafe { lb.launch(cfg) }?;
         }
         Ok(true)
@@ -793,6 +804,7 @@ impl GlimMmvq {
         };
         let mut lb = stream.launch_builder(&self.fns[variant]);
         lb.arg(y).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         unsafe { lb.launch(cfg) }?;
         Ok(true)
     }
@@ -866,6 +878,7 @@ impl GlimMmvq {
                 };
                 let mut rb = stream.launch_builder(&f16k[3]);
                 rb.arg(&mut *buf).arg(x_act).arg(&m).arg(&nb).arg(&nt);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                 unsafe { rb.launch(rcfg) }?;
                 // Wide outputs: CTA-shared activation staging (`f16s`; K-split across CTAs measured slower).
                 if n_out >= 4096 && !std::env::var("TLLM_GLIM_KQ_F16S").is_ok_and(|v| v == "0") {
@@ -876,6 +889,7 @@ impl GlimMmvq {
                     };
                     let mut lb = stream.launch_builder(&f16k[if nt == 2 { 4 } else { 5 }]);
                     lb.arg(y).arg(w).arg(&*buf).arg(&m).arg(&n_in).arg(&n_out);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                     unsafe { lb.launch(cfg) }?;
                     return Ok(true);
                 }
@@ -883,6 +897,7 @@ impl GlimMmvq {
                     LaunchConfig { grid_dim: (n_out.div_ceil(16), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
                 let mut lb = stream.launch_builder(&f16k[if nt == 2 { 1 } else { 2 }]);
                 lb.arg(y).arg(w).arg(&*buf).arg(&m).arg(&n_in).arg(&n_out);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                 unsafe { lb.launch(cfg) }?;
                 return Ok(true);
             }
@@ -914,6 +929,7 @@ impl GlimMmvq {
                 };
                 let mut rb = stream.launch_builder(&mma[10]);
                 rb.arg(&mut *buf).arg(x_act).arg(&m).arg(&nb).arg(&nt).arg(&mode);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                 unsafe { rb.launch(rcfg) }?;
                 (&*buf, 6 + if ty == tllm_gguf::GgmlType::Q4K { 0 } else { 2 } + usize::from(m > 16))
             } else {
@@ -923,6 +939,7 @@ impl GlimMmvq {
                 LaunchConfig { grid_dim: (n_out.div_ceil(16), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
             let mut lb = stream.launch_builder(&mma[v]);
             lb.arg(y).arg(w).arg(xin).arg(&m).arg(&n_in).arg(&n_out);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
             unsafe { lb.launch(cfg) }?;
             return Ok(true);
         }
@@ -946,6 +963,7 @@ impl GlimMmvq {
                 let mut ys = y.slice_mut((r * n_out) as usize..);
                 let mut lb = stream.launch_builder(&fns[v]);
                 lb.arg(&mut ys).arg(w).arg(&xs).arg(&c).arg(&n_in).arg(&n_out);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                 unsafe { lb.launch(cfg) }?;
                 r += c;
             }
@@ -953,6 +971,7 @@ impl GlimMmvq {
         }
         let mut lb = stream.launch_builder(&fns[variant]);
         lb.arg(y).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         unsafe { lb.launch(cfg) }?;
         Ok(true)
     }
@@ -1257,6 +1276,7 @@ impl<'a, T> DisjointMut<'a, T> {
     #[allow(clippy::mut_from_ref)]
     unsafe fn get(&self, idx: usize) -> &mut T {
         debug_assert!(idx < self.len);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         unsafe { &mut *self.ptr.add(idx) }
     }
 }
@@ -1294,7 +1314,9 @@ fn all_reduce_coop(
         return Ok(());
     }
     {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         let own = unsafe { &mut *cells[g].get() };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         let peer = |p: usize| -> &CudaSlice<f32> { unsafe { &*cells[p].get() } };
         if let Some(res) = events.all_reduce_seg(g, w, k, s, own, &peer, recv, len, barrier) {
             return res;
@@ -1311,6 +1333,7 @@ fn all_reduce_coop(
     barrier.wait();
     events.wait_all_ready_stream(g, s)?;
     {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         let own = unsafe { &*cells[g].get() };
         s.memcpy_dtod(&own.slice(0..n), &mut acc.slice_mut(0..n))?;
     }
@@ -1318,6 +1341,7 @@ fn all_reduce_coop(
         if p == g {
             continue;
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         let peer = unsafe { &*cells[p].get() };
         s.memcpy_dtod(&peer.slice(0..n), &mut recv.slice_mut(0..n))?;
         k.add_assign(acc, recv, len)?;
@@ -1326,6 +1350,7 @@ fn all_reduce_coop(
     barrier.wait();
     events.wait_all_done_stream(g, s)?;
     {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         let own = unsafe { &mut *cells[g].get() };
         s.memcpy_dtod(&acc.slice(0..n), &mut own.slice_mut(0..n))?;
     }
@@ -1557,6 +1582,7 @@ fn run_shard_sample_candidates(
     let raw: &[f32] = if sb.out_pin.is_available() {
         sb.out_pin.copy_from_slice_async(s, &sb.out, 0, words, 0)?;
         s.synchronize()?;
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         unsafe { sb.out_pin.slice::<f32>(0, words) }
     } else {
         s.synchronize()?;
@@ -1640,6 +1666,7 @@ fn finish_sampled_heads(
         let streams = &tp.streams;
         let parts: Vec<Vec<Vec<f32>>> = tp.parallel_for(|gi| {
             let s = &streams[gi];
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
             let db = unsafe { db_dis.get(gi) };
             let mut rank_rows = Vec::with_capacity(need_ref.len());
             for &r in need_ref {
@@ -2317,6 +2344,7 @@ impl SendEvent {
     fn create(ctx: &cudarc::driver::CudaContext) -> Result<Self> {
         use cudarc::driver::sys as cu;
         let mut ev: cu::CUevent = core::ptr::null_mut();
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         unsafe {
             let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
             let res = cu::cuEventCreate(&mut ev, cu::CUevent_flags_enum::CU_EVENT_DISABLE_TIMING as u32);
@@ -2330,6 +2358,7 @@ impl SendEvent {
 impl Drop for SendEvent {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
             unsafe {
                 let _ = cudarc::driver::sys::cuEventDestroy_v2(self.0);
             }
@@ -3010,6 +3039,7 @@ fn dflash_head(
         let raw_s0 = s0.cu_stream();
         for gi in 1..world {
             let dst_ptr = dev_addr(&tp.streams[gi], &decode_bufs[gi].b.normed);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
             let res = unsafe { cu::cuMemcpyPeerAsync(dst_ptr, tp.ctxs[gi].cu_ctx(), src_ptr, ctx0, nbytes, raw_s0) };
             if res != cu::CUresult::CUDA_SUCCESS {
                 tracing::warn!(gpu = gi, ?res, "dflash_head cuMemcpyPeerAsync failed; falling back to host staging");
@@ -3019,6 +3049,7 @@ fn dflash_head(
         }
         if use_peer {
             let ev = hb.ready_ev.as_ref().unwrap().0;
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
             let res = unsafe { cu::cuEventRecord(ev, raw_s0) };
             if res != cu::CUresult::CUDA_SUCCESS {
                 tracing::warn!(?res, "dflash_head cuEventRecord failed; falling back to host staging");
@@ -3036,6 +3067,7 @@ fn dflash_head(
         if hb.normed_host.is_available() {
             hb.normed_host.copy_from_slice_async(s0, normed, src_off, n_floats, 0)?;
             s0.synchronize()?;
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
             Some(unsafe { hb.normed_host.slice::<f32>(0, n_floats) })
         } else {
             host_fallback = s0.clone_dtoh(&normed.slice(src_off..rows * h))?;
@@ -3060,14 +3092,21 @@ fn dflash_head(
     let streams_all = &tp.streams;
     let per_rank: Vec<(Vec<u32>, Vec<f32>)> = tp.parallel_for(|gi| {
         let (k, s) = (&kernels_all[gi], &streams_all[gi]);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         let db = unsafe { db_mut.get(gi) };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         let idx_g = unsafe { hb_idx.get(gi) };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         let flat_g = unsafe { hb_flat.get(gi) };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         let vals_g = unsafe { hb_vals.get(gi) };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         let idx_pin = unsafe { hb_idx_h.get(gi) };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         let vals_pin = unsafe { hb_vals_h.get(gi) };
         if gi > 0 {
             if let Some(ev) = ev_ref {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                 let res = unsafe { cu::cuStreamWaitEvent(s.cu_stream(), ev.0, 0) };
                 if res != cu::CUresult::CUDA_SUCCESS {
                     bail!("dflash_head cuStreamWaitEvent failed on gpu {gi}: {:?}", res);
@@ -3097,6 +3136,7 @@ fn dflash_head(
         let idx: Vec<u32> = if idx_pin.is_available() {
             idx_pin.copy_from_slice_async(s, idx_g, 0, n, 0)?;
             s.synchronize()?;
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
             unsafe { idx_pin.slice::<u32>(0, n) }.to_vec()
         } else {
             s.clone_dtoh(&idx_g.slice(0..n))?
@@ -3107,6 +3147,7 @@ fn dflash_head(
         let vals: Vec<f32> = if vals_pin.is_available() {
             vals_pin.copy_from_slice_async(s, vals_g, 0, n, 0)?;
             s.synchronize()?;
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
             unsafe { vals_pin.slice::<f32>(0, n) }.to_vec()
         } else {
             s.clone_dtoh(&vals_g.slice(0..n))?
@@ -3190,6 +3231,7 @@ fn dflash_head_dev(
         for gi in 1..world {
             let (dst_ptr, _dg) = decode_bufs[gi].b.x_act.device_ptr(&tp.streams[gi]);
             let res =
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                 unsafe { cu::cuMemcpyPeerAsync(dst_ptr, tp.ctxs[gi].cu_ctx(), src_ptr, ctx0, nbytes, s0.cu_stream()) };
             if res != cu::CUresult::CUDA_SUCCESS {
                 if gi == 1 {
@@ -3202,6 +3244,7 @@ fn dflash_head_dev(
         let src_ptr = dev_addr(s0, normed) + (h * core::mem::size_of::<f32>()) as u64;
         for gi in 1..world {
             let dst_ptr = dev_addr(&tp.streams[gi], &decode_bufs[gi].b.normed);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
             let res = unsafe {
                 cu::cuMemcpyPeerAsync(dst_ptr, tp.ctxs[gi].cu_ctx(), src_ptr, ctx0, n_floats * 4, s0.cu_stream())
             };
@@ -3214,6 +3257,7 @@ fn dflash_head_dev(
         }
     }
     if world > 1 {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         let res = unsafe { cu::cuEventRecord(hb.ready_ev.as_ref().unwrap().0, s0.cu_stream()) };
         if res != cu::CUresult::CUDA_SUCCESS {
             bail!("dflash_head_dev cuEventRecord failed: {res:?}");
@@ -3237,6 +3281,7 @@ fn dflash_head_dev(
         let db = &mut decode_bufs[gi];
         if gi > 0 {
             tp.ctxs[gi].bind_to_thread()?;
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
             let res = unsafe { cu::cuStreamWaitEvent(s.cu_stream(), hb.ready_ev.as_ref().unwrap().0, 0) };
             if res != cu::CUresult::CUDA_SUCCESS {
                 bail!("dflash_head_dev cuStreamWaitEvent failed on gpu {gi}: {res:?}");
@@ -3300,12 +3345,14 @@ fn dflash_head_dev(
             (a, b)
         };
         for (dst, src) in [(cand_ids_ptr + off, src_i), (cand_vals_ptr + off, src_v)] {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
             let res = unsafe { cu::cuMemcpyPeerAsync(dst, ctx0, src, ctx_g, list * 4, s.cu_stream()) };
             if res != cu::CUresult::CUDA_SUCCESS {
                 bail!("dflash_head_dev list cuMemcpyPeerAsync gpu {gi} -> 0 failed: {res:?}");
             }
         }
         let ev = hb.pk_ev[gi - 1].0;
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         let res = unsafe { cu::cuEventRecord(ev, s.cu_stream()) };
         if res != cu::CUresult::CUDA_SUCCESS {
             bail!("dflash_head_dev list cuEventRecord gpu {gi} failed: {res:?}");
@@ -3318,6 +3365,7 @@ fn dflash_head_dev(
     launch_rank(0, decode_bufs, hb, cand_ids, cand_vals)?;
     for gi in 1..world {
         let ev = hb.pk_ev[gi - 1].0;
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
         let res = unsafe { cu::cuStreamWaitEvent(s0.cu_stream(), ev, 0) };
         if res != cu::CUresult::CUDA_SUCCESS {
             bail!("dflash_head_dev list cuStreamWaitEvent gpu {gi} failed: {res:?}");
@@ -3736,6 +3784,7 @@ impl MuseGlimmerTpBackend {
                     return true;
                 }
                 let mut ok = 0i32;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                 let rc = unsafe { cudarc::driver::sys::cuDeviceCanAccessPeer(&mut ok, d0, dj) };
                 rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS && ok != 0
             })
@@ -4119,6 +4168,7 @@ impl MuseGlimmerTpBackend {
                                 nkvh_sh: nkvh,
                                 nff_sh: nff,
                             };
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                             let o = unsafe { &mut *o_cells[gi].get() };
                             ctx.attn(pos0, t_n, b, o, cache, pre_q8)?;
                             all_reduce_coop(
@@ -4133,7 +4183,9 @@ impl MuseGlimmerTpBackend {
                                 len,
                                 barrier,
                             )?;
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                             let o = unsafe { &mut *o_cells[gi].get() };
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                             let d = unsafe { &mut *d_cells[gi].get() };
                             ctx.ffn(t_n, b, o, d)?;
                             all_reduce_coop(
@@ -4148,6 +4200,7 @@ impl MuseGlimmerTpBackend {
                                 len,
                                 barrier,
                             )?;
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                             let d = unsafe { &mut *d_cells[gi].get() };
                             pre_q8 = finish_layer_ffn(kernels_g, mv_g, layers_g, il, cfg, m, b, d)?;
                         }
@@ -4273,6 +4326,7 @@ impl MuseGlimmerTpBackend {
                                 nkvh_sh: nkvh,
                                 nff_sh: nff,
                             };
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                             let o = unsafe { &mut *o_cells[gi].get() };
                             ctx.attn_batched(b_n, b, o, pos_g, &kptr_g[il], &vptr_g[il], pre_q8)?;
                             all_reduce_coop(
@@ -4287,7 +4341,9 @@ impl MuseGlimmerTpBackend {
                                 len,
                                 barrier,
                             )?;
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                             let o = unsafe { &mut *o_cells[gi].get() };
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                             let d = unsafe { &mut *d_cells[gi].get() };
                             ctx.ffn(b_n, b, o, d)?;
                             all_reduce_coop(
@@ -4302,6 +4358,7 @@ impl MuseGlimmerTpBackend {
                                 len,
                                 barrier,
                             )?;
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                             let d = unsafe { &mut *d_cells[gi].get() };
                             pre_q8 = finish_layer_ffn(kernels_g, mv_g, layers_g, il, cfg, m, b, d)?;
                         }
@@ -4574,7 +4631,9 @@ impl MuseGlimmerTpBackend {
                 let layers_g = &layers_all[gi];
                 let out_norm_g = &out_norm_all[gi];
                 let out_w_g = &out_w_all[gi];
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                 let db = unsafe { db_dis.get(gi) };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                 let kv_g = unsafe { kv_dis.get(gi) };
                 let mut prof = TpProf::sample(gi == 0 && t_n == 1, stream_g);
                 let mut sev = StepEv::sample(gi == 0 && (t_n == 1 || verify_decode), &self.tp.ctxs[0], stream_g, t_n);
@@ -4620,6 +4679,7 @@ impl MuseGlimmerTpBackend {
                             nkvh_sh: nkvh,
                             nff_sh: nff,
                         };
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                         let o = unsafe { &mut *o_cells[gi].get() };
                         ctx.attn_paged(
                             pos0,
@@ -4637,6 +4697,7 @@ impl MuseGlimmerTpBackend {
                         prof.mark(s, 1);
                         if graph {
                             if W > 1 {
+                                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                                 let o = unsafe { &mut *o_cells[gi].get() };
                                 events
                                     .all_reduce_gpu_spin(gi, W, k, o, len)
@@ -4646,12 +4707,15 @@ impl MuseGlimmerTpBackend {
                             all_reduce_coop(gi, W, k, s, events, o_cells, &mut db.b.acc, &mut db.b.recv, len, barrier)?;
                         }
                         prof.mark(s, 2);
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                         let o = unsafe { &mut *o_cells[gi].get() };
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                         let d = unsafe { &mut *d_cells[gi].get() };
                         ctx.ffn(m_exec, &mut db.b, o, d)?;
                         prof.mark(s, 3);
                         if graph {
                             if W > 1 {
+                                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                                 let d = unsafe { &mut *d_cells[gi].get() };
                                 events
                                     .all_reduce_gpu_spin(gi, W, k, d, len)
@@ -4660,6 +4724,7 @@ impl MuseGlimmerTpBackend {
                         } else {
                             all_reduce_coop(gi, W, k, s, events, d_cells, &mut db.b.acc, &mut db.b.recv, len, barrier)?;
                         }
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                         let d = unsafe { &mut *d_cells[gi].get() };
                         pre_q8 = finish_layer_ffn(k, mv_g, layers_g, il, cfg, m_exec_u, &mut db.b, d)?;
                         Self::dflash_capture(k, taps_ref, il + 1, db.dflash_feats.as_mut(), &db.b.x, m_exec, h)?;
@@ -4822,8 +4887,11 @@ impl MuseGlimmerTpBackend {
                 let layers_g = &layers_all[gi];
                 let out_norm_g = &out_norm_all[gi];
                 let out_w_g = &out_w_all[gi];
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                 let pb = unsafe { pb_dis.get(gi) };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                 let db = unsafe { db_dis.get(gi) };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                 let kv_g = unsafe { kv_dis.get(gi) };
                 let mut prof = TpProf::prefill(gi == 0, t_n, stream_g);
                 Self::embed_tokens_on_gpu(
@@ -4854,6 +4922,7 @@ impl MuseGlimmerTpBackend {
                         nkvh_sh: nkvh,
                         nff_sh: nff,
                     };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                     let o = unsafe { &mut *o_cells[gi].get() };
                     ctx.attn_paged(
                         pos0, t_n, &mut pb.b, o, kv_g, &pb.slots, &pb.btable, None, max_blks, false, pre_q8,
@@ -4872,7 +4941,9 @@ impl MuseGlimmerTpBackend {
                         barrier,
                     )?;
                     prof.mark(stream_g, 2);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                     let o = unsafe { &mut *o_cells[gi].get() };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                     let d = unsafe { &mut *d_cells[gi].get() };
                     ctx.ffn(t_n, &mut pb.b, o, d)?;
                     prof.mark(stream_g, 3);
@@ -4888,6 +4959,7 @@ impl MuseGlimmerTpBackend {
                         len,
                         barrier,
                     )?;
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                     let d = unsafe { &mut *d_cells[gi].get() };
                     pre_q8 = finish_layer_ffn(kernels_g, mv_g, layers_g, il, cfg, m, &mut pb.b, d)?;
                     Self::dflash_capture(kernels_g, taps_ref, il + 1, pb.feats.as_mut(), &pb.b.x, t_n, h)?;
@@ -5008,6 +5080,7 @@ impl MuseGlimmerTpBackend {
                                 nkvh_sh: nkvh,
                                 nff_sh: nff,
                             };
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                             let o = unsafe { &mut *o_cells[gi].get() };
                             ctx.attn_paged(pos0, t_n, b, o, kv_g, sl_g, bt_g, None, max_blks, false, pre_q8)?;
                             prof.mark(stream_g, 1);
@@ -5024,7 +5097,9 @@ impl MuseGlimmerTpBackend {
                                 barrier,
                             )?;
                             prof.mark(stream_g, 2);
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                             let o = unsafe { &mut *o_cells[gi].get() };
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                             let d = unsafe { &mut *d_cells[gi].get() };
                             ctx.ffn(t_n, b, o, d)?;
                             prof.mark(stream_g, 3);
@@ -5040,6 +5115,7 @@ impl MuseGlimmerTpBackend {
                                 len,
                                 barrier,
                             )?;
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                             let d = unsafe { &mut *d_cells[gi].get() };
                             pre_q8 = finish_layer_ffn(kernels_g, mv_g, layers_g, il, cfg, m, b, d)?;
                             Self::dflash_capture(kernels_g, taps_ref, il + 1, feats_g.as_mut(), &b.x, t_n, h)?;
@@ -5177,8 +5253,11 @@ impl MuseGlimmerTpBackend {
             let mv_g = self.mmvq[gi].as_ref();
             let stream_g = &self.tp.streams[gi];
             let layers_g = &layers_all[gi];
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
             let pb = unsafe { pb_dis.get(gi) };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
             let db = unsafe { db_dis.get(gi) };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
             let kv_g = unsafe { kv_dis.get(gi) };
             Self::embed_tokens_on_gpu(
                 kernels_g,
@@ -5209,6 +5288,7 @@ impl MuseGlimmerTpBackend {
                     nkvh_sh: nkvh,
                     nff_sh: nff,
                 };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                 let o = unsafe { &mut *o_cells[gi].get() };
                 ctx.attn_paged(
                     0,
@@ -5235,7 +5315,9 @@ impl MuseGlimmerTpBackend {
                     len,
                     barrier,
                 )?;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                 let o = unsafe { &mut *o_cells[gi].get() };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                 let d = unsafe { &mut *d_cells[gi].get() };
                 ctx.ffn(t_n, &mut pb.b, o, d)?;
                 all_reduce_coop(
@@ -5250,6 +5332,7 @@ impl MuseGlimmerTpBackend {
                     len,
                     barrier,
                 )?;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                 let d = unsafe { &mut *d_cells[gi].get() };
                 pre_q8 = finish_layer_ffn(kernels_g, mv_g, layers_g, il, cfg, t_n as u32, &mut pb.b, d)?;
                 Self::dflash_capture(kernels_g, taps_ref, il + 1, pb.feats.as_mut(), &pb.b.x, t_n, h)?;
@@ -5594,7 +5677,9 @@ impl MuseGlimmerTpBackend {
             let layers_g = &layers_all[gi];
             let out_norm_g = &out_norm_all[gi];
             let out_w_g = &out_w_all[gi];
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
             let db = unsafe { db_dis.get(gi) };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
             let kv_g = unsafe { kv_dis.get(gi) };
             Self::embed_tokens_on_gpu(
                 kernels_g,
@@ -5634,6 +5719,7 @@ impl MuseGlimmerTpBackend {
                         nkvh_sh: nkvh,
                         nff_sh: nff,
                     };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                     let o = unsafe { &mut *o_cells[gi].get() };
                     ctx.attn_paged_batched(
                         b_run,
@@ -5649,6 +5735,7 @@ impl MuseGlimmerTpBackend {
                     prof.mark(s, 1);
                     if graph {
                         if W > 1 {
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                             let o = unsafe { &mut *o_cells[gi].get() };
                             events
                                 .all_reduce_gpu_spin(gi, W, k, o, len)
@@ -5658,12 +5745,15 @@ impl MuseGlimmerTpBackend {
                         all_reduce_coop(gi, W, k, s, events, o_cells, &mut db.b.acc, &mut db.b.recv, len, barrier)?;
                     }
                     prof.mark(s, 2);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                     let o = unsafe { &mut *o_cells[gi].get() };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                     let d = unsafe { &mut *d_cells[gi].get() };
                     ctx.ffn(b_run, &mut db.b, o, d)?;
                     prof.mark(s, 3);
                     if graph {
                         if W > 1 {
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                             let d = unsafe { &mut *d_cells[gi].get() };
                             events
                                 .all_reduce_gpu_spin(gi, W, k, d, len)
@@ -5673,6 +5763,7 @@ impl MuseGlimmerTpBackend {
                         all_reduce_coop(gi, W, k, s, events, d_cells, &mut db.b.acc, &mut db.b.recv, len, barrier)?;
                     }
                     prof.mark(s, 4);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI and kernel launch for tensor-parallel Glimmer inference
                     let d = unsafe { &mut *d_cells[gi].get() };
                     pre_q8 = finish_layer_ffn(k, mv_g, layers_g, il, cfg, m_run_u, &mut db.b, d)?;
                     Self::dflash_capture(k, taps_ref, il + 1, db.dflash_feats.as_mut(), &db.b.x, b_run, h)?;
@@ -7582,6 +7673,7 @@ mod tests {
             return Ok(());
         }
         let tokens: Vec<u32> = vec![3, 17, 5, 41, 9, 60, 2, 33, 8, 21, 14, 50];
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-cuda-ripple-{}", std::process::id()));
         let item = |seq: u64, toks: &[u32], start: usize, need: bool| ForwardItem {
             seq,

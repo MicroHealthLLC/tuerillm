@@ -279,6 +279,7 @@ pub fn build_synthetic_dory2_gguf_ex(tag: &str, quant: GgmlType) -> PathBuf {
 
 /// Like [`build_synthetic_dory2_gguf_ex`] with `recurrent_kv_cache_mode` `last_loop` (true) or `per_loop`.
 pub fn build_synthetic_dory2_gguf_mode(tag: &str, quant: GgmlType, last_loop: bool) -> PathBuf {
+    // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
     let dir = std::env::temp_dir().join(format!("tllm-dory2-{tag}-{}", std::process::id()));
     write_dory2_gguf(&Dory2Dims { last_loop_kv: last_loop, ..Dory2Dims::tiny() }, &dir, quant)
 }

@@ -16,6 +16,7 @@ fn argmax(v: &[f32]) -> u32 {
 }
 
 fn main() -> Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let path = std::env::args().nth(1).context("usage: gemma_batch_bench <model.gguf> < ids.json")?;
     let ordinal: usize = std::env::var("TLLM_GPU").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let bsz: usize = std::env::var("B").ok().and_then(|v| v.parse().ok()).unwrap_or(8);

@@ -156,6 +156,7 @@ fn install_globals(ctx: &mut Context, shared: &Arc<Shared>) -> JsResult<()> {
     // tools.<name>(args) and callTool(name, args)
     let make_tool_fn = |name: Option<String>, shared: Arc<Shared>| {
         // SAFETY: the closure captures no GC-traced values (only Arc<Shared> and a String).
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — boa NativeFunction closure captures only Arc<Shared> and String/&str (no GC values)
         unsafe {
             NativeFunction::from_closure(move |_this, args, ctx| {
                 let (tool, arg) = match &name {
@@ -193,6 +194,7 @@ fn install_globals(ctx: &mut Context, shared: &Arc<Shared>) -> JsResult<()> {
     // console.log / info / warn / error / debug
     let make_log_fn = |prefix: &'static str, shared: Arc<Shared>| {
         // SAFETY: captures only Arc<Shared> and a &'static str.
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — boa NativeFunction closure captures only Arc<Shared> and String/&str (no GC values)
         unsafe {
             NativeFunction::from_closure(move |_this, args, ctx| {
                 let parts: Vec<String> = args.iter().map(|a| value_to_log(a, ctx)).collect();

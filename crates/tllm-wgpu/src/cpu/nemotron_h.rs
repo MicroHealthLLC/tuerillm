@@ -259,6 +259,7 @@ impl CpuGgufBackend {
             let task = |h: usize| {
                 let g = h / heads_per_group;
                 // SAFETY: each task touches only head `h`'s `hd * ds` state rows and `hd` output columns per token.
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — disjoint per-head mutable slice in parallel CPU SSM forward pass
                 let st = unsafe { std::slice::from_raw_parts_mut(s_ptr.ptr().add(h * hd * ds), hd * ds) };
                 for ti in 0..t_n {
                     let dt_raw = zx[ti * d_in_proj + 2 * d_inner + 2 * ng * ds + h] + mx.dt_bias[h];
@@ -269,6 +270,7 @@ impl CpuGgufBackend {
                     let b = &row[d_inner + g * ds..d_inner + (g + 1) * ds];
                     let c = &row[d_inner + ng * ds + g * ds..d_inner + ng * ds + (g + 1) * ds];
                     // SAFETY: disjoint per-head output slice (see above).
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — disjoint per-head mutable slice in parallel CPU SSM forward pass
                     let y = unsafe { std::slice::from_raw_parts_mut(y_ptr.ptr().add(ti * d_inner + h * hd), hd) };
                     for i in 0..hd {
                         let x_dt = x[i] * dt;

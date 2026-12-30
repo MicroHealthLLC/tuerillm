@@ -265,6 +265,7 @@ impl Gguf {
             let end = (start + len).min(mmap.len()) / page * page;
             if end > off {
                 // SAFETY: a read-only file mapping; dropped pages are re-read from the file on the next access.
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — read-only mmap, madvise DONTNEED, or F_RDADVISE on open model file
                 let _ = unsafe { mmap.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, off, end - off) };
             }
         }
@@ -297,6 +298,7 @@ impl Gguf {
                         let n = rem.min(i32::MAX as usize / 2);
                         let ra = libc::radvisory { ra_offset: at as libc::off_t, ra_count: n as libc::c_int };
                         // SAFETY: plain fcntl on an open descriptor with a valid radvisory.
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — read-only mmap, madvise DONTNEED, or F_RDADVISE on open model file
                         unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &ra) };
                         at += n;
                         rem -= n;
@@ -329,6 +331,7 @@ fn parse_shard(path: &Path, shard_idx: usize) -> Result<ParsedShard> {
     let io = |source| GgufError::Io { path: path.to_path_buf(), source };
     let file = File::open(path).map_err(io)?;
     // SAFETY: model files are treated as read-only for the lifetime of the server.
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — read-only mmap, madvise DONTNEED, or F_RDADVISE on open model file
     let mmap = unsafe { Mmap::map(&file) }.map_err(io)?;
     // Normal read-ahead, not `Sequential`: routed experts are re-read in random order, and
     // sequential advice lets the kernel drop pages right behind the reader.
@@ -591,6 +594,7 @@ mod tests {
             )
             .tensor("blk.0.attn_q.weight", &[32], GgmlType::F16, data[..64].to_vec())
             .build();
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-gguf-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("t.gguf");
@@ -606,6 +610,7 @@ mod tests {
 
     #[test]
     fn split_sibling_names() {
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-split-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for i in 1..=2 {

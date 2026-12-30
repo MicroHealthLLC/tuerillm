@@ -260,6 +260,7 @@ fn with_device_subslice<T, R>(
 ) -> R {
     assert!(off.checked_add(len).is_some_and(|end| end <= base.len()));
     let (ptr, _guard) = base.device_ptr(s);
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
     let view = core::mem::ManuallyDrop::new(unsafe {
         s.upgrade_device_ptr::<T>(ptr + (off * core::mem::size_of::<T>()) as u64, len)
     });
@@ -277,6 +278,7 @@ fn with_device_subslice_mut<T, R>(
 ) -> R {
     assert!(off.checked_add(len).is_some_and(|end| end <= base.len()));
     let (ptr, _guard) = base.device_ptr_mut(s);
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
     let mut view = core::mem::ManuallyDrop::new(unsafe {
         s.upgrade_device_ptr::<T>(ptr + (off * core::mem::size_of::<T>()) as u64, len)
     });
@@ -641,6 +643,7 @@ impl<'a, T> DisjointMut<'a, T> {
     #[allow(clippy::mut_from_ref)]
     unsafe fn get(&self, idx: usize) -> &mut T {
         debug_assert!(idx < self.len);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         unsafe { &mut *self.ptr.add(idx) }
     }
 }
@@ -654,6 +657,7 @@ fn zero_f32_async(s: &Arc<CudaStream>, dst: &mut CudaSlice<f32>, len: usize) -> 
     }
     let mut view = dst.slice_mut(0..len);
     let (ptr, _guard) = view.device_ptr_mut(s);
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
     unsafe { cu::cuMemsetD32Async(ptr, 0, len, s.cu_stream()) }.result()?;
     Ok(())
 }
@@ -1458,6 +1462,7 @@ impl NcFuseK {
                 .arg(&kernel_size)
                 .arg(&has_dmin)
                 .arg(&dmin);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             unsafe {
                 lb.launch(LaunchConfig {
                     grid_dim: (nh_sh, t_n.div_ceil(16), 1),
@@ -1485,6 +1490,7 @@ impl NcFuseK {
                 .arg(&has_dmin)
                 .arg(&dmin)
                 .arg(&batched);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             unsafe {
                 lb.launch(LaunchConfig { grid_dim: (nh_sh, t_n, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })
             }?;
@@ -1504,6 +1510,7 @@ impl NcFuseK {
                 .arg(&total_qkvg)
                 .arg(&kernel_size)
                 .arg(&batched);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             unsafe {
                 lbc.launch(LaunchConfig {
                     grid_dim: (conv_dim.div_ceil(256).max(1), 1, 1),
@@ -1555,6 +1562,7 @@ impl NcFuseK {
             .arg(&t_n)
             .arg(&nh_sh)
             .arg(&head_v);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         unsafe {
             lb.launch(LaunchConfig { grid_dim: (nh_sh, n_chunks, 1), block_dim: (256, 1, 1), shared_mem_bytes: 44_992 })
         }?;
@@ -1571,6 +1579,7 @@ impl NcFuseK {
             .arg(&t_n)
             .arg(&nh_sh)
             .arg(&head_v);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         unsafe {
             lbs.launch(LaunchConfig {
                 grid_dim: (nh_sh, head_v.div_ceil(8), 1),
@@ -1608,6 +1617,7 @@ impl NcFuseK {
         let mut lb = s.launch_builder(f);
         lb.arg(dst).arg(src).arg(row_idx).arg(&n_rows).arg(&dim);
         let cfg = LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1628,6 +1638,7 @@ impl NcFuseK {
         let mut lb = s.launch_builder(f);
         lb.arg(dst).arg(src).arg(dst_row_idx).arg(&n_rows).arg(&dim);
         let cfg = LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1650,6 +1661,7 @@ impl NcFuseK {
         let mut lb = s.launch_builder(f);
         lb.arg(out).arg(best_ids).arg(best_vals).arg(&b_n).arg(&gi_u).arg(&w_u);
         let cfg = LaunchConfig { grid_dim: (b_n, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1674,6 +1686,7 @@ impl NcFuseK {
         let mut lb = s.launch_builder(f);
         lb.arg(ids_out).arg(draft_out).arg(&b_n).arg(&st_u).arg(&ds_u).arg(red).arg(&w_u);
         let cfg = LaunchConfig { grid_dim: (b_n, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1739,6 +1752,7 @@ impl NcFuseK {
             .arg(&has_dmin)
             .arg(&dmin);
         let cfg = LaunchConfig { grid_dim: (n_seqs * nh_sh, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1804,6 +1818,7 @@ impl NcFuseK {
             .arg(&has_dmin)
             .arg(&dmin);
         let cfg = LaunchConfig { grid_dim: (n_seqs * nh_sh, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1848,6 +1863,7 @@ impl NcFuseK {
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1868,6 +1884,7 @@ impl NcFuseK {
         let mut lb = s.launch_builder(f);
         lb.arg(dst_ptrs).arg(src_ptrs).arg(lens).arg(&n_copies);
         let cfg = LaunchConfig { grid_dim: (n_copies, 8, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1883,6 +1900,7 @@ impl NcFuseK {
         lb.arg(&out).arg(&a).arg(&b).arg(&n);
         let cfg =
             LaunchConfig { grid_dim: (n.div_ceil(256).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1981,6 +1999,7 @@ fn hc_write_fused(
     // (h 2688, 4090D, `nc_fuse_bench`). Streams stay bit-identical to the unfused chain; the norms
     // differ only by the sum-of-squares reduction order (<= a few ulp).
     let cfg = LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (NC_FUSE_THREADS, 1, 1), shared_mem_bytes: 0 };
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
     unsafe { lb.launch(cfg) }?;
     Ok(HcFusedOut { read_done: true, act_a_done: use_quant && act_a_ptr != 0, act_b_done: use_quant && act_b_ptr != 0 })
 }
@@ -2043,6 +2062,7 @@ impl NcMtpChain {
         let (gi, world) = (gi as u32, world as u32);
         let mut lb = s.launch_builder(&self.pack);
         lb.arg(out).arg(best_ids).arg(best_vals).arg(&gi).arg(&world);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         unsafe { lb.launch(Self::one_thread()) }?;
         Ok(())
     }
@@ -2059,6 +2079,7 @@ impl NcMtpChain {
         let (slot, world) = (slot as u32, world as u32);
         let mut lb = s.launch_builder(&self.pick);
         lb.arg(ids).arg(&mut self.draft).arg(&slot).arg(red).arg(&world);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         unsafe { lb.launch(Self::one_thread()) }?;
         Ok(())
     }
@@ -2291,6 +2312,7 @@ fn nc_all_reduce(
     if w <= 1 || len == 0 {
         return Ok(());
     }
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
     let own = unsafe { &mut *cells[gi].get() };
     tp_events
         .all_reduce_gpu_spin(gi, w, k, own, len)
@@ -2528,7 +2550,9 @@ fn all_reduce_coop(
         return Ok(());
     }
     {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         let own = unsafe { &mut *cells[gi].get() };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         let peer = |p: usize| -> &CudaSlice<f32> { unsafe { &*cells[p].get() } };
         if let Some(res) = tp_events.all_reduce_seg(gi, w, k, s, own, &peer, recv, len, barrier) {
             return res;
@@ -2545,6 +2569,7 @@ fn all_reduce_coop(
     barrier.wait();
     tp_events.wait_all_ready_stream(gi, s)?;
     {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         let own = unsafe { &*cells[gi].get() };
         s.memcpy_dtod(&own.slice(0..n), &mut acc.slice_mut(0..n))?;
     }
@@ -2552,6 +2577,7 @@ fn all_reduce_coop(
         if p == gi {
             continue;
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         let peer = unsafe { &*cells[p].get() };
         s.memcpy_dtod(&peer.slice(0..n), &mut recv.slice_mut(0..n))?;
         k.add_assign(acc, recv, len)?;
@@ -2560,6 +2586,7 @@ fn all_reduce_coop(
     barrier.wait();
     tp_events.wait_all_done_stream(gi, s)?;
     {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         let own = unsafe { &mut *cells[gi].get() };
         s.memcpy_dtod(&acc.slice(0..n), &mut own.slice_mut(0..n))?;
     }
@@ -2849,6 +2876,7 @@ impl NemoChonkBackend {
                     let o_name = format!("{p}.attn_output.weight");
 
                     for gi in 0..world {
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                         unsafe {
                             let _ = cu::cuCtxSetCurrent(tp.ctxs[gi].cu_ctx());
                         }
@@ -2979,6 +3007,7 @@ impl NemoChonkBackend {
                     let in_proj_host = QuantWeight::prepare_2d_host(&g, &in_name, isq)?;
                     let out_proj_host = QuantWeight::prepare_2d_host(&g, &out_name, isq)?;
                     for gi in 0..world {
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                         unsafe {
                             let _ = cu::cuCtxSetCurrent(tp.ctxs[gi].cu_ctx());
                         }
@@ -3051,6 +3080,7 @@ impl NemoChonkBackend {
                 };
 
                 for gi in 0..world {
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                     unsafe {
                         let _ = cu::cuCtxSetCurrent(tp.ctxs[gi].cu_ctx());
                     }
@@ -3157,6 +3187,7 @@ impl NemoChonkBackend {
         let mut ones_head_v = Vec::with_capacity(world);
         let lm_name = if g.has_tensor("output.weight") { "output.weight" } else { "token_embd.weight" };
         for gi in 0..world {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             unsafe {
                 let _ = cu::cuCtxSetCurrent(tp.ctxs[gi].cu_ctx());
             }
@@ -3190,6 +3221,7 @@ impl NemoChonkBackend {
         let mut ws_d_cells = Vec::with_capacity(world);
         let mut ws_lat_cells = Vec::with_capacity(world);
         for gi in 0..world {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             unsafe {
                 let _ = cu::cuCtxSetCurrent(tp.ctxs[gi].cu_ctx());
             }
@@ -3512,6 +3544,7 @@ impl NemoChonkBackend {
         let mut h_ring = Vec::with_capacity(self.world);
 
         for gi in 0..self.world {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             unsafe {
                 let _ = cu::cuCtxSetCurrent(self.tp.ctxs[gi].cu_ctx());
             }
@@ -3622,6 +3655,7 @@ impl NemoChonkBackend {
             } else {
                 let mut min_budget: Option<u64> = None;
                 for ctx in &self.tp.ctxs {
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                     unsafe {
                         let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
                     }
@@ -3661,6 +3695,7 @@ impl NemoChonkBackend {
             let mut pf_d = Vec::with_capacity(self.world);
             let mut pf_lat = Vec::with_capacity(self.world);
             for gi in 0..self.world {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 unsafe {
                     let _ = cu::cuCtxSetCurrent(self.tp.ctxs[gi].cu_ctx());
                 }
@@ -3693,6 +3728,7 @@ impl NemoChonkBackend {
 
         let mut min_avail: Option<u64> = None;
         for ctx in &self.tp.ctxs {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             unsafe {
                 let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
             }
@@ -3729,6 +3765,7 @@ impl NemoChonkBackend {
         let mut kv_pools = Vec::with_capacity(self.world);
         let mut dsa_idx_pools = Vec::with_capacity(self.world);
         for gi in 0..self.world {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             unsafe {
                 let _ = cu::cuCtxSetCurrent(self.tp.ctxs[gi].cu_ctx());
             }
@@ -3872,11 +3909,14 @@ impl NemoChonkBackend {
         let st_dm = DisjointMut::new(&mut per_gpu);
 
         let res = self.tp.parallel_for(|gi| -> Result<()> {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             unsafe {
                 let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
             }
             // SAFETY: each concurrent worker rank `gi` owns its disjoint slot.
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let ws = unsafe { ws_dm.get(gi) };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let st = unsafe { st_dm.get(gi) };
             let s_g = &streams_ref[gi];
             st.pos = new_pos;
@@ -5904,6 +5944,7 @@ fn exec_ffn_shard(
                 && routed_norm.is_some()
                 && matches!(experts, NcExperts::Sharded { .. })
                 && t_n <= MAX_MOE_MICRO_BATCH.min(moe_gemv_max())
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 && unsafe { &*lat_cells[gi].get() }.len() >= fold_len
                 && (graph || acc.len() >= fold_len);
 
@@ -5981,6 +6022,7 @@ fn exec_ffn_shard(
                 };
                 let mut sd_tmp = None;
                 if fold {
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                     let lat_own = unsafe { &mut *lat_cells[gi].get() };
                     with_device_subslice_mut(s, lat_own, t_n * exp_in_dim, t_n * h, |tail| {
                         repack.matmul(k, sd, tail, ffn_inter, sh_down_act, SplitSrc::None, &mut sd_tmp, m)
@@ -5989,6 +6031,7 @@ fn exec_ffn_shard(
                     repack.matmul(k, sd, d_part, ffn_inter, sh_down_act, SplitSrc::None, &mut sd_tmp, m)?;
                 }
             } else if fold {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 let lat_own = unsafe { &mut *lat_cells[gi].get() };
                 with_device_subslice_mut(s, lat_own, t_n * exp_in_dim, t_n * h, |tail| {
                     zero_f32_async(s, tail, t_n * h)
@@ -6028,6 +6071,7 @@ fn exec_ffn_shard(
             // Zero this GPU's latent partial cell `[0 .. t_n * exp_in_dim]` via write-only async memset
             // (when `fold == true`, `[t_n * exp_in_dim .. fold_len]` already holds the shared partial!).
             {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 let lat_own = unsafe { &mut *lat_cells[gi].get() };
                 zero_f32_async(s, lat_own, t_n * exp_in_dim)?;
             }
@@ -6096,6 +6140,7 @@ fn exec_ffn_shard(
                         // (`moe.rs`, llama.cpp `mmvq` ids + vLLM `moe_align`/`moe_sum` port).
                         if grouped_ok {
                             let gm = crate::moe::GroupedMoe::for_stream(s)?;
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                             let lat_own = unsafe { &mut *lat_cells[gi].get() };
                             gm.forward(
                                 s,
@@ -6170,6 +6215,7 @@ fn exec_ffn_shard(
                                 n_pairs,
                                 exp_ff as u32,
                             )?;
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                             let lat_own = unsafe { &mut *lat_cells[gi].get() };
                             k.moe_grouped_down_accum(
                                 lat_own,
@@ -6224,6 +6270,7 @@ fn exec_ffn_shard(
                             } else {
                                 None
                             };
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                             let lat_own = unsafe { &mut *lat_cells[gi].get() };
                             k.moe_sharded_down_accum(
                                 lat_own,
@@ -6256,6 +6303,7 @@ fn exec_ffn_shard(
                             cfg.router_bias_on_logits,
                             cfg.expert_weights_scale,
                         )?;
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                         let lat_own = unsafe { &mut *lat_cells[gi].get() };
                         if grouped_ok && crate::moe::prefill_prefers_grouped(&gshape, t_n) {
                             // Few pairs per expert: the grouped GEMV streams each expert once.
@@ -6306,6 +6354,7 @@ fn exec_ffn_shard(
                             cfg.router_bias_on_logits,
                             cfg.expert_weights_scale,
                         )?;
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                         let lat_own = unsafe { &mut *lat_cells[gi].get() };
                         crate::moe::GroupedMoe::for_stream(s)?.forward_prefill(
                             s,
@@ -6476,6 +6525,7 @@ fn exec_ffn_shard(
                                     *down_ty,
                                 )?;
                             }
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                             let lat_own = unsafe { &mut *lat_cells[gi].get() };
                             s.memcpy_dtod(
                                 &sub_out.slice(0..cnt * exp_in_dim),
@@ -6530,6 +6580,7 @@ fn exec_ffn_shard(
                                 cfg.sqrelu_clamp,
                             )?;
                             k.scale(&mut one_out, weight, exp_in_dim as u32)?;
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                             let lat_own = unsafe { &mut *lat_cells[gi].get() };
                             s.memcpy_dtod(&lat_own.slice(ti * exp_in_dim..(ti + 1) * exp_in_dim), &mut dst_tok)?;
                             k.add_assign(&mut dst_tok, &one_out, exp_in_dim as u32)?;
@@ -6545,6 +6596,7 @@ fn exec_ffn_shard(
                 // replicated full `latent_up` on every rank: `d_part = shared + latent_up(norm(z))`.
                 nc_all_reduce(graph, gi, world, k, s, tp_events, lat_cells, acc, recv, fold_len as u32, barrier)?;
                 np_mark(s, NP_LAT_AR);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 let lat_reduced = unsafe { &mut *lat_cells[gi].get() };
                 let lu = latent_up_full.as_ref().expect("fold implies latent_up_full");
                 let lu_act = if let (Some(rn), true, true) =
@@ -6587,6 +6639,7 @@ fn exec_ffn_shard(
             np_mark(s, NP_LAT_AR);
 
             // 5. `routed_norm` + row-parallel `latent_up_sh`, then add into `d_part` (`shared_part`)!
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let lat_reduced = unsafe { &mut *lat_cells[gi].get() };
             if let Some(lu_sh) = latent_up_sh {
                 let sh_len = *latent_col_count;
@@ -6966,11 +7019,13 @@ impl NemoChonkBackend {
             let ws_dm = DisjointMut::new(&mut self.ws);
             let need_ref = &need_full;
             let per_gpu_rows: Vec<Vec<Vec<f32>>> = self.tp.parallel_for(|gi| -> Result<Vec<Vec<f32>>> {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 unsafe {
                     let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
                 }
                 let s_g = &streams_ref[gi];
                 // SAFETY: each concurrent worker rank `gi` owns its disjoint workspace.
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 let ws = unsafe { ws_dm.get(gi) };
                 let mut rows = Vec::with_capacity(need_ref.len());
                 for &bi in need_ref {
@@ -7124,13 +7179,18 @@ impl NemoChonkBackend {
         let ov_prefill_only = !matches!(head_mode, HeadMode::AllFull | HeadMode::AllGreedy);
 
         let step_res: Result<Vec<WorkerItemRes>> = self.tp.parallel_for(|gi| -> Result<WorkerItemRes> {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             unsafe {
                 let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
             }
             // SAFETY: each concurrent worker rank `gi` owns its disjoint slot.
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let kv_g = unsafe { kv_dm.get(gi) };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let idx_g = unsafe { idx_dm.get(gi) };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let ws_persist = unsafe { ws_dm.get(gi) };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let st_g = unsafe { st_dm.get(gi) };
             let k_g = &kernels_ref[gi];
             let s_g = &streams_ref[gi];
@@ -7294,6 +7354,7 @@ impl NemoChonkBackend {
                     entry_fused = HcFusedOut::default();
 
                     np_mark(s_g, NP_HC_READ);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                     let o_part = unsafe { &mut *o_cells_ref[gi].get() };
                     let swa = cfg_ref.is_swa.get(il).copied().unwrap_or(false);
                     let mix_sec = if matches!(lw.mixer, NcMixer::Attention { .. }) { NP_DSA } else { NP_GDP };
@@ -7452,6 +7513,7 @@ impl NemoChonkBackend {
                         (t_n * h) as u32,
                         barrier_ref,
                     )?;
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                     let o_reduced = unsafe { &*o_cells_ref[gi].get() };
                     // Fused: hc write + the readout(s) consuming it (`nc_fuse2.rs`).
                     let mix_next = match (&lw.ffn, &lw.ffn_norm) {
@@ -7501,6 +7563,7 @@ impl NemoChonkBackend {
                         } else {
                             (&ws.normed, ffn_norm_act)
                         };
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                         let d_part = unsafe { &mut *d_cells_ref[gi].get() };
                         np_mark(s_g, NP_HC_READ);
                         let ffn_reduced = exec_ffn_shard(
@@ -7556,6 +7619,7 @@ impl NemoChonkBackend {
                                 barrier_ref,
                             )?;
                         }
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                         let d_reduced = unsafe { &*d_cells_ref[gi].get() };
                         entry_fused = hc_write_fused(
                             k_g,
@@ -7633,6 +7697,7 @@ impl NemoChonkBackend {
                     match (r, g) {
                         (Ok(()), Ok(Some(g))) => {
                             let mut n_nodes = 0usize;
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                             unsafe {
                                 let _ = cu::cuGraphGetNodes(g.cu_graph(), std::ptr::null_mut(), &mut n_nodes);
                             }
@@ -7665,6 +7730,7 @@ impl NemoChonkBackend {
                     // hand-off): a blocked event wait on one rank's stream can alias a
                     // hardware queue with a co-located peer's graph and deadlock the
                     // spin all-reduce.
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                     unsafe { cu::cuGraphLaunch(g.0.cu_graph_exec(), s_g.cu_stream()) }.result()?;
                     ran = true;
                 }
@@ -7743,6 +7809,7 @@ impl NemoChonkBackend {
                         }
                     };
                     if let (Some(flat_idx), Some(hr_dm)) = (single_ring_flat, h_ring_dm.as_ref()) {
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                         let hr_g = unsafe { hr_dm.get(gi) };
                         s_g.memcpy_dtod(
                             &ws.read_buf.slice(0..h),
@@ -7815,6 +7882,7 @@ impl NemoChonkBackend {
                         h,
                     )?;
                     if let (Some(flat_idx), Some(hr_dm)) = (single_ring_flat, h_ring_dm.as_ref()) {
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                         let hr_g = unsafe { hr_dm.get(gi) };
                         s_g.memcpy_dtod(&ws.last_x.slice(0..h), &mut hr_g.slice_mut(flat_idx * h..(flat_idx + 1) * h))?;
                     }
@@ -8307,13 +8375,18 @@ impl NemoChonkBackend {
         let h_ring_dm = self.mtp.as_mut().map(|m| DisjointMut::new(&mut m.h_ring));
 
         let step_res: Result<Vec<WorkerBatchRes>> = self.tp.parallel_for(|gi| -> Result<WorkerBatchRes> {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             unsafe {
                 let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
             }
             // SAFETY: each concurrent worker rank `gi` owns its disjoint slot.
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let kv_g = unsafe { kv_dm.get(gi) };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let idx_g = unsafe { idx_dm.get(gi) };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let ws = unsafe { ws_dm.get(gi) };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let sts_g = unsafe { sts_dm.get(gi) };
             let k_g = &kernels_ref[gi];
             let s_g = &streams_ref[gi];
@@ -8323,6 +8396,7 @@ impl NemoChonkBackend {
             np_start(gi == 0, s_g);
 
             // SAFETY: each concurrent worker rank `gi` owns its disjoint slot.
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let snap_g = unsafe { snap_dm.get(gi) };
             if let Some(snap) = snap_g.as_mut() {
                 let st = &mut sts_g[0];
@@ -8516,6 +8590,7 @@ impl NemoChonkBackend {
                     entry_fused = HcFusedOut::default();
                     np_mark(s_g, NP_HC_READ);
 
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                     let o_part = unsafe { &mut *o_cells_ref[gi].get() };
                     let swa = cfg_ref.is_swa.get(il).copied().unwrap_or(false);
                     let mix_sec = if matches!(lw.mixer, NcMixer::Attention { .. }) { NP_DSA } else { NP_GDP };
@@ -8686,6 +8761,7 @@ impl NemoChonkBackend {
                         (b_n * h) as u32,
                         barrier_ref,
                     )?;
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                     let o_reduced = unsafe { &*o_cells_ref[gi].get() };
                     // Fused: hc write + the readout(s) consuming it (`nc_fuse2.rs`).
                     let mix_next = match (&lw.ffn, &lw.ffn_norm) {
@@ -8735,6 +8811,7 @@ impl NemoChonkBackend {
                         } else {
                             (&ws.normed, ffn_norm_act)
                         };
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                         let d_part = unsafe { &mut *d_cells_ref[gi].get() };
                         np_mark(s_g, NP_HC_READ);
                         let ffn_reduced = exec_ffn_shard(
@@ -8790,6 +8867,7 @@ impl NemoChonkBackend {
                                 barrier_ref,
                             )?;
                         }
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                         let d_reduced = unsafe { &*d_cells_ref[gi].get() };
                         entry_fused = hc_write_fused(
                             k_g,
@@ -8835,6 +8913,7 @@ impl NemoChonkBackend {
                     match (r, g) {
                         (Ok(()), Ok(Some(g))) => {
                             let mut n_nodes = 0usize;
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                             unsafe {
                                 let _ = cu::cuGraphGetNodes(g.cu_graph(), std::ptr::null_mut(), &mut n_nodes);
                             }
@@ -8863,6 +8942,7 @@ impl NemoChonkBackend {
                 if failed {
                     cap = None;
                 } else if let Some(g) = cg.batch_graphs.get(&bkey) {
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                     unsafe { cu::cuGraphLaunch(g.0.cu_graph_exec(), s_g.cu_stream()) }.result()?;
                     ran = true;
                 }
@@ -8945,6 +9025,7 @@ impl NemoChonkBackend {
             };
             if use_gpu_ring {
                 if let (Some(fz), Some(hr_dm)) = (ws.fuse.as_ref().cloned(), h_ring_dm.as_ref()) {
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                     let hr_g = unsafe { hr_dm.get(gi) };
                     ws.pinned.upload_async(s_g, ring_dst_ref, &mut ws.mtp_ring_dst_idx.slice_mut(0..b_n))?;
                     fz.launch_mtp_scatter_h(s_g, hr_g, &ws.read_buf, &ws.mtp_ring_dst_idx, m, h as u32)?;
@@ -9131,13 +9212,18 @@ impl NemoChonkBackend {
         let ws_dm = DisjointMut::new(&mut self.ws);
 
         let outs: Vec<MtpWorkerRes> = self.tp.parallel_for(|gi| -> Result<MtpWorkerRes> {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             unsafe {
                 let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
             }
             // SAFETY: each concurrent worker rank `gi` owns its disjoint slot.
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let kv_g = unsafe { kv_dm.get(gi) };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let prev_h_g = unsafe { prev_h_dm.get(gi) };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let h_ring_g = unsafe { h_ring_dm.get(gi) };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let ws_persist = unsafe { ws_dm.get(gi) };
             let k_g = &kernels_ref[gi];
             let s_g = &streams_ref[gi];
@@ -9291,6 +9377,7 @@ impl NemoChonkBackend {
             } else {
                 None
             };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let o_part = unsafe { &mut *o_ref[gi].get() };
             let mut wo_tmp = None;
             ws.repack.matmul(k_g, &wo_ref[gi], o_part, &ws.attn_out, wo_act, SplitSrc::None, &mut wo_tmp, m)?;
@@ -9308,6 +9395,7 @@ impl NemoChonkBackend {
                 bar_ref,
             )?;
             {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 let o_red = unsafe { &*o_ref[gi].get() };
                 k_g.add_assign(&mut ws.mtp_x, o_red, (t_n * h) as u32)?;
             }
@@ -9322,6 +9410,7 @@ impl NemoChonkBackend {
             };
             k_g.rms_norm(&mut ws.normed, &ws.mtp_x, &fn_ref[gi], cfg_ref.eps, m, hu)?;
             let sc_in = if has_sc { &ws.shortcut_buf } else { &ws.normed };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let d_part = unsafe { &mut *d_ref[gi].get() };
             let ffn_reduced = exec_ffn_shard(
                 gi,
@@ -9376,6 +9465,7 @@ impl NemoChonkBackend {
                 )?;
             }
             {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 let d_red = unsafe { &*d_ref[gi].get() };
                 k_g.add_assign(&mut ws.mtp_x, d_red, (t_n * h) as u32)?;
             }
@@ -9421,6 +9511,7 @@ impl NemoChonkBackend {
                 // step's input id (read back once at the end of `run_mtp_sync_and_chain_batch`).
                 let ch =
                     ws.graph.as_mut().and_then(|g| g.chain.as_mut()).ok_or_else(|| anyhow!("MTP chain missing"))?;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 let red = unsafe { &mut *o_ref[gi].get() };
                 ch.launch_pack(s_g, red, &ws.best_ids, &ws.best_vals, gi, world)?;
                 all_reduce_coop(
@@ -9435,6 +9526,7 @@ impl NemoChonkBackend {
                     (NC_PACK * world) as u32,
                     bar_ref,
                 )?;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 let red = unsafe { &*o_ref[gi].get() };
                 ch.launch_pick(s_g, &mut ws.ids, 0, red, world)?;
                 return Ok((0, 0.0));
@@ -9481,6 +9573,7 @@ impl NemoChonkBackend {
                     return false;
                 }
                 cg.chain_tried = true;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 unsafe {
                     let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
                 }
@@ -9649,13 +9742,18 @@ impl NemoChonkBackend {
         let ws_dm = DisjointMut::new(&mut self.ws);
 
         let outs: Vec<Vec<u32>> = self.tp.parallel_for(|gi| -> Result<Vec<u32>> {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             unsafe {
                 let _ = cu::cuCtxSetCurrent(ctxs_ref[gi].cu_ctx());
             }
             // SAFETY: each concurrent worker rank `gi` owns its disjoint slot.
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let kv_g = unsafe { kv_dm.get(gi) };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let prev_h_g = unsafe { prev_h_dm.get(gi) };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let h_ring_g = unsafe { h_ring_dm.get(gi) };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             let ws = unsafe { ws_dm.get(gi) };
             let k_g = &kernels_ref[gi];
             let s_g = &streams_ref[gi];
@@ -9782,6 +9880,7 @@ impl NemoChonkBackend {
                 } else {
                     None
                 };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 let o_part = unsafe { &mut *o_ref[gi].get() };
                 let mut wo_tmp = None;
                 ws.repack.matmul(k_g, &wo_ref[gi], o_part, &ws.attn_out, wo_act, SplitSrc::None, &mut wo_tmp, m_s)?;
@@ -9803,6 +9902,7 @@ impl NemoChonkBackend {
                     && h.is_multiple_of(32)
                     && ws.act_norm.as_ref().is_some_and(|b| b.len() >= need_h_act)
                 {
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                     let o_red = unsafe { &*o_ref[gi].get() };
                     k_g.rms_norm_add_quantize_q8(
                         ws.act_norm.as_mut().unwrap(),
@@ -9817,6 +9917,7 @@ impl NemoChonkBackend {
                     (pre_sc, ws.act_norm.as_ref())
                 } else {
                     {
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                         let o_red = unsafe { &*o_ref[gi].get() };
                         k_g.add_assign(&mut ws.mtp_x, o_red, (sync_cap * h) as u32)?;
                     }
@@ -9836,6 +9937,7 @@ impl NemoChonkBackend {
                 } else {
                     (&ws.normed, ffn_norm_act)
                 };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 let d_part = unsafe { &mut *d_ref[gi].get() };
                 let ffn_reduced = exec_ffn_shard(
                     gi,
@@ -9891,6 +9993,7 @@ impl NemoChonkBackend {
                     )?;
                 }
                 {
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                     let d_red = unsafe { &*d_ref[gi].get() };
                     k_g.add_assign(&mut ws.mtp_x, d_red, (sync_cap * h) as u32)?;
                 }
@@ -9950,6 +10053,7 @@ impl NemoChonkBackend {
                     vocab_sh as u32,
                     (gi * vocab_sh) as u32,
                 )?;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 let red = unsafe { &mut *o_ref[gi].get() };
                 fz.launch_mtp_pack_batch(s_g, red, &ws.best_ids, &ws.best_vals, b_u, gi, world)?;
                 nc_all_reduce(
@@ -9965,6 +10069,7 @@ impl NemoChonkBackend {
                     (b_act * NC_PACK * world) as u32,
                     bar_ref,
                 )?;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 let red = unsafe { &*o_ref[gi].get() };
                 fz.launch_mtp_pick_batch(s_g, &mut ws.ids, &mut chain.draft, b_u, 0, MTP_CHAIN_MAX, red, world)
             };
@@ -10090,6 +10195,7 @@ impl NemoChonkBackend {
                 } else {
                     None
                 };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 let o_part = unsafe { &mut *o_ref[gi].get() };
                 let mut wo_tmp = None;
                 ws.repack.matmul(k_g, &wo_ref[gi], o_part, &ws.attn_out, wo_act, SplitSrc::None, &mut wo_tmp, b_u)?;
@@ -10111,6 +10217,7 @@ impl NemoChonkBackend {
                     && h.is_multiple_of(32)
                     && ws.act_norm.as_ref().is_some_and(|b| b.len() >= need_b_act)
                 {
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                     let o_red = unsafe { &*o_ref[gi].get() };
                     k_g.rms_norm_add_quantize_q8(
                         ws.act_norm.as_mut().unwrap(),
@@ -10125,6 +10232,7 @@ impl NemoChonkBackend {
                     (pre_sc, ws.act_norm.as_ref())
                 } else {
                     {
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                         let o_red = unsafe { &*o_ref[gi].get() };
                         k_g.add_assign(&mut ws.mtp_x, o_red, (b_act * h) as u32)?;
                     }
@@ -10144,6 +10252,7 @@ impl NemoChonkBackend {
                 } else {
                     (&ws.normed, ffn_norm_act)
                 };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 let d_part = unsafe { &mut *d_ref[gi].get() };
                 let ffn_reduced = exec_ffn_shard(
                     gi,
@@ -10203,6 +10312,7 @@ impl NemoChonkBackend {
                     && h.is_multiple_of(32)
                     && ws.act_a.as_ref().is_some_and(|b| b.len() >= need_b_act)
                 {
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                     let d_red = unsafe { &*d_ref[gi].get() };
                     if chain_normed_h {
                         // Fuses `mtp_x += d_red`, `prev_h = rms_norm(mtp_x, shn)`, AND `act_a = quant(prev_h)`
@@ -10254,6 +10364,7 @@ impl NemoChonkBackend {
                     }
                 } else {
                     {
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                         let d_red = unsafe { &*d_ref[gi].get() };
                         k_g.add_assign(&mut ws.mtp_x, d_red, (b_act * h) as u32)?;
                     }
@@ -10293,6 +10404,7 @@ impl NemoChonkBackend {
                     vocab_sh as u32,
                     (gi * vocab_sh) as u32,
                 )?;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 let red = unsafe { &mut *o_ref[gi].get() };
                 fz.launch_mtp_pack_batch(s_g, red, &ws.best_ids, &ws.best_vals, b_u, gi, world)?;
                 nc_all_reduce(
@@ -10308,6 +10420,7 @@ impl NemoChonkBackend {
                     (b_act * NC_PACK * world) as u32,
                     bar_ref,
                 )?;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 let red = unsafe { &*o_ref[gi].get() };
                 fz.launch_mtp_pick_batch(s_g, &mut ws.ids, &mut chain.draft, b_u, j, MTP_CHAIN_MAX, red, world)
             };
@@ -10431,6 +10544,7 @@ impl NemoChonkBackend {
                         (Ok(()), Ok(Some(g))) => {
                             if gi == 0 {
                                 let mut n_nodes = 0usize;
+                                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                                 unsafe {
                                     let _ = cu::cuGraphGetNodes(g.cu_graph(), std::ptr::null_mut(), &mut n_nodes);
                                 }
@@ -10451,6 +10565,7 @@ impl NemoChonkBackend {
                 }
                 if sync_graph_ok {
                     if let Some(g) = cg.mtp_sync_graphs.get(&sync_key) {
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                         unsafe { cu::cuGraphLaunch(g.0.cu_graph_exec(), s_g.cu_stream()) }.result()?;
                         sync_ran = true;
                     }
@@ -10499,6 +10614,7 @@ impl NemoChonkBackend {
                                 (Ok(()), Ok(Some(g))) => {
                                     if gi == 0 {
                                         let mut n_nodes = 0usize;
+                                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                                         unsafe {
                                             let _ =
                                                 cu::cuGraphGetNodes(g.cu_graph(), std::ptr::null_mut(), &mut n_nodes);
@@ -10521,6 +10637,7 @@ impl NemoChonkBackend {
                             }
                         }
                         if let Some(g) = cg.mtp_graphs.get(&key) {
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                             unsafe { cu::cuGraphLaunch(g.0.cu_graph_exec(), s_g.cu_stream()) }.result()?;
                             ran = true;
                         }
@@ -11644,6 +11761,7 @@ mod fold_gpu_tests {
                                 (&c, &d_cells, &lat_cells, &barrier, &x_host);
                             sc.spawn(move || {
                                 s.memcpy_htod(x_host, &mut ws.normed.slice_mut(0..t_n * h)).unwrap();
+                                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                                 let d_part = unsafe { &mut *d_cells[gi].get() };
                                 let reduced = exec_ffn_shard(
                                     gi,
@@ -11699,6 +11817,7 @@ mod fold_gpu_tests {
                                     )
                                     .unwrap();
                                 }
+                                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                                 let d = unsafe { &*d_cells[gi].get() };
                                 let out = s.clone_dtoh(&d.slice(0..t_n * h)).unwrap();
                                 (reduced, out)
@@ -11966,6 +12085,7 @@ mod fold_gpu_tests {
 
         let func_stats = |name: &str, f: &CudaFunction| {
             let (mut regs, mut loc, mut shm, mut maxt) = (0i32, 0i32, 0i32, 0i32);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             unsafe {
                 let cf = f.cu_function();
                 let _ = cu::cuFuncGetAttribute(&mut regs, cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_NUM_REGS, cf);
@@ -11992,6 +12112,7 @@ mod fold_gpu_tests {
 
         let mut ev0: cu::CUevent = std::ptr::null_mut();
         let mut ev1: cu::CUevent = std::ptr::null_mut();
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         unsafe {
             assert_eq!(cu::cuEventCreate(&mut ev0, 0), cu::cudaError_enum::CUDA_SUCCESS);
             assert_eq!(cu::cuEventCreate(&mut ev1, 0), cu::cudaError_enum::CUDA_SUCCESS);
@@ -12006,18 +12127,21 @@ mod fold_gpu_tests {
             let mut walls = Vec::with_capacity(trials);
             for _ in 0..trials {
                 let t0 = std::time::Instant::now();
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 unsafe {
                     let _ = cu::cuEventRecord(ev0, s.cu_stream());
                 }
                 for _ in 0..iters {
                     op();
                 }
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 unsafe {
                     let _ = cu::cuEventRecord(ev1, s.cu_stream());
                 }
                 s.synchronize().unwrap();
                 walls.push(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
                 let mut ms = 0.0f32;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 unsafe {
                     let _ = cu::cuEventElapsedTime(&mut ms, ev0, ev1);
                 }
@@ -12287,6 +12411,7 @@ mod fold_gpu_tests {
                 snap_gpu / fast_gpu
             );
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         unsafe {
             let _ = cu::cuEventDestroy_v2(ev0);
             let _ = cu::cuEventDestroy_v2(ev1);
@@ -13259,6 +13384,7 @@ mod fold_gpu_tests {
             .next()
             .map(|g| {
                 let mut n = 0usize;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 unsafe {
                     let _ = cu::cuGraphGetNodes(g.0.cu_graph(), std::ptr::null_mut(), &mut n);
                 }
@@ -13271,6 +13397,7 @@ mod fold_gpu_tests {
             .next()
             .map(|g| {
                 let mut n = 0usize;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 unsafe {
                     let _ = cu::cuGraphGetNodes(g.0.cu_graph(), std::ptr::null_mut(), &mut n);
                 }
@@ -13640,6 +13767,7 @@ mod fold_gpu_tests {
 
         let attr = |name: &str, f: &CudaFunction| {
             let (mut regs, mut loc, mut shm, mut maxt) = (0i32, 0i32, 0i32, 0i32);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
             unsafe {
                 let cf = f.cu_function();
                 let _ = cu::cuFuncGetAttribute(&mut regs, cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_NUM_REGS, cf);
@@ -13662,6 +13790,7 @@ mod fold_gpu_tests {
 
         let mut ev0: cu::CUevent = std::ptr::null_mut();
         let mut ev1: cu::CUevent = std::ptr::null_mut();
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
         unsafe {
             assert_eq!(cu::cuEventCreate(&mut ev0, 0), cu::cudaError_enum::CUDA_SUCCESS);
             assert_eq!(cu::cuEventCreate(&mut ev1, 0), cu::cudaError_enum::CUDA_SUCCESS);
@@ -13674,17 +13803,20 @@ mod fold_gpu_tests {
             let trials = 5usize;
             let mut gpus = Vec::with_capacity(trials);
             for _ in 0..trials {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 unsafe {
                     let _ = cu::cuEventRecord(ev0, s.cu_stream());
                 }
                 for _ in 0..iters {
                     op();
                 }
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 unsafe {
                     let _ = cu::cuEventRecord(ev1, s.cu_stream());
                 }
                 s.synchronize().unwrap();
                 let mut ms = 0.0f32;
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                 unsafe {
                     let _ = cu::cuEventElapsedTime(&mut ms, ev0, ev1);
                 }
@@ -13929,6 +14061,7 @@ mod fold_gpu_tests {
                         .arg(&t_u)
                         .arg(&nh_u)
                         .arg(&hv_u);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                     unsafe {
                         lb.launch(LaunchConfig {
                             grid_dim: (nh_u, n_chunks, 1),
@@ -13951,6 +14084,7 @@ mod fold_gpu_tests {
                         .arg(&t_u)
                         .arg(&nh_u)
                         .arg(&hv_u);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
                     unsafe {
                         lb.launch(LaunchConfig {
                             grid_dim: (nh_u, hv_u.div_ceil(8), 1),
