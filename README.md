@@ -52,19 +52,57 @@ All numbers below are live, uncached measurements on our multi-GPU RKE2 cluster 
 | **Mistral NemoChonk Flash 422B-A24B**<br>(`MXFP4` + Q8_0 trunk, 1M ctx, TP8, MTP 3, FP8 KV) | 8× RTX 4090D (48 GB, dual-NUMA Gen4) | **159.1** *(vs 125.1, +27.2%)* | **5,242** *(vs 4,202, +24.8%)* / **4,619** *(vs 4,027, +14.7%)* | **383.2** *(vs 279.1, +37.3%)* / **832.8** *(vs 494.3, +68.5%)* | `sha-dae484f7` | **5 / 5 ahead** |
 | **Mistral NemoChonk Nano 95B-A7B**<br>(`UD-Q8_K_XL` / Q8_0 ISQ, 1M ctx, TP8, MTP 3, FP8 KV) | 8× RTX A6000 (48 GB, dual-NUMA Gen4) | **155.6** *(vs 151.9, +2.4%)* | **7,610** *(vs 6,330, +20.2%)* / **6,412** *(vs 4,710, +36.1%)* | **485.9** *(vs 389.0, +24.9%)* / **1,283.2** *(vs 884.0, +45.2%)* | `sha-dae484f7` | **5 / 5 ahead** |
 | **Meta Muse Glimmer 1.5 30B**<br>(`Q8_0`, 1M ctx, TP4, DFlash-2 adaptive k≤15, FP8 KV) | 4× RTX A5000 (24 GB, single-NUMA Gen3) | *~130 proj idle* (`B=1 k7` 24.2 ms; `39.1` under live `B=7` load vs 123.8) | **1,281** *(vs 1,012, +26.6%)* / **1,277** *(vs 998, +28.0%)* | **132.6** *(vs 118.3, +12.1%)* / **304.8** *(vs 133.5, +128.3%)*\* | `sha-dae484f7` | **4 / 5 ahead**\* |
+| **Nemotron-Cascade-3-30B-A3B**<br>(`Q8_0`, TP2, `kv_replicated=false`, 24.0 GiB/GPU KV, no spec) | 2× RTX A6000 (48 GB) | **160.8** *(vs 171.1 `llama.cpp` Q4_K_M)* | **8,151** *(6,303 tok, 0.77s; vs 4,388.9)* / **8,516** *(25,208 tok, 2.96s TTFT)* | **415.7** *(84.5/u; vs 219.8)* / **1,041.7** *(34.4/u, cold)* | `sha-00bb6044` (`v0.24.0`) | **Live** *(1.86×–1.89× ahead of Q4_K_M ref on prefill & 5u at full `Q8_0`)* |
+| **Dory2.0-4B** *(K=4 loops)*<br>(`BF16`→`Q8_0`, 204,800 ctx, DP1, self-spec `k=6`) | 1× RTX 4090 (24 GB) | **98.1** *(96.1–98.1; vs 90–100 Q4/Q5_K_M target)* | — | **297.1** *(60.6/u)* / — | `sha-84d53922` | **Live** *(at target at full `Q8_0`)* |
 | **Mistral Multimodal Embed 1B**<br>(`BF16`, 128K ctx, DP1, dim 1024) | 1× RTX 4090 (24 GB) | **34.2 ms** median *(min 33.8 ms)* | — | — | `sha-31197e17` | **Live** |
 
 \* *Glimmer's 5u/32u peak figures (`132.6 / 304.8 tok/s`) were measured on `sha-37b71483`; on `sha-dae484f7` the node carried continuous production load (`B=7`, 74–96% GPU util), so its idle single-stream probe (vs. 123.8 tok/s target) is pending a quiet window (`105.4 / 273.1 tok/s` under live `B=7` load).*
 
+#### Additional Measured Server Benchmarks (RTX A5000 & Recent Models)
+
+Measured live with uncached prompts and coherent output verification (all throughput in **tok/s**; `—` denotes unmeasured or capped by VRAM/context):
+
+| Model | Hardware / Config | Quant / Build | Single Decode | Target (Single) | Prefill (~8k) | Target (Prefill) | 5 Users | Target (5u) | 32 Users | Startup |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Inkling-2-Mini** | 1× RTX A5000 (24 GB) | `UD-Q4_K_M` GGUF / `v0.22.0` | 54.8 | 138.8–141 | 1,668 *(8,216 tok)* | — | 130.2 | — | 248.4 | 198s |
+| **Inkling-2-Mini** | 1× RTX A5000 (24 GB) | HF `NVFP4`+`MXFP8` / **`v0.24.2`** (`e989887`) | **79.8** *(79.6–79.8)* | 138.8–141 | **1,962** *(8,300 tok)* | — | 145.3 *(30.2/u)* | — | 267.8 *(8.7/u)* | — |
+| **Inkling-2-Mini** | 1× RTX A5000 (24 GB) | HF `NVFP4`+`MXFP8` / **`v0.24.3`** (`352ea8a`) | 79.4 *(79.2–79.4)* | 138.8–141 | 1,833 *(8,242 tok)* | — | **146.2** *(30.4/u)* | — | **272.1** *(8.8/u)* | — |
+| **Ripple-65B-Preview** | 2× RTX A5000 (`tp2`, no spec) | `Q4_K_M` / `v0.22.1` | 24.3 | — | 698 *(6,709 tok)* | — | 94.5 | — | 383.2 | 264s |
+| **Ripple-65B-Preview** | 4× RTX A5000 (`tp4` + DFlash-2 `k≤15`) | `Q4_K_M` / `v0.22.1` | **174.1** *(172.1–174.1)* | — | **784** *(6,692 tok)* | — | **138.1** | — | **476.3** | **66s** |
+| **Nemotron-Cascade-3-30B-A3B** | 2× RTX A6000 (`tp2`, no spec) | `Q8_0` / **`v0.24.0`** (`sha-00bb6044`) | **160.8** *(160.4–160.8)* | 171.1 *(`llama.cpp` Q4_K_M)* | **8,151** *(6,303 tok)* | 4,388.9 | **415.7** *(84.5/u)* | 219.8 | **1,041.7** *(34.4/u, cold)* | — |
+| **Dory2.0-4B** *(K=4)* | 1× RTX 4090 (`dp1`, self-spec `k=6`) | `BF16`→`Q8_0` / `sha-84d53922` | **98.1** *(96.1–98.1)* | 90–100 *(Q4/Q5_K_M)* | — | — | **297.1** *(60.6/u)* | — | — | — |
+| **Dory2.0-4B** *(K=4)* | 1× RTX A5000 (`dp4a`) | `NVFP4` / `v0.22.1` | 38.8 *(34.3–38.8)* | — | 498 *(6,302 tok)* | — | 38.4 | — | 83.6 | 26s |
+
+*Notes:*
+- *`Nemotron-Cascade-3-30B-A3B` (`tp2 Q8_0`) also measured **8,516 tok/s** prefill at ~32k (25,208 tok, 2.96s TTFT) with **24.0 GiB/GPU** KV cache headroom. Its single-stream SSE decode trace confirmed a steady 6.23 ms median inter-token gap (`160.6 tok/s`).*
+- *`Inkling-2-Mini` 32k prefill is capped at `max_model_len=16384` on 24 GB RTX A5000 (`—`).*
+
+#### `Inkling-2-Mini` Optimization Progression (`1× RTX A5000`, HF `NVFP4`+`MXFP8`)
+
+| Metric | `v0.23.1` (`cf6f614`) | `v0.24.1` (R1, `525ad2b`) | `v0.24.2` (R2, `e989887`) | `v0.24.3` (R3, `352ea8a`) | vs. `v0.23.1` |
+|---|---:|---:|---:|---:|---:|
+| **Single decode** | 56.1 tok/s | 76.1 tok/s | **79.8 tok/s** | 79.4 tok/s | **+42.2%** *(R2)* / +41.5% *(R3)* |
+| **CUDA graph replay (b=1)** | 17.17 ms | 12.47 ms | **11.84 ms** | 11.90 ms | **-5.33 ms (-31.0%)** |
+| **Prefill (~8k)** | 1,813 tok/s | 1,865 tok/s | **1,962 tok/s** | 1,833 tok/s | **+8.2%** *(R2)* |
+| **5 users aggregate** | 129.6 tok/s | 141.1 tok/s | 145.3 tok/s | **146.2 tok/s** *(30.4/u)* | **+12.8%** |
+| **32 users aggregate** | 247.6 tok/s | 265.5 tok/s | 267.8 tok/s | **272.1 tok/s** *(8.8/u)* | **+9.9%** |
+| **Startup** | 100s | — | — | — | — |
+
+*Current gap to `138.8–141 tok/s` (`~7.1 ms`): `v0.24.3`'s `U=2` split-down GEMV regressed `+0.071 ms` vs. `U=3` (`1.610 ms` vs. `1.539 ms`, to be reverted while keeping the faster `ink_route_w32_f32` router). More importantly, `Q8_0` dense projections (`1.25 GB`) + `lm_head` (`0.49 GB`) account for `1.74 GB/token` (46% of the `3.76 GB/token` active bytes); quantizing them to `Q4_K`/`NVFP4` is the remaining step to match 4-bit reference speeds.*
+
 **Key optimizations driving these Server Mode results:**
 - **Topology-aware TP All-Reduce:** unidirectional 4-slot warp-coalesced `p2p_ring_q8` (`bidir=0`) for `w > 4` dual-NUMA Gen4 nodes; pinned host Q8 ring for `w = 4` Gen3 switch nodes; `ll_allreduce_2stage_q8` & peer-VRAM push for decode/verify.
 - **NemoChonk (95B & 422B):** Tensor-Core (`mma.sync.m16n8k16`) chunkwise WY Gated DeltaProduct prefill + `PREFILL_SUBCHUNK=4096`, spill-free register-resident GDP decode/verify scan (`tj8_ks16`), zero-replay GDP verify state snapshots, batched CUDA-graphed MTP (`B >= 2`), and folded MoE shared+routed all-reduce.
+- **Nemotron-Cascade-3 (TP2/EP):** Mamba-2 head-group sharding, attention q/k/v sharding (`kv_replicated=false`), expert-parallel MoE (zero re-quant on `Q8_0`), rank-0 `out_norm`/`lm_head`, and lockstep CUDA-graph replay over P2P `TpGroup`.
+- **Inkling-2-Mini:** native `BF16` fused loop controllers, direct `m=1` `Q8_0` MoE GEMV, hoisted NVFP4 `x` loads, 4-row/warp split-expert down GEMV, fused `sigmoid_mul`, and single-warp zero-barrier router (`ink_route_w32_f32`).
 - **Gemma-4 & Muse-Glimmer:** Marlin-style in-place repacked `Q8_0` Tensor-Core GEMMs, `head_dim=512` FA2 prefill, exact on-device GPU sampling, `glim_sk` split-K tuning (`s=1` fast path), and 16-row `cp.async.cg` DFlash-2 attention.
 
 **Exact Hugging Face GGUF references tested in Server Mode:**
 - `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Q8_0` + DFlash-2 sidecar)
 - `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`UD-Q8_K_XL` + Q8_0 ISQ + MTP + Vision)
 - `ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF` (`MXFP4` + MTP + Vision)
+- `bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF` (`Q8_0`, `tp2`)
+- `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16` (`BF16`→`Q8_0`, `K=4`)
 - Gemma-4-E4B-IT (`Q8_0` + BF16 ViT) & Mistral-Multimodal-Embed-1B (`BF16`)
 
 ### Why Server Mode Is Fast & Production-Ready
