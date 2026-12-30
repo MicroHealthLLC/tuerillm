@@ -294,13 +294,12 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
         }
         Arch::NemotronH => {
             let cfg = crate::nemotron_h::NhConfig::from_gguf(req.gguf)?;
+            let ordinals: Vec<usize> =
+                if req.gpus.is_empty() { vec![ordinal] } else { req.gpus.iter().map(|g| g.ordinal as usize).collect() };
             if req.cuda_graphs {
-                tracing::info!("Nemotron-H: CUDA-graph decode replay enabled (TLLM_NH_GRAPH=0 disables)");
-            }
-            if req.gpus.len() > 1 {
-                tracing::warn!(
-                    "Nemotron-H: tensor parallelism is not implemented; using GPU {ordinal} only ({} GPUs visible)",
-                    req.gpus.len()
+                tracing::info!(
+                    world = ordinals.len(),
+                    "Nemotron-H: CUDA-graph decode replay enabled (TLLM_NH_GRAPH=0 disables)"
                 );
             }
             let be = crate::nemotron_h::NemotronHBackend::load_gguf(
@@ -308,6 +307,7 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
                 cfg,
                 crate::nemotron_h::NhLoadOpts {
                     ordinal,
+                    ordinals,
                     cc,
                     kv_bytes_budget: req.plan.kv_bytes,
                     kv_cache_dtype: req.kv_cache_dtype.to_string(),
@@ -315,6 +315,7 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
                     max_context: req.plan.context as usize,
                     max_rows: if req.chunked_prefill_size > 0 { req.chunked_prefill_size } else { 2048 },
                     max_seqs: crate::nemotron_h::default_max_seqs(),
+                    allreduce_strategy: req.allreduce_strategy.clone(),
                 },
             )?;
             Ok(Box::new(be))

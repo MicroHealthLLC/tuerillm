@@ -26,9 +26,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
-use cudarc::driver::{
-    sys, CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
-};
+use cudarc::driver::{sys, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::Ptx;
 use tllm_core::engine::{Backend, BackendInfo, ForwardItem, StepLogits};
 use tllm_core::gpu::ComputeCap;
@@ -41,6 +39,7 @@ use crate::moe::{GroupedMoe, MoeBufs, MoeShape};
 use crate::paged_kv::{KvDtype, PagedKvPool};
 use crate::ptx::{Kernels, KERNELS_PTX};
 use crate::quant::QuantWeight;
+use crate::tp::{TpEventBarrier, TpGroup};
 
 // ---------------------------------------------------------------------------------------------
 // Config
@@ -266,6 +265,413 @@ impl NhConfig {
     }
 }
 
+/// Per-rank tensor-parallel / expert-parallel sharding geometry for [`NemotronHBackend`].
+///
+/// * Mamba-2: contiguous head-group sharding (`m_heads / world`, `groups / world`).
+/// * Attention: Q heads sharded (`n_q / world`); KV heads sharded when `n_kv % world == 0`,
+///   otherwise replicated (`1` KV head per rank, serving `world / n_kv` ranks).
+/// * MoE: expert-parallel sharding (`n_exp / world` full experts per rank, keeping `Q8_0`/`Q5_0`
+///   fragment layouts untouched and avoiding intermediate-dim splits); shared expert sharded
+///   along `shared_ff` when divisible by `world` (otherwise run in full on rank 0 only).
+/// * Dense MLP: intermediate-dim sharding (`mlp_ff / world`).
+/// * Embeddings / norms / router / LM head: replicated (LM head only uploaded/executed on rank 0
+///   when untied).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NhShard {
+    pub rank: usize,
+    pub world: usize,
+    // Mamba-2
+    pub m_head_start: usize,
+    pub m_heads: usize,
+    pub m_group_start: usize,
+    pub groups: usize,
+    pub d_inner_start: usize,
+    pub d_inner: usize,
+    pub bc_start: usize,
+    pub bc_dim: usize,
+    pub conv_dim: usize,
+    pub proj_dim: usize,
+    // Attention
+    pub q_head_start: usize,
+    pub n_q: usize,
+    pub kv_head_start: usize,
+    pub n_kv: usize,
+    pub q_dim_start: usize,
+    pub q_dim: usize,
+    pub kv_dim_start: usize,
+    pub kv_dim: usize,
+    pub kv_replicated: bool,
+    // MoE / MLP
+    pub exp_start: usize,
+    pub local_exp: usize,
+    pub shared_ff_start: usize,
+    pub shared_ff: usize,
+    pub mlp_ff_start: usize,
+    pub mlp_ff: usize,
+}
+
+impl NhShard {
+    pub fn new(cfg: &NhConfig, rank: usize, world: usize) -> Result<Self> {
+        ensure!(world >= 1 && rank < world, "invalid TP rank {rank} for world {world}");
+        let has_mamba = cfg.kinds.contains(&NhKind::Mamba);
+        let has_attn = cfg.kinds.contains(&NhKind::Attn);
+        let has_moe = cfg.kinds.contains(&NhKind::Moe);
+        let has_mlp = cfg.kinds.contains(&NhKind::Mlp);
+
+        let (
+            m_head_start,
+            m_heads,
+            m_group_start,
+            groups,
+            d_inner_start,
+            d_inner,
+            bc_start,
+            bc_dim,
+            conv_dim,
+            proj_dim,
+        ) = if has_mamba {
+            ensure!(
+                cfg.m_heads.is_multiple_of(world),
+                "Nemotron-H TP{world}: mamba heads {} not divisible by {world}",
+                cfg.m_heads
+            );
+            ensure!(
+                cfg.groups.is_multiple_of(world),
+                "Nemotron-H TP{world}: mamba groups {} not divisible by {world}",
+                cfg.groups
+            );
+            let mh = cfg.m_heads / world;
+            let gr = cfg.groups / world;
+            let di = mh * cfg.m_head_dim;
+            let bc = gr * cfg.n_state;
+            let cd = di + 2 * bc;
+            let pd = di + cd + mh;
+            ensure!(
+                di.is_multiple_of(4) && (cd * (cfg.conv_k - 1)).is_multiple_of(4),
+                "Nemotron-H TP{world}: SSM shard rows not 16-byte aligned (d_inner={di}, conv_state={})",
+                cd * (cfg.conv_k - 1)
+            );
+            (rank * mh, mh, rank * gr, gr, rank * di, di, rank * bc, bc, cd, pd)
+        } else {
+            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        };
+
+        let (q_head_start, n_q, kv_head_start, n_kv, q_dim_start, q_dim, kv_dim_start, kv_dim, kv_replicated) =
+            if has_attn {
+                ensure!(
+                    cfg.n_q.is_multiple_of(world),
+                    "Nemotron-H TP{world}: attention Q heads {} not divisible by {world}",
+                    cfg.n_q
+                );
+                ensure!(
+                    cfg.n_kv.is_multiple_of(world) || world.is_multiple_of(cfg.n_kv),
+                    "Nemotron-H TP{world}: attention KV heads {} neither divisible by nor divide {world}",
+                    cfg.n_kv
+                );
+                let lq = cfg.n_q / world;
+                let (kvs, lkv, rep) = if cfg.n_kv.is_multiple_of(world) {
+                    let lkv = cfg.n_kv / world;
+                    (rank * lkv, lkv, false)
+                } else {
+                    let factor = world / cfg.n_kv;
+                    (rank / factor, 1, true)
+                };
+                (
+                    rank * lq,
+                    lq,
+                    kvs,
+                    lkv,
+                    rank * lq * cfg.attn_hd,
+                    lq * cfg.attn_hd,
+                    kvs * cfg.attn_hd,
+                    lkv * cfg.attn_hd,
+                    rep,
+                )
+            } else {
+                (0, 0, 0, 0, 0, 0, 0, 0, false)
+            };
+
+        let (exp_start, local_exp, shared_ff_start, shared_ff) = if has_moe {
+            ensure!(
+                cfg.n_exp.is_multiple_of(world),
+                "Nemotron-H TP{world}: routed experts {} not divisible by {world}",
+                cfg.n_exp
+            );
+            let le = cfg.n_exp / world;
+            let (s0, sf) = if cfg.shared_ff == 0 {
+                (0, 0)
+            } else if cfg.shared_ff.is_multiple_of(world) {
+                let lsf = cfg.shared_ff / world;
+                (rank * lsf, lsf)
+            } else if rank == 0 {
+                (0, cfg.shared_ff)
+            } else {
+                (0, 0)
+            };
+            (rank * le, le, s0, sf)
+        } else {
+            (0, 0, 0, 0)
+        };
+
+        let (mlp_ff_start, mlp_ff) = if has_mlp {
+            ensure!(
+                cfg.mlp_ff.is_multiple_of(world),
+                "Nemotron-H TP{world}: dense MLP width {} not divisible by {world}",
+                cfg.mlp_ff
+            );
+            let lm = cfg.mlp_ff / world;
+            (rank * lm, lm)
+        } else {
+            (0, 0)
+        };
+
+        Ok(Self {
+            rank,
+            world,
+            m_head_start,
+            m_heads,
+            m_group_start,
+            groups,
+            d_inner_start,
+            d_inner,
+            bc_start,
+            bc_dim,
+            conv_dim,
+            proj_dim,
+            q_head_start,
+            n_q,
+            kv_head_start,
+            n_kv,
+            q_dim_start,
+            q_dim,
+            kv_dim_start,
+            kv_dim,
+            kv_replicated,
+            exp_start,
+            local_exp,
+            shared_ff_start,
+            shared_ff,
+            mlp_ff_start,
+            mlp_ff,
+        })
+    }
+
+    pub fn conv_floats(&self, cfg: &NhConfig) -> usize {
+        self.conv_dim * (cfg.conv_k - 1)
+    }
+
+    pub fn ssm_floats(&self, cfg: &NhConfig) -> usize {
+        self.m_heads * cfg.m_head_dim * cfg.n_state
+    }
+
+    pub fn ssm_words(&self, cfg: &NhConfig) -> usize {
+        let f = self.ssm_floats(cfg);
+        if nh_ssm_f16() {
+            f / 2
+        } else {
+            f
+        }
+    }
+
+    pub fn state_floats(&self, cfg: &NhConfig) -> usize {
+        cfg.n_mamba() * (self.conv_floats(cfg) + self.ssm_words(cfg))
+    }
+
+    /// Row ranges for `in_proj` (`[z | x | B | C | dt]`).
+    fn mamba_in_proj_ranges(&self, cfg: &NhConfig) -> [(usize, usize); 5] {
+        let di = cfg.d_inner();
+        let gn = cfg.groups * cfg.n_state;
+        let x0 = di;
+        let b0 = 2 * di;
+        let c0 = b0 + gn;
+        let dt0 = c0 + gn;
+        [
+            (self.d_inner_start, self.d_inner_start + self.d_inner),
+            (x0 + self.d_inner_start, x0 + self.d_inner_start + self.d_inner),
+            (b0 + self.bc_start, b0 + self.bc_start + self.bc_dim),
+            (c0 + self.bc_start, c0 + self.bc_start + self.bc_dim),
+            (dt0 + self.m_head_start, dt0 + self.m_head_start + self.m_heads),
+        ]
+    }
+
+    /// Row ranges for `conv_w` / `conv_b` (`[x | B | C]`).
+    fn mamba_conv_ranges(&self, cfg: &NhConfig) -> [(usize, usize); 3] {
+        let di = cfg.d_inner();
+        let gn = cfg.groups * cfg.n_state;
+        [
+            (self.d_inner_start, self.d_inner_start + self.d_inner),
+            (di + self.bc_start, di + self.bc_start + self.bc_dim),
+            (di + gn + self.bc_start, di + gn + self.bc_start + self.bc_dim),
+        ]
+    }
+}
+
+/// Concatenate contiguous row ranges `[r0, r1)` from a 2-D weight `[n_out, n_in]` with zero re-quantization.
+fn slice_rows(raw: &Raw2D<'_>, ranges: &[(usize, usize)]) -> Result<Raw2D<'static>> {
+    let rb = raw.ty.bytes_for(raw.n_in as u64);
+    let total_rows: usize = ranges.iter().map(|&(r0, r1)| r1 - r0).sum();
+    let mut out = Vec::with_capacity(total_rows * rb);
+    for &(r0, r1) in ranges {
+        ensure!(r0 <= r1 && r1 <= raw.n_out, "slice_rows [{r0}..{r1}) out of bounds for n_out={}", raw.n_out);
+        out.extend_from_slice(&raw.bytes[r0 * rb..r1 * rb]);
+    }
+    Ok(Raw2D { ty: raw.ty, bytes: Cow::Owned(out), n_in: raw.n_in, n_out: total_rows })
+}
+
+/// Slice columns `[c0, c1)` from a 2-D weight `[n_out, n_in]`.
+/// Block-aligned `Q8_0` / `MXFP4` and element-exact `F32` / `F16` / `BF16` slice raw bytes directly;
+/// any other type or unaligned range dequantizes to `F32` before slicing.
+fn slice_cols(raw: &Raw2D<'_>, c0: usize, c1: usize) -> Result<Raw2D<'static>> {
+    ensure!(c0 <= c1 && c1 <= raw.n_in, "slice_cols [{c0}..{c1}) out of bounds for n_in={}", raw.n_in);
+    let new_in = c1 - c0;
+    if c0 == 0 && c1 == raw.n_in {
+        return Ok(Raw2D {
+            ty: raw.ty,
+            bytes: Cow::Owned(raw.bytes.as_ref().to_vec()),
+            n_in: raw.n_in,
+            n_out: raw.n_out,
+        });
+    }
+    let rb = raw.ty.bytes_for(raw.n_in as u64);
+    // Exact byte-slice fast paths (zero dequant/requant loss).
+    let block_copy: Option<(usize, usize, usize)> = match raw.ty {
+        GgmlType::Q8_0 if c0.is_multiple_of(32) && new_in.is_multiple_of(32) => {
+            Some((c0 / 32 * 34, c1 / 32 * 34, new_in / 32 * 34))
+        }
+        GgmlType::MXFP4 if c0.is_multiple_of(32) && new_in.is_multiple_of(32) => {
+            Some((c0 / 32 * 17, c1 / 32 * 17, new_in / 32 * 17))
+        }
+        GgmlType::F32 => Some((c0 * 4, c1 * 4, new_in * 4)),
+        GgmlType::F16 | GgmlType::BF16 => Some((c0 * 2, c1 * 2, new_in * 2)),
+        _ => None,
+    };
+    if let Some((b0, b1, new_rb)) = block_copy {
+        let mut out = Vec::with_capacity(raw.n_out * new_rb);
+        for r in 0..raw.n_out {
+            let row = &raw.bytes[r * rb..(r + 1) * rb];
+            out.extend_from_slice(&row[b0..b1]);
+        }
+        return Ok(Raw2D { ty: raw.ty, bytes: Cow::Owned(out), n_in: new_in, n_out: raw.n_out });
+    }
+    // General fallback: dequantize each row to f32 and slice `[c0..c1]`.
+    let mut row = vec![0.0f32; raw.n_in];
+    let mut out = Vec::with_capacity(raw.n_out * new_in * 4);
+    for r in 0..raw.n_out {
+        ops::dequant_gguf_row(raw.ty, &raw.bytes[r * rb..(r + 1) * rb], &mut row)?;
+        for &v in &row[c0..c1] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    Ok(Raw2D { ty: GgmlType::F32, bytes: Cow::Owned(out), n_in: new_in, n_out: raw.n_out })
+}
+
+fn slice_vec(v: &[f32], stride: usize, ranges: &[(usize, usize)]) -> Vec<f32> {
+    let total: usize = ranges.iter().map(|&(a, b)| (b - a) * stride).sum();
+    let mut out = Vec::with_capacity(total);
+    for &(a, b) in ranges {
+        out.extend_from_slice(&v[a * stride..b * stride]);
+    }
+    out
+}
+
+/// Disjoint mutable-slice view so rank `gi` of `TpGroup::parallel_for` borrows `&mut slice[gi]`.
+struct DisjointMut<'a, T> {
+    ptr: *mut T,
+    len: usize,
+    _lt: std::marker::PhantomData<&'a mut [T]>,
+}
+// SAFETY: each concurrent worker rank accesses a distinct index `gi < len`.
+unsafe impl<T: Send> Sync for DisjointMut<'_, T> {}
+unsafe impl<T: Send> Send for DisjointMut<'_, T> {}
+impl<'a, T> DisjointMut<'a, T> {
+    fn new(slice: &'a mut [T]) -> Self {
+        Self { ptr: slice.as_mut_ptr(), len: slice.len(), _lt: std::marker::PhantomData }
+    }
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn get(&self, idx: usize) -> &mut T {
+        debug_assert!(idx < self.len);
+        unsafe { &mut *self.ptr.add(idx) }
+    }
+}
+
+/// Per-GPU all-reduce partial buffer shared across TP worker threads (reused for every mixer output).
+struct SyncCell(std::cell::UnsafeCell<CudaSlice<f32>>);
+// SAFETY: concurrent access is disjoint-by-index for writes and barrier-guarded for reads in `all_reduce_nh`.
+unsafe impl Sync for SyncCell {}
+unsafe impl Send for SyncCell {}
+impl SyncCell {
+    fn new(s: CudaSlice<f32>) -> Self {
+        SyncCell(std::cell::UnsafeCell::new(s))
+    }
+    fn get(&self) -> *mut CudaSlice<f32> {
+        self.0.get()
+    }
+}
+
+/// In-place TP sum all-reduce on `cells[g][0..len]` using `TpEventBarrier`'s existing transports
+/// (`p2p_ring` / `host_ar` / `ll` / `push_p2p` / `shm` + `CUevent` P2P fallback).
+#[allow(clippy::too_many_arguments)]
+fn all_reduce_nh(
+    g: usize,
+    w: usize,
+    k: &Kernels,
+    s: &Arc<CudaStream>,
+    events: &TpEventBarrier,
+    cells: &[SyncCell],
+    acc: &mut CudaSlice<f32>,
+    recv: &mut CudaSlice<f32>,
+    len: u32,
+    barrier: &std::sync::Barrier,
+    in_graph: bool,
+) -> Result<()> {
+    if w <= 1 || len == 0 {
+        return Ok(());
+    }
+    if in_graph {
+        let own = unsafe { &mut *cells[g].get() };
+        return events
+            .all_reduce_gpu_spin(g, w, k, own, len)
+            .ok_or_else(|| anyhow::anyhow!("Nemotron-H TP decode graph needs spin all-reduce transport"))?;
+    }
+    {
+        let own = unsafe { &mut *cells[g].get() };
+        let peer = |p: usize| -> &CudaSlice<f32> { unsafe { &*cells[p].get() } };
+        if let Some(res) = events.all_reduce_seg(g, w, k, s, own, &peer, recv, len, barrier) {
+            return res;
+        }
+        if let Some(res) = events.all_reduce_gpu_spin(g, w, k, own, len) {
+            return res;
+        }
+        if let Some(res) = events.all_reduce_shm_coop(g, w, k, s, own, len, barrier) {
+            return res;
+        }
+    }
+    let n = len as usize;
+    events.record_ready_stream(g, s)?;
+    barrier.wait();
+    events.wait_all_ready_stream(g, s)?;
+    {
+        let own = unsafe { &*cells[g].get() };
+        s.memcpy_dtod(&own.slice(0..n), &mut acc.slice_mut(0..n))?;
+    }
+    for p in 0..w {
+        if p == g {
+            continue;
+        }
+        let peer = unsafe { &*cells[p].get() };
+        s.memcpy_dtod(&peer.slice(0..n), &mut recv.slice_mut(0..n))?;
+        k.add_assign(acc, recv, len)?;
+    }
+    events.record_done_stream(g, s)?;
+    barrier.wait();
+    events.wait_all_done_stream(g, s)?;
+    {
+        let own = unsafe { &mut *cells[g].get() };
+        s.memcpy_dtod(&acc.slice(0..n), &mut own.slice_mut(0..n))?;
+    }
+    Ok(())
+}
+
 /// `TLLM_NH_PROFILE=1`: synchronize after every layer and print the per-kind time of small batches.
 fn nh_profile() -> bool {
     nh_profile_level() > 0
@@ -284,10 +690,10 @@ thread_local! {
     static OP_T: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
-impl NemotronHBackend {
+impl NhRank {
     /// Profiling lap: synchronize and charge the time since the previous lap to `name`.
     fn lap(&self, name: &'static str) {
-        if nh_profile_level() < 2 {
+        if nh_profile_level() < 2 || self.rank != 0 {
             return;
         }
         let _ = self.s.synchronize();
@@ -763,19 +1169,20 @@ fn load_bank(
     src: &Src,
     layer: usize,
     up: bool,
-    n_exp: usize,
+    exp_start: usize,
+    exp_cnt: usize,
     mx: bool,
     frag: bool,
 ) -> Result<Bank> {
     let mut slab: Vec<u8> = Vec::new();
     let mut per = 0usize;
     let mut q5_native = false;
-    for e in 0..n_exp {
+    for (local_e, e) in (exp_start..exp_start + exp_cnt).enumerate() {
         let raw = src.expert(layer, up, e)?;
         ensure!(raw.n_in.is_multiple_of(32), "expert width {} must be a multiple of 32", raw.n_in);
         // Native Q5_0 fragment layout (a third fewer bytes than the Q8_0 re-encode); `TLLM_NH_Q5=0` re-encodes.
         let native = frag && !mx && raw.ty == GgmlType::Q5_0 && nh_q5_native();
-        if e == 0 {
+        if local_e == 0 {
             q5_native = native;
         }
         ensure!(native == q5_native, "expert {e} of layer {layer} has a different type");
@@ -789,16 +1196,16 @@ fn load_bank(
                 q
             }
         };
-        if e == 0 {
+        if local_e == 0 {
             per = q.len();
-            slab.reserve(per * n_exp);
+            slab.reserve(per * exp_cnt);
         }
         ensure!(q.len() == per, "expert {e} of layer {layer} has a different size");
         slab.extend_from_slice(&q);
     }
     let dev = upload_bytes(s, &slab)?;
     let base = dev.device_ptr(s).0;
-    let ptrs: Vec<u64> = (0..n_exp).map(|e| base + (e * per) as u64).collect();
+    let ptrs: Vec<u64> = (0..exp_cnt).map(|e| base + (e * per) as u64).collect();
     let ty = if mx {
         GgmlType::MXFP4
     } else if q5_native {
@@ -845,8 +1252,8 @@ struct MoeW {
     bias: CudaSlice<f32>,
     up: Bank,
     down: Bank,
-    up_sh: QuantWeight,
-    down_sh: QuantWeight,
+    up_sh: Option<QuantWeight>,
+    down_sh: Option<QuantWeight>,
 }
 
 struct MlpW {
@@ -864,7 +1271,10 @@ enum LayerW {
 
 #[derive(Clone)]
 pub struct NhLoadOpts {
+    /// Single-GPU ordinal (used when `ordinals` is empty).
     pub ordinal: usize,
+    /// Ordered GPU ordinals for tensor-parallel execution (`len == 1` = single GPU, `len >= 2` = TP).
+    pub ordinals: Vec<usize>,
     pub cc: ComputeCap,
     pub kv_bytes_budget: u64,
     pub kv_cache_dtype: String,
@@ -874,20 +1284,15 @@ pub struct NhLoadOpts {
     pub max_rows: usize,
     /// Sequences the recurrent-state reservation is sized for.
     pub max_seqs: usize,
+    /// All-reduce strategy (`""` / `"auto"` keeps `TpEventBarrier`'s default transport selection).
+    pub allreduce_strategy: String,
 }
 
 // ---------------------------------------------------------------------------------------------
 // Batch + per-sequence state
 // ---------------------------------------------------------------------------------------------
 
-struct SeqState {
-    /// Positions whose recurrent state is folded in.
-    len: usize,
-    slab: CudaSlice<f32>,
-}
-
-struct Pending {
-    snap: CudaSlice<f32>,
+struct PendingMeta {
     start_pos: usize,
     tokens: Vec<u32>,
     block_table: Vec<u32>,
@@ -906,10 +1311,19 @@ struct SendGraph(CudaGraph);
 // on the engine worker thread) after binding the stream's context to it.
 unsafe impl Send for SendGraph {}
 
-enum GraphSlot {
+/// Lockstep graph-slot state kept on the coordinator so all TP ranks always take the same branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TpGraphState {
     Warmed,
-    Captured(Box<DecGraph>),
+    Captured,
     Disabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GraphAction {
+    Warm,
+    Capture,
+    Replay,
 }
 
 /// `TLLM_NH_GRAPH=0` disables CUDA-graph replay of the pure-decode layer loop.
@@ -1006,26 +1420,28 @@ fn nh_w8a8_min() -> usize {
     *V.get_or_init(|| std::env::var("TLLM_NH_W8A8_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX))
 }
 
-pub struct NemotronHBackend {
+struct NhRank {
+    rank: usize,
+    world: usize,
     cfg: NhConfig,
+    shard: NhShard,
     s: Arc<CudaStream>,
     k: Kernels,
     nk: NhKernels,
     gm: Arc<GroupedMoe>,
     embd: QuantWeight,
-    out_norm: CudaSlice<f32>,
+    out_norm: Option<CudaSlice<f32>>,
     lm_head: Option<QuantWeight>,
     layers: Vec<LayerW>,
     /// Per layer: ordinal among the layers of its kind (Mamba / attention).
     ord: Vec<usize>,
     kv_pool: RefCell<PagedKvPool>,
-    states: HashMap<SeqId, SeqState>,
+    slabs: HashMap<SeqId, CudaSlice<f32>>,
     free_slabs: Vec<CudaSlice<f32>>,
-    pending: HashMap<SeqId, Pending>,
+    snaps: HashMap<SeqId, CudaSlice<f32>>,
     pool: RefCell<HashMap<usize, Vec<CudaSlice<f32>>>>,
     rows_cap: Cell<usize>,
-    dec_graphs: RefCell<HashMap<(usize, usize), GraphSlot>>,
-    max_rows: usize,
+    dec_graphs: RefCell<HashMap<(usize, usize), DecGraph>>,
     top_ids: RefCell<CudaSlice<u32>>,
     top_w: RefCell<CudaSlice<f32>>,
     moe_bufs: RefCell<MoeScratch>,
@@ -1036,9 +1452,34 @@ pub struct NemotronHBackend {
     dense_frag: HashMap<u64, FragDense>,
     zero_ids: CudaSlice<u32>,
     ones_w: CudaSlice<f32>,
-    /// SSD chunk states `[n_chunks, heads * head_dim * n_state]` and chunk decays `[n_chunks, heads]`.
+    /// SSD chunk states `[n_chunks, shard_heads * head_dim * n_state]` and chunk decays `[n_chunks, shard_heads]`.
     ssd_s: RefCell<CudaSlice<f32>>,
     ssd_d: RefCell<CudaSlice<f32>>,
+    /// Per-rank scratch buffers for the `CUevent` P2P copy-engine all-reduce fallback.
+    ar_acc: RefCell<CudaSlice<f32>>,
+    ar_recv: RefCell<CudaSlice<f32>>,
+}
+
+// SAFETY: `NhRank` is owned by `NemotronHBackend` and accessed either exclusively by its rank
+// worker thread via `DisjointMut` or by `&mut self` on the single engine worker thread.
+unsafe impl Send for NhRank {}
+
+pub struct NemotronHBackend {
+    cfg: NhConfig,
+    tp: TpGroup,
+    ranks: Vec<NhRank>,
+    /// Per-rank fixed-address mixer-output / all-reduce buffers (`rows_cap * hidden` floats).
+    ar_cells: Vec<SyncCell>,
+    /// Authoritative sequence lengths (recurrent positions folded in), kept in lockstep across ranks.
+    seq_len: HashMap<SeqId, usize>,
+    /// Metadata for speculative verify rollback (paired with per-rank `snaps`).
+    pending_meta: HashMap<SeqId, PendingMeta>,
+    rows_cap: usize,
+    /// Lockstep CUDA-graph slot states shared across all ranks.
+    dec_graph_states: HashMap<(usize, usize), TpGraphState>,
+    max_rows: usize,
+    num_kv_blocks: usize,
+    kv_block_size: usize,
 }
 
 impl NemotronHBackend {
@@ -1054,192 +1495,441 @@ impl NemotronHBackend {
         Self::load_src(Src::Hf(b), cfg, opts)
     }
 
-    fn load_src(src: Src, cfg: NhConfig, opts: NhLoadOpts) -> Result<Self> {
-        let ctx = CudaContext::new(opts.ordinal).context("create CUDA context")?;
-        // Everything runs on one stream; without cross-stream event tracking the decode loop is capturable.
-        // SAFETY: no buffer is shared between streams (all allocation and launches use `s` below).
-        unsafe { ctx.disable_event_tracking() };
-        let mut k = Kernels::load(&ctx)?;
-        // A dedicated stream (the legacy default stream cannot be captured into a CUDA graph).
-        let s = ctx.new_stream()?;
-        k.set_stream(s.clone());
-        let nk = NhKernels::load(&s)?;
-        let gm = GroupedMoe::for_stream(&s)?;
+    /// Tensor-parallel world size (`1` for single GPU, `>= 2` for TP).
+    pub fn world(&self) -> usize {
+        self.tp.world()
+    }
+
+    /// Sharding geometry for rank `gi`.
+    pub fn shard(&self, gi: usize) -> &NhShard {
+        &self.ranks[gi].shard
+    }
+
+    fn load_src(src: Src, mut cfg: NhConfig, opts: NhLoadOpts) -> Result<Self> {
+        let ords = if opts.ordinals.is_empty() { vec![opts.ordinal] } else { opts.ordinals.clone() };
+        let world = ords.len();
+        ensure!(world >= 1, "Nemotron-H requires at least 1 GPU");
+        let shards: Vec<NhShard> = (0..world).map(|gi| NhShard::new(&cfg, gi, world)).collect::<Result<_>>()?;
+        if opts.max_context > 0 {
+            cfg.max_context = opts.max_context.min(cfg.max_context);
+        }
+
+        let tp = TpGroup::new(&ords).context("create TP group")?;
+        if !opts.allreduce_strategy.is_empty() {
+            tp.events.set_strategy(&opts.allreduce_strategy);
+        }
         let h = cfg.hidden;
-        let fvec = |name: &str| -> Result<CudaSlice<f32>> { Ok(s.clone_htod(&src.vec_f32(name)?)?) };
-
+        let max_rows = opts.max_rows.max(64);
         let (mx_exp, mx_dense) = nh_quant_mode();
-        let frag_exp = !mx_exp
-            && nh_frag_enabled()
-            && gm.has_frag()
-            && cfg.kinds.contains(&NhKind::Moe)
-            && crate::moe::frag_shape_ok(cfg.hidden, cfg.moe_ff);
-        if frag_exp {
-            tracing::info!("Nemotron-H: fragment-ordered Q8_0 experts (int8 tensor-core grouped MoE)");
-        }
-        if mx_exp {
-            tracing::info!("Nemotron-H: MXFP4 weights (experts{})", if mx_dense { " + dense projections" } else { "" });
-        }
-        let embd = upload_weight(&s, &src.raw2d(&src.global("embd"))?, false, false)?;
-        ensure!(embd.n_in == h, "embedding width {} != hidden {h}", embd.n_in);
-        let out_norm = fvec(&src.global("norm"))?;
-        let lm_head = {
-            let n = src.global("out");
-            src.has(&n).then(|| src.raw2d(&n).and_then(|r| upload_weight(&s, &r, false, false))).transpose()?
-        };
+        let mut frag_exp = false;
+        let mut ranks: Vec<NhRank> = Vec::with_capacity(world);
+        let mut streams: Vec<Arc<CudaStream>> = Vec::with_capacity(world);
+        let mut ks: Vec<Kernels> = Vec::with_capacity(world);
+        let mut nks: Vec<NhKernels> = Vec::with_capacity(world);
+        let mut gms: Vec<Arc<GroupedMoe>> = Vec::with_capacity(world);
 
-        let want_dense_frag = nh_dense_min() > 0 && gm.has_frag();
-        let dense_frag: RefCell<HashMap<u64, FragDense>> = RefCell::new(HashMap::new());
-        let n = cfg.n_layers();
-        let mut layers = Vec::with_capacity(n);
-        let mut ord = Vec::with_capacity(n);
-        let (mut nm, mut na) = (0usize, 0usize);
-        for i in 0..n {
-            let w = |key: K| -> Result<QuantWeight> {
-                upload_dense(&s, &src.raw2d(&src.name(i, key))?, false, want_dense_frag, &dense_frag)
-            };
-            let wd = |key: K| -> Result<QuantWeight> {
-                upload_dense(&s, &src.raw2d(&src.name(i, key))?, mx_dense, want_dense_frag, &dense_frag)
-            };
-            let v = |key: K| fvec(&src.name(i, key));
-            let norm = v(K::Norm)?;
-            let layer = match cfg.kinds[i] {
-                NhKind::Mamba => {
-                    ord.push(nm);
-                    nm += 1;
-                    let mut a = src.vec_f32(&src.name(i, K::A))?;
-                    if src.is_hf() {
-                        for x in &mut a {
-                            *x = -x.exp();
-                        }
-                    }
-                    let conv_w = src.vec_f32(&src.name(i, K::ConvW))?;
-                    ensure!(conv_w.len() == cfg.conv_dim() * cfg.conv_k, "layer {i}: conv weight size mismatch");
-                    LayerW::Mamba(MambaW {
-                        norm,
-                        in_proj: wd(K::SsmIn)?,
-                        conv_w: s.clone_htod(&conv_w)?,
-                        conv_b: v(K::ConvB)?,
-                        dt_bias: v(K::DtBias)?,
-                        a: s.clone_htod(&a)?,
-                        d: v(K::D)?,
-                        gnorm: v(K::SsmNorm)?,
-                        out_proj: wd(K::SsmOut)?,
-                    })
+        for gi in 0..world {
+            let ctx = &tp.ctxs[gi];
+            ctx.bind_to_thread()?;
+            // A dedicated stream per rank (the legacy default stream cannot be captured into a CUDA graph).
+            let s = ctx.new_stream()?;
+            let mut k = Kernels::load(ctx)?;
+            k.set_stream(s.clone());
+            let nk = NhKernels::load(&s)?;
+            let gm = GroupedMoe::for_stream(&s)?;
+            if gi == 0 {
+                frag_exp = !mx_exp
+                    && nh_frag_enabled()
+                    && gm.has_frag()
+                    && cfg.kinds.contains(&NhKind::Moe)
+                    && crate::moe::frag_shape_ok(cfg.hidden, cfg.moe_ff);
+                if frag_exp {
+                    tracing::info!(world, "Nemotron-H: fragment-ordered Q8_0 experts (int8 tensor-core grouped MoE)");
                 }
-                NhKind::Attn => {
-                    ord.push(na);
-                    na += 1;
-                    LayerW::Attn(AttnW { norm, q: w(K::Q)?, k: w(K::Kk)?, v: w(K::V)?, o: w(K::O)? })
+                if mx_exp {
+                    tracing::info!(
+                        world,
+                        "Nemotron-H: MXFP4 weights (experts{})",
+                        if mx_dense { " + dense projections" } else { "" }
+                    );
                 }
-                NhKind::Moe => {
-                    ord.push(0);
-                    let router = upload_weight(&s, &src.raw2d(&src.name(i, K::Router))?, true, false)?;
-                    LayerW::Moe(MoeW {
-                        norm,
-                        router,
-                        bias: v(K::RouterBias)?,
-                        up: load_bank(&s, &src, i, true, cfg.n_exp, mx_exp, frag_exp)?,
-                        down: load_bank(&s, &src, i, false, cfg.n_exp, mx_exp, frag_exp)?,
-                        up_sh: wd(K::UpSh)?,
-                        down_sh: wd(K::DownSh)?,
-                    })
-                }
-                NhKind::Mlp => {
-                    ord.push(0);
-                    LayerW::Mlp(MlpW { norm, up: wd(K::Up)?, down: wd(K::Down)? })
-                }
-            };
-            layers.push(layer);
-            if (i + 1) % 8 == 0 || i + 1 == n {
-                tracing::info!("Nemotron-H: loaded {}/{n} layers", i + 1);
+            } else if frag_exp && !gm.has_frag() {
+                bail!("Nemotron-H TP{world}: GPU ordinal {} lacks fragment MoE kernels", ords[gi]);
             }
+            streams.push(s);
+            ks.push(k);
+            nks.push(nk);
+            gms.push(gm);
         }
 
-        // KV pool for the attention layers only; reserve room for the recurrent-state slabs.
         let kv_dtype = KvDtype::resolve(&opts.kv_cache_dtype, opts.cc)?;
         let block_size = opts.kv_block_size.max(8);
-        let kv_dims = vec![cfg.n_kv * cfg.attn_hd; cfg.n_attn()];
+        let kv_dim_per_rank = shards[0].kv_dim;
         let bytes_per_block: usize =
-            kv_dims.iter().map(|d| 2 * block_size * d * kv_dtype.bytes_per_elem()).sum::<usize>().max(1);
-        let state_bytes = cfg.state_floats() * 4;
-        let reserve = state_bytes as u64 * opts.max_seqs.max(1) as u64 + (2u64 << 30);
-        let free_budget = ctx.mem_get_info().ok().map(|(f, _)| (f as f64 * 0.92) as u64);
-        let budget = match (opts.kv_bytes_budget, free_budget) {
-            (0, Some(f)) => f.saturating_sub(reserve) / 2,
-            (b, Some(f)) => b.min(f.saturating_sub(reserve)),
-            (b, None) => b,
+            (cfg.n_attn() * 2 * block_size * kv_dim_per_rank * kv_dtype.bytes_per_elem()).max(1);
+        let kv_replicated = shards[0].kv_replicated;
+        let same_gpu = (0..world).any(|i| (0..i).any(|j| tp.ctxs[i].cu_device() == tp.ctxs[j].cu_device()));
+
+        let mut ks_iter = ks.into_iter();
+        let mut nks_iter = nks.into_iter();
+        for gi in 0..world {
+            let ctx = &tp.ctxs[gi];
+            ctx.bind_to_thread()?;
+            let s = streams[gi].clone();
+            let k = ks_iter.next().unwrap();
+            let nk = nks_iter.next().unwrap();
+            let sh = shards[gi].clone();
+            let fvec = |name: &str| -> Result<CudaSlice<f32>> { Ok(s.clone_htod(&src.vec_f32(name)?)?) };
+
+            let embd = upload_weight(&s, &src.raw2d(&src.global("embd"))?, false, false)?;
+            ensure!(embd.n_in == h, "embedding width {} != hidden {h}", embd.n_in);
+            let out_norm = (gi == 0).then(|| fvec(&src.global("norm"))).transpose()?;
+            let lm_head = if gi == 0 {
+                let n = src.global("out");
+                src.has(&n).then(|| src.raw2d(&n).and_then(|r| upload_weight(&s, &r, false, false))).transpose()?
+            } else {
+                None
+            };
+
+            let want_dense_frag = nh_dense_min() > 0 && gms[gi].has_frag();
+            let dense_frag: RefCell<HashMap<u64, FragDense>> = RefCell::new(HashMap::new());
+            let n = cfg.n_layers();
+            let mut layers = Vec::with_capacity(n);
+            let mut ord = Vec::with_capacity(n);
+            let (mut nm, mut na) = (0usize, 0usize);
+            for i in 0..n {
+                let w_rows = |key: K, ranges: &[(usize, usize)]| -> Result<QuantWeight> {
+                    let raw = src.raw2d(&src.name(i, key))?;
+                    let sub = if world == 1 { None } else { Some(slice_rows(&raw, ranges)?) };
+                    let r = sub.as_ref().unwrap_or(&raw);
+                    upload_dense(&s, r, false, want_dense_frag, &dense_frag)
+                };
+                let wd_rows = |key: K, ranges: &[(usize, usize)]| -> Result<QuantWeight> {
+                    let raw = src.raw2d(&src.name(i, key))?;
+                    let sub = if world == 1 { None } else { Some(slice_rows(&raw, ranges)?) };
+                    let r = sub.as_ref().unwrap_or(&raw);
+                    upload_dense(&s, r, mx_dense, want_dense_frag, &dense_frag)
+                };
+                let w_cols = |key: K, c0: usize, c1: usize| -> Result<QuantWeight> {
+                    let raw = src.raw2d(&src.name(i, key))?;
+                    let sub = if world == 1 { None } else { Some(slice_cols(&raw, c0, c1)?) };
+                    let r = sub.as_ref().unwrap_or(&raw);
+                    upload_dense(&s, r, false, want_dense_frag, &dense_frag)
+                };
+                let wd_cols = |key: K, c0: usize, c1: usize| -> Result<QuantWeight> {
+                    let raw = src.raw2d(&src.name(i, key))?;
+                    let sub = if world == 1 { None } else { Some(slice_cols(&raw, c0, c1)?) };
+                    let r = sub.as_ref().unwrap_or(&raw);
+                    upload_dense(&s, r, mx_dense, want_dense_frag, &dense_frag)
+                };
+                let v = |key: K| fvec(&src.name(i, key));
+                let norm = v(K::Norm)?;
+                let layer = match cfg.kinds[i] {
+                    NhKind::Mamba => {
+                        ord.push(nm);
+                        nm += 1;
+                        let mut a = src.vec_f32(&src.name(i, K::A))?;
+                        if src.is_hf() {
+                            for x in &mut a {
+                                *x = -x.exp();
+                            }
+                        }
+                        let conv_w_full = src.vec_f32(&src.name(i, K::ConvW))?;
+                        ensure!(
+                            conv_w_full.len() == cfg.conv_dim() * cfg.conv_k,
+                            "layer {i}: conv weight size mismatch"
+                        );
+                        let in_ranges = sh.mamba_in_proj_ranges(&cfg);
+                        let c_ranges = sh.mamba_conv_ranges(&cfg);
+                        let h_range = [(sh.m_head_start, sh.m_head_start + sh.m_heads)];
+                        let d_range = [(sh.d_inner_start, sh.d_inner_start + sh.d_inner)];
+                        let conv_w =
+                            if world == 1 { conv_w_full } else { slice_vec(&conv_w_full, cfg.conv_k, &c_ranges) };
+                        let conv_b = slice_vec(&src.vec_f32(&src.name(i, K::ConvB))?, 1, &c_ranges);
+                        let dt_bias = slice_vec(&src.vec_f32(&src.name(i, K::DtBias))?, 1, &h_range);
+                        let a_sh = slice_vec(&a, 1, &h_range);
+                        let d_sh = slice_vec(&src.vec_f32(&src.name(i, K::D))?, 1, &h_range);
+                        let gnorm = slice_vec(&src.vec_f32(&src.name(i, K::SsmNorm))?, 1, &d_range);
+                        LayerW::Mamba(MambaW {
+                            norm,
+                            in_proj: wd_rows(K::SsmIn, &in_ranges)?,
+                            conv_w: s.clone_htod(&conv_w)?,
+                            conv_b: s.clone_htod(&conv_b)?,
+                            dt_bias: s.clone_htod(&dt_bias)?,
+                            a: s.clone_htod(&a_sh)?,
+                            d: s.clone_htod(&d_sh)?,
+                            gnorm: s.clone_htod(&gnorm)?,
+                            out_proj: wd_cols(K::SsmOut, sh.d_inner_start, sh.d_inner_start + sh.d_inner)?,
+                        })
+                    }
+                    NhKind::Attn => {
+                        ord.push(na);
+                        na += 1;
+                        let qr = [(sh.q_dim_start, sh.q_dim_start + sh.q_dim)];
+                        let kvr = [(sh.kv_dim_start, sh.kv_dim_start + sh.kv_dim)];
+                        LayerW::Attn(AttnW {
+                            norm,
+                            q: w_rows(K::Q, &qr)?,
+                            k: w_rows(K::Kk, &kvr)?,
+                            v: w_rows(K::V, &kvr)?,
+                            o: w_cols(K::O, sh.q_dim_start, sh.q_dim_start + sh.q_dim)?,
+                        })
+                    }
+                    NhKind::Moe => {
+                        ord.push(0);
+                        let router = upload_weight(&s, &src.raw2d(&src.name(i, K::Router))?, true, false)?;
+                        let (up_sh, down_sh) = if sh.shared_ff > 0 {
+                            (
+                                Some(wd_rows(K::UpSh, &[(sh.shared_ff_start, sh.shared_ff_start + sh.shared_ff)])?),
+                                Some(wd_cols(K::DownSh, sh.shared_ff_start, sh.shared_ff_start + sh.shared_ff)?),
+                            )
+                        } else {
+                            (None, None)
+                        };
+                        LayerW::Moe(MoeW {
+                            norm,
+                            router,
+                            bias: v(K::RouterBias)?,
+                            up: load_bank(&s, &src, i, true, sh.exp_start, sh.local_exp, mx_exp, frag_exp)?,
+                            down: load_bank(&s, &src, i, false, sh.exp_start, sh.local_exp, mx_exp, frag_exp)?,
+                            up_sh,
+                            down_sh,
+                        })
+                    }
+                    NhKind::Mlp => {
+                        ord.push(0);
+                        LayerW::Mlp(MlpW {
+                            norm,
+                            up: wd_rows(K::Up, &[(sh.mlp_ff_start, sh.mlp_ff_start + sh.mlp_ff)])?,
+                            down: wd_cols(K::Down, sh.mlp_ff_start, sh.mlp_ff_start + sh.mlp_ff)?,
+                        })
+                    }
+                };
+                layers.push(layer);
+                if (i + 1) % 8 == 0 || i + 1 == n {
+                    tracing::info!("Nemotron-H [rank {gi}/{world}]: loaded {}/{n} layers", i + 1);
+                }
+            }
+
+            let (ne, tk) = (cfg.n_exp.max(1), cfg.top_k.max(1));
+            let moe_ff = cfg.moe_ff.max(32);
+            let moe_bufs = MoeScratch {
+                z_act: s.alloc_zeros::<u8>(64 * DENSE_MAX_K.div_ceil(32).max(h.div_ceil(32)) * 40)?,
+                counts: s.alloc_zeros::<u32>(ne.max(1024))?,
+                pairs: s.alloc_zeros::<u32>(ne.max(1024) * 64)?,
+                active: s.alloc_zeros::<u32>(ne.max(1024))?,
+                n_active: s.alloc_zeros::<u32>(1)?,
+                inter_act: s.alloc_zeros::<u8>(64 * tk * moe_ff.div_ceil(32) * 40)?,
+            };
+            // Placeholder 1-block pool replaced uniformly once every rank's free VRAM is known.
+            let dummy_kv = PagedKvPool::allocate(&s, 1, block_size, vec![kv_dim_per_rank; cfg.n_attn()], kv_dtype)?;
+            ranks.push(NhRank {
+                rank: gi,
+                world,
+                cfg: cfg.clone(),
+                shard: sh,
+                top_ids: RefCell::new(s.alloc_zeros::<u32>(max_rows * tk)?),
+                top_w: RefCell::new(s.alloc_zeros::<f32>(max_rows * tk)?),
+                moe_bufs: RefCell::new(moe_bufs),
+                x_act: RefCell::new(s.alloc_zeros::<u8>(1)?),
+                dense_frag: dense_frag.into_inner(),
+                zero_ids: s.alloc_zeros::<u32>(64)?,
+                ones_w: s.clone_htod(&[1.0f32; 64])?,
+                ssd_s: RefCell::new(s.alloc_zeros::<f32>(1)?),
+                ssd_d: RefCell::new(s.alloc_zeros::<f32>(1)?),
+                ar_acc: RefCell::new(s.alloc_zeros::<f32>(1)?),
+                ar_recv: RefCell::new(s.alloc_zeros::<f32>(1)?),
+                s,
+                k,
+                nk,
+                gm: gms[gi].clone(),
+                embd,
+                out_norm,
+                lm_head,
+                layers,
+                ord,
+                kv_pool: RefCell::new(dummy_kv),
+                slabs: HashMap::new(),
+                free_slabs: Vec::new(),
+                snaps: HashMap::new(),
+                pool: RefCell::new(HashMap::new()),
+                rows_cap: Cell::new(0),
+                dec_graphs: RefCell::new(HashMap::new()),
+            });
+        }
+
+        // Size one uniform paged KV pool across all ranks so `block_table` ids match everywhere.
+        let mut min_budget = u64::MAX;
+        let mut any_free = false;
+        let req_per_gpu = if opts.kv_bytes_budget == 0 || kv_replicated || world == 1 {
+            opts.kv_bytes_budget
+        } else {
+            opts.kv_bytes_budget / world as u64
         };
+        for gi in 0..world {
+            let state_bytes = shards[gi].state_floats(&cfg) * 4;
+            let reserve = state_bytes as u64 * opts.max_seqs.max(1) as u64 + (2u64 << 30);
+            let free_budget = tp.ctxs[gi].mem_get_info().ok().map(|(f, _)| {
+                let f = (f as f64 * 0.92) as u64;
+                if same_gpu {
+                    f / world as u64
+                } else {
+                    f
+                }
+            });
+            if free_budget.is_some() {
+                any_free = true;
+            }
+            let b = match (req_per_gpu, free_budget) {
+                (0, Some(f)) => f.saturating_sub(reserve) / 2,
+                (b, Some(f)) => b.min(f.saturating_sub(reserve)),
+                (b, None) => b,
+            };
+            min_budget = min_budget.min(b);
+        }
+        let budget = if any_free || opts.kv_bytes_budget > 0 { min_budget } else { 0 };
         let num_blocks = if budget == 0 || cfg.n_attn() == 0 {
             ((opts.max_context / block_size + 1) * 16).clamp(64, 32768)
         } else {
             ((budget as usize) / bytes_per_block).clamp(64, 1 << 20)
         };
-        let kv_pool = PagedKvPool::allocate(&s, num_blocks, block_size, kv_dims, kv_dtype)?;
+        let mut ar_cells = Vec::with_capacity(world);
+        for (gi, r) in ranks.iter_mut().enumerate() {
+            tp.ctxs[gi].bind_to_thread()?;
+            let kv_dims = vec![r.shard.kv_dim; cfg.n_attn()];
+            *r.kv_pool.borrow_mut() = PagedKvPool::allocate(&r.s, num_blocks, block_size, kv_dims, kv_dtype)?;
+            ar_cells.push(SyncCell::new(r.s.alloc_zeros::<f32>(1)?));
+        }
+        let state_bytes_per_rank = shards[0].state_floats(&cfg) * 4;
         tracing::info!(
-            "Nemotron-H: {} Mamba + {} attention layers, {num_blocks} KV blocks x {block_size} tokens ({:.1} GiB), \
-             recurrent state {:.1} MiB/seq",
+            "Nemotron-H TP{world}: {} Mamba + {} attention layers (kv_replicated={kv_replicated}), \
+             {num_blocks} KV blocks x {block_size} tokens ({:.1} GiB/GPU), \
+             recurrent state {:.1} MiB/seq/GPU",
             cfg.n_mamba(),
             cfg.n_attn(),
             (num_blocks * bytes_per_block) as f64 / (1u64 << 30) as f64,
-            state_bytes as f64 / (1u64 << 20) as f64
+            state_bytes_per_rank as f64 / (1u64 << 20) as f64
         );
 
-        let max_rows = opts.max_rows.max(64);
-        let mut cfg = cfg;
-        if opts.max_context > 0 {
-            cfg.max_context = opts.max_context.min(cfg.max_context);
-        }
-        let (ne, tk) = (cfg.n_exp.max(1), cfg.top_k.max(1));
-        let moe_ff = cfg.moe_ff.max(32);
-        let moe_bufs = MoeScratch {
-            z_act: s.alloc_zeros::<u8>(64 * DENSE_MAX_K.div_ceil(32).max(h.div_ceil(32)) * 40)?,
-            counts: s.alloc_zeros::<u32>(ne.max(1024))?,
-            pairs: s.alloc_zeros::<u32>(ne.max(1024) * 64)?,
-            active: s.alloc_zeros::<u32>(ne.max(1024))?,
-            n_active: s.alloc_zeros::<u32>(1)?,
-            inter_act: s.alloc_zeros::<u8>(64 * tk * moe_ff.div_ceil(32) * 40)?,
-        };
         Ok(Self {
-            top_ids: RefCell::new(s.alloc_zeros::<u32>(max_rows * tk)?),
-            top_w: RefCell::new(s.alloc_zeros::<f32>(max_rows * tk)?),
-            moe_bufs: RefCell::new(moe_bufs),
-            x_act: RefCell::new(s.alloc_zeros::<u8>(1)?),
-            dense_frag: dense_frag.into_inner(),
-            zero_ids: s.alloc_zeros::<u32>(64)?,
-            ones_w: s.clone_htod(&[1.0f32; 64])?,
-            ssd_s: RefCell::new(s.alloc_zeros::<f32>(1)?),
-            ssd_d: RefCell::new(s.alloc_zeros::<f32>(1)?),
             cfg,
-            s,
-            k,
-            nk,
-            gm,
-            embd,
-            out_norm,
-            lm_head,
-            layers,
-            ord,
-            kv_pool: RefCell::new(kv_pool),
-            states: HashMap::new(),
-            free_slabs: Vec::new(),
-            pending: HashMap::new(),
-            pool: RefCell::new(HashMap::new()),
-            rows_cap: Cell::new(0),
-            dec_graphs: RefCell::new(HashMap::new()),
+            tp,
+            ranks,
+            ar_cells,
+            seq_len: HashMap::new(),
+            pending_meta: HashMap::new(),
+            rows_cap: 0,
+            dec_graph_states: HashMap::new(),
             max_rows,
+            num_kv_blocks: num_blocks,
+            kv_block_size: block_size,
         })
     }
 
-    // ---- scratch buffers -------------------------------------------------------------------
+    // ---- scratch & state management --------------------------------------------------------
 
-    fn ensure_rows(&self, m: usize) {
-        if m > self.rows_cap.get() {
-            self.dec_graphs.borrow_mut().clear();
-            self.pool.borrow_mut().clear();
-            self.rows_cap.set(m.max(64).next_power_of_two());
+    fn ensure_rows(&mut self, m: usize) -> Result<()> {
+        if m <= self.rows_cap {
+            return Ok(());
+        }
+        let new_cap = m.max(64).next_power_of_two();
+        self.dec_graph_states.clear();
+        self.rows_cap = new_cap;
+        let h = self.cfg.hidden;
+        let w = self.tp.world();
+        let ar_len = (new_cap * h).max(1);
+        let recv_len = if w > 1 { ar_len.div_ceil(w).next_multiple_of(64) * (w - 1) } else { 1 };
+        for (gi, r) in self.ranks.iter_mut().enumerate() {
+            self.tp.ctxs[gi].bind_to_thread()?;
+            r.dec_graphs.borrow_mut().clear();
+            r.pool.borrow_mut().clear();
+            r.rows_cap.set(new_cap);
+            *unsafe { &mut *self.ar_cells[gi].get() } = r.s.alloc_zeros::<f32>(ar_len)?;
+            if w > 1 {
+                *r.ar_acc.borrow_mut() = r.s.alloc_zeros::<f32>(ar_len)?;
+                *r.ar_recv.borrow_mut() = r.s.alloc_zeros::<f32>(recv_len)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_routing_scratch(&mut self, m: usize) -> Result<()> {
+        let tk = self.cfg.top_k.max(1);
+        let need = m * tk;
+        if self.ranks[0].top_ids.borrow().len() >= need {
+            return Ok(());
+        }
+        self.dec_graph_states.clear();
+        for (gi, r) in self.ranks.iter_mut().enumerate() {
+            self.tp.ctxs[gi].bind_to_thread()?;
+            r.dec_graphs.borrow_mut().clear();
+            *r.top_ids.borrow_mut() = r.s.alloc_zeros::<u32>(need)?;
+            *r.top_w.borrow_mut() = r.s.alloc_zeros::<f32>(need)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_state(&mut self, seq: SeqId, start_pos: usize) -> Result<()> {
+        let have = self.seq_len.contains_key(&seq);
+        if !have {
+            let state_floats = self.ranks[0].shard.state_floats(&self.cfg).max(1);
+            for (gi, r) in self.ranks.iter_mut().enumerate() {
+                self.tp.ctxs[gi].bind_to_thread()?;
+                let slab = if let Some(mut s) = r.free_slabs.pop() {
+                    r.s.memset_zeros(&mut s)?;
+                    s
+                } else {
+                    r.s.alloc_zeros::<f32>(state_floats)?
+                };
+                r.slabs.insert(seq, slab);
+            }
+            self.seq_len.insert(seq, 0);
+        }
+        let cur = self.seq_len[&seq];
+        if cur == start_pos {
+            return Ok(());
+        }
+        if start_pos == 0 {
+            for (gi, r) in self.ranks.iter_mut().enumerate() {
+                self.tp.ctxs[gi].bind_to_thread()?;
+                if let Some(slab) = r.slabs.get_mut(&seq) {
+                    r.s.memset_zeros(slab)?;
+                }
+            }
+            self.seq_len.insert(seq, 0);
+            return Ok(());
+        }
+        bail!(
+            "Nemotron-H recurrent state of seq {seq} is at position {cur} but the forward starts at {start_pos}: \
+             it cannot be rebuilt from a prefix-cache hit (run with prefix caching off)"
+        )
+    }
+
+    fn snapshot_all(&mut self, seq: SeqId) -> Result<()> {
+        for (gi, r) in self.ranks.iter_mut().enumerate() {
+            self.tp.ctxs[gi].bind_to_thread()?;
+            let slab = &r.slabs[&seq];
+            let mut snap = r.s.alloc_zeros::<f32>(slab.len())?;
+            r.s.memcpy_dtod(slab, &mut snap)?;
+            r.snaps.insert(seq, snap);
+        }
+        Ok(())
+    }
+
+    fn remove_seq_state(&mut self, seq: SeqId) {
+        self.seq_len.remove(&seq);
+        self.pending_meta.remove(&seq);
+        for r in &mut self.ranks {
+            if let Some(slab) = r.slabs.remove(&seq) {
+                r.free_slabs.push(slab);
+            }
+            r.snaps.remove(&seq);
         }
     }
+}
+
+impl NhRank {
+    // ---- scratch buffers -------------------------------------------------------------------
 
     /// A `[rows_cap, dim]` f32 scratch buffer (contents unspecified).
     fn buf(&self, dim: usize) -> Result<CudaSlice<f32>> {
@@ -1274,6 +1964,19 @@ impl NemotronHBackend {
         act: Option<&CudaSlice<u8>>,
     ) -> Result<CudaSlice<f32>> {
         let mut out = self.buf(w.n_out)?;
+        self.proj_into_a(b, w, x, act, &mut out)?;
+        Ok(out)
+    }
+
+    /// Compute `out = x @ w^T` into a caller-supplied buffer (reusing `ActQ8` `act` when available).
+    fn proj_into_a(
+        &self,
+        b: &Batch,
+        w: &QuantWeight,
+        x: &CudaSlice<f32>,
+        act: Option<&CudaSlice<u8>>,
+        out: &mut CudaSlice<f32>,
+    ) -> Result<()> {
         let dm = nh_dense_min();
         if dm > 0 && (dm..=crate::moe::MAX_TOKENS).contains(&b.m) && !self.dense_frag.is_empty() {
             if let Some(fd) = self.dense_frag.get(&w.bytes.device_ptr(&self.s).0) {
@@ -1281,7 +1984,7 @@ impl NemotronHBackend {
                 let sc = &mut *sc;
                 self.gm.dense(
                     &self.s,
-                    &mut out,
+                    out,
                     x,
                     &fd.ptr,
                     &self.zero_ids,
@@ -1299,14 +2002,14 @@ impl NemotronHBackend {
                         inter_act: &mut sc.inter_act,
                     },
                 )?;
-                return Ok(out);
+                return Ok(());
             }
         }
-        w.matmul(&self.k, &mut out, x, act, b.m as u32)?;
-        Ok(out)
+        w.matmul(&self.k, out, x, act, b.m as u32)?;
+        Ok(())
     }
 
-    // ---- mixers ----------------------------------------------------------------------------
+    // ---- mixers (each writes its partial/full output `[m, hidden]` into `out`) -------------
 
     fn run_mamba(
         &self,
@@ -1315,9 +2018,11 @@ impl NemotronHBackend {
         j: usize,
         normed: &CudaSlice<f32>,
         act: Option<&CudaSlice<u8>>,
-    ) -> Result<CudaSlice<f32>> {
+        out: &mut CudaSlice<f32>,
+    ) -> Result<()> {
         let c = &self.cfg;
-        let (m, p_dim, cd, di) = (b.m, c.proj_dim(), c.conv_dim(), c.d_inner());
+        let sh = &self.shard;
+        let (m, p_dim, cd, di) = (b.m, sh.proj_dim, sh.conv_dim, sh.d_inner);
         ensure!(w.in_proj.n_out == p_dim, "in_proj width {} != {p_dim}", w.in_proj.n_out);
         self.lap("pre");
         let proj = self.proj_a(b, &w.in_proj, normed, act)?;
@@ -1353,10 +2058,10 @@ impl NemotronHBackend {
         let mut y = self.buf(di)?;
         {
             let (hu, hdu, nsu, gu, cdu, pu, dto, diu) = (
-                c.m_heads as u32,
+                sh.m_heads as u32,
                 c.m_head_dim as u32,
                 c.n_state as u32,
-                c.groups as u32,
+                sh.groups as u32,
                 cd as u32,
                 p_dim as u32,
                 (di + cd) as u32,
@@ -1434,20 +2139,20 @@ impl NemotronHBackend {
         self.give(xbc);
         let mut yn = self.buf(di)?;
         {
-            let (diu, gs, pu, zo, eps) = (di as u32, (di / c.groups) as u32, p_dim as u32, 0u32, c.eps);
+            let (diu, gs, pu, zo, eps) = (di as u32, (di / sh.groups) as u32, p_dim as u32, 0u32, c.eps);
             let mut lb = s.launch_builder(&self.nk.gate_norm);
             lb.arg(&mut yn).arg(&y).arg(&proj).arg(&w.gnorm).arg(&diu).arg(&gs).arg(&pu).arg(&zo).arg(&eps);
             let cfg =
-                LaunchConfig { grid_dim: (m as u32, c.groups as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                LaunchConfig { grid_dim: (m as u32, sh.groups as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             unsafe { lb.launch(cfg) }?;
         }
         self.lap("gate_norm");
         self.give(y);
         self.give(proj);
-        let out = self.proj(b, &w.out_proj, &yn)?;
+        self.proj_into_a(b, &w.out_proj, &yn, None, out)?;
         self.lap("out_proj");
         self.give(yn);
-        Ok(out)
+        Ok(())
     }
 
     fn run_attn(
@@ -1457,10 +2162,12 @@ impl NemotronHBackend {
         a: usize,
         normed: &CudaSlice<f32>,
         act: Option<&CudaSlice<u8>>,
-    ) -> Result<CudaSlice<f32>> {
+        out: &mut CudaSlice<f32>,
+    ) -> Result<()> {
         let c = &self.cfg;
+        let sh = &self.shard;
         let (m, hd) = (b.m, c.attn_hd);
-        let q_dim = c.n_q * hd;
+        let q_dim = sh.q_dim;
         let q = self.proj_a(b, &w.q, normed, act)?;
         let kk = self.proj_a(b, &w.k, normed, act)?;
         let vv = self.proj_a(b, &w.v, normed, act)?;
@@ -1482,8 +2189,8 @@ impl NemotronHBackend {
                     m as u32,
                     b.max_blocks as u32,
                     bs,
-                    c.n_q as u32,
-                    c.n_kv as u32,
+                    sh.n_q as u32,
+                    sh.n_kv as u32,
                     hd as u32,
                     scale,
                     0,
@@ -1505,8 +2212,8 @@ impl NemotronHBackend {
                             b.start_pos[i] as u32,
                             len as u32,
                             bs,
-                            c.n_q as u32,
-                            c.n_kv as u32,
+                            sh.n_q as u32,
+                            sh.n_kv as u32,
                             hd as u32,
                             scale,
                             0,
@@ -1526,8 +2233,8 @@ impl NemotronHBackend {
                             b.start_pos[i] as u32,
                             len as u32,
                             bs,
-                            c.n_q as u32,
-                            c.n_kv as u32,
+                            sh.n_q as u32,
+                            sh.n_kv as u32,
                             hd as u32,
                             scale,
                             0,
@@ -1544,10 +2251,10 @@ impl NemotronHBackend {
         for t in [q, kk, vv] {
             self.give(t);
         }
-        let out = self.proj(b, &w.o, &attn)?;
+        self.proj_into_a(b, &w.o, &attn, None, out)?;
         self.lap("attn_o");
         self.give(attn);
-        Ok(out)
+        Ok(())
     }
 
     fn run_moe(
@@ -1556,8 +2263,10 @@ impl NemotronHBackend {
         w: &MoeW,
         normed: &CudaSlice<f32>,
         act: Option<&CudaSlice<u8>>,
-    ) -> Result<CudaSlice<f32>> {
+        out: &mut CudaSlice<f32>,
+    ) -> Result<()> {
         let c = &self.cfg;
+        let sh = &self.shard;
         let (m, h, ne, tk) = (b.m, c.hidden, c.n_exp, c.top_k);
         self.lap("pre");
         let mut logits = self.buf(ne)?;
@@ -1579,11 +2288,10 @@ impl NemotronHBackend {
         )?;
         self.give(logits);
         self.lap("route");
-        let mut out = self.buf(h)?;
-        self.s.memset_zeros(&mut out)?;
+        self.s.memset_zeros(&mut out.slice_mut(0..m * h))?;
         let shape = MoeShape {
-            exp_start: 0,
-            exp_cnt: ne as u32,
+            exp_start: sh.exp_start as u32,
+            exp_cnt: sh.local_exp as u32,
             n_exp_total: ne as u32,
             top_k: tk as u32,
             n_in: h as u32,
@@ -1601,7 +2309,7 @@ impl NemotronHBackend {
                 let sc = &mut *sc;
                 self.gm.forward(
                     &self.s,
-                    &mut out,
+                    out,
                     normed,
                     &ids,
                     &tw,
@@ -1620,25 +2328,14 @@ impl NemotronHBackend {
                     },
                 )?;
             } else {
-                self.gm.forward_prefill(
-                    &self.s,
-                    &mut out,
-                    normed,
-                    &ids,
-                    &tw,
-                    &w.up.ptrs,
-                    None,
-                    &w.down.ptrs,
-                    &shape,
-                    m,
-                )?;
+                self.gm.forward_prefill(&self.s, out, normed, &ids, &tw, &w.up.ptrs, None, &w.down.ptrs, &shape, m)?;
             }
         } else if m <= crate::moe::MAX_TOKENS && m < nh_w8a8_min() {
             let mut sc = self.moe_bufs.borrow_mut();
             let sc = &mut *sc;
             self.gm.forward(
                 &self.s,
-                &mut out,
+                out,
                 normed,
                 &ids,
                 &tw,
@@ -1656,19 +2353,19 @@ impl NemotronHBackend {
                     inter_act: &mut sc.inter_act,
                 },
             )?;
-        } else if self.k.moe_w8a8_supports(&[w.up.ty, w.down.ty], h, c.moe_ff, ne)
+        } else if self.k.moe_w8a8_supports(&[w.up.ty, w.down.ty], h, c.moe_ff, sh.local_exp)
             && (m >= nh_w8a8_min() || !crate::moe::prefill_prefers_grouped(&shape, m))
         {
             self.k.moe_prefill_w8a8(
-                &mut out,
+                out,
                 normed,
                 &ids,
                 &tw,
                 &w.up.ptrs,
                 None,
                 &w.down.ptrs,
-                0,
-                ne as u32,
+                sh.exp_start as u32,
+                sh.local_exp as u32,
                 m,
                 tk,
                 h,
@@ -1678,19 +2375,21 @@ impl NemotronHBackend {
                 0.0,
             )?;
         } else {
-            self.gm.forward_prefill(&self.s, &mut out, normed, &ids, &tw, &w.up.ptrs, None, &w.down.ptrs, &shape, m)?;
+            self.gm.forward_prefill(&self.s, out, normed, &ids, &tw, &w.up.ptrs, None, &w.down.ptrs, &shape, m)?;
         }
         drop((ids, tw));
         self.lap("experts");
-        // Shared expert: down(relu(up(x))^2).
-        let mut sh = self.proj_a(b, &w.up_sh, normed, act)?;
-        self.k.sqrelu_inplace(&mut sh, 0.0, (m * c.shared_ff) as u32)?;
-        let shd = self.proj(b, &w.down_sh, &sh)?;
-        self.give(sh);
-        self.k.add_assign(&mut out, &shd, (m * h) as u32)?;
-        self.give(shd);
+        // Shared expert shard: out += down(relu(up(x))^2).
+        if let (Some(up_sh), Some(down_sh)) = (&w.up_sh, &w.down_sh) {
+            let mut sh_act = self.proj_a(b, up_sh, normed, act)?;
+            self.k.sqrelu_inplace(&mut sh_act, 0.0, (m * sh.shared_ff) as u32)?;
+            let shd = self.proj(b, down_sh, &sh_act)?;
+            self.give(sh_act);
+            self.k.add_assign(out, &shd, (m * h) as u32)?;
+            self.give(shd);
+        }
         self.lap("shared");
-        Ok(out)
+        Ok(())
     }
 
     fn run_mlp(
@@ -1699,16 +2398,24 @@ impl NemotronHBackend {
         w: &MlpW,
         normed: &CudaSlice<f32>,
         act: Option<&CudaSlice<u8>>,
-    ) -> Result<CudaSlice<f32>> {
+        out: &mut CudaSlice<f32>,
+    ) -> Result<()> {
         let mut up = self.proj_a(b, &w.up, normed, act)?;
         self.k.sqrelu_inplace(&mut up, 0.0, (b.m * w.up.n_out) as u32)?;
-        let out = self.proj(b, &w.down, &up)?;
+        self.proj_into_a(b, &w.down, &up, None, out)?;
         self.give(up);
-        Ok(out)
+        Ok(())
     }
 
-    /// Embedding gather + all layers; returns the final residual stream `[m, hidden]`.
-    fn run_layers(&self, b: &Batch) -> Result<CudaSlice<f32>> {
+    /// Embedding gather + all layers (with per-layer TP all-reduce); returns the final residual `[m, hidden]`.
+    fn run_layers(
+        &self,
+        b: &Batch,
+        ar_cells: &[SyncCell],
+        events: &TpEventBarrier,
+        barrier: &std::sync::Barrier,
+        in_graph: bool,
+    ) -> Result<CudaSlice<f32>> {
         let (m, h) = (b.m, self.cfg.hidden);
         let mut x = self.buf(h)?;
         self.embd.gather(&self.k, &mut x, &b.ids, m as u32)?;
@@ -1735,22 +2442,44 @@ impl NemotronHBackend {
         let n_layers = self.layers.len();
         let mut normed = self.norm(b, &x, norm_of(&self.layers[0]))?;
         let mut have_act = false;
+        let len_u = (m * h) as u32;
         for (i, layer) in self.layers.iter().enumerate() {
             let act = have_act.then_some(&*xact);
-            let out = match layer {
-                LayerW::Mamba(w) => self.run_mamba(b, w, self.ord[i], &normed, act)?,
-                LayerW::Attn(w) => self.run_attn(b, w, self.ord[i], &normed, act)?,
-                LayerW::Moe(w) => self.run_moe(b, w, &normed, act)?,
-                LayerW::Mlp(w) => self.run_mlp(b, w, &normed, act)?,
-            };
+            {
+                let out = unsafe { &mut *ar_cells[self.rank].get() };
+                match layer {
+                    LayerW::Mamba(w) => self.run_mamba(b, w, self.ord[i], &normed, act, out)?,
+                    LayerW::Attn(w) => self.run_attn(b, w, self.ord[i], &normed, act, out)?,
+                    LayerW::Moe(w) => self.run_moe(b, w, &normed, act, out)?,
+                    LayerW::Mlp(w) => self.run_mlp(b, w, &normed, act, out)?,
+                }
+            }
             self.give(normed);
+            if self.world > 1 {
+                let mut ar_acc = self.ar_acc.borrow_mut();
+                let mut ar_recv = self.ar_recv.borrow_mut();
+                all_reduce_nh(
+                    self.rank,
+                    self.world,
+                    &self.k,
+                    &self.s,
+                    events,
+                    ar_cells,
+                    &mut ar_acc,
+                    &mut ar_recv,
+                    len_u,
+                    barrier,
+                    in_graph,
+                )?;
+            }
+            let out = unsafe { &*ar_cells[self.rank].get() };
             if fuse && i + 1 < n_layers {
                 let mut nn = self.buf(h)?;
                 self.k.rms_norm_add_quantize_q8(
                     &mut xact,
                     Some(&mut nn),
                     &mut x,
-                    &out,
+                    out,
                     norm_of(&self.layers[i + 1]),
                     self.cfg.eps,
                     m as u32,
@@ -1759,10 +2488,9 @@ impl NemotronHBackend {
                 normed = nn;
                 have_act = true;
             } else {
-                self.k.add_assign(&mut x, &out, (m * h) as u32)?;
+                self.k.add_assign(&mut x, out, len_u)?;
                 normed = if i + 1 < n_layers { self.norm(b, &x, norm_of(&self.layers[i + 1]))? } else { self.buf(h)? };
             }
-            self.give(out);
             if prof {
                 self.s.synchronize()?;
                 let kind = match layer {
@@ -1776,16 +2504,16 @@ impl NemotronHBackend {
             }
         }
         self.give(normed);
-        if prof && (m <= 64 || nh_profile_level() >= 2) {
+        if prof && self.rank == 0 && (m <= 64 || nh_profile_level() >= 2) {
             eprintln!(
-                "NH_PROF m={m} mamba {:.2} ms attn {:.2} ms moe {:.2} ms mlp {:.2} ms",
-                acc[0], acc[1], acc[2], acc[3]
+                "NH_PROF tp={} m={m} mamba {:.2} ms attn {:.2} ms moe {:.2} ms mlp {:.2} ms",
+                self.world, acc[0], acc[1], acc[2], acc[3]
             );
             if nh_profile_level() >= 2 {
                 OP_MS.with(|o| {
                     let mut o = o.borrow_mut();
                     let line: Vec<String> = o.iter().map(|(k, v)| format!("{k} {v:.2}")).collect();
-                    eprintln!("NH_OPS m={m} {}", line.join(" | "));
+                    eprintln!("NH_OPS tp={} m={m} {}", self.world, line.join(" | "));
                     o.clear();
                 });
                 OP_T.set(None);
@@ -1794,8 +2522,8 @@ impl NemotronHBackend {
         Ok(x)
     }
 
-    /// Output norm + LM head for the selected rows; rows with `greedy[i]` return only the argmax token
-    /// (device argmax: no vocab-sized readback), the rest return host logits.
+    /// Output norm + LM head for the selected rows (rank 0 only); rows with `greedy[i]` return only the
+    /// argmax token (device argmax: no vocab-sized readback), the rest return host logits.
     fn lm_rows(&self, x: &CudaSlice<f32>, rows: &[usize], greedy: &[bool]) -> Result<Vec<StepLogits>> {
         let (h, v) = (self.cfg.hidden, self.cfg.vocab);
         let n = rows.len();
@@ -1803,8 +2531,9 @@ impl NemotronHBackend {
         for (i, &r) in rows.iter().enumerate() {
             self.s.memcpy_dtod(&x.slice(r * h..(r + 1) * h), &mut sel.slice_mut(i * h..(i + 1) * h))?;
         }
+        let out_norm = self.out_norm.as_ref().context("missing out_norm on rank 0")?;
         let mut normed = self.s.alloc_zeros::<f32>(n * h)?;
-        self.k.rms_norm(&mut normed, &sel, &self.out_norm, self.cfg.eps, n as u32, h as u32)?;
+        self.k.rms_norm(&mut normed, &sel, out_norm, self.cfg.eps, n as u32, h as u32)?;
         let mut logits = self.s.alloc_zeros::<f32>(n * v)?;
         self.lm_head.as_ref().unwrap_or(&self.embd).matmul(&self.k, &mut logits, &normed, None, n as u32)?;
         self.lap("lm_head");
@@ -1829,118 +2558,10 @@ impl NemotronHBackend {
         Ok(out)
     }
 
-    // ---- sequence state --------------------------------------------------------------------
-
-    fn alloc_slab(&mut self) -> Result<CudaSlice<f32>> {
-        if let Some(mut s) = self.free_slabs.pop() {
-            self.s.memset_zeros(&mut s)?;
-            return Ok(s);
-        }
-        Ok(self.s.alloc_zeros::<f32>(self.cfg.state_floats().max(1))?)
-    }
-
-    fn ensure_state(&mut self, seq: SeqId, start_pos: usize) -> Result<()> {
-        if !self.states.contains_key(&seq) {
-            let slab = self.alloc_slab()?;
-            self.states.insert(seq, SeqState { len: 0, slab });
-        }
-        let st = self.states.get_mut(&seq).unwrap();
-        if st.len == start_pos {
-            return Ok(());
-        }
-        if start_pos == 0 {
-            self.s.memset_zeros(&mut st.slab)?;
-            st.len = 0;
-            return Ok(());
-        }
-        bail!(
-            "Nemotron-H recurrent state of seq {seq} is at position {} but the forward starts at {start_pos}: \
-             it cannot be rebuilt from a prefix-cache hit (run with prefix caching off)",
-            st.len
-        )
-    }
-
-    fn snapshot(&self, seq: SeqId) -> Result<CudaSlice<f32>> {
-        let st = &self.states[&seq];
-        let mut snap = self.s.alloc_zeros::<f32>(st.slab.len())?;
-        self.s.memcpy_dtod(&st.slab, &mut snap)?;
-        Ok(snap)
-    }
-
-    // ---- forward ---------------------------------------------------------------------------
-
-    fn forward_group(
-        &mut self,
-        items: &[ForwardItem],
-        all_rows: bool,
-        record_pending: bool,
-        greedy: &[bool],
-    ) -> Result<Vec<Vec<StepLogits>>> {
-        if items.is_empty() {
-            return Ok(vec![]);
-        }
-        let m: usize = items.iter().map(|it| it.tokens.len()).sum();
-        ensure!(items.iter().all(|it| !it.tokens.is_empty()), "empty forward item");
-        ensure!(m <= self.max_rows || all_rows, "forward group of {m} rows exceeds the {} row limit", self.max_rows);
-        for (i, it) in items.iter().enumerate() {
-            ensure!(items[..i].iter().all(|o| o.seq != it.seq), "sequence {} appears twice in one forward", it.seq);
-            for &tok in &it.tokens {
-                ensure!((tok as usize) < self.cfg.vocab, "token {tok} >= vocab {}", self.cfg.vocab);
-            }
-        }
-        self.ensure_rows(m);
-        {
-            // Routing scratch must cover verify groups larger than `max_rows`.
-            let tk = self.cfg.top_k.max(1);
-            if self.top_ids.borrow().len() < m * tk {
-                *self.top_ids.borrow_mut() = self.s.alloc_zeros::<u32>(m * tk)?;
-                *self.top_w.borrow_mut() = self.s.alloc_zeros::<f32>(m * tk)?;
-            }
-        }
-        for it in items {
-            if !record_pending {
-                self.pending.remove(&it.seq);
-            }
-            self.ensure_state(it.seq, it.start_pos)?;
-            if record_pending {
-                let snap = self.snapshot(it.seq)?;
-                self.pending.insert(
-                    it.seq,
-                    Pending {
-                        snap,
-                        start_pos: it.start_pos,
-                        tokens: it.tokens.clone(),
-                        block_table: it.block_table.clone(),
-                    },
-                );
-            }
-        }
-        let res = self.run_group(items, all_rows, greedy);
-        if res.is_err() {
-            for it in items {
-                if let Some(st) = self.states.remove(&it.seq) {
-                    self.free_slabs.push(st.slab);
-                }
-                self.pending.remove(&it.seq);
-            }
-        } else {
-            for it in items {
-                if let Some(st) = self.states.get_mut(&it.seq) {
-                    st.len = it.start_pos + it.tokens.len();
-                }
-            }
-        }
-        res
-    }
-
-    fn run_group(&self, items: &[ForwardItem], all_rows: bool, greedy: &[bool]) -> Result<Vec<Vec<StepLogits>>> {
+    fn build_host_tables(&self, items: &[ForwardItem], max_blocks: usize) -> Result<HostTables> {
         let cfg = &self.cfg;
-        let m: usize = items.iter().map(|it| it.tokens.len()).sum();
+        let sh = &self.shard;
         let n_items = items.len();
-        let mut max_blocks = items.iter().map(|it| it.block_table.len()).max().unwrap_or(1).max(1);
-        if items.iter().all(|it| it.tokens.len() == 1) {
-            max_blocks = max_blocks.next_power_of_two();
-        }
         let (mut ids, mut slots) = (vec![], vec![]);
         let (mut item_start, mut item_len, mut seq_lens) = (vec![], vec![], vec![]);
         let mut btables = vec![0u32; n_items * max_blocks];
@@ -1962,12 +2583,12 @@ impl NemotronHBackend {
                 item_len.push(it.tokens.len() as u32);
                 seq_lens.push((it.start_pos + it.tokens.len()) as u32);
                 row += it.tokens.len() as u32;
-                let slab = &self.states[&it.seq].slab;
+                let slab = &self.slabs[&it.seq];
                 let base = slab.device_ptr(&self.s).0;
-                let per = (cfg.conv_floats() + cfg.ssm_words()) as u64 * 4;
+                let per = (sh.conv_floats(cfg) + sh.ssm_words(cfg)) as u64 * 4;
                 for j in 0..n_mamba {
                     conv_ptrs[j * n_items + i] = base + j as u64 * per;
-                    ssm_ptrs[j * n_items + i] = base + j as u64 * per + cfg.conv_floats() as u64 * 4;
+                    ssm_ptrs[j * n_items + i] = base + j as u64 * per + sh.conv_floats(cfg) as u64 * 4;
                 }
             }
         }
@@ -1987,16 +2608,7 @@ impl NemotronHBackend {
                 t0 += cl;
             }
         }
-        let n_chunks = ch_item.len();
-        let chunked_ssm = items.iter().any(|it| it.tokens.len() > seq_ssm_max());
-        if chunked_ssm {
-            let need_s = n_chunks * cfg.ssm_floats();
-            if self.ssd_s.borrow().len() < need_s {
-                *self.ssd_s.borrow_mut() = self.s.alloc_zeros::<f32>(need_s)?;
-                *self.ssd_d.borrow_mut() = self.s.alloc_zeros::<f32>(n_chunks * cfg.m_heads)?;
-            }
-        }
-        let host = HostTables {
+        Ok(HostTables {
             ids,
             slots,
             item_start,
@@ -2011,111 +2623,80 @@ impl NemotronHBackend {
             ch_len,
             first_chunk,
             n_chunks_item,
-        };
+        })
+    }
+}
+
+impl NemotronHBackend {
+    // ---- forward ---------------------------------------------------------------------------
+
+    fn forward_group(
+        &mut self,
+        items: &[ForwardItem],
+        all_rows: bool,
+        record_pending: bool,
+        greedy: &[bool],
+    ) -> Result<Vec<Vec<StepLogits>>> {
+        if items.is_empty() {
+            return Ok(vec![]);
+        }
+        let m: usize = items.iter().map(|it| it.tokens.len()).sum();
+        ensure!(items.iter().all(|it| !it.tokens.is_empty()), "empty forward item");
+        ensure!(m <= self.max_rows || all_rows, "forward group of {m} rows exceeds the {} row limit", self.max_rows);
+        for (i, it) in items.iter().enumerate() {
+            ensure!(items[..i].iter().all(|o| o.seq != it.seq), "sequence {} appears twice in one forward", it.seq);
+            for &tok in &it.tokens {
+                ensure!((tok as usize) < self.cfg.vocab, "token {tok} >= vocab {}", self.cfg.vocab);
+            }
+        }
+        self.ensure_rows(m)?;
+        self.ensure_routing_scratch(m)?;
+        for it in items {
+            if !record_pending {
+                self.pending_meta.remove(&it.seq);
+                for r in &mut self.ranks {
+                    r.snaps.remove(&it.seq);
+                }
+            }
+            self.ensure_state(it.seq, it.start_pos)?;
+            if record_pending {
+                self.snapshot_all(it.seq)?;
+                self.pending_meta.insert(
+                    it.seq,
+                    PendingMeta {
+                        start_pos: it.start_pos,
+                        tokens: it.tokens.clone(),
+                        block_table: it.block_table.clone(),
+                    },
+                );
+            }
+        }
+        let res = self.run_group(items, all_rows, greedy);
+        if res.is_err() {
+            for it in items {
+                self.remove_seq_state(it.seq);
+            }
+        } else {
+            for it in items {
+                self.seq_len.insert(it.seq, it.start_pos + it.tokens.len());
+            }
+        }
+        res
+    }
+
+    fn run_group(&mut self, items: &[ForwardItem], all_rows: bool, greedy: &[bool]) -> Result<Vec<Vec<StepLogits>>> {
+        let m: usize = items.iter().map(|it| it.tokens.len()).sum();
+        let n_items = items.len();
+        let mut max_blocks = items.iter().map(|it| it.block_table.len()).max().unwrap_or(1).max(1);
+        let all_decode = items.iter().all(|it| it.tokens.len() == 1);
+        if all_decode {
+            max_blocks = max_blocks.next_power_of_two();
+        }
         let starts: Vec<usize> = items.iter().map(|it| it.start_pos).collect();
         let lens: Vec<usize> = items.iter().map(|it| it.tokens.len()).collect();
         let tables: Vec<Vec<u32>> = items.iter().map(|it| it.block_table.clone()).collect();
-        let all_decode = lens.iter().all(|&l| l == 1);
-        let s = &self.s;
-        let mk = |h: &HostTables| -> Result<Batch> {
-            Ok(Batch {
-                m,
-                n_items,
-                all_decode,
-                item_start: s.clone_htod(&h.item_start)?,
-                item_len: s.clone_htod(&h.item_len)?,
-                n_chunks,
-                chunk_item: s.clone_htod(&h.ch_item)?,
-                chunk_t0: s.clone_htod(&h.ch_t0)?,
-                chunk_row0: s.clone_htod(&h.ch_row0)?,
-                chunk_len: s.clone_htod(&h.ch_len)?,
-                item_first_chunk: s.clone_htod(&h.first_chunk)?,
-                item_n_chunks: s.clone_htod(&h.n_chunks_item)?,
-                chunked_ssm,
-                conv_ptrs: s.clone_htod(&h.conv_ptrs)?,
-                ssm_ptrs: s.clone_htod(&h.ssm_ptrs)?,
-                slots: s.clone_htod(&h.slots)?,
-                btables: s.clone_htod(&h.btables)?,
-                seq_lens: s.clone_htod(&h.seq_lens)?,
-                max_blocks,
-                ids: s.clone_htod(&h.ids)?,
-                start_pos: starts.clone(),
-                lens: lens.clone(),
-                tables: tables.clone(),
-            })
-        };
-        let gkey = (all_decode && nh_graph_enabled() && !nh_profile() && !chunked_ssm).then_some((n_items, max_blocks));
-        let mut dg: Option<Box<DecGraph>> = None;
-        let mut x_eager: Option<CudaSlice<f32>> = None;
-        match gkey {
-            None => {
-                let b = mk(&host)?;
-                x_eager = Some(self.run_layers(&b)?);
-            }
-            Some(key) => {
-                let slot = self.dec_graphs.borrow_mut().remove(&key);
-                match slot {
-                    Some(GraphSlot::Captured(mut d)) => {
-                        let h = &host;
-                        s.memcpy_htod(&h.item_start, &mut d.batch.item_start)?;
-                        s.memcpy_htod(&h.item_len, &mut d.batch.item_len)?;
-                        s.memcpy_htod(&h.ch_item, &mut d.batch.chunk_item)?;
-                        s.memcpy_htod(&h.ch_t0, &mut d.batch.chunk_t0)?;
-                        s.memcpy_htod(&h.ch_row0, &mut d.batch.chunk_row0)?;
-                        s.memcpy_htod(&h.ch_len, &mut d.batch.chunk_len)?;
-                        s.memcpy_htod(&h.first_chunk, &mut d.batch.item_first_chunk)?;
-                        s.memcpy_htod(&h.n_chunks_item, &mut d.batch.item_n_chunks)?;
-                        s.memcpy_htod(&h.conv_ptrs, &mut d.batch.conv_ptrs)?;
-                        s.memcpy_htod(&h.ssm_ptrs, &mut d.batch.ssm_ptrs)?;
-                        s.memcpy_htod(&h.slots, &mut d.batch.slots)?;
-                        s.memcpy_htod(&h.btables, &mut d.batch.btables)?;
-                        s.memcpy_htod(&h.seq_lens, &mut d.batch.seq_lens)?;
-                        s.memcpy_htod(&h.ids, &mut d.batch.ids)?;
-                        s.context().bind_to_thread()?;
-                        d.graph.0.launch()?;
-                        dg = Some(d);
-                    }
-                    Some(GraphSlot::Warmed) => {
-                        let b = mk(&host)?;
-                        s.synchronize()?;
-                        s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
-                        let rec = self.run_layers(&b);
-                        let cap = s.end_capture(sys::CUgraphInstantiate_flags(0));
-                        match (rec, cap) {
-                            (Ok(xg), Ok(Some(gr))) => {
-                                s.context().bind_to_thread()?;
-                                gr.launch()?;
-                                dg = Some(Box::new(DecGraph { batch: b, x: xg, graph: SendGraph(gr) }));
-                            }
-                            (r, c) => {
-                                tracing::warn!(
-                                    "Nemotron-H decode graph ({}, {}) disabled: {:?} / {:?}",
-                                    key.0,
-                                    key.1,
-                                    r.as_ref().err(),
-                                    c.err()
-                                );
-                                if let Ok(xg) = r {
-                                    self.give(xg);
-                                }
-                                self.dec_graphs.borrow_mut().insert(key, GraphSlot::Disabled);
-                                x_eager = Some(self.run_layers(&b)?);
-                            }
-                        }
-                    }
-                    other => {
-                        let b = mk(&host)?;
-                        x_eager = Some(self.run_layers(&b)?);
-                        self.dec_graphs.borrow_mut().insert(key, other.unwrap_or(GraphSlot::Warmed));
-                    }
-                }
-            }
-        }
-        let x: &CudaSlice<f32> = match (&dg, &x_eager) {
-            (Some(d), _) => &d.x,
-            (_, Some(x)) => x,
-            _ => unreachable!("decode produced no hidden state"),
-        };
+        let chunked_ssm = items.iter().any(|it| it.tokens.len() > seq_ssm_max());
+
         let mut sel = Vec::new();
         let mut sel_greedy = Vec::new();
         let mut row0 = 0usize;
@@ -2138,23 +2719,199 @@ impl NemotronHBackend {
             counts.push(c);
             row0 += n;
         }
-        let mut out = Vec::with_capacity(items.len());
-        if sel.is_empty() {
-            s.synchronize()?;
-            out.resize(items.len(), vec![]);
-        } else {
-            let mut rows = self.lm_rows(x, &sel, &sel_greedy)?.into_iter();
-            for c in counts {
-                out.push(rows.by_ref().take(c).collect());
+
+        let world = self.tp.world();
+        let ar_bytes_ok =
+            world == 1 || (self.tp.events.spin_enabled() && m * self.cfg.hidden < TpEventBarrier::seg_min());
+        let gkey = (all_decode && nh_graph_enabled() && !nh_profile() && !chunked_ssm && ar_bytes_ok)
+            .then_some((n_items, max_blocks));
+        let gaction = gkey.and_then(|key| match self.dec_graph_states.get(&key).copied() {
+            None => Some((key, GraphAction::Warm)),
+            Some(TpGraphState::Warmed) => Some((key, GraphAction::Capture)),
+            Some(TpGraphState::Captured) => Some((key, GraphAction::Replay)),
+            Some(TpGraphState::Disabled) => None,
+        });
+
+        let events = &*self.tp.events;
+        let barrier = std::sync::Barrier::new(world);
+        let all_cap_ok = std::sync::atomic::AtomicBool::new(true);
+        let ar_cells = &self.ar_cells;
+        let ranks_view = DisjointMut::new(&mut self.ranks);
+        let sel_ref = &sel;
+        let sel_greedy_ref = &sel_greedy;
+        let counts_ref = &counts;
+        let starts_ref = &starts;
+        let lens_ref = &lens;
+        let tables_ref = &tables;
+
+        let rank_outs = self.tp.parallel_for(|gi| -> Result<Vec<Vec<StepLogits>>> {
+            let r = unsafe { ranks_view.get(gi) };
+            let host = r.build_host_tables(items, max_blocks)?;
+            let n_chunks = host.ch_item.len();
+            if chunked_ssm {
+                let need_s = n_chunks * r.shard.ssm_floats(&r.cfg);
+                if r.ssd_s.borrow().len() < need_s {
+                    *r.ssd_s.borrow_mut() = r.s.alloc_zeros::<f32>(need_s)?;
+                    *r.ssd_d.borrow_mut() = r.s.alloc_zeros::<f32>(n_chunks * r.shard.m_heads)?;
+                }
+            }
+            let s = &r.s;
+            let mk = |h: &HostTables| -> Result<Batch> {
+                Ok(Batch {
+                    m,
+                    n_items,
+                    all_decode,
+                    item_start: s.clone_htod(&h.item_start)?,
+                    item_len: s.clone_htod(&h.item_len)?,
+                    n_chunks,
+                    chunk_item: s.clone_htod(&h.ch_item)?,
+                    chunk_t0: s.clone_htod(&h.ch_t0)?,
+                    chunk_row0: s.clone_htod(&h.ch_row0)?,
+                    chunk_len: s.clone_htod(&h.ch_len)?,
+                    item_first_chunk: s.clone_htod(&h.first_chunk)?,
+                    item_n_chunks: s.clone_htod(&h.n_chunks_item)?,
+                    chunked_ssm,
+                    conv_ptrs: s.clone_htod(&h.conv_ptrs)?,
+                    ssm_ptrs: s.clone_htod(&h.ssm_ptrs)?,
+                    slots: s.clone_htod(&h.slots)?,
+                    btables: s.clone_htod(&h.btables)?,
+                    seq_lens: s.clone_htod(&h.seq_lens)?,
+                    max_blocks,
+                    ids: s.clone_htod(&h.ids)?,
+                    start_pos: starts_ref.clone(),
+                    lens: lens_ref.clone(),
+                    tables: tables_ref.clone(),
+                })
+            };
+
+            let mut dg: Option<DecGraph> = None;
+            let mut x_eager: Option<CudaSlice<f32>> = None;
+            match gaction {
+                None | Some((_, GraphAction::Warm)) => {
+                    let b = mk(&host)?;
+                    x_eager = Some(r.run_layers(&b, ar_cells, events, &barrier, false)?);
+                }
+                Some((key, GraphAction::Replay)) => {
+                    let mut d = r
+                        .dec_graphs
+                        .borrow_mut()
+                        .remove(&key)
+                        .with_context(|| format!("missing captured graph {key:?} on rank {gi}"))?;
+                    let h = &host;
+                    ensure!(d.batch.item_start.len() == h.item_start.len(), "graph item_start len mismatch");
+                    ensure!(d.batch.chunk_item.len() == h.ch_item.len(), "graph chunk_item len mismatch");
+                    ensure!(d.batch.conv_ptrs.len() == h.conv_ptrs.len(), "graph conv_ptrs len mismatch");
+                    ensure!(d.batch.slots.len() == h.slots.len(), "graph slots len mismatch");
+                    ensure!(d.batch.btables.len() == h.btables.len(), "graph btables len mismatch");
+                    s.memcpy_htod(&h.item_start, &mut d.batch.item_start)?;
+                    s.memcpy_htod(&h.item_len, &mut d.batch.item_len)?;
+                    s.memcpy_htod(&h.ch_item, &mut d.batch.chunk_item)?;
+                    s.memcpy_htod(&h.ch_t0, &mut d.batch.chunk_t0)?;
+                    s.memcpy_htod(&h.ch_row0, &mut d.batch.chunk_row0)?;
+                    s.memcpy_htod(&h.ch_len, &mut d.batch.chunk_len)?;
+                    s.memcpy_htod(&h.first_chunk, &mut d.batch.item_first_chunk)?;
+                    s.memcpy_htod(&h.n_chunks_item, &mut d.batch.item_n_chunks)?;
+                    s.memcpy_htod(&h.conv_ptrs, &mut d.batch.conv_ptrs)?;
+                    s.memcpy_htod(&h.ssm_ptrs, &mut d.batch.ssm_ptrs)?;
+                    s.memcpy_htod(&h.slots, &mut d.batch.slots)?;
+                    s.memcpy_htod(&h.btables, &mut d.batch.btables)?;
+                    s.memcpy_htod(&h.seq_lens, &mut d.batch.seq_lens)?;
+                    s.memcpy_htod(&h.ids, &mut d.batch.ids)?;
+                    s.context().bind_to_thread()?;
+                    d.graph.0.launch()?;
+                    dg = Some(d);
+                }
+                Some((key, GraphAction::Capture)) => {
+                    let b = mk(&host)?;
+                    s.synchronize()?;
+                    let cap_res = (|| -> Result<(CudaSlice<f32>, CudaGraph)> {
+                        s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+                        let rec = r.run_layers(&b, ar_cells, events, &barrier, true);
+                        let cap = s.end_capture(sys::CUgraphInstantiate_flags(0));
+                        match (rec, cap) {
+                            (Ok(xg), Ok(Some(gr))) => Ok((xg, gr)),
+                            (rec, cap) => {
+                                let err = rec.as_ref().err().map(|e| format!("{e:#}"));
+                                if let Ok(xg) = rec {
+                                    r.give(xg);
+                                }
+                                bail!("capture failed: {:?} / {:?}", err, cap.err())
+                            }
+                        }
+                    })();
+                    let ok = cap_res.is_ok();
+                    if !ok {
+                        tracing::warn!(
+                            rank = gi,
+                            "Nemotron-H decode graph ({}, {}) disabled: {:?}",
+                            key.0,
+                            key.1,
+                            cap_res.as_ref().err()
+                        );
+                    }
+                    all_cap_ok.fetch_and(ok, std::sync::atomic::Ordering::Relaxed);
+                    // Wait until every rank finishes `end_capture` before anyone launches the graph or falls back.
+                    barrier.wait();
+                    if all_cap_ok.load(std::sync::atomic::Ordering::Relaxed) {
+                        let (xg, gr) = cap_res.unwrap();
+                        s.context().bind_to_thread()?;
+                        gr.launch()?;
+                        dg = Some(DecGraph { batch: b, x: xg, graph: SendGraph(gr) });
+                    } else {
+                        if let Ok((xg, _)) = cap_res {
+                            r.give(xg);
+                        }
+                        x_eager = Some(r.run_layers(&b, ar_cells, events, &barrier, false)?);
+                    }
+                }
+            }
+
+            let mut out = Vec::new();
+            if gi == 0 {
+                let x: &CudaSlice<f32> = match (&dg, &x_eager) {
+                    (Some(d), _) => &d.x,
+                    (_, Some(x)) => x,
+                    _ => unreachable!("decode produced no hidden state"),
+                };
+                if sel_ref.is_empty() {
+                    s.synchronize()?;
+                    out.resize(items.len(), vec![]);
+                } else {
+                    let mut rows = r.lm_rows(x, sel_ref, sel_greedy_ref)?.into_iter();
+                    out.reserve(items.len());
+                    for &c in counts_ref {
+                        out.push(rows.by_ref().take(c).collect());
+                    }
+                }
+            } else {
+                s.synchronize()?;
+            }
+            if let (Some(d), Some((key, _))) = (dg, gaction) {
+                r.dec_graphs.borrow_mut().insert(key, d);
+            }
+            if let Some(x) = x_eager {
+                r.give(x);
+            }
+            Ok(out)
+        })?;
+
+        if let Some((key, action)) = gaction {
+            match action {
+                GraphAction::Warm => {
+                    self.dec_graph_states.insert(key, TpGraphState::Warmed);
+                }
+                GraphAction::Capture => {
+                    let st = if all_cap_ok.load(std::sync::atomic::Ordering::Relaxed) {
+                        TpGraphState::Captured
+                    } else {
+                        TpGraphState::Disabled
+                    };
+                    self.dec_graph_states.insert(key, st);
+                }
+                GraphAction::Replay => {}
             }
         }
-        if let (Some(d), Some(key)) = (dg, gkey) {
-            self.dec_graphs.borrow_mut().insert(key, GraphSlot::Captured(d));
-        }
-        if let Some(x) = x_eager {
-            self.give(x);
-        }
-        Ok(out)
+        Ok(rank_outs.into_iter().next().unwrap_or_default())
     }
 
     fn split_item(&self, it: &ForwardItem) -> Vec<ForwardItem> {
@@ -2179,10 +2936,9 @@ impl NemotronHBackend {
 
 impl Backend for NemotronHBackend {
     fn info(&self) -> BackendInfo {
-        let pool = self.kv_pool.borrow();
         BackendInfo {
-            num_kv_blocks: pool.num_blocks,
-            block_size: pool.block_size,
+            num_kv_blocks: self.num_kv_blocks,
+            block_size: self.kv_block_size,
             vocab: self.cfg.vocab,
             max_context: self.cfg.max_context,
         }
@@ -2244,10 +3000,7 @@ impl Backend for NemotronHBackend {
     }
 
     fn release(&mut self, seq: SeqId) {
-        if let Some(st) = self.states.remove(&seq) {
-            self.free_slabs.push(st.slab);
-        }
-        self.pending.remove(&seq);
+        self.remove_seq_state(seq);
     }
 }
 
@@ -2297,34 +3050,49 @@ impl NemotronHBackend {
             .collect())
     }
 
-    /// Roll the recurrent state back after speculative rejection: restore the pre-verify snapshot and
-    /// replay the accepted prefix. (K/V rows past `new_computed_len` are overwritten later.)
+    /// Roll the recurrent state back across all ranks after speculative rejection: restore the
+    /// pre-verify snapshot and replay the accepted prefix. (K/V rows past `new_computed_len` are
+    /// overwritten later.)
     fn truncate(&mut self, seq: SeqId, new_computed_len: usize) {
-        let Some(p) = self.pending.remove(&seq) else { return };
+        let Some(p) = self.pending_meta.remove(&seq) else {
+            for r in &mut self.ranks {
+                r.snaps.remove(&seq);
+            }
+            return;
+        };
         let full_end = p.start_pos + p.tokens.len();
         if new_computed_len >= full_end {
-            return;
-        }
-        let n_keep = new_computed_len.saturating_sub(p.start_pos);
-        let restored = match self.states.get_mut(&seq) {
-            Some(st) => match self.s.memcpy_dtod(&p.snap, &mut st.slab) {
-                Ok(()) => {
-                    st.len = p.start_pos;
-                    true
-                }
-                Err(e) => {
-                    tracing::warn!(seq, "Nemotron-H snapshot restore failed: {e:#}");
-                    false
-                }
-            },
-            None => false,
-        };
-        if !restored {
-            if let Some(st) = self.states.remove(&seq) {
-                self.free_slabs.push(st.slab);
+            for r in &mut self.ranks {
+                r.snaps.remove(&seq);
             }
             return;
         }
+        let n_keep = new_computed_len.saturating_sub(p.start_pos);
+        let mut restored = true;
+        for (gi, r) in self.ranks.iter_mut().enumerate() {
+            let Some(snap) = r.snaps.remove(&seq) else {
+                restored = false;
+                continue;
+            };
+            if self.tp.ctxs[gi].bind_to_thread().is_err() {
+                restored = false;
+                continue;
+            }
+            match r.slabs.get_mut(&seq) {
+                Some(slab) => {
+                    if let Err(e) = r.s.memcpy_dtod(&snap, slab) {
+                        tracing::warn!(seq, rank = gi, "Nemotron-H snapshot restore failed: {e:#}");
+                        restored = false;
+                    }
+                }
+                None => restored = false,
+            }
+        }
+        if !restored {
+            self.remove_seq_state(seq);
+            return;
+        }
+        self.seq_len.insert(seq, p.start_pos);
         if n_keep > 0 {
             let it = ForwardItem {
                 seq,
@@ -2492,6 +3260,7 @@ mod tests {
         drop(g);
         let opts = NhLoadOpts {
             ordinal: 0,
+            ordinals: vec![0],
             cc: ComputeCap::new(8, 0),
             kv_bytes_budget: 0,
             kv_cache_dtype: "f16".into(),
@@ -2499,6 +3268,7 @@ mod tests {
             max_context: 64,
             max_rows: 12,
             max_seqs: 4,
+            allreduce_strategy: String::new(),
         };
         let mut gpu = NemotronHBackend::load_gguf(&path, cfg, opts).unwrap();
         let bt: Vec<u32> = (0..8).collect();
@@ -2548,6 +3318,246 @@ mod tests {
         let o = gpu.forward(&[item(seq, vec![2], pos), item(2, vec![1, 2, 3, 4], 0)]).unwrap();
         agree(&c1[0], &o[0], "mixed batch decode row");
         agree(c2.last().unwrap(), &o[1], "mixed batch prefill row");
+        gpu.release(seq);
+        gpu.release(2);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn cascade3_cfg() -> NhConfig {
+        let mut kinds = Vec::with_capacity(52);
+        kinds.extend(std::iter::repeat_n(NhKind::Mamba, 23));
+        kinds.extend(std::iter::repeat_n(NhKind::Moe, 23));
+        kinds.extend(std::iter::repeat_n(NhKind::Attn, 6));
+        NhConfig {
+            hidden: 2688,
+            kinds,
+            vocab: 131_072,
+            eps: 1e-5,
+            max_context: 1_048_576,
+            m_heads: 64,
+            m_head_dim: 64,
+            n_state: 128,
+            groups: 8,
+            conv_k: 4,
+            n_q: 32,
+            n_kv: 2,
+            attn_hd: 128,
+            n_exp: 128,
+            top_k: 6,
+            moe_ff: 1856,
+            shared_ff: 3712,
+            mlp_ff: 0,
+            route_scale: 2.5,
+            route_norm: true,
+        }
+    }
+
+    #[test]
+    fn tp_shard_math_cascade3_tp2_tp4_and_validation() {
+        let cfg = cascade3_cfg();
+        cfg.validate().unwrap();
+
+        // TP2: exact even split across every layer kind, no KV replication.
+        let s0 = NhShard::new(&cfg, 0, 2).unwrap();
+        let s1 = NhShard::new(&cfg, 1, 2).unwrap();
+        assert_eq!((s0.m_heads, s1.m_heads), (32, 32));
+        assert_eq!((s0.groups, s1.groups), (4, 4));
+        assert_eq!((s0.d_inner, s1.d_inner), (2048, 2048));
+        assert_eq!((s0.bc_dim, s1.bc_dim), (512, 512));
+        assert_eq!((s0.conv_dim, s1.conv_dim), (3072, 3072));
+        assert_eq!((s0.proj_dim, s1.proj_dim), (5152, 5152));
+        assert_eq!((s0.n_q, s1.n_q), (16, 16));
+        assert_eq!((s0.n_kv, s1.n_kv), (1, 1));
+        assert_eq!((s0.kv_head_start, s1.kv_head_start), (0, 1));
+        assert!(!s0.kv_replicated && !s1.kv_replicated);
+        assert_eq!((s0.exp_start, s0.local_exp), (0, 64));
+        assert_eq!((s1.exp_start, s1.local_exp), (64, 64));
+        assert_eq!((s0.shared_ff_start, s0.shared_ff), (0, 1856));
+        assert_eq!((s1.shared_ff_start, s1.shared_ff), (1856, 1856));
+        assert_eq!(s0.state_floats(&cfg) + s1.state_floats(&cfg), cfg.state_floats());
+        // All Q8_0 sharded inner/outer dims stay 32-aligned for fast fragment & byte-sliced loads.
+        assert!(s0.d_inner % 32 == 0 && s0.proj_dim % 32 == 0 && s0.q_dim % 32 == 0);
+        assert!(s0.kv_dim % 32 == 0 && s0.shared_ff % 32 == 0 && cfg.moe_ff % 32 == 0);
+
+        // TP2 Mamba row ranges cover [0..proj_dim) disjointly across ranks 0 and 1.
+        let mut covered_in = vec![false; cfg.proj_dim()];
+        for sh in [&s0, &s1] {
+            for (a, b) in sh.mamba_in_proj_ranges(&cfg) {
+                for slot in &mut covered_in[a..b] {
+                    assert!(!*slot, "overlapping in_proj range");
+                    *slot = true;
+                }
+            }
+        }
+        assert!(covered_in.iter().all(|&x| x), "in_proj range gap");
+
+        let mut covered_conv = vec![false; cfg.conv_dim()];
+        for sh in [&s0, &s1] {
+            for (a, b) in sh.mamba_conv_ranges(&cfg) {
+                for slot in &mut covered_conv[a..b] {
+                    assert!(!*slot, "overlapping conv range");
+                    *slot = true;
+                }
+            }
+        }
+        assert!(covered_conv.iter().all(|&x| x), "conv range gap");
+
+        // TP4: n_kv=2 replicates each KV head across 2 ranks cleanly.
+        let q4: Vec<NhShard> = (0..4).map(|r| NhShard::new(&cfg, r, 4).unwrap()).collect();
+        assert!(q4.iter().all(|s| s.n_q == 8 && s.n_kv == 1 && s.kv_replicated));
+        assert_eq!(q4.iter().map(|s| s.kv_head_start).collect::<Vec<_>>(), vec![0, 0, 1, 1]);
+        assert_eq!(q4.iter().map(|s| s.exp_start).collect::<Vec<_>>(), vec![0, 32, 64, 96]);
+
+        // Odd shared_ff falls back to rank 0 only (exact sum after all-reduce).
+        let mut odd = cfg.clone();
+        odd.shared_ff = 3713;
+        let o0 = NhShard::new(&odd, 0, 2).unwrap();
+        let o1 = NhShard::new(&odd, 1, 2).unwrap();
+        assert_eq!((o0.shared_ff, o1.shared_ff), (3713, 0));
+
+        // Dense MLP sharding + invalid divisibility errors.
+        let mut mlp = cfg.clone();
+        mlp.kinds = vec![NhKind::Mlp];
+        mlp.mlp_ff = 4096;
+        assert_eq!(NhShard::new(&mlp, 1, 2).unwrap().mlp_ff_start, 2048);
+        mlp.mlp_ff = 4095;
+        assert!(NhShard::new(&mlp, 0, 2).is_err());
+        assert!(NhShard::new(&cfg, 0, 3).is_err());
+        assert!(NhShard::new(&cfg, 2, 2).is_err());
+        assert!(NhShard::new(&cfg, 0, 0).is_err());
+    }
+
+    #[test]
+    fn slice_rows_and_cols_match_reference_matmul() {
+        let (n_out, n_in) = (6usize, 64usize);
+        let w_f32: Vec<f32> = (0..n_out * n_in).map(|i| ((i * 73 % 97) as f32 - 48.0) * 0.02).collect();
+        let x: Vec<f32> = (0..n_in).map(|i| ((i * 29 % 53) as f32 - 26.0) * 0.05).collect();
+
+        // F32 exact check.
+        let raw_f32 = Raw2D {
+            ty: GgmlType::F32,
+            bytes: Cow::Owned(w_f32.iter().flat_map(|v| v.to_le_bytes()).collect()),
+            n_in,
+            n_out,
+        };
+        let rs = slice_rows(&raw_f32, &[(1, 3), (4, 6)]).unwrap();
+        assert_eq!((rs.n_out, rs.n_in), (4, n_in));
+        let c0 = slice_cols(&raw_f32, 0, 32).unwrap();
+        let c1 = slice_cols(&raw_f32, 32, 64).unwrap();
+        for r in 0..n_out {
+            let full_dot: f32 = (0..n_in).map(|k| w_f32[r * n_in + k] * x[k]).sum();
+            let mut sum = 0.0f32;
+            for (c, off) in [(&c0, 0usize), (&c1, 32usize)] {
+                let row = &c.bytes[r * 32 * 4..(r + 1) * 32 * 4];
+                for k in 0..32 {
+                    let v = f32::from_le_bytes(row[k * 4..k * 4 + 4].try_into().unwrap());
+                    sum += v * x[off + k];
+                }
+            }
+            assert!((full_dot - sum).abs() < 1e-5, "f32 row {r}: {full_dot} vs {sum}");
+        }
+
+        // Q8_0 block-aligned column slice must be byte-exact with zero re-quantization.
+        let mut q8_bytes = Vec::new();
+        ops::quantize_q8_0(&w_f32, &mut q8_bytes);
+        let raw_q8 = Raw2D { ty: GgmlType::Q8_0, bytes: Cow::Owned(q8_bytes.clone()), n_in, n_out };
+        let q0 = slice_cols(&raw_q8, 0, 32).unwrap();
+        let q1 = slice_cols(&raw_q8, 32, 64).unwrap();
+        assert_eq!((q0.ty, q1.ty), (GgmlType::Q8_0, GgmlType::Q8_0));
+        for r in 0..n_out {
+            let mut rebuilt = Vec::with_capacity(68);
+            rebuilt.extend_from_slice(&q0.bytes[r * 34..(r + 1) * 34]);
+            rebuilt.extend_from_slice(&q1.bytes[r * 34..(r + 1) * 34]);
+            assert_eq!(&rebuilt[..], &q8_bytes[r * 68..(r + 1) * 68]);
+        }
+
+        // Unaligned Q8_0 column slice falls back to exact F32 dequantized slice.
+        let qu = slice_cols(&raw_q8, 16, 48).unwrap();
+        assert_eq!((qu.ty, qu.n_in, qu.n_out), (GgmlType::F32, 32, n_out));
+        let mut row0 = vec![0.0f32; n_in];
+        ops::dequant_gguf_row(GgmlType::Q8_0, &q8_bytes[..68], &mut row0).unwrap();
+        for k in 0..32 {
+            let got = f32::from_le_bytes(qu.bytes[k * 4..k * 4 + 4].try_into().unwrap());
+            assert_eq!(got, row0[16 + k]);
+        }
+    }
+
+    /// Two-rank TP parity vs the f32 oracle (uses GPUs `[0, 1]` when >= 2 GPUs exist, else co-locates
+    /// two ranks on GPU 0 via separate streams). Skips when no NVIDIA driver is present.
+    #[test]
+    fn cuda_tp2_matches_reference_prefill_decode_verify_truncate() {
+        if !crate::driver_present() {
+            eprintln!("skip cuda_tp2_matches_reference_prefill_decode_verify_truncate: no NVIDIA driver on this host");
+            return;
+        }
+        let n_dev = cudarc::driver::result::device::get_count().unwrap_or(0);
+        let ordinals = if n_dev >= 2 { vec![0, 1] } else { vec![0, 0] };
+        std::env::set_var("TLLM_NH_CHUNK", "8");
+        std::env::set_var("TLLM_NH_SEQ_SSM_MAX", "4");
+        let path = build_synthetic_nemotron_h_gguf("cuda-nh-tp2-parity");
+        let oracle = NemotronHRef::load(&path).unwrap();
+        let g = Gguf::open(&path).unwrap();
+        let cfg = NhConfig::from_gguf(&g).unwrap();
+        drop(g);
+        let opts = NhLoadOpts {
+            ordinal: ordinals[0],
+            ordinals,
+            cc: ComputeCap::new(8, 0),
+            kv_bytes_budget: 0,
+            kv_cache_dtype: "f16".into(),
+            kv_block_size: 8,
+            max_context: 64,
+            max_rows: 12,
+            max_seqs: 4,
+            allreduce_strategy: String::new(),
+        };
+        let mut gpu = NemotronHBackend::load_gguf(&path, cfg, opts).unwrap();
+        assert_eq!(gpu.world(), 2);
+        let bt: Vec<u32> = (0..8).collect();
+        let item = |seq: u64, tokens: Vec<u32>, start_pos: usize| ForwardItem {
+            seq,
+            tokens,
+            start_pos,
+            block_table: bt.clone(),
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        let mut st = oracle.new_state();
+        let seq = 1u64;
+        let prompt: Vec<u32> = (0..20u32).map(|i| (i * 7 + 1) % 31 + 1).collect();
+        let c = oracle.forward(&mut st, &prompt);
+        let o = gpu.forward(&[item(seq, prompt.clone(), 0)]).unwrap();
+        agree(c.last().unwrap(), &o[0], "tp2 prefill");
+        let mut pos = prompt.len();
+        for tok in [6u32, 8, 10, 9, 11, 3] {
+            let c = oracle.forward(&mut st, &[tok]);
+            let o = gpu.forward(&[item(seq, vec![tok], pos)]).unwrap();
+            agree(&c[0], &o[0], &format!("tp2 decode pos {pos}"));
+            pos += 1;
+        }
+        let snap = st.clone();
+        let c_ver = oracle.forward(&mut st, &[5, 7, 9]);
+        let g_ver = gpu.verify_draft(seq, pos, &[5, 7, 9], &bt).unwrap();
+        assert_eq!(g_ver.len(), 3);
+        for i in 0..3 {
+            agree(&c_ver[i], &g_ver[i], &format!("tp2 verify row {i}"));
+        }
+        st = snap;
+        let _ = oracle.forward(&mut st, &[5]);
+        pos += 1;
+        gpu.truncate_seq(seq, pos);
+        for tok in [4u32, 12, 13] {
+            let c = oracle.forward(&mut st, &[tok]);
+            let o = gpu.forward(&[item(seq, vec![tok], pos)]).unwrap();
+            agree(&c[0], &o[0], &format!("tp2 decode after truncate pos {pos}"));
+            pos += 1;
+        }
+        let mut st2 = oracle.new_state();
+        let c1 = oracle.forward(&mut st, &[2]);
+        let c2 = oracle.forward(&mut st2, &[1, 2, 3, 4]);
+        let o = gpu.forward(&[item(seq, vec![2], pos), item(2, vec![1, 2, 3, 4], 0)]).unwrap();
+        agree(&c1[0], &o[0], "tp2 mixed batch decode row");
+        agree(c2.last().unwrap(), &o[1], "tp2 mixed batch prefill row");
         gpu.release(seq);
         gpu.release(2);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

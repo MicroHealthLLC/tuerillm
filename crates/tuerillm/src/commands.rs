@@ -1095,11 +1095,21 @@ fn hf_chat_runtime(c: &Config, m: &ModelEntry, dir: &Path, gpus_all: &[GpuInfo])
         (Box::new(be), 0)
     } else {
         let cfg = tllm_cuda::nemotron_h::NhConfig::from_hf_json(&cfg_json)?;
+        let par = if m.parallel.is_empty() { c.engine.parallel.as_str() } else { m.parallel.as_str() };
+        let par_lc = par.trim().to_ascii_lowercase();
+        let tp_req = par_lc.strip_prefix("tp").or_else(|| par_lc.strip_prefix("ep"));
+        let ordinals: Vec<usize> = if sel.len() > 1 && tp_req.is_some() {
+            let want = tp_req.and_then(|s| s.parse::<usize>().ok()).unwrap_or(sel.len()).max(1);
+            sel.iter().take(want).map(|g| g.ordinal as usize).collect()
+        } else {
+            vec![ordinal]
+        };
         let be = tllm_cuda::nemotron_h::NemotronHBackend::load_hf(
             dir,
             cfg,
             tllm_cuda::nemotron_h::NhLoadOpts {
                 ordinal,
+                ordinals,
                 cc,
                 kv_bytes_budget: 0,
                 kv_cache_dtype,
@@ -1107,10 +1117,11 @@ fn hf_chat_runtime(c: &Config, m: &ModelEntry, dir: &Path, gpus_all: &[GpuInfo])
                 max_context: context,
                 max_rows,
                 max_seqs: tllm_cuda::nemotron_h::default_max_seqs(),
+                allreduce_strategy: c.engine.allreduce_strategy.clone(),
             },
         )
         .with_context(|| format!("load Nemotron-H safetensors model {}", m.name))?;
-        tracing::info!("{}: loaded Nemotron-H from safetensors {}", m.name, dir.display());
+        tracing::info!("{}: loaded Nemotron-H TP{} from safetensors {}", m.name, be.world(), dir.display());
         (Box::new(be), 0)
     };
     let replica = spawn(
