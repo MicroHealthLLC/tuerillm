@@ -1635,26 +1635,71 @@ pub fn list(explicit: Option<&Path>, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Delete a downloaded model and forget it: `model` is a configured name (e.g. `inkling-2-mini`)
-/// or a source (`repo[:quant]`). Its `[[models]]` entries are removed from the config file too,
-/// so it no longer shows up in the model pickers.
+/// Delete a downloaded model and forget it. `model` may be a configured name (`inkling-2-mini`),
+/// a curated desktop id or alias (`inkling`, `dory2`), or a source (`owner/repo[:quant]`). The
+/// files are deleted and its `[[models]]` entries are removed from the config file, so it no
+/// longer shows up in the model pickers.
 pub fn rm(explicit: Option<&Path>, model: &str) -> Result<()> {
     let loaded = Config::load(explicit)?;
     let c = loaded.config;
-    let source = c.models.iter().find(|m| m.name == model).map_or_else(|| model.to_owned(), |m| m.source.clone());
-    let freed = match hub(&c, true)?.remove(&ModelRef::parse(&source)?) {
-        Ok(n) => Some(n),
-        Err(tllm_hub::HubError::NotFound(_)) => None,
-        Err(e) => return Err(e.into()),
-    };
-    let forgotten = match &loaded.file {
-        Some(f) => forget_configured(f, model, &source)?,
-        None => 0,
-    };
-    match (freed, forgotten) {
-        (None, 0) => bail!("{model} is neither downloaded nor configured"),
-        (Some(n), _) => println!("freed {}", human(n)),
-        (None, _) => println!("{model} was not downloaded"),
+    let h = hub(&c, true)?;
+    let lc = model.to_ascii_lowercase();
+    let repo_of = |s: &str| s.split(':').next().unwrap_or(s).to_ascii_lowercase();
+    // Every source this name stands for.
+    let mut sources: Vec<String> =
+        c.models.iter().filter(|m| m.name.to_ascii_lowercase() == lc).map(|m| m.source.clone()).collect();
+    let curated = tllm_core::desktop::find_desktop_model(model);
+    if let Some(d) = curated {
+        let repos: Vec<String> = d.allowlisted_repos.iter().map(|r| r.to_ascii_lowercase()).collect();
+        for m in &c.models {
+            if repos.contains(&repo_of(&m.source)) {
+                sources.push(m.source.clone());
+            }
+        }
+        for l in h.list_local().unwrap_or_default() {
+            if repos.contains(&repo_of(&l.model_ref)) {
+                sources.push(format!("{}:{}", l.model_ref, l.quant));
+            }
+        }
+    }
+    if sources.is_empty() {
+        if ModelRef::parse(model).is_err() {
+            let names: Vec<&str> = c.models.iter().map(|m| m.name.as_str()).collect();
+            bail!(
+                "no model called {model:?}. Configured: {}. Use `tuerillm list` for downloaded models.",
+                if names.is_empty() { "none".to_owned() } else { names.join(", ") }
+            );
+        }
+        sources.push(model.to_owned());
+    }
+    sources.sort();
+    sources.dedup();
+    let mut freed_total = 0u64;
+    let mut any_files = false;
+    for src in &sources {
+        match ModelRef::parse(src).map_err(anyhow::Error::from).and_then(|r| h.remove(&r).map_err(Into::into)) {
+            Ok(n) => {
+                any_files = true;
+                freed_total += n;
+                println!("deleted {src} ({})", human(n));
+            }
+            Err(e)
+                if e.downcast_ref::<tllm_hub::HubError>()
+                    .is_some_and(|e| matches!(e, tllm_hub::HubError::NotFound(_))) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut forgotten = 0;
+    if let Some(f) = &loaded.file {
+        forgotten += forget_configured(f, model, &sources)?;
+    }
+    if !any_files && forgotten == 0 {
+        bail!("{model} is neither downloaded nor configured");
+    }
+    if any_files {
+        println!("freed {}", human(freed_total));
+    } else {
+        println!("{model} was not downloaded");
     }
     if forgotten > 0 {
         println!("removed {forgotten} config entr{} for {model}", if forgotten == 1 { "y" } else { "ies" });
@@ -1664,14 +1709,16 @@ pub fn rm(explicit: Option<&Path>, model: &str) -> Result<()> {
 
 /// Remove `[[models]]` entries named `name` or pointing at `source` from the config file itself
 /// (environment overrides are not written back). Returns how many were removed.
-fn forget_configured(file: &Path, name: &str, source: &str) -> Result<usize> {
+fn forget_configured(file: &Path, name: &str, sources: &[String]) -> Result<usize> {
     let Ok(text) = std::fs::read_to_string(file) else { return Ok(0) };
     let mut on_disk = Config::from_toml_str(&text)?;
     let before = on_disk.models.len();
+    let lc = name.to_ascii_lowercase();
     let repo = |s: &str| s.split(':').next().unwrap_or(s).to_owned();
-    on_disk
-        .models
-        .retain(|m| !(m.name == name || m.source == source || (!source.contains(':') && repo(&m.source) == source)));
+    on_disk.models.retain(|m| {
+        !(m.name.to_ascii_lowercase() == lc
+            || sources.iter().any(|src| m.source == *src || (!src.contains(':') && repo(&m.source) == *src)))
+    });
     let removed = before - on_disk.models.len();
     if removed > 0 {
         if !on_disk.models.iter().any(|m| m.default) {
