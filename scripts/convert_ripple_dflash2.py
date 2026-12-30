@@ -280,11 +280,14 @@ def self_test():
         out = os.path.join(d, "dflash.gguf")
         convert(d, out, "bf16")
         data = open(out, "rb").read()
-        assert data[:4] == b"GGUF" and struct.unpack("<I", data[4:8])[0] == 3
+        if data[:4] != b"GGUF" or struct.unpack("<I", data[4:8])[0] != 3:
+            raise AssertionError("unexpected GGUF magic or version")
         n_t, n_kv = struct.unpack("<QQ", data[8:24])
-        assert n_t == len(shapes) and n_kv == 22, (n_t, n_kv)
+        if n_t != len(shapes) or n_kv != 22:
+            raise AssertionError((n_t, n_kv))
         for needle in (b"dflash.target_layers", b"dflash.attention.rope_pattern", b"attn_conv_base", b"selector_successor.weight"):
-            assert needle in data, needle
+            if needle not in data:
+                raise AssertionError(needle)
         print("self-test ok")
 
 
