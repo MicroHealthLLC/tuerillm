@@ -34,6 +34,7 @@ use std::num::NonZeroU64;
 
 use anyhow::{bail, Context, Result};
 use bytemuck::{Pod, Zeroable};
+use tllm_core::device_sample::SampleCandidates;
 use tllm_core::kv::SeqId;
 
 use crate::backend::{GpuExpertBank, WgpuAccel};
@@ -41,6 +42,7 @@ use crate::cpu::{CpuGgufBackend, InkDesc, InkWRef};
 use crate::gpu_decode::{
     check_kquant_align, f32_buf, scratch_buf, staging_buf, CopyParams, Pipes, Rec, ScaleParams, PARAM_SLOT, PARAM_SLOTS,
 };
+use crate::gpu_sample::{GpuSampler, SampleReq};
 use crate::moe_shaders::{MoeCombineParams, MoePackJobsParams, MoeRouteParams, MulMatIdParams};
 use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, RmsNormParams, SituParams, GEMM_BM, GEMM_BN};
 
@@ -880,6 +882,11 @@ pub(crate) struct InklingGpuDecoder {
     chunk_cap: usize,
     wave_cap: usize,
     max_tokens: usize,
+    /// GPU reduction of the last logits row (greedy argmax / sampling candidates); `None` when the
+    /// vocabulary does not fit the sampler.
+    sampler: Option<GpuSampler>,
+    sample_req: Option<SampleReq>,
+    sample_out: Option<SampleCandidates>,
 }
 
 fn rd_buf(device: &wgpu::Device, label: &str, floats: usize) -> wgpu::Buffer {
@@ -1205,6 +1212,10 @@ impl InklingGpuDecoder {
             chunk_cap,
             wave_cap,
             max_tokens,
+            sampler: GpuSampler::supports(desc.vocab_unpadded, accel.max_single_buf)
+                .then(|| GpuSampler::new(device, desc.vocab_unpadded)),
+            sample_req: None,
+            sample_out: None,
             desc,
         })
     }
@@ -1212,6 +1223,34 @@ impl InklingGpuDecoder {
     /// Number of MoE layers whose non-resident experts run on the CPU.
     pub(crate) fn expert_arena_stats(&self) -> crate::gpu_decode::ExpertArenaStats {
         self.moe_cache.lock().map(|g| g.stats).unwrap_or_default()
+    }
+
+    /// Whether single-row decode steps can be reduced on the GPU.
+    pub(crate) fn can_sample(&self) -> bool {
+        self.sampler.is_some()
+    }
+
+    /// Ask the next single-row chunk to reduce its logits row on the GPU; [`Self::take_sample_result`]
+    /// returns the reduction (the row stays on the device for [`Self::read_logits_row`]).
+    pub(crate) fn set_sample_request(&mut self, req: Option<SampleReq>) {
+        self.sample_req = req;
+        self.sample_out = None;
+    }
+
+    pub(crate) fn take_sample_result(&mut self) -> Option<SampleCandidates> {
+        self.sample_req = None;
+        self.sample_out.take()
+    }
+
+    /// The last chunk's logits row (still on the device after a GPU-sampled step): the fallback for
+    /// requests whose candidates are not enough. `vocab_unpadded` wide, like the full path.
+    pub(crate) fn read_logits_row(&self, accel: &WgpuAccel) -> Result<Vec<f32>> {
+        let n = self.desc.vocab_unpadded;
+        let mut enc =
+            accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ink_logits_row") });
+        enc.copy_buffer_to_buffer(&self.s.logits, 0, &self.s.staging_logits, 0, (n * 4) as u64);
+        accel.queue.submit(Some(enc.finish()));
+        Ok(read_staging(&accel.device, &[(&self.s.staging_logits, n)])?.remove(0))
     }
 
     pub(crate) fn split_layers(&self) -> usize {
@@ -1350,6 +1389,8 @@ impl InklingGpuDecoder {
         per_token: bool,
     ) -> Result<(Vec<Vec<f32>>, usize)> {
         let n = tokens.len();
+        let sample_req =
+            if need_logits && !per_token && n == 1 && self.sampler.is_some() { self.sample_req.take() } else { None };
         let emb = inner.ink_begin_batch(seq, tokens, start_pos)?;
         self.ensure_scratch(accel, n)?;
         self.ensure_seq(accel, seq, start_pos + n)?;
@@ -1473,6 +1514,12 @@ impl InklingGpuDecoder {
                 (g.0, g.1, 1),
             )?;
         }
+        if let (Some(req), Some(sampler)) = (&sample_req, &self.sampler) {
+            let mut pass = enc
+                .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ink_sample"), timestamp_writes: None })
+                .forget_lifetime();
+            sampler.encode(device, queue, &mut pass, &s.logits, req);
+        }
         let kv_floats = consumed * self.dims.kv_sum2;
         let mut off = 0u64;
         for (slot, &d) in self.desc.slot_kv_dims.iter().enumerate() {
@@ -1482,10 +1529,20 @@ impl InklingGpuDecoder {
             enc.copy_buffer_to_buffer(&gs.v[slot], src, &s.staging_kv, off + bytes, bytes);
             off += 2 * bytes;
         }
+        let n_rows = if sample_req.is_some() { 0 } else { n_rows };
         if n_rows > 0 {
             enc.copy_buffer_to_buffer(&s.logits, 0, &s.staging_logits, 0, (n_rows * vocab * 4) as u64);
         }
+        if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
+            sampler.copy_out(&mut enc);
+        }
         queue.submit(Some(enc.finish()));
+        let (stx, srx) = std::sync::mpsc::channel();
+        if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
+            sampler.map_async(move |res| {
+                let _ = stx.send(res);
+            });
+        }
 
         let n_snaps = if per_token { consumed } else { 1 };
         let mut reads: Vec<(&wgpu::Buffer, usize)> =
@@ -1497,6 +1554,10 @@ impl InklingGpuDecoder {
         let kv_rows = res.next().unwrap();
         let conv_rows = res.next().unwrap();
         let logits = res.next();
+        if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
+            srx.recv().context("wgpu map channel closed")?.context("mapping sample record")?;
+            self.sample_out = Some(sampler.finish_read());
+        }
 
         inner.ink_store_kv(seq, start_pos, consumed, &kv_rows);
         for j in 0..n_snaps {

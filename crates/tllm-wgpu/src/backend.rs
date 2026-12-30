@@ -1268,8 +1268,34 @@ impl WgpuBackend {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*OFF.get_or_init(|| std::env::var("TLLM_WGPU_GPU_SAMPLE").is_ok_and(|v| v == "0"))
             && self.drafter.is_none()
-            && self.ink_decoder.is_none()
-            && self.decoder.as_ref().is_some_and(|d| d.can_sample())
+            && (self.decoder.as_ref().is_some_and(|d| d.can_sample())
+                || self.ink_decoder.as_ref().is_some_and(|d| d.can_sample()))
+    }
+
+    /// Arm the active resident graph to reduce its next single-row logits row on the GPU.
+    fn set_gpu_sample_request(&mut self, req: SampleReq) {
+        if let Some(d) = self.ink_decoder.as_mut() {
+            d.set_sample_request(Some(req));
+        } else if let Some(d) = self.decoder.as_mut() {
+            d.set_sample_request(Some(req));
+        }
+    }
+
+    fn take_gpu_sample_result(&mut self) -> Option<tllm_core::device_sample::SampleCandidates> {
+        if let Some(d) = self.ink_decoder.as_mut() {
+            d.take_sample_result()
+        } else {
+            self.decoder.as_mut().and_then(|d| d.take_sample_result())
+        }
+    }
+
+    /// The last GPU-sampled step's full logits row (fallback when the candidates are not enough).
+    fn read_gpu_logits_row(&self) -> Result<Vec<f32>> {
+        if let Some(d) = self.ink_decoder.as_ref() {
+            d.read_logits_row(&self.accel)
+        } else {
+            self.decoder.as_ref().context("GPU decoder vanished after sampling")?.read_logits_row(&self.accel)
+        }
     }
 
     /// Whether the Inkling-2 GPU-resident graph is active.
@@ -1441,7 +1467,8 @@ impl Backend for WgpuBackend {
                 && it.tokens.len() == 1
                 && it.need_logits
                 && it.embed_overrides.is_empty()
-                && self.decoder.as_ref().is_some_and(|d| d.can_continue(it.seq, it.start_pos));
+                && (self.ink_decoder.is_some()
+                    || self.decoder.as_ref().is_some_and(|d| d.can_continue(it.seq, it.start_pos)));
             if !eligible {
                 if let Some(row) = self.run_item(it, false)?.pop() {
                     out.push(StepOutput::Logits(StepLogits::Full(row)));
@@ -1452,11 +1479,9 @@ impl Backend for WgpuBackend {
                 (false, Some(d)) => SampleReq::sampled(d.inv_temperature(), d.seed),
                 _ => SampleReq::greedy(),
             };
-            if let Some(dec) = self.decoder.as_mut() {
-                dec.set_sample_request(Some(req));
-            }
+            self.set_gpu_sample_request(req);
             let rows = self.run_item(it, false);
-            let cands = self.decoder.as_mut().and_then(|d| d.take_sample_result());
+            let cands = self.take_gpu_sample_result();
             let mut rows = rows?;
             match cands {
                 Some(c) if greedy => {
@@ -1467,8 +1492,7 @@ impl Backend for WgpuBackend {
                     if plan(&c, &d).is_some() {
                         out.push(StepOutput::Candidates(Box::new(c)));
                     } else {
-                        let dec = self.decoder.as_ref().context("GPU decoder vanished after sampling")?;
-                        out.push(StepOutput::Logits(StepLogits::Full(dec.read_logits_row(&self.accel)?)));
+                        out.push(StepOutput::Logits(StepLogits::Full(self.read_gpu_logits_row()?)));
                     }
                 }
                 None => {
@@ -2099,6 +2123,86 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
+    /// A prompt much longer than one prefill chunk takes the chunked SSD scan on the GPU (the
+    /// per-token scan only serves short chunks and checkpointed verify); it must match the CPU.
+    #[test]
+    fn nemotron_h_long_prefill_matches_cpu_with_chunked_ssd_scan() {
+        if crate::device::probe_adapters().is_empty() {
+            return;
+        }
+        let path = crate::cpu::nemotron_h_test::build_synthetic_nemotron_h_gguf("gpu-long", false, false);
+        let budget =
+            TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        let mut cpu = CpuGgufBackend::load(&path, budget).unwrap();
+        let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+        assert!(gpu.decoder.is_some(), "nemotron_h must use the resident GPU graph");
+        let item = |tokens: Vec<u32>, start_pos: usize| ForwardItem {
+            seq: 1,
+            tokens,
+            start_pos,
+            block_table: vec![0],
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        for (n, label) in [(23usize, "below the chunked threshold"), (131, "one chunk + 3"), (300, "multi-chunk")] {
+            let prompt: Vec<u32> = (0..n as u32).map(|i| (i * 7 + 3) % 11 + 1).collect();
+            let c = cpu.forward(&[item(prompt.clone(), 0)]).unwrap();
+            let g = gpu.forward(&[item(prompt.clone(), 0)]).unwrap();
+            let scale = c[0].iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+            for (x, y) in c[0].iter().zip(&g[0]) {
+                assert!((x - y).abs() <= 3e-3 * scale, "{label} ({n} tokens): cpu={x} gpu={y}");
+            }
+            // The state carried out of the chunked scan keeps decoding right.
+            let c = cpu.forward(&[item(vec![5], n)]).unwrap();
+            let g = gpu.forward(&[item(vec![5], n)]).unwrap();
+            let scale = c[0].iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+            for (x, y) in c[0].iter().zip(&g[0]) {
+                assert!((x - y).abs() <= 3e-3 * scale, "{label} decode after {n}: cpu={x} gpu={y}");
+            }
+            cpu.free_seq(1);
+            gpu.free_seq(1);
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// Prefill throughput of a real Nemotron-H GGUF (`TLLM_BENCH_NEMH_GGUF`): `cargo test --release -p
+    /// tllm-wgpu bench_nemotron_prefill -- --ignored --nocapture`; set `TLLM_WGPU_SSD_CHUNK=0` for the
+    /// per-token scan.
+    #[test]
+    #[ignore]
+    fn bench_nemotron_prefill() {
+        let Some(path) = std::env::var_os("TLLM_BENCH_NEMH_GGUF").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let budget = TieredBudget {
+            vram_bytes: 44 * 1024 * 1024 * 1024,
+            ram_bytes: 32 * 1024 * 1024 * 1024,
+            allow_mmap_stream: true,
+        };
+        let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+        eprintln!("path: {}", gpu.path_name());
+        let item = |seq: u64, tokens: Vec<u32>| ForwardItem {
+            seq,
+            tokens,
+            start_pos: 0,
+            block_table: vec![0],
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        let toks =
+            |n: usize| -> Vec<u32> { (0..n as u32).map(|i| (i.wrapping_mul(2654435761) >> 8) % 20000 + 10).collect() };
+        gpu.forward(&[item(1, toks(256))]).unwrap();
+        gpu.free_seq(1);
+        let sizes: &[usize] = if std::env::var_os("TLLM_BENCH_SKIP4096").is_some() { &[512] } else { &[512, 4096] };
+        for &n in sizes {
+            let t = std::time::Instant::now();
+            gpu.forward(&[item(2, toks(n))]).unwrap();
+            let dt = t.elapsed().as_secs_f64();
+            eprintln!("PREFILL {n} tokens: {dt:.3} s = {:.1} tok/s", n as f64 / dt);
+            gpu.free_seq(2);
+        }
+    }
+
     /// The Inkling-2 resident graph (depth mixes, looped core with control gates, dynamic short convs,
     /// relative-bias sink attention, sigmoid-routed SiTU-GLU MoE) must reproduce the CPU reference across
     /// prefill -> decode -> verify_draft -> truncate_seq -> decode, with all experts resident and with
@@ -2183,6 +2287,52 @@ mod tests {
             let g = gpu.forward(&[item(seq, vec![7], 12)]).unwrap();
             agree(&c[0], &g[0], &format!("{label} decode after chunk"));
             assert!(gpu.inkling_decode_active(), "{label}: graph must stay active (no fallback)");
+            // GPU sampling through the Inkling graph: greedy returns 4 bytes, sampled rows return
+            // candidates, and rows the reduction cannot serve return the full row (all equal to the
+            // plain full-logits step of an identical sequence).
+            assert!(gpu.device_sampling(), "{label}: Inkling graph must offer device sampling");
+            let prompt = vec![1u32, 3, 5, 7, 2, 4];
+            let (sa, sb, sc, sd, se) = (seq + 500, seq + 501, seq + 502, seq + 503, seq + 504);
+            for sq in [sa, sb, sc, sd, se] {
+                gpu.forward(&[item(sq, prompt.clone(), 0)]).unwrap();
+            }
+            let step = |sq: u64| item(sq, vec![6], prompt.len());
+            let want = gpu.forward(&[step(sa)]).unwrap().remove(0);
+            let top = want.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let out = gpu.forward_step_sampled(&[step(sb)], &[true], &[None]).unwrap();
+            let StepOutput::Logits(StepLogits::GreedyToken(t)) = &out[0] else { panic!("{label} greedy: {out:?}") };
+            assert!(want[*t as usize] >= top - 1e-4, "{label}: GPU argmax {t} is not the full-logits argmax");
+            let sp = tllm_core::sampler::SamplingParams { temperature: 0.8, top_k: 5, ..Default::default() };
+            let ds = DeviceSampling::for_params(&sp, &mut tllm_core::sampler::Rng::new(5)).unwrap();
+            let out = gpu.forward_step_sampled(&[step(sc)], &[false], &[Some(ds)]).unwrap();
+            let StepOutput::Candidates(c) = &out[0] else { panic!("{label} sampled: {out:?}") };
+            assert_eq!(c.vocab as usize, want.len(), "{label}: candidate vocab");
+            for (id, l) in c.ids.iter().zip(&c.logits) {
+                assert!(
+                    (want[*id as usize] - l).abs() < 1e-4,
+                    "{label}: candidate {id}: {l} vs {}",
+                    want[*id as usize]
+                );
+            }
+            assert!(c.logits.windows(2).all(|w| w[0] >= w[1]), "{label}: candidates must be sorted best first");
+            assert!((c.max - top).abs() < 1e-4);
+            let sp = tllm_core::sampler::SamplingParams { top_logprobs: 200, logprobs: true, ..Default::default() };
+            if let Some(ds_lp) = DeviceSampling::for_params(&sp, &mut tllm_core::sampler::Rng::new(6)) {
+                let out = gpu.forward_step_sampled(&[step(sd)], &[false], &[Some(ds_lp)]).unwrap();
+                let StepOutput::Logits(StepLogits::Full(row)) = &out[0] else { panic!("{label} logprobs: {out:?}") };
+                assert_eq!(row.len(), want.len());
+                for (a, b) in row.iter().zip(&want) {
+                    assert!((a - b).abs() < 1e-4, "{label}: fallback logits differ: {a} vs {b}");
+                }
+            }
+            let out = gpu.forward_step_sampled(&[step(se)], &[false], &[None]).unwrap();
+            let StepOutput::Logits(StepLogits::Full(row)) = &out[0] else { panic!("{label} full: {out:?}") };
+            for (a, b) in row.iter().zip(&want) {
+                assert!((a - b).abs() < 1e-4, "{label}: full-path logits differ: {a} vs {b}");
+            }
+            for sq in [sa, sb, sc, sd, se] {
+                gpu.free_seq(sq);
+            }
             gpu
         };
         let full = run_case(budget, 1, "resident");

@@ -1055,6 +1055,7 @@ impl Scratch {
                 DecodeMixer::Mamba2 { d_inner, d_state, n_group, n_head, .. } => {
                     dn_qkv = dn_qkv.max(2 * d_inner + 2 * n_group * d_state + n_head);
                     dn_v = dn_v.max(*d_inner);
+                    dn_nv = dn_nv.max(*n_head); // chunked SSD scan: dt / cumulative-decay scratch
                 }
                 DecodeMixer::Attention { gate_packed: true, .. } => packed = true,
                 _ => {}

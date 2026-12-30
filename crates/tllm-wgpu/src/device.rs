@@ -520,6 +520,9 @@ pub(crate) fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterI
         .filter(WgpuAdapterInfo::is_hardware_gpu)
         .collect();
 
+    // `TLLM_WGPU_GPU_INDEX` picks an adapter by enumeration index when the caller did not (several identical GPUs).
+    let prefer_gpu_idx =
+        prefer_gpu_idx.or_else(|| std::env::var("TLLM_WGPU_GPU_INDEX").ok().and_then(|v| v.trim().parse().ok()));
     let chosen_idx =
         select_best_adapter(&infos, prefer_gpu_idx).context("no hardware Metal/Vulkan/DX12 GPU adapter available")?;
     let adapter = raw_adapters.into_iter().nth(chosen_idx).context("selected adapter index out of range")?;
