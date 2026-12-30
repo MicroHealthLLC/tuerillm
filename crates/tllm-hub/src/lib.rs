@@ -18,7 +18,7 @@ pub use select::{is_low_bit, quant_bits, quant_tag, DEFAULT_PREFERENCE};
 use futures_util::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Crate result type.
@@ -383,7 +383,27 @@ impl Hub {
     /// Resolve a reference to concrete files (shards, mmproj, draft).
     pub async fn resolve(&self, r: &ModelRef) -> Result<Resolved> {
         let files = self.list_remote(&r.repo, &r.revision).await?;
-        select::resolve_listing(r, &files, self.cfg.allow_low_bit)
+        let small = self.prefer_small_ngram(&files);
+        select::resolve_listing_ex(r, &files, self.cfg.allow_low_bit, small)
+    }
+
+    /// True when the (large) BF16 n-gram table should be swapped for Q8_0: `TLLM_NGRAM=q8` or
+    /// less than ~60 GiB free in the cache dir (the BF16 table alone is 41 GB). `TLLM_NGRAM=bf16` forces BF16.
+    fn prefer_small_ngram(&self, files: &[RemoteFile]) -> bool {
+        if !files.iter().any(|f| select::basename(&f.path).contains("-ngram-")) {
+            return false;
+        }
+        match env_nonempty("TLLM_NGRAM").map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("q8" | "q8_0") => return true,
+            Some("bf16") => return false,
+            _ => {}
+        }
+        let mut probe = self.cfg.cache_dir.clone();
+        while !probe.exists() && probe.pop() {}
+        match free_bytes(&probe) {
+            Some(free) => free < 60 * (1u64 << 30),
+            None => false,
+        }
     }
 
     /// Resolve and download a model; returns the local copy.
@@ -419,6 +439,7 @@ impl Hub {
         .try_collect()
         .await?;
 
+        link_ngram_shard(&dir, resolved)?;
         let mut canon = r.clone();
         if canon.file.is_none() {
             canon.quant = Some(resolved.quant.clone());
@@ -437,6 +458,44 @@ impl Hub {
         local::write_manifest(&dir, &manifest)?;
         manifest.to_local(&dir)
     }
+}
+
+/// Free bytes on the filesystem holding `path` (POSIX `df -Pk`); `None` when unknown.
+fn free_bytes(path: &Path) -> Option<u64> {
+    let out = std::process::Command::new("df").arg("-Pk").arg(path).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().nth(1)?;
+    let t: Vec<&str> = line.split_whitespace().collect();
+    let pct = t.iter().rposition(|x| x.ends_with('%'))?;
+    t.get(pct.checked_sub(1)?)?.parse::<u64>().ok().map(|kb| kb * 1024)
+}
+
+/// Link the shared n-gram table next to shard 1 as `<stem>-00002-of-00002.gguf`.
+fn link_ngram_shard(dir: &Path, resolved: &Resolved) -> Result<()> {
+    let (Some(main), Some(ng)) = (resolved.files.first(), resolved.files.get(1)) else { return Ok(()) };
+    if !select::basename(&ng.path).contains("-ngram-") {
+        return Ok(());
+    }
+    let main_base = select::basename(&main.path);
+    let Some(stem) = main_base.strip_suffix("-00001-of-00002.gguf") else { return Ok(()) };
+    let target = download::safe_join(dir, &ng.path)?;
+    let parent = select::parent(&main.path);
+    let rel = if parent.is_empty() {
+        format!("{stem}-00002-of-00002.gguf")
+    } else {
+        format!("{parent}/{stem}-00002-of-00002.gguf")
+    };
+    let link = download::safe_join(dir, &rel)?;
+    if link.symlink_metadata().is_ok() {
+        std::fs::remove_file(&link)?;
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link)?;
+    #[cfg(not(unix))]
+    if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+        std::fs::hard_link(&target, &link)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
