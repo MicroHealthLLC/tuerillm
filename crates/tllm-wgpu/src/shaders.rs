@@ -3470,6 +3470,9 @@ pub(crate) struct SubgroupMatvecPipelines {
     pub(crate) q3_k: wgpu::ComputePipeline,
     pub(crate) q2_0: wgpu::ComputePipeline,
     pub(crate) q4_0: wgpu::ComputePipeline,
+    pub(crate) q4_1: wgpu::ComputePipeline,
+    pub(crate) q5_0: wgpu::ComputePipeline,
+    pub(crate) q5_1: wgpu::ComputePipeline,
     pub(crate) mxfp4: wgpu::ComputePipeline,
     pub(crate) q4_k: wgpu::ComputePipeline,
     pub(crate) q5_k: wgpu::ComputePipeline,
@@ -3643,18 +3646,19 @@ impl WgpuComputePipelines {
                 &layout_ro_ro_rw,
             ),
             matvec_q2_0: make("matvec_q2_0", MATVEC_Q2_0_WGSL, &layout_ro_ro_rw),
-            matvec_q4_0: make("matvec_q4_0", MATVEC_Q4_0_WGSL, &layout_ro_ro_rw),
-            matvec_q4_1: make("matvec_q4_1", MATVEC_Q4_1_WGSL, &layout_ro_ro_rw),
-            matvec_q5_0: make("matvec_q5_0", MATVEC_Q5_0_WGSL, &layout_ro_ro_rw),
-            matvec_q5_1: make("matvec_q5_1", MATVEC_Q5_1_WGSL, &layout_ro_ro_rw),
-            matvec_q8_0: make("matvec_q8_0", MATVEC_Q8_0_WGSL, &layout_ro_ro_rw),
+            // Generated multi-row (4 activation rows per workgroup) tree kernels; the subgroup flavours live in `sg`.
+            matvec_q4_0: make("matvec_q4_0", &matvec_wgsl(QKind::Q4_0, Layout::Dense, Reduce::Tree), &layout_ro_ro_rw),
+            matvec_q4_1: make("matvec_q4_1", &matvec_wgsl(QKind::Q4_1, Layout::Dense, Reduce::Tree), &layout_ro_ro_rw),
+            matvec_q5_0: make("matvec_q5_0", &matvec_wgsl(QKind::Q5_0, Layout::Dense, Reduce::Tree), &layout_ro_ro_rw),
+            matvec_q5_1: make("matvec_q5_1", &matvec_wgsl(QKind::Q5_1, Layout::Dense, Reduce::Tree), &layout_ro_ro_rw),
+            matvec_q8_0: make("matvec_q8_0", &matvec_wgsl(QKind::Q8_0, Layout::Dense, Reduce::Tree), &layout_ro_ro_rw),
             matvec_q4_k: make("matvec_q4_k", MATVEC_Q4_K_WGSL, &layout_ro_ro_rw),
             matvec_q5_k: make("matvec_q5_k", MATVEC_Q5_K_WGSL, &layout_ro_ro_rw),
             matvec_q6_k: make("matvec_q6_k", MATVEC_Q6_K_WGSL, &layout_ro_ro_rw),
             matvec_q2_k: make("matvec_q2_k", &matvec_wgsl(QKind::Q2K, Layout::Dense, Reduce::Tree), &layout_ro_ro_rw),
             matvec_q3_k: make("matvec_q3_k", &matvec_wgsl(QKind::Q3K, Layout::Dense, Reduce::Tree), &layout_ro_ro_rw),
-            matvec_iq4_nl: make("matvec_iq4_nl", MATVEC_IQ4_NL_WGSL, &layout_ro_ro_rw),
-            matvec_iq4_xs: make("matvec_iq4_xs", MATVEC_IQ4_XS_WGSL, &layout_ro_ro_rw),
+            matvec_iq4_nl: make("matvec_iq4_nl", &iq_kernel_wgsl(IqKind::Iq4Nl, false), &layout_ro_ro_rw),
+            matvec_iq4_xs: make("matvec_iq4_xs", &iq_kernel_wgsl(IqKind::Iq4Xs, false), &layout_ro_ro_rw),
             matvec_iq3_s: make("matvec_iq3_s", &matvec_iq3_s_wgsl(), &layout_ro_ro_rw),
             matvec_iq2_xxs: make("matvec_iq2_xxs", &matvec_iq2_xxs_wgsl(), &layout_ro_ro_rw),
             matvec_iq2_xs: make("matvec_iq2_xs", &matvec_iq2_xs_wgsl(), &layout_ro_ro_rw),
@@ -3662,7 +3666,11 @@ impl WgpuComputePipelines {
             matvec_iq3_xxs: make("matvec_iq3_xxs", &matvec_iq3_xxs_wgsl(), &layout_ro_ro_rw),
             matvec_iq1_s: make("matvec_iq1_s", &matvec_iq1_s_wgsl(), &layout_ro_ro_rw),
             matvec_iq1_m: make("matvec_iq1_m", &matvec_iq1_m_wgsl(), &layout_ro_ro_rw),
-            matvec_mxfp4: make("matvec_mxfp4", MATVEC_MXFP4_WGSL, &layout_ro_ro_rw),
+            matvec_mxfp4: make(
+                "matvec_mxfp4",
+                &matvec_wgsl(QKind::MXFP4, Layout::Dense, Reduce::Tree),
+                &layout_ro_ro_rw,
+            ),
             matvec_nvfp4: make(
                 "matvec_nvfp4",
                 &matvec_wgsl(QKind::NVFP4, Layout::Dense, Reduce::Tree),
@@ -3690,6 +3698,9 @@ impl WgpuComputePipelines {
                 SubgroupMatvecPipelines {
                     q2_0: sg(QKind::Q2_0),
                     q4_0: sg(QKind::Q4_0),
+                    q4_1: sg(QKind::Q4_1),
+                    q5_0: sg(QKind::Q5_0),
+                    q5_1: sg(QKind::Q5_1),
                     mxfp4: sg(QKind::MXFP4),
                     q2_k: sg(QKind::Q2K),
                     q3_k: sg(QKind::Q3K),
@@ -3787,6 +3798,9 @@ impl WgpuComputePipelines {
             let p = match ty {
                 T::Q2_0 => Some(&sg.q2_0),
                 T::Q4_0 => Some(&sg.q4_0),
+                T::Q4_1 => Some(&sg.q4_1),
+                T::Q5_0 => Some(&sg.q5_0),
+                T::Q5_1 => Some(&sg.q5_1),
                 T::MXFP4 => Some(&sg.mxfp4),
                 T::Q2K => Some(&sg.q2_k),
                 T::Q3K => Some(&sg.q3_k),
@@ -3815,18 +3829,18 @@ impl WgpuComputePipelines {
             T::F16 => &self.matvec_f16,
             T::BF16 => &self.matvec_bf16,
             T::Q2_0 => return Some((&self.matvec_q2_0, Q2_0_ROWS_PER_WG)),
-            T::Q4_0 => &self.matvec_q4_0,
-            T::Q4_1 => &self.matvec_q4_1,
-            T::Q5_0 => &self.matvec_q5_0,
-            T::Q5_1 => &self.matvec_q5_1,
-            T::Q8_0 => &self.matvec_q8_0,
+            T::Q4_0 => return Some((&self.matvec_q4_0, 4)),
+            T::Q4_1 => return Some((&self.matvec_q4_1, 4)),
+            T::Q5_0 => return Some((&self.matvec_q5_0, 4)),
+            T::Q5_1 => return Some((&self.matvec_q5_1, 4)),
+            T::Q8_0 => return Some((&self.matvec_q8_0, 4)),
             T::Q4K => return Some((&self.matvec_q4_k, Q4K_ROWS_PER_WG)),
             T::Q5K => return Some((&self.matvec_q5_k, Q5K_ROWS_PER_WG)),
             T::Q6K => return Some((&self.matvec_q6_k, Q6K_ROWS_PER_WG)),
             T::Q2K => return Some((&self.matvec_q2_k, 4)),
             T::Q3K => return Some((&self.matvec_q3_k, 4)),
-            T::IQ4NL => &self.matvec_iq4_nl,
-            T::IQ4XS => &self.matvec_iq4_xs,
+            T::IQ4NL => return Some((&self.matvec_iq4_nl, 4)),
+            T::IQ4XS => return Some((&self.matvec_iq4_xs, 4)),
             T::IQ3S => return Some((&self.matvec_iq3_s, 4)),
             T::IQ2XXS => return Some((&self.matvec_iq2_xxs, 4)),
             T::IQ2XS => return Some((&self.matvec_iq2_xs, 4)),
@@ -3834,7 +3848,7 @@ impl WgpuComputePipelines {
             T::IQ3XXS => return Some((&self.matvec_iq3_xxs, 4)),
             T::IQ1S => return Some((&self.matvec_iq1_s, 4)),
             T::IQ1M => return Some((&self.matvec_iq1_m, 4)),
-            T::MXFP4 => &self.matvec_mxfp4,
+            T::MXFP4 => return Some((&self.matvec_mxfp4, 4)),
             T::NVFP4 => return Some((&self.matvec_nvfp4, 4)),
             _ => return None,
         };
@@ -3876,6 +3890,9 @@ impl WgpuComputePipelines {
                 ty,
                 T::Q2_0
                     | T::Q4_0
+                    | T::Q4_1
+                    | T::Q5_0
+                    | T::Q5_1
                     | T::MXFP4
                     | T::Q2K
                     | T::Q3K
@@ -5109,9 +5126,12 @@ pub(crate) mod iq_test_util {
     ];
 
     /// K-quant / Q8_0 / BF16 / F16 types with generated decode matvec / `MUL_MAT_ID` kernels.
-    pub(crate) const KQUANT_TYPES: [GgmlType; 14] = [
+    pub(crate) const KQUANT_TYPES: [GgmlType; 17] = [
         GgmlType::Q2_0,
         GgmlType::Q4_0,
+        GgmlType::Q4_1,
+        GgmlType::Q5_0,
+        GgmlType::Q5_1,
         GgmlType::MXFP4,
         GgmlType::Q2K,
         GgmlType::Q3K,

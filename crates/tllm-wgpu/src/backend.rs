@@ -2854,6 +2854,110 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
+    /// Ripple-65B on the resident GPU graph: value residual, clamped SwiGLU, NoPE global layers, NEOX RoPE on the
+    /// SWA layers, embedding scale. Prefill and token-by-token decode (across the sliding window) must match the
+    /// naive reference forward, for F32 and Q8_0 storage and with the fused kernels on and off.
+    #[test]
+    fn resident_decode_matches_reference_for_ripple() {
+        use tllm_core::ripple_ref::{RippleDims, RippleWeights, VresStyle};
+        if crate::device::probe_adapters().is_empty() {
+            return;
+        }
+        let tokens: Vec<u32> = vec![3, 7, 1, 19, 5, 11, 2, 23, 8, 4, 17, 6];
+        let item = |seq: u64, toks: &[u32], start: usize| ForwardItem {
+            seq,
+            tokens: toks.to_vec(),
+            start_pos: start,
+            block_table: vec![0],
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        let dir = std::env::temp_dir().join(format!("tllm-wgpu-ripple-gpu-{}", crate::test_uid()));
+        let budget =
+            TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        for (dims, quant, tol) in [
+            (RippleDims::tiny_cpu(), GgmlType::F32, 2e-3f32),
+            (RippleDims::tiny_gpu(), GgmlType::F32, 2e-3),
+            (RippleDims::tiny_cpu(), GgmlType::Q8_0, 1.5e-1),
+        ] {
+            let w = RippleWeights::synthetic(dims.clone(), quant == GgmlType::Q8_0);
+            let sub = dir.join(format!("{}-{quant:?}", dims.hidden));
+            let path = w.write_gguf(&sub, VresStyle::Tensor, quant);
+            let reference = w.forward_logits(&tokens);
+            for fusion in [true, false] {
+                let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+                assert!(
+                    gpu.decoder.is_some(),
+                    "Ripple must use the resident GPU graph ({:?})",
+                    crate::gpu_decode::reject_reason()
+                );
+                gpu.decoder.as_mut().unwrap().set_fusion(fusion);
+                let max_err = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                let got = gpu.forward(&[item(1, &tokens[..7], 0)]).unwrap();
+                let e = max_err(&got[0], &reference[6]);
+                assert!(e < tol, "h{} {quant:?} fusion={fusion}: prefill err {e}", dims.hidden);
+                for t in 7..tokens.len() {
+                    let step = gpu.forward(&[item(1, &tokens[t..t + 1], t)]).unwrap();
+                    let e = max_err(&step[0], &reference[t]);
+                    assert!(e < tol, "h{} {quant:?} fusion={fusion}: decode step {t} err {e}", dims.hidden);
+                }
+                // Verify-style multi-token chunk after a rollback.
+                gpu.truncate_seq(1, 8);
+                let ver = gpu.verify_draft(1, 8, &tokens[8..11], &[0]).unwrap();
+                for (i, row) in ver.iter().enumerate() {
+                    let e = max_err(row, &reference[8 + i]);
+                    assert!(e < tol, "h{} {quant:?} fusion={fusion}: verify row {i} err {e}", dims.hidden);
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Dispatches per decoded token with and without the fused graph, on Gemma-like (sandwich norms, QK-norm, SWA,
+    /// gated attention) and Llama-like synthetic models; logits must agree between the two graphs.
+    #[test]
+    fn fused_graph_records_fewer_dispatches_per_token() {
+        if crate::device::probe_adapters().is_empty() {
+            return;
+        }
+        let budget =
+            TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        let models = [
+            (
+                "gemma-like (muse-glimmer, 4 layers)",
+                crate::cpu::tests::build_synthetic_glimmer_gguf(vec![true, true, true, false], 10_000.0, 1.0),
+            ),
+            ("llama-like (2 layers)", build_synthetic_llama_gguf("dispatch-count")),
+        ];
+        for (name, path) in models {
+            let mut counts = [0usize; 2];
+            let mut logits: Vec<Vec<f32>> = vec![];
+            for (i, fusion) in [false, true].into_iter().enumerate() {
+                let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+                gpu.decoder.as_mut().unwrap().set_fusion(fusion);
+                let item = |tokens: Vec<u32>, start_pos: usize| ForwardItem {
+                    seq: 1,
+                    tokens,
+                    start_pos,
+                    block_table: vec![0],
+                    need_logits: true,
+                    embed_overrides: vec![],
+                };
+                gpu.forward(&[item(vec![1, 3, 5], 0)]).unwrap();
+                let l = gpu.forward(&[item(vec![2], 3)]).unwrap();
+                counts[i] = gpu.decoder.as_ref().unwrap().last_dispatches();
+                logits.push(l[0].clone());
+            }
+            eprintln!("DISPATCHES {name}: unfused {} -> fused {} per decoded token", counts[0], counts[1]);
+            assert!(counts[1] < counts[0], "{name}: fused graph must record fewer dispatches ({counts:?})");
+            let scale = logits[0].iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+            for (a, b) in logits[0].iter().zip(&logits[1]) {
+                assert!((a - b).abs() <= 2e-3 * scale, "{name}: fused vs unfused logits differ: {a} vs {b}");
+            }
+            std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        }
+    }
+
     /// A weight split into row chunks (binding-limit overflow) must give the same result as one buffer.
     #[test]
     fn chunked_weight_matmul_matches_single_buffer() {

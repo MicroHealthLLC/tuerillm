@@ -31,9 +31,11 @@ use crate::shaders::{
     tiled_workgroups, ElemParams, MatvecParams, PrefillAttnParams, RmsNormParams, RopeParams, GEMM_BM, GEMM_BN,
     GEMM_MIN_ROWS,
 };
+use fused::{FusedPipes, GluAct};
 use tllm_core::device_sample::SampleCandidates;
 
 mod dory;
+mod fused;
 mod nemh;
 mod ssm;
 
@@ -866,6 +868,13 @@ impl Pipes {
     }
 }
 
+/// Ripple value-residual scratch: the scaled embeddings `x0` and `lerp(x0, attn_norm(x), blend)`, `[cap, hidden]` each.
+struct VresBufs {
+    cap: usize,
+    x0: wgpu::Buffer,
+    vin: wgpu::Buffer,
+}
+
 struct LayerBufs {
     attn_norm: wgpu::Buffer,
     post_attn_norm: Option<wgpu::Buffer>,
@@ -1182,6 +1191,14 @@ enum Step {
 pub(crate) struct GpuDecoder {
     desc: DecodeDesc,
     pipes: Pipes,
+    /// Fused norm / QKV-epilogue / split-KV attention / gate-up kernels.
+    fused: FusedPipes,
+    /// Per physical layer: `[q_norm | k_norm]` (`2 * head_dim` floats) read by the fused QKV epilogue.
+    fused_qkw: Vec<Option<wgpu::Buffer>>,
+    /// Split-KV partials `[n_q_heads * MAX_SPLITS * (head_dim + 2)]`.
+    attn_part: wgpu::Buffer,
+    /// Ripple value-residual scratch (`x0` and the lerped V input), grown with the batch.
+    vres: Option<VresBufs>,
     /// Nemotron-H Mamba-2 / squared-ReLU kernels.
     ssm: ssm::SsmPipes,
     /// Nemotron-H fusions (add+RMSNorm, fused router+jobs, expert-grouped jobs, relu2/combine fusions).
@@ -1310,6 +1327,7 @@ impl GpuDecoder {
     fn kernel_names(&self, accel: &WgpuAccel) -> HashMap<usize, String> {
         let mut out = HashMap::new();
         self.pipes.names(&mut out);
+        self.fused.names(&mut out);
         self.ssm.names(&mut out);
         self.nemh.names(&mut out);
         self.dory.names(&mut out);
@@ -1787,6 +1805,25 @@ impl GpuDecoder {
                 _ => None,
             })));
         let pipes = Pipes::new(device);
+        let fused = FusedPipes::new(device, &accel.pipelines);
+        let fused_qkw = desc
+            .layers
+            .iter()
+            .map(|l| match &l.mixer {
+                DecodeMixer::Attention { q_norm, k_norm, .. } if q_norm.is_some() || k_norm.is_some() => {
+                    let mut v = vec![1.0f32; 2 * desc.head_dim];
+                    for (i, w) in [q_norm, k_norm].into_iter().enumerate() {
+                        if let Some(w) = w {
+                            let n = w.len().min(desc.head_dim);
+                            v[i * desc.head_dim..i * desc.head_dim + n].copy_from_slice(&w[..n]);
+                        }
+                    }
+                    Some(f32_buf(device, "qk_norm", &v))
+                }
+                _ => None,
+            })
+            .collect();
+        let attn_part = scratch_buf(device, "attn_part", desc.n_q_heads * fused::MAX_SPLITS * (desc.head_dim + 2));
         let ssm = ssm::SsmPipes::new(device, &pipes);
         let nemh = nemh::NemhPipes::new(device);
         let dory = dory::DoryPipes::new(device, &pipes);
@@ -1795,6 +1832,10 @@ impl GpuDecoder {
         Some(Self {
             desc,
             pipes,
+            fused,
+            fused_qkw,
+            attn_part,
+            vres: None,
             ssm,
             nemh,
             last_dispatches: std::sync::atomic::AtomicUsize::new(0),
@@ -1940,6 +1981,18 @@ impl GpuDecoder {
     }
 
     /// Expert arena counters of the split MoE layers since load.
+    /// Dispatches the last forward chunk recorded.
+    #[cfg(test)]
+    pub(crate) fn last_dispatches(&self) -> usize {
+        self.last_dispatches.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Switch every fused kernel on or off (A/B tests of the unfused reference graph).
+    #[cfg(test)]
+    pub(crate) fn set_fusion(&mut self, on: bool) {
+        self.fused.set_fusion(on);
+    }
+
     pub(crate) fn expert_arena_stats(&self) -> ExpertArenaStats {
         self.moe_cache.lock().map(|g| g.stats).unwrap_or_default()
     }
@@ -2027,6 +2080,19 @@ impl GpuDecoder {
             new_tap,
         );
         Ok(())
+    }
+
+    /// Grow the Ripple value-residual scratch to `m` rows (no-op for models without a value residual).
+    fn ensure_vres(&mut self, device: &wgpu::Device, m: usize) {
+        let has =
+            self.desc.layers.iter().any(|l| matches!(l.mixer, DecodeMixer::Attention { vres_blend: Some(_), .. }));
+        if !has || self.vres.as_ref().is_some_and(|v| v.cap >= m) {
+            return;
+        }
+        let cap = m.max(self.vres.as_ref().map_or(0, |v| v.cap));
+        let n = cap * self.desc.hidden;
+        self.vres =
+            Some(VresBufs { cap, x0: scratch_buf(device, "vres_x0", n), vin: scratch_buf(device, "vres_in", n) });
     }
 
     /// Allocate `slots` DeltaNet checkpoint slots per layer for `seq`. Returns `false` (rollback
@@ -2291,6 +2357,7 @@ impl GpuDecoder {
         let sample_req =
             if logits_rows == 1 && !all_logits && self.sampler.is_some() { self.sample_req.take() } else { None };
         self.ensure_scratch(accel, m, logits_rows.max(1), tap_floats)?;
+        self.ensure_vres(&accel.device, m);
         let k_loops = if self.desc.dory.is_some() { inner.dory_seq_loops(seq) } else { 0 };
         self.ensure_seq(accel, seq, pos + m, k_loops)?;
         self.ensure_dory_table(inner, accel, k_loops)?;
@@ -2354,6 +2421,7 @@ impl GpuDecoder {
         let hidden = d.hidden;
         let max_wg = accel.pipelines.max_workgroups_per_dim;
         let kv_total_floats = m * self.kv_out_per_tok;
+        let dory_cfg_on = self.desc.dory.is_some();
 
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_forward") });
         if let Some(dn) = gs.dn.as_ref() {
@@ -2677,7 +2745,16 @@ impl GpuDecoder {
                 }
             };
             let mut seg_t0 = std::time::Instant::now();
-            for step in &steps {
+            if let Some(vr) = &self.vres {
+                // Ripple value residual source: the scaled embeddings, shared by every layer.
+                copy(&mut r, &s.x, &vr.x0, m * hidden, 0, 0)?;
+            }
+            // The previous layer's fused residual epilogue already produced this layer's pre-attention norm.
+            let mut attn_norm_done = false;
+            let mut final_norm_done = false;
+            let fuse_norms = !self.fused.no_fuse;
+            for (si, step) in steps.iter().enumerate() {
+                let xn_ready = std::mem::take(&mut attn_norm_done);
                 let (ph, il, cond) = match *step {
                     Step::Layer { ph, v, cond } => (ph, v, cond),
                     Step::Capture => {
@@ -2760,7 +2837,9 @@ impl GpuDecoder {
 
                 let lb = &self.layers[ph];
                 let has_mixer = !matches!(l.mixer, DecodeMixer::None);
-                if has_mixer {
+                if has_mixer && !xn_ready {
+                    // A Nemotron-H block's owed residual add folds into this norm (`norm_in`); the generic
+                    // fused epilogue (`xn_ready`) already did both when it ran.
                     norm_in(&mut r, &mut res_pending, &lb.attn_norm)?;
                     if let Some(row) = cond {
                         cond_pre(&mut r, row, ph)?;
@@ -2809,6 +2888,7 @@ impl GpuDecoder {
                         use_rope,
                         swa,
                         window,
+                        vres_blend,
                         ..
                     } => {
                         let kv_dim = *n_kv_heads * hd;
@@ -2828,75 +2908,131 @@ impl GpuDecoder {
                             matmul(&mut r, wq, &s.xn, &s.q, hidden, q_dim, m)?;
                         }
                         matmul(&mut r, wk, &s.xn, &s.k, hidden, kv_dim, m)?;
-                        matmul(&mut r, wv, &s.xn, &s.v, hidden, kv_dim, m)?;
+                        match (vres_blend, &self.vres) {
+                            (Some(w), Some(vr)) => {
+                                // Ripple value residual: V reads `lerp(x0, attn_norm(x), blend)`.
+                                self.fused.vlerp(&mut r, pl, &vr.x0, &s.xn, &vr.vin, m * hidden, *w)?;
+                                matmul(&mut r, wv, &vr.vin, &s.v, hidden, kv_dim, m)?;
+                            }
+                            (Some(_), None) => bail!("value residual scratch missing"),
+                            _ => matmul(&mut r, wv, &s.xn, &s.v, hidden, kv_dim, m)?,
+                        }
                         if let Some(wg) = w_attn_gate {
                             matmul(&mut r, wg, &s.xn, &s.g, hidden, q_dim, m)?;
                         }
-                        let cur_q = if let Some(w) = &lb.q_norm {
-                            rms(&mut r, &s.q, w, &s.qn, m * n_qh, hd, d.eps)?;
-                            &s.qn
+                        let slot = self.kv_slot[il];
+                        let kv_span = m * kv_dim;
+                        let kv_off = m * self.kv_prefix[slot];
+                        let gated = w_attn_gate.is_some() || *gate_packed;
+                        let no_fuse = self.fused.no_fuse;
+                        let cur_q: &wgpu::Buffer;
+                        if no_fuse {
+                            // Unfused reference path (`TLLM_WGPU_NO_FUSE`): norm, RoPE and KV writes as separate dispatches.
+                            let cq = if let Some(w) = &lb.q_norm {
+                                rms(&mut r, &s.q, w, &s.qn, m * n_qh, hd, d.eps)?;
+                                &s.qn
+                            } else {
+                                &s.q
+                            };
+                            let ck = if let Some(w) = &lb.k_norm {
+                                rms(&mut r, &s.k, w, &s.kn, m * *n_kv_heads, hd, d.eps)?;
+                                &s.kn
+                            } else {
+                                &s.k
+                            };
+                            if *use_rope {
+                                let (cos, sin) = if *swa { (&s.cos_s, &s.sin_s) } else { (&s.cos_g, &s.sin_g) };
+                                let half = d.rope_dim / 2;
+                                for (buf, heads) in [(cq, n_qh), (ck, *n_kv_heads)] {
+                                    let total = m * heads * half;
+                                    let g = r.elem_groups(total);
+                                    let prm = RopeParams {
+                                        n_tokens: m as u32,
+                                        n_heads: heads as u32,
+                                        head_dim: hd as u32,
+                                        rope_dim: d.rope_dim as u32,
+                                        neox: d.rope_neox as u32,
+                                        wg_x: g.0,
+                                        _p1: 0,
+                                        _p2: 0,
+                                    };
+                                    r.dispatch(
+                                        &pl.rope,
+                                        &pl.layout_rw_ro_ro,
+                                        &[buf, cos, sin],
+                                        bytemuck::bytes_of(&prm),
+                                        (g.0, g.1, 1),
+                                    )?;
+                                }
+                            }
+                            copy(&mut r, ck, &gs.k[slot], kv_span, 0, pos * kv_dim)?;
+                            copy(&mut r, &s.v, &gs.v[slot], kv_span, 0, pos * kv_dim)?;
+                            copy(&mut r, ck, &s.kv_out, kv_span, 0, kv_off)?;
+                            copy(&mut r, &s.v, &s.kv_out, kv_span, 0, kv_off + kv_span)?;
+                            cur_q = cq;
                         } else {
-                            &s.q
-                        };
-                        let cur_k = if let Some(w) = &lb.k_norm {
-                            rms(&mut r, &s.k, w, &s.kn, m * *n_kv_heads, hd, d.eps)?;
-                            &s.kn
-                        } else {
-                            &s.k
-                        };
-                        if *use_rope {
+                            // Fused epilogue: per-head QK-norm + RoPE + K/V cache write in one dispatch.
+                            let rope = (*use_rope).then_some((d.rope_dim, d.rope_neox));
                             let (cos, sin) = if *swa { (&s.cos_s, &s.sin_s) } else { (&s.cos_g, &s.sin_g) };
-                            let half = d.rope_dim / 2;
-                            for (buf, heads) in [(cur_q, n_qh), (cur_k, *n_kv_heads)] {
-                                let total = m * heads * half;
-                                let g = r.elem_groups(total);
-                                let prm = RopeParams {
-                                    n_tokens: m as u32,
-                                    n_heads: heads as u32,
-                                    head_dim: hd as u32,
-                                    rope_dim: d.rope_dim as u32,
-                                    neox: d.rope_neox as u32,
-                                    wg_x: g.0,
-                                    _p1: 0,
-                                    _p2: 0,
-                                };
-                                r.dispatch(
-                                    &pl.rope,
-                                    &pl.layout_rw_ro_ro,
-                                    &[buf, cos, sin],
-                                    bytemuck::bytes_of(&prm),
-                                    (g.0, g.1, 1),
-                                )?;
+                            let qkw = self.fused_qkw[ph].as_ref().unwrap_or(&self.dummy_bias);
+                            self.fused.qkv_post(
+                                &mut r,
+                                [&s.q, &s.k, &s.v, qkw, cos, sin, &gs.k[slot], &gs.v[slot]],
+                                n_qh,
+                                *n_kv_heads,
+                                hd,
+                                rope,
+                                (lb.q_norm.is_some(), lb.k_norm.is_some()),
+                                pos,
+                                m,
+                                d.eps,
+                            )?;
+                            cur_q = &s.q;
+                            if dory_cfg.is_some() {
+                                // Dory2.0 virtual layers share cache slots; mirror each write into `kv_out` in-graph
+                                // (other models copy the new rows from the KV cache after the pass).
+                                copy(&mut r, &gs.k[slot], &s.kv_out, kv_span, pos * kv_dim, kv_off)?;
+                                copy(&mut r, &gs.v[slot], &s.kv_out, kv_span, pos * kv_dim, kv_off + kv_span)?;
                             }
                         }
-                        let kv_span = m * kv_dim;
-                        let slot = self.kv_slot[il];
-                        let kv_off = m * self.kv_prefix[slot];
-                        copy(&mut r, cur_k, &gs.k[slot], kv_span, 0, pos * kv_dim)?;
-                        copy(&mut r, &s.v, &gs.v[slot], kv_span, 0, pos * kv_dim)?;
-                        copy(&mut r, cur_k, &s.kv_out, kv_span, 0, kv_off)?;
-                        copy(&mut r, &s.v, &s.kv_out, kv_span, 0, kv_off + kv_span)?;
 
                         if m == 1 {
                             let len = pos + 1;
                             let k_start = window.map_or(0, |w| pos.saturating_sub(w.saturating_sub(1)));
-                            let prm = AttnParams {
-                                n_qh: n_qh as u32,
-                                n_kvh: *n_kv_heads as u32,
-                                hd: hd as u32,
-                                len: len as u32,
-                                k_start: k_start as u32,
-                                scale: d.attn_scale,
-                                softcap: d.attn_softcap,
-                                _p: 0,
-                            };
-                            r.dispatch(
-                                &p.attn,
-                                &p.l_attn,
-                                &[cur_q, &gs.k[slot], &gs.v[slot], &s.attn],
-                                bytemuck::bytes_of(&prm),
-                                (n_qh as u32, 1, 1),
-                            )?;
+                            if no_fuse {
+                                let prm = AttnParams {
+                                    n_qh: n_qh as u32,
+                                    n_kvh: *n_kv_heads as u32,
+                                    hd: hd as u32,
+                                    len: len as u32,
+                                    k_start: k_start as u32,
+                                    scale: d.attn_scale,
+                                    softcap: d.attn_softcap,
+                                    _p: 0,
+                                };
+                                r.dispatch(
+                                    &p.attn,
+                                    &p.l_attn,
+                                    &[cur_q, &gs.k[slot], &gs.v[slot], &s.attn],
+                                    bytemuck::bytes_of(&prm),
+                                    (n_qh as u32, 1, 1),
+                                )?;
+                            } else {
+                                // Split-KV attention with the sigmoid gate fused into its (combine) epilogue.
+                                self.fused.attn_decode(
+                                    &mut r,
+                                    pl,
+                                    (cur_q, &gs.k[slot], &gs.v[slot]),
+                                    gated.then_some(&s.g),
+                                    &s.attn,
+                                    &self.attn_part,
+                                    &self.dummy_bias,
+                                    (n_qh, *n_kv_heads, hd),
+                                    (len, k_start),
+                                    (d.attn_scale, d.attn_softcap),
+                                    None,
+                                )?;
+                            }
                         } else {
                             let prm = PrefillAttnParams {
                                 n_qh: n_qh as u32,
@@ -2916,7 +3052,7 @@ impl GpuDecoder {
                                 (n_qh as u32, m as u32, 1),
                             )?;
                         }
-                        if w_attn_gate.is_some() || *gate_packed {
+                        if gated && (m > 1 || no_fuse) {
                             let len = m * q_dim;
                             let g = r.elem_groups(len);
                             let prm = ElemParams { len: len as u32, wg_x: g.0, _p1: 0, _p2: 0 };
@@ -3085,8 +3221,23 @@ impl GpuDecoder {
                     // Loop-conditioned branch gate `(1 + gate(c))`.
                     self.dory.film(&mut r, &s.o, tab, m, hidden, Some(row + 2 * hidden), None)?;
                 }
+                // Residual add (+ post-norm) and the FFN pre-norm in one dispatch.
+                let fuse_ffn_norm = fuse_norms && has_mixer && cond.is_none() && !matches!(l.ffn, DecodeFfn::None);
                 if !has_mixer {
                     // Nemotron-H FFN block: no mixer, so nothing to add to the residual stream here.
+                } else if fuse_ffn_norm {
+                    self.fused.add_rms(
+                        &mut r,
+                        &s.x,
+                        &s.o,
+                        lb.post_attn_norm.as_ref().map(|w| (w, d.post_norm_eps)),
+                        Some((&lb.ffn_norm, &s.xn)),
+                        m,
+                        hidden,
+                        d.eps,
+                        &self.dummy_bias,
+                        &self.dummy_rw,
+                    )?;
                 } else if let Some(w) = &lb.post_attn_norm {
                     rms(&mut r, &s.o, w, &s.on, m, hidden, d.post_norm_eps)?;
                     add(&mut r, &s.x, &s.on, m * hidden)?;
@@ -3099,9 +3250,11 @@ impl GpuDecoder {
                 if matches!(l.ffn, DecodeFfn::None) {
                     continue;
                 }
-                norm_in(&mut r, &mut res_pending, &lb.ffn_norm)?;
-                if let Some(row) = cond {
-                    cond_pre(&mut r, row, ph)?;
+                if !fuse_ffn_norm {
+                    norm_in(&mut r, &mut res_pending, &lb.ffn_norm)?;
+                    if let Some(row) = cond {
+                        cond_pre(&mut r, row, ph)?;
+                    }
                 }
                 match &l.ffn {
                     DecodeFfn::None => {}
@@ -3112,19 +3265,39 @@ impl GpuDecoder {
                         matmul(&mut r, down, &s.fu, &s.fo, *inter, hidden, m)?;
                     }
                     DecodeFfn::Dense { gate, up, down, inter } => {
-                        matmul(&mut r, gate, &s.xn, &s.fg, hidden, *inter, m)?;
-                        matmul(&mut r, up, &s.xn, &s.fu, hidden, *inter, m)?;
-                        let act_len = m * *inter;
-                        let g = r.elem_groups(act_len);
-                        let prm = ElemParams { len: act_len as u32, wg_x: g.0, _p1: 0, _p2: 0 };
-                        let pipe = if d.gelu { &pl.gelu_mul } else { &pl.silu_mul };
-                        r.dispatch(
-                            pipe,
-                            &pl.layout_ro_ro_rw,
-                            &[&s.fg, &s.fu, &s.fm],
-                            bytemuck::bytes_of(&prm),
-                            (g.0, g.1, 1),
-                        )?;
+                        let act = if d.swiglu_clamp > 0.0 {
+                            GluAct::SiluClamp(d.swiglu_clamp)
+                        } else if d.gelu {
+                            GluAct::Gelu
+                        } else {
+                            GluAct::Silu
+                        };
+                        // Decode / small verify: gate, up and the activation in one matvec.
+                        let fused_glu = match (accel.gpu_weight(gate), accel.gpu_weight(up)) {
+                            (Some(g), Some(u)) => {
+                                self.fused.glu(&mut r, pl, (g, u), &s.xn, &s.fm, (hidden, *inter, m), act)?
+                            }
+                            _ => false,
+                        };
+                        if !fused_glu {
+                            matmul(&mut r, gate, &s.xn, &s.fg, hidden, *inter, m)?;
+                            matmul(&mut r, up, &s.xn, &s.fu, hidden, *inter, m)?;
+                            let act_len = m * *inter;
+                            if let GluAct::SiluClamp(c) = act {
+                                self.fused.silu_clamp(&mut r, pl, [&s.fg, &s.fu, &s.fm], act_len, c)?;
+                            } else {
+                                let g = r.elem_groups(act_len);
+                                let prm = ElemParams { len: act_len as u32, wg_x: g.0, _p1: 0, _p2: 0 };
+                                let pipe = if d.gelu { &pl.gelu_mul } else { &pl.silu_mul };
+                                r.dispatch(
+                                    pipe,
+                                    &pl.layout_ro_ro_rw,
+                                    &[&s.fg, &s.fu, &s.fm],
+                                    bytemuck::bytes_of(&prm),
+                                    (g.0, g.1, 1),
+                                )?;
+                            }
+                        }
                         matmul(&mut r, down, &s.fm, &s.fo, *inter, hidden, m)?;
                     }
                     DecodeFfn::Moe {
@@ -3541,7 +3714,40 @@ impl GpuDecoder {
                 if let Some(row) = cond {
                     self.dory.film(&mut r, &s.fo, tab, m, hidden, Some(row + 2 * hidden), None)?;
                 }
-                if let Some(w) = &lb.post_ffn_norm {
+                // Residual add (+ post-norm), fused with the next pre-norm (the next layer's attention norm, or the
+                // final norm feeding the LM head) when that norm follows directly.
+                let next_norm: Option<(&wgpu::Buffer, &wgpu::Buffer, bool)> = if !fuse_norms || dory_cfg.is_some() {
+                    None
+                } else {
+                    match steps.get(si + 1) {
+                        Some(Step::Layer { ph: nph, cond: None, .. })
+                            if !matches!(d.layers[*nph].mixer, DecodeMixer::None) =>
+                        {
+                            Some((&self.layers[*nph].attn_norm, &s.xn, false))
+                        }
+                        None if logits_rows > 0 && (m == 1 || all_logits) => Some((&self.out_norm, &s.xf, true)),
+                        _ => None,
+                    }
+                };
+                if next_norm.is_some() || (fuse_norms && lb.post_ffn_norm.is_some()) {
+                    self.fused.add_rms(
+                        &mut r,
+                        &s.x,
+                        &s.fo,
+                        lb.post_ffn_norm.as_ref().map(|w| (w, d.post_norm_eps)),
+                        next_norm.map(|(w, out, _)| (w, out)),
+                        m,
+                        hidden,
+                        d.eps,
+                        &self.dummy_bias,
+                        &self.dummy_rw,
+                    )?;
+                    match next_norm {
+                        Some((_, _, true)) => final_norm_done = true,
+                        Some(_) => attn_norm_done = true,
+                        None => {}
+                    }
+                } else if let Some(w) = &lb.post_ffn_norm {
                     rms(&mut r, &s.fo, w, &s.fon, m, hidden, d.post_norm_eps)?;
                     add(&mut r, &s.x, &s.fon, m * hidden)?;
                 } else if nemh_fuse {
@@ -3572,8 +3778,8 @@ impl GpuDecoder {
             }
 
             if logits_rows > 0 {
-                if fused_final {
-                    // `xf` already holds the normalized rows.
+                if fused_final || final_norm_done {
+                    // `xf` already holds the normalized rows (Nemotron-H owed add or the generic fused epilogue).
                 } else if all_logits {
                     rms(&mut r, &s.x, &self.out_norm, &s.xf, m, hidden, d.eps)?;
                 } else if m == 1 {
@@ -3610,7 +3816,20 @@ impl GpuDecoder {
             enc.copy_buffer_to_buffer(&s.logits, 0, &s.staging_logits, 0, (logits_floats * 4) as u64);
         }
         if kv_total_floats > 0 {
-            enc.copy_buffer_to_buffer(&s.kv_out, 0, &s.staging_kv, 0, (kv_total_floats * 4) as u64);
+            if dory_cfg_on || self.fused.no_fuse {
+                enc.copy_buffer_to_buffer(&s.kv_out, 0, &s.staging_kv, 0, (kv_total_floats * 4) as u64);
+            } else {
+                // The fused QKV epilogue wrote the new rows straight into the KV cache: mirror them to the host.
+                for (il, &dd) in gs.kv_eff.iter().enumerate() {
+                    if dd == 0 {
+                        continue;
+                    }
+                    let bytes = (m * dd * 4) as u64;
+                    let off = (m * self.kv_prefix[il] * 4) as u64;
+                    enc.copy_buffer_to_buffer(&gs.k[il], (pos * dd * 4) as u64, &s.staging_kv, off, bytes);
+                    enc.copy_buffer_to_buffer(&gs.v[il], (pos * dd * 4) as u64, &s.staging_kv, off + bytes, bytes);
+                }
+            }
         }
         if conv_total_floats > 0 {
             let mut coff = 0u64;

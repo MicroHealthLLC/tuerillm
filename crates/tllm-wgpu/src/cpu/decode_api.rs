@@ -67,6 +67,8 @@ pub(crate) enum DecodeMixer {
         /// `true` selects the sliding-window RoPE table.
         swa: bool,
         window: Option<usize>,
+        /// Ripple value residual: V is projected from `lerp(x0, attn_norm(x), blend)` (`x0` = scaled embeddings).
+        vres_blend: Option<f32>,
     },
     ShortConv {
         in_proj: String,
@@ -163,6 +165,8 @@ pub(crate) struct DecodeDesc {
     pub moe_use_sigmoid: bool,
     pub moe_norm_weights: bool,
     pub expert_weights_scale: f32,
+    /// Ripple clamped SwiGLU bound (`silu(min(g, c)) * clamp(u, -c, c)`); `0.0` = none.
+    pub swiglu_clamp: f32,
 }
 
 /// Host-side inputs of one GPU-resident batch (1 token for decode, `m` tokens for prefill/verify).
@@ -186,7 +190,13 @@ impl CpuGgufBackend {
         let nemotron = matches!(cfg.family, Family::NemotronH | Family::Dory2);
         if !matches!(
             cfg.family,
-            Family::Generic | Family::MuseGlimmer | Family::Lfm2 | Family::Qwen35 | Family::NemotronH | Family::Dory2
+            Family::Generic
+                | Family::MuseGlimmer
+                | Family::Ripple
+                | Family::Lfm2
+                | Family::Qwen35
+                | Family::NemotronH
+                | Family::Dory2
         ) || cfg.norm_kind != NormKind::RmsNorm
             || (cfg.act_kind == ActKind::SqRelu && !nemotron)
             || cfg.n_experts > 1024
@@ -236,6 +246,7 @@ impl CpuGgufBackend {
                         use_rope: cfg.has_rope.get(il).copied().unwrap_or(cfg.rope_dim > 0) && cfg.rope_dim > 0,
                         swa,
                         window: (swa && cfg.sliding_window > 0).then_some(cfg.sliding_window),
+                        vres_blend: attn.vres_blend,
                     }
                 }
                 MixerProj::ShortConv(sc) => DecodeMixer::ShortConv {
@@ -449,6 +460,7 @@ impl CpuGgufBackend {
             moe_use_sigmoid: cfg.moe_gating == MoeGating::Sigmoid,
             moe_norm_weights: cfg.moe_norm_weights,
             expert_weights_scale: cfg.expert_weights_scale,
+            swiglu_clamp: if cfg.act_kind == ActKind::Silu { cfg.swiglu_clamp } else { 0.0 },
         })
     }
 
@@ -469,6 +481,10 @@ impl CpuGgufBackend {
         }
         if self.cfg.scale_embd_sqrt {
             let sc = (h as f32).sqrt();
+            x.iter_mut().for_each(|v| *v *= sc);
+        }
+        if self.cfg.embd_scale != 1.0 {
+            let sc = self.cfg.embd_scale;
             x.iter_mut().for_each(|v| *v *= sc);
         }
         if let Some(enw) = &self.embd_norm_w {

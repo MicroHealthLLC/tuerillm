@@ -1,0 +1,83 @@
+//! `llama-bench`-style numbers for the Desktop Mode GPU graph: prompt processing (pp) and greedy token
+//! generation (tg) through `Backend::forward_step` (the path `desktop serve` uses, GPU argmax, no logits readback).
+//!
+//! `cargo run --release -p tllm-wgpu --example gen_bench -- model.gguf [pp=512] [tg=128] [reps=3] [depth=0]`
+//! `depth` tokens of context are prefilled before the tg run (decode at depth).
+
+use std::time::Instant;
+
+use tllm_core::engine::{Backend, ForwardItem, StepLogits};
+use tllm_wgpu::{TieredBudget, WgpuBackend};
+
+fn main() -> anyhow::Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone benchmark tool
+    let a: Vec<String> = std::env::args().collect();
+    let path = std::path::PathBuf::from(&a[1]);
+    let num = |i: usize, d: usize| a.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
+    let (pp, tg, reps, depth) = (num(2, 512), num(3, 128), num(4, 3), num(5, 0));
+    let budget = TieredBudget { vram_bytes: 22 << 30, ram_bytes: 64 << 30, allow_mmap_stream: true };
+    let t0 = Instant::now();
+    let mut be = WgpuBackend::load(&path, budget, None)?;
+    eprintln!(
+        "adapter {:?}; resident graph {}; vram {} MiB; load {:.1}s",
+        be.adapter_info().name,
+        be.resident_decode_active(),
+        be.placement().vram_used >> 20,
+        t0.elapsed().as_secs_f32()
+    );
+    let toks =
+        |n: usize, off: usize| -> Vec<u32> { (0..n).map(|i| 1000 + ((i + off) * 7919 % 20000) as u32).collect() };
+    let item = |seq: u64, tokens: Vec<u32>, start_pos: usize| ForwardItem {
+        seq,
+        tokens,
+        start_pos,
+        block_table: vec![],
+        need_logits: true,
+        embed_overrides: vec![],
+    };
+    let mut pp_rates = vec![];
+    let mut tg_rates = vec![];
+    for rep in 0..=reps {
+        let seq = 10 + rep as u64;
+        let mut pos = 0usize;
+        if depth > 0 {
+            for (ci, chunk) in toks(depth, rep).chunks(512).enumerate() {
+                be.forward_step(&[item(seq, chunk.to_vec(), ci * 512)], &[true])?;
+                pos += chunk.len();
+            }
+        }
+        let t = Instant::now();
+        let mut last = 0u32;
+        let prompt = toks(pp, 3 + rep);
+        for chunk in prompt.chunks(512) {
+            if let StepLogits::GreedyToken(tk) = be.forward_step(&[item(seq, chunk.to_vec(), pos)], &[true])?[0] {
+                last = tk;
+            }
+            pos += chunk.len();
+        }
+        let pp_rate = pp as f64 / t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        for _ in 0..tg {
+            if let StepLogits::GreedyToken(tk) = be.forward_step(&[item(seq, vec![last], pos)], &[true])?[0] {
+                last = tk;
+            }
+            pos += 1;
+        }
+        let tg_rate = tg as f64 / t.elapsed().as_secs_f64();
+        be.free_seq(seq);
+        if rep > 0 {
+            // rep 0 is a warm-up (pipeline / expert-cache warm).
+            pp_rates.push(pp_rate);
+            tg_rates.push(tg_rate);
+        }
+        eprintln!("rep {rep}: pp{pp} {pp_rate:.1} t/s  tg{tg} {tg_rate:.2} t/s (depth {depth})");
+    }
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+    println!(
+        "RESULT {} pp{pp} {:.1} tg{tg} {:.2} depth {depth}",
+        path.file_name().unwrap().to_string_lossy(),
+        mean(&pp_rates),
+        mean(&tg_rates)
+    );
+    Ok(())
+}

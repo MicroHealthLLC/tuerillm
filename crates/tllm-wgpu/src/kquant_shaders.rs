@@ -17,10 +17,13 @@
 //! type, so the dense (`matvec`) and grouped (`mul_mat_id`) variants cannot drift apart.
 
 /// Quant types with generated kernels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum QKind {
     Q2_0,
     Q4_0,
+    Q4_1,
+    Q5_0,
+    Q5_1,
     MXFP4,
     Q2K,
     Q3K,
@@ -61,6 +64,9 @@ impl QKind {
         match self {
             QKind::Q2_0 => (64, 18, 4),
             QKind::Q4_0 => (32, 18, 2),
+            QKind::Q4_1 => (32, 20, 2),
+            QKind::Q5_0 => (32, 22, 2),
+            QKind::Q5_1 => (32, 24, 2),
             QKind::MXFP4 => (32, 17, 2),
             QKind::Q2K => (256, 84, 8),
             QKind::Q3K => (256, 110, 8),
@@ -79,6 +85,9 @@ impl QKind {
         match self {
             QKind::Q2_0 => Q2_0_ITEM,
             QKind::Q4_0 => Q4_0_ITEM,
+            QKind::Q4_1 => Q4_1_ITEM,
+            QKind::Q5_0 => Q5_0_ITEM,
+            QKind::Q5_1 => Q5_1_ITEM,
             QKind::MXFP4 => MXFP4_ITEM,
             QKind::Q2K => Q2K_ITEM,
             QKind::Q3K => Q3K_ITEM,
@@ -199,6 +208,120 @@ fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
         if (nr > 3u) { s.w = s.w + dot(q0, x4[xi.w + xo + i]) + dot(q1, x4[xi.w + xo + 4u + i]); }
     }
     return d * s;
+}
+"#;
+
+/// Q4_1 (32 weights / 20 B: `f16 d`, `f16 m`, `qs[16]`): `w = d * q + m`, 2 items per block.
+const Q4_1_ITEM: &str = r#"
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let d = load_f16_2b(b);
+    let mn = load_f16_2b(b + 2u);
+    let qoff = b + 4u + j * 8u;
+    let xo = j * 2u;
+    var s = vec4<f32>(0.0);
+    var sx = vec4<f32>(0.0);
+    let one = vec4<f32>(1.0);
+    for (var i: u32 = 0u; i < 2u; i = i + 1u) {
+        let wv = load_u32_2b(qoff + i * 4u);
+        let q0 = u8x4(wv & 0x0f0f0f0fu);
+        let q1 = u8x4((wv >> 4u) & 0x0f0f0f0fu);
+        let a0 = x4[xi.x + xo + i];
+        let a1 = x4[xi.x + xo + 4u + i];
+        s.x = s.x + dot(q0, a0) + dot(q1, a1);
+        sx.x = sx.x + dot(one, a0) + dot(one, a1);
+        if (nr > 1u) {
+            let c0 = x4[xi.y + xo + i];
+            let c1 = x4[xi.y + xo + 4u + i];
+            s.y = s.y + dot(q0, c0) + dot(q1, c1);
+            sx.y = sx.y + dot(one, c0) + dot(one, c1);
+        }
+        if (nr > 2u) {
+            let c0 = x4[xi.z + xo + i];
+            let c1 = x4[xi.z + xo + 4u + i];
+            s.z = s.z + dot(q0, c0) + dot(q1, c1);
+            sx.z = sx.z + dot(one, c0) + dot(one, c1);
+        }
+        if (nr > 3u) {
+            let c0 = x4[xi.w + xo + i];
+            let c1 = x4[xi.w + xo + 4u + i];
+            s.w = s.w + dot(q0, c0) + dot(q1, c1);
+            sx.w = sx.w + dot(one, c0) + dot(one, c1);
+        }
+    }
+    return d * s + mn * sx;
+}
+"#;
+
+/// Q5_0 (32 weights / 22 B: `f16 d`, `u32 qh`, `qs[16]`): `w = d * ((q | hb << 4) - 16)`, 2 items per block.
+const Q5_0_ITEM: &str = r#"
+fn qh_spread(t: u32) -> u32 {
+    return ((t & 1u) | ((t & 2u) << 7u) | ((t & 4u) << 14u) | ((t & 8u) << 21u)) << 4u;
+}
+
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let d = load_f16_2b(b);
+    let qh = load_u32_2b(b + 2u);
+    let qoff = b + 6u + j * 8u;
+    let xo = j * 2u;
+    var s = vec4<f32>(0.0);
+    for (var i: u32 = 0u; i < 2u; i = i + 1u) {
+        let wv = load_u32_2b(qoff + i * 4u);
+        let e = j * 8u + i * 4u;
+        let q0 = u8x4((wv & 0x0f0f0f0fu) | qh_spread((qh >> e) & 0xfu)) - vec4<f32>(16.0);
+        let q1 = u8x4(((wv >> 4u) & 0x0f0f0f0fu) | qh_spread((qh >> (e + 16u)) & 0xfu)) - vec4<f32>(16.0);
+        s.x = s.x + dot(q0, x4[xi.x + xo + i]) + dot(q1, x4[xi.x + xo + 4u + i]);
+        if (nr > 1u) { s.y = s.y + dot(q0, x4[xi.y + xo + i]) + dot(q1, x4[xi.y + xo + 4u + i]); }
+        if (nr > 2u) { s.z = s.z + dot(q0, x4[xi.z + xo + i]) + dot(q1, x4[xi.z + xo + 4u + i]); }
+        if (nr > 3u) { s.w = s.w + dot(q0, x4[xi.w + xo + i]) + dot(q1, x4[xi.w + xo + 4u + i]); }
+    }
+    return d * s;
+}
+"#;
+
+/// Q5_1 (32 weights / 24 B: `f16 d`, `f16 m`, `u32 qh`, `qs[16]`): `w = d * (q | hb << 4) + m`.
+const Q5_1_ITEM: &str = r#"
+fn qh_spread(t: u32) -> u32 {
+    return ((t & 1u) | ((t & 2u) << 7u) | ((t & 4u) << 14u) | ((t & 8u) << 21u)) << 4u;
+}
+
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let d = load_f16_2b(b);
+    let mn = load_f16_2b(b + 2u);
+    let qh = load_u32_2b(b + 4u);
+    let qoff = b + 8u + j * 8u;
+    let xo = j * 2u;
+    var s = vec4<f32>(0.0);
+    var sx = vec4<f32>(0.0);
+    let one = vec4<f32>(1.0);
+    for (var i: u32 = 0u; i < 2u; i = i + 1u) {
+        let wv = load_u32_2b(qoff + i * 4u);
+        let e = j * 8u + i * 4u;
+        let q0 = u8x4((wv & 0x0f0f0f0fu) | qh_spread((qh >> e) & 0xfu));
+        let q1 = u8x4(((wv >> 4u) & 0x0f0f0f0fu) | qh_spread((qh >> (e + 16u)) & 0xfu));
+        let a0 = x4[xi.x + xo + i];
+        let a1 = x4[xi.x + xo + 4u + i];
+        s.x = s.x + dot(q0, a0) + dot(q1, a1);
+        sx.x = sx.x + dot(one, a0) + dot(one, a1);
+        if (nr > 1u) {
+            let c0 = x4[xi.y + xo + i];
+            let c1 = x4[xi.y + xo + 4u + i];
+            s.y = s.y + dot(q0, c0) + dot(q1, c1);
+            sx.y = sx.y + dot(one, c0) + dot(one, c1);
+        }
+        if (nr > 2u) {
+            let c0 = x4[xi.z + xo + i];
+            let c1 = x4[xi.z + xo + 4u + i];
+            s.z = s.z + dot(q0, c0) + dot(q1, c1);
+            sx.z = sx.z + dot(one, c0) + dot(one, c1);
+        }
+        if (nr > 3u) {
+            let c0 = x4[xi.w + xo + i];
+            let c1 = x4[xi.w + xo + 4u + i];
+            s.w = s.w + dot(q0, c0) + dot(q1, c1);
+            sx.w = sx.w + dot(one, c0) + dot(one, c1);
+        }
+    }
+    return d * s + mn * sx;
 }
 "#;
 
@@ -876,6 +999,271 @@ pub(crate) fn matvec_wgsl(kind: QKind, layout: Layout, reduce: Reduce) -> String
         .replace("@SGR@", &SG_ROWS.to_string())
 }
 
+impl QKind {
+    /// Generated-kernel kind for `ty` when a row of `n_in` weights is a whole number of blocks and
+    /// (for the dense float types) the coalesced 32-wide kernels apply.
+    pub(crate) fn from_ggml(ty: tllm_gguf::GgmlType, n_in: usize) -> Option<Self> {
+        use tllm_gguf::GgmlType as T;
+        let k = match ty {
+            T::Q2_0 => QKind::Q2_0,
+            T::Q4_0 => QKind::Q4_0,
+            T::Q4_1 => QKind::Q4_1,
+            T::Q5_0 => QKind::Q5_0,
+            T::Q5_1 => QKind::Q5_1,
+            T::MXFP4 => QKind::MXFP4,
+            T::Q2K => QKind::Q2K,
+            T::Q3K => QKind::Q3K,
+            T::Q4K => QKind::Q4K,
+            T::Q5K => QKind::Q5K,
+            T::Q6K => QKind::Q6K,
+            T::Q8_0 => QKind::Q8_0,
+            T::IQ3S => QKind::IQ3S,
+            T::BF16 => QKind::BF16,
+            T::F16 => QKind::F16,
+            T::F32 => QKind::F32,
+            T::NVFP4 => QKind::NVFP4,
+            _ => return None,
+        };
+        let (be, _, _) = k.geom();
+        n_in.is_multiple_of(be as usize).then_some(k)
+    }
+}
+
+/// Gated activation of the fused gate/up matvec (`Params::act`).
+pub(crate) const GLU_SILU: u32 = 0;
+pub(crate) const GLU_GELU: u32 = 1;
+/// Ripple clamped SwiGLU: `silu(min(g, c)) * clamp(u, -c, c)` with `c = Params::clamp`.
+pub(crate) const GLU_SILU_CLAMP: u32 = 2;
+
+/// Replace every `arr[idx]` in `src` with `new_arr[off + (idx)]`.
+fn patch_weight_index(src: &str, arr: &str, new_arr: &str, off: &str) -> String {
+    let b = src.as_bytes();
+    let pat = format!("{arr}[");
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut i = 0;
+    while i < src.len() {
+        let boundary = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+        if boundary && src[i..].starts_with(&pat) {
+            let open = i + arr.len();
+            let mut depth = 0usize;
+            let mut close = open;
+            for (k, &c) in b.iter().enumerate().skip(open) {
+                match c {
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = k;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push_str(&format!("{new_arr}[{off} + ({})]", &src[open + 1..close]));
+            i = close + 1;
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Rename every function defined in `src` (`fn name(`) to `name_b` at all of its uses.
+fn rename_fns(src: &str) -> String {
+    let mut names = std::collections::HashSet::new();
+    let mut rest = src;
+    while let Some(p) = rest.find("fn ") {
+        let tail = &rest[p + 3..];
+        let end = tail.find('(').unwrap_or(0);
+        names.insert(tail[..end].trim().to_owned());
+        rest = &tail[end..];
+    }
+    let mut out = String::with_capacity(src.len() + 256);
+    let mut ident = String::new();
+    let flush = |ident: &mut String, out: &mut String| {
+        if names.contains(ident.as_str()) {
+            out.push_str(ident);
+            out.push_str("_b");
+        } else {
+            out.push_str(ident);
+        }
+        ident.clear();
+    };
+    for c in src.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            ident.push(c);
+        } else {
+            flush(&mut ident, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut ident, &mut out);
+    out
+}
+
+const GLU_HEAD: &str = r#"
+struct Params {
+    n_in: u32,
+    n_out: u32,
+    n_rows: u32,
+    out_tile_x: u32,
+    w_off: u32,
+    w2_off: u32,
+    act: u32,
+    clamp_c: f32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w_u32: array<u32>;
+@group(0) @binding(3) var<storage, read> w2_u32: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+"#;
+
+const GLU_ACT_FN: &str = r#"
+fn glu_act(g: vec4<f32>, u: vec4<f32>) -> vec4<f32> {
+    if (params.act == 1u) {
+        let inner = clamp(0.7978845608 * (g + 0.044715 * g * g * g), vec4<f32>(-15.0), vec4<f32>(15.0));
+        return 0.5 * g * (1.0 + tanh(inner)) * u;
+    }
+    if (params.act == 2u) {
+        let c = params.clamp_c;
+        let gc = min(g, vec4<f32>(c));
+        return gc / (1.0 + exp(-gc)) * clamp(u, vec4<f32>(-c), vec4<f32>(c));
+    }
+    return g / (1.0 + exp(-g)) * u;
+}
+"#;
+
+const GLU_TREE_BODY: &str = r#"
+    let o = o_lin;
+    let tid = lid.x;
+    let rb = o * n_blk * @BB@u;
+    let total = n_blk * @IPB@u;
+    var ag = vec4<f32>(0.0);
+    var au = vec4<f32>(0.0);
+    var item = tid;
+    while (item < total) {
+        let sb = item / @IPB@u;
+        let j = item % @IPB@u;
+        let xi = xo + vec4<u32>(sb * @BE4@u);
+        ag = ag + item_dot(rb + sb * @BB@u, j, xi, nr);
+        au = au + item_dot_b(rb + sb * @BB@u, j, xi, nr);
+        item = item + 64u;
+    }
+    smem_g[tid] = ag;
+    smem_u[tid] = au;
+    workgroupBarrier();
+    var s: u32 = 32u;
+    while (s > 0u) {
+        if (tid < s) {
+            smem_g[tid] = smem_g[tid] + smem_g[tid + s];
+            smem_u[tid] = smem_u[tid] + smem_u[tid + s];
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+    if (tid == 0u) {
+        store4(ob, o, nr, glu_act(smem_g[0], smem_u[0]));
+    }
+}
+"#;
+
+const GLU_SG_BODY: &str = r#"
+    let lanes = min(sg_size, 64u);
+    let sgi = lidx / lanes;
+    let nsg = 64u / lanes;
+    let total = n_blk * @IPB@u;
+    for (var pr = sgi; pr < @PAIRS@u; pr = pr + nsg) {
+        let o = o_lin + pr * @SGR@u;
+        if (o < params.n_out) {
+            let o1 = min(o + 1u, params.n_out - 1u);
+            let rb0 = o * n_blk * @BB@u;
+            let rb1 = o1 * n_blk * @BB@u;
+            var g0 = vec4<f32>(0.0);
+            var u0 = vec4<f32>(0.0);
+            var g1 = vec4<f32>(0.0);
+            var u1 = vec4<f32>(0.0);
+            var item = lane;
+            while (item < total) {
+                let sb = item / @IPB@u;
+                let j = item % @IPB@u;
+                let xi = xo + vec4<u32>(sb * @BE4@u);
+                g0 = g0 + item_dot(rb0 + sb * @BB@u, j, xi, nr);
+                u0 = u0 + item_dot_b(rb0 + sb * @BB@u, j, xi, nr);
+                g1 = g1 + item_dot(rb1 + sb * @BB@u, j, xi, nr);
+                u1 = u1 + item_dot_b(rb1 + sb * @BB@u, j, xi, nr);
+                item = item + lanes;
+            }
+            let sg0 = subgroupAdd(g0);
+            let su0 = subgroupAdd(u0);
+            let sg1 = subgroupAdd(g1);
+            let su1 = subgroupAdd(u1);
+            if (lane == 0u) {
+                store4(ob, o, nr, glu_act(sg0, su0));
+                if (o + 1u < params.n_out) {
+                    store4(ob, o + 1u, nr, glu_act(sg1, su1));
+                }
+            }
+        }
+    }
+}
+"#;
+
+/// Fused `act(gate(x)) * up(x)` decode matvec (llama.cpp's fused gate/up `mul_mv`; the server's GeGLU
+/// epilogue): two weight bindings of the same quant type read in one pass, one output. Bindings:
+/// `(params, x4, gate_w, up_w, out)`. The weight offsets are applied by this generator (`w_off` /
+/// `w2_off`), so it must not go through [`crate::wview::patch_weight_wgsl`].
+pub(crate) fn glu_matvec_wgsl(kind: QKind, reduce: Reduce) -> String {
+    let (be, bb, ipb) = kind.geom();
+    let mut s = String::new();
+    s.push_str(GLU_HEAD);
+    if reduce == Reduce::Tree {
+        s.push_str("\nvar<workgroup> smem_g: array<vec4<f32>, 64>;\nvar<workgroup> smem_u: array<vec4<f32>, 64>;\n");
+    }
+    if matches!(kind, QKind::NVFP4 | QKind::MXFP4) {
+        s.push_str(NVFP4_HELPERS);
+    }
+    if kind == QKind::IQ3S {
+        crate::shaders::wgsl_u32_table(&mut s, "iq3s_grid", &tllm_core::iq_grids::IQ3S_GRID);
+    }
+    s.push_str(STORE_FN);
+    s.push_str(GLU_ACT_FN);
+    let wdep = format!("{HELPERS}{}", kind.item_src());
+    s.push_str(&patch_weight_index(&wdep, "w_u32", "w_u32", "params.w_off"));
+    s.push_str(&patch_weight_index(&rename_fns(&wdep), "w_u32", "w2_u32", "params.w2_off"));
+    let setup = DENSE_SETUP;
+    match reduce {
+        Reduce::Tree => {
+            s.push_str(
+                "\n@compute @workgroup_size(64, 1, 1)\nfn main(\n    @builtin(workgroup_id) wg: vec3<u32>,\n    \
+                 @builtin(local_invocation_id) lid: vec3<u32>,\n) {",
+            );
+            s.push_str(&setup.replace("@O_UNIT@", "1"));
+            s.push_str("    let n_blk = params.n_in / @BE@u;\n");
+            s.push_str(GLU_TREE_BODY);
+        }
+        Reduce::Subgroup => {
+            s.push_str(
+                "\n@compute @workgroup_size(64, 1, 1)\nfn main(\n    @builtin(workgroup_id) wg: vec3<u32>,\n    \
+                 @builtin(local_invocation_index) lidx: u32,\n    @builtin(subgroup_size) sg_size: u32,\n    \
+                 @builtin(subgroup_invocation_id) lane: u32,\n) {",
+            );
+            s.push_str(&setup.replace("@O_UNIT@", &SG_OUT_PER_WG.to_string()));
+            s.push_str("    let n_blk = params.n_in / @BE@u;\n");
+            s.push_str(GLU_SG_BODY);
+        }
+    }
+    s.replace("@BE4@", &(be / 4).to_string())
+        .replace("@BE@", &be.to_string())
+        .replace("@BB@", &bb.to_string())
+        .replace("@IPB@", &ipb.to_string())
+        .replace("@PAIRS@", &(SG_OUT_PER_WG / SG_ROWS).to_string())
+        .replace("@SGR@", &SG_ROWS.to_string())
+}
+
 /// Tiled prefill GEMM (`BM=64, BN=32, BK=32`) for `Q2_K` / `Q3_K` / `NVFP4`, spliced from the `Q6_K` GEMM so
 /// the tiling, shared-memory layout and epilogue stay identical; only the weight-dequantisation
 /// stage (writing one 32-value slice of 8 values per lane into `sb`) differs.
@@ -983,9 +1371,12 @@ mod tests {
     use crate::shaders::{has_wgsl_matvec_for, upload_packed_weight, WgpuComputePipelines, GEMM_MIN_ROWS};
     use tllm_gguf::GgmlType;
 
-    const ALL: [QKind; 14] = [
+    const ALL: [QKind; 17] = [
         QKind::Q2_0,
         QKind::Q4_0,
+        QKind::Q4_1,
+        QKind::Q5_0,
+        QKind::Q5_1,
         QKind::MXFP4,
         QKind::Q2K,
         QKind::Q3K,
