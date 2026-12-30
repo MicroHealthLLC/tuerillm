@@ -9,7 +9,10 @@
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 
+use tllm_gguf::GgmlType;
+
 use super::{Pipes, Rec};
+use crate::kquant_shaders::{small_matvec_wgsl, QKind};
 
 /// Pack the three Gated DeltaProduct projections `v [t][m*vd]`, `k [t][m*kd]`, `q [t][kd]` into the conv input
 /// `[t][v | k | q]` (`cd = m*vd + m*kd + kd` floats per token).
@@ -657,79 +660,6 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 }
 "#;
 
-/// Small-batch BF16 matvec for the loop-adapter projections (`rows <= 8`), one dispatch per projection with the
-/// elementwise epilogue folded in: `out[r][o] = (add ? out[r][o] : 0) + dot(W[o], x[r]) * (og == NONE ? 1 : tab[og + o])`.
-/// 8 output rows per workgroup, 32 lanes per row reading consecutive `u32` words (2 BF16 each); every weight word is
-/// read once for all `rows` activation rows. Down projection: `og = adapter_gate`, `add = 0`; up projection:
-/// `og = NONE`, `add = 1` writing straight into the pre-normed activation (`xn += up(gate * down(xn))`).
-pub const ADAPTER_BF16_WGSL: &str = r#"
-struct Params {
-    n_in: u32,
-    n_out: u32,
-    n_rows: u32,
-    w_off: u32,
-    og: u32,
-    add: u32,
-    _p0: u32,
-    _p1: u32,
-};
-@group(0) @binding(0) var<uniform> p: Params;
-@group(0) @binding(1) var<storage, read> x: array<f32>;
-@group(0) @binding(2) var<storage, read> w: array<u32>;
-@group(0) @binding(3) var<storage, read> tab: array<f32>;
-@group(0) @binding(4) var<storage, read_write> out: array<f32>;
-var<workgroup> red: array<f32, 2048>;
-
-@compute @workgroup_size(256, 1, 1)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let lane = lid.x & 31u;
-    let sub = lid.x >> 5u;
-    let o = wg.x * 8u + sub;
-    let valid = o < p.n_out;
-    var acc: array<f32, 8>;
-    for (var r: u32 = 0u; r < 8u; r = r + 1u) {
-        acc[r] = 0.0;
-    }
-    if (valid) {
-        let row_w = p.w_off + o * (p.n_in >> 1u);
-        for (var i: u32 = lane; i < (p.n_in >> 1u); i = i + 32u) {
-            let word = w[row_w + i];
-            let v0 = bitcast<f32>((word & 0xffffu) << 16u);
-            let v1 = bitcast<f32>(word & 0xffff0000u);
-            for (var r: u32 = 0u; r < p.n_rows; r = r + 1u) {
-                let xb = r * p.n_in + 2u * i;
-                acc[r] = acc[r] + x[xb] * v0 + x[xb + 1u] * v1;
-            }
-        }
-    }
-    for (var r: u32 = 0u; r < 8u; r = r + 1u) {
-        red[lid.x * 8u + r] = acc[r];
-    }
-    workgroupBarrier();
-    for (var s: u32 = 16u; s > 0u; s = s >> 1u) {
-        if (lane < s) {
-            for (var r: u32 = 0u; r < 8u; r = r + 1u) {
-                red[lid.x * 8u + r] = red[lid.x * 8u + r] + red[(lid.x + s) * 8u + r];
-            }
-        }
-        workgroupBarrier();
-    }
-    if (lane == 0u && valid) {
-        var g = 1.0;
-        if (p.og != 0xffffffffu) {
-            g = tab[p.og + o];
-        }
-        for (var r: u32 = 0u; r < p.n_rows; r = r + 1u) {
-            var v = red[lid.x * 8u + r] * g;
-            if (p.add != 0u) {
-                v = v + out[r * p.n_out + o];
-            }
-            out[r * p.n_out + o] = v;
-        }
-    }
-}
-"#;
-
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GatherParams {
@@ -860,7 +790,7 @@ struct AdapterParams {
     w_off: u32,
     og: u32,
     add: u32,
-    _p0: u32,
+    scale: f32,
     _p1: u32,
 }
 
@@ -917,6 +847,17 @@ pub(super) struct GdpScales {
 /// "No term" offset of [`FILM_WGSL`].
 pub(super) const NONE: u32 = u32::MAX;
 
+/// Quant types the fused small-matrix projection (`small_matvec_wgsl`) is built for.
+const ADAPTER_KINDS: [(GgmlType, QKind); 7] = [
+    (GgmlType::NVFP4, QKind::NVFP4),
+    (GgmlType::BF16, QKind::BF16),
+    (GgmlType::F16, QKind::F16),
+    (GgmlType::Q8_0, QKind::Q8_0),
+    (GgmlType::Q4K, QKind::Q4K),
+    (GgmlType::Q5K, QKind::Q5K),
+    (GgmlType::Q6K, QKind::Q6K),
+];
+
 pub(super) struct DoryPipes {
     gather: wgpu::ComputePipeline,
     film: wgpu::ComputePipeline,
@@ -928,7 +869,7 @@ pub(super) struct DoryPipes {
     prep: wgpu::ComputePipeline,
     scan: wgpu::ComputePipeline,
     gnorm: wgpu::ComputePipeline,
-    adapter: wgpu::ComputePipeline,
+    adapter: Vec<(GgmlType, wgpu::ComputePipeline)>,
     l_adapter: wgpu::BindGroupLayout,
     l_norm_film: wgpu::BindGroupLayout,
     l_gate_add: wgpu::BindGroupLayout,
@@ -958,7 +899,9 @@ impl DoryPipes {
         add(&self.prep, "gdp/conv_l2_gram");
         add(&self.scan, "gdp/scan");
         add(&self.gnorm, "gdp/gnorm");
-        add(&self.adapter, "loop/adapter");
+        for (ty, p) in &self.adapter {
+            add(p, &format!("loop/adapter_{ty:?}"));
+        }
     }
 
     pub(super) fn new(device: &wgpu::Device, p: &Pipes) -> Self {
@@ -1053,7 +996,10 @@ impl DoryPipes {
             prep: make("dory-prep", GDP_PREP_WGSL, &l_prep),
             scan: make("dory-scan", GDP_SCAN_WGSL, &l_scan),
             gnorm: make("dory-gnorm", GDP_GNORM_WGSL, &l_gnorm),
-            adapter: make("dory-adapter", ADAPTER_BF16_WGSL, &l_adapter),
+            adapter: ADAPTER_KINDS
+                .iter()
+                .map(|&(ty, kind)| (ty, make("dory-adapter", &small_matvec_wgsl(kind), &l_adapter)))
+                .collect(),
             l_adapter,
             l_norm_film,
             l_gate_add,
@@ -1345,21 +1291,31 @@ impl DoryPipes {
         r.dispatch(&self.gnorm, &self.l_gnorm, &[o, z, w, y], bytemuck::bytes_of(&prm), ((rows * groups) as u32, 1, 1))
     }
 
-    /// Fused small-batch BF16 adapter projection (see [`ADAPTER_BF16_WGSL`]). `w` is the weight's single chunk.
+    /// Whether [`Self::adapter_mv`] has a kernel for `ty`.
+    pub(super) fn has_adapter(&self, ty: GgmlType) -> bool {
+        self.adapter.iter().any(|(t, _)| *t == ty)
+    }
+
+    /// Fused small-batch (`rows <= 4`) projection with epilogue (see [`small_matvec_wgsl`]); `w` is the weight's
+    /// single chunk of type `ty`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn adapter_mv(
         &self,
         r: &mut Rec,
+        ty: GgmlType,
         w: &crate::wview::WeightView,
         x: &wgpu::Buffer,
         tab: &wgpu::Buffer,
         out: &wgpu::Buffer,
-        n_in: usize,
-        n_out: usize,
-        rows: usize,
+        dims: (usize, usize, usize),
         og: Option<usize>,
         add: bool,
+        scale: f32,
     ) -> Result<()> {
+        let Some((_, pipe)) = self.adapter.iter().find(|(t, _)| *t == ty) else {
+            anyhow::bail!("no adapter kernel for {ty:?}");
+        };
+        let (n_in, n_out, rows) = dims;
         let prm = AdapterParams {
             n_in: n_in as u32,
             n_out: n_out as u32,
@@ -1367,15 +1323,15 @@ impl DoryPipes {
             w_off: crate::wview::AsWeight::w_off(w),
             og: og.map_or(NONE, |o| o as u32),
             add: u32::from(add),
-            _p0: 0,
+            scale,
             _p1: 0,
         };
         r.dispatch(
-            &self.adapter,
+            pipe,
             &self.l_adapter,
             &[x, w, tab, out],
             bytemuck::bytes_of(&prm),
-            ((n_out as u32).div_ceil(8), 1, 1),
+            ((n_out as u32).div_ceil(2), 1, 1),
         )
     }
 }
@@ -1397,7 +1353,6 @@ mod tests {
             ("GDP_PREP_WGSL", GDP_PREP_WGSL),
             ("GDP_SCAN_WGSL", GDP_SCAN_WGSL),
             ("GDP_GNORM_WGSL", GDP_GNORM_WGSL),
-            ("ADAPTER_BF16_WGSL", ADAPTER_BF16_WGSL),
         ] {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
@@ -1425,6 +1380,108 @@ mod tests {
         device.poll(wgpu::Maintain::Wait);
         let v: Vec<f32> = bytemuck::cast_slice(&sl.get_mapped_range()).to_vec();
         v
+    }
+
+    /// The fused small-matrix projection (adapter kernels) equals the generic matvec plus its epilogue for every
+    /// supported quant type, with and without the gate / accumulate terms.
+    #[test]
+    fn adapter_small_matvec_matches_generic_matvec() {
+        if crate::device::probe_adapters().is_empty() {
+            return;
+        }
+        let (_, device, queue) = crate::device::open_device(None).unwrap();
+        let p = Pipes::new(&device);
+        let dp = DoryPipes::new(&device, &p);
+        let generic = crate::shaders::WgpuComputePipelines::compile_with(&device, false);
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("p"),
+            size: super::super::PARAM_SLOT * 8,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut rng = Lcg(5);
+        for (ty, row_bytes_fn) in [
+            (GgmlType::NVFP4, (|n: usize| n / 64 * 36) as fn(usize) -> usize),
+            (GgmlType::BF16, |n| n * 2),
+            (GgmlType::Q8_0, |n| n / 32 * 34),
+        ] {
+            for &(n_in, n_out) in &[(256usize, 96usize), (3072, 33), (256, 3072)] {
+                for rows in 1..=4usize {
+                    let rb = row_bytes_fn(n_in);
+                    let mut w = vec![0u8; rb * n_out];
+                    for b in w.iter_mut() {
+                        *b = (rng.next().to_bits() >> 8) as u8;
+                    }
+                    // Keep every block scale finite: NVFP4 UE4M3 bytes at each block's first 4 bytes, f16 / bf16 exponents.
+                    match ty {
+                        GgmlType::NVFP4 => {
+                            for blk in w.chunks_mut(36) {
+                                for s in &mut blk[..4] {
+                                    *s = 0x20 + (*s & 7);
+                                }
+                            }
+                        }
+                        GgmlType::BF16 => {
+                            for pair in w.chunks_mut(2) {
+                                pair[1] = (pair[1] & 0x3f) | 0x20 & 0x7f;
+                                pair[1] &= 0x7f;
+                            }
+                        }
+                        GgmlType::Q8_0 => {
+                            for blk in w.chunks_mut(34) {
+                                let d = half::f16::from_f32(0.01 + 0.001 * (blk[3] & 7) as f32).to_bits().to_le_bytes();
+                                blk[0] = d[0];
+                                blk[1] = d[1];
+                            }
+                        }
+                        _ => {}
+                    }
+                    let wbuf = crate::shaders::upload_packed_weight(&device, "w", &w);
+                    let x: Vec<f32> = (0..rows * n_in).map(|_| rng.next()).collect();
+                    let tab: Vec<f32> = (0..n_out + 8).map(|_| rng.next()).collect();
+                    let base: Vec<f32> = (0..rows * n_out).map(|_| rng.next()).collect();
+                    let want = generic.matmul_packed(&device, &queue, ty, &wbuf, &x, n_in, n_out, rows).unwrap();
+                    let mk = |d: &[f32]| {
+                        let b = super::super::scratch_buf(&device, "t", d.len().max(4));
+                        queue.write_buffer(&b, 0, bytemuck::cast_slice(d));
+                        b
+                    };
+                    let view = crate::wview::WeightView::whole(wbuf.clone());
+                    for (og, add, scale) in [(None, false, 1.0f32), (Some(3usize), true, 0.37)] {
+                        let (bx, btab, bout) = (mk(&x), mk(&tab), mk(&base));
+                        let mut enc = device.create_command_encoder(&Default::default());
+                        {
+                            let pass = enc.begin_compute_pass(&Default::default()).forget_lifetime();
+                            let mut r = Rec {
+                                device: &device,
+                                queue: &queue,
+                                params: &params,
+                                pass: Some(pass),
+                                slot: 0,
+                                max_wg: 65535,
+                                enc: None,
+                                timer: None,
+                            };
+                            dp.adapter_mv(&mut r, ty, &view, &bx, &btab, &bout, (n_in, n_out, rows), og, add, scale)
+                                .unwrap();
+                        }
+                        queue.submit([enc.finish()]);
+                        let got = readback(&device, &queue, &bout, rows * n_out);
+                        for r in 0..rows {
+                            for o in 0..n_out {
+                                let g = og.map_or(1.0, |c| tab[c + o]);
+                                let e = want[r * n_out + o] * scale * g + if add { base[r * n_out + o] } else { 0.0 };
+                                let v = got[r * n_out + o];
+                                assert!(
+                                    (e - v).abs() <= 2e-3 * (1.0 + e.abs()),
+                                    "{ty:?} n_in={n_in} n_out={n_out} rows={rows} og={og:?} [{r}][{o}]: want {e} got {v}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The fused conv + L2 + Gram prep and Gram-folded scan equal the generic gather -> conv -> L2 -> step chain

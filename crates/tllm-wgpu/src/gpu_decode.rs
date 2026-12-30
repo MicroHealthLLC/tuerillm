@@ -2597,38 +2597,39 @@ impl GpuDecoder {
                 if let (Some(dy), Some(c)) = (d.dory.as_ref(), dory_cfg) {
                     if let Some(Some((down, up))) = dy.adapters.get(ph) {
                         let rank = c.adapter_rank;
-                        // Two fused dispatches when both projections are single-chunk unscaled BF16 (decode / verify).
-                        let fast = |n: &str| {
-                            accel
-                                .gpu_weight(n)
-                                .filter(|w| w.ty == GgmlType::BF16 && w.chunks.len() == 1 && w.scale == 1.0)
+                        // Two fused dispatches (projection + epilogue each) when both are single-chunk weights of a
+                        // supported quant type: decode / small verify batches.
+                        let fast = |n: &str, n_in: usize| {
+                            accel.gpu_weight(n).filter(|w| {
+                                w.chunks.len() == 1 && self.dory.has_adapter(w.ty) && check_kquant_align(w.ty, n_in)
+                            })
                         };
-                        if let (true, Some(wd), Some(wu)) =
-                            (m <= 8 && rank % 64 == 0 && hidden % 64 == 0, fast(down), fast(up))
-                        {
+                        if let (true, Some(wd), Some(wu)) = (m <= 4, fast(down, hidden), fast(up, rank)) {
+                            let (dd, du) = ((hidden, rank, m), (rank, hidden, m));
+                            let ag = Some(row + 3 * hidden);
                             self.dory.adapter_mv(
                                 r,
+                                wd.ty,
                                 &wd.chunks[0].buf,
                                 &s.xn,
                                 tab,
                                 &s.fg,
-                                hidden,
-                                rank,
-                                m,
-                                Some(row + 3 * hidden),
+                                dd,
+                                ag,
                                 false,
+                                wd.scale,
                             )?;
                             self.dory.adapter_mv(
                                 r,
+                                wu.ty,
                                 &wu.chunks[0].buf,
                                 &s.fg,
                                 tab,
                                 &s.xn,
-                                rank,
-                                hidden,
-                                m,
+                                du,
                                 None,
                                 true,
+                                wu.scale,
                             )?;
                             return Ok(());
                         }
