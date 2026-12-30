@@ -49,14 +49,26 @@ type Term = Terminal<cells::Painter<CrosstermBackend<std::io::Stdout>>>;
 
 /// What the background work tells the loop.
 enum Msg {
-    Reply { reasoning: bool, text: String },
-    ReplyDone { stats: String },
+    Reply {
+        reasoning: bool,
+        text: String,
+    },
+    ReplyDone {
+        stats: String,
+    },
     ReplyError(String),
-    CmdOutput { entry: usize, text: String },
-    CmdDone { entry: usize, status: String },
+    CmdOutput {
+        entry: usize,
+        text: String,
+    },
+    CmdDone {
+        entry: usize,
+        status: String,
+    },
     ServerReady(Vec<String>),
     ServerLog(String),
-    ServerExited(String),
+    /// A server started here exited: (its PID, why).
+    ServerExited(Option<u32>, String),
     Connected(Box<Conn>),
     Notice(Level, String),
     Markdown(String),
@@ -458,7 +470,11 @@ impl Session {
                     Err(e) => self.app.notice(Level::Error, format!("{e:#}")),
                 }
             }
-            Msg::ServerExited(why) => {
+            Msg::ServerExited(exited_pid, why) => {
+                // A model switch already replaced this server: ignore the old one's exit.
+                if self.server.as_ref().is_some_and(|s| s.pid != exited_pid) {
+                    return;
+                }
                 if matches!(self.app.busy, Some(Busy::Loading(_))) {
                     self.app.busy = None;
                     self.app.activity.clear();
@@ -1021,12 +1037,40 @@ impl Session {
     }
 
     async fn start_server(&mut self, source: &str) {
-        if self.server.is_some() {
-            self.app.notice(Level::Warn, "A server started here is already running. /stop it first.");
-            return;
-        }
         let port = self.config.server.port;
         let url = default_local_url(&self.config, port);
+        // Switching models: unload the running TueriLLM server (ours or one left by an earlier
+        // session) and wait for the port to free up before loading the new model.
+        if let Some(mut old) = self.server.take() {
+            if let Some(cancel) = old.cancel.take() {
+                let _ = cancel.send(());
+            }
+            self.app.notice(Level::Info, format!("Unloading {}…", old.model));
+            self.server = Some(Server { cancel: None, model: old.model, log: old.log, pid: old.pid });
+        } else if let Some(pid) = monitor::pid_on_port(port) {
+            if !monitor::is_tuerillm_process(pid) {
+                self.app.notice(
+                    Level::Warn,
+                    format!("Port {port} is used by pid {pid}, which is not TueriLLM. Stop it first."),
+                );
+                return;
+            }
+            if let Err(e) = monitor::terminate(pid) {
+                return self.app.notice(Level::Error, format!("Stopping the running server (pid {pid}): {e}"));
+            }
+            self.app.notice(Level::Info, format!("Unloading the running server (pid {pid})…"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while monitor::pid_on_port(port).is_some() {
+            if Instant::now() > deadline {
+                return self
+                    .app
+                    .notice(Level::Error, format!("The old server is still on port {port} after 45 s; try /stop."));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        self.server = None;
+        self.conn = None;
         if let Ok(client) = ClientTls::default().client(&self.config) {
             if fetch_live_models(&client, &url, default_plain_key(&self.config).as_deref()).await.is_ok() {
                 self.app.notice(Level::Warn, format!("Something already serves {url}. Use /model, or stop it first."));
@@ -1073,12 +1117,12 @@ impl Session {
                     s = child.wait() => {
                         let why = if ready { String::new() } else { tail(&log, 15) };
                         let why = match s { Ok(s) if why.is_empty() && !s.success() => format!("{s}"), _ => why };
-                        let _ = tx.send(Msg::ServerExited(why));
+                        let _ = tx.send(Msg::ServerExited(pid, why));
                         return;
                     }
                     _ = &mut cancel_rx => {
                         let _ = child.kill().await;
-                        let _ = tx.send(Msg::ServerExited(String::new()));
+                        let _ = tx.send(Msg::ServerExited(pid, String::new()));
                         return;
                     }
                     _ = ticker.tick() => {
