@@ -19,6 +19,7 @@ jobs:
   # golden tests on it.
   gpu-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -31,4 +32,4 @@ jobs:
         run: |
           export VK_ICD_FILENAMES="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)"
           echo "Vulkan ICD: $VK_ICD_FILENAMES"
-          cargo test -p tllm-wgpu
+          cargo test -p tllm-wgpu -- --test-threads=2
