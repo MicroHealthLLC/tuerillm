@@ -146,7 +146,7 @@ tuerillm serve --mode desktop qwen4-35b-a3b
 |---:|---|---|---|---|---:|---:|---|
 | 1 | `lfm2.5-8b-a1b` | **LFM2.5-8B-A1B** | LocalMaxxer | 8B (1B active) | 4 GiB | 8 GiB | `5.2–8.5 GiB` (`Q4_K_M`, `UD-Q4_K_XL`, `Q8_0`) — ~150 tok/s entry tier |
 | 2 | `inkling-2-mini` | **Inkling 2 Mini** | Strata + Colibri | Mini MoE (2.5B) | 4 GiB | 12 GiB | `9.1–21.3 GiB` (GSQ-RCO `Q2_K_XL`/`IQ3_S`, `UD-IQ4_XS`/`UD-Q4_K_XL`/`UD-Q8_K_XL`) |
-| 3 | `qwen4-35b-a3b` | **Qwen4-35B-A3B** | Strata + LocalMaxxer + Colibri | 35B (3B active) | 6 GiB | 16 GiB | `12.5–34.1 GiB` (GSQ-RCO `IQ2_S`/`IQ3_S`/`Q4_K_S`, `UD-IQ3_XXS`/`IQ4_XS`/`Q4_K_XL`) |
+| 3 | `qwen4-35b-a3b` | **Qwen4-35B-A3B** | Strata + LocalMaxxer + Colibri | 35B (3B active) | 6 GiB | 16 GiB | `12.5–19.5 GiB` (ISTA-DASLab GSQ-RCO `IQ2_S`/`Q2_K_XL`/`IQ3_XXS`/`Q3_K_XXS`/`IQ3_S`/`Q3_K`/`Q3_K_XL`/`Q4_K_S`, plus the shared n-gram table) |
 | 4 | `muse-glimmer-1.5-30b` | **Meta Muse-Glimmer 1.5 30B** | Strata | 28B dense | 6 GiB | 16 GiB | `10.2–27.6 GiB` (GSQ-RCO `IQ2/IQ3`, `UD-Q4_K_XL`, `INT4-Q4_K`, `Q8_0`) + DFlash-2 & Vision |
 | 5 | `qwen3.6-35b-a3b` | **Qwen3.6-35B-A3B** | Strata + Colibri | 35B (3B active) | 8 GiB | 16 GiB | `21.5–37.5 GiB` (`UD-Q4_K_XL`, `UD-Q6_K_XL`, `Q8_0`) |
 | 6 | `ornith-1.5-35b-a3b` | **Ornith-1.5-35B-A3B** | Strata | 35B (3B active) | 8 GiB | 16 GiB | `21.0–37.0 GiB` (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`) |
