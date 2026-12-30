@@ -21,6 +21,9 @@ mod dory2;
 #[cfg(test)]
 pub(crate) mod dory2_test;
 mod inkling2;
+mod qwen4;
+#[cfg(test)]
+pub(crate) mod qwen4_test;
 pub(crate) mod nemotron_h;
 #[cfg(test)]
 pub(crate) mod nemotron_h_test;
@@ -1242,6 +1245,8 @@ pub struct CpuGgufBackend {
     embd_norm_b: Option<Vec<f32>>,
     layers: Vec<DesktopLayer>,
     inkling2: Option<inkling2::Inkling2Model>,
+    /// Qwen4-35B-A3B (`qwen4exp`): hyper-connections + Gated DeltaNet + QSA attention + PLE + MoE.
+    qwen4: Option<qwen4::Qwen4Model>,
     /// Dory2.0 loop machinery; `layers` stay physical while `kv_dims` / `initial_recurrent` / `SeqState` are per *virtual* layer.
     dory2: Option<Dory2Model>,
     /// Per-sequence Dory2 loop count `K`.
@@ -1323,7 +1328,17 @@ impl CpuGgufBackend {
             inkling2_model = Some(m);
         }
 
-        for i in 0..if inkling2_model.is_some() || dory2_model.is_some() { 0 } else { cfg.n_layers } {
+        let mut qwen4_model = None;
+        if cfg.family == Family::Qwen4 {
+            let m = qwen4::Qwen4Model::load(&gguf, &cfg, &plan, &mut next_bank_id)?;
+            kv_dims = m.kv_dims.clone();
+            initial_recurrent = m.initial.clone();
+            has_recurrent = true;
+            snapshot_bytes = m.snapshot_bytes;
+            qwen4_model = Some(m);
+        }
+
+        for i in 0..if inkling2_model.is_some() || dory2_model.is_some() || qwen4_model.is_some() { 0 } else { cfg.n_layers } {
             if cfg.family == Family::NemotronH {
                 let (layer, kv_dim, rec, snap) = nemotron_h::load_layer(&gguf, &cfg, &plan, i, &mut next_bank_id)?;
                 has_recurrent |= rec.is_some();
@@ -1517,7 +1532,7 @@ impl CpuGgufBackend {
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.post_attention_norm.bias"))?);
                     (None, None, ffn_nw, ffn_nb)
                 }
-                Family::Lfm2 | Family::Inkling2 | Family::NemotronH | Family::Dory2 => (
+                Family::Lfm2 | Family::Inkling2 | Family::NemotronH | Family::Dory2 | Family::Qwen4 => (
                     None,
                     None,
                     load_opt_f32_vec(&gguf, &format!("{p}.ffn_norm.weight"))?,
@@ -1605,7 +1620,9 @@ impl CpuGgufBackend {
             };
 
             let (post_ffn_norm_w, post_ffn_norm_b) = match cfg.family {
-                Family::Qwen35 | Family::Lfm2 | Family::Inkling2 | Family::NemotronH | Family::Dory2 => (None, None),
+                Family::Qwen35 | Family::Lfm2 | Family::Inkling2 | Family::NemotronH | Family::Dory2 | Family::Qwen4 => {
+                    (None, None)
+                }
                 Family::MuseGlimmer | Family::Ripple | Family::Generic => {
                     let w = load_opt_f32_vec(&gguf, &format!("{p}.post_ffw_norm.weight"))?
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.ffn_post_norm.weight"))?)
@@ -1665,6 +1682,7 @@ impl CpuGgufBackend {
             embd_norm_b,
             layers,
             inkling2: inkling2_model,
+            qwen4: qwen4_model,
             dory2: dory2_model,
             seq_loops: HashMap::new(),
             has_vres,
@@ -2565,6 +2583,9 @@ impl CpuGgufBackend {
         }
         if self.dory2.is_some() {
             return self.forward_dory2(it, accel, all_logits);
+        }
+        if self.qwen4.is_some() {
+            return self.forward_qwen4(it, accel, all_logits);
         }
         let t_n = it.tokens.len();
         let h = self.cfg.hidden;

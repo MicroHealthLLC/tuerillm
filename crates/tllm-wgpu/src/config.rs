@@ -68,6 +68,9 @@ pub enum Family {
     /// NoPE GQA attention and squared-ReLU MLP sublayers; the middle block of layers runs `K` times with loop
     /// conditioning (FiLM + low-rank adapters) and a gated state blend. Every sublayer is one residual block.
     Dory2,
+    /// Qwen4-35B-A3B (`qwen4exp`): 4-stream hyper-connections around every mixer / MoE, Gated DeltaNet (3 of 4 layers)
+    /// and sparse (QSA, indexer-selected) gated attention, 256-expert MoE + shared expert, and one n-gram PLE layer.
+    Qwen4,
 }
 
 /// Dory2.0 loop / layer metadata (`dory2.*` GGUF keys; llama.cpp `src/models/dory2.cpp`).
@@ -142,6 +145,7 @@ impl Family {
             "inkling2" | "inkling2_loop" => Self::Inkling2,
             "nemotron_h" | "nemotron_h_moe" => Self::NemotronH,
             "dory2" => Self::Dory2,
+            "qwen4exp" => Self::Qwen4,
             _ => Self::Generic,
         }
     }
@@ -171,6 +175,7 @@ pub fn is_supported_architecture(arch: &str) -> bool {
             | "nemotron_h"
             | "nemotron_h_moe"
             | "dory2"
+            | "qwen4exp"
     )
 }
 
@@ -374,6 +379,15 @@ impl DesktopModelConfig {
             Family::Dory2 => dory.as_ref().map_or_else(Vec::new, |d| d.pattern.iter().map(|&c| c == 'M').collect()),
             Family::NemotronH => nemotron_layers.iter().map(|&k| k == NemotronLayer::Mamba).collect(),
             Family::Lfm2 => n_kv_heads_per_layer.iter().map(|&k| k == 0).collect(),
+            Family::Qwen4 => match g.arch_key("attention.recurrent_layers") {
+                Some(Value::Array(a)) if a.len() >= n_layers => {
+                    a.iter().take(n_layers).map(|v| v.as_bool().unwrap_or(false)).collect()
+                }
+                _ => {
+                    let interval = u("full_attention_interval").unwrap_or(4).max(1) as usize;
+                    (0..n_layers).map(|i| (i + 1) % interval != 0).collect()
+                }
+            },
             Family::Qwen35 => {
                 let interval = u("full_attention_interval").unwrap_or(4).max(1) as usize;
                 (0..n_layers).map(|i| (i + 1) % interval != 0).collect()
@@ -388,7 +402,7 @@ impl DesktopModelConfig {
         let n_kv_heads = n_kv_heads_per_layer.iter().copied().max().unwrap_or(n_q_heads).max(1);
 
         let rope_kind = match family {
-            Family::Lfm2 | Family::Qwen35 => RopeKind::Neox,
+            Family::Lfm2 | Family::Qwen35 | Family::Qwen4 => RopeKind::Neox,
             Family::MuseGlimmer => RopeKind::Norm,
             Family::Ripple => RopeKind::Neox,
             Family::Inkling2 | Family::NemotronH | Family::Dory2 => RopeKind::None,
@@ -520,7 +534,7 @@ impl DesktopModelConfig {
         // `norm_w` is chosen per architecture in llama.cpp's graph builders.
         let moe_norm_weights = match arch_str {
             "qwen2moe" => false,
-            "lfm2moe" | "qwen3moe" | "qwen35moe" | "inkling2" | "inkling2_loop" => true,
+            "lfm2moe" | "qwen3moe" | "qwen35moe" | "qwen4exp" | "inkling2" | "inkling2_loop" => true,
             _ => b("expert_weights_norm").unwrap_or(true),
         };
         let expert_weights_scale = f("expert_weights_scale").unwrap_or(0.0) as f32;
@@ -633,7 +647,7 @@ impl DesktopModelConfig {
         if !is_supported_architecture(&self.arch_raw) {
             anyhow::bail!(
                 "unsupported Desktop Mode GGUF architecture '{}' (rejected by tllm_wgpu::config::is_supported_architecture). \
-                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2.",
+                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen4exp, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2.",
                 self.arch_raw
             );
         }
