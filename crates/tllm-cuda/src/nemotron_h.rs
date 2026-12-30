@@ -968,6 +968,13 @@ fn nh_dense_min() -> usize {
     *V.get_or_init(|| std::env::var("TLLM_NH_DENSE").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
 }
 
+/// `TLLM_NH_FUSE=0` disables the fused residual add + RMSNorm + ActQ8 kernel between layers (prefill only: for
+/// decode-sized batches the separate small kernels measured faster).
+fn nh_fuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("TLLM_NH_FUSE").is_ok_and(|v| v == "0"))
+}
+
 struct MoeScratch {
     z_act: CudaSlice<u8>,
     counts: CudaSlice<u32>,
@@ -1007,6 +1014,8 @@ pub struct NemotronHBackend {
     top_ids: RefCell<CudaSlice<u32>>,
     top_w: RefCell<CudaSlice<f32>>,
     moe_bufs: RefCell<MoeScratch>,
+    /// `ActQ8` of the normed hidden state (written by the fused add + RMSNorm kernel).
+    x_act: RefCell<CudaSlice<u8>>,
     /// Fragment-ordered `Q8_0` copies of the dense projections keyed by the plain weight's device address
     /// (decode batches of 2..=64 rows run them on the split-K tensor-core kernels).
     dense_frag: HashMap<u64, FragDense>,
@@ -1180,6 +1189,7 @@ impl NemotronHBackend {
             top_ids: RefCell::new(s.alloc_zeros::<u32>(max_rows * tk)?),
             top_w: RefCell::new(s.alloc_zeros::<f32>(max_rows * tk)?),
             moe_bufs: RefCell::new(moe_bufs),
+            x_act: RefCell::new(s.alloc_zeros::<u8>(1)?),
             dense_frag: dense_frag.into_inner(),
             zero_ids: s.alloc_zeros::<u32>(64)?,
             ones_w: s.clone_htod(&[1.0f32; 64])?,
@@ -1237,6 +1247,17 @@ impl NemotronHBackend {
     }
 
     fn proj(&self, b: &Batch, w: &QuantWeight, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+        self.proj_a(b, w, x, None)
+    }
+
+    /// [`Self::proj`] reusing the `ActQ8` quantization `act` of `x` where the kernel takes one.
+    fn proj_a(
+        &self,
+        b: &Batch,
+        w: &QuantWeight,
+        x: &CudaSlice<f32>,
+        act: Option<&CudaSlice<u8>>,
+    ) -> Result<CudaSlice<f32>> {
         let mut out = self.buf(w.n_out)?;
         let dm = nh_dense_min();
         if dm > 0 && (dm..=crate::moe::MAX_TOKENS).contains(&b.m) && !self.dense_frag.is_empty() {
@@ -1266,18 +1287,25 @@ impl NemotronHBackend {
                 return Ok(out);
             }
         }
-        w.matmul(&self.k, &mut out, x, None, b.m as u32)?;
+        w.matmul(&self.k, &mut out, x, act, b.m as u32)?;
         Ok(out)
     }
 
     // ---- mixers ----------------------------------------------------------------------------
 
-    fn run_mamba(&self, b: &Batch, w: &MambaW, j: usize, normed: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+    fn run_mamba(
+        &self,
+        b: &Batch,
+        w: &MambaW,
+        j: usize,
+        normed: &CudaSlice<f32>,
+        act: Option<&CudaSlice<u8>>,
+    ) -> Result<CudaSlice<f32>> {
         let c = &self.cfg;
         let (m, p_dim, cd, di) = (b.m, c.proj_dim(), c.conv_dim(), c.d_inner());
         ensure!(w.in_proj.n_out == p_dim, "in_proj width {} != {p_dim}", w.in_proj.n_out);
         self.lap("pre");
-        let proj = self.proj(b, &w.in_proj, normed)?;
+        let proj = self.proj_a(b, &w.in_proj, normed, act)?;
         self.lap("in_proj");
         let ni = b.n_items;
         let conv_ptrs = b.conv_ptrs.slice(j * ni..(j + 1) * ni);
@@ -1407,13 +1435,20 @@ impl NemotronHBackend {
         Ok(out)
     }
 
-    fn run_attn(&self, b: &Batch, w: &AttnW, a: usize, normed: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+    fn run_attn(
+        &self,
+        b: &Batch,
+        w: &AttnW,
+        a: usize,
+        normed: &CudaSlice<f32>,
+        act: Option<&CudaSlice<u8>>,
+    ) -> Result<CudaSlice<f32>> {
         let c = &self.cfg;
         let (m, hd) = (b.m, c.attn_hd);
         let q_dim = c.n_q * hd;
-        let q = self.proj(b, &w.q, normed)?;
-        let kk = self.proj(b, &w.k, normed)?;
-        let vv = self.proj(b, &w.v, normed)?;
+        let q = self.proj_a(b, &w.q, normed, act)?;
+        let kk = self.proj_a(b, &w.k, normed, act)?;
+        let vv = self.proj_a(b, &w.v, normed, act)?;
         self.lap("attn_qkv");
         let mut attn = self.buf(q_dim)?;
         let scale = 1.0 / (hd as f32).sqrt();
@@ -1500,7 +1535,13 @@ impl NemotronHBackend {
         Ok(out)
     }
 
-    fn run_moe(&self, b: &Batch, w: &MoeW, normed: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+    fn run_moe(
+        &self,
+        b: &Batch,
+        w: &MoeW,
+        normed: &CudaSlice<f32>,
+        act: Option<&CudaSlice<u8>>,
+    ) -> Result<CudaSlice<f32>> {
         let c = &self.cfg;
         let (m, h, ne, tk) = (b.m, c.hidden, c.n_exp, c.top_k);
         self.lap("pre");
@@ -1627,7 +1668,7 @@ impl NemotronHBackend {
         drop((ids, tw));
         self.lap("experts");
         // Shared expert: down(relu(up(x))^2).
-        let mut sh = self.proj(b, &w.up_sh, normed)?;
+        let mut sh = self.proj_a(b, &w.up_sh, normed, act)?;
         self.k.sqrelu_inplace(&mut sh, 0.0, (m * c.shared_ff) as u32)?;
         let shd = self.proj(b, &w.down_sh, &sh)?;
         self.give(sh);
@@ -1637,8 +1678,14 @@ impl NemotronHBackend {
         Ok(out)
     }
 
-    fn run_mlp(&self, b: &Batch, w: &MlpW, normed: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
-        let mut up = self.proj(b, &w.up, normed)?;
+    fn run_mlp(
+        &self,
+        b: &Batch,
+        w: &MlpW,
+        normed: &CudaSlice<f32>,
+        act: Option<&CudaSlice<u8>>,
+    ) -> Result<CudaSlice<f32>> {
+        let mut up = self.proj_a(b, &w.up, normed, act)?;
         self.k.sqrelu_inplace(&mut up, 0.0, (b.m * w.up.n_out) as u32)?;
         let out = self.proj(b, &w.down, &up)?;
         self.give(up);
@@ -1653,22 +1700,53 @@ impl NemotronHBackend {
         let prof = nh_profile();
         let mut t0 = std::time::Instant::now();
         let mut acc = [0f64; 4];
-        for (i, layer) in self.layers.iter().enumerate() {
-            let norm_w = match layer {
+        // Residual add + next layer's RMSNorm + ActQ8 quantization in one kernel (`TLLM_NH_FUSE=0` keeps them apart).
+        let fuse = nh_fuse() && h.is_multiple_of(32) && m > crate::moe::MAX_TOKENS;
+        fn norm_of(layer: &LayerW) -> &CudaSlice<f32> {
+            match layer {
                 LayerW::Mamba(w) => &w.norm,
                 LayerW::Attn(w) => &w.norm,
                 LayerW::Moe(w) => &w.norm,
                 LayerW::Mlp(w) => &w.norm,
-            };
-            let normed = self.norm(b, &x, norm_w)?;
+            }
+        }
+        let mut xact = self.x_act.borrow_mut();
+        if fuse {
+            let need = self.rows_cap.get() * (h / 32) * 40;
+            if xact.len() < need {
+                *xact = self.s.alloc_zeros::<u8>(need)?;
+            }
+        }
+        let n_layers = self.layers.len();
+        let mut normed = self.norm(b, &x, norm_of(&self.layers[0]))?;
+        let mut have_act = false;
+        for (i, layer) in self.layers.iter().enumerate() {
+            let act = have_act.then_some(&*xact);
             let out = match layer {
-                LayerW::Mamba(w) => self.run_mamba(b, w, self.ord[i], &normed)?,
-                LayerW::Attn(w) => self.run_attn(b, w, self.ord[i], &normed)?,
-                LayerW::Moe(w) => self.run_moe(b, w, &normed)?,
-                LayerW::Mlp(w) => self.run_mlp(b, w, &normed)?,
+                LayerW::Mamba(w) => self.run_mamba(b, w, self.ord[i], &normed, act)?,
+                LayerW::Attn(w) => self.run_attn(b, w, self.ord[i], &normed, act)?,
+                LayerW::Moe(w) => self.run_moe(b, w, &normed, act)?,
+                LayerW::Mlp(w) => self.run_mlp(b, w, &normed, act)?,
             };
             self.give(normed);
-            self.k.add_assign(&mut x, &out, (m * h) as u32)?;
+            if fuse && i + 1 < n_layers {
+                let mut nn = self.buf(h)?;
+                self.k.rms_norm_add_quantize_q8(
+                    &mut xact,
+                    Some(&mut nn),
+                    &mut x,
+                    &out,
+                    norm_of(&self.layers[i + 1]),
+                    self.cfg.eps,
+                    m as u32,
+                    h as u32,
+                )?;
+                normed = nn;
+                have_act = true;
+            } else {
+                self.k.add_assign(&mut x, &out, (m * h) as u32)?;
+                normed = if i + 1 < n_layers { self.norm(b, &x, norm_of(&self.layers[i + 1]))? } else { self.buf(h)? };
+            }
             self.give(out);
             if prof {
                 self.s.synchronize()?;
@@ -1682,6 +1760,7 @@ impl NemotronHBackend {
                 t0 = std::time::Instant::now();
             }
         }
+        self.give(normed);
         if prof && (m <= 64 || nh_profile_level() >= 2) {
             eprintln!(
                 "NH_PROF m={m} mamba {:.2} ms attn {:.2} ms moe {:.2} ms mlp {:.2} ms",
