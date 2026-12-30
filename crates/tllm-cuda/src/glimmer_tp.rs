@@ -64,6 +64,9 @@ pub struct GlimMmvq {
     /// Int8 tensor-core `Q4_K` GEMVs for `2 <= m <= 32` (`KQ_MMA_NAMES`, `gemv_kq_mma.rs`, `sm_80+`); default on
     /// (`TLLM_GLIM_KQ_MMA=0` disables).
     kq_mma: Option<Vec<cudarc::driver::CudaFunction>>,
+    /// fp16 tensor-core `Q4_K` GEMVs for `9 <= m <= 32` (`KQ_F16_NAMES`, `gemv_kq_f16.rs`); default on
+    /// (`TLLM_GLIM_KQ_F16=0` disables).
+    kq_f16: Option<Vec<cudarc::driver::CudaFunction>>,
     /// Shared partials scratch (16 MiB): used sequentially by `sk` and `df_attn` on the same stream.
     part: Option<CudaSlice<f32>>,
     /// Fragment-ordered activation scratch for the `_rp` int8 tensor-core GEMVs (`actq8_repack_mma_f32`).
@@ -117,6 +120,15 @@ impl GlimMmvq {
         "gemv_q6_k_mma_rp_nt2_f32",
         "gemv_q6_k_mma_rp_nt4_f32",
         "actq8_repack_mma_f32",
+    ];
+    /// `[q4_k f16 nt1, nt2, nt4, actq8 -> fragment-ordered f16]` (`gemv_kq_f16.rs`).
+    pub const KQ_F16_NAMES: [&'static str; 6] = [
+        "gemv_q4_k_f16_nt1_f32",
+        "gemv_q4_k_f16_nt2_f32",
+        "gemv_q4_k_f16_nt4_f32",
+        "actq8_to_f16_frag_f32",
+        "gemv_q4_k_f16s_nt2_f32",
+        "gemv_q4_k_f16s_nt4_f32",
     ];
     const DF_ATTN_NAMES: [&'static str; 2] = ["dflash_attn_g4_hd128_f32", "dflash_attn_reduce_f32"];
     const DF_ATTN16_NAMES: [&'static str; 2] = ["dflash_attn16_g4_hd128_f32", "dflash_attn16_reduce_f32"];
@@ -187,6 +199,12 @@ impl GlimMmvq {
         if has_kq_mma {
             names.extend(&Self::KQ_MMA_NAMES);
         }
+        let has_kq_f16 = has_kq_mma
+            && !off("TLLM_GLIM_KQ_F16")
+            && crate::gemma::gk::extract_entries(src, &Self::KQ_F16_NAMES).is_some();
+        if has_kq_f16 {
+            names.extend(&Self::KQ_F16_NAMES);
+        }
         let has_fused = !off("TLLM_GLIM_FUSE") && crate::gemma::gk::extract_entries(src, &Self::FUSED_NAMES).is_some();
         if has_fused {
             names.extend(&Self::FUSED_NAMES);
@@ -219,6 +237,8 @@ impl GlimMmvq {
         let kq2 = if has_kq2 { Some(Self::KQ2_NAMES.iter().map(|n| f(n)).collect::<Result<Vec<_>>>()?) } else { None };
         let kq_mma =
             if has_kq_mma { Some(Self::KQ_MMA_NAMES.iter().map(|n| f(n)).collect::<Result<Vec<_>>>()?) } else { None };
+        let kq_f16 =
+            if has_kq_f16 { Some(Self::KQ_F16_NAMES.iter().map(|n| f(n)).collect::<Result<Vec<_>>>()?) } else { None };
         let fused = if has_fused {
             Some(GlimFusedFns {
                 post_norm_add_pre_norm_quant_q8: f("glim_post_norm_add_pre_norm_quant_q8")?,
@@ -258,6 +278,7 @@ impl GlimMmvq {
             kq,
             kq2,
             kq_mma,
+            kq_f16,
             part,
             xrp: std::sync::Mutex::new(xrp),
             min_m,
@@ -832,6 +853,40 @@ impl GlimMmvq {
                 2
             }
         };
+        if let (Some(f16k), true, true) = (&self.kq_f16, m > 8, ty == tllm_gguf::GgmlType::Q4K) {
+            let nt = if m <= 16 { 2u32 } else { 4 };
+            let need = nblk * nt as usize * 512;
+            let mut guard = self.xrp.lock().map_err(|_| anyhow::anyhow!("xrp lock poisoned"))?;
+            if let Some(buf) = guard.as_mut().filter(|b| b.len() >= need) {
+                let nb = nblk as u32;
+                let rcfg = LaunchConfig {
+                    grid_dim: ((nb * nt * 8).div_ceil(128).max(1), 1, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut rb = stream.launch_builder(&f16k[3]);
+                rb.arg(&mut *buf).arg(x_act).arg(&m).arg(&nb).arg(&nt);
+                unsafe { rb.launch(rcfg) }?;
+                // Wide outputs: CTA-shared activation staging (`f16s`; K-split across CTAs measured slower).
+                if n_out >= 4096 && !std::env::var("TLLM_GLIM_KQ_F16S").is_ok_and(|v| v == "0") {
+                    let cfg = LaunchConfig {
+                        grid_dim: (n_out.div_ceil(64), 1, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 2 * nt * 4096,
+                    };
+                    let mut lb = stream.launch_builder(&f16k[if nt == 2 { 4 } else { 5 }]);
+                    lb.arg(y).arg(w).arg(&*buf).arg(&m).arg(&n_in).arg(&n_out);
+                    unsafe { lb.launch(cfg) }?;
+                    return Ok(true);
+                }
+                let cfg =
+                    LaunchConfig { grid_dim: (n_out.div_ceil(16), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                let mut lb = stream.launch_builder(&f16k[if nt == 2 { 1 } else { 2 }]);
+                lb.arg(y).arg(w).arg(&*buf).arg(&m).arg(&n_in).arg(&n_out);
+                unsafe { lb.launch(cfg) }?;
+                return Ok(true);
+            }
+        }
         if let (Some(mma), true, true) = (&self.kq_mma, m >= 3, n_out >= 2048) {
             let v = (if ty == tllm_gguf::GgmlType::Q4K { 0 } else { 3 })
                 + if m <= 8 {
@@ -1779,9 +1834,12 @@ impl PhaseCtx<'_> {
         k.add_assign(&mut b.normed, &b.nx0, n)?;
         k.scale(&mut b.normed, vr.blend, n)?;
         k.add_assign(&mut b.normed, &b.x0, n)?;
+        fine_mark(self.s, "vres_ew");
         if c.hidden.is_multiple_of(32) && vr.wv.uses_dp4a() {
             k.quantize_act_q8(&mut b.x_act, &b.normed, m * (c.hidden as u32 / 32))?;
+            fine_mark(self.s, "vres_quant");
             qmm(k, self.mv, &vr.wv, &mut b.vbuf, &b.normed, Some(&b.x_act), m)?;
+            fine_mark(self.s, "vres_gemv");
         } else {
             qmm(k, self.mv, &vr.wv, &mut b.vbuf, &b.normed, None, m)?;
         }
@@ -1802,6 +1860,7 @@ impl PhaseCtx<'_> {
             // The value residual re-reads the normed input in f32 (`b.normed`).
             let norm_out = c.has_vres().then_some(&mut b.normed);
             k.rms_norm_quantize_q8(&mut b.x_act, norm_out, &b.x, &lw.attn_norm, c.eps, m, hu)?;
+            fine_mark(self.s, "attn_norm_quant");
             Some(&b.x_act)
         } else {
             k.rms_norm(&mut b.normed, &b.x, &lw.attn_norm, c.eps, m, hu)?;
@@ -1810,6 +1869,7 @@ impl PhaseCtx<'_> {
         match &lw.qkvg {
             GlimmerQkvg::Fused(wqkvg) => {
                 qmm(k, self.mv, wqkvg, &mut b.qkvg_tmp, &b.normed, act_h, m)?;
+                fine_mark(self.s, "qkvg_gemv");
                 if hd == 128 {
                     if let Some(mv) = self.mv.filter(|mv| mv.has_fused()) {
                         // Glimmer: interleaved RoPE on sliding layers; Ripple: NEOX (`rotate_half`) on sliding layers.
@@ -1836,6 +1896,7 @@ impl PhaseCtx<'_> {
                             self.nkvh_sh as u32,
                             rope_mode,
                         )?;
+                        fine_mark(self.s, "split_rope");
                         return Ok(());
                     }
                 }
@@ -1881,7 +1942,9 @@ impl PhaseCtx<'_> {
         if q_cols.is_multiple_of(32) && act_q8_ok(&lw.wo, self.mv, m) {
             if let Some(mv) = self.mv.filter(|mv| mv.has_fused()) {
                 mv.attn_gate_quant_q8(k.stream(), &mut b.x_act, &b.attn, &b.gatev, m * (q_cols as u32 / 32))?;
+                fine_mark(self.s, "gate_quant");
                 qmm(k, self.mv, &lw.wo, o_part, &b.attn, Some(&b.x_act), m)?;
+                fine_mark(self.s, "wo_gemv");
                 return Ok(());
             }
             k.sigmoid_inplace(&mut b.gatev, qsz)?;
@@ -2095,6 +2158,7 @@ impl PhaseCtx<'_> {
         let (k, il) = (self.k, self.il);
         self.project_qkv_and_rope(b_n, b, pre_quantized)?;
         kv_pool.write_layer(k, il, &b.kbuf, &b.vbuf, slots_dev, m)?;
+        fine_mark(self.s, "kv_write");
         k.paged_attn_decode(
             &mut b.attn,
             &b.q,
@@ -2113,6 +2177,7 @@ impl PhaseCtx<'_> {
             0.0,
             kv_pool.dtype.code(),
         )?;
+        fine_mark(self.s, "attn_kernel");
         self.finish_attn_out(b_n, b, o_part)
     }
 
@@ -2151,6 +2216,7 @@ impl PhaseCtx<'_> {
                 k.add_assign(&mut b.x, o_part, (t_n * h) as u32)?;
                 k.rms_norm_quantize_q8(&mut b.x_act, None, &b.x, &lw.ffn_norm, c.eps, m, hu)?;
             }
+            fine_mark(self.s, "ffn_norm_quant");
             Some(&b.x_act)
         } else {
             k.rms_norm_inplace(o_part, &lw.post_attn_norm, c.post_eps, m, hu)?;
@@ -2162,11 +2228,14 @@ impl PhaseCtx<'_> {
         match &lw.ffn {
             GlimmerFfn::Fused(w_gu) => {
                 qmm(k, self.mv, w_gu, &mut b.gate_up, &b.normed, act_h, m)?;
+                fine_mark(self.s, "gateup_gemv");
                 // Ripple clamps `gate <= c` and `-c <= up <= c`: fused into the activation kernel (`act_kind` 3).
                 let (act_kind, clamp) = if c.swiglu_clamp > 0.0 { (3, c.swiglu_clamp) } else { (0, 0.0) };
                 if down_uses_q8 {
                     k.gated_mlp_split_quant_q8(&mut b.x_act, None, &b.gate_up, m, self.nff_sh as u32, act_kind, clamp)?;
+                    fine_mark(self.s, "swiglu_quant");
                     qmm(k, self.mv, &lw.ffn_down, down_part, &b.gatef, Some(&b.x_act), m)?;
+                    fine_mark(self.s, "down_gemv");
                     return Ok(());
                 }
                 k.gated_mlp_split(&mut b.gatef, &b.gate_up, m, self.nff_sh as u32, act_kind, clamp)?;
@@ -2561,7 +2630,10 @@ impl AdaptiveK {
     /// (so eager graph warm-up / capture calls at a new `bt_stride` never poison a bucket's EMA).
     fn note_verify(&mut self, items: usize, rows: usize, ms: f64, steady: bool) {
         let k = self.round_kmax;
-        if steady && items > 0 && k > 0 && self.round_drafts == items && rows == items * (k + 1) {
+        // A sequence may draft nothing (drafter not yet primed, budget exhausted) without making
+        // the round unrepresentative: accept rounds where at least 3/4 of the sequences drafted.
+        let drafted = self.round_drafts;
+        if steady && items > 0 && k > 0 && drafted <= items && drafted * 4 >= items * 3 && rows == items + drafted * k {
             if let Some(c) = self.cell(items, k) {
                 c.add(ms);
             }
@@ -2645,10 +2717,28 @@ impl AdaptiveK {
         cands.push(hi);
         // Force-explore: measure every unmeasured (or anomaly-reset) draft length at this batch
         // size, smallest first. (`k = 0` is measured for free by the plain steps between spec rounds.)
-        if let Some(&k) = cands.iter().find(|&&k| k > 0 && self.cost(b, k).is_none()) {
-            return k;
-        }
+        // The plain (`k = 0`) cost is the baseline every draft length must beat; at `B >= 2` measure
+        // it first (a few plain rounds) so a losing speculation never runs unmeasured.
         let bf = b as f64;
+        if b >= 2 && self.cost(b, 0).is_none() {
+            return 0;
+        }
+        // If the shortest draft already loses to plain decode at this batch size, longer
+        // drafts (which only add verify rows and drafter time) are not force-explored; the periodic
+        // re-measure below keeps the decision fresh.
+        let k1_loses = b >= 2
+            && match (self.cost(b, 0), self.cost(b, cands.get(1).copied().unwrap_or(1))) {
+                (Some(c0), Some(c1)) => {
+                    let k1 = cands.get(1).copied().unwrap_or(1);
+                    bf * self.expected(k1) / c1 < bf / c0
+                }
+                _ => false,
+            };
+        if !k1_loses {
+            if let Some(&k) = cands.iter().find(|&&k| k > 0 && self.cost(b, k).is_none()) {
+                return k;
+            }
+        }
         let mut scored: Vec<(f64, usize)> = cands
             .iter()
             .filter_map(|&k| {
@@ -2709,6 +2799,29 @@ impl AdaptiveK {
     }
 }
 
+type FineProf = Option<(std::time::Instant, Vec<(&'static str, f64)>)>;
+
+thread_local! {
+    static FINE_PROF: std::cell::RefCell<FineProf> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Fine-grained per-kernel-group timing (active only inside a `TLLM_STEP_PROFILE` sampled step).
+fn fine_mark(s: &Arc<CudaStream>, name: &'static str) {
+    FINE_PROF.with(|f| {
+        if let Some((t, acc)) = f.borrow_mut().as_mut() {
+            let _ = s.synchronize();
+            let dt = t.elapsed().as_secs_f64() * 1e3;
+            *t = std::time::Instant::now();
+            if let Some(e) = acc.iter_mut().find(|e| e.0 == name) {
+                e.1 += dt;
+            } else {
+                acc.push((name, dt));
+            }
+        }
+    });
+}
+
 /// Sampled per-phase timing of the single-token TP decode step on GPU 0: one step in every
 /// `TLLM_STEP_PROFILE` (synchronizes GPU 0's stream at phase boundaries on that step only).
 /// Sections: 0 embed+uploads (incl. worker start), 1 qkv+attn+o, 2 attn all-reduce, 3 FFN,
@@ -2730,6 +2843,9 @@ impl TpProf {
         if on {
             let _ = s.synchronize();
         }
+        if on {
+            FINE_PROF.with(|f| *f.borrow_mut() = Some((std::time::Instant::now(), Vec::new())));
+        }
         Self { on, t: std::time::Instant::now(), acc: [0.0; 6], t_n: 1 }
     }
     /// Prefill chunks (`t_n >= 256`) are all timed when `TLLM_STEP_PROFILE` is set: the per-layer
@@ -2743,6 +2859,7 @@ impl TpProf {
     }
     fn mark(&mut self, s: &Arc<CudaStream>, sec: usize) {
         if self.on {
+            fine_mark(s, ["embed", "attn_tail", "attn_ar", "ffn_tail", "ffn_ar", "head"][sec]);
             let _ = s.synchronize();
             self.acc[sec] += self.t.elapsed().as_secs_f64() * 1e3;
             self.t = std::time::Instant::now();
@@ -2750,6 +2867,10 @@ impl TpProf {
     }
     fn finish(&self) {
         if self.on {
+            if let Some((_, acc)) = FINE_PROF.with(|f| f.borrow_mut().take()) {
+                let v: Vec<String> = acc.iter().map(|(n, ms)| format!("{n} {ms:.2}")).collect();
+                tracing::info!("glimmer-fine-prof ms: {}", v.join(" | "));
+            }
             let a = self.acc;
             tracing::info!(
                 "glimmer-tp-prof t_n={} ms: embed {:.2} attn {:.2} attn-ar {:.2} ffn {:.2} ffn-ar {:.2} head {:.2} total {:.2}",
@@ -5720,8 +5841,27 @@ mod tests {
             assert!(a.cost(1, k).is_some(), "k{k} unmeasured");
         }
         // A new batch size is explored on its own, since its costs differ.
+        // The plain baseline is measured first (k = 0 until it has real samples), then k = 1.
         a.note_plain(3, rows_cost(3), true);
+        for _ in 0..AdaptiveK::WARMUP {
+            assert_eq!(a.pick(100, 15), 0);
+            a.note_plain(3, rows_cost(3), true);
+        }
         assert_eq!(a.pick(100, 15), 1);
+    }
+
+    #[test]
+    fn adaptive_k_stops_exploring_when_k1_loses_to_plain() {
+        let mut a = ak(15);
+        set_rate(&mut a, 0.7);
+        // B = 5: plain 47 ms, any draft adds 8 ms/seq drafter time on top of a 50 ms verify.
+        let mut ks = Vec::new();
+        a.batch = 5;
+        for _ in 0..40 {
+            ks.push(round(&mut a, 5, 8.0, |r| if r == 5 { 47.0 } else { 50.0 }));
+        }
+        assert!(ks.iter().all(|&k| k <= 1), "explored beyond k1 although k1 loses: {ks:?}");
+        assert_eq!(*ks.last().unwrap(), 0);
     }
 
     #[test]
@@ -5975,7 +6115,7 @@ mod tests {
             (seed >> 33) as u32
         };
         for (ty, blk_bytes, d_offs) in [(GgmlType::Q4K, 144usize, &[0usize, 2][..]), (GgmlType::Q6K, 210, &[208][..])] {
-            for &(n_in, n_out) in &[(6656u32, 131u32), (5120, 70), (1024, 9), (5120, 2100)] {
+            for &(n_in, n_out) in &[(6656u32, 131u32), (5120, 70), (1024, 9), (5120, 2100), (2560, 4160)] {
                 let nsb = (n_in / 256) as usize;
                 let nblk = (n_in / 32) as usize;
                 let mut wh = vec![0u8; n_out as usize * nsb * blk_bytes + 16];
@@ -6013,9 +6153,12 @@ mod tests {
                         // result, and bit-exact row by row against the v2 m = 1 call (verify == plain decode).
                         let scale = want.iter().fold(0f32, |a, b| a.max(b.abs())).max(1e-3);
                         let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-                        assert!(err <= 2e-4 * scale, "{ty:?} {n_in}x{n_out} m={m}: err {err} (scale {scale})");
+                        // Q4_K rows with `m > 8` run on the fp16 tensor-core kernel (`kq_f16`): f16 dequantized weights.
+                        let f16p = mv.kq_f16.is_some() && ty == GgmlType::Q4K && m > 8;
+                        let tol = if f16p { 3e-3 } else { 2e-4 };
+                        assert!(err <= tol * scale, "{ty:?} {n_in}x{n_out} m={m}: err {err} (scale {scale})");
                         // Q4_K rows with `m >= 2` and `n_out >= 2048` run on the int8 tensor-core kernel (`kq_mma`).
-                        let mma = mv.kq_mma.is_some() && m >= 3 && n_out >= 2048;
+                        let mma = (mv.kq_mma.is_some() && m >= 3 && n_out >= 2048) || f16p;
                         for r in 0..m as usize {
                             if mma {
                                 break;
