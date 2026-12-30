@@ -552,6 +552,45 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         ],
         summary: "NVIDIA Nemotron-3-Nano hybrid (23 Mamba-2 + 23 MoE + 6 attention layers), OpenMDW-1.1 licensed, strong agentic coding; bartowski GGUF quants",
     },
+    // 5d. Nemotron-Labs-Dory2.0-4B (NVIDIA looped Gated DeltaProduct + attention + squared-ReLU MLP, 4 recurrent loops)
+    DesktopModel {
+        id: "nemotron-dory2-4b",
+        aliases: &["dory2", "dory-2", "dory2.0", "nemotron-dory2", "nemotron-labs-dory2", "dory2-4b"],
+        label: "Nemotron-Labs-Dory2.0-4B (NVIDIA Looped Reasoning, 4 recurrent loops)",
+        family: "nemotron",
+        origin: CatalogOrigin::Community,
+        params_label: "4B dense (looped 4x)",
+        active_params_b: 4.0,
+        min_vram_gb: 6,
+        min_ram_gb: 8,
+        base_tps: 70.0,
+        has_vision: false,
+        has_speculative: true,
+        macos_supported: true,
+        allowlisted_repos: &["nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4-GGUF", "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF"],
+        packs: &[
+            // Official NVIDIA GGUFs. NVFP4 carries per-tensor `.scale` multipliers (applied by the GPU graph).
+            ModelPack {
+                name: "NVFP4",
+                repo: "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4-GGUF",
+                quant: "NVFP4",
+                size_gb: 4.32,
+                min_vram_gb: 6,
+                min_ram_gb: 8,
+                quality: 95,
+            },
+            ModelPack {
+                name: "BF16",
+                repo: "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF",
+                quant: "BF16",
+                size_gb: 7.68,
+                min_vram_gb: 10,
+                min_ram_gb: 16,
+                quality: 100,
+            },
+        ],
+        summary: "NVIDIA Dory2.0 4B looped reasoning model (14 input + 24 recurrent x4 loops + 14 output layers: Gated DeltaProduct, attention, relu^2 MLP), OpenMDW-1.1 licensed; loop count 1-4 per request (`loops`, `TLLM_LOOPS`, default 4), optional loop self-speculation",
+    },
     // 6. Qwen3.8-Flash-Next (+ Coder) (Strata & Colibri)
     DesktopModel {
         id: "qwen3.8-flash-next",

@@ -121,6 +121,7 @@ tuerillm serve --mode desktop qwen4-35b-a3b
 | 13 | `qwen3-coder-next` | **Qwen3-Coder-Next** | Colibri | 80B (3B active) | 8 GiB | 24 GiB | `26.5–46.2 GiB` (`UD-IQ3_XXS`, `UD-IQ4_XS`, `Q4_K_M`, `UD-Q4_K_XL`) |
 | 14 | `glm-5.3-flash` | **GLM-5.3-Flash** | Colibri | 320B (18B active) | 8 GiB | 32 GiB | `86.7–186.0 GiB` (`UD-IQ1_S`/`IQ2_XXS`/`Q2_K_XL`/`Q4_K_XL`) + Vision `mmproj` |
 | 14a | `nemotron-cascade-3-30b-a3b` | **Nemotron-Labs-Cascade-3-30B-A3B** | Community (bartowski, OpenMDW-1.1) | 30B hybrid Mamba-2/attention/MoE (3B active) | 8 GiB | 16 GiB | `17.0–31.3 GiB` (`Q4_0`, `Q4_K_M`, `Q5_K_M`, `Q8_0`) — resident GPU graph with GPU-only SSM state |
+| 14b | `nemotron-dory2-4b` | **Nemotron-Labs-Dory2.0-4B** | Community (NVIDIA official GGUFs, OpenMDW-1.1) | 4B dense looped (Gated DeltaProduct + attention + relu² MLP, 4 recurrent loops) | 6 GiB | 8 GiB | `4.32–7.68 GiB` (`NVFP4`, `BF16`) — resident GPU graph, all loops in one submit; `loops` 1–4 per request / `TLLM_LOOPS` |
 | 15 | `mimo-v2.6-flash` | **MiMo-V2.6-Flash** | Colibri | 309B (15B active) | 12 GiB | 32 GiB | `117.3–172.3 GiB` (`Q2_K`, `Q4_K_M`, RL & MOPD) omnimodal MoE |
 | 16 | `glm-5.2` | **GLM-5.2** | Colibri | 744B (40B active) | 12 GiB | 48 GiB | `202.1–222.6 GiB` (`UD-IQ1_S`/`IQ1_M`/`IQ2_XXS`/`IQ2_M`) — 1M context |
 | 17 | `glm-5.3` | **GLM-5.3** | Colibri | 744B (40B active) | 12 GiB | 48 GiB | `202.1–222.6 GiB` (`UD-IQ1_S`/`IQ1_M`/`IQ2_XXS`/`IQ2_M`) — agentic MoE |

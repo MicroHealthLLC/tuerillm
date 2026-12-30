@@ -223,6 +223,31 @@ mod tests {
         );
     }
 
+    /// Nemotron-Labs-Dory2.0-4B template (ChatML, `<think>` generation prompt, `medium_effort` switch).
+    #[test]
+    fn dory2_template_renders_think_prompt_and_history() {
+        let src = include_str!("../tests/data/dory2_chat_template.jinja");
+        let t = ChatTemplate::new(src, "<s>", "<|im_end|>").unwrap();
+        let msgs = json!([
+            {"role": "user", "content": "What is 17*23?"},
+            {"role": "assistant", "content": "391", "reasoning_content": "17*23 = 391."},
+            {"role": "user", "content": "And 5*5?"}
+        ]);
+        let out = t.render(&msgs, &RenderOptions { add_generation_prompt: true, ..Default::default() }).unwrap();
+        assert!(out.contains("<|im_start|>user\nWhat is 17*23?<|im_end|>\n"), "{out}");
+        assert!(out.contains("<|im_start|>user\nAnd 5*5?<|im_end|>\n"), "{out}");
+        assert!(out.ends_with("<|im_start|>assistant\n<think>\n"), "{out}");
+        let mut extra = serde_json::Map::new();
+        extra.insert("enable_thinking".into(), json!(false));
+        let plain = t
+            .render(
+                &json!([{"role": "user", "content": "hi"}]),
+                &RenderOptions { add_generation_prompt: true, extra, ..Default::default() },
+            )
+            .unwrap();
+        assert!(plain.ends_with("<|im_start|>assistant\n<think></think>"), "{plain}");
+    }
+
     #[test]
     fn raise_exception_surfaces() {
         let t = ChatTemplate::new("{{ raise_exception('nope') }}", "", "").unwrap();
