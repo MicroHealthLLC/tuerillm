@@ -220,11 +220,12 @@ unsafe fn gemv_q8_0_v4_body<const M: usize>(
     m: u32,
     n_in: u32,
     n_out: u32,
+    bx: usize,
 ) {
     let tid = _thread_idx_x() as usize;
     let warp = tid >> 5;
     let lane = tid & 31;
-    let row = _block_idx_x() as usize * WARPS + warp;
+    let row = bx * WARPS + warp;
     if row >= n_out as usize {
         return; // whole warp
     }
@@ -446,7 +447,7 @@ macro_rules! gv_entry {
                 concat!("mov.u32 {0}, ", stringify!($smem), ";"),
                 out(reg32) s,
             );
-            gemv_q8_0_v4_body::<$m>(s, y, w, x_act, m, n_in, n_out);
+            gemv_q8_0_v4_body::<$m>(s, y, w, x_act, m, n_in, n_out, _block_idx_x() as usize);
         }
     };
 }
@@ -486,3 +487,44 @@ gv_mx_entry!(gemv_mxfp4_v4_m2, gv_mx_smem_m2, 2);
 gv_mx_entry!(gemv_mxfp4_v4_m4, gv_mx_smem_m4, 4);
 gv_mx_entry!(gemv_mxfp4_v4_m8, gv_mx_smem_m8, 8);
 gv_mx_entry!(gemv_mxfp4_v4_m16, gv_mx_smem_m16, 16);
+
+/// Multi-segment `Q8_0` x `ActQ8` GEMV: one launch for several projections sharing `n_in`. `tab` holds
+/// `n_seg` records `[w ptr, y ptr, x_act ptr, n_out]` (u64 each); block `b` of the grid maps onto the segments
+/// in order (`ceil(n_out / 8)` blocks each).
+macro_rules! gv_multi_entry {
+    ($name:ident, $smem:ident, $m:literal) => {
+        #[no_mangle]
+        pub unsafe extern "ptx-kernel" fn $name(tab: *const u64, n_seg: u32, m: u32, n_in: u32) {
+            let s: u32;
+            core::arch::asm!(
+                concat!(".shared .align 16 .b8 ", stringify!($smem), "[8832];"),
+                concat!("mov.u32 {0}, ", stringify!($smem), ";"),
+                out(reg32) s,
+            );
+            let mut bx = _block_idx_x() as usize;
+            let mut sg = 0usize;
+            while sg < n_seg as usize {
+                let nb = (*tab.add(sg * 4 + 3) as usize).div_ceil(WARPS);
+                if bx < nb {
+                    break;
+                }
+                bx -= nb;
+                sg += 1;
+            }
+            if sg >= n_seg as usize {
+                return;
+            }
+            let w = *tab.add(sg * 4) as *const u8;
+            let y = *tab.add(sg * 4 + 1) as *mut f32;
+            let x = *tab.add(sg * 4 + 2) as *const u8;
+            let n_out = *tab.add(sg * 4 + 3) as u32;
+            gemv_q8_0_v4_body::<$m>(s, y, w, x, m, n_in, n_out, bx);
+        }
+    };
+}
+
+gv_multi_entry!(gemv_q8_0_v4_multi_m1, gv_msmem_m1, 1);
+gv_multi_entry!(gemv_q8_0_v4_multi_m2, gv_msmem_m2, 2);
+gv_multi_entry!(gemv_q8_0_v4_multi_m4, gv_msmem_m4, 4);
+gv_multi_entry!(gemv_q8_0_v4_multi_m8, gv_msmem_m8, 8);
+gv_multi_entry!(gemv_q8_0_v4_multi_m16, gv_msmem_m16, 16);
