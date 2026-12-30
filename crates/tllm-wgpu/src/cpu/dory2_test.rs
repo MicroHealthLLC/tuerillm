@@ -22,7 +22,7 @@ pub(crate) const PATTERN: &str = "M-*M*-M-*";
 const N_IN: usize = 3;
 const N_REC: usize = 3;
 const N_OUT: usize = 3;
-pub(crate) const N_LOOPS: usize = 3;
+pub(crate) const N_LOOPS: usize = 4;
 
 fn f32_bytes(vals: &[f32]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -529,17 +529,18 @@ fn synthetic_dory2_config_and_layout() {
     assert_eq!(cfg.family, Family::Dory2);
     assert_eq!(cfg.n_layers, 9);
     let d = cfg.dory.as_ref().unwrap();
-    assert_eq!(d.n_virtual(), 3 + 9 + 3);
+    assert_eq!(d.n_virtual(), 3 + 12 + 3);
     assert_eq!(d.physical(3), 3);
     assert_eq!(d.physical(6), 3);
-    assert_eq!(d.physical(12), 6);
-    assert_eq!(d.physical(14), 8);
+    assert_eq!(d.physical(15), 6);
+    assert_eq!(d.physical(17), 8);
     // Per-loop KV: every virtual attention layer owns a cache; GDP layers carry recurrent state instead.
     let kvd: Vec<usize> = backend.kv_dims.clone();
-    assert_eq!(kvd.len(), 15);
+    assert_eq!(kvd.len(), 18);
     assert_eq!(kvd[2], N_KV * HD);
     assert_eq!(kvd[4], N_KV * HD);
     assert_eq!(kvd[7], N_KV * HD);
+    assert_eq!(kvd[13], N_KV * HD);
     assert_eq!(kvd[10], N_KV * HD);
     assert_eq!(kvd[0], 0);
     assert!(backend.initial_recurrent[0].is_some());
@@ -555,6 +556,7 @@ fn synthetic_dory2_config_and_layout() {
     assert_eq!(backend.kv_dims[4], N_KV * HD);
     assert_eq!(backend.kv_dims[7], 0);
     assert_eq!(backend.kv_dims[10], 0);
+    assert_eq!(backend.kv_dims[13], 0);
     std::fs::remove_dir_all(path.parent().unwrap()).ok();
 }
 

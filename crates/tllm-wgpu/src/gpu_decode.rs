@@ -981,6 +981,8 @@ struct Scratch {
     dp_v: wgpu::Buffer,
     dp_k: wgpu::Buffer,
     dp_q: wgpu::Buffer,
+    /// Dory2.0 key Gram entries `[m, n_k_heads, 16]` of the fused conv / scan kernels.
+    d_gram: wgpu::Buffer,
     /// Dory2.0 loop state, input-block output and `state + input` (`[m, hidden]` each).
     d_state: wgpu::Buffer,
     d_input: wgpu::Buffer,
@@ -1060,7 +1062,7 @@ impl Scratch {
         let moe_sz = |n: usize| if has_moe { n } else { 4 };
         let sc_sz = |n: usize| if has_shortconv { n } else { 4 };
         let (mut dn_qkv, mut dn_v, mut dn_nv, mut packed) = (0usize, 0usize, 0usize, false);
-        let (mut dp_v, mut dp_k, mut dp_q) = (0usize, 0usize, 0usize);
+        let (mut dp_v, mut dp_k, mut dp_q, mut dp_gram) = (0usize, 0usize, 0usize, 0usize);
         for l in &d.layers {
             match &l.mixer {
                 DecodeMixer::DeltaNet { n_k_heads, n_v_heads, head_k_dim, head_v_dim, householder, dp, .. } => {
@@ -1071,6 +1073,7 @@ impl Scratch {
                         dp_v = dp_v.max(householder * vd);
                         dp_k = dp_k.max(householder * kd);
                         dp_q = dp_q.max(kd);
+                        dp_gram = dp_gram.max(n_k_heads * 16);
                     } else {
                         dn_qkv = dn_qkv.max(2 * kd + vd);
                     }
@@ -1114,6 +1117,7 @@ impl Scratch {
             dp_v: scratch_buf(device, "dp_v", (m * dp_v).max(4)),
             dp_k: scratch_buf(device, "dp_k", (m * dp_k).max(4)),
             dp_q: scratch_buf(device, "dp_q", (m * dp_q).max(4)),
+            d_gram: scratch_buf(device, "d_gram", (m * dp_gram).max(4)),
             d_state: scratch_buf(device, "d_state", if d.dory.is_some() { m * h } else { 4 }),
             d_input: scratch_buf(device, "d_input", if d.dory.is_some() { m * h } else { 4 }),
             d_li: scratch_buf(device, "d_li", if d.dory.is_some() { m * h } else { 4 }),
@@ -2712,10 +2716,44 @@ impl GpuDecoder {
             };
             // Loop-conditioning hook after the pre-norm: FiLM, then the low-rank adapter (`xn += up(gate * down(xn))`).
             let cond_pre = |r: &mut Rec, row: usize, ph: usize| -> Result<()> {
-                self.dory.film(r, &s.xn, tab, m, hidden, Some(row), Some(row + hidden))?;
                 if let (Some(dy), Some(c)) = (d.dory.as_ref(), dory_cfg) {
                     if let Some(Some((down, up))) = dy.adapters.get(ph) {
                         let rank = c.adapter_rank;
+                        // Two fused dispatches when both projections are single-chunk unscaled BF16 (decode / verify).
+                        let fast = |n: &str| {
+                            accel
+                                .gpu_weight(n)
+                                .filter(|w| w.ty == GgmlType::BF16 && w.chunks.len() == 1 && w.scale == 1.0)
+                        };
+                        if let (true, Some(wd), Some(wu)) =
+                            (m <= 8 && rank % 64 == 0 && hidden % 64 == 0, fast(down), fast(up))
+                        {
+                            self.dory.adapter_mv(
+                                r,
+                                &wd.chunks[0].buf,
+                                &s.xn,
+                                tab,
+                                &s.fg,
+                                hidden,
+                                rank,
+                                m,
+                                Some(row + 3 * hidden),
+                                false,
+                            )?;
+                            self.dory.adapter_mv(
+                                r,
+                                &wu.chunks[0].buf,
+                                &s.fg,
+                                tab,
+                                &s.xn,
+                                rank,
+                                hidden,
+                                m,
+                                None,
+                                true,
+                            )?;
+                            return Ok(());
+                        }
                         matmul(r, down, &s.xn, &s.fg, hidden, rank, m)?;
                         self.dory.film(r, &s.fg, tab, m, rank, Some(row + 3 * hidden), None)?;
                         matmul(r, up, &s.fg, &s.on, rank, hidden, m)?;
@@ -2757,31 +2795,31 @@ impl GpuDecoder {
                 let xn_ready = std::mem::take(&mut attn_norm_done);
                 let (ph, il, cond) = match *step {
                     Step::Layer { ph, v, cond } => (ph, v, cond),
-                    Step::Capture => {
-                        copy(&mut r, &s.x, &s.d_state, m * hidden, 0, 0)?;
-                        copy(&mut r, &s.x, &s.d_input, m * hidden, 0, 0)?;
-                        continue;
-                    }
+                    // The capture of the input block's output is folded into the loop-0 entry below.
+                    Step::Capture => continue,
                     Step::Enter(k) => {
                         let seam = seam_base + k * 4 * hidden;
-                        copy(&mut r, &s.d_state, &s.d_li, m * hidden, 0, 0)?;
-                        add(&mut r, &s.d_li, &s.d_input, m * hidden)?;
-                        if k == 0 {
-                            copy(&mut r, &s.d_li, &s.x, m * hidden, 0, 0)?;
-                        } else {
-                            let en = self.dory_entry_norm.as_ref().context("missing loop entry norm")?;
-                            rms(&mut r, &s.d_li, en, &s.x, m, hidden, d.eps)?;
-                            self.dory.film(&mut r, &s.x, tab, m, hidden, Some(seam), Some(seam + hidden))?;
-                            if dory_cfg.is_some_and(|c| c.input_mixing) {
-                                self.dory.mulvec_add(&mut r, &s.x, &s.d_input, tab, m, hidden, seam + 2 * hidden)?;
-                            }
-                        }
+                        let en = self.dory_entry_norm.as_ref().context("missing loop entry norm")?;
+                        let mix = dory_cfg.is_some_and(|c| c.input_mixing).then_some(seam + 2 * hidden);
+                        self.dory.entry(
+                            &mut r,
+                            (&s.x, &s.d_state, &s.d_input, &s.d_li),
+                            en,
+                            tab,
+                            m,
+                            hidden,
+                            d.eps,
+                            k == 0,
+                            (seam, seam + hidden, mix),
+                        )?;
                         continue;
                     }
                     Step::Exit(k) => {
                         let dy = d.dory.as_ref().context("missing Dory2 loop description")?;
                         let seam = seam_base + k * 4 * hidden;
-                        matmul(&mut r, &dy.state_update, &s.d_li, &s.fo, hidden, hidden, m)?;
+                        matmul_raw(&mut r, &dy.state_update, &s.d_li, &s.fo, hidden, hidden, m)?;
+                        let su_scale = accel.gpu_weight(&dy.state_update).map_or(1.0, |w| w.scale);
+                        // The last loop's new state is also the input of the output block (written to `x`).
                         self.dory.state_update(
                             &mut r,
                             &s.d_state,
@@ -2791,13 +2829,12 @@ impl GpuDecoder {
                             m,
                             hidden,
                             (lin_base, lin_base + hidden, seam + 3 * hidden),
+                            su_scale,
+                            k + 1 == k_loops,
                         )?;
                         continue;
                     }
-                    Step::Final => {
-                        copy(&mut r, &s.d_state, &s.x, m * hidden, 0, 0)?;
-                        continue;
-                    }
+                    Step::Final => continue,
                 };
                 let l = &d.layers[ph];
                 // Dense layer that does not fit VRAM: copy its weights (and the next layers') into
@@ -2838,13 +2875,29 @@ impl GpuDecoder {
                 let lb = &self.layers[ph];
                 let has_mixer = !matches!(l.mixer, DecodeMixer::None);
                 if has_mixer && !xn_ready {
-                    // A Nemotron-H block's owed residual add folds into this norm (`norm_in`); the generic
-                    // fused epilogue (`xn_ready`) already did both when it ran.
-                    norm_in(&mut r, &mut res_pending, &lb.attn_norm)?;
+                    // `xn_ready`: the generic fused epilogue already normalized; a Nemotron-H block's owed
+                    // residual add folds into `norm_in`; Dory2.0 loop-conditioned layers fuse norm+FiLM.
                     if let Some(row) = cond {
+                        self.dory.norm_film(
+                            &mut r,
+                            &s.x,
+                            &lb.attn_norm,
+                            tab,
+                            &s.xn,
+                            m,
+                            hidden,
+                            d.eps,
+                            (row, row + hidden),
+                        )?;
                         cond_pre(&mut r, row, ph)?;
+                    } else {
+                        norm_in(&mut r, &mut res_pending, &lb.attn_norm)?;
                     }
                 }
+                // NVFP4 tensor scale of the projection that produced `s.o` when it is folded into the Dory2.0
+                // gated residual add (1.0 when `s.o` is already scaled).
+                let mut o_scale = 1.0f32;
+                let dory_resid = dory_cfg.is_some() && lb.post_attn_norm.is_none();
                 match &l.mixer {
                     DecodeMixer::None => {}
                     DecodeMixer::Mamba2 { in_proj, out_proj, d_conv, d_inner, d_state, n_group, n_head, .. } => {
@@ -3064,7 +3117,12 @@ impl GpuDecoder {
                                 (g.0, g.1, 1),
                             )?;
                         }
-                        matmul(&mut r, wo, &s.attn, &s.o, q_dim, hidden, m)?;
+                        if dory_resid {
+                            matmul_raw(&mut r, wo, &s.attn, &s.o, q_dim, hidden, m)?;
+                            o_scale = accel.gpu_weight(wo).map_or(1.0, |w| w.scale);
+                        } else {
+                            matmul(&mut r, wo, &s.attn, &s.o, q_dim, hidden, m)?;
+                        }
                     }
                     DecodeMixer::ShortConv { in_proj, out_proj, l_cache, .. } => {
                         matmul(&mut r, in_proj, &s.xn, &s.sc_bcx, hidden, 3 * hidden, m)?;
@@ -3107,123 +3165,194 @@ impl GpuDecoder {
                         // Conv channels: Qwen3.5 `[q | k | v]`; Dory2.0 Gated DeltaProduct `[v_0.. | k_0.. | q]`.
                         let qkv_dim = if dp.is_some() { mh * v_dim + (mh + 1) * kd } else { 2 * kd + v_dim };
                         let beta_n = if dp.is_some() { mh * nv } else { nv };
-                        if let Some(dpw) = dp {
-                            matmul(&mut r, qkv, &s.xn, &s.dp_v, hidden, mh * v_dim, m)?;
-                            matmul(&mut r, &dpw.wk, &s.xn, &s.dp_k, hidden, mh * kd, m)?;
-                            matmul(&mut r, &dpw.wq, &s.xn, &s.dp_q, hidden, kd, m)?;
-                            self.dory.gather(
+                        let geom = dory::GdpGeom { nk, nv, dk, dv, m: mh, d_conv: *d_conv };
+                        if let (Some(dpw), true) = (dp, geom.fused_ok(lb.conv_b.is_some())) {
+                            // Fused Gated DeltaProduct: raw projections -> conv + L2 + Gram -> Gram-folded scan ->
+                            // gated norm -> out projection (NVFP4 tensor scales folded into the consumers).
+                            let sc = |n: &str| accel.gpu_weight(n).map_or(1.0, |w| w.scale);
+                            let scales = dory::GdpScales {
+                                v: sc(qkv),
+                                k: sc(&dpw.wk),
+                                q: sc(&dpw.wq),
+                                z: sc(z),
+                                a: sc(alpha),
+                                b: sc(beta),
+                            };
+                            matmul_raw(&mut r, qkv, &s.xn, &s.dp_v, hidden, mh * v_dim, m)?;
+                            matmul_raw(&mut r, &dpw.wk, &s.xn, &s.dp_k, hidden, mh * kd, m)?;
+                            matmul_raw(&mut r, &dpw.wq, &s.xn, &s.dp_q, hidden, kd, m)?;
+                            matmul_raw(&mut r, z, &s.xn, &s.dn_z, hidden, v_dim, m)?;
+                            matmul_raw(&mut r, alpha, &s.xn, &s.dn_a, hidden, nv, m)?;
+                            matmul_raw(&mut r, beta, &s.xn, &s.dn_b, hidden, beta_n, m)?;
+                            let conv_w = lb.conv_w.as_ref().context("missing DeltaNet conv weight")?;
+                            let st_conv = dn.conv[il].as_ref().context("missing DeltaNet conv state")?;
+                            let st_s = dn.s[il].as_ref().context("missing DeltaNet state")?;
+                            let ck_conv = if ck_on { dn.ck_conv[il].as_ref() } else { None };
+                            let ck_s = if ck_on { dn.ck_s[il].as_ref() } else { None };
+                            let adt = lb.dn_adt.as_ref().context("missing DeltaNet a/dt buffer")?;
+                            let norm_w = lb.dn_norm_w.as_ref().context("missing DeltaNet norm weight")?;
+                            self.dory.gdp_prep(
                                 &mut r,
-                                &s.dp_v,
-                                &s.dp_k,
-                                &s.dp_q,
-                                &s.dn_qkv,
+                                &geom,
+                                (&s.dp_v, &s.dp_k, &s.dp_q),
+                                conv_w,
+                                st_conv,
+                                &s.dn_c,
+                                &s.d_gram,
+                                ck_conv,
+                                &self.dummy_rw,
                                 m,
-                                (mh * v_dim, mh * kd, kd),
+                                &scales,
                             )?;
+                            self.dory.gdp_scan(
+                                &mut r,
+                                &geom,
+                                [&s.dn_c, &s.d_gram, &s.dn_a, &s.dn_b, adt, st_s, &s.dn_o],
+                                ck_s,
+                                &self.dummy_rw,
+                                m,
+                                &scales,
+                            )?;
+                            self.dory.gdp_gnorm(
+                                &mut r,
+                                &s.dn_o,
+                                &s.dn_z,
+                                norm_w,
+                                &s.dn_y,
+                                m,
+                                nk,
+                                v_dim / nk,
+                                d.eps,
+                                scales.z,
+                            )?;
+                            matmul_raw(&mut r, out, &s.dn_y, &s.o, v_dim, hidden, m)?;
+                            o_scale = sc(out);
                         } else {
-                            matmul(&mut r, qkv, &s.xn, &s.dn_qkv, hidden, qkv_dim, m)?;
+                            if let Some(dpw) = dp {
+                                matmul(&mut r, qkv, &s.xn, &s.dp_v, hidden, mh * v_dim, m)?;
+                                matmul(&mut r, &dpw.wk, &s.xn, &s.dp_k, hidden, mh * kd, m)?;
+                                matmul(&mut r, &dpw.wq, &s.xn, &s.dp_q, hidden, kd, m)?;
+                                self.dory.gather(
+                                    &mut r,
+                                    &s.dp_v,
+                                    &s.dp_k,
+                                    &s.dp_q,
+                                    &s.dn_qkv,
+                                    m,
+                                    (mh * v_dim, mh * kd, kd),
+                                )?;
+                            } else {
+                                matmul(&mut r, qkv, &s.xn, &s.dn_qkv, hidden, qkv_dim, m)?;
+                            }
+                            matmul(&mut r, z, &s.xn, &s.dn_z, hidden, v_dim, m)?;
+                            matmul(&mut r, alpha, &s.xn, &s.dn_a, hidden, nv, m)?;
+                            matmul(&mut r, beta, &s.xn, &s.dn_b, hidden, beta_n, m)?;
+                            let conv_w = lb.conv_w.as_ref().context("missing DeltaNet conv weight")?;
+                            let conv_b = lb.conv_b.as_ref().unwrap_or(&self.dummy_bias);
+                            let st_conv = dn.conv[il].as_ref().context("missing DeltaNet conv state")?;
+                            let st_s = dn.s[il].as_ref().context("missing DeltaNet state")?;
+                            let ck_conv = if ck_on { dn.ck_conv[il].as_ref() } else { None };
+                            let ck_s = if ck_on { dn.ck_s[il].as_ref() } else { None };
+                            let cprm = DnConvParams {
+                                ch: qkv_dim as u32,
+                                k: *d_conv as u32,
+                                n_tok: m as u32,
+                                has_bias: u32::from(lb.conv_b.is_some()),
+                                ck_on: u32::from(ck_conv.is_some()),
+                                _p1: 0,
+                                _p2: 0,
+                                _p3: 0,
+                            };
+                            r.dispatch(
+                                &p.dn_conv,
+                                &p.l_dn_conv,
+                                &[&s.dn_qkv, conv_w, conv_b, st_conv, &s.dn_c, ck_conv.unwrap_or(&self.dummy_rw)],
+                                bytemuck::bytes_of(&cprm),
+                                ((qkv_dim as u32).div_ceil(256), 1, 1),
+                            )?;
+                            // L2-normalize the key blocks and the query: Qwen `[q | k]` at 0; Dory2.0 `k_0.. | q` at `mh * v_dim`.
+                            let (l2_off, l2_heads, q_lo) =
+                                if dp.is_some() { (mh * v_dim, (mh + 1) * nk, mh * nk) } else { (0, 2 * nk, 0) };
+                            let lprm = DnL2Params {
+                                d: dk as u32,
+                                nk: nk as u32,
+                                stride: qkv_dim as u32,
+                                q_scale: 1.0 / (dk as f32).sqrt(),
+                                off: l2_off as u32,
+                                heads: l2_heads as u32,
+                                q_lo: q_lo as u32,
+                                _p: 0,
+                            };
+                            r.dispatch(
+                                &p.dn_l2,
+                                &p.l_rw,
+                                &[&s.dn_c],
+                                bytemuck::bytes_of(&lprm),
+                                ((m * l2_heads) as u32, 1, 1),
+                            )?;
+                            let adt = lb.dn_adt.as_ref().context("missing DeltaNet a/dt buffer")?;
+                            let (q_off, k_off, v_off) =
+                                if dp.is_some() { (mh * v_dim + mh * kd, mh * v_dim, 0) } else { (0, kd, 2 * kd) };
+                            let sprm = DnStepParams {
+                                dk: dk as u32,
+                                dv: dv as u32,
+                                nk: nk as u32,
+                                nv: nv as u32,
+                                n_tok: m as u32,
+                                qkv_stride: qkv_dim as u32,
+                                ck_on: u32::from(ck_s.is_some()),
+                                m: mh as u32,
+                                q_off: q_off as u32,
+                                k_off: k_off as u32,
+                                v_off: v_off as u32,
+                                beta_stride: beta_n as u32,
+                            };
+                            r.dispatch(
+                                &p.dn_step,
+                                &p.l_dn_step,
+                                &[&s.dn_c, &s.dn_a, &s.dn_b, adt, st_s, &s.dn_o, ck_s.unwrap_or(&self.dummy_rw)],
+                                bytemuck::bytes_of(&sprm),
+                                ((nv * (dv / 32)) as u32, 1, 1),
+                            )?;
+                            let norm_w = lb.dn_norm_w.as_ref().context("missing DeltaNet norm weight")?;
+                            // Qwen: per value head over `dv`; Dory2.0: per key-head group of `v_dim / nk` channels.
+                            let (n_groups, group_d, mode) =
+                                if dp.is_some() { (nk, v_dim / nk, 1u32) } else { (nv, dv, 0u32) };
+                            let nprm = DnNormParams {
+                                d: group_d as u32,
+                                nv: n_groups as u32,
+                                eps: d.eps,
+                                mode,
+                                wstride: group_d as u32,
+                                _p0: 0,
+                                _p1: 0,
+                                _p2: 0,
+                            };
+                            r.dispatch(
+                                &p.dn_norm,
+                                &p.l_attn,
+                                &[&s.dn_o, &s.dn_z, norm_w, &s.dn_y],
+                                bytemuck::bytes_of(&nprm),
+                                ((m * n_groups) as u32, 1, 1),
+                            )?;
+                            matmul(&mut r, out, &s.dn_y, &s.o, v_dim, hidden, m)?;
                         }
-                        matmul(&mut r, z, &s.xn, &s.dn_z, hidden, v_dim, m)?;
-                        matmul(&mut r, alpha, &s.xn, &s.dn_a, hidden, nv, m)?;
-                        matmul(&mut r, beta, &s.xn, &s.dn_b, hidden, beta_n, m)?;
-                        let conv_w = lb.conv_w.as_ref().context("missing DeltaNet conv weight")?;
-                        let conv_b = lb.conv_b.as_ref().unwrap_or(&self.dummy_bias);
-                        let st_conv = dn.conv[il].as_ref().context("missing DeltaNet conv state")?;
-                        let st_s = dn.s[il].as_ref().context("missing DeltaNet state")?;
-                        let ck_conv = if ck_on { dn.ck_conv[il].as_ref() } else { None };
-                        let ck_s = if ck_on { dn.ck_s[il].as_ref() } else { None };
-                        let cprm = DnConvParams {
-                            ch: qkv_dim as u32,
-                            k: *d_conv as u32,
-                            n_tok: m as u32,
-                            has_bias: u32::from(lb.conv_b.is_some()),
-                            ck_on: u32::from(ck_conv.is_some()),
-                            _p1: 0,
-                            _p2: 0,
-                            _p3: 0,
-                        };
-                        r.dispatch(
-                            &p.dn_conv,
-                            &p.l_dn_conv,
-                            &[&s.dn_qkv, conv_w, conv_b, st_conv, &s.dn_c, ck_conv.unwrap_or(&self.dummy_rw)],
-                            bytemuck::bytes_of(&cprm),
-                            ((qkv_dim as u32).div_ceil(256), 1, 1),
-                        )?;
-                        // L2-normalize the key blocks and the query: Qwen `[q | k]` at 0; Dory2.0 `k_0.. | q` at `mh * v_dim`.
-                        let (l2_off, l2_heads, q_lo) =
-                            if dp.is_some() { (mh * v_dim, (mh + 1) * nk, mh * nk) } else { (0, 2 * nk, 0) };
-                        let lprm = DnL2Params {
-                            d: dk as u32,
-                            nk: nk as u32,
-                            stride: qkv_dim as u32,
-                            q_scale: 1.0 / (dk as f32).sqrt(),
-                            off: l2_off as u32,
-                            heads: l2_heads as u32,
-                            q_lo: q_lo as u32,
-                            _p: 0,
-                        };
-                        r.dispatch(
-                            &p.dn_l2,
-                            &p.l_rw,
-                            &[&s.dn_c],
-                            bytemuck::bytes_of(&lprm),
-                            ((m * l2_heads) as u32, 1, 1),
-                        )?;
-                        let adt = lb.dn_adt.as_ref().context("missing DeltaNet a/dt buffer")?;
-                        let (q_off, k_off, v_off) =
-                            if dp.is_some() { (mh * v_dim + mh * kd, mh * v_dim, 0) } else { (0, kd, 2 * kd) };
-                        let sprm = DnStepParams {
-                            dk: dk as u32,
-                            dv: dv as u32,
-                            nk: nk as u32,
-                            nv: nv as u32,
-                            n_tok: m as u32,
-                            qkv_stride: qkv_dim as u32,
-                            ck_on: u32::from(ck_s.is_some()),
-                            m: mh as u32,
-                            q_off: q_off as u32,
-                            k_off: k_off as u32,
-                            v_off: v_off as u32,
-                            beta_stride: beta_n as u32,
-                        };
-                        r.dispatch(
-                            &p.dn_step,
-                            &p.l_dn_step,
-                            &[&s.dn_c, &s.dn_a, &s.dn_b, adt, st_s, &s.dn_o, ck_s.unwrap_or(&self.dummy_rw)],
-                            bytemuck::bytes_of(&sprm),
-                            ((nv * (dv / 32)) as u32, 1, 1),
-                        )?;
-                        let norm_w = lb.dn_norm_w.as_ref().context("missing DeltaNet norm weight")?;
-                        // Qwen: per value head over `dv`; Dory2.0: per key-head group of `v_dim / nk` channels.
-                        let (n_groups, group_d, mode) =
-                            if dp.is_some() { (nk, v_dim / nk, 1u32) } else { (nv, dv, 0u32) };
-                        let nprm = DnNormParams {
-                            d: group_d as u32,
-                            nv: n_groups as u32,
-                            eps: d.eps,
-                            mode,
-                            wstride: group_d as u32,
-                            _p0: 0,
-                            _p1: 0,
-                            _p2: 0,
-                        };
-                        r.dispatch(
-                            &p.dn_norm,
-                            &p.l_attn,
-                            &[&s.dn_o, &s.dn_z, norm_w, &s.dn_y],
-                            bytemuck::bytes_of(&nprm),
-                            ((m * n_groups) as u32, 1, 1),
-                        )?;
-                        matmul(&mut r, out, &s.dn_y, &s.o, v_dim, hidden, m)?;
                     }
                 }
-                if let (true, Some(row)) = (has_mixer, cond) {
+                if has_mixer && dory_resid {
+                    // Loop-conditioned branch gate `(1 + gate(c))` and the residual add in one dispatch.
+                    let og = cond.map(|row| row + 2 * hidden);
+                    self.dory.gate_add(&mut r, &s.x, &s.o, tab, m, hidden, og, o_scale)?;
+                } else if let (true, Some(row)) = (has_mixer, cond) {
                     // Loop-conditioned branch gate `(1 + gate(c))`.
                     self.dory.film(&mut r, &s.o, tab, m, hidden, Some(row + 2 * hidden), None)?;
                 }
-                // Residual add (+ post-norm) and the FFN pre-norm in one dispatch.
-                let fuse_ffn_norm = fuse_norms && has_mixer && cond.is_none() && !matches!(l.ffn, DecodeFfn::None);
-                if !has_mixer {
+                // Residual add (+ post-norm) and the FFN pre-norm in one dispatch (not for Dory2.0's gated add).
+                let fuse_ffn_norm =
+                    fuse_norms && has_mixer && cond.is_none() && !dory_resid && !matches!(l.ffn, DecodeFfn::None);
+                if has_mixer && dory_resid {
+                    // Done above by the Dory2.0 fused gate + residual add.
+                } else if !has_mixer {
                     // Nemotron-H FFN block: no mixer, so nothing to add to the residual stream here.
                 } else if fuse_ffn_norm {
                     self.fused.add_rms(
@@ -3251,18 +3380,44 @@ impl GpuDecoder {
                     continue;
                 }
                 if !fuse_ffn_norm {
-                    norm_in(&mut r, &mut res_pending, &lb.ffn_norm)?;
                     if let Some(row) = cond {
+                        self.dory.norm_film(
+                            &mut r,
+                            &s.x,
+                            &lb.ffn_norm,
+                            tab,
+                            &s.xn,
+                            m,
+                            hidden,
+                            d.eps,
+                            (row, row + hidden),
+                        )?;
                         cond_pre(&mut r, row, ph)?;
+                    } else {
+                        norm_in(&mut r, &mut res_pending, &lb.ffn_norm)?;
                     }
                 }
+                let mut f_scale = 1.0f32;
                 match &l.ffn {
                     DecodeFfn::None => {}
                     DecodeFfn::Dense { gate, up, down, inter } if gate.is_empty() => {
                         // Ungated squared-ReLU MLP (Dory2.0): `down(relu2(up(x)))`.
-                        matmul(&mut r, up, &s.xn, &s.fu, hidden, *inter, m)?;
-                        self.ssm.relu2(&mut r, p, &s.fu, m * *inter)?;
-                        matmul(&mut r, down, &s.fu, &s.fo, *inter, hidden, m)?;
+                        if dory_cfg.is_some() && lb.post_ffn_norm.is_none() {
+                            // Tensor scales ride along: `relu2(su * up)`, `sd * down` folded into the gated add.
+                            matmul_raw(&mut r, up, &s.xn, &s.fu, hidden, *inter, m)?;
+                            self.dory.relu2_scale(
+                                &mut r,
+                                &s.fu,
+                                m * *inter,
+                                accel.gpu_weight(up).map_or(1.0, |w| w.scale),
+                            )?;
+                            matmul_raw(&mut r, down, &s.fu, &s.fo, *inter, hidden, m)?;
+                            f_scale = accel.gpu_weight(down).map_or(1.0, |w| w.scale);
+                        } else {
+                            matmul(&mut r, up, &s.xn, &s.fu, hidden, *inter, m)?;
+                            self.ssm.relu2(&mut r, p, &s.fu, m * *inter)?;
+                            matmul(&mut r, down, &s.fu, &s.fo, *inter, hidden, m)?;
+                        }
                     }
                     DecodeFfn::Dense { gate, up, down, inter } => {
                         let act = if d.swiglu_clamp > 0.0 {
@@ -3711,9 +3866,6 @@ impl GpuDecoder {
                         }
                     }
                 }
-                if let Some(row) = cond {
-                    self.dory.film(&mut r, &s.fo, tab, m, hidden, Some(row + 2 * hidden), None)?;
-                }
                 // Residual add (+ post-norm), fused with the next pre-norm (the next layer's attention norm, or the
                 // final norm feeding the LM head) when that norm follows directly.
                 let next_norm: Option<(&wgpu::Buffer, &wgpu::Buffer, bool)> = if !fuse_norms || dory_cfg.is_some() {
@@ -3729,7 +3881,14 @@ impl GpuDecoder {
                         _ => None,
                     }
                 };
-                if next_norm.is_some() || (fuse_norms && lb.post_ffn_norm.is_some()) {
+                if dory_cfg.is_some() && lb.post_ffn_norm.is_none() {
+                    // Dory2.0: loop gate + residual add with the folded NVFP4 `down` scale, one dispatch.
+                    let og = cond.map(|row| row + 2 * hidden);
+                    self.dory.gate_add(&mut r, &s.x, &s.fo, tab, m, hidden, og, f_scale)?;
+                } else if next_norm.is_some() || (fuse_norms && lb.post_ffn_norm.is_some()) {
+                    if let Some(row) = cond {
+                        self.dory.film(&mut r, &s.fo, tab, m, hidden, Some(row + 2 * hidden), None)?;
+                    }
                     self.fused.add_rms(
                         &mut r,
                         &s.x,
@@ -3748,6 +3907,9 @@ impl GpuDecoder {
                         None => {}
                     }
                 } else if let Some(w) = &lb.post_ffn_norm {
+                    if let Some(row) = cond {
+                        self.dory.film(&mut r, &s.fo, tab, m, hidden, Some(row + 2 * hidden), None)?;
+                    }
                     rms(&mut r, &s.fo, w, &s.fon, m, hidden, d.post_norm_eps)?;
                     add(&mut r, &s.x, &s.fon, m * hidden)?;
                 } else if nemh_fuse {

@@ -63,12 +63,19 @@ fn main() -> anyhow::Result<()> {
     let split: usize = std::env::var("PROBE_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(ids.len());
     let mut tail: std::collections::VecDeque<u32> = ids[split.min(ids.len())..].iter().copied().collect();
     let mut feed = ids[..split.min(ids.len())].to_vec();
-    let use_spec = draft_path.is_some() || spec_ngram;
+    let spec_loop = std::env::var("PROBE_SPEC").ok().is_some_and(|v| v.eq_ignore_ascii_case("loop"));
+    let use_spec = draft_path.is_some() || spec_ngram || spec_loop;
+    let mut t_dec: Option<Instant> = None;
+    let mut n_dec0 = 0usize;
     let mut spec_drafted = 0usize;
     let mut spec_accepted = 0usize;
 
     let mut step = 0usize;
     while out.len() < n {
+        if t_dec.is_none() && !out.is_empty() {
+            t_dec = Some(Instant::now());
+            n_dec0 = out.len();
+        }
         if use_spec && tail.is_empty() && !out.is_empty() {
             let rem = n - out.len();
             let k = spec_k.min(rem);
@@ -144,6 +151,15 @@ fn main() -> anyhow::Result<()> {
     }
     if spec_drafted > 0 {
         eprintln!("speculative summary: accepted {spec_accepted}/{spec_drafted} draft tokens");
+    }
+    if let Some(t0) = t_dec {
+        let dt = t0.elapsed().as_secs_f32().max(1e-6);
+        eprintln!(
+            "decode: {} tokens in {:.2}s = {:.2} tok/s",
+            out.len() - n_dec0,
+            dt,
+            (out.len() - n_dec0) as f32 / dt
+        );
     }
     println!("{}{}", prompt, tok.decode(&out, false));
     Ok(())
