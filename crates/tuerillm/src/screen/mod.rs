@@ -1019,12 +1019,22 @@ impl Session {
     // ── The server ──────────────────────────────────────────────────────────
 
     fn pick_serve_model(&mut self) {
+        // Re-read the config: /rm or another process may have changed it since the screen opened.
+        if let Ok(l) = Config::load(self.explicit.as_deref()) {
+            self.config = l.config;
+        }
+        let hub = crate::commands::hub(&self.config, true).ok();
         let mut items: Vec<(String, String, String)> = Vec::new();
         for m in &self.config.models {
-            let hint = if m.default { "configured · default" } else { "configured" };
+            let local = hub.as_ref().and_then(|h| h.find_local(&tllm_hub::ModelRef::parse(&m.source).ok()?));
+            let state = match &local {
+                Some(l) => format!("downloaded · {}", crate::commands::human(l.total_bytes)),
+                None => "not downloaded (downloads when started)".to_owned(),
+            };
+            let hint = if m.default { format!("{state} · default") } else { state };
             items.push((m.name.clone(), format!("{hint} · {}", m.source), m.source.clone()));
         }
-        if let Ok(hub) = crate::commands::hub(&self.config, true) {
+        if let Some(hub) = &hub {
             for m in hub.list_local().unwrap_or_default() {
                 let source = format!("{}:{}", m.model_ref, m.quant);
                 if items.iter().any(|(_, _, s)| *s == source || *s == m.model_ref) {

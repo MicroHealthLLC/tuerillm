@@ -1635,11 +1635,53 @@ pub fn list(explicit: Option<&Path>, as_json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Delete a downloaded model and forget it: `model` is a configured name (e.g. `inkling-2-mini`)
+/// or a source (`repo[:quant]`). Its `[[models]]` entries are removed from the config file too,
+/// so it no longer shows up in the model pickers.
 pub fn rm(explicit: Option<&Path>, model: &str) -> Result<()> {
-    let c = Config::load(explicit)?.config;
-    let freed = hub(&c, true)?.remove(&ModelRef::parse(model)?)?;
-    println!("freed {}", human(freed));
+    let loaded = Config::load(explicit)?;
+    let c = loaded.config;
+    let source = c.models.iter().find(|m| m.name == model).map_or_else(|| model.to_owned(), |m| m.source.clone());
+    let freed = match hub(&c, true)?.remove(&ModelRef::parse(&source)?) {
+        Ok(n) => Some(n),
+        Err(tllm_hub::HubError::NotFound(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let forgotten = match &loaded.file {
+        Some(f) => forget_configured(f, model, &source)?,
+        None => 0,
+    };
+    match (freed, forgotten) {
+        (None, 0) => bail!("{model} is neither downloaded nor configured"),
+        (Some(n), _) => println!("freed {}", human(n)),
+        (None, _) => println!("{model} was not downloaded"),
+    }
+    if forgotten > 0 {
+        println!("removed {forgotten} config entr{} for {model}", if forgotten == 1 { "y" } else { "ies" });
+    }
     Ok(())
+}
+
+/// Remove `[[models]]` entries named `name` or pointing at `source` from the config file itself
+/// (environment overrides are not written back). Returns how many were removed.
+fn forget_configured(file: &Path, name: &str, source: &str) -> Result<usize> {
+    let Ok(text) = std::fs::read_to_string(file) else { return Ok(0) };
+    let mut on_disk = Config::from_toml_str(&text)?;
+    let before = on_disk.models.len();
+    let repo = |s: &str| s.split(':').next().unwrap_or(s).to_owned();
+    on_disk
+        .models
+        .retain(|m| !(m.name == name || m.source == source || (!source.contains(':') && repo(&m.source) == source)));
+    let removed = before - on_disk.models.len();
+    if removed > 0 {
+        if !on_disk.models.iter().any(|m| m.default) {
+            if let Some(first) = on_disk.models.first_mut() {
+                first.default = true;
+            }
+        }
+        tllm_core::config::write_atomic(file, &on_disk.to_toml_string()?)?;
+    }
+    Ok(removed)
 }
 
 /// Open a model for inspection: local file, cached model, or remote headers only.
