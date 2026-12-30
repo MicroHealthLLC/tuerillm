@@ -2728,7 +2728,18 @@ impl NemotronHBackend {
         let gaction = gkey.and_then(|key| match self.dec_graph_states.get(&key).copied() {
             None => Some((key, GraphAction::Warm)),
             Some(TpGraphState::Warmed) => Some((key, GraphAction::Capture)),
-            Some(TpGraphState::Captured) => Some((key, GraphAction::Replay)),
+            Some(TpGraphState::Captured) => {
+                if self.ranks.iter().all(|r| r.dec_graphs.borrow().contains_key(&key)) {
+                    Some((key, GraphAction::Replay))
+                } else {
+                    tracing::warn!("Nemotron-H decode graph {key:?} missing on a rank; disabling");
+                    self.dec_graph_states.insert(key, TpGraphState::Disabled);
+                    for r in &self.ranks {
+                        r.dec_graphs.borrow_mut().remove(&key);
+                    }
+                    None
+                }
+            }
             Some(TpGraphState::Disabled) => None,
         });
 
@@ -2744,7 +2755,7 @@ impl NemotronHBackend {
         let lens_ref = &lens;
         let tables_ref = &tables;
 
-        let rank_outs = self.tp.parallel_for(|gi| -> Result<Vec<Vec<StepLogits>>> {
+        let rank_outs_res = self.tp.parallel_for(|gi| -> Result<Vec<Vec<StepLogits>>> {
             let r = unsafe { ranks_view.get(gi) };
             let host = r.build_host_tables(items, max_blocks)?;
             let n_chunks = host.ch_item.len();
@@ -2792,33 +2803,40 @@ impl NemotronHBackend {
                     x_eager = Some(r.run_layers(&b, ar_cells, events, &barrier, false)?);
                 }
                 Some((key, GraphAction::Replay)) => {
+                    s.context().bind_to_thread()?;
                     let mut d = r
                         .dec_graphs
                         .borrow_mut()
                         .remove(&key)
                         .with_context(|| format!("missing captured graph {key:?} on rank {gi}"))?;
                     let h = &host;
-                    ensure!(d.batch.item_start.len() == h.item_start.len(), "graph item_start len mismatch");
-                    ensure!(d.batch.chunk_item.len() == h.ch_item.len(), "graph chunk_item len mismatch");
-                    ensure!(d.batch.conv_ptrs.len() == h.conv_ptrs.len(), "graph conv_ptrs len mismatch");
-                    ensure!(d.batch.slots.len() == h.slots.len(), "graph slots len mismatch");
-                    ensure!(d.batch.btables.len() == h.btables.len(), "graph btables len mismatch");
-                    s.memcpy_htod(&h.item_start, &mut d.batch.item_start)?;
-                    s.memcpy_htod(&h.item_len, &mut d.batch.item_len)?;
-                    s.memcpy_htod(&h.ch_item, &mut d.batch.chunk_item)?;
-                    s.memcpy_htod(&h.ch_t0, &mut d.batch.chunk_t0)?;
-                    s.memcpy_htod(&h.ch_row0, &mut d.batch.chunk_row0)?;
-                    s.memcpy_htod(&h.ch_len, &mut d.batch.chunk_len)?;
-                    s.memcpy_htod(&h.first_chunk, &mut d.batch.item_first_chunk)?;
-                    s.memcpy_htod(&h.n_chunks_item, &mut d.batch.item_n_chunks)?;
-                    s.memcpy_htod(&h.conv_ptrs, &mut d.batch.conv_ptrs)?;
-                    s.memcpy_htod(&h.ssm_ptrs, &mut d.batch.ssm_ptrs)?;
-                    s.memcpy_htod(&h.slots, &mut d.batch.slots)?;
-                    s.memcpy_htod(&h.btables, &mut d.batch.btables)?;
-                    s.memcpy_htod(&h.seq_lens, &mut d.batch.seq_lens)?;
-                    s.memcpy_htod(&h.ids, &mut d.batch.ids)?;
-                    s.context().bind_to_thread()?;
-                    d.graph.0.launch()?;
+                    let replay_res = (|| -> Result<()> {
+                        ensure!(d.batch.item_start.len() == h.item_start.len(), "graph item_start len mismatch");
+                        ensure!(d.batch.chunk_item.len() == h.ch_item.len(), "graph chunk_item len mismatch");
+                        ensure!(d.batch.conv_ptrs.len() == h.conv_ptrs.len(), "graph conv_ptrs len mismatch");
+                        ensure!(d.batch.slots.len() == h.slots.len(), "graph slots len mismatch");
+                        ensure!(d.batch.btables.len() == h.btables.len(), "graph btables len mismatch");
+                        s.memcpy_htod(&h.item_start, &mut d.batch.item_start)?;
+                        s.memcpy_htod(&h.item_len, &mut d.batch.item_len)?;
+                        s.memcpy_htod(&h.ch_item, &mut d.batch.chunk_item)?;
+                        s.memcpy_htod(&h.ch_t0, &mut d.batch.chunk_t0)?;
+                        s.memcpy_htod(&h.ch_row0, &mut d.batch.chunk_row0)?;
+                        s.memcpy_htod(&h.ch_len, &mut d.batch.chunk_len)?;
+                        s.memcpy_htod(&h.first_chunk, &mut d.batch.item_first_chunk)?;
+                        s.memcpy_htod(&h.n_chunks_item, &mut d.batch.item_n_chunks)?;
+                        s.memcpy_htod(&h.conv_ptrs, &mut d.batch.conv_ptrs)?;
+                        s.memcpy_htod(&h.ssm_ptrs, &mut d.batch.ssm_ptrs)?;
+                        s.memcpy_htod(&h.slots, &mut d.batch.slots)?;
+                        s.memcpy_htod(&h.btables, &mut d.batch.btables)?;
+                        s.memcpy_htod(&h.seq_lens, &mut d.batch.seq_lens)?;
+                        s.memcpy_htod(&h.ids, &mut d.batch.ids)?;
+                        d.graph.0.launch()?;
+                        Ok(())
+                    })();
+                    if let Err(e) = replay_res {
+                        r.dec_graphs.borrow_mut().insert(key, d);
+                        return Err(e);
+                    }
                     dg = Some(d);
                 }
                 Some((key, GraphAction::Capture)) => {
@@ -2886,14 +2904,35 @@ impl NemotronHBackend {
             } else {
                 s.synchronize()?;
             }
-            if let (Some(d), Some((key, _))) = (dg, gaction) {
+            if let (Some(d), Some((key, action))) = (dg, gaction) {
+                if action == GraphAction::Capture {
+                    // The graph keeps its output buffer: replace it in the pool so later
+                    // captures find every scratch buffer they need (no allocation inside a capture).
+                    if let Ok(repl) = s.alloc_zeros::<f32>(d.x.len()) {
+                        r.give(repl);
+                    }
+                }
                 r.dec_graphs.borrow_mut().insert(key, d);
             }
             if let Some(x) = x_eager {
                 r.give(x);
             }
             Ok(out)
-        })?;
+        });
+
+        let rank_outs = match rank_outs_res {
+            Ok(outs) => outs,
+            Err(e) => {
+                if let Some((key, action @ (GraphAction::Replay | GraphAction::Capture))) = gaction {
+                    tracing::warn!(?key, ?action, "Nemotron-H decode graph failed; disabling: {e:#}");
+                    self.dec_graph_states.insert(key, TpGraphState::Disabled);
+                    for r in &self.ranks {
+                        r.dec_graphs.borrow_mut().remove(&key);
+                    }
+                }
+                return Err(e);
+            }
+        };
 
         if let Some((key, action)) = gaction {
             match action {
