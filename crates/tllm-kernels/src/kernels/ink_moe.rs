@@ -881,6 +881,64 @@ unsafe fn nv_dot_rows_q<const R: usize>(
     acc
 }
 
+/// Hardware `tanh.approx.f32` (PTX 7.0+ / sm_75+, ~10x fewer instructions than `libm_tanhf`).
+#[inline(always)]
+unsafe fn fast_tanhf(x: f32) -> f32 {
+    let r: f32;
+    core::arch::asm!("tanh.approx.f32 {0}, {1};", out(reg32) r, in(reg32) x, options(pure, nomem, nostack));
+    r
+}
+
+/// Int8-activation NVFP4 dot products of 4 weight rows sharing one activation vector (`xq`, `xd`).
+/// Loads `xq`/`xd` once per sub-block instead of four times.
+#[inline(always)]
+unsafe fn nv_dot_4rows_same_x_q(rows: [*const u8; 4], xq: *const u8, xd: *const f32, n_in: u32, lane: u32) -> [f32; 4] {
+    let nsb = n_in / 16;
+    let mut acc = [0.0f32; 4];
+    let mut base = lane;
+    while base < nsb {
+        let mut sc = [[0u32; U]; 4];
+        let mut w0 = [[0u32; U]; 4];
+        let mut w1 = [[0u32; U]; 4];
+        let mut valid = [false; U];
+        let mut idxs = [0u32; U];
+        un!(u < U => {
+            let idx = base + 32 * u as u32;
+            valid[u] = idx < nsb;
+            idxs[u] = if idx < nsb { idx } else { base };
+        });
+        un!(r < 4 => {
+            un!(u < U => {
+                let idx = idxs[u];
+                let b = rows[r].add((idx >> 2) as usize * 36);
+                let s = (idx & 3) as usize;
+                sc[r][u] = *b.add(s) as u32;
+                let q = b.add(4 + s * 8);
+                w0[r][u] = ldg_u32(q);
+                w1[r][u] = ldg_u32(q.add(4));
+            });
+        });
+        un!(u < U => {
+            if valid[u] {
+                let idx = idxs[u] as usize;
+                let x = ldg_u32x4(xq.add(idx * 16));
+                let dx = *xd.add(idx);
+                un!(r < 4 => {
+                    let (l0, h0) = fp4_expand(w0[r][u]);
+                    let (l1, h1) = fp4_expand(w1[r][u]);
+                    let mut t = dp4a(x[0], l0, 0);
+                    t = dp4a(x[1], l1, t);
+                    t = dp4a(x[2], h0, t);
+                    t = dp4a(x[3], h1, t);
+                    acc[r] += t as f32 * (math::ue4m3_half(sc[r][u] as u8) * dx);
+                });
+            }
+        });
+        base += 32 * U as u32;
+    }
+    acc
+}
+
 /// [`ink_moe_up_f32`] for NVFP4 experts with int8 activations (`xq[tok, n_in]`, `xd[tok, n_in / 16]`).
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn ink_moe_up_q_f32(
@@ -916,18 +974,18 @@ pub unsafe extern "ptx-kernel" fn ink_moe_up_q_f32(
         base.add(i1 as usize * rb),
         base.add((n_ff + i1) as usize * rb),
     ];
-    let a = nv_dot_rows_q::<4>(rows, [xqr; 4], [xdr; 4], n_in, lane);
+    let a = nv_dot_4rows_same_x_q(rows, xqr, xdr, n_in, lane);
     let (g0, u0, g1, u1) = (warp_sum(a[0]), warp_sum(a[1]), warp_sum(a[2]), warp_sum(a[3]));
     if lane == 0 {
         let o = mid.add(pair as usize * n_ff as usize);
         let (g, u) = (g0 * s, u0 * s);
-        let act = beta * math::libm_tanhf(g / beta) * math::sigmoid_one(g);
-        let uv = if lin_beta > 0.0 { lin_beta * math::libm_tanhf(u / lin_beta) } else { u };
+        let act = beta * fast_tanhf(g / beta) * math::sigmoid_one(g);
+        let uv = if lin_beta > 0.0 { lin_beta * fast_tanhf(u / lin_beta) } else { u };
         *o.add(i0 as usize) = act * uv;
         if i1 != i0 {
             let (g, u) = (g1 * s, u1 * s);
-            let act = beta * math::libm_tanhf(g / beta) * math::sigmoid_one(g);
-            let uv = if lin_beta > 0.0 { lin_beta * math::libm_tanhf(u / lin_beta) } else { u };
+            let act = beta * fast_tanhf(g / beta) * math::sigmoid_one(g);
+            let uv = if lin_beta > 0.0 { lin_beta * fast_tanhf(u / lin_beta) } else { u };
             *o.add(i1 as usize) = act * uv;
         }
     }
@@ -1313,8 +1371,8 @@ pub unsafe extern "ptx-kernel" fn ink_moe_up_g_f32(
         let partner = shfl_xor_f(val, 2);
         if upf == 0 && lane & 1 == 0 && jj < nt && (ifl == 0 || i1 != i0) {
             let (gv, uv0) = (val * s, partner * s);
-            let act = beta * math::libm_tanhf(gv / beta) * math::sigmoid_one(gv);
-            let uv = if lin_beta > 0.0 { lin_beta * math::libm_tanhf(uv0 / lin_beta) } else { uv0 };
+            let act = beta * fast_tanhf(gv / beta) * math::sigmoid_one(gv);
+            let uv = if lin_beta > 0.0 { lin_beta * fast_tanhf(uv0 / lin_beta) } else { uv0 };
             *mid.add(sel4(pr, jj) as usize * n_ff as usize + (i0 + ifl) as usize) = act * uv;
         }
         g += 4;
@@ -1750,3 +1808,299 @@ d2_nvfp4_entry!(d2_nvfp4_gemv_m1, 1);
 d2_nvfp4_entry!(d2_nvfp4_gemv_m2, 2);
 d2_nvfp4_entry!(d2_nvfp4_gemv_m4, 4);
 d2_nvfp4_entry!(d2_nvfp4_gemv_m8, 8);
+
+// ---------------------------------------------------------------------------------------------
+// Direct m=1 fused Q8_0 MoE decode kernels (skip align / moe_sum / 4x4 wasted nt=1 lanes).
+// ---------------------------------------------------------------------------------------------
+
+/// Direct `m=1` fused `Q8_0` gate_up + SiTU GEMV using `ink_quant16_f32` activations (`xq`/`xd`).
+/// Grid `(ceil(n_ff / 16), pairs)`, block 256 (8 warps, 2 `n_ff` outputs = 4 rows per warp).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_moe_up_q8_f32(
+    mid: *mut f32,
+    xq: *const u8,
+    xd: *const f32,
+    ids: *const u32,
+    eptrs: *const u64,
+    escale: *const f32,
+    n_in: u32,
+    n_ff: u32,
+    top_k: u32,
+    beta: f32,
+    lin_beta: f32,
+) {
+    let pair = _block_idx_y() as u32;
+    let tok = (pair / top_k) as usize;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let i0 = _block_idx_x() as u32 * 16 + (t >> 5) * 2;
+    if i0 >= n_ff {
+        return;
+    }
+    let e = *ids.add(pair as usize) as usize;
+    let base = *eptrs.add(e) as *const u8;
+    let s = if escale.is_null() { 1.0 } else { *escale.add(e) };
+    let nblk = n_in / 32;
+    let rb = nblk as usize * 34;
+    let i1 = if i0 + 1 < n_ff { i0 + 1 } else { i0 };
+    let rows = [
+        base.add(i0 as usize * rb),
+        base.add((n_ff + i0) as usize * rb),
+        base.add(i1 as usize * rb),
+        base.add((n_ff + i1) as usize * rb),
+    ];
+    let xqr = xq.add(tok * n_in as usize);
+    let xdr = xd.add(tok * (n_in as usize / 16));
+    let sl = (lane & 7) as usize * 4;
+    let mut acc = [0.0f32; 4];
+    let mut blk = lane >> 3;
+    while blk < nblk {
+        let x4 = ldg_u32(xqr.add(blk as usize * 32 + sl));
+        let dx = *xdr.add(blk as usize * 2 + (sl >> 4));
+        let boff = blk as usize * 34;
+        un!(r < 4 => {
+            let b = rows[r].add(boff);
+            let d = ldg_u16(b);
+            let dw = math::f16_to_f32(d as u8, (d >> 8) as u8);
+            let w4 = ldg_u32_b2(b.add(2 + sl));
+            acc[r] += dp4a(x4, w4, 0) as f32 * (dw * dx);
+        });
+        blk += 4;
+    }
+    let (g0, u0, g1, u1) = (warp_sum(acc[0]), warp_sum(acc[1]), warp_sum(acc[2]), warp_sum(acc[3]));
+    if lane == 0 {
+        let o = mid.add(pair as usize * n_ff as usize);
+        let (g, u) = (g0 * s, u0 * s);
+        let act = beta * fast_tanhf(g / beta) * math::sigmoid_one(g);
+        let uv = if lin_beta > 0.0 { lin_beta * fast_tanhf(u / lin_beta) } else { u };
+        *o.add(i0 as usize) = act * uv;
+        if i1 != i0 {
+            let (g, u) = (g1 * s, u1 * s);
+            let act = beta * fast_tanhf(g / beta) * math::sigmoid_one(g);
+            let uv = if lin_beta > 0.0 { lin_beta * fast_tanhf(u / lin_beta) } else { u };
+            *o.add(i1 as usize) = act * uv;
+        }
+    }
+}
+
+/// Direct `m=1` fused `Q8_0` down GEMV summing all `top_k` routed experts in registers.
+/// Grid `(ceil(h / 8), m)`, block 256 (8 warps, 1 output row per warp).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_moe_down_q8_f32(
+    out: *mut f32,
+    mq: *const u8,
+    md: *const f32,
+    ids: *const u32,
+    wts: *const f32,
+    eptrs: *const u64,
+    escale: *const f32,
+    n_in: u32,
+    h: u32,
+    top_k: u32,
+) {
+    let tok = _block_idx_y() as u32;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let r = _block_idx_x() as u32 * 8 + (t >> 5);
+    if r >= h {
+        return;
+    }
+    let nblk = n_in / 32;
+    let rb = nblk as usize * 34;
+    let sl = (lane & 7) as usize * 4;
+    let mut total = 0.0f32;
+    let mut kj = 0u32;
+    while kj < top_k {
+        let pair = (tok * top_k + kj) as usize;
+        let e = *ids.add(pair) as usize;
+        let row = (*eptrs.add(e) as *const u8).add(r as usize * rb);
+        let xqr = mq.add(pair * n_in as usize);
+        let xdr = md.add(pair * (n_in as usize / 16));
+        let sc = if escale.is_null() { 1.0 } else { *escale.add(e) };
+        let coef = sc * *wts.add(pair);
+        let mut acc = 0.0f32;
+        let mut blk = lane >> 3;
+        while blk < nblk {
+            let x4 = ldg_u32(xqr.add(blk as usize * 32 + sl));
+            let dx = *xdr.add(blk as usize * 2 + (sl >> 4));
+            let b = row.add(blk as usize * 34);
+            let d = ldg_u16(b);
+            let dw = math::f16_to_f32(d as u8, (d >> 8) as u8);
+            let w4 = ldg_u32_b2(b.add(2 + sl));
+            acc += dp4a(x4, w4, 0) as f32 * (dw * dx);
+            blk += 4;
+        }
+        total += acc * coef;
+        kj += 1;
+    }
+    total = warp_sum(total);
+    if lane == 0 {
+        *out.add(tok as usize * h as usize + r as usize) = total;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fused Inkling-2-Loop control gate (BF16 weights): 2 launches replacing 5 (cat_norm2 + down +
+// gain + forget + ctrl_apply).
+// ---------------------------------------------------------------------------------------------
+
+#[inline(always)]
+fn bf16_to_f32_u16(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+/// Stage 1: fused separate RMSNorm of `[cur, msg]` + BF16 `down[rank, 2*h]` GEMV -> `gate[m, rank]`.
+/// Grid `(rank, m)`, block 256, `h % 8 == 0`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_ctrl_down_bf16_f32(
+    gate: *mut f32,
+    cur: *const f32,
+    msg: *const f32,
+    down: *const u16,
+    h: u32,
+    rank: u32,
+    eps: f32,
+) {
+    let r = _block_idx_x() as u32;
+    let tok = _block_idx_y() as u32;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let warp = t >> 5;
+    let sm: *mut f32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 ink_ctld_smem[128];",
+        "cvta.shared.u64 {0}, ink_ctld_smem;",
+        out(reg64) sm,
+    );
+    let a = cur.add((tok * h) as usize);
+    let b = msg.add((tok * h) as usize);
+    let w_lo = down.add((r * 2 * h) as usize);
+    let w_hi = w_lo.add(h as usize);
+    let n8 = h / 8;
+    let mut sa = 0.0f32;
+    let mut sb = 0.0f32;
+    let mut da = 0.0f32;
+    let mut db = 0.0f32;
+    let mut j = t;
+    while j < n8 {
+        let off = (j * 8) as usize;
+        let a0 = *(a.add(off) as *const [f32; 4]);
+        let a1 = *(a.add(off + 4) as *const [f32; 4]);
+        let b0 = *(b.add(off) as *const [f32; 4]);
+        let b1 = *(b.add(off + 4) as *const [f32; 4]);
+        let wl = *(w_lo.add(off) as *const [u32; 4]);
+        let wh = *(w_hi.add(off) as *const [u32; 4]);
+        sa += a0[0] * a0[0]
+            + a0[1] * a0[1]
+            + a0[2] * a0[2]
+            + a0[3] * a0[3]
+            + a1[0] * a1[0]
+            + a1[1] * a1[1]
+            + a1[2] * a1[2]
+            + a1[3] * a1[3];
+        sb += b0[0] * b0[0]
+            + b0[1] * b0[1]
+            + b0[2] * b0[2]
+            + b0[3] * b0[3]
+            + b1[0] * b1[0]
+            + b1[1] * b1[1]
+            + b1[2] * b1[2]
+            + b1[3] * b1[3];
+        da += a0[0] * bf16_to_f32_u16(wl[0] as u16)
+            + a0[1] * bf16_to_f32_u16((wl[0] >> 16) as u16)
+            + a0[2] * bf16_to_f32_u16(wl[1] as u16)
+            + a0[3] * bf16_to_f32_u16((wl[1] >> 16) as u16)
+            + a1[0] * bf16_to_f32_u16(wl[2] as u16)
+            + a1[1] * bf16_to_f32_u16((wl[2] >> 16) as u16)
+            + a1[2] * bf16_to_f32_u16(wl[3] as u16)
+            + a1[3] * bf16_to_f32_u16((wl[3] >> 16) as u16);
+        db += b0[0] * bf16_to_f32_u16(wh[0] as u16)
+            + b0[1] * bf16_to_f32_u16((wh[0] >> 16) as u16)
+            + b0[2] * bf16_to_f32_u16(wh[1] as u16)
+            + b0[3] * bf16_to_f32_u16((wh[1] >> 16) as u16)
+            + b1[0] * bf16_to_f32_u16(wh[2] as u16)
+            + b1[1] * bf16_to_f32_u16((wh[2] >> 16) as u16)
+            + b1[2] * bf16_to_f32_u16(wh[3] as u16)
+            + b1[3] * bf16_to_f32_u16((wh[3] >> 16) as u16);
+        j += 256;
+    }
+    sa = warp_sum(sa);
+    sb = warp_sum(sb);
+    da = warp_sum(da);
+    db = warp_sum(db);
+    if lane == 0 {
+        *sm.add((warp * 4) as usize) = sa;
+        *sm.add((warp * 4 + 1) as usize) = sb;
+        *sm.add((warp * 4 + 2) as usize) = da;
+        *sm.add((warp * 4 + 3) as usize) = db;
+    }
+    _syncthreads();
+    if t == 0 {
+        let mut tsa = 0.0f32;
+        let mut tsb = 0.0f32;
+        let mut tda = 0.0f32;
+        let mut tdb = 0.0f32;
+        un!(w < 8 => {
+            tsa += *sm.add(w * 4);
+            tsb += *sm.add(w * 4 + 1);
+            tda += *sm.add(w * 4 + 2);
+            tdb += *sm.add(w * 4 + 3);
+        });
+        let ra = math::rms_scale(tsa, h as f32, eps);
+        let rb = math::rms_scale(tsb, h as f32, eps);
+        *gate.add((tok * rank + r) as usize) = tda * ra + tdb * rb;
+    }
+}
+
+/// Stage 2: fused BF16 `gain[h, rank]` + `forget[h, rank]` GEMVs + `cur - tanh(f)*cur + tanh(g)*msg`.
+/// Grid `(ceil(h / 8), m)`, block 256 (8 warps, 1 output row per warp), `rank <= 256`, `rank % 2 == 0`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_ctrl_up_apply_bf16_f32(
+    out: *mut f32,
+    cur: *const f32,
+    msg: *const f32,
+    gate: *const f32,
+    gain: *const u16,
+    forget: *const u16,
+    h: u32,
+    rank: u32,
+) {
+    let tok = _block_idx_y() as u32;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let i = _block_idx_x() as u32 * 8 + (t >> 5);
+    let sm: *mut f32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 ink_ctlu_smem[1024];",
+        "cvta.shared.u64 {0}, ink_ctlu_smem;",
+        out(reg64) sm,
+    );
+    if t < rank {
+        *sm.add(t as usize) = *gate.add((tok * rank + t) as usize);
+    }
+    _syncthreads();
+    if i >= h {
+        return;
+    }
+    let gw = gain.add((i * rank) as usize);
+    let fw = forget.add((i * rank) as usize);
+    let mut dg = 0.0f32;
+    let mut df = 0.0f32;
+    let mut k = lane * 2;
+    while k < rank {
+        let gp = ldg_u32(gw.add(k as usize) as *const u8);
+        let fp = ldg_u32(fw.add(k as usize) as *const u8);
+        let g0 = *sm.add(k as usize);
+        let g1 = *sm.add((k + 1) as usize);
+        dg += bf16_to_f32_u16(gp as u16) * g0 + bf16_to_f32_u16((gp >> 16) as u16) * g1;
+        df += bf16_to_f32_u16(fp as u16) * g0 + bf16_to_f32_u16((fp >> 16) as u16) * g1;
+        k += 64;
+    }
+    dg = warp_sum(dg);
+    df = warp_sum(df);
+    if lane == 0 {
+        let idx = (tok * h + i) as usize;
+        let c = *cur.add(idx);
+        *out.add(idx) = c - fast_tanhf(df) * c + fast_tanhf(dg) * *msg.add(idx);
+    }
+}

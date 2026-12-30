@@ -347,10 +347,15 @@ pub struct InkKernels {
     route: CudaFunction,
     moe_up: CudaFunction,
     moe_down: CudaFunction,
-    /// dp4a NVFP4 decode kernels: int8 activation quantizer, up (+SiTU), down.
+    /// dp4a decode kernels: int8 activation quantizer, NVFP4 up/down, direct m=1 Q8_0 up/down.
     q16: CudaFunction,
     moe_up_q: CudaFunction,
     moe_down_q: CudaFunction,
+    moe_up_q8: CudaFunction,
+    moe_down_q8: CudaFunction,
+    /// Fused BF16 loop-control gate kernels (2 launches replacing 5).
+    ctrl_down_bf16: CudaFunction,
+    ctrl_up_apply_bf16: CudaFunction,
     /// Int8 activation scratch (`[bytes]`, `[scales]`) for the expert input and the SiTU intermediate.
     qx: RefCell<(CudaSlice<u8>, CudaSlice<f32>)>,
     qm: RefCell<(CudaSlice<u8>, CudaSlice<f32>)>,
@@ -436,6 +441,10 @@ impl InkKernels {
             q16: f("ink_quant16_f32")?,
             moe_up_q: f("ink_moe_up_q_f32")?,
             moe_down_q: f("ink_moe_down_q_f32")?,
+            moe_up_q8: f("ink_moe_up_q8_f32")?,
+            moe_down_q8: f("ink_moe_down_q8_f32")?,
+            ctrl_down_bf16: f("ink_ctrl_down_bf16_f32")?,
+            ctrl_up_apply_bf16: f("ink_ctrl_up_apply_bf16_f32")?,
             qx: RefCell::new((s.alloc_zeros(16)?, s.alloc_zeros(1)?)),
             qm: RefCell::new((s.alloc_zeros(16)?, s.alloc_zeros(1)?)),
             moe_up_g: f("ink_moe_up_g_f32")?,
@@ -538,6 +547,32 @@ impl InkKernels {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn ctrl_fused(
+        &self,
+        out: &mut CudaSlice<f32>,
+        gate: &mut CudaSlice<f32>,
+        cur: &CudaSlice<f32>,
+        msg: &CudaSlice<f32>,
+        down: &CudaSlice<u8>,
+        gain: &CudaSlice<u8>,
+        forget: &CudaSlice<u8>,
+        m: u32,
+        h: u32,
+        rank: u32,
+        eps: f32,
+    ) -> Result<()> {
+        let mut lb = self.s.launch_builder(&self.ctrl_down_bf16);
+        lb.arg(&mut *gate).arg(cur).arg(msg).arg(down).arg(&h).arg(&rank).arg(&eps);
+        unsafe { lb.launch(LaunchConfig { grid_dim: (rank, m, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }?;
+        let mut lb = self.s.launch_builder(&self.ctrl_up_apply_bf16);
+        lb.arg(out).arg(cur).arg(msg).arg(&*gate).arg(gain).arg(forget).arg(&h).arg(&rank);
+        unsafe {
+            lb.launch(LaunchConfig { grid_dim: (h.div_ceil(8), m, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        }?;
+        Ok(())
+    }
+
     fn situ(
         &self,
         mid: &mut CudaSlice<f32>,
@@ -637,7 +672,7 @@ impl InkKernels {
         Ok(())
     }
 
-    /// Whether the expert-grouped dp4a kernels apply (NVFP4 experts, more than one token).
+    /// Whether the expert-grouped dp4a kernels apply (NVFP4/Q8_0 use direct fused kernels at m=1).
     fn grouped_ok(&self, ex: &ExpertSet, n_in: u32, pairs: u32, top_k: u32) -> bool {
         let shape_ok = match ex.ty() {
             GgmlType::NVFP4 => n_in % 64 == 0,
@@ -646,7 +681,9 @@ impl InkKernels {
             _ => false,
         };
         shape_ok
-            && (pairs > top_k || ex.ty() != GgmlType::NVFP4 || std::env::var("TLLM_INK_GROUP_ALL").is_ok())
+            && (pairs > top_k
+                || !matches!(ex.ty(), GgmlType::NVFP4 | GgmlType::Q8_0)
+                || std::env::var("TLLM_INK_GROUP_ALL").is_ok())
             && ex.w.len() <= 1024
             && pairs as usize <= self.gs.borrow().cap_pairs
             && !std::env::var("TLLM_INK_NO_DP4A").is_ok_and(|v| v == "1")
@@ -693,11 +730,10 @@ impl InkKernels {
     ) -> Result<()> {
         let null = 0u64;
         let ty = ex.ty() as u32;
-        if (ty == GgmlType::NVFP4 as u32
-            && n_in % 64 == 0
-            && !std::env::var("TLLM_INK_NO_DP4A").is_ok_and(|v| v == "1"))
-            || self.grouped_ok(ex, n_in, pairs, top_k)
-        {
+        let no_dp4a = std::env::var("TLLM_INK_NO_DP4A").is_ok_and(|v| v == "1");
+        let direct_nv = ty == GgmlType::NVFP4 as u32 && n_in % 64 == 0 && !no_dp4a;
+        let direct_q8 = ty == GgmlType::Q8_0 as u32 && n_in % 32 == 0 && !no_dp4a;
+        if direct_nv || direct_q8 || self.grouped_ok(ex, n_in, pairs, top_k) {
             let rows = pairs as usize / top_k as usize;
             let mut q = self.qx.borrow_mut();
             self.quant16(&mut q, x, rows * n_in as usize)?;
@@ -721,7 +757,8 @@ impl InkKernels {
                 unsafe { lb.launch(cfg) }?;
                 return Ok(());
             }
-            let mut lb = self.s.launch_builder(&self.moe_up_q);
+            let fun = if direct_q8 { &self.moe_up_q8 } else { &self.moe_up_q };
+            let mut lb = self.s.launch_builder(fun);
             lb.arg(mid).arg(&q.0).arg(&q.1).arg(ids).arg(&ex.ptrs);
             match &ex.scale_dev {
                 Some(sc) => lb.arg(sc),
@@ -761,11 +798,10 @@ impl InkKernels {
     ) -> Result<()> {
         let null = 0u64;
         let ty = ex.ty() as u32;
-        if (ty == GgmlType::NVFP4 as u32
-            && n_in % 64 == 0
-            && !std::env::var("TLLM_INK_NO_DP4A").is_ok_and(|v| v == "1"))
-            || self.grouped_ok(ex, n_in, m * top_k, top_k)
-        {
+        let no_dp4a = std::env::var("TLLM_INK_NO_DP4A").is_ok_and(|v| v == "1");
+        let direct_nv = ty == GgmlType::NVFP4 as u32 && n_in % 64 == 0 && !no_dp4a;
+        let direct_q8 = ty == GgmlType::Q8_0 as u32 && n_in % 32 == 0 && !no_dp4a;
+        if direct_nv || direct_q8 || self.grouped_ok(ex, n_in, m * top_k, top_k) {
             let mut q = self.qm.borrow_mut();
             self.quant16(&mut q, mid, (m * top_k * n_in) as usize)?;
             if self.grouped_ok(ex, n_in, m * top_k, top_k) {
@@ -795,7 +831,8 @@ impl InkKernels {
                 }?;
                 return Ok(());
             }
-            let mut lb = self.s.launch_builder(&self.moe_down_q);
+            let fun = if direct_q8 { &self.moe_down_q8 } else { &self.moe_down_q };
+            let mut lb = self.s.launch_builder(fun);
             lb.arg(out).arg(&q.0).arg(&q.1).arg(ids).arg(wts).arg(&ex.ptrs);
             match &ex.scale_dev {
                 Some(sc) => lb.arg(sc),
@@ -1353,6 +1390,41 @@ fn hf_load_w(st: &SafeTensorsBundle, s: &Arc<CudaStream>, name: &str, force_f32:
     }
 }
 
+fn hf_load_bf16(st: &SafeTensorsBundle, s: &Arc<CudaStream>, name: &str) -> Result<QuantWeight> {
+    let tv = st.tensor(name)?;
+    ensure!(tv.shape.len() == 2, "{name}: expected 2-D, got {:?}", tv.shape);
+    let (n_out, n_in) = (tv.shape[0], tv.shape[1]);
+    if tv.dtype == StDtype::BF16 {
+        return QuantWeight::from_raw_slice(GgmlType::BF16, tv.data, n_in, n_out, s, IsqMode::None);
+    }
+    let (_, vals) = st.tensor_f32(name)?;
+    let mut raw = Vec::with_capacity(vals.len() * 2);
+    for v in vals {
+        raw.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes());
+    }
+    QuantWeight::from_raw_slice(GgmlType::BF16, &raw, n_in, n_out, s, IsqMode::None)
+}
+
+fn load_gguf_bf16(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<QuantWeight> {
+    let t = g.tensor(name)?;
+    let n_in = t.dims[0] as usize;
+    let n_out = t.dims[1] as usize;
+    let src = g.tensor_bytes(t)?;
+    if t.ty == GgmlType::BF16 {
+        return QuantWeight::from_raw_slice(GgmlType::BF16, src, n_in, n_out, s, IsqMode::None);
+    }
+    let mut row = vec![0.0f32; n_in];
+    let rb = t.ty.bytes_for(n_in as u64);
+    let mut raw = Vec::with_capacity(n_in * n_out * 2);
+    for r in 0..n_out {
+        ops::dequant_gguf_row(t.ty, &src[r * rb..(r + 1) * rb], &mut row)?;
+        for &v in &row {
+            raw.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes());
+        }
+    }
+    QuantWeight::from_raw_slice(GgmlType::BF16, &raw, n_in, n_out, s, IsqMode::None)
+}
+
 fn bytemuck_cast_f32(v: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
@@ -1787,7 +1859,7 @@ impl InklingBackend {
                 let arr = |suffix: &str| -> Result<Vec<QuantWeight>> {
                     ["q", "k", "v", "ffn"]
                         .iter()
-                        .map(|c| load_w(&g, &s, &format!("{p}.loop_{c}_ctrl_{suffix}.weight")))
+                        .map(|c| load_gguf_bf16(&g, &s, &format!("{p}.loop_{c}_ctrl_{suffix}.weight")))
                         .collect()
                 };
                 loops.push(InkLoop {
@@ -1937,7 +2009,7 @@ impl InklingBackend {
                 let arr = |suffix: &str| -> Result<Vec<QuantWeight>> {
                     ["attn", "k", "v", "mlp"]
                         .iter()
-                        .map(|c| hf_load_w(&st, &s, &format!("{p}.{c}.{suffix}"), true))
+                        .map(|c| hf_load_bf16(&st, &s, &format!("{p}.{c}.{suffix}")))
                         .collect()
                 };
                 loops.push(InkLoop {
@@ -2349,6 +2421,33 @@ impl InklingBackend {
     ) -> Result<CudaSlice<f32>> {
         let (h, m) = (self.cfg.hidden, b.m);
         let rank = lp.down[ctrl].n_out;
+        let fused_ok = m <= DEC_ROWS
+            && rank <= 256
+            && rank.is_multiple_of(2)
+            && h.is_multiple_of(8)
+            && lp.down[ctrl].ty == GgmlType::BF16
+            && lp.gain[ctrl].ty == GgmlType::BF16
+            && lp.forget[ctrl].ty == GgmlType::BF16
+            && !std::env::var("TLLM_INK_FUSED_CTRL").is_ok_and(|v| v == "0" || v == "off");
+        if fused_ok {
+            let mut gate = self.buf(rank)?;
+            let mut out = self.buf(h)?;
+            self.ik.ctrl_fused(
+                &mut out,
+                &mut gate,
+                cur,
+                msg,
+                &lp.down[ctrl].bytes,
+                &lp.gain[ctrl].bytes,
+                &lp.forget[ctrl].bytes,
+                m as u32,
+                h as u32,
+                rank as u32,
+                1e-6,
+            )?;
+            self.give(gate);
+            return Ok(out);
+        }
         let mut concat = self.buf(2 * h)?;
         self.ik.cat_norm2(&mut concat, cur, msg, m as u32, h as u32, 1e-6)?;
         let mut gate = self.buf(rank)?;
