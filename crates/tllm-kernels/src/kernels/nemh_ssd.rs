@@ -27,23 +27,59 @@ core::arch::global_asm!(".extern .shared .align 16 .b8 nemh_ssd_dyn[];");
 
 macro_rules! for4 {
     ($i:ident => $body:block) => {{
-        { let $i: usize = 0; $body }
-        { let $i: usize = 1; $body }
-        { let $i: usize = 2; $body }
-        { let $i: usize = 3; $body }
+        {
+            let $i: usize = 0;
+            $body
+        }
+        {
+            let $i: usize = 1;
+            $body
+        }
+        {
+            let $i: usize = 2;
+            $body
+        }
+        {
+            let $i: usize = 3;
+            $body
+        }
     }};
 }
 
 macro_rules! for8 {
     ($i:ident => $body:block) => {{
-        { let $i: usize = 0; $body }
-        { let $i: usize = 1; $body }
-        { let $i: usize = 2; $body }
-        { let $i: usize = 3; $body }
-        { let $i: usize = 4; $body }
-        { let $i: usize = 5; $body }
-        { let $i: usize = 6; $body }
-        { let $i: usize = 7; $body }
+        {
+            let $i: usize = 0;
+            $body
+        }
+        {
+            let $i: usize = 1;
+            $body
+        }
+        {
+            let $i: usize = 2;
+            $body
+        }
+        {
+            let $i: usize = 3;
+            $body
+        }
+        {
+            let $i: usize = 4;
+            $body
+        }
+        {
+            let $i: usize = 5;
+            $body
+        }
+        {
+            let $i: usize = 6;
+            $body
+        }
+        {
+            let $i: usize = 7;
+            $body
+        }
     }};
 }
 
@@ -196,7 +232,8 @@ pub unsafe extern "ptx-kernel" fn nemh_ssd_state_tc(
     let cum_last = f32::from_bits(lds(cum + ((len - 1) * 4) as u32));
     if tid < L {
         let w = if tid < len {
-            math::expf(cum_last - f32::from_bits(lds(cum + (tid * 4) as u32))) * f32::from_bits(lds(dts + (tid * 4) as u32))
+            math::expf(cum_last - f32::from_bits(lds(cum + (tid * 4) as u32)))
+                * f32::from_bits(lds(dts + (tid * 4) as u32))
         } else {
             0.0
         };
@@ -250,7 +287,8 @@ pub unsafe extern "ptx-kernel" fn nemh_ssd_state_tc(
     let mut ks = 0usize;
     while ks < L / 8 {
         let ab = xs + (((8 * ks + q) * XS + 16 * mt + g) * 4) as u32;
-        let a_f = [lds(ab), lds(ab + (8 * 4) as u32), lds(ab + (4 * XS * 4) as u32), lds(ab + ((4 * XS + 8) * 4) as u32)];
+        let a_f =
+            [lds(ab), lds(ab + (8 * 4) as u32), lds(ab + (4 * XS * 4) as u32), lds(ab + ((4 * XS + 8) * 4) as u32)];
         for8!(nt => {
             let bb = bs + (((8 * ks + q) * BS + 64 * nh + 8 * nt + g) * 4) as u32;
             let b_f = [lds(bb), lds(bb + (4 * BS * 4) as u32)];

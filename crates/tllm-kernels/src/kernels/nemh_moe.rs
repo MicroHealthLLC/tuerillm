@@ -182,9 +182,122 @@ fn act_sqrelu(v: f32, clamp: f32) -> f32 {
     }
 }
 
+/// Record bytes per (32-row unit, K-block): `Q8_0` 1088, native `Q5_0` 704.
+#[inline(always)]
+const fn rec_bytes<const Q5: bool>() -> usize {
+    if Q5 {
+        704
+    } else {
+        1088
+    }
+}
+
+#[inline(always)]
+unsafe fn ldg_v2_pf(addr: usize) -> [u32; 2] {
+    let (a, b): (u32, u32);
+    core::arch::asm!(
+        "ld.global.nc.v2.u32 {{{a},{b}}}, [{p}];",
+        a = out(reg32) a, b = out(reg32) b, p = in(reg64) addr,
+        options(nostack),
+    );
+    [a, b]
+}
+
+#[inline(always)]
+unsafe fn ldg_v2(addr: usize) -> [u32; 2] {
+    let (a, b): (u32, u32);
+    core::arch::asm!(
+        "ld.global.nc.v2.u32 {{{a},{b}}}, [{p}];",
+        a = out(reg32) a, b = out(reg32) b, p = in(reg64) addr,
+        options(pure, readonly, nostack),
+    );
+    [a, b]
+}
+
+/// Raw registers of one K-block of a warp's unit: `Q8_0` `v[0..4]` / `v[4..8]` = the two tiles' A
+/// fragments; `Q5_0` `v[0..2]` / `v[2..4]` = nibble words of tile 0 / 1, `v[4]` = inverted high bits.
+#[derive(Clone, Copy)]
+struct Raw {
+    v: [u32; 8],
+    sc: [u32; 2],
+}
+
+const RAW0: Raw = Raw { v: [0; 8], sc: [0; 2] };
+
+/// Load one K-block record (`PF`: ordered, non-`pure` loads for software pipelining).
+#[inline(always)]
+unsafe fn load_raw<const Q5: bool, const PF: bool>(rec: usize, lane: usize) -> Raw {
+    let g = lane >> 2;
+    let mut r = RAW0;
+    if Q5 {
+        let (n0, n1, h, s0, s1) = if PF {
+            (
+                ldg_v2_pf(rec + lane * 8),
+                ldg_v2_pf(rec + 256 + lane * 8),
+                ldg_u32_pf(rec + 512 + lane * 4),
+                ldg_u32_pf(rec + 640 + g * 4),
+                ldg_u32_pf(rec + 672 + g * 4),
+            )
+        } else {
+            (
+                ldg_v2(rec + lane * 8),
+                ldg_v2(rec + 256 + lane * 8),
+                ldg_u32(rec + 512 + lane * 4),
+                ldg_u32(rec + 640 + g * 4),
+                ldg_u32(rec + 672 + g * 4),
+            )
+        };
+        r.v[0] = n0[0];
+        r.v[1] = n0[1];
+        r.v[2] = n1[0];
+        r.v[3] = n1[1];
+        r.v[4] = h;
+        r.sc = [s0, s1];
+    } else {
+        let (a0, a1, s0, s1) = if PF {
+            (
+                ldg_v4_pf(rec + lane * 16),
+                ldg_v4_pf(rec + 512 + lane * 16),
+                ldg_u32_pf(rec + 1024 + g * 4),
+                ldg_u32_pf(rec + 1056 + g * 4),
+            )
+        } else {
+            (
+                ldg_v4(rec + lane * 16),
+                ldg_v4(rec + 512 + lane * 16),
+                ldg_u32(rec + 1024 + g * 4),
+                ldg_u32(rec + 1056 + g * 4),
+            )
+        };
+        r.v = [a0[0], a0[1], a0[2], a0[3], a1[0], a1[1], a1[2], a1[3]];
+        r.sc = [s0, s1];
+    }
+    r
+}
+
+/// A fragments (`[tile][a0..a3]`, int8 per byte) of a raw K-block. `Q5_0`: byte = `(q4 | hi << 4) - 16`
+/// built as the low nibble OR-ed with `0xF0` where the (stored inverted) high bit is set.
+#[inline(always)]
+fn frags<const Q5: bool>(r: &Raw) -> [[u32; 4]; 2] {
+    if Q5 {
+        let mut o = [[0u32; 4]; 2];
+        unr!(t < 2 => {
+            unr!(k < 4 => {
+                let w = r.v[2 * t + (k >> 1)];
+                let lo = if k & 1 == 0 { w & 0x0F0F_0F0F } else { (w >> 4) & 0x0F0F_0F0F };
+                let hn = (r.v[4] >> (4 * t + k)) & 0x0101_0101;
+                o[t][k] = lo | hn.wrapping_mul(0xF0);
+            });
+        });
+        o
+    } else {
+        [[r.v[0], r.v[1], r.v[2], r.v[3]], [r.v[4], r.v[5], r.v[6], r.v[7]]]
+    }
+}
+
 /// `U` consecutive K-blocks: all weight loads first, then the mma / scale chain.
 #[inline(always)]
-unsafe fn kb_step<const U: usize, const NT: usize>(
+unsafe fn kb_step<const U: usize, const NT: usize, const Q5: bool>(
     wbase: usize,
     kb: usize,
     lane: usize,
@@ -196,25 +309,22 @@ unsafe fn kb_step<const U: usize, const NT: usize>(
 ) {
     let g = lane >> 2;
     let q = lane & 3;
-    let mut a = [[[0u32; 4]; 2]; U];
-    let mut sc = [[0u32; 2]; U];
+    let mut raw = [RAW0; U];
     unr!(j < U => {
-        let rec = wbase + (kb + j) * 1088;
-        a[j][0] = ldg_v4(rec + lane * 16);
-        a[j][1] = ldg_v4(rec + 512 + lane * 16);
-        sc[j][0] = ldg_u32(rec + 1024 + g * 4);
-        sc[j][1] = ldg_u32(rec + 1056 + g * 4);
+        raw[j] = load_raw::<Q5, false>(wbase + (kb + j) * rec_bytes::<Q5>(), lane);
     });
     unr!(j < U => {
         let kk = kb + j;
-        let dw = [[f16_lo(sc[j][0]), f16_lo(sc[j][0] >> 16)], [f16_lo(sc[j][1]), f16_lo(sc[j][1] >> 16)]];
+        let fr = frags::<Q5>(&raw[j]);
+        let sc = raw[j].sc;
+        let dw = [[f16_lo(sc[0]), f16_lo(sc[0] >> 16)], [f16_lo(sc[1]), f16_lo(sc[1] >> 16)]];
         unr!(nt < NT => {
             let ba = smem + ((nt * 8 + g) * kp + kk * 32 + 4 * q) as u32;
             let b = [lds_u32(ba), lds_u32(ba + 16)];
             let da0 = f32::from_bits(lds_u32(sd_base + (((nt * 8 + 2 * q) * nkb + kk) * 4) as u32));
             let da1 = f32::from_bits(lds_u32(sd_base + (((nt * 8 + 2 * q + 1) * nkb + kk) * 4) as u32));
             unr!(t < 2 => {
-                let c = mma_s8_magic(a[j][t], b);
+                let c = mma_s8_magic(fr[t], b);
                 acc[nt][t][0] = fma(c[0], dw[t][0] * da0, acc[nt][t][0]);
                 acc[nt][t][1] = fma(c[1], dw[t][0] * da1, acc[nt][t][1]);
                 acc[nt][t][2] = fma(c[2], dw[t][1] * da0, acc[nt][t][2]);
@@ -292,7 +402,7 @@ unsafe fn epilogue<const UP: bool, const NT: usize>(
 /// Shared body. `UP`: `src` = `z_act` (row = token), `dst` = `inter_act` (row = pair, `n_rows / 32`
 /// blocks); down: `src` = `inter_act` (row = pair), `dst` = f32 `out[token, n_rows]`.
 #[inline(always)]
-unsafe fn body<const UP: bool, const NT: usize>(
+unsafe fn body<const UP: bool, const NT: usize, const Q5: bool>(
     smem: u32,
     dst: *mut u8,
     src: *const u8,
@@ -354,15 +464,15 @@ unsafe fn body<const UP: bool, const NT: usize>(
             }
             _syncthreads();
             if live {
-                let wbase = w + u * nkb * 1088;
+                let wbase = w + u * nkb * rec_bytes::<Q5>();
                 let mut acc = [[[0.0f32; 4]; 2]; NT];
                 let mut kb = 0usize;
                 while kb + 4 <= nkb {
-                    kb_step::<4, NT>(wbase, kb, lane, smem, sd_base, kp, nkb, &mut acc);
+                    kb_step::<4, NT, Q5>(wbase, kb, lane, smem, sd_base, kp, nkb, &mut acc);
                     kb += 4;
                 }
                 while kb < nkb {
-                    kb_step::<1, NT>(wbase, kb, lane, smem, sd_base, kp, nkb, &mut acc);
+                    kb_step::<1, NT, Q5>(wbase, kb, lane, smem, sd_base, kp, nkb, &mut acc);
                     kb += 1;
                 }
                 epilogue::<UP, NT>(&acc, dst, plist, top_w, p0, tc, u, units, top_k, n_rows, clamp, g, q);
@@ -396,7 +506,7 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_up_f32(
         "mov.u32 {0}, nemh_moe_up_smem;",
         out(reg32) smem,
     );
-    body::<true, 2>(
+    body::<true, 2, false>(
         smem,
         inter_act,
         z_act,
@@ -437,7 +547,7 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_down_f32(
         "mov.u32 {0}, nemh_moe_down_smem;",
         out(reg32) smem,
     );
-    body::<false, 2>(
+    body::<false, 2, false>(
         smem,
         out as *mut u8,
         inter_act,
@@ -476,7 +586,7 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_up4_f32(
 ) {
     let smem: u32;
     core::arch::asm!("mov.u32 {0}, nemh_moe_dyn;", out(reg32) smem);
-    body::<true, 4>(
+    body::<true, 4, false>(
         smem,
         inter_act,
         z_act,
@@ -512,7 +622,7 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_down4_f32(
 ) {
     let smem: u32;
     core::arch::asm!("mov.u32 {0}, nemh_moe_dyn;", out(reg32) smem);
-    body::<false, 4>(
+    body::<false, 4, false>(
         smem,
         out as *mut u8,
         inter_act,
@@ -562,39 +672,20 @@ unsafe fn cp_wait_all() {
     core::arch::asm!("cp.async.wait_all;", options(nostack));
 }
 
-/// One K-block of weight fragments of a warp's 32-row unit (registers).
-#[derive(Clone, Copy)]
-struct Af {
-    a: [[u32; 4]; 2],
-    sc: [u32; 2],
-}
-
-#[inline(always)]
-unsafe fn load_af(wbase: usize, kb: usize, lane: usize) -> Af {
-    let rec = wbase + kb * 1088;
-    let g = lane >> 2;
-    Af {
-        a: [ldg_v4_pf(rec + lane * 16), ldg_v4_pf(rec + 512 + lane * 16)],
-        sc: [ldg_u32_pf(rec + 1024 + g * 4), ldg_u32_pf(rec + 1056 + g * 4)],
-    }
-}
-
 /// mma chain of one K-block: `kl` = block index inside the staged slice at `cur`.
 #[inline(always)]
-unsafe fn compute_kb(af: &Af, kl: usize, lane: usize, bq: u32, bd: u32, acc: &mut [[[f32; 4]; 2]; 8]) {
+unsafe fn compute_kb<const Q5: bool>(af: &Raw, kl: usize, lane: usize, bq: u32, bd: u32, acc: &mut [[[f32; 4]; 2]; 8]) {
     let g = lane >> 2;
     let q = lane & 3;
-    let dw = [
-        [f16_lo(af.sc[0]), f16_lo(af.sc[0] >> 16)],
-        [f16_lo(af.sc[1]), f16_lo(af.sc[1] >> 16)],
-    ];
+    let dw = [[f16_lo(af.sc[0]), f16_lo(af.sc[0] >> 16)], [f16_lo(af.sc[1]), f16_lo(af.sc[1] >> 16)]];
+    let fr = frags::<Q5>(af);
     unr!(nt < 8 => {
         let ba = bq + ((nt * 8 + g) * PF_QS + kl * 32 + 4 * q) as u32;
         let b = [lds_u32(ba), lds_u32(ba + 16)];
         let da0 = f32::from_bits(lds_u32(bd + (((nt * 8 + 2 * q) * PF_DS + kl) * 8) as u32));
         let da1 = f32::from_bits(lds_u32(bd + (((nt * 8 + 2 * q + 1) * PF_DS + kl) * 8) as u32));
         unr!(t < 2 => {
-            let c = mma_s8_magic(af.a[t], b);
+            let c = mma_s8_magic(fr[t], b);
             acc[nt][t][0] = fma(c[0], dw[t][0] * da0, acc[nt][t][0]);
             acc[nt][t][1] = fma(c[1], dw[t][0] * da1, acc[nt][t][1]);
             acc[nt][t][2] = fma(c[2], dw[t][1] * da0, acc[nt][t][2]);
@@ -636,7 +727,7 @@ unsafe fn pf_copy(
 }
 
 #[inline(always)]
-unsafe fn body_pf<const UP: bool>(
+unsafe fn body_pf<const UP: bool, const Q5: bool>(
     smem: u32,
     dst: *mut u8,
     src: *const u8,
@@ -675,13 +766,13 @@ unsafe fn body_pf<const UP: bool>(
         let mut p0 = _block_idx_x() as usize * PF_CH;
         while p0 < cnt {
             let tc = (cnt - p0).min(PF_CH);
-            let wbase = w + u * nkb * 1088;
+            let wbase = w + u * nkb * rec_bytes::<Q5>();
             let mut acc = [[[0.0f32; 4]; 2]; 8];
             pf_copy(smem, src, plist, p0, tc, 0, nkb, tid, top_k as usize, UP);
             cp_commit();
-            let mut cur = [Af { a: [[0; 4]; 2], sc: [0; 2] }; 2];
+            let mut cur = [RAW0; 2];
             if live {
-                cur = [load_af(wbase, 0, lane), load_af(wbase, 1, lane)];
+                cur = [load_raw::<Q5, true>(wbase, lane), load_raw::<Q5, true>(wbase + rec_bytes::<Q5>(), lane)];
             }
             let mut s = 0usize;
             while s < nsl {
@@ -700,12 +791,15 @@ unsafe fn body_pf<const UP: bool>(
                     while kl < nk {
                         let kbg = s * PF_KB + kl;
                         let nx = if kbg + 2 < nkb {
-                            [load_af(wbase, kbg + 2, lane), load_af(wbase, kbg + 3, lane)]
+                            [
+                                load_raw::<Q5, true>(wbase + (kbg + 2) * rec_bytes::<Q5>(), lane),
+                                load_raw::<Q5, true>(wbase + (kbg + 3) * rec_bytes::<Q5>(), lane),
+                            ]
                         } else {
                             cur
                         };
-                        compute_kb(&cur[0], kl, lane, bufc, bd, &mut acc);
-                        compute_kb(&cur[1], kl + 1, lane, bufc, bd, &mut acc);
+                        compute_kb::<Q5>(&cur[0], kl, lane, bufc, bd, &mut acc);
+                        compute_kb::<Q5>(&cur[1], kl + 1, lane, bufc, bd, &mut acc);
                         cur = nx;
                         kl += 2;
                     }
@@ -739,7 +833,7 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_up8_f32(
 ) {
     let smem: u32;
     core::arch::asm!("mov.u32 {0}, nemh_moe_dyn;", out(reg32) smem);
-    body_pf::<true>(
+    body_pf::<true, false>(
         smem,
         inter_act,
         z_act,
@@ -775,7 +869,233 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_down8_f32(
 ) {
     let smem: u32;
     core::arch::asm!("mov.u32 {0}, nemh_moe_dyn;", out(reg32) smem);
-    body_pf::<false>(
+    body_pf::<false, false>(
+        smem,
+        out as *mut u8,
+        inter_act,
+        w_ptrs,
+        counts,
+        pairs,
+        offs,
+        top_w,
+        active,
+        n_active,
+        top_k,
+        n_ff,
+        n_out,
+        0.0,
+    );
+}
+
+// Native Q5_0 variants (record layout `repack_q5_frag`): same kernels with the 5-bit decode.
+
+/// Native `Q5_0` variant of [`nemh_moe_up_f32`].
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nemh_moe_up5_f32(
+    inter_act: *mut u8,
+    z_act: *const u8,
+    w_ptrs: *const u64,
+    counts: *const u32,
+    pairs: *const u32,
+    offs: *const u32,
+    active: *const u32,
+    n_active: *const u32,
+    top_k: u32,
+    n_in: u32,
+    n_ff: u32,
+    clamp: f32,
+) {
+    let smem: u32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 nemh_moe_up5_smem[49152];",
+        "mov.u32 {0}, nemh_moe_up5_smem;",
+        out(reg32) smem,
+    );
+    body::<true, 2, true>(
+        smem,
+        inter_act,
+        z_act,
+        w_ptrs,
+        counts,
+        pairs,
+        offs,
+        core::ptr::null(),
+        active,
+        n_active,
+        top_k,
+        n_in,
+        n_ff,
+        clamp,
+    );
+}
+
+/// Native `Q5_0` variant of [`nemh_moe_down_f32`].
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nemh_moe_down5_f32(
+    out: *mut f32,
+    inter_act: *const u8,
+    w_ptrs: *const u64,
+    counts: *const u32,
+    pairs: *const u32,
+    offs: *const u32,
+    top_w: *const f32,
+    active: *const u32,
+    n_active: *const u32,
+    top_k: u32,
+    n_ff: u32,
+    n_out: u32,
+) {
+    let smem: u32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 nemh_moe_down5_smem[49152];",
+        "mov.u32 {0}, nemh_moe_down5_smem;",
+        out(reg32) smem,
+    );
+    body::<false, 2, true>(
+        smem,
+        out as *mut u8,
+        inter_act,
+        w_ptrs,
+        counts,
+        pairs,
+        offs,
+        top_w,
+        active,
+        n_active,
+        top_k,
+        n_ff,
+        n_out,
+        0.0,
+    );
+}
+
+/// Native `Q5_0` variant of [`nemh_moe_up4_f32`].
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nemh_moe_up45_f32(
+    inter_act: *mut u8,
+    z_act: *const u8,
+    w_ptrs: *const u64,
+    counts: *const u32,
+    pairs: *const u32,
+    offs: *const u32,
+    active: *const u32,
+    n_active: *const u32,
+    top_k: u32,
+    n_in: u32,
+    n_ff: u32,
+    clamp: f32,
+) {
+    let smem: u32;
+    core::arch::asm!("mov.u32 {0}, nemh_moe_dyn;", out(reg32) smem);
+    body::<true, 4, true>(
+        smem,
+        inter_act,
+        z_act,
+        w_ptrs,
+        counts,
+        pairs,
+        offs,
+        core::ptr::null(),
+        active,
+        n_active,
+        top_k,
+        n_in,
+        n_ff,
+        clamp,
+    );
+}
+
+/// Native `Q5_0` variant of [`nemh_moe_down4_f32`].
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nemh_moe_down45_f32(
+    out: *mut f32,
+    inter_act: *const u8,
+    w_ptrs: *const u64,
+    counts: *const u32,
+    pairs: *const u32,
+    offs: *const u32,
+    top_w: *const f32,
+    active: *const u32,
+    n_active: *const u32,
+    top_k: u32,
+    n_ff: u32,
+    n_out: u32,
+) {
+    let smem: u32;
+    core::arch::asm!("mov.u32 {0}, nemh_moe_dyn;", out(reg32) smem);
+    body::<false, 4, true>(
+        smem,
+        out as *mut u8,
+        inter_act,
+        w_ptrs,
+        counts,
+        pairs,
+        offs,
+        top_w,
+        active,
+        n_active,
+        top_k,
+        n_ff,
+        n_out,
+        0.0,
+    );
+}
+
+/// Native `Q5_0` variant of [`nemh_moe_up8_f32`].
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nemh_moe_up85_f32(
+    inter_act: *mut u8,
+    z_act: *const u8,
+    w_ptrs: *const u64,
+    counts: *const u32,
+    pairs: *const u32,
+    offs: *const u32,
+    active: *const u32,
+    n_active: *const u32,
+    top_k: u32,
+    n_in: u32,
+    n_ff: u32,
+    clamp: f32,
+) {
+    let smem: u32;
+    core::arch::asm!("mov.u32 {0}, nemh_moe_dyn;", out(reg32) smem);
+    body_pf::<true, true>(
+        smem,
+        inter_act,
+        z_act,
+        w_ptrs,
+        counts,
+        pairs,
+        offs,
+        core::ptr::null(),
+        active,
+        n_active,
+        top_k,
+        n_in,
+        n_ff,
+        clamp,
+    );
+}
+
+/// Native `Q5_0` variant of [`nemh_moe_down8_f32`].
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nemh_moe_down85_f32(
+    out: *mut f32,
+    inter_act: *const u8,
+    w_ptrs: *const u64,
+    counts: *const u32,
+    pairs: *const u32,
+    offs: *const u32,
+    top_w: *const f32,
+    active: *const u32,
+    n_active: *const u32,
+    top_k: u32,
+    n_ff: u32,
+    n_out: u32,
+) {
+    let smem: u32;
+    core::arch::asm!("mov.u32 {0}, nemh_moe_dyn;", out(reg32) smem);
+    body_pf::<false, true>(
         smem,
         out as *mut u8,
         inter_act,
