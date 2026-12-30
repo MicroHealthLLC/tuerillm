@@ -1,6 +1,6 @@
 # TueriLLM work in progress (resume point)
 
-Last updated: 2026-12-30 ~02:40 UTC. `main` = `07af3d5`. Latest release: v0.16.0 (from `8f93682`); a release for `07af3d5` builds automatically.
+Last updated: 2026-12-30 ~04:00 UTC: logical stopping point. Latest published release: v0.16.0; the push of this file builds the next one.
 
 All unfinished work is saved on GitHub as `wip/*` branches:
 - `wip/<worktree>`: the agent's committed branch.
@@ -19,34 +19,44 @@ Rules that still apply:
 - **Port, don't invent.** Use vLLM, sglang, llama.cpp, Strata, LocalMaxxer and colibri.
 - **Neutrino-2 / Fermion:** dropped.
 
-## Ready to merge (tests pending)
-1. **`desk-remaining` (`7d52dd7`, `wip/desk-remaining`):**
-   - Chunked SSD scan for Nemotron-H prefill (parity OK, no measured speedup).
-   - Inkling GPU sampling.
-   - Cascade fallback-quant parity tests.
-   - The Nemotron tests passed on lavapipe in a release build. The two Inkling tests (`inkling_resident_graph_matches_cpu_prefill_decode_verify_truncate`, `inkling_nvfp4_experts_resident_graph_matches_cpu_prefill_decode_verify_truncate`) were still running.
-2. **`worktree-agent-a51b3b92b91758b2f` (`7bf46bb`, `wip/agent-a51b3b92b91758b2f`), GPU-only residency:**
-   - GPU-only expert policy, eviction by predicted reuse, waves.
-   - Dense staging ring (`crates/tllm-wgpu/src/stream.rs`).
-   - Stall and CPU counters on /monitor.
-   - `TLLM_EXPERT_CPU_OVERLAP=1` restores the old path.
-   - 84/86 tests pass; the same two Inkling tests are unconfirmed.
-   - Trace results: VRAM hit 96.6% vs 75.8% before, CPU experts 0, about half of early copies wasted (`TLLM_EXPERT_EARLY_MARGIN`).
-   - Not done: Inkling dense streaming, LM-head streaming, real-GPU timing.
+## Merged at this stopping point (2026-12-30 ~04:00 UTC)
+- **Desktop GPU-only round** (CI green on `ce82430`, including lavapipe GPU tests):
+  - GPU-only expert policy with predicted-reuse eviction and waves; `TLLM_EXPERT_CPU_OVERLAP=1` restores the old CPU overlap.
+  - Dense staging ring (`crates/tllm-wgpu/src/stream.rs`).
+  - Stall and CPU counters on /monitor.
+  - Inkling GPU sampling; Nemotron-H chunked SSD scan (`TLLM_WGPU_SSD_CHUNK`).
+  - Unified-memory file views (`file_views.rs`, `wview.rs`, `uma_mem.rs`): Metal no-copy whole-GGUF mapping; AMD/Intel iGPU one-upload; `TLLM_WGPU_FILE_VIEWS`, `TLLM_WGPU_FORCE_UMA`, `TLLM_WGPU_UMA_BUDGET_GIB`.
+  - `TLLM_WGPU_PROFILE=1` per-token profile.
+- **Dory2.0 server** (`5498ca0`):
+  - CUDA backend with `--loops` (default K=4) and loop_draft.
+  - Matches vLLM greedy output at K=1..4.
+  - BF16 K=4: 55.9 / 3299 / 3111 / 189.2 / 594 vs vLLM 37.2 / 4715 / 4399 / 180.4 / 960.
+- **Ripple-65B round 5:**
+  - Bulk multi-sequence prefill (`TLLM_BULK_PREFILL=0` disables it).
+  - Q8 SM-push ring for TP2.
+  - DFlash cap at 2 or fewer live sequences.
+  - Now: 25.1 / 969 / 920 / 98.4 / 459.4 (DFlash single 108.0) vs vLLM 21.8 / 1372 / 1305 / 101.8 / 508.8.
 
-**Next step:** merge both into `main`, run those two Inkling tests in release mode on lavapipe (`. /tmp/lvp_env.sh` (a copy is saved at `~/tllm-ops/lvp_env.sh`), which needs the lavapipe package in `~/lvp-pkg`), then push.
+## Open desktop items
+- **Not yet measured on real hardware:** the Mac/iGPU path.
+  - On the M4, run with `TLLM_WGPU_PROFILE=1`.
+  - Expect `GPU graph (file-mapped, unified memory) · CPU layers 0` and `host_turns=0`.
+- **Vulkan zero-copy import** (`VK_EXT_external_memory_host`) is not available through wgpu.
+- **NVFP4 expert banks** are still copied on Metal (per-expert scale tail).
+- **No prefetch hints on the file-view path** (`expert_predict.rs` is unused there).
+- **Inkling dense layers and the LM head** don't stream through the ring.
+- **GPU-only trace:** about half of the early copies are wasted; tune `TLLM_EXPERT_EARLY_MARGIN` on real PCIe.
+- **Dory2 desktop:** K=4 prefill of 8 or more tokens segfaulted lavapipe with tiled GEMM (`TLLM_WGPU_NO_GEMM=1`).
 
-## Agents in flight (restart if the machine rebooted; brief each one on its branch)
+## Server agents still in flight (restart on their branches if lost)
 
-| Area | Branch / worktree | State |
+| Area | Branch / worktree | Next |
 |---|---|---|
-| Mac and all-iGPU unified memory (desktop) | `worktree-agent-abfa010c64ce323ca` + `-uncommitted` snapshot | Whole-GGUF no-copy GPU mapping, `TLLM_WGPU_PROFILE`, UMA for AMD/Intel (`uma_mem.rs`, VK_EXT_external_memory_host). Fixes Inkling-2-Mini at 1.5 tok/s on the M4 (20 split layers). Keep out of `metal_mem.rs` conflicts. |
-| Inkling-2 server round 3+ | `worktree-agent-af2ce9dbee959a5e1` + `-uncommitted` | Merged through `7cf0663`. Mini: 47.8 / 115.6 / 317.0 vs vLLM 85.5 / 254.5 / 398.0. Next: attention, fused projections, depth-mix overhead, then Small tensor parallelism. |
-| Ripple-65B round 5 | `worktree-agent-aae91d5cb688da3ab` + `-uncommitted` | Prefill: bf16 all-reduce, 2-micro-batch overlap, faster attention, 5-user spec crossover, batched prefill. Now: 25.3 / 921 / 876 / 102.8 / 426.9 vs vLLM 21.8 / 1372 / 1305 / 101.8 / 508.8. |
-| Nemotron Cascade-3 server round 3 | `worktree-agent-a5dd2a847fedd15a5` + `-uncommitted` | Fix the prefill regression from the frag MoE kernel (`bbf3d42`), then native Q5_0 and a tensor-core scan. Main: 126.4 / 6548 / 306.2 / 613.2 vs vLLM FP8 143.3 / 9110 / 495.1 / 1112.7 (8-user column). |
-| Dory2.0 server round 2 | `worktree-agent-aa78de0cdb8d2079d` + `-uncommitted` | Reconcile `loops` with `main` (`SamplingParams.loops`, `Backend::set_seq_loops`, `TLLM_LOOPS`), and wire it into the overlapped engine path. Benchmark vs vLLM: 37.2 / 4715 / 4399 / 180.4 / 960; loop_draft 53.1 / … / 1176. |
-| Glimmer | - | 4/5 columns ahead of vLLM. Single-stream needs a quiet window on llmnode3 (production). |
-| Unknown older worktrees | `agent-a057ff3233f59eb24`, `agent-ae77f6fabdc41a864` | Leave them alone. |
+| Inkling-2 | `worktree-agent-af2ce9dbee959a5e1` (`wip/...-uncommitted` snapshot) | Mini at 47.8 / 115.6 / 317.0 vs vLLM 85.5 / 254.5 / 398.0. Next: attention, fused projections, depth-mix overhead; then Small with tensor parallelism. |
+| Nemotron Cascade-3 | `worktree-agent-a5dd2a847fedd15a5` (`wip/...-uncommitted`) | Fix the prefill regression from the frag MoE kernel (`bbf3d42`), native Q5_0, tensor-core scan. Main: 126.4 / 6548 / 306.2 / 613.2 vs vLLM 143.3 / 9110 / 495.1 / 1112.7. |
+| Ripple-65B round 6 | `worktree-agent-aae91d5cb688da3ab` | int8 tensor-core prefill GEMM for Q4_K, two-micro-batch all-reduce overlap, faster B=32 decode. |
+| Dory2 server round 3 | `worktree-agent-aa78de0cdb8d2079d` | Prefill (chunked tensor-core scan, int8 GEMM, adapter fusion), int8 mma GEMV for m<=32, loop_draft at 5 users, NVFP4 kernels. |
+| Glimmer | - | Single-stream needs a quiet window on llmnode3. |
 
 ## Still to do after that
 - Add Inkling-2 Mini/Small, Ripple-65B, Nemotron Cascade-3 and Dory2.0 to the README performance tables once each beats vLLM.
