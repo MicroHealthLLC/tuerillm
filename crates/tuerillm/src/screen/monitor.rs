@@ -513,6 +513,36 @@ pub fn pid_on_port(port: u16) -> Option<u32> {
     out.lines().next()?.trim().parse().ok()
 }
 
+/// True when `pid` runs the TueriLLM binary (so Stop never signals an unrelated process).
+pub fn is_tuerillm_process(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+        return exe.file_name().is_some_and(|n| n.to_string_lossy().starts_with("tuerillm"));
+    }
+    #[cfg(windows)]
+    {
+        return run("tasklist", &["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .is_some_and(|o| o.to_ascii_lowercase().contains("tuerillm"));
+    }
+    #[allow(unreachable_code)]
+    run("ps", &["-o", "comm=", "-p", &pid.to_string()]).is_some_and(|o| {
+        std::path::Path::new(o.trim()).file_name().is_some_and(|n| n.to_string_lossy().starts_with("tuerillm"))
+    })
+}
+
+/// Graceful terminate (SIGTERM on Unix: the server drains, unloads and exits; `taskkill` on Windows).
+pub fn terminate(pid: u32) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let st = std::process::Command::new("taskkill").args(["/PID", &pid.to_string()]).status()?;
+    #[cfg(not(windows))]
+    let st = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status()?;
+    if st.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("exit status {st}")))
+    }
+}
+
 /// How often the panel refreshes.
 pub const PERIOD: Duration = Duration::from_secs(1);
 

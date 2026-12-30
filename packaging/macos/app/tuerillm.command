@@ -16,7 +16,30 @@ for candidate in \
         # this window instead of ending the Terminal session ("[Process completed]").
         "${candidate}" "$@"
         cd "${HOME}" || true
-        exec "${SHELL:-/bin/zsh}" -l
+        "${SHELL:-/bin/zsh}" -l
+        # `exit` in that shell closes this window instead of leaving "[Process completed]".
+        tty_path="$(tty 2>/dev/null)"
+        if [[ -n "${tty_path}" && "${tty_path}" != "not a tty" ]]; then
+            (sleep 0.3
+             osascript - "${tty_path}" >/dev/null 2>&1 <<'APPLESCRIPT'
+on run argv
+    set wanted to item 1 of argv
+    tell application "Terminal"
+        repeat with w in windows
+            repeat with t in tabs of w
+                if tty of t is wanted then
+                    close w
+                    return
+                end if
+            end repeat
+        end repeat
+    end tell
+end run
+APPLESCRIPT
+            ) &
+            disown
+        fi
+        exit 0
     fi
 done
 

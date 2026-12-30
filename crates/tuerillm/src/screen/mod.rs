@@ -1047,6 +1047,9 @@ impl Session {
             RunMode::Desktop => cmd.args(["desktop", "serve", source, "--port", &port.to_string()]),
             RunMode::Server => cmd.args(["serve", source, "--port", &port.to_string(), "--autotune"]),
         };
+        // The server watches this TUI's PID and unloads/exits when the TUI goes away, even if the
+        // TUI is killed or its terminal closes before it can stop the child itself.
+        cmd.arg("--parent-pid").arg(std::process::id().to_string());
         cmd.env("NO_COLOR", "1").stdin(Stdio::null()).stdout(out).stderr(err).kill_on_drop(true);
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -1104,7 +1107,39 @@ impl Session {
                 let _ = cancel.send(());
                 self.app.notice(Level::Ok, "Stopping the server…");
             }
-            None => self.app.notice(Level::Info, "No server was started from this screen."),
+            None => self.stop_external_server(),
+        }
+    }
+
+    /// Stops the local TueriLLM server this screen is connected to but did not start (for example
+    /// one left running by an earlier session): the process listening on the connection's local
+    /// port gets a graceful terminate, which unloads the model and exits.
+    fn stop_external_server(&mut self) {
+        let port = self
+            .conn
+            .as_ref()
+            .and_then(|c| reqwest::Url::parse(&c.url).ok())
+            .filter(|u| matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "::1" | "[::1]")))
+            .and_then(|u| u.port_or_known_default());
+        let Some(port) = port else {
+            return self.app.notice(Level::Info, "Not connected to a local server, so there is nothing to stop here.");
+        };
+        let Some(pid) = monitor::pid_on_port(port) else {
+            return self.app.notice(Level::Warn, format!("Could not find the process listening on port {port}."));
+        };
+        if !monitor::is_tuerillm_process(pid) {
+            return self.app.notice(
+                Level::Warn,
+                format!("Port {port} is served by pid {pid}, which is not TueriLLM; not stopping it."),
+            );
+        }
+        match monitor::terminate(pid) {
+            Ok(()) => {
+                self.conn = None;
+                self.refresh_status();
+                self.app.notice(Level::Ok, format!("Stopping the server on port {port} (pid {pid})…"));
+            }
+            Err(e) => self.app.notice(Level::Error, format!("Stopping pid {pid}: {e}")),
         }
     }
 
