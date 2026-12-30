@@ -51,6 +51,10 @@ const MAX_MIX_STATES: usize = 512;
 const TAB_CAP: usize = (1 << 16) + 16 * (1 << 14);
 /// Largest forward (rows) that takes the fully on-device MoE path.
 const DEC_ROWS: usize = 64;
+/// Bytes of one int8 activation scratch (16 rows x up to 8192 inputs x 40 B / 32).
+const ACT_CAP: usize = 16 * (8192 / 32) * 40;
+/// KV splits of the decode attention (fixed so CUDA graphs stay valid as the context grows).
+const ATTN_SPLITS: usize = 16;
 
 // ---------------------------------------------------------------------------------------------
 // Config
@@ -270,6 +274,15 @@ pub struct InkKernels {
     moe_down_g: CudaFunction,
     moe_sum: CudaFunction,
     gs: RefCell<GroupScratch>,
+    attn_dec: CudaFunction,
+    attn_merge: CudaFunction,
+    attn_part: RefCell<CudaSlice<f32>>,
+    /// Test hook: force the scalar reference attention for decode rows.
+    no_dec: Cell<bool>,
+    /// Multi-segment Q8_0 GEMV (`gemv_q8_0_v4_multi_m{1,2,4,8,16}`) and the int8 activation quantizer.
+    multi: Option<[CudaFunction; 5]>,
+    quant_act: CudaFunction,
+    acts: RefCell<[CudaSlice<u8>; 3]>,
 }
 
 /// Expert-sorted pair list + per-pair down outputs of the grouped decode MoE.
@@ -340,6 +353,21 @@ impl InkKernels {
             moe_up_g: f("ink_moe_up_g_f32")?,
             moe_down_g: f("ink_moe_down_g_f32")?,
             moe_sum: f("ink_moe_sum_f32")?,
+            attn_dec: f("ink_attn_dec_f32")?,
+            attn_merge: f("ink_attn_dec_merge_f32")?,
+            attn_part: RefCell::new(s.alloc_zeros(1)?),
+            no_dec: Cell::new(false),
+            multi: (|| {
+                Some([
+                    module.load_function("gemv_q8_0_v4_multi_m1").ok()?,
+                    module.load_function("gemv_q8_0_v4_multi_m2").ok()?,
+                    module.load_function("gemv_q8_0_v4_multi_m4").ok()?,
+                    module.load_function("gemv_q8_0_v4_multi_m8").ok()?,
+                    module.load_function("gemv_q8_0_v4_multi_m16").ok()?,
+                ])
+            })(),
+            quant_act: f("quantize_act_q8_f32")?,
+            acts: RefCell::new([s.alloc_zeros(ACT_CAP)?, s.alloc_zeros(ACT_CAP)?, s.alloc_zeros(ACT_CAP)?]),
             gs: RefCell::new(GroupScratch {
                 cap_pairs: 0,
                 counts: s.alloc_zeros(1024)?,
@@ -499,6 +527,16 @@ impl InkKernels {
         Ok(())
     }
 
+    /// Size the split-KV decode attention partials for `tokens` rows of `n_q` heads.
+    fn reserve_attn(&self, tokens: usize, n_q: usize) -> Result<()> {
+        let need = tokens * n_q * ATTN_SPLITS * 132;
+        let mut p = self.attn_part.borrow_mut();
+        if p.len() < need {
+            *p = self.s.alloc_zeros(need)?;
+        }
+        Ok(())
+    }
+
     /// Size the grouped-decode scratch for up to `pairs` (token, expert) pairs of `h`-wide outputs.
     fn reserve_g(&self, pairs: usize, h: usize) -> Result<()> {
         let mut g = self.gs.borrow_mut();
@@ -519,7 +557,7 @@ impl InkKernels {
             _ => false,
         };
         shape_ok
-            && pairs > top_k
+            && (pairs > top_k || ex.ty() != GgmlType::NVFP4 || std::env::var("TLLM_INK_GROUP_ALL").is_ok())
             && ex.w.len() <= 1024
             && pairs as usize <= self.gs.borrow().cap_pairs
             && !std::env::var("TLLM_INK_NO_DP4A").is_ok_and(|v| v == "1")
@@ -944,6 +982,35 @@ impl InkKernels {
         let mut ov = out.slice_mut(r0 * nq * hd..);
         let (qv, rv, sv) = (q.slice(r0 * nq * hd..), r.slice(r0 * nq * nr..), sinks.slice(r0 * nq..));
         let (ti, tp) = (b.tok_item.slice(r0..), b.tok_pos.slice(r0..));
+        if hd == 128
+            && nr <= 32
+            && dims.n_kv > 0
+            && dims.n_q.is_multiple_of(dims.n_kv)
+            && dims.n_q / dims.n_kv <= 4
+            && (n_tokens as usize) <= DEC_ROWS
+            && nq <= 64
+            && !self.no_dec.get()
+            && !std::env::var("TLLM_INK_OLD_ATTN").is_ok_and(|v| v == "1")
+        {
+            let mut part = self.attn_part.borrow_mut();
+            if part.len() >= n_tokens as usize * nq * ATTN_SPLITS * 132 {
+                let ns = ATTN_SPLITS as u32;
+                let mut lb = self.s.launch_builder(&self.attn_dec);
+                lb.arg(&mut *part).arg(&qv).arg(&rv).arg(&sv).arg(rel_bias).arg(k_pool).arg(v_pool);
+                lb.arg(&b.btables).arg(&ti).arg(&tp).arg(&max_blocks).arg(&block_size);
+                lb.arg(&dims.n_q).arg(&dims.n_kv).arg(&dims.n_rel).arg(&dims.n_extent).arg(&dims.window);
+                lb.arg(&scale).arg(&kv_dtype).arg(&ns);
+                let cfg =
+                    LaunchConfig { grid_dim: (ns, dims.n_kv, n_tokens), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                unsafe { lb.launch(cfg) }?;
+                let mut lb = self.s.launch_builder(&self.attn_merge);
+                lb.arg(&mut ov).arg(&*part).arg(&tp).arg(&dims.n_q).arg(&dims.window).arg(&ns);
+                let cfg =
+                    LaunchConfig { grid_dim: (n_tokens * dims.n_q, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                unsafe { lb.launch(cfg) }?;
+                return Ok(());
+            }
+        }
         let mut lb = self.s.launch_builder(&self.attn);
         lb.arg(&mut ov).arg(&qv).arg(&rv).arg(&sv).arg(rel_bias).arg(k_pool).arg(v_pool);
         lb.arg(&b.btables).arg(&ti).arg(&tp).arg(&max_blocks).arg(&block_size);
@@ -1375,7 +1442,14 @@ impl InklingBackend {
             }
             if std::env::var("TLLM_INK_PROFILE").is_ok() {
                 tracing::info!(
-                    "Inkling-2 layer {i}: experts {:?}/{:?} qkv {:?}/{:?}/{:?} wo {:?} gate {:?} rel {:?}",
+                    "Inkling-2 layer {i}: swa {} heads {}/{} hd {} extent {} top_k {} n_ff {} experts {:?}/{:?} qkv {:?}/{:?}/{:?} wo {:?} gate {:?} rel {:?}",
+                    li.is_swa,
+                    li.n_head,
+                    li.n_head_kv,
+                    cfg.head_dim,
+                    li.n_extent,
+                    li.top_k,
+                    li.n_ff,
                     li.gate_up.ty(),
                     li.down.ty(),
                     li.wq.ty,
@@ -1499,6 +1573,7 @@ impl InklingBackend {
         let moe_mid = RefCell::new(s.alloc_zeros::<f32>(DEC_ROWS * max_top * max_ff)?);
         ik.reserve_q(DEC_ROWS * cfg.hidden, DEC_ROWS * max_top * max_ff)?;
         ik.reserve_g(DEC_ROWS * max_top, cfg.hidden)?;
+        ik.reserve_attn(DEC_ROWS, 64)?;
 
         let mut cfg = cfg;
         if opts.max_context > 0 {
@@ -1612,6 +1687,115 @@ impl InklingBackend {
         b.device_ptr(&self.s).0
     }
 
+    /// Append `host` to the device pointer table (deferred until after capture while a graph is captured).
+    fn push_tab(&self, host: &[u64]) -> Result<usize> {
+        let off = self.tab_cursor.get();
+        let capturing = self.dg.as_ref().is_some_and(|d| d.capturing.get());
+        let limit = if capturing { self.dg.as_ref().map_or(0, |d| d.tab_limit.get()) } else { 1 << 16 };
+        ensure!(off + host.len() <= limit.min(TAB_CAP), "device pointer table exhausted");
+        self.tab_cursor.set(off + host.len());
+        if capturing {
+            // Pointer values are fixed for the lifetime of the graph: upload them after capture ends.
+            if let Some(d) = &self.dg {
+                d.tab_pending.borrow_mut().push((off, host.to_vec()));
+            }
+        } else {
+            let mut tab = self.tab.borrow_mut();
+            self.s.memcpy_htod(host, &mut tab.slice_mut(off..off + host.len()))?;
+        }
+        Ok(off)
+    }
+
+    /// Several projections of the same `n_in` in one launch (decode rows, Q8_0 weights): `jobs` are
+    /// `(weight, input index)` over `inputs`; each distinct input is quantized once. Falls back to one
+    /// GEMV per job when the fast path does not apply.
+    fn proj_group(
+        &self,
+        b: &Batch,
+        jobs: &[(&QuantWeight, usize)],
+        inputs: &[&CudaSlice<f32>],
+    ) -> Result<Vec<CudaSlice<f32>>> {
+        let m = b.m;
+        let n_in = jobs[0].0.n_in;
+        let fast = |w: &QuantWeight| {
+            w.ty == GgmlType::Q8_0
+                && w.n_in == n_in
+                && w.bytes.len() >= w.n_out * (n_in / 32) * 34
+                && w.bytes.device_ptr(&self.s).0 % 16 == 0
+        };
+        let ok = self.ik.multi.is_some()
+            && (1..=16).contains(&m)
+            && inputs.len() <= 3
+            && n_in.is_multiple_of(32)
+            && m * (n_in / 32) * 40 <= ACT_CAP
+            && !std::env::var("TLLM_INK_NO_MULTI").is_ok_and(|v| v == "1")
+            && jobs.iter().filter(|(w, _)| fast(w)).count() >= 2;
+        if !ok {
+            return jobs.iter().map(|(w, i)| self.proj(b, w, inputs[*i])).collect();
+        }
+        let fast_jobs: Vec<(&QuantWeight, usize)> = jobs.iter().filter(|(w, _)| fast(w)).copied().collect();
+        let mut fast_outs = self.proj_multi(b, &fast_jobs, inputs)?.into_iter();
+        jobs.iter()
+            .map(|(w, i)| if fast(w) { Ok(fast_outs.next().unwrap()) } else { self.proj(b, w, inputs[*i]) })
+            .collect()
+    }
+
+    fn proj_multi(
+        &self,
+        b: &Batch,
+        jobs: &[(&QuantWeight, usize)],
+        inputs: &[&CudaSlice<f32>],
+    ) -> Result<Vec<CudaSlice<f32>>> {
+        let m = b.m;
+        let n_in = jobs[0].0.n_in;
+        let mut acts = self.ik.acts.borrow_mut();
+        let mut used = [false; 3];
+        for (_, i) in jobs {
+            if !used[*i] {
+                used[*i] = true;
+                let nb = (m * n_in / 32) as u32;
+                let mut lb = self.s.launch_builder(&self.ik.quant_act);
+                lb.arg(&mut acts[*i]).arg(inputs[*i]).arg(&nb);
+                unsafe {
+                    lb.launch(LaunchConfig {
+                        grid_dim: (nb.div_ceil(8), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }?;
+            }
+        }
+        let mut outs = Vec::with_capacity(jobs.len());
+        let mut host = Vec::with_capacity(jobs.len() * 4);
+        let mut blocks = 0u32;
+        for (w, i) in jobs {
+            let o = self.buf(w.n_out)?;
+            host.extend_from_slice(&[
+                w.bytes.device_ptr(&self.s).0,
+                self.ptr_of(&o),
+                acts[*i].device_ptr(&self.s).0,
+                w.n_out as u64,
+            ]);
+            blocks += (w.n_out as u32).div_ceil(8);
+            outs.push(o);
+        }
+        let off = self.push_tab(&host)?;
+        let tab = self.tab.borrow();
+        let f = &self.ik.multi.as_ref().unwrap()[match m {
+            1 => 0,
+            2 => 1,
+            3 | 4 => 2,
+            5..=8 => 3,
+            _ => 4,
+        }];
+        let (nseg, mu, ni) = (jobs.len() as u32, m as u32, n_in as u32);
+        let tv = tab.slice(off..off + host.len());
+        let mut lb = self.s.launch_builder(f);
+        lb.arg(&tv).arg(&nseg).arg(&mu).arg(&ni);
+        unsafe { lb.launch(LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }?;
+        Ok(outs)
+    }
+
     // ---- building blocks -------------------------------------------------------------------
 
     /// Depth-attention mix of `blocks` + `cur` against `n_q` learned queries.
@@ -1633,20 +1817,8 @@ impl InklingBackend {
             outs.push(o);
         }
         host.extend(blocks.iter().map(|bl| self.ptr_of(bl)));
-        let off = self.tab_cursor.get();
-        let capturing = self.dg.as_ref().is_some_and(|d| d.capturing.get());
-        let limit = if capturing { self.dg.as_ref().map_or(0, |d| d.tab_limit.get()) } else { 1 << 16 };
-        ensure!(off + host.len() <= limit.min(TAB_CAP), "device pointer table exhausted");
-        self.tab_cursor.set(off + host.len());
-        let mut tab = self.tab.borrow_mut();
-        if capturing {
-            // Pointer values are fixed for the lifetime of the graph: upload them after capture ends.
-            if let Some(d) = &self.dg {
-                d.tab_pending.borrow_mut().push((off, host.clone()));
-            }
-        } else {
-            self.s.memcpy_htod(&host, &mut tab.slice_mut(off..off + host.len()))?;
-        }
+        let off = self.push_tab(&host)?;
+        let tab = self.tab.borrow();
         self.ik.mix(
             &tab.slice(off..off + host.len()),
             n_q as u32,
@@ -1901,25 +2073,36 @@ impl InklingBackend {
             self.give(r);
         }
         self.lap(b, "a2 attn in norm");
-        let inp = |j: usize| &ins[if ins.len() == 1 { 0 } else { j }];
 
         // 2. projections.
-        let mut q = self.proj(b, &l.wq, inp(0))?;
-        let k_raw = self.proj(b, &l.wk, inp(1))?;
-        let v_raw = self.proj(b, &l.wv, inp(2))?;
-        self.lap(b, "a3 proj q,k,v");
-        let mut r_cur = self.proj(b, &l.rel, inp(0))?;
-        let sinks = self.proj(b, &l.sink_proj, inp(0))?;
-        let mut attn_gate = self.proj(b, &l.w_gate, inp(0))?;
-        self.lap(b, "a4 proj rel,sink,gate");
-        let (k_dyn, v_dyn) = match (&l.k_conv_proj, &l.v_conv_proj) {
-            (Some(kp), Some(vp)) => (Some(self.proj(b, kp, inp(1))?), Some(self.proj(b, vp, inp(2))?)),
-            _ => (None, None),
-        };
+        let ai = |j: usize| if ins.len() == 1 { 0 } else { j };
+        let mut jobs: Vec<(&QuantWeight, usize)> = vec![
+            (&l.wq, ai(0)),
+            (&l.wk, ai(1)),
+            (&l.wv, ai(2)),
+            (&l.rel, ai(0)),
+            (&l.sink_proj, ai(0)),
+            (&l.w_gate, ai(0)),
+        ];
+        let dyn_taps = matches!((&l.k_conv_proj, &l.v_conv_proj), (Some(_), Some(_)));
+        if let (Some(kp), Some(vp)) = (&l.k_conv_proj, &l.v_conv_proj) {
+            jobs.push((kp, ai(1)));
+            jobs.push((vp, ai(2)));
+        }
+        let in_refs: Vec<&CudaSlice<f32>> = ins.iter().collect();
+        let mut outs = self.proj_group(b, &jobs, &in_refs)?.into_iter();
+        let mut q = outs.next().unwrap();
+        let k_raw = outs.next().unwrap();
+        let v_raw = outs.next().unwrap();
+        let mut r_cur = outs.next().unwrap();
+        let sinks = outs.next().unwrap();
+        let mut attn_gate = outs.next().unwrap();
+        let (k_dyn, v_dyn) = if dyn_taps { (outs.next(), outs.next()) } else { (None, None) };
+        drop(in_refs);
         for t in ins {
             self.give(t);
         }
-        self.lap(b, "a5 proj dyn taps");
+        self.lap(b, "a3 proj qkv+rel,sink,gate,taps");
         let n_conv = cfg.n_conv as u32;
         let mut k = self.buf(kv_dim)?;
         let mut v = self.buf(kv_dim)?;
@@ -2902,6 +3085,7 @@ mod tests {
             eprintln!("skip flash_prefill_matches_scalar_attention: no sm_80 module");
             return;
         }
+        ik.reserve_attn(64, 12).unwrap();
         let (nq, nkv, hd, nr) = (12usize, 4usize, 128usize, 16usize);
         let (bs, nblocks, extent) = (16u32, 64usize, 200usize);
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -2979,8 +3163,10 @@ mod tests {
             let mut out_fa: CudaSlice<f32> = s.alloc_zeros(m * nq * hd).unwrap();
             ik.attn(&mut out_fa, &q, &r_cur, &sinks, &rel, &k_pool, &v_pool, &b, bs, dims, scale, dtype).unwrap();
             let mut out_ref: CudaSlice<f32> = s.alloc_zeros(m * nq * hd).unwrap();
+            ik.no_dec.set(true);
             ik.attn_naive(&mut out_ref, &q, &r_cur, &sinks, &rel, &k_pool, &v_pool, &b, bs, dims, scale, dtype, 0, m)
                 .unwrap();
+            ik.no_dec.set(false);
             s.synchronize().unwrap();
             let (a, c) = (s.clone_dtoh(&out_fa).unwrap(), s.clone_dtoh(&out_ref).unwrap());
             let (mut worst, mut norm) = (0f32, 0f32);
