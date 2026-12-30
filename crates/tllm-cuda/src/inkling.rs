@@ -1227,14 +1227,27 @@ fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<ExpertSet> 
 
 /// Repack one ModelOpt NVFP4 matrix `[n_out, n_in/2]` (`lo=2j, hi=2j+1`) + `[n_out, n_in/16]` E4M3 scales
 /// into GGML `NVFP4` 36-byte blocks (`4 B` scales + `32 B` where byte `j` packs `lo=elem j, hi=elem j+8`).
-fn repack_modelopt_nvfp4(w_u8: &[u8], s_e4m3: &[u8], n_out: usize, n_in: usize) -> Vec<u8> {
+///
+/// When `deinterleave_gate_up` is true (`w13`), HF stores rows interleaved as
+/// `[gate_0, up_0, gate_1, up_1, ...]` while our MoE kernel expects `[gate_0..; up_0..]`.
+fn repack_modelopt_nvfp4(w_u8: &[u8], s_e4m3: &[u8], n_out: usize, n_in: usize, deinterleave_gate_up: bool) -> Vec<u8> {
     let nb = n_in / 64;
     let w_row = n_in / 2;
     let s_row = n_in / 16;
+    let n_half = n_out / 2;
     let mut out = vec![0u8; n_out * nb * 36];
     for r in 0..n_out {
-        let wr = &w_u8[r * w_row..(r + 1) * w_row];
-        let sr = &s_e4m3[r * s_row..(r + 1) * s_row];
+        let src_r = if deinterleave_gate_up {
+            if r < n_half {
+                2 * r
+            } else {
+                2 * (r - n_half) + 1
+            }
+        } else {
+            r
+        };
+        let wr = &w_u8[src_r * w_row..(src_r + 1) * w_row];
+        let sr = &s_e4m3[src_r * s_row..(src_r + 1) * s_row];
         let dst_r = &mut out[r * nb * 36..(r + 1) * nb * 36];
         for b in 0..nb {
             let blk = &mut dst_r[b * 36..(b + 1) * 36];
@@ -1254,13 +1267,25 @@ fn repack_modelopt_nvfp4(w_u8: &[u8], s_e4m3: &[u8], n_out: usize, n_in: usize) 
 }
 
 /// Convert one MXFP8 matrix (`F8_E4M3 [n_out, n_in]` + `UE8M0 [n_out, n_in/32]`) to GGML `Q8_0` blocks.
-fn mxfp8_to_q8_0(w_e4m3: &[u8], s_e8m0: &[u8], n_out: usize, n_in: usize) -> Vec<u8> {
+///
+/// When `deinterleave_gate_up` is true (`w13`), deinterleaves HF `[gate_0, up_0, ...]` rows into `[gate; up]`.
+fn mxfp8_to_q8_0(w_e4m3: &[u8], s_e8m0: &[u8], n_out: usize, n_in: usize, deinterleave_gate_up: bool) -> Vec<u8> {
     let nb = n_in / 32;
+    let n_half = n_out / 2;
     let mut packed = Vec::with_capacity(GgmlType::Q8_0.bytes_for((n_out * n_in) as u64));
     let mut row = vec![0.0f32; n_in];
     for r in 0..n_out {
-        let wr = &w_e4m3[r * n_in..(r + 1) * n_in];
-        let sr = &s_e8m0[r * nb..(r + 1) * nb];
+        let src_r = if deinterleave_gate_up {
+            if r < n_half {
+                2 * r
+            } else {
+                2 * (r - n_half) + 1
+            }
+        } else {
+            r
+        };
+        let wr = &w_e4m3[src_r * n_in..(src_r + 1) * n_in];
+        let sr = &s_e8m0[src_r * nb..(src_r + 1) * nb];
         for b in 0..nb {
             let sb = sr[b];
             let scale = if sb == 0 { 0.0f32 } else { f32::from_bits((sb as u32) << 23) };
@@ -1279,6 +1304,18 @@ fn transpose_f32(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     for r in 0..rows {
         for c in 0..cols {
             out[c * rows + r] = src[r * cols + c];
+        }
+    }
+    out
+}
+
+/// Flip tap rows (HF `static_w` stores newest-first `[n_conv, kv_dim]`) and transpose to GGML
+/// oldest-first `[kv_dim, n_conv]`.
+fn flip_rows_transpose_f32(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        for c in 0..cols {
+            out[c * rows + r] = src[(rows - 1 - r) * cols + c];
         }
     }
     out
@@ -1320,13 +1357,20 @@ fn bytemuck_cast_f32(v: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
-fn hf_load_experts(st: &SafeTensorsBundle, s: &Arc<CudaStream>, prefix: &str, n_exp: usize) -> Result<ExpertSet> {
+fn hf_load_experts(
+    st: &SafeTensorsBundle,
+    s: &Arc<CudaStream>,
+    prefix: &str,
+    n_exp: usize,
+    deinterleave_gate_up: bool,
+) -> Result<ExpertSet> {
     let wn = format!("{prefix}_weight");
     let sn = format!("{prefix}_weight_scale");
     let tv_w = st.tensor(&wn)?;
     let tv_s = st.tensor(&sn)?;
     ensure!(tv_w.shape.len() == 3 && tv_w.shape[0] == n_exp, "{wn}: unexpected shape {:?}", tv_w.shape);
     let n_out = tv_w.shape[1];
+    ensure!(!deinterleave_gate_up || n_out.is_multiple_of(2), "{wn}: odd gate_up rows {n_out}");
     match (tv_w.dtype, tv_s.dtype) {
         (StDtype::U8, StDtype::F8E4M3) => {
             let n_in = tv_w.shape[2] * 2;
@@ -1346,6 +1390,7 @@ fn hf_load_experts(st: &SafeTensorsBundle, s: &Arc<CudaStream>, prefix: &str, n_
                         &tv_s.data[e * per_s..(e + 1) * per_s],
                         n_out,
                         n_in,
+                        deinterleave_gate_up,
                     );
                     qw_from_raw(GgmlType::NVFP4, &repacked, n_in, n_out, s)
                 })
@@ -1370,6 +1415,7 @@ fn hf_load_experts(st: &SafeTensorsBundle, s: &Arc<CudaStream>, prefix: &str, n_
                         &tv_s.data[e * per_s..(e + 1) * per_s],
                         n_out,
                         n_in,
+                        deinterleave_gate_up,
                     );
                     qw_from_raw(GgmlType::Q8_0, &q8, n_in, n_out, s)
                 })
@@ -1804,8 +1850,8 @@ impl InklingBackend {
         for i in 0..cfg.n_layers {
             let p = format!("model.llm.layers.{i}");
             let is_swa = cfg.is_swa[i];
-            let gate_up = hf_load_experts(&st, &s, &format!("{p}.mlp.experts.w13"), cfg.n_experts)?;
-            let down = hf_load_experts(&st, &s, &format!("{p}.mlp.experts.w2"), cfg.n_experts)?;
+            let gate_up = hf_load_experts(&st, &s, &format!("{p}.mlp.experts.w13"), cfg.n_experts, true)?;
+            let down = hf_load_experts(&st, &s, &format!("{p}.mlp.experts.w2"), cfg.n_experts, false)?;
             let n_ff = down.w[0].n_in;
             ensure!(gate_up.w[0].n_out == 2 * n_ff, "{p}: w13 width {} != 2 * {n_ff}", gate_up.w[0].n_out);
             let k_conv_proj =
@@ -1817,14 +1863,14 @@ impl InklingBackend {
             } else {
                 let (sh, vals) = st.tensor_f32(&format!("{p}.attn.k_sconv.static_w"))?;
                 ensure!(sh.len() == 2, "{p}.attn.k_sconv.static_w: expected 2-D, got {sh:?}");
-                s.clone_htod(&transpose_f32(&vals, sh[0], sh[1]))?
+                s.clone_htod(&flip_rows_transpose_f32(&vals, sh[0], sh[1]))?
             };
             let v_conv = if is_swa {
                 hf_fvec(&st, &s, &format!("{p}.attn.v_sconv.weight"))?
             } else {
                 let (sh, vals) = st.tensor_f32(&format!("{p}.attn.v_sconv.static_w"))?;
                 ensure!(sh.len() == 2, "{p}.attn.v_sconv.static_w: expected 2-D, got {sh:?}");
-                s.clone_htod(&transpose_f32(&vals, sh[0], sh[1]))?
+                s.clone_htod(&flip_rows_transpose_f32(&vals, sh[0], sh[1]))?
             };
             let (rb_sh, rb_vals) = st.tensor_f32(&format!("{p}.attn.rel_logits_proj.proj"))?;
             ensure!(rb_sh.len() == 2, "{p}.attn.rel_logits_proj.proj: expected 2-D, got {rb_sh:?}");
@@ -3634,7 +3680,7 @@ mod tests {
         let mut st_w = vec![0u8; 32];
         st_w[..8].copy_from_slice(&[242, 196, 140, 213, 3, 84, 26, 28]);
         let st_s = vec![117u8, 114, 111, 114];
-        let gg = repack_modelopt_nvfp4(&st_w, &st_s, 1, 64);
+        let gg = repack_modelopt_nvfp4(&st_w, &st_s, 1, 64, false);
         assert_eq!(gg.len(), 36);
         assert_eq!(&gg[..4], &[117, 114, 111, 114]);
         assert_eq!(&gg[4..12], &[50, 15, 68, 92, 172, 24, 197, 29]);
@@ -3645,15 +3691,58 @@ mod tests {
     }
 
     #[test]
+    fn modelopt_nvfp4_deinterleaves_gate_up() {
+        // 4 rows = [gate_0, up_0, gate_1, up_1], each row tagged with a distinct scale byte.
+        let w = vec![0x22u8; 4 * 32]; // 1.0 in E2M1 in every nibble
+        let s = vec![
+            0x30u8, 0x30, 0x30, 0x30, // row 0 (gate_0): 0.5
+            0x38, 0x38, 0x38, 0x38, // row 1 (up_0):   1.0
+            0x40, 0x40, 0x40, 0x40, // row 2 (gate_1): 2.0
+            0x48, 0x48, 0x48, 0x48, // row 3 (up_1):   4.0
+        ];
+        let gg = repack_modelopt_nvfp4(&w, &s, 4, 64, true);
+        let row_scale = |r: usize| gg[r * 36];
+        assert_eq!([row_scale(0), row_scale(1), row_scale(2), row_scale(3)], [0x30, 0x40, 0x38, 0x48]);
+    }
+
+    #[test]
     fn mxfp8_to_q8_0_roundtrip() {
         // 0x38 = 1.0 in E4M3fn; 0x7f = 2^0 = 1.0 in UE8M0.
         let w = vec![0x38u8; 32];
         let s = vec![0x7fu8; 1];
-        let q8 = mxfp8_to_q8_0(&w, &s, 1, 32);
+        let q8 = mxfp8_to_q8_0(&w, &s, 1, 32, false);
         assert_eq!(q8.len(), 34);
         let mut out = [0.0f32; 32];
         ops::dequant_gguf_row(GgmlType::Q8_0, &q8, &mut out).unwrap();
         assert!(out.iter().all(|&v| (v - 1.0).abs() < 0.02));
+    }
+
+    #[test]
+    fn mxfp8_to_q8_0_deinterleaves_gate_up() {
+        // 4 rows = [gate_0=1.0, up_0=2.0, gate_1=3.0, up_1=4.0] -> [1.0, 3.0, 2.0, 4.0].
+        let mut w = Vec::with_capacity(4 * 32);
+        for b in [0x38u8, 0x40, 0x44, 0x48] {
+            w.extend(std::iter::repeat_n(b, 32));
+        }
+        let s = vec![0x7fu8; 4];
+        let q8 = mxfp8_to_q8_0(&w, &s, 4, 32, true);
+        let mut out = [0.0f32; 32];
+        for (r, expected) in [1.0f32, 3.0, 2.0, 4.0].into_iter().enumerate() {
+            ops::dequant_gguf_row(GgmlType::Q8_0, &q8[r * 34..(r + 1) * 34], &mut out).unwrap();
+            assert!((out[0] - expected).abs() < 0.05, "row {r}: got {}, want {expected}", out[0]);
+        }
+    }
+
+    #[test]
+    fn flip_rows_transpose_matches_static_w_layout() {
+        // HF static_w [n_conv=4, kv_dim=2] newest-first -> GGML [kv_dim=2, n_conv=4] oldest-first.
+        let src = vec![
+            10.0, 20.0, // newest (t=3 in oldest-first)
+            11.0, 21.0, // t=2
+            12.0, 22.0, // t=1
+            13.0, 23.0, // oldest (t=0)
+        ];
+        assert_eq!(flip_rows_transpose_f32(&src, 4, 2), vec![13.0, 12.0, 11.0, 10.0, 23.0, 22.0, 21.0, 20.0]);
     }
 
     #[test]
