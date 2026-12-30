@@ -433,14 +433,6 @@ pub(crate) struct ExpertArenaStats {
     pub(crate) waves: u64,
     /// MoE layers with experts computed on the CPU (`TLLM_EXPERT_CPU_OVERLAP`, or no GPU kernel).
     pub(crate) cpu_layers: u64,
-    /// Dense layers streamed through the GPU staging ring, those whose upload the GPU had to wait
-    /// for (not uploaded ahead), the host time of those waits, and bytes uploaded.
-    pub(crate) stream_layers: u64,
-    pub(crate) stream_stalls: u64,
-    pub(crate) stream_stall_ns: u64,
-    pub(crate) stream_bytes: u64,
-    /// Dense layers computed on the CPU (target 0).
-    pub(crate) cpu_dense_layers: u64,
 }
 
 impl MoeCache {
@@ -593,8 +585,7 @@ pub(crate) fn arena_route(
     }
     let gpu_only = arena.policy.gpu_only && hot > 0;
     // Experts the first wave covers: everything resident after planning.
-    let in_first: std::collections::HashSet<usize> =
-        needed.iter().copied().filter(|&e| arena.is_resident(e)).collect();
+    let in_first: std::collections::HashSet<usize> = needed.iter().copied().filter(|&e| arena.is_resident(e)).collect();
     let full_route: Vec<u32> = route.to_vec();
     for k in 0..n_slots {
         let e = route[k * 2] as usize;
@@ -723,11 +714,7 @@ pub(crate) fn arena_ahead_plan(
     let mut out = Ahead::none();
     let Some(pr) = predictor.as_ref() else { return out };
     let vram_lead = pr.params.vram_lead;
-    let protect_lead = if *protect_lead == 0 {
-        pr.params.lookahead.clamp(1, MAX_LEAD)
-    } else {
-        *protect_lead
-    };
+    let protect_lead = if *protect_lead == 0 { pr.params.lookahead.clamp(1, MAX_LEAD) } else { *protect_lead };
     // Farthest first: the nearest (most accurate) prediction settles the slot flags last.
     let mut order: Vec<&PredTarget> = targets.iter().collect();
     order.sort_by_key(|a| std::cmp::Reverse(a.lead));

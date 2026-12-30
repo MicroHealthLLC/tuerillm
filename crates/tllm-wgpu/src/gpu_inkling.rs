@@ -26,7 +26,8 @@
 //! draft is exact.
 
 use crate::expert_arena::{
-    arena_ahead_copy, arena_ahead_plan, arena_route, arena_wave_load, pred_cands, read_seg, Ahead, PredTarget, PRED_ROWS,
+    arena_ahead_copy, arena_ahead_plan, arena_route, arena_wave_load, pred_cands, read_seg, Ahead, PredTarget,
+    PRED_ROWS,
 };
 use crate::expert_predict::MAX_LEAD;
 use std::collections::HashMap;
@@ -1350,6 +1351,7 @@ impl InklingGpuDecoder {
         per_token: bool,
     ) -> Result<(Vec<Vec<f32>>, usize)> {
         let n = tokens.len();
+        self.moe_cache.lock().unwrap_or_else(|e| e.into_inner()).stats.tokens += n as u64;
         let emb = inner.ink_begin_batch(seq, tokens, start_pos)?;
         self.ensure_scratch(accel, n)?;
         self.ensure_seq(accel, seq, start_pos + n)?;

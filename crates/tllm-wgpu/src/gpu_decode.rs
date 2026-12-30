@@ -1329,6 +1329,64 @@ pub(crate) fn check_kquant_align(ty: GgmlType, n_in: usize) -> bool {
     }
 }
 
+/// Dense weights of one physical layer the GPU graph multiplies by (mixer + FFN, shared experts included).
+pub(crate) fn layer_dense_names(l: &crate::cpu::DecodeLayer) -> Vec<&str> {
+    let mut dense_names: Vec<&str> = Vec::new();
+    {
+        match &l.mixer {
+            DecodeMixer::Attention { wq, wk, wv, wo, w_attn_gate, .. } => {
+                dense_names.extend([wq.as_str(), wk.as_str(), wv.as_str(), wo.as_str()]);
+                if let Some(g) = w_attn_gate {
+                    dense_names.push(g.as_str());
+                }
+            }
+            DecodeMixer::ShortConv { in_proj, out_proj, .. } => {
+                dense_names.extend([in_proj.as_str(), out_proj.as_str()]);
+            }
+            DecodeMixer::DeltaNet { qkv, z, alpha, beta, out, dp, .. } => {
+                dense_names.extend([qkv.as_str(), z.as_str(), alpha.as_str(), beta.as_str(), out.as_str()]);
+                if let Some(dp) = dp {
+                    dense_names.extend([dp.wk.as_str(), dp.wq.as_str()]);
+                }
+            }
+            DecodeMixer::Mamba2 { in_proj, out_proj, .. } => {
+                dense_names.extend([in_proj.as_str(), out_proj.as_str()]);
+            }
+            DecodeMixer::None => {}
+        }
+        match &l.ffn {
+            DecodeFfn::Dense { gate, up, down, .. } => {
+                // The Dory2.0 MLP is ungated (empty gate name).
+                dense_names.extend([gate.as_str(), up.as_str(), down.as_str()].into_iter().filter(|n| !n.is_empty()));
+            }
+            DecodeFfn::None => {}
+            DecodeFfn::Moe { router, shared, .. } => {
+                dense_names.push(router.as_str());
+                if let Some((sg, su, sd, _)) = shared {
+                    // The Nemotron-H shared expert is ungated (empty gate name).
+                    dense_names.extend([sg.as_str(), su.as_str(), sd.as_str()].into_iter().filter(|n| !n.is_empty()));
+                }
+            }
+        }
+    }
+    dense_names
+}
+
+/// Every dense weight the resident graph needs: the LM head, each layer's and the Dory2.0 extras.
+pub(crate) fn dense_weight_names(desc: &DecodeDesc) -> Vec<&str> {
+    let mut dense_names: Vec<&str> = vec![desc.lm_head.as_str()];
+    for l in &desc.layers {
+        dense_names.extend(layer_dense_names(l));
+    }
+    if let Some(dy) = &desc.dory {
+        dense_names.push(dy.state_update.as_str());
+        for (down, up) in dy.adapters.iter().flatten() {
+            dense_names.extend([down.as_str(), up.as_str()]);
+        }
+    }
+    dense_names
+}
+
 impl GpuDecoder {
     /// Build the GPU-resident decoder/prefiller when every layer weight (and, for MoE models,
     /// every routed expert bank in a single contiguous GPU buffer) is resident in VRAM.
@@ -1346,55 +1404,10 @@ impl GpuDecoder {
             return None;
         };
         let device = &accel.device;
-        let mut dense_names: Vec<&str> = vec![desc.lm_head.as_str()];
-        for l in &desc.layers {
-            match &l.mixer {
-                DecodeMixer::Attention { wq, wk, wv, wo, w_attn_gate, .. } => {
-                    dense_names.extend([wq.as_str(), wk.as_str(), wv.as_str(), wo.as_str()]);
-                    if let Some(g) = w_attn_gate {
-                        dense_names.push(g.as_str());
-                    }
-                }
-                DecodeMixer::ShortConv { in_proj, out_proj, .. } => {
-                    dense_names.extend([in_proj.as_str(), out_proj.as_str()]);
-                }
-                DecodeMixer::DeltaNet { qkv, z, alpha, beta, out, dp, .. } => {
-                    dense_names.extend([qkv.as_str(), z.as_str(), alpha.as_str(), beta.as_str(), out.as_str()]);
-                    if let Some(dp) = dp {
-                        dense_names.extend([dp.wk.as_str(), dp.wq.as_str()]);
-                    }
-                }
-                DecodeMixer::Mamba2 { in_proj, out_proj, .. } => {
-                    dense_names.extend([in_proj.as_str(), out_proj.as_str()]);
-                }
-                DecodeMixer::None => {}
-            }
-            match &l.ffn {
-                DecodeFfn::Dense { gate, up, down, .. } => {
-                    // The Dory2.0 MLP is ungated (empty gate name).
-                    dense_names
-                        .extend([gate.as_str(), up.as_str(), down.as_str()].into_iter().filter(|n| !n.is_empty()));
-                }
-                DecodeFfn::None => {}
-                DecodeFfn::Moe { router, shared, .. } => {
-                    dense_names.push(router.as_str());
-                    if let Some((sg, su, sd, _)) = shared {
-                        // The Nemotron-H shared expert is ungated (empty gate name).
-                        dense_names
-                            .extend([sg.as_str(), su.as_str(), sd.as_str()].into_iter().filter(|n| !n.is_empty()));
-                    }
-                }
-            }
-        }
-        if let Some(dy) = &desc.dory {
-            dense_names.push(dy.state_update.as_str());
-            for (down, up) in dy.adapters.iter().flatten() {
-                dense_names.extend([down.as_str(), up.as_str()]);
-            }
-        }
+        let dense_names = dense_weight_names(&desc);
         for n in &dense_names {
             let ty = inner.gguf.tensor(n).map(|t| format!("{:?}", t.ty)).unwrap_or_default();
-            let Some(w) = accel.weights.get(*n) else {
+            let Some(w) = accel.gpu_weight(n) else {
                 let why = if inner
                     .gguf
                     .tensor(n)
@@ -1998,7 +2011,7 @@ impl GpuDecoder {
                     check.extend([gate, up, down].into_iter().filter(|n| !n.is_empty()));
                 }
                 for name in check {
-                    if accel.weights.get(name).is_none_or(|w| w.chunks.len() != 1) {
+                    if accel.gpu_weight(name).is_none_or(|w| w.chunks.len() != 1) {
                         bail!("chunked layer weight {name} requires per-op prefill path");
                     }
                 }
@@ -2075,6 +2088,7 @@ impl GpuDecoder {
         all_logits: bool,
         tap_layers: &[usize],
     ) -> Result<ForwardOut> {
+        let t_chunk = std::time::Instant::now();
         let begin = inner.decode_begin_batch(seq, tokens, start_pos)?;
         let m = begin.n_tokens;
         let pos = begin.start_pos;
@@ -2215,7 +2229,7 @@ impl GpuDecoder {
                               n_out: usize,
                               rows: usize|
              -> Result<()> {
-                let w = accel.weights.get(name).context("resident weight missing")?;
+                let w = accel.gpu_weight(name).context("resident weight missing")?;
                 if rows >= GEMM_MIN_ROWS && w.chunks.len() == 1 && !no_gemm {
                     if let Some(gemm) = pl.gemm_pipeline(w.ty, n_in) {
                         let n_tiles = (n_out as u32).div_ceil(GEMM_BN);
@@ -2307,7 +2321,7 @@ impl GpuDecoder {
                           rows: usize|
              -> Result<()> {
                 matmul_raw(r, name, x, out, n_in, n_out, rows)?;
-                let scale = accel.weights.get(name).map_or(1.0, |w| w.scale);
+                let scale = accel.gpu_weight(name).map_or(1.0, |w| w.scale);
                 if scale != 1.0 {
                     let len = rows * n_out;
                     let g = r.elem_groups(len);
@@ -2443,6 +2457,31 @@ impl GpuDecoder {
                     }
                 };
                 let l = &d.layers[ph];
+                // Dense layer that does not fit VRAM: copy its weights (and the next layers') into
+                // the staging ring. The submit first, so every layer that read the slots to be
+                // overwritten is queued ahead of the copies; the GPU runs them while the CPU copies.
+                if let Some(ring) = accel.stream.as_ref().filter(|rg| rg.contains(ph)) {
+                    let todo = ring.plan(ph);
+                    if !todo.is_empty() {
+                        r.pass = None;
+                        let done = std::mem::replace(
+                            &mut enc,
+                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("gpu_forward_seg"),
+                            }),
+                        );
+                        queue.submit(Some(done.finish()));
+                        ring.upload(queue, &inner.gguf, &todo)?;
+                        ring.read_ahead(&inner.gguf, ph);
+                        r.pass = Some(
+                            enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("gpu_forward_seg"),
+                                timestamp_writes: None,
+                            })
+                            .forget_lifetime(),
+                        );
+                    }
+                }
                 // Capture DFlash-2 hidden taps at layer input (`[m, n_taps, hidden]` layout).
                 for (ti_idx, &tl) in tap_layers.iter().enumerate() {
                     if tl == il {
@@ -3306,6 +3345,9 @@ impl GpuDecoder {
             None
         };
         self.seqs.get_mut(&seq).unwrap().len = pos + m;
+        if let Some(ring) = &accel.stream {
+            ring.note_step(t_chunk.elapsed().as_nanos() as u64);
+        }
         Ok((logits_vec, tap_vec))
     }
 }
