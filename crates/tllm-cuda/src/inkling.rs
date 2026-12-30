@@ -237,6 +237,9 @@ fn elem_cfg(n: u32) -> LaunchConfig {
 pub struct InkKernels {
     s: Arc<CudaStream>,
     mix: CudaFunction,
+    mix_score: CudaFunction,
+    mix_apply: CudaFunction,
+    mix_scratch: RefCell<CudaSlice<f32>>,
     cat_norm2: CudaFunction,
     ctrl_apply: CudaFunction,
     situ: CudaFunction,
@@ -262,6 +265,22 @@ pub struct InkKernels {
     /// Int8 activation scratch (`[bytes]`, `[scales]`) for the expert input and the SiTU intermediate.
     qx: RefCell<(CudaSlice<u8>, CudaSlice<f32>)>,
     qm: RefCell<(CudaSlice<u8>, CudaSlice<f32>)>,
+    /// Expert-grouped decode kernels (NVFP4): up+SiTU, down (per-pair rows), per-token sum.
+    moe_up_g: CudaFunction,
+    moe_down_g: CudaFunction,
+    moe_sum: CudaFunction,
+    gs: RefCell<GroupScratch>,
+}
+
+/// Expert-sorted pair list + per-pair down outputs of the grouped decode MoE.
+struct GroupScratch {
+    cap_pairs: usize,
+    counts: CudaSlice<u32>,
+    offs: CudaSlice<u32>,
+    active: CudaSlice<u32>,
+    n_active: CudaSlice<u32>,
+    sorted: CudaSlice<u32>,
+    y: CudaSlice<f32>,
 }
 
 impl InkKernels {
@@ -298,6 +317,9 @@ impl InkKernels {
             pf,
             align: f("moe_mmvq_align")?,
             mix: f("ink_mix_w_f32")?,
+            mix_score: f("ink_mix_score_f32")?,
+            mix_apply: f("ink_mix_apply_f32")?,
+            mix_scratch: RefCell::new(s.alloc_zeros(1 << 20)?),
             cat_norm2: f("ink_cat_norm2_f32")?,
             ctrl_apply: f("ink_ctrl_apply_f32")?,
             situ: f("ink_situ_f32")?,
@@ -315,6 +337,18 @@ impl InkKernels {
             moe_down_q: f("ink_moe_down_q_f32")?,
             qx: RefCell::new((s.alloc_zeros(16)?, s.alloc_zeros(1)?)),
             qm: RefCell::new((s.alloc_zeros(16)?, s.alloc_zeros(1)?)),
+            moe_up_g: f("ink_moe_up_g_f32")?,
+            moe_down_g: f("ink_moe_down_g_f32")?,
+            moe_sum: f("ink_moe_sum_f32")?,
+            gs: RefCell::new(GroupScratch {
+                cap_pairs: 0,
+                counts: s.alloc_zeros(1024)?,
+                offs: s.alloc_zeros(1024)?,
+                active: s.alloc_zeros(1024)?,
+                n_active: s.alloc_zeros(1)?,
+                sorted: s.alloc_zeros(1)?,
+                y: s.alloc_zeros(1)?,
+            }),
         })
     }
 
@@ -331,6 +365,24 @@ impl InkKernels {
         h: u32,
         eps: f32,
     ) -> Result<()> {
+        if h % 4 == 0 && n_q <= 4 && !std::env::var("TLLM_INK_OLD_MIX").is_ok_and(|v| v == "1") {
+            let states = (n_blocks + 1) as usize;
+            let need = m as usize * (n_q as usize + 1) * states;
+            let mut sc = self.mix_scratch.borrow_mut();
+            if sc.len() < need {
+                // Cannot grow during CUDA-graph capture; the load-time reservation covers decode batches.
+                *sc = self.s.alloc_zeros(need.next_power_of_two())?;
+            }
+            let mut lb = self.s.launch_builder(&self.mix_score);
+            lb.arg(&mut *sc).arg(tab).arg(&n_q).arg(&n_blocks).arg(cur).arg(query).arg(&h).arg(&eps);
+            let cfg = LaunchConfig { grid_dim: (states as u32, m, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            unsafe { lb.launch(cfg) }?;
+            let mut lb = self.s.launch_builder(&self.mix_apply);
+            lb.arg(&*sc).arg(tab).arg(&n_q).arg(&n_blocks).arg(cur).arg(&h);
+            let cfg = LaunchConfig { grid_dim: (h.div_ceil(256), m, n_q), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            unsafe { lb.launch(cfg) }?;
+            return Ok(());
+        }
         let mut lb = self.s.launch_builder(&self.mix);
         lb.arg(tab).arg(&n_q).arg(&n_blocks).arg(cur).arg(query).arg(&m).arg(&h).arg(&eps);
         let cfg = LaunchConfig { grid_dim: (m, n_q, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
@@ -447,6 +499,45 @@ impl InkKernels {
         Ok(())
     }
 
+    /// Size the grouped-decode scratch for up to `pairs` (token, expert) pairs of `h`-wide outputs.
+    fn reserve_g(&self, pairs: usize, h: usize) -> Result<()> {
+        let mut g = self.gs.borrow_mut();
+        if g.cap_pairs < pairs {
+            g.cap_pairs = pairs;
+            g.sorted = self.s.alloc_zeros(pairs)?;
+            g.y = self.s.alloc_zeros(pairs * h)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the expert-grouped dp4a kernels apply (NVFP4 experts, more than one token).
+    fn grouped_ok(&self, ex: &ExpertSet, n_in: u32, pairs: u32, top_k: u32) -> bool {
+        let shape_ok = match ex.ty() {
+            GgmlType::NVFP4 => n_in % 64 == 0,
+            GgmlType::Q8_0 => n_in % 32 == 0,
+            GgmlType::Q5K => n_in % 256 == 0,
+            _ => false,
+        };
+        shape_ok
+            && pairs > top_k
+            && ex.w.len() <= 1024
+            && pairs as usize <= self.gs.borrow().cap_pairs
+            && !std::env::var("TLLM_INK_NO_DP4A").is_ok_and(|v| v == "1")
+            && !std::env::var("TLLM_INK_NO_GROUP").is_ok_and(|v| v == "1")
+    }
+
+    /// Sort the `(token, expert)` pairs by expert (`moe_mmvq_align`) into the grouped scratch.
+    fn group(&self, ids: &CudaSlice<u32>, pairs: u32, n_exp: u32) -> Result<()> {
+        let mut g = self.gs.borrow_mut();
+        let g = &mut *g;
+        let mut lb = self.s.launch_builder(&self.align);
+        let zero = 0u32;
+        lb.arg(&mut g.counts).arg(&mut g.offs).arg(&mut g.sorted).arg(&mut g.active).arg(&mut g.n_active);
+        lb.arg(ids).arg(&pairs).arg(&zero).arg(&n_exp);
+        unsafe { lb.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 }) }?;
+        Ok(())
+    }
+
     fn quant16(&self, q: &mut (CudaSlice<u8>, CudaSlice<f32>), x: &CudaSlice<f32>, elems: usize) -> Result<()> {
         ensure!(q.0.len() >= elems, "int8 activation scratch too small ({} < {elems})", q.0.len());
         let nb = (elems / 16) as u32;
@@ -475,11 +566,34 @@ impl InkKernels {
     ) -> Result<()> {
         let null = 0u64;
         let ty = ex.ty() as u32;
-        if ty == GgmlType::NVFP4 as u32 && n_in % 64 == 0 && !std::env::var("TLLM_INK_NO_DP4A").is_ok_and(|v| v == "1")
+        if (ty == GgmlType::NVFP4 as u32
+            && n_in % 64 == 0
+            && !std::env::var("TLLM_INK_NO_DP4A").is_ok_and(|v| v == "1"))
+            || self.grouped_ok(ex, n_in, pairs, top_k)
         {
             let rows = pairs as usize / top_k as usize;
             let mut q = self.qx.borrow_mut();
             self.quant16(&mut q, x, rows * n_in as usize)?;
+            if self.grouped_ok(ex, n_in, pairs, top_k) {
+                self.group(ids, pairs, ex.w.len() as u32)?;
+                let g = self.gs.borrow();
+                let mut lb = self.s.launch_builder(&self.moe_up_g);
+                lb.arg(mid).arg(&q.0).arg(&q.1).arg(&g.sorted).arg(&g.offs).arg(&g.counts).arg(&g.active);
+                lb.arg(&g.n_active).arg(&ex.ptrs);
+                match &ex.scale_dev {
+                    Some(sc) => lb.arg(sc),
+                    None => lb.arg(&null),
+                };
+                lb.arg(&n_in).arg(&n_ff).arg(&top_k).arg(&ty).arg(&beta).arg(&lin_beta);
+                let slots = pairs.min(ex.w.len() as u32);
+                let cfg = LaunchConfig {
+                    grid_dim: (n_ff.div_ceil(16), slots, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe { lb.launch(cfg) }?;
+                return Ok(());
+            }
             let mut lb = self.s.launch_builder(&self.moe_up_q);
             lb.arg(mid).arg(&q.0).arg(&q.1).arg(ids).arg(&ex.ptrs);
             match &ex.scale_dev {
@@ -520,10 +634,40 @@ impl InkKernels {
     ) -> Result<()> {
         let null = 0u64;
         let ty = ex.ty() as u32;
-        if ty == GgmlType::NVFP4 as u32 && n_in % 64 == 0 && !std::env::var("TLLM_INK_NO_DP4A").is_ok_and(|v| v == "1")
+        if (ty == GgmlType::NVFP4 as u32
+            && n_in % 64 == 0
+            && !std::env::var("TLLM_INK_NO_DP4A").is_ok_and(|v| v == "1"))
+            || self.grouped_ok(ex, n_in, m * top_k, top_k)
         {
             let mut q = self.qm.borrow_mut();
             self.quant16(&mut q, mid, (m * top_k * n_in) as usize)?;
+            if self.grouped_ok(ex, n_in, m * top_k, top_k) {
+                self.group(ids, m * top_k, ex.w.len() as u32)?;
+                let mut g = self.gs.borrow_mut();
+                let g = &mut *g;
+                let mut lb = self.s.launch_builder(&self.moe_down_g);
+                lb.arg(&mut g.y).arg(&q.0).arg(&q.1).arg(&g.sorted).arg(&g.offs).arg(&g.counts).arg(&g.active);
+                lb.arg(&g.n_active).arg(wts).arg(&ex.ptrs);
+                match &ex.scale_dev {
+                    Some(sc) => lb.arg(sc),
+                    None => lb.arg(&null),
+                };
+                lb.arg(&n_in).arg(&h).arg(&ty);
+                let slots = (m * top_k).min(ex.w.len() as u32);
+                let cfg =
+                    LaunchConfig { grid_dim: (h.div_ceil(32), slots, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                unsafe { lb.launch(cfg) }?;
+                let mut lb = self.s.launch_builder(&self.moe_sum);
+                lb.arg(out).arg(&g.y).arg(&top_k).arg(&h);
+                unsafe {
+                    lb.launch(LaunchConfig {
+                        grid_dim: (h.div_ceil(256), m, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }?;
+                return Ok(());
+            }
             let mut lb = self.s.launch_builder(&self.moe_down_q);
             lb.arg(out).arg(&q.0).arg(&q.1).arg(ids).arg(wts).arg(&ex.ptrs);
             match &ex.scale_dev {
@@ -1227,7 +1371,20 @@ impl InklingBackend {
             let li = layers.last_mut().unwrap();
             li.router_bias_dev = li.router_bias.as_ref().map(|b| s.clone_htod(b)).transpose()?;
             if (i + 1) % 8 == 0 || i + 1 == cfg.n_layers {
-                tracing::info!("Inkling-2: loaded {}/{} layers", i + 1, cfg.n_layers);
+                tracing::debug!("Inkling-2: loaded {}/{} layers", i + 1, cfg.n_layers);
+            }
+            if std::env::var("TLLM_INK_PROFILE").is_ok() {
+                tracing::info!(
+                    "Inkling-2 layer {i}: experts {:?}/{:?} qkv {:?}/{:?}/{:?} wo {:?} gate {:?} rel {:?}",
+                    li.gate_up.ty(),
+                    li.down.ty(),
+                    li.wq.ty,
+                    li.wk.ty,
+                    li.wv.ty,
+                    li.wo.ty,
+                    li.w_gate.ty,
+                    li.rel.ty
+                );
             }
         }
 
@@ -1341,6 +1498,7 @@ impl InklingBackend {
         let moe_wts = RefCell::new(s.alloc_zeros::<f32>(DEC_ROWS * max_top)?);
         let moe_mid = RefCell::new(s.alloc_zeros::<f32>(DEC_ROWS * max_top * max_ff)?);
         ik.reserve_q(DEC_ROWS * cfg.hidden, DEC_ROWS * max_top * max_ff)?;
+        ik.reserve_g(DEC_ROWS * max_top, cfg.hidden)?;
 
         let mut cfg = cfg;
         if opts.max_context > 0 {
@@ -2847,14 +3005,15 @@ mod tests {
         let ctx = CudaContext::new(0).unwrap();
         let s = ctx.default_stream();
         let ik = InkKernels::load(&s).unwrap();
-        let (h, n_ff, n_exp, top_k, m) = (128usize, 64usize, 24usize, 4usize, 3usize);
+        let (h, n_ff, n_exp, top_k, m) = (256usize, 256usize, 24usize, 4usize, 3usize);
         ik.reserve_q(700 * h, 700 * top_k * n_ff).unwrap();
+        ik.reserve_g(16 * top_k, h).unwrap();
         let mut seed = 0x1234_5678_9abc_def1u64;
         let mut rnd = move || {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             ((seed >> 33) as u32) as f32 / (1u64 << 31) as f32 - 0.5
         };
-        for ty in [GgmlType::NVFP4, GgmlType::Q8_0] {
+        for ty in [GgmlType::NVFP4, GgmlType::Q8_0, GgmlType::Q5K] {
             let mk = |n_out: usize, n_in: usize, rnd: &mut dyn FnMut() -> f32| -> (Vec<QuantWeight>, Vec<f32>) {
                 let mut ws = Vec::new();
                 let mut deq = Vec::new();
@@ -2868,6 +3027,17 @@ mod tests {
                             }
                             for j in 0..32 {
                                 r[b * 36 + 4 + j] = ((rnd() + 0.5) * 255.0) as u8;
+                            }
+                        }
+                        r
+                    } else if ty == GgmlType::Q5K {
+                        let nb = n_in / 256 * n_out;
+                        let mut r = vec![0u8; nb * 176];
+                        for b in 0..nb {
+                            r[b * 176..b * 176 + 2].copy_from_slice(&0x1800u16.to_le_bytes());
+                            r[b * 176 + 2..b * 176 + 4].copy_from_slice(&0x1400u16.to_le_bytes());
+                            for j in 4..176 {
+                                r[b * 176 + j] = ((rnd() + 0.5) * 255.0) as u8;
                             }
                         }
                         r
@@ -2916,6 +3086,7 @@ mod tests {
             let (got_ids, got_w, got) =
                 (s.clone_dtoh(&ids).unwrap(), s.clone_dtoh(&wts).unwrap(), s.clone_dtoh(&out).unwrap());
             let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
+            let (mut rms_err, mut rms_ref) = (0f64, 1e-12f64);
             for t in 0..m {
                 let r = route_experts(&logits[t * n_exp..(t + 1) * n_exp], Some(&bias), top_k, 2.5);
                 let mut want = vec![0f32; h];
@@ -2938,12 +3109,16 @@ mod tests {
                 for c in 0..h {
                     let (a, b) = (want[c], got[t * h + c]);
                     // int8 activations (NVFP4): error scales with the row's magnitude, not the element's.
-                    let scale =
-                        if ty == GgmlType::NVFP4 { want.iter().fold(0f32, |m, v| m.max(v.abs())) } else { a.abs() };
-                    let tol = if ty == GgmlType::NVFP4 { 1.5e-2 } else { 2e-3 };
+                    let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    // Q5K min-offset cancellation amplifies the int8 activation rounding on random data.
+                    let tol = if ty == GgmlType::Q5K { 6e-2 } else { 1.5e-2 };
                     assert!((a - b).abs() <= tol * (1.0 + scale), "{ty:?} token {t} col {c}: {a} vs {b}");
+                    rms_err += ((a - b) * (a - b)) as f64;
+                    rms_ref += (a * a) as f64;
                 }
             }
+            eprintln!("{ty:?}: relative rms error {:.4}", (rms_err / rms_ref).sqrt());
+            assert!((rms_err / rms_ref).sqrt() < 0.02, "{ty:?} rms error too large");
             if ty == GgmlType::NVFP4 && ik.pf.is_some() {
                 // Grouped tensor-core prefill path over 700 rows cycling the 3 test rows (multi-tile experts).
                 for m2 in [3usize, 700] {
@@ -3007,6 +3182,8 @@ mod tests {
             let hp: Vec<u64> = w.iter().map(|q| q.bytes.device_ptr(&s).0).collect();
             ExpertSet { ptrs: s.clone_htod(&hp).unwrap(), scale_dev: None, scale_host: None, w }
         };
+        ik.reserve_q(16 * h, 16 * top_k * n_ff).unwrap();
+        ik.reserve_g(16 * top_k, h).unwrap();
         let gu = mkset(2 * n_ff, h, &mut rnd);
         let dn = mkset(h, n_ff, &mut rnd);
         let timeit = |name: &str, bytes: f64, f: &mut dyn FnMut(usize)| {
@@ -3028,7 +3205,7 @@ mod tests {
         };
         for m in [1usize, 16] {
             let pairs = m * top_k;
-            let ids_h: Vec<u32> = (0..64 * pairs).map(|_| rnd() % n_exp as u32).collect();
+            let ids_h: Vec<u32> = (0..pairs).map(|_| rnd() % n_exp as u32).collect();
             let ids = s.clone_htod(&ids_h).unwrap();
             let wts = s.clone_htod(&vec![0.125f32; pairs]).unwrap();
             let x = s.clone_htod(&(0..m * h).map(|i| (i % 7) as f32 * 0.1).collect::<Vec<f32>>()).unwrap();
@@ -3036,51 +3213,12 @@ mod tests {
             let mut out = s.alloc_zeros::<f32>(m * h).unwrap();
             let up_bytes = (pairs * 2 * n_ff * h) as f64 * 4.5 / 8.0;
             let dn_bytes = (pairs * h * n_ff) as f64 * 4.5 / 8.0;
-            timeit(&format!("moe_up   m={m}"), up_bytes, &mut |i| {
-                let ids_v = ids.slice((i % 64) * pairs..(i % 64 + 1) * pairs);
-                let mut lb = ik.s.launch_builder(&ik.moe_up);
-                let (nin, nff, tk, ty, b, lb2) =
-                    (h as u32, n_ff as u32, top_k as u32, GgmlType::NVFP4 as u32, 4.0f32, 25.0f32);
-                let null = 0u64;
-                lb.arg(&mut mid)
-                    .arg(&x)
-                    .arg(&ids_v)
-                    .arg(&gu.ptrs)
-                    .arg(&null)
-                    .arg(&nin)
-                    .arg(&nff)
-                    .arg(&tk)
-                    .arg(&ty)
-                    .arg(&b)
-                    .arg(&lb2);
-                let cfg = LaunchConfig {
-                    grid_dim: (nff.div_ceil(16), pairs as u32, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                };
-                unsafe { lb.launch(cfg) }.unwrap();
+            timeit(&format!("moe_up   m={m}"), up_bytes, &mut |_i| {
+                ik.moe_up(&mut mid, &x, &ids, &gu, pairs as u32, h as u32, n_ff as u32, top_k as u32, 4.0, 25.0)
+                    .unwrap();
             });
-            timeit(&format!("moe_down m={m}"), dn_bytes, &mut |i| {
-                let ids_v = ids.slice((i % 64) * pairs..(i % 64 + 1) * pairs);
-                let mut lb = ik.s.launch_builder(&ik.moe_down);
-                let (nin, hh, tk, ty) = (n_ff as u32, h as u32, top_k as u32, GgmlType::NVFP4 as u32);
-                let null = 0u64;
-                lb.arg(&mut out)
-                    .arg(&mid)
-                    .arg(&ids_v)
-                    .arg(&wts)
-                    .arg(&dn.ptrs)
-                    .arg(&null)
-                    .arg(&nin)
-                    .arg(&hh)
-                    .arg(&tk)
-                    .arg(&ty);
-                let cfg = LaunchConfig {
-                    grid_dim: (hh.div_ceil(8), m as u32, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                };
-                unsafe { lb.launch(cfg) }.unwrap();
+            timeit(&format!("moe_down m={m}"), dn_bytes, &mut |_i| {
+                ik.moe_down(&mut out, &mid, &ids, &wts, &dn, m as u32, n_ff as u32, h as u32, top_k as u32).unwrap();
             });
         }
         let _ = (&k, &ik);
