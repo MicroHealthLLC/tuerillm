@@ -243,6 +243,7 @@ fn detect_install() -> Result<InstallKind> {
     if let Some(app) = std::env::var_os("APPIMAGE") {
         return Ok(InstallKind::AppImage(PathBuf::from(app)));
     }
+    // noopengrep: mh.opengrep.rust.lang.security.current-exe.current-exe — only detects install kind (deb/rpm/AppImage/binary); downloaded artifact is SHA-256 verified
     let exe = std::env::current_exe().context("locating the running tuerillm binary")?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     let exe_s = exe.to_string_lossy().to_string();
@@ -306,7 +307,14 @@ fn expected_sha256(sums: &str, name: &str) -> Option<String> {
 async fn download(client: &reqwest::Client, asset: &Asset, dest: &Path) -> Result<String> {
     let resp = client.get(&asset.browser_download_url).send().await?.error_for_status()?;
     let total = resp.content_length().unwrap_or(asset.size);
-    let mut file = std::fs::File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(dest).with_context(|| format!("creating {}", dest.display()))?;
     let mut hasher = Sha256::new();
     let mut done = 0u64;
     let mut stream = resp.bytes_stream();
@@ -403,18 +411,29 @@ pub async fn install(rel: &Release) -> Result<()> {
         rel.asset("SHA256SUMS.txt").with_context(|| format!("release {} has no SHA256SUMS.txt", rel.tag_name))?;
 
     // In-place replacements stage next to the target so the final rename stays on one filesystem.
-    let (stage_dir, target) = match &kind {
+    let (stage_dir, own_stage_dir, target) = match &kind {
         InstallKind::AppImage(p) | InstallKind::Binary(p) => {
             let dir = p.parent().context("binary has no parent directory")?.to_path_buf();
             if !dir_writable(&dir) {
                 let hint = if cfg!(windows) { "an Administrator terminal" } else { "`sudo tuerillm update`" };
                 bail!("{} is not writable by this user; re-run from {hint}", dir.display());
             }
-            (dir, Some(p.clone()))
+            (dir, None, Some(p.clone()))
         }
-        _ => (std::env::temp_dir(), None),
+        _ => {
+            // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — creates a private mode-0700 UUID subdirectory and writes with O_CREAT|O_EXCL
+            let dir = std::env::temp_dir().join(format!("tuerillm-update-{}", uuid::Uuid::new_v4().simple()));
+            let mut db = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                db.mode(0o700);
+            }
+            db.create(&dir).with_context(|| format!("creating private staging dir {}", dir.display()))?;
+            (dir.clone(), Some(dir), None)
+        }
     };
-    let staged = stage_dir.join(format!(".{name}.download-{}", std::process::id()));
+    let staged = stage_dir.join(format!(".{name}.download-{}", uuid::Uuid::new_v4().simple()));
 
     let client = client(None)?;
     println!("  Downloading {name} …");
@@ -446,6 +465,9 @@ pub async fn install(rel: &Release) -> Result<()> {
     }
     .await;
     let _ = std::fs::remove_file(&staged);
+    if let Some(dir) = own_stage_dir {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     result?;
     write_cache(rel);
     Ok(())
