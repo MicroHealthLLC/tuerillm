@@ -78,6 +78,12 @@ mod kernels {
 
     /// Nemotron-H Mamba-2 kernels (`nemh_*`): conv + SiLU with state, SSD recurrence, gated group RMSNorm.
     mod nemh_k;
+    /// Nemotron-H fragment-ordered Q8_0 grouped MoE experts on int8 tensor cores (`nemh_moe_up_f32`, `nemh_moe_down_f32`).
+    #[cfg(feature = "mma")]
+    mod nemh_moe;
+    /// Nemotron-H tensor-core SSD chunk-state / chunk-scan kernels (`nemh_ssd_state_tc`, `nemh_ssd_scan_tc`).
+    #[cfg(feature = "mma")]
+    mod nemh_ssd;
 
     /// NVIDIA Dory2.0 kernels (`dory_*`): grouped-value-head Gated DeltaProduct recurrence with state
     /// snapshots, loop-conditioning FiLM norm / re-entry / gated residual / loop state update.

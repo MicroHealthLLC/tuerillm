@@ -6074,6 +6074,7 @@ fn exec_ffn_shard(
                         down_ty: *down_ty,
                         act_kind: *act_kind,
                         clamp: cfg.sqrelu_clamp,
+                        frag: false,
                     };
                     let grouped_ok = crate::moe::grouped_enabled()
                         && crate::moe::GroupedMoe::supports(&gshape, gate_ptrs_dev.is_some(), t_n);

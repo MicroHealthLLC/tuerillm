@@ -123,6 +123,7 @@ fn main() -> Result<()> {
         down_ty: ty,
         act_kind: 2,
         clamp,
+        frag: false,
     };
 
     for &b in &bs {
