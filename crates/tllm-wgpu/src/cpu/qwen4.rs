@@ -1,3 +1,4 @@
+#![allow(clippy::large_enum_variant)]
 //! Qwen4-35B-A3B (`qwen4exp`) reference forward pass for Desktop Mode.
 //!
 //! Ported from llama.cpp PR #33626 (`src/models/qwen4exp.cpp`) and the transformers `qwen4_moe` reference:
@@ -153,7 +154,10 @@ fn load_hc(g: &Gguf, plan: &TieredPlan, norm: &str, down: &str, up: &str, n_embd
     let norm = load_f32_vec(g, norm)?;
     let down = HostWeight::load(g, down, plan)?;
     let up = HostWeight::load(g, up, plan)?;
-    anyhow::ensure!(down.n_in == hc * n_embd && up.n_out == hc * n_embd && norm.len() == hc * n_embd, "qwen4: bad hc shapes");
+    anyhow::ensure!(
+        down.n_in == hc * n_embd && up.n_out == hc * n_embd && norm.len() == hc * n_embd,
+        "qwen4: bad hc shapes"
+    );
     let lr = up.n_in;
     anyhow::ensure!(down.n_out >= lr, "qwen4: bad hc down shape");
     let n_inject = down.n_out - lr;
@@ -161,11 +165,20 @@ fn load_hc(g: &Gguf, plan: &TieredPlan, norm: &str, down: &str, up: &str, n_embd
 }
 
 impl Qwen4Model {
-    pub(crate) fn load(gguf: &Gguf, cfg: &DesktopModelConfig, plan: &TieredPlan, next_bank_id: &mut usize) -> Result<Self> {
-        let hc = gguf.arch_key("hyper_connection.count").and_then(tllm_gguf::Value::as_u64).context("qwen4: hyper_connection.count")?
-            as usize;
-        let idx_heads = gguf.arch_key("attention.indexer.head_count").and_then(tllm_gguf::Value::as_u64).unwrap_or(0) as usize;
-        let idx_dim = gguf.arch_key("attention.indexer.key_length").and_then(tllm_gguf::Value::as_u64).unwrap_or(0) as usize;
+    pub(crate) fn load(
+        gguf: &Gguf,
+        cfg: &DesktopModelConfig,
+        plan: &TieredPlan,
+        next_bank_id: &mut usize,
+    ) -> Result<Self> {
+        let hc = gguf
+            .arch_key("hyper_connection.count")
+            .and_then(tllm_gguf::Value::as_u64)
+            .context("qwen4: hyper_connection.count")? as usize;
+        let idx_heads =
+            gguf.arch_key("attention.indexer.head_count").and_then(tllm_gguf::Value::as_u64).unwrap_or(0) as usize;
+        let idx_dim =
+            gguf.arch_key("attention.indexer.key_length").and_then(tllm_gguf::Value::as_u64).unwrap_or(0) as usize;
         let top_k = gguf.arch_key("attention.indexer.top_k").and_then(tllm_gguf::Value::as_u64).unwrap_or(0) as usize;
         let ratios = arr_u64(gguf, "attention.compress_ratios");
         let kpool = ratios.iter().copied().max().unwrap_or(0) as usize;
@@ -205,7 +218,10 @@ impl Qwen4Model {
         };
         let ple_tensor = ple_cfg.as_ref().map(|_| "per_layer_token_embd.weight".to_string());
         if let Some(n) = &ple_tensor {
-            anyhow::ensure!(gguf.has_tensor(n), "qwen4: the n-gram table `{n}` is missing (link -00002-of-00002.gguf next to the model)");
+            anyhow::ensure!(
+                gguf.has_tensor(n),
+                "qwen4: the n-gram table `{n}` is missing (link -00002-of-00002.gguf next to the model)"
+            );
         }
 
         let nk = cfg.ssm_n_group;
@@ -242,7 +258,11 @@ impl Qwen4Model {
             )?;
             let is_rec = cfg.is_recurrent.get(i).copied().unwrap_or(false);
             let is_ple = ple_cfg.as_ref().is_some_and(|c| c.layer == i);
-            let ple_extra = if is_ple { (ple_cfg.as_ref().unwrap().conv_k - 1) * ple_cfg.as_ref().unwrap().ngram * hc * n_embd } else { 0 };
+            let ple_extra = if is_ple {
+                (ple_cfg.as_ref().unwrap().conv_k - 1) * ple_cfg.as_ref().unwrap().ngram * hc * n_embd
+            } else {
+                0
+            };
             let (mix, kvd, rec) = if is_rec {
                 let w = LinW {
                     qkv_z: HostWeight::load(gguf, &format!("{p}.attn_qkv_gate.weight"), plan)?,
@@ -302,7 +322,8 @@ impl Qwen4Model {
             let ffn = load_moe(gguf, plan, &p, i, next_bank_id)?;
             layers.push(Layer { attn_hc, ffn_hc, mix, ple, ffn });
         }
-        let head = load_hc(gguf, plan, "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", n_embd, hc)?;
+        let head =
+            load_hc(gguf, plan, "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", n_embd, hc)?;
         Ok(Self {
             layers,
             head,
@@ -395,7 +416,14 @@ fn rms_unit(v: &mut [f32], w: &[f32], eps: f32) {
 
 impl CpuGgufBackend {
     /// `(mixed [t_n * n_embd], inject [t_n * hc])` of one hyper-connection mixer over `x [t_n][hc * n_embd]`.
-    fn q4_hc_mix(&self, accel: &dyn ComputeAccel, w: &Hc, hc: usize, x: &[f32], t_n: usize) -> Result<(Vec<f32>, Vec<f32>)> {
+    fn q4_hc_mix(
+        &self,
+        accel: &dyn ComputeAccel,
+        w: &Hc,
+        hc: usize,
+        x: &[f32],
+        t_n: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let n = self.cfg.hidden;
         let eps = self.cfg.eps;
         let mut xn = vec![0.0f32; t_n * hc * n];
@@ -776,17 +804,25 @@ impl CpuGgufBackend {
         for (ti, rs) in rows.iter().enumerate() {
             for (h, &r) in rs.iter().enumerate() {
                 let o = (ti * pc.n_heads() + h) * pc.head_dim;
-                let src = data.get(r * row_bytes..(r + 1) * row_bytes).with_context(|| format!("PLE row {r} out of range"))?;
+                let src = data
+                    .get(r * row_bytes..(r + 1) * row_bytes)
+                    .with_context(|| format!("PLE row {r} out of range"))?;
                 dequant_gguf_row(t.ty, src, &mut out[o..o + pc.head_dim])?;
             }
         }
         Ok(out)
     }
 
-    pub(crate) fn forward_qwen4(&mut self, it: &ForwardItem, accel: &dyn ComputeAccel, all_logits: bool) -> Result<ForwardOut> {
+    pub(crate) fn forward_qwen4(
+        &mut self,
+        it: &ForwardItem,
+        accel: &dyn ComputeAccel,
+        all_logits: bool,
+    ) -> Result<ForwardOut> {
         let mut q = self.qwen4.take().context("missing Qwen4Model")?;
         let n_layers = q.layers.len();
-        let mut cache = self.kv_caches.remove(&it.seq).unwrap_or_else(|| SeqState::new(n_layers, &self.initial_recurrent));
+        let mut cache =
+            self.kv_caches.remove(&it.seq).unwrap_or_else(|| SeqState::new(n_layers, &self.initial_recurrent));
         let r = self.qwen4_forward_inner(&mut q, &mut cache, it, accel, all_logits);
         self.kv_caches.insert(it.seq, cache);
         self.qwen4 = Some(q);

@@ -113,6 +113,7 @@ pub(crate) fn build_synthetic_qwen4_gguf(tag: &str, bf16: bool) -> std::path::Pa
     b = w(b, "output_hc_down.weight", &[hc_dim as u64, LR as u64]);
     b = w(b, "output_hc_up.weight", &[LR as u64, hc_dim as u64]);
     b = w(b, "per_layer_token_embd.weight", &[PLE_HEAD_DIM as u64, ple_rows as u64]);
+    #[allow(clippy::needless_range_loop)]
     for l in 0..N_LAYERS {
         let p = format!("blk.{l}");
         for hcn in ["attn", "ffn"] {
@@ -162,7 +163,12 @@ pub(crate) fn build_synthetic_qwen4_gguf(tag: &str, bf16: bool) -> std::path::Pa
             b = w(b, &format!("{p}.ffn_{n}_shexp.weight"), &[HIDDEN as u64, FF as u64]);
         }
         b = w(b, &format!("{p}.ffn_down_shexp.weight"), &[FF as u64, HIDDEN as u64]);
-        b = b.tensor(&format!("{p}.ffn_gate_inp_shexp.weight"), &[HIDDEN as u64], GgmlType::F32, f32_bytes(&pat(HIDDEN, 7.0)));
+        b = b.tensor(
+            &format!("{p}.ffn_gate_inp_shexp.weight"),
+            &[HIDDEN as u64],
+            GgmlType::F32,
+            f32_bytes(&pat(HIDDEN, 7.0)),
+        );
     }
     // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
     let dir = std::env::temp_dir().join(format!("tllm-wgpu-qwen4-{tag}-{}", crate::test_uid()));

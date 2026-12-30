@@ -21,12 +21,12 @@ mod dory2;
 #[cfg(test)]
 pub(crate) mod dory2_test;
 mod inkling2;
-mod qwen4;
-#[cfg(test)]
-pub(crate) mod qwen4_test;
 pub(crate) mod nemotron_h;
 #[cfg(test)]
 pub(crate) mod nemotron_h_test;
+mod qwen4;
+#[cfg(test)]
+pub(crate) mod qwen4_test;
 pub(crate) use decode_api::{DecodeDesc, DecodeFfn, DecodeLayer, DecodeMixer};
 pub(crate) use dory2::Dory2Model;
 #[doc(hidden)]
@@ -326,9 +326,14 @@ pub fn plan_tiered_placement(
             && (bytes <= max_single_gpu_buffer || chunkable)
             && crate::shaders::has_wgsl_matvec(ty)
             && prio <= 2; // Keep token embeddings in RAM/mmap unless small; hot matmuls get VRAM first.
+                          // The Qwen4 n-gram PLE table (20+ GB, one row gathered per token) is never copied into RAM.
+        let row_gather_only = name.contains("per_layer_token_embd") && budget.allow_mmap_stream;
         let tier = if gpu_eligible && vram_used.saturating_add(bytes) <= budget.vram_bytes {
             vram_used += bytes;
             Tier::GpuVram
+        } else if row_gather_only {
+            mmap_bytes += bytes;
+            Tier::MmapStream
         } else if ram_used.saturating_add(bytes) <= budget.ram_bytes {
             ram_used += bytes;
             Tier::HostRam
@@ -1338,7 +1343,9 @@ impl CpuGgufBackend {
             qwen4_model = Some(m);
         }
 
-        for i in 0..if inkling2_model.is_some() || dory2_model.is_some() || qwen4_model.is_some() { 0 } else { cfg.n_layers } {
+        for i in
+            0..if inkling2_model.is_some() || dory2_model.is_some() || qwen4_model.is_some() { 0 } else { cfg.n_layers }
+        {
             if cfg.family == Family::NemotronH {
                 let (layer, kv_dim, rec, snap) = nemotron_h::load_layer(&gguf, &cfg, &plan, i, &mut next_bank_id)?;
                 has_recurrent |= rec.is_some();
@@ -1620,9 +1627,12 @@ impl CpuGgufBackend {
             };
 
             let (post_ffn_norm_w, post_ffn_norm_b) = match cfg.family {
-                Family::Qwen35 | Family::Lfm2 | Family::Inkling2 | Family::NemotronH | Family::Dory2 | Family::Qwen4 => {
-                    (None, None)
-                }
+                Family::Qwen35
+                | Family::Lfm2
+                | Family::Inkling2
+                | Family::NemotronH
+                | Family::Dory2
+                | Family::Qwen4 => (None, None),
                 Family::MuseGlimmer | Family::Ripple | Family::Generic => {
                     let w = load_opt_f32_vec(&gguf, &format!("{p}.post_ffw_norm.weight"))?
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.ffn_post_norm.weight"))?)
