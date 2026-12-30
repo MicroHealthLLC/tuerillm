@@ -97,6 +97,8 @@ pub struct GroupedMoe {
     /// 32-pair dynamic-shared-memory variants for prefill-sized expert batches.
     frag_up4: Option<CudaFunction>,
     frag_down4: Option<CudaFunction>,
+    frag_up8: Option<CudaFunction>,
+    frag_down8: Option<CudaFunction>,
     n_sm: u32,
     scratch: Mutex<Option<PrefillScratch>>,
 }
@@ -128,6 +130,29 @@ fn frag4_attr(f: CudaFunction) -> Option<CudaFunction> {
 /// Dynamic shared memory of the 32-pair variants.
 fn frag_smem4(k: u32) -> usize {
     32 * (k as usize + 16) + 32 * (k as usize / 32) * 4
+}
+
+/// CTAs along the pair-chunk axis: chunks of one expert run concurrently so they share the weight
+/// tile through L2 (decode-sized batches keep one CTA that loops).
+fn frag_chunk_ctas(n_pairs: u32, exp_cnt: u32, big: bool, chunk: u32) -> u32 {
+    if !big {
+        return 1;
+    }
+    let avg_chunks = (n_pairs / exp_cnt.max(1)).div_ceil(chunk);
+    if let Some(g) = std::env::var("TLLM_NH_PF_GX").ok().and_then(|v| v.parse::<u32>().ok()) {
+        return g;
+    }
+    (2 * avg_chunks).clamp(1, 16)
+}
+
+/// Dynamic shared memory of the 64-pair sliced-K prefill kernels (two stage buffers).
+const PF_SMEM: u32 = 2 * (64 * (8 * 32 + 16) + 64 * 9 * 8);
+
+/// Average pairs per expert from which the 64-pair prefill kernels beat the 32-pair ones
+/// (`TLLM_NH_PF_MIN`; `0` selects them never).
+fn pf_min() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_NH_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(40))
 }
 
 fn frag_smem(k: u32) -> usize {
@@ -233,6 +258,8 @@ impl GroupedMoe {
             frag_down: m80.as_ref().and_then(|m| m.load_function("nemh_moe_down_f32").ok()),
             frag_up4: m80.as_ref().and_then(|m| m.load_function("nemh_moe_up4_f32").ok()).and_then(frag4_attr),
             frag_down4: m80.as_ref().and_then(|m| m.load_function("nemh_moe_down4_f32").ok()).and_then(frag4_attr),
+            frag_up8: m80.as_ref().and_then(|m| m.load_function("nemh_moe_up8_f32").ok()),
+            frag_down8: m80.as_ref().and_then(|m| m.load_function("nemh_moe_down8_f32").ok()),
             n_sm,
             scratch: Mutex::new(None),
         })
@@ -344,7 +371,7 @@ impl GroupedMoe {
         stages: u32,
     ) -> Result<()> {
         if t_n > MAX_TOKENS {
-            return self.forward_prefill(stream, out, z, top_ids, top_w, up_ptrs, gate_ptrs, down_ptrs, shape, t_n);
+            return self.forward_prefill_stages(stream, out, z, top_ids, top_w, up_ptrs, gate_ptrs, down_ptrs, shape, t_n, stages);
         }
         anyhow::ensure!(
             Self::supports(shape, gate_ptrs.is_some(), t_n),
@@ -401,6 +428,25 @@ impl GroupedMoe {
         down_ptrs: &CudaSlice<u64>,
         shape: &MoeShape,
         t_n: usize,
+    ) -> Result<()> {
+        self.forward_prefill_stages(stream, out, z, top_ids, top_w, up_ptrs, gate_ptrs, down_ptrs, shape, t_n, 3)
+    }
+
+    /// [`Self::forward_prefill`] stopping after `stages` launches per slice (bench hook).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_stages(
+        &self,
+        stream: &Arc<CudaStream>,
+        out: &mut CudaSlice<f32>,
+        z: &CudaSlice<f32>,
+        top_ids: &CudaSlice<u32>,
+        top_w: &CudaSlice<f32>,
+        up_ptrs: &CudaSlice<u64>,
+        gate_ptrs: Option<&CudaSlice<u64>>,
+        down_ptrs: &CudaSlice<u64>,
+        shape: &MoeShape,
+        t_n: usize,
+        stages: u32,
     ) -> Result<()> {
         anyhow::ensure!(
             Self::supports(shape, gate_ptrs.is_some(), 1),
@@ -481,8 +527,12 @@ impl GroupedMoe {
                     .arg(&shape.exp_cnt);
                 unsafe { lb.launch(cfg) }?;
             }
-            self.launch_up(st, &p, shape, n_pairs)?;
-            self.launch_down(st, &p, shape, n_pairs)?;
+            if stages >= 2 {
+                self.launch_up(st, &p, shape, n_pairs)?;
+            }
+            if stages >= 3 {
+                self.launch_down(st, &p, shape, n_pairs)?;
+            }
             t0 += cnt;
         }
         Ok(())
@@ -520,7 +570,7 @@ impl GroupedMoe {
         let rows_y = n_pairs.min(shape.exp_cnt).max(1);
         if shape.frag {
             let cfg = LaunchConfig {
-                grid_dim: ((shape.n_ff / 32).div_ceil(4), rows_y, 1),
+                grid_dim: (1, rows_y, (shape.n_ff / 32).div_ceil(4)),
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };
@@ -529,7 +579,18 @@ impl GroupedMoe {
                 && frag_smem4(shape.n_in) <= 99_000;
             let (f, smem) =
                 if big { (self.frag_up4.as_ref(), frag_smem4(shape.n_in) as u32) } else { (self.frag_up.as_ref(), 0) };
-            let cfg = LaunchConfig { shared_mem_bytes: smem, ..cfg };
+            let pf = pf_min() > 0 && (shape.n_in / 32) % 2 == 0 && n_pairs / shape.exp_cnt.max(1) >= pf_min() && self.frag_up8.is_some();
+            let (f, smem) = if pf { (self.frag_up8.as_ref(), PF_SMEM) } else { (f, smem) };
+            let big = big || pf;
+            let cfg = LaunchConfig {
+                shared_mem_bytes: smem,
+                grid_dim: (
+                    frag_chunk_ctas(n_pairs, shape.exp_cnt, big, if pf { 64 } else { 32 }),
+                    cfg.grid_dim.1,
+                    cfg.grid_dim.2,
+                ),
+                ..cfg
+            };
             let mut lb = st.launch_builder(f.context("fragment MoE kernels need the sm_80 PTX")?);
             lb.arg(&p.inter_act)
                 .arg(&p.z_act)
@@ -573,7 +634,7 @@ impl GroupedMoe {
         let rows_y = n_pairs.min(shape.exp_cnt).max(1);
         if shape.frag {
             let cfg = LaunchConfig {
-                grid_dim: ((shape.n_in / 32).div_ceil(4), rows_y, 1),
+                grid_dim: (1, rows_y, (shape.n_in / 32).div_ceil(4)),
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };
@@ -585,7 +646,18 @@ impl GroupedMoe {
             } else {
                 (self.frag_down.as_ref(), 0)
             };
-            let cfg = LaunchConfig { shared_mem_bytes: smem, ..cfg };
+            let pf = pf_min() > 0 && (shape.n_ff / 32) % 2 == 0 && n_pairs / shape.exp_cnt.max(1) >= pf_min() && self.frag_down8.is_some();
+            let (f, smem) = if pf { (self.frag_down8.as_ref(), PF_SMEM) } else { (f, smem) };
+            let big = big || pf;
+            let cfg = LaunchConfig {
+                shared_mem_bytes: smem,
+                grid_dim: (
+                    frag_chunk_ctas(n_pairs, shape.exp_cnt, big, if pf { 64 } else { 32 }),
+                    cfg.grid_dim.1,
+                    cfg.grid_dim.2,
+                ),
+                ..cfg
+            };
             let mut lb = st.launch_builder(f.context("fragment MoE kernels need the sm_80 PTX")?);
             lb.arg(&p.out)
                 .arg(&p.inter_act)
@@ -911,7 +983,15 @@ mod tests {
             let mut p = Vec::new();
             let mut pf = Vec::new();
             let fragged = if ty == GgmlType::Q8_0 { repack_q8_frag(&blob, rows, cols) } else { Vec::new() };
-            for _ in 0..n_exp {
+            let share = std::env::var("BENCH_SHARE").is_ok();
+            for e in 0..n_exp {
+                if share && e > 0 {
+                    p.push(p[0]);
+                    if !fragged.is_empty() {
+                        pf.push(pf[0]);
+                    }
+                    continue;
+                }
                 let b = s.clone_htod(&blob)?;
                 p.push(b.device_ptr(&s).0);
                 keep.push(b);
@@ -942,8 +1022,18 @@ mod tests {
         };
         let mut shape_f = shape;
         shape_f.frag = ty == GgmlType::Q8_0;
+        for (n, f) in [("up8", &gm.frag_up8), ("down8", &gm.frag_down8), ("up4", &gm.frag_up4)] {
+            if let Some(f) = f {
+                eprintln!(
+                    "{n}: regs {:?} local {:?} occ {:?}",
+                    f.num_regs(),
+                    f.local_size_bytes(),
+                    f.occupancy_max_active_blocks_per_multiprocessor(128, PF_SMEM as usize, None)
+                );
+            }
+        }
         let pool: usize = std::env::var("BENCH_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(n_exp);
-        for &t_n in &[1usize, 2, 4, 8, 16, 32, 64] {
+        for &t_n in &[1usize, 2, 4, 8, 16, 32, 64, 128, 256, 512, 2048, 4096] {
             let mut ids = Vec::new();
             for _ in 0..t_n {
                 let mut picked: Vec<u32> = Vec::new();
@@ -1046,6 +1136,11 @@ mod tests {
                     touched as f64 * (up_b + down_b) as f64 / (ms * 1e-3) / 1e9
                 );
             }
+            if ty == GgmlType::Q8_0 && t_n > 64 {
+                let (f1, f2, f3) = (time(1, true)?, time(2, true)?, time(3, true)?);
+                eprintln!("t_n {t_n} (prefill) frag: prep+align {f1:.3} up {:.3} down {:.3} total {f3:.3} ms", f2 - f1, f3 - f2);
+                continue;
+            }
             if ty == GgmlType::Q8_0 {
                 let (f1, f2, f3) = (time(1, true)?, time(2, true)?, time(3, true)?);
                 let g = |bytes: usize, ms: f64| bytes as f64 / (ms * 1e-3) / 1e9;
@@ -1115,7 +1210,7 @@ mod tests {
             clamp: 0.0,
             frag: false,
         };
-        for &t_n in &[1usize, 3, 9, 33, 64, 150, 700, 2600] {
+        for &t_n in &[1usize, 3, 9, 33, 64, 150, 700, 1200, 2600] {
             let mut ids = Vec::new();
             for _ in 0..t_n {
                 let mut picked: Vec<u32> = Vec::new();

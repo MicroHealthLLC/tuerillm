@@ -33,8 +33,8 @@ const PAD: usize = 16;
 
 macro_rules! unr {
     ($i:ident < $lim:expr => $body:block) => {{
-        const { assert!($lim <= 4) };
-        unr!(@go $i, $lim, $body; 0 1 2 3)
+        const { assert!($lim <= 8) };
+        unr!(@go $i, $lim, $body; 0 1 2 3 4 5 6 7)
     }};
     (@go $i:ident, $lim:expr, $body:block; $($n:literal)*) => {
         { $( { let $i: usize = $n; if $i < $lim $body } )* }
@@ -50,6 +50,25 @@ unsafe fn ldg_v4(addr: usize) -> [u32; 4] {
         options(pure, readonly, nostack),
     );
     [a, b, c, d]
+}
+
+/// Like [`ldg_v4`] but not `pure`: the compiler keeps it where written (software-pipelined prefetch).
+#[inline(always)]
+unsafe fn ldg_v4_pf(addr: usize) -> [u32; 4] {
+    let (a, b, c, d): (u32, u32, u32, u32);
+    core::arch::asm!(
+        "ld.global.nc.v4.u32 {{{a},{b},{c},{d}}}, [{p}];",
+        a = out(reg32) a, b = out(reg32) b, c = out(reg32) c, d = out(reg32) d, p = in(reg64) addr,
+        options(nostack),
+    );
+    [a, b, c, d]
+}
+
+#[inline(always)]
+unsafe fn ldg_u32_pf(addr: usize) -> u32 {
+    let r: u32;
+    core::arch::asm!("ld.global.nc.u32 {r}, [{p}];", r = out(reg32) r, p = in(reg64) addr, options(nostack));
+    r
 }
 
 #[inline(always)]
@@ -120,6 +139,19 @@ fn mma_s8_magic(a: [u32; 4], b: [u32; 2]) -> [f32; 4] {
 }
 
 #[inline(always)]
+fn fma(a: f32, b: f32, c: f32) -> f32 {
+    let r: u32;
+    unsafe {
+        core::arch::asm!(
+            "fma.rn.f32 {r}, {a}, {b}, {c};",
+            r = out(reg32) r, a = in(reg32) a.to_bits(), b = in(reg32) b.to_bits(), c = in(reg32) c.to_bits(),
+            options(pure, nomem, nostack),
+        );
+    }
+    f32::from_bits(r)
+}
+
+#[inline(always)]
 unsafe fn xor_u32(v: u32, off: u32) -> u32 {
     let o: u32;
     core::arch::asm!(
@@ -183,11 +215,76 @@ unsafe fn kb_step<const U: usize, const NT: usize>(
             let da1 = f32::from_bits(lds_u32(sd_base + (((nt * 8 + 2 * q + 1) * nkb + kk) * 4) as u32));
             unr!(t < 2 => {
                 let c = mma_s8_magic(a[j][t], b);
-                acc[nt][t][0] += c[0] * (dw[t][0] * da0);
-                acc[nt][t][1] += c[1] * (dw[t][0] * da1);
-                acc[nt][t][2] += c[2] * (dw[t][1] * da0);
-                acc[nt][t][3] += c[3] * (dw[t][1] * da1);
+                acc[nt][t][0] = fma(c[0], dw[t][0] * da0, acc[nt][t][0]);
+                acc[nt][t][1] = fma(c[1], dw[t][0] * da1, acc[nt][t][1]);
+                acc[nt][t][2] = fma(c[2], dw[t][1] * da0, acc[nt][t][2]);
+                acc[nt][t][3] = fma(c[3], dw[t][1] * da1, acc[nt][t][3]);
             });
+        });
+    });
+}
+
+/// Accumulator epilogue of one pair chunk (see [`body`]).
+#[inline(always)]
+unsafe fn epilogue<const UP: bool, const NT: usize>(
+    acc: &[[[f32; 4]; 2]; NT],
+    dst: *mut u8,
+    plist: *const u32,
+    top_w: *const f32,
+    p0: usize,
+    tc: usize,
+    u: usize,
+    units: usize,
+    top_k: u32,
+    n_rows: u32,
+    clamp: f32,
+    g: usize,
+    q: usize,
+) {
+    unr!(nt < NT => {
+        unr!(cc < 2 => {
+            let slot = nt * 8 + 2 * q + cc;
+            if UP {
+                let v0 = act_sqrelu(acc[nt][0][cc], clamp);
+                let v1 = act_sqrelu(acc[nt][0][2 + cc], clamp);
+                let v2 = act_sqrelu(acc[nt][1][cc], clamp);
+                let v3 = act_sqrelu(acc[nt][1][2 + cc], clamp);
+                let mut amax = fabs(v0).max(fabs(v1)).max(fabs(v2).max(fabs(v3)));
+                amax = amax.max(f32::from_bits(xor_u32(amax.to_bits(), 4)));
+                amax = amax.max(f32::from_bits(xor_u32(amax.to_bits(), 8)));
+                amax = amax.max(f32::from_bits(xor_u32(amax.to_bits(), 16)));
+                let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+                let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                let rq = |v: f32| -> i32 {
+                    let s = v * id;
+                    (if s >= 0.0 { (s + 0.5) as i32 } else { (s - 0.5) as i32 }).clamp(-127, 127)
+                };
+                let (q0, q1, q2, q3) = (rq(v0), rq(v1), rq(v2), rq(v3));
+                let mut sum = q0 + q1 + q2 + q3;
+                sum += xor_u32(sum as u32, 4) as i32;
+                sum += xor_u32(sum as u32, 8) as i32;
+                sum += xor_u32(sum as u32, 16) as i32;
+                if slot < tc {
+                    let pr = *plist.add(p0 + slot) as usize;
+                    let rec = dst.add((pr * units + u) * 40);
+                    if g == 0 {
+                        *(rec as *mut f32) = d;
+                        *(rec.add(4) as *mut i32) = sum;
+                    }
+                    *rec.add(8 + g) = (q0 as i8) as u8;
+                    *rec.add(16 + g) = (q1 as i8) as u8;
+                    *rec.add(24 + g) = (q2 as i8) as u8;
+                    *rec.add(32 + g) = (q3 as i8) as u8;
+                }
+            } else if slot < tc {
+                let pr = *plist.add(p0 + slot) as usize;
+                let wt = *top_w.add(pr);
+                let o = (dst as *mut f32).add((pr / top_k as usize) * n_rows as usize + u * 32 + g);
+                red_add_f32(o, acc[nt][0][cc] * wt);
+                red_add_f32(o.add(8), acc[nt][0][2 + cc] * wt);
+                red_add_f32(o.add(16), acc[nt][1][cc] * wt);
+                red_add_f32(o.add(24), acc[nt][1][2 + cc] * wt);
+            }
         });
     });
 }
@@ -222,7 +319,7 @@ unsafe fn body<const UP: bool, const NT: usize>(
     let kp = k_dim as usize + PAD;
     let sd_base = smem + (ch * kp) as u32;
     let units = (n_rows >> 5) as usize;
-    let u = _block_idx_x() as usize * NW + warp;
+    let u = _block_idx_z() as usize * NW + warp;
     let live = u < units;
     let na = *n_active as usize;
     let gy = _grid_dim_y() as usize;
@@ -233,7 +330,8 @@ unsafe fn body<const UP: bool, const NT: usize>(
         let cnt = *counts.add(le) as usize;
         let w = *w_ptrs.add(le) as usize;
         let plist = if offs.is_null() { pairs.add(le * 64) } else { pairs.add(*offs.add(le) as usize) };
-        let mut p0 = 0usize;
+        let gx = _grid_dim_x() as usize;
+        let mut p0 = _block_idx_x() as usize * ch;
         while p0 < cnt {
             let tc = (cnt - p0).min(ch);
             // Stage the activations of this pair chunk.
@@ -267,61 +365,16 @@ unsafe fn body<const UP: bool, const NT: usize>(
                     kb_step::<1, NT>(wbase, kb, lane, smem, sd_base, kp, nkb, &mut acc);
                     kb += 1;
                 }
-                unr!(nt < NT => {
-                    unr!(cc < 2 => {
-                        let slot = nt * 8 + 2 * q + cc;
-                        if UP {
-                            let v0 = act_sqrelu(acc[nt][0][cc], clamp);
-                            let v1 = act_sqrelu(acc[nt][0][2 + cc], clamp);
-                            let v2 = act_sqrelu(acc[nt][1][cc], clamp);
-                            let v3 = act_sqrelu(acc[nt][1][2 + cc], clamp);
-                            let mut amax = fabs(v0).max(fabs(v1)).max(fabs(v2).max(fabs(v3)));
-                            amax = amax.max(f32::from_bits(xor_u32(amax.to_bits(), 4)));
-                            amax = amax.max(f32::from_bits(xor_u32(amax.to_bits(), 8)));
-                            amax = amax.max(f32::from_bits(xor_u32(amax.to_bits(), 16)));
-                            let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
-                            let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
-                            let rq = |v: f32| -> i32 {
-                                let s = v * id;
-                                (if s >= 0.0 { (s + 0.5) as i32 } else { (s - 0.5) as i32 }).clamp(-127, 127)
-                            };
-                            let (q0, q1, q2, q3) = (rq(v0), rq(v1), rq(v2), rq(v3));
-                            let mut sum = q0 + q1 + q2 + q3;
-                            sum += xor_u32(sum as u32, 4) as i32;
-                            sum += xor_u32(sum as u32, 8) as i32;
-                            sum += xor_u32(sum as u32, 16) as i32;
-                            if slot < tc {
-                                let pr = *plist.add(p0 + slot) as usize;
-                                let rec = dst.add((pr * units + u) * 40);
-                                if g == 0 {
-                                    *(rec as *mut f32) = d;
-                                    *(rec.add(4) as *mut i32) = sum;
-                                }
-                                *rec.add(8 + g) = (q0 as i8) as u8;
-                                *rec.add(16 + g) = (q1 as i8) as u8;
-                                *rec.add(24 + g) = (q2 as i8) as u8;
-                                *rec.add(32 + g) = (q3 as i8) as u8;
-                            }
-                        } else if slot < tc {
-                            let pr = *plist.add(p0 + slot) as usize;
-                            let wt = *top_w.add(pr);
-                            let o = (dst as *mut f32).add((pr / top_k as usize) * n_rows as usize + u * 32 + g);
-                            red_add_f32(o, acc[nt][0][cc] * wt);
-                            red_add_f32(o.add(8), acc[nt][0][2 + cc] * wt);
-                            red_add_f32(o.add(16), acc[nt][1][cc] * wt);
-                            red_add_f32(o.add(24), acc[nt][1][2 + cc] * wt);
-                        }
-                    });
-                });
+                epilogue::<UP, NT>(&acc, dst, plist, top_w, p0, tc, u, units, top_k, n_rows, clamp, g, q);
             }
             _syncthreads();
-            p0 += ch;
+            p0 += gx * ch;
         }
     }
 }
 
 /// Up projection + squared ReLU + `ActQ8` quantization of the intermediate.
-/// `block = (128, 1, 1)`, `grid = (ceil(n_ff / 128), rows_y, 1)`.
+/// `block = (128, 1, 1)`, `grid = (pair-chunk CTAs, rows_y, ceil(n_ff / 128))`.
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn nemh_moe_up_f32(
     inter_act: *mut u8,
@@ -362,7 +415,7 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_up_f32(
 }
 
 /// Down projection with the routed weight and the per-token sum fused (`red.add`).
-/// `block = (128, 1, 1)`, `grid = (ceil(n_out / 128), rows_y, 1)`.
+/// `block = (128, 1, 1)`, `grid = (pair-chunk CTAs, rows_y, ceil(n_out / 128))`.
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn nemh_moe_down_f32(
     out: *mut f32,
@@ -460,6 +513,269 @@ pub unsafe extern "ptx-kernel" fn nemh_moe_down4_f32(
     let smem: u32;
     core::arch::asm!("mov.u32 {0}, nemh_moe_dyn;", out(reg32) smem);
     body::<false, 4>(
+        smem,
+        out as *mut u8,
+        inter_act,
+        w_ptrs,
+        counts,
+        pairs,
+        offs,
+        top_w,
+        active,
+        n_active,
+        top_k,
+        n_ff,
+        n_out,
+        0.0,
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prefill variant: 64 pairs per weight pass, K streamed in slices of 8 blocks through a double-
+// buffered shared-memory stage (the activation rows no longer have to fit whole), so each weight
+// fragment feeds 8 n-tiles of mma (half the L2 weight traffic of the 32-pair kernels, 2 CTAs / SM).
+// ---------------------------------------------------------------------------------------------
+
+/// Pairs per chunk of the prefill kernels.
+const PF_CH: usize = 64;
+/// K-blocks per staged slice.
+const PF_KB: usize = 8;
+/// Bytes per staged pair row (8 blocks of 32 quants + padding: conflict-free B fragments).
+const PF_QS: usize = PF_KB * 32 + 16;
+/// Records (`{f32 d, i32 sum}` pairs) per staged pair row (odd stride: conflict-free scale reads).
+const PF_DS: usize = PF_KB + 1;
+/// Bytes of one stage buffer.
+const PF_BUF: usize = PF_CH * PF_QS + PF_CH * PF_DS * 8;
+
+#[inline(always)]
+unsafe fn cp_async8(dst: u32, src: usize) {
+    core::arch::asm!("cp.async.ca.shared.global [{d}], [{s}], 8;", d = in(reg32) dst, s = in(reg64) src, options(nostack));
+}
+
+#[inline(always)]
+unsafe fn cp_commit() {
+    core::arch::asm!("cp.async.commit_group;", options(nostack));
+}
+
+#[inline(always)]
+unsafe fn cp_wait_all() {
+    core::arch::asm!("cp.async.wait_all;", options(nostack));
+}
+
+/// One K-block of weight fragments of a warp's 32-row unit (registers).
+#[derive(Clone, Copy)]
+struct Af {
+    a: [[u32; 4]; 2],
+    sc: [u32; 2],
+}
+
+#[inline(always)]
+unsafe fn load_af(wbase: usize, kb: usize, lane: usize) -> Af {
+    let rec = wbase + kb * 1088;
+    let g = lane >> 2;
+    Af {
+        a: [ldg_v4_pf(rec + lane * 16), ldg_v4_pf(rec + 512 + lane * 16)],
+        sc: [ldg_u32_pf(rec + 1024 + g * 4), ldg_u32_pf(rec + 1056 + g * 4)],
+    }
+}
+
+/// mma chain of one K-block: `kl` = block index inside the staged slice at `cur`.
+#[inline(always)]
+unsafe fn compute_kb(af: &Af, kl: usize, lane: usize, bq: u32, bd: u32, acc: &mut [[[f32; 4]; 2]; 8]) {
+    let g = lane >> 2;
+    let q = lane & 3;
+    let dw = [
+        [f16_lo(af.sc[0]), f16_lo(af.sc[0] >> 16)],
+        [f16_lo(af.sc[1]), f16_lo(af.sc[1] >> 16)],
+    ];
+    unr!(nt < 8 => {
+        let ba = bq + ((nt * 8 + g) * PF_QS + kl * 32 + 4 * q) as u32;
+        let b = [lds_u32(ba), lds_u32(ba + 16)];
+        let da0 = f32::from_bits(lds_u32(bd + (((nt * 8 + 2 * q) * PF_DS + kl) * 8) as u32));
+        let da1 = f32::from_bits(lds_u32(bd + (((nt * 8 + 2 * q + 1) * PF_DS + kl) * 8) as u32));
+        unr!(t < 2 => {
+            let c = mma_s8_magic(af.a[t], b);
+            acc[nt][t][0] = fma(c[0], dw[t][0] * da0, acc[nt][t][0]);
+            acc[nt][t][1] = fma(c[1], dw[t][0] * da1, acc[nt][t][1]);
+            acc[nt][t][2] = fma(c[2], dw[t][1] * da0, acc[nt][t][2]);
+            acc[nt][t][3] = fma(c[3], dw[t][1] * da1, acc[nt][t][3]);
+        });
+    });
+}
+
+/// Asynchronous global-to-shared copy of slice `s` of the staged activations into `buf`.
+#[inline(always)]
+unsafe fn pf_copy(
+    buf: u32,
+    src: *const u8,
+    plist: *const u32,
+    p0: usize,
+    tc: usize,
+    s: usize,
+    nkb: usize,
+    tid: usize,
+    top_k: usize,
+    up: bool,
+) {
+    let nk = (nkb - s * PF_KB).min(PF_KB);
+    unr!(i < 4 => {
+        let it = tid + i * 128;
+        let j = it >> 3;
+        let kl = it & 7;
+        if j < tc && kl < nk {
+            let pr = *plist.add(p0 + j) as usize;
+            let row = if up { pr / top_k } else { pr };
+            let rec = src.add((row * nkb + s * PF_KB + kl) * 40) as usize;
+            let qa = buf + (j * PF_QS + kl * 32) as u32;
+            cp_async8(buf + (PF_CH * PF_QS + (j * PF_DS + kl) * 8) as u32, rec);
+            unr!(w < 4 => {
+                cp_async8(qa + (w * 8) as u32, rec + 8 + w * 8);
+            });
+        }
+    });
+}
+
+#[inline(always)]
+unsafe fn body_pf<const UP: bool>(
+    smem: u32,
+    dst: *mut u8,
+    src: *const u8,
+    w_ptrs: *const u64,
+    counts: *const u32,
+    pairs: *const u32,
+    offs: *const u32,
+    top_w: *const f32,
+    active: *const u32,
+    n_active: *const u32,
+    top_k: u32,
+    k_dim: u32,
+    n_rows: u32,
+    clamp: f32,
+) {
+    let tid = _thread_idx_x() as usize;
+    let warp = tid >> 5;
+    let lane = tid & 31;
+    let g = lane >> 2;
+    let q = lane & 3;
+    let nkb = (k_dim >> 5) as usize; // even (host-checked)
+    let nsl = nkb.div_ceil(PF_KB);
+    let units = (n_rows >> 5) as usize;
+    let u = _block_idx_z() as usize * NW + warp;
+    let live = u < units;
+    let na = *n_active as usize;
+    let gy = _grid_dim_y() as usize;
+    let gx = _grid_dim_x() as usize;
+    let mut yi = _block_idx_y() as usize;
+    while yi < na {
+        let le = *active.add(yi) as usize;
+        yi += gy;
+        let cnt = *counts.add(le) as usize;
+        let w = *w_ptrs.add(le) as usize;
+        let plist = if offs.is_null() { pairs.add(le * 64) } else { pairs.add(*offs.add(le) as usize) };
+        let mut p0 = _block_idx_x() as usize * PF_CH;
+        while p0 < cnt {
+            let tc = (cnt - p0).min(PF_CH);
+            let wbase = w + u * nkb * 1088;
+            let mut acc = [[[0.0f32; 4]; 2]; 8];
+            pf_copy(smem, src, plist, p0, tc, 0, nkb, tid, top_k as usize, UP);
+            cp_commit();
+            let mut cur = [Af { a: [[0; 4]; 2], sc: [0; 2] }; 2];
+            if live {
+                cur = [load_af(wbase, 0, lane), load_af(wbase, 1, lane)];
+            }
+            let mut s = 0usize;
+            while s < nsl {
+                let bufc = smem + (s & 1) as u32 * PF_BUF as u32;
+                cp_wait_all();
+                _syncthreads();
+                if s + 1 < nsl {
+                    let bufn = smem + ((s + 1) & 1) as u32 * PF_BUF as u32;
+                    pf_copy(bufn, src, plist, p0, tc, s + 1, nkb, tid, top_k as usize, UP);
+                    cp_commit();
+                }
+                if live {
+                    let nk = (nkb - s * PF_KB).min(PF_KB);
+                    let bd = bufc + (PF_CH * PF_QS) as u32;
+                    let mut kl = 0usize;
+                    while kl < nk {
+                        let kbg = s * PF_KB + kl;
+                        let nx = if kbg + 2 < nkb {
+                            [load_af(wbase, kbg + 2, lane), load_af(wbase, kbg + 3, lane)]
+                        } else {
+                            cur
+                        };
+                        compute_kb(&cur[0], kl, lane, bufc, bd, &mut acc);
+                        compute_kb(&cur[1], kl + 1, lane, bufc, bd, &mut acc);
+                        cur = nx;
+                        kl += 2;
+                    }
+                }
+                s += 1;
+            }
+            _syncthreads();
+            if live {
+                epilogue::<UP, 8>(&acc, dst, plist, top_w, p0, tc, u, units, top_k, n_rows, clamp, g, q);
+            }
+            p0 += gx * PF_CH;
+        }
+    }
+}
+
+/// [`nemh_moe_up_f32`] with 64 pairs per weight pass and sliced K (dynamic shared memory [`PF_SMEM`]).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nemh_moe_up8_f32(
+    inter_act: *mut u8,
+    z_act: *const u8,
+    w_ptrs: *const u64,
+    counts: *const u32,
+    pairs: *const u32,
+    offs: *const u32,
+    active: *const u32,
+    n_active: *const u32,
+    top_k: u32,
+    n_in: u32,
+    n_ff: u32,
+    clamp: f32,
+) {
+    let smem: u32;
+    core::arch::asm!("mov.u32 {0}, nemh_moe_dyn;", out(reg32) smem);
+    body_pf::<true>(
+        smem,
+        inter_act,
+        z_act,
+        w_ptrs,
+        counts,
+        pairs,
+        offs,
+        core::ptr::null(),
+        active,
+        n_active,
+        top_k,
+        n_in,
+        n_ff,
+        clamp,
+    );
+}
+
+/// [`nemh_moe_down_f32`] with 64 pairs per weight pass and sliced K.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nemh_moe_down8_f32(
+    out: *mut f32,
+    inter_act: *const u8,
+    w_ptrs: *const u64,
+    counts: *const u32,
+    pairs: *const u32,
+    offs: *const u32,
+    top_w: *const f32,
+    active: *const u32,
+    n_active: *const u32,
+    top_k: u32,
+    n_ff: u32,
+    n_out: u32,
+) {
+    let smem: u32;
+    core::arch::asm!("mov.u32 {0}, nemh_moe_dyn;", out(reg32) smem);
+    body_pf::<false>(
         smem,
         out as *mut u8,
         inter_act,

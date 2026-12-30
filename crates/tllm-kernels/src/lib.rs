@@ -77,6 +77,9 @@ mod kernels {
     /// Nemotron-H fragment-ordered Q8_0 grouped MoE experts on int8 tensor cores (`nemh_moe_up_f32`, `nemh_moe_down_f32`).
     #[cfg(feature = "mma")]
     mod nemh_moe;
+    /// Nemotron-H tensor-core SSD chunk-state / chunk-scan kernels (`nemh_ssd_state_tc`, `nemh_ssd_scan_tc`).
+    #[cfg(feature = "mma")]
+    mod nemh_ssd;
 
     /// Fused BF16 1-stage & 2-stage PCIe all-reduce, row deinterleavers, `[gate; up]` split+act,
     /// `argmax_rows_val_f32`, and on-GPU Gumbel-Max sampling.

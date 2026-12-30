@@ -309,7 +309,20 @@ pub struct NhKernels {
     chunk_state: CudaFunction,
     chunk_combine: CudaFunction,
     chunk_scan: CudaFunction,
+    /// Tensor-core SSD chunk kernels (sm_80+ PTX; `head_dim = 64`, `n_state = 128`, chunks of <= 64 tokens).
+    ssd_state: Option<CudaFunction>,
+    ssd_scan: Option<CudaFunction>,
     gate_norm: CudaFunction,
+}
+
+/// Dynamic shared memory of `nemh_ssd_state_tc` / `nemh_ssd_scan_tc`.
+const SSD_STATE_SMEM: u32 = (64 * 72 + 64 * 136 + 3 * 64 + 1) * 4;
+const SSD_SCAN_SMEM: u32 = (64 * 132 * 2 + 64 * 72 + 3 * 64 + 1) * 4;
+
+/// `TLLM_NH_SSD=scalar` keeps the scalar chunk kernels.
+fn nh_ssd_tc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("TLLM_NH_SSD").is_ok_and(|v| v == "scalar"))
 }
 
 /// Tokens per SSD chunk of long rows (`TLLM_NH_CHUNK`, default 64) and the row length above which the
@@ -324,6 +337,11 @@ fn seq_ssm_max() -> usize {
     *C.get_or_init(|| std::env::var("TLLM_NH_SEQ_SSM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(32))
 }
 
+fn ssd_attr(f: CudaFunction, bytes: u32) -> Option<CudaFunction> {
+    f.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as i32).ok()?;
+    Some(f)
+}
+
 impl NhKernels {
     pub fn load(s: &Arc<CudaStream>) -> Result<Self> {
         let module = s.context().load_module(Ptx::from_src(KERNELS_PTX)).context("JIT-load common-ops PTX")?;
@@ -335,6 +353,11 @@ impl NhKernels {
                 )
             })
         };
+        let m80 = if s.context().compute_capability().map(|c| c.0).unwrap_or(0) >= 8 {
+            s.context().load_module(Ptx::from_src(crate::ptx::KERNELS_PTX_SM80)).ok()
+        } else {
+            None
+        };
         Ok(Self {
             s: s.clone(),
             conv: f("nemh_conv_silu_f32")?,
@@ -343,6 +366,8 @@ impl NhKernels {
             chunk_state: f("nemh_ssm_chunk_state_f32")?,
             chunk_combine: f("nemh_ssm_chunk_combine_f32")?,
             chunk_scan: f("nemh_ssm_chunk_scan_f32")?,
+            ssd_state: m80.as_ref().and_then(|m| m.load_function("nemh_ssd_state_tc").ok()).and_then(|f| ssd_attr(f, SSD_STATE_SMEM)),
+            ssd_scan: m80.as_ref().and_then(|m| m.load_function("nemh_ssd_scan_tc").ok()).and_then(|f| ssd_attr(f, SSD_SCAN_SMEM)),
             gate_norm: f("nemh_gate_norm_f32")?,
         })
     }
@@ -1187,13 +1212,28 @@ impl NemotronHBackend {
                 let mut db = self.ssd_d.borrow_mut();
                 let nc = b.n_chunks as u32;
                 let per_head = (c.m_head_dim * c.n_state) as u32;
+                let tc = nh_ssd_tc()
+                    && c.m_head_dim == 64
+                    && c.n_state == 128
+                    && nh_chunk() <= 64
+                    && self.nk.ssd_state.is_some()
+                    && self.nk.ssd_scan.is_some();
                 // 1. per-chunk final state from a zero initial state (+ chunk decay)
-                let mut lb = s.launch_builder(&self.nk.chunk_state);
-                lb.arg(&mut *sb).arg(&mut *db).arg(&xbc).arg(&proj).arg(&w.dt_bias).arg(&w.a);
-                lb.arg(&b.chunk_row0).arg(&b.chunk_len);
-                lb.arg(&hu).arg(&hdu).arg(&nsu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
-                let cfg = LaunchConfig { grid_dim: (hu, nc, 1), block_dim: block, shared_mem_bytes: 0 };
-                unsafe { lb.launch(cfg) }?;
+                if let (true, Some(f)) = (tc, self.nk.ssd_state.as_ref()) {
+                    let mut lb = s.launch_builder(f);
+                    lb.arg(&mut *sb).arg(&mut *db).arg(&xbc).arg(&proj).arg(&w.dt_bias).arg(&w.a);
+                    lb.arg(&b.chunk_row0).arg(&b.chunk_len);
+                    lb.arg(&hu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
+                    let cfg = LaunchConfig { grid_dim: (hu, nc, 1), block_dim: (256, 1, 1), shared_mem_bytes: SSD_STATE_SMEM };
+                    unsafe { lb.launch(cfg) }?;
+                } else {
+                    let mut lb = s.launch_builder(&self.nk.chunk_state);
+                    lb.arg(&mut *sb).arg(&mut *db).arg(&xbc).arg(&proj).arg(&w.dt_bias).arg(&w.a);
+                    lb.arg(&b.chunk_row0).arg(&b.chunk_len);
+                    lb.arg(&hu).arg(&hdu).arg(&nsu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
+                    let cfg = LaunchConfig { grid_dim: (hu, nc, 1), block_dim: block, shared_mem_bytes: 0 };
+                    unsafe { lb.launch(cfg) }?;
+                }
                 // 2. carry the state across the chunks of every item (updates the item states)
                 let mut lb = s.launch_builder(&self.nk.chunk_combine);
                 lb.arg(&mut *sb).arg(&*db).arg(&ssm_ptrs).arg(&b.item_first_chunk).arg(&b.item_n_chunks);
@@ -1205,12 +1245,21 @@ impl NemotronHBackend {
                 };
                 unsafe { lb.launch(cfg) }?;
                 // 3. per-chunk outputs from the carried-in state
-                let mut lb = s.launch_builder(&self.nk.chunk_scan);
-                lb.arg(&mut y).arg(&xbc).arg(&proj).arg(&w.dt_bias).arg(&w.a).arg(&w.d).arg(&*sb);
-                lb.arg(&b.chunk_row0).arg(&b.chunk_len);
-                lb.arg(&hu).arg(&hdu).arg(&nsu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
-                let cfg = LaunchConfig { grid_dim: (hu, nc, 1), block_dim: block, shared_mem_bytes: 0 };
-                unsafe { lb.launch(cfg) }?;
+                if let (true, Some(f)) = (tc, self.nk.ssd_scan.as_ref()) {
+                    let mut lb = s.launch_builder(f);
+                    lb.arg(&mut y).arg(&xbc).arg(&proj).arg(&w.dt_bias).arg(&w.a).arg(&w.d).arg(&*sb);
+                    lb.arg(&b.chunk_row0).arg(&b.chunk_len);
+                    lb.arg(&hu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
+                    let cfg = LaunchConfig { grid_dim: (hu, nc, 1), block_dim: (256, 1, 1), shared_mem_bytes: SSD_SCAN_SMEM };
+                    unsafe { lb.launch(cfg) }?;
+                } else {
+                    let mut lb = s.launch_builder(&self.nk.chunk_scan);
+                    lb.arg(&mut y).arg(&xbc).arg(&proj).arg(&w.dt_bias).arg(&w.a).arg(&w.d).arg(&*sb);
+                    lb.arg(&b.chunk_row0).arg(&b.chunk_len);
+                    lb.arg(&hu).arg(&hdu).arg(&nsu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
+                    let cfg = LaunchConfig { grid_dim: (hu, nc, 1), block_dim: block, shared_mem_bytes: 0 };
+                    unsafe { lb.launch(cfg) }?;
+                }
             }
         }
         self.lap("ssm");
@@ -2077,6 +2126,93 @@ impl NemotronHBackend {
 mod tests {
     use super::*;
     use tllm_core::nemotron_h_ref::{build_synthetic_nemotron_h_gguf, NemotronHRef};
+
+    /// Tensor-core SSD chunk kernels vs the scalar chunk kernels on random data (head_dim 64, n_state 128).
+    #[test]
+    fn ssd_tc_matches_scalar() -> Result<()> {
+        if !crate::driver_present() {
+            eprintln!("skip ssd_tc_matches_scalar: no NVIDIA driver on this host");
+            return Ok(());
+        }
+        let ctx = cudarc::driver::CudaContext::new(0)?;
+        let s = ctx.default_stream();
+        let nk = NhKernels::load(&s)?;
+        let (Some(f_state), Some(f_scan)) = (nk.ssd_state.as_ref(), nk.ssd_scan.as_ref()) else {
+            eprintln!("skip ssd_tc_matches_scalar: no sm_80 kernels");
+            return Ok(());
+        };
+        let (heads, groups, hd, ns) = (8usize, 2usize, 64usize, 128usize);
+        let (di, rows) = (heads * hd, 150usize);
+        let cd = di + 2 * groups * ns;
+        let ps = di + cd + heads;
+        let dt_off = di + cd;
+        let mut st = 0x1234_5678_9abc_def0u64;
+        let mut rnd = move || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((st >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        let xbc: Vec<f32> = (0..rows * cd).map(|_| rnd()).collect();
+        let proj: Vec<f32> = (0..rows * ps).map(|_| rnd() * 2.0).collect();
+        let dt_bias: Vec<f32> = (0..heads).map(|_| rnd() * 0.5 - 1.0).collect();
+        let a: Vec<f32> = (0..heads).map(|h| -(0.2 + h as f32 * 0.3)).collect();
+        let d: Vec<f32> = (0..heads).map(|_| rnd()).collect();
+        let (row0, len): (Vec<u32>, Vec<u32>) = [(0u32, 64u32), (64, 64), (128, 22)].into_iter().unzip();
+        let nc = row0.len();
+        let (xbc_d, proj_d, dtb_d, a_d, d_d) =
+            (s.clone_htod(&xbc)?, s.clone_htod(&proj)?, s.clone_htod(&dt_bias)?, s.clone_htod(&a)?, s.clone_htod(&d)?);
+        let (r0_d, len_d) = (s.clone_htod(&row0)?, s.clone_htod(&len)?);
+        let (hu, hdu, nsu, gu, cdu, pu, dto, diu) =
+            (heads as u32, hd as u32, ns as u32, groups as u32, cd as u32, ps as u32, dt_off as u32, di as u32);
+        let sb_len = nc * heads * hd * ns;
+        let run = |tc: bool| -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+            let mut sb = s.alloc_zeros::<f32>(sb_len)?;
+            let mut db = s.alloc_zeros::<f32>(nc * heads)?;
+            let mut y = s.alloc_zeros::<f32>(rows * di)?;
+            let grid = (hu, nc as u32, 1);
+            let mut lb = s.launch_builder(if tc { f_state } else { &nk.chunk_state });
+            lb.arg(&mut sb).arg(&mut db).arg(&xbc_d).arg(&proj_d).arg(&dtb_d).arg(&a_d).arg(&r0_d).arg(&len_d);
+            if tc {
+                lb.arg(&hu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
+            } else {
+                lb.arg(&hu).arg(&hdu).arg(&nsu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
+            }
+            let cfg = if tc {
+                LaunchConfig { grid_dim: grid, block_dim: (256, 1, 1), shared_mem_bytes: SSD_STATE_SMEM }
+            } else {
+                LaunchConfig { grid_dim: grid, block_dim: (128, 1, 1), shared_mem_bytes: 0 }
+            };
+            unsafe { lb.launch(cfg) }?;
+            let (sb0, db0) = (s.clone_dtoh(&sb)?, s.clone_dtoh(&db)?);
+            // Scan from a fixed (non-zero) carried-in state so both variants see identical inputs.
+            let sin: Vec<f32> = (0..sb_len).map(|i| ((i * 2654435761usize % 1000) as f32 - 500.0) * 1e-3).collect();
+            let sin_d = s.clone_htod(&sin)?;
+            let mut lb = s.launch_builder(if tc { f_scan } else { &nk.chunk_scan });
+            lb.arg(&mut y).arg(&xbc_d).arg(&proj_d).arg(&dtb_d).arg(&a_d).arg(&d_d).arg(&sin_d).arg(&r0_d).arg(&len_d);
+            if tc {
+                lb.arg(&hu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
+            } else {
+                lb.arg(&hu).arg(&hdu).arg(&nsu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
+            }
+            let cfg = if tc {
+                LaunchConfig { grid_dim: grid, block_dim: (256, 1, 1), shared_mem_bytes: SSD_SCAN_SMEM }
+            } else {
+                LaunchConfig { grid_dim: grid, block_dim: (128, 1, 1), shared_mem_bytes: 0 }
+            };
+            unsafe { lb.launch(cfg) }?;
+            Ok((sb0, db0, s.clone_dtoh(&y)?))
+        };
+        let (s_ref, d_ref, y_ref) = run(false)?;
+        let (s_tc, d_tc, y_tc) = run(true)?;
+        let rel = |a: &[f32], b: &[f32]| {
+            let mag = a.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let diff = a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+            diff / mag.max(1e-9)
+        };
+        let (rs, rd, ry) = (rel(&s_ref, &s_tc), rel(&d_ref, &d_tc), rel(&y_ref, &y_tc));
+        eprintln!("ssd tc vs scalar: state {rs:.2e} decay {rd:.2e} y {ry:.2e}");
+        assert!(rs < 5e-3 && rd < 1e-5 && ry < 5e-3, "tensor-core SSD differs: {rs} {rd} {ry}");
+        Ok(())
+    }
 
     fn agree(c: &[f32], g: &[f32], what: &str) {
         assert_eq!(c.len(), g.len(), "{what}: logits length");
