@@ -259,13 +259,12 @@ impl Dory2Model {
     }
 }
 
+/// Physical layers, the Dory2 model, virtual KV widths, virtual initial recurrent states and snapshot bytes.
+type Dory2Loaded = (Vec<DesktopLayer>, Dory2Model, Vec<usize>, Vec<Option<LayerRecurrentState>>, usize);
+
 /// Load the 52 physical layers plus the loop machinery. Returns `(layers, model, kv_dims, initial_recurrent, snapshot_bytes)`
 /// with the per-virtual-layer tables sized for the model's native loop count.
-pub(super) fn load(
-    gguf: &Gguf,
-    cfg: &DesktopModelConfig,
-    plan: &TieredPlan,
-) -> Result<(Vec<DesktopLayer>, Dory2Model, Vec<usize>, Vec<Option<LayerRecurrentState>>, usize)> {
+pub(super) fn load(gguf: &Gguf, cfg: &DesktopModelConfig, plan: &TieredPlan) -> Result<Dory2Loaded> {
     let d = cfg.dory.as_ref().context("dory2 metadata missing")?;
     let model = Dory2Model::load(gguf, cfg, plan)?;
     let mut layers = Vec::with_capacity(cfg.n_layers);
@@ -395,6 +394,11 @@ pub(super) fn load(
 }
 
 impl CpuGgufBackend {
+    /// Whether this is a Dory2.0 (looped) model.
+    pub(crate) fn is_dory2(&self) -> bool {
+        self.dory2.is_some()
+    }
+
     /// The engine-wide default loop count: `TLLM_LOOPS` (clamped to `1..=num_loops`) or the model's native count.
     pub(crate) fn dory_default_loops(&self) -> usize {
         let native = self.dory2.as_ref().map_or(1, |m| m.cfg.n_loops);

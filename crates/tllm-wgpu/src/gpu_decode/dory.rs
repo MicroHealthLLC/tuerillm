@@ -258,6 +258,7 @@ impl DoryPipes {
     }
 
     /// `[v | k | q]` gather for `n_tok` tokens (`nv`, `nk`, `nq` floats per token of each part).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn gather(
         &self,
         r: &mut Rec,

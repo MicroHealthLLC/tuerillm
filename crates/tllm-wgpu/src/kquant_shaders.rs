@@ -841,6 +841,39 @@ mod tests {
         }
     }
 
+    /// NVFP4 GEMM at real model widths (Dory2.0: 3072 / 12288 inputs, 21 rows) vs CPU dequant + dot.
+    #[test]
+    fn nvfp4_gemm_real_widths_match_cpu() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let pipes = WgpuComputePipelines::compile_with(&device, false);
+        let mut seed = 0x5eed_0002u64;
+        let ty = GgmlType::NVFP4;
+        for (n_in, n_out, n_rows) in [(3072usize, 96usize, 21usize), (3072, 3072, 21), (12288, 256, 9), (256, 3072, 21)]
+        {
+            let row_bytes = ty.bytes_for(n_in as u64);
+            let mut w = Vec::new();
+            for _ in 0..n_out {
+                w.extend_from_slice(&random_blocks(ty, n_in, &mut seed));
+            }
+            let buf = upload_packed_weight(&device, "nvfp4_real", &w);
+            let x: Vec<f32> = (0..n_rows * n_in).map(|_| rnd(&mut seed) * 2.0).collect();
+            let gpu = pipes.matmul_packed(&device, &queue, ty, &buf, &x, n_in, n_out, n_rows).unwrap();
+            let mut deq = vec![0.0f32; n_in];
+            for o in (0..n_out).step_by(7) {
+                tllm_core::ops::dequant_gguf_row(ty, &w[o * row_bytes..(o + 1) * row_bytes], &mut deq).unwrap();
+                for r in 0..n_rows {
+                    let xr = &x[r * n_in..(r + 1) * n_in];
+                    let cpu: f32 = deq.iter().zip(xr).map(|(a, b)| a * b).sum();
+                    let scale: f32 = deq.iter().zip(xr).map(|(a, b)| (a * b).abs()).sum();
+                    let e = rel_err(gpu[r * n_out + o], cpu, scale);
+                    assert!(e <= 1e-3, "n_in={n_in} n_out={n_out} rows={n_rows} r={r} o={o}: rel={e}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn nvfp4_alignment_gate() {
         assert!(has_wgsl_matvec_for(GgmlType::NVFP4, 2304));

@@ -24,6 +24,9 @@ use crate::metal_mem::{upload_weight, Backing};
 use crate::moe_shaders::{has_wgsl_mul_mat_id, pack_grouped_moe_jobs, MulMatIdParams};
 use crate::shaders::{has_wgsl_matvec_for, tiled_workgroups, ElemParams, SituParams, WgpuComputePipelines};
 
+/// High bit marking the 1-loop draft sequence of a Dory2.0 sequence (see `WgpuBackend::set_loop_draft`).
+const LOOP_DRAFT_SEQ: SeqId = 1 << 62;
+
 pub(crate) struct GpuWeightBuffer {
     pub(crate) ty: GgmlType,
     /// Row-chunks of the weight (one entry unless the tensor exceeds the device's storage-binding
@@ -900,6 +903,8 @@ pub struct WgpuBackend {
     pub(crate) ink_decoder: Option<InklingGpuDecoder>,
     /// Optional desktop speculative drafter (DFlash-2 block diffusion or small draft GGUF).
     pub(crate) drafter: Option<crate::spec::DesktopDrafter>,
+    /// Dory2.0 self-speculation (`loop_draft`): per sequence, how many tokens the 1-loop draft sequence has consumed.
+    pub(crate) loop_draft: Option<HashMap<SeqId, usize>>,
     /// Engine report for `/v1/tuerillm/status` (model file name, bytes actually uploaded to the GPU,
     /// and why the GPU path was reduced, if it was).
     report_key: String,
@@ -1150,18 +1155,22 @@ impl WgpuBackend {
             gpu_note = "no weights fit the GPU budget or have a GPU kernel for their quant type".to_owned();
         }
         let report_key = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-        let me = Self {
+        let mut me = Self {
             adapter,
             accel,
             inner,
             decoder,
             ink_decoder,
             drafter: None,
+            loop_draft: None,
             report_key,
             gpu_bytes,
             gpu_note,
             report_age: 0,
         };
+        if std::env::var("TLLM_LOOP_DRAFT").is_ok_and(|v| v != "0") {
+            me.set_loop_draft(true);
+        }
         me.publish_report();
         tracing::info!(path = %me.path_name(), gpu_gib = me.gpu_bytes as f64 / (1u64 << 30) as f64, "desktop engine path");
         Ok(me)
@@ -1173,6 +1182,80 @@ impl WgpuBackend {
         tracing::info!(kind = d.kind_name(), path = %draft_path.display(), "attached desktop speculative drafter");
         self.drafter = Some(d);
         Ok(())
+    }
+
+    /// Turn Dory2.0 self-speculation (`loop_draft`) on or off: the draft runs the same weights at one loop in its own
+    /// sequence (own KV and recurrent state), proposes up to [`Self::LOOP_DRAFT_TOKENS`] tokens greedily, and the
+    /// engine verifies them at the sequence's full loop count in one batched pass. No effect on other models.
+    /// `TLLM_LOOP_DRAFT=1` enables it at load.
+    pub fn set_loop_draft(&mut self, on: bool) {
+        self.loop_draft = (on && self.inner.is_dory2()).then(HashMap::new);
+    }
+
+    /// Tokens drafted per round (`TLLM_LOOP_DRAFT_TOKENS` overrides).
+    pub const LOOP_DRAFT_TOKENS: usize = 3;
+
+    /// Draft up to `max_draft` greedy tokens at one loop for `seq` (see [`Self::set_loop_draft`]).
+    fn loop_draft_propose(&mut self, seq: SeqId, tokens: &[u32], max_draft: usize) -> Result<Vec<u32>> {
+        let cap = std::env::var("TLLM_LOOP_DRAFT_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(Self::LOOP_DRAFT_TOKENS);
+        let max_draft = max_draft.min(cap);
+        // A target already running one loop gains nothing from a one-loop draft.
+        if tokens.is_empty() || max_draft == 0 || self.inner.dory_seq_loops(seq) <= 1 {
+            return Ok(vec![]);
+        }
+        let ds = seq | LOOP_DRAFT_SEQ;
+        self.inner.dory_set_seq_loops(ds, 1);
+        let vocab = self.inner.config().vocab;
+        let base = tokens.len();
+        let mut synced = self.loop_draft.as_ref().and_then(|m| m.get(&seq).copied()).unwrap_or(0);
+        if synced > base {
+            Backend::truncate_seq(self, ds, base);
+            synced = base;
+        }
+        let item = |toks: Vec<u32>, start_pos: usize| ForwardItem {
+            seq: ds,
+            tokens: toks,
+            start_pos,
+            block_table: vec![],
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        // Catch the draft sequence up on the tokens accepted since the last round (or re-score the last token).
+        let mut last = if synced < base {
+            self.run_item(&item(tokens[synced..].to_vec(), synced), false)?.pop()
+        } else {
+            Backend::truncate_seq(self, ds, base - 1);
+            self.run_item(&item(vec![tokens[base - 1]], base - 1), false)?.pop()
+        };
+        if let Some(m) = self.loop_draft.as_mut() {
+            m.insert(seq, base);
+        }
+        // The GPU recurrent state cannot be rolled back by truncation alone: keep a copy at `base`.
+        let saved = self.decoder.as_mut().is_some_and(|d| d.save_dn_state(&self.accel, ds));
+        let mut out = Vec::with_capacity(max_draft);
+        for step in 0..max_draft {
+            let Some(lg) = last.take() else { break };
+            let tok =
+                lg.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i as u32).unwrap_or(0);
+            if tok as usize >= vocab {
+                break;
+            }
+            out.push(tok);
+            if step + 1 == max_draft {
+                break;
+            }
+            last = self.run_item(&item(vec![tok], base + step), false)?.pop();
+        }
+        Backend::truncate_seq(self, ds, base);
+        if saved {
+            if let Some(d) = self.decoder.as_mut() {
+                d.restore_dn_state(&self.accel, ds);
+            }
+        }
+        Ok(out)
     }
 
     /// Whether the single-command-buffer GPU-resident graph is active.
@@ -1400,6 +1483,9 @@ impl Backend for WgpuBackend {
     }
 
     fn propose_draft(&mut self, seq: SeqId, tokens: &[u32], max_draft: usize) -> Result<Vec<u32>> {
+        if self.drafter.is_none() && self.loop_draft.is_some() {
+            return self.loop_draft_propose(seq, tokens, max_draft);
+        }
         let Some(mut dr) = self.drafter.take() else {
             return Ok(vec![]);
         };
@@ -1448,6 +1534,11 @@ impl Backend for WgpuBackend {
     }
 
     fn release(&mut self, seq: SeqId) {
+        if let Some(ld) = self.loop_draft.as_mut() {
+            if ld.remove(&seq).is_some() {
+                self.release(seq | LOOP_DRAFT_SEQ);
+            }
+        }
         if let Some(d) = self.decoder.as_mut() {
             d.free_seq(seq);
         }
@@ -1891,8 +1982,9 @@ mod tests {
                 assert!(gpu.accel.enabled, "load-time self-check must agree with the CPU (quant={quant})");
                 assert!(
                     gpu.decoder.is_some(),
-                    "dory2 must use the resident GPU graph (quant={quant}, K={k}): {}",
-                    format!("{} / {}", crate::gpu_decode::reject_reason(), gpu.gpu_note)
+                    "dory2 must use the resident GPU graph (quant={quant}, K={k}): {} / {}",
+                    crate::gpu_decode::reject_reason(),
+                    gpu.gpu_note
                 );
                 assert!(gpu.decoder.as_ref().unwrap().has_gpu_only_state());
                 cpu.dory_set_seq_loops(1, k as usize);
@@ -1914,6 +2006,11 @@ mod tests {
                 let c = cpu.forward(&[item(1, vec![1, 3, 5, 7], 0)]).unwrap();
                 let g = gpu.forward(&[item(1, vec![1, 3, 5, 7], 0)]).unwrap();
                 close(&c[0], &g[0], "prefill");
+                // A longer prompt takes the GEMM (>= 8 rows) kernels of the quantized weights.
+                let long: Vec<u32> = (0..13u32).map(|i| (i * 5 + 2) % 23 + 1).collect();
+                let c = cpu.forward(&[item(2, long.clone(), 0)]).unwrap();
+                let g = gpu.forward(&[item(2, long, 0)]).unwrap();
+                close(&c[0], &g[0], "13-token prefill (GEMM rows)");
                 for (pos, tok) in (4usize..).zip([2u32, 4, 6, 8, 10, 1]) {
                     let c = cpu.forward(&[item(1, vec![tok], pos)]).unwrap();
                     let g = gpu.forward(&[item(1, vec![tok], pos)]).unwrap();
@@ -1938,6 +2035,68 @@ mod tests {
             }
             std::fs::remove_dir_all(path.parent().unwrap()).ok();
         }
+    }
+
+    /// Dory2.0 `loop_draft` self-speculation on the resident graph: a 1-loop draft sequence (own state, rolled
+    /// back by a GPU state copy) proposes tokens, the K-loop target verifies them in one pass, and the emitted
+    /// tokens equal plain greedy decoding on the CPU reference.
+    #[test]
+    fn dory2_loop_draft_is_lossless_and_uses_resident_graph() {
+        if crate::device::probe_adapters().is_empty() {
+            return;
+        }
+        let path = crate::cpu::dory2_test::build_synthetic_dory2_gguf("loop-draft", false, false);
+        let budget =
+            TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        let item = crate::cpu::dory2_test::item;
+        let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap();
+        let prompt = vec![1u32, 3, 5, 7];
+        let total = 18usize;
+
+        let mut cpu = CpuGgufBackend::load(&path, budget).unwrap();
+        cpu.dory_set_seq_loops(1, 3);
+        let mut plain = prompt.clone();
+        plain.push(argmax(&cpu.forward(&[item(1, prompt.clone(), 0)]).unwrap()[0]));
+        while plain.len() < total {
+            let pos = plain.len() - 1;
+            let last = *plain.last().unwrap();
+            plain.push(argmax(&cpu.forward(&[item(1, vec![last], pos)]).unwrap()[0]));
+        }
+
+        let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+        assert!(gpu.decoder.is_some(), "dory2 must use the resident GPU graph: {}", gpu.gpu_note);
+        Backend::set_seq_loops(&mut gpu, 1, 3);
+        gpu.set_loop_draft(true);
+        assert!(gpu.loop_draft.is_some());
+        let mut spec = prompt.clone();
+        spec.push(argmax(&gpu.forward(&[item(1, prompt.clone(), 0)]).unwrap()[0]));
+        let (mut proposed, mut accepted_total) = (0usize, 0usize);
+        while spec.len() < total {
+            let k = 3usize.min(total - spec.len());
+            let draft = gpu.propose_draft(1, &spec, k).unwrap();
+            assert!(!draft.is_empty(), "loop draft must propose tokens");
+            let anchor = spec.len() - 1;
+            let mut verify_in = vec![*spec.last().unwrap()];
+            verify_in.extend_from_slice(&draft);
+            let target_ids = gpu.verify_draft_greedy(1, anchor, &verify_in, &[]).unwrap();
+            let (accepted, emitted) = tllm_core::spec::greedy_verify(&draft, &target_ids);
+            proposed += draft.len();
+            accepted_total += accepted;
+            gpu.truncate_seq(1, anchor + 1 + accepted);
+            for t in emitted {
+                if spec.len() < total {
+                    spec.push(t);
+                }
+            }
+        }
+        assert_eq!(
+            spec, plain,
+            "loop_draft speculation must be lossless (proposed {proposed}, accepted {accepted_total})"
+        );
+        assert!(gpu.decoder.is_some(), "resident graph must still be active: {}", gpu.gpu_note);
+        gpu.release(1);
+        assert!(gpu.loop_draft.as_ref().is_some_and(HashMap::is_empty));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     /// The Inkling-2 resident graph (depth mixes, looped core with control gates, dynamic short convs,

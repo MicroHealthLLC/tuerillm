@@ -296,7 +296,7 @@ impl Ref {
         };
         let pat: Vec<char> = PATTERN.chars().collect();
         let cache_of = |v: usize| -> usize {
-            if self.last_loop && v >= N_IN && v < N_IN + N_REC * N_LOOPS && pat[phys(v)] == '*' {
+            if self.last_loop && (N_IN..N_IN + N_REC * N_LOOPS).contains(&v) && pat[phys(v)] == '*' {
                 v - ((v - N_IN) / N_REC) * N_REC
             } else {
                 v
@@ -435,7 +435,7 @@ impl Ref {
                                 st.iter_mut().for_each(|e| *e *= sg);
                                 let kh = &ks[s][h * DK..(h + 1) * DK];
                                 let vh = &co[s * vd + h * DV..s * vd + (h + 1) * DV];
-                                let mut kvm = vec![0.0f32; DV];
+                                let mut kvm = [0.0f32; DV];
                                 for i in 0..DK {
                                     for j in 0..DV {
                                         kvm[j] += st[i * DV + j] * kh[i];
@@ -479,8 +479,7 @@ impl Ref {
             }
             let input_h = cur.clone();
             let mut state = cur.clone();
-            for k in 0..self.k_loops {
-                let c = &conds[k];
+            for (k, c) in conds.iter().enumerate().take(self.k_loops) {
                 let loop_input: Vec<f32> = state.iter().zip(&input_h).map(|(a, b)| a + b).collect();
                 let mut x = loop_input.clone();
                 if k > 0 {

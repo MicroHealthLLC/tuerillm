@@ -907,6 +907,15 @@ struct DnSeq {
     len: usize,
     /// Every token fed to this sequence, for replay after an uncovered rollback.
     hist: Vec<u32>,
+    /// A copy of the live state taken by [`GpuDecoder::save_dn_state`] (loop-draft rollback).
+    saved: Option<DnSaved>,
+}
+
+/// State copy of a [`DnSeq`] at `len` tokens.
+struct DnSaved {
+    s: Vec<Option<wgpu::Buffer>>,
+    conv: Vec<Option<wgpu::Buffer>>,
+    len: usize,
 }
 
 struct GpuSeq {
@@ -1663,6 +1672,71 @@ impl GpuDecoder {
         }
     }
 
+    /// Copy the recurrent state of `seq` (at its current length) so [`Self::restore_dn_state`] can return to it
+    /// without replaying tokens (the Dory2.0 loop-draft rolls its draft sequence back this way after speculating).
+    pub(crate) fn save_dn_state(&mut self, accel: &WgpuAccel, seq: SeqId) -> bool {
+        let dims = &self.dn_dims;
+        let Some(dn) = self.seqs.get_mut(&seq).and_then(|g| g.dn.as_mut()) else {
+            return false;
+        };
+        let device = &accel.device;
+        let mut saved = dn.saved.take().unwrap_or_else(|| DnSaved {
+            s: dn
+                .s
+                .iter()
+                .zip(dims)
+                .map(|(b, d)| b.as_ref().zip(*d).map(|(_, d)| scratch_buf(device, "dn_saved_s", d.state_floats())))
+                .collect(),
+            conv: dn
+                .conv
+                .iter()
+                .zip(dims)
+                .map(|(b, d)| b.as_ref().zip(*d).map(|(_, d)| scratch_buf(device, "dn_saved_conv", d.conv_floats())))
+                .collect(),
+            len: 0,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("dn_save") });
+        for (il, d) in dims.iter().enumerate() {
+            let Some(d) = d else { continue };
+            if let (Some(sb), Some(cb), Some(ss), Some(sc)) = (&dn.s[il], &dn.conv[il], &saved.s[il], &saved.conv[il]) {
+                enc.copy_buffer_to_buffer(sb, 0, ss, 0, (d.state_floats() * 4) as u64);
+                enc.copy_buffer_to_buffer(cb, 0, sc, 0, (d.conv_floats() * 4) as u64);
+            }
+        }
+        accel.queue.submit(Some(enc.finish()));
+        saved.len = dn.len;
+        dn.saved = Some(saved);
+        true
+    }
+
+    /// Return `seq`'s recurrent state to the copy taken by [`Self::save_dn_state`] (call after the KV length was
+    /// truncated to the same position with [`Self::truncate_seq`], which this supersedes for the recurrent state).
+    pub(crate) fn restore_dn_state(&mut self, accel: &WgpuAccel, seq: SeqId) -> bool {
+        let dims = &self.dn_dims;
+        let Some(dn) = self.seqs.get_mut(&seq).and_then(|g| g.dn.as_mut()) else {
+            return false;
+        };
+        let Some(saved) = dn.saved.as_ref() else {
+            return false;
+        };
+        let device = &accel.device;
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("dn_restore") });
+        for (il, d) in dims.iter().enumerate() {
+            let Some(d) = d else { continue };
+            if let (Some(sb), Some(cb), Some(ss), Some(sc)) = (&dn.s[il], &dn.conv[il], &saved.s[il], &saved.conv[il]) {
+                enc.copy_buffer_to_buffer(ss, 0, sb, 0, (d.state_floats() * 4) as u64);
+                enc.copy_buffer_to_buffer(sc, 0, cb, 0, (d.conv_floats() * 4) as u64);
+            }
+        }
+        accel.queue.submit(Some(enc.finish()));
+        dn.len = saved.len;
+        dn.hist.truncate(saved.len);
+        dn.reset = false;
+        dn.restore = None;
+        dn.ck = None;
+        true
+    }
+
     /// Expert arena counters of the split MoE layers since load.
     pub(crate) fn expert_arena_stats(&self) -> ExpertArenaStats {
         self.moe_cache.lock().map(|g| g.stats).unwrap_or_default()
@@ -1834,6 +1908,7 @@ impl GpuDecoder {
                 reset: false,
                 len: 0,
                 hist: Vec::new(),
+                saved: None,
             });
             GpuSeq { k: vec![], v: vec![], kv_eff: kv_eff.clone(), conv, dn, conv_dirty: true, cap: 0, len: 0 }
         });
@@ -2127,6 +2202,8 @@ impl GpuDecoder {
                         CopyParams { len: len as u32, src_off: src_off as u32, dst_off: dst_off as u32, wg_x: g.0 };
                     r.dispatch(&p.copy, &p.l_ro_rw, &[src, dst], bytemuck::bytes_of(&prm), (g.0, g.1, 1))
                 };
+            // Escape hatch for drivers whose tiled GEMM kernels misbehave: take the matvec kernels for every row count.
+            let no_gemm = std::env::var_os("TLLM_WGPU_NO_GEMM").is_some_and(|v| v != "0");
             let matmul_raw = |r: &mut Rec,
                               name: &str,
                               x: &wgpu::Buffer,
@@ -2136,7 +2213,7 @@ impl GpuDecoder {
                               rows: usize|
              -> Result<()> {
                 let w = accel.weights.get(name).context("resident weight missing")?;
-                if rows >= GEMM_MIN_ROWS && w.chunks.len() == 1 {
+                if rows >= GEMM_MIN_ROWS && w.chunks.len() == 1 && !no_gemm {
                     if let Some(gemm) = pl.gemm_pipeline(w.ty, n_in) {
                         let n_tiles = (n_out as u32).div_ceil(GEMM_BN);
                         let (gx, gy) = tiled_workgroups(n_tiles, max_wg);
@@ -3071,6 +3148,9 @@ impl GpuDecoder {
                     let pass = r.pass.as_mut().context("compute pass closed")?;
                     sampler.encode(device, queue, pass, &s.logits, req);
                 }
+            }
+            if std::env::var_os("TLLM_WGPU_DEBUG").is_some() {
+                eprintln!("[tllm-wgpu] resident chunk m={m} recorded {} dispatches (ring {PARAM_SLOTS})", r.slot);
             }
         }
 

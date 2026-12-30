@@ -1970,6 +1970,7 @@ impl CpuGgufBackend {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn project_qkv(
         &self,
         attn: &AttentionMixer,
