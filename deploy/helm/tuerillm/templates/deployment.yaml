@@ -25,6 +25,7 @@ spec:
         - name: pull-models
           image: "{{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext: {{- toYaml .Values.containerSecurityContext | nindent 12 }}
           args: ["serve", "--pull-only"]
           env:
             - name: TLLM_CONFIG
@@ -39,6 +40,7 @@ spec:
           volumeMounts:
             - { name: config, mountPath: /etc/tuerillm/config.toml, subPath: config.toml }
             - { name: models, mountPath: /models }
+            - { name: tmp, mountPath: /tmp }
             {{- if or .Values.apiKeys .Values.existingKeySecret }}
             - { name: keys, mountPath: /etc/tuerillm/keys, readOnly: true }
             {{- end }}
@@ -47,8 +49,11 @@ spec:
         - name: tuerillm
           image: "{{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext: {{- toYaml .Values.containerSecurityContext | nindent 12 }}
           args: ["serve"]
           env:
+            # The driver's PTX JIT cache defaults to $HOME, which is read-only here.
+            - { name: CUDA_CACHE_PATH, value: /tmp/cuda-cache }
             - name: TLLM_CONFIG
               value: /etc/tuerillm/config.toml
             {{- if .Values.hfTokenSecret }}
@@ -79,6 +84,7 @@ spec:
           volumeMounts:
             - { name: config, mountPath: /etc/tuerillm/config.toml, subPath: config.toml }
             - { name: models, mountPath: /models }
+            - { name: tmp, mountPath: /tmp }
             - { name: shm, mountPath: /dev/shm }
             {{- if or .Values.apiKeys .Values.existingKeySecret }}
             - { name: keys, mountPath: /etc/tuerillm/keys, readOnly: true }
@@ -92,6 +98,8 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+        - name: tmp
+          emptyDir: {}
         - name: shm
           emptyDir: { medium: Memory, sizeLimit: 8Gi }
         {{- if or .Values.apiKeys .Values.existingKeySecret }}

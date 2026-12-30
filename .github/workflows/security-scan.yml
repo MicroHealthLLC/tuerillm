@@ -1,0 +1,61 @@
+# MicroHealth's shared security scan (MicroHealthLLC/threat-signatures): SAST
+# (Opengrep with MicroHealth's rules), Trivy (Cargo.lock vulnerabilities,
+# secrets, Dockerfile and Helm misconfiguration) and the CycloneDX SBOM, in
+# parallel, ending in one report. Called @main on purpose: that branch is the
+# scan's release branch, so every run uses the newest rules.
+#
+#   pull request   fails on a HIGH or CRITICAL finding; SAST reports only what
+#                  the pull request introduces
+#   push to main,  full scan of the repository; fails only when a scanner did
+#   weekly, manual not run
+#
+# Dependency advisories, licenses and sources are also gated by cargo-deny in
+# ci.yml, which needs no secret and so covers every pull request.
+#
+# AWS_ROLE pulls the scanners' FIPS images from ECR through OIDC. GitHub gives
+# no secrets to pull requests from forks or Dependabot, so those skip this job;
+# the push that merges them is scanned.
+#
+# This repository is public, and so are its run artifacts (the reports).
+#
+# Triage: `// noopengrep: <rule id> — <why>` on the line, .sastignore for paths
+# SAST skips, .trivyignore.yaml for Trivy.
+name: Security scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "30 2 * * 2"
+  workflow_dispatch:
+
+concurrency:
+  group: security-scan-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  security:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.user.login != 'dependabot[bot]')
+    permissions:
+      contents: read
+      actions: read
+      security-events: write # SARIF to code scanning
+      id-token: write # OIDC: AWS role, and which rules commit is running
+    uses: MicroHealthLLC/threat-signatures/.github/workflows/security-scan.yml@main # newest release (main is its release branch)
+    with:
+      aws_region: ${{ vars.AWS_REGION_EAST_1 }}
+      baseline_ref: ${{ github.base_ref }}
+      fail_on: ${{ github.event_name == 'pull_request' && 'high' || 'none' }}
+      # TueriLLM has no staging deployment to scan.
+      zap: false
+    # By name, not `inherit`: the scan gets this one secret and no other.
+    secrets:
+      AWS_ROLE: ${{ secrets.AWS_ROLE }}
