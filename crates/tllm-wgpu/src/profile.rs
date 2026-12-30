@@ -277,6 +277,8 @@ static CPU_NS: AtomicU64 = AtomicU64::new(0);
 static SUBMITS: AtomicU64 = AtomicU64::new(0);
 static POLLS: AtomicU64 = AtomicU64::new(0);
 static HOST_TURNS: AtomicU64 = AtomicU64::new(0);
+static RECORD_NS: AtomicU64 = AtomicU64::new(0);
+static BOOK_NS: AtomicU64 = AtomicU64::new(0);
 static STEPS: AtomicU64 = AtomicU64::new(0);
 static DISPATCHES: AtomicU64 = AtomicU64::new(0);
 
@@ -291,6 +293,8 @@ static DEC_LAST_SUBMIT_NS: AtomicU64 = AtomicU64::new(0);
 static DEC_LAST_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 static DEC_LAST_HOST_NS: AtomicU64 = AtomicU64::new(0);
 static DEC_LAST_CPU_NS: AtomicU64 = AtomicU64::new(0);
+static DEC_LAST_RECORD_NS: AtomicU64 = AtomicU64::new(0);
+static DEC_LAST_BOOK_NS: AtomicU64 = AtomicU64::new(0);
 static PF_STEPS: AtomicU64 = AtomicU64::new(0);
 static PF_TOKENS: AtomicU64 = AtomicU64::new(0);
 static PF_WALL_NS: AtomicU64 = AtomicU64::new(0);
@@ -321,6 +325,8 @@ pub(crate) fn step_stats_json() -> serde_json::Value {
         "decode_last_gpu_wait_ms": DEC_LAST_WAIT_NS.load(Ordering::Relaxed) as f64 / 1e6,
         "decode_last_host_turn_ms": DEC_LAST_HOST_NS.load(Ordering::Relaxed) as f64 / 1e6,
         "decode_last_cpu_experts_ms": DEC_LAST_CPU_NS.load(Ordering::Relaxed) as f64 / 1e6,
+        "decode_last_record_ms": DEC_LAST_RECORD_NS.load(Ordering::Relaxed) as f64 / 1e6,
+        "decode_last_bookkeep_ms": DEC_LAST_BOOK_NS.load(Ordering::Relaxed) as f64 / 1e6,
         "prefill_steps": pf_steps,
         "prefill_tokens": pf_toks,
         "prefill_avg_tok_s": if pf_wall_ns > 0 { pf_toks as f64 * 1e9 / pf_wall_ns as f64 } else { 0.0 },
@@ -362,24 +368,40 @@ pub(crate) enum Bucket {
     HostTurn,
     /// CPU computing routed experts.
     CpuExperts,
+    /// Encoding the GPU graph on the host (bind groups, parameter uploads); excludes submits, waits and host
+    /// turns that happen while recording.
+    Record,
+    /// Host-side bookkeeping around a GPU graph step (KV mirror sync, embedding lookup, cache commits).
+    Bookkeep,
 }
 
-pub(crate) struct Scope(Option<(Bucket, Instant)>);
+pub(crate) struct Scope(Option<(Bucket, Instant, u64)>);
+
+/// Submit + wait + host-turn nanoseconds so far (what a [`Bucket::Record`] scope must not count twice).
+fn blocking_ns() -> u64 {
+    SUBMIT_NS.load(Ordering::Relaxed) + WAIT_NS.load(Ordering::Relaxed) + HOST_NS.load(Ordering::Relaxed)
+}
 
 /// Time everything until the returned guard drops.
 pub(crate) fn scope(b: Bucket) -> Scope {
-    Scope(Some((b, Instant::now())))
+    let base = if matches!(b, Bucket::Record) { blocking_ns() } else { 0 };
+    Scope(Some((b, Instant::now(), base)))
 }
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        if let Some((b, t0)) = self.0.take() {
+        if let Some((b, t0, base)) = self.0.take() {
             match b {
                 Bucket::HostTurn => {
                     add(&HOST_NS, t0);
                     HOST_TURNS.fetch_add(1, Ordering::Relaxed);
                 }
                 Bucket::CpuExperts => add(&CPU_NS, t0),
+                Bucket::Bookkeep => add(&BOOK_NS, t0),
+                Bucket::Record => {
+                    let inner = blocking_ns().saturating_sub(base);
+                    RECORD_NS.fetch_add((t0.elapsed().as_nanos() as u64).saturating_sub(inner), Ordering::Relaxed);
+                }
             }
         }
     }
@@ -390,11 +412,11 @@ pub(crate) struct Step {
     t0: Instant,
     tokens: usize,
     label: &'static str,
-    base: [u64; 8],
+    base: [u64; 10],
 }
 
-fn snapshot() -> [u64; 8] {
-    [&SUBMIT_NS, &WAIT_NS, &HOST_NS, &CPU_NS, &SUBMITS, &POLLS, &HOST_TURNS, &DISPATCHES]
+fn snapshot() -> [u64; 10] {
+    [&SUBMIT_NS, &WAIT_NS, &HOST_NS, &CPU_NS, &SUBMITS, &POLLS, &HOST_TURNS, &DISPATCHES, &RECORD_NS, &BOOK_NS]
         .map(|c| c.load(Ordering::Relaxed))
 }
 
@@ -422,6 +444,8 @@ impl Drop for Step {
             DEC_LAST_WAIT_NS.store(d(1), Ordering::Relaxed);
             DEC_LAST_HOST_NS.store(d(2), Ordering::Relaxed);
             DEC_LAST_CPU_NS.store(d(3), Ordering::Relaxed);
+            DEC_LAST_RECORD_NS.store(d(8), Ordering::Relaxed);
+            DEC_LAST_BOOK_NS.store(d(9), Ordering::Relaxed);
         } else if self.tokens > 1 {
             PF_STEPS.fetch_add(1, Ordering::Relaxed);
             PF_TOKENS.fetch_add(self.tokens as u64, Ordering::Relaxed);
@@ -432,7 +456,7 @@ impl Drop for Step {
         if !enabled() {
             return;
         }
-        let other = (wall - ms(0) - ms(1) - ms(2)).max(0.0);
+        let other = (wall - ms(0) - ms(1) - ms(2) - ms(8) - ms(9)).max(0.0);
         let n = STEPS.fetch_add(1, Ordering::Relaxed);
         if kernels_enabled() {
             // Kernel mode prints one table per window instead of a line per call.
@@ -451,7 +475,8 @@ impl Drop for Step {
         }
         eprintln!(
             "tllm-profile #{n} {} tokens={} wall={wall:.2}ms ({:.1} tok/s) dispatches={} gpu_submit={:.2}ms/{} \
-             gpu_wait={:.2}ms/{} polls host_turns={:.2}ms/{} cpu_experts={:.2}ms other={other:.2}ms",
+             gpu_wait={:.2}ms/{} polls host_turns={:.2}ms/{} cpu_experts={:.2}ms record={:.2}ms bookkeep={:.2}ms \
+             other={other:.2}ms",
             self.label,
             self.tokens,
             self.tokens as f64 * 1e3 / wall.max(1e-6),
@@ -463,6 +488,8 @@ impl Drop for Step {
             ms(2),
             d(6),
             ms(3),
+            ms(8),
+            ms(9),
         );
     }
 }

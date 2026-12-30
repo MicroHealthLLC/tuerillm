@@ -1271,7 +1271,7 @@ pub(crate) struct Rec<'a> {
 }
 
 impl Pipes {
-    fn names(&self, out: &mut HashMap<usize, String>) {
+    pub(crate) fn names(&self, out: &mut HashMap<usize, String>) {
         let mut add = |p: &wgpu::ComputePipeline, n: &str| {
             out.insert(p as *const wgpu::ComputePipeline as usize, n.to_owned());
         };
@@ -1293,12 +1293,19 @@ impl Pipes {
 impl GpuDecoder {
     /// Pipeline-address -> `group/kernel` names for the kernel profiler (`TLLM_WGPU_PROFILE=kernels`).
     fn kernel_names(&self, accel: &WgpuAccel) -> HashMap<usize, String> {
-        use GgmlType as T;
         let mut out = HashMap::new();
         self.pipes.names(&mut out);
         self.ssm.names(&mut out);
         self.dory.names(&mut out);
-        let pl = &accel.pipelines;
+        base_kernel_names(&accel.pipelines, &mut out);
+        out
+    }
+}
+
+/// Names the shared engine pipelines (norms, matvec / GEMM / `mul_mat_id` per quant) for the kernel profiler.
+pub(crate) fn base_kernel_names(pl: &crate::shaders::WgpuComputePipelines, out: &mut HashMap<usize, String>) {
+    {
+        use GgmlType as T;
         let mut add = |p: &wgpu::ComputePipeline, n: String| {
             out.insert(p as *const wgpu::ComputePipeline as usize, n);
         };
@@ -1348,7 +1355,6 @@ impl GpuDecoder {
         }
         add(&pl.matvec_bf16_4r, "matvec/BF16".into());
         add(&pl.matvec_f16_4r, "matvec/F16".into());
-        out
     }
 }
 
