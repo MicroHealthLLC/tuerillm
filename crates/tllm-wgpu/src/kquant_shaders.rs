@@ -813,7 +813,7 @@ mod tests {
                 for _ in 0..n_out {
                     w.extend_from_slice(&random_blocks(ty, n_in, &mut seed));
                 }
-                let buf = upload_packed_weight(&device, &format!("kq_{ty:?}"), &w);
+                let buf = upload_at_offset(&device, &format!("kq_{ty:?}"), &w, 352);
                 let mut max_rel = 0.0f32;
                 for n_rows in [1usize, 2, 3, 4, 5, GEMM_MIN_ROWS, 17] {
                     let x: Vec<f32> = (0..n_rows * n_in).map(|_| rnd(&mut seed) * 2.0).collect();

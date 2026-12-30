@@ -1653,7 +1653,7 @@ fn build_synthetic_inkling2_loop_gguf_with(tag: &str, nvfp4: bool) -> std::path:
         }
     }
 
-    let dir = std::env::temp_dir().join(format!("tllm-inkling2-loop-{tag}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("tllm-inkling2-loop-{tag}-{}", crate::test_uid()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("inkling2_loop.gguf");
     std::fs::write(&path, b.build()).unwrap();

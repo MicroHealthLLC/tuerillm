@@ -3331,6 +3331,8 @@ pub(crate) struct MatvecParams {
     pub(crate) n_out: u32,
     pub(crate) n_rows: u32,
     pub(crate) out_tile_x: u32,
+    /// `u32` words from the bound start of the weight binding to the weight (see `wview`).
+    pub(crate) w_off: u32,
 }
 
 #[repr(C)]
@@ -3496,7 +3498,7 @@ impl WgpuComputePipelines {
         let make = |label: &str, wgsl: &str, layout: &wgpu::BindGroupLayout| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+                source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, wgsl).into_owned().into()),
             });
             let pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
@@ -3585,7 +3587,7 @@ impl WgpuComputePipelines {
         queue: &wgpu::Queue,
         pipeline: &wgpu::ComputePipeline,
         ty: tllm_gguf::GgmlType,
-        w_buf: &wgpu::Buffer,
+        w_buf: &impl crate::wview::AsWeight,
         x: &[f32],
         n_in: usize,
         n_out: usize,
@@ -3593,7 +3595,13 @@ impl WgpuComputePipelines {
         rows_per_wg: u32,
     ) -> Result<Vec<f32>> {
         let (gx, gy) = self.matvec_groups(ty, n_out);
-        let params = MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: n_rows as u32, out_tile_x: gx };
+        let params = MatvecParams {
+            n_in: n_in as u32,
+            n_out: n_out as u32,
+            n_rows: n_rows as u32,
+            out_tile_x: gx,
+            w_off: w_buf.w_off(),
+        };
         let p_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("matvec_params"),
             contents: bytemuck::bytes_of(&params),
@@ -3618,7 +3626,7 @@ impl WgpuComputePipelines {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: x_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: w_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: w_buf.binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: out_buf.as_entire_binding() },
             ],
         });
@@ -3727,7 +3735,7 @@ impl WgpuComputePipelines {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pipeline: &wgpu::ComputePipeline,
-        w_buf: &wgpu::Buffer,
+        w_buf: &impl crate::wview::AsWeight,
         x: &[f32],
         n_in: usize,
         n_out: usize,
@@ -3736,7 +3744,13 @@ impl WgpuComputePipelines {
         let n_out_tiles = (n_out as u32).div_ceil(GEMM_BN);
         let (gx, gy) = tiled_workgroups(n_out_tiles, self.max_workgroups_per_dim);
         let gz = (n_rows as u32).div_ceil(GEMM_BM);
-        let params = MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: n_rows as u32, out_tile_x: gx };
+        let params = MatvecParams {
+            n_in: n_in as u32,
+            n_out: n_out as u32,
+            n_rows: n_rows as u32,
+            out_tile_x: gx,
+            w_off: w_buf.w_off(),
+        };
         let p_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("gemm_params"),
             contents: bytemuck::bytes_of(&params),
@@ -3760,7 +3774,7 @@ impl WgpuComputePipelines {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: x_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: w_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: w_buf.binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: out_buf.as_entire_binding() },
             ],
         });
@@ -3784,7 +3798,7 @@ impl WgpuComputePipelines {
         pass: &mut wgpu::ComputePass<'_>,
         keep: &mut Vec<wgpu::BindGroup>,
         ty: tllm_gguf::GgmlType,
-        w_buf: &wgpu::Buffer,
+        w_buf: &impl crate::wview::AsWeight,
         x_buf: &wgpu::Buffer,
         out_buf: &wgpu::Buffer,
         n_in: usize,
@@ -3812,7 +3826,13 @@ impl WgpuComputePipelines {
             let (gx, gy) = self.matvec_groups(ty, n_out);
             (p, gx, gy, (n_rows as u32).div_ceil(rows_per_wg))
         };
-        let params = MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: n_rows as u32, out_tile_x: gx };
+        let params = MatvecParams {
+            n_in: n_in as u32,
+            n_out: n_out as u32,
+            n_rows: n_rows as u32,
+            out_tile_x: gx,
+            w_off: w_buf.w_off(),
+        };
         let p_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("mm_multi_params"),
             contents: bytemuck::bytes_of(&params),
@@ -3824,7 +3844,7 @@ impl WgpuComputePipelines {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: x_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: w_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: w_buf.binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: out_buf.as_entire_binding() },
             ],
         });
@@ -3844,7 +3864,7 @@ impl WgpuComputePipelines {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         ty: tllm_gguf::GgmlType,
-        w_buf: &wgpu::Buffer,
+        w_buf: &impl crate::wview::AsWeight,
         x: &[f32],
         n_in: usize,
         n_out: usize,
@@ -4901,6 +4921,21 @@ pub(crate) mod iq_test_util {
     pub(crate) const KQUANT_TYPES: [GgmlType; 7] =
         [GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0, GgmlType::NVFP4];
 
+    /// `bytes` placed `prefix` bytes into a larger buffer (garbage before and after), as a [`WeightView`]: the
+    /// kernels must start at `w_off` words past the 256-aligned binding start (file-view layout).
+    pub(crate) fn upload_at_offset(
+        device: &wgpu::Device,
+        label: &str,
+        bytes: &[u8],
+        prefix: usize,
+    ) -> crate::wview::WeightView {
+        let mut v = vec![0xA5u8; prefix];
+        v.extend_from_slice(bytes);
+        v.resize(v.len().div_ceil(4) * 4 + 64, 0x5A);
+        let buf = super::upload_packed_weight(device, label, &v);
+        crate::wview::WeightView::at(buf, prefix as u64, bytes.len() as u64, 256)
+    }
+
     pub(crate) fn rnd(seed: &mut u64) -> f32 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         ((*seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
@@ -5010,7 +5045,7 @@ mod iq_gpu_tests {
             for _ in 0..n_out {
                 w.extend_from_slice(&random_blocks(ty, n_in, &mut seed));
             }
-            let buf = upload_packed_weight(&device, &format!("iq_dense_{ty:?}"), &w);
+            let buf = upload_at_offset(&device, &format!("iq_dense_{ty:?}"), &w, 352);
             let mut max_rel = 0.0f32;
             for n_rows in [1usize, 3] {
                 let x: Vec<f32> = (0..n_rows * n_in).map(|_| rnd(&mut seed) * 2.0).collect();
@@ -5032,6 +5067,59 @@ mod iq_gpu_tests {
                 }
             }
             eprintln!("iq dense matvec {ty:?}: max rel err {max_rel:e}");
+        }
+    }
+
+    /// Nemotron Cascade-3 has `hidden = 2688`, routed `ffn = 1856`, shared `ffn = 3712`: none a multiple of
+    /// 256, so llama.cpp stores those tensors of Q3_K / IQ2_XXS / IQ3_S (and Q4_K / Q5_K / Q6_K) files in the
+    /// 32-wide fallback types (IQ4_NL, Q5_0, Q5_1, Q8_0). They must run at those widths, with both the
+    /// tree-reduction and the subgroup kernels, for decode (1 row), a partial row group (3) and prefill rows.
+    #[test]
+    fn nemotron_fallback_quant_types_match_cpu_at_non_256_widths() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let has_sg = device.features().contains(wgpu::Features::SUBGROUP);
+        let n_out = 70usize;
+        let mut seed = 0x0c45_cade3u64;
+        for use_sg in [false, true] {
+            if use_sg && !has_sg {
+                continue;
+            }
+            let pipes = WgpuComputePipelines::compile_with(&device, use_sg);
+            for ty in [GgmlType::IQ4NL, GgmlType::Q5_0, GgmlType::Q5_1, GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4_1]
+            {
+                for n_in in [2688usize, 1856, 3712] {
+                    assert!(has_wgsl_matvec_for(ty, n_in), "{ty:?} n_in={n_in}");
+                    assert!(crate::gpu_decode::check_kquant_align(ty, n_in), "{ty:?} n_in={n_in}");
+                    let row_bytes = ty.bytes_for(n_in as u64);
+                    let mut w = Vec::new();
+                    for _ in 0..n_out {
+                        w.extend_from_slice(&random_blocks(ty, n_in, &mut seed));
+                    }
+                    let buf = upload_packed_weight(&device, "fallback_dense", &w);
+                    for n_rows in [1usize, 3, 40] {
+                        let x: Vec<f32> = (0..n_rows * n_in).map(|_| rnd(&mut seed) * 2.0).collect();
+                        let gpu = pipes.matmul_packed(&device, &queue, ty, &buf, &x, n_in, n_out, n_rows).unwrap();
+                        let mut deq = vec![0.0f32; n_in];
+                        for o in 0..n_out {
+                            tllm_core::ops::dequant_gguf_row(ty, &w[o * row_bytes..(o + 1) * row_bytes], &mut deq)
+                                .unwrap();
+                            for r in 0..n_rows {
+                                let xr = &x[r * n_in..(r + 1) * n_in];
+                                let cpu: f32 = deq.iter().zip(xr).map(|(a, b)| a * b).sum();
+                                let scale: f32 = deq.iter().zip(xr).map(|(a, b)| (a * b).abs()).sum();
+                                let g = gpu[r * n_out + o];
+                                let e = rel_err(g, cpu, scale);
+                                assert!(
+                                    e <= 1e-3,
+                                    "{ty:?} sg={use_sg} n_in={n_in} rows={n_rows} r={r} o={o}: gpu={g} cpu={cpu} rel={e}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

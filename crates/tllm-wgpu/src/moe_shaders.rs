@@ -22,7 +22,8 @@ pub(crate) struct MulMatIdParams {
     pub(crate) out_tile_x: u32,
     /// Byte stride between consecutive experts in `w_u32` (always a multiple of 4).
     pub(crate) exp_stride_bytes: u32,
-    pub(crate) _p1: u32,
+    /// `u32` words from the bound start of the bank binding to the bank (see `wview`).
+    pub(crate) w_off: u32,
     pub(crate) _p2: u32,
     pub(crate) _p3: u32,
 }
@@ -1644,7 +1645,7 @@ impl MoePipelines {
         let make = |label: &str, wgsl: &str, layout: &wgpu::BindGroupLayout| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+                source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, wgsl).into_owned().into()),
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
@@ -1845,7 +1846,7 @@ mod tests {
 mod iq_moe_gpu_tests {
     use super::*;
     use crate::shaders::iq_test_util::*;
-    use crate::shaders::{upload_packed_weight, WgpuComputePipelines};
+    use crate::shaders::WgpuComputePipelines;
     use wgpu::util::DeviceExt;
 
     /// Run the grouped `MUL_MAT_ID` kernel for `ty` over a 2-expert bank and compare every output
@@ -1859,7 +1860,21 @@ mod iq_moe_gpu_tests {
         n_x_rows: usize,
         seed: &mut u64,
     ) -> f32 {
-        let (n_in, n_out) = (512usize, 9usize);
+        run_case_dims(device, queue, pipes, ty, assigns, n_x_rows, seed, 512)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_case_dims(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipes: &WgpuComputePipelines,
+        ty: GgmlType,
+        assigns: &[(usize, usize, usize)],
+        n_x_rows: usize,
+        seed: &mut u64,
+        n_in: usize,
+    ) -> f32 {
+        let n_out = 9usize;
         let row_bytes = ty.bytes_for(n_in as u64);
         let exp_bytes = row_bytes * n_out;
         let exp_stride = moe_expert_stride(ty, exp_bytes); // same layout as `upload_expert_bank`
@@ -1878,7 +1893,7 @@ mod iq_moe_gpu_tests {
             }
             experts.push(w);
         }
-        let w_buf = upload_packed_weight(device, "iq_moe_bank", &bank);
+        let w_buf = crate::shaders::iq_test_util::upload_at_offset(device, "iq_moe_bank", &bank, 352);
         let x: Vec<f32> = (0..n_x_rows * n_in).map(|_| rnd(seed) * 2.0).collect();
         let n_slots = assigns.iter().map(|a| a.2).max().unwrap() + 1;
 
@@ -1891,7 +1906,7 @@ mod iq_moe_gpu_tests {
             n_groups: n_groups as u32,
             out_tile_x: gx,
             exp_stride_bytes: exp_stride as u32,
-            _p1: 0,
+            w_off: w_buf.w_off(),
             _p2: 0,
             _p3: 0,
         };
@@ -1920,7 +1935,7 @@ mod iq_moe_gpu_tests {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: x_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: w_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: w_buf.binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: j_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: out_buf.as_entire_binding() },
             ],
@@ -1978,6 +1993,32 @@ mod iq_moe_gpu_tests {
             let mixed = [(0, 0, 0), (1, 1, 1), (0, 2, 2), (0, 3, 3), (1, 4, 4), (0, 5, 5), (0, 6, 6)];
             let grouped = run_case(&device, &queue, &pipes, ty, &mixed, 7, &mut seed);
             eprintln!("iq mul_mat_id {ty:?}: max rel err n1={one:e} n3={three:e} grouped={grouped:e}");
+        }
+    }
+
+    /// Cascade-3 routed / shared expert widths (2688, 1856, 3712: not multiples of 256) in the 32-wide
+    /// fallback types llama.cpp picks for them in Q3_K / IQ2_XXS / IQ3_S / Q4_K..Q6_K files.
+    #[test]
+    fn fallback_quant_mul_mat_id_matches_cpu_at_nemotron_widths() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let has_sg = device.features().contains(wgpu::Features::SUBGROUP);
+        let mut seed = 0x5eed_0c45u64;
+        for use_sg in [false, true] {
+            if use_sg && !has_sg {
+                continue;
+            }
+            let pipes = WgpuComputePipelines::compile_with(&device, use_sg);
+            for ty in [GgmlType::IQ4NL, GgmlType::Q5_0, GgmlType::Q5_1, GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4_1]
+            {
+                for n_in in [2688usize, 1856, 3712] {
+                    let mixed = [(0, 0, 0), (1, 1, 1), (0, 2, 2), (0, 3, 3), (1, 4, 4), (0, 5, 5), (0, 6, 6)];
+                    let one = run_case_dims(&device, &queue, &pipes, ty, &[(1, 0, 0)], 1, &mut seed, n_in);
+                    let grouped = run_case_dims(&device, &queue, &pipes, ty, &mixed, 7, &mut seed, n_in);
+                    eprintln!("fallback mul_mat_id {ty:?} sg={use_sg} n_in={n_in}: n1={one:e} grouped={grouped:e}");
+                }
+            }
         }
     }
 

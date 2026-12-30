@@ -92,7 +92,10 @@ impl Default for PredictParams {
             co_decay: 0.999,
             fuse: true,
             adaptive: true,
-            early_margin: Some(0.5),
+            // GPU-only: a wrong early copy costs one future stall, a right one saves one now, so the
+            // margin is small (measured on the Qwen3-30B-A3B trace at 25% slots: hit 80% -> 97%,
+            // demand copies the GPU waits for 76 -> 13 per step). The CPU-overlap policy keeps 0.5.
+            early_margin: Some(if crate::expert_arena::cpu_overlap() { 0.5 } else { 0.1 }),
         }
     }
 }

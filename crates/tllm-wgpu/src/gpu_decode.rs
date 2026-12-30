@@ -20,7 +20,9 @@ use wgpu::util::DeviceExt;
 
 use crate::backend::WgpuAccel;
 use crate::cpu::{CpuGgufBackend, DecodeDesc, DecodeFfn, DecodeMixer, ForwardOut};
-use crate::expert_arena::{arena_ahead_copy, arena_ahead_plan, pred_cands, read_seg, Ahead, PredTarget, PRED_ROWS};
+use crate::expert_arena::{
+    arena_ahead_copy, arena_ahead_plan, arena_wave_load, pred_cands, read_seg, Ahead, PredTarget, PRED_ROWS,
+};
 pub(crate) use crate::expert_arena::{arena_route, ExpertArenaStats, MoeCache};
 use crate::expert_predict::MAX_LEAD;
 use crate::gpu_sample::{GpuSampler, SampleReq};
@@ -1055,6 +1057,7 @@ impl Scratch {
                 DecodeMixer::Mamba2 { d_inner, d_state, n_group, n_head, .. } => {
                     dn_qkv = dn_qkv.max(2 * d_inner + 2 * n_group * d_state + n_head);
                     dn_v = dn_v.max(*d_inner);
+                    dn_nv = dn_nv.max(*n_head); // chunked SSD scan: dt / cumulative-decay scratch
                 }
                 DecodeMixer::Attention { gate_packed: true, .. } => packed = true,
                 _ => {}
@@ -1256,11 +1259,11 @@ impl<'a> Rec<'a> {
         &mut self,
         pipeline: &wgpu::ComputePipeline,
         layout: &wgpu::BindGroupLayout,
-        bufs: &[&wgpu::Buffer],
+        bufs: &[&dyn crate::wview::AsWeight],
         param: &[u8],
         groups: (u32, u32, u32),
     ) -> Result<()> {
-        let res: Vec<wgpu::BindingResource> = bufs.iter().map(|b| b.as_entire_binding()).collect();
+        let res: Vec<wgpu::BindingResource> = bufs.iter().map(|b| b.binding()).collect();
         self.dispatch_res(pipeline, layout, res, param, groups)
     }
 
@@ -1327,6 +1330,64 @@ pub(crate) fn check_kquant_align(ty: GgmlType, n_in: usize) -> bool {
     }
 }
 
+/// Dense weights of one physical layer the GPU graph multiplies by (mixer + FFN, shared experts included).
+pub(crate) fn layer_dense_names(l: &crate::cpu::DecodeLayer) -> Vec<&str> {
+    let mut dense_names: Vec<&str> = Vec::new();
+    {
+        match &l.mixer {
+            DecodeMixer::Attention { wq, wk, wv, wo, w_attn_gate, .. } => {
+                dense_names.extend([wq.as_str(), wk.as_str(), wv.as_str(), wo.as_str()]);
+                if let Some(g) = w_attn_gate {
+                    dense_names.push(g.as_str());
+                }
+            }
+            DecodeMixer::ShortConv { in_proj, out_proj, .. } => {
+                dense_names.extend([in_proj.as_str(), out_proj.as_str()]);
+            }
+            DecodeMixer::DeltaNet { qkv, z, alpha, beta, out, dp, .. } => {
+                dense_names.extend([qkv.as_str(), z.as_str(), alpha.as_str(), beta.as_str(), out.as_str()]);
+                if let Some(dp) = dp {
+                    dense_names.extend([dp.wk.as_str(), dp.wq.as_str()]);
+                }
+            }
+            DecodeMixer::Mamba2 { in_proj, out_proj, .. } => {
+                dense_names.extend([in_proj.as_str(), out_proj.as_str()]);
+            }
+            DecodeMixer::None => {}
+        }
+        match &l.ffn {
+            DecodeFfn::Dense { gate, up, down, .. } => {
+                // The Dory2.0 MLP is ungated (empty gate name).
+                dense_names.extend([gate.as_str(), up.as_str(), down.as_str()].into_iter().filter(|n| !n.is_empty()));
+            }
+            DecodeFfn::None => {}
+            DecodeFfn::Moe { router, shared, .. } => {
+                dense_names.push(router.as_str());
+                if let Some((sg, su, sd, _)) = shared {
+                    // The Nemotron-H shared expert is ungated (empty gate name).
+                    dense_names.extend([sg.as_str(), su.as_str(), sd.as_str()].into_iter().filter(|n| !n.is_empty()));
+                }
+            }
+        }
+    }
+    dense_names
+}
+
+/// Every dense weight the resident graph needs: the LM head, each layer's and the Dory2.0 extras.
+pub(crate) fn dense_weight_names(desc: &DecodeDesc) -> Vec<&str> {
+    let mut dense_names: Vec<&str> = vec![desc.lm_head.as_str()];
+    for l in &desc.layers {
+        dense_names.extend(layer_dense_names(l));
+    }
+    if let Some(dy) = &desc.dory {
+        dense_names.push(dy.state_update.as_str());
+        for (down, up) in dy.adapters.iter().flatten() {
+            dense_names.extend([down.as_str(), up.as_str()]);
+        }
+    }
+    dense_names
+}
+
 impl GpuDecoder {
     /// Build the GPU-resident decoder/prefiller when every layer weight (and, for MoE models,
     /// every routed expert bank in a single contiguous GPU buffer) is resident in VRAM.
@@ -1344,55 +1405,10 @@ impl GpuDecoder {
             return None;
         };
         let device = &accel.device;
-        let mut dense_names: Vec<&str> = vec![desc.lm_head.as_str()];
-        for l in &desc.layers {
-            match &l.mixer {
-                DecodeMixer::Attention { wq, wk, wv, wo, w_attn_gate, .. } => {
-                    dense_names.extend([wq.as_str(), wk.as_str(), wv.as_str(), wo.as_str()]);
-                    if let Some(g) = w_attn_gate {
-                        dense_names.push(g.as_str());
-                    }
-                }
-                DecodeMixer::ShortConv { in_proj, out_proj, .. } => {
-                    dense_names.extend([in_proj.as_str(), out_proj.as_str()]);
-                }
-                DecodeMixer::DeltaNet { qkv, z, alpha, beta, out, dp, .. } => {
-                    dense_names.extend([qkv.as_str(), z.as_str(), alpha.as_str(), beta.as_str(), out.as_str()]);
-                    if let Some(dp) = dp {
-                        dense_names.extend([dp.wk.as_str(), dp.wq.as_str()]);
-                    }
-                }
-                DecodeMixer::Mamba2 { in_proj, out_proj, .. } => {
-                    dense_names.extend([in_proj.as_str(), out_proj.as_str()]);
-                }
-                DecodeMixer::None => {}
-            }
-            match &l.ffn {
-                DecodeFfn::Dense { gate, up, down, .. } => {
-                    // The Dory2.0 MLP is ungated (empty gate name).
-                    dense_names
-                        .extend([gate.as_str(), up.as_str(), down.as_str()].into_iter().filter(|n| !n.is_empty()));
-                }
-                DecodeFfn::None => {}
-                DecodeFfn::Moe { router, shared, .. } => {
-                    dense_names.push(router.as_str());
-                    if let Some((sg, su, sd, _)) = shared {
-                        // The Nemotron-H shared expert is ungated (empty gate name).
-                        dense_names
-                            .extend([sg.as_str(), su.as_str(), sd.as_str()].into_iter().filter(|n| !n.is_empty()));
-                    }
-                }
-            }
-        }
-        if let Some(dy) = &desc.dory {
-            dense_names.push(dy.state_update.as_str());
-            for (down, up) in dy.adapters.iter().flatten() {
-                dense_names.extend([down.as_str(), up.as_str()]);
-            }
-        }
+        let dense_names = dense_weight_names(&desc);
         for n in &dense_names {
             let ty = inner.gguf.tensor(n).map(|t| format!("{:?}", t.ty)).unwrap_or_default();
-            let Some(w) = accel.weights.get(*n) else {
+            let Some(w) = accel.gpu_weight(n) else {
                 let why = if inner
                     .gguf
                     .tensor(n)
@@ -1703,7 +1719,7 @@ impl GpuDecoder {
                 enc.copy_buffer_to_buffer(cb, 0, sc, 0, (d.conv_floats() * 4) as u64);
             }
         }
-        accel.queue.submit(Some(enc.finish()));
+        crate::profile::submit(&accel.queue, enc.finish());
         saved.len = dn.len;
         dn.saved = Some(saved);
         true
@@ -1728,7 +1744,7 @@ impl GpuDecoder {
                 enc.copy_buffer_to_buffer(sc, 0, cb, 0, (d.conv_floats() * 4) as u64);
             }
         }
-        accel.queue.submit(Some(enc.finish()));
+        crate::profile::submit(&accel.queue, enc.finish());
         dn.len = saved.len;
         dn.hist.truncate(saved.len);
         dn.reset = false;
@@ -1773,13 +1789,13 @@ impl GpuDecoder {
         let mut enc =
             accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("logits_row") });
         enc.copy_buffer_to_buffer(&self.s.logits, 0, &self.s.staging_logits, 0, bytes);
-        accel.queue.submit(Some(enc.finish()));
+        crate::profile::submit(&accel.queue, enc.finish());
         let slice = self.s.staging_logits.slice(..bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        accel.device.poll(wgpu::Maintain::Wait);
+        crate::profile::wait(&accel.device);
         rx.recv().context("wgpu map channel closed")?.context("mapping logits row")?;
         let row: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
         self.s.staging_logits.unmap();
@@ -1939,7 +1955,7 @@ impl GpuDecoder {
                 any_copy = true;
             }
             if any_copy {
-                accel.queue.submit(Some(enc.finish()));
+                crate::profile::submit(&accel.queue, enc.finish());
             }
         }
         entry.k = nk;
@@ -1996,7 +2012,7 @@ impl GpuDecoder {
                     check.extend([gate, up, down].into_iter().filter(|n| !n.is_empty()));
                 }
                 for name in check {
-                    if accel.weights.get(name).is_none_or(|w| w.chunks.len() != 1) {
+                    if accel.gpu_weight(name).is_none_or(|w| w.chunks.len() != 1) {
                         bail!("chunked layer weight {name} requires per-op prefill path");
                     }
                 }
@@ -2073,6 +2089,7 @@ impl GpuDecoder {
         all_logits: bool,
         tap_layers: &[usize],
     ) -> Result<ForwardOut> {
+        let t_chunk = std::time::Instant::now();
         let begin = inner.decode_begin_batch(seq, tokens, start_pos)?;
         let m = begin.n_tokens;
         let pos = begin.start_pos;
@@ -2105,6 +2122,7 @@ impl GpuDecoder {
         };
 
         let queue = &accel.queue;
+        self.moe_cache.lock().unwrap_or_else(|e| e.into_inner()).stats.tokens += m as u64;
         let device = &accel.device;
         {
             let gs = self.seqs.get_mut(&seq).unwrap();
@@ -2212,7 +2230,7 @@ impl GpuDecoder {
                               n_out: usize,
                               rows: usize|
              -> Result<()> {
-                let w = accel.weights.get(name).context("resident weight missing")?;
+                let w = accel.gpu_weight(name).context("resident weight missing")?;
                 if rows >= GEMM_MIN_ROWS && w.chunks.len() == 1 && !no_gemm {
                     if let Some(gemm) = pl.gemm_pipeline(w.ty, n_in) {
                         let n_tiles = (n_out as u32).div_ceil(GEMM_BN);
@@ -2223,6 +2241,7 @@ impl GpuDecoder {
                             n_out: n_out as u32,
                             n_rows: rows as u32,
                             out_tile_x: gx,
+                            w_off: w.chunks[0].buf.w_off(),
                         };
                         return r.dispatch(
                             gemm,
@@ -2236,8 +2255,13 @@ impl GpuDecoder {
                 let (pipe, rpw) = pl.matvec_pipeline(w.ty).context("no matvec kernel")?;
                 if w.chunks.len() == 1 {
                     let (gx, gy) = pl.matvec_groups(w.ty, n_out);
-                    let prm =
-                        MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: rows as u32, out_tile_x: gx };
+                    let prm = MatvecParams {
+                        n_in: n_in as u32,
+                        n_out: n_out as u32,
+                        n_rows: rows as u32,
+                        out_tile_x: gx,
+                        w_off: w.chunks[0].buf.w_off(),
+                    };
                     return r.dispatch(
                         pipe,
                         &pl.layout_ro_ro_rw,
@@ -2251,7 +2275,13 @@ impl GpuDecoder {
                     let mut row_start = 0usize;
                     for c in &w.chunks {
                         let (gx, gy) = pl.matvec_groups(w.ty, c.rows);
-                        let prm = MatvecParams { n_in: n_in as u32, n_out: c.rows as u32, n_rows: 1, out_tile_x: gx };
+                        let prm = MatvecParams {
+                            n_in: n_in as u32,
+                            n_out: c.rows as u32,
+                            n_rows: 1,
+                            out_tile_x: gx,
+                            w_off: c.buf.w_off(),
+                        };
                         let out_res = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: out,
                             offset: (row_start * 4) as u64,
@@ -2260,7 +2290,7 @@ impl GpuDecoder {
                         r.dispatch_res(
                             pipe,
                             &pl.layout_ro_ro_rw,
-                            vec![x.as_entire_binding(), c.buf.as_entire_binding(), out_res],
+                            vec![x.as_entire_binding(), c.buf.binding(), out_res],
                             bytemuck::bytes_of(&prm),
                             (gx, gy, 1),
                         )?;
@@ -2275,7 +2305,13 @@ impl GpuDecoder {
                     let mut row_start = 0usize;
                     for c in &w.chunks {
                         let (gx, gy) = pl.matvec_groups(w.ty, c.rows);
-                        let prm = MatvecParams { n_in: n_in as u32, n_out: c.rows as u32, n_rows: 1, out_tile_x: gx };
+                        let prm = MatvecParams {
+                            n_in: n_in as u32,
+                            n_out: c.rows as u32,
+                            n_rows: 1,
+                            out_tile_x: gx,
+                            w_off: c.buf.w_off(),
+                        };
                         let out_res = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: &s.logits_one,
                             offset: (row_start * 4) as u64,
@@ -2284,7 +2320,7 @@ impl GpuDecoder {
                         r.dispatch_res(
                             pipe,
                             &pl.layout_ro_ro_rw,
-                            vec![s.xf_one.as_entire_binding(), c.buf.as_entire_binding(), out_res],
+                            vec![s.xf_one.as_entire_binding(), c.buf.binding(), out_res],
                             bytemuck::bytes_of(&prm),
                             (gx, gy, 1),
                         )?;
@@ -2304,7 +2340,7 @@ impl GpuDecoder {
                           rows: usize|
              -> Result<()> {
                 matmul_raw(r, name, x, out, n_in, n_out, rows)?;
-                let scale = accel.weights.get(name).map_or(1.0, |w| w.scale);
+                let scale = accel.gpu_weight(name).map_or(1.0, |w| w.scale);
                 if scale != 1.0 {
                     let len = rows * n_out;
                     let g = r.elem_groups(len);
@@ -2334,7 +2370,7 @@ impl GpuDecoder {
                     n_groups: n_groups as u32,
                     out_tile_x: gx,
                     exp_stride_bytes: bank.exp_stride_bytes as u32,
-                    _p1: 0,
+                    w_off: bank.chunks[0].w_off(),
                     _p2: 0,
                     _p3: 0,
                 };
@@ -2393,6 +2429,7 @@ impl GpuDecoder {
                 }
                 Ok(())
             };
+            let mut seg_t0 = std::time::Instant::now();
             for step in &steps {
                 let (ph, il, cond) = match *step {
                     Step::Layer { ph, v, cond } => (ph, v, cond),
@@ -2439,6 +2476,31 @@ impl GpuDecoder {
                     }
                 };
                 let l = &d.layers[ph];
+                // Dense layer that does not fit VRAM: copy its weights (and the next layers') into
+                // the staging ring. The submit first, so every layer that read the slots to be
+                // overwritten is queued ahead of the copies; the GPU runs them while the CPU copies.
+                if let Some(ring) = accel.stream.as_ref().filter(|rg| rg.contains(ph)) {
+                    let todo = ring.plan(ph);
+                    if !todo.is_empty() {
+                        r.pass = None;
+                        let done = std::mem::replace(
+                            &mut enc,
+                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("gpu_forward_seg"),
+                            }),
+                        );
+                        queue.submit(Some(done.finish()));
+                        ring.upload(queue, &inner.gguf, &todo)?;
+                        ring.read_ahead(&inner.gguf, ph);
+                        r.pass = Some(
+                            enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("gpu_forward_seg"),
+                                timestamp_writes: None,
+                            })
+                            .forget_lifetime(),
+                        );
+                    }
+                }
                 // Capture DFlash-2 hidden taps at layer input (`[m, n_taps, hidden]` layout).
                 for (ti_idx, &tl) in tap_layers.iter().enumerate() {
                     if tl == il {
@@ -2852,7 +2914,7 @@ impl GpuDecoder {
                         let pipe = if d.gelu { &pl.gelu_mul } else { &pl.silu_mul };
                         // The resident experts' work (gate/up, gated activation, down, weighted
                         // combine into `fo`) and the shared expert.
-                        let routed = |r: &mut Rec| -> Result<()> {
+                        let routed = |r: &mut Rec, with_shared: bool| -> Result<()> {
                             if hot != 0 {
                                 // 3. Pack gate/up job table on GPU & run single-dispatch MUL_MAT_ID for gate + up
                                 let pj0 =
@@ -2912,7 +2974,7 @@ impl GpuDecoder {
                                 )?;
                             }
                             // 7. Optional shared expert added into `s.fo`
-                            if let Some((sg, su, sd, s_inter)) = shared {
+                            if let (true, Some((sg, su, sd, s_inter))) = (with_shared, shared) {
                                 let slen = m * *s_inter;
                                 if sg.is_empty() {
                                     matmul(r, su, &s.xn, &s.fm, hidden, *s_inter, m)?;
@@ -2954,9 +3016,11 @@ impl GpuDecoder {
                             .forget_lifetime()
                         };
                         if hot == usize::MAX {
-                            routed(&mut r)?;
+                            routed(&mut r, true)?;
                         } else {
-                            // Split layer: experts outside the VRAM arena are computed on the CPU.
+                            // Split layer. GPU-only policy (default): experts outside the VRAM arena are
+                            // copied into a slot the GPU then waits for (or run in waves); with
+                            // `TLLM_EXPERT_CPU_OVERLAP` they are computed on the CPU instead.
                             // Predict the next split layers' routing on the GPU (their routers
                             // applied to this layer's residual through their own pre-FFN norm,
                             // Pre-gated MoE / Strata `ahead()` generalized to several MoE layers),
@@ -3040,7 +3104,8 @@ impl GpuDecoder {
                                     label: Some("gpu_forward_seg"),
                                 }),
                             );
-                            queue.submit(Some(done.finish()));
+                            crate::profile::submit(queue, done.finish());
+                            let host_turn = crate::profile::scope(crate::profile::Bucket::HostTurn);
                             let seg = read_seg(device, &s.staging_seg, route_words, xn_words, pred_words)?;
                             let (xn_host, mut route) = (seg.xn, seg.route);
                             // Bring the routed experts into this layer's VRAM arena (decayed-count
@@ -3048,7 +3113,13 @@ impl GpuDecoder {
                             // slot runs on the CPU.
                             let banks: Vec<&String> =
                                 [gate_exps, up_exps, down_exps].into_iter().filter(|n| !n.is_empty()).collect();
-                            let cold = arena_route(&self.moe_cache, il, hot, &mut route, *top_k, &banks, inner, accel)?;
+                            let t_seg = seg_t0.elapsed().as_nanos() as u64;
+                            let ro = arena_route(&self.moe_cache, il, hot, &mut route, *top_k, &banks, inner, accel)?;
+                            self.moe_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .note_timing(ro.copies, ro.copy_ns, t_seg);
+                            let (cold, waves) = (ro.cold, ro.waves);
                             queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&route));
                             // Read-ahead for the next split layer's predicted experts.
                             let ahead = if pred_meta.is_empty() {
@@ -3073,7 +3144,28 @@ impl GpuDecoder {
                             let mut has_cold = false;
                             if hot != 0 {
                                 r.pass = Some(begin_pass(&mut enc));
-                                routed(&mut r)?;
+                                routed(&mut r, true)?;
+                                if !waves.is_empty() {
+                                    // More distinct experts than slots: save this wave's output, then
+                                    // copy the next group in (the GPU waits for it) and run it.
+                                    copy(&mut r, &s.fo, &s.moe_cold, m * hidden, 0, 0)?;
+                                    for wave in &waves {
+                                        r.pass = None;
+                                        let done = std::mem::replace(
+                                            &mut enc,
+                                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                                label: Some("gpu_forward_seg"),
+                                            }),
+                                        );
+                                        queue.submit(Some(done.finish()));
+                                        arena_wave_load(&self.moe_cache, wave, &banks, inner, accel)?;
+                                        queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&wave.route));
+                                        r.pass = Some(begin_pass(&mut enc));
+                                        routed(&mut r, false)?;
+                                        add(&mut r, &s.moe_cold, &s.fo, m * hidden)?;
+                                    }
+                                    copy(&mut r, &s.moe_cold, &s.fo, m * hidden, 0, 0)?;
+                                }
                                 r.pass = None;
                                 if !cold.is_empty() || !ahead.is_empty() {
                                     let done = std::mem::replace(
@@ -3082,13 +3174,14 @@ impl GpuDecoder {
                                             label: Some("gpu_forward_seg"),
                                         }),
                                     );
-                                    queue.submit(Some(done.finish()));
+                                    crate::profile::submit(queue, done.finish());
                                     if !cold.is_empty() {
                                         self.moe_cache.lock().unwrap_or_else(|e| e.into_inner()).count_overlap();
                                     }
                                 }
                             }
                             if !cold.is_empty() {
+                                let _cpu = crate::profile::scope(crate::profile::Bucket::CpuExperts);
                                 let cold_out = inner.decode_moe_cold_experts(il, &xn_host, m, &cold)?;
                                 if hot == 0 {
                                     queue.write_buffer(&s.fo, 0, bytemuck::cast_slice(&cold_out));
@@ -3098,12 +3191,14 @@ impl GpuDecoder {
                                 }
                             }
                             arena_ahead_copy(&self.moe_cache, &ahead, inner, accel)?;
+                            drop(host_turn);
+                            seg_t0 = std::time::Instant::now();
                             r.pass = Some(begin_pass(&mut enc));
                             if has_cold {
                                 add(&mut r, &s.fo, &s.moe_cold, m * hidden)?;
                             }
                             if hot == 0 {
-                                routed(&mut r)?;
+                                routed(&mut r, true)?;
                             }
                         }
                     }
@@ -3182,7 +3277,7 @@ impl GpuDecoder {
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
             sampler.copy_out(&mut enc);
         }
-        queue.submit(Some(enc.finish()));
+        crate::profile::submit(queue, enc.finish());
 
         let (tx, rx) = std::sync::mpsc::channel();
         let mut pending = 0usize;
@@ -3221,7 +3316,7 @@ impl GpuDecoder {
             });
             pending += 1;
         }
-        device.poll(wgpu::Maintain::Wait);
+        crate::profile::wait(device);
         for _ in 0..pending {
             let (name, res) = rx.recv().context("wgpu map channel closed")?;
             res.with_context(|| format!("mapping {name} readback"))?;
@@ -3272,6 +3367,9 @@ impl GpuDecoder {
             None
         };
         self.seqs.get_mut(&seq).unwrap().len = pos + m;
+        if let Some(ring) = &accel.stream {
+            ring.note_step(t_chunk.elapsed().as_nanos() as u64);
+        }
         Ok((logits_vec, tap_vec))
     }
 }

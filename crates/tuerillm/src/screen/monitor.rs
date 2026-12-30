@@ -51,8 +51,40 @@ pub struct EngineReport {
     pub ram_bytes: u64,
     pub ssd_bytes: u64,
     pub note: String,
+    /// Bytes of the GGUF mapped as GPU buffers (file views), 0 when the weights are tiered.
+    pub mapped_bytes: u64,
+    /// MoE layers that still compute experts on the CPU.
+    pub cpu_layers: u64,
     /// Routed expert uses on MoE layers larger than VRAM: (already on GPU, copied to GPU, on CPU).
     pub experts: Option<(u64, u64, u64)>,
+    /// GPU-only residency counters (stalls, CPU-computed layers/experts); `None` when nothing is split.
+    pub residency: Option<Residency>,
+}
+
+/// Prediction-driven residency counters since the model loaded (from the status `residency` report).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Residency {
+    pub tokens: u64,
+    /// Times the GPU waited on an upload (expert copy or streamed dense layer) and the host time of those waits.
+    pub stalls: u64,
+    pub stall_ms: f64,
+    /// Experts / layers computed on the CPU (target 0).
+    pub cpu_experts: u64,
+    pub cpu_layers: u64,
+}
+
+impl Residency {
+    /// `stalls 0.40/tok (1.2 ms/tok) · CPU layers 0 · CPU experts 0`.
+    pub fn summary(&self) -> String {
+        let tok = self.tokens.max(1) as f64;
+        format!(
+            "stalls {:.2}/tok ({:.1} ms/tok) · CPU layers {} · CPU experts {}",
+            self.stalls as f64 / tok,
+            self.stall_ms / tok,
+            self.cpu_layers,
+            self.cpu_experts
+        )
+    }
 }
 
 /// One reading of everything.
@@ -186,6 +218,9 @@ impl Panel {
                 (if on_gpu { t.success } else { t.warning }, e.path.clone()),
                 (t.muted, " · on GPU ".into()),
                 (Style::default(), gib(e.gpu_bytes)),
+                (t.muted, if e.mapped_bytes > 0 { " · mapped ".into() } else { String::new() }),
+                (Style::default(), if e.mapped_bytes > 0 { gib(e.mapped_bytes) } else { String::new() }),
+                (t.muted, format!(" · CPU layers {}", e.cpu_layers)),
                 (t.muted, " · RAM ".into()),
                 (Style::default(), gib(e.ram_bytes)),
                 (t.muted, " · mmap from SSD ".into()),
@@ -200,6 +235,13 @@ impl Panel {
                         Style::default(),
                         format!("{:.0}% in VRAM, {:.0}% copied in, {:.0}% CPU", pct(hit), pct(load), pct(cpu)),
                     ));
+                }
+            }
+            if let Some(rs) = e.residency.as_ref().filter(|r| r.tokens > 0) {
+                if let Some(last) = out.last_mut() {
+                    last.push((t.muted, " · ".into()));
+                    let cpu = rs.cpu_layers + rs.cpu_experts;
+                    last.push((if cpu > 0 { t.warning } else { Style::default() }, rs.summary()));
                 }
             }
             if !e.note.is_empty() {
@@ -336,9 +378,21 @@ impl Sampler {
                     ram_bytes: e["ram_bytes"].as_u64().unwrap_or(0),
                     ssd_bytes: e["ssd_bytes"].as_u64().unwrap_or(0),
                     note: e["note"].as_str().unwrap_or("").to_owned(),
+                    mapped_bytes: e["file_views"]["mapped_bytes"].as_u64().unwrap_or(0),
+                    cpu_layers: e["cpu_layers"].as_u64().unwrap_or(0),
                     experts: e["expert_cache"].as_object().map(|c| {
                         let n = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
                         (n("hits"), n("loads"), n("cpu"))
+                    }),
+                    residency: e["residency"].as_object().map(|c| {
+                        let n = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
+                        Residency {
+                            tokens: n("tokens"),
+                            stalls: n("stalls"),
+                            stall_ms: c.get("stall_ms").and_then(Value::as_f64).unwrap_or(0.0),
+                            cpu_experts: n("cpu_experts"),
+                            cpu_layers: n("cpu_layers") + n("cpu_dense_layers"),
+                        }
                     }),
                 });
             }
@@ -571,6 +625,22 @@ mod tests {
         let pid = "1234 (tuerillm serve) S 1 1234 1234 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 30 0";
         assert_eq!(parse_pid_stat_ticks(pid), Some(300));
         assert_eq!(parse_vm_rss("Name:\tx\nVmRSS:\t  2048 kB\n"), Some(2048 * 1024));
+    }
+
+    #[test]
+    fn engine_residency_counters_parse_and_summarize() {
+        let status = serde_json::json!({
+            "uptime_secs": 5,
+            "models": [],
+            "engine": {"m.gguf": {
+                "device": "Apple M4", "path": "GPU graph", "gpu_bytes": 1, "ram_bytes": 0, "ssd_bytes": 0,
+                "residency": {"tokens": 10, "stalls": 4, "stall_ms": 12.0, "cpu_experts": 0, "cpu_layers": 0, "cpu_dense_layers": 0}
+            }}
+        });
+        let s = Sampler::default().server(&status);
+        let r = s.engine[0].residency.clone().expect("residency parsed");
+        assert_eq!(r.stalls, 4);
+        assert_eq!(r.summary(), "stalls 0.40/tok (1.2 ms/tok) · CPU layers 0 · CPU experts 0");
     }
 
     #[test]

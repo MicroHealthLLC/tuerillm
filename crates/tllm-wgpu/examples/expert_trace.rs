@@ -374,7 +374,13 @@ impl Sim {
                 self.st.needed += needed.len() as u64;
                 self.st.hit += before.len() as u64;
                 self.st.sync_loads += loads.len() as u64;
-                self.st.cpu += (needed.len() - before.len() - loads.len()) as u64;
+                let left = (needed.len() - before.len() - loads.len()) as u64;
+                if self.cfg.policy.gpu_only {
+                    // GPU-only: what found no slot runs in a later wave on the GPU (one more copy the GPU waits for).
+                    self.st.sync_loads += left;
+                } else {
+                    self.st.cpu += left;
+                }
                 self.st.routings += 1;
                 // SSD tier accounting for the experts VRAM did not already hold.
                 let pend = std::mem::take(&mut pending[o]);
@@ -442,13 +448,15 @@ impl Sim {
                         sel.dedup();
                     }
                     let mut loaded: Vec<usize> = Vec::new();
+                    let tk = shapes[dst].1 as f32;
+                    let scored: Vec<(usize, f32)> = if self.cfg.mode == Mode::Oracle {
+                        sel.iter().map(|&e| (e, 1.0)).collect()
+                    } else {
+                        ranked.iter().take(k).map(|r| (r.0, (r.1 * tk).min(1.0))).collect()
+                    };
+                    // Predicted reuse feeds the eviction score; experts predicted within the protected lead are spared.
+                    self.arenas[dst].note_reuse(&scored, d <= self.cfg.params.lookahead);
                     if d <= self.cfg.params.vram_lead {
-                        let tk = shapes[dst].1 as f32;
-                        let scored: Vec<(usize, f32)> = if self.cfg.mode == Mode::Oracle {
-                            sel.iter().map(|&e| (e, 1.0)).collect()
-                        } else {
-                            ranked.iter().take(k).map(|r| (r.0, (r.1 * tk).min(1.0))).collect()
-                        };
                         let l = self.arenas[dst].plan_ahead_conf(&scored, self.cfg.loads_cap, tick);
                         self.st.early_loads += l.len() as u64;
                         loaded = l.iter().map(|x| x.0).collect();
@@ -516,6 +524,10 @@ fn row(name: &str, s: &Stats, tokens: usize, chunk: usize, nl: usize) -> String 
         100.0 * s.routings_with_pred as f64 / s.routings.max(1) as f64,
         (s.sync_loads + s.early_loads) as f64 / (tokens.max(1) as f64 / chunk.max(1) as f64),
         100.0 * early_waste,
+    ) + &format!(
+        " | {:5.2} | {:5.2}",
+        s.sync_loads as f64 / (tokens.max(1) as f64 / chunk.max(1) as f64),
+        s.cpu as f64 / (tokens.max(1) as f64 / chunk.max(1) as f64),
     )
 }
 
@@ -558,11 +570,29 @@ fn configs(frac: f32, chunk: usize) -> Vec<Cfg> {
         mk("ours, 4 ahead, vram 2", Mode::Ours, PredictParams { lookahead: 4, ..PredictParams::default() }, 1),
         mk("ours, vram lead 1", Mode::Ours, PredictParams { vram_lead: 1, ..PredictParams::default() }, 1),
         mk("ours, vram lead 3", Mode::Ours, PredictParams { vram_lead: 3, ..PredictParams::default() }, 1),
+        mk("ours, margin 0", Mode::Ours, PredictParams { early_margin: Some(0.0), ..PredictParams::default() }, 1),
+        mk("ours, margin .1", Mode::Ours, PredictParams { early_margin: Some(0.1), ..PredictParams::default() }, 1),
+        mk("ours, margin .2", Mode::Ours, PredictParams { early_margin: Some(0.2), ..PredictParams::default() }, 1),
+        mk(
+            "ours, margin 0, lead 3",
+            Mode::Ours,
+            PredictParams { early_margin: Some(0.0), vram_lead: 3, ..PredictParams::default() },
+            1,
+        ),
+        Cfg {
+            loads_cap: 16,
+            ..mk(
+                "ours, margin 0, lead 3, cap 16",
+                Mode::Ours,
+                PredictParams { early_margin: Some(0.0), vram_lead: 3, ..PredictParams::default() },
+                1,
+            )
+        },
     ]
 }
 
 fn header() -> String {
-    "predictor                  | recall@sel d=1/2/3 (MoE layers)| sel  | VRAM  | VRAM+ | SSD stall (lead>=2 / >=1 / per step) | cover | lead | w/pred | PCIe/ | early\n\
+    "predictor                  | recall@sel d=1/2/3 (MoE layers)| sel  | VRAM  | VRAM+ | SSD stall (lead>=2 / >=1 / per step) | cover | lead | w/pred | PCIe/ | early | GPU-wait copies/step | CPU experts/step\n\
      (slot budget = fraction of experts per layer resident)       |                       | size | hit   | +sync |                           |       | (lay)|        | token | waste"
         .into()
 }
@@ -669,7 +699,7 @@ fn pareto(path: &str, frac: f32) -> anyhow::Result<()> {
         for &decay in &[0.98f32, 0.99, 0.995, 0.999] {
             for &(hyst, margin) in &[(1.0f32, 0.25f32), (1.5, 0.5), (2.5, 1.0)] {
                 let mut cfg = base[idx].clone();
-                cfg.policy = SlotPolicy { decay, hyst, margin, early_margin: early };
+                cfg.policy = SlotPolicy { decay, hyst, margin, early_margin: early, ..SlotPolicy::default() };
                 let s = evaluate(&tr, &cfg, &prompts);
                 println!(
                     "{label} | {decay} {hyst} {margin} {} | {:.1}% | {:.2} | {:.1}% {:.1}%",

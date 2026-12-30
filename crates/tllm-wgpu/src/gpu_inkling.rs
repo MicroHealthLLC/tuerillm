@@ -26,7 +26,8 @@
 //! draft is exact.
 
 use crate::expert_arena::{
-    arena_ahead_copy, arena_ahead_plan, arena_route, pred_cands, read_seg, Ahead, PredTarget, PRED_ROWS,
+    arena_ahead_copy, arena_ahead_plan, arena_route, arena_wave_load, pred_cands, read_seg, Ahead, PredTarget,
+    PRED_ROWS,
 };
 use crate::expert_predict::MAX_LEAD;
 use std::collections::HashMap;
@@ -34,6 +35,7 @@ use std::num::NonZeroU64;
 
 use anyhow::{bail, Context, Result};
 use bytemuck::{Pod, Zeroable};
+use tllm_core::device_sample::SampleCandidates;
 use tllm_core::kv::SeqId;
 
 use crate::backend::{GpuExpertBank, WgpuAccel};
@@ -41,6 +43,7 @@ use crate::cpu::{CpuGgufBackend, InkDesc, InkWRef};
 use crate::gpu_decode::{
     check_kquant_align, f32_buf, scratch_buf, staging_buf, CopyParams, Pipes, Rec, ScaleParams, PARAM_SLOT, PARAM_SLOTS,
 };
+use crate::gpu_sample::{GpuSampler, SampleReq};
 use crate::moe_shaders::{MoeCombineParams, MoePackJobsParams, MoeRouteParams, MulMatIdParams};
 use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, RmsNormParams, SituParams, GEMM_BM, GEMM_BN};
 
@@ -880,6 +883,11 @@ pub(crate) struct InklingGpuDecoder {
     chunk_cap: usize,
     wave_cap: usize,
     max_tokens: usize,
+    /// GPU reduction of the last logits row (greedy argmax / sampling candidates); `None` when the
+    /// vocabulary does not fit the sampler.
+    sampler: Option<GpuSampler>,
+    sample_req: Option<SampleReq>,
+    sample_out: Option<SampleCandidates>,
 }
 
 fn rd_buf(device: &wgpu::Device, label: &str, floats: usize) -> wgpu::Buffer {
@@ -1205,6 +1213,10 @@ impl InklingGpuDecoder {
             chunk_cap,
             wave_cap,
             max_tokens,
+            sampler: GpuSampler::supports(desc.vocab_unpadded, accel.max_single_buf)
+                .then(|| GpuSampler::new(device, desc.vocab_unpadded)),
+            sample_req: None,
+            sample_out: None,
             desc,
         })
     }
@@ -1212,6 +1224,34 @@ impl InklingGpuDecoder {
     /// Number of MoE layers whose non-resident experts run on the CPU.
     pub(crate) fn expert_arena_stats(&self) -> crate::gpu_decode::ExpertArenaStats {
         self.moe_cache.lock().map(|g| g.stats).unwrap_or_default()
+    }
+
+    /// Whether single-row decode steps can be reduced on the GPU.
+    pub(crate) fn can_sample(&self) -> bool {
+        self.sampler.is_some()
+    }
+
+    /// Ask the next single-row chunk to reduce its logits row on the GPU; [`Self::take_sample_result`]
+    /// returns the reduction (the row stays on the device for [`Self::read_logits_row`]).
+    pub(crate) fn set_sample_request(&mut self, req: Option<SampleReq>) {
+        self.sample_req = req;
+        self.sample_out = None;
+    }
+
+    pub(crate) fn take_sample_result(&mut self) -> Option<SampleCandidates> {
+        self.sample_req = None;
+        self.sample_out.take()
+    }
+
+    /// The last chunk's logits row (still on the device after a GPU-sampled step): the fallback for
+    /// requests whose candidates are not enough. `vocab_unpadded` wide, like the full path.
+    pub(crate) fn read_logits_row(&self, accel: &WgpuAccel) -> Result<Vec<f32>> {
+        let n = self.desc.vocab_unpadded;
+        let mut enc =
+            accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ink_logits_row") });
+        enc.copy_buffer_to_buffer(&self.s.logits, 0, &self.s.staging_logits, 0, (n * 4) as u64);
+        accel.queue.submit(Some(enc.finish()));
+        Ok(read_staging(&accel.device, &[(&self.s.staging_logits, n)])?.remove(0))
     }
 
     pub(crate) fn split_layers(&self) -> usize {
@@ -1290,7 +1330,7 @@ impl InklingGpuDecoder {
                 enc.copy_buffer_to_buffer(&entry.k[slot], 0, &nk[slot], 0, bytes);
                 enc.copy_buffer_to_buffer(&entry.v[slot], 0, &nv[slot], 0, bytes);
             }
-            accel.queue.submit(Some(enc.finish()));
+            crate::profile::submit(&accel.queue, enc.finish());
         }
         entry.k = nk;
         entry.v = nv;
@@ -1350,6 +1390,9 @@ impl InklingGpuDecoder {
         per_token: bool,
     ) -> Result<(Vec<Vec<f32>>, usize)> {
         let n = tokens.len();
+        self.moe_cache.lock().unwrap_or_else(|e| e.into_inner()).stats.tokens += n as u64;
+        let sample_req =
+            if need_logits && !per_token && n == 1 && self.sampler.is_some() { self.sample_req.take() } else { None };
         let emb = inner.ink_begin_batch(seq, tokens, start_pos)?;
         self.ensure_scratch(accel, n)?;
         self.ensure_seq(accel, seq, start_pos + n)?;
@@ -1473,6 +1516,12 @@ impl InklingGpuDecoder {
                 (g.0, g.1, 1),
             )?;
         }
+        if let (Some(req), Some(sampler)) = (&sample_req, &self.sampler) {
+            let mut pass = enc
+                .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ink_sample"), timestamp_writes: None })
+                .forget_lifetime();
+            sampler.encode(device, queue, &mut pass, &s.logits, req);
+        }
         let kv_floats = consumed * self.dims.kv_sum2;
         let mut off = 0u64;
         for (slot, &d) in self.desc.slot_kv_dims.iter().enumerate() {
@@ -1482,10 +1531,20 @@ impl InklingGpuDecoder {
             enc.copy_buffer_to_buffer(&gs.v[slot], src, &s.staging_kv, off + bytes, bytes);
             off += 2 * bytes;
         }
+        let n_rows = if sample_req.is_some() { 0 } else { n_rows };
         if n_rows > 0 {
             enc.copy_buffer_to_buffer(&s.logits, 0, &s.staging_logits, 0, (n_rows * vocab * 4) as u64);
         }
-        queue.submit(Some(enc.finish()));
+        if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
+            sampler.copy_out(&mut enc);
+        }
+        crate::profile::submit(queue, enc.finish());
+        let (stx, srx) = std::sync::mpsc::channel();
+        if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
+            sampler.map_async(move |res| {
+                let _ = stx.send(res);
+            });
+        }
 
         let n_snaps = if per_token { consumed } else { 1 };
         let mut reads: Vec<(&wgpu::Buffer, usize)> =
@@ -1497,6 +1556,10 @@ impl InklingGpuDecoder {
         let kv_rows = res.next().unwrap();
         let conv_rows = res.next().unwrap();
         let logits = res.next();
+        if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
+            srx.recv().context("wgpu map channel closed")?.context("mapping sample record")?;
+            self.sample_out = Some(sampler.finish_read());
+        }
 
         inner.ink_store_kv(seq, start_pos, consumed, &kv_rows);
         for j in 0..n_snaps {
@@ -1562,7 +1625,7 @@ fn read_staging(device: &wgpu::Device, bufs: &[(&wgpu::Buffer, usize)]) -> Resul
         });
         pending += 1;
     }
-    device.poll(wgpu::Maintain::Wait);
+    crate::profile::wait(device);
     for _ in 0..pending {
         let (i, res) = rx.recv().context("wgpu map channel closed")?;
         res.with_context(|| format!("mapping inkling readback {i}"))?;
@@ -1649,7 +1712,13 @@ impl<'a, 'r> Gb<'a, 'r> {
                 let n_tiles = (n_out as u32).div_ceil(GEMM_BN);
                 let (gx, gy) = tiled_workgroups(n_tiles, max_wg);
                 let gz = (rows as u32).div_ceil(GEMM_BM);
-                let prm = MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: rows as u32, out_tile_x: gx };
+                let prm = MatvecParams {
+                    n_in: n_in as u32,
+                    n_out: n_out as u32,
+                    n_rows: rows as u32,
+                    out_tile_x: gx,
+                    w_off: gw.chunks[0].buf.w_off(),
+                };
                 return self.r.dispatch(
                     gemm,
                     &pl.layout_ro_ro_rw,
@@ -1661,7 +1730,13 @@ impl<'a, 'r> Gb<'a, 'r> {
         }
         let (pipe, rpw) = pl.matvec_pipeline(gw.ty).context("no matvec kernel")?;
         let (gx, gy) = pl.matvec_groups(gw.ty, n_out);
-        let prm = MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: rows as u32, out_tile_x: gx };
+        let prm = MatvecParams {
+            n_in: n_in as u32,
+            n_out: n_out as u32,
+            n_rows: rows as u32,
+            out_tile_x: gx,
+            w_off: gw.chunks[0].buf.w_off(),
+        };
         self.r.dispatch(
             pipe,
             &pl.layout_ro_ro_rw,
@@ -1680,7 +1755,13 @@ impl<'a, 'r> Gb<'a, 'r> {
         let mut row_start = 0usize;
         for c in &gw.chunks {
             let (gx, gy) = pl.matvec_groups(gw.ty, c.rows);
-            let prm = MatvecParams { n_in: w.n_in as u32, n_out: c.rows as u32, n_rows: 1, out_tile_x: gx };
+            let prm = MatvecParams {
+                n_in: w.n_in as u32,
+                n_out: c.rows as u32,
+                n_rows: 1,
+                out_tile_x: gx,
+                w_off: c.buf.w_off(),
+            };
             let out_res = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: out,
                 offset: (row_start * 4) as u64,
@@ -1689,7 +1770,7 @@ impl<'a, 'r> Gb<'a, 'r> {
             self.r.dispatch_res(
                 pipe,
                 &pl.layout_ro_ro_rw,
-                vec![x.as_entire_binding(), c.buf.as_entire_binding(), out_res],
+                vec![x.as_entire_binding(), c.buf.binding(), out_res],
                 bytemuck::bytes_of(&prm),
                 (gx, gy, 1),
             )?;
@@ -1715,7 +1796,7 @@ impl<'a, 'r> Gb<'a, 'r> {
             n_groups: n_groups as u32,
             out_tile_x: gx,
             exp_stride_bytes: bank.exp_stride_bytes as u32,
-            _p1: 0,
+            w_off: bank.chunks[0].w_off(),
             _p2: 0,
             _p3: 0,
         };
@@ -2251,13 +2332,15 @@ impl<'a, 'r> Gb<'a, 'r> {
                 &mut *self.enc,
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ink_forward_seg") }),
             );
-            queue.submit(Some(done.finish()));
+            crate::profile::submit(queue, done.finish());
+            let host_turn = crate::profile::scope(crate::profile::Bucket::HostTurn);
             let seg = read_seg(device, &s.staging_seg, route_words, xn_words, pred_words)?;
             let (xn_host, mut route) = (seg.xn, seg.route);
             // Route onto this layer's VRAM expert arena (copying in what the slot policy admits);
             // the rest runs on the CPU.
             let banks = [&l.gate_up, &l.down];
-            let cold = arena_route(&d.moe_cache, ip, hot, &mut route, top_k, &banks, self.inner, accel)?;
+            let ro = arena_route(&d.moe_cache, ip, hot, &mut route, top_k, &banks, self.inner, accel)?;
+            let (cold, waves) = (ro.cold, ro.waves);
             queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&route));
             let ahead = if pred_meta.is_empty() {
                 Ahead::none()
@@ -2289,6 +2372,26 @@ impl<'a, 'r> Gb<'a, 'r> {
             if hot != 0 {
                 self.r.pass = Some(begin(&mut *self.enc));
                 routed(self)?;
+                if !waves.is_empty() {
+                    // More distinct experts than slots: accumulate the waves in `moe_cold`.
+                    self.copy(&s.moe_out, &s.moe_cold, m * h, 0, 0)?;
+                    for wave in &waves {
+                        self.r.pass = None;
+                        let done = std::mem::replace(
+                            &mut *self.enc,
+                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("ink_forward_seg"),
+                            }),
+                        );
+                        queue.submit(Some(done.finish()));
+                        arena_wave_load(&d.moe_cache, wave, &banks, self.inner, accel)?;
+                        queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&wave.route));
+                        self.r.pass = Some(begin(&mut *self.enc));
+                        routed(self)?;
+                        self.add(&s.moe_cold, &s.moe_out, m * h)?;
+                    }
+                    self.copy(&s.moe_cold, &s.moe_out, m * h, 0, 0)?;
+                }
                 self.r.pass = None;
                 if !cold.is_empty() || !ahead.is_empty() {
                     let done = std::mem::replace(
@@ -2296,14 +2399,18 @@ impl<'a, 'r> Gb<'a, 'r> {
                         device
                             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ink_forward_seg") }),
                     );
-                    queue.submit(Some(done.finish()));
+                    crate::profile::submit(queue, done.finish());
                     if !cold.is_empty() {
                         d.moe_cache.lock().unwrap_or_else(|e| e.into_inner()).count_overlap();
                     }
                 }
             }
-            let cold_out =
-                if cold.is_empty() { None } else { Some(self.inner.ink_moe_cold_experts(ip, &xn_host, m, &cold)?) };
+            let cold_out = if cold.is_empty() {
+                None
+            } else {
+                let _cpu = crate::profile::scope(crate::profile::Bucket::CpuExperts);
+                Some(self.inner.ink_moe_cold_experts(ip, &xn_host, m, &cold)?)
+            };
             if hot == 0 {
                 let out_host = cold_out.unwrap_or_else(|| vec![0.0; m * h]);
                 queue.write_buffer(&s.moe_out, 0, bytemuck::cast_slice(&out_host));
@@ -2312,6 +2419,7 @@ impl<'a, 'r> Gb<'a, 'r> {
                 has_cold = true;
             }
             arena_ahead_copy(&d.moe_cache, &ahead, self.inner, accel)?;
+            drop(host_turn);
             self.r.pass = Some(begin(&mut *self.enc));
             if has_cold {
                 self.add(&s.moe_out, &s.moe_cold, m * h)?;

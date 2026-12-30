@@ -24,7 +24,7 @@ mod inkling2;
 pub(crate) mod nemotron_h;
 #[cfg(test)]
 pub(crate) mod nemotron_h_test;
-pub(crate) use decode_api::{DecodeDesc, DecodeFfn, DecodeMixer};
+pub(crate) use decode_api::{DecodeDesc, DecodeFfn, DecodeLayer, DecodeMixer};
 pub(crate) use dory2::Dory2Model;
 #[doc(hidden)]
 pub use inkling2::{build_synthetic_inkling2_loop_gguf, build_synthetic_inkling2_nvfp4_gguf};
@@ -312,7 +312,11 @@ pub fn plan_tiered_placement(
     }
 
     // Sort by (priority, layer_index, name) so hot layers & shared structures always win VRAM.
-    regular.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    // Tensors outside any block (`blk.N`: LM head, loop-seam / conditioning weights) rank before the
+    // blocks of the same priority: every layer needs them, so they never end up streamed or on the CPU.
+    regular.sort_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| a.1.wrapping_add(1).cmp(&b.1.wrapping_add(1))).then_with(|| a.2.cmp(&b.2))
+    });
 
     for (prio, _layer, name, bytes, ty, chunkable) in regular {
         let gpu_eligible = budget.vram_bytes > 0
@@ -3257,7 +3261,7 @@ pub(crate) mod tests {
             )
             .build();
 
-        let dir = std::env::temp_dir().join(format!("tllm-wgpu-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tllm-wgpu-{tag}-{}", crate::test_uid()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("model.gguf");
         std::fs::write(&path, bytes).unwrap();
@@ -3540,7 +3544,7 @@ pub(crate) mod tests {
             )
             .build();
 
-        let dir = std::env::temp_dir().join(format!("tllm-wgpu-moe-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tllm-wgpu-moe-{}", crate::test_uid()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("moe.gguf");
         std::fs::write(&path, bytes).unwrap();
@@ -3593,7 +3597,7 @@ pub(crate) mod tests {
                 f32_bytes(&vec![0.1; hidden * vocab]),
             )
             .build();
-        let dir = std::env::temp_dir().join(format!("tllm-wgpu-unsup-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tllm-wgpu-unsup-{}", crate::test_uid()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bad.gguf");
         std::fs::write(&path, bytes).unwrap();
@@ -3765,7 +3769,7 @@ pub(crate) mod tests {
             .tensor("output_norm.weight", &[hidden as u64], GgmlType::F32, f32_bytes(&ones_h))
             .build();
 
-        let dir = std::env::temp_dir().join(format!("tllm-wgpu-lfm2-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tllm-wgpu-lfm2-{}", crate::test_uid()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("lfm2moe.gguf");
         std::fs::write(&path, bytes).unwrap();
@@ -4069,7 +4073,7 @@ pub(crate) mod tests {
             )
             .build();
 
-        let dir = std::env::temp_dir().join(format!("tllm-wgpu-qwen35-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tllm-wgpu-qwen35-{tag}-{}", crate::test_uid()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("qwen35moe.gguf");
         std::fs::write(&path, bytes).unwrap();
@@ -4289,10 +4293,11 @@ pub(crate) mod tests {
             )
             .build();
         let dir = std::env::temp_dir().join(format!(
-            "tllm-wgpu-glimmer-{}-{}-{}",
+            "tllm-wgpu-glimmer-{}-{}-{}-{}",
             n_layers,
             rope_base as u64,
-            (post_scale * 100.0) as u32
+            (post_scale * 100.0) as u32,
+            crate::test_uid(),
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("glimmer.gguf");
@@ -4307,7 +4312,7 @@ pub(crate) mod tests {
     fn synthetic_ricursive_matches_reference_forward() {
         use tllm_core::ripple_ref::{RippleDims, RippleWeights, VresStyle};
         let tokens: Vec<u32> = vec![3, 7, 1, 19, 5, 11, 2, 23, 8];
-        let dir = std::env::temp_dir().join(format!("tllm-wgpu-ripple-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tllm-wgpu-ripple-{}", crate::test_uid()));
         let item = |seq: u64, toks: &[u32], start: usize| ForwardItem {
             seq,
             tokens: toks.to_vec(),
