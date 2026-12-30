@@ -39,7 +39,19 @@ mod ssm;
 pub(crate) const PARAM_SLOT: u64 = 256;
 pub(crate) const PARAM_SLOTS: usize = 8192;
 /// Maximum prompt tokens executed in one GPU command buffer (caps scratch VRAM to ~32 MiB).
-pub(crate) const GPU_PREFILL_CHUNK: usize = 128;
+const DEFAULT_PREFILL_CHUNK: usize = 128;
+
+/// Prompt tokens per GPU command buffer: `TLLM_WGPU_PREFILL_CHUNK` (Strata's microbatch is 256 on 16 GB Macs),
+/// default 128. Scratch grows with it; the Inkling graph additionally caps it by its block-arena budget.
+pub(crate) fn prefill_chunk() -> usize {
+    static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *C.get_or_init(|| {
+        std::env::var("TLLM_WGPU_PREFILL_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(DEFAULT_PREFILL_CHUNK, |v| v.clamp(1, 4096))
+    })
+}
 
 pub const ATTN_DECODE_WGSL: &str = r#"
 struct Params {
@@ -1252,9 +1264,118 @@ pub(crate) struct Rec<'a> {
     pub(crate) pass: Option<wgpu::ComputePass<'static>>,
     pub(crate) slot: usize,
     pub(crate) max_wg: u32,
+    /// The encoder the pass was begun on; only kept (`Some`) by the decode graph so a kernel-profiling
+    /// [`profile::GpuTimer`] can open one timestamped pass per dispatch. Split points take it with [`Rec::enc`].
+    pub(crate) enc: Option<wgpu::CommandEncoder>,
+    pub(crate) timer: Option<crate::profile::GpuTimer>,
+}
+
+impl Pipes {
+    fn names(&self, out: &mut HashMap<usize, String>) {
+        let mut add = |p: &wgpu::ComputePipeline, n: &str| {
+            out.insert(p as *const wgpu::ComputePipeline as usize, n.to_owned());
+        };
+        add(&self.attn, "attn/decode");
+        add(&self.shortconv, "conv/shortconv");
+        add(&self.copy, "elem/copy");
+        add(&self.add, "elem/add");
+        add(&self.sigmoid_mul, "elem/sigmoid_mul");
+        add(&self.scale_softcap, "elem/scale_softcap");
+        add(&self.dn_conv, "conv/dn_conv");
+        add(&self.dn_l2, "gdp/l2norm");
+        add(&self.dn_step, "gdp/delta_step");
+        add(&self.dn_norm, "gdp/gated_norm");
+        add(&self.split_qgate, "elem/split_qgate");
+        add(&self.shared_gate, "elem/shared_gate");
+    }
+}
+
+impl GpuDecoder {
+    /// Pipeline-address -> `group/kernel` names for the kernel profiler (`TLLM_WGPU_PROFILE=kernels`).
+    fn kernel_names(&self, accel: &WgpuAccel) -> HashMap<usize, String> {
+        use GgmlType as T;
+        let mut out = HashMap::new();
+        self.pipes.names(&mut out);
+        self.ssm.names(&mut out);
+        self.dory.names(&mut out);
+        let pl = &accel.pipelines;
+        let mut add = |p: &wgpu::ComputePipeline, n: String| {
+            out.insert(p as *const wgpu::ComputePipeline as usize, n);
+        };
+        add(&pl.rms_norm, "norm/rms".into());
+        add(&pl.rope, "elem/rope".into());
+        add(&pl.silu_mul, "elem/silu_mul".into());
+        add(&pl.gelu_mul, "elem/gelu_mul".into());
+        add(&pl.attn_prefill, "attn/prefill".into());
+        add(&pl.moe.route, "moe/route".into());
+        add(&pl.moe.pack_jobs, "moe/pack_jobs".into());
+        add(&pl.moe.combine, "moe/combine".into());
+        for ty in [
+            T::F32,
+            T::F16,
+            T::BF16,
+            T::Q2_0,
+            T::Q4_0,
+            T::Q4_1,
+            T::Q5_0,
+            T::Q5_1,
+            T::Q8_0,
+            T::Q2K,
+            T::Q3K,
+            T::Q4K,
+            T::Q5K,
+            T::Q6K,
+            T::IQ4NL,
+            T::IQ4XS,
+            T::MXFP4,
+            T::NVFP4,
+        ] {
+            if let Some((p, _)) = pl.matvec_pipeline(ty) {
+                add(p, format!("matvec/{ty:?}"));
+            }
+            if let Some((p, _)) = pl.matvec_pipeline_for(ty, 3072) {
+                add(p, format!("matvec/{ty:?}"));
+            }
+            if let Some(p) = pl.gemm_pipeline(ty, 3072) {
+                add(p, format!("gemm/{ty:?}"));
+            }
+            if let Some(p) = pl.moe.mul_mat_id_pipeline(ty) {
+                add(p, format!("moe/mul_mat_id_{ty:?}"));
+            }
+        }
+        add(&pl.matvec_bf16_4r, "matvec/BF16".into());
+        add(&pl.matvec_f16_4r, "matvec/F16".into());
+        out
+    }
 }
 
 impl<'a> Rec<'a> {
+    /// The encoder (decode graph only; valid while no compute pass is open on it).
+    pub(crate) fn enc(&mut self) -> &mut wgpu::CommandEncoder {
+        self.enc.as_mut().expect("Rec has no encoder")
+    }
+
+    /// With kernel profiling on: end the current pass and open a fresh one timestamped around the next dispatch.
+    fn begin_timed_pass(&mut self, pipeline: &wgpu::ComputePipeline) {
+        let (Some(timer), Some(enc)) = (self.timer.as_mut(), self.enc.as_mut()) else { return };
+        if self.pass.is_none() {
+            return;
+        }
+        self.pass = None;
+        let (set, slot) = timer.next(self.device, pipeline);
+        self.pass = Some(
+            enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gpu_forward_timed"),
+                timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                    query_set: timer.set(set),
+                    beginning_of_pass_write_index: Some(slot),
+                    end_of_pass_write_index: Some(slot + 1),
+                }),
+            })
+            .forget_lifetime(),
+        );
+    }
+
     pub(crate) fn dispatch(
         &mut self,
         pipeline: &wgpu::ComputePipeline,
@@ -1294,6 +1415,9 @@ impl<'a> Rec<'a> {
             entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: b });
         }
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries });
+        if self.timer.is_some() {
+            self.begin_timed_pass(pipeline);
+        }
         let pass = self.pass.as_mut().context("compute pass closed")?;
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bg, &[]);
@@ -1964,7 +2088,7 @@ impl GpuDecoder {
         Ok(())
     }
 
-    /// Forward `tokens` (`m >= 1`, chunked to [`GPU_PREFILL_CHUNK`]) on the GPU in one command
+    /// Forward `tokens` (`m >= 1`, chunked to [`prefill_chunk`]) on the GPU in one command
     /// buffer per chunk.
     ///
     /// - When `need_logits && !all_logits`, returns a 1-element `Vec` with the final token's logits.
@@ -2038,14 +2162,14 @@ impl GpuDecoder {
             };
             let mut off = 0usize;
             while off < replay.len() {
-                let n = (replay.len() - off).min(GPU_PREFILL_CHUNK);
+                let n = (replay.len() - off).min(prefill_chunk());
                 self.run_chunk(inner, accel, seq, &replay[off..off + n], dn_len + off, false, false, &[])?;
                 off += n;
             }
         }
         // When verifying draft tokens (`all_logits`) on recurrent ShortConv models, step 1 token
         // per chunk so the host recurrent snapshot table records every intermediate rollback point.
-        let max_chunk = if all_logits && self.has_shortconv { 1 } else { GPU_PREFILL_CHUNK };
+        let max_chunk = if all_logits && self.has_shortconv { 1 } else { prefill_chunk() };
         let n_taps = tap_layers.len();
         let h = self.desc.hidden;
         let mut all_taps = if n_taps > 0 { Some(vec![0.0f32; tokens.len() * n_taps * h]) } else { None };
@@ -2195,11 +2319,17 @@ impl GpuDecoder {
                 }
             }
         }
-        {
+        let timer = if crate::profile::kernels_enabled() {
+            crate::profile::GpuTimer::new(device, queue, self.kernel_names(accel))
+        } else {
+            None
+        };
+        let (mut enc, mut gpu_timer) = {
             let pass = enc
                 .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gpu_forward"), timestamp_writes: None })
                 .forget_lifetime();
-            let mut r = Rec { device, queue, params: &self.params, pass: Some(pass), slot: 0, max_wg };
+            let mut r =
+                Rec { device, queue, params: &self.params, pass: Some(pass), slot: 0, max_wg, enc: Some(enc), timer };
             let pl = &accel.pipelines;
 
             let rms = |r: &mut Rec,
@@ -2484,7 +2614,7 @@ impl GpuDecoder {
                     if !todo.is_empty() {
                         r.pass = None;
                         let done = std::mem::replace(
-                            &mut enc,
+                            r.enc(),
                             device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                                 label: Some("gpu_forward_seg"),
                             }),
@@ -2493,11 +2623,12 @@ impl GpuDecoder {
                         ring.upload(queue, &inner.gguf, &todo)?;
                         ring.read_ahead(&inner.gguf, ph);
                         r.pass = Some(
-                            enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                label: Some("gpu_forward_seg"),
-                                timestamp_writes: None,
-                            })
-                            .forget_lifetime(),
+                            r.enc()
+                                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("gpu_forward_seg"),
+                                    timestamp_writes: None,
+                                })
+                                .forget_lifetime(),
                         );
                     }
                 }
@@ -3079,8 +3210,8 @@ impl GpuDecoder {
                             let route_words = n_slots * 2;
                             let xn_words = m * hidden;
                             let pred_words: usize = pred_meta.iter().map(|p| p.2).sum();
-                            enc.copy_buffer_to_buffer(&s.moe_route, 0, &s.staging_seg, 0, (route_words * 4) as u64);
-                            enc.copy_buffer_to_buffer(
+                            r.enc().copy_buffer_to_buffer(&s.moe_route, 0, &s.staging_seg, 0, (route_words * 4) as u64);
+                            r.enc().copy_buffer_to_buffer(
                                 &s.xn,
                                 0,
                                 &s.staging_seg,
@@ -3089,7 +3220,7 @@ impl GpuDecoder {
                             );
                             let mut pred_off = route_words + xn_words;
                             for (_, lead, words, _) in &pred_meta {
-                                enc.copy_buffer_to_buffer(
+                                r.enc().copy_buffer_to_buffer(
                                     &s.moe_pred_route[lead - 1],
                                     0,
                                     &s.staging_seg,
@@ -3099,7 +3230,7 @@ impl GpuDecoder {
                                 pred_off += words;
                             }
                             let done = std::mem::replace(
-                                &mut enc,
+                                r.enc(),
                                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                                     label: Some("gpu_forward_seg"),
                                 }),
@@ -3143,7 +3274,7 @@ impl GpuDecoder {
                             // CPU computes the cold experts (colibri / LocalMaxxer relay).
                             let mut has_cold = false;
                             if hot != 0 {
-                                r.pass = Some(begin_pass(&mut enc));
+                                r.pass = Some(begin_pass(r.enc()));
                                 routed(&mut r, true)?;
                                 if !waves.is_empty() {
                                     // More distinct experts than slots: save this wave's output, then
@@ -3152,7 +3283,7 @@ impl GpuDecoder {
                                     for wave in &waves {
                                         r.pass = None;
                                         let done = std::mem::replace(
-                                            &mut enc,
+                                            r.enc(),
                                             device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                                                 label: Some("gpu_forward_seg"),
                                             }),
@@ -3160,7 +3291,7 @@ impl GpuDecoder {
                                         queue.submit(Some(done.finish()));
                                         arena_wave_load(&self.moe_cache, wave, &banks, inner, accel)?;
                                         queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&wave.route));
-                                        r.pass = Some(begin_pass(&mut enc));
+                                        r.pass = Some(begin_pass(r.enc()));
                                         routed(&mut r, false)?;
                                         add(&mut r, &s.moe_cold, &s.fo, m * hidden)?;
                                     }
@@ -3169,7 +3300,7 @@ impl GpuDecoder {
                                 r.pass = None;
                                 if !cold.is_empty() || !ahead.is_empty() {
                                     let done = std::mem::replace(
-                                        &mut enc,
+                                        r.enc(),
                                         device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                                             label: Some("gpu_forward_seg"),
                                         }),
@@ -3193,7 +3324,7 @@ impl GpuDecoder {
                             arena_ahead_copy(&self.moe_cache, &ahead, inner, accel)?;
                             drop(host_turn);
                             seg_t0 = std::time::Instant::now();
-                            r.pass = Some(begin_pass(&mut enc));
+                            r.pass = Some(begin_pass(r.enc()));
                             if has_cold {
                                 add(&mut r, &s.fo, &s.moe_cold, m * hidden)?;
                             }
@@ -3247,7 +3378,11 @@ impl GpuDecoder {
             if std::env::var_os("TLLM_WGPU_DEBUG").is_some() {
                 eprintln!("[tllm-wgpu] resident chunk m={m} recorded {} dispatches (ring {PARAM_SLOTS})", r.slot);
             }
-        }
+            crate::profile::note_dispatches(r.slot);
+            r.pass = None;
+            (r.enc.take().context("decode encoder lost")?, r.timer.take())
+        };
+        let prof_buf = gpu_timer.as_ref().and_then(|t| t.resolve(device, &mut enc));
 
         let logits_floats = if sample_req.is_some() { 0 } else { logits_rows * d.vocab };
         let conv_total_floats = self.conv_total_floats;
@@ -3320,6 +3455,9 @@ impl GpuDecoder {
         for _ in 0..pending {
             let (name, res) = rx.recv().context("wgpu map channel closed")?;
             res.with_context(|| format!("mapping {name} readback"))?;
+        }
+        if let (Some(t), Some(buf)) = (gpu_timer.take(), prof_buf) {
+            t.collect(device, &buf);
         }
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
             self.sample_out = Some(sampler.finish_read());

@@ -91,6 +91,9 @@ pub struct Dory2Config {
     pub n_kv: usize,
     pub hd: usize,
     pub ff: usize,
+    /// `recurrent_kv_cache_mode == last_loop`: every recurrent attention layer keeps ONE KV cache that each loop
+    /// overwrites, so KV memory is the 1-loop size at any K. `per_loop` (default) keeps one cache per loop.
+    pub last_loop_kv: bool,
 }
 
 impl Dory2Config {
@@ -138,6 +141,7 @@ impl Dory2Config {
     }
     /// Slot / cache index of layer `i` at loop `lp` for a state set of `cap` loops.
     fn slot(&self, kind: D2Kind, cap: usize, i: usize, lp: usize) -> usize {
+        let (cap, lp) = if kind == D2Kind::Attn && self.last_loop_kv { (1, 0) } else { (cap, lp) };
         let o = self.ord_in_block(i);
         let (n_in, n_rec) = (self.count(kind, Block::In), self.count(kind, Block::Rec));
         match self.block(i) {
@@ -147,6 +151,7 @@ impl Dory2Config {
         }
     }
     fn n_slots(&self, kind: D2Kind, cap: usize) -> usize {
+        let cap = if kind == D2Kind::Attn && self.last_loop_kv { 1 } else { cap };
         self.count(kind, Block::In) + cap * self.count(kind, Block::Rec) + self.count(kind, Block::Out)
     }
 
@@ -194,6 +199,9 @@ impl Dory2Config {
             n_kv: u("attention.head_count_kv").unwrap_or(nh as u64) as usize,
             hd: u("attention.key_length").unwrap_or((hidden / nh.max(1)) as u64) as usize,
             ff: u("feed_forward_length").context("feed_forward_length")? as usize,
+            last_loop_kv: tllm_core::arch::dory2_last_loop_kv(
+                g.arch_key("recurrent_kv_cache_mode").and_then(Value::as_str),
+            ),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -239,6 +247,9 @@ impl Dory2Config {
             n_kv: u("num_key_value_heads").unwrap_or(nh),
             hd: u("head_dim").unwrap_or(req("hidden_size")? / nh.max(1)),
             ff: req("intermediate_size")?,
+            last_loop_kv: tllm_core::arch::dory2_last_loop_kv(
+                c.get("recurrent_kv_cache_mode").and_then(|v| v.as_str()),
+            ),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -284,6 +295,10 @@ struct DoryKernels {
     scale_add: CudaFunction,
     state_update: CudaFunction,
     mul_rows: CudaFunction,
+    /// int8 activation quantization (per 16, shared with the Inkling NVFP4 kernels) and the dense NVFP4 dp4a GEMV
+    /// variants for up to 1 / 2 / 4 / 8 activation rows.
+    quant16: CudaFunction,
+    nv_gemv: [CudaFunction; 4],
 }
 
 impl DoryKernels {
@@ -314,6 +329,8 @@ impl DoryKernels {
             scale_add: f("dory_scale_add_f32")?,
             state_update: f("dory_state_update_f32")?,
             mul_rows: f("dory_mul_rows_f32")?,
+            quant16: f("ink_quant16_f32")?,
+            nv_gemv: [f("d2_nvfp4_gemv_m1")?, f("d2_nvfp4_gemv_m2")?, f("d2_nvfp4_gemv_m4")?, f("d2_nvfp4_gemv_m8")?],
         })
     }
 }
@@ -337,6 +354,12 @@ const SMALL_ITEM: usize = 8;
 /// elements loses precision where the two 16-element NVFP4 scales differ a lot).
 fn nvfp4_native() -> bool {
     !std::env::var("TLLM_D2_NVFP4_Q8").is_ok_and(|v| v != "0")
+}
+
+/// `TLLM_D2_NVFP4_DP4A=0` turns the dp4a decode GEMV for native NVFP4 matrices off (generic GEMV instead).
+fn nvfp4_dp4a() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("TLLM_D2_NVFP4_DP4A").map(|v| v != "0").unwrap_or(true))
 }
 
 fn prof_on() -> bool {
@@ -1017,12 +1040,14 @@ impl Dory2Backend {
         };
         tracing::info!(
             "Dory2: {} GDP + {} attention + {} MLP layers, K<={} loops, {num_blocks} KV blocks x {block_size} tokens \
-             ({:.1} GiB), recurrent state {:.1} MiB/seq, drafter loops {}",
+             ({:.1} GiB, {} mode, {} KV bytes/token), recurrent state {:.1} MiB/seq, drafter loops {}",
             cfg.kinds.iter().filter(|k| **k == D2Kind::Gdp).count(),
             cfg.kinds.iter().filter(|k| **k == D2Kind::Attn).count(),
             cfg.kinds.iter().filter(|k| **k == D2Kind::Mlp).count(),
             cfg.num_loops,
             (num_blocks * bpb) as f64 / (1u64 << 30) as f64,
+            if cfg.last_loop_kv { "last_loop" } else { "per_loop" },
+            bpb / block_size,
             slab_bytes as f64 / (1u64 << 20) as f64,
             opts.draft_loops
         );
@@ -1135,7 +1160,44 @@ impl Dory2Backend {
 
     // ---- ops -------------------------------------------------------------------------------
 
+    /// Decode-sized projection of NVFP4 weights through the dp4a GEMV (int8 activations, native 4.5-bit weights).
+    fn proj_nvfp4(&self, p: &Proj, x: &CudaSlice<f32>, m: usize) -> Result<CudaSlice<f32>> {
+        let n_in = p.parts[0].0.n_in;
+        let mut out = self.buf(p.n_out)?;
+        let (mut xq, mut xd) = (self.buf(n_in / 4)?, self.buf(n_in / 16)?);
+        let nb = (m * n_in / 16) as u32;
+        let mut lb = self.s.launch_builder(&self.dk.quant16);
+        lb.arg(&mut xq).arg(&mut xd).arg(x).arg(&nb);
+        unsafe { lb.launch(LaunchConfig::for_num_elems(nb)) }?;
+        let f = &self.dk.nv_gemv[match m {
+            1 => 0,
+            2 => 1,
+            3..=4 => 2,
+            _ => 3,
+        }];
+        let (mu, ldy, mut col) = (m as u32, p.n_out as u32, 0usize);
+        for (w, sc) in &p.parts {
+            let (ni, no) = (w.n_in as u32, w.n_out as u32);
+            let mut y = out.slice_mut(col..);
+            let mut lb = self.s.launch_builder(f);
+            lb.arg(&mut y).arg(&w.bytes).arg(&xq).arg(&xd).arg(&mu).arg(&ni).arg(&no).arg(&ldy).arg(sc);
+            let grid = no.div_ceil(8);
+            unsafe { lb.launch(LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }?;
+            col += w.n_out;
+        }
+        self.give(xq);
+        self.give(xd);
+        Ok(out)
+    }
+
     fn proj(&self, p: &Proj, x: &CudaSlice<f32>, m: usize) -> Result<CudaSlice<f32>> {
+        if m <= 8
+            && nvfp4_dp4a()
+            && p.parts.iter().all(|(w, _)| w.ty == GgmlType::NVFP4 && w.n_in == p.parts[0].0.n_in)
+            && p.parts[0].0.n_in.is_multiple_of(64)
+        {
+            return self.proj_nvfp4(p, x, m);
+        }
         let mut out = self.buf(p.n_out)?;
         if p.parts.len() == 1 {
             let (w, sc) = &p.parts[0];
@@ -2248,7 +2310,7 @@ impl Dory2Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tllm_core::dory2_ref::{build_synthetic_dory2_gguf_ex, Dory2Ref};
+    use tllm_core::dory2_ref::{build_synthetic_dory2_gguf_mode, Dory2Ref};
 
     fn agree(c: &[f32], g: &[f32], what: &str) {
         assert_eq!(c.len(), g.len(), "{what}: logits length");
@@ -2268,11 +2330,15 @@ mod tests {
     }
 
     fn backend(tag: &str, draft_loops: usize) -> Option<(Dory2Backend, Dory2Ref)> {
+        backend_mode(tag, draft_loops, false)
+    }
+
+    fn backend_mode(tag: &str, draft_loops: usize, last_loop: bool) -> Option<(Dory2Backend, Dory2Ref)> {
         if !crate::driver_present() || crate::discover().map(|g| g.is_empty()).unwrap_or(true) {
             eprintln!("no NVIDIA GPU: skipping");
             return None;
         }
-        let path = build_synthetic_dory2_gguf_ex(tag, GgmlType::Q8_0);
+        let path = build_synthetic_dory2_gguf_mode(tag, GgmlType::Q8_0, last_loop);
         let cfg = Dory2Config::from_gguf(&Gguf::open(&path).unwrap()).unwrap();
         let be = Dory2Backend::load_gguf(
             &path,
@@ -2306,7 +2372,27 @@ mod tests {
 
     #[test]
     fn cuda_matches_reference_prefill_decode_all_loops() {
-        let Some((mut be, rf)) = backend("d2-gpu-a", 0) else { return };
+        prefill_decode_all_loops("d2-gpu-a", false);
+    }
+
+    /// `last_loop` KV mode: one cache per recurrent attention layer, overwritten by every loop (chunked prefill too).
+    #[test]
+    fn cuda_last_loop_kv_matches_reference() {
+        prefill_decode_all_loops("d2-gpu-ll", true);
+        let Some((mut be, rf)) = backend_mode("d2-gpu-ll2", 0, true) else { return };
+        let prompt: Vec<u32> = (0..23).map(|i| (i * 7 + 3) % 90).collect();
+        be.set_seq_loops(1, 4);
+        let mut st = rf.new_state(4);
+        for (a, b) in [(0usize, 9usize), (9, 10), (10, 23)] {
+            let cr = rf.forward(&mut st, &prompt[a..b], 4);
+            let g = be.forward(&[item(1, &prompt[a..b], a)]).unwrap();
+            agree(cr.last().unwrap(), &g[0], &format!("chunk {a}..{b}"));
+        }
+        assert_eq!(be.cfg.n_slots(D2Kind::Attn, 4), be.cfg.n_slots(D2Kind::Attn, 1));
+    }
+
+    fn prefill_decode_all_loops(tag: &str, last_loop: bool) {
+        let Some((mut be, rf)) = backend_mode(tag, 0, last_loop) else { return };
         let prompt: Vec<u32> = (0..23).map(|i| (i * 7 + 3) % 90).collect();
         for k in 1..=4usize {
             let seq = k as SeqId;

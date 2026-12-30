@@ -56,8 +56,6 @@ const MAX_HEAD_DIM: usize = 256;
 const ARENA_BUDGET_BYTES: u64 = 96 << 20;
 /// Upper bound on tokens recorded into one verify submission.
 const MAX_WAVE_TOKENS: usize = 16;
-/// Largest prefill chunk (tokens per command buffer).
-const MAX_CHUNK: usize = 128;
 
 /// Depth-attention residual mix (`inkling2.cpp::mix`): RMS-normalizes every state (block history
 /// `[n_blocks][..][h]` plus `cur`), scores it against `nq <= 4` learned queries, softmaxes over the
@@ -1128,7 +1126,8 @@ impl InklingGpuDecoder {
         }
         // Chunk length: bounded by the depth-block arenas, the K/V readback staging and the MoE scratch.
         let arena_per_tok = ((dims.max_blocks + dims.max_bank).max(1) * h * 4) as u64;
-        let mut chunk_cap = ((ARENA_BUDGET_BYTES / arena_per_tok) as usize).clamp(1, MAX_CHUNK);
+        let mut chunk_cap =
+            ((ARENA_BUDGET_BYTES / arena_per_tok) as usize).clamp(1, crate::gpu_decode::prefill_chunk());
         let lim = accel.max_single_buf as usize;
         let per_tok_max = [
             dims.max_blocks.max(1) * h * 4,
@@ -1256,6 +1255,11 @@ impl InklingGpuDecoder {
 
     pub(crate) fn split_layers(&self) -> usize {
         self.moe_hot.iter().filter(|&&h| h != usize::MAX).count()
+    }
+
+    /// Fewest resident expert slots among the split layers (0 when nothing is split).
+    pub(crate) fn arena_slots(&self) -> usize {
+        self.moe_hot.iter().copied().filter(|&h| h != usize::MAX).min().unwrap_or(0)
     }
 
     /// `(split layers, fewest resident experts among them)`.
@@ -1503,7 +1507,16 @@ impl InklingGpuDecoder {
                     timestamp_writes: None,
                 })
                 .forget_lifetime();
-            let mut r = Rec { device, queue, params: &self.params, pass: Some(pass), slot: slot_used, max_wg };
+            let mut r = Rec {
+                device,
+                queue,
+                params: &self.params,
+                pass: Some(pass),
+                slot: slot_used,
+                max_wg,
+                enc: None,
+                timer: None,
+            };
             let len = n_rows * vocab;
             let g = r.elem_groups(len);
             let prm =
@@ -1593,6 +1606,8 @@ impl InklingGpuDecoder {
             pass: Some(pass),
             slot: slot_start,
             max_wg: accel.pipelines.max_workgroups_per_dim,
+            enc: None,
+            timer: None,
         };
         let mut gb = Gb { d: self, accel, r, enc, inner, m: a.m, pos0: a.pos0, tok_off: a.tok_off };
         gb.run(gs, a)?;

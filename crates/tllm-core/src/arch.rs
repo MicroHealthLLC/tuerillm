@@ -377,7 +377,7 @@ impl ModelSpec {
         });
         let dory_pattern: Vec<char> =
             g.arch_key("layer_pattern").and_then(Value::as_str).unwrap_or("").chars().collect();
-        let dory_last_loop = g.arch_key("recurrent_kv_cache_mode").and_then(Value::as_str) == Some("last_loop");
+        let dory_last_loop = dory2_last_loop_kv(g.arch_key("recurrent_kv_cache_mode").and_then(Value::as_str));
         // Gated DeltaProduct state: `nv * dk * dv` f32 plus the conv window `[d_conv-1, m*value + (m+1)*key]`.
         let dory_state = {
             let m = u("ssm.householder_count").unwrap_or(1);
@@ -725,6 +725,17 @@ fn sum_dir_weights(dir: &std::path::Path) -> u64 {
         }
     }
     total
+}
+
+/// Dory2 `recurrent_kv_cache_mode`: `true` for `last_loop` (one KV cache per recurrent attention layer, each loop
+/// overwrites the previous loop's entries), `false` for `per_loop` (the model default). `TLLM_DORY_KV_MODE`
+/// (`per_loop` | `last_loop`) overrides the GGUF / config value; anything else is ignored.
+pub fn dory2_last_loop_kv(model_value: Option<&str>) -> bool {
+    match std::env::var("TLLM_DORY_KV_MODE").ok().as_deref().map(str::trim) {
+        Some("last_loop") => true,
+        Some("per_loop") => false,
+        _ => model_value == Some("last_loop"),
+    }
 }
 
 #[cfg(test)]

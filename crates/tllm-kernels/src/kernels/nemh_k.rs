@@ -166,6 +166,66 @@ pub unsafe extern "ptx-kernel" fn nemh_conv_state_f32(
 #[repr(C, align(16))]
 struct F4(f32, f32, f32, f32);
 
+/// Two f16 values packed in a `u32` (low half first) to f32.
+#[inline(always)]
+fn f16x2_to_f32x2(pair: u32) -> (f32, f32) {
+    let (lo, hi): (u32, u32);
+    unsafe {
+        core::arch::asm!(
+            "{{ .reg .b16 %a, %b; .reg .f32 %fa, %fb; mov.b32 {{%a, %b}}, {p}; cvt.f32.f16 %fa, %a; cvt.f32.f16 %fb, %b; mov.b32 {lo}, %fa; mov.b32 {hi}, %fb; }}",
+            lo = out(reg32) lo, hi = out(reg32) hi, p = in(reg32) pair,
+            options(pure, nomem, nostack),
+        );
+    }
+    (f32::from_bits(lo), f32::from_bits(hi))
+}
+
+/// Round-to-nearest-even pack of two f32 into f16x2 (scalar `cvt`, valid from sm_53).
+#[inline(always)]
+fn pack_f16x2(lo: f32, hi: f32) -> u32 {
+    let r: u32;
+    unsafe {
+        core::arch::asm!(
+            "{{ .reg .b16 %a, %b; .reg .f32 %fa, %fb; mov.b32 %fa, {lo}; mov.b32 %fb, {hi}; cvt.rn.f16.f32 %a, %fa; cvt.rn.f16.f32 %b, %fb; mov.b32 {r}, {{%a, %b}}; }}",
+            r = out(reg32) r, lo = in(reg32) lo.to_bits(), hi = in(reg32) hi.to_bits(),
+            options(pure, nomem, nostack),
+        );
+    }
+    r
+}
+
+#[inline(always)]
+fn f16_to_f32(v: u16) -> f32 {
+    f16x2_to_f32x2(v as u32).0
+}
+
+#[inline(always)]
+fn f32_to_f16(v: f32) -> u16 {
+    pack_f16x2(v, 0.0) as u16
+}
+
+/// Load four state values (f32, or f16 when `H16`) at element offset `i` of `st`.
+#[inline(always)]
+unsafe fn ld_state4<const H16: bool>(st: *const u8, i: usize) -> F4 {
+    if H16 {
+        let v = *(st.add(i * 2) as *const [u32; 2]);
+        let (a, b) = f16x2_to_f32x2(v[0]);
+        let (c, d) = f16x2_to_f32x2(v[1]);
+        F4(a, b, c, d)
+    } else {
+        *(st.add(i * 4) as *const F4)
+    }
+}
+
+#[inline(always)]
+unsafe fn st_state4<const H16: bool>(st: *mut u8, i: usize, v: F4) {
+    if H16 {
+        *(st.add(i * 2) as *mut [u32; 2]) = [pack_f16x2(v.0, v.1), pack_f16x2(v.2, v.3)];
+    } else {
+        *(st.add(i * 4) as *mut F4) = v;
+    }
+}
+
 macro_rules! at_j {
     ($c:expr, $hn:expr, $j:ident, $body:block) => {
         if 4 * $c < $hn {
@@ -199,6 +259,17 @@ macro_rules! unroll_hn4 {
 
 /// Dispatch a const-generic body on the per-thread state width (`n_state / 2`): fixed trip counts let the
 /// compiler keep the state in registers (a runtime-bounded loop spills the array to local memory).
+macro_rules! by_half_h {
+    ($hn:expr, $f:ident, $h16:tt, ($($arg:expr),*)) => {
+        match $hn {
+            64 => $f::<64, $h16>($($arg),*),
+            32 => $f::<32, $h16>($($arg),*),
+            16 => $f::<16, $h16>($($arg),*),
+            _ => $f::<8, $h16>($($arg),*),
+        }
+    };
+}
+
 macro_rules! by_half {
     ($hn:expr, $f:ident, ($($arg:expr),*)) => {
         match $hn {
@@ -235,9 +306,42 @@ pub unsafe extern "ptx-kernel" fn nemh_ssm_f32(
     dt_off: u32,
     d_inner: u32,
 ) {
-    by_half!(
+    by_half_h!(
         n_state / 2,
         ssm_seq,
+        false,
+        (
+            y, xbc, proj, dt_bias, a, d, state_ptrs, item_start, item_len, heads, head_dim, n_state, groups, conv_dim,
+            p_stride, dt_off, d_inner
+        )
+    )
+}
+
+/// [`nemh_ssm_f32`] with the stored state in f16 (`[heads, head_dim, n_state]` halves; math stays f32).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nemh_ssm_f16(
+    y: *mut f32,
+    xbc: *const f32,
+    proj: *const f32,
+    dt_bias: *const f32,
+    a: *const f32,
+    d: *const f32,
+    state_ptrs: *const u64,
+    item_start: *const u32,
+    item_len: *const u32,
+    heads: u32,
+    head_dim: u32,
+    n_state: u32,
+    groups: u32,
+    conv_dim: u32,
+    p_stride: u32,
+    dt_off: u32,
+    d_inner: u32,
+) {
+    by_half_h!(
+        n_state / 2,
+        ssm_seq,
+        true,
         (
             y, xbc, proj, dt_bias, a, d, state_ptrs, item_start, item_len, heads, head_dim, n_state, groups, conv_dim,
             p_stride, dt_off, d_inner
@@ -246,7 +350,7 @@ pub unsafe extern "ptx-kernel" fn nemh_ssm_f32(
 }
 
 #[inline(always)]
-unsafe fn ssm_seq<const HN: usize>(
+unsafe fn ssm_seq<const HN: usize, const H16: bool>(
     y: *mut f32,
     xbc: *const f32,
     proj: *const f32,
@@ -276,10 +380,11 @@ unsafe fn ssm_seq<const HN: usize>(
     let g = h / (heads as usize / groups as usize);
     let start = *item_start.add(item) as usize;
     let len = *item_len.add(item) as usize;
-    let st = (*state_ptrs.add(item) as *mut f32).add((h * hd + p) * ns + half * hn);
+    let st_el = (h * hd + p) * ns + half * hn;
+    let st = (*state_ptrs.add(item) as *mut u8).add(st_el * if H16 { 2 } else { 4 });
     let mut s = [0.0f32; HN];
     unroll_hn4!(HN, i, {
-        let v = *(st.add(i) as *const F4);
+        let v = ld_state4::<H16>(st, i);
         s[i] = v.0;
         s[i + 1] = v.1;
         s[i + 2] = v.2;
@@ -320,7 +425,7 @@ unsafe fn ssm_seq<const HN: usize>(
         t += 1;
     }
     unroll_hn4!(HN, i, {
-        *(st.add(i) as *mut F4) = F4(s[i], s[i + 1], s[i + 2], s[i + 3]);
+        st_state4::<H16>(st, i, F4(s[i], s[i + 1], s[i + 2], s[i + 3]));
     });
 }
 
@@ -452,6 +557,39 @@ pub unsafe extern "ptx-kernel" fn nemh_ssm_chunk_combine_f32(
         c += 1;
     }
     *st = run;
+}
+
+/// [`nemh_ssm_chunk_combine_f32`] with the stored item state in f16.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nemh_ssm_chunk_combine_f16(
+    sbuf: *mut f32,
+    dbuf: *const f32,
+    state_ptrs: *const u64,
+    item_first_chunk: *const u32,
+    item_n_chunks: *const u32,
+    heads: u32,
+    per_head: u32,
+) {
+    let e = (_block_idx_x() as u32 * _block_dim_x() as u32 + _thread_idx_x() as u32) as usize;
+    let total = (heads * per_head) as usize;
+    if e >= total {
+        return;
+    }
+    let item = _block_idx_y() as usize;
+    let first = *item_first_chunk.add(item) as usize;
+    let nc = *item_n_chunks.add(item) as usize;
+    let st = (*state_ptrs.add(item) as *mut u16).add(e);
+    let h = e / per_head as usize;
+    let mut run = f16_to_f32(*st);
+    let mut c = 0usize;
+    while c < nc {
+        let idx = (first + c) * total + e;
+        let s_c = *sbuf.add(idx);
+        *sbuf.add(idx) = run;
+        run = run * *dbuf.add((first + c) * heads as usize + h) + s_c;
+        c += 1;
+    }
+    *st = f32_to_f16(run);
 }
 
 /// SSD phase 3: like [`nemh_ssm_f32`] but per chunk, starting from `sbuf[chunk]` (the state entering the

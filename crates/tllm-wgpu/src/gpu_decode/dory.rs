@@ -197,6 +197,17 @@ pub(super) struct DoryPipes {
 }
 
 impl DoryPipes {
+    /// Register the kernel names the profiler reports (`group/kernel`, keyed by pipeline address).
+    pub(super) fn names(&self, out: &mut std::collections::HashMap<usize, String>) {
+        let mut add = |p: &wgpu::ComputePipeline, n: &str| {
+            out.insert(p as *const wgpu::ComputePipeline as usize, n.to_owned());
+        };
+        add(&self.gather, "gdp/gather");
+        add(&self.film, "loop/film");
+        add(&self.mulvec, "loop/mulvec_add");
+        add(&self.state, "loop/state_update");
+    }
+
     pub(super) fn new(device: &wgpu::Device, p: &Pipes) -> Self {
         let sto = |b, ro| wgpu::BindGroupLayoutEntry {
             binding: b,

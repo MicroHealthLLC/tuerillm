@@ -932,8 +932,16 @@ pub struct WgpuBackend {
     report_key: String,
     gpu_bytes: u64,
     gpu_note: String,
+    /// UMA budget the residency planner used (0 off unified memory) and whether the planner streamed experts.
+    uma_budget: u64,
+    uma_streamed: bool,
     /// Forward calls since the report was last refreshed.
     report_age: u32,
+}
+
+/// Layer index of a `blk.N.*` tensor name (0 when it has none).
+fn layer_of_tensor(name: &str) -> usize {
+    name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0)
 }
 
 impl WgpuBackend {
@@ -950,6 +958,7 @@ impl WgpuBackend {
         };
         // Weights are offset views of the mapped GGUF: no VRAM budget, no CPU turns (see `file_views`).
         let mapped = match &self.accel.file_views {
+            _ if self.uma_streamed => " (unified memory: trunk resident, experts streamed)",
             Some(f) if f.no_copy => " (file-mapped, unified memory)",
             Some(_) if crate::uma_mem::is_uma(&self.adapter) => " (file views, unified memory)",
             Some(_) => " (file views)",
@@ -974,18 +983,33 @@ impl WgpuBackend {
     /// Prediction-driven residency counters: how often the GPU waited on an upload and what ran on
     /// the CPU (target 0). `null` when the model is not split (everything resident).
     fn residency_report(&self) -> serde_json::Value {
-        let a = self
-            .ink_decoder
-            .as_ref()
-            .map(|d| d.expert_arena_stats())
-            .or_else(|| self.decoder.as_ref().map(|d| d.expert_arena_stats()))
-            .unwrap_or_default();
-        let st = self.accel.stream.as_ref().map(|r| r.stats());
-        if a.routings == 0 && st.is_none() {
-            return serde_json::Value::Null;
-        }
-        let st = st.unwrap_or_default();
+        let dec = self.ink_decoder.as_ref().map(|d| (d.expert_arena_stats(), d.split_layers(), d.arena_slots()));
+        let dec = dec.or_else(|| {
+            self.decoder.as_ref().map(|d| {
+                let (split, min_hot) = d.moe_split_stats();
+                (d.expert_arena_stats(), split, if split == 0 { 0 } else { min_hot })
+            })
+        });
+        let (a, split, slots) = dec.unwrap_or_default();
+        let ring_layers = self.accel.stream.as_ref().map_or(0, |r| r.len());
+        let st = self.accel.stream.as_ref().map(|r| r.stats()).unwrap_or_default();
+        let plan = if split == 0 && ring_layers == 0 {
+            "all resident".to_owned()
+        } else if split > 0 {
+            let ring = if ring_layers > 0 { format!(" + {ring_layers} dense layers streamed") } else { String::new() };
+            format!("experts streamed (arena {slots} slots, predicted){ring}")
+        } else {
+            format!("{ring_layers} dense layers streamed")
+        };
+        let served = a.hits + a.loads;
         serde_json::json!({
+            "plan": plan,
+            "streamed_experts": split > 0,
+            "arena_slots": slots,
+            "arena_layers": split,
+            "uma_budget_bytes": self.uma_budget,
+            "hit_rate": if served == 0 { serde_json::Value::Null } else { serde_json::json!(a.hits as f64 / served as f64) },
+            "pred_recall": a.pred_covered as f64 / a.pred_needed.max(1) as f64,
             "policy": if crate::expert_arena::cpu_overlap() { "cpu-overlap" } else { "gpu-only" },
             "tokens": a.tokens,
             "stalls": a.stalls + st.stalls,
@@ -994,7 +1018,7 @@ impl WgpuBackend {
             "waves": a.waves,
             "cpu_experts": a.cpu,
             "cpu_layers": a.cpu_layers,
-            "stream_layers": self.accel.stream.as_ref().map_or(0, |r| r.len()),
+            "stream_layers": ring_layers,
             "stream_ring_bytes": self.accel.stream.as_ref().map_or(0, |r| r.bytes),
             "stream_uploads": st.uploads,
             "stream_stalls": st.stalls,
@@ -1032,6 +1056,8 @@ impl WgpuBackend {
                 "path": self.path_name(),
                 "cpu_layers": self.cpu_layers(),
                 "uma": crate::uma_mem::is_uma(&self.adapter),
+                "uma_budget_bytes": self.uma_budget,
+                "uma_streamed": self.uma_streamed,
                 "file_views": self.accel.file_views.as_ref().map(|f| {
                     serde_json::json!({"chunks": f.n_chunks(), "mapped_bytes": f.mapped_bytes, "no_copy": f.no_copy})
                 }),
@@ -1098,7 +1124,8 @@ impl WgpuBackend {
         // `TLLM_WGPU_FILE_VIEWS=1/0` forces it on/off (on non-Metal it uploads the chunks instead of mapping).
         // Any unified-memory adapter qualifies (Apple, AMD APU, Intel iGPU, Snapdragon X; `TLLM_WGPU_FORCE_UMA=1`
         // for tests): see `uma_mem`.
-        let mut views_on = crate::file_views::enabled(crate::uma_mem::is_uma(&adapter));
+        let is_uma = crate::uma_mem::is_uma(&adapter);
+        let mut views_on = crate::file_views::enabled(is_uma);
         // A view binding starts at the aligned offset below its tensor: keep one alignment unit of headroom.
         let max_single_buf = if views_on {
             max_single_buf.saturating_sub(dev_limits.min_storage_buffer_offset_alignment as u64)
@@ -1111,33 +1138,40 @@ impl WgpuBackend {
             if views_on { TieredBudget { vram_bytes: u64::MAX / 4, ..effective_budget } } else { effective_budget },
             max_single_buf,
         )?;
-        let mut file_views: Option<FileViews> = None;
-        if views_on {
-            let list: Vec<&tllm_gguf::TensorInfo> = gguf
-                .tensors
-                .iter()
-                .filter(|t| {
-                    t.dims.len() >= 2
-                        && has_wgsl_matvec_for(t.ty, t.dims[0] as usize)
-                        && ((t.name.contains("_exps") && t.dims.len() >= 3) || plan.tier_of(&t.name) == Tier::GpuVram)
-                })
-                .collect();
-            // Without no-copy mapping the GPU copy must fit the memory the OS gives the GPU (no paging from the
-            // SSD as on Metal); only then is "never split" physically possible.
-            let list_bytes: u64 = list.iter().map(|t| t.n_bytes() as u64).sum();
-            let uma_budget = crate::uma_mem::budget_bytes(effective_budget.vram_bytes);
-            let too_big = !crate::metal_mem::no_copy_available(&device)
-                && !crate::file_views::explicit()
-                && list_bytes > uma_budget;
-            if too_big {
-                tracing::warn!(
-                    list_bytes,
+        // One residency planner for every adapter. Whole model inside the GPU budget (UMA: Metal working set /
+        // OS shared-memory budget less KV + scratch headroom; discrete: VRAM) -> everything resident. Otherwise
+        // the dense trunk + LM head stay resident and the routed experts run through the GPU expert arena fed by
+        // the predictor; a trunk that still does not fit streams through the staging ring.
+        let uma_budget = if is_uma { crate::uma_mem::budget_for(&device, effective_budget.vram_bytes) } else { 0 };
+        let uma_usable = uma_budget.saturating_sub(crate::uma_mem::headroom_bytes(uma_budget));
+        let gpu_listed = |plan: &TieredPlan, t: &tllm_gguf::TensorInfo| {
+            t.dims.len() >= 2
+                && has_wgsl_matvec_for(t.ty, t.dims[0] as usize)
+                && ((t.name.contains("_exps") && t.dims.len() >= 3) || plan.tier_of(&t.name) == Tier::GpuVram)
+        };
+        let mut streaming = false;
+        if views_on && is_uma {
+            let all_bytes: u64 = gguf.tensors.iter().filter(|t| gpu_listed(&plan, t)).map(|t| t.n_bytes() as u64).sum();
+            streaming = match std::env::var("TLLM_WGPU_UMA_STREAM").ok().as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                _ => all_bytes > uma_usable,
+            };
+            if streaming {
+                tracing::info!(
+                    model_bytes = all_bytes,
                     uma_budget,
-                    "model exceeds the shared GPU memory budget; using tiered placement"
+                    uma_usable,
+                    "model exceeds the unified-memory budget: dense trunk resident, experts streamed through the GPU arena"
                 );
-            } else {
-                file_views = FileViews::build(&device, &gguf, &list, dev_limits.max_buffer_size);
+                plan_budget = TieredBudget { vram_bytes: uma_usable, ..effective_budget };
+                plan = plan_tiered_placement(&gguf, &cfg, plan_budget, max_single_buf)?;
             }
+        }
+        let mut file_views: Option<FileViews> = None;
+        if views_on && !streaming {
+            let list: Vec<&tllm_gguf::TensorInfo> = gguf.tensors.iter().filter(|t| gpu_listed(&plan, t)).collect();
+            file_views = FileViews::build(&device, &gguf, &list, dev_limits.max_buffer_size);
             if file_views.is_none() {
                 tracing::warn!("file views unavailable (too large or a tensor exceeds the device buffer limit); using tiered placement");
                 views_on = false;
@@ -1146,14 +1180,14 @@ impl WgpuBackend {
         }
         // Unified-memory adapters (Apple Silicon, APUs, iGPUs) draw "VRAM" and host RAM from the *same*
         // physical pool, so subtract GPU-resident bytes from the host-RAM tier to prevent swap.
-        if !views_on && adapter.unified_memory && plan.vram_used > 0 {
-            let reduced = host_budget_after_gpu(effective_budget, true, plan.vram_used);
+        if (!views_on || streaming) && adapter.unified_memory && plan.vram_used > 0 {
+            let reduced = host_budget_after_gpu(plan_budget, true, plan.vram_used);
             plan = plan_tiered_placement(&gguf, &cfg, reduced, max_single_buf)?;
             plan_budget = reduced;
         }
         // GPU-only: dense layers the plan leaves off the GPU stream through a staging ring instead of
         // running on the CPU. Reserve the ring's VRAM and plan the rest around it.
-        if !views_on && !crate::expert_arena::cpu_overlap() && plan_budget.vram_bytes > 0 {
+        if (!views_on || streaming) && !crate::expert_arena::cpu_overlap() && plan_budget.vram_bytes > 0 {
             let (max_layer, any_off) =
                 crate::stream::streamable_layer_bytes(&gguf, |n| plan.tier_of(n) == Tier::GpuVram, max_single_buf);
             if any_off && max_layer > 0 {
@@ -1163,10 +1197,24 @@ impl WgpuBackend {
                 plan = plan_tiered_placement(&gguf, &cfg, reserved, max_single_buf)?;
             }
         }
+        if streaming {
+            // The trunk (and any expert tensor that stayed fully resident) are offset views of the file; the
+            // partially resident expert banks are owned arena slots filled from the mapping.
+            let list: Vec<&tllm_gguf::TensorInfo> = gguf
+                .tensors
+                .iter()
+                .filter(|t| {
+                    gpu_listed(&plan, t)
+                        && (!t.name.contains("_exps")
+                            || plan.vram_experts_for(&t.name, layer_of_tensor(&t.name)) >= t.dims[2] as usize)
+                })
+                .collect();
+            file_views = FileViews::build(&device, &gguf, &list, dev_limits.max_buffer_size);
+        }
         let pipelines = WgpuComputePipelines::compile(&device);
         // Apple Silicon: wire/no-copy GPU-tier weights, never more than the GPU budget (no-op elsewhere).
         // File views never wire (the OS pages the file); the cap only bounds the owned-copy fallbacks.
-        crate::metal_mem::configure(if views_on { 0 } else { effective_budget.vram_bytes });
+        crate::metal_mem::configure(if views_on || streaming { 0 } else { effective_budget.vram_bytes });
 
         // Upload every tensor placed in `Tier::GpuVram` directly as packed GGUF bytes.
         let mut weights = HashMap::new();
@@ -1363,6 +1411,8 @@ impl WgpuBackend {
             report_key,
             gpu_bytes,
             gpu_note,
+            uma_budget,
+            uma_streamed: streaming,
             report_age: 0,
         };
         if std::env::var("TLLM_LOOP_DRAFT").ok().is_none_or(|v| v != "0") {
@@ -2411,7 +2461,19 @@ mod tests {
     /// MoE layers split between GPU and CPU experts.
     #[test]
     fn inkling_resident_graph_matches_cpu_prefill_decode_verify_truncate() {
-        inkling_graph_parity(crate::cpu::build_synthetic_inkling2_loop_gguf("gpu"));
+        inkling_graph_parity(crate::cpu::build_synthetic_inkling2_loop_gguf("gpu"), false);
+    }
+
+    /// The same parity on a (forced) unified-memory adapter whose budget is smaller than the model: the dense
+    /// trunk is resident, the experts stream through the GPU arena with the predictor, nothing runs on the CPU.
+    #[test]
+    fn inkling_uma_over_budget_streams_experts_through_the_arena_with_cpu_parity() {
+        inkling_graph_parity(crate::cpu::build_synthetic_inkling2_loop_gguf("gpu-uma"), true);
+    }
+
+    #[test]
+    fn inkling_nvfp4_uma_over_budget_streams_experts_through_the_arena_with_cpu_parity() {
+        inkling_graph_parity(crate::cpu::build_synthetic_inkling2_nvfp4_gguf("gpu-uma-nvfp4"), true);
     }
 
     /// The same Inkling-2 graph parity with NVFP4 (ggml id 40) routed experts carrying per-expert `.scale`
@@ -2423,10 +2485,50 @@ mod tests {
         assert_eq!(g.tensor("blk.1.ffn_down_exps.weight").unwrap().ty, GgmlType::NVFP4);
         assert!(g.tensor("blk.1.ffn_gate_up_exps.scale").is_ok());
         drop(g);
-        inkling_graph_parity(path);
+        inkling_graph_parity(path, false);
     }
 
-    fn inkling_graph_parity(path: std::path::PathBuf) {
+    /// Pre-select budget sizes (in KiB) that produce distinct partially resident MoE layers using
+    /// CPU-only `plan_tiered_placement`, avoiding dozens of full WGSL shader recompilations during tests.
+    fn split_budget_candidates(
+        path: &Path,
+        budget: TieredBudget,
+        uma: bool,
+        kibs: impl IntoIterator<Item = usize>,
+    ) -> Vec<usize> {
+        let gguf = tllm_gguf::Gguf::open(path).unwrap();
+        let cfg = crate::config::DesktopModelConfig::from_gguf(&gguf).unwrap();
+        let exp_tensors: Vec<(String, usize, usize)> = gguf
+            .tensors
+            .iter()
+            .filter(|t| t.name.contains("_exps") && t.dims.len() >= 3 && t.name.ends_with(".weight"))
+            .map(|t| (t.name.clone(), layer_of_tensor(&t.name), t.dims[2] as usize))
+            .collect();
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for kib in kibs {
+            let raw = (kib * 1024) as u64;
+            let vram_bytes = if uma { raw.saturating_sub(crate::uma_mem::headroom_bytes(raw)) } else { raw };
+            let Ok(plan) = plan_tiered_placement(&gguf, &cfg, TieredBudget { vram_bytes, ..budget }, 128 << 20) else {
+                continue;
+            };
+            let split_min = exp_tensors
+                .iter()
+                .filter_map(|(n, l, total)| {
+                    let hot = plan.vram_experts_for(n, *l);
+                    (hot < *total).then_some(hot)
+                })
+                .min();
+            if let Some(min_hot) = split_min {
+                if seen.insert(min_hot) {
+                    out.push(kib);
+                }
+            }
+        }
+        out
+    }
+
+    fn inkling_graph_parity(path: std::path::PathBuf, uma: bool) {
         if crate::device::probe_adapters().is_empty() {
             eprintln!("inkling resident graph test SKIPPED: no wgpu adapter");
             return;
@@ -2448,9 +2550,16 @@ mod tests {
             assert!(cos >= 0.999, "{what}: cosine {cos}");
             assert_eq!(am(c), am(g), "{what}: argmax");
         };
+        let load_gpu = |gpu_budget: TieredBudget| {
+            if uma {
+                crate::uma_mem::with_uma(Some(gpu_budget.vram_bytes), || WgpuBackend::load(&path, gpu_budget, None))
+            } else {
+                WgpuBackend::load(&path, gpu_budget, None)
+            }
+        };
         let run_case = |gpu_budget: TieredBudget, seq: u64, label: &str| {
             let mut cpu = CpuGgufBackend::load(&path, budget).unwrap();
-            let mut gpu = WgpuBackend::load(&path, gpu_budget, None).unwrap();
+            let mut gpu = load_gpu(gpu_budget).unwrap();
             assert!(gpu.inkling_decode_active(), "{label}: Inkling GPU graph must be active");
             let prompt = vec![1u32, 3, 5, 7, 2, 4];
             let c = cpu.forward(&[item(seq, prompt.clone(), 0)]).unwrap();
@@ -2537,8 +2646,10 @@ mod tests {
             }
             gpu
         };
-        let full = run_case(budget, 1, "resident");
-        assert_eq!(full.ink_decoder.as_ref().unwrap().moe_split_stats().0, 0, "all experts should be resident");
+        if !uma {
+            let full = run_case(budget, 1, "resident");
+            assert_eq!(full.ink_decoder.as_ref().unwrap().moe_split_stats().0, 0, "all experts should be resident");
+        }
 
         // With file views every expert is resident whatever the budget: nothing to shrink.
         if crate::file_views::forced_on() {
@@ -2547,12 +2658,13 @@ mod tests {
         // Model larger than VRAM: shrink the budget until MoE layers are only partially resident. The
         // GPU-only policy runs every expert on the GPU (copy-and-wait, waves): nothing on the CPU.
         let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        for kib in (100..900usize).rev().step_by(4) {
-            if seen.len() >= 3 {
+        let target = if uma { 2 } else { 3 };
+        for kib in split_budget_candidates(&path, budget, uma, (100..900usize).rev().step_by(4)) {
+            if seen.len() >= target {
                 break;
             }
             let small = TieredBudget { vram_bytes: (kib * 1024) as u64, ..budget };
-            let Ok(probe) = WgpuBackend::load(&path, small, None) else { continue };
+            let Ok(probe) = load_gpu(small) else { continue };
             let Some(dec) = probe.ink_decoder.as_ref() else { continue };
             let (n_split, min_hot) = dec.moe_split_stats();
             if n_split == 0 || !seen.insert(min_hot) {
@@ -2565,6 +2677,16 @@ mod tests {
             assert!(a.pred_prefetch > 0, "hot={min_hot}: no read-ahead started: {a:?}");
             assert_eq!((a.cpu, a.cpu_layers), (0, 0), "hot={min_hot}: GPU-only policy computed on the CPU: {a:?}");
             assert!(a.loads > 0, "hot={min_hot}: no expert was copied into VRAM: {a:?}");
+            if uma {
+                assert!(g.uma_streamed, "hot={min_hot}: the UMA planner must have chosen the streamed plan");
+                let r = g.residency_report();
+                assert!(
+                    r["plan"].as_str().unwrap().starts_with("experts streamed (arena"),
+                    "hot={min_hot}: report {r}"
+                );
+                assert_eq!(r["cpu_experts"].as_u64(), Some(0));
+                assert_eq!(r["cpu_layers"].as_u64(), Some(0));
+            }
         }
         assert!(!seen.is_empty(), "no budget produced a partially resident Inkling MoE layer");
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
@@ -2933,63 +3055,84 @@ mod tests {
             }
 
             if !crate::file_views::forced_on() {
-                // Model larger than VRAM: shrink the budget until only some experts are resident. The
-                // resident graph must stay on, split the MoE layer and run every expert on the GPU.
-                let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
-                for kib in (8..64usize).rev() {
-                    if seen.len() >= 3 {
-                        break;
-                    }
-                    let small = TieredBudget { vram_bytes: (kib * 1024) as u64, ..budget };
-                    let Ok(mut g2) = WgpuBackend::load(&path, small, None) else { continue };
-                    let Some(dec) = g2.decoder.as_ref() else { continue };
-                    let (n_split, min_hot) = dec.moe_split_stats();
-                    if n_split == 0 || !seen.insert(min_hot) {
-                        continue;
-                    }
-                    assert!(g2.accel.enabled, "self-check must pass with a split MoE layer");
-                    let seq = 10 + kib as u64;
-                    let item = |tokens: Vec<u32>, start_pos: usize| ForwardItem {
-                        seq,
-                        tokens,
-                        start_pos,
-                        block_table: vec![],
-                        need_logits: true,
-                        embed_overrides: vec![],
-                    };
-                    let c = cpu.forward(&[item(prompt.clone(), 0)]).unwrap();
-                    let g = g2.forward(&[item(prompt.clone(), 0)]).unwrap();
-                    for (a, b) in c[0].iter().zip(&g[0]) {
-                        assert!((a - b).abs() < 1e-3, "split MoE (hot={min_hot}) prefill: cpu={a} gpu={b}");
-                    }
-                    for (pos, tok) in (prompt.len()..).zip([3u32, 9, 14, 5, 11, 2, 7, 13, 1, 8, 15, 6]) {
-                        let c = cpu.forward(&[item(vec![tok], pos)]).unwrap();
-                        let g = g2.forward(&[item(vec![tok], pos)]).unwrap();
+                // Discrete (VRAM budget) and forced-UMA (shared-memory budget) adapters take the same arena path.
+                for uma in [false, true] {
+                    // Model larger than VRAM: shrink the budget until only some experts are resident. The
+                    // resident graph must stay on, split the MoE layer and run every expert on the GPU.
+                    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+                    for kib in split_budget_candidates(&path, budget, uma, (8..64usize).rev()) {
+                        if seen.len() >= 3 {
+                            break;
+                        }
+                        let small = TieredBudget { vram_bytes: (kib * 1024) as u64, ..budget };
+                        let loaded = if uma {
+                            crate::uma_mem::with_uma(Some(small.vram_bytes), || WgpuBackend::load(&path, small, None))
+                        } else {
+                            WgpuBackend::load(&path, small, None)
+                        };
+                        let Ok(mut g2) = loaded else { continue };
+                        let Some(dec) = g2.decoder.as_ref() else { continue };
+                        let (n_split, min_hot) = dec.moe_split_stats();
+                        if n_split == 0 || !seen.insert(min_hot) {
+                            continue;
+                        }
+                        assert!(g2.accel.enabled, "self-check must pass with a split MoE layer");
+                        let seq = 10 + kib as u64;
+                        let item = |tokens: Vec<u32>, start_pos: usize| ForwardItem {
+                            seq,
+                            tokens,
+                            start_pos,
+                            block_table: vec![],
+                            need_logits: true,
+                            embed_overrides: vec![],
+                        };
+                        let c = cpu.forward(&[item(prompt.clone(), 0)]).unwrap();
+                        let g = g2.forward(&[item(prompt.clone(), 0)]).unwrap();
                         for (a, b) in c[0].iter().zip(&g[0]) {
-                            assert!((a - b).abs() < 1e-3, "split MoE (hot={min_hot}) decode {pos}: cpu={a} gpu={b}");
+                            assert!((a - b).abs() < 1e-3, "split MoE (hot={min_hot}) prefill: cpu={a} gpu={b}");
+                        }
+                        for (pos, tok) in (prompt.len()..).zip([3u32, 9, 14, 5, 11, 2, 7, 13, 1, 8, 15, 6]) {
+                            let c = cpu.forward(&[item(vec![tok], pos)]).unwrap();
+                            let g = g2.forward(&[item(vec![tok], pos)]).unwrap();
+                            for (a, b) in c[0].iter().zip(&g[0]) {
+                                assert!(
+                                    (a - b).abs() < 1e-3,
+                                    "split MoE (hot={min_hot}) decode {pos}: cpu={a} gpu={b}"
+                                );
+                            }
+                        }
+                        assert!(g2.resident_decode_active(), "split MoE must keep the resident graph");
+                        {
+                            // Routed experts outside the initial VRAM set were copied into arena slots, and
+                            // none of them (nor any layer) was computed on the CPU.
+                            let a = g2.decoder.as_ref().unwrap().expert_arena_stats();
+                            assert!(
+                                a.loads > 0 && a.bytes_loaded > 0,
+                                "expert arena never swapped an expert in: {a:?}"
+                            );
+                            assert_eq!(
+                                (a.cpu, a.cpu_layers),
+                                (0, 0),
+                                "hot={min_hot}: GPU-only policy computed on the CPU: {a:?}"
+                            );
+                        }
+                        // Next-layer prediction ran (3 layers: layers 0 and 1 predict their successor), is
+                        // counted, and the GPU/CPU overlap happened whenever some expert had to run on the CPU.
+                        let a = g2.decoder.as_ref().unwrap().expert_arena_stats();
+                        assert!(a.pred_needed > 0, "no prediction was ever settled: {a:?}");
+                        assert!(a.pred_hits > 0 && a.pred_hits <= a.pred_needed, "prediction hits out of range: {a:?}");
+                        assert!(a.pred_prefetch > 0, "no read-ahead was started: {a:?}");
+                        assert!(a.pred_loads >= a.pred_load_hits, "{a:?}");
+                        if uma {
+                            assert!(g2.uma_streamed, "UMA over budget must choose the streamed plan");
+                            let r = g2.residency_report();
+                            assert!(r["plan"].as_str().unwrap().starts_with("experts streamed (arena"), "{r}");
+                            assert_eq!((r["cpu_experts"].as_u64(), r["cpu_layers"].as_u64()), (Some(0), Some(0)));
+                            assert!(r["hit_rate"].is_number(), "{r}");
                         }
                     }
-                    assert!(g2.resident_decode_active(), "split MoE must keep the resident graph");
-                    {
-                        // Routed experts outside the initial VRAM set were copied into arena slots, and
-                        // none of them (nor any layer) was computed on the CPU.
-                        let a = g2.decoder.as_ref().unwrap().expert_arena_stats();
-                        assert!(a.loads > 0 && a.bytes_loaded > 0, "expert arena never swapped an expert in: {a:?}");
-                        assert_eq!(
-                            (a.cpu, a.cpu_layers),
-                            (0, 0),
-                            "hot={min_hot}: GPU-only policy computed on the CPU: {a:?}"
-                        );
-                    }
-                    // Next-layer prediction ran (3 layers: layers 0 and 1 predict their successor), is
-                    // counted, and the GPU/CPU overlap happened whenever some expert had to run on the CPU.
-                    let a = g2.decoder.as_ref().unwrap().expert_arena_stats();
-                    assert!(a.pred_needed > 0, "no prediction was ever settled: {a:?}");
-                    assert!(a.pred_hits > 0 && a.pred_hits <= a.pred_needed, "prediction hits out of range: {a:?}");
-                    assert!(a.pred_prefetch > 0, "no read-ahead was started: {a:?}");
-                    assert!(a.pred_loads >= a.pred_load_hits, "{a:?}");
+                    assert!(!seen.is_empty(), "no budget produced a partially resident MoE layer (uma={uma})");
                 }
-                assert!(!seen.is_empty(), "no budget produced a partially resident MoE layer");
             }
         }
 

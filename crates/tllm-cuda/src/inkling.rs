@@ -298,7 +298,10 @@ struct GroupScratch {
 
 impl InkKernels {
     pub fn load(s: &Arc<CudaStream>) -> Result<Self> {
-        let module = s.context().load_module(Ptx::from_src(KERNELS_PTX)).context("JIT-load common-ops PTX")?;
+        let module = s
+            .context()
+            .load_module(Ptx::from_src(dev_ptx("TLLM_INK_PTX75", KERNELS_PTX)))
+            .context("JIT-load common-ops PTX")?;
         let f = |n: &str| {
             module.load_function(n).with_context(|| {
                 format!(
@@ -308,7 +311,7 @@ impl InkKernels {
             })
         };
         let m80 = if s.context().compute_capability().map(|c| c.0 >= 8).unwrap_or(false) {
-            s.context().load_module(Ptx::from_src(crate::ptx::KERNELS_PTX_SM80)).ok()
+            s.context().load_module(Ptx::from_src(dev_ptx("TLLM_INK_PTX80", crate::ptx::KERNELS_PTX_SM80))).ok()
         } else {
             None
         };
@@ -1291,6 +1294,14 @@ struct SendGraph(cudarc::driver::CudaGraph);
 // SAFETY: a CUDA graph exec is only ever launched from the engine thread that owns the backend.
 unsafe impl Send for SendGraph {}
 
+/// Kernel-development override: load the PTX from the file named by `var` instead of the embedded artifact.
+fn dev_ptx(var: &str, embedded: &str) -> String {
+    match std::env::var(var).ok().and_then(|p| std::fs::read_to_string(p).ok()) {
+        Some(src) => src,
+        None => embedded.to_string(),
+    }
+}
+
 /// Row buckets decode steps are padded to (each gets its own captured graph).
 const GRAPH_BUCKETS: [usize; 15] = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 48, 64];
 /// Device pointer-table entries reserved per captured graph (the mix tables of one decode step).
@@ -1614,8 +1625,11 @@ impl InklingBackend {
 
     /// Rows profiled: single-row decode, or (`TLLM_INK_PROFILE=pf`) prefill batches above the decode graph size.
     fn prof_rows(&self, m: usize) -> bool {
-        if std::env::var("TLLM_INK_PROFILE").is_ok_and(|v| v == "pf") {
+        let v = std::env::var("TLLM_INK_PROFILE").unwrap_or_default();
+        if v == "pf" {
             m > DEC_ROWS
+        } else if let Ok(n) = v.parse::<usize>() {
+            m == n
         } else {
             m == 1
         }

@@ -539,6 +539,14 @@ pub(crate) fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterI
     {
         required_features |= wgpu::Features::SUBGROUP;
     }
+    // Per-dispatch GPU timing for `TLLM_WGPU_PROFILE=kernels` (pass-boundary timestamps; Apple GPUs support only these).
+    if crate::profile::kernels_enabled() {
+        if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            required_features |= wgpu::Features::TIMESTAMP_QUERY;
+        } else {
+            eprintln!("tllm-profile: adapter has no TIMESTAMP_QUERY; per-kernel GPU timing unavailable");
+        }
+    }
 
     let (device, queue) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {

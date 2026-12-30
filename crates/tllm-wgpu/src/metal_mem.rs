@@ -63,6 +63,20 @@ pub fn stats() -> Option<MetalMemStats> {
     })
 }
 
+/// Metal's `recommendedMaxWorkingSetSize` for `device`: how many bytes the GPU may keep resident before macOS
+/// starts evicting its allocations (about 2/3 of RAM below 36 GiB). `None` off Apple / on other backends.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn recommended_working_set(_device: &wgpu::Device) -> Option<u64> {
+    None
+}
+
+/// See the non-macOS stub.
+#[cfg(target_os = "macos")]
+pub(crate) fn recommended_working_set(device: &wgpu::Device) -> Option<u64> {
+    let raw = unsafe { device.as_hal::<wgpu::hal::api::Metal, _, _>(|d| d.map(|d| d.raw_device().lock().clone())) }?;
+    Some(raw.recommended_max_working_set_size()).filter(|&v| v > 0)
+}
+
 /// Whether [`wrap_mmap_range`] can work on `device` (Metal on macOS, not disabled by `TLLM_WGPU_NO_METAL_NOCOPY`).
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn no_copy_available(_device: &wgpu::Device) -> bool {

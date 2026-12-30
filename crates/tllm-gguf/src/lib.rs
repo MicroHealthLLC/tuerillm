@@ -124,6 +124,9 @@ struct Shard {
     path: PathBuf,
     /// None when built from header bytes only (planning without the weights).
     mmap: Option<Mmap>,
+    /// Read-only handle for `fcntl(F_RDADVISE)` (macOS), opened on first use.
+    #[cfg(target_os = "macos")]
+    advise_file: std::sync::OnceLock<Option<std::fs::File>>,
 }
 
 /// An opened GGUF model (all shards).
@@ -200,7 +203,12 @@ impl Gguf {
                 version = v;
             }
             tensors.extend(ts);
-            shards.push(Shard { path: p, mmap: None });
+            shards.push(Shard {
+                path: p,
+                mmap: None,
+                #[cfg(target_os = "macos")]
+                advise_file: Default::default(),
+            });
         }
         let index = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
         Ok(Self { shards, version, metadata, tensors, index })
@@ -275,6 +283,25 @@ impl Gguf {
             let end = (t.offset + start + len).min(mmap.len());
             if end > off {
                 let _ = mmap.advise_range(memmap2::Advice::WillNeed, off, end - off);
+                // macOS: an explicit read-ahead on the file (what Strata / llama.cpp rely on to stream experts
+                // from the SSD) starts the I/O now; the madvise above only marks the pages.
+                #[cfg(target_os = "macos")]
+                if let Some(file) = self.shards[t.shard]
+                    .advise_file
+                    .get_or_init(|| std::fs::File::open(&self.shards[t.shard].path).ok())
+                {
+                    use std::os::fd::AsRawFd;
+                    let mut rem = end - off;
+                    let mut at = off;
+                    while rem > 0 {
+                        let n = rem.min(i32::MAX as usize / 2);
+                        let ra = libc::radvisory { ra_offset: at as libc::off_t, ra_count: n as libc::c_int };
+                        // SAFETY: plain fcntl on an open descriptor with a valid radvisory.
+                        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &ra) };
+                        at += n;
+                        rem -= n;
+                    }
+                }
             }
         }
         #[cfg(not(unix))]
@@ -314,7 +341,17 @@ fn parse_shard(path: &Path, shard_idx: usize) -> Result<ParsedShard> {
         t.offset += data_start;
         t.shard = shard_idx;
     }
-    Ok(ParsedShard { shard: Shard { path: path.to_path_buf(), mmap: Some(mmap) }, version, metadata, tensors })
+    Ok(ParsedShard {
+        shard: Shard {
+            path: path.to_path_buf(),
+            mmap: Some(mmap),
+            #[cfg(target_os = "macos")]
+            advise_file: Default::default(),
+        },
+        version,
+        metadata,
+        tensors,
+    })
 }
 
 /// Parse a GGUF header from bytes. Returns tensor offsets relative to the data section.

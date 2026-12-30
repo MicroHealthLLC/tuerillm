@@ -36,11 +36,6 @@ pub(crate) fn enabled(is_metal_unified: bool) -> bool {
     }
 }
 
-/// Views were requested explicitly (env or test override) rather than chosen by the UMA default.
-pub(crate) fn explicit() -> bool {
-    FORCED.with(|c| c.get()).is_some() || std::env::var("TLLM_WGPU_FILE_VIEWS").is_ok_and(|v| v == "1")
-}
-
 /// True when views are explicitly forced on (env or [`with_forced`]); tests use it to skip the budget-shrinking
 /// cases, which only mean something for tiered placement.
 #[cfg(test)]

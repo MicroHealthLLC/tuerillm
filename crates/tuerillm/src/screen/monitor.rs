@@ -64,6 +64,8 @@ pub struct EngineReport {
 /// Prediction-driven residency counters since the model loaded (from the status `residency` report).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Residency {
+    /// Residency plan ("all resident" / "experts streamed (arena N slots, predicted)").
+    pub plan: String,
     pub tokens: u64,
     /// Times the GPU waited on an upload (expert copy or streamed dense layer) and the host time of those waits.
     pub stalls: u64,
@@ -237,11 +239,13 @@ impl Panel {
                     ));
                 }
             }
-            if let Some(rs) = e.residency.as_ref().filter(|r| r.tokens > 0) {
+            if let Some(rs) = e.residency.as_ref().filter(|r| r.tokens > 0 || !r.plan.is_empty()) {
                 if let Some(last) = out.last_mut() {
                     last.push((t.muted, " · ".into()));
                     let cpu = rs.cpu_layers + rs.cpu_experts;
-                    last.push((if cpu > 0 { t.warning } else { Style::default() }, rs.summary()));
+                    let text =
+                        if rs.plan.is_empty() { rs.summary() } else { format!("{} · {}", rs.plan, rs.summary()) };
+                    last.push((if cpu > 0 { t.warning } else { Style::default() }, text));
                 }
             }
             if !e.note.is_empty() {
@@ -387,6 +391,7 @@ impl Sampler {
                     residency: e["residency"].as_object().map(|c| {
                         let n = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
                         Residency {
+                            plan: c.get("plan").and_then(Value::as_str).unwrap_or("").to_owned(),
                             tokens: n("tokens"),
                             stalls: n("stalls"),
                             stall_ms: c.get("stall_ms").and_then(Value::as_f64).unwrap_or(0.0),

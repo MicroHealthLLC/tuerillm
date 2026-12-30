@@ -110,9 +110,17 @@ impl NhConfig {
     pub fn ssm_floats(&self) -> usize {
         self.m_heads * self.m_head_dim * self.n_state
     }
-    /// f32 recurrent-state floats of one sequence (all Mamba layers).
+    /// 4-byte words the stored SSM state of one Mamba layer occupies (two f16 per word when the state is f16).
+    pub fn ssm_words(&self) -> usize {
+        if nh_ssm_f16() {
+            self.ssm_floats() / 2
+        } else {
+            self.ssm_floats()
+        }
+    }
+    /// 4-byte words of recurrent state of one sequence (all Mamba layers).
     pub fn state_floats(&self) -> usize {
-        self.n_mamba() * (self.conv_floats() + self.ssm_floats())
+        self.n_mamba() * (self.conv_floats() + self.ssm_words())
     }
 
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
@@ -319,6 +327,13 @@ pub struct NhKernels {
 const SSD_STATE_SMEM: u32 = (64 * 72 + 64 * 136 + 3 * 64 + 1) * 4;
 const SSD_SCAN_SMEM: u32 = (64 * 132 * 2 + 64 * 72 + 3 * 64 + 1) * 4;
 
+/// SSM recurrent state storage (`TLLM_NH_SSM_STATE=f16|f32`): f16 halves the state traffic of decode
+/// (vLLM `mamba_ssm_cache_dtype`); the recurrence itself always runs in f32.
+fn nh_ssm_f16() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_NH_SSM_STATE").is_ok_and(|v| v == "f16"))
+}
+
 /// `TLLM_NH_SSD=scalar` keeps the scalar chunk kernels.
 fn nh_ssd_tc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -366,9 +381,9 @@ impl NhKernels {
             s: s.clone(),
             conv: f("nemh_conv_silu_f32")?,
             conv_state: f("nemh_conv_state_f32")?,
-            ssm: f("nemh_ssm_f32")?,
+            ssm: f(if nh_ssm_f16() { "nemh_ssm_f16" } else { "nemh_ssm_f32" })?,
             chunk_state: f("nemh_ssm_chunk_state_f32")?,
-            chunk_combine: f("nemh_ssm_chunk_combine_f32")?,
+            chunk_combine: f(if nh_ssm_f16() { "nemh_ssm_chunk_combine_f16" } else { "nemh_ssm_chunk_combine_f32" })?,
             chunk_scan: f("nemh_ssm_chunk_scan_f32")?,
             ssd_state: m80
                 .as_ref()
@@ -1949,7 +1964,7 @@ impl NemotronHBackend {
                 row += it.tokens.len() as u32;
                 let slab = &self.states[&it.seq].slab;
                 let base = slab.device_ptr(&self.s).0;
-                let per = (cfg.conv_floats() + cfg.ssm_floats()) as u64 * 4;
+                let per = (cfg.conv_floats() + cfg.ssm_words()) as u64 * 4;
                 for j in 0..n_mamba {
                     conv_ptrs[j * n_items + i] = base + j as u64 * per;
                     ssm_ptrs[j * n_items + i] = base + j as u64 * per + cfg.conv_floats() as u64 * 4;

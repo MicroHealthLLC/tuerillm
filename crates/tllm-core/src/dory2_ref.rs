@@ -68,6 +68,8 @@ pub struct Dory2Dims {
     pub input_mixing: bool,
     pub vocab: usize,
     pub eps: f32,
+    /// `recurrent_kv_cache_mode == last_loop`: one KV cache per recurrent attention layer, overwritten by each loop.
+    pub last_loop_kv: bool,
 }
 
 impl Dory2Dims {
@@ -95,6 +97,7 @@ impl Dory2Dims {
             input_mixing: true,
             vocab: 96,
             eps: 1e-5,
+            last_loop_kv: false,
         }
     }
     pub fn n_layers(&self) -> usize {
@@ -174,7 +177,10 @@ pub fn write_dory2_gguf(d: &Dory2Dims, dir: &Path, quant: GgmlType) -> PathBuf {
         .kv(&format!("{a}.output_layer_count"), u(d.output_layers))
         .kv(&format!("{a}.num_loops"), u(d.num_loops))
         .kv(&format!("{a}.layer_pattern"), Value::String(d.pattern.clone()))
-        .kv(&format!("{a}.recurrent_kv_cache_mode"), Value::String("per_loop".into()))
+        .kv(
+            &format!("{a}.recurrent_kv_cache_mode"),
+            Value::String(if d.last_loop_kv { "last_loop" } else { "per_loop" }.into()),
+        )
         .kv(&format!("{a}.loop_conditioning.hidden_size"), u(d.cond))
         .kv(&format!("{a}.loop_conditioning.max_loops"), u(d.cond_max_loops))
         .kv(&format!("{a}.loop_adapter_rank"), u(d.rank))
@@ -268,8 +274,13 @@ pub fn build_synthetic_dory2_gguf(tag: &str) -> PathBuf {
 
 /// Like [`build_synthetic_dory2_gguf`] with an explicit weight type (`F32`, `Q8_0` or `BF16`).
 pub fn build_synthetic_dory2_gguf_ex(tag: &str, quant: GgmlType) -> PathBuf {
+    build_synthetic_dory2_gguf_mode(tag, quant, false)
+}
+
+/// Like [`build_synthetic_dory2_gguf_ex`] with `recurrent_kv_cache_mode` `last_loop` (true) or `per_loop`.
+pub fn build_synthetic_dory2_gguf_mode(tag: &str, quant: GgmlType, last_loop: bool) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("tllm-dory2-{tag}-{}", std::process::id()));
-    write_dory2_gguf(&Dory2Dims::tiny(), &dir, quant)
+    write_dory2_gguf(&Dory2Dims { last_loop_kv: last_loop, ..Dory2Dims::tiny() }, &dir, quant)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -663,6 +674,7 @@ impl Dory2Ref {
             input_mixing: g.get("dory2.loop_input_mixing").and_then(Value::as_bool).unwrap_or(true),
             vocab: 0,
             eps: g.get_f64("dory2.attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32,
+            last_loop_kv: g.get_str("dory2.recurrent_kv_cache_mode") == Some("last_loop"),
             pattern,
         };
         if d.pattern.chars().count() != d.n_layers() || d.n_layers() != u("block_count")? {
@@ -750,7 +762,9 @@ impl Dory2Ref {
             .iter()
             .enumerate()
             .map(|(i, l)| {
-                let slots = if i >= d.input_layers && i < d.input_layers + d.recurrent_layers { loops } else { 1 };
+                let in_rec = i >= d.input_layers && i < d.input_layers + d.recurrent_layers;
+                let shared = d.last_loop_kv && matches!(l.mixer, Mixer::Attn { .. });
+                let slots = if in_rec && !shared { loops } else { 1 };
                 let one = match l.mixer {
                     Mixer::Gdp(_) => Dory2LayerState::Gdp {
                         conv: vec![0.0; d.conv_dim() * (d.conv - 1)],
@@ -841,7 +855,17 @@ impl Dory2Ref {
             }
             for li in rec.clone() {
                 let c = tables.sublayer[lp][li].as_ref();
-                self.run_layer(li, &mut st.layers[li][lp], &mut x, t, c);
+                let mut slot = lp;
+                if d.last_loop_kv {
+                    if let Dory2LayerState::Attn { k, v } = &mut st.layers[li][0] {
+                        // Shared cache: this loop overwrites the entries of the chunk the previous loop wrote.
+                        let kvd = d.n_kv * d.attn_hd;
+                        k.truncate(st.len * kvd);
+                        v.truncate(st.len * kvd);
+                        slot = 0;
+                    }
+                }
+                self.run_layer(li, &mut st.layers[li][slot], &mut x, t, c);
             }
             let logits = self.state_update.fwd(&loop_input, t);
             let alpha: Vec<f32> = self.state_alpha.iter().map(|&a| softplus(a)).collect();
@@ -1041,6 +1065,32 @@ mod tests {
             assert!(!close(&a[0], &a[5], 1e-3));
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
+    }
+
+    #[test]
+    fn last_loop_kv_shares_one_cache_and_changes_k_gt_1_only() {
+        let pl = Dory2Ref::load(&build_synthetic_dory2_gguf_mode("kv-per", GgmlType::F32, false)).unwrap();
+        let ll = Dory2Ref::load(&build_synthetic_dory2_gguf_mode("kv-last", GgmlType::F32, true)).unwrap();
+        assert!(ll.dims().last_loop_kv && !pl.dims().last_loop_kv);
+        let (mut sp, mut sl) = (pl.new_state(4), ll.new_state(4));
+        let (a, b) = (pl.forward(&mut sp, &TOKS, 1), ll.forward(&mut sl, &TOKS, 1));
+        assert_eq!(a, b, "K=1 is identical in both modes");
+        // Prefill alone cannot tell the modes apart (loop L only ever reads its own writes); a decode step does:
+        // per_loop reads the earlier tokens' loop-L entries, last_loop their final-loop entries.
+        let (mut sp, mut sl) = (pl.new_state(4), ll.new_state(4));
+        let (a, b) = (pl.forward(&mut sp, &TOKS, 4), ll.forward(&mut sl, &TOKS, 4));
+        assert_eq!(a, b, "K=4 prefill is identical in both modes");
+        let (a, b) = (pl.forward(&mut sp, &[17], 4), ll.forward(&mut sl, &[17], 4));
+        let diff = a[0].iter().zip(&b[0]).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(diff > 1e-6, "K=4 decode differs between modes (max diff {diff})");
+        let kv_len = |s: &Dory2State| {
+            s.layers
+                .iter()
+                .flatten()
+                .map(|l| if let Dory2LayerState::Attn { k, .. } = l { k.len() } else { 0 })
+                .sum::<usize>()
+        };
+        assert_eq!(kv_len(&sl) * 2, kv_len(&sp), "shared cache: 3 of 6 attention caches (1 in + 1|4 rec + 1 out)");
     }
 
     #[test]

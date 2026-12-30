@@ -87,6 +87,28 @@ pub(crate) fn budget_bytes(fallback: u64) -> u64 {
     fallback
 }
 
+/// [`budget_bytes`] for a live device: on Metal the OS's own `recommendedMaxWorkingSetSize` replaces the
+/// caller's estimate (an explicit env / test budget still wins).
+pub(crate) fn budget_for(device: &wgpu::Device, fallback: u64) -> u64 {
+    let explicit = TEST_UMA.with(|c| c.get().1).is_some() || std::env::var("TLLM_WGPU_UMA_BUDGET_GIB").is_ok();
+    if !explicit {
+        if let Some(ws) = crate::metal_mem::recommended_working_set(device) {
+            return ws;
+        }
+    }
+    budget_bytes(fallback)
+}
+
+/// Bytes of the UMA budget kept free for the KV cache, scratch buffers and the compositor: weights (and arena
+/// slots) get `budget - headroom`. `TLLM_WGPU_UMA_HEADROOM_MIB` overrides (tests use small models).
+pub(crate) fn headroom_bytes(budget: u64) -> u64 {
+    if let Some(m) = std::env::var("TLLM_WGPU_UMA_HEADROOM_MIB").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return m << 20;
+    }
+    // 1 GiB plus 6% (KV + scratch + graph arenas), never more than a quarter of the budget.
+    ((1u64 << 30) + budget / 16).min(budget / 4)
+}
+
 /// Drop the page-cache copy of `len` bytes at `start` of a mapped file after they were uploaded to the GPU, so
 /// a UMA machine does not hold the model twice. Best effort.
 pub(crate) fn release_cached_pages(gguf: &tllm_gguf::Gguf, shard: usize, start: usize, len: usize) {

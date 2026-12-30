@@ -731,6 +731,22 @@ impl SsdPipes {
 }
 
 impl SsmPipes {
+    /// Register the kernel names the profiler reports (`group/kernel`, keyed by pipeline address).
+    pub(super) fn names(&self, out: &mut std::collections::HashMap<usize, String>) {
+        let mut add = |p: &wgpu::ComputePipeline, n: &str| {
+            out.insert(p as *const wgpu::ComputePipeline as usize, n.to_owned());
+        };
+        add(&self.conv, "conv/ssm_conv");
+        add(&self.scan, "ssm/scan");
+        add(&self.gnorm, "norm/ssm_gated");
+        add(&self.relu2, "elem/relu2");
+        if let Some(s) = &self.ssd {
+            add(&s.prep, "ssm/ssd_prep");
+            add(&s.intra, "ssm/ssd_intra");
+            add(&s.state, "ssm/ssd_state");
+        }
+    }
+
     pub(super) fn new(device: &wgpu::Device, p: &Pipes) -> Self {
         let make = |label: &str, wgsl: &str, l: &wgpu::BindGroupLayout| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1012,6 +1028,8 @@ mod tests {
                                 pass: Some(pass),
                                 slot: 0,
                                 max_wg: 65535,
+                                enc: None,
+                                timer: None,
                             };
                             if chunked {
                                 ssd.encode(&mut r, &prm, &bzx, &bcv, &badt, &bdt, &bcum, &bst, &by).unwrap();
@@ -1113,6 +1131,8 @@ mod tests {
                             pass: Some(pass),
                             slot: 0,
                             max_wg: 65535,
+                            enc: None,
+                            timer: None,
                         };
                         for _ in 0..reps {
                             r.slot = 0;

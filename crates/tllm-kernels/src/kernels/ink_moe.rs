@@ -1586,3 +1586,141 @@ pub unsafe extern "ptx-kernel" fn ink_attn_dec_merge_f32(
     }
     *out.add(idx as usize * 128 + t) = a / if l > 1e-12 { l } else { 1e-12 };
 }
+
+// ---------------------------------------------------------------------------------------------
+// Dense NVFP4 GEMV for Dory2 decode (m <= 8 activation rows), the same dp4a recipe as the expert kernels.
+// ---------------------------------------------------------------------------------------------
+
+/// Output rows a warp computes per pass in [`d2_nvfp4_gemv`].
+const D2_RW: usize = 2;
+
+/// `RW` NVFP4 weight rows against `M` int8-quantized activation rows (`xq[m, n_in]`, `xd[m, n_in / 16]`, the first
+/// `m` rows valid). Per-lane partial sums `[row][activation]`; reduce with [`warp_sum`].
+#[inline(always)]
+unsafe fn nv_gemv_rows<const M: usize>(
+    rows: [*const u8; D2_RW],
+    xq: *const u8,
+    xd: *const f32,
+    m: u32,
+    n_in: u32,
+    lane: u32,
+) -> [[f32; M]; D2_RW] {
+    let nsb = n_in / 16;
+    let mut acc = [[0.0f32; M]; D2_RW];
+    let mut base = lane;
+    while base < nsb {
+        let mut sc = [[0u32; U]; D2_RW];
+        let mut w0 = [[0u32; U]; D2_RW];
+        let mut w1 = [[0u32; U]; D2_RW];
+        let mut valid = [false; U];
+        let mut idxs = [0u32; U];
+        un!(u < U => {
+            let idx = base + 32 * u as u32;
+            valid[u] = idx < nsb;
+            idxs[u] = if idx < nsb { idx } else { base };
+        });
+        un!(r < D2_RW => {
+            un!(u < U => {
+                let idx = idxs[u];
+                let b = rows[r].add((idx >> 2) as usize * 36);
+                let s = (idx & 3) as usize;
+                sc[r][u] = *b.add(s) as u32;
+                let q = b.add(4 + s * 8);
+                w0[r][u] = ldg_u32(q);
+                w1[r][u] = ldg_u32(q.add(4));
+            });
+        });
+        un!(u < U => {
+            if valid[u] {
+                let idx = idxs[u] as usize;
+                let mut l0 = [0u32; D2_RW];
+                let mut h0 = [0u32; D2_RW];
+                let mut l1 = [0u32; D2_RW];
+                let mut h1 = [0u32; D2_RW];
+                un!(r < D2_RW => {
+                    let (a, b) = fp4_expand(w0[r][u]);
+                    l0[r] = a;
+                    h0[r] = b;
+                    let (a, b) = fp4_expand(w1[r][u]);
+                    l1[r] = a;
+                    h1[r] = b;
+                });
+                un!(j < M => {
+                    if (j as u32) < m {
+                        let x = ldg_u32x4(xq.add(j * n_in as usize + idx * 16));
+                        let dx = *xd.add(j * nsb as usize + idx);
+                        un!(r < D2_RW => {
+                            let mut t = dp4a(x[0], l0[r], 0);
+                            t = dp4a(x[1], l1[r], t);
+                            t = dp4a(x[2], h0[r], t);
+                            t = dp4a(x[3], h1[r], t);
+                            acc[r][j] += t as f32 * (math::ue4m3_half(sc[r][u] as u8) * dx);
+                        });
+                    }
+                });
+            }
+        });
+        base += 32 * U as u32;
+    }
+    acc
+}
+
+#[inline(always)]
+unsafe fn d2_nvfp4_gemv<const M: usize>(
+    y: *mut f32,
+    w: *const u8,
+    xq: *const u8,
+    xd: *const f32,
+    m: u32,
+    n_in: u32,
+    n_out: u32,
+    ldy: u32,
+    scale: f32,
+) {
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let r0 = (_block_idx_x() as u32 * (_block_dim_x() as u32 / 32) + (t >> 5)) * D2_RW as u32;
+    if r0 >= n_out {
+        return;
+    }
+    let rb = (n_in as usize / 64) * 36;
+    let r1 = if r0 + 1 < n_out { r0 + 1 } else { r0 };
+    let rows = [w.add(r0 as usize * rb), w.add(r1 as usize * rb)];
+    let a = nv_gemv_rows::<M>(rows, xq, xd, m, n_in, lane);
+    un!(j < M => {
+        if (j as u32) < m {
+            let (s0, s1) = (warp_sum(a[0][j]), warp_sum(a[1][j]));
+            if lane == 0 {
+                *y.add(j * ldy as usize + r0 as usize) = s0 * scale;
+                if r1 != r0 {
+                    *y.add(j * ldy as usize + r1 as usize) = s1 * scale;
+                }
+            }
+        }
+    });
+}
+
+macro_rules! d2_nvfp4_entry {
+    ($name:ident, $m:literal) => {
+        /// Dense NVFP4 GEMV `y[j, ldy] = scale * W[n_out, n_in] . x[j]` for `m <= $m` int8-quantized rows
+        /// (see `ink_quant16_f32`). Grid `ceil(n_out / 8)`, block 128 (4 warps x 2 rows).
+        #[no_mangle]
+        pub unsafe extern "ptx-kernel" fn $name(
+            y: *mut f32,
+            w: *const u8,
+            xq: *const u8,
+            xd: *const f32,
+            m: u32,
+            n_in: u32,
+            n_out: u32,
+            ldy: u32,
+            scale: f32,
+        ) {
+            d2_nvfp4_gemv::<$m>(y, w, xq, xd, m, n_in, n_out, ldy, scale)
+        }
+    };
+}
+d2_nvfp4_entry!(d2_nvfp4_gemv_m1, 1);
+d2_nvfp4_entry!(d2_nvfp4_gemv_m2, 2);
+d2_nvfp4_entry!(d2_nvfp4_gemv_m4, 4);
+d2_nvfp4_entry!(d2_nvfp4_gemv_m8, 8);
