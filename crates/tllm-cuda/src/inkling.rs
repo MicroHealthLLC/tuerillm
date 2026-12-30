@@ -353,6 +353,10 @@ pub struct InkKernels {
     moe_down_q: CudaFunction,
     moe_up_q8: CudaFunction,
     moe_down_q8: CudaFunction,
+    moe_down_q_split: CudaFunction,
+    moe_down_q8_split: CudaFunction,
+    sigmoid_mul_inplace: CudaFunction,
+    router_f32: CudaFunction,
     /// Fused BF16 loop-control gate kernels (2 launches replacing 5).
     ctrl_down_bf16: CudaFunction,
     ctrl_up_apply_bf16: CudaFunction,
@@ -443,6 +447,10 @@ impl InkKernels {
             moe_down_q: f("ink_moe_down_q_f32")?,
             moe_up_q8: f("ink_moe_up_q8_f32")?,
             moe_down_q8: f("ink_moe_down_q8_f32")?,
+            moe_down_q_split: f("ink_moe_down_q_split_f32")?,
+            moe_down_q8_split: f("ink_moe_down_q8_split_f32")?,
+            sigmoid_mul_inplace: f("ink_sigmoid_mul_inplace_f32")?,
+            router_f32: f("ink_router_f32")?,
             ctrl_down_bf16: f("ink_ctrl_down_bf16_f32")?,
             ctrl_up_apply_bf16: f("ink_ctrl_up_apply_bf16_f32")?,
             qx: RefCell::new((s.alloc_zeros(16)?, s.alloc_zeros(1)?)),
@@ -529,6 +537,28 @@ impl InkKernels {
         lb.arg(out).arg(a).arg(b).arg(&m).arg(&h).arg(&eps);
         let cfg = LaunchConfig { grid_dim: (m, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    fn sigmoid_mul_inplace(&self, out: &mut CudaSlice<f32>, gate: &CudaSlice<f32>, n: u32) -> Result<()> {
+        let mut lb = self.s.launch_builder(&self.sigmoid_mul_inplace);
+        lb.arg(out).arg(gate).arg(&n);
+        unsafe { lb.launch(elem_cfg(n)) }?;
+        Ok(())
+    }
+
+    fn router_f32(
+        &self,
+        logits: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<()> {
+        let mut lb = self.s.launch_builder(&self.router_f32);
+        lb.arg(logits).arg(w).arg(x).arg(&n_in).arg(&n_out);
+        unsafe { lb.launch(LaunchConfig { grid_dim: (n_out, m, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }?;
         Ok(())
     }
 
@@ -829,6 +859,26 @@ impl InkKernels {
                         shared_mem_bytes: 0,
                     })
                 }?;
+                return Ok(());
+            }
+            let split = !std::env::var("TLLM_INK_NO_SPLIT_DOWN").is_ok_and(|v| v == "1");
+            if split {
+                let mut ov = out.slice_mut(0..(m * h) as usize);
+                self.s.memset_zeros(&mut ov)?;
+                let fun = if direct_q8 { &self.moe_down_q8_split } else { &self.moe_down_q_split };
+                let mut lb = self.s.launch_builder(fun);
+                lb.arg(&mut ov).arg(&q.0).arg(&q.1).arg(ids).arg(wts).arg(&ex.ptrs);
+                match &ex.scale_dev {
+                    Some(sc) => lb.arg(sc),
+                    None => lb.arg(&null),
+                };
+                lb.arg(&n_in).arg(&h).arg(&top_k);
+                let cfg = LaunchConfig {
+                    grid_dim: (h.div_ceil(32), m * top_k, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe { lb.launch(cfg) }?;
                 return Ok(());
             }
             let fun = if direct_q8 { &self.moe_down_q8 } else { &self.moe_down_q };
@@ -2486,7 +2536,11 @@ impl InklingBackend {
     fn run_moe(&self, b: &Batch, l: &InkLayer, ffn_normed: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let (m, h, n_exp, n_ff) = (b.m, self.cfg.hidden, self.cfg.n_experts, l.n_ff);
         let mut logits = self.buf(n_exp)?;
-        l.router.matmul(&self.k, &mut logits, ffn_normed, None, m as u32)?;
+        if m <= DEC_ROWS && l.router.ty == GgmlType::F32 && h.is_multiple_of(4) {
+            self.ik.router_f32(&mut logits, &l.router.bytes, ffn_normed, m as u32, h as u32, n_exp as u32)?;
+        } else {
+            l.router.matmul(&self.k, &mut logits, ffn_normed, None, m as u32)?;
+        }
         self.lap(b, "c3 router");
         if m <= DEC_ROWS && self.device_moe {
             let top_k = l.top_k;
@@ -2798,7 +2852,7 @@ impl InklingBackend {
         let v_raw = outs.next().unwrap();
         let mut r_cur = outs.next().unwrap();
         let sinks = outs.next().unwrap();
-        let mut attn_gate = outs.next().unwrap();
+        let attn_gate = outs.next().unwrap();
         let (k_dyn, v_dyn) = if dyn_taps { (outs.next(), outs.next()) } else { (None, None) };
         drop(in_refs);
         for t in ins {
@@ -2880,8 +2934,7 @@ impl InklingBackend {
 
         self.lap(b, "a9 attention");
         // 5. sigmoid output gate, wo, post-conv.
-        self.k.sigmoid_inplace(&mut attn_gate, (m * q_dim) as u32)?;
-        self.k.mul_assign(&mut attn_out, &attn_gate, (m * q_dim) as u32)?;
+        self.ik.sigmoid_mul_inplace(&mut attn_out, &attn_gate, (m * q_dim) as u32)?;
         self.give(attn_gate);
         self.lap(b, "b1 gate mul");
         let wo_out = self.proj(b, &l.wo, &attn_out)?;

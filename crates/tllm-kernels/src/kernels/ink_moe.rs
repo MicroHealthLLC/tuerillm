@@ -2104,3 +2104,183 @@ pub unsafe extern "ptx-kernel" fn ink_ctrl_up_apply_bf16_f32(
         *out.add(idx) = c - fast_tanhf(df) * c + fast_tanhf(dg) * *msg.add(idx);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Round 2 Inkling-2 decode kernels:
+//   - Expert-parallel split down GEMV (1 expert/block, 4 contiguous rows/warp, red.global.add)
+//   - Fused sigmoid*mul gate apply
+//   - Vectorized float4 router GEMV
+// ---------------------------------------------------------------------------------------------
+
+#[inline(always)]
+unsafe fn red_add_f32_ink(p: *mut f32, v: f32) {
+    core::arch::asm!("red.global.add.f32 [{p}], {v};", p = in(reg64) p, v = in(reg32) v.to_bits(), options(nostack));
+}
+
+/// Split-expert `NVFP4` down GEMV: 1 expert per block, 4 contiguous output rows per warp sharing
+/// the same `mq`/`md` load (`nv_dot_4rows_same_x_q`). Accumulates into zeroed `out[tok, h]`.
+/// Grid `(ceil(h / 32), pairs)`, block 256.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_moe_down_q_split_f32(
+    out: *mut f32,
+    mq: *const u8,
+    md: *const f32,
+    ids: *const u32,
+    wts: *const f32,
+    eptrs: *const u64,
+    escale: *const f32,
+    n_in: u32,
+    h: u32,
+    top_k: u32,
+) {
+    let pair = _block_idx_y() as usize;
+    let tok = pair / top_k as usize;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let r0 = _block_idx_x() as u32 * 32 + (t >> 5) * 4;
+    if r0 >= h {
+        return;
+    }
+    let e = *ids.add(pair) as usize;
+    let base = *eptrs.add(e) as *const u8;
+    let sc = if escale.is_null() { 1.0 } else { *escale.add(e) };
+    let coef = sc * *wts.add(pair);
+    let rb = (n_in as usize / 64) * 36;
+    let r1 = (r0 + 1).min(h - 1);
+    let r2 = (r0 + 2).min(h - 1);
+    let r3 = (r0 + 3).min(h - 1);
+    let rows = [
+        base.add(r0 as usize * rb),
+        base.add(r1 as usize * rb),
+        base.add(r2 as usize * rb),
+        base.add(r3 as usize * rb),
+    ];
+    let xqr = mq.add(pair * n_in as usize);
+    let xdr = md.add(pair * (n_in as usize / 16));
+    let a = nv_dot_4rows_same_x_q(rows, xqr, xdr, n_in, lane);
+    un!(j < 4 => {
+        let s = warp_sum(a[j]);
+        let r = r0 + j as u32;
+        if lane == 0 && r < h {
+            red_add_f32_ink(out.add(tok * h as usize + r as usize), s * coef);
+        }
+    });
+}
+
+/// Split-expert `Q8_0` down GEMV: 1 expert per block, 4 contiguous output rows per warp sharing
+/// the same `mq`/`md` load. Accumulates into zeroed `out[tok, h]`.
+/// Grid `(ceil(h / 32), pairs)`, block 256.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_moe_down_q8_split_f32(
+    out: *mut f32,
+    mq: *const u8,
+    md: *const f32,
+    ids: *const u32,
+    wts: *const f32,
+    eptrs: *const u64,
+    escale: *const f32,
+    n_in: u32,
+    h: u32,
+    top_k: u32,
+) {
+    let pair = _block_idx_y() as usize;
+    let tok = pair / top_k as usize;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let r0 = _block_idx_x() as u32 * 32 + (t >> 5) * 4;
+    if r0 >= h {
+        return;
+    }
+    let e = *ids.add(pair) as usize;
+    let base = *eptrs.add(e) as *const u8;
+    let sc = if escale.is_null() { 1.0 } else { *escale.add(e) };
+    let coef = sc * *wts.add(pair);
+    let nblk = n_in / 32;
+    let rb = nblk as usize * 34;
+    let rows = [
+        base.add(r0 as usize * rb),
+        base.add((r0 + 1).min(h - 1) as usize * rb),
+        base.add((r0 + 2).min(h - 1) as usize * rb),
+        base.add((r0 + 3).min(h - 1) as usize * rb),
+    ];
+    let xqr = mq.add(pair * n_in as usize);
+    let xdr = md.add(pair * (n_in as usize / 16));
+    let sl = (lane & 7) as usize * 4;
+    let mut acc = [0.0f32; 4];
+    let mut blk = lane >> 3;
+    while blk < nblk {
+        let x4 = ldg_u32(xqr.add(blk as usize * 32 + sl));
+        let dx = *xdr.add(blk as usize * 2 + (sl >> 4));
+        let boff = blk as usize * 34;
+        un!(r < 4 => {
+            let b = rows[r].add(boff);
+            let d = ldg_u16(b);
+            let dw = math::f16_to_f32(d as u8, (d >> 8) as u8);
+            let w4 = ldg_u32_b2(b.add(2 + sl));
+            acc[r] += dp4a(x4, w4, 0) as f32 * (dw * dx);
+        });
+        blk += 4;
+    }
+    un!(j < 4 => {
+        let s = warp_sum(acc[j]);
+        let r = r0 + j as u32;
+        if lane == 0 && r < h {
+            red_add_f32_ink(out.add(tok * h as usize + r as usize), s * coef);
+        }
+    });
+}
+
+/// Fused in-place attention output gate: `out[i] *= sigmoid(gate[i])`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_sigmoid_mul_inplace_f32(out: *mut f32, gate: *const f32, n: u32) {
+    let i = _block_idx_x() as u32 * _block_dim_x() as u32 + _thread_idx_x() as u32;
+    if i < n {
+        let idx = i as usize;
+        *out.add(idx) *= math::sigmoid_one(*gate.add(idx));
+    }
+}
+
+/// Vectorized `float4` F32 router GEMV: `logits[tok, o] = dot(w[o], x[tok])`.
+/// Grid `(n_out, m)`, block 128 (4 warps, 1 row/block), `n_in % 4 == 0`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_router_f32(
+    logits: *mut f32,
+    w: *const f32,
+    x: *const f32,
+    n_in: u32,
+    n_out: u32,
+) {
+    let o = _block_idx_x() as u32;
+    let tok = _block_idx_y() as u32;
+    if o >= n_out {
+        return;
+    }
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let warp = t >> 5;
+    let sm: *mut f32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 ink_rtr_smem[32];",
+        "cvta.shared.u64 {0}, ink_rtr_smem;",
+        out(reg64) sm,
+    );
+    let wr = w.add((o * n_in) as usize) as *const [f32; 4];
+    let xr = x.add((tok * n_in) as usize) as *const [f32; 4];
+    let nv = n_in / 4;
+    let mut acc = 0.0f32;
+    let mut j = t;
+    while j < nv {
+        let wv = *wr.add(j as usize);
+        let xv = *xr.add(j as usize);
+        acc += wv[0] * xv[0] + wv[1] * xv[1] + wv[2] * xv[2] + wv[3] * xv[3];
+        j += 128;
+    }
+    acc = warp_sum(acc);
+    if lane == 0 {
+        *sm.add(warp as usize) = acc;
+    }
+    _syncthreads();
+    if t == 0 {
+        *logits.add((tok * n_out + o) as usize) = *sm.add(0) + *sm.add(1) + *sm.add(2) + *sm.add(3);
+    }
+}
