@@ -2728,6 +2728,7 @@ mod tests {
 
     #[test]
     fn detect_live_host_does_not_panic_and_dedups_gpus() {
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let tmp = std::env::temp_dir();
         let extra = vec![
             DesktopGpu {

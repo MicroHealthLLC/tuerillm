@@ -868,6 +868,7 @@ impl Session {
     // ── Commands as child processes ─────────────────────────────────────────
 
     fn base_command(&self) -> Result<tokio::process::Command> {
+        // noopengrep: mh.opengrep.rust.lang.security.current-exe.current-exe — re-invokes tuerillm child process from TUI with same user privileges
         let exe = std::env::current_exe().context("locating tuerillm")?;
         let mut c = tokio::process::Command::new(exe);
         if let Some(p) = &self.explicit {

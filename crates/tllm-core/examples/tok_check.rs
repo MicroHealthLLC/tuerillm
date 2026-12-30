@@ -12,8 +12,11 @@ use tllm_core::tokenizer::Tokenizer;
 use tllm_gguf::Gguf;
 
 fn main() -> anyhow::Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let path = std::env::args().nth(1).expect("usage: tok_check <model.gguf> [--special] < text");
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let special = std::env::args().any(|a| a == "--special");
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let add_bos = std::env::args().any(|a| a == "--bos");
     let g = Gguf::open(&path)?;
     let t = Tokenizer::from_gguf(&g)?;

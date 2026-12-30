@@ -1919,6 +1919,7 @@ pub(crate) fn manage_tls(c: &mut Config, cfg_path: &Path) -> Result<()> {
 }
 
 pub(crate) fn show_mcp_guide(c: &mut Config, cfg_path: &Path) -> Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.current-exe.current-exe — displays binary path in MCP configuration guide text only
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tuerillm"));
     loop {
         let host = if c.server.host == "0.0.0.0" { "127.0.0.1" } else { c.server.host.as_str() };

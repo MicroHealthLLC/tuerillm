@@ -14,6 +14,7 @@ fn short(v: &Value) -> String {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let path = std::env::args().nth(1).expect("usage: dump_meta <file.gguf>");
     let g = Gguf::open(&path)?;
     println!("== metadata ({} keys) ==", g.metadata.len());

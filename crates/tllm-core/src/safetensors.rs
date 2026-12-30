@@ -112,6 +112,7 @@ impl SafeTensors {
         let path = path.as_ref();
         let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
         // SAFETY: we only read the mapping, and keep it alive in the returned struct.
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — read-only mmap or bounds-checked tensor slice view validated at open
         let mmap = unsafe { Mmap::map(&file) }.with_context(|| format!("mmap {}", path.display()))?;
         Self::from_mmap(mmap)
     }
@@ -153,6 +154,7 @@ impl SafeTensors {
         }
 
         // SAFETY: data region is within the mapping; pointer stays valid while mmap is held.
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — read-only mmap or bounds-checked tensor slice view validated at open
         let data = unsafe { bytes.as_ptr().add(header_end) };
         Ok(SafeTensors { _mmap: mmap, data, data_len, entries, metadata })
     }
@@ -171,6 +173,7 @@ impl SafeTensors {
         let e = self.entries.get(name).with_context(|| format!("tensor {name} not in safetensors"))?;
         debug_assert!(e.end <= self.data_len);
         // SAFETY: [begin,end] was bounds-checked against data_len at open().
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — read-only mmap or bounds-checked tensor slice view validated at open
         let data = unsafe { std::slice::from_raw_parts(self.data.add(e.begin), e.end - e.begin) };
         Ok(TensorView { dtype: e.dtype, shape: e.shape.clone(), data })
     }
@@ -319,6 +322,7 @@ mod tests {
     use half::bf16;
 
     fn write_tmp(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-st-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(format!("{name}.safetensors"));

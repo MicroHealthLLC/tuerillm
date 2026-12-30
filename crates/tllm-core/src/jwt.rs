@@ -335,6 +335,7 @@ mod tests {
 
     #[test]
     fn resolve_jwt_secret_supports_file_and_session_roundtrip() {
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-jwt-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let key_file = dir.join("session.key");

@@ -772,6 +772,7 @@ mod tests {
             .tensor("blk.3.ffn_up_exps.weight", &[64, 32, 512], GgmlType::MXFP4, vec![0; 64 * 32 * 512 / 32 * 17])
             .tensor("blk.0.ffn_up.weight", &[64, 128], GgmlType::BF16, vec![0; 64 * 128 * 2])
             .build();
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-arch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("n.gguf");
@@ -800,6 +801,7 @@ mod tests {
             .kv("gemma4.vocab_size", Value::U32(32))
             .tensor("token_embd.weight", &[1536, 32], GgmlType::Q8_0, vec![0; 1536 * 32 / 32 * 34])
             .build();
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-arch-g4-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("g.gguf");
@@ -825,6 +827,7 @@ mod tests {
             .kv("ricursive.vocab_size", Value::U32(32))
             .tensor("token_embd.weight", &[5120, 32], GgmlType::Q8_0, vec![0; 5120 * 32 / 32 * 34])
             .build();
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm-arch-ripple-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("r.gguf");
@@ -933,6 +936,7 @@ mod tests {
                 .kv(&format!("{arch_str}.vocab_size"), Value::U32(32))
                 .tensor("token_embd.weight", &[64, 32], GgmlType::Q4K, vec![0; GgmlType::Q4K.bytes_for(64 * 32)])
                 .build();
+            // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
             let dir = std::env::temp_dir().join(format!("tllm-univ-{arch_str}-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let p = dir.join("u.gguf");
