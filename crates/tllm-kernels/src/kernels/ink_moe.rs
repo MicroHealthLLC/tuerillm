@@ -1376,3 +1376,213 @@ pub unsafe extern "ptx-kernel" fn ink_moe_sum_f32(out: *mut f32, y: *const f32, 
     }
     *out.add((tok * h + j) as usize) = a;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Split-KV decode attention (head_dim 128, n_rel <= 32, gqa <= 4): one block per (split, kv head, token),
+// warp-per-key coalesced K reads (4 dims per lane), relative bias folded into the warp reduction.
+// ---------------------------------------------------------------------------------------------
+
+const AD_TILE: u32 = 32;
+/// Floats per split partial: running max, denominator, 128 accumulator dims (padded to 132).
+pub const AD_PART: usize = 132;
+
+#[inline(always)]
+unsafe fn kv4(pool: *const u8, elem: usize, dtype: u32) -> [f32; 4] {
+    if dtype >= 2 {
+        let w = ldg_u32(pool.add(elem));
+        [
+            math::e4m3_to_f32(w as u8),
+            math::e4m3_to_f32((w >> 8) as u8),
+            math::e4m3_to_f32((w >> 16) as u8),
+            math::e4m3_to_f32((w >> 24) as u8),
+        ]
+    } else {
+        [
+            math::read_kv_elem(pool, elem, dtype),
+            math::read_kv_elem(pool, elem + 1, dtype),
+            math::read_kv_elem(pool, elem + 2, dtype),
+            math::read_kv_elem(pool, elem + 3, dtype),
+        ]
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_attn_dec_f32(
+    part: *mut f32,
+    q: *const f32,
+    r_cur: *const f32,
+    sinks: *const f32,
+    rel_bias: *const f32,
+    k_pool: *const u8,
+    v_pool: *const u8,
+    block_tables: *const u32,
+    tok_item: *const u32,
+    tok_pos: *const u32,
+    max_blocks: u32,
+    block_size: u32,
+    n_q: u32,
+    n_kv: u32,
+    n_rel: u32,
+    n_extent: u32,
+    window: u32,
+    scale: f32,
+    kv_dtype: u32,
+    n_splits: u32,
+) {
+    let sp = _block_idx_x() as u32;
+    let kvh = _block_idx_y() as u32;
+    let tok = _block_idx_z() as u32;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let warp = t >> 5;
+    let sm: *mut f32;
+    core::arch::asm!(
+        ".shared .align 8 .b8 ink_attd_smem[1920];",
+        "cvta.shared.u64 {0}, ink_attd_smem;",
+        out(reg64) sm,
+    );
+    let sl = sm.add(4 * 32) as *mut u32; // [32] slots
+    let item = *tok_item.add(tok as usize) as usize;
+    let pos = *tok_pos.add(tok as usize) as usize;
+    let win = window as usize;
+    let k_start = if win > 0 && pos + 1 > win { pos + 1 - win } else { 0 };
+    let k_end = pos + 1;
+    let len = k_end - k_start;
+    let chunk = (len + n_splits as usize - 1) / n_splits as usize;
+    let lo = k_start + sp as usize * chunk;
+    if lo >= k_end {
+        return;
+    }
+    let hi = if lo + chunk < k_end { lo + chunk } else { k_end };
+    let g = n_q / n_kv;
+    let kv_dim = n_kv as usize * 128;
+    let bt = block_tables.add(item * max_blocks as usize);
+    let nr = n_rel;
+    let mut q4 = [[0.0f32; 4]; 4];
+    let mut rs = [0.0f32; 4];
+    let mut sk = [0.0f32; 4];
+    un!(h < 4 => {
+        if (h as u32) < g {
+            let qh = (kvh * g) as usize + h;
+            q4[h] = *(q.add((tok as usize * n_q as usize + qh) * 128 + lane as usize * 4) as *const [f32; 4]);
+            rs[h] = if lane < nr { *r_cur.add((tok as usize * n_q as usize + qh) * nr as usize + lane as usize) } else { 0.0 };
+            sk[h] = *sinks.add(tok as usize * n_q as usize + qh);
+        }
+    });
+    let mut m_run = [-3.0e38f32; 4];
+    let mut l_run = [0.0f32; 4];
+    let mut acc = [0.0f32; 4];
+    let mut base = lo;
+    while base < hi {
+        let nk = if hi - base < AD_TILE as usize { (hi - base) as u32 } else { AD_TILE };
+        let mut i = warp;
+        while i < nk {
+            let j = base + i as usize;
+            let slot = *bt.add(j / block_size as usize) as usize * block_size as usize + j % block_size as usize;
+            if lane == 0 {
+                *sl.add(i as usize) = slot as u32;
+            }
+            let k = kv4(k_pool, slot * kv_dim + kvh as usize * 128 + lane as usize * 4, kv_dtype);
+            let dist = pos - j;
+            let rbp = if lane < nr && (dist as u32) < n_extent {
+                *rel_bias.add(dist * nr as usize + lane as usize)
+            } else {
+                0.0
+            };
+            un!(h < 4 => {
+                if (h as u32) < g {
+                    let d = q4[h][0] * k[0] + q4[h][1] * k[1] + q4[h][2] * k[2] + q4[h][3] * k[3];
+                    let sc = warp_sum(d * scale + rbp * rs[h]);
+                    if lane == 0 {
+                        *sm.add(h * 32 + i as usize) = sc - sk[h];
+                    }
+                }
+            });
+            i += 4;
+        }
+        _syncthreads();
+        un!(h < 4 => {
+            if (h as u32) < g {
+                let mut tmax = -3.0e38f32;
+                let mut i = 0;
+                while i < nk {
+                    let v = *sm.add(h * 32 + i as usize);
+                    if v > tmax {
+                        tmax = v;
+                    }
+                    i += 1;
+                }
+                let m_new = if tmax > m_run[h] { tmax } else { m_run[h] };
+                let corr = math::expf(m_run[h] - m_new);
+                let mut a = acc[h] * corr;
+                let mut l = l_run[h] * corr;
+                i = 0;
+                while i < nk {
+                    let p = math::expf(*sm.add(h * 32 + i as usize) - m_new);
+                    l += p;
+                    let v = math::read_kv_elem(v_pool, *sl.add(i as usize) as usize * kv_dim + kvh as usize * 128 + t as usize, kv_dtype);
+                    a += p * v;
+                    i += 1;
+                }
+                acc[h] = a;
+                l_run[h] = l;
+                m_run[h] = m_new;
+            }
+        });
+        _syncthreads();
+        base += AD_TILE as usize;
+    }
+    un!(h < 4 => {
+        if (h as u32) < g {
+            let qh = (kvh * g) as usize + h;
+            let o = part.add(((tok as usize * n_q as usize + qh) * n_splits as usize + sp as usize) * AD_PART);
+            *o.add(4 + t as usize) = acc[h];
+            if t == 0 {
+                *o = m_run[h];
+                *o.add(1) = l_run[h];
+            }
+        }
+    });
+}
+
+/// Merge the split partials (and the implicit zero sink logit): grid `(n_tokens * n_q)`, block 128.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_attn_dec_merge_f32(
+    out: *mut f32,
+    part: *const f32,
+    tok_pos: *const u32,
+    n_q: u32,
+    window: u32,
+    n_splits: u32,
+) {
+    let idx = _block_idx_x() as u32;
+    let tok = idx / n_q;
+    let t = _thread_idx_x() as usize;
+    let pos = *tok_pos.add(tok as usize) as usize;
+    let win = window as usize;
+    let k_start = if win > 0 && pos + 1 > win { pos + 1 - win } else { 0 };
+    let len = pos + 1 - k_start;
+    let chunk = (len + n_splits as usize - 1) / n_splits as usize;
+    let nv = ((len + chunk - 1) / chunk) as u32;
+    let pp = part.add(idx as usize * n_splits as usize * AD_PART);
+    let mut m = 0.0f32;
+    let mut sidx = 0;
+    while sidx < nv {
+        let v = *pp.add(sidx as usize * AD_PART);
+        if v > m {
+            m = v;
+        }
+        sidx += 1;
+    }
+    let mut l = math::expf(0.0 - m);
+    let mut a = 0.0f32;
+    sidx = 0;
+    while sidx < nv {
+        let o = pp.add(sidx as usize * AD_PART);
+        let w = math::expf(*o - m);
+        l += w * *o.add(1);
+        a += w * *o.add(4 + t);
+        sidx += 1;
+    }
+    *out.add(idx as usize * 128 + t) = a / if l > 1e-12 { l } else { 1e-12 };
+}

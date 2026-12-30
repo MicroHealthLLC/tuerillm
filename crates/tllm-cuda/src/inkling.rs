@@ -51,6 +51,8 @@ const MAX_MIX_STATES: usize = 512;
 const TAB_CAP: usize = (1 << 16) + 16 * (1 << 14);
 /// Largest forward (rows) that takes the fully on-device MoE path.
 const DEC_ROWS: usize = 64;
+/// KV splits of the decode attention (fixed so CUDA graphs stay valid as the context grows).
+const ATTN_SPLITS: usize = 16;
 
 // ---------------------------------------------------------------------------------------------
 // Config
@@ -270,6 +272,11 @@ pub struct InkKernels {
     moe_down_g: CudaFunction,
     moe_sum: CudaFunction,
     gs: RefCell<GroupScratch>,
+    attn_dec: CudaFunction,
+    attn_merge: CudaFunction,
+    attn_part: RefCell<CudaSlice<f32>>,
+    /// Test hook: force the scalar reference attention for decode rows.
+    no_dec: Cell<bool>,
 }
 
 /// Expert-sorted pair list + per-pair down outputs of the grouped decode MoE.
@@ -340,6 +347,10 @@ impl InkKernels {
             moe_up_g: f("ink_moe_up_g_f32")?,
             moe_down_g: f("ink_moe_down_g_f32")?,
             moe_sum: f("ink_moe_sum_f32")?,
+            attn_dec: f("ink_attn_dec_f32")?,
+            attn_merge: f("ink_attn_dec_merge_f32")?,
+            attn_part: RefCell::new(s.alloc_zeros(1)?),
+            no_dec: Cell::new(false),
             gs: RefCell::new(GroupScratch {
                 cap_pairs: 0,
                 counts: s.alloc_zeros(1024)?,
@@ -499,6 +510,16 @@ impl InkKernels {
         Ok(())
     }
 
+    /// Size the split-KV decode attention partials for `tokens` rows of `n_q` heads.
+    fn reserve_attn(&self, tokens: usize, n_q: usize) -> Result<()> {
+        let need = tokens * n_q * ATTN_SPLITS * 132;
+        let mut p = self.attn_part.borrow_mut();
+        if p.len() < need {
+            *p = self.s.alloc_zeros(need)?;
+        }
+        Ok(())
+    }
+
     /// Size the grouped-decode scratch for up to `pairs` (token, expert) pairs of `h`-wide outputs.
     fn reserve_g(&self, pairs: usize, h: usize) -> Result<()> {
         let mut g = self.gs.borrow_mut();
@@ -519,7 +540,7 @@ impl InkKernels {
             _ => false,
         };
         shape_ok
-            && pairs > top_k
+            && (pairs > top_k || ex.ty() != GgmlType::NVFP4 || std::env::var("TLLM_INK_GROUP_ALL").is_ok())
             && ex.w.len() <= 1024
             && pairs as usize <= self.gs.borrow().cap_pairs
             && !std::env::var("TLLM_INK_NO_DP4A").is_ok_and(|v| v == "1")
@@ -944,6 +965,35 @@ impl InkKernels {
         let mut ov = out.slice_mut(r0 * nq * hd..);
         let (qv, rv, sv) = (q.slice(r0 * nq * hd..), r.slice(r0 * nq * nr..), sinks.slice(r0 * nq..));
         let (ti, tp) = (b.tok_item.slice(r0..), b.tok_pos.slice(r0..));
+        if hd == 128
+            && nr <= 32
+            && dims.n_kv > 0
+            && dims.n_q.is_multiple_of(dims.n_kv)
+            && dims.n_q / dims.n_kv <= 4
+            && (n_tokens as usize) <= DEC_ROWS
+            && nq <= 64
+            && !self.no_dec.get()
+            && !std::env::var("TLLM_INK_OLD_ATTN").is_ok_and(|v| v == "1")
+        {
+            let mut part = self.attn_part.borrow_mut();
+            if part.len() >= n_tokens as usize * nq * ATTN_SPLITS * 132 {
+                let ns = ATTN_SPLITS as u32;
+                let mut lb = self.s.launch_builder(&self.attn_dec);
+                lb.arg(&mut *part).arg(&qv).arg(&rv).arg(&sv).arg(rel_bias).arg(k_pool).arg(v_pool);
+                lb.arg(&b.btables).arg(&ti).arg(&tp).arg(&max_blocks).arg(&block_size);
+                lb.arg(&dims.n_q).arg(&dims.n_kv).arg(&dims.n_rel).arg(&dims.n_extent).arg(&dims.window);
+                lb.arg(&scale).arg(&kv_dtype).arg(&ns);
+                let cfg =
+                    LaunchConfig { grid_dim: (ns, dims.n_kv, n_tokens), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                unsafe { lb.launch(cfg) }?;
+                let mut lb = self.s.launch_builder(&self.attn_merge);
+                lb.arg(&mut ov).arg(&*part).arg(&tp).arg(&dims.n_q).arg(&dims.window).arg(&ns);
+                let cfg =
+                    LaunchConfig { grid_dim: (n_tokens * dims.n_q, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                unsafe { lb.launch(cfg) }?;
+                return Ok(());
+            }
+        }
         let mut lb = self.s.launch_builder(&self.attn);
         lb.arg(&mut ov).arg(&qv).arg(&rv).arg(&sv).arg(rel_bias).arg(k_pool).arg(v_pool);
         lb.arg(&b.btables).arg(&ti).arg(&tp).arg(&max_blocks).arg(&block_size);
@@ -1375,7 +1425,14 @@ impl InklingBackend {
             }
             if std::env::var("TLLM_INK_PROFILE").is_ok() {
                 tracing::info!(
-                    "Inkling-2 layer {i}: experts {:?}/{:?} qkv {:?}/{:?}/{:?} wo {:?} gate {:?} rel {:?}",
+                    "Inkling-2 layer {i}: swa {} heads {}/{} hd {} extent {} top_k {} n_ff {} experts {:?}/{:?} qkv {:?}/{:?}/{:?} wo {:?} gate {:?} rel {:?}",
+                    li.is_swa,
+                    li.n_head,
+                    li.n_head_kv,
+                    cfg.head_dim,
+                    li.n_extent,
+                    li.top_k,
+                    li.n_ff,
                     li.gate_up.ty(),
                     li.down.ty(),
                     li.wq.ty,
@@ -1499,6 +1556,7 @@ impl InklingBackend {
         let moe_mid = RefCell::new(s.alloc_zeros::<f32>(DEC_ROWS * max_top * max_ff)?);
         ik.reserve_q(DEC_ROWS * cfg.hidden, DEC_ROWS * max_top * max_ff)?;
         ik.reserve_g(DEC_ROWS * max_top, cfg.hidden)?;
+        ik.reserve_attn(DEC_ROWS, 64)?;
 
         let mut cfg = cfg;
         if opts.max_context > 0 {
@@ -2902,6 +2960,7 @@ mod tests {
             eprintln!("skip flash_prefill_matches_scalar_attention: no sm_80 module");
             return;
         }
+        ik.reserve_attn(64, 12).unwrap();
         let (nq, nkv, hd, nr) = (12usize, 4usize, 128usize, 16usize);
         let (bs, nblocks, extent) = (16u32, 64usize, 200usize);
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -2979,8 +3038,10 @@ mod tests {
             let mut out_fa: CudaSlice<f32> = s.alloc_zeros(m * nq * hd).unwrap();
             ik.attn(&mut out_fa, &q, &r_cur, &sinks, &rel, &k_pool, &v_pool, &b, bs, dims, scale, dtype).unwrap();
             let mut out_ref: CudaSlice<f32> = s.alloc_zeros(m * nq * hd).unwrap();
+            ik.no_dec.set(true);
             ik.attn_naive(&mut out_ref, &q, &r_cur, &sinks, &rel, &k_pool, &v_pool, &b, bs, dims, scale, dtype, 0, m)
                 .unwrap();
+            ik.no_dec.set(false);
             s.synchronize().unwrap();
             let (a, c) = (s.clone_dtoh(&out_fa).unwrap(), s.clone_dtoh(&out_ref).unwrap());
             let (mut worst, mut norm) = (0f32, 0f32);
