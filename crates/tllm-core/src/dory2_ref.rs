@@ -82,7 +82,7 @@ impl Dory2Dims {
             v_heads: 4,
             v_dim: 8,
             k_heads: 2,
-            k_dim: 8,
+            k_dim: 16,
             householder: 3,
             conv: 4,
             n_q: 4,

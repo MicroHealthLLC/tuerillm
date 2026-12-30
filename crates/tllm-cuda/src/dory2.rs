@@ -247,10 +247,14 @@ impl Dory2Config {
     fn validate(&self) -> Result<()> {
         ensure!(self.n_in + self.n_rec + self.n_out == self.kinds.len(), "layer counts do not add up");
         ensure!((1..=4).contains(&self.num_loops), "num_loops {} outside 1..=4", self.num_loops);
-        ensure!(self.hh >= 1 && self.hh <= 4, "householder count {} unsupported", self.hh);
+        ensure!((1..=3).contains(&self.hh), "householder count {} unsupported", self.hh);
         ensure!(self.v_dim <= 32, "GDP value head dim {} > 32 unsupported", self.v_dim);
-        ensure!(matches!(self.k_dim, 8 | 16 | 32 | 64), "GDP key head dim {} unsupported", self.k_dim);
+        ensure!(matches!(self.k_dim, 16 | 32 | 64), "GDP key head dim {} unsupported", self.k_dim);
         ensure!(self.v_heads.is_multiple_of(self.k_heads), "value heads not a multiple of key groups");
+        ensure!(
+            self.conv_dim().is_multiple_of(4) && self.k_total().is_multiple_of(4),
+            "GDP widths must be multiples of 4"
+        );
         ensure!(self.conv_k >= 2, "conv kernel {} too small", self.conv_k);
         Ok(())
     }
@@ -273,6 +277,7 @@ struct DoryKernels {
     conv_state: CudaFunction,
     gate_norm: CudaFunction,
     scan: CudaFunction,
+    prep: CudaFunction,
     conv_snap: CudaFunction,
     norm_film: CudaFunction,
     entry: CudaFunction,
@@ -283,7 +288,12 @@ struct DoryKernels {
 
 impl DoryKernels {
     fn load(s: &Arc<CudaStream>) -> Result<Self> {
-        let module = s.context().load_module(Ptx::from_src(KERNELS_PTX)).context("JIT-load common-ops PTX")?;
+        // `TLLM_D2_PTX=<file>` loads the Dory2 / conv kernels from a freshly built PTX (kernel development).
+        let src = match std::env::var("TLLM_D2_PTX") {
+            Ok(p) => std::fs::read_to_string(&p).with_context(|| format!("TLLM_D2_PTX {p}"))?,
+            Err(_) => KERNELS_PTX.to_string(),
+        };
+        let module = s.context().load_module(Ptx::from_src(src)).context("JIT-load common-ops PTX")?;
         let f = |n: &str| {
             module.load_function(n).with_context(|| {
                 format!(
@@ -297,6 +307,7 @@ impl DoryKernels {
             conv_state: f("nemh_conv_state_f32")?,
             gate_norm: f("nemh_gate_norm_f32")?,
             scan: f("dory_gdp_scan_f32")?,
+            prep: f("dory_gdp_prep_f32")?,
             conv_snap: f("dory_conv_snap_f32")?,
             norm_film: f("dory_norm_film_f32")?,
             entry: f("dory_entry_f32")?,
@@ -320,6 +331,16 @@ fn snap_rows() -> usize {
 
 /// Rows at or below which a pass runs its attention as row-expanded paged decode (graph capturable).
 const SMALL_ITEM: usize = 8;
+
+fn prof_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_D2_PROF").is_ok_and(|v| v != "0"))
+}
+
+type ProfState = (Option<std::time::Instant>, std::collections::BTreeMap<&'static str, (f64, u32)>, u32);
+thread_local! {
+    static PROF: RefCell<ProfState> = const { RefCell::new((None, std::collections::BTreeMap::new(), 0)) };
+}
 
 fn dory_graph_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1034,6 +1055,49 @@ impl Dory2Backend {
 
     // ---- scratch buffers -------------------------------------------------------------------
 
+    /// `TLLM_D2_PROF=1`: attribute the time since the previous tick (device-synchronized) to `label`.
+    fn tick(&self, label: &'static str) {
+        if !prof_on() {
+            return;
+        }
+        let _ = self.s.synchronize();
+        let now = std::time::Instant::now();
+        PROF.with(|p| {
+            let mut p = p.borrow_mut();
+            if let Some(t0) = p.0 {
+                let e = p.1.entry(label).or_insert((0.0, 0));
+                e.0 += now.duration_since(t0).as_secs_f64() * 1e3;
+                e.1 += 1;
+            }
+            p.0 = Some(now);
+        });
+    }
+
+    fn prof_report(&self, m: usize) {
+        if !prof_on() {
+            return;
+        }
+        PROF.with(|p| {
+            let mut p = p.borrow_mut();
+            p.2 += 1;
+            if m < 256 && p.2 % 40 != 0 {
+                p.0 = None;
+                return;
+            }
+            let total: f64 = p.1.values().map(|v| v.0).sum();
+            let mut v: Vec<_> = p.1.iter().collect();
+            v.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap());
+            let mut line = format!("D2PROF m={m} calls={} total={total:.1}ms:", p.2);
+            for (k, (t, n)) in v {
+                line += &format!(" {k}={t:.1}({n})");
+            }
+            eprintln!("{line}");
+            p.1.clear();
+            p.2 = 0;
+            p.0 = None;
+        });
+    }
+
     fn ensure_rows(&self, m: usize) {
         if m > self.rows_cap.get() {
             self.dec_graphs.borrow_mut().clear();
@@ -1104,6 +1168,7 @@ impl Dory2Backend {
         let (m, p_dim, cd) = (b.m, c.proj_dim(), c.conv_dim());
         let vt = c.v_total();
         let proj = self.proj(&w.in_proj, normed, m)?;
+        self.tick("gdp.in");
         let ni = b.n_items;
         let j = c.slot(D2Kind::Gdp, v.cap, layer, lp);
         let conv_ptrs = b.conv_ptrs.slice(j * ni..(j + 1) * ni);
@@ -1140,30 +1205,32 @@ impl Dory2Backend {
             lb.arg(&proj).arg(&conv_ptrs).arg(&b.item_start).arg(&b.item_len).arg(&cdu).arg(&ku).arg(&pu).arg(&xo);
             unsafe { lb.launch(cfg) }?;
         }
+        self.tick("gdp.conv");
         let mut y = self.buf(vt)?;
+        let mut gram = self.buf(c.k_heads * 16)?;
+        let mut gate = self.buf(c.v_heads * 4)?;
         {
             let (hv, grp, vd, kd, hh) =
                 (c.v_heads as u32, c.k_heads as u32, c.v_dim as u32, c.k_dim as u32, c.hh as u32);
             let b_off = (vt + cd) as u32;
             let a_off = b_off + (c.hh * c.v_heads) as u32;
             let (blk, snap_off) = (c.blk_floats() as u32, c.conv_floats() as u32);
+            let v_all = (c.hh * c.v_heads * c.v_dim) as u32;
+            let mut lb = s.launch_builder(&self.dk.prep);
+            lb.arg(&mut xbc).arg(&mut gram).arg(&mut gate).arg(&proj).arg(&w.a_neg).arg(&w.dt_bias);
+            lb.arg(&grp).arg(&kd).arg(&hh).arg(&v_all).arg(&cdu).arg(&hv).arg(&pu).arg(&b_off).arg(&a_off);
+            let cfg = LaunchConfig { grid_dim: (m as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            unsafe { lb.launch(cfg) }?;
             let mut lb = s.launch_builder(&self.dk.scan);
-            lb.arg(&mut y).arg(&xbc).arg(&proj).arg(&w.a_neg).arg(&w.dt_bias).arg(&ssm_ptrs).arg(&snap_ptrs);
+            lb.arg(&mut y).arg(&xbc).arg(&gram).arg(&gate).arg(&ssm_ptrs).arg(&snap_ptrs);
             lb.arg(&b.item_start).arg(&b.item_len);
-            lb.arg(&hv)
-                .arg(&grp)
-                .arg(&vd)
-                .arg(&kd)
-                .arg(&hh)
-                .arg(&cdu)
-                .arg(&pu)
-                .arg(&b_off)
-                .arg(&a_off)
-                .arg(&blk)
-                .arg(&snap_off);
-            let cfg = LaunchConfig { grid_dim: (hv, ni as u32, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 };
+            lb.arg(&hv).arg(&grp).arg(&vd).arg(&kd).arg(&hh).arg(&cdu).arg(&blk).arg(&snap_off);
+            let cfg = LaunchConfig { grid_dim: (hv, ni as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
             unsafe { lb.launch(cfg) }?;
         }
+        self.give(gram);
+        self.give(gate);
+        self.tick("gdp.scan");
         self.give(xbc);
         let mut yn = self.buf(vt)?;
         {
@@ -1174,9 +1241,11 @@ impl Dory2Backend {
                 LaunchConfig { grid_dim: (m as u32, c.k_heads as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             unsafe { lb.launch(cfg) }?;
         }
+        self.tick("gdp.gnorm");
         self.give(y);
         self.give(proj);
         let out = self.proj(&w.out_proj, &yn, m)?;
+        self.tick("gdp.out");
         self.give(yn);
         Ok(out)
     }
@@ -1195,6 +1264,7 @@ impl Dory2Backend {
         let (q_dim, kv_dim) = (c.n_q * hd, c.n_kv * hd);
         let a = c.slot(D2Kind::Attn, v.cap, layer, lp);
         let qkv = self.proj(&w.qkv, normed, m)?;
+        self.tick("attn.qkv");
         let (mut q, mut kk, mut vv) = (self.buf(q_dim)?, self.buf(kv_dim)?, self.buf(kv_dim)?);
         self.k.split3_rows(&mut q, &mut kk, &mut vv, &qkv, m as u32, q_dim as u32, kv_dim as u32, kv_dim as u32)?;
         self.give(qkv);
@@ -1203,7 +1273,9 @@ impl Dory2Backend {
         {
             let cell = if v.draft { self.dkv_pool.as_ref().context("no drafter KV pool")? } else { &self.kv_pool };
             let mut pool = cell.borrow_mut();
+            self.tick("attn.split");
             pool.write_layer(&self.k, a, &kk, &vv, &b.slots, m as u32)?;
+            self.tick("attn.kvw");
             let (bs, dt) = (pool.block_size as u32, pool.dtype.code());
             if b.small {
                 self.k.paged_attn_decode(
@@ -1274,18 +1346,23 @@ impl Dory2Backend {
                 }
             }
         }
+        self.tick("attn.core");
         for t in [q, kk, vv] {
             self.give(t);
         }
         let out = self.proj(&w.o, &attn, m)?;
+        self.tick("attn.o");
         self.give(attn);
         Ok(out)
     }
 
     fn run_mlp(&self, b: &Batch, w: &MlpW, normed: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let mut up = self.proj(&w.up, normed, b.m)?;
+        self.tick("mlp.up");
         self.k.sqrelu_inplace(&mut up, 0.0, (b.m * w.up.n_out) as u32)?;
+        self.tick("mlp.act");
         let out = self.proj(&w.down, &up, b.m)?;
+        self.tick("mlp.down");
         self.give(up);
         Ok(out)
     }
@@ -1321,20 +1398,25 @@ impl Dory2Backend {
                 unsafe {
                     lb.launch(LaunchConfig { grid_dim: (m as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
                 }?;
+                self.tick("cond.film");
                 if let (Some(down), Some(up)) = (&cond.down, &cond.up) {
                     let mut a = self.proj(down, &normed, m)?;
+                    self.tick("cond.down");
                     let ag = cond.tab.slice(base + 3 * h..base + 3 * h + c.rank);
                     let (ru, n) = (c.rank as u32, (m * c.rank) as u32);
                     let mut lb = self.s.launch_builder(&self.dk.mul_rows);
                     lb.arg(&mut a).arg(&ag).arg(&ru).arg(&n);
                     unsafe { lb.launch(LaunchConfig::for_num_elems(n)) }?;
+                    self.tick("cond.mul");
                     let u = self.proj(up, &a, m)?;
+                    self.tick("cond.up");
                     self.give(a);
                     self.k.add_assign(&mut normed, &u, (m * h) as u32)?;
                     self.give(u);
                 }
             }
         }
+        self.tick("norm+cond");
         let out = match &layer.mixer {
             Mixer::Gdp(w) => self.run_gdp(b, v, w, i, lp, &normed)?,
             Mixer::Attn(w) => self.run_attn(b, v, w, i, lp, &normed)?,
@@ -1352,6 +1434,7 @@ impl Dory2Backend {
                 unsafe { lb.launch(LaunchConfig::for_num_elems(n)) }?;
             }
         }
+        self.tick("resid");
         self.give(out);
         Ok(())
     }
@@ -1361,6 +1444,7 @@ impl Dory2Backend {
     fn run_layers(&self, b: &Batch, v: Var) -> Result<CudaSlice<f32>> {
         let c = &self.cfg;
         let (m, h) = (b.m, c.hidden);
+        self.tick("start");
         let mut x = self.buf(h)?;
         self.embd.gather(&self.k, &mut x, &b.ids, m as u32)?;
         for i in 0..c.n_in {
@@ -1419,6 +1503,7 @@ impl Dory2Backend {
         for i in c.n_in + c.n_rec..c.n_layers() {
             self.run_layer(b, v, i, 0, &mut state, Some(row))?;
         }
+        self.tick("end");
         Ok(state)
     }
 
@@ -1781,6 +1866,8 @@ impl Dory2Backend {
             out.resize(items.len(), vec![]);
         } else {
             let mut rows = self.lm_rows(x, &sel, &sel_greedy)?.into_iter();
+            self.tick("lm_head");
+            self.prof_report(m);
             for cnt in counts {
                 out.push(rows.by_ref().take(cnt).collect());
             }
@@ -1911,15 +1998,8 @@ impl Backend for Dory2Backend {
         true
     }
 
-    fn set_seq_loops(&mut self, seq: SeqId, loops: Option<u32>) {
-        match loops {
-            Some(l) => {
-                self.seq_loops.insert(seq, (l as usize).clamp(1, self.cfg.num_loops));
-            }
-            None => {
-                self.seq_loops.remove(&seq);
-            }
-        }
+    fn set_seq_loops(&mut self, seq: SeqId, loops: u32) {
+        self.seq_loops.insert(seq, (loops as usize).clamp(1, self.cfg.num_loops));
     }
 
     fn verify_draft(
@@ -2214,7 +2294,7 @@ mod tests {
         let prompt: Vec<u32> = (0..23).map(|i| (i * 7 + 3) % 90).collect();
         for k in 1..=4usize {
             let seq = k as SeqId;
-            be.set_seq_loops(seq, Some(k as u32));
+            be.set_seq_loops(seq, k as u32);
             let mut st = rf.new_state(4);
             let cr = rf.forward(&mut st, &prompt, k);
             let g = be.forward(&[item(seq, &prompt, 0)]).unwrap();
@@ -2239,7 +2319,7 @@ mod tests {
         let mut sts: Vec<_> = (0..4).map(|_| rf.new_state(4)).collect();
         let mut nexts = [0u32; 4];
         for s in 0..4 {
-            be.set_seq_loops(s as SeqId + 1, Some(ks[s] as u32));
+            be.set_seq_loops(s as SeqId + 1, ks[s] as u32);
         }
         let items: Vec<_> = (0..4).map(|s| item(s as SeqId + 1, &prompts[s], 0)).collect();
         let g = be.forward(&items).unwrap();
@@ -2264,7 +2344,7 @@ mod tests {
         let Some((mut be, rf)) = backend("d2-gpu-c", 1) else { return };
         let k = 4usize;
         let prompt: Vec<u32> = (0..14).map(|i| (i * 3 + 5) % 90).collect();
-        be.set_seq_loops(1, Some(k as u32));
+        be.set_seq_loops(1, k as u32);
         let mut st = rf.new_state(4);
         let cr = rf.forward(&mut st, &prompt, k);
         let g = be.forward(&[item(1, &prompt, 0)]).unwrap();

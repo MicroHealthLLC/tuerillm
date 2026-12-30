@@ -48,23 +48,157 @@ unsafe fn smem_f32() -> *mut f32 {
     p as *mut f32
 }
 
-/// Largest Householder count kept in shared memory.
+/// Largest Householder count supported by the scan.
 const MMAX: usize = 4;
+/// Floats per `(row, key group)` of the Gram buffer.
+const GRAM_STRIDE: usize = 16;
 
-/// Gated DeltaProduct recurrence of every (item, value head): one warp, lane `j < V` owns state row
-/// `S[hv][j][0..K]` in registers. `conv` rows hold `[v_0..v_{M-1} | k_0..k_{M-1} | q]` after conv + SiLU
-/// (`conv_stride` floats); `proj` rows (`p_stride`) hold `b` (`M * HV`, step-major, at `b_off`) and `a`
-/// (`HV`, at `a_off`). `state_ptrs[item]` addresses the item's `[HV][V][K]` state (read and updated);
-/// when `snap_ptrs[item] != 0` the state after token `t` (for `t < len - 1`) is also written to
-/// `snap + t * snap_stride + snap_off` (floats). Output `y` rows are `HV * V` floats.
-/// Launch: `grid = (HV, n_items, 1), block = (32, 1, 1)`; requires `V <= 32` and `K` in {8, 16, 32, 64}.
+/// Index of the `k_a . k_b` entry (`a < b`) of a Gram row.
+#[inline(always)]
+fn gram_pair(a: usize, b: usize) -> usize {
+    b * (b - 1) / 2 + a
+}
+
+/// Prepares the conv output rows for [`dory_gdp_scan_f32`]: L2-normalizes every key vector and the query
+/// in place (`1 / sqrt(sum + 1e-6)`, the query additionally scaled by `K^-0.5`) and writes the per-(row,
+/// key group) Gram entries `k_a . k_b` (`a < b < M`, at `gram_pair`) and `k_a . q` (at `M (M - 1) / 2 + a`)
+/// of the normalized vectors to `gram` (`GRAM_STRIDE` floats per group). `conv` rows (`conv_stride`
+/// floats) hold `[v_0..v_{M-1} | k_0..k_{M-1} | q]`.
+/// Launch: `grid = (m, 1, 1), block = (256, 1, 1)`; requires `groups <= 8`, `K` a multiple of 32.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn dory_gdp_prep_f32(
+    conv: *mut f32,
+    gram: *mut f32,
+    gate: *mut f32,
+    proj: *const f32,
+    a_neg: *const f32,
+    dt_bias: *const f32,
+    groups: u32,
+    k_dim: u32,
+    m_hh: u32,
+    v_all: u32,
+    conv_stride: u32,
+    hv_n: u32,
+    p_stride: u32,
+    b_off: u32,
+    a_off: u32,
+) {
+    let row = _block_idx_x() as usize;
+    // Per-(row, head) gates `[decay, beta_0.. beta_{M-1}]` (4 floats).
+    {
+        let h = _thread_idx_x() as usize;
+        if h < hv_n as usize {
+            let prow = proj.add(row * p_stride as usize);
+            let g = *a_neg.add(h) * math::softplus_one(*prow.add(a_off as usize + h) + *dt_bias.add(h));
+            let o = gate.add((row * hv_n as usize + h) * 4);
+            *o = math::expf(g);
+            let mut si = 0usize;
+            while si < (m_hh as usize).min(3) {
+                *o.add(1 + si) = math::sigmoid_one(*prow.add(b_off as usize + si * hv_n as usize + h));
+                si += 1;
+            }
+        }
+    }
+    let warp = (_thread_idx_x() / 32) as usize;
+    let lane = (_thread_idx_x() % 32) as usize;
+    let kd = k_dim as usize;
+    let g_n = groups as usize;
+    let mm = (m_hh as usize).min(MMAX);
+    let kall = g_n * kd;
+    let crow = conv.add(row * conv_stride as usize);
+    let kbase = crow.add(v_all as usize);
+    let q_scale = 1.0 / math::sqrtf(kd as f32);
+    let n_vec = (mm + 1) * g_n;
+    let mut idx = warp;
+    while idx < n_vec {
+        let vi = idx / g_n;
+        let g = idx % g_n;
+        let p = kbase.add(vi * kall + g * kd);
+        let mut ss = 0.0f32;
+        let mut i = lane;
+        while i < kd {
+            let v = *p.add(i);
+            ss += v * v;
+            i += 32;
+        }
+        ss = warp_sum(ss);
+        let mut inv = 1.0 / math::sqrtf(ss + 1e-6);
+        if vi == mm {
+            inv *= q_scale;
+        }
+        i = lane;
+        while i < kd {
+            *p.add(i) *= inv;
+            i += 32;
+        }
+        idx += 8;
+    }
+    _syncthreads();
+    let mut g = warp;
+    while g < g_n {
+        let out = gram.add((row * g_n + g) * GRAM_STRIDE);
+        let mut b = 1usize;
+        while b <= mm {
+            // `b == mm` addresses the query: its dots with every key.
+            let pb = kbase.add(b.min(mm) * kall + g * kd);
+            let mut a = 0usize;
+            while a < b {
+                let pa = kbase.add(a * kall + g * kd);
+                let mut d = 0.0f32;
+                let mut i = lane;
+                while i < kd {
+                    d += *pa.add(i) * *pb.add(i);
+                    i += 32;
+                }
+                d = warp_sum(d);
+                if lane == 0 {
+                    if b < mm {
+                        *out.add(gram_pair(a, b)) = d;
+                    } else {
+                        // b == mm: `pb` is q.
+                        *out.add(mm * (mm - 1) / 2 + a) = d;
+                    }
+                }
+                a += 1;
+            }
+            b += 1;
+        }
+        g += 8;
+    }
+}
+
+/// 16-byte non-coherent global load (`ld.global.nc.v4.f32`); `p` must be 16-byte aligned.
+#[inline(always)]
+unsafe fn ldg4(p: *const f32) -> [f32; 4] {
+    let (a, b, c, d): (f32, f32, f32, f32);
+    core::arch::asm!(
+        "ld.global.nc.v4.f32 {{{a}, {b}, {c}, {d}}}, [{p}];",
+        a = out(reg32) a,
+        b = out(reg32) b,
+        c = out(reg32) c,
+        d = out(reg32) d,
+        p = in(reg64) p,
+    );
+    [a, b, c, d]
+}
+
+/// Gated DeltaProduct recurrence of every (item, value head) over rows prepared by
+/// [`dory_gdp_prep_f32`]. State `S[hv][V][K]`; per token the `M` Householder sub-steps are folded into two
+/// passes over the state using the Gram entries: with `S0 = decay * S`, `kv_a = S0 k_a + sum_{b<a} d_b (k_b . k_a)`,
+/// `d_a = beta_a (v_a - kv_a)`, `o = S0 q + sum_a d_a (k_a . q)` and `S = S0 + sum_a d_a k_a^T`.
+/// Four lanes own one state row (`K / 4` elements each, reduced with two shuffles); the next token's keys,
+/// Gram entries, gates and values are loaded into registers while the current token is computed (no shared
+/// memory, no barriers). `conv` rows hold `[v | k | q]` (`conv_stride` floats); `gate` rows are `HV * 4`
+/// floats `[decay, beta_0..]` per head. `state_ptrs[item]` addresses the item's `[HV][V][K]` state (read and
+/// updated); when `snap_ptrs[item] != 0` the state after token `t` (for `t < len - 1`) is also written to
+/// `snap + t * snap_stride + snap_off`. Output `y` rows are `HV * V` floats.
+/// Launch: `grid = (HV, n_items, 1), block = (128, 1, 1)`; requires `V <= 32`, `K` in {16, 32, 64}.
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn dory_gdp_scan_f32(
     y: *mut f32,
     conv: *const f32,
-    proj: *const f32,
-    a_neg: *const f32,
-    dt_bias: *const f32,
+    gram: *const f32,
+    gate: *const f32,
     state_ptrs: *const u64,
     snap_ptrs: *const u64,
     item_start: *const u32,
@@ -75,22 +209,16 @@ pub unsafe extern "ptx-kernel" fn dory_gdp_scan_f32(
     k_dim: u32,
     m_hh: u32,
     conv_stride: u32,
-    p_stride: u32,
-    b_off: u32,
-    a_off: u32,
     snap_stride: u32,
     snap_off: u32,
 ) {
-    let ks = smem_f32();
     macro_rules! go {
-        ($k:literal) => {
-            scan_body::<$k>(
-                ks,
+        ($k:literal, $m:literal) => {
+            scan_body::<$k, $m>(
                 y,
                 conv,
-                proj,
-                a_neg,
-                dt_bias,
+                gram,
+                gate,
                 state_ptrs,
                 snap_ptrs,
                 item_start,
@@ -98,32 +226,97 @@ pub unsafe extern "ptx-kernel" fn dory_gdp_scan_f32(
                 hv_n,
                 groups,
                 v_dim,
-                m_hh,
                 conv_stride,
-                p_stride,
-                b_off,
-                a_off,
                 snap_stride,
                 snap_off,
             )
         };
     }
+    macro_rules! by_m {
+        ($k:literal) => {
+            match m_hh {
+                1 => go!($k, 1),
+                2 => go!($k, 2),
+                4 => go!($k, 4),
+                _ => go!($k, 3),
+            }
+        };
+    }
     match k_dim {
-        64 => go!(64),
-        32 => go!(32),
-        16 => go!(16),
-        _ => go!(8),
+        64 => by_m!(64),
+        32 => by_m!(32),
+        _ => by_m!(16),
+    }
+}
+
+/// One token's inputs of a (row, head) thread.
+#[derive(Clone, Copy)]
+struct Tok {
+    k: [f32; 80],
+    gram: [f32; 16],
+    gate: [f32; 4],
+    v: [f32; 4],
+}
+
+#[inline(always)]
+unsafe fn load_tok<const KD: usize, const MM: usize>(
+    t: &mut Tok,
+    conv: *const f32,
+    gram: *const f32,
+    gate: *const f32,
+    r: usize,
+    cs: usize,
+    vall: usize,
+    kall: usize,
+    grp: usize,
+    g_n: usize,
+    hv: usize,
+    hvn: usize,
+    vd: usize,
+    j: usize,
+    qd: usize,
+) {
+    let kq = KD / 4;
+    let kp = conv.add(r * cs + MM * vall + grp * KD + qd * kq);
+    let mut w = 0usize;
+    while w <= MM {
+        let p = kp.add(w * kall);
+        let mut u = 0usize;
+        while u < kq / 4 {
+            let f = ldg4(p.add(u * 4));
+            t.k[w * 16 + u * 4] = f[0];
+            t.k[w * 16 + u * 4 + 1] = f[1];
+            t.k[w * 16 + u * 4 + 2] = f[2];
+            t.k[w * 16 + u * 4 + 3] = f[3];
+            u += 1;
+        }
+        w += 1;
+    }
+    let gp = gram.add((r * g_n + grp) * GRAM_STRIDE);
+    let mut u = 0usize;
+    while u < 4 {
+        let f = ldg4(gp.add(u * 4));
+        t.gram[u * 4] = f[0];
+        t.gram[u * 4 + 1] = f[1];
+        t.gram[u * 4 + 2] = f[2];
+        t.gram[u * 4 + 3] = f[3];
+        u += 1;
+    }
+    t.gate = ldg4(gate.add((r * hvn + hv) * 4));
+    let vp = conv.add(r * cs + hv * vd + j);
+    let mut a = 0usize;
+    while a < MM {
+        t.v[a] = *vp.add(a * vall);
+        a += 1;
     }
 }
 
 #[inline(always)]
-unsafe fn scan_body<const KD: usize>(
-    ks: *mut f32,
+unsafe fn scan_body<const KD: usize, const MM: usize>(
     y: *mut f32,
     conv: *const f32,
-    proj: *const f32,
-    a_neg: *const f32,
-    dt_bias: *const f32,
+    gram: *const f32,
+    gate: *const f32,
     state_ptrs: *const u64,
     snap_ptrs: *const u64,
     item_start: *const u32,
@@ -131,127 +324,139 @@ unsafe fn scan_body<const KD: usize>(
     hv_n: u32,
     groups: u32,
     v_dim: u32,
-    m_hh: u32,
     conv_stride: u32,
-    p_stride: u32,
-    b_off: u32,
-    a_off: u32,
     snap_stride: u32,
     snap_off: u32,
 ) {
+    let kq: usize = KD / 4;
+    let tid = _thread_idx_x() as usize;
     let hv = _block_idx_x() as usize;
     let item = _block_idx_y() as usize;
-    let lane = _thread_idx_x() as usize;
+    let j = tid >> 2;
+    let qd = tid & 3;
     let hvn = hv_n as usize;
     let vd = v_dim as usize;
-    let mm = (m_hh as usize).min(MMAX);
-    let grp = hv / (hvn / groups as usize);
+    let g_n = groups as usize;
+    let grp = hv / (hvn / g_n);
     let start = *item_start.add(item) as usize;
     let len = *item_len.add(item) as usize;
+    let vall = hvn * vd;
+    let kall = g_n * KD;
+    let cs = conv_stride as usize;
     let st = (*state_ptrs.add(item) as *mut f32).add(hv * vd * KD);
     let snap = *snap_ptrs.add(item) as *mut f32;
-    let active = lane < vd;
-    // `ks` (shared memory): [M][K] normalized keys, then q' at [M * K ..]
-    let vdim_all = hvn * vd;
-    let kdim_all = groups as usize * KD;
+    let active = j < vd;
+    let jr = if active { j } else { vd - 1 };
 
-    let mut s = [0.0f32; KD];
+    let mut s = [0.0f32; 16];
     if active {
-        let row = st.add(lane * KD);
+        let row = st.add(j * KD + qd * kq);
         let mut i = 0usize;
-        while i < KD {
+        while i < kq {
             s[i] = *row.add(i);
             i += 1;
         }
     }
-    let neg_a = *a_neg.add(hv);
-    let dtb = *dt_bias.add(hv);
-    let q_scale = 1.0 / math::sqrtf(KD as f32);
-
+    let mut cur = Tok { k: [0.0; 80], gram: [0.0; 16], gate: [0.0; 4], v: [0.0; 4] };
+    let mut nxt = cur;
+    if len > 0 {
+        load_tok::<KD, MM>(&mut cur, conv, gram, gate, start, cs, vall, kall, grp, g_n, hv, hvn, vd, jr, qd);
+    }
     let mut t = 0usize;
     while t < len {
-        let r = start + t;
-        let crow = conv.add(r * conv_stride as usize);
-        let prow = proj.add(r * p_stride as usize);
-        // Normalized keys / query into shared memory (lane handles elements lane, lane + 32, ...).
-        let mut vi = 0usize;
-        while vi <= mm {
-            let src = if vi < mm {
-                crow.add(mm * vdim_all + vi * kdim_all + grp * KD)
-            } else {
-                crow.add(mm * vdim_all + mm * kdim_all + grp * KD)
-            };
-            let mut ss = 0.0f32;
-            let mut i = lane;
-            while i < KD {
-                let v = *src.add(i);
-                ss += v * v;
-                i += 32;
-            }
-            ss = warp_sum(ss);
-            let mut inv = 1.0 / math::sqrtf(ss + 1e-6);
-            if vi == mm {
-                inv *= q_scale;
-            }
-            i = lane;
-            while i < KD {
-                *ks.add(vi * KD + i) = *src.add(i) * inv;
-                i += 32;
-            }
-            vi += 1;
+        if t + 1 < len {
+            load_tok::<KD, MM>(
+                &mut nxt,
+                conv,
+                gram,
+                gate,
+                start + t + 1,
+                cs,
+                vall,
+                kall,
+                grp,
+                g_n,
+                hv,
+                hvn,
+                vd,
+                jr,
+                qd,
+            );
         }
-        _syncthreads();
-        if active {
-            let g = neg_a * math::softplus_one(*prow.add(a_off as usize + hv) + dtb);
-            let decay = math::expf(g);
+        let decay = cur.gate[0];
+        // pass 1: S . k_a (a < MM) and S . q
+        let mut dots = [0.0f32; MMAX + 1];
+        let mut w = 0usize;
+        while w <= MM {
+            let mut acc0 = 0.0f32;
+            let mut acc1 = 0.0f32;
             let mut i = 0usize;
-            while i < KD {
-                s[i] *= decay;
-                i += 1;
+            while i < kq {
+                acc0 += s[i] * cur.k[w * 16 + i];
+                acc1 += s[i + 1] * cur.k[w * 16 + i + 1];
+                i += 2;
             }
-            let mut st_i = 0usize;
-            while st_i < mm {
-                let kk = ks.add(st_i * KD);
-                let mut kv = 0.0f32;
-                i = 0;
-                while i < KD {
-                    kv += s[i] * *kk.add(i);
-                    i += 1;
-                }
-                let vj = *crow.add(st_i * vdim_all + hv * vd + lane);
-                let beta = math::sigmoid_one(*prow.add(b_off as usize + st_i * hvn + hv));
-                let d = (vj - kv) * beta;
-                i = 0;
-                while i < KD {
-                    s[i] += d * *kk.add(i);
-                    i += 1;
-                }
-                st_i += 1;
+            dots[w] = acc0 + acc1;
+            w += 1;
+        }
+        w = 0;
+        while w <= MM {
+            dots[w] += shfl_xor(dots[w], 1);
+            dots[w] += shfl_xor(dots[w], 2);
+            w += 1;
+        }
+        // scalar recurrence over the Householder steps
+        let mut d = [0.0f32; MMAX];
+        let mut a = 0usize;
+        while a < MM {
+            let mut kv = decay * dots[a];
+            let mut b = 0usize;
+            while b < a {
+                kv += d[b] * cur.gram[gram_pair(b, a)];
+                b += 1;
             }
-            let qq = ks.add(mm * KD);
-            let mut o = 0.0f32;
-            i = 0;
-            while i < KD {
-                o += s[i] * *qq.add(i);
-                i += 1;
+            d[a] = cur.gate[1 + a] * (cur.v[a] - kv);
+            a += 1;
+        }
+        let mut o = decay * dots[MM];
+        a = 0;
+        while a < MM {
+            o += d[a] * cur.gram[MM * (MM - 1) / 2 + a];
+            a += 1;
+        }
+        // pass 2: S = decay * S + sum_a d_a k_a
+        let mut i = 0usize;
+        while i < kq {
+            let mut v = decay * s[i];
+            a = 0;
+            while a < MM {
+                v += d[a] * cur.k[a * 16 + i];
+                a += 1;
             }
-            *y.add(r * vdim_all + hv * vd + lane) = o;
+            s[i] = v;
+            i += 1;
+        }
+        let r = start + t;
+        if active {
+            if qd == 0 {
+                *y.add(r * vall + hv * vd + j) = o;
+            }
             if (snap as usize) != 0 && t + 1 < len {
-                let dst = snap.add(t * snap_stride as usize + snap_off as usize + (hv * vd + lane) * KD);
+                let dst = snap.add(t * snap_stride as usize + snap_off as usize + (hv * vd + j) * KD + qd * kq);
                 i = 0;
-                while i < KD {
+                while i < kq {
                     *dst.add(i) = s[i];
                     i += 1;
                 }
             }
         }
-        _syncthreads();
+        cur = nxt;
         t += 1;
     }
     if active {
-        let row = st.add(lane * KD);
+        let row = st.add(j * KD + qd * kq);
         let mut i = 0usize;
-        while i < KD {
+        while i < kq {
             *row.add(i) = s[i];
             i += 1;
         }
