@@ -11,6 +11,9 @@
 //!   "# >>> tuerillm >>>" … "# <<< tuerillm <<<"   PATH blocks in shell rc files
 //!   Windows: <bin> appended to the user Path
 //!   ~/.tuerillm/install.json  the receipt (paths only)
+//!   Windows: an "Apps & features" entry whose uninstall command is `tuerillm uninstall`
+//!
+//! `tuerillm uninstall` (see `uninstall.rs`) removes all of it and everything else TueriLLM made.
 //! ```
 //!
 //! `<bin>` is `~/.local/bin` (`/usr/local/bin` for root) or, on Windows,
@@ -19,13 +22,15 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+#[cfg(windows)]
+use anyhow::bail;
+use anyhow::{Context, Result};
 use clap::Args;
 use serde::{Deserialize, Serialize};
 
 /// The short name for `tuerillm`.
 pub const ALIAS: &str = "tllm";
-const MARK_BEGIN: &str = "# >>> tuerillm >>>";
+pub(crate) const MARK_BEGIN: &str = "# >>> tuerillm >>>";
 const MARK_END: &str = "# <<< tuerillm <<<";
 const SHIM_OWNER: &str = "rem TueriLLM short name.";
 
@@ -40,17 +45,17 @@ pub struct InstallArgs {
 }
 
 #[derive(Serialize, Deserialize, Default, Debug)]
-struct Receipt {
-    bin_dir: PathBuf,
+pub(crate) struct Receipt {
+    pub(crate) bin_dir: PathBuf,
     binary: PathBuf,
     #[serde(default)]
     alias: Option<PathBuf>,
     /// Files a PATH block was written to (empty on Windows, which uses the user Path).
     #[serde(default)]
-    rc_files: Vec<PathBuf>,
+    pub(crate) rc_files: Vec<PathBuf>,
     #[serde(default)]
     windows_path: bool,
-    /// `tuerillm uninstall` ran: the TUI never registers again on its own.
+    /// Set by older versions of `tuerillm uninstall`: the TUI never registers again on its own.
     #[serde(default)]
     declined: bool,
 }
@@ -69,7 +74,7 @@ fn receipt_path() -> PathBuf {
     user_home().join(".tuerillm").join("install.json")
 }
 
-fn read_receipt() -> Option<Receipt> {
+pub(crate) fn read_receipt() -> Option<Receipt> {
     serde_json::from_slice(&std::fs::read(receipt_path()).ok()?).ok()
 }
 
@@ -91,7 +96,7 @@ fn exe_name() -> &'static str {
     }
 }
 
-fn default_bin_dir() -> PathBuf {
+pub(crate) fn default_bin_dir() -> PathBuf {
     if cfg!(windows) {
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
@@ -155,7 +160,7 @@ fn dir_on_path(dir: &Path) -> bool {
 }
 
 /// A development build (`target/{debug,release,fast}/tuerillm`) is never registered on its own.
-fn is_dev_build(exe: &Path) -> bool {
+pub(crate) fn is_dev_build(exe: &Path) -> bool {
     let parts: Vec<String> = exe.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     parts.windows(2).any(|w| w[0] == "target" && matches!(w[1].as_str(), "debug" | "release" | "fast"))
         || std::env::var_os("CARGO").is_some()
@@ -237,7 +242,7 @@ fn block_for(dir: &Path, fish: bool) -> String {
 }
 
 /// `text` without a TueriLLM block.
-fn strip_block(text: &str) -> String {
+pub(crate) fn strip_block(text: &str) -> String {
     let mut out = String::new();
     let mut skip = false;
     for line in text.split_inclusive('\n') {
@@ -319,7 +324,7 @@ fn powershell(script: &str) -> Result<String> {
 
 /// Add (or, with `remove`, take out) `dir` in the Windows user Path. True when it changed.
 #[cfg(windows)]
-fn windows_user_path(dir: &Path, remove: bool) -> Result<bool> {
+pub(crate) fn windows_user_path(dir: &Path, remove: bool) -> Result<bool> {
     let d = dir.display().to_string().replace('\'', "''");
     let script = format!(
         "$d = '{d}'; $p = [Environment]::GetEnvironmentVariable('Path','User'); if ($null -eq $p) {{ $p = '' }}; \
@@ -333,7 +338,26 @@ fn windows_user_path(dir: &Path, remove: bool) -> Result<bool> {
     Ok(powershell(&script)? == "changed")
 }
 
-// ── Install / uninstall ────────────────────────────────────────────────────
+/// The "Apps & features" entry (per user): Uninstall runs `tuerillm uninstall`.
+#[cfg(windows)]
+pub(crate) const WINDOWS_UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\TueriLLM";
+
+#[cfg(windows)]
+fn register_uninstall_entry(exe: &Path) {
+    let cmd = format!("\"{}\" uninstall", exe.display());
+    let set = |name: &str, kind: &str, value: &str| {
+        let _ = std::process::Command::new("reg")
+            .args(["add", WINDOWS_UNINSTALL_KEY, "/v", name, "/t", kind, "/d", value, "/f"])
+            .output();
+    };
+    set("DisplayName", "REG_SZ", "TueriLLM");
+    set("Publisher", "REG_SZ", "MicroHealth LLC");
+    set("DisplayVersion", "REG_SZ", env!("CARGO_PKG_VERSION"));
+    set("UninstallString", "REG_SZ", &cmd);
+    set("NoModify", "REG_DWORD", "1");
+}
+
+// ── Install ────────────────────────────────────────────────────
 
 /// Copy this binary into `bin_dir`, add `tllm`, and put `bin_dir` on PATH.
 /// Returns what it did, one line each.
@@ -405,61 +429,9 @@ pub fn install(a: &InstallArgs) -> Result<Vec<String>> {
         report.push("Open a new terminal, then run `tuerillm` or `tllm`.".into());
     }
 
-    write_receipt(&Receipt { bin_dir, binary: target, alias, rc_files: rc, windows_path, declined: false });
-    Ok(report)
-}
-
-/// Remove what [`install`] made: the copy, `tllm`, the PATH blocks.
-pub fn uninstall() -> Result<Vec<String>> {
-    let mut report = Vec::new();
-    let r = read_receipt().unwrap_or_else(|| {
-        let bin_dir = default_bin_dir();
-        Receipt {
-            binary: bin_dir.join(exe_name()),
-            bin_dir,
-            rc_files: rc_files().into_iter().map(|(f, _)| f).collect(),
-            ..Default::default()
-        }
-    });
-    let alias = r.alias.clone().unwrap_or_else(|| alias_path(&r.bin_dir));
-    if alias_is_ours(&alias) && std::fs::remove_file(&alias).is_ok() {
-        report.push(format!("Removed {}", alias.display()));
-    }
-    let running = std::env::current_exe().map(|p| canon(&p)).ok();
-    if r.binary.exists() {
-        let removed = if cfg!(windows) && running.as_deref() == Some(canon(&r.binary).as_path()) {
-            let old = r.binary.with_extension("exe.old");
-            let _ = std::fs::remove_file(&old);
-            std::fs::rename(&r.binary, &old).is_ok()
-        } else {
-            std::fs::remove_file(&r.binary).is_ok()
-        };
-        if removed {
-            report.push(format!("Removed {}", r.binary.display()));
-        }
-    }
-    for f in &r.rc_files {
-        if let Ok(text) = std::fs::read_to_string(f) {
-            let stripped = strip_block(&text);
-            if stripped != text {
-                let body = stripped.trim_end_matches('\n');
-                std::fs::write(f, if body.is_empty() { String::new() } else { format!("{body}\n") })?;
-                report.push(format!("Removed the PATH block from {}", f.display()));
-            }
-        }
-        if f.extension().is_some_and(|e| e == "fish") && std::fs::read_to_string(f).is_ok_and(|t| t.trim().is_empty()) {
-            let _ = std::fs::remove_file(f);
-        }
-    }
     #[cfg(windows)]
-    if r.windows_path && windows_user_path(&r.bin_dir, true)? {
-        report.push(format!("Removed {} from your user Path", r.bin_dir.display()));
-    }
-    write_receipt(&Receipt { declined: true, ..r });
-    if report.is_empty() {
-        report.push("Nothing to remove: TueriLLM was not installed by `tuerillm install`.".into());
-    }
-    report.push("Models and settings in ~/.tuerillm were left in place.".into());
+    register_uninstall_entry(&target);
+    write_receipt(&Receipt { bin_dir, binary: target, alias, rc_files: rc, windows_path, declined: false });
     Ok(report)
 }
 
@@ -504,17 +476,6 @@ pub fn registered_binary() -> Option<PathBuf> {
 /// `tuerillm install`.
 pub fn run_install(a: InstallArgs) -> Result<()> {
     for line in install(&a)? {
-        println!("  {line}");
-    }
-    Ok(())
-}
-
-/// `tuerillm uninstall`.
-pub fn run_uninstall() -> Result<()> {
-    if std::env::current_exe().is_ok_and(|e| e.starts_with("/usr/bin") || e.starts_with("/usr/local/tuerillm")) {
-        bail!("this TueriLLM came from a package; remove it with your package manager (apt/dnf remove tuerillm, or sudo /usr/local/tuerillm/uninstall.sh on macOS)");
-    }
-    for line in uninstall()? {
         println!("  {line}");
     }
     Ok(())

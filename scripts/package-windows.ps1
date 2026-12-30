@@ -63,6 +63,7 @@ try {
     Copy-Item -LiteralPath $BinaryPath -Destination (Join-Path $ZipStage "tuerillm.exe") -Force
     Copy-Item -LiteralPath (Join-Path $RepoRoot "LICENSE") -Destination (Join-Path $ZipStage "LICENSE") -Force
     Copy-Item -LiteralPath (Join-Path $RepoRoot "README.md") -Destination (Join-Path $ZipStage "README.md") -Force
+    Copy-Item -LiteralPath (Join-Path $RepoRoot "packaging\windows\Uninstall TueriLLM.cmd") -Destination (Join-Path $ZipStage "Uninstall TueriLLM.cmd") -Force
     Copy-Item -LiteralPath (Join-Path $RepoRoot "tuerillm.example.toml") -Destination (Join-Path $ZipStage "tuerillm.example.toml") -Force
 
     Write-Host "==> Generating shell completions"
@@ -132,6 +133,7 @@ try {
             "$ZipRoot/LICENSE",
             "$ZipRoot/README.md",
             "$ZipRoot/tuerillm.example.toml",
+            "$ZipRoot/Uninstall TueriLLM.cmd",
             "$ZipRoot/completions/tuerillm.ps1",
             "$ZipRoot/completions/tuerillm.bash"
         )

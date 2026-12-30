@@ -379,6 +379,8 @@ install -m 0644 "${REPO_ROOT}/LICENSE" "${PREFIX_DIR}/LICENSE"
 install -m 0644 "${REPO_ROOT}/README.md" "${PREFIX_DIR}/README.md"
 install -m 0644 "${REPO_ROOT}/tuerillm.example.toml" "${PREFIX_DIR}/tuerillm.example.toml"
 install -m 0755 "${PKG_SRC}/uninstall.sh" "${PREFIX_DIR}/uninstall.sh"
+# Double-clickable copy (same script; it removes everything, not just the pkg files).
+install -m 0755 "${PKG_SRC}/uninstall.sh" "${PREFIX_DIR}/Uninstall TueriLLM.command"
 ditto "${APP_DIR}" "${PKG_ROOT}/Applications/TueriLLM.app"
 
 PKG_SCRIPTS="${WORK_DIR}/pkgscripts"
@@ -446,6 +448,8 @@ DMG_STAGE="${WORK_DIR}/dmg"
 mkdir -p "${DMG_STAGE}/.background"
 ditto "${APP_DIR}" "${DMG_STAGE}/TueriLLM.app"
 ln -s /Applications "${DMG_STAGE}/Applications"
+# Dragging the app to the Trash cannot run code; this is the complete way to uninstall.
+install -m 0755 "${PKG_SRC}/uninstall.sh" "${DMG_STAGE}/Uninstall TueriLLM.command"
 
 # Custom mounted-volume icon matching TueriLLM.app
 cp "${ICNS_PATH}" "${DMG_STAGE}/.VolumeIcon.icns"
@@ -519,6 +523,7 @@ on run argv
             set background picture of theViewOptions to file ".background:background.tiff"
             set position of item "TueriLLM.app" of container window to {165, 215}
             set position of item "Applications" of container window to {495, 215}
+            set position of item "Uninstall TueriLLM.command" of container window to {330, 360}
             close
             open
             update without registering applications

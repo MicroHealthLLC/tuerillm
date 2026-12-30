@@ -5,6 +5,13 @@ Install by dragging TueriLLM.app into Applications. The app is completely
 self-contained — open it from Applications or Launchpad and it launches
 the TueriLLM interactive Control Center in Terminal.
 
+Uninstall:
+  Dragging TueriLLM.app to the Trash only removes the app; it cannot run code, so
+  settings, models, the `tuerillm`/`tllm` commands and PATH entries would stay behind.
+  To remove everything, double-click "Uninstall TueriLLM.command" (on this disk image
+  and in /usr/local/tuerillm), run `tuerillm uninstall`, or use Help > Uninstall
+  TueriLLM in the app. Add --keep-models to keep downloaded models.
+
 Optional CLI installer:
   If you want `tuerillm` on your PATH and shell completions, install the
   companion TueriLLM-@VERSION@-macos-universal.pkg from the GitHub Release,
