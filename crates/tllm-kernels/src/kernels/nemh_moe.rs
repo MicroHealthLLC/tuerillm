@@ -102,6 +102,7 @@ unsafe fn red_add_f32(p: *mut f32, v: f32) {
 #[inline(always)]
 fn f16_lo(h: u32) -> f32 {
     let r: u32;
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "{{ .reg .b16 %h; .reg .f32 %f; cvt.u16.u32 %h, {i}; cvt.f32.f16 %f, %h; mov.b32 {o}, %f; }}",
@@ -120,6 +121,7 @@ const MAGIC_F: f32 = 12_582_912.0;
 fn mma_s8_magic(a: [u32; 4], b: [u32; 2]) -> [f32; 4] {
     let (d0, d1, d2, d3): (u32, u32, u32, u32);
     let z = MAGIC_BITS;
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{{d0},{d1},{d2},{d3}}}, {{{a0},{a1},{a2},{a3}}}, {{{b0},{b1}}}, {{{z},{z},{z},{z}}};",
@@ -141,6 +143,7 @@ fn mma_s8_magic(a: [u32; 4], b: [u32; 2]) -> [f32; 4] {
 #[inline(always)]
 fn fma(a: f32, b: f32, c: f32) -> f32 {
     let r: u32;
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "fma.rn.f32 {r}, {a}, {b}, {c};",

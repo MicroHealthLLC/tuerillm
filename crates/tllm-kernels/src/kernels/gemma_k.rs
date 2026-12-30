@@ -103,6 +103,7 @@ unsafe fn shfl_idx_u32(v: u32, src: u32) -> u32 {
 #[inline(always)]
 fn exp2_approx(x: f32) -> f32 {
     let r: u32;
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "ex2.approx.ftz.f32 {r}, {x};",
@@ -116,6 +117,7 @@ fn exp2_approx(x: f32) -> f32 {
 #[inline(always)]
 fn f16x2_to_f32x2(pair: u32) -> (f32, f32) {
     let (lo, hi): (u32, u32);
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "{{ .reg .b16 %l, %h; .reg .f32 %a, %b; mov.b32 {{%l, %h}}, {p}; cvt.f32.f16 %a, %l; cvt.f32.f16 %b, %h; mov.b32 {lo}, %a; mov.b32 {hi}, %b; }}",

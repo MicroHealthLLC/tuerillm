@@ -48,6 +48,7 @@ fn drain(job: &Job) {
             break;
         }
         // SAFETY: see `Job::f`.
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — scoped worker-pool closure dispatch joined before returning
         unsafe { (*job.f)(i) };
     }
 }
@@ -115,6 +116,7 @@ impl ThreadPool {
         let fref: &(dyn Fn(usize) + Sync + '_) = &f;
         // SAFETY: the pointer is only dereferenced while `job` is published, and we do not return
         // before `job` is unpublished and `active == 0` (all workers left `drain`).
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — scoped worker-pool closure dispatch joined before returning
         let fptr: *const TaskFn = unsafe {
             std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(fref)
         };

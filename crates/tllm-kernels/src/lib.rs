@@ -112,6 +112,7 @@ mod kernels {
     #[panic_handler]
     fn panic(_: &core::panic::PanicInfo) -> ! {
         // No unwinding on device; trap the thread.
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — NVPTX trap intrinsic for fatal GPU kernel invariant failure
         unsafe { trap() }
     }
 

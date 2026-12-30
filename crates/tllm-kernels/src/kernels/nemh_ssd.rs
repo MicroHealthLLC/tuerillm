@@ -103,6 +103,7 @@ unsafe fn sts2(a: u32, x: u32, y: u32) {
 #[inline(always)]
 fn tf32(v: f32) -> u32 {
     let r: u32;
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!("cvt.rna.tf32.f32 {r}, {a};", r = out(reg32) r, a = in(reg32) v.to_bits(), options(pure, nomem, nostack));
     }
@@ -112,6 +113,7 @@ fn tf32(v: f32) -> u32 {
 #[inline(always)]
 fn mma_tf32(a: [u32; 4], b: [u32; 2], c: [f32; 4]) -> [f32; 4] {
     let (d0, d1, d2, d3): (u32, u32, u32, u32);
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {{{d0},{d1},{d2},{d3}}}, {{{a0},{a1},{a2},{a3}}}, {{{b0},{b1}}}, {{{c0},{c1},{c2},{c3}}};",

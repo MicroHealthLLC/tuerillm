@@ -73,6 +73,7 @@ pub(crate) fn recommended_working_set(_device: &wgpu::Device) -> Option<u64> {
 /// See the non-macOS stub.
 #[cfg(target_os = "macos")]
 pub(crate) fn recommended_working_set(device: &wgpu::Device) -> Option<u64> {
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
     let raw = unsafe { device.as_hal::<wgpu::hal::api::Metal, _, _>(|d| d.map(|d| d.raw_device().lock().clone())) }?;
     Some(raw.recommended_max_working_set_size()).filter(|&v| v > 0)
 }
@@ -97,6 +98,7 @@ pub(crate) fn wrap_mmap_range(
 /// Whether [`wrap_mmap_range`] can work on `device` (Metal on macOS, not disabled by `TLLM_WGPU_NO_METAL_NOCOPY`).
 #[cfg(target_os = "macos")]
 pub(crate) fn no_copy_available(device: &wgpu::Device) -> bool {
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
     !mac::disabled() && unsafe { device.as_hal::<wgpu::hal::api::Metal, _, _>(|d| d.is_some()) }
 }
 
@@ -135,6 +137,7 @@ mod mac {
     fn page() -> usize {
         static P: OnceLock<usize> = OnceLock::new();
         *P.get_or_init(|| {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
             let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
             (p.max(0) as usize).max(16 * 1024)
         })
@@ -161,6 +164,7 @@ mod mac {
                 Err(c) => cur = c,
             }
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
         if unsafe { libc::mlock(ptr, len) } == 0 {
             true
         } else {
@@ -180,6 +184,7 @@ mod mac {
             return None;
         }
         let raw_dev =
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
             unsafe { device.as_hal::<wgpu::hal::api::Metal, _, _>(|d| d.map(|d| d.raw_device().lock().clone())) }?;
         let raw = raw_dev.new_buffer_with_bytes_no_copy(
             ptr as *mut c_void,
@@ -191,7 +196,9 @@ mod mac {
             return None;
         }
         raw.set_label(label);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
         let hal = unsafe { wgpu::hal::metal::Device::buffer_from_raw(raw, len as u64) };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
         let buf = unsafe {
             device.create_buffer_from_hal::<wgpu::hal::api::Metal>(
                 hal,
@@ -217,6 +224,7 @@ mod mac {
         let in_place = backing == Backing::Mmap && (bytes.as_ptr() as usize) % page == 0;
 
         let raw_dev =
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
             unsafe { device.as_hal::<wgpu::hal::api::Metal, _, _>(|d| d.map(|d| d.raw_device().lock().clone())) }?;
 
         // Page-aligned base pointer of the memory to wrap.
@@ -228,6 +236,7 @@ mod mac {
             if WIRED.load(Ordering::Relaxed).saturating_add(map_len as u64) > CAP.load(Ordering::Relaxed) {
                 return None;
             }
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
             let p = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
@@ -241,12 +250,14 @@ mod mac {
             if p == libc::MAP_FAILED {
                 return None;
             }
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, bytes.len()) };
             p
         };
 
         let wired = wire(base, map_len, label);
         let dealloc = (!in_place).then(|| {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
             block::ConcreteBlock::new(move |p: *const c_void, l: metal::NSUInteger| unsafe {
                 if wired {
                     libc::munlock(p, l as usize);
@@ -266,17 +277,21 @@ mod mac {
             // Metal refused the range: undo and let the caller copy. (A slab's dealloc block is not
             // invoked for a null buffer, so release it here.)
             if wired {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
                 unsafe { libc::munlock(base, map_len) };
                 WIRED.fetch_sub(map_len as u64, Ordering::Relaxed);
             }
             if !in_place {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
                 unsafe { libc::munmap(base, map_len) };
             }
             return None;
         }
         raw.set_label(label);
         // The hal buffer reports the 4-byte padded tensor size; the MTLBuffer itself spans whole pages.
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
         let hal = unsafe { wgpu::hal::metal::Device::buffer_from_raw(raw, padded as u64) };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
         let buf = unsafe {
             device.create_buffer_from_hal::<wgpu::hal::api::Metal>(
                 hal,

@@ -14,6 +14,7 @@ use tllm_wgpu::WgpuBackend;
 use tllm_wgpu::{load_desktop_backend_with_draft, TieredBudget};
 
 fn main() -> anyhow::Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let a: Vec<String> = std::env::args().collect();
     let path = std::path::PathBuf::from(&a[1]);
     let prompt = a.get(2).cloned().unwrap_or_else(|| "The capital of France is".into());

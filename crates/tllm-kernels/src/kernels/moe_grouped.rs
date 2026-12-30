@@ -69,6 +69,7 @@ unsafe fn ldg_v2(addr: usize) -> [u32; 2] {
 #[inline(always)]
 fn shf_r(a: u32, b: u32, sh: u32) -> u32 {
     let r: u32;
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "shf.r.clamp.b32 {r}, {a}, {b}, {s};",
@@ -82,6 +83,7 @@ fn shf_r(a: u32, b: u32, sh: u32) -> u32 {
 #[inline(always)]
 fn prmt(a: u32, b: u32, sel: u32) -> u32 {
     let r: u32;
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "prmt.b32 {r}, {a}, {b}, {s};",
@@ -109,6 +111,7 @@ fn mxfp4_lut4(q: u32) -> u32 {
 #[inline(always)]
 fn f16_to_f32(h: u32) -> f32 {
     let r: u32;
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "{{ .reg .b16 %h; .reg .f32 %f; cvt.u16.u32 %h, {i}; cvt.f32.f16 %f, %h; mov.b32 {o}, %f; }}",
@@ -200,6 +203,7 @@ unsafe fn load_act(addr: usize) -> ActBlk {
 fn dot_blk(q: &[u32; 8], x: &ActBlk) -> i32 {
     let mut s = 0i32;
     mg_unroll!(i < 8 => {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
         s = unsafe { super::dp4a_s32(q[i], x.q[i], s) };
     });
     s

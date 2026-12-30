@@ -645,6 +645,7 @@ unsafe fn mv4_syncwarp() {
 #[inline(always)]
 fn mv4_shf_r(a: u32, b: u32, sh: u32) -> u32 {
     let r: u32;
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "shf.r.clamp.b32 {r}, {a}, {b}, {s};",
@@ -658,6 +659,7 @@ fn mv4_shf_r(a: u32, b: u32, sh: u32) -> u32 {
 #[inline(always)]
 fn mv4_prmt(a: u32, b: u32, sel: u32) -> u32 {
     let r: u32;
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "prmt.b32 {r}, {a}, {b}, {s};",

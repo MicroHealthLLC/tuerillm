@@ -170,6 +170,7 @@ struct F4(f32, f32, f32, f32);
 #[inline(always)]
 fn f16x2_to_f32x2(pair: u32) -> (f32, f32) {
     let (lo, hi): (u32, u32);
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "{{ .reg .b16 %a, %b; .reg .f32 %fa, %fb; mov.b32 {{%a, %b}}, {p}; cvt.f32.f16 %fa, %a; cvt.f32.f16 %fb, %b; mov.b32 {lo}, %fa; mov.b32 {hi}, %fb; }}",
@@ -184,6 +185,7 @@ fn f16x2_to_f32x2(pair: u32) -> (f32, f32) {
 #[inline(always)]
 fn pack_f16x2(lo: f32, hi: f32) -> u32 {
     let r: u32;
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "{{ .reg .b16 %a, %b; .reg .f32 %fa, %fb; mov.b32 %fa, {lo}; mov.b32 %fb, {hi}; cvt.rn.f16.f32 %a, %fa; cvt.rn.f16.f32 %b, %fb; mov.b32 {r}, {{%a, %b}}; }}",

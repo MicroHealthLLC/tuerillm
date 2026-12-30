@@ -139,6 +139,7 @@ unsafe fn ldsm_x4(addr: u32) -> [u32; 4] {
 #[inline(always)]
 fn shf_r_clamp(a: u32, b: u32, sh: u32) -> u32 {
     let r: u32;
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "shf.r.clamp.b32 {r}, {a}, {b}, {s};",
@@ -152,6 +153,7 @@ fn shf_r_clamp(a: u32, b: u32, sh: u32) -> u32 {
 #[inline(always)]
 fn prmt(a: u32, b: u32, sel: u32) -> u32 {
     let r: u32;
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "prmt.b32 {r}, {a}, {b}, {s};",
@@ -165,6 +167,7 @@ fn prmt(a: u32, b: u32, sel: u32) -> u32 {
 #[inline(always)]
 fn f16_bits_to_f32(h: u32) -> f32 {
     let r: u32;
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "{{ .reg .b16 %h; .reg .f32 %f; cvt.u16.u32 %h, {h}; cvt.f32.f16 %f, %h; mov.b32 {r}, %f; }}",
@@ -217,6 +220,7 @@ const MAGIC_F: f32 = 12_582_912.0;
 fn mma_s8_magic(a: [u32; 4], b: [u32; 2]) -> [f32; 4] {
     let (d0, d1, d2, d3): (u32, u32, u32, u32);
     let z = MAGIC_BITS;
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{{d0},{d1},{d2},{d3}}}, {{{a0},{a1},{a2},{a3}}}, {{{b0},{b1}}}, {{{z},{z},{z},{z}}};",
@@ -795,6 +799,7 @@ unsafe fn cp_async_wait<const N: u32>() {
 #[inline(always)]
 fn mma_s8_zero_i32(a: [u32; 4], b: [u32; 2]) -> [i32; 4] {
     let (d0, d1, d2, d3): (i32, i32, i32, i32);
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — GPU device kernel NVPTX/pointer intrinsic (dp4a, MMA, shared/global memory)
     unsafe {
         core::arch::asm!(
             "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{{d0},{d1},{d2},{d3}}}, {{{a0},{a1},{a2},{a3}}}, {{{b0},{b1}}}, {{0,0,0,0}};",

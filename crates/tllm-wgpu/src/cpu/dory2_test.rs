@@ -195,6 +195,7 @@ pub(crate) fn build_synthetic_dory2_gguf(tag: &str, quant: bool, last_loop: bool
     }
     b = b.tensor("output_norm.weight", &[HIDDEN as u64], GgmlType::F32, f32_bytes(&vec![1.0; HIDDEN]));
     b = b.tensor("output.weight", &[HIDDEN as u64, VOCAB as u64], GgmlType::F32, f32_bytes(&pat(HIDDEN * VOCAB, 99.0)));
+    // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
     let dir = std::env::temp_dir().join(format!("tllm-wgpu-dory2-{tag}-{}", crate::test_uid()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("dory2.gguf");
