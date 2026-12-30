@@ -998,6 +998,94 @@ pub(crate) fn matvec_wgsl(kind: QKind, layout: Layout, reduce: Reduce) -> String
         .replace("@PAIRS@", &(SG_OUT_PER_WG / SG_ROWS).to_string())
         .replace("@SGR@", &SG_ROWS.to_string())
 }
+const SMALL_MV_HEAD: &str = r#"
+struct Params {
+    n_in: u32,
+    n_out: u32,
+    n_rows: u32,
+    w_off: u32,
+    og: u32,
+    add: u32,
+    scale: f32,
+    _p0: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w_u32: array<u32>;
+@group(0) @binding(3) var<storage, read> tab: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+var<workgroup> red: array<vec4<f32>, 64>;
+"#;
+
+const SMALL_MV_BODY: &str = r#"
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let lane = lid.x & 31u;
+    let o = wg.x * 2u + (lid.x >> 5u);
+    let valid = o < params.n_out;
+    let nr = min(4u, params.n_rows);
+    let n_blk = params.n_in / @BE@u;
+    let total = n_blk * @IPB@u;
+    let xs4 = params.n_in / 4u;
+    let xo = vec4<u32>(0u, xs4, 2u * xs4, 3u * xs4);
+    var acc = vec4<f32>(0.0);
+    if (valid) {
+        let rb = (params.w_off << 2u) + o * n_blk * @BB@u;
+        var item = lane;
+        while (item < total) {
+            let sb = item / @IPB@u;
+            let j = item % @IPB@u;
+            acc = acc + item_dot(rb + sb * @BB@u, j, xo + vec4<u32>(sb * @BE4@u), nr);
+            item = item + 32u;
+        }
+    }
+    red[lid.x] = acc;
+    workgroupBarrier();
+    for (var s: u32 = 16u; s > 0u; s = s >> 1u) {
+        if (lane < s) {
+            red[lid.x] = red[lid.x] + red[lid.x + s];
+        }
+        workgroupBarrier();
+    }
+    if (lane == 0u && valid) {
+        var g = params.scale;
+        if (params.og != 0xffffffffu) {
+            g = g * tab[params.og + o];
+        }
+        let r = red[lid.x] * g;
+        for (var i: u32 = 0u; i < nr; i = i + 1u) {
+            var v = r[i];
+            if (params.add != 0u) {
+                v = v + out[i * params.n_out + o];
+            }
+            out[i * params.n_out + o] = v;
+        }
+    }
+}
+"#;
+
+/// Decode-sized (`rows <= 4`) matvec for the small, latency-bound projections of Dory2.0 (loop adapters): two output
+/// rows per 64-thread workgroup (32 lanes each) so even a 256-row matrix fills the GPU, with the elementwise epilogue
+/// `out = (add ? out : 0) + scale * dot * (og == NONE ? 1 : tab[og + o])` fused in. Generated from the same
+/// per-type `item_dot` routines as [`matvec_wgsl`], so it covers every quant type those cover.
+pub(crate) fn small_matvec_wgsl(kind: QKind) -> String {
+    let (be, bb, ipb) = kind.geom();
+    let mut s = String::from(SMALL_MV_HEAD);
+    s.push_str(HELPERS);
+    if matches!(kind, QKind::NVFP4 | QKind::MXFP4) {
+        s.push_str(NVFP4_HELPERS);
+    }
+    if kind == QKind::IQ3S {
+        crate::shaders::wgsl_u32_table(&mut s, "iq3s_grid", &tllm_core::iq_grids::IQ3S_GRID);
+    }
+    s.push_str(kind.item_src());
+    s.push_str(SMALL_MV_BODY);
+    s.replace("@BE4@", &(be / 4).to_string())
+        .replace("@BE@", &be.to_string())
+        .replace("@BB@", &bb.to_string())
+        .replace("@IPB@", &ipb.to_string())
+}
 
 impl QKind {
     /// Generated-kernel kind for `ty` when a row of `n_in` weights is a whole number of blocks and
