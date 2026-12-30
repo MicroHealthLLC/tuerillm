@@ -1786,7 +1786,7 @@ pub(crate) enum IqKind {
 }
 
 /// Append a `const NAME = array<u32, N>(...)` WGSL table built from a Rust `u32` table.
-fn wgsl_u32_table(dst: &mut String, name: &str, table: &[u32]) {
+pub(crate) fn wgsl_u32_table(dst: &mut String, name: &str, table: &[u32]) {
     dst.push_str(&format!("const {name} = array<u32, {}>(\n", table.len()));
     for (i, &v) in table.iter().enumerate() {
         if i % 8 == 0 {
@@ -1802,7 +1802,6 @@ fn wgsl_u32_table(dst: &mut String, name: &str, table: &[u32]) {
 }
 
 const IQ_COMMON_WGSL: &str = r#"
-var<workgroup> smem: array<vec4<f32>, 64>;
 var<private> g_xb: vec4<u32>;
 var<private> g_nr: u32;
 
@@ -2090,9 +2089,20 @@ impl IqKind {
 
 /// Build the WGSL for an i-quant kernel: dense matvec (`moe == false`, 4 bindings, 4 activation
 /// rows per workgroup) or single-dispatch grouped `MUL_MAT_ID` (`moe == true`, 5 bindings).
-/// Each 64-thread workgroup produces one output row; threads stride over 32-weight items.
+/// Uses the portable 1-row/64-thread shared-memory tree reduction.
 pub(crate) fn iq_kernel_wgsl(kind: IqKind, moe: bool) -> String {
+    iq_kernel_wgsl_mode(kind, moe, false)
+}
+
+/// Subgroup (`subgroupAdd`, 2 output rows per subgroup, 4 per 64-thread WG, zero barriers / zero
+/// shared memory) variant of [`iq_kernel_wgsl`]. Requires `wgpu::Features::SUBGROUP`.
+pub(crate) fn iq_kernel_sg_wgsl(kind: IqKind, moe: bool) -> String {
+    iq_kernel_wgsl_mode(kind, moe, true)
+}
+
+fn iq_kernel_wgsl_mode(kind: IqKind, moe: bool, subgroup: bool) -> String {
     let (block_bytes, block_w, items, body) = kind.spec();
+    let o_unit = if subgroup { crate::kquant_shaders::SG_OUT_PER_WG } else { 1 };
     let mut s = String::with_capacity(16 * 1024);
     if moe {
         s.push_str(
@@ -2132,106 +2142,172 @@ struct Params {
 "#,
         );
     }
+    if !subgroup {
+        s.push_str("\nvar<workgroup> smem: array<vec4<f32>, 64>;\n");
+    }
     s.push_str(IQ_COMMON_WGSL);
     kind.tables(&mut s);
-    s.push_str(
-        r#"
+    if subgroup {
+        s.push_str(&format!(
+            "\nfn iq_item_dot(b_off: u32, it: u32, xi0: u32) -> vec4<f32> {{\n    var acc = vec4<f32>(0.0);\n{body}\n    return acc;\n}}\n"
+        ));
+    }
+    if subgroup {
+        s.push_str(
+            r#"
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) lane: u32,
+) {
+    let o_lin = (wg.y * params.out_tile_x + wg.x) * @O_UNIT@u;
+    let xs4 = params.n_in / 4u;
+"#,
+        );
+    } else {
+        s.push_str(
+            r#"
 @compute @workgroup_size(64, 1, 1)
 fn main(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let o = wg.y * params.out_tile_x + wg.x;
+    let o_lin = wg.y * params.out_tile_x + wg.x;
     let xs4 = params.n_in / 4u;
 "#,
-    );
+        );
+    }
     if moe {
         s.push_str(
             r#"
     let g = wg.z;
-    if (o >= params.n_out || g >= params.n_groups) {
+    if (o_lin >= params.n_out || g >= params.n_groups) {
         return;
     }
     let jb = g * 10u;
     let exp_id = jobs[jb];
     g_nr = jobs[jb + 1u];
     g_xb = vec4<u32>(jobs[jb + 2u] * xs4, jobs[jb + 3u] * xs4, jobs[jb + 4u] * xs4, jobs[jb + 5u] * xs4);
-    let row_base = exp_id * params.exp_stride_bytes + o * (params.n_in / @BW@u) * @BB@u;
+    let base_off = exp_id * params.exp_stride_bytes;
 "#,
         );
     } else {
         s.push_str(
             r#"
     let r0 = wg.z * 4u;
-    if (o >= params.n_out || r0 >= params.n_rows) {
+    if (o_lin >= params.n_out || r0 >= params.n_rows) {
         return;
     }
     g_nr = min(4u, params.n_rows - r0);
     g_xb = vec4<u32>(r0 * xs4, (r0 + 1u) * xs4, (r0 + 2u) * xs4, (r0 + 3u) * xs4);
-    let row_base = o * (params.n_in / @BW@u) * @BB@u;
+    let base_off = 0u;
 "#,
         );
     }
-    s.push_str(
-        r#"
+    let store_stmt = |o_expr: &str, r_expr: &str| -> String {
+        if moe {
+            format!(
+                "out[jobs[jb + 6u] * params.n_out + {o_expr}] = {r_expr}.x;\n\
+                 if (g_nr > 1u) {{ out[jobs[jb + 7u] * params.n_out + {o_expr}] = {r_expr}.y; }}\n\
+                 if (g_nr > 2u) {{ out[jobs[jb + 8u] * params.n_out + {o_expr}] = {r_expr}.z; }}\n\
+                 if (g_nr > 3u) {{ out[jobs[jb + 9u] * params.n_out + {o_expr}] = {r_expr}.w; }}\n"
+            )
+        } else {
+            format!(
+                "out[r0 * params.n_out + {o_expr}] = {r_expr}.x;\n\
+                 if (g_nr > 1u) {{ out[(r0 + 1u) * params.n_out + {o_expr}] = {r_expr}.y; }}\n\
+                 if (g_nr > 2u) {{ out[(r0 + 2u) * params.n_out + {o_expr}] = {r_expr}.z; }}\n\
+                 if (g_nr > 3u) {{ out[(r0 + 3u) * params.n_out + {o_expr}] = {r_expr}.w; }}\n"
+            )
+        }
+    };
+    if subgroup {
+        let pairs = crate::kquant_shaders::SG_OUT_PER_WG / crate::kquant_shaders::SG_ROWS;
+        let sgr = crate::kquant_shaders::SG_ROWS;
+        s.push_str(&format!(
+            r#"
+    let lanes = min(sg_size, 64u);
+    let sgi = lidx / lanes;
+    let nsg = 64u / lanes;
+    let row_bytes = (params.n_in / @BW@u) * @BB@u;
+    let total = (params.n_in / @BW@u) * @ITEMS@u;
+    for (var pr = sgi; pr < {pairs}u; pr = pr + nsg) {{
+        let o = o_lin + pr * {sgr}u;
+        if (o < params.n_out) {{
+            let o1 = min(o + 1u, params.n_out - 1u);
+            let rb0 = base_off + o * row_bytes;
+            let rb1 = base_off + o1 * row_bytes;
+            var a0 = vec4<f32>(0.0);
+            var a1 = vec4<f32>(0.0);
+            var item = lane;
+            while (item < total) {{
+                let sb = item / @ITEMS@u;
+                let it = item % @ITEMS@u;
+                let xi0 = (sb * @BW@u + it * 32u) / 4u;
+                let sb_off = sb * @BB@u;
+                a0 = a0 + iq_item_dot(rb0 + sb_off, it, xi0);
+                a1 = a1 + iq_item_dot(rb1 + sb_off, it, xi0);
+                item = item + lanes;
+            }}
+            let s0 = subgroupAdd(a0);
+            let s1 = subgroupAdd(a1);
+            if (lane == 0u) {{
+                {st0}
+                if (o + 1u < params.n_out) {{
+                    {st1}
+                }}
+            }}
+        }}
+    }}
+}}
+"#,
+            st0 = store_stmt("o", "s0"),
+            st1 = store_stmt("o + 1u", "s1"),
+        ));
+    } else {
+        s.push_str(&format!(
+            r#"
+    let o = o_lin;
+    let row_base = base_off + o * (params.n_in / @BW@u) * @BB@u;
     let tid = lid.x;
     let total = (params.n_in / @BW@u) * @ITEMS@u;
 
     var acc = vec4<f32>(0.0);
     var item = tid;
-    while (item < total) {
+    while (item < total) {{
         let sb = item / @ITEMS@u;
         let it = item % @ITEMS@u;
         let b_off = row_base + sb * @BB@u;
         let xi0 = (sb * @BW@u + it * 32u) / 4u;
-"#,
-    );
-    s.push_str(body);
-    s.push_str(
-        r#"
+        {body}
         item = item + 64u;
-    }
+    }}
 
     smem[tid] = acc;
     workgroupBarrier();
     var s: u32 = 32u;
-    while (s > 0u) {
-        if (tid < s) {
+    while (s > 0u) {{
+        if (tid < s) {{
             smem[tid] = smem[tid] + smem[tid + s];
-        }
+        }}
         workgroupBarrier();
         s = s >> 1u;
-    }
-    if (tid == 0u) {
+    }}
+    if (tid == 0u) {{
         let r = smem[0];
+        {st}
+    }}
+}}
 "#,
-    );
-    if moe {
-        s.push_str(
-            r#"
-        out[jobs[jb + 6u] * params.n_out + o] = r.x;
-        if (g_nr > 1u) { out[jobs[jb + 7u] * params.n_out + o] = r.y; }
-        if (g_nr > 2u) { out[jobs[jb + 8u] * params.n_out + o] = r.z; }
-        if (g_nr > 3u) { out[jobs[jb + 9u] * params.n_out + o] = r.w; }
-    }
-}
-"#,
-        );
-    } else {
-        s.push_str(
-            r#"
-        out[r0 * params.n_out + o] = r.x;
-        if (g_nr > 1u) { out[(r0 + 1u) * params.n_out + o] = r.y; }
-        if (g_nr > 2u) { out[(r0 + 2u) * params.n_out + o] = r.z; }
-        if (g_nr > 3u) { out[(r0 + 3u) * params.n_out + o] = r.w; }
-    }
-}
-"#,
-        );
+            st = store_stmt("o", "r"),
+        ));
     }
     s.replace("@BB@", &block_bytes.to_string())
         .replace("@BW@", &block_w.to_string())
         .replace("@ITEMS@", &items.to_string())
+        .replace("@O_UNIT@", &o_unit.to_string())
 }
 
 /// Dense matvec WGSL for `IQ2_XXS`.
@@ -3392,12 +3468,25 @@ pub(crate) struct PrefillAttnParams {
 pub(crate) struct SubgroupMatvecPipelines {
     pub(crate) q2_k: wgpu::ComputePipeline,
     pub(crate) q3_k: wgpu::ComputePipeline,
+    pub(crate) q2_0: wgpu::ComputePipeline,
+    pub(crate) q4_0: wgpu::ComputePipeline,
+    pub(crate) mxfp4: wgpu::ComputePipeline,
     pub(crate) q4_k: wgpu::ComputePipeline,
     pub(crate) q5_k: wgpu::ComputePipeline,
     pub(crate) q6_k: wgpu::ComputePipeline,
     pub(crate) q8_0: wgpu::ComputePipeline,
+    pub(crate) iq3_s: wgpu::ComputePipeline,
+    pub(crate) iq2_xxs: wgpu::ComputePipeline,
+    pub(crate) iq2_xs: wgpu::ComputePipeline,
+    pub(crate) iq2_s: wgpu::ComputePipeline,
+    pub(crate) iq3_xxs: wgpu::ComputePipeline,
+    pub(crate) iq1_s: wgpu::ComputePipeline,
+    pub(crate) iq1_m: wgpu::ComputePipeline,
+    pub(crate) iq4_nl: wgpu::ComputePipeline,
+    pub(crate) iq4_xs: wgpu::ComputePipeline,
     pub(crate) bf16: wgpu::ComputePipeline,
     pub(crate) f16: wgpu::ComputePipeline,
+    pub(crate) f32: wgpu::ComputePipeline,
     pub(crate) nvfp4: wgpu::ComputePipeline,
 }
 
@@ -3597,15 +3686,29 @@ impl WgpuComputePipelines {
             moe: crate::moe_shaders::MoePipelines::compile(device, &layout_ro_ro_rw, &layout_ro3_rw, use_subgroups),
             sg: use_subgroups.then(|| {
                 let sg = |k| make("matvec_sg", &matvec_wgsl(k, Layout::Dense, Reduce::Subgroup), &layout_ro_ro_rw);
+                let iq_sg = |k| make("matvec_iq_sg", &iq_kernel_sg_wgsl(k, false), &layout_ro_ro_rw);
                 SubgroupMatvecPipelines {
+                    q2_0: sg(QKind::Q2_0),
+                    q4_0: sg(QKind::Q4_0),
+                    mxfp4: sg(QKind::MXFP4),
                     q2_k: sg(QKind::Q2K),
                     q3_k: sg(QKind::Q3K),
                     q4_k: sg(QKind::Q4K),
                     q5_k: sg(QKind::Q5K),
                     q6_k: sg(QKind::Q6K),
                     q8_0: sg(QKind::Q8_0),
+                    iq3_s: sg(QKind::IQ3S),
+                    iq2_xxs: iq_sg(IqKind::Iq2Xxs),
+                    iq2_xs: iq_sg(IqKind::Iq2Xs),
+                    iq2_s: iq_sg(IqKind::Iq2S),
+                    iq3_xxs: iq_sg(IqKind::Iq3Xxs),
+                    iq1_s: iq_sg(IqKind::Iq1S),
+                    iq1_m: iq_sg(IqKind::Iq1M),
+                    iq4_nl: iq_sg(IqKind::Iq4Nl),
+                    iq4_xs: iq_sg(IqKind::Iq4Xs),
                     bf16: sg(QKind::BF16),
                     f16: sg(QKind::F16),
+                    f32: sg(QKind::F32),
                     nvfp4: sg(QKind::NVFP4),
                 }
             }),
@@ -3682,12 +3785,24 @@ impl WgpuComputePipelines {
         use tllm_gguf::GgmlType as T;
         if let Some(sg) = &self.sg {
             let p = match ty {
+                T::Q2_0 => Some(&sg.q2_0),
+                T::Q4_0 => Some(&sg.q4_0),
+                T::MXFP4 => Some(&sg.mxfp4),
                 T::Q2K => Some(&sg.q2_k),
                 T::Q3K => Some(&sg.q3_k),
                 T::Q4K => Some(&sg.q4_k),
                 T::Q5K => Some(&sg.q5_k),
                 T::Q6K => Some(&sg.q6_k),
                 T::Q8_0 => Some(&sg.q8_0),
+                T::IQ3S => Some(&sg.iq3_s),
+                T::IQ2XXS => Some(&sg.iq2_xxs),
+                T::IQ2XS => Some(&sg.iq2_xs),
+                T::IQ2S => Some(&sg.iq2_s),
+                T::IQ3XXS => Some(&sg.iq3_xxs),
+                T::IQ1S => Some(&sg.iq1_s),
+                T::IQ1M => Some(&sg.iq1_m),
+                T::IQ4NL => Some(&sg.iq4_nl),
+                T::IQ4XS => Some(&sg.iq4_xs),
                 T::NVFP4 => Some(&sg.nvfp4),
                 _ => None,
             };
@@ -3727,33 +3842,27 @@ impl WgpuComputePipelines {
     }
 
     /// Pipeline and activation-rows-per-workgroup of the packed matmul kernel for `ty` and `n_in`.
-    /// `BF16` and `F16` use the coalesced 4-row (and subgroup when available) kernels when `n_in % 32 == 0`,
-    /// falling back to the portable 1-row kernels for smaller/unaligned widths.
+    /// `BF16`, `F16`, and `F32` use the coalesced 4-row (and subgroup when available) kernels when
+    /// `n_in % 32 == 0`, falling back to the portable 1-row kernels for smaller/unaligned widths.
     pub(crate) fn matvec_pipeline_for(
         &self,
         ty: tllm_gguf::GgmlType,
         n_in: usize,
     ) -> Option<(&wgpu::ComputePipeline, u32)> {
         use tllm_gguf::GgmlType as T;
-        let bf_f16_fast = matches!(ty, T::BF16 | T::F16) && n_in.is_multiple_of(32);
+        let dense_32 = matches!(ty, T::BF16 | T::F16 | T::F32) && n_in.is_multiple_of(32);
         if let Some(sg) = &self.sg {
-            let p = match ty {
-                T::Q2K => Some(&sg.q2_k),
-                T::Q3K => Some(&sg.q3_k),
-                T::Q4K => Some(&sg.q4_k),
-                T::Q5K => Some(&sg.q5_k),
-                T::Q6K => Some(&sg.q6_k),
-                T::Q8_0 => Some(&sg.q8_0),
-                T::BF16 if bf_f16_fast => Some(&sg.bf16),
-                T::F16 if bf_f16_fast => Some(&sg.f16),
-                T::NVFP4 => Some(&sg.nvfp4),
-                _ => None,
-            };
-            if let Some(p) = p {
+            if dense_32 {
+                let p = match ty {
+                    T::BF16 => &sg.bf16,
+                    T::F16 => &sg.f16,
+                    T::F32 => &sg.f32,
+                    _ => unreachable!(),
+                };
                 return Some((p, 4));
             }
         }
-        if bf_f16_fast {
+        if matches!(ty, T::BF16 | T::F16) && dense_32 {
             return Some((if ty == T::BF16 { &self.matvec_bf16_4r } else { &self.matvec_f16_4r }, 4));
         }
         self.matvec_pipeline(ty)
@@ -3761,17 +3870,30 @@ impl WgpuComputePipelines {
 
     /// `(gx, gy)` workgroup grid covering `n_out` output rows for [`Self::matvec_pipeline_for`].
     pub(crate) fn matvec_groups_for(&self, ty: tllm_gguf::GgmlType, n_out: usize, n_in: usize) -> (u32, u32) {
+        use tllm_gguf::GgmlType as T;
         let per_wg = if self.sg.is_some()
             && (matches!(
                 ty,
-                tllm_gguf::GgmlType::Q2K
-                    | tllm_gguf::GgmlType::Q3K
-                    | tllm_gguf::GgmlType::Q4K
-                    | tllm_gguf::GgmlType::Q5K
-                    | tllm_gguf::GgmlType::Q6K
-                    | tllm_gguf::GgmlType::Q8_0
-                    | tllm_gguf::GgmlType::NVFP4
-            ) || (matches!(ty, tllm_gguf::GgmlType::BF16 | tllm_gguf::GgmlType::F16) && n_in.is_multiple_of(32)))
+                T::Q2_0
+                    | T::Q4_0
+                    | T::MXFP4
+                    | T::Q2K
+                    | T::Q3K
+                    | T::Q4K
+                    | T::Q5K
+                    | T::Q6K
+                    | T::Q8_0
+                    | T::IQ3S
+                    | T::IQ2XXS
+                    | T::IQ2XS
+                    | T::IQ2S
+                    | T::IQ3XXS
+                    | T::IQ1S
+                    | T::IQ1M
+                    | T::IQ4NL
+                    | T::IQ4XS
+                    | T::NVFP4
+            ) || (matches!(ty, T::BF16 | T::F16 | T::F32) && n_in.is_multiple_of(32)))
         {
             crate::kquant_shaders::SG_OUT_PER_WG
         } else {
@@ -4987,15 +5109,20 @@ pub(crate) mod iq_test_util {
     ];
 
     /// K-quant / Q8_0 / BF16 / F16 types with generated decode matvec / `MUL_MAT_ID` kernels.
-    pub(crate) const KQUANT_TYPES: [GgmlType; 9] = [
+    pub(crate) const KQUANT_TYPES: [GgmlType; 14] = [
+        GgmlType::Q2_0,
+        GgmlType::Q4_0,
+        GgmlType::MXFP4,
         GgmlType::Q2K,
         GgmlType::Q3K,
         GgmlType::Q4K,
         GgmlType::Q5K,
         GgmlType::Q6K,
         GgmlType::Q8_0,
+        GgmlType::IQ3S,
         GgmlType::BF16,
         GgmlType::F16,
+        GgmlType::F32,
         GgmlType::NVFP4,
     ];
 
@@ -5070,6 +5197,15 @@ pub(crate) mod iq_test_util {
                     // UE4M3 sub-block scales around 2^-6 .. 2^-4 (valid, finite, never 0x7f).
                     for b in &mut blk[0..4] {
                         *b = 0x10 + (*b & 0x0f);
+                    }
+                }
+                GgmlType::MXFP4 => {
+                    // E8M0 exponent around 2^-7 .. 2^0 (valid, finite).
+                    blk[0] = 120 + (blk[0] & 0x07);
+                }
+                GgmlType::F32 => {
+                    for ch in blk.as_chunks_mut::<4>().0 {
+                        *ch = (rnd(seed) * 0.5).to_le_bytes();
                     }
                 }
                 _ => blk[0..2].copy_from_slice(&scale.to_le_bytes()),

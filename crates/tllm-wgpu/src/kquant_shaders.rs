@@ -19,14 +19,19 @@
 /// Quant types with generated kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QKind {
+    Q2_0,
+    Q4_0,
+    MXFP4,
     Q2K,
     Q3K,
     Q4K,
     Q5K,
     Q6K,
     Q8_0,
+    IQ3S,
     BF16,
     F16,
+    F32,
     /// NVIDIA NVFP4 (ggml id 40): 64 weights / 36 B. Expert banks carry the per-expert F32 `.scale`
     /// multiplier in a 4-byte tail after each expert's rows (see [`QKind::has_expert_scale`]).
     NVFP4,
@@ -54,27 +59,37 @@ impl QKind {
     /// `(elements per block, bytes per block, work items per block)`.
     fn geom(self) -> (u32, u32, u32) {
         match self {
+            QKind::Q2_0 => (64, 18, 4),
+            QKind::Q4_0 => (32, 18, 2),
+            QKind::MXFP4 => (32, 17, 2),
             QKind::Q2K => (256, 84, 8),
             QKind::Q3K => (256, 110, 8),
             QKind::Q4K => (256, 144, 8),
             QKind::Q5K => (256, 176, 8),
             QKind::Q6K => (256, 210, 4),
             QKind::Q8_0 => (32, 34, 1),
+            QKind::IQ3S => (256, 110, 8),
             QKind::BF16 | QKind::F16 => (32, 64, 4),
+            QKind::F32 => (32, 128, 4),
             QKind::NVFP4 => (64, 36, 4),
         }
     }
 
     fn item_src(self) -> &'static str {
         match self {
+            QKind::Q2_0 => Q2_0_ITEM,
+            QKind::Q4_0 => Q4_0_ITEM,
+            QKind::MXFP4 => MXFP4_ITEM,
             QKind::Q2K => Q2K_ITEM,
             QKind::Q3K => Q3K_ITEM,
             QKind::Q4K => Q4K_ITEM,
             QKind::Q5K => Q5K_ITEM,
             QKind::Q6K => Q6K_ITEM,
             QKind::Q8_0 => Q8_0_ITEM,
+            QKind::IQ3S => IQ3S_ITEM,
             QKind::BF16 => BF16_ITEM,
             QKind::F16 => F16_ITEM,
+            QKind::F32 => F32_ITEM,
             QKind::NVFP4 => NVFP4_ITEM,
         }
     }
@@ -87,6 +102,20 @@ impl QKind {
 }
 
 const HELPERS: &str = r#"
+fn load_u8(byte_off: u32) -> u32 {
+    let w = w_u32[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xffu;
+}
+
+fn load_u32_1b(byte_off: u32) -> u32 {
+    let w = byte_off >> 2u;
+    let sh = (byte_off & 3u) * 8u;
+    if (sh == 0u) {
+        return w_u32[w];
+    }
+    return (w_u32[w] >> sh) | (w_u32[w + 1u] << (32u - sh));
+}
+
 fn load_u32_2b(byte_off: u32) -> u32 {
     let w = byte_off >> 2u;
     if ((byte_off & 2u) == 0u) {
@@ -127,6 +156,152 @@ fn sc_byte(k: u32, s0: u32, s1: u32, s2: u32) -> u32 {
 // `item_dot(b, j, xi, nr)`: contribution of work item `j` of the block at byte offset `b` to the
 // dot products against `nr` activation rows. `xi[k]` is the `vec4` index of the block's first
 // activation for row `k`. Returns one partial sum per activation row.
+
+/// Q2_0 (64 weights / 18 B: `f16 d`, `qs[16]`): 4 items per block (16 weights = one `load_u32_2b`
+/// per lane, keeping all 32 SIMD lanes busy even at hidden=1536).
+const Q2_0_ITEM: &str = r#"
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let d = load_f16_2b(b);
+    let word = load_u32_2b(b + 2u + j * 4u);
+    let xo = j * 4u;
+    var s = vec4<f32>(0.0);
+    for (var bi: u32 = 0u; bi < 4u; bi = bi + 1u) {
+        let qb = (word >> (bi * 8u)) & 0xffu;
+        let qv = vec4<f32>(
+            f32(i32(qb & 3u) - 1),
+            f32(i32((qb >> 2u) & 3u) - 1),
+            f32(i32((qb >> 4u) & 3u) - 1),
+            f32(i32((qb >> 6u) & 3u) - 1),
+        );
+        s.x = s.x + dot(qv, x4[xi.x + xo + bi]);
+        if (nr > 1u) { s.y = s.y + dot(qv, x4[xi.y + xo + bi]); }
+        if (nr > 2u) { s.z = s.z + dot(qv, x4[xi.z + xo + bi]); }
+        if (nr > 3u) { s.w = s.w + dot(qv, x4[xi.w + xo + bi]); }
+    }
+    return d * s;
+}
+"#;
+
+/// Q4_0 (32 weights / 18 B: `f16 d`, `qs[16]`): 2 items per block (16 weights = 2 `load_u32_2b`).
+const Q4_0_ITEM: &str = r#"
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let d = load_f16_2b(b);
+    let qoff = b + 2u + j * 8u;
+    let xo = j * 2u;
+    var s = vec4<f32>(0.0);
+    for (var i: u32 = 0u; i < 2u; i = i + 1u) {
+        let wv = load_u32_2b(qoff + i * 4u);
+        let q0 = u8x4(wv & 0x0f0f0f0fu) - vec4<f32>(8.0);
+        let q1 = u8x4((wv >> 4u) & 0x0f0f0f0fu) - vec4<f32>(8.0);
+        s.x = s.x + dot(q0, x4[xi.x + xo + i]) + dot(q1, x4[xi.x + xo + 4u + i]);
+        if (nr > 1u) { s.y = s.y + dot(q0, x4[xi.y + xo + i]) + dot(q1, x4[xi.y + xo + 4u + i]); }
+        if (nr > 2u) { s.z = s.z + dot(q0, x4[xi.z + xo + i]) + dot(q1, x4[xi.z + xo + 4u + i]); }
+        if (nr > 3u) { s.w = s.w + dot(q0, x4[xi.w + xo + i]) + dot(q1, x4[xi.w + xo + 4u + i]); }
+    }
+    return d * s;
+}
+"#;
+
+/// MXFP4 (32 weights / 17 B: `u8 e8m0`, `qs[16]`): 2 items per block (16 weights = 2 byte-aligned
+/// `load_u32_1b` words). Reuses the branchless `nvfp4_kv4` LUT (doubled ints, so `d * 0.5`).
+const MXFP4_ITEM: &str = r#"
+fn e8m0_half(e: u32) -> f32 {
+    if (e == 0u) {
+        return bitcast<f32>(0x00400000u) * 0.5;
+    }
+    return bitcast<f32>(e << 23u) * 0.5;
+}
+
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let d = e8m0_half(load_u8(b));
+    let qoff = b + 1u + j * 8u;
+    let xo = j * 2u;
+    var s = vec4<f32>(0.0);
+    for (var i: u32 = 0u; i < 2u; i = i + 1u) {
+        let wv = load_u32_1b(qoff + i * 4u);
+        let q0 = nvfp4_kv4(wv & 0x0f0f0f0fu);
+        let q1 = nvfp4_kv4((wv >> 4u) & 0x0f0f0f0fu);
+        s.x = s.x + dot(q0, x4[xi.x + xo + i]) + dot(q1, x4[xi.x + xo + 4u + i]);
+        if (nr > 1u) { s.y = s.y + dot(q0, x4[xi.y + xo + i]) + dot(q1, x4[xi.y + xo + 4u + i]); }
+        if (nr > 2u) { s.z = s.z + dot(q0, x4[xi.z + xo + i]) + dot(q1, x4[xi.z + xo + 4u + i]); }
+        if (nr > 3u) { s.w = s.w + dot(q0, x4[xi.w + xo + i]) + dot(q1, x4[xi.w + xo + 4u + i]); }
+    }
+    return d * s;
+}
+"#;
+
+/// F32: 8 weights = 2 `vec4<f32>` per item, 4 items per 32-weight block (4-byte aligned).
+const F32_ITEM: &str = r#"
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let bw = (b >> 2u) + j * 8u;
+    let q0 = vec4<f32>(
+        bitcast<f32>(w_u32[bw]),
+        bitcast<f32>(w_u32[bw + 1u]),
+        bitcast<f32>(w_u32[bw + 2u]),
+        bitcast<f32>(w_u32[bw + 3u]),
+    );
+    let q1 = vec4<f32>(
+        bitcast<f32>(w_u32[bw + 4u]),
+        bitcast<f32>(w_u32[bw + 5u]),
+        bitcast<f32>(w_u32[bw + 6u]),
+        bitcast<f32>(w_u32[bw + 7u]),
+    );
+    let xo = j * 2u;
+    var s = vec4<f32>(0.0);
+    s.x = dot(q0, x4[xi.x + xo]) + dot(q1, x4[xi.x + xo + 1u]);
+    if (nr > 1u) { s.y = dot(q0, x4[xi.y + xo]) + dot(q1, x4[xi.y + xo + 1u]); }
+    if (nr > 2u) { s.z = dot(q0, x4[xi.z + xo]) + dot(q1, x4[xi.z + xo + 1u]); }
+    if (nr > 3u) { s.w = dot(q0, x4[xi.w + xo]) + dot(q1, x4[xi.w + xo + 1u]); }
+    return s;
+}
+"#;
+
+/// IQ3_S (256 weights / 110 B): 8 items per super-block (one 32-weight sub-block each), reading
+/// `qs[8]` and `signs[4]` as 3 `load_u32_2b` words instead of 12 byte loads.
+const IQ3S_ITEM: &str = r#"
+fn unpack_g4(g: u32, signs: u32, sh: u32) -> vec4<f32> {
+    let s0 = select(1.0, -1.0, ((signs >> sh) & 1u) != 0u);
+    let s1 = select(1.0, -1.0, ((signs >> (sh + 1u)) & 1u) != 0u);
+    let s2 = select(1.0, -1.0, ((signs >> (sh + 2u)) & 1u) != 0u);
+    let s3 = select(1.0, -1.0, ((signs >> (sh + 3u)) & 1u) != 0u);
+    return vec4<f32>(
+        f32(g & 0xffu) * s0,
+        f32((g >> 8u) & 0xffu) * s1,
+        f32((g >> 16u) & 0xffu) * s2,
+        f32(g >> 24u) * s3,
+    );
+}
+
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let d = load_f16_2b(b);
+    let sc_b = load_u8(b + 106u + (j >> 1u));
+    let sc = select(sc_b & 0x0fu, sc_b >> 4u, (j & 1u) != 0u);
+    let db = d * f32(1u + 2u * sc);
+    let qh = load_u8(b + 66u + j);
+    let qs_lo = load_u32_2b(b + 2u + j * 8u);
+    let qs_hi = load_u32_2b(b + 6u + j * 8u);
+    let sg_w = load_u32_2b(b + 74u + j * 4u);
+    let xo = j * 8u;
+    var bs = vec4<f32>(0.0);
+    for (var l: u32 = 0u; l < 4u; l = l + 1u) {
+        let qsw = select(qs_lo, qs_hi, l >= 2u);
+        let qsh = (l & 1u) * 16u;
+        let qs0 = (qsw >> qsh) & 0xffu;
+        let qs1 = (qsw >> (qsh + 8u)) & 0xffu;
+        let signs = (sg_w >> (l * 8u)) & 0xffu;
+        let g1 = iq3s_grid[qs0 | ((qh << (8u - 2u * l)) & 256u)];
+        let g2 = iq3s_grid[qs1 | ((qh << (7u - 2u * l)) & 256u)];
+        let qv0 = unpack_g4(g1, signs, 0u);
+        let qv1 = unpack_g4(g2, signs, 4u);
+        let idx = xo + 2u * l;
+        bs.x = bs.x + dot(qv0, x4[xi.x + idx]) + dot(qv1, x4[xi.x + idx + 1u]);
+        if (nr > 1u) { bs.y = bs.y + dot(qv0, x4[xi.y + idx]) + dot(qv1, x4[xi.y + idx + 1u]); }
+        if (nr > 2u) { bs.z = bs.z + dot(qv0, x4[xi.z + idx]) + dot(qv1, x4[xi.z + idx + 1u]); }
+        if (nr > 3u) { bs.w = bs.w + dot(qv0, x4[xi.w + idx]) + dot(qv1, x4[xi.w + idx + 1u]); }
+    }
+    return db * bs;
+}
+"#;
 
 /// Q4_K: 8 items per super-block, one 32-value sub-block each (same maths as `MATVEC_Q4_K_WGSL`).
 const Q4K_ITEM: &str = r#"
@@ -651,8 +826,11 @@ pub(crate) fn matvec_wgsl(kind: QKind, layout: Layout, reduce: Reduce) -> String
         s.push_str("\nvar<workgroup> smem: array<vec4<f32>, 64>;\n");
     }
     s.push_str(HELPERS);
-    if kind == QKind::NVFP4 {
+    if matches!(kind, QKind::NVFP4 | QKind::MXFP4) {
         s.push_str(NVFP4_HELPERS);
+    }
+    if kind == QKind::IQ3S {
+        crate::shaders::wgsl_u32_table(&mut s, "iq3s_grid", &tllm_core::iq_grids::IQ3S_GRID);
     }
     s.push_str(STORE_FN);
     s.push_str(kind.item_src());
@@ -805,15 +983,20 @@ mod tests {
     use crate::shaders::{has_wgsl_matvec_for, upload_packed_weight, WgpuComputePipelines, GEMM_MIN_ROWS};
     use tllm_gguf::GgmlType;
 
-    const ALL: [QKind; 9] = [
+    const ALL: [QKind; 14] = [
+        QKind::Q2_0,
+        QKind::Q4_0,
+        QKind::MXFP4,
         QKind::Q2K,
         QKind::Q3K,
         QKind::Q4K,
         QKind::Q5K,
         QKind::Q6K,
         QKind::Q8_0,
+        QKind::IQ3S,
         QKind::BF16,
         QKind::F16,
+        QKind::F32,
         QKind::NVFP4,
     ];
 
@@ -848,6 +1031,24 @@ mod tests {
             validate(&format!("GEMM {kind:?}"), &gemm_wgsl(kind, crate::shaders::GEMM_Q6_K_WGSL), false);
         }
         validate("GEMM BF16", &crate::shaders::gemm_bf16_wgsl(), false);
+        use crate::shaders::IqKind;
+        for kind in [
+            IqKind::Iq2Xxs,
+            IqKind::Iq2Xs,
+            IqKind::Iq2S,
+            IqKind::Iq3Xxs,
+            IqKind::Iq1S,
+            IqKind::Iq1M,
+            IqKind::Iq4Nl,
+            IqKind::Iq4Xs,
+        ] {
+            for moe in [false, true] {
+                let sg = crate::shaders::iq_kernel_sg_wgsl(kind, moe);
+                validate(&format!("{kind:?}/moe={moe}/subgroup"), &sg, true);
+                assert!(sg.contains("subgroupAdd"));
+                assert!(!sg.contains("workgroupBarrier"));
+            }
+        }
     }
 
     /// Dense decode matvec (1..=17 activation rows -> matvec and tiled GEMM paths) for every

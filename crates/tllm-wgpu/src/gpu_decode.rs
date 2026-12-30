@@ -1342,6 +1342,9 @@ impl GpuDecoder {
             if let Some(p) = pl.moe.mul_mat_id_pipeline(ty) {
                 add(p, format!("moe/mul_mat_id_{ty:?}"));
             }
+            if let Some(p) = pl.moe.mul_mat_id_pipeline_for(ty, 3072) {
+                add(p, format!("moe/mul_mat_id_{ty:?}"));
+            }
         }
         add(&pl.matvec_bf16_4r, "matvec/BF16".into());
         add(&pl.matvec_f16_4r, "matvec/F16".into());
@@ -2492,8 +2495,8 @@ impl GpuDecoder {
                               n_groups: usize|
              -> Result<()> {
                 let bank = accel.expert_banks.get(bank_name).context("resident expert bank missing")?;
-                let pipe = pl.moe.mul_mat_id_pipeline(bank.ty).context("no mul_mat_id pipeline")?;
-                let (gx, gy) = pl.moe.mul_mat_id_groups(bank.ty, bank.n_out, max_wg);
+                let pipe = pl.moe.mul_mat_id_pipeline_for(bank.ty, bank.n_in).context("no mul_mat_id pipeline")?;
+                let (gx, gy) = pl.moe.mul_mat_id_groups_for(bank.ty, bank.n_out, bank.n_in, max_wg);
                 let prm = MulMatIdParams {
                     n_in: bank.n_in as u32,
                     n_out: bank.n_out as u32,

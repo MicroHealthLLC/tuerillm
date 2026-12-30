@@ -1803,8 +1803,8 @@ impl<'a, 'r> Gb<'a, 'r> {
         n_groups: usize,
     ) -> Result<()> {
         let pl = &self.accel.pipelines;
-        let pipe = pl.moe.mul_mat_id_pipeline(bank.ty).context("no mul_mat_id pipeline")?;
-        let (gx, gy) = pl.moe.mul_mat_id_groups(bank.ty, bank.n_out, self.r.max_wg);
+        let pipe = pl.moe.mul_mat_id_pipeline_for(bank.ty, bank.n_in).context("no mul_mat_id pipeline")?;
+        let (gx, gy) = pl.moe.mul_mat_id_groups_for(bank.ty, bank.n_out, bank.n_in, self.r.max_wg);
         let prm = MulMatIdParams {
             n_in: bank.n_in as u32,
             n_out: bank.n_out as u32,

@@ -249,14 +249,15 @@ impl ComputeAccel for WgpuAccel {
         if expert_idx >= bank.n_vram_experts {
             return Ok(None);
         }
-        let Some(pipe) = self.pipelines.moe.mul_mat_id_pipeline(bank.ty) else {
+        let Some(pipe) = self.pipelines.moe.mul_mat_id_pipeline_for(bank.ty, n_in) else {
             return Ok(None);
         };
         let chunk_idx = expert_idx / bank.experts_per_chunk;
         let local_exp = expert_idx % bank.experts_per_chunk;
         let assigns: Vec<(usize, usize, usize)> = (0..n_rows).map(|r| (local_exp, r, r)).collect();
         let (jobs, n_groups) = pack_grouped_moe_jobs(&assigns);
-        let (gx, gy) = self.pipelines.moe.mul_mat_id_groups(bank.ty, n_out, self.pipelines.max_workgroups_per_dim);
+        let (gx, gy) =
+            self.pipelines.moe.mul_mat_id_groups_for(bank.ty, n_out, n_in, self.pipelines.max_workgroups_per_dim);
         let prm = MulMatIdParams {
             n_in: n_in as u32,
             n_out: n_out as u32,
@@ -460,9 +461,10 @@ impl ComputeAccel for WgpuAccel {
         if assignments.iter().any(|&(_, e, _)| e >= gub.n_vram_experts || e >= db.n_vram_experts) {
             return Ok(false);
         }
-        let (Some(gup), Some(dp)) =
-            (self.pipelines.moe.mul_mat_id_pipeline(gub.ty), self.pipelines.moe.mul_mat_id_pipeline(db.ty))
-        else {
+        let (Some(gup), Some(dp)) = (
+            self.pipelines.moe.mul_mat_id_pipeline_for(gub.ty, gub.n_in),
+            self.pipelines.moe.mul_mat_id_pipeline_for(db.ty, db.n_in),
+        ) else {
             return Ok(false);
         };
         let n_slots = assignments.len();
@@ -505,7 +507,7 @@ impl ComputeAccel for WgpuAccel {
                     slot,
                 ));
             }
-            let (gx, gy) = self.pipelines.moe.mul_mat_id_groups(bank.ty, bank.n_out, max_wg);
+            let (gx, gy) = self.pipelines.moe.mul_mat_id_groups_for(bank.ty, bank.n_out, bank.n_in, max_wg);
             let mut v = Vec::new();
             for (ci, items) in per_chunk.into_iter().enumerate() {
                 if items.is_empty() {
@@ -644,9 +646,9 @@ impl ComputeAccel for WgpuAccel {
             return Ok(false);
         };
         let (Some(gp), Some(up_p), Some(dp)) = (
-            self.pipelines.moe.mul_mat_id_pipeline(gb.ty),
-            self.pipelines.moe.mul_mat_id_pipeline(ub.ty),
-            self.pipelines.moe.mul_mat_id_pipeline(db.ty),
+            self.pipelines.moe.mul_mat_id_pipeline_for(gb.ty, gb.n_in),
+            self.pipelines.moe.mul_mat_id_pipeline_for(ub.ty, ub.n_in),
+            self.pipelines.moe.mul_mat_id_pipeline_for(db.ty, db.n_in),
         ) else {
             return Ok(false);
         };
@@ -695,7 +697,7 @@ impl ComputeAccel for WgpuAccel {
                     let xr = if mode_down { slot } else { tok_r };
                     per_chunk[ci].push((le, xr, slot));
                 }
-                let (gx, gy) = self.pipelines.moe.mul_mat_id_groups(bank.ty, bank.n_out, max_wg);
+                let (gx, gy) = self.pipelines.moe.mul_mat_id_groups_for(bank.ty, bank.n_out, bank.n_in, max_wg);
                 let mut out_d = Vec::new();
                 for (ci, items) in per_chunk.into_iter().enumerate() {
                     if items.is_empty() {

@@ -1563,14 +1563,29 @@ pub fn pack_grouped_moe_jobs(assignments: &[(usize, usize, usize)]) -> (Vec<u32>
     (jobs, n_groups)
 }
 
-/// Subgroup grouped `MUL_MAT_ID` pipelines (see [`crate::kquant_shaders`]).
+/// Subgroup grouped `MUL_MAT_ID` pipelines (see [`crate::kquant_shaders`] and `iq_kernel_sg_wgsl`).
 pub(crate) struct SubgroupMulMatId {
+    pub(crate) q2_0: wgpu::ComputePipeline,
+    pub(crate) q4_0: wgpu::ComputePipeline,
+    pub(crate) mxfp4: wgpu::ComputePipeline,
     pub(crate) q2_k: wgpu::ComputePipeline,
     pub(crate) q3_k: wgpu::ComputePipeline,
     pub(crate) q4_k: wgpu::ComputePipeline,
     pub(crate) q5_k: wgpu::ComputePipeline,
     pub(crate) q6_k: wgpu::ComputePipeline,
     pub(crate) q8_0: wgpu::ComputePipeline,
+    pub(crate) iq3_s: wgpu::ComputePipeline,
+    pub(crate) iq2_xxs: wgpu::ComputePipeline,
+    pub(crate) iq2_xs: wgpu::ComputePipeline,
+    pub(crate) iq2_s: wgpu::ComputePipeline,
+    pub(crate) iq3_xxs: wgpu::ComputePipeline,
+    pub(crate) iq1_s: wgpu::ComputePipeline,
+    pub(crate) iq1_m: wgpu::ComputePipeline,
+    pub(crate) iq4_nl: wgpu::ComputePipeline,
+    pub(crate) iq4_xs: wgpu::ComputePipeline,
+    pub(crate) bf16: wgpu::ComputePipeline,
+    pub(crate) f16: wgpu::ComputePipeline,
+    pub(crate) f32: wgpu::ComputePipeline,
     pub(crate) nvfp4: wgpu::ComputePipeline,
 }
 
@@ -1704,13 +1719,29 @@ impl MoePipelines {
             ),
             sg: use_subgroups.then(|| {
                 let sg = |k| make("mul_mat_id_sg", &matvec_wgsl(k, Layout::Moe, Reduce::Subgroup), layout_ro3_rw);
+                let iq_sg = |k| make("mul_mat_id_iq_sg", &crate::shaders::iq_kernel_sg_wgsl(k, true), layout_ro3_rw);
                 SubgroupMulMatId {
+                    q2_0: sg(QKind::Q2_0),
+                    q4_0: sg(QKind::Q4_0),
+                    mxfp4: sg(QKind::MXFP4),
                     q2_k: sg(QKind::Q2K),
                     q3_k: sg(QKind::Q3K),
                     q4_k: sg(QKind::Q4K),
                     q5_k: sg(QKind::Q5K),
                     q6_k: sg(QKind::Q6K),
                     q8_0: sg(QKind::Q8_0),
+                    iq3_s: sg(QKind::IQ3S),
+                    iq2_xxs: iq_sg(IqKind::Iq2Xxs),
+                    iq2_xs: iq_sg(IqKind::Iq2Xs),
+                    iq2_s: iq_sg(IqKind::Iq2S),
+                    iq3_xxs: iq_sg(IqKind::Iq3Xxs),
+                    iq1_s: iq_sg(IqKind::Iq1S),
+                    iq1_m: iq_sg(IqKind::Iq1M),
+                    iq4_nl: iq_sg(IqKind::Iq4Nl),
+                    iq4_xs: iq_sg(IqKind::Iq4Xs),
+                    bf16: sg(QKind::BF16),
+                    f16: sg(QKind::F16),
+                    f32: sg(QKind::F32),
                     nvfp4: sg(QKind::NVFP4),
                 }
             }),
@@ -1718,25 +1749,58 @@ impl MoePipelines {
         }
     }
 
-    /// `(gx, gy)` workgroup grid covering `n_out` output rows for [`Self::mul_mat_id_pipeline`]`(ty)`
+    /// `(gx, gy)` workgroup grid covering `n_out` output rows for [`Self::mul_mat_id_pipeline_for`]
     /// (subgroup kernels cover [`crate::kquant_shaders::SG_OUT_PER_WG`] rows per workgroup).
-    pub(crate) fn mul_mat_id_groups(&self, ty: GgmlType, n_out: usize, max_wg: u32) -> (u32, u32) {
-        let per_wg = if self.sg_pipeline(ty).is_some() { crate::kquant_shaders::SG_OUT_PER_WG } else { 1 };
+    pub(crate) fn mul_mat_id_groups_for(&self, ty: GgmlType, n_out: usize, n_in: usize, max_wg: u32) -> (u32, u32) {
+        let per_wg = if self.sg_pipeline_for(ty, n_in).is_some() { crate::kquant_shaders::SG_OUT_PER_WG } else { 1 };
         crate::shaders::tiled_workgroups((n_out as u32).div_ceil(per_wg), max_wg)
     }
 
     fn sg_pipeline(&self, ty: GgmlType) -> Option<&wgpu::ComputePipeline> {
         let sg = self.sg.as_ref()?;
         match ty {
+            GgmlType::Q2_0 => Some(&sg.q2_0),
+            GgmlType::Q4_0 => Some(&sg.q4_0),
+            GgmlType::MXFP4 => Some(&sg.mxfp4),
             GgmlType::Q2K => Some(&sg.q2_k),
             GgmlType::Q3K => Some(&sg.q3_k),
             GgmlType::Q4K => Some(&sg.q4_k),
             GgmlType::Q5K => Some(&sg.q5_k),
             GgmlType::Q6K => Some(&sg.q6_k),
             GgmlType::Q8_0 => Some(&sg.q8_0),
+            GgmlType::IQ3S => Some(&sg.iq3_s),
+            GgmlType::IQ2XXS => Some(&sg.iq2_xxs),
+            GgmlType::IQ2XS => Some(&sg.iq2_xs),
+            GgmlType::IQ2S => Some(&sg.iq2_s),
+            GgmlType::IQ3XXS => Some(&sg.iq3_xxs),
+            GgmlType::IQ1S => Some(&sg.iq1_s),
+            GgmlType::IQ1M => Some(&sg.iq1_m),
+            GgmlType::IQ4NL => Some(&sg.iq4_nl),
+            GgmlType::IQ4XS => Some(&sg.iq4_xs),
             GgmlType::NVFP4 => Some(&sg.nvfp4),
             _ => None,
         }
+    }
+
+    fn sg_pipeline_for(&self, ty: GgmlType, n_in: usize) -> Option<&wgpu::ComputePipeline> {
+        if let Some(sg) = self.sg.as_ref() {
+            if n_in.is_multiple_of(32) {
+                match ty {
+                    GgmlType::BF16 => return Some(&sg.bf16),
+                    GgmlType::F16 => return Some(&sg.f16),
+                    GgmlType::F32 => return Some(&sg.f32),
+                    _ => {}
+                }
+            }
+        }
+        self.sg_pipeline(ty)
+    }
+
+    pub(crate) fn mul_mat_id_pipeline_for(&self, ty: GgmlType, n_in: usize) -> Option<&wgpu::ComputePipeline> {
+        if let Some(p) = self.sg_pipeline_for(ty, n_in) {
+            return Some(p);
+        }
+        self.mul_mat_id_pipeline(ty)
     }
 
     pub(crate) fn mul_mat_id_pipeline(&self, ty: GgmlType) -> Option<&wgpu::ComputePipeline> {
@@ -1898,8 +1962,8 @@ mod iq_moe_gpu_tests {
         let n_slots = assigns.iter().map(|a| a.2).max().unwrap() + 1;
 
         let (jobs, n_groups) = pack_grouped_moe_jobs(assigns);
-        let pipe = pipes.moe.mul_mat_id_pipeline(ty).expect("mul_mat_id pipeline");
-        let (gx, gy) = pipes.moe.mul_mat_id_groups(ty, n_out, pipes.max_workgroups_per_dim);
+        let pipe = pipes.moe.mul_mat_id_pipeline_for(ty, n_in).expect("mul_mat_id pipeline");
+        let (gx, gy) = pipes.moe.mul_mat_id_groups_for(ty, n_out, n_in, pipes.max_workgroups_per_dim);
         let prm = MulMatIdParams {
             n_in: n_in as u32,
             n_out: n_out as u32,
