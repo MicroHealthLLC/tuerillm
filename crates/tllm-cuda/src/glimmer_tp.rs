@@ -1164,6 +1164,10 @@ struct PrefillShardBufs {
     b: GpuBufs,
     slots: CudaSlice<u32>,
     btable: CudaSlice<u32>,
+    /// Per-row `seq_len` for the multi-sequence bulk prefill (`step_paged_bulk`).
+    seq_lens: CudaSlice<u32>,
+    /// Per-row replicated block tables for `step_paged_bulk` (grown on demand).
+    bt_rows: CudaSlice<u32>,
     feats: Option<CudaSlice<f32>>,
 }
 
@@ -3866,6 +3870,8 @@ impl MuseGlimmerTpBackend {
                 b: GpuBufs::allocate(s, &self.cfg, self.nqh_sh, self.nkvh_sh, self.nff_sh, self.vocab_sh, pf_cap, 1)?,
                 slots: s.alloc_zeros::<u32>(pf_cap)?,
                 btable: s.alloc_zeros::<u32>(max_bt_len)?,
+                seq_lens: s.alloc_zeros::<u32>(pf_cap)?,
+                bt_rows: s.alloc_zeros::<u32>(1 << 16)?,
                 feats,
             });
             po_cells.push(SyncCell::new(s.alloc_zeros::<f32>(pf_cap * self.cfg.hidden)?));
@@ -5072,6 +5078,296 @@ impl MuseGlimmerTpBackend {
         ))
     }
 
+    /// Max tokens per item and context length for [`Self::step_paged_bulk`]: longer prompts use
+    /// the per-sequence flash prefill path (the bulk path attends one query row at a time).
+    const BULK_ITEM_MAX_TOKENS: usize = 512;
+    const BULK_MAX_CTX: usize = 4096;
+
+    /// Multi-sequence prefill in one step: the K/V of `n_i` tokens of every item is computed
+    /// together (all FFN / projection GEMMs see `sum n_i` rows, so short concurrent prompts no
+    /// longer each pay a full weight pass) and written to the paged pool. No logits are produced.
+    /// Attention uses the split-KV decode kernel with one query row per token (`seq_len = pos + 1`
+    /// over a replicated block table, causally exact because all rows' K/V are written first).
+    fn step_paged_bulk(&mut self, parts: &[(&tllm_core::engine::ForwardItem, usize)]) -> Result<()> {
+        let cap = self.prefill_bufs.as_ref().map_or(0, |p| p[0].cap);
+        let mut start = 0usize;
+        while start < parts.len() {
+            let mut end = start;
+            let mut rows = 0usize;
+            while end < parts.len() && (end == start || rows + parts[end].1 <= cap) {
+                rows += parts[end].1;
+                end += 1;
+            }
+            self.step_paged_bulk_group(&parts[start..end])?;
+            start = end;
+        }
+        Ok(())
+    }
+
+    #[allow(non_snake_case)]
+    fn step_paged_bulk_group(&mut self, parts: &[(&tllm_core::engine::ForwardItem, usize)]) -> Result<()> {
+        let c = &self.cfg;
+        let (h, hd) = (c.hidden, c.head_dim);
+        let W = self.world;
+        let t_n: usize = parts.iter().map(|p| p.1).sum();
+        let mut btables = Vec::with_capacity(parts.len());
+        let (mut tokens, mut positions, mut seq_lens) = (Vec::new(), Vec::new(), Vec::new());
+        for (it, n) in parts {
+            let bt = self.ensure_block_table(it.seq, it.start_pos + n, &it.block_table);
+            for j in 0..*n {
+                positions.push((it.start_pos + j) as u32);
+                seq_lens.push((it.start_pos + j + 1) as u32);
+                tokens.push(it.tokens[j]);
+            }
+            btables.push(bt);
+        }
+        let max_blks = btables.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        let mut flat_bt = vec![0u32; t_n * max_blks];
+        let mut all_slots = Vec::with_capacity(t_n);
+        {
+            let p0 = &self.kv_pools.as_ref().unwrap()[0];
+            let mut r = 0usize;
+            for ((it, n), bt) in parts.iter().zip(&btables) {
+                all_slots.extend(p0.build_slots(bt, it.start_pos, *n)?);
+                for _ in 0..*n {
+                    flat_bt[r * max_blks..r * max_blks + bt.len()].copy_from_slice(bt);
+                    r += 1;
+                }
+            }
+        }
+        let c = &self.cfg;
+        let (cos_h, sin_h) = rope_neox_tables_at(&positions, hd, c.rope_base, None);
+        for gi in 0..W {
+            let pb = &mut self.prefill_bufs.as_mut().unwrap()[gi];
+            if flat_bt.len() > pb.bt_rows.len() {
+                pb.bt_rows = self.tp.streams[gi].alloc_zeros::<u32>(flat_bt.len().next_power_of_two())?;
+            }
+        }
+        let pbufs = self.prefill_bufs.as_mut().unwrap();
+        let kv_pools = self.kv_pools.as_mut().unwrap();
+        let o_cells = &self.prefill_o_cells;
+        let d_cells = &self.prefill_d_cells;
+        let events = &*self.tp.events;
+        let len = (t_n * h) as u32;
+        let barrier = std::sync::Barrier::new(W);
+        let barrier = &barrier;
+        let (nqh, nkvh, nff) = (self.nqh_sh, self.nkvh_sh, self.nff_sh);
+        let taps_ref: Option<&[Vec<usize>]> = self.dflash.as_ref().map(|d| d.taps.as_slice());
+        let pb_dis = DisjointMut::new(pbufs);
+        let db_dis = DisjointMut::new(&mut self.decode_bufs);
+        let kv_dis = DisjointMut::new(kv_pools);
+        let layers_all = &self.layers;
+        let embd_ref = &self.token_embd;
+        let ones_ref = &self.ones_hidden;
+        let (toks_ref, cos_ref, sin_ref, slots_ref, sl_ref, bt_ref) =
+            (&tokens, &cos_h, &sin_h, &all_slots, &seq_lens, &flat_bt);
+        let cfg = c;
+        self.tp.parallel_for(|gi| -> Result<()> {
+            let kernels_g = &self.tp.kernels[gi];
+            let mv_g = self.mmvq[gi].as_ref();
+            let stream_g = &self.tp.streams[gi];
+            let layers_g = &layers_all[gi];
+            let pb = unsafe { pb_dis.get(gi) };
+            let db = unsafe { db_dis.get(gi) };
+            let kv_g = unsafe { kv_dis.get(gi) };
+            Self::embed_tokens_on_gpu(
+                kernels_g,
+                stream_g,
+                Some(&mut db.pinned),
+                &embd_ref[gi],
+                &ones_ref[gi],
+                cfg,
+                toks_ref,
+                &mut pb.b,
+            )?;
+            db.pinned.upload_async(stream_g, cos_ref, &mut pb.b.cos.slice_mut(0..cos_ref.len()))?;
+            db.pinned.upload_async(stream_g, sin_ref, &mut pb.b.sin.slice_mut(0..sin_ref.len()))?;
+            db.pinned.upload_async(stream_g, slots_ref, &mut pb.slots.slice_mut(0..slots_ref.len()))?;
+            db.pinned.upload_async(stream_g, sl_ref, &mut pb.seq_lens.slice_mut(0..sl_ref.len()))?;
+            db.pinned.upload_async(stream_g, bt_ref, &mut pb.bt_rows.slice_mut(0..bt_ref.len()))?;
+            Self::dflash_capture(kernels_g, taps_ref, 0, pb.feats.as_mut(), &pb.b.x, t_n, h)?;
+            let mut pre_q8 = false;
+            for il in 0..cfg.n_layers {
+                let ctx = PhaseCtx {
+                    k: kernels_g,
+                    mv: mv_g,
+                    s: stream_g,
+                    layer: &layers_g[il],
+                    cfg,
+                    il,
+                    nqh_sh: nqh,
+                    nkvh_sh: nkvh,
+                    nff_sh: nff,
+                };
+                let o = unsafe { &mut *o_cells[gi].get() };
+                ctx.attn_paged(
+                    0,
+                    t_n,
+                    &mut pb.b,
+                    o,
+                    kv_g,
+                    &pb.slots,
+                    &pb.bt_rows,
+                    Some(&pb.seq_lens),
+                    max_blks as u32,
+                    false,
+                    pre_q8,
+                )?;
+                all_reduce_coop(
+                    gi,
+                    W,
+                    kernels_g,
+                    stream_g,
+                    events,
+                    o_cells,
+                    &mut pb.b.acc,
+                    &mut pb.b.recv,
+                    len,
+                    barrier,
+                )?;
+                let o = unsafe { &mut *o_cells[gi].get() };
+                let d = unsafe { &mut *d_cells[gi].get() };
+                ctx.ffn(t_n, &mut pb.b, o, d)?;
+                all_reduce_coop(
+                    gi,
+                    W,
+                    kernels_g,
+                    stream_g,
+                    events,
+                    d_cells,
+                    &mut pb.b.acc,
+                    &mut pb.b.recv,
+                    len,
+                    barrier,
+                )?;
+                let d = unsafe { &mut *d_cells[gi].get() };
+                pre_q8 = finish_layer_ffn(kernels_g, mv_g, layers_g, il, cfg, t_n as u32, &mut pb.b, d)?;
+                Self::dflash_capture(kernels_g, taps_ref, il + 1, pb.feats.as_mut(), &pb.b.x, t_n, h)?;
+            }
+            stream_g.synchronize()?;
+            Ok(())
+        })?;
+        if let (Some(df), Some(pbufs)) = (self.dflash.as_mut(), self.prefill_bufs.as_ref()) {
+            if let Some(feats) = pbufs[0].feats.as_ref() {
+                let mut row0 = 0usize;
+                let segs: Vec<crate::dflash::IngestSeg> = parts
+                    .iter()
+                    .map(|(it, n)| {
+                        let seg = crate::dflash::IngestSeg { seq: it.seq, pos0: it.start_pos, row0, n: *n };
+                        row0 += n;
+                        seg
+                    })
+                    .collect();
+                df.draft.ingest(feats, t_n, &segs)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Items a multi-item forward can prefill together: `(item, rows to bulk)` per eligible short
+    /// prefill item. `None` when batching does not apply (fewer than two eligible items, no
+    /// persistent prefill buffers, or `TLLM_BULK_PREFILL=0`).
+    fn plan_bulk_prefill<'a>(
+        &self,
+        items: &'a [tllm_core::engine::ForwardItem],
+    ) -> Option<Vec<(&'a tllm_core::engine::ForwardItem, usize)>> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("TLLM_BULK_PREFILL").map_or(true, |v| v != "0")) {
+            return None;
+        }
+        if self.kv_pools.is_none() || self.prefill_bufs.is_none() || items.len() < 2 {
+            return None;
+        }
+        let parts: Vec<_> = items
+            .iter()
+            .filter(|it| {
+                it.tokens.len() >= 2
+                    && it.tokens.len() <= Self::BULK_ITEM_MAX_TOKENS
+                    && it.start_pos + it.tokens.len() <= Self::BULK_MAX_CTX
+                    && it.embed_overrides.is_empty()
+            })
+            .map(|it| (it, if it.need_logits { it.tokens.len() - 1 } else { it.tokens.len() }))
+            .collect();
+        (parts.len() >= 2).then_some(parts)
+    }
+
+    /// Multi-item forward with the bulk-prefill split: all eligible short prefill items are
+    /// prefilled together (minus their last token when logits are needed), then the last tokens of
+    /// the bulked items run as one batched decode-style step (graphs, device sampling and DFlash
+    /// ingest included). Other items run through the regular per-item path.
+    fn forward_bulk_sampled(
+        &mut self,
+        items: &[tllm_core::engine::ForwardItem],
+        parts: &[(&tllm_core::engine::ForwardItem, usize)],
+        fast_greedy: &[bool],
+        sampling: &[Option<DeviceSampling>],
+    ) -> Result<Vec<StepOutput>> {
+        let t0 = std::time::Instant::now();
+        self.step_paged_bulk(parts)?;
+        let bulk_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let is_bulk = |it: &tllm_core::engine::ForwardItem| {
+            it.tokens.len() >= 2
+                && it.tokens.len() <= Self::BULK_ITEM_MAX_TOKENS
+                && it.start_pos + it.tokens.len() <= Self::BULK_MAX_CTX
+                && it.embed_overrides.is_empty()
+        };
+        let mut tails: Vec<tllm_core::engine::ForwardItem> = Vec::new();
+        let (mut tfg, mut tsp) = (Vec::new(), Vec::new());
+        let mut idx = 0usize;
+        for it in items {
+            if !it.need_logits {
+                continue;
+            }
+            let g = fast_greedy.get(idx).copied().unwrap_or(false);
+            let sp = sampling.get(idx).copied().flatten();
+            idx += 1;
+            if is_bulk(it) {
+                let n = it.tokens.len();
+                let mut t = it.clone();
+                t.tokens = vec![it.tokens[n - 1]];
+                t.start_pos = it.start_pos + n - 1;
+                tails.push(t);
+                tfg.push(g);
+                tsp.push(sp);
+            }
+        }
+        let mut tail_out = if tails.is_empty() {
+            Vec::new().into_iter()
+        } else {
+            self.forward_batched_paged_step_sampled(&tails, &tfg, &tsp)?.0.into_iter()
+        };
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        for it in items {
+            let (g, sp) = if it.need_logits {
+                let g = fast_greedy.get(idx).copied().unwrap_or(false);
+                let sp = sampling.get(idx).copied().flatten();
+                idx += 1;
+                (g, sp)
+            } else {
+                (false, None)
+            };
+            if is_bulk(it) {
+                if it.need_logits {
+                    out.push(tail_out.next().ok_or_else(|| anyhow!("bulk prefill tail output missing"))?);
+                }
+                continue;
+            }
+            let (step_out, _) = self.step_paged_item_sampled(it, g, sp)?;
+            if it.need_logits {
+                out.push(step_out.expect("need_logits step must return output"));
+            }
+        }
+        tracing::debug!(
+            items = items.len(),
+            bulk_rows = parts.iter().map(|p| p.1).sum::<usize>(),
+            bulk_ms,
+            total_ms = t0.elapsed().as_secs_f64() * 1e3,
+            "bulk prefill"
+        );
+        Ok(out)
+    }
+
     fn step_paged_item(
         &mut self,
         it: &tllm_core::engine::ForwardItem,
@@ -5513,6 +5809,9 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
         fast_greedy: &[bool],
         sampling: &[Option<DeviceSampling>],
     ) -> Result<Vec<StepOutput>> {
+        if let Some(parts) = self.plan_bulk_prefill(items) {
+            return self.forward_bulk_sampled(items, &parts, fast_greedy, sampling);
+        }
         if !(self.device_sampling() && sampling.iter().any(Option::is_some)) {
             return Ok(self.forward_step(items, fast_greedy)?.into_iter().map(StepOutput::Logits).collect());
         }
@@ -5556,6 +5855,16 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
         items: &[tllm_core::engine::ForwardItem],
         fast_greedy: &[bool],
     ) -> Result<Vec<StepLogits>> {
+        if let Some(parts) = self.plan_bulk_prefill(items) {
+            return Ok(self
+                .forward_bulk_sampled(items, &parts, fast_greedy, &[])?
+                .into_iter()
+                .map(|o| match o {
+                    StepOutput::Logits(l) => l,
+                    StepOutput::Candidates(_) => unreachable!("no sampling requested"),
+                })
+                .collect());
+        }
         let all_single_decode =
             items.len() > 1 && items.iter().all(|it| it.tokens.len() == 1 && it.start_pos > 0 && it.need_logits);
         if self.kv_pools.is_some() {
