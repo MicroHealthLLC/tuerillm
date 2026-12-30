@@ -570,7 +570,7 @@ impl GpuSampler {
         self.map_async(move |r| {
             let _ = tx.send(r);
         });
-        device.poll(wgpu::Maintain::Wait);
+        crate::profile::wait(device);
         rx.recv().context("map channel closed")?.context("mapping sample record")?;
         Ok(self.finish_read())
     }
@@ -636,7 +636,7 @@ mod tests {
             s.encode(dev, queue, &mut pass, buf, req);
         }
         s.copy_out(&mut enc);
-        queue.submit(Some(enc.finish()));
+        crate::profile::submit(queue, enc.finish());
         s.read_blocking(dev).unwrap()
     }
 

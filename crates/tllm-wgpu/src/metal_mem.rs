@@ -63,6 +63,37 @@ pub fn stats() -> Option<MetalMemStats> {
     })
 }
 
+/// Whether [`wrap_mmap_range`] can work on `device` (Metal on macOS, not disabled by `TLLM_WGPU_NO_METAL_NOCOPY`).
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn no_copy_available(_device: &wgpu::Device) -> bool {
+    false
+}
+
+/// See the macOS version; never available elsewhere.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn wrap_mmap_range(
+    _device: &wgpu::Device,
+    _ptr: *const u8,
+    _len: usize,
+    _label: &str,
+) -> Option<wgpu::Buffer> {
+    None
+}
+
+/// Whether [`wrap_mmap_range`] can work on `device` (Metal on macOS, not disabled by `TLLM_WGPU_NO_METAL_NOCOPY`).
+#[cfg(target_os = "macos")]
+pub(crate) fn no_copy_available(device: &wgpu::Device) -> bool {
+    !mac::disabled() && unsafe { device.as_hal::<wgpu::hal::api::Metal, _, _>(|d| d.is_some()) }
+}
+
+/// Wrap `[ptr, ptr + len)` (host-page aligned, `len` a page multiple, read-only file mapping) as one
+/// shared-storage `MTLBuffer` without copying or wiring it: llama.cpp `ggml_backend_metal_buffer_from_ptr`
+/// (`newBufferWithBytesNoCopy`, deallocator `nil` because the mmap outlives the buffer).
+#[cfg(target_os = "macos")]
+pub(crate) fn wrap_mmap_range(device: &wgpu::Device, ptr: *const u8, len: usize, label: &str) -> Option<wgpu::Buffer> {
+    mac::wrap_mmap_range(device, ptr, len, label)
+}
+
 /// Upload `bytes` (padded to 4) as a storage buffer: no-copy / wired on Apple Silicon, plain copy elsewhere.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn upload_weight(device: &wgpu::Device, label: &str, bytes: &[u8], _backing: Backing) -> wgpu::Buffer {
@@ -95,7 +126,7 @@ mod mac {
         })
     }
 
-    fn disabled() -> bool {
+    pub(super) fn disabled() -> bool {
         static D: OnceLock<bool> = OnceLock::new();
         *D.get_or_init(|| std::env::var_os("TLLM_WGPU_NO_METAL_NOCOPY").is_some())
     }
@@ -123,6 +154,43 @@ mod mac {
             tracing::warn!(label, len, err = %std::io::Error::last_os_error(), "metal: mlock failed; range stays pageable");
             false
         }
+    }
+
+    pub(super) fn wrap_mmap_range(
+        device: &wgpu::Device,
+        ptr: *const u8,
+        len: usize,
+        label: &str,
+    ) -> Option<wgpu::Buffer> {
+        if len == 0 || (ptr as usize) % page() != 0 || len % page() != 0 {
+            return None;
+        }
+        let raw_dev =
+            unsafe { device.as_hal::<wgpu::hal::api::Metal, _, _>(|d| d.map(|d| d.raw_device().lock().clone())) }?;
+        let raw = raw_dev.new_buffer_with_bytes_no_copy(
+            ptr as *mut c_void,
+            len as metal::NSUInteger,
+            metal::MTLResourceOptions::StorageModeShared,
+            None,
+        );
+        if raw.as_ptr().is_null() {
+            return None;
+        }
+        raw.set_label(label);
+        let hal = unsafe { wgpu::hal::metal::Device::buffer_from_raw(raw, len as u64) };
+        let buf = unsafe {
+            device.create_buffer_from_hal::<wgpu::hal::api::Metal>(
+                hal,
+                &wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: len as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )
+        };
+        NO_COPY.fetch_add(len as u64, Ordering::Relaxed);
+        Some(buf)
     }
 
     pub(super) fn try_wrap(device: &wgpu::Device, label: &str, bytes: &[u8], backing: Backing) -> Option<wgpu::Buffer> {
