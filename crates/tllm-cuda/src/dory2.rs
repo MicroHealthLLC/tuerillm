@@ -332,14 +332,21 @@ fn snap_rows() -> usize {
 /// Rows at or below which a pass runs its attention as row-expanded paged decode (graph capturable).
 const SMALL_ITEM: usize = 8;
 
+/// NVFP4 matrices stay in their 4.5-bit storage (exact; generic GEMV, ~2.5x slower decode than Q8_0).
+/// `TLLM_D2_NVFP4_Q8=1` expands them to Q8_0 on load instead (fast int8 kernels, but one Q8 scale per 32
+/// elements loses precision where the two 16-element NVFP4 scales differ a lot).
+fn nvfp4_native() -> bool {
+    !std::env::var("TLLM_D2_NVFP4_Q8").is_ok_and(|v| v != "0")
+}
+
 fn prof_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("TLLM_D2_PROF").is_ok_and(|v| v != "0"))
 }
 
-type ProfState = (Option<std::time::Instant>, std::collections::BTreeMap<&'static str, (f64, u32)>, u32);
+type ProfState = (Option<std::time::Instant>, std::collections::BTreeMap<&'static str, (f64, u32)>, u32, bool);
 thread_local! {
-    static PROF: RefCell<ProfState> = const { RefCell::new((None, std::collections::BTreeMap::new(), 0)) };
+    static PROF: RefCell<ProfState> = const { RefCell::new((None, std::collections::BTreeMap::new(), 0, false)) };
 }
 
 fn dory_graph_enabled() -> bool {
@@ -501,7 +508,7 @@ fn load_proj(s: &Arc<CudaStream>, src: &Src, names: &[String]) -> Result<Proj> {
     for n in names {
         let raw = src.raw2d(n).with_context(|| format!("tensor {n}"))?;
         let sc = tensor_scale(src, n)?;
-        let native = matches!(raw.ty, GgmlType::NVFP4) || !raw.n_in.is_multiple_of(32);
+        let native = (matches!(raw.ty, GgmlType::NVFP4) && nvfp4_native()) || !raw.n_in.is_multiple_of(32);
         let same = groups.last().is_some_and(|(g, gs, gn)| {
             *gs == sc && *gn == native && g[0].n_in == raw.n_in && (!native || g[0].ty == raw.ty)
         });
@@ -1057,7 +1064,7 @@ impl Dory2Backend {
 
     /// `TLLM_D2_PROF=1`: attribute the time since the previous tick (device-synchronized) to `label`.
     fn tick(&self, label: &'static str) {
-        if !prof_on() {
+        if !prof_on() || !PROF.with(|p| p.borrow().3) {
             return;
         }
         let _ = self.s.synchronize();
@@ -1073,8 +1080,16 @@ impl Dory2Backend {
         });
     }
 
+    /// Profile only forwards of at least 256 rows (`TLLM_D2_PROF=1`) or every forward (`TLLM_D2_PROF=2`).
+    fn prof_begin(&self, m: usize) {
+        if prof_on() {
+            let all = std::env::var("TLLM_D2_PROF").is_ok_and(|v| v == "2");
+            PROF.with(|p| p.borrow_mut().3 = all || m >= 256);
+        }
+    }
+
     fn prof_report(&self, m: usize) {
-        if !prof_on() {
+        if !prof_on() || !PROF.with(|p| p.borrow().3) {
             return;
         }
         PROF.with(|p| {
@@ -1658,6 +1673,7 @@ impl Dory2Backend {
     ) -> Result<Vec<Vec<StepLogits>>> {
         let c = &self.cfg;
         let m: usize = items.iter().map(|it| it.tokens.len()).sum();
+        self.prof_begin(m);
         let n_items = items.len();
         let cap = if draft { self.draft_loops } else { c.num_loops };
         let v = Var { cap, k, draft };
