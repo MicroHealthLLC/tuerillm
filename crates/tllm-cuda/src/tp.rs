@@ -1098,7 +1098,9 @@ impl P2pRingShm {
         let enabled = match setting {
             "0" | "off" | "false" => false,
             "1" | "on" | "true" => true,
-            _ => w > 4,
+            // `w == 2` (single PCIe P2P pair): measured live 2026-12-29 on 2x A6000 Ripple-65B, the Q8 SM-push
+            // ring cut prefill all-reduce time 550 -> 350 ms per 4096-token chunk vs the pinned host ring.
+            _ => w > 4 || w == 2,
         };
         if !enabled || w <= 1 || w > 8 {
             return None;

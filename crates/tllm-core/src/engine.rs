@@ -203,6 +203,11 @@ pub trait Backend: Send {
     fn batched_verify(&self) -> bool {
         false
     }
+    /// Backend-measured cap on the decode batch that still runs speculative rounds (`None` = no
+    /// opinion; the engine's `spec_max_batch` applies). The effective cap is the smaller of both.
+    fn spec_max_batch_hint(&self) -> Option<usize> {
+        None
+    }
     /// True when [`Backend::forward_step`] accepts decode rows and prefill chunks in ONE call and
     /// runs them in one forward pass (vLLM V1 mixed batches: every step is a flat token batch).
     /// The engine then issues one `forward_step` per step instead of a decode pass followed by a
@@ -841,6 +846,10 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                 (None, backend)
             };
             let backend_batched_verify = max_spec_cfg > 0 && backend.batched_verify();
+            let spec_max_batch = match (std::env::var("TLLM_SPEC_MAX_BATCH").is_ok(), backend.spec_max_batch_hint()) {
+                (false, Some(h)) => spec_max_batch.min(h),
+                _ => spec_max_batch,
+            };
             let backend_mixed = backend.mixed_batch();
             let backend_device_sampling = backend.device_sampling();
             tracing::info!(
