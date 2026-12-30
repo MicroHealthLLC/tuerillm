@@ -571,19 +571,29 @@ pub unsafe extern "ptx-kernel" fn ink_mix_score_f32(
     let nv = h / 4;
     let mut ss = 0.0f32;
     let mut dots = [0.0f32; 4];
-    let mut j = t;
-    while j < nv {
-        let v = *row.add(j as usize);
-        ss += v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
-        let mut q = 0u32;
-        while q < 4 {
-            if q < n_q {
+    if n_q == 1 {
+        let q0 = query as *const [f32; 4];
+        let mut j = t;
+        while j < nv {
+            let v = *row.add(j as usize);
+            let w = *q0.add(j as usize);
+            ss += v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+            dots[0] += v[0] * w[0] + v[1] * w[1] + v[2] * w[2] + v[3] * w[3];
+            j += 128;
+        }
+    } else {
+        let mut j = t;
+        while j < nv {
+            let v = *row.add(j as usize);
+            ss += v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+            let mut q = 0u32;
+            while q < n_q {
                 let w = *(query.add((q * h) as usize) as *const [f32; 4]).add(j as usize);
                 dots[q as usize] += v[0] * w[0] + v[1] * w[1] + v[2] * w[2] + v[3] * w[3];
+                q += 1;
             }
-            q += 1;
+            j += 128;
         }
-        j += 128;
     }
     ss = warp_sum(ss);
     let mut q = 0u32;
@@ -624,8 +634,9 @@ pub unsafe extern "ptx-kernel" fn ink_mix_score_f32(
 }
 
 /// Split depth mix, stage 2: softmax over the states of `(token, q)` (warp 0, results in shared memory),
-/// then `out[q][r][j] = sum_s w_s * state_s[r][j]` with `w_s = softmax_s * inv_rms_s`.
-/// Launch: grid `(ceil(h / 256), m, n_q)`, block 256.
+/// then `out[q][r][j] = sum_s w_s * state_s[r][j]` with `w_s = softmax_s * inv_rms_s` using `float4` loads
+/// and cached row pointers in shared memory.
+/// Launch: grid `(ceil((h / 4) / 256), m, n_q)`, block 256, `h % 4 == 0`, `n_states <= 512`.
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn ink_mix_apply_f32(
     scratch: *const f32,
@@ -640,13 +651,23 @@ pub unsafe extern "ptx-kernel" fn ink_mix_apply_f32(
     let q = _block_idx_z() as u32;
     let t = _thread_idx_x() as u32;
     let n_states = n_blocks + 1;
-    let sm: *mut f32;
+    let sm_bytes: u64;
     core::arch::asm!(
-        ".shared .align 8 .b8 ink_mixa_smem[2048];",
+        ".shared .align 16 .b8 ink_mixa_smem[6144];",
         "cvta.shared.u64 {0}, ink_mixa_smem;",
-        out(reg64) sm,
+        out(reg64) sm_bytes,
     );
+    let sm = sm_bytes as *mut f32;
+    let rp = (sm_bytes + 2048) as *mut u64;
     let base = scratch.add((r * (n_q + 1) * n_states) as usize);
+    let row_off = (r * h) as usize;
+    let mut k = t;
+    while k < n_states {
+        let p =
+            if k < n_blocks { (*ptrs.add((n_q + k) as usize) as *const f32).add(row_off) } else { cur.add(row_off) };
+        *rp.add(k as usize) = p as u64;
+        k += 256;
+    }
     if t < 32 {
         let lane = t;
         let mut mx = f32::NEG_INFINITY;
@@ -683,20 +704,25 @@ pub unsafe extern "ptx-kernel" fn ink_mix_apply_f32(
         }
     }
     _syncthreads();
+    let nv = h / 4;
     let j = jb * 256 + t;
-    if j < h {
-        let mut acc = 0.0f32;
+    if j < nv {
+        let mut a0 = 0.0f32;
+        let mut a1 = 0.0f32;
+        let mut a2 = 0.0f32;
+        let mut a3 = 0.0f32;
         let mut k = 0u32;
         while k < n_states {
-            let row = if k < n_blocks {
-                (*ptrs.add((n_q + k) as usize) as *const f32).add((r * h) as usize)
-            } else {
-                cur.add((r * h) as usize)
-            };
-            acc += *sm.add(k as usize) * *row.add(j as usize);
+            let w = *sm.add(k as usize);
+            let v = *((*rp.add(k as usize) as *const [f32; 4]).add(j as usize));
+            a0 += w * v[0];
+            a1 += w * v[1];
+            a2 += w * v[2];
+            a3 += w * v[3];
             k += 1;
         }
-        *(*ptrs.add(q as usize) as *mut f32).add((r * h + j) as usize) = acc;
+        let out_p = ((*ptrs.add(q as usize) as *mut f32).add(row_off) as *mut [f32; 4]).add(j as usize);
+        *out_p = [a0, a1, a2, a3];
     }
 }
 

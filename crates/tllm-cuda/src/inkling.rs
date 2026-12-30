@@ -410,7 +410,8 @@ impl InkKernels {
             unsafe { lb.launch(cfg) }?;
             let mut lb = self.s.launch_builder(&self.mix_apply);
             lb.arg(&*sc).arg(tab).arg(&n_q).arg(&n_blocks).arg(cur).arg(&h);
-            let cfg = LaunchConfig { grid_dim: (h.div_ceil(256), m, n_q), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let cfg =
+                LaunchConfig { grid_dim: ((h / 4).div_ceil(256), m, n_q), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             unsafe { lb.launch(cfg) }?;
             return Ok(());
         }
@@ -822,6 +823,25 @@ impl InkKernels {
             && h % 64 == 0
             && n_ff % 64 == 0
             && n_exp <= 1024
+    }
+
+    /// Whether the device-routed grouped dp4a MoE kernels cover a non-NVFP4 prefill layer (`Q5_K`/`Q8_0`),
+    /// eliminating the host-sync + CPU `BTreeMap` fallback.
+    fn grouped_pf_types_ok(gate_up: &ExpertSet, down: &ExpertSet, h: usize, n_ff: usize, n_exp: usize) -> bool {
+        let shape_ok = |ex: &ExpertSet, n_in: usize| match ex.ty() {
+            GgmlType::NVFP4 => n_in % 64 == 0,
+            GgmlType::Q8_0 => n_in % 32 == 0,
+            GgmlType::Q5K => n_in % 256 == 0,
+            _ => false,
+        };
+        n_exp <= 1024
+            && gate_up.w.len() <= 1024
+            && down.w.len() <= 1024
+            && shape_ok(gate_up, h)
+            && shape_ok(down, n_ff)
+            && !std::env::var("TLLM_INK_NO_DP4A").is_ok_and(|v| v == "1")
+            && !std::env::var("TLLM_INK_NO_GROUP").is_ok_and(|v| v == "1")
+            && !std::env::var("TLLM_INK_PF_GROUP").is_ok_and(|v| v == "0")
     }
 
     /// Grouped prefill MoE: align -> tiles -> up GEMM + SiTU -> down GEMM (accumulates into zeroed `out`).
@@ -1969,6 +1989,103 @@ impl InklingBackend {
                 self.cfg.situ_linear_beta,
             )?;
             self.lap(b, "c5 moe prefill");
+            return Ok(out);
+        }
+        if m > DEC_ROWS && self.device_moe && InkKernels::grouped_pf_types_ok(&l.gate_up, &l.down, h, n_ff, n_exp) {
+            const GRP_CHUNK: usize = 512;
+            let top_k = l.top_k;
+            let cm = m.min(GRP_CHUNK);
+            let pairs_cap = cm * top_k;
+            if self.moe_ids.borrow().len() < pairs_cap {
+                *self.moe_ids.borrow_mut() = self.s.alloc_zeros(pairs_cap)?;
+                *self.moe_wts.borrow_mut() = self.s.alloc_zeros(pairs_cap)?;
+            }
+            if self.moe_mid.borrow().len() < pairs_cap * n_ff {
+                *self.moe_mid.borrow_mut() = self.s.alloc_zeros(pairs_cap * n_ff)?;
+            }
+            if self.ik.qx.borrow().0.len() < cm * h || self.ik.qm.borrow().0.len() < pairs_cap * n_ff {
+                self.ik.reserve_q(cm * h, pairs_cap * n_ff)?;
+            }
+            if self.ik.gs.borrow().cap_pairs < pairs_cap {
+                self.ik.reserve_g(pairs_cap, h)?;
+            }
+            let mut out = self.buf(h)?;
+            let (mut ids, mut wts, mut mid) =
+                (self.moe_ids.borrow_mut(), self.moe_wts.borrow_mut(), self.moe_mid.borrow_mut());
+            if m <= GRP_CHUNK {
+                self.ik.route(
+                    &mut ids,
+                    &mut wts,
+                    &logits,
+                    l.router_bias_dev.as_ref(),
+                    m as u32,
+                    n_exp as u32,
+                    top_k as u32,
+                    self.cfg.weights_scale,
+                )?;
+                self.give(logits);
+                self.ik.moe_up(
+                    &mut mid,
+                    ffn_normed,
+                    &ids,
+                    &l.gate_up,
+                    (m * top_k) as u32,
+                    h as u32,
+                    n_ff as u32,
+                    top_k as u32,
+                    self.cfg.situ_beta,
+                    self.cfg.situ_linear_beta,
+                )?;
+                self.ik.moe_down(&mut out, &mid, &ids, &wts, &l.down, m as u32, n_ff as u32, h as u32, top_k as u32)?;
+            } else {
+                let mut l_sub = self.s.alloc_zeros::<f32>(cm * n_exp)?;
+                let mut x_sub = self.s.alloc_zeros::<f32>(cm * h)?;
+                let mut o_sub = self.s.alloc_zeros::<f32>(cm * h)?;
+                let mut r0 = 0usize;
+                while r0 < m {
+                    let r1 = (r0 + cm).min(m);
+                    let n = r1 - r0;
+                    self.s.memcpy_dtod(&logits.slice(r0 * n_exp..r1 * n_exp), &mut l_sub.slice_mut(0..n * n_exp))?;
+                    self.s.memcpy_dtod(&ffn_normed.slice(r0 * h..r1 * h), &mut x_sub.slice_mut(0..n * h))?;
+                    self.ik.route(
+                        &mut ids,
+                        &mut wts,
+                        &l_sub,
+                        l.router_bias_dev.as_ref(),
+                        n as u32,
+                        n_exp as u32,
+                        top_k as u32,
+                        self.cfg.weights_scale,
+                    )?;
+                    self.ik.moe_up(
+                        &mut mid,
+                        &x_sub,
+                        &ids,
+                        &l.gate_up,
+                        (n * top_k) as u32,
+                        h as u32,
+                        n_ff as u32,
+                        top_k as u32,
+                        self.cfg.situ_beta,
+                        self.cfg.situ_linear_beta,
+                    )?;
+                    self.ik.moe_down(
+                        &mut o_sub,
+                        &mid,
+                        &ids,
+                        &wts,
+                        &l.down,
+                        n as u32,
+                        n_ff as u32,
+                        h as u32,
+                        top_k as u32,
+                    )?;
+                    self.s.memcpy_dtod(&o_sub.slice(0..n * h), &mut out.slice_mut(r0 * h..r1 * h))?;
+                    r0 = r1;
+                }
+                self.give(logits);
+            }
+            self.lap(b, "c5 moe pf grouped");
             return Ok(out);
         }
         let mut host = vec![0.0f32; m * n_exp];
