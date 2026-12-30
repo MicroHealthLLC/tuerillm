@@ -86,6 +86,7 @@ pub const COMMANDS: &[Command] = &[
     cli("config", "", "Every setting, its value and where it came from", &["config", "list"]),
     b("mode", "[desktop|server]", "Switch between Desktop and Server Mode"),
     g("setup", "The setup wizard"),
+    g("uninstall", "Remove TueriLLM completely: programs, settings, logs and models (asks first)"),
     g("engine", "Engine and speculative decoding tuning"),
     g("security", "API keys and SHA-256 key policies"),
     g("tls", "HTTPS / TLS certificates"),

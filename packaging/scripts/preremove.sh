@@ -10,5 +10,6 @@ case "${1:-}" in
             systemctl disable tuerillm.service >/dev/null 2>&1 || true
             systemctl daemon-reload >/dev/null 2>&1 || true
         fi
+        echo "TueriLLM: per-user settings and models (~/.tuerillm, ~/.config/tuerillm) are kept. For a complete removal run 'tuerillm uninstall --yes' as each user BEFORE removing the package." >&2
         ;;
 esac

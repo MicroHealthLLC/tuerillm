@@ -11,6 +11,7 @@ mod ops_cli;
 mod screen;
 mod tls;
 mod tui;
+mod uninstall;
 mod update;
 
 #[cfg(all(feature = "cuda", not(target_os = "macos")))]
@@ -190,6 +191,7 @@ Getting started:
   tuerillm stop                       Stop the local server (unloads the model; `--port N`, `--all`)
   tuerillm update                     Update to the latest GitHub release (`--check` to only check)
   tuerillm install                    Add `tuerillm` and its short name `tllm` to your PATH
+  tuerillm uninstall                  Remove TueriLLM completely (`--yes`, `--keep-models`, `--dry-run`)
 
 Every config key is also an environment variable: server.port -> TLLM_SERVER_PORT.
 Run `tuerillm config keys` to list them all, `tuerillm <command> --help` for details.";
@@ -286,8 +288,8 @@ enum Cmd {
     Update(update::UpdateArgs),
     /// Register this copy as the `tuerillm` and `tllm` commands (user bin folder + PATH)
     Install(install::InstallArgs),
-    /// Undo `tuerillm install`: remove the copy, `tllm` and the PATH entries
-    Uninstall,
+    /// Remove TueriLLM completely: programs, PATH entries, settings, logs and models (asks first; `--yes`, `--keep-models`, `--dry-run`)
+    Uninstall(uninstall::UninstallArgs),
     /// Print shell completions (bash, zsh, fish, powershell, elvish)
     Completions { shell: clap_complete::Shell },
 }
@@ -736,7 +738,7 @@ fn main() -> Result<()> {
             | Some(Cmd::Top(_))
             | Some(Cmd::Update(_))
             | Some(Cmd::Install(_))
-            | Some(Cmd::Uninstall)
+            | Some(Cmd::Uninstall(_))
             | Some(Cmd::Completions { .. }) => None,
             _ => update::spawn_background_check(),
         };
@@ -813,7 +815,7 @@ fn main() -> Result<()> {
             Some(Cmd::Stop(a)) => ops_cli::stop(cfg_path.as_deref(), a).await,
             Some(Cmd::Update(a)) => update::run(a).await,
             Some(Cmd::Install(a)) => install::run_install(a),
-            Some(Cmd::Uninstall) => install::run_uninstall(),
+            Some(Cmd::Uninstall(a)) => uninstall::run(a),
             Some(Cmd::Completions { shell }) => {
                 clap_complete::generate(shell, &mut Cli::command(), "tuerillm", &mut std::io::stdout());
                 Ok(())

@@ -975,6 +975,13 @@ impl Session {
             "manage" => crate::tui::manage_local_models(&mut c, &cfg_path).await,
             "autotune" => crate::tui::interactive_autotune(&mut c, &cfg_path),
             "setup" => crate::wizard::run(explicit.as_deref()).await,
+            "uninstall" => {
+                crate::uninstall::run_interactive(crate::uninstall::UninstallArgs::default()).map(|removed| {
+                    if removed {
+                        self.quit = true;
+                    }
+                })
+            }
             "engine" => crate::tui::interactive_engine_flags(&mut c, &cfg_path),
             "security" => crate::tui::manage_security(&mut c, &cfg_path),
             "tls" => crate::tui::manage_tls(&mut c, &cfg_path),

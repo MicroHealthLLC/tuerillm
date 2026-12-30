@@ -166,7 +166,7 @@ The installer downloads the standalone binary for your OS and CPU, checks it aga
 - **Linux and macOS:** copies it to `~/.local/bin` (`/usr/local/bin` as root), links `tllm`, and adds a marked block to `~/.bashrc`, `~/.zshrc`, `~/.profile` and fish.
 - **Windows:** copies it to `%LOCALAPPDATA%\Programs\TueriLLM\bin`, writes `tllm.cmd` next to it, and adds that folder to your user Path.
 
-Downloaded the app, AppImage, zip or tarball instead? TueriLLM registers itself the same way the first time you open its TUI. You can also run `tuerillm install` yourself. `tuerillm uninstall` undoes either one. The `.deb`, `.rpm` and macOS `.pkg` install `tuerillm` and `tllm` system-wide.
+Downloaded the app, AppImage, zip or tarball instead? TueriLLM registers itself the same way the first time you open its TUI. You can also run `tuerillm install` yourself. `tuerillm uninstall` removes it again (see [Uninstall](#uninstall)). The `.deb`, `.rpm` and macOS `.pkg` install `tuerillm` and `tllm` system-wide.
 
 **Linux (Debian / Ubuntu `.deb` or RHEL / Fedora `.rpm`):**
 ```bash
@@ -204,8 +204,9 @@ tar -xzf tuerillm-*-macos-universal.tar.gz
 sudo install -m 0755 tuerillm-*-macos-universal/tuerillm /usr/local/bin/tuerillm
 ```
 
-Uninstall a pkg install with `sudo /usr/local/tuerillm/uninstall.sh` (models and settings in your
-home directory are kept).
+Uninstall with `tuerillm uninstall`, or double-click `Uninstall TueriLLM.command` (in the disk image
+and in `/usr/local/tuerillm`); see [Uninstall](#uninstall). Dragging `TueriLLM.app` to the Trash alone
+cannot run code and leaves everything else behind.
 
 > **Unsigned builds:** release artifacts are notarized with an Apple Developer ID only when the
 > signing secrets are configured for the release workflow; until then they are ad-hoc signed and
@@ -254,6 +255,46 @@ tuerillm serve --mode desktop qwen4-35b-a3b
 tuerillm plan unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --simulate 2xL40S
 ```
 
+## Uninstall
+
+`tuerillm uninstall` (or `tllm uninstall`, or Help > Uninstall TueriLLM in the TUI) removes TueriLLM
+completely, whichever way it was installed. It stops any running TueriLLM server of yours, lists every
+item with its size, and asks once before deleting anything.
+
+| Option | Effect |
+|---|---|
+| `--yes` | Do not ask. Without it, a non-interactive run only prints the list and exits with an error. |
+| `--keep-models` | Keep downloaded models; remove everything else. |
+| `--dry-run` | Only list what would be removed. |
+
+What it removes: the `tuerillm` and `tllm` commands (every copy on PATH), the PATH block in your shell
+rc files, shell completions, desktop entries, icons and app bundles, settings (`~/.config/tuerillm`,
+including generated TLS certificates), the data folder `~/.tuerillm` (logs, desktop session and JWT
+secret, update-check cache) and downloaded models (including a custom `hub.cache_dir`; there only
+TueriLLM's own model folders), and on Windows the install folder, the user Path entry, shortcuts and
+the Apps & features entry. TueriLLM does not use `~/.cache/huggingface`, so that is never touched. Only
+paths named for TueriLLM are ever deleted; anything else is refused.
+
+Per install kind:
+
+- **`tuerillm install`, zip, tarball, AppImage:** user files are removed directly. The AppImage file and
+  its menu entry and icon are removed too.
+- **macOS `.pkg` / `.app`:** `/usr/local/tuerillm`, the `/usr/local/bin` links, `/Applications/TueriLLM.app`
+  (and `~/Applications`) and the installer receipt are removed through `sudo` (it shows the command and
+  asks for your password itself). Without the CLI, run `Uninstall TueriLLM.command` or
+  `sudo /usr/local/tuerillm/uninstall.sh [--yes] [--keep-models] [--dry-run]`. Dragging the app to the
+  Trash does not run any code, so it leaves the commands, settings and models behind.
+- **Linux `.deb` / `.rpm`:** the package is removed with `apt-get purge` (`remove` with `--keep-models`)
+  or `dnf remove`, again through `sudo`. Package scripts never delete files in home folders (Debian policy), so run
+  `tuerillm uninstall --yes` as each user before, or instead of, `apt remove`; `apt remove` prints a
+  reminder. `apt purge` also removes `/var/lib/tuerillm` and the `tuerillm` service account.
+- **Windows:** removes the install folder (the running `tuerillm.exe` is deleted just after it exits),
+  the user Path entry, Start menu and desktop shortcuts and `%APPDATA%` / `%LOCALAPPDATA%` data. The
+  release ships a zip and a standalone exe (no installer); the zip contains `Uninstall TueriLLM.cmd`, and
+  `tuerillm install` adds an Apps & features entry that runs `tuerillm uninstall`.
+
+When it finishes, open a new terminal, or run `hash -r`, if your current shell still remembers `tuerillm`.
+
 ---
 
 ## CLI Reference
@@ -262,7 +303,8 @@ tuerillm plan unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --simulate 2xL40S
 tuerillm                               full-screen TUI: menu bar, chat & command output (or `tuerillm ui`)
 tuerillm classic                       the classic step-by-step menu Control Center
 tuerillm update [--check] [--json] [-y]  update to the latest GitHub release (sha256-verified, in place)
-tuerillm install | uninstall           add / remove `tuerillm` and the short name `tllm` on your PATH
+tuerillm install                       add `tuerillm` and the short name `tllm` to your PATH
+tuerillm uninstall [--yes] [--keep-models] [--dry-run]   remove TueriLLM completely
 tuerillm desktop [hardware|models]     Desktop Mode TUI, hardware/RAM/VRAM/storage probe, and curated catalog
 tuerillm serve [MODEL] [--mode server|desktop] [--autotune] [--tp N] [--dp N] [--gpu-memory-utilization F]
                        [--max-model-len N] [--kv-cache-dtype fp8] [--loops 1-4] [--isq q4_k] [--mcp-api-key KEY] [--tls-self-signed]
