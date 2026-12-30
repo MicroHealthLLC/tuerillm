@@ -409,6 +409,8 @@ struct SeqCtx {
     /// Async scheduling: the in-flight output is the last one (length budget or KV exhausted).
     finish_pending: bool,
     sample_params: Arc<SamplingParams>,
+    /// `set_seq_loops` was sent for the current admission (reset on preemption: the backend released the sequence).
+    loops_sent: bool,
 }
 
 /// A pipelined step submitted to the GPU worker whose outputs are not yet processed.
@@ -914,6 +916,7 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                                 prompt: req.prompt.clone(),
                                 max_new_tokens: max_new,
                                 prefix_cache_limit: prefix_limit,
+                                prefix_key: crate::kv::prefix_key(req.params.loops),
                             });
                             let seed = req
                                 .params
@@ -936,6 +939,7 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                                     rng_in_worker: false,
                                     finish_pending: false,
                                     sample_params,
+                                    loops_sent: false,
                                 },
                             );
                         }
@@ -997,6 +1001,7 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                         // The worker dropped its RNG with the release; the engine copy takes over.
                         if let Some(c) = seqs.get_mut(&ev) {
                             c.rng_in_worker = false;
+                            c.loops_sent = false;
                         }
                     }
                     st.preemptions.fetch_add(step.preempted.len() as u64, Ordering::Relaxed);
@@ -1042,7 +1047,9 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                     }
                     for ch in &step.prefill {
                         let c = seqs.get_mut(&ch.seq).unwrap();
-                        if ch.start == 0 {
+                        // The first chunk of an admission may start past 0 on a prefix-cache hit.
+                        if ch.start == 0 || !c.loops_sent {
+                            c.loops_sent = true;
                             if let Some(l) = c.req.params.loops {
                                 backend.set_seq_loops(ch.seq, l);
                             }
@@ -1121,6 +1128,9 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                 let step = sched.schedule();
                 for &ev in &step.preempted {
                     backend.release(ev);
+                    if let Some(c) = seqs.get_mut(&ev) {
+                        c.loops_sent = false;
+                    }
                 }
                 st.preemptions.fetch_add(step.preempted.len() as u64, Ordering::Relaxed);
                 if step.is_empty() {
@@ -1173,7 +1183,9 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                 let mut prefill_sampling: Vec<Option<DeviceSampling>> = Vec::with_capacity(step.prefill.len());
                 for ch in &step.prefill {
                     let c = seqs.get_mut(&ch.seq).unwrap();
-                    if ch.start == 0 {
+                    // The first chunk of an admission may start past 0 on a prefix-cache hit.
+                    if ch.start == 0 || !c.loops_sent {
+                        c.loops_sent = true;
                         if let Some(l) = c.req.params.loops {
                             backend.set_seq_loops(ch.seq, l);
                         }
@@ -2171,6 +2183,107 @@ mod tests {
                 "async={async_scheduling}: expected multi-seq propose_draft_batch call, got max B={}",
                 max_b.load(Ordering::Relaxed)
             );
+        }
+    }
+
+    /// Records the loop count each sequence was given and the K in force on every forward.
+    struct LoopSpy {
+        inner: MockBackend,
+        loops: HashMap<SeqId, u32>,
+        log: Arc<std::sync::Mutex<Vec<(SeqId, Option<u32>, usize)>>>,
+    }
+    impl Backend for LoopSpy {
+        fn info(&self) -> BackendInfo {
+            self.inner.info()
+        }
+        fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+            let mut log = self.log.lock().unwrap();
+            for i in items {
+                log.push((i.seq, self.loops.get(&i.seq).copied(), i.start_pos));
+            }
+            drop(log);
+            self.inner.forward(items)
+        }
+        fn embed(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+            self.inner.embed(inputs)
+        }
+        fn set_seq_loops(&mut self, seq: SeqId, loops: u32) {
+            self.loops.insert(seq, loops);
+        }
+        fn release(&mut self, seq: SeqId) {
+            self.loops.remove(&seq);
+        }
+    }
+
+    fn loop_req(prompt: Vec<u32>, loops: Option<u32>) -> GenRequest {
+        GenRequest {
+            tenant: "a".into(),
+            prompt,
+            params: SamplingParams { temperature: 0.0, loops, ..Default::default() },
+            max_tokens: 6,
+            stop_token_ids: vec![],
+            grammar: None,
+            vocab_pieces: None,
+            special_mask: None,
+            embed_overrides: vec![],
+        }
+    }
+
+    async fn drain(mut rx: mpsc::UnboundedReceiver<GenEvent>) {
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                GenEvent::Done { .. } => break,
+                GenEvent::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn per_sequence_loop_count_reaches_backend_and_prefix_cache_is_per_k() {
+        for async_scheduling in [false, true] {
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let h = spawn(
+                Box::new(LoopSpy { inner: MockBackend::new(1000), loops: HashMap::new(), log: log.clone() }),
+                EngineOptions {
+                    max_batch_tokens: 128,
+                    max_seqs: 8,
+                    prefix_cache: true,
+                    async_scheduling,
+                    ..Default::default()
+                },
+                "loop-spy",
+            );
+            let p: Vec<u32> = (0..40).collect();
+            // Sequential: K=4 (cold), K=4 (prefix hit), K=1 (same tokens: must NOT hit), K=1 (hit).
+            let order = [4u32, 4, 1, 1];
+            for &k in &order {
+                drain(h.generate(loop_req(p.clone(), Some(k)))).await;
+            }
+            // Concurrent mixed K on different prompts: decode batches mix K.
+            let rxs: Vec<_> = [1u32, 2, 3, 4]
+                .iter()
+                .map(|&k| h.generate(loop_req((0..20).map(|x| x + 100 * k).collect(), Some(k))))
+                .collect();
+            for rx in rxs {
+                drain(rx).await;
+            }
+            let log = log.lock().unwrap().clone();
+            let mut ids: Vec<SeqId> = log.iter().map(|e| e.0).collect();
+            ids.sort();
+            ids.dedup();
+            assert_eq!(ids.len(), 8, "async={async_scheduling}");
+            let expect = [4u32, 4, 1, 1, 1, 2, 3, 4];
+            for (id, k) in ids.iter().zip(expect) {
+                for e in log.iter().filter(|e| e.0 == *id) {
+                    assert_eq!(e.1, Some(k), "async={async_scheduling} seq {id} forwarded with wrong K");
+                }
+            }
+            let first_start = |id: SeqId| log.iter().find(|e| e.0 == id).unwrap().2;
+            assert_eq!(first_start(ids[0]), 0);
+            assert!(first_start(ids[1]) > 0, "async={async_scheduling}: same-K prefix should hit");
+            assert_eq!(first_start(ids[2]), 0, "async={async_scheduling}: K=1 must not reuse K=4 prefix");
+            assert!(first_start(ids[3]) > 0, "async={async_scheduling}: K=1 prefix should hit after K=1 run");
         }
     }
 

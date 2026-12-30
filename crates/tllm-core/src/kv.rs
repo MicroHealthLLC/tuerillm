@@ -34,6 +34,8 @@ struct SeqState {
     tokens: Vec<u32>,
     /// Hash of the last full block (chain head).
     last_hash: u64,
+    /// Hash-chain seed: identical tokens under a different seed (loop count) never share blocks.
+    seed: u64,
     hashed_blocks: usize,
     /// Maximum token index eligible for content-addressed prefix caching (`None` = all full blocks).
     prefix_cache_limit: Option<usize>,
@@ -60,6 +62,12 @@ pub struct KvStats {
 }
 
 const SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// Prefix-cache partition key for a request's recurrent loop count: KV computed at K loops is
+/// never reused at another K. `None`/`0` (no looped model) keeps the historical key 0.
+pub fn prefix_key(loops: Option<u32>) -> u64 {
+    loops.filter(|&k| k > 0).map_or(0, |k| (k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
 
 fn hash_block(prev: u64, tokens: &[u32]) -> u64 {
     // FNV-1a over (prev, tokens): fast, deterministic across restarts.
@@ -110,12 +118,17 @@ impl BlockManager {
     /// Count how many leading tokens of `tokens` match existing hashed blocks in the prefix cache
     /// without mutating LRU order or reference counts (used by SGLang-style `lpm` scheduling).
     pub fn cached_prefix_len(&self, tokens: &[u32], limit: Option<usize>) -> usize {
+        self.cached_prefix_len_keyed(tokens, limit, 0)
+    }
+
+    /// [`Self::cached_prefix_len`] within the cache partition `key` (see [`prefix_key`]).
+    pub fn cached_prefix_len_keyed(&self, tokens: &[u32], limit: Option<usize>, key: u64) -> usize {
         if !self.prefix_cache {
             return 0;
         }
         let max_toks = limit.map_or(tokens.len(), |l| l.min(tokens.len()));
         let full_blocks = max_toks / self.block_size;
-        let mut h = 0u64;
+        let mut h = key;
         let mut matched = 0usize;
         for bi in 0..full_blocks {
             let chunk = &tokens[bi * self.block_size..(bi + 1) * self.block_size];
@@ -176,9 +189,21 @@ impl BlockManager {
         prompt: &[u32],
         prefix_cache_limit: Option<usize>,
     ) -> Result<usize, KvError> {
+        self.allocate_keyed(seq, prompt, prefix_cache_limit, 0)
+    }
+
+    /// [`Self::allocate`] within the cache partition `key` (see [`prefix_key`]): only blocks
+    /// sealed under the same key are reused.
+    pub fn allocate_keyed(
+        &mut self,
+        seq: SeqId,
+        prompt: &[u32],
+        prefix_cache_limit: Option<usize>,
+        key: u64,
+    ) -> Result<usize, KvError> {
         let bs = self.block_size;
         let mut blocks = vec![];
-        let mut prev = 0u64;
+        let mut prev = key;
         let mut cached_tokens = 0;
         let mut hashed = 0;
         if self.prefix_cache {
@@ -214,8 +239,14 @@ impl BlockManager {
             self.blocks[b as usize].refs = 1;
             blocks.push(b);
         }
-        let mut st =
-            SeqState { blocks, tokens: prompt.to_vec(), last_hash: prev, hashed_blocks: hashed, prefix_cache_limit };
+        let mut st = SeqState {
+            blocks,
+            tokens: prompt.to_vec(),
+            last_hash: prev,
+            seed: key,
+            hashed_blocks: hashed,
+            prefix_cache_limit,
+        };
         self.seal_full_blocks(&mut st);
         self.seqs.insert(seq, st);
         Ok(cached_tokens)
@@ -289,7 +320,7 @@ impl BlockManager {
                 }
             }
             st.hashed_blocks = 0;
-            st.last_hash = 0;
+            st.last_hash = st.seed;
             while st.hashed_blocks < first {
                 let i = st.hashed_blocks;
                 st.last_hash = hash_block(st.last_hash, &st.tokens[i * bs..(i + 1) * bs]);
@@ -314,7 +345,7 @@ impl BlockManager {
         if st.hashed_blocks > cap / self.block_size {
             // Re-derive the chain head for the shortened prefix.
             st.hashed_blocks = 0;
-            st.last_hash = 0;
+            st.last_hash = st.seed;
             let mut s2 = st;
             let bs = self.block_size;
             while (s2.hashed_blocks + 1) * bs <= cap {
@@ -331,9 +362,9 @@ impl BlockManager {
     /// Fork `src` into `dst` sharing all blocks (n>1 sampling / beam). Copy-on-write of
     /// the partially filled last block is the backend's job; we give `dst` its own.
     pub fn fork(&mut self, src: SeqId, dst: SeqId) -> Result<(), KvError> {
-        let (blocks, tokens, last_hash, hashed, prefix_cache_limit) = {
+        let (blocks, tokens, last_hash, seed, hashed, prefix_cache_limit) = {
             let s = self.seqs.get(&src).ok_or(KvError::UnknownSeq(src))?;
-            (s.blocks.clone(), s.tokens.clone(), s.last_hash, s.hashed_blocks, s.prefix_cache_limit)
+            (s.blocks.clone(), s.tokens.clone(), s.last_hash, s.seed, s.hashed_blocks, s.prefix_cache_limit)
         };
         let partial = tokens.len() % self.block_size != 0;
         let mut new_blocks = Vec::with_capacity(blocks.len());
@@ -347,8 +378,10 @@ impl BlockManager {
                 new_blocks.push(b);
             }
         }
-        self.seqs
-            .insert(dst, SeqState { blocks: new_blocks, tokens, last_hash, hashed_blocks: hashed, prefix_cache_limit });
+        self.seqs.insert(
+            dst,
+            SeqState { blocks: new_blocks, tokens, last_hash, seed, hashed_blocks: hashed, prefix_cache_limit },
+        );
         Ok(())
     }
 
@@ -388,6 +421,23 @@ mod tests {
         c.push(7);
         assert_eq!(m.allocate(3, &c, None).unwrap(), 12);
         assert!(m.stats.prefix_hit_tokens >= 24);
+    }
+
+    #[test]
+    fn prefix_cache_is_partitioned_by_loop_count() {
+        let mut m = BlockManager::new(32, 4, true);
+        let p: Vec<u32> = (0..13).collect();
+        let (k1, k4) = (prefix_key(Some(1)), prefix_key(Some(4)));
+        assert_ne!(k1, k4);
+        assert_eq!(m.allocate_keyed(1, &p, None, k4).unwrap(), 0);
+        m.free(1);
+        // Same tokens at K=1 must miss; at K=4 must hit (3 full blocks).
+        assert_eq!(m.cached_prefix_len_keyed(&p, None, k1), 0);
+        assert_eq!(m.allocate_keyed(2, &p, None, k1).unwrap(), 0);
+        m.free(2);
+        assert_eq!(m.cached_prefix_len_keyed(&p, None, k4), 12);
+        assert_eq!(m.allocate_keyed(3, &p, None, k4).unwrap(), 12);
+        assert_eq!(m.allocate_keyed(4, &p, None, k1).unwrap(), 12);
     }
 
     #[test]
