@@ -1141,6 +1141,7 @@ mod tests {
 
     #[test]
     fn safetensors_bert_wordpiece_embed_and_classify_roundtrip() {
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
         let dir = std::env::temp_dir().join(format!("tllm_bert_st_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

@@ -21,6 +21,7 @@ fn main() -> Result<()> {
         std::env::var("ROWS").unwrap_or_else(|_| "1,4,16".into()).split(',').filter_map(|v| v.parse().ok()).collect();
     let ctx = CudaContext::new(ord)?;
     // As the TP backends do: no per-slice event tracking (it would add cross-stream waits).
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
     unsafe { ctx.disable_event_tracking() };
     let mut k = Kernels::load(&ctx)?;
     let s = ctx.new_stream()?;
@@ -75,6 +76,7 @@ fn main() -> Result<()> {
                     lb.arg(&wa).arg(&nb).arg(&eps);
                     let bd: u32 = env("BD", 256);
                     let cfg = LaunchConfig { grid_dim: (nr, 1, 1), block_dim: (bd, 1, 1), shared_mem_bytes: 0 };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
                     unsafe { lb.launch(cfg) }?;
                 } else {
                     k.nc_hc_write(&mut streams, &branch, &wc, n as u32)?;

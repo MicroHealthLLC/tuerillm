@@ -511,17 +511,20 @@ impl InkKernels {
             let mut lb = self.s.launch_builder(&self.mix_score);
             lb.arg(&mut *sc).arg(tab).arg(&n_q).arg(&n_blocks).arg(cur).arg(query).arg(&h).arg(&eps);
             let cfg = LaunchConfig { grid_dim: (states as u32, m, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
             unsafe { lb.launch(cfg) }?;
             let mut lb = self.s.launch_builder(&self.mix_apply);
             lb.arg(&*sc).arg(tab).arg(&n_q).arg(&n_blocks).arg(cur).arg(&h);
             let cfg =
                 LaunchConfig { grid_dim: ((h / 4).div_ceil(256), m, n_q), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
             unsafe { lb.launch(cfg) }?;
             return Ok(());
         }
         let mut lb = self.s.launch_builder(&self.mix);
         lb.arg(tab).arg(&n_q).arg(&n_blocks).arg(cur).arg(query).arg(&m).arg(&h).arg(&eps);
         let cfg = LaunchConfig { grid_dim: (m, n_q, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -538,6 +541,7 @@ impl InkKernels {
         let mut lb = self.s.launch_builder(&self.cat_norm2);
         lb.arg(out).arg(a).arg(b).arg(&m).arg(&h).arg(&eps);
         let cfg = LaunchConfig { grid_dim: (m, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -545,6 +549,7 @@ impl InkKernels {
     fn sigmoid_mul_inplace(&self, out: &mut CudaSlice<f32>, gate: &CudaSlice<f32>, n: u32) -> Result<()> {
         let mut lb = self.s.launch_builder(&self.sigmoid_mul_inplace);
         lb.arg(out).arg(gate).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(elem_cfg(n)) }?;
         Ok(())
     }
@@ -560,6 +565,7 @@ impl InkKernels {
     ) -> Result<()> {
         let mut lb = self.s.launch_builder(&self.router_f32);
         lb.arg(logits).arg(w).arg(x).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(LaunchConfig { grid_dim: (n_out, m, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }?;
         Ok(())
     }
@@ -575,6 +581,7 @@ impl InkKernels {
     ) -> Result<()> {
         let mut lb = self.s.launch_builder(&self.ctrl_apply);
         lb.arg(out).arg(cur).arg(msg).arg(gain).arg(forget).arg(&n);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(elem_cfg(n)) }?;
         Ok(())
     }
@@ -596,9 +603,11 @@ impl InkKernels {
     ) -> Result<()> {
         let mut lb = self.s.launch_builder(&self.ctrl_down_bf16);
         lb.arg(&mut *gate).arg(cur).arg(msg).arg(down).arg(&h).arg(&rank).arg(&eps);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(LaunchConfig { grid_dim: (rank, m, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }?;
         let mut lb = self.s.launch_builder(&self.ctrl_up_apply_bf16);
         lb.arg(out).arg(cur).arg(msg).arg(&*gate).arg(gain).arg(forget).arg(&h).arg(&rank);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe {
             lb.launch(LaunchConfig { grid_dim: (h.div_ceil(8), m, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
         }?;
@@ -616,6 +625,7 @@ impl InkKernels {
     ) -> Result<()> {
         let mut lb = self.s.launch_builder(&self.situ);
         lb.arg(mid).arg(gu).arg(&n).arg(&n_ff).arg(&beta).arg(&lin_beta);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(elem_cfg(n)) }?;
         Ok(())
     }
@@ -630,6 +640,7 @@ impl InkKernels {
     ) -> Result<()> {
         let mut lb = self.s.launch_builder(&self.gather_rows);
         lb.arg(out).arg(x).arg(idx).arg(&n).arg(&h);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(elem_cfg(n)) }?;
         Ok(())
     }
@@ -645,6 +656,7 @@ impl InkKernels {
     ) -> Result<()> {
         let mut lb = self.s.launch_builder(&self.scatter_add_w);
         lb.arg(out).arg(y).arg(idx).arg(w).arg(&n).arg(&h);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(elem_cfg(n)) }?;
         Ok(())
     }
@@ -671,6 +683,7 @@ impl InkKernels {
                 None => lb.arg(&null),
             };
             lb.arg(&n_exp).arg(&top_k).arg(&weights_scale);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
             unsafe { lb.launch(LaunchConfig { grid_dim: (m, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }) }?;
             return Ok(());
         }
@@ -682,6 +695,7 @@ impl InkKernels {
         };
         lb.arg(&n_exp).arg(&top_k).arg(&weights_scale);
         let cfg = LaunchConfig { grid_dim: (m, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -741,6 +755,7 @@ impl InkKernels {
         let zero = 0u32;
         lb.arg(&mut g.counts).arg(&mut g.offs).arg(&mut g.sorted).arg(&mut g.active).arg(&mut g.n_active);
         lb.arg(ids).arg(&pairs).arg(&zero).arg(&n_exp);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 }) }?;
         Ok(())
     }
@@ -750,6 +765,7 @@ impl InkKernels {
         let nb = (elems / 16) as u32;
         let mut lb = self.s.launch_builder(&self.q16);
         lb.arg(&mut q.0).arg(&mut q.1).arg(x).arg(&nb);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe {
             lb.launch(LaunchConfig { grid_dim: (nb.div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })
         }?;
@@ -797,6 +813,7 @@ impl InkKernels {
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
                 unsafe { lb.launch(cfg) }?;
                 return Ok(());
             }
@@ -810,6 +827,7 @@ impl InkKernels {
             lb.arg(&n_in).arg(&n_ff).arg(&top_k).arg(&beta).arg(&lin_beta);
             let cfg =
                 LaunchConfig { grid_dim: (n_ff.div_ceil(16), pairs, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
             unsafe { lb.launch(cfg) }?;
             return Ok(());
         }
@@ -821,6 +839,7 @@ impl InkKernels {
         };
         lb.arg(&n_in).arg(&n_ff).arg(&top_k).arg(&ty).arg(&beta).arg(&lin_beta);
         let cfg = LaunchConfig { grid_dim: (n_ff.div_ceil(16), pairs, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -862,9 +881,11 @@ impl InkKernels {
                 let slots = (m * top_k).min(ex.w.len() as u32);
                 let cfg =
                     LaunchConfig { grid_dim: (h.div_ceil(32), slots, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
                 unsafe { lb.launch(cfg) }?;
                 let mut lb = self.s.launch_builder(&self.moe_sum);
                 lb.arg(out).arg(&g.y).arg(&top_k).arg(&h);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
                 unsafe {
                     lb.launch(LaunchConfig {
                         grid_dim: (h.div_ceil(256), m, 1),
@@ -891,6 +912,7 @@ impl InkKernels {
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
                 unsafe { lb.launch(cfg) }?;
                 return Ok(());
             }
@@ -903,6 +925,7 @@ impl InkKernels {
             };
             lb.arg(&n_in).arg(&h).arg(&top_k);
             let cfg = LaunchConfig { grid_dim: (h.div_ceil(8), m, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
             unsafe { lb.launch(cfg) }?;
             return Ok(());
         }
@@ -914,6 +937,7 @@ impl InkKernels {
         };
         lb.arg(&n_in).arg(&h).arg(&top_k).arg(&ty);
         let cfg = LaunchConfig { grid_dim: (h.div_ceil(8), m, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -957,6 +981,7 @@ impl InkKernels {
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(cfg) }?;
         if t_chunk != 0 {
             let mut lb = self.s.launch_builder(&self.conv_hist);
@@ -966,6 +991,7 @@ impl InkKernels {
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
             unsafe { lb.launch(cfg) }?;
         }
         Ok(())
@@ -995,6 +1021,7 @@ impl InkKernels {
         };
         lb.arg(&n_heads).arg(&vec_dim).arg(&thr);
         let cfg = LaunchConfig { grid_dim: (n_tokens * n_heads, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1056,11 +1083,13 @@ impl InkKernels {
             let mut lb = s.launch_builder(&self.align);
             lb.arg(&mut *counts).arg(&mut *offs).arg(&mut *sorted).arg(&mut *active).arg(&mut *n_active);
             lb.arg(&*ids).arg(&np).arg(&zero).arg(&ne);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
             unsafe { lb.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 }) }?;
         }
         {
             let mut lb = s.launch_builder(tiles_f);
             lb.arg(&mut *t_exp).arg(&mut *t_off).arg(&mut *t_cnt).arg(&mut *n_tiles).arg(&*counts).arg(&*offs).arg(&ne);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
             unsafe { lb.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }) }?;
         }
         let null = 0u64;
@@ -1079,6 +1108,7 @@ impl InkKernels {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
             unsafe { lb.launch(cfg) }?;
         }
         {
@@ -1095,6 +1125,7 @@ impl InkKernels {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
             unsafe { lb.launch(cfg) }?;
         }
         Ok(())
@@ -1157,6 +1188,7 @@ impl InkKernels {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
             unsafe { lb.launch(cfg) }?;
         }
         flush(self, b.m, &mut short_from, out)
@@ -1210,11 +1242,13 @@ impl InkKernels {
                 lb.arg(&scale).arg(&kv_dtype).arg(&ns);
                 let cfg =
                     LaunchConfig { grid_dim: (ns, dims.n_kv, n_tokens), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
                 unsafe { lb.launch(cfg) }?;
                 let mut lb = self.s.launch_builder(&self.attn_merge);
                 lb.arg(&mut ov).arg(&*part).arg(&tp).arg(&dims.n_q).arg(&dims.window).arg(&ns);
                 let cfg =
                     LaunchConfig { grid_dim: (n_tokens * dims.n_q, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
                 unsafe { lb.launch(cfg) }?;
                 return Ok(());
             }
@@ -1225,6 +1259,7 @@ impl InkKernels {
         lb.arg(&dims.n_q).arg(&dims.n_kv).arg(&dims.head_dim).arg(&dims.n_rel).arg(&dims.n_extent).arg(&dims.window);
         lb.arg(&scale).arg(&kv_dtype);
         let cfg = LaunchConfig { grid_dim: (n_tokens, dims.n_q, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -1489,6 +1524,7 @@ fn load_gguf_bf16(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<QuantWeig
 }
 
 fn bytemuck_cast_f32(v: &[f32]) -> &[u8] {
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
@@ -1814,6 +1850,7 @@ impl InklingBackend {
     pub fn load(path: impl AsRef<std::path::Path>, cfg: InkConfig, opts: InkLoadOpts) -> Result<Self> {
         let ctx = CudaContext::new(opts.ordinal).context("create CUDA context")?;
         // Single stream: cross-stream event tracking is pure overhead and breaks CUDA-graph capture.
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { ctx.disable_event_tracking() };
         // CUDA-graph capture needs a real (non-default) stream.
         let (s, capturable) = match ctx.new_stream() {
@@ -1957,6 +1994,7 @@ impl InklingBackend {
     /// dense BF16 projections quantized to `Q8_0` at load).
     pub fn load_hf(dir: impl AsRef<std::path::Path>, cfg: InkConfig, opts: InkLoadOpts) -> Result<Self> {
         let ctx = CudaContext::new(opts.ordinal).context("create CUDA context")?;
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { ctx.disable_event_tracking() };
         let (s, capturable) = match ctx.new_stream() {
             Ok(ns) => (ns, true),
@@ -2397,6 +2435,7 @@ impl InklingBackend {
                 let nb = (m * n_in / 32) as u32;
                 let mut lb = self.s.launch_builder(&self.ik.quant_act);
                 lb.arg(&mut acts[*i]).arg(inputs[*i]).arg(&nb);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
                 unsafe {
                     lb.launch(LaunchConfig {
                         grid_dim: (nb.div_ceil(8), 1, 1),
@@ -2433,6 +2472,7 @@ impl InklingBackend {
         let tv = tab.slice(off..off + host.len());
         let mut lb = self.s.launch_builder(f);
         lb.arg(&tv).arg(&nseg).arg(&mu).arg(&ni);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }?;
         Ok(outs)
     }

@@ -41,6 +41,7 @@ pub fn verify_ptx_jit(ordinal: usize) -> Result<()> {
 /// Is an NVIDIA driver present on this machine/container?
 pub fn driver_present() -> bool {
     // SAFETY: only probes for the shared library.
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver library probe, device attribute query, or init env var
     unsafe { sys::is_culib_present() }
 }
 
@@ -64,6 +65,7 @@ pub fn discover() -> Result<Vec<GpuInfo>> {
         let dev = result::device::get(i)?;
         let name = result::device::get_name(dev)?;
         // SAFETY: valid device handle from cuDeviceGet.
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver library probe, device attribute query, or init env var
         let (major, minor, total) = unsafe {
             (
                 result::device::get_attribute(

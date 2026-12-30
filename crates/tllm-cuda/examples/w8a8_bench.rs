@@ -121,6 +121,7 @@ fn jit_log(ctx: &std::sync::Arc<CudaContext>, filter: &str) -> String {
         std::ptr::without_provenance_mut::<std::ffi::c_void>(1),
     ];
     let mut module = std::ptr::null_mut();
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
     unsafe {
         sys::cuModuleLoadDataEx(&mut module, src.as_ptr() as *const _, 5, opts.as_mut_ptr(), vals.as_mut_ptr());
     }

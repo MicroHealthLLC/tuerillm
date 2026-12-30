@@ -123,6 +123,7 @@ fn run_q8_check(grp: &TpGroup, steps: usize) -> Result<()> {
         let n = sizes[step % sizes.len()];
         for g in 0..w {
             let host: Vec<f32> = (0..n).map(|i| edge_val(g, i, step)).collect();
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
             streams[g].memcpy_htod(&host, &mut unsafe { &mut *cells[g].0.get() }.slice_mut(0..n))?;
             streams[g].synchronize()?;
         }
@@ -132,6 +133,7 @@ fn run_q8_check(grp: &TpGroup, steps: usize) -> Result<()> {
                     let (k, s, cells, ev) = (&kernels[g], &streams[g], &cells, &ev);
                     sc.spawn(move || -> Result<()> {
                         ctxs[g].bind_to_thread()?;
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
                         let own = unsafe { &mut *cells[g].0.get() };
                         ev.all_reduce_gpu_spin(g, w, k, own, n as u32).ok_or_else(|| anyhow::anyhow!("no spin"))??;
                         s.synchronize()?;
@@ -144,8 +146,10 @@ fn run_q8_check(grp: &TpGroup, steps: usize) -> Result<()> {
             }
             Ok(())
         })?;
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
         let r0 = streams[0].clone_dtoh(&unsafe { &*cells[0].0.get() }.slice(0..n))?;
         for g in 1..w {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
             let got = streams[g].clone_dtoh(&unsafe { &*cells[g].0.get() }.slice(0..n))?;
             for i in 0..n {
                 if got[i].to_bits() != r0[i].to_bits() {
@@ -231,6 +235,7 @@ fn run_seg_mode(grp: &TpGroup, sizes: &[usize], iters: usize) -> Result<()> {
     for (step, &n) in sizes.iter().enumerate() {
         for g in 0..w {
             let host: Vec<f32> = (0..n).map(|i| val(g, i, step)).collect();
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
             streams[g].memcpy_htod(&host, &mut unsafe { &mut *cells[g].0.get() }.slice_mut(0..n))?;
             streams[g].synchronize()?;
         }
@@ -246,7 +251,9 @@ fn run_seg_mode(grp: &TpGroup, sizes: &[usize], iters: usize) -> Result<()> {
                         sc.spawn(move || -> Result<()> {
                             ctxs[g].bind_to_thread()?;
                             for _ in 0..reps {
+                                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
                                 let own = unsafe { &mut *cells[g].0.get() };
+                                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
                                 let peer = |p: usize| -> &CudaSlice<f32> { unsafe { &*cells[p].0.get() } };
                                 match ev.all_reduce_seg(g, w, k, s, own, &peer, recv, n as u32, barrier) {
                                     Some(r) => r?,
@@ -270,9 +277,11 @@ fn run_seg_mode(grp: &TpGroup, sizes: &[usize], iters: usize) -> Result<()> {
         };
 
         exec(1, &mut recvs)?;
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
         let r0 = streams[0].clone_dtoh(&unsafe { &*cells[0].0.get() }.slice(0..n))?;
         let mut bit_diff = 0usize;
         for g in 1..w {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
             let got = streams[g].clone_dtoh(&unsafe { &*cells[g].0.get() }.slice(0..n))?;
             for i in 0..n {
                 if got[i].to_bits() != r0[i].to_bits() {
@@ -332,6 +341,7 @@ fn run_spin_bench(grp: &TpGroup, sizes: &[usize], iters: usize) -> Result<()> {
     for (step, &n) in sizes.iter().enumerate() {
         for g in 0..w {
             let host: Vec<f32> = (0..n).map(|i| val(g, i, step)).collect();
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
             streams[g].memcpy_htod(&host, &mut unsafe { &mut *cells[g].0.get() }.slice_mut(0..n))?;
             streams[g].synchronize()?;
         }
@@ -341,6 +351,7 @@ fn run_spin_bench(grp: &TpGroup, sizes: &[usize], iters: usize) -> Result<()> {
                     let (k, s, cells, ev) = (&kernels[g], &streams[g], &cells, &ev);
                     sc.spawn(move || -> Result<()> {
                         ctxs[g].bind_to_thread()?;
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
                         let own = unsafe { &mut *cells[g].0.get() };
                         ev.all_reduce_gpu_spin(g, w, k, own, n as u32).ok_or_else(|| anyhow::anyhow!("no spin"))??;
                         s.synchronize()?;
@@ -353,9 +364,11 @@ fn run_spin_bench(grp: &TpGroup, sizes: &[usize], iters: usize) -> Result<()> {
             }
             Ok(())
         })?;
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
         let r0 = streams[0].clone_dtoh(&unsafe { &*cells[0].0.get() }.slice(0..n))?;
         let mut bit_diff = 0usize;
         for g in 1..w {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
             let got = streams[g].clone_dtoh(&unsafe { &*cells[g].0.get() }.slice(0..n))?;
             for i in 0..n {
                 if got[i].to_bits() != r0[i].to_bits() {
@@ -382,6 +395,7 @@ fn run_spin_bench(grp: &TpGroup, sizes: &[usize], iters: usize) -> Result<()> {
                     let (k, s, cells, ev) = (&kernels[g], &streams[g], &cells, &ev);
                     sc.spawn(move || -> Result<SendGraph> {
                         ctxs[g].bind_to_thread()?;
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
                         let own = unsafe { &mut *cells[g].0.get() };
                         s.begin_capture(cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
                         for _ in 0..k_per_graph {
@@ -484,6 +498,7 @@ fn run_ring_sim(sizes: &[usize]) -> Result<()> {
     for (fmt, func) in [("q8", &f_q8), ("bf16", &f_bf16)] {
         for bidir in [0u32, 1u32] {
             for b in &mut ring_bufs {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
                 unsafe {
                     let (p, _g) = cudarc::driver::DevicePtrMut::device_ptr_mut(b, &streams[0]);
                     cu::cuMemsetD8_v2(p, 0, RING_BUF_BYTES);
@@ -519,6 +534,7 @@ fn run_ring_sim(sizes: &[usize]) -> Result<()> {
                             .arg(&nu)
                             .arg(&poll_ns)
                             .arg(&bidir);
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
                         unsafe { lb.launch(cfg) }?;
                     }
                     for s in &streams {
@@ -622,6 +638,7 @@ fn main() -> Result<()> {
         let n = sizes[step % sizes.len()];
         for g in 0..w {
             let host: Vec<f32> = (0..n).map(|i| val(g, i, step)).collect();
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
             streams[g].memcpy_htod(&host, &mut unsafe { &mut *cells[g].0.get() }.slice_mut(0..n))?;
             streams[g].synchronize()?;
         }
@@ -631,6 +648,7 @@ fn main() -> Result<()> {
                     let (k, s, cells, ev) = (&kernels[g], &streams[g], &cells, &ev);
                     sc.spawn(move || -> Result<()> {
                         ctxs[g].bind_to_thread()?;
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
                         let own = unsafe { &mut *cells[g].0.get() };
                         match ev.all_reduce_gpu_spin(g, w, k, own, n as u32) {
                             Some(r) => r?,
@@ -649,9 +667,11 @@ fn main() -> Result<()> {
         let want: Vec<f32> = (0..n).map(|i| (0..w).fold(0.0f32, |a, p| a + bf16(val(p, i, step)))).collect();
         let exact_ref: Vec<f64> = (0..n).map(|i| (0..w).map(|p| val(p, i, step) as f64).sum()).collect();
         let max_ref = exact_ref.iter().fold(0.0f64, |a, &v| a.max(v.abs())).max(1e-12);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
         let r0 = streams[0].clone_dtoh(&unsafe { &*cells[0].0.get() }.slice(0..n))?;
         let mut q8_ok = 0usize;
         for g in 0..w {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA FFI or buffer setup in standalone example/benchmark harness
             let got = streams[g].clone_dtoh(&unsafe { &*cells[g].0.get() }.slice(0..n))?;
             for i in 0..n {
                 let (a, e) = (got[i], want[i]);

@@ -45,8 +45,10 @@ impl HostExpertSlab {
         if crate::driver_present() {
             let mut raw_ptr: *mut c_void = std::ptr::null_mut();
             // CU_MEMHOSTALLOC_PORTABLE = 0x01 so any CUDA context/stream can DMA from it at full PCIe BW.
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host memory alloc/free or bounds-checked slice access
             let res = unsafe { cu::cuMemHostAlloc(&mut raw_ptr, len, cu::CU_MEMHOSTALLOC_PORTABLE) };
             if res == cu::CUresult::CUDA_SUCCESS && !raw_ptr.is_null() {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host memory alloc/free or bounds-checked slice access
                 unsafe {
                     std::ptr::copy_nonoverlapping(src.as_ptr(), raw_ptr as *mut u8, len);
                 }
@@ -62,6 +64,7 @@ impl HostExpertSlab {
     fn slice(&self, offset: usize, size: usize) -> &[u8] {
         assert!(offset + size <= self.len);
         if self.pinned {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host memory alloc/free or bounds-checked slice access
             unsafe { std::slice::from_raw_parts(self.ptr.add(offset), size) }
         } else {
             &self.fallback[offset..offset + size]
@@ -72,6 +75,7 @@ impl HostExpertSlab {
 impl Drop for HostExpertSlab {
     fn drop(&mut self) {
         if self.pinned && !self.ptr.is_null() {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host memory alloc/free or bounds-checked slice access
             unsafe {
                 let _ = cu::cuMemFreeHost(self.ptr as *mut c_void);
             }

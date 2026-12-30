@@ -81,6 +81,7 @@ fn prefill(be: &mut GemmaBackend, seq: u64, toks: &[u32], bt: &[u32], chunk: usi
 }
 
 fn main() -> Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let path = std::env::args().nth(1).context("usage: gemma_paged_bench <model.gguf>")?;
     let ordinal = env_usize("TLLM_GPU", 0);
     let prompt = env_usize("PROMPT", 512);

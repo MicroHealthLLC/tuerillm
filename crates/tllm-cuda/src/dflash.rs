@@ -563,6 +563,7 @@ impl PinnedHostD2h {
     pub(crate) fn new(ctx: &CudaContext, bytes: usize) -> Self {
         let cap = bytes.max(256);
         let mut ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer slice for DFlash
         unsafe {
             let _ = cu::cuCtxSetCurrent(ctx.cu_ctx());
             if cu::cuMemHostAlloc(&mut ptr, cap, cu::CU_MEMHOSTALLOC_PORTABLE) != cu::CUresult::CUDA_SUCCESS {
@@ -594,6 +595,7 @@ impl PinnedHostD2h {
         let nbytes = len * elem_sz;
         assert!(!self.ptr.is_null() && dst_byte_off + nbytes <= self.cap);
         assert!(src_off + len <= src.len());
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer slice for DFlash
         unsafe {
             let _ = stream.context().bind_to_thread();
             let (src_ptr, _g) = src.device_ptr(stream);
@@ -618,6 +620,7 @@ impl PinnedHostD2h {
         }
         assert!(byte_off + len * core::mem::size_of::<T>() <= self.cap);
         assert!((self.ptr as usize + byte_off).is_multiple_of(core::mem::align_of::<T>()));
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer slice for DFlash
         unsafe { core::slice::from_raw_parts(self.ptr.add(byte_off) as *const T, len) }
     }
 }
@@ -625,6 +628,7 @@ impl PinnedHostD2h {
 impl Drop for PinnedHostD2h {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer slice for DFlash
             unsafe {
                 let _ = cu::cuMemFreeHost(self.ptr as *mut core::ffi::c_void);
             }
@@ -746,6 +750,7 @@ impl SpecK {
             .arg(&vocab_sh)
             .arg(&top_k)
             .arg(&vocab_offset);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer slice for DFlash
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -785,6 +790,7 @@ impl SpecK {
             .arg(&n_lists)
             .arg(&top_k)
             .arg(&rank);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer slice for DFlash
         unsafe { lb.launch(cfg) }?;
         Ok(())
     }
@@ -2023,6 +2029,7 @@ impl Dflash2Draft {
                 if use_pinned_d2h {
                     ws.pinned_d2h.copy_from_slice_async(&s, &ws.draft_dev, 0, n_draft, 0)?;
                     s.synchronize()?;
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer slice for DFlash
                     out.copy_from_slice(unsafe { ws.pinned_d2h.slice::<u32>(0, n_draft) });
                 } else {
                     s.memcpy_dtoh(&ws.draft_dev.slice(0..n_draft), &mut out)?;
@@ -2077,6 +2084,7 @@ impl Dflash2Draft {
             ws.pinned_d2h.copy_from_slice_async(&s, &ws.prev_vec, 0, np * rank, prev_byte_off)?;
             ws.pinned_d2h.copy_from_slice_async(&s, &ws.next_vec, 0, nn * rank, next_byte_off)?;
             s.synchronize()?;
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer slice for DFlash
             unsafe {
                 (
                     ws.pinned_d2h.slice::<f32>(gate_byte_off, gate_len),

@@ -59,7 +59,9 @@ struct Shape {
 }
 
 fn main() -> Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let iters: u32 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(5);
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let chunk: u32 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(2048);
     let ctx = CudaContext::new(0)?;
     let k = Kernels::load(&ctx)?;

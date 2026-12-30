@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use tllm_core::tokenizer::Tokenizer;
 
 fn main() -> Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let path = std::env::args().nth(1).context("usage: tok_check <tokenizer.json> < strings.json")?;
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).with_context(|| format!("read {path}"))?)?;

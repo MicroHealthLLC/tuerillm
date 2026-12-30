@@ -590,6 +590,7 @@ impl<'a, T> DisjointMut<'a, T> {
     #[allow(clippy::mut_from_ref)]
     unsafe fn get(&self, idx: usize) -> &mut T {
         debug_assert!(idx < self.len);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
         unsafe { &mut *self.ptr.add(idx) }
     }
 }
@@ -628,13 +629,16 @@ fn all_reduce_nh(
         return Ok(());
     }
     if in_graph {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
         let own = unsafe { &mut *cells[g].get() };
         return events
             .all_reduce_gpu_spin(g, w, k, own, len)
             .ok_or_else(|| anyhow::anyhow!("Nemotron-H TP decode graph needs spin all-reduce transport"))?;
     }
     {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
         let own = unsafe { &mut *cells[g].get() };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
         let peer = |p: usize| -> &CudaSlice<f32> { unsafe { &*cells[p].get() } };
         if let Some(res) = events.all_reduce_seg(g, w, k, s, own, &peer, recv, len, barrier) {
             return res;
@@ -651,6 +655,7 @@ fn all_reduce_nh(
     barrier.wait();
     events.wait_all_ready_stream(g, s)?;
     {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
         let own = unsafe { &*cells[g].get() };
         s.memcpy_dtod(&own.slice(0..n), &mut acc.slice_mut(0..n))?;
     }
@@ -658,6 +663,7 @@ fn all_reduce_nh(
         if p == g {
             continue;
         }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
         let peer = unsafe { &*cells[p].get() };
         s.memcpy_dtod(&peer.slice(0..n), &mut recv.slice_mut(0..n))?;
         k.add_assign(acc, recv, len)?;
@@ -666,6 +672,7 @@ fn all_reduce_nh(
     barrier.wait();
     events.wait_all_done_stream(g, s)?;
     {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
         let own = unsafe { &mut *cells[g].get() };
         s.memcpy_dtod(&acc.slice(0..n), &mut own.slice_mut(0..n))?;
     }
@@ -1844,6 +1851,7 @@ impl NemotronHBackend {
             r.dec_graphs.borrow_mut().clear();
             r.pool.borrow_mut().clear();
             r.rows_cap.set(new_cap);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
             *unsafe { &mut *self.ar_cells[gi].get() } = r.s.alloc_zeros::<f32>(ar_len)?;
             if w > 1 {
                 *r.ar_acc.borrow_mut() = r.s.alloc_zeros::<f32>(ar_len)?;
@@ -2044,6 +2052,7 @@ impl NhRank {
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
             unsafe { lb.launch(cfg) }?;
             let mut lb = s.launch_builder(&self.nk.conv_state);
             lb.arg(&proj).arg(&conv_ptrs).arg(&b.item_start).arg(&b.item_len).arg(&cdu).arg(&ku).arg(&pu).arg(&xo);
@@ -2052,6 +2061,7 @@ impl NhRank {
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
             unsafe { lb.launch(cfg) }?;
         }
         self.lap("conv");
@@ -2074,6 +2084,7 @@ impl NhRank {
                 lb.arg(&b.item_start).arg(&b.item_len);
                 lb.arg(&hu).arg(&hdu).arg(&nsu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
                 let cfg = LaunchConfig { grid_dim: (hu, ni as u32, 1), block_dim: block, shared_mem_bytes: 0 };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
                 unsafe { lb.launch(cfg) }?;
             } else {
                 let mut sb = self.ssd_s.borrow_mut();
@@ -2097,6 +2108,7 @@ impl NhRank {
                         block_dim: (256, 1, 1),
                         shared_mem_bytes: SSD_STATE_SMEM,
                     };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
                     unsafe { lb.launch(cfg) }?;
                 } else {
                     let mut lb = s.launch_builder(&self.nk.chunk_state);
@@ -2104,6 +2116,7 @@ impl NhRank {
                     lb.arg(&b.chunk_row0).arg(&b.chunk_len);
                     lb.arg(&hu).arg(&hdu).arg(&nsu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
                     let cfg = LaunchConfig { grid_dim: (hu, nc, 1), block_dim: block, shared_mem_bytes: 0 };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
                     unsafe { lb.launch(cfg) }?;
                 }
                 // 2. carry the state across the chunks of every item (updates the item states)
@@ -2115,6 +2128,7 @@ impl NhRank {
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
                 unsafe { lb.launch(cfg) }?;
                 // 3. per-chunk outputs from the carried-in state
                 if let (true, Some(f)) = (tc, self.nk.ssd_scan.as_ref()) {
@@ -2124,6 +2138,7 @@ impl NhRank {
                     lb.arg(&hu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
                     let cfg =
                         LaunchConfig { grid_dim: (hu, nc, 1), block_dim: (256, 1, 1), shared_mem_bytes: SSD_SCAN_SMEM };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
                     unsafe { lb.launch(cfg) }?;
                 } else {
                     let mut lb = s.launch_builder(&self.nk.chunk_scan);
@@ -2131,6 +2146,7 @@ impl NhRank {
                     lb.arg(&b.chunk_row0).arg(&b.chunk_len);
                     lb.arg(&hu).arg(&hdu).arg(&nsu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
                     let cfg = LaunchConfig { grid_dim: (hu, nc, 1), block_dim: block, shared_mem_bytes: 0 };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
                     unsafe { lb.launch(cfg) }?;
                 }
             }
@@ -2144,6 +2160,7 @@ impl NhRank {
             lb.arg(&mut yn).arg(&y).arg(&proj).arg(&w.gnorm).arg(&diu).arg(&gs).arg(&pu).arg(&zo).arg(&eps);
             let cfg =
                 LaunchConfig { grid_dim: (m as u32, sh.groups as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
             unsafe { lb.launch(cfg) }?;
         }
         self.lap("gate_norm");
@@ -2446,6 +2463,7 @@ impl NhRank {
         for (i, layer) in self.layers.iter().enumerate() {
             let act = have_act.then_some(&*xact);
             {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
                 let out = unsafe { &mut *ar_cells[self.rank].get() };
                 match layer {
                     LayerW::Mamba(w) => self.run_mamba(b, w, self.ord[i], &normed, act, out)?,
@@ -2472,6 +2490,7 @@ impl NhRank {
                     in_graph,
                 )?;
             }
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
             let out = unsafe { &*ar_cells[self.rank].get() };
             if fuse && i + 1 < n_layers {
                 let mut nn = self.buf(h)?;
@@ -2756,6 +2775,7 @@ impl NemotronHBackend {
         let tables_ref = &tables;
 
         let rank_outs_res = self.tp.parallel_for(|gi| -> Result<Vec<Vec<StepLogits>>> {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
             let r = unsafe { ranks_view.get(gi) };
             let host = r.build_host_tables(items, max_blocks)?;
             let n_chunks = host.ch_item.len();
@@ -3207,6 +3227,7 @@ mod tests {
             } else {
                 LaunchConfig { grid_dim: grid, block_dim: (128, 1, 1), shared_mem_bytes: 0 }
             };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
             unsafe { lb.launch(cfg) }?;
             let (sb0, db0) = (s.clone_dtoh(&sb)?, s.clone_dtoh(&db)?);
             // Scan from a fixed (non-zero) carried-in state so both variants see identical inputs.
@@ -3224,6 +3245,7 @@ mod tests {
             } else {
                 LaunchConfig { grid_dim: grid, block_dim: (128, 1, 1), shared_mem_bytes: 0 }
             };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
             unsafe { lb.launch(cfg) }?;
             Ok((sb0, db0, s.clone_dtoh(&y)?))
         };
