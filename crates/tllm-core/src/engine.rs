@@ -2187,10 +2187,11 @@ mod tests {
     }
 
     /// Records the loop count each sequence was given and the K in force on every forward.
+    type LoopLogEntry = (SeqId, Option<u32>, usize);
     struct LoopSpy {
         inner: MockBackend,
         loops: HashMap<SeqId, u32>,
-        log: Arc<std::sync::Mutex<Vec<(SeqId, Option<u32>, usize)>>>,
+        log: Arc<std::sync::Mutex<Vec<LoopLogEntry>>>,
     }
     impl Backend for LoopSpy {
         fn info(&self) -> BackendInfo {
