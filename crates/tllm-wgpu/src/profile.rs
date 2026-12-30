@@ -41,6 +41,7 @@ struct KernelWindow {
 }
 
 static WINDOW: Mutex<Option<KernelWindow>> = Mutex::new(None);
+static LAST_KERNELS: Mutex<Option<serde_json::Value>> = Mutex::new(None);
 
 fn add_kernel_times(times: &[(String, u64)]) {
     let mut g = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
@@ -63,7 +64,73 @@ fn every() -> u64 {
     })
 }
 
+fn window_to_json(w: &KernelWindow) -> serde_json::Value {
+    let toks = w.tokens.max(1) as f64;
+    let total_ns: u64 = w.kernels.values().map(|v| v.1).sum();
+    let total_n: u64 = w.kernels.values().map(|v| v.0).sum();
+    let mut groups: HashMap<&str, (u64, u64)> = HashMap::new();
+    for (n, v) in &w.kernels {
+        let g = groups.entry(n.split('/').next().unwrap_or(n)).or_default();
+        g.0 += v.0;
+        g.1 += v.1;
+    }
+    let mut gv: Vec<_> = groups.into_iter().collect();
+    gv.sort_by_key(|g| std::cmp::Reverse(g.1 .1));
+    let pct = |ns: u64| 100.0 * ns as f64 / total_ns.max(1) as f64;
+    let groups_json: Vec<serde_json::Value> = gv
+        .iter()
+        .map(|(g, (n, ns))| {
+            serde_json::json!({
+                "group": g,
+                "ms_per_tok": *ns as f64 / 1e6 / toks,
+                "dispatches_per_tok": *n as f64 / toks,
+                "pct": pct(*ns),
+            })
+        })
+        .collect();
+    let mut kv: Vec<_> = w.kernels.iter().collect();
+    kv.sort_by_key(|k| std::cmp::Reverse(k.1 .1));
+    let top_json: Vec<serde_json::Value> = kv
+        .into_iter()
+        .take(15)
+        .map(|(n, (cnt, ns))| {
+            serde_json::json!({
+                "kernel": n,
+                "dispatches_per_tok": *cnt as f64 / toks,
+                "ms_per_tok": *ns as f64 / 1e6 / toks,
+                "pct": pct(*ns),
+                "avg_us": *ns as f64 / 1e3 / (*cnt).max(1) as f64,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "calls": w.calls,
+        "tokens": w.tokens,
+        "wall_ms_per_tok": w.wall_ms / toks,
+        "tok_s": toks * 1e3 / w.wall_ms.max(1e-6),
+        "gpu_wait_ms_per_tok": w.wait_ms / toks,
+        "kernel_sum_ms_per_tok": total_ns as f64 / 1e6 / toks,
+        "dispatches_per_tok": total_n as f64 / toks,
+        "groups": groups_json,
+        "top_kernels": top_json,
+    })
+}
+
+/// Latest per-kernel timing snapshot (`null` when `TLLM_WGPU_PROFILE=kernels` is off or no step ran).
+pub(crate) fn kernels_json() -> serde_json::Value {
+    if !kernels_enabled() {
+        return serde_json::Value::Null;
+    }
+    if let Some(j) = LAST_KERNELS.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return j;
+    }
+    let g = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().filter(|w| w.calls > 0).map(window_to_json).unwrap_or(serde_json::Value::Null)
+}
+
 fn flush_window(w: KernelWindow) {
+    let j = window_to_json(&w);
+    *LAST_KERNELS.lock().unwrap_or_else(|e| e.into_inner()) = Some(j);
     let toks = w.tokens.max(1) as f64;
     let total_ns: u64 = w.kernels.values().map(|v| v.1).sum();
     let total_n: u64 = w.kernels.values().map(|v| v.0).sum();
@@ -213,11 +280,59 @@ static HOST_TURNS: AtomicU64 = AtomicU64::new(0);
 static STEPS: AtomicU64 = AtomicU64::new(0);
 static DISPATCHES: AtomicU64 = AtomicU64::new(0);
 
-/// Count `n` recorded dispatches (the step line reports the delta).
+// Always-on lightweight step counters (for `/diag` and `/v1/tuerillm/status` with zero GPU overhead).
+static DEC_STEPS: AtomicU64 = AtomicU64::new(0);
+static DEC_WALL_NS: AtomicU64 = AtomicU64::new(0);
+static DEC_LAST_WALL_NS: AtomicU64 = AtomicU64::new(0);
+static DEC_LAST_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+static DEC_LAST_SUBMITS: AtomicU64 = AtomicU64::new(0);
+static DEC_LAST_POLLS: AtomicU64 = AtomicU64::new(0);
+static DEC_LAST_SUBMIT_NS: AtomicU64 = AtomicU64::new(0);
+static DEC_LAST_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static DEC_LAST_HOST_NS: AtomicU64 = AtomicU64::new(0);
+static DEC_LAST_CPU_NS: AtomicU64 = AtomicU64::new(0);
+static PF_STEPS: AtomicU64 = AtomicU64::new(0);
+static PF_TOKENS: AtomicU64 = AtomicU64::new(0);
+static PF_WALL_NS: AtomicU64 = AtomicU64::new(0);
+static PF_LAST_TOKENS: AtomicU64 = AtomicU64::new(0);
+static PF_LAST_WALL_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Always-on step timing summary for `/v1/tuerillm/status` and TUI `/diag`.
+pub(crate) fn step_stats_json() -> serde_json::Value {
+    let dec_steps = DEC_STEPS.load(Ordering::Relaxed);
+    let dec_wall_ns = DEC_WALL_NS.load(Ordering::Relaxed);
+    let pf_steps = PF_STEPS.load(Ordering::Relaxed);
+    let pf_toks = PF_TOKENS.load(Ordering::Relaxed);
+    let pf_wall_ns = PF_WALL_NS.load(Ordering::Relaxed);
+    let pf_last_toks = PF_LAST_TOKENS.load(Ordering::Relaxed);
+    let pf_last_ns = PF_LAST_WALL_NS.load(Ordering::Relaxed);
+    let avg_dec_ms = if dec_steps > 0 { dec_wall_ns as f64 / 1e6 / dec_steps as f64 } else { 0.0 };
+    let last_dec_ms = DEC_LAST_WALL_NS.load(Ordering::Relaxed) as f64 / 1e6;
+    serde_json::json!({
+        "profile_env": if kernels_enabled() { "kernels" } else if enabled() { "1" } else { "off" },
+        "decode_steps": dec_steps,
+        "decode_avg_ms": avg_dec_ms,
+        "decode_avg_tok_s": if avg_dec_ms > 0.0 { 1e3 / avg_dec_ms } else { 0.0 },
+        "decode_last_ms": last_dec_ms,
+        "decode_last_dispatches": DEC_LAST_DISPATCHES.load(Ordering::Relaxed),
+        "decode_last_submits": DEC_LAST_SUBMITS.load(Ordering::Relaxed),
+        "decode_last_polls": DEC_LAST_POLLS.load(Ordering::Relaxed),
+        "decode_last_submit_ms": DEC_LAST_SUBMIT_NS.load(Ordering::Relaxed) as f64 / 1e6,
+        "decode_last_gpu_wait_ms": DEC_LAST_WAIT_NS.load(Ordering::Relaxed) as f64 / 1e6,
+        "decode_last_host_turn_ms": DEC_LAST_HOST_NS.load(Ordering::Relaxed) as f64 / 1e6,
+        "decode_last_cpu_experts_ms": DEC_LAST_CPU_NS.load(Ordering::Relaxed) as f64 / 1e6,
+        "prefill_steps": pf_steps,
+        "prefill_tokens": pf_toks,
+        "prefill_avg_tok_s": if pf_wall_ns > 0 { pf_toks as f64 * 1e9 / pf_wall_ns as f64 } else { 0.0 },
+        "prefill_last_tokens": pf_last_toks,
+        "prefill_last_ms": pf_last_ns as f64 / 1e6,
+        "prefill_last_tok_s": if pf_last_ns > 0 { pf_last_toks as f64 * 1e9 / pf_last_ns as f64 } else { 0.0 },
+    })
+}
+
+/// Count `n` recorded dispatches (always-on relaxed atomic add for `/diag`).
 pub(crate) fn note_dispatches(n: usize) {
-    if enabled() {
-        DISPATCHES.fetch_add(n as u64, Ordering::Relaxed);
-    }
+    DISPATCHES.fetch_add(n as u64, Ordering::Relaxed);
 }
 
 fn add(c: &AtomicU64, t0: Instant) {
@@ -226,10 +341,6 @@ fn add(c: &AtomicU64, t0: Instant) {
 
 /// `queue.submit` of one command buffer, timed.
 pub(crate) fn submit(queue: &wgpu::Queue, cb: wgpu::CommandBuffer) {
-    if !enabled() {
-        queue.submit(Some(cb));
-        return;
-    }
     let t0 = Instant::now();
     queue.submit(Some(cb));
     add(&SUBMIT_NS, t0);
@@ -238,10 +349,6 @@ pub(crate) fn submit(queue: &wgpu::Queue, cb: wgpu::CommandBuffer) {
 
 /// Blocking `device.poll(Wait)`, timed.
 pub(crate) fn wait(device: &wgpu::Device) {
-    if !enabled() {
-        device.poll(wgpu::Maintain::Wait);
-        return;
-    }
     let t0 = Instant::now();
     device.poll(wgpu::Maintain::Wait);
     add(&WAIT_NS, t0);
@@ -261,7 +368,7 @@ pub(crate) struct Scope(Option<(Bucket, Instant)>);
 
 /// Time everything until the returned guard drops.
 pub(crate) fn scope(b: Bucket) -> Scope {
-    Scope(enabled().then(|| (b, Instant::now())))
+    Scope(Some((b, Instant::now())))
 }
 
 impl Drop for Scope {
@@ -291,17 +398,40 @@ fn snapshot() -> [u64; 8] {
         .map(|c| c.load(Ordering::Relaxed))
 }
 
-/// Start timing a forward call of `tokens` tokens (`None` when profiling is off).
+/// Start timing a forward call of `tokens` tokens (lightweight atomics always on; stderr only
+/// when `TLLM_WGPU_PROFILE` is set).
 pub(crate) fn step(label: &'static str, tokens: usize) -> Option<Step> {
-    enabled().then(|| Step { t0: Instant::now(), tokens, label, base: snapshot() })
+    Some(Step { t0: Instant::now(), tokens, label, base: snapshot() })
 }
 
 impl Drop for Step {
     fn drop(&mut self) {
-        let wall = self.t0.elapsed().as_secs_f64() * 1e3;
+        let elapsed_ns = self.t0.elapsed().as_nanos() as u64;
+        let wall = elapsed_ns as f64 / 1e6;
         let now = snapshot();
         let d = |i: usize| now[i].saturating_sub(self.base[i]);
         let ms = |i: usize| d(i) as f64 / 1e6;
+        if self.tokens == 1 {
+            DEC_STEPS.fetch_add(1, Ordering::Relaxed);
+            DEC_WALL_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+            DEC_LAST_WALL_NS.store(elapsed_ns, Ordering::Relaxed);
+            DEC_LAST_DISPATCHES.store(d(7), Ordering::Relaxed);
+            DEC_LAST_SUBMITS.store(d(4), Ordering::Relaxed);
+            DEC_LAST_POLLS.store(d(5), Ordering::Relaxed);
+            DEC_LAST_SUBMIT_NS.store(d(0), Ordering::Relaxed);
+            DEC_LAST_WAIT_NS.store(d(1), Ordering::Relaxed);
+            DEC_LAST_HOST_NS.store(d(2), Ordering::Relaxed);
+            DEC_LAST_CPU_NS.store(d(3), Ordering::Relaxed);
+        } else if self.tokens > 1 {
+            PF_STEPS.fetch_add(1, Ordering::Relaxed);
+            PF_TOKENS.fetch_add(self.tokens as u64, Ordering::Relaxed);
+            PF_WALL_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+            PF_LAST_TOKENS.store(self.tokens as u64, Ordering::Relaxed);
+            PF_LAST_WALL_NS.store(elapsed_ns, Ordering::Relaxed);
+        }
+        if !enabled() {
+            return;
+        }
         let other = (wall - ms(0) - ms(1) - ms(2)).max(0.0);
         let n = STEPS.fetch_add(1, Ordering::Relaxed);
         if kernels_enabled() {

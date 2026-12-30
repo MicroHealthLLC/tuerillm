@@ -780,6 +780,7 @@ impl Session {
             "connect" => self.connect(rest).await,
             "model" => self.pick_model(rest).await,
             "status" => self.server_status(),
+            "diag" | "debug" | "perf" => self.server_diag(rest),
             "bench" => {
                 let Some(conn) = &self.conn else {
                     self.app.notice(Level::Warn, "Not connected to a server. /serve or /connect first.");
@@ -1298,6 +1299,47 @@ impl Session {
         });
     }
 
+    fn server_diag(&mut self, rest: &str) {
+        let Some(conn) = self.conn.clone() else {
+            self.app.notice(Level::Warn, "Not connected to a server. /serve or /connect first.");
+            return;
+        };
+        let save_path: Option<String> = rest.strip_prefix("save").map(|s| {
+            let p = s.trim();
+            if p.is_empty() {
+                "tuerillm-diag.md".to_owned()
+            } else {
+                p.to_owned()
+            }
+        });
+        let tx = self.tx.clone();
+        let url = conn.url.clone();
+        let model_name = self.chat.model.clone();
+        tokio::spawn(async move {
+            let mut req = conn.client.get(format!("{url}/v1/tuerillm/status"));
+            if let Some(k) = &conn.key {
+                req = req.bearer_auth(k);
+            }
+            let msg = match req.send().await {
+                Ok(r) if r.status().is_success() => {
+                    let v: Value = r.json().await.unwrap_or_default();
+                    let md = format_diag_report(&url, &model_name, &v);
+                    if let Some(path) = save_path {
+                        match std::fs::write(&path, &md) {
+                            Ok(()) => Msg::Markdown(format!("{md}\n\n*Saved diagnostic report to `{path}`.*")),
+                            Err(e) => Msg::Markdown(format!("{md}\n\n*Failed to save to `{path}`: {e}*")),
+                        }
+                    } else {
+                        Msg::Markdown(md)
+                    }
+                }
+                Ok(r) => Msg::Notice(Level::Error, format!("/v1/tuerillm/status returned {}", r.status())),
+                Err(e) => Msg::Notice(Level::Error, format!("Diagnostics failed: {e}")),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
     fn switch_mode(&mut self, rest: &str) {
         let next = match rest {
             "" => {
@@ -1537,4 +1579,304 @@ async fn stream_reply(conn: Conn, body: Value, tx: mpsc::UnboundedSender<Msg>) {
         wall.as_secs_f64()
     );
     let _ = tx.send(Msg::ReplyDone { stats });
+}
+
+fn format_gib(bytes: u64) -> String {
+    format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+/// Format `/v1/tuerillm/status` into a copy-pasteable Desktop performance diagnostic report.
+fn format_diag_report(url: &str, model_hint: &str, status: &Value) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "### TueriLLM Desktop Diagnostics · `{}`", crate::update::CURRENT_VERSION);
+    let _ = writeln!(out, "- **Server:** `{url}` · **OS/Arch:** `{}/{}`", std::env::consts::OS, std::env::consts::ARCH);
+    let _ = writeln!(
+        out,
+        "- **Runtime:** running={} · waiting={} · kv={:.1}% · model=`{}`",
+        status["running"].as_u64().unwrap_or(0),
+        status["waiting"].as_u64().unwrap_or(0),
+        status["kv_utilization"].as_f64().unwrap_or(0.0) * 100.0,
+        if model_hint.is_empty() { "-" } else { model_hint },
+    );
+
+    let Some(engines) = status["engine"].as_object() else {
+        let _ = writeln!(out, "\n*No engine report published yet.*");
+        return out;
+    };
+    if engines.is_empty() {
+        let _ = writeln!(out, "\n*No loaded backend reported.*");
+        return out;
+    }
+
+    for (key, e) in engines {
+        let _ = writeln!(out, "\n#### Engine: `{key}`");
+        let path = e["path"].as_str().unwrap_or("-");
+        let _ = writeln!(out, "- **Path:** `{path}`");
+        let _ = writeln!(
+            out,
+            "- **Device:** `{}` ({}, UMA={}, budget={}, gpu={}, ram={}, ssd={})",
+            e["device"].as_str().unwrap_or("-"),
+            e["api"].as_str().unwrap_or("-"),
+            e["uma"].as_bool().unwrap_or(false),
+            format_gib(e["gpu_budget_bytes"].as_u64().unwrap_or(0)),
+            format_gib(e["gpu_bytes"].as_u64().unwrap_or(0)),
+            format_gib(e["ram_bytes"].as_u64().unwrap_or(0)),
+            format_gib(e["ssd_bytes"].as_u64().unwrap_or(0)),
+        );
+        if let Some(note) = e["note"].as_str().filter(|s| !s.is_empty()) {
+            let _ = writeln!(out, "- **Note:** {note}");
+        }
+        if let Some(fv) = e["file_views"].as_object() {
+            let _ = writeln!(
+                out,
+                "- **File views:** chunks={} · mapped={} · no_copy={}",
+                fv.get("chunks").and_then(Value::as_u64).unwrap_or(0),
+                format_gib(fv.get("mapped_bytes").and_then(Value::as_u64).unwrap_or(0)),
+                fv.get("no_copy").and_then(Value::as_bool).unwrap_or(false),
+            );
+        }
+        if let Some(mm) = e["metal_mem"].as_object() {
+            let _ = writeln!(
+                out,
+                "- **Metal mem:** no_copy={} · slab={} · wired={}",
+                format_gib(mm.get("no_copy_bytes").and_then(Value::as_u64).unwrap_or(0)),
+                format_gib(mm.get("slab_bytes").and_then(Value::as_u64).unwrap_or(0)),
+                format_gib(mm.get("wired_bytes").and_then(Value::as_u64).unwrap_or(0)),
+            );
+        }
+        if let Some(r) = e["residency"].as_object() {
+            let _ = writeln!(
+                out,
+                "- **Residency:** {} · policy={} · stalls={} ({:.1} ms) · waves={} · cpu_experts={} · cpu_layers={}",
+                r.get("plan").and_then(Value::as_str).unwrap_or("-"),
+                r.get("policy").and_then(Value::as_str).unwrap_or("-"),
+                r.get("stalls").and_then(Value::as_u64).unwrap_or(0),
+                r.get("stall_ms").and_then(Value::as_f64).unwrap_or(0.0),
+                r.get("waves").and_then(Value::as_u64).unwrap_or(0),
+                r.get("cpu_experts").and_then(Value::as_u64).unwrap_or(0),
+                r.get("cpu_layers").and_then(Value::as_u64).unwrap_or(0),
+            );
+            if let Some(hr) = r.get("hit_rate").and_then(Value::as_f64) {
+                let _ = writeln!(
+                    out,
+                    "- **Expert cache:** hit_rate={:.1}% · pred_recall={:.1}% · uma_budget={}",
+                    hr * 100.0,
+                    r.get("pred_recall").and_then(Value::as_f64).unwrap_or(0.0) * 100.0,
+                    format_gib(r.get("uma_budget_bytes").and_then(Value::as_u64).unwrap_or(0)),
+                );
+            }
+        }
+
+        let mut warnings: Vec<String> = Vec::new();
+        if path.contains("per-op") || path == "CPU only" {
+            warnings.push(format!("Engine is NOT on the single-command-buffer GPU graph (`{path}`)"));
+        }
+        if e["cpu_layers"].as_u64().unwrap_or(0) > 0 {
+            warnings.push(format!("{} split MoE layer(s) have non-resident experts", e["cpu_layers"]));
+        }
+
+        if let Some(d) = e["diagnostics"].as_object() {
+            if let Some(a) = d.get("adapter").and_then(Value::as_object) {
+                let _ = writeln!(
+                    out,
+                    "- **Adapter limits:** driver=`{}` ({}) · max_buf={} · max_bind={} · est_bw={:.0} GB/s",
+                    a.get("driver").and_then(Value::as_str).unwrap_or("-"),
+                    a.get("driver_info").and_then(Value::as_str).unwrap_or("-"),
+                    format_gib(a.get("max_buffer_size").and_then(Value::as_u64).unwrap_or(0)),
+                    format_gib(a.get("max_storage_binding_size").and_then(Value::as_u64).unwrap_or(0)),
+                    a.get("estimated_bandwidth_gbs").and_then(Value::as_f64).unwrap_or(0.0),
+                );
+            }
+            if let Some(f) = d.get("features").and_then(Value::as_object) {
+                let sg_sup = f.get("subgroups_supported").and_then(Value::as_bool).unwrap_or(false);
+                let sg_act = f.get("subgroups_active").and_then(Value::as_bool).unwrap_or(false);
+                let tq = f.get("timestamp_query").and_then(Value::as_bool).unwrap_or(false);
+                let _ = writeln!(out, "- **Features:** subgroups={sg_act} (supported={sg_sup}) · timestamp_query={tq}");
+                if !sg_act {
+                    warnings.push(
+                        "Subgroup (`subgroupAdd`) kernels are INACTIVE; decode uses slower barrier-tree fallback"
+                            .into(),
+                    );
+                }
+            }
+            if let Some(m) = d.get("model").and_then(Value::as_object) {
+                let _ = writeln!(
+                    out,
+                    "- **Model:** arch=`{}` · layers={} · hidden={} · experts={} (top-{}) · loops={} · ctx={} · vocab={}",
+                    m.get("arch").and_then(Value::as_str).unwrap_or("-"),
+                    m.get("n_layers").and_then(Value::as_u64).unwrap_or(0),
+                    m.get("hidden").and_then(Value::as_u64).unwrap_or(0),
+                    m.get("n_experts").and_then(Value::as_u64).unwrap_or(0),
+                    m.get("top_k").and_then(Value::as_u64).unwrap_or(0),
+                    m.get("n_loops").and_then(Value::as_u64).unwrap_or(1),
+                    m.get("ctx_len").and_then(Value::as_u64).unwrap_or(0),
+                    m.get("vocab").and_then(Value::as_u64).unwrap_or(0),
+                );
+            }
+            if let Some(t) = d.get("tuning").and_then(Value::as_object) {
+                let _ = writeln!(
+                    out,
+                    "- **Tuning:** prefill_chunk={} · loop_draft={} · drafter=`{}` · cpu_overlap={}",
+                    t.get("prefill_chunk").and_then(Value::as_u64).unwrap_or(0),
+                    t.get("loop_draft").and_then(Value::as_bool).unwrap_or(false),
+                    t.get("drafter").and_then(Value::as_str).unwrap_or("none"),
+                    t.get("cpu_overlap").and_then(Value::as_bool).unwrap_or(false),
+                );
+            }
+            if let Some(p) = d.get("profile").and_then(Value::as_object) {
+                let _ = writeln!(
+                    out,
+                    "\n**Step timing** (env=`{}`):",
+                    p.get("profile_env").and_then(Value::as_str).unwrap_or("off")
+                );
+                let _ = writeln!(
+                    out,
+                    "- Decode: steps={} · avg={:.1} ms/tok ({:.1} tok/s) · last={:.1} ms · dispatches={} · submits={} · polls={} · gpu_wait={:.1} ms · host_turn={:.1} ms · cpu_experts={:.1} ms",
+                    p.get("decode_steps").and_then(Value::as_u64).unwrap_or(0),
+                    p.get("decode_avg_ms").and_then(Value::as_f64).unwrap_or(0.0),
+                    p.get("decode_avg_tok_s").and_then(Value::as_f64).unwrap_or(0.0),
+                    p.get("decode_last_ms").and_then(Value::as_f64).unwrap_or(0.0),
+                    p.get("decode_last_dispatches").and_then(Value::as_u64).unwrap_or(0),
+                    p.get("decode_last_submits").and_then(Value::as_u64).unwrap_or(0),
+                    p.get("decode_last_polls").and_then(Value::as_u64).unwrap_or(0),
+                    p.get("decode_last_gpu_wait_ms").and_then(Value::as_f64).unwrap_or(0.0),
+                    p.get("decode_last_host_turn_ms").and_then(Value::as_f64).unwrap_or(0.0),
+                    p.get("decode_last_cpu_experts_ms").and_then(Value::as_f64).unwrap_or(0.0),
+                );
+                let _ = writeln!(
+                    out,
+                    "- Prefill: steps={} · tokens={} · avg={:.1} tok/s · last={} tok in {:.1} ms ({:.1} tok/s)",
+                    p.get("prefill_steps").and_then(Value::as_u64).unwrap_or(0),
+                    p.get("prefill_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    p.get("prefill_avg_tok_s").and_then(Value::as_f64).unwrap_or(0.0),
+                    p.get("prefill_last_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    p.get("prefill_last_ms").and_then(Value::as_f64).unwrap_or(0.0),
+                    p.get("prefill_last_tok_s").and_then(Value::as_f64).unwrap_or(0.0),
+                );
+                if p.get("decode_last_cpu_experts_ms").and_then(Value::as_f64).unwrap_or(0.0) > 1.0 {
+                    warnings.push("Last decode step spent >1 ms running CPU experts".into());
+                }
+                if p.get("decode_last_host_turn_ms").and_then(Value::as_f64).unwrap_or(0.0) > 5.0 {
+                    warnings.push("Last decode step spent >5 ms in host_turn/readback".into());
+                }
+                if p.get("decode_last_submits").and_then(Value::as_u64).unwrap_or(0) > 4 {
+                    warnings.push(format!(
+                        "High GPU submit count per decode step ({}); graph splitting or per-op fallback",
+                        p["decode_last_submits"]
+                    ));
+                }
+            }
+            if let Some(qs) = d.get("quants").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+                let _ = writeln!(out, "\n| Quant | Tensors | Size | Kernel |");
+                let _ = writeln!(out, "|---|---:|---:|---|");
+                for q in qs {
+                    let ty = q["type"].as_str().unwrap_or("-");
+                    let k = q["kernel"].as_str().unwrap_or("-");
+                    let cnt = q["tensors"].as_u64().unwrap_or(0);
+                    let bytes = q["bytes"].as_u64().unwrap_or(0);
+                    let _ = writeln!(out, "| `{ty}` | {cnt} | {} | `{k}` |", format_gib(bytes));
+                    if k == "cpu" {
+                        warnings.push(format!("`{ty}` ({cnt} tensors, {}) is running on CPU", format_gib(bytes)));
+                    } else if k == "tree" && bytes >= (16u64 << 20) {
+                        warnings.push(format!(
+                            "`{ty}` ({cnt} tensors, {}) is using barrier-tree fallback instead of subgroup",
+                            format_gib(bytes)
+                        ));
+                    }
+                }
+            }
+            if let Some(ks) = d.get("kernels").and_then(Value::as_object) {
+                let _ = writeln!(
+                    out,
+                    "\n**Kernel GPU timings** (calls={} · tokens={} · {:.1} ms/tok · dispatches={:.0}/tok):",
+                    ks.get("calls").and_then(Value::as_u64).unwrap_or(0),
+                    ks.get("tokens").and_then(Value::as_u64).unwrap_or(0),
+                    ks.get("wall_ms_per_tok").and_then(Value::as_f64).unwrap_or(0.0),
+                    ks.get("dispatches_per_tok").and_then(Value::as_f64).unwrap_or(0.0),
+                );
+                if let Some(top) = ks.get("top_kernels").and_then(Value::as_array) {
+                    let _ = writeln!(out, "\n| Kernel | x/tok | ms/tok | % | avg us |");
+                    let _ = writeln!(out, "|---|---:|---:|---:|---:|");
+                    for row in top {
+                        let _ = writeln!(
+                            out,
+                            "| `{}` | {:.0} | {:.3} | {:.1}% | {:.1} |",
+                            row["kernel"].as_str().unwrap_or("-"),
+                            row["dispatches_per_tok"].as_f64().unwrap_or(0.0),
+                            row["ms_per_tok"].as_f64().unwrap_or(0.0),
+                            row["pct"].as_f64().unwrap_or(0.0),
+                            row["avg_us"].as_f64().unwrap_or(0.0),
+                        );
+                    }
+                }
+            } else {
+                let _ = writeln!(
+                    out,
+                    "\n*Per-kernel GPU timestamps are off. For a full kernel table, restart with `TLLM_WGPU_PROFILE=kernels tllm`.*"
+                );
+            }
+        }
+        if !warnings.is_empty() {
+            let _ = writeln!(out, "\n**Potential issues:**");
+            for w in warnings {
+                let _ = writeln!(out, "- {w}");
+            }
+        }
+    }
+    let _ = writeln!(out, "\n*Tip: run `/diag save` to write this report to `tuerillm-diag.md`.*");
+    out
+}
+
+#[cfg(test)]
+mod diag_tests {
+    use super::*;
+
+    #[test]
+    fn diag_report_renders_sections_and_flags_issues() {
+        let status = serde_json::json!({
+            "running": 1,
+            "waiting": 0,
+            "kv_utilization": 0.12,
+            "engine": {
+                "inkling.gguf": {
+                    "path": "GPU graph (file-mapped, unified memory)",
+                    "device": "Apple M4",
+                    "api": "Metal",
+                    "uma": true,
+                    "gpu_budget_bytes": 11u64 << 30,
+                    "gpu_bytes": 9u64 << 30,
+                    "ram_bytes": 1u64 << 30,
+                    "ssd_bytes": 0u64,
+                    "cpu_layers": 0,
+                    "diagnostics": {
+                        "adapter": { "driver": "Metal", "driver_info": "macOS", "max_buffer_size": 8u64 << 30, "max_storage_binding_size": 4u64 << 30, "estimated_bandwidth_gbs": 120.0 },
+                        "features": { "subgroups_supported": true, "subgroups_active": false, "timestamp_query": true },
+                        "model": { "arch": "inkling2_loop", "n_layers": 24, "hidden": 1536, "n_experts": 64, "top_k": 8, "n_loops": 1, "ctx_len": 32768, "vocab": 100000 },
+                        "tuning": { "prefill_chunk": 128, "loop_draft": false, "drafter": "none", "cpu_overlap": false },
+                        "quants": [
+                            { "type": "IQ3S", "tensors": 48, "bytes": 6u64 << 30, "kernel": "tree" },
+                            { "type": "Q2_0", "tensors": 48, "bytes": 3u64 << 30, "kernel": "subgroup" }
+                        ],
+                        "profile": {
+                            "profile_env": "off",
+                            "decode_steps": 100, "decode_avg_ms": 150.0, "decode_avg_tok_s": 6.7,
+                            "decode_last_ms": 148.0, "decode_last_dispatches": 412, "decode_last_submits": 1, "decode_last_polls": 1,
+                            "decode_last_gpu_wait_ms": 140.0, "decode_last_host_turn_ms": 0.0, "decode_last_cpu_experts_ms": 0.0,
+                            "prefill_steps": 1, "prefill_tokens": 200, "prefill_avg_tok_s": 85.0,
+                            "prefill_last_tokens": 200, "prefill_last_ms": 2350.0, "prefill_last_tok_s": 85.0
+                        },
+                        "kernels": null
+                    }
+                }
+            }
+        });
+        let md = format_diag_report("http://127.0.0.1:8080", "inkling-2-mini", &status);
+        assert!(md.contains("Apple M4"));
+        assert!(md.contains("| `IQ3S` | 48 |"));
+        assert!(md.contains("subgroups=false"));
+        assert!(md.contains("barrier-tree fallback"));
+        assert!(md.contains("TLLM_WGPU_PROFILE=kernels tllm"));
+        assert!(md.contains("412"));
+    }
 }

@@ -1613,6 +1613,7 @@ impl InklingGpuDecoder {
         gb.run(gs, a)?;
         let slot = gb.r.slot;
         gb.r.pass = None;
+        crate::profile::note_dispatches(slot.saturating_sub(slot_start));
         Ok(slot)
     }
 }

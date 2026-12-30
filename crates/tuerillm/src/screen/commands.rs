@@ -59,6 +59,9 @@ pub const COMMANDS: &[Command] = &[
     b("bench", "", "Quick TTFT and tok/s benchmark against the current model"),
     b("log", "", "The last lines of the server log"),
     b("monitor", "", "Live system monitor: CPU, RAM, GPU, server process and tok/s"),
+    b("diag", "[save [file.md]]", "Copy-pasteable desktop performance & kernel diagnostic report"),
+    hide(b("debug", "", "Alias for /diag")),
+    hide(b("perf", "", "Alias for /diag")),
     // Models
     cli("models", "", "Curated desktop models with fit tier and est. tok/s", &["desktop", "models"]),
     cli("catalog", "[--modality chat|omni|stt|tts|music|video|bert]", "Popular models by modality", &["catalog"]),

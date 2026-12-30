@@ -1041,6 +1041,95 @@ impl WgpuBackend {
         }
     }
 
+    /// Rich diagnostics snapshot for TUI `/diag` and bug reports (adapter limits, features,
+    /// per-quant kernel paths, always-on step timing, and optional per-kernel GPU timings).
+    fn diagnostics_report(&self) -> serde_json::Value {
+        use std::collections::BTreeMap;
+        let dev = &self.accel.device;
+        let feats = dev.features();
+        let has_sg = feats.contains(wgpu::Features::SUBGROUP);
+        let sg_active = self.accel.pipelines.sg.is_some();
+        let cfg = self.inner.config();
+        let gguf = &self.inner.gguf;
+        let mut by_q: BTreeMap<(String, &'static str), (u64, u64)> = BTreeMap::new();
+        for t in &gguf.tensors {
+            if t.dims.len() < 2 {
+                continue;
+            }
+            let n_in = t.dims[0] as usize;
+            let is_exp = t.name.contains("_exps") && t.dims.len() >= 3;
+            let on_gpu = self.accel.weights.contains_key(&t.name)
+                || self.accel.expert_banks.contains_key(&t.name)
+                || self
+                    .accel
+                    .file_views
+                    .as_ref()
+                    .is_some_and(|_| has_wgsl_matvec_for(t.ty, n_in) && (!is_exp || has_wgsl_mul_mat_id(t.ty)));
+            let kernel = if !on_gpu {
+                "cpu"
+            } else if sg_active && has_wgsl_matvec_for(t.ty, n_in) {
+                let dense_32 =
+                    !matches!(t.ty, GgmlType::BF16 | GgmlType::F16 | GgmlType::F32) || n_in.is_multiple_of(32);
+                if dense_32 {
+                    "subgroup"
+                } else {
+                    "tree"
+                }
+            } else {
+                "tree"
+            };
+            let e = by_q.entry((format!("{:?}", t.ty), kernel)).or_default();
+            e.0 += 1;
+            e.1 += t.n_bytes() as u64;
+        }
+        let mut quants: Vec<serde_json::Value> = by_q
+            .into_iter()
+            .map(|((ty, k), (count, bytes))| {
+                serde_json::json!({ "type": ty, "kernel": k, "tensors": count, "bytes": bytes })
+            })
+            .collect();
+        quants.sort_by_key(|v| std::cmp::Reverse(v["bytes"].as_u64().unwrap_or(0)));
+        serde_json::json!({
+            "adapter": {
+                "name": self.adapter.name,
+                "backend": format!("{:?}", self.adapter.backend),
+                "vendor": format!("{:?}", self.adapter.vendor),
+                "device_type": format!("{:?}", self.adapter.device_type),
+                "driver": self.adapter.driver,
+                "driver_info": self.adapter.driver_info,
+                "max_buffer_size": self.adapter.max_buffer_size,
+                "max_storage_binding_size": self.adapter.max_storage_buffer_binding_size,
+                "estimated_vram_bytes": self.adapter.estimated_vram_bytes,
+                "estimated_bandwidth_gbs": self.adapter.estimated_bandwidth_gbs,
+                "unified_memory": self.adapter.unified_memory,
+            },
+            "features": {
+                "subgroups_supported": has_sg,
+                "subgroups_active": sg_active,
+                "timestamp_query": feats.contains(wgpu::Features::TIMESTAMP_QUERY),
+            },
+            "model": {
+                "arch": cfg.arch_raw,
+                "n_layers": cfg.n_layers,
+                "hidden": cfg.hidden,
+                "n_experts": cfg.n_experts,
+                "top_k": cfg.n_experts_used,
+                "n_loops": cfg.dory.as_ref().map_or(1, |d| d.n_loops),
+                "ctx_len": cfg.max_context,
+                "vocab": cfg.vocab,
+            },
+            "tuning": {
+                "prefill_chunk": crate::gpu_decode::prefill_chunk(),
+                "loop_draft": self.loop_draft.is_some(),
+                "drafter": self.drafter.as_ref().map_or("none", |d| d.kind_name()),
+                "cpu_overlap": crate::expert_arena::cpu_overlap(),
+            },
+            "quants": quants,
+            "profile": crate::profile::step_stats_json(),
+            "kernels": crate::profile::kernels_json(),
+        })
+    }
+
     /// Publish what this backend runs on to the process-wide engine report.
     fn publish_report(&self) {
         let p = self.inner.placement();
@@ -1068,6 +1157,7 @@ impl WgpuBackend {
                 }),
                 "note": self.gpu_note,
                 "residency": self.residency_report(),
+                "diagnostics": self.diagnostics_report(),
                 "expert_cache": self
                     .ink_decoder
                     .as_ref()
@@ -1596,7 +1686,7 @@ impl WgpuBackend {
 
     fn run_item(&mut self, it: &ForwardItem, all_logits: bool) -> Result<Vec<Vec<f32>>> {
         self.report_age += 1;
-        if self.report_age >= 32 {
+        if self.report_age >= 8 {
             self.report_age = 0;
             self.publish_report();
         }

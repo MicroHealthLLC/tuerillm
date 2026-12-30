@@ -134,6 +134,7 @@ pub const MENUS: &[Menu] = &[
         title: "Mo&nitor",
         items: &[
             run("&System monitor on or off (CPU, RAM, GPU, tok/s)", "/monitor"),
+            run("Performance &diagnostics (debug report)", "/diag"),
             run("Live server st&atus (KV, streams, speculative)", "/status"),
             run("&Benchmark (TTFT, tok/s)", "/bench"),
             run("Server &log", "/log"),
