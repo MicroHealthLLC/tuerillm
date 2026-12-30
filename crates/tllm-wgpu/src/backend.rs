@@ -1400,7 +1400,10 @@ impl WgpuBackend {
             .unwrap_or(Self::LOOP_DRAFT_TOKENS);
         let max_draft = max_draft.min(cap);
         // A target already running one loop gains nothing from a one-loop draft.
-        if tokens.is_empty() || max_draft == 0 || self.inner.dory_seq_loops(seq) <= 1 {
+        if tokens.is_empty()
+            || max_draft == 0
+            || !tllm_core::spec::loop_draft_applies(self.inner.dory_seq_loops(seq), 1)
+        {
             return Ok(vec![]);
         }
         let ds = seq | LOOP_DRAFT_SEQ;
