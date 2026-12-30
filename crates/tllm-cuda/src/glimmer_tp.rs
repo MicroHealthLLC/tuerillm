@@ -2491,6 +2491,8 @@ impl CostCell {
 /// always drafts `min(engine max, TLLM_DFLASH_K)`.
 struct AdaptiveK {
     on: bool,
+    /// Largest batch that may draft at all (see `spec_max_batch_hint`).
+    max_b: usize,
     cap: usize,
     reach: [f64; 32],
     acc: [f64; 32],
@@ -2528,6 +2530,7 @@ impl AdaptiveK {
         let on = std::env::var("TLLM_DFLASH_ADAPTIVE").map_or(true, |v| v != "0");
         Self {
             on,
+            max_b: std::env::var("TLLM_DFLASH_MAX_B").ok().and_then(|v| v.parse().ok()).unwrap_or(2),
             cap,
             reach: [0.0; 32],
             acc: [0.0; 32],
@@ -2724,6 +2727,12 @@ impl AdaptiveK {
         // The plain (`k = 0`) cost is the baseline every draft length must beat; at `B >= 2` measure
         // it first (a few plain rounds) so a losing speculation never runs unmeasured.
         let bf = b as f64;
+        // Prior from measured verify cost: on 2x A6000 Ripple-65B DFlash-2 beats plain decode up
+        // to B = 3 (2 users 81.7 vs 43.8 tok/s) and loses at B >= 4 (5 users 87-93 vs 103) once the
+        // verify GEMMs leave the weight-bound regime. `TLLM_DFLASH_MAX_B` overrides.
+        if b > self.max_b {
+            return 0;
+        }
         if b >= 2 && self.cost(b, 0).is_none() {
             return 0;
         }
@@ -2858,6 +2867,7 @@ impl TpProf {
         let on = lead && t_n >= 256 && std::env::var("TLLM_STEP_PROFILE").is_ok_and(|v| v != "0" && !v.is_empty());
         if on {
             let _ = s.synchronize();
+            FINE_PROF.with(|f| *f.borrow_mut() = Some((std::time::Instant::now(), Vec::new())));
         }
         Self { on, t: std::time::Instant::now(), acc: [0.0; 6], t_n }
     }
@@ -6018,6 +6028,14 @@ impl tllm_core::engine::Backend for MuseGlimmerTpBackend {
             .collect())
     }
 
+    fn spec_max_batch_hint(&self) -> Option<usize> {
+        // Measured on 2x A6000 Ripple-65B (DFlash-2 on GPU 0): spec wins at 1-2 live sequences and
+        // loses to plain graphed decode from 3 (3 users 42.6 vs ~75 tok/s, 5 users 87 vs 100).
+        self.dflash
+            .as_ref()
+            .map(|_| std::env::var("TLLM_DFLASH_MAX_B").ok().and_then(|v| v.parse().ok()).unwrap_or(2usize))
+    }
+
     fn batched_verify(&self) -> bool {
         // With GPU-0-only `DFlash2` a batched round drafts `B` times serially on GPU 0 while GPUs
         // 1..W-1 sit idle, so at larger `B` plain CUDA-graphed batched decode wins. `AdaptiveK`
@@ -6079,6 +6097,7 @@ mod tests {
     fn ak(cap: usize) -> AdaptiveK {
         let mut a = AdaptiveK::new(16);
         a.on = true;
+        a.max_b = usize::MAX;
         a.cap = cap;
         a
     }

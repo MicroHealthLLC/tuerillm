@@ -393,6 +393,9 @@ impl Backend for BackendProxy {
     fn batched_verify(&self) -> bool {
         call(&self.tx, |w| w.backend.batched_verify())
     }
+    fn spec_max_batch_hint(&self) -> Option<usize> {
+        call(&self.tx, |w| w.backend.spec_max_batch_hint())
+    }
     fn truncate_seq(&mut self, seq: SeqId, new_computed_len: usize) {
         let _ = self.tx.send(Job::Call(Box::new(move |w| w.backend.truncate_seq(seq, new_computed_len))));
     }
