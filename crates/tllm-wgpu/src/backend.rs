@@ -2344,7 +2344,7 @@ mod tests {
             let path = crate::cpu::dory2_test::build_synthetic_dory2_gguf("gpu", quant, last_loop);
             let budget =
                 TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
-            for k in 1..=3u32 {
+            for k in 1..=4u32 {
                 let mut cpu = CpuGgufBackend::load(&path, budget).unwrap();
                 let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
                 assert!(gpu.accel.enabled, "load-time self-check must agree with the CPU (quant={quant})");
