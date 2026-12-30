@@ -1330,7 +1330,7 @@ impl InklingGpuDecoder {
                 enc.copy_buffer_to_buffer(&entry.k[slot], 0, &nk[slot], 0, bytes);
                 enc.copy_buffer_to_buffer(&entry.v[slot], 0, &nv[slot], 0, bytes);
             }
-            accel.queue.submit(Some(enc.finish()));
+            crate::profile::submit(&accel.queue, enc.finish());
         }
         entry.k = nk;
         entry.v = nv;
@@ -1538,7 +1538,7 @@ impl InklingGpuDecoder {
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
             sampler.copy_out(&mut enc);
         }
-        queue.submit(Some(enc.finish()));
+        crate::profile::submit(queue, enc.finish());
         let (stx, srx) = std::sync::mpsc::channel();
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
             sampler.map_async(move |res| {
@@ -1625,7 +1625,7 @@ fn read_staging(device: &wgpu::Device, bufs: &[(&wgpu::Buffer, usize)]) -> Resul
         });
         pending += 1;
     }
-    device.poll(wgpu::Maintain::Wait);
+    crate::profile::wait(device);
     for _ in 0..pending {
         let (i, res) = rx.recv().context("wgpu map channel closed")?;
         res.with_context(|| format!("mapping inkling readback {i}"))?;
@@ -1712,7 +1712,13 @@ impl<'a, 'r> Gb<'a, 'r> {
                 let n_tiles = (n_out as u32).div_ceil(GEMM_BN);
                 let (gx, gy) = tiled_workgroups(n_tiles, max_wg);
                 let gz = (rows as u32).div_ceil(GEMM_BM);
-                let prm = MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: rows as u32, out_tile_x: gx };
+                let prm = MatvecParams {
+                    n_in: n_in as u32,
+                    n_out: n_out as u32,
+                    n_rows: rows as u32,
+                    out_tile_x: gx,
+                    w_off: gw.chunks[0].buf.w_off(),
+                };
                 return self.r.dispatch(
                     gemm,
                     &pl.layout_ro_ro_rw,
@@ -1724,7 +1730,13 @@ impl<'a, 'r> Gb<'a, 'r> {
         }
         let (pipe, rpw) = pl.matvec_pipeline(gw.ty).context("no matvec kernel")?;
         let (gx, gy) = pl.matvec_groups(gw.ty, n_out);
-        let prm = MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: rows as u32, out_tile_x: gx };
+        let prm = MatvecParams {
+            n_in: n_in as u32,
+            n_out: n_out as u32,
+            n_rows: rows as u32,
+            out_tile_x: gx,
+            w_off: gw.chunks[0].buf.w_off(),
+        };
         self.r.dispatch(
             pipe,
             &pl.layout_ro_ro_rw,
@@ -1743,7 +1755,13 @@ impl<'a, 'r> Gb<'a, 'r> {
         let mut row_start = 0usize;
         for c in &gw.chunks {
             let (gx, gy) = pl.matvec_groups(gw.ty, c.rows);
-            let prm = MatvecParams { n_in: w.n_in as u32, n_out: c.rows as u32, n_rows: 1, out_tile_x: gx };
+            let prm = MatvecParams {
+                n_in: w.n_in as u32,
+                n_out: c.rows as u32,
+                n_rows: 1,
+                out_tile_x: gx,
+                w_off: c.buf.w_off(),
+            };
             let out_res = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: out,
                 offset: (row_start * 4) as u64,
@@ -1752,7 +1770,7 @@ impl<'a, 'r> Gb<'a, 'r> {
             self.r.dispatch_res(
                 pipe,
                 &pl.layout_ro_ro_rw,
-                vec![x.as_entire_binding(), c.buf.as_entire_binding(), out_res],
+                vec![x.as_entire_binding(), c.buf.binding(), out_res],
                 bytemuck::bytes_of(&prm),
                 (gx, gy, 1),
             )?;
@@ -1778,7 +1796,7 @@ impl<'a, 'r> Gb<'a, 'r> {
             n_groups: n_groups as u32,
             out_tile_x: gx,
             exp_stride_bytes: bank.exp_stride_bytes as u32,
-            _p1: 0,
+            w_off: bank.chunks[0].w_off(),
             _p2: 0,
             _p3: 0,
         };
@@ -2314,7 +2332,8 @@ impl<'a, 'r> Gb<'a, 'r> {
                 &mut *self.enc,
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ink_forward_seg") }),
             );
-            queue.submit(Some(done.finish()));
+            crate::profile::submit(queue, done.finish());
+            let host_turn = crate::profile::scope(crate::profile::Bucket::HostTurn);
             let seg = read_seg(device, &s.staging_seg, route_words, xn_words, pred_words)?;
             let (xn_host, mut route) = (seg.xn, seg.route);
             // Route onto this layer's VRAM expert arena (copying in what the slot policy admits);
@@ -2380,14 +2399,18 @@ impl<'a, 'r> Gb<'a, 'r> {
                         device
                             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ink_forward_seg") }),
                     );
-                    queue.submit(Some(done.finish()));
+                    crate::profile::submit(queue, done.finish());
                     if !cold.is_empty() {
                         d.moe_cache.lock().unwrap_or_else(|e| e.into_inner()).count_overlap();
                     }
                 }
             }
-            let cold_out =
-                if cold.is_empty() { None } else { Some(self.inner.ink_moe_cold_experts(ip, &xn_host, m, &cold)?) };
+            let cold_out = if cold.is_empty() {
+                None
+            } else {
+                let _cpu = crate::profile::scope(crate::profile::Bucket::CpuExperts);
+                Some(self.inner.ink_moe_cold_experts(ip, &xn_host, m, &cold)?)
+            };
             if hot == 0 {
                 let out_host = cold_out.unwrap_or_else(|| vec![0.0; m * h]);
                 queue.write_buffer(&s.moe_out, 0, bytemuck::cast_slice(&out_host));
@@ -2396,6 +2419,7 @@ impl<'a, 'r> Gb<'a, 'r> {
                 has_cold = true;
             }
             arena_ahead_copy(&d.moe_cache, &ahead, self.inner, accel)?;
+            drop(host_turn);
             self.r.pass = Some(begin(&mut *self.enc));
             if has_cold {
                 self.add(&s.moe_out, &s.moe_cold, m * h)?;

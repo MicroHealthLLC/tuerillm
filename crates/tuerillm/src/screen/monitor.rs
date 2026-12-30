@@ -51,6 +51,10 @@ pub struct EngineReport {
     pub ram_bytes: u64,
     pub ssd_bytes: u64,
     pub note: String,
+    /// Bytes of the GGUF mapped as GPU buffers (file views), 0 when the weights are tiered.
+    pub mapped_bytes: u64,
+    /// MoE layers that still compute experts on the CPU.
+    pub cpu_layers: u64,
     /// Routed expert uses on MoE layers larger than VRAM: (already on GPU, copied to GPU, on CPU).
     pub experts: Option<(u64, u64, u64)>,
     /// GPU-only residency counters (stalls, CPU-computed layers/experts); `None` when nothing is split.
@@ -214,6 +218,9 @@ impl Panel {
                 (if on_gpu { t.success } else { t.warning }, e.path.clone()),
                 (t.muted, " · on GPU ".into()),
                 (Style::default(), gib(e.gpu_bytes)),
+                (t.muted, if e.mapped_bytes > 0 { " · mapped ".into() } else { String::new() }),
+                (Style::default(), if e.mapped_bytes > 0 { gib(e.mapped_bytes) } else { String::new() }),
+                (t.muted, format!(" · CPU layers {}", e.cpu_layers)),
                 (t.muted, " · RAM ".into()),
                 (Style::default(), gib(e.ram_bytes)),
                 (t.muted, " · mmap from SSD ".into()),
@@ -371,6 +378,8 @@ impl Sampler {
                     ram_bytes: e["ram_bytes"].as_u64().unwrap_or(0),
                     ssd_bytes: e["ssd_bytes"].as_u64().unwrap_or(0),
                     note: e["note"].as_str().unwrap_or("").to_owned(),
+                    mapped_bytes: e["file_views"]["mapped_bytes"].as_u64().unwrap_or(0),
+                    cpu_layers: e["cpu_layers"].as_u64().unwrap_or(0),
                     experts: e["expert_cache"].as_object().map(|c| {
                         let n = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
                         (n("hits"), n("loads"), n("cpu"))

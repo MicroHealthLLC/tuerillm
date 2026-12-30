@@ -241,6 +241,29 @@ impl Gguf {
         mmap.get(t.offset..end).ok_or(GgufError::Truncated(end))
     }
 
+    /// The whole mmap of shard `i` (tensor `offset`s are relative to its start). The GPU backend wraps ranges
+    /// of it in no-copy buffers (llama.cpp `ggml_backend_metal_buffer_from_ptr`).
+    pub fn shard_bytes(&self, shard: usize) -> Option<&[u8]> {
+        self.shards.get(shard).and_then(|s| s.mmap.as_deref())
+    }
+
+    /// Drop the resident pages of `len` bytes at `start` of shard `shard` (`madvise(DONTNEED)`): they were just
+    /// copied to the GPU and a later CPU read simply faults them back in. No-op where unsupported.
+    pub fn release_range(&self, shard: usize, start: usize, len: usize) {
+        #[cfg(unix)]
+        if let Some(mmap) = self.shards.get(shard).and_then(|s| s.mmap.as_ref()) {
+            let page = 16 * 1024;
+            let off = start.div_ceil(page) * page;
+            let end = (start + len).min(mmap.len()) / page * page;
+            if end > off {
+                // SAFETY: a read-only file mapping; dropped pages are re-read from the file on the next access.
+                let _ = unsafe { mmap.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, off, end - off) };
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (shard, start, len);
+    }
+
     /// Ask the OS to start reading `len` bytes at `start` within tensor `t` from disk now
     /// (`madvise(WILLNEED)`), so a later copy of that range is one large read rather than a
     /// page fault per 16 KiB. No-op where unsupported.

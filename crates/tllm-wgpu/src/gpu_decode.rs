@@ -1259,11 +1259,11 @@ impl<'a> Rec<'a> {
         &mut self,
         pipeline: &wgpu::ComputePipeline,
         layout: &wgpu::BindGroupLayout,
-        bufs: &[&wgpu::Buffer],
+        bufs: &[&dyn crate::wview::AsWeight],
         param: &[u8],
         groups: (u32, u32, u32),
     ) -> Result<()> {
-        let res: Vec<wgpu::BindingResource> = bufs.iter().map(|b| b.as_entire_binding()).collect();
+        let res: Vec<wgpu::BindingResource> = bufs.iter().map(|b| b.binding()).collect();
         self.dispatch_res(pipeline, layout, res, param, groups)
     }
 
@@ -1719,7 +1719,7 @@ impl GpuDecoder {
                 enc.copy_buffer_to_buffer(cb, 0, sc, 0, (d.conv_floats() * 4) as u64);
             }
         }
-        accel.queue.submit(Some(enc.finish()));
+        crate::profile::submit(&accel.queue, enc.finish());
         saved.len = dn.len;
         dn.saved = Some(saved);
         true
@@ -1744,7 +1744,7 @@ impl GpuDecoder {
                 enc.copy_buffer_to_buffer(sc, 0, cb, 0, (d.conv_floats() * 4) as u64);
             }
         }
-        accel.queue.submit(Some(enc.finish()));
+        crate::profile::submit(&accel.queue, enc.finish());
         dn.len = saved.len;
         dn.hist.truncate(saved.len);
         dn.reset = false;
@@ -1789,13 +1789,13 @@ impl GpuDecoder {
         let mut enc =
             accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("logits_row") });
         enc.copy_buffer_to_buffer(&self.s.logits, 0, &self.s.staging_logits, 0, bytes);
-        accel.queue.submit(Some(enc.finish()));
+        crate::profile::submit(&accel.queue, enc.finish());
         let slice = self.s.staging_logits.slice(..bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        accel.device.poll(wgpu::Maintain::Wait);
+        crate::profile::wait(&accel.device);
         rx.recv().context("wgpu map channel closed")?.context("mapping logits row")?;
         let row: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
         self.s.staging_logits.unmap();
@@ -1955,7 +1955,7 @@ impl GpuDecoder {
                 any_copy = true;
             }
             if any_copy {
-                accel.queue.submit(Some(enc.finish()));
+                crate::profile::submit(&accel.queue, enc.finish());
             }
         }
         entry.k = nk;
@@ -2241,6 +2241,7 @@ impl GpuDecoder {
                             n_out: n_out as u32,
                             n_rows: rows as u32,
                             out_tile_x: gx,
+                            w_off: w.chunks[0].buf.w_off(),
                         };
                         return r.dispatch(
                             gemm,
@@ -2254,8 +2255,13 @@ impl GpuDecoder {
                 let (pipe, rpw) = pl.matvec_pipeline(w.ty).context("no matvec kernel")?;
                 if w.chunks.len() == 1 {
                     let (gx, gy) = pl.matvec_groups(w.ty, n_out);
-                    let prm =
-                        MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: rows as u32, out_tile_x: gx };
+                    let prm = MatvecParams {
+                        n_in: n_in as u32,
+                        n_out: n_out as u32,
+                        n_rows: rows as u32,
+                        out_tile_x: gx,
+                        w_off: w.chunks[0].buf.w_off(),
+                    };
                     return r.dispatch(
                         pipe,
                         &pl.layout_ro_ro_rw,
@@ -2269,7 +2275,13 @@ impl GpuDecoder {
                     let mut row_start = 0usize;
                     for c in &w.chunks {
                         let (gx, gy) = pl.matvec_groups(w.ty, c.rows);
-                        let prm = MatvecParams { n_in: n_in as u32, n_out: c.rows as u32, n_rows: 1, out_tile_x: gx };
+                        let prm = MatvecParams {
+                            n_in: n_in as u32,
+                            n_out: c.rows as u32,
+                            n_rows: 1,
+                            out_tile_x: gx,
+                            w_off: c.buf.w_off(),
+                        };
                         let out_res = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: out,
                             offset: (row_start * 4) as u64,
@@ -2278,7 +2290,7 @@ impl GpuDecoder {
                         r.dispatch_res(
                             pipe,
                             &pl.layout_ro_ro_rw,
-                            vec![x.as_entire_binding(), c.buf.as_entire_binding(), out_res],
+                            vec![x.as_entire_binding(), c.buf.binding(), out_res],
                             bytemuck::bytes_of(&prm),
                             (gx, gy, 1),
                         )?;
@@ -2293,7 +2305,13 @@ impl GpuDecoder {
                     let mut row_start = 0usize;
                     for c in &w.chunks {
                         let (gx, gy) = pl.matvec_groups(w.ty, c.rows);
-                        let prm = MatvecParams { n_in: n_in as u32, n_out: c.rows as u32, n_rows: 1, out_tile_x: gx };
+                        let prm = MatvecParams {
+                            n_in: n_in as u32,
+                            n_out: c.rows as u32,
+                            n_rows: 1,
+                            out_tile_x: gx,
+                            w_off: c.buf.w_off(),
+                        };
                         let out_res = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: &s.logits_one,
                             offset: (row_start * 4) as u64,
@@ -2302,7 +2320,7 @@ impl GpuDecoder {
                         r.dispatch_res(
                             pipe,
                             &pl.layout_ro_ro_rw,
-                            vec![s.xf_one.as_entire_binding(), c.buf.as_entire_binding(), out_res],
+                            vec![s.xf_one.as_entire_binding(), c.buf.binding(), out_res],
                             bytemuck::bytes_of(&prm),
                             (gx, gy, 1),
                         )?;
@@ -2352,7 +2370,7 @@ impl GpuDecoder {
                     n_groups: n_groups as u32,
                     out_tile_x: gx,
                     exp_stride_bytes: bank.exp_stride_bytes as u32,
-                    _p1: 0,
+                    w_off: bank.chunks[0].w_off(),
                     _p2: 0,
                     _p3: 0,
                 };
@@ -3086,7 +3104,8 @@ impl GpuDecoder {
                                     label: Some("gpu_forward_seg"),
                                 }),
                             );
-                            queue.submit(Some(done.finish()));
+                            crate::profile::submit(queue, done.finish());
+                            let host_turn = crate::profile::scope(crate::profile::Bucket::HostTurn);
                             let seg = read_seg(device, &s.staging_seg, route_words, xn_words, pred_words)?;
                             let (xn_host, mut route) = (seg.xn, seg.route);
                             // Bring the routed experts into this layer's VRAM arena (decayed-count
@@ -3155,13 +3174,14 @@ impl GpuDecoder {
                                             label: Some("gpu_forward_seg"),
                                         }),
                                     );
-                                    queue.submit(Some(done.finish()));
+                                    crate::profile::submit(queue, done.finish());
                                     if !cold.is_empty() {
                                         self.moe_cache.lock().unwrap_or_else(|e| e.into_inner()).count_overlap();
                                     }
                                 }
                             }
                             if !cold.is_empty() {
+                                let _cpu = crate::profile::scope(crate::profile::Bucket::CpuExperts);
                                 let cold_out = inner.decode_moe_cold_experts(il, &xn_host, m, &cold)?;
                                 if hot == 0 {
                                     queue.write_buffer(&s.fo, 0, bytemuck::cast_slice(&cold_out));
@@ -3171,6 +3191,7 @@ impl GpuDecoder {
                                 }
                             }
                             arena_ahead_copy(&self.moe_cache, &ahead, inner, accel)?;
+                            drop(host_turn);
                             seg_t0 = std::time::Instant::now();
                             r.pass = Some(begin_pass(&mut enc));
                             if has_cold {
@@ -3256,7 +3277,7 @@ impl GpuDecoder {
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
             sampler.copy_out(&mut enc);
         }
-        queue.submit(Some(enc.finish()));
+        crate::profile::submit(queue, enc.finish());
 
         let (tx, rx) = std::sync::mpsc::channel();
         let mut pending = 0usize;
@@ -3295,7 +3316,7 @@ impl GpuDecoder {
             });
             pending += 1;
         }
-        device.poll(wgpu::Maintain::Wait);
+        crate::profile::wait(device);
         for _ in 0..pending {
             let (name, res) = rx.recv().context("wgpu map channel closed")?;
             res.with_context(|| format!("mapping {name} readback"))?;
