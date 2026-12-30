@@ -841,7 +841,7 @@ impl InkKernels {
             && shape_ok(down, n_ff)
             && !std::env::var("TLLM_INK_NO_DP4A").is_ok_and(|v| v == "1")
             && !std::env::var("TLLM_INK_NO_GROUP").is_ok_and(|v| v == "1")
-            && !std::env::var("TLLM_INK_PF_GROUP").is_ok_and(|v| v == "0")
+            && std::env::var("TLLM_INK_PF_GROUP").is_ok_and(|v| v == "1")
     }
 
     /// Grouped prefill MoE: align -> tiles -> up GEMM + SiTU -> down GEMM (accumulates into zeroed `out`).
