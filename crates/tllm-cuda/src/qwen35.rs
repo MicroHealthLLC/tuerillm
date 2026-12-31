@@ -913,6 +913,29 @@ impl Qwen35Backend {
             load_w(&g, &s, if g.has_tensor("output.weight") { "output.weight" } else { "token_embd.weight" })?;
         let max_rows = opts.max_rows.clamp(1, 8192);
         let sc = Scratch::new(&s, &cfg, max_rows)?;
+        // prefill dense projections (Q4_K / Q6_K): dequantize to bf16 scratch + pipelined tensor-core GEMM
+        if std::env::var_os("TLLM_Q35_NO_PIPE").is_none() {
+            let h = cfg.hidden;
+            let nhd = cfg.n_heads * cfg.head_dim;
+            let w_elems = [
+                h * cfg.conv_dim(),
+                h * cfg.value_dim(),
+                h * 2 * nhd,
+                h * nhd,
+                h * cfg.n_ff_dense,
+                h * cfg.n_ff_shared,
+                h * 3 * h * usize::from(cfg.plain),
+            ]
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+            let max_in = [h, cfg.value_dim(), nhd, cfg.n_ff_dense, cfg.n_ff_shared].into_iter().max().unwrap_or(h);
+            if let Err(e) = k.reserve_gemm_pipe(w_elems, max_rows * max_in) {
+                tracing::warn!(
+                    "Qwen3.5: bf16 GEMM scratch unavailable ({e}); prefill projections use the tiled kernel"
+                );
+            }
+        }
         Ok(Self {
             cfg,
             ctx,
