@@ -1317,10 +1317,6 @@ impl Qwen4GpuDecoder {
             reads.push((&s.staging_logits, n_rows * vocab));
         }
         let logits = if reads.is_empty() {
-            if sample_req.is_some() {
-                // Nothing else polls the device: complete the submitted graph so the sample record's map fires.
-                crate::profile::wait(device);
-            }
             None
         } else {
             let r = read_staging(device, &reads);
