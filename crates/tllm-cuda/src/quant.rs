@@ -47,7 +47,7 @@ pub struct PreQuantizedHost {
 impl PreQuantizedHost {
     /// Prepare a host byte buffer from raw GGUF slice `raw`, applying `isq` once on CPU if applicable.
     pub fn from_raw_slice(ty: GgmlType, raw: &[u8], n_in: usize, n_out: usize, isq: IsqMode) -> Result<Self> {
-        if !ty.has_gpu_kernel() {
+        if !(ty.has_gpu_kernel() || ty.has_native_iq_kernel()) {
             // IQ2/IQ3/IQ1/Q1_0: no native dequant kernel yet; requantize to Q8_0 (near-lossless, fast kernels).
             let packed = requant_to_q8_0(ty, raw, n_in, n_out)?;
             return Ok(Self { ty: GgmlType::Q8_0, bytes: packed, n_in, n_out });
@@ -453,7 +453,7 @@ impl QuantWeight {
         stream: &Arc<CudaStream>,
         isq: IsqMode,
     ) -> Result<Self> {
-        if !ty.has_gpu_kernel() {
+        if !(ty.has_gpu_kernel() || ty.has_native_iq_kernel()) {
             let packed = requant_to_q8_0(ty, raw, n_in, n_out)?;
             return Ok(Self {
                 bytes: upload_padded(stream, &packed)?,
