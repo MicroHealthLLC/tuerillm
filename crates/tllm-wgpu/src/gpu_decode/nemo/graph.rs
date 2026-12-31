@@ -1,7 +1,7 @@
 //! Command recording of the NemoChonk resident graph (see the parent module for the design).
 
 use super::*;
-use crate::cpu::{NemoGdpDesc, NemoIdxDesc};
+use crate::cpu::{NemoGdpDesc, NemoIdxDesc, NemoMoeDesc};
 
 /// The block output waiting to be folded into the streams by the next hyper-connection read.
 struct Pending<'a> {
@@ -477,7 +477,7 @@ impl NemoGpuDecoder {
     }
 
     /// The squared-ReLU dense FFN or the latent MoE of layer `il` (`cur` = FFN-block input, `sc` = router input).
-    fn ffn_layer(&self, accel: &WgpuAccel, r: &mut Rec, il: usize, m: usize) -> Result<()> {
+    fn ffn_layer(&self, accel: &WgpuAccel, r: &mut Rec, inner: &CpuGgufBackend, il: usize, m: usize) -> Result<()> {
         let s = &self.s;
         let h = self.desc.hidden;
         match &self.desc.layers[il].ffn {
@@ -488,56 +488,14 @@ impl NemoGpuDecoder {
                 self.mm(accel, r, down, &s.fu, &s.fo, m)
             }
             NemoFfnDesc::Moe(mx) => {
-                let lb = &self.layers[il];
-                let pl = &accel.pipelines;
-                let n_slots = m * mx.top_k;
-                let grouped =
-                    m > 1 && n_slots as u32 <= r.max_wg && std::env::var_os("TLLM_WGPU_NO_MOE_GROUPING").is_none();
-                self.mm(accel, r, &mx.router, &s.sc, &s.moe_logits, m)?;
-                self.mm(accel, r, &mx.latent_down, &s.sc, &s.lat, m)?;
-                let r_prm = MoeRouteParams {
-                    n_tokens: m as u32,
-                    n_experts: mx.n_experts as u32,
-                    top_k: mx.top_k as u32,
-                    use_sigmoid: 1,
-                    norm_weights: 1,
-                    has_bias: 1,
-                    weights_scale: self.desc.expert_weights_scale,
-                    _p: 0,
-                };
-                let bias = lb.router_bias.as_ref().context("router bias")?;
-                self.nemh.route_jobs(r, &r_prm, &s.moe_logits, bias, &s.moe_route, &s.moe_jobs, &s.moe_jobs_dn, m)?;
-                if grouped {
-                    let ub = accel.expert_banks.get(&mx.up_exps).context("expert bank")?;
-                    let db = accel.expert_banks.get(&mx.down_exps).context("expert bank")?;
-                    self.nemh.group_jobs(
-                        r,
-                        &s.moe_route,
-                        &s.moe_jobs,
-                        &s.moe_jobs_dn,
-                        &s.moe_args,
-                        n_slots,
-                        mx.top_k,
-                        mx.n_experts,
-                        pl.moe.mul_mat_id_groups_for(ub.ty, ub.n_out, ub.n_in, r.max_wg),
-                        pl.moe.mul_mat_id_groups_for(db.ty, db.n_out, db.n_in, r.max_wg),
-                    )?;
+                let hot = self.moe_hot[il];
+                if hot == usize::MAX {
+                    self.moe_resident(accel, r, il, mx, m)?;
+                } else {
+                    self.moe_split(accel, r, inner, il, mx, m, hot)?;
                 }
-                // Shared expert up projection runs beside the routed experts; one activation pass covers both.
-                self.mm(accel, r, &mx.sh_up, &s.cur, &s.sh_fm, m)?;
-                self.mul_mat_id(accel, r, &mx.up_exps, &s.lat, &s.moe_jobs, &s.moe_fm, n_slots, grouped.then_some(0))?;
-                self.relu2c(r, &s.sh_fm, m * mx.sh_up.n_out, &s.moe_fm, n_slots * mx.inter)?;
-                self.mul_mat_id(
-                    accel,
-                    r,
-                    &mx.down_exps,
-                    &s.moe_fm,
-                    &s.moe_jobs_dn,
-                    &s.moe_fd,
-                    n_slots,
-                    grouped.then_some(16),
-                )?;
-                self.nemh.finish(r, &s.moe_fd, &s.moe_route, None, &self.dummy, &s.lat_out, m, mx.latent, mx.top_k)?;
+                let lb = &self.layers[il];
+                let s = &self.s;
                 let rn = lb.routed_norm.as_ref().context("routed norm")?;
                 self.rms(accel, r, &s.lat_out, rn, &s.lat_n, m, mx.latent)?;
                 self.mm(accel, r, &mx.latent_up, &s.lat_n, &s.fo, m)?;
@@ -547,12 +505,193 @@ impl NemoGpuDecoder {
         }
     }
 
+    /// Routed experts of one layer: up, activation (plus the shared expert's when `with_shared`), down, weighted
+    /// combine into `lat_out`. `route` is final; `build_jobs` packs / groups the job tables from it first.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_routed(
+        &self,
+        accel: &WgpuAccel,
+        r: &mut Rec,
+        mx: &NemoMoeDesc,
+        m: usize,
+        grouped: bool,
+        n_exp_ids: usize,
+        build_jobs: bool,
+        with_shared: bool,
+    ) -> Result<()> {
+        let s = &self.s;
+        let pl = &accel.pipelines;
+        let n_slots = m * mx.top_k;
+        if build_jobs {
+            if grouped {
+                let ub = accel.expert_banks.get(&mx.up_exps).context("expert bank")?;
+                let db = accel.expert_banks.get(&mx.down_exps).context("expert bank")?;
+                self.nemh.group_jobs(
+                    r,
+                    &s.moe_route,
+                    &s.moe_jobs,
+                    &s.moe_jobs_dn,
+                    &s.moe_args,
+                    n_slots,
+                    mx.top_k,
+                    n_exp_ids,
+                    pl.moe.mul_mat_id_groups_for(ub.ty, ub.n_out, ub.n_in, r.max_wg),
+                    pl.moe.mul_mat_id_groups_for(db.ty, db.n_out, db.n_in, r.max_wg),
+                )?;
+            } else {
+                for (mode, jobs) in [(0u32, &s.moe_jobs), (1u32, &s.moe_jobs_dn)] {
+                    let prm = MoePackJobsParams { n_tokens: m as u32, top_k: mx.top_k as u32, mode, _p: 0 };
+                    r.dispatch(
+                        &pl.moe.pack_jobs,
+                        &pl.moe.layout_ro_rw,
+                        &[&s.moe_route, jobs],
+                        bytemuck::bytes_of(&prm),
+                        ((n_slots as u32).div_ceil(64), 1, 1),
+                    )?;
+                }
+            }
+        }
+        if with_shared {
+            self.mm(accel, r, &mx.sh_up, &s.cur, &s.sh_fm, m)?;
+        }
+        self.mul_mat_id(accel, r, &mx.up_exps, &s.lat, &s.moe_jobs, &s.moe_fm, n_slots, grouped.then_some(0))?;
+        if with_shared {
+            self.relu2c(r, &s.sh_fm, m * mx.sh_up.n_out, &s.moe_fm, n_slots * mx.inter)?;
+        } else {
+            self.relu2c(r, &s.moe_fm, n_slots * mx.inter, &self.dummy_rw, 0)?;
+        }
+        self.mul_mat_id(accel, r, &mx.down_exps, &s.moe_fm, &s.moe_jobs_dn, &s.moe_fd, n_slots, grouped.then_some(16))?;
+        self.nemh.finish(r, &s.moe_fd, &s.moe_route, None, &self.dummy, &s.lat_out, m, mx.latent, mx.top_k)
+    }
+
+    /// Every expert resident: router + job tables in one dispatch, then the routed experts.
+    fn moe_resident(&self, accel: &WgpuAccel, r: &mut Rec, il: usize, mx: &NemoMoeDesc, m: usize) -> Result<()> {
+        let s = &self.s;
+        let n_slots = m * mx.top_k;
+        let grouped = m > 1 && n_slots as u32 <= r.max_wg && std::env::var_os("TLLM_WGPU_NO_MOE_GROUPING").is_none();
+        self.mm(accel, r, &mx.router, &s.sc, &s.moe_logits, m)?;
+        self.mm(accel, r, &mx.latent_down, &s.sc, &s.lat, m)?;
+        let bias = self.layers[il].router_bias.as_ref().context("router bias")?;
+        self.nemh.route_jobs(
+            r,
+            &self.route_params(mx, m),
+            &s.moe_logits,
+            bias,
+            &s.moe_route,
+            &s.moe_jobs,
+            &s.moe_jobs_dn,
+            m,
+        )?;
+        if grouped {
+            // The job tables exist already; only the grouping needs rebuilding from the route.
+            self.moe_routed(accel, r, mx, m, true, mx.n_experts, true, true)
+        } else {
+            self.moe_routed(accel, r, mx, m, false, mx.n_experts, false, true)
+        }
+    }
+
+    fn route_params(&self, mx: &NemoMoeDesc, m: usize) -> MoeRouteParams {
+        MoeRouteParams {
+            n_tokens: m as u32,
+            n_experts: mx.n_experts as u32,
+            top_k: mx.top_k as u32,
+            use_sigmoid: 1,
+            norm_weights: 1,
+            has_bias: 1,
+            weights_scale: self.desc.expert_weights_scale,
+            _p: 0,
+        }
+    }
+
+    /// End the open compute pass and submit what was recorded so far; a fresh encoder takes over.
+    fn flush(&self, accel: &WgpuAccel, r: &mut Rec) {
+        r.pass = None;
+        let done = std::mem::replace(
+            r.enc(),
+            accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nemo_forward_seg") }),
+        );
+        crate::profile::submit(&accel.queue, done.finish());
+    }
+
+    fn resume(&self, r: &mut Rec) {
+        let pass = r
+            .enc()
+            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nemo_forward_seg"),
+                timestamp_writes: None,
+            })
+            .forget_lifetime();
+        r.pass = Some(pass);
+    }
+
+    /// A layer whose banks hold only `hot` experts: route on the GPU, read the picks back, let the expert arena copy
+    /// the missing experts into slots (GPU-only policy: extra waves instead of CPU compute), then run the experts.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_split(
+        &self,
+        accel: &WgpuAccel,
+        r: &mut Rec,
+        inner: &CpuGgufBackend,
+        il: usize,
+        mx: &NemoMoeDesc,
+        m: usize,
+        hot: usize,
+    ) -> Result<()> {
+        let s = &self.s;
+        let pl = &accel.pipelines;
+        let n_slots = m * mx.top_k;
+        let grouped = m > 1 && n_slots as u32 <= r.max_wg && std::env::var_os("TLLM_WGPU_NO_MOE_GROUPING").is_none();
+        self.mm(accel, r, &mx.router, &s.sc, &s.moe_logits, m)?;
+        self.mm(accel, r, &mx.latent_down, &s.sc, &s.lat, m)?;
+        let bias = self.layers[il].router_bias.as_ref().context("router bias")?;
+        r.dispatch(
+            &pl.moe.route,
+            &pl.layout_ro_ro_rw,
+            &[&s.moe_logits, bias, &s.moe_route],
+            bytemuck::bytes_of(&self.route_params(mx, m)),
+            (m as u32, 1, 1),
+        )?;
+        r.pass = None;
+        r.enc().copy_buffer_to_buffer(&s.moe_route, 0, &s.staging_seg, 0, (n_slots * 2 * 4) as u64);
+        self.flush(accel, r);
+        let host_turn = crate::profile::scope(crate::profile::Bucket::HostTurn);
+        let mut route = read_seg(&accel.device, &s.staging_seg, n_slots * 2, 0, 0)?.route;
+        let banks = [&mx.up_exps, &mx.down_exps];
+        let ro = arena_route(&self.moe_cache, il, hot, &mut route, mx.top_k, &banks, inner, accel)?;
+        anyhow::ensure!(
+            ro.cold.is_empty(),
+            "NemoChonk: experts outside the VRAM arena would run on the CPU (unset TLLM_EXPERT_CPU_OVERLAP)"
+        );
+        accel.queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&route));
+        drop(host_turn);
+        self.resume(r);
+        self.moe_routed(accel, r, mx, m, grouped, hot, true, true)?;
+        if !ro.waves.is_empty() {
+            // More distinct experts than slots: keep this wave's output, then copy the next group in (the GPU waits
+            // for it) and run it, summing the partial combines.
+            self.copy(r, &s.lat_out, &s.lat_acc, m * mx.latent, 0, 0)?;
+            for wave in &ro.waves {
+                self.flush(accel, r);
+                let _host_turn = crate::profile::scope(crate::profile::Bucket::HostTurn);
+                arena_wave_load(&self.moe_cache, wave, &banks, inner, accel)?;
+                accel.queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&wave.route));
+                drop(_host_turn);
+                self.resume(r);
+                self.moe_routed(accel, r, mx, m, grouped, hot, true, false)?;
+                self.add(r, &s.lat_acc, &s.lat_out, m * mx.latent)?;
+            }
+            self.copy(r, &s.lat_acc, &s.lat_out, m * mx.latent, 0, 0)?;
+        }
+        Ok(())
+    }
+
     /// Record one whole forward of `m` tokens at `pos0` into `r`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record(
         &self,
         accel: &WgpuAccel,
         r: &mut Rec,
+        inner: &CpuGgufBackend,
         gs: &GpuSeq,
         m: usize,
         pos0: usize,
@@ -588,7 +727,7 @@ impl NemoGpuDecoder {
             if let (Some(fnorm), Some(_)) = (&lb.ffn_norm, &l.hc_ffn) {
                 let ffn_read = HcRead { r_off: base + HC_FLOATS, norm: fnorm, out: &s.cur };
                 self.hc(r, pending.as_ref(), [Some(&ffn_read), None], 0, m)?;
-                self.ffn_layer(accel, r, il, m)?;
+                self.ffn_layer(accel, r, inner, il, m)?;
                 pending = Some(Pending { upd: &s.fo, w_off: base + HC_FLOATS });
             }
         }
@@ -652,6 +791,7 @@ impl NemoGpuDecoder {
         }
         let has_gdp = self.gdp_dims.iter().any(Option::is_some);
         let ck_on = all_logits && has_gdp && self.ensure_ck(accel, seq, m + 1);
+        self.moe_cache.lock().unwrap_or_else(|e| e.into_inner()).stats.tokens += m as u64;
         let queue = &accel.queue;
         let device = &accel.device;
         let (reset, restore) = {
@@ -695,7 +835,7 @@ impl NemoGpuDecoder {
             .forget_lifetime();
         let mut r =
             Rec { device, queue, params: &self.params, pass: Some(pass), slot: 0, max_wg, enc: Some(enc), timer: None };
-        let rec = self.record(accel, &mut r, &gs, m, start_pos, logit_rows, all_logits, ck_on);
+        let rec = self.record(accel, &mut r, &*inner, &gs, m, start_pos, logit_rows, all_logits, ck_on);
         r.pass = None;
         let mut enc = r.enc.take().context("encoder")?;
         if let Err(e) = rec {
