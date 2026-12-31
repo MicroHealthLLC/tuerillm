@@ -1787,18 +1787,69 @@ pub(crate) enum IqKind {
 
 /// Append a `const NAME = array<u32, N>(...)` WGSL table built from a Rust `u32` table.
 pub(crate) fn wgsl_u32_table(dst: &mut String, name: &str, table: &[u32]) {
-    dst.push_str(&format!("const {name} = array<u32, {}>(\n", table.len()));
+    // Module-scope `const` arrays indexed dynamically are materialised per invocation by naga (local memory;
+    // 7 GB/s for the 8 KiB IQ2_S grid). The table lives in workgroup memory instead and is filled once per
+    // workgroup by `<name>_init`, which [`inject_table_init`] calls at the top of `main`.
+    let n = table.len();
+    dst.push_str(&format!("const {name}_c = array<u32, {n}>(\n"));
     for (i, &v) in table.iter().enumerate() {
         if i % 8 == 0 {
             dst.push_str("    ");
         }
         dst.push_str(&format!("0x{v:08x}u"));
-        if i + 1 < table.len() {
+        if i + 1 < n {
             dst.push_str(if i % 8 == 7 { ",\n" } else { ", " });
         } else {
             dst.push_str("\n);\n");
         }
     }
+    dst.push_str(&format!(
+        "var<workgroup> {name}: array<u32, {n}>;\nfn {name}_init(tid: u32, nt: u32) {{\n    for (var i: u32 = tid; i < {n}u; i = i + nt) {{\n        {name}[i] = {name}_c[i];\n    }}\n}}\n"
+    ));
+}
+
+/// Insert the `<table>_init` calls + one `workgroupBarrier()` at the top of `fn main` for every table emitted by
+/// [`wgsl_u32_table`] (no-op for sources without tables). The thread id comes from whichever local-invocation builtin
+/// the entry point already declares.
+pub(crate) fn inject_table_init(src: String) -> String {
+    let names: Vec<String> = src
+        .match_indices("_init(tid: u32, nt: u32)")
+        .filter_map(|(i, _)| {
+            let head = &src[..i];
+            let start = head.rfind("fn ")? + 3;
+            Some(head[start..].to_string())
+        })
+        .collect();
+    if names.is_empty() {
+        return src;
+    }
+    let Some(m) = src.find("fn main(") else { return src };
+    let Some(open) = src[m..].find(") {").map(|i| i + m + 3) else { return src };
+    let sig = &src[m..open];
+    let wg_128 = src[..m].rfind("@compute").is_some_and(|c| src[c..m].contains("workgroup_size(16, 8"));
+    let name_of = |builtin: &str| -> Option<String> {
+        let i = sig.find(builtin)?;
+        let rest = &sig[i + builtin.len()..];
+        let rest = rest.trim_start_matches(')').trim_start();
+        Some(rest.split(':').next()?.trim().to_string())
+    };
+    let (tid, nt) = if let Some(n) = name_of("local_invocation_index") {
+        (n, if wg_128 { 128 } else { 64 })
+    } else if let Some(n) = name_of("local_invocation_id") {
+        if wg_128 {
+            (format!("({n}.y * 16u + {n}.x)"), 128)
+        } else {
+            (format!("{n}.x"), 64)
+        }
+    } else {
+        return src;
+    };
+    let mut ins = String::new();
+    for n in names {
+        ins.push_str(&format!("\n    {n}_init({tid}, {nt}u);"));
+    }
+    ins.push_str("\n    workgroupBarrier();");
+    format!("{}{}{}", &src[..open], ins, &src[open..])
 }
 
 const IQ_COMMON_WGSL: &str = r#"
@@ -1877,14 +1928,18 @@ fn iq1_part(idx: u32, neg: bool, xi: u32) -> vec4<f32> {
 "#;
 
 const IQ_IQ4_WGSL: &str = r#"
-const kvalues_iq4nl = array<i32, 16>(-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+fn kvq(n: u32) -> f32 {
+    let hi = (n & 8u) != 0u;
+    let w = select(select(0xbfad9881u, 0xf6eaddcfu, (n & 4u) != 0u), select(0x26190d01u, 0x71594535u, (n & 4u) != 0u), hi);
+    return f32(bitcast<i32>(w << (24u - (n & 3u) * 8u)) >> 24u);
+}
 
 fn kv4(word: u32, sh: u32) -> vec4<f32> {
     return vec4<f32>(
-        f32(kvalues_iq4nl[(word >> sh) & 15u]),
-        f32(kvalues_iq4nl[(word >> (sh + 8u)) & 15u]),
-        f32(kvalues_iq4nl[(word >> (sh + 16u)) & 15u]),
-        f32(kvalues_iq4nl[(word >> (sh + 24u)) & 15u]),
+        kvq((word >> sh) & 15u),
+        kvq((word >> (sh + 8u)) & 15u),
+        kvq((word >> (sh + 16u)) & 15u),
+        kvq((word >> (sh + 24u)) & 15u),
     );
 }
 
@@ -2101,6 +2156,10 @@ pub(crate) fn iq_kernel_sg_wgsl(kind: IqKind, moe: bool) -> String {
 }
 
 fn iq_kernel_wgsl_mode(kind: IqKind, moe: bool, subgroup: bool) -> String {
+    inject_table_init(iq_kernel_wgsl_mode_raw(kind, moe, subgroup))
+}
+
+fn iq_kernel_wgsl_mode_raw(kind: IqKind, moe: bool, subgroup: bool) -> String {
     let (block_bytes, block_w, items, body) = kind.spec();
     let o_unit = if subgroup { crate::kquant_shaders::SG_OUT_PER_WG } else { 1 };
     let mut s = String::with_capacity(16 * 1024);
@@ -4601,7 +4660,7 @@ mod tests {
         {
             assert!(has_wgsl_matvec(ty), "expected WGSL kernel support for {ty:?}");
         }
-        assert!(!has_wgsl_matvec(GgmlType::TQ1_0));
+        assert!(has_wgsl_matvec(GgmlType::TQ1_0) && !has_wgsl_matvec(GgmlType::Q8_1));
     }
 
     #[test]

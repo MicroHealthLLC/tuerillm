@@ -105,14 +105,18 @@ fn tq1_t4(w: u32, p: u32) -> vec4<f32> {
     return vec4<f32>(t) - vec4<f32>(1.0);
 }
 
-const kvalues_iq4nl_g = array<i32, 16>(-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+fn kvq_g(n: u32) -> f32 {
+    let hi = (n & 8u) != 0u;
+    let w = select(select(0xbfad9881u, 0xf6eaddcfu, (n & 4u) != 0u), select(0x26190d01u, 0x71594535u, (n & 4u) != 0u), hi);
+    return f32(bitcast<i32>(w << (24u - (n & 3u) * 8u)) >> 24u);
+}
 
 fn kvg4(word: u32) -> vec4<f32> {
     return vec4<f32>(
-        f32(kvalues_iq4nl_g[word & 15u]),
-        f32(kvalues_iq4nl_g[(word >> 8u) & 15u]),
-        f32(kvalues_iq4nl_g[(word >> 16u) & 15u]),
-        f32(kvalues_iq4nl_g[(word >> 24u) & 15u]),
+        kvq_g(word & 15u),
+        kvq_g((word >> 8u) & 15u),
+        kvq_g((word >> 16u) & 15u),
+        kvq_g((word >> 24u) & 15u),
     );
 }
 
@@ -469,5 +473,5 @@ pub(crate) fn gemm_wgsl_for(ty: GgmlType) -> String {
          \x20           sb[bdst + 4u] = v[1].x; sb[bdst + 5u] = v[1].y; sb[bdst + 6u] = v[1].z; sb[bdst + 7u] = v[1].w;\n",
     );
     s.push_str(&main);
-    s
+    crate::shaders::inject_table_init(s)
 }

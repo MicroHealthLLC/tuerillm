@@ -1116,6 +1116,10 @@ const SG_BODY: &str = r#"
 
 /// Generate a dense `matvec` or grouped `mul_mat_id` kernel (entry point `main`).
 pub(crate) fn matvec_wgsl(kind: QKind, layout: Layout, reduce: Reduce) -> String {
+    crate::shaders::inject_table_init(matvec_wgsl_raw(kind, layout, reduce))
+}
+
+fn matvec_wgsl_raw(kind: QKind, layout: Layout, reduce: Reduce) -> String {
     let (be, bb, ipb) = kind.geom();
     let mut s = String::new();
     s.push_str(match layout {
@@ -1253,6 +1257,10 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 /// `out = (add ? out : 0) + scale * dot * (og == NONE ? 1 : tab[og + o])` fused in. Generated from the same
 /// per-type `item_dot` routines as [`matvec_wgsl`], so it covers every quant type those cover.
 pub(crate) fn small_matvec_wgsl(kind: QKind) -> String {
+    crate::shaders::inject_table_init(small_matvec_wgsl_raw(kind))
+}
+
+fn small_matvec_wgsl_raw(kind: QKind) -> String {
     let (be, bb, ipb) = kind.geom();
     let mut s = String::from(SMALL_MV_HEAD);
     s.push_str(HELPERS);
@@ -1499,6 +1507,10 @@ const GLU_SG_BODY: &str = r#"
 /// `(params, x4, gate_w, up_w, out)`. The weight offsets are applied by this generator (`w_off` /
 /// `w2_off`), so it must not go through [`crate::wview::patch_weight_wgsl`].
 pub(crate) fn glu_matvec_wgsl(kind: QKind, reduce: Reduce) -> String {
+    crate::shaders::inject_table_init(glu_matvec_wgsl_raw(kind, reduce))
+}
+
+fn glu_matvec_wgsl_raw(kind: QKind, reduce: Reduce) -> String {
     let (be, bb, ipb) = kind.geom();
     let mut s = String::new();
     s.push_str(GLU_HEAD);
@@ -1703,7 +1715,10 @@ mod tests {
                 let sg = matvec_wgsl(kind, layout, Reduce::Subgroup);
                 validate(&format!("{kind:?}/{layout:?}/subgroup"), &sg, true);
                 assert!(sg.contains("subgroupAdd") && !tree.contains("subgroupAdd"));
-                assert!(!sg.contains("workgroupBarrier"));
+                assert!(
+                    !sg.contains("workgroupBarrier") || sg.contains("_init(tid"),
+                    "only the one-time shared-table fill may barrier"
+                );
             }
         }
         for kind in [QKind::Q2K, QKind::Q3K, QKind::NVFP4] {
@@ -1728,7 +1743,10 @@ mod tests {
                 let sg = crate::shaders::iq_kernel_sg_wgsl(kind, moe);
                 validate(&format!("{kind:?}/moe={moe}/subgroup"), &sg, true);
                 assert!(sg.contains("subgroupAdd"));
-                assert!(!sg.contains("workgroupBarrier"));
+                assert!(
+                    !sg.contains("workgroupBarrier") || sg.contains("_init(tid"),
+                    "only the one-time shared-table fill may barrier"
+                );
             }
         }
     }
