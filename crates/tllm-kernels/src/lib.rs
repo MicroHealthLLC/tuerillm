@@ -15,6 +15,8 @@
 #![cfg_attr(target_arch = "nvptx64", feature(abi_ptx, stdarch_nvptx, asm_experimental_arch))]
 
 pub mod ink;
+#[path = "../../tllm-core/src/iq_grids.rs"]
+pub mod iq_grids;
 pub mod math;
 
 // ----------------------------------------------------------------------------
