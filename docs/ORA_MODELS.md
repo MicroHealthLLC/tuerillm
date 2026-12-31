@@ -202,3 +202,25 @@ Architectures: Glimmer `muse-glimmer` (dense, 52 layers, hidden 6656, ffn 19968,
 | `blk.N.ffn_down.weight` | Q8_0 x3 |
 | `blk.N.ffn_gate.weight` | Q8_0 x3 |
 | `blk.N.ffn_up.weight` | Q8_0 x3 |
+
+## Status and measurements (RTX 4090D, GPU 0 of llmnode1, Vulkan, 2026-12-31)
+
+Kernel coverage: every type in the census (including IQ1_S/IQ1_M, IQ2_*, IQ3_*, IQ4_XS, Q2_0, NVFP4, Q4_K-Q6_K, Q8_0, BF16) has a GPU matvec, GEMM and (MoE) `mul_mat_id` kernel (contract test `every_desktop_quant_has_matvec_gemm_and_mul_mat_id`, added by the desktop-quant work). All three models load on the resident GPU graph (`resident graph true`) from the real Ora files.
+
+Decode / pp512 (tok/s), `gen_bench` (TueriLLM) vs `llama-bench -ngl 999 -fa 1` (llama.cpp master 43f93ee, Vulkan, same GPU, same file, no drafter):
+
+| model / variant | TueriLLM tg128 | TueriLLM pp512 | llama.cpp tg128 | llama.cpp pp512 |
+|---|---|---|---|---|
+| Glimmer 2.5bpw | 22.2 | 229 | 44.2 | 2114 (noisy) |
+| Glimmer 3.1bpw | 23.2 | 227 | 42.6 | 1885 (noisy) |
+| Qwen4 2.6bpw | 28.5 | 347 | 139.4 | 2409 |
+| Qwen4 3.5bpw | 35.4 | 382 | 92.6 | 726 (noisy) |
+| Inkling 2.4bpw | 40.8 | 288 | 88.1 | 2765 (noisy) |
+| Inkling 2.6bpw | 40.9 | 209 | 86.4 | 4402 |
+
+TueriLLM does not beat llama.cpp yet. Findings that explain the gap:
+* Glimmer: before the workgroup-table fix the IQ matvecs ran at 5.9 tok/s (per-thread private grid arrays: IQ2_S 1.6 ms per FFN matvec). With tables in workgroup memory: 22-26 tok/s. Per-type effective bandwidth is still only 180-470 GB/s of ~1000 GB/s (IQ2_XXS worst at ~180, IQ3_S best at ~470). Next step: int8 activations + `dot4I8Packed` (what llama.cpp's mul_mat_vecq does) instead of f32 dequant+FMA.
+* Inkling: wall 21 ms/token but only ~7 ms is GPU time; 11 ms is host command recording for 1533 dispatches (record-bound). Fewer/fused dispatches or recording the next token while the GPU runs is the fix.
+* Qwen4 and prefill (pp512) GEMMs are far from llama.cpp's coopmat/int-dot paths.
+* Drafters: the DFlash-2 drafter file loads and a chain runs, but acceptance is 0/1320 on Glimmer 3.1bpw and the drafter runs on the CPU (`spec.rs`), so spec decode is currently a net loss (1.9 tok/s). Tap-layer off-by-one (input vs output of `target_layers`) was tried and did not fix it; compare against `src/models/dflash2.cpp` in llama.cpp. dspark (Inkling) is architecture `dflash` with a Markov head and is not implemented in `spec.rs`. Qwen4's MTP head is in the file (`blk.40.nextn.*`, Q4_K) but not wired. None of the three drafters is on by default.
+* llama.cpp tg here (Vulkan) is lower than the card's CUDA-era numbers (Glimmer 3.1bpw 68.9 on a 4090).
