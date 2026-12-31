@@ -3991,7 +3991,11 @@ impl Kernels {
         let n_splits =
             Self::decode_gqa_splits(batch, max_blocks_per_seq, block_size, n_q_heads, n_kv_heads, head_dim, window);
         let f = &self.paged_attn_decode_gqa[(head_dim / 128).trailing_zeros() as usize];
-        let cfg = LaunchConfig { grid_dim: (ctas, n_splits, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        // Query-head groups per KV head (the kernel uses them only for short contexts, see the kernel docs).
+        let g_tot = n_q_heads / n_kv_heads.max(1);
+        let hgroups: u32 =
+            if head_dim == 128 && g_tot >= 8 && !std::env::var("TLLM_ATTN_HG").is_ok_and(|v| v == "1") { 4 } else { 1 };
+        let cfg = LaunchConfig { grid_dim: (ctas, n_splits, hgroups), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(f);
         lb.arg(&mut *out)
             .arg(&self.partials)

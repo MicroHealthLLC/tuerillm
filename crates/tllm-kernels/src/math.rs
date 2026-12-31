@@ -298,6 +298,9 @@ unsafe fn iq1_emit(idx: u32, dl: f32, delta: f32) -> [f32; 8] {
 }
 
 /// Decode 8 elements starting at element `e` (a multiple of 8) of an IQ-type row (`ty` in 16..=22, 29).
+///
+/// # Safety
+/// `row` must point to a whole IQ row of the given type covering element `e + 7`.
 #[inline(always)]
 pub unsafe fn dequant_iq8(row: *const u8, e: u32, ty: u32) -> [f32; 8] {
     let r = e & 255;
