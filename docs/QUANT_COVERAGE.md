@@ -28,6 +28,15 @@ Status of this section: static audit of the code at the commit that introduced i
 | Q1_0 | **ERROR** (except inkling: Q8_0) | yes, requant -> Q8_0 | Q8_0 kernel | Q8_0 kernel | Q8_0 kernel |
 | Q2_0 | **ERROR** (inkling: Q8_0; qwen4 experts: native raw bytes) | yes, requant -> Q8_0 | Q8_0 kernel | Q8_0 kernel | Q8_0 kernel (qwen4 keeps native expert kernel) |
 
+**Update (native `mmvq` port, `tllm-kernels/src/kernels/mmvq.rs`):** IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S, Q1_0, Q2_0
+(`has_gpu_kernel` is now true, no Q8_0 requant), Q4_1, Q5_1, IQ4_NL, IQ4_XS, Q2_K, Q3_K, TQ1_0, TQ2_0, NVFP4 and Q4_0/Q5_0/Q4_K/Q5_K/Q6_K
+decode through one dp4a GEMV (`mmvq_<type>_m{1,2,4,8}`, port of llama.cpp `mmvq.cu`/`vecdotq.cuh`) plus FP8 E4M3 `gemv_fp8_e4m3_f32`. 4090D, m=1,
+160 MB of weights: 950-962 GB/s for Q4_0..Q6_K, Q4_1, Q5_1, IQ4_*, Q3_K, Q2_K, TQ2_0, NVFP4, IQ3_*, Q2_0; 716-849 for IQ2_*, IQ1_*, Q1_0;
+TQ1_0 589 and FP8 530. m=8 is decode-bound (loses to llama.cpp by 1.5-3x on IQ2/IQ1/Q2_K). Qwen4/Inkling expert kernels
+use the same warp dot (`dot_row_warp`), `dory2` keeps quantized GGUF types native (`TLLM_D2_Q8=1` restores Q8_0 forcing).
+Still open: native prefill GEMM (mmq-style) and grouped (per-expert-batched) prefill MoE for K/IQ types; NemoChonk `GroupedMoe`
+(`mmvq_ids_*` exist, unwired); `expert_cache.rs` untested with the new types. Sections below describe the state before this update.
+
 Grouped-MoE caveat: `GroupedMoe::supports` only accepts Q8_0/MXFP4 (Q5_0 with frag layout), so MoE layers stored in
 any other type use per-expert dense launches (host sync, no CUDA graph). Not a load failure; a speed gap.
 
