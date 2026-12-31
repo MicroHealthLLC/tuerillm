@@ -58,6 +58,12 @@ const ARENA_BUDGET_BYTES: u64 = 96 << 20;
 /// Most KV splits of the decode attention.
 const ATTN_MAX_SPLITS: usize = 16;
 /// Shortest attended range that is worth splitting (`TLLM_WGPU_INK_ATTN_SPLIT_MIN` overrides; tests force `1`).
+/// Layers recorded between intermediate submits of a decode graph (`TLLM_WGPU_INK_SUBMIT_EVERY`, 0 = one submit).
+fn submit_every() -> usize {
+    static E: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("TLLM_WGPU_INK_SUBMIT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
+}
+
 fn attn_split_min_len() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -2585,6 +2591,24 @@ impl<'a, 'r> Gb<'a, 'r> {
         )
     }
 
+    /// Submit everything recorded so far and continue recording into a fresh encoder / pass. Dispatch parameter
+    /// slots are distinct per dispatch, so the writes queued for later dispatches do not touch in-flight work.
+    fn flush_submit(&mut self) {
+        if self.r.timer.is_some() || self.r.pass.is_none() {
+            return;
+        }
+        self.r.pass = None;
+        let fresh =
+            self.accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ink_forward") });
+        let old = std::mem::replace(self.enc, fresh);
+        crate::profile::submit(self.r.queue, old.finish());
+        self.r.pass = Some(
+            self.enc
+                .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ink_graph"), timestamp_writes: None })
+                .forget_lifetime(),
+        );
+    }
+
     fn pick(excl: &[usize]) -> usize {
         (0..5).find(|i| !excl.contains(i)).expect("five stream buffers")
     }
@@ -2606,6 +2630,10 @@ impl<'a, 'r> Gb<'a, 'r> {
         }
         let mut cur = 0usize;
         let mut st = GState { nblocks: 0, prelude: 0, prelude_n: 0, bank_n: 0, bank_out: usize::MAX };
+        // Decode: hand finished layers to the GPU while the host keeps recording the rest (record time is
+        // otherwise dead time before the single submit).
+        let flush_every = if m == 1 && d.moe_hot.iter().all(|&h| h == usize::MAX) { submit_every() } else { 0 };
+        let mut n_layers = 0usize;
         for (si, step) in d.steps.clone().into_iter().enumerate() {
             match step {
                 Step::PassStart(0) => {
@@ -2640,6 +2668,10 @@ impl<'a, 'r> Gb<'a, 'r> {
                         .collect();
                     self.layer(gs, slot, ip, cur, out, loop_idx, &next_ips, &mut st)?;
                     cur = out;
+                    n_layers += 1;
+                    if flush_every > 0 && n_layers % flush_every == 0 {
+                        self.flush_submit();
+                    }
                 }
             }
         }
