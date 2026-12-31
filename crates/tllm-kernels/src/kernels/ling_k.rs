@@ -1201,6 +1201,17 @@ unsafe fn group_w(row: *const u8, g: usize, ty: u32) -> [f32; 8] {
     }
     let mut w = [0.0f32; 8];
     let mut j = 0usize;
+    if ty == 41 {
+        // Q1_0: 128 elements / 18 B (`f16 d` + 16 sign bytes); group `g` is one byte of the block
+        let base = (g >> 4) * 18;
+        let d = math::f16_to_f32(*row.add(base), *row.add(base + 1));
+        let byte = *row.add(base + 2 + (g & 15));
+        while j < 8 {
+            w[j] = if (byte >> j) & 1 != 0 { d } else { -d };
+            j += 1;
+        }
+        return w;
+    }
     while j < 8 {
         w[j] = math::dequant_gguf_elem(row, g * 8 + j, ty);
         j += 1;

@@ -566,6 +566,10 @@ struct Scratch {
     pair_out: CudaSlice<f32>,
     a_xn: CudaSlice<u8>,
     a_mid: CudaSlice<u8>,
+    a_qrn: CudaSlice<u8>,
+    a_xg: CudaSlice<u8>,
+    a_oa: CudaSlice<u8>,
+    a_shm: CudaSlice<u8>,
     order: CudaSlice<u32>,
     tiles: CudaSlice<u32>,
     ntiles: CudaSlice<u32>,
@@ -768,7 +772,15 @@ impl Dsv4Backend {
             };
             devs.push(DevW { s, lk, token_embd, lm, output_norm, layers, engram, e_lo, e_hi });
         }
-        let max_context = opts.max_context.min(cfg.max_context).max(256);
+        let mut max_context = opts.max_context.min(cfg.max_context).max(256);
+        // the two-level candidate-block selection is not ported (same limit as the CPU reference): layers at or after
+        // `candidate_source_layer` may see at most `block_size * top_k_blocks` compressed rows
+        if let Some((bs, kb)) = cfg.cand {
+            let r = (cfg.cand_src..cfg.n_layers).filter_map(|i| Some(cfg.ratios[i]).filter(|&r| r > 0)).min();
+            if let Some(r) = r {
+                max_context = max_context.min(bs * kb * r);
+            }
+        }
         let min_ratio = cfg.ratios.iter().copied().filter(|&r| r > 0).min().unwrap_or(1);
         let score_cap = max_context / min_ratio + 2;
         // keep the score matrix (`rows x score_cap` f32) within 256 MiB
@@ -879,6 +891,10 @@ impl Dsv4Backend {
             pair_out: f(r * tk * n)?,
             a_xn: act(r * n)?,
             a_mid: act(r * tk * n_ff)?,
+            a_qrn: act(r * qa)?,
+            a_xg: act(r * in_g)?,
+            a_oa: act(r * c.o_groups * c.o_lora)?,
+            a_shm: act(r * nsh)?,
             order: u(r * tk)?,
             tiles: u(3 * max_tiles)?,
             ntiles: u(1)?,
@@ -1180,16 +1196,18 @@ impl Ctx<'_> {
         let kvw = c.kv_width(il);
         let eps = c.eps;
         // queries
-        l.wq_a.matmul(self.k, &mut sc.qr, &sc.curn, None, rows as u32)?;
+        let ok_cur = self.pre(&mut sc.a_xn, &sc.curn, c.hidden, rows)?;
+        self.mm(&l.wq_a, &mut sc.qr, &sc.curn, &sc.a_xn, ok_cur, rows)?;
         let qa = l.wq_a.n_out as u32;
         self.k.rms_norm(&mut sc.qrn, &sc.qr, &l.q_a_norm, eps, rows as u32, qa)?;
-        l.wq_b.matmul(self.k, &mut sc.q, &sc.qrn, None, rows as u32)?;
+        let ok_qrn = self.pre(&mut sc.a_qrn, &sc.qrn, l.wq_a.n_out, rows)?;
+        self.mm(&l.wq_b, &mut sc.q, &sc.qrn, &sc.a_qrn, ok_qrn, rows)?;
         {
             let (cs, sn) = if yarn { (&sc.ycos, &sc.ysin) } else { (&sc.pcos, &sc.psin) };
             self.rope(&mut sc.q, cs, sn, hd, nope, nh, rows)?;
         }
         // raw kv (K = V), stored RoPE'd
-        l.wkv.matmul(self.k, &mut sc.kv, &sc.curn, None, rows as u32)?;
+        self.mm(&l.wkv, &mut sc.kv, &sc.curn, &sc.a_xn, ok_cur, rows)?;
         self.k.rms_norm(&mut sc.kvn, &sc.kv, &l.kv_norm, eps, rows as u32, hd as u32)?;
         {
             let (cs, sn) = if yarn { (&sc.ycos, &sc.ysin) } else { (&sc.pcos, &sc.psin) };
@@ -1198,11 +1216,11 @@ impl Ctx<'_> {
         self.cache_store(&mut kv[il], Some(&sc.kvn), kvw, 0, hd, rows)?;
         // compressor
         if let Some(cw) = &l.comp {
-            cw.wkv.matmul(self.k, &mut sc.ckv, &sc.curn, None, rows as u32)?;
+            self.mm(&cw.wkv, &mut sc.ckv, &sc.curn, &sc.a_xn, ok_cur, rows)?;
             self.cache_store(&mut kv[il], Some(&sc.ckv), kvw, c.off_ckv(), hd, rows)?;
             match &cw.wgate {
                 Some(wg) => {
-                    wg.matmul(self.k, &mut sc.csc, &sc.curn, None, rows as u32)?;
+                    self.mm(wg, &mut sc.csc, &sc.curn, &sc.a_xn, ok_cur, rows)?;
                     self.cache_store(&mut kv[il], Some(&sc.csc), kvw, c.off_csc(), hd, rows)?;
                 }
                 None => self.cache_store(&mut kv[il], None, kvw, c.off_csc(), hd, rows)?,
@@ -1246,8 +1264,8 @@ impl Ctx<'_> {
                 let n_vis = (self.h.start + rows).checked_div(ratio).unwrap_or(0);
                 ensure!(n_vis <= bs * kb, "deepseek41: context exceeds the candidate-block limit ({} rows)", bs * kb);
             }
-            q_b.matmul(self.k, &mut sc.iq, &sc.qrn, None, rows as u32)?;
-            proj.matmul(self.k, &mut sc.iw, &sc.curn, None, rows as u32)?;
+            self.mm(q_b, &mut sc.iq, &sc.qrn, &sc.a_qrn, ok_qrn, rows)?;
+            self.mm(proj, &mut sc.iw, &sc.curn, &sc.a_xn, ok_cur, rows)?;
             self.rope(&mut sc.iq, &sc.ycos, &sc.ysin, c.idx_dim, c.idx_dim - rd, c.idx_heads, rows)?;
             let max_vis = (self.h.start + rows).div_ceil(ratio);
             let wscale = 1.0 / ((c.idx_dim * c.idx_heads) as f32).sqrt();
@@ -1303,18 +1321,43 @@ impl Ctx<'_> {
                 &sc.ap.slice(gi * rows * in_g..(gi + 1) * rows * in_g),
                 &mut sc.xg.slice_mut(0..rows * in_g),
             )?;
-            l.wo_a[gi].matmul(self.k, &mut sc.yg, &sc.xg, None, rows as u32)?;
+            let ok_xg = self.pre(&mut sc.a_xg, &sc.xg, in_g, rows)?;
+            self.mm(&l.wo_a[gi], &mut sc.yg, &sc.xg, &sc.a_xg, ok_xg, rows)?;
             let (gi32, g32, ol) = (gi as u32, g as u32, c.o_lora as u32);
             let mut lb = self.s().launch_builder(&self.d.lk.group_scatter);
             lb.arg(&mut sc.oa).arg(&sc.yg).arg(&gi32).arg(&g32).arg(&ol);
             // SAFETY: `oa` holds `rows * g * o_lora`, `yg` `rows * o_lora`.
             unsafe { lb.launch(cfg1((ol.div_ceil(256), rows as u32), 256)) }?;
         }
-        l.wo_b.matmul(self.k, &mut sc.att, &sc.oa, None, rows as u32)
+        let ok_oa = self.pre(&mut sc.a_oa, &sc.oa, g * c.o_lora, rows)?;
+        self.mm(&l.wo_b, &mut sc.att, &sc.oa, &sc.a_oa, ok_oa, rows)
     }
 }
 
 impl Ctx<'_> {
+    /// Pre-quantize `x` (`n` wide) for the `m == 1` dp4a GEMV paths; `false`: not applicable (use the f32 path).
+    fn pre(&self, a: &mut CudaSlice<u8>, x: &CudaSlice<f32>, n: usize, rows: usize) -> Result<bool> {
+        if rows == 1 && n.is_multiple_of(32) {
+            self.k.quantize_act_q8(a, x, (n / 32) as u32)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// `y = W x`, with the pre-quantized activation `act` when `ok` (see [`Self::pre`]).
+    fn mm(
+        &self,
+        w: &QuantWeight,
+        y: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        act: &CudaSlice<u8>,
+        ok: bool,
+        rows: usize,
+    ) -> Result<()> {
+        let a = if ok && w.n_in.is_multiple_of(32) { Some(act) } else { None };
+        w.matmul(self.k, y, x, a, rows as u32)
+    }
+
     fn swiglu(
         &self,
         out: &mut CudaSlice<f32>,
@@ -1426,10 +1469,12 @@ impl Ctx<'_> {
         }
         if rank0 {
             let nsh = l.n_ff_shared;
-            l.sh_gate.matmul(self.k, &mut sc.sh_g, &sc.curn, None, rows as u32)?;
-            l.sh_up.matmul(self.k, &mut sc.sh_u, &sc.curn, None, rows as u32)?;
+            let ok = self.pre(&mut sc.a_xn, &sc.curn, c.hidden, rows)?;
+            self.mm(&l.sh_gate, &mut sc.sh_g, &sc.curn, &sc.a_xn, ok, rows)?;
+            self.mm(&l.sh_up, &mut sc.sh_u, &sc.curn, &sc.a_xn, ok, rows)?;
             self.swiglu(&mut sc.sh_m, &sc.sh_g, &sc.sh_u, rows * nsh, limit)?;
-            l.sh_down.matmul(self.k, &mut sc.mix_out, &sc.sh_m, None, rows as u32)?;
+            let ok2 = self.pre(&mut sc.a_shm, &sc.sh_m, nsh, rows)?;
+            self.mm(&l.sh_down, &mut sc.mix_out, &sc.sh_m, &sc.a_shm, ok2, rows)?;
             self.k.add_assign(out, &sc.mix_out, (rows * c.hidden) as u32)?;
         }
         Ok(())
@@ -1528,6 +1573,16 @@ impl Dsv4Backend {
         }
         // ---- layers (the residual streams return to `res[0]` after every layer) --------------
         let cur = 0usize;
+        let mut ph = [0f64; 4];
+        let mut tl = std::time::Instant::now();
+        let mut lap = |d: &DevW, slot: usize, on: bool| -> Result<()> {
+            if on {
+                d.s.synchronize()?;
+                ph[slot] += tl.elapsed().as_secs_f64() * 1e3;
+                tl = std::time::Instant::now();
+            }
+            Ok(())
+        };
         for il in 0..c.n_layers {
             if let Some(ec) = c.engram.as_ref() {
                 if let Some(e) = ec.index_of(il) {
@@ -1560,7 +1615,9 @@ impl Dsv4Backend {
                     }
                 }
                 ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.attn_norm, eps, rows as u32, n as u32)?;
+                lap(ctx.d, 0, prof && gi == 0)?;
                 ctx.attention(sc, &mut st.kv[gi], il)?;
+                lap(ctx.d, 1, prof && gi == 0)?;
                 {
                     let (ra, rb) = sc.res.split_at_mut(1);
                     ctx.hc_post(&mut rb[0], &sc.att, &ra[0], &sc.mix_a, rows)?;
@@ -1569,7 +1626,9 @@ impl Dsv4Backend {
                     ctx.hc_pre(&mut sc.cur, &rb[0], Some(&sc.mix_a), rows, 0)?;
                 }
                 ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.ffn_norm, eps, rows as u32, n as u32)?;
+                lap(ctx.d, 0, prof && gi == 0)?;
                 ctx.moe(sc, l, &mut self.ar_ffn[gi], gi == 0)?;
+                lap(ctx.d, 2, prof && gi == 0)?;
             }
             self.tp.all_reduce_sum(&mut self.ar_ffn, (rows * n) as u32)?;
             for gi in 0..w {
@@ -1578,12 +1637,7 @@ impl Dsv4Backend {
                 let (ra, rb) = sc.res.split_at_mut(1);
                 ctx.hc_post(&mut ra[0], &self.ar_ffn[gi], &rb[0], &sc.mix_f[il % 2], rows)?;
             }
-            if prof {
-                for d in &self.devs {
-                    d.s.synchronize()?;
-                }
-                eprintln!("[dsv4] layer {il} done at {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
-            }
+            lap(&self.devs[0], 3, prof)?;
         }
         st.len = h.start + rows;
         if want == Rows::None {
@@ -1603,7 +1657,14 @@ impl Dsv4Backend {
         let out = ctx.s().clone_dtoh(&sc.logits.slice(0..rows_sel * c.vocab))?;
         ctx.s().synchronize()?;
         if prof {
-            eprintln!("[dsv4] step of {rows} rows: {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
+            eprintln!(
+                "[dsv4] step of {rows} rows: {:.2} ms (hc+norm {:.2}, attention {:.2}, moe {:.2}, allreduce+post {:.2})",
+                t0.elapsed().as_secs_f64() * 1e3,
+                ph[0],
+                ph[1],
+                ph[2],
+                ph[3]
+            );
         }
         Ok(out.chunks_exact(c.vocab).map(<[f32]>::to_vec).collect())
     }
