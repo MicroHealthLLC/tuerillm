@@ -131,7 +131,7 @@ mod mac {
     use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::runtime::ProtocolObject;
-    use objc2_metal::{MTLBuffer, MTLDevice, MTLResource, MTLResourceOptions};
+    use objc2_metal::{MTLDevice, MTLResource, MTLResourceOptions};
     use std::ffi::c_void;
     use std::ptr::NonNull;
     use std::sync::atomic::Ordering;
