@@ -82,7 +82,7 @@ pub(crate) struct DqSpec {
     pub(crate) row_bytes: String,
     /// Body of `fn dq8(row_b, k0, lane) -> array<f32, 8>` (has `row_b`, `row_w`, `k0`, `lane`, and `var t`).
     pub(crate) body: String,
-    expert_scale: bool,
+    pub(crate) expert_scale: bool,
     /// `n_in` must be a multiple of this (it is always also a multiple of `BK`).
     k_align: usize,
 }
@@ -436,7 +436,7 @@ pub(crate) fn has_tiled_moe(ty: GgmlType, n_in: usize) -> bool {
     dq_spec(ty).is_some_and(|s| n_in.is_multiple_of(s.k_align.max(TileCfg::BK as usize)))
 }
 
-const MOE_HEADER: &str = r#"
+pub(crate) const MOE_HEADER: &str = r#"
 struct Params {
     n_in: u32,
     n_out: u32,
@@ -455,13 +455,13 @@ struct Params {
 @group(0) @binding(4) var<storage, read_write> out: array<f32>;
 "#;
 
-const MOE_SETUP: &str = r#"    let tile = wg.z * 4u;
+pub(crate) const MOE_SETUP: &str = r#"    let tile = wg.z * 4u;
     let exp_id = jobs[tile];
     let start = jobs[tile + 1u];
     let cnt = jobs[tile + 2u];
     let exp_base = exp_id * params.exp_stride_bytes;"#;
 
-const DENSE_HEADER: &str = r#"
+pub(crate) const DENSE_HEADER: &str = r#"
 struct Params {
     n_in: u32,
     n_out: u32,
@@ -475,7 +475,7 @@ struct Params {
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 "#;
 
-const DENSE_SETUP: &str = r#"    let start = wg.z * @BM@u;
+pub(crate) const DENSE_SETUP: &str = r#"    let start = wg.z * @BM@u;
     if (start >= params.n_rows) {
         return;
     }

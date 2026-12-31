@@ -10,18 +10,25 @@ fn coop_gemm_kernels_validate_with_naga() {
     let mut n = 0;
     for ty in TILED_TYPES {
         let Some(src) = coop_gemm_wgsl(ty) else { continue };
-        let module = naga::front::wgsl::parse_str(&src)
-            .unwrap_or_else(|e| panic!("coop WGSL parse failed for {ty:?}:\n{}", e.emit_to_string(&src)));
-        use naga::valid::Capabilities as C;
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            C::SUBGROUP | C::SHADER_FLOAT16_IN_FLOAT32 | C::SHADER_FLOAT16 | C::COOPERATIVE_MATRIX,
-        )
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("coop WGSL validation failed for {ty:?}:\n{e:#?}"));
+        let moe = coop_moe_gemm_wgsl(ty).expect("moe variant");
+        for (name, src) in [("dense", &src), ("moe", &moe)] {
+            validate(&format!("coop {name} {ty:?}"), src);
+        }
         n += 1;
     }
     assert!(n >= 20, "expected a coop kernel for (nearly) every tiled type, got {n}");
+}
+
+fn validate(name: &str, src: &str) {
+    use naga::valid::Capabilities as C;
+    let module = naga::front::wgsl::parse_str(src)
+        .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        C::SUBGROUP | C::SHADER_FLOAT16_IN_FLOAT32 | C::SHADER_FLOAT16 | C::COOPERATIVE_MATRIX,
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
 }
 
 /// Tensor-core GEMM vs CPU dequant + dot for every tiled quant type, at partial row tiles, partial output tiles and

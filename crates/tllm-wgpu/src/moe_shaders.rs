@@ -2092,7 +2092,16 @@ impl MoePipelines {
         {
             return v.min(1);
         }
-        usize::from(n_slots >= 56 * n_exp.max(1))
+        // The tensor-core kernel only exists for the 64-slot tile and wins even on half-empty tiles.
+        usize::from(self.coop_moe() || n_slots >= 56 * n_exp.max(1))
+    }
+
+    /// True when the expert GEMMs run on tensor cores (device opened with cooperative matrices; `TLLM_WGPU_NO_COOP_MOE=1`
+    /// keeps the FMA tiles for experts while dense GEMMs still use tensor cores).
+    pub(crate) fn coop_moe(&self) -> bool {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !*OFF.get_or_init(|| std::env::var_os("TLLM_WGPU_NO_COOP_MOE").is_some())
+            && crate::device::coopmat_enabled(&self.device)
     }
 
     /// Tiled (expert-sorted, shared-memory GEMM) `mul_mat_id` pipeline for `ty` at width `n_in`, compiled on first
@@ -2108,7 +2117,10 @@ impl MoePipelines {
         let idx = TILED_TYPES.iter().position(|t| *t == ty)?;
         Some(self.tiled[variant][idx].get_or_init(|| {
             let label = format!("mul_mat_id_tile_{ty:?}");
-            let wgsl = crate::tile_gemm::moe_tile_gemm_wgsl(ty, self.tile_cfgs[variant]).expect("tiled kernel");
+            let coop = (variant == 1 && self.coop_moe()).then(|| crate::coop_gemm::coop_moe_gemm_wgsl(ty)).flatten();
+            let wgsl = coop.unwrap_or_else(|| {
+                crate::tile_gemm::moe_tile_gemm_wgsl(ty, self.tile_cfgs[variant]).expect("tiled kernel")
+            });
             let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(&label),
                 source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(&label, &wgsl).into_owned().into()),

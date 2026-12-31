@@ -19,7 +19,7 @@
 
 use tllm_gguf::GgmlType;
 
-use crate::tile_gemm::dq_spec;
+use crate::tile_gemm::{dq_spec, DENSE_HEADER, DENSE_SETUP, MOE_HEADER, MOE_SETUP};
 
 /// Output rows per workgroup.
 pub(crate) const COOP_BM: u32 = 64;
@@ -35,17 +35,7 @@ const WG: u32 = 128;
 const TEMPLATE: &str = r#"enable f16;
 enable wgpu_cooperative_matrix;
 
-struct Params {
-    n_in: u32,
-    n_out: u32,
-    n_rows: u32,
-    out_tile_x: u32,
-};
-
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> x4: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> w_u32: array<u32>;
-@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@HEADER@
 
 var<workgroup> sa: array<f16, @SA_LEN@>;
 var<workgroup> sb: array<f16, @SB_LEN@>;
@@ -69,11 +59,7 @@ fn main(
     if (o0 >= params.n_out) {
         return;
     }
-    let start = wg.z * @BM@u;
-    if (start >= params.n_rows) {
-        return;
-    }
-    let cnt = min(@BM@u, params.n_rows - start);
+@SETUP@
     let tid = lid.x;
     let xs4 = params.n_in >> 2u;
     let row_bytes = @ROW_BYTES@;
@@ -83,11 +69,19 @@ fn main(
     let bg0 = tid >> 6u;
     var b_row = 0xffffffffu;
     if (o0 + bn < params.n_out) {
-        b_row = (o0 + bn) * row_bytes;
+        b_row = exp_base + (o0 + bn) * row_bytes;
     }
     // Activation loader: row `(tid >> 4) + 8 * p`, k-quad `tid & 15`.
     let a_kq = tid & 15u;
     let a_r0 = tid >> 4u;
+    var a_off: array<u32, 8>;
+    for (var p: u32 = 0u; p < 8u; p = p + 1u) {
+        a_off[p] = 0xffffffffu;
+        let r = a_r0 + p * 8u;
+        if (r < cnt) {
+            a_off[p] = (@A_ROW@) * xs4;
+        }
+    }
 
     let wm = (sgid >> 1u) * 32u;
     let wn = (sgid & 1u) * 32u;
@@ -100,8 +94,8 @@ fn main(
         for (var p: u32 = 0u; p < 8u; p = p + 1u) {
             let r = a_r0 + p * 8u;
             var v = vec4<f32>(0.0);
-            if (r < cnt) {
-                v = x4[(start + r) * xs4 + (kb >> 2u) + a_kq];
+            if (a_off[p] != 0xffffffffu) {
+                v = x4[a_off[p] + (kb >> 2u) + a_kq];
             }
             let d = r * @SS@u + a_kq * 4u;
             sa[d] = f16(v.x);
@@ -137,6 +131,7 @@ fn main(
 
     // Epilogue: stage each 16x16 accumulator through this subgroup's shared scratch, then bounds-checked stores.
     let sbase = sgid * 256u;
+@ESC@
 @EPILOGUE@
 }
 "#;
@@ -152,7 +147,7 @@ fn epilogue() -> String {
         let lr = wm + {i}u * 16u + (idx >> 4u);
         let oc = o0 + wn + {j}u * 16u + (idx & 15u);
         if (lr < cnt && oc < params.n_out) {{
-            out[(start + lr) * params.n_out + oc] = sc[sbase + idx];
+            out[(@OUT_ROW@) * params.n_out + oc] = sc[sbase + idx] * esc;
         }}
     }}
     workgroupBarrier();
@@ -164,8 +159,44 @@ fn epilogue() -> String {
 
 /// WGSL of the cooperative-matrix dense GEMM for `ty`, or `None` when `ty` has no tile dequant routine.
 pub(crate) fn coop_gemm_wgsl(ty: GgmlType) -> Option<String> {
+    gen(ty, true)
+}
+
+/// WGSL of the cooperative-matrix expert-sorted `mul_mat_id` GEMM (the `BM = 64` MoE tile variant, same bindings,
+/// params and tile table as [`crate::tile_gemm::moe_tile_gemm_wgsl`]).
+pub(crate) fn coop_moe_gemm_wgsl(ty: GgmlType) -> Option<String> {
+    gen(ty, false)
+}
+
+fn gen(ty: GgmlType, dense: bool) -> Option<String> {
     let spec = dq_spec(ty)?;
+    let (header, setup, a_row, out_row) = if dense {
+        (
+            DENSE_HEADER.to_string(),
+            DENSE_SETUP.replace("@BM@", &COOP_BM.to_string()),
+            "start + r".to_string(),
+            "start + lr".to_string(),
+        )
+    } else {
+        (
+            MOE_HEADER.to_string(),
+            MOE_SETUP.to_string(),
+            "jobs[params.sorted_off + start + r] / params.x_div".to_string(),
+            "jobs[params.sorted_off + start + lr]".to_string(),
+        )
+    };
+    let esc = if spec.expert_scale && !dense {
+        "    let esc = bitcast<f32>(w_u32[(exp_base + params.exp_stride_bytes - 4u) >> 2u]);"
+    } else {
+        "    let esc = 1.0;"
+    };
     let src = TEMPLATE
+        .replace("@EPILOGUE@", &epilogue())
+        .replace("@HEADER@", &header)
+        .replace("@SETUP@", &setup)
+        .replace("@A_ROW@", &a_row)
+        .replace("@OUT_ROW@", &out_row)
+        .replace("@ESC@", esc)
         .replace("@SA_LEN@", &(COOP_BM * SS).to_string())
         .replace("@SB_LEN@", &(COOP_BN * SS).to_string())
         .replace("@HELPERS@", &spec.helpers)
@@ -175,8 +206,7 @@ pub(crate) fn coop_gemm_wgsl(ty: GgmlType) -> Option<String> {
         .replace("@BM@", &COOP_BM.to_string())
         .replace("@BK@", &BK.to_string())
         .replace("@SS@", &SS.to_string())
-        .replace("@ROW_BYTES@", &spec.row_bytes)
-        .replace("@EPILOGUE@", &epilogue());
+        .replace("@ROW_BYTES@", &spec.row_bytes);
     Some(crate::shaders::inject_table_init(src))
 }
 

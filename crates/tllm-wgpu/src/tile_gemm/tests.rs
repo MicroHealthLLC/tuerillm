@@ -185,7 +185,9 @@ fn run_tiled_case(
             let g = gpu[slot * n_out + o];
             let err = rel_err(g, cpu, scale);
             max_rel = max_rel.max(err);
-            assert!(err <= 1e-3, "{ty:?} slot={slot} e={e} o={o}: gpu={g} cpu={cpu} rel={err}");
+            // Tensor-core kernels stage f16 operands (variant 1 on cooperative-matrix devices).
+            let tol = if v == 1 && crate::device::coopmat_enabled(device) { 3e-3 } else { 1e-3 };
+            assert!(err <= tol, "{ty:?} slot={slot} e={e} o={o}: gpu={g} cpu={cpu} rel={err}");
         }
     }
     max_rel
@@ -250,7 +252,8 @@ fn dense_tiled_gemm_matches_cpu_dequant_dot() {
                 let scale: f32 = deq.iter().zip(xr).map(|(a, b)| (a * b).abs()).sum();
                 let e = rel_err(gpu[r * n_out + o], cpu, scale);
                 max_rel = max_rel.max(e);
-                assert!(e <= 1e-3, "{ty:?} r={r} o={o}: gpu={} cpu={cpu} rel={e}", gpu[r * n_out + o]);
+                let tol = if crate::device::coopmat_enabled(&device) { 3e-3 } else { 1e-3 };
+                assert!(e <= tol, "{ty:?} r={r} o={o}: gpu={} cpu={cpu} rel={e}", gpu[r * n_out + o]);
             }
         }
         eprintln!("dense tiled gemm {ty:?}: max rel err {max_rel:e}");
