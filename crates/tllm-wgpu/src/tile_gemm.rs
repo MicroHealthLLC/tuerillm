@@ -713,7 +713,8 @@ fn gen_tile_gemm(ty: GgmlType, cfg: TileCfg, dense: bool) -> Option<String> {
         .replace("@B_ITERS@", &b_iters.to_string())
         .replace("@COMPUTE@", &compute)
         .replace("@EPILOGUE@", &epi);
-    Some(src_fix(src))
+    // IQ grids live in workgroup memory (`wgsl_u32_table`) and need their fill call at the top of `main`.
+    Some(crate::shaders::inject_table_init(src_fix(src)))
 }
 
 /// Sorts routed `(token, expert)` slots by expert and emits the tile table + indirect dispatch records. One

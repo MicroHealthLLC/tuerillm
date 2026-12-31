@@ -1811,6 +1811,13 @@ pub(crate) fn wgsl_u32_table(dst: &mut String, name: &str, table: &[u32]) {
 /// Insert the `<table>_init` calls + one `workgroupBarrier()` at the top of `fn main` for every table emitted by
 /// [`wgsl_u32_table`] (no-op for sources without tables). The thread id comes from whichever local-invocation builtin
 /// the entry point already declares.
+/// Name the entry point gives `@builtin(<builtin>)` in its signature `sig`.
+fn name_of_builtin(sig: &str, builtin: &str) -> Option<String> {
+    let i = sig.find(builtin)?;
+    let rest = sig[i + builtin.len()..].trim_start_matches(')').trim_start();
+    Some(rest.split(':').next()?.trim().to_string())
+}
+
 pub(crate) fn inject_table_init(src: String) -> String {
     let names: Vec<String> = src
         .match_indices("_init(tid: u32, nt: u32)")
@@ -1826,6 +1833,33 @@ pub(crate) fn inject_table_init(src: String) -> String {
     let Some(m) = src.find("fn main(") else { return src };
     let Some(open) = src[m..].find(") {").map(|i| i + m + 3) else { return src };
     let sig = &src[m..open];
+    // Literal `@workgroup_size(x[, y[, z]])` of this entry point, when it is all integer literals.
+    let wg_dims: Option<Vec<u32>> = src[..m].rfind("@workgroup_size(").and_then(|c| {
+        let args = &src[c + "@workgroup_size(".len()..m];
+        let args = &args[..args.find(')')?];
+        args.split(',').map(|a| a.trim().trim_end_matches('u').parse::<u32>().ok()).collect()
+    });
+    if let Some(d) = wg_dims.as_deref().filter(|d| !d.is_empty() && d.len() <= 3) {
+        let (x, y, z) = (d[0], d.get(1).copied().unwrap_or(1), d.get(2).copied().unwrap_or(1));
+        let nt = x * y * z;
+        let tid = if let Some(n) = name_of_builtin(sig, "local_invocation_index") {
+            Some(n)
+        } else {
+            name_of_builtin(sig, "local_invocation_id").map(|n| match (y, z) {
+                (1, 1) => format!("{n}.x"),
+                (_, 1) => format!("({n}.y * {x}u + {n}.x)"),
+                _ => format!("(({n}.z * {y}u + {n}.y) * {x}u + {n}.x)"),
+            })
+        };
+        if let Some(tid) = tid {
+            let mut ins = String::new();
+            for n in &names {
+                ins.push_str(&format!("\n    {n}_init({tid}, {nt}u);"));
+            }
+            ins.push_str("\n    workgroupBarrier();");
+            return format!("{}{}{}", &src[..open], ins, &src[open..]);
+        }
+    }
     let wg_128 = src[..m].rfind("@compute").is_some_and(|c| src[c..m].contains("workgroup_size(16, 8"));
     let name_of = |builtin: &str| -> Option<String> {
         let i = sig.find(builtin)?;
