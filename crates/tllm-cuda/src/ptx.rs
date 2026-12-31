@@ -388,6 +388,9 @@ pub struct Kernels {
     /// Growable `ActQ8` scratch for [`Self::gemm_w8a8`] (pre-sized for `m <= 64` decode so the
     /// hot path never reallocates; grows only for prefill chunks).
     act_w8a8: std::sync::Mutex<CudaSlice<u8>>,
+    /// Bumped whenever a lazily grown internal scratch buffer (`act_w8a8`, `up_w8a8`) is reallocated.
+    /// CUDA graphs that captured the old pointers must be dropped when it changes.
+    scratch_epoch: std::sync::atomic::AtomicU64,
     /// `up` projection scratch for the W8A8 route of [`Self::ffn_gate_up_dp4a_b8`] (`8 × 65536`).
     up_w8a8: std::sync::Mutex<CudaSlice<f32>>,
     gated_act_mul: CudaFunction,
@@ -820,6 +823,7 @@ impl Kernels {
             repack_q8,
             num_sms,
             act_w8a8,
+            scratch_epoch: std::sync::atomic::AtomicU64::new(0),
             up_w8a8,
             gated_act_mul: f("gated_act_mul_f32")?,
             moe_w8a8,
@@ -918,6 +922,12 @@ impl Kernels {
     /// captured).
     pub fn set_stream(&mut self, s: Arc<CudaStream>) {
         self.stream = s;
+    }
+
+    /// Generation counter of the internal scratch buffers: changes when one is reallocated, which
+    /// invalidates any CUDA graph captured while it had the previous value.
+    pub fn scratch_epoch(&self) -> u64 {
+        self.scratch_epoch.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `out = a + b`, elementwise.
@@ -1425,6 +1435,7 @@ impl Kernels {
         let mut act = self.act_w8a8.lock().unwrap();
         if act.len() < need {
             *act = self.stream.alloc_zeros::<u8>(need.next_power_of_two())?;
+            self.scratch_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let q_cfg =
             LaunchConfig { grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
@@ -3144,6 +3155,7 @@ impl Kernels {
                 let need = n_blocks as usize * 40;
                 if act_guard.len() < need {
                     *act_guard = self.stream.alloc_zeros::<u8>(need.next_power_of_two())?;
+                    self.scratch_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 let q_cfg = LaunchConfig {
                     grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1),
@@ -3160,6 +3172,7 @@ impl Kernels {
             let n_el = rows as usize * n_out as usize;
             if up.len() < n_el {
                 *up = self.stream.alloc_zeros::<f32>(n_el.next_power_of_two())?;
+                self.scratch_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             self.gemm_w8a8_auto(out, wgate, act_ref, rows, n_in, n_out, gate_ty)?;
             self.gemm_w8a8_auto(&mut up, wup, act_ref, rows, n_in, n_out, up_ty)?;

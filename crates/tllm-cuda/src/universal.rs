@@ -16,9 +16,9 @@
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use cudarc::driver::{sys, CudaContext, CudaGraph, CudaSlice, CudaStream};
 use tllm_core::arch::{Arch, ModelKind};
-use tllm_core::engine::{Backend, BackendInfo, ForwardItem};
+use tllm_core::engine::{Backend, BackendInfo, ForwardItem, StepLogits};
 use tllm_core::gpu::ComputeCap;
 use tllm_gguf::{GgmlType, Gguf, Value};
 
@@ -26,6 +26,7 @@ use crate::expert_cache::ExpertBank;
 use crate::paged_kv::{KvDtype, PagedKvPool};
 use crate::ptx::Kernels;
 use crate::quant::{load_f32_vec, load_opt_f32_vec, IsqMode, QuantWeight};
+use crate::tp::PinnedHostArena;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NormKind {
@@ -325,6 +326,90 @@ pub struct UniversalBackend {
     output: Option<QuantWeight>,
     rope_freqs: Option<Vec<f32>>,
     kv_pool: PagedKvPool,
+    /// Per-frequency RoPE inverse frequencies (global layers apply `rope_freqs`, SWA layers do not).
+    inv_freq_g: Vec<f64>,
+    inv_freq_s: Vec<f64>,
+    /// Decode-graph state (see [`DecodeWs`]); `None` until the first graph-eligible decode step.
+    dws: Option<DecodeWs>,
+    dws_failed: bool,
+    /// The decode body below can run this model (separate QKV, dense FFN, no MLA).
+    graph_eligible: bool,
+    cuda_graphs: bool,
+    graph_max_bs: usize,
+    graph_sizes: Vec<usize>,
+    decode_graphs: std::collections::HashMap<(usize, usize, bool), GraphSlot>,
+    /// [`Kernels::scratch_epoch`] the cached graphs were captured under.
+    graph_epoch: u64,
+}
+
+struct SendCudaGraph(CudaGraph);
+// SAFETY: the graph is owned by this backend's `CudaContext` and only launched through `&mut UniversalBackend`
+// after binding the stream's context to the calling thread.
+unsafe impl Send for SendCudaGraph {}
+
+enum GraphSlot {
+    /// One eager run done (lazy scratch grown); capture on the next use.
+    Warmed,
+    Captured(SendCudaGraph),
+    Disabled,
+}
+
+/// Persistent decode workspace: every buffer a decode step touches lives here at a fixed device address
+/// (sized for the largest bucket), so one captured CUDA graph per `(rows, block-table stride, greedy)` bucket
+/// can be replayed after the per-step inputs are re-uploaded into the same buffers.
+struct DecodeWs {
+    cap_b: usize,
+    bt_cap: usize,
+    half: usize,
+    ids: CudaSlice<u32>,
+    slots: CudaSlice<u32>,
+    seq_lens: CudaSlice<u32>,
+    btable: CudaSlice<u32>,
+    cos_g: CudaSlice<f32>,
+    sin_g: CudaSlice<f32>,
+    cos_s: CudaSlice<f32>,
+    sin_s: CudaSlice<f32>,
+    x: CudaSlice<f32>,
+    normed: CudaSlice<f32>,
+    q: CudaSlice<f32>,
+    kbuf: CudaSlice<f32>,
+    vbuf: CudaSlice<f32>,
+    attn: CudaSlice<f32>,
+    o: CudaSlice<f32>,
+    ffn_out: CudaSlice<f32>,
+    tmp: CudaSlice<f32>,
+    mid: CudaSlice<f32>,
+    up_buf: CudaSlice<f32>,
+    logits: CudaSlice<f32>,
+    x_act: Option<CudaSlice<u8>>,
+    argmax: CudaSlice<u32>,
+    pinned: PinnedHostArena,
+    ids_h: Vec<u32>,
+    slots_h: Vec<u32>,
+    lens_h: Vec<u32>,
+    bt_h: Vec<u32>,
+    cos_g_h: Vec<f32>,
+    sin_g_h: Vec<f32>,
+    cos_s_h: Vec<f32>,
+    sin_s_h: Vec<f32>,
+    argmax_h: Vec<u32>,
+}
+
+/// Default decode graph buckets (rows are padded up to the next one; padded rows write the KV sink block).
+fn default_graph_bucket(b: usize) -> usize {
+    match b {
+        0..=4 => b.max(1),
+        5..=6 => 6,
+        7..=8 => 8,
+        9..=12 => 12,
+        13..=16 => 16,
+        17..=24 => 24,
+        25..=32 => 32,
+        33..=48 => 48,
+        49..=64 => 64,
+        65..=96 => 96,
+        _ => 128,
+    }
 }
 
 impl UniversalBackend {
@@ -355,8 +440,18 @@ impl UniversalBackend {
 
     pub fn load_gguf(g: &Gguf, cfg: UniversalConfig, opts: UniversalLoadOpts) -> Result<Self> {
         let ctx = CudaContext::new(opts.ordinal).context("create CUDA context")?;
-        let k = Kernels::load(&ctx)?;
-        let s = ctx.default_stream();
+        // SAFETY: one dedicated stream runs every kernel of this backend; cudarc's cross-stream event
+        // tracking would only add events/waits that are illegal inside a graph capture.
+        unsafe { ctx.disable_event_tracking() };
+        let mut k = Kernels::load(&ctx)?;
+        // A capturable (non-legacy-default) stream; fall back to the default stream (no graphs) if unavailable.
+        let (s, can_capture) = match ctx.new_stream() {
+            Ok(ns) => (ns, true),
+            Err(_) => (ctx.default_stream(), false),
+        };
+        // Scratch buffers `Kernels::load` allocated on the default stream must be ready before `s` uses them.
+        ctx.default_stream().synchronize()?;
+        k.set_stream(s.clone());
         let isq = opts.isq;
 
         let token_embd = QuantWeight::load_2d(g, &s, "token_embd.weight", IsqMode::None)?;
@@ -560,6 +655,35 @@ impl UniversalBackend {
             cfg.max_context = opts.max_context.min(cfg.max_context);
         }
 
+        let graph_eligible = can_capture
+            && !std::env::var("TLLM_UNIVERSAL_LEGACY_DECODE").is_ok_and(|v| v == "1")
+            && cfg.kind == ModelKind::Chat
+            && cfg.v_head_dim == cfg.head_dim
+            && cfg.act_kind != ActKind::SqRelu
+            && cfg.n_layers > 0
+            && layers.iter().all(|l| {
+                matches!(l.qkv, QkvProj::Separate { .. })
+                    && matches!(l.ffn, FfnProj::Dense { fused_gate_up: false, .. })
+            });
+        let half = cfg.rope_dim / 2;
+        let inv = |swa: bool| -> Vec<f64> {
+            let base = if swa { cfg.rope_base_swa } else { cfg.rope_base };
+            (0..half)
+                .map(|k| {
+                    let mut inv = 1.0 / base.powf((2 * k) as f64 / cfg.rope_dim as f64);
+                    if !swa {
+                        if let Some(&factor) = rope_freqs.as_ref().and_then(|ff| ff.get(k)) {
+                            if factor != 0.0 {
+                                inv /= factor as f64;
+                            }
+                        }
+                    }
+                    inv
+                })
+                .collect()
+        };
+        let (inv_freq_g, inv_freq_s) = (inv(false), inv(true));
+
         Ok(Self {
             cfg,
             k,
@@ -574,7 +698,44 @@ impl UniversalBackend {
             output,
             rope_freqs,
             kv_pool,
+            inv_freq_g,
+            inv_freq_s,
+            dws: None,
+            dws_failed: false,
+            graph_eligible,
+            cuda_graphs: !std::env::var("TLLM_UNIVERSAL_GRAPH").is_ok_and(|v| v == "0"),
+            graph_max_bs: 64,
+            graph_sizes: Vec::new(),
+            decode_graphs: std::collections::HashMap::new(),
+            graph_epoch: 0,
         })
+    }
+
+    /// Apply the engine's CUDA-graph settings (`--cuda-graph-max-bs`, `--cuda-graph-sizes`, `--no-cuda-graphs`);
+    /// `TLLM_UNIVERSAL_GRAPH=0` also disables capture (rows are still bucketed, so output is bit-identical).
+    pub fn configure_runtime(&mut self, cuda_graphs: bool, cuda_graph_max_bs: usize, sizes: &[usize]) {
+        let env_on = !std::env::var("TLLM_UNIVERSAL_GRAPH").is_ok_and(|v| v == "0");
+        self.cuda_graphs = cuda_graphs && env_on;
+        self.graph_max_bs = if cuda_graph_max_bs == 0 { 64 } else { cuda_graph_max_bs.clamp(1, 128) };
+        self.graph_sizes = sizes.iter().copied().filter(|&b| b > 0 && b <= 128).collect();
+        self.graph_sizes.sort_unstable();
+        self.graph_sizes.dedup();
+        if let Some(&mx) = self.graph_sizes.last() {
+            self.graph_max_bs = mx;
+        }
+        self.dws = None;
+        self.decode_graphs.clear();
+    }
+
+    /// Row count a decode batch of `b` is padded to (`b` itself above the largest bucket).
+    fn graph_bucket(&self, b: usize) -> usize {
+        if b > self.graph_max_bs {
+            return b;
+        }
+        if let Some(&sz) = self.graph_sizes.iter().find(|&&z| z >= b) {
+            return sz;
+        }
+        default_graph_bucket(b).min(self.graph_max_bs).max(b)
     }
 
     fn apply_norm(
@@ -947,6 +1108,386 @@ impl UniversalBackend {
                 Ok(())
             }
         }
+    }
+
+    /// Allocate the persistent decode workspace (`None` when it does not fit or the model is not eligible).
+    fn alloc_decode_ws(&self) -> Result<DecodeWs> {
+        let c = &self.cfg;
+        let s = &self.s;
+        let cap_b = self.graph_max_bs.max(self.graph_bucket(self.graph_max_bs)).clamp(1, 128);
+        let bs = self.kv_pool.block_size;
+        let bt_cap = (c.max_context / bs + 2).next_power_of_two().max(8);
+        let h = c.hidden;
+        let q_dim = c.n_q_heads * c.head_dim;
+        let kv_dim = c.n_kv_heads * c.head_dim;
+        let half = (c.rope_dim / 2).max(1);
+        let inter = self
+            .layers
+            .iter()
+            .filter_map(|l| match &l.ffn {
+                FfnProj::Dense { down, .. } => Some(down.n_in),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(1);
+        let rows = |n: usize| s.alloc_zeros::<f32>(cap_b * n.max(1));
+        let ws = DecodeWs {
+            cap_b,
+            bt_cap,
+            half,
+            ids: s.alloc_zeros::<u32>(cap_b)?,
+            slots: s.alloc_zeros::<u32>(cap_b)?,
+            seq_lens: s.alloc_zeros::<u32>(cap_b)?,
+            btable: s.alloc_zeros::<u32>(cap_b * bt_cap)?,
+            cos_g: rows(half)?,
+            sin_g: rows(half)?,
+            cos_s: rows(half)?,
+            sin_s: rows(half)?,
+            x: rows(h)?,
+            normed: rows(h)?,
+            q: rows(q_dim)?,
+            kbuf: rows(kv_dim)?,
+            vbuf: rows(kv_dim)?,
+            attn: rows(q_dim)?,
+            o: rows(h)?,
+            ffn_out: rows(h)?,
+            tmp: rows(h)?,
+            mid: rows(inter)?,
+            up_buf: rows(inter)?,
+            logits: rows(c.vocab)?,
+            x_act: h.is_multiple_of(32).then(|| s.alloc_zeros::<u8>((h / 32) * 40)).transpose()?,
+            argmax: s.alloc_zeros::<u32>(cap_b)?,
+            pinned: PinnedHostArena::with_capacity(s.context(), 8 << 20),
+            ids_h: vec![0; cap_b],
+            slots_h: vec![0; cap_b],
+            lens_h: vec![0; cap_b],
+            bt_h: vec![0; cap_b * bt_cap],
+            cos_g_h: vec![0.0; cap_b * half],
+            sin_g_h: vec![0.0; cap_b * half],
+            cos_s_h: vec![0.0; cap_b * half],
+            sin_s_h: vec![0.0; cap_b * half],
+            argmax_h: vec![0; cap_b],
+        };
+        s.synchronize()?;
+        Ok(ws)
+    }
+
+    /// One decode step through the persistent workspace and (when enabled) a per-bucket CUDA graph.
+    /// Returns `Ok(None)` when this batch cannot use the workspace path (caller runs the legacy path).
+    fn decode_step_ws(&mut self, items: &[ForwardItem], fast_greedy: &[bool]) -> Result<Option<Vec<StepLogits>>> {
+        if !self.graph_eligible || self.dws_failed || items.is_empty() {
+            return Ok(None);
+        }
+        let b_actual = items.len();
+        let b_run = self.graph_bucket(b_actual);
+        if self.dws.is_none() {
+            match self.alloc_decode_ws() {
+                Ok(ws) => self.dws = Some(ws),
+                Err(e) => {
+                    tracing::warn!("universal decode workspace unavailable ({e:#}); using the eager path");
+                    self.dws_failed = true;
+                    return Ok(None);
+                }
+            }
+        }
+        let (cap_b, bt_cap) = {
+            let ws = self.dws.as_ref().unwrap();
+            (ws.cap_b, ws.bt_cap)
+        };
+        let max_blks = items.iter().map(|it| it.block_table.len()).max().unwrap_or(1).max(1);
+        let bt_stride = max_blks.next_power_of_two().max(8);
+        if b_run > cap_b || bt_stride > bt_cap {
+            return Ok(None);
+        }
+        for it in items {
+            if it.tokens[0] as usize >= self.cfg.vocab {
+                bail!("token {} >= vocab {}", it.tokens[0], self.cfg.vocab);
+            }
+        }
+        let all_greedy = fast_greedy.len() == b_actual && fast_greedy.iter().all(|&g| g);
+        let mut ws = self.dws.take().unwrap();
+        let r = self.decode_run(&mut ws, items, b_actual, b_run, bt_stride, all_greedy);
+        self.dws = Some(ws);
+        r.map(Some)
+    }
+
+    fn decode_run(
+        &mut self,
+        ws: &mut DecodeWs,
+        items: &[ForwardItem],
+        b_actual: usize,
+        b_run: usize,
+        bt_stride: usize,
+        all_greedy: bool,
+    ) -> Result<Vec<StepLogits>> {
+        let sink_blk = self.kv_pool.sink_block();
+        let sink_slot = self.kv_pool.sink_slot();
+        let half = ws.half;
+        let has_swa = self.cfg.is_swa.iter().any(|&x| x);
+        let rope = self.cfg.rope_dim > 0;
+        // Stage every per-step input on the host (padded rows: token 0, KV sink slot, seq_len 0).
+        for (bi, it) in items.iter().enumerate() {
+            ws.ids_h[bi] = it.tokens[0];
+            ws.slots_h[bi] = self.kv_pool.build_slots(&it.block_table, it.start_pos, 1)?[0];
+            ws.lens_h[bi] = (it.start_pos + 1) as u32;
+            let row = &mut ws.bt_h[bi * bt_stride..(bi + 1) * bt_stride];
+            row[..it.block_table.len()].copy_from_slice(&it.block_table);
+            row[it.block_table.len()..].fill(sink_blk);
+            if rope {
+                let pos = it.start_pos as f64;
+                for k in 0..half {
+                    let (sg, cg) = (pos * self.inv_freq_g[k]).sin_cos();
+                    ws.cos_g_h[bi * half + k] = cg as f32;
+                    ws.sin_g_h[bi * half + k] = sg as f32;
+                    if has_swa {
+                        let (ss, cs) = (pos * self.inv_freq_s[k]).sin_cos();
+                        ws.cos_s_h[bi * half + k] = cs as f32;
+                        ws.sin_s_h[bi * half + k] = ss as f32;
+                    }
+                }
+            }
+        }
+        for bi in b_actual..b_run {
+            ws.ids_h[bi] = 0;
+            ws.slots_h[bi] = sink_slot;
+            ws.lens_h[bi] = 0;
+            ws.bt_h[bi * bt_stride..(bi + 1) * bt_stride].fill(sink_blk);
+            if rope {
+                ws.cos_g_h[bi * half..(bi + 1) * half].fill(1.0);
+                ws.sin_g_h[bi * half..(bi + 1) * half].fill(0.0);
+                ws.cos_s_h[bi * half..(bi + 1) * half].fill(1.0);
+                ws.sin_s_h[bi * half..(bi + 1) * half].fill(0.0);
+            }
+        }
+        // Uploads go OUTSIDE any capture region, into the fixed device buffers the graph reads.
+        let s = self.s.clone();
+        ws.pinned.upload_async(&s, &ws.ids_h[..b_run], &mut ws.ids.slice_mut(0..b_run))?;
+        ws.pinned.upload_async(&s, &ws.slots_h[..b_run], &mut ws.slots.slice_mut(0..b_run))?;
+        ws.pinned.upload_async(&s, &ws.lens_h[..b_run], &mut ws.seq_lens.slice_mut(0..b_run))?;
+        ws.pinned.upload_async(&s, &ws.bt_h[..b_run * bt_stride], &mut ws.btable.slice_mut(0..b_run * bt_stride))?;
+        if rope {
+            let n = b_run * half;
+            ws.pinned.upload_async(&s, &ws.cos_g_h[..n], &mut ws.cos_g.slice_mut(0..n))?;
+            ws.pinned.upload_async(&s, &ws.sin_g_h[..n], &mut ws.sin_g.slice_mut(0..n))?;
+            if has_swa {
+                ws.pinned.upload_async(&s, &ws.cos_s_h[..n], &mut ws.cos_s.slice_mut(0..n))?;
+                ws.pinned.upload_async(&s, &ws.sin_s_h[..n], &mut ws.sin_s.slice_mut(0..n))?;
+            }
+        }
+
+        if self.k.scratch_epoch() != self.graph_epoch {
+            self.decode_graphs.clear();
+            self.graph_epoch = self.k.scratch_epoch();
+        }
+        if self.cuda_graphs && b_run <= self.graph_max_bs {
+            let key = (b_run, bt_stride, all_greedy);
+            match self.decode_graphs.remove(&key) {
+                None => {
+                    self.decode_body(ws, b_run, bt_stride, all_greedy)?;
+                    // A lazily grown kernel scratch buffer invalidates every captured graph.
+                    if self.k.scratch_epoch() != self.graph_epoch {
+                        self.decode_graphs.clear();
+                        self.graph_epoch = self.k.scratch_epoch();
+                    }
+                    self.decode_graphs.insert(key, GraphSlot::Warmed);
+                }
+                Some(GraphSlot::Warmed) => {
+                    s.synchronize()?;
+                    s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+                    let rec = self.decode_body(ws, b_run, bt_stride, all_greedy);
+                    let cap = s.end_capture(sys::CUgraphInstantiate_flags(0));
+                    match (rec, cap) {
+                        (Ok(()), Ok(Some(gr))) if self.k.scratch_epoch() == self.graph_epoch => {
+                            s.context().bind_to_thread()?;
+                            gr.launch()?;
+                            self.decode_graphs.insert(key, GraphSlot::Captured(SendCudaGraph(gr)));
+                        }
+                        (r, c_res) => {
+                            tracing::warn!(
+                                "universal CUDA graph capture ({b_run}, {bt_stride}, {all_greedy}) disabled: {:?} / {:?}",
+                                r.err(),
+                                c_res.err()
+                            );
+                            self.decode_graphs.insert(key, GraphSlot::Disabled);
+                            self.graph_epoch = self.k.scratch_epoch();
+                            self.decode_body(ws, b_run, bt_stride, all_greedy)?;
+                        }
+                    }
+                }
+                Some(GraphSlot::Captured(gr)) => {
+                    s.context().bind_to_thread()?;
+                    gr.0.launch()?;
+                    self.decode_graphs.insert(key, GraphSlot::Captured(gr));
+                }
+                Some(GraphSlot::Disabled) => {
+                    self.decode_graphs.insert(key, GraphSlot::Disabled);
+                    self.decode_body(ws, b_run, bt_stride, all_greedy)?;
+                }
+            }
+        } else {
+            self.decode_body(ws, b_run, bt_stride, all_greedy)?;
+        }
+
+        if all_greedy {
+            s.memcpy_dtoh(&ws.argmax.slice(0..b_actual), &mut ws.argmax_h[..b_actual])?;
+            return Ok(ws.argmax_h[..b_actual].iter().map(|&t| StepLogits::GreedyToken(t)).collect());
+        }
+        let v = self.cfg.vocab;
+        let all = s.clone_dtoh(&ws.logits.slice(0..b_actual * v))?;
+        Ok((0..b_actual).map(|bi| StepLogits::Full(all[bi * v..(bi + 1) * v].to_vec())).collect())
+    }
+
+    /// The captured/eager decode kernels for `b` rows. No allocation, no host copy, no host sync.
+    fn decode_body(&mut self, ws: &mut DecodeWs, b: usize, bt_stride: usize, greedy: bool) -> Result<()> {
+        let m = b as u32;
+        let h = self.cfg.hidden;
+        let hu = h as u32;
+        let vocab = self.cfg.vocab;
+        let bh = (b * h) as u32;
+
+        self.token_embd.gather(&self.k, &mut ws.x, &ws.ids, m)?;
+        if self.cfg.scale_embd_sqrt {
+            self.k.scale(&mut ws.x, (h as f32).sqrt(), bh)?;
+        }
+        if let Some(en_w) = &self.embd_norm_w {
+            self.apply_norm(&mut ws.tmp, &ws.x, en_w, self.embd_norm_b.as_ref(), m, hu)?;
+            self.s.memcpy_dtod(&ws.tmp.slice(0..b * h), &mut ws.x.slice_mut(0..b * h))?;
+        }
+        let use_act = b == 1 && ws.x_act.is_some();
+
+        for il in 0..self.cfg.n_layers {
+            let swa = self.cfg.is_swa[il];
+            let window = if swa { self.cfg.sliding_window } else { 0 };
+            let (cos, sin) = if swa { (&ws.cos_s, &ws.sin_s) } else { (&ws.cos_g, &ws.sin_g) };
+            let lw = &self.layers[il];
+
+            self.apply_norm(&mut ws.normed, &ws.x, &lw.attn_norm_w, lw.attn_norm_b.as_ref(), m, hu)?;
+            if use_act {
+                self.k.quantize_act_q8(ws.x_act.as_mut().unwrap(), &ws.normed, (h / 32) as u32)?;
+            }
+            let x_act = if use_act { ws.x_act.as_ref() } else { None };
+            self.project_qkv(lw, &ws.normed, x_act, &mut ws.q, &mut ws.kbuf, &mut ws.vbuf, b)?;
+
+            if self.cfg.rope_dim > 0 {
+                for (buf, nh) in [(&mut ws.q, self.cfg.n_q_heads), (&mut ws.kbuf, self.cfg.n_kv_heads)] {
+                    self.k.rope_partial(
+                        buf,
+                        cos,
+                        sin,
+                        m,
+                        nh as u32,
+                        self.cfg.head_dim as u32,
+                        self.cfg.rope_dim as u32,
+                        self.cfg.rope_neox,
+                    )?;
+                }
+            }
+
+            self.kv_pool.write_layer(&self.k, il, &ws.kbuf, &ws.vbuf, &ws.slots, m)?;
+            self.k.paged_attn_decode(
+                &mut ws.attn,
+                &ws.q,
+                &self.kv_pool.k_pools[il],
+                &self.kv_pool.v_pools[il],
+                &ws.btable,
+                &ws.seq_lens,
+                m,
+                bt_stride as u32,
+                self.kv_pool.block_size as u32,
+                self.cfg.n_q_heads as u32,
+                self.cfg.n_kv_heads as u32,
+                self.cfg.head_dim as u32,
+                self.cfg.attn_scale,
+                window,
+                self.cfg.attn_softcap,
+                self.kv_pool.dtype.code(),
+            )?;
+
+            lw.wo.matmul(&self.k, &mut ws.o, &ws.attn, None, m)?;
+            if let Some(bo) = &lw.bo {
+                self.k.bias_add_rows(&mut ws.o, bo, m, hu)?;
+            }
+            if let Some(pan) = &lw.post_attn_norm_w {
+                self.apply_norm(&mut ws.tmp, &ws.o, pan, lw.post_attn_norm_b.as_ref(), m, hu)?;
+                self.k.add_assign(&mut ws.x, &ws.tmp, bh)?;
+            } else {
+                self.k.add_assign(&mut ws.x, &ws.o, bh)?;
+            }
+
+            let ffn_in = if let Some(fnw) = &lw.ffn_norm_w {
+                self.apply_norm(&mut ws.normed, &ws.x, fnw, lw.ffn_norm_b.as_ref(), m, hu)?;
+                &ws.normed
+            } else {
+                &ws.x
+            };
+            let FfnProj::Dense { gate, up, down, b_up, b_down, .. } = &lw.ffn else {
+                bail!("decode graph path needs dense FFN layers");
+            };
+            let inter = down.n_in;
+            let iu = inter as u32;
+            let mu = (b * inter) as u32;
+            if let Some(wg) = gate {
+                if b == 1 && b_up.is_none() && !wg.has_out_scale() && !up.has_out_scale() {
+                    self.k.ffn_gate_up_gguf(
+                        &mut ws.mid,
+                        &wg.bytes,
+                        wg.ty,
+                        &up.bytes,
+                        up.ty,
+                        ffn_in,
+                        hu,
+                        iu,
+                        self.cfg.act_kind as u32,
+                    )?;
+                } else {
+                    wg.matmul(&self.k, &mut ws.mid, ffn_in, None, m)?;
+                    up.matmul(&self.k, &mut ws.up_buf, ffn_in, None, m)?;
+                    if let Some(bu) = b_up {
+                        self.k.bias_add_rows(&mut ws.up_buf, bu, m, iu)?;
+                    }
+                    self.apply_act_inplace(&mut ws.mid, mu)?;
+                    self.k.mul_assign(&mut ws.mid, &ws.up_buf, mu)?;
+                }
+            } else {
+                up.matmul(&self.k, &mut ws.mid, ffn_in, None, m)?;
+                if let Some(bu) = b_up {
+                    self.k.bias_add_rows(&mut ws.mid, bu, m, iu)?;
+                }
+                self.apply_act_inplace(&mut ws.mid, mu)?;
+            }
+            down.matmul(&self.k, &mut ws.ffn_out, &ws.mid, None, m)?;
+            if let Some(bd) = b_down {
+                self.k.bias_add_rows(&mut ws.ffn_out, bd, m, hu)?;
+            }
+            if let Some(pfn) = &lw.post_ffn_norm_w {
+                self.apply_norm(&mut ws.tmp, &ws.ffn_out, pfn, lw.post_ffn_norm_b.as_ref(), m, hu)?;
+                self.k.add_assign(&mut ws.x, &ws.tmp, bh)?;
+            } else {
+                self.k.add_assign(&mut ws.x, &ws.ffn_out, bh)?;
+            }
+        }
+
+        if let Some(onw) = &self.output_norm_w {
+            self.apply_norm(&mut ws.normed, &ws.x, onw, self.output_norm_b.as_ref(), m, hu)?;
+        } else {
+            self.s.memcpy_dtod(&ws.x.slice(0..b * h), &mut ws.normed.slice_mut(0..b * h))?;
+        }
+        if use_act {
+            self.k.quantize_act_q8(ws.x_act.as_mut().unwrap(), &ws.normed, (h / 32) as u32)?;
+        }
+        let x_act = if use_act { ws.x_act.as_ref() } else { None };
+        self.output.as_ref().unwrap_or(&self.token_embd).matmul(&self.k, &mut ws.logits, &ws.normed, x_act, m)?;
+        let nl = (b * vocab) as u32;
+        if (self.cfg.logit_scale - 1.0).abs() > f32::EPSILON {
+            self.k.scale(&mut ws.logits, self.cfg.logit_scale, nl)?;
+        }
+        if self.cfg.final_softcap > 0.0 {
+            self.k.softcap(&mut ws.logits, self.cfg.final_softcap, nl)?;
+        }
+        if greedy {
+            self.k.argmax_rows(&mut ws.argmax, &ws.logits, m, vocab as u32)?;
+        }
+        Ok(())
     }
 
     /// Multi-user batched PagedAttention decode (`m = B` sequences, 1 token each).
@@ -1592,6 +2133,15 @@ impl Backend for UniversalBackend {
         // amortizing every weight read across all active users!
         let all_decode = items.iter().all(|it| it.tokens.len() == 1 && it.need_logits && it.embed_overrides.is_empty());
         if all_decode {
+            if let Some(rows) = self.decode_step_ws(items, &[])? {
+                return Ok(rows
+                    .into_iter()
+                    .map(|r| match r {
+                        StepLogits::Full(v) => v,
+                        StepLogits::GreedyToken(_) => unreachable!("greedy rows are only produced on request"),
+                    })
+                    .collect());
+            }
             return self.forward_decode_batch(items);
         }
         let mut out = Vec::new();
@@ -1600,6 +2150,18 @@ impl Backend for UniversalBackend {
             out.append(&mut rows);
         }
         Ok(out)
+    }
+
+    fn forward_step(&mut self, items: &[ForwardItem], fast_greedy: &[bool]) -> Result<Vec<StepLogits>> {
+        let all_decode = !items.is_empty()
+            && !self.cfg.kind.is_bert_family()
+            && items.iter().all(|it| it.tokens.len() == 1 && it.need_logits && it.embed_overrides.is_empty());
+        if all_decode {
+            if let Some(rows) = self.decode_step_ws(items, fast_greedy)? {
+                return Ok(rows);
+            }
+        }
+        Ok(self.forward(items)?.into_iter().map(StepLogits::Full).collect())
     }
 
     fn verify_draft(

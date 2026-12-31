@@ -424,7 +424,7 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
         }
         a if a.uses_universal_backend() => {
             let cfg = crate::universal::UniversalConfig::from_gguf(req.gguf)?;
-            let be = crate::universal::UniversalBackend::load(
+            let mut be = crate::universal::UniversalBackend::load(
                 req.path,
                 cfg,
                 crate::universal::UniversalLoadOpts {
@@ -438,6 +438,7 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
                     isq,
                 },
             )?;
+            be.configure_runtime(req.cuda_graphs, req.cuda_graph_max_bs, &req.cuda_graph_batch_sizes);
             Ok(Box::new(be))
         }
         _ => bail!("{}: no backend constructor for {:?}", req.spec.name, req.spec.arch),
