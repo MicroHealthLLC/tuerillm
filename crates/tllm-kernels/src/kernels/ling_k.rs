@@ -588,6 +588,225 @@ pub unsafe extern "ptx-kernel" fn mla_attn_f32(
     }
 }
 
+/// Prefill variant of [`mla_attn_f32`]: one block (8 warps) per `(row, 16 heads)`; each warp owns two heads, the keys
+/// are staged through shared memory in tiles of 32 so every latent row is read from the pool once per 16 heads
+/// instead of once per head (the pool reads dominate the per-head kernel). `nh % 16 == 0`. Launch: grid
+/// `(rows, nh / 16)`, block 256.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn mla_attn2_f32(
+    ctx: *mut f32,
+    qv: *const f32,
+    pool: *mut u16,
+    tables: *const u32,
+    row_seg: *const u32,
+    row_pos: *const u32,
+    nh: u32,
+    tstride: u32,
+    bs: u32,
+    scale: f32,
+) {
+    let sm_ptr: u64;
+    core::arch::asm!(
+        ".shared .align 16 .b8 tllm_mla2_smem[36864];",
+        "cvta.shared.u64 {0}, tllm_mla2_smem;",
+        out(reg64) sm_ptr,
+    );
+    let ks = sm_ptr as *mut u32; // [32 keys][288 words]
+    let r = _block_idx_x() as usize;
+    let t = _thread_idx_x() as usize;
+    let lane = t & 31;
+    let warp = t >> 5;
+    const LAT: usize = 512;
+    const ROW: usize = 576;
+    let seg = *row_seg.add(r) as usize;
+    let pos = *row_pos.add(r) as usize;
+    let h0 = _block_idx_y() as usize * 16 + warp * 2;
+    let mut qr = [[[0.0f32; 2]; 9]; 2];
+    un2(|a| {
+        let q = qv.add((r * nh as usize + h0 + a) * ROW);
+        let mut i = 0;
+        while i < 9 {
+            let d = 2 * (lane + 32 * i);
+            qr[a][i] = [*q.add(d), *q.add(d + 1)];
+            i += 1;
+        }
+    });
+    let mut m = [f32::NEG_INFINITY; 2];
+    let mut l = [0.0f32; 2];
+    let mut acc = [[[0.0f32; 2]; 8]; 2];
+    let mut j0 = 0usize;
+    while j0 <= pos {
+        let n = if pos + 1 - j0 < 32 { pos + 1 - j0 } else { 32 };
+        // 72 x 16-byte chunks per key row
+        let mut idx = t;
+        while idx < n * 72 {
+            let (kk, c) = (idx / 72, idx % 72);
+            let src = mla_row(pool, tables, tstride, seg, j0 + kk, bs, ROW as u32) as *const u32;
+            *(ks.add(kk * 288 + c * 4) as *mut [u32; 4]) = *(src.add(c * 4) as *const [u32; 4]);
+            idx += 256;
+        }
+        _syncthreads();
+        let mut kk = 0;
+        while kk < n {
+            let kw = ks.add(kk * 288);
+            let mut kf = [[0.0f32; 2]; 9];
+            let mut i = 0;
+            while i < 9 {
+                let w = *kw.add(lane + 32 * i);
+                kf[i] = [h2f(w as u16), h2f((w >> 16) as u16)];
+                i += 1;
+            }
+            un2(|a| {
+                let mut sc = 0.0f32;
+                let mut i = 0;
+                while i < 9 {
+                    sc += qr[a][i][0] * kf[i][0] + qr[a][i][1] * kf[i][1];
+                    i += 1;
+                }
+                let sc = warp_sum(sc) * scale;
+                let mn = if sc > m[a] { sc } else { m[a] };
+                let corr = math::expf(m[a] - mn);
+                let p = math::expf(sc - mn);
+                l[a] = l[a] * corr + p;
+                i = 0;
+                while i < 8 {
+                    acc[a][i][0] = acc[a][i][0] * corr + p * kf[i][0];
+                    acc[a][i][1] = acc[a][i][1] * corr + p * kf[i][1];
+                    i += 1;
+                }
+                m[a] = mn;
+            });
+            kk += 1;
+        }
+        _syncthreads();
+        j0 += 32;
+    }
+    un2(|a| {
+        let inv = 1.0 / l[a];
+        let dst = ctx.add((r * nh as usize + h0 + a) * LAT);
+        let mut i = 0;
+        while i < 8 {
+            let d = 2 * (lane + 32 * i);
+            *dst.add(d) = acc[a][i][0] * inv;
+            *dst.add(d + 1) = acc[a][i][1] * inv;
+            i += 1;
+        }
+    });
+}
+
+/// Row-batched [`mla_qabs_f32`]: a block handles 8 consecutive rows of one head, so each `k_b` row is read once per 8
+/// rows. Launch: grid `(ceil(rows / 8), nh)`, block 256.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn mla_qabs8_f32(
+    qv: *mut f32,
+    q: *const f32,
+    kb: *const f32,
+    rope: *const f32,
+    rows: u32,
+    nh: u32,
+    lat: u32,
+    nope: u32,
+    rot: u32,
+) {
+    let r0 = _block_idx_x() as usize * 8;
+    let h = _block_idx_y() as usize;
+    let t = _thread_idx_x() as usize;
+    let lane = t & 31;
+    let warp = t >> 5;
+    let qh = (nope + rot) as usize;
+    let w = kb.add(h * lat as usize * nope as usize);
+    let mut qr = [[0.0f32; 4]; 8];
+    un8(|rr| {
+        if r0 + rr < rows as usize {
+            qr[rr] = *(q.add(((r0 + rr) * nh as usize + h) * qh + lane * 4) as *const [f32; 4]);
+        }
+    });
+    let mut o = warp;
+    while o < lat as usize {
+        let a = *(w.add(o * nope as usize + lane * 4) as *const [f32; 4]);
+        let mut acc = [0.0f32; 8];
+        un8(|rr| acc[rr] = a[0] * qr[rr][0] + a[1] * qr[rr][1] + a[2] * qr[rr][2] + a[3] * qr[rr][3]);
+        un8(|rr| acc[rr] = warp_sum(acc[rr]));
+        if lane < 8 {
+            let mut mine = acc[0];
+            un8(|rr| {
+                if rr == lane {
+                    mine = acc[rr];
+                }
+            });
+            if r0 + lane < rows as usize {
+                *qv.add(((r0 + lane) * nh as usize + h) * (lat + rot) as usize + o) = mine;
+            }
+        }
+        o += 8;
+    }
+    let half = rot as usize / 2;
+    un8(|rr| {
+        let r = r0 + rr;
+        if r < rows as usize {
+            let rp = rope.add(r * rot as usize);
+            let pe = q.add((r * nh as usize + h) * qh + nope as usize);
+            let out = qv.add((r * nh as usize + h) * (lat + rot) as usize);
+            let mut i = t;
+            while i < half {
+                let (x0, x1) = (*pe.add(i), *pe.add(i + half));
+                let (c, s) = (*rp.add(i), *rp.add(half + i));
+                *out.add(lat as usize + i) = x0 * c - x1 * s;
+                *out.add(lat as usize + i + half) = x0 * s + x1 * c;
+                i += 256;
+            }
+        }
+    });
+}
+
+/// Row-batched [`mla_vb_f32`] (8 rows per block). Launch: grid `(ceil(rows / 8), nh)`, block 256.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn mla_vb8_f32(
+    out: *mut f32,
+    ctx: *const f32,
+    vb: *const f32,
+    gate: *const f32,
+    rows: u32,
+    nh: u32,
+    lat: u32,
+    vd: u32,
+) {
+    let r0 = _block_idx_x() as usize * 8;
+    let h = _block_idx_y() as usize;
+    let t = _thread_idx_x() as usize;
+    let lane = t & 31;
+    let warp = t >> 5;
+    let w = vb.add(h * vd as usize * lat as usize);
+    let mut d = warp;
+    while d < vd as usize {
+        let wr = w.add(d * lat as usize);
+        let mut acc = [0.0f32; 8];
+        let mut i = lane * 4;
+        while i < lat as usize {
+            let a = *(wr.add(i) as *const [f32; 4]);
+            un8(|rr| {
+                if r0 + rr < rows as usize {
+                    let b = *(ctx.add(((r0 + rr) * nh as usize + h) * lat as usize + i) as *const [f32; 4]);
+                    acc[rr] += a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+                }
+            });
+            i += 128;
+        }
+        un8(|rr| acc[rr] = warp_sum(acc[rr]));
+        if lane < 8 && r0 + lane < rows as usize {
+            let mut mine = acc[0];
+            un8(|rr| {
+                if rr == lane {
+                    mine = acc[rr];
+                }
+            });
+            let g = math::sigmoid_one(*gate.add((r0 + lane) * nh as usize + h));
+            *out.add(((r0 + lane) * nh as usize + h) * vd as usize + d) = mine * g;
+        }
+        d += 8;
+    }
+}
+
 /// `out[row, h, d] = sigmoid(gate[row, h]) * (v_b[h][d] . ctx[row, h])` (`v_b [nh][vd][lat]` f32). Launch: grid
 /// `(rows, nh)`, block 256 (warp per output `d`).
 #[no_mangle]
@@ -648,21 +867,46 @@ pub unsafe extern "ptx-kernel" fn ling_route_f32(
     norm: u32,
     scale: f32,
 ) {
+    // `n_exp / 32` registers per lane: the per-lane arrays must be compile-time sized to stay in registers
+    match n_exp / 32 {
+        1 => route_body::<1>(ids, wts, logits, bias, n_exp, top_k, groups, groups_used, norm, scale),
+        2 => route_body::<2>(ids, wts, logits, bias, n_exp, top_k, groups, groups_used, norm, scale),
+        4 => route_body::<4>(ids, wts, logits, bias, n_exp, top_k, groups, groups_used, norm, scale),
+        8 => route_body::<8>(ids, wts, logits, bias, n_exp, top_k, groups, groups_used, norm, scale),
+        _ => route_body::<16>(ids, wts, logits, bias, n_exp, top_k, groups, groups_used, norm, scale),
+    }
+}
+
+#[inline(always)]
+unsafe fn route_body<const NJ: usize>(
+    ids: *mut u32,
+    wts: *mut f32,
+    logits: *const f32,
+    bias: *const f32,
+    n_exp: u32,
+    top_k: u32,
+    groups: u32,
+    groups_used: u32,
+    norm: u32,
+    scale: f32,
+) {
     let sm = smem_f32();
     let row = _block_idx_x() as usize;
     let lane = _thread_idx_x() as u32;
-    let nj = (n_exp / 32) as usize;
+    let nj = NJ;
     let lg = logits.add(row * n_exp as usize);
-    let mut p = [0.0f32; 16];
-    let mut rk = [0.0f32; 16];
+    let mut p = [0.0f32; NJ];
+    let mut rk = [0.0f32; NJ];
+    let mut gj = [0u32; NJ];
+    let per = (n_exp / groups) as usize;
     let mut j = 0;
     while j < nj {
         let e = lane as usize + 32 * j;
+        gj[j] = (e / per) as u32;
         p[j] = math::sigmoid_one(*lg.add(e));
         rk[j] = p[j] + *bias.add(e);
         j += 1;
     }
-    let per = (n_exp / groups) as usize;
     // group scores (sum of two best ranks), published through shared memory
     let gs = sm;
     let mut g = 0usize;
@@ -672,7 +916,7 @@ pub unsafe extern "ptx-kernel" fn ling_route_f32(
         j = 0;
         while j < nj {
             let e = lane as usize + 32 * j;
-            if e / per == g && (rk[j] > b1) {
+            if gj[j] as usize == g && (rk[j] > b1) {
                 b1 = rk[j];
                 b1i = e as u32;
             }
@@ -684,7 +928,7 @@ pub unsafe extern "ptx-kernel" fn ling_route_f32(
         j = 0;
         while j < nj {
             let e = lane as usize + 32 * j;
-            if e / per == g && e as u32 != i1 && rk[j] > b2 {
+            if gj[j] as usize == g && e as u32 != i1 && rk[j] > b2 {
                 b2 = rk[j];
             }
             j += 1;
@@ -717,8 +961,7 @@ pub unsafe extern "ptx-kernel" fn ling_route_f32(
     }
     j = 0;
     while j < nj {
-        let e = lane as usize + 32 * j;
-        if (keep_mask >> (e / per)) & 1 == 0 {
+        if (keep_mask >> gj[j]) & 1 == 0 {
             rk[j] = f32::NEG_INFINITY;
         }
         j += 1;
@@ -790,73 +1033,129 @@ fn unpack8(g0: u32, g1: u32, signs: u32, scale: f32) -> [f32; 8] {
     w
 }
 
-/// The 8 consecutive weights of group `g` of a row (block `g / 32`, sub-block `(g >> 2) & 7`, lane `g & 3`), decoded
-/// once per group instead of once per element.
+/// Raw (not yet decoded) bytes of one 8-weight group of an IQ-type row; loading these for several groups before
+/// decoding any of them keeps many independent memory requests in flight (decode is latency-bound otherwise).
+#[derive(Clone, Copy)]
+struct Raw {
+    a: u32,
+    b: u32,
+    c: u32,
+}
+
 #[inline(always)]
-unsafe fn group_w(row: *const u8, g: usize, ty: u32) -> [f32; 8] {
+fn is_iq(ty: u32) -> bool {
+    ty == 16 || ty == 18 || ty == 21 || ty == 22
+}
+
+#[inline(always)]
+unsafe fn raw_load(row: *const u8, g: usize, ty: u32) -> Raw {
     let (blk, ib32, l) = (g >> 5, (g >> 2) & 7, g & 3);
     match ty {
         16 => {
             let base = blk * 66;
             let off = base + 2 + ib32 * 8;
-            let d = math::f16_to_f32(*row.add(base), *row.add(base + 1));
-            let aux1 = rd32(row, off + 4);
-            let db = d * (0.5 + (aux1 >> 28) as f32) * 0.25;
-            let gi = *row.add(off + l) as usize;
-            let sg = math::iq_ksign(((aux1 >> (7 * l)) & 127) as usize) as u32;
-            unpack8(crate::iq_grids::IQ2XXS_GRID[gi * 2], crate::iq_grids::IQ2XXS_GRID[gi * 2 + 1], sg, db)
+            Raw { a: rd16(row, base), b: rd32(row, off + 4), c: *row.add(off + l) as u32 }
         }
         18 => {
             let base = blk * 98;
-            let d = math::f16_to_f32(*row.add(base), *row.add(base + 1));
-            let aux = rd32(row, base + 66 + 4 * ib32);
-            let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
             let q = base + 2 + ib32 * 8 + 2 * l;
-            let g0 = crate::iq_grids::IQ3XXS_GRID[*row.add(q) as usize];
-            let g1 = crate::iq_grids::IQ3XXS_GRID[*row.add(q + 1) as usize];
-            let sg = math::iq_ksign(((aux >> (7 * l)) & 127) as usize) as u32;
-            unpack8(g0, g1, sg, db)
+            Raw {
+                a: rd16(row, base),
+                b: rd32(row, base + 66 + 4 * ib32),
+                c: *row.add(q) as u32 | ((*row.add(q + 1) as u32) << 8),
+            }
         }
         22 => {
             let base = blk * 82;
-            let d = math::f16_to_f32(*row.add(base), *row.add(base + 1));
-            let sc = *row.add(base + 74 + ib32);
-            let nib = if l < 2 { sc & 0x0f } else { sc >> 4 };
-            let dl = d * (0.5 + nib as f32) * 0.25;
-            let qh = *row.add(base + 66 + ib32) as usize;
-            let qs = *row.add(base + 2 + ib32 * 4 + l) as usize;
-            let sg = *row.add(base + 34 + ib32 * 4 + l) as u32;
-            let gi = qs | ((qh << (8 - 2 * l)) & 0x300);
-            unpack8(crate::iq_grids::IQ2S_GRID[gi * 2], crate::iq_grids::IQ2S_GRID[gi * 2 + 1], sg, dl)
-        }
-        21 => {
-            let base = blk * 110;
-            let d = math::f16_to_f32(*row.add(base), *row.add(base + 1));
-            let sc = *row.add(base + 106 + (ib32 >> 1));
-            let nib = if ib32 & 1 == 0 { sc & 0x0f } else { sc >> 4 };
-            let db = d * (1 + 2 * nib as u32) as f32;
-            let qh = *row.add(base + 66 + ib32) as usize;
-            let q = base + 2 + ib32 * 8 + 2 * l;
-            let gi0 = *row.add(q) as usize | ((qh << (8 - 2 * l)) & 256);
-            let gi1 = *row.add(q + 1) as usize | ((qh << (7 - 2 * l)) & 256);
-            let sg = *row.add(base + 74 + ib32 * 4 + l) as u32;
-            unpack8(crate::iq_grids::IQ3S_GRID[gi0], crate::iq_grids::IQ3S_GRID[gi1], sg, db)
+            Raw {
+                a: rd16(row, base),
+                b: *row.add(base + 74 + ib32) as u32
+                    | ((*row.add(base + 66 + ib32) as u32) << 8)
+                    | ((*row.add(base + 2 + ib32 * 4 + l) as u32) << 16)
+                    | ((*row.add(base + 34 + ib32 * 4 + l) as u32) << 24),
+                c: 0,
+            }
         }
         _ => {
-            let mut w = [0.0f32; 8];
-            let mut j = 0usize;
-            while j < 8 {
-                w[j] = math::dequant_gguf_elem(row, g * 8 + j, ty);
-                j += 1;
+            let base = blk * 110;
+            let q = base + 2 + ib32 * 8 + 2 * l;
+            Raw {
+                a: rd16(row, base),
+                b: *row.add(base + 106 + (ib32 >> 1)) as u32
+                    | ((*row.add(base + 66 + ib32) as u32) << 8)
+                    | ((*row.add(q) as u32) << 16)
+                    | ((*row.add(q + 1) as u32) << 24),
+                c: *row.add(base + 74 + ib32 * 4 + l) as u32,
             }
-            w
         }
     }
 }
 
 #[inline(always)]
-unsafe fn group_dot(row: *const u8, g: usize, x: *const f32, ty: u32) -> f32 {
-    let w = group_w(row, g, ty);
+fn h2f32(bits: u32) -> f32 {
+    math::f16_to_f32(bits as u8, (bits >> 8) as u8)
+}
+
+/// Decode a [`Raw`] group (`g` selects the sub-block / lane, as in [`raw_load`]).
+#[inline(always)]
+fn raw_w(r: Raw, g: usize, ty: u32) -> [f32; 8] {
+    let (ib32, l) = ((g >> 2) & 7, g & 3);
+    let d = h2f32(r.a);
+    // SAFETY: table reads are in range by construction (index <= 255 / 511 / 1023).
+    unsafe {
+        match ty {
+            16 => {
+                let db = d * (0.5 + (r.b >> 28) as f32) * 0.25;
+                let gi = r.c as usize;
+                let sg = math::iq_ksign(((r.b >> (7 * l)) & 127) as usize) as u32;
+                unpack8(crate::iq_grids::IQ2XXS_GRID[gi * 2], crate::iq_grids::IQ2XXS_GRID[gi * 2 + 1], sg, db)
+            }
+            18 => {
+                let db = d * (0.5 + (r.b >> 28) as f32) * 0.5;
+                let g0 = crate::iq_grids::IQ3XXS_GRID[(r.c & 0xff) as usize];
+                let g1 = crate::iq_grids::IQ3XXS_GRID[(r.c >> 8) as usize];
+                let sg = math::iq_ksign(((r.b >> (7 * l)) & 127) as usize) as u32;
+                unpack8(g0, g1, sg, db)
+            }
+            22 => {
+                let sc = r.b & 0xff;
+                let nib = if l < 2 { sc & 0x0f } else { sc >> 4 };
+                let dl = d * (0.5 + nib as f32) * 0.25;
+                let (qh, qs, sg) = (((r.b >> 8) & 0xff) as usize, ((r.b >> 16) & 0xff) as usize, r.b >> 24);
+                let gi = qs | ((qh << (8 - 2 * l)) & 0x300);
+                unpack8(crate::iq_grids::IQ2S_GRID[gi * 2], crate::iq_grids::IQ2S_GRID[gi * 2 + 1], sg, dl)
+            }
+            _ => {
+                let sc = r.b & 0xff;
+                let nib = if ib32 & 1 == 0 { sc & 0x0f } else { sc >> 4 };
+                let db = d * (1 + 2 * nib) as f32;
+                let qh = ((r.b >> 8) & 0xff) as usize;
+                let gi0 = ((r.b >> 16) & 0xff) as usize | ((qh << (8 - 2 * l)) & 256);
+                let gi1 = (r.b >> 24) as usize | ((qh << (7 - 2 * l)) & 256);
+                unpack8(crate::iq_grids::IQ3S_GRID[gi0], crate::iq_grids::IQ3S_GRID[gi1], r.c, db)
+            }
+        }
+    }
+}
+
+/// The 8 consecutive weights of group `g` of a row (block `g / 32`, sub-block `(g >> 2) & 7`, lane `g & 3`), decoded
+/// once per group instead of once per element.
+#[inline(always)]
+unsafe fn group_w(row: *const u8, g: usize, ty: u32) -> [f32; 8] {
+    if is_iq(ty) {
+        return raw_w(raw_load(row, g, ty), g, ty);
+    }
+    let mut w = [0.0f32; 8];
+    let mut j = 0usize;
+    while j < 8 {
+        w[j] = math::dequant_gguf_elem(row, g * 8 + j, ty);
+        j += 1;
+    }
+    w
+}
+
+#[inline(always)]
+unsafe fn dot_w(w: [f32; 8], x: *const f32) -> f32 {
     let mut acc = 0.0f32;
     let mut j = 0usize;
     while j < 8 {
@@ -867,23 +1166,42 @@ unsafe fn group_dot(row: *const u8, g: usize, x: *const f32, ty: u32) -> f32 {
 }
 
 #[inline(always)]
-unsafe fn row_dot(row: *const u8, x: *const f32, n_in: u32, ty: u32, lane: u32) -> f32 {
-    let (mut a0, mut a1) = (0.0f32, 0.0f32);
-    let ng = (n_in / 8) as usize;
-    let mut g = lane as usize;
-    // two independent groups per iteration: their dependent load chains overlap
-    while g + 32 < ng {
-        a0 += group_dot(row, g, x.add(g * 8), ty);
-        a1 += group_dot(row, g + 32, x.add((g + 32) * 8), ty);
-        g += 64;
-    }
-    if g < ng {
-        a0 += group_dot(row, g, x.add(g * 8), ty);
-    }
-    warp_sum(a0 + a1)
+unsafe fn group_dot(row: *const u8, g: usize, x: *const f32, ty: u32) -> f32 {
+    dot_w(group_w(row, g, ty), x)
 }
 
-/// Gate and up dot products of one expert row in one loop (four overlapping load chains).
+/// Groups per lane per iteration whose raw bytes are loaded before any is decoded.
+const UNROLL: usize = 4;
+
+#[inline(always)]
+unsafe fn row_dot(row: *const u8, x: *const f32, n_in: u32, ty: u32, lane: u32) -> f32 {
+    let ng = (n_in / 8) as usize;
+    let mut g = lane as usize;
+    let mut acc = 0.0f32;
+    if is_iq(ty) {
+        while g + 32 * (UNROLL - 1) < ng {
+            let mut raws = [Raw { a: 0, b: 0, c: 0 }; UNROLL];
+            let mut u = 0;
+            while u < UNROLL {
+                raws[u] = raw_load(row, g + 32 * u, ty);
+                u += 1;
+            }
+            u = 0;
+            while u < UNROLL {
+                acc += dot_w(raw_w(raws[u], g + 32 * u, ty), x.add((g + 32 * u) * 8));
+                u += 1;
+            }
+            g += 32 * UNROLL;
+        }
+    }
+    while g < ng {
+        acc += group_dot(row, g, x.add(g * 8), ty);
+        g += 32;
+    }
+    warp_sum(acc)
+}
+
+/// Gate and up dot products of one expert row in one loop (`2 * UNROLL` raw loads in flight per lane).
 #[inline(always)]
 unsafe fn row_dot_pair(
     rg: *const u8,
@@ -894,21 +1212,35 @@ unsafe fn row_dot_pair(
     tyu: u32,
     lane: u32,
 ) -> (f32, f32) {
-    let (mut g0, mut u0, mut g1, mut u1) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let ng = (n_in / 8) as usize;
     let mut g = lane as usize;
-    while g + 32 < ng {
-        g0 += group_dot(rg, g, x.add(g * 8), tyg);
-        u0 += group_dot(ru, g, x.add(g * 8), tyu);
-        g1 += group_dot(rg, g + 32, x.add((g + 32) * 8), tyg);
-        u1 += group_dot(ru, g + 32, x.add((g + 32) * 8), tyu);
-        g += 64;
+    let (mut ag, mut au) = (0.0f32, 0.0f32);
+    if is_iq(tyg) && is_iq(tyu) {
+        while g + 32 * (UNROLL - 1) < ng {
+            let mut rg_ = [Raw { a: 0, b: 0, c: 0 }; UNROLL];
+            let mut ru_ = [Raw { a: 0, b: 0, c: 0 }; UNROLL];
+            let mut u = 0;
+            while u < UNROLL {
+                rg_[u] = raw_load(rg, g + 32 * u, tyg);
+                ru_[u] = raw_load(ru, g + 32 * u, tyu);
+                u += 1;
+            }
+            u = 0;
+            while u < UNROLL {
+                let xp = x.add((g + 32 * u) * 8);
+                ag += dot_w(raw_w(rg_[u], g + 32 * u, tyg), xp);
+                au += dot_w(raw_w(ru_[u], g + 32 * u, tyu), xp);
+                u += 1;
+            }
+            g += 32 * UNROLL;
+        }
     }
-    if g < ng {
-        g0 += group_dot(rg, g, x.add(g * 8), tyg);
-        u0 += group_dot(ru, g, x.add(g * 8), tyu);
+    while g < ng {
+        ag += group_dot(rg, g, x.add(g * 8), tyg);
+        au += group_dot(ru, g, x.add(g * 8), tyu);
+        g += 32;
     }
-    (warp_sum(g0 + g1), warp_sum(u0 + u1))
+    (warp_sum(ag), warp_sum(au))
 }
 
 /// llama.cpp clamped SwiGLU (`limit > 0`): `min(silu(gate), limit) * clamp(up, -limit, limit)`; plain SwiGLU otherwise.
@@ -1133,7 +1465,7 @@ unsafe fn load_b_tile(dst: *mut u16, wrow: *const u8, g: usize, ty: u32) {
 /// each tile is one expert x up to 64 of its `(row, k)` pairs x 64 output columns, the quantised expert rows are
 /// decoded into shared memory once per tile. `mode 0` (up): `out[pair, n] = swiglu(gate_e[n] . a[pair / top_k],
 /// up_e[n] . a[pair / top_k])`; `mode 1` (down): `out[pair, n] = down_e[n] . a[pair]` (`b0` only). Launch: grid
-/// `(ceil(n_out / 64), max_tiles)`, block 128 (4 warps as 2x2 of 32x32); `n_in` must be a multiple of 32.
+/// `(ceil(n_out / 64), max_tiles)`, block 128 (4 warps as 2x2 of 32x32); `n_in` must be a multiple of 64.
 #[cfg(feature = "mma")]
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn ling_moe_gemm_f32(
@@ -1152,17 +1484,18 @@ pub unsafe extern "ptx-kernel" fn ling_moe_gemm_f32(
     mode: u32,
     limit: f32,
 ) {
-    const ST: u32 = 36;
+    const ST: u32 = 68;
     let sm_ptr: u64;
     core::arch::asm!(
-        ".shared .align 16 .b8 tllm_lmoe_smem[14080];",
+        ".shared .align 16 .b8 tllm_lmoe_smem[26624];",
         "cvta.shared.u64 {0}, tllm_lmoe_smem;",
         out(reg64) sm_ptr,
     );
     let smem_a = sm_ptr as *mut u16;
-    let smem_b0 = smem_a.add(2304);
-    let smem_b1 = smem_b0.add(2304);
-    let arow = smem_b1.add(2304) as *mut u32;
+    let smem_b0 = smem_a.add(4352);
+    let smem_b1 = smem_b0.add(4352);
+    let arow = smem_b1.add(4352) as *mut u32;
+    let asrc = arow.add(64);
 
     let ti = _block_idx_y() as usize;
     if ti >= *ntiles as usize {
@@ -1179,29 +1512,33 @@ pub unsafe extern "ptx-kernel" fn ling_moe_gemm_f32(
     let kbase = tig * 2;
     let block_col = _block_idx_x() as u32 * 64;
     if tid < 64 {
-        *arow.add(tid as usize) = if tid < cnt { *order.add((off + tid) as usize) } else { u32::MAX };
+        let pr = if tid < cnt { *order.add((off + tid) as usize) } else { u32::MAX };
+        *arow.add(tid as usize) = pr;
+        *asrc.add(tid as usize) = if pr == u32::MAX || (mode & 1) == 1 { pr } else { pr / top_k };
     }
     _syncthreads();
     let rb0 = math::gguf_row_bytes(n_in as usize, ty0);
     let rb1 = math::gguf_row_bytes(n_in as usize, ty1);
     let wb0 = *b0.add(e) as *const u8;
+    let dbg = mode >> 1;
+    let mode = mode & 1;
     let wb1 = if mode == 0 { *b1.add(e) as *const u8 } else { wb0 };
     let pack = |lo: u16, hi: u16| -> u32 { (lo as u32) | ((hi as u32) << 16) };
     let mut acc0 = [[[0u32; 4]; 4]; 2];
     let mut acc1 = [[[0u32; 4]; 4]; 2];
-    let u = tid & 3;
-    let rr = tid >> 2;
-    let n_k = n_in / 32;
+    let u = tid & 7;
+    let rr = tid >> 3;
+    let n_k = n_in / 64;
     let mut kt = 0u32;
     while kt < n_k {
-        let k0 = kt * 32;
+        let k0 = kt * 64;
         let mut step = 0u32;
-        while step < 8 {
-            let r = (tid >> 4) + step * 8;
-            let c2 = (tid & 15) * 2;
+        while step < 16 && dbg & 4 == 0 {
+            let r = (tid >> 5) + step * 4;
+            let c2 = (tid & 31) * 2;
             let pr = *arow.add(r as usize);
             let av = if pr != u32::MAX {
-                let xr = if mode == 0 { pr / top_k } else { pr } as usize;
+                let xr = *asrc.add(r as usize) as usize;
                 *(a.add(xr * n_in as usize + (k0 + c2) as usize) as *const [f32; 2])
             } else {
                 [0.0, 0.0]
@@ -1210,8 +1547,8 @@ pub unsafe extern "ptx-kernel" fn ling_moe_gemm_f32(
             step += 1;
         }
         let mut s = 0u32;
-        while s < 2 {
-            let brow = rr + s * 32;
+        while s < 4 && dbg & 2 == 0 {
+            let brow = rr + s * 16;
             let gc = block_col + brow;
             let d0 = smem_b0.add((brow * ST + u * 8) as usize);
             let d1 = smem_b1.add((brow * ST + u * 8) as usize);
@@ -1234,7 +1571,10 @@ pub unsafe extern "ptx-kernel" fn ling_moe_gemm_f32(
         let sa = smem_a as *const u32;
         let sb0 = smem_b0 as *const u32;
         let sb1 = smem_b1 as *const u32;
-        un2(|ks_idx| {
+        un4(|ks_idx| {
+            if dbg & 8 != 0 {
+                return;
+            }
             // u32 fragment loads: `k_sub` is even and `ST` is even, so the (k, k + 1) pair is one aligned word
             let k_sub = ks_idx as u32 * 16 + kbase;
             un2(|im| {
@@ -1291,5 +1631,41 @@ pub unsafe extern "ptx-kernel" fn ling_dequant_bf16_f32(out: *mut u16, w: *const
     while j < 8 {
         *out.add(i + j) = math::f32_to_bf16_bits(g[j]);
         j += 1;
+    }
+}
+
+/// Small-batch f32 GEMV (the MoE router): `y[row, o] = w[o] . x[row]`, one warp per output, float4 loads
+/// (`n_in % 4 == 0`). Launch: grid `(ceil(n_out / 8), rows)`, block 256.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ling_gemv_f32_rows(y: *mut f32, w: *const f32, x: *const f32, n_in: u32, n_out: u32) {
+    let row = _block_idx_y() as usize;
+    let t = _thread_idx_x() as usize;
+    let o = _block_idx_x() as usize * 8 + (t >> 5);
+    let lane = t & 31;
+    if o >= n_out as usize {
+        return;
+    }
+    let wr = w.add(o * n_in as usize);
+    let xr = x.add(row * n_in as usize);
+    let mut acc = [0.0f32; 2];
+    let mut i = lane * 4;
+    while i + 128 < n_in as usize {
+        let a0 = *(wr.add(i) as *const [f32; 4]);
+        let b0 = *(xr.add(i) as *const [f32; 4]);
+        let a1 = *(wr.add(i + 128) as *const [f32; 4]);
+        let b1 = *(xr.add(i + 128) as *const [f32; 4]);
+        acc[0] += a0[0] * b0[0] + a0[1] * b0[1] + a0[2] * b0[2] + a0[3] * b0[3];
+        acc[1] += a1[0] * b1[0] + a1[1] * b1[1] + a1[2] * b1[2] + a1[3] * b1[3];
+        i += 256;
+    }
+    while i < n_in as usize {
+        let a0 = *(wr.add(i) as *const [f32; 4]);
+        let b0 = *(xr.add(i) as *const [f32; 4]);
+        acc[0] += a0[0] * b0[0] + a0[1] * b0[1] + a0[2] * b0[2] + a0[3] * b0[3];
+        i += 128;
+    }
+    let s = warp_sum(acc[0] + acc[1]);
+    if lane == 0 {
+        *y.add(row * n_out as usize + o) = s;
     }
 }
