@@ -16,6 +16,9 @@
 //! Every kernel computes the same per-block arithmetic through one `item_dot` function per quant
 //! type, so the dense (`matvec`) and grouped (`mul_mat_id`) variants cannot drift apart.
 
+mod q4_moe;
+pub(crate) use q4_moe::q4_moe_decode_wgsl;
+
 /// Quant types with generated kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum QKind {
