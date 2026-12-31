@@ -151,7 +151,7 @@ fn attention_matches_reference() {
     let len = 150usize; // spans two tiles
     let n_blocks = len.div_ceil(BS);
     let dtype = 1u32; // bf16
-    // Shuffled physical block order for the two sequences (item 0: even blocks reversed, item 1: identity offset).
+                      // Shuffled physical block order for the two sequences (item 0: even blocks reversed, item 1: identity offset).
     let phys: Vec<u32> = (0..2 * n_blocks as u32).rev().collect();
     let tables: Vec<Vec<u32>> = vec![phys[..n_blocks].to_vec(), phys[n_blocks..2 * n_blocks].to_vec()];
     let max_blocks = n_blocks;
@@ -174,8 +174,16 @@ fn attention_matches_reference() {
             for (d, &x) in vr.iter().enumerate() {
                 unsafe { math::write_kv_elem(vp.as_mut_ptr(), slot * NKV * HDV + d, x, dtype) };
             }
-            kl.push((0..NKV * HDK).map(|d| unsafe { math::read_kv_elem(kp.as_ptr(), slot * NKV * HDK + d, dtype) }).collect());
-            vl.push((0..NKV * HDV).map(|d| unsafe { math::read_kv_elem(vp.as_ptr(), slot * NKV * HDV + d, dtype) }).collect());
+            kl.push(
+                (0..NKV * HDK)
+                    .map(|d| unsafe { math::read_kv_elem(kp.as_ptr(), slot * NKV * HDK + d, dtype) })
+                    .collect(),
+            );
+            vl.push(
+                (0..NKV * HDV)
+                    .map(|d| unsafe { math::read_kv_elem(vp.as_ptr(), slot * NKV * HDV + d, dtype) })
+                    .collect(),
+            );
         }
         kc.push(kl);
         vc.push(vl);
@@ -231,7 +239,12 @@ fn attention_matches_reference() {
                 window,
                 scale,
             );
-            close(&out[ti * NQ * HDV..(ti + 1) * NQ * HDV], &want, 2e-4, &format!("attn w{window} sink{use_sinks} t{ti}"));
+            close(
+                &out[ti * NQ * HDV..(ti + 1) * NQ * HDV],
+                &want,
+                2e-4,
+                &format!("attn w{window} sink{use_sinks} t{ti}"),
+            );
         }
     }
 }
@@ -276,7 +289,9 @@ fn gather_scatter_roundtrip() {
     let idx = [4u32, 1, 5];
     let mut g = vec![0f32; 3 * dim];
     let (gp, sp, ip) = (g.as_mut_ptr() as usize, src.as_ptr() as usize, idx.as_ptr() as usize);
-    dev::launch((3, 1), 128, || unsafe { mimo::k_gather_rows(gp as *mut f32, sp as *const f32, ip as *const u32, dim as u32) });
+    dev::launch((3, 1), 128, || unsafe {
+        mimo::k_gather_rows(gp as *mut f32, sp as *const f32, ip as *const u32, dim as u32)
+    });
     for (r, &i) in idx.iter().enumerate() {
         assert_eq!(&g[r * dim..(r + 1) * dim], &src[i as usize * dim..(i as usize + 1) * dim]);
     }
