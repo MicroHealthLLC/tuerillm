@@ -47,7 +47,7 @@ pub use inkling2::{build_synthetic_inkling2_loop_gguf, build_synthetic_inkling2_
 pub(crate) use inkling2::{InkDesc, InkLayerDesc, InkLoopDesc, InkWRef};
 pub(crate) use ling::{LingDesc, LingFfnDesc, LingMixDesc, LingQDesc};
 pub(crate) use nemo_desc::{NemoDesc, NemoFfnDesc, NemoGdpDesc, NemoIdxDesc, NemoMixDesc, NemoMoeDesc, HC_FLOATS};
-pub(crate) use qwen4::{Q4Desc, Q4Hc, Q4Mix, Q4Ple};
+pub(crate) use qwen4::{Q4Desc, Q4Hc, Q4Layer, Q4Mix, Q4Moe, Q4Mtp, Q4Ple};
 
 pub use crate::config::{
     is_supported_architecture, ActKind, DesktopModelConfig, Family, MoeGating, NormKind, RopeKind,
