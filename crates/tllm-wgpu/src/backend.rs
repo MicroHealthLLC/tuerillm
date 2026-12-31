@@ -1008,14 +1008,18 @@ impl WgpuBackend {
         } else {
             format!("{ring_layers} dense layers streamed")
         };
-        let served = a.hits + a.loads;
+        let served = a.hits + a.loads + a.tier_hits + a.tier_misses;
         serde_json::json!({
             "plan": plan,
             "streamed_experts": split > 0,
             "arena_slots": slots,
             "arena_layers": split,
             "uma_budget_bytes": self.uma_budget,
-            "hit_rate": if served == 0 { serde_json::Value::Null } else { serde_json::json!(a.hits as f64 / served as f64) },
+            "hit_rate": if served == 0 { serde_json::Value::Null } else { serde_json::json!((a.hits + a.tier_hits) as f64 / served as f64) },
+            "early_margin": a.early_margin,
+            "tier_hits": a.tier_hits,
+            "tier_misses": a.tier_misses,
+            "tier_promoted": a.tier_promoted,
             "pred_recall": a.pred_covered as f64 / a.pred_needed.max(1) as f64,
             "policy": if crate::expert_arena::cpu_overlap() { "cpu-overlap" } else { "gpu-only" },
             "tokens": a.tokens,
@@ -3367,6 +3371,11 @@ mod tests {
                             }
                         }
                         assert!(g2.resident_decode_active(), "split MoE must keep the resident graph");
+                        if let Some(dec) = g2.decoder.as_ref().filter(|d| d.tier_active()) {
+                            // Decode ran through the host tier: GPU-side slot translation, misses read in place.
+                            let a = dec.expert_arena_stats();
+                            assert!(a.tier_hits + a.tier_misses > 0, "hot={min_hot}: host tier never routed: {a:?}");
+                        }
                         {
                             // Routed experts outside the initial VRAM set were copied into arena slots, and
                             // none of them (nor any layer) was computed on the CPU.

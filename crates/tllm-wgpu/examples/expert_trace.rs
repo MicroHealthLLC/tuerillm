@@ -525,9 +525,10 @@ fn row(name: &str, s: &Stats, tokens: usize, chunk: usize, nl: usize) -> String 
         (s.sync_loads + s.early_loads) as f64 / (tokens.max(1) as f64 / chunk.max(1) as f64),
         100.0 * early_waste,
     ) + &format!(
-        " | {:5.2} | {:5.2}",
+        " | {:5.2} | {:5.2} | {:6.2}",
         s.sync_loads as f64 / (tokens.max(1) as f64 / chunk.max(1) as f64),
         s.cpu as f64 / (tokens.max(1) as f64 / chunk.max(1) as f64),
+        (s.needed - s.hit) as f64 / (tokens.max(1) as f64 / chunk.max(1) as f64),
     )
 }
 
@@ -557,7 +558,7 @@ fn configs(frac: f32, chunk: usize) -> Vec<Cfg> {
     let fused_fixed = PredictParams { adaptive: false, ..credit.clone() };
     let la1 = PredictParams { lookahead: 1, vram_lead: 1, ..credit.clone() };
     vec![
-        mk("LocalMaxxer (counts only)", Mode::None, PredictParams::default(), 0),
+        mk("LocalMaxxer (counts only) = our host-tier decode policy", Mode::None, PredictParams::default(), 0),
         mk("oracle next layer", Mode::Oracle, PredictParams::strata(), 0),
         mk("Strata (next layer, gate)", Mode::Strata, PredictParams::strata(), 0),
         mk("gate, resid, next MoE", Mode::Ours, PredictParams { lookahead: 1, vram_lead: 1, ..gate_only.clone() }, 1),
@@ -592,7 +593,7 @@ fn configs(frac: f32, chunk: usize) -> Vec<Cfg> {
 }
 
 fn header() -> String {
-    "predictor                  | recall@sel d=1/2/3 (MoE layers)| sel  | VRAM  | VRAM+ | SSD stall (lead>=2 / >=1 / per step) | cover | lead | w/pred | PCIe/ | early | GPU-wait copies/step | CPU experts/step\n\
+    "predictor                  | recall@sel d=1/2/3 (MoE layers)| sel  | VRAM  | VRAM+ | SSD stall (lead>=2 / >=1 / per step) | cover | lead | w/pred | PCIe/ | early | GPU-wait copies/step | CPU experts/step | host-tier misses/step\n\
      (slot budget = fraction of experts per layer resident)       |                       | size | hit   | +sync |                           |       | (lay)|        | token | waste"
         .into()
 }

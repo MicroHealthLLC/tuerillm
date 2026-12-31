@@ -1236,6 +1236,10 @@ pub(crate) struct GpuDecoder {
     moe_hot: Vec<usize>,
     /// Which expert sits in which VRAM slot of each split MoE layer (see [`ExpertSlots`]).
     moe_cache: std::sync::Mutex<MoeCache>,
+    /// Host-memory expert tier of the split layers (discrete GPUs), see [`crate::host_tier`].
+    tier: Option<crate::host_tier::TierState>,
+    /// Identity of this decoder for the thread-local dispatch memo.
+    cache_owner: u64,
     max_kv: usize,
     kv_out_per_tok: usize,
     max_tokens: usize,
@@ -1401,6 +1405,154 @@ enum Dispatch<'a> {
     Indirect(&'a wgpu::Buffer, u64),
 }
 
+/// One owned buffer binding of a cached bind group (identity compare on the buffer, offset and size).
+struct BoundBuf {
+    buffer: wgpu::Buffer,
+    offset: u64,
+    size: Option<NonZeroU64>,
+}
+
+/// What the previous token recorded in one parameter-ring slot: the parameter bytes last written and the bind
+/// group built for that dispatch. A decode token replays the same dispatch sequence, so almost every slot
+/// hits both: no `write_buffer` (the bytes are already in the ring) and no `create_bind_group`.
+struct SlotMemo {
+    layout: wgpu::BindGroupLayout,
+    binds: Vec<BoundBuf>,
+    group: wgpu::BindGroup,
+    param: Vec<u8>,
+}
+
+/// Per parameter ring (keyed by its buffer) memo of every slot. Host-side only; the GPU sees the same data.
+///
+/// wgpu compares buffers by id within one instance only, so the memo belongs to one decoder (`owner`) and is dropped
+/// when another decoder (another device) records on this thread. Graphs that do not opt in (Inkling, Qwen4) record
+/// with `ACTIVE_OWNER == 0` and bypass it.
+#[derive(Default)]
+struct DispatchCache {
+    owner: u64,
+    rings: Vec<(wgpu::Buffer, Vec<Option<SlotMemo>>)>,
+}
+
+thread_local! {
+    static DISPATCH_CACHE: std::cell::RefCell<DispatchCache> = std::cell::RefCell::new(DispatchCache::default());
+    static ACTIVE_OWNER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+static NEXT_CACHE_OWNER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Enables the dispatch memo for the decoder `owner` while alive (this thread).
+struct CacheScope;
+
+impl CacheScope {
+    fn enter(owner: u64) -> Self {
+        ACTIVE_OWNER.with(|c| c.set(owner));
+        CacheScope
+    }
+}
+
+impl Drop for CacheScope {
+    fn drop(&mut self) {
+        ACTIVE_OWNER.with(|c| c.set(0));
+    }
+}
+
+/// `TLLM_WGPU_NO_DISPATCH_CACHE=1` re-creates every bind group and rewrites every parameter slot.
+fn dispatch_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("TLLM_WGPU_NO_DISPATCH_CACHE").is_some_and(|v| v != "0"))
+}
+
+impl DispatchCache {
+    #[allow(clippy::too_many_arguments)]
+    fn bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        params: &wgpu::Buffer,
+        slot: usize,
+        offset: u64,
+        layout: &wgpu::BindGroupLayout,
+        bufs: Vec<wgpu::BindingResource<'_>>,
+        param: &[u8],
+    ) -> wgpu::BindGroup {
+        let owner = ACTIVE_OWNER.with(|c| c.get());
+        let on =
+            owner != 0 && dispatch_cache_on() && bufs.iter().all(|b| matches!(b, wgpu::BindingResource::Buffer(_)));
+        if on && self.owner != owner {
+            self.rings.clear();
+            self.owner = owner;
+        }
+        let memo = if on {
+            let at = match self.rings.iter().position(|(b, _)| b == params) {
+                Some(i) => i,
+                None => {
+                    if self.rings.len() >= 8 {
+                        self.rings.remove(0);
+                    }
+                    self.rings.push((params.clone(), Vec::new()));
+                    self.rings.len() - 1
+                }
+            };
+            let memos = &mut self.rings[at].1;
+            if memos.len() <= slot {
+                memos.resize_with(slot + 1, || None);
+            }
+            Some(&mut memos[slot])
+        } else {
+            None
+        };
+        if let Some(Some(m)) = &memo {
+            let same = m.layout == *layout
+                && m.binds.len() == bufs.len()
+                && m.binds.iter().zip(&bufs).all(|(a, b)| match b {
+                    wgpu::BindingResource::Buffer(b) => {
+                        a.buffer == *b.buffer && a.offset == b.offset && a.size == b.size
+                    }
+                    _ => false,
+                });
+            if same {
+                let m = memo.unwrap().as_mut().unwrap();
+                if m.param != param {
+                    queue.write_buffer(params, offset, param);
+                    m.param.clear();
+                    m.param.extend_from_slice(param);
+                }
+                return m.group.clone();
+            }
+        }
+        queue.write_buffer(params, offset, param);
+        let mut entries = Vec::with_capacity(bufs.len() + 1);
+        entries.push(wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: params,
+                offset,
+                size: NonZeroU64::new(param.len() as u64),
+            }),
+        });
+        let binds: Vec<BoundBuf> = if on {
+            bufs.iter()
+                .filter_map(|b| match b {
+                    wgpu::BindingResource::Buffer(b) => {
+                        Some(BoundBuf { buffer: b.buffer.clone(), offset: b.offset, size: b.size })
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for (i, b) in bufs.into_iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: b });
+        }
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries });
+        if let Some(r) = memo {
+            *r = Some(SlotMemo { layout: layout.clone(), binds, group: group.clone(), param: param.to_vec() });
+        }
+        group
+    }
+}
+
 impl<'a> Rec<'a> {
     /// The encoder (decode graph only; valid while no compute pass is open on it).
     pub(crate) fn enc(&mut self) -> &mut wgpu::CommandEncoder {
@@ -1478,21 +1630,11 @@ impl<'a> Rec<'a> {
             bail!("decode graph exceeds the parameter ring ({PARAM_SLOTS} dispatches)");
         }
         let offset = self.slot as u64 * PARAM_SLOT;
+        let slot = self.slot;
         self.slot += 1;
-        self.queue.write_buffer(self.params, offset, param);
-        let mut entries = Vec::with_capacity(bufs.len() + 1);
-        entries.push(wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: self.params,
-                offset,
-                size: NonZeroU64::new(param.len() as u64),
-            }),
+        let bg = DISPATCH_CACHE.with(|c| {
+            c.borrow_mut().bind_group(self.device, self.queue, self.params, slot, offset, layout, bufs, param)
         });
-        for (i, b) in bufs.into_iter().enumerate() {
-            entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: b });
-        }
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries });
         if self.timer.is_some() {
             self.begin_timed_pass(pipeline);
         }
@@ -1808,6 +1950,7 @@ impl GpuDecoder {
                 DecodeFfn::Moe { n_experts, top_k, .. } if hot != usize::MAX => Some((*n_experts, hot, *top_k)),
                 _ => None,
             })));
+        let tier = crate::host_tier::TierState::build(inner, accel, &desc, &moe_hot);
         let pipes = Pipes::new(device);
         let fused = FusedPipes::new(device, &accel.pipelines);
         let fused_qkw = desc
@@ -1861,6 +2004,8 @@ impl GpuDecoder {
             has_shortconv,
             dn_dims: if has_deltanet { dn_dims } else { Vec::new() },
             moe_cache,
+            tier,
+            cache_owner: NEXT_CACHE_OWNER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             moe_hot,
             max_kv,
             kv_out_per_tok,
@@ -1870,6 +2015,70 @@ impl GpuDecoder {
             sample_req: None,
             sample_out: None,
         })
+    }
+
+    /// Make every host-tier layer's device slot table equal the host policy's (the old path and the previous token's
+    /// promotions changed it). Tables are 2 KiB per layer, written only when they differ.
+    fn tier_sync(&self, queue: &wgpu::Queue) {
+        let Some(t) = &self.tier else { return };
+        let mc = self.moe_cache.lock().unwrap_or_else(|e| e.into_inner());
+        for (il, tl) in t.layers.iter().enumerate() {
+            let (Some(tl), Some(tab)) = (tl, mc.slot_table(il)) else { continue };
+            let mut shadow = tl.shadow.lock().unwrap_or_else(|e| e.into_inner());
+            if shadow.as_slice() != tab {
+                queue.write_buffer(&tl.slot_tab, 0, bytemuck::cast_slice(tab));
+                shadow.clear();
+                shadow.extend_from_slice(tab);
+            }
+        }
+    }
+
+    /// After a host-tier decode token: read the pick log, count hits and misses, and promote the missed experts
+    /// into VRAM slots with GPU copies from the host bank. The copies are submitted now, so they run while the host
+    /// samples and embeds the next token; the next token finds them resident.
+    fn tier_finish(&self, accel: &WgpuAccel) {
+        let Some(t) = &self.tier else { return };
+        let words: Vec<u32> = {
+            let n = t.n_tiered * t.log_stride * 4;
+            let slice = t.log_staging.slice(..n as u64);
+            let v = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+            t.log_staging.unmap();
+            v
+        };
+        let mut enc = None;
+        let mut mc = self.moe_cache.lock().unwrap_or_else(|e| e.into_inner());
+        for (il, tl) in t.layers.iter().enumerate() {
+            let Some(tl) = tl else { continue };
+            let base = tl.ord * t.log_stride;
+            let picks: Vec<usize> = words[base..base + tl.top_k].iter().map(|&e| e as usize).collect();
+            let loads = mc.tier_observe(il, &picks);
+            if loads.is_empty() {
+                continue;
+            }
+            let DecodeFfn::Moe { gate_exps, up_exps, down_exps, .. } = &self.desc.layers[il].ffn else { continue };
+            let enc = enc.get_or_insert_with(|| {
+                accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tier_promote") })
+            });
+            for (name, host) in [(gate_exps, &tl.gate), (up_exps, &tl.up), (down_exps, &tl.down)] {
+                let Some(bank) = accel.expert_banks.get(name.as_str()) else { continue };
+                let (dst, base_off) = (&bank.chunks[0].buf, bank.chunks[0].off);
+                let stride = host.stride as u64;
+                for &(e, slot) in &loads {
+                    enc.copy_buffer_to_buffer(
+                        &host.buf,
+                        e as u64 * stride,
+                        dst,
+                        base_off + slot as u64 * stride,
+                        stride,
+                    );
+                }
+                mc.stats.bytes_loaded += stride * loads.len() as u64;
+            }
+        }
+        drop(mc);
+        if let Some(enc) = enc {
+            accel.queue.submit(Some(enc.finish()));
+        }
     }
 
     pub(crate) fn free_seq(&mut self, seq: SeqId) {
@@ -2002,6 +2211,12 @@ impl GpuDecoder {
     }
 
     /// `(split MoE layers, smallest resident expert count among them)`.
+    /// Decode tokens run through the host expert tier (see [`crate::host_tier`]).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn tier_active(&self) -> bool {
+        self.tier.is_some()
+    }
+
     pub(crate) fn moe_split_stats(&self) -> (usize, usize) {
         let split: Vec<usize> = self.moe_hot.iter().copied().filter(|&h| h != usize::MAX).collect();
         (split.len(), split.iter().copied().min().unwrap_or(usize::MAX))
@@ -2346,6 +2561,7 @@ impl GpuDecoder {
         tap_layers: &[usize],
     ) -> Result<ForwardOut> {
         let t_chunk = std::time::Instant::now();
+        let _memo_scope = CacheScope::enter(self.cache_owner);
         let begin = inner.decode_begin_batch(seq, tokens, start_pos)?;
         let m = begin.n_tokens;
         let pos = begin.start_pos;
@@ -2380,6 +2596,10 @@ impl GpuDecoder {
 
         let queue = &accel.queue;
         self.moe_cache.lock().unwrap_or_else(|e| e.into_inner()).stats.tokens += m as u64;
+        let use_tier = m == 1 && self.tier.is_some();
+        if use_tier {
+            self.tier_sync(queue);
+        }
         let device = &accel.device;
         {
             let gs = self.seqs.get_mut(&seq).unwrap();
@@ -3530,6 +3750,9 @@ impl GpuDecoder {
                             )?;
                         }
                         let hot = self.moe_hot[il];
+                        // Host-tier layer on a decode token: one command buffer, no host turn (see `host_tier`).
+                        let tiered: Option<&crate::host_tier::TierLayer> =
+                            if m == 1 { self.tier.as_ref().and_then(|t| t.layers[il].as_ref()) } else { None };
                         let pipe = if d.gelu { &pl.gelu_mul } else { &pl.silu_mul };
                         // The resident experts' work (gate/up, gated activation, down, weighted
                         // combine into `fo`) and the shared expert.
@@ -3579,7 +3802,95 @@ impl GpuDecoder {
                                     *top_k,
                                 );
                             }
-                            if hot != 0 {
+                            if let (Some(tl), Some(tier)) = (tiered, self.tier.as_ref()) {
+                                let gb = accel.expert_banks.get(gate_exps).context("resident expert bank missing")?;
+                                let db = accel.expert_banks.get(down_exps).context("resident expert bank missing")?;
+                                let (gx_gu, gy_gu) = pl.moe.mul_mat_id_groups_for(gb.ty, gb.n_out, gb.n_in, max_wg);
+                                let (gx_dn, gy_dn) = pl.moe.mul_mat_id_groups_for(db.ty, db.n_out, db.n_in, max_wg);
+                                let tp = crate::host_tier::TranslateParams {
+                                    top_k: *top_k as u32,
+                                    log_off: (tl.ord * tier.log_stride) as u32,
+                                    gx_gu,
+                                    gy_gu,
+                                    gx_dn,
+                                    gy_dn,
+                                    table_words: (crate::host_tier::TABLE_BYTES / 4) as u32,
+                                    _p: 0,
+                                };
+                                r.dispatch(
+                                    &tier.pipes.translate,
+                                    &tier.pipes.layout,
+                                    &[&s.moe_route, &tl.slot_tab, &tier.jobs, &tier.args, &tier.log],
+                                    bytemuck::bytes_of(&tp),
+                                    (1, 1, 1),
+                                )?;
+                                // One indirect MUL_MAT_ID per tier: resident jobs on the arena, missing jobs on the host bank.
+                                let tmm = |r: &mut Rec,
+                                           bank: &crate::backend::GpuExpertBank,
+                                           w: &crate::wview::WeightView,
+                                           jobs: &crate::wview::WeightView,
+                                           x: &wgpu::Buffer,
+                                           out: &wgpu::Buffer,
+                                           gx: u32,
+                                           args_at: u64|
+                                 -> Result<()> {
+                                    let pipe = pl
+                                        .moe
+                                        .mul_mat_id_pipeline_for(bank.ty, bank.n_in)
+                                        .context("no mul_mat_id pipeline")?;
+                                    let prm = MulMatIdParams {
+                                        n_in: bank.n_in as u32,
+                                        n_out: bank.n_out as u32,
+                                        n_groups: *top_k as u32,
+                                        out_tile_x: gx,
+                                        exp_stride_bytes: bank.exp_stride_bytes as u32,
+                                        w_off: w.w_off(),
+                                        _p2: 0,
+                                        _p3: 0,
+                                    };
+                                    r.dispatch_indirect(
+                                        pipe,
+                                        &pl.layout_ro3_rw,
+                                        &[x, w, jobs, out],
+                                        bytemuck::bytes_of(&prm),
+                                        &tier.args,
+                                        args_at,
+                                    )
+                                };
+                                let ub = accel.expert_banks.get(up_exps).context("resident expert bank missing")?;
+                                let t = &tier.tables;
+                                tmm(r, gb, &gb.chunks[0], &t[0], &s.xn, &s.moe_fg, gx_gu, 0)?;
+                                tmm(r, gb, &tl.gate.view, &t[2], &s.xn, &s.moe_fg, gx_gu, 24)?;
+                                tmm(r, ub, &ub.chunks[0], &t[0], &s.xn, &s.moe_fu, gx_gu, 0)?;
+                                tmm(r, ub, &tl.up.view, &t[2], &s.xn, &s.moe_fu, gx_gu, 24)?;
+                                let act_len = n_slots * *expert_inter;
+                                let g = r.elem_groups(act_len);
+                                let aprm = ElemParams { len: act_len as u32, wg_x: g.0, _p1: 0, _p2: 0 };
+                                r.dispatch(
+                                    pipe,
+                                    &pl.layout_ro_ro_rw,
+                                    &[&s.moe_fg, &s.moe_fu, &s.moe_fm],
+                                    bytemuck::bytes_of(&aprm),
+                                    (g.0, g.1, 1),
+                                )?;
+                                tmm(r, db, &db.chunks[0], &t[1], &s.moe_fm, &s.moe_fd, gx_dn, 12)?;
+                                tmm(r, db, &tl.down.view, &t[3], &s.moe_fm, &s.moe_fd, gx_dn, 36)?;
+                                let comb_len = m * hidden;
+                                let cg = r.elem_groups(comb_len);
+                                let cprm = MoeCombineParams {
+                                    n_tokens: m as u32,
+                                    hidden: hidden as u32,
+                                    top_k: *top_k as u32,
+                                    wg_x: cg.0,
+                                };
+                                r.dispatch(
+                                    &pl.moe.combine,
+                                    &pl.layout_ro_ro_rw,
+                                    &[&s.moe_fd, &s.moe_route, &s.fo],
+                                    bytemuck::bytes_of(&cprm),
+                                    (cg.0, cg.1, 1),
+                                )?;
+                            } else if hot != 0 {
                                 // 3. Pack gate/up job table on GPU & run single-dispatch MUL_MAT_ID for gate + up
                                 let pj0 =
                                     MoePackJobsParams { n_tokens: m as u32, top_k: *top_k as u32, mode: 0, _p: 0 };
@@ -3679,7 +3990,7 @@ impl GpuDecoder {
                             })
                             .forget_lifetime()
                         };
-                        if hot == usize::MAX {
+                        if hot == usize::MAX || tiered.is_some() {
                             routed(&mut r, true)?;
                         } else {
                             // Split layer. GPU-only policy (default): experts outside the VRAM arena are
@@ -4028,6 +4339,9 @@ impl GpuDecoder {
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
             sampler.copy_out(&mut enc);
         }
+        if let (true, Some(t)) = (use_tier, self.tier.as_ref()) {
+            enc.copy_buffer_to_buffer(&t.log, 0, &t.log_staging, 0, (t.n_tiered * t.log_stride * 4) as u64);
+        }
         crate::profile::submit(queue, enc.finish());
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -4067,6 +4381,13 @@ impl GpuDecoder {
             });
             pending += 1;
         }
+        if let (true, Some(t)) = (use_tier, self.tier.as_ref()) {
+            let tx = tx.clone();
+            t.log_staging.slice(..(t.n_tiered * t.log_stride * 4) as u64).map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(("tier log", res));
+            });
+            pending += 1;
+        }
         crate::profile::wait(device);
         for _ in 0..pending {
             let (name, res) = rx.recv().context("wgpu map channel closed")?;
@@ -4074,6 +4395,9 @@ impl GpuDecoder {
         }
         if let (Some(t), Some(buf)) = (gpu_timer.take(), prof_buf) {
             t.collect(device, &buf);
+        }
+        if use_tier {
+            self.tier_finish(accel);
         }
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
             self.sample_out = Some(sampler.finish_read());
