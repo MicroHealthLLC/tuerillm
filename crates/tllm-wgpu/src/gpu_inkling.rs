@@ -1448,7 +1448,15 @@ struct GpuSeq {
     conv_dirty: bool,
     cap: usize,
     len: usize,
+    /// GPU-side ring of conv-state snapshots (`CONV_RING` entries of `conv_total` floats) written by single-token
+    /// decode steps instead of reading the 3.8 MB conv state back to the host every token; `ring_tag[i]` is the
+    /// sequence length the snapshot in entry `i` belongs to. Used to roll back (`truncate_seq`) without the host copy.
+    ring: Vec<wgpu::Buffer>,
+    ring_tag: Vec<Option<usize>>,
 }
+
+/// Conv-state snapshots kept on the GPU per sequence for rollback after plain decode steps.
+const CONV_RING: usize = 16;
 
 /// Activation scratch sized for `m_cap` tokens.
 struct Scratch {
@@ -1994,6 +2002,8 @@ impl InklingGpuDecoder {
             conv_dirty: true,
             cap: 0,
             len: 0,
+            ring: vec![],
+            ring_tag: vec![None; CONV_RING],
         });
         if entry.cap >= need {
             return Ok(());
@@ -2080,16 +2090,52 @@ impl InklingGpuDecoder {
         self.moe_cache.lock().unwrap_or_else(|e| e.into_inner()).stats.tokens += n as u64;
         let sample_req =
             if need_logits && !per_token && n == 1 && self.sampler.is_some() { self.sample_req.take() } else { None };
+        // A plain decode step: the host conv mirror is not refreshed (3.8 MB readback + snapshot clone per token was
+        // ~3 ms of the ~19 ms step); a GPU ring of snapshots serves rollback instead.
+        let decode_fast = n == 1 && !per_token;
         let book = crate::profile::scope(crate::profile::Bucket::Bookkeep);
         let emb = inner.ink_begin_batch(seq, tokens, start_pos)?;
         self.ensure_scratch(accel, n)?;
         self.ensure_seq(accel, seq, start_pos + n)?;
         let queue = &accel.queue;
         let device = &accel.device;
+        let mut ring_restored = false;
         {
             let gs = self.seqs.get_mut(&seq).unwrap();
             let need_conv_sync = gs.conv_dirty || gs.len != start_pos;
             gs.len = gs.len.min(start_pos);
+            if need_conv_sync {
+                // Rolling back to a position whose conv state is still in the GPU ring: restore it GPU-side.
+                if let Some(i) = gs.ring_tag.iter().position(|&t| t == Some(start_pos)).filter(|_| start_pos > 0) {
+                    let mut enc0 = device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ink_conv_restore") });
+                    let mut coff = 0usize;
+                    for (sl, &cd) in self.conv_dims.iter().enumerate() {
+                        enc0.copy_buffer_to_buffer(&gs.ring[i], (coff * 4) as u64, &gs.conv[sl], 0, (cd * 4) as u64);
+                        coff += cd;
+                    }
+                    queue.submit(Some(enc0.finish()));
+                    gs.conv_dirty = false;
+                    ring_restored = true;
+                }
+                for t in gs.ring_tag.iter_mut() {
+                    if t.is_some_and(|t| t > start_pos) {
+                        *t = None;
+                    }
+                }
+            }
+            if decode_fast && gs.ring.is_empty() {
+                gs.ring = (0..CONV_RING)
+                    .map(|_| {
+                        device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("ink_conv_ring"),
+                            size: (self.dims.conv_total * 4) as u64,
+                            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                            mapped_at_creation: false,
+                        })
+                    })
+                    .collect();
+            }
             if gs.len < start_pos {
                 for (slot, &d) in self.desc.slot_kv_dims.iter().enumerate() {
                     let (k, v) = inner
@@ -2100,7 +2146,7 @@ impl InklingGpuDecoder {
                 }
                 gs.len = start_pos;
             }
-            if need_conv_sync {
+            if need_conv_sync && !ring_restored {
                 for (slot, buf) in gs.conv.iter().enumerate() {
                     if let Some(host) = inner.ink_conv_state(seq, slot) {
                         queue.write_buffer(buf, 0, bytemuck::cast_slice(host));
@@ -2176,9 +2222,15 @@ impl InklingGpuDecoder {
                 };
                 slot_used = self.record_graph(accel, inner, &mut enc, 0, gs, &args, &mut timer)?;
             }
+            let mut coff = 0usize;
+            let ring_i = (start_pos + 1) % CONV_RING;
             for (sl, &cd) in self.conv_dims.iter().enumerate() {
-                let coff: usize = self.conv_dims[..sl].iter().sum();
-                enc.copy_buffer_to_buffer(&gs.conv[sl], 0, &s.staging_conv, (coff * 4) as u64, (cd * 4) as u64);
+                if decode_fast {
+                    enc.copy_buffer_to_buffer(&gs.conv[sl], 0, &gs.ring[ring_i], (coff * 4) as u64, (cd * 4) as u64);
+                } else {
+                    enc.copy_buffer_to_buffer(&gs.conv[sl], 0, &s.staging_conv, (coff * 4) as u64, (cd * 4) as u64);
+                }
+                coff += cd;
             }
         }
         let n_rows = if need_logits {
@@ -2261,7 +2313,13 @@ impl InklingGpuDecoder {
             });
         }
 
-        let n_snaps = if per_token { consumed } else { 1 };
+        let n_snaps = if decode_fast {
+            0
+        } else if per_token {
+            consumed
+        } else {
+            1
+        };
         let mut reads: Vec<(&wgpu::Buffer, usize)> =
             vec![(&s.staging_kv, kv_floats), (&s.staging_conv, n_snaps * conv_total)];
         if n_rows > 0 {
@@ -2289,6 +2347,11 @@ impl InklingGpuDecoder {
 
         let _book = crate::profile::scope(crate::profile::Bucket::Bookkeep);
         inner.ink_store_kv(seq, start_pos, consumed, &kv_rows);
+        if decode_fast {
+            inner.ink_advance_gpu_only(seq, start_pos + 1);
+            let gs = self.seqs.get_mut(&seq).unwrap();
+            gs.ring_tag[(start_pos + 1) % CONV_RING] = Some(start_pos + 1);
+        }
         for j in 0..n_snaps {
             let len = if per_token { start_pos + j + 1 } else { start_pos + consumed };
             inner.ink_commit_conv(seq, len, &conv_rows[j * conv_total..(j + 1) * conv_total]);
