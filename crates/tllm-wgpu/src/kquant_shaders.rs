@@ -130,7 +130,7 @@ impl QKind {
     }
 }
 
-const HELPERS: &str = r#"
+pub(crate) const HELPERS: &str = r#"
 fn load_u8(byte_off: u32) -> u32 {
     let w = w_u32[byte_off >> 2u];
     return (w >> ((byte_off & 3u) * 8u)) & 0xffu;
@@ -1710,6 +1710,9 @@ mod tests {
             validate(&format!("GEMM {kind:?}"), &gemm_wgsl(kind, crate::shaders::GEMM_Q6_K_WGSL), false);
         }
         validate("GEMM BF16", &crate::shaders::gemm_bf16_wgsl(), false);
+        for ty in crate::gemm_shaders::GEMM_TYPES {
+            validate(&format!("GEMM {ty:?}"), &crate::gemm_shaders::gemm_wgsl_for(ty), false);
+        }
         use crate::shaders::IqKind;
         for kind in [
             IqKind::Iq2Xxs,
