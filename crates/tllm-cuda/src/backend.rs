@@ -199,11 +199,19 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
             // decode-graph paths; the KV budget is split across the ranks). Known gap: weight loading
             // for co-located ranks currently fails with OOM on a 24 GB card; tp_ar_seg_bench covers
             // the all-reduce paths with ranks sharing a GPU.
-            let tp_env: usize = std::env::var("TLLM_GLIMMER_TP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            // Unset: one GPU (`--parallel dp*` replicas, single-card serve) also takes the paged TP backend (CUDA graphs,
+            // paged FP8 KV, the native IQ / multi-column kernels): the legacy single-GPU backend measured ~1.3 tok/s on
+            // Glimmer Ora 3.1bpw against 46-49 on the paged one (A5000, DFlash-2). `TLLM_GLIMMER_TP=0` keeps the legacy
+            // backend; ISQ re-quantization still uses it (the paged backend has no ISQ path).
+            let tp_var = std::env::var("TLLM_GLIMMER_TP").ok().and_then(|v| v.parse::<usize>().ok());
+            let tp_env: usize = tp_var.unwrap_or(0);
             if tp_env >= 2 && ords.len() == 1 {
                 ords = vec![ords[0]; tp_env];
             }
-            let force_tp = tp_env >= 1 || is_ripple;
+            if ords.is_empty() {
+                ords.push(ordinal);
+            }
+            let force_tp = tp_env >= 1 || is_ripple || (tp_var.is_none() && isq == crate::quant::IsqMode::None);
             if ords.len() > 1 || (force_tp && !ords.is_empty()) {
                 let same_gpu_ranks = if tp_env >= 2 && req.gpus.len() == 1 { tp_env as u64 } else { 1 };
                 let mut be = crate::glimmer_tp::MuseGlimmerTpBackend::load(req.path, &ords, cfg)?;
