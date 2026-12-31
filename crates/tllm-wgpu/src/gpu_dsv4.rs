@@ -28,7 +28,7 @@ use crate::gpu_decode::{
 use crate::gpu_dsv4_shaders::*;
 use crate::gpu_qwen4_shaders::Q4_EXPAND_WGSL;
 use crate::moe_shaders::{MoeCombineParams, MoePackJobsParams, MoeRouteParams, MulMatIdParams, MOE_JOB_STRIDE};
-use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, GEMM_BM, GEMM_BN};
+use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams};
 use crate::wview::AsWeight;
 
 /// Most keys one attention row may touch (`window + top_k`), bounded by the kernel's shared scores.
@@ -65,14 +65,14 @@ fn kern(device: &wgpu::Device, label: &str, wgsl: &str, spec: &str) -> Kern {
     }
     let layout =
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &entries });
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-    });
+    let module = crate::device::create_module(
+        device,
+        wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(wgsl.into()) },
+    );
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
-        bind_group_layouts: &[&layout],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
     });
     let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(label),
@@ -922,10 +922,10 @@ impl<'a, 'r> Gb<'a, 'r> {
         let xb = bind(x.0, x.1, (rows * n_in * 4) as u64);
         let ob = bind(out.0, out.1, (rows * n_out * 4) as u64);
         if rows >= crate::shaders::GEMM_MIN_ROWS {
-            if let Some(gemm) = pl.gemm_pipeline(gw.ty, n_in) {
-                let n_tiles = (n_out as u32).div_ceil(GEMM_BN);
+            if let Some(gemm) = pl.gemm_pipeline_for(gw.ty, n_in, n_out, rows) {
+                let n_tiles = (n_out as u32).div_ceil(pl.gemm_bn_for(gw.ty, n_out, rows));
                 let (gx, gy) = tiled_workgroups(n_tiles, max_wg);
-                let gz = (rows as u32).div_ceil(GEMM_BM);
+                let gz = (rows as u32).div_ceil(pl.gemm_bm_for(gw.ty, n_out, rows));
                 let prm =
                     MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: rows as u32, out_tile_x: gx, w_off };
                 return self.r.dispatch_res(
@@ -1555,7 +1555,10 @@ mod tests {
         let budget =
             TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
         let mut cpu = crate::cpu::CpuGgufBackend::load(&path, budget).unwrap();
-        let mut gpu = WgpuBackend::load(&path, gpu_budget, None).unwrap();
+        // This graph is compared with the f32 CPU reference at 5e-3: the f16 operands of the tensor-core GEMM
+        // (coop_gemm, covered by its own parity tests) flip near-tied MoE routes of this random synthetic model
+        // (verify row cosine 0.93 on an RTX A5000), so the FMA tile GEMM is used here.
+        let mut gpu = crate::device::without_coopmat(|| WgpuBackend::load(&path, gpu_budget, None)).unwrap();
         assert!(gpu.deepseek41_decode_active(), "DeepSeek-V4.1 GPU graph must be active");
         if split {
             assert!(gpu.ds_decoder.as_ref().unwrap().split_layers() > 0, "expected split MoE layers");
@@ -1637,9 +1640,12 @@ mod tests {
         ] {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("WGSL validation failed for {name}: {e:?}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for {name}: {e:?}"));
         }
     }
 }

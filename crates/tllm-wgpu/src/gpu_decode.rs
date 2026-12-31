@@ -28,7 +28,7 @@ use crate::expert_predict::MAX_LEAD;
 use crate::gpu_sample::{GpuSampler, SampleReq};
 use crate::moe_shaders::{MoeCombineParams, MoePackJobsParams, MoeRouteParams, MulMatIdParams, MOE_JOB_STRIDE};
 use crate::shaders::{
-    tiled_workgroups, ElemParams, MatvecParams, PrefillAttnParams, RmsNormParams, RopeParams, GEMM_BM, GEMM_MIN_ROWS,
+    tiled_workgroups, ElemParams, MatvecParams, PrefillAttnParams, RmsNormParams, RopeParams, GEMM_MIN_ROWS,
 };
 use crate::tile_gemm::TileRec;
 use fused::{FusedPipes, GluAct};
@@ -840,14 +840,14 @@ impl Pipes {
         );
         let l_ro_rw_rw = layout("dec-ro-rw-rw", &[uni(0), sto(1, true), sto(2, false), sto(3, false)]);
         let make = |label: &str, wgsl: &str, l: &wgpu::BindGroupLayout| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-            });
+            let module = crate::device::create_module(
+                device,
+                wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(wgsl.into()) },
+            );
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[l],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(l)],
+                immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
@@ -1412,8 +1412,11 @@ pub(crate) fn base_kernel_names(pl: &crate::shaders::WgpuComputePipelines, out: 
             if let Some((p, _)) = pl.matvec_pipeline_for(ty, 3072) {
                 add(p, format!("matvec/{ty:?}"));
             }
-            if let Some(p) = pl.gemm_pipeline(ty, 3072) {
-                add(p, format!("gemm/{ty:?}"));
+            // Every tile variant of the dense GEMM carries the same profiler label.
+            for (n_out, rows) in [(usize::MAX >> 4, usize::MAX >> 4), (2560, 512), (64, 64)] {
+                if let Some(p) = pl.gemm_pipeline_for(ty, 3072, n_out, rows) {
+                    add(p, format!("gemm/{ty:?}"));
+                }
             }
             if let Some(p) = pl.moe.mul_mat_id_pipeline(ty) {
                 add(p, format!("moe/mul_mat_id_{ty:?}"));
@@ -2740,10 +2743,10 @@ impl GpuDecoder {
              -> Result<()> {
                 let w = accel.gpu_weight(name).context("resident weight missing")?;
                 if rows >= GEMM_MIN_ROWS && w.chunks.len() == 1 && !no_gemm {
-                    if let Some(gemm) = pl.gemm_pipeline(w.ty, n_in) {
-                        let n_tiles = (n_out as u32).div_ceil(pl.gemm_bn(w.ty));
+                    if let Some(gemm) = pl.gemm_pipeline_for(w.ty, n_in, n_out, rows) {
+                        let n_tiles = (n_out as u32).div_ceil(pl.gemm_bn_for(w.ty, n_out, rows));
                         let (gx, gy) = tiled_workgroups(n_tiles, max_wg);
-                        let gz = (rows as u32).div_ceil(GEMM_BM);
+                        let gz = (rows as u32).div_ceil(pl.gemm_bm_for(w.ty, n_out, rows));
                         let prm = MatvecParams {
                             n_in: n_in as u32,
                             n_out: n_out as u32,
@@ -4651,9 +4654,12 @@ mod tests {
         ] {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("WGSL validation failed for {name}: {e:?}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for {name}: {e:?}"));
         }
     }
 }

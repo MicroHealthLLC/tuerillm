@@ -210,14 +210,14 @@ impl MimoPipes {
         let l_attn =
             layout("mimo-attn", &[uni(0), sto(1, true), sto(2, true), sto(3, true), sto(4, true), sto(5, false)]);
         let make = |label: &str, src: &str, l: &wgpu::BindGroupLayout| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(src.into()),
-            });
+            let module = crate::device::create_module(
+                device,
+                wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) },
+            );
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[l],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(l)],
+                immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),

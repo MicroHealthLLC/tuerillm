@@ -33,7 +33,7 @@ use crate::gpu_qwen4_shaders::*;
 use crate::gpu_sample::{GpuSampler, SampleReq};
 use crate::kquant_shaders::{q4_moe_decode_wgsl, QKind};
 use crate::moe_shaders::{MoeCombineParams, MoeRouteParams, MulMatIdParams, MOE_JOB_STRIDE};
-use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, GEMM_BM};
+use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams};
 use crate::tile_gemm::TileRec;
 
 /// Most positions one attention row may touch (`top_k + kpool`), bounded by the attention kernel's shared scores.
@@ -130,14 +130,14 @@ impl Q4Pipes {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &entries })
         };
         let make = |label: &str, wgsl: &str, l: &wgpu::BindGroupLayout| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-            });
+            let module = crate::device::create_module(
+                device,
+                wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(wgsl.into()) },
+            );
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[l],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(l)],
+                immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
@@ -912,14 +912,17 @@ impl Qwen4GpuDecoder {
             mapped_at_creation: false,
         });
         let shared_gate_pipe = {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("q4-shared-gate"),
-                source: wgpu::ShaderSource::Wgsl(SHARED_GATE_ADD_WGSL.into()),
-            });
+            let module = crate::device::create_module(
+                device,
+                wgpu::ShaderModuleDescriptor {
+                    label: Some("q4-shared-gate"),
+                    source: wgpu::ShaderSource::Wgsl(SHARED_GATE_ADD_WGSL.into()),
+                },
+            );
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("q4-shared-gate"),
-                bind_group_layouts: &[&accel.pipelines.layout_ro3_rw],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&accel.pipelines.layout_ro3_rw)],
+                immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("q4-shared-gate"),
@@ -967,15 +970,18 @@ impl Qwen4GpuDecoder {
                 for (a, b, bank, ka, kb) in [(g.ty, Some(u.ty), g, kg, Some(ku)), (d.ty, None, d, kd, None)] {
                     let t = moe_threads(bank.n_in);
                     moe_pipes.entry((a, b, t)).or_insert_with(|| {
-                        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some("q4-moe"),
-                            source: wgpu::ShaderSource::Wgsl(q4_moe_decode_wgsl(ka, kb, t).into()),
-                        });
+                        let module = crate::device::create_module(
+                            device,
+                            wgpu::ShaderModuleDescriptor {
+                                label: Some("q4-moe"),
+                                source: wgpu::ShaderSource::Wgsl(q4_moe_decode_wgsl(ka, kb, t).into()),
+                            },
+                        );
                         let lay = if kb.is_some() { &l_moe2 } else { &l_moe1 };
                         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                             label: Some("q4-moe"),
-                            bind_group_layouts: &[lay],
-                            push_constant_ranges: &[],
+                            bind_group_layouts: &[Some(lay)],
+                            immediate_size: 0,
                         });
                         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                             label: Some("q4-moe"),
@@ -2105,10 +2111,10 @@ impl<'a, 'r> Gb<'a, 'r> {
             }
         }
         if rows >= crate::shaders::GEMM_MIN_ROWS {
-            if let Some(gemm) = pl.gemm_pipeline(gw.ty, n_in) {
-                let n_tiles = (n_out as u32).div_ceil(pl.gemm_bn(gw.ty));
+            if let Some(gemm) = pl.gemm_pipeline_for(gw.ty, n_in, n_out, rows) {
+                let n_tiles = (n_out as u32).div_ceil(pl.gemm_bn_for(gw.ty, n_out, rows));
                 let (gx, gy) = tiled_workgroups(n_tiles, max_wg);
-                let gz = (rows as u32).div_ceil(GEMM_BM);
+                let gz = (rows as u32).div_ceil(pl.gemm_bm_for(gw.ty, n_out, rows));
                 let prm = MatvecParams {
                     n_in: n_in as u32,
                     n_out: n_out as u32,

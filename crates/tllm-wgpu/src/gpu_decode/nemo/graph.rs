@@ -77,11 +77,11 @@ impl NemoGpuDecoder {
         let max_wg = r.max_wg;
         let single = gw.chunks.len() == 1;
         let gemm = (rows >= GEMM_MIN_ROWS && single && std::env::var_os("TLLM_WGPU_NO_GEMM").is_none())
-            .then(|| pl.gemm_pipeline(gw.ty, n_in))
+            .then(|| pl.gemm_pipeline_for(gw.ty, n_in, n_out, rows))
             .flatten();
         if let Some(gemm) = gemm {
-            let (gx, gy) = tiled_workgroups((n_out as u32).div_ceil(pl.gemm_bn(gw.ty)), max_wg);
-            let gz = (rows as u32).div_ceil(GEMM_BM);
+            let (gx, gy) = tiled_workgroups((n_out as u32).div_ceil(pl.gemm_bn_for(gw.ty, n_out, rows)), max_wg);
+            let gz = (rows as u32).div_ceil(pl.gemm_bm_for(gw.ty, n_out, rows));
             let prm = MatvecParams {
                 n_in: n_in as u32,
                 n_out: n_out as u32,

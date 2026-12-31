@@ -1974,14 +1974,17 @@ impl MoePipelines {
             entries: &[uni(0), sto(1, true), sto(2, false), sto(3, false)],
         });
         let make = |label: &str, wgsl: &str, layout: &wgpu::BindGroupLayout| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, wgsl).into_owned().into()),
-            });
+            let module = crate::device::create_module(
+                device,
+                wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, wgsl).into_owned().into()),
+                },
+            );
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(layout)],
+                immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
@@ -2077,7 +2080,15 @@ impl MoePipelines {
             tile_jobs: make("moe_tile_jobs", crate::tile_gemm::MOE_TILE_JOBS_WGSL, &layout_tile_jobs),
             layout_tile_jobs,
             tiled: [0, 1].map(|_| TILED_TYPES.iter().map(|_| std::sync::OnceLock::new()).collect()),
-            tile_cfgs: crate::tile_gemm::TileCfg::variants(),
+            tile_cfgs: {
+                let mut c = crate::tile_gemm::TileCfg::variants();
+                if crate::device::coopmat_enabled(device) {
+                    // The tensor-core kernel (variant 1) tiles by its own `BM x BN`.
+                    let cc = crate::coop_gemm::CoopCfg::moe();
+                    c[1] = crate::tile_gemm::TileCfg { bm: cc.bm, bn: cc.bn, tm: 8, tn: 4 };
+                }
+                c
+            },
             device: device.clone(),
             layout_ro3_rw: layout_ro3_rw.clone(),
             layout_ro_rw,
@@ -2092,7 +2103,16 @@ impl MoePipelines {
         {
             return v.min(1);
         }
-        usize::from(n_slots >= 56 * n_exp.max(1))
+        // The tensor-core kernel only exists for the 64-slot tile and wins even on half-empty tiles.
+        usize::from(self.coop_moe() || n_slots >= 56 * n_exp.max(1))
+    }
+
+    /// True when the expert GEMMs run on tensor cores (device opened with cooperative matrices; `TLLM_WGPU_NO_COOP_MOE=1`
+    /// keeps the FMA tiles for experts while dense GEMMs still use tensor cores).
+    pub(crate) fn coop_moe(&self) -> bool {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !*OFF.get_or_init(|| std::env::var_os("TLLM_WGPU_NO_COOP_MOE").is_some())
+            && crate::device::coopmat_enabled(&self.device)
     }
 
     /// Tiled (expert-sorted, shared-memory GEMM) `mul_mat_id` pipeline for `ty` at width `n_in`, compiled on first
@@ -2108,15 +2128,23 @@ impl MoePipelines {
         let idx = TILED_TYPES.iter().position(|t| *t == ty)?;
         Some(self.tiled[variant][idx].get_or_init(|| {
             let label = format!("mul_mat_id_tile_{ty:?}");
-            let wgsl = crate::tile_gemm::moe_tile_gemm_wgsl(ty, self.tile_cfgs[variant]).expect("tiled kernel");
-            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(&label),
-                source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(&label, &wgsl).into_owned().into()),
+            let coop = (variant == 1 && self.coop_moe()).then(|| crate::coop_gemm::coop_moe_gemm_wgsl(ty)).flatten();
+            let wgsl = coop.unwrap_or_else(|| {
+                crate::tile_gemm::moe_tile_gemm_wgsl(ty, self.tile_cfgs[variant]).expect("tiled kernel")
             });
+            let module = crate::device::create_module(
+                &self.device,
+                wgpu::ShaderModuleDescriptor {
+                    label: Some(&label),
+                    source: wgpu::ShaderSource::Wgsl(
+                        crate::wview::patch_weight_wgsl(&label, &wgsl).into_owned().into(),
+                    ),
+                },
+            );
             let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(&label),
-                bind_group_layouts: &[&self.layout_ro3_rw],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&self.layout_ro3_rw)],
+                immediate_size: 0,
             });
             self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(&label),
@@ -2272,9 +2300,12 @@ mod tests {
         for (name, src) in shaders {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
         }
         let mut generated = vec![
             ("MUL_MAT_ID_IQ3_S".to_string(), mul_mat_id_iq3_s_wgsl()),
@@ -2286,9 +2317,12 @@ mod tests {
         for (name, src) in &generated {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
         }
     }
 
@@ -2456,7 +2490,7 @@ mod iq_moe_gpu_tests {
         stg.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv().unwrap().unwrap();
         let gpu: Vec<f32> = bytemuck::cast_slice(&stg.slice(..).get_mapped_range()).to_vec();
         stg.unmap();
@@ -2655,7 +2689,7 @@ mod iq_moe_gpu_tests {
                         }
                     }
                     queue.submit(Some(enc.finish()));
-                    device.poll(wgpu::Maintain::Wait);
+                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
                 };
                 run(4);
                 let t = std::time::Instant::now();

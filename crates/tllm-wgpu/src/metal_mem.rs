@@ -74,8 +74,8 @@ pub(crate) fn recommended_working_set(_device: &wgpu::Device) -> Option<u64> {
 #[cfg(target_os = "macos")]
 pub(crate) fn recommended_working_set(device: &wgpu::Device) -> Option<u64> {
     // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
-    let raw = unsafe { device.as_hal::<wgpu::hal::api::Metal, _, _>(|d| d.map(|d| d.raw_device().lock().clone())) }?;
-    Some(raw.recommended_max_working_set_size()).filter(|&v| v > 0)
+    let raw = mac::raw_device(device)?;
+    Some(objc2_metal::MTLDevice::recommendedMaxWorkingSetSize(&*raw) as u64).filter(|&v| v > 0)
 }
 
 /// Whether [`wrap_mmap_range`] can work on `device` (Metal on macOS, not disabled by `TLLM_WGPU_NO_METAL_NOCOPY`).
@@ -99,7 +99,7 @@ pub(crate) fn wrap_mmap_range(
 #[cfg(target_os = "macos")]
 pub(crate) fn no_copy_available(device: &wgpu::Device) -> bool {
     // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
-    !mac::disabled() && unsafe { device.as_hal::<wgpu::hal::api::Metal, _, _>(|d| d.is_some()) }
+    !mac::disabled() && unsafe { device.as_hal::<wgpu::hal::api::Metal>() }.is_some()
 }
 
 /// Wrap `[ptr, ptr + len)` (host-page aligned, `len` a page multiple, read-only file mapping) as one
@@ -128,8 +128,12 @@ pub(crate) fn upload_weight(device: &wgpu::Device, label: &str, bytes: &[u8], ba
 #[cfg(target_os = "macos")]
 mod mac {
     use super::{Backing, CAP, NO_COPY, SLAB, WIRED};
-    use foreign_types_shared::ForeignType;
+    use block2::RcBlock;
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2_metal::{MTLDevice, MTLResource, MTLResourceOptions};
     use std::ffi::c_void;
+    use std::ptr::NonNull;
     use std::sync::atomic::Ordering;
     use std::sync::OnceLock;
 
@@ -141,6 +145,13 @@ mod mac {
             let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
             (p.max(0) as usize).max(16 * 1024)
         })
+    }
+
+    /// The raw `MTLDevice` behind `device` (`None` on other backends).
+    pub(super) fn raw_device(device: &wgpu::Device) -> Option<Retained<ProtocolObject<dyn MTLDevice>>> {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
+        let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
+        Some(hal.raw_device().clone())
     }
 
     pub(super) fn disabled() -> bool {
@@ -183,19 +194,17 @@ mod mac {
         if len == 0 || (ptr as usize) % page() != 0 || len % page() != 0 {
             return None;
         }
-        let raw_dev =
-            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
-            unsafe { device.as_hal::<wgpu::hal::api::Metal, _, _>(|d| d.map(|d| d.raw_device().lock().clone())) }?;
-        let raw = raw_dev.new_buffer_with_bytes_no_copy(
-            ptr as *mut c_void,
-            len as metal::NSUInteger,
-            metal::MTLResourceOptions::StorageModeShared,
-            None,
-        );
-        if raw.as_ptr().is_null() {
-            return None;
-        }
-        raw.set_label(label);
+        let raw_dev = raw_device(device)?;
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
+        let raw = unsafe {
+            raw_dev.newBufferWithBytesNoCopy_length_options_deallocator(
+                NonNull::new(ptr as *mut c_void)?,
+                len,
+                MTLResourceOptions::StorageModeShared,
+                None,
+            )
+        }?;
+        raw.setLabel(Some(&objc2_foundation::NSString::from_str(label)));
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
         let hal = unsafe { wgpu::hal::metal::Device::buffer_from_raw(raw, len as u64) };
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
@@ -223,9 +232,7 @@ mod mac {
         let map_len = bytes.len().div_ceil(page) * page;
         let in_place = backing == Backing::Mmap && (bytes.as_ptr() as usize) % page == 0;
 
-        let raw_dev =
-            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
-            unsafe { device.as_hal::<wgpu::hal::api::Metal, _, _>(|d| d.map(|d| d.raw_device().lock().clone())) }?;
+        let raw_dev = raw_device(device)?;
 
         // Page-aligned base pointer of the memory to wrap.
         let base: *mut c_void = if in_place {
@@ -257,23 +264,24 @@ mod mac {
 
         let wired = wire(base, map_len, label);
         let dealloc = (!in_place).then(|| {
-            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
-            block::ConcreteBlock::new(move |p: *const c_void, l: metal::NSUInteger| unsafe {
+            RcBlock::new(move |p: NonNull<c_void>, l: usize| unsafe {
                 if wired {
-                    libc::munlock(p, l as usize);
-                    WIRED.fetch_sub(l, Ordering::Relaxed);
+                    libc::munlock(p.as_ptr(), l);
+                    WIRED.fetch_sub(l as u64, Ordering::Relaxed);
                 }
-                libc::munmap(p as *mut c_void, l as usize);
+                libc::munmap(p.as_ptr(), l);
             })
-            .copy()
         });
-        let raw = raw_dev.new_buffer_with_bytes_no_copy(
-            base,
-            map_len as metal::NSUInteger,
-            metal::MTLResourceOptions::StorageModeShared,
-            dealloc.as_deref(),
-        );
-        if raw.as_ptr().is_null() {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
+        let raw = NonNull::new(base).and_then(|nn| unsafe {
+            raw_dev.newBufferWithBytesNoCopy_length_options_deallocator(
+                nn,
+                map_len,
+                MTLResourceOptions::StorageModeShared,
+                dealloc.as_deref(),
+            )
+        });
+        let Some(raw) = raw else {
             // Metal refused the range: undo and let the caller copy. (A slab's dealloc block is not
             // invoked for a null buffer, so release it here.)
             if wired {
@@ -286,8 +294,8 @@ mod mac {
                 unsafe { libc::munmap(base, map_len) };
             }
             return None;
-        }
-        raw.set_label(label);
+        };
+        raw.setLabel(Some(&objc2_foundation::NSString::from_str(label)));
         // The hal buffer reports the 4-byte padded tensor size; the MTLBuffer itself spans whole pages.
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
         let hal = unsafe { wgpu::hal::metal::Device::buffer_from_raw(raw, padded as u64) };

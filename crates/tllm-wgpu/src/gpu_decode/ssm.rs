@@ -665,14 +665,17 @@ impl SsdPipes {
         let l_state =
             layout("ssd-state", &[uni(0), sto(1, true), sto(2, true), sto(3, true), sto(4, false), sto(5, false)]);
         let make = |label: &str, wgsl: &str, l: &wgpu::BindGroupLayout| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(ssd_src(wgsl, chunk).into()),
-            });
+            let module = crate::device::create_module(
+                device,
+                wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(ssd_src(wgsl, chunk).into()),
+                },
+            );
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[l],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(l)],
+                immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
@@ -749,14 +752,14 @@ impl SsmPipes {
 
     pub(super) fn new(device: &wgpu::Device, p: &Pipes) -> Self {
         let make = |label: &str, wgsl: &str, l: &wgpu::BindGroupLayout| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-            });
+            let module = crate::device::create_module(
+                device,
+                wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(wgsl.into()) },
+            );
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[l],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(l)],
+                immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
@@ -926,9 +929,12 @@ mod tests {
         for (name, src) in &srcs {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("WGSL validation failed for {name}: {e:?}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for {name}: {e:?}"));
         }
     }
 
@@ -951,7 +957,7 @@ mod tests {
         queue.submit([enc.finish()]);
         let sl = st.slice(..);
         sl.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let v: Vec<f32> = bytemuck::cast_slice(&sl.get_mapped_range()).to_vec();
         v
     }
@@ -1152,7 +1158,7 @@ mod tests {
                         }
                     }
                     queue.submit([enc.finish()]);
-                    device.poll(wgpu::Maintain::Wait);
+                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
                 };
                 run(2);
                 let t = std::time::Instant::now();

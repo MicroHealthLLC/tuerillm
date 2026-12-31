@@ -6,6 +6,9 @@
 //! nvcc, cuBLAS or NCCL is needed at build or run time: kernels are TueriLLM's own,
 //! shipped as PTX and JIT-compiled by the driver for the exact GPU (sm_75 … sm_120),
 //! and multi-GPU collectives use peer-to-peer copies through the driver API.
+// wgpu 29's `Buffer -> Dispatch -> CoreBuffer -> ContextWgpuCore -> Global -> hub` chain is deeper than the default
+// 128 for the `Send`/`Sync` auto-trait proofs of the backend types (`future_incompatible` lint on nightly).
+#![recursion_limit = "256"]
 
 use anyhow::{Context, Result};
 use cudarc::driver::{result, sys};

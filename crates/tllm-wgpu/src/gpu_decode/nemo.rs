@@ -35,7 +35,7 @@ use crate::cpu::{CpuGgufBackend, InkWRef, NemoDesc, NemoFfnDesc, NemoMixDesc, HC
 use crate::expert_arena::{arena_route, arena_wave_load, read_seg, ExpertArenaStats, MoeCache};
 use crate::gpu_sample::{GpuSampler, SampleReq};
 use crate::moe_shaders::{MoePackJobsParams, MoeRouteParams, MulMatIdParams};
-use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, RmsNormParams, GEMM_BM, GEMM_MIN_ROWS};
+use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, RmsNormParams, GEMM_MIN_ROWS};
 
 const N_STREAM: usize = 3;
 /// Floats per layer in the packed hyper-connection table: attention HC, FFN HC, `hc_moe_read`.
@@ -506,14 +506,14 @@ fn layout(device: &wgpu::Device, label: &str, spec: &str) -> wgpu::BindGroupLayo
 }
 
 fn make_pipe(device: &wgpu::Device, label: &str, wgsl: &str, l: &wgpu::BindGroupLayout) -> wgpu::ComputePipeline {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-    });
+    let module = crate::device::create_module(
+        device,
+        wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(wgsl.into()) },
+    );
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
-        bind_group_layouts: &[l],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(l)],
+        immediate_size: 0,
     });
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(label),

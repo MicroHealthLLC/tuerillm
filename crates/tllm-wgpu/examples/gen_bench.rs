@@ -3,6 +3,9 @@
 //!
 //! `cargo run --release -p tllm-wgpu --example gen_bench -- model.gguf [pp=512] [tg=128] [reps=3] [depth=0]`
 //! `depth` tokens of context are prefilled before the tg run (decode at depth).
+// wgpu 29's `Buffer -> Dispatch -> CoreBuffer -> ContextWgpuCore -> Global -> hub` chain is deeper than the default
+// 128 for the `Send`/`Sync` auto-trait proofs of the backend types (`future_incompatible` lint on nightly).
+#![recursion_limit = "256"]
 
 use std::time::Instant;
 

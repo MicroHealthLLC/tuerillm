@@ -3,12 +3,16 @@
 //!
 //! Zero C++, zero Python, and zero vendor SDK build requirements — compiles cleanly on
 //! Linux (`x86_64`/`aarch64`), macOS (Apple Silicon `aarch64`), and Windows (`x86_64`).
+// wgpu 29's `Buffer -> Dispatch -> CoreBuffer -> ContextWgpuCore -> Global -> hub` chain is deeper than the default
+// 128 for the `Send`/`Sync` auto-trait proofs of the backend types (`future_incompatible` lint on nightly).
+#![recursion_limit = "256"]
 
 mod arch_fix;
 pub(crate) mod attn_tiled;
 pub mod backend;
 pub mod bench;
 pub mod config;
+pub(crate) mod coop_gemm;
 pub mod cpu;
 pub mod device;
 #[doc(hidden)]

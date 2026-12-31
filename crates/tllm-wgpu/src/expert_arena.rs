@@ -1112,7 +1112,7 @@ pub(crate) fn read_seg(
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-    device.poll(wgpu::Maintain::Wait);
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
     rx.recv().context("wgpu map channel closed")?.context("mapping split-MoE readback")?;
     let out = {
         let mapped = slice.get_mapped_range();

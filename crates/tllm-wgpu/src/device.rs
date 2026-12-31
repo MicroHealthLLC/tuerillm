@@ -407,11 +407,94 @@ fn adapter_to_info(index: usize, adapter: &wgpu::Adapter) -> WgpuAdapterInfo {
         driver: raw.driver,
         driver_info: raw.driver_info,
         max_buffer_size: limits.max_buffer_size,
-        max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
+        max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size.min(u32::MAX as u64) as u32,
         estimated_vram_bytes,
         estimated_bandwidth_gbs,
         unified_memory,
     }
+}
+
+/// True when `adapter` exposes cooperative matrices with the 16x16x16 f16-in / f32-accumulate configuration (NVIDIA
+/// tensor cores via `VK_KHR_cooperative_matrix`; Apple simdgroup matrices are 8x8 and not used yet).
+pub(crate) fn coopmat_adapter_supported(adapter: &wgpu::Adapter) -> bool {
+    let f = adapter.features();
+    if !f.contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX) || !f.contains(wgpu::Features::SHADER_F16) {
+        return false;
+    }
+    adapter.cooperative_matrix_properties().iter().any(|p| {
+        p.m_size == 16
+            && p.n_size == 16
+            && p.k_size == 16
+            && p.ab_type == wgpu::CooperativeScalarType::F16
+            && p.cr_type == wgpu::CooperativeScalarType::F32
+            && !p.saturating_accumulation
+    })
+}
+
+/// Create a compute shader module. Bounds checks stay on, but wgpu 29's `force_loop_bounding` is off: it wraps every
+/// loop of every shader in an iteration counter, which cost 40% of prefill (Gemma-4 Q8_0 pp512 906 -> 546 tok/s on an
+/// RTX A5000) and 4% of decode against wgpu 24. All shaders here are static, in-crate WGSL whose loops are bounded by
+/// construction, so the guard against infinite loops buys nothing. `TLLM_WGPU_LOOP_BOUNDING=1` turns it back on.
+pub(crate) fn create_module(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor<'_>) -> wgpu::ShaderModule {
+    let mut checks = wgpu::ShaderRuntimeChecks::checked();
+    static BOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*BOUND.get_or_init(|| std::env::var_os("TLLM_WGPU_LOOP_BOUNDING").is_some_and(|v| v != "0")) {
+        checks.force_loop_bounding = false;
+    }
+    // SAFETY: only `force_loop_bounding` is relaxed, and the caller's shaders contain no unbounded loops.
+    unsafe { device.create_shader_module_trusted(desc, checks) }
+}
+
+#[cfg(test)]
+thread_local! {
+    static NO_COOPMAT_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test hook: run `f` (which opens devices on this thread) with the tensor-core GEMM off, without touching the
+/// process-wide `TLLM_WGPU_NO_COOPMAT` that parallel tests share.
+#[cfg(test)]
+pub(crate) fn without_coopmat<R>(f: impl FnOnce() -> R) -> R {
+    let prev = NO_COOPMAT_HERE.with(|c| c.replace(true));
+    let r = f();
+    NO_COOPMAT_HERE.with(|c| c.set(prev));
+    r
+}
+
+#[cfg(test)]
+fn coopmat_off_on_this_thread() -> bool {
+    NO_COOPMAT_HERE.with(|c| c.get())
+}
+
+#[cfg(not(test))]
+fn coopmat_off_on_this_thread() -> bool {
+    false
+}
+
+/// Allocator block sizes for the device. wgpu-hal 29 sub-allocates Vulkan/DX12 buffers from 128-256 MiB blocks
+/// (`MemoryHints::Performance`), and a ~150 MiB weight chunk that does not fit the rest of a block starts a new one,
+/// wasting up to 40% of VRAM (Qwen3-Coder-Next on a 24 GB card ran out at ~15 GiB of weights). Weight buffers are
+/// large and long-lived, so blocks of 4-16 MiB make everything above 16 MiB a dedicated, exactly sized allocation.
+/// `TLLM_WGPU_MEMHINT=performance|usage` restores the stock hints.
+fn device_memory_hints() -> wgpu::MemoryHints {
+    match std::env::var("TLLM_WGPU_MEMHINT").as_deref() {
+        Ok("performance") => wgpu::MemoryHints::Performance,
+        Ok("usage") => wgpu::MemoryHints::MemoryUsage,
+        _ => wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: (4 << 20)..(16 << 20) },
+    }
+}
+
+/// True when `device` was opened with cooperative-matrix + f16 support (see [`open_device`]).
+pub(crate) fn coopmat_enabled(device: &wgpu::Device) -> bool {
+    let f = device.features();
+    f.contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX)
+        && f.contains(wgpu::Features::SHADER_F16)
+        && f.contains(wgpu::Features::SUBGROUP)
+}
+
+fn new_instance() -> wgpu::Instance {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = hardware_backends();
+    wgpu::Instance::new(desc)
 }
 
 /// Enumerate all available hardware GPU/iGPU adapters across Metal, Vulkan, and DX12.
@@ -420,10 +503,8 @@ fn adapter_to_info(index: usize, adapter: &wgpu::Adapter) -> WgpuAdapterInfo {
 /// and never panics.
 pub fn probe_adapters() -> Vec<WgpuAdapterInfo> {
     let result = std::panic::catch_unwind(|| {
-        let instance =
-            wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: hardware_backends(), ..Default::default() });
-        instance
-            .enumerate_adapters(hardware_backends())
+        let instance = new_instance();
+        pollster::block_on(instance.enumerate_adapters(hardware_backends()))
             .into_iter()
             .enumerate()
             .map(|(idx, adapter)| adapter_to_info(idx, &adapter))
@@ -477,7 +558,7 @@ pub fn select_best_adapter(adapters: &[WgpuAdapterInfo], prefer_idx: Option<usiz
 pub(crate) fn compute_device_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
     let base = wgpu::Limits::downlevel_defaults();
     let max_binding =
-        adapter_limits.max_storage_buffer_binding_size.min(adapter_limits.max_buffer_size.min(u32::MAX as u64) as u32);
+        adapter_limits.max_storage_buffer_binding_size.min(adapter_limits.max_buffer_size.min(u32::MAX as u64));
     wgpu::Limits {
         max_buffer_size: adapter_limits.max_buffer_size,
         max_storage_buffer_binding_size: max_binding,
@@ -517,9 +598,8 @@ pub fn open_bench_device() -> Result<(WgpuAdapterInfo, wgpu::Device, wgpu::Queue
 /// Open a `wgpu::Device` + `wgpu::Queue` for the selected hardware adapter.
 pub fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterInfo, wgpu::Device, wgpu::Queue)> {
     crate::gpu_decode::BG_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let instance =
-        wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: hardware_backends(), ..Default::default() });
-    let raw_adapters = instance.enumerate_adapters(hardware_backends());
+    let instance = new_instance();
+    let raw_adapters = pollster::block_on(instance.enumerate_adapters(hardware_backends()));
     let infos: Vec<WgpuAdapterInfo> = raw_adapters
         .iter()
         .enumerate()
@@ -559,14 +639,28 @@ pub fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterInfo, wg
         }
     }
 
+    // Tensor-core GEMM (`coop_gemm`): needs cooperative matrices with f16 inputs (16x16x16) plus f16 shared memory.
+    let mut experimental = wgpu::ExperimentalFeatures::disabled();
+    if required_features.contains(wgpu::Features::SUBGROUP)
+        && coopmat_adapter_supported(&adapter)
+        && !std::env::var_os("TLLM_WGPU_NO_COOPMAT").is_some_and(|v| v != "0")
+        && !coopmat_off_on_this_thread()
+    {
+        required_features |= wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX | wgpu::Features::SHADER_F16;
+        // SAFETY: opting in to wgpu's experimental cooperative-matrix path; the kernels using it are parity-tested
+        // against CPU dequant matmul and fall back to the FMA tile GEMM when the feature is absent.
+        experimental = unsafe { wgpu::ExperimentalFeatures::enabled() };
+    }
     let desc = wgpu::DeviceDescriptor {
         label: Some("tllm-wgpu-compute"),
         required_features,
         required_limits: limits,
-        memory_hints: wgpu::MemoryHints::Performance,
+        memory_hints: device_memory_hints(),
+        experimental_features: experimental,
+        trace: wgpu::Trace::Off,
     };
-    // Discrete Vulkan GPUs with a host expert tier: same device plus `VK_EXT_external_memory_host`, so the tier's
-    // banks can be the mapped model file itself (`host_import`).
+    // Discrete Vulkan GPUs with a host expert tier: same device (incl. the cooperative-matrix features above) plus
+    // `VK_EXT_external_memory_host`, so the tier's banks can be the mapped model file itself (`host_import`).
     let tier_device = if required_features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS) {
         crate::host_import::open_device(&adapter, &desc)
     } else {
@@ -574,7 +668,7 @@ pub fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterInfo, wg
     };
     let (device, queue) = match tier_device {
         Some(dq) => dq,
-        None => pollster::block_on(adapter.request_device(&desc, None))
+        None => pollster::block_on(adapter.request_device(&desc))
             .with_context(|| format!("failed to open wgpu device '{}'", info.name))?,
     };
 
@@ -778,7 +872,7 @@ mod tests {
         // 1. Apple M1 Metal (6 GiB max_buffer_size, 4 GiB-1 binding, 1024 threads/wg).
         let apple_m1 = wgpu::Limits {
             max_buffer_size: 6 * (1u64 << 30),
-            max_storage_buffer_binding_size: u32::MAX,
+            max_storage_buffer_binding_size: u32::MAX as u64,
             max_compute_workgroup_size_x: 1024,
             max_compute_invocations_per_workgroup: 1024,
             max_compute_workgroups_per_dimension: 65_535,
@@ -790,7 +884,7 @@ mod tests {
         // 2. Tight Intel Iris Xe / Lunar Lake iGPU (128 MiB binding limit, smaller buffer, 256 alignment).
         let mut intel_igpu = wgpu::Limits::downlevel_defaults();
         intel_igpu.max_buffer_size = 2 * (1u64 << 30);
-        intel_igpu.max_storage_buffer_binding_size = 128 * (1u32 << 20);
+        intel_igpu.max_storage_buffer_binding_size = 128 * (1u64 << 20);
         intel_igpu.max_compute_workgroup_size_x = 256;
         intel_igpu.max_compute_invocations_per_workgroup = 256;
         intel_igpu.max_compute_workgroups_per_dimension = 65_535;
@@ -800,14 +894,14 @@ mod tests {
         assert!(req_intel.check_limits(&intel_igpu), "Intel iGPU limits check failed");
         assert_eq!(req_intel.min_storage_buffer_offset_alignment, 512);
         assert_eq!(req_intel.min_uniform_buffer_offset_alignment, 512);
-        assert_eq!(req_intel.max_storage_buffer_binding_size, 128 * (1u32 << 20));
+        assert_eq!(req_intel.max_storage_buffer_binding_size, 128 * (1u64 << 20));
 
         // 3. Odd driver reporting binding size > max_buffer_size must be clamped safely.
         let mut odd_amd = wgpu::Limits::downlevel_defaults();
         odd_amd.max_buffer_size = 256 * (1u64 << 20);
-        odd_amd.max_storage_buffer_binding_size = 1024 * (1u32 << 20);
+        odd_amd.max_storage_buffer_binding_size = 1024 * (1u64 << 20);
         let req_amd = compute_device_limits(&odd_amd);
-        assert_eq!(req_amd.max_storage_buffer_binding_size, 256 * (1u32 << 20));
+        assert_eq!(req_amd.max_storage_buffer_binding_size, 256 * (1u64 << 20));
         assert!(req_amd.check_limits(&odd_amd), "AMD clamped binding limits check failed");
     }
 
