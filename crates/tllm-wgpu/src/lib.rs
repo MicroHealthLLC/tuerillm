@@ -15,6 +15,8 @@ pub mod expert_predict;
 pub(crate) mod file_views;
 pub(crate) mod gpu_decode;
 pub(crate) mod gpu_inkling;
+pub(crate) mod gpu_qwen4;
+mod gpu_qwen4_shaders;
 pub(crate) mod gpu_sample;
 pub(crate) mod kquant_shaders;
 pub mod metal_mem;

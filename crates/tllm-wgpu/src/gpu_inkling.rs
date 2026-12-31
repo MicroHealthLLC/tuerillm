@@ -942,7 +942,7 @@ fn main(
 /// The shared MoE router with the two `MUL_MAT_ID` job tables (gate/up: `x_row = token`, down:
 /// `x_row = slot`) written by the same workgroup right after the top-k pick, so a resident layer needs
 /// no separate `pack_jobs` dispatches (3 dispatches and barriers saved per MoE layer).
-fn ink_route_fused_wgsl() -> String {
+pub(crate) fn ink_route_fused_wgsl() -> String {
     let src = crate::moe_shaders::MOE_ROUTE_WGSL;
     let src = src.replace(
         "@group(0) @binding(3) var<storage, read_write> route_out: array<u32>;",
