@@ -2275,7 +2275,6 @@ impl CpuGgufBackend {
         let k_dim = nk * hk;
         let v_dim = nv * hv;
         let qkv_dim = 2 * k_dim + v_dim;
-        let group = (nv / nk.max(1)).max(1);
         let q_scale = 1.0 / (hk as f32).sqrt();
 
         let mixed_qkv = dn.attn_qkv.matmul(&self.gguf, accel, inp, t_n, self.n_threads)?;
@@ -2338,7 +2337,9 @@ impl CpuGgufBackend {
             let y_row = &mut y_all[ti * v_dim..(ti + 1) * v_dim];
 
             for vh in 0..nv {
-                let kh = (vh / group).min(nk - 1);
+                // llama.cpp GGUF layout: value heads are stored *tiled* (the converter reorders them), so value head
+                // `vh` pairs with key head `vh % nk` (`ggml_gated_delta_net`: `ik1 = iv1 % nek1`), not `vh / (nv / nk)`.
+                let kh = vh % nk;
                 let q_h = &q_norm_buf[kh * hk..(kh + 1) * hk];
                 let k_h = &k_norm_buf[kh * hk..(kh + 1) * hk];
                 let v_h = &v_raw[vh * hv..(vh + 1) * hv];
@@ -3995,6 +3996,14 @@ pub(crate) mod tests {
     /// Synthetic 2-layer `qwen35moe` GGUF: layer 0 Gated DeltaNet (`dn_head`-wide heads) + MoE
     /// with a scalar-gated shared expert, layer 1 packed-gate full attention + dense SwiGLU.
     pub(crate) fn build_synthetic_qwen35_gguf(dn_head: usize, tag: &str) -> std::path::PathBuf {
+        build_synthetic_qwen35_gguf_ex(dn_head, tag, false)
+    }
+
+    /// `expand_k`: store `n_v_heads` key heads, head `j` a copy of the 2 original heads' `j % 2` (the weights of
+    /// `attn_qkv` rows and `ssm_conv1d` channels are duplicated). With `nk == nv` there is no head mapping, so this
+    /// model must produce exactly the logits of the `nk = 2 < nv = 4` model iff key heads are paired with value heads
+    /// in llama.cpp's *tiled* order (`k_head = v_head % nk`).
+    pub(crate) fn build_synthetic_qwen35_gguf_ex(dn_head: usize, tag: &str, expand_k: bool) -> std::path::PathBuf {
         let hidden = 16usize;
         let n_ff = 16usize;
         let n_experts = 4usize;
@@ -4008,16 +4017,35 @@ pub(crate) mod tests {
                                             // Gated DeltaNet hyperparams (layer 0)
         let d_conv = 4usize;
         let d_state = dn_head; // head_k_dim
-        let n_k_heads = 2usize;
+        let n_k_orig = 2usize;
+        let n_k_heads = if expand_k { 4usize } else { n_k_orig };
         let n_v_heads = 4usize;
         let head_v_dim = dn_head;
         let d_inner = n_v_heads * head_v_dim; // 16
         let k_dim = n_k_heads * d_state; // 8
         let qkv_dim = 2 * k_dim + d_inner; // 32
-
+        // Source channel (of the `n_k_orig` model) of every `qkv_dim` channel.
+        let orig_k_dim = n_k_orig * d_state;
+        let src_ch: Vec<usize> = (0..qkv_dim)
+            .map(|c| {
+                if c < 2 * k_dim {
+                    let (blk, w) = (c / k_dim, c % k_dim);
+                    blk * orig_k_dim + ((w / d_state) % n_k_orig) * d_state + w % d_state
+                } else {
+                    2 * orig_k_dim + (c - 2 * k_dim)
+                }
+            })
+            .collect();
+        let gather = |full: Vec<f32>, row: usize| -> Vec<f32> {
+            src_ch.iter().flat_map(|&c| full[c * row..(c + 1) * row].to_vec()).collect()
+        };
+        let orig_qkv_dim = 2 * orig_k_dim + d_inner;
         let pat = |len: usize, seed: f32| -> Vec<f32> {
             (0..len).map(|i| (((i as f32 + seed) * 0.17).cos()) * 0.25).collect()
         };
+        let qkv_w = gather(pat(hidden * orig_qkv_dim, 2.0), hidden);
+        let conv_w = gather(pat(d_conv * orig_qkv_dim, 6.0), d_conv);
+
         let ones_h = vec![1.0f32; hidden];
 
         let bytes = Builder::new()
@@ -4052,7 +4080,7 @@ pub(crate) mod tests {
                 "blk.0.attn_qkv.weight",
                 &[hidden as u64, qkv_dim as u64],
                 GgmlType::F32,
-                f32_bytes(&pat(hidden * qkv_dim, 2.0)),
+                f32_bytes(&qkv_w),
             )
             .tensor(
                 "blk.0.attn_gate.weight",
@@ -4078,7 +4106,7 @@ pub(crate) mod tests {
                 "blk.0.ssm_conv1d.weight",
                 &[d_conv as u64, qkv_dim as u64],
                 GgmlType::F32,
-                f32_bytes(&pat(d_conv * qkv_dim, 6.0)),
+                f32_bytes(&conv_w),
             )
             .tensor("blk.0.ssm_norm.weight", &[head_v_dim as u64], GgmlType::F32, f32_bytes(&vec![1.0; head_v_dim]))
             .tensor(
@@ -4286,6 +4314,37 @@ pub(crate) mod tests {
         assert!(backend.kv_caches.is_empty());
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Regression: Qwen3.5/3.6 GGUFs store value heads *tiled* (llama.cpp: `ik1 = iv1 % nek1`), so with
+    /// `nk < nv` value head `v` reads key head `v % nk`. Real `qwen35moe` files (nk 16, nv 32) produced garbage
+    /// with the grouped `v / (nv / nk)` mapping. A model whose key heads are explicitly repeated tiled to `nk == nv`
+    /// has no mapping to get wrong and must give identical logits.
+    #[test]
+    fn qwen35_value_heads_pair_with_key_heads_tiled() {
+        let item = |tokens: Vec<u32>, start_pos| ForwardItem {
+            seq: 1,
+            tokens,
+            start_pos,
+            block_table: vec![0],
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        let logits = |expand: bool| {
+            let path = build_synthetic_qwen35_gguf_ex(4, if expand { "tiled-ref" } else { "tiled" }, expand);
+            let mut b = CpuGgufBackend::load(&path, TieredBudget::default()).unwrap();
+            let mut out = b.forward(&[item(vec![1, 3, 5, 7], 0)]).unwrap().remove(0);
+            for (pos, tok) in (4usize..).zip([2u32, 9]) {
+                out.extend(b.forward(&[item(vec![tok], pos)]).unwrap().remove(0));
+            }
+            std::fs::remove_dir_all(path.parent().unwrap()).ok();
+            out
+        };
+        let (a, b) = (logits(false), logits(true));
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert!((x - y).abs() < 1e-4, "grouped/tiled key-head mismatch: {x} vs {y}");
+        }
     }
 
     /// Synthetic Muse-Glimmer GGUF (sandwich norms, gated attention, SWA/NoPE pattern) for tests.
