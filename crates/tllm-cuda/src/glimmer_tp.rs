@@ -3437,6 +3437,7 @@ impl MuseGlimmerTpBackend {
         ordinals: &[usize],
         cfg: GlimmerConfig,
     ) -> Result<MuseGlimmerTpBackend> {
+        crate::ptx::prefer_native_q5k();
         let world = ordinals.len();
         let tp = TpGroup::new(ordinals)?;
         let g = Gguf::open(&path)?;

@@ -522,7 +522,8 @@ const MMVQ_TYPES: [(tllm_gguf::GgmlType, &str, u32); 24] = {
         (IQ1M, "iq1_m", 256),
         (Q1_0, "q1_0", 128),
         (Q2_0, "q2_0", 64),
-        // Q5_K is native by default (Glimmer-class GGUFs use it; multi-column `mmvqm_q5_k_*` kernels exist).
+        // Q5_K: native only for backends that opt in ([`prefer_native_q5k`], Glimmer-class GGUFs with the multi-column
+        // `mmvqm_q5_k_*` kernels), or with `TLLM_MMVQ_LEGACY=1` / [`prefer_native_mmvq`]; see `mmvq_index`.
         (Q5K, "q5_k", 256),
         (Q4_0, "q4_0", 32),
         (Q5_0, "q5_0", 32),
@@ -540,6 +541,19 @@ pub(crate) static MMVQ_LEGACY_FORCE: std::sync::atomic::AtomicBool = std::sync::
 
 /// Also quantise the activations to int8 for the legacy types when the caller supplies none (llama.cpp's mmvq).
 static MMVQ_INT8_ACT_FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set by [`prefer_native_q5k`]: Q5_K weights take the native `mmvq` / multi-column / `mmq` kernels.
+static MMVQ_Q5K_NATIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Glimmer-class backends call this at load so their Q5_K weights use the native kernels. Other models keep the older
+/// tuned Q5_K kernel by default (greedy A/B on Qwen3-Coder-30B-A3B UD-Q4_K_XL diverged; see `mmvq_index`).
+/// `TLLM_MMVQ_LEGACY=0` opts out.
+pub fn prefer_native_q5k() {
+    if std::env::var("TLLM_MMVQ_LEGACY").is_ok_and(|v| v == "0") {
+        return;
+    }
+    MMVQ_Q5K_NATIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Backends whose reference is llama.cpp (Ling) call this at load: the K-quant / legacy-quant dense projections then
 /// run the `mmvq` dp4a kernels with int8 activations at every decode batch size 1..=8 (1.15x single decode, 1.7x at
@@ -2933,6 +2947,13 @@ impl Kernels {
         {
             return None;
         }
+        if ty == tllm_gguf::GgmlType::Q5K
+            && !MMVQ_Q5K_NATIVE.load(std::sync::atomic::Ordering::Relaxed)
+            && !MMVQ_LEGACY_FORCE.load(std::sync::atomic::Ordering::Relaxed)
+            && !*LEGACY.get_or_init(|| std::env::var("TLLM_MMVQ_LEGACY").is_ok_and(|v| v != "0"))
+        {
+            return None;
+        }
         n_in.is_multiple_of(MMVQ_TYPES[i].2).then_some(i)
     }
 
@@ -3346,7 +3367,8 @@ impl Kernels {
         let (Some(p), Some(q)) = (&self.gemm_pipe, self.iq_q8_scratch.get()) else { return false };
         p.deq_iq_q8.is_some()
             && m > 16
-            && matches!(ty, IQ1S | IQ1M | IQ2XXS | IQ2XS | IQ2S | IQ3XXS | IQ3S | IQ4XS | Q5K)
+            && (matches!(ty, IQ1S | IQ1M | IQ2XXS | IQ2XS | IQ2S | IQ3XXS | IQ3S | IQ4XS)
+                || ty == Q5K && MMVQ_Q5K_NATIVE.load(std::sync::atomic::Ordering::Relaxed))
             && n_in.is_multiple_of(256)
             && (n_in as usize) * (n_out as usize) / 32 * 34 <= q.len()
     }
