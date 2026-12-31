@@ -20,6 +20,8 @@ pub(crate) mod gemm_shaders;
 pub(crate) mod gpu_decode;
 pub(crate) mod gpu_dsv4;
 mod gpu_dsv4_shaders;
+pub(crate) mod gpu_gemma4;
+mod gpu_gemma4_shaders;
 pub(crate) mod gpu_inkling;
 pub(crate) mod gpu_ling;
 mod gpu_ling_shaders;

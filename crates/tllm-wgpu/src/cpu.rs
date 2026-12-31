@@ -46,6 +46,7 @@ pub(crate) mod qwen4_test;
 pub(crate) use decode_api::{DecodeDesc, DecodeFfn, DecodeLayer, DecodeMixer};
 pub(crate) use deepseek41::{ds_rope_freqs, DsDesc};
 pub(crate) use dory2::Dory2Model;
+pub(crate) use gemma4::{G4PleDesc, Gemma4Desc};
 #[doc(hidden)]
 pub use inkling2::{build_synthetic_inkling2_loop_gguf, build_synthetic_inkling2_nvfp4_gguf};
 pub(crate) use inkling2::{InkDesc, InkLayerDesc, InkLoopDesc, InkWRef};
