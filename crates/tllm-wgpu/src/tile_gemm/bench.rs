@@ -152,3 +152,99 @@ fn tile_bench() {
         );
     }
 }
+
+/// Dense prefill GEMM bench (`TB_ROWS` rows x `TB_NIN` -> `TB_NOUT`; `TB_CFGS` as above, plus `old` = nothing).
+#[test]
+#[ignore]
+fn dense_bench() {
+    let Some((device, queue)) = test_device() else {
+        return;
+    };
+    let pipes = WgpuComputePipelines::compile(&device);
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (n_in, n_out, n_rows) = (env("TB_NIN", 2048), env("TB_NOUT", 2048), env("TB_ROWS", 512));
+    let ty = match std::env::var("TB_TYPE").unwrap_or_else(|_| "Q4K".into()).as_str() {
+        "Q5K" => GgmlType::Q5K,
+        "Q6K" => GgmlType::Q6K,
+        "Q8_0" => GgmlType::Q8_0,
+        "NVFP4" => GgmlType::NVFP4,
+        "BF16" => GgmlType::BF16,
+        "F16" => GgmlType::F16,
+        _ => GgmlType::Q4K,
+    };
+    let cfgs = std::env::var("TB_CFGS").unwrap_or_else(|_| "64x64x8x4".into());
+    let mut seed = 0xd3a5_00beu64;
+    let mut w = Vec::new();
+    for _ in 0..n_out {
+        w.extend_from_slice(&random_blocks(ty, n_in, &mut seed));
+    }
+    let w_buf = upload_at_offset(&device, "dense_bench_w", &w, 0);
+    let x: Vec<f32> = (0..n_rows * n_in).map(|_| rnd(&mut seed)).collect();
+    for cfg_s in cfgs.split(',') {
+        let p: Vec<u32> = cfg_s.split('x').filter_map(|s| s.parse().ok()).collect();
+        let cfg = TileCfg { bm: p[0], bn: p[1], tm: p[2], tn: p[3] };
+        let src = dense_tile_gemm_wgsl(ty, cfg).unwrap();
+        let label = "gemm_tile_bench";
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, &src).into_owned().into()),
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[&pipes.layout_ro_ro_rw],
+            push_constant_ranges: &[],
+        });
+        let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pl),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let (gx, gy) = crate::shaders::tiled_workgroups(cfg.out_tiles(n_out), pipes.max_workgroups_per_dim);
+        let gz = (n_rows as u32).div_ceil(cfg.bm);
+        let prm = [n_in as u32, n_out as u32, n_rows as u32, gx, w_buf.w_off()];
+        let mk = |contents: &[u8], usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents, usage })
+        };
+        let p_buf = mk(bytemuck::bytes_of(&prm), wgpu::BufferUsages::UNIFORM);
+        let x_buf = mk(bytemuck::cast_slice(&x), wgpu::BufferUsages::STORAGE);
+        let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (n_rows * n_out * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipes.layout_ro_ro_rw,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: x_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: w_buf.binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: out_buf.as_entire_binding() },
+            ],
+        });
+        let run = |iters: usize| -> f64 {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            for _ in 0..iters {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(&pipe);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(gx, gy, gz);
+            }
+            let t = std::time::Instant::now();
+            queue.submit(Some(enc.finish()));
+            device.poll(wgpu::Maintain::Wait);
+            t.elapsed().as_secs_f64() / iters as f64
+        };
+        run(2);
+        let secs = run(20);
+        let tf = 2.0 * n_rows as f64 * n_out as f64 * n_in as f64 / secs / 1e12;
+        eprintln!(
+            "DENSE_BENCH {ty:?} {cfg_s} n_in={n_in} n_out={n_out} rows={n_rows}: {:.3} ms  {tf:.2} TFLOPS",
+            secs * 1e3
+        );
+    }
+}

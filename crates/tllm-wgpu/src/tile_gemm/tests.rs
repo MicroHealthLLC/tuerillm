@@ -42,6 +42,7 @@ fn run_tiled_case(
     n_tokens: usize,
     top_k: usize,
     x_div_is_topk: bool,
+    v: usize,
     seed: &mut u64,
 ) -> f32 {
     let n_exp = 5usize;
@@ -79,10 +80,10 @@ fn run_tiled_case(
     let x_div = if x_div_is_topk { top_k } else { 1 };
     let x: Vec<f32> = (0..n_x_rows * n_in).map(|_| rnd(seed) * 2.0).collect();
 
-    let bm = pipes.moe.tile_bm();
+    let bm = pipes.moe.tile_bm(v);
     let mt = max_tiles(n_slots, n_exp, bm);
     let jobs_words = tile_jobs_words(n_slots, n_exp, bm);
-    let (gx, gy) = pipes.moe.tile_groups(n_out, pipes.max_workgroups_per_dim);
+    let (gx, gy) = pipes.moe.tile_groups(n_out, pipes.max_workgroups_per_dim, v);
     let jp = [n_slots as u32, n_exp as u32, bm, mt as u32, gx, gy, gx, gy];
     let prm = MulMatIdParams {
         n_in: n_in as u32,
@@ -135,7 +136,7 @@ fn run_tiled_case(
             wgpu::BindGroupEntry { binding: 4, resource: out_buf.as_entire_binding() },
         ],
     });
-    let pipe = pipes.moe.tiled_pipeline(ty, n_in).expect("tiled pipeline");
+    let pipe = pipes.moe.tiled_pipeline(ty, n_in, v).expect("tiled pipeline");
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
@@ -198,9 +199,11 @@ fn tiled_moe_gemm_matches_cpu_dequant_dot() {
         if !has_tiled_moe(ty, 512) {
             continue;
         }
-        let a = run_tiled_case(&device, &queue, &pipes, ty, 512, 70, 19, 2, true, &mut seed);
-        let b = run_tiled_case(&device, &queue, &pipes, ty, 512, 9, 5, 3, false, &mut seed);
-        eprintln!("tiled mul_mat_id {ty:?}: max rel err gate/up-style={a:e} down-style={b:e}");
+        let a = run_tiled_case(&device, &queue, &pipes, ty, 512, 70, 19, 2, true, 0, &mut seed);
+        let b = run_tiled_case(&device, &queue, &pipes, ty, 512, 9, 5, 3, false, 0, &mut seed);
+        // Large-BM variant: 150 slots over 5 experts (several partial 64-row tiles).
+        let c = run_tiled_case(&device, &queue, &pipes, ty, 512, 70, 75, 2, true, 1, &mut seed);
+        eprintln!("tiled mul_mat_id {ty:?}: max rel err gate/up-style={a:e} down-style={b:e} bm64={c:e}");
     }
 }
 

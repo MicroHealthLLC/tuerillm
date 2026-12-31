@@ -49,9 +49,14 @@ fn main() -> anyhow::Result<()> {
         let t = Instant::now();
         let mut last = 0u32;
         let prompt = toks(pp, 3 + rep);
-        for chunk in prompt.chunks(512) {
+        let mut first_chunk = 0.0f64;
+        for (ci, chunk) in prompt.chunks(512).enumerate() {
+            let tc = Instant::now();
             if let StepLogits::GreedyToken(tk) = be.forward_step(&[item(seq, chunk.to_vec(), pos)], &[true])?[0] {
                 last = tk;
+            }
+            if ci == 0 {
+                first_chunk = chunk.len() as f64 / tc.elapsed().as_secs_f64();
             }
             pos += chunk.len();
         }
@@ -70,7 +75,7 @@ fn main() -> anyhow::Result<()> {
             pp_rates.push(pp_rate);
             tg_rates.push(tg_rate);
         }
-        eprintln!("rep {rep}: pp{pp} {pp_rate:.1} t/s  tg{tg} {tg_rate:.2} t/s (depth {depth})");
+        eprintln!("rep {rep}: pp{pp} {pp_rate:.1} t/s (first 512-chunk {first_chunk:.1} t/s)  tg{tg} {tg_rate:.2} t/s (depth {depth})");
     }
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
     println!(
