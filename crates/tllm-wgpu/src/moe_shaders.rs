@@ -1974,10 +1974,13 @@ impl MoePipelines {
             entries: &[uni(0), sto(1, true), sto(2, false), sto(3, false)],
         });
         let make = |label: &str, wgsl: &str, layout: &wgpu::BindGroupLayout| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, wgsl).into_owned().into()),
-            });
+            let module = crate::device::create_module(
+                device,
+                wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, wgsl).into_owned().into()),
+                },
+            );
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[Some(layout)],
@@ -2129,10 +2132,15 @@ impl MoePipelines {
             let wgsl = coop.unwrap_or_else(|| {
                 crate::tile_gemm::moe_tile_gemm_wgsl(ty, self.tile_cfgs[variant]).expect("tiled kernel")
             });
-            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(&label),
-                source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(&label, &wgsl).into_owned().into()),
-            });
+            let module = crate::device::create_module(
+                &self.device,
+                wgpu::ShaderModuleDescriptor {
+                    label: Some(&label),
+                    source: wgpu::ShaderSource::Wgsl(
+                        crate::wview::patch_weight_wgsl(&label, &wgsl).into_owned().into(),
+                    ),
+                },
+            );
             let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(&label),
                 bind_group_layouts: &[Some(&self.layout_ro3_rw)],

@@ -252,10 +252,13 @@ impl TierPipes {
                 entry(5, rw),
             ],
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("tier-translate"),
-            source: wgpu::ShaderSource::Wgsl(TIER_TRANSLATE_WGSL.into()),
-        });
+        let module = crate::device::create_module(
+            device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some("tier-translate"),
+                source: wgpu::ShaderSource::Wgsl(TIER_TRANSLATE_WGSL.into()),
+            },
+        );
         let pll = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("tier-translate"),
             bind_group_layouts: &[Some(&layout)],

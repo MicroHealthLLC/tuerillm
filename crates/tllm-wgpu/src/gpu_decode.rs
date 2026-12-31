@@ -840,10 +840,10 @@ impl Pipes {
         );
         let l_ro_rw_rw = layout("dec-ro-rw-rw", &[uni(0), sto(1, true), sto(2, false), sto(3, false)]);
         let make = |label: &str, wgsl: &str, l: &wgpu::BindGroupLayout| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-            });
+            let module = crate::device::create_module(
+                device,
+                wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(wgsl.into()) },
+            );
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[Some(l)],

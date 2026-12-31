@@ -776,10 +776,10 @@ impl FusedPipes {
             &[uni(0), sto(1, true), sto(2, true), sto(3, true), sto(4, true), sto(5, false), sto(6, false)],
         );
         let make = |label: &str, wgsl: &str, l: &wgpu::BindGroupLayout| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-            });
+            let module = crate::device::create_module(
+                device,
+                wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(wgsl.into()) },
+            );
             let pll = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[Some(l)],
@@ -1049,10 +1049,13 @@ impl FusedPipes {
             let mut g = self.glu_moe.lock().unwrap_or_else(|e| e.into_inner());
             g.entry(kind)
                 .or_insert_with(|| {
-                    let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("fused-glu-moe"),
-                        source: wgpu::ShaderSource::Wgsl(glu_moe_wgsl(kind).into()),
-                    });
+                    let module = crate::device::create_module(
+                        &self.device,
+                        wgpu::ShaderModuleDescriptor {
+                            label: Some("fused-glu-moe"),
+                            source: wgpu::ShaderSource::Wgsl(glu_moe_wgsl(kind).into()),
+                        },
+                    );
                     let pll = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: Some("fused-glu-moe"),
                         bind_group_layouts: &[Some(&self.l_glu_moe)],
@@ -1131,10 +1134,13 @@ impl FusedPipes {
             g.entry(kind)
                 .or_insert_with(|| {
                     let src = glu_matvec_wgsl(kind, if use_sg { Reduce::Subgroup } else { Reduce::Tree });
-                    let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("fused-glu"),
-                        source: wgpu::ShaderSource::Wgsl(src.into()),
-                    });
+                    let module = crate::device::create_module(
+                        &self.device,
+                        wgpu::ShaderModuleDescriptor {
+                            label: Some("fused-glu"),
+                            source: wgpu::ShaderSource::Wgsl(src.into()),
+                        },
+                    );
                     let pll = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: Some("fused-glu"),
                         bind_group_layouts: &[Some(&pl.layout_ro3_rw)],

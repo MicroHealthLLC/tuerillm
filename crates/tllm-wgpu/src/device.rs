@@ -431,6 +431,20 @@ pub(crate) fn coopmat_adapter_supported(adapter: &wgpu::Adapter) -> bool {
     })
 }
 
+/// Create a compute shader module. Bounds checks stay on, but wgpu 29's `force_loop_bounding` is off: it wraps every
+/// loop of every shader in an iteration counter, which cost 40% of prefill (Gemma-4 Q8_0 pp512 906 -> 546 tok/s on an
+/// RTX A5000) and 4% of decode against wgpu 24. All shaders here are static, in-crate WGSL whose loops are bounded by
+/// construction, so the guard against infinite loops buys nothing. `TLLM_WGPU_LOOP_BOUNDING=1` turns it back on.
+pub(crate) fn create_module(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor<'_>) -> wgpu::ShaderModule {
+    let mut checks = wgpu::ShaderRuntimeChecks::checked();
+    static BOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*BOUND.get_or_init(|| std::env::var_os("TLLM_WGPU_LOOP_BOUNDING").is_some_and(|v| v != "0")) {
+        checks.force_loop_bounding = false;
+    }
+    // SAFETY: only `force_loop_bounding` is relaxed, and the caller's shaders contain no unbounded loops.
+    unsafe { device.create_shader_module_trusted(desc, checks) }
+}
+
 #[cfg(test)]
 thread_local! {
     static NO_COOPMAT_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

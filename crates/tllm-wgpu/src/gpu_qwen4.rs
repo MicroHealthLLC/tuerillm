@@ -130,10 +130,10 @@ impl Q4Pipes {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &entries })
         };
         let make = |label: &str, wgsl: &str, l: &wgpu::BindGroupLayout| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-            });
+            let module = crate::device::create_module(
+                device,
+                wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(wgsl.into()) },
+            );
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[Some(l)],
@@ -912,10 +912,13 @@ impl Qwen4GpuDecoder {
             mapped_at_creation: false,
         });
         let shared_gate_pipe = {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("q4-shared-gate"),
-                source: wgpu::ShaderSource::Wgsl(SHARED_GATE_ADD_WGSL.into()),
-            });
+            let module = crate::device::create_module(
+                device,
+                wgpu::ShaderModuleDescriptor {
+                    label: Some("q4-shared-gate"),
+                    source: wgpu::ShaderSource::Wgsl(SHARED_GATE_ADD_WGSL.into()),
+                },
+            );
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("q4-shared-gate"),
                 bind_group_layouts: &[Some(&accel.pipelines.layout_ro3_rw)],
@@ -967,10 +970,13 @@ impl Qwen4GpuDecoder {
                 for (a, b, bank, ka, kb) in [(g.ty, Some(u.ty), g, kg, Some(ku)), (d.ty, None, d, kd, None)] {
                     let t = moe_threads(bank.n_in);
                     moe_pipes.entry((a, b, t)).or_insert_with(|| {
-                        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some("q4-moe"),
-                            source: wgpu::ShaderSource::Wgsl(q4_moe_decode_wgsl(ka, kb, t).into()),
-                        });
+                        let module = crate::device::create_module(
+                            device,
+                            wgpu::ShaderModuleDescriptor {
+                                label: Some("q4-moe"),
+                                source: wgpu::ShaderSource::Wgsl(q4_moe_decode_wgsl(ka, kb, t).into()),
+                            },
+                        );
                         let lay = if kb.is_some() { &l_moe2 } else { &l_moe1 };
                         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                             label: Some("q4-moe"),

@@ -75,10 +75,10 @@ impl Dev {
     }
 
     fn pipeline(&self, wgsl: &str, layout: &wgpu::BindGroupLayout) -> wgpu::ComputePipeline {
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("bench"),
-            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-        });
+        let module = crate::device::create_module(
+            &self.device,
+            wgpu::ShaderModuleDescriptor { label: Some("bench"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) },
+        );
         let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[Some(layout)],

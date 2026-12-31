@@ -3777,10 +3777,13 @@ impl WgpuComputePipelines {
         });
 
         let make = |label: &str, wgsl: &str, layout: &wgpu::BindGroupLayout| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, wgsl).into_owned().into()),
-            });
+            let module = crate::device::create_module(
+                device,
+                wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, wgsl).into_owned().into()),
+                },
+            );
             let pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[Some(layout)],
@@ -3918,10 +3921,13 @@ impl WgpuComputePipelines {
         Some(cell.get_or_init(|| {
             let label = "gemm_x";
             let src = crate::gemm_shaders::gemm_wgsl_for(ty);
-            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, &src).into_owned().into()),
-            });
+            let module = crate::device::create_module(
+                &self.device,
+                wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, &src).into_owned().into()),
+                },
+            );
             let pl_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[Some(&self.layout_ro_ro_rw)],
@@ -4085,12 +4091,15 @@ impl WgpuComputePipelines {
         use crate::kquant_shaders::{glu_matvec_wgsl, QKind, Reduce, SG_OUT_PER_WG};
         let kind = QKind::from_ggml(ty, n_in).ok_or_else(|| anyhow::anyhow!("no GLU kernel for {ty:?}"))?;
         let use_sg = self.sg.is_some();
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("bench-glu"),
-            source: wgpu::ShaderSource::Wgsl(
-                glu_matvec_wgsl(kind, if use_sg { Reduce::Subgroup } else { Reduce::Tree }).into(),
-            ),
-        });
+        let module = crate::device::create_module(
+            device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some("bench-glu"),
+                source: wgpu::ShaderSource::Wgsl(
+                    glu_matvec_wgsl(kind, if use_sg { Reduce::Subgroup } else { Reduce::Tree }).into(),
+                ),
+            },
+        );
         let pll = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("bench-glu"),
             bind_group_layouts: &[Some(&self.layout_ro3_rw)],
@@ -4369,10 +4378,13 @@ impl WgpuComputePipelines {
     }
 
     fn build_dense_gemm(&self, label: &str, wgsl: &str) -> wgpu::ComputePipeline {
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, wgsl).into_owned().into()),
-        });
+        let module = crate::device::create_module(
+            &self.device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, wgsl).into_owned().into()),
+            },
+        );
         let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
             bind_group_layouts: &[Some(&self.layout_ro_ro_rw)],

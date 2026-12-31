@@ -65,10 +65,13 @@ fn tile_bench() {
             None => moe_tile_gemm_wgsl(ty, cfg).unwrap(),
         };
         let label = "mul_mat_id_tile_bench";
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, &src).into_owned().into()),
-        });
+        let module = crate::device::create_module(
+            &device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, &src).into_owned().into()),
+            },
+        );
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[Some(&pipes.layout_ro3_rw)],
@@ -197,10 +200,13 @@ fn dense_bench() {
             None => dense_tile_gemm_wgsl(ty, cfg).unwrap(),
         };
         let label = "gemm_tile_bench";
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, &src).into_owned().into()),
-        });
+        let module = crate::device::create_module(
+            &device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, &src).into_owned().into()),
+            },
+        );
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[Some(&pipes.layout_ro_ro_rw)],
