@@ -1414,6 +1414,25 @@ pub(crate) fn base_kernel_names(pl: &crate::shaders::WgpuComputePipelines, out: 
     }
 }
 
+/// One cached dispatch of the parameter ring (see [`Rec::dispatch_any`]).
+struct SlotCache {
+    layout: usize,
+    key: Vec<(wgpu::Buffer, u64, u64)>,
+    params: Vec<u8>,
+    bg: wgpu::BindGroup,
+}
+
+/// Bumped for every opened device: wgpu object ids are only unique per instance, so a bind group cached for a
+/// previous device could otherwise compare equal to a new device's buffers.
+pub(crate) static BG_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static BG_CACHE_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Per parameter ring, per slot: the last bind group and parameter bytes recorded there.
+    static BG_CACHE: std::cell::RefCell<HashMap<wgpu::Buffer, Vec<Option<SlotCache>>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
 enum Dispatch<'a> {
     Direct((u32, u32, u32)),
     Indirect(&'a wgpu::Buffer, u64),
@@ -1519,21 +1538,82 @@ impl<'a> Rec<'a> {
             bail!("decode graph exceeds the parameter ring ({PARAM_SLOTS} dispatches)");
         }
         let offset = self.slot as u64 * PARAM_SLOT;
+        let slot = self.slot;
         self.slot += 1;
-        self.queue.write_buffer(self.params, offset, param);
-        let mut entries = Vec::with_capacity(bufs.len() + 1);
-        entries.push(wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: self.params,
-                offset,
-                size: NonZeroU64::new(param.len() as u64),
-            }),
-        });
-        for (i, b) in bufs.into_iter().enumerate() {
-            entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: b });
+        // Per-slot cache (keyed by the parameter ring, so every graph sharing `Rec` benefits): the same slot of the
+        // next token almost always binds the same buffers with the same parameters, so reuse its bind group and skip
+        // the parameter upload when the bytes did not change. Both are measurable host time at ~1000 dispatches/token.
+        let mut key: Vec<(wgpu::Buffer, u64, u64)> = Vec::with_capacity(bufs.len());
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let mut cacheable = *ON.get_or_init(|| std::env::var_os("TLLM_WGPU_NO_BG_CACHE").is_none());
+        for b in &bufs {
+            match b {
+                wgpu::BindingResource::Buffer(bb) => {
+                    key.push((bb.buffer.clone(), bb.offset, bb.size.map_or(0, |n| n.get())));
+                }
+                _ => cacheable = false,
+            }
         }
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries });
+        let layout_id = layout as *const wgpu::BindGroupLayout as usize;
+        let ring_id = self.params.clone();
+        let generation = BG_GENERATION.load(std::sync::atomic::Ordering::Relaxed);
+        if BG_CACHE_GEN.with(|g| g.replace(generation)) != generation {
+            BG_CACHE.with(|c| c.borrow_mut().clear());
+        }
+        let hit = cacheable
+            && BG_CACHE.with(|c| {
+                let mut c = c.borrow_mut();
+                let ring = c.entry(ring_id.clone()).or_default();
+                if ring.len() <= slot {
+                    ring.resize_with(slot + 1, || None);
+                }
+                match &mut ring[slot] {
+                    Some(e) if e.layout == layout_id && e.key == key => {
+                        if e.params != param {
+                            e.params.clear();
+                            e.params.extend_from_slice(param);
+                            self.queue.write_buffer(self.params, offset, param);
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            });
+        if !hit {
+            self.queue.write_buffer(self.params, offset, param);
+        }
+        let make_bg = |bufs: Vec<wgpu::BindingResource<'_>>| {
+            let mut entries = Vec::with_capacity(bufs.len() + 1);
+            entries.push(wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: self.params,
+                    offset,
+                    size: NonZeroU64::new(param.len() as u64),
+                }),
+            });
+            for (i, b) in bufs.into_iter().enumerate() {
+                entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: b });
+            }
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })
+        };
+        let bg = if hit {
+            BG_CACHE.with(|c| c.borrow()[&ring_id][slot].as_ref().map(|e| e.bg.clone())).expect("cache hit")
+        } else {
+            let bg = make_bg(bufs);
+            if cacheable {
+                let entry = SlotCache { layout: layout_id, key, params: param.to_vec(), bg: bg.clone() };
+                BG_CACHE.with(|c| {
+                    let mut c = c.borrow_mut();
+                    let ring = c.entry(ring_id.clone()).or_default();
+                    if ring.len() <= slot {
+                        ring.resize_with(slot + 1, || None);
+                    }
+                    ring[slot] = Some(entry);
+                });
+            }
+            bg
+        };
         if self.timer.is_some() {
             self.begin_timed_pass(pipeline);
         }

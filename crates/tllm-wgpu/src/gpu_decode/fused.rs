@@ -107,6 +107,113 @@ fn main(
 }
 "#;
 
+/// [`ADD_RMS_WGSL`] for `dim % 4 == 0 && dim <= 8192`: every thread issues all of its `vec4` loads of `x` and `o` up
+/// front (independent, so they overlap) and keeps the new residual in registers for the normalisation pass.
+/// The scalar kernel walks `dim / 256` strided elements with a dependent load -> add -> store per iteration and then
+/// re-reads `x`; at m = 1 the whole thing is one workgroup, so it is latency-bound (27 us at dim 5120).
+pub const ADD_RMS4_WGSL: &str = r#"
+struct Params {
+    n_rows: u32,
+    dim: u32,
+    eps: f32,
+    post_eps: f32,
+    has_post: u32,
+    has_next: u32,
+    wg_x: u32,
+    _p: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read_write> x: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> o: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> w_post: array<f32>;
+@group(0) @binding(4) var<storage, read> w_next: array<f32>;
+@group(0) @binding(5) var<storage, read_write> xn: array<vec4<f32>>;
+
+var<workgroup> smem: array<f32, 256>;
+
+fn wg_sum(tid: u32, v: f32) -> f32 {
+    smem[tid] = v;
+    workgroupBarrier();
+    var s: u32 = 128u;
+    while (s > 0u) {
+        if (tid < s) {
+            smem[tid] = smem[tid] + smem[tid + s];
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+    let r = smem[0];
+    workgroupBarrier();
+    return r;
+}
+
+fn wvp(i: u32) -> vec4<f32> {
+    return vec4<f32>(w_post[i], w_post[i + 1u], w_post[i + 2u], w_post[i + 3u]);
+}
+
+fn wvn(i: u32) -> vec4<f32> {
+    return vec4<f32>(w_next[i], w_next[i + 1u], w_next[i + 2u], w_next[i + 3u]);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row = wg.y * params.wg_x + wg.x;
+    if (row >= params.n_rows) {
+        return;
+    }
+    let tid = lid.x;
+    let d4 = params.dim / 4u;
+    let b4 = row * d4;
+    var xv: array<vec4<f32>, 8>;
+    var ov: array<vec4<f32>, 8>;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        let idx = tid + k * 256u;
+        if (idx < d4) {
+            xv[k] = x[b4 + idx];
+            ov[k] = o[b4 + idx];
+        } else {
+            xv[k] = vec4<f32>(0.0);
+            ov[k] = vec4<f32>(0.0);
+        }
+    }
+    var inv_o: f32 = 1.0;
+    if (params.has_post != 0u) {
+        var ss: f32 = 0.0;
+        for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+            ss = ss + dot(ov[k], ov[k]);
+        }
+        inv_o = inverseSqrt(wg_sum(tid, ss) / f32(params.dim) + params.post_eps);
+    }
+    var ssx: f32 = 0.0;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        let idx = tid + k * 256u;
+        if (idx < d4) {
+            var add = ov[k];
+            if (params.has_post != 0u) {
+                add = add * inv_o * wvp(idx * 4u);
+            }
+            let nx = xv[k] + add;
+            xv[k] = nx;
+            x[b4 + idx] = nx;
+            ssx = ssx + dot(nx, nx);
+        }
+    }
+    if (params.has_next != 0u) {
+        let inv = inverseSqrt(wg_sum(tid, ssx) / f32(params.dim) + params.eps);
+        for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+            let idx = tid + k * 256u;
+            if (idx < d4) {
+                xn[b4 + idx] = xv[k] * inv * wvn(idx * 4u);
+            }
+        }
+    }
+}
+"#;
+
 /// Per (token, head) workgroup: optional per-head RMSNorm, optional RoPE, then write `q` in place and `k` / `v` into
 /// the KV cache at position `pos + token`.
 pub const QKV_POST_WGSL: &str = r#"
@@ -578,6 +685,7 @@ pub(crate) fn split_plan(span: usize, min_len: usize) -> (usize, usize) {
 pub(crate) struct FusedPipes {
     device: wgpu::Device,
     add_rms: wgpu::ComputePipeline,
+    add_rms4: wgpu::ComputePipeline,
     qkv_post: wgpu::ComputePipeline,
     attn_split: wgpu::ComputePipeline,
     attn_combine: wgpu::ComputePipeline,
@@ -666,6 +774,7 @@ impl FusedPipes {
         Self {
             device: device.clone(),
             add_rms: make("fused-add-rms", ADD_RMS_WGSL, &l_add_rms),
+            add_rms4: make("fused-add-rms4", ADD_RMS4_WGSL, &l_add_rms),
             qkv_post: make("fused-qkv-post", QKV_POST_WGSL, &l_qkv),
             attn_split: make("fused-attn-split", ATTN_SPLIT_WGSL, &l_attn),
             attn_combine: make("fused-attn-combine", ATTN_COMBINE_WGSL, &pl.layout_ro_ro_rw),
@@ -695,6 +804,7 @@ impl FusedPipes {
             out.insert(p as *const wgpu::ComputePipeline as usize, n.to_owned());
         };
         add(&self.add_rms, "fused/add_rms");
+        add(&self.add_rms4, "fused/add_rms");
         add(&self.qkv_post, "fused/qkv_post");
         add(&self.attn_split, "attn/split_kv");
         add(&self.attn_combine, "attn/split_combine");
@@ -736,7 +846,8 @@ impl FusedPipes {
         };
         let wp = post.map_or(dummy, |p| p.0);
         let (wn, xn) = next.unwrap_or((dummy, dummy_rw));
-        r.dispatch(&self.add_rms, &self.l_add_rms, &[x, o, wp, wn, xn], bytemuck::bytes_of(&prm), (gx, gy, 1))
+        let pipe = if dim.is_multiple_of(4) && dim <= 8192 { &self.add_rms4 } else { &self.add_rms };
+        r.dispatch(pipe, &self.l_add_rms, &[x, o, wp, wn, xn], bytemuck::bytes_of(&prm), (gx, gy, 1))
     }
 
     /// Fused Q/K norm + RoPE + KV-cache write for `m` tokens at cache position `pos`. `q` is updated in place.
