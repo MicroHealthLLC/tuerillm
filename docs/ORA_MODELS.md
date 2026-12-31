@@ -320,3 +320,14 @@ Plus small NVFP4 and ggml-type-42 (Q2_0) tensors. `dspark-Inkling-2-Mini-Q8_0.gg
   `TLLM_MMQ_MIN`, `TLLM_MMQ_IQ=0` to disable).
 * prefill: IQ -> Q8_0 scratch (`dequant_iq_q8_0_f32`) + W8A8 GEMM, or IQ -> bf16 (`dequant_iq_bf16_f32`) + `gemm_pipe`.
 * Glimmer (`TLLM_GLIMMER_TP=1` forces one GPU): fused norm+quant gating accepts native IQ weights for m <= 16.
+
+## Round-2 findings (A5000, Glimmer 3.1bpw shapes, `mmvq_bench`, `BENCH_RESERVE=1` enables the IQ->Q8_0 W8A8 path)
+
+Weight-byte throughput in GB/s of the dense verify/batch kernels, IQ3_S ffn gate/up 6656->19968 (A5000 DRAM peak 768):
+m1 487, m2 376, m4 252, m8 139, m12 71, m16 53 (multi-column `mmvqm`), m24 63, m32 57, m64 17 (`mmq`). The IQ
+decode is ALU bound (grid lookups + sign expansion per weight, repeated per column group), so the A5000 (64 SMs at
+1.7 GHz vs 114 at 2.5 GHz on the 4090D) is about 2.5x slower than the 4090D at verify sizes while only 1.3x slower
+at m = 1: this is why the verify step is 51 ms against 20 ms. The IQ->Q8_0 requant + W8A8 route is not a fix:
+the requant of one 57 MB matrix costs about 2 ms, so it tops out at 27 GB/s equivalent for any m. Needed: a
+llama.cpp-style `mmq` (decode a weight tile to int8 once into shared memory and feed `mma.s8`), the current
+`mmq_iq` reaches only ~5 TOPS. Note: `TLLM_MMQ_MIN` above 17 routes m > 16 into the m8 kernel and is not valid.

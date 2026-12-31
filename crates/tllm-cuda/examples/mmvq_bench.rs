@@ -32,6 +32,10 @@ fn ty_of(n: &str) -> Option<GgmlType> {
 fn main() -> Result<()> {
     let ctx = CudaContext::new(0)?;
     let k = Kernels::load(&ctx)?;
+    if std::env::var("BENCH_RESERVE").is_ok_and(|v| v == "1") {
+        // enables the IQ -> Q8_0 + W8A8 path, as the server does through `reserve_gemm_pipe`
+        k.reserve_gemm_pipe(6656 * 202048, 64 * 6656)?;
+    }
     let s = k.stream().clone();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let names: Vec<&str> = if args.is_empty() {
