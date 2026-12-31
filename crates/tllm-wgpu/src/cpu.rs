@@ -21,6 +21,9 @@ mod dory2;
 #[cfg(test)]
 pub(crate) mod dory2_test;
 mod inkling2;
+mod ling;
+#[cfg(test)]
+pub(crate) mod ling_test;
 pub(crate) mod mimo2;
 #[cfg(test)]
 pub(crate) mod mimo2_test;
@@ -39,6 +42,7 @@ pub(crate) use dory2::Dory2Model;
 #[doc(hidden)]
 pub use inkling2::{build_synthetic_inkling2_loop_gguf, build_synthetic_inkling2_nvfp4_gguf};
 pub(crate) use inkling2::{InkDesc, InkLayerDesc, InkLoopDesc, InkWRef};
+pub(crate) use ling::{LingDesc, LingFfnDesc, LingMixDesc, LingQDesc};
 pub(crate) use nemo_desc::{NemoDesc, NemoFfnDesc, NemoGdpDesc, NemoIdxDesc, NemoMixDesc, NemoMoeDesc, HC_FLOATS};
 pub(crate) use qwen4::{Q4Desc, Q4Hc, Q4Mix, Q4Ple};
 
@@ -1190,6 +1194,9 @@ struct SeqState {
     /// Bounded history of `(pos, recurrent_state_snapshot)` for exact rollback.
     snapshots: Vec<(usize, Vec<Option<LayerRecurrentState>>)>,
     len: usize,
+    /// `recurrent` is behind the GPU's copy (plain GPU decode steps do not read the recurrent state back; the GPU
+    /// keeps its own snapshot ring for rollback). Cleared by the next host commit.
+    recurrent_gpu_ahead: bool,
 }
 
 impl SeqState {
@@ -1200,6 +1207,7 @@ impl SeqState {
             recurrent: initial_recurrent.to_vec(),
             snapshots: Vec::new(),
             len: 0,
+            recurrent_gpu_ahead: false,
         }
     }
 
@@ -1228,6 +1236,11 @@ impl SeqState {
             } else if let Some(pos_idx) = self.snapshots.iter().rposition(|(pos, _)| *pos == new_len) {
                 self.recurrent = self.snapshots[pos_idx].1.clone();
                 self.snapshots.truncate(pos_idx + 1);
+                self.recurrent_gpu_ahead = false;
+            } else if self.recurrent_gpu_ahead {
+                // The GPU restores this position from its own snapshot ring; the host copy is not used.
+                self.recurrent = initial_recurrent.to_vec();
+                self.snapshots.retain(|(pos, _)| *pos < new_len);
             } else {
                 tracing::warn!(
                     new_len,
@@ -1269,6 +1282,8 @@ pub struct CpuGgufBackend {
     qwen4: Option<qwen4::Qwen4Model>,
     /// NemoChonk hyper-connection / latent-MoE extras (`nemochonk`).
     nemochonk: Option<nemochonk::NemoModel>,
+    /// Ling-3.2-Air (`bailingmoe3`): Kimi-Delta-Attention + absorbed MLA + group-limited MoE.
+    ling: Option<ling::LingModel>,
     /// Dory2.0 loop machinery; `layers` stay physical while `kv_dims` / `initial_recurrent` / `SeqState` are per *virtual* layer.
     dory2: Option<Dory2Model>,
     /// Per-sequence Dory2 loop count `K`.
@@ -1283,6 +1298,9 @@ pub struct CpuGgufBackend {
     has_recurrent: bool,
     initial_recurrent: Vec<Option<LayerRecurrentState>>,
     max_recurrent_snapshots: usize,
+    /// The GPU graph owns the recurrent (DeltaNet / Mamba) state, so the host copy never advances and a per-token
+    /// host snapshot of it (19 ms per token on Qwen3-Coder-Next) is pure cost.
+    gpu_recurrent_state: std::sync::atomic::AtomicBool,
     kv_caches: HashMap<SeqId, SeqState>,
     expert_lru: Mutex<ExpertLruCache>,
     moe_trace: Mutex<Option<Vec<MoeTraceRec>>>,
@@ -1371,13 +1389,26 @@ impl CpuGgufBackend {
             nemo_model = Some(m);
         }
 
-        for i in
-            0..if inkling2_model.is_some() || dory2_model.is_some() || qwen4_model.is_some() || nemo_model.is_some() {
-                0
-            } else {
-                cfg.n_layers
-            }
+        let mut ling_model = None;
+        if cfg.family == Family::Ling {
+            let m = ling::LingModel::load(&gguf, &cfg, &plan, &mut next_bank_id)?;
+            kv_dims = m.kv_dims.clone();
+            initial_recurrent = m.initial.clone();
+            has_recurrent = true;
+            snapshot_bytes = m.snapshot_bytes;
+            ling_model = Some(m);
+        }
+
+        for i in 0..if inkling2_model.is_some()
+            || dory2_model.is_some()
+            || qwen4_model.is_some()
+            || nemo_model.is_some()
+            || ling_model.is_some()
         {
+            0
+        } else {
+            cfg.n_layers
+        } {
             if cfg.family == Family::NemotronH {
                 let (layer, kv_dim, rec, snap) = nemotron_h::load_layer(&gguf, &cfg, &plan, i, &mut next_bank_id)?;
                 has_recurrent |= rec.is_some();
@@ -1578,7 +1609,8 @@ impl CpuGgufBackend {
                 | Family::NemotronH
                 | Family::Dory2
                 | Family::Qwen4
-                | Family::NemoChonk => (
+                | Family::NemoChonk
+                | Family::Ling => (
                     None,
                     None,
                     load_opt_f32_vec(&gguf, &format!("{p}.ffn_norm.weight"))?,
@@ -1672,7 +1704,8 @@ impl CpuGgufBackend {
                 | Family::NemotronH
                 | Family::Dory2
                 | Family::Qwen4
-                | Family::NemoChonk => (None, None),
+                | Family::NemoChonk
+                | Family::Ling => (None, None),
                 Family::MuseGlimmer | Family::Ripple | Family::Generic | Family::Mimo2 => {
                     let w = load_opt_f32_vec(&gguf, &format!("{p}.post_ffw_norm.weight"))?
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.ffn_post_norm.weight"))?)
@@ -1734,6 +1767,7 @@ impl CpuGgufBackend {
             inkling2: inkling2_model,
             qwen4: qwen4_model,
             nemochonk: nemo_model,
+            ling: ling_model,
             dory2: dory2_model,
             seq_loops: HashMap::new(),
             has_vres,
@@ -1745,6 +1779,7 @@ impl CpuGgufBackend {
             has_recurrent,
             initial_recurrent,
             max_recurrent_snapshots,
+            gpu_recurrent_state: std::sync::atomic::AtomicBool::new(false),
             kv_caches: HashMap::new(),
             expert_lru: Mutex::new(ExpertLruCache::new(expert_lru_bytes)),
             moe_trace: Mutex::new(None),
@@ -2486,14 +2521,26 @@ impl CpuGgufBackend {
                     std::collections::BTreeMap::new();
 
                 for r in 0..m {
-                    let selected = route_experts(
-                        &r_logits[r * n_exp..(r + 1) * n_exp],
-                        router_bias.as_deref(),
-                        top_k,
-                        self.cfg.moe_gating == MoeGating::Sigmoid,
-                        self.cfg.moe_norm_weights,
-                        self.cfg.expert_weights_scale,
-                    );
+                    let selected = if self.cfg.expert_groups > 1 {
+                        ling::route_experts_grouped(
+                            &r_logits[r * n_exp..(r + 1) * n_exp],
+                            router_bias.as_deref(),
+                            top_k,
+                            self.cfg.expert_groups,
+                            self.cfg.expert_groups_used,
+                            self.cfg.moe_norm_weights,
+                            self.cfg.expert_weights_scale,
+                        )
+                    } else {
+                        route_experts(
+                            &r_logits[r * n_exp..(r + 1) * n_exp],
+                            router_bias.as_deref(),
+                            top_k,
+                            self.cfg.moe_gating == MoeGating::Sigmoid,
+                            self.cfg.moe_norm_weights,
+                            self.cfg.expert_weights_scale,
+                        )
+                    };
                     for (exp_id, weight) in selected {
                         let on_gpu = can_gpu_batch
                             && gate_exps.as_ref().is_some_and(|ge| accel.has_gpu_expert(&ge.name, exp_id))
@@ -2667,6 +2714,9 @@ impl CpuGgufBackend {
         }
         if self.nemochonk.is_some() {
             return self.forward_nemochonk(it, accel, all_logits);
+        }
+        if self.ling.is_some() {
+            return self.forward_ling(it, accel, all_logits);
         }
         let t_n = it.tokens.len();
         let h = self.cfg.hidden;

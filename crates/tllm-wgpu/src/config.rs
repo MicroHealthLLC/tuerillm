@@ -78,6 +78,9 @@ pub enum Family {
     /// Mistral 5 NemoChonk (`nemochonk`): 3 residual hyper-connection streams, Gated DeltaProduct (3 Householder steps) and
     /// NoPE MQA attention (QSA indexer past `top_k`), dense squared-ReLU MLPs and a 512-expert latent MoE.
     NemoChonk,
+    /// Ling-3.2-Air (`bailingmoe3`): Kimi-Delta-Attention (per-channel gated delta rule) layers interleaved with
+    /// absorbed-MLA layers (sigmoid head gate), DeepSeek-V3 group-limited sigmoid MoE + shared expert.
+    Ling,
 }
 
 /// Dory2.0 loop / layer metadata (`dory2.*` GGUF keys; llama.cpp `src/models/dory2.cpp`).
@@ -155,6 +158,7 @@ impl Family {
             "qwen4exp" => Self::Qwen4,
             "mimo2" => Self::Mimo2,
             "nemochonk" => Self::NemoChonk,
+            "bailingmoe3" => Self::Ling,
             _ => Self::Generic,
         }
     }
@@ -188,6 +192,7 @@ pub fn is_supported_architecture(arch: &str) -> bool {
             | "qwen4exp"
             | "mimo2"
             | "nemochonk"
+            | "bailingmoe3"
     )
 }
 
@@ -280,6 +285,9 @@ pub struct DesktopModelConfig {
     pub loop_gate_rank: usize,
     pub n_q_heads_per_layer: Vec<usize>,
     pub n_experts_used_per_layer: Vec<usize>,
+    /// DeepSeek-V3 style group-limited routing (`expert_group_count` / `expert_group_used_count`); `1` = off.
+    pub expert_groups: usize,
+    pub expert_groups_used: usize,
 }
 
 fn u64_or_first_nonzero(v: &Value) -> Option<u64> {
@@ -392,7 +400,7 @@ impl DesktopModelConfig {
         let is_recurrent: Vec<bool> = match family {
             Family::Dory2 => dory.as_ref().map_or_else(Vec::new, |d| d.pattern.iter().map(|&c| c == 'M').collect()),
             Family::NemotronH => nemotron_layers.iter().map(|&k| k == NemotronLayer::Mamba).collect(),
-            Family::Lfm2 | Family::NemoChonk => n_kv_heads_per_layer.iter().map(|&k| k == 0).collect(),
+            Family::Lfm2 | Family::NemoChonk | Family::Ling => n_kv_heads_per_layer.iter().map(|&k| k == 0).collect(),
             Family::Qwen4 => match g.arch_key("attention.recurrent_layers") {
                 Some(Value::Array(a)) if a.len() >= n_layers => {
                     a.iter().take(n_layers).map(|v| v.as_bool().unwrap_or(false)).collect()
@@ -417,6 +425,7 @@ impl DesktopModelConfig {
 
         let rope_kind = match family {
             Family::Lfm2 | Family::Qwen35 | Family::Qwen4 | Family::Mimo2 => RopeKind::Neox,
+            Family::Ling => RopeKind::Norm,
             Family::MuseGlimmer => RopeKind::Norm,
             Family::Ripple => RopeKind::Neox,
             Family::Inkling2 | Family::NemotronH | Family::Dory2 | Family::NemoChonk => RopeKind::None,
@@ -471,7 +480,14 @@ impl DesktopModelConfig {
             .or_else(|| g.get("tokenizer.ggml.tokens").and_then(Value::as_array).map(|a| a.len() as u64))
             .context("missing vocab_size")? as usize;
 
-        let max_context = u("context_length").unwrap_or(8192) as usize;
+        let mut max_context = u("context_length").unwrap_or(8192) as usize;
+        // Ling-3.3 selects `indexer.top_k` keys per MLA query with a learned indexer (DSA). Until that indexer is
+        // ported the graph attends over every key, which is exactly equal while the context fits in `top_k`.
+        if family == Family::Ling {
+            if let Some(top_k) = u("attention.indexer.top_k") {
+                max_context = max_context.min(top_k as usize);
+            }
+        }
         let is_layernorm = g.arch_key("attention.layer_norm_epsilon").is_some()
             && g.arch_key("attention.layer_norm_rms_epsilon").is_none();
         let norm_kind = if is_layernorm { NormKind::LayerNorm } else { NormKind::RmsNorm };
@@ -549,7 +565,7 @@ impl DesktopModelConfig {
         // `norm_w` is chosen per architecture in llama.cpp's graph builders.
         let moe_norm_weights = match arch_str {
             "qwen2moe" => false,
-            "lfm2moe" | "qwen3moe" | "qwen35moe" | "qwen3next" | "qwen4exp" | "mimo2" | "inkling2"
+            "lfm2moe" | "qwen3moe" | "qwen35moe" | "qwen3next" | "qwen4exp" | "mimo2" | "bailingmoe3" | "inkling2"
             | "inkling2_loop" => true,
             _ => b("expert_weights_norm").unwrap_or(true),
         };
@@ -656,6 +672,8 @@ impl DesktopModelConfig {
             loop_gate_rank,
             n_q_heads_per_layer,
             n_experts_used_per_layer,
+            expert_groups: u("expert_group_count").unwrap_or(1).max(1) as usize,
+            expert_groups_used: u("expert_group_used_count").unwrap_or(1).max(1) as usize,
         })
     }
 
@@ -664,7 +682,7 @@ impl DesktopModelConfig {
         if !is_supported_architecture(&self.arch_raw) {
             anyhow::bail!(
                 "unsupported Desktop Mode GGUF architecture '{}' (rejected by tllm_wgpu::config::is_supported_architecture). \
-                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen3next, qwen4exp, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2, mimo2, nemochonk.",
+                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen3next, qwen4exp, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2, mimo2, nemochonk, bailingmoe3.",
                 self.arch_raw
             );
         }

@@ -540,7 +540,21 @@ impl CpuGgufBackend {
             off += n;
         }
         cache.len = len;
+        cache.recurrent_gpu_ahead = false;
         cache.save_snapshot(len, self.max_recurrent_snapshots);
+    }
+
+    /// The host recurrent state of `seq` is the true state at the host cache length (not behind the GPU's copy).
+    pub(crate) fn ink_host_recurrent_valid(&self, seq: SeqId) -> bool {
+        self.kv_caches.get(&seq).is_none_or(|c| !c.recurrent_gpu_ahead)
+    }
+
+    /// A plain GPU decode step advanced the sequence to `len` without a host recurrent-state readback.
+    pub(crate) fn ink_advance_gpu_only(&mut self, seq: SeqId, len: usize) {
+        if let Some(cache) = self.kv_caches.get_mut(&seq) {
+            cache.len = len;
+            cache.recurrent_gpu_ahead = true;
+        }
     }
 }
 

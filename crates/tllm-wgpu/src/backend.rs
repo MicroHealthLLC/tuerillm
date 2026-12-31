@@ -21,6 +21,7 @@ use crate::file_views::FileViews;
 use crate::gpu_decode::GpuDecoder;
 use crate::gpu_decode::NemoGpuDecoder;
 use crate::gpu_inkling::InklingGpuDecoder;
+use crate::gpu_ling::LingGpuDecoder;
 use crate::gpu_qwen4::Qwen4GpuDecoder;
 use crate::gpu_sample::SampleReq;
 use crate::metal_mem::{upload_weight, Backing};
@@ -931,6 +932,8 @@ pub struct WgpuBackend {
     pub(crate) q4_decoder: Option<Qwen4GpuDecoder>,
     /// GPU-resident single-command-buffer forward graph for NemoChonk (`nemochonk`).
     pub(crate) nemo_decoder: Option<NemoGpuDecoder>,
+    /// GPU-resident single-command-buffer forward graph for Ling-3.2-Air (`bailingmoe3`).
+    pub(crate) ling_decoder: Option<LingGpuDecoder>,
     /// Optional desktop speculative drafter (DFlash-2 block diffusion or small draft GGUF).
     pub(crate) drafter: Option<crate::spec::DesktopDrafter>,
     /// Dory2.0 self-speculation (`loop_draft`): per sequence, how many tokens the 1-loop draft sequence has consumed.
@@ -972,7 +975,9 @@ impl WgpuBackend {
             Some(_) => " (file views)",
             None => "",
         };
-        if self.q4_decoder.is_some() || self.nemo_decoder.is_some() {
+        if let Some(d) = &self.ling_decoder {
+            format!("GPU graph{mapped}{}", cold(d.split_layers()))
+        } else if self.q4_decoder.is_some() || self.nemo_decoder.is_some() {
             format!("GPU graph{mapped}")
         } else if let Some(d) = &self.ink_decoder {
             format!("GPU graph{mapped}{}", cold(d.split_layers()))
@@ -994,6 +999,9 @@ impl WgpuBackend {
     /// the CPU (target 0). `null` when the model is not split (everything resident).
     fn residency_report(&self) -> serde_json::Value {
         let dec = self.ink_decoder.as_ref().map(|d| (d.expert_arena_stats(), d.split_layers(), d.arena_slots()));
+        let dec = dec.or_else(|| {
+            self.ling_decoder.as_ref().map(|d| (d.expert_arena_stats(), d.split_layers(), d.arena_slots()))
+        });
         let dec = dec.or_else(|| {
             self.decoder.as_ref().map(|d| {
                 let (split, min_hot) = d.moe_split_stats();
@@ -1017,14 +1025,18 @@ impl WgpuBackend {
         } else {
             format!("{ring_layers} dense layers streamed")
         };
-        let served = a.hits + a.loads;
+        let served = a.hits + a.loads + a.tier_hits + a.tier_misses;
         serde_json::json!({
             "plan": plan,
             "streamed_experts": split > 0,
             "arena_slots": slots,
             "arena_layers": split,
             "uma_budget_bytes": self.uma_budget,
-            "hit_rate": if served == 0 { serde_json::Value::Null } else { serde_json::json!(a.hits as f64 / served as f64) },
+            "hit_rate": if served == 0 { serde_json::Value::Null } else { serde_json::json!((a.hits + a.tier_hits) as f64 / served as f64) },
+            "early_margin": a.early_margin,
+            "tier_hits": a.tier_hits,
+            "tier_misses": a.tier_misses,
+            "tier_promoted": a.tier_promoted,
             "pred_recall": a.pred_covered as f64 / a.pred_needed.max(1) as f64,
             "policy": if crate::expert_arena::cpu_overlap() { "cpu-overlap" } else { "gpu-only" },
             "tokens": a.tokens,
@@ -1181,6 +1193,7 @@ impl WgpuBackend {
                     .ink_decoder
                     .as_ref()
                     .map(|d| d.expert_arena_stats())
+                    .or_else(|| self.ling_decoder.as_ref().map(|d| d.expert_arena_stats()))
                     .or_else(|| self.decoder.as_ref().map(|d| d.expert_arena_stats()))
                     .or_else(|| self.nemo_decoder.as_ref().map(|d| d.expert_arena_stats()))
                     .map(|a| {
@@ -1516,6 +1529,10 @@ impl WgpuBackend {
         if nemo_decoder.is_some() {
             tracing::info!("NemoChonk GPU-resident graph enabled (decode, prefill, verify)");
         }
+        let ling_decoder = LingGpuDecoder::new(&inner, &accel);
+        if ling_decoder.is_some() {
+            tracing::info!("Ling GPU-resident graph enabled (decode, prefill, verify)");
+        }
         let mut gpu_note = String::new();
         // The self-check runs a CPU reference forward, which would page a whole larger-than-RAM file in.
         if std::env::var_os("TLLM_WGPU_NO_SELFCHECK").is_none()
@@ -1523,6 +1540,7 @@ impl WgpuBackend {
             && (!views_on || model_bytes < (2u64 << 30))
             && q4_decoder.is_none()
             && nemo_decoder.is_none()
+            && ling_decoder.is_none()
         {
             gpu_note = self_check(&mut inner, &mut accel, &mut decoder, &mut ink_decoder);
         }
@@ -1530,6 +1548,7 @@ impl WgpuBackend {
             && ink_decoder.is_none()
             && q4_decoder.is_none()
             && nemo_decoder.is_none()
+            && ling_decoder.is_none()
             && gpu_note.is_empty()
         {
             let why = crate::gpu_decode::reject_reason();
@@ -1549,6 +1568,7 @@ impl WgpuBackend {
             ink_decoder,
             q4_decoder,
             nemo_decoder,
+            ling_decoder,
             drafter: None,
             loop_draft: None,
             report_key,
@@ -1653,7 +1673,11 @@ impl WgpuBackend {
 
     /// Whether the single-command-buffer GPU-resident graph is active.
     pub fn resident_decode_active(&self) -> bool {
-        self.decoder.is_some() || self.ink_decoder.is_some() || self.q4_decoder.is_some() || self.nemo_decoder.is_some()
+        self.decoder.is_some()
+            || self.ink_decoder.is_some()
+            || self.q4_decoder.is_some()
+            || self.nemo_decoder.is_some()
+            || self.ling_decoder.is_some()
     }
 
     /// Whether decode steps may reduce the logits on the GPU (`TLLM_WGPU_GPU_SAMPLE=0` disables).
@@ -1664,12 +1688,15 @@ impl WgpuBackend {
             && (self.decoder.as_ref().is_some_and(|d| d.can_sample())
                 || self.ink_decoder.as_ref().is_some_and(|d| d.can_sample())
                 || self.q4_decoder.as_ref().is_some_and(|d| d.can_sample())
-                || self.nemo_decoder.as_ref().is_some_and(|d| d.can_sample()))
+                || self.nemo_decoder.as_ref().is_some_and(|d| d.can_sample())
+                || self.ling_decoder.as_ref().is_some_and(|d| d.can_sample()))
     }
 
     /// Arm the active resident graph to reduce its next single-row logits row on the GPU.
     fn set_gpu_sample_request(&mut self, req: SampleReq) {
         if let Some(d) = self.nemo_decoder.as_mut() {
+            d.set_sample_request(Some(req));
+        } else if let Some(d) = self.ling_decoder.as_mut() {
             d.set_sample_request(Some(req));
         } else if let Some(d) = self.q4_decoder.as_mut() {
             d.set_sample_request(Some(req));
@@ -1682,6 +1709,8 @@ impl WgpuBackend {
 
     fn take_gpu_sample_result(&mut self) -> Option<tllm_core::device_sample::SampleCandidates> {
         if let Some(d) = self.nemo_decoder.as_mut() {
+            d.take_sample_result()
+        } else if let Some(d) = self.ling_decoder.as_mut() {
             d.take_sample_result()
         } else if let Some(d) = self.q4_decoder.as_mut() {
             d.take_sample_result()
@@ -1696,6 +1725,8 @@ impl WgpuBackend {
     fn read_gpu_logits_row(&self) -> Result<Vec<f32>> {
         if let Some(d) = self.nemo_decoder.as_ref() {
             d.read_logits_row(&self.accel)
+        } else if let Some(d) = self.ling_decoder.as_ref() {
+            d.read_logits_row(&self.accel)
         } else if let Some(d) = self.q4_decoder.as_ref() {
             d.read_logits_row(&self.accel)
         } else if let Some(d) = self.ink_decoder.as_ref() {
@@ -1703,6 +1734,11 @@ impl WgpuBackend {
         } else {
             self.decoder.as_ref().context("GPU decoder vanished after sampling")?.read_logits_row(&self.accel)
         }
+    }
+
+    /// Whether the Ling GPU-resident graph is active.
+    pub fn ling_decode_active(&self) -> bool {
+        self.ling_decoder.is_some()
     }
 
     /// Whether the Qwen4 GPU-resident graph is active.
@@ -1769,6 +1805,9 @@ impl WgpuBackend {
         if let Some(d) = self.nemo_decoder.as_mut() {
             d.free_seq(seq);
         }
+        if let Some(d) = self.ling_decoder.as_mut() {
+            d.free_seq(seq);
+        }
         if let Some(dr) = self.drafter.as_mut() {
             dr.release(seq);
         }
@@ -1784,6 +1823,21 @@ impl WgpuBackend {
         let tap_layers: Vec<usize> = self.drafter.as_ref().map(|d| d.target_layers().to_vec()).unwrap_or_default();
 
         if let Some(dec) = self.nemo_decoder.as_mut() {
+            if !it.tokens.is_empty() {
+                // The GPU copy of the KV / recurrent state is authoritative: there is no per-op fallback.
+                return dec.forward_tokens(
+                    &mut self.inner,
+                    &self.accel,
+                    it.seq,
+                    &it.tokens,
+                    it.start_pos,
+                    it.need_logits,
+                    all_logits,
+                    &it.embed_overrides,
+                );
+            }
+        }
+        if let Some(dec) = self.ling_decoder.as_mut() {
             if !it.tokens.is_empty() {
                 // The GPU copy of the KV / recurrent state is authoritative: there is no per-op fallback.
                 return dec.forward_tokens(
@@ -1935,6 +1989,7 @@ impl Backend for WgpuBackend {
                 && (self.ink_decoder.is_some()
                     || self.q4_decoder.is_some()
                     || self.nemo_decoder.is_some()
+                    || self.ling_decoder.is_some()
                     || self.decoder.as_ref().is_some_and(|d| d.can_continue(it.seq, it.start_pos)));
             if !eligible {
                 if let Some(row) = self.run_item(it, false)?.pop() {
@@ -2024,6 +2079,9 @@ impl Backend for WgpuBackend {
         if let Some(d) = self.nemo_decoder.as_mut() {
             d.truncate_seq(seq, new_computed_len);
         }
+        if let Some(d) = self.ling_decoder.as_mut() {
+            d.truncate_seq(&self.accel, seq, new_computed_len);
+        }
         if let Some(dr) = self.drafter.as_mut() {
             dr.truncate(seq, new_computed_len);
         }
@@ -2046,6 +2104,9 @@ impl Backend for WgpuBackend {
             d.free_seq(seq);
         }
         if let Some(d) = self.nemo_decoder.as_mut() {
+            d.free_seq(seq);
+        }
+        if let Some(d) = self.ling_decoder.as_mut() {
             d.free_seq(seq);
         }
         if let Some(dr) = self.drafter.as_mut() {
@@ -2706,6 +2767,65 @@ mod tests {
     #[test]
     fn inkling_uma_over_budget_streams_experts_through_the_arena_with_cpu_parity() {
         inkling_graph_parity(crate::cpu::build_synthetic_inkling2_loop_gguf("gpu-uma"), true);
+    }
+
+    /// Deep `truncate_seq` on the Inkling graph after many plain decode steps (whose conv state lives only in the
+    /// GPU snapshot ring / sparse checkpoints) must reproduce a fresh run of the same prefix: rolling back past the
+    /// ring replays the stored tokens (from a checkpoint or position 0) instead of restoring stale host state.
+    #[test]
+    fn inkling_deep_truncate_after_long_decode_matches_fresh_run() {
+        if crate::device::probe_adapters().is_empty() {
+            eprintln!("inkling deep truncate test SKIPPED: no wgpu adapter");
+            return;
+        }
+        let path = crate::cpu::build_synthetic_inkling2_loop_gguf("gpu-deep");
+        let budget =
+            TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+        assert!(gpu.inkling_decode_active());
+        let item = |seq: u64, tokens: Vec<u32>, start_pos: usize| ForwardItem {
+            seq,
+            tokens,
+            start_pos,
+            block_table: vec![0],
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        let tok = |i: usize| ((i * 7 + 3) % 14 + 1) as u32;
+        let total = 150usize;
+        let all: Vec<u32> = (0..total).map(tok).collect();
+        gpu.forward(&[item(1, all[..6].to_vec(), 0)]).unwrap();
+        for (i, &t) in all.iter().enumerate().skip(6) {
+            gpu.forward(&[item(1, vec![t], i)]).unwrap();
+        }
+        // 30 back (outside the 16-entry ring, before the first checkpoint) and 50 back (replays from a checkpoint).
+        for (case, cut) in [(0u64, total - 30), (1, total - 50)] {
+            // Fresh run of the same prefix on its own sequence.
+            let fresh = 100 + case;
+            gpu.forward(&[item(fresh, all[..6].to_vec(), 0)]).unwrap();
+            for (i, &t) in all[..cut].iter().enumerate().skip(6) {
+                gpu.forward(&[item(fresh, vec![t], i)]).unwrap();
+            }
+            gpu.truncate_seq(1, cut);
+            let next: Vec<u32> = (0..5).map(|i| tok(cut * 3 + i * 5)).collect();
+            for (j, &t) in next.iter().enumerate() {
+                let a = gpu.forward(&[item(1, vec![t], cut + j)]).unwrap().remove(0);
+                let b = gpu.forward(&[item(fresh, vec![t], cut + j)]).unwrap().remove(0);
+                let (cos, _) = logits_agree(&a, &b);
+                let am = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap();
+                assert!(cos >= 0.99999, "case {case} step {j}: cosine {cos}");
+                assert_eq!(am(&a), am(&b), "case {case} step {j}: argmax");
+                for (x, y) in a.iter().zip(&b) {
+                    assert!((x - y).abs() < 1e-3, "case {case} step {j}: logit {x} vs {y}");
+                }
+            }
+            // Rebuild the long history for the next case (the rolled-back sequence now holds the new branch).
+            gpu.truncate_seq(1, cut);
+            for (i, &t) in all.iter().enumerate().skip(cut) {
+                gpu.forward(&[item(1, vec![t], i)]).unwrap();
+            }
+        }
+        assert!(gpu.inkling_decode_active(), "graph must stay active (no fallback)");
     }
 
     #[test]
@@ -3444,6 +3564,11 @@ mod tests {
                             }
                         }
                         assert!(g2.resident_decode_active(), "split MoE must keep the resident graph");
+                        if let Some(dec) = g2.decoder.as_ref().filter(|d| d.tier_active()) {
+                            // Decode ran through the host tier: GPU-side slot translation, misses read in place.
+                            let a = dec.expert_arena_stats();
+                            assert!(a.tier_hits + a.tier_misses > 0, "hot={min_hot}: host tier never routed: {a:?}");
+                        }
                         {
                             // Routed experts outside the initial VRAM set were copied into arena slots, and
                             // none of them (nor any layer) was computed on the CPU.

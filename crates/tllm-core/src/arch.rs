@@ -57,6 +57,15 @@ pub enum Arch {
     /// 256-expert top-8 MoE + shared expert, `hc_count`=4 hyper-connection residual streams, a 20B-parameter n-gram
     /// PLE hash-embedding table (host-resident lookup) and a one-layer MTP head.
     Qwen4,
+    /// Ling-3.2-Air (`bailingmoe3`): Kimi-Delta-Attention layers + absorbed-MLA layers (sigmoid head gate),
+    /// group-limited sigmoid MoE + shared expert, optional M-RoPE sections and a NextN head.
+    Ling,
+    /// GLM-5.x (`glm5-next`): MLA + KDA hybrid with an attention indexer, 4-stream hyper-connections (Sinkhorn) and
+    /// a sigmoid MoE (GLM-5.3-Flash, GLM-5.2, GLM-5.3).
+    Glm5,
+    /// Tencent Hy4-Flash (`hy_v4_flash`): MLA with sliding-window/indexer layers, hyper-connections, latent MoE and
+    /// an n-gram engram PLE table.
+    Hy4,
     /// Omni multimodal models (`qwen2_5_omni`, `qwen2_audio`, `minicpmo`, `ultravox`, `phi4mm`, `glm4voice`).
     Omni,
     /// Encoder BERT family (`bert`, `roberta`, `xlm-roberta`, `modernbert`, `deberta`, `nomic-bert`, `bge`, `jina-bert`):
@@ -98,6 +107,9 @@ impl Arch {
             "nemotron_h" | "nemotron_h_moe" | "nemotron-h" | "nemotronh" => Arch::NemotronH,
             "dory2" | "dory-2" => Arch::Dory2,
             "qwen4exp" | "qwen4" | "qwen4_moe" | "qwen4moe" | "qwen4_exp" => Arch::Qwen4,
+            "bailingmoe3" => Arch::Ling,
+            "glm5-next" | "glm5_next" => Arch::Glm5,
+            "hy_v4_flash" | "hy-v4-flash" => Arch::Hy4,
             "qwen2_5_omni" | "qwen2_audio" | "qwen2-omni" | "minicpmo" | "minicpm-o" | "ultravox" | "phi4mm"
             | "phi4_multimodal" | "glm4voice" => Arch::Omni,
             "bert" | "nomic-bert" | "nomic-bert-moe" | "jina-bert-v2" | "jina-bert-v3" | "bge" | "bge-m3"
@@ -133,6 +145,9 @@ impl Arch {
             Arch::NemotronH => "nemotron_h",
             Arch::Dory2 => "dory2",
             Arch::Qwen4 => "qwen4exp",
+            Arch::Ling => "bailingmoe3",
+            Arch::Glm5 => "glm5-next",
+            Arch::Hy4 => "hy_v4_flash",
             Arch::Omni => "omni",
             Arch::GgufEmbed => "bert",
             Arch::Whisper => "whisper",
