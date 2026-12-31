@@ -40,7 +40,7 @@ fn main() -> anyhow::Result<()> {
             .into()
     });
     let tok = tllm_core::tokenizer::Tokenizer::from_gguf(&tllm_gguf::Gguf::open(&path)?)?;
-    let prompt = tok.encode(&prompt_text, true, true)?;
+    let prompt = tok.encode_prompt(&prompt_text, true)?;
     let item = |seq: u64, tokens: Vec<u32>, start_pos: usize| ForwardItem {
         seq,
         tokens,

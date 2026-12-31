@@ -88,7 +88,7 @@ fn capture(model: &str, out: &str, n_gen: usize, chatml: bool) -> anyhow::Result
         } else {
             (*prompt).to_string()
         };
-        let ids = tok.encode(&text, true, true)?;
+        let ids = tok.encode_prompt(&text, true)?;
         let seq = 100 + pi as u64;
         let mut all = ids.clone();
         let mut feed = vec![ids[0]];

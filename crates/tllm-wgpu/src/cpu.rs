@@ -3019,6 +3019,10 @@ impl CpuGgufBackend {
                 MixerProj::None => Vec::new(),
             };
 
+            let q35_trace = std::env::var_os("TLLM_Q35_TRACE").is_some();
+            if q35_trace {
+                eprintln!("TRACE mixer_out-{il} {:.6}", o.iter().map(|&v| v as f64).sum::<f64>());
+            }
             if lw.has_pre_attn_norm {
                 if let Some(pan) = &lw.post_attn_norm_w {
                     o = self.apply_norm(
@@ -3047,6 +3051,9 @@ impl CpuGgufBackend {
                 }
             }
 
+            if q35_trace {
+                eprintln!("TRACE attn_residual-{il} {:.6}", x.iter().map(|&v| v as f64).sum::<f64>());
+            }
             if matches!(lw.ffn, FfnProj::None) {
                 continue;
             }
@@ -3081,6 +3088,10 @@ impl CpuGgufBackend {
                     x =
                         self.apply_norm(accel, &x, pfn, lw.post_ffn_norm_b.as_deref(), t_n, h, self.cfg.post_norm_eps)?;
                 }
+            }
+            if q35_trace {
+                eprintln!("TRACE ffn_out-{il} {:.6}", ffn_out.iter().map(|&v| v as f64).sum::<f64>());
+                eprintln!("TRACE l_out-{il} {:.6}", x.iter().map(|&v| v as f64).sum::<f64>());
             }
         }
 

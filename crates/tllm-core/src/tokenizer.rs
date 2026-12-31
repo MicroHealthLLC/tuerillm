@@ -714,6 +714,14 @@ impl Tokenizer {
         self.special_ids.get(id as usize).copied().unwrap_or(false)
     }
 
+    /// Encode a raw prompt the way llama.cpp does: BOS only when the model asks for it (`tokenizer.ggml.add_bos_token`,
+    /// false by default for byte-level BPE such as Qwen). Prepending BOS to a Qwen model that was not trained with it
+    /// shifts every later token (greedy text degenerates into repetition versus llama.cpp), so harnesses must use this
+    /// instead of hard-coding `add_bos = true`.
+    pub fn encode_prompt(&self, text: &str, parse_special: bool) -> Result<Vec<u32>> {
+        self.encode(text, self.add_bos, parse_special)
+    }
+
     /// Encode text. With `parse_special`, control tokens in the text become single ids
     /// (use for template output; never for raw user input outside a template).
     pub fn encode(&self, text: &str, add_bos: bool, parse_special: bool) -> Result<Vec<u32>> {
@@ -1036,6 +1044,21 @@ mod tests {
         });
         let t = Tokenizer::from_hf_json(&v).unwrap();
         assert_eq!(t.token_bytes(2), b" a");
+    }
+
+    /// Regression: Qwen3.5/3.6 GGUFs have a BOS id but no `add_bos_token`; a prompt must not get a BOS prepended
+    /// (the examples/benches used to hard-code `add_bos = true` and produced repetition loops vs llama.cpp).
+    #[test]
+    fn encode_prompt_honors_add_bos_flag() {
+        let mut t = tiny();
+        t.bos = Some(t.vocab_size() as u32 - 1);
+        t.add_bos = false;
+        let plain = t.encode("hello", false, true).unwrap();
+        assert_eq!(t.encode_prompt("hello", true).unwrap(), plain);
+        t.add_bos = true;
+        let with = t.encode_prompt("hello", true).unwrap();
+        assert_eq!(with[0], t.bos.unwrap());
+        assert_eq!(&with[1..], &plain[..]);
     }
 
     fn tiny() -> Tokenizer {
