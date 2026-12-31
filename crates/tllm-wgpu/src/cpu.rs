@@ -17,6 +17,9 @@ use tllm_core::ops::{dequant_gguf_row, rms_norm, silu, softcap, squared_relu_cla
 use tllm_gguf::{GgmlType, Gguf};
 
 mod decode_api;
+mod deepseek41;
+#[cfg(test)]
+pub(crate) mod deepseek41_test;
 mod dory2;
 #[cfg(test)]
 pub(crate) mod dory2_test;
@@ -1257,6 +1260,7 @@ pub struct CpuGgufBackend {
     inkling2: Option<inkling2::Inkling2Model>,
     /// Qwen4-35B-A3B (`qwen4exp`): hyper-connections + Gated DeltaNet + QSA attention + PLE + MoE.
     qwen4: Option<qwen4::Qwen4Model>,
+    dsv41: Option<deepseek41::Dsv41Model>,
     /// Dory2.0 loop machinery; `layers` stay physical while `kv_dims` / `initial_recurrent` / `SeqState` are per *virtual* layer.
     dory2: Option<Dory2Model>,
     /// Per-sequence Dory2 loop count `K`.
@@ -1348,8 +1352,19 @@ impl CpuGgufBackend {
             qwen4_model = Some(m);
         }
 
+        let mut dsv41_model = None;
+        if cfg.family == Family::DeepSeek41 {
+            let m = deepseek41::Dsv41Model::load(&gguf, &cfg, &plan, &mut next_bank_id)?;
+            kv_dims = m.kv_dims.clone();
+            dsv41_model = Some(m);
+        }
+
         for i in
-            0..if inkling2_model.is_some() || dory2_model.is_some() || qwen4_model.is_some() { 0 } else { cfg.n_layers }
+            0..if inkling2_model.is_some() || dory2_model.is_some() || qwen4_model.is_some() || dsv41_model.is_some() {
+                0
+            } else {
+                cfg.n_layers
+            }
         {
             if cfg.family == Family::NemotronH {
                 let (layer, kv_dim, rec, snap) = nemotron_h::load_layer(&gguf, &cfg, &plan, i, &mut next_bank_id)?;
@@ -1544,7 +1559,12 @@ impl CpuGgufBackend {
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.post_attention_norm.bias"))?);
                     (None, None, ffn_nw, ffn_nb)
                 }
-                Family::Lfm2 | Family::Inkling2 | Family::NemotronH | Family::Dory2 | Family::Qwen4 => (
+                Family::Lfm2
+                | Family::Inkling2
+                | Family::NemotronH
+                | Family::Dory2
+                | Family::Qwen4
+                | Family::DeepSeek41 => (
                     None,
                     None,
                     load_opt_f32_vec(&gguf, &format!("{p}.ffn_norm.weight"))?,
@@ -1637,7 +1657,8 @@ impl CpuGgufBackend {
                 | Family::Inkling2
                 | Family::NemotronH
                 | Family::Dory2
-                | Family::Qwen4 => (None, None),
+                | Family::Qwen4
+                | Family::DeepSeek41 => (None, None),
                 Family::MuseGlimmer | Family::Ripple | Family::Generic => {
                     let w = load_opt_f32_vec(&gguf, &format!("{p}.post_ffw_norm.weight"))?
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.ffn_post_norm.weight"))?)
@@ -1698,6 +1719,7 @@ impl CpuGgufBackend {
             layers,
             inkling2: inkling2_model,
             qwen4: qwen4_model,
+            dsv41: dsv41_model,
             dory2: dory2_model,
             seq_loops: HashMap::new(),
             has_vres,
@@ -1795,6 +1817,9 @@ impl CpuGgufBackend {
         self.kv_caches.remove(&seq);
         self.seq_loops.remove(&seq);
         if let Some(q) = self.qwen4.as_mut() {
+            q.free_seq(seq);
+        }
+        if let Some(q) = self.dsv41.as_mut() {
             q.free_seq(seq);
         }
     }
@@ -2419,18 +2444,19 @@ impl CpuGgufBackend {
                 let r_logits = router.matmul(&self.gguf, accel, inp, m, self.n_threads)?;
                 let mut out = vec![0.0f32; m * h];
 
-                let can_gpu_batch =
-                    gate_exps.is_some() && matches!(self.cfg.act_kind, ActKind::Silu | ActKind::GeluTanh);
+                let can_gpu_batch = gate_exps.is_some()
+                    && matches!(self.cfg.act_kind, ActKind::Silu | ActKind::GeluTanh)
+                    && self.cfg.swiglu_clamp == 0.0;
                 let mut gpu_assigns: Vec<(usize, usize, f32)> = Vec::new();
                 let mut cpu_by_exp: std::collections::BTreeMap<usize, Vec<(usize, f32)>> =
                     std::collections::BTreeMap::new();
 
                 for r in 0..m {
-                    let selected = route_experts(
+                    let selected = route_experts_g(
                         &r_logits[r * n_exp..(r + 1) * n_exp],
                         router_bias.as_deref(),
                         top_k,
-                        self.cfg.moe_gating == MoeGating::Sigmoid,
+                        self.cfg.moe_gating,
                         self.cfg.moe_norm_weights,
                         self.cfg.expert_weights_scale,
                     );
@@ -2604,6 +2630,9 @@ impl CpuGgufBackend {
         }
         if self.qwen4.is_some() {
             return self.forward_qwen4(it, accel, all_logits);
+        }
+        if self.dsv41.is_some() {
+            return self.forward_deepseek41(it, accel, all_logits);
         }
         let t_n = it.tokens.len();
         let h = self.cfg.hidden;
@@ -3154,6 +3183,7 @@ fn add_assign(dst: &mut [f32], src: &[f32]) {
     }
 }
 
+#[cfg(test)]
 fn route_experts(
     logits: &[f32],
     bias: Option<&[f32]>,
@@ -3162,7 +3192,21 @@ fn route_experts(
     norm_weights: bool,
     weights_scale: f32,
 ) -> Vec<(usize, f32)> {
-    let base_probs: Vec<f32> = if use_sigmoid {
+    let g = if use_sigmoid { MoeGating::Sigmoid } else { MoeGating::Softmax };
+    route_experts_g(logits, bias, top_k, g, norm_weights, weights_scale)
+}
+
+fn route_experts_g(
+    logits: &[f32],
+    bias: Option<&[f32]>,
+    top_k: usize,
+    gating: MoeGating,
+    norm_weights: bool,
+    weights_scale: f32,
+) -> Vec<(usize, f32)> {
+    let base_probs: Vec<f32> = if gating == MoeGating::SqrtSoftplus {
+        logits.iter().map(|&l| deepseek41::softplus(l).sqrt()).collect()
+    } else if gating == MoeGating::Sigmoid {
         logits.iter().map(|&l| sigmoid_f32(l)).collect()
     } else {
         let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
