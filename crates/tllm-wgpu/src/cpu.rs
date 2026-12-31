@@ -1271,6 +1271,9 @@ pub struct CpuGgufBackend {
     has_recurrent: bool,
     initial_recurrent: Vec<Option<LayerRecurrentState>>,
     max_recurrent_snapshots: usize,
+    /// The GPU graph owns the recurrent (DeltaNet / Mamba) state, so the host copy never advances and a per-token
+    /// host snapshot of it (19 ms per token on Qwen3-Coder-Next) is pure cost.
+    gpu_recurrent_state: std::sync::atomic::AtomicBool,
     kv_caches: HashMap<SeqId, SeqState>,
     expert_lru: Mutex<ExpertLruCache>,
     moe_trace: Mutex<Option<Vec<MoeTraceRec>>>,
@@ -1709,6 +1712,7 @@ impl CpuGgufBackend {
             has_recurrent,
             initial_recurrent,
             max_recurrent_snapshots,
+            gpu_recurrent_state: std::sync::atomic::AtomicBool::new(false),
             kv_caches: HashMap::new(),
             expert_lru: Mutex::new(ExpertLruCache::new(expert_lru_bytes)),
             moe_trace: Mutex::new(None),
