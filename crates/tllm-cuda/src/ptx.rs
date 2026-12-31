@@ -5709,7 +5709,13 @@ impl Kernels {
         }
         lb.arg(logits).arg(&n_rows).arg(&vocab).arg(&vocab_offset);
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
-        unsafe { lb.launch(grid_rows(n_rows)) }?;
+        // Few rows (decode): one CTA per row, so use the widest block (kernel smem holds 1024 (value, index) pairs).
+        let cfg = if n_rows <= 8 {
+            LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 }
+        } else {
+            grid_rows(n_rows)
+        };
+        unsafe { lb.launch(cfg) }?;
         Ok(())
     }
 
