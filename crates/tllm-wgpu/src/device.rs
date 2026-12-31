@@ -407,11 +407,17 @@ fn adapter_to_info(index: usize, adapter: &wgpu::Adapter) -> WgpuAdapterInfo {
         driver: raw.driver,
         driver_info: raw.driver_info,
         max_buffer_size: limits.max_buffer_size,
-        max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
+        max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size.min(u32::MAX as u64) as u32,
         estimated_vram_bytes,
         estimated_bandwidth_gbs,
         unified_memory,
     }
+}
+
+fn new_instance() -> wgpu::Instance {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = hardware_backends();
+    wgpu::Instance::new(desc)
 }
 
 /// Enumerate all available hardware GPU/iGPU adapters across Metal, Vulkan, and DX12.
@@ -420,10 +426,8 @@ fn adapter_to_info(index: usize, adapter: &wgpu::Adapter) -> WgpuAdapterInfo {
 /// and never panics.
 pub fn probe_adapters() -> Vec<WgpuAdapterInfo> {
     let result = std::panic::catch_unwind(|| {
-        let instance =
-            wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: hardware_backends(), ..Default::default() });
-        instance
-            .enumerate_adapters(hardware_backends())
+        let instance = new_instance();
+        pollster::block_on(instance.enumerate_adapters(hardware_backends()))
             .into_iter()
             .enumerate()
             .map(|(idx, adapter)| adapter_to_info(idx, &adapter))
@@ -477,7 +481,7 @@ pub fn select_best_adapter(adapters: &[WgpuAdapterInfo], prefer_idx: Option<usiz
 pub(crate) fn compute_device_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
     let base = wgpu::Limits::downlevel_defaults();
     let max_binding =
-        adapter_limits.max_storage_buffer_binding_size.min(adapter_limits.max_buffer_size.min(u32::MAX as u64) as u32);
+        adapter_limits.max_storage_buffer_binding_size.min(adapter_limits.max_buffer_size.min(u32::MAX as u64));
     wgpu::Limits {
         max_buffer_size: adapter_limits.max_buffer_size,
         max_storage_buffer_binding_size: max_binding,
@@ -517,9 +521,8 @@ pub fn open_bench_device() -> Result<(WgpuAdapterInfo, wgpu::Device, wgpu::Queue
 /// Open a `wgpu::Device` + `wgpu::Queue` for the selected hardware adapter.
 pub fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterInfo, wgpu::Device, wgpu::Queue)> {
     crate::gpu_decode::BG_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let instance =
-        wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: hardware_backends(), ..Default::default() });
-    let raw_adapters = instance.enumerate_adapters(hardware_backends());
+    let instance = new_instance();
+    let raw_adapters = pollster::block_on(instance.enumerate_adapters(hardware_backends()));
     let infos: Vec<WgpuAdapterInfo> = raw_adapters
         .iter()
         .enumerate()
@@ -559,15 +562,15 @@ pub fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterInfo, wg
         }
     }
 
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("tllm-wgpu-compute"),
-            required_features,
-            required_limits: limits,
-            memory_hints: wgpu::MemoryHints::Performance,
-        },
-        None,
-    ))
+    let experimental = wgpu::ExperimentalFeatures::disabled();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("tllm-wgpu-compute"),
+        required_features,
+        required_limits: limits,
+        memory_hints: wgpu::MemoryHints::Performance,
+        experimental_features: experimental,
+        trace: wgpu::Trace::Off,
+    }))
     .with_context(|| format!("failed to open wgpu device '{}'", info.name))?;
 
     Ok((info, device, queue))
@@ -770,7 +773,7 @@ mod tests {
         // 1. Apple M1 Metal (6 GiB max_buffer_size, 4 GiB-1 binding, 1024 threads/wg).
         let apple_m1 = wgpu::Limits {
             max_buffer_size: 6 * (1u64 << 30),
-            max_storage_buffer_binding_size: u32::MAX,
+            max_storage_buffer_binding_size: u32::MAX as u64,
             max_compute_workgroup_size_x: 1024,
             max_compute_invocations_per_workgroup: 1024,
             max_compute_workgroups_per_dimension: 65_535,
@@ -782,7 +785,7 @@ mod tests {
         // 2. Tight Intel Iris Xe / Lunar Lake iGPU (128 MiB binding limit, smaller buffer, 256 alignment).
         let mut intel_igpu = wgpu::Limits::downlevel_defaults();
         intel_igpu.max_buffer_size = 2 * (1u64 << 30);
-        intel_igpu.max_storage_buffer_binding_size = 128 * (1u32 << 20);
+        intel_igpu.max_storage_buffer_binding_size = 128 * (1u64 << 20);
         intel_igpu.max_compute_workgroup_size_x = 256;
         intel_igpu.max_compute_invocations_per_workgroup = 256;
         intel_igpu.max_compute_workgroups_per_dimension = 65_535;
@@ -792,14 +795,14 @@ mod tests {
         assert!(req_intel.check_limits(&intel_igpu), "Intel iGPU limits check failed");
         assert_eq!(req_intel.min_storage_buffer_offset_alignment, 512);
         assert_eq!(req_intel.min_uniform_buffer_offset_alignment, 512);
-        assert_eq!(req_intel.max_storage_buffer_binding_size, 128 * (1u32 << 20));
+        assert_eq!(req_intel.max_storage_buffer_binding_size, 128 * (1u64 << 20));
 
         // 3. Odd driver reporting binding size > max_buffer_size must be clamped safely.
         let mut odd_amd = wgpu::Limits::downlevel_defaults();
         odd_amd.max_buffer_size = 256 * (1u64 << 20);
-        odd_amd.max_storage_buffer_binding_size = 1024 * (1u32 << 20);
+        odd_amd.max_storage_buffer_binding_size = 1024 * (1u64 << 20);
         let req_amd = compute_device_limits(&odd_amd);
-        assert_eq!(req_amd.max_storage_buffer_binding_size, 256 * (1u32 << 20));
+        assert_eq!(req_amd.max_storage_buffer_binding_size, 256 * (1u64 << 20));
         assert!(req_amd.check_limits(&odd_amd), "AMD clamped binding limits check failed");
     }
 

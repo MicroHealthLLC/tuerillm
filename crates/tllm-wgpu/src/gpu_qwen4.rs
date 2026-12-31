@@ -136,8 +136,8 @@ impl Q4Pipes {
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[l],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(l)],
+                immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
@@ -918,8 +918,8 @@ impl Qwen4GpuDecoder {
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("q4-shared-gate"),
-                bind_group_layouts: &[&accel.pipelines.layout_ro3_rw],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&accel.pipelines.layout_ro3_rw)],
+                immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("q4-shared-gate"),
@@ -974,8 +974,8 @@ impl Qwen4GpuDecoder {
                         let lay = if kb.is_some() { &l_moe2 } else { &l_moe1 };
                         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                             label: Some("q4-moe"),
-                            bind_group_layouts: &[lay],
-                            push_constant_ranges: &[],
+                            bind_group_layouts: &[Some(lay)],
+                            immediate_size: 0,
                         });
                         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                             label: Some("q4-moe"),

@@ -86,7 +86,7 @@ impl WgpuComputePipelines {
             }
             let t = std::time::Instant::now();
             queue.submit(Some(enc.finish()));
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
             t.elapsed().as_secs_f64()
         };
         run(bgs.len().min(reps)); // warm-up / pipeline JIT

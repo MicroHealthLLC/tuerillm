@@ -65,8 +65,8 @@ fn tile_bench() {
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[&pipes.layout_ro3_rw],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&pipes.layout_ro3_rw)],
+            immediate_size: 0,
         });
         let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(label),
@@ -140,7 +140,7 @@ fn tile_bench() {
             }
             let t = std::time::Instant::now();
             queue.submit(Some(enc.finish()));
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
             t.elapsed().as_secs_f64() / iters as f64
         };
         run(2);
@@ -191,8 +191,8 @@ fn dense_bench() {
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[&pipes.layout_ro_ro_rw],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&pipes.layout_ro_ro_rw)],
+            immediate_size: 0,
         });
         let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(label),
@@ -236,7 +236,7 @@ fn dense_bench() {
             }
             let t = std::time::Instant::now();
             queue.submit(Some(enc.finish()));
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
             t.elapsed().as_secs_f64() / iters as f64
         };
         run(2);

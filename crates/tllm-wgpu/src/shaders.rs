@@ -3781,8 +3781,8 @@ impl WgpuComputePipelines {
             });
             let pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(layout)],
+                immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
@@ -3921,8 +3921,8 @@ impl WgpuComputePipelines {
             });
             let pl_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[&self.layout_ro_ro_rw],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&self.layout_ro_ro_rw)],
+                immediate_size: 0,
             });
             self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
@@ -4058,7 +4058,7 @@ impl WgpuComputePipelines {
                 }
             }
             queue.submit([enc.finish()]);
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
         };
         run(2);
         let t = std::time::Instant::now();
@@ -4090,8 +4090,8 @@ impl WgpuComputePipelines {
         });
         let pll = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("bench-glu"),
-            bind_group_layouts: &[&self.layout_ro3_rw],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&self.layout_ro3_rw)],
+            immediate_size: 0,
         });
         let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("bench-glu"),
@@ -4145,7 +4145,7 @@ impl WgpuComputePipelines {
                 }
             }
             queue.submit([enc.finish()]);
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
         };
         run(2);
         let t = std::time::Instant::now();
@@ -4329,8 +4329,8 @@ impl WgpuComputePipelines {
             });
             let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(&label),
-                bind_group_layouts: &[&self.layout_ro_ro_rw],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&self.layout_ro_ro_rw)],
+                immediate_size: 0,
             });
             self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(&label),
@@ -4915,7 +4915,7 @@ fn readback_f32(
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-    device.poll(wgpu::Maintain::Wait);
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
     rx.recv().context("wgpu map_async channel closed")?.context("wgpu buffer map failed")?;
 
     let data = slice.get_mapped_range();
@@ -5020,8 +5020,10 @@ mod tests {
         for (name, src) in shaders {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
-            let mut validator =
-                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty());
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            );
             validator.validate(&module).unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
         }
         let mut generated = vec![("MATVEC_IQ3_S".to_string(), matvec_iq3_s_wgsl())];
@@ -5031,9 +5033,12 @@ mod tests {
         for (name, src) in &generated {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
         }
     }
 

@@ -29,10 +29,11 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 
 fn main() -> anyhow::Result<()> {
     let size_mib: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(1024);
-    let instance =
-        wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::VULKAN, ..Default::default() });
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::VULKAN;
+    let instance = wgpu::Instance::new(desc);
     let want: usize = std::env::var("TLLM_WGPU_GPU_INDEX").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let adapters = instance.enumerate_adapters(wgpu::Backends::VULKAN);
+    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
     for (i, a) in adapters.iter().enumerate() {
         eprintln!("adapter {i}: {:?}", a.get_info().name);
     }
@@ -49,15 +50,14 @@ fn main() -> anyhow::Result<()> {
         ..wgpu::Limits::default()
     };
     eprintln!("max_buffer_size={} max_binding={}", al.max_buffer_size, al.max_storage_buffer_binding_size);
-    let (dev, q) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: wgpu::Features::MAPPABLE_PRIMARY_BUFFERS,
-            required_limits: limits,
-            memory_hints: wgpu::MemoryHints::Performance,
-        },
-        None,
-    ))?;
+    let (dev, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        required_features: wgpu::Features::MAPPABLE_PRIMARY_BUFFERS,
+        required_limits: limits,
+        memory_hints: wgpu::MemoryHints::Performance,
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        trace: wgpu::Trace::Off,
+    }))?;
     let bytes = (size_mib << 20).min(al.max_storage_buffer_binding_size as u64) & !4095;
     let words4 = bytes / 16;
     let t = Instant::now();
@@ -69,8 +69,9 @@ fn main() -> anyhow::Result<()> {
     });
     {
         let mut m = host.slice(..).get_mapped_range_mut();
-        for (i, c) in m.chunks_mut(4096).enumerate() {
-            c.fill(i as u8);
+        let chunk = vec![0u8; 4096];
+        for i in 0..(bytes as usize / 4096) {
+            m.slice(i * 4096..(i + 1) * 4096).copy_from_slice(&chunk.iter().map(|_| i as u8).collect::<Vec<_>>());
         }
     }
     host.unmap();
@@ -86,7 +87,7 @@ fn main() -> anyhow::Result<()> {
         enc.copy_buffer_to_buffer(&host, 0, &vram, 0, bytes);
         let t = Instant::now();
         q.submit([enc.finish()]);
-        dev.poll(wgpu::Maintain::Wait);
+        let _ = dev.poll(wgpu::PollType::wait_indefinitely());
         eprintln!("host->vram copy {:.1} GB/s", bytes as f64 / t.elapsed().as_secs_f64() / 1e9);
     }
     let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -147,7 +148,7 @@ fn main() -> anyhow::Result<()> {
             }
             let t = Instant::now();
             q.submit([enc.finish()]);
-            dev.poll(wgpu::Maintain::Wait);
+            let _ = dev.poll(wgpu::PollType::wait_indefinitely());
             best = best.min(t.elapsed().as_secs_f64());
         }
         let total = n_wg as f64 * chunk_words4 as f64 * 16.0;

@@ -1980,8 +1980,8 @@ impl MoePipelines {
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(layout)],
+                immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
@@ -2115,8 +2115,8 @@ impl MoePipelines {
             });
             let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(&label),
-                bind_group_layouts: &[&self.layout_ro3_rw],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&self.layout_ro3_rw)],
+                immediate_size: 0,
             });
             self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(&label),
@@ -2272,9 +2272,12 @@ mod tests {
         for (name, src) in shaders {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
         }
         let mut generated = vec![
             ("MUL_MAT_ID_IQ3_S".to_string(), mul_mat_id_iq3_s_wgsl()),
@@ -2286,9 +2289,12 @@ mod tests {
         for (name, src) in &generated {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
         }
     }
 
@@ -2456,7 +2462,7 @@ mod iq_moe_gpu_tests {
         stg.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv().unwrap().unwrap();
         let gpu: Vec<f32> = bytemuck::cast_slice(&stg.slice(..).get_mapped_range()).to_vec();
         stg.unmap();
@@ -2655,7 +2661,7 @@ mod iq_moe_gpu_tests {
                         }
                     }
                     queue.submit(Some(enc.finish()));
-                    device.poll(wgpu::Maintain::Wait);
+                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
                 };
                 run(4);
                 let t = std::time::Instant::now();

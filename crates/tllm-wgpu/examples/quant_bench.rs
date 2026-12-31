@@ -55,7 +55,7 @@ fn main() -> anyhow::Result<()> {
     let tree = WgpuComputePipelines::compile_with(&device, false);
     let sg = has_sg.then(|| WgpuComputePipelines::compile_with(&device, true));
     let target_bytes: u64 = 64 << 20;
-    let max_bind = limits.max_storage_buffer_binding_size as u64;
+    let max_bind = limits.max_storage_buffer_binding_size;
     println!(
         "n_in={n_in} gemm_rows={rows} reps={reps} subgroup={has_sg} matrix ~{} MiB x 8 rotated",
         target_bytes >> 20

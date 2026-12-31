@@ -71,7 +71,7 @@ impl HostBank {
             let mut m = buf.slice(..).get_mapped_range_mut();
             for e in 0..n_experts {
                 let src = &full[e * exp_bytes..(e + 1) * exp_bytes];
-                let dst = &mut m[e * bank.exp_stride_bytes..(e + 1) * bank.exp_stride_bytes];
+                let mut dst = m.slice(e * bank.exp_stride_bytes..(e + 1) * bank.exp_stride_bytes);
                 dst.copy_from_slice(&bank.pack_expert(e, src));
             }
         }
@@ -190,8 +190,8 @@ impl TierPipes {
         });
         let pll = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("tier-translate"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let translate = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("tier-translate"),
@@ -373,8 +373,11 @@ mod tests {
     #[test]
     fn translate_kernel_validates() {
         let module = naga::front::wgsl::parse_str(TIER_TRANSLATE_WGSL).expect("parse");
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-            .validate(&module)
-            .expect("validate");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        )
+        .validate(&module)
+        .expect("validate");
     }
 }

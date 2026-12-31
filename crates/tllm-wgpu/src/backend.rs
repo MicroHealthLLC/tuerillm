@@ -325,7 +325,7 @@ impl ComputeAccel for WgpuAccel {
         staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv().context("wgpu map closed")?.context("exp_mm map failed")?;
         let out: Vec<f32> = bytemuck::cast_slice(&staging.slice(..).get_mapped_range()).to_vec();
         staging.unmap();
@@ -426,7 +426,7 @@ impl ComputeAccel for WgpuAccel {
         staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv().context("wgpu map closed")?.context("mm_multi map failed")?;
         {
             let mapped = staging.slice(..).get_mapped_range();
@@ -614,7 +614,7 @@ impl ComputeAccel for WgpuAccel {
         staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv().context("wgpu map closed")?.context("situ_moe map failed")?;
         {
             let mapped = staging.slice(..).get_mapped_range();
@@ -819,7 +819,7 @@ impl ComputeAccel for WgpuAccel {
         staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv().context("wgpu map closed")?.context("moe_batch map failed")?;
         {
             let mapped = staging.slice(..).get_mapped_range();
@@ -1240,7 +1240,7 @@ impl WgpuBackend {
         // Cap VRAM budget to the adapter's estimated VRAM when caller passes an oversized budget,
         // and cap single buffer uploads to the live device's `min(max_buffer_size, max_storage_buffer_binding_size)`.
         let dev_limits = device.limits();
-        let max_single_buf = dev_limits.max_buffer_size.min(dev_limits.max_storage_buffer_binding_size as u64);
+        let max_single_buf = dev_limits.max_buffer_size.min(dev_limits.max_storage_buffer_binding_size);
         let effective_budget = TieredBudget {
             // The caller's budget comes from the OS-detected VRAM (nvidia-smi, sysfs, Apple's
             // working-set formula); the adapter's own estimate only caps it when it is a real size.

@@ -69,7 +69,7 @@ impl Dev {
         enc.copy_buffer_to_buffer(b, 0, &st, 0, (floats * 4) as u64);
         self.queue.submit(Some(enc.finish()));
         st.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::Maintain::Wait);
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         let v: Vec<f32> = bytemuck::cast_slice(&st.slice(..).get_mapped_range()).to_vec();
         v
     }
@@ -81,8 +81,8 @@ impl Dev {
         });
         let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(layout)],
+            immediate_size: 0,
         });
         self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: None,
@@ -117,7 +117,7 @@ fn time_dispatches(
         let cb = enc.finish();
         let t = Instant::now();
         dev.queue.submit(Some(cb));
-        dev.device.poll(wgpu::Maintain::Wait);
+        let _ = dev.device.poll(wgpu::PollType::wait_indefinitely());
         best = best.min(t.elapsed().as_secs_f64() * 1e6 / n as f64);
     }
     best
