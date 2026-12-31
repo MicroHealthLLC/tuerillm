@@ -1354,6 +1354,7 @@ pub(crate) fn base_kernel_names(pl: &crate::shaders::WgpuComputePipelines, out: 
         add(&pl.attn_prefill, "attn/prefill".into());
         add(&pl.moe.route, "moe/route".into());
         add(&pl.moe.pack_jobs, "moe/pack_jobs".into());
+        add(&pl.moe.tile_jobs, "moe/tile_jobs".into());
         add(&pl.moe.combine, "moe/combine".into());
         for ty in [
             T::F32,
@@ -1389,6 +1390,9 @@ pub(crate) fn base_kernel_names(pl: &crate::shaders::WgpuComputePipelines, out: 
             }
             if let Some(p) = pl.moe.mul_mat_id_pipeline_for(ty, 3072) {
                 add(p, format!("moe/mul_mat_id_{ty:?}"));
+            }
+            if let Some(p) = pl.moe.tiled_pipeline(ty, 3072) {
+                add(p, format!("moe/tile_{ty:?}"));
             }
         }
         add(&pl.matvec_bf16_4r, "matvec/BF16".into());
@@ -2647,6 +2651,42 @@ impl GpuDecoder {
                 )
             };
 
+            // Expert-sorted tiled GEMM (`tile_gemm`): the tile count is read from `moe_args` at byte `indirect`;
+            // `x_div` maps a slot to its activation row (`top_k` for gate/up, 1 for down).
+            let tiled_mul_mat_id = |r: &mut Rec,
+                                    bank_name: &str,
+                                    x: &wgpu::Buffer,
+                                    jobs: &wgpu::Buffer,
+                                    out: &wgpu::Buffer,
+                                    x_div: usize,
+                                    n_slots: usize,
+                                    n_exp: usize,
+                                    indirect: u64|
+             -> Result<()> {
+                let bank = accel.expert_banks.get(bank_name).context("resident expert bank missing")?;
+                let pipe = pl.moe.tiled_pipeline(bank.ty, bank.n_in).context("no tiled mul_mat_id pipeline")?;
+                let (gx, _) = pl.moe.tile_groups(bank.n_out, max_wg);
+                let prm = MulMatIdParams {
+                    n_in: bank.n_in as u32,
+                    n_out: bank.n_out as u32,
+                    n_groups: 0,
+                    out_tile_x: gx,
+                    exp_stride_bytes: bank.exp_stride_bytes as u32,
+                    w_off: bank.chunks[0].w_off(),
+                    _p2: x_div as u32,
+                    _p3: (crate::tile_gemm::max_tiles(n_slots, n_exp, pl.moe.tile_bm()) * crate::tile_gemm::TILE_REC)
+                        as u32,
+                };
+                r.dispatch_indirect(
+                    pipe,
+                    &pl.layout_ro3_rw,
+                    &[x, &bank.chunks[0], jobs, out],
+                    bytemuck::bytes_of(&prm),
+                    &s.moe_args,
+                    indirect,
+                )
+            };
+
             // `mul_mat_id` with the group count optionally read from `moe_args` at byte `indirect` (expert-grouped jobs).
             let nemh_mul_mat_id = |r: &mut Rec,
                                    bank_name: &str,
@@ -3579,7 +3619,64 @@ impl GpuDecoder {
                                     *top_k,
                                 );
                             }
-                            if hot != 0 {
+                            // Prefill batches: sort the slots by expert and run the tiled expert GEMM.
+                            let tiled = hot != 0
+                                && !gate_exps.is_empty()
+                                && m >= crate::tile_gemm::TILE_MIN_TOKENS
+                                && std::env::var_os("TLLM_WGPU_NO_MOE_TILE").is_none()
+                                && [gate_exps, up_exps, down_exps].iter().all(|n| {
+                                    accel
+                                        .expert_banks
+                                        .get(*n)
+                                        .is_some_and(|b| pl.moe.tiled_pipeline(b.ty, b.n_in).is_some())
+                                })
+                                && crate::tile_gemm::tile_jobs_words(n_slots, *n_experts, pl.moe.tile_bm())
+                                    <= n_slots * MOE_JOB_STRIDE;
+                            if tiled {
+                                let gb = accel.expert_banks.get(gate_exps).context("resident expert bank missing")?;
+                                let db = accel.expert_banks.get(down_exps).context("resident expert bank missing")?;
+                                let (gx_gu, gy_gu) = pl.moe.tile_groups(gb.n_out, max_wg);
+                                let (gx_dn, gy_dn) = pl.moe.tile_groups(db.n_out, max_wg);
+                                let bm = pl.moe.tile_bm();
+                                let mt = crate::tile_gemm::max_tiles(n_slots, *n_experts, bm) as u32;
+                                let tj = [n_slots as u32, *n_experts as u32, bm, mt, gx_gu, gy_gu, gx_dn, gy_dn];
+                                r.dispatch(
+                                    &pl.moe.tile_jobs,
+                                    &pl.moe.layout_tile_jobs,
+                                    &[&s.moe_route, &s.moe_jobs, &s.moe_args],
+                                    bytemuck::bytes_of(&tj),
+                                    (1, 1, 1),
+                                )?;
+                                let act_len = n_slots * *expert_inter;
+                                let ne = *n_experts;
+                                tiled_mul_mat_id(r, gate_exps, &s.xn, &s.moe_jobs, &s.moe_fg, *top_k, n_slots, ne, 0)?;
+                                tiled_mul_mat_id(r, up_exps, &s.xn, &s.moe_jobs, &s.moe_fu, *top_k, n_slots, ne, 0)?;
+                                let g = r.elem_groups(act_len);
+                                let aprm = ElemParams { len: act_len as u32, wg_x: g.0, _p1: 0, _p2: 0 };
+                                r.dispatch(
+                                    pipe,
+                                    &pl.layout_ro_ro_rw,
+                                    &[&s.moe_fg, &s.moe_fu, &s.moe_fm],
+                                    bytemuck::bytes_of(&aprm),
+                                    (g.0, g.1, 1),
+                                )?;
+                                tiled_mul_mat_id(r, down_exps, &s.moe_fm, &s.moe_jobs, &s.moe_fd, 1, n_slots, ne, 16)?;
+                                let comb_len = m * hidden;
+                                let cg = r.elem_groups(comb_len);
+                                let cprm = MoeCombineParams {
+                                    n_tokens: m as u32,
+                                    hidden: hidden as u32,
+                                    top_k: *top_k as u32,
+                                    wg_x: cg.0,
+                                };
+                                r.dispatch(
+                                    &pl.moe.combine,
+                                    &pl.layout_ro_ro_rw,
+                                    &[&s.moe_fd, &s.moe_route, &s.fo],
+                                    bytemuck::bytes_of(&cprm),
+                                    (cg.0, cg.1, 1),
+                                )?;
+                            } else if hot != 0 {
                                 // 3. Pack gate/up job table on GPU & run single-dispatch MUL_MAT_ID for gate + up
                                 let pj0 =
                                     MoePackJobsParams { n_tokens: m as u32, top_k: *top_k as u32, mode: 0, _p: 0 };
