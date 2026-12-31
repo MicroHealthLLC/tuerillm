@@ -1099,7 +1099,17 @@ pub(crate) fn upload_weight(s: &Arc<CudaStream>, raw: &Raw2D<'_>, keep_native: b
         let (ty, bytes): (GgmlType, Cow<[u8]>) = if raw.ty.has_gpu_kernel() {
             (raw.ty, Cow::Borrowed(&raw.bytes))
         } else {
-            // No GPU kernel for this type and a width Q8_0 cannot take: expand to F32.
+            if raw.n_in.is_multiple_of(32) {
+                // No GPU kernel for this type: Q8_0 (never F32/BF16) keeps VRAM at ~8.5 bits/weight.
+                let q = crate::quant::requant_to_q8_0(raw.ty, &raw.bytes, raw.n_in, raw.n_out)?;
+                return Ok(QuantWeight {
+                    bytes: upload_bytes(s, &q)?,
+                    ty: GgmlType::Q8_0,
+                    n_in: raw.n_in,
+                    n_out: raw.n_out,
+                });
+            }
+            // No GPU kernel and a width Q8_0 cannot take: expand to F32.
             let mut f = vec![0.0f32; raw.n_in * raw.n_out];
             let rb = raw.ty.bytes_for(raw.n_in as u64);
             for r in 0..raw.n_out {

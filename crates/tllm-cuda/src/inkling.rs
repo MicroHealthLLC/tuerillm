@@ -1279,19 +1279,7 @@ struct AttnDims {
 // Weights
 // ---------------------------------------------------------------------------------------------
 
-/// Re-quantize `n_out` rows of `n_in` weights of a type without a GPU kernel to `Q8_0`.
-pub fn requant_to_q8_0(ty: GgmlType, raw: &[u8], n_in: usize, n_out: usize) -> Result<Vec<u8>> {
-    ensure!(n_in.is_multiple_of(32), "cannot re-quantize {ty:?} with n_in {n_in} (not a multiple of 32)");
-    let row_src = ty.bytes_for(n_in as u64);
-    ensure!(raw.len() >= row_src * n_out, "short tensor data for {ty:?} [{n_in}, {n_out}]");
-    let mut row = vec![0.0f32; n_in];
-    let mut packed = Vec::with_capacity(GgmlType::Q8_0.bytes_for((n_in * n_out) as u64));
-    for r in 0..n_out {
-        ops::dequant_gguf_row(ty, &raw[r * row_src..(r + 1) * row_src], &mut row)?;
-        ops::quantize_q8_0(&row, &mut packed);
-    }
-    Ok(packed)
-}
+pub use crate::quant::requant_to_q8_0;
 
 fn qw_from_raw(ty: GgmlType, raw: &[u8], n_in: usize, n_out: usize, s: &Arc<CudaStream>) -> Result<QuantWeight> {
     if ty.has_gpu_kernel() {
