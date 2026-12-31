@@ -1365,6 +1365,11 @@ fn runtime_from(
     // honor `block_table` through `PagedKvPool`, so automatic prefix caching works end-to-end!
     // Only recurrent-state `NemoChonk` / `Inkling2` (causal-conv state; and single-GPU contiguous `MuseGlimmer` fallback) disable it.
     let single_gpu_glimmer = spec.arch == tllm_core::arch::Arch::MuseGlimmer && c.engine.parallel == "dp1";
+    // Qwen3-MoE GGUFs run on the per-sequence contiguous-KV hybrid backend (`tllm-cuda::qwen35`), which cannot adopt
+    // shared prefix blocks.
+    let contiguous_kv_qwen3moe = spec.arch == tllm_core::arch::Arch::Qwen
+        && g.architecture() == Some("qwen3moe")
+        && std::env::var_os("TLLM_QWEN3MOE_UNIVERSAL").is_none();
     let prefix_cache = allow_prefix_cache
         && c.engine.prefix_cache
         && !matches!(
@@ -1374,8 +1379,11 @@ fn runtime_from(
                 | tllm_core::arch::Arch::NemotronH
                 | tllm_core::arch::Arch::Dory2
                 | tllm_core::arch::Arch::Qwen4
+                | tllm_core::arch::Arch::Qwen35
+                | tllm_core::arch::Arch::Lfm2
         )
-        && !single_gpu_glimmer;
+        && !single_gpu_glimmer
+        && !contiguous_kv_qwen3moe;
     let spec_mode_str = if m.draft.eq_ignore_ascii_case("off") || m.draft.eq_ignore_ascii_case("none") {
         "off".to_string()
     } else if !m.speculative.is_empty() {

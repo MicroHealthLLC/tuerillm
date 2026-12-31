@@ -396,6 +396,12 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
             )?;
             Ok(Box::new(be))
         }
+        Arch::Qwen35 | Arch::Lfm2 => load_q35_family(&req, ordinal, cc),
+        Arch::Qwen
+            if req.gguf.architecture() == Some("qwen3moe") && std::env::var_os("TLLM_QWEN3MOE_UNIVERSAL").is_none() =>
+        {
+            load_q35_family(&req, ordinal, cc)
+        }
         a if a.uses_universal_backend() => {
             let cfg = crate::universal::UniversalConfig::from_gguf(req.gguf)?;
             let be = crate::universal::UniversalBackend::load(
@@ -416,4 +422,29 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
         }
         _ => bail!("{}: no backend constructor for {:?}", req.spec.name, req.spec.arch),
     }
+}
+
+/// The hybrid / plain-attention MoE backend (`qwen35.rs`): Qwen3.5/3.6, LFM2 and Qwen3-MoE GGUFs.
+fn load_q35_family(req: &LoadRequest<'_>, ordinal: usize, cc: tllm_core::gpu::ComputeCap) -> Result<Box<dyn Backend>> {
+    let cfg = crate::qwen35::Q35Config::from_gguf(req.gguf)?;
+    if req.gpus.len() > 1 {
+        tracing::warn!(
+            "Qwen3.5: tensor parallelism is not implemented; using GPU {ordinal} only ({} GPUs visible)",
+            req.gpus.len()
+        );
+    }
+    let be = crate::qwen35::Qwen35Backend::load(
+        req.path,
+        cfg,
+        crate::qwen35::Q35LoadOpts {
+            ordinal,
+            cc,
+            kv_bytes_budget: req.plan.kv_bytes,
+            kv_cache_dtype: req.kv_cache_dtype.to_string(),
+            kv_block_size: req.kv_block_size,
+            max_context: req.plan.context as usize,
+            max_rows: if req.chunked_prefill_size > 0 { req.chunked_prefill_size } else { 2048 },
+        },
+    )?;
+    Ok(Box::new(be))
 }

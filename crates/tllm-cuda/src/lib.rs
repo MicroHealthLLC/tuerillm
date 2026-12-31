@@ -31,6 +31,7 @@ pub mod paged_kv;
 pub mod pixtral_vision;
 pub mod ptx;
 pub mod quant;
+pub mod qwen35;
 pub mod qwen4;
 pub mod tp;
 pub mod universal;

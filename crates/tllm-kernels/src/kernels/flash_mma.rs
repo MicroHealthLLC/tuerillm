@@ -745,6 +745,7 @@ macro_rules! fa_entry {
 }
 
 // smem = 2·N·HD·2 (K + V f16) + DW·RW·N·64 (split-K partials when DW > 1).
+fa_entry!(flash_prefill_mma_hd64_f32, tllm_fa64_smem, 16384, 64, 1, 8, 32, true);
 fa_entry!(flash_prefill_mma_hd128_f32, tllm_fa128_smem, 32768, 128, 1, 8, 32, true);
 fa_entry!(flash_prefill_mma_hd256_f32, tllm_fa256_smem, 49152, 256, 2, 4, 32, true);
 fa_entry!(flash_prefill_mma_hd512_f32, tllm_fa512_smem, 40960, 512, 4, 2, 16, true);

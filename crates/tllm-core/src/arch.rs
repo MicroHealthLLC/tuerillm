@@ -66,6 +66,12 @@ pub enum Arch {
     /// Tencent Hy4-Flash (`hy_v4_flash`): MLA with sliding-window/indexer layers, hyper-connections, latent MoE and
     /// an n-gram engram PLE table.
     Hy4,
+    /// Alibaba Qwen3.5 / 3.6 / Next hybrids (`qwen35`, `qwen35moe`, `qwen3next`; also Ornith-1.5): 3:1 Gated-DeltaNet :
+    /// gated full-attention layers, softmax-routed MoE with a gated shared expert (or dense FFN for `qwen35`).
+    Qwen35,
+    /// Liquid LFM2 / LFM2.5 (`lfm2`, `lfm2moe`): gated short-convolution layers interleaved with GQA attention
+    /// layers; dense FFN in the leading blocks and sigmoid-routed MoE after them.
+    Lfm2,
     /// Omni multimodal models (`qwen2_5_omni`, `qwen2_audio`, `minicpmo`, `ultravox`, `phi4mm`, `glm4voice`).
     Omni,
     /// Encoder BERT family (`bert`, `roberta`, `xlm-roberta`, `modernbert`, `deberta`, `nomic-bert`, `bge`, `jina-bert`):
@@ -110,6 +116,8 @@ impl Arch {
             "bailingmoe3" => Arch::Ling,
             "glm5-next" | "glm5_next" => Arch::Glm5,
             "hy_v4_flash" | "hy-v4-flash" => Arch::Hy4,
+            "qwen35" | "qwen35moe" | "qwen3next" => Arch::Qwen35,
+            "lfm2" | "lfm2moe" => Arch::Lfm2,
             "qwen2_5_omni" | "qwen2_audio" | "qwen2-omni" | "minicpmo" | "minicpm-o" | "ultravox" | "phi4mm"
             | "phi4_multimodal" | "glm4voice" => Arch::Omni,
             "bert" | "nomic-bert" | "nomic-bert-moe" | "jina-bert-v2" | "jina-bert-v3" | "bge" | "bge-m3"
@@ -148,6 +156,8 @@ impl Arch {
             Arch::Ling => "bailingmoe3",
             Arch::Glm5 => "glm5-next",
             Arch::Hy4 => "hy_v4_flash",
+            Arch::Qwen35 => "qwen35",
+            Arch::Lfm2 => "lfm2",
             Arch::Omni => "omni",
             Arch::GgufEmbed => "bert",
             Arch::Whisper => "whisper",
@@ -406,6 +416,16 @@ impl ModelSpec {
             let dv = ssm_inner.checked_div(ssm_heads).unwrap_or(0);
             ssm_heads * dk * dv * 4 + (conv - 1) * (m * ssm_inner + (m + 1) * ssm_groups * ssm_state) * 4
         };
+        // Gated DeltaNet (Qwen3.5 family): f32 `[n_v, dk, dv]` state plus the f32 conv window
+        // `[d_conv-1, 2 * n_k * dk + n_v * dv]`.
+        let qwen35_interval = u("full_attention_interval").unwrap_or(4).max(1) as usize;
+        let qwen35_state = {
+            let n_k = u("ssm.group_count").unwrap_or(0);
+            let conv_dim = 2 * n_k * ssm_state + ssm_inner;
+            ssm_heads * ssm_state * head_v * 4 + (conv - 1) * conv_dim * 4
+        };
+        // LFM2 gated short conv: f32 history `[l_cache-1, hidden]`.
+        let lfm2_state = u("shortconv.l_cache").unwrap_or(3).saturating_sub(1) * hidden as u64 * 4;
         let mut layers = Vec::with_capacity(n_layers);
         if let Some(virt) = &dory_virtual {
             let (ni, nr) =
@@ -443,7 +463,15 @@ impl ModelSpec {
             // Nemotron-H: one block per layer. `head_count_kv == 0` marks a non-attention block: a Mamba-2
             // SSM (`feed_forward_length == 0`, fixed state) or an FFN/MoE block (no state, no KV).
             let nemotron_h = arch == Arch::NemotronH;
-            let mixer = if nemotron_h && kv_heads[i] == 0 {
+            // Qwen3.5 / 3.6 / Next: every `full_attention_interval`-th layer is full attention, the rest Gated DeltaNet.
+            let qwen35_linear = arch == Arch::Qwen35 && (i + 1) % qwen35_interval != 0;
+            // LFM2: `head_count_kv == 0` marks a gated short-conv layer.
+            let lfm2_conv = arch == Arch::Lfm2 && kv_heads[i] == 0;
+            let mixer = if qwen35_linear {
+                Mixer::Linear { state_bytes: qwen35_state }
+            } else if lfm2_conv {
+                Mixer::Linear { state_bytes: lfm2_state }
+            } else if nemotron_h && kv_heads[i] == 0 {
                 Mixer::Linear { state_bytes: if ff[i] == 0 { mamba_state } else { 0 } }
             } else if arch == Arch::NemoChonk && kv_heads[i] == 0 {
                 Mixer::Linear { state_bytes: linear_state }
@@ -970,5 +998,83 @@ mod tests {
             assert!(spec.supported());
             assert!(spec.below_quality_floor.is_empty());
         }
+    }
+
+    fn spec_from(b: Builder) -> ModelSpec {
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
+        let dir =
+            std::env::temp_dir().join(format!("tllm-hyb-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("h.gguf");
+        std::fs::write(&p, b.build()).unwrap();
+        ModelSpec::from_gguf(&Gguf::open(&p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn qwen35_family_maps_and_has_hybrid_layers() {
+        for n in ["qwen35", "qwen35moe", "qwen3next"] {
+            assert_eq!(Arch::from_name(n), Arch::Qwen35);
+        }
+        assert!(!Arch::Qwen35.uses_universal_backend());
+        let a = "qwen35moe";
+        let s = spec_from(
+            Builder::new()
+                .kv("general.architecture", Value::String(a.into()))
+                .kv(&format!("{a}.block_count"), Value::U32(8))
+                .kv(&format!("{a}.embedding_length"), Value::U32(2048))
+                .kv(&format!("{a}.attention.head_count"), Value::U32(16))
+                .kv(&format!("{a}.attention.head_count_kv"), Value::U32(2))
+                .kv(&format!("{a}.attention.key_length"), Value::U32(256))
+                .kv(&format!("{a}.full_attention_interval"), Value::U32(4))
+                .kv(&format!("{a}.expert_feed_forward_length"), Value::U32(512))
+                .kv(&format!("{a}.expert_count"), Value::U32(256))
+                .kv(&format!("{a}.expert_used_count"), Value::U32(8))
+                .kv(&format!("{a}.ssm.conv_kernel"), Value::U32(4))
+                .kv(&format!("{a}.ssm.state_size"), Value::U32(128))
+                .kv(&format!("{a}.ssm.group_count"), Value::U32(16))
+                .kv(&format!("{a}.ssm.time_step_rank"), Value::U32(32))
+                .kv(&format!("{a}.ssm.inner_size"), Value::U32(4096))
+                .kv(&format!("{a}.vocab_size"), Value::U32(16))
+                .tensor("token_embd.weight", &[64, 16], GgmlType::BF16, vec![0; 64 * 16 * 2]),
+        );
+        assert_eq!(s.arch, Arch::Qwen35);
+        assert_eq!(s.n_attention_layers(), 2);
+        assert!(s.supported());
+        for (i, l) in s.layers.iter().enumerate() {
+            assert_eq!(l.ffn, Ffn::Moe);
+            assert_eq!(matches!(l.mixer, Mixer::Attention { .. }), (i + 1) % 4 == 0, "layer {i}");
+        }
+        // 32 value heads x 128 x 128 f32 + (4-1) x (2*16*128 + 4096) f32 conv window.
+        let want = 32 * 128 * 128 * 4 + 3 * (2 * 16 * 128 + 4096) * 4;
+        assert!(matches!(s.layers[0].mixer, Mixer::Linear { state_bytes } if state_bytes == want));
+        // Only the 2 attention layers hold KV: 2 layers x K+V x 2 heads x 256 x 2 B.
+        assert_eq!(s.kv_bytes_per_token(2), 2 * 2 * 2 * 256 * 2);
+    }
+
+    #[test]
+    fn lfm2_family_maps_and_conv_layers_are_linear() {
+        assert_eq!(Arch::from_name("lfm2moe"), Arch::Lfm2);
+        assert_eq!(Arch::from_name("lfm2"), Arch::Lfm2);
+        let a = "lfm2moe";
+        let arr = |v: Vec<u32>| Value::Array(v.into_iter().map(Value::U32).collect());
+        let s = spec_from(
+            Builder::new()
+                .kv("general.architecture", Value::String(a.into()))
+                .kv(&format!("{a}.block_count"), Value::U32(4))
+                .kv(&format!("{a}.embedding_length"), Value::U32(2048))
+                .kv(&format!("{a}.attention.head_count"), arr(vec![32, 32, 32, 32]))
+                .kv(&format!("{a}.attention.head_count_kv"), arr(vec![0, 0, 8, 0]))
+                .kv(&format!("{a}.feed_forward_length"), Value::U32(7168))
+                .kv(&format!("{a}.expert_feed_forward_length"), Value::U32(1792))
+                .kv(&format!("{a}.expert_count"), Value::U32(32))
+                .kv(&format!("{a}.expert_used_count"), Value::U32(4))
+                .kv(&format!("{a}.shortconv.l_cache"), Value::U32(3))
+                .kv(&format!("{a}.vocab_size"), Value::U32(16))
+                .tensor("token_embd.weight", &[64, 16], GgmlType::BF16, vec![0; 64 * 16 * 2]),
+        );
+        assert_eq!(s.arch, Arch::Lfm2);
+        assert_eq!(s.n_attention_layers(), 1);
+        assert!(matches!(s.layers[0].mixer, Mixer::Linear { state_bytes } if state_bytes == 2 * 2048 * 4));
+        assert!(matches!(s.layers[2].mixer, Mixer::Attention { kv_heads: 8, .. }));
     }
 }
