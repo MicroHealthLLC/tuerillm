@@ -752,3 +752,105 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     }
 }
 "#;
+
+/// Parallel MoE router (`<= 256` experts, `top_k <= 16`): one 256-thread workgroup per token. Softmax / sigmoid and the
+/// top-k selection (k rounds of a tree arg-max, ties to the lower index like the serial reference) run across the
+/// workgroup instead of on thread 0, and the same pass writes the two `mul_mat_id` job tables and the `hist` row.
+/// Bindings match `ink_route_fused_wgsl` (binding 2, the unused bias, is simply not declared).
+pub const Q4_ROUTE_WGSL: &str = r#"
+struct Params {
+    n_tokens: u32,
+    n_experts: u32,
+    top_k: u32,
+    use_sigmoid: u32,
+    norm_weights: u32,
+    has_bias: u32,
+    weights_scale: f32,
+    hist_off: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> logits: array<f32>;
+@group(0) @binding(3) var<storage, read_write> route_out: array<u32>;
+@group(0) @binding(4) var<storage, read_write> jobs_gu: array<u32>;
+@group(0) @binding(5) var<storage, read_write> jobs_dn: array<u32>;
+@group(0) @binding(6) var<storage, read_write> hist: array<u32>;
+
+var<workgroup> rk: array<f32, 256>;
+var<workgroup> ri: array<u32, 256>;
+var<workgroup> wsel: array<f32, 16>;
+var<workgroup> isel: array<u32, 16>;
+
+fn reduce_max(tid: u32) {
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (tid < s) {
+            let b = rk[tid + s];
+            if (b > rk[tid] || (b == rk[tid] && ri[tid + s] < ri[tid])) {
+                rk[tid] = b;
+                ri[tid] = ri[tid + s];
+            }
+        }
+        workgroupBarrier();
+    }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let r = wg.x;
+    let tid = lid.x;
+    let n_exp = min(params.n_experts, 256u);
+    let valid = tid < n_exp;
+    var l = -3.0e38;
+    if (valid) { l = logits[r * params.n_experts + tid]; }
+    var p = 0.0;
+    if (params.use_sigmoid != 0u) {
+        if (valid) { p = 1.0 / (1.0 + exp(-l)); }
+    } else {
+        rk[tid] = l;
+        ri[tid] = tid;
+        workgroupBarrier();
+        reduce_max(tid);
+        let gmax = rk[0];
+        workgroupBarrier();
+        var e = 0.0;
+        if (valid) { e = exp(l - gmax); }
+        rk[tid] = e;
+        workgroupBarrier();
+        for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+            if (tid < s) { rk[tid] = rk[tid] + rk[tid + s]; }
+            workgroupBarrier();
+        }
+        p = e / max(rk[0], 1.0e-12);
+        workgroupBarrier();
+    }
+    let top_k = min(params.top_k, min(n_exp, 16u));
+    var taken = false;
+    for (var k: u32 = 0u; k < top_k; k = k + 1u) {
+        rk[tid] = select(-3.0e38, p, valid && !taken);
+        ri[tid] = tid;
+        workgroupBarrier();
+        reduce_max(tid);
+        let best_i = ri[0];
+        let w = rk[0];
+        if (tid == best_i) { taken = true; }
+        if (tid == 0u) { wsel[k] = w; isel[k] = best_i; }
+        workgroupBarrier();
+    }
+    if (tid < top_k) {
+        var w_sum = 0.0;
+        for (var j: u32 = 0u; j < top_k; j = j + 1u) { w_sum = w_sum + wsel[j]; }
+        let norm_inv = select(1.0, 1.0 / max(w_sum, 1.0e-12), params.norm_weights != 0u);
+        let scale = select(1.0, params.weights_scale, params.weights_scale != 0.0);
+        let k = tid;
+        let eid = isel[k];
+        let slot = r * params.top_k + k;
+        route_out[slot * 2u] = eid;
+        route_out[slot * 2u + 1u] = bitcast<u32>(wsel[k] * norm_inv * scale);
+        let jb = slot * 10u;
+        jobs_gu[jb] = eid; jobs_gu[jb + 1u] = 1u; jobs_gu[jb + 2u] = r;
+        jobs_dn[jb] = eid; jobs_dn[jb + 1u] = 1u; jobs_dn[jb + 2u] = slot;
+        for (var z: u32 = 3u; z < 10u; z = z + 1u) { jobs_gu[jb + z] = 0u; jobs_dn[jb + z] = 0u; }
+        jobs_gu[jb + 6u] = slot; jobs_dn[jb + 6u] = slot;
+        if (r + 1u == params.n_tokens) { hist[params.hist_off + k] = eid; }
+    }
+}
+"#;
