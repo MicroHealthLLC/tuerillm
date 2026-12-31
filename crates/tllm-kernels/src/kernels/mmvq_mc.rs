@@ -447,33 +447,3 @@ mmvqm_entries! {
     MIQ4XS => [mmvqm_iq4_xs_m2, mmvqm_iq4_xs_m4, mmvqm_iq4_xs_m8, mmvqm_iq4_xs_m16],
     MQ5K => [mmvqm_q5_k_m2, mmvqm_q5_k_m4, mmvqm_q5_k_m8, mmvqm_q5_k_m16],
 }
-
-/// `Q5_K` also exposes the `mmvq_*` dense names the host table expects (`m1/m2/m4/m8` + MoE `ids`).
-macro_rules! q5k_dense {
-    ($($n:ident => $m:expr),*) => {$(
-        #[no_mangle]
-        pub unsafe extern "ptx-kernel" fn $n(y: *mut f32, w: *const u8, act: *const u8, m: u32, n_in: u32, n_out: u32) {
-            mmvqm::<MQ5K, $m>(y, w, act, m, n_in, n_out)
-        }
-    )*};
-}
-q5k_dense!(mmvq_q5_k_m1 => 1, mmvq_q5_k_m2 => 2, mmvq_q5_k_m4 => 4, mmvq_q5_k_m8 => 8);
-
-#[no_mangle]
-pub unsafe extern "ptx-kernel" fn mmvq_ids_q5_k(
-    y: *mut f32,
-    w: *const u8,
-    act: *const u8,
-    ids: *const u32,
-    act_rows: *const u32,
-    expert_stride: u64,
-    n_in: u32,
-    n_out: u32,
-) {
-    let p = _block_idx_y() as usize;
-    let e = *ids.add(p) as u64;
-    let ar = *act_rows.add(p) as usize;
-    let a = act.add(ar * (n_in as usize / 32) * 40);
-    let wq = w.add((e * expert_stride) as usize);
-    mmvqm::<MQ5K, 1>(y.add(p * n_out as usize), wq, a, 1, n_in, n_out)
-}
