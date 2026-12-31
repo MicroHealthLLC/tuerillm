@@ -58,6 +58,14 @@ pub struct Q35Config {
     /// The GGUF fuses `ssm_beta` / `ssm_alpha` into one per-key-head `ssm_ba` tensor (Qwen3-Next).
     pub fused_ba: bool,
     pub max_context: usize,
+    /// LFM2 (`lfm2` / `lfm2moe`): `recurrent` layers are gated short convs, attention is ungated with `head_dim` 64
+    /// (not 256), the FFN is dense for the first `n_dense_lead` layers and a sigmoid-routed MoE after (no shared expert).
+    pub lfm2: bool,
+    pub l_cache: usize,
+    pub n_ff_dense: usize,
+    pub n_dense_lead: usize,
+    pub route_norm: bool,
+    pub route_scale: f32,
 }
 
 /// Layers `i` with `(i + 1) % interval == 0` are full attention, the rest Gated DeltaNet.
@@ -66,8 +74,73 @@ pub fn recurrent_layers(n_layers: usize, interval: usize) -> Vec<bool> {
 }
 
 impl Q35Config {
+    fn from_gguf_lfm2(g: &Gguf) -> Result<Self> {
+        let arch = g.architecture().unwrap_or("");
+        let u = |k: &str| g.arch_key(k).and_then(Value::as_u64);
+        let need = |k: &str| u(k).with_context(|| format!("missing {arch}.{k}"));
+        let n_layers = need("block_count")? as usize;
+        let hidden = need("embedding_length")? as usize;
+        let n_heads = need("attention.head_count")? as usize;
+        let kv: Vec<u64> = match g.arch_key("attention.head_count_kv") {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).collect(),
+            Some(v) => vec![v.as_u64().unwrap_or(0); n_layers],
+            None => bail!("missing {arch}.attention.head_count_kv"),
+        };
+        ensure!(kv.len() == n_layers, "head_count_kv has {} entries for {n_layers} layers", kv.len());
+        let n_kv = kv.iter().copied().find(|&x| x > 0).unwrap_or(0) as usize;
+        let head_dim = u("attention.key_length").map(|v| v as usize).unwrap_or(hidden / n_heads.max(1));
+        let n_experts = u("expert_count").unwrap_or(0) as usize;
+        let cfg = Self {
+            hidden,
+            n_layers,
+            vocab: g.tensor("token_embd.weight").map(|t| t.dims[1] as usize).context("no token_embd")?,
+            eps: g.arch_key("attention.layer_norm_rms_epsilon").and_then(Value::as_f64).unwrap_or(1e-5) as f32,
+            n_heads,
+            n_kv,
+            head_dim,
+            rot: u("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
+            rope_theta: g.arch_key("rope.freq_base").and_then(Value::as_f64).unwrap_or(1e6),
+            n_experts,
+            top_k: u("expert_used_count").unwrap_or(0) as usize,
+            n_ff_exp: u("expert_feed_forward_length").unwrap_or(0) as usize,
+            n_ff_shared: 0,
+            gdn_k_heads: 0,
+            gdn_v_heads: 0,
+            gdn_dim: 0,
+            conv_k: 0,
+            recurrent: kv.iter().map(|&x| x == 0).collect(),
+            blocked_heads: false,
+            fused_ba: false,
+            max_context: u("context_length").unwrap_or(128000) as usize,
+            lfm2: true,
+            l_cache: need("shortconv.l_cache")? as usize,
+            n_ff_dense: need("feed_forward_length")? as usize,
+            n_dense_lead: if n_experts > 0 { u("leading_dense_block_count").unwrap_or(0) as usize } else { n_layers },
+            route_norm: true,
+            route_scale: g.arch_key("expert_weights_scale").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+        };
+        ensure!(cfg.n_kv > 0 && cfg.n_heads.is_multiple_of(cfg.n_kv), "bad attention head counts");
+        ensure!(cfg.head_dim == 64 && cfg.rot <= cfg.head_dim, "unsupported LFM2 head dim {}", cfg.head_dim);
+        ensure!(cfg.l_cache >= 2, "unsupported short-conv length {}", cfg.l_cache);
+        ensure!(cfg.hidden.is_multiple_of(256) && cfg.n_ff_dense.is_multiple_of(32), "unsupported LFM2 dims");
+        if cfg.n_experts > 0 {
+            ensure!(
+                cfg.top_k <= 16 && cfg.n_experts <= 256 && cfg.n_ff_exp.is_multiple_of(32),
+                "unsupported LFM2 MoE dims"
+            );
+            ensure!(
+                u("expert_gating_func").unwrap_or(2) == 2,
+                "LFM2 MoE with softmax gating is not supported (expected sigmoid)"
+            );
+        }
+        Ok(cfg)
+    }
+
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         let arch = g.architecture().unwrap_or("");
+        if matches!(arch, "lfm2" | "lfm2moe") {
+            return Self::from_gguf_lfm2(g);
+        }
         ensure!(matches!(arch, "qwen35moe" | "qwen3next"), "not a Qwen3.5-family MoE GGUF (architecture {arch:?})");
         let u = |k: &str| g.arch_key(k).and_then(Value::as_u64);
         let need = |k: &str| u(k).with_context(|| format!("missing {arch}.{k}"));
@@ -111,6 +184,12 @@ impl Q35Config {
             },
             fused_ba: g.has_tensor("blk.0.ssm_ba.weight"),
             max_context: u("context_length").unwrap_or(262144) as usize,
+            lfm2: false,
+            l_cache: 0,
+            n_ff_dense: 0,
+            n_dense_lead: 0,
+            route_norm: true,
+            route_scale: 0.0,
         };
         ensure!(cfg.head_dim == 256 && cfg.gdn_dim == 128, "unsupported Qwen3.5 head dims");
         ensure!(cfg.n_kv > 0 && cfg.n_heads.is_multiple_of(cfg.n_kv), "bad attention head counts");
@@ -133,6 +212,9 @@ impl Q35Config {
     }
     fn value_dim(&self) -> usize {
         self.gdn_v_heads * self.gdn_dim
+    }
+    fn layer_is_dense(&self, i: usize) -> bool {
+        self.lfm2 && i < self.n_dense_lead
     }
     fn kv_row(&self) -> usize {
         self.n_kv * self.head_dim
@@ -167,6 +249,11 @@ struct Q35Kernels {
     attn_prep: CudaFunction,
     attn: CudaFunction,
     kq_to_q8: CudaFunction,
+    attn_gate: CudaFunction,
+    l2_conv: CudaFunction,
+    l2_conv_state: CudaFunction,
+    l2_attn_prep: CudaFunction,
+    l2_route: CudaFunction,
 }
 
 impl Q35Kernels {
@@ -205,6 +292,11 @@ impl Q35Kernels {
             attn_prep: f("q4_attn_prep_f32")?,
             attn: f("q4_attn_f32")?,
             kq_to_q8: f("q35_kq_to_q8_0")?,
+            attn_gate: f("q35_attn_gate_f32")?,
+            l2_conv: f("l2_shortconv_f32")?,
+            l2_conv_state: f("l2_shortconv_state_f32")?,
+            l2_attn_prep: f("l2_attn_prep_f32")?,
+            l2_route: f("l2_route_f32")?,
         })
     }
 }
@@ -334,34 +426,83 @@ struct AttnW {
     k_norm: CudaSlice<f32>,
 }
 
+struct SharedW {
+    gate: QuantWeight,
+    up: QuantWeight,
+    down: QuantWeight,
+    gate_inp: CudaSlice<f32>,
+}
+
 struct MoeW {
     router: QuantWeight,
     gate: Experts,
     up: Experts,
     down: Experts,
-    sh_gate: QuantWeight,
-    sh_up: QuantWeight,
-    sh_down: QuantWeight,
-    sh_gate_inp: CudaSlice<f32>,
+    shared: Option<SharedW>,
+    /// selection bias of the sigmoid router (LFM2 `exp_probs_b`)
+    bias: Option<CudaSlice<f32>>,
+}
+
+struct DenseW {
+    gate: QuantWeight,
+    up: QuantWeight,
+    down: QuantWeight,
+}
+
+/// LFM2 gated short convolution (`in_proj` -> `[B | C | X]`, depthwise conv over `B * X`, `* C`, `out_proj`).
+struct ConvW {
+    in_proj: QuantWeight,
+    /// `[hidden, l_cache]` (tap `l_cache - 1` is the current token)
+    conv: CudaSlice<f32>,
+    bias: Option<CudaSlice<f32>>,
+    out: QuantWeight,
 }
 
 enum Mixer {
     Gdn(Box<GdnW>),
     Attn(Box<AttnW>),
+    Conv(Box<ConvW>),
+}
+
+enum Ffn {
+    Moe(Box<MoeW>),
+    Dense(Box<DenseW>),
 }
 
 struct Layer {
     attn_norm: CudaSlice<f32>,
     ffn_norm: CudaSlice<f32>,
     mixer: Mixer,
-    moe: MoeW,
+    ffn: Ffn,
 }
 
 fn load_layer(g: &Gguf, s: &Arc<CudaStream>, cfg: &Q35Config, i: usize) -> Result<Layer> {
     let p = format!("blk.{i}");
     let w = |n: &str| load_w(g, s, &format!("{p}.{n}"));
     let v = |n: &str| load_vec(g, s, &format!("{p}.{n}"));
-    let mixer = if cfg.recurrent[i] {
+    let attn_w = || -> Result<Mixer> {
+        Ok(Mixer::Attn(Box::new(AttnW {
+            q: w("attn_q.weight")?,
+            k: w("attn_k.weight")?,
+            v: w("attn_v.weight")?,
+            o: w("attn_output.weight")?,
+            q_norm: v("attn_q_norm.weight")?,
+            k_norm: v("attn_k_norm.weight")?,
+        })))
+    };
+    let mixer = if cfg.lfm2 {
+        if cfg.recurrent[i] {
+            let hb = format!("{p}.shortconv.conv.bias");
+            Mixer::Conv(Box::new(ConvW {
+                in_proj: w("shortconv.in_proj.weight")?,
+                conv: v("shortconv.conv.weight")?,
+                bias: if g.has_tensor(&hb) { Some(load_vec(g, s, &hb)?) } else { None },
+                out: w("shortconv.out_proj.weight")?,
+            }))
+        } else {
+            attn_w()?
+        }
+    } else if cfg.recurrent[i] {
         let (ba, n_in) = gather_ba(g, &p, cfg)?;
         let bytes: Vec<u8> = ba.iter().flat_map(|x| x.to_le_bytes()).collect();
         let dt = if g.has_tensor(&format!("{p}.ssm_dt.bias")) {
@@ -380,26 +521,38 @@ fn load_layer(g: &Gguf, s: &Arc<CudaStream>, cfg: &Q35Config, i: usize) -> Resul
             out: w("ssm_out.weight")?,
         }))
     } else {
-        Mixer::Attn(Box::new(AttnW {
-            q: w("attn_q.weight")?,
-            k: w("attn_k.weight")?,
-            v: w("attn_v.weight")?,
-            o: w("attn_output.weight")?,
-            q_norm: v("attn_q_norm.weight")?,
-            k_norm: v("attn_k_norm.weight")?,
+        attn_w()?
+    };
+    let ffn = if cfg.layer_is_dense(i) {
+        Ffn::Dense(Box::new(DenseW {
+            gate: w("ffn_gate.weight")?,
+            up: w("ffn_up.weight")?,
+            down: w("ffn_down.weight")?,
+        }))
+    } else {
+        let shared = if cfg.n_ff_shared > 0 {
+            Some(SharedW {
+                gate: w("ffn_gate_shexp.weight")?,
+                up: w("ffn_up_shexp.weight")?,
+                down: w("ffn_down_shexp.weight")?,
+                gate_inp: v("ffn_gate_inp_shexp.weight")?,
+            })
+        } else {
+            None
+        };
+        let bn = format!("{p}.exp_probs_b.bias");
+        Ffn::Moe(Box::new(MoeW {
+            router: w("ffn_gate_inp.weight")?,
+            gate: load_experts(g, s, &format!("{p}.ffn_gate_exps.weight"))?,
+            up: load_experts(g, s, &format!("{p}.ffn_up_exps.weight"))?,
+            down: load_experts(g, s, &format!("{p}.ffn_down_exps.weight"))?,
+            shared,
+            bias: if g.has_tensor(&bn) { Some(load_vec(g, s, &bn)?) } else { None },
         }))
     };
-    let moe = MoeW {
-        router: w("ffn_gate_inp.weight")?,
-        gate: load_experts(g, s, &format!("{p}.ffn_gate_exps.weight"))?,
-        up: load_experts(g, s, &format!("{p}.ffn_up_exps.weight"))?,
-        down: load_experts(g, s, &format!("{p}.ffn_down_exps.weight"))?,
-        sh_gate: w("ffn_gate_shexp.weight")?,
-        sh_up: w("ffn_up_shexp.weight")?,
-        sh_down: w("ffn_down_shexp.weight")?,
-        sh_gate_inp: v("ffn_gate_inp_shexp.weight")?,
-    };
-    Ok(Layer { attn_norm: v("attn_norm.weight")?, ffn_norm: v("post_attention_norm.weight")?, mixer, moe })
+    let ffn_norm_name =
+        if g.has_tensor(&format!("{p}.ffn_norm.weight")) { "ffn_norm.weight" } else { "post_attention_norm.weight" };
+    Ok(Layer { attn_norm: v("attn_norm.weight")?, ffn_norm: v(ffn_norm_name)?, mixer, ffn })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -416,14 +569,24 @@ struct PfMoe {
     down: CudaSlice<u64>,
 }
 
+/// Prefill Q8_0 expert copies: one shared scratch set (rebuilt for every chunk) plus, while spare VRAM lasts (keeping
+/// `TLLM_Q35_PF_RESERVE_GB`, default 10, free), a persistent per-layer copy that is converted once.
+#[derive(Default)]
+struct PfCache {
+    shared: Option<PfMoe>,
+    map: std::collections::HashMap<u64, PfMoe>,
+    left: Option<usize>,
+}
+
 struct GdnState {
     s: CudaSlice<f32>,
     conv: CudaSlice<f32>,
 }
 
+/// f16 `[pos, n_kv, head_dim]` K / V caches (bytes; the kernels read them as `u16`)
 struct KvLayer {
-    k: CudaSlice<u16>,
-    v: CudaSlice<u16>,
+    k: CudaSlice<u8>,
+    v: CudaSlice<u8>,
 }
 
 struct SeqState {
@@ -461,6 +624,7 @@ struct Scratch {
     shout: CudaSlice<f32>,
     sgl: CudaSlice<f32>,
     ones: CudaSlice<f32>,
+    tbl0: CudaSlice<u32>,
     cs: CudaSlice<f32>,
     logits: CudaSlice<f32>,
     dpos: CudaSlice<u32>,
@@ -474,6 +638,13 @@ struct Scratch {
     a_v: CudaSlice<u8>,
     a_shm: CudaSlice<u8>,
     a_mid: CudaSlice<u8>,
+    // LFM2: dense FFN activations, the sequence length (decode attention) and the identity block table (16-token blocks)
+    dg: CudaSlice<f32>,
+    du: CudaSlice<f32>,
+    dm: CudaSlice<f32>,
+    a_dm: CudaSlice<u8>,
+    dlen: CudaSlice<u32>,
+    tbl: CudaSlice<u32>,
     /// router last-block counters (one per row, zero between launches)
     counter: CudaSlice<u32>,
 }
@@ -488,7 +659,7 @@ impl Scratch {
             res: f(rows * d)?,
             xn: f(rows * d)?,
             blk: f(rows * d)?,
-            qkv: f(rows * cfg.conv_dim())?,
+            qkv: f(rows * cfg.conv_dim().max(if cfg.lfm2 { 3 * d } else { 0 }))?,
             z: f(rows * cfg.value_dim())?,
             ba: f(rows * 2 * cfg.gdn_v_heads)?,
             conv_out: f(rows * cfg.conv_dim())?,
@@ -496,7 +667,7 @@ impl Scratch {
             kn: f(rows * cfg.gdn_k_heads * 128)?,
             bd: f(rows * 2 * cfg.gdn_v_heads)?,
             y_raw: f(rows * cfg.value_dim())?,
-            yn: f(rows * cfg.value_dim())?,
+            yn: f(rows * cfg.value_dim().max(if cfg.lfm2 { d } else { 0 }))?,
             qfull: f(rows * 2 * nh_hd)?,
             kproj: f(rows * cfg.kv_row())?,
             vproj: f(rows * cfg.kv_row())?,
@@ -512,6 +683,7 @@ impl Scratch {
             shout: f(rows * d)?,
             sgl: f(rows)?,
             ones: s.clone_htod(&vec![1.0f32; rows.max(1)])?,
+            tbl0: s.clone_htod(&[0u32])?,
             cs: f(rows * cfg.rot)?,
             logits: f(cfg.vocab)?,
             dpos: s.alloc_zeros::<u32>(1)?,
@@ -521,9 +693,15 @@ impl Scratch {
             samp_inv_t: f(1)?,
             samp_seed: s.alloc_zeros::<u64>(1)?,
             a_xn: act(rows * d)?,
-            a_v: act(rows * cfg.value_dim().max(nh_hd))?,
+            a_v: act(rows * cfg.value_dim().max(nh_hd).max(if cfg.lfm2 { d } else { 0 }))?,
             a_shm: act(rows * cfg.n_ff_shared)?,
             a_mid: act(rows * cfg.top_k * cfg.n_ff_exp)?,
+            dg: f(rows * cfg.n_ff_dense)?,
+            du: f(rows * cfg.n_ff_dense)?,
+            dm: f(rows * cfg.n_ff_dense)?,
+            a_dm: act(rows * cfg.n_ff_dense)?,
+            dlen: s.alloc_zeros::<u32>(1)?,
+            tbl: s.clone_htod(&(0..(cfg.max_context / 16 + 2) as u32).collect::<Vec<_>>())?,
             counter: s.alloc_zeros::<u32>(rows.max(1))?,
         })
     }
@@ -567,7 +745,7 @@ pub struct Qwen35Backend {
     capturing: std::cell::Cell<bool>,
     graphs_broken: std::cell::Cell<bool>,
     skip: Vec<String>,
-    pf_moe: std::cell::RefCell<Option<PfMoe>>,
+    pf_moe: std::cell::RefCell<PfCache>,
     pf_min: usize,
 }
 
@@ -625,7 +803,11 @@ impl Qwen35Backend {
                 tracing::info!("Qwen3.5: loaded {}/{} layers", i + 1, cfg.n_layers);
             }
         }
-        let out_norm = load_vec(&g, &s, "output_norm.weight")?;
+        let out_norm = load_vec(
+            &g,
+            &s,
+            if g.has_tensor("output_norm.weight") { "output_norm.weight" } else { "token_embd_norm.weight" },
+        )?;
         let lm_head =
             load_w(&g, &s, if g.has_tensor("output.weight") { "output.weight" } else { "token_embd.weight" })?;
         let max_rows = opts.max_rows.clamp(1, 8192);
@@ -659,7 +841,12 @@ impl Qwen35Backend {
         let c = &self.cfg;
         let mut gdn = Vec::new();
         for r in &c.recurrent {
-            if *r {
+            if *r && c.lfm2 {
+                gdn.push(GdnState {
+                    s: self.s.alloc_zeros::<f32>(1)?,
+                    conv: self.s.alloc_zeros::<f32>(c.hidden * (c.l_cache - 1))?,
+                });
+            } else if *r {
                 gdn.push(GdnState {
                     s: self.s.alloc_zeros::<f32>(c.gdn_v_heads * c.gdn_dim * c.gdn_dim)?,
                     conv: self.s.alloc_zeros::<f32>(c.conv_dim() * (c.conv_k - 1))?,
@@ -688,12 +875,14 @@ impl Qwen35Backend {
         let kvr = c.kv_row();
         let mut kv = Vec::with_capacity(c.n_attn_layers());
         for li in 0..c.n_attn_layers() {
-            let mut nl =
-                KvLayer { k: self.s.alloc_zeros::<u16>(new_cap * kvr)?, v: self.s.alloc_zeros::<u16>(new_cap * kvr)? };
+            let mut nl = KvLayer {
+                k: self.s.alloc_zeros::<u8>(new_cap * kvr * 2)?,
+                v: self.s.alloc_zeros::<u8>(new_cap * kvr * 2)?,
+            };
             if let Some(old) = st.kv.get(li) {
                 let n = st.cap;
-                self.s.memcpy_dtod(&old.k.slice(0..n * kvr), &mut nl.k.slice_mut(0..n * kvr))?;
-                self.s.memcpy_dtod(&old.v.slice(0..n * kvr), &mut nl.v.slice_mut(0..n * kvr))?;
+                self.s.memcpy_dtod(&old.k.slice(0..n * kvr * 2), &mut nl.k.slice_mut(0..n * kvr * 2))?;
+                self.s.memcpy_dtod(&old.v.slice(0..n * kvr * 2), &mut nl.v.slice_mut(0..n * kvr * 2))?;
             }
             kv.push(nl);
         }
@@ -875,7 +1064,119 @@ impl Qwen35Backend {
         Ok(())
     }
 
-    fn run_attn(&self, sc: &mut Scratch, w: &AttnW, kv: &mut KvLayer, m: usize) -> Result<()> {
+    /// LFM2 gated short convolution mixer.
+    fn run_conv(&self, sc: &mut Scratch, w: &ConvW, gs: &mut GdnState, m: usize) -> Result<()> {
+        let c = &self.cfg;
+        let (h, lc, rows) = (c.hidden as u32, c.l_cache as u32, m as u32);
+        self.mm(&w.in_proj, &mut sc.qkv, &sc.xn, &sc.a_xn, m)?;
+        self.mark("gdn_proj");
+        {
+            let null = 0u64;
+            let mut lb = self.s.launch_builder(&self.qk.l2_conv);
+            lb.arg(&mut sc.yn).arg(&sc.qkv).arg(&w.conv);
+            match &w.bias {
+                Some(b) => lb.arg(b),
+                None => lb.arg(&null),
+            };
+            lb.arg(&gs.conv).arg(&h).arg(&lc);
+            // SAFETY: buffers sized for `rows >= m`; `conv` is `[hidden, l_cache]`, the state `[(l_cache - 1), hidden]`.
+            unsafe { lb.launch(cfg1((h.div_ceil(256), rows), 256)) }?;
+        }
+        {
+            let mut lb = self.s.launch_builder(&self.qk.l2_conv_state);
+            lb.arg(&mut gs.conv).arg(&sc.qkv).arg(&rows).arg(&h).arg(&lc);
+            // SAFETY: as above.
+            unsafe { lb.launch(cfg1((h.div_ceil(256), 1), 256)) }?;
+        }
+        self.mark("k_gdn_conv");
+        if m == 1 {
+            self.quant(&mut sc.a_v, &sc.yn, c.hidden)?;
+        }
+        self.mm(&w.out, &mut sc.blk, &sc.yn, &sc.a_v, m)?;
+        self.mark("gdn_out");
+        Ok(())
+    }
+
+    /// LFM2 ungated GQA attention (`head_dim` 64): prep kernel + the generic paged attention kernels over the
+    /// contiguous cache viewed as one identity-mapped run of 16-token blocks.
+    fn run_attn_l2(&self, sc: &mut Scratch, w: &AttnW, kv: &mut KvLayer, m: usize, pos0: usize) -> Result<()> {
+        let c = &self.cfg;
+        self.mm(&w.q, &mut sc.qfull, &sc.xn, &sc.a_xn, m)?;
+        self.mm(&w.k, &mut sc.kproj, &sc.xn, &sc.a_xn, m)?;
+        self.mm(&w.v, &mut sc.vproj, &sc.xn, &sc.a_xn, m)?;
+        let (nh, nkv, hd, rotu, eps) = (c.n_heads as u32, c.n_kv as u32, c.head_dim as u32, c.rot as u32, c.eps);
+        {
+            let mut lb = self.s.launch_builder(&self.qk.l2_attn_prep);
+            lb.arg(&mut sc.qout).arg(&mut kv.k).arg(&mut kv.v).arg(&sc.qfull).arg(&sc.kproj).arg(&sc.vproj);
+            lb.arg(&w.q_norm).arg(&w.k_norm).arg(&sc.cs).arg(&sc.dpos).arg(&nh).arg(&nkv).arg(&hd).arg(&rotu).arg(&eps);
+            // SAFETY: the KV cache holds `pos0 + m` tokens (ensure_cap), scratch is sized for `rows >= m`.
+            unsafe { lb.launch(cfg1((m as u32, nh + 2 * nkv), hd)) }?;
+        }
+        let scale = 1.0 / (c.head_dim as f32).sqrt();
+        if m == 1 {
+            let max_blocks = (kv.k.len() / (c.kv_row() * 2)).div_ceil(16) as u32;
+            self.k.paged_attn_decode_graph(
+                &mut sc.aout,
+                &sc.qout,
+                &kv.k,
+                &kv.v,
+                &sc.tbl,
+                &sc.dlen,
+                max_blocks,
+                16,
+                nh,
+                nkv,
+                hd,
+                scale,
+                0,
+                0.0,
+                0,
+            )?;
+            self.quant(&mut sc.a_v, &sc.aout, c.n_heads * c.head_dim)?;
+        } else {
+            self.k.paged_attn_prefill(
+                &mut sc.aout,
+                &sc.qout,
+                &kv.k,
+                &kv.v,
+                &sc.tbl,
+                pos0 as u32,
+                m as u32,
+                16,
+                nh,
+                nkv,
+                hd,
+                scale,
+                0,
+                0.0,
+                0,
+            )?;
+        }
+        self.mark("attn_core");
+        self.mm(&w.o, &mut sc.blk, &sc.aout, &sc.a_v, m)?;
+        Ok(())
+    }
+
+    /// Dense SwiGLU FFN (LFM2 leading layers).
+    fn run_dense(&self, sc: &mut Scratch, w: &DenseW, m: usize) -> Result<()> {
+        let nff = self.cfg.n_ff_dense as u32;
+        self.mm(&w.gate, &mut sc.dg, &sc.xn, &sc.a_xn, m)?;
+        self.mm(&w.up, &mut sc.du, &sc.xn, &sc.a_xn, m)?;
+        {
+            let mut lb = self.s.launch_builder(&self.qk.silu_mul);
+            lb.arg(&mut sc.dm).arg(&sc.dg).arg(&sc.du).arg(&nff);
+            // SAFETY: buffers sized for `rows >= m`.
+            unsafe { lb.launch(cfg1((nff.div_ceil(256), m as u32), 256)) }?;
+        }
+        if m == 1 {
+            self.quant(&mut sc.a_dm, &sc.dm, self.cfg.n_ff_dense)?;
+        }
+        self.mm(&w.down, &mut sc.blk, &sc.dm, &sc.a_dm, m)?;
+        self.mark("dense_ffn");
+        Ok(())
+    }
+
+    fn run_attn(&self, sc: &mut Scratch, w: &AttnW, kv: &mut KvLayer, m: usize, pos0: usize) -> Result<()> {
         let c = &self.cfg;
         self.mm(&w.q, &mut sc.qfull, &sc.xn, &sc.a_xn, m)?;
         self.mm(&w.k, &mut sc.kproj, &sc.xn, &sc.a_xn, m)?;
@@ -889,7 +1190,27 @@ impl Qwen35Backend {
             unsafe { lb.launch(cfg1((m as u32, nh + 2 * nkv), 256)) }?;
         }
         let scale = 1.0 / (c.head_dim as f32).sqrt();
-        {
+        let flash = m >= 16
+            && std::env::var_os("TLLM_Q35_NO_FLASH").is_none()
+            && self.k.flash_prefill_contig_f16(
+                &mut sc.aout,
+                &sc.qout,
+                &kv.k,
+                &kv.v,
+                &sc.tbl0,
+                pos0 as u32,
+                m as u32,
+                nh,
+                nkv,
+                hd,
+                scale,
+            )?;
+        if flash {
+            let mut lb = self.s.launch_builder(&self.qk.attn_gate);
+            lb.arg(&mut sc.aout).arg(&sc.qfull).arg(&nh);
+            // SAFETY: `aout`/`qfull` hold `m` rows of `nh * 256` / `nh * 512` floats.
+            unsafe { lb.launch(cfg1((m as u32, nh), 256)) }?;
+        } else {
             let null = 0u64;
             let (n_sel, row0) = (0u32, 0u32);
             let mut lb = self.s.launch_builder(&self.qk.attn);
@@ -911,18 +1232,19 @@ impl Qwen35Backend {
         let (d, nff, nsh) = (c.hidden as u32, c.n_ff_exp as u32, c.n_ff_shared as u32);
         let (ne, tk) = (c.n_experts as u32, c.top_k as u32);
         // single token: the shared expert runs on a second stream, concurrently with the routed experts
+        let sh = w.shared.as_ref();
         let shared_q8 =
-            w.sh_gate.ty == GgmlType::Q8_0 && w.sh_up.ty == GgmlType::Q8_0 && w.sh_down.ty == GgmlType::Q8_0;
+            sh.is_some_and(|x| x.gate.ty == GgmlType::Q8_0 && x.up.ty == GgmlType::Q8_0 && x.down.ty == GgmlType::Q8_0);
         let fast_shared = m == 1 && shared_q8;
         let par = fast_shared && std::env::var_os("TLLM_Q35_NO_PAR").is_none();
         let ss = if par { &self.s2 } else { &self.s };
-        if fast_shared {
+        if let (true, Some(sh)) = (fast_shared, sh) {
             if par {
                 self.s2.join(&self.s)?;
             }
             {
                 let mut lb = ss.launch_builder(&self.qk.sh_gu);
-                lb.arg(&mut sc.a_shm).arg(&w.sh_gate.bytes).arg(&w.sh_up.bytes).arg(&sc.a_xn).arg(&d);
+                lb.arg(&mut sc.a_shm).arg(&sh.gate.bytes).arg(&sh.up.bytes).arg(&sc.a_xn).arg(&d);
                 // SAFETY: buffers sized for the shared expert; one block per 32 rows.
                 unsafe {
                     lb.launch(LaunchConfig { grid_dim: (nsh / 32, 1, 1), block_dim: (512, 1, 1), shared_mem_bytes: 0 })
@@ -930,22 +1252,36 @@ impl Qwen35Backend {
             }
             {
                 let mut lb = ss.launch_builder(&self.qk.gemv_q8);
-                lb.arg(&mut sc.shout).arg(&w.sh_down.bytes).arg(&sc.a_shm).arg(&nsh).arg(&d);
+                lb.arg(&mut sc.shout).arg(&sh.down.bytes).arg(&sc.a_shm).arg(&nsh).arg(&d);
                 // SAFETY: as above.
                 unsafe { lb.launch(cfg1((d.div_ceil(4), 1), 128)) }?;
             }
         }
-        if m == 1 && w.router.ty == GgmlType::F32 {
+        if c.lfm2 {
+            w.router.matmul(&self.k, &mut sc.logits_r, &sc.xn, None, m as u32)?;
+            let null = 0u64;
+            let (norm, scale) = (u32::from(c.route_norm), c.route_scale);
+            let mut lb = self.s.launch_builder(&self.qk.l2_route);
+            lb.arg(&mut sc.ids).arg(&mut sc.wts).arg(&sc.logits_r);
+            match &w.bias {
+                Some(b) => lb.arg(b),
+                None => lb.arg(&null),
+            };
+            lb.arg(&ne).arg(&tk).arg(&norm).arg(&scale);
+            // SAFETY: buffers sized for `rows >= m`, `n_experts <= 256`.
+            unsafe { lb.launch(cfg1((m as u32, 1), 32)) }?;
+        } else if let (1, true, Some(sh)) = (m, w.router.ty == GgmlType::F32, sh) {
             let mut lb = self.s.launch_builder(&self.qk.router);
             lb.arg(&mut sc.ids).arg(&mut sc.wts).arg(&mut sc.sgl).arg(&mut sc.logits_r).arg(&mut sc.counter);
-            lb.arg(&sc.xn).arg(&w.router.bytes).arg(&w.sh_gate_inp).arg(&ne).arg(&tk).arg(&d);
+            lb.arg(&sc.xn).arg(&w.router.bytes).arg(&sh.gate_inp).arg(&ne).arg(&tk).arg(&d);
             // SAFETY: `counter` is zero between launches (the last block resets it).
             unsafe { lb.launch(cfg1((ne / 4, 1), 128)) }?;
         } else {
             w.router.matmul(&self.k, &mut sc.logits_r, &sc.xn, None, m as u32)?;
+            let sh = sh.context("shared expert")?;
             let mut lb = self.s.launch_builder(&self.qk.route);
             lb.arg(&mut sc.ids).arg(&mut sc.wts).arg(&sc.logits_r).arg(&ne).arg(&tk);
-            lb.arg(&mut sc.sgl).arg(&sc.xn).arg(&w.sh_gate_inp).arg(&d);
+            lb.arg(&mut sc.sgl).arg(&sc.xn).arg(&sh.gate_inp).arg(&d);
             // SAFETY: buffers sized for `rows >= m`.
             unsafe { lb.launch(cfg1((m as u32, 1), 256)) }?;
         }
@@ -968,9 +1304,9 @@ impl Qwen35Backend {
             unsafe { lb.launch(cfg1((d / 4, m as u32), 256)) }?;
         }
         self.mark("moe_experts");
-        if !fast_shared {
-            self.mm(&w.sh_gate, &mut sc.shg, &sc.xn, &sc.a_xn, m)?;
-            self.mm(&w.sh_up, &mut sc.shu, &sc.xn, &sc.a_xn, m)?;
+        if let (false, Some(sh)) = (fast_shared, sh) {
+            self.mm(&sh.gate, &mut sc.shg, &sc.xn, &sc.a_xn, m)?;
+            self.mm(&sh.up, &mut sc.shu, &sc.xn, &sc.a_xn, m)?;
             {
                 let mut lb = self.s.launch_builder(&self.qk.silu_mul);
                 lb.arg(&mut sc.shm).arg(&sc.shg).arg(&sc.shu).arg(&nsh);
@@ -980,7 +1316,7 @@ impl Qwen35Backend {
             if m == 1 {
                 self.quant(&mut sc.a_shm, &sc.shm, c.n_ff_shared)?;
             }
-            self.mm(&w.sh_down, &mut sc.shout, &sc.shm, &sc.a_shm, m)?;
+            self.mm(&sh.down, &mut sc.shout, &sc.shm, &sc.a_shm, m)?;
         }
         if par {
             self.s.join(&self.s2)?;
@@ -994,9 +1330,9 @@ impl Qwen35Backend {
     fn run_moe_prefill(&self, sc: &mut Scratch, w: &MoeW, m: usize) -> Result<()> {
         let c = &self.cfg;
         let (d, nff, ne) = (c.hidden, c.n_ff_exp, c.n_experts);
-        let mut guard = self.pf_moe.borrow_mut();
-        if guard.is_none() {
-            let q8 = |rows: usize, n_in: usize| rows * (n_in / 32) * 34 + 64;
+        let q8 = |rows: usize, n_in: usize| rows * (n_in / 32) * 34 + 64;
+        let need: usize = ne * (2 * q8(nff, d) + q8(d, nff));
+        let alloc = || -> Result<PfMoe> {
             let mut bufs = Vec::with_capacity(3 * ne);
             let mut ptrs: [Vec<u64>; 3] = [vec![], vec![], vec![]];
             for (i, (rows, n_in)) in [(nff, d), (nff, d), (d, nff)].into_iter().enumerate() {
@@ -1006,14 +1342,34 @@ impl Qwen35Backend {
                     bufs.push(b);
                 }
             }
-            *guard = Some(PfMoe {
+            Ok(PfMoe {
                 bufs,
                 gate: self.s.clone_htod(&ptrs[0])?,
                 up: self.s.clone_htod(&ptrs[1])?,
                 down: self.s.clone_htod(&ptrs[2])?,
-            });
+            })
+        };
+        let mut st = self.pf_moe.borrow_mut();
+        let key = w.gate.ptrs.device_ptr(&self.s).0;
+        let mut need_conv = true;
+        if st.map.contains_key(&key) {
+            need_conv = false;
+        } else {
+            if st.left.is_none() {
+                let gb: f64 = std::env::var("TLLM_Q35_PF_RESERVE_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0);
+                let free = self.s.context().mem_get_info().map(|(f, _)| f).unwrap_or(0);
+                st.left = Some(free.saturating_sub((gb * (1u64 << 30) as f64) as usize));
+            }
+            if st.left.unwrap_or(0) >= need {
+                let e = alloc()?;
+                st.map.insert(key, e);
+                st.left = st.left.map(|l| l - need);
+            } else if st.shared.is_none() {
+                st.shared = Some(alloc()?);
+            }
         }
-        let pf = guard.as_ref().context("prefill buffers")?;
+        let st = &*st;
+        let pf = st.map.get(&key).or(st.shared.as_ref()).context("prefill buffers")?;
         let conv = |dst: &CudaSlice<u64>, e: &Experts, n_in: usize, rows: usize| -> Result<()> {
             let (ni, nr, ty) = (n_in as u32, rows as u32, e.ty as u32);
             let mut lb = self.s.launch_builder(&self.qk.kq_to_q8);
@@ -1029,13 +1385,13 @@ impl Qwen35Backend {
             if native(&w.up) { &w.up.ptrs } else { &pf.up },
             if native(&w.down) { &w.down.ptrs } else { &pf.down },
         );
-        if !native(&w.gate) {
+        if need_conv && !native(&w.gate) {
             conv(&pf.gate, &w.gate, d, nff)?;
         }
-        if !native(&w.up) {
+        if need_conv && !native(&w.up) {
             conv(&pf.up, &w.up, d, nff)?;
         }
-        if !native(&w.down) {
+        if need_conv && !native(&w.down) {
             conv(&pf.down, &w.down, nff, d)?;
         }
         self.mark("pf_convert");
@@ -1092,6 +1448,7 @@ impl Qwen35Backend {
         let cs = rope_table(start_pos, tokens.len(), c.rot, c.rope_theta);
         self.s.memcpy_htod(&cs, &mut sc.cs.slice_mut(0..cs.len()))?;
         self.s.memcpy_htod(&[start_pos as u32], &mut sc.dpos)?;
+        self.s.memcpy_htod(&[start_pos as u32 + 1], &mut sc.dlen)?;
         Ok(())
     }
 
@@ -1120,19 +1477,41 @@ impl Qwen35Backend {
                 }
                 Mixer::Attn(w) => {
                     if !self.skip("attn") {
-                        self.run_attn(sc, w, &mut st.kv[ai], m)?;
+                        if c.lfm2 {
+                            self.run_attn_l2(sc, w, &mut st.kv[ai], m, st.len)?;
+                        } else {
+                            self.run_attn(sc, w, &mut st.kv[ai], m, st.len)?;
+                        }
                     }
                     ai += 1;
+                }
+                Mixer::Conv(w) => {
+                    if !self.skip("gdn") {
+                        self.run_conv(sc, w, &mut st.gdn[gi], m)?;
+                    }
+                    gi += 1;
                 }
             }
             self.mark("mixer");
             self.add_mixer(sc, m)?;
             self.norm(sc, &layer.ffn_norm, m)?;
             self.mark("norm");
-            if !self.skip("moe") {
-                self.run_moe(sc, &layer.moe, m)?;
+            match &layer.ffn {
+                Ffn::Moe(w) => {
+                    if !self.skip("moe") {
+                        self.run_moe(sc, w, m)?;
+                    }
+                    if w.shared.is_some() {
+                        self.add_ffn(sc, m)?;
+                    } else {
+                        self.add_mixer(sc, m)?;
+                    }
+                }
+                Ffn::Dense(w) => {
+                    self.run_dense(sc, w, m)?;
+                    self.add_mixer(sc, m)?;
+                }
             }
-            self.add_ffn(sc, m)?;
             self.mark("combine");
         }
         if !need_logits {

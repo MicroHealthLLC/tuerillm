@@ -3556,6 +3556,45 @@ impl Kernels {
         }
     }
 
+    /// Tensor-core flash prefill over a contiguous f16 `[cap, n_kv, hd]` KV cache (viewed as a single paged block;
+    /// `hd` 128/256/512 with the `mma` PTX). `q`/`out` are `[chunk, n_q, hd]` f32; the chunk starts at `start_pos`.
+    /// Returns `false` (and does nothing) when the kernel is unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_prefill_contig_f16(
+        &self,
+        out: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        k: &CudaSlice<u8>,
+        v: &CudaSlice<u8>,
+        table0: &CudaSlice<u32>,
+        start_pos: u32,
+        chunk_len: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+    ) -> Result<bool> {
+        let Some(slot) = Self::flash_mma_slot(head_dim) else { return Ok(false) };
+        let Some(func) = &self.flash_prefill_mma[slot] else { return Ok(false) };
+        if chunk_len < 4 || n_kv_heads == 0 || !n_q_heads.is_multiple_of(n_kv_heads) {
+            return Ok(false);
+        }
+        let (rows, threads) = [(128u32, 256u32), (64, 256), (32, 256)][slot];
+        let gqa = n_q_heads / n_kv_heads;
+        let cfg = LaunchConfig {
+            grid_dim: ((chunk_len * gqa).div_ceil(rows), n_kv_heads, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (block_size, window, softcap, kv_dtype) = (1u32 << 30, 0u32, 0.0f32, 0u32);
+        let mut lb = self.stream.launch_builder(func);
+        lb.arg(out).arg(q).arg(k).arg(v).arg(table0).arg(&start_pos).arg(&chunk_len).arg(&block_size);
+        lb.arg(&n_q_heads).arg(&n_kv_heads).arg(&scale).arg(&window).arg(&softcap).arg(&kv_dtype);
+        // SAFETY: caller guarantees the cache holds `start_pos + chunk_len` tokens and the buffers are sized for the chunk.
+        unsafe { lb.launch(cfg) }?;
+        Ok(true)
+    }
+
     /// [`Self::paged_attn_prefill`] with the tensor-core path switchable (`allow_mma = false`
     /// forces the CUDA-core kernels — used by `flash_prefill_bench` as the reference).
     #[allow(clippy::too_many_arguments)]

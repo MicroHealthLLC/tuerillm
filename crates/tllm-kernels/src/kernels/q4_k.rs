@@ -1017,6 +1017,243 @@ pub unsafe extern "ptx-kernel" fn q4_attn_f32(
     }
 }
 
+/// `out[row, h, :] *= sigmoid(gate)` where the gate lives in the packed `qfull[row, h, 0..2*256] = [q | gate]`.
+/// Launch: grid `(rows, n_head)`, block 256.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q35_attn_gate_f32(out: *mut f32, qfull: *const f32, n_head: u32) {
+    const HD: usize = 256;
+    let row = _block_idx_x() as usize;
+    let h = _block_idx_y() as usize;
+    let t = _thread_idx_x() as usize;
+    let g = *qfull.add(row * n_head as usize * 2 * HD + h * 2 * HD + HD + t);
+    let o = out.add(row * n_head as usize * HD + h * HD + t);
+    *o *= math::sigmoid_one(g);
+}
+
+// ------------------------------------------------------------------------------------------------
+// LFM2 (`lfm2` / `lfm2moe`): gated short convolution, ungated qk-norm attention, sigmoid + bias top-k router
+// ------------------------------------------------------------------------------------------------
+
+/// LFM2 gated short conv over `rows` consecutive tokens of one sequence. `bcx` rows are `[B | C | X]` (`h` each);
+/// `bx = B * X`; `y[t, d] = C[t, d] * (bias[d] + sum_j w[d, j] * bx[t - (L - 1) + j, d])` where the first `L - 1` taps of
+/// the first rows come from `state [(L - 1), h]` (the previous `bx` values, oldest first). `w [h, L]`, `bias` may be null.
+/// Launch: grid `(ceil(h / 256), rows)`, block 256. Run [`l2_shortconv_state_f32`] afterwards.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn l2_shortconv_f32(
+    y: *mut f32,
+    bcx: *const f32,
+    w: *const f32,
+    bias: *const f32,
+    state: *const f32,
+    h: u32,
+    l_cache: u32,
+) {
+    let d = (_block_idx_x() * _block_dim_x() + _thread_idx_x()) as usize;
+    let t = _block_idx_y() as i64;
+    let hu = h as usize;
+    if d >= hu {
+        return;
+    }
+    let l = l_cache as i64;
+    let mut acc = if bias.is_null() { 0.0f32 } else { *bias.add(d) };
+    let mut j = 0i64;
+    while j < l {
+        let tau = t - (l - 1) + j;
+        let bx = if tau >= 0 {
+            let r = bcx.add(tau as usize * 3 * hu);
+            *r.add(d) * *r.add(2 * hu + d)
+        } else {
+            *state.add((tau + l - 1) as usize * hu + d)
+        };
+        acc += *w.add(d * l as usize + j as usize) * bx;
+        j += 1;
+    }
+    *y.add(t as usize * hu + d) = *bcx.add(t as usize * 3 * hu + hu + d) * acc;
+}
+
+/// Roll the short-conv history forward past `rows` tokens: `state[k]` becomes `bx` of token `rows - (L - 1) + k`
+/// (or the old `state[k + rows]` when that token precedes the chunk). Launch: grid `(ceil(h / 256), 1)`, block 256.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn l2_shortconv_state_f32(
+    state: *mut f32,
+    bcx: *const f32,
+    rows: u32,
+    h: u32,
+    l_cache: u32,
+) {
+    let d = (_block_idx_x() * _block_dim_x() + _thread_idx_x()) as usize;
+    let hu = h as usize;
+    if d >= hu {
+        return;
+    }
+    let l1 = l_cache as i64 - 1;
+    let mut k = 0i64;
+    while k < l1 {
+        let tau = rows as i64 - l1 + k;
+        let v = if tau >= 0 {
+            let r = bcx.add(tau as usize * 3 * hu);
+            *r.add(d) * *r.add(2 * hu + d)
+        } else {
+            *state.add((k + rows as i64) as usize * hu + d)
+        };
+        *state.add(k as usize * hu + d) = v;
+        k += 1;
+    }
+}
+
+/// Ungated attention prep (`hd` = block size, e.g. 64): per-head Q/K RMS-norm + neox RoPE (first `rot` dims) + f16 KV
+/// write at `kc/vc[(*dpos + row) * n_kv * hd + ..]`. `qp [rows, n_head * hd]`, `kproj` / `vproj [rows, n_kv * hd]`,
+/// `cs [rows, rot]` = `cos | sin` halves. Launch: grid `(rows, n_head + 2 * n_kv)`, block `hd`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn l2_attn_prep_f32(
+    qout: *mut f32,
+    kc: *mut u16,
+    vc: *mut u16,
+    qp: *const f32,
+    kproj: *const f32,
+    vproj: *const f32,
+    qw: *const f32,
+    kw: *const f32,
+    cs: *const f32,
+    dpos: *const u32,
+    n_head: u32,
+    n_kv: u32,
+    hd: u32,
+    rot: u32,
+    eps: f32,
+) {
+    let red = smem_f32();
+    let row = _block_idx_x() as usize;
+    let h = _block_idx_y() as usize;
+    let t = _thread_idx_x() as usize;
+    let hdu = hd as usize;
+    let pos = *dpos as usize + row;
+    if h >= (n_head + n_kv) as usize {
+        let j = h - (n_head + n_kv) as usize;
+        let v = *vproj.add(row * n_kv as usize * hdu + j * hdu + t);
+        *vc.add(pos * n_kv as usize * hdu + j * hdu + t) = f2h(v);
+        return;
+    }
+    let is_q = h < n_head as usize;
+    let src = if is_q {
+        qp.add(row * n_head as usize * hdu + h * hdu)
+    } else {
+        kproj.add(row * n_kv as usize * hdu + (h - n_head as usize) * hdu)
+    };
+    let w = if is_q { qw } else { kw };
+    let x = *src.add(t);
+    let ss = block_sum(x * x, red);
+    let inv = inv_sqrt(ss / hd as f32 + eps);
+    let xn = x * inv * *w.add(t);
+    let half = (rot / 2) as usize;
+    let mut y = xn;
+    let sm = red.add(32);
+    *sm.add(t) = xn;
+    _syncthreads();
+    if t < rot as usize {
+        let (c, s) = if t < half {
+            (*cs.add(row * rot as usize + t), *cs.add(row * rot as usize + half + t))
+        } else {
+            (*cs.add(row * rot as usize + t - half), *cs.add(row * rot as usize + t))
+        };
+        if t < half {
+            y = xn * c - *sm.add(t + half) * s;
+        } else {
+            y = xn * c + *sm.add(t - half) * s;
+        }
+    }
+    if is_q {
+        *qout.add(row * n_head as usize * hdu + h * hdu + t) = y;
+    } else {
+        let j = h - n_head as usize;
+        *kc.add(pos * n_kv as usize * hdu + j * hdu + t) = f2h(y);
+    }
+}
+
+/// Sigmoid router: `p = sigmoid(logit)`, experts are picked by `p + bias`, the weights are the unbiased `p`
+/// (optionally normalised over the selected set, then multiplied by `scale` when non-zero). `bias` may be null,
+/// `n_exp <= 256`. Launch: grid `(rows, 1)`, block 32.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn l2_route_f32(
+    ids: *mut u32,
+    wts: *mut f32,
+    logits: *const f32,
+    bias: *const f32,
+    n_exp: u32,
+    top_k: u32,
+    norm: u32,
+    scale: f32,
+) {
+    let row = _block_idx_x() as usize;
+    let lane = _thread_idx_x() as usize;
+    let lg = logits.add(row * n_exp as usize);
+    let mut p = [0.0f32; 8];
+    let mut rk = [f32::NEG_INFINITY; 8];
+    let mut i = 0usize;
+    while i < 8 {
+        let e = lane + 32 * i;
+        if e < n_exp as usize {
+            p[i] = math::sigmoid_one(*lg.add(e));
+            rk[i] = p[i] + if bias.is_null() { 0.0 } else { *bias.add(e) };
+        }
+        i += 1;
+    }
+    let mut total = 0.0f32;
+    let mut k = 0u32;
+    while k < top_k {
+        let mut bv = f32::NEG_INFINITY;
+        let mut bi = 1.0e9f32;
+        i = 0;
+        while i < 8 {
+            if rk[i] > bv {
+                bv = rk[i];
+                bi = (lane + 32 * i) as f32;
+            }
+            i += 1;
+        }
+        let gm = warp_max(bv);
+        let cand = if bv == gm { bi } else { 1.0e9f32 };
+        let g = (-warp_max(-cand)) as usize;
+        let (owner, slot) = (g & 31, g >> 5);
+        let mut pv = 0.0f32;
+        i = 0;
+        while i < 8 {
+            if lane == owner && i == slot {
+                pv = p[i];
+                rk[i] = f32::NEG_INFINITY;
+            }
+            i += 1;
+        }
+        let pv = warp_sum(pv);
+        if lane == 0 {
+            *ids.add(row * top_k as usize + k as usize) = g as u32;
+            *wts.add(row * top_k as usize + k as usize) = pv;
+        }
+        total += pv;
+        k += 1;
+    }
+    if lane == 0 {
+        let denom = if norm != 0 {
+            if total > 1e-12 {
+                total
+            } else {
+                1e-12
+            }
+        } else {
+            1.0
+        };
+        let mut k = 0usize;
+        while k < top_k as usize {
+            let mut wv = *wts.add(row * top_k as usize + k) / denom;
+            if scale != 0.0 {
+                wv *= scale;
+            }
+            *wts.add(row * top_k as usize + k) = wv;
+            k += 1;
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------
 // QSA indexer
 // ------------------------------------------------------------------------------------------------

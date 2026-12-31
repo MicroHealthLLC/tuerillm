@@ -414,7 +414,7 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
             )?;
             Ok(Box::new(be))
         }
-        Arch::Qwen35 => {
+        Arch::Qwen35 | Arch::Lfm2 => {
             let cfg = crate::qwen35::Q35Config::from_gguf(req.gguf)?;
             if req.gpus.len() > 1 {
                 tracing::warn!(
@@ -437,12 +437,6 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
             )?;
             Ok(Box::new(be))
         }
-        Arch::Lfm2 => bail!(
-            "{} ({}): recognized hybrid short-conv family; the CUDA backend for it is in progress \
-             (desktop mode runs it today)",
-            req.spec.name,
-            req.spec.arch.name()
-        ),
         _ => bail!("{}: no backend constructor for {:?}", req.spec.name, req.spec.arch),
     }
 }
