@@ -2708,6 +2708,65 @@ mod tests {
         inkling_graph_parity(crate::cpu::build_synthetic_inkling2_loop_gguf("gpu-uma"), true);
     }
 
+    /// Deep `truncate_seq` on the Inkling graph after many plain decode steps (whose conv state lives only in the
+    /// GPU snapshot ring / sparse checkpoints) must reproduce a fresh run of the same prefix: rolling back past the
+    /// ring replays the stored tokens (from a checkpoint or position 0) instead of restoring stale host state.
+    #[test]
+    fn inkling_deep_truncate_after_long_decode_matches_fresh_run() {
+        if crate::device::probe_adapters().is_empty() {
+            eprintln!("inkling deep truncate test SKIPPED: no wgpu adapter");
+            return;
+        }
+        let path = crate::cpu::build_synthetic_inkling2_loop_gguf("gpu-deep");
+        let budget =
+            TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+        assert!(gpu.inkling_decode_active());
+        let item = |seq: u64, tokens: Vec<u32>, start_pos: usize| ForwardItem {
+            seq,
+            tokens,
+            start_pos,
+            block_table: vec![0],
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        let tok = |i: usize| ((i * 7 + 3) % 14 + 1) as u32;
+        let total = 150usize;
+        let all: Vec<u32> = (0..total).map(tok).collect();
+        gpu.forward(&[item(1, all[..6].to_vec(), 0)]).unwrap();
+        for (i, &t) in all.iter().enumerate().skip(6) {
+            gpu.forward(&[item(1, vec![t], i)]).unwrap();
+        }
+        // 30 back (outside the 16-entry ring, before the first checkpoint) and 50 back (replays from a checkpoint).
+        for (case, cut) in [(0u64, total - 30), (1, total - 50)] {
+            // Fresh run of the same prefix on its own sequence.
+            let fresh = 100 + case;
+            gpu.forward(&[item(fresh, all[..6].to_vec(), 0)]).unwrap();
+            for (i, &t) in all[..cut].iter().enumerate().skip(6) {
+                gpu.forward(&[item(fresh, vec![t], i)]).unwrap();
+            }
+            gpu.truncate_seq(1, cut);
+            let next: Vec<u32> = (0..5).map(|i| tok(cut * 3 + i * 5)).collect();
+            for (j, &t) in next.iter().enumerate() {
+                let a = gpu.forward(&[item(1, vec![t], cut + j)]).unwrap().remove(0);
+                let b = gpu.forward(&[item(fresh, vec![t], cut + j)]).unwrap().remove(0);
+                let (cos, _) = logits_agree(&a, &b);
+                let am = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap();
+                assert!(cos >= 0.99999, "case {case} step {j}: cosine {cos}");
+                assert_eq!(am(&a), am(&b), "case {case} step {j}: argmax");
+                for (x, y) in a.iter().zip(&b) {
+                    assert!((x - y).abs() < 1e-3, "case {case} step {j}: logit {x} vs {y}");
+                }
+            }
+            // Rebuild the long history for the next case (the rolled-back sequence now holds the new branch).
+            gpu.truncate_seq(1, cut);
+            for (i, &t) in all.iter().enumerate().skip(cut) {
+                gpu.forward(&[item(1, vec![t], i)]).unwrap();
+            }
+        }
+        assert!(gpu.inkling_decode_active(), "graph must stay active (no fallback)");
+    }
+
     #[test]
     fn inkling_nvfp4_uma_over_budget_streams_experts_through_the_arena_with_cpu_parity() {
         inkling_graph_parity(crate::cpu::build_synthetic_inkling2_nvfp4_gguf("gpu-uma-nvfp4"), true);

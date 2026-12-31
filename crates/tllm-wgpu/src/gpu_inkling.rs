@@ -1453,7 +1453,18 @@ struct GpuSeq {
     /// sequence length the snapshot in entry `i` belongs to. Used to roll back (`truncate_seq`) without the host copy.
     ring: Vec<wgpu::Buffer>,
     ring_tag: Vec<Option<usize>>,
+    /// Sparse conv-state checkpoints (`(sequence length, snapshot)`, one every `CKPT_EVERY` tokens, at most
+    /// `CKPT_MAX`) so a deep rollback replays a bounded number of tokens instead of the whole sequence.
+    ckpt: Vec<(usize, wgpu::Buffer)>,
+    /// Token ids of positions `0..tokens.len()` as run through this graph: a rollback to a position whose conv
+    /// state is neither in the ring/checkpoints nor in a valid host snapshot replays them from the nearest
+    /// earlier state, so a deep `truncate_seq` is never restored from stale state.
+    tokens: Vec<u32>,
 }
+
+/// Conv-state checkpoint spacing / pool size (see `GpuSeq::ckpt`).
+const CKPT_EVERY: usize = 64;
+const CKPT_MAX: usize = 8;
 
 /// Conv-state snapshots kept on the GPU per sequence for rollback after plain decode steps.
 const CONV_RING: usize = 16;
@@ -2004,6 +2015,8 @@ impl InklingGpuDecoder {
             len: 0,
             ring: vec![],
             ring_tag: vec![None; CONV_RING],
+            ckpt: vec![],
+            tokens: vec![],
         });
         if entry.cap >= need {
             return Ok(());
@@ -2094,35 +2107,84 @@ impl InklingGpuDecoder {
         // ~3 ms of the ~19 ms step); a GPU ring of snapshots serves rollback instead.
         let decode_fast = n == 1 && !per_token;
         let book = crate::profile::scope(crate::profile::Bucket::Bookkeep);
-        let emb = inner.ink_begin_batch(seq, tokens, start_pos)?;
+        let mut emb = inner.ink_begin_batch(seq, tokens, start_pos)?;
         self.ensure_scratch(accel, n)?;
         self.ensure_seq(accel, seq, start_pos + n)?;
         let queue = &accel.queue;
         let device = &accel.device;
         let mut ring_restored = false;
+        let mut replay_from: Option<usize> = None;
         {
+            let host_valid = inner.ink_host_recurrent_valid(seq);
             let gs = self.seqs.get_mut(&seq).unwrap();
             let need_conv_sync = gs.conv_dirty || gs.len != start_pos;
             gs.len = gs.len.min(start_pos);
             if need_conv_sync {
-                // Rolling back to a position whose conv state is still in the GPU ring: restore it GPU-side.
-                if let Some(i) = gs.ring_tag.iter().position(|&t| t == Some(start_pos)).filter(|_| start_pos > 0) {
+                // Rolling back to a position whose conv state is still in the GPU ring / checkpoints: restore it
+                // GPU-side. Otherwise use the host copy if it is valid at this position; otherwise replay the stored
+                // tokens from the nearest earlier state (never a stale host copy).
+                let find = |gs: &GpuSeq, pos: usize| -> Option<usize> {
+                    if pos == 0 {
+                        return None;
+                    }
+                    gs.ring_tag.iter().position(|&t| t == Some(pos))
+                };
+                let restore = |gs: &GpuSeq, src: &wgpu::Buffer| {
                     let mut enc0 = device
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ink_conv_restore") });
                     let mut coff = 0usize;
                     for (sl, &cd) in self.conv_dims.iter().enumerate() {
-                        enc0.copy_buffer_to_buffer(&gs.ring[i], (coff * 4) as u64, &gs.conv[sl], 0, (cd * 4) as u64);
+                        enc0.copy_buffer_to_buffer(src, (coff * 4) as u64, &gs.conv[sl], 0, (cd * 4) as u64);
                         coff += cd;
                     }
                     queue.submit(Some(enc0.finish()));
-                    gs.conv_dirty = false;
+                };
+                if let Some(i) = find(gs, start_pos) {
+                    restore(gs, &gs.ring[i]);
                     ring_restored = true;
+                } else if let Some((_, b)) = gs.ckpt.iter().find(|(t, _)| *t == start_pos && start_pos > 0) {
+                    restore(gs, b);
+                    ring_restored = true;
+                } else if !host_valid && start_pos > 0 {
+                    // Nearest earlier state: the newest ring/checkpoint entry below `start_pos`, else position 0.
+                    let ring_best = gs.ring_tag.iter().flatten().copied().filter(|&t| t < start_pos).max();
+                    let ck_best = gs.ckpt.iter().map(|(t, _)| *t).filter(|&t| t < start_pos).max();
+                    let base = ring_best.max(ck_best).unwrap_or(0);
+                    if gs.tokens.len() < start_pos {
+                        bail!("Inkling rollback to {start_pos} has no valid conv state and no token history to replay");
+                    }
+                    if base > 0 {
+                        if let Some(i) = find(gs, base) {
+                            restore(gs, &gs.ring[i]);
+                        } else if let Some((_, b)) = gs.ckpt.iter().find(|(t, _)| *t == base) {
+                            restore(gs, b);
+                        }
+                        gs.conv_dirty = false;
+                    }
+                    replay_from = Some(base);
                 }
-                for t in gs.ring_tag.iter_mut() {
+                if ring_restored {
+                    gs.conv_dirty = false;
+                }
+                gs.ring_tag.iter_mut().for_each(|t| {
                     if t.is_some_and(|t| t > start_pos) {
                         *t = None;
                     }
+                });
+                gs.ckpt.retain(|(t, _)| *t <= start_pos);
+            }
+            if decode_fast && (start_pos + 1) % CKPT_EVERY == 0 && !gs.ckpt.iter().any(|(t, _)| *t == start_pos + 1) {
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ink_conv_ckpt"),
+                    size: (self.dims.conv_total * 4) as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                if gs.ckpt.len() >= CKPT_MAX {
+                    let oldest = gs.ckpt.iter().enumerate().min_by_key(|(_, (t, _))| *t).map(|(i, _)| i).unwrap();
+                    gs.ckpt.remove(oldest);
                 }
+                gs.ckpt.push((start_pos + 1, buf));
             }
             if decode_fast && gs.ring.is_empty() {
                 gs.ring = (0..CONV_RING)
@@ -2146,7 +2208,7 @@ impl InklingGpuDecoder {
                 }
                 gs.len = start_pos;
             }
-            if need_conv_sync && !ring_restored {
+            if need_conv_sync && !ring_restored && replay_from.is_none_or(|b| b == 0) {
                 for (slot, buf) in gs.conv.iter().enumerate() {
                     if let Some(host) = inner.ink_conv_state(seq, slot) {
                         queue.write_buffer(buf, 0, bytemuck::cast_slice(host));
@@ -2154,6 +2216,23 @@ impl InklingGpuDecoder {
                 }
                 gs.conv_dirty = false;
             }
+        }
+        if let Some(base) = replay_from {
+            // Deep rollback: re-run the stored tokens `base..start_pos` from the restored state at `base`
+            // (rewrites identical K/V rows and the conv state of `start_pos`), then continue.
+            let toks: Vec<u32> = self.seqs[&seq].tokens[base..start_pos].to_vec();
+            {
+                let gs = self.seqs.get_mut(&seq).unwrap();
+                gs.len = base;
+                gs.conv_dirty = false;
+            }
+            let mut p = base;
+            for chunk in toks.chunks(self.chunk_cap.max(1)) {
+                self.run_chunk(inner, accel, seq, chunk, p, false, false)?;
+                p += chunk.len();
+            }
+            // The replay left the host cache at `start_pos` with shrunk K/V vectors: size them for this step again.
+            emb = inner.ink_begin_batch(seq, tokens, start_pos)?;
         }
         let tau: Vec<f32> = (0..n)
             .map(|ti| {
@@ -2227,6 +2306,9 @@ impl InklingGpuDecoder {
             for (sl, &cd) in self.conv_dims.iter().enumerate() {
                 if decode_fast {
                     enc.copy_buffer_to_buffer(&gs.conv[sl], 0, &gs.ring[ring_i], (coff * 4) as u64, (cd * 4) as u64);
+                    if let Some((_, ck)) = gs.ckpt.iter().find(|(t, _)| *t == start_pos + 1) {
+                        enc.copy_buffer_to_buffer(&gs.conv[sl], 0, ck, (coff * 4) as u64, (cd * 4) as u64);
+                    }
                 } else {
                     enc.copy_buffer_to_buffer(&gs.conv[sl], 0, &s.staging_conv, (coff * 4) as u64, (cd * 4) as u64);
                 }
@@ -2356,7 +2438,14 @@ impl InklingGpuDecoder {
             let len = if per_token { start_pos + j + 1 } else { start_pos + consumed };
             inner.ink_commit_conv(seq, len, &conv_rows[j * conv_total..(j + 1) * conv_total]);
         }
-        self.seqs.get_mut(&seq).unwrap().len = start_pos + consumed;
+        {
+            let gs = self.seqs.get_mut(&seq).unwrap();
+            gs.len = start_pos + consumed;
+            if gs.tokens.len() >= start_pos {
+                gs.tokens.truncate(start_pos);
+                gs.tokens.extend_from_slice(&tokens[..consumed]);
+            }
+        }
         let rows = logits
             .map(|raw| raw.chunks_exact(vocab).map(|c| c[..self.desc.vocab_unpadded].to_vec()).collect())
             .unwrap_or_default();
