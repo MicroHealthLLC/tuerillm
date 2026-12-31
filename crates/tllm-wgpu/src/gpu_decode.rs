@@ -1954,6 +1954,7 @@ impl GpuDecoder {
                 DecodeFfn::Moe { n_experts, top_k, .. } if hot != usize::MAX => Some((*n_experts, hot, *top_k)),
                 _ => None,
             })));
+        inner.set_gpu_recurrent_state(has_deltanet);
         let tier = crate::host_tier::TierState::build(inner, accel, &desc, &moe_hot);
         let pipes = Pipes::new(device);
         let fused = FusedPipes::new(device, &accel.pipelines);

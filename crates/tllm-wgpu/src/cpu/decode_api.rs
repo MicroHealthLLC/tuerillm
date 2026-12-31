@@ -569,6 +569,11 @@ impl CpuGgufBackend {
         self.kv_caches.get(&seq)?.recurrent.get(il)?.as_ref().map(|r| r.conv.as_slice())
     }
 
+    /// The GPU graph keeps the recurrent state; stop snapshotting the (stale) host copy every token.
+    pub(crate) fn set_gpu_recurrent_state(&self, on: bool) {
+        self.gpu_recurrent_state.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Append the GPU-computed K/V rows (and updated ShortConv rolling states, if any) of
     /// `n_tokens` tokens starting at `start_pos` to the host cache. `kv_rows` is layer-major
     /// `[k_il (n_tokens * kv_dim), v_il (n_tokens * kv_dim)]`; `conv_rows` is concatenated final
@@ -605,7 +610,10 @@ impl CpuGgufBackend {
         }
         cache.len = start_pos + n_tokens;
         // Dory2.0's recurrent state lives only on the GPU (the host copy is never advanced), so there is nothing to snapshot.
-        if self.has_recurrent && self.dory2.is_none() {
+        if self.has_recurrent
+            && self.dory2.is_none()
+            && !self.gpu_recurrent_state.load(std::sync::atomic::Ordering::Relaxed)
+        {
             cache.save_snapshot(cache.len, self.max_recurrent_snapshots);
         }
     }
