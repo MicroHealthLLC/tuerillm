@@ -781,13 +781,19 @@ impl InkKernels {
             && !std::env::var("TLLM_INK_NO_GROUP").is_ok_and(|v| v == "1")
     }
 
-    /// Whether the shared-memory staged NVFP4 grouped kernels apply (whole 16-row tile in 20.7 KB of shared memory).
-    fn smem_ok(&self, ty: GgmlType, n_in: u32) -> bool {
-        self.moe_s.is_some()
-            && ty == GgmlType::NVFP4
+    /// Whether the shared-memory staged grouped kernels apply (NVFP4 / Q8_0 experts; a 16-row tile must fit in 48 KB of
+    /// dynamic shared memory). Returns the tile bytes.
+    fn smem_tile(&self, ty: GgmlType, n_in: u32) -> Option<u32> {
+        let rb = match ty {
+            GgmlType::NVFP4 => n_in / 64 * 36,
+            GgmlType::Q8_0 => n_in / 32 * 34,
+            _ => return None,
+        };
+        (self.moe_s.is_some()
             && n_in % 128 == 0
-            && (n_in / 64 * 36) * 16 <= 20736
-            && !std::env::var("TLLM_INK_NO_SMEM").is_ok_and(|v| v == "1")
+            && rb * 16 <= 48 * 1024
+            && !std::env::var("TLLM_INK_NO_SMEM").is_ok_and(|v| v == "1"))
+        .then_some(rb * 16)
     }
 
     /// Sort the `(token, expert)` pairs by expert (`moe_mmvq_align`) into the grouped scratch.
@@ -842,7 +848,8 @@ impl InkKernels {
             if self.grouped_ok(ex, n_in, pairs, top_k) {
                 self.group(ids, pairs, ex.w.len() as u32)?;
                 let g = self.gs.borrow();
-                let smem = self.smem_ok(ex.ty(), n_in);
+                let smem_bytes = self.smem_tile(ex.ty(), n_in);
+                let smem = smem_bytes.is_some();
                 let mut lb = self.s.launch_builder(match &self.moe_s {
                     Some(f) if smem => &f.0,
                     _ => &self.moe_up_g,
@@ -854,14 +861,15 @@ impl InkKernels {
                     None => lb.arg(&null),
                 };
                 lb.arg(&n_in).arg(&n_ff);
-                lb.arg(&top_k);
-                if !smem {
-                    lb.arg(&ty);
-                }
+                lb.arg(&top_k).arg(&ty);
                 lb.arg(&beta).arg(&lin_beta);
                 let slots = pairs.min(ex.w.len() as u32);
                 let cfg = if smem {
-                    LaunchConfig { grid_dim: (n_ff.div_ceil(8), slots, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }
+                    LaunchConfig {
+                        grid_dim: (n_ff.div_ceil(8), slots, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: smem_bytes.unwrap_or(0),
+                    }
                 } else {
                     LaunchConfig {
                         grid_dim: (n_ff.div_ceil(16), slots, 1),
@@ -926,7 +934,8 @@ impl InkKernels {
                 self.group(ids, m * top_k, ex.w.len() as u32)?;
                 let mut g = self.gs.borrow_mut();
                 let g = &mut *g;
-                let smem = self.smem_ok(ex.ty(), n_in) && (n_in / 64 * 36) * 16 <= 10368;
+                let smem_bytes = self.smem_tile(ex.ty(), n_in);
+                let smem = smem_bytes.is_some();
                 let mut lb = self.s.launch_builder(match &self.moe_s {
                     Some(f) if smem => &f.1,
                     _ => &self.moe_down_g,
@@ -937,13 +946,14 @@ impl InkKernels {
                     Some(sc) => lb.arg(sc),
                     None => lb.arg(&null),
                 };
-                lb.arg(&n_in).arg(&h);
-                if !smem {
-                    lb.arg(&ty);
-                }
+                lb.arg(&n_in).arg(&h).arg(&ty);
                 let slots = (m * top_k).min(ex.w.len() as u32);
                 let cfg = if smem {
-                    LaunchConfig { grid_dim: (h.div_ceil(16), slots, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }
+                    LaunchConfig {
+                        grid_dim: (h.div_ceil(16), slots, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: smem_bytes.unwrap_or(0),
+                    }
                 } else {
                     LaunchConfig { grid_dim: (h.div_ceil(32), slots, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }
                 };

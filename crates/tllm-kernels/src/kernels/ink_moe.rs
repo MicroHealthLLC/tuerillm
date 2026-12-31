@@ -1562,6 +1562,93 @@ unsafe fn nv_dot_gs(
     acc
 }
 
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn lds_u16_i(a: u32) -> u32 {
+    let r: u32;
+    core::arch::asm!("{{ .reg .u16 h; ld.shared.u16 h, [{a}]; cvt.u32.u16 {r}, h; }}", r = out(reg32) r, a = in(reg32) a, options(nostack));
+    r
+}
+
+/// 4-byte shared load from a 2-byte aligned address.
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn lds_u32_b2(a: u32) -> u32 {
+    let al = a & !3;
+    let lo = lds_u32_i(al);
+    if a & 2 != 0 {
+        let hi = lds_u32_i(al + 4);
+        (lo >> 16) | (hi << 16)
+    } else {
+        lo
+    }
+}
+
+/// [`q8_dot_g`] with the four weight rows read from shared memory.
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn q8_dot_gs(
+    rows: [u32; 4],
+    xq: [*const u8; 4],
+    xd: [*const f32; 4],
+    nt: u32,
+    n_in: u32,
+    lane: u32,
+) -> [f32; 16] {
+    let nblk = n_in / 32;
+    let sl = (lane & 7) * 4;
+    let mut acc = [0.0f32; 16];
+    let mut blk = lane >> 3;
+    while blk < nblk {
+        let mut x4 = [0u32; 4];
+        let mut dx = [0.0f32; 4];
+        un!(j < 4 => {
+            if (j as u32) < nt {
+                x4[j] = ldg_u32(xq[j].add(blk as usize * 32 + sl as usize));
+                dx[j] = *xd[j].add(blk as usize * 2 + (sl >> 4) as usize);
+            }
+        });
+        let mut w4 = [0u32; 4];
+        let mut dw = [0.0f32; 4];
+        un!(r < 4 => {
+            let b = rows[r] + blk * 34;
+            let d = lds_u16_i(b);
+            dw[r] = math::f16_to_f32(d as u8, (d >> 8) as u8);
+            w4[r] = lds_u32_b2(b + 2 + sl);
+        });
+        un!(j < 4 => {
+            if (j as u32) < nt {
+                un!(r < 4 => {
+                    acc[j * 4 + r] += dp4a(x4[j], w4[r], 0) as f32 * (dw[r] * dx[j]);
+                });
+            }
+        });
+        blk += 4;
+    }
+    acc
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn dot_gs(
+    ty: u32,
+    rows: [u32; 4],
+    xq: [*const u8; 4],
+    xd: [*const f32; 4],
+    nt: u32,
+    n_in: u32,
+    lane: u32,
+) -> [f32; 16] {
+    if ty == 44 {
+        nv_dot_gs(rows, xq, xd, nt, n_in, lane)
+    } else {
+        q8_dot_gs(rows, xq, xd, nt, n_in, lane)
+    }
+}
+
+#[cfg(feature = "mma")]
+core::arch::global_asm!(".extern .shared .align 16 .b8 ink_moe_dyn[];");
+
 /// Copy `n_rows` rows of `rb` bytes (`rb % 8 == 0`) into shared memory at `dst + r * rb`: with `extra_off == 0` the
 /// rows are `first..` (clamped to `last`); otherwise the first half are `first..` and the second half
 /// `extra_off + first..` (gate / up halves). All `nthr` threads of the block participate.
@@ -1614,6 +1701,7 @@ pub unsafe extern "ptx-kernel" fn ink_moe_up_s_f32(
     n_in: u32,
     n_ff: u32,
     top_k: u32,
+    ty: u32,
     beta: f32,
     lin_beta: f32,
 ) {
@@ -1629,9 +1717,9 @@ pub unsafe extern "ptx-kernel" fn ink_moe_up_s_f32(
     let off = *offs.add(e);
     let base = *eptrs.add(e) as *const u8;
     let s = if escale.is_null() { 1.0 } else { *escale.add(e) };
-    let rb = math::gguf_row_bytes(n_in as usize, 44) as u32;
+    let rb = math::gguf_row_bytes(n_in as usize, ty) as u32;
     let smem: u32;
-    core::arch::asm!(".shared .align 16 .b8 ink_up_s_smem[20736];", "mov.u32 {0}, ink_up_s_smem;", out(reg32) smem);
+    core::arch::asm!("mov.u32 {0}, ink_moe_dyn;", out(reg32) smem);
     // tile: 8 gate rows then 8 up rows
     stage_rows(smem, base, rb, ff0, n_ff - 1, 16, n_ff, t, 128);
     cp_async_wait_all_i();
@@ -1658,7 +1746,7 @@ pub unsafe extern "ptx-kernel" fn ink_moe_up_s_f32(
             xs[j] = xq.add(tok * n_in as usize);
             ds[j] = xd.add(tok * (n_in as usize / 16));
         });
-        let acc = nv_dot_gs(rows, xs, ds, nt, n_in, lane);
+        let acc = dot_gs(ty, rows, xs, ds, nt, n_in, lane);
         let val = reduce16(acc, lane);
         let partner = shfl_xor_f(val, 2);
         if upf == 0 && lane & 1 == 0 && jj < nt && (ifl == 0 || i1 != i0) {
@@ -1688,6 +1776,7 @@ pub unsafe extern "ptx-kernel" fn ink_moe_down_s_f32(
     escale: *const f32,
     n_in: u32,
     h: u32,
+    ty: u32,
 ) {
     let slot = _block_idx_y() as u32;
     if slot >= *n_active {
@@ -1701,9 +1790,9 @@ pub unsafe extern "ptx-kernel" fn ink_moe_down_s_f32(
     let off = *offs.add(e);
     let base = *eptrs.add(e) as *const u8;
     let s = if escale.is_null() { 1.0 } else { *escale.add(e) };
-    let rb = math::gguf_row_bytes(n_in as usize, 44) as u32;
+    let rb = math::gguf_row_bytes(n_in as usize, ty) as u32;
     let smem: u32;
-    core::arch::asm!(".shared .align 16 .b8 ink_dn_s_smem[10368];", "mov.u32 {0}, ink_dn_s_smem;", out(reg32) smem);
+    core::arch::asm!("mov.u32 {0}, ink_moe_dyn;", out(reg32) smem);
     stage_rows(smem, base, rb, rb0, h - 1, 16, 0, t, 128);
     cp_async_wait_all_i();
     _syncthreads();
@@ -1727,7 +1816,7 @@ pub unsafe extern "ptx-kernel" fn ink_moe_down_s_f32(
             xs[j] = mq.add(p as usize * n_in as usize);
             ds[j] = md.add(p as usize * (n_in as usize / 16));
         });
-        let acc = nv_dot_gs(rows, xs, ds, nt, n_in, lane);
+        let acc = dot_gs(ty, rows, xs, ds, nt, n_in, lane);
         let val = reduce16(acc, lane);
         if lane & 1 == 0 && jj < nt && r0 + rr < h {
             let p = sel4(pr, jj) as usize;
