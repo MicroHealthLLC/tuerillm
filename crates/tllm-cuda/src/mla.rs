@@ -79,6 +79,10 @@ impl BlockAllocator {
     /// Grow `table` to cover `tokens` tokens.
     pub fn ensure(&mut self, table: &mut Vec<u32>, tokens: usize, block_size: usize) -> Result<()> {
         let need = tokens.div_ceil(block_size);
+        anyhow::ensure!(
+            need.saturating_sub(table.len()) <= self.free.len(),
+            "MLA latent KV pool exhausted (raise the KV budget or lower concurrency)"
+        );
         while table.len() < need {
             table.push(
                 self.free.pop().context("MLA latent KV pool exhausted (raise the KV budget or lower concurrency)")?,
