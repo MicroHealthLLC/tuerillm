@@ -4020,7 +4020,7 @@ impl GpuDecoder {
                     add(&mut r, &s.x, &s.fo, m * hidden)?;
                 }
                 n_layers_done += 1;
-                if flush_every > 0 && n_layers_done % flush_every == 0 {
+                if flush_every > 0 && n_layers_done.is_multiple_of(flush_every) {
                     r.flush_submit();
                 }
             }
