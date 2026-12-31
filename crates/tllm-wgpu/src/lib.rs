@@ -27,6 +27,8 @@ mod gpu_qwen4_bench;
 mod gpu_qwen4_rec;
 mod gpu_qwen4_shaders;
 pub(crate) mod gpu_sample;
+#[doc(hidden)]
+pub mod host_import;
 pub(crate) mod host_tier;
 pub(crate) mod kquant_shaders;
 pub mod metal_mem;

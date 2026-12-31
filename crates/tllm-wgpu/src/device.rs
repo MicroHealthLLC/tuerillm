@@ -559,16 +559,24 @@ pub fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterInfo, wg
         }
     }
 
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("tllm-wgpu-compute"),
-            required_features,
-            required_limits: limits,
-            memory_hints: wgpu::MemoryHints::Performance,
-        },
-        None,
-    ))
-    .with_context(|| format!("failed to open wgpu device '{}'", info.name))?;
+    let desc = wgpu::DeviceDescriptor {
+        label: Some("tllm-wgpu-compute"),
+        required_features,
+        required_limits: limits,
+        memory_hints: wgpu::MemoryHints::Performance,
+    };
+    // Discrete Vulkan GPUs with a host expert tier: same device plus `VK_EXT_external_memory_host`, so the tier's
+    // banks can be the mapped model file itself (`host_import`).
+    let tier_device = if required_features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS) {
+        crate::host_import::open_device(&adapter, &desc)
+    } else {
+        None
+    };
+    let (device, queue) = match tier_device {
+        Some(dq) => dq,
+        None => pollster::block_on(adapter.request_device(&desc, None))
+            .with_context(|| format!("failed to open wgpu device '{}'", info.name))?,
+    };
 
     Ok((info, device, queue))
 }

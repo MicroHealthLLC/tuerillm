@@ -34,15 +34,27 @@ fn main() -> anyhow::Result<()> {
     if !be.gpu_note().is_empty() {
         eprintln!("gpu note: {}", be.gpu_note());
     }
-    // `TLLM_BENCH_TEXT=<file>`: prefill real text (routing statistics of synthetic ids are not representative).
-    let text_ids: Option<Vec<u32>> = std::env::var("TLLM_BENCH_TEXT").ok().and_then(|p| {
-        let text = std::fs::read_to_string(p).ok()?;
-        let tok = tllm_core::tokenizer::Tokenizer::from_gguf(&tllm_gguf::Gguf::open(&path).ok()?).ok()?;
-        tok.encode(&text, true, true).ok().filter(|v| v.len() > 16)
-    });
-    let toks = |n: usize, off: usize| -> Vec<u32> {
-        match &text_ids {
-            Some(ids) => (0..n).map(|i| ids[(i + off * 257) % ids.len()]).collect(),
+    // `TLLM_BENCH_TEXT=<file>[,<file>..]`: prefill real text (routing statistics of synthetic ids are not
+    // representative). With several files, rep `r` (the warm-up is rep 0) uses file `r % n`.
+    let tok = std::env::var("TLLM_BENCH_TEXT")
+        .ok()
+        .and_then(|_| tllm_core::tokenizer::Tokenizer::from_gguf(&tllm_gguf::Gguf::open(&path).ok()?).ok());
+    let texts: Vec<(String, Vec<u32>)> = std::env::var("TLLM_BENCH_TEXT")
+        .ok()
+        .map(|list| {
+            list.split(',')
+                .filter_map(|p| {
+                    let text = std::fs::read_to_string(p).ok()?;
+                    let ids = tok.as_ref()?.encode(&text, true, true).ok().filter(|v| v.len() > 16)?;
+                    Some((p.rsplit('/').next().unwrap_or(p).to_owned(), ids))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut cur_text = 0usize;
+    let toks = |n: usize, off: usize, cur: usize| -> Vec<u32> {
+        match texts.get(cur) {
+            Some((_, ids)) => (0..n).map(|i| ids[(i + off * 257) % ids.len()]).collect(),
             None => (0..n).map(|i| 1000 + ((i + off) * 7919 % 20000) as u32).collect(),
         }
     };
@@ -58,16 +70,19 @@ fn main() -> anyhow::Result<()> {
     let mut tg_rates = vec![];
     for rep in 0..=reps {
         let seq = 10 + rep as u64;
+        if !texts.is_empty() {
+            cur_text = rep % texts.len();
+        }
         let mut pos = 0usize;
         if depth > 0 {
-            for (ci, chunk) in toks(depth, rep).chunks(512).enumerate() {
+            for (ci, chunk) in toks(depth, rep, cur_text).chunks(512).enumerate() {
                 be.forward_step(&[item(seq, chunk.to_vec(), ci * 512)], &[true])?;
                 pos += chunk.len();
             }
         }
         let t = Instant::now();
         let mut last = 0u32;
-        let prompt = toks(pp, 3 + rep);
+        let prompt = toks(pp, 3 + rep, cur_text);
         let mut first_chunk = 0.0f64;
         for (ci, chunk) in prompt.chunks(512).enumerate() {
             let tc = Instant::now();
@@ -80,7 +95,8 @@ fn main() -> anyhow::Result<()> {
             pos += chunk.len();
         }
         let pp_rate = pp as f64 / t.elapsed().as_secs_f64();
-        eprintln!("residency_pre: {}", be.residency_snapshot());
+        let pre = be.residency_snapshot();
+        eprintln!("residency_pre: {pre}");
         let t = Instant::now();
         for _ in 0..tg {
             if let StepLogits::GreedyToken(tk) = be.forward_step(&[item(seq, vec![last], pos)], &[true])?[0] {
@@ -96,7 +112,20 @@ fn main() -> anyhow::Result<()> {
             tg_rates.push(tg_rate);
         }
         eprintln!("rep {rep}: pp{pp} {pp_rate:.1} t/s (first 512-chunk {first_chunk:.1} t/s)  tg{tg} {tg_rate:.2} t/s (depth {depth})");
-        eprintln!("residency: {}", be.residency_snapshot());
+        let post = be.residency_snapshot();
+        eprintln!("residency: {post}");
+        // Host-tier hit rate of the tg window alone (cumulative counters differenced).
+        let get = |v: &serde_json::Value, k: &str| v[k].as_f64();
+        if let (Some(h0), Some(m0), Some(h1), Some(m1)) =
+            (get(&pre, "tier_hits"), get(&pre, "tier_misses"), get(&post, "tier_hits"), get(&post, "tier_misses"))
+        {
+            let (h, m) = (h1 - h0, m1 - m0);
+            let name = texts.get(cur_text).map_or("synthetic", |t| t.0.as_str());
+            eprintln!(
+                "TGHIT rep {rep} text {name}: tg {tg_rate:.2} t/s, tier hit rate {:.4} ({h} hits, {m} misses)",
+                h / (h + m).max(1.0)
+            );
+        }
     }
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
     println!(

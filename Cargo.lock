@@ -3118,11 +3118,13 @@ name = "tllm-wgpu"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ash",
  "block",
  "bytemuck",
  "foreign-types-shared",
  "half",
  "libc",
+ "memmap2",
  "metal",
  "naga",
  "pollster",

@@ -950,6 +950,50 @@ pub struct WgpuBackend {
     report_age: u32,
 }
 
+/// The file ranges the weight upload loop of [`WgpuBackend::load`] will read (tensor index, start, length), started
+/// on worker threads ([`tllm_gguf::Gguf::populate_ahead`]), and the counter the loop advances. The second tuple
+/// element is the cumulative range bytes before each tensor. `None` when it would not help (file views map the file
+/// directly, or the platform is not Linux).
+type PopulatePlan = Option<(tllm_gguf::PopulateHandle, Vec<usize>)>;
+
+fn populate_plan(
+    gguf: &Arc<tllm_gguf::Gguf>,
+    plan: &TieredPlan,
+    cfg: &DesktopModelConfig,
+    vram_budget: u64,
+    owned_copies: bool,
+) -> (PopulatePlan, Arc<std::sync::atomic::AtomicUsize>) {
+    let consumed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    if !cfg!(target_os = "linux") || !owned_copies || std::env::var_os("TLLM_NO_POPULATE").is_some() {
+        return (None, consumed);
+    }
+    let mut ranges = Vec::new();
+    let mut prefix = Vec::with_capacity(gguf.tensors.len());
+    let mut cum = 0usize;
+    for (ti, t) in gguf.tensors.iter().enumerate() {
+        prefix.push(cum);
+        let len = if t.name.contains("_exps") && t.dims.len() >= 3 {
+            let n_exp = t.dims[2] as usize;
+            let mut vram_exps = plan.vram_experts_for(&t.name, layer_of_tensor(&t.name));
+            if !crate::expert_arena::cpu_overlap() && vram_budget > 0 && vram_exps < n_exp {
+                vram_exps = vram_exps.max(cfg.n_experts_used.clamp(1, n_exp));
+            }
+            t.n_bytes() / n_exp.max(1) * vram_exps.min(n_exp)
+        } else if plan.tier_of(&t.name) == Tier::GpuVram && t.dims.len() >= 2 {
+            t.n_bytes()
+        } else {
+            0
+        };
+        if len > 0 {
+            ranges.push((ti, 0, len));
+            cum += len;
+        }
+    }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 12);
+    let handle = gguf.populate_ahead(&ranges, threads, 6 << 30, consumed.clone());
+    (Some((handle, prefix)), consumed)
+}
+
 /// Layer index of a `blk.N.*` tensor name (0 when it has none).
 fn layer_of_tensor(name: &str) -> usize {
     name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0)
@@ -1221,7 +1265,9 @@ impl WgpuBackend {
 
     /// Load a GGUF model onto the selected `wgpu` GPU/iGPU adapter with tiered VRAM/RAM/mmap placement.
     pub fn load(path: &Path, budget: TieredBudget, prefer_gpu_idx: Option<usize>) -> Result<Self> {
+        crate::host_tier::mark("load start");
         let (adapter, device, queue) = open_device(prefer_gpu_idx)?;
+        crate::host_tier::mark("device open");
         let gguf = Arc::new(crate::arch_fix::open_gguf(path)?);
         let cfg = DesktopModelConfig::from_gguf(&gguf)?;
         cfg.ensure_supported()?;
@@ -1348,7 +1394,14 @@ impl WgpuBackend {
         let mut total_gpu_experts = 0usize;
         let mut gpu_bytes = 0u64;
 
-        for t in &gguf.tensors {
+        // Fault the bytes this loop reads into the page cache on worker threads, a few GiB ahead of the uploads.
+        let (populate, consumed) =
+            populate_plan(&gguf, &plan, &cfg, effective_budget.vram_bytes, !views_on && !streaming);
+        crate::host_tier::mark("populate started");
+        for (ti, t) in gguf.tensors.iter().enumerate() {
+            if let Some((_, prefix)) = &populate {
+                consumed.store(prefix[ti], std::sync::atomic::Ordering::Relaxed);
+            }
             if t.name.contains("_exps") && t.dims.len() >= 3 {
                 let lid = t
                     .name
@@ -1477,6 +1530,14 @@ impl WgpuBackend {
             "loaded WgpuBackend"
         );
 
+        consumed.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+        crate::host_tier::mark(&format!(
+            "upload loop done (in upload_packed_weight: {:.1}s for {:.1} GiB)",
+            crate::shaders::UPLOAD_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9,
+            crate::shaders::UPLOAD_BYTES.load(std::sync::atomic::Ordering::Relaxed) as f64 / (1u64 << 30) as f64
+        ));
+        drop(populate);
+        crate::host_tier::mark("weights uploaded");
         let model_bytes = gguf.total_tensor_bytes();
         // madvise(WILLNEED) the dense trunk (not the routed experts) so the first token does not page it in
         // 16 KiB at a time; the experts page in on demand, exactly like llama.cpp's mmap path.
@@ -1490,7 +1551,7 @@ impl WgpuBackend {
                 gguf.prefetch(t, 0, t.n_bytes());
             }
         }
-        let mut inner = CpuGgufBackend::from_parts(gguf, cfg, plan)?;
+        let mut inner = CpuGgufBackend::from_parts_gpu(gguf, cfg, plan)?;
         let mut accel = WgpuAccel {
             device,
             queue,
@@ -1505,7 +1566,9 @@ impl WgpuBackend {
             file_views,
         };
         crate::stream::build(&mut accel, &inner);
+        crate::host_tier::mark("stream built");
         let mut decoder = GpuDecoder::new(&inner, &accel);
+        crate::host_tier::mark("decoder built");
         if let Some(d) = &decoder {
             let (split_layers, min_resident_experts) = d.moe_split_stats();
             tracing::info!(
@@ -1532,6 +1595,15 @@ impl WgpuBackend {
         let ling_decoder = LingGpuDecoder::new(&inner, &accel);
         if ling_decoder.is_some() {
             tracing::info!("Ling GPU-resident graph enabled (decode, prefill, verify)");
+        }
+        if decoder.is_none()
+            && ink_decoder.is_none()
+            && q4_decoder.is_none()
+            && nemo_decoder.is_none()
+            && ling_decoder.is_none()
+        {
+            // No GPU graph: the CPU path keeps its RAM-tier experts after all.
+            inner.fill_ram_experts()?;
         }
         let mut gpu_note = String::new();
         // The self-check runs a CPU reference forward, which would page a whole larger-than-RAM file in.
