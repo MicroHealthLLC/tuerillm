@@ -1114,6 +1114,7 @@ pub(crate) fn upload_weight(s: &Arc<CudaStream>, raw: &Raw2D<'_>, keep_native: b
                     ty: GgmlType::Q8_0,
                     n_in: raw.n_in,
                     n_out: raw.n_out,
+                    out_scale: 1.0,
                 });
             }
             // No GPU kernel and a width Q8_0 cannot take: expand to F32.

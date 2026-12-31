@@ -455,7 +455,13 @@ impl QuantWeight {
     ) -> Result<Self> {
         if !ty.has_gpu_kernel() {
             let packed = requant_to_q8_0(ty, raw, n_in, n_out)?;
-            return Ok(Self { bytes: upload_padded(stream, &packed)?, ty: GgmlType::Q8_0, n_in, n_out });
+            return Ok(Self {
+                bytes: upload_padded(stream, &packed)?,
+                ty: GgmlType::Q8_0,
+                n_in,
+                n_out,
+                out_scale: 1.0,
+            });
         }
         if let Some((target_ty, packed)) = quantize_host_if_isq(ty, raw, n_in, n_out, isq)? {
             return Ok(Self { bytes: upload_padded(stream, &packed)?, ty: target_ty, n_in, n_out, out_scale: 1.0 });
