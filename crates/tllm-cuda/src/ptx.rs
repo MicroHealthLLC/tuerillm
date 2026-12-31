@@ -537,11 +537,20 @@ const MMVQ_TYPES: [(tllm_gguf::GgmlType, &str, u32); 24] = {
 const MMVQ_LEGACY_FROM: usize = 19;
 /// Dynamic shared memory of `mmq_<type>_nt{1,2,4,8}`: two stages of 64 raw weight rows (`nch` 16-byte chunks covering a
 /// block plus its misalignment, 16 B bank pad) and two stages of `8 * NT` `ActQ8` token rows (336 B).
-fn mmq_smem_bytes(block_bytes: u32, nt: u32) -> u32 {
-    let nch = (block_bytes + 29) / 16;
-    2 * 64 * (16 * nch + 16) + 2 * 336 * 8 * nt
+fn mmq_smem_bytes(ty: tllm_gguf::GgmlType, nt: u32) -> u32 {
+    use tllm_gguf::GgmlType::*;
+    let nch = (ty.block().1 as u32 + 29) / 16;
+    // grid tables staged in shared memory (words * 4)
+    let tbl = match ty {
+        IQ2XXS | IQ3S => 2048,
+        IQ2XS => 4096,
+        IQ3XXS => 1024,
+        IQ2S | IQ1S | IQ1M => 8192,
+        _ => 0,
+    };
+    2 * 64 * (16 * nch + 16) + 2 * 336 * 8 * nt + tbl
 }
-/// Upper bound passed to `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` for the mmq kernels (Q5_K, `NT = 8`: 69.6 KiB).
+/// Upper bound passed to `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` for the mmq kernels (IQ2_S / IQ1, `NT = 8`: 65 KiB).
 const MMQ_SMEM_MAX: i32 = 96 * 1024;
 
 /// Routes the legacy types through `mmvq` regardless of the environment (unit tests; [`prefer_native_mmvq`]).
@@ -3059,7 +3068,7 @@ impl Kernels {
                 grid_dim: (n_out.div_ceil(64).max(1), 1, 1),
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: mmq_smem_bytes(
-                    ty.block().1 as u32,
+                    ty,
                     match m {
                         0..=8 => 1,
                         9..=16 => 2,

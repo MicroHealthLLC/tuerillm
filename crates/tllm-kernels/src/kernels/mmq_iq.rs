@@ -15,8 +15,8 @@
 //!
 //! Entry points `mmq_<type>_nt{1,2,4,8}(y, w, act, m, n_in, n_out)` (`m <= 8 * NT`); `act` is `[m][n_in / 32]` `ActQ8`
 //! (`f32 d`, `i32 sum_q`, `i8 qs[32]`) blocks, `y` is `[m][n_out]` f32. Launch: `block = (128, 1, 1)`,
-//! `grid = (ceil(n_out / 64), 1, 1)`, dynamic shared memory `2 * 64 * (16 * nch + 16) + 2 * 336 * 8 * NT` with
-//! `nch = (block_bytes + 29) / 16`; `n_in % 256 == 0`; `w` 4-byte aligned and followed by 16 bytes of slack (the last
+//! `grid = (ceil(n_out / 64), 1, 1)`, dynamic shared memory `2 * 64 * (16 * nch + 16) + 2 * 336 * 8 * NT + 4 * TBL` with
+//! `nch = (block_bytes + 29) / 16` and `TBL` the grid-table words (0 for IQ4_XS / Q5_K) that the CTA stages in shared memory; `n_in % 256 == 0`; `w` 4-byte aligned and followed by 16 bytes of slack (the last
 //! chunk copy of the last row reads up to 15 bytes past it). Rows past `n_out` are clamped on load and not written.
 
 #![allow(unconditional_panic)]
@@ -83,7 +83,12 @@ trait MQ {
     /// Two scales per 32-weight sub-block (one per 16 weights).
     const SPLIT: bool = false;
     /// Decode sub-block `ib` (`0..8`) of the super-block at shared address `p` for lane column `t`.
-    unsafe fn frag(p: u32, ib: u32, t: u32) -> Frag;
+    /// Words of the shared-memory grid table copied by the CTA before the loop (`frag` reads it at `tb`).
+    const TBL: usize = 0;
+    unsafe fn table() -> *const u32 {
+        core::ptr::null()
+    }
+    unsafe fn frag(p: u32, ib: u32, t: u32, tb: u32) -> Frag;
 }
 
 /// Per-byte `0xff` where bit `j` of `nibble` is set (sign mask for 4 consecutive weights).
@@ -106,9 +111,13 @@ fn iq1_bytes(x: u32, c: u32) -> u32 {
 
 struct MIQ2XXS;
 impl MQ for MIQ2XXS {
+    const TBL: usize = 512;
+    unsafe fn table() -> *const u32 {
+        IQ2XXS_GRID.as_ptr()
+    }
     const BYTES: usize = 66;
     #[inline(always)]
-    unsafe fn frag(p: u32, ib: u32, t: u32) -> Frag {
+    unsafe fn frag(p: u32, ib: u32, t: u32, tb: u32) -> Frag {
         let qs = p + 2 + 8 * ib;
         let aux = s2(qs + 4);
         let ix = s2(qs);
@@ -120,7 +129,7 @@ impl MQ for MIQ2XXS {
             let grp = gs + 2 * j;
             let gi = (ix >> (8 * grp)) & 0xff;
             let sb = ksigns(aux >> (7 * grp)) & 0xff;
-            a[j as usize] = neg(tbl(&IQ2XXS_GRID, gi * 2 + h), smask(sb, h));
+            a[j as usize] = neg(lds(tb + 4 * (gi * 2 + h)), smask(sb, h));
             j += 1;
         }
         Frag { a, s: [s, s], mn: 0.0 }
@@ -129,10 +138,14 @@ impl MQ for MIQ2XXS {
 
 struct MIQ2XS;
 impl MQ for MIQ2XS {
+    const TBL: usize = 1024;
+    unsafe fn table() -> *const u32 {
+        IQ2XS_GRID.as_ptr()
+    }
     const SPLIT: bool = true;
     const BYTES: usize = 74;
     #[inline(always)]
-    unsafe fn frag(p: u32, ib: u32, t: u32) -> Frag {
+    unsafe fn frag(p: u32, ib: u32, t: u32, tb: u32) -> Frag {
         let (gs, h) = (t >> 1, t & 1);
         let scb = s8(p + 66 + ib);
         let d = sf16(p);
@@ -143,7 +156,7 @@ impl MQ for MIQ2XS {
             let grp = gs + 2 * j;
             let v = s16(p + 2 + (4 * ib + grp) * 2);
             let sb = ksigns(v >> 9) & 0xff;
-            a[j as usize] = neg(tbl(&IQ2XS_GRID, (v & 511) * 2 + h), smask(sb, h));
+            a[j as usize] = neg(lds(tb + 4 * ((v & 511) * 2 + h)), smask(sb, h));
             j += 1;
         }
         Frag { a, s, mn: 0.0 }
@@ -152,10 +165,14 @@ impl MQ for MIQ2XS {
 
 struct MIQ2S;
 impl MQ for MIQ2S {
+    const TBL: usize = 2048;
+    unsafe fn table() -> *const u32 {
+        IQ2S_GRID.as_ptr()
+    }
     const SPLIT: bool = true;
     const BYTES: usize = 82;
     #[inline(always)]
-    unsafe fn frag(p: u32, ib: u32, t: u32) -> Frag {
+    unsafe fn frag(p: u32, ib: u32, t: u32, tb: u32) -> Frag {
         let (gs, h) = (t >> 1, t & 1);
         let scb = s8(p + 74 + ib);
         let qh = s8(p + 66 + ib);
@@ -168,7 +185,7 @@ impl MQ for MIQ2S {
             let qs = s8(p + 2 + 4 * ib + grp);
             let sb = s8(p + 34 + 4 * ib + grp);
             let gi = qs | ((qh << (8 - 2 * grp)) & 0x300);
-            a[j as usize] = neg(tbl(&IQ2S_GRID, gi * 2 + h), smask(sb, h));
+            a[j as usize] = neg(lds(tb + 4 * (gi * 2 + h)), smask(sb, h));
             j += 1;
         }
         Frag { a, s, mn: 0.0 }
@@ -177,9 +194,13 @@ impl MQ for MIQ2S {
 
 struct MIQ3XXS;
 impl MQ for MIQ3XXS {
+    const TBL: usize = 256;
+    unsafe fn table() -> *const u32 {
+        IQ3XXS_GRID.as_ptr()
+    }
     const BYTES: usize = 98;
     #[inline(always)]
-    unsafe fn frag(p: u32, ib: u32, t: u32) -> Frag {
+    unsafe fn frag(p: u32, ib: u32, t: u32, tb: u32) -> Frag {
         let aux = s2(p + 66 + 4 * ib);
         let s = sf16(p) * ((aux >> 28) * 2 + 1) as f32 * 0.25;
         let mut a = [0u32; 2];
@@ -188,7 +209,7 @@ impl MQ for MIQ3XXS {
             let w = t + 4 * j;
             let idx = s8(p + 2 + 8 * ib + w);
             let sb = ksigns(aux >> (7 * (w >> 1))) & 0xff;
-            a[j as usize] = neg(tbl(&IQ3XXS_GRID, idx), smask(sb, w & 1));
+            a[j as usize] = neg(lds(tb + 4 * (idx)), smask(sb, w & 1));
             j += 1;
         }
         Frag { a, s: [s, s], mn: 0.0 }
@@ -197,9 +218,13 @@ impl MQ for MIQ3XXS {
 
 struct MIQ3S;
 impl MQ for MIQ3S {
+    const TBL: usize = 512;
+    unsafe fn table() -> *const u32 {
+        IQ3S_GRID.as_ptr()
+    }
     const BYTES: usize = 110;
     #[inline(always)]
-    unsafe fn frag(p: u32, ib: u32, t: u32) -> Frag {
+    unsafe fn frag(p: u32, ib: u32, t: u32, tb: u32) -> Frag {
         let qh = s8(p + 66 + ib);
         let scb = s8(p + 106 + (ib >> 1));
         let s = sf16(p) * (1 + 2 * ((scb >> (4 * (ib & 1))) & 0xf)) as f32;
@@ -209,7 +234,7 @@ impl MQ for MIQ3S {
             let w = t + 4 * j;
             let idx = s8(p + 2 + 8 * ib + w) | ((qh << (8 - w)) & 0x100);
             let sb = s8(p + 74 + 4 * ib + (w >> 1));
-            a[j as usize] = neg(tbl(&IQ3S_GRID, idx), smask(sb, w & 1));
+            a[j as usize] = neg(lds(tb + 4 * (idx)), smask(sb, w & 1));
             j += 1;
         }
         Frag { a, s: [s, s], mn: 0.0 }
@@ -218,9 +243,13 @@ impl MQ for MIQ3S {
 
 struct MIQ1S;
 impl MQ for MIQ1S {
+    const TBL: usize = 2048;
+    unsafe fn table() -> *const u32 {
+        IQ1S_GRID_GPU.as_ptr()
+    }
     const BYTES: usize = 50;
     #[inline(always)]
-    unsafe fn frag(p: u32, ib: u32, t: u32) -> Frag {
+    unsafe fn frag(p: u32, ib: u32, t: u32, tb: u32) -> Frag {
         let qh = s16(p + 34 + 2 * ib);
         let s = sf16(p) * (2 * ((qh >> 12) & 7) + 1) as f32 * 0.125;
         let c = if qh & 0x8000 != 0 { 9 } else { 7 };
@@ -230,7 +259,7 @@ impl MQ for MIQ1S {
             let w = t + 4 * j;
             let l = w >> 1;
             let gi = s8(p + 2 + 4 * ib + l) | (((qh >> (3 * l)) & 7) << 8);
-            let x = (tbl(&IQ1S_GRID_GPU, gi) >> (4 * (w & 1))) & 0x0f0f_0f0f;
+            let x = (lds(tb + 4 * (gi))>> (4 * (w & 1))) & 0x0f0f_0f0f;
             a[j as usize] = iq1_bytes(x, c);
             j += 1;
         }
@@ -240,10 +269,14 @@ impl MQ for MIQ1S {
 
 struct MIQ1M;
 impl MQ for MIQ1M {
+    const TBL: usize = 2048;
+    unsafe fn table() -> *const u32 {
+        IQ1S_GRID_GPU.as_ptr()
+    }
     const SPLIT: bool = true;
     const BYTES: usize = 56;
     #[inline(always)]
-    unsafe fn frag(p: u32, ib: u32, t: u32) -> Frag {
+    unsafe fn frag(p: u32, ib: u32, t: u32, tb: u32) -> Frag {
         let sc0 = s16(p + 48);
         let sc1 = s16(p + 50);
         let sc2 = s16(p + 52);
@@ -259,7 +292,7 @@ impl MQ for MIQ1M {
             let l = w >> 1;
             let qhl = s8(p + 32 + 2 * ib + (l >> 1)) >> (4 * (l & 1));
             let gi = s8(p + 4 * ib + l) | ((qhl & 7) << 8);
-            let x = (tbl(&IQ1S_GRID_GPU, gi) >> (4 * (w & 1))) & 0x0f0f_0f0f;
+            let x = (lds(tb + 4 * (gi))>> (4 * (w & 1))) & 0x0f0f_0f0f;
             a[j as usize] = iq1_bytes(x, if qhl & 8 != 0 { 9 } else { 7 });
             j += 1;
         }
@@ -271,7 +304,7 @@ struct MIQ4XS;
 impl MQ for MIQ4XS {
     const BYTES: usize = 136;
     #[inline(always)]
-    unsafe fn frag(p: u32, ib: u32, t: u32) -> Frag {
+    unsafe fn frag(p: u32, ib: u32, t: u32, tb: u32) -> Frag {
         let (lo, hi) = lut16(s4(p + 8 + 16 * ib + 4 * t), &KV_IQ4NL);
         let sl = s8(p + 4 + (ib >> 1));
         let sh = s16(p + 2);
@@ -286,7 +319,7 @@ impl MQ for MQ5K {
     const BYTES: usize = 176;
     const HAS_MIN: bool = true;
     #[inline(always)]
-    unsafe fn frag(p: u32, ib: u32, t: u32) -> Frag {
+    unsafe fn frag(p: u32, ib: u32, t: u32, tb: u32) -> Frag {
         let c = ib >> 1;
         let hi = 4 * (ib & 1);
         let qsp = p + 48 + 32 * c + 4 * t;
@@ -330,6 +363,11 @@ unsafe fn ldsf(a: u32) -> f32 {
 }
 
 #[inline(always)]
+unsafe fn sts(a: u32, v: u32) {
+    core::arch::asm!("st.shared.b32 [{a}], {v};", a = in(reg32) a, v = in(reg32) v, options(nostack));
+}
+
+#[inline(always)]
 unsafe fn cp16(dst: u32, src: *const u8) {
     core::arch::asm!("cp.async.cg.shared.global [{d}], [{s}], 16;", d = in(reg32) dst, s = in(reg64) src, options(nostack));
 }
@@ -342,6 +380,17 @@ unsafe fn cp_commit() {
 #[inline(always)]
 unsafe fn cp_wait1() {
     core::arch::asm!("cp.async.wait_group 1;", options(nostack));
+}
+
+/// `1.5 * 2^23` as f32 bits: an int32 `x` with `|x| < 2^22` added to it reads back as the float `1.5 * 2^23 + x`, so
+/// seeding the MMA accumulator with it makes the integer result a float after one `FADD` (`I2F` is a quarter-rate
+/// instruction on GA10x and was the bottleneck of the per-sub-block epilogue).
+const MAGIC: i32 = 0x4B40_0000;
+const MAGIC4: [i32; 4] = [MAGIC; 4];
+
+#[inline(always)]
+fn unmagic(x: i32) -> f32 {
+    f32::from_bits(x as u32) - 12582912.0
 }
 
 /// Weight rows per CTA (4 warps x 16).
@@ -373,6 +422,15 @@ unsafe fn mmq<T: MQ, const NT: usize>(y: *mut f32, w: *const u8, act: *const u8,
     let raw_bytes = ROWS * rs;
     let act0 = base + 2 * raw_bytes;
     let act_bytes = tok * ARS;
+    let tb = act0 + 2 * act_bytes;
+    {
+        let src = T::table();
+        let mut i = tid;
+        while i < T::TBL as u32 {
+            sts(tb + 4 * i, *src.add(i as usize));
+            i += 128;
+        }
+    }
     let wlow = w as usize as u32;
 
     // `cp.async` the raw weight chunks and activation blocks of super-block `kb` into `stage`.
@@ -427,42 +485,49 @@ unsafe fn mmq<T: MQ, const NT: usize>(y: *mut f32, w: *const u8, act: *const u8,
         let pa = base + stage * raw_bytes + ra * rs + ma;
         let pb = base + stage * raw_bytes + rbw * rs + mb;
         let ap = act0 + stage * act_bytes;
-        let mut sb = 0u32;
-        while sb < 8 {
-            let fa = T::frag(pa, sb, t);
-            let fb = T::frag(pb, sb, t);
-            macro_rules! tile {
-                ($i:literal) => {{
-                    let bp = ap + ($i * 8 + g) * ARS + sb * 40 + 8 + 4 * t;
-                    let (b0, b1) = (lds(bp), lds(bp + 16));
-                    let pd = ap + ($i * 8 + 2 * t) * ARS + sb * 40;
-                    let (da0, da1) = (ldsf(pd), ldsf(pd + ARS));
-                    let r = &mut acc[$i];
-                    if T::SPLIT {
-                        let lo_a = mma_k16(fa.a[0], fb.a[0], b0, [0; 4]);
-                        let hi_a = mma_k16(fa.a[1], fb.a[1], b1, [0; 4]);
-                        r[0] += da0 * (lo_a[0] as f32 * fa.s[0] + hi_a[0] as f32 * fa.s[1]);
-                        r[1] += da1 * (lo_a[1] as f32 * fa.s[0] + hi_a[1] as f32 * fa.s[1]);
-                        r[2] += da0 * (lo_a[2] as f32 * fb.s[0] + hi_a[2] as f32 * fb.s[1]);
-                        r[3] += da1 * (lo_a[3] as f32 * fb.s[0] + hi_a[3] as f32 * fb.s[1]);
-                    } else {
-                        let x = mma_k16(fa.a[1], fb.a[1], b1, mma_k16(fa.a[0], fb.a[0], b0, [0; 4]));
-                        r[0] += (da0 * fa.s[0]) * x[0] as f32;
-                        r[1] += (da1 * fa.s[0]) * x[1] as f32;
-                        r[2] += (da0 * fb.s[0]) * x[2] as f32;
-                        r[3] += (da1 * fb.s[0]) * x[3] as f32;
-                    }
-                    if T::HAS_MIN {
-                        let (s0, s1) = (lds(pd + 4) as i32 as f32 * da0, lds(pd + ARS + 4) as i32 as f32 * da1);
-                        r[0] -= s0 * fa.mn;
-                        r[1] -= s1 * fa.mn;
-                        r[2] -= s0 * fb.mn;
-                        r[3] -= s1 * fb.mn;
-                    }
-                }};
-            }
-            rep!(NT, tile);
-            sb += 1;
+        macro_rules! sbody {
+            ($sb:expr) => {{
+                let sb: u32 = $sb;
+            let fa = T::frag(pa, sb, t, tb);
+                let fb = T::frag(pb, sb, t, tb);
+                macro_rules! tile {
+                    ($i:literal) => {{
+                        let bp = ap + ($i * 8 + g) * ARS + sb * 40 + 8 + 4 * t;
+                        let (b0, b1) = (lds(bp), lds(bp + 16));
+                        let pd = ap + ($i * 8 + 2 * t) * ARS + sb * 40;
+                        let (da0, da1) = (ldsf(pd), ldsf(pd + ARS));
+                        let r = &mut acc[$i];
+                        if T::SPLIT {
+                            let lo_a = mma_k16(fa.a[0], fb.a[0], b0, MAGIC4);
+                            let hi_a = mma_k16(fa.a[1], fb.a[1], b1, MAGIC4);
+                            r[0] += da0 * (unmagic(lo_a[0]) * fa.s[0] + unmagic(hi_a[0]) * fa.s[1]);
+                            r[1] += da1 * (unmagic(lo_a[1]) * fa.s[0] + unmagic(hi_a[1]) * fa.s[1]);
+                            r[2] += da0 * (unmagic(lo_a[2]) * fb.s[0] + unmagic(hi_a[2]) * fb.s[1]);
+                            r[3] += da1 * (unmagic(lo_a[3]) * fb.s[0] + unmagic(hi_a[3]) * fb.s[1]);
+                        } else {
+                            let x = mma_k16(fa.a[1], fb.a[1], b1, mma_k16(fa.a[0], fb.a[0], b0, MAGIC4));
+                            r[0] += (da0 * fa.s[0]) * unmagic(x[0]);
+                            r[1] += (da1 * fa.s[0]) * unmagic(x[1]);
+                            r[2] += (da0 * fb.s[0]) * unmagic(x[2]);
+                            r[3] += (da1 * fb.s[0]) * unmagic(x[3]);
+                        }
+                        if T::HAS_MIN {
+                            let (s0, s1) = (unmagic(lds(pd + 4) as i32 + MAGIC) * da0, unmagic(lds(pd + ARS + 4) as i32 + MAGIC) * da1);
+                            r[0] -= s0 * fa.mn;
+                            r[1] -= s1 * fa.mn;
+                            r[2] -= s0 * fb.mn;
+                            r[3] -= s1 * fb.mn;
+                        }
+                    }};
+                }
+                rep!(NT, tile);
+            }};
+        }
+        let mut sb0 = 0u32;
+        while sb0 < 8 {
+            sbody!(sb0);
+            sbody!(sb0 + 1);
+            sb0 += 2;
         }
         _syncthreads();
         kb += 1;
