@@ -2976,6 +2976,9 @@ impl InklingGpuDecoder {
         let ip = &self.ip;
         for (p, n) in [
             (&ip.mix, "depth/mix"),
+            (&ip.mix_score, "depth/mix_score"),
+            (&ip.mix_out, "depth/mix_out"),
+            (&ip.mix_norm, "depth/mix_norm"),
             (&ip.conv, "conv/ink_conv"),
             (&ip.headnorm, "norm/headnorm"),
             (&ip.attn, "attn/ink_attn"),
@@ -2990,6 +2993,9 @@ impl InklingGpuDecoder {
             (&ip.group_jobs, "moe/group_jobs"),
         ] {
             out.insert(p as *const wgpu::ComputePipeline as usize, n.to_owned());
+        }
+        if let Some(p) = accel.pipelines.moe.mul_mat_id_decode_pipeline(GgmlType::NVFP4, 64) {
+            out.insert(p as *const wgpu::ComputePipeline as usize, "moe/mul_mat_id_NVFP4_decode".to_owned());
         }
         out
     }
