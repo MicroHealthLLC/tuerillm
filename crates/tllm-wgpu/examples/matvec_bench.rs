@@ -53,6 +53,12 @@ fn main() -> anyhow::Result<()> {
         let t_tree = tree.bench_matvec(&device, &queue, ty, &buf, n_in, n_out, rows, reps)?;
         let t_sg =
             sg.as_ref().map(|p| p.bench_matvec(&device, &queue, ty, &buf, n_in, n_out, rows, reps)).transpose()?;
+        if std::env::var_os("BENCH_GLU").is_some() {
+            let buf2 = upload_packed_weight(&device, "bench_w2", &w);
+            let g = sg.as_ref().unwrap_or(&tree).bench_glu(&device, &queue, ty, &buf, &buf2, n_in, n_out, reps)?;
+            let gb = (2 * n_out * row_bytes) as f64 / (g * 1e-3) / 1e9;
+            println!("  glu {ty:?}: {g:.4} ms, {gb:.1} GB/s");
+        }
         let best = t_sg.unwrap_or(t_tree).min(t_tree);
         let gbs = (n_out * row_bytes) as f64 / (best * 1e-3) / 1e9;
         match t_sg {

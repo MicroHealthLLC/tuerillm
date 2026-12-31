@@ -49,6 +49,13 @@ mod ssm;
 
 pub(crate) const PARAM_SLOT: u64 = 256;
 pub(crate) const PARAM_SLOTS: usize = 8192;
+/// Layers recorded between intermediate submits of a single-token decode graph (`TLLM_WGPU_SUBMIT_EVERY`, 0 = one
+/// submit per token). Overlaps host recording with GPU execution.
+fn submit_every() -> usize {
+    static E: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("TLLM_WGPU_SUBMIT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(4))
+}
+
 /// Maximum prompt tokens executed in one GPU command buffer (caps scratch VRAM to ~32 MiB).
 const DEFAULT_PREFILL_CHUNK: usize = 128;
 
@@ -1439,6 +1446,29 @@ impl<'a> Rec<'a> {
         );
     }
 
+    /// Submit everything recorded so far and keep recording into a fresh encoder / pass, so the GPU executes finished
+    /// layers while the host records the rest (record time is otherwise dead GPU time before the single submit).
+    /// Parameter slots are distinct per dispatch and `write_buffer`s apply in queue order, so later writes cannot touch
+    /// in-flight work. No-op while kernel timing (one timestamped pass per dispatch) is active.
+    fn flush_submit(&mut self) {
+        if self.timer.is_some() || self.pass.is_none() || self.enc.is_none() {
+            return;
+        }
+        self.pass = None;
+        let fresh = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_forward") });
+        let old = self.enc.replace(fresh).expect("checked above");
+        crate::profile::submit(self.queue, old.finish());
+        if let Some(enc) = self.enc.as_mut() {
+            self.pass = Some(
+                enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("gpu_forward"),
+                    timestamp_writes: None,
+                })
+                .forget_lifetime(),
+            );
+        }
+    }
+
     pub(crate) fn dispatch(
         &mut self,
         pipeline: &wgpu::ComputePipeline,
@@ -2823,6 +2853,12 @@ impl GpuDecoder {
             let mut attn_norm_done = false;
             let mut final_norm_done = false;
             let fuse_norms = !self.fused.no_fuse;
+            let flush_every = if m == 1 && d.dory.is_none() && self.moe_hot.iter().all(|&h| h == usize::MAX) {
+                submit_every()
+            } else {
+                0
+            };
+            let mut n_layers_done = 0usize;
             for (si, step) in steps.iter().enumerate() {
                 let xn_ready = std::mem::take(&mut attn_norm_done);
                 let (ph, il, cond) = match *step {
@@ -3982,6 +4018,10 @@ impl GpuDecoder {
                     res_pending = Some(&s.fo);
                 } else {
                     add(&mut r, &s.x, &s.fo, m * hidden)?;
+                }
+                n_layers_done += 1;
+                if flush_every > 0 && n_layers_done % flush_every == 0 {
+                    r.flush_submit();
                 }
             }
 
