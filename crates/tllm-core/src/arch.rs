@@ -118,7 +118,7 @@ impl Arch {
             "nemotron_h" | "nemotron_h_moe" | "nemotron-h" | "nemotronh" => Arch::NemotronH,
             "dory2" | "dory-2" => Arch::Dory2,
             "qwen4exp" | "qwen4" | "qwen4_moe" | "qwen4moe" | "qwen4_exp" => Arch::Qwen4,
-            "bailingmoe3" => Arch::Ling,
+            "bailingmoe3" | "bailing_moe_v3" | "bailing_moe_v3_vl" | "bailingmoe3_vl" => Arch::Ling,
             "glm5-next" | "glm5_next" => Arch::Glm5,
             "hy_v4_flash" | "hy-v4-flash" => Arch::Hy4,
             "mimo2" | "mimo_v2" | "mimov2" | "mimo-v2" => Arch::Mimo2,

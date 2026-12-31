@@ -213,6 +213,10 @@ pub fn gguf_row_bytes(n_in: usize, ggml_type: u32) -> usize {
         14 => n_in / 256 * 210,   // Q6_K
         15 => n_in / 256 * 292,   // Q8_K
         23 => n_in / 256 * 136,   // IQ4_XS
+        16 => n_in / 256 * 66,    // IQ2_XXS
+        18 => n_in / 256 * 98,    // IQ3_XXS
+        21 => n_in / 256 * 110,   // IQ3_S
+        22 => n_in / 256 * 82,    // IQ2_S
         34 => n_in / 256 * 54,    // TQ1_0
         35 => n_in / 256 * 66,    // TQ2_0
         39 => n_in / 32 * 17,     // MXFP4
@@ -471,8 +475,94 @@ pub unsafe fn dequant_gguf_elem(w: *const u8, e: usize, ggml_type: u32) -> f32 {
             let q = ((*w.add(base + 2 + (j >> 2)) >> ((j & 3) * 2)) & 3) as i32;
             d * ((q - 1) as f32)
         }
+        16 => {
+            // IQ2_XXS: 256 elems / 66 B (`f16 d`, 8 x (4 grid bytes + u32 scale|signs))
+            let base = (e / 256) * 66;
+            let idx = e & 255;
+            let (ib32, l, j) = (idx >> 5, (idx >> 3) & 3, idx & 7);
+            let off = base + 2 + ib32 * 8;
+            let d = f16_to_f32(*w.add(base), *w.add(base + 1));
+            let aux1 = u32::from_le_bytes([*w.add(off + 4), *w.add(off + 5), *w.add(off + 6), *w.add(off + 7)]);
+            let db = d * (0.5 + (aux1 >> 28) as f32) * 0.25;
+            let gi = *w.add(off + l) as usize;
+            let g = crate::iq_grids::IQ2XXS_GRID[gi * 2 + (j >> 2)];
+            let gv = ((g >> ((j & 3) * 8)) & 0xff) as f32;
+            let neg = (iq_ksign(((aux1 >> (7 * l)) & 127) as usize) >> j) & 1 != 0;
+            if neg {
+                -db * gv
+            } else {
+                db * gv
+            }
+        }
+        22 => {
+            // IQ2_S: 256 elems / 82 B (`f16 d`, `qs[32]`, `signs[32]`, `qh[8]`, `scales[8]`)
+            let base = (e / 256) * 82;
+            let idx = e & 255;
+            let (ib32, l, j) = (idx >> 5, (idx >> 3) & 3, idx & 7);
+            let d = f16_to_f32(*w.add(base), *w.add(base + 1));
+            let sc = *w.add(base + 74 + ib32);
+            let nib = if l < 2 { sc & 0x0f } else { sc >> 4 };
+            let dl = d * (0.5 + nib as f32) * 0.25;
+            let qh = *w.add(base + 66 + ib32) as usize;
+            let qs = *w.add(base + 2 + ib32 * 4 + l) as usize;
+            let signs = *w.add(base + 34 + ib32 * 4 + l);
+            let gi = qs | ((qh << (8 - 2 * l)) & 0x300);
+            let g = crate::iq_grids::IQ2S_GRID[gi * 2 + (j >> 2)];
+            let gv = ((g >> ((j & 3) * 8)) & 0xff) as f32;
+            if (signs >> j) & 1 != 0 {
+                -dl * gv
+            } else {
+                dl * gv
+            }
+        }
+        18 => {
+            // IQ3_XXS: 256 elems / 98 B (`f16 d`, `qs[64]`, `scales_and_signs[32]`)
+            let base = (e / 256) * 98;
+            let idx = e & 255;
+            let (ib32, l, j) = (idx >> 5, (idx >> 3) & 3, idx & 7);
+            let d = f16_to_f32(*w.add(base), *w.add(base + 1));
+            let so = base + 66 + 4 * ib32;
+            let aux = u32::from_le_bytes([*w.add(so), *w.add(so + 1), *w.add(so + 2), *w.add(so + 3)]);
+            let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
+            let gi = *w.add(base + 2 + ib32 * 8 + 2 * l + (j >> 2)) as usize;
+            let g = crate::iq_grids::IQ3XXS_GRID[gi];
+            let gv = ((g >> ((j & 3) * 8)) & 0xff) as f32;
+            if (iq_ksign(((aux >> (7 * l)) & 127) as usize) >> j) & 1 != 0 {
+                -db * gv
+            } else {
+                db * gv
+            }
+        }
+        21 => {
+            // IQ3_S: 256 elems / 110 B (`f16 d`, `qs[64]`, `qh[8]`, `signs[32]`, `scales[4]`)
+            let base = (e / 256) * 110;
+            let idx = e & 255;
+            let (ib32, l, j) = (idx >> 5, (idx >> 3) & 3, idx & 7);
+            let d = f16_to_f32(*w.add(base), *w.add(base + 1));
+            let sc = *w.add(base + 106 + (ib32 >> 1));
+            let nib = if ib32 & 1 == 0 { sc & 0x0f } else { sc >> 4 };
+            let db = d * (1 + 2 * nib as u32) as f32;
+            let qh = *w.add(base + 66 + ib32) as usize;
+            let half = j >> 2;
+            let qs = *w.add(base + 2 + ib32 * 8 + 2 * l + half) as usize;
+            let gi = qs | ((qh << (8 - 2 * l - half)) & 256);
+            let g = crate::iq_grids::IQ3S_GRID[gi];
+            let gv = ((g >> ((j & 3) * 8)) & 0xff) as f32;
+            let signs = *w.add(base + 74 + ib32 * 4 + l);
+            if (signs >> j) & 1 != 0 {
+                -db * gv
+            } else {
+                db * gv
+            }
+        }
         _ => 0.0,
     }
+}
+
+/// `ksigns_iq2xs[idx]` (7-bit sign pattern + parity bit), idx < 128.
+#[inline]
+pub fn iq_ksign(idx: usize) -> u8 {
+    ((crate::iq_grids::KSIGNS_IQ2XS[idx >> 2] >> ((idx & 3) * 8)) & 0xff) as u8
 }
 
 /// UE4M3 NVFP4 sub-block scale, halved (matches the doubled E2M1 code points; `0` / `0x7f` -> 0).
