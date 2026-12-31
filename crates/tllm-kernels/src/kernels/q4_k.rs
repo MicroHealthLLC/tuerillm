@@ -10,6 +10,16 @@
 
 #![allow(clippy::too_many_arguments)]
 
+/// Fully unrolled constant-index loop (keeps the small fragment arrays in registers, not `.local`).
+macro_rules! un {
+    ($i:ident < $lim:expr => $body:block) => {
+        un!(@go $i, $lim, $body; 0 1 2 3 4 5 6 7)
+    };
+    (@go $i:ident, $lim:expr, $body:block; $($n:literal)*) => {
+        $( { let $i: usize = $n; if $i < $lim $body } )*
+    };
+}
+
 use crate::math;
 use core::arch::nvptx::*;
 
@@ -120,15 +130,39 @@ fn inv_sqrt(x: f32) -> f32 {
     1.0 / math::sqrtf(x)
 }
 
+/// Quantize the 32 values held one per lane into the 40-byte `ActQ8` block `dst` (same layout and rounding as
+/// `quantize_act_q8_f32`: `[d: f32, sum_q: i32, qs: [i8; 32]]`).
+#[inline(always)]
+unsafe fn quant_warp(dst: *mut u8, v: f32, lane: u32) {
+    let av = if v < 0.0 { -v } else { v };
+    let amax = warp_max(av);
+    let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+    let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+    let sc = v * id;
+    let mut qi = if sc >= 0.0 { (sc + 0.5) as i32 } else { (sc - 0.5) as i32 };
+    if qi > 127 {
+        qi = 127;
+    } else if qi < -127 {
+        qi = -127;
+    }
+    let sum_q = warp_sum(qi as f32) as i32;
+    if lane == 0 {
+        *(dst as *mut f32) = d;
+        *(dst.add(4) as *mut i32) = sum_q;
+    }
+    *dst.add(8 + lane as usize) = (qi as i8) as u8;
+}
+
 // ------------------------------------------------------------------------------------------------
 // Hyper-connections
 // ------------------------------------------------------------------------------------------------
 
-/// Group RMS norm of every `(row, stream)` of `x [rows, hc, d]` times `gamma [hc * d]`.
-/// Launch: grid `(rows * hc)`, block 256.
+/// Group RMS norm of every `(row, stream)` of `x [rows, hc, d]` times `gamma [hc * d]`; also writes the `ActQ8`
+/// quantization of `xn` to `xa` (`d` a multiple of 32). Launch: grid `(rows * hc)`, block 256.
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn q4_hc_norm_f32(
     xn: *mut f32,
+    xa: *mut u8,
     x: *const f32,
     gamma: *const f32,
     d: u32,
@@ -149,10 +183,15 @@ pub unsafe extern "ptx-kernel" fn q4_hc_norm_f32(
     }
     let tot = block_sum(ss, red);
     let inv = inv_sqrt(tot / d as f32 + eps);
-    i = t;
-    while i < d as usize {
-        *xn.add(idx * d as usize + i) = *xp.add(i) * inv * *gamma.add(s * d as usize + i);
-        i += 256;
+    // warp `w` handles the 32-element act blocks `w, w + 8, ...`, one element per lane
+    let lane = (t & 31) as u32;
+    let mut g = t >> 5;
+    while g < d as usize / 32 {
+        let i = g * 32 + lane as usize;
+        let v = *xp.add(i) * inv * *gamma.add(s * d as usize + i);
+        *xn.add(idx * d as usize + i) = v;
+        quant_warp(xa.add((idx * (d as usize / 32) + g) * 40), v, lane);
+        g += 8;
     }
 }
 
@@ -161,6 +200,7 @@ pub unsafe extern "ptx-kernel" fn q4_hc_norm_f32(
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn q4_hc_act_f32(
     lo: *mut f32,
+    la: *mut u8,
     injw: *mut f32,
     v: *const f32,
     lo_dim: u32,
@@ -170,10 +210,15 @@ pub unsafe extern "ptx-kernel" fn q4_hc_act_f32(
 ) {
     let row = _block_idx_x() as usize;
     let t = _thread_idx_x() as usize;
-    let mut i = t;
-    while i < lo_dim as usize {
-        *lo.add(row * lo_dim as usize + i) = math::silu_one(*v.add(row * v_stride as usize + i) * inv_hc);
-        i += 256;
+    // warp `w` quantizes the act blocks `w, w + 8, ...` (`lo_dim` a multiple of 32)
+    let lane = (t & 31) as u32;
+    let mut g = t >> 5;
+    while g < lo_dim as usize / 32 {
+        let i = g * 32 + lane as usize;
+        let val = math::silu_one(*v.add(row * v_stride as usize + i) * inv_hc);
+        *lo.add(row * lo_dim as usize + i) = val;
+        quant_warp(la.add((row * (lo_dim as usize / 32) + g) * 40), val, lane);
+        g += 8;
     }
     if t < hc as usize {
         let x = *v.add(row * v_stride as usize + lo_dim as usize + t) * inv_hc;
@@ -183,7 +228,15 @@ pub unsafe extern "ptx-kernel" fn q4_hc_act_f32(
 
 /// `out[row, i] = mean_s xn[row, s, i] * sigmoid(gate[row, s, i])`. Launch: grid `(ceil(d / 256), rows)`, block 256.
 #[no_mangle]
-pub unsafe extern "ptx-kernel" fn q4_hc_mix_f32(out: *mut f32, xn: *const f32, gate: *const f32, d: u32, hc: u32) {
+pub unsafe extern "ptx-kernel" fn q4_hc_mix_f32(
+    out: *mut f32,
+    oa: *mut u8,
+    xn: *const f32,
+    gate: *const f32,
+    d: u32,
+    hc: u32,
+) {
+    // `d` is a multiple of 32, so a warp is either fully inside or fully outside `d`
     let i = _block_idx_x() as usize * 256 + _thread_idx_x() as usize;
     if i >= d as usize {
         return;
@@ -196,7 +249,9 @@ pub unsafe extern "ptx-kernel" fn q4_hc_mix_f32(out: *mut f32, xn: *const f32, g
         acc += *xn.add(o) * math::sigmoid_one(*gate.add(o));
         s += 1;
     }
-    *out.add(row * d as usize + i) = acc / hc as f32;
+    let v = acc / hc as f32;
+    *out.add(row * d as usize + i) = v;
+    quant_warp(oa.add((row * (d as usize / 32) + i / 32) * 40), v, (_thread_idx_x() & 31) as u32);
 }
 
 /// `res[row, s, i] += blk[row, i] * w[row, s]`. Launch: grid `(ceil(d / 256), rows)`, block 256.
@@ -208,6 +263,31 @@ pub unsafe extern "ptx-kernel" fn q4_hc_combine_f32(res: *mut f32, blk: *const f
     }
     let row = _block_idx_y() as usize;
     let b = *blk.add(row * d as usize + i);
+    let mut s = 0usize;
+    while s < hc as usize {
+        *res.add((row * hc as usize + s) * d as usize + i) += b * *w.add(row * hc as usize + s);
+        s += 1;
+    }
+}
+
+/// [`q4_hc_combine_f32`] for the FFN branch: `blk` plus the gated shared expert, `res[row, s, i] += (blk[row, i] +
+/// sigmoid(sg[row]) * sh[row, i]) * w[row, s]`. Launch: grid `(ceil(d / 256), rows)`, block 256.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q4_hc_combine2_f32(
+    res: *mut f32,
+    blk: *const f32,
+    sh: *const f32,
+    sg: *const f32,
+    w: *const f32,
+    d: u32,
+    hc: u32,
+) {
+    let i = _block_idx_x() as usize * 256 + _thread_idx_x() as usize;
+    if i >= d as usize {
+        return;
+    }
+    let row = _block_idx_y() as usize;
+    let b = *blk.add(row * d as usize + i) + math::sigmoid_one(*sg.add(row)) * *sh.add(row * d as usize + i);
     let mut s = 0usize;
     while s < hc as usize {
         *res.add((row * hc as usize + s) * d as usize + i) += b * *w.add(row * hc as usize + s);
@@ -386,10 +466,11 @@ pub unsafe extern "ptx-kernel" fn q4_gdn_conv_f32(
     out: *mut f32,
     x: *const f32,
     w: *const f32,
-    state: *const f32,
+    state: *mut f32,
     c_dim: u32,
     k: u32,
     stride: u32,
+    update: u32,
 ) {
     let c = _block_idx_x() as usize * 128 + _thread_idx_x() as usize;
     if c >= c_dim as usize {
@@ -410,6 +491,21 @@ pub unsafe extern "ptx-kernel" fn q4_gdn_conv_f32(
         j += 1;
     }
     *out.add(t as usize * c_dim as usize + c) = math::silu_one(acc);
+    if update != 0 {
+        // single-row step (`update` = 1, grid `y = 1`): shift this channel's history in place. Only this thread
+        // touches channel `c`, and it has already read all of it.
+        let mut r = 0isize;
+        while r < hist {
+            let u = 1 - hist + r;
+            let v = if u >= 0 {
+                *x.add(u as usize * stride as usize + c)
+            } else {
+                *state.add(c * hist as usize + (hist + u) as usize)
+            };
+            *state.add(c * hist as usize + r as usize) = v;
+            r += 1;
+        }
+    }
 }
 
 /// New conv state (the last `k-1` inputs). Launch: grid `(ceil(c / 128))`, block 128.
@@ -525,6 +621,7 @@ pub unsafe extern "ptx-kernel" fn q4_gdn_scan_f32(
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn q4_gdn_norm_f32(
     out: *mut f32,
+    oa: *mut u8,
     y: *const f32,
     z: *const f32,
     w: *const f32,
@@ -542,7 +639,9 @@ pub unsafe extern "ptx-kernel" fn q4_gdn_norm_f32(
     let ss = block_sum(v * v, red);
     let inv = inv_sqrt(ss / 128.0 + eps);
     let zz = *z.add(row * z_stride as usize + z_off as usize + h * 128 + t);
-    *out.add(idx * 128 + t) = v * inv * *w.add(t) * math::sigmoid_one(zz);
+    let o = v * inv * *w.add(t) * math::sigmoid_one(zz);
+    *out.add(idx * 128 + t) = o;
+    quant_warp(oa.add((idx * 4 + (t >> 5)) * 40), o, (t & 31) as u32);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -558,6 +657,10 @@ pub unsafe extern "ptx-kernel" fn q4_route_f32(
     logits: *const f32,
     n_exp: u32,
     top_k: u32,
+    sgl: *mut f32,
+    x: *const f32,
+    sgw: *const f32,
+    n_in: u32,
 ) {
     let sm = smem_f32();
     let red = sm;
@@ -593,6 +696,17 @@ pub unsafe extern "ptx-kernel" fn q4_route_f32(
     _syncthreads();
     if t < top_k as usize {
         *wts.add(row * top_k as usize + t) /= tot;
+    }
+    // shared-expert gate logit `<x, sgw>` rides along (one fewer launch per layer)
+    let mut sdot = 0.0f32;
+    let mut i = t;
+    while i < n_in as usize {
+        sdot += *x.add(row * n_in as usize + i) * *sgw.add(i);
+        i += 256;
+    }
+    let tot_s = block_sum(sdot, red);
+    if t == 0 {
+        *sgl.add(row) = tot_s;
     }
 }
 
@@ -738,7 +852,7 @@ pub unsafe extern "ptx-kernel" fn q4_attn_prep_f32(
     qw: *const f32,
     kw: *const f32,
     cs: *const f32,
-    pos0: u32,
+    dpos: *const u32,
     n_head: u32,
     n_kv: u32,
     hd: u32,
@@ -750,7 +864,7 @@ pub unsafe extern "ptx-kernel" fn q4_attn_prep_f32(
     let h = _block_idx_y() as usize;
     let t = _thread_idx_x() as usize;
     let hdu = hd as usize;
-    let pos = pos0 as usize + row;
+    let pos = *dpos as usize + row;
     if h >= (n_head + n_kv) as usize {
         // V head: plain copy to the cache
         let j = h - (n_head + n_kv) as usize;
@@ -796,7 +910,8 @@ pub unsafe extern "ptx-kernel" fn q4_attn_prep_f32(
 }
 
 /// Gated GQA attention, `hd = 256`: one block (4 warps, lane owns 8 dims) per `(row, head)`. Keys come from
-/// `sel[row, 0..n_sel]` (position, `-1` = skip) when `sel` is non-null, else `0..=pos0+row`.
+/// `sel[row, 0..n_sel]` (position, `-1` = skip) when `sel` is non-null, else `0..=pos0+row`; `pos0 = *dpos + row0`
+/// (the chunk start lives in device memory so decode steps can be CUDA-graph replayed).
 /// `out[row, h, :] = softmax(q k^T / sqrt(hd)) v * sigmoid(gate)`. Launch: grid `(rows, n_head)`, block 128.
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn q4_attn_f32(
@@ -807,7 +922,8 @@ pub unsafe extern "ptx-kernel" fn q4_attn_f32(
     vc: *const u16,
     sel: *const i32,
     n_sel: u32,
-    pos0: u32,
+    dpos: *const u32,
+    row0: u32,
     n_head: u32,
     n_kv: u32,
     scale: f32,
@@ -828,7 +944,7 @@ pub unsafe extern "ptx-kernel" fn q4_attn_f32(
         qv[i] = *qp.add(i) * scale;
         i += 1;
     }
-    let pos = pos0 as usize + row;
+    let pos = (*dpos + row0) as usize + row;
     let nk = if sel.is_null() { pos + 1 } else { n_sel as usize };
     let mut m = f32::NEG_INFINITY;
     let mut l = 0.0f32;
@@ -941,10 +1057,10 @@ pub unsafe extern "ptx-kernel" fn q4_idx_q_f32(
 
 /// Store the raw indexer keys of `rows` tokens at `raw[(pos0 + row) * 128]`. Launch: grid `(rows)`, block 128.
 #[no_mangle]
-pub unsafe extern "ptx-kernel" fn q4_idx_store_f32(raw: *mut f32, k: *const f32, pos0: u32) {
+pub unsafe extern "ptx-kernel" fn q4_idx_store_f32(raw: *mut f32, k: *const f32, dpos: *const u32) {
     let row = _block_idx_x() as usize;
     let t = _thread_idx_x() as usize;
-    *raw.add((pos0 as usize + row) * 128 + t) = *k.add(row * 128 + t);
+    *raw.add((*dpos as usize + row) * 128 + t) = *k.add(row * 128 + t);
 }
 
 /// Pooled key of group `g0 + b`: mean of `ratio` raw keys, RMS-normed with `kw`, roped at the group start position
@@ -955,14 +1071,21 @@ pub unsafe extern "ptx-kernel" fn q4_idx_pool_f32(
     raw: *const f32,
     kw: *const f32,
     cs: *const f32,
-    g0: u32,
+    dpos: *const u32,
+    m: u32,
     ratio: u32,
     rot: u32,
     eps: f32,
 ) {
     let red = smem_f32();
     let b = _block_idx_x() as usize;
-    let g = g0 as usize + b;
+    let p0 = *dpos as usize;
+    // groups completed by the chunk `[p0, p0 + m)`; surplus blocks of a statically-sized grid exit
+    let g0 = p0 / ratio as usize;
+    if b >= (p0 + m as usize) / ratio as usize - g0 {
+        return;
+    }
+    let g = g0 + b;
     let t = _thread_idx_x() as usize;
     let mut s = 0.0f32;
     let mut r = 0usize;
@@ -999,7 +1122,8 @@ pub unsafe extern "ptx-kernel" fn q4_idx_select_f32(
     scratch: *mut f32,
     iq: *const f32,
     pooled: *const f32,
-    pos0: u32,
+    dpos: *const u32,
+    row0: u32,
     nh: u32,
     ratio: u32,
     budget: u32,
@@ -1008,7 +1132,7 @@ pub unsafe extern "ptx-kernel" fn q4_idx_select_f32(
     let sm = smem_f32();
     let row = _block_idx_x() as usize;
     let t = _thread_idx_x() as usize;
-    let pos = pos0 as usize + row;
+    let pos = (*dpos + row0) as usize + row;
     let ng = (pos + 1) / ratio as usize;
     let kg = (budget / ratio) as usize;
     let n_sel = (budget + ratio - 1) as usize;
@@ -1130,4 +1254,562 @@ pub unsafe extern "ptx-kernel" fn q4_idx_select_f32(
             p += 256;
         }
     }
+}
+
+// ------------------------------------------------------------------------------------------------
+// dp4a expert GEMV (Q2_K / Q3_K weights against an `ActQ8` int8 activation, see `quantize_act_q8_f32`)
+// ------------------------------------------------------------------------------------------------
+
+#[inline(always)]
+unsafe fn dp4a(a: u32, b: u32, c: i32) -> i32 {
+    let out: i32;
+    core::arch::asm!("dp4a.s32.s32 {d}, {a}, {b}, {c};", d = out(reg32) out, a = in(reg32) a, b = in(reg32) b, c = in(reg32) c);
+    out
+}
+
+/// Aligned 32-bit read of a 2-byte-aligned address (K-quant blocks are 84 / 110 bytes).
+#[inline(always)]
+unsafe fn ld_u32_a2(p: *const u8) -> u32 {
+    (*(p as *const u16) as u32) | ((*(p.add(2) as *const u16) as u32) << 16)
+}
+
+const ONES4: u32 = 0x0101_0101;
+
+/// One lane's contribution of `Q2_K` super-block `blk` (lane layout of [`dot_q2k_lane`]); `xb` is the `ActQ8` run of the
+/// super-block's 8 act blocks.
+#[inline(always)]
+unsafe fn q2k_blk(blk: *const u8, xb: *const u8, h: u32, part: u32) -> f32 {
+    let d = h2f(*(blk.add(80) as *const u16));
+    let dmin = h2f(*(blk.add(82) as *const u16));
+    let qw = *(blk.add(16 + (h * 32 + part * 4) as usize) as *const u32);
+    let mut acc = 0.0f32;
+    let mut k = 0u32;
+    while k < 4 {
+        let w4 = (qw >> (2 * k)) & 0x0303_0303;
+        let xk = xb.add((h * 4 + k) as usize * 40);
+        let x4 = *(xk.add(8 + (part * 4) as usize) as *const u32);
+        let dx = *(xk as *const f32);
+        let sc = *blk.add((h * 8 + k * 2 + (part >> 2)) as usize) as u32;
+        let dp = dp4a(w4, x4, 0);
+        let sx = dp4a(x4, ONES4, 0);
+        acc += dx * (d * (sc & 15) as f32 * dp as f32 - dmin * (sc >> 4) as f32 * sx as f32);
+        k += 1;
+    }
+    acc
+}
+
+/// One lane's contribution of `Q3_K` super-block `blk` (lane layout of [`dot_q3k_lane`]).
+#[inline(always)]
+unsafe fn q3k_blk(blk: *const u8, xb: *const u8, h: u32, part: u32) -> f32 {
+    let d = h2f(*(blk.add(108) as *const u16));
+    let hw = ld_u32_a2(blk.add((part * 4) as usize));
+    let qw = ld_u32_a2(blk.add(32 + (h * 32 + part * 4) as usize));
+    let s0 = ld_u32_a2(blk.add(96));
+    let s1 = ld_u32_a2(blk.add(100));
+    let s2 = ld_u32_a2(blk.add(104));
+    let a0 = (s0 & 0x0f0f_0f0f) | ((s2 & 0x0303_0303) << 4);
+    let a1 = (s1 & 0x0f0f_0f0f) | (((s2 >> 2) & 0x0303_0303) << 4);
+    let a2 = ((s0 >> 4) & 0x0f0f_0f0f) | (((s2 >> 4) & 0x0303_0303) << 4);
+    let a3 = ((s1 >> 4) & 0x0f0f_0f0f) | (((s2 >> 6) & 0x0303_0303) << 4);
+    let (wa, wb) = if h == 0 { (a0, a1) } else { (a2, a3) };
+    let mut acc = 0.0f32;
+    let mut k = 0u32;
+    while k < 4 {
+        let low = (qw >> (2 * k)) & 0x0303_0303;
+        let hb = (hw >> (h * 4 + k)) & ONES4;
+        let w4 = low | (hb << 2);
+        let xk = xb.add((h * 4 + k) as usize * 40);
+        let x4 = *(xk.add(8 + (part * 4) as usize) as *const u32);
+        let dx = *(xk as *const f32);
+        let word = if k < 2 { wa } else { wb };
+        let sc = ((word >> (8 * (((k & 1) << 1) | (part >> 2)))) & 0xff) as i32 - 32;
+        let dp = dp4a(w4, x4, 0);
+        let sx = dp4a(x4, ONES4, 0);
+        acc += d * dx * sc as f32 * (dp - 4 * sx) as f32;
+        k += 1;
+    }
+    acc
+}
+
+/// Warp-wide dot products of `NR` weight rows (types `tys`: dp4a-capable `Q2_K` / `Q3_K`, anything else through the
+/// generic `row_dot` on the f32 activation `x`) against the activation; the loads of all rows of an iteration are
+/// issued together. Every lane returns the totals.
+#[inline(always)]
+unsafe fn dot_rows_q<const NR: usize>(
+    rows: [*const u8; NR],
+    tys: [u32; NR],
+    xa: *const u8,
+    x: *const f32,
+    n_in: u32,
+    lane: u32,
+) -> [f32; NR] {
+    let nsb = n_in >> 8;
+    let h = (lane >> 3) & 1;
+    let part = lane & 7;
+    let mut acc = [0.0f32; NR];
+    let mut b = lane >> 4;
+    while b < nsb {
+        let xb = xa.add(b as usize * 8 * 40);
+        un!(r < NR => {
+            let ty = tys[r];
+            if ty == 10 {
+                acc[r] += q2k_blk(rows[r].add(b as usize * 84), xb, h, part);
+            } else if ty == 11 {
+                acc[r] += q3k_blk(rows[r].add(b as usize * 110), xb, h, part);
+            }
+        });
+        b += 2;
+    }
+    let mut out = [0.0f32; NR];
+    un!(r < NR => {
+        out[r] = if tys[r] == 10 || tys[r] == 11 { warp_sum(acc[r]) } else { row_dot(rows[r], x, n_in, tys[r], lane) };
+    });
+    out
+}
+
+/// Gate + up expert GEMV, `silu(gate) * up`, and the `ActQ8` quantization of the result: one block (16 warps, 2 rows
+/// each) per 32 consecutive rows of one `(token, k)` pair. Writes `mid` (f32, read by the generic down fallback) and
+/// `ma [pair, n_ff / 32]`. Launch: grid `(n_ff / 32, rows * top_k)`, block 512.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q4_moe_upq_f32(
+    mid: *mut f32,
+    ma: *mut u8,
+    xa: *const u8,
+    x: *const f32,
+    ids: *const u32,
+    gptrs: *const u64,
+    uptrs: *const u64,
+    n_in: u32,
+    n_ff: u32,
+    top_k: u32,
+    tyg: u32,
+    tyu: u32,
+) {
+    let sm = smem_f32();
+    let pair = _block_idx_y() as usize;
+    let tok = pair / top_k as usize;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let warp = (t >> 5) as usize;
+    let e = *ids.add(pair) as usize;
+    let xr = x.add(tok * n_in as usize);
+    let xq = xa.add(tok * (n_in as usize / 32) * 40);
+    let gb = *gptrs.add(e) as *const u8;
+    let ub = *uptrs.add(e) as *const u8;
+    let rbg = math::gguf_row_bytes(n_in as usize, tyg);
+    let rbu = math::gguf_row_bytes(n_in as usize, tyu);
+    let i0 = _block_idx_x() as usize * 32 + warp * 2;
+    let r = dot_rows_q::<4>(
+        [gb.add(i0 * rbg), ub.add(i0 * rbu), gb.add((i0 + 1) * rbg), ub.add((i0 + 1) * rbu)],
+        [tyg, tyu, tyg, tyu],
+        xq,
+        xr,
+        n_in,
+        lane,
+    );
+    if lane == 0 {
+        *sm.add(warp * 2) = math::silu_one(r[0]) * r[1];
+        *sm.add(warp * 2 + 1) = math::silu_one(r[2]) * r[3];
+    }
+    _syncthreads();
+    if warp == 0 {
+        let v = *sm.add(lane as usize);
+        let row = _block_idx_x() as usize * 32 + lane as usize;
+        *mid.add(pair * n_ff as usize + row) = v;
+        quant_warp(ma.add((pair * (n_ff as usize / 32) + _block_idx_x() as usize) * 40), v, lane);
+    }
+}
+
+/// `out[row, r] = sum_k w_k * (down_e_k[r] . mid[row, k])` over int8-quantized `mid` (`ma [pair, n_in / 32]`): one block
+/// per 4 output rows, warp `w` handles row `w / 2` and the experts `(w & 1) * top_k / 2 ..`, partials meet in shared
+/// memory. Launch: grid `(h / 4, rows)`, block 256, `top_k` even and at most 16.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q4_moe_down_q_f32(
+    out: *mut f32,
+    ma: *const u8,
+    mid: *const f32,
+    ids: *const u32,
+    wts: *const f32,
+    dptrs: *const u64,
+    n_in: u32,
+    h: u32,
+    top_k: u32,
+    ty: u32,
+) {
+    let sm = smem_f32();
+    let tok = _block_idx_y() as usize;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let warp = (t >> 5) as usize;
+    let r = _block_idx_x() as usize * 4 + (warp >> 1);
+    let half = top_k as usize / 2;
+    let rb = math::gguf_row_bytes(n_in as usize, ty);
+    let mut total = 0.0f32;
+    let mut k0 = (warp & 1) * half;
+    let k_end = k0 + half;
+    while k0 < k_end {
+        let mut rows = [core::ptr::null::<u8>(); 4];
+        let mut coef = [0.0f32; 4];
+        let mut pairs = [0usize; 4];
+        un!(j < 4 => {
+            let kj = k0 + j;
+            let kk = if kj < k_end { kj } else { k0 };
+            let pair = tok * top_k as usize + kk;
+            pairs[j] = pair;
+            let e = *ids.add(pair) as usize;
+            rows[j] = (*dptrs.add(e) as *const u8).add(r * rb);
+            coef[j] = if kj < k_end { *wts.add(pair) } else { 0.0 };
+        });
+        if ty == 10 || ty == 11 {
+            let nsb = n_in >> 8;
+            let h2 = (lane >> 3) & 1;
+            let part = lane & 7;
+            let mut acc = [0.0f32; 4];
+            let mut b = lane >> 4;
+            while b < nsb {
+                un!(j < 4 => {
+                    let xb = ma.add(pairs[j] * (n_in as usize / 32) * 40 + b as usize * 8 * 40);
+                    acc[j] += if ty == 10 {
+                        q2k_blk(rows[j].add(b as usize * 84), xb, h2, part)
+                    } else {
+                        q3k_blk(rows[j].add(b as usize * 110), xb, h2, part)
+                    };
+                });
+                b += 2;
+            }
+            total += warp_sum(acc[0]) * coef[0]
+                + warp_sum(acc[1]) * coef[1]
+                + warp_sum(acc[2]) * coef[2]
+                + warp_sum(acc[3]) * coef[3];
+        } else {
+            un!(j < 4 => {
+                if coef[j] != 0.0 {
+                    total += row_dot(rows[j], mid.add(pairs[j] * n_in as usize), n_in, ty, lane) * coef[j];
+                }
+            });
+        }
+        k0 += 4;
+    }
+    if lane == 0 {
+        *sm.add(warp) = total;
+    }
+    _syncthreads();
+    if t < 4 {
+        *out.add(tok * h as usize + _block_idx_x() as usize * 4 + t as usize) =
+            *sm.add(t as usize * 2) + *sm.add(t as usize * 2 + 1);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Router (GEMV + softmax + top-k in one launch), shared-expert GEMVs, fused Gated-DeltaNet scan
+// ------------------------------------------------------------------------------------------------
+
+#[inline(always)]
+unsafe fn fence_gpu() {
+    core::arch::asm!("fence.acq_rel.gpu;");
+}
+
+#[inline(always)]
+unsafe fn atomic_inc(p: *mut u32) -> u32 {
+    let o: u32;
+    core::arch::asm!("atom.global.add.u32 {o}, [{p}], 1;", o = out(reg32) o, p = in(reg64) p);
+    o
+}
+
+#[inline(always)]
+unsafe fn warp_min_u(mut v: u32) -> u32 {
+    let mut o = 16;
+    while o > 0 {
+        let x = shfl_xor(f32::from_bits(v), o).to_bits();
+        if x < v {
+            v = x;
+        }
+        o >>= 1;
+    }
+    v
+}
+
+/// Single-token router: `logits = W x` over `n_exp` f32 rows (4 per block), then the **last block to finish** runs
+/// softmax + top-`top_k` (ties -> lowest index, renormalised) and the shared-expert gate logit `<x, sgw>`.
+/// `counter [rows]` must be zero on entry and is left zero. Launch: grid `(n_exp / 4, rows)`, block 128.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q4_router_f32(
+    ids: *mut u32,
+    wts: *mut f32,
+    sgl: *mut f32,
+    logits: *mut f32,
+    counter: *mut u32,
+    x: *const f32,
+    rw: *const f32,
+    sgw: *const f32,
+    n_exp: u32,
+    top_k: u32,
+    n_in: u32,
+) {
+    let sm = smem_f32();
+    let row = _block_idx_y() as usize;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let warp = (t >> 5) as usize;
+    let e = _block_idx_x() as usize * 4 + warp;
+    let xr = x.add(row * n_in as usize);
+    if e < n_exp as usize {
+        let wr = rw.add(e * n_in as usize);
+        let mut acc = 0.0f32;
+        let mut i = lane as usize * 4;
+        while i < n_in as usize {
+            let a = *(wr.add(i) as *const [f32; 4]);
+            let b = *(xr.add(i) as *const [f32; 4]);
+            acc += a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+            i += 128;
+        }
+        let tot = warp_sum(acc);
+        if lane == 0 {
+            *logits.add(row * n_exp as usize + e) = tot;
+        }
+    }
+    fence_gpu();
+    _syncthreads();
+    let flag = sm.add(64) as *mut u32;
+    if t == 0 {
+        let prev = atomic_inc(counter.add(row));
+        *flag = (prev == _grid_dim_x() as u32 - 1) as u32;
+    }
+    _syncthreads();
+    if *flag == 0 {
+        return;
+    }
+    fence_gpu();
+    if t == 0 {
+        *counter.add(row) = 0;
+    }
+    // shared-expert gate logit
+    let mut sdot = 0.0f32;
+    let mut i = t as usize;
+    while i < n_in as usize {
+        sdot += *xr.add(i) * *sgw.add(i);
+        i += 128;
+    }
+    let tot_s = block_sum(sdot, sm);
+    if t == 0 {
+        *sgl.add(row) = tot_s;
+    }
+    if warp != 0 {
+        return;
+    }
+    // softmax + top-k on warp 0: expert `lane + 32 j` lives in `p[j]` (n_exp <= 256)
+    let lg = logits.add(row * n_exp as usize);
+    let mut p = [f32::NEG_INFINITY; 8];
+    un!(j < 8 => {
+        let ei = lane as usize + 32 * j;
+        if ei < n_exp as usize {
+            p[j] = core::ptr::read_volatile(lg.add(ei));
+        }
+    });
+    let mut mx = f32::NEG_INFINITY;
+    un!(j < 8 => { if p[j] > mx { mx = p[j]; } });
+    let mx = warp_max(mx);
+    let mut sum = 0.0f32;
+    un!(j < 8 => {
+        let ex = if p[j] > f32::NEG_INFINITY { math::expf(p[j] - mx) } else { 0.0 };
+        p[j] = ex;
+        sum += ex;
+    });
+    let sum = warp_sum(sum);
+    un!(j < 8 => { p[j] /= sum; });
+    let mut tot = 0.0f32;
+    let mut my_idx = 0u32;
+    let mut my_w = 0.0f32;
+    let mut k = 0u32;
+    while k < top_k {
+        let mut best = -1.0f32;
+        let mut bi = 0xffff_ffffu32;
+        un!(j < 8 => {
+            if p[j] > best {
+                best = p[j];
+                bi = lane + 32 * j as u32;
+            }
+        });
+        let gbest = warp_max(best);
+        let cand = if best == gbest { bi } else { 0xffff_ffffu32 };
+        let idx = warp_min_u(cand);
+        if (idx & 31) == lane {
+            let jj = (idx >> 5) as usize;
+            un!(j < 8 => { if j == jj { p[j] = -1.0; } });
+        }
+        if lane == k {
+            my_idx = idx;
+            my_w = gbest;
+        }
+        tot += gbest;
+        k += 1;
+    }
+    if lane < top_k {
+        *ids.add(row * top_k as usize + lane as usize) = my_idx;
+        *wts.add(row * top_k as usize + lane as usize) = my_w / tot;
+    }
+}
+
+/// One `Q8_0` block (34 bytes) dot product against the matching `ActQ8` block.
+#[inline(always)]
+unsafe fn q8_blk(blk: *const u8, xk: *const u8) -> f32 {
+    let mut acc = 0i32;
+    let mut i = 0usize;
+    while i < 8 {
+        let w = ld_u32_a2(blk.add(2 + 4 * i));
+        let xv = *(xk.add(8 + 4 * i) as *const u32);
+        acc = dp4a(w, xv, acc);
+        i += 1;
+    }
+    h2f(*(blk as *const u16)) * *(xk as *const f32) * acc as f32
+}
+
+/// Lane partial of a `Q8_0` row dot product (`n_in / 32` blocks strided over the 32 lanes).
+#[inline(always)]
+unsafe fn q8_row_lane(row: *const u8, xa: *const u8, n_in: u32, lane: u32) -> f32 {
+    let nb = n_in >> 5;
+    let mut acc = 0.0f32;
+    let mut b = lane;
+    while b < nb {
+        acc += q8_blk(row.add(b as usize * 34), xa.add(b as usize * 40));
+        b += 32;
+    }
+    acc
+}
+
+/// Shared-expert gate + up (`Q8_0`), `silu(gate) * up`, and the `ActQ8` quantization of the result: block (16 warps,
+/// 2 rows each) per 32 rows. Single token. Launch: grid `(n_out / 32)`, block 512.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q4_sh_gu_f32(oa: *mut u8, wg: *const u8, wu: *const u8, xa: *const u8, n_in: u32) {
+    let sm = smem_f32();
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let warp = (t >> 5) as usize;
+    let rb = (n_in as usize / 32) * 34;
+    let i0 = _block_idx_x() as usize * 32 + warp * 2;
+    let g0 = q8_row_lane(wg.add(i0 * rb), xa, n_in, lane);
+    let u0 = q8_row_lane(wu.add(i0 * rb), xa, n_in, lane);
+    let g1 = q8_row_lane(wg.add((i0 + 1) * rb), xa, n_in, lane);
+    let u1 = q8_row_lane(wu.add((i0 + 1) * rb), xa, n_in, lane);
+    let (g0, u0, g1, u1) = (warp_sum(g0), warp_sum(u0), warp_sum(g1), warp_sum(u1));
+    if lane == 0 {
+        *sm.add(warp * 2) = math::silu_one(g0) * u0;
+        *sm.add(warp * 2 + 1) = math::silu_one(g1) * u1;
+    }
+    _syncthreads();
+    if warp == 0 {
+        quant_warp(oa.add(_block_idx_x() as usize * 40), *sm.add(lane as usize), lane);
+    }
+}
+
+/// `y[r] = W[r] . x` for `Q8_0` rows against an `ActQ8` activation, one warp per row. Launch: grid `(ceil(n_out / 4))`,
+/// block 128.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q4_gemv_q8_0_f32(y: *mut f32, w: *const u8, xa: *const u8, n_in: u32, n_out: u32) {
+    let t = _thread_idx_x() as u32;
+    let r = _block_idx_x() as usize * 4 + (t >> 5) as usize;
+    if r >= n_out as usize {
+        return;
+    }
+    let rb = (n_in as usize / 32) * 34;
+    let tot = warp_sum(q8_row_lane(w.add(r * rb), xa, n_in, t & 31));
+    if t & 31 == 0 {
+        *y.add(r) = tot;
+    }
+}
+
+/// Gated delta rule for a chunk of `rows` tokens fused with the per-head RMS norm, `sigmoid(z)` gate and `ActQ8`
+/// quantization of its output. One block (16 warps) per value head; warp `w` owns the state rows `8 w .. 8 w + 8`,
+/// lane `l` the key columns `4 l .. 4 l + 4` of each (state row = `[128 (k)]` contiguous). Output rows `[rows, nv *
+/// 128]`. Launch: grid `(nv)`, block 512.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q4_gdn_scan2_f32(
+    out: *mut f32,
+    oa: *mut u8,
+    qkv: *const f32,
+    ba: *const f32,
+    a_neg: *const f32,
+    dt: *const f32,
+    state: *mut f32,
+    z: *const f32,
+    zw: *const f32,
+    rows: u32,
+    nk: u32,
+    nv: u32,
+    qkv_stride: u32,
+    ba_stride: u32,
+    z_stride: u32,
+    z_off: u32,
+    eps: f32,
+) {
+    let sm = smem_f32();
+    let red = sm;
+    let qn = sm.add(32);
+    let kn = sm.add(160);
+    let ys = sm.add(288);
+    let hv = _block_idx_x() as usize;
+    let t = _thread_idx_x() as usize;
+    let lane = (t & 31) as u32;
+    let warp = t >> 5;
+    let kh = hv % nk as usize;
+    let key_off = nk as usize * 128;
+    let val_off = 2 * key_off;
+    let mut s = [[0.0f32; 4]; 8];
+    un!(r < 8 => {
+        let p = state.add((hv * 128 + warp * 8 + r) * 128 + lane as usize * 4);
+        s[r] = *(p as *const [f32; 4]);
+    });
+    let mut tk = 0usize;
+    while tk < rows as usize {
+        let base = qkv.add(tk * qkv_stride as usize);
+        let qv = if t < 128 { *base.add(kh * 128 + t) } else { 0.0 };
+        let kv_ = if t < 128 { *base.add(key_off + kh * 128 + t) } else { 0.0 };
+        let sq = block_sum(qv * qv, red);
+        let sk = block_sum(kv_ * kv_, red);
+        let qs = inv_sqrt(sq + 1e-6) * inv_sqrt(128.0);
+        let ks = inv_sqrt(sk + 1e-6);
+        if t < 128 {
+            *qn.add(t) = qv * qs;
+            *kn.add(t) = kv_ * ks;
+        }
+        _syncthreads();
+        let bap = ba.add(tk * ba_stride as usize);
+        let beta = math::sigmoid_one(*bap.add(hv));
+        let g = *a_neg.add(hv) * math::softplus_one(*bap.add(nv as usize + hv) + *dt.add(hv));
+        let decay = math::expf(g);
+        let q4 = *(qn.add(lane as usize * 4) as *const [f32; 4]);
+        let k4 = *(kn.add(lane as usize * 4) as *const [f32; 4]);
+        un!(r < 8 => {
+            let vi = warp * 8 + r;
+            let kvd = warp_sum(s[r][0] * k4[0] + s[r][1] * k4[1] + s[r][2] * k4[2] + s[r][3] * k4[3]);
+            let delta = (*base.add(val_off + hv * 128 + vi) - decay * kvd) * beta;
+            let mut o = 0.0f32;
+            let mut j = 0;
+            while j < 4 {
+                s[r][j] = decay * s[r][j] + delta * k4[j];
+                o += s[r][j] * q4[j];
+                j += 1;
+            }
+            let o = warp_sum(o);
+            if lane == 0 {
+                *ys.add(vi) = o;
+            }
+        });
+        _syncthreads();
+        let yv = if t < 128 { *ys.add(t) } else { 0.0 };
+        let ss = block_sum(yv * yv, red);
+        if t < 128 {
+            let inv = inv_sqrt(ss / 128.0 + eps);
+            let zz = *z.add(tk * z_stride as usize + z_off as usize + hv * 128 + t);
+            let o = yv * inv * *zw.add(t) * math::sigmoid_one(zz);
+            *out.add((tk * nv as usize + hv) * 128 + t) = o;
+            quant_warp(oa.add(((tk * nv as usize + hv) * 4 + warp) * 40), o, lane);
+        }
+        _syncthreads();
+        tk += 1;
+    }
+    un!(r < 8 => {
+        let p = state.add((hv * 128 + warp * 8 + r) * 128 + lane as usize * 4);
+        *(p as *mut [f32; 4]) = s[r];
+    });
 }
