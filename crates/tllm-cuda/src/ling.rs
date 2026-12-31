@@ -163,6 +163,7 @@ struct LingKernels {
     route: CudaFunction,
     moe_up: CudaFunction,
     moe_down: CudaFunction,
+    dequant: CudaFunction,
     moe_sched: CudaFunction,
     moe_combine: CudaFunction,
     /// grouped tensor-core expert GEMM (`sm_80+` PTX only)
@@ -196,6 +197,7 @@ impl LingKernels {
             route: f("ling_route_f32")?,
             moe_up: f("ling_moe_up_f32")?,
             moe_down: f("ling_moe_down_f32")?,
+            dequant: f("ling_dequant_bf16_f32")?,
             moe_sched: f("ling_moe_sched_f32")?,
             moe_combine: f("ling_moe_combine_f32")?,
             moe_gemm: module.load_function("ling_moe_gemm_f32").ok(),
@@ -576,6 +578,11 @@ pub struct LingBackend {
     /// experts resident in VRAM / host-pinned (per bank), for the load report
     pub expert_split: (usize, usize),
     prof: bool,
+    /// `TLLM_LING_SKIP=kda,mla,moe,shared` (timing experiments only: the output is garbage)
+    skip: String,
+    grouped_min: usize,
+    /// bf16 dequantisation scratch (weight, activation) of the dense prefill GEMM, grown on demand
+    dense_scratch: std::cell::RefCell<(Option<CudaSlice<u16>>, Option<CudaSlice<u16>>)>,
     prof_acc: std::cell::RefCell<(Option<std::time::Instant>, std::collections::BTreeMap<&'static str, f64>)>,
 }
 
@@ -785,6 +792,12 @@ impl LingBackend {
             graphs_broken: std::cell::Cell::new(false),
             expert_split: (n_res, n_host),
             prof: std::env::var("TLLM_LING_PROF").is_ok(),
+            skip: std::env::var("TLLM_LING_SKIP").unwrap_or_default(),
+            dense_scratch: Default::default(),
+            grouped_min: std::env::var("TLLM_LING_GROUPED_MIN")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(GROUPED_MIN_ROWS),
             prof_acc: Default::default(),
         })
     }
@@ -860,8 +873,46 @@ impl LingBackend {
         act: &CudaSlice<u8>,
         m: usize,
     ) -> Result<()> {
+        if m > 1 && self.dense_prefill(w, y, x, m)? {
+            return Ok(());
+        }
         let a = if m == 1 && w.n_in.is_multiple_of(32) { Some(act) } else { None };
         w.matmul(&self.k, y, x, a, m as u32)
+    }
+
+    /// Prefill GEMM for the dense (non-expert) weights of any quantisation: dequantise the weight to bf16 once per call
+    /// (bandwidth-cheap next to the GEMM) and run the pipelined tensor-core GEMM. `false`: not applicable.
+    fn dense_prefill(&self, w: &QuantWeight, y: &mut CudaSlice<f32>, x: &CudaSlice<f32>, m: usize) -> Result<bool> {
+        use tllm_gguf::GgmlType::{MXFP4, Q8_0};
+        let Some(min_m) = self.k.gemm_pipe_min_m() else { return Ok(false) };
+        if m < min_m as usize
+            || !w.n_in.is_multiple_of(32)
+            || !w.n_out.is_multiple_of(8)
+            || matches!(w.ty, Q8_0 | MXFP4)
+            || self.skip.contains("nodense")
+        {
+            return Ok(false);
+        }
+        let mut guard = self.dense_scratch.borrow_mut();
+        let sc = &mut *guard;
+        let (nw, nx) = (w.n_in * w.n_out, m * w.n_in);
+        if sc.0.as_ref().is_none_or(|b| b.len() < nw) {
+            sc.0 = None;
+            sc.0 = Some(self.s.alloc_zeros::<u16>(nw)?);
+        }
+        if sc.1.as_ref().is_none_or(|b| b.len() < nx) {
+            sc.1 = None;
+            sc.1 = Some(self.s.alloc_zeros::<u16>(nx)?);
+        }
+        let (ws, xs) = (sc.0.as_mut().expect("weight scratch"), sc.1.as_mut().expect("activation scratch"));
+        let (n_in, n_out, ty) = (w.n_in as u32, w.n_out as u32, w.ty as u32);
+        {
+            let mut lb = self.s.launch_builder(&self.lk.dequant);
+            lb.arg(&mut *ws).arg(&w.bytes).arg(&n_in).arg(&n_out).arg(&ty);
+            // SAFETY: `ws` holds `n_in * n_out` bf16; one thread per 8 elements.
+            unsafe { lb.launch(cfg1(((nw as u32 / 8).div_ceil(256), 1), 256)) }?;
+        }
+        self.k.gemm_dense_bf16_pipe(y, ws, xs, x, m as u32, n_in, n_out)
     }
 
     fn swiglu(
@@ -889,6 +940,7 @@ impl LingBackend {
         self.mm(&w.f_a, &mut sc.kf, &sc.xn, &sc.a_xn, rows)?;
         self.mm(&w.g_a, &mut sc.kg, &sc.xn, &sc.a_xn, rows)?;
         self.mm(&w.beta, &mut sc.beta, &sc.xn, &sc.a_xn, rows)?;
+        self.mark("kda_proj");
         let (div, dc, nh) = (di as u32, c.d_conv as u32, c.n_heads as u32);
         let n = nseg;
         let st_conv = sc.st_conv.slice(ki * self.max_segs..ki * self.max_segs + n);
@@ -922,6 +974,7 @@ impl LingBackend {
             // SAFETY: as above.
             unsafe { lb.launch(cfg1((nh, rows as u32), 128)) }?;
         }
+        self.mark("kda_scan");
         if rows == 1 {
             self.quant(&mut sc.a_di, &sc.scan_out, di)?;
         }
@@ -945,6 +998,7 @@ impl LingBackend {
         }
         self.mm(&w.kv_a, &mut sc.kva, &sc.xn, &sc.a_xn, rows)?;
         self.mm(&w.gate, &mut sc.gate, &sc.xn, &sc.a_xn, rows)?;
+        self.mark("mla_proj");
         let step = MlaStep {
             rows,
             rope: &sc.rope,
@@ -956,6 +1010,7 @@ impl LingBackend {
         self.lk.mla.store(&self.s, m, pool, &step, &sc.kva, m.row(), &w.proj.kv_norm, c.eps)?;
         let scale = 1.0 / (m.q_head() as f32).sqrt();
         self.lk.mla.attend(&self.s, m, pool, &step, &w.proj, &sc.q, &mut sc.qv, &mut sc.ctx, scale)?;
+        self.mark("mla_attn");
         self.lk.mla.expand_v(&self.s, m, rows, &w.proj, &sc.ctx, &sc.gate, &mut sc.vbo)?;
         if rows == 1 {
             self.quant(&mut sc.a_di, &sc.vbo, m.n_heads * m.v_dim)?;
@@ -1001,7 +1056,10 @@ impl LingBackend {
             // SAFETY: one block; `order` holds `npairs`, `tiles` `3 * max_tiles` words.
             unsafe { lb.launch(cfg1((1, 1), 512)) }?;
         }
-        {
+        if self.skip.contains("g_sched") {
+            return Ok(());
+        }
+        if !self.skip.contains("g_up") {
             let (tyg, tyu, mode) = (w.gate.ty as u32, w.up.ty as u32, 0u32);
             let mut lb = self.s.launch_builder(gemm);
             lb.arg(&mut sc.mid).arg(&sc.xn).arg(&sc.order).arg(&sc.tiles).arg(&sc.ntiles).arg(&w.gate.ptrs);
@@ -1009,7 +1067,7 @@ impl LingBackend {
             // SAFETY: tile table built above; `mid` holds `npairs * n_ff_exp`.
             unsafe { lb.launch(cfg1((nff.div_ceil(64), max_tiles), 128)) }?;
         }
-        {
+        if !self.skip.contains("g_down") {
             let (ty, mode, lim) = (w.down.ty as u32, 1u32, 0.0f32);
             let mut lb = self.s.launch_builder(gemm);
             lb.arg(&mut sc.pair_out).arg(&sc.mid).arg(&sc.order).arg(&sc.tiles).arg(&sc.ntiles).arg(&w.down.ptrs);
@@ -1052,7 +1110,8 @@ impl LingBackend {
                     unsafe { lb.launch(cfg1((rows as u32, 1), 32)) }?;
                 }
                 self.mark("route");
-                if rows >= GROUPED_MIN_ROWS && self.lk.moe_gemm.is_some() {
+                if self.skip.contains("moe") {
+                } else if rows >= self.grouped_min && self.lk.moe_gemm.is_some() {
                     self.moe_grouped(sc, layer, w, rows)?;
                 } else {
                     {
@@ -1067,14 +1126,20 @@ impl LingBackend {
                     {
                         let ty = w.down.ty as u32;
                         let mut lb = self.s.launch_builder(&self.lk.moe_down);
-                        lb.arg(&mut sc.ffn_out).arg(&sc.mid).arg(&sc.ids).arg(&sc.wts).arg(&w.down.ptrs);
-                        lb.arg(&nff).arg(&d).arg(&tk).arg(&ty);
-                        // SAFETY: as above.
-                        unsafe { lb.launch(cfg1((d.div_ceil(8), rows as u32), 256)) }?;
+                        lb.arg(&mut sc.pair_out).arg(&sc.mid).arg(&sc.ids).arg(&w.down.ptrs);
+                        lb.arg(&nff).arg(&d).arg(&ty);
+                        // SAFETY: as above; `pair_out` holds `rows * top_k * hidden`.
+                        unsafe { lb.launch(cfg1((d.div_ceil(8), rows as u32 * tk), 256)) }?;
                     }
-
+                    let mut lb = self.s.launch_builder(&self.lk.moe_combine);
+                    lb.arg(&mut sc.ffn_out).arg(&sc.pair_out).arg(&sc.wts).arg(&d).arg(&tk);
+                    // SAFETY: one thread per (row, channel).
+                    unsafe { lb.launch(cfg1((d.div_ceil(256), rows as u32), 256)) }?;
                 }
                 self.mark("moe_down");
+                if self.skip.contains("shared") {
+                    return self.k.add_assign(&mut sc.ffn_out, &sc.mix_out, (rows * c.hidden) as u32);
+                }
                 // shared expert
                 self.mm(&w.sh_gate, &mut sc.sh_g, &sc.xn, &sc.a_xn, rows)?;
                 self.mm(&w.sh_up, &mut sc.sh_u, &sc.xn, &sc.a_xn, rows)?;
@@ -1106,12 +1171,16 @@ impl LingBackend {
             self.mark("norm");
             match &layer.mix {
                 Mix::Kda(w) => {
-                    self.run_kda(sc, w, ki, rows, nseg)?;
+                    if !self.skip.contains("kda") {
+                        self.run_kda(sc, w, ki, rows, nseg)?;
+                    }
                     self.mark("kda");
                     ki += 1;
                 }
                 Mix::Mla(w) => {
-                    self.run_mla(sc, w, &mut pools[mi], rows, nseg)?;
+                    if !self.skip.contains("mla") {
+                        self.run_mla(sc, w, &mut pools[mi], rows, nseg)?;
+                    }
                     self.mark("mla");
                     mi += 1;
                 }
@@ -1121,7 +1190,9 @@ impl LingBackend {
             if rows == 1 {
                 self.quant(&mut sc.a_xn, &sc.xn, h)?;
             }
-            self.run_ffn(sc, layer, rows)?;
+            if !self.skip.contains("ffn") {
+                self.run_ffn(sc, layer, rows)?;
+            }
             self.k.add_assign(&mut sc.x, &sc.ffn_out, n_el)?;
             self.mark("other");
         }
@@ -1549,7 +1620,8 @@ mod tests {
             .map(|t| t.trim().parse().unwrap())
             .collect();
         let env_n = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-        let (b, n_gen, pp) = (env_n("TLLM_LING_BENCH_B", 1), env_n("TLLM_LING_GEN", 64), env_n("TLLM_LING_BENCH_PP", 0));
+        let (b, n_gen, pp) =
+            (env_n("TLLM_LING_BENCH_B", 1), env_n("TLLM_LING_GEN", 64), env_n("TLLM_LING_BENCH_PP", 0));
         let g = Gguf::open(&path).unwrap();
         let cfg = LingConfig::from_gguf(&g).unwrap();
         let mut be = LingBackend::load(
@@ -1600,8 +1672,60 @@ mod tests {
             }
         }
         let dt = t1.elapsed().as_secs_f32();
-        eprintln!("DECODE B={b}: {:.1} tok/s aggregate, {:.1} tok/s per seq", (b * n_gen) as f32 / dt, n_gen as f32 / dt);
+        eprintln!(
+            "DECODE B={b}: {:.1} tok/s aggregate, {:.1} tok/s per seq",
+            (b * n_gen) as f32 / dt,
+            n_gen as f32 / dt
+        );
         eprintln!("GEN0 {first:?}");
         be.prof_report();
+    }
+
+    /// `TLLM_LING_GGUF=<file> [TLLM_LING_MOE_ROWS=2048]`: times one MoE layer (router + experts + shared) in isolation.
+    #[test]
+    #[ignore = "needs a GPU and a Ling GGUF (TLLM_LING_GGUF)"]
+    fn bench_moe() {
+        let Ok(path) = std::env::var("TLLM_LING_GGUF") else { return };
+        let rows: usize = std::env::var("TLLM_LING_MOE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+        let g = Gguf::open(&path).unwrap();
+        let cfg = LingConfig::from_gguf(&g).unwrap();
+        let be = LingBackend::load(
+            &path,
+            cfg,
+            LingLoadOpts {
+                ordinal: 0,
+                cc: ComputeCap::new(8, 6),
+                kv_bytes_budget: 1 << 30,
+                kv_cache_dtype: "f16".into(),
+                kv_block_size: 16,
+                max_context: 4096,
+                max_rows: 2048,
+            },
+        )
+        .unwrap();
+        let mut sc = be.sc.borrow_mut().take().unwrap();
+        let h = be.cfg.hidden;
+        let xs: Vec<f32> = (0..rows * h).map(|i| ((i as f32) * 0.37).sin() + ((i / h) as f32 * 0.11).cos()).collect();
+        be.s.memcpy_htod(&xs, &mut sc.xn.slice_mut(0..rows * h)).unwrap();
+        let layer = &be.layers[be.cfg.n_dense];
+        for (name, skip) in
+            [("all", ""), ("no-moe", "moe"), ("sched", "g_sched"), ("sched+down", "g_up"), ("sched+up", "g_down")]
+        {
+            // SAFETY-free interior hack: `skip` is a plain field; rebuild the string per variant
+            let be_skip = skip.to_string();
+            let be_ptr = &be as *const LingBackend as *mut LingBackend;
+            // SAFETY: single-threaded test, no outstanding borrows of `skip`.
+            unsafe { (*be_ptr).skip = be_skip };
+            if skip.is_empty() {
+                be.run_ffn(&mut sc, layer, rows).unwrap();
+            }
+            be.s.synchronize().unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..5 {
+                be.run_ffn(&mut sc, layer, rows).unwrap();
+            }
+            be.s.synchronize().unwrap();
+            eprintln!("MOE rows={rows} {name}: {:.3} ms/layer", t.elapsed().as_secs_f64() * 200.0);
+        }
     }
 }
