@@ -497,6 +497,8 @@ impl QuantWeight {
     pub fn uses_dp4a(&self) -> bool {
         (self.n_in.is_multiple_of(32)
             && matches!(self.ty, GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::MXFP4))
+            || (self.n_in.is_multiple_of(64) && self.ty == GgmlType::NVFP4)
+            || (self.n_in.is_multiple_of(32) && self.ty == GgmlType::Q4_1)
             || (self.n_in.is_multiple_of(256) && matches!(self.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K))
     }
 }

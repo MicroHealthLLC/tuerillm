@@ -30,6 +30,9 @@ mod kernels {
     /// Coalesced 16-byte-load `Q8_0` GEMV for `m <= 8` (`gemv_q8_0_v4_m{1,2,4,8}`).
     mod gemv_v4;
 
+    /// Multi-row `Q4_0` / `Q4_1` / `NVFP4` x `ActQ8` `dp4a` GEMV for `1 <= m <= 8` (`gemv_w4_b8_f32`).
+    mod w4_gemv;
+
     /// Multi-row `Q4_K` / `Q6_K` x `ActQ8` `dp4a` GEMV for `2 <= m <= 16` (`gemv_{q4_k,q6_k}_dp4a_m{4,8,16}_f32`).
     mod gemv_kq_rows;
 

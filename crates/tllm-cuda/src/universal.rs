@@ -20,7 +20,7 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use tllm_core::arch::{Arch, ModelKind};
 use tllm_core::engine::{Backend, BackendInfo, ForwardItem};
 use tllm_core::gpu::ComputeCap;
-use tllm_gguf::{Gguf, Value};
+use tllm_gguf::{GgmlType, Gguf, Value};
 
 use crate::expert_cache::ExpertBank;
 use crate::paged_kv::{KvDtype, PagedKvPool};
@@ -524,6 +524,22 @@ impl UniversalBackend {
             None
         };
 
+        // 4-bit / K-quant prefill: dequantize-to-bf16 + pipelined tensor-core GEMM needs a per-GPU scratch
+        // (largest projection and a 4096-token activation tile). Reserve it before sizing the KV pool.
+        let pipe_types = |w: &QuantWeight| {
+            matches!(w.ty, GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::NVFP4 | GgmlType::Q4K | GgmlType::Q6K)
+        };
+        if layers.first().is_some_and(|l| match &l.ffn {
+            FfnProj::Dense { up, .. } => pipe_types(up),
+            _ => false,
+        }) {
+            let q_dim = cfg.n_q_heads * cfg.head_dim;
+            let kv_d = cfg.n_kv_heads * cfg.head_dim;
+            let max_w = (cfg.hidden * cfg.n_ff).max(cfg.hidden * (q_dim + 2 * kv_d)).max(cfg.hidden * q_dim);
+            let max_in = cfg.n_ff.max(cfg.hidden).max(q_dim);
+            k.reserve_gemm_pipe(max_w, 4096 * max_in)?;
+        }
+
         let kv_dtype = KvDtype::resolve(&opts.kv_cache_dtype, opts.cc)?;
         let block_size = opts.kv_block_size.max(8);
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
@@ -746,7 +762,13 @@ impl UniversalBackend {
                 let iu = inter as u32;
                 let mut mid = self.s.alloc_zeros::<f32>(m * inter)?;
                 if let Some(wg) = gate {
-                    if m == 1 && b_up.is_none() && !wg.has_out_scale() && !up.has_out_scale() {
+                    if m == 1
+                        && b_up.is_none()
+                        && !wg.has_out_scale()
+                        && !up.has_out_scale()
+                        && matches!(wg.ty, GgmlType::Q8_0 | GgmlType::MXFP4)
+                        && matches!(up.ty, GgmlType::Q8_0 | GgmlType::MXFP4)
+                    {
                         self.k.ffn_gate_up_gguf(
                             &mut mid,
                             &wg.bytes,

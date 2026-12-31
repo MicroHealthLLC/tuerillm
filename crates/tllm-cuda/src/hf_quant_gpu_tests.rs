@@ -167,6 +167,7 @@ fn gpu_hf_quant_formats_match_cpu_reference() -> Result<()> {
     let k = Kernels::load(&ctx)?;
     let s = ctx.default_stream();
     let (n_out, n_in) = (512usize, 1024usize);
+    k.reserve_gemm_pipe(n_out * n_in, 64 * n_in)?;
     let dir = std::env::temp_dir().join(format!("tllm-hfq-gpu-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     for name in [
@@ -200,7 +201,7 @@ fn gpu_hf_quant_formats_match_cpu_reference() -> Result<()> {
         for row in 0..n_out {
             hw.dequant_row(row, &mut wref[row * n_in..(row + 1) * n_in])?;
         }
-        for m in [1usize, 5] {
+        for m in [1usize, 5, 8, 13, 48] {
             let x: Vec<f32> = (0..m * n_in).map(|_| r.f()).collect();
             let xd = s.clone_htod(&x)?;
             let mut yd = s.alloc_zeros::<f32>(m * n_out)?;
