@@ -3185,13 +3185,42 @@ impl<'a, 'r> Gb<'a, 'r> {
         let routed = |gb: &mut Self| -> Result<()> {
             let gu_bank = &accel.expert_banks[&l.gate_up];
             let dn_bank = &accel.expert_banks[&l.down];
-            if grouped {
-                gb.group_jobs(gu_bank, dn_bank, n_slots, top_k)?;
-            } else if split {
-                pack(gb, 0)?;
-                pack(gb, 1)?;
+            // Prefill batches take the expert-sorted tiled GEMM (`tile_gemm`) when the bank types have a kernel.
+            let tiled = grouped
+                && std::env::var_os("TLLM_WGPU_NO_MOE_TILE").is_none()
+                && crate::tile_gemm::tiled_usable(
+                    &gb.accel.pipelines.moe,
+                    &[gu_bank, dn_bank],
+                    m,
+                    n_slots,
+                    desc.n_experts,
+                );
+            if tiled {
+                let moe = &gb.accel.pipelines.moe;
+                gb.r.tile_jobs(moe, &s.moe_route, &s.moe_jobs, &s.moe_args, gu_bank, dn_bank, n_slots, desc.n_experts)?;
+                let l3 = &gb.accel.pipelines.layout_ro3_rw;
+                gb.r.tiled_mul_mat_id(
+                    moe,
+                    l3,
+                    gu_bank,
+                    xn,
+                    &s.moe_jobs,
+                    &s.moe_gu,
+                    &s.moe_args,
+                    top_k,
+                    n_slots,
+                    desc.n_experts,
+                    0,
+                )?;
+            } else {
+                if grouped {
+                    gb.group_jobs(gu_bank, dn_bank, n_slots, top_k)?;
+                } else if split {
+                    pack(gb, 0)?;
+                    pack(gb, 1)?;
+                }
+                gb.mul_mat_id(gu_bank, xn, &s.moe_jobs, &s.moe_gu, n_slots, grouped.then_some(0))?;
             }
-            gb.mul_mat_id(gu_bank, xn, &s.moe_jobs, &s.moe_gu, n_slots, grouped.then_some(0))?;
             {
                 let pl = &gb.accel.pipelines;
                 let len = n_slots * l.n_ff;
@@ -3214,7 +3243,25 @@ impl<'a, 'r> Gb<'a, 'r> {
                     (g.0, g.1, 1),
                 )?;
             }
-            gb.mul_mat_id(dn_bank, &s.moe_mid, &s.moe_jobs_dn, &s.moe_fd, n_slots, grouped.then_some(16))?;
+            if tiled {
+                let moe = &gb.accel.pipelines.moe;
+                let l3 = &gb.accel.pipelines.layout_ro3_rw;
+                gb.r.tiled_mul_mat_id(
+                    moe,
+                    l3,
+                    dn_bank,
+                    &s.moe_mid,
+                    &s.moe_jobs,
+                    &s.moe_fd,
+                    &s.moe_args,
+                    1,
+                    n_slots,
+                    desc.n_experts,
+                    16,
+                )?;
+            } else {
+                gb.mul_mat_id(dn_bank, &s.moe_mid, &s.moe_jobs_dn, &s.moe_fd, n_slots, grouped.then_some(16))?;
+            }
             {
                 let pl = &gb.accel.pipelines;
                 let len = m * h;

@@ -1802,29 +1802,44 @@ impl<'a, 'r> Gb<'a, 'r> {
         let gate = &accel.expert_banks[&l.gate];
         let up = &accel.expert_banks[&l.up];
         let down = &accel.expert_banks[&l.down];
-        if grouped {
-            let pl = &accel.pipelines;
-            let (gx_gu, gy_gu) = pl.moe.mul_mat_id_groups_for(gate.ty, gate.n_out, gate.n_in, self.r.max_wg);
-            let (gx_dn, gy_dn) = pl.moe.mul_mat_id_groups_for(down.ty, down.n_out, down.n_in, self.r.max_wg);
-            // gate and up may use different kernels (and so grid shapes); the grouped record serves the gate/up
-            // pair only when their grids agree.
-            let (gx_u, gy_u) = pl.moe.mul_mat_id_groups_for(up.ty, up.n_out, up.n_in, self.r.max_wg);
-            if (gx_u, gy_u) != (gx_gu, gy_gu) {
-                bail!("gate / up banks need different dispatch grids");
+        // Prefill batches take the expert-sorted tiled GEMM (`tile_gemm`) when the bank types have a kernel.
+        let tiled = grouped
+            && std::env::var_os("TLLM_WGPU_NO_MOE_TILE").is_none()
+            && crate::tile_gemm::tiled_usable(&accel.pipelines.moe, &[gate, up, down], m, n_slots, desc.n_experts);
+        if tiled {
+            let moe = &accel.pipelines.moe;
+            let l3 = &accel.pipelines.layout_ro3_rw;
+            let (ne, jobs, args) = (desc.n_experts, &s.moe_jobs, &s.moe_args);
+            self.r.tile_jobs(moe, &s.moe_route, jobs, args, gate, down, n_slots, ne)?;
+            self.r.tiled_mul_mat_id(moe, l3, gate, &s.mixed, jobs, &s.moe_g, args, top_k, n_slots, ne, 0)?;
+            self.r.tiled_mul_mat_id(moe, l3, up, &s.mixed, jobs, &s.moe_u, args, top_k, n_slots, ne, 0)?;
+            self.silu_mul(&s.moe_g, &s.moe_u, &s.moe_mid, n_slots * l.n_ff)?;
+            self.r.tiled_mul_mat_id(moe, l3, down, &s.moe_mid, jobs, &s.moe_fd, args, 1, n_slots, ne, 16)?;
+        } else {
+            if grouped {
+                let pl = &accel.pipelines;
+                let (gx_gu, gy_gu) = pl.moe.mul_mat_id_groups_for(gate.ty, gate.n_out, gate.n_in, self.r.max_wg);
+                let (gx_dn, gy_dn) = pl.moe.mul_mat_id_groups_for(down.ty, down.n_out, down.n_in, self.r.max_wg);
+                // gate and up may use different kernels (and so grid shapes); the grouped record serves the gate/up
+                // pair only when their grids agree.
+                let (gx_u, gy_u) = pl.moe.mul_mat_id_groups_for(up.ty, up.n_out, up.n_in, self.r.max_wg);
+                if (gx_u, gy_u) != (gx_gu, gy_gu) {
+                    bail!("gate / up banks need different dispatch grids");
+                }
+                let prm = [n_slots as u32, top_k as u32, desc.n_experts as u32, gx_gu, gy_gu, gx_dn, gy_dn, 0u32];
+                self.r.dispatch(
+                    &d.ip.group_jobs,
+                    &d.ip.l_group_jobs,
+                    &[&s.moe_route, &s.moe_jobs, &s.moe_jobs_dn, &s.moe_args],
+                    bytemuck::bytes_of(&prm),
+                    (1, 1, 1),
+                )?;
             }
-            let prm = [n_slots as u32, top_k as u32, desc.n_experts as u32, gx_gu, gy_gu, gx_dn, gy_dn, 0u32];
-            self.r.dispatch(
-                &d.ip.group_jobs,
-                &d.ip.l_group_jobs,
-                &[&s.moe_route, &s.moe_jobs, &s.moe_jobs_dn, &s.moe_args],
-                bytemuck::bytes_of(&prm),
-                (1, 1, 1),
-            )?;
+            self.mul_mat_id(gate, &s.mixed, &s.moe_jobs, &s.moe_g, n_slots, grouped.then_some(0))?;
+            self.mul_mat_id(up, &s.mixed, &s.moe_jobs, &s.moe_u, n_slots, grouped.then_some(0))?;
+            self.silu_mul(&s.moe_g, &s.moe_u, &s.moe_mid, n_slots * l.n_ff)?;
+            self.mul_mat_id(down, &s.moe_mid, &s.moe_jobs_dn, &s.moe_fd, n_slots, grouped.then_some(16))?;
         }
-        self.mul_mat_id(gate, &s.mixed, &s.moe_jobs, &s.moe_g, n_slots, grouped.then_some(0))?;
-        self.mul_mat_id(up, &s.mixed, &s.moe_jobs, &s.moe_u, n_slots, grouped.then_some(0))?;
-        self.silu_mul(&s.moe_g, &s.moe_u, &s.moe_mid, n_slots * l.n_ff)?;
-        self.mul_mat_id(down, &s.moe_mid, &s.moe_jobs_dn, &s.moe_fd, n_slots, grouped.then_some(16))?;
         {
             let pl = &accel.pipelines;
             let g = self.r.elem_groups(m * n);

@@ -14,7 +14,10 @@
 use tllm_gguf::GgmlType;
 
 /// Minimum batch (tokens) that takes the tiled expert GEMM instead of the 4-token kernels.
-pub(crate) const TILE_MIN_TOKENS: usize = 16;
+pub(crate) fn tile_min_tokens() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TLLM_WGPU_MOE_TILE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16))
+}
 
 /// `[expert, start, count, 0]` records of the tile table (u32 words per tile).
 pub(crate) const TILE_REC: usize = 4;
@@ -725,6 +728,83 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
 }
 "#;
+
+use crate::backend::GpuExpertBank;
+use crate::gpu_decode::Rec;
+use crate::moe_shaders::{MoePipelines, MulMatIdParams, MOE_JOB_STRIDE};
+use anyhow::{Context, Result};
+
+/// True when a batch of `m` tokens (`n_slots` routed slots over `n_exp` experts) can take the tiled expert GEMM
+/// for all of `banks`: every bank type has a kernel, the batch is big enough to fill tiles, and the job table
+/// fits in the `n_slots * MOE_JOB_STRIDE` words the callers' job buffers always have.
+pub(crate) fn tiled_usable(
+    moe: &MoePipelines,
+    banks: &[&GpuExpertBank],
+    m: usize,
+    n_slots: usize,
+    n_exp: usize,
+) -> bool {
+    m >= tile_min_tokens()
+        && n_exp <= 1024
+        && banks.iter().all(|b| moe.tiled_pipeline(b.ty, b.n_in).is_some())
+        && tile_jobs_words(n_slots, n_exp, moe.tile_bm()) <= n_slots * MOE_JOB_STRIDE
+}
+
+impl Rec<'_> {
+    /// Sort the routed slots by expert and write the tile table into `jobs` and the indirect records (byte 0:
+    /// gate/up bank `gu`, byte 16: down bank `dn`) into `args`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tile_jobs(
+        &mut self,
+        moe: &MoePipelines,
+        route: &wgpu::Buffer,
+        jobs: &wgpu::Buffer,
+        args: &wgpu::Buffer,
+        gu: &GpuExpertBank,
+        dn: &GpuExpertBank,
+        n_slots: usize,
+        n_exp: usize,
+    ) -> Result<()> {
+        let (gx_gu, gy_gu) = moe.tile_groups(gu.n_out, self.max_wg);
+        let (gx_dn, gy_dn) = moe.tile_groups(dn.n_out, self.max_wg);
+        let bm = moe.tile_bm();
+        let mt = max_tiles(n_slots, n_exp, bm) as u32;
+        let prm = [n_slots as u32, n_exp as u32, bm, mt, gx_gu, gy_gu, gx_dn, gy_dn];
+        self.dispatch(&moe.tile_jobs, &moe.layout_tile_jobs, &[route, jobs, args], bytemuck::bytes_of(&prm), (1, 1, 1))
+    }
+
+    /// Tiled `mul_mat_id` of `bank` over the table made by [`Self::tile_jobs`]; the tile count comes from `args`
+    /// at byte `indirect`. `x_div` maps a slot to its activation row (`top_k` for gate/up, 1 for down).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tiled_mul_mat_id(
+        &mut self,
+        moe: &MoePipelines,
+        layout: &wgpu::BindGroupLayout,
+        bank: &GpuExpertBank,
+        x: &wgpu::Buffer,
+        jobs: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        args: &wgpu::Buffer,
+        x_div: usize,
+        n_slots: usize,
+        n_exp: usize,
+        indirect: u64,
+    ) -> Result<()> {
+        let pipe = moe.tiled_pipeline(bank.ty, bank.n_in).context("no tiled mul_mat_id pipeline")?;
+        let (gx, _) = moe.tile_groups(bank.n_out, self.max_wg);
+        let prm = MulMatIdParams {
+            n_in: bank.n_in as u32,
+            n_out: bank.n_out as u32,
+            n_groups: 0,
+            out_tile_x: gx,
+            exp_stride_bytes: bank.exp_stride_bytes as u32,
+            w_off: bank.chunks[0].w_off(),
+            _p2: x_div as u32,
+            _p3: (max_tiles(n_slots, n_exp, moe.tile_bm()) * TILE_REC) as u32,
+        };
+        self.dispatch_indirect(pipe, layout, &[x, &bank.chunks[0], jobs, out], bytemuck::bytes_of(&prm), args, indirect)
+    }
+}
 
 /// Upper bound on the tile count for `n_slots` slots over `n_exp` experts.
 pub(crate) fn max_tiles(n_slots: usize, n_exp: usize, bm: u32) -> usize {
