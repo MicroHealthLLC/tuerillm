@@ -115,3 +115,47 @@ first prefill that needs the type), `shaders::XQ_TYPES` / `moe_shaders::xq` pipe
 - Grouped MoE prefill is the 4-rows-per-expert-read matvec, not a tiled GEMM (llama.cpp `mul_mm_id`). Correct and
   on-GPU, but weight traffic is `rows/4`x a real GEMM for large prompts.
 - A (rare) FP8 NaN encoding (0x7f / 0xff) decodes as +-480 on the GPU, NaN on the CPU.
+
+### Desktop speed (RTX 4090D, GPU 7, driver 615.71.09, 1008 GB/s peak, subgroup matvec, 1 activation row)
+Measured with `cargo run --release -p tllm-wgpu --example quant_bench` (rotating weight buffers). "DRAM" = 8 x 64 MiB
+matrices (n_in=4096); "L2" = one 4096x14336 matrix (`QB_NOUT=4096 QB_BUFS=1`, 72 MB L2, matches llama.cpp's
+`test-backend-ops` shape, derived GB/s = weight bytes / time). llama.cpp = Vulkan `test-backend-ops -o MUL_MAT perf`
+m=4096 k=14336 n=1 (L2-resident). The A5000 run did not complete (GPU 3 queue held by other jobs); only the early
+pre-optimisation A5000 numbers exist and are not reproduced here.
+
+| type | ours DRAM | ours L2 | llama.cpp (L2) |
+|---|---|---|---|
+| Q8_0 | 934 | 2631 | 2316 |
+| Q8_K | 734 | 1582 | n/a |
+| Q6_K | 843 | 1200 | 2030 |
+| Q5_K | 899 | 1190 | 2000 |
+| Q5_0 / Q5_1 | 916 / 939 | 1303 / 2031 | n/a |
+| Q4_K | 940 | 1638 | 1970 |
+| Q4_0 / Q4_1 | 922 / 923 | 1373 / 1769 | 2330 / n/a |
+| IQ4_XS / IQ4_NL | 521 / 540 | 478 / 510 | 1370 / n/a |
+| Q3_K | 647 | 561 | 1000 |
+| IQ3_S / IQ3_XXS | 784 / 588 | 701 / 483 | 792 / 997 |
+| Q2_K | 774 | 701 | 1560 |
+| IQ2_S / IQ2_XS / IQ2_XXS | 307 / 437 / 431 | 318 / 344 / 338 | 756 / 820 / 736 |
+| IQ1_S / IQ1_M | 264 / 305 | 203 / 240 | 231 / 287 |
+| TQ1_0 / TQ2_0 | 202 / 520 | 167 / 452 | 347 / 800 |
+| Q1_0 / Q2_0 | 464 / 854 | 326 / 690 | 550 / ~1130 |
+| MXFP4 / NVFP4 | 820 / 816 | 691 / 764 | 1180 / 750 |
+| FP8 E4M3 | 920 | 1494 | 3000 |
+
+DRAM-bound (>=80% of 1008 GB/s) now: Q8_0, Q5_x, Q4_0/1, Q4_K, Q5_K, FP8. Prefill GEMM is ~15 TFLOPS for every type
+(fp32 shared-memory SGEMM); llama.cpp's cooperative-matrix path reaches 120-167 TFLOPS, which wgpu 24 cannot express.
+A 128x128 / 8x8-register-tile variant was tried: 22 TFLOPS (1.5x), not adopted. Not at llama.cpp parity: decode of the
+L2-resident i-quants/K-quants (Q6_K, Q2_K, Q3_K, IQ4_*, IQ2_*, TQ*, FP8) and all prefill GEMMs. IQ1_S/IQ1_M/IQ3_S/NVFP4
+are at or near parity.
+
+Why each change helped:
+- i-quant grids/LUTs as `var<workgroup>` filled once per workgroup: naga copies a module-level `const` array into
+  per-invocation private memory on dynamic indexing; moving it to workgroup memory removed that (IQ2/IQ3 +40-7x,
+  latency/ALU bound, independent of subgroup size).
+- Lane-per-8-weights decode (IQ2_XXS/XS/S, IQ3_XXS, IQ1_S): in the 32-weight item mapping a subgroup's activation loads
+  scatter over ~32 cache lines per instruction; letting consecutive lanes decode consecutive 8-weight slices makes weight
+  and activation loads contiguous and loads x once for both rows (233->433, 251->441, 240->308, 341->558, 183->265
+  GB/s). Latency/LSU bound, not DRAM bound. Not helpful for IQ1_M, Q6_K (neutral/worse). The Q2_K/Q3_K/Q4_K variants of
+  this were superseded by the K-split 4-row kernels from the matvec-bandwidth branch (Q4_K 940, Q2_K 774, Q3_K 647).
+- Matvec workgroup is 64 threads x 4 output rows; wave64 (AMD) degenerates to one subgroup with no workgroup reduction.
