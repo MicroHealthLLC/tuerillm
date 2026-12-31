@@ -2,14 +2,14 @@
 //! through the shared HF quant loader on the universal backend; report load time, greedy text, teacher-forced
 //! NLL on a fixed passage, prefill tok/s and decode tok/s (single stream and batched).
 //!
-//!   hf_run <model-dir> [--isq q8_0] [--prompt TEXT] [--new N] [--prefill-len N] [--no-nll]
+//!   hf_run <model-dir | model.gguf> [--isq q8_0] [--prompt TEXT] [--new N] [--prefill-len N] [--no-nll]
 //!
 //! Pin the GPU with CUDA_VISIBLE_DEVICES (on llmnode1: `~/gpu-4090d.sh 1 ...`).
 
 use std::time::Instant;
 
 use anyhow::Result;
-use tllm_core::engine::{Backend, ForwardItem};
+use tllm_core::engine::{Backend, ForwardItem, StepLogits};
 use tllm_core::gpu::ComputeCap;
 use tllm_core::tokenizer::Tokenizer;
 use tllm_cuda::quant::IsqMode;
@@ -48,21 +48,26 @@ fn main() -> Result<()> {
     let prefill_len: usize = arg(&args, "--prefill-len").and_then(|s| s.parse().ok()).unwrap_or(1024);
     let prompt = arg(&args, "--prompt").unwrap_or_else(|| "Explain in two sentences why the sky is blue.".into());
 
-    let tok = Tokenizer::from_hf_dir(&dir)?;
+    let is_gguf = dir.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    let opts = UniversalLoadOpts {
+        ordinal: 0,
+        cc: ComputeCap::new(8, 9),
+        kv_bytes_budget: 4 << 30,
+        vram_expert_budget: None,
+        kv_cache_dtype: "f16".into(),
+        kv_block_size: 16,
+        max_context: 4096,
+        isq,
+    };
     let t0 = Instant::now();
-    let mut be = UniversalBackend::load_hf(
-        &dir,
-        UniversalLoadOpts {
-            ordinal: 0,
-            cc: ComputeCap::new(8, 9),
-            kv_bytes_budget: 4 << 30,
-            vram_expert_budget: None,
-            kv_cache_dtype: "f16".into(),
-            kv_block_size: 16,
-            max_context: 4096,
-            isq,
-        },
-    )?;
+    let (tok, mut be) = if is_gguf {
+        let g = tllm_gguf::Gguf::open(&dir)?;
+        let tok = Tokenizer::from_gguf(&g)?;
+        let cfg = tllm_cuda::universal::UniversalConfig::from_gguf(&g)?;
+        (tok, UniversalBackend::load(&dir, cfg, opts)?)
+    } else {
+        (Tokenizer::from_hf_dir(&dir)?, UniversalBackend::load_hf(&dir, opts)?)
+    };
     let info = be.info();
     println!("load: {:.1}s ({} KV blocks of {})", t0.elapsed().as_secs_f32(), info.num_kv_blocks, info.block_size);
     let bs = info.block_size;
@@ -80,6 +85,52 @@ fn main() -> Result<()> {
         embed_overrides: vec![],
     };
 
+    // Graph on/off identity check: batched greedy decode through `forward_step` (device argmax, the engine's
+    // path) over several batch sizes; the printed hashes must be identical with `TLLM_UNIVERSAL_GRAPH=0`.
+    if args.iter().any(|a| a == "--greedy-check") {
+        let base_ids = tok.encode(PASSAGE, true, true)?;
+        let mut all_hash = 0xcbf29ce484222325u64;
+        for &b in &[1usize, 2, 5, 8, 13, 32] {
+            let steps = 24usize;
+            let mut toks = vec![0u32; b];
+            let mut hist: Vec<Vec<u32>> = vec![vec![]; b];
+            for sq in 0..b {
+                let pre = &base_ids[sq * 3..sq * 3 + 24 + sq];
+                let l = be.forward(&[item(10 + sq as u32, pre.to_vec(), 0, true, pre.len() + steps + 2)])?;
+                toks[sq] = argmax(&l[0]);
+            }
+            for st in 0..steps {
+                let items: Vec<ForwardItem> = (0..b)
+                    .map(|sq| {
+                        let plen = 24 + sq;
+                        item(10 + sq as u32, vec![toks[sq]], plen + st, true, plen + steps + 2)
+                    })
+                    .collect();
+                // alternate device-argmax rows and full-logit rows (separate graphs)
+                let greedy = vec![st % 4 != 3; b];
+                let out = be.forward_step(&items, &greedy)?;
+                for sq in 0..b {
+                    toks[sq] = match &out[sq] {
+                        StepLogits::GreedyToken(t) => *t,
+                        StepLogits::Full(l) => argmax(l),
+                    };
+                    hist[sq].push(toks[sq]);
+                }
+            }
+            let mut h = 0xcbf29ce484222325u64;
+            for t in hist.iter().flatten() {
+                h = (h ^ *t as u64).wrapping_mul(0x100000001b3);
+            }
+            all_hash = (all_hash ^ h).wrapping_mul(0x100000001b3);
+            println!("greedy-check B={b:<3} hash {h:016x} seq0 {:?}", &hist[0][..12.min(steps)]);
+        }
+        println!("greedy-check TOTAL {all_hash:016x}");
+        return Ok(());
+    }
+
+    // `--decode-only`: skip the greedy text, NLL and prefill timing (profiling the decode kernels).
+    let decode_only = args.iter().any(|a| a == "--decode-only");
+    let n_new = if decode_only { 0 } else { n_new };
     // Greedy continuation.
     let ids = tok.encode(&prompt, true, true)?;
     let mut out = ids.clone();
@@ -96,7 +147,7 @@ fn main() -> Result<()> {
 
     // Teacher-forced NLL on the fixed passage (single prefill pass over all but the last token, logits for
     // every position via per-token decode would be slow; use incremental decode over the second half).
-    if !args.iter().any(|a| a == "--no-nll") {
+    if !decode_only && !args.iter().any(|a| a == "--no-nll") {
         let p = tok.encode(PASSAGE, true, true)?;
         let split = p.len() / 2;
         let l = be.forward(&[item(1, p[..split].to_vec(), 0, true, p.len())])?;
@@ -112,17 +163,22 @@ fn main() -> Result<()> {
 
     // Prefill throughput.
     let long: Vec<u32> = tok.encode(&PASSAGE.repeat(8), true, true)?.into_iter().cycle().take(prefill_len).collect();
-    let _ = be.forward(&[item(2, long.clone(), 0, true, long.len() + 8)])?; // warm
-    let t = Instant::now();
-    let reps = 3;
-    for _ in 0..reps {
-        let _ = be.forward(&[item(2, long.clone(), 0, true, long.len() + 8)])?;
+    if !decode_only {
+        let _ = be.forward(&[item(2, long.clone(), 0, true, long.len() + 8)])?; // warm
+        let t = Instant::now();
+        let reps = 3;
+        for _ in 0..reps {
+            let _ = be.forward(&[item(2, long.clone(), 0, true, long.len() + 8)])?;
+        }
+        let dt = t.elapsed().as_secs_f64() / reps as f64;
+        println!("prefill {} tokens: {:.1} ms = {:.0} tok/s", long.len(), dt * 1e3, long.len() as f64 / dt);
     }
-    let dt = t.elapsed().as_secs_f64() / reps as f64;
-    println!("prefill {} tokens: {:.1} ms = {:.0} tok/s", long.len(), dt * 1e3, long.len() as f64 / dt);
 
     // Decode throughput: batch of B sequences at ~512 tokens of context.
-    for b in [1usize, 8, 32] {
+    let batch_list: Vec<usize> = arg(&args, "--bs")
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![1, 8, 32]);
+    for b in batch_list {
         let ctx = 256usize;
         let base: Vec<u32> = long[..ctx].to_vec();
         for s in 0..b {
@@ -130,37 +186,37 @@ fn main() -> Result<()> {
         }
         let steps = 32;
         let mut toks = vec![long[ctx]; b];
-        // warm 2 steps
+        // warm 4 steps (eager warm-up, graph capture, first replays)
         let mut pos = ctx;
-        for st in 0..steps + 2 {
-            if st == 2 {
-                be_sync(&mut be)?;
-            }
+        for _ in 0..4 {
             let items: Vec<ForwardItem> =
                 (0..b).map(|s| item(10 + s as u32, vec![toks[s]], pos, true, ctx + 40)).collect();
-            let l = be.forward(&items)?;
+            let l = be.forward_step(&items, &vec![true; b])?;
             for s in 0..b {
-                toks[s] = argmax(&l[s]);
+                toks[s] = step_tok(&l[s]);
             }
             pos += 1;
-            if st == 1 {
-                // restart clock after warmup
-            }
         }
-        // timed run
+        // timed run (`--prof`: bracket it for `nsys --capture-range=cudaProfilerApi`)
+        let prof = args.iter().any(|a| a == "--prof");
+        if prof {
+            // SAFETY: driver profiler start/stop take no arguments.
+            unsafe { cudarc::driver::sys::cuProfilerStart() };
+        }
         let t = Instant::now();
         let mut pos2 = pos;
         for _ in 0..steps {
             let items: Vec<ForwardItem> =
                 (0..b).map(|s| item(10 + s as u32, vec![toks[s]], pos2, true, ctx + 40)).collect();
-            let l = be.forward(&items)?;
+            let l = be.forward_step(&items, &vec![true; b])?;
             for s in 0..b {
-                toks[s] = argmax(&l[s]);
+                toks[s] = step_tok(&l[s]);
             }
             pos2 += 1;
-            if pos2 >= ctx + 38 {
-                break;
-            }
+        }
+        if prof {
+            // SAFETY: see above.
+            unsafe { cudarc::driver::sys::cuProfilerStop() };
         }
         let n_steps = pos2 - pos;
         let dt = t.elapsed().as_secs_f64();
@@ -174,6 +230,9 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn be_sync(_be: &mut UniversalBackend) -> Result<()> {
-    Ok(())
+fn step_tok(l: &StepLogits) -> u32 {
+    match l {
+        StepLogits::GreedyToken(t) => *t,
+        StepLogits::Full(v) => argmax(v),
+    }
 }

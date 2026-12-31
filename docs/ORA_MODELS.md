@@ -268,3 +268,17 @@ The Glimmer and Inkling drafters were trained against the unquantized targets an
 Inkling rollback: plain decode steps keep conv-state snapshots in a GPU ring (16 entries) plus a checkpoint every 64 tokens (8 kept), and the graph stores the token ids it has run. `truncate_seq` to a position whose state is in the ring/checkpoints restores it on the GPU; to a position with a valid host snapshot uses that; otherwise it replays the stored tokens from the nearest earlier state (position 0 at worst). A stale host copy is never restored (test `inkling_deep_truncate_after_long_decode_matches_fresh_run`).
 
 DFlash-2 on Glimmer 2.5bpw: the 0% was the drafter hidden being normed a second time with the target's output norm and scaled/softcapped before the LM head. With the raw LM head and the llama.cpp selector lattice walk the real pair accepts about 12% (llama.cpp: 13.5%); still a net loss, so it stays off.
+
+## Qwen4 MTP (NextN) on the GPU
+
+The in-file `blk.40` head runs inside the Qwen4 graph (`gpu_qwen4.rs`: `Gb::run_mtp`, its own KV, hidden-row export, KV catch-up, rollback through `truncate_seq`); the CPU path in `cpu/qwen4.rs` is only the test oracle. Tests (lavapipe): GPU-vs-CPU parity of the MTP layer (Q4_K and bf16 fixtures) and lossless speculation (output identical to plain greedy, with full, partial and zero acceptance). It is opt-in: `speculative = "mtp"` (or `TLLM_WGPU_MTP=1`); `auto` does not enable it (`QWEN4_MTP_AUTO = false`). Draft length: `TLLM_WGPU_MTP_DRAFT` (default 3).
+
+Measured with `examples/mtp_bench` (256 tokens, greedy, creative prompt, RTX 4090D, the engine loop: propose, verify, truncate) against llama.cpp `llama-speculative-simple --spec-type draft-mtp` (n_max 3):
+
+| file | ours plain | ours MTP k=3 | accept (ours) | llama.cpp MTP k=3 | accept (llama.cpp) |
+|---|---|---|---|---|---|
+| Ora 2.6bpw | 82.1 tok/s | 46.7 tok/s | 44.5% | 66.6 tok/s | 30.7% |
+| Ora 2.6bpw, k=1 | 82.1 | 67.0 | 68.4% | | |
+| Ora 3.5bpw | 89.1 | 52.5 | 45.8% | 42.0 | 35.8% |
+
+Drafting is cheap (about 3.5 ms per round, one extra MoE layer), but verification is sequential m=1 graphs (the DeltaNet state cannot be advanced for several tokens at once), so a round costs k+1 plain steps and yields only about 2.3 tokens: always a net loss. It cannot win until verification is batched with per-token recurrent-state checkpoints; llama.cpp loses on the same file for the same reason. A standard Qwen4 Q4_K_M GGUF was not available on the test machines (only the GSQ-RCO Q3_K files), so it was not measured; the Ora result already rules out a default. Side fix found on the way: the batched-decode MoE shader for Q4_K expert banks referenced the vec4 weight binding (`w4`) that the kernel does not declare; it now uses the u32 item source.

@@ -44,6 +44,11 @@ fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
 
 /// `bf16`: the big projections (and the PLE / token tables) are BF16 instead of F32, like the real file.
 pub(crate) fn build_synthetic_qwen4_gguf(tag: &str, bf16: bool) -> std::path::PathBuf {
+    build_synthetic_qwen4_gguf_opts(tag, bf16, false)
+}
+
+/// `mtp`: also write the in-file MTP head `blk.{N_LAYERS}` (attention + MoE layer and `nextn.*`).
+pub(crate) fn build_synthetic_qwen4_gguf_opts(tag: &str, bf16: bool, mtp: bool) -> std::path::PathBuf {
     let pat = |len: usize, seed: f32| -> Vec<f32> {
         (0..len).map(|i| (((i as f32 + seed) * 0.37).cos()) * 0.18 + 0.03 * ((i as f32 * seed).sin())).collect()
     };
@@ -53,10 +58,12 @@ pub(crate) fn build_synthetic_qwen4_gguf(tag: &str, bf16: bool) -> std::path::Pa
     let hc_dim = HC * HIDDEN;
     let qkv_dim = 2 * NK * DH + NV * DH;
     let v_dim = NV * DH;
+    let n_blocks = N_LAYERS + usize::from(mtp);
+    let rec_of = |i: usize| i < N_LAYERS && REC[i];
     let mut b = Builder::new()
         .kv("general.architecture", Value::String("qwen4exp".into()))
-        .kv("qwen4exp.block_count", Value::U32(N_LAYERS as u32))
-        .kv("qwen4exp.nextn_predict_layers", Value::U32(0))
+        .kv("qwen4exp.block_count", Value::U32((N_LAYERS + usize::from(mtp)) as u32))
+        .kv("qwen4exp.nextn_predict_layers", Value::U32(u32::from(mtp)))
         .kv("qwen4exp.embedding_length", Value::U32(HIDDEN as u32))
         .kv("qwen4exp.context_length", Value::U32(256))
         .kv("qwen4exp.vocab_size", Value::U32(VOCAB as u32))
@@ -83,9 +90,12 @@ pub(crate) fn build_synthetic_qwen4_gguf(tag: &str, bf16: bool) -> std::path::Pa
         .kv("qwen4exp.attention.indexer.top_k", Value::U32(TOP_K as u32))
         .kv(
             "qwen4exp.attention.compress_ratios",
-            Value::Array((0..N_LAYERS).map(|i| Value::U32(if REC[i] { 0 } else { KPOOL as u32 })).collect()),
+            Value::Array((0..n_blocks).map(|i| Value::U32(if rec_of(i) { 0 } else { KPOOL as u32 })).collect()),
         )
-        .kv("qwen4exp.attention.recurrent_layers", Value::Array(REC.iter().map(|&r| Value::Bool(r)).collect()))
+        .kv(
+            "qwen4exp.attention.recurrent_layers",
+            Value::Array((0..n_blocks).map(|i| Value::Bool(rec_of(i))).collect()),
+        )
         .kv("qwen4exp.ple.layers", Value::Array(vec![Value::U32(PLE_LAYER as u32)]))
         .kv("qwen4exp.ple.ngram_size", Value::U32(PLE_NGRAM as u32))
         .kv("qwen4exp.ple.heads_per_ngram", Value::U32(PLE_PER_GRAM as u32))
@@ -114,14 +124,14 @@ pub(crate) fn build_synthetic_qwen4_gguf(tag: &str, bf16: bool) -> std::path::Pa
     b = w(b, "output_hc_up.weight", &[LR as u64, hc_dim as u64]);
     b = w(b, "per_layer_token_embd.weight", &[PLE_HEAD_DIM as u64, ple_rows as u64]);
     #[allow(clippy::needless_range_loop)]
-    for l in 0..N_LAYERS {
+    for l in 0..n_blocks {
         let p = format!("blk.{l}");
         for hcn in ["attn", "ffn"] {
             b = b.tensor(&format!("{p}.hc_{hcn}_norm.weight"), &[hc_dim as u64], GgmlType::F32, ones(hc_dim));
             b = w(b, &format!("{p}.hc_{hcn}_down_inject.weight"), &[hc_dim as u64, (LR + HC) as u64]);
             b = w(b, &format!("{p}.hc_{hcn}_up.weight"), &[LR as u64, hc_dim as u64]);
         }
-        if REC[l] {
+        if rec_of(l) {
             b = w(b, &format!("{p}.attn_qkv_gate.weight"), &[HIDDEN as u64, (qkv_dim + v_dim) as u64]);
             b = w(b, &format!("{p}.ssm_beta_alpha.weight"), &[HIDDEN as u64, (2 * NV) as u64]);
             b = b.tensor(
@@ -169,6 +179,14 @@ pub(crate) fn build_synthetic_qwen4_gguf(tag: &str, bf16: bool) -> std::path::Pa
             GgmlType::F32,
             f32_bytes(&pat(HIDDEN, 7.0)),
         );
+        if l == N_LAYERS {
+            b = w(b, &format!("{p}.nextn.eh_proj.weight"), &[(2 * HIDDEN) as u64, HIDDEN as u64]);
+            b = b.tensor(&format!("{p}.nextn.enorm.weight"), &[HIDDEN as u64], GgmlType::F32, ones(HIDDEN));
+            b = b.tensor(&format!("{p}.nextn.hnorm.weight"), &[hc_dim as u64], GgmlType::F32, ones(hc_dim));
+            b = b.tensor(&format!("{p}.nextn.hc_head_norm.weight"), &[hc_dim as u64], GgmlType::F32, ones(hc_dim));
+            b = w(b, &format!("{p}.nextn.hc_head_down.weight"), &[hc_dim as u64, LR as u64]);
+            b = w(b, &format!("{p}.nextn.hc_head_up.weight"), &[LR as u64, hc_dim as u64]);
+        }
     }
     // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test or synthetic test-fixture directory; not used for security-sensitive operations
     let dir = std::env::temp_dir().join(format!("tllm-wgpu-qwen4-{tag}-{}", crate::test_uid()));
@@ -263,4 +281,53 @@ fn qwen4_ple_hash_matches_reference_loop() {
     assert_eq!(rows[1], (m2 % 17 + 13) as usize);
     assert_eq!(rows[2], (m3 % 19 + 30) as usize);
     assert_eq!(rows[3], (m3 % 23 + 49) as usize);
+}
+
+/// The MTP head loads from `blk.{N_LAYERS}` / `nextn.*`, does not change the target, and the oracle's incremental
+/// catch-up (several propose calls over a growing history, KV rewritten from the real hidden rows) equals feeding
+/// the whole history at once.
+#[test]
+fn qwen4_mtp_cpu_oracle_loads_and_catch_up_is_chunk_invariant() {
+    for bf16 in [false, true] {
+        let tag = if bf16 { "mtpb" } else { "mtp" };
+        let path = build_synthetic_qwen4_gguf_opts(tag, bf16, true);
+        let plain = build_synthetic_qwen4_gguf_opts(&format!("{tag}-plain"), bf16, false);
+        let mut be = CpuGgufBackend::load(&path, TieredBudget::default()).unwrap();
+        assert!(be.q4_has_mtp());
+        assert_eq!(be.cfg.n_layers, N_LAYERS);
+        assert!(be.q4_desc().unwrap().mtp.is_some());
+        assert!(!CpuGgufBackend::load(&plain, TieredBudget::default()).unwrap().q4_has_mtp());
+        be.q4_capture_hidden();
+        let hist = vec![0u32, 3, 5, 7, 9, 4, 8, 23, 6, 2, 11, 13, 1, 5, 7, 3];
+        // Incremental: the target runs 5 positions, propose; 4 more, propose; 3 more, propose; and so on.
+        let mut pos = 0usize;
+        let mut last = None;
+        for step in [5usize, 4, 3, 3] {
+            let rows = be.forward(&[item(1, hist[pos..pos + step].to_vec(), pos)]).unwrap();
+            assert_eq!(rows[0].len(), VOCAB);
+            pos += step;
+            // History includes one more token that the target has not run yet.
+            last = Some(be.q4_mtp_propose(1, &hist[..pos + 1], 3).unwrap());
+        }
+        let (drafts, rows) = last.unwrap();
+        assert_eq!(drafts.len(), 3);
+        assert!(rows.iter().all(|r| r.len() == VOCAB && r.iter().all(|v| v.is_finite())));
+        // One shot at the final length.
+        let mut be2 = CpuGgufBackend::load(&path, TieredBudget::default()).unwrap();
+        be2.q4_capture_hidden();
+        be2.forward(&[item(1, hist[..pos].to_vec(), 0)]).unwrap();
+        let (drafts2, rows2) = be2.q4_mtp_propose(1, &hist[..pos + 1], 3).unwrap();
+        for (i, (a, b)) in rows.iter().zip(&rows2).enumerate() {
+            assert!(max_diff(a, b) < 2e-3, "draft step {i} drifted: {}", max_diff(a, b));
+        }
+        assert_eq!(drafts, drafts2);
+        // Rolling the target back and re-proposing rewrites the KV.
+        be.truncate_seq(1, 9);
+        be.forward(&[item(1, hist[9..pos].to_vec(), 9)]).unwrap();
+        let (d3, rows3) = be.q4_mtp_propose(1, &hist[..pos + 1], 3).unwrap();
+        assert_eq!(d3, drafts2);
+        for (a, b) in rows3.iter().zip(&rows2) {
+            assert!(max_diff(a, b) < 2e-3);
+        }
+    }
 }

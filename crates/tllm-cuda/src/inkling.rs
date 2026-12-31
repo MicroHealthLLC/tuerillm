@@ -353,6 +353,11 @@ pub struct InkKernels {
     route_w32: CudaFunction,
     moe_up: CudaFunction,
     moe_down: CudaFunction,
+    /// `mmvq` (ActQ8 dp4a) expert kernels for IQ / Q2_K / Q3_K / Q4_1.. experts + their ActQ8 scratch.
+    moe_up_mm: CudaFunction,
+    moe_down_mm: CudaFunction,
+    mm_x: RefCell<CudaSlice<u8>>,
+    mm_m: RefCell<CudaSlice<u8>>,
     /// dp4a decode kernels: int8 activation quantizer, NVFP4 up/down, direct m=1 Q8_0 up/down.
     q16: CudaFunction,
     moe_up_q: CudaFunction,
@@ -460,6 +465,10 @@ impl InkKernels {
             route_w32: f("ink_route_w32_f32")?,
             moe_up: f("ink_moe_up_f32")?,
             moe_down: f("ink_moe_down_f32")?,
+            moe_up_mm: f("ink_moe_up_mm_f32")?,
+            moe_down_mm: f("ink_moe_down_mm_f32")?,
+            mm_x: RefCell::new(s.alloc_zeros(40)?),
+            mm_m: RefCell::new(s.alloc_zeros(40)?),
             q16: f("ink_quant16_f32")?,
             moe_up_q: f("ink_moe_up_q_f32")?,
             moe_down_q: f("ink_moe_down_q_f32")?,
@@ -752,6 +761,8 @@ impl InkKernels {
         let (x_elems, mid_elems) = (x_elems.div_ceil(16) * 16, mid_elems.div_ceil(16) * 16);
         *self.qx.borrow_mut() = (self.s.alloc_zeros(x_elems)?, self.s.alloc_zeros(x_elems / 16)?);
         *self.qm.borrow_mut() = (self.s.alloc_zeros(mid_elems)?, self.s.alloc_zeros(mid_elems / 16)?);
+        *self.mm_x.borrow_mut() = self.s.alloc_zeros(x_elems / 32 * 40 + 40)?;
+        *self.mm_m.borrow_mut() = self.s.alloc_zeros(mid_elems / 32 * 40 + 40)?;
         Ok(())
     }
 
@@ -834,6 +845,34 @@ impl InkKernels {
         Ok(())
     }
 
+    /// Quantize `elems` f32 values into `ActQ8` blocks of the `mmvq` scratch `q`.
+    fn quant_actq8(&self, q: &CudaSlice<u8>, x: &CudaSlice<f32>, elems: usize) -> Result<()> {
+        ensure!(q.len() >= elems / 32 * 40, "ActQ8 scratch too small ({} < {})", q.len(), elems / 32 * 40);
+        let nb = (elems / 32) as u32;
+        let mut lb = self.s.launch_builder(&self.quant_act);
+        lb.arg(q).arg(x).arg(&nb);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
+        unsafe {
+            lb.launch(LaunchConfig { grid_dim: (nb.div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        }?;
+        Ok(())
+    }
+
+    /// True when the expert type has a native `mmvq` warp dot (IQ / Q2_K / Q3_K / Q4_1 / ...; NVFP4 and Q8_0 keep
+    /// their dedicated kernels) at width `n_in`.
+    fn mm_ok(ty: u32, n_in: u32) -> bool {
+        n_in % 32 == 0
+            && ty != 44
+            && !std::env::var("TLLM_INK_NO_MMVQ").is_ok_and(|v| v == "1")
+            && match ty {
+                2 | 3 | 6 | 7 | 20 => true,
+                42 => n_in % 64 == 0,
+                41 => n_in % 128 == 0,
+                10 | 11 | 12 | 14 | 16 | 17 | 18 | 19 | 21 | 22 | 23 | 29 | 34 | 35 => n_in % 256 == 0,
+                _ => false,
+            }
+    }
+
     /// Fused gate_up GEMV + SiTU for every `(token, expert)` pair.
     #[allow(clippy::too_many_arguments)]
     fn moe_up(
@@ -851,6 +890,23 @@ impl InkKernels {
     ) -> Result<()> {
         let null = 0u64;
         let ty = ex.ty() as u32;
+        if Self::mm_ok(ty, n_in) {
+            let rows = pairs as usize / top_k as usize;
+            let q = self.mm_x.borrow();
+            self.quant_actq8(&q, x, rows * n_in as usize)?;
+            let mut lb = self.s.launch_builder(&self.moe_up_mm);
+            lb.arg(mid).arg(&*q).arg(ids).arg(&ex.ptrs);
+            match &ex.scale_dev {
+                Some(sc) => lb.arg(sc),
+                None => lb.arg(&null),
+            };
+            lb.arg(&n_in).arg(&n_ff).arg(&top_k).arg(&ty).arg(&beta).arg(&lin_beta);
+            let cfg =
+                LaunchConfig { grid_dim: (n_ff.div_ceil(16), pairs, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
+            unsafe { lb.launch(cfg) }?;
+            return Ok(());
+        }
         let no_dp4a = std::env::var("TLLM_INK_NO_DP4A").is_ok_and(|v| v == "1");
         let direct_nv = ty == GgmlType::NVFP4 as u32 && n_in % 64 == 0 && !no_dp4a;
         let direct_q8 = ty == GgmlType::Q8_0 as u32 && n_in % 32 == 0 && !no_dp4a;
@@ -937,6 +993,21 @@ impl InkKernels {
     ) -> Result<()> {
         let null = 0u64;
         let ty = ex.ty() as u32;
+        if Self::mm_ok(ty, n_in) {
+            let q = self.mm_m.borrow();
+            self.quant_actq8(&q, mid, (m * top_k * n_in) as usize)?;
+            let mut lb = self.s.launch_builder(&self.moe_down_mm);
+            lb.arg(out).arg(&*q).arg(ids).arg(wts).arg(&ex.ptrs);
+            match &ex.scale_dev {
+                Some(sc) => lb.arg(sc),
+                None => lb.arg(&null),
+            };
+            lb.arg(&n_in).arg(&h).arg(&top_k).arg(&ty);
+            let cfg = LaunchConfig { grid_dim: (h.div_ceil(8), m, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
+            unsafe { lb.launch(cfg) }?;
+            return Ok(());
+        }
         let no_dp4a = std::env::var("TLLM_INK_NO_DP4A").is_ok_and(|v| v == "1");
         let direct_nv = ty == GgmlType::NVFP4 as u32 && n_in % 64 == 0 && !no_dp4a;
         let direct_q8 = ty == GgmlType::Q8_0 as u32 && n_in % 32 == 0 && !no_dp4a;
@@ -4142,7 +4213,6 @@ mod tests {
                 raw[b * 18 + 2 + j] = ((b * 19 + j * 13) & 0xff) as u8;
             }
         }
-        assert!(!GgmlType::Q2_0.has_gpu_kernel());
         let packed = requant_to_q8_0(GgmlType::Q2_0, &raw, n_in, n_out).unwrap();
         assert_eq!(packed.len(), GgmlType::Q8_0.bytes_for((n_in * n_out) as u64));
         let (mut a, mut b) = (vec![0f32; n_in], vec![0f32; n_in]);
@@ -4510,7 +4580,21 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             ((seed >> 33) as u32) as f32 / (1u64 << 31) as f32 - 0.5
         };
-        for ty in [GgmlType::NVFP4, GgmlType::Q8_0, GgmlType::Q5K] {
+        for ty in [
+            GgmlType::NVFP4,
+            GgmlType::Q8_0,
+            GgmlType::Q5K,
+            GgmlType::IQ2XXS,
+            GgmlType::IQ2XS,
+            GgmlType::IQ2S,
+            GgmlType::IQ3XXS,
+            GgmlType::IQ3S,
+            GgmlType::IQ1S,
+            GgmlType::IQ1M,
+            GgmlType::Q2K,
+            GgmlType::Q3K,
+            GgmlType::IQ4XS,
+        ] {
             let mk = |n_out: usize, n_in: usize, rnd: &mut dyn FnMut() -> f32| -> (Vec<QuantWeight>, Vec<f32>) {
                 let mut ws = Vec::new();
                 let mut deq = Vec::new();
@@ -4538,6 +4622,8 @@ mod tests {
                             }
                         }
                         r
+                    } else if ty != GgmlType::Q8_0 {
+                        crate::mmvq_tests::random_blocks(ty, n_in, n_out, (rnd().abs() * 1e6) as u64 + 1)
                     } else {
                         let vals: Vec<f32> = (0..n_in * n_out).map(|_| rnd() * 0.2).collect();
                         let mut r = Vec::new();
@@ -4614,7 +4700,7 @@ mod tests {
                     // int8 activations (NVFP4): error scales with the row's magnitude, not the element's.
                     let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
                     // Q5K min-offset cancellation amplifies the int8 activation rounding on random data.
-                    let tol = if ty == GgmlType::Q5K { 6e-2 } else { 1.5e-2 };
+                    let tol = if !matches!(ty, GgmlType::NVFP4 | GgmlType::Q8_0) { 6e-2 } else { 1.5e-2 };
                     assert!((a - b).abs() <= tol * (1.0 + scale), "{ty:?} token {t} col {c}: {a} vs {b}");
                     rms_err += ((a - b) * (a - b)) as f64;
                     rms_ref += (a * a) as f64;

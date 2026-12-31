@@ -120,8 +120,37 @@ struct Layer {
     ffn: DesktopLayer,
 }
 
+/// The in-file MTP (NextN) head `blk.{n_layers}.nextn.*`: one full QSA attention + MoE layer fed by
+/// `eh_proj([enorm(embed(x_p)) ; hnorm(h_{p-1})_s])` per hyper-connection stream, plus its own output mixer.
+pub(crate) struct MtpW {
+    layer: Layer,
+    eh_proj: HostWeight,
+    enorm: Vec<f32>,
+    /// One RMS over the whole `hc * n_embd` trunk residual (not per stream).
+    hnorm: Vec<f32>,
+    head: Hc,
+    #[allow(dead_code)]
+    kv_dim: usize,
+}
+
+/// Host KV cache of the MTP layer of one sequence (the CPU oracle only).
+#[derive(Default)]
+#[allow(dead_code)]
+pub(crate) struct MtpKv {
+    k: Vec<f32>,
+    v: Vec<f32>,
+    /// Positions whose KV was computed from the target's real hidden state.
+    pub(crate) fed: usize,
+}
+
 pub(crate) struct Qwen4Model {
     layers: Vec<Layer>,
+    pub(crate) mtp: Option<MtpW>,
+    pub(crate) mtp_kv: HashMap<SeqId, MtpKv>,
+    /// Keep every target hidden row (the hc-wide residual before the output mixer) per sequence: the CPU MTP
+    /// oracle reads them. Off by default.
+    pub(crate) keep_h: bool,
+    pub(crate) h_hist: HashMap<SeqId, Vec<f32>>,
     head: Hc,
     pub(crate) hc: usize,
     n_nk: usize,
@@ -282,27 +311,7 @@ impl Qwen4Model {
                     Some(LayerRecurrentState { conv: vec![0.0; conv_len], delta_s: vec![0.0; delta_len] }),
                 )
             } else {
-                let has_idx = gguf.has_tensor(&format!("{p}.indexer.q_proj.weight"));
-                let idx = if has_idx {
-                    Some(IdxW {
-                        q_proj: HostWeight::load(gguf, &format!("{p}.indexer.q_proj.weight"), plan)?,
-                        k_proj: HostWeight::load(gguf, &format!("{p}.indexer.k_proj.weight"), plan)?,
-                        q_norm: load_f32_vec(gguf, &format!("{p}.indexer.q_norm.weight"))?,
-                        k_norm: load_f32_vec(gguf, &format!("{p}.indexer.k_norm.weight"))?,
-                    })
-                } else {
-                    None
-                };
-                let w = AttW {
-                    wq: HostWeight::load(gguf, &format!("{p}.attn_q.weight"), plan)?,
-                    wk: HostWeight::load(gguf, &format!("{p}.attn_k.weight"), plan)?,
-                    wv: HostWeight::load(gguf, &format!("{p}.attn_v.weight"), plan)?,
-                    wo: HostWeight::load(gguf, &format!("{p}.attn_output.weight"), plan)?,
-                    q_norm: load_f32_vec(gguf, &format!("{p}.attn_q_norm.weight"))?,
-                    k_norm: load_f32_vec(gguf, &format!("{p}.attn_k_norm.weight"))?,
-                    idx,
-                };
-                let kvd = n_kv * hd + if w.idx.is_some() { idx_dim } else { 0 };
+                let (w, kvd) = load_att(gguf, plan, &p, n_kv, hd, idx_dim)?;
                 (Mix::Att(w), kvd, None)
             };
             kv_dims.push(kvd);
@@ -324,8 +333,61 @@ impl Qwen4Model {
         }
         let head =
             load_hc(gguf, plan, "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", n_embd, hc)?;
+        // The in-file MTP head: an extra attention + MoE block `blk.{n_layers}` with `nextn.*` tensors.
+        let n_nextn = gguf.arch_key("nextn_predict_layers").and_then(tllm_gguf::Value::as_u64).unwrap_or(0);
+        let mp = format!("blk.{}", cfg.n_layers);
+        let mtp = if n_nextn >= 1 && gguf.has_tensor(&format!("{mp}.nextn.eh_proj.weight")) {
+            let attn_hc = load_hc(
+                gguf,
+                plan,
+                &format!("{mp}.hc_attn_norm.weight"),
+                &format!("{mp}.hc_attn_down_inject.weight"),
+                &format!("{mp}.hc_attn_up.weight"),
+                n_embd,
+                hc,
+            )?;
+            let ffn_hc = load_hc(
+                gguf,
+                plan,
+                &format!("{mp}.hc_ffn_norm.weight"),
+                &format!("{mp}.hc_ffn_down_inject.weight"),
+                &format!("{mp}.hc_ffn_up.weight"),
+                n_embd,
+                hc,
+            )?;
+            let (w, kv_dim) = load_att(gguf, plan, &mp, n_kv, hd, idx_dim)?;
+            let ffn = load_moe(gguf, plan, &mp, cfg.n_layers, next_bank_id)?;
+            let eh_proj = HostWeight::load(gguf, &format!("{mp}.nextn.eh_proj.weight"), plan)?;
+            anyhow::ensure!(eh_proj.n_in == 2 * n_embd && eh_proj.n_out == n_embd, "qwen4: bad nextn.eh_proj shape");
+            let enorm = load_f32_vec(gguf, &format!("{mp}.nextn.enorm.weight"))?;
+            let hnorm = load_f32_vec(gguf, &format!("{mp}.nextn.hnorm.weight"))?;
+            anyhow::ensure!(enorm.len() == n_embd && hnorm.len() == hc * n_embd, "qwen4: bad nextn norm shapes");
+            let head = load_hc(
+                gguf,
+                plan,
+                &format!("{mp}.nextn.hc_head_norm.weight"),
+                &format!("{mp}.nextn.hc_head_down.weight"),
+                &format!("{mp}.nextn.hc_head_up.weight"),
+                n_embd,
+                hc,
+            )?;
+            Some(MtpW {
+                layer: Layer { attn_hc, ffn_hc, mix: Mix::Att(w), ple: None, ffn },
+                eh_proj,
+                enorm,
+                hnorm,
+                head,
+                kv_dim,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             layers,
+            mtp,
+            mtp_kv: HashMap::new(),
+            keep_h: false,
+            h_hist: HashMap::new(),
             head,
             hc,
             n_nk: nk,
@@ -346,6 +408,31 @@ impl Qwen4Model {
             snapshot_bytes,
         })
     }
+}
+
+/// Attention tensors of block `p` (with the optional sparse-attention indexer) and the KV row width.
+fn load_att(g: &Gguf, plan: &TieredPlan, p: &str, n_kv: usize, hd: usize, idx_dim: usize) -> Result<(AttW, usize)> {
+    let idx = if g.has_tensor(&format!("{p}.indexer.q_proj.weight")) {
+        Some(IdxW {
+            q_proj: HostWeight::load(g, &format!("{p}.indexer.q_proj.weight"), plan)?,
+            k_proj: HostWeight::load(g, &format!("{p}.indexer.k_proj.weight"), plan)?,
+            q_norm: load_f32_vec(g, &format!("{p}.indexer.q_norm.weight"))?,
+            k_norm: load_f32_vec(g, &format!("{p}.indexer.k_norm.weight"))?,
+        })
+    } else {
+        None
+    };
+    let w = AttW {
+        wq: HostWeight::load(g, &format!("{p}.attn_q.weight"), plan)?,
+        wk: HostWeight::load(g, &format!("{p}.attn_k.weight"), plan)?,
+        wv: HostWeight::load(g, &format!("{p}.attn_v.weight"), plan)?,
+        wo: HostWeight::load(g, &format!("{p}.attn_output.weight"), plan)?,
+        q_norm: load_f32_vec(g, &format!("{p}.attn_q_norm.weight"))?,
+        k_norm: load_f32_vec(g, &format!("{p}.attn_k_norm.weight"))?,
+        idx,
+    };
+    let kvd = n_kv * hd + if w.idx.is_some() { idx_dim } else { 0 };
+    Ok((w, kvd))
 }
 
 fn load_moe(g: &Gguf, plan: &TieredPlan, p: &str, i: usize, next_bank_id: &mut usize) -> Result<DesktopLayer> {
@@ -582,6 +669,7 @@ impl CpuGgufBackend {
         w: &AttW,
         cache: &mut SeqState,
         il: usize,
+        kv_w: usize,
         accel: &dyn ComputeAccel,
         inp: &[f32],
         t_n: usize,
@@ -590,7 +678,7 @@ impl CpuGgufBackend {
         let hd = self.cfg.head_dim;
         let (nq, nkv) = (self.cfg.n_q_heads, self.cfg.n_kv_heads);
         let group = nq / nkv;
-        let kvw = q.kv_dims[il];
+        let kvw = kv_w;
         let kv_part = nkv * hd;
         let eps = self.cfg.eps;
         let scale = self.cfg.attn_scale;
@@ -925,7 +1013,7 @@ impl CpuGgufBackend {
                     let st = cache.recurrent[il].as_mut().context("missing DeltaNet state")?;
                     self.q4_run_linear(q, w, st, accel, &mixed, t_n)?
                 }
-                Mix::Att(w) => self.q4_run_attn(q, w, cache, il, accel, &mixed, t_n, start)?,
+                Mix::Att(w) => self.q4_run_attn(q, w, cache, il, q.kv_dims[il], accel, &mixed, t_n, start)?,
             };
             Self::q4_hc_combine(&mut res, &out, &inject, hc, n, t_n);
             let (mixed, inject) = self.q4_hc_mix(accel, &layer.ffn_hc, hc, &res, t_n)?;
@@ -933,6 +1021,11 @@ impl CpuGgufBackend {
             Self::q4_hc_combine(&mut res, &out, &inject, hc, n, t_n);
         }
 
+        if q.keep_h {
+            let h = q.h_hist.entry(it.seq).or_default();
+            h.resize(start * hc * n, 0.0);
+            h.extend_from_slice(&res);
+        }
         cache.len = target;
         cache.save_snapshot(target, self.max_recurrent_snapshots);
         if !it.need_logits {
@@ -1017,6 +1110,7 @@ pub(crate) struct Q4Layer {
 
 pub(crate) struct Q4Desc {
     pub layers: Vec<Q4Layer>,
+    pub mtp: Option<Q4Mtp>,
     pub head: Q4Hc,
     pub lm_head: InkWRef,
     pub hidden: usize,
@@ -1052,23 +1146,27 @@ pub(crate) struct Q4Desc {
 impl Qwen4Model {
     pub(crate) fn free_seq(&mut self, seq: SeqId) {
         self.hist.remove(&seq);
+        self.h_hist.remove(&seq);
+        self.mtp_kv.remove(&seq);
     }
 }
 
+fn hc_of(h: &Hc) -> Q4Hc {
+    Q4Hc { norm: h.norm.clone(), down: wref(&h.down), up: wref(&h.up), lr: h.lr, n_inject: h.n_inject }
+}
+
+/// The in-file MTP head as the GPU graph sees it.
+pub(crate) struct Q4Mtp {
+    pub layer: Q4Layer,
+    pub eh_proj: InkWRef,
+    pub enorm: Vec<f32>,
+    pub hnorm: Vec<f32>,
+    pub head: Q4Hc,
+}
+
 impl CpuGgufBackend {
-    pub(crate) fn q4_desc(&self) -> Option<Q4Desc> {
-        let q = self.qwen4.as_ref()?;
-        let cfg = &self.cfg;
-        self.output_norm_w.is_none().then_some(())?;
-        let hc_of = |h: &Hc| Q4Hc {
-            norm: h.norm.clone(),
-            down: wref(&h.down),
-            up: wref(&h.up),
-            lr: h.lr,
-            n_inject: h.n_inject,
-        };
-        let mut layers = Vec::with_capacity(q.layers.len());
-        for l in &q.layers {
+    fn q4_layer_desc(&self, l: &Layer) -> Option<Q4Layer> {
+        {
             let mix = match &l.mix {
                 Mix::Lin(w) => Q4Mix::Lin {
                     qkv_z: wref(&w.qkv_z),
@@ -1110,7 +1208,7 @@ impl CpuGgufBackend {
                 None => None,
                 _ => return None,
             };
-            layers.push(Q4Layer {
+            Some(Q4Layer {
                 attn_hc: hc_of(&l.attn_hc),
                 ffn_hc: hc_of(&l.ffn_hc),
                 mix,
@@ -1123,11 +1221,31 @@ impl CpuGgufBackend {
                     n_ff: down_exps.n_in,
                     shared,
                 },
-            });
+            })
         }
+    }
+
+    pub(crate) fn q4_desc(&self) -> Option<Q4Desc> {
+        let q = self.qwen4.as_ref()?;
+        let cfg = &self.cfg;
+        self.output_norm_w.is_none().then_some(())?;
+        let mut layers = Vec::with_capacity(q.layers.len());
+        for l in &q.layers {
+            layers.push(self.q4_layer_desc(l)?);
+        }
+        let mtp = q.mtp.as_ref().and_then(|m| {
+            Some(Q4Mtp {
+                layer: self.q4_layer_desc(&m.layer)?,
+                eh_proj: wref(&m.eh_proj),
+                enorm: m.enorm.clone(),
+                hnorm: m.hnorm.clone(),
+                head: hc_of(&m.head),
+            })
+        });
         let lm = self.output.as_ref().unwrap_or(&self.token_embd);
         Some(Q4Desc {
             layers,
+            mtp,
             head: hc_of(&q.head),
             lm_head: wref(lm),
             hidden: cfg.hidden,
@@ -1195,5 +1313,176 @@ impl CpuGgufBackend {
         };
         self.qwen4 = Some(q);
         Ok((x, r?))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// MTP (NextN) head: CPU reference (test oracle only; desktop drafting runs on the GPU graph).
+// ---------------------------------------------------------------------------------------------------------------
+
+#[allow(dead_code)]
+impl CpuGgufBackend {
+    /// Whether the GGUF carries the in-file MTP head.
+    pub(crate) fn q4_has_mtp(&self) -> bool {
+        self.qwen4.as_ref().is_some_and(|q| q.mtp.is_some())
+    }
+
+    /// Keep the target's hidden rows (`h_nextn`) of every forward so [`Self::q4_mtp_propose`] can read them.
+    pub(crate) fn q4_capture_hidden(&mut self) {
+        if let Some(q) = self.qwen4.as_mut() {
+            q.keep_h = true;
+        }
+    }
+
+    /// Test hook: forget the oracle's MTP KV of `seq` (after the target restarted from position 0).
+    #[cfg(test)]
+    pub(crate) fn q4_drop_mtp_kv(&mut self, seq: SeqId) {
+        if let Some(q) = self.qwen4.as_mut() {
+            q.mtp_kv.remove(&seq);
+        }
+    }
+
+    /// Raw `token_embd` rows `[tokens.len() * hidden]` (the MTP head embeds its input token itself).
+    pub(crate) fn q4_embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let n = self.cfg.hidden;
+        let mut x = vec![0.0f32; tokens.len() * n];
+        for (ti, &tok) in tokens.iter().enumerate() {
+            if tok as usize >= self.cfg.vocab {
+                bail!("token {tok} >= vocab {}", self.cfg.vocab);
+            }
+            self.token_embd.gather_row(&self.gguf, tok as usize, &mut x[ti * n..(ti + 1) * n])?;
+        }
+        Ok(x)
+    }
+
+    /// One pass of the MTP layer over `tokens` at positions `start..` whose previous-position target hidden rows are
+    /// `h_prev` (`[t][hc * n]`; llama.cpp `graph_mtp`). Returns the last row's `(h_out, logits)` when `want_out`.
+    #[allow(clippy::too_many_arguments)]
+    fn q4_mtp_forward(
+        &self,
+        q: &Qwen4Model,
+        kv: &mut MtpKv,
+        accel: &dyn ComputeAccel,
+        tokens: &[u32],
+        h_prev: &[f32],
+        start: usize,
+        want_out: bool,
+    ) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+        let mw = q.mtp.as_ref().context("qwen4: the GGUF has no MTP head")?;
+        let (hc, n) = (q.hc, self.cfg.hidden);
+        let hcn = hc * n;
+        let eps = self.cfg.eps;
+        let t_n = tokens.len();
+        let emb = self.q4_embed_rows(tokens)?;
+        // `eh_proj` input rows `[t][s]`: `[rms(embed) * enorm | h_prev * rsqrt(mean_over_hc*n(h^2) + eps) * hnorm_s]`.
+        let mut eh = vec![0.0f32; t_n * hc * 2 * n];
+        for t in 0..t_n {
+            let mut e = emb[t * n..(t + 1) * n].to_vec();
+            rms_norm(&mut e, &mw.enorm, eps);
+            let h = &h_prev[t * hcn..(t + 1) * hcn];
+            let inv = 1.0 / (h.iter().map(|v| v * v).sum::<f32>() / hcn as f32 + eps).sqrt();
+            for s in 0..hc {
+                let o = (t * hc + s) * 2 * n;
+                eh[o..o + n].copy_from_slice(&e);
+                for d in 0..n {
+                    eh[o + n + d] = h[s * n + d] * inv * mw.hnorm[s * n + d];
+                }
+            }
+        }
+        let mut res = mw.eh_proj.matmul(&self.gguf, accel, &eh, t_n * hc, self.n_threads)?;
+        let layer = &mw.layer;
+        let Mix::Att(w) = &layer.mix else { bail!("qwen4: the MTP layer must be an attention layer") };
+        let kvd = mw.kv_dim;
+        kv.k.truncate(start * kvd);
+        kv.k.resize((start + t_n) * kvd, 0.0);
+        kv.v.truncate(start * kvd);
+        kv.v.resize((start + t_n) * kvd, 0.0);
+        let mut st = SeqState::new(1, &[None]);
+        st.k[0] = std::mem::take(&mut kv.k);
+        st.v[0] = std::mem::take(&mut kv.v);
+        let (mixed, inject) = self.q4_hc_mix(accel, &layer.attn_hc, hc, &res, t_n)?;
+        let out = self.q4_run_attn(q, w, &mut st, 0, kvd, accel, &mixed, t_n, start);
+        kv.k = std::mem::take(&mut st.k[0]);
+        kv.v = std::mem::take(&mut st.v[0]);
+        let out = out?;
+        Self::q4_hc_combine(&mut res, &out, &inject, hc, n, t_n);
+        let (mixed, inject) = self.q4_hc_mix(accel, &layer.ffn_hc, hc, &res, t_n)?;
+        let out = self.run_ffn(&layer.ffn, accel, &mixed, t_n)?;
+        Self::q4_hc_combine(&mut res, &out, &inject, hc, n, t_n);
+        if !want_out {
+            return Ok(None);
+        }
+        let last = res[(t_n - 1) * hcn..t_n * hcn].to_vec();
+        let (head_in, _) = self.q4_hc_mix(accel, &mw.head, hc, &last, 1)?;
+        let flat = self.score_lm_head(accel, &head_in, 1)?;
+        Ok(Some((last, flat[..self.cfg.vocab_unpadded].to_vec())))
+    }
+
+    /// Oracle of the MTP draft chain (llama.cpp `common_speculative_impl_draft_mtp`): `tokens` is the whole history
+    /// (the last token is not yet in the target), the target has run `tokens.len() - 1` positions with
+    /// [`Self::q4_capture_hidden`] on. Catches the MTP KV up with the real hidden rows, then drafts `k` tokens
+    /// greedily, each step feeding the MTP layer its own previous output. Returns the drafts and the logits rows.
+    pub(crate) fn q4_mtp_propose(&mut self, seq: SeqId, tokens: &[u32], k: usize) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
+        let mut q = self.qwen4.take().context("missing Qwen4Model")?;
+        let r = self.q4_mtp_propose_inner(&mut q, seq, tokens, k);
+        self.qwen4 = Some(q);
+        r
+    }
+
+    fn q4_mtp_propose_inner(
+        &self,
+        q: &mut Qwen4Model,
+        seq: SeqId,
+        tokens: &[u32],
+        k: usize,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
+        let len = tokens.len();
+        anyhow::ensure!(len >= 1 && k >= 1, "qwen4 mtp: empty request");
+        let hcn = q.hc * self.cfg.hidden;
+        let mut kv = q.mtp_kv.remove(&seq).unwrap_or_default();
+        let hist = q.h_hist.get(&seq).map(Vec::as_slice).unwrap_or(&[]);
+        anyhow::ensure!(hist.len() >= (len - 1) * hcn, "qwen4 mtp: target hidden rows missing");
+        let fed = kv.fed.min(len - 1);
+        let m = len - fed;
+        let mut h_prev = vec![0.0f32; m * hcn];
+        for t in 0..m {
+            let p = fed + t;
+            if p > 0 {
+                h_prev[t * hcn..(t + 1) * hcn].copy_from_slice(&hist[(p - 1) * hcn..p * hcn]);
+            }
+        }
+        let acc = CpuOnlyAccel;
+        let first = self.q4_mtp_forward(q, &mut kv, &acc, &tokens[fed..], &h_prev, fed, true);
+        let (mut h_out, mut logits) = match first {
+            Ok(v) => v.context("qwen4 mtp: no output")?,
+            Err(e) => {
+                q.mtp_kv.insert(seq, kv);
+                return Err(e);
+            }
+        };
+        kv.fed = len;
+        let argmax =
+            |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap_or(0);
+        let mut drafts = Vec::with_capacity(k);
+        let mut rows = Vec::with_capacity(k);
+        loop {
+            let tok = argmax(&logits);
+            drafts.push(tok);
+            rows.push(logits.clone());
+            if drafts.len() >= k {
+                break;
+            }
+            let pos = len - 1 + drafts.len();
+            match self.q4_mtp_forward(q, &mut kv, &acc, &[tok], &h_out, pos, true) {
+                Ok(Some(v)) => (h_out, logits) = v,
+                Ok(None) => break,
+                Err(e) => {
+                    q.mtp_kv.insert(seq, kv);
+                    return Err(e);
+                }
+            }
+        }
+        q.mtp_kv.insert(seq, kv);
+        Ok((drafts, rows))
     }
 }

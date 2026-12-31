@@ -17,6 +17,9 @@ use tllm_core::ops::{dequant_gguf_row, rms_norm, silu, softcap, squared_relu_cla
 use tllm_gguf::{GgmlType, Gguf};
 
 mod decode_api;
+mod deepseek41;
+#[cfg(test)]
+pub(crate) mod deepseek41_test;
 mod dory2;
 #[cfg(test)]
 pub(crate) mod dory2_test;
@@ -41,13 +44,14 @@ mod qwen4;
 #[cfg(test)]
 pub(crate) mod qwen4_test;
 pub(crate) use decode_api::{DecodeDesc, DecodeFfn, DecodeLayer, DecodeMixer};
+pub(crate) use deepseek41::{ds_rope_freqs, DsDesc};
 pub(crate) use dory2::Dory2Model;
 #[doc(hidden)]
 pub use inkling2::{build_synthetic_inkling2_loop_gguf, build_synthetic_inkling2_nvfp4_gguf};
 pub(crate) use inkling2::{InkDesc, InkLayerDesc, InkLoopDesc, InkWRef};
 pub(crate) use ling::{LingDesc, LingFfnDesc, LingMixDesc, LingQDesc};
 pub(crate) use nemo_desc::{NemoDesc, NemoFfnDesc, NemoGdpDesc, NemoIdxDesc, NemoMixDesc, NemoMoeDesc, HC_FLOATS};
-pub(crate) use qwen4::{Q4Desc, Q4Hc, Q4Mix, Q4Ple};
+pub(crate) use qwen4::{Q4Desc, Q4Hc, Q4Layer, Q4Mix, Q4Moe, Q4Ple};
 
 pub use crate::config::{
     is_supported_architecture, ActKind, DesktopModelConfig, Family, MoeGating, NormKind, RopeKind,
@@ -284,6 +288,9 @@ fn tensor_priority(name: &str, has_separate_output: bool) -> u8 {
         || name.ends_with(".inp_gate.weight")
         || name.ends_with(".proj.weight")
         || name.contains(".indexer.")
+        // Qwen4 in-file MTP head (`blk.N.nextn.eh_proj` / output mixer): hot on every draft step.
+        || name.contains(".nextn.")
+        || name.contains("engram_")
         // Dory2.0 loop-seam state update (`state_update.weight`): applied once per loop.
         || name.starts_with("state_update")
     {
@@ -1302,6 +1309,7 @@ pub struct CpuGgufBackend {
     qwen4: Option<qwen4::Qwen4Model>,
     /// Gemma 4 (`gemma4`): PLE + per-layer head dim + shared KV layer program.
     gemma4: Option<gemma4::Gemma4Model>,
+    dsv41: Option<deepseek41::Dsv41Model>,
     /// NemoChonk hyper-connection / latent-MoE extras (`nemochonk`).
     nemochonk: Option<nemochonk::NemoModel>,
     /// Ling-3.2-Air (`bailingmoe3`): Kimi-Delta-Attention + absorbed MLA + group-limited MoE.
@@ -1407,6 +1415,12 @@ impl CpuGgufBackend {
             initial_recurrent = (0..cfg.n_layers).map(|_| None).collect();
             gemma4_model = Some(m);
         }
+        let mut dsv41_model = None;
+        if cfg.family == Family::DeepSeek41 {
+            let m = deepseek41::Dsv41Model::load(&gguf, &cfg, &plan, &mut next_bank_id)?;
+            kv_dims = m.kv_dims.clone();
+            dsv41_model = Some(m);
+        }
 
         let mut nemo_model = None;
         if cfg.family == Family::NemoChonk {
@@ -1432,6 +1446,7 @@ impl CpuGgufBackend {
         for i in 0..if inkling2_model.is_some()
             || dory2_model.is_some()
             || qwen4_model.is_some()
+            || dsv41_model.is_some()
             || nemo_model.is_some()
             || ling_model.is_some()
             || gemma4_model.is_some()
@@ -1642,6 +1657,7 @@ impl CpuGgufBackend {
                 | Family::Qwen4
                 | Family::NemoChonk
                 | Family::Ling
+                | Family::DeepSeek41
                 | Family::Gemma4 => (
                     None,
                     None,
@@ -1738,6 +1754,7 @@ impl CpuGgufBackend {
                 | Family::Qwen4
                 | Family::NemoChonk
                 | Family::Ling
+                | Family::DeepSeek41
                 | Family::Gemma4 => (None, None),
                 Family::MuseGlimmer | Family::Ripple | Family::Generic | Family::Mimo2 => {
                     let w = load_opt_f32_vec(&gguf, &format!("{p}.post_ffw_norm.weight"))?
@@ -1800,6 +1817,7 @@ impl CpuGgufBackend {
             inkling2: inkling2_model,
             qwen4: qwen4_model,
             gemma4: gemma4_model,
+            dsv41: dsv41_model,
             nemochonk: nemo_model,
             ling: ling_model,
             dory2: dory2_model,
@@ -1862,7 +1880,7 @@ impl CpuGgufBackend {
             bail!("layer {layer} is not a MoE layer");
         };
         let logits = router.matmul(&self.gguf, &CpuOnlyAccel, xn, rows, self.n_threads)?;
-        let sigmoid = self.cfg.moe_gating == MoeGating::Sigmoid;
+        let gating = self.cfg.moe_gating;
         let mut ranks = Vec::with_capacity(rows * n_experts);
         let mut probs = Vec::with_capacity(rows * n_experts);
         for r in 0..rows {
@@ -1870,7 +1888,11 @@ impl CpuGgufBackend {
             let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let sum: f32 = l.iter().map(|&v| (v - mx).exp()).sum::<f32>().max(1e-12);
             for (i, &v) in l.iter().enumerate() {
-                let p = if sigmoid { sigmoid_f32(v) } else { (v - mx).exp() / sum };
+                let p = match gating {
+                    MoeGating::Sigmoid => sigmoid_f32(v),
+                    MoeGating::SqrtSoftplus => deepseek41::softplus(v).sqrt(),
+                    _ => (v - mx).exp() / sum,
+                };
                 probs.push(p);
                 ranks.push(p + router_bias.as_ref().and_then(|b| b.get(i).copied()).unwrap_or(0.0));
             }
@@ -1900,6 +1922,9 @@ impl CpuGgufBackend {
         self.kv_caches.remove(&seq);
         self.seq_loops.remove(&seq);
         if let Some(q) = self.qwen4.as_mut() {
+            q.free_seq(seq);
+        }
+        if let Some(q) = self.dsv41.as_mut() {
             q.free_seq(seq);
         }
         if let Some(n) = self.nemochonk.as_ref() {
@@ -2549,8 +2574,9 @@ impl CpuGgufBackend {
                 let r_logits = router.matmul(&self.gguf, accel, inp, m, self.n_threads)?;
                 let mut out = vec![0.0f32; m * h];
 
-                let can_gpu_batch =
-                    gate_exps.is_some() && matches!(self.cfg.act_kind, ActKind::Silu | ActKind::GeluTanh);
+                let can_gpu_batch = gate_exps.is_some()
+                    && matches!(self.cfg.act_kind, ActKind::Silu | ActKind::GeluTanh)
+                    && self.cfg.swiglu_clamp == 0.0;
                 let mut gpu_assigns: Vec<(usize, usize, f32)> = Vec::new();
                 let mut cpu_by_exp: std::collections::BTreeMap<usize, Vec<(usize, f32)>> =
                     std::collections::BTreeMap::new();
@@ -2567,11 +2593,11 @@ impl CpuGgufBackend {
                             self.cfg.expert_weights_scale,
                         )
                     } else {
-                        route_experts(
+                        route_experts_g(
                             &r_logits[r * n_exp..(r + 1) * n_exp],
                             router_bias.as_deref(),
                             top_k,
-                            self.cfg.moe_gating == MoeGating::Sigmoid,
+                            self.cfg.moe_gating,
                             self.cfg.moe_norm_weights,
                             self.cfg.expert_weights_scale,
                         )
@@ -2746,6 +2772,9 @@ impl CpuGgufBackend {
         }
         if self.qwen4.is_some() {
             return self.forward_qwen4(it, accel, all_logits);
+        }
+        if self.dsv41.is_some() {
+            return self.forward_deepseek41(it, accel, all_logits);
         }
         if self.nemochonk.is_some() {
             return self.forward_nemochonk(it, accel, all_logits);
@@ -3323,7 +3352,21 @@ fn route_experts(
     norm_weights: bool,
     weights_scale: f32,
 ) -> Vec<(usize, f32)> {
-    let base_probs: Vec<f32> = if use_sigmoid {
+    let g = if use_sigmoid { MoeGating::Sigmoid } else { MoeGating::Softmax };
+    route_experts_g(logits, bias, top_k, g, norm_weights, weights_scale)
+}
+
+fn route_experts_g(
+    logits: &[f32],
+    bias: Option<&[f32]>,
+    top_k: usize,
+    gating: MoeGating,
+    norm_weights: bool,
+    weights_scale: f32,
+) -> Vec<(usize, f32)> {
+    let base_probs: Vec<f32> = if gating == MoeGating::SqrtSoftplus {
+        logits.iter().map(|&l| deepseek41::softplus(l).sqrt()).collect()
+    } else if gating == MoeGating::Sigmoid {
         logits.iter().map(|&l| sigmoid_f32(l)).collect()
     } else {
         let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);

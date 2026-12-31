@@ -65,6 +65,18 @@ unsafe fn ld_nc_v4(p: *const u8) -> [u32; 4] {
 }
 
 #[inline(always)]
+unsafe fn ld_nc_u32(p: *const u8) -> u32 {
+    let a: u32;
+    core::arch::asm!(
+        "ld.global.nc.u32 {a}, [{p}];",
+        a = out(reg32) a,
+        p = in(reg64) p,
+        options(readonly, nostack),
+    );
+    a
+}
+
+#[inline(always)]
 unsafe fn ld_nc_v2(p: *const u8) -> [u32; 2] {
     let (a, b): (u32, u32);
     core::arch::asm!(
@@ -148,7 +160,9 @@ fn fp8x4_to_f32(w: u32) -> [f32; 4] {
 unsafe fn load_lane<const DL: usize, const WD: usize>(p: *const u8, fp8: bool) -> [u32; WD] {
     let mut w = [0u32; WD];
     if fp8 {
-        if DL == 8 {
+        if DL == 4 {
+            w[0] = ld_nc_u32(p);
+        } else if DL == 8 {
             let v = ld_nc_v2(p);
             w[0] = v[0];
             w[1] = v[1];
@@ -161,6 +175,10 @@ unsafe fn load_lane<const DL: usize, const WD: usize>(p: *const u8, fp8: bool) -
                 w[c * 4 + 3] = v[3];
             });
         }
+    } else if DL == 4 {
+        let v = ld_nc_v2(p);
+        w[0] = v[0];
+        w[1] = v[1];
     } else {
         gk_unroll!(c < DL / 8 => {
             let v = ld_nc_v4(p.add(c * 16));
@@ -466,6 +484,8 @@ macro_rules! gk_decode_attn_kernel {
     };
 }
 // smem bytes = 4 * (GH*hd + NW*GH*hd + NW*GH*2) = 4 * (20*hd + 32)
+// head_dim 128 (Llama / Qwen / Mistral): 4 elements per lane, 8 keys per warp per iteration.
+gk_decode_attn_kernel!(gemma_k_decode_attn_d128, 4, 8, "10368");
 gk_decode_attn_kernel!(gemma_k_decode_attn_d256, 8, 4, "20608");
 gk_decode_attn_kernel!(gemma_k_decode_attn_d512, 16, 2, "41088");
 
@@ -1204,6 +1224,217 @@ macro_rules! gk_w8a8_sk_kernel {
 gk_w8a8_sk_kernel!(gemma_k_w8a8_sk_t16, 2, 4);
 gk_w8a8_sk_kernel!(gemma_k_w8a8_sk_t32, 4, 3);
 gk_w8a8_sk_kernel!(gemma_k_w8a8_sk_t64, 8, 2);
+
+// =============================================================================================
+// Small-batch (m = 2..64) Q4_0 / Q4_1 x ActQ8 int8 tensor-core GEMM with split-K
+// (`gemma_k_w4_sk_{q40,q41}_t{16,32,64}`, same split-K reduce as the Q8_0 kernel).
+//
+// Same structure as `w8a8_sk_core`; only the weight tile differs: GGML Q4_0 blocks (18 B: f16 `d`, 16 bytes
+// of nibbles, element `j` = low nibble of byte `j`, element `j + 16` = high nibble) or Q4_1 blocks (20 B: f16
+// `d`, f16 `m`, nibbles; value = `d * q + m`), 8 blocks per K-chunk (144 / 160 B per row, 16-byte aligned
+// because `n_in % 256 == 0`). The unsigned nibbles go straight into the s8 MMA A-fragments (0..15 fits s8):
+//   Q4_0: sum_k (q_k - 8) x_k = mma - 8 * sumq_x        (`sumq_x` = the i32 sum already stored in ActQ8)
+//   Q4_1: sum_k (d q_k + m) x_k = d * dx * mma + m * dx * sumq_x
+// so the weights are read from HBM exactly once at 4 bits and never dequantized to memory.
+// Weight smem row stride: 144 B (Q4_0, 36 words -> conflict-free A reads) / 176 B (Q4_1, 160 B + pad).
+// Preconditions (host): `n_in % 256 == 0`, `w` 16 / `x_act` 8-byte aligned, `m <= NT * 8`.
+// =============================================================================================
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn w4_sk_core<const Q1: bool, const NT: usize, const ST: usize>(
+    y: *mut f32,
+    part: *mut f32,
+    w: *const u8,
+    x_act: *const u8,
+    m: u32,
+    n_in: u32,
+    n_out: u32,
+    n_splits: u32,
+    sm_s: u32,
+) {
+    let wblk: usize = if Q1 { 20 } else { 18 }; // global block bytes
+    let wchunk: usize = wblk * 8; // 144 / 160 B per row per K-chunk
+    let wpieces: usize = wchunk / 16; // 9 / 10 cp.async16 per row per chunk
+    let wrow: usize = if Q1 { 176 } else { 144 }; // smem row stride
+    let qoff: usize = if Q1 { 4 } else { 2 }; // nibble bytes start inside a block
+    let ntok = NT * 8;
+    let stage = SK_ROWS * wrow + ntok * SK_AROW;
+    let t = _thread_idx_x() as usize;
+    let lane = t & 31;
+    let wid = t >> 5;
+    let group = lane >> 2;
+    let tig = lane & 3;
+    let row0 = _block_idx_x() as usize * SK_ROWS;
+    let split = _block_idx_y() as usize;
+    let nblk = (n_in >> 5) as usize;
+    let n_chunks = nblk >> 3;
+    let per = udiv(n_chunks + n_splits as usize - 1, n_splits as usize);
+    let c_begin = split * per;
+    let c_end = if c_begin + per < n_chunks { c_begin + per } else { n_chunks };
+    let n_my = c_end.saturating_sub(c_begin);
+    let row_bytes = nblk * wblk;
+    let a_stride = nblk * 40;
+    let mm = m as usize;
+    let no = n_out as usize;
+
+    macro_rules! issue {
+        ($ci:expr) => {{
+            let ci: usize = $ci;
+            if ci < n_my {
+                let c = c_begin + ci;
+                let base = sm_s + (urem(ci, ST) * stage) as u32;
+                let mut i = t;
+                while i < SK_ROWS * wpieces {
+                    let r = udiv(i, wpieces);
+                    let col = i - r * wpieces;
+                    if row0 + r < no {
+                        cp_async16(
+                            base + (r * wrow + col * 16) as u32,
+                            w.add((row0 + r) * row_bytes + c * wchunk + col * 16),
+                        );
+                    }
+                    i += 128;
+                }
+                let abase = base + (SK_ROWS * wrow) as u32;
+                let mut i = t;
+                while i < ntok * 40 {
+                    let tok = i / 40;
+                    let rem = i - tok * 40;
+                    if tok < mm {
+                        let blk = rem / 5;
+                        let piece = rem - blk * 5;
+                        cp_async8(
+                            abase + (tok * SK_AROW + blk * 40 + piece * 8) as u32,
+                            x_act.add(tok * a_stride + (c * 8 + blk) * 40 + piece * 8),
+                        );
+                    }
+                    i += 128;
+                }
+            }
+            cp_async_commit();
+        }};
+    }
+
+    let mut acc = [[0.0f32; 4]; NT];
+    gk_unroll!(st < 8 => {
+        if st + 1 < ST {
+            issue!(st);
+        }
+    });
+    let mut ci = 0usize;
+    while ci < n_my {
+        issue!(ci + ST - 1);
+        match ST {
+            4 => cp_async_wait::<3>(),
+            3 => cp_async_wait::<2>(),
+            2 => cp_async_wait::<1>(),
+            _ => cp_async_wait::<0>(),
+        }
+        _syncthreads();
+        let base = sm_s + (urem(ci, ST) * stage) as u32;
+        let wlo = base + ((wid * 16 + group) * wrow) as u32;
+        let whi = wlo + (8 * wrow) as u32;
+        let abase = base + (SK_ROWS * wrow) as u32;
+        gk_unroll!(blk < 8 => {
+            let bo = (blk * wblk) as u32;
+            let qa = (qoff + tig * 4) as u32;
+            let (w_lo, w_hi) = if Q1 {
+                (lds_u32(wlo + bo + qa), lds_u32(whi + bo + qa))
+            } else {
+                (lds_u16x2_b2(wlo + bo + qa), lds_u16x2_b2(whi + bo + qa))
+            };
+            let a = [
+                w_lo & 0x0f0f_0f0f,
+                w_hi & 0x0f0f_0f0f,
+                (w_lo >> 4) & 0x0f0f_0f0f,
+                (w_hi >> 4) & 0x0f0f_0f0f,
+            ];
+            let sw0 = lds_f16_f32(wlo + bo);
+            let sw1 = lds_f16_f32(whi + bo);
+            let (mw0, mw1) = if Q1 { (lds_f16_f32(wlo + bo + 2), lds_f16_f32(whi + bo + 2)) } else { (0.0, 0.0) };
+            gk_unroll!(nt < NT => {
+                let tb = abase + ((nt * 8 + group) * SK_AROW + blk * 40 + 8 + tig * 4) as u32;
+                let bfr = [lds_u32(tb), lds_u32(tb + 16)];
+                let ts = abase + ((nt * 8 + tig * 2) * SK_AROW + blk * 40) as u32;
+                let sx0 = f32::from_bits(lds_u32(ts));
+                let sx1 = f32::from_bits(lds_u32(ts + SK_AROW as u32));
+                let sq0 = lds_u32(ts + 4) as i32;
+                let sq1 = lds_u32(ts + SK_AROW as u32 + 4) as i32;
+                let d = mma_s8(a, bfr);
+                if Q1 {
+                    acc[nt][0] += d[0] as f32 * (sw0 * sx0) + sq0 as f32 * (mw0 * sx0);
+                    acc[nt][1] += d[1] as f32 * (sw0 * sx1) + sq1 as f32 * (mw0 * sx1);
+                    acc[nt][2] += d[2] as f32 * (sw1 * sx0) + sq0 as f32 * (mw1 * sx0);
+                    acc[nt][3] += d[3] as f32 * (sw1 * sx1) + sq1 as f32 * (mw1 * sx1);
+                } else {
+                    acc[nt][0] += (d[0] - 8 * sq0) as f32 * (sw0 * sx0);
+                    acc[nt][1] += (d[1] - 8 * sq1) as f32 * (sw0 * sx1);
+                    acc[nt][2] += (d[2] - 8 * sq0) as f32 * (sw1 * sx0);
+                    acc[nt][3] += (d[3] - 8 * sq1) as f32 * (sw1 * sx1);
+                }
+            });
+        });
+        _syncthreads();
+        ci += 1;
+    }
+    cp_async_wait::<0>();
+
+    let dst = if n_splits > 1 { part.add(split * mm * no) } else { y };
+    let r_lo = row0 + wid * 16 + group;
+    gk_unroll!(nt < NT => {
+        let t0 = nt * 8 + tig * 2;
+        let v = acc[nt];
+        if r_lo < no {
+            if t0 < mm {
+                *dst.add(t0 * no + r_lo) = v[0];
+            }
+            if t0 + 1 < mm {
+                *dst.add((t0 + 1) * no + r_lo) = v[1];
+            }
+        }
+        if r_lo + 8 < no {
+            if t0 < mm {
+                *dst.add(t0 * no + r_lo + 8) = v[2];
+            }
+            if t0 + 1 < mm {
+                *dst.add((t0 + 1) * no + r_lo + 8) = v[3];
+            }
+        }
+    });
+}
+
+macro_rules! gk_w4_sk_kernel {
+    ($name:ident, $q1:expr, $nt:expr, $st:expr) => {
+        /// Split-K small-batch W4A8 GEMM; see the section comment above.
+        #[cfg(feature = "mma")]
+        #[no_mangle]
+        pub unsafe extern "ptx-kernel" fn $name(
+            y: *mut f32,
+            part: *mut f32,
+            w: *const u8,
+            x_act: *const u8,
+            m: u32,
+            n_in: u32,
+            n_out: u32,
+            n_splits: u32,
+        ) {
+            let sm_s: u32;
+            core::arch::asm!("mov.u32 {0}, gk_dyn_smem;", out(reg32) sm_s);
+            w4_sk_core::<{ $q1 }, { $nt }, { $st }>(y, part, w, x_act, m, n_in, n_out, n_splits, sm_s);
+        }
+    };
+}
+// dynamic smem = ST * (64 * WROW + NT*8*336):
+//   q40: t16 4*14592 = 58368, t32 4*19968 = 79872, t64 3*30720 = 92160
+//   q41: t16 4*16640 = 66560, t32 4*22016 = 88064, t64 3*32768 = 98304
+gk_w4_sk_kernel!(gemma_k_w4_sk_q40_t16, false, 2, 4);
+gk_w4_sk_kernel!(gemma_k_w4_sk_q40_t32, false, 4, 4);
+gk_w4_sk_kernel!(gemma_k_w4_sk_q40_t64, false, 8, 3);
+gk_w4_sk_kernel!(gemma_k_w4_sk_q41_t16, true, 2, 4);
+gk_w4_sk_kernel!(gemma_k_w4_sk_q41_t32, true, 4, 4);
+gk_w4_sk_kernel!(gemma_k_w4_sk_q41_t64, true, 8, 3);
 
 /// `y[i] = sum_s part[s * n + i]` for `i < n` (split-K reduction). `grid = ceil(n / 256)`, `block = 256`.
 #[no_mangle]
