@@ -618,7 +618,7 @@ mod tests {
     fn no_kernel_types_requant_to_q8_0_matches_cpu_dequant() {
         use GgmlType::*;
         let (n_in, n_out) = (512usize, 3usize);
-        for ty in [IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ1S, IQ1M, Q1_0, Q2_0] {
+        for ty in [IQ2XS, IQ1S, IQ1M, Q1_0, Q2_0] {
             assert!(!ty.has_gpu_kernel(), "{ty:?} gained a GPU kernel; drop it from this list");
             let raw = random_tensor(ty, n_in, n_out, 11 + ty as u64);
             let packed = requant_to_q8_0(ty, &raw, n_in, n_out).unwrap();
@@ -643,7 +643,7 @@ mod tests {
             }
             assert!(checked > 0, "{ty:?}: no finite blocks sampled");
         }
-        assert!(requant_to_q8_0(IQ2XXS, &[0u8; 66], 100, 1).is_err());
+        assert!(requant_to_q8_0(IQ2XS, &[0u8; 66], 100, 1).is_err());
     }
 
     /// For every rank `g` of a `world`-way row split, the masked window shard dequantizes to the
