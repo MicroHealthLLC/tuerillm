@@ -813,6 +813,38 @@ impl CpuGgufBackend {
         Ok(out)
     }
 
+    /// Updates the per-sequence token history and returns the n-gram table rows `[t_n][n_heads]` of every token
+    /// (`None` without a PLE layer).
+    fn q4_ple_rows(
+        q: &mut Qwen4Model,
+        seq: SeqId,
+        tokens: &[u32],
+        start: usize,
+        overridden: &[bool],
+    ) -> Option<(PleCfg, Vec<Vec<usize>>)> {
+        let pc = q.ple_cfg.clone()?;
+        let h = q.hist.entry(seq).or_default();
+        h.truncate(start);
+        h.resize(start, pc.eos);
+        for (ti, &tok) in tokens.iter().enumerate() {
+            h.push(if overridden[ti] { pc.img } else { tok });
+        }
+        let mut rows = Vec::with_capacity(tokens.len());
+        for ti in 0..tokens.len() {
+            let p = start + ti;
+            let mut ctx = vec![0u64; pc.ngram];
+            ctx[0] = h[p] as u64;
+            let mut cut = false;
+            for s in 1..pc.ngram {
+                let t = if cut || p < s { None } else { Some(h[p - s]) };
+                cut = cut || t.is_none_or(|v| v == pc.eos);
+                ctx[s] = if cut { pc.eos as u64 } else { t.unwrap() as u64 };
+            }
+            rows.push(pc.rows(&ctx));
+        }
+        Some((pc, rows))
+    }
+
     pub(crate) fn forward_qwen4(
         &mut self,
         it: &ForwardItem,
@@ -876,29 +908,9 @@ impl CpuGgufBackend {
         }
 
         // n-gram PLE rows of every token (history is per sequence and truncates with the KV cache).
-        let ple_emb = if let Some(pc) = q.ple_cfg.clone() {
-            let h = q.hist.entry(it.seq).or_default();
-            h.truncate(start);
-            h.resize(start, pc.eos);
-            for (ti, &tok) in it.tokens.iter().enumerate() {
-                h.push(if overridden[ti] { pc.img } else { tok });
-            }
-            let mut rows = Vec::with_capacity(t_n);
-            for ti in 0..t_n {
-                let p = start + ti;
-                let mut ctx = vec![0u64; pc.ngram];
-                ctx[0] = h[p] as u64;
-                let mut cut = false;
-                for s in 1..pc.ngram {
-                    let t = if cut || p < s { None } else { Some(h[p - s]) };
-                    cut = cut || t.is_none_or(|v| v == pc.eos);
-                    ctx[s] = if cut { pc.eos as u64 } else { t.unwrap() as u64 };
-                }
-                rows.push(pc.rows(&ctx));
-            }
-            Some(self.q4_ple_embed(q, &pc, &rows)?)
-        } else {
-            None
+        let ple_emb = match Self::q4_ple_rows(q, it.seq, &it.tokens, start, &overridden) {
+            Some((pc, rows)) => Some(self.q4_ple_embed(q, &pc, &rows)?),
+            None => None,
         };
 
         for il in 0..q.layers.len() {
@@ -935,5 +947,253 @@ impl CpuGgufBackend {
         let flat = self.score_lm_head(accel, &head_in, rows.len())?;
         let vocab = self.cfg.vocab;
         Ok((flat.chunks_exact(vocab).map(<[f32]>::to_vec).collect(), None))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// GPU graph description (consumed by `gpu_qwen4.rs`).
+// ---------------------------------------------------------------------------------------------------------------
+
+fn wref(w: &HostWeight) -> InkWRef {
+    InkWRef { name: w.name.clone(), n_in: w.n_in, n_out: w.n_out }
+}
+
+pub(crate) struct Q4Hc {
+    pub norm: Vec<f32>,
+    pub down: InkWRef,
+    pub up: InkWRef,
+    pub lr: usize,
+    pub n_inject: usize,
+}
+
+pub(crate) enum Q4Mix {
+    Lin {
+        qkv_z: InkWRef,
+        ba: InkWRef,
+        conv_w: Vec<f32>,
+        /// `[a (nv) | dt_bias (nv)]`.
+        adt: Vec<f32>,
+        norm: Vec<f32>,
+        out: InkWRef,
+    },
+    Att {
+        wq: InkWRef,
+        wk: InkWRef,
+        wv: InkWRef,
+        wo: InkWRef,
+        q_norm: Vec<f32>,
+        k_norm: Vec<f32>,
+        /// `(q_proj, k_proj, q_norm, k_norm)`.
+        idx: Option<(InkWRef, InkWRef, Vec<f32>, Vec<f32>)>,
+    },
+}
+
+pub(crate) struct Q4Ple {
+    pub key: InkWRef,
+    pub value: InkWRef,
+    pub norm_key: Vec<f32>,
+    pub norm_query: Vec<f32>,
+    pub norm_conv: Vec<f32>,
+    pub conv_w: Vec<f32>,
+}
+
+pub(crate) struct Q4Moe {
+    pub router: InkWRef,
+    pub gate: String,
+    pub up: String,
+    pub down: String,
+    pub n_ff: usize,
+    /// `(gate, up, down)` of the shared expert and its `[hidden]` sigmoid gate.
+    pub shared: Option<(InkWRef, InkWRef, InkWRef, Vec<f32>)>,
+}
+
+pub(crate) struct Q4Layer {
+    pub attn_hc: Q4Hc,
+    pub ffn_hc: Q4Hc,
+    pub mix: Q4Mix,
+    pub ple: Option<Q4Ple>,
+    pub moe: Q4Moe,
+}
+
+pub(crate) struct Q4Desc {
+    pub layers: Vec<Q4Layer>,
+    pub head: Q4Hc,
+    pub lm_head: InkWRef,
+    pub hidden: usize,
+    pub hc: usize,
+    pub eps: f32,
+    pub nk: usize,
+    pub nv: usize,
+    pub d_head: usize,
+    pub d_conv: usize,
+    pub idx_heads: usize,
+    pub idx_dim: usize,
+    pub top_k: usize,
+    pub kpool: usize,
+    pub n_rot: usize,
+    pub rope_base: f64,
+    pub n_q: usize,
+    pub n_kv: usize,
+    pub head_dim: usize,
+    pub attn_scale: f32,
+    pub vocab: usize,
+    pub vocab_unpadded: usize,
+    pub max_context: usize,
+    pub n_experts: usize,
+    pub n_used: usize,
+    pub use_sigmoid: bool,
+    pub norm_weights: bool,
+    pub weights_scale: f32,
+    pub logit_scale: f32,
+    pub final_softcap: f32,
+    pub ple: Option<PleCfg>,
+}
+
+impl Qwen4Model {
+    pub(crate) fn free_seq(&mut self, seq: SeqId) {
+        self.hist.remove(&seq);
+    }
+}
+
+impl CpuGgufBackend {
+    pub(crate) fn q4_desc(&self) -> Option<Q4Desc> {
+        let q = self.qwen4.as_ref()?;
+        let cfg = &self.cfg;
+        self.output_norm_w.is_none().then_some(())?;
+        let hc_of = |h: &Hc| Q4Hc {
+            norm: h.norm.clone(),
+            down: wref(&h.down),
+            up: wref(&h.up),
+            lr: h.lr,
+            n_inject: h.n_inject,
+        };
+        let mut layers = Vec::with_capacity(q.layers.len());
+        for l in &q.layers {
+            let mix = match &l.mix {
+                Mix::Lin(w) => Q4Mix::Lin {
+                    qkv_z: wref(&w.qkv_z),
+                    ba: wref(&w.ba),
+                    conv_w: w.conv_w.clone(),
+                    adt: w.a.iter().chain(w.dt_bias.iter()).copied().collect(),
+                    norm: w.norm.clone(),
+                    out: wref(&w.out),
+                },
+                Mix::Att(w) => Q4Mix::Att {
+                    wq: wref(&w.wq),
+                    wk: wref(&w.wk),
+                    wv: wref(&w.wv),
+                    wo: wref(&w.wo),
+                    q_norm: w.q_norm.clone(),
+                    k_norm: w.k_norm.clone(),
+                    idx: w.idx.as_ref().map(|i| (wref(&i.q_proj), wref(&i.k_proj), i.q_norm.clone(), i.k_norm.clone())),
+                },
+            };
+            let ple = l.ple.as_ref().map(|p| Q4Ple {
+                key: wref(&p.key),
+                value: wref(&p.value),
+                norm_key: p.norm_key.clone(),
+                norm_query: p.norm_query.clone(),
+                norm_conv: p.norm_conv.clone(),
+                conv_w: p.conv_w.clone(),
+            });
+            let FfnProj::Moe { router, router_bias, gate_exps, up_exps, down_exps, shared, .. } = &l.ffn.ffn else {
+                return None;
+            };
+            if router_bias.is_some() {
+                return None;
+            }
+            let shared = match shared {
+                Some((Some(g), u, d, Some(sg))) => {
+                    let gate = load_f32_vec(&self.gguf, &sg.name).ok()?;
+                    Some((wref(g), wref(u), wref(d), gate))
+                }
+                None => None,
+                _ => return None,
+            };
+            layers.push(Q4Layer {
+                attn_hc: hc_of(&l.attn_hc),
+                ffn_hc: hc_of(&l.ffn_hc),
+                mix,
+                ple,
+                moe: Q4Moe {
+                    router: wref(router),
+                    gate: gate_exps.as_ref()?.name.clone(),
+                    up: up_exps.name.clone(),
+                    down: down_exps.name.clone(),
+                    n_ff: down_exps.n_in,
+                    shared,
+                },
+            });
+        }
+        let lm = self.output.as_ref().unwrap_or(&self.token_embd);
+        Some(Q4Desc {
+            layers,
+            head: hc_of(&q.head),
+            lm_head: wref(lm),
+            hidden: cfg.hidden,
+            hc: q.hc,
+            eps: cfg.eps,
+            nk: q.n_nk,
+            nv: q.n_nv,
+            d_head: q.d_head,
+            d_conv: q.d_conv,
+            idx_heads: q.idx_heads,
+            idx_dim: q.idx_dim,
+            top_k: q.top_k,
+            kpool: q.kpool,
+            n_rot: q.n_rot,
+            rope_base: q.rope_base,
+            n_q: cfg.n_q_heads,
+            n_kv: cfg.n_kv_heads,
+            head_dim: cfg.head_dim,
+            attn_scale: cfg.attn_scale,
+            vocab: cfg.vocab,
+            vocab_unpadded: cfg.vocab_unpadded,
+            max_context: cfg.max_context,
+            n_experts: cfg.n_experts.max(1),
+            n_used: cfg.n_experts_used,
+            use_sigmoid: cfg.moe_gating == MoeGating::Sigmoid,
+            norm_weights: cfg.moe_norm_weights,
+            weights_scale: cfg.expert_weights_scale,
+            logit_scale: cfg.logit_scale,
+            final_softcap: cfg.final_softcap,
+            ple: q.ple_cfg.clone(),
+        })
+    }
+
+    /// Host side of one GPU batch: raw token embeddings `[tokens.len() * hidden]` (with `embed_overrides` applied) and
+    /// the gathered n-gram PLE rows `[tokens.len() * n_heads * head_dim]` (`None` without a PLE layer). Keeps the
+    /// per-sequence token history in step with `start_pos`.
+    pub(crate) fn q4_prepare(
+        &mut self,
+        seq: SeqId,
+        tokens: &[u32],
+        start_pos: usize,
+        overrides: &[(usize, std::sync::Arc<Vec<f32>>)],
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
+        let n = self.cfg.hidden;
+        let mut x = vec![0.0f32; tokens.len() * n];
+        for (ti, &tok) in tokens.iter().enumerate() {
+            if tok as usize >= self.cfg.vocab {
+                bail!("token {tok} >= vocab {}", self.cfg.vocab);
+            }
+            self.token_embd.gather_row(&self.gguf, tok as usize, &mut x[ti * n..(ti + 1) * n])?;
+        }
+        let mut overridden = vec![false; tokens.len()];
+        for (off, flat) in overrides {
+            for s in 0..flat.len() / n.max(1) {
+                if off + s < tokens.len() {
+                    x[(off + s) * n..(off + s + 1) * n].copy_from_slice(&flat[s * n..(s + 1) * n]);
+                    overridden[off + s] = true;
+                }
+            }
+        }
+        let mut q = self.qwen4.take().context("missing Qwen4Model")?;
+        let r = match Self::q4_ple_rows(&mut q, seq, tokens, start_pos, &overridden) {
+            Some((pc, rows)) => self.q4_ple_embed(&q, &pc, &rows).map(Some),
+            None => Ok(None),
+        };
+        self.qwen4 = Some(q);
+        Ok((x, r?))
     }
 }

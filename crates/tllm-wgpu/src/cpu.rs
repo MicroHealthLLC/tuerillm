@@ -32,6 +32,7 @@ pub(crate) use dory2::Dory2Model;
 #[doc(hidden)]
 pub use inkling2::{build_synthetic_inkling2_loop_gguf, build_synthetic_inkling2_nvfp4_gguf};
 pub(crate) use inkling2::{InkDesc, InkLayerDesc, InkWRef};
+pub(crate) use qwen4::{Q4Desc, Q4Hc, Q4Mix, Q4Ple};
 
 pub use crate::config::{
     is_supported_architecture, ActKind, DesktopModelConfig, Family, MoeGating, NormKind, RopeKind,
@@ -260,6 +261,10 @@ fn tensor_priority(name: &str, has_separate_output: bool) -> u8 {
         || name.contains("control_")
         // Inkling-2 looped-core control gates (`loop_{q,k,v,ffn}_ctrl_{down,gain,forget}`): small, hot every pass.
         || name.contains("loop_")
+        // Qwen4 hyper-connection mixers (`hc_*`, `output_hc_*`) and PLE projections (`ple_*`): tiny, hot every layer.
+        || name.contains("hc_")
+        || name.contains(".ple_")
+        || name.contains(".indexer.")
         // Dory2.0 loop-seam state update (`state_update.weight`): applied once per loop.
         || name.starts_with("state_update")
     {
@@ -1789,6 +1794,9 @@ impl CpuGgufBackend {
         }
         self.kv_caches.remove(&seq);
         self.seq_loops.remove(&seq);
+        if let Some(q) = self.qwen4.as_mut() {
+            q.free_seq(seq);
+        }
     }
 
     /// Attach a desktop speculative drafter (DFlash-2 or standalone draft GGUF) for CPU-tier runs.
