@@ -644,6 +644,18 @@ struct KvLayer {
 /// Tokens per tensor-core MoE tile (16 once experts see enough tokens, see `mma16_min`).
 const GROUP_NT: usize = 8;
 
+/// Buffers of the batched concurrent-decode step (one row per sequence).
+struct BatchBufs {
+    n_max: usize,
+    /// per-row position (`attn_prep` / attention read it)
+    dpos: CudaSlice<u32>,
+    logits: CudaSlice<f32>,
+    arg: CudaSlice<u32>,
+    samp_out: CudaSlice<f32>,
+    inv_t: CudaSlice<f32>,
+    seed: CudaSlice<u64>,
+}
+
 struct SeqState {
     /// execution lane (stream + scratch) of this sequence's decode steps
     lane: usize,
@@ -823,6 +835,9 @@ pub struct Qwen35Backend {
     skip: Vec<String>,
     pf_moe: std::cell::RefCell<PfCache>,
     pf_min: usize,
+    /// smallest concurrent-decode batch served by one batched step (`TLLM_Q35_BATCH_MIN`; 0 = lanes only)
+    batch_min: usize,
+    bb: std::cell::RefCell<Option<BatchBufs>>,
     group_min: usize,
     mma16_min: usize,
     n_lanes: usize,
@@ -918,6 +933,8 @@ impl Qwen35Backend {
             active: 0,
             lanes: Vec::new(),
             next_lane: 0,
+            batch_min: std::env::var("TLLM_Q35_BATCH_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(2),
+            bb: Default::default(),
             group_min: std::env::var("TLLM_Q35_GROUP_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
             mma16_min: std::env::var("TLLM_Q35_MMA16_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16),
             pf_min: std::env::var("TLLM_Q35_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(48),
@@ -1986,12 +2003,321 @@ impl Qwen35Backend {
         Ok(res.into_iter().map(|o| o.expect("decode result")).collect())
     }
 
-    fn forward_wanted(&mut self, items: &[ForwardItem], wants: &[Want]) -> Result<Vec<Out>> {
-        if items.len() > 1
-            && self.n_lanes > 1
-            && items.iter().zip(wants).all(|(it, w)| it.tokens.len() == 1 && it.need_logits && !matches!(w, Want::None))
+
+    // -------------------------------------------------------------------------------------------------------------
+    // Batched concurrent decode: one row per sequence. Everything that reads weights (projections, the grouped MoE,
+    // the shared expert, the LM head) runs once over all rows; only the per-sequence state kernels (conv / GDN scan /
+    // KV attention) run per row on row views of the shared scratch.
+    // -------------------------------------------------------------------------------------------------------------
+
+    fn run_gdn_b(&self, sc: &mut Scratch, w: &GdnW, sts: &mut [SeqState], gi: usize, n: usize) -> Result<()> {
+        let c = &self.cfg;
+        let (cd, vd) = (c.conv_dim() as u32, c.value_dim());
+        self.mm(&w.qkv, &mut sc.qkv, &sc.xn, &sc.a_xn, n)?;
+        self.mm(&w.z, &mut sc.z, &sc.xn, &sc.a_xn, n)?;
+        self.mm(&w.ba, &mut sc.ba, &sc.xn, &sc.a_xn, n)?;
+        self.mark("b_gdn_proj");
+        let (kk, one) = (c.conv_k as u32, 1u32);
+        let (nk, nv) = (c.gdn_k_heads as u32, c.gdn_v_heads as u32);
+        let (qs, bs, zs, zo, eps) = (cd, 2 * nv, vd as u32, 0u32, c.eps);
+        let blocked = u32::from(c.blocked_heads);
+        let (qkv_n, ba_n) = (w.qkv.n_out, w.ba.n_out);
+        let av = vd / 32 * 40;
+        for (r, st) in sts.iter_mut().enumerate().take(n) {
+            let gs = &mut st.gdn[gi];
+            {
+                let mut co = sc.conv_out.slice_mut(r * cd as usize..(r + 1) * cd as usize);
+                let qv = sc.qkv.slice(r * qkv_n..(r + 1) * qkv_n);
+                let mut lb = self.s.launch_builder(&self.qk.gdn_conv);
+                lb.arg(&mut co).arg(&qv).arg(&w.conv).arg(&mut gs.conv).arg(&cd).arg(&kk).arg(&cd).arg(&one);
+                // SAFETY: row views of buffers sized for `rows >= n`.
+                unsafe { lb.launch(cfg1((cd.div_ceil(128), 1), 128)) }?;
+            }
+            {
+                let mut yn = sc.yn.slice_mut(r * vd..(r + 1) * vd);
+                let mut a_v = sc.a_v.slice_mut(r * av as usize..(r + 1) * av as usize);
+                let co = sc.conv_out.slice(r * cd as usize..(r + 1) * cd as usize);
+                let ba = sc.ba.slice(r * ba_n..(r + 1) * ba_n);
+                let z = sc.z.slice(r * vd..(r + 1) * vd);
+                let mut lb = self.s.launch_builder(&self.qk.gdn_scan);
+                lb.arg(&mut yn).arg(&mut a_v).arg(&co).arg(&ba).arg(&w.a_neg).arg(&w.dt);
+                lb.arg(&mut gs.s).arg(&z).arg(&w.norm);
+                lb.arg(&one).arg(&nk).arg(&nv).arg(&qs).arg(&bs).arg(&zs).arg(&zo).arg(&eps).arg(&blocked);
+                // SAFETY: as above; one block (16 warps) per value head.
+                unsafe { lb.launch(cfg1((nv, 1), 512)) }?;
+            }
+        }
+        self.mark("b_gdn_core");
+        self.mm(&w.out, &mut sc.blk, &sc.yn, &sc.a_v, n)?;
+        self.mark("b_gdn_out");
+        Ok(())
+    }
+
+    fn run_conv_b(&self, sc: &mut Scratch, w: &ConvW, sts: &mut [SeqState], gi: usize, n: usize) -> Result<()> {
+        let c = &self.cfg;
+        let (h, lc, one) = (c.hidden as u32, c.l_cache as u32, 1u32);
+        let qn = w.in_proj.n_out;
+        self.mm(&w.in_proj, &mut sc.qkv, &sc.xn, &sc.a_xn, n)?;
+        let null = 0u64;
+        for (r, st) in sts.iter_mut().enumerate().take(n) {
+            let gs = &mut st.gdn[gi];
+            let qv = sc.qkv.slice(r * qn..(r + 1) * qn);
+            {
+                let mut yn = sc.yn.slice_mut(r * c.hidden..(r + 1) * c.hidden);
+                let mut lb = self.s.launch_builder(&self.qk.l2_conv);
+                lb.arg(&mut yn).arg(&qv).arg(&w.conv);
+                match &w.bias {
+                    Some(b) => lb.arg(b),
+                    None => lb.arg(&null),
+                };
+                lb.arg(&gs.conv).arg(&h).arg(&lc);
+                // SAFETY: row views; `conv` is `[hidden, l_cache]`, the state `[(l_cache - 1), hidden]`.
+                unsafe { lb.launch(cfg1((h.div_ceil(256), 1), 256)) }?;
+            }
+            {
+                let mut lb = self.s.launch_builder(&self.qk.l2_conv_state);
+                lb.arg(&mut gs.conv).arg(&qv).arg(&one).arg(&h).arg(&lc);
+                // SAFETY: as above.
+                unsafe { lb.launch(cfg1((h.div_ceil(256), 1), 256)) }?;
+            }
+        }
+        self.mm(&w.out, &mut sc.blk, &sc.yn, &sc.a_v, n)?;
+        Ok(())
+    }
+
+    fn run_attn_b(
+        &self,
+        sc: &mut Scratch,
+        bb: &BatchBufs,
+        w: &AttnW,
+        sts: &mut [SeqState],
+        ai: usize,
+        n: usize,
+    ) -> Result<()> {
+        let c = &self.cfg;
+        self.mm(&w.q, &mut sc.qfull, &sc.xn, &sc.a_xn, n)?;
+        self.mm(&w.k, &mut sc.kproj, &sc.xn, &sc.a_xn, n)?;
+        self.mm(&w.v, &mut sc.vproj, &sc.xn, &sc.a_xn, n)?;
+        self.mark("b_attn_proj");
+        let (nh, nkv, hd, rotu, eps) = (c.n_heads as u32, c.n_kv as u32, c.head_dim as u32, c.rot as u32, c.eps);
+        let scale = 1.0 / (c.head_dim as f32).sqrt();
+        let (qf_n, kp_n, vp_n, qo_n) = (w.q.n_out, w.k.n_out, w.v.n_out, c.n_heads * c.head_dim);
+        let (null, n_sel, row0) = (0u64, 0u32, 0u32);
+        for (r, st) in sts.iter_mut().enumerate().take(n) {
+            let kv = &mut st.kv[ai];
+            let dp = bb.dpos.slice(r..r + 1);
+            let mut qo = sc.qout.slice_mut(r * qo_n..(r + 1) * qo_n);
+            let qf = sc.qfull.slice(r * qf_n..(r + 1) * qf_n);
+            let kp = sc.kproj.slice(r * kp_n..(r + 1) * kp_n);
+            let vp = sc.vproj.slice(r * vp_n..(r + 1) * vp_n);
+            let cs = sc.cs.slice(r * c.rot..(r + 1) * c.rot);
+            {
+                let mut lb = self.s.launch_builder(if c.plain { &self.qk.l2_attn_prep } else { &self.qk.attn_prep });
+                lb.arg(&mut qo).arg(&mut kv.k).arg(&mut kv.v).arg(&qf).arg(&kp).arg(&vp);
+                lb.arg(&w.q_norm).arg(&w.k_norm).arg(&cs).arg(&dp).arg(&nh).arg(&nkv).arg(&hd).arg(&rotu).arg(&eps);
+                let blk = if c.plain { hd } else { 256 };
+                // SAFETY: the KV cache holds `pos + 1` tokens (ensure_cap); row views of `rows >= n` buffers.
+                unsafe { lb.launch(cfg1((1, nh + 2 * nkv), blk)) }?;
+            }
+            let mut ao = sc.aout.slice_mut(r * qo_n..(r + 1) * qo_n);
+            if c.plain {
+                let mut lb = self.s.launch_builder(&self.qk.l2_attn);
+                lb.arg(&mut ao).arg(&mut qo).arg(&kv.k).arg(&kv.v).arg(&dp).arg(&nh).arg(&nkv).arg(&hd).arg(&scale);
+                // SAFETY: as above; one block per head.
+                unsafe { lb.launch(cfg1((1, nh), 128)) }?;
+            } else {
+                let mut lb = self.s.launch_builder(&self.qk.attn);
+                lb.arg(&mut ao).arg(&mut qo).arg(&qf).arg(&kv.k).arg(&kv.v).arg(&null).arg(&n_sel);
+                lb.arg(&dp).arg(&row0).arg(&nh).arg(&nkv).arg(&scale);
+                // SAFETY: as above.
+                unsafe { lb.launch(cfg1((1, nh), 128)) }?;
+            }
+        }
+        self.mark("b_attn_core");
+        self.quant(&mut sc.a_v, &sc.aout, n * qo_n)?;
+        self.mm(&w.o, &mut sc.blk, &sc.aout, &sc.a_v, n)?;
+        Ok(())
+    }
+
+    /// Every launch of one batched decode step: row `r` is the next token of sequence `sts[r]`.
+    fn device_step_batch(&self, sc: &mut Scratch, bb: &mut BatchBufs, sts: &mut [SeqState], n: usize) -> Result<()> {
+        let c = &self.cfg;
+        let (d, hc) = (c.hidden as u32, 1u32);
         {
-            return self.forward_decode_batch(items, wants);
+            let mut lb = self.s.launch_builder(&self.qk.embed);
+            lb.arg(&mut sc.res).arg(&sc.emb_in).arg(&d).arg(&hc);
+            // SAFETY: buffers sized for `rows >= n`.
+            unsafe { lb.launch(cfg1((d.div_ceil(256), n as u32), 256)) }?;
+        }
+        let (mut gi, mut ai) = (0usize, 0usize);
+        for layer in self.layers.iter() {
+            self.norm(sc, &layer.attn_norm, n)?;
+            match &layer.mixer {
+                Mixer::Gdn(w) => {
+                    self.run_gdn_b(sc, w, sts, gi, n)?;
+                    gi += 1;
+                }
+                Mixer::Attn(w) => {
+                    self.run_attn_b(sc, bb, w, sts, ai, n)?;
+                    ai += 1;
+                }
+                Mixer::Conv(w) => {
+                    self.run_conv_b(sc, w, sts, gi, n)?;
+                    gi += 1;
+                }
+            }
+            self.mark("b_mixer");
+            self.add_mixer(sc, n)?;
+            self.norm(sc, &layer.ffn_norm, n)?;
+            match &layer.ffn {
+                Ffn::Moe(w) => {
+                    self.run_moe(sc, w, n)?;
+                    if w.shared.is_some() {
+                        self.add_ffn(sc, n)?;
+                    } else {
+                        self.add_mixer(sc, n)?;
+                    }
+                }
+                Ffn::Dense(w) => {
+                    self.run_dense(sc, w, n)?;
+                    self.add_mixer(sc, n)?;
+                }
+            }
+        }
+        self.mark("b_layers");
+        self.norm(sc, &self.out_norm, n)?;
+        self.mm(&self.lm_head, &mut bb.logits, &sc.xn, &sc.a_xn, n)?;
+        self.mark("b_head");
+        Ok(())
+    }
+
+    /// One decode step for `items.len()` sequences as a single batched pass (see [`Self::device_step_batch`]).
+    fn forward_decode_batched(&mut self, items: &[ForwardItem], wants: &[Want]) -> Result<Vec<Out>> {
+        let n = items.len();
+        self.activate(0)?;
+        let mut sts: Vec<SeqState> = Vec::with_capacity(n);
+        let mut err: Option<anyhow::Error> = None;
+        for it in items {
+            match self.ensure_state(it.seq, it.start_pos).and_then(|mut st| {
+                self.ensure_cap(&mut st, it.start_pos + 1)?;
+                Ok(st)
+            }) {
+                Ok(st) => sts.push(st),
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        let r = match err {
+            Some(e) => Err(e),
+            None => self.run_batched(items, wants, &mut sts),
+        };
+        let ok = r.is_ok();
+        for (i, mut st) in sts.into_iter().enumerate() {
+            st.len = if ok { items[i].start_pos + 1 } else { usize::MAX };
+            self.seqs.insert(items[i].seq, st);
+        }
+        r
+    }
+
+    fn run_batched(&self, items: &[ForwardItem], wants: &[Want], sts: &mut [SeqState]) -> Result<Vec<Out>> {
+        let n = items.len();
+        let c = &self.cfg;
+        let mut bbm = self.bb.borrow_mut();
+        if bbm.as_ref().is_none_or(|b| b.n_max < n) {
+            let nm = n.max(32).min(self.max_rows);
+            let s = &self.s;
+            *bbm = Some(BatchBufs {
+                n_max: nm,
+                dpos: s.alloc_zeros::<u32>(nm)?,
+                logits: s.alloc_zeros::<f32>(nm * c.vocab)?,
+                arg: s.alloc_zeros::<u32>(nm)?,
+                samp_out: s.alloc_zeros::<f32>(nm * SAMPLE_OUT_STRIDE)?,
+                inv_t: s.alloc_zeros::<f32>(nm)?,
+                seed: s.alloc_zeros::<u64>(nm)?,
+            });
+        }
+        let bb = bbm.as_mut().unwrap();
+        let mut sc = self.sc.borrow_mut().take().expect("scratch in use");
+        let r = (|| -> Result<Vec<Out>> {
+            ensure!(n <= sc.rows, "batch of {n} rows on {} rows of scratch", sc.rows);
+            let toks: Vec<u32> = items.iter().map(|it| it.tokens[0]).collect();
+            let emb = self.embed_rows(&toks)?;
+            self.s.memcpy_htod(&emb, &mut sc.emb_in.slice_mut(0..emb.len()))?;
+            let mut cs = Vec::with_capacity(n * c.rot);
+            for it in items {
+                cs.extend(rope_table(it.start_pos, 1, c.rot, c.rope_theta));
+            }
+            self.s.memcpy_htod(&cs, &mut sc.cs.slice_mut(0..cs.len()))?;
+            let pos: Vec<u32> = items.iter().map(|it| it.start_pos as u32).collect();
+            self.s.memcpy_htod(&pos, &mut bb.dpos.slice_mut(0..n))?;
+            self.device_step_batch(&mut sc, bb, sts, n)?;
+            let v = c.vocab as u32;
+            let any_greedy = wants.iter().any(|w| matches!(w, Want::Greedy));
+            let any_sample = wants.iter().any(|w| matches!(w, Want::Sample(_))) && self.k.has_sample_candidates();
+            if any_greedy {
+                self.k.argmax_rows(&mut bb.arg, &bb.logits, n as u32, v)?;
+            }
+            if any_sample {
+                let inv: Vec<f32> =
+                    wants.iter().map(|w| if let Want::Sample(rs) = w { rs.inv_temperature() } else { 1.0 }).collect();
+                let seed: Vec<u64> = wants.iter().map(|w| if let Want::Sample(rs) = w { rs.seed } else { 0 }).collect();
+                self.s.memcpy_htod(&inv, &mut bb.inv_t.slice_mut(0..n))?;
+                self.s.memcpy_htod(&seed, &mut bb.seed.slice_mut(0..n))?;
+                self.k.sample_candidates(&mut bb.samp_out, &bb.logits, &bb.inv_t, &bb.seed, n as u32, v, v, 128)?;
+            }
+            let mut ids = vec![0u32; n];
+            if any_greedy {
+                self.s.memcpy_dtoh(&bb.arg.slice(0..n), &mut ids)?;
+            }
+            self.s.synchronize()?;
+            let mut outs = Vec::with_capacity(n);
+            for (r, want) in wants.iter().enumerate() {
+                let full = || -> Result<Out> {
+                    let mut out = vec![0.0f32; c.vocab];
+                    self.s.memcpy_dtoh(&bb.logits.slice(r * c.vocab..(r + 1) * c.vocab), &mut out)?;
+                    self.s.synchronize()?;
+                    Ok(Out::Logits(out))
+                };
+                outs.push(match want {
+                    Want::Greedy => Out::Greedy(ids[r]),
+                    Want::Sample(rs) if any_sample => {
+                        let mut row = vec![0.0f32; SAMPLE_OUT_STRIDE];
+                        let src = bb.samp_out.slice(r * SAMPLE_OUT_STRIDE..(r + 1) * SAMPLE_OUT_STRIDE);
+                        self.s.memcpy_dtoh(&src, &mut row)?;
+                        self.s.synchronize()?;
+                        let cand = parse_sample_row(&row, c.vocab);
+                        if tllm_core::device_sample::plan(&cand, rs).is_some() {
+                            Out::Cand(Box::new(cand))
+                        } else {
+                            full()?
+                        }
+                    }
+                    _ => full()?,
+                });
+            }
+            Ok(outs)
+        })();
+        *self.sc.borrow_mut() = Some(sc);
+        r
+    }
+
+    fn forward_wanted(&mut self, items: &[ForwardItem], wants: &[Want]) -> Result<Vec<Out>> {
+        let decode_only =
+            items.iter().zip(wants).all(|(it, w)| it.tokens.len() == 1 && it.need_logits && !matches!(w, Want::None));
+        if items.len() > 1 && decode_only {
+            let distinct = items.iter().map(|i| i.seq).collect::<std::collections::HashSet<_>>().len() == items.len();
+            if self.batch_min > 0
+                && items.len() >= self.batch_min
+                && distinct
+                && std::env::var_os("TLLM_Q35_NO_BATCH").is_none()
+            {
+                return self.forward_decode_batched(items, wants);
+            }
+            if self.n_lanes > 1 {
+                return self.forward_decode_batch(items, wants);
+            }
         }
         let mut out = Vec::new();
         for (it, want) in items.iter().zip(wants) {
