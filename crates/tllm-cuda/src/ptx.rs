@@ -573,6 +573,16 @@ fn mmvq_force_int8_act() -> bool {
         || MMVQ_INT8_ACT_FORCE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Largest row count routed through the chunked `mmvq` kernels (8 rows per launch) for types without the multi-column
+/// / `mmq` kernels: 32 for backends that opted into native mmvq ([`prefer_native_mmvq`], Ling; unit tests), else 8 (no
+/// measured gain elsewhere yet). `TLLM_MMVQ_MAX_ROWS` overrides.
+fn mmvq_max_rows() -> u32 {
+    static F: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    F.get_or_init(|| std::env::var("TLLM_MMVQ_MAX_ROWS").ok().and_then(|v| v.parse().ok())).unwrap_or(
+        if MMVQ_LEGACY_FORCE.load(std::sync::atomic::Ordering::Relaxed) { 32 } else { 8 },
+    )
+}
+
 /// Block width (elements) of `ty` when it has a native `mmvq` decode kernel.
 pub fn mmvq_block_elems(ty: tllm_gguf::GgmlType) -> Option<u32> {
     MMVQ_TYPES.iter().find(|(t, _, _)| *t == ty).map(|(_, _, qk)| *qk)
@@ -2990,7 +3000,7 @@ impl Kernels {
             } else if mc.is_some() {
                 16
             } else {
-                8
+                mmvq_max_rows()
             }
         {
             return Ok(false);
@@ -3049,25 +3059,41 @@ impl Kernels {
             return Ok(true);
         }
         let fns = &self.mmvq.as_ref().expect("checked").dense[idx];
-        let func = match (m, mc) {
-            (2, Some(f)) => &f[0],
-            (3 | 4, Some(f)) => &f[1],
-            (5..=8, Some(f)) => &f[2],
-            (9..=16, Some(f)) => &f[3],
-            _ => {
-                &fns[match m {
-                    1 => 0,
-                    2 => 1,
-                    3 | 4 => 2,
-                    _ => 3,
-                }]
-            }
-        };
+        if let (2..=16, Some(f)) = (m, mc) {
+            let func = &f[match m {
+                2 => 0,
+                3 | 4 => 1,
+                5..=8 => 2,
+                _ => 3,
+            }];
+            let cfg = LaunchConfig { grid_dim: (n_out.max(1), 1, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 };
+            let mut lb = self.stream.launch_builder(func);
+            lb.arg(y).arg(w).arg(act_ref).arg(&m).arg(&n_in).arg(&n_out);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+            unsafe { lb.launch(cfg) }?;
+            return Ok(true);
+        }
+        let act_row_bytes = (n_in as usize / 32) * 40;
         let cfg = LaunchConfig { grid_dim: (n_out.max(1), 1, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 };
-        let mut lb = self.stream.launch_builder(func);
-        lb.arg(y).arg(w).arg(act_ref).arg(&m).arg(&n_in).arg(&n_out);
-        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
-        unsafe { lb.launch(cfg) }?;
+        // Chunks of at most 8 activation rows: the weight tile is re-read per chunk (L2-resident for the small
+        // quantized projections), which is far cheaper than dequantizing the whole weight to bf16 per call.
+        let mut r0 = 0u32;
+        while r0 < m {
+            let mc = (m - r0).min(8);
+            let func = &fns[match mc {
+                1 => 0,
+                2 => 1,
+                3 | 4 => 2,
+                _ => 3,
+            }];
+            let mut yv = y.slice_mut(r0 as usize * n_out as usize..);
+            let av = act_ref.slice(r0 as usize * act_row_bytes..);
+            let mut lb = self.stream.launch_builder(func);
+            lb.arg(&mut yv).arg(w).arg(&av).arg(&mc).arg(&n_in).arg(&n_out);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+            unsafe { lb.launch(cfg) }?;
+            r0 += mc;
+        }
         Ok(true)
     }
 

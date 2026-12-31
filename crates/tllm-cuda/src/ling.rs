@@ -257,6 +257,64 @@ struct Experts {
     ty: GgmlType,
 }
 
+/// Contiguous layer ranges `(lo, hi)` per GPU, proportional to each GPU's free memory (embedding on the first stage,
+/// LM head on the last). `TLLM_LING_SPLIT=a,b,...` overrides the per-stage layer counts.
+fn split_layers(g: &Gguf, c: &LingConfig, ords: &[usize]) -> Result<Vec<(usize, usize)>> {
+    let n = c.n_layers;
+    let k = ords.len();
+    if let Ok(v) = std::env::var("TLLM_LING_SPLIT") {
+        let cnt: Vec<usize> = v.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+        ensure!(
+            cnt.len() == k && cnt.iter().sum::<usize>() == n,
+            "TLLM_LING_SPLIT must list {k} counts summing to {n}"
+        );
+        let mut lo = 0;
+        return Ok(cnt
+            .into_iter()
+            .map(|c| {
+                lo += c;
+                (lo - c, lo)
+            })
+            .collect());
+    }
+    let mut bytes = vec![0u64; n];
+    for t in &g.tensors {
+        if let Some(rest) = t.name.strip_prefix("blk.") {
+            if let Some(il) = rest.split('.').next().and_then(|x| x.parse::<usize>().ok()) {
+                if il < n {
+                    bytes[il] += t.n_bytes() as u64;
+                }
+            }
+        }
+    }
+    let embd = g.tensor("token_embd.weight").map(|t| t.n_bytes() as u64).unwrap_or(0);
+    let head = g.tensor("output.weight").map(|t| t.n_bytes() as u64).unwrap_or(embd);
+    let mut cap = Vec::with_capacity(k);
+    for &o in ords {
+        let ctx = CudaContext::new(o).with_context(|| format!("GPU {o}"))?;
+        cap.push(ctx.mem_get_info()?.0 as f64);
+    }
+    let total: f64 = bytes.iter().sum::<u64>() as f64 + embd as f64 + head as f64;
+    let cap_sum: f64 = cap.iter().sum();
+    let (mut out, mut lo, mut acc, mut cum_cap) = (Vec::new(), 0usize, embd as f64, 0.0);
+    for (i, cp) in cap.iter().enumerate() {
+        cum_cap += cp;
+        let target = total * cum_cap / cap_sum;
+        let mut hi = lo;
+        while hi < n && (i + 1 == k || acc + bytes[hi] as f64 / 2.0 <= target) {
+            acc += bytes[hi] as f64;
+            hi += 1;
+        }
+        if i + 1 == k {
+            hi = n;
+        }
+        ensure!(hi > lo, "Ling: GPU {} would get no layers", ords[i]);
+        out.push((lo, hi));
+        lo = hi;
+    }
+    Ok(out)
+}
+
 fn expert_bytes(g: &Gguf, name: &str) -> Result<usize> {
     Ok(g.tensor(name)?.ty.bytes_for(g.tensor(name)?.n_elements()))
 }
@@ -534,6 +592,8 @@ pub struct LingLoadOpts {
     pub kv_block_size: usize,
     pub max_context: usize,
     pub max_rows: usize,
+    /// More GPUs (in pipeline order, after `ordinal`): the layers are split across them (llama.cpp `-sm layer`).
+    pub peers: Vec<usize>,
 }
 
 const BLOCK_SIZE: usize = 64;
@@ -546,9 +606,16 @@ pub struct LingBackend {
     k: Kernels,
     lk: LingKernels,
     layers: Vec<Layer>,
-    token_embd: QuantWeight,
+    token_embd: Option<QuantWeight>,
     out_norm: CudaSlice<f32>,
-    lm_head: QuantWeight,
+    lm_head: Option<QuantWeight>,
+    /// `first` owns the embedding, `last` the head.
+    first: bool,
+    last: bool,
+    /// KDA / MLA layers of this stage
+    n_kda: usize,
+    /// The next pipeline stage (another GPU)
+    next: Option<Box<LingBackend>>,
     pools: std::cell::RefCell<Vec<MlaPool>>,
     alloc: BlockAllocator,
     seqs: HashMap<SeqId, SeqState>,
@@ -607,7 +674,34 @@ struct Seg<'a> {
 impl LingBackend {
     pub fn load(path: impl AsRef<std::path::Path>, cfg: LingConfig, opts: LingLoadOpts) -> Result<Self> {
         crate::ptx::prefer_native_mmvq();
-        let ctx = CudaContext::new(opts.ordinal).context("create CUDA context")?;
+        if opts.peers.is_empty() {
+            let n = cfg.n_layers;
+            return Self::load_stage(path.as_ref(), cfg, &opts, opts.ordinal, 0, n, None);
+        }
+        let ords: Vec<usize> = std::iter::once(opts.ordinal).chain(opts.peers.iter().copied()).collect();
+        let g = Gguf::open(path.as_ref())?;
+        let bounds = split_layers(&g, &cfg, &ords)?;
+        tracing::info!("Ling: layer split across GPUs {ords:?}: {bounds:?}");
+        // build back to front so each stage owns its successor
+        let mut next: Option<Box<LingBackend>> = None;
+        for (i, &(lo, hi)) in bounds.iter().enumerate().rev() {
+            let st = Self::load_stage(path.as_ref(), cfg.clone(), &opts, ords[i], lo, hi, next.take())?;
+            next = Some(Box::new(st));
+        }
+        Ok(*next.expect("at least one stage"))
+    }
+
+    fn load_stage(
+        path: &std::path::Path,
+        cfg: LingConfig,
+        opts: &LingLoadOpts,
+        ordinal: usize,
+        lo: usize,
+        hi: usize,
+        next: Option<Box<LingBackend>>,
+    ) -> Result<Self> {
+        let (first, last) = (lo == 0, hi == cfg.n_layers);
+        let ctx = CudaContext::new(ordinal).context("create CUDA context")?;
         // SAFETY: single stream per backend (event tracking only adds overhead and breaks graph capture).
         unsafe { ctx.disable_event_tracking() };
         let s = match ctx.new_stream() {
@@ -617,13 +711,13 @@ impl LingBackend {
         let mut k = Kernels::load(&ctx)?;
         k.set_stream(s.clone());
         let lk = LingKernels::load(&s, opts.cc)?;
-        let g = Gguf::open(path.as_ref())?;
+        let g = Gguf::open(path)?;
         let c = &cfg;
         let t0 = std::time::Instant::now();
 
         // ---- non-expert weights -------------------------------------------------------------
-        let mut layers = Vec::with_capacity(c.n_layers);
-        for il in 0..c.n_layers {
+        let mut layers = Vec::with_capacity(hi - lo);
+        for il in lo..hi {
             let p = format!("blk.{il}");
             let mix = if c.recurrent[il] {
                 let cat = |n: &str| host_f32(&g, &format!("{p}.ssm_conv1d_{n}.weight"));
@@ -689,13 +783,17 @@ impl LingBackend {
                 clamp_shared: c.clamp_shared[il],
             });
         }
-        let token_embd = load_w(&g, &s, "token_embd.weight")?;
+        let token_embd = if first { Some(load_w(&g, &s, "token_embd.weight")?) } else { None };
         let out_norm = load_vec(&g, &s, "output_norm.weight")?;
-        let lm_head = if g.has_tensor("output.weight") {
-            load_w(&g, &s, "output.weight")?
+        let lm_head = if !last {
+            None
+        } else if g.has_tensor("output.weight") {
+            Some(load_w(&g, &s, "output.weight")?)
         } else {
-            load_w(&g, &s, "token_embd.weight")?
+            Some(load_w(&g, &s, "token_embd.weight")?)
         };
+        let n_kda = (lo..hi).filter(|&i| c.recurrent[i]).count();
+        let n_mla = hi - lo - n_kda;
         tracing::info!("Ling: dense weights loaded in {:.1}s", t0.elapsed().as_secs_f32());
 
         // ---- scratch, latent KV pool ---------------------------------------------------------
@@ -714,7 +812,7 @@ impl LingBackend {
         };
         let n_blocks = want_blocks.min(budget_blocks);
         let mut pools = Vec::new();
-        for _ in 0..c.n_mla_layers() {
+        for _ in 0..n_mla {
             pools.push(MlaPool::new(&s, n_blocks, BLOCK_SIZE, row)?);
         }
         tracing::info!("Ling: latent KV pool {n_blocks} blocks x {BLOCK_SIZE} tokens x {} layers", pools.len());
@@ -728,7 +826,7 @@ impl LingBackend {
             None => free.saturating_sub(reserve),
         };
         let mut n_res = 0usize;
-        for il in c.n_dense..c.n_layers {
+        for il in c.n_dense.max(lo)..hi {
             let p = format!("blk.{il}");
             let need = (expert_bytes(&g, &format!("{p}.ffn_gate_exps.weight"))?
                 + expert_bytes(&g, &format!("{p}.ffn_up_exps.weight"))?
@@ -752,7 +850,7 @@ impl LingBackend {
                 sh_up: load_w(&g, &s, &format!("{p}.ffn_up_shexp.weight"))?,
                 sh_down: load_w(&g, &s, &format!("{p}.ffn_down_shexp.weight"))?,
             };
-            layers[il].ffn = Ffn::Moe(Box::new(moe));
+            layers[il - lo].ffn = Ffn::Moe(Box::new(moe));
             if (il + 1) % 8 == 0 {
                 tracing::info!("Ling: loaded {}/{} layers", il + 1, c.n_layers);
             }
@@ -797,6 +895,10 @@ impl LingBackend {
             token_embd,
             out_norm,
             lm_head,
+            first,
+            last,
+            n_kda,
+            next,
             pools: std::cell::RefCell::new(pools),
             alloc: BlockAllocator::new(n_blocks),
             seqs: HashMap::new(),
@@ -831,7 +933,7 @@ impl LingBackend {
         }
         let c = &self.cfg;
         let di = c.d_inner();
-        (0..c.n_kda_layers())
+        (0..self.n_kda)
             .map(|_| {
                 Ok(KdaState {
                     s: self.s.alloc_zeros::<f32>(c.n_heads * c.kda_dim * c.kda_dim)?,
@@ -1239,7 +1341,9 @@ impl LingBackend {
         let c = &self.cfg;
         let h = c.hidden;
         let (n_el, rows32, h32) = ((rows * h) as u32, rows as u32, h as u32);
-        self.token_embd.gather(&self.k, &mut sc.x, &sc.ids_in, rows32)?;
+        if self.first {
+            self.token_embd.as_ref().expect("first stage").gather(&self.k, &mut sc.x, &sc.ids_in, rows32)?;
+        }
         let (mut ki, mut mi) = (0usize, 0usize);
         // decode (one row): residual add + RMSNorm + activation quantisation are one kernel; the residual add of the
         // FFN output is carried into the next layer's norm (`pend`)
@@ -1347,7 +1451,7 @@ impl LingBackend {
         if nsel == 1 {
             self.quant(&mut sc.a_xn, &sc.hn, c.hidden)?;
         }
-        self.mm(&self.lm_head, &mut sc.logits, &sc.hn, &sc.a_xn, nsel)
+        self.mm(self.lm_head.as_ref().expect("last stage"), &mut sc.logits, &sc.hn, &sc.a_xn, nsel)
     }
 
     fn upload_step(&self, sc: &mut Scratch, segs: &[Seg], states: &[SeqState]) -> Result<(usize, usize)> {
@@ -1378,8 +1482,7 @@ impl LingBackend {
         }
         let pos32: Vec<u32> = pos.iter().map(|&p| p as u32).collect();
         let rope = rope_rows(&pos, c.mla.qk_rope, c.rope_theta);
-        let (mut sp_s, mut sp_c) =
-            (vec![0u64; c.n_kda_layers() * self.max_segs], vec![0u64; c.n_kda_layers() * self.max_segs]);
+        let (mut sp_s, mut sp_c) = (vec![0u64; self.n_kda * self.max_segs], vec![0u64; self.n_kda * self.max_segs]);
         for (si, st) in states.iter().enumerate() {
             for (ki, k) in st.kda.iter().enumerate() {
                 sp_s[ki * self.max_segs + si] = k.s.device_ptr(&self.s).0;
@@ -1403,6 +1506,11 @@ impl LingBackend {
 
     /// Run one step over `segs` (distinct sequences, `sum(tokens) <= max_rows`).
     fn run_step(&mut self, segs: &[Seg]) -> Result<Vec<Out>> {
+        self.run_stage(segs, None)
+    }
+
+    /// One pipeline stage of a step: `x_in` is the previous stage's hidden state (`rows * hidden` f32).
+    fn run_stage(&mut self, segs: &[Seg], x_in: Option<&[f32]>) -> Result<Vec<Out>> {
         ensure!(
             !segs.is_empty() && segs.len() <= self.max_segs,
             "step of {} segments (max {})",
@@ -1422,21 +1530,35 @@ impl LingBackend {
                 }
             }
         }
-        let r = self.run_step_inner(segs, &states);
+        let mut x_out = Vec::new();
+        let r = self.run_step_inner(segs, &states, x_in, &mut x_out);
         for (g, mut st) in segs.iter().zip(states) {
             // the recurrent state is unusable after a failed pass
             st.len = if r.is_ok() { g.start_pos + g.tokens.len() } else { usize::MAX };
             self.seqs.insert(g.seq, st);
         }
-        r
+        match self.next.as_mut() {
+            Some(next) if r.is_ok() => next.run_stage(segs, Some(&x_out)),
+            _ => r,
+        }
     }
 
-    fn run_step_inner(&self, segs: &[Seg], states: &[SeqState]) -> Result<Vec<Out>> {
+    fn run_step_inner(
+        &self,
+        segs: &[Seg],
+        states: &[SeqState],
+        x_in: Option<&[f32]>,
+        x_out: &mut Vec<f32>,
+    ) -> Result<Vec<Out>> {
         let c = &self.cfg;
         let mut sc = self.sc.borrow_mut().take().expect("scratch in use");
         let r = (|| -> Result<Vec<Out>> {
             let (rows, nsel) = self.upload_step(&mut sc, segs, states)?;
             ensure!(rows <= self.max_rows, "step of {rows} rows (max {})", self.max_rows);
+            if let Some(x) = x_in {
+                ensure!(x.len() == rows * c.hidden, "pipeline hidden state of {} floats for {rows} rows", x.len());
+                self.s.memcpy_htod(x, &mut sc.x.slice_mut(0..rows * c.hidden))?;
+            }
             let decode = rows == segs.len() && nsel == segs.len();
             let graphed = decode
                 && !self.graphs_broken.get()
@@ -1447,10 +1569,16 @@ impl LingBackend {
                 let replayed = if graphed { self.decode_graph(&mut sc, &mut pools, rows)? } else { false };
                 if !replayed {
                     self.device_step(&mut sc, &mut pools, rows, segs.len())?;
-                    if nsel > 0 {
+                    if nsel > 0 && self.last {
                         self.head_step(&mut sc, nsel)?;
                     }
                 }
+            }
+            if !self.last {
+                // hand the hidden state to the next stage (host-staged: the GPUs need no peer access)
+                self.s.synchronize()?;
+                *x_out = self.s.clone_dtoh(&sc.x.slice(0..rows * c.hidden))?;
+                return Ok(vec![]);
             }
             if nsel == 0 {
                 self.s.synchronize()?;
@@ -1528,7 +1656,13 @@ impl LingBackend {
             let begin = self.s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED);
             let (rec, cap) = match begin {
                 Ok(()) => {
-                    let rec = self.device_step(sc, pools, rows, rows).and_then(|()| self.head_step(sc, rows));
+                    let rec = self.device_step(sc, pools, rows, rows).and_then(|()| {
+                        if self.last {
+                            self.head_step(sc, rows)
+                        } else {
+                            Ok(())
+                        }
+                    });
                     (rec, self.s.end_capture(sys::CUgraphInstantiate_flags(0)))
                 }
                 Err(e) => (Err(e.into()), Ok(None)),
@@ -1679,12 +1813,22 @@ impl Backend for LingBackend {
                 self.free_states.push(std::mem::take(&mut st.kda));
             }
         }
+        if let Some(n) = self.next.as_mut() {
+            n.release(seq);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `TLLM_LING_PEERS=1,2`: extra GPUs for a layer split.
+    fn test_peers() -> Vec<usize> {
+        std::env::var("TLLM_LING_PEERS")
+            .map(|v| v.split(',').filter_map(|t| t.trim().parse().ok()).collect())
+            .unwrap_or_default()
+    }
 
     fn log_softmax_top(l: &[f32], k: usize) -> Vec<(usize, f32)> {
         let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -1724,6 +1868,7 @@ mod tests {
                 kv_block_size: 16,
                 max_context: 4096,
                 max_rows: 512,
+                peers: test_peers(),
             },
         )
         .unwrap();
@@ -1748,6 +1893,46 @@ mod tests {
             be.prof_report();
         }
         eprintln!("GEN {gen:?}");
+    }
+
+    /// `TLLM_LING_GGUF=<file> TLLM_LING_TOKENS=1,2,3 cargo test --release -p tllm-cuda --lib
+    /// ling::tests::kda_state_reuse -- --ignored --nocapture`: a recycled sequence state must behave like a fresh one.
+    /// Runs prompt A, releases it, runs a different prompt B on the recycled state (A's state would leak into B), then
+    /// runs A again on yet another recycled state: A's logits must be bit-identical both times.
+    #[test]
+    #[ignore = "needs a GPU and a Ling GGUF (TLLM_LING_GGUF)"]
+    fn kda_state_reuse() {
+        let Ok(path) = std::env::var("TLLM_LING_GGUF") else { return };
+        let a: Vec<u32> = std::env::var("TLLM_LING_TOKENS")
+            .expect("TLLM_LING_TOKENS")
+            .split(',')
+            .map(|t| t.trim().parse().unwrap())
+            .collect();
+        let b: Vec<u32> = a.iter().rev().map(|t| t.wrapping_add(7)).collect();
+        let g = Gguf::open(&path).unwrap();
+        let cfg = LingConfig::from_gguf(&g).unwrap();
+        let mut be = LingBackend::load(
+            &path,
+            cfg,
+            LingLoadOpts {
+                ordinal: 0,
+                cc: ComputeCap::new(8, 6),
+                kv_bytes_budget: 1 << 30,
+                kv_cache_dtype: "f16".into(),
+                kv_block_size: 16,
+                max_context: 4096,
+                max_rows: 512,
+                peers: test_peers(),
+            },
+        )
+        .unwrap();
+        let first = be.forward(&[item(1, a.clone(), 0)]).unwrap().remove(0);
+        be.release(1);
+        let _ = be.forward(&[item(2, b, 0)]).unwrap();
+        be.release(2);
+        assert!(!be.free_states.is_empty(), "released KDA states must be recycled");
+        let again = be.forward(&[item(3, a, 0)]).unwrap().remove(0);
+        assert_eq!(first, again, "logits differ after the KDA state was recycled");
     }
 
     /// `TLLM_LING_GGUF=<file> TLLM_LING_TOKENS=<prompt> [TLLM_LING_BENCH_B=1] [TLLM_LING_GEN=64]
@@ -1778,6 +1963,7 @@ mod tests {
                 kv_block_size: 16,
                 max_context: pp.max(4096) + n_gen + 64,
                 max_rows: 2048,
+                peers: test_peers(),
             },
         )
         .unwrap();
@@ -1817,7 +2003,7 @@ mod tests {
             }
             eprintln!("LAYER {il}:{d}");
         }
-        eprintln!("HEAD lm_head={:?}", be.lm_head.ty);
+        eprintln!("HEAD lm_head={:?}", be.lm_head.as_ref().map(|h| h.ty));
         let greedy = |outs: Vec<Out>| -> Vec<u32> {
             outs.into_iter()
                 .map(|o| match o {
@@ -1879,6 +2065,7 @@ mod tests {
                 kv_block_size: 16,
                 max_context: 4096,
                 max_rows: 2048,
+                peers: test_peers(),
             },
         )
         .unwrap();
