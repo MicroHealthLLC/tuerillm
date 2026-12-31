@@ -662,14 +662,14 @@ fn zero_f32_async(s: &Arc<CudaStream>, dst: &mut CudaSlice<f32>, len: usize) -> 
     Ok(())
 }
 
-struct SyncCell(std::cell::UnsafeCell<CudaSlice<f32>>);
+pub(crate) struct SyncCell(std::cell::UnsafeCell<CudaSlice<f32>>);
 // SAFETY: Disjoint per-GPU writes separated from cross-GPU peer reads by `TpEventBarrier` + `std::sync::Barrier`.
 unsafe impl Sync for SyncCell {}
 impl SyncCell {
-    fn new(s: CudaSlice<f32>) -> Self {
+    pub(crate) fn new(s: CudaSlice<f32>) -> Self {
         Self(std::cell::UnsafeCell::new(s))
     }
-    fn get(&self) -> *mut CudaSlice<f32> {
+    pub(crate) fn get(&self) -> *mut CudaSlice<f32> {
         self.0.get()
     }
 }
@@ -2293,7 +2293,7 @@ static NC_GRAPH_BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// All-reduce inside the decode layer loop: the graph-replayable device-counter spin kernel when
 /// capturing (`graph`), else [`all_reduce_coop`] (which also picks the spin kernel for decode sizes).
 #[allow(clippy::too_many_arguments)]
-fn nc_all_reduce(
+pub(crate) fn nc_all_reduce(
     graph: bool,
     gi: usize,
     w: usize,
@@ -2534,7 +2534,7 @@ fn quantize_act_rows<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn all_reduce_coop(
+pub(crate) fn all_reduce_coop(
     gi: usize,
     w: usize,
     k: &Kernels,

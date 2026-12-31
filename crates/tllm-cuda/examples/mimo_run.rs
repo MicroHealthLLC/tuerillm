@@ -22,7 +22,10 @@ fn main() -> Result<()> {
     let topk: usize = flag("--topk").and_then(|v| v.parse().ok()).unwrap_or(10);
     let g = tllm_gguf::Gguf::open(&path)?;
     let tok = Tokenizer::from_gguf(&g)?;
-    let cfg = Mimo2Config::from_gguf(&g)?;
+    let mut cfg = Mimo2Config::from_gguf(&g)?;
+    if let Some(n) = flag("--layers").and_then(|v| v.parse::<usize>().ok()) {
+        cfg.n_layers = n; // truncated trunk (parity tests)
+    }
     drop(g);
     let mut prompt: Vec<u32> = if let Some(t) = flag("--tokens") {
         t.split(',').map(|x| x.trim().parse().unwrap()).collect()
@@ -45,7 +48,9 @@ fn main() -> Result<()> {
         &path,
         cfg,
         MimoLoadOpts {
-            ordinal: 0,
+            ordinals: flag("--gpus")
+                .map(|v| v.split(',').map(|x| x.trim().parse().unwrap()).collect())
+                .unwrap_or_else(|| vec![0]),
             cc,
             kv_bytes_budget: flag("--kv-mb").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) << 20,
             kv_cache_dtype: flag("--kv-dtype").unwrap_or_else(|| "f16".into()),
@@ -66,6 +71,65 @@ fn main() -> Result<()> {
         need_logits: true,
         embed_overrides: vec![],
     };
+    if let Some(nu) = flag("--users").and_then(|v| v.parse::<usize>().ok()) {
+        // Throughput bench: `nu` sequences prefilled together, then `gen` batched greedy decode steps.
+        let bs = info.block_size;
+        let nb = (prompt.len() + gen) / bs + 2;
+        anyhow::ensure!(
+            nu * nb <= info.num_kv_blocks,
+            "KV pool too small for {nu} users ({} blocks)",
+            info.num_kv_blocks
+        );
+        let mk = |u: usize, toks: Vec<u32>, start: usize| ForwardItem {
+            seq: u as u64 + 1,
+            tokens: toks,
+            start_pos: start,
+            block_table: ((u * nb) as u32..((u + 1) * nb) as u32).collect(),
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        let tok_of = |r: &tllm_core::engine::StepLogits| match r {
+            tllm_core::engine::StepLogits::GreedyToken(t) => *t,
+            tllm_core::engine::StepLogits::Full(v) => {
+                v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|x| x.0).unwrap() as u32
+            }
+        };
+        let items: Vec<ForwardItem> = (0..nu).map(|u| mk(u, prompt.clone(), 0)).collect();
+        let t1 = Instant::now();
+        let r = be.forward_step(&items, &vec![true; nu])?;
+        let pf = t1.elapsed().as_secs_f64();
+        eprintln!(
+            "[mimo_run] prefill {nu} x {} tokens in {:.2}s ({:.1} tok/s)",
+            prompt.len(),
+            pf,
+            (nu * prompt.len()) as f64 / pf
+        );
+        let mut last: Vec<u32> = r.iter().map(tok_of).collect();
+        let mut outs: Vec<Vec<u32>> = last.iter().map(|&t| vec![t]).collect();
+        let warm = 4usize.min(gen.saturating_sub(1));
+        let mut t2 = Instant::now();
+        for step in 0..gen.saturating_sub(1) {
+            if step == warm {
+                t2 = Instant::now();
+            }
+            let items: Vec<ForwardItem> = (0..nu).map(|u| mk(u, vec![last[u]], prompt.len() + step)).collect();
+            let r = be.forward_step(&items, &vec![true; nu])?;
+            for (u, x) in r.iter().enumerate() {
+                last[u] = tok_of(x);
+                outs[u].push(last[u]);
+            }
+        }
+        let n_timed = gen.saturating_sub(1 + warm);
+        let dt = t2.elapsed().as_secs_f64();
+        eprintln!(
+            "[mimo_run] decode {nu} users x {n_timed} steps in {:.3}s: {:.2} tok/s aggregate, {:.2} tok/s per user",
+            dt,
+            (nu * n_timed) as f64 / dt,
+            n_timed as f64 / dt
+        );
+        println!("user0 text: {:?}", tok.decode(&outs[0], false));
+        return Ok(());
+    }
     let t1 = Instant::now();
     let logits = be.forward(&[item(prompt.clone(), 0)])?.remove(0);
     let pf = t1.elapsed().as_secs_f64();

@@ -1,32 +1,42 @@
-//! Xiaomi MiMo-V2.x (`mimo2`) CUDA backend.
+//! Xiaomi MiMo-V2.x (`mimo2`) CUDA backend: every weight resident in VRAM, tensor-parallel attention + expert-parallel MoE.
 //!
-//! Model definition: [`tllm_core::mimo2::Mimo2Config`] (port of llama.cpp `models/mimo2.cpp`). Everything except the routed
-//! experts lives in VRAM; the experts (the bulk of a 309B / 1T checkpoint) stay in host memory and are read by the
-//! expert kernels through **device-mapped pinned memory** (`cuMemHostRegister` of the GGUF mmap, zero-copy over PCIe),
-//! addressed through per-layer device pointer tables. The router runs on the device (`mimo_route_f32`), so a decode step
-//! has no host synchronisation inside a layer.
+//! Model definition: [`tllm_core::mimo2::Mimo2Config`] (port of llama.cpp `models/mimo2.cpp`). On `W` GPUs (1, 2 or 4):
 //!
-//! Kernels: `tllm-kernels` `mimo.rs` (fused QKV split + RoPE + paged KV write, sink / sliding-window attention, sigmoid
-//! router) and the pointer-table expert GEMVs of `q4_k.rs` (`q4_moe_upq_f32` / `q4_moe_down_q_f32`: dp4a `Q2_K` / `Q3_K`
-//! gate and up, generic dequant for any other expert type).
+//! * **attention (TP)**: query heads and KV heads are split across ranks (the fused `attn_qkv` rows are sliced per
+//!   rank, `attn_output` is sliced by input columns), every rank keeps the paged KV of its own KV heads only, and
+//!   the `attn_output` partial products are summed with the shared all-reduce of the Nemotron-H / NemoChonk path.
+//! * **MoE (EP)**: the 256 routed experts are sharded contiguously across ranks (`n_experts / W` each). Router and
+//!   top-k run replicated; every rank computes only the experts it owns (null pointer-table entries are skipped by
+//!   the expert kernels) and the partial MoE outputs are summed with one all-reduce.
+//! * embeddings, the layer-0 dense FFN, norms and the router are replicated; the LM head lives on rank 0.
+//!
+//! No host offload and no CPU compute. Kernels: `tllm-kernels` `mimo.rs` (fused QKV split + RoPE + paged KV write,
+//! sink / sliding-window attention, sigmoid router) and the pointer-table expert GEMVs of `q4_k.rs`.
 
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, ensure, Context, Result};
-use cudarc::driver::{sys as cu, CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{sys as cu, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::Ptx;
 use tllm_core::engine::{Backend, BackendInfo, ForwardItem, StepLogits};
 use tllm_core::gpu::ComputeCap;
 use tllm_core::mimo2::Mimo2Config;
 use tllm_gguf::Gguf;
 
+use crate::moe::{GroupedMoe, MoeBufs, MoeShape, MAX_TOKENS};
+use crate::nemochonk::{all_reduce_coop, nc_all_reduce, SyncCell};
 use crate::paged_kv::KvDtype;
 use crate::ptx::{Kernels, KERNELS_PTX};
 use crate::quant::{load_f32_vec, IsqMode, QuantWeight};
+use crate::tp::{TpEventBarrier, TpGroup};
 
 pub struct MimoLoadOpts {
-    pub ordinal: usize,
+    /// Device ordinals of the TP/EP group (`1`, `2` or `4` GPUs).
+    pub ordinals: Vec<usize>,
     pub cc: ComputeCap,
+    /// Per-GPU KV budget in bytes (0 = half of the VRAM left after the weights).
     pub kv_bytes_budget: u64,
     pub kv_cache_dtype: String,
     pub kv_block_size: usize,
@@ -40,8 +50,6 @@ struct MimoKernels {
     attn: CudaFunction,
     route: CudaFunction,
     scale_add: CudaFunction,
-    moe_upq: CudaFunction,
-    moe_down: CudaFunction,
 }
 
 impl MimoKernels {
@@ -64,8 +72,6 @@ impl MimoKernels {
             attn: f("mimo_attn_f32")?,
             route: f("mimo_route_f32")?,
             scale_add: f("mimo_scale_add_f32")?,
-            moe_upq: f("q4_moe_upq_f32")?,
-            moe_down: f("q4_moe_down_q_f32")?,
         })
     }
 }
@@ -74,127 +80,27 @@ fn cfg1(grid: (u32, u32), block: u32) -> LaunchConfig {
     LaunchConfig { grid_dim: (grid.0, grid.1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0 }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Host-mapped (zero-copy) memory for the routed experts
-// ---------------------------------------------------------------------------------------------
-
-/// Device-mapped host memory holding the routed experts. File-backed mmaps are registered in place when the
-/// driver allows it; otherwise the range is copied into driver-pinned allocations. Dropping releases both
-/// (declare before the `Gguf`).
-struct HostRegistry {
-    chunks: Vec<HostChunk>,
-}
-
-struct HostChunk {
-    /// Source address inside the GGUF mmap.
-    src: usize,
-    len: usize,
-    /// Pinned copy (`cuMemHostAlloc`) when in-place registration was unsupported.
-    pinned: Option<usize>,
-}
-
-impl HostRegistry {
-    const CHUNK: usize = 1 << 30;
-    const OVERLAP: usize = 64 << 20;
-
-    fn register(&mut self, bytes: &[u8]) -> Result<()> {
-        let page = 4096usize;
-        let start = bytes.as_ptr() as usize;
-        ensure!(start.is_multiple_of(page), "mmap base is not page aligned");
-        let mut off = 0usize;
-        while off < bytes.len() {
-            let len = Self::CHUNK.min(bytes.len() - off);
-            let rlen = len.next_multiple_of(page);
-            let p = (start + off) as *mut std::ffi::c_void;
-            // SAFETY: `p..p+rlen` lies inside the (page-rounded) file mapping; read-only registration.
-            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host registration of the GGUF mmap
-            let r = unsafe {
-                cu::cuMemHostRegister_v2(
-                    p,
-                    rlen,
-                    cu::CU_MEMHOSTREGISTER_DEVICEMAP
-                        | cu::CU_MEMHOSTREGISTER_PORTABLE
-                        | cu::CU_MEMHOSTREGISTER_READ_ONLY,
-                )
-            };
-            if r == cu::CUresult::CUDA_SUCCESS {
-                self.chunks.push(HostChunk { src: start + off, len: rlen, pinned: None });
-            } else {
-                // Pinned copies carry an overlap so an expert straddling a chunk boundary stays contiguous.
-                let alen = (len + Self::OVERLAP).min(bytes.len() - off);
-                let mut q: *mut std::ffi::c_void = std::ptr::null_mut();
-                // SAFETY: plain pinned allocation; freed in `Drop`.
-                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host allocation for the routed experts
-                let r2 = unsafe {
-                    cu::cuMemHostAlloc(&mut q, alen, cu::CU_MEMHOSTALLOC_DEVICEMAP | cu::CU_MEMHOSTALLOC_PORTABLE)
-                };
-                if r2 != cu::CUresult::CUDA_SUCCESS {
-                    bail!("cuMemHostRegister({len} bytes at +{off}) failed: {r:?}; cuMemHostAlloc fallback failed: {r2:?}");
-                }
-                // SAFETY: `q` holds `len` bytes; the source range is inside the mapping.
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr().add(off), q.cast::<u8>(), alen) };
-                self.chunks.push(HostChunk { src: start + off, len, pinned: Some(q as usize) });
-            }
-            off += len;
-        }
-        Ok(())
-    }
-
-    /// Device address of mmap address `p`.
-    fn dev_ptr(&self, p: *const u8) -> Result<u64> {
-        let a = p as usize;
-        let c = self
-            .chunks
-            .iter()
-            .find(|c| a >= c.src && a < c.src + c.len)
-            .context("pointer outside registered host memory")?;
-        let host = c.pinned.unwrap_or(c.src);
-        let mut d: cu::CUdeviceptr = 0;
-        // SAFETY: `host` is a registered/pinned host pointer.
-        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host registration of the GGUF mmap
-        let r = unsafe { cu::cuMemHostGetDevicePointer_v2(&mut d, host as *mut std::ffi::c_void, 0) };
-        ensure!(r == cu::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer failed: {r:?}");
-        Ok(d + (a - c.src) as u64)
-    }
-}
-
-impl Drop for HostRegistry {
-    fn drop(&mut self) {
-        for c in &self.chunks {
-            // SAFETY: each chunk was registered / allocated by `register`.
-            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host registration of the GGUF mmap
-            unsafe {
-                match c.pinned {
-                    Some(q) => {
-                        let _ = cu::cuMemFreeHost(q as *mut std::ffi::c_void);
-                    }
-                    None => {
-                        let _ = cu::cuMemHostUnregister(c.src as *mut std::ffi::c_void);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// One MoE layer's routed experts: device pointer tables into host-mapped (or, for hot experts, VRAM) weights.
-struct ExpertTables {
+/// One MoE layer's locally owned routed experts: contiguous weight slabs plus device pointer tables indexed by the
+/// local expert (`global id - exp_start`), consumed by the grouped (expert-sorted) MoE kernels of `moe.rs`.
+struct ExpertShard {
+    _slabs: [CudaSlice<u8>; 3],
     gate: CudaSlice<u64>,
     up: CudaSlice<u64>,
     down: CudaSlice<u64>,
-    tyg: u32,
-    tyu: u32,
-    tyd: u32,
+    shape: MoeShape,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Ffn {
     Dense { gate: QuantWeight, up: QuantWeight, down: QuantWeight },
-    Moe { router: QuantWeight, bias: CudaSlice<f32>, experts: Option<ExpertTables> },
+    Moe { router: QuantWeight, bias: CudaSlice<f32>, experts: ExpertShard },
 }
 
 struct Layer {
     attn_norm: CudaSlice<f32>,
+    /// This rank's fused `[q | k | v]` slice.
     wqkv: QuantWeight,
+    /// This rank's input-column slice of `attn_output`.
     wo: QuantWeight,
     sinks: Option<CudaSlice<f32>>,
     ffn_norm: CudaSlice<f32>,
@@ -208,205 +114,512 @@ struct Scratch {
     qkv: CudaSlice<f32>,
     q: CudaSlice<f32>,
     attn: CudaSlice<f32>,
-    o: CudaSlice<f32>,
     ffn_out: CudaSlice<f32>,
     gate: CudaSlice<f32>,
     up: CudaSlice<f32>,
     r_logits: CudaSlice<f32>,
     ids: CudaSlice<u32>,
     wts: CudaSlice<f32>,
-    xa: CudaSlice<u8>,
-    mid: CudaSlice<f32>,
-    ma: CudaSlice<u8>,
+    /// Decode-path (`m <= 64`) buffers of the grouped MoE; larger batches use its own prefill scratch.
+    moe_z_act: CudaSlice<u8>,
+    moe_counts: CudaSlice<u32>,
+    moe_pairs: CudaSlice<u32>,
+    moe_active: CudaSlice<u32>,
+    moe_n_active: CudaSlice<u32>,
+    moe_inter: CudaSlice<u8>,
+    ar_acc: CudaSlice<f32>,
+    ar_recv: CudaSlice<f32>,
+}
+
+/// Everything one GPU owns.
+struct Rank {
+    mk: MimoKernels,
+    gm: Arc<GroupedMoe>,
+    token_embd: QuantWeight,
+    /// LM head + final norm: rank 0 only.
+    head: Option<(QuantWeight, CudaSlice<f32>)>,
+    layers: Vec<Layer>,
+    k_pools: Vec<CudaSlice<u8>>,
+    v_pools: Vec<CudaSlice<u8>>,
+    sc: Scratch,
+    inp: Inputs,
+    gs: Option<GraphState>,
+}
+
+/// Persistent per-rank device copies of the batch description (graph replay reads fixed addresses).
+struct Inputs {
+    ids: CudaSlice<u32>,
+    slots: CudaSlice<u32>,
+    pos: CudaSlice<u32>,
+    item: CudaSlice<u32>,
+    tab: CudaSlice<u32>,
+    cos_g: CudaSlice<f32>,
+    sin_g: CudaSlice<f32>,
+    cos_s: CudaSlice<f32>,
+    sin_s: CudaSlice<f32>,
+}
+
+struct SendGraph(cudarc::driver::CudaGraph);
+// SAFETY: a graph exec is only launched by the one worker thread that owns this rank for the step.
+unsafe impl Send for SendGraph {}
+
+/// Per-rank CUDA graphs of the layer loop, keyed by the batch row count `m`.
+struct GraphState {
+    cap_stream: Arc<CudaStream>,
+    cap_k: Kernels,
+    graphs: HashMap<usize, SendGraph>,
+    warm: HashSet<usize>,
+}
+
+/// Launch-invariant parameters of one batch's layer loop.
+struct Env<'a> {
+    cfg: &'a Mimo2Config,
+    w: usize,
+    kv_dtype: KvDtype,
+    bs: u32,
+    /// Block-table row stride (`u32` entries per item).
+    stride: u32,
+    events: &'a TpEventBarrier,
+    cells: &'a [SyncCell],
+    barrier: &'a std::sync::Barrier,
+}
+
+/// Largest batch replayed from a CUDA graph (the spin all-reduce covers `<= 64 x 8192` floats in one launch).
+const GRAPH_MAX_ROWS: usize = 64;
+
+/// Set when any rank's graph capture fails: every rank stays eager from the next batch on.
+static MIMO_GRAPH_BROKEN: AtomicBool = AtomicBool::new(false);
+
+/// `TLLM_MIMO_GRAPH=0` disables CUDA-graph replay of the layer loop.
+fn mimo_graph_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_MIMO_GRAPH").map_or(true, |v| v != "0"))
+}
+
+impl Rank {
+    /// The whole trunk for the `m` tokens already uploaded into `self.inp`; leaves hidden states in `sc.x`. With
+    /// `graph` the launches are being captured (spin all-reduce, no host synchronisation).
+    #[allow(clippy::too_many_lines)]
+    fn forward(
+        &mut self,
+        env: &Env<'_>,
+        gi: usize,
+        s: &Arc<CudaStream>,
+        k: &Kernels,
+        graph: bool,
+        m: usize,
+    ) -> Result<()> {
+        let cfg = env.cfg;
+        let w = env.w;
+        let h = cfg.hidden;
+        let (mu, hu) = (m as u32, h as u32);
+        let Rank { mk, gm, token_embd, layers, k_pools, v_pools, sc, inp, .. } = self;
+        // SAFETY: each rank only writes its own cell; peers read it between the all-reduce fences.
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — per-GPU all-reduce cell
+        let cell = || unsafe { &mut *env.cells[gi].get() };
+        let reduce = |acc: &mut CudaSlice<f32>, recv: &mut CudaSlice<f32>| -> Result<()> {
+            let len = mu * hu;
+            if graph {
+                nc_all_reduce(true, gi, w, k, s, env.events, env.cells, acc, recv, len, env.barrier)
+            } else {
+                all_reduce_coop(gi, w, k, s, env.events, env.cells, acc, recv, len, env.barrier)
+            }
+        };
+        token_embd.gather(k, &mut sc.x, &inp.ids, mu)?;
+        let (hdk, hdv, rope) = (cfg.head_dim_k as u32, cfg.head_dim_v as u32, cfg.rope_dim as u32);
+        let scale = cfg.attn_scale();
+        let dt = env.kv_dtype.code();
+        let (bs, mb) = (env.bs, env.stride);
+        for il in 0..cfg.n_layers {
+            let swa = cfg.is_swa[il];
+            let (nq_l, nkv_l) = local_heads(cfg, il, w);
+            let (nq, nkv) = (nq_l as u32, nkv_l as u32);
+            let window = cfg.window(il) as u32;
+            let (cos, sin) = if swa { (&inp.cos_s, &inp.sin_s) } else { (&inp.cos_g, &inp.sin_g) };
+            let lw = &layers[il];
+            k.rms_norm(&mut sc.normed, &sc.x, &lw.attn_norm, cfg.eps, mu, hu)?;
+            lw.wqkv.matmul(k, &mut sc.qkv, &sc.normed, None, mu)?;
+            {
+                let mut lb = s.launch_builder(&mk.prep);
+                lb.arg(&mut sc.q).arg(&mut k_pools[il]).arg(&mut v_pools[il]).arg(&sc.qkv).arg(cos).arg(sin);
+                lb.arg(&inp.slots).arg(&nq).arg(&nkv).arg(&hdk).arg(&hdv).arg(&rope).arg(&dt);
+                // SAFETY: scratch sized for `max_rows`; slots index the pool.
+                unsafe { lb.launch(cfg1((mu, nq + 2 * nkv), 128)) }?;
+            }
+            {
+                let null = 0u64;
+                let mut lb = s.launch_builder(&mk.attn);
+                lb.arg(&mut sc.attn).arg(&sc.q);
+                match &lw.sinks {
+                    Some(sk) => lb.arg(sk),
+                    None => lb.arg(&null),
+                };
+                lb.arg(&k_pools[il]).arg(&v_pools[il]).arg(&inp.tab).arg(&inp.item).arg(&inp.pos);
+                lb.arg(&mb).arg(&bs).arg(&nq).arg(&nkv).arg(&hdk).arg(&hdv).arg(&window).arg(&scale).arg(&dt);
+                // SAFETY: as above.
+                unsafe { lb.launch(cfg1((mu, nq), 128)) }?;
+            }
+            lw.wo.matmul(k, cell(), &sc.attn, None, mu)?;
+            reduce(&mut sc.ar_acc, &mut sc.ar_recv)?;
+            {
+                let n = mu * hu;
+                let vs = cfg.value_scale;
+                let mut lb = s.launch_builder(&mk.scale_add);
+                lb.arg(&mut sc.x2).arg(&sc.x).arg(&*cell()).arg(&vs).arg(&n);
+                // SAFETY: as above.
+                unsafe { lb.launch(cfg1((n.div_ceil(256), 1), 256)) }?;
+            }
+            k.rms_norm(&mut sc.normed, &sc.x2, &lw.ffn_norm, cfg.eps, mu, hu)?;
+            match &lw.ffn {
+                Ffn::Dense { gate, up, down } => {
+                    let inter = down.n_in;
+                    gate.matmul(k, &mut sc.gate, &sc.normed, None, mu)?;
+                    up.matmul(k, &mut sc.up, &sc.normed, None, mu)?;
+                    k.silu_inplace(&mut sc.gate, (m * inter) as u32)?;
+                    k.mul_assign(&mut sc.gate, &sc.up, (m * inter) as u32)?;
+                    down.matmul(k, &mut sc.ffn_out, &sc.gate, None, mu)?;
+                    k.add(&mut sc.x, &sc.x2, &sc.ffn_out, mu * hu)?;
+                }
+                Ffn::Moe { router, bias, experts } => {
+                    let (ne, tk) = (cfg.n_experts as u32, cfg.n_experts_used as u32);
+                    router.matmul(k, &mut sc.r_logits, &sc.normed, None, mu)?;
+                    {
+                        let (sig, norm, ws) =
+                            (cfg.moe_sigmoid as u32, cfg.moe_norm_weights as u32, cfg.expert_weights_scale);
+                        let mut lb = s.launch_builder(&mk.route);
+                        lb.arg(&mut sc.ids)
+                            .arg(&mut sc.wts)
+                            .arg(&sc.r_logits)
+                            .arg(bias)
+                            .arg(&ne)
+                            .arg(&tk)
+                            .arg(&sig)
+                            .arg(&norm)
+                            .arg(&ws);
+                        // SAFETY: as above.
+                        unsafe { lb.launch(cfg1((mu, 1), 256)) }?;
+                    }
+                    s.memset_zeros(&mut cell().slice_mut(0..m * h))?;
+                    gm.forward(
+                        s,
+                        cell(),
+                        &sc.normed,
+                        &sc.ids,
+                        &sc.wts,
+                        &experts.up,
+                        Some(&experts.gate),
+                        &experts.down,
+                        &experts.shape,
+                        m,
+                        MoeBufs {
+                            z_act: &mut sc.moe_z_act,
+                            exp_counts: &mut sc.moe_counts,
+                            exp_pairs: &mut sc.moe_pairs,
+                            active: &mut sc.moe_active,
+                            n_active: &mut sc.moe_n_active,
+                            inter_act: &mut sc.moe_inter,
+                        },
+                    )?;
+                    reduce(&mut sc.ar_acc, &mut sc.ar_recv)?;
+                    k.add(&mut sc.x, &sc.x2, &*cell(), mu * hu)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub struct MimoBackend {
     cfg: Mimo2Config,
-    k: Kernels,
-    mk: MimoKernels,
-    s: Arc<CudaStream>,
-    token_embd: QuantWeight,
-    output: QuantWeight,
-    output_norm: CudaSlice<f32>,
-    layers: Vec<Layer>,
-    k_pools: Vec<CudaSlice<u8>>,
-    v_pools: Vec<CudaSlice<u8>>,
+    tp: TpGroup,
+    ranks: Vec<Mutex<Rank>>,
+    /// Per-rank all-reduce buffers (partial `attn_output` / MoE output, `max_rows * hidden`).
+    cells: Vec<SyncCell>,
     kv_dtype: KvDtype,
     block_size: usize,
+    /// Block-table row stride (`u32`s per batch item) of the persistent device table.
+    tab_stride: usize,
     num_blocks: usize,
     max_rows: usize,
-    sc: Scratch,
     max_context: usize,
-    // Field order matters: the registration must drop before the mmap it covers.
-    _registry: Option<HostRegistry>,
     _gguf: Arc<Gguf>,
 }
 
-fn tab(s: &Arc<CudaStream>, ptrs: &[u64]) -> Result<CudaSlice<u64>> {
-    Ok(s.clone_htod(ptrs)?)
+/// Local head counts of layer `il` for a world of `w` ranks.
+fn local_heads(cfg: &Mimo2Config, il: usize, w: usize) -> (usize, usize) {
+    (cfg.n_q_heads / w, cfg.n_kv_heads[il] / w)
 }
+
+fn expert_tables(
+    g: &Gguf,
+    s: &Arc<CudaStream>,
+    cfg: &Mimo2Config,
+    il: usize,
+    e0: usize,
+    e1: usize,
+) -> Result<ExpertShard> {
+    let layer = format!("blk.{il}");
+    let mut slabs = Vec::new();
+    let mut tabs = Vec::new();
+    let mut tys = Vec::new();
+    for suf in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] {
+        let name = format!("{layer}.{suf}.weight");
+        let t = g.tensor(&name)?;
+        ensure!(t.dims.len() == 3, "{name}: expected 3-D");
+        let n_exp = t.dims[2] as usize;
+        let per = t.ty.bytes_for(t.dims[0] * t.dims[1]);
+        let raw = g.tensor_bytes(t)?;
+        ensure!(raw.len() == per * n_exp, "{name}: unexpected byte size");
+        let slab = s.clone_htod(&raw[e0 * per..e1 * per])?;
+        let base = {
+            let (p, _g) = slab.device_ptr(s);
+            p
+        };
+        let v: Vec<u64> = (0..e1 - e0).map(|le| base + (le * per) as u64).collect();
+        tabs.push(s.clone_htod(&v)?);
+        tys.push(t.ty);
+        slabs.push(slab);
+    }
+    let down = tabs.pop().unwrap();
+    let up = tabs.pop().unwrap();
+    let gate = tabs.pop().unwrap();
+    let down_slab = slabs.pop().unwrap();
+    let up_slab = slabs.pop().unwrap();
+    let gate_slab = slabs.pop().unwrap();
+    let shape = MoeShape {
+        exp_start: e0 as u32,
+        exp_cnt: (e1 - e0) as u32,
+        n_exp_total: cfg.n_experts as u32,
+        top_k: cfg.n_experts_used as u32,
+        n_in: cfg.hidden as u32,
+        n_ff: cfg.n_ff_exp[il] as u32,
+        up_ty: tys[1],
+        gate_ty: tys[0],
+        down_ty: tys[2],
+        act_kind: 1,
+        clamp: 0.0,
+        frag: false,
+    };
+    ensure!(
+        GroupedMoe::supports(&shape, true, 1),
+        "{layer}: unsupported expert quantization (gate {:?}, up {:?}, down {:?}); the grouped MoE path serves Q2_K or Q8_0/MXFP4 gate+up with Q8_0/MXFP4 down",
+        tys[0],
+        tys[1],
+        tys[2]
+    );
+    Ok(ExpertShard { _slabs: [gate_slab, up_slab, down_slab], gate, up, down, shape })
+}
+
+struct Batch<'a> {
+    tokens: &'a [u32],
+    pos: &'a [u32],
+    slots: &'a [u32],
+    item: &'a [u32],
+    tables: &'a [u32],
+    rows: &'a [usize],
+}
+
+/// Most distinct sequences in one batch (rows of the persistent block table).
+const MAX_ITEMS: usize = 256;
+
+type BatchOut = Option<(CudaSlice<f32>, Vec<u32>)>;
 
 impl MimoBackend {
     pub fn load(path: impl AsRef<std::path::Path>, cfg: Mimo2Config, opts: MimoLoadOpts) -> Result<Self> {
-        let ctx = CudaContext::new(opts.ordinal).context("create CUDA context")?;
-        let k = Kernels::load(&ctx)?;
-        let s = ctx.default_stream();
-        let mk = MimoKernels::load(&s)?;
+        let w = opts.ordinals.len();
+        ensure!(matches!(w, 1 | 2 | 4), "MiMo TP/EP supports 1, 2 or 4 GPUs (got {w})");
+        ensure!(
+            cfg.n_q_heads.is_multiple_of(w) && cfg.n_kv_heads[..cfg.n_layers].iter().all(|n| n.is_multiple_of(w)),
+            "attention heads do not split over {w} GPUs"
+        );
+        ensure!(cfg.n_experts.is_multiple_of(w), "{} experts do not split over {w} GPUs", cfg.n_experts);
+        let tp = TpGroup::new(&opts.ordinals)?;
         let g = Arc::new(Gguf::open(&path)?);
         ensure!(g.architecture() == Some("mimo2"), "not a mimo2 GGUF");
         let t0 = std::time::Instant::now();
-
         let h = cfg.hidden;
-        let token_embd = QuantWeight::load_2d(&g, &s, "token_embd.weight", IsqMode::None)?;
-        let output = QuantWeight::load_2d(&g, &s, "output.weight", IsqMode::None)?;
-        let output_norm = load_f32_vec(&g, &s, "output_norm.weight")?.0;
-        let mut layers = Vec::with_capacity(cfg.n_layers);
-        for il in 0..cfg.n_layers {
-            let p = format!("blk.{il}");
-            let wqkv = QuantWeight::load_2d(&g, &s, &format!("{p}.attn_qkv.weight"), IsqMode::None)?;
-            ensure!(wqkv.n_out == cfg.qkv_dim(il), "{p}.attn_qkv: {} rows, expected {}", wqkv.n_out, cfg.qkv_dim(il));
-            let wo = QuantWeight::load_2d(&g, &s, &format!("{p}.attn_output.weight"), IsqMode::None)?;
-            let sinks = if g.has_tensor(&format!("{p}.attn_sinks.weight")) {
-                Some(load_f32_vec(&g, &s, &format!("{p}.attn_sinks.weight"))?.0)
+        let r = opts.max_rows.max(64);
+        let per_rank = cfg.n_experts / w;
+        let tab_stride = opts.max_context.min(cfg.max_context).max(1) / opts.kv_block_size.max(8) + 2;
+        let half = cfg.rope_dim / 2;
+
+        let (ctxs, streams) = (&tp.ctxs, &tp.streams);
+        let loaded: Vec<(Rank, usize)> = tp.pool.parallel_for(|gi| -> Result<(Rank, usize)> {
+            // SAFETY: bind this worker thread to its GPU context.
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, thread context binding
+            unsafe {
+                let _ = cu::cuCtxSetCurrent(ctxs[gi].cu_ctx());
+            }
+            let s = streams[gi].clone();
+            let mk = MimoKernels::load(&s)?;
+            let gm = GroupedMoe::for_stream(&s)?;
+            let token_embd = QuantWeight::load_2d(&g, &s, "token_embd.weight", IsqMode::None)?;
+            let head = if gi == 0 {
+                Some((
+                    QuantWeight::load_2d(&g, &s, "output.weight", IsqMode::None)?,
+                    load_f32_vec(&g, &s, "output_norm.weight")?.0,
+                ))
             } else {
                 None
             };
-            let ffn = if g.has_tensor(&format!("{p}.ffn_gate_inp.weight")) {
-                let router = QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_gate_inp.weight"), IsqMode::None)?;
-                let bias = load_f32_vec(&g, &s, &format!("{p}.exp_probs_b.bias"))?.0;
-                Ffn::Moe { router, bias, experts: None }
-            } else {
-                Ffn::Dense {
-                    gate: QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_gate.weight"), IsqMode::None)?,
-                    up: QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_up.weight"), IsqMode::None)?,
-                    down: QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_down.weight"), IsqMode::None)?,
-                }
+            let mut layers = Vec::with_capacity(cfg.n_layers);
+            for il in 0..cfg.n_layers {
+                let p = format!("blk.{il}");
+                let (nq, nkv) = local_heads(&cfg, il, w);
+                let (hdk, hdv) = (cfg.head_dim_k, cfg.head_dim_v);
+                let qn = format!("{p}.attn_qkv.weight");
+                let q_dim = cfg.q_dim();
+                let k_off = q_dim + gi * nkv * hdk;
+                let v_off = q_dim + cfg.n_kv_heads[il] * hdk + gi * nkv * hdv;
+                let wqkv = QuantWeight::concat_2d_col_shards(
+                    &g,
+                    &s,
+                    &[(&qn, gi * nq * hdk, nq * hdk), (&qn, k_off, nkv * hdk), (&qn, v_off, nkv * hdv)],
+                    IsqMode::None,
+                )?;
+                ensure!(wqkv.n_out == nq * hdk + nkv * (hdk + hdv));
+                let wo = QuantWeight::load_2d_row_shard(
+                    &g,
+                    &s,
+                    &format!("{p}.attn_output.weight"),
+                    IsqMode::None,
+                    gi * nq * hdv,
+                    nq * hdv,
+                )?;
+                let sinks = if g.has_tensor(&format!("{p}.attn_sinks.weight")) {
+                    let (_, host) = load_f32_vec(&g, &s, &format!("{p}.attn_sinks.weight"))?;
+                    Some(s.clone_htod(&host[gi * nq..(gi + 1) * nq])?)
+                } else {
+                    None
+                };
+                let ffn = if g.has_tensor(&format!("{p}.ffn_gate_inp.weight")) {
+                    let router = QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_gate_inp.weight"), IsqMode::None)?;
+                    let bias = load_f32_vec(&g, &s, &format!("{p}.exp_probs_b.bias"))?.0;
+                    let experts = expert_tables(&g, &s, &cfg, il, gi * per_rank, (gi + 1) * per_rank)?;
+                    Ffn::Moe { router, bias, experts }
+                } else {
+                    Ffn::Dense {
+                        gate: QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_gate.weight"), IsqMode::None)?,
+                        up: QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_up.weight"), IsqMode::None)?,
+                        down: QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_down.weight"), IsqMode::None)?,
+                    }
+                };
+                layers.push(Layer {
+                    attn_norm: load_f32_vec(&g, &s, &format!("{p}.attn_norm.weight"))?.0,
+                    wqkv,
+                    wo,
+                    sinks,
+                    ffn_norm: load_f32_vec(&g, &s, &format!("{p}.ffn_norm.weight"))?.0,
+                    ffn,
+                });
+            }
+            s.synchronize()?;
+            let max_qkv = (0..cfg.n_layers)
+                .map(|il| {
+                    let (nq, nkv) = local_heads(&cfg, il, w);
+                    nq * cfg.head_dim_k + nkv * (cfg.head_dim_k + cfg.head_dim_v)
+                })
+                .max()
+                .unwrap_or(0);
+            let top_k = cfg.n_experts_used.max(1);
+            let n_ff_exp = cfg.n_ff_exp.iter().copied().max().unwrap_or(0).max(32);
+            let nq_l = cfg.n_q_heads / w;
+            let z = |n: usize| s.alloc_zeros::<f32>(n.max(1));
+            let sc = Scratch {
+                x: z(r * h)?,
+                x2: z(r * h)?,
+                normed: z(r * h)?,
+                qkv: z(r * max_qkv)?,
+                q: z(r * nq_l * cfg.head_dim_k)?,
+                attn: z(r * nq_l * cfg.head_dim_v)?,
+                ffn_out: z(r * h)?,
+                gate: z(r * cfg.n_ff.max(1))?,
+                up: z(r * cfg.n_ff.max(1))?,
+                r_logits: z(r * cfg.n_experts.max(1))?,
+                ids: s.alloc_zeros::<u32>(r * top_k)?,
+                wts: z(r * top_k)?,
+                moe_z_act: s.alloc_zeros::<u8>(MAX_TOKENS * (h / 32) * 40 + 64)?,
+                moe_counts: s.alloc_zeros::<u32>(per_rank)?,
+                moe_pairs: s.alloc_zeros::<u32>(per_rank * 64)?,
+                moe_active: s.alloc_zeros::<u32>(per_rank)?,
+                moe_n_active: s.alloc_zeros::<u32>(1)?,
+                moe_inter: s.alloc_zeros::<u8>(MAX_TOKENS * top_k * (n_ff_exp / 32) * 40 + 64)?,
+                ar_acc: z(r * h)?,
+                ar_recv: z(r * h)?,
             };
-            layers.push(Layer {
-                attn_norm: load_f32_vec(&g, &s, &format!("{p}.attn_norm.weight"))?.0,
-                wqkv,
-                wo,
-                sinks,
-                ffn_norm: load_f32_vec(&g, &s, &format!("{p}.ffn_norm.weight"))?.0,
-                ffn,
-            });
-        }
-        // Register expert memory only now: DMA copies out of registered (read-only) ranges fail, and the dense
-        // tensors share the shard with the experts.
-        // Register the shard mmaps that hold routed experts for zero-copy access.
-        let mut shards: Vec<usize> = Vec::new();
-        for il in 0..cfg.n_layers {
-            if let Ok(t) = g.tensor(&format!("blk.{il}.ffn_up_exps.weight")) {
-                if !shards.contains(&t.shard) {
-                    shards.push(t.shard);
-                }
-            }
-        }
-        let mut registry = HostRegistry { chunks: Vec::new() };
-        for sh in shards {
-            let bytes = g.shard_bytes(sh).context("shard has no mmap")?;
-            // On failure `registry` drops and unregisters whatever was registered so far.
-            registry.register(bytes).context("registering expert memory")?;
-        }
-        let registry: Option<HostRegistry> = (!registry.chunks.is_empty()).then_some(registry);
-        tracing::info!("MiMo: registered expert host memory in {:.1}s", t0.elapsed().as_secs_f64());
-        for (il, layer) in layers.iter_mut().enumerate() {
-            let Ffn::Moe { experts, .. } = &mut layer.ffn else { continue };
-            let reg = registry.as_ref().context("MoE layer without a host registry")?;
-            let p = format!("blk.{il}");
-            let mut tabs = Vec::new();
-            let mut tys = Vec::new();
-            for suf in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] {
-                let t = g.tensor(&format!("{p}.{suf}.weight"))?;
-                ensure!(t.dims.len() == 3, "{p}.{suf}: expected 3-D");
-                let n_exp = t.dims[2] as usize;
-                let per = t.ty.bytes_for(t.dims[0] * t.dims[1]);
-                let base = g.tensor_bytes(t)?.as_ptr();
-                let mut v = Vec::with_capacity(n_exp);
-                for e in 0..n_exp {
-                    // SAFETY: `e * per` stays inside the tensor.
-                    v.push(reg.dev_ptr(unsafe { base.add(e * per) })?);
-                }
-                tabs.push(tab(&s, &v)?);
-                tys.push(t.ty as u32);
-            }
-            let down = tabs.pop().unwrap();
-            let up = tabs.pop().unwrap();
-            let gate = tabs.pop().unwrap();
-            *experts = Some(ExpertTables { gate, up, down, tyg: tys[0], tyu: tys[1], tyd: tys[2] });
-        }
-        s.synchronize()?;
-        tracing::info!("MiMo: weights loaded in {:.1}s", t0.elapsed().as_secs_f64());
+            let (free, _) = ctxs[gi].mem_get_info().context("mem_get_info")?;
+            let u = |n: usize| s.alloc_zeros::<u32>(n.max(1));
+            let inp = Inputs {
+                ids: u(r)?,
+                slots: u(r)?,
+                pos: u(r)?,
+                item: u(r)?,
+                tab: u(MAX_ITEMS * tab_stride)?,
+                cos_g: z(r * half)?,
+                sin_g: z(r * half)?,
+                cos_s: z(r * half)?,
+                sin_s: z(r * half)?,
+            };
+            let gs = if mimo_graph_enabled() && w >= 1 {
+                let cap_stream = ctxs[gi].new_stream()?;
+                let mut cap_k = Kernels::load(&ctxs[gi])?;
+                cap_k.set_stream(cap_stream.clone());
+                Some(GraphState { cap_stream, cap_k, graphs: HashMap::new(), warm: HashSet::new() })
+            } else {
+                None
+            };
+            let rank = Rank { mk, gm, token_embd, head, layers, k_pools: Vec::new(), v_pools: Vec::new(), sc, inp, gs };
+            Ok((rank, free))
+        })?;
+        tracing::info!("MiMo: weights loaded on {w} GPU(s) in {:.1}s", t0.elapsed().as_secs_f64());
 
-        // Scratch.
-        let r = opts.max_rows.max(64);
-        let max_qkv = (0..cfg.n_layers).map(|il| cfg.qkv_dim(il)).max().unwrap_or(0);
-        let top_k = cfg.n_experts_used.max(1);
-        let n_ff_exp = cfg.n_ff_exp.iter().copied().max().unwrap_or(0).max(32);
-        let z = |n: usize| s.alloc_zeros::<f32>(n.max(1));
-        let sc = Scratch {
-            x: z(r * h)?,
-            x2: z(r * h)?,
-            normed: z(r * h)?,
-            qkv: z(r * max_qkv)?,
-            q: z(r * cfg.q_dim())?,
-            attn: z(r * cfg.n_q_heads * cfg.head_dim_v)?,
-            o: z(r * h)?,
-            ffn_out: z(r * h)?,
-            gate: z(r * cfg.n_ff.max(1))?,
-            up: z(r * cfg.n_ff.max(1))?,
-            r_logits: z(r * cfg.n_experts.max(1))?,
-            ids: s.alloc_zeros::<u32>(r * top_k)?,
-            wts: z(r * top_k)?,
-            xa: s.alloc_zeros::<u8>(r * (h / 32) * 40 + 64)?,
-            mid: z(r * top_k * n_ff_exp)?,
-            ma: s.alloc_zeros::<u8>(r * top_k * (n_ff_exp / 32) * 40 + 64)?,
-        };
-
-        // Paged KV: K rows `n_kv * hd_k`, V rows `n_kv * hd_v` per layer.
+        // Paged KV (same block count on every rank; each rank stores only its own KV heads).
         let kv_dtype = KvDtype::resolve(&opts.kv_cache_dtype, opts.cc)?;
         let bs = opts.kv_block_size.max(8);
         let bpe = kv_dtype.bytes_per_elem();
-        let per_block: usize = (0..cfg.n_layers).map(|il| bs * (cfg.k_dim(il) + cfg.v_dim(il)) * bpe).sum();
-        let (free, _) = ctx.mem_get_info().context("mem_get_info")?;
-        let reserve = 768usize << 20;
-        let cap_free = free.saturating_sub(reserve);
+        let per_block: usize = (0..cfg.n_layers)
+            .map(|il| {
+                let (_, nkv) = local_heads(&cfg, il, w);
+                bs * nkv * (cfg.head_dim_k + cfg.head_dim_v) * bpe
+            })
+            .sum();
+        let min_free = loaded.iter().map(|l| l.1).min().unwrap_or(0);
+        let reserve = 1usize << 30;
+        let cap_free = min_free.saturating_sub(reserve);
         let budget =
             if opts.kv_bytes_budget > 0 { (opts.kv_bytes_budget as usize).min(cap_free) } else { cap_free / 2 };
         let want_blocks = (opts.max_context / bs + 1).max(64);
         let num_blocks = (budget / per_block.max(1)).clamp(64, want_blocks.max(64) * 16).min(1 << 20);
-        let mut k_pools = Vec::with_capacity(cfg.n_layers);
-        let mut v_pools = Vec::with_capacity(cfg.n_layers);
-        for il in 0..cfg.n_layers {
-            let phys = num_blocks + 1;
-            k_pools.push(s.alloc_zeros::<u8>(phys * bs * cfg.k_dim(il) * bpe)?);
-            v_pools.push(s.alloc_zeros::<u8>(phys * bs * cfg.v_dim(il) * bpe)?);
+        let mut ranks: Vec<Rank> = loaded.into_iter().map(|l| l.0).collect();
+        for (gi, rank) in ranks.iter_mut().enumerate() {
+            let s = &tp.streams[gi];
+            for il in 0..cfg.n_layers {
+                let (_, nkv) = local_heads(&cfg, il, w);
+                let phys = num_blocks + 1;
+                rank.k_pools.push(s.alloc_zeros::<u8>(phys * bs * nkv * cfg.head_dim_k * bpe)?);
+                rank.v_pools.push(s.alloc_zeros::<u8>(phys * bs * nkv * cfg.head_dim_v * bpe)?);
+            }
         }
         tracing::info!(
-            "MiMo: KV pool {num_blocks} blocks x {bs} ({:.2} GiB, {:?}); free VRAM before KV {:.2} GiB",
+            "MiMo: KV pool {num_blocks} blocks x {bs} per GPU ({:.2} GiB, {:?}); min free VRAM before KV {:.2} GiB",
             (num_blocks * per_block) as f64 / (1u64 << 30) as f64,
             kv_dtype,
-            free as f64 / (1u64 << 30) as f64
+            min_free as f64 / (1u64 << 30) as f64
         );
+        let cells: Vec<SyncCell> =
+            (0..w).map(|gi| Ok(SyncCell::new(tp.streams[gi].alloc_zeros::<f32>(r * h)?))).collect::<Result<_>>()?;
         let max_context = opts.max_context.min(cfg.max_context).max(1);
         Ok(Self {
             cfg,
-            k,
-            mk,
-            s,
-            token_embd,
-            output,
-            output_norm,
-            layers,
-            k_pools,
-            v_pools,
+            tp,
+            ranks: ranks.into_iter().map(Mutex::new).collect(),
+            cells,
             kv_dtype,
             block_size: bs,
+            tab_stride,
             num_blocks,
             max_rows: r,
-            sc,
             max_context,
-            _registry: registry,
             _gguf: g,
         })
     }
@@ -426,175 +639,137 @@ impl MimoBackend {
         (cos, sin)
     }
 
-    /// Run one flat batch of `m <= max_rows` tokens (`pos`, `slots`, `item` per token; `tables` one row per item).
-    /// Leaves the final hidden states in `sc.x`.
-    fn run_layers(
-        &mut self,
-        tokens: &[u32],
-        pos: &[u32],
-        slots: &[u32],
-        item: &[u32],
-        tables: &[u32],
-        max_blocks: usize,
-    ) -> Result<()> {
-        let m = tokens.len();
-        let h = self.cfg.hidden;
-        let (mu, hu) = (m as u32, h as u32);
-        let s = self.s.clone();
-        let ids_dev = s.clone_htod(tokens)?;
-        let slots_dev = s.clone_htod(slots)?;
-        let pos_dev = s.clone_htod(pos)?;
-        let item_dev = s.clone_htod(item)?;
-        let tab_dev = s.clone_htod(tables)?;
-        let (cg, sg) = self.rope_tables(pos, self.cfg.rope_base);
-        let (cs, ss) = self.rope_tables(pos, self.cfg.rope_base_swa);
-        let (cos_g, sin_g, cos_s, sin_s) =
-            (s.clone_htod(&cg)?, s.clone_htod(&sg)?, s.clone_htod(&cs)?, s.clone_htod(&ss)?);
-
-        self.token_embd.gather(&self.k, &mut self.sc.x, &ids_dev, mu)?;
-        let (nq, hdk, hdv, rope) = (
-            self.cfg.n_q_heads as u32,
-            self.cfg.head_dim_k as u32,
-            self.cfg.head_dim_v as u32,
-            self.cfg.rope_dim as u32,
-        );
-        let scale = self.cfg.attn_scale();
-        let dt = self.kv_dtype.code();
-        let (bs, mb) = (self.block_size as u32, max_blocks as u32);
-        for il in 0..self.cfg.n_layers {
-            let swa = self.cfg.is_swa[il];
-            let nkv = self.cfg.n_kv_heads[il] as u32;
-            let window = self.cfg.window(il) as u32;
-            let (cos, sin) = if swa { (&cos_s, &sin_s) } else { (&cos_g, &sin_g) };
-            let lw = &self.layers[il];
-            let sc = &mut self.sc;
-            self.k.rms_norm(&mut sc.normed, &sc.x, &lw.attn_norm, self.cfg.eps, mu, hu)?;
-            lw.wqkv.matmul(&self.k, &mut sc.qkv, &sc.normed, None, mu)?;
-            {
-                let mut lb = s.launch_builder(&self.mk.prep);
-                lb.arg(&mut sc.q).arg(&mut self.k_pools[il]).arg(&mut self.v_pools[il]).arg(&sc.qkv).arg(cos).arg(sin);
-                lb.arg(&slots_dev).arg(&nq).arg(&nkv).arg(&hdk).arg(&hdv).arg(&rope).arg(&dt);
-                // SAFETY: scratch sized for `max_rows`; slots index the pool.
-                unsafe { lb.launch(cfg1((mu, nq + 2 * nkv), 128)) }?;
+    /// Run one flat batch of `m <= max_rows` tokens on every rank (one thread per GPU). Rank 0 returns the
+    /// `[rows.len() * vocab]` logits (device) and the greedy argmax of every requested row.
+    fn run_batch(&self, b: &Batch<'_>) -> Result<BatchOut> {
+        let cfg = &self.cfg;
+        let w = self.tp.world();
+        let m = b.tokens.len();
+        let h = cfg.hidden;
+        let (cg, sg) = self.rope_tables(b.pos, cfg.rope_base);
+        let (cs, ss) = self.rope_tables(b.pos, cfg.rope_base_swa);
+        let barrier = std::sync::Barrier::new(w);
+        let (ctxs, streams, kernels, events) = (&self.tp.ctxs, &self.tp.streams, &self.tp.kernels, &*self.tp.events);
+        let (ranks, cells) = (&self.ranks, &self.cells);
+        let env = Env {
+            cfg,
+            w,
+            kv_dtype: self.kv_dtype,
+            bs: self.block_size as u32,
+            stride: self.tab_stride as u32,
+            events,
+            cells,
+            barrier: &barrier,
+        };
+        let use_graph = mimo_graph_enabled() && m <= GRAPH_MAX_ROWS && !MIMO_GRAPH_BROKEN.load(Ordering::Relaxed);
+        let outs = self.tp.pool.parallel_for(|gi| -> Result<BatchOut> {
+            // SAFETY: bind this worker thread to its GPU context.
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, thread context binding
+            unsafe {
+                let _ = cu::cuCtxSetCurrent(ctxs[gi].cu_ctx());
             }
+            let s = streams[gi].clone();
+            let k = &kernels[gi];
+            let mut guard = ranks[gi].lock().unwrap();
+            let rank = &mut *guard;
             {
-                let null = 0u64;
-                let mut lb = s.launch_builder(&self.mk.attn);
-                lb.arg(&mut sc.attn).arg(&sc.q);
-                match &lw.sinks {
-                    Some(sk) => lb.arg(sk),
-                    None => lb.arg(&null),
-                };
-                lb.arg(&self.k_pools[il]).arg(&self.v_pools[il]).arg(&tab_dev).arg(&item_dev).arg(&pos_dev);
-                lb.arg(&mb).arg(&bs).arg(&nq).arg(&nkv).arg(&hdk).arg(&hdv).arg(&window).arg(&scale).arg(&dt);
-                // SAFETY: as above.
-                unsafe { lb.launch(cfg1((mu, nq), 128)) }?;
+                let inp = &mut rank.inp;
+                s.memcpy_htod(b.tokens, &mut inp.ids.slice_mut(0..m))?;
+                s.memcpy_htod(b.slots, &mut inp.slots.slice_mut(0..m))?;
+                s.memcpy_htod(b.pos, &mut inp.pos.slice_mut(0..m))?;
+                s.memcpy_htod(b.item, &mut inp.item.slice_mut(0..m))?;
+                s.memcpy_htod(b.tables, &mut inp.tab.slice_mut(0..b.tables.len()))?;
+                s.memcpy_htod(&cg, &mut inp.cos_g.slice_mut(0..cg.len()))?;
+                s.memcpy_htod(&sg, &mut inp.sin_g.slice_mut(0..sg.len()))?;
+                s.memcpy_htod(&cs, &mut inp.cos_s.slice_mut(0..cs.len()))?;
+                s.memcpy_htod(&ss, &mut inp.sin_s.slice_mut(0..ss.len()))?;
             }
-            lw.wo.matmul(&self.k, &mut sc.o, &sc.attn, None, mu)?;
-            {
-                let n = mu * hu;
-                let vs = self.cfg.value_scale;
-                let mut lb = s.launch_builder(&self.mk.scale_add);
-                lb.arg(&mut sc.x2).arg(&sc.x).arg(&sc.o).arg(&vs).arg(&n);
-                // SAFETY: as above.
-                unsafe { lb.launch(cfg1((n.div_ceil(256), 1), 256)) }?;
-            }
-            self.k.rms_norm(&mut sc.normed, &sc.x2, &lw.ffn_norm, self.cfg.eps, mu, hu)?;
-            match &lw.ffn {
-                Ffn::Dense { gate, up, down } => {
-                    let inter = down.n_in;
-                    gate.matmul(&self.k, &mut sc.gate, &sc.normed, None, mu)?;
-                    up.matmul(&self.k, &mut sc.up, &sc.normed, None, mu)?;
-                    self.k.silu_inplace(&mut sc.gate, (m * inter) as u32)?;
-                    self.k.mul_assign(&mut sc.gate, &sc.up, (m * inter) as u32)?;
-                    down.matmul(&self.k, &mut sc.ffn_out, &sc.gate, None, mu)?;
-                }
-                Ffn::Moe { experts: None, .. } => bail!("MiMo experts not initialised"),
-                Ffn::Moe { router, bias, experts: Some(experts) } => {
-                    let (ne, tk, nff) =
-                        (self.cfg.n_experts as u32, self.cfg.n_experts_used as u32, self.cfg.n_ff_exp[il] as u32);
-                    router.matmul(&self.k, &mut sc.r_logits, &sc.normed, None, mu)?;
-                    {
-                        let (sig, norm, ws) = (
-                            self.cfg.moe_sigmoid as u32,
-                            self.cfg.moe_norm_weights as u32,
-                            self.cfg.expert_weights_scale,
-                        );
-                        let mut lb = s.launch_builder(&self.mk.route);
-                        lb.arg(&mut sc.ids)
-                            .arg(&mut sc.wts)
-                            .arg(&sc.r_logits)
-                            .arg(bias)
-                            .arg(&ne)
-                            .arg(&tk)
-                            .arg(&sig)
-                            .arg(&norm)
-                            .arg(&ws);
-                        // SAFETY: as above.
-                        unsafe { lb.launch(cfg1((mu, 1), 256)) }?;
+            let mut ran = false;
+            if use_graph {
+                let mut gs = rank.gs.take().context("graph state")?;
+                if !gs.graphs.contains_key(&m) && gs.warm.contains(&m) {
+                    gs.cap_stream.join(&s)?;
+                    gs.cap_stream.begin_capture(cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+                    let r = rank.forward(&env, gi, &gs.cap_stream, &gs.cap_k, true, m);
+                    let g = gs.cap_stream.end_capture(cu::CUgraphInstantiate_flags(0));
+                    let g = match g {
+                        Ok(Some(g)) => g.upload().map(|()| Some(g)),
+                        other => other,
+                    };
+                    if w > 1 {
+                        // Hold every rank until all graphs are instantiated and uploaded.
+                        barrier.wait();
                     }
-                    self.k.quantize_act_q8(&mut sc.xa, &sc.normed, (m * h / 32) as u32)?;
-                    {
-                        let mut lb = s.launch_builder(&self.mk.moe_upq);
-                        lb.arg(&mut sc.mid).arg(&mut sc.ma).arg(&sc.xa).arg(&sc.normed).arg(&sc.ids);
-                        lb.arg(&experts.gate)
-                            .arg(&experts.up)
-                            .arg(&hu)
-                            .arg(&nff)
-                            .arg(&tk)
-                            .arg(&experts.tyg)
-                            .arg(&experts.tyu);
-                        // SAFETY: pointer tables hold `n_experts` valid device-visible addresses.
-                        unsafe { lb.launch(cfg1((nff / 32, mu * tk), 512)) }?;
-                    }
-                    {
-                        let mut lb = s.launch_builder(&self.mk.moe_down);
-                        lb.arg(&mut sc.ffn_out).arg(&sc.ma).arg(&sc.mid).arg(&sc.ids).arg(&sc.wts).arg(&experts.down);
-                        lb.arg(&nff).arg(&hu).arg(&tk).arg(&experts.tyd);
-                        // SAFETY: as above.
-                        unsafe { lb.launch(cfg1((hu / 4, mu), 256)) }?;
+                    match (r, g) {
+                        (Ok(()), Ok(Some(g))) => {
+                            if gi == 0 {
+                                tracing::info!("MiMo decode graph captured for m={m} ({} cached)", gs.graphs.len() + 1);
+                            }
+                            gs.graphs.insert(m, SendGraph(g));
+                        }
+                        (r, g) => {
+                            tracing::warn!(gpu = gi, layers = ?r.err(), capture = ?g.err(), "MiMo graph capture failed; eager from now on");
+                            MIMO_GRAPH_BROKEN.store(true, Ordering::Relaxed);
+                        }
                     }
                 }
+                if let Some(g) = gs.graphs.get(&m) {
+                    // SAFETY: the exec was instantiated for this GPU's context and is launched by this thread only.
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA graph launch
+                    unsafe { cu::cuGraphLaunch(g.0.cu_graph_exec(), s.cu_stream()) }.result()?;
+                    ran = true;
+                } else {
+                    gs.warm.insert(m);
+                }
+                rank.gs = Some(gs);
             }
-            self.k.add(&mut sc.x, &sc.x2, &sc.ffn_out, mu * hu)?;
-        }
-        Ok(())
-    }
-
-    /// Final norm + LM head over the given rows of `sc.x`; returns `[rows.len() * vocab]` logits on the device.
-    fn head(&mut self, rows: &[usize]) -> Result<CudaSlice<f32>> {
-        let h = self.cfg.hidden;
-        let n = rows.len();
-        let mut xl = self.s.alloc_zeros::<f32>(n * h)?;
-        for (i, &r) in rows.iter().enumerate() {
-            self.s.memcpy_dtod(&self.sc.x.slice(r * h..(r + 1) * h), &mut xl.slice_mut(i * h..(i + 1) * h))?;
-        }
-        let mut xn = self.s.alloc_zeros::<f32>(n * h)?;
-        self.k.rms_norm(&mut xn, &xl, &self.output_norm, self.cfg.eps, n as u32, h as u32)?;
-        let mut logits = self.s.alloc_zeros::<f32>(n * self.cfg.vocab)?;
-        self.output.matmul(&self.k, &mut logits, &xn, None, n as u32)?;
-        Ok(logits)
+            if !ran {
+                rank.forward(&env, gi, &s, k, false, m)?;
+            }
+            let Rank { sc, head, .. } = rank;
+            let Some((output, output_norm)) = head.as_ref() else {
+                s.synchronize()?;
+                return Ok(None);
+            };
+            if b.rows.is_empty() {
+                s.synchronize()?;
+                return Ok(None);
+            }
+            let n = b.rows.len();
+            let mut xl = s.alloc_zeros::<f32>(n * h)?;
+            for (i, &row) in b.rows.iter().enumerate() {
+                s.memcpy_dtod(&sc.x.slice(row * h..(row + 1) * h), &mut xl.slice_mut(i * h..(i + 1) * h))?;
+            }
+            let mut xn = s.alloc_zeros::<f32>(n * h)?;
+            k.rms_norm(&mut xn, &xl, output_norm, cfg.eps, n as u32, h as u32)?;
+            let mut logits = s.alloc_zeros::<f32>(n * cfg.vocab)?;
+            output.matmul(k, &mut logits, &xn, None, n as u32)?;
+            let mut am = s.alloc_zeros::<u32>(n)?;
+            k.argmax_rows(&mut am, &logits, n as u32, cfg.vocab as u32)?;
+            let amh = s.clone_dtoh(&am)?;
+            s.synchronize()?;
+            Ok(Some((logits, amh)))
+        })?;
+        Ok(outs.into_iter().next().flatten())
     }
 
     fn run(&mut self, items: &[ForwardItem], greedy: &[bool]) -> Result<Vec<StepLogits>> {
         let mut out: Vec<Option<StepLogits>> = vec![None; items.len()];
-        // Flat token stream: (item index, offset of token in item).
         let mut cursor: Vec<usize> = vec![0; items.len()];
         let bs = self.block_size;
         loop {
-            // Build one batch of at most max_rows tokens.
             let mut tokens = Vec::new();
             let mut pos = Vec::new();
             let mut slots = Vec::new();
             let mut item_of = Vec::new();
             let mut batch_items: Vec<usize> = Vec::new();
-            let mut last_rows: Vec<(usize, usize)> = Vec::new(); // (item, row in batch) for finished items needing logits
+            let mut last_rows: Vec<(usize, usize)> = Vec::new();
             for (ii, it) in items.iter().enumerate() {
                 if cursor[ii] >= it.tokens.len() {
                     continue;
                 }
                 let room = self.max_rows - tokens.len();
-                if room == 0 {
+                if room == 0 || batch_items.len() >= MAX_ITEMS {
                     break;
                 }
                 let n = (it.tokens.len() - cursor[ii]).min(room);
@@ -617,27 +792,31 @@ impl MimoBackend {
             if tokens.is_empty() {
                 break;
             }
-            let max_blocks = batch_items.iter().map(|&ii| items[ii].block_table.len()).max().unwrap_or(1).max(1);
-            let mut tables = vec![0u32; batch_items.len() * max_blocks];
+            let stride = self.tab_stride;
+            let mut tables = vec![0u32; batch_items.len() * stride];
             for (bi, &ii) in batch_items.iter().enumerate() {
                 let bt = &items[ii].block_table;
-                tables[bi * max_blocks..bi * max_blocks + bt.len()].copy_from_slice(bt);
+                ensure!(bt.len() <= stride, "block table of {} blocks exceeds the context cap of {stride}", bt.len());
+                tables[bi * stride..bi * stride + bt.len()].copy_from_slice(bt);
             }
             for &t in &tokens {
                 ensure!((t as usize) < self.cfg.vocab, "token {t} >= vocab {}", self.cfg.vocab);
             }
-            self.run_layers(&tokens, &pos, &slots, &item_of, &tables, max_blocks)?;
-            if !last_rows.is_empty() {
-                let rows: Vec<usize> = last_rows.iter().map(|r| r.1).collect();
+            let rows: Vec<usize> = last_rows.iter().map(|r| r.1).collect();
+            let res = self.run_batch(&Batch {
+                tokens: &tokens,
+                pos: &pos,
+                slots: &slots,
+                item: &item_of,
+                tables: &tables,
+                rows: &rows,
+            })?;
+            if let Some((logits, amh)) = res {
                 let v = self.cfg.vocab;
-                let mut logits = self.head(&rows)?;
                 let want_greedy: Vec<bool> =
                     last_rows.iter().map(|r| greedy.get(r.0).copied().unwrap_or(false)).collect();
-                let mut am = self.s.alloc_zeros::<u32>(rows.len())?;
-                self.k.argmax_rows(&mut am, &logits, rows.len() as u32, v as u32)?;
-                let amh = self.s.clone_dtoh(&am)?;
-                let all_greedy = want_greedy.iter().all(|&g| g);
-                let host = if all_greedy { Vec::new() } else { self.s.clone_dtoh(&logits)? };
+                let host =
+                    if want_greedy.iter().all(|&g| g) { Vec::new() } else { self.tp.streams[0].clone_dtoh(&logits)? };
                 for (i, &(ii, _)) in last_rows.iter().enumerate() {
                     out[ii] = Some(if want_greedy[i] {
                         StepLogits::GreedyToken(amh[i])
@@ -645,9 +824,7 @@ impl MimoBackend {
                         StepLogits::Full(host[i * v..(i + 1) * v].to_vec())
                     });
                 }
-                let _ = &mut logits;
             }
-            self.s.synchronize()?;
         }
         let mut res = Vec::new();
         for (ii, it) in items.iter().enumerate() {

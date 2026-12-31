@@ -91,6 +91,8 @@ pub struct GroupedMoe {
     down_mx: CudaFunction,
     down_q8: CudaFunction,
     align: CudaFunction,
+    /// Gate + up for `Q2_K` experts (MiMo-V2): same contract as the `moe_mmvq_up_*_gate_l32` kernels.
+    up_q2k: Option<CudaFunction>,
     /// `nemh_moe_*` (sm_80+ PTX only).
     frag_up: Option<CudaFunction>,
     frag_down: Option<CudaFunction>,
@@ -340,6 +342,7 @@ impl GroupedMoe {
             down_mx: f("moe_mmvq_down_mx")?,
             down_q8: f("moe_mmvq_down_q8")?,
             align: f("moe_mmvq_align")?,
+            up_q2k: f("moe_mmvq_up_q2k_gate").ok(),
             frag_up: m80.as_ref().and_then(|m| m.load_function("nemh_moe_up_f32").ok()),
             frag_down: m80.as_ref().and_then(|m| m.load_function("nemh_moe_down_f32").ok()),
             frag_fns: {
@@ -416,7 +419,9 @@ impl GroupedMoe {
             && shape.n_in > 0
             && shape.n_ff > 0
             && (1..=Kernels::MOE_ACTIVE_MAX_LOCAL).contains(&shape.exp_cnt)
-            && (is_quant(shape.up_ty) || (shape.frag && shape.up_ty == GgmlType::Q5_0))
+            && (is_quant(shape.up_ty)
+                || (shape.frag && shape.up_ty == GgmlType::Q5_0)
+                || (shape.up_ty == GgmlType::Q2K && has_gate && shape.n_in.is_multiple_of(256)))
             && (is_quant(shape.down_ty) || (shape.frag && shape.down_ty == GgmlType::Q5_0))
             && (!has_gate || shape.gate_ty == shape.up_ty)
     }
@@ -776,6 +781,29 @@ impl GroupedMoe {
                 .arg(&shape.top_k)
                 .arg(&shape.n_in)
                 .arg(&shape.n_ff)
+                .arg(&shape.clamp);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch for MoE routing/GEMV
+            unsafe { lb.launch(cfg) }?;
+            return Ok(());
+        }
+        if shape.up_ty == GgmlType::Q2K {
+            let f = self.up_q2k.as_ref().context("moe_mmvq_up_q2k_gate missing from the PTX")?;
+            let cfg =
+                LaunchConfig { grid_dim: (shape.n_ff / 32, rows_y, 1), block_dim: (512, 1, 1), shared_mem_bytes: 0 };
+            let mut lb = st.launch_builder(f);
+            lb.arg(&p.inter_act)
+                .arg(&p.z_act)
+                .arg(&p.up)
+                .arg(&p.gate)
+                .arg(&p.counts)
+                .arg(&p.pairs)
+                .arg(&p.offs)
+                .arg(&p.active)
+                .arg(&p.n_active)
+                .arg(&shape.top_k)
+                .arg(&shape.n_in)
+                .arg(&shape.n_ff)
+                .arg(&shape.act_kind)
                 .arg(&shape.clamp);
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch for MoE routing/GEMV
             unsafe { lb.launch(cfg) }?;

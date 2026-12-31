@@ -398,19 +398,15 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
         }
         Arch::Mimo2 => {
             let cfg = tllm_core::mimo2::Mimo2Config::from_gguf(req.gguf)?;
-            if req.gpus.len() > 1 {
-                tracing::warn!(
-                    "MiMo-V2: tensor/expert parallelism is not implemented; using GPU {ordinal} only ({} GPUs visible)",
-                    req.gpus.len()
-                );
-            }
+            let ordinals: Vec<usize> = req.gpus.iter().map(|g| g.ordinal as usize).collect();
+            let per_gpu_kv = req.plan.kv_bytes / ordinals.len().max(1) as u64;
             let be = crate::mimo::MimoBackend::load(
                 req.path,
                 cfg,
                 crate::mimo::MimoLoadOpts {
-                    ordinal,
+                    ordinals,
                     cc,
-                    kv_bytes_budget: req.plan.kv_bytes,
+                    kv_bytes_budget: per_gpu_kv,
                     kv_cache_dtype: req.kv_cache_dtype.to_string(),
                     kv_block_size: req.kv_block_size,
                     max_context: req.plan.context as usize,
