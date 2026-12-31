@@ -1442,6 +1442,47 @@ mod tests {
     }
 
     fn dsv4_graph_parity(path: std::path::PathBuf) {
+        let budget =
+            TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        dsv4_graph_parity_at(path, budget, false);
+    }
+
+    /// Smallest VRAM budgets that keep the dense weights resident but only some routed experts, so every MoE layer
+    /// streams its experts through the arena (slots, waves, read-ahead).
+    fn dsv4_split_parity(path: std::path::PathBuf) {
+        let mut found = false;
+        for kib in [64usize, 80, 96, 112, 128, 160, 192, 256, 320, 384, 512] {
+            let budget =
+                TieredBudget { vram_bytes: (kib * 1024) as u64, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+            if crate::device::probe_adapters().is_empty() {
+                return;
+            }
+            // CPU-only plan: the budget must keep the dense weights resident but only part of every expert bank.
+            let gguf = tllm_gguf::Gguf::open(&path).unwrap();
+            let cfg = crate::config::DesktopModelConfig::from_gguf(&gguf).unwrap();
+            let Ok(plan) = crate::cpu::plan_tiered_placement(&gguf, &cfg, budget, 128 << 20) else { continue };
+            let all_dense_on_gpu = gguf
+                .tensors
+                .iter()
+                .filter(|t| {
+                    !t.name.contains("_exps") && !t.name.contains("per_layer_token_embd") && t.name.contains("blk.")
+                })
+                .all(|t| plan.tier_of(&t.name) == crate::cpu::Tier::GpuVram);
+            let some_split = gguf.tensors.iter().filter(|t| t.name.contains("_exps")).any(|t| {
+                let l = t.name.split('.').nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                let hot = plan.vram_experts_for(&t.name, l);
+                hot > 0 && hot < t.dims[2] as usize
+            });
+            if all_dense_on_gpu && some_split {
+                dsv4_graph_parity_at(path.clone(), budget, true);
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "no VRAM budget produced a split MoE layer");
+    }
+
+    fn dsv4_graph_parity_at(path: std::path::PathBuf, gpu_budget: TieredBudget, split: bool) {
         if crate::device::probe_adapters().is_empty() {
             eprintln!("deepseek41 resident graph test SKIPPED: no wgpu adapter");
             return;
@@ -1449,8 +1490,11 @@ mod tests {
         let budget =
             TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
         let mut cpu = crate::cpu::CpuGgufBackend::load(&path, budget).unwrap();
-        let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+        let mut gpu = WgpuBackend::load(&path, gpu_budget, None).unwrap();
         assert!(gpu.deepseek41_decode_active(), "DeepSeek-V4.1 GPU graph must be active");
+        if split {
+            assert!(gpu.ds_decoder.as_ref().unwrap().split_layers() > 0, "expected split MoE layers");
+        }
         // 14 tokens: the 3-row indexer budget selects once more than 6 tokens are visible.
         let prompt = vec![0u32, 3, 5, 7, 9, 4, 8, 23, 6, 2, 11, 13, 1, 5];
         let seq = 1u64;
@@ -1503,6 +1547,11 @@ mod tests {
     #[test]
     fn deepseek41_bf16_resident_graph_matches_cpu_prefill_decode_verify_truncate() {
         dsv4_graph_parity(build_synthetic_deepseek41_gguf("gpu-bf16", true));
+    }
+
+    #[test]
+    fn deepseek41_split_moe_layers_stream_experts_with_cpu_parity() {
+        dsv4_split_parity(build_synthetic_deepseek41_gguf("gpu-split", false));
     }
 
     #[test]
