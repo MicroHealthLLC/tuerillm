@@ -224,3 +224,32 @@ TueriLLM does not beat llama.cpp yet. Findings that explain the gap:
 * Qwen4 and prefill (pp512) GEMMs are far from llama.cpp's coopmat/int-dot paths.
 * Drafters: the DFlash-2 drafter file loads and a chain runs, but acceptance is 0/1320 on Glimmer 3.1bpw and the drafter runs on the CPU (`spec.rs`), so spec decode is currently a net loss (1.9 tok/s). Tap-layer off-by-one (input vs output of `target_layers`) was tried and did not fix it; compare against `src/models/dflash2.cpp` in llama.cpp. dspark (Inkling) is architecture `dflash` with a Markov head and is not implemented in `spec.rs`. Qwen4's MTP head is in the file (`blk.40.nextn.*`, Q4_K) but not wired. None of the three drafters is on by default.
 * llama.cpp tg here (Vulkan) is lower than the card's CUDA-era numbers (Glimmer 3.1bpw 68.9 on a 4090).
+
+## Decode profile and drafter ceilings (RTX 4090D, 2026-12-31, second pass)
+
+`gen_bench` pp512/tg128 vs `llama-bench -fa 1` (same GPU, same files, no drafter), after the Inkling conv-state change:
+
+| model / variant | TueriLLM tg128 | TueriLLM pp512 | llama.cpp tg128 | llama.cpp pp512 |
+|---|---|---|---|---|
+| Glimmer 2.5bpw | 28.4 | 232 | 46.3 | 2935 |
+| Glimmer 3.1bpw | 31.8 | 231 | 44.4 | 2743 |
+| Qwen4 2.6bpw | 41.6 | 346 | 119.2 | 1303 |
+| Qwen4 3.5bpw | 49.6 | 390 | 125.1 | 2869 |
+| Inkling 2.4bpw | 61.6 | 261 | 91.8 | 4331 |
+| Inkling 2.6bpw | 59.8 | 197 | 91.2 | 4282 |
+
+Where the time goes (`TLLM_WGPU_PROFILE=1` / `=kernels`; `TLLM_WGPU_PROFILE_ROWS=N` prints more than 12 kernels):
+
+* Glimmer is kernel bound: 679 dispatches, `gpu_wait` is 30 of 34 ms, host record/submit about 3 ms, and 95% of the kernel time is matvec (IQ2_XXS 8.1 ms, IQ2_S 5.6, IQ3_XXS 5.4, IQ2_XS 4.5, IQ1_M 3.6, IQ3_S 3.1 per token). 8.9 GB per token at 29 tok/s is about 260 GB/s, 26% of the 1008 GB/s peak; llama.cpp reaches about 410 GB/s on the same file. The graph has no unfused ops or readbacks to remove; the gap is the IQ matvec kernels (IQ2_XXS 102 us, IQ2_S 140 us per call on the big FFN matrices vs about 33 us at peak bandwidth).
+* Inkling was host bound by 3 ms: every decode step read the 3.8 MB conv state back and cloned it into a CPU snapshot (`bookkeep` 3.2 ms of a 19 ms step). Plain decode steps now copy the conv state into a 16-entry GPU snapshot ring instead (rollback restores from the ring; the host mirror is refreshed only for prefill chunks and verify waves). 19.0 -> 15.1 ms per token. What remains is GPU time (1533 dispatches, 14.8 ms of serialized kernel time, of which `depth/mix` 2.4, expert gate/up IQ2_XXS 2.2, Q8_0 matvecs 1.9, small ctrl/conv/norm kernels about 3) and about 7 ms of host recording that overlaps it. Only 1.3 GB per token is active, about 9% of peak bandwidth: this model is dispatch-count bound, so further gains come from fusing the small ctrl/headnorm/conv kernels, not from faster weight reads.
+* Qwen4 (before the pending recorder merge): single submit, `record` 4 ms serial before 20 ms of `gpu_wait`; kernel sum 21 ms (MoE `mul_mat_id` 7.3, matvec 8.2, `q4/route` 2.7, Q8_0 matvec 2.7).
+
+Drafter ceilings measured with llama.cpp's own implementation (`llama-speculative-simple`, same GPU, greedy, creative prompt, 128 tokens):
+
+| pair | drafted | accepted | rate |
+|---|---|---|---|
+| Glimmer 2.5bpw + DFlash-2 (draft 8) | 497 | 67 | 13.5% |
+| Inkling 2.4bpw + dspark (draft 7) | 584 | 43 | 7.4% |
+| Qwen4 2.6bpw + in-file MTP head (draft 3) | 158 | 78 | 49.4% |
+
+The Glimmer and Inkling drafters were trained against the unquantized targets and accept very little on these 2-3 bpw files even in the reference implementation, and both ran slower than plain decode there. With about 1 accepted token per round, a 9-token verify plus a 2.8 B drafter pass cannot beat a 34 ms plain step, so neither is worth enabling or shipping. Our DFlash-2 path is at 0% rather than 13%, so it is still wrong somewhere (the selector walk in `spec.rs` uses `(z + pred) * succ` and a 0.05 blend, where llama.cpp scores `unary + sum(z * pred * succ)` over a top-k lattice and walks it), but fixing it does not change the decision. The Qwen4 MTP head is the only drafter with a useful ceiling (about 2.5 tokens per verify); it needs the `blk.40` layer run through the Qwen4 graph and recurrent-state rollback, and should be done after the Qwen4 recorder work lands.
