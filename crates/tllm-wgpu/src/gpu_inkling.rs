@@ -2173,7 +2173,10 @@ impl InklingGpuDecoder {
                 });
                 gs.ckpt.retain(|(t, _)| *t <= start_pos);
             }
-            if decode_fast && (start_pos + 1) % CKPT_EVERY == 0 && !gs.ckpt.iter().any(|(t, _)| *t == start_pos + 1) {
+            if decode_fast
+                && (start_pos + 1).is_multiple_of(CKPT_EVERY)
+                && !gs.ckpt.iter().any(|(t, _)| *t == start_pos + 1)
+            {
                 let buf = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("ink_conv_ckpt"),
                     size: (self.dims.conv_total * 4) as u64,

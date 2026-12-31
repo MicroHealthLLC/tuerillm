@@ -253,3 +253,18 @@ Drafter ceilings measured with llama.cpp's own implementation (`llama-speculativ
 | Qwen4 2.6bpw + in-file MTP head (draft 3) | 158 | 78 | 49.4% |
 
 The Glimmer and Inkling drafters were trained against the unquantized targets and accept very little on these 2-3 bpw files even in the reference implementation, and both ran slower than plain decode there. With about 1 accepted token per round, a 9-token verify plus a 2.8 B drafter pass cannot beat a 34 ms plain step, so neither is worth enabling or shipping. Our DFlash-2 path is at 0% rather than 13%, so it is still wrong somewhere (the selector walk in `spec.rs` uses `(z + pred) * succ` and a 0.05 blend, where llama.cpp scores `unary + sum(z * pred * succ)` over a top-k lattice and walks it), but fixing it does not change the decision. The Qwen4 MTP head is the only drafter with a useful ceiling (about 2.5 tokens per verify); it needs the `blk.40` layer run through the Qwen4 graph and recurrent-state rollback, and should be done after the Qwen4 recorder work lands.
+
+### Re-measure after rebasing onto main e221fa5 (tiled GEMM, Q4Rec, lane-per-8 IQ matvecs), 4090D GPU 7
+
+| model / variant | TueriLLM tg128 | TueriLLM pp512 | llama.cpp tg128 | llama.cpp pp512 |
+|---|---|---|---|---|
+| Glimmer 2.5bpw | 35.2 | 316 | 46.3 | 2935 |
+| Glimmer 3.1bpw | 39.0 | 328 | 44.4 | 2743 |
+| Qwen4 2.6bpw | 58.8 | 849 | 119.2 | 1303 |
+| Qwen4 3.5bpw | 77.1 | 857 | 125.1 | 2869 |
+| Inkling 2.4bpw | 59.4 | 427 | 91.8 | 4331 |
+| Inkling 2.6bpw | 56.0 | 430 | 91.2 | 4282 |
+
+Inkling rollback: plain decode steps keep conv-state snapshots in a GPU ring (16 entries) plus a checkpoint every 64 tokens (8 kept), and the graph stores the token ids it has run. `truncate_seq` to a position whose state is in the ring/checkpoints restores it on the GPU; to a position with a valid host snapshot uses that; otherwise it replays the stored tokens from the nearest earlier state (position 0 at worst). A stale host copy is never restored (test `inkling_deep_truncate_after_long_decode_matches_fresh_run`).
+
+DFlash-2 on Glimmer 2.5bpw: the 0% was the drafter hidden being normed a second time with the target's output norm and scaled/softcapped before the LM head. With the raw LM head and the llama.cpp selector lattice walk the real pair accepts about 12% (llama.cpp: 13.5%); still a net loss, so it stays off.
