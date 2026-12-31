@@ -46,7 +46,7 @@ pub use cpu::{
     ExpertLruCache, MoeTraceRec, TensorPlacement, Tier, TieredBudget, TieredPlan,
 };
 pub use device::{
-    apple_silicon_bandwidth_gbs, estimate_bandwidth_gbs, estimate_vram_bytes, probe_adapters, select_best_adapter,
+    apple_silicon_bandwidth_gbs, estimate_bandwidth_gbs, estimate_vram_bytes, open_bench_device, probe_adapters, select_best_adapter,
     GpuVendor, WgpuAdapterInfo, WgpuBackendKind, WgpuDeviceKind,
 };
 
