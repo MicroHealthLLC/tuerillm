@@ -84,6 +84,11 @@ fn attn_split_min_len() -> usize {
 }
 const MAX_WAVE_TOKENS: usize = 16;
 
+fn headnorm4_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("TLLM_WGPU_INK_NO_HEADNORM4").is_none())
+}
+
 fn attn_gqa_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var_os("TLLM_WGPU_INK_NO_ATTN_GQA").is_none())
@@ -1227,6 +1232,228 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 }
 "#;
 
+/// Single-row (decode) `Q8_0` matvec, subgroup reduction, two output rows per subgroup, four per 64-thread workgroup
+/// (`n_in % 64 == 0`).
+///
+/// A row is read as *block pairs* of 17 words (68 B = two 34 B blocks), so every pair is word aligned: block A's
+/// 32 int8 weights sit at a 16-bit shift of words `0..8`, block B's at words `9..16`, the two f16 scales are
+/// the low half of word 0 and the high half of word 8. One lane takes one pair: 17 independent word loads per row
+/// (34 in flight with two rows) instead of the generic kernel's per-block misaligned `load_u32_2b` pairs and
+/// branches. The generic Q8_0 matvec reached ~200 GB/s of the A5000's ~700; this layout is bandwidth shaped.
+pub const INK_Q8_MV_WGSL: &str = r#"
+struct Params {
+    n_in: u32,
+    n_out: u32,
+    n_rows: u32,
+    out_tile_x: u32,
+    w_off: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+fn sext4(u: u32) -> vec4<f32> {
+    return vec4<f32>(
+        f32(bitcast<i32>(u << 24u) >> 24u),
+        f32(bitcast<i32>(u << 16u) >> 24u),
+        f32(bitcast<i32>(u << 8u) >> 24u),
+        f32(bitcast<i32>(u) >> 24u),
+    );
+}
+
+fn pair_dot(wb: u32, xb: u32) -> f32 {
+    var v: array<u32, 17>;
+    for (var i: u32 = 0u; i < 17u; i = i + 1u) {
+        v[i] = w[params.w_off + wb + i];
+    }
+    let sa = unpack2x16float(v[0]).x;
+    let sb = unpack2x16float(v[8]).y;
+    var da: f32 = 0.0;
+    var db: f32 = 0.0;
+    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
+        da = da + dot(sext4((v[i] >> 16u) | (v[i + 1u] << 16u)), x4[xb + i]);
+        db = db + dot(sext4(v[9u + i]), x4[xb + 8u + i]);
+    }
+    return sa * da + sb * db;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) lane: u32,
+) {
+    let o_lin = (wg.y * params.out_tile_x + wg.x) * 4u;
+    if (o_lin >= params.n_out) {
+        return;
+    }
+    let lanes = min(sg_size, 64u);
+    let sgi = lidx / lanes;
+    let nsg = 64u / lanes;
+    let n_pairs = params.n_in / 64u;
+    let row_words = n_pairs * 17u;
+    for (var pr = sgi; pr < 2u; pr = pr + nsg) {
+        let o = o_lin + pr * 2u;
+        if (o < params.n_out) {
+            let o1 = min(o + 1u, params.n_out - 1u);
+            var a0: f32 = 0.0;
+            var a1: f32 = 0.0;
+            for (var pp = lane; pp < n_pairs; pp = pp + lanes) {
+                let xb = pp * 16u;
+                a0 = a0 + pair_dot(o * row_words + pp * 17u, xb);
+                a1 = a1 + pair_dot(o1 * row_words + pp * 17u, xb);
+            }
+            let s0 = subgroupAdd(a0);
+            let s1 = subgroupAdd(a1);
+            if (lane == 0u) {
+                out[o] = s0;
+                if (o + 1u < params.n_out) {
+                    out[o + 1u] = s1;
+                }
+            }
+        }
+    }
+}
+"#;
+
+/// The four per-layer head norms (Q L2 clip x tau, K L2 clip, V RMSNorm, relative-bias clip x tau) in one dispatch:
+/// workgroup `row` of the concatenated row space belongs to segment `s` (cumulative `row_end`), and otherwise runs
+/// [`INK_HEADNORM_WGSL`]'s per-row math. Four dispatches (~7 us each, launch + drain dominated) become one.
+pub const INK_HEADNORM4_WGSL: &str = r#"
+struct Seg {
+    row_end: u32,
+    vec_dim: u32,
+    heads: u32,
+    flags: u32,
+    out_off: u32,
+    thr: f32,
+    _a: u32,
+    _b: u32,
+};
+struct Params {
+    wg_x: u32,
+    tau_off: u32,
+    eps: f32,
+    _p: u32,
+    seg: array<Seg, 4>,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> in0: array<f32>;
+@group(0) @binding(2) var<storage, read> in1: array<f32>;
+@group(0) @binding(3) var<storage, read> in2: array<f32>;
+@group(0) @binding(4) var<storage, read> in3: array<f32>;
+@group(0) @binding(5) var<storage, read> sc0: array<f32>;
+@group(0) @binding(6) var<storage, read> sc3: array<f32>;
+@group(0) @binding(7) var<storage, read> tau: array<f32>;
+@group(0) @binding(8) var<storage, read_write> out0: array<f32>;
+@group(0) @binding(9) var<storage, read_write> out1: array<f32>;
+@group(0) @binding(10) var<storage, read_write> out2: array<f32>;
+@group(0) @binding(11) var<storage, read_write> out3: array<f32>;
+
+var<workgroup> sm: array<f32, 64>;
+
+fn load_in(s: u32, i: u32) -> f32 {
+    if (s == 0u) { return in0[i]; }
+    if (s == 1u) { return in1[i]; }
+    if (s == 2u) { return in2[i]; }
+    return in3[i];
+}
+
+fn load_sc(s: u32, i: u32) -> f32 {
+    if (s == 0u) { return sc0[i]; }
+    return sc3[i];
+}
+
+fn store_out(s: u32, i: u32, v: f32) {
+    if (s == 0u) { out0[i] = v; return; }
+    if (s == 1u) { out1[i] = v; return; }
+    if (s == 2u) { out2[i] = v; return; }
+    out3[i] = v;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let grow = wg.y * p.wg_x + wg.x;
+    if (grow >= p.seg[3].row_end) {
+        return;
+    }
+    var s: u32 = 0u;
+    var first: u32 = 0u;
+    if (grow >= p.seg[0].row_end) { s = 1u; first = p.seg[0].row_end; }
+    if (grow >= p.seg[1].row_end) { s = 2u; first = p.seg[1].row_end; }
+    if (grow >= p.seg[2].row_end) { s = 3u; first = p.seg[2].row_end; }
+    let row = grow - first;
+    let tid = lid.x;
+    let vd = p.seg[s].vec_dim;
+    let has_scale = (p.seg[s].flags & 1u) != 0u;
+    let use_tau = (p.seg[s].flags & 2u) != 0u;
+    let mode = (p.seg[s].flags >> 2u) & 1u;
+    let hh = row % p.seg[s].heads;
+    let tok = row / p.seg[s].heads;
+    var ss: f32 = 0.0;
+    for (var d: u32 = tid; d < vd; d = d + 64u) {
+        var x = load_in(s, row * vd + d);
+        if (has_scale) {
+            x = x * load_sc(s, hh * vd + d);
+        }
+        ss = ss + x * x;
+    }
+    sm[tid] = ss;
+    workgroupBarrier();
+    for (var st: u32 = 32u; st > 0u; st = st >> 1u) {
+        if (tid < st) {
+            sm[tid] = sm[tid] + sm[tid + st];
+        }
+        workgroupBarrier();
+    }
+    let tot = sm[0];
+    var f: f32 = 1.0;
+    if (mode == 0u) {
+        let nrm = sqrt(tot);
+        if (nrm > p.seg[s].thr) {
+            f = p.seg[s].thr / nrm;
+        }
+    } else {
+        f = inverseSqrt(tot / f32(vd) + p.eps);
+    }
+    if (use_tau) {
+        f = f * tau[p.tau_off + tok];
+    }
+    for (var d: u32 = tid; d < vd; d = d + 64u) {
+        var x = load_in(s, row * vd + d);
+        if (has_scale) {
+            x = x * load_sc(s, hh * vd + d);
+        }
+        store_out(s, p.seg[s].out_off + row * vd + d, x * f);
+    }
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct HnSeg {
+    row_end: u32,
+    vec_dim: u32,
+    heads: u32,
+    flags: u32,
+    out_off: u32,
+    thr: f32,
+    _a: u32,
+    _b: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Headnorm4Params {
+    wg_x: u32,
+    tau_off: u32,
+    eps: f32,
+    _p: u32,
+    seg: [HnSeg; 4],
+}
+
 /// Merge of the [`INK_ATTN_SPLIT_WGSL`] partials: the sink enters as the extra logit 0 (`m = 0`, `l = 1`),
 /// then the sigmoid output gate. One workgroup per q head.
 pub const INK_ATTN_COMBINE_WGSL: &str = r#"
@@ -1605,7 +1832,7 @@ fn main(
 /// `x_row = slot`) written by the same workgroup right after the top-k pick, so a resident layer needs
 /// no separate `pack_jobs` dispatches (3 dispatches and barriers saved per MoE layer).
 pub(crate) fn ink_route_fused_wgsl() -> String {
-    let src = crate::moe_shaders::MOE_ROUTE_WGSL;
+    let src = crate::moe_shaders::MOE_ROUTE_PAR_WGSL;
     let src = src.replace(
         "@group(0) @binding(3) var<storage, read_write> route_out: array<u32>;",
         "@group(0) @binding(3) var<storage, read_write> route_out: array<u32>;\n\
@@ -1613,7 +1840,7 @@ pub(crate) fn ink_route_fused_wgsl() -> String {
          @group(0) @binding(5) var<storage, read_write> jobs_dn: array<u32>;\n\
          @group(0) @binding(6) var<storage, read_write> hist: array<u32>;",
     );
-    let anchor = "            route_out[out_base + k * 2u] = best_i;\n";
+    let anchor = "            route_out[out_base + k * 2u] = sel;\n";
     assert!(src.contains(anchor), "route shader anchor moved");
     src.replace(
         anchor,
@@ -1621,11 +1848,11 @@ pub(crate) fn ink_route_fused_wgsl() -> String {
             "{anchor}            {{\n\
              \x20               let slot = r * params.top_k + k;\n\
              \x20               let jb = slot * 10u;\n\
-             \x20               jobs_gu[jb] = best_i; jobs_gu[jb + 1u] = 1u; jobs_gu[jb + 2u] = r;\n\
-             \x20               jobs_dn[jb] = best_i; jobs_dn[jb + 1u] = 1u; jobs_dn[jb + 2u] = slot;\n\
+             \x20               jobs_gu[jb] = sel; jobs_gu[jb + 1u] = 1u; jobs_gu[jb + 2u] = r;\n\
+             \x20               jobs_dn[jb] = sel; jobs_dn[jb + 1u] = 1u; jobs_dn[jb + 2u] = slot;\n\
              \x20               for (var z: u32 = 3u; z < 10u; z = z + 1u) {{ jobs_gu[jb + z] = 0u; jobs_dn[jb + z] = 0u; }}\n\
              \x20               jobs_gu[jb + 6u] = slot; jobs_dn[jb + 6u] = slot;\n\
-             \x20               if (r + 1u == params.n_tokens) {{ hist[params._p + k] = best_i; }}\n\
+             \x20               if (r + 1u == params.n_tokens) {{ hist[params._p + k] = sel; }}\n\
              \x20           }}\n"
         ),
     )
@@ -1710,6 +1937,11 @@ struct CtrlCatParams {
 
 struct InkPipes {
     mix: wgpu::ComputePipeline,
+    /// The four head norms of a layer in one dispatch (needs 11 storage bindings).
+    headnorm4: Option<wgpu::ComputePipeline>,
+    l_headnorm4: wgpu::BindGroupLayout,
+    /// Decode Q8_0 matvec (subgroup devices only).
+    q8: Option<wgpu::ComputePipeline>,
     mix_score: wgpu::ComputePipeline,
     mix_out: wgpu::ComputePipeline,
     mix_norm: wgpu::ComputePipeline,
@@ -1741,6 +1973,7 @@ struct InkPipes {
 
 impl InkPipes {
     fn new(device: &wgpu::Device, base: &crate::shaders::WgpuComputePipelines) -> Self {
+        let use_sg = base.sg.is_some();
         let uni = wgpu::BindGroupLayoutEntry {
             binding: 0,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -1791,6 +2024,8 @@ impl InkPipes {
         let l_mix_score = layout("ink-mix-score", &[true, true, true, false]);
         let l_mix_out = layout("ink-mix-out", &[true, true, false, false, false, false, false]);
         let l_mix_norm = layout("ink-mix-norm", &[true, true, false, false, false]);
+        let l_headnorm4 =
+            layout("ink-headnorm4", &[true, true, true, true, true, true, true, false, false, false, false]);
         let l_conv = layout("ink-conv", &[true, true, true, false, false]);
         let l_attn = layout("ink-attn", &[true, true, true, true, true, true, true, false]);
         let l_attn_split = layout("ink-attn-split", &[true, true, true, true, true, true, false]);
@@ -1801,6 +2036,10 @@ impl InkPipes {
         let l_route = layout("ink-route", &[true, true, false, false, false, false]);
         Self {
             mix: make("ink-mix", INK_MIX_WGSL, &l_mix),
+            headnorm4: (device.limits().max_storage_buffers_per_shader_stage >= 11)
+                .then(|| make("ink-headnorm4", INK_HEADNORM4_WGSL, &l_headnorm4)),
+            l_headnorm4,
+            q8: use_sg.then(|| make("ink-q8-mv", INK_Q8_MV_WGSL, &base.layout_ro_ro_rw)),
             mix_score: make("ink-mix-score", &mix_split_wgsl(INK_MIX_SCORE_BODY_WGSL), &l_mix_score),
             mix_out: make("ink-mix-out", &mix_split_wgsl(INK_MIX_OUT_BODY_WGSL), &l_mix_out),
             mix_norm: make("ink-mix-norm", &mix_split_wgsl(INK_MIX_NORM_BODY_WGSL), &l_mix_norm),
@@ -2974,6 +3213,12 @@ impl InklingGpuDecoder {
         self.base.names(&mut out);
         crate::gpu_decode::base_kernel_names(&accel.pipelines, &mut out);
         let ip = &self.ip;
+        if let Some(p) = &ip.headnorm4 {
+            out.insert(p as *const wgpu::ComputePipeline as usize, "norm/headnorm4".to_owned());
+        }
+        if let Some(p) = &ip.q8 {
+            out.insert(p as *const wgpu::ComputePipeline as usize, "matvec/Q8_0_pair".to_owned());
+        }
         for (p, n) in [
             (&ip.mix, "depth/mix"),
             (&ip.mix_score, "depth/mix_score"),
@@ -3152,6 +3397,9 @@ impl<'a, 'r> Gb<'a, 'r> {
         let max_wg = self.r.max_wg;
         let gw = self.accel.weights.get(&w.name).context("resident weight missing")?;
         let (n_in, n_out) = (w.n_in, w.n_out);
+        if rows == 1 && self.q8_ok(gw.ty, n_in) {
+            return self.q8_dispatch(&gw.chunks[0].buf, x, out.as_entire_binding(), n_in, n_out);
+        }
         if rows >= crate::shaders::GEMM_MIN_ROWS {
             if let Some(gemm) = pl.gemm_pipeline(gw.ty, n_in) {
                 let n_tiles = (n_out as u32).div_ceil(GEMM_BN);
@@ -3191,8 +3439,40 @@ impl<'a, 'r> Gb<'a, 'r> {
         )
     }
 
+    /// Decode Q8_0 matvec on the block-pair kernel when it applies.
+    fn q8_ok(&self, ty: GgmlType, n_in: usize) -> bool {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let off = *OFF.get_or_init(|| std::env::var_os("TLLM_WGPU_INK_NO_Q8").is_some());
+        !off && ty == GgmlType::Q8_0 && n_in.is_multiple_of(64) && self.d.ip.q8.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn q8_dispatch(
+        &mut self,
+        w: &dyn AsWeight,
+        x: &wgpu::Buffer,
+        out: wgpu::BindingResource<'_>,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<()> {
+        let d = self.d;
+        let pipe = d.ip.q8.as_ref().context("q8 kernel")?;
+        let (gx, gy) = tiled_workgroups((n_out as u32).div_ceil(4), self.r.max_wg);
+        let prm = MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: 1, out_tile_x: gx, w_off: w.w_off() };
+        self.r.dispatch_res(
+            pipe,
+            &self.accel.pipelines.layout_ro_ro_rw,
+            vec![x.as_entire_binding(), w.binding(), out],
+            bytemuck::bytes_of(&prm),
+            (gx, gy, 1),
+        )
+    }
+
     /// One packed projection group (single activation row).
     fn packed_matvec(&mut self, g: &PackGroup, x: &wgpu::Buffer, out: &wgpu::Buffer) -> Result<()> {
+        if self.q8_ok(g.ty, g.n_in) {
+            return self.q8_dispatch(&g.wbuf, x, out.as_entire_binding(), g.n_in, g.n_out);
+        }
         let pl = &self.accel.pipelines;
         let (pipe, _) = pl.matvec_pipeline_for(g.ty, g.n_in).context("no matvec kernel")?;
         let (gx, gy) = pl.matvec_groups_for(g.ty, g.n_out, g.n_in);
@@ -3212,8 +3492,19 @@ impl<'a, 'r> Gb<'a, 'r> {
         let w = &self.d.desc.lm_head;
         let gw = self.accel.weights.get(&w.name).context("resident LM head missing")?;
         let (pipe, _) = pl.matvec_pipeline_for(gw.ty, w.n_in).context("no matvec kernel")?;
+        let q8 = self.q8_ok(gw.ty, w.n_in);
         let mut row_start = 0usize;
         for c in &gw.chunks {
+            if q8 {
+                let out_res = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: out,
+                    offset: (row_start * 4) as u64,
+                    size: NonZeroU64::new((c.rows * 4) as u64),
+                });
+                self.q8_dispatch(&c.buf, x, out_res, w.n_in, c.rows)?;
+                row_start += c.rows;
+                continue;
+            }
             let (gx, gy) = pl.matvec_groups_for(gw.ty, c.rows, w.n_in);
             let prm = MatvecParams {
                 n_in: w.n_in as u32,
@@ -3804,10 +4095,69 @@ impl<'a, 'r> Gb<'a, 'r> {
         )?;
 
         // 3. L2 clips / V RMSNorm / tau; K and V land directly in the slot's cache rows.
-        self.headnorm(&qv, Some(&lb.q_clip), &s.qc, m * n_qh, hd, n_qh, 0, desc.qk_clip, !swa, 0)?;
-        self.headnorm(&s.kconv, None, &gs.k[slot], m * n_kvh, hd, n_kvh, 0, desc.qk_clip, false, self.pos0 * kv_dim)?;
-        self.headnorm(&s.vconv, None, &gs.v[slot], m * n_kvh, hd, n_kvh, 1, 0.0, false, self.pos0 * kv_dim)?;
-        self.headnorm(&relv, Some(&lb.rel_clip), &s.rc, m * n_qh, desc.n_rel, n_qh, 0, desc.rel_clip, !swa, 0)?;
+        if let Some(pipe) = d.ip.headnorm4.as_ref().filter(|_| headnorm4_enabled()) {
+            let hs =
+                |rows: usize, vd: usize, heads: usize, scaled: bool, tau: bool, mode: u32, thr: f32, off: usize| {
+                    HnSeg {
+                        row_end: rows as u32,
+                        vec_dim: vd as u32,
+                        heads: heads as u32,
+                        flags: u32::from(scaled) | (u32::from(tau) << 1) | (mode << 2),
+                        out_off: off as u32,
+                        thr,
+                        _a: 0,
+                        _b: 0,
+                    }
+                };
+            let mut seg = [
+                hs(m * n_qh, hd, n_qh, true, !swa, 0, desc.qk_clip, 0),
+                hs(m * n_kvh, hd, n_kvh, false, false, 0, desc.qk_clip, self.pos0 * kv_dim),
+                hs(m * n_kvh, hd, n_kvh, false, false, 1, 0.0, self.pos0 * kv_dim),
+                hs(m * n_qh, desc.n_rel, n_qh, true, !swa, 0, desc.rel_clip, 0),
+            ];
+            let mut acc = 0u32;
+            for sg in &mut seg {
+                acc += sg.row_end;
+                sg.row_end = acc;
+            }
+            let (gx, gy) = tiled_workgroups(acc, self.r.max_wg);
+            let prm = Headnorm4Params { wg_x: gx, tau_off: self.tok_off as u32, eps: desc.eps, _p: 0, seg };
+            self.r.dispatch(
+                pipe,
+                &d.ip.l_headnorm4,
+                &[
+                    &qv,
+                    &s.kconv,
+                    &s.vconv,
+                    &relv,
+                    &lb.q_clip,
+                    &lb.rel_clip,
+                    &s.tau,
+                    &s.qc,
+                    &gs.k[slot],
+                    &gs.v[slot],
+                    &s.rc,
+                ],
+                bytemuck::bytes_of(&prm),
+                (gx, gy, 1),
+            )?;
+        } else {
+            self.headnorm(&qv, Some(&lb.q_clip), &s.qc, m * n_qh, hd, n_qh, 0, desc.qk_clip, !swa, 0)?;
+            self.headnorm(
+                &s.kconv,
+                None,
+                &gs.k[slot],
+                m * n_kvh,
+                hd,
+                n_kvh,
+                0,
+                desc.qk_clip,
+                false,
+                self.pos0 * kv_dim,
+            )?;
+            self.headnorm(&s.vconv, None, &gs.v[slot], m * n_kvh, hd, n_kvh, 1, 0.0, false, self.pos0 * kv_dim)?;
+            self.headnorm(&relv, Some(&lb.rel_clip), &s.rc, m * n_qh, desc.n_rel, n_qh, 0, desc.rel_clip, !swa, 0)?;
+        }
 
         // 4. Relative-bias sink attention with the sigmoid output gate.
         {
@@ -4185,6 +4535,7 @@ mod tests {
             ("INK_MIX_NORM", mix_split_wgsl(INK_MIX_NORM_BODY_WGSL).as_str()),
             ("INK_CONV_WGSL", INK_CONV_WGSL),
             ("INK_HEADNORM_WGSL", INK_HEADNORM_WGSL),
+            ("INK_HEADNORM4_WGSL", INK_HEADNORM4_WGSL),
             ("INK_ATTN_WGSL", INK_ATTN_WGSL),
             ("INK_CTRL_CAT_WGSL", INK_CTRL_CAT_WGSL),
             ("INK_CTRL_APPLY_RMS_WGSL", INK_CTRL_APPLY_RMS_WGSL),
@@ -4329,6 +4680,135 @@ mod tests {
                     i % st
                 );
             }
+        }
+    }
+
+    /// Run the pair Q8_0 matvec (and the generic Q8_0 matvec) over random weights; returns `(pair, generic, cpu)`.
+    fn q8_pair_case(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        base: &crate::shaders::WgpuComputePipelines,
+        ip: &InkPipes,
+        n_in: usize,
+        n_out: usize,
+        bench: bool,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        use wgpu::util::DeviceExt;
+        let mut seed = 0x51_7cc1u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        let wf: Vec<f32> = (0..n_in * n_out).map(|_| rnd()).collect();
+        let mut wq = Vec::new();
+        for row in wf.chunks(n_in) {
+            tllm_core::ops::quantize_q8_0(row, &mut wq);
+        }
+        let x: Vec<f32> = (0..n_in).map(|_| rnd()).collect();
+        let rb = GgmlType::Q8_0.bytes_for(n_in as u64);
+        let mut cpu = vec![0.0f32; n_out];
+        let mut deq = vec![0.0f32; n_in];
+        for (o, c) in cpu.iter_mut().enumerate() {
+            tllm_core::ops::dequant_gguf_row(GgmlType::Q8_0, &wq[o * rb..(o + 1) * rb], &mut deq).unwrap();
+            *c = deq.iter().zip(&x).map(|(a, b)| a * b).sum();
+        }
+        let wbuf = crate::shaders::upload_packed_weight(device, "w", &wq);
+        let xb = crate::gpu_decode::f32_buf(device, "x", &x);
+        let mut res = Vec::new();
+        for pair in [true, false] {
+            let out = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("o"),
+                size: (n_out * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let (pipe, per_wg) = if pair {
+                (ip.q8.as_ref().unwrap(), 4u32)
+            } else {
+                let (pp, _) = base.matvec_pipeline_for(GgmlType::Q8_0, n_in).unwrap();
+                (pp, if base.sg.is_some() { 4 } else { 1 })
+            };
+            let (gx, gy) = crate::shaders::tiled_workgroups((n_out as u32).div_ceil(per_wg), 65535);
+            let prm = MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: 1, out_tile_x: gx, w_off: 0 };
+            let pbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("p"),
+                contents: bytemuck::bytes_of(&prm),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &base.layout_ro_ro_rw,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: pbuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: xb.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: wbuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: out.as_entire_binding() },
+                ],
+            });
+            let iters = if bench { 200 } else { 1 };
+            let t = std::time::Instant::now();
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, &bg, &[]);
+                for _ in 0..iters {
+                    pass.dispatch_workgroups(gx, gy, 1);
+                }
+            }
+            let stg = staging_buf(device, "stg", n_out);
+            enc.copy_buffer_to_buffer(&out, 0, &stg, 0, (n_out * 4) as u64);
+            queue.submit(Some(enc.finish()));
+            let v = read_staging(device, &[(&stg, n_out)]).unwrap().remove(0);
+            if bench {
+                let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                let gb = (wq.len() as f64) / 1e9;
+                eprintln!(
+                    "BENCH q8_0 {} n_in={n_in} n_out={n_out}: {us:.1} us  {:.0} GB/s",
+                    if pair { "pair" } else { "generic" },
+                    gb / us * 1e6
+                );
+            }
+            res.push(v);
+        }
+        let generic = res.pop().unwrap();
+        (res.pop().unwrap(), generic, cpu)
+    }
+
+    #[test]
+    fn q8_pair_matvec_validates_with_subgroup_caps_and_matches_cpu() {
+        let mut v =
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::SUBGROUP);
+        v.subgroup_stages(naga::valid::ShaderStages::COMPUTE)
+            .subgroup_operations(naga::valid::SubgroupOperationSet::all());
+        let module = naga::front::wgsl::parse_str(INK_Q8_MV_WGSL).expect("parse");
+        v.validate(&module).expect("validate");
+        let Ok((_, device, queue)) = crate::device::open_device(None) else {
+            assert!(std::env::var_os("TLLM_REQUIRE_GPU_TESTS").is_none(), "no adapter");
+            return;
+        };
+        let base = crate::shaders::WgpuComputePipelines::compile(&device);
+        let ip = InkPipes::new(&device, &base);
+        if ip.q8.is_none() {
+            eprintln!("no SUBGROUP: pair Q8_0 kernel not built");
+            return;
+        }
+        for (n_in, n_out) in [(64usize, 5usize), (2304, 37), (3072, 130), (128, 1)] {
+            let (pair, _generic, cpu) = q8_pair_case(&device, &queue, &base, &ip, n_in, n_out, false);
+            for (o, (a, b)) in pair.iter().zip(&cpu).enumerate() {
+                assert!((a - b).abs() <= 1e-3 * (n_in as f32).sqrt(), "n_in {n_in} row {o}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_q8_pair_matvec() {
+        let Ok((_, device, queue)) = crate::device::open_device(None) else { return };
+        let base = crate::shaders::WgpuComputePipelines::compile(&device);
+        let ip = InkPipes::new(&device, &base);
+        for (n_in, n_out) in [(2304usize, 8192usize), (3072, 2304), (2304, 12288), (2304, 100000)] {
+            let _ = q8_pair_case(&device, &queue, &base, &ip, n_in, n_out, true);
         }
     }
 }
