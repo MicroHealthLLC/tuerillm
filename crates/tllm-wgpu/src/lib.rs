@@ -6,6 +6,7 @@
 
 mod arch_fix;
 pub mod backend;
+pub mod bench;
 pub mod config;
 pub mod cpu;
 pub mod device;
