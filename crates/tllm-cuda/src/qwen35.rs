@@ -265,6 +265,12 @@ struct Q35Kernels {
     router: CudaFunction,
     moe_upq: CudaFunction,
     moe_down_q: CudaFunction,
+    moe_sort: CudaFunction,
+    moe_upq_grp: CudaFunction,
+    moe_down_grp: CudaFunction,
+    moe_sum: CudaFunction,
+    /// int8 tensor-core grouped MoE (sm_80+): gate/up for 8 / 16 / 32 / 64-token tiles, then down for the same
+    mma: Option<[CudaFunction; 8]>,
     sh_gu: CudaFunction,
     gemv_q8: CudaFunction,
     silu_mul: CudaFunction,
@@ -283,8 +289,11 @@ struct Q35Kernels {
 impl Q35Kernels {
     fn load(s: &Arc<CudaStream>) -> Result<Self> {
         // `TLLM_Q35_PTX=<file>` loads the kernels from a freshly built PTX (kernel development).
+        let ampere = s.context().compute_capability().map(|(major, _)| major >= 8).unwrap_or(false);
         let src = match std::env::var("TLLM_Q35_PTX") {
             Ok(p) => std::fs::read_to_string(&p).with_context(|| format!("TLLM_Q35_PTX {p}"))?,
+            // the sm_80 module is a superset of the common one and also carries the tensor-core MoE
+            Err(_) if ampere => crate::ptx::KERNELS_PTX_SM80.to_string(),
             Err(_) => KERNELS_PTX.to_string(),
         };
         let module = s.context().load_module(Ptx::from_src(src)).context("JIT-load Qwen3.5 PTX")?;
@@ -295,7 +304,24 @@ impl Q35Kernels {
                 )
             })
         };
+        let mma = (|| -> Option<[CudaFunction; 8]> {
+            Some([
+                module.load_function("q4_moe_upq_mma8_f32").ok()?,
+                module.load_function("q4_moe_upq_mma16_f32").ok()?,
+                module.load_function("q4_moe_upq_mma32_f32").ok()?,
+                module.load_function("q4_moe_upq_mma64_f32").ok()?,
+                module.load_function("q4_moe_down_mma8_f32").ok()?,
+                module.load_function("q4_moe_down_mma16_f32").ok()?,
+                module.load_function("q4_moe_down_mma32_f32").ok()?,
+                module.load_function("q4_moe_down_mma64_f32").ok()?,
+            ])
+        })();
         Ok(Self {
+            mma,
+            moe_sort: f("q4_moe_sort_f32")?,
+            moe_upq_grp: f("q4_moe_upq_grp_f32")?,
+            moe_down_grp: f("q4_moe_down_grp_f32")?,
+            moe_sum: f("q4_moe_sum_f32")?,
             norm: f("q4_hc_norm_f32")?,
             embed: f("q4_embed_rep_f32")?,
             combine: f("q4_hc_combine_f32")?,
@@ -615,6 +641,9 @@ struct KvLayer {
     v: CudaSlice<u8>,
 }
 
+/// Tokens per tensor-core MoE tile (16 once experts see enough tokens, see `mma16_min`).
+const GROUP_NT: usize = 8;
+
 struct SeqState {
     /// execution lane (stream + scratch) of this sequence's decode steps
     lane: usize,
@@ -676,6 +705,11 @@ struct Scratch {
     tbl: CudaSlice<u32>,
     /// router last-block counters (one per row, zero between launches)
     counter: CudaSlice<u32>,
+    // expert-grouped MoE: pair permutation, (expert, start, count) tiles, tile count, per-pair down outputs
+    perm: CudaSlice<u32>,
+    tiles: CudaSlice<u32>,
+    tmeta: CudaSlice<u32>,
+    pair_out: CudaSlice<f32>,
 }
 
 impl Scratch {
@@ -733,6 +767,10 @@ impl Scratch {
             dlen: s.alloc_zeros::<u32>(1)?,
             tbl: s.clone_htod(&(0..(cfg.max_context / 16 + 2) as u32).collect::<Vec<_>>())?,
             counter: s.alloc_zeros::<u32>(rows.max(1))?,
+            perm: s.alloc_zeros::<u32>(rows * cfg.top_k)?,
+            tiles: s.alloc_zeros::<u32>((cfg.n_experts + (rows * cfg.top_k).div_ceil(GROUP_NT) + 1) * 3)?,
+            tmeta: s.alloc_zeros::<u32>(1)?,
+            pair_out: f(rows * cfg.top_k * d)?,
         })
     }
 }
@@ -785,6 +823,8 @@ pub struct Qwen35Backend {
     skip: Vec<String>,
     pf_moe: std::cell::RefCell<PfCache>,
     pf_min: usize,
+    group_min: usize,
+    mma16_min: usize,
     n_lanes: usize,
     active: usize,
     lanes: Vec<Option<Lane>>,
@@ -878,6 +918,8 @@ impl Qwen35Backend {
             active: 0,
             lanes: Vec::new(),
             next_lane: 0,
+            group_min: std::env::var("TLLM_Q35_GROUP_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
+            mma16_min: std::env::var("TLLM_Q35_MMA16_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16),
             pf_min: std::env::var("TLLM_Q35_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(48),
             skip: std::env::var("TLLM_Q35_SKIP").map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default(),
         })
@@ -1364,7 +1406,23 @@ impl Qwen35Backend {
             unsafe { lb.launch(cfg1((m as u32, 1), 256)) }?;
         }
         self.mark("k_route");
-        if m >= self.pf_min && self.k.moe_w8a8_supports(&[GgmlType::Q8_0], c.hidden, c.n_ff_exp, c.n_experts) {
+        let grp_ty = |t: GgmlType| {
+            matches!(
+                t,
+                GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0
+            )
+        };
+        let grouped = m >= self.group_min
+            && grp_ty(w.gate.ty)
+            && grp_ty(w.up.ty)
+            && grp_ty(w.down.ty)
+            && nff.is_multiple_of(256)
+            && d.is_multiple_of(256)
+            && ne <= 256
+            && std::env::var_os("TLLM_Q35_NO_GROUP").is_none();
+        if grouped {
+            self.run_moe_grouped(sc, w, m)?;
+        } else if m >= self.pf_min && self.k.moe_w8a8_supports(&[GgmlType::Q8_0], c.hidden, c.n_ff_exp, c.n_experts) {
             self.run_moe_prefill(sc, w, m)?;
         } else {
             let (tyg, tyu) = (w.gate.ty as u32, w.up.ty as u32);
@@ -1400,6 +1458,74 @@ impl Qwen35Backend {
             self.s.join(&self.s2)?;
         }
         self.mark("moe_shared");
+        Ok(())
+    }
+
+    /// Expert-grouped routed MoE straight on the native GGUF quant blocks: pairs sorted by expert into tiles of 8 / 16
+    /// tokens, gate+up+silu on int8 tensor cores (dp4a fallback pre-sm_80), then down and the routed-weight sum.
+    /// Each expert weight row is decoded once per tile instead of once per token.
+    fn run_moe_grouped(&self, sc: &mut Scratch, w: &MoeW, m: usize) -> Result<()> {
+        let c = &self.cfg;
+        let (d, nff) = (c.hidden as u32, c.n_ff_exp as u32);
+        let (ne, tk) = (c.n_experts as u32, c.top_k as u32);
+        let pairs = (m * c.top_k) as u32;
+        let mma = self.qk.mma.as_ref().filter(|_| std::env::var_os("TLLM_Q35_NO_MMA").is_none());
+        // token tile: widest that experts still fill on average (every weight row is re-read once per tile)
+        let avg = pairs as usize / c.n_experts.max(1);
+        let forced: Option<usize> = std::env::var("TLLM_Q35_MMA_TI").ok().and_then(|v| v.parse().ok());
+        let ti: usize = if mma.is_none() {
+            0
+        } else if let Some(t) = forced {
+            t.min(3)
+        } else if m < self.mma16_min {
+            0
+        } else if avg >= 48 {
+            3
+        } else if avg >= 24 {
+            2
+        } else {
+            1
+        };
+        let nt: u32 = (GROUP_NT << ti) as u32;
+        let bound = ne as usize + (pairs as usize).div_ceil(nt as usize) + 1;
+        {
+            let mut lb = self.s.launch_builder(&self.qk.moe_sort);
+            lb.arg(&mut sc.perm).arg(&mut sc.tiles).arg(&mut sc.tmeta).arg(&sc.ids).arg(&ne).arg(&pairs).arg(&nt);
+            // SAFETY: `ne <= 256`; tile table sized for `ne + pairs / nt + 1` tiles.
+            unsafe { lb.launch(cfg1((1, 1), 1024)) }?;
+        }
+        self.mark("k_moe_sort");
+        {
+            let (tyg, tyu) = (w.gate.ty as u32, w.up.ty as u32);
+            let (f, block, rows) = match mma {
+                Some(f) => (&f[ti], 64, 32),
+                None => (&self.qk.moe_upq_grp, 256, 32),
+            };
+            let mut lb = self.s.launch_builder(f);
+            lb.arg(&mut sc.a_mid).arg(&sc.a_xn).arg(&sc.perm).arg(&sc.tiles).arg(&sc.tmeta);
+            lb.arg(&w.gate.ptrs).arg(&w.up.ptrs).arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu);
+            // SAFETY: tiles past `tmeta[0]` exit; activation / pointer tables sized as in the per-pair path.
+            unsafe { lb.launch(cfg1((nff / rows, bound as u32), block)) }?;
+        }
+        self.mark("k_moe_up");
+        {
+            let ty = w.down.ty as u32;
+            let (f, block, rows) = match mma {
+                Some(f) => (&f[4 + ti], 128, 64),
+                None => (&self.qk.moe_down_grp, 256, 16),
+            };
+            let mut lb = self.s.launch_builder(f);
+            lb.arg(&mut sc.pair_out).arg(&sc.a_mid).arg(&sc.perm).arg(&sc.tiles).arg(&sc.tmeta);
+            lb.arg(&w.down.ptrs).arg(&nff).arg(&d).arg(&ty);
+            // SAFETY: as above.
+            unsafe { lb.launch(cfg1((d / rows, bound as u32), block)) }?;
+        }
+        {
+            let mut lb = self.s.launch_builder(&self.qk.moe_sum);
+            lb.arg(&mut sc.blk).arg(&sc.pair_out).arg(&sc.wts).arg(&d).arg(&tk);
+            // SAFETY: `pair_out` holds `m * top_k` rows of `d`.
+            unsafe { lb.launch(cfg1((d.div_ceil(256), m as u32), 256)) }?;
+        }
         Ok(())
     }
 
@@ -2171,6 +2297,94 @@ mod tests {
             eprintln!("BENCH {n}u aggregate {:.1} tok/s ({:.1} per user)", 64.0 * n as f64 / el, 64.0 / el);
             for sq in seqs {
                 be.release(sq);
+            }
+        }
+    }
+
+    /// `TLLM_Q35_MODEL=<gguf>`: on identical random inputs, the expert-grouped MoE (dp4a tiles, tensor-core tiles of 8
+    /// and 16 tokens) must reproduce the per-pair decode path for every layer (same `ActQ8` activations, so only the
+    /// summation order differs).
+    #[test]
+    #[ignore]
+    fn grouped_moe_matches_per_pair() {
+        let Ok(path) = std::env::var("TLLM_Q35_MODEL") else { return };
+        let g = Gguf::open(&path).unwrap();
+        let cfg = Q35Config::from_gguf(&g).unwrap();
+        drop(g);
+        let mut be = Qwen35Backend::load(
+            &path,
+            cfg,
+            Q35LoadOpts {
+                ordinal: 0,
+                cc: ComputeCap::new(8, 6),
+                kv_bytes_budget: 0,
+                kv_cache_dtype: "f16".into(),
+                kv_block_size: 16,
+                max_context: 2048,
+                max_rows: 512,
+            },
+        )
+        .unwrap();
+        let d = be.cfg.hidden;
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (0..4).map(|i| ((seed >> (11 + 9 * i)) & 0x1ff) as f32 / 511.0 - 0.5).sum::<f32>()
+        };
+        let rel = |a: &[f32], b: &[f32]| -> f64 {
+            let num: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+            let den: f64 = b.iter().map(|y| (*y as f64).powi(2)).sum();
+            (num / den).sqrt()
+        };
+        let only: Option<usize> = std::env::var("TLLM_Q35_LAYER").ok().and_then(|v| v.parse().ok());
+        for m in [37usize, 512] {
+            let x: Vec<f32> = (0..m * d).map(|_| rnd()).collect();
+            for il in 0..be.cfg.n_layers {
+                let Ffn::Moe(w) = &be.layers[il].ffn else { continue };
+                if only.is_some_and(|o| o != il) {
+                    continue;
+                }
+                let mut outs: Vec<(&str, Vec<f32>)> = Vec::new();
+                for (label, group_min, no_mma, ti) in [
+                    ("per-pair", usize::MAX, true, 0),
+                    ("dp4a grouped", 1, true, 0),
+                    ("mma8", 1, false, 0),
+                    ("mma16", 1, false, 1),
+                    ("mma32", 1, false, 2),
+                    ("mma64", 1, false, 3),
+                ] {
+                    be.group_min = group_min;
+                    be.pf_min = usize::MAX;
+                    std::env::set_var("TLLM_Q35_MMA_TI", ti.to_string());
+                    if no_mma {
+                        std::env::set_var("TLLM_Q35_NO_MMA", "1");
+                    } else {
+                        std::env::remove_var("TLLM_Q35_NO_MMA");
+                    }
+                    let mut sc = be.sc.borrow_mut().take().unwrap();
+                    be.s.memcpy_htod(&x, &mut sc.xn.slice_mut(0..m * d)).unwrap();
+                    be.quant(&mut sc.a_xn, &sc.xn, m * d).unwrap();
+                    be.run_moe(&mut sc, w, m).unwrap();
+                    let mut out = vec![0.0f32; m * d];
+                    be.s.memcpy_dtoh(&sc.blk.slice(0..m * d), &mut out).unwrap();
+                    be.s.synchronize().unwrap();
+                    *be.sc.borrow_mut() = Some(sc);
+                    outs.push((label, out));
+                }
+                let r_dp = rel(&outs[1].1, &outs[0].1);
+                let r_mma8 = rel(&outs[2].1, &outs[1].1);
+                let r_mma16 = rel(&outs[3].1, &outs[1].1);
+                eprintln!(
+                    "m={m} layer {il} ({:?}/{:?}/{:?}): dp4a vs per-pair {r_dp:.2e}, mma8 vs dp4a {r_mma8:.2e}, mma16 vs dp4a {r_mma16:.2e}",
+                    w.gate.ty, w.up.ty, w.down.ty
+                );
+                assert!(r_dp < 5e-4, "layer {il}: grouped dp4a drifts from per-pair ({r_dp})");
+                assert!(r_mma8 < 5e-4, "layer {il}: mma8 drifts from dp4a grouped ({r_mma8})");
+                assert!(r_mma16 < 5e-4, "layer {il}: mma16 drifts from dp4a grouped ({r_mma16})");
+                let r_mma32 = rel(&outs[4].1, &outs[1].1);
+                let r_mma64 = rel(&outs[5].1, &outs[1].1);
+                eprintln!("    mma32 vs dp4a {r_mma32:.2e}, mma64 vs dp4a {r_mma64:.2e}");
+                assert!(r_mma32 < 5e-4 && r_mma64 < 5e-4, "layer {il}: wide tiles drift ({r_mma32}, {r_mma64})");
             }
         }
     }

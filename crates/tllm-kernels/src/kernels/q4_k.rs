@@ -2493,6 +2493,28 @@ pub(super) unsafe fn wdec(ty: u32, blk: *const u8, h: u32, part: u32) -> ([u32; 
             fs[k] = d * sc as f32;
             fm[k] = dmin * mn as f32;
         });
+    } else if ty == 14 {
+        // Q6_K: ql[128] | qh[64] | scales[16] (i8) | d. 32-block `kb = h * 4 + k` = elements `h * 128 + k * 32 ..`: low nibble
+        // (k < 2) / high nibble (k >= 2) of ql row `(k & 1) * 32`, 2 high bits `2 * k` of qh. Value `q - 32` -> min 32 * scale.
+        let d = h2f(*(blk.add(208) as *const u16));
+        let qh = ld_u32_a2(blk.add(128 + (h * 32 + part * 4) as usize));
+        un!(k < 4 => {
+            let ql = ld_u32_a2(blk.add((h * 64 + (k as u32 & 1) * 32 + part * 4) as usize));
+            let lo = (ql >> (4 * (k as u32 >> 1))) & 0x0f0f_0f0f;
+            w4[k] = lo | (((qh >> (2 * k as u32)) & 0x0303_0303) << 4);
+            let sc = *(blk.add(192 + (h * 8 + k as u32 * 2 + (part >> 2)) as usize) as *const i8) as i32;
+            fs[k] = d * sc as f32;
+            fm[k] = 32.0 * d * sc as f32;
+        });
+    } else if ty == 8 {
+        // Q8_0 viewed as eight 34-byte blocks per 256: signed bytes, no min
+        un!(k < 4 => {
+            let bp = blk.add((h * 4 + k as u32) as usize * 34);
+            let d = h2f(*(bp as *const u16));
+            w4[k] = ld_u32_a2(bp.add(2 + (part * 4) as usize));
+            fs[k] = d;
+            fm[k] = 0.0;
+        });
     } else if ty == 42 {
         // Q2_0: four 64-element blocks (f16 d, qs[16]) per 256; value `(q - 1) * d`, q = 2-bit field `j % 4` of byte `j / 4`
         un!(k < 4 => {
@@ -2556,6 +2578,8 @@ unsafe fn dot_rows_grouped<const NR: usize>(
                 11 => 110,
                 12 => 144,
                 13 => 176,
+                14 => 210,
+                8 => 272,
                 _ => 72,
             };
             let (a, bb, c) = wdec(ty[r], rows[r].add(b as usize * rb), h, part);

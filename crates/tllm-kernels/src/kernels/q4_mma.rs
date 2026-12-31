@@ -31,6 +31,8 @@ fn sb_bytes(ty: u32) -> usize {
         11 => 110,
         12 => 144,
         13 => 176,
+        14 => 210,
+        8 => 272,
         _ => 72,
     }
 }
@@ -286,4 +288,74 @@ pub unsafe extern "ptx-kernel" fn q4_moe_down_mma16_f32(
     ty: u32,
 ) {
     down_mma::<2>(po, ma, perm, tiles, meta, dptrs, n_in, h, ty)
+}
+
+/// 32 tokens per tile (`tiles` cut with `nt = 32`).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q4_moe_upq_mma32_f32(
+    ma: *mut u8,
+    xa: *const u8,
+    perm: *const u32,
+    tiles: *const u32,
+    meta: *const u32,
+    gptrs: *const u64,
+    uptrs: *const u64,
+    n_in: u32,
+    n_ff: u32,
+    top_k: u32,
+    tyg: u32,
+    tyu: u32,
+) {
+    upq_mma::<4>(ma, xa, perm, tiles, meta, gptrs, uptrs, n_in, n_ff, top_k, tyg, tyu)
+}
+
+/// 64 tokens per tile (`tiles` cut with `nt = 64`; the epilogue stages 64 x 32 results in the 8 KiB shared buffer).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q4_moe_upq_mma64_f32(
+    ma: *mut u8,
+    xa: *const u8,
+    perm: *const u32,
+    tiles: *const u32,
+    meta: *const u32,
+    gptrs: *const u64,
+    uptrs: *const u64,
+    n_in: u32,
+    n_ff: u32,
+    top_k: u32,
+    tyg: u32,
+    tyu: u32,
+) {
+    upq_mma::<8>(ma, xa, perm, tiles, meta, gptrs, uptrs, n_in, n_ff, top_k, tyg, tyu)
+}
+
+/// 32 tokens per tile.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q4_moe_down_mma32_f32(
+    po: *mut f32,
+    ma: *const u8,
+    perm: *const u32,
+    tiles: *const u32,
+    meta: *const u32,
+    dptrs: *const u64,
+    n_in: u32,
+    h: u32,
+    ty: u32,
+) {
+    down_mma::<4>(po, ma, perm, tiles, meta, dptrs, n_in, h, ty)
+}
+
+/// 64 tokens per tile.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q4_moe_down_mma64_f32(
+    po: *mut f32,
+    ma: *const u8,
+    perm: *const u32,
+    tiles: *const u32,
+    meta: *const u32,
+    dptrs: *const u64,
+    n_in: u32,
+    h: u32,
+    ty: u32,
+) {
+    down_mma::<8>(po, ma, perm, tiles, meta, dptrs, n_in, h, ty)
 }
