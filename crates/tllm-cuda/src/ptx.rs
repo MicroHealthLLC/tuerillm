@@ -474,7 +474,7 @@ pub struct Kernels {
 }
 
 /// Native `dp4a` decode-GEMV types (`tllm-kernels` `mmvq.rs`): (type, entry-name stem, block elements `QK`).
-const MMVQ_TYPES: [(tllm_gguf::GgmlType, &str, u32); 18] = {
+const MMVQ_TYPES: [(tllm_gguf::GgmlType, &str, u32); 24] = {
     use tllm_gguf::GgmlType::*;
     [
         (Q4_1, "q4_1", 32),
@@ -495,12 +495,27 @@ const MMVQ_TYPES: [(tllm_gguf::GgmlType, &str, u32); 18] = {
         (IQ1M, "iq1_m", 256),
         (Q1_0, "q1_0", 128),
         (Q2_0, "q2_0", 64),
+        (Q4_0, "q4_0", 32),
+        (Q5_0, "q5_0", 32),
+        (Q8_0, "q8_0", 32),
+        (Q4K, "q4_k", 256),
+        (Q5K, "q5_k", 256),
+        (Q6K, "q6_k", 256),
     ]
 };
+
+/// First `MMVQ_TYPES` entry that already had a dedicated tuned kernel before the `mmvq` port.
+const MMVQ_LEGACY_FROM: usize = 18;
+
+/// Block width (elements) of `ty` when it has a native `mmvq` decode kernel.
+pub fn mmvq_block_elems(ty: tllm_gguf::GgmlType) -> Option<u32> {
+    MMVQ_TYPES.iter().find(|(t, _, _)| *t == ty).map(|(_, _, qk)| *qk)
+}
 
 /// Resolved `mmvq_<type>_m{1,2,4,8}` / `mmvq_ids_<type>` entry points.
 struct MmvqFns {
     dense: Vec<[CudaFunction; 4]>,
+    #[allow(dead_code)]
     ids: Vec<CudaFunction>,
     fp8: Option<CudaFunction>,
 }
@@ -2739,6 +2754,11 @@ impl Kernels {
     fn mmvq_index(&self, ty: tllm_gguf::GgmlType, n_in: u32) -> Option<usize> {
         self.mmvq.as_ref()?;
         let i = MMVQ_TYPES.iter().position(|(t, _, _)| *t == ty)?;
+        // Entries >= `MMVQ_LEGACY_FROM` have older tuned kernels; `TLLM_MMVQ_LEGACY=1` routes them here instead.
+        static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if i >= MMVQ_LEGACY_FROM && !*LEGACY.get_or_init(|| std::env::var("TLLM_MMVQ_LEGACY").is_ok_and(|v| v == "1")) {
+            return None;
+        }
         n_in.is_multiple_of(MMVQ_TYPES[i].2).then_some(i)
     }
 
