@@ -1787,18 +1787,69 @@ pub(crate) enum IqKind {
 
 /// Append a `const NAME = array<u32, N>(...)` WGSL table built from a Rust `u32` table.
 pub(crate) fn wgsl_u32_table(dst: &mut String, name: &str, table: &[u32]) {
-    dst.push_str(&format!("const {name} = array<u32, {}>(\n", table.len()));
+    // Module-scope `const` arrays indexed dynamically are materialised per invocation by naga (local memory;
+    // 7 GB/s for the 8 KiB IQ2_S grid). The table lives in workgroup memory instead and is filled once per
+    // workgroup by `<name>_init`, which [`inject_table_init`] calls at the top of `main`.
+    let n = table.len();
+    dst.push_str(&format!("const {name}_c = array<u32, {n}>(\n"));
     for (i, &v) in table.iter().enumerate() {
         if i % 8 == 0 {
             dst.push_str("    ");
         }
         dst.push_str(&format!("0x{v:08x}u"));
-        if i + 1 < table.len() {
+        if i + 1 < n {
             dst.push_str(if i % 8 == 7 { ",\n" } else { ", " });
         } else {
             dst.push_str("\n);\n");
         }
     }
+    dst.push_str(&format!(
+        "var<workgroup> {name}: array<u32, {n}>;\nfn {name}_init(tid: u32, nt: u32) {{\n    for (var i: u32 = tid; i < {n}u; i = i + nt) {{\n        {name}[i] = {name}_c[i];\n    }}\n}}\n"
+    ));
+}
+
+/// Insert the `<table>_init` calls + one `workgroupBarrier()` at the top of `fn main` for every table emitted by
+/// [`wgsl_u32_table`] (no-op for sources without tables). The thread id comes from whichever local-invocation builtin
+/// the entry point already declares.
+pub(crate) fn inject_table_init(src: String) -> String {
+    let names: Vec<String> = src
+        .match_indices("_init(tid: u32, nt: u32)")
+        .filter_map(|(i, _)| {
+            let head = &src[..i];
+            let start = head.rfind("fn ")? + 3;
+            Some(head[start..].to_string())
+        })
+        .collect();
+    if names.is_empty() {
+        return src;
+    }
+    let Some(m) = src.find("fn main(") else { return src };
+    let Some(open) = src[m..].find(") {").map(|i| i + m + 3) else { return src };
+    let sig = &src[m..open];
+    let wg_128 = src[..m].rfind("@compute").is_some_and(|c| src[c..m].contains("workgroup_size(16, 8"));
+    let name_of = |builtin: &str| -> Option<String> {
+        let i = sig.find(builtin)?;
+        let rest = &sig[i + builtin.len()..];
+        let rest = rest.trim_start_matches(')').trim_start();
+        Some(rest.split(':').next()?.trim().to_string())
+    };
+    let (tid, nt) = if let Some(n) = name_of("local_invocation_index") {
+        (n, if wg_128 { 128 } else { 64 })
+    } else if let Some(n) = name_of("local_invocation_id") {
+        if wg_128 {
+            (format!("({n}.y * 16u + {n}.x)"), 128)
+        } else {
+            (format!("{n}.x"), 64)
+        }
+    } else {
+        return src;
+    };
+    let mut ins = String::new();
+    for n in names {
+        ins.push_str(&format!("\n    {n}_init({tid}, {nt}u);"));
+    }
+    ins.push_str("\n    workgroupBarrier();");
+    format!("{}{}{}", &src[..open], ins, &src[open..])
 }
 
 const IQ_COMMON_WGSL: &str = r#"
@@ -1877,14 +1928,18 @@ fn iq1_part(idx: u32, neg: bool, xi: u32) -> vec4<f32> {
 "#;
 
 const IQ_IQ4_WGSL: &str = r#"
-const kvalues_iq4nl = array<i32, 16>(-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+fn kvq(n: u32) -> f32 {
+    let hi = (n & 8u) != 0u;
+    let w = select(select(0xbfad9881u, 0xf6eaddcfu, (n & 4u) != 0u), select(0x26190d01u, 0x71594535u, (n & 4u) != 0u), hi);
+    return f32(bitcast<i32>(w << (24u - (n & 3u) * 8u)) >> 24u);
+}
 
 fn kv4(word: u32, sh: u32) -> vec4<f32> {
     return vec4<f32>(
-        f32(kvalues_iq4nl[(word >> sh) & 15u]),
-        f32(kvalues_iq4nl[(word >> (sh + 8u)) & 15u]),
-        f32(kvalues_iq4nl[(word >> (sh + 16u)) & 15u]),
-        f32(kvalues_iq4nl[(word >> (sh + 24u)) & 15u]),
+        kvq((word >> sh) & 15u),
+        kvq((word >> (sh + 8u)) & 15u),
+        kvq((word >> (sh + 16u)) & 15u),
+        kvq((word >> (sh + 24u)) & 15u),
     );
 }
 
@@ -2065,7 +2120,7 @@ impl IqKind {
         }
     }
 
-    fn tables(self, dst: &mut String) {
+    pub(crate) fn tables(self, dst: &mut String) {
         use tllm_core::iq_grids as g;
         match self {
             IqKind::Iq2Xxs => wgsl_u32_table(dst, "iq2xxs_grid", &g::IQ2XXS_GRID),
@@ -2101,6 +2156,10 @@ pub(crate) fn iq_kernel_sg_wgsl(kind: IqKind, moe: bool) -> String {
 }
 
 fn iq_kernel_wgsl_mode(kind: IqKind, moe: bool, subgroup: bool) -> String {
+    inject_table_init(iq_kernel_wgsl_mode_raw(kind, moe, subgroup))
+}
+
+fn iq_kernel_wgsl_mode_raw(kind: IqKind, moe: bool, subgroup: bool) -> String {
     let (block_bytes, block_w, items, body) = kind.spec();
     let o_unit = if subgroup { crate::kquant_shaders::SG_OUT_PER_WG } else { 1 };
     let mut s = String::with_capacity(16 * 1024);
@@ -2339,7 +2398,9 @@ pub fn matvec_iq1_m_wgsl() -> String {
 /// (the kernels read whole blocks, so a misaligned row would read out of bounds / the wrong data).
 /// Use this where tensors are uploaded so misaligned tensors fall back to the CPU.
 pub fn has_wgsl_matvec_for(ty: tllm_gguf::GgmlType, n_in: usize) -> bool {
-    has_wgsl_matvec(ty) && (n_in as u64).is_multiple_of(ty.block().0)
+    // FP8 is 1 weight / block on disk but the kernels walk 32-weight (32-byte) groups.
+    let be = if ty == tllm_gguf::GgmlType::FP8E4M3 { 32 } else { ty.block().0 };
+    has_wgsl_matvec(ty) && (n_in as u64).is_multiple_of(be)
 }
 
 /// Minimum activation rows to switch from matvec to the tiled shared-memory prefill GEMM.
@@ -3464,6 +3525,16 @@ pub(crate) struct PrefillAttnParams {
     pub(crate) softcap: f32,
 }
 
+/// Types served by the generated kernels beyond the hand-listed set (kept in a table so adding a type
+/// is one line): `Q8_K`, ternary `TQ1_0` / `TQ2_0`, `Q1_0` and OCP `FP8` (E4M3).
+pub(crate) const XQ_TYPES: [tllm_gguf::GgmlType; 5] = [
+    tllm_gguf::GgmlType::Q8K,
+    tllm_gguf::GgmlType::TQ1_0,
+    tllm_gguf::GgmlType::TQ2_0,
+    tllm_gguf::GgmlType::Q1_0,
+    tllm_gguf::GgmlType::FP8E4M3,
+];
+
 /// Subgroup-reduction decode matvec pipelines (see [`crate::kquant_shaders`]).
 pub(crate) struct SubgroupMatvecPipelines {
     pub(crate) q2_k: wgpu::ComputePipeline,
@@ -3530,6 +3601,13 @@ pub struct WgpuComputePipelines {
     pub(crate) matvec_iq1_m: wgpu::ComputePipeline,
     pub(crate) matvec_mxfp4: wgpu::ComputePipeline,
     pub(crate) matvec_nvfp4: wgpu::ComputePipeline,
+    /// Decode matvec for the extra generated types in [`XQ_TYPES`] (subgroup flavour when the
+    /// device has `SUBGROUP`, tree otherwise; only the active flavour is compiled).
+    pub(crate) xq: Vec<(tllm_gguf::GgmlType, wgpu::ComputePipeline)>,
+    /// Device handle for the lazily compiled generated GEMMs ([`crate::gemm_shaders`]).
+    device: wgpu::Device,
+    /// Lazily compiled tiled GEMMs for [`crate::gemm_shaders::GEMM_TYPES`] (compiled on first prefill).
+    gemm_x: Vec<(tllm_gguf::GgmlType, std::sync::OnceLock<wgpu::ComputePipeline>)>,
     pub(crate) gemm_nvfp4: wgpu::ComputePipeline,
     pub(crate) gemm_q4_k: wgpu::ComputePipeline,
     pub(crate) gemm_q5_k: wgpu::ComputePipeline,
@@ -3676,6 +3754,14 @@ impl WgpuComputePipelines {
                 &matvec_wgsl(QKind::NVFP4, Layout::Dense, Reduce::Tree),
                 &layout_ro_ro_rw,
             ),
+            xq: XQ_TYPES
+                .iter()
+                .map(|&t| {
+                    let k = QKind::from_ggml(t, 1 << 12).expect("XQ type has a generated kernel");
+                    let red = if use_subgroups { Reduce::Subgroup } else { Reduce::Tree };
+                    (t, make("matvec_xq", &matvec_wgsl(k, Layout::Dense, red), &layout_ro_ro_rw))
+                })
+                .collect(),
             gemm_nvfp4: make("gemm_nvfp4", &gemm_wgsl(QKind::NVFP4, GEMM_Q6_K_WGSL), &layout_ro_ro_rw),
             gemm_q4_k: make("gemm_q4_k", GEMM_Q4_K_WGSL, &layout_ro_ro_rw),
             gemm_q5_k: make("gemm_q5_k", GEMM_Q5_K_WGSL, &layout_ro_ro_rw),
@@ -3727,7 +3813,35 @@ impl WgpuComputePipelines {
             layout_rw_ro_ro,
             layout_ro3_rw,
             max_workgroups_per_dim,
+            device: device.clone(),
+            gemm_x: crate::gemm_shaders::GEMM_TYPES.iter().map(|&t| (t, std::sync::OnceLock::new())).collect(),
         }
+    }
+
+    /// Generated tiled GEMM for `ty` (see [`crate::gemm_shaders`]), compiled on first use.
+    pub(crate) fn gemm_x_pipeline(&self, ty: tllm_gguf::GgmlType) -> Option<&wgpu::ComputePipeline> {
+        let (_, cell) = self.gemm_x.iter().find(|(t, _)| *t == ty)?;
+        Some(cell.get_or_init(|| {
+            let label = "gemm_x";
+            let src = crate::gemm_shaders::gemm_wgsl_for(ty);
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, &src).into_owned().into()),
+            });
+            let pl_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[&self.layout_ro_ro_rw],
+                push_constant_ranges: &[],
+            });
+            self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pl_layout),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3824,6 +3938,9 @@ impl WgpuComputePipelines {
                 return Some((p, 4));
             }
         }
+        if let Some((_, p)) = self.xq.iter().find(|(t, _)| *t == ty) {
+            return Some((p, 4));
+        }
         let p = match ty {
             T::F32 => &self.matvec_f32,
             T::F16 => &self.matvec_f16,
@@ -3910,6 +4027,11 @@ impl WgpuComputePipelines {
                     | T::IQ4NL
                     | T::IQ4XS
                     | T::NVFP4
+                    | T::Q8K
+                    | T::TQ1_0
+                    | T::TQ2_0
+                    | T::Q1_0
+                    | T::FP8E4M3
             ) || (matches!(ty, T::BF16 | T::F16 | T::F32) && n_in.is_multiple_of(32)))
         {
             crate::kquant_shaders::SG_OUT_PER_WG
@@ -3933,7 +4055,14 @@ impl WgpuComputePipelines {
             T::F16 if n_in.is_multiple_of(32) => Some(&self.gemm_f16),
             T::BF16 if n_in.is_multiple_of(32) => Some(&self.gemm_bf16),
             T::F32 if n_in.is_multiple_of(32) => Some(&self.gemm_f32),
-            _ => None,
+            _ => {
+                let be = crate::gemm_shaders::gemm_block_elems(ty)?;
+                if n_in.is_multiple_of(be) && n_in.is_multiple_of(32) {
+                    self.gemm_x_pipeline(ty)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -4444,6 +4573,11 @@ pub fn has_wgsl_matvec(ty: tllm_gguf::GgmlType) -> bool {
             | tllm_gguf::GgmlType::IQ4XS
             | tllm_gguf::GgmlType::MXFP4
             | tllm_gguf::GgmlType::NVFP4
+            | tllm_gguf::GgmlType::Q8K
+            | tllm_gguf::GgmlType::TQ1_0
+            | tllm_gguf::GgmlType::TQ2_0
+            | tllm_gguf::GgmlType::Q1_0
+            | tllm_gguf::GgmlType::FP8E4M3
     )
 }
 
@@ -4526,7 +4660,7 @@ mod tests {
         {
             assert!(has_wgsl_matvec(ty), "expected WGSL kernel support for {ty:?}");
         }
-        assert!(!has_wgsl_matvec(GgmlType::TQ1_0));
+        assert!(has_wgsl_matvec(GgmlType::TQ1_0) && !has_wgsl_matvec(GgmlType::Q8_1));
     }
 
     #[test]
@@ -5126,7 +5260,7 @@ pub(crate) mod iq_test_util {
     ];
 
     /// K-quant / Q8_0 / BF16 / F16 types with generated decode matvec / `MUL_MAT_ID` kernels.
-    pub(crate) const KQUANT_TYPES: [GgmlType; 17] = [
+    pub(crate) const KQUANT_TYPES: [GgmlType; 30] = [
         GgmlType::Q2_0,
         GgmlType::Q4_0,
         GgmlType::Q4_1,
@@ -5144,6 +5278,19 @@ pub(crate) mod iq_test_util {
         GgmlType::F16,
         GgmlType::F32,
         GgmlType::NVFP4,
+        GgmlType::Q8K,
+        GgmlType::TQ1_0,
+        GgmlType::TQ2_0,
+        GgmlType::Q1_0,
+        GgmlType::FP8E4M3,
+        GgmlType::IQ2XXS,
+        GgmlType::IQ2XS,
+        GgmlType::IQ2S,
+        GgmlType::IQ3XXS,
+        GgmlType::IQ1S,
+        GgmlType::IQ1M,
+        GgmlType::IQ4NL,
+        GgmlType::IQ4XS,
     ];
 
     /// `bytes` placed `prefix` bytes into a larger buffer (garbage before and after), as a [`WeightView`]: the
@@ -5179,7 +5326,14 @@ pub(crate) mod iq_test_util {
             (e as usize, b as usize)
         };
         let mut out = Vec::new();
+        let bw = if ty == GgmlType::FP8E4M3 { 1 } else { bw };
         for _ in 0..n_in / bw {
+            if ty == GgmlType::FP8E4M3 {
+                // E4M3FN: avoid the NaN encodings (0x7f / 0xff); sign + exp + mantissa otherwise random.
+                let b = rnd_byte(seed);
+                out.push(if b & 0x7f == 0x7f { b & 0xfe } else { b });
+                continue;
+            }
             if ty == GgmlType::BF16 {
                 out.extend_from_slice(&half::bf16::from_f32(rnd(seed)).to_le_bytes());
                 continue;
@@ -5208,6 +5362,9 @@ pub(crate) mod iq_test_util {
                     blk[82..84].copy_from_slice(&f16::from_f32(0.01 * (1.0 + rnd(seed).abs())).to_le_bytes());
                 }
                 GgmlType::Q3K => blk[108..110].copy_from_slice(&scale.to_le_bytes()),
+                GgmlType::Q8K => blk[0..4].copy_from_slice(&scale.to_f32().to_le_bytes()),
+                GgmlType::TQ1_0 => blk[52..54].copy_from_slice(&scale.to_le_bytes()),
+                GgmlType::TQ2_0 => blk[64..66].copy_from_slice(&scale.to_le_bytes()),
                 GgmlType::Q4K | GgmlType::Q5K => {
                     blk[0..2].copy_from_slice(&scale.to_le_bytes());
                     blk[2..4].copy_from_slice(&f16::from_f32(0.01 * (1.0 + rnd(seed).abs())).to_le_bytes());
@@ -5357,6 +5514,61 @@ mod iq_gpu_tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Desktop (GPU-only) coverage contract: every GGUF type of 8 bits and below (plus MXFP4 / NVFP4 / FP8) has a
+    /// decode matvec, a prefill GEMM, a grouped `MUL_MAT_ID` kernel and passes the resident-graph alignment gate,
+    /// in both the tree and the subgroup flavour. A type missing here would push a model off the GPU graph.
+    #[test]
+    fn every_desktop_quant_has_matvec_gemm_and_mul_mat_id() {
+        let Some((device, _queue)) = test_device() else {
+            return;
+        };
+        let has_sg = device.features().contains(wgpu::Features::SUBGROUP);
+        let in_scope = [
+            GgmlType::Q8_0,
+            GgmlType::Q8K,
+            GgmlType::Q6K,
+            GgmlType::Q5K,
+            GgmlType::Q5_0,
+            GgmlType::Q5_1,
+            GgmlType::Q4K,
+            GgmlType::Q4_0,
+            GgmlType::Q4_1,
+            GgmlType::IQ4XS,
+            GgmlType::IQ4NL,
+            GgmlType::Q3K,
+            GgmlType::IQ3S,
+            GgmlType::IQ3XXS,
+            GgmlType::Q2K,
+            GgmlType::IQ2S,
+            GgmlType::IQ2XS,
+            GgmlType::IQ2XXS,
+            GgmlType::IQ1S,
+            GgmlType::IQ1M,
+            GgmlType::TQ1_0,
+            GgmlType::TQ2_0,
+            GgmlType::Q1_0,
+            GgmlType::Q2_0,
+            GgmlType::MXFP4,
+            GgmlType::NVFP4,
+            GgmlType::FP8E4M3,
+        ];
+        for use_sg in [false, true] {
+            if use_sg && !has_sg {
+                continue;
+            }
+            let pl = WgpuComputePipelines::compile_with(&device, use_sg);
+            for ty in in_scope {
+                let n_in = 768;
+                assert!(has_wgsl_matvec_for(ty, n_in), "{ty:?}: matvec gate");
+                assert!(crate::gpu_decode::check_kquant_align(ty, n_in), "{ty:?}: resident-graph align gate");
+                assert!(pl.matvec_pipeline_for(ty, n_in).is_some(), "{ty:?} sg={use_sg}: matvec pipeline");
+                assert!(pl.gemm_pipeline(ty, n_in).is_some(), "{ty:?} sg={use_sg}: GEMM pipeline");
+                assert!(crate::moe_shaders::has_wgsl_mul_mat_id(ty), "{ty:?}: mul_mat_id gate");
+                assert!(pl.moe.mul_mat_id_pipeline_for(ty, n_in).is_some(), "{ty:?} sg={use_sg}: mul_mat_id pipeline");
             }
         }
     }
