@@ -540,7 +540,16 @@ impl CpuGgufBackend {
             off += n;
         }
         cache.len = len;
+        cache.recurrent_gpu_ahead = false;
         cache.save_snapshot(len, self.max_recurrent_snapshots);
+    }
+
+    /// A plain GPU decode step advanced the sequence to `len` without a host recurrent-state readback.
+    pub(crate) fn ink_advance_gpu_only(&mut self, seq: SeqId, len: usize) {
+        if let Some(cache) = self.kv_caches.get_mut(&seq) {
+            cache.len = len;
+            cache.recurrent_gpu_ahead = true;
+        }
     }
 }
 

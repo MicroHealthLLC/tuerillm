@@ -1190,6 +1190,9 @@ struct SeqState {
     /// Bounded history of `(pos, recurrent_state_snapshot)` for exact rollback.
     snapshots: Vec<(usize, Vec<Option<LayerRecurrentState>>)>,
     len: usize,
+    /// `recurrent` is behind the GPU's copy (plain GPU decode steps do not read the recurrent state back; the GPU
+    /// keeps its own snapshot ring for rollback). Cleared by the next host commit.
+    recurrent_gpu_ahead: bool,
 }
 
 impl SeqState {
@@ -1200,6 +1203,7 @@ impl SeqState {
             recurrent: initial_recurrent.to_vec(),
             snapshots: Vec::new(),
             len: 0,
+            recurrent_gpu_ahead: false,
         }
     }
 
@@ -1228,6 +1232,10 @@ impl SeqState {
             } else if let Some(pos_idx) = self.snapshots.iter().rposition(|(pos, _)| *pos == new_len) {
                 self.recurrent = self.snapshots[pos_idx].1.clone();
                 self.snapshots.truncate(pos_idx + 1);
+            } else if self.recurrent_gpu_ahead {
+                // The GPU restores this position from its own snapshot ring; the host copy is not used.
+                self.recurrent = initial_recurrent.to_vec();
+                self.snapshots.retain(|(pos, _)| *pos < new_len);
             } else {
                 tracing::warn!(
                     new_len,
