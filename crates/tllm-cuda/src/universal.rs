@@ -682,7 +682,13 @@ impl UniversalBackend {
         } else if opts.kv_bytes_budget > 0 {
             ((opts.kv_bytes_budget as usize) / bytes_per_block_all_layers).clamp(64, 65536)
         } else {
-            ((opts.max_context / block_size + 1) * 16).clamp(64, 32768)
+            // No planner budget (HF safetensors path): at most 16 full-context sequences, and never more than
+            // ~60% of the VRAM left after the weights (prefill/decode scratch and graphs need the rest).
+            let want = ((opts.max_context / block_size + 1) * 16).clamp(64, 32768);
+            match cudarc::driver::result::mem_get_info() {
+                Ok((free, _total)) => want.min(((free as f64 * 0.6) as usize / bytes_per_block_all_layers).max(64)),
+                Err(_) => want,
+            }
         };
         let kv_dims = if cfg.kind == ModelKind::Embedding { vec![] } else { vec![kv_dim; cfg.n_layers] };
         let kv_pool = PagedKvPool::allocate(&s, num_blocks, block_size, kv_dims, kv_dtype)?;
