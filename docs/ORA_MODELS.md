@@ -282,3 +282,52 @@ Measured with `examples/mtp_bench` (256 tokens, greedy, creative prompt, RTX 409
 | Ora 3.5bpw | 89.1 | 52.5 | 45.8% | 42.0 | 35.8% |
 
 Drafting is cheap (about 3.5 ms per round, one extra MoE layer), but verification is sequential m=1 graphs (the DeltaNet state cannot be advanced for several tokens at once), so a round costs k+1 plain steps and yields only about 2.3 tokens: always a net loss. It cannot win until verification is batched with per-token recurrent-state checkpoints; llama.cpp loses on the same file for the same reason. A standard Qwen4 Q4_K_M GGUF was not available on the test machines (only the GSQ-RCO Q3_K files), so it was not measured; the Ora result already rules out a default. Side fix found on the way: the batched-decode MoE shader for Q4_K expert banks referenced the vec4 weight binding (`w4`) that the kernel does not declare; it now uses the u32 item source.
+
+# Ora GGUF census (server / `tllm-cuda`)
+
+Generated with `python3 -I scripts/gguf_census.py <url-or-path>` (HTTP range reads of the GGUF header only).
+
+## Muse-Glimmer-1.5-30B-Ora (arch `muse-glimmer`, 52 layers, hidden 6656, ffn 19968, 32 heads / 2 KV, dense)
+
+| file | attention | FFN (MB per type) | embed / lm_head |
+|---|---|---|---|
+| 2.5bpw (8865 MB) | IQ3_S IQ2_XXS IQ2_XS IQ3_XXS IQ1_M IQ2_S IQ4_XS Q5_K Q4_K | IQ3_S 1485, IQ2_XXS 1473, IQ2_S 1107, IQ3_XXS 967, IQ2_XS 730, IQ1_M 669 | IQ3_XXS / IQ3_XXS |
+| 3.1bpw (10727 MB) | IQ3_XXS IQ4_XS IQ2_S IQ3_S Q5_K Q4_K Q6_K | IQ3_S 4797, IQ2_XS 1191, IQ2_S 596, IQ2_XXS 514, IQ4_XS 424, IQ3_XXS 305 | IQ3_XXS / IQ3_S |
+
+`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`: arch `dflash`, 5 blocks, block_size 16, selector rank 256 / top-k 16,
+taps [2,14,26,38,50]; Q4_K 1.87 GB.
+
+## Qwen4-35B-A3B-Ora (arch `qwen4exp`, split in 2 files; file 2 = IQ4_NL n-gram table `per_layer_token_embd.weight` [128,160003584], 11520 MB, host RAM)
+
+| file | experts (MB) | attention | embed / lm_head | shared expert | MTP |
+|---|---|---|---|---|---|
+| 2.6bpw (11858 MB) | IQ2_S 3869, IQ2_XS 3492, IQ2_XXS 2076, Q4_K 453 | IQ4_XS Q8_0 Q5_K IQ3_S Q4_K Q6_K | Q4_K / Q5_K | IQ4_XS IQ3_S | Q4_K `blk.40.nextn.*` |
+| 3.5bpw (15476 MB) | IQ3_S 5190, IQ2_S 3267, IQ3_XXS 3186, IQ2_XS 466, Q4_K 453 | Q5_K IQ4_XS Q8_0 Q6_K Q4_K | BF16 (host) / Q6_K | Q5_K Q6_K IQ4_XS | Q4_K `blk.40.nextn.*` |
+
+## Inkling-2-Mini-Ora (arch `inkling2_loop`, 24 layers, 128 experts / 8 used)
+
+| file | experts | attention | embed / lm_head |
+|---|---|---|---|
+| 2.4bpw (~5.4 GB) | IQ2_XXS 3153 MB, IQ2_XS 589 MB, IQ1_S 398 MB | Q8_0 383 MB, Q6_K 100, Q5_K 51, Q4_K 37, IQ3_XXS 8 | IQ4_XS / IQ4_XS |
+| 2.6bpw | IQ2_XXS 3153 MB, IQ2_S 653 MB, IQ1_M 446 MB | same | IQ4_XS / IQ4_XS |
+
+Plus small NVFP4 and ggml-type-42 (Q2_0) tensors. `dspark-Inkling-2-Mini-Q8_0.gguf`: arch `dflash`, 3 blocks, block_size 8, Q8_0, 392 MB.
+
+## Native kernels used (one per type, in `tllm-kernels`)
+
+* decode GEMV: `mmvq_<type>_m{1,2,4,8}`, `mmvq_ids_<type>` (`kernels/mmvq.rs`); decode-once multi-column
+  `mmvqm_<type>_m{2,4,8,16}` (`kernels/mmvq_mc.rs`); tensor-core `mmq_<type>_nt{1,2,4,8}` for m = 17..64 (`kernels/mmq_iq.rs`,
+  `TLLM_MMQ_MIN`, `TLLM_MMQ_IQ=0` to disable).
+* prefill: IQ -> Q8_0 scratch (`dequant_iq_q8_0_f32`) + W8A8 GEMM, or IQ -> bf16 (`dequant_iq_bf16_f32`) + `gemm_pipe`.
+* Glimmer (`TLLM_GLIMMER_TP=1` forces one GPU): fused norm+quant gating accepts native IQ weights for m <= 16.
+
+## Round-2 findings (A5000, Glimmer 3.1bpw shapes, `mmvq_bench`, `BENCH_RESERVE=1` enables the IQ->Q8_0 W8A8 path)
+
+Weight-byte throughput in GB/s of the dense verify/batch kernels, IQ3_S ffn gate/up 6656->19968 (A5000 DRAM peak 768):
+m1 487, m2 376, m4 252, m8 139, m12 71, m16 53 (multi-column `mmvqm`), m24 63, m32 57, m64 17 (`mmq`). The IQ
+decode is ALU bound (grid lookups + sign expansion per weight, repeated per column group), so the A5000 (64 SMs at
+1.7 GHz vs 114 at 2.5 GHz on the 4090D) is about 2.5x slower than the 4090D at verify sizes while only 1.3x slower
+at m = 1: this is why the verify step is 51 ms against 20 ms. The IQ->Q8_0 requant + W8A8 route is not a fix:
+the requant of one 57 MB matrix costs about 2 ms, so it tops out at 27 GB/s equivalent for any m. Needed: a
+llama.cpp-style `mmq` (decode a weight tile to int8 once into shared memory and feed `mma.s8`), the current
+`mmq_iq` reaches only ~5 TOPS. Note: `TLLM_MMQ_MIN` above 17 routes m > 16 into the m8 kernel and is not valid.

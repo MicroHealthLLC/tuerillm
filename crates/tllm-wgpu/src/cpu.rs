@@ -18,6 +18,7 @@ use tllm_gguf::{GgmlType, Gguf};
 
 mod decode_api;
 mod deepseek41;
+pub mod deepseek41_synth;
 #[cfg(test)]
 pub(crate) mod deepseek41_test;
 mod dory2;
@@ -45,8 +46,10 @@ mod qwen4;
 pub(crate) mod qwen4_test;
 pub(crate) use decode_api::{DecodeDesc, DecodeFfn, DecodeLayer, DecodeMixer};
 pub(crate) use deepseek41::{ds_rope_freqs, DsDesc};
-pub(crate) use dory2::Dory2Model;
 #[doc(hidden)]
+pub use deepseek41_synth::build_synthetic_deepseek41_gguf;
+pub(crate) use dory2::Dory2Model;
+pub(crate) use gemma4::{G4PleDesc, Gemma4Desc};
 pub use inkling2::{build_synthetic_inkling2_loop_gguf, build_synthetic_inkling2_nvfp4_gguf};
 pub(crate) use inkling2::{InkDesc, InkLayerDesc, InkLoopDesc, InkWRef};
 pub(crate) use ling::{LingDesc, LingFfnDesc, LingMixDesc, LingQDesc};
@@ -794,6 +797,8 @@ struct HostExpertBank {
     expert_bytes: usize,
     /// Optional RAM-cached experts keyed by expert index.
     ram_experts: HashMap<usize, Vec<u8>>,
+    /// Experts `start..end` the plan keeps in RAM that are not copied yet ([`CpuGgufBackend::fill_ram_experts`]).
+    ram_pending: Option<(usize, usize)>,
     /// Per-expert output multipliers (`.scale` tensor), applied to every CPU result.
     scales: Option<Vec<f32>>,
 }
@@ -816,20 +821,26 @@ pub(crate) fn expert_scales(g: &Gguf, name: &str, n_experts: usize) -> Result<Op
 
 impl HostExpertBank {
     fn load(g: &Gguf, name: &str, bank_id: usize, vram_exps: usize, ram_exps: usize) -> Result<Self> {
+        Self::load_opt(g, name, bank_id, vram_exps, ram_exps, false)
+    }
+
+    /// `defer_ram`: leave the RAM-tier experts to [`Self::fill_ram`] (the GPU graph never reads them).
+    fn load_opt(
+        g: &Gguf,
+        name: &str,
+        bank_id: usize,
+        vram_exps: usize,
+        ram_exps: usize,
+        defer_ram: bool,
+    ) -> Result<Self> {
         let t = g.tensor(name).with_context(|| format!("missing expert tensor {name}"))?;
         let n_in = *t.dims.first().context("0-d expert")? as usize;
         let n_out = *t.dims.get(1).context("1-d expert")? as usize;
         let n_experts = t.dims.get(2).copied().unwrap_or(1) as usize;
         let row_bytes = t.ty.bytes_for(n_in as u64);
         let expert_bytes = row_bytes * n_out;
-        let full = g.tensor_bytes(t)?;
-        let mut ram_experts = HashMap::new();
         let ram_end = (vram_exps + ram_exps).min(n_experts);
-        for e in vram_exps..ram_end {
-            let s = e * expert_bytes;
-            ram_experts.insert(e, full[s..s + expert_bytes].to_vec());
-        }
-        Ok(Self {
+        let mut bank = Self {
             bank_id,
             name: name.to_string(),
             ty: t.ty,
@@ -838,9 +849,25 @@ impl HostExpertBank {
             n_experts,
             row_bytes,
             expert_bytes,
-            ram_experts,
+            ram_experts: HashMap::new(),
+            ram_pending: (vram_exps < ram_end).then_some((vram_exps, ram_end)),
             scales: expert_scales(g, name, n_experts)?,
-        })
+        };
+        if !defer_ram {
+            bank.fill_ram(g)?;
+        }
+        Ok(bank)
+    }
+
+    /// Copy the planned RAM-tier experts out of the mapped file.
+    fn fill_ram(&mut self, g: &Gguf) -> Result<()> {
+        let Some((start, end)) = self.ram_pending.take() else { return Ok(()) };
+        let full = g.tensor_bytes(g.tensor(&self.name)?)?;
+        for e in start..end {
+            let s = e * self.expert_bytes;
+            self.ram_experts.insert(e, full[s..s + self.expert_bytes].to_vec());
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1354,6 +1381,29 @@ impl CpuGgufBackend {
     }
 
     pub(crate) fn from_parts(gguf: Arc<Gguf>, cfg: DesktopModelConfig, plan: TieredPlan) -> Result<Self> {
+        Self::from_parts_opts(gguf, cfg, plan, false)
+    }
+
+    /// [`Self::from_parts`] for the GPU path: the CPU-only RAM copies of the planned RAM-tier experts (tens of GB,
+    /// minutes of copying) are skipped. Call [`Self::fill_ram_experts`] if no GPU graph takes the model.
+    pub(crate) fn from_parts_gpu(gguf: Arc<Gguf>, cfg: DesktopModelConfig, plan: TieredPlan) -> Result<Self> {
+        Self::from_parts_opts(gguf, cfg, plan, true)
+    }
+
+    /// Copy the RAM-tier experts that [`Self::from_parts_gpu`] left out.
+    pub(crate) fn fill_ram_experts(&mut self) -> Result<()> {
+        let gguf = self.gguf.clone();
+        for l in &mut self.layers {
+            if let FfnProj::Moe { gate_exps, up_exps, down_exps, .. } = &mut l.ffn {
+                for b in gate_exps.iter_mut().chain([up_exps, down_exps]) {
+                    b.fill_ram(&gguf)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn from_parts_opts(gguf: Arc<Gguf>, cfg: DesktopModelConfig, plan: TieredPlan, defer_ram: bool) -> Result<Self> {
         cfg.ensure_supported()?;
         let token_embd = HostWeight::load(&gguf, "token_embd.weight", &plan)?;
         let pos_embd = gguf
@@ -1687,33 +1737,36 @@ impl CpuGgufBackend {
                 let gate_exps = if gguf.has_tensor(&gate_name) {
                     let bid = next_bank_id;
                     next_bank_id += 1;
-                    Some(HostExpertBank::load(
+                    Some(HostExpertBank::load_opt(
                         &gguf,
                         &gate_name,
                         bid,
                         plan.vram_experts_for(&gate_name, i),
                         plan.ram_experts_for(&gate_name, i),
+                        defer_ram,
                     )?)
                 } else {
                     None
                 };
                 let up_bid = next_bank_id;
                 next_bank_id += 1;
-                let up_exps = HostExpertBank::load(
+                let up_exps = HostExpertBank::load_opt(
                     &gguf,
                     &up_name,
                     up_bid,
                     plan.vram_experts_for(&up_name, i),
                     plan.ram_experts_for(&up_name, i),
+                    defer_ram,
                 )?;
                 let down_bid = next_bank_id;
                 next_bank_id += 1;
-                let down_exps = HostExpertBank::load(
+                let down_exps = HostExpertBank::load_opt(
                     &gguf,
                     &down_name,
                     down_bid,
                     plan.vram_experts_for(&down_name, i),
                     plan.ram_experts_for(&down_name, i),
+                    defer_ram,
                 )?;
                 let n_experts = up_exps.n_experts;
                 let shared = if gguf.has_tensor(&format!("{p}.ffn_up_shexp.weight")) {
@@ -3401,6 +3454,23 @@ fn route_experts_g(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// `from_parts_gpu` defers the CPU-only RAM-tier expert copies; `fill_ram` restores them (the no-GPU-graph and
+    /// failed-self-check path of `WgpuBackend::load`).
+    #[test]
+    fn deferred_ram_experts_are_filled_on_demand() {
+        let mut g = Gguf::new_in_memory(std::collections::HashMap::new());
+        let data: Vec<u8> = (0..4 * 2 * 4 * 4).map(|i| i as u8).collect(); // 4 experts of 2 rows x 4 f32
+        g.add_owned_tensor("blk.0.ffn_up_exps.weight", vec![4, 2, 4], GgmlType::F32, &data).unwrap();
+        let mut b = HostExpertBank::load_opt(&g, "blk.0.ffn_up_exps.weight", 0, 1, 2, true).unwrap();
+        assert!(b.ram_experts.is_empty() && b.ram_pending == Some((1, 3)));
+        b.fill_ram(&g).unwrap();
+        assert_eq!(b.ram_experts.len(), 2);
+        assert_eq!(b.ram_experts[&1], data[32..64]);
+        assert!(b.ram_pending.is_none());
+        let eager = HostExpertBank::load(&g, "blk.0.ffn_up_exps.weight", 0, 1, 2).unwrap();
+        assert_eq!(eager.ram_experts.len(), 2);
+    }
+
     use super::*;
     use tllm_gguf::write::Builder;
     use tllm_gguf::Value;

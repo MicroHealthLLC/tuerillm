@@ -1201,6 +1201,17 @@ unsafe fn group_w(row: *const u8, g: usize, ty: u32) -> [f32; 8] {
     }
     let mut w = [0.0f32; 8];
     let mut j = 0usize;
+    if ty == 41 {
+        // Q1_0: 128 elements / 18 B (`f16 d` + 16 sign bytes); group `g` is one byte of the block
+        let base = (g >> 4) * 18;
+        let d = math::f16_to_f32(*row.add(base), *row.add(base + 1));
+        let byte = *row.add(base + 2 + (g & 15));
+        while j < 8 {
+            w[j] = if (byte >> j) & 1 != 0 { d } else { -d };
+            j += 1;
+        }
+        return w;
+    }
     while j < 8 {
         w[j] = math::dequant_gguf_elem(row, g * 8 + j, ty);
         j += 1;
@@ -1300,6 +1311,19 @@ unsafe fn row_dot_pair(
 /// llama.cpp clamped SwiGLU (`limit > 0`): `min(silu(gate), limit) * clamp(up, -limit, limit)`; plain SwiGLU otherwise.
 #[inline(always)]
 fn swiglu(gate: f32, up: f32, limit: f32) -> f32 {
+    if limit < -1e-6 {
+        // DeepSeek-V4.1 mode (`limit = -c`): `silu(min(gate, c)) * clamp(up, -c, c)`
+        let c = -limit;
+        let g = if gate > c { c } else { gate };
+        let u = if up > c {
+            c
+        } else if up < -c {
+            -c
+        } else {
+            up
+        };
+        return math::silu_one(g) * u;
+    }
     let a = math::silu_one(gate);
     if limit > 1e-6 {
         let a = if a > limit { limit } else { a };

@@ -265,6 +265,9 @@ struct Q35Kernels {
     router: CudaFunction,
     moe_upq: CudaFunction,
     moe_down_q: CudaFunction,
+    /// variants with the native `mmvq` row dots for non-K-quant experts (IQ*, Q8_0, ...); the K-quant ones are leaner
+    moe_upq_nat: CudaFunction,
+    moe_down_q_nat: CudaFunction,
     moe_sort: CudaFunction,
     moe_upq_grp: CudaFunction,
     moe_down_grp: CudaFunction,
@@ -336,6 +339,8 @@ impl Q35Kernels {
             router: f("q4_router_f32")?,
             moe_upq: f("q4_moe_upq_f32")?,
             moe_down_q: f("q4_moe_down_q_f32")?,
+            moe_upq_nat: f("q4_moe_upq_nat_f32")?,
+            moe_down_q_nat: f("q4_moe_down_q_nat_f32")?,
             sh_gu: f("q4_sh_gu_f32")?,
             gemv_q8: f("q4_gemv_q8_0_f32")?,
             silu_mul: f("q4_silu_mul_f32")?,
@@ -885,6 +890,9 @@ fn rope_table(pos0: usize, m: usize, rot: usize, theta: f64) -> Vec<f32> {
 
 impl Qwen35Backend {
     pub fn load(path: impl AsRef<std::path::Path>, cfg: Q35Config, opts: Q35LoadOpts) -> Result<Self> {
+        // llama.cpp is the reference: K-quant dense projections run the int8-activation `mmvq` kernels at every row
+        // count (single decode 91 -> 124 tok/s on Ornith Q4_K_M, A5000); also what the batched multi-row decode needs
+        crate::ptx::prefer_native_mmvq();
         let ctx = CudaContext::new(opts.ordinal).context("create CUDA context")?;
         // SAFETY: single stream per backend (event tracking only adds overhead and breaks graph capture).
         unsafe { ctx.disable_event_tracking() };
@@ -1102,6 +1110,36 @@ impl Qwen35Backend {
         Ok(out)
     }
 
+    /// `TLLM_Q35_DUMP=1`: print per-row residual norms after every layer (lanes vs batched step comparison).
+    fn dump_res(&self, sc: &Scratch, layer: usize, tag: &str, m: usize) {
+        if std::env::var_os("TLLM_Q35_DUMP").is_none() {
+            return;
+        }
+        let d = self.cfg.hidden;
+        let _ = self.s.synchronize();
+        if let Ok(h) = self.s.clone_dtoh(&sc.res.slice(0..m * d)) {
+            for r in 0..m {
+                let row = &h[r * d..(r + 1) * d];
+                let n2: f64 = row.iter().map(|x| (*x as f64) * (*x as f64)).sum();
+                eprintln!("DBG {tag} L{layer} r{r} norm {:.6} v {:.5} {:.5} {:.5}", n2.sqrt(), row[0], row[1], row[2]);
+            }
+        }
+    }
+
+    fn dump_buf(&self, buf: &CudaSlice<f32>, row_len: usize, tag: &str, m: usize) {
+        if std::env::var_os("TLLM_Q35_DUMP").is_none() {
+            return;
+        }
+        let _ = self.s.synchronize();
+        if let Ok(h) = self.s.clone_dtoh(&buf.slice(0..m * row_len)) {
+            for r in 0..m {
+                let row = &h[r * row_len..(r + 1) * row_len];
+                let n2: f64 = row.iter().map(|x| (*x as f64) * (*x as f64)).sum();
+                eprintln!("DBG {tag} r{r} norm {:.7}", n2.sqrt());
+            }
+        }
+    }
+
     fn skip(&self, stage: &str) -> bool {
         self.skip.iter().any(|s| s == stage)
     }
@@ -1129,6 +1167,15 @@ impl Qwen35Backend {
                     return Ok(());
                 }
             }
+        }
+        // unquantized projections (the fused GDN `ba` gates): the multi-row small-m GEMM reduces in a different order than
+        // the single-row kernel; per-row launches keep every batched row bit-identical to single-stream decode
+        if m > 1 && self.batch_acts.get() && matches!(w.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) {
+            self.k.gemv_gguf_rows(y, &w.bytes, x, m as u32, w.n_in as u32, w.n_out as u32, w.ty)?;
+            if w.out_scale != 1.0 {
+                self.k.scale(y, w.out_scale, (m * w.n_out) as u32)?;
+            }
+            return Ok(());
         }
         w.matmul(&self.k, y, x, a, m as u32)
     }
@@ -1358,6 +1405,10 @@ impl Qwen35Backend {
         self.mm(&w.q, &mut sc.qfull, &sc.xn, &sc.a_xn, m)?;
         self.mm(&w.k, &mut sc.kproj, &sc.xn, &sc.a_xn, m)?;
         self.mm(&w.v, &mut sc.vproj, &sc.xn, &sc.a_xn, m)?;
+        self.dump_buf(&sc.xn, c.hidden, "lx", m);
+        self.dump_buf(&sc.qfull, w.q.n_out, "lqf", m);
+        self.dump_buf(&sc.kproj, w.k.n_out, "lkp", m);
+        self.dump_buf(&sc.cs, c.rot, "lcs", m);
         let (nh, nkv, hd, rotu, eps) = (c.n_heads as u32, c.n_kv as u32, c.head_dim as u32, c.rot as u32, c.eps);
         {
             let mut lb = self.s.launch_builder(&self.qk.attn_prep);
@@ -1397,6 +1448,8 @@ impl Qwen35Backend {
             unsafe { lb.launch(cfg1((m as u32, nh), 128)) }?;
         }
         self.mark("attn_core");
+        self.dump_buf(&sc.qout, c.n_heads * c.head_dim, "lq", m);
+        self.dump_buf(&sc.aout, c.n_heads * c.head_dim, "la", m);
         if m == 1 {
             self.quant(&mut sc.a_v, &sc.aout, c.n_heads * c.head_dim)?;
         }
@@ -1447,12 +1500,16 @@ impl Qwen35Backend {
             lb.arg(&ne).arg(&tk).arg(&norm).arg(&scale).arg(&sig);
             // SAFETY: buffers sized for `rows >= m`, `n_experts <= 256`.
             unsafe { lb.launch(cfg1((m as u32, 1), 32)) }?;
-        } else if let (1, true, Some(sh)) = (m, w.router.ty == GgmlType::F32, sh) {
+        } else if let (true, true, Some(sh)) =
+            (m == 1 || (self.batch_acts.get() && m <= 64), w.router.ty == GgmlType::F32, sh)
+        {
+            // fused router (one row per grid.y). The batched decode step uses it too so every row routes bit-exactly like
+            // a single-token step: a differently ordered f32 router dot flips near-tied experts and moves the logits ~6%.
             let mut lb = self.s.launch_builder(&self.qk.router);
             lb.arg(&mut sc.ids).arg(&mut sc.wts).arg(&mut sc.sgl).arg(&mut sc.logits_r).arg(&mut sc.counter);
             lb.arg(&sc.xn).arg(&w.router.bytes).arg(&sh.gate_inp).arg(&ne).arg(&tk).arg(&d);
-            // SAFETY: `counter` is zero between launches (the last block resets it).
-            unsafe { lb.launch(cfg1((ne / 4, 1), 128)) }?;
+            // SAFETY: `counter` is zero between launches (the last block resets it); one counter per row.
+            unsafe { lb.launch(cfg1((ne / 4, m as u32), 128)) }?;
         } else {
             w.router.matmul(&self.k, &mut sc.logits_r, &sc.xn, None, m as u32)?;
             let sh = sh.context("shared expert")?;
@@ -1480,14 +1537,19 @@ impl Qwen35Backend {
             self.run_moe_prefill(sc, w, m)?;
         } else {
             let (tyg, tyu) = (w.gate.ty as u32, w.up.ty as u32);
-            let mut lb = self.s.launch_builder(&self.qk.moe_upq);
+            let dp = |t: GgmlType| {
+                matches!(t, GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
+            };
+            let f_up = if dp(w.gate.ty) && dp(w.up.ty) { &self.qk.moe_upq } else { &self.qk.moe_upq_nat };
+            let mut lb = self.s.launch_builder(f_up);
             lb.arg(&mut sc.mid).arg(&mut sc.a_mid).arg(&sc.a_xn).arg(&sc.xn).arg(&sc.ids);
             lb.arg(&w.gate.ptrs).arg(&w.up.ptrs).arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu);
             // SAFETY: as above; expert pointer tables hold `n_experts` valid device pointers.
             unsafe { lb.launch(cfg1((nff / 32, (m * c.top_k) as u32), 512)) }?;
             self.mark("k_moe_up");
             let ty = w.down.ty as u32;
-            let mut lb = self.s.launch_builder(&self.qk.moe_down_q);
+            let f_dn = if dp(w.down.ty) { &self.qk.moe_down_q } else { &self.qk.moe_down_q_nat };
+            let mut lb = self.s.launch_builder(f_dn);
             lb.arg(&mut sc.blk).arg(&sc.a_mid).arg(&sc.mid).arg(&sc.ids).arg(&sc.wts).arg(&w.down.ptrs);
             lb.arg(&nff).arg(&d).arg(&tk).arg(&ty);
             // SAFETY: as above.
@@ -1753,6 +1815,7 @@ impl Qwen35Backend {
             }
             self.mark("mixer");
             self.add_mixer(sc, m)?;
+            self.dump_res(sc, gi + ai, "l1", m);
             self.norm(sc, &layer.ffn_norm, m)?;
             self.mark("norm");
             match &layer.ffn {
@@ -1772,6 +1835,7 @@ impl Qwen35Backend {
                 }
             }
             self.mark("combine");
+            self.dump_res(sc, gi + ai, "l", m);
         }
         if !need_logits {
             return Ok(());
@@ -2157,6 +2221,10 @@ impl Qwen35Backend {
         self.mm(&w.k, &mut sc.kproj, &sc.xn, &sc.a_xn, n)?;
         self.mm(&w.v, &mut sc.vproj, &sc.xn, &sc.a_xn, n)?;
         self.mark("b_attn_proj");
+        self.dump_buf(&sc.xn, c.hidden, "bx", n);
+        self.dump_buf(&sc.qfull, w.q.n_out, "bqf", n);
+        self.dump_buf(&sc.kproj, w.k.n_out, "bkp", n);
+        self.dump_buf(&sc.cs, c.rot, "bcs", n);
         let (nh, nkv, hd, rotu, eps) = (c.n_heads as u32, c.n_kv as u32, c.head_dim as u32, c.rot as u32, c.eps);
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         let (qf_n, kp_n, vp_n, qo_n) = (w.q.n_out, w.k.n_out, w.v.n_out, c.n_heads * c.head_dim);
@@ -2195,6 +2263,8 @@ impl Qwen35Backend {
         }
         self.join_rows()?;
         self.mark("b_attn_core");
+        self.dump_buf(&sc.qout, c.n_heads * c.head_dim, "bq", n);
+        self.dump_buf(&sc.aout, c.n_heads * c.head_dim, "ba", n);
         self.quant(&mut sc.a_v, &sc.aout, n * qo_n)?;
         self.mm(&w.o, &mut sc.blk, &sc.aout, &sc.a_v, n)?;
         Ok(())
@@ -2229,6 +2299,7 @@ impl Qwen35Backend {
             }
             self.mark("b_mixer");
             self.add_mixer(sc, n)?;
+            self.dump_res(sc, gi + ai, "b1", n);
             self.norm(sc, &layer.ffn_norm, n)?;
             match &layer.ffn {
                 Ffn::Moe(w) => {
@@ -2244,6 +2315,7 @@ impl Qwen35Backend {
                     self.add_mixer(sc, n)?;
                 }
             }
+            self.dump_res(sc, gi + ai, "b", n);
         }
         self.mark("b_layers");
         self.norm(sc, &self.out_norm, n)?;
@@ -2819,7 +2891,11 @@ mod tests {
             need_logits: true,
             embed_overrides: vec![],
         };
-        let n = 5usize;
+        let n: usize = std::env::var("TLLM_Q35_IDENT_N").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+        // prompt length of row `k` (TLLM_Q35_REV=1: longest prompt first; TLLM_Q35_PLEN_BASE shifts all lengths)
+        let base: usize = std::env::var("TLLM_Q35_PLEN_BASE").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        let rev = std::env::var_os("TLLM_Q35_REV").is_some();
+        let plen = move |k: usize| base + 3 * if rev { n - 1 - k } else { k };
         let toks = |k: usize, len: usize| -> Vec<u32> {
             (0..len).map(|i| 1000 + ((i * 7919 + i * i * 31 + k * 104729) % 50000) as u32).collect()
         };
@@ -2828,16 +2904,18 @@ mod tests {
         let mut next_a = vec![0u32; n];
         let mut next_b = vec![0u32; n];
         for k in 0..n {
-            let l = be.forward(&[mk(100 + k as u64, toks(k, 40 + 3 * k), 0)]).unwrap().remove(0);
-            next_a[k] = argmax(&l) as u32;
-            let l = be.forward(&[mk(200 + k as u64, toks(k, 40 + 3 * k), 0)]).unwrap().remove(0);
+            let la = be.forward(&[mk(100 + k as u64, toks(k, plen(k)), 0)]).unwrap().remove(0);
+            next_a[k] = argmax(&la) as u32;
+            let l = be.forward(&[mk(200 + k as u64, toks(k, plen(k)), 0)]).unwrap().remove(0);
             next_b[k] = argmax(&l) as u32;
+            let pd = la.iter().zip(&l).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+            eprintln!("PREFILL seq {k} ({} tokens): identical prompts, max|dlogit| {pd:.5}", plen(k));
         }
         let mut worst = 0.0f32;
         for step in 0..24 {
             be.batch_min = 2;
             let items_a: Vec<ForwardItem> =
-                (0..n).map(|k| mk(100 + k as u64, vec![next_a[k]], 40 + 3 * k + step)).collect();
+                (0..n).map(|k| mk(100 + k as u64, vec![next_a[k]], plen(k) + step)).collect();
             let la = if std::env::var_os("TLLM_Q35_TEST_N1").is_some() {
                 // one row per batched step: only the per-row pointer logic differs from the lane path
                 let mut v = Vec::new();
@@ -2854,7 +2932,7 @@ mod tests {
             };
             be.batch_min = 0;
             let items_b: Vec<ForwardItem> =
-                (0..n).map(|k| mk(200 + k as u64, vec![next_b[k]], 40 + 3 * k + step)).collect();
+                (0..n).map(|k| mk(200 + k as u64, vec![next_b[k]], plen(k) + step)).collect();
             let lb = be.forward(&items_b).unwrap();
             for k in 0..n {
                 let scale = lb[k].iter().fold(0.0f32, |m, x| m.max(x.abs()));
@@ -2881,6 +2959,176 @@ mod tests {
 
     /// `TLLM_Q35_MODEL=<gguf>` + `TLLM_Q35_PROMPT=<comma ids>`: prints the prefill top-8 logits (id:logit) and 16
     /// greedy ids, for comparison with llama.cpp (`/completion` with `n_probs`) and the desktop CPU path.
+    /// `TLLM_Q35_MODEL=<gguf>`: `N` (default 5) identical prompts decoded greedily in one batched step per token: every
+    /// row must produce exactly the same tokens as every other row (rows are independent; any difference is a row /
+    /// stream mapping, race or state-mixing bug). Also reports where row 0 first leaves the single-stream tokens.
+    #[test]
+    #[ignore]
+    fn batched_rows_identical() {
+        let Ok(path) = std::env::var("TLLM_Q35_MODEL") else { return };
+        let g = Gguf::open(&path).unwrap();
+        let cfg = Q35Config::from_gguf(&g).unwrap();
+        drop(g);
+        let mut be = Qwen35Backend::load(
+            &path,
+            cfg,
+            Q35LoadOpts {
+                ordinal: 0,
+                cc: ComputeCap::new(8, 6),
+                kv_bytes_budget: 0,
+                kv_cache_dtype: "f16".into(),
+                kv_block_size: 16,
+                max_context: 4096,
+                max_rows: 256,
+            },
+        )
+        .unwrap();
+        let mk = |seq: u64, tokens: Vec<u32>, pos: usize| ForwardItem {
+            seq,
+            tokens,
+            start_pos: pos,
+            block_table: vec![],
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        let n: usize = std::env::var("TLLM_Q35_IDENT_N").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+        let steps = 64usize;
+        let prompt: Vec<u32> = (0..40).map(|i| 1000 + ((i * 7919 + i * i * 31) % 50000) as u32).collect();
+        let argmax = |l: &[f32]| l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+        // single-stream reference (lanes path)
+        be.batch_min = 0;
+        let l = be.forward(&[mk(1, prompt.clone(), 0)]).unwrap().remove(0);
+        let mut nx = argmax(&l);
+        let mut single = vec![];
+        for st in 0..steps {
+            single.push(nx);
+            let l = be.forward(&[mk(1, vec![nx], prompt.len() + st)]).unwrap().remove(0);
+            nx = argmax(&l);
+        }
+        be.batch_min = 2;
+        let mut nexts = vec![0u32; n];
+        for k in 0..n {
+            let l = be.forward(&[mk(100 + k as u64, prompt.clone(), 0)]).unwrap().remove(0);
+            nexts[k] = argmax(&l);
+        }
+        let mut rows: Vec<Vec<u32>> = vec![vec![]; n];
+        for st in 0..steps {
+            let items: Vec<ForwardItem> =
+                (0..n).map(|k| mk(100 + k as u64, vec![nexts[k]], prompt.len() + st)).collect();
+            let ls = be.forward(&items).unwrap();
+            for k in 0..n {
+                rows[k].push(nexts[k]);
+                nexts[k] = argmax(&ls[k]);
+            }
+        }
+        let first = |a: &[u32], b: &[u32]| a.iter().zip(b).position(|(x, y)| x != y);
+        eprintln!("IDENT row0 vs single: first divergence {:?}", first(&rows[0], &single));
+        for k in 1..n {
+            eprintln!("IDENT row{k} vs row0: first divergence {:?}", first(&rows[k], &rows[0]));
+        }
+        for k in 1..n {
+            assert_eq!(rows[k], rows[0], "row {k} differs from row 0 for an identical prompt");
+        }
+    }
+
+    /// `TLLM_Q35_MODEL=<gguf>`: the multi-column int8 `mmvq` projections (`gemm_mmvq_rows`, `m` rows per weight pass) must
+    /// give every row the same result as a one-row call on that row (`m = 1`, what single-stream decode runs).
+    #[test]
+    #[ignore]
+    fn mmvq_rows_match_single_row() {
+        let Ok(path) = std::env::var("TLLM_Q35_MODEL") else { return };
+        let g = Gguf::open(&path).unwrap();
+        let ctx = CudaContext::new(0).unwrap();
+        let s = ctx.new_stream().unwrap();
+        let mut k = Kernels::load(&ctx).unwrap();
+        k.set_stream(s.clone());
+        crate::ptx::prefer_native_mmvq();
+        let names: Vec<String> = g
+            .tensors
+            .iter()
+            .map(|t| t.name.clone())
+            .filter(|n| {
+                (n.starts_with("blk.0.") || n.starts_with("blk.3.") || n == "output.weight")
+                    && n.ends_with(".weight")
+                    && !n.contains("exps")
+            })
+            .collect();
+        let mut bad = 0;
+        for name in names {
+            let t = g.tensor(&name).unwrap();
+            if t.dims.len() != 2 || !t.ty.has_gpu_kernel() {
+                continue;
+            }
+            let w = load_w(&g, &s, &name).unwrap();
+            if !w.n_in.is_multiple_of(32) {
+                continue;
+            }
+            for m in [2usize, 3, 4, 5, 6, 7, 8, 9, 16, 17, 32] {
+                let x: Vec<f32> =
+                    (0..m * w.n_in).map(|i| (((i * 2654435761usize) >> 7) % 2001) as f32 / 1000.0 - 1.0).collect();
+                let xd = s.clone_htod(&x).unwrap();
+                let mut act = s.alloc_zeros::<u8>(m * w.n_in / 32 * 40).unwrap();
+                k.quantize_act_q8(&mut act, &xd, (m * w.n_in / 32) as u32).unwrap();
+                let mut y = s.alloc_zeros::<f32>(m * w.n_out).unwrap();
+                if !k.gemm_mmvq_rows(&mut y, &w.bytes, &act, m as u32, w.n_in as u32, w.n_out as u32, w.ty).unwrap() {
+                    continue;
+                }
+                let yh = s.clone_dtoh(&y).unwrap();
+                let mut worst = 0.0f32;
+                let rb = w.n_in / 32 * 40;
+                for r in 0..m {
+                    let a1 = act.slice(r * rb..(r + 1) * rb);
+                    let mut a1b = s.alloc_zeros::<u8>(rb).unwrap();
+                    s.memcpy_dtod(&a1, &mut a1b).unwrap();
+                    let mut y1 = s.alloc_zeros::<f32>(w.n_out).unwrap();
+                    assert!(k.gemm_mmvq_rows(&mut y1, &w.bytes, &a1b, 1, w.n_in as u32, w.n_out as u32, w.ty).unwrap());
+                    let y1h = s.clone_dtoh(&y1).unwrap();
+                    for (a, b) in yh[r * w.n_out..(r + 1) * w.n_out].iter().zip(&y1h) {
+                        worst = worst.max((a - b).abs());
+                    }
+                }
+                eprintln!("MMVQROWS {name} {:?} m={m}: max |multi - single| = {worst:e}", w.ty);
+                if worst > 0.0 {
+                    bad += 1;
+                }
+            }
+        }
+        assert_eq!(bad, 0, "multi-column mmvq rows differ from the single-row kernel");
+    }
+
+    /// F32 projections (the fused GDN `ba` gate weights): rows of an `m`-row call must equal one-row calls exactly.
+    #[test]
+    #[ignore]
+    fn f32_rows_match_single_row() {
+        let ctx = CudaContext::new(0).unwrap();
+        let s = ctx.new_stream().unwrap();
+        let mut k = Kernels::load(&ctx).unwrap();
+        k.set_stream(s.clone());
+        let (n_in, n_out) = (2048usize, 64usize);
+        let wv: Vec<f32> =
+            (0..n_in * n_out).map(|i| (((i * 2654435761usize) >> 9) % 2001) as f32 / 4000.0 - 0.25).collect();
+        let w = s.clone_htod(&wv.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        for m in [2usize, 3, 5, 8, 9] {
+            let x: Vec<f32> =
+                (0..m * n_in).map(|i| (((i * 40503usize + 7) >> 5) % 1999) as f32 / 1000.0 - 1.0).collect();
+            let xd = s.clone_htod(&x).unwrap();
+            let mut y = s.alloc_zeros::<f32>(m * n_out).unwrap();
+            k.gemv_gguf_rows(&mut y, &w, &xd, m as u32, n_in as u32, n_out as u32, GgmlType::F32).unwrap();
+            let yh = s.clone_dtoh(&y).unwrap();
+            let mut diff = 0usize;
+            for r in 0..m {
+                let xr = s.clone_htod(&x[r * n_in..(r + 1) * n_in]).unwrap();
+                let mut y1 = s.alloc_zeros::<f32>(n_out).unwrap();
+                k.gemm_gguf(&mut y1, &w, &xr, None, 1, n_in as u32, n_out as u32, GgmlType::F32).unwrap();
+                let y1h = s.clone_dtoh(&y1).unwrap();
+                diff +=
+                    yh[r * n_out..(r + 1) * n_out].iter().zip(&y1h).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            }
+            eprintln!("F32ROWS m={m}: {diff} of {} outputs differ in bits", m * n_out);
+            assert_eq!(diff, 0);
+        }
+    }
+
     #[test]
     #[ignore]
     fn dump_logits() {

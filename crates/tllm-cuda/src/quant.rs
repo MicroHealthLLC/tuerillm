@@ -498,6 +498,15 @@ impl QuantWeight {
         k.embed_gather_gguf(out, &self.bytes, ids, self.n_in as u32, n_ids, self.ty)
     }
 
+    /// True for the IQ1/IQ2/IQ3/IQ4_XS weights served by the native `mmvq` kernels at `m <= 16` straight from a
+    /// pre-quantized `ActQ8` activation (`Kernels::gemm_gguf` -> `gemv_mmvq`).
+    #[inline]
+    pub fn mmvq_native(&self) -> bool {
+        use GgmlType::*;
+        self.n_in.is_multiple_of(256)
+            && matches!(self.ty, IQ1S | IQ1M | IQ2XXS | IQ2XS | IQ2S | IQ3XXS | IQ3S | IQ4XS | Q5K)
+    }
+
     /// True if `m == 1` matmul uses the `ActQ8` `dp4a` fast path when `x_act` is supplied.
     #[inline]
     pub fn uses_dp4a(&self) -> bool {

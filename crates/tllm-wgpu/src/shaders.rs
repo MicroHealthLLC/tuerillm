@@ -4833,6 +4833,21 @@ impl WgpuComputePipelines {
 
 /// Upload raw GGUF weight bytes padded to a 4-byte boundary so `array<u32>` WGSL storage access is valid.
 pub fn upload_packed_weight(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu::Buffer {
+    let t0 = std::time::Instant::now();
+    let b = upload_packed_weight_inner(device, label, bytes);
+    UPLOAD_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    UPLOAD_BYTES.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    b
+}
+
+/// Total time and bytes spent in [`upload_packed_weight`] (load-phase tracing, `TLLM_TIER_TRACE`).
+pub(crate) static UPLOAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static UPLOAD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn upload_packed_weight_inner(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu::Buffer {
+    if let Some(b) = crate::host_import::staged::upload(device, label, bytes) {
+        return b;
+    }
     let padded_len = bytes.len().div_ceil(4) * 4;
     if padded_len == bytes.len() && !bytes.is_empty() {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
