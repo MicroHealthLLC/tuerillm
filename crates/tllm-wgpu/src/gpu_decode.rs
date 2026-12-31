@@ -2562,7 +2562,10 @@ impl GpuDecoder {
     ) -> Result<ForwardOut> {
         let t_chunk = std::time::Instant::now();
         let _memo_scope = CacheScope::enter(self.cache_owner);
+        let book = crate::profile::scope(crate::profile::Bucket::Bookkeep);
+        let t_b = std::time::Instant::now();
         let begin = inner.decode_begin_batch(seq, tokens, start_pos)?;
+        let ms_begin = t_b.elapsed().as_secs_f64() * 1e3;
         let m = begin.n_tokens;
         let pos = begin.start_pos;
         let logits_rows = if !need_logits {
@@ -2647,6 +2650,8 @@ impl GpuDecoder {
         let kv_total_floats = m * self.kv_out_per_tok;
         let dory_cfg_on = self.desc.dory.is_some();
 
+        drop(book);
+        let rec = crate::profile::scope(crate::profile::Bucket::Record);
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_forward") });
         if let Some(dn) = gs.dn.as_ref() {
             for (il, dd) in self.dn_dims.iter().enumerate() {
@@ -4296,6 +4301,7 @@ impl GpuDecoder {
             r.pass = None;
             (r.enc.take().context("decode encoder lost")?, r.timer.take())
         };
+        drop(rec);
         let prof_buf = gpu_timer.as_ref().and_then(|t| t.resolve(device, &mut enc));
 
         let logits_floats = if sample_req.is_some() { 0 } else { logits_rows * d.vocab };
@@ -4389,6 +4395,7 @@ impl GpuDecoder {
             pending += 1;
         }
         crate::profile::wait(device);
+        let _book2 = crate::profile::scope(crate::profile::Bucket::Bookkeep);
         for _ in 0..pending {
             let (name, res) = rx.recv().context("wgpu map channel closed")?;
             res.with_context(|| format!("mapping {name} readback"))?;
@@ -4396,9 +4403,11 @@ impl GpuDecoder {
         if let (Some(t), Some(buf)) = (gpu_timer.take(), prof_buf) {
             t.collect(device, &buf);
         }
+        let t_f = std::time::Instant::now();
         if use_tier {
             self.tier_finish(accel);
         }
+        let ms_tier = t_f.elapsed().as_secs_f64() * 1e3;
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
             self.sample_out = Some(sampler.finish_read());
         }
@@ -4427,8 +4436,15 @@ impl GpuDecoder {
         } else {
             vec![]
         };
+        let t_d = std::time::Instant::now();
         if kv_total_floats > 0 || conv_total_floats > 0 {
             inner.decode_finish_batch(seq, pos, m, &kv_rows, &conv_rows);
+        }
+        if crate::profile::enabled() && m == 1 {
+            eprintln!(
+                "tllm-profile-bk begin={ms_begin:.2}ms tier_finish={ms_tier:.2}ms finish_batch={:.2}ms",
+                t_d.elapsed().as_secs_f64() * 1e3
+            );
         }
         if let Some(dn) = self.seqs.get_mut(&seq).and_then(|g| g.dn.as_mut()) {
             dn.hist.truncate(pos);
