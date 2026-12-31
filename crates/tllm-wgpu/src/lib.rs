@@ -17,6 +17,8 @@ pub(crate) mod file_views;
 pub(crate) mod gpu_decode;
 pub(crate) mod gpu_inkling;
 pub(crate) mod gpu_qwen4;
+#[cfg(test)]
+mod gpu_qwen4_bench;
 mod gpu_qwen4_rec;
 mod gpu_qwen4_shaders;
 pub(crate) mod gpu_sample;

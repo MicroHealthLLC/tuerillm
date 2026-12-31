@@ -68,6 +68,8 @@ struct Q4Pipes {
     pool: wgpu::ComputePipeline,
     select: wgpu::ComputePipeline,
     attn: wgpu::ComputePipeline,
+    /// Decode Q8_0 matvec, one pipeline per threads-per-row `16 << i`.
+    q8mv: Vec<wgpu::ComputePipeline>,
     route: wgpu::ComputePipeline,
     route_ser: wgpu::ComputePipeline,
     group_jobs: wgpu::ComputePipeline,
@@ -90,7 +92,7 @@ struct Q4Pipes {
 }
 
 impl Q4Pipes {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, l_mv: &wgpu::BindGroupLayout) -> Self {
         // `spec`: one bool per storage binding (`true` = read-only); binding 0 is the uniform block.
         let layout = |label: &str, spec: &[bool]| {
             let mut entries = vec![wgpu::BindGroupLayoutEntry {
@@ -153,7 +155,9 @@ impl Q4Pipes {
         let l_attn = layout("q4-attn", &[t, t, t, t, f]);
         let l_route = layout("q4-route", &[t, t, f, f, f, f]);
         let l_group_jobs = layout("q4-group-jobs", &[t, f, f, f]);
+        let q8mv = (4..=8).map(|b| make("q4-q8mv", &q4_q8_matvec_wgsl(1 << b, 1), l_mv)).collect();
         Self {
+            q8mv,
             expand: make("q4-expand", Q4_EXPAND_WGSL, &l_expand),
             hc_in: make("q4-hc-in", Q4_HC_IN_WGSL, &l_hc_in),
             hc_act: make("q4-hc-act", Q4_HC_ACT_WGSL, &l_hc_act),
@@ -342,6 +346,7 @@ pub(crate) struct Qwen4GpuDecoder {
     skip: std::cell::OnceCell<std::collections::HashSet<usize>>,
     /// Submit the graph every this many layers (`TLLM_Q4_FLUSH`, `0` = one submit per graph).
     flush_every: usize,
+    no_q8mv: bool,
 }
 
 fn rd_buf(device: &wgpu::Device, label: &str, floats: usize) -> wgpu::Buffer {
@@ -471,6 +476,34 @@ fn rope_tables(half: usize, n_rot: usize, base: f64, cap: usize) -> (Vec<f32>, V
     (c, s)
 }
 
+/// Page the host-side tables (n-gram PLE table, token embeddings) in from a background thread at load: their rows are
+/// gathered on the CPU every token, and a cold mmap page costs a disk read in the middle of decoding (run-to-run swings
+/// of 3x). `TLLM_Q4_PREFAULT=0` disables it.
+fn prefault_mmap_tensors(inner: &CpuGgufBackend) {
+    if std::env::var("TLLM_Q4_PREFAULT").is_ok_and(|v| v == "0") {
+        return;
+    }
+    let gguf = std::sync::Arc::clone(&inner.gguf);
+    let _ = std::thread::Builder::new().name("q4-prefault".into()).spawn(move || {
+        let t0 = std::time::Instant::now();
+        let mut total = 0usize;
+        let mut sink = 0u8;
+        for name in ["token_embd.weight", "per_layer_token_embd.weight"] {
+            let Ok(t) = gguf.tensor(name) else { continue };
+            let Ok(bytes) = gguf.tensor_bytes(t) else { continue };
+            gguf.prefetch(t, 0, bytes.len());
+            for chunk in bytes.chunks(64 << 20) {
+                for i in (0..chunk.len()).step_by(4096) {
+                    sink = sink.wrapping_add(chunk[i]);
+                }
+            }
+            total += bytes.len();
+        }
+        std::hint::black_box(sink);
+        tracing::info!(mb = total >> 20, secs = t0.elapsed().as_secs_f32(), "Qwen4 host tables prefaulted");
+    });
+}
+
 impl Qwen4GpuDecoder {
     /// Build the graph when every weight it needs is resident in VRAM (dense weights and all routed experts in
     /// single-chunk banks). Returns `None` (per-op path) otherwise.
@@ -481,6 +514,7 @@ impl Qwen4GpuDecoder {
             return None;
         }
         let desc = inner.q4_desc()?;
+        prefault_mmap_tensors(inner);
         let device = &accel.device;
         let n = desc.hidden;
         let hc = desc.hc;
@@ -763,7 +797,7 @@ impl Qwen4GpuDecoder {
         Some(Self {
             dims,
             base: Pipes::new(device),
-            ip: Q4Pipes::new(device),
+            ip: Q4Pipes::new(device, &accel.pipelines.layout_ro_ro_rw),
             shared_gate_pipe,
             layers,
             head_hc,
@@ -782,6 +816,7 @@ impl Qwen4GpuDecoder {
             sample_out: None,
             bg_cache: std::cell::RefCell::new(HashMap::new()),
             skip: std::cell::OnceCell::new(),
+            no_q8mv: std::env::var_os("TLLM_Q4_NO_Q8MV").is_some(),
             flush_every: std::env::var("TLLM_Q4_FLUSH").ok().and_then(|v| v.parse::<usize>().ok()).map_or(8, |v| {
                 if v == 0 {
                     usize::MAX
@@ -1223,6 +1258,9 @@ impl Qwen4GpuDecoder {
         self.base.names(&mut out);
         crate::gpu_decode::base_kernel_names(&accel.pipelines, &mut out);
         let ip = &self.ip;
+        for p in &ip.q8mv {
+            out.insert(p as *const wgpu::ComputePipeline as usize, "q4/q8mv".to_owned());
+        }
         for (p, n) in [
             (&ip.expand, "q4/expand"),
             (&ip.hc_in, "q4/hc_in"),
@@ -1334,6 +1372,15 @@ impl<'a, 'r> Gb<'a, 'r> {
         let max_wg = self.r.max_wg;
         let gw = self.accel.weights.get(&w.name).context("resident weight missing")?;
         let (n_in, n_out) = (w.n_in, w.n_out);
+        if std::env::var_os("TLLM_Q4_SHAPES").is_some() && rows == 1 {
+            static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let k = format!("{:?} n_in={n_in} n_out={n_out} {}", gw.ty, w.name.rsplit('.').next().unwrap_or(""));
+            let mut g = SEEN.lock().unwrap();
+            if !g.contains(&k) {
+                eprintln!("[q4 shape] {k}  ({})", w.name);
+                g.push(k);
+            }
+        }
         if rows >= crate::shaders::GEMM_MIN_ROWS {
             if let Some(gemm) = pl.gemm_pipeline(gw.ty, n_in) {
                 let n_tiles = (n_out as u32).div_ceil(GEMM_BN);
@@ -1354,6 +1401,31 @@ impl<'a, 'r> Gb<'a, 'r> {
                     (gx, gy, gz),
                 );
             }
+        }
+        if rows == 1 && gw.ty == tllm_gguf::GgmlType::Q8_0 && n_in.is_multiple_of(64) && !self.d.no_q8mv {
+            // Threads per row: the smallest power of two (16..=256) that gives >= 256 workgroups, never more than
+            // one thread per 8 weights.
+            let mut t = 16usize;
+            while t < 256 && (n_out * t).div_ceil(256) < 256 {
+                t *= 2;
+            }
+            t = t.min(((n_in / 32) * 4).max(16));
+            let pipe = &self.d.ip.q8mv[(t.trailing_zeros() - 4) as usize];
+            let (gx, gy) = tiled_workgroups((n_out as u32).div_ceil(256 / t as u32), max_wg);
+            let prm = MatvecParams {
+                n_in: n_in as u32,
+                n_out: n_out as u32,
+                n_rows: 1,
+                out_tile_x: gx,
+                w_off: gw.chunks[0].buf.w_off(),
+            };
+            return self.r.dispatch(
+                pipe,
+                &pl.layout_ro_ro_rw,
+                &[x, &gw.chunks[0].buf, out],
+                bytemuck::bytes_of(&prm),
+                (gx, gy, 1),
+            );
         }
         let (pipe, rpw) = pl.matvec_pipeline_for(gw.ty, n_in).context("no matvec kernel")?;
         let (gx, gy) = pl.matvec_groups_for(gw.ty, n_out, n_in);

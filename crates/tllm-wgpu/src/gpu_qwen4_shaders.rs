@@ -854,3 +854,80 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     }
 }
 "#;
+
+/// Decode (one activation row) `Q8_0` matvec for the Qwen4 projections (`n_in % 64 == 0`, 2-byte-aligned 34-byte
+/// blocks). `T` threads cooperate on one output row (a workgroup of 256 threads covers `256 / T` rows), four threads per
+/// 32-weight block (each loads 8 int8 = 2 words from a funnel-shifted 3-word window), so a row's threads read
+/// consecutive bytes (coalesced) and a long row (`K = 8192`, only 260 outputs) is spread over up to 256 threads instead
+/// of one 32-lane subgroup walking 256 blocks serially. Bindings and `Params` match `MatvecParams`
+/// (`x4`, `w`, `out`; `w_off` in words).
+pub fn q4_q8_matvec_wgsl(t: u32, unroll: u32) -> String {
+    let src = r#"
+struct P { n_in: u32, n_out: u32, n_rows: u32, out_tile_x: u32, w_off: u32 };
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+var<workgroup> red: array<f32, 256>;
+
+fn sext4(u: u32) -> vec4<f32> {
+    return vec4<f32>(
+        f32(bitcast<i32>(u << 24u) >> 24u),
+        f32(bitcast<i32>(u << 16u) >> 24u),
+        f32(bitcast<i32>(u << 8u) >> 24u),
+        f32(bitcast<i32>(u) >> 24u),
+    );
+}
+
+const T: u32 = @T@u;
+const ROWS: u32 = 256u / T;
+const BPI: u32 = T / 4u;
+const UNROLL: u32 = @UNROLL@u;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let r = lid.x / T;
+    let t = lid.x % T;
+    let o = (wg.y * p.out_tile_x + wg.x) * ROWS + r;
+    let n_blk = p.n_in / 32u;
+    let part = t & 3u;
+    let b0 = t >> 2u;
+    var acc = 0.0;
+    if (o < p.n_out) {
+        let rb = (p.w_off << 2u) + o * n_blk * 34u;
+        for (var b = b0; b < n_blk; b = b + BPI * UNROLL) {
+            for (var u: u32 = 0u; u < UNROLL; u = u + 1u) {
+                let bb = b + u * BPI;
+                if (bb < n_blk) {
+                    let bo = rb + bb * 34u;
+                    let wd = w[bo >> 2u];
+                    let odd = (bo & 2u) != 0u;
+                    let d = unpack2x16float(select(wd & 0xffffu, wd >> 16u, odd)).x;
+                    let qo = bo + 2u + part * 8u;
+                    let wi = qo >> 2u;
+                    let a0 = w[wi];
+                    let a1 = w[wi + 1u];
+                    var q0 = a0;
+                    var q1 = a1;
+                    if ((qo & 2u) != 0u) {
+                        let a2 = w[wi + 2u];
+                        q0 = (a0 >> 16u) | (a1 << 16u);
+                        q1 = (a1 >> 16u) | (a2 << 16u);
+                    }
+                    let xi = bb * 8u + part * 2u;
+                    acc = acc + d * (dot(sext4(q0), x4[xi]) + dot(sext4(q1), x4[xi + 1u]));
+                }
+            }
+        }
+    }
+    red[lid.x] = acc;
+    workgroupBarrier();
+    for (var s: u32 = T / 2u; s > 0u; s = s >> 1u) {
+        if (t < s) { red[lid.x] = red[lid.x] + red[lid.x + s]; }
+        workgroupBarrier();
+    }
+    if (t == 0u && o < p.n_out) { out[o] = red[lid.x]; }
+}
+"#;
+    src.replace("@T@", &t.to_string()).replace("@UNROLL@", &unroll.to_string())
+}
