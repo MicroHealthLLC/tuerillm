@@ -16,6 +16,9 @@
 //! recall of the truly routed experts within the staged set, the VRAM-slot hit rate at routing
 //! time, SSD stalls (needed, not in VRAM, not RAM-cached and not read ahead early enough) and the
 //! mean lead of correct predictions in layers. `chunk > 1` replays prefill-shaped steps.
+// wgpu 29's `Buffer -> Dispatch -> CoreBuffer -> ContextWgpuCore -> Global -> hub` chain is deeper than the default
+// 128 for the `Send`/`Sync` auto-trait proofs of the backend types (`future_incompatible` lint on nightly).
+#![recursion_limit = "256"]
 
 use std::collections::HashMap;
 use std::io::{Read, Write};

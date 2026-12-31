@@ -3,6 +3,9 @@
 //!
 //! `cargo run --release -p tllm-wgpu --example mtp_bench -- model.gguf [n_tokens=256] [mtp=0|1] [k=3] [reps=2]`
 //! Prompt: `TLLM_BENCH_PROMPT` (default: a creative-writing prompt, like the llama.cpp reference runs).
+// wgpu 29's `Buffer -> Dispatch -> CoreBuffer -> ContextWgpuCore -> Global -> hub` chain is deeper than the default
+// 128 for the `Send`/`Sync` auto-trait proofs of the backend types (`future_incompatible` lint on nightly).
+#![recursion_limit = "256"]
 
 use std::time::Instant;
 

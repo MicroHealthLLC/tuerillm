@@ -3,6 +3,9 @@
 //! `cargo run --release -p tllm-wgpu --example greedy_text -- model.gguf "prompt" [n=24]`
 //! Prints the prompt ids and the generated ids / text. Run with `TLLM_WGPU_NO_GEMMA4_GRAPH=1` (per-op reference
 //! path) and without it to compare the resident graph against the reference token for token.
+// wgpu 29's `Buffer -> Dispatch -> CoreBuffer -> ContextWgpuCore -> Global -> hub` chain is deeper than the default
+// 128 for the `Send`/`Sync` auto-trait proofs of the backend types (`future_incompatible` lint on nightly).
+#![recursion_limit = "256"]
 
 use tllm_core::engine::{Backend, ForwardItem, StepLogits};
 use tllm_wgpu::{TieredBudget, WgpuBackend};
