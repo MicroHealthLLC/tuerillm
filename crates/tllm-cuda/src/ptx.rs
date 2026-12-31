@@ -416,7 +416,7 @@ pub struct Kernels {
     paged_attn_prefill: CudaFunction,
     paged_flash_prefill: CudaFunction,
     /// Tensor-core FA2 prefill (`flash_prefill_mma_hd{128,256,512}_f32`, sm_80 module only).
-    flash_prefill_mma: [Option<CudaFunction>; 3],
+    flash_prefill_mma: [Option<CudaFunction>; 4],
     /// Tensor-core DSA sparse attention (`flash_sparse_mma_hd{128,256}_f32`, sm_80 module only;
     /// `TLLM_DSA_MMA=0` disables).
     flash_sparse_mma: [Option<CudaFunction>; 2],
@@ -513,9 +513,13 @@ impl Kernels {
         } else {
             None
         };
-        let flash_prefill_mma =
-            ["flash_prefill_mma_hd128_f32", "flash_prefill_mma_hd256_f32", "flash_prefill_mma_hd512_f32"]
-                .map(|n| m80.as_ref().and_then(|m| m.load_function(n).ok()));
+        let flash_prefill_mma = [
+            "flash_prefill_mma_hd128_f32",
+            "flash_prefill_mma_hd256_f32",
+            "flash_prefill_mma_hd512_f32",
+            "flash_prefill_mma_hd64_f32",
+        ]
+        .map(|n| m80.as_ref().and_then(|m| m.load_function(n).ok()));
         let gemm_pipe = if cc_major >= 8 && !std::env::var("TLLM_GEMM_PIPE").is_ok_and(|v| v == "0" || v == "off") {
             m80.as_ref().and_then(|m| {
                 let gemm = m.load_function("gemm_bf16_pipe_f32").ok()?;
@@ -576,7 +580,7 @@ impl Kernels {
                 .map(|n| m80.as_ref().and_then(|m| m.load_function(n).ok()))
         };
         let flash_prefill_mma = if std::env::var("TLLM_FLASH_MMA").is_ok_and(|v| v == "0" || v == "off") {
-            [None, None, None]
+            [None, None, None, None]
         } else {
             flash_prefill_mma
         };
@@ -3642,8 +3646,48 @@ impl Kernels {
             128 => Some(0),
             256 => Some(1),
             512 => Some(2),
+            64 => Some(3),
             _ => None,
         }
+    }
+
+    /// Tensor-core flash prefill over a contiguous f16 `[cap, n_kv, hd]` KV cache (viewed as a single paged block;
+    /// `hd` 128/256/512 with the `mma` PTX). `q`/`out` are `[chunk, n_q, hd]` f32; the chunk starts at `start_pos`.
+    /// Returns `false` (and does nothing) when the kernel is unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_prefill_contig_f16(
+        &self,
+        out: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        k: &CudaSlice<u8>,
+        v: &CudaSlice<u8>,
+        table0: &CudaSlice<u32>,
+        start_pos: u32,
+        chunk_len: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+    ) -> Result<bool> {
+        let Some(slot) = Self::flash_mma_slot(head_dim) else { return Ok(false) };
+        let Some(func) = &self.flash_prefill_mma[slot] else { return Ok(false) };
+        if chunk_len < 4 || n_kv_heads == 0 || !n_q_heads.is_multiple_of(n_kv_heads) {
+            return Ok(false);
+        }
+        let (rows, threads) = [(128u32, 256u32), (64, 256), (32, 256), (128, 256)][slot];
+        let gqa = n_q_heads / n_kv_heads;
+        let cfg = LaunchConfig {
+            grid_dim: ((chunk_len * gqa).div_ceil(rows), n_kv_heads, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (block_size, window, softcap, kv_dtype) = (1u32 << 30, 0u32, 0.0f32, 0u32);
+        let mut lb = self.stream.launch_builder(func);
+        lb.arg(out).arg(q).arg(k).arg(v).arg(table0).arg(&start_pos).arg(&chunk_len).arg(&block_size);
+        lb.arg(&n_q_heads).arg(&n_kv_heads).arg(&scale).arg(&window).arg(&softcap).arg(&kv_dtype);
+        // SAFETY: caller guarantees the cache holds `start_pos + chunk_len` tokens and the buffers are sized for the chunk.
+        unsafe { lb.launch(cfg) }?;
+        Ok(true)
     }
 
     /// [`Self::paged_attn_prefill`] with the tensor-core path switchable (`allow_mma = false`
@@ -3676,7 +3720,7 @@ impl Kernels {
             if let Some(func) = &self.flash_prefill_mma[slot] {
                 // (rows per CTA, threads per CTA) — must match the `fa_entry!` configs in
                 // tllm-kernels/src/kernels/flash_mma.rs.
-                let (rows, threads) = [(128u32, 256u32), (64, 256), (32, 256)][slot];
+                let (rows, threads) = [(128u32, 256u32), (64, 256), (32, 256), (128, 256)][slot];
                 let gqa = n_q_heads / n_kv_heads;
                 let cfg = LaunchConfig {
                     grid_dim: ((chunk_len * gqa).div_ceil(rows), n_kv_heads, 1),
