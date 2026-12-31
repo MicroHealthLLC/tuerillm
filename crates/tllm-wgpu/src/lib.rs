@@ -28,6 +28,7 @@ pub mod qdot;
 pub mod shaders;
 pub mod spec;
 pub(crate) mod stream;
+pub(crate) mod tile_gemm;
 pub(crate) mod uma_mem;
 pub mod wview;
 
