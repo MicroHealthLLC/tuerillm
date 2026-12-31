@@ -78,6 +78,8 @@ pub(crate) struct LingModel {
     pub(crate) v_head: usize,
     pub(crate) kv_lora: usize,
     pub(crate) rope_base: f64,
+    /// M-RoPE files (`rope.dimension_sections` present) rotate half-split (NEOX) pairs; text-only files consecutive pairs.
+    pub(crate) rope_neox: bool,
     pub(crate) kv_dims: Vec<usize>,
     pub(crate) initial: Vec<Option<LayerRecurrentState>>,
     pub(crate) snapshot_bytes: usize,
@@ -245,6 +247,7 @@ impl LingModel {
             v_head,
             kv_lora,
             rope_base: cfg.rope_base,
+            rope_neox: gguf.arch_key("rope.dimension_sections").is_some(),
             kv_dims,
             initial,
             snapshot_bytes,
@@ -252,15 +255,17 @@ impl LingModel {
     }
 }
 
-/// Consecutive-pair ("norm") RoPE over the first `n_rot` entries.
-fn rope_pairs(v: &mut [f32], pos: usize, n_rot: usize, base: f64) {
-    for i in 0..n_rot / 2 {
+/// RoPE over the first `n_rot` entries: consecutive pairs ("norm") or half-split pairs (NEOX).
+fn rope_pairs(v: &mut [f32], pos: usize, n_rot: usize, base: f64, neox: bool) {
+    let half = n_rot / 2;
+    for i in 0..half {
         let inv = 1.0 / base.powf((2 * i) as f64 / n_rot as f64);
         let ang = pos as f64 * inv;
         let (s, c) = (ang.sin() as f32, ang.cos() as f32);
-        let (x0, x1) = (v[2 * i], v[2 * i + 1]);
-        v[2 * i] = x0 * c - x1 * s;
-        v[2 * i + 1] = x0 * s + x1 * c;
+        let (a, b) = if neox { (i, i + half) } else { (2 * i, 2 * i + 1) };
+        let (x0, x1) = (v[a], v[b]);
+        v[a] = x0 * c - x1 * s;
+        v[b] = x0 * s + x1 * c;
     }
 }
 
@@ -460,7 +465,7 @@ impl CpuGgufBackend {
             let dst = &mut cache.k[il][pos * row..(pos + 1) * row];
             dst.copy_from_slice(&kv_all[t * row..(t + 1) * row]);
             rms_norm(&mut dst[..lat], &w.kv_norm, eps);
-            rope_pairs(&mut dst[lat..], pos, rope, m.rope_base);
+            rope_pairs(&mut dst[lat..], pos, rope, m.rope_base, m.rope_neox);
         }
         let mut ctx = vec![0.0f32; t_n * nh * vh];
         let mut qv = vec![0.0f32; lat + rope];
@@ -474,7 +479,7 @@ impl CpuGgufBackend {
                     qv[r] = kb.iter().zip(&qrow[..nope]).map(|(a, b)| a * b).sum();
                 }
                 qv[lat..].copy_from_slice(&qrow[nope..]);
-                rope_pairs(&mut qv[lat..], p, rope, m.rope_base);
+                rope_pairs(&mut qv[lat..], p, rope, m.rope_base, m.rope_neox);
                 let mut scores: Vec<f32> = (0..=p)
                     .map(|j| {
                         let k = &cache.k[il][j * row..(j + 1) * row];

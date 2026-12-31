@@ -68,7 +68,11 @@ pub(crate) fn build_synthetic_ling_gguf(tag: &str, q_lora: bool) -> std::path::P
         .kv("bailingmoe3.expert_weights_scale", Value::F32(2.5))
         .kv("bailingmoe3.expert_weights_norm", Value::Bool(true));
     if q_lora {
-        b = b.kv("bailingmoe3.attention.q_lora_rank", Value::U32(12));
+        // The q-lora variant also exercises the M-RoPE (half-split pair) rotation.
+        b = b.kv("bailingmoe3.attention.q_lora_rank", Value::U32(12)).kv(
+            "bailingmoe3.rope.dimension_sections",
+            Value::Array([1u32, 1, 0, 0].iter().map(|&v| Value::U32(v)).collect()),
+        );
     }
     let mut seed = 1.0f32;
     let mut w = |b: Builder, name: &str, dims: &[u64]| -> Builder {
