@@ -22,8 +22,7 @@
 use crate::math;
 use core::arch::nvptx::*;
 
-#[path = "../../../tllm-core/src/iq_grids.rs"]
-mod iq_grids;
+use crate::iq_grids;
 
 static IQ2XXS_GRID: [u32; 512] = iq_grids::IQ2XXS_GRID;
 static IQ2XS_GRID: [u32; 1024] = iq_grids::IQ2XS_GRID;
@@ -675,6 +674,63 @@ unsafe fn warp_sum(v: f32) -> f32 {
         off >>= 1;
     }
     acc
+}
+
+/// One warp (all 32 lanes, converged) dots one weight row with one `ActQ8` row: lane `l` handles
+/// word group `l % (QI / VDR)` of block `l / (QI / VDR)` and strides by `32 * VDR / QI` blocks.
+/// Every lane returns the full row total. Used by the per-backend MoE expert kernels.
+#[inline(always)]
+unsafe fn warp_row<T: Q>(row: *const u8, act: *const u8, n_in: u32, lane: u32) -> f32 {
+    let nb = n_in / T::QK;
+    let tpb = T::QI / T::VDR;
+    let per_iter = 32 * T::VDR / T::QI;
+    let kqs = T::VDR * (lane % tpb);
+    let mut kbx = lane / tpb;
+    let mut acc = 0.0f32;
+    while kbx < nb {
+        acc += T::dot(row.add(kbx as usize * T::BYTES), act.add(kbx as usize * (T::QK as usize / 32) * 40), kqs);
+        kbx += per_iter;
+    }
+    warp_sum(acc)
+}
+
+/// `true` when [`dot_row_warp`] has a native `dp4a` kernel for GGUF type id `ty` at width `n_in`.
+#[inline(always)]
+pub fn dot_row_native(ty: u32, n_in: u32) -> bool {
+    match ty {
+        3 | 7 | 20 => n_in % 32 == 0,
+        42 | 44 => n_in % 64 == 0,
+        41 => n_in % 128 == 0,
+        10 | 11 | 16 | 17 | 18 | 19 | 21 | 22 | 23 | 29 | 34 | 35 => n_in % 256 == 0,
+        _ => false,
+    }
+}
+
+/// Warp-wide dot of one native-format weight row with an `ActQ8` row (see [`dot_row_native`]).
+/// Returns the total on every lane (0 for types without a native kernel).
+#[inline(always)]
+pub unsafe fn dot_row_warp(ty: u32, row: *const u8, act: *const u8, n_in: u32, lane: u32) -> f32 {
+    match ty {
+        3 => warp_row::<TQ41>(row, act, n_in, lane),
+        7 => warp_row::<TQ51>(row, act, n_in, lane),
+        20 => warp_row::<TIQ4NL>(row, act, n_in, lane),
+        23 => warp_row::<TIQ4XS>(row, act, n_in, lane),
+        10 => warp_row::<TQ2K>(row, act, n_in, lane),
+        11 => warp_row::<TQ3K>(row, act, n_in, lane),
+        34 => warp_row::<TTQ10>(row, act, n_in, lane),
+        35 => warp_row::<TTQ20>(row, act, n_in, lane),
+        44 => warp_row::<TNVFP4>(row, act, n_in, lane),
+        16 => warp_row::<TIQ2XXS>(row, act, n_in, lane),
+        17 => warp_row::<TIQ2XS>(row, act, n_in, lane),
+        22 => warp_row::<TIQ2S>(row, act, n_in, lane),
+        18 => warp_row::<TIQ3XXS>(row, act, n_in, lane),
+        21 => warp_row::<TIQ3S>(row, act, n_in, lane),
+        19 => warp_row::<TIQ1S>(row, act, n_in, lane),
+        29 => warp_row::<TIQ1M>(row, act, n_in, lane),
+        41 => warp_row::<TQ10>(row, act, n_in, lane),
+        42 => warp_row::<TQ20>(row, act, n_in, lane),
+        _ => 0.0,
+    }
 }
 
 #[inline(always)]
