@@ -36,7 +36,11 @@ use tllm_core::device_sample::SampleCandidates;
 
 mod dory;
 mod fused;
+mod mimo;
 mod nemh;
+pub(crate) use mimo::upload_split_qkv;
+#[cfg(test)]
+mod mimo_test;
 mod ssm;
 
 pub(crate) const PARAM_SLOT: u64 = 256;
@@ -1203,6 +1207,8 @@ pub(crate) struct GpuDecoder {
     attn_part: wgpu::Buffer,
     /// Ripple value-residual scratch (`x0` and the lerped V input), grown with the batch.
     vres: Option<VresBufs>,
+    /// MiMo-V2 attention kernels (V pad, sink attention) and per-layer sink buffers.
+    mimo: mimo::MimoPipes,
     /// Nemotron-H Mamba-2 / squared-ReLU kernels.
     ssm: ssm::SsmPipes,
     /// Nemotron-H fusions (add+RMSNorm, fused router+jobs, expert-grouped jobs, relu2/combine fusions).
@@ -1332,6 +1338,7 @@ impl GpuDecoder {
         let mut out = HashMap::new();
         self.pipes.names(&mut out);
         self.fused.names(&mut out);
+        self.mimo.names(&mut out);
         self.ssm.names(&mut out);
         self.nemh.names(&mut out);
         self.dory.names(&mut out);
@@ -1612,8 +1619,11 @@ impl GpuDecoder {
         let device = &accel.device;
         let dense_names = dense_weight_names(&desc);
         for n in &dense_names {
+            // `<fused>#q|k|v` (MiMo split QKV) are row ranges of the fused tensor.
+            let full = *n;
+            let n = full.split('#').next().unwrap_or(full);
             let ty = inner.gguf.tensor(n).map(|t| format!("{:?}", t.ty)).unwrap_or_default();
-            let Some(w) = accel.gpu_weight(n) else {
+            let Some(w) = accel.gpu_weight(full) else {
                 let why = if inner
                     .gguf
                     .tensor(n)
@@ -1828,6 +1838,18 @@ impl GpuDecoder {
             })
             .collect();
         let attn_part = scratch_buf(device, "attn_part", desc.n_q_heads * fused::MAX_SPLITS * (desc.head_dim + 2));
+        let mimo = mimo::MimoPipes::new(
+            device,
+            desc.layers
+                .iter()
+                .map(|l| match &l.mixer {
+                    DecodeMixer::Attention { mimo: Some(mx), .. } => {
+                        mx.sinks.as_ref().map(|w| f32_buf(device, "mimo_sinks", w))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        );
         let ssm = ssm::SsmPipes::new(device, &pipes);
         let nemh = nemh::NemhPipes::new(device);
         let dory = dory::DoryPipes::new(device, &pipes);
@@ -1840,6 +1862,7 @@ impl GpuDecoder {
             fused_qkw,
             attn_part,
             vres: None,
+            mimo,
             ssm,
             nemh,
             last_dispatches: std::sync::atomic::AtomicUsize::new(0),
@@ -2943,9 +2966,12 @@ impl GpuDecoder {
                         swa,
                         window,
                         vres_blend,
+                        mimo,
                         ..
                     } => {
                         let kv_dim = *n_kv_heads * hd;
+                        // MiMo-V2: `attn_output` reads `n_q_heads * v_dim` (compact) attention output.
+                        let wo_in = mimo.as_ref().map_or(q_dim, |mx| n_qh * mx.v_dim);
                         if *gate_packed {
                             matmul(&mut r, wq, &s.xn, &s.q_packed, hidden, 2 * q_dim, m)?;
                             let len = m * q_dim;
@@ -2969,6 +2995,12 @@ impl GpuDecoder {
                                 matmul(&mut r, wv, &vr.vin, &s.v, hidden, kv_dim, m)?;
                             }
                             (Some(_), None) => bail!("value residual scratch missing"),
+                            _ if mimo.is_some() => {
+                                // V projects `v_dim` wide; zero-pad to `head_dim` per head into the cache-width scratch.
+                                let vd = mimo.as_ref().map_or(hd, |mx| mx.v_dim);
+                                matmul(&mut r, wv, &s.xn, &s.kn, hidden, *n_kv_heads * vd, m)?;
+                                self.mimo.pad_v(&mut r, &s.kn, &s.v, m * *n_kv_heads, vd, hd)?;
+                            }
                             _ => matmul(&mut r, wv, &s.xn, &s.v, hidden, kv_dim, m)?,
                         }
                         if let Some(wg) = w_attn_gate {
@@ -3050,7 +3082,18 @@ impl GpuDecoder {
                             }
                         }
 
-                        if m == 1 {
+                        if let Some(mx) = mimo {
+                            self.mimo.attention(
+                                &mut r,
+                                (cur_q, &gs.k[slot], &gs.v[slot]),
+                                self.mimo.sinks[ph].as_ref(),
+                                &self.dummy_bias,
+                                &s.attn,
+                                (n_qh, *n_kv_heads, hd, mx.v_dim),
+                                (m, pos, window.unwrap_or(0)),
+                                (d.attn_scale, mx.value_scale),
+                            )?;
+                        } else if m == 1 {
                             let len = pos + 1;
                             let k_start = window.map_or(0, |w| pos.saturating_sub(w.saturating_sub(1)));
                             if no_fuse {
@@ -3122,7 +3165,7 @@ impl GpuDecoder {
                             matmul_raw(&mut r, wo, &s.attn, &s.o, q_dim, hidden, m)?;
                             o_scale = accel.gpu_weight(wo).map_or(1.0, |w| w.scale);
                         } else {
-                            matmul(&mut r, wo, &s.attn, &s.o, q_dim, hidden, m)?;
+                            matmul(&mut r, wo, &s.attn, &s.o, wo_in, hidden, m)?;
                         }
                     }
                     DecodeMixer::ShortConv { in_proj, out_proj, l_cache, .. } => {

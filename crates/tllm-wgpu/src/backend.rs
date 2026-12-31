@@ -1388,6 +1388,20 @@ impl WgpuBackend {
                 && t.dims.len() >= 2
                 && has_wgsl_matvec_for(t.ty, t.dims[0] as usize)
             {
+                if cfg.family == crate::config::Family::Mimo2 && t.name.ends_with(".attn_qkv.weight") {
+                    // MiMo-V2 fused QKV: registered as `#q` / `#k` / `#v` row-range weights for the resident graph.
+                    gpu_bytes += t.n_bytes() as u64;
+                    crate::gpu_decode::upload_split_qkv(
+                        &device,
+                        &gguf,
+                        t,
+                        &cfg,
+                        layer_of_tensor(&t.name),
+                        file_views.as_ref(),
+                        &mut weights,
+                    )?;
+                    continue;
+                }
                 let bytes = gguf.tensor_bytes(t)?;
                 let n_out = t.dims[1] as usize;
                 gpu_bytes += bytes.len() as u64;
