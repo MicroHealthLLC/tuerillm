@@ -544,6 +544,12 @@ fn mmvq_force_int8_act() -> bool {
         || MMVQ_INT8_ACT_FORCE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Largest row count routed through the chunked `mmvq` kernels (8 rows per launch). `TLLM_MMVQ_MAX_ROWS` overrides.
+fn mmvq_max_rows() -> u32 {
+    static F: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("TLLM_MMVQ_MAX_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(32))
+}
+
 /// Block width (elements) of `ty` when it has a native `mmvq` decode kernel.
 pub fn mmvq_block_elems(ty: tllm_gguf::GgmlType) -> Option<u32> {
     MMVQ_TYPES.iter().find(|(t, _, _)| *t == ty).map(|(_, _, qk)| *qk)
@@ -2902,7 +2908,7 @@ impl Kernels {
         ty: tllm_gguf::GgmlType,
     ) -> Result<bool> {
         let Some(idx) = self.mmvq_index(ty, n_in) else { return Ok(false) };
-        if m == 0 || m > 8 {
+        if m == 0 || m > mmvq_max_rows() {
             return Ok(false);
         }
         // Types with older dedicated kernels (Q4_0/Q5_0/Q4_K/Q5_K/Q6_K): without a caller-provided int8 activation the
@@ -2941,17 +2947,27 @@ impl Kernels {
             &self.act_b8
         };
         let fns = &self.mmvq.as_ref().expect("checked").dense[idx];
-        let func = &fns[match m {
-            1 => 0,
-            2 => 1,
-            3 | 4 => 2,
-            _ => 3,
-        }];
+        let act_row_bytes = (n_in as usize / 32) * 40;
         let cfg = LaunchConfig { grid_dim: (n_out.max(1), 1, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 };
-        let mut lb = self.stream.launch_builder(func);
-        lb.arg(y).arg(w).arg(act_ref).arg(&m).arg(&n_in).arg(&n_out);
-        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
-        unsafe { lb.launch(cfg) }?;
+        // Chunks of at most 8 activation rows: the weight tile is re-read per chunk (L2-resident for the small
+        // quantized projections), which is far cheaper than dequantizing the whole weight to bf16 per call.
+        let mut r0 = 0u32;
+        while r0 < m {
+            let mc = (m - r0).min(8);
+            let func = &fns[match mc {
+                1 => 0,
+                2 => 1,
+                3 | 4 => 2,
+                _ => 3,
+            }];
+            let mut yv = y.slice_mut(r0 as usize * n_out as usize..);
+            let av = act_ref.slice(r0 as usize * act_row_bytes..);
+            let mut lb = self.stream.launch_builder(func);
+            lb.arg(&mut yv).arg(w).arg(&av).arg(&mc).arg(&n_in).arg(&n_out);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+            unsafe { lb.launch(cfg) }?;
+            r0 += mc;
+        }
         Ok(true)
     }
 
@@ -3026,7 +3042,7 @@ impl Kernels {
             unsafe { lb_q.launch(q_cfg) }?;
             return self.gemv_w4_b8(y, w, &self.act_b8, m, n_in, n_out, ty);
         }
-        if (1..=8).contains(&m) && self.gemv_mmvq(y, w, x, x_act, m, n_in, n_out, ty)? {
+        if (1..=mmvq_max_rows()).contains(&m) && self.gemv_mmvq(y, w, x, x_act, m, n_in, n_out, ty)? {
             return Ok(());
         }
         if ty == FP8E4M3 && self.gemv_fp8(y, w, x, m, n_in, n_out)? {
