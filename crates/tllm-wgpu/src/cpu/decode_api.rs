@@ -32,6 +32,21 @@ pub(crate) enum DecodeFfn {
     },
 }
 
+/// MiMo-V2 attention extras of the resident graph.
+pub(crate) struct MimoDesc {
+    pub sinks: Option<Vec<f32>>,
+    pub v_dim: usize,
+    /// Folded into the attention output before `attn_output` (the projection is linear and bias-free).
+    pub value_scale: f32,
+}
+
+impl MimoDesc {
+    /// Names of the `[q | k | v]` row ranges of the fused tensor `fused`, which the GPU loader registers as weights.
+    pub(crate) fn split_names(fused: &str) -> [String; 3] {
+        ["q", "k", "v"].map(|c| format!("{fused}#{c}"))
+    }
+}
+
 /// Separate key / query projection names of a Gated DeltaProduct layer.
 pub(crate) struct DpWeights {
     pub wk: String,
@@ -69,6 +84,9 @@ pub(crate) enum DecodeMixer {
         window: Option<usize>,
         /// Ripple value residual: V is projected from `lerp(x0, attn_norm(x), blend)` (`x0` = scaled embeddings).
         vres_blend: Option<f32>,
+        /// MiMo-V2: attention sinks, `v_dim != head_dim` (V zero-padded in the cache), output scale. `wq`/`wk`/`wv`
+        /// then name row ranges of the fused `attn_qkv` tensor (`<name>#q`, `#k`, `#v`; see [`MimoDesc::split_names`]).
+        mimo: Option<MimoDesc>,
     },
     ShortConv {
         in_proj: String,
@@ -197,6 +215,7 @@ impl CpuGgufBackend {
                 | Family::Qwen35
                 | Family::NemotronH
                 | Family::Dory2
+                | Family::Mimo2
         ) || cfg.norm_kind != NormKind::RmsNorm
             || (cfg.act_kind == ActKind::SqRelu && !nemotron)
             || cfg.n_experts > 1024
@@ -222,12 +241,24 @@ impl CpuGgufBackend {
             let swa = cfg.is_swa.get(il).copied().unwrap_or(false);
             let mixer = match &lw.mixer {
                 MixerProj::Attention(attn) => {
-                    let QkvProj::Separate { wq, wk, wv, bq: None, bk: None, bv: None } = &attn.qkv else {
-                        return None;
+                    let (wq_n, wk_n, wv_n) = match &attn.qkv {
+                        QkvProj::Separate { wq, wk, wv, bq: None, bk: None, bv: None } => {
+                            (wq.name.clone(), wk.name.clone(), wv.name.clone())
+                        }
+                        QkvProj::Fused { wqkv, bqkv: None } if attn.mimo.is_some() => {
+                            let [q, k, v] = MimoDesc::split_names(&wqkv.name);
+                            (q, k, v)
+                        }
+                        _ => return None,
                     };
                     if attn.bo.is_some() {
                         return None;
                     }
+                    let mimo = attn.mimo.as_ref().map(|m| MimoDesc {
+                        sinks: m.sinks.clone(),
+                        v_dim: m.v_dim,
+                        value_scale: m.value_scale,
+                    });
                     let (w_attn_gate, gate_packed) = match &attn.attn_gate {
                         None => (None, false),
                         Some(AttnGateProj::Separate(w)) => (Some(w.name.clone()), false),
@@ -236,9 +267,9 @@ impl CpuGgufBackend {
                     DecodeMixer::Attention {
                         q_norm: attn.q_norm.clone(),
                         k_norm: attn.k_norm.clone(),
-                        wq: wq.name.clone(),
-                        wk: wk.name.clone(),
-                        wv: wv.name.clone(),
+                        wq: wq_n,
+                        wk: wk_n,
+                        wv: wv_n,
                         wo: attn.wo.name.clone(),
                         w_attn_gate,
                         gate_packed,
@@ -247,6 +278,7 @@ impl CpuGgufBackend {
                         swa,
                         window: (swa && cfg.sliding_window > 0).then_some(cfg.sliding_window),
                         vres_blend: attn.vres_blend,
+                        mimo,
                     }
                 }
                 MixerProj::ShortConv(sc) => DecodeMixer::ShortConv {
