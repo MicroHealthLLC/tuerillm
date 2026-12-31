@@ -551,6 +551,8 @@ fn mmq_smem_bytes(ty: tllm_gguf::GgmlType, nt: u32) -> u32 {
     2 * 64 * (16 * nch + 16) + 2 * 336 * 8 * nt + tbl
 }
 /// Upper bound passed to `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` for the mmq kernels (IQ2_S / IQ1, `NT = 8`: 65 KiB).
+/// `.minnctapersm` of the mmq kernels (register cap `65536 / (128 * n)`).
+const MMQ_MIN_CTAS: u32 = 2;
 const MMQ_SMEM_MAX: i32 = 96 * 1024;
 
 /// Routes the legacy types through `mmvq` regardless of the environment (unit tests; [`prefer_native_mmvq`]).
@@ -668,6 +670,13 @@ impl Kernels {
                 "gemma_mm_repacked_128x64",
             ] {
                 patch_launch_bounds(&mut ptx_sm80, entry, 256, 2);
+            }
+            // 128-thread mmq CTAs: without a bound ptxas caps them at 64 registers and serializes the MMA -> epilogue
+            // chains of the `NT` token tiles; with it the tiles interleave.
+            for (_, n, _) in MMVQ_TYPES.iter() {
+                for nt in [1, 2, 4, 8] {
+                    patch_launch_bounds(&mut ptx_sm80, &format!("mmq_{n}_nt{nt}"), 128, MMQ_MIN_CTAS);
+                }
             }
             ctx.load_module(Ptx::from_src(ptx_sm80))
                 .map_err(|e| tracing::warn!("sm_80 PTX module failed to load ({e}); tensor-core kernels disabled"))
@@ -3005,7 +3014,7 @@ impl Kernels {
         let mmq = self.mmq_iq.get(idx).and_then(|f| f.as_ref()).filter(|_| n_in.is_multiple_of(256) && w_slack);
         static MMQ_MIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         let mmq_min =
-            *MMQ_MIN.get_or_init(|| std::env::var("TLLM_MMQ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(17));
+            *MMQ_MIN.get_or_init(|| std::env::var("TLLM_MMQ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(3));
         let mmq_min = if mc.is_some() { mmq_min } else { mmq_min.min(9) };
         if m == 0
             || m > if mmq.is_some() {

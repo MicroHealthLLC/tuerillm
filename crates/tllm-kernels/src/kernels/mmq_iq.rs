@@ -338,6 +338,20 @@ impl MQ for MQ5K {
 }
 
 #[inline(always)]
+unsafe fn mma_k32(a: [u32; 4], b: [u32; 2], c: [i32; 4]) -> [i32; 4] {
+    let (d0, d1, d2, d3): (i32, i32, i32, i32);
+    core::arch::asm!(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{{d0},{d1},{d2},{d3}}}, {{{a0},{a1},{a2},{a3}}}, {{{b0},{b1}}}, {{{c0},{c1},{c2},{c3}}};",
+        d0 = out(reg32) d0, d1 = out(reg32) d1, d2 = out(reg32) d2, d3 = out(reg32) d3,
+        a0 = in(reg32) a[0], a1 = in(reg32) a[1], a2 = in(reg32) a[2], a3 = in(reg32) a[3],
+        b0 = in(reg32) b[0], b1 = in(reg32) b[1],
+        c0 = in(reg32) c[0], c1 = in(reg32) c[1], c2 = in(reg32) c[2], c3 = in(reg32) c[3],
+        options(pure, nomem, nostack),
+    );
+    [d0, d1, d2, d3]
+}
+
+#[inline(always)]
 unsafe fn mma_k16(a0: u32, a1: u32, b: u32, c: [i32; 4]) -> [i32; 4] {
     let (d0, d1, d2, d3): (i32, i32, i32, i32);
     core::arch::asm!(
@@ -490,22 +504,35 @@ unsafe fn mmq<T: MQ, const NT: usize>(y: *mut f32, w: *const u8, act: *const u8,
                 let sb: u32 = $sb;
             let fa = T::frag(pa, sb, t, tb);
                 let fb = T::frag(pb, sb, t, tb);
-                macro_rules! tile {
+                // Issue the MMAs of all `NT` token tiles first, then run the epilogues, so the tensor-core latency of
+                // one tile overlaps the loads / MMAs of the next instead of serializing tile after tile.
+                let mut xl = [[0i32; 4]; NT];
+                let mut xh = [[0i32; 4]; NT];
+                macro_rules! mma_tile {
                     ($i:literal) => {{
                         let bp = ap + ($i * 8 + g) * ARS + sb * 40 + 8 + 4 * t;
                         let (b0, b1) = (lds(bp), lds(bp + 16));
+                        if T::SPLIT {
+                            xl[$i] = mma_k16(fa.a[0], fb.a[0], b0, MAGIC4);
+                            xh[$i] = mma_k16(fa.a[1], fb.a[1], b1, MAGIC4);
+                        } else {
+                            xl[$i] = mma_k32([fa.a[0], fb.a[0], fa.a[1], fb.a[1]], [b0, b1], MAGIC4);
+                        }
+                    }};
+                }
+                macro_rules! epi_tile {
+                    ($i:literal) => {{
                         let pd = ap + ($i * 8 + 2 * t) * ARS + sb * 40;
                         let (da0, da1) = (ldsf(pd), ldsf(pd + ARS));
                         let r = &mut acc[$i];
                         if T::SPLIT {
-                            let lo_a = mma_k16(fa.a[0], fb.a[0], b0, MAGIC4);
-                            let hi_a = mma_k16(fa.a[1], fb.a[1], b1, MAGIC4);
+                            let (lo_a, hi_a) = (xl[$i], xh[$i]);
                             r[0] += da0 * (unmagic(lo_a[0]) * fa.s[0] + unmagic(hi_a[0]) * fa.s[1]);
                             r[1] += da1 * (unmagic(lo_a[1]) * fa.s[0] + unmagic(hi_a[1]) * fa.s[1]);
                             r[2] += da0 * (unmagic(lo_a[2]) * fb.s[0] + unmagic(hi_a[2]) * fb.s[1]);
                             r[3] += da1 * (unmagic(lo_a[3]) * fb.s[0] + unmagic(hi_a[3]) * fb.s[1]);
                         } else {
-                            let x = mma_k16(fa.a[1], fb.a[1], b1, mma_k16(fa.a[0], fb.a[0], b0, MAGIC4));
+                            let x = xl[$i];
                             r[0] += (da0 * fa.s[0]) * unmagic(x[0]);
                             r[1] += (da1 * fa.s[0]) * unmagic(x[1]);
                             r[2] += (da0 * fb.s[0]) * unmagic(x[2]);
@@ -520,7 +547,8 @@ unsafe fn mmq<T: MQ, const NT: usize>(y: *mut f32, w: *const u8, act: *const u8,
                         }
                     }};
                 }
-                rep!(NT, tile);
+                rep!(NT, mma_tile);
+                rep!(NT, epi_tile);
             }};
         }
         let mut sb0 = 0u32;
