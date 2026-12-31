@@ -66,7 +66,7 @@ const KV_FP4: [u32; 4] = [pack4([0, 1, 2, 3]), pack4([4, 6, 8, 12]), pack4([0, -
 #[inline(always)]
 unsafe fn ld4(p: *const u8) -> u32 {
     let o: u32;
-    core::arch::asm!("ld.global.nc.b32 {o}, [{p}];", o = out(reg32) o, p = in(reg64) p, options(readonly, nostack));
+    core::arch::asm!("ld.global.nc.b32 {o}, [{p}];", o = out(reg32) o, p = in(reg64) p, options(pure, readonly, nostack));
     o
 }
 
@@ -76,7 +76,7 @@ unsafe fn ld2(p: *const u8) -> u32 {
     let o: u32;
     core::arch::asm!(
         "{{ .reg .b32 %lo, %hi; ld.global.nc.u16 %lo, [{p}]; ld.global.nc.u16 %hi, [{p}+2]; bfi.b32 {o}, %hi, %lo, 16, 16; }}",
-        o = out(reg32) o, p = in(reg64) p, options(readonly, nostack),
+        o = out(reg32) o, p = in(reg64) p, options(pure, readonly, nostack),
     );
     o
 }
@@ -84,14 +84,14 @@ unsafe fn ld2(p: *const u8) -> u32 {
 #[inline(always)]
 unsafe fn ldu16(p: *const u8) -> u32 {
     let o: u32;
-    core::arch::asm!("{{ .reg .b16 %h; ld.global.nc.u16 %h, [{p}]; cvt.u32.u16 {o}, %h; }}", o = out(reg32) o, p = in(reg64) p, options(readonly, nostack));
+    core::arch::asm!("{{ .reg .b16 %h; ld.global.nc.u16 %h, [{p}]; cvt.u32.u16 {o}, %h; }}", o = out(reg32) o, p = in(reg64) p, options(pure, readonly, nostack));
     o
 }
 
 #[inline(always)]
 unsafe fn ldu8(p: *const u8) -> u32 {
     let o: u32;
-    core::arch::asm!("{{ .reg .b16 %h; ld.global.nc.u8 %h, [{p}]; cvt.u32.u8 {o}, %h; }}", o = out(reg32) o, p = in(reg64) p, options(readonly, nostack));
+    core::arch::asm!("{{ .reg .b16 %h; ld.global.nc.u8 %h, [{p}]; cvt.u32.u8 {o}, %h; }}", o = out(reg32) o, p = in(reg64) p, options(pure, readonly, nostack));
     o
 }
 
@@ -100,7 +100,7 @@ unsafe fn ldf16(p: *const u8) -> f32 {
     let o: u32;
     core::arch::asm!(
         "{{ .reg .b16 %h; .reg .f32 %f; ld.global.nc.b16 %h, [{p}]; cvt.f32.f16 %f, %h; mov.b32 {o}, %f; }}",
-        o = out(reg32) o, p = in(reg64) p, options(readonly, nostack),
+        o = out(reg32) o, p = in(reg64) p, options(pure, readonly, nostack),
     );
     f32::from_bits(o)
 }
@@ -118,7 +118,7 @@ fn f16bits(h: u32) -> f32 {
 fn dp4a(a: u32, b: u32, c: i32) -> i32 {
     let o: i32;
     unsafe {
-        core::arch::asm!("dp4a.s32.s32 {d}, {a}, {b}, {c};", d = out(reg32) o, a = in(reg32) a, b = in(reg32) b, c = in(reg32) c);
+        core::arch::asm!("dp4a.s32.s32 {d}, {a}, {b}, {c};", d = out(reg32) o, a = in(reg32) a, b = in(reg32) b, c = in(reg32) c, options(pure, nomem, nostack));
     }
     o
 }
@@ -127,7 +127,7 @@ fn dp4a(a: u32, b: u32, c: i32) -> i32 {
 fn prmt(a: u32, b: u32, s: u32) -> u32 {
     let o: u32;
     unsafe {
-        core::arch::asm!("prmt.b32 {o}, {a}, {b}, {s};", o = out(reg32) o, a = in(reg32) a, b = in(reg32) b, s = in(reg32) s);
+        core::arch::asm!("prmt.b32 {o}, {a}, {b}, {s};", o = out(reg32) o, a = in(reg32) a, b = in(reg32) b, s = in(reg32) s, options(pure, nomem, nostack));
     }
     o
 }
@@ -660,6 +660,140 @@ qtype!(TTQ10, 256, 8, 1, 54, |w, a, iqs| {
 });
 
 // ---------------------------------------------------------------------------------------------
+// Legacy types (previously one-off kernels): ported so the MoE `ids` path covers every K-quant and
+// so the same warp/CTA structure serves them at `m = 1..8`.
+// ---------------------------------------------------------------------------------------------
+
+qtype!(TQ40, 32, 4, 2, 18, |w, a, iqs| {
+    let mut s = 0i32;
+    let mut i = 0;
+    while i < 2 {
+        let v = ld2(w.add(2 + 4 * (iqs + i) as usize));
+        s = dp4a(v & 0x0f0f_0f0f, aq(a, iqs + i), s);
+        s = dp4a((v >> 4) & 0x0f0f_0f0f, aq(a, iqs + i + 4), s);
+        i += 1;
+    }
+    let dx = ad(a);
+    ldf16(w) * (dx * (s as f32) - 4.0 * dx * (asum(a) as f32))
+});
+
+qtype!(TQ50, 32, 4, 2, 22, |w, a, iqs| {
+    let qh = ld2(w.add(2));
+    let mut s = 0i32;
+    let mut i = 0;
+    while i < 2 {
+        let vl = ld2(w.add(6 + 4 * (iqs + i) as usize));
+        let (v0, v1) = q5_hi(vl, qh >> (4 * (iqs + i)));
+        s = dp4a(v0, aq(a, iqs + i), s);
+        s = dp4a(v1, aq(a, iqs + i + 4), s);
+        i += 1;
+    }
+    let dx = ad(a);
+    ldf16(w) * (dx * (s as f32) - 8.0 * dx * (asum(a) as f32))
+});
+
+qtype!(TQ80, 32, 8, 2, 34, |w, a, iqs| {
+    let mut s = 0i32;
+    let mut i = 0;
+    while i < 2 {
+        s = dp4a(ld2(w.add(2 + 4 * (iqs + i) as usize)), aq(a, iqs + i), s);
+        i += 1;
+    }
+    ldf16(w) * ad(a) * (s as f32)
+});
+
+/// Unpack the Q4_K / Q5_K 6-bit `(scale, min)` pairs for sub-blocks `2j, 2j + 1` (as llama.cpp does).
+#[inline(always)]
+unsafe fn k4_scales(sc: *const u8, j: u32) -> (u32, u32) {
+    let jm = j & 1;
+    let s0 = ldu16(sc.add(2 * jm as usize));
+    let s2 = ldu16(sc.add(2 * (jm + 2) as usize));
+    let s4 = ldu16(sc.add(2 * (jm + 4) as usize));
+    let hi = if j >= 2 { 0xffff_ffffu32 } else { 0 };
+    let a0 = ((s0 & 0x3f3f) & !hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi);
+    let a1 = ((s2 & 0x3f3f) & !hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi);
+    (a0 & 0xffff, a1 & 0xffff)
+}
+
+qtype!(TQ4K, 256, 32, 2, 144, |w, a, iqs| {
+    let boff = 2 * (iqs >> 3);
+    let k = (iqs >> 1) & 3;
+    let q4 = w.add(16 + 16 * boff as usize + 4 * k as usize);
+    let (v0, v1) = (ld4(q4), ld4(q4.add(16)));
+    let (sc, mm) = k4_scales(w.add(4), boff >> 1);
+    let mut sd = 0.0f32;
+    let mut sm = 0.0f32;
+    let mut i = 0u32;
+    while i < 2 {
+        let ab = a.add(40 * (boff + i) as usize);
+        let (u0, u1) = (aq(ab, k), aq(ab, k + 4));
+        let v0i = (v0 >> (4 * i)) & 0x0f0f_0f0f;
+        let v1i = (v1 >> (4 * i)) & 0x0f0f_0f0f;
+        let dot1 = dp4a(v1i, u1, dp4a(v0i, u0, 0));
+        let dot2 = dp4a(0x0101_0101, u1, dp4a(0x0101_0101, u0, 0));
+        let d8 = ad(ab);
+        sd += d8 * ((dot1 * ((sc >> (8 * i)) & 0xff) as i32) as f32);
+        sm += d8 * ((dot2 * ((mm >> (8 * i)) & 0xff) as i32) as f32);
+        i += 1;
+    }
+    ldf16(w) * sd - ldf16(w.add(2)) * sm
+});
+
+qtype!(TQ5K, 256, 32, 2, 176, |w, a, iqs| {
+    let boff = 2 * (iqs >> 3);
+    let k = (iqs >> 1) & 3;
+    let ql = w.add(48 + 16 * boff as usize + 4 * k as usize);
+    let qh = w.add(16 + 4 * k as usize);
+    let (vl0, vl1) = (ld4(ql), ld4(ql.add(16)));
+    let (vh0, vh1) = (ld4(qh) >> boff, ld4(qh.add(16)) >> boff);
+    let (sc, mm) = k4_scales(w.add(4), boff >> 1);
+    let mut sd = 0.0f32;
+    let mut sm = 0.0f32;
+    let mut i = 0u32;
+    while i < 2 {
+        let ab = a.add(40 * (boff + i) as usize);
+        let (u0, u1) = (aq(ab, k), aq(ab, k + 4));
+        let v0i = ((vl0 >> (4 * i)) & 0x0f0f_0f0f) | (((vh0 >> i) << 4) & 0x1010_1010);
+        let v1i = ((vl1 >> (4 * i)) & 0x0f0f_0f0f) | (((vh1 >> i) << 4) & 0x1010_1010);
+        let dot1 = dp4a(v0i, u0, dp4a(v1i, u1, 0));
+        let dot2 = dp4a(0x0101_0101, u0, dp4a(0x0101_0101, u1, 0));
+        let d8 = ad(ab);
+        sd += d8 * ((dot1 * ((sc >> (8 * i)) & 0xff) as i32) as f32);
+        sm += d8 * ((dot2 * ((mm >> (8 * i)) & 0xff) as i32) as f32);
+        i += 1;
+    }
+    ldf16(w) * sd - ldf16(w.add(2)) * sm
+});
+
+qtype!(TQ6K, 256, 32, 2, 210, |w, a, iqs| {
+    let boff = 4 * (iqs >> 4) + ((iqs & 15) >> 3);
+    let soff = 8 * (iqs >> 4) + ((iqs & 15) >> 2);
+    let vsh = 2 * ((iqs & 15) >> 3);
+    let vl0 = ld2(w.add(4 * iqs as usize));
+    let vl1 = ld2(w.add(4 * (iqs + 1) as usize));
+    let hq = 8 * (iqs >> 4) + (iqs & 7);
+    let vh0 = ld2(w.add(128 + 4 * hq as usize)) >> vsh;
+    let vh1 = ld2(w.add(128 + 4 * (hq + 1) as usize)) >> vsh;
+    let mut sumf = 0.0f32;
+    let mut i = 0u32;
+    while i < 2 {
+        let sc = ldu8(w.add(192 + soff as usize + 4 * i as usize)) as u8 as i8 as i32;
+        let ab = a.add(40 * (boff + 2 * i) as usize);
+        let iq8 = iqs & 7;
+        let q0 = ((vl0 >> (4 * i)) & 0x0f0f_0f0f) | (((vh0 >> (4 * i)) << 4) & 0x3030_3030);
+        let q1 = ((vl1 >> (4 * i)) & 0x0f0f_0f0f) | (((vh1 >> (4 * i)) << 4) & 0x3030_3030);
+        let (u0, u1) = (aq(ab, iq8), aq(ab, iq8 + 1));
+        let mut s = dp4a(q0, u0, 0);
+        s = dp4a(0xE0E0_E0E0, u0, s);
+        s = dp4a(q1, u1, s);
+        s = dp4a(0xE0E0_E0E0, u1, s);
+        sumf += ad(ab) * ((s * sc) as f32);
+        i += 1;
+    }
+    ldf16(w.add(208)) * sumf
+});
+
+// ---------------------------------------------------------------------------------------------
 // Kernel bodies.
 // ---------------------------------------------------------------------------------------------
 
@@ -698,10 +832,10 @@ unsafe fn warp_row<T: Q>(row: *const u8, act: *const u8, n_in: u32, lane: u32) -
 #[inline(always)]
 pub fn dot_row_native(ty: u32, n_in: u32) -> bool {
     match ty {
-        3 | 7 | 20 => n_in % 32 == 0,
+        2 | 3 | 6 | 7 | 8 | 20 => n_in % 32 == 0,
         42 | 44 => n_in % 64 == 0,
         41 => n_in % 128 == 0,
-        10 | 11 | 16 | 17 | 18 | 19 | 21 | 22 | 23 | 29 | 34 | 35 => n_in % 256 == 0,
+        10 | 11 | 12 | 13 | 14 | 16 | 17 | 18 | 19 | 21 | 22 | 23 | 29 | 34 | 35 => n_in % 256 == 0,
         _ => false,
     }
 }
@@ -729,6 +863,12 @@ pub unsafe fn dot_row_warp(ty: u32, row: *const u8, act: *const u8, n_in: u32, l
         29 => warp_row::<TIQ1M>(row, act, n_in, lane),
         41 => warp_row::<TQ10>(row, act, n_in, lane),
         42 => warp_row::<TQ20>(row, act, n_in, lane),
+        2 => warp_row::<TQ40>(row, act, n_in, lane),
+        6 => warp_row::<TQ50>(row, act, n_in, lane),
+        8 => warp_row::<TQ80>(row, act, n_in, lane),
+        12 => warp_row::<TQ4K>(row, act, n_in, lane),
+        13 => warp_row::<TQ5K>(row, act, n_in, lane),
+        14 => warp_row::<TQ6K>(row, act, n_in, lane),
         _ => 0.0,
     }
 }
@@ -765,7 +905,10 @@ unsafe fn mmvq_row<T: Q, const M: usize>(
     while kbx < nb {
         let wb = wrow.add(kbx as usize * T::BYTES);
         let kby = kbx as usize * (T::QK as usize / 32);
-        let mut j = 0usize;
+        // Column 0 is unconditional (`m >= 1`) so its weight decode dominates, and is CSE'd by, the
+        // identical decode of the guarded columns (one weight decode serves all `M` columns).
+        tmp[0] += T::dot(wb, act.add(kby * 40), kqs);
+        let mut j = 1usize;
         while j < M {
             if (j as u32) < m {
                 tmp[j] += T::dot(wb, act.add((j * nb32 + kby) * 40), kqs);
@@ -871,6 +1014,12 @@ mmvq_entries! {
     TIQ1M => [mmvq_iq1_m_m1, mmvq_iq1_m_m2, mmvq_iq1_m_m4, mmvq_iq1_m_m8, mmvq_ids_iq1_m],
     TQ10 => [mmvq_q1_0_m1, mmvq_q1_0_m2, mmvq_q1_0_m4, mmvq_q1_0_m8, mmvq_ids_q1_0],
     TQ20 => [mmvq_q2_0_m1, mmvq_q2_0_m2, mmvq_q2_0_m4, mmvq_q2_0_m8, mmvq_ids_q2_0],
+    TQ40 => [mmvq_q4_0_m1, mmvq_q4_0_m2, mmvq_q4_0_m4, mmvq_q4_0_m8, mmvq_ids_q4_0],
+    TQ50 => [mmvq_q5_0_m1, mmvq_q5_0_m2, mmvq_q5_0_m4, mmvq_q5_0_m8, mmvq_ids_q5_0],
+    TQ80 => [mmvq_q8_0_m1, mmvq_q8_0_m2, mmvq_q8_0_m4, mmvq_q8_0_m8, mmvq_ids_q8_0],
+    TQ4K => [mmvq_q4_k_m1, mmvq_q4_k_m2, mmvq_q4_k_m4, mmvq_q4_k_m8, mmvq_ids_q4_k],
+    TQ5K => [mmvq_q5_k_m1, mmvq_q5_k_m2, mmvq_q5_k_m4, mmvq_q5_k_m8, mmvq_ids_q5_k],
+    TQ6K => [mmvq_q6_k_m1, mmvq_q6_k_m2, mmvq_q6_k_m4, mmvq_q6_k_m8, mmvq_ids_q6_k],
 }
 
 /// FP8 E4M3 GEMV with f32 activations (`m` columns of `x`, one weight pass): 128-bit weight loads
@@ -895,7 +1044,7 @@ pub unsafe extern "ptx-kernel" fn gemv_fp8_e4m3_f32(
         core::arch::asm!(
             "ld.global.nc.v4.b32 {{{r0},{r1},{r2},{r3}}}, [{p}];",
             r0 = out(reg32) r0, r1 = out(reg32) r1, r2 = out(reg32) r2, r3 = out(reg32) r3,
-            p = in(reg64) wrow.add(k as usize), options(readonly, nostack),
+            p = in(reg64) wrow.add(k as usize), options(pure, readonly, nostack),
         );
         let words = [r0, r1, r2, r3];
         let mut c = 0usize;
