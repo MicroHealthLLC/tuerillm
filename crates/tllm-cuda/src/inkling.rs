@@ -2672,8 +2672,29 @@ impl InklingBackend {
 
     fn proj(&self, b: &Batch, w: &QuantWeight, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let mut out = self.buf(w.n_out)?;
-        w.matmul(&self.k, &mut out, x, None, b.m as u32)?;
+        self.matmul_w(w, &mut out, x, b.m)?;
         Ok(out)
+    }
+
+    /// `y = W x`; single-row decode of K-quant weights (opt-in `TLLM_INK_DENSE_ISQ`) quantizes `x` to int8 once
+    /// and uses the `dp4a` mmvq kernel (the activation-less fallback is ~5x slower).
+    fn matmul_w(&self, w: &QuantWeight, y: &mut CudaSlice<f32>, x: &CudaSlice<f32>, m: usize) -> Result<()> {
+        if m == 1 && w.ty == GgmlType::Q4K && w.n_in.is_multiple_of(256) && w.n_in / 32 * 40 <= ACT_CAP {
+            let mut acts = self.ik.acts.borrow_mut();
+            let nb = (w.n_in / 32) as u32;
+            let mut lb = self.s.launch_builder(&self.ik.quant_act);
+            lb.arg(&mut acts[2]).arg(x).arg(&nb);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
+            unsafe {
+                lb.launch(LaunchConfig {
+                    grid_dim: (nb.div_ceil(8), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }?;
+            return w.matmul(&self.k, y, x, Some(&acts[2]), 1);
+        }
+        w.matmul(&self.k, y, x, None, m as u32)
     }
 
     /// Routed experts of one layer; returns `[m, hidden]` (before the FFN post-conv).
@@ -3252,7 +3273,7 @@ impl InklingBackend {
         let mut normed = self.s.alloc_zeros::<f32>(n * h)?;
         self.k.rms_norm(&mut normed, &sel, &self.output_norm, self.cfg.eps, n as u32, h as u32)?;
         let mut logits = self.s.alloc_zeros::<f32>(n * v)?;
-        self.lm_head.as_ref().unwrap_or(&self.token_embd).matmul(&self.k, &mut logits, &normed, None, n as u32)?;
+        self.matmul_w(self.lm_head.as_ref().unwrap_or(&self.token_embd), &mut logits, &normed, n)?;
         if (self.cfg.logit_scale - 1.0).abs() > f32::EPSILON {
             self.k.scale(&mut logits, self.cfg.logit_scale, (n * v) as u32)?;
         }
@@ -3528,7 +3549,7 @@ impl InklingBackend {
         let mut normed = d.normed.borrow_mut();
         let mut logits = d.logits.borrow_mut();
         self.k.rms_norm(&mut normed, &mixed, &self.output_norm, self.cfg.eps, bucket as u32, h as u32)?;
-        self.lm_head.as_ref().unwrap_or(&self.token_embd).matmul(&self.k, &mut logits, &normed, None, bucket as u32)?;
+        self.matmul_w(self.lm_head.as_ref().unwrap_or(&self.token_embd), &mut logits, &normed, bucket)?;
         if (self.cfg.logit_scale - 1.0).abs() > f32::EPSILON {
             self.k.scale(&mut logits, self.cfg.logit_scale, (bucket * v) as u32)?;
         }
