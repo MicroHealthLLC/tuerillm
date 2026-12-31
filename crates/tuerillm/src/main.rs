@@ -57,7 +57,13 @@ mod wizard {
             .iter()
             .map(|r| {
                 let pack = r.best_pack.map(|p| p.name).unwrap_or("-");
-                format!("{}  {}  ({} · {:.1} GiB)", fit_tier_badge(r.tier, false), r.model_label, pack, r.download_gb)
+                format!(
+                    "{}  {}  ({} · {:.2} GB download)",
+                    fit_tier_badge(r.tier, false),
+                    r.model_label,
+                    pack,
+                    r.download_gb as f64 * 1.073_741_824
+                )
             })
             .collect();
         model_labels.push("Skip model selection for now".into());
