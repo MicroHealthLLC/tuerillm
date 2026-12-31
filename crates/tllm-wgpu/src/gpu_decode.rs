@@ -1536,8 +1536,12 @@ pub(crate) fn check_kquant_align(ty: GgmlType, n_in: usize) -> bool {
         | GgmlType::IQ2S
         | GgmlType::IQ1S
         | GgmlType::IQ1M
-        | GgmlType::IQ4XS => n_in.is_multiple_of(256),
-        GgmlType::IQ4NL => n_in.is_multiple_of(32),
+        | GgmlType::IQ4XS
+        | GgmlType::Q8K
+        | GgmlType::TQ1_0
+        | GgmlType::TQ2_0 => n_in.is_multiple_of(256),
+        GgmlType::IQ4NL | GgmlType::FP8E4M3 => n_in.is_multiple_of(32),
+        GgmlType::Q1_0 => n_in.is_multiple_of(128),
         GgmlType::Q2_0 | GgmlType::NVFP4 => n_in.is_multiple_of(64),
         GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::MXFP4 => {
             n_in.is_multiple_of(32)

@@ -2339,7 +2339,9 @@ pub fn matvec_iq1_m_wgsl() -> String {
 /// (the kernels read whole blocks, so a misaligned row would read out of bounds / the wrong data).
 /// Use this where tensors are uploaded so misaligned tensors fall back to the CPU.
 pub fn has_wgsl_matvec_for(ty: tllm_gguf::GgmlType, n_in: usize) -> bool {
-    has_wgsl_matvec(ty) && (n_in as u64).is_multiple_of(ty.block().0)
+    // FP8 is 1 weight / block on disk but the kernels walk 32-weight (32-byte) groups.
+    let be = if ty == tllm_gguf::GgmlType::FP8E4M3 { 32 } else { ty.block().0 };
+    has_wgsl_matvec(ty) && (n_in as u64).is_multiple_of(be)
 }
 
 /// Minimum activation rows to switch from matvec to the tiled shared-memory prefill GEMM.
@@ -3464,6 +3466,16 @@ pub(crate) struct PrefillAttnParams {
     pub(crate) softcap: f32,
 }
 
+/// Types served by the generated kernels beyond the hand-listed set (kept in a table so adding a type
+/// is one line): `Q8_K`, ternary `TQ1_0` / `TQ2_0`, `Q1_0` and OCP `FP8` (E4M3).
+pub(crate) const XQ_TYPES: [tllm_gguf::GgmlType; 5] = [
+    tllm_gguf::GgmlType::Q8K,
+    tllm_gguf::GgmlType::TQ1_0,
+    tllm_gguf::GgmlType::TQ2_0,
+    tllm_gguf::GgmlType::Q1_0,
+    tllm_gguf::GgmlType::FP8E4M3,
+];
+
 /// Subgroup-reduction decode matvec pipelines (see [`crate::kquant_shaders`]).
 pub(crate) struct SubgroupMatvecPipelines {
     pub(crate) q2_k: wgpu::ComputePipeline,
@@ -3530,6 +3542,9 @@ pub struct WgpuComputePipelines {
     pub(crate) matvec_iq1_m: wgpu::ComputePipeline,
     pub(crate) matvec_mxfp4: wgpu::ComputePipeline,
     pub(crate) matvec_nvfp4: wgpu::ComputePipeline,
+    /// Decode matvec for the extra generated types in [`XQ_TYPES`] (subgroup flavour when the
+    /// device has `SUBGROUP`, tree otherwise; only the active flavour is compiled).
+    pub(crate) xq: Vec<(tllm_gguf::GgmlType, wgpu::ComputePipeline)>,
     pub(crate) gemm_nvfp4: wgpu::ComputePipeline,
     pub(crate) gemm_q4_k: wgpu::ComputePipeline,
     pub(crate) gemm_q5_k: wgpu::ComputePipeline,
@@ -3676,6 +3691,14 @@ impl WgpuComputePipelines {
                 &matvec_wgsl(QKind::NVFP4, Layout::Dense, Reduce::Tree),
                 &layout_ro_ro_rw,
             ),
+            xq: XQ_TYPES
+                .iter()
+                .map(|&t| {
+                    let k = QKind::from_ggml(t, 1 << 12).expect("XQ type has a generated kernel");
+                    let red = if use_subgroups { Reduce::Subgroup } else { Reduce::Tree };
+                    (t, make("matvec_xq", &matvec_wgsl(k, Layout::Dense, red), &layout_ro_ro_rw))
+                })
+                .collect(),
             gemm_nvfp4: make("gemm_nvfp4", &gemm_wgsl(QKind::NVFP4, GEMM_Q6_K_WGSL), &layout_ro_ro_rw),
             gemm_q4_k: make("gemm_q4_k", GEMM_Q4_K_WGSL, &layout_ro_ro_rw),
             gemm_q5_k: make("gemm_q5_k", GEMM_Q5_K_WGSL, &layout_ro_ro_rw),
@@ -3824,6 +3847,9 @@ impl WgpuComputePipelines {
                 return Some((p, 4));
             }
         }
+        if let Some((_, p)) = self.xq.iter().find(|(t, _)| *t == ty) {
+            return Some((p, 4));
+        }
         let p = match ty {
             T::F32 => &self.matvec_f32,
             T::F16 => &self.matvec_f16,
@@ -3910,6 +3936,11 @@ impl WgpuComputePipelines {
                     | T::IQ4NL
                     | T::IQ4XS
                     | T::NVFP4
+                    | T::Q8K
+                    | T::TQ1_0
+                    | T::TQ2_0
+                    | T::Q1_0
+                    | T::FP8E4M3
             ) || (matches!(ty, T::BF16 | T::F16 | T::F32) && n_in.is_multiple_of(32)))
         {
             crate::kquant_shaders::SG_OUT_PER_WG
@@ -4444,6 +4475,11 @@ pub fn has_wgsl_matvec(ty: tllm_gguf::GgmlType) -> bool {
             | tllm_gguf::GgmlType::IQ4XS
             | tllm_gguf::GgmlType::MXFP4
             | tllm_gguf::GgmlType::NVFP4
+            | tllm_gguf::GgmlType::Q8K
+            | tllm_gguf::GgmlType::TQ1_0
+            | tllm_gguf::GgmlType::TQ2_0
+            | tllm_gguf::GgmlType::Q1_0
+            | tllm_gguf::GgmlType::FP8E4M3
     )
 }
 
@@ -5126,7 +5162,7 @@ pub(crate) mod iq_test_util {
     ];
 
     /// K-quant / Q8_0 / BF16 / F16 types with generated decode matvec / `MUL_MAT_ID` kernels.
-    pub(crate) const KQUANT_TYPES: [GgmlType; 17] = [
+    pub(crate) const KQUANT_TYPES: [GgmlType; 30] = [
         GgmlType::Q2_0,
         GgmlType::Q4_0,
         GgmlType::Q4_1,
@@ -5144,6 +5180,19 @@ pub(crate) mod iq_test_util {
         GgmlType::F16,
         GgmlType::F32,
         GgmlType::NVFP4,
+        GgmlType::Q8K,
+        GgmlType::TQ1_0,
+        GgmlType::TQ2_0,
+        GgmlType::Q1_0,
+        GgmlType::FP8E4M3,
+        GgmlType::IQ2XXS,
+        GgmlType::IQ2XS,
+        GgmlType::IQ2S,
+        GgmlType::IQ3XXS,
+        GgmlType::IQ1S,
+        GgmlType::IQ1M,
+        GgmlType::IQ4NL,
+        GgmlType::IQ4XS,
     ];
 
     /// `bytes` placed `prefix` bytes into a larger buffer (garbage before and after), as a [`WeightView`]: the
@@ -5179,7 +5228,14 @@ pub(crate) mod iq_test_util {
             (e as usize, b as usize)
         };
         let mut out = Vec::new();
+        let bw = if ty == GgmlType::FP8E4M3 { 1 } else { bw };
         for _ in 0..n_in / bw {
+            if ty == GgmlType::FP8E4M3 {
+                // E4M3FN: avoid the NaN encodings (0x7f / 0xff); sign + exp + mantissa otherwise random.
+                let b = rnd_byte(seed);
+                out.push(if b & 0x7f == 0x7f { b & 0xfe } else { b });
+                continue;
+            }
             if ty == GgmlType::BF16 {
                 out.extend_from_slice(&half::bf16::from_f32(rnd(seed)).to_le_bytes());
                 continue;
@@ -5208,6 +5264,9 @@ pub(crate) mod iq_test_util {
                     blk[82..84].copy_from_slice(&f16::from_f32(0.01 * (1.0 + rnd(seed).abs())).to_le_bytes());
                 }
                 GgmlType::Q3K => blk[108..110].copy_from_slice(&scale.to_le_bytes()),
+                GgmlType::Q8K => blk[0..4].copy_from_slice(&scale.to_f32().to_le_bytes()),
+                GgmlType::TQ1_0 => blk[52..54].copy_from_slice(&scale.to_le_bytes()),
+                GgmlType::TQ2_0 => blk[64..66].copy_from_slice(&scale.to_le_bytes()),
                 GgmlType::Q4K | GgmlType::Q5K => {
                     blk[0..2].copy_from_slice(&scale.to_le_bytes());
                     blk[2..4].copy_from_slice(&f16::from_f32(0.01 * (1.0 + rnd(seed).abs())).to_le_bytes());
