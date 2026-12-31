@@ -24,7 +24,8 @@ fn main() -> anyhow::Result<()> {
     let draft_path = std::env::var("PROBE_DRAFT").ok().filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
     let spec_ngram = std::env::var("PROBE_SPEC").ok().is_some_and(|v| v.eq_ignore_ascii_case("ngram"));
     let spec_k: usize = std::env::var("PROBE_SPEC_K").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
-    let vram = if mode == "cpu" { 0 } else { 24u64 << 30 };
+    let vram_gib: u64 = std::env::var("TLLM_BENCH_VRAM_GIB").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
+    let vram = if mode == "cpu" { 0 } else { vram_gib << 30 };
     let t0 = Instant::now();
     let tok = Tokenizer::from_gguf(&Gguf::open(&path)?)?;
     let budget = TieredBudget { vram_bytes: vram, ram_bytes: ram_gib << 30, allow_mmap_stream: true };

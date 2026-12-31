@@ -17,6 +17,12 @@ struct HcRead<'a> {
     out: &'a wgpu::Buffer,
 }
 
+/// `TLLM_WGPU_NO_EAGER_SUBMIT=1` keeps the single submit per split-layer routing readback.
+fn no_eager_submit() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("TLLM_WGPU_NO_EAGER_SUBMIT").is_ok_and(|v| v == "1"))
+}
+
 impl NemoGpuDecoder {
     fn copy(
         &self,
@@ -500,7 +506,14 @@ impl NemoGpuDecoder {
                 self.rms(accel, r, &s.lat_out, rn, &s.lat_n, m, mx.latent)?;
                 self.mm(accel, r, &mx.latent_up, &s.lat_n, &s.fo, m)?;
                 self.mm(accel, r, &mx.sh_down, &s.sh_fm, &s.sh_out, m)?;
-                self.add(r, &s.fo, &s.sh_out, m * h)
+                self.add(r, &s.fo, &s.sh_out, m * h)?;
+                if hot != usize::MAX && m == 1 && !no_eager_submit() {
+                    // Start the GPU on this layer's experts now: the host records the following layers (attention,
+                    // hyper-connections, the next router) while it runs instead of after it has gone idle.
+                    self.flush(accel, r);
+                    self.resume(r);
+                }
+                Ok(())
             }
         }
     }
@@ -685,6 +698,18 @@ impl NemoGpuDecoder {
         Ok(())
     }
 
+    /// Pipeline names for the kernel profiler (`TLLM_WGPU_PROFILE=kernels`).
+    fn kernel_names(&self, accel: &WgpuAccel) -> std::collections::HashMap<usize, String> {
+        let mut out = std::collections::HashMap::new();
+        self.base.names(&mut out);
+        self.np.names(&mut out);
+        self.mimo.names(&mut out);
+        self.nemh.names(&mut out);
+        self.dory.names(&mut out);
+        crate::gpu_decode::base_kernel_names(&accel.pipelines, &mut out);
+        out
+    }
+
     /// Record one whole forward of `m` tokens at `pos0` into `r`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record(
@@ -833,11 +858,18 @@ impl NemoGpuDecoder {
         let pass = enc
             .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("nemo_forward"), timestamp_writes: None })
             .forget_lifetime();
+        let timer = if crate::profile::kernels_enabled() {
+            crate::profile::GpuTimer::new(device, queue, self.kernel_names(accel))
+        } else {
+            None
+        };
         let mut r =
-            Rec { device, queue, params: &self.params, pass: Some(pass), slot: 0, max_wg, enc: Some(enc), timer: None };
+            Rec { device, queue, params: &self.params, pass: Some(pass), slot: 0, max_wg, enc: Some(enc), timer };
         let rec = self.record(accel, &mut r, &*inner, &gs, m, start_pos, logit_rows, all_logits, ck_on);
         r.pass = None;
         let mut enc = r.enc.take().context("encoder")?;
+        let mut gpu_timer = r.timer.take();
+        let prof_buf = gpu_timer.as_ref().and_then(|t| t.resolve(device, &mut enc));
         if let Err(e) = rec {
             self.seqs.insert(seq, gs);
             return Err(e);
@@ -872,6 +904,11 @@ impl NemoGpuDecoder {
         self.seqs.insert(seq, gs);
         let logits =
             if n_rows > 0 { Some(read_staging(device, &self.s.staging_logits, n_rows * vocab)?) } else { None };
+        if let (Some(t), Some(buf)) = (gpu_timer.take(), prof_buf) {
+            // Greedy sampling reads no logits, so nothing has polled the device yet.
+            crate::profile::wait(device);
+            t.collect(device, &buf);
+        }
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
             // With on-GPU sampling there is no logits readback to drive the device, so poll here or the map
             // callback never fires and this blocks forever.
