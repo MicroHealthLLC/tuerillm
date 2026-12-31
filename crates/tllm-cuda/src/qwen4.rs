@@ -1399,7 +1399,8 @@ impl Qwen4Backend {
             unsafe { lb.launch(cfg1((m as u32, 1), 256)) }?;
         }
         self.mark("k_route");
-        let k_ty = |t: GgmlType| matches!(t, GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q2_0);
+        let k_ty =
+            |t: GgmlType| matches!(t, GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q2_0);
         let grouped = m >= self.group_min
             && k_ty(w.gate.ty)
             && k_ty(w.up.ty)
@@ -1443,23 +1444,23 @@ impl Qwen4Backend {
             }
             self.mark("moe_experts");
         } else {
-        {
-            let (tyg, tyu) = (w.gate.ty as u32, w.up.ty as u32);
-            let mut lb = self.s.launch_builder(&self.qk.moe_upq);
-            lb.arg(&mut sc.mid).arg(&mut sc.a_mid).arg(&sc.a_mixed).arg(&sc.mixed).arg(&sc.ids);
-            lb.arg(&w.gate.ptrs).arg(&w.up.ptrs).arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu);
-            // SAFETY: as above; expert pointer tables hold `n_experts` valid device pointers.
-            unsafe { lb.launch(cfg1((nff / 32, (m * c.top_k) as u32), 512)) }?;
-        }
-        self.mark("k_moe_up_gen");
-        {
-            let ty = w.down.ty as u32;
-            let mut lb = self.s.launch_builder(&self.qk.moe_down_q);
-            lb.arg(&mut sc.blk).arg(&sc.a_mid).arg(&sc.mid).arg(&sc.ids).arg(&sc.wts).arg(&w.down.ptrs);
-            lb.arg(&nff).arg(&d).arg(&tk).arg(&ty);
-            // SAFETY: as above.
-            unsafe { lb.launch(cfg1((d / 4, m as u32), 256)) }?;
-        }
+            {
+                let (tyg, tyu) = (w.gate.ty as u32, w.up.ty as u32);
+                let mut lb = self.s.launch_builder(&self.qk.moe_upq);
+                lb.arg(&mut sc.mid).arg(&mut sc.a_mid).arg(&sc.a_mixed).arg(&sc.mixed).arg(&sc.ids);
+                lb.arg(&w.gate.ptrs).arg(&w.up.ptrs).arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu);
+                // SAFETY: as above; expert pointer tables hold `n_experts` valid device pointers.
+                unsafe { lb.launch(cfg1((nff / 32, (m * c.top_k) as u32), 512)) }?;
+            }
+            self.mark("k_moe_up_gen");
+            {
+                let ty = w.down.ty as u32;
+                let mut lb = self.s.launch_builder(&self.qk.moe_down_q);
+                lb.arg(&mut sc.blk).arg(&sc.a_mid).arg(&sc.mid).arg(&sc.ids).arg(&sc.wts).arg(&w.down.ptrs);
+                lb.arg(&nff).arg(&d).arg(&tk).arg(&ty);
+                // SAFETY: as above.
+                unsafe { lb.launch(cfg1((d / 4, m as u32), 256)) }?;
+            }
         }
         self.mark("moe_experts_gen");
         self.dbg("moe_logits", &sc.logits_r, m * c.n_experts);
