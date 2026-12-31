@@ -318,20 +318,37 @@ impl GlimMmvq {
     /// Zero-churn bridge: reads `ActQ8` if supplied (never touches stale `normed`), else `f32`.
     pub fn gemm_w4(
         &self,
-        stream: &Arc<CudaStream>,
+        k: &Kernels,
         w: &QuantWeight,
         y: &mut CudaSlice<f32>,
         x: &CudaSlice<f32>,
         x_act: Option<&CudaSlice<u8>>,
         m: u32,
     ) -> Result<bool> {
+        let stream = k.stream();
         let Some(w4k) = self.w4k.as_ref() else {
             return Ok(false);
         };
-        if w.w4.is_none() && w.w8.is_none() && w.cu8.is_none() {
+        if w.i8tc.is_none() && w.w4.is_none() && w.w8.is_none() && w.cu8.is_none() {
             return Ok(false);
         }
         let m_u = m as usize;
+        if let Some(i8) = w.i8tc.as_ref() {
+            let sk = crate::w4_marlin::W4MarlinKernels::default_split_k_i8tc(m_u, w.n_in, w.n_out);
+            if let Some(act) = x_act {
+                w4k.gemm_i8tc_act(stream, y, act, i8, m_u, sk)?;
+                return Ok(true);
+            }
+            let need = (m_u * w.n_in / 32) * 40;
+            let mut guard = self.w4_a16.lock().unwrap();
+            if guard.as_ref().is_none_or(|b| b.len() < need) {
+                *guard = Some(stream.alloc_zeros::<u8>(need.next_power_of_two().max(4 * 1024 * 1024))?);
+            }
+            let abuf = guard.as_mut().unwrap();
+            k.quantize_act_q8(abuf, x, (m_u * w.n_in / 32) as u32)?;
+            w4k.gemm_i8tc_act(stream, y, abuf, i8, m_u, sk)?;
+            return Ok(true);
+        }
         let need_bytes = m_u * w.n_in * 2;
         let mut guard = self.w4_a16.lock().unwrap();
         if guard.as_ref().is_none_or(|b| b.len() < need_bytes) {
@@ -1095,8 +1112,8 @@ pub(crate) fn qmm(
     x_act: Option<&CudaSlice<u8>>,
     m: u32,
 ) -> Result<()> {
-    if let (Some(mv), true) = (mv, w.w4.is_some() || w.w8.is_some() || w.cu8.is_some()) {
-        if mv.gemm_w4(k.stream(), w, y, x, x_act, m)? {
+    if let (Some(mv), true) = (mv, w.i8tc.is_some() || w.w4.is_some() || w.w8.is_some() || w.cu8.is_some()) {
+        if mv.gemm_w4(k, w, y, x, x_act, m)? {
             if w.out_scale != 1.0 {
                 k.scale(y, w.out_scale, m * w.n_out as u32)?;
             }
@@ -1124,7 +1141,7 @@ pub(crate) fn qmm(
 /// `TLLM_GLIM_ACT_GATE=0` restores the previous (unconditional `uses_dp4a`) behavior.
 #[inline]
 pub(crate) fn act_q8_ok(w: &QuantWeight, mv: Option<&GlimMmvq>, m: u32) -> bool {
-    if (w.w4.is_some() || w.w8.is_some() || w.cu8.is_some()) && mv.is_some_and(GlimMmvq::has_w4) {
+    if (w.i8tc.is_some() || w.w4.is_some() || w.w8.is_some() || w.cu8.is_some()) && mv.is_some_and(GlimMmvq::has_w4) {
         return w.n_in.is_multiple_of(32);
     }
     static GATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3304,6 +3321,7 @@ fn dflash_head_dev(
         && output.iter().all(|w| {
             w.ty == tllm_gguf::GgmlType::Q8_0
                 || w.ty == tllm_gguf::GgmlType::MXFP4
+                || w.i8tc.is_some()
                 || w.w4.is_some()
                 || w.w8.is_some()
                 || w.cu8.is_some()
@@ -7641,6 +7659,7 @@ mod tests {
                 w4: None,
                 w8: None,
                 cu8: None,
+                i8tc: None,
             };
             let lm_w = QuantWeight {
                 bytes: s.alloc_zeros::<u8>(vocab_sh * (h / 32) * 34 + 16)?,
@@ -7651,6 +7670,7 @@ mod tests {
                 w4: None,
                 w8: None,
                 cu8: None,
+                i8tc: None,
             };
             let spec_k = SpecK::load(&ctx).expect("SpecK");
             let top_k = dc.selector_top_k;

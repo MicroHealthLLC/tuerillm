@@ -69,6 +69,7 @@ impl PreQuantizedHost {
             w4: None,
             w8: None,
             cu8: None,
+            i8tc: None,
         })
     }
 }
@@ -147,6 +148,9 @@ pub struct QuantWeight {
     /// Optional `TLLM-Compact-U8 Q4_K` representation (`kernels/cuda/tllm_compact_q4k.cu`, `1.028×`).
     /// When present, raw `bytes` is shrunk to a 16-byte stub to avoid double-buffering VRAM.
     pub cu8: Option<Box<crate::w4_marlin::Cu8Q4kWeight>>,
+    /// Optional canonical `TLLM-INT8` Tensor-Core representation (`kernels/cuda/tllm_int8_marlin.cu`).
+    /// Boxed to keep `QuantWeight` compact.
+    pub i8tc: Option<Box<crate::w4_marlin::I8tcWeight>>,
 }
 
 impl QuantWeight {
@@ -327,7 +331,17 @@ impl QuantWeight {
             stream.memcpy_dtod(&p.bytes.slice(0..nb), &mut dst.slice_mut(off..off + nb))?;
             off += nb;
         }
-        Ok(Some(Self { bytes: dst, ty, n_in, n_out: total_rows, out_scale: 1.0, w4: None, w8: None, cu8: None }))
+        Ok(Some(Self {
+            bytes: dst,
+            ty,
+            n_in,
+            n_out: total_rows,
+            out_scale: 1.0,
+            w4: None,
+            w8: None,
+            cu8: None,
+            i8tc: None,
+        }))
     }
 
     /// Upload a row-parallel input-column shard `[col_start .. col_start + col_count]`
@@ -384,6 +398,7 @@ impl QuantWeight {
             w4: None,
             w8: None,
             cu8: None,
+            i8tc: None,
         })
     }
 
@@ -430,6 +445,7 @@ impl QuantWeight {
             w4: None,
             w8: None,
             cu8: None,
+            i8tc: None,
         })
     }
 
@@ -494,6 +510,7 @@ impl QuantWeight {
                 w4: None,
                 w8: None,
                 cu8: None,
+                i8tc: None,
             });
         }
         if let Some((target_ty, packed)) = quantize_host_if_isq(ty, raw, n_in, n_out, isq)? {
@@ -506,9 +523,20 @@ impl QuantWeight {
                 w4: None,
                 w8: None,
                 cu8: None,
+                i8tc: None,
             });
         }
-        Ok(Self { bytes: upload_padded(stream, raw)?, ty, n_in, n_out, out_scale: 1.0, w4: None, w8: None, cu8: None })
+        Ok(Self {
+            bytes: upload_padded(stream, raw)?,
+            ty,
+            n_in,
+            n_out,
+            out_scale: 1.0,
+            w4: None,
+            w8: None,
+            cu8: None,
+            i8tc: None,
+        })
     }
 
     /// Execute `y[m, n_out] = x[m, n_in] · Wᵀ` using the optimal kernel for `(self.ty, m)`.
@@ -534,14 +562,23 @@ impl QuantWeight {
         self.out_scale != 1.0
     }
 
-    /// Extra VRAM bytes required to repack this weight into canonical `TLLM-W4` (`0` if unsupported/already repacked).
+    /// Extra VRAM bytes required to repack this weight (`0` if unsupported/already repacked).
     pub fn w4_extra_bytes(&self) -> usize {
         if self.w4.is_some()
             || self.w8.is_some()
             || self.cu8.is_some()
+            || self.i8tc.is_some()
             || !self.n_in.is_multiple_of(32)
-            || !crate::w4_marlin::W4MarlinKernels::supports_direct_repack(self.ty)
         {
+            return 0;
+        }
+        if crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
+            && crate::w4_marlin::W4MarlinKernels::supports_i8tc(self.ty, self.n_in)
+        {
+            let need = crate::w4_marlin::W4MarlinKernels::i8tc_bytes(self.ty, self.n_in, self.n_out);
+            return need.saturating_sub(self.bytes.len());
+        }
+        if !crate::w4_marlin::W4MarlinKernels::supports_direct_repack(self.ty) {
             return 0;
         }
         if self.ty == GgmlType::Q4K && self.n_in.is_multiple_of(256) {
@@ -556,11 +593,24 @@ impl QuantWeight {
         need.saturating_sub(self.bytes.len())
     }
 
-    /// Repack this weight directly on GPU into canonical `TLLM-W4`, `TLLM-Compact-U8 Q4_K`, or
-    /// `TLLM-W8` (`Q8_0`), replacing `self.bytes` with a 16-byte stub to reclaim raw GGUF VRAM.
+    /// Repack this weight directly on GPU into canonical `TLLM-INT8` (default), `TLLM-W4`,
+    /// `TLLM-Compact-U8 Q4_K`, or `TLLM-W8` (`Q8_0`), replacing `self.bytes` with a 16-byte stub.
     pub fn repack_to_w4(&mut self, w4k: &crate::w4_marlin::W4MarlinKernels, stream: &Arc<CudaStream>) -> Result<bool> {
-        if self.w4.is_some() || self.w8.is_some() || self.cu8.is_some() || !self.n_in.is_multiple_of(32) {
+        if self.w4.is_some()
+            || self.w8.is_some()
+            || self.cu8.is_some()
+            || self.i8tc.is_some()
+            || !self.n_in.is_multiple_of(32)
+        {
             return Ok(false);
+        }
+        if crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
+            && crate::w4_marlin::W4MarlinKernels::supports_i8tc(self.ty, self.n_in)
+        {
+            let rep = w4k.repack_i8tc(stream, &self.bytes, self.ty, self.n_in, self.n_out)?;
+            self.bytes = stream.alloc_zeros::<u8>(16)?;
+            self.i8tc = Some(Box::new(rep));
+            return Ok(true);
         }
         if self.ty == GgmlType::Q8_0 {
             if std::env::var("TLLM_W8").is_ok_and(|v| v == "0") {

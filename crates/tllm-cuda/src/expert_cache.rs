@@ -273,6 +273,7 @@ impl ExpertBank {
                     w4: None,
                     w8: None,
                     cu8: None,
+                    i8tc: None,
                 });
             }
             up_slots.push(QuantWeight {
@@ -284,6 +285,7 @@ impl ExpertBank {
                 w4: None,
                 w8: None,
                 cu8: None,
+                i8tc: None,
             });
             down_slots.push(QuantWeight {
                 bytes: stream.clone_htod(down_host.expert_bytes(s_idx))?,
@@ -294,6 +296,7 @@ impl ExpertBank {
                 w4: None,
                 w8: None,
                 cu8: None,
+                i8tc: None,
             });
         }
         // Reset hit/miss counters after warmup.

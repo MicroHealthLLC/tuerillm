@@ -1118,6 +1118,7 @@ pub(crate) fn upload_weight(s: &Arc<CudaStream>, raw: &Raw2D<'_>, keep_native: b
                     w4: None,
                     w8: None,
                     cu8: None,
+                    i8tc: None,
                 });
             }
             // No GPU kernel and a width Q8_0 cannot take: expand to F32.
@@ -1141,6 +1142,7 @@ pub(crate) fn upload_weight(s: &Arc<CudaStream>, raw: &Raw2D<'_>, keep_native: b
             w4: None,
             w8: None,
             cu8: None,
+            i8tc: None,
         });
     }
     let q = to_q8_0(raw, mx)?;
@@ -1154,6 +1156,7 @@ pub(crate) fn upload_weight(s: &Arc<CudaStream>, raw: &Raw2D<'_>, keep_native: b
         w4: None,
         w8: None,
         cu8: None,
+        i8tc: None,
     })
 }
 

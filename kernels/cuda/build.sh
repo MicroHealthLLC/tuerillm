@@ -33,3 +33,4 @@ compile_cu tllm_w4_repack
 compile_cu tllm_w4_moe
 compile_cu tllm_w8
 compile_cu tllm_compact_q4k
+compile_cu tllm_int8_marlin

@@ -4644,6 +4644,7 @@ mod tests {
                         w4: None,
                         w8: None,
                         cu8: None,
+                        i8tc: None,
                     });
                 }
                 (ws, deq)
@@ -4773,6 +4774,7 @@ mod tests {
                     w4: None,
                     w8: None,
                     cu8: None,
+                    i8tc: None,
                 })
                 .collect();
             let hp: Vec<u64> = w.iter().map(|q| q.bytes.device_ptr(&s).0).collect();

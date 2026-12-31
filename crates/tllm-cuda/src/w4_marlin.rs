@@ -18,6 +18,36 @@ pub const W4_MARLIN_PTX: &str = include_str!("../ptx/tllm_w4_marlin.sm_86.ptx");
 pub const W4_REPACK_PTX: &str = include_str!("../ptx/tllm_w4_repack.sm_86.ptx");
 pub const W8_PTX: &str = include_str!("../ptx/tllm_w8.sm_86.ptx");
 pub const CQ4K_PTX: &str = include_str!("../ptx/tllm_compact_q4k.sm_86.ptx");
+pub const I8TC_PTX: &str = include_str!("../ptx/tllm_int8_marlin.sm_86.ptx");
+
+/// Format family inside the canonical `TLLM-INT8` Tensor-Core engine (`mma.m16n8k{32,16}.s8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum I8tcKind {
+    Q8_0,
+    Q4K,
+    Iq3S,
+    Iq3Xxs,
+    Iq4Xs,
+    Iq2XxsQ4,
+    Iq2Q4,
+}
+
+/// GPU-resident `TLLM-INT8` weight matrix (`mma.m16n8k{32,16}.s8`, reads `ActQ8` directly!).
+pub struct I8tcWeight {
+    pub kind: I8tcKind,
+    pub n_in: usize,
+    pub n_out: usize,
+    pub n_pad: usize,
+    pub p0: CudaSlice<u8>,
+    pub p1: CudaSlice<u8>,
+    pub p2: Option<CudaSlice<u8>>,
+}
+
+impl I8tcWeight {
+    pub fn byte_len(&self) -> usize {
+        self.p0.len() + self.p1.len() + self.p2.as_ref().map_or(0, CudaSlice::len)
+    }
+}
 
 /// GPU-resident `TLLM-Compact-U8 Q4_K` (`1.028×` raw VRAM, saves `1.24 GB` on 30B vs `TLLM-W4`).
 pub struct Cu8Q4kWeight {
@@ -98,6 +128,16 @@ pub struct W4MarlinKernels {
     cu8_q4k_m16_at: CudaFunction,
     cu8_q4k_m32: CudaFunction,
     cu8_q4k_m32_at: CudaFunction,
+    i8_rep_q8: CudaFunction,
+    i8_rep_q4k: CudaFunction,
+    i8_rep_iq3s: CudaFunction,
+    i8_rep_iq3xxs: CudaFunction,
+    i8_rep_iq4xs: CudaFunction,
+    i8_rep_iq2xxs: CudaFunction,
+    i8_rep_iq2xs: CudaFunction,
+    i8_rep_iq2s: CudaFunction,
+    i8_m16: [CudaFunction; 7],
+    i8_m32: [CudaFunction; 7],
 }
 
 impl W4MarlinKernels {
@@ -111,6 +151,7 @@ impl W4MarlinKernels {
         let m_rep = ctx.load_module(cudarc::nvrtc::Ptx::from_src(W4_REPACK_PTX)).context("load tllm_w4_repack PTX")?;
         let m_w8 = ctx.load_module(cudarc::nvrtc::Ptx::from_src(W8_PTX)).context("load tllm_w8 PTX")?;
         let m_cu8 = ctx.load_module(cudarc::nvrtc::Ptx::from_src(CQ4K_PTX)).context("load tllm_compact_q4k PTX")?;
+        let m_i8 = ctx.load_module(cudarc::nvrtc::Ptx::from_src(I8TC_PTX)).context("load tllm_int8_marlin PTX")?;
         let load_fam = |p: &str| -> Result<FamilyFns> {
             Ok(FamilyFns {
                 m16: m_gemm.load_function(&format!("{p}_m16"))?,
@@ -151,6 +192,32 @@ impl W4MarlinKernels {
             cu8_q4k_m16_at: m_cu8.load_function("tllm_cu8_q4k_m16_at")?,
             cu8_q4k_m32: m_cu8.load_function("tllm_cu8_q4k_m32")?,
             cu8_q4k_m32_at: m_cu8.load_function("tllm_cu8_q4k_m32_at")?,
+            i8_rep_q8: m_i8.load_function("tllm_repack_q8_0_i8tc")?,
+            i8_rep_q4k: m_i8.load_function("tllm_repack_q4k_i8tc")?,
+            i8_rep_iq3s: m_i8.load_function("tllm_repack_iq3s_i8tc")?,
+            i8_rep_iq3xxs: m_i8.load_function("tllm_repack_iq3xxs_i8tc")?,
+            i8_rep_iq4xs: m_i8.load_function("tllm_repack_iq4xs_i8tc")?,
+            i8_rep_iq2xxs: m_i8.load_function("tllm_repack_iq2xxs_q4_i8tc")?,
+            i8_rep_iq2xs: m_i8.load_function("tllm_repack_iq2xs_q4_i8tc")?,
+            i8_rep_iq2s: m_i8.load_function("tllm_repack_iq2s_q4_i8tc")?,
+            i8_m16: [
+                m_i8.load_function("tllm_i8tc_q8_0_m16_at")?,
+                m_i8.load_function("tllm_i8tc_q4k_m16_at")?,
+                m_i8.load_function("tllm_i8tc_iq3s_m16_at")?,
+                m_i8.load_function("tllm_i8tc_iq3xxs_m16_at")?,
+                m_i8.load_function("tllm_i8tc_iq4xs_m16_at")?,
+                m_i8.load_function("tllm_i8tc_iq2xxs_q4_m16_at")?,
+                m_i8.load_function("tllm_i8tc_iq2q4_m16_at")?,
+            ],
+            i8_m32: [
+                m_i8.load_function("tllm_i8tc_q8_0_m32_at")?,
+                m_i8.load_function("tllm_i8tc_q4k_m32_at")?,
+                m_i8.load_function("tllm_i8tc_iq3s_m32_at")?,
+                m_i8.load_function("tllm_i8tc_iq3xxs_m32_at")?,
+                m_i8.load_function("tllm_i8tc_iq4xs_m32_at")?,
+                m_i8.load_function("tllm_i8tc_iq2xxs_q4_m32_at")?,
+                m_i8.load_function("tllm_i8tc_iq2q4_m32_at")?,
+            ],
         }))
     }
 
@@ -168,6 +235,135 @@ impl W4MarlinKernels {
                 | GgmlType::Q4K
                 | GgmlType::MXFP4
         )
+    }
+
+    /// True if `TLLM-INT8` Tensor-Core direct-`ActQ8` path is enabled (`TLLM_I8TC=0` disables).
+    pub fn i8tc_enabled() -> bool {
+        std::env::var("TLLM_I8TC").map_or(true, |v| v != "0")
+    }
+
+    /// True when direct single-pass GPU GGUF -> `TLLM-INT8` repack is implemented for `(ty, n_in)`.
+    pub fn supports_i8tc(ty: GgmlType, n_in: usize) -> bool {
+        match ty {
+            GgmlType::Q8_0 => n_in.is_multiple_of(32),
+            GgmlType::Q4K
+            | GgmlType::IQ3S
+            | GgmlType::IQ3XXS
+            | GgmlType::IQ4XS
+            | GgmlType::IQ2XXS
+            | GgmlType::IQ2XS
+            | GgmlType::IQ2S => n_in.is_multiple_of(256),
+            _ => false,
+        }
+    }
+
+    /// Exact byte size of `TLLM-INT8` representation for `(ty, n_in, n_out)`.
+    pub fn i8tc_bytes(ty: GgmlType, n_in: usize, n_out: usize) -> usize {
+        let np = n_out.div_ceil(64) * 64;
+        let (kg, sb, nb) = (n_in / 32, n_in / 256, np / 64);
+        match ty {
+            GgmlType::Q8_0 => kg * nb * (128 * 16 + 8 * 16),
+            GgmlType::Q4K => kg * nb * (64 * 16 + 8 * 16) + sb * nb * (16 * 16),
+            _ => kg * nb * (64 * 16 + 8 * 8) + sb * nb * (8 * 16),
+        }
+    }
+
+    /// Wave-balanced default split-K for `TLLM-INT8` (`sk=8` for `m<=16`, `sk=4` for `m<=32`).
+    pub fn default_split_k_i8tc(m: usize, n_in: usize, _n_out: usize) -> usize {
+        if m > 32 || n_in < 1024 {
+            1
+        } else if m <= 16 {
+            8
+        } else {
+            4
+        }
+    }
+
+    /// Directly repack raw GGUF weight `[n_out, n_in]` into canonical `TLLM-INT8`.
+    pub fn repack_i8tc(
+        &self,
+        s: &Arc<CudaStream>,
+        src: &CudaSlice<u8>,
+        src_ty: GgmlType,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<I8tcWeight> {
+        if !Self::supports_i8tc(src_ty, n_in) {
+            bail!("tllm_i8tc repack: unsupported ({src_ty:?}, n_in={n_in})");
+        }
+        let n_pad = n_out.div_ceil(64) * 64;
+        let (kg, sb, nb) = (n_in / 32, n_in / 256, n_pad / 64);
+        let (kind, f, b0, b1, b2) = match src_ty {
+            GgmlType::Q8_0 => (I8tcKind::Q8_0, &self.i8_rep_q8, kg * nb * 128 * 16, kg * nb * 8 * 16, 0),
+            GgmlType::Q4K => (I8tcKind::Q4K, &self.i8_rep_q4k, kg * nb * 64 * 16, kg * nb * 8 * 16, sb * nb * 16 * 16),
+            GgmlType::IQ3S => (I8tcKind::Iq3S, &self.i8_rep_iq3s, kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16),
+            GgmlType::IQ3XXS => {
+                (I8tcKind::Iq3Xxs, &self.i8_rep_iq3xxs, kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16)
+            }
+            GgmlType::IQ4XS => {
+                (I8tcKind::Iq4Xs, &self.i8_rep_iq4xs, kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16)
+            }
+            GgmlType::IQ2XXS => {
+                (I8tcKind::Iq2XxsQ4, &self.i8_rep_iq2xxs, kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16)
+            }
+            GgmlType::IQ2XS => {
+                (I8tcKind::Iq2Q4, &self.i8_rep_iq2xs, kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16)
+            }
+            GgmlType::IQ2S => {
+                (I8tcKind::Iq2Q4, &self.i8_rep_iq2s, kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16)
+            }
+            other => bail!("tllm_i8tc repack: unsupported {other:?}"),
+        };
+        let mut p0 = s.alloc_zeros::<u8>(b0)?;
+        let mut p1 = s.alloc_zeros::<u8>(b1)?;
+        let mut p2 = (b2 > 0).then(|| s.alloc_zeros::<u8>(b2)).transpose()?;
+        let total_g = (kg * nb) as u32;
+        let cfg =
+            LaunchConfig { grid_dim: (total_g.div_ceil(4).max(1), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let (k_i, nr_i, np_i) = (n_in as i32, n_out as i32, n_pad as i32);
+        let mut lb = s.launch_builder(f);
+        lb.arg(&mut p0).arg(&mut p1);
+        if let Some(ref mut d) = p2 {
+            lb.arg(d);
+        }
+        lb.arg(src).arg(&k_i).arg(&nr_i).arg(&np_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(I8tcWeight { kind, n_in, n_out, n_pad, p0, p1, p2 })
+    }
+
+    /// Execute `y[m, n_out] = act_q8[m, n_in] * W^T` via `TLLM-INT8` Tensor Core (ZERO `cast_actq8_to_f16`!).
+    pub fn gemm_i8tc_act(
+        &self,
+        s: &Arc<CudaStream>,
+        y: &mut CudaSlice<f32>,
+        act_q8: &CudaSlice<u8>,
+        w: &I8tcWeight,
+        m: usize,
+        split_k: usize,
+    ) -> Result<()> {
+        let k_grps = w.n_in / 32;
+        let sk = split_k.max(1);
+        let kg_ps = k_grps.div_ceil(sk).div_ceil(4) * 4;
+        let eff_sk = k_grps.div_ceil(kg_ps).max(1);
+        let f = if m <= 16 { &self.i8_m16[w.kind as usize] } else { &self.i8_m32[w.kind as usize] };
+        s.memset_zeros(&mut y.slice_mut(0..m * w.n_out))?;
+        let gz = m.div_ceil(if m <= 16 { 16 } else { 32 });
+        let cfg = LaunchConfig {
+            grid_dim: ((w.n_pad / 64) as u32, eff_sk as u32, gz as u32),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 3 * 1024 * 4,
+        };
+        let (m_i, k_i, n_i, kg_i) = (m as i32, w.n_in as i32, w.n_out as i32, kg_ps as i32);
+        let mut lb = s.launch_builder(f);
+        lb.arg(y).arg(act_q8).arg(&w.p0).arg(&w.p1);
+        if let Some(ref p2) = w.p2 {
+            lb.arg(p2);
+        }
+        lb.arg(&m_i).arg(&k_i).arg(&n_i).arg(&kg_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
     }
 
     /// True if `TLLM-W4` auto-repack is enabled (`TLLM_W4=0` disables).
@@ -529,11 +725,30 @@ impl CanonicalLinear {
         x_act: Option<&CudaSlice<u8>>,
         m: u32,
     ) -> Result<bool> {
-        if w.w4.is_none() && w.w8.is_none() && w.cu8.is_none() {
+        if w.i8tc.is_none() && w.w4.is_none() && w.w8.is_none() && w.cu8.is_none() {
             return Ok(false);
         }
         let stream = k.stream();
         let m_u = m as usize;
+        if let Some(i8) = w.i8tc.as_ref() {
+            let sk = W4MarlinKernels::default_split_k_i8tc(m_u, w.n_in, w.n_out);
+            if let Some(act) = x_act {
+                self.k.gemm_i8tc_act(stream, y, act, i8, m_u, sk)?;
+            } else {
+                let need = (m_u * w.n_in / 32) * 40;
+                let mut guard = self.a16.lock().unwrap();
+                if guard.as_ref().is_none_or(|b| b.len() < need) {
+                    *guard = Some(stream.alloc_zeros::<u8>(need.next_power_of_two().max(4 * 1024 * 1024))?);
+                }
+                let abuf = guard.as_mut().unwrap();
+                k.quantize_act_q8(abuf, x, (m_u * w.n_in / 32) as u32)?;
+                self.k.gemm_i8tc_act(stream, y, abuf, i8, m_u, sk)?;
+            }
+            if w.out_scale != 1.0 {
+                k.scale(y, w.out_scale, m * w.n_out as u32)?;
+            }
+            return Ok(true);
+        }
         let need_bytes = m_u * w.n_in * 2;
         let mut guard = self.a16.lock().unwrap();
         if guard.as_ref().is_none_or(|b| b.len() < need_bytes) {
