@@ -52,6 +52,8 @@ pub(crate) struct DsCfg {
     pub beta_slow: f64,
     /// `(block_size, top_k_blocks)` of the two-level candidate selection.
     pub cand: Option<(usize, usize)>,
+    /// Layer that picks the candidate blocks; only layers at or after it are limited by them.
+    pub cand_src: usize,
 }
 
 /// Engram (n-gram hash table) metadata.
@@ -117,7 +119,8 @@ pub(crate) struct HcW {
 
 pub(crate) struct CompW {
     pub wkv: HostWeight,
-    pub wgate: HostWeight,
+    /// `None` for ratio-1 layers (a group of one row: softmax weight 1).
+    pub wgate: Option<HostWeight>,
     pub norm: Vec<f32>,
     pub idx_k: HostWeight,
     pub idx_k_norm: Vec<f32>,
@@ -238,7 +241,11 @@ impl Dsv41Model {
                 continue;
             }
             anyhow::ensure!(
-                ratio == 2 && last_kv >= 0 && last_idx >= last_kv,
+                (ratio == 1 || ratio == 2)
+                    && last_kv >= 0
+                    && last_idx >= last_kv
+                    && ratios[last_kv as usize] == ratio
+                    && ratios[last_idx as usize] == ratio,
                 "deepseek41: layer {il}: ratio {ratio} without a matching kv/index source"
             );
             kv_src[il] = last_kv;
@@ -274,6 +281,7 @@ impl Dsv41Model {
             beta_fast: gf("rope.scaling.yarn_beta_fast").unwrap_or(32.0),
             beta_slow: gf("rope.scaling.yarn_beta_slow").unwrap_or(1.0),
             cand,
+            cand_src: gu("attention.indexer.candidate_source_layer").unwrap_or(0) as usize,
         };
         anyhow::ensure!(
             dcfg.head_dim == cfg.v_head_dim && dcfg.n_head.is_multiple_of(dcfg.o_groups),
@@ -328,7 +336,11 @@ impl Dsv41Model {
             let comp = if dcfg.kv_src[il] == il as i32 {
                 Some(CompW {
                     wkv: HostWeight::load(g, &format!("{p}.attn_compressor_kv.weight"), plan)?,
-                    wgate: HostWeight::load(g, &format!("{p}.attn_compressor_gate.weight"), plan)?,
+                    wgate: if dcfg.ratios[il] > 1 {
+                        Some(HostWeight::load(g, &format!("{p}.attn_compressor_gate.weight"), plan)?)
+                    } else {
+                        None
+                    },
                     norm: load_f32_vec(g, &format!("{p}.attn_compressor_norm.weight"))?,
                     idx_k: HostWeight::load(g, &format!("{p}.indexer.attn_k.weight"), plan)?,
                     idx_k_norm: load_f32_vec(g, &format!("{p}.indexer.k_norm.weight"))?,
@@ -706,7 +718,10 @@ impl CpuGgufBackend {
         // Compressor: per-token state, block rows on odd positions.
         if let Some(c) = &layer.comp {
             let ckv = c.wkv.matmul(&self.gguf, accel, cur, t_n, self.n_threads)?;
-            let csc = c.wgate.matmul(&self.gguf, accel, cur, t_n, self.n_threads)?;
+            let csc = match &c.wgate {
+                Some(w) => w.matmul(&self.gguf, accel, cur, t_n, self.n_threads)?,
+                None => vec![0.0f32; t_n * hd],
+            };
             for t in 0..t_n {
                 let pos = start + t;
                 let row = &mut cache.k[il][pos * kvw..(pos + 1) * kvw];
@@ -749,7 +764,7 @@ impl CpuGgufBackend {
                 for t in 0..t_n {
                     let p = start + t;
                     let n_vis = (p + 1).checked_div(ratio).unwrap_or(0);
-                    if let Some((bs, kb)) = d.cand {
+                    if let Some((bs, kb)) = d.cand.filter(|_| il >= d.cand_src) {
                         anyhow::ensure!(
                             n_vis <= bs * kb,
                             "deepseek41: context exceeds the candidate-block limit ({} rows)",
@@ -995,7 +1010,7 @@ pub(crate) struct DsHcD {
 
 pub(crate) struct DsCompD {
     pub wkv: InkWRef,
-    pub wgate: InkWRef,
+    pub wgate: Option<InkWRef>,
     pub norm: Vec<f32>,
     pub idx_k: InkWRef,
     pub idx_k_norm: Vec<f32>,
@@ -1079,7 +1094,7 @@ impl CpuGgufBackend {
                 hc_ffn: hc_of(&l.hc_ffn),
                 comp: l.comp.as_ref().map(|c| DsCompD {
                     wkv: wref(&c.wkv),
-                    wgate: wref(&c.wgate),
+                    wgate: c.wgate.as_ref().map(wref),
                     norm: c.norm.clone(),
                     idx_k: wref(&c.idx_k),
                     idx_k_norm: c.idx_k_norm.clone(),

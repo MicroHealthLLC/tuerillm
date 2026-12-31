@@ -137,7 +137,7 @@ struct GpuSeq {
     /// Per layer: raw (RoPE'd) K = V rows `[cap][hd]`.
     raw: Vec<wgpu::Buffer>,
     /// Per kv-source layer: compressor state `[cap][hd]` (kv, then gate scores) and the compressed rows / indexer
-    /// keys `[cap / 2 + 2][hd | idx_dim]`.
+    /// keys `[cap / ratio + 2][hd | idx_dim]`.
     ckv: Vec<Option<wgpu::Buffer>>,
     csc: Vec<Option<wgpu::Buffer>>,
     comp: Vec<Option<wgpu::Buffer>>,
@@ -219,6 +219,8 @@ struct Dims {
     e_in: usize,
     n_eng: usize,
     max_tokens: usize,
+    /// Smallest compress ratio of any compressed layer (sizes the shared top-k score rows).
+    min_ratio: usize,
 }
 
 pub(crate) struct DsGpuDecoder {
@@ -255,8 +257,8 @@ impl Scratch {
         let hcn = 4 * n;
         let b = |label: &str, floats: usize| rd_buf(device, label, floats);
         let slots = m * dm.n_used;
-        let nb = m / 2 + 2;
-        let max_vis = dm.max_tokens / 2 + 2;
+        let nb = m / dm.min_ratio + 2;
+        let max_vis = dm.max_tokens / dm.min_ratio + 2;
         let pc = pred_cands(dm.n_used, dm.n_exp).max(1);
         Self {
             m_cap: m,
@@ -363,8 +365,8 @@ impl DsGpuDecoder {
             reject("unsupported attention budget");
             return None;
         }
-        if c.ratios.iter().any(|&r| r != 0 && r != 2) {
-            reject("only compress ratio 2 is supported");
+        if c.ratios.iter().any(|&r| r > 2) {
+            reject("only compress ratios 1 and 2 are supported");
             return None;
         }
         let check_w = |w: &InkWRef, head: bool| -> bool {
@@ -411,8 +413,12 @@ impl DsGpuDecoder {
             let mut ws: Vec<&InkWRef> = vec![&l.wq_a, &l.wq_b, &l.wkv, &l.wo_a, &l.wo_b, &l.moe.router];
             ws.extend([&l.hc_attn.fn_w, &l.hc_ffn.fn_w]);
             if let Some(cp) = &l.comp {
-                ok &= cp.wkv.n_out == c.head_dim && cp.wgate.n_out == c.head_dim && cp.idx_k.n_out == c.idx_dim;
-                ws.extend([&cp.wkv, &cp.wgate, &cp.idx_k]);
+                ok &= cp.wkv.n_out == c.head_dim
+                    && cp.wgate.as_ref().is_none_or(|w| w.n_out == c.head_dim)
+                    && cp.wgate.is_some() == (c.ratios[il] > 1)
+                    && cp.idx_k.n_out == c.idx_dim;
+                ws.extend([&cp.wkv, &cp.idx_k]);
+                ws.extend(cp.wgate.as_ref());
             }
             if let Some((qb, pj)) = &l.idx {
                 ok &= qb.n_out == c.idx_heads * c.idx_dim && pj.n_out == c.idx_heads;
@@ -465,7 +471,18 @@ impl DsGpuDecoder {
         }
         let ctx_env = std::env::var("TLLM_WGPU_DS_MAX_CTX").ok().and_then(|v| v.trim().parse::<usize>().ok());
         let by_buf = accel.max_single_buf as usize / (c.head_dim * 4);
-        let max_tokens = ctx_env.unwrap_or(32768).min(desc.max_context.max(256)).min(by_buf).min(1 << 20);
+        // Layers at or after the candidate-block source would need the second selection level beyond
+        // `block_size * top_k_blocks` compressed rows.
+        let cand_limit = c.cand.map_or(usize::MAX, |(bs, kb)| {
+            (c.cand_src..c.ratios.len())
+                .filter(|&il| c.ratios[il] > 0)
+                .map(|il| bs * kb * c.ratios[il])
+                .min()
+                .unwrap_or(usize::MAX)
+        });
+        let max_tokens =
+            ctx_env.unwrap_or(32768).min(desc.max_context.max(256)).min(by_buf).min(1 << 20).min(cand_limit);
+        let min_ratio = c.ratios.iter().copied().filter(|&r| r > 0).min().unwrap_or(2);
         if max_tokens < 64 {
             reject("KV buffer limit");
             return None;
@@ -498,9 +515,10 @@ impl DsGpuDecoder {
             e_in,
             n_eng: desc.engram.as_ref().map_or(0, |e| e.layers.len()),
             max_tokens,
+            min_ratio,
         };
         let per_tok = [
-            (max_tokens / 2 + 2) * 4,
+            (max_tokens / min_ratio + 2) * 4,
             4 * n * 4,
             desc.n_used * n * 4,
             desc.n_used * max_ff * 4,
@@ -640,12 +658,15 @@ impl DsGpuDecoder {
         for il in 0..n_layers {
             raw.push(grow(entry.raw.get(il), new_cap * hd, if old_cap > 0 { old_len * hd } else { 0 }));
             if self.desc.layers[il].comp.is_some() {
-                let nblk = new_cap / 2 + 2;
-                let ob = old_len / 2 + 1;
+                let ratio = self.desc.cfg.ratios[il].max(1);
+                let nblk = new_cap / ratio + 2;
+                let ob = old_len / ratio + 1;
                 entry.ckv[il] =
                     Some(grow(entry.ckv[il].as_ref(), new_cap * hd, if old_cap > 0 { old_len * hd } else { 0 }));
-                entry.csc[il] =
-                    Some(grow(entry.csc[il].as_ref(), new_cap * hd, if old_cap > 0 { old_len * hd } else { 0 }));
+                if ratio > 1 {
+                    entry.csc[il] =
+                        Some(grow(entry.csc[il].as_ref(), new_cap * hd, if old_cap > 0 { old_len * hd } else { 0 }));
+                }
                 entry.comp[il] = Some(grow(entry.comp[il].as_ref(), nblk * hd, if old_cap > 0 { ob * hd } else { 0 }));
                 entry.ik[il] =
                     Some(grow(entry.ik[il].as_ref(), nblk * dm.id, if old_cap > 0 { ob * dm.id } else { 0 }));
@@ -1128,21 +1149,27 @@ impl<'a, 'r> Gb<'a, 'r> {
 
         if let (Some(cp), Some(cn), Some(ikn)) = (&l.comp, &lb.comp_norm, &lb.idx_k_norm) {
             let ckv = gs.ckv[il].as_ref().context("ckv state")?;
-            let csc = gs.csc[il].as_ref().context("csc state")?;
+            let csc = match &cp.wgate {
+                Some(wg) => {
+                    let csc = gs.csc[il].as_ref().context("csc state")?;
+                    self.mm(wg, &s.cur, &s.csc_t, m)?;
+                    self.copy(&s.csc_t, csc, m * hd, 0, pos0 * hd)?;
+                    csc
+                }
+                None => &d.dummy,
+            };
             self.mm(&cp.wkv, &s.cur, &s.ckv_t, m)?;
-            self.mm(&cp.wgate, &s.cur, &s.csc_t, m)?;
             self.copy(&s.ckv_t, ckv, m * hd, 0, pos0 * hd)?;
-            self.copy(&s.csc_t, csc, m * hd, 0, pos0 * hd)?;
-            let (b0, b1) = (pos0 / 2, (pos0 + m) / 2);
+            let (b0, b1) = (pos0 / ratio, (pos0 + m) / ratio);
             if b1 > b0 {
                 let nb = b1 - b0;
-                let prm = [hd as u32, eps, b0 as u32, 0];
+                let prm = [hd as u32, eps, b0 as u32, ratio as u32];
                 self.k(&d.ip.comp_pool, &[ckv, csc, cn, &s.comp_tmp], &prm, (nb as u32, 1, 1))?;
                 self.mm(&cp.idx_k, &s.comp_tmp, &s.ik_tmp, nb)?;
                 let ik_rows = gs.ik[il].as_ref().context("indexer keys")?;
                 self.rms(&s.ik_tmp, Some(ikn), ik_rows, nb, dm.id, b0)?;
-                self.rope(ik_rows, 1, nb, dm.id, dm.id - rd, 1, 2 * b0, 2, false, b0)?;
-                self.rope(&s.comp_tmp, 1, nb, hd, nope, 1, 2 * b0, 2, false, 0)?;
+                self.rope(ik_rows, 1, nb, dm.id, dm.id - rd, 1, ratio * b0, ratio, false, b0)?;
+                self.rope(&s.comp_tmp, 1, nb, hd, nope, 1, ratio * b0, ratio, false, 0)?;
                 let comp_rows = gs.comp[il].as_ref().context("compressed rows")?;
                 self.copy(&s.comp_tmp, comp_rows, nb * hd, 0, b0 * hd)?;
             }
@@ -1154,9 +1181,10 @@ impl<'a, 'r> Gb<'a, 'r> {
                 self.mm(pj, &s.cur, &s.iw, m)?;
                 self.rope(&s.iq, 1, m * dm.ih, dm.id, dm.id - rd, dm.ih, pos0, 1, false, 0)?;
                 let ik_rows = gs.ik[src].as_ref().context("indexer keys of the source layer")?;
-                let max_vis = dm.max_tokens / 2 + 2;
+                let max_vis = dm.max_tokens / dm.min_ratio + 2;
                 let wscale = (1.0 / ((dm.id * dm.ih) as f32).sqrt()).to_bits();
-                let prm = [dm.top_k as u32, dm.ih as u32, dm.id as u32, pos0 as u32, max_vis as u32, wscale, 0, 0];
+                let prm =
+                    [dm.top_k as u32, dm.ih as u32, dm.id as u32, pos0 as u32, max_vis as u32, wscale, ratio as u32, 0];
                 self.k(&d.ip.idx_topk, &[&s.iq, &s.iw, ik_rows, &s.scores, &s.sel], &prm, (m as u32, 1, 1))?;
             }
         }

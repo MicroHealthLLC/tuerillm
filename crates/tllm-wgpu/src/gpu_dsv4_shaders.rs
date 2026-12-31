@@ -244,7 +244,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 /// Compressor block pooling: block `b0 + j` (tokens `2b`, `2b + 1`): `rms(sum_t ckv_t * softmax_t(csc_t)) * w`.
 /// One workgroup per block; output row `j` of `out`.
 pub const DS_COMP_POOL_WGSL: &str = r#"
-struct P { hd: u32, eps: u32, b0: u32, p3: u32 };
+struct P { hd: u32, eps: u32, b0: u32, ratio: u32 };
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> ckv: array<f32>;
 @group(0) @binding(2) var<storage, read> csc: array<f32>;
@@ -255,16 +255,19 @@ var<workgroup> red: array<f32, 256>;
 @compute @workgroup_size(256, 1, 1)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let j = wg.x;
-    let t0 = 2u * (p.b0 + j);
+    let t0 = p.ratio * (p.b0 + j);
     var ss = 0.0;
     for (var d: u32 = lid.x; d < p.hd; d = d + 256u) {
-        let s0 = csc[t0 * p.hd + d];
-        let s1 = csc[(t0 + 1u) * p.hd + d];
-        let mx = max(s0, s1);
-        let e0 = exp(s0 - mx);
-        let e1 = exp(s1 - mx);
-        let den = e0 + e1;
-        let v = ckv[t0 * p.hd + d] * e0 / den + ckv[(t0 + 1u) * p.hd + d] * e1 / den;
+        var v = ckv[t0 * p.hd + d];
+        if (p.ratio > 1u) {
+            let s0 = csc[t0 * p.hd + d];
+            let s1 = csc[(t0 + 1u) * p.hd + d];
+            let mx = max(s0, s1);
+            let e0 = exp(s0 - mx);
+            let e1 = exp(s1 - mx);
+            let den = e0 + e1;
+            v = v * e0 / den + ckv[(t0 + 1u) * p.hd + d] * e1 / den;
+        }
         outb[j * p.hd + d] = v;
         ss = ss + v * v;
     }
@@ -286,7 +289,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 /// score `j` = `sum_h relu(iq_h . ik_j) * iw_h * wscale`; `sel[t][0]` = count, `sel[t][1..]` = selected rows (all
 /// rows while `nv <= top_k`, else the top-k by `(score desc, index asc)`). `iq` is already RoPE'd.
 pub const DS_IDX_TOPK_WGSL: &str = r#"
-struct P { top_k: u32, heads: u32, dim: u32, pos0: u32, max_vis: u32, wscale: u32, p6: u32, p7: u32 };
+struct P { top_k: u32, heads: u32, dim: u32, pos0: u32, max_vis: u32, wscale: u32, ratio: u32, p7: u32 };
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> iq: array<f32>;
 @group(0) @binding(2) var<storage, read> iw: array<f32>;
@@ -308,7 +311,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     let t = wg.x;
     let tid = lid.x;
     let pos = p.pos0 + t;
-    let nv = (pos + 1u) / 2u;
+    let nv = (pos + 1u) / p.ratio;
     let k = p.top_k;
     let sb = t * (k + 1u);
     if (nv <= k) {

@@ -20,10 +20,11 @@ const IDX_D: usize = 16;
 const TOP_K: usize = 3;
 const NEXP: usize = 4;
 const FF: usize = 16;
-pub(crate) const N_LAYERS: usize = 6;
-const RATIOS: [u32; N_LAYERS] = [0, 0, 2, 2, 2, 2];
-const KV_SRC: [u32; 1] = [2];
-const IDX_SRC: [u32; 2] = [2, 4];
+pub(crate) const N_LAYERS: usize = 8;
+/// Mirrors the real layout: ratio-2 (CSA) layers, then ratio-1 (HCA, no gate tensor) layers.
+const RATIOS: [u32; N_LAYERS] = [0, 0, 2, 2, 2, 1, 1, 1];
+const KV_SRC: [u32; 2] = [2, 5];
+const IDX_SRC: [u32; 4] = [2, 4, 5, 7];
 const ENGRAM_LAYERS: [u32; 2] = [1, 3];
 const E_HEAD_DIM: usize = 8;
 const E_NGRAM: usize = 3;
@@ -147,7 +148,9 @@ pub(crate) fn build_synthetic_deepseek41_gguf(tag: &str, bf16: bool) -> std::pat
         }
         if KV_SRC.contains(&(l as u32)) {
             b = w(b, &format!("{p}.attn_compressor_kv.weight"), &[h, HD as u64]);
-            b = w(b, &format!("{p}.attn_compressor_gate.weight"), &[h, HD as u64]);
+            if RATIOS[l] > 1 {
+                b = w(b, &format!("{p}.attn_compressor_gate.weight"), &[h, HD as u64]);
+            }
             b = b.tensor(&format!("{p}.attn_compressor_norm.weight"), &[HD as u64], GgmlType::F32, ones(HD));
             b = w(b, &format!("{p}.indexer.attn_k.weight"), &[HD as u64, IDX_D as u64]);
             b = b.tensor(&format!("{p}.indexer.k_norm.weight"), &[IDX_D as u64], GgmlType::F32, ones(IDX_D));
@@ -209,8 +212,8 @@ fn deepseek41_config_and_layout() {
     assert_eq!(be.cfg.rope_dim, ROPE);
     assert!((be.cfg.swiglu_clamp - 1.0).abs() < 1e-6);
     let m = be.dsv41.as_ref().unwrap();
-    assert_eq!(m.cfg.kv_src, vec![-1, -1, 2, 2, 2, 2]);
-    assert_eq!(m.cfg.topk_src, vec![-1, -1, 2, 2, 4, 4]);
+    assert_eq!(m.cfg.kv_src, vec![-1, -1, 2, 2, 2, 5, 5, 5]);
+    assert_eq!(m.cfg.topk_src, vec![-1, -1, 2, 2, 4, 5, 5, 7]);
     // Source layer: raw + [ckv | csc | comp | idx key]; the others only the raw row.
     assert_eq!(be.kv_dims[2], 4 * HD + IDX_D);
     assert_eq!(be.kv_dims[3], HD);
