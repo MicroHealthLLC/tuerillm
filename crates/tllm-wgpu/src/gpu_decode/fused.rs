@@ -20,7 +20,9 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 
 use super::Rec;
-use crate::kquant_shaders::{glu_matvec_wgsl, QKind, Reduce, GLU_GELU, GLU_SILU, GLU_SILU_CLAMP, SG_OUT_PER_WG};
+use crate::kquant_shaders::{
+    glu_matvec_wgsl, glu_moe_wgsl, QKind, Reduce, GLU_GELU, GLU_SILU, GLU_SILU_CLAMP, SG_OUT_PER_WG,
+};
 use crate::shaders::{tiled_workgroups, WgpuComputePipelines};
 
 /// Maximum split-KV partitions of one decode attention.
@@ -587,6 +589,23 @@ fn main(
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct GluMoeParams {
+    n_in: u32,
+    n_out: u32,
+    n_groups: u32,
+    out_tile_x: u32,
+    exp_stride_bytes: u32,
+    w_off: u32,
+    w2_off: u32,
+    act: u32,
+    clamp_c: f32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct AddRmsParams {
     n_rows: u32,
     dim: u32,
@@ -695,6 +714,9 @@ pub(crate) struct FusedPipes {
     l_qkv: wgpu::BindGroupLayout,
     l_attn: wgpu::BindGroupLayout,
     glu: Mutex<HashMap<QKind, wgpu::ComputePipeline>>,
+    /// Fused gate/up kernels over expert banks (`mul_mat_id` jobs), keyed by quant type.
+    glu_moe: Mutex<HashMap<QKind, wgpu::ComputePipeline>>,
+    l_glu_moe: wgpu::BindGroupLayout,
     /// `TLLM_WGPU_NO_GLU` / `TLLM_WGPU_NO_FUSE`: keep gate, up and the activation as separate dispatches.
     no_glu: bool,
     /// `TLLM_WGPU_NO_FUSE`: keep the unfused norm / residual / QKV-epilogue / attention-gate dispatches (A/B escape).
@@ -731,6 +753,8 @@ impl FusedPipes {
         let layout = |label: &str, entries: &[wgpu::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
         };
+        let l_glu_moe =
+            layout("fused-glu-moe", &[uni(0), sto(1, true), sto(2, true), sto(3, true), sto(4, true), sto(5, false)]);
         let l_add_rms =
             layout("fused-add-rms", &[uni(0), sto(1, false), sto(2, true), sto(3, true), sto(4, true), sto(5, false)]);
         let l_qkv = layout(
@@ -784,6 +808,8 @@ impl FusedPipes {
             l_qkv,
             l_attn,
             glu: Mutex::new(HashMap::new()),
+            glu_moe: Mutex::new(HashMap::new()),
+            l_glu_moe,
             no_glu: no_fuse || env_on("TLLM_WGPU_NO_GLU"),
             no_fuse,
             split_min: std::env::var("TLLM_WGPU_ATTN_SPLIT_MIN")
@@ -988,6 +1014,89 @@ impl FusedPipes {
             bytemuck::bytes_of(&prm),
             (g.0, g.1, 1),
         )
+    }
+
+    /// Fused `act(gate(x)) * up(x)` over the expert banks for `n_groups` `mul_mat_id` jobs (one dispatch instead of
+    /// gate + up + activation). Returns `Ok(false)` (nothing recorded) when the pair cannot be fused: no subgroup
+    /// kernels, different types / shapes / strides, chunked banks, or `TLLM_WGPU_NO_GLU`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn glu_moe(
+        &self,
+        r: &mut Rec,
+        pl: &WgpuComputePipelines,
+        (gate, up): (&crate::backend::GpuExpertBank, &crate::backend::GpuExpertBank),
+        x: &wgpu::Buffer,
+        jobs: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        n_groups: usize,
+        act: GluAct,
+    ) -> Result<bool> {
+        if self.no_glu
+            || pl.sg.is_none()
+            || gate.ty != up.ty
+            || gate.n_in != up.n_in
+            || gate.n_out != up.n_out
+            || gate.exp_stride_bytes != up.exp_stride_bytes
+            || gate.chunks.len() != 1
+            || up.chunks.len() != 1
+            || gate.exp_stride_bytes % 16 != 0
+            || crate::kquant_shaders::QKind::from_ggml(gate.ty, gate.n_in).is_none_or(|k| k == QKind::NVFP4)
+        {
+            return Ok(false);
+        }
+        let Some(kind) = QKind::from_ggml(gate.ty, gate.n_in) else { return Ok(false) };
+        let pipe = {
+            let mut g = self.glu_moe.lock().unwrap_or_else(|e| e.into_inner());
+            g.entry(kind)
+                .or_insert_with(|| {
+                    let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("fused-glu-moe"),
+                        source: wgpu::ShaderSource::Wgsl(glu_moe_wgsl(kind).into()),
+                    });
+                    let pll = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("fused-glu-moe"),
+                        bind_group_layouts: &[&self.l_glu_moe],
+                        push_constant_ranges: &[],
+                    });
+                    self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("fused-glu-moe"),
+                        layout: Some(&pll),
+                        module: &module,
+                        entry_point: Some("main"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        cache: None,
+                    })
+                })
+                .clone()
+        };
+        let (gx, gy) = pl.moe.mul_mat_id_groups_for(gate.ty, gate.n_out, gate.n_in, r.max_wg);
+        let (code, c) = match act {
+            GluAct::Silu => (GLU_SILU, 0.0),
+            GluAct::Gelu => (GLU_GELU, 0.0),
+            GluAct::SiluClamp(c) => (GLU_SILU_CLAMP, c),
+        };
+        let prm = GluMoeParams {
+            n_in: gate.n_in as u32,
+            n_out: gate.n_out as u32,
+            n_groups: n_groups as u32,
+            out_tile_x: gx,
+            exp_stride_bytes: gate.exp_stride_bytes as u32,
+            w_off: gate.chunks[0].w_off(),
+            w2_off: up.chunks[0].w_off(),
+            act: code,
+            clamp_c: c,
+            _p1: 0,
+            _p2: 0,
+            _p3: 0,
+        };
+        r.dispatch(
+            &pipe,
+            &self.l_glu_moe,
+            &[x, &gate.chunks[0], &up.chunks[0], jobs, out],
+            bytemuck::bytes_of(&prm),
+            (gx, gy, n_groups as u32),
+        )?;
+        Ok(true)
     }
 
     /// Fused `act(gate(x)) * up(x)` for `rows < GEMM_MIN_ROWS` activation rows. Returns `Ok(false)` (nothing recorded)

@@ -1692,20 +1692,58 @@ const GLU_TREE_BODY: &str = r#"
 /// `(params, x4, gate_w, up_w, out)`. The weight offsets are applied by this generator (`w_off` /
 /// `w2_off`), so it must not go through [`crate::wview::patch_weight_wgsl`].
 pub(crate) fn glu_matvec_wgsl(kind: QKind, reduce: Reduce) -> String {
-    crate::shaders::inject_table_init(dev_override(&format!("{kind:?}_Glu_{reduce:?}"), glu_matvec_wgsl_gen(kind, reduce)))
+    crate::shaders::inject_table_init(dev_override(
+        &format!("{kind:?}_Glu_{reduce:?}"),
+        glu_matvec_wgsl_gen(kind, reduce, Layout::Dense),
+    ))
 }
 
-fn glu_matvec_wgsl_gen(kind: QKind, reduce: Reduce) -> String {
+/// Grouped (`mul_mat_id`) flavour of [`glu_matvec_wgsl`]: gate and up expert banks of the same shape and type are read
+/// in one pass per job, writing `act(gate(x)) * up(x)` (subgroup reduction only). Bindings:
+/// `(params, x4, gate_bank, up_bank, jobs, out)`.
+pub(crate) fn glu_moe_wgsl(kind: QKind) -> String {
+    crate::shaders::inject_table_init(dev_override(
+        &format!("{kind:?}_GluMoe"),
+        glu_matvec_wgsl_gen(kind, Reduce::Subgroup, Layout::Moe),
+    ))
+}
+
+const GLU_MOE_HEAD: &str = r#"
+struct Params {
+    n_in: u32,
+    n_out: u32,
+    n_groups: u32,
+    out_tile_x: u32,
+    exp_stride_bytes: u32,
+    w_off: u32,
+    w2_off: u32,
+    act: u32,
+    clamp_c: f32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w_u32: array<u32>;
+@group(0) @binding(3) var<storage, read> w2_u32: array<u32>;
+@group(0) @binding(4) var<storage, read> jobs: array<u32>;
+@group(0) @binding(5) var<storage, read_write> out: array<f32>;
+"#;
+
+fn glu_matvec_wgsl_gen(kind: QKind, reduce: Reduce, layout: Layout) -> String {
     let (be, bb, ipb) = kind.geom();
     let mut s = String::new();
+    let glu_head = if layout == Layout::Moe { GLU_MOE_HEAD } else { GLU_HEAD };
     if kind.vec4_weights() {
         s.push_str(
-            &GLU_HEAD
+            &glu_head
                 .replace("w_u32: array<u32>", "w4: array<vec4<u32>>")
                 .replace("w2_u32: array<u32>", "w24: array<vec4<u32>>"),
         );
     } else {
-        s.push_str(GLU_HEAD);
+        s.push_str(glu_head);
     }
     if reduce == Reduce::Tree {
         s.push_str("\nvar<workgroup> smem_g: array<vec4<f32>, 64>;\nvar<workgroup> smem_u: array<vec4<f32>, 64>;\n");
@@ -1735,9 +1773,10 @@ fn glu_matvec_wgsl_gen(kind: QKind, reduce: Reduce) -> String {
         s.push_str(&patch_weight_index(&wdep, "w_u32", "w_u32", "params.w_off"));
         s.push_str(&patch_weight_index(&rename_fns(&wdep), "w_u32", "w2_u32", "params.w2_off"));
     }
-    let setup = DENSE_SETUP;
+    let setup = if layout == Layout::Moe { MOE_SETUP } else { DENSE_SETUP };
     match reduce {
         Reduce::Tree => {
+            assert!(layout == Layout::Dense, "grouped GLU is subgroup-only");
             s.push_str(
                 "\n@compute @workgroup_size(64, 1, 1)\nfn main(\n    @builtin(workgroup_id) wg: vec3<u32>,\n    \
                  @builtin(local_invocation_id) lid: vec3<u32>,\n) {",
@@ -1754,7 +1793,7 @@ fn glu_matvec_wgsl_gen(kind: QKind, reduce: Reduce) -> String {
             );
             s.push_str(&setup.replace("@O_UNIT@", &SG_OUT_PER_WG.to_string()));
             s.push_str("    let n_blk = params.n_in / @BE@u;\n");
-            s.push_str(&sg_body(2).replace("@RBBASE@", "0u"));
+            s.push_str(&sg_body(2).replace("@RBBASE@", if layout == Layout::Moe { "exp_off" } else { "0u" }));
         }
     }
     s.replace("@BE4@", &(be / 4).to_string())
