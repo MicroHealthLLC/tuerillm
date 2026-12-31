@@ -984,6 +984,11 @@ const TREE_BODY: &str = r#"
 /// (`item = sgi * lanes + lane`, stride 64), so each activation vector is loaded once per lane and reused for all
 /// rows (llama.cpp `mul_mat_vec` `NUM_ROWS` + K-split), then the per-subgroup partials meet in a tiny workgroup
 /// array. `streams` is 1 for a plain matvec and 2 for gate+up.
+///
+/// Activation rows (`nr <= 4`) are processed one after another with the *single-row* `item_dot1`, never as a
+/// 4-wide inlined variant: the multi-row item inlined 8x (4 weight rows x gate/up) made the compiler budget
+/// registers for the worst case and cut occupancy 4-5x on NVIDIA (fused gate/up Q4_K 116 -> 620 GB/s once removed).
+/// A multi-row call re-streams the same weights from L2 per activation row, which is cheap next to the occupancy loss.
 fn sg_body(streams: usize) -> String {
     let rows = SG_OUT_PER_WG as usize;
     let mut b = String::new();
@@ -1002,76 +1007,72 @@ fn sg_body(streams: usize) -> String {
 "
         ));
     }
+    b.push_str("    for (var rr = 0u; rr < nr; rr = rr + 1u) {\n        let xr = xo[rr];\n        let obr = ob[rr];\n");
     for r in 0..rows {
-        b.push_str(&format!("    var a{r} = vec4<f32>(0.0);\n"));
+        b.push_str(&format!("        var a{r} = 0.0;\n"));
         if streams == 2 {
-            b.push_str(&format!("    var c{r} = vec4<f32>(0.0);\n"));
+            b.push_str(&format!("        var c{r} = 0.0;\n"));
         }
     }
-    for single in [true, false] {
-        b.push_str(if single { "    if (nr == 1u) {\n" } else { "    } else {\n" });
-        b.push_str(
-            "    var item = sgi * lanes + lane;
-    while (item < total) {
-        let sb = item / @IPB@u;
-        let j = item % @IPB@u;
-        let xi = xo + vec4<u32>(sb * @BE4@u);
+    b.push_str(
+        "        var item = sgi * lanes + lane;
+        while (item < total) {
+            let sb = item / @IPB@u;
+            let j = item % @IPB@u;
+            let xi = vec4<u32>(xr + sb * @BE4@u);
 ",
-        );
-        let (f, fb, tail) = if single { ("item_dot1", "item_dot1_b", "") } else { ("item_dot", "item_dot_b", ", nr") };
-        for r in 0..rows {
-            b.push_str(&format!("        a{r} = a{r} + {f}(rb{r} + sb * @BB@u, j, xi{tail});\n"));
-            if streams == 2 {
-                b.push_str(&format!("        c{r} = c{r} + {fb}(rb{r} + sb * @BB@u, j, xi{tail});\n"));
-            }
-        }
-        b.push_str("        item = item + 64u;\n    }\n");
-    }
-    b.push_str("    }\n");
+    );
     for r in 0..rows {
-        b.push_str(&format!("    let t{r} = subgroupAdd(a{r});\n"));
+        b.push_str(&format!("            a{r} = a{r} + item_dot1(rb{r} + sb * @BB@u, j, xi).x;\n"));
         if streams == 2 {
-            b.push_str(&format!("    let u{r} = subgroupAdd(c{r});\n"));
+            b.push_str(&format!("            c{r} = c{r} + item_dot1_b(rb{r} + sb * @BB@u, j, xi).x;\n"));
+        }
+    }
+    b.push_str("            item = item + 64u;\n        }\n");
+    for r in 0..rows {
+        b.push_str(&format!("        let t{r} = subgroupAdd(a{r});\n"));
+        if streams == 2 {
+            b.push_str(&format!("        let u{r} = subgroupAdd(c{r});\n"));
         }
     }
     // Single-subgroup workgroup (wave64): no cross-subgroup step.
-    b.push_str("    if (nsg == 1u) {\n        if (lane == 0u) {\n");
+    b.push_str("        if (nsg == 1u) {\n            if (lane == 0u) {\n");
     for r in 0..rows {
-        let v = if streams == 2 { format!("glu_act(t{r}, u{r})") } else { format!("t{r}@ESC@") };
-        b.push_str(&format!("            if (o{r} < params.n_out) {{ store4(ob, o{r}, nr, {v}); }}\n"));
+        let v =
+            if streams == 2 { format!("glu_act(vec4<f32>(t{r}), vec4<f32>(u{r})).x") } else { format!("t{r}@ESC@") };
+        b.push_str(&format!("                if (o{r} < params.n_out) {{ out[obr + o{r}] = {v}; }}\n"));
     }
-    b.push_str("        }\n        return;\n    }\n");
-    b.push_str("    if (lane == 0u) {\n");
+    b.push_str("            }\n        } else {\n            if (lane == 0u) {\n");
     for r in 0..rows {
-        b.push_str(&format!("        sg_part[sgi * {rows}u + {r}u] = t{r};\n"));
+        b.push_str(&format!("                sg_part[sgi * {rows}u + {r}u] = t{r};\n"));
         if streams == 2 {
-            b.push_str(&format!("        sg_part_u[sgi * {rows}u + {r}u] = u{r};\n"));
+            b.push_str(&format!("                sg_part_u[sgi * {rows}u + {r}u] = u{r};\n"));
         }
     }
-    b.push_str("    }\n    workgroupBarrier();\n");
-    b.push_str(&format!("    if (lidx < {rows}u) {{\n        var acc = vec4<f32>(0.0);\n"));
+    b.push_str("            }\n            workgroupBarrier();\n");
+    b.push_str(&format!("            if (lidx < {rows}u) {{\n                var acc = 0.0;\n"));
     if streams == 2 {
-        b.push_str("        var accu = vec4<f32>(0.0);\n");
+        b.push_str("                var accu = 0.0;\n");
     }
     b.push_str(&format!(
-        "        for (var g = 0u; g < nsg; g = g + 1u) {{\n            acc = acc + sg_part[g * {rows}u + lidx];\n"
+        "                for (var g = 0u; g < nsg; g = g + 1u) {{\n                    acc = acc + sg_part[g * {rows}u + lidx];\n"
     ));
     if streams == 2 {
-        b.push_str(&format!("            accu = accu + sg_part_u[g * {rows}u + lidx];\n"));
+        b.push_str(&format!("                    accu = accu + sg_part_u[g * {rows}u + lidx];\n"));
     }
-    b.push_str("        }\n        let o = o_lin + lidx;\n        if (o < params.n_out) {\n");
+    b.push_str("                }\n                let o = o_lin + lidx;\n                if (o < params.n_out) {\n");
     if streams == 2 {
-        b.push_str("            store4(ob, o, nr, glu_act(acc, accu));\n");
+        b.push_str("                    out[obr + o] = glu_act(vec4<f32>(acc), vec4<f32>(accu)).x;\n");
     } else {
-        b.push_str("            store4(ob, o, nr, acc@ESC@);\n");
+        b.push_str("                    out[obr + o] = acc@ESC@;\n");
     }
-    b.push_str("        }\n    }\n}\n");
+    b.push_str("                }\n            }\n            workgroupBarrier();\n        }\n    }\n}\n");
     b
 }
 
-/// Workgroup scratch for [`sg_body`]: one `vec4` partial per (subgroup, row); at most 16 subgroups of >= 4 lanes.
-const SG_PART_DECL: &str = "\nvar<workgroup> sg_part: array<vec4<f32>, 64>;\n";
-const SG_PART_U_DECL: &str = "var<workgroup> sg_part_u: array<vec4<f32>, 64>;\n";
+/// Workgroup scratch for [`sg_body`]: one partial per (subgroup, row); at most 16 subgroups of >= 4 lanes.
+const SG_PART_DECL: &str = "\nvar<workgroup> sg_part: array<f32, 64>;\n";
+const SG_PART_U_DECL: &str = "var<workgroup> sg_part_u: array<f32, 64>;\n";
 
 const ITEM_DOT_SIG: &str = "fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {";
 
@@ -1665,8 +1666,8 @@ mod tests {
                 let sg = matvec_wgsl(kind, layout, Reduce::Subgroup);
                 validate(&format!("{kind:?}/{layout:?}/subgroup"), &sg, true);
                 assert!(sg.contains("subgroupAdd") && !tree.contains("subgroupAdd"));
-                // The cross-subgroup join (K-split) is the only barrier.
-                assert!(sg.matches("workgroupBarrier").count() <= 1);
+                // The cross-subgroup join (K-split) is the only barrier (before and after the partial-sum read).
+                assert!(sg.matches("workgroupBarrier").count() <= 2);
             }
         }
         for kind in [QKind::Q2K, QKind::Q3K, QKind::NVFP4] {
