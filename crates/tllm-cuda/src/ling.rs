@@ -31,7 +31,7 @@ use tllm_core::ops;
 use tllm_gguf::{GgmlType, Gguf, Value};
 
 use crate::mla::{rope_rows, BlockAllocator, MlaDims, MlaKernels, MlaPool, MlaProj, MlaStep};
-use crate::ptx::{parse_sample_row, Kernels, KERNELS_PTX, SAMPLE_OUT_STRIDE};
+use crate::ptx::{parse_sample_row, Kernels, KERNELS_PTX, KERNELS_PTX_SM80, SAMPLE_OUT_STRIDE};
 use crate::quant::{IsqMode, QuantWeight};
 
 // ---------------------------------------------------------------------------------------------
@@ -157,20 +157,27 @@ impl LingConfig {
 
 struct LingKernels {
     kda_conv: CudaFunction,
+    kda_prep: CudaFunction,
     kda_scan: CudaFunction,
+    kda_post: CudaFunction,
     route: CudaFunction,
     moe_up: CudaFunction,
     moe_down: CudaFunction,
+    moe_sched: CudaFunction,
+    moe_combine: CudaFunction,
+    /// grouped tensor-core expert GEMM (`sm_80+` PTX only)
+    moe_gemm: Option<CudaFunction>,
     swiglu: CudaFunction,
     gather: CudaFunction,
     mla: MlaKernels,
 }
 
 impl LingKernels {
-    fn load(s: &Arc<CudaStream>) -> Result<Self> {
+    fn load(s: &Arc<CudaStream>, cc: ComputeCap) -> Result<Self> {
         // `TLLM_LING_PTX=<file>` loads the Ling kernels from a freshly built PTX (kernel development).
         let src = match std::env::var("TLLM_LING_PTX") {
             Ok(p) => std::fs::read_to_string(&p).with_context(|| format!("TLLM_LING_PTX {p}"))?,
+            Err(_) if cc.major >= 8 => KERNELS_PTX_SM80.to_string(),
             Err(_) => KERNELS_PTX.to_string(),
         };
         let module = s.context().load_module(Ptx::from_src(src)).context("JIT-load Ling PTX")?;
@@ -183,16 +190,24 @@ impl LingKernels {
         };
         Ok(Self {
             kda_conv: f("ling_kda_conv_f32")?,
+            kda_prep: f("ling_kda_prep_f32")?,
             kda_scan: f("ling_kda_scan_f32")?,
+            kda_post: f("ling_kda_post_f32")?,
             route: f("ling_route_f32")?,
             moe_up: f("ling_moe_up_f32")?,
             moe_down: f("ling_moe_down_f32")?,
+            moe_sched: f("ling_moe_sched_f32")?,
+            moe_combine: f("ling_moe_combine_f32")?,
+            moe_gemm: module.load_function("ling_moe_gemm_f32").ok(),
             swiglu: f("ling_swiglu_f32")?,
             gather: f("ling_gather_rows_f32")?,
             mla: MlaKernels::load(&module)?,
         })
     }
 }
+
+/// Rows from which the MoE uses the grouped tensor-core GEMM instead of the per-pair GEMVs.
+const GROUPED_MIN_ROWS: usize = 16;
 
 fn cfg1(grid: (u32, u32), block: u32) -> LaunchConfig {
     LaunchConfig { grid_dim: (grid.0, grid.1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0 }
@@ -391,6 +406,7 @@ struct Scratch {
     beta: CudaSlice<f32>,
     conv_out: CudaSlice<f32>,
     scan_out: CudaSlice<f32>,
+    kdec: CudaSlice<f32>,
     // MLA
     q: CudaSlice<f32>,
     qa: CudaSlice<f32>,
@@ -418,6 +434,11 @@ struct Scratch {
     a_qa: CudaSlice<u8>,
     // per-step metadata
     ids_in: CudaSlice<u32>,
+    // grouped MoE prefill
+    order: CudaSlice<u32>,
+    tiles: CudaSlice<u32>,
+    ntiles: CudaSlice<u32>,
+    pair_out: CudaSlice<f32>,
     rope: CudaSlice<f32>,
     row_seg: CudaSlice<u32>,
     row_pos: CudaSlice<u32>,
@@ -465,6 +486,7 @@ impl Scratch {
             beta: f(rows * nh)?,
             conv_out: f(rows * 3 * di)?,
             scan_out: f(rows * di)?,
+            kdec: f(rows * di)?,
             q: f(rows * nh * m.q_head())?,
             qa: f(rows * c.q_lora.max(1))?,
             kva: f(rows * m.row())?,
@@ -488,6 +510,10 @@ impl Scratch {
             a_dn: act(rows * c.n_ff_dense)?,
             a_qa: act(rows * c.q_lora.max(32))?,
             ids_in: u(rows)?,
+            order: u(rows * c.top_k)?,
+            tiles: u(3 * (rows * c.top_k / 64 + c.n_experts + 1))?,
+            ntiles: u(1)?,
+            pair_out: f(rows * c.top_k * h)?,
             rope: f(rows * m.qk_rope)?,
             row_seg: u(rows)?,
             row_pos: u(rows)?,
@@ -549,6 +575,8 @@ pub struct LingBackend {
     graphs_broken: std::cell::Cell<bool>,
     /// experts resident in VRAM / host-pinned (per bank), for the load report
     pub expert_split: (usize, usize),
+    prof: bool,
+    prof_acc: std::cell::RefCell<(Option<std::time::Instant>, std::collections::BTreeMap<&'static str, f64>)>,
 }
 
 struct SendGraph(CudaGraph);
@@ -589,7 +617,7 @@ impl LingBackend {
         };
         let mut k = Kernels::load(&ctx)?;
         k.set_stream(s.clone());
-        let lk = LingKernels::load(&s)?;
+        let lk = LingKernels::load(&s, opts.cc)?;
         let g = Gguf::open(path.as_ref())?;
         let c = &cfg;
         let t0 = std::time::Instant::now();
@@ -756,6 +784,8 @@ impl LingBackend {
             capturing: std::cell::Cell::new(false),
             graphs_broken: std::cell::Cell::new(false),
             expert_split: (n_res, n_host),
+            prof: std::env::var("TLLM_LING_PROF").is_ok(),
+            prof_acc: Default::default(),
         })
     }
 
@@ -871,13 +901,26 @@ impl LingBackend {
             unsafe { lb.launch(cfg1(((3 * div).div_ceil(128), n as u32), 128)) }?;
         }
         {
-            let (ldf, ldg) = (div, div);
-            let mut lb = self.s.launch_builder(&self.lk.kda_scan);
-            lb.arg(&mut sc.scan_out).arg(&sc.conv_out).arg(&sc.kf).arg(&sc.kg).arg(&sc.beta).arg(&w.a).arg(&w.dt_b);
-            lb.arg(&w.o_norm).arg(&st_s).arg(&sc.seg_row0).arg(&sc.seg_len).arg(&nh).arg(&ldf).arg(&ldg);
+            let ldf = div;
+            let mut lb = self.s.launch_builder(&self.lk.kda_prep);
+            lb.arg(&mut sc.conv_out).arg(&mut sc.kdec).arg(&sc.kf).arg(&w.a).arg(&w.dt_b).arg(&ldf).arg(&div);
             lb.arg(&c.lower_bound).arg(&c.eps);
+            // SAFETY: one block per (head, row); buffers sized for `rows`.
+            unsafe { lb.launch(cfg1((nh, rows as u32), 128)) }?;
+        }
+        {
+            let mut lb = self.s.launch_builder(&self.lk.kda_scan);
+            lb.arg(&mut sc.scan_out).arg(&sc.conv_out).arg(&sc.kdec).arg(&sc.beta).arg(&st_s);
+            lb.arg(&sc.seg_row0).arg(&sc.seg_len).arg(&nh);
+            // SAFETY: one state pointer per segment; 4 warps x 8 value rows per block.
+            unsafe { lb.launch(cfg1((nh * 4, n as u32), 128)) }?;
+        }
+        {
+            let ldg = div;
+            let mut lb = self.s.launch_builder(&self.lk.kda_post);
+            lb.arg(&mut sc.scan_out).arg(&sc.kg).arg(&w.o_norm).arg(&ldg).arg(&div).arg(&c.eps);
             // SAFETY: as above.
-            unsafe { lb.launch(cfg1((nh, n as u32), 512)) }?;
+            unsafe { lb.launch(cfg1((nh, rows as u32), 128)) }?;
         }
         if rows == 1 {
             self.quant(&mut sc.a_di, &sc.scan_out, di)?;
@@ -920,6 +963,67 @@ impl LingBackend {
         self.mm(&w.out, &mut sc.mix_out, &sc.vbo, &sc.a_di, rows)
     }
 
+    /// Profiling marker (`TLLM_LING_PROF`): syncs and charges the time since the previous marker to `name`.
+    fn mark(&self, name: &'static str) {
+        if !self.prof {
+            return;
+        }
+        let _ = self.s.synchronize();
+        let now = std::time::Instant::now();
+        let mut a = self.prof_acc.borrow_mut();
+        if let Some(t) = a.0 {
+            *a.1.entry(name).or_default() += now.duration_since(t).as_secs_f64() * 1e3;
+        }
+        a.0 = Some(now);
+    }
+
+    pub fn prof_report(&self) {
+        let mut a = self.prof_acc.borrow_mut();
+        let tot: f64 = a.1.values().sum();
+        for (k, v) in a.1.iter() {
+            eprintln!("PROF {k:12} {v:9.2} ms {:5.1}%", 100.0 * v / tot.max(1e-9));
+        }
+        a.1.clear();
+        a.0 = None;
+    }
+
+    /// Prefill MoE: sort the `(row, k)` pairs by expert, then one tensor-core GEMM per projection over all of an
+    /// expert's pairs (the quantised expert rows are decoded once per 64 pairs instead of once per pair).
+    fn moe_grouped(&self, sc: &mut Scratch, layer: &Layer, w: &MoeW, rows: usize) -> Result<()> {
+        let c = &self.cfg;
+        let gemm = self.lk.moe_gemm.as_ref().context("grouped MoE kernel unavailable")?;
+        let (d, nff, tk, ne) = (c.hidden as u32, c.n_ff_exp as u32, c.top_k as u32, c.n_experts as u32);
+        let npairs = (rows * c.top_k) as u32;
+        let max_tiles = npairs / 64 + ne + 1;
+        {
+            let mut lb = self.s.launch_builder(&self.lk.moe_sched);
+            lb.arg(&mut sc.order).arg(&mut sc.tiles).arg(&mut sc.ntiles).arg(&sc.ids).arg(&npairs).arg(&ne);
+            // SAFETY: one block; `order` holds `npairs`, `tiles` `3 * max_tiles` words.
+            unsafe { lb.launch(cfg1((1, 1), 512)) }?;
+        }
+        {
+            let (tyg, tyu, mode) = (w.gate.ty as u32, w.up.ty as u32, 0u32);
+            let mut lb = self.s.launch_builder(gemm);
+            lb.arg(&mut sc.mid).arg(&sc.xn).arg(&sc.order).arg(&sc.tiles).arg(&sc.ntiles).arg(&w.gate.ptrs);
+            lb.arg(&w.up.ptrs).arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&mode).arg(&layer.clamp_exp);
+            // SAFETY: tile table built above; `mid` holds `npairs * n_ff_exp`.
+            unsafe { lb.launch(cfg1((nff.div_ceil(64), max_tiles), 128)) }?;
+        }
+        {
+            let (ty, mode, lim) = (w.down.ty as u32, 1u32, 0.0f32);
+            let mut lb = self.s.launch_builder(gemm);
+            lb.arg(&mut sc.pair_out).arg(&sc.mid).arg(&sc.order).arg(&sc.tiles).arg(&sc.ntiles).arg(&w.down.ptrs);
+            lb.arg(&w.down.ptrs).arg(&nff).arg(&d).arg(&tk).arg(&ty).arg(&ty).arg(&mode).arg(&lim);
+            // SAFETY: as above; `pair_out` holds `npairs * hidden`.
+            unsafe { lb.launch(cfg1((d.div_ceil(64), max_tiles), 128)) }?;
+        }
+        let mut lb = self.s.launch_builder(&self.lk.moe_combine);
+        lb.arg(&mut sc.ffn_out).arg(&sc.pair_out).arg(&sc.wts).arg(&d).arg(&tk);
+        // SAFETY: one thread per (row, channel).
+        unsafe { lb.launch(cfg1((d.div_ceil(256), rows as u32), 256)) }?;
+        Ok(())
+    }
+
     fn run_ffn(&self, sc: &mut Scratch, layer: &Layer, rows: usize) -> Result<()> {
         let c = &self.cfg;
         match &layer.ffn {
@@ -937,6 +1041,7 @@ impl LingBackend {
                 let (d, nff, nsh) = (c.hidden as u32, c.n_ff_exp as u32, c.n_ff_shared);
                 let (ne, tk) = (c.n_experts as u32, c.top_k as u32);
                 // router + group-limited top-k
+                self.mark("pre_moe");
                 w.router.matmul(&self.k, &mut sc.logits_r, &sc.xn, None, rows as u32)?;
                 {
                     let (ng, gu, norm) = (c.n_groups as u32, c.groups_used as u32, c.norm_weights as u32);
@@ -946,22 +1051,30 @@ impl LingBackend {
                     // SAFETY: one warp per row; ids / wts hold `rows * top_k`.
                     unsafe { lb.launch(cfg1((rows as u32, 1), 32)) }?;
                 }
-                {
-                    let (tyg, tyu) = (w.gate.ty as u32, w.up.ty as u32);
-                    let mut lb = self.s.launch_builder(&self.lk.moe_up);
-                    lb.arg(&mut sc.mid).arg(&sc.xn).arg(&sc.ids).arg(&w.gate.ptrs).arg(&w.up.ptrs);
-                    lb.arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&layer.clamp_exp);
-                    // SAFETY: expert pointer tables hold `n_experts` valid (device or UVA host) pointers.
-                    unsafe { lb.launch(cfg1((nff.div_ceil(8), rows as u32 * tk), 256)) }?;
+                self.mark("route");
+                if rows >= GROUPED_MIN_ROWS && self.lk.moe_gemm.is_some() {
+                    self.moe_grouped(sc, layer, w, rows)?;
+                } else {
+                    {
+                        let (tyg, tyu) = (w.gate.ty as u32, w.up.ty as u32);
+                        let mut lb = self.s.launch_builder(&self.lk.moe_up);
+                        lb.arg(&mut sc.mid).arg(&sc.xn).arg(&sc.ids).arg(&w.gate.ptrs).arg(&w.up.ptrs);
+                        lb.arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&layer.clamp_exp);
+                        // SAFETY: expert pointer tables hold `n_experts` valid (device or UVA host) pointers.
+                        unsafe { lb.launch(cfg1((nff.div_ceil(8), rows as u32 * tk), 256)) }?;
+                    }
+                    self.mark("moe_up");
+                    {
+                        let ty = w.down.ty as u32;
+                        let mut lb = self.s.launch_builder(&self.lk.moe_down);
+                        lb.arg(&mut sc.ffn_out).arg(&sc.mid).arg(&sc.ids).arg(&sc.wts).arg(&w.down.ptrs);
+                        lb.arg(&nff).arg(&d).arg(&tk).arg(&ty);
+                        // SAFETY: as above.
+                        unsafe { lb.launch(cfg1((d.div_ceil(8), rows as u32), 256)) }?;
+                    }
+
                 }
-                {
-                    let ty = w.down.ty as u32;
-                    let mut lb = self.s.launch_builder(&self.lk.moe_down);
-                    lb.arg(&mut sc.ffn_out).arg(&sc.mid).arg(&sc.ids).arg(&sc.wts).arg(&w.down.ptrs);
-                    lb.arg(&nff).arg(&d).arg(&tk).arg(&ty);
-                    // SAFETY: as above.
-                    unsafe { lb.launch(cfg1((d.div_ceil(8), rows as u32), 256)) }?;
-                }
+                self.mark("moe_down");
                 // shared expert
                 self.mm(&w.sh_gate, &mut sc.sh_g, &sc.xn, &sc.a_xn, rows)?;
                 self.mm(&w.sh_up, &mut sc.sh_u, &sc.xn, &sc.a_xn, rows)?;
@@ -971,7 +1084,9 @@ impl LingBackend {
                 }
                 self.mm(&w.sh_down, &mut sc.mix_out, &sc.sh_m, &sc.a_sh, rows)?;
                 // routed + shared
-                self.k.add_assign(&mut sc.ffn_out, &sc.mix_out, (rows * c.hidden) as u32)
+                self.k.add_assign(&mut sc.ffn_out, &sc.mix_out, (rows * c.hidden) as u32)?;
+                self.mark("shared");
+                Ok(())
             }
         }
     }
@@ -988,13 +1103,16 @@ impl LingBackend {
             if rows == 1 {
                 self.quant(&mut sc.a_xn, &sc.xn, h)?;
             }
+            self.mark("norm");
             match &layer.mix {
                 Mix::Kda(w) => {
                     self.run_kda(sc, w, ki, rows, nseg)?;
+                    self.mark("kda");
                     ki += 1;
                 }
                 Mix::Mla(w) => {
                     self.run_mla(sc, w, &mut pools[mi], rows, nseg)?;
+                    self.mark("mla");
                     mi += 1;
                 }
             }
@@ -1005,6 +1123,7 @@ impl LingBackend {
             }
             self.run_ffn(sc, layer, rows)?;
             self.k.add_assign(&mut sc.x, &sc.ffn_out, n_el)?;
+            self.mark("other");
         }
         Ok(())
     }
@@ -1394,6 +1513,7 @@ mod tests {
             },
         )
         .unwrap();
+        eprintln!("expert split (resident, host): {:?}", be.expert_split);
         let t0 = std::time::Instant::now();
         let logits = be.forward(&[item(1, toks.clone(), 0)]).unwrap().remove(0);
         eprintln!("prefill {} tokens in {:.3}s", toks.len(), t0.elapsed().as_secs_f32());
@@ -1402,6 +1522,7 @@ mod tests {
         }
         let mut cur = log_softmax_top(&logits, 1)[0].0 as u32;
         let mut gen = vec![cur];
+        be.prof_report();
         let t1 = std::time::Instant::now();
         for i in 0..n_gen {
             let l = be.forward(&[item(1, vec![cur], toks.len() + i)]).unwrap().remove(0);
@@ -1410,7 +1531,77 @@ mod tests {
         }
         if n_gen > 0 {
             eprintln!("decode {:.2} tok/s", n_gen as f32 / t1.elapsed().as_secs_f32());
+            be.prof_report();
         }
         eprintln!("GEN {gen:?}");
+    }
+
+    /// `TLLM_LING_GGUF=<file> TLLM_LING_TOKENS=<prompt> [TLLM_LING_BENCH_B=1] [TLLM_LING_GEN=64]
+    /// [TLLM_LING_BENCH_PP=0]`: device-greedy throughput (the serving path): optional `PP`-token prefill, then `B`
+    /// sequences decoded together for `GEN` steps.
+    #[test]
+    #[ignore = "needs a GPU and a Ling GGUF (TLLM_LING_GGUF)"]
+    fn bench_greedy() {
+        let Ok(path) = std::env::var("TLLM_LING_GGUF") else { return };
+        let toks: Vec<u32> = std::env::var("TLLM_LING_TOKENS")
+            .expect("TLLM_LING_TOKENS")
+            .split(',')
+            .map(|t| t.trim().parse().unwrap())
+            .collect();
+        let env_n = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (b, n_gen, pp) = (env_n("TLLM_LING_BENCH_B", 1), env_n("TLLM_LING_GEN", 64), env_n("TLLM_LING_BENCH_PP", 0));
+        let g = Gguf::open(&path).unwrap();
+        let cfg = LingConfig::from_gguf(&g).unwrap();
+        let mut be = LingBackend::load(
+            &path,
+            cfg,
+            LingLoadOpts {
+                ordinal: 0,
+                cc: ComputeCap::new(8, 6),
+                kv_bytes_budget: 2 << 30,
+                kv_cache_dtype: "f16".into(),
+                kv_block_size: 16,
+                max_context: pp.max(4096) + n_gen + 64,
+                max_rows: 2048,
+            },
+        )
+        .unwrap();
+        eprintln!("expert split (resident, host): {:?}", be.expert_split);
+        let greedy = |outs: Vec<Out>| -> Vec<u32> {
+            outs.into_iter()
+                .map(|o| match o {
+                    Out::Greedy(i) => i,
+                    _ => panic!("expected greedy"),
+                })
+                .collect()
+        };
+        if pp > 0 {
+            let long: Vec<u32> = (0..pp).map(|i| toks[i % toks.len()]).collect();
+            let it = [item(100, long, 0)];
+            let t = std::time::Instant::now();
+            be.forward_wanted(&it, &[Want::Greedy]).unwrap();
+            let dt = t.elapsed().as_secs_f32();
+            eprintln!("PP {pp} tokens in {dt:.3}s = {:.0} tok/s", pp as f32 / dt);
+            be.release(100);
+        }
+        let items: Vec<ForwardItem> = (0..b as u64).map(|i| item(i + 1, toks.clone(), 0)).collect();
+        let wants = vec![Want::Greedy; b];
+        let t = std::time::Instant::now();
+        let mut cur = greedy(be.forward_wanted(&items, &wants).unwrap());
+        eprintln!("prefill {b}x{} in {:.3}s", toks.len(), t.elapsed().as_secs_f32());
+        let mut first = vec![];
+        let t1 = std::time::Instant::now();
+        for i in 0..n_gen {
+            let its: Vec<ForwardItem> =
+                cur.iter().enumerate().map(|(k, &c)| item(k as u64 + 1, vec![c], toks.len() + i)).collect();
+            cur = greedy(be.forward_wanted(&its, &wants).unwrap());
+            if first.len() < 16 {
+                first.push(cur[0]);
+            }
+        }
+        let dt = t1.elapsed().as_secs_f32();
+        eprintln!("DECODE B={b}: {:.1} tok/s aggregate, {:.1} tok/s per seq", (b * n_gen) as f32 / dt, n_gen as f32 / dt);
+        eprintln!("GEN0 {first:?}");
+        be.prof_report();
     }
 }
