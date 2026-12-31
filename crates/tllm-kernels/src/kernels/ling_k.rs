@@ -1171,7 +1171,7 @@ unsafe fn group_dot(row: *const u8, g: usize, x: *const f32, ty: u32) -> f32 {
 }
 
 /// Groups per lane per iteration whose raw bytes are loaded before any is decoded.
-const UNROLL: usize = 4;
+const UNROLL: usize = 1;
 
 #[inline(always)]
 unsafe fn row_dot(row: *const u8, x: *const f32, n_in: u32, ty: u32, lane: u32) -> f32 {
