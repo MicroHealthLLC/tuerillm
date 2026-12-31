@@ -326,7 +326,10 @@ qm!(MQ5K, 256, 32, 2, 176, |w, a, astride, iqs, m, acc, M| {
     let (aux0, aux1) = if j < 2 {
         (sc16(j) & 0x3f3f, sc16(j + 2) & 0x3f3f)
     } else {
-        (((sc16(j + 2)) & 0x0f0f) | ((sc16(j - 2) & 0xc0c0) >> 2), ((sc16(j + 2) >> 4) & 0x0f0f) | ((sc16(j) & 0xc0c0) >> 2))
+        (
+            ((sc16(j + 2)) & 0x0f0f) | ((sc16(j - 2) & 0xc0c0) >> 2),
+            ((sc16(j + 2) >> 4) & 0x0f0f) | ((sc16(j) & 0xc0c0) >> 2),
+        )
     };
     let sc = [(aux0 & 0xff) as i32, ((aux0 >> 8) & 0xff) as i32];
     let mn = [(aux1 & 0xff) as i32, ((aux1 >> 8) & 0xff) as i32];

@@ -46,7 +46,7 @@ fn main() -> Result<()> {
         ("attn o 4096->6656", 4096, 6656),
         ("lm_head 6656->202048", 6656, 202048),
     ];
-    let ms: &[usize] = &[1, 2, 4, 8, 16];
+    let ms: &[usize] = &[1, 2, 4, 8, 16, 24, 32, 64];
     for n in names {
         let ty = ty_of(n).expect("type");
         let (blk, blk_b) = ty.block();

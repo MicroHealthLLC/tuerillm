@@ -1052,7 +1052,8 @@ pub(crate) fn act_q8_ok(w: &QuantWeight, mv: Option<&GlimMmvq>, m: u32) -> bool 
     if !*GATE.get_or_init(|| std::env::var("TLLM_GLIM_ACT_GATE").map_or(true, |v| v != "0")) {
         return w.uses_dp4a();
     }
-    (w.uses_dp4a() && (m == 1
+    (w.uses_dp4a()
+        && (m == 1
             || matches!(w.ty, tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::MXFP4)
             || mv.is_some_and(|mv| mv.kq_covers(w.ty, w.n_in, m))))
         || (w.mmvq_native() && m <= 16)
@@ -3693,7 +3694,7 @@ impl MuseGlimmerTpBackend {
         self.cuda_graphs = cuda_graphs && tp_graph_enabled() && (self.world == 1 || self.tp.events.spin_enabled());
         self.cuda_graph_max_bs = cuda_graph_max_bs.clamp(1, MAX_DECODE_BATCH);
         if chunked_prefill_size > 0 {
-            self.prefill_chunk = chunked_prefill_size.clamp(256, 4096);
+            self.prefill_chunk = chunked_prefill_size.clamp(256, 16384);
         }
         if !self.cuda_graphs {
             for db in &mut self.decode_bufs {

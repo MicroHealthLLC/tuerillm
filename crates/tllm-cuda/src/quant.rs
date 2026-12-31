@@ -464,7 +464,8 @@ impl QuantWeight {
     #[inline]
     pub fn mmvq_native(&self) -> bool {
         use GgmlType::*;
-        self.n_in.is_multiple_of(256) && matches!(self.ty, IQ1S | IQ1M | IQ2XXS | IQ2XS | IQ2S | IQ3XXS | IQ3S | IQ4XS | Q5K)
+        self.n_in.is_multiple_of(256)
+            && matches!(self.ty, IQ1S | IQ1M | IQ2XXS | IQ2XS | IQ2S | IQ3XXS | IQ3S | IQ4XS | Q5K)
     }
 
     /// True if `m == 1` matmul uses the `ActQ8` `dp4a` fast path when `x_act` is supplied.

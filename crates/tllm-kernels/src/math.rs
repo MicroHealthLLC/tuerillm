@@ -225,13 +225,6 @@ pub fn gguf_row_bytes(n_in: usize, ggml_type: u32) -> usize {
         39 => n_in / 32 * 17,     // MXFP4
         42 => n_in / 64 * 18,     // Q2_0
         41 => n_in / 128 * 18,    // Q1_0
-        16 => n_in / 256 * 66,    // IQ2_XXS
-        17 => n_in / 256 * 74,    // IQ2_XS
-        18 => n_in / 256 * 98,    // IQ3_XXS
-        19 => n_in / 256 * 50,    // IQ1_S
-        21 => n_in / 256 * 110,   // IQ3_S
-        22 => n_in / 256 * 82,    // IQ2_S
-        29 => n_in / 256 * 56,    // IQ1_M
         44 => n_in / 64 * 36,     // NVFP4
         _ => 0,
     }
@@ -314,12 +307,7 @@ pub unsafe fn dequant_iq8(row: *const u8, e: u32, ty: u32) -> [f32; 8] {
             let aux1 = ld32(p, off + 4);
             let db = f16at(p, 0) * (0.5 + (aux1 >> 28) as f32) * 0.25;
             let gi = b(p, off + l as usize);
-            emit(
-                tbl(&IQ2XXS_GRID, gi * 2),
-                tbl(&IQ2XXS_GRID, gi * 2 + 1),
-                ksign((aux1 >> (7 * l)) & 127),
-                db,
-            )
+            emit(tbl(&IQ2XXS_GRID, gi * 2), tbl(&IQ2XXS_GRID, gi * 2 + 1), ksign((aux1 >> (7 * l)) & 127), db)
         }
         17 => {
             let p = row.add((e >> 8) as usize * 74);

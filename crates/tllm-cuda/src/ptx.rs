@@ -483,6 +483,8 @@ pub struct Kernels {
     moe_grouped_up_v4: CudaFunction,
     moe_grouped_down_v4: CudaFunction,
     mmvq: Option<MmvqFns>,
+    /// Int8 tensor-core IQ/Q5_K GEMMs `mmq_<type>_nt{1,2,4,8}` per `MMVQ_TYPES` index (sm_80+ PTX; `TLLM_MMQ_IQ=0` disables).
+    mmq_iq: Vec<Option<[CudaFunction; 4]>>,
 }
 
 /// Native `dp4a` decode-GEMV types (`tllm-kernels` `mmvq.rs`): (type, entry-name stem, block elements `QK`).
@@ -978,6 +980,21 @@ impl Kernels {
             moe_grouped_up_v4: f("moe_grouped_up_v4_f32")?,
             moe_grouped_down_v4: f("moe_grouped_down_v4_f32")?,
             mmvq: MmvqFns::load(&module),
+            mmq_iq: MMVQ_TYPES
+                .iter()
+                .map(|(_, n, _)| {
+                    if std::env::var("TLLM_MMQ_IQ").is_ok_and(|v| v == "0" || v == "off") {
+                        return None;
+                    }
+                    let m = m80.as_ref()?;
+                    Some([
+                        m.load_function(&format!("mmq_{n}_nt1")).ok()?,
+                        m.load_function(&format!("mmq_{n}_nt2")).ok()?,
+                        m.load_function(&format!("mmq_{n}_nt4")).ok()?,
+                        m.load_function(&format!("mmq_{n}_nt8")).ok()?,
+                    ])
+                })
+                .collect(),
         })
     }
 
@@ -2802,7 +2819,17 @@ impl Kernels {
     ) -> Result<bool> {
         let Some(idx) = self.mmvq_index(ty, n_in) else { return Ok(false) };
         let mc = self.mmvq.as_ref().and_then(|q| q.mc[idx].as_ref());
-        if m == 0 || m > if mc.is_some() { 16 } else { 8 } {
+        let mmq = self.mmq_iq.get(idx).and_then(|f| f.as_ref()).filter(|_| n_in.is_multiple_of(256));
+        let mmq_min = if mc.is_some() { 17 } else { 9 };
+        if m == 0
+            || m > if mmq.is_some() {
+                64
+            } else if mc.is_some() {
+                16
+            } else {
+                8
+            }
+        {
             return Ok(false);
         }
         let aligned = {
@@ -2831,18 +2858,38 @@ impl Kernels {
             unsafe { lb_q.launch(q_cfg) }?;
             &self.act_b8
         };
+        if let Some(f) = mmq.filter(|_| m >= mmq_min) {
+            let func = &f[match m {
+                ..=8 => 0,
+                9..=16 => 1,
+                17..=32 => 2,
+                _ => 3,
+            }];
+            let cfg = LaunchConfig {
+                grid_dim: (n_out.div_ceil(16).max(1), 1, 1),
+                block_dim: (32, 4, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut lb = self.stream.launch_builder(func);
+            lb.arg(y).arg(w).arg(act_ref).arg(&m).arg(&n_in).arg(&n_out);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+            unsafe { lb.launch(cfg) }?;
+            return Ok(true);
+        }
         let fns = &self.mmvq.as_ref().expect("checked").dense[idx];
         let func = match (m, mc) {
             (2, Some(f)) => &f[0],
             (3 | 4, Some(f)) => &f[1],
             (5..=8, Some(f)) => &f[2],
             (9..=16, Some(f)) => &f[3],
-            _ => &fns[match m {
-                1 => 0,
-                2 => 1,
-                3 | 4 => 2,
-                _ => 3,
-            }],
+            _ => {
+                &fns[match m {
+                    1 => 0,
+                    2 => 1,
+                    3 | 4 => 2,
+                    _ => 3,
+                }]
+            }
         };
         let cfg = LaunchConfig { grid_dim: (n_out.max(1), 1, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(func);
@@ -2905,7 +2952,7 @@ impl Kernels {
         if m == 0 {
             return Ok(());
         }
-        if (1..=16).contains(&m) && self.gemv_mmvq(y, w, x, x_act, m, n_in, n_out, ty)? {
+        if (1..=64).contains(&m) && self.gemv_mmvq(y, w, x, x_act, m, n_in, n_out, ty)? {
             return Ok(());
         }
         if ty == FP8E4M3 && self.gemv_fp8(y, w, x, m, n_in, n_out)? {
@@ -3135,6 +3182,33 @@ impl Kernels {
             && (n_in as usize) * (n_out as usize) / 32 * 34 <= q.len()
     }
 
+    /// Requantize the IQ/IQ4_XS/Q5_K weight `w` to the `Q8_0` scratch and return it.
+    pub fn iq_to_q8_scratch(
+        &self,
+        w: &CudaSlice<u8>,
+        n_in: u32,
+        n_out: u32,
+        ty: tllm_gguf::GgmlType,
+    ) -> Result<&CudaSlice<u8>> {
+        let (Some(p), Some(q)) = (&self.gemm_pipe, self.iq_q8_scratch.get()) else {
+            anyhow::bail!("iq_to_q8_scratch: not available")
+        };
+        let f = p.deq_iq_q8.as_ref().context("iq_to_q8_scratch: kernel missing")?;
+        let tid = ty as u32;
+        let n_blk = n_in as u64 / 32 * n_out as u64;
+        let mut lb = self.stream.launch_builder(f);
+        lb.arg(q).arg(w).arg(&n_in).arg(&n_out).arg(&tid);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+        unsafe {
+            lb.launch(LaunchConfig {
+                grid_dim: (n_blk.div_ceil(128) as u32, 1, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }?;
+        Ok(q)
+    }
+
     /// Prefill GEMM for IQ weights: requantize `w` to a `Q8_0` scratch, then the W8A8 int8 tensor-core GEMM.
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_iq_w8a8(
@@ -3148,18 +3222,7 @@ impl Kernels {
         n_out: u32,
         ty: tllm_gguf::GgmlType,
     ) -> Result<()> {
-        let (Some(p), Some(q)) = (&self.gemm_pipe, self.iq_q8_scratch.get()) else {
-            anyhow::bail!("gemm_iq_w8a8: not available")
-        };
-        let f = p.deq_iq_q8.as_ref().context("gemm_iq_w8a8: kernel missing")?;
-        let tid = ty as u32;
-        let n_blk = n_in as u64 / 32 * n_out as u64;
-        let mut lb = self.stream.launch_builder(f);
-        lb.arg(q).arg(w).arg(&n_in).arg(&n_out).arg(&tid);
-        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
-        unsafe {
-            lb.launch(LaunchConfig { grid_dim: (n_blk.div_ceil(128) as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })
-        }?;
+        let q = self.iq_to_q8_scratch(w, n_in, n_out, ty)?;
         let need_act = (m as usize) * (n_in as usize / 32) * 40;
         if let Some(act) = x_act.filter(|a| a.len() >= need_act) {
             self.gemm_w8a8_auto(y, q, act, m, n_in, n_out, tllm_gguf::GgmlType::Q8_0)

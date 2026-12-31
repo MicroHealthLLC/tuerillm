@@ -35,6 +35,10 @@ mod kernels {
     /// Multi-column (`m = 2..16`) decode-once `mmvq` for the IQ1/IQ2/IQ3/IQ4_XS types (`mmvqm_<type>_m{2,4,8,16}`).
     mod mmvq_mc;
 
+    /// Int8 tensor-core GEMM from native IQ/Q5_K weights for `m = 2..64` (`mmq_<type>_nt{1,2,4,8}`).
+    #[cfg(feature = "mma")]
+    mod mmq_iq;
+
     /// Whole-matrix IQ/K -> bf16 dequant for the large-`m` `gemm_pipe` path (`dequant_iq_bf16_f32`).
     mod dequant_iq;
 
