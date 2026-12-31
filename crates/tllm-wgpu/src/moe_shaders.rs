@@ -84,6 +84,128 @@ var<workgroup> probs: array<f32, 1024>;
 var<workgroup> ranks: array<f32, 1024>;
 var<workgroup> used: array<u32, 1024>;
 var<workgroup> smem: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let r = wg.x;
+    if (r >= params.n_tokens) {
+        return;
+    }
+    let tid = lid.x;
+    let n_exp = min(params.n_experts, 1024u);
+    let base = r * params.n_experts;
+
+    if (params.use_sigmoid != 0u) {
+        for (var i: u32 = tid; i < n_exp; i = i + 64u) {
+            let p = 1.0 / (1.0 + exp(-logits[base + i]));
+            probs[i] = p;
+            let b = select(0.0, bias[i], params.has_bias != 0u);
+            ranks[i] = p + b;
+            used[i] = 0u;
+        }
+        workgroupBarrier();
+    } else {
+        var mx: f32 = -3.0e38;
+        for (var i: u32 = tid; i < n_exp; i = i + 64u) {
+            mx = max(mx, logits[base + i]);
+        }
+        smem[tid] = mx;
+        workgroupBarrier();
+        var s: u32 = 32u;
+        while (s > 0u) {
+            if (tid < s) {
+                smem[tid] = max(smem[tid], smem[tid + s]);
+            }
+            workgroupBarrier();
+            s = s >> 1u;
+        }
+        let gmax = smem[0];
+
+        var sum_e: f32 = 0.0;
+        for (var i: u32 = tid; i < n_exp; i = i + 64u) {
+            let e = exp(logits[base + i] - gmax);
+            probs[i] = e;
+            sum_e = sum_e + e;
+        }
+        smem[tid] = sum_e;
+        workgroupBarrier();
+        s = 32u;
+        while (s > 0u) {
+            if (tid < s) {
+                smem[tid] = smem[tid] + smem[tid + s];
+            }
+            workgroupBarrier();
+            s = s >> 1u;
+        }
+        let inv = 1.0 / max(smem[0], 1.0e-12);
+        for (var i: u32 = tid; i < n_exp; i = i + 64u) {
+            let p = probs[i] * inv;
+            probs[i] = p;
+            let b = select(0.0, bias[i], params.has_bias != 0u);
+            ranks[i] = p + b;
+            used[i] = 0u;
+        }
+        workgroupBarrier();
+    }
+
+    if (tid == 0u) {
+        let top_k = min(params.top_k, n_exp);
+        var w_sum: f32 = 0.0;
+        let out_base = r * params.top_k * 2u;
+        for (var k: u32 = 0u; k < top_k; k = k + 1u) {
+            var best_i: u32 = 0u;
+            var best_r: f32 = -3.0e38;
+            for (var i: u32 = 0u; i < n_exp; i = i + 1u) {
+                if (used[i] == 0u && ranks[i] > best_r) {
+                    best_r = ranks[i];
+                    best_i = i;
+                }
+            }
+            used[best_i] = 1u;
+            let w = probs[best_i];
+            w_sum = w_sum + w;
+            route_out[out_base + k * 2u] = best_i;
+            route_out[out_base + k * 2u + 1u] = bitcast<u32>(w);
+        }
+        let norm_inv = select(1.0, 1.0 / max(w_sum, 1.0e-12), params.norm_weights != 0u);
+        let scale = select(1.0, params.weights_scale, params.weights_scale != 0.0);
+        let factor = norm_inv * scale;
+        if (factor != 1.0) {
+            for (var k: u32 = 0u; k < top_k; k = k + 1u) {
+                let w = bitcast<f32>(route_out[out_base + k * 2u + 1u]) * factor;
+                route_out[out_base + k * 2u + 1u] = bitcast<u32>(w);
+            }
+        }
+    }
+}
+"#;
+
+/// Parallel-top-k variant of [`MOE_ROUTE_WGSL`] (same bindings and output): a workgroup arg-max per round instead of one
+/// thread scanning `top_k x n_experts`. The Inkling graph text-patches the serial source, so that one is kept as is.
+pub const MOE_ROUTE_PAR_WGSL: &str = r#"
+struct Params {
+    n_tokens: u32,
+    n_experts: u32,
+    top_k: u32,
+    use_sigmoid: u32,
+    norm_weights: u32,
+    has_bias: u32,
+    weights_scale: f32,
+    _p: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> logits: array<f32>;
+@group(0) @binding(2) var<storage, read> bias: array<f32>;
+@group(0) @binding(3) var<storage, read_write> route_out: array<u32>;
+
+var<workgroup> probs: array<f32, 1024>;
+var<workgroup> ranks: array<f32, 1024>;
+var<workgroup> used: array<u32, 1024>;
+var<workgroup> smem: array<f32, 64>;
 var<workgroup> smem_i: array<u32, 64>;
 
 @compute @workgroup_size(64, 1, 1)
@@ -1702,7 +1824,7 @@ impl MoePipelines {
             })
         };
         Self {
-            route: make("moe_route", MOE_ROUTE_WGSL, layout_ro_ro_rw),
+            route: make("moe_route", MOE_ROUTE_PAR_WGSL, layout_ro_ro_rw),
             pack_jobs: make("moe_pack_jobs", MOE_PACK_JOBS_WGSL, &layout_ro_rw),
             combine: make("moe_combine", MOE_COMBINE_WGSL, layout_ro_ro_rw),
             mul_mat_id_q4_k: make("mul_mat_id_q4_k", MUL_MAT_ID_Q4_K_WGSL, layout_ro3_rw),
@@ -1871,6 +1993,7 @@ mod tests {
     fn moe_wgsl_shaders_parse_and_validate_with_naga() {
         let shaders = [
             ("MOE_ROUTE_WGSL", MOE_ROUTE_WGSL),
+            ("MOE_ROUTE_PAR_WGSL", MOE_ROUTE_PAR_WGSL),
             ("MOE_PACK_JOBS_WGSL", MOE_PACK_JOBS_WGSL),
             ("MOE_COMBINE_WGSL", MOE_COMBINE_WGSL),
             ("MUL_MAT_ID_Q4_K_WGSL", MUL_MAT_ID_Q4_K_WGSL),
