@@ -33,7 +33,7 @@ use crate::gpu_inkling::INK_GROUP_JOBS_WGSL;
 use crate::gpu_ling_shaders::*;
 use crate::gpu_sample::{GpuSampler, SampleReq};
 use crate::moe_shaders::{MoeCombineParams, MoePackJobsParams, MoeRouteParams, MulMatIdParams, MOE_JOB_STRIDE};
-use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, RmsNormParams, GEMM_BM, GEMM_BN};
+use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, RmsNormParams};
 
 macro_rules! ldbg {
     ($($t:tt)*) => {{
@@ -1192,10 +1192,10 @@ impl<'a, 'r> Gb<'a, 'r> {
         let gw = self.accel.weights.get(&w.name).context("resident weight missing")?;
         let (n_in, n_out) = (w.n_in, w.n_out);
         if rows >= crate::shaders::GEMM_MIN_ROWS {
-            if let Some(gemm) = pl.gemm_pipeline(gw.ty, n_in) {
-                let n_tiles = (n_out as u32).div_ceil(GEMM_BN);
+            if let Some(gemm) = pl.gemm_pipeline_for(gw.ty, n_in, n_out, rows) {
+                let n_tiles = (n_out as u32).div_ceil(pl.gemm_bn_for(gw.ty, n_out, rows));
                 let (gx, gy) = tiled_workgroups(n_tiles, max_wg);
-                let gz = (rows as u32).div_ceil(GEMM_BM);
+                let gz = (rows as u32).div_ceil(pl.gemm_bm_for(gw.ty, n_out, rows));
                 let prm = MatvecParams {
                     n_in: n_in as u32,
                     n_out: n_out as u32,

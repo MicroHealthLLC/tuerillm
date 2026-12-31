@@ -28,7 +28,7 @@ use crate::gpu_decode::{
 use crate::gpu_dsv4_shaders::*;
 use crate::gpu_qwen4_shaders::Q4_EXPAND_WGSL;
 use crate::moe_shaders::{MoeCombineParams, MoePackJobsParams, MoeRouteParams, MulMatIdParams, MOE_JOB_STRIDE};
-use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, GEMM_BM, GEMM_BN};
+use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams};
 use crate::wview::AsWeight;
 
 /// Most keys one attention row may touch (`window + top_k`), bounded by the kernel's shared scores.
@@ -922,10 +922,10 @@ impl<'a, 'r> Gb<'a, 'r> {
         let xb = bind(x.0, x.1, (rows * n_in * 4) as u64);
         let ob = bind(out.0, out.1, (rows * n_out * 4) as u64);
         if rows >= crate::shaders::GEMM_MIN_ROWS {
-            if let Some(gemm) = pl.gemm_pipeline(gw.ty, n_in) {
-                let n_tiles = (n_out as u32).div_ceil(GEMM_BN);
+            if let Some(gemm) = pl.gemm_pipeline_for(gw.ty, n_in, n_out, rows) {
+                let n_tiles = (n_out as u32).div_ceil(pl.gemm_bn_for(gw.ty, n_out, rows));
                 let (gx, gy) = tiled_workgroups(n_tiles, max_wg);
-                let gz = (rows as u32).div_ceil(GEMM_BM);
+                let gz = (rows as u32).div_ceil(pl.gemm_bm_for(gw.ty, n_out, rows));
                 let prm =
                     MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: rows as u32, out_tile_x: gx, w_off };
                 return self.r.dispatch_res(

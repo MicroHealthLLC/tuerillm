@@ -3,7 +3,7 @@
 use anyhow::Result;
 use wgpu::util::DeviceExt;
 
-use crate::shaders::{tiled_workgroups, MatvecParams, WgpuComputePipelines, GEMM_BM, GEMM_MIN_ROWS};
+use crate::shaders::{tiled_workgroups, MatvecParams, WgpuComputePipelines, GEMM_MIN_ROWS};
 
 impl WgpuComputePipelines {
     /// Seconds per dispatch of the production kernel for `ty` (decode matvec when `n_rows < GEMM_MIN_ROWS`, the
@@ -24,10 +24,13 @@ impl WgpuComputePipelines {
         reps: usize,
         kernel_name: &mut &'static str,
     ) -> Result<Option<f64>> {
-        let gemm = if n_rows >= GEMM_MIN_ROWS { self.gemm_pipeline(ty, n_in) } else { None };
+        let gemm = if n_rows >= GEMM_MIN_ROWS { self.gemm_pipeline_for(ty, n_in, n_out, n_rows) } else { None };
         let (pipeline, grid, name) = if let Some(g) = gemm {
-            let (gx, gy) = tiled_workgroups((n_out as u32).div_ceil(self.gemm_bn(ty)), self.max_workgroups_per_dim);
-            (g, (gx, gy, (n_rows as u32).div_ceil(GEMM_BM)), "gemm")
+            let (gx, gy) = tiled_workgroups(
+                (n_out as u32).div_ceil(self.gemm_bn_for(ty, n_out, n_rows)),
+                self.max_workgroups_per_dim,
+            );
+            (g, (gx, gy, (n_rows as u32).div_ceil(self.gemm_bm_for(ty, n_out, n_rows))), "gemm")
         } else {
             let Some((p, rpw)) = self.matvec_pipeline_for(ty, n_in) else { return Ok(None) };
             let (gx, gy) = self.matvec_groups_for(ty, n_out, n_in);

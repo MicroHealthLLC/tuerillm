@@ -35,7 +35,7 @@ use crate::cpu::{CpuGgufBackend, InkWRef, NemoDesc, NemoFfnDesc, NemoMixDesc, HC
 use crate::expert_arena::{arena_route, arena_wave_load, read_seg, ExpertArenaStats, MoeCache};
 use crate::gpu_sample::{GpuSampler, SampleReq};
 use crate::moe_shaders::{MoePackJobsParams, MoeRouteParams, MulMatIdParams};
-use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, RmsNormParams, GEMM_BM, GEMM_MIN_ROWS};
+use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, RmsNormParams, GEMM_MIN_ROWS};
 
 const N_STREAM: usize = 3;
 /// Floats per layer in the packed hyper-connection table: attention HC, FFN HC, `hc_moe_read`.

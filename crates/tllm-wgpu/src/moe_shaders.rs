@@ -2077,7 +2077,15 @@ impl MoePipelines {
             tile_jobs: make("moe_tile_jobs", crate::tile_gemm::MOE_TILE_JOBS_WGSL, &layout_tile_jobs),
             layout_tile_jobs,
             tiled: [0, 1].map(|_| TILED_TYPES.iter().map(|_| std::sync::OnceLock::new()).collect()),
-            tile_cfgs: crate::tile_gemm::TileCfg::variants(),
+            tile_cfgs: {
+                let mut c = crate::tile_gemm::TileCfg::variants();
+                if crate::device::coopmat_enabled(device) {
+                    // The tensor-core kernel (variant 1) tiles by its own `BM x BN`.
+                    let cc = crate::coop_gemm::CoopCfg::moe();
+                    c[1] = crate::tile_gemm::TileCfg { bm: cc.bm, bn: cc.bn, tm: 8, tn: 4 };
+                }
+                c
+            },
             device: device.clone(),
             layout_ro3_rw: layout_ro3_rw.clone(),
             layout_ro_rw,
