@@ -33,13 +33,14 @@ pub struct HfGguf {
 
 /// `model_type`s [`hf_dir_as_gguf`] maps (dense llama-family decoders).
 pub fn supported_model_type(mt: &str) -> bool {
-    matches!(mt, "llama" | "mistral" | "qwen2" | "qwen3")
+    matches!(mt, "llama" | "mistral" | "qwen2" | "qwen3" | "qwen3_moe")
 }
 
 fn gguf_arch(mt: &str) -> &'static str {
     match mt {
         "qwen2" => "qwen2",
         "qwen3" => "qwen3",
+        "qwen3_moe" => "qwen3moe",
         _ => "llama",
     }
 }
@@ -92,7 +93,7 @@ pub fn hf_dir_as_gguf(dir: &Path, opts: HfGgufOpts) -> Result<HfGguf> {
     let model_type =
         cfg_t.get("model_type").or_else(|| cfg.get("model_type")).and_then(Json::as_str).unwrap_or("").to_string();
     if !supported_model_type(&model_type) {
-        bail!("HF model_type {model_type:?} is not supported by the shared HF loader (llama, mistral, qwen2, qwen3)");
+        bail!("HF model_type {model_type:?} is not supported by the shared HF loader (llama, mistral, qwen2, qwen3, qwen3_moe)");
     }
     let arch = gguf_arch(&model_type);
     let u = |k: &str| cfg_t.get(k).and_then(Json::as_u64);
@@ -119,6 +120,14 @@ pub fn hf_dir_as_gguf(dir: &Path, opts: HfGgufOpts) -> Result<HfGguf> {
     put("feed_forward_length", Value::U32(u("intermediate_size").context("intermediate_size")? as u32));
     put("context_length", Value::U32(u("max_position_embeddings").unwrap_or(8192) as u32));
     put("attention.layer_norm_rms_epsilon", Value::F32(f("rms_norm_eps").unwrap_or(1e-5) as f32));
+    if let Some(ne) = u("num_experts") {
+        put("expert_count", Value::U32(ne as u32));
+        put("expert_used_count", Value::U32(u("num_experts_per_tok").unwrap_or(8) as u32));
+        put("expert_weights_norm", Value::Bool(cfg_t.get("norm_topk_prob").and_then(Json::as_bool).unwrap_or(false)));
+        if let Some(mi) = u("moe_intermediate_size") {
+            put("expert_feed_forward_length", Value::U32(mi as u32));
+        }
+    }
     if let Some(v) = u("vocab_size") {
         put("vocab_size", Value::U32(v as u32));
     }
@@ -173,7 +182,19 @@ pub fn hf_dir_as_gguf(dir: &Path, opts: HfGgufOpts) -> Result<HfGguf> {
     {
         add_linear(&mut g, "lm_head", "output")?;
     }
+    // Host bytes of one linear (quantized -> GGUF blocks with any tensor scale folded in; float -> raw).
+    let linear_host = |hf: &str| -> Result<(GgmlType, Vec<u8>, usize, usize)> {
+        if let Some(hw) = quant.load_linear(&st, hf).with_context(|| format!("loading {hf}"))? {
+            let hw = hw.without_out_scale()?;
+            return Ok((hw.ty, hw.bytes, hw.n_in, hw.n_out));
+        }
+        let name = format!("{hf}.weight");
+        let tv = st.tensor(&name)?;
+        Ok((raw_dtype(tv.dtype)?, tv.data.to_vec(), tv.shape[1], tv.shape[0]))
+    };
+    let has_linear = |p: &str| ["weight", "qweight", "weight_packed"].iter().any(|s| st.contains(&format!("{p}.{s}")));
     for i in 0..n_layers {
+        let continue_dense;
         let l = format!("model.layers.{i}");
         let b = format!("blk.{i}");
         add_vec(&mut g, &format!("{l}.input_layernorm.weight"), &format!("{b}.attn_norm.weight"))?;
@@ -184,8 +205,40 @@ pub fn hf_dir_as_gguf(dir: &Path, opts: HfGgufOpts) -> Result<HfGguf> {
         }
         add_vec(&mut g, &format!("{l}.self_attn.q_norm.weight"), &format!("{b}.attn_q_norm.weight"))?;
         add_vec(&mut g, &format!("{l}.self_attn.k_norm.weight"), &format!("{b}.attn_k_norm.weight"))?;
-        for (hf, gg) in [("gate_proj", "ffn_gate"), ("up_proj", "ffn_up"), ("down_proj", "ffn_down")] {
-            add_linear(&mut g, &format!("{l}.mlp.{hf}"), &format!("{b}.{gg}"))?;
+        if st.contains(&format!("{l}.mlp.gate.weight")) && has_linear(&format!("{l}.mlp.experts.0.up_proj")) {
+            add_vec(&mut g, &format!("{l}.mlp.gate.weight"), &format!("{b}.ffn_gate_inp.weight"))?;
+            let n_exp = u("num_experts").context("num_experts")? as usize;
+            for (hf, gg) in [("gate_proj", "ffn_gate_exps"), ("up_proj", "ffn_up_exps"), ("down_proj", "ffn_down_exps")]
+            {
+                let mut ty0 = None;
+                let (mut n_in, mut n_out) = (0, 0);
+                let mut all = Vec::new();
+                for e in 0..n_exp {
+                    let (ty, bytes, ni, no) = linear_host(&format!("{l}.mlp.experts.{e}.{hf}"))?;
+                    if *ty0.get_or_insert(ty) != ty {
+                        bail!("{l}.mlp.experts: mixed weight types across experts ({ty:?} vs {:?})", ty0);
+                    }
+                    (n_in, n_out) = (ni, no);
+                    if e == 0 {
+                        all.reserve(bytes.len() * n_exp);
+                    }
+                    all.extend_from_slice(&bytes);
+                }
+                g.add_owned_tensor(
+                    &format!("{b}.{gg}.weight"),
+                    vec![n_in as u64, n_out as u64, n_exp as u64],
+                    ty0.unwrap(),
+                    &all,
+                )?;
+            }
+            continue_dense = false;
+        } else {
+            continue_dense = true;
+        }
+        if continue_dense {
+            for (hf, gg) in [("gate_proj", "ffn_gate"), ("up_proj", "ffn_up"), ("down_proj", "ffn_down")] {
+                add_linear(&mut g, &format!("{l}.mlp.{hf}"), &format!("{b}.{gg}"))?;
+            }
         }
     }
     if let Some(rs) = cfg_t.get("rope_scaling").filter(|r| !r.is_null()) {
@@ -200,4 +253,69 @@ pub fn hf_dir_as_gguf(dir: &Path, opts: HfGgufOpts) -> Result<HfGguf> {
     let mut kinds: Vec<(LinearKind, usize)> = kinds.into_iter().collect();
     kinds.sort_by_key(|(k, _)| format!("{k:?}"));
     Ok(HfGguf { gguf: g, quant, model_type, kinds })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hfquant::write_safetensors;
+
+    fn bf16(n: usize) -> Vec<u8> {
+        (0..n).flat_map(|i| half::bf16::from_f32((i % 7) as f32 * 0.01).to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn maps_fp8_llama_and_moe_names() {
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test synthetic checkpoint
+        let d = std::env::temp_dir().join(format!("tllm-hfgguf-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("config.json"),
+            r#"{"model_type":"qwen3_moe","hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,
+            "head_dim":32,"intermediate_size":128,"moe_intermediate_size":64,"num_experts":2,"num_experts_per_tok":1,
+            "vocab_size":32,"rms_norm_eps":1e-6,"rope_theta":1000000.0,"quantization_config":{"quant_method":"fp8","weight_block_size":[128,128]}}"#,
+        )
+        .unwrap();
+        let mut ts: Vec<(String, &str, Vec<usize>, Vec<u8>)> = vec![
+            ("model.embed_tokens.weight".into(), "BF16", vec![32, 64], bf16(32 * 64)),
+            ("model.norm.weight".into(), "BF16", vec![64], bf16(64)),
+            ("lm_head.weight".into(), "BF16", vec![32, 64], bf16(32 * 64)),
+            ("model.layers.0.input_layernorm.weight".into(), "BF16", vec![64], bf16(64)),
+            ("model.layers.0.post_attention_layernorm.weight".into(), "BF16", vec![64], bf16(64)),
+            ("model.layers.0.self_attn.q_norm.weight".into(), "BF16", vec![32], bf16(32)),
+            ("model.layers.0.self_attn.k_norm.weight".into(), "BF16", vec![32], bf16(32)),
+            ("model.layers.0.mlp.gate.weight".into(), "BF16", vec![2, 64], bf16(128)),
+        ];
+        let mut fp8 = |name: &str, n_out: usize, n_in: usize| {
+            ts.push((format!("{name}.weight"), "F8_E4M3", vec![n_out, n_in], vec![0x38u8; n_out * n_in]));
+            let nb = n_out.div_ceil(128) * n_in.div_ceil(128);
+            let sc: Vec<u8> = (0..nb).flat_map(|_| 0.5f32.to_le_bytes()).collect();
+            ts.push((format!("{name}.weight_scale_inv"), "F32", vec![n_out.div_ceil(128), n_in.div_ceil(128)], sc));
+        };
+        for (n, o, i) in [("q_proj", 64, 64), ("k_proj", 32, 64), ("v_proj", 32, 64), ("o_proj", 64, 64)] {
+            fp8(&format!("model.layers.0.self_attn.{n}"), o, i);
+        }
+        for e in 0..2 {
+            for n in ["gate_proj", "up_proj", "down_proj"] {
+                fp8(&format!("model.layers.0.mlp.experts.{e}.{n}"), 64, 64);
+            }
+        }
+        let refs: Vec<(&str, &str, &[usize], Vec<u8>)> =
+            ts.iter().map(|(n, dt, s, b)| (n.as_str(), *dt, s.as_slice(), b.clone())).collect();
+        write_safetensors(&d.join("model.safetensors"), &refs).unwrap();
+        let hg = hf_dir_as_gguf(&d, HfGgufOpts::default()).unwrap();
+        let g = &hg.gguf;
+        assert_eq!(g.architecture(), Some("qwen3moe"));
+        let q = g.tensor("blk.0.attn_q.weight").unwrap();
+        assert_eq!((q.ty, q.dims.clone()), (GgmlType::Q8_0, vec![64, 64]));
+        let e = g.tensor("blk.0.ffn_up_exps.weight").unwrap();
+        assert_eq!((e.ty, e.dims.clone()), (GgmlType::Q8_0, vec![64, 64, 2]));
+        assert!(g.has_tensor("blk.0.ffn_gate_inp.weight") && g.has_tensor("blk.0.attn_q_norm.weight"));
+        assert_eq!(g.tensor("token_embd.weight").unwrap().ty, GgmlType::BF16);
+        // fp8 0x38 = 1.0, times the 0.5 block scale
+        let mut row = vec![0.0f32; 64];
+        crate::ops::dequant_gguf_row(GgmlType::Q8_0, &g.tensor_bytes(q).unwrap()[..2 * 34], &mut row).unwrap();
+        assert!((row[0] - 0.5).abs() < 1e-3, "{}", row[0]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
