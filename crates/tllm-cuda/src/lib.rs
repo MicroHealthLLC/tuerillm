@@ -25,11 +25,8 @@ mod hf_quant_gpu_tests;
 pub mod inkling;
 pub mod ling;
 pub mod media_st;
-<<<<<<< HEAD
 pub mod mimo;
-=======
 pub mod mla;
->>>>>>> 84bfe35 (feat(cuda): Ling (bailingmoe3) backend - KDA + absorbed MLA over a paged latent KV pool (reusable mla module), group-limited sigmoid MoE with pinned-host UVA experts, continuous-batched steps with CUDA-graph decode; greedy-matches llama.cpp (24/24 tokens, top-20 logprobs within ~0.1))
 pub mod moe;
 pub mod nemochonk;
 pub mod nemotron_h;
