@@ -978,3 +978,183 @@ impl CpuGgufBackend {
         Ok((flat.chunks_exact(vocab).map(<[f32]>::to_vec).collect(), None))
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// GPU graph description
+// ---------------------------------------------------------------------------------------------------------------
+
+fn wref(w: &HostWeight) -> InkWRef {
+    InkWRef { name: w.name.clone(), n_in: w.n_in, n_out: w.n_out }
+}
+
+pub(crate) struct DsHcD {
+    pub fn_w: InkWRef,
+    /// `base[24] | scale[3]`.
+    pub hcw: Vec<f32>,
+}
+
+pub(crate) struct DsCompD {
+    pub wkv: InkWRef,
+    pub wgate: InkWRef,
+    pub norm: Vec<f32>,
+    pub idx_k: InkWRef,
+    pub idx_k_norm: Vec<f32>,
+}
+
+pub(crate) struct DsMoeD {
+    pub router: InkWRef,
+    pub bias: Vec<f32>,
+    pub gate: String,
+    pub up: String,
+    pub down: String,
+    pub n_ff: usize,
+    pub n_experts: usize,
+    pub shared: Option<(InkWRef, InkWRef, InkWRef)>,
+}
+
+pub(crate) struct DsLayerD {
+    pub attn_norm: Vec<f32>,
+    pub sinks: Vec<f32>,
+    pub wq_a: InkWRef,
+    pub q_a_norm: Vec<f32>,
+    pub wq_b: InkWRef,
+    pub wkv: InkWRef,
+    pub kv_norm: Vec<f32>,
+    pub wo_a: InkWRef,
+    pub wo_b: InkWRef,
+    pub hc_attn: DsHcD,
+    pub hc_ffn: DsHcD,
+    pub comp: Option<DsCompD>,
+    pub idx: Option<(InkWRef, InkWRef)>,
+    pub engram: Option<(InkWRef, Vec<f32>)>,
+    pub ffn_norm: Vec<f32>,
+    pub moe: DsMoeD,
+}
+
+pub(crate) struct DsDesc {
+    pub layers: Vec<DsLayerD>,
+    pub cfg: DsCfg,
+    pub engram: Option<EngramCfg>,
+    pub output_norm: Vec<f32>,
+    pub lm_head: InkWRef,
+    pub hidden: usize,
+    pub eps: f32,
+    pub vocab: usize,
+    pub vocab_unpadded: usize,
+    pub max_context: usize,
+    pub n_used: usize,
+    pub norm_weights: bool,
+    pub weights_scale: f32,
+    pub swiglu_clamp: f32,
+}
+
+impl CpuGgufBackend {
+    pub(crate) fn ds_desc(&self) -> Option<DsDesc> {
+        let m = self.dsv41.as_ref()?;
+        let cfg = &self.cfg;
+        let mut layers = Vec::with_capacity(m.layers.len());
+        for l in &m.layers {
+            let FfnProj::Moe { router, router_bias, n_experts, gate_exps, up_exps, down_exps, shared } = &l.ffn.ffn
+            else {
+                return None;
+            };
+            let shared = match shared {
+                Some((Some(g), u, d, None)) => Some((wref(g), wref(u), wref(d))),
+                None => None,
+                _ => return None,
+            };
+            let hc_of =
+                |h: &HcW| DsHcD { fn_w: wref(&h.fn_w), hcw: h.base.iter().chain(h.scale.iter()).copied().collect() };
+            layers.push(DsLayerD {
+                attn_norm: l.attn_norm.clone(),
+                sinks: l.sinks.clone(),
+                wq_a: wref(&l.wq_a),
+                q_a_norm: l.q_a_norm.clone(),
+                wq_b: wref(&l.wq_b),
+                wkv: wref(&l.wkv),
+                kv_norm: l.kv_norm.clone(),
+                wo_a: wref(&l.wo_a),
+                wo_b: wref(&l.wo_b),
+                hc_attn: hc_of(&l.hc_attn),
+                hc_ffn: hc_of(&l.hc_ffn),
+                comp: l.comp.as_ref().map(|c| DsCompD {
+                    wkv: wref(&c.wkv),
+                    wgate: wref(&c.wgate),
+                    norm: c.norm.clone(),
+                    idx_k: wref(&c.idx_k),
+                    idx_k_norm: c.idx_k_norm.clone(),
+                }),
+                idx: l.idx.as_ref().map(|i| (wref(&i.q_b), wref(&i.proj))),
+                engram: l.engram.as_ref().map(|e| (wref(&e.kv), e.gate.clone())),
+                ffn_norm: l.ffn_norm.clone(),
+                moe: DsMoeD {
+                    router: wref(router),
+                    bias: router_bias.clone()?,
+                    gate: gate_exps.as_ref()?.name.clone(),
+                    up: up_exps.name.clone(),
+                    down: down_exps.name.clone(),
+                    n_ff: down_exps.n_in,
+                    n_experts: *n_experts,
+                    shared,
+                },
+            });
+        }
+        let lm = self.output.as_ref().unwrap_or(&self.token_embd);
+        Some(DsDesc {
+            layers,
+            cfg: m.cfg.clone(),
+            engram: m.engram.clone(),
+            output_norm: m.output_norm.clone(),
+            lm_head: wref(lm),
+            hidden: cfg.hidden,
+            eps: cfg.eps,
+            vocab: cfg.vocab,
+            vocab_unpadded: cfg.vocab_unpadded,
+            max_context: cfg.max_context,
+            n_used: cfg.n_experts_used,
+            norm_weights: cfg.moe_norm_weights,
+            weights_scale: cfg.expert_weights_scale,
+            swiglu_clamp: cfg.swiglu_clamp,
+        })
+    }
+
+    /// Host side of one GPU batch: raw token embeddings (overrides applied) and, per Engram module, the dequantised
+    /// table rows `[t][n_cols * head_dim]`. Keeps the per-sequence n-gram history in step with `start_pos`.
+    pub(crate) fn ds_prepare(
+        &mut self,
+        seq: SeqId,
+        tokens: &[u32],
+        start_pos: usize,
+        overrides: &[(usize, std::sync::Arc<Vec<f32>>)],
+    ) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
+        let n = self.cfg.hidden;
+        let mut x = vec![0.0f32; tokens.len() * n];
+        for (ti, &tok) in tokens.iter().enumerate() {
+            if tok as usize >= self.cfg.vocab {
+                bail!("token {tok} >= vocab {}", self.cfg.vocab);
+            }
+            self.token_embd.gather_row(&self.gguf, tok as usize, &mut x[ti * n..(ti + 1) * n])?;
+        }
+        for (off, flat) in overrides {
+            for s in 0..flat.len() / n.max(1) {
+                if off + s < tokens.len() {
+                    x[(off + s) * n..(off + s + 1) * n].copy_from_slice(&flat[s * n..(s + 1) * n]);
+                }
+            }
+        }
+        let mut m = self.dsv41.take().context("missing Dsv41Model")?;
+        let rows = Self::ds_engram_rows(&mut m, seq, tokens, start_pos);
+        let emb: Result<Vec<Vec<f32>>> = match rows {
+            Some(r) => r.iter().map(|module| self.ds_engram_embed(&m, module)).collect(),
+            None => Ok(Vec::new()),
+        };
+        self.dsv41 = Some(m);
+        Ok((x, emb?))
+    }
+}
+
+/// RoPE frequencies of the plain (window-only layers) and YaRN (compressed layers) tables.
+pub(crate) fn ds_rope_freqs(c: &DsCfg) -> (Vec<f64>, Vec<f64>) {
+    let (a, b) = rope_tabs(c);
+    (a.freqs, b.freqs)
+}
