@@ -2918,7 +2918,7 @@ impl<'a, 'r> Gb<'a, 'r> {
                     self.layer(gs, slot, ip, cur, out, loop_idx, &next_ips, &mut st)?;
                     cur = out;
                     n_layers += 1;
-                    if flush_every > 0 && n_layers % flush_every == 0 {
+                    if flush_every > 0 && n_layers.is_multiple_of(flush_every) {
                         self.flush_submit();
                     }
                 }
