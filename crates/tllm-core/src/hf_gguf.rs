@@ -194,7 +194,6 @@ pub fn hf_dir_as_gguf(dir: &Path, opts: HfGgufOpts) -> Result<HfGguf> {
     };
     let has_linear = |p: &str| ["weight", "qweight", "weight_packed"].iter().any(|s| st.contains(&format!("{p}.{s}")));
     for i in 0..n_layers {
-        let continue_dense;
         let l = format!("model.layers.{i}");
         let b = format!("blk.{i}");
         add_vec(&mut g, &format!("{l}.input_layernorm.weight"), &format!("{b}.attn_norm.weight"))?;
@@ -231,11 +230,7 @@ pub fn hf_dir_as_gguf(dir: &Path, opts: HfGgufOpts) -> Result<HfGguf> {
                     &all,
                 )?;
             }
-            continue_dense = false;
         } else {
-            continue_dense = true;
-        }
-        if continue_dense {
             for (hf, gg) in [("gate_proj", "ffn_gate"), ("up_proj", "ffn_up"), ("down_proj", "ffn_down")] {
                 add_linear(&mut g, &format!("{l}.mlp.{hf}"), &format!("{b}.{gg}"))?;
             }
