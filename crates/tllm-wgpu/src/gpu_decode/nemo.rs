@@ -543,6 +543,19 @@ struct NemoPipes {
 }
 
 impl NemoPipes {
+    fn names(&self, out: &mut HashMap<usize, String>) {
+        let mut add = |p: &wgpu::ComputePipeline, n: &str| {
+            out.insert(p as *const wgpu::ComputePipeline as usize, n.to_owned());
+        };
+        add(&self.expand, "nemo/expand");
+        add(&self.hc, "nemo/hyper_conn");
+        add(&self.relu2c, "nemo/relu2");
+        add(&self.ln, "nemo/layernorm");
+        add(&self.idx_score, "nemo/idx_score");
+        add(&self.idx_select, "nemo/idx_select");
+        add(&self.sparse, "nemo/sparse_attn");
+    }
+
     fn new(device: &wgpu::Device) -> Self {
         let l_expand = layout(device, "nemo-expand", "rw");
         let l_hc = layout(device, "nemo-hc", "wrrrwrw");
@@ -1036,6 +1049,21 @@ impl NemoGpuDecoder {
                 NemoFfnDesc::Moe(mx) if hot != usize::MAX => Some((mx.n_experts, hot, mx.top_k)),
                 _ => None,
             })));
+        let mirror: Vec<(usize, Vec<String>)> = desc
+            .layers
+            .iter()
+            .zip(&moe_hot)
+            .filter_map(|(l, &hot)| match &l.ffn {
+                NemoFfnDesc::Moe(mx) if hot != usize::MAX => {
+                    Some((mx.n_experts, vec![mx.up_exps.clone(), mx.down_exps.clone()]))
+                }
+                _ => None,
+            })
+            .collect();
+        let n_mirrored = crate::host_tier::mirror_banks(inner, accel, &mirror);
+        if n_mirrored > 0 {
+            tracing::info!(banks = n_mirrored, "NemoChonk split layers: demand copies read host RAM mirrors (GPU DMA)");
+        }
         let base = Pipes::new(device);
         let dory = DoryPipes::new(device, &base);
         let s = Scratch::allocate(device, &desc, &dm, 1, 1);

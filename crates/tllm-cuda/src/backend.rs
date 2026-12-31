@@ -370,12 +370,8 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
         }
         Arch::Ling => {
             let cfg = crate::ling::LingConfig::from_gguf(req.gguf)?;
-            if req.gpus.len() > 1 {
-                tracing::warn!(
-                    "Ling: tensor parallelism is not implemented; using GPU {ordinal} only ({} GPUs visible)",
-                    req.gpus.len()
-                );
-            }
+            // more than one GPU: layer split (pipeline) across them, in the order given
+            let peers: Vec<usize> = req.gpus.iter().skip(1).map(|g| g.ordinal as usize).collect();
             let be = crate::ling::LingBackend::load(
                 req.path,
                 cfg,
@@ -387,6 +383,7 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
                     kv_block_size: req.kv_block_size,
                     max_context: req.plan.context as usize,
                     max_rows: if req.chunked_prefill_size > 0 { req.chunked_prefill_size } else { 2048 },
+                    peers,
                 },
             )?;
             Ok(Box::new(be))
@@ -415,6 +412,19 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
                     kv_block_size: req.kv_block_size,
                     max_context: req.plan.context as usize,
                     max_rows: if req.chunked_prefill_size > 0 { req.chunked_prefill_size } else { 2048 },
+                },
+            )?;
+            Ok(Box::new(be))
+        }
+        Arch::DeepSeek41 => {
+            let ordinals: Vec<usize> = req.gpus.iter().map(|g| g.ordinal as usize).collect();
+            let be = crate::dsv4::Dsv4Backend::load(
+                req.path,
+                crate::dsv4::DsLoadOpts {
+                    ordinals,
+                    cc,
+                    max_context: req.plan.context as usize,
+                    max_rows: if req.chunked_prefill_size > 0 { req.chunked_prefill_size } else { 512 },
                 },
             )?;
             Ok(Box::new(be))

@@ -134,8 +134,11 @@ fn check_type_with(ty: GgmlType, tol: f64, via_mmvq: bool, act_q: bool) -> Resul
                 | GgmlType::IQ4XS
                 | GgmlType::Q5K
         );
-        let ms: &[usize] = if wide { &[1, 2, 3, 5, 8, 12, 16, 17, 24, 33, 64] } else { &[1, 2, 3, 5, 8] };
+        let ms: &[usize] = if wide { &[1, 2, 3, 5, 8, 12, 16, 17, 24, 33, 64] } else { &[1, 2, 3, 5, 8, 9, 17, 32] };
         for &m in ms {
+            if m > 8 && ty == GgmlType::FP8E4M3 {
+                continue; // FP8 GEMV only covers m <= 4; larger m uses the bf16 tensor-core path
+            }
             let x: Vec<f32> = (0..m * n_in).map(|_| rng.f()).collect();
             let x_d = s.clone_htod(&x)?;
             let mut y_d = s.alloc_zeros::<f32>(m * n_out)?;

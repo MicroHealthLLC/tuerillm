@@ -120,6 +120,11 @@ mod kernels {
     /// Ling (`bailingmoe3`) kernels (`ling_*`: KDA conv / scan, group-limited router, clamped expert GEMVs) and the
     /// reusable absorbed-MLA kernels over a paged latent pool (`mla_*`).
     mod ling_k;
+
+    /// DeepSeek-V4.1-Flash kernels (`dsv4_*`): hyper-connection Sinkhorn mix / pre / post, YaRN RoPE rows, KV compressor,
+    /// lightning-indexer scoring + exact top-k, sink attention over window + selected compressed rows, sqrt-softplus
+    /// router, Engram gate.
+    mod dsv4_k;
     /// Qwen4 expert-grouped prefill MoE on int8 tensor cores (`mma.sync.m16n8k16`).
     #[cfg(feature = "mma")]
     mod q4_mma;

@@ -2064,6 +2064,9 @@ impl GpuDecoder {
         };
         let mut enc = None;
         let mut mc = self.moe_cache.lock().unwrap_or_else(|e| e.into_inner());
+        crate::expert_arena::dump_tier_picks(t.n_tiered, t.log_stride, &words, &|ord| {
+            t.layers.iter().flatten().find(|l| l.ord == ord).map_or(0, |l| l.top_k)
+        });
         for (il, tl) in t.layers.iter().enumerate() {
             let Some(tl) = tl else { continue };
             let base = tl.ord * t.log_stride;
@@ -3570,7 +3573,7 @@ impl GpuDecoder {
                                 n_tok: m as u32,
                                 qkv_stride: qkv_dim as u32,
                                 // bit 0: write checkpoints; bit 1: tiled value-head order (Qwen3.5/3.6 GGUF), else grouped (Dory2.0).
-                                ck_on: u32::from(ck_s.is_some()) | if dp.is_none() { 2 } else { 0 },
+                                ck_on: u32::from(ck_s.is_some()) | if dp.is_none() && d.dn_tiled { 2 } else { 0 },
                                 m: mh as u32,
                                 q_off: q_off as u32,
                                 k_off: k_off as u32,
