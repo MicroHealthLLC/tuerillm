@@ -21,6 +21,9 @@ mod dory2;
 #[cfg(test)]
 pub(crate) mod dory2_test;
 mod inkling2;
+pub(crate) mod mimo2;
+#[cfg(test)]
+pub(crate) mod mimo2_test;
 pub(crate) mod nemotron_h;
 #[cfg(test)]
 pub(crate) mod nemotron_h_test;
@@ -1102,6 +1105,8 @@ struct AttentionMixer {
     /// Ripple value residual: V is projected from `lerp(x0, attn_norm(x), blend)` instead of `attn_norm(x)`,
     /// where `x0` is the (scaled) token embedding and `blend = sigmoid(attn_vres_lambda)`.
     vres_blend: Option<f32>,
+    /// MiMo-V2 attention extras (sinks, `v_dim != head_dim`, output scale); `None` for every other family.
+    mimo: Option<mimo2::MimoAttn>,
 }
 
 struct ShortConvMixer {
@@ -1516,6 +1521,7 @@ impl CpuGgufBackend {
                     _ => cfg.vres_blend.get(i).copied().filter(|&b| b >= 0.0),
                 };
                 has_vres |= vres_blend.is_some();
+                let mimo = mimo2::MimoAttn::load(&gguf, &cfg, &p)?;
                 (
                     MixerProj::Attention(AttentionMixer {
                         n_kv_heads: n_kv,
@@ -1526,6 +1532,7 @@ impl CpuGgufBackend {
                         wo,
                         bo,
                         vres_blend,
+                        mimo,
                     }),
                     n_kv * cfg.head_dim,
                     None,
@@ -1550,7 +1557,7 @@ impl CpuGgufBackend {
                     load_opt_f32_vec(&gguf, &format!("{p}.ffn_norm.weight"))?,
                     load_opt_f32_vec(&gguf, &format!("{p}.ffn_norm.bias"))?,
                 ),
-                Family::MuseGlimmer | Family::Ripple | Family::Generic => {
+                Family::MuseGlimmer | Family::Ripple | Family::Generic | Family::Mimo2 => {
                     let pan_w = load_opt_f32_vec(&gguf, &format!("{p}.post_attention_norm.weight"))?
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.attn_post_norm.weight"))?)
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.attn_output_norm.weight"))?);
@@ -1638,7 +1645,7 @@ impl CpuGgufBackend {
                 | Family::NemotronH
                 | Family::Dory2
                 | Family::Qwen4 => (None, None),
-                Family::MuseGlimmer | Family::Ripple | Family::Generic => {
+                Family::MuseGlimmer | Family::Ripple | Family::Generic | Family::Mimo2 => {
                     let w = load_opt_f32_vec(&gguf, &format!("{p}.post_ffw_norm.weight"))?
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.ffn_post_norm.weight"))?)
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.layer_output_norm.weight"))?);
@@ -2066,6 +2073,27 @@ impl CpuGgufBackend {
                     add_bias_rows(&mut v, b, m, kv_dim);
                 }
                 (q, gate_opt, k, v)
+            }
+            QkvProj::Fused { wqkv, bqkv } if attn.mimo.is_some() => {
+                // MiMo-V2: `[q (hd) | k (hd) | v (v_dim)]`; V is zero-padded to `hd` per head so the KV cache keeps one width.
+                let vd = attn.mimo.as_ref().map_or(hd, |m| m.v_dim);
+                let v_raw = attn.n_kv_heads * vd;
+                let stride = q_dim + kv_dim + v_raw;
+                let qkv = wqkv.matmul(&self.gguf, accel, inp, m, self.n_threads)?;
+                anyhow::ensure!(bqkv.is_none(), "MiMo fused QKV bias is not supported");
+                let mut q = vec![0.0f32; m * q_dim];
+                let mut k = vec![0.0f32; m * kv_dim];
+                let mut v = vec![0.0f32; m * kv_dim];
+                for r in 0..m {
+                    let base = r * stride;
+                    q[r * q_dim..(r + 1) * q_dim].copy_from_slice(&qkv[base..base + q_dim]);
+                    k[r * kv_dim..(r + 1) * kv_dim].copy_from_slice(&qkv[base + q_dim..base + q_dim + kv_dim]);
+                    for h in 0..attn.n_kv_heads {
+                        let src = base + q_dim + kv_dim + h * vd;
+                        v[r * kv_dim + h * hd..r * kv_dim + h * hd + vd].copy_from_slice(&qkv[src..src + vd]);
+                    }
+                }
+                (q, None, k, v)
             }
             QkvProj::Fused { wqkv, bqkv } => {
                 let stride = q_dim + 2 * kv_dim;
@@ -2722,18 +2750,22 @@ impl CpuGgufBackend {
                     let k_hist = &cache.k[il];
                     let v_hist = &cache.v[il];
                     let window = if swa && self.cfg.sliding_window > 0 { Some(self.cfg.sliding_window) } else { None };
-                    let mut attn_out = Self::causal_attention(
-                        &self.cfg,
-                        accel,
-                        &q,
-                        k_hist,
-                        v_hist,
-                        t_n,
-                        it.start_pos,
-                        n_qh,
-                        n_kvh,
-                        window,
-                    )?;
+                    let mut attn_out = if let Some(mx) = &attn.mimo {
+                        mx.attention(&self.cfg, &q, k_hist, v_hist, t_n, it.start_pos, n_qh, n_kvh, window)
+                    } else {
+                        Self::causal_attention(
+                            &self.cfg,
+                            accel,
+                            &q,
+                            k_hist,
+                            v_hist,
+                            t_n,
+                            it.start_pos,
+                            n_qh,
+                            n_kvh,
+                            window,
+                        )?
+                    };
 
                     if let Some(gate) = gate_opt {
                         for (a, &g) in attn_out.iter_mut().zip(&gate) {
@@ -2741,9 +2773,15 @@ impl CpuGgufBackend {
                         }
                     }
 
+                    if let Some(mx) = &attn.mimo {
+                        attn_out = mx.compact(&attn_out, t_n, n_qh, hd);
+                    }
                     let mut proj = attn.wo.matmul(&self.gguf, accel, &attn_out, t_n, self.n_threads)?;
                     if let Some(bo) = &attn.bo {
                         add_bias_rows(&mut proj, bo, t_n, h);
+                    }
+                    if let Some(mx) = &attn.mimo {
+                        proj.iter_mut().for_each(|x| *x *= mx.value_scale);
                     }
                     proj
                 }

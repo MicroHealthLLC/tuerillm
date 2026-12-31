@@ -349,6 +349,7 @@ pub(super) fn load(gguf: &Gguf, cfg: &DesktopModelConfig, plan: &TieredPlan) -> 
                     wo: HostWeight::load(gguf, &format!("{b}.attn_output.weight"), plan)?,
                     bo: None,
                     vres_blend: None,
+                    mimo: None,
                 });
             }
             _ => {
