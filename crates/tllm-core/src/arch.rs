@@ -60,6 +60,10 @@ pub enum Arch {
     /// Ling-3.2-Air (`bailingmoe3`): Kimi-Delta-Attention layers + absorbed-MLA layers (sigmoid head gate),
     /// group-limited sigmoid MoE + shared expert, optional M-RoPE sections and a NextN head.
     Ling,
+    /// DeepSeek-V4.1-Flash (`deepseek41`): 4-stream Sinkhorn hyper-connections, MQA attention (K = V, 512-wide heads) over a
+    /// sliding window plus indexer-selected compressed rows with attention sinks, grouped low-rank output projection,
+    /// sqrt-softplus MoE with a shared expert and an Engram (n-gram hash table) side file.
+    DeepSeek41,
     /// GLM-5.x (`glm5-next`): MLA + KDA hybrid with an attention indexer, 4-stream hyper-connections (Sinkhorn) and
     /// a sigmoid MoE (GLM-5.3-Flash, GLM-5.2, GLM-5.3).
     Glm5,
@@ -119,6 +123,7 @@ impl Arch {
             "dory2" | "dory-2" => Arch::Dory2,
             "qwen4exp" | "qwen4" | "qwen4_moe" | "qwen4moe" | "qwen4_exp" => Arch::Qwen4,
             "bailingmoe3" | "bailing_moe_v3" | "bailing_moe_v3_vl" | "bailingmoe3_vl" => Arch::Ling,
+            "deepseek41" | "deepseek4_1" | "deepseek-v4.1" => Arch::DeepSeek41,
             "glm5-next" | "glm5_next" => Arch::Glm5,
             "hy_v4_flash" | "hy-v4-flash" => Arch::Hy4,
             "mimo2" | "mimo_v2" | "mimov2" | "mimo-v2" => Arch::Mimo2,
@@ -160,6 +165,7 @@ impl Arch {
             Arch::Dory2 => "dory2",
             Arch::Qwen4 => "qwen4exp",
             Arch::Ling => "bailingmoe3",
+            Arch::DeepSeek41 => "deepseek41",
             Arch::Glm5 => "glm5-next",
             Arch::Hy4 => "hy_v4_flash",
             Arch::Mimo2 => "mimo2",
@@ -487,6 +493,16 @@ impl ModelSpec {
                 let kd = u("kda.head_dim").unwrap_or(128);
                 let ks = u("ssm.conv_kernel").unwrap_or(4).saturating_sub(1);
                 Mixer::Linear { state_bytes: n_heads as u64 * kd * kd * 4 + 3 * ks * n_heads as u64 * kd * 4 }
+            } else if arch == Arch::DeepSeek41 {
+                // MQA with K = V: one raw `head_dim` row per token (the compressed rows are a small fraction).
+                Mixer::Attention {
+                    kv_heads: 1,
+                    head_dim,
+                    window: None,
+                    sparse_topk: None,
+                    indexer_dim: 0,
+                    shares_kv: false,
+                }
             } else if arch == Arch::Ling {
                 // Absorbed MLA: one `[latent | rope]` row (576 values) per token shared by all heads.
                 let row = u("attention.kv_lora_rank").unwrap_or(512) + u("rope.dimension_count").unwrap_or(64);

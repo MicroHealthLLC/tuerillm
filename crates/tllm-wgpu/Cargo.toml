@@ -17,6 +17,7 @@ half = { workspace = true }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 wgpu = "24"
+memmap2 = { workspace = true }
 
 [dev-dependencies]
 naga = { version = "24", features = ["wgsl-in"] }
@@ -27,3 +28,7 @@ metal = "0.31"
 block = "0.1"
 libc = "0.2"
 foreign-types-shared = "0.3"
+
+# Vulkan host-pointer import (`host_import`): wgpu-hal 24 exposes raw Vulkan handles through `ash` 0.38.
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+ash = "0.38"

@@ -380,3 +380,198 @@ impl CpuGgufBackend {
         Ok((flat.chunks_exact(self.cfg.vocab).map(<[f32]>::to_vec).collect(), None))
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// GPU graph description (`gpu_gemma4.rs`)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn wref(w: &HostWeight) -> InkWRef {
+    InkWRef { name: w.name.clone(), n_in: w.n_in, n_out: w.n_out }
+}
+
+pub(crate) struct G4PleDesc {
+    pub inp_gate: InkWRef,
+    pub proj: InkWRef,
+    pub post_norm: Vec<f32>,
+}
+
+pub(crate) struct G4LayerDesc {
+    pub attn_norm: Vec<f32>,
+    /// `[q_norm | k_norm]`, `2 * hd` floats.
+    pub qk_norm: Vec<f32>,
+    pub post_attn_norm: Vec<f32>,
+    pub ffn_norm: Vec<f32>,
+    pub post_ffn_norm: Vec<f32>,
+    pub wq: InkWRef,
+    pub wk: InkWRef,
+    pub wv: Option<InkWRef>,
+    pub wo: InkWRef,
+    pub gate: InkWRef,
+    pub up: InkWRef,
+    pub down: InkWRef,
+    pub ple: Option<G4PleDesc>,
+    pub out_scale: f32,
+    pub hd: usize,
+    pub n_head: usize,
+    pub n_kv: usize,
+    pub swa: bool,
+    pub has_kv: bool,
+    pub kv_src: usize,
+    pub n_rot: usize,
+    pub ff: usize,
+}
+
+pub(crate) struct Gemma4Desc {
+    pub layers: Vec<G4LayerDesc>,
+    pub output_norm: Vec<f32>,
+    pub lm_head: InkWRef,
+    pub ple_model_proj: Option<InkWRef>,
+    /// `per_layer_proj_norm / sqrt(2)`.
+    pub ple_proj_norm: Vec<f32>,
+    pub n_ple: usize,
+    pub hidden: usize,
+    pub eps: f32,
+    pub window: usize,
+    pub rope_base: f64,
+    pub rope_base_swa: f64,
+    pub rope_freqs: Option<Vec<f32>>,
+    pub vocab: usize,
+    pub vocab_unpadded: usize,
+    pub max_context: usize,
+    pub logit_scale: f32,
+    pub final_softcap: f32,
+}
+
+impl CpuGgufBackend {
+    pub(crate) fn gemma4_desc(&self) -> Option<Gemma4Desc> {
+        let g = self.gemma4.as_ref()?;
+        let cfg = &self.cfg;
+        let output_norm = self.output_norm_w.clone()?;
+        let mut layers = Vec::with_capacity(g.layers.len());
+        for l in &g.layers {
+            if l.wq.scale != 1.0 || l.wk.scale != 1.0 || l.gate.scale != 1.0 || l.down.scale != 1.0 {
+                return None;
+            }
+            layers.push(G4LayerDesc {
+                attn_norm: l.attn_norm.clone(),
+                qk_norm: l.q_norm.iter().chain(&l.k_norm).copied().collect(),
+                post_attn_norm: l.post_attn_norm.clone(),
+                ffn_norm: l.ffn_norm.clone(),
+                post_ffn_norm: l.post_ffn_norm.clone(),
+                wq: wref(&l.wq),
+                wk: wref(&l.wk),
+                wv: l.wv.as_ref().map(wref),
+                wo: wref(&l.wo),
+                gate: wref(&l.gate),
+                up: wref(&l.up),
+                down: wref(&l.down),
+                ple: l.ple.as_ref().map(|p| G4PleDesc {
+                    inp_gate: wref(&p.inp_gate),
+                    proj: wref(&p.proj),
+                    post_norm: p.post_norm.clone(),
+                }),
+                out_scale: l.out_scale,
+                hd: l.hd,
+                n_head: l.n_head,
+                n_kv: l.n_kv,
+                swa: l.swa,
+                has_kv: l.has_kv,
+                kv_src: l.kv_src,
+                n_rot: l.n_rot,
+                ff: l.gate.n_out,
+            });
+        }
+        let lm = self.output.as_ref().unwrap_or(&self.token_embd);
+        Some(Gemma4Desc {
+            layers,
+            output_norm,
+            lm_head: wref(lm),
+            ple_model_proj: g.ple_model_proj.as_ref().map(wref),
+            ple_proj_norm: g.ple_proj_norm.iter().map(|v| v / std::f32::consts::SQRT_2).collect(),
+            n_ple: g.n_ple,
+            hidden: cfg.hidden,
+            eps: cfg.eps,
+            window: g.window,
+            rope_base: cfg.rope_base,
+            rope_base_swa: cfg.rope_base_swa,
+            rope_freqs: self.rope_freqs.clone(),
+            vocab: cfg.vocab,
+            vocab_unpadded: cfg.vocab_unpadded,
+            max_context: cfg.max_context,
+            logit_scale: cfg.logit_scale,
+            final_softcap: cfg.final_softcap,
+        })
+    }
+
+    /// Host row gathers of one GPU batch: the scaled token embeddings `[t][hidden]` (soft-token overrides applied as
+    /// given) and the scaled per-layer token embeddings `[t][layer * n_ple]` (empty without PLE; overridden rows read
+    /// table row 0).
+    pub(crate) fn gemma4_prepare(
+        &self,
+        tokens: &[u32],
+        overrides: &[(usize, std::sync::Arc<Vec<f32>>)],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let g = self.gemma4.as_ref().context("missing Gemma4Model")?;
+        let h = self.cfg.hidden;
+        let t_n = tokens.len();
+        let mut x = vec![0.0f32; t_n * h];
+        let mut overridden = vec![false; t_n];
+        for (ti, &tok) in tokens.iter().enumerate() {
+            if tok as usize >= self.cfg.vocab {
+                bail!("token {tok} >= vocab {}", self.cfg.vocab);
+            }
+            self.token_embd.gather_row(&self.gguf, tok as usize, &mut x[ti * h..(ti + 1) * h])?;
+        }
+        let sc = (h as f32).sqrt();
+        x.iter_mut().for_each(|v| *v *= sc);
+        for (off, flat) in overrides {
+            for s in 0..flat.len() / h.max(1) {
+                if off + s < t_n {
+                    x[(off + s) * h..(off + s + 1) * h].copy_from_slice(&flat[s * h..(s + 1) * h]);
+                    overridden[off + s] = true;
+                }
+            }
+        }
+        let mut raw = Vec::new();
+        if let Some(tok) = &g.ple_tok {
+            let row = g.n_ple * g.layers.len();
+            raw = vec![0.0f32; t_n * row];
+            let tok_scale = (g.n_ple as f32).sqrt() / std::f32::consts::SQRT_2;
+            for (ti, &t) in tokens.iter().enumerate() {
+                let id = if overridden[ti] { 0 } else { t as usize };
+                tok.gather_row(&self.gguf, id, &mut raw[ti * row..(ti + 1) * row])?;
+            }
+            raw.iter_mut().for_each(|v| *v *= tok_scale);
+        }
+        Ok((x, raw))
+    }
+
+    /// `(cos, sin)` rotary tables `[t_n][n_rot / 2]` for positions `start..start + t_n` (`freq_factors` divide the
+    /// per-pair frequency, as in [`rope_neox_heads`]).
+    pub(crate) fn gemma4_rope_tables(
+        start: usize,
+        t_n: usize,
+        n_rot: usize,
+        base: f64,
+        freq_factors: Option<&[f32]>,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let half = n_rot / 2;
+        let mut c = vec![0.0f32; t_n * half];
+        let mut s = vec![0.0f32; t_n * half];
+        for t in 0..t_n {
+            let pos = (start + t) as f64;
+            for k in 0..half {
+                let mut inv = 1.0 / base.powf((2 * k) as f64 / n_rot as f64);
+                if let Some(&f) = freq_factors.and_then(|ff| ff.get(k)) {
+                    if f != 0.0 {
+                        inv /= f as f64;
+                    }
+                }
+                let (sn, cs) = (pos * inv).sin_cos();
+                c[t * half + k] = cs as f32;
+                s[t * half + k] = sn as f32;
+            }
+        }
+        (c, s)
+    }
+}

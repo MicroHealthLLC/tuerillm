@@ -1375,7 +1375,7 @@ fn runtime_from(
     stop_ids.dedup();
     // `UniversalBackend`, `GemmaBackend` (`enable_paged_kv`), and `MuseGlimmerTpBackend` (`enable_paged_kv`)
     // honor `block_table` through `PagedKvPool`, so automatic prefix caching works end-to-end!
-    // Only recurrent-state `NemoChonk` / `Inkling2` (causal-conv state; and single-GPU contiguous `MuseGlimmer` fallback) disable it.
+    // Only recurrent-state `NemoChonk` / `Inkling2` / `Ling` (KDA state; causal-conv state; and single-GPU contiguous `MuseGlimmer` fallback) disable it.
     let single_gpu_glimmer = spec.arch == tllm_core::arch::Arch::MuseGlimmer && c.engine.parallel == "dp1";
     // Qwen3-MoE GGUFs run on the per-sequence contiguous-KV hybrid backend (`tllm-cuda::qwen35`), which cannot adopt
     // shared prefix blocks.
@@ -1393,6 +1393,7 @@ fn runtime_from(
                 | tllm_core::arch::Arch::Qwen4
                 | tllm_core::arch::Arch::Qwen35
                 | tllm_core::arch::Arch::Lfm2
+                | tllm_core::arch::Arch::Ling
         )
         && !single_gpu_glimmer
         && !contiguous_kv_qwen3moe;
