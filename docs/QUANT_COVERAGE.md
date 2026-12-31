@@ -33,7 +33,7 @@ Status of this section: static audit of the code at the commit that introduced i
 decode through one dp4a GEMV (`mmvq_<type>_m{1,2,4,8}`, port of llama.cpp `mmvq.cu`/`vecdotq.cuh`) plus FP8 E4M3 `gemv_fp8_e4m3_f32`. 4090D, m=1,
 160 MB of weights: 950-962 GB/s for Q4_0..Q6_K, Q4_1, Q5_1, IQ4_*, Q3_K, Q2_K, TQ2_0, NVFP4, IQ3_*, Q2_0; 716-849 for IQ2_*, IQ1_*, Q1_0;
 TQ1_0 589 and FP8 530. m=8 is decode-bound (loses to llama.cpp by 1.5-3x on IQ2/IQ1/Q2_K). Qwen4/Inkling expert kernels
-use the same warp dot (`dot_row_warp`), `dory2` keeps quantized GGUF types native (`TLLM_D2_Q8=1` restores Q8_0 forcing).
+use the same warp dot (`dot_row_warp`), `dory2` can keep quantized GGUF types native (opt-in `TLLM_D2_NATIVE=1`; default still Q8_0 because greedy output differed on 1 of 4 prompts). Legacy types (Q4_0/Q5_0/Q4_K/Q5_K/Q6_K) use mmvq only when the caller supplies the int8 activation (numerics unchanged), `TLLM_MMVQ_LEGACY=2` forces it everywhere.
 Still open: native prefill GEMM (mmq-style) and grouped (per-expert-batched) prefill MoE for K/IQ types; NemoChonk `GroupedMoe`
 (`mmvq_ids_*` exist, unwired); `expert_cache.rs` untested with the new types. Sections below describe the state before this update.
 

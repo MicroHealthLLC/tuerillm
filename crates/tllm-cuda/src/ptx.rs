@@ -514,6 +514,12 @@ const MMVQ_TYPES: [(tllm_gguf::GgmlType, &str, u32); 24] = {
 /// First `MMVQ_TYPES` entry that already had a dedicated tuned kernel before the `mmvq` port.
 const MMVQ_LEGACY_FROM: usize = 18;
 
+/// `TLLM_MMVQ_LEGACY=2`: route the legacy types through `mmvq` even when the caller supplies no int8 activation.
+fn mmvq_force_int8_act() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("TLLM_MMVQ_LEGACY").is_ok_and(|v| v == "2"))
+}
+
 /// Block width (elements) of `ty` when it has a native `mmvq` decode kernel.
 pub fn mmvq_block_elems(ty: tllm_gguf::GgmlType) -> Option<u32> {
     MMVQ_TYPES.iter().find(|(t, _, _)| *t == ty).map(|(_, _, qk)| *qk)
@@ -2848,6 +2854,12 @@ impl Kernels {
     ) -> Result<bool> {
         let Some(idx) = self.mmvq_index(ty, n_in) else { return Ok(false) };
         if m == 0 || m > 8 {
+            return Ok(false);
+        }
+        // Types with older dedicated kernels (Q4_0/Q5_0/Q4_K/Q5_K/Q6_K): without a caller-provided int8 activation the
+        // old path read the f32 activation directly. Keep that (numerics unchanged for those callers) unless
+        // `TLLM_MMVQ_LEGACY=2` forces int8 activations everywhere (what llama.cpp does).
+        if idx >= MMVQ_LEGACY_FROM && x_act.is_none() && !mmvq_force_int8_act() {
             return Ok(false);
         }
         let aligned = {

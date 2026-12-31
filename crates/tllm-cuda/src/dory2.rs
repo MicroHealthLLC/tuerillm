@@ -14,7 +14,7 @@
 //!
 //! Weights come from the llama.cpp-layout GGUF (BF16 or per-matrix NVFP4/BF16) or the Hugging Face BF16
 //! safetensors checkpoint. Dense weights run as `Q8_0` on the GPU (BF16 is re-quantized at load; quantized GGUF
-//! types keep their native format, see `keeps_native_quant`; NVFP4
+//! types keep their native format only with `TLLM_D2_NATIVE=1`, see `keeps_native_quant`; NVFP4
 //! stays native), through the same tuned GEMV / tensor-core GEMM paths as the Nemotron-H backend. The GDP
 //! conv + gated norm reuse the Nemotron-H `nemh_*` kernels, the delta-rule recurrence and the loop
 //! elementwise ops are the `dory_*` kernels (`tllm-kernels/src/kernels/dory_k.rs`).
@@ -527,11 +527,12 @@ fn concat_raw(parts: Vec<Raw2D<'_>>) -> Raw2D<'static> {
 }
 
 /// Quantized GGUF types that stay in their file format on the GPU (native `mmvq` / tuned kernels) instead of
-/// being re-quantized to `Q8_0` (which would grow a 4-bit file to 8.5 bits per weight). `TLLM_D2_Q8=1` restores
-/// the old behaviour. `NVFP4` has its own switch (`nvfp4_native`); float types (BF16/F16/F32) still become `Q8_0`.
+/// being re-quantized to `Q8_0` (which would grow a 4-bit file to 8.5 bits per weight). Opt-in with `TLLM_D2_NATIVE=1`
+/// (default off: greedy output on a Q4_0 file differed from the Q8_0 path in 1 of 4 prompts at token 111). `NVFP4` has its own switch (`nvfp4_native`); float types (BF16/F16/F32) still become `Q8_0`.
 fn keeps_native_quant(ty: GgmlType) -> bool {
     use GgmlType::*;
-    !std::env::var("TLLM_D2_Q8").is_ok_and(|v| v == "1")
+    std::env::var("TLLM_D2_NATIVE").is_ok_and(|v| v == "1")
+        && !std::env::var("TLLM_D2_Q8").is_ok_and(|v| v == "1")
         && matches!(
             ty,
             Q4_0 | Q4_1

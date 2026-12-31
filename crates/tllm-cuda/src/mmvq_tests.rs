@@ -127,7 +127,12 @@ fn check_type_with(ty: GgmlType, tol: f64, via_mmvq: bool, act_q: bool) -> Resul
             let mut y_d = s.alloc_zeros::<f32>(m * n_out)?;
             let mut act = s.alloc_zeros::<u8>(m * n_in / 32 * 40)?;
             k.quantize_act_q8(&mut act, &x_d, (m * (n_in / 32)) as u32)?;
-            let x_act = (act_q && ty == GgmlType::Q8_0).then_some(&act);
+            let x_act = (act_q
+                && matches!(
+                    ty,
+                    GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+                ))
+            .then_some(&act);
             k.gemm_gguf(&mut y_d, &w_d, &x_d, x_act, m as u32, n_in as u32, n_out as u32, ty)?;
             let y = s.clone_dtoh(&y_d)?;
             let (mut e2, mut r2) = (0f64, 0f64);
