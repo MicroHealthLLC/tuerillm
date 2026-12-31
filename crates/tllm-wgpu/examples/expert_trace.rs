@@ -716,6 +716,73 @@ fn pareto(path: &str, frac: f32) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Host-tier decode (`host_tier.rs`): a missed expert is read in place over PCIe this token and may be promoted into a
+/// VRAM slot afterwards, so what costs PCIe time per token is `misses + promotions` expert copies, never a stall.
+/// Sweeps the slot policy (promote every miss = `gpu_only`, or the count-hysteresis rule) and prints the PCIe volume
+/// next to the policies the other systems ship: LocalMaxxer's decayed counts with hysteresis, Strata's next-layer
+/// prediction (early copies; its misses stall instead).
+fn tier(path: &str, frac: f32, exp_mb: f64, gbps: f64) -> anyhow::Result<()> {
+    let tr = read_trace(path)?;
+    let mut prompts: Vec<u16> = tr.toks.iter().map(|t| t.prompt).collect();
+    prompts.dedup();
+    let n_tok = tr.toks.len() as f64;
+    println!(
+        "trace {path}: slot budget {:.0}%, expert {exp_mb} MB x3 banks, PCIe {gbps} GB/s; per token: misses = experts read in place, promo = copies into slots",
+        frac * 100.0
+    );
+    println!("policy | hit | misses/tok | promo/tok | PCIe MB/tok | PCIe ms/tok | GPU stalls/tok");
+    let base = configs(frac, 1);
+    let mut rows: Vec<(f64, String)> = Vec::new();
+    let mut add = |label: String, cfg: &Cfg, stalls_on_miss: bool| {
+        let s = evaluate(&tr, cfg, &prompts);
+        let miss = (s.needed - s.hit) as f64 / n_tok;
+        let promo = (s.sync_loads + s.early_loads) as f64 / n_tok;
+        // Tier: misses are read in place and promotions copied; the others copy each miss (stall) plus early copies.
+        let copies = if stalls_on_miss { promo } else { miss + promo };
+        let mb = copies * exp_mb;
+        let stalls = if stalls_on_miss { s.sync_loads as f64 / n_tok } else { 0.0 };
+        rows.push((
+            mb,
+            format!(
+                "{label} | {:.1}% | {miss:.1} | {promo:.1} | {mb:.0} | {:.1} | {stalls:.1}",
+                100.0 * s.hit as f64 / s.needed.max(1) as f64,
+                mb / gbps
+            ),
+        ));
+    };
+    for (label, idx) in [
+        ("LocalMaxxer (counts, demand copy)", 0usize),
+        ("Strata (next layer, early copy)", 2),
+        ("ours 3-ahead (early copy)", 8),
+    ] {
+        add(label.to_string(), &base[idx], true);
+    }
+    for &gpu_only in &[true, false] {
+        for &decay in &[0.98f32, 0.995] {
+            for &(hyst, margin) in &[(1.0f32, 0.25f32), (1.5, 0.5), (2.5, 1.0), (4.0, 2.0), (8.0, 4.0)] {
+                if gpu_only && (hyst, margin) != (1.5, 0.5) {
+                    continue;
+                }
+                let mut cfg = base[0].clone();
+                cfg.policy = SlotPolicy { decay, hyst, margin, early_margin: None, gpu_only };
+                add(
+                    format!(
+                        "tier counts promote={} decay {decay} hyst {hyst} margin {margin}",
+                        if gpu_only { "every miss" } else { "hysteresis" }
+                    ),
+                    &cfg,
+                    false,
+                );
+            }
+        }
+    }
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, r) in rows {
+        println!("{r}");
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone example/benchmark tool; not used for security decisions
     let a: Vec<String> = std::env::args().collect();
@@ -733,6 +800,12 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|| vec![0.25, 0.5]);
             replay(&a[2], &fracs, a.get(4).and_then(|s| s.parse().ok()).unwrap_or(1))
         }
+        Some("tier") => tier(
+            &a[2],
+            a.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.44),
+            a.get(4).and_then(|s| s.parse().ok()).unwrap_or(1.77),
+            a.get(5).and_then(|s| s.parse().ok()).unwrap_or(11.3),
+        ),
         Some("pareto") => pareto(&a[2], a.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.25)),
         Some("tune") => tune(&a[2], a.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.25)),
         _ => anyhow::bail!("usage: expert_trace capture|replay|tune ..."),
