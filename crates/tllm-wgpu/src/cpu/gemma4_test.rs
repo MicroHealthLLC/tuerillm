@@ -75,8 +75,8 @@ pub(crate) fn build_synthetic_gemma4_gguf(tag: &str) -> std::path::PathBuf {
             GgmlType::F32,
             f32_bytes(&[1.0, 1.0, 1.0, 1.0, 1e6, 1e6, 1e6, 1e6]),
         );
-    for il in 0..N_LAYERS {
-        let hd = if SWA[il] { HD_SWA } else { HD_GLOBAL };
+    for (il, &swa) in SWA.iter().enumerate() {
+        let hd = if swa { HD_SWA } else { HD_GLOBAL };
         let ff = if il < 2 { 16 } else { 24 };
         let s = 10.0 + il as f32 * 17.0;
         let p = format!("blk.{il}");
