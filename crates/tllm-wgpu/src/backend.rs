@@ -972,7 +972,9 @@ impl WgpuBackend {
             Some(_) => " (file views)",
             None => "",
         };
-        if self.q4_decoder.is_some() || self.ling_decoder.is_some() {
+        if let Some(d) = &self.ling_decoder {
+            format!("GPU graph{mapped}{}", cold(d.split_layers()))
+        } else if self.q4_decoder.is_some() {
             format!("GPU graph{mapped}")
         } else if let Some(d) = &self.ink_decoder {
             format!("GPU graph{mapped}{}", cold(d.split_layers()))
@@ -994,6 +996,9 @@ impl WgpuBackend {
     /// the CPU (target 0). `null` when the model is not split (everything resident).
     fn residency_report(&self) -> serde_json::Value {
         let dec = self.ink_decoder.as_ref().map(|d| (d.expert_arena_stats(), d.split_layers(), d.arena_slots()));
+        let dec = dec.or_else(|| {
+            self.ling_decoder.as_ref().map(|d| (d.expert_arena_stats(), d.split_layers(), d.arena_slots()))
+        });
         let dec = dec.or_else(|| {
             self.decoder.as_ref().map(|d| {
                 let (split, min_hot) = d.moe_split_stats();
@@ -1175,6 +1180,7 @@ impl WgpuBackend {
                     .ink_decoder
                     .as_ref()
                     .map(|d| d.expert_arena_stats())
+                    .or_else(|| self.ling_decoder.as_ref().map(|d| d.expert_arena_stats()))
                     .or_else(|| self.decoder.as_ref().map(|d| d.expert_arena_stats()))
                     .map(|a| {
                     serde_json::json!({
