@@ -105,6 +105,7 @@ fn check_type_with(ty: GgmlType, tol: f64, via_mmvq: bool, act_q: bool) -> Resul
         eprintln!("skip mmvq {ty:?}: no NVIDIA driver on this host");
         return Ok(());
     }
+    crate::ptx::MMVQ_LEGACY_FORCE.store(true, std::sync::atomic::Ordering::Relaxed);
     let ctx = CudaContext::new(0)?;
     let k = Kernels::load(&ctx)?;
     let s = k.stream().clone();

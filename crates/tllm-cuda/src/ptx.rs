@@ -514,6 +514,12 @@ const MMVQ_TYPES: [(tllm_gguf::GgmlType, &str, u32); 24] = {
 /// First `MMVQ_TYPES` entry that already had a dedicated tuned kernel before the `mmvq` port.
 const MMVQ_LEGACY_FROM: usize = 18;
 
+/// Set by unit tests to route the legacy types through `mmvq` regardless of the environment.
+#[cfg(test)]
+pub(crate) static MMVQ_LEGACY_FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(test))]
+static MMVQ_LEGACY_FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// `TLLM_MMVQ_LEGACY=2`: route the legacy types through `mmvq` even when the caller supplies no int8 activation.
 fn mmvq_force_int8_act() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2820,12 +2826,14 @@ impl Kernels {
         let i = MMVQ_TYPES.iter().position(|(t, _, _)| *t == ty)?;
         // Entries >= `MMVQ_LEGACY_FROM` also have older tuned kernels. The mmvq ports measured faster on a 4090D
         // (Q4_0 739 -> 957 GB/s, Q5_0 748 -> 959, Q4_K 655 -> 958, Q5_K 713 -> 959, Q6_K 787 -> 959 at m=1, and
-        // 3-5x at m=8), so they are the default; Q8_0 keeps its kernel (faster at m=8). `TLLM_MMVQ_LEGACY=0` restores
-        // the older kernels.
+        // 3-5x at m=8), so they are OPT-IN (`TLLM_MMVQ_LEGACY=1`): greedy A/B on Qwen3-Coder-30B-A3B UD-Q4_K_XL diverged from
+        // the older kernels after 32-44 tokens on 2 of 4 prompts (Gemma-4 Q4_K_M identical), so production keeps the older kernels
+        // by default until that is explained. Q8_0 keeps its kernel (faster at m=8).
         static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if i >= MMVQ_LEGACY_FROM
             && (ty == tllm_gguf::GgmlType::Q8_0
-                || !*LEGACY.get_or_init(|| std::env::var("TLLM_MMVQ_LEGACY").map_or(true, |v| v != "0")))
+                || !*LEGACY.get_or_init(|| std::env::var("TLLM_MMVQ_LEGACY").is_ok_and(|v| v != "0"))
+                    && !MMVQ_LEGACY_FORCE.load(std::sync::atomic::Ordering::Relaxed))
         {
             return None;
         }
