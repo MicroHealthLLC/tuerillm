@@ -3541,6 +3541,9 @@ pub struct WgpuComputePipelines {
     pub(crate) gemm_bf16: wgpu::ComputePipeline,
     pub(crate) gemm_f32: wgpu::ComputePipeline,
     pub(crate) attn_prefill: wgpu::ComputePipeline,
+    /// Tiled flash-style prefill attention for head sizes up to 128 / 256 (see `attn_tiled`).
+    pub(crate) attn_prefill_t128: wgpu::ComputePipeline,
+    pub(crate) attn_prefill_t256: wgpu::ComputePipeline,
     pub(crate) silu_mul: wgpu::ComputePipeline,
     pub(crate) gelu_mul: wgpu::ComputePipeline,
     pub(crate) situ_glu: wgpu::ComputePipeline,
@@ -3687,6 +3690,16 @@ impl WgpuComputePipelines {
             gemm_bf16: make("gemm_bf16", &gemm_bf16_wgsl(), &layout_ro_ro_rw),
             gemm_f32: make("gemm_f32", GEMM_F32_WGSL, &layout_ro_ro_rw),
             attn_prefill: make("attn_prefill", ATTN_PREFILL_WGSL, &layout_ro3_rw),
+            attn_prefill_t128: make(
+                "attn_prefill_t128",
+                &crate::attn_tiled::attn_prefill_tiled_wgsl(128),
+                &layout_ro3_rw,
+            ),
+            attn_prefill_t256: make(
+                "attn_prefill_t256",
+                &crate::attn_tiled::attn_prefill_tiled_wgsl(256),
+                &layout_ro3_rw,
+            ),
             silu_mul: make("silu_mul", SILU_MUL_WGSL, &layout_ro_ro_rw),
             gelu_mul: make("gelu_mul", GELU_MUL_WGSL, &layout_ro_ro_rw),
             situ_glu: make("situ_glu", SITU_GLU_FUSED_WGSL, &layout_ro_ro_rw),
@@ -3917,6 +3930,23 @@ impl WgpuComputePipelines {
             1
         };
         tiled_workgroups((n_out as u32).div_ceil(per_wg), self.max_workgroups_per_dim)
+    }
+
+    /// Prefill attention pipeline for head size `hd` and its dispatch grid for `n_tokens` queries over `n_qh` heads:
+    /// the tiled kernel (16 queries per workgroup) when supported, else the per-token fallback.
+    pub(crate) fn attn_prefill_for(
+        &self,
+        hd: usize,
+        n_qh: usize,
+        n_tokens: usize,
+    ) -> (&wgpu::ComputePipeline, (u32, u32, u32)) {
+        use crate::attn_tiled::{attn_tiled_supported, ATTN_BQ};
+        let tiled = attn_tiled_supported(hd) && std::env::var_os("TLLM_WGPU_NO_ATTN_TILE").is_none();
+        if !tiled {
+            return (&self.attn_prefill, (n_qh as u32, n_tokens as u32, 1));
+        }
+        let pipe = if hd <= 128 { &self.attn_prefill_t128 } else { &self.attn_prefill_t256 };
+        (pipe, (n_qh as u32, (n_tokens as u32).div_ceil(ATTN_BQ), 1))
     }
 
     /// Tiled shared-memory GEMM pipeline (`BM=64, BN=32, BK=32`) when `ty` and `n_in` support it.
@@ -4203,9 +4233,10 @@ impl WgpuComputePipelines {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("attn_prefill") });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&self.attn_prefill);
+            let (pipe, g) = self.attn_prefill_for(hd, n_qh, n_tokens);
+            pass.set_pipeline(pipe);
             pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(n_qh as u32, n_tokens as u32, 1);
+            pass.dispatch_workgroups(g.0, g.1, g.2);
         }
         readback_f32(device, queue, enc, &out_buf, out_len)
     }

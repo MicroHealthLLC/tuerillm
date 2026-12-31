@@ -1352,6 +1352,8 @@ pub(crate) fn base_kernel_names(pl: &crate::shaders::WgpuComputePipelines, out: 
         add(&pl.silu_mul, "elem/silu_mul".into());
         add(&pl.gelu_mul, "elem/gelu_mul".into());
         add(&pl.attn_prefill, "attn/prefill".into());
+        add(&pl.attn_prefill_t128, "attn/prefill".into());
+        add(&pl.attn_prefill_t256, "attn/prefill".into());
         add(&pl.moe.route, "moe/route".into());
         add(&pl.moe.pack_jobs, "moe/pack_jobs".into());
         add(&pl.moe.tile_jobs, "moe/tile_jobs".into());
@@ -3102,12 +3104,13 @@ impl GpuDecoder {
                                 scale: d.attn_scale,
                                 softcap: d.attn_softcap,
                             };
+                            let (ap, ag) = pl.attn_prefill_for(hd, n_qh, m);
                             r.dispatch(
-                                &pl.attn_prefill,
+                                ap,
                                 &pl.layout_ro3_rw,
                                 &[cur_q, &gs.k[slot], &gs.v[slot], &s.attn],
                                 bytemuck::bytes_of(&prm),
-                                (n_qh as u32, m as u32, 1),
+                                ag,
                             )?;
                         }
                         if gated && (m > 1 || no_fuse) {
