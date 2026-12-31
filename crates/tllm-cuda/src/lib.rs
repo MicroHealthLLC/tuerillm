@@ -23,6 +23,8 @@ pub mod glimmer_tp;
 pub mod inkling;
 pub mod media_st;
 #[cfg(test)]
+mod mmvq_bench;
+#[cfg(test)]
 mod mmvq_tests;
 pub mod moe;
 pub mod nemochonk;
