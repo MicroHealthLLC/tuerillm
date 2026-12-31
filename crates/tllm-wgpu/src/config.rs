@@ -71,6 +71,10 @@ pub enum Family {
     /// Qwen4-35B-A3B (`qwen4exp`): 4-stream hyper-connections around every mixer / MoE, Gated DeltaNet (3 of 4 layers)
     /// and sparse (QSA, indexer-selected) gated attention, 256-expert MoE + shared expert, and one n-gram PLE layer.
     Qwen4,
+    /// Xiaomi MiMo-V2.x (`mimo2`: MiMo-V2.6-Flash / -Pro): GQA attention with fused QKV, `head_dim_k != head_dim_v`
+    /// (partial NEOX RoPE), per-head attention sinks, sliding-window (RoPE base `freq_base_swa`) / global layer mix,
+    /// attention-output value scale, dense layer 0 and sigmoid-routed (biased, normalized) SwiGLU MoE.
+    Mimo2,
 }
 
 /// Dory2.0 loop / layer metadata (`dory2.*` GGUF keys; llama.cpp `src/models/dory2.cpp`).
@@ -146,6 +150,7 @@ impl Family {
             "nemotron_h" | "nemotron_h_moe" => Self::NemotronH,
             "dory2" => Self::Dory2,
             "qwen4exp" => Self::Qwen4,
+            "mimo2" => Self::Mimo2,
             _ => Self::Generic,
         }
     }
@@ -177,6 +182,7 @@ pub fn is_supported_architecture(arch: &str) -> bool {
             | "nemotron_h_moe"
             | "dory2"
             | "qwen4exp"
+            | "mimo2"
     )
 }
 
@@ -222,6 +228,8 @@ pub struct DesktopModelConfig {
     /// Unweighted RMSNorm of token embeddings before layer 0 (Muse-Glimmer).
     pub embd_rms_norm: bool,
     pub attn_scale: f32,
+    /// MiMo `attention.value_scale`: multiplier on the attention output projection (`1.0` = none).
+    pub attn_value_scale: f32,
     pub attn_softcap: f32,
     pub final_softcap: f32,
     pub logit_scale: f32,
@@ -403,7 +411,7 @@ impl DesktopModelConfig {
         let n_kv_heads = n_kv_heads_per_layer.iter().copied().max().unwrap_or(n_q_heads).max(1);
 
         let rope_kind = match family {
-            Family::Lfm2 | Family::Qwen35 | Family::Qwen4 => RopeKind::Neox,
+            Family::Lfm2 | Family::Qwen35 | Family::Qwen4 | Family::Mimo2 => RopeKind::Neox,
             Family::MuseGlimmer => RopeKind::Norm,
             Family::Ripple => RopeKind::Neox,
             Family::Inkling2 | Family::NemotronH | Family::Dory2 => RopeKind::None,
@@ -536,7 +544,7 @@ impl DesktopModelConfig {
         // `norm_w` is chosen per architecture in llama.cpp's graph builders.
         let moe_norm_weights = match arch_str {
             "qwen2moe" => false,
-            "lfm2moe" | "qwen3moe" | "qwen35moe" | "qwen3next" | "qwen4exp" | "inkling2" | "inkling2_loop" => true,
+            "lfm2moe" | "qwen3moe" | "qwen35moe" | "qwen3next" | "qwen4exp" | "mimo2" | "inkling2" | "inkling2_loop" => true,
             _ => b("expert_weights_norm").unwrap_or(true),
         };
         let expert_weights_scale = f("expert_weights_scale").unwrap_or(0.0) as f32;
@@ -603,6 +611,7 @@ impl DesktopModelConfig {
             vres_blend,
             embd_rms_norm,
             attn_scale,
+            attn_value_scale: f("attention.value_scale").map_or(1.0, |v| v as f32),
             attn_softcap,
             final_softcap,
             logit_scale,
@@ -649,7 +658,7 @@ impl DesktopModelConfig {
         if !is_supported_architecture(&self.arch_raw) {
             anyhow::bail!(
                 "unsupported Desktop Mode GGUF architecture '{}' (rejected by tllm_wgpu::config::is_supported_architecture). \
-                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen3next, qwen4exp, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2.",
+                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen3next, qwen4exp, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2, mimo2.",
                 self.arch_raw
             );
         }
