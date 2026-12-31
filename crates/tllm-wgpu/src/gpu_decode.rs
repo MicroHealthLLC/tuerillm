@@ -3770,7 +3770,10 @@ impl GpuDecoder {
                             );
                             crate::profile::submit(queue, done.finish());
                             let host_turn = crate::profile::scope(crate::profile::Bucket::HostTurn);
+                            let t_ph = std::time::Instant::now();
                             let seg = read_seg(device, &s.staging_seg, route_words, xn_words, pred_words)?;
+                            crate::expert_arena::phase_add(0, t_ph);
+                            let t_ph = std::time::Instant::now();
                             let (xn_host, mut route) = (seg.xn, seg.route);
                             // Bring the routed experts into this layer's VRAM arena (decayed-count
                             // slot policy), then point the routing at slots; whatever still has no
@@ -3779,6 +3782,8 @@ impl GpuDecoder {
                                 [gate_exps, up_exps, down_exps].into_iter().filter(|n| !n.is_empty()).collect();
                             let t_seg = seg_t0.elapsed().as_nanos() as u64;
                             let ro = arena_route(&self.moe_cache, il, hot, &mut route, *top_k, &banks, inner, accel)?;
+                            crate::expert_arena::phase_add(1, t_ph);
+                            let t_ph = std::time::Instant::now();
                             self.moe_cache
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -3803,6 +3808,7 @@ impl GpuDecoder {
                                 }
                                 arena_ahead_plan(&self.moe_cache, &targets, m.min(PRED_ROWS), inner, accel)
                             };
+                            crate::expert_arena::phase_add(2, t_ph);
                             // Submit the resident experts' work now so the GPU runs it while the
                             // CPU computes the cold experts (colibri / LocalMaxxer relay).
                             let mut has_cold = false;
@@ -3822,7 +3828,9 @@ impl GpuDecoder {
                                             }),
                                         );
                                         queue.submit(Some(done.finish()));
+                                        let t_ph = std::time::Instant::now();
                                         arena_wave_load(&self.moe_cache, wave, &banks, inner, accel)?;
+                                        crate::expert_arena::phase_add(4, t_ph);
                                         queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&wave.route));
                                         r.pass = Some(begin_pass(r.enc()));
                                         routed(&mut r, false)?;
@@ -3854,7 +3862,9 @@ impl GpuDecoder {
                                     has_cold = true;
                                 }
                             }
+                            let t_ph = std::time::Instant::now();
                             arena_ahead_copy(&self.moe_cache, &ahead, inner, accel)?;
+                            crate::expert_arena::phase_add(3, t_ph);
                             drop(host_turn);
                             seg_t0 = std::time::Instant::now();
                             r.pass = Some(begin_pass(r.enc()));
