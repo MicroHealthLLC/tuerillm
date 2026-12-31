@@ -21,13 +21,18 @@ use tllm_core::kv::SeqId;
 
 use crate::backend::WgpuAccel;
 use crate::cpu::{CpuGgufBackend, InkWRef, LingDesc, LingFfnDesc, LingMixDesc, LingQDesc};
+use crate::expert_arena::{
+    arena_ahead_copy, arena_ahead_plan, arena_route, arena_wave_load, pred_cands, read_seg, Ahead, PredTarget,
+    PRED_ROWS,
+};
+use crate::expert_predict::MAX_LEAD;
 use crate::gpu_decode::{
     check_kquant_align, f32_buf, scratch_buf, staging_buf, CopyParams, Pipes, Rec, ScaleParams, PARAM_SLOT, PARAM_SLOTS,
 };
 use crate::gpu_inkling::INK_GROUP_JOBS_WGSL;
 use crate::gpu_ling_shaders::*;
 use crate::gpu_sample::{GpuSampler, SampleReq};
-use crate::moe_shaders::{MoeCombineParams, MulMatIdParams, MOE_JOB_STRIDE};
+use crate::moe_shaders::{MoeCombineParams, MoePackJobsParams, MoeRouteParams, MulMatIdParams, MOE_JOB_STRIDE};
 use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, RmsNormParams, GEMM_BM, GEMM_BN};
 
 macro_rules! ldbg {
@@ -219,6 +224,10 @@ struct Scratch {
     sh_u: wgpu::Buffer,
     sh_mid: wgpu::Buffer,
     sh_out: wgpu::Buffer,
+    moe_pred: wgpu::Buffer,
+    moe_pred_xn: wgpu::Buffer,
+    moe_pred_route: Vec<wgpu::Buffer>,
+    staging_seg: wgpu::Buffer,
     logits_one: wgpu::Buffer,
     logits: wgpu::Buffer,
     staging_logits: wgpu::Buffer,
@@ -241,6 +250,9 @@ struct Dims {
 }
 
 pub(crate) struct LingGpuDecoder {
+    /// Per layer: experts resident in the VRAM arena (`usize::MAX` = dense or fully resident).
+    moe_hot: Vec<usize>,
+    moe_cache: std::sync::Mutex<crate::gpu_decode::MoeCache>,
     desc: LingDesc,
     dims: Dims,
     base: Pipes,
@@ -324,6 +336,16 @@ impl Scratch {
             sh_u: b("ling_sh_u", m * dm.max_sff),
             sh_mid: b("ling_sh_mid", m * dm.max_sff),
             sh_out: b("ling_sh_out", m * n),
+            moe_pred: b("ling_moe_pred", PRED_ROWS * d.n_experts),
+            moe_pred_xn: b("ling_moe_pred_xn", PRED_ROWS * n),
+            moe_pred_route: (0..MAX_LEAD)
+                .map(|_| b("ling_moe_pred_route", PRED_ROWS * 2 * pred_cands(topk, d.n_experts).max(1)))
+                .collect(),
+            staging_seg: staging_buf(
+                device,
+                "ling_staging_seg",
+                m * topk * 2 + MAX_LEAD * PRED_ROWS * 2 * pred_cands(topk, d.n_experts).max(1),
+            ),
             logits_one: b("ling_logits_one", d.vocab),
             logits: b("ling_logits", wave_cap * d.vocab),
             staging_logits: staging_buf(device, "ling_staging_logits", wave_cap * d.vocab),
@@ -437,6 +459,7 @@ impl LingGpuDecoder {
         let mut max_dense = 1usize;
         let mut max_ff = 1usize;
         let mut max_sff = 1usize;
+        let mut moe_hot: Vec<usize> = Vec::with_capacity(desc.layers.len());
         for (il, l) in desc.layers.iter().enumerate() {
             let mut ok = l.attn_norm.len() == n && l.ffn_norm.len() == n;
             match &l.mix {
@@ -473,6 +496,7 @@ impl LingGpuDecoder {
             }
             match &l.ffn {
                 LingFfnDesc::Dense { gate, up, down } => {
+                    moe_hot.push(usize::MAX);
                     ok &= gate.n_out == up.n_out
                         && down.n_in == gate.n_out
                         && down.n_out == n
@@ -484,19 +508,24 @@ impl LingGpuDecoder {
                         && router.n_in == n
                         && bias.len() == desc.n_experts
                         && check_w(router, false);
+                    let mut hot = desc.n_experts;
                     for name in [gate, up, down] {
                         match accel.expert_banks.get(name) {
                             Some(b)
                                 if b.chunks.len() == 1
-                                    && b.n_vram_experts >= desc.n_experts
+                                    && b.n_vram_experts >= desc.n_used.min(desc.n_experts)
                                     && accel.pipelines.moe.mul_mat_id_pipeline_for(b.ty, b.n_in).is_some()
-                                    && check_kquant_align(b.ty, b.n_in) => {}
+                                    && check_kquant_align(b.ty, b.n_in) =>
+                            {
+                                hot = hot.min(b.n_vram_experts);
+                            }
                             _ => {
-                                ldbg!(layer = il, bank = %name, "Ling GPU graph disabled: expert bank not fully resident");
+                                ldbg!(layer = il, bank = %name, "Ling GPU graph disabled: expert bank unusable");
                                 return None;
                             }
                         }
                     }
+                    moe_hot.push(if hot >= desc.n_experts { usize::MAX } else { hot });
                     let (g, u, dn) = (&accel.expert_banks[gate], &accel.expert_banks[up], &accel.expert_banks[down]);
                     ok &= g.n_out == *n_ff && u.n_out == *n_ff && g.n_in == n && dn.n_in == *n_ff && dn.n_out == n;
                     max_ff = max_ff.max(*n_ff);
@@ -609,7 +638,12 @@ impl LingGpuDecoder {
             mapped_at_creation: false,
         });
         let (c0, s0) = rope_tables(dims.half, rope, desc.rope_base, 64);
+        let moe_cache = std::sync::Mutex::new(crate::gpu_decode::MoeCache::new(
+            moe_hot.iter().map(|&h| (h != usize::MAX).then_some((desc.n_experts, h, desc.n_used))),
+        ));
         Some(Self {
+            moe_hot,
+            moe_cache,
             dims,
             base: Pipes::new(device),
             ip: LingPipes::new(device),
@@ -630,6 +664,20 @@ impl LingGpuDecoder {
             sample_out: None,
             desc,
         })
+    }
+
+    pub(crate) fn expert_arena_stats(&self) -> crate::gpu_decode::ExpertArenaStats {
+        self.moe_cache.lock().map(|g| g.stats).unwrap_or_default()
+    }
+
+    /// Number of MoE layers whose experts stream through a VRAM arena.
+    pub(crate) fn split_layers(&self) -> usize {
+        self.moe_hot.iter().filter(|&&h| h != usize::MAX).count()
+    }
+
+    /// Fewest resident expert slots among the split layers (0 when nothing is split).
+    pub(crate) fn arena_slots(&self) -> usize {
+        self.moe_hot.iter().copied().filter(|&h| h != usize::MAX).min().unwrap_or(0)
     }
 
     pub(crate) fn can_sample(&self) -> bool {
@@ -868,6 +916,7 @@ impl LingGpuDecoder {
             if need_logits && !per_token && n == 1 && self.sampler.is_some() { self.sample_req.take() } else { None };
         let book = crate::profile::scope(crate::profile::Bucket::Bookkeep);
         let emb = inner.ling_prepare(tokens, overrides)?;
+        self.moe_cache.lock().unwrap_or_else(|e| e.into_inner()).stats.tokens += n as u64;
         self.ensure_scratch(accel, n)?;
         self.ensure_seq(accel, seq, start_pos + n)?;
         let queue = &accel.queue;
@@ -908,7 +957,7 @@ impl LingGpuDecoder {
                         logits_row: need_logits.then_some(j),
                         from_row: true,
                     };
-                    slot_used = self.record_graph(accel, &mut enc, slot_used, &gs, &args, &mut timer)?;
+                    slot_used = self.record_graph(&*inner, accel, &mut enc, slot_used, &gs, &args, &mut timer)?;
                     graph_slots = slot_used - before;
                     consumed = j + 1;
                 }
@@ -921,7 +970,7 @@ impl LingGpuDecoder {
                     logits_row: need_logits.then_some(0),
                     from_row: false,
                 };
-                slot_used = self.record_graph(accel, &mut enc, 0, &gs, &args, &mut timer)?;
+                slot_used = self.record_graph(&*inner, accel, &mut enc, 0, &gs, &args, &mut timer)?;
             }
             Ok(())
         })();
@@ -1043,6 +1092,7 @@ impl LingGpuDecoder {
     #[allow(clippy::too_many_arguments)]
     fn record_graph(
         &self,
+        inner: &CpuGgufBackend,
         accel: &WgpuAccel,
         enc: &mut wgpu::CommandEncoder,
         slot_start: usize,
@@ -1070,7 +1120,7 @@ impl LingGpuDecoder {
             r.enc = Some(std::mem::replace(enc, fresh));
             r.timer = Some(t);
         }
-        let mut gb = Gb { d: self, accel, r, m: a.m, pos0: a.pos0 };
+        let mut gb = Gb { d: self, accel, inner, r, enc: &mut *enc, m: a.m, pos0: a.pos0 };
         let run = gb.run(gs, a);
         let slot = gb.r.slot;
         gb.r.pass = None;
@@ -1097,7 +1147,9 @@ struct GraphArgs {
 struct Gb<'a, 'r> {
     d: &'a LingGpuDecoder,
     accel: &'a WgpuAccel,
+    inner: &'a CpuGgufBackend,
     r: Rec<'r>,
+    enc: &'r mut wgpu::CommandEncoder,
     m: usize,
     pos0: usize,
 }
@@ -1435,6 +1487,147 @@ impl<'a, 'r> Gb<'a, 'r> {
         self.matmul(out, &s.ctx, &s.blk, m)
     }
 
+    /// Split layer: end the segment, read the route back, map it onto the layer's VRAM expert arena (copying in
+    /// every routed expert that is not resident; extra waves when a step needs more distinct experts than slots),
+    /// then run the routed experts on the GPU. The next MoE layers' routers are applied to this layer's
+    /// residual meanwhile so the host can stage their experts ahead of time.
+    fn moe_split(&mut self, il: usize, hot: usize, routed: &dyn Fn(&mut Self) -> Result<()>) -> Result<()> {
+        let d = self.d;
+        let s = &d.s;
+        let desc = &d.desc;
+        let (n, m) = (d.dims.n, self.m);
+        let top_k = desc.n_used;
+        let n_slots = m * top_k;
+        let accel = self.accel;
+        if self.r.enc.is_some() || self.r.timer.is_some() {
+            bail!("per-kernel GPU timing is not supported while experts stream");
+        }
+        let LingFfnDesc::Moe { gate: gname, up: uname, down: dname, .. } = &desc.layers[il].ffn else {
+            bail!("layer {il} is not MoE")
+        };
+        let device = &accel.device;
+        let queue = &accel.queue;
+        // Predict the next split layers' routing from this layer's residual.
+        let la = crate::expert_predict::params().lookahead.min(MAX_LEAD);
+        let next: Vec<usize> = (il + 1..desc.layers.len()).filter(|&np| d.moe_hot[np] != usize::MAX).take(la).collect();
+        let pm = m.min(PRED_ROWS);
+        let mut pred_meta: Vec<(usize, usize, usize)> = Vec::new();
+        for (lead0, &np) in next.iter().enumerate() {
+            let kc = pred_cands(top_k, desc.n_experts);
+            if kc == 0 {
+                continue;
+            }
+            let src = if crate::expert_predict::pred_from_residual() {
+                self.rms(&s.x, &d.layers[np].ffn_norm, &s.moe_pred_xn, pm, n)?;
+                &s.moe_pred_xn
+            } else {
+                &s.xn
+            };
+            let LingFfnDesc::Moe { router, .. } = &desc.layers[np].ffn else { continue };
+            self.matmul(router, src, &s.moe_pred, pm)?;
+            let pl = &accel.pipelines;
+            let prm = MoeRouteParams {
+                n_tokens: pm as u32,
+                n_experts: desc.n_experts as u32,
+                top_k: kc as u32,
+                use_sigmoid: 1,
+                norm_weights: 0,
+                has_bias: 1,
+                weights_scale: 0.0,
+                _p: 0,
+            };
+            let bias = d.layers[np].bias.as_ref().unwrap_or(&d.dummy);
+            self.r.dispatch(
+                &pl.moe.route,
+                &pl.layout_ro_ro_rw,
+                &[&s.moe_pred, bias, &s.moe_pred_route[lead0]],
+                bytemuck::bytes_of(&prm),
+                (pm as u32, 1, 1),
+            )?;
+            pred_meta.push((np, lead0 + 1, pm * kc * 2));
+        }
+        self.r.pass = None;
+        let route_words = n_slots * 2;
+        self.enc.copy_buffer_to_buffer(&s.moe_route, 0, &s.staging_seg, 0, (route_words * 4) as u64);
+        let mut pred_off = route_words;
+        for &(_, lead, words) in &pred_meta {
+            self.enc.copy_buffer_to_buffer(
+                &s.moe_pred_route[lead - 1],
+                0,
+                &s.staging_seg,
+                (pred_off * 4) as u64,
+                (words * 4) as u64,
+            );
+            pred_off += words;
+        }
+        let pred_words: usize = pred_meta.iter().map(|p| p.2).sum();
+        let begin = |enc: &mut wgpu::CommandEncoder| {
+            enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("ling_graph_seg"),
+                timestamp_writes: None,
+            })
+            .forget_lifetime()
+        };
+        let fresh =
+            || device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ling_forward_seg") });
+        let done = std::mem::replace(&mut *self.enc, fresh());
+        crate::profile::submit(queue, done.finish());
+        let host_turn = crate::profile::scope(crate::profile::Bucket::HostTurn);
+        let seg = read_seg(device, &s.staging_seg, route_words, 0, pred_words)?;
+        let mut route = seg.route;
+        let banks = [gname, uname, dname];
+        let ro = arena_route(&d.moe_cache, il, hot, &mut route, top_k, &banks, self.inner, accel)?;
+        if !ro.cold.is_empty() {
+            bail!("Ling streaming expects the GPU-only expert policy (unset TLLM_EXPERT_CPU_OVERLAP)");
+        }
+        let waves = ro.waves;
+        queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&route));
+        let ahead = if pred_meta.is_empty() {
+            Ahead::none()
+        } else {
+            let mut at = 0;
+            let mut targets = Vec::with_capacity(pred_meta.len());
+            for &(np, lead, words) in &pred_meta {
+                let LingFfnDesc::Moe { gate, up, down, .. } = &desc.layers[np].ffn else { continue };
+                targets.push(PredTarget {
+                    il: np,
+                    lead,
+                    hot: d.moe_hot[np],
+                    banks: vec![gate, up, down],
+                    words: &seg.pred[at..at + words],
+                });
+                at += words;
+            }
+            arena_ahead_plan(&d.moe_cache, &targets, pm, self.inner, accel)
+        };
+        self.r.pass = Some(begin(&mut *self.enc));
+        routed(self)?;
+        if !waves.is_empty() {
+            // More distinct experts than slots: accumulate the waves in `blk` (free until the next layer).
+            self.copy(&s.moe_out, &s.blk, m * n, 0, 0)?;
+            for wave in &waves {
+                self.r.pass = None;
+                let done = std::mem::replace(&mut *self.enc, fresh());
+                queue.submit(Some(done.finish()));
+                arena_wave_load(&d.moe_cache, wave, &banks, self.inner, accel)?;
+                queue.write_buffer(&s.moe_route, 0, bytemuck::cast_slice(&wave.route));
+                self.r.pass = Some(begin(&mut *self.enc));
+                routed(self)?;
+                self.add(&s.blk, &s.moe_out, m * n)?;
+            }
+            self.copy(&s.blk, &s.moe_out, m * n, 0, 0)?;
+        }
+        self.r.pass = None;
+        if !ahead.is_empty() {
+            let done = std::mem::replace(&mut *self.enc, fresh());
+            crate::profile::submit(queue, done.finish());
+        }
+        arena_ahead_copy(&d.moe_cache, &ahead, self.inner, accel)?;
+        drop(host_turn);
+        self.r.pass = Some(begin(&mut *self.enc));
+        Ok(())
+    }
+
     fn moe(&mut self, il: usize, lb: &LayerBufs) -> Result<()> {
         let d = self.d;
         let s = &d.s;
@@ -1475,38 +1668,59 @@ impl<'a, 'r> Gb<'a, 'r> {
         let gate = &accel.expert_banks[gname];
         let up = &accel.expert_banks[uname];
         let down = &accel.expert_banks[dname];
-        if grouped {
-            let pl = &accel.pipelines;
-            let (gx_gu, gy_gu) = pl.moe.mul_mat_id_groups_for(gate.ty, gate.n_out, gate.n_in, self.r.max_wg);
-            let (gx_dn, gy_dn) = pl.moe.mul_mat_id_groups_for(down.ty, down.n_out, down.n_in, self.r.max_wg);
-            let (gx_u, gy_u) = pl.moe.mul_mat_id_groups_for(up.ty, up.n_out, up.n_in, self.r.max_wg);
-            if (gx_u, gy_u) != (gx_gu, gy_gu) {
-                bail!("gate / up banks need different dispatch grids");
+        let hot = d.moe_hot[il];
+        let split = hot != usize::MAX;
+        // The routed experts' work: job tables, gate/up, SwiGLU, down, weighted combine into `moe_out`.
+        let routed = |gb: &mut Self| -> Result<()> {
+            let pl = &gb.accel.pipelines;
+            if grouped {
+                let (gx_gu, gy_gu) = pl.moe.mul_mat_id_groups_for(gate.ty, gate.n_out, gate.n_in, gb.r.max_wg);
+                let (gx_dn, gy_dn) = pl.moe.mul_mat_id_groups_for(down.ty, down.n_out, down.n_in, gb.r.max_wg);
+                let (gx_u, gy_u) = pl.moe.mul_mat_id_groups_for(up.ty, up.n_out, up.n_in, gb.r.max_wg);
+                if (gx_u, gy_u) != (gx_gu, gy_gu) {
+                    bail!("gate / up banks need different dispatch grids");
+                }
+                let prm = [n_slots as u32, top_k as u32, desc.n_experts as u32, gx_gu, gy_gu, gx_dn, gy_dn, 0u32];
+                gb.r.dispatch(
+                    &d.ip.group_jobs,
+                    &d.ip.l_group_jobs,
+                    &[&s.moe_route, &s.moe_jobs, &s.moe_jobs_dn, &s.moe_args],
+                    bytemuck::bytes_of(&prm),
+                    (1, 1, 1),
+                )?;
+            } else if split {
+                // The host rewrote the route to arena slots: re-pack both job tables from it.
+                for mode in 0..2u32 {
+                    let prm = MoePackJobsParams { n_tokens: m as u32, top_k: top_k as u32, mode, _p: 0 };
+                    let dst = if mode == 0 { &s.moe_jobs } else { &s.moe_jobs_dn };
+                    gb.r.dispatch(
+                        &pl.moe.pack_jobs,
+                        &pl.moe.layout_ro_rw,
+                        &[&s.moe_route, dst],
+                        bytemuck::bytes_of(&prm),
+                        ((n_slots as u32).div_ceil(64), 1, 1),
+                    )?;
+                }
             }
-            let prm = [n_slots as u32, top_k as u32, desc.n_experts as u32, gx_gu, gy_gu, gx_dn, gy_dn, 0u32];
-            self.r.dispatch(
-                &d.ip.group_jobs,
-                &d.ip.l_group_jobs,
-                &[&s.moe_route, &s.moe_jobs, &s.moe_jobs_dn, &s.moe_args],
-                bytemuck::bytes_of(&prm),
-                (1, 1, 1),
-            )?;
-        }
-        self.mul_mat_id(gate, &s.xn, &s.moe_jobs, &s.moe_g, n_slots, grouped.then_some(0))?;
-        self.mul_mat_id(up, &s.xn, &s.moe_jobs, &s.moe_u, n_slots, grouped.then_some(0))?;
-        self.silu_mul(&s.moe_g, &s.moe_u, &s.moe_mid, n_slots * n_ff)?;
-        self.mul_mat_id(down, &s.moe_mid, &s.moe_jobs_dn, &s.moe_fd, n_slots, grouped.then_some(16))?;
-        {
-            let pl = &accel.pipelines;
-            let g = self.r.elem_groups(m * n);
+            gb.mul_mat_id(gate, &s.xn, &s.moe_jobs, &s.moe_g, n_slots, grouped.then_some(0))?;
+            gb.mul_mat_id(up, &s.xn, &s.moe_jobs, &s.moe_u, n_slots, grouped.then_some(0))?;
+            gb.silu_mul(&s.moe_g, &s.moe_u, &s.moe_mid, n_slots * n_ff)?;
+            gb.mul_mat_id(down, &s.moe_mid, &s.moe_jobs_dn, &s.moe_fd, n_slots, grouped.then_some(16))?;
+            let pl = &gb.accel.pipelines;
+            let g = gb.r.elem_groups(m * n);
             let prm = MoeCombineParams { n_tokens: m as u32, hidden: n as u32, top_k: top_k as u32, wg_x: g.0 };
-            self.r.dispatch(
+            gb.r.dispatch(
                 &pl.moe.combine,
                 &pl.layout_ro_ro_rw,
                 &[&s.moe_fd, &s.moe_route, &s.moe_out],
                 bytemuck::bytes_of(&prm),
                 (g.0, g.1, 1),
-            )?;
+            )
+        };
+        if !split {
+            routed(self)?;
+        } else {
+            self.moe_split(il, hot, &routed)?;
         }
         if let Some((sg, su, sd)) = shared {
             self.matmul(sg, &s.xn, &s.sh_g, m)?;
@@ -1551,8 +1765,15 @@ mod tests {
         }
         let budget =
             TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
-        let mut cpu = crate::cpu::CpuGgufBackend::load(&path, budget).unwrap();
-        let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+        let gpu = ling_parity_case(&path, budget, budget);
+        assert_eq!(gpu.ling_decoder.as_ref().unwrap().split_layers(), 0, "all experts should be resident");
+    }
+
+    /// Prefill / decode / verify / truncate parity with the GPU on `gpu_budget` (a budget below the experts'
+    /// size streams them through the arena).
+    fn ling_parity_case(path: &std::path::Path, budget: TieredBudget, gpu_budget: TieredBudget) -> WgpuBackend {
+        let mut cpu = crate::cpu::CpuGgufBackend::load(path, budget).unwrap();
+        let mut gpu = WgpuBackend::load(path, gpu_budget, None).unwrap();
         assert!(gpu.ling_decode_active(), "Ling GPU graph must be active");
         let prompt = vec![0u32, 3, 5, 7, 9, 4, 8, 23, 6, 2, 11, 13, 1, 5];
         let seq = 1u64;
@@ -1600,6 +1821,42 @@ mod tests {
         let g = gpu.forward(&[item(seq, prompt.clone(), 0)]).unwrap();
         agree(&c[0], &g[0], "re-prefill after truncate(0)");
         assert!(gpu.ling_decode_active());
+        gpu
+    }
+
+    /// Experts over the VRAM budget stream through the per-layer arena (GPU only, copy-and-wait, waves, predicted
+    /// read-ahead) and still reproduce the CPU reference.
+    #[test]
+    fn ling_streamed_experts_match_cpu_prefill_decode_verify_truncate() {
+        if crate::device::probe_adapters().is_empty() {
+            eprintln!("ling streaming test SKIPPED: no wgpu adapter");
+            return;
+        }
+        if crate::file_views::forced_on() {
+            return;
+        }
+        let path = build_synthetic_ling_gguf("gpu-stream", true);
+        let budget =
+            TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        let mut seen = std::collections::HashSet::new();
+        for kib in (40..400usize).rev().step_by(8) {
+            if seen.len() >= 2 {
+                break;
+            }
+            let small = TieredBudget { vram_bytes: (kib * 1024) as u64, ..budget };
+            let Ok(probe) = WgpuBackend::load(&path, small, None) else { continue };
+            let Some(dec) = probe.ling_decoder.as_ref() else { continue };
+            let (n_split, hot) = (dec.split_layers(), dec.arena_slots());
+            if n_split == 0 || !seen.insert(hot) {
+                continue;
+            }
+            drop(probe);
+            let g = ling_parity_case(&path, budget, small);
+            let a = g.ling_decoder.as_ref().unwrap().expert_arena_stats();
+            assert_eq!((a.cpu, a.cpu_layers), (0, 0), "hot={hot}: GPU-only policy computed on the CPU: {a:?}");
+            assert!(a.loads > 0, "hot={hot}: no expert was copied into VRAM: {a:?}");
+        }
+        assert!(!seen.is_empty(), "no budget produced a partially resident Ling MoE layer");
     }
 
     #[test]
