@@ -28,10 +28,13 @@ use crate::gpu_decode::{
     PARAM_SLOTS, SHARED_GATE_ADD_WGSL,
 };
 use crate::gpu_inkling::{ink_route_fused_wgsl, INK_GROUP_JOBS_WGSL};
+use crate::gpu_qwen4_rec::{skip_set, BgCache, Q4Rec};
 use crate::gpu_qwen4_shaders::*;
 use crate::gpu_sample::{GpuSampler, SampleReq};
+use crate::kquant_shaders::{q4_moe_decode_wgsl, QKind};
 use crate::moe_shaders::{MoeCombineParams, MoeRouteParams, MulMatIdParams, MOE_JOB_STRIDE};
 use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, GEMM_BM};
+use crate::tile_gemm::TileRec;
 
 /// Most positions one attention row may touch (`top_k + kpool`), bounded by the attention kernel's shared scores.
 macro_rules! qdbg {
@@ -67,7 +70,16 @@ struct Q4Pipes {
     pool: wgpu::ComputePipeline,
     select: wgpu::ComputePipeline,
     attn: wgpu::ComputePipeline,
+    /// Decode Q8_0 matvec, one pipeline per threads-per-row `16 << i`.
+    q8mv: Vec<wgpu::ComputePipeline>,
+    /// Same with `silu(x * inv_hc)` applied to the input (hyper-connection up projection).
+    q8mv_act: Vec<wgpu::ComputePipeline>,
+    /// Fused `silu(gate) * up` Q8_0 matvec (shared expert).
+    q8glu: Vec<wgpu::ComputePipeline>,
     route: wgpu::ComputePipeline,
+    route_ser: wgpu::ComputePipeline,
+    moe_final: wgpu::ComputePipeline,
+    l_moe_final: wgpu::BindGroupLayout,
     group_jobs: wgpu::ComputePipeline,
     l_expand: wgpu::BindGroupLayout,
     l_hc_in: wgpu::BindGroupLayout,
@@ -88,7 +100,7 @@ struct Q4Pipes {
 }
 
 impl Q4Pipes {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, l_mv: &wgpu::BindGroupLayout, l_glu: &wgpu::BindGroupLayout) -> Self {
         // `spec`: one bool per storage binding (`true` = read-only); binding 0 is the uniform block.
         let layout = |label: &str, spec: &[bool]| {
             let mut entries = vec![wgpu::BindGroupLayoutEntry {
@@ -150,8 +162,15 @@ impl Q4Pipes {
         let l_select = layout("q4-select", &[t, t, t, t, t, f, f]);
         let l_attn = layout("q4-attn", &[t, t, t, t, f]);
         let l_route = layout("q4-route", &[t, t, f, f, f, f]);
+        let l_moe_final = layout("q4-moe-final", &[t, t, t, t, t, f]);
         let l_group_jobs = layout("q4-group-jobs", &[t, f, f, f]);
+        let q8mv = (4..=8).map(|b| make("q4-q8mv", &q4_q8_matvec_wgsl(1 << b, 1, false), l_mv)).collect();
+        let q8mv_act = (4..=8).map(|b| make("q4-q8mv-act", &q4_q8_matvec_wgsl(1 << b, 1, true), l_mv)).collect();
+        let q8glu = (4..=8).map(|b| make("q4-q8glu", &q4_q8_glu_wgsl(1 << b), l_glu)).collect();
         Self {
+            q8mv,
+            q8mv_act,
+            q8glu,
             expand: make("q4-expand", Q4_EXPAND_WGSL, &l_expand),
             hc_in: make("q4-hc-in", Q4_HC_IN_WGSL, &l_hc_in),
             hc_act: make("q4-hc-act", Q4_HC_ACT_WGSL, &l_hc_act),
@@ -166,7 +185,10 @@ impl Q4Pipes {
             pool: make("q4-pool", Q4_POOL_WGSL, &l_pool),
             select: make("q4-select", Q4_SELECT_WGSL, &l_select),
             attn: make("q4-attn", Q4_ATTN_WGSL, &l_attn),
-            route: make("q4-route", &ink_route_fused_wgsl(), &l_route),
+            route: make("q4-route", Q4_ROUTE_WGSL, &l_route),
+            moe_final: make("q4-moe-final", Q4_MOE_FINAL_WGSL, &l_moe_final),
+            l_moe_final,
+            route_ser: make("q4-route-ser", &ink_route_fused_wgsl(), &l_route),
             group_jobs: make("q4-group-jobs", INK_GROUP_JOBS_WGSL, &l_group_jobs),
             l_expand,
             l_hc_in,
@@ -320,6 +342,10 @@ pub(crate) struct Qwen4GpuDecoder {
     base: Pipes,
     ip: Q4Pipes,
     shared_gate_pipe: wgpu::ComputePipeline,
+    /// Decode routed-expert kernels by (gate kind, up kind or `None`, threads per row).
+    moe_pipes: HashMap<(tllm_gguf::GgmlType, Option<tllm_gguf::GgmlType>, u32), wgpu::ComputePipeline>,
+    l_moe1: wgpu::BindGroupLayout,
+    l_moe2: wgpu::BindGroupLayout,
     layers: Vec<LayerBufs>,
     head_hc: HcBuf,
     dummy: wgpu::Buffer,
@@ -334,6 +360,12 @@ pub(crate) struct Qwen4GpuDecoder {
     sampler: Option<GpuSampler>,
     sample_req: Option<SampleReq>,
     sample_out: Option<SampleCandidates>,
+    /// Bind groups of the recorded graph, reused across tokens (cleared whenever a buffer is (re)allocated).
+    bg_cache: std::cell::RefCell<BgCache>,
+    skip: std::cell::OnceCell<std::collections::HashSet<usize>>,
+    /// Submit the graph every this many layers (`TLLM_Q4_FLUSH`, `0` = one submit per graph).
+    flush_every: usize,
+    no_q8mv: bool,
 }
 
 fn rd_buf(device: &wgpu::Device, label: &str, floats: usize) -> wgpu::Buffer {
@@ -463,6 +495,54 @@ fn rope_tables(half: usize, n_rot: usize, base: f64, cap: usize) -> (Vec<f32>, V
     (c, s)
 }
 
+/// Threads per output row of the decode Q8_0 matvec: the smallest power of two (16..=256) that gives >= 256 workgroups,
+/// never more than one thread per 8 weights.
+fn q8_threads(n_in: usize, n_out: usize) -> usize {
+    let mut t = 16usize;
+    while t < 256 && (n_out * t).div_ceil(256) < 256 {
+        t *= 2;
+    }
+    t.min(((n_in / 32) * 4).max(16))
+}
+
+/// Threads per output row of the decode expert kernels (measured on an RTX A5000: few for the wide gate/up rows,
+/// eight for the 512-wide down rows).
+fn moe_threads(n_in: usize) -> u32 {
+    if n_in >= 2048 {
+        4
+    } else {
+        8
+    }
+}
+
+/// Page the host-side tables (n-gram PLE table, token embeddings) in from a background thread at load: their rows are
+/// gathered on the CPU every token, and a cold mmap page costs a disk read in the middle of decoding (run-to-run swings
+/// of 3x). `TLLM_Q4_PREFAULT=0` disables it.
+fn prefault_mmap_tensors(inner: &CpuGgufBackend) {
+    if std::env::var("TLLM_Q4_PREFAULT").is_ok_and(|v| v == "0") {
+        return;
+    }
+    let gguf = std::sync::Arc::clone(&inner.gguf);
+    let _ = std::thread::Builder::new().name("q4-prefault".into()).spawn(move || {
+        let t0 = std::time::Instant::now();
+        let mut total = 0usize;
+        let mut sink = 0u8;
+        for name in ["token_embd.weight", "per_layer_token_embd.weight"] {
+            let Ok(t) = gguf.tensor(name) else { continue };
+            let Ok(bytes) = gguf.tensor_bytes(t) else { continue };
+            gguf.prefetch(t, 0, bytes.len());
+            for chunk in bytes.chunks(64 << 20) {
+                for i in (0..chunk.len()).step_by(4096) {
+                    sink = sink.wrapping_add(chunk[i]);
+                }
+            }
+            total += bytes.len();
+        }
+        std::hint::black_box(sink);
+        tracing::info!(mb = total >> 20, secs = t0.elapsed().as_secs_f32(), "Qwen4 host tables prefaulted");
+    });
+}
+
 impl Qwen4GpuDecoder {
     /// Build the graph when every weight it needs is resident in VRAM (dense weights and all routed experts in
     /// single-chunk banks). Returns `None` (per-op path) otherwise.
@@ -473,6 +553,7 @@ impl Qwen4GpuDecoder {
             return None;
         }
         let desc = inner.q4_desc()?;
+        prefault_mmap_tensors(inner);
         let device = &accel.device;
         let n = desc.hidden;
         let hc = desc.hc;
@@ -751,11 +832,73 @@ impl Qwen4GpuDecoder {
                 cache: None,
             })
         };
+        let moe_layout = |two: bool| {
+            let n = if two { 5u32 } else { 4 };
+            let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..=n)
+                .map(|i| wgpu::BindGroupLayoutEntry {
+                    binding: i,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: if i == 0 {
+                            wgpu::BufferBindingType::Uniform
+                        } else {
+                            wgpu::BufferBindingType::Storage { read_only: i != n }
+                        },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                })
+                .collect();
+            device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("q4-moe"), entries: &entries })
+        };
+        let (l_moe1, l_moe2) = (moe_layout(false), moe_layout(true));
+        let mut moe_pipes = HashMap::new();
+        if std::env::var_os("TLLM_Q4_NO_MOE_DECODE").is_none() {
+            for l in &desc.layers {
+                let (Some(g), Some(u), Some(d)) = (
+                    accel.expert_banks.get(&l.moe.gate),
+                    accel.expert_banks.get(&l.moe.up),
+                    accel.expert_banks.get(&l.moe.down),
+                ) else {
+                    continue;
+                };
+                let kind = |b: &GpuExpertBank| QKind::from_ggml(b.ty, b.n_in).filter(|k| k.q4_moe_ok());
+                let (Some(kg), Some(ku), Some(kd)) = (kind(g), kind(u), kind(d)) else { continue };
+                for (a, b, bank, ka, kb) in [(g.ty, Some(u.ty), g, kg, Some(ku)), (d.ty, None, d, kd, None)] {
+                    let t = moe_threads(bank.n_in);
+                    moe_pipes.entry((a, b, t)).or_insert_with(|| {
+                        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some("q4-moe"),
+                            source: wgpu::ShaderSource::Wgsl(q4_moe_decode_wgsl(ka, kb, t).into()),
+                        });
+                        let lay = if kb.is_some() { &l_moe2 } else { &l_moe1 };
+                        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                            label: Some("q4-moe"),
+                            bind_group_layouts: &[lay],
+                            push_constant_ranges: &[],
+                        });
+                        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some("q4-moe"),
+                            layout: Some(&pl),
+                            module: &module,
+                            entry_point: Some("main"),
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
+                            cache: None,
+                        })
+                    });
+                }
+            }
+        }
         let (c0, s0) = rope_tables(half, desc.n_rot, desc.rope_base, 64);
         Some(Self {
+            moe_pipes,
+            l_moe1,
+            l_moe2,
             dims,
             base: Pipes::new(device),
-            ip: Q4Pipes::new(device),
+            ip: Q4Pipes::new(device, &accel.pipelines.layout_ro_ro_rw, &accel.pipelines.layout_ro3_rw),
             shared_gate_pipe,
             layers,
             head_hc,
@@ -772,6 +915,16 @@ impl Qwen4GpuDecoder {
                 .then(|| GpuSampler::new(device, desc.vocab_unpadded)),
             sample_req: None,
             sample_out: None,
+            bg_cache: std::cell::RefCell::new(HashMap::new()),
+            skip: std::cell::OnceCell::new(),
+            no_q8mv: std::env::var_os("TLLM_Q4_NO_Q8MV").is_some(),
+            flush_every: std::env::var("TLLM_Q4_FLUSH").ok().and_then(|v| v.parse::<usize>().ok()).map_or(8, |v| {
+                if v == 0 {
+                    usize::MAX
+                } else {
+                    v
+                }
+            }),
             desc,
         })
     }
@@ -800,6 +953,7 @@ impl Qwen4GpuDecoder {
     }
 
     pub(crate) fn free_seq(&mut self, seq: SeqId) {
+        self.bg_cache.get_mut().clear();
         self.seqs.remove(&seq);
     }
 
@@ -855,6 +1009,7 @@ impl Qwen4GpuDecoder {
         check_buf_limit(new_m * dm.hc * dm.n * 4, lim, "residual streams")?;
         check_buf_limit(new_m * d.n_used * dm.n * 4, lim, "moe down")?;
         self.s = Scratch::allocate(&accel.device, &self.desc, &self.dims, new_m, self.wave_cap);
+        self.bg_cache.get_mut().clear();
         Ok(())
     }
 
@@ -929,6 +1084,7 @@ impl Qwen4GpuDecoder {
             crate::profile::submit(&accel.queue, enc.finish());
         }
         entry.cap = new_cap;
+        self.bg_cache.get_mut().clear();
         // RoPE tables cover every position (and block start) up to the capacity.
         if self.rope_cap < new_cap {
             let (c, s) = rope_tables(dm.half, desc.n_rot, desc.rope_base, new_cap);
@@ -1199,6 +1355,19 @@ impl Qwen4GpuDecoder {
         self.base.names(&mut out);
         crate::gpu_decode::base_kernel_names(&accel.pipelines, &mut out);
         let ip = &self.ip;
+        for (k, p) in &self.moe_pipes {
+            let n = if k.1.is_some() { "q4/moe_gu" } else { "q4/moe_dn" };
+            out.insert(p as *const wgpu::ComputePipeline as usize, n.to_owned());
+        }
+        for p in &ip.q8mv {
+            out.insert(p as *const wgpu::ComputePipeline as usize, "q4/q8mv".to_owned());
+        }
+        for p in &ip.q8glu {
+            out.insert(p as *const wgpu::ComputePipeline as usize, "q4/q8glu".to_owned());
+        }
+        for p in &ip.q8mv_act {
+            out.insert(p as *const wgpu::ComputePipeline as usize, "q4/q8mv_act".to_owned());
+        }
         for (p, n) in [
             (&ip.expand, "q4/expand"),
             (&ip.hc_in, "q4/hc_in"),
@@ -1215,6 +1384,8 @@ impl Qwen4GpuDecoder {
             (&ip.select, "q4/select"),
             (&ip.attn, "q4/attn"),
             (&ip.route, "q4/route"),
+            (&ip.route_ser, "q4/route_ser"),
+            (&ip.moe_final, "q4/moe_final"),
             (&ip.group_jobs, "q4/group_jobs"),
             (&self.shared_gate_pipe, "q4/shared_gate"),
         ] {
@@ -1237,23 +1408,28 @@ impl Qwen4GpuDecoder {
         let pass = enc
             .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("q4_graph"), timestamp_writes: None })
             .forget_lifetime();
-        let mut r = Rec {
-            device: &accel.device,
-            queue: &accel.queue,
-            params: &self.params,
-            pass: Some(pass),
-            slot: slot_start,
-            max_wg: accel.pipelines.max_workgroups_per_dim,
-            enc: None,
-            timer: None,
-        };
+        let skip = self.skip.get_or_init(|| skip_set(&self.kernel_names(accel)));
+        let mut cache = self.bg_cache.borrow_mut();
+        let mut r = Q4Rec::new(
+            &accel.device,
+            &accel.queue,
+            &self.params,
+            pass,
+            slot_start,
+            accel.pipelines.max_workgroups_per_dim,
+            &mut cache,
+            skip,
+        );
+        // The recorder owns the encoder while the graph is recorded: kernel profiling opens one pass per dispatch,
+        // and the graph submits itself in segments (see `Gb::flush`) so the GPU starts before the host is done.
+        let fresh = accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("q4_idle") });
+        r.enc = Some(std::mem::replace(enc, fresh));
         if let Some(t) = timer.take() {
-            let fresh = accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("q4_idle") });
-            r.enc = Some(std::mem::replace(enc, fresh));
             r.timer = Some(t);
         }
-        let mut gb = Gb { d: self, accel, r, m: a.m, pos0: a.pos0 };
+        let mut gb = Gb { d: self, accel, r, inj_li: None, m: a.m, pos0: a.pos0 };
         let run = gb.run(gs, a);
+        gb.r.write_params();
         let slot = gb.r.slot;
         gb.r.pass = None;
         let back = gb.r.enc.take();
@@ -1279,7 +1455,9 @@ struct GraphArgs {
 struct Gb<'a, 'r> {
     d: &'a Qwen4GpuDecoder,
     accel: &'a WgpuAccel,
-    r: Rec<'r>,
+    r: Q4Rec<'r>,
+    /// Where the previous hyper-connection's inject values live: `Some((row stride, offset))` in `li`, else `inj`.
+    inj_li: Option<(usize, usize)>,
     m: usize,
     pos0: usize,
 }
@@ -1304,6 +1482,15 @@ impl<'a, 'r> Gb<'a, 'r> {
         let max_wg = self.r.max_wg;
         let gw = self.accel.weights.get(&w.name).context("resident weight missing")?;
         let (n_in, n_out) = (w.n_in, w.n_out);
+        if std::env::var_os("TLLM_Q4_SHAPES").is_some() && rows == 1 {
+            static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let k = format!("{:?} n_in={n_in} n_out={n_out} {}", gw.ty, w.name.rsplit('.').next().unwrap_or(""));
+            let mut g = SEEN.lock().unwrap();
+            if !g.contains(&k) {
+                eprintln!("[q4 shape] {k}  ({})", w.name);
+                g.push(k);
+            }
+        }
         if rows >= crate::shaders::GEMM_MIN_ROWS {
             if let Some(gemm) = pl.gemm_pipeline(gw.ty, n_in) {
                 let n_tiles = (n_out as u32).div_ceil(pl.gemm_bn(gw.ty));
@@ -1325,6 +1512,9 @@ impl<'a, 'r> Gb<'a, 'r> {
                 );
             }
         }
+        if rows == 1 && self.q8mv_ok(gw.ty, n_in) {
+            return self.q8mv(w, x, out, None);
+        }
         let (pipe, rpw) = pl.matvec_pipeline_for(gw.ty, n_in).context("no matvec kernel")?;
         let (gx, gy) = pl.matvec_groups_for(gw.ty, n_out, n_in);
         let prm = MatvecParams {
@@ -1341,6 +1531,32 @@ impl<'a, 'r> Gb<'a, 'r> {
             bytemuck::bytes_of(&prm),
             (gx, gy, (rows as u32).div_ceil(rpw)),
         )
+    }
+
+    fn q8mv_ok(&self, ty: tllm_gguf::GgmlType, n_in: usize) -> bool {
+        ty == tllm_gguf::GgmlType::Q8_0 && n_in.is_multiple_of(64) && !self.d.no_q8mv
+    }
+
+    /// Decode Q8_0 matvec (see `q4_q8_matvec_wgsl`); `act = Some(inv_hc bits)` applies `silu(x * inv_hc)` to the input.
+    fn q8mv(&mut self, w: &InkWRef, x: &wgpu::Buffer, out: &wgpu::Buffer, act: Option<u32>) -> Result<()> {
+        let pl = &self.accel.pipelines;
+        let max_wg = self.r.max_wg;
+        let gw = self.accel.weights.get(&w.name).context("resident weight missing")?;
+        let (n_in, n_out) = (w.n_in, w.n_out);
+        // Threads per row: the smallest power of two (16..=256) that gives >= 256 workgroups, never more than
+        // one thread per 8 weights.
+        let t = q8_threads(n_in, n_out);
+        let ix = (t.trailing_zeros() - 4) as usize;
+        let pipe = if act.is_some() { &self.d.ip.q8mv_act[ix] } else { &self.d.ip.q8mv[ix] };
+        let (gx, gy) = tiled_workgroups((n_out as u32).div_ceil(256 / t as u32), max_wg);
+        let prm = MatvecParams {
+            n_in: n_in as u32,
+            n_out: n_out as u32,
+            n_rows: act.unwrap_or(1),
+            out_tile_x: gx,
+            w_off: gw.chunks[0].buf.w_off(),
+        };
+        self.r.dispatch(pipe, &pl.layout_ro_ro_rw, &[x, &gw.chunks[0].buf, out], bytemuck::bytes_of(&prm), (gx, gy, 1))
     }
 
     fn lm_head(&mut self, x: &wgpu::Buffer, out: &wgpu::Buffer) -> Result<()> {
@@ -1440,16 +1656,26 @@ impl<'a, 'r> Gb<'a, 'r> {
         let inv_hc = (1.0f32 / hcn as f32).to_bits();
         let eps = d.desc.eps.to_bits();
         let blk = pending.unwrap_or(&s.blk);
-        let prm = [n as u32, hcn as u32, eps, u32::from(pending.is_some()), row0 as u32, rows as u32, 0, 0];
+        let (inj_buf, ist, ioff, isc) = Self::inj_src(d, self.inj_li);
+        let prm = [n as u32, hcn as u32, eps, u32::from(pending.is_some()), row0 as u32, rows as u32, ist, ioff, isc];
         self.r.dispatch(
             &d.ip.hc_in,
             &d.ip.l_hc_in,
-            &[&s.res, &norm.norm, blk, &s.inj, &s.xn],
+            &[&s.res, &norm.norm, blk, inj_buf, &s.xn],
             bytemuck::bytes_of(&prm),
             ((rows * hcn) as u32, 1, 1),
         )?;
         self.matmul(&hc.down, &s.xn, &s.li, rows)?;
         let ni = hc.n_inject;
+        let up_ty = self.accel.weights.get(&hc.up.name).map(|g| g.ty);
+        if rows == 1 && up_ty.is_some_and(|ty| self.q8mv_ok(ty, hc.up.n_in)) && hc.up.n_in == hc.lr {
+            // Decode: skip the activation pass. The up matvec applies silu(li * inv_hc) to its input and the next
+            // hyper-connection input stage reads the inject values straight from `li`.
+            self.inj_li = Some((hc.lr + ni, hc.lr));
+            self.q8mv(&hc.up, &s.li, &s.gate, Some(inv_hc))?;
+            return self.hc_mix_tail(rows);
+        }
+        self.inj_li = None;
         let len = rows * (hc.lr + ni);
         let g = self.r.elem_groups(len);
         let prm = [rows as u32, hc.lr as u32, ni as u32, inv_hc, g.0, 0, 0, 0];
@@ -1461,6 +1687,23 @@ impl<'a, 'r> Gb<'a, 'r> {
             (g.0, g.1, 1),
         )?;
         self.matmul(&hc.up, &s.lo, &s.gate, rows)?;
+        self.hc_mix_tail(rows)
+    }
+
+    /// `(buffer, row stride, offset, scale bits)` of the previous hyper-connection's inject values.
+    fn inj_src(d: &'a Qwen4GpuDecoder, inj_li: Option<(usize, usize)>) -> (&'a wgpu::Buffer, u32, u32, u32) {
+        let s = &d.s;
+        match inj_li {
+            Some((stride, off)) => (&s.li, stride as u32, off as u32, (1.0f32 / d.dims.hc as f32).to_bits()),
+            None => (&s.inj, d.dims.hc as u32, 0, 1.0f32.to_bits()),
+        }
+    }
+
+    fn hc_mix_tail(&mut self, rows: usize) -> Result<()> {
+        let d = self.d;
+        let s = &d.s;
+        let (n, hcn) = (d.dims.n, d.dims.hc);
+        let inv_hc = (1.0f32 / hcn as f32).to_bits();
         let g = self.r.elem_groups(rows * n);
         let prm = [rows as u32, n as u32, hcn as u32, inv_hc, g.0, 0, 0, 0];
         self.r.dispatch(
@@ -1470,6 +1713,24 @@ impl<'a, 'r> Gb<'a, 'r> {
             bytemuck::bytes_of(&prm),
             (g.0, g.1, 1),
         )
+    }
+
+    /// Submit what has been recorded so far and continue in a fresh pass. Overlaps host recording with GPU
+    /// execution (a 40-layer decode graph costs ~8 ms to record). A no-op while kernels are profiled.
+    fn flush(&mut self) {
+        if self.r.timer.is_some() || self.d.flush_every == usize::MAX {
+            return;
+        }
+        self.r.write_params();
+        let Some(enc) = self.r.enc.as_mut() else { return };
+        self.r.pass = None;
+        let fresh = self.accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("q4_seg") });
+        let done = std::mem::replace(enc, fresh);
+        crate::profile::submit(&self.accel.queue, done.finish());
+        self.r.pass = Some(
+            enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("q4_graph"), timestamp_writes: None })
+                .forget_lifetime(),
+        );
     }
 
     fn run(&mut self, gs: &GpuSeq, a: &GraphArgs) -> Result<()> {
@@ -1522,6 +1783,9 @@ impl<'a, 'r> Gb<'a, 'r> {
             self.hc_mix(&l.ffn_hc, &lb.ffn_hc, Some(&s.blk), 0, m)?;
             self.moe(il, lb)?;
             pending = Some(&s.moe_out);
+            if il + 1 < desc.layers.len() && (il == 1 || (il + 1) % d.flush_every == 0) {
+                self.flush();
+            }
         }
 
         if let Some(row) = a.logits_row {
@@ -1544,11 +1808,12 @@ impl<'a, 'r> Gb<'a, 'r> {
         let s = &d.s;
         let dm = &d.dims;
         let m = self.m;
-        let prm = [dm.n as u32, dm.hc as u32, d.desc.eps.to_bits(), 1, 0, m as u32, 0, 0];
+        let (inj_buf, ist, ioff, isc) = Self::inj_src(d, self.inj_li);
+        let prm = [dm.n as u32, dm.hc as u32, d.desc.eps.to_bits(), 1, 0, m as u32, ist, ioff, isc];
         self.r.dispatch(
             &d.ip.hc_in,
             &d.ip.l_hc_in,
-            &[&s.res, &norm.norm, blk, &s.inj, &s.xn],
+            &[&s.res, &norm.norm, blk, inj_buf, &s.xn],
             bytemuck::bytes_of(&prm),
             ((m * dm.hc) as u32, 1, 1),
         )
@@ -1792,8 +2057,9 @@ impl<'a, 'r> Gb<'a, 'r> {
             weights_scale: desc.weights_scale,
             _p: (il * top_k) as u32,
         };
+        let route = if desc.n_experts <= 256 && top_k <= 16 { &d.ip.route } else { &d.ip.route_ser };
         self.r.dispatch(
-            &d.ip.route,
+            route,
             &d.ip.l_route,
             &[&s.moe_logits, &d.dummy, &s.moe_route, &s.moe_jobs, &s.moe_jobs_dn, &s.route_hist],
             bytemuck::bytes_of(&prm),
@@ -1802,10 +2068,20 @@ impl<'a, 'r> Gb<'a, 'r> {
         let gate = &accel.expert_banks[&l.gate];
         let up = &accel.expert_banks[&l.up];
         let down = &accel.expert_banks[&l.down];
-        // Prefill batches take the expert-sorted tiled GEMM (`tile_gemm`) when the bank types have a kernel.
+        // Prefill batches take the expert-sorted tiled GEMM (`tile_gemm`) when the bank types have a kernel;
+        // single-token decode takes the fused gate+up+SiLU / down kernels.
         let tiled = grouped
             && std::env::var_os("TLLM_WGPU_NO_MOE_TILE").is_none()
             && crate::tile_gemm::tiled_usable(&accel.pipelines.moe, &[gate, up, down], m, n_slots, desc.n_experts);
+        let fused = if m == 1 {
+            d.moe_pipes.get(&(gate.ty, Some(up.ty), moe_threads(gate.n_in))).zip(d.moe_pipes.get(&(
+                down.ty,
+                None,
+                moe_threads(down.n_in),
+            )))
+        } else {
+            None
+        };
         if tiled {
             let moe = &accel.pipelines.moe;
             let l3 = &accel.pipelines.layout_ro3_rw;
@@ -1815,6 +2091,43 @@ impl<'a, 'r> Gb<'a, 'r> {
             self.r.tiled_mul_mat_id(moe, l3, up, &s.mixed, jobs, &s.moe_u, args, top_k, n_slots, ne, 0)?;
             self.silu_mul(&s.moe_g, &s.moe_u, &s.moe_mid, n_slots * l.n_ff)?;
             self.r.tiled_mul_mat_id(moe, l3, down, &s.moe_mid, jobs, &s.moe_fd, args, 1, n_slots, ne, 16)?;
+        } else if let Some((p_gu, p_dn)) = fused {
+            let t_gu = moe_threads(gate.n_in);
+            let prm = [
+                gate.n_in as u32,
+                gate.n_out as u32,
+                n_slots as u32,
+                0,
+                gate.exp_stride_bytes as u32,
+                gate.chunks[0].w_off(),
+                up.chunks[0].w_off(),
+                up.exp_stride_bytes as u32,
+            ];
+            self.r.dispatch(
+                p_gu,
+                &d.l_moe2,
+                &[&s.mixed, &gate.chunks[0], &up.chunks[0], &s.moe_jobs, &s.moe_mid],
+                bytemuck::bytes_of(&prm),
+                ((gate.n_out as u32).div_ceil(256 / t_gu), 1, n_slots as u32),
+            )?;
+            let t_dn = moe_threads(down.n_in);
+            let prm = [
+                down.n_in as u32,
+                down.n_out as u32,
+                n_slots as u32,
+                0,
+                down.exp_stride_bytes as u32,
+                down.chunks[0].w_off(),
+                0,
+                0,
+            ];
+            self.r.dispatch(
+                p_dn,
+                &d.l_moe1,
+                &[&s.moe_mid, &down.chunks[0], &s.moe_jobs_dn, &s.moe_fd],
+                bytemuck::bytes_of(&prm),
+                ((down.n_out as u32).div_ceil(256 / t_dn), 1, n_slots as u32),
+            )?;
         } else {
             if grouped {
                 let pl = &accel.pipelines;
@@ -1840,7 +2153,7 @@ impl<'a, 'r> Gb<'a, 'r> {
             self.silu_mul(&s.moe_g, &s.moe_u, &s.moe_mid, n_slots * l.n_ff)?;
             self.mul_mat_id(down, &s.moe_mid, &s.moe_jobs_dn, &s.moe_fd, n_slots, grouped.then_some(16))?;
         }
-        {
+        if l.shared.is_none() {
             let pl = &accel.pipelines;
             let g = self.r.elem_groups(m * n);
             let prm = MoeCombineParams { n_tokens: m as u32, hidden: n as u32, top_k: top_k as u32, wg_x: g.0 };
@@ -1853,16 +2166,38 @@ impl<'a, 'r> Gb<'a, 'r> {
             )?;
         }
         if let Some((sg, su, sd, _)) = &l.shared {
-            self.matmul(sg, &s.mixed, &s.sh_g, m)?;
-            self.matmul(su, &s.mixed, &s.sh_u, m)?;
-            self.silu_mul(&s.sh_g, &s.sh_u, &s.sh_mid, m * sg.n_out)?;
+            let glu = (|| {
+                let a = accel.weights.get(&sg.name)?;
+                let b = accel.weights.get(&su.name)?;
+                (m == 1
+                    && self.q8mv_ok(a.ty, sg.n_in)
+                    && self.q8mv_ok(b.ty, su.n_in)
+                    && (sg.n_in, sg.n_out) == (su.n_in, su.n_out))
+                    .then_some((a, b))
+            })();
+            if let Some((a, b)) = glu {
+                let t = q8_threads(sg.n_in, sg.n_out);
+                let (gx, gy) = tiled_workgroups((sg.n_out as u32).div_ceil(256 / t as u32), self.r.max_wg);
+                let prm = [sg.n_in as u32, sg.n_out as u32, 1, gx, a.chunks[0].buf.w_off(), b.chunks[0].buf.w_off()];
+                self.r.dispatch(
+                    &d.ip.q8glu[(t.trailing_zeros() - 4) as usize],
+                    &accel.pipelines.layout_ro3_rw,
+                    &[&s.mixed, &a.chunks[0].buf, &b.chunks[0].buf, &s.sh_mid],
+                    bytemuck::bytes_of(&prm),
+                    (gx, gy, 1),
+                )?;
+            } else {
+                self.matmul(sg, &s.mixed, &s.sh_g, m)?;
+                self.matmul(su, &s.mixed, &s.sh_u, m)?;
+                self.silu_mul(&s.sh_g, &s.sh_u, &s.sh_mid, m * sg.n_out)?;
+            }
             self.matmul(sd, &s.sh_mid, &s.sh_out, m)?;
             let gw = lb.shared_gate.as_ref().context("missing shared-expert gate")?;
-            let prm = [n as u32, 0u32, 0u32, 0u32];
+            let prm = [n as u32, top_k as u32, 0u32, 0u32];
             self.r.dispatch(
-                &d.shared_gate_pipe,
-                &accel.pipelines.layout_ro3_rw,
-                &[&s.mixed, gw, &s.sh_out, &s.moe_out],
+                &d.ip.moe_final,
+                &d.ip.l_moe_final,
+                &[&s.mixed, gw, &s.sh_out, &s.moe_fd, &s.moe_route, &s.moe_out],
                 bytemuck::bytes_of(&prm),
                 (m as u32, 1, 1),
             )?;

@@ -30,6 +30,7 @@ use crate::expert_arena::{
     PRED_ROWS,
 };
 use crate::expert_predict::MAX_LEAD;
+use crate::tile_gemm::TileRec;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 
