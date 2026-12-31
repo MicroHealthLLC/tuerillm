@@ -75,9 +75,12 @@ impl Mimo2Config {
         .context("missing attention.head_count")? as usize;
         let per_layer = |key: &str, default: Option<u64>| -> Result<Vec<usize>> {
             match g.arch_key(key) {
-                Some(Value::Array(a)) => {
-                    Ok(a.iter().map(|v| v.as_u64().unwrap_or(0) as usize).chain(std::iter::repeat(0)).take(block_count).collect())
-                }
+                Some(Value::Array(a)) => Ok(a
+                    .iter()
+                    .map(|v| v.as_u64().unwrap_or(0) as usize)
+                    .chain(std::iter::repeat(0))
+                    .take(block_count)
+                    .collect()),
                 Some(v) => Ok(vec![v.as_u64().unwrap_or(0) as usize; block_count]),
                 None => match default {
                     Some(d) => Ok(vec![d as usize; block_count]),

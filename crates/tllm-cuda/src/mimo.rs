@@ -13,9 +13,7 @@
 use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
-use cudarc::driver::{
-    sys as cu, CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
-};
+use cudarc::driver::{sys as cu, CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::Ptx;
 use tllm_core::engine::{Backend, BackendInfo, ForwardItem, StepLogits};
 use tllm_core::gpu::ComputeCap;
@@ -41,8 +39,6 @@ struct MimoKernels {
     prep: CudaFunction,
     attn: CudaFunction,
     route: CudaFunction,
-    gather: CudaFunction,
-    scatter: CudaFunction,
     scale_add: CudaFunction,
     moe_upq: CudaFunction,
     moe_down: CudaFunction,
@@ -58,15 +54,15 @@ impl MimoKernels {
         let module = s.context().load_module(Ptx::from_src(src)).context("JIT-load MiMo PTX")?;
         let f = |n: &str| {
             module.load_function(n).with_context(|| {
-                format!("kernel `{n}` missing from the embedded PTX: regenerate it with `crates/tllm-kernels/build-ptx.sh`")
+                format!(
+                    "kernel `{n}` missing from the embedded PTX: regenerate it with `crates/tllm-kernels/build-ptx.sh`"
+                )
             })
         };
         Ok(Self {
             prep: f("mimo_prep_f32")?,
             attn: f("mimo_attn_f32")?,
             route: f("mimo_route_f32")?,
-            gather: f("mimo_gather_rows_f32")?,
-            scatter: f("mimo_scatter_add_f32")?,
             scale_add: f("mimo_scale_add_f32")?,
             moe_upq: f("q4_moe_upq_f32")?,
             moe_down: f("q4_moe_down_q_f32")?,
@@ -104,7 +100,7 @@ impl HostRegistry {
     fn register(&mut self, bytes: &[u8]) -> Result<()> {
         let page = 4096usize;
         let start = bytes.as_ptr() as usize;
-        ensure!(start % page == 0, "mmap base is not page aligned");
+        ensure!(start.is_multiple_of(page), "mmap base is not page aligned");
         let mut off = 0usize;
         while off < bytes.len() {
             let len = Self::CHUNK.min(bytes.len() - off);
@@ -116,7 +112,9 @@ impl HostRegistry {
                 cu::cuMemHostRegister_v2(
                     p,
                     rlen,
-                    cu::CU_MEMHOSTREGISTER_DEVICEMAP | cu::CU_MEMHOSTREGISTER_PORTABLE | cu::CU_MEMHOSTREGISTER_READ_ONLY,
+                    cu::CU_MEMHOSTREGISTER_DEVICEMAP
+                        | cu::CU_MEMHOSTREGISTER_PORTABLE
+                        | cu::CU_MEMHOSTREGISTER_READ_ONLY,
                 )
             };
             if r == cu::CUresult::CUDA_SUCCESS {
@@ -127,7 +125,9 @@ impl HostRegistry {
                 let mut q: *mut std::ffi::c_void = std::ptr::null_mut();
                 // SAFETY: plain pinned allocation; freed in `Drop`.
                 // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host allocation for the routed experts
-                let r2 = unsafe { cu::cuMemHostAlloc(&mut q, alen, cu::CU_MEMHOSTALLOC_DEVICEMAP | cu::CU_MEMHOSTALLOC_PORTABLE) };
+                let r2 = unsafe {
+                    cu::cuMemHostAlloc(&mut q, alen, cu::CU_MEMHOSTALLOC_DEVICEMAP | cu::CU_MEMHOSTALLOC_PORTABLE)
+                };
                 if r2 != cu::CUresult::CUDA_SUCCESS {
                     bail!("cuMemHostRegister({len} bytes at +{off}) failed: {r:?}; cuMemHostAlloc fallback failed: {r2:?}");
                 }
@@ -143,7 +143,11 @@ impl HostRegistry {
     /// Device address of mmap address `p`.
     fn dev_ptr(&self, p: *const u8) -> Result<u64> {
         let a = p as usize;
-        let c = self.chunks.iter().find(|c| a >= c.src && a < c.src + c.len).context("pointer outside registered host memory")?;
+        let c = self
+            .chunks
+            .iter()
+            .find(|c| a >= c.src && a < c.src + c.len)
+            .context("pointer outside registered host memory")?;
         let host = c.pinned.unwrap_or(c.src);
         let mut d: cu::CUdeviceptr = 0;
         // SAFETY: `host` is a registered/pinned host pointer.
@@ -251,7 +255,6 @@ impl MimoBackend {
         let g = Arc::new(Gguf::open(&path)?);
         ensure!(g.architecture() == Some("mimo2"), "not a mimo2 GGUF");
         let t0 = std::time::Instant::now();
-
 
         let h = cfg.hidden;
         let token_embd = QuantWeight::load_2d(&g, &s, "token_embd.weight", IsqMode::None)?;
@@ -367,8 +370,9 @@ impl MimoBackend {
         let per_block: usize = (0..cfg.n_layers).map(|il| bs * (cfg.k_dim(il) + cfg.v_dim(il)) * bpe).sum();
         let (free, _) = ctx.mem_get_info().context("mem_get_info")?;
         let reserve = 768usize << 20;
-        let cap_free = (free as usize).saturating_sub(reserve);
-        let budget = if opts.kv_bytes_budget > 0 { (opts.kv_bytes_budget as usize).min(cap_free) } else { cap_free / 2 };
+        let cap_free = free.saturating_sub(reserve);
+        let budget =
+            if opts.kv_bytes_budget > 0 { (opts.kv_bytes_budget as usize).min(cap_free) } else { cap_free / 2 };
         let want_blocks = (opts.max_context / bs + 1).max(64);
         let num_blocks = (budget / per_block.max(1)).clamp(64, want_blocks.max(64) * 16).min(1 << 20);
         let mut k_pools = Vec::with_capacity(cfg.n_layers);
@@ -444,11 +448,16 @@ impl MimoBackend {
         let tab_dev = s.clone_htod(tables)?;
         let (cg, sg) = self.rope_tables(pos, self.cfg.rope_base);
         let (cs, ss) = self.rope_tables(pos, self.cfg.rope_base_swa);
-        let (cos_g, sin_g, cos_s, sin_s) = (s.clone_htod(&cg)?, s.clone_htod(&sg)?, s.clone_htod(&cs)?, s.clone_htod(&ss)?);
+        let (cos_g, sin_g, cos_s, sin_s) =
+            (s.clone_htod(&cg)?, s.clone_htod(&sg)?, s.clone_htod(&cs)?, s.clone_htod(&ss)?);
 
         self.token_embd.gather(&self.k, &mut self.sc.x, &ids_dev, mu)?;
-        let (nq, hdk, hdv, rope) =
-            (self.cfg.n_q_heads as u32, self.cfg.head_dim_k as u32, self.cfg.head_dim_v as u32, self.cfg.rope_dim as u32);
+        let (nq, hdk, hdv, rope) = (
+            self.cfg.n_q_heads as u32,
+            self.cfg.head_dim_k as u32,
+            self.cfg.head_dim_v as u32,
+            self.cfg.rope_dim as u32,
+        );
         let scale = self.cfg.attn_scale();
         let dt = self.kv_dtype.code();
         let (bs, mb) = (self.block_size as u32, max_blocks as u32);
@@ -502,12 +511,25 @@ impl MimoBackend {
                 }
                 Ffn::Moe { experts: None, .. } => bail!("MiMo experts not initialised"),
                 Ffn::Moe { router, bias, experts: Some(experts) } => {
-                    let (ne, tk, nff) = (self.cfg.n_experts as u32, self.cfg.n_experts_used as u32, self.cfg.n_ff_exp[il] as u32);
+                    let (ne, tk, nff) =
+                        (self.cfg.n_experts as u32, self.cfg.n_experts_used as u32, self.cfg.n_ff_exp[il] as u32);
                     router.matmul(&self.k, &mut sc.r_logits, &sc.normed, None, mu)?;
                     {
-                        let (sig, norm, ws) = (self.cfg.moe_sigmoid as u32, self.cfg.moe_norm_weights as u32, self.cfg.expert_weights_scale);
+                        let (sig, norm, ws) = (
+                            self.cfg.moe_sigmoid as u32,
+                            self.cfg.moe_norm_weights as u32,
+                            self.cfg.expert_weights_scale,
+                        );
                         let mut lb = s.launch_builder(&self.mk.route);
-                        lb.arg(&mut sc.ids).arg(&mut sc.wts).arg(&sc.r_logits).arg(bias).arg(&ne).arg(&tk).arg(&sig).arg(&norm).arg(&ws);
+                        lb.arg(&mut sc.ids)
+                            .arg(&mut sc.wts)
+                            .arg(&sc.r_logits)
+                            .arg(bias)
+                            .arg(&ne)
+                            .arg(&tk)
+                            .arg(&sig)
+                            .arg(&norm)
+                            .arg(&ws);
                         // SAFETY: as above.
                         unsafe { lb.launch(cfg1((mu, 1), 256)) }?;
                     }
@@ -515,7 +537,13 @@ impl MimoBackend {
                     {
                         let mut lb = s.launch_builder(&self.mk.moe_upq);
                         lb.arg(&mut sc.mid).arg(&mut sc.ma).arg(&sc.xa).arg(&sc.normed).arg(&sc.ids);
-                        lb.arg(&experts.gate).arg(&experts.up).arg(&hu).arg(&nff).arg(&tk).arg(&experts.tyg).arg(&experts.tyu);
+                        lb.arg(&experts.gate)
+                            .arg(&experts.up)
+                            .arg(&hu)
+                            .arg(&nff)
+                            .arg(&tk)
+                            .arg(&experts.tyg)
+                            .arg(&experts.tyu);
                         // SAFETY: pointer tables hold `n_experts` valid device-visible addresses.
                         unsafe { lb.launch(cfg1((nff / 32, mu * tk), 512)) }?;
                     }
@@ -574,7 +602,8 @@ impl MimoBackend {
                 batch_items.push(ii);
                 for j in 0..n {
                     let p = it.start_pos + cursor[ii] + j;
-                    let blk = *it.block_table.get(p / bs).with_context(|| format!("block table too short for pos {p}"))?;
+                    let blk =
+                        *it.block_table.get(p / bs).with_context(|| format!("block table too short for pos {p}"))?;
                     tokens.push(it.tokens[cursor[ii] + j]);
                     pos.push(p as u32);
                     slots.push(blk * bs as u32 + (p % bs) as u32);
@@ -602,7 +631,8 @@ impl MimoBackend {
                 let rows: Vec<usize> = last_rows.iter().map(|r| r.1).collect();
                 let v = self.cfg.vocab;
                 let mut logits = self.head(&rows)?;
-                let want_greedy: Vec<bool> = last_rows.iter().map(|r| greedy.get(r.0).copied().unwrap_or(false)).collect();
+                let want_greedy: Vec<bool> =
+                    last_rows.iter().map(|r| greedy.get(r.0).copied().unwrap_or(false)).collect();
                 let mut am = self.s.alloc_zeros::<u32>(rows.len())?;
                 self.k.argmax_rows(&mut am, &logits, rows.len() as u32, v as u32)?;
                 let amh = self.s.clone_dtoh(&am)?;
