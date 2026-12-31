@@ -17,7 +17,8 @@ fn main() -> anyhow::Result<()> {
     let mut be = WgpuBackend::load(&path, budget, None)?;
     eprintln!("resident graph {}; gemma4 graph {}", be.resident_decode_active(), be.gemma4_decode_active());
     let tok = tllm_core::tokenizer::Tokenizer::from_gguf(&tllm_gguf::Gguf::open(&path)?)?;
-    let ids = tok.encode(&prompt, true, true)?;
+    // BOS only when the GGUF asks for it (Qwen has none; forcing one derails greedy output vs llama.cpp).
+    let ids = tok.encode_prompt(&prompt, true)?;
     println!("PROMPT {ids:?}");
     let item = |tokens: Vec<u32>, start_pos: usize| ForwardItem {
         seq: 1,

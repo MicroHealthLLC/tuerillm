@@ -49,7 +49,7 @@ fn main() -> anyhow::Result<()> {
             list.split(',')
                 .filter_map(|p| {
                     let text = std::fs::read_to_string(p).ok()?;
-                    let ids = tok.as_ref()?.encode(&text, true, true).ok().filter(|v| v.len() > 16)?;
+                    let ids = tok.as_ref()?.encode_prompt(&text, true).ok().filter(|v| v.len() > 16)?;
                     Some((p.rsplit('/').next().unwrap_or(p).to_owned(), ids))
                 })
                 .collect()
