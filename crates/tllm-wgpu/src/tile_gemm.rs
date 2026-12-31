@@ -78,10 +78,10 @@ pub(crate) fn dense_cfg() -> TileCfg {
 /// Per-type dequant routine: WGSL helpers, the WGSL expression of one weight row's byte size, whether the expert
 /// carries a trailing F32 scale, and the weights' block width in elements.
 pub(crate) struct DqSpec {
-    helpers: String,
-    row_bytes: String,
+    pub(crate) helpers: String,
+    pub(crate) row_bytes: String,
     /// Body of `fn dq8(row_b, k0, lane) -> array<f32, 8>` (has `row_b`, `row_w`, `k0`, `lane`, and `var t`).
-    body: String,
+    pub(crate) body: String,
     expert_scale: bool,
     /// `n_in` must be a multiple of this (it is always also a multiple of `BK`).
     k_align: usize,

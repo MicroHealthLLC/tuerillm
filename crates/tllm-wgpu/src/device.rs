@@ -414,6 +414,31 @@ fn adapter_to_info(index: usize, adapter: &wgpu::Adapter) -> WgpuAdapterInfo {
     }
 }
 
+/// True when `adapter` exposes cooperative matrices with the 16x16x16 f16-in / f32-accumulate configuration (NVIDIA
+/// tensor cores via `VK_KHR_cooperative_matrix`; Apple simdgroup matrices are 8x8 and not used yet).
+pub(crate) fn coopmat_adapter_supported(adapter: &wgpu::Adapter) -> bool {
+    let f = adapter.features();
+    if !f.contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX) || !f.contains(wgpu::Features::SHADER_F16) {
+        return false;
+    }
+    adapter.cooperative_matrix_properties().iter().any(|p| {
+        p.m_size == 16
+            && p.n_size == 16
+            && p.k_size == 16
+            && p.ab_type == wgpu::CooperativeScalarType::F16
+            && p.cr_type == wgpu::CooperativeScalarType::F32
+            && !p.saturating_accumulation
+    })
+}
+
+/// True when `device` was opened with cooperative-matrix + f16 support (see [`open_device`]).
+pub(crate) fn coopmat_enabled(device: &wgpu::Device) -> bool {
+    let f = device.features();
+    f.contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX)
+        && f.contains(wgpu::Features::SHADER_F16)
+        && f.contains(wgpu::Features::SUBGROUP)
+}
+
 fn new_instance() -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = hardware_backends();
@@ -562,7 +587,17 @@ pub fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterInfo, wg
         }
     }
 
-    let experimental = wgpu::ExperimentalFeatures::disabled();
+    // Tensor-core GEMM (`coop_gemm`): needs cooperative matrices with f16 inputs (16x16x16) plus f16 shared memory.
+    let mut experimental = wgpu::ExperimentalFeatures::disabled();
+    if required_features.contains(wgpu::Features::SUBGROUP)
+        && coopmat_adapter_supported(&adapter)
+        && !std::env::var_os("TLLM_WGPU_NO_COOPMAT").is_some_and(|v| v != "0")
+    {
+        required_features |= wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX | wgpu::Features::SHADER_F16;
+        // SAFETY: opting in to wgpu's experimental cooperative-matrix path; the kernels using it are parity-tested
+        // against CPU dequant matmul and fall back to the FMA tile GEMM when the feature is absent.
+        experimental = unsafe { wgpu::ExperimentalFeatures::enabled() };
+    }
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("tllm-wgpu-compute"),
         required_features,

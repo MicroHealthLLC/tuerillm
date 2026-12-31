@@ -4322,7 +4322,11 @@ impl WgpuComputePipelines {
         let idx = crate::moe_shaders::TILED_TYPES.iter().position(|t| *t == ty)?;
         Some(self.dense_tiled[idx].get_or_init(|| {
             let label = format!("gemm_tile_{ty:?}");
-            let wgsl = crate::tile_gemm::dense_tile_gemm_wgsl(ty, crate::tile_gemm::dense_cfg()).expect("dense kernel");
+            let coop =
+                crate::device::coopmat_enabled(&self.device).then(|| crate::coop_gemm::coop_gemm_wgsl(ty)).flatten();
+            let wgsl = coop.unwrap_or_else(|| {
+                crate::tile_gemm::dense_tile_gemm_wgsl(ty, crate::tile_gemm::dense_cfg()).expect("dense kernel")
+            });
             let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(&label),
                 source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(&label, &wgsl).into_owned().into()),
