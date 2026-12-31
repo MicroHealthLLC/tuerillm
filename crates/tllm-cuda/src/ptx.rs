@@ -2989,7 +2989,7 @@ impl Kernels {
     pub fn gemm_pipe_ok(&self, ty: tllm_gguf::GgmlType, m: u32, n_in: u32, n_out: u32) -> bool {
         use tllm_gguf::GgmlType::*;
         let (Some(p), Some((ws, xs))) = (&self.gemm_pipe, self.gemm_pipe_scratch.get()) else { return false };
-        m >= p.min_m
+        m >= (if matches!(ty, Q4_0 | Q4_1 | NVFP4) { p.min_m.min(17) } else { p.min_m })
             && match ty {
                 Q4K | Q6K => n_in.is_multiple_of(256),
                 Q4_0 | Q4_1 => p.deq_q4_0.is_some() && p.deq_q4_1.is_some() && n_in.is_multiple_of(32),

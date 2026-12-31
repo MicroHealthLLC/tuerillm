@@ -55,22 +55,6 @@ fn fp4_lut4(q: u32) -> u32 {
 }
 
 #[inline(always)]
-unsafe fn subwarp8_sum_f32(v: f32) -> f32 {
-    let mut acc = v;
-    let mut off = 4u32;
-    while off > 0 {
-        let o: u32;
-        core::arch::asm!(
-            "shfl.sync.bfly.b32 {o}, {a}, {d}, 0x1f, 0xffffffff;",
-            o = out(reg32) o, a = in(reg32) acc.to_bits(), d = in(reg32) off,
-        );
-        acc += f32::from_bits(o);
-        off >>= 1;
-    }
-    acc
-}
-
-#[inline(always)]
 unsafe fn xor_sum_f32(v: f32, off: u32) -> f32 {
     let o: u32;
     core::arch::asm!(
@@ -144,12 +128,11 @@ pub unsafe extern "ptx-kernel" fn gemv_w4_b8_f32(
         }
         unr8!(r < m => {
             let xr = x_act.add(r * act_row_stride + blk as usize * 40);
-            let dp = if valid { dp4a_s32(w4, ld_nc_u32(xr.add(8 + sl * 4)), 0) } else { 0 };
-            let s_blk = subwarp8_sum_f32(lane_scale * dp as f32);
-            if sl == 0 && valid {
+            if valid {
+                let dp = dp4a_s32(w4, ld_nc_u32(xr.add(8 + sl * 4)), 0);
                 let dx = ld_nc_f32(xr);
-                let mut t = s_blk;
-                if ty != 44 {
+                let mut t = lane_scale * dp as f32;
+                if sl == 0 && ty != 44 {
                     t += zero_term * ld_nc_i32(xr.add(4)) as f32;
                 }
                 acc[r] += dx * t;
@@ -158,7 +141,7 @@ pub unsafe extern "ptx-kernel" fn gemv_w4_b8_f32(
         base += 4;
     }
     unr8!(r < m => {
-        let tot = xor_sum_f32(xor_sum_f32(acc[r], 16), 8);
+        let tot = xor_sum_f32(xor_sum_f32(xor_sum_f32(xor_sum_f32(xor_sum_f32(acc[r], 16), 8), 4), 2), 1);
         if lane == 0 {
             *y.add(r * n_out as usize + o as usize) = tot;
         }
