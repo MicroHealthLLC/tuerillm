@@ -34,8 +34,13 @@ impl WgpuComputePipelines {
             (p, (gx, gy, (n_rows as u32).div_ceil(rpw)), "matvec")
         };
         *kernel_name = name;
-        let params =
-            MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: n_rows as u32, out_tile_x: grid.0, w_off: 0 };
+        let params = MatvecParams {
+            n_in: n_in as u32,
+            n_out: n_out as u32,
+            n_rows: n_rows as u32,
+            out_tile_x: grid.0,
+            w_off: 0,
+        };
         let p_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("bench_params"),
             contents: bytemuck::bytes_of(&params),
