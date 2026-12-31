@@ -185,6 +185,9 @@ pub(crate) struct DecodeDesc {
     pub expert_weights_scale: f32,
     /// Ripple clamped SwiGLU bound (`silu(min(g, c)) * clamp(u, -c, c)`); `0.0` = none.
     pub swiglu_clamp: f32,
+    /// Gated DeltaNet value head `v` pairs with key head `v % nk` (qwen35/qwen35moe GGUF) instead of `v / (nv / nk)`
+    /// (qwen3next, whose graph repeat-interleaves the key heads).
+    pub dn_tiled: bool,
 }
 
 /// Host-side inputs of one GPU-resident batch (1 token for decode, `m` tokens for prefill/verify).
@@ -493,6 +496,7 @@ impl CpuGgufBackend {
             moe_norm_weights: cfg.moe_norm_weights,
             expert_weights_scale: cfg.expert_weights_scale,
             swiglu_clamp: if cfg.act_kind == ActKind::Silu { cfg.swiglu_clamp } else { 0.0 },
+            dn_tiled: cfg.arch_raw != "qwen3next",
         })
     }
 

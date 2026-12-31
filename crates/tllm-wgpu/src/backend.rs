@@ -2645,8 +2645,15 @@ mod tests {
         if crate::device::probe_adapters().is_empty() {
             return;
         }
-        let path = crate::cpu::tests::build_synthetic_qwen35_gguf_ex(32, "gpu-tiled", false);
-        let ref_path = crate::cpu::tests::build_synthetic_qwen35_gguf_ex(32, "gpu-tiled-ref", true);
+        // `qwen3next` repeat-interleaves its key heads (grouped), `qwen35moe` tiles them.
+        for arch in ["qwen35moe", "qwen3next"] {
+            resident_value_heads_pair_with_key_heads(arch);
+        }
+    }
+
+    fn resident_value_heads_pair_with_key_heads(arch: &str) {
+        let path = crate::cpu::tests::build_synthetic_qwen35_gguf_arch(32, &format!("gpu-{arch}"), false, arch);
+        let ref_path = crate::cpu::tests::build_synthetic_qwen35_gguf_arch(32, &format!("gpu-{arch}-ref"), true, arch);
         let budget =
             TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
         let mut cpu = CpuGgufBackend::load(&ref_path, budget).unwrap();
@@ -2663,12 +2670,12 @@ mod tests {
         let c = cpu.forward(&[item(vec![1, 3, 5, 7], 0)]).unwrap();
         let g = gpu.forward(&[item(vec![1, 3, 5, 7], 0)]).unwrap();
         let (cos, top) = logits_agree(&c[0], &g[0]);
-        assert!(cos >= 0.9999 && top, "prefill: cosine {cos}");
+        assert!(cos >= 0.9999 && top, "{arch} prefill: cosine {cos}");
         for (pos, tok) in (4usize..).zip([2u32, 9, 4]) {
             let c = cpu.forward(&[item(vec![tok], pos)]).unwrap();
             let g = gpu.forward(&[item(vec![tok], pos)]).unwrap();
             let (cos, top) = logits_agree(&c[0], &g[0]);
-            assert!(cos >= 0.9999 && top, "decode pos {pos}: cosine {cos}");
+            assert!(cos >= 0.9999 && top, "{arch} decode pos {pos}: cosine {cos}");
         }
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
         std::fs::remove_dir_all(ref_path.parent().unwrap()).ok();
