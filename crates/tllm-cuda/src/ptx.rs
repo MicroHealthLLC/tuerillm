@@ -268,6 +268,9 @@ struct GemmPipeFns {
     /// 128x256 CTA tile variant (`TLLM_GEMM_PIPE256=0` disables).
     gemm256: Option<CudaFunction>,
     cvt: CudaFunction,
+    /// FP16 twins of `gemm256` / `cvt` (F16 weights read in place), absent in older PTX.
+    gemm256_f16: Option<CudaFunction>,
+    cvt_f16: Option<CudaFunction>,
     deq_q4k: CudaFunction,
     deq_q6k: CudaFunction,
     /// `Q4_0` / `Q4_1` / `MXFP4` / `NVFP4` -> bf16 (HF int4 / FP4 checkpoints), absent in older PTX.
@@ -388,6 +391,9 @@ pub struct Kernels {
     /// Growable `ActQ8` scratch for [`Self::gemm_w8a8`] (pre-sized for `m <= 64` decode so the
     /// hot path never reallocates; grows only for prefill chunks).
     act_w8a8: std::sync::Mutex<CudaSlice<u8>>,
+    /// Bumped whenever a lazily grown internal scratch buffer (`act_w8a8`, `up_w8a8`) is reallocated.
+    /// CUDA graphs that captured the old pointers must be dropped when it changes.
+    scratch_epoch: std::sync::atomic::AtomicU64,
     /// `up` projection scratch for the W8A8 route of [`Self::ffn_gate_up_dp4a_b8`] (`8 × 65536`).
     up_w8a8: std::sync::Mutex<CudaSlice<f32>>,
     gated_act_mul: CudaFunction,
@@ -619,9 +625,20 @@ impl Kernels {
                         .is_ok()
                     })
                 };
+                let gemm256_f16 = gemm256.as_ref().and_then(|_| {
+                    m.load_function("gemm_f16_pipe256_f32").ok().filter(|f| {
+                        f.set_attribute(
+                            cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            GEMM_PIPE256_SMEM as i32,
+                        )
+                        .is_ok()
+                    })
+                });
                 Some(GemmPipeFns {
                     gemm,
                     gemm256,
+                    gemm256_f16,
+                    cvt_f16: m.load_function("cvt_f32_f16_f32").ok(),
                     cvt: m.load_function("cvt_f32_bf16_f32").ok()?,
                     deq_q4k: m.load_function("dequant_q4_k_bf16_f32").ok()?,
                     deq_q6k: m.load_function("dequant_q6_k_bf16_f32").ok()?,
@@ -900,6 +917,7 @@ impl Kernels {
             repack_q8,
             num_sms,
             act_w8a8,
+            scratch_epoch: std::sync::atomic::AtomicU64::new(0),
             up_w8a8,
             gated_act_mul: f("gated_act_mul_f32")?,
             moe_w8a8,
@@ -999,6 +1017,12 @@ impl Kernels {
     /// captured).
     pub fn set_stream(&mut self, s: Arc<CudaStream>) {
         self.stream = s;
+    }
+
+    /// Generation counter of the internal scratch buffers: changes when one is reallocated, which
+    /// invalidates any CUDA graph captured while it had the previous value.
+    pub fn scratch_epoch(&self) -> u64 {
+        self.scratch_epoch.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `out = a + b`, elementwise.
@@ -1506,6 +1530,7 @@ impl Kernels {
         let mut act = self.act_w8a8.lock().unwrap();
         if act.len() < need {
             *act = self.stream.alloc_zeros::<u8>(need.next_power_of_two())?;
+            self.scratch_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let q_cfg =
             LaunchConfig { grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
@@ -3278,6 +3303,53 @@ impl Kernels {
         Ok(())
     }
 
+    /// `y[m, n_out] = x[m, n_in] . W^T` for an unquantized `BF16` (or `F16` with `f16 = true`) weight read in place
+    /// (no dequantize pass): `x` is converted to the weight's 16-bit float type and the 3-stage `cp.async` tensor-core
+    /// GEMM streams the weight once. `Ok(false)` when the kernel / activation scratch ([`Self::reserve_gemm_pipe`])
+    /// is unavailable or the shape is unsupported.
+    pub fn gemm_half_pipe(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+        f16: bool,
+    ) -> Result<bool> {
+        let (Some(p), Some((_, xs))) = (&self.gemm_pipe, self.gemm_pipe_scratch.get()) else { return Ok(false) };
+        if m == 0
+            || !n_in.is_multiple_of(32)
+            || !n_out.is_multiple_of(8)
+            || (m as usize) * (n_in as usize) > xs.len()
+            || w.len() < n_in as usize * n_out as usize * 2
+        {
+            return Ok(false);
+        }
+        let (cvt, g256) =
+            if f16 { (p.cvt_f16.as_ref(), p.gemm256_f16.as_ref()) } else { (Some(&p.cvt), p.gemm256.as_ref()) };
+        let (Some(cvt), true) = (cvt, n_out >= 256) else { return Ok(false) };
+        let n_x = m * n_in;
+        let mut lb = self.stream.launch_builder(cvt);
+        lb.arg(xs).arg(x).arg(&n_x);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+        unsafe {
+            lb.launch(LaunchConfig { grid_dim: (n_x.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        }?;
+        let Some(g256) = g256 else { return Ok(false) };
+        let mut lb = self.stream.launch_builder(g256);
+        lb.arg(y).arg(xs).arg(w).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+        unsafe {
+            lb.launch(LaunchConfig {
+                grid_dim: (m.div_ceil(128), n_out.div_ceil(256), 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: GEMM_PIPE256_SMEM,
+            })
+        }?;
+        Ok(true)
+    }
+
     /// Direct launcher for the `64×64×32` shared-memory tiled BF16 Tensor-Core GGUF GEMM (`sm_80+`).
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_gguf_mma_tiled(
@@ -3352,6 +3424,7 @@ impl Kernels {
                 let need = n_blocks as usize * 40;
                 if act_guard.len() < need {
                     *act_guard = self.stream.alloc_zeros::<u8>(need.next_power_of_two())?;
+                    self.scratch_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 let q_cfg = LaunchConfig {
                     grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1),
@@ -3368,6 +3441,7 @@ impl Kernels {
             let n_el = rows as usize * n_out as usize;
             if up.len() < n_el {
                 *up = self.stream.alloc_zeros::<f32>(n_el.next_power_of_two())?;
+                self.scratch_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             self.gemm_w8a8_auto(out, wgate, act_ref, rows, n_in, n_out, gate_ty)?;
             self.gemm_w8a8_auto(&mut up, wup, act_ref, rows, n_in, n_out, up_ty)?;

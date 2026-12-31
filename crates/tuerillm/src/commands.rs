@@ -1127,7 +1127,7 @@ fn hf_chat_runtime(c: &Config, m: &ModelEntry, dir: &Path, gpus_all: &[GpuInfo])
     };
     let (be, model_spec_tokens): (Box<dyn Backend>, usize) = if is_universal {
         let eff_isq = if m.isq.is_empty() { c.engine.isq.as_str() } else { m.isq.as_str() };
-        let be = tllm_cuda::universal::UniversalBackend::load_hf(
+        let mut be = tllm_cuda::universal::UniversalBackend::load_hf(
             dir,
             tllm_cuda::universal::UniversalLoadOpts {
                 ordinal,
@@ -1141,6 +1141,12 @@ fn hf_chat_runtime(c: &Config, m: &ModelEntry, dir: &Path, gpus_all: &[GpuInfo])
             },
         )
         .with_context(|| format!("load HF safetensors model {}", m.name))?;
+        let graph_sizes = tllm_core::config::parse_batch_sizes(&c.engine.cuda_graph_batch_sizes)?;
+        be.configure_runtime(
+            c.engine.cuda_graphs,
+            graph_sizes.iter().max().map_or(c.engine.cuda_graph_max_bs as usize, |&m| m as usize),
+            &graph_sizes.iter().map(|&b| b as usize).collect::<Vec<_>>(),
+        );
         tracing::info!("{}: loaded from safetensors {} (shared HF quant loader)", m.name, dir.display());
         (Box::new(be), 0)
     } else if is_dory2 {
