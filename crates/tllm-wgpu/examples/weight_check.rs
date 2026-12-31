@@ -29,7 +29,7 @@ fn main() -> anyhow::Result<()> {
         if !seen.insert((format!("{:?}", t.ty), n_in)) {
             continue;
         }
-        let row_bytes = t.ty.bytes_for(n_in as u64) as usize;
+        let row_bytes = t.ty.bytes_for(n_in as u64);
         let bytes = g.tensor_bytes(t)?;
         for (label, start) in [("head", 0usize), ("tail", n_out_total.saturating_sub(rows))] {
             let n_out = rows.min(n_out_total);
