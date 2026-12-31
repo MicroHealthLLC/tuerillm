@@ -154,6 +154,9 @@ struct Q35Kernels {
     gdn_conv: CudaFunction,
     gdn_conv_state: CudaFunction,
     gdn_scan: CudaFunction,
+    gdn_prep: CudaFunction,
+    gdn_scan_w: CudaFunction,
+    gdn_norm: CudaFunction,
     route: CudaFunction,
     router: CudaFunction,
     moe_upq: CudaFunction,
@@ -189,6 +192,9 @@ impl Q35Kernels {
             gdn_conv: f("q4_gdn_conv_f32")?,
             gdn_conv_state: f("q4_gdn_conv_state_f32")?,
             gdn_scan: f("q35_gdn_scan_f32")?,
+            gdn_prep: f("q35_gdn_prep_f32")?,
+            gdn_scan_w: f("q35_gdn_scan_w_f32")?,
+            gdn_norm: f("q35_gdn_norm_f32")?,
             route: f("q4_route_f32")?,
             router: f("q4_router_f32")?,
             moe_upq: f("q4_moe_upq_f32")?,
@@ -435,6 +441,10 @@ struct Scratch {
     z: CudaSlice<f32>,
     ba: CudaSlice<f32>,
     conv_out: CudaSlice<f32>,
+    qn: CudaSlice<f32>,
+    kn: CudaSlice<f32>,
+    bd: CudaSlice<f32>,
+    y_raw: CudaSlice<f32>,
     yn: CudaSlice<f32>,
     qfull: CudaSlice<f32>,
     kproj: CudaSlice<f32>,
@@ -482,6 +492,10 @@ impl Scratch {
             z: f(rows * cfg.value_dim())?,
             ba: f(rows * 2 * cfg.gdn_v_heads)?,
             conv_out: f(rows * cfg.conv_dim())?,
+            qn: f(rows * cfg.gdn_k_heads * 128)?,
+            kn: f(rows * cfg.gdn_k_heads * 128)?,
+            bd: f(rows * 2 * cfg.gdn_v_heads)?,
+            y_raw: f(rows * cfg.value_dim())?,
             yn: f(rows * cfg.value_dim())?,
             qfull: f(rows * 2 * nh_hd)?,
             kproj: f(rows * cfg.kv_row())?,
@@ -614,7 +628,7 @@ impl Qwen35Backend {
         let out_norm = load_vec(&g, &s, "output_norm.weight")?;
         let lm_head =
             load_w(&g, &s, if g.has_tensor("output.weight") { "output.weight" } else { "token_embd.weight" })?;
-        let max_rows = opts.max_rows.clamp(1, 2048);
+        let max_rows = opts.max_rows.clamp(1, 8192);
         let sc = Scratch::new(&s, &cfg, max_rows)?;
         Ok(Self {
             cfg,
@@ -817,7 +831,34 @@ impl Qwen35Backend {
             unsafe { lb.launch(cfg1((cd.div_ceil(128), 1), 128)) }?;
         }
         self.mark("k_gdn_conv");
-        {
+        if m >= 8 {
+            // prefill: parallel per-token prep, then one warp per state row (no block syncs in the recurrence)
+            let (rows, nk, nv) = (m as u32, c.gdn_k_heads as u32, c.gdn_v_heads as u32);
+            let (qs, bs, eps) = (cd, 2 * nv, c.eps);
+            let blocked = u32::from(c.blocked_heads);
+            {
+                let mut lb = self.s.launch_builder(&self.qk.gdn_prep);
+                lb.arg(&mut sc.qn).arg(&mut sc.kn).arg(&mut sc.bd).arg(&sc.conv_out).arg(&sc.ba);
+                lb.arg(&w.a_neg).arg(&w.dt).arg(&nk).arg(&nv).arg(&qs).arg(&bs);
+                // SAFETY: buffers sized for `rows >= m`.
+                unsafe { lb.launch(cfg1((rows, nk + 1), 128)) }?;
+            }
+            {
+                let mut lb = self.s.launch_builder(&self.qk.gdn_scan_w);
+                lb.arg(&mut sc.y_raw).arg(&sc.qn).arg(&sc.kn).arg(&sc.bd).arg(&sc.conv_out).arg(&mut gs.s);
+                lb.arg(&rows).arg(&nk).arg(&nv).arg(&qs).arg(&blocked);
+                // SAFETY: as above; 128-thread blocks, 4 state rows each.
+                unsafe { lb.launch(cfg1((nv, 32), 128)) }?;
+            }
+            {
+                let zs = vd as u32;
+                let mut lb = self.s.launch_builder(&self.qk.gdn_norm);
+                lb.arg(&mut sc.yn).arg(&mut sc.a_v).arg(&sc.y_raw).arg(&sc.z).arg(&w.norm);
+                lb.arg(&nv).arg(&zs).arg(&eps);
+                // SAFETY: as above.
+                unsafe { lb.launch(cfg1((rows * nv, 1), 128)) }?;
+            }
+        } else {
             let (rows, nk, nv) = (m as u32, c.gdn_k_heads as u32, c.gdn_v_heads as u32);
             let (qs, bs, zs, zo, eps) = (cd, 2 * nv, vd as u32, 0u32, c.eps);
             let blocked = u32::from(c.blocked_heads);
