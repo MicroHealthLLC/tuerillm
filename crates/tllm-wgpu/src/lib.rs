@@ -5,6 +5,7 @@
 //! Linux (`x86_64`/`aarch64`), macOS (Apple Silicon `aarch64`), and Windows (`x86_64`).
 
 mod arch_fix;
+pub(crate) mod attn_tiled;
 pub mod backend;
 pub mod bench;
 pub mod config;
