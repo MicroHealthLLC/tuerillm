@@ -62,7 +62,19 @@ pub(crate) struct NemoMoe {
     pub top_k: usize,
 }
 
+/// Lightning indexer (QSA) of one attention layer: `scores[t][j] = sum_h w[t][h] * relu(q[t][h] . key[j])`.
+pub(crate) struct NemoIdx {
+    pub q_b: HostWeight,
+    pub attn_k: HostWeight,
+    pub proj: HostWeight,
+    pub q_norm_w: Vec<f32>,
+    pub q_norm_b: Vec<f32>,
+    pub k_norm_w: Vec<f32>,
+    pub k_norm_b: Vec<f32>,
+}
+
 pub(crate) struct NemoLayer {
+    pub idx: Option<NemoIdx>,
     pub hc_attn: Hc,
     /// `None` for the layers without an FFN block.
     pub hc_ffn: Option<Hc>,
@@ -74,6 +86,12 @@ pub(crate) struct NemoModel {
     pub layers: Vec<NemoLayer>,
     /// `attention.indexer.top_k`: contexts up to this length attend densely, exactly like llama.cpp.
     pub idx_top_k: usize,
+    pub idx_heads: usize,
+    pub idx_dim: usize,
+    /// `attention.layer_norm_epsilon` (the indexer's LayerNorms).
+    pub idx_eps: f32,
+    /// Per sequence, per attention layer: the indexer keys `[pos][idx_dim]` of every cached position.
+    pub idx_keys: std::sync::Mutex<std::collections::HashMap<SeqId, Vec<Vec<f32>>>>,
 }
 
 /// Physical layers, the model extras, KV widths, initial recurrent states and snapshot bytes.
@@ -244,11 +262,33 @@ pub(super) fn load(
                 };
             }
         }
-        extra.push(NemoLayer { hc_attn, hc_ffn, moe });
+        let idx = if !cfg.is_recurrent[i] && gguf.has_tensor(&format!("{b}.indexer.attn_k.weight")) {
+            Some(NemoIdx {
+                q_b: HostWeight::load(gguf, &format!("{b}.indexer.attn_q_b.weight"), plan)?,
+                attn_k: HostWeight::load(gguf, &format!("{b}.indexer.attn_k.weight"), plan)?,
+                proj: HostWeight::load(gguf, &format!("{b}.indexer.proj.weight"), plan)?,
+                q_norm_w: load_f32_vec(gguf, &format!("{b}.indexer.q_norm.weight"))?,
+                q_norm_b: load_f32_vec(gguf, &format!("{b}.indexer.q_norm.bias"))?,
+                k_norm_w: load_f32_vec(gguf, &format!("{b}.indexer.k_norm.weight"))?,
+                k_norm_b: load_f32_vec(gguf, &format!("{b}.indexer.k_norm.bias"))?,
+            })
+        } else {
+            None
+        };
+        extra.push(NemoLayer { idx, hc_attn, hc_ffn, moe });
         layers.push(layer);
     }
     let idx_top_k = gguf.arch_key("attention.indexer.top_k").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let model = NemoModel { hc_head_read: load_f32_vec(gguf, "hc_head_read.weight")?, layers: extra, idx_top_k };
+    let au = |k: &str| gguf.arch_key(k).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let model = NemoModel {
+        hc_head_read: load_f32_vec(gguf, "hc_head_read.weight")?,
+        layers: extra,
+        idx_top_k,
+        idx_heads: au("attention.indexer.head_count"),
+        idx_dim: au("attention.indexer.key_length"),
+        idx_eps: gguf.arch_key("attention.layer_norm_epsilon").and_then(|v| v.as_f64()).unwrap_or(1e-6) as f32,
+        idx_keys: Default::default(),
+    };
     anyhow::ensure!(model.hc_head_read.len() == N_STREAM, "hc_head_read must hold {N_STREAM} weights");
     Ok((layers, model, kv_dims, initial, snap))
 }
@@ -283,6 +323,111 @@ impl CpuGgufBackend {
                 }
             }
         }
+    }
+
+    /// Indexer keys of the new tokens are stored; returns, per token, the cache positions it attends to when the
+    /// context exceeds the indexer's `top_k` (`None`: dense attention, like llama.cpp while `n_kv <= top_k`).
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_indexer_select(
+        &self,
+        m: &NemoModel,
+        nl: &NemoLayer,
+        accel: &dyn ComputeAccel,
+        seq: SeqId,
+        il: usize,
+        xn: &[f32],
+        t_n: usize,
+        sp: usize,
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        let long = m.idx_top_k > 0 && sp + t_n > m.idx_top_k;
+        let Some(ix) = &nl.idx else {
+            anyhow::ensure!(!long, "nemochonk: layer {il} has no indexer tensors but the context exceeds top-k");
+            return Ok(None);
+        };
+        let (dim, heads, h) = (m.idx_dim, m.idx_heads, self.cfg.hidden);
+        let mut k = ix.attn_k.matmul(&self.gguf, accel, xn, t_n, self.n_threads)?;
+        for row in k.chunks_exact_mut(dim) {
+            layer_norm_row(row, &ix.k_norm_w, &ix.k_norm_b, m.idx_eps);
+        }
+        let keys = {
+            let mut g = m.idx_keys.lock().unwrap_or_else(|e| e.into_inner());
+            let per_layer = g.entry(seq).or_insert_with(|| vec![Vec::new(); self.layers.len()]);
+            let kv = &mut per_layer[il];
+            kv.truncate(sp * dim);
+            anyhow::ensure!(kv.len() == sp * dim, "nemochonk: indexer keys of seq {seq} are behind position {sp}");
+            kv.extend_from_slice(&k);
+            if !long {
+                return Ok(None);
+            }
+            kv.clone()
+        };
+        let mut q_in = xn.to_vec();
+        for row in q_in.chunks_exact_mut(h) {
+            layer_norm_row(row, &ix.q_norm_w, &ix.q_norm_b, m.idx_eps);
+        }
+        let q = ix.q_b.matmul(&self.gguf, accel, &q_in, t_n, self.n_threads)?;
+        let mut w = ix.proj.matmul(&self.gguf, accel, xn, t_n, self.n_threads)?;
+        let wscale = 1.0 / ((dim * heads) as f32).sqrt();
+        w.iter_mut().for_each(|v| *v *= wscale);
+        let mut out = Vec::with_capacity(t_n);
+        for t in 0..t_n {
+            let len = sp + t + 1;
+            if len <= m.idx_top_k {
+                out.push((0..len).collect());
+                continue;
+            }
+            let mut scored: Vec<(f32, usize)> = (0..len)
+                .map(|j| {
+                    let kj = &keys[j * dim..(j + 1) * dim];
+                    let mut sc = 0.0f32;
+                    for hh in 0..heads {
+                        let qh = &q[(t * heads + hh) * dim..(t * heads + hh + 1) * dim];
+                        let dot: f32 = qh.iter().zip(kj).map(|(a, b)| a * b).sum();
+                        sc += dot.max(0.0) * w[t * heads + hh];
+                    }
+                    (sc, j)
+                })
+                .collect();
+            scored.select_nth_unstable_by(m.idx_top_k - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            let mut sel: Vec<usize> = scored[..m.idx_top_k].iter().map(|x| x.1).collect();
+            sel.sort_unstable();
+            out.push(sel);
+        }
+        Ok(Some(out))
+    }
+
+    /// MQA (one KV head) attention of every token over its selected cache positions.
+    fn nemo_sparse_attention(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        sel: &[Vec<usize>],
+        n_qh: usize,
+        hd: usize,
+        scale: f32,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0f32; sel.len() * n_qh * hd];
+        for (t, pos) in sel.iter().enumerate() {
+            for h in 0..n_qh {
+                let qh = &q[(t * n_qh + h) * hd..(t * n_qh + h + 1) * hd];
+                let mut sc: Vec<f32> = pos
+                    .iter()
+                    .map(|&j| qh.iter().zip(&k[j * hd..(j + 1) * hd]).map(|(a, b)| a * b).sum::<f32>() * scale)
+                    .collect();
+                let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0f32;
+                for x in sc.iter_mut() {
+                    *x = (*x - mx).exp();
+                    sum += *x;
+                }
+                let dst = &mut out[(t * n_qh + h) * hd..(t * n_qh + h + 1) * hd];
+                for (&j, &p) in pos.iter().zip(&sc) {
+                    let vj = &v[j * hd..(j + 1) * hd];
+                    dst.iter_mut().zip(vj).for_each(|(o, &x)| *o += p / sum * x);
+                }
+            }
+        }
+        out
     }
 
     /// The latent MoE of one layer: `cur` is the FFN-block input, `routed` the router / latent input.
@@ -352,11 +497,6 @@ impl CpuGgufBackend {
         let m = self.nemochonk.as_ref().context("not a NemoChonk model")?;
         let (t_n, h) = (it.tokens.len(), self.cfg.hidden);
         let sp = it.start_pos;
-        anyhow::ensure!(
-            m.idx_top_k == 0 || sp + t_n <= m.idx_top_k,
-            "nemochonk: contexts beyond the indexer top-k ({}) need the lightning indexer, which is not ported yet",
-            m.idx_top_k
-        );
         let mut streams = vec![0.0f32; t_n * N_STREAM * h];
         for t in 0..t_n {
             for s in 0..N_STREAM {
@@ -386,18 +526,30 @@ impl CpuGgufBackend {
                     }
                     cache.k[il][sp * kv_dim..need].copy_from_slice(&k);
                     cache.v[il][sp * kv_dim..need].copy_from_slice(&vv);
-                    let ao = Self::causal_attention(
-                        &self.cfg,
-                        accel,
-                        &q,
-                        &cache.k[il],
-                        &cache.v[il],
-                        t_n,
-                        sp,
-                        n_qh,
-                        n_kvh,
-                        None,
-                    )?;
+                    let sel = self.nemo_indexer_select(m, nl, accel, it.seq, il, &xn, t_n, sp)?;
+                    let ao = match sel {
+                        Some(sel) => Self::nemo_sparse_attention(
+                            &q,
+                            &cache.k[il],
+                            &cache.v[il],
+                            &sel,
+                            n_qh,
+                            hd,
+                            self.cfg.attn_scale,
+                        ),
+                        None => Self::causal_attention(
+                            &self.cfg,
+                            accel,
+                            &q,
+                            &cache.k[il],
+                            &cache.v[il],
+                            t_n,
+                            sp,
+                            n_qh,
+                            n_kvh,
+                            None,
+                        )?,
+                    };
                     attn.wo.matmul(&self.gguf, accel, &ao, t_n, self.n_threads)?
                 }
                 MixerProj::DeltaProduct(dp) => {
@@ -473,5 +625,16 @@ impl CpuGgufBackend {
         }
         self.kv_caches.insert(it.seq, cache);
         res
+    }
+}
+
+/// In-place LayerNorm of one row with weight and bias.
+pub(crate) fn layer_norm_row(x: &mut [f32], w: &[f32], b: &[f32], eps: f32) {
+    let n = x.len() as f32;
+    let mean = x.iter().sum::<f32>() / n;
+    let var = x.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / n;
+    let inv = 1.0 / (var + eps).sqrt();
+    for (i, v) in x.iter_mut().enumerate() {
+        *v = (*v - mean) * inv * w[i] + b[i];
     }
 }

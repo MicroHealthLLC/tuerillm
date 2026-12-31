@@ -40,9 +40,19 @@ pub(crate) struct NemoGdpDesc {
     pub dv: usize,
 }
 
+pub(crate) struct NemoIdxDesc {
+    pub q_b: InkWRef,
+    pub attn_k: InkWRef,
+    pub proj: InkWRef,
+    pub q_norm_w: Vec<f32>,
+    pub q_norm_b: Vec<f32>,
+    pub k_norm_w: Vec<f32>,
+    pub k_norm_b: Vec<f32>,
+}
+
 pub(crate) enum NemoMixDesc {
     Gdp(Box<NemoGdpDesc>),
-    Attn { wq: InkWRef, wk: InkWRef, wv: InkWRef, wo: InkWRef },
+    Attn { wq: InkWRef, wk: InkWRef, wv: InkWRef, wo: InkWRef, idx: Option<Box<NemoIdxDesc>> },
 }
 
 pub(crate) struct NemoMoeDesc {
@@ -91,8 +101,10 @@ pub(crate) struct NemoDesc {
     pub head_dim: usize,
     pub attn_scale: f32,
     pub max_context: usize,
-    #[allow(dead_code)]
     pub idx_top_k: usize,
+    pub idx_heads: usize,
+    pub idx_dim: usize,
+    pub idx_eps: f32,
     pub expert_weights_scale: f32,
 }
 
@@ -126,7 +138,23 @@ impl CpuGgufBackend {
                 })),
                 MixerProj::Attention(a) => {
                     let QkvProj::Separate { wq, wk, wv, .. } = &a.qkv else { return None };
-                    NemoMixDesc::Attn { wq: wref(wq), wk: wref(wk), wv: wref(wv), wo: wref(&a.wo) }
+                    NemoMixDesc::Attn {
+                        wq: wref(wq),
+                        wk: wref(wk),
+                        wv: wref(wv),
+                        wo: wref(&a.wo),
+                        idx: nl.idx.as_ref().map(|i| {
+                            Box::new(NemoIdxDesc {
+                                q_b: wref(&i.q_b),
+                                attn_k: wref(&i.attn_k),
+                                proj: wref(&i.proj),
+                                q_norm_w: i.q_norm_w.clone(),
+                                q_norm_b: i.q_norm_b.clone(),
+                                k_norm_w: i.k_norm_w.clone(),
+                                k_norm_b: i.k_norm_b.clone(),
+                            })
+                        }),
+                    }
                 }
                 _ => return None,
             };
@@ -174,6 +202,9 @@ impl CpuGgufBackend {
             attn_scale: cfg.attn_scale,
             max_context: cfg.max_context,
             idx_top_k: m.idx_top_k,
+            idx_heads: m.idx_heads,
+            idx_dim: m.idx_dim,
+            idx_eps: m.idx_eps,
             expert_weights_scale: cfg.expert_weights_scale,
         })
     }

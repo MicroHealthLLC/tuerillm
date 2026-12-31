@@ -1,7 +1,7 @@
 //! Command recording of the NemoChonk resident graph (see the parent module for the design).
 
 use super::*;
-use crate::cpu::NemoGdpDesc;
+use crate::cpu::{NemoGdpDesc, NemoIdxDesc};
 
 /// The block output waiting to be folded into the streams by the next hyper-connection read.
 struct Pending<'a> {
@@ -195,6 +195,21 @@ impl NemoGpuDecoder {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn ln(
+        &self,
+        r: &mut Rec,
+        x: &wgpu::Buffer,
+        w: &wgpu::Buffer,
+        b: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let prm = [dim as u32, self.desc.idx_eps.to_bits(), rows as u32, 0];
+        r.dispatch(&self.np.ln, &self.np.l_ln, &[x, w, b, out], bytemuck::bytes_of(&prm), (rows as u32, 1, 1))
+    }
+
     fn relu2c(&self, r: &mut Rec, a: &wgpu::Buffer, la: usize, b: &wgpu::Buffer, lb: usize) -> Result<()> {
         let g = r.elem_groups(la + lb);
         let prm = [la as u32, lb as u32, g.0, RELU_CLAMP.to_bits()];
@@ -380,6 +395,7 @@ impl NemoGpuDecoder {
         r: &mut Rec,
         il: usize,
         (wq, wk, wv, wo): (&InkWRef, &InkWRef, &InkWRef, &InkWRef),
+        idx: Option<&NemoIdxDesc>,
         gs: &GpuSeq,
         m: usize,
         pos0: usize,
@@ -394,16 +410,69 @@ impl NemoGpuDecoder {
         let vc = gs.v[il].as_ref().context("missing V cache")?;
         self.copy(r, &s.kn, kc, m * hd, 0, pos0 * hd)?;
         self.copy(r, &s.vn, vc, m * hd, 0, pos0 * hd)?;
-        self.mimo.attention(
-            r,
-            (&s.q, kc, vc),
-            None,
-            &self.dummy,
-            &s.ao,
-            (d.n_q, 1, hd, hd),
-            (m, pos0, 0),
-            (d.attn_scale, 1.0),
-        )?;
+        let long = idx.is_some() && pos0 + m > d.idx_top_k;
+        if let Some(ix) = idx {
+            let norms = self.layers[il].idx_norms.as_ref().context("indexer norms")?;
+            let ik = gs.ik[il].as_ref().context("missing indexer key cache")?;
+            let (dim, heads) = (d.idx_dim, d.idx_heads);
+            self.mm(accel, r, &ix.attn_k, &s.xn, &s.ik_new, m)?;
+            self.ln(r, &s.ik_new, &norms[2], &norms[3], &s.ik_ln, m, dim)?;
+            self.copy(r, &s.ik_ln, ik, m * dim, 0, pos0 * dim)?;
+            if long {
+                self.ln(r, &s.xn, &norms[0], &norms[1], &s.iq_in, m, d.hidden)?;
+                self.mm(accel, r, &ix.q_b, &s.iq_in, &s.iq, m)?;
+                self.mm(accel, r, &ix.proj, &s.xn, &s.iw, m)?;
+                let len = m * heads;
+                let g = r.elem_groups(len);
+                let wscale = 1.0 / ((dim * heads) as f32).sqrt();
+                let sp = ScaleParams { len: len as u32, wg_x: g.0, scale: wscale, cap: 0.0 };
+                r.dispatch(
+                    &self.base.scale_softcap,
+                    &self.base.l_rw,
+                    &[&s.iw],
+                    bytemuck::bytes_of(&sp),
+                    (g.0, g.1, 1),
+                )?;
+                let stride = pos0 + m;
+                let prm = [heads as u32, dim as u32, pos0 as u32, stride as u32];
+                r.dispatch(
+                    &self.np.idx_score,
+                    &self.np.l_idx_score,
+                    &[&s.iq, ik, &s.iw, &self.scores],
+                    bytemuck::bytes_of(&prm),
+                    ((stride as u32).div_ceil(128), m as u32, 1),
+                )?;
+                let prm = [d.idx_top_k as u32, stride as u32, pos0 as u32, 0u32];
+                r.dispatch(
+                    &self.np.idx_select,
+                    &self.np.l_idx_select,
+                    &[&self.scores, &s.sel],
+                    bytemuck::bytes_of(&prm),
+                    (m as u32, 1, 1),
+                )?;
+            }
+        }
+        if long {
+            let prm = [d.n_q as u32, hd as u32, pos0 as u32, d.idx_top_k as u32, d.attn_scale.to_bits(), 0, 0, 0];
+            r.dispatch(
+                &self.np.sparse,
+                &self.np.l_sparse,
+                &[&s.q, kc, vc, &s.sel, &s.ao],
+                bytemuck::bytes_of(&prm),
+                (d.n_q as u32, m as u32, 1),
+            )?;
+        } else {
+            self.mimo.attention(
+                r,
+                (&s.q, kc, vc),
+                None,
+                &self.dummy,
+                &s.ao,
+                (d.n_q, 1, hd, hd),
+                (m, pos0, 0),
+                (d.attn_scale, 1.0),
+            )?;
+        }
         self.mm(accel, r, wo, &s.ao, &s.o, m)
     }
 
@@ -511,7 +580,9 @@ impl NemoGpuDecoder {
             self.hc(r, pending.as_ref(), [Some(&attn_read), sc_read.as_ref()], 0, m)?;
             match &l.mix {
                 NemoMixDesc::Gdp(gd) => self.gdp_layer(accel, r, il, gd, gs, m, ck_on)?,
-                NemoMixDesc::Attn { wq, wk, wv, wo } => self.attn_layer(accel, r, il, (wq, wk, wv, wo), gs, m, pos0)?,
+                NemoMixDesc::Attn { wq, wk, wv, wo, idx } => {
+                    self.attn_layer(accel, r, il, (wq, wk, wv, wo), idx.as_deref(), gs, m, pos0)?
+                }
             }
             pending = Some(Pending { upd: &s.o, w_off: base });
             if let (Some(fnorm), Some(_)) = (&lb.ffn_norm, &l.hc_ffn) {
@@ -572,6 +643,13 @@ impl NemoGpuDecoder {
             if logit_rows == 1 && !all_logits && self.sampler.is_some() { self.sample_req.take() } else { None };
         self.ensure_scratch(accel, m, logit_rows);
         self.ensure_seq(accel, seq, start_pos + m)?;
+        if self.desc.idx_top_k > 0 && start_pos + m > self.desc.idx_top_k {
+            let stride = start_pos + m;
+            if self.score_stride * m < stride * m || self.scores.size() < (m * stride * 4) as u64 {
+                self.scores = scratch_buf(device_of(accel), "nemo_scores", m * stride);
+            }
+            self.score_stride = stride;
+        }
         let has_gdp = self.gdp_dims.iter().any(Option::is_some);
         let ck_on = all_logits && has_gdp && self.ensure_ck(accel, seq, m + 1);
         let queue = &accel.queue;
@@ -660,4 +738,8 @@ impl NemoGpuDecoder {
         }
         Ok(logits.map(|raw| raw.chunks_exact(vocab).map(|c| c.to_vec()).collect()).unwrap_or_default())
     }
+}
+
+fn device_of(accel: &WgpuAccel) -> &wgpu::Device {
+    &accel.device
 }

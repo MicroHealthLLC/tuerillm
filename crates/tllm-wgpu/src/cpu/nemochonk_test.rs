@@ -50,7 +50,7 @@ pub(crate) fn build_synthetic_nemochonk_gguf(tag: &str) -> std::path::PathBuf {
         .kv("nemochonk.attention.layer_norm_epsilon", Value::F32(1e-6))
         .kv("nemochonk.attention.indexer.head_count", Value::U32(2))
         .kv("nemochonk.attention.indexer.key_length", Value::U32(8))
-        .kv("nemochonk.attention.indexer.top_k", Value::U32(64))
+        .kv("nemochonk.attention.indexer.top_k", Value::U32(8))
         .kv("nemochonk.expert_count", Value::U32(NEXP as u32))
         .kv("nemochonk.expert_used_count", Value::U32(TOP_K as u32))
         .kv("nemochonk.expert_shared_count", Value::U32(1))
@@ -118,6 +118,14 @@ pub(crate) fn build_synthetic_nemochonk_gguf(tag: &str) -> std::path::PathBuf {
             b = w(b, &format!("{p}.attn_k.weight"), &[HIDDEN as u64, HD as u64]);
             b = w(b, &format!("{p}.attn_v.weight"), &[HIDDEN as u64, HD as u64]);
             b = w(b, &format!("{p}.attn_output.weight"), &[(NQ * HD) as u64, HIDDEN as u64]);
+            let (id, ih) = (8u64, 2u64);
+            b = b.tensor(&format!("{p}.indexer.q_norm.weight"), &[HIDDEN as u64], GgmlType::F32, ones(HIDDEN));
+            b = w(b, &format!("{p}.indexer.q_norm.bias"), &[HIDDEN as u64]);
+            b = b.tensor(&format!("{p}.indexer.k_norm.weight"), &[id], GgmlType::F32, ones(id as usize));
+            b = w(b, &format!("{p}.indexer.k_norm.bias"), &[id]);
+            b = w(b, &format!("{p}.indexer.attn_q_b.weight"), &[HIDDEN as u64, id * ih]);
+            b = w(b, &format!("{p}.indexer.attn_k.weight"), &[HIDDEN as u64, id]);
+            b = w(b, &format!("{p}.indexer.proj.weight"), &[HIDDEN as u64, ih]);
         }
         if DENSE_FF[l] > 0 {
             b = b.tensor(&format!("{p}.ffn_norm.weight"), &[HIDDEN as u64], GgmlType::F32, ones(HIDDEN));
