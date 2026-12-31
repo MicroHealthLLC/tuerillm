@@ -24,13 +24,13 @@ use core::arch::nvptx::*;
 
 use crate::iq_grids;
 
-static IQ2XXS_GRID: [u32; 512] = iq_grids::IQ2XXS_GRID;
-static IQ2XS_GRID: [u32; 1024] = iq_grids::IQ2XS_GRID;
-static IQ2S_GRID: [u32; 2048] = iq_grids::IQ2S_GRID;
-static IQ3XXS_GRID: [u32; 256] = iq_grids::IQ3XXS_GRID;
-static IQ3S_GRID: [u32; 512] = iq_grids::IQ3S_GRID;
+pub(super) static IQ2XXS_GRID: [u32; 512] = iq_grids::IQ2XXS_GRID;
+pub(super) static IQ2XS_GRID: [u32; 1024] = iq_grids::IQ2XS_GRID;
+pub(super) static IQ2S_GRID: [u32; 2048] = iq_grids::IQ2S_GRID;
+pub(super) static IQ3XXS_GRID: [u32; 256] = iq_grids::IQ3XXS_GRID;
+pub(super) static IQ3S_GRID: [u32; 512] = iq_grids::IQ3S_GRID;
 /// llama.cpp `iq1s_grid_gpu`: byte `k` holds `(v[k] + 1) | (v[k + 4] + 1) << 4` of the 8 ternary values.
-static IQ1S_GRID_GPU: [u32; 2048] = build_iq1s_gpu();
+pub(super) static IQ1S_GRID_GPU: [u32; 2048] = build_iq1s_gpu();
 
 const fn build_iq1s_gpu() -> [u32; 2048] {
     let mut out = [0u32; 2048];
@@ -55,7 +55,7 @@ const fn build_iq1s_gpu() -> [u32; 2048] {
 const fn pack4(a: [i8; 4]) -> u32 {
     (a[0] as u8 as u32) | ((a[1] as u8 as u32) << 8) | ((a[2] as u8 as u32) << 16) | ((a[3] as u8 as u32) << 24)
 }
-const KV_IQ4NL: [u32; 4] =
+pub(super) const KV_IQ4NL: [u32; 4] =
     [pack4([-127, -104, -83, -65]), pack4([-49, -35, -22, -10]), pack4([1, 13, 25, 38]), pack4([53, 69, 89, 113])];
 const KV_FP4: [u32; 4] = [pack4([0, 1, 2, 3]), pack4([4, 6, 8, 12]), pack4([0, -1, -2, -3]), pack4([-4, -6, -8, -12])];
 
@@ -64,7 +64,7 @@ const KV_FP4: [u32; 4] = [pack4([0, 1, 2, 3]), pack4([4, 6, 8, 12]), pack4([0, -
 // ---------------------------------------------------------------------------------------------
 
 #[inline(always)]
-unsafe fn ld4(p: *const u8) -> u32 {
+pub(super) unsafe fn ld4(p: *const u8) -> u32 {
     let o: u32;
     core::arch::asm!("ld.global.nc.b32 {o}, [{p}];", o = out(reg32) o, p = in(reg64) p, options(pure, readonly, nostack));
     o
@@ -72,7 +72,7 @@ unsafe fn ld4(p: *const u8) -> u32 {
 
 /// 4 bytes at a 2-byte-aligned address (`get_int_b2`).
 #[inline(always)]
-unsafe fn ld2(p: *const u8) -> u32 {
+pub(super) unsafe fn ld2(p: *const u8) -> u32 {
     let o: u32;
     core::arch::asm!(
         "{{ .reg .b32 %lo, %hi; ld.global.nc.u16 %lo, [{p}]; ld.global.nc.u16 %hi, [{p}+2]; bfi.b32 {o}, %hi, %lo, 16, 16; }}",
@@ -82,21 +82,21 @@ unsafe fn ld2(p: *const u8) -> u32 {
 }
 
 #[inline(always)]
-unsafe fn ldu16(p: *const u8) -> u32 {
+pub(super) unsafe fn ldu16(p: *const u8) -> u32 {
     let o: u32;
     core::arch::asm!("{{ .reg .b16 %h; ld.global.nc.u16 %h, [{p}]; cvt.u32.u16 {o}, %h; }}", o = out(reg32) o, p = in(reg64) p, options(pure, readonly, nostack));
     o
 }
 
 #[inline(always)]
-unsafe fn ldu8(p: *const u8) -> u32 {
+pub(super) unsafe fn ldu8(p: *const u8) -> u32 {
     let o: u32;
     core::arch::asm!("{{ .reg .b16 %h; ld.global.nc.u8 %h, [{p}]; cvt.u32.u8 {o}, %h; }}", o = out(reg32) o, p = in(reg64) p, options(pure, readonly, nostack));
     o
 }
 
 #[inline(always)]
-unsafe fn ldf16(p: *const u8) -> f32 {
+pub(super) unsafe fn ldf16(p: *const u8) -> f32 {
     let o: u32;
     core::arch::asm!(
         "{{ .reg .b16 %h; .reg .f32 %f; ld.global.nc.b16 %h, [{p}]; cvt.f32.f16 %f, %h; mov.b32 {o}, %f; }}",
@@ -106,7 +106,7 @@ unsafe fn ldf16(p: *const u8) -> f32 {
 }
 
 #[inline(always)]
-fn f16bits(h: u32) -> f32 {
+pub(super) fn f16bits(h: u32) -> f32 {
     let o: u32;
     unsafe {
         core::arch::asm!("{{ .reg .b16 %h; .reg .f32 %f; cvt.u16.u32 %h, {i}; cvt.f32.f16 %f, %h; mov.b32 {o}, %f; }}", i = in(reg32) h, o = out(reg32) o);
@@ -115,7 +115,7 @@ fn f16bits(h: u32) -> f32 {
 }
 
 #[inline(always)]
-fn dp4a(a: u32, b: u32, c: i32) -> i32 {
+pub(super) fn dp4a(a: u32, b: u32, c: i32) -> i32 {
     let o: i32;
     unsafe {
         core::arch::asm!("dp4a.s32.s32 {d}, {a}, {b}, {c};", d = out(reg32) o, a = in(reg32) a, b = in(reg32) b, c = in(reg32) c, options(pure, nomem, nostack));
@@ -133,27 +133,27 @@ fn prmt(a: u32, b: u32, s: u32) -> u32 {
 }
 
 #[inline(always)]
-unsafe fn tbl(t: &'static [u32], i: u32) -> u32 {
+pub(super) unsafe fn tbl(t: &'static [u32], i: u32) -> u32 {
     *t.as_ptr().add(i as usize)
 }
 
 /// Activation block accessors (`ActQ8`: f32 d, i32 sum_q, 32 x i8 at +8).
 #[inline(always)]
-unsafe fn aq(a: *const u8, i: u32) -> u32 {
+pub(super) unsafe fn aq(a: *const u8, i: u32) -> u32 {
     ld4(a.add(8 + 4 * i as usize))
 }
 #[inline(always)]
-unsafe fn ad(a: *const u8) -> f32 {
+pub(super) unsafe fn ad(a: *const u8) -> f32 {
     f32::from_bits(ld4(a))
 }
 #[inline(always)]
-unsafe fn asum(a: *const u8) -> i32 {
+pub(super) unsafe fn asum(a: *const u8) -> i32 {
     ld4(a.add(4)) as i32
 }
 
 /// 16-entry int8 table lookup of every nibble of `q4`: `.0` = low nibbles of the 4 bytes, `.1` = high.
 #[inline(always)]
-fn lut16(q4: u32, t: &[u32; 4]) -> (u32, u32) {
+pub(super) fn lut16(q4: u32, t: &[u32; 4]) -> (u32, u32) {
     let half = |q: u32| {
         let s = q & 0xffff;
         let a = prmt(t[0], t[1], s & 0x7777);
@@ -167,7 +167,7 @@ fn lut16(q4: u32, t: &[u32; 4]) -> (u32, u32) {
 
 /// `unpack_ksigns`: 7-bit sign field + parity bit, broadcast over the 4 bytes.
 #[inline(always)]
-fn ksigns(v: u32) -> u32 {
+pub(super) fn ksigns(v: u32) -> u32 {
     let v = v & 0x7f;
     let p = v.count_ones() & 1;
     (v | (p << 7)).wrapping_mul(0x0101_0101)
@@ -368,7 +368,7 @@ qtype!(TNVFP4, 64, 8, 4, 36, |w, a, iqs| {
 
 /// Apply the IQ sign bytes of `signs` (already `ksigns`-expanded: byte k holds sign bits) to grid word pair.
 #[inline(always)]
-fn iq_sign_apply(g_lo: u32, g_hi: u32, signs: u32) -> (u32, u32) {
+pub(super) fn iq_sign_apply(g_lo: u32, g_hi: u32, signs: u32) -> (u32, u32) {
     let m0 = vcmpne4(signs & 0x0804_0201);
     let m1 = vcmpne4(signs & 0x8040_2010);
     (negsel(g_lo, m0), negsel(g_hi, m1))
@@ -420,7 +420,7 @@ qtype!(TIQ2XS, 256, 16, 2, 74, |w, a, iqs| {
 });
 
 #[inline(always)]
-fn iq_sign_apply_s(g_lo: u32, g_hi: u32, sp: u32) -> (u32, u32) {
+pub(super) fn iq_sign_apply_s(g_lo: u32, g_hi: u32, sp: u32) -> (u32, u32) {
     let m0 = vcmpne4(((sp & 0x03) << 7) | ((sp & 0x0C) << 21));
     let m1 = vcmpne4(((sp & 0x30) << 3) | ((sp & 0xC0) << 17));
     (negsel(g_lo, m0), negsel(g_hi, m1))
@@ -798,7 +798,7 @@ qtype!(TQ6K, 256, 32, 2, 210, |w, a, iqs| {
 // ---------------------------------------------------------------------------------------------
 
 #[inline(always)]
-unsafe fn warp_sum(v: f32) -> f32 {
+pub(super) unsafe fn warp_sum(v: f32) -> f32 {
     let mut acc = v;
     let mut off = 16u32;
     while off > 0 {
@@ -874,7 +874,7 @@ pub unsafe fn dot_row_warp(ty: u32, row: *const u8, act: *const u8, n_in: u32, l
 }
 
 #[inline(always)]
-unsafe fn smem() -> *mut f32 {
+pub(super) unsafe fn smem() -> *mut f32 {
     let p: u64;
     core::arch::asm!(".shared .align 4 .b8 mmvq_smem[128];", "cvta.shared.u64 {0}, mmvq_smem;", out(reg64) p);
     p as *mut f32

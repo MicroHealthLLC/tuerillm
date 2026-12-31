@@ -286,6 +286,8 @@ struct GemmPipeFns {
     deq_nvfp4: Option<CudaFunction>,
     /// Generic IQ/K dequant-to-bf16 (`dequant_iq.rs`); `None` when the PTX predates it.
     deq_iq: Option<CudaFunction>,
+    /// IQ/IQ4_XS -> Q8_0 requant-to-scratch for the W8A8 prefill path (`dequant_iq_q8_0_f32`).
+    deq_iq_q8: Option<CudaFunction>,
     min_m: u32,
 }
 
@@ -386,6 +388,8 @@ pub struct Kernels {
     gemm_pipe: Option<GemmPipeFns>,
     /// bf16 weight / activation scratch of [`Self::gemm_pipe`], reserved once per GPU by [`Self::reserve_gemm_pipe`].
     gemm_pipe_scratch: std::sync::OnceLock<(CudaSlice<u16>, CudaSlice<u16>)>,
+    /// `Q8_0` weight scratch of the IQ -> W8A8 prefill path (see [`Self::gemm_iq_w8a8`]).
+    iq_q8_scratch: std::sync::OnceLock<CudaSlice<u8>>,
     /// W8A8 int8 tensor-core GEMMs (`sm_80+`), indexed by [`W8a8Tile`].
     w8a8: Option<[CudaFunction; W8A8_TILES.len()]>,
     /// Smem-staged W8A8 prefill GEMMs (`sm_80+`), indexed by [`W8a8TiledTile`].
@@ -516,17 +520,18 @@ const MMVQ_TYPES: [(tllm_gguf::GgmlType, &str, u32); 24] = {
         (IQ1M, "iq1_m", 256),
         (Q1_0, "q1_0", 128),
         (Q2_0, "q2_0", 64),
+        // Q5_K is native by default (Glimmer-class GGUFs use it; multi-column `mmvqm_q5_k_*` kernels exist).
+        (Q5K, "q5_k", 256),
         (Q4_0, "q4_0", 32),
         (Q5_0, "q5_0", 32),
         (Q8_0, "q8_0", 32),
         (Q4K, "q4_k", 256),
-        (Q5K, "q5_k", 256),
         (Q6K, "q6_k", 256),
     ]
 };
 
 /// First `MMVQ_TYPES` entry that already had a dedicated tuned kernel before the `mmvq` port.
-const MMVQ_LEGACY_FROM: usize = 18;
+const MMVQ_LEGACY_FROM: usize = 19;
 
 /// Set by unit tests to route the legacy types through `mmvq` regardless of the environment.
 #[cfg(test)]
@@ -551,6 +556,9 @@ struct MmvqFns {
     #[allow(dead_code)]
     ids: Vec<CudaFunction>,
     fp8: Option<CudaFunction>,
+    /// Decode-once multi-column kernels `mmvqm_<type>_m{2,4,8,16}` per `MMVQ_TYPES` index (`None` for types
+    /// without one, or when the PTX predates `mmvq_mc.rs`).
+    mc: Vec<Option<[CudaFunction; 4]>>,
 }
 
 impl MmvqFns {
@@ -569,7 +577,22 @@ impl MmvqFns {
             ]);
             ids.push(module.load_function(&format!("mmvq_ids_{n}")).ok()?);
         }
-        Some(Self { dense, ids, fp8: module.load_function("gemv_fp8_e4m3_f32").ok() })
+        let mc_off = std::env::var("TLLM_MMVQ_MC").is_ok_and(|v| v == "0" || v == "off");
+        let mc = MMVQ_TYPES
+            .iter()
+            .map(|(_, n, _)| {
+                if mc_off {
+                    return None;
+                }
+                Some([
+                    module.load_function(&format!("mmvqm_{n}_m2")).ok()?,
+                    module.load_function(&format!("mmvqm_{n}_m4")).ok()?,
+                    module.load_function(&format!("mmvqm_{n}_m8")).ok()?,
+                    module.load_function(&format!("mmvqm_{n}_m16")).ok()?,
+                ])
+            })
+            .collect();
+        Some(Self { dense, ids, fp8: module.load_function("gemv_fp8_e4m3_f32").ok(), mc })
     }
 }
 
@@ -655,6 +678,11 @@ impl Kernels {
                     deq_mxfp4: m.load_function("dequant_mxfp4_bf16_f32").ok(),
                     deq_nvfp4: m.load_function("dequant_nvfp4_bf16_f32").ok(),
                     deq_iq: m.load_function("dequant_iq_bf16_f32").ok(),
+                    deq_iq_q8: if std::env::var("TLLM_IQ_W8A8").is_ok_and(|v| v == "0") {
+                        None
+                    } else {
+                        m.load_function("dequant_iq_q8_0_f32").ok()
+                    },
                     min_m: std::env::var("TLLM_GEMM_PIPE_MIN_M").ok().and_then(|v| v.parse().ok()).unwrap_or(33),
                 })
             })
@@ -920,6 +948,7 @@ impl Kernels {
             gemm_int8_mma_tiled,
             gemm_pipe,
             gemm_pipe_scratch: std::sync::OnceLock::new(),
+            iq_q8_scratch: std::sync::OnceLock::new(),
             w8a8,
             w8a8_tiled,
             w8a8_ac,
@@ -2899,7 +2928,8 @@ impl Kernels {
         ty: tllm_gguf::GgmlType,
     ) -> Result<bool> {
         let Some(idx) = self.mmvq_index(ty, n_in) else { return Ok(false) };
-        if m == 0 || m > 8 {
+        let mc = self.mmvq.as_ref().and_then(|q| q.mc[idx].as_ref());
+        if m == 0 || m > if mc.is_some() { 16 } else { 8 } {
             return Ok(false);
         }
         // Types with older dedicated kernels (Q4_0/Q5_0/Q4_K/Q5_K/Q6_K): without a caller-provided int8 activation the
@@ -2935,12 +2965,18 @@ impl Kernels {
             &self.act_b8
         };
         let fns = &self.mmvq.as_ref().expect("checked").dense[idx];
-        let func = &fns[match m {
-            1 => 0,
-            2 => 1,
-            3 | 4 => 2,
-            _ => 3,
-        }];
+        let func = match (m, mc) {
+            (2, Some(f)) => &f[0],
+            (3 | 4, Some(f)) => &f[1],
+            (5..=8, Some(f)) => &f[2],
+            (9..=16, Some(f)) => &f[3],
+            _ => &fns[match m {
+                1 => 0,
+                2 => 1,
+                3 | 4 => 2,
+                _ => 3,
+            }],
+        };
         let cfg = LaunchConfig { grid_dim: (n_out.max(1), 1, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 };
         let mut lb = self.stream.launch_builder(func);
         lb.arg(y).arg(w).arg(act_ref).arg(&m).arg(&n_in).arg(&n_out);
@@ -3020,7 +3056,7 @@ impl Kernels {
             unsafe { lb_q.launch(q_cfg) }?;
             return self.gemv_w4_b8(y, w, &self.act_b8, m, n_in, n_out, ty);
         }
-        if (1..=8).contains(&m) && self.gemv_mmvq(y, w, x, x_act, m, n_in, n_out, ty)? {
+        if (1..=16).contains(&m) && self.gemv_mmvq(y, w, x, x_act, m, n_in, n_out, ty)? {
             return Ok(());
         }
         if ty == FP8E4M3 && self.gemv_fp8(y, w, x, m, n_in, n_out)? {
@@ -3146,6 +3182,9 @@ impl Kernels {
             return self.gemm_w8a8(y, w, x, m, n_in, n_out, ty);
         }
 
+        if self.gemm_iq_w8a8_ok(ty, m, n_in, n_out) {
+            return self.gemm_iq_w8a8(y, w, x, x_act, m, n_in, n_out, ty);
+        }
         if self.gemm_pipe_ok(ty, m, n_in, n_out) {
             return self.gemm_pipe(y, w, x, m, n_in, n_out, ty);
         }
@@ -3228,7 +3267,56 @@ impl Kernels {
         let w = self.stream.alloc_zeros::<u16>(w_elems.max(8))?;
         let x = self.stream.alloc_zeros::<u16>(x_elems.max(8))?;
         let _ = self.gemm_pipe_scratch.set((w, x));
+        if self.w8a8.is_some() && self.gemm_pipe.as_ref().is_some_and(|p| p.deq_iq_q8.is_some()) {
+            let q = self.stream.alloc_zeros::<u8>(w_elems.max(32) / 32 * 34 + 64)?;
+            let _ = self.iq_q8_scratch.set(q);
+        }
         Ok(())
+    }
+
+    /// True when [`Self::gemm_iq_w8a8`] serves `(ty, m, n_in, n_out)`: an IQ/IQ4_XS weight at prefill `m` whose
+    /// `Q8_0` image fits the reserved scratch.
+    pub fn gemm_iq_w8a8_ok(&self, ty: tllm_gguf::GgmlType, m: u32, n_in: u32, n_out: u32) -> bool {
+        use tllm_gguf::GgmlType::*;
+        let (Some(p), Some(q)) = (&self.gemm_pipe, self.iq_q8_scratch.get()) else { return false };
+        p.deq_iq_q8.is_some()
+            && m > 16
+            && matches!(ty, IQ1S | IQ1M | IQ2XXS | IQ2XS | IQ2S | IQ3XXS | IQ3S | IQ4XS | Q5K)
+            && n_in.is_multiple_of(256)
+            && (n_in as usize) * (n_out as usize) / 32 * 34 <= q.len()
+    }
+
+    /// Prefill GEMM for IQ weights: requantize `w` to a `Q8_0` scratch, then the W8A8 int8 tensor-core GEMM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_iq_w8a8(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        x_act: Option<&CudaSlice<u8>>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+        ty: tllm_gguf::GgmlType,
+    ) -> Result<()> {
+        let (Some(p), Some(q)) = (&self.gemm_pipe, self.iq_q8_scratch.get()) else {
+            anyhow::bail!("gemm_iq_w8a8: not available")
+        };
+        let f = p.deq_iq_q8.as_ref().context("gemm_iq_w8a8: kernel missing")?;
+        let tid = ty as u32;
+        let n_blk = n_in as u64 / 32 * n_out as u64;
+        let mut lb = self.stream.launch_builder(f);
+        lb.arg(q).arg(w).arg(&n_in).arg(&n_out).arg(&tid);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+        unsafe {
+            lb.launch(LaunchConfig { grid_dim: (n_blk.div_ceil(128) as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+        }?;
+        let need_act = (m as usize) * (n_in as usize / 32) * 40;
+        if let Some(act) = x_act.filter(|a| a.len() >= need_act) {
+            self.gemm_w8a8_auto(y, q, act, m, n_in, n_out, tllm_gguf::GgmlType::Q8_0)
+        } else {
+            self.gemm_w8a8(y, q, x, m, n_in, n_out, tllm_gguf::GgmlType::Q8_0)
+        }
     }
 
     /// True when `(ty, m, n_in, n_out)` is served by [`Self::gemm_pipe`].
