@@ -89,14 +89,17 @@ fn rms_sg_enabled() -> bool {
     *V.get_or_init(|| std::env::var_os("TLLM_WGPU_INK_NO_RMS_SG").is_none())
 }
 
+/// Opt-in (`TLLM_WGPU_INK_HEADNORM4=1`): measured neutral-to-slower on the A5000.
 fn headnorm4_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("TLLM_WGPU_INK_NO_HEADNORM4").is_none())
+    *V.get_or_init(|| std::env::var_os("TLLM_WGPU_INK_HEADNORM4").is_some_and(|v| v != "0"))
 }
 
+/// Opt-in (`TLLM_WGPU_INK_ATTN_GQA=1`): on the A5000 at 512-640 context it measured slower than the per-head split
+/// kernel (51 vs 48 tok/s), see the commit notes.
 fn attn_gqa_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("TLLM_WGPU_INK_NO_ATTN_GQA").is_none())
+    *V.get_or_init(|| std::env::var_os("TLLM_WGPU_INK_ATTN_GQA").is_some_and(|v| v != "0"))
 }
 
 /// Split multi-workgroup decode depth mix (`TLLM_WGPU_INK_NO_MIX_SPLIT` disables it).
@@ -4939,6 +4942,141 @@ mod tests {
             }
             for (a, b) in outs[0].iter().zip(&outs[1]) {
                 assert!((a - b).abs() <= 1e-5 * b.abs().max(1.0), "{a} vs {b}");
+            }
+        }
+    }
+
+    /// The fused 4-way head norm against four runs of the per-segment head norm kernel.
+    #[test]
+    fn headnorm4_matches_four_headnorms() {
+        use wgpu::util::DeviceExt;
+        let Ok((_, device, queue)) = crate::device::open_device(None) else {
+            assert!(std::env::var_os("TLLM_REQUIRE_GPU_TESTS").is_none(), "no adapter");
+            return;
+        };
+        let base = crate::shaders::WgpuComputePipelines::compile(&device);
+        let ip = InkPipes::new(&device, &base);
+        let Some(h4) = ip.headnorm4.as_ref() else { return };
+        let mut seed = 11u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        let (m, n_qh, n_kvh, hd, n_rel) = (2usize, 6usize, 2usize, 64usize, 16usize);
+        let mut mk = |n: usize| -> Vec<f32> { (0..n).map(|_| rnd() * 3.0).collect() };
+        let (qi, ki, vi, ri) = (mk(m * n_qh * hd), mk(m * n_kvh * hd), mk(m * n_kvh * hd), mk(m * n_qh * n_rel));
+        let (qs, rs, tau) = (mk(n_qh * hd), mk(n_qh * n_rel), vec![1.1f32, 0.9]);
+        let fb = |v: &[f32]| crate::gpu_decode::f32_buf(&device, "t", v);
+        let (qb, kb, vb, rb, qsb, rsb, tb) = (fb(&qi), fb(&ki), fb(&vi), fb(&ri), fb(&qs), fb(&rs), fb(&tau));
+        let out = |n: usize| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("o"),
+                size: (n * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        };
+        let kv_off = 3 * n_kvh * hd; // exercise a non-zero out_off for K and V
+        let (nq, nk, nr) = (m * n_qh * hd, kv_off + m * n_kvh * hd, m * n_qh * n_rel);
+        let run = |fused: bool| -> Vec<Vec<f32>> {
+            let (oq, ok, ov, orl) = (out(nq), out(nk), out(nk), out(nr));
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                let mut go = |pipe: &wgpu::ComputePipeline,
+                              layout: &wgpu::BindGroupLayout,
+                              bufs: &[&wgpu::Buffer],
+                              prm: &[u8],
+                              g: u32| {
+                    let pb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("p"),
+                        contents: prm,
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    });
+                    let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: pb.as_entire_binding() }];
+                    for (i, b) in bufs.iter().enumerate() {
+                        entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: b.as_entire_binding() });
+                    }
+                    let bg =
+                        device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries });
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(g, 1, 1);
+                };
+                let eps = 1e-6f32;
+                let segs = [
+                    (m * n_qh, hd, n_qh, true, true, 0u32, 22.6f32, 0usize),
+                    (m * n_kvh, hd, n_kvh, false, false, 0, 22.6, kv_off),
+                    (m * n_kvh, hd, n_kvh, false, false, 1, 0.0, kv_off),
+                    (m * n_qh, n_rel, n_qh, true, true, 0, 8.0, 0),
+                ];
+                if fused {
+                    let mut seg = [HnSeg::zeroed(); 4];
+                    let mut acc = 0u32;
+                    for (i, &(rows, vd, heads, sc, tu, mode, thr, off)) in segs.iter().enumerate() {
+                        acc += rows as u32;
+                        seg[i] = HnSeg {
+                            row_end: acc,
+                            vec_dim: vd as u32,
+                            heads: heads as u32,
+                            flags: u32::from(sc) | (u32::from(tu) << 1) | (mode << 2),
+                            out_off: off as u32,
+                            thr,
+                            _a: 0,
+                            _b: 0,
+                        };
+                    }
+                    let prm = Headnorm4Params { wg_x: acc, tau_off: 0, eps, _p: 0, seg };
+                    go(
+                        h4,
+                        &ip.l_headnorm4,
+                        &[&qb, &kb, &vb, &rb, &qsb, &rsb, &tb, &oq, &ok, &ov, &orl],
+                        bytemuck::bytes_of(&prm),
+                        acc,
+                    );
+                } else {
+                    let ins = [&qb, &kb, &vb, &rb];
+                    let scs = [Some(&qsb), None, None, Some(&rsb)];
+                    let outs = [&oq, &ok, &ov, &orl];
+                    for (i, &(rows, vd, heads, sc, tu, mode, thr, off)) in segs.iter().enumerate() {
+                        let prm = HeadnormParams {
+                            n_rows: rows as u32,
+                            vec_dim: vd as u32,
+                            heads: heads as u32,
+                            has_scale: u32::from(sc),
+                            use_tau: u32::from(tu),
+                            tau_off: 0,
+                            out_off: off as u32,
+                            mode,
+                            thr,
+                            eps,
+                            wg_x: rows as u32,
+                            _p: 0,
+                        };
+                        let dummy = &qb;
+                        go(
+                            &ip.headnorm,
+                            &base.layout_ro3_rw,
+                            &[ins[i], scs[i].unwrap_or(dummy), &tb, outs[i]],
+                            bytemuck::bytes_of(&prm),
+                            rows as u32,
+                        );
+                    }
+                }
+            }
+            let sizes = [nq, nk, nk, nr];
+            let stgs: Vec<_> = sizes.iter().map(|&n| staging_buf(&device, "s", n)).collect();
+            for ((o, st), &n) in [&oq, &ok, &ov, &orl].iter().zip(&stgs).zip(&sizes) {
+                enc.copy_buffer_to_buffer(o, 0, st, 0, (n * 4) as u64);
+            }
+            queue.submit(Some(enc.finish()));
+            let reads: Vec<(&wgpu::Buffer, usize)> = stgs.iter().zip(&sizes).map(|(b, &n)| (b, n)).collect();
+            read_staging(&device, &reads).unwrap()
+        };
+        let (a, b) = (run(true), run(false));
+        for (x, y) in a.iter().zip(&b) {
+            for (p, q) in x.iter().zip(y) {
+                assert!((p - q).abs() <= 1e-5 * q.abs().max(1.0), "{p} vs {q}");
             }
         }
     }
