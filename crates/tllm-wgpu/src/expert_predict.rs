@@ -73,6 +73,9 @@ pub struct PredictParams {
     /// Early VRAM copies are admitted when the predicted use probability beats the victim's
     /// per-token use rate by this margin (`None` = the count-credit rule).
     pub early_margin: Option<f32>,
+    /// Steer `early_margin` from the measured waste of early copies (`MoeCache::adapt_margin`); `false` when the
+    /// margin is pinned with `TLLM_EXPERT_EARLY_MARGIN`.
+    pub adapt_margin: bool,
 }
 
 impl Default for PredictParams {
@@ -96,6 +99,7 @@ impl Default for PredictParams {
             // margin is small (measured on the Qwen3-30B-A3B trace at 25% slots: hit 80% -> 97%,
             // demand copies the GPU waits for 76 -> 13 per step). The CPU-overlap policy keeps 0.5.
             early_margin: Some(if crate::expert_arena::cpu_overlap() { 0.5 } else { 0.1 }),
+            adapt_margin: true,
         }
     }
 }
@@ -116,6 +120,7 @@ impl PredictParams {
         if let Some(v) = env_f32("TLLM_EXPERT_EARLY_MARGIN") {
             // Negative turns the probability rule off (count-credit rule).
             p.early_margin = (v >= 0.0).then_some(v);
+            p.adapt_margin = false;
         }
         if let Some(v) = env_f32("TLLM_EXPERT_TAU") {
             p.tau = v.clamp(0.1, 1.0);

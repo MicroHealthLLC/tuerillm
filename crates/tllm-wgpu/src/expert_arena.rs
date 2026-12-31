@@ -216,6 +216,11 @@ impl ExpertSlots {
         self.owner.len()
     }
 
+    /// Expert id -> slot (`u32::MAX` when not resident).
+    pub(crate) fn slot_table(&self) -> &[u32] {
+        &self.slot_of
+    }
+
     /// Wave planning (GPU-only, more distinct experts than slots): put `wanted` (at most
     /// [`Self::slots`], all of whose results are already consumed or are the wave itself) into the
     /// lowest-score slots. Returns `(expert, slot)` copies.
@@ -392,6 +397,8 @@ pub(crate) struct MoeCache {
     /// Smoothed host time of one expert copy and of one layer's compute (ns), for `protect_lead`.
     copy_ns: f64,
     layer_ns: f64,
+    /// `(early loads, early loads used)` at the start of the current margin window.
+    margin_win: (u64, u64),
 }
 
 /// Routed expert uses on split layers: already in VRAM, copied into VRAM, or run on the CPU; plus
@@ -433,6 +440,13 @@ pub(crate) struct ExpertArenaStats {
     pub(crate) waves: u64,
     /// MoE layers with experts computed on the CPU (`TLLM_EXPERT_CPU_OVERLAP`, or no GPU kernel).
     pub(crate) cpu_layers: u64,
+    /// Host-tier decode (see [`crate::host_tier`]): routed expert uses served from a VRAM slot, served in place
+    /// from host memory over PCIe (no stall), and experts promoted into slots after a token.
+    pub(crate) tier_hits: u64,
+    pub(crate) tier_misses: u64,
+    pub(crate) tier_promoted: u64,
+    /// Current early-copy admission margin (see [`MoeCache::adapt_margin`]); `-1` = count-credit rule.
+    pub(crate) early_margin: f32,
 }
 
 /// Host-turn phase timers (ns, process-wide): 0 = wait for the segment readback, 1 = routing + demand copies,
@@ -473,8 +487,29 @@ impl MoeCache {
             ord_of,
             layer_of,
             top_k: shapes.iter().map(|s| s.1).collect(),
+            stats: ExpertArenaStats { early_margin: policy.early_margin.unwrap_or(-1.0), ..Default::default() },
             ..Default::default()
         }
+    }
+
+    /// Current expert -> slot table of split layer `il`.
+    pub(crate) fn slot_table(&self, il: usize) -> Option<&[u32]> {
+        self.layers.get(il)?.as_ref().map(ExpertSlots::slot_table)
+    }
+
+    /// One decode token of a host-tier layer ran with the slot table as it was; `picks` are its routed experts.
+    /// Counts the uses, then plans which of the missed experts take a slot for the next token (decayed use counts,
+    /// the same policy as [`arena_route`]) and returns those `(expert, slot)` copies.
+    pub(crate) fn tier_observe(&mut self, il: usize, picks: &[usize]) -> Vec<(usize, usize)> {
+        self.tick += 1;
+        let tick = self.tick;
+        let Some(arena) = self.layers.get_mut(il).and_then(Option::as_mut) else { return Vec::new() };
+        let hits = picks.iter().filter(|&&e| arena.is_resident(e)).count() as u64;
+        self.stats.tier_hits += hits;
+        self.stats.tier_misses += picks.len() as u64 - hits;
+        let loads = arena.plan(picks, 1, tick);
+        self.stats.tier_promoted += loads.len() as u64;
+        loads
     }
 
     pub(crate) fn count_overlap(&mut self) {
@@ -499,6 +534,39 @@ impl MoeCache {
             let per_layer = self.copy_ns * self.top_k.first().copied().unwrap_or(1) as f64;
             self.protect_lead = ((per_layer / self.layer_ns).ceil() as usize).clamp(1, la);
         }
+        self.adapt_margin();
+    }
+
+    /// Adaptive early-copy margin. An early copy that the routing then uses saves a demand stall; one it does not
+    /// use is wasted PCIe time, and on one queue (copy and compute cannot overlap) a wasted copy costs as much as a
+    /// useful one saves. So the admission margin follows the measured waste over windows of 256 early copies:
+    /// above 35% wasted raise it (fewer, surer copies), below 15% lower it. A model that sits in the page cache
+    /// wastes most early copies (84% at margin 0.1 on Qwen3-Coder-Next) and ends up near 0.6, which cut early
+    /// traffic from 157 to 41 MB/token there; a disk-bound model whose copies are mostly used drifts to 0.
+    pub(crate) fn adapt_margin(&mut self) {
+        if !crate::expert_predict::params().adapt_margin {
+            return;
+        }
+        let (loads, used) = (self.stats.pred_loads, self.stats.pred_load_hits);
+        let dl = loads.saturating_sub(self.margin_win.0);
+        if dl < 256 {
+            return;
+        }
+        let waste = 1.0 - used.saturating_sub(self.margin_win.1) as f32 / dl as f32;
+        self.margin_win = (loads, used);
+        let Some(cur) = self.layers.iter().flatten().find_map(|l| l.policy.early_margin) else { return };
+        let next = if waste > 0.35 {
+            cur + 0.05
+        } else if waste < 0.15 {
+            cur - 0.05
+        } else {
+            cur
+        }
+        .clamp(0.0, 1.0);
+        for l in self.layers.iter_mut().flatten() {
+            l.policy.early_margin = Some(next);
+        }
+        self.stats.early_margin = next;
     }
 
     /// Next split layers after `il` worth predicting, as `(layer, lead in split layers)`.
@@ -1072,6 +1140,32 @@ mod tests {
         let mut b = ExpertSlots::with_policy(8, 2, legacy());
         let l = b.plan_ahead(&[0, 1, 4], 4, 1);
         assert!(l.is_empty(), "no slot is free of predicted experts: {l:?}");
+    }
+
+    #[test]
+    fn early_margin_follows_measured_waste() {
+        let mut c = MoeCache::with_policy(
+            vec![Some((8, 2, 2))].into_iter(),
+            SlotPolicy { early_margin: Some(0.1), ..gpu_only() },
+        );
+        let m0 = c.stats.early_margin;
+        // 512 early copies, 10% used: wasteful, the margin must rise window by window.
+        for _ in 0..4 {
+            c.stats.pred_loads += 256;
+            c.stats.pred_load_hits += 25;
+            c.adapt_margin();
+        }
+        assert!(c.stats.early_margin > m0 + 0.15, "{m0} -> {}", c.stats.early_margin);
+        let high = c.stats.early_margin;
+        // Every copy used: it comes back down.
+        for _ in 0..4 {
+            c.stats.pred_loads += 256;
+            c.stats.pred_load_hits += 256;
+            c.adapt_margin();
+        }
+        assert!(c.stats.early_margin < high - 0.15, "{high} -> {}", c.stats.early_margin);
+        assert!((0.0..=1.0).contains(&c.stats.early_margin));
+        assert_eq!(c.layers[0].as_ref().unwrap().policy.early_margin, Some(c.stats.early_margin));
     }
 
     #[test]

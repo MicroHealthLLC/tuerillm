@@ -546,6 +546,10 @@ pub fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterInfo, wg
     {
         required_features |= wgpu::Features::SUBGROUP;
     }
+    // Host-visible storage buffers: the host expert tier of split MoE layers on discrete GPUs (`host_tier`).
+    if adapter.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS) && crate::host_tier::enabled() {
+        required_features |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+    }
     // Per-dispatch GPU timing for `TLLM_WGPU_PROFILE=kernels` (pass-boundary timestamps; Apple GPUs support only these).
     if crate::profile::kernels_enabled() {
         if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
