@@ -503,10 +503,38 @@ struct EngramShard {
     hi: usize,
 }
 
+fn canon_repack_bytes(w: &QuantWeight) -> usize {
+    if !w.n_in.is_multiple_of(32) {
+        return 0;
+    }
+    if crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
+        && crate::w4_marlin::W4MarlinKernels::supports_i8tc(w.ty, w.n_in)
+    {
+        return crate::w4_marlin::W4MarlinKernels::i8tc_bytes(w.ty, w.n_in, w.n_out);
+    }
+    if w.ty == GgmlType::Q8_0 && std::env::var("TLLM_W8").map_or(true, |v| v != "0") {
+        return w.bytes.len();
+    }
+    if w.ty == GgmlType::Q4K && w.n_in.is_multiple_of(256) && std::env::var("TLLM_CU8_Q4K").map_or(true, |v| v != "0") {
+        let np = w.n_out.div_ceil(64) * 64;
+        return (w.n_in / 16) * (np / 64) * 32 * 16
+            + (w.n_in / 32) * (np / 64) * 8 * 16
+            + (w.n_in / 256) * (np / 64) * 16 * 16;
+    }
+    if crate::w4_marlin::W4MarlinKernels::supports_direct_repack(w.ty) {
+        let np = w.n_out.div_ceil(64) * 64;
+        return (w.n_in / 16) * (np / 64) * 32 * 16
+            + (w.n_in / 32) * (np / 64) * 8 * 16
+            + w.n_in.div_ceil(256) * (np / 64) * 16 * 16;
+    }
+    0
+}
+
 /// Static per-GPU data.
 struct DevW {
     s: Arc<CudaStream>,
     lk: DsKernels,
+    canon: Option<crate::w4_marlin::CanonicalLinear>,
     token_embd: QuantWeight,
     lm: Option<QuantWeight>,
     output_norm: CudaSlice<f32>,
@@ -650,10 +678,14 @@ impl Dsv4Backend {
         for gi in 0..w {
             let s = tp.streams[gi].clone();
             let lk = DsKernels::load(&s, opts.cc)?;
+            let canon = crate::w4_marlin::CanonicalLinear::load(s.context()).unwrap_or_else(|e| {
+                tracing::warn!("deepseek41: CanonicalLinear PTX failed to load ({e}); using legacy kernels");
+                None
+            });
             let (e_lo, e_hi) = ((gi * per_e).min(cfg.n_experts - 1), ((gi + 1) * per_e).min(cfg.n_experts));
             ensure!(e_lo < e_hi, "GPU {gi} would hold no experts");
             let token_embd = load_w(&g, &s, "token_embd.weight")?;
-            let lm = if g.has_tensor("output.weight") { Some(load_w(&g, &s, "output.weight")?) } else { None };
+            let mut lm = if g.has_tensor("output.weight") { Some(load_w(&g, &s, "output.weight")?) } else { None };
             let output_norm = load_vec(&g, &s, "output_norm.weight")?;
             let mut layers = Vec::with_capacity(cfg.n_layers);
             for il in 0..cfg.n_layers {
@@ -770,7 +802,100 @@ impl Dsv4Backend {
             } else {
                 None
             };
-            devs.push(DevW { s, lk, token_embd, lm, output_norm, layers, engram, e_lo, e_hi });
+            if let Some(c) = &canon {
+                let mut net_extra = 0usize;
+                let mut peak_one = 0usize;
+                let mut account = |w: &QuantWeight| {
+                    if w.n_out < 64 {
+                        return;
+                    }
+                    let est = canon_repack_bytes(w);
+                    if est > 0 {
+                        net_extra = net_extra.saturating_add(est.saturating_sub(w.bytes.len()));
+                        peak_one = peak_one.max(est);
+                    }
+                };
+                if let Some(w) = lm.as_ref() {
+                    account(w);
+                }
+                for lw in &layers {
+                    account(&lw.wq_a);
+                    account(&lw.wq_b);
+                    account(&lw.wkv);
+                    for w in &lw.wo_a {
+                        account(w);
+                    }
+                    account(&lw.wo_b);
+                    if let Some(cw) = lw.comp.as_ref() {
+                        account(&cw.wkv);
+                        if let Some(w) = cw.wgate.as_ref() {
+                            account(w);
+                        }
+                        account(&cw.idx_k);
+                    }
+                    if let Some((q, p)) = lw.idx.as_ref() {
+                        account(q);
+                        account(p);
+                    }
+                    account(&lw.sh_gate);
+                    account(&lw.sh_up);
+                    account(&lw.sh_down);
+                }
+                let extra = net_extra.saturating_add(peak_one);
+                let fits = peak_one > 0
+                    && s.context()
+                        .mem_get_info()
+                        .is_ok_and(|(free, _)| (free as u64) > (extra as u64).saturating_add(3u64 << 30));
+                if fits {
+                    let mut n_rep = 0usize;
+                    let t0_r = std::time::Instant::now();
+                    let mut try_rep = |w: &mut QuantWeight| -> Result<()> {
+                        if w.n_out < 64 || !w.n_in.is_multiple_of(32) {
+                            return Ok(());
+                        }
+                        if c.repack(&s, w)? {
+                            n_rep += 1;
+                        }
+                        Ok(())
+                    };
+                    if let Some(w) = lm.as_mut() {
+                        try_rep(w)?;
+                    }
+                    for lw in &mut layers {
+                        try_rep(&mut lw.wq_a)?;
+                        try_rep(&mut lw.wq_b)?;
+                        try_rep(&mut lw.wkv)?;
+                        for w in &mut lw.wo_a {
+                            try_rep(w)?;
+                        }
+                        try_rep(&mut lw.wo_b)?;
+                        if let Some(cw) = lw.comp.as_mut() {
+                            try_rep(&mut cw.wkv)?;
+                            if let Some(w) = cw.wgate.as_mut() {
+                                try_rep(w)?;
+                            }
+                            try_rep(&mut cw.idx_k)?;
+                        }
+                        if let Some((q, p)) = lw.idx.as_mut() {
+                            try_rep(q)?;
+                            try_rep(p)?;
+                        }
+                        try_rep(&mut lw.sh_gate)?;
+                        try_rep(&mut lw.sh_up)?;
+                        try_rep(&mut lw.sh_down)?;
+                    }
+                    if n_rep > 0 {
+                        s.synchronize()?;
+                        tracing::info!(
+                            rank = gi,
+                            repacked = n_rep,
+                            ms = format_args!("{:.1}", t0_r.elapsed().as_secs_f64() * 1e3),
+                            "deepseek41: canonical TLLM-INT8/W4/Compact-U8/W8 dense repack complete"
+                        );
+                    }
+                }
+            }
+            devs.push(DevW { s, lk, canon, token_embd, lm, output_norm, layers, engram, e_lo, e_hi });
         }
         let mut max_context = opts.max_context.min(cfg.max_context).max(256);
         // the two-level candidate-block selection is not ported (same limit as the CPU reference): layers at or after
@@ -1243,7 +1368,13 @@ impl Ctx<'_> {
                         })
                     }?;
                 }
-                cw.idx_k.matmul(self.k, &mut sc.ik, &sc.compbuf, None, nb as u32)?;
+                let mut ik_done = false;
+                if let Some(can) = &self.d.canon {
+                    ik_done = can.try_matmul(self.k, &cw.idx_k, &mut sc.ik, &sc.compbuf, None, nb as u32)?;
+                }
+                if !ik_done {
+                    cw.idx_k.matmul(self.k, &mut sc.ik, &sc.compbuf, None, nb as u32)?;
+                }
                 self.k.rms_norm(&mut sc.ikn, &sc.ik, &cw.idx_k_norm, eps, nb as u32, id32)?;
                 self.rope(&mut sc.ikn, &sc.bcos[slot], &sc.bsin[slot], c.idx_dim, c.idx_dim - rd, 1, nb)?;
                 self.rope(&mut sc.compbuf, &sc.bcos[slot], &sc.bsin[slot], hd, nope, 1, nb)?;
@@ -1355,6 +1486,11 @@ impl Ctx<'_> {
         rows: usize,
     ) -> Result<()> {
         let a = if ok && w.n_in.is_multiple_of(32) { Some(act) } else { None };
+        if let Some(c) = &self.d.canon {
+            if c.try_matmul(self.k, w, y, x, a, rows as u32)? {
+                return Ok(());
+            }
+        }
         w.matmul(self.k, y, x, a, rows as u32)
     }
 
@@ -1653,7 +1789,13 @@ impl Dsv4Backend {
         ctx.hc_pre(&mut sc.head, &sc.res[cur], Some(&sc.mix_f[(c.n_layers - 1) % 2]), rows_sel, row0)?;
         ctx.k.rms_norm(&mut sc.headn, &sc.head, &ctx.d.output_norm, c.eps, rows_sel as u32, n as u32)?;
         let lm = ctx.d.lm.as_ref().unwrap_or(&ctx.d.token_embd);
-        lm.matmul(ctx.k, &mut sc.logits, &sc.headn, None, rows_sel as u32)?;
+        let mut lm_done = false;
+        if let Some(c) = &ctx.d.canon {
+            lm_done = c.try_matmul(ctx.k, lm, &mut sc.logits, &sc.headn, None, rows_sel as u32)?;
+        }
+        if !lm_done {
+            lm.matmul(ctx.k, &mut sc.logits, &sc.headn, None, rows_sel as u32)?;
+        }
         let out = ctx.s().clone_dtoh(&sc.logits.slice(0..rows_sel * c.vocab))?;
         ctx.s().synchronize()?;
         if prof {

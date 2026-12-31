@@ -2110,11 +2110,39 @@ struct Prof {
     total: f64,
 }
 
+fn canon_repack_bytes(w: &QuantWeight) -> usize {
+    if !w.n_in.is_multiple_of(32) {
+        return 0;
+    }
+    if crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
+        && crate::w4_marlin::W4MarlinKernels::supports_i8tc(w.ty, w.n_in)
+    {
+        return crate::w4_marlin::W4MarlinKernels::i8tc_bytes(w.ty, w.n_in, w.n_out);
+    }
+    if w.ty == GgmlType::Q8_0 && std::env::var("TLLM_W8").map_or(true, |v| v != "0") {
+        return w.bytes.len();
+    }
+    if w.ty == GgmlType::Q4K && w.n_in.is_multiple_of(256) && std::env::var("TLLM_CU8_Q4K").map_or(true, |v| v != "0") {
+        let np = w.n_out.div_ceil(64) * 64;
+        return (w.n_in / 16) * (np / 64) * 32 * 16
+            + (w.n_in / 32) * (np / 64) * 8 * 16
+            + (w.n_in / 256) * (np / 64) * 16 * 16;
+    }
+    if crate::w4_marlin::W4MarlinKernels::supports_direct_repack(w.ty) {
+        let np = w.n_out.div_ceil(64) * 64;
+        return (w.n_in / 16) * (np / 64) * 32 * 16
+            + (w.n_in / 32) * (np / 64) * 8 * 16
+            + w.n_in.div_ceil(256) * (np / 64) * 16 * 16;
+    }
+    0
+}
+
 pub struct InklingBackend {
     cfg: InkConfig,
     s: Arc<CudaStream>,
     k: Kernels,
     ik: InkKernels,
+    canon: Option<crate::w4_marlin::CanonicalLinear>,
     token_embd: QuantWeight,
     tok_norm: CudaSlice<f32>,
     output_res_query: CudaSlice<f32>,
@@ -2476,6 +2504,76 @@ impl InklingBackend {
                 }
             }
         }
+        let canon = crate::w4_marlin::CanonicalLinear::load(&ctx).unwrap_or_else(|e| {
+            tracing::warn!("Inkling-2: CanonicalLinear PTX failed to load ({e}); using legacy kernels");
+            None
+        });
+        if let Some(c) = &canon {
+            let mut net_extra = 0usize;
+            let mut peak_one = 0usize;
+            let mut account = |w: &QuantWeight| {
+                if w.n_out < 64 {
+                    return;
+                }
+                let est = canon_repack_bytes(w);
+                if est > 0 {
+                    net_extra = net_extra.saturating_add(est.saturating_sub(w.bytes.len()));
+                    peak_one = peak_one.max(est);
+                }
+            };
+            if let Some(lm) = lm_head.as_ref() {
+                account(lm);
+            }
+            for l in &layers {
+                for w in [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.sink_proj, &l.rel] {
+                    account(w);
+                }
+                if let Some(w) = l.k_conv_proj.as_ref() {
+                    account(w);
+                }
+                if let Some(w) = l.v_conv_proj.as_ref() {
+                    account(w);
+                }
+            }
+            let extra = net_extra.saturating_add(peak_one);
+            let fits =
+                ctx.mem_get_info().is_ok_and(|(free, _)| (free as u64) > (extra as u64).saturating_add(3u64 << 30));
+            if fits {
+                let mut n_rep = 0usize;
+                let t0 = std::time::Instant::now();
+                let mut try_rep = |w: &mut QuantWeight| -> Result<()> {
+                    if w.n_out < 64 || !w.n_in.is_multiple_of(32) {
+                        return Ok(());
+                    }
+                    if c.repack(&s, w)? {
+                        n_rep += 1;
+                    }
+                    Ok(())
+                };
+                if let Some(lm) = lm_head.as_mut() {
+                    try_rep(lm)?;
+                }
+                for l in &mut layers {
+                    for w in [&mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo, &mut l.w_gate, &mut l.sink_proj, &mut l.rel] {
+                        try_rep(w)?;
+                    }
+                    if let Some(w) = l.k_conv_proj.as_mut() {
+                        try_rep(w)?;
+                    }
+                    if let Some(w) = l.v_conv_proj.as_mut() {
+                        try_rep(w)?;
+                    }
+                }
+                if n_rep > 0 {
+                    s.synchronize()?;
+                    tracing::info!(
+                        repacked = n_rep,
+                        ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
+                        "Inkling-2: canonical TLLM-INT8/W4/Compact-U8/W8 dense repack complete"
+                    );
+                }
+            }
+        }
         let (state_off, state_floats) = cfg.state_layout();
         let n_slots = cfg.n_slots();
         let kv_dtype = KvDtype::resolve(&opts.kv_cache_dtype, opts.cc)?;
@@ -2594,6 +2692,7 @@ impl InklingBackend {
             s,
             k,
             ik,
+            canon,
             token_embd,
             tok_norm,
             output_res_query,
@@ -2918,6 +3017,11 @@ impl InklingBackend {
     /// `y = W x`; single-row decode of K-quant weights (opt-in `TLLM_INK_DENSE_ISQ`) quantizes `x` to int8 once
     /// and uses the `dp4a` mmvq kernel (the activation-less fallback is ~5x slower).
     fn matmul_w(&self, w: &QuantWeight, y: &mut CudaSlice<f32>, x: &CudaSlice<f32>, m: usize) -> Result<()> {
+        if let Some(c) = &self.canon {
+            if c.try_matmul(&self.k, w, y, x, None, m as u32)? {
+                return Ok(());
+            }
+        }
         if m == 1 && w.ty == GgmlType::Q4K && w.n_in.is_multiple_of(256) && w.n_in / 32 * 40 <= ACT_CAP {
             let mut acts = self.ik.acts.borrow_mut();
             let nb = (w.n_in / 32) as u32;

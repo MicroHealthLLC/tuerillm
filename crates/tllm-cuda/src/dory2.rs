@@ -829,6 +829,7 @@ pub struct Dory2Backend {
     s: Arc<CudaStream>,
     k: Kernels,
     dk: DoryKernels,
+    canon: Option<crate::w4_marlin::CanonicalLinear>,
     embd: QuantWeight,
     out_norm: CudaSlice<f32>,
     lm_head: Option<QuantWeight>,
@@ -870,6 +871,10 @@ impl Dory2Backend {
         let s = ctx.new_stream()?;
         k.set_stream(s.clone());
         let dk = DoryKernels::load(&s)?;
+        let canon = crate::w4_marlin::CanonicalLinear::load(&ctx).unwrap_or_else(|e| {
+            tracing::warn!("Dory2: CanonicalLinear PTX failed to load ({e}); using legacy kernels");
+            None
+        });
         let hf = src.is_hf();
         let h = cfg.hidden;
         let fvec = |name: &str| -> Result<CudaSlice<f32>> { Ok(s.clone_htod(&src.vec_f32(name)?)?) };
@@ -883,7 +888,7 @@ impl Dory2Backend {
         let embd = upload_weight(&s, &src.raw2d(&g_name(&src, "embd"))?, false, false)?;
         ensure!(embd.n_in == h, "embedding width {} != hidden {h}", embd.n_in);
         let out_norm = fvec(&g_name(&src, "norm"))?;
-        let lm_head = {
+        let mut lm_head = {
             let n = g_name(&src, "out");
             src.has(&n).then(|| src.raw2d(&n).and_then(|r| upload_weight(&s, &r, false, false))).transpose()?
         };
@@ -930,7 +935,7 @@ impl Dory2Backend {
             }
             SeamW { entry_norm: fvec(&g_name(&src, "entry_norm"))?, tab: s.clone_htod(&tab)?, has_mix }
         };
-        let su = SuW {
+        let mut su = SuW {
             w: load_proj(&s, &src, &[g_name(&src, "su")])?,
             bias: fvec(&bias_name(&g_name(&src, "su")))?,
             alpha: fvec(&g_name(&src, "alpha"))?,
@@ -1030,6 +1035,104 @@ impl Dory2Backend {
             }
         }
 
+        // ---- canonical W4/W8/INT8 Tensor-Core repack (skip embeddings) ----
+        if let Some(c) = &canon {
+            let mut extra = lm_head.as_ref().map_or(0u64, |w| w.w4_extra_bytes() as u64);
+            for (w, _) in &su.w.parts {
+                extra = extra.saturating_add(w.w4_extra_bytes() as u64);
+            }
+            for lw in &layers {
+                match &lw.mixer {
+                    Mixer::Gdp(g) => {
+                        for (w, _) in g.in_proj.parts.iter().chain(&g.out_proj.parts) {
+                            extra = extra.saturating_add(w.w4_extra_bytes() as u64);
+                        }
+                    }
+                    Mixer::Attn(a) => {
+                        for (w, _) in a.qkv.parts.iter().chain(&a.o.parts) {
+                            extra = extra.saturating_add(w.w4_extra_bytes() as u64);
+                        }
+                    }
+                    Mixer::Mlp(m) => {
+                        for (w, _) in m.up.parts.iter().chain(&m.down.parts) {
+                            extra = extra.saturating_add(w.w4_extra_bytes() as u64);
+                        }
+                    }
+                }
+                if let Some(cw) = &lw.cond {
+                    for p in [&cw.down, &cw.up].into_iter().flatten() {
+                        for (w, _) in &p.parts {
+                            extra = extra.saturating_add(w.w4_extra_bytes() as u64);
+                        }
+                    }
+                }
+            }
+            let free = ctx.mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
+            if free > extra.saturating_add(2u64 << 30) {
+                let mut n_rep = 0usize;
+                let t0 = std::time::Instant::now();
+                if let Some(w) = lm_head.as_mut() {
+                    if c.repack(&s, w)? {
+                        n_rep += 1;
+                    }
+                }
+                for (w, _) in &mut su.w.parts {
+                    if c.repack(&s, w)? {
+                        n_rep += 1;
+                    }
+                }
+                for lw in &mut layers {
+                    match &mut lw.mixer {
+                        Mixer::Gdp(g) => {
+                            for (w, _) in g.in_proj.parts.iter_mut().chain(&mut g.out_proj.parts) {
+                                if c.repack(&s, w)? {
+                                    n_rep += 1;
+                                }
+                            }
+                        }
+                        Mixer::Attn(a) => {
+                            for (w, _) in a.qkv.parts.iter_mut().chain(&mut a.o.parts) {
+                                if c.repack(&s, w)? {
+                                    n_rep += 1;
+                                }
+                            }
+                        }
+                        Mixer::Mlp(m) => {
+                            for (w, _) in m.up.parts.iter_mut().chain(&mut m.down.parts) {
+                                if c.repack(&s, w)? {
+                                    n_rep += 1;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(cw) = &mut lw.cond {
+                        for p in [&mut cw.down, &mut cw.up].into_iter().flatten() {
+                            for (w, _) in &mut p.parts {
+                                if c.repack(&s, w)? {
+                                    n_rep += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                s.synchronize()?;
+                if n_rep > 0 {
+                    tracing::info!(
+                        repacked = n_rep,
+                        extra_mib = format_args!("{:.1}", extra as f64 / (1u64 << 20) as f64),
+                        ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
+                        "Dory2: canonical TLLM-INT8/W4/Compact-U8/W8 dense repack complete"
+                    );
+                }
+            } else {
+                tracing::info!(
+                    free_mib = free >> 20,
+                    need_mib = extra.saturating_add(2u64 << 30) >> 20,
+                    "Dory2: skipping canonical repack (insufficient VRAM headroom)"
+                );
+            }
+        }
+
         // ---- KV pools ----
         let kv_dtype = KvDtype::resolve(&opts.kv_cache_dtype, opts.cc)?;
         let block_size = opts.kv_block_size.max(8);
@@ -1100,6 +1203,7 @@ impl Dory2Backend {
             s,
             k,
             dk,
+            canon,
             embd,
             out_norm,
             lm_head,
@@ -1241,7 +1345,13 @@ impl Dory2Backend {
         let mut out = self.buf(p.n_out)?;
         if p.parts.len() == 1 {
             let (w, sc) = &p.parts[0];
-            w.matmul(&self.k, &mut out, x, None, m as u32)?;
+            let done = match &self.canon {
+                Some(c) => c.try_matmul(&self.k, w, &mut out, x, None, m as u32)?,
+                None => false,
+            };
+            if !done {
+                w.matmul(&self.k, &mut out, x, None, m as u32)?;
+            }
             if *sc != 1.0 {
                 self.k.scale(&mut out, *sc, (m * p.n_out) as u32)?;
             }
@@ -1250,7 +1360,13 @@ impl Dory2Backend {
         let mut col = 0usize;
         for (w, sc) in &p.parts {
             let mut tmp = self.buf(w.n_out)?;
-            w.matmul(&self.k, &mut tmp, x, None, m as u32)?;
+            let done = match &self.canon {
+                Some(c) => c.try_matmul(&self.k, w, &mut tmp, x, None, m as u32)?,
+                None => false,
+            };
+            if !done {
+                w.matmul(&self.k, &mut tmp, x, None, m as u32)?;
+            }
             if *sc != 1.0 {
                 self.k.scale(&mut tmp, *sc, (m * w.n_out) as u32)?;
             }
@@ -1646,7 +1762,14 @@ impl Dory2Backend {
         let mut normed = self.s.alloc_zeros::<f32>(n * h)?;
         self.k.rms_norm(&mut normed, &sel, &self.out_norm, self.cfg.eps, n as u32, h as u32)?;
         let mut logits = self.s.alloc_zeros::<f32>(n * vsz)?;
-        self.lm_head.as_ref().unwrap_or(&self.embd).matmul(&self.k, &mut logits, &normed, None, n as u32)?;
+        let lm_w = self.lm_head.as_ref().unwrap_or(&self.embd);
+        let done = match &self.canon {
+            Some(c) => c.try_matmul(&self.k, lm_w, &mut logits, &normed, None, n as u32)?,
+            None => false,
+        };
+        if !done {
+            lm_w.matmul(&self.k, &mut logits, &normed, None, n as u32)?;
+        }
         let any_greedy = greedy.iter().any(|&g| g);
         let mut ids_dev = self.s.alloc_zeros::<u32>(n)?;
         if any_greedy {

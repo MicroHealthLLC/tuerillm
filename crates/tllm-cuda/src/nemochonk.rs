@@ -285,6 +285,41 @@ fn with_device_subslice_mut<T, R>(
     f(&mut view)
 }
 
+#[inline]
+fn is_canon_weight(w: &QuantWeight) -> bool {
+    w.i8tc.is_some() || w.w4.is_some() || w.w8.is_some() || w.cu8.is_some()
+}
+
+fn canon_repack_bytes(w: &QuantWeight) -> usize {
+    if !w.n_in.is_multiple_of(32) {
+        return 0;
+    }
+    if crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
+        && crate::w4_marlin::W4MarlinKernels::supports_i8tc(w.ty, w.n_in)
+    {
+        return crate::w4_marlin::W4MarlinKernels::i8tc_bytes(w.ty, w.n_in, w.n_out);
+    }
+    if w.ty == tllm_gguf::GgmlType::Q8_0 && std::env::var("TLLM_W8").map_or(true, |v| v != "0") {
+        return w.bytes.len();
+    }
+    if w.ty == tllm_gguf::GgmlType::Q4K
+        && w.n_in.is_multiple_of(256)
+        && std::env::var("TLLM_CU8_Q4K").map_or(true, |v| v != "0")
+    {
+        let np = w.n_out.div_ceil(64) * 64;
+        return (w.n_in / 16) * (np / 64) * 32 * 16
+            + (w.n_in / 32) * (np / 64) * 8 * 16
+            + (w.n_in / 256) * (np / 64) * 16 * 16;
+    }
+    if crate::w4_marlin::W4MarlinKernels::supports_direct_repack(w.ty) {
+        let np = w.n_out.div_ceil(64) * 64;
+        return (w.n_in / 16) * (np / 64) * 32 * 16
+            + (w.n_in / 32) * (np / 64) * 8 * 16
+            + w.n_in.div_ceil(256) * (np / 64) * 16 * 16;
+    }
+    0
+}
+
 /// Dense projection weight for NemoChonk: either raw GGUF `QuantWeight` or in-place repacked
 /// `Q8_0` (`qs` + `scales`, **zero extra persistent VRAM** vs raw 34-byte `Q8_0`).
 enum NcWeight {
@@ -321,7 +356,7 @@ impl NcWeight {
     #[inline]
     fn uses_dp4a(&self) -> bool {
         match self {
-            Self::Raw(w) => w.uses_dp4a(),
+            Self::Raw(w) => w.uses_dp4a() || is_canon_weight(w),
             Self::Repacked(_) => true,
         }
     }
@@ -362,6 +397,7 @@ struct NcRepackScratch {
     tmp_qs: CudaSlice<u8>,
     tmp_sc: CudaSlice<f32>,
     sk_part: CudaSlice<f32>,
+    canon: Option<crate::w4_marlin::CanonicalLinear>,
 }
 
 const NC_SK_PART_FLOATS: usize = 4 << 20;
@@ -374,12 +410,17 @@ impl NcRepackScratch {
         let qs_len = if on { rows.max(1) * dim } else { 1 };
         let sc_len = if on { (dim / 64).max(1) * cap_al * 2 } else { 1 };
         let sk_len = if on && !prefill_only { NC_SK_PART_FLOATS } else { 1 };
+        let canon = crate::w4_marlin::CanonicalLinear::load(s.context()).unwrap_or_else(|e| {
+            tracing::warn!("NemoChonk: CanonicalLinear PTX failed to load ({e}); using legacy kernels");
+            None
+        });
         Ok(Self {
             norm_qs: s.alloc_zeros::<u8>(qs_len)?,
             norm_sc: s.alloc_zeros::<f32>(sc_len)?,
             tmp_qs: s.alloc_zeros::<u8>(qs_len)?,
             tmp_sc: s.alloc_zeros::<f32>(sc_len)?,
             sk_part: s.alloc_zeros::<f32>(sk_len)?,
+            canon,
         })
     }
 
@@ -439,7 +480,14 @@ impl NcRepackScratch {
         m: u32,
     ) -> Result<()> {
         match w {
-            NcWeight::Raw(rw) => rw.matmul(k, y, x, x_act, m),
+            NcWeight::Raw(rw) => {
+                if let Some(c) = &self.canon {
+                    if c.try_matmul(k, rw, y, x, x_act, m)? {
+                        return Ok(());
+                    }
+                }
+                rw.matmul(k, y, x, x_act, m)
+            }
             NcWeight::Repacked(rp) => {
                 if m == 0 {
                     return Ok(());
@@ -2489,7 +2537,9 @@ fn np_finish(t_n: usize, tag: &str) {
 fn uses_act_q8(w: &NcWeight, t_n: usize) -> bool {
     match w {
         NcWeight::Raw(rw) => {
-            if t_n == 1 {
+            if rw.i8tc.is_some() {
+                (1..=MAX_WS_TOKENS).contains(&t_n) && rw.n_in.is_multiple_of(32)
+            } else if t_n == 1 {
                 rw.uses_dp4a()
             } else if (2..=MAX_WS_TOKENS).contains(&t_n) {
                 rw.n_in.is_multiple_of(32) && matches!(rw.ty, tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::MXFP4)
@@ -3245,6 +3295,163 @@ impl NemoChonkBackend {
             ws_d_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_WS_TOKENS * cfg.hidden)?));
             // `+ hidden`: room for the shared-expert partial riding the latent AR (AR fold).
             ws_lat_cells.push(SyncCell::new(s.alloc_zeros::<f32>(MAX_WS_TOKENS * (lat_dim_ws + cfg.hidden))?));
+        }
+
+        // CanonicalLinear GPU repack for remaining dense `NcWeight::Raw` projections (per rank).
+        for gi in 0..world {
+            let Some(c) = ws[gi].repack.canon.as_ref() else { continue };
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for NemoChonk
+            unsafe {
+                let _ = cu::cuCtxSetCurrent(tp.ctxs[gi].cu_ctx());
+            }
+            let s = &tp.streams[gi];
+            let mut net_extra = 0usize;
+            let mut peak_one = 0usize;
+            let mut account = |nw: &NcWeight| {
+                if let NcWeight::Raw(w) = nw {
+                    if w.n_out < 64 {
+                        return;
+                    }
+                    let est = canon_repack_bytes(w);
+                    if est > 0 {
+                        net_extra = net_extra.saturating_add(est.saturating_sub(w.bytes.len()));
+                        peak_one = peak_one.max(est);
+                    }
+                }
+            };
+            account(&output[gi]);
+            for lw in &layers[gi] {
+                match &lw.mixer {
+                    NcMixer::Gdp { wqkv_gate, w_ab, wo, .. } => {
+                        account(wqkv_gate);
+                        account(w_ab);
+                        account(wo);
+                    }
+                    NcMixer::LinearFallback { in_proj, out_proj, .. } => {
+                        account(in_proj);
+                        account(out_proj);
+                    }
+                    NcMixer::Attention { wq, wk, wv, wo, indexer, .. } => {
+                        account(wq);
+                        account(wk);
+                        account(wv);
+                        account(wo);
+                        if let Some(idx) = indexer.as_ref() {
+                            account(&idx.wq_b);
+                            account(&idx.wk);
+                        }
+                    }
+                }
+                match &lw.ffn {
+                    NcFfn::None => {}
+                    NcFfn::Dense { gate, up, down, .. } => {
+                        if let Some(g) = gate.as_ref() {
+                            account(g);
+                        }
+                        account(up);
+                        account(down);
+                    }
+                    NcFfn::Moe { latent_down, latent_up_sh, latent_up_full, shared, .. } => {
+                        if let Some(w) = latent_down.as_ref() {
+                            account(w);
+                        }
+                        if let Some(w) = latent_up_sh.as_ref() {
+                            account(w);
+                        }
+                        if let Some(w) = latent_up_full.as_ref() {
+                            account(w);
+                        }
+                        if let Some((sg, su, sd)) = shared.as_ref() {
+                            if let Some(w) = sg.as_ref() {
+                                account(w);
+                            }
+                            account(su);
+                            account(sd);
+                        }
+                    }
+                }
+            }
+            let extra = net_extra.saturating_add(peak_one);
+            let fits = peak_one > 0
+                && tp.ctxs[gi]
+                    .mem_get_info()
+                    .is_ok_and(|(free, _)| (free as u64) > (extra as u64).saturating_add(3u64 << 30));
+            if fits {
+                let mut n_rep = 0usize;
+                let t0 = std::time::Instant::now();
+                let mut try_rep = |nw: &mut NcWeight| -> Result<()> {
+                    if let NcWeight::Raw(w) = nw {
+                        if w.n_out < 64 || !w.n_in.is_multiple_of(32) {
+                            return Ok(());
+                        }
+                        if c.repack(s, w)? {
+                            n_rep += 1;
+                        }
+                    }
+                    Ok(())
+                };
+                try_rep(&mut output[gi])?;
+                for lw in &mut layers[gi] {
+                    match &mut lw.mixer {
+                        NcMixer::Gdp { wqkv_gate, w_ab, wo, .. } => {
+                            try_rep(wqkv_gate)?;
+                            try_rep(w_ab)?;
+                            try_rep(wo)?;
+                        }
+                        NcMixer::LinearFallback { in_proj, out_proj, .. } => {
+                            try_rep(in_proj)?;
+                            try_rep(out_proj)?;
+                        }
+                        NcMixer::Attention { wq, wk, wv, wo, indexer, .. } => {
+                            try_rep(wq)?;
+                            try_rep(wk)?;
+                            try_rep(wv)?;
+                            try_rep(wo)?;
+                            if let Some(idx) = indexer.as_mut() {
+                                try_rep(&mut idx.wq_b)?;
+                                try_rep(&mut idx.wk)?;
+                            }
+                        }
+                    }
+                    match &mut lw.ffn {
+                        NcFfn::None => {}
+                        NcFfn::Dense { gate, up, down, .. } => {
+                            if let Some(g) = gate.as_mut() {
+                                try_rep(g)?;
+                            }
+                            try_rep(up)?;
+                            try_rep(down)?;
+                        }
+                        NcFfn::Moe { latent_down, latent_up_sh, latent_up_full, shared, .. } => {
+                            if let Some(w) = latent_down.as_mut() {
+                                try_rep(w)?;
+                            }
+                            if let Some(w) = latent_up_sh.as_mut() {
+                                try_rep(w)?;
+                            }
+                            if let Some(w) = latent_up_full.as_mut() {
+                                try_rep(w)?;
+                            }
+                            if let Some((sg, su, sd)) = shared.as_mut() {
+                                if let Some(w) = sg.as_mut() {
+                                    try_rep(w)?;
+                                }
+                                try_rep(su)?;
+                                try_rep(sd)?;
+                            }
+                        }
+                    }
+                }
+                if n_rep > 0 {
+                    s.synchronize()?;
+                    tracing::info!(
+                        rank = gi,
+                        repacked = n_rep,
+                        ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
+                        "NemoChonk: canonical TLLM-INT8/W4/Compact-U8/W8 dense repack complete"
+                    );
+                }
+            }
         }
 
         Ok(Self {
@@ -5860,6 +6067,8 @@ fn exec_ffn_shard(
                 if let (NcWeight::Raw(gwr), NcWeight::Raw(upr)) = (gw, up) {
                     if (1..=8).contains(&t_n)
                         && h.is_multiple_of(32)
+                        && !is_canon_weight(gwr)
+                        && !is_canon_weight(upr)
                         && (*act_kind != 2 || cfg.sqrelu_clamp <= 0.0)
                         && matches!(gwr.ty, tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::MXFP4)
                         && matches!(upr.ty, tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::MXFP4)
@@ -5980,6 +6189,8 @@ fn exec_ffn_shard(
                     if let (NcWeight::Raw(sgwr), NcWeight::Raw(sur)) = (sgw, su) {
                         if (1..=8).contains(&t_n)
                             && h.is_multiple_of(32)
+                            && !is_canon_weight(sgwr)
+                            && !is_canon_weight(sur)
                             && matches!(sgwr.ty, tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::MXFP4)
                             && matches!(sur.ty, tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::MXFP4)
                         {

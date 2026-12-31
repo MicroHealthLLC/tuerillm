@@ -1469,6 +1469,33 @@ fn nh_w8a8_min() -> usize {
     *V.get_or_init(|| std::env::var("TLLM_NH_W8A8_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX))
 }
 
+fn canon_repack_bytes(w: &QuantWeight) -> usize {
+    if !w.n_in.is_multiple_of(32) {
+        return 0;
+    }
+    if crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
+        && crate::w4_marlin::W4MarlinKernels::supports_i8tc(w.ty, w.n_in)
+    {
+        return crate::w4_marlin::W4MarlinKernels::i8tc_bytes(w.ty, w.n_in, w.n_out);
+    }
+    if w.ty == GgmlType::Q8_0 && std::env::var("TLLM_W8").map_or(true, |v| v != "0") {
+        return w.bytes.len();
+    }
+    if w.ty == GgmlType::Q4K && w.n_in.is_multiple_of(256) && std::env::var("TLLM_CU8_Q4K").map_or(true, |v| v != "0") {
+        let np = w.n_out.div_ceil(64) * 64;
+        return (w.n_in / 16) * (np / 64) * 32 * 16
+            + (w.n_in / 32) * (np / 64) * 8 * 16
+            + (w.n_in / 256) * (np / 64) * 16 * 16;
+    }
+    if crate::w4_marlin::W4MarlinKernels::supports_direct_repack(w.ty) {
+        let np = w.n_out.div_ceil(64) * 64;
+        return (w.n_in / 16) * (np / 64) * 32 * 16
+            + (w.n_in / 32) * (np / 64) * 8 * 16
+            + w.n_in.div_ceil(256) * (np / 64) * 16 * 16;
+    }
+    0
+}
+
 struct NhRank {
     rank: usize,
     world: usize,
@@ -1478,6 +1505,7 @@ struct NhRank {
     k: Kernels,
     nk: NhKernels,
     gm: Arc<GroupedMoe>,
+    canon: Option<crate::w4_marlin::CanonicalLinear>,
     embd: QuantWeight,
     out_norm: Option<CudaSlice<f32>>,
     lm_head: Option<QuantWeight>,
@@ -1632,8 +1660,14 @@ impl NemotronHBackend {
 
             let embd = upload_weight(&s, &src.raw2d(&src.global("embd"))?, false, false)?;
             ensure!(embd.n_in == h, "embedding width {} != hidden {h}", embd.n_in);
+            let canon = crate::w4_marlin::CanonicalLinear::load(ctx).unwrap_or_else(|e| {
+                tracing::warn!(
+                    "Nemotron-H [rank {gi}]: CanonicalLinear PTX failed to load ({e}); using legacy kernels"
+                );
+                None
+            });
             let out_norm = (gi == 0).then(|| fvec(&src.global("norm"))).transpose()?;
-            let lm_head = if gi == 0 {
+            let mut lm_head = if gi == 0 {
                 let n = src.global("out");
                 src.has(&n).then(|| src.raw2d(&n).and_then(|r| upload_weight(&s, &r, false, false))).transpose()?
             } else {
@@ -1760,6 +1794,103 @@ impl NemotronHBackend {
                 }
             }
 
+            if let Some(c) = &canon {
+                let mut net_extra = 0usize;
+                let mut peak_one = 0usize;
+                let mut account = |w: &QuantWeight| {
+                    let est = canon_repack_bytes(w);
+                    if est > 0 {
+                        net_extra = net_extra.saturating_add(est.saturating_sub(w.bytes.len()));
+                        peak_one = peak_one.max(est);
+                    }
+                };
+                if let Some(lm) = lm_head.as_ref() {
+                    account(lm);
+                }
+                for lw in &layers {
+                    match lw {
+                        LayerW::Mamba(mw) => {
+                            account(&mw.in_proj);
+                            account(&mw.out_proj);
+                        }
+                        LayerW::Attn(aw) => {
+                            account(&aw.q);
+                            account(&aw.k);
+                            account(&aw.v);
+                            account(&aw.o);
+                        }
+                        LayerW::Moe(mw) => {
+                            if let Some(w) = mw.up_sh.as_ref() {
+                                account(w);
+                            }
+                            if let Some(w) = mw.down_sh.as_ref() {
+                                account(w);
+                            }
+                        }
+                        LayerW::Mlp(mw) => {
+                            account(&mw.up);
+                            account(&mw.down);
+                        }
+                    }
+                }
+                let extra = net_extra.saturating_add(peak_one);
+                let fits =
+                    ctx.mem_get_info().is_ok_and(|(free, _)| (free as u64) > (extra as u64).saturating_add(3u64 << 30));
+                if fits {
+                    let mut n_rep = 0usize;
+                    let t0 = std::time::Instant::now();
+                    let mut try_rep = |w: &mut QuantWeight| -> Result<()> {
+                        if !w.n_in.is_multiple_of(32) {
+                            return Ok(());
+                        }
+                        let old_ptr = w.bytes.device_ptr(&s).0;
+                        if c.repack(&s, w)? {
+                            dense_frag.borrow_mut().remove(&old_ptr);
+                            n_rep += 1;
+                        }
+                        Ok(())
+                    };
+                    if let Some(lm) = lm_head.as_mut() {
+                        try_rep(lm)?;
+                    }
+                    for lw in &mut layers {
+                        match lw {
+                            LayerW::Mamba(mw) => {
+                                try_rep(&mut mw.in_proj)?;
+                                try_rep(&mut mw.out_proj)?;
+                            }
+                            LayerW::Attn(aw) => {
+                                try_rep(&mut aw.q)?;
+                                try_rep(&mut aw.k)?;
+                                try_rep(&mut aw.v)?;
+                                try_rep(&mut aw.o)?;
+                            }
+                            LayerW::Moe(mw) => {
+                                if let Some(w) = mw.up_sh.as_mut() {
+                                    try_rep(w)?;
+                                }
+                                if let Some(w) = mw.down_sh.as_mut() {
+                                    try_rep(w)?;
+                                }
+                            }
+                            LayerW::Mlp(mw) => {
+                                try_rep(&mut mw.up)?;
+                                try_rep(&mut mw.down)?;
+                            }
+                        }
+                    }
+                    if n_rep > 0 {
+                        s.synchronize()?;
+                        tracing::info!(
+                            rank = gi,
+                            repacked = n_rep,
+                            ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
+                            "Nemotron-H: canonical TLLM-INT8/W4/Compact-U8/W8 dense repack complete"
+                        );
+                    }
+                }
+            }
+
             let (ne, tk) = (cfg.n_exp.max(1), cfg.top_k.max(1));
             let moe_ff = cfg.moe_ff.max(32);
             let moe_bufs = MoeScratch {
@@ -1792,6 +1923,7 @@ impl NemotronHBackend {
                 k,
                 nk,
                 gm: gms[gi].clone(),
+                canon,
                 embd,
                 out_norm,
                 lm_head,
@@ -2027,6 +2159,11 @@ impl NhRank {
         act: Option<&CudaSlice<u8>>,
         out: &mut CudaSlice<f32>,
     ) -> Result<()> {
+        if let Some(c) = &self.canon {
+            if c.try_matmul(&self.k, w, out, x, act, b.m as u32)? {
+                return Ok(());
+            }
+        }
         let dm = nh_dense_min();
         if dm > 0 && (dm..=crate::moe::MAX_TOKENS).contains(&b.m) && !self.dense_frag.is_empty() {
             if let Some(fd) = self.dense_frag.get(&w.bytes.device_ptr(&self.s).0) {
@@ -2596,7 +2733,14 @@ impl NhRank {
         let mut normed = self.s.alloc_zeros::<f32>(n * h)?;
         self.k.rms_norm(&mut normed, &sel, out_norm, self.cfg.eps, n as u32, h as u32)?;
         let mut logits = self.s.alloc_zeros::<f32>(n * v)?;
-        self.lm_head.as_ref().unwrap_or(&self.embd).matmul(&self.k, &mut logits, &normed, None, n as u32)?;
+        let lm_w = self.lm_head.as_ref().unwrap_or(&self.embd);
+        let mut lm_done = false;
+        if let Some(c) = &self.canon {
+            lm_done = c.try_matmul(&self.k, lm_w, &mut logits, &normed, None, n as u32)?;
+        }
+        if !lm_done {
+            lm_w.matmul(&self.k, &mut logits, &normed, None, n as u32)?;
+        }
         self.lap("lm_head");
         let mut ids_dev = self.s.alloc_zeros::<u32>(n)?;
         if greedy.iter().any(|&g| g) {

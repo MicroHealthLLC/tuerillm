@@ -255,6 +255,31 @@ fn dev_addr<T>(s: &CudaStream, sl: &CudaSlice<T>) -> u64 {
     p
 }
 
+/// True when a `QuantWeight` has been repacked into canonical `TLLM-INT8`/`W4`/`W8`/`Compact-U8`
+/// layout (so `w.bytes` holds only a 16-byte stub and raw-byte fused kernels must be skipped).
+#[inline]
+fn is_canon_repacked(w: &QuantWeight) -> bool {
+    w.i8tc.is_some() || w.w4.is_some() || w.w8.is_some() || w.cu8.is_some()
+}
+
+fn gemma_weight_extra(gw: &GemmaWeight) -> u64 {
+    match gw {
+        GemmaWeight::Raw(w) => w.w4_extra_bytes() as u64,
+        GemmaWeight::Repacked(_) => 0,
+    }
+}
+
+fn gemma_weight_repack(
+    c: &crate::w4_marlin::CanonicalLinear,
+    s: &Arc<CudaStream>,
+    gw: &mut GemmaWeight,
+) -> Result<bool> {
+    match gw {
+        GemmaWeight::Raw(w) => c.repack(s, w),
+        GemmaWeight::Repacked(_) => Ok(false),
+    }
+}
+
 /// Linear weight for Gemma layers: either raw GGUF `QuantWeight` or in-place repacked `Q8_0`
 /// (`qs` + `scales`, **zero extra VRAM** vs raw 34-byte `Q8_0`, enabling all-consumer `cp.async`
 /// prefill GEMM and zero-SMEM coalesced decode GEMV/Split-K).
@@ -455,7 +480,8 @@ impl LayerWeights {
             GemmaFfn::Fused(w_gu) => {
                 // Prefill (raw Q8_0 path): GEMM + GeGLU + ActQ8 in one launch.
                 if let (GemmaWeight::Raw(w_raw), Some(g), Some(a_in), Some(out)) = (w_gu, gk, act_in, gated_out) {
-                    if w_raw.ty == GgmlType::Q8_0
+                    if !is_canon_repacked(w_raw)
+                        && w_raw.ty == GgmlType::Q8_0
                         && self.ffn_down.uses_dp4a()
                         && g.ffn_gated(out, &w_raw.bytes, a_in, m, h as u32, iu)?
                     {
@@ -471,7 +497,7 @@ impl LayerWeights {
             }
             GemmaFfn::Split { gate: wg, up: wu } => {
                 if let (GemmaWeight::Raw(wgr), GemmaWeight::Raw(wur)) = (wg, wu) {
-                    if m == 1 && act_in.is_none() {
+                    if m == 1 && act_in.is_none() && !is_canon_repacked(wgr) && !is_canon_repacked(wur) {
                         k.ffn_gate_up_gguf(gate, &wgr.bytes, wgr.ty, &wur.bytes, wur.ty, normed, h as u32, iu, 1)?;
                     } else {
                         wg.matmul(k, gk, gate, normed, act_in, m)?;
@@ -517,7 +543,7 @@ impl LayerWeights {
             }
             GemmaFfn::Split { gate: wg, up: wu } => {
                 if let (GemmaWeight::Raw(wgr), GemmaWeight::Raw(wur)) = (wg, wu) {
-                    if m == 1 && act_h.is_none() {
+                    if m == 1 && act_h.is_none() && !is_canon_repacked(wgr) && !is_canon_repacked(wur) {
                         k.ffn_gate_up_gguf(gate, &wgr.bytes, wgr.ty, &wur.bytes, wur.ty, normed, h as u32, iu, 1)?;
                         return Ok(());
                     }
@@ -860,6 +886,7 @@ pub struct GemmaBackend {
     vision: Option<crate::gemma_vision::VisionTower>,
     /// Gemma-only kernels (FlashInfer-style decode attention); `None` = shared kernels.
     gk: Option<gk::GemmaK>,
+    canon: Option<Arc<crate::w4_marlin::CanonicalLinear>>,
 }
 
 /// Dequantize `n` values of any GGUF row from raw bytes (host helper for PLE table).
@@ -881,11 +908,17 @@ fn qmm(
     act: Option<&CudaSlice<u8>>,
     m: u32,
 ) -> Result<()> {
+    if let Some(c) = gk.and_then(|g| g.canon()) {
+        if c.try_matmul(k, w, y, x, act, m)? {
+            return Ok(());
+        }
+    }
     static SK_MIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let sk_min =
         *SK_MIN.get_or_init(|| std::env::var("TLLM_GEMMA_SK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(12));
     if let (Some(g), Some(a)) = (gk, act) {
-        if w.ty == GgmlType::Q8_0
+        if !is_canon_repacked(w)
+            && w.ty == GgmlType::Q8_0
             && m >= sk_min.max(2)
             && m <= 64
             && g.w8a8_sk(y, &w.bytes, a, m, w.n_in as u32, w.n_out as u32)?
@@ -1471,10 +1504,19 @@ impl GemmaBackend {
         };
         let mut k = Kernels::load(&ctx)?;
         k.set_stream(s.clone());
-        let gk = gk::GemmaK::load(&ctx, &s).unwrap_or_else(|e| {
+        let mut gk = gk::GemmaK::load(&ctx, &s).unwrap_or_else(|e| {
             tracing::warn!("gemma_k kernels unavailable ({e:#}); using the shared decode attention");
             None
         });
+        let canon = crate::w4_marlin::CanonicalLinear::load(&ctx)
+            .unwrap_or_else(|e| {
+                tracing::warn!("Gemma 4: CanonicalLinear PTX failed to load ({e}); using legacy kernels");
+                None
+            })
+            .map(Arc::new);
+        if let Some(g_k) = gk.as_mut() {
+            g_k.set_canon(canon.clone());
+        }
         let g = Gguf::open(&path)?;
 
         let ple_isq = if isq == IsqMode::None && !std::env::var("TLLM_GEMMA_PLE_F32").is_ok_and(|v| v == "1") {
@@ -1602,13 +1644,13 @@ impl GemmaBackend {
 
         let output_norm = f32t("output_norm.weight")?.0;
         let token_embd_gpu = QuantWeight::load_2d(&g, &s, "token_embd.weight", IsqMode::None)?;
-        let output_gpu = g.has_tensor("output.weight").then(|| qw("output.weight")).transpose()?;
+        let mut output_gpu = g.has_tensor("output.weight").then(|| qw("output.weight")).transpose()?;
         let per_layer_proj_norm = f32t("per_layer_proj_norm.weight")?.1;
         let pn_scaled: Vec<f32> = per_layer_proj_norm.iter().map(|w| w / 2f32.sqrt()).collect();
         let pn_gpu = s.clone_htod(&pn_scaled)?;
         let hd_max = cfg.head_dim_global.max(cfg.head_dim_swa);
         let ones_hd = s.clone_htod(&vec![1.0f32; hd_max])?;
-        let ple_proj_w_gpu = gw_ple("per_layer_model_proj.weight")?;
+        let mut ple_proj_w_gpu = gw_ple("per_layer_model_proj.weight")?;
 
         let ple_tok_t = g.tensor("per_layer_token_embd.weight")?;
         let ple_token_embd_gpu =
@@ -1617,6 +1659,118 @@ impl GemmaBackend {
             } else {
                 None
             };
+
+        // Repack dense `GemmaWeight::Raw` weights and untied `output_gpu` into canonical
+        // `TLLM-INT8`/`W4`/`Compact-U8`/`W8` (keeping `GemmaWeight::Repacked` Q8_0 layers untouched
+        // so fused GeGLU + Split-ActQ8 + zero-SMEM GEMV stay active, and skipping embeddings).
+        if let (Some(c), Some(_)) = (&canon, &gk) {
+            let mut extra = output_gpu.as_ref().map_or(0u64, |w| w.w4_extra_bytes() as u64);
+            extra = extra.saturating_add(gemma_weight_extra(&ple_proj_w_gpu));
+            for lw in &layers {
+                match &lw.qkv {
+                    GemmaQkv::Fused(w) => extra = extra.saturating_add(gemma_weight_extra(w)),
+                    GemmaQkv::Split { wq, wk, wv } => {
+                        extra = extra.saturating_add(gemma_weight_extra(wq));
+                        if let Some(w) = wk {
+                            extra = extra.saturating_add(gemma_weight_extra(w));
+                        }
+                        if let Some(w) = wv {
+                            extra = extra.saturating_add(gemma_weight_extra(w));
+                        }
+                    }
+                }
+                match &lw.ffn {
+                    GemmaFfn::Fused(w) => extra = extra.saturating_add(gemma_weight_extra(w)),
+                    GemmaFfn::Split { gate, up } => {
+                        extra = extra.saturating_add(gemma_weight_extra(gate)).saturating_add(gemma_weight_extra(up));
+                    }
+                }
+                for w in [&lw.wo, &lw.ffn_down, &lw.ple_inp_gate, &lw.ple_proj] {
+                    extra = extra.saturating_add(gemma_weight_extra(w));
+                }
+            }
+            let free = ctx.mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
+            if free > extra.saturating_add(2u64 << 30) {
+                let mut n_rep = 0usize;
+                let t0 = std::time::Instant::now();
+                if let Some(w) = output_gpu.as_mut() {
+                    if c.repack(&s, w)? {
+                        n_rep += 1;
+                    }
+                }
+                if gemma_weight_repack(c, &s, &mut ple_proj_w_gpu)? {
+                    n_rep += 1;
+                }
+                for lw in &mut layers {
+                    match &mut lw.qkv {
+                        GemmaQkv::Fused(w) => {
+                            if gemma_weight_repack(c, &s, w)? {
+                                n_rep += 1;
+                            }
+                        }
+                        GemmaQkv::Split { wq, wk, wv } => {
+                            if gemma_weight_repack(c, &s, wq)? {
+                                n_rep += 1;
+                            }
+                            if let Some(w) = wk {
+                                if gemma_weight_repack(c, &s, w)? {
+                                    n_rep += 1;
+                                }
+                            }
+                            if let Some(w) = wv {
+                                if gemma_weight_repack(c, &s, w)? {
+                                    n_rep += 1;
+                                }
+                            }
+                        }
+                    }
+                    match &mut lw.ffn {
+                        GemmaFfn::Fused(w) => {
+                            if gemma_weight_repack(c, &s, w)? {
+                                n_rep += 1;
+                            }
+                        }
+                        GemmaFfn::Split { gate, up } => {
+                            if gemma_weight_repack(c, &s, gate)? {
+                                n_rep += 1;
+                            }
+                            if gemma_weight_repack(c, &s, up)? {
+                                n_rep += 1;
+                            }
+                        }
+                    }
+                    for w in [&mut lw.wo, &mut lw.ffn_down, &mut lw.ple_inp_gate, &mut lw.ple_proj] {
+                        if gemma_weight_repack(c, &s, w)? {
+                            n_rep += 1;
+                        }
+                    }
+                }
+                if n_rep > 0 {
+                    s.synchronize()?;
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA mempool trim after repack
+                    unsafe {
+                        let mut pool: sys::CUmemoryPool = std::ptr::null_mut();
+                        if sys::cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device()) == sys::CUresult::CUDA_SUCCESS
+                            && !pool.is_null()
+                        {
+                            let _ = sys::cuMemPoolTrimTo(pool, 0);
+                        }
+                    }
+                    tracing::info!(
+                        repacked = n_rep,
+                        extra_mib = format_args!("{:.1}", extra as f64 / (1u64 << 20) as f64),
+                        ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
+                        "Gemma 4: canonical TLLM-INT8/W4/Compact-U8/W8 dense repack complete"
+                    );
+                }
+            } else {
+                tracing::info!(
+                    free_mib = free >> 20,
+                    need_mib = extra.saturating_add(2u64 << 30) >> 20,
+                    "Gemma 4: skipping canonical repack (insufficient VRAM headroom)"
+                );
+            }
+        }
 
         let mut rope_freqs = None;
         if g.has_tensor("rope_freqs.weight") {
@@ -1698,6 +1852,7 @@ impl GemmaBackend {
             next_fallback_block: 0,
             vision: None,
             gk,
+            canon,
         })
     }
 
@@ -1996,7 +2151,15 @@ impl GemmaBackend {
         // --- head: output_norm, tied/untied LM head, final softcap ---
         k.rms_norm(&mut normed, &x, &self.output_norm, c.eps, m, hu)?;
         let mut logits = s.alloc_zeros::<f32>(t_n * c.vocab)?;
-        self.output_gpu.as_ref().unwrap_or(&self.token_embd_gpu).matmul(k, &mut logits, &normed, None, m)?;
+        qmm(
+            k,
+            self.gk.as_ref(),
+            self.output_gpu.as_ref().unwrap_or(&self.token_embd_gpu),
+            &mut logits,
+            &normed,
+            None,
+            m,
+        )?;
         if c.final_softcap > 0.0 {
             k.softcap(&mut logits, c.final_softcap, (t_n * c.vocab) as u32)?;
         }
@@ -2340,7 +2503,15 @@ impl GemmaBackend {
         if all_logits {
             k.rms_norm(&mut normed, &x, &self.output_norm, c.eps, m, hu)?;
             let mut logits = s.alloc_zeros::<f32>(t_n * c.vocab)?;
-            self.output_gpu.as_ref().unwrap_or(&self.token_embd_gpu).matmul(k, &mut logits, &normed, None, m)?;
+            qmm(
+                k,
+                self.gk.as_ref(),
+                self.output_gpu.as_ref().unwrap_or(&self.token_embd_gpu),
+                &mut logits,
+                &normed,
+                None,
+                m,
+            )?;
             if c.final_softcap > 0.0 {
                 k.softcap(&mut logits, c.final_softcap, (t_n * c.vocab) as u32)?;
             }
@@ -2369,7 +2540,15 @@ impl GemmaBackend {
             None
         };
         let mut logits = s.alloc_zeros::<f32>(c.vocab)?;
-        self.output_gpu.as_ref().unwrap_or(&self.token_embd_gpu).matmul(k, &mut logits, &last_normed, lm_act, 1)?;
+        qmm(
+            k,
+            self.gk.as_ref(),
+            self.output_gpu.as_ref().unwrap_or(&self.token_embd_gpu),
+            &mut logits,
+            &last_normed,
+            lm_act,
+            1,
+        )?;
         if c.final_softcap > 0.0 {
             k.softcap(&mut logits, c.final_softcap, c.vocab as u32)?;
         }
@@ -2583,7 +2762,15 @@ impl GemmaBackend {
         let th = std::time::Instant::now();
         k.rms_norm(&mut normed, &x, &self.output_norm, c.eps, m, hu)?;
         let mut logits = s.alloc_zeros::<f32>(b * c.vocab)?;
-        self.output_gpu.as_ref().unwrap_or(&self.token_embd_gpu).matmul(k, &mut logits, &normed, None, m)?;
+        qmm(
+            k,
+            self.gk.as_ref(),
+            self.output_gpu.as_ref().unwrap_or(&self.token_embd_gpu),
+            &mut logits,
+            &normed,
+            None,
+            m,
+        )?;
         if c.final_softcap > 0.0 {
             k.softcap(&mut logits, c.final_softcap, (b * c.vocab) as u32)?;
         }
@@ -3646,7 +3833,7 @@ impl GemmaBackend {
                 k.rms_norm(&mut ws.normed, src_last, output_norm, c.eps, 1, hu)?;
                 None
             };
-            lm_w.matmul(k, &mut ws.logits_1, &ws.normed, lm_act, 1)?;
+            qmm(k, gk.as_ref(), lm_w, &mut ws.logits_1, &ws.normed, lm_act, 1)?;
             if c.final_softcap > 0.0 && !(fast_greedy && *skip_greedy_softcap) {
                 k.softcap(&mut ws.logits_1, c.final_softcap, c.vocab as u32)?;
             }
@@ -4229,7 +4416,7 @@ impl GemmaBackend {
                 if prof.detail {
                     let mut ran_gated = false;
                     if let (GemmaFfn::Fused(GemmaWeight::Raw(w_gu)), Some(g)) = (&lw.ffn, gk.as_ref()) {
-                        if ffn_q8 && w_gu.ty == GgmlType::Q8_0 && lw.ffn_down.uses_dp4a() {
+                        if ffn_q8 && !is_canon_repacked(w_gu) && w_gu.ty == GgmlType::Q8_0 && lw.ffn_down.uses_dp4a() {
                             ran_gated =
                                 g.ffn_gated(&mut pws.ffn_act, &w_gu.bytes, &pws.x_act, m, h as u32, inter as u32)?;
                         }
@@ -4354,7 +4541,7 @@ impl GemmaBackend {
                     None
                 };
                 let mut logits = s.alloc_zeros::<f32>(t_n * c.vocab)?;
-                lm_w.matmul(k, &mut logits, &pws.normed, lm_act, m)?;
+                qmm(k, gk.as_ref(), lm_w, &mut logits, &pws.normed, lm_act, m)?;
                 if c.final_softcap > 0.0 {
                     k.softcap(&mut logits, c.final_softcap, (t_n * c.vocab) as u32)?;
                 }
@@ -4371,7 +4558,7 @@ impl GemmaBackend {
                 k.rms_norm(&mut ws.normed, &ws.last_x, output_norm, c.eps, 1, hu)?;
                 None
             };
-            lm_w.matmul(k, &mut ws.logits_1, &ws.normed, lm_act, 1)?;
+            qmm(k, gk.as_ref(), lm_w, &mut ws.logits_1, &ws.normed, lm_act, 1)?;
             if c.final_softcap > 0.0 && !(fast_greedy && *skip_greedy_softcap) {
                 k.softcap(&mut ws.logits_1, c.final_softcap, c.vocab as u32)?;
             }
@@ -4521,7 +4708,7 @@ impl GemmaBackend {
         if all_logits {
             k.rms_norm(&mut normed, &x, &self.output_norm, c.eps, m, hu)?;
             let mut logits = self.s.alloc_zeros::<f32>(t_n * c.vocab)?;
-            lm_w.matmul(k, &mut logits, &normed, None, m)?;
+            qmm(k, self.gk.as_ref(), lm_w, &mut logits, &normed, None, m)?;
             if c.final_softcap > 0.0 {
                 k.softcap(&mut logits, c.final_softcap, (t_n * c.vocab) as u32)?;
             }
@@ -4538,7 +4725,7 @@ impl GemmaBackend {
             k.rms_norm(&mut self.ws.normed, &self.ws.last_x, &self.output_norm, c.eps, 1, hu)?;
             None
         };
-        lm_w.matmul(k, &mut self.ws.logits_1, &self.ws.normed, lm_act, 1)?;
+        qmm(k, self.gk.as_ref(), lm_w, &mut self.ws.logits_1, &self.ws.normed, lm_act, 1)?;
         if c.final_softcap > 0.0 && !(fast_greedy && self.skip_greedy_softcap) {
             k.softcap(&mut self.ws.logits_1, c.final_softcap, c.vocab as u32)?;
         }
@@ -4780,7 +4967,15 @@ impl GemmaBackend {
 
         k.rms_norm(&mut normed, &x, &self.output_norm, c.eps, m, hu)?;
         let mut logits = self.s.alloc_zeros::<f32>(b * c.vocab)?;
-        self.output_gpu.as_ref().unwrap_or(&self.token_embd_gpu).matmul(k, &mut logits, &normed, None, m)?;
+        qmm(
+            k,
+            self.gk.as_ref(),
+            self.output_gpu.as_ref().unwrap_or(&self.token_embd_gpu),
+            &mut logits,
+            &normed,
+            None,
+            m,
+        )?;
         if c.final_softcap > 0.0 {
             k.softcap(&mut logits, c.final_softcap, (b * c.vocab) as u32)?;
         }
@@ -4864,7 +5059,10 @@ impl GemmaBackend {
         let stream = self.ctx.new_stream()?;
         let mut gk = Kernels::load(&self.ctx)?;
         gk.set_stream(stream.clone());
-        let gemma_k = gk::GemmaK::load(&self.ctx, &stream)?;
+        let mut gemma_k = gk::GemmaK::load(&self.ctx, &stream)?;
+        if let Some(g_k) = gemma_k.as_mut() {
+            g_k.set_canon(self.canon.clone());
+        }
         let z = |n: usize| stream.alloc_zeros::<f32>(n);
         let pn_host: Vec<f32> = self.per_layer_proj_norm.iter().map(|w| w / 2f32.sqrt()).collect();
         let mut gd = GemmaGraphDecode {
@@ -5113,7 +5311,7 @@ impl GemmaBackend {
             }
         }
         k.rms_norm(&mut gd.normed, &gd.x, &self.output_norm, c.eps, m, hu)?;
-        self.output_gpu.as_ref().unwrap_or(&self.token_embd_gpu).matmul(k, &mut gd.logits, &gd.normed, None, m)?;
+        qmm(k, gemma_k, self.output_gpu.as_ref().unwrap_or(&self.token_embd_gpu), &mut gd.logits, &gd.normed, None, m)?;
         if c.final_softcap > 0.0 {
             k.softcap(&mut gd.logits, c.final_softcap, c.vocab as u32)?;
         }
@@ -5556,6 +5754,7 @@ pub mod gk {
         num_sms: u32,
         /// `cp.async` multi-stage attention variant loaded (sm_80+).
         pub pipelined: bool,
+        canon: Option<Arc<crate::w4_marlin::CanonicalLinear>>,
     }
 
     impl GemmaK {
@@ -5766,7 +5965,17 @@ pub mod gk {
                 sk,
                 num_sms,
                 pipelined,
+                canon: None,
             }))
+        }
+
+        pub fn set_canon(&mut self, canon: Option<Arc<crate::w4_marlin::CanonicalLinear>>) {
+            self.canon = canon;
+        }
+
+        #[inline]
+        pub fn canon(&self) -> Option<&crate::w4_marlin::CanonicalLinear> {
+            self.canon.as_deref()
         }
 
         /// True when the repacked `Q8_0` all-consumer prefill + decode GEMM suite is loaded.

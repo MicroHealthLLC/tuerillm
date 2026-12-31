@@ -1,22 +1,334 @@
 #version 450
 /*
- * TLLM-W4 Canonical Compute Kernel for Intel Arc/Xe2 + AMD Vulkan (`SPIR-V`).
+ * TLLM-INT8 & Legacy TLLM-W4 Canonical Compute Kernel for Intel Arc/Xe2 + AMD Vulkan (`SPIR-V`).
  *
- * Shares the exact `W4` (group=32 + LutKind) contract from `kernels/common/w4_w8_spec.h`.
- * Set `-DTLLM_USE_COOP_MAT=1` when building the `VK_KHR_cooperative_matrix` tile variant
- * for Intel XMX / AMD RDNA3+ WMMA (`M >= 8`).
+ * Phase 2 canonical `TLLM-INT8` mode (`-DTLLM_INT8=1`) matches `kernels/cuda/tllm_int8_marlin.cu`:
+ *   - Reads `ActQ8` (`{f32 d, i32 sum_q, i8 qs[32]}`, 40 B / 10 uint per 32-K group) DIRECTLY
+ *     with ZERO FP16 activation cast!
+ *   - Formats (`p.fmt`):
+ *       0 = Q8_0    (1.000x VRAM, 34 B / 32 wt, raw i8, zero dequant)
+ *       1 = Q4_K    (1.028x VRAM, 148 B / 256 wt, q4[0..15] x s8 ActQ8 - dmin*m*sum_q)
+ *       2 = IQ3_S   (4.3125 bpw, compact s8 + f16 d/256, 2*q4 - 15)
+ *       3 = IQ3_XXS (4.3125 bpw, compact s8 + f16 d/256, LUT16, 0.25x in d)
+ *       4 = IQ4_XS  (4.3125 bpw, compact s8 + f16 d/256, IQ4NL LUT16)
+ *       5 = IQ2_XXS (4.3125 bpw, 1-scale k=32, LUT {-43,-25,-8,8,25,43}, 0.125x in d)
+ *       6 = IQ2_XS  (4.3125 bpw, per-16 scale, k=16 split, LUT, 0.125x in d)
+ *       7 = IQ2_S   (4.3125 bpw, per-16 scale, k=16 split, LUT, 0.125x in d)
+ *   - Paths:
+ *       `-DTLLM_INT8=1`                      -> `GL_EXT_integer_dot_product` (`dotPacked4x8EXT`) GEMV
+ *       `-DTLLM_INT8=1 -DTLLM_USE_COOP_MAT=1`-> `GL_KHR_cooperative_matrix` INT8 `16x16x16` MMA
+ *       `-DTLLM_INT8=1 -DTLLM_MOE_STREAM=1`  -> zero-repack expert-streaming MoE (`grid.y = n_pairs`)
  *
- * Build:
+ * Legacy `TLLM-W4A16` build commands (unchanged):
  *   glslangValidator -V --target-env vulkan1.3 tllm_w4_w8.comp -o tllm_w4_w8.gemv.spv
  *   glslangValidator -V --target-env vulkan1.3 -DTLLM_USE_COOP_MAT=1 tllm_w4_w8.comp -o tllm_w4_w8.coop.spv
+ *
+ * Canonical `TLLM-INT8` build commands:
+ *   glslangValidator -V --target-env vulkan1.3 -DTLLM_INT8=1 tllm_w4_w8.comp -o tllm_i8.dot.spv
+ *   glslangValidator -V --target-env vulkan1.3 -DTLLM_INT8=1 -DTLLM_USE_COOP_MAT=1 tllm_w4_w8.comp -o tllm_i8.coop.spv
+ *   glslangValidator -V --target-env vulkan1.3 -DTLLM_INT8=1 -DTLLM_MOE_STREAM=1 tllm_w4_w8.comp -o tllm_i8.moe.spv
  */
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef TLLM_INT8
+#extension GL_EXT_integer_dot_product : require
+#endif
 #ifdef TLLM_USE_COOP_MAT
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #endif
+
+#ifdef TLLM_INT8
+
+const uint FMT_Q8_0    = 0u;
+const uint FMT_Q4_K    = 1u;
+const uint FMT_IQ3_S   = 2u;
+const uint FMT_IQ3_XXS = 3u;
+const uint FMT_IQ4_XS  = 4u;
+const uint FMT_IQ2_XXS = 5u;
+const uint FMT_IQ2_XS  = 6u;
+const uint FMT_IQ2_S   = 7u;
+
+const int LUT_IQ3XXS_S8[16] = int[16](-62,-52,-44,-36,-28,-20,-12,-4, 4,12,20,28,36,44,52,62);
+const int LUT_IQ4NL_S8[16]  = int[16](-127,-104,-83,-65,-49,-35,-22,-10, 1,13,25,38,53,69,89,113);
+const int LUT_IQ2_S8[8]     = int[8](-43,-25,-8, 8,25,43, 0,0);
+
+/* Bindings: `act_q8` stores 10 uints / 32-K group: [0]=f32 d, [1]=i32 sum_q, [2..9]=i8 qs[32]. */
+layout(set = 0, binding = 0) writeonly buffer OutBuf    { float out_y[]; };
+layout(set = 0, binding = 1) readonly  buffer ActQ8Buf  { uint  act_q8[]; };
+layout(set = 0, binding = 2) readonly  buffer QBuf      { uint  Q[]; };       /* Q4/Q4C/Q4_K words (lo=k[i], hi=k[i+16]) */
+layout(set = 0, binding = 3) readonly  buffer RawQ8Buf  { uint8_t W8[]; };    /* raw Q8_0 (34 B/32 wt, zero repack) */
+layout(set = 0, binding = 4) readonly  buffer ScBuf     { uint8_t SC[]; };    /* SM (Q4_K) or SC (Q4C/IQ2*) */
+layout(set = 0, binding = 5) readonly  buffer DBuf      { float16_t D[]; };   /* DD (Q4_K: 2 f16/sb) or D (1 f16/sb) */
+#ifdef TLLM_MOE_STREAM
+layout(set = 0, binding = 6) readonly  buffer EidBuf    { uint  eids[]; };
+layout(set = 0, binding = 7) readonly  buffer WtBuf     { float weights[]; };
+#endif
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint K;
+    uint N;
+    uint fmt;
+    uint top_k;
+    uint q_stride_u32;   /* per-expert stride in uints (Q4/Q4C/Q4_K) or bytes (Q8_0) */
+    uint sc_stride_b;    /* per-expert stride in bytes */
+    uint d_stride_h;     /* per-expert stride in float16 elements */
+} p;
+
+int dec_i8_code(uint q) {
+    if (p.fmt == FMT_Q4_K)    return int(q); /* 0..15 fits non-negatively in signed int8! */
+    if (p.fmt == FMT_IQ3_S)   return int(q) * 2 - 15;
+    if (p.fmt == FMT_IQ3_XXS) return LUT_IQ3XXS_S8[q];
+    if (p.fmt == FMT_IQ4_XS)  return LUT_IQ4NL_S8[q];
+    return LUT_IQ2_S8[q & 7u];
+}
+
+int dec_i8_nib4(uint packed4) {
+    int c0 = dec_i8_code( packed4        & 0xFu) & 0xFF;
+    int c1 = dec_i8_code((packed4 >>  8) & 0xFu) & 0xFF;
+    int c2 = dec_i8_code((packed4 >> 16) & 0xFu) & 0xFF;
+    int c3 = dec_i8_code((packed4 >> 24) & 0xFu) & 0xFF;
+    return c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
+}
+
+int ld_q8_word(uint byte_off) {
+    return int(uint(W8[byte_off])
+             | (uint(W8[byte_off + 1u]) << 8)
+             | (uint(W8[byte_off + 2u]) << 16)
+             | (uint(W8[byte_off + 3u]) << 24));
+}
+
+float ld_q8_scale(uint byte_off) {
+    uint bits = uint(W8[byte_off]) | (uint(W8[byte_off + 1u]) << 8);
+    return float(unpackHalf2x16(bits).x);
+}
+
+float eval_group_dot(uint row, uint g, uint a_off, uint q_off_u32, uint w8_off_b, uint sc_off_b, uint d_off_h) {
+    uint k_groups = p.K >> 5;
+    uint k_sb     = p.K >> 8;
+    uint sb       = g >> 3;
+    uint ib       = g & 7u;
+    float da      = uintBitsToFloat(act_q8[a_off]);
+    int   sa      = int(act_q8[a_off + 1u]);
+
+    if (p.fmt == FMT_Q8_0) {
+        uint bp = w8_off_b + (row * k_groups + g) * 34u;
+        float dw = ld_q8_scale(bp);
+        int idot = 0;
+        for (uint wi = 0u; wi < 8u; ++wi) {
+            idot += dotPacked4x8EXT(ld_q8_word(bp + 2u + wi * 4u), int(act_q8[a_off + 2u + wi]));
+        }
+        return float(idot) * (da * dw);
+    }
+
+    uint qb = q_off_u32 + (row * k_groups + g) * 4u;
+    if (p.fmt == FMT_Q4_K) {
+        uint sm_b = sc_off_b + (row * k_sb + sb) * 16u;
+        uint dd_h = d_off_h  + (row * k_sb + sb) * 2u;
+        float sw = float(D[dd_h])      * float(uint(SC[sm_b + ib]));
+        float mn = float(D[dd_h + 1u]) * float(uint(SC[sm_b + 8u + ib]));
+        int idot = 0;
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            uint w4 = Q[qb + wi];
+            idot += dotPacked4x8EXT(int( w4       & 0x0F0F0F0Fu), int(act_q8[a_off + 2u + wi]));
+            idot += dotPacked4x8EXT(int((w4 >> 4) & 0x0F0F0F0Fu), int(act_q8[a_off + 6u + wi]));
+        }
+        return (float(idot) * sw - float(sa) * mn) * da;
+    }
+
+    int dot_lo = 0;
+    int dot_hi = 0;
+    for (uint wi = 0u; wi < 4u; ++wi) {
+        uint w4 = Q[qb + wi];
+        dot_lo += dotPacked4x8EXT(dec_i8_nib4( w4       & 0x0F0F0F0Fu), int(act_q8[a_off + 2u + wi]));
+        dot_hi += dotPacked4x8EXT(dec_i8_nib4((w4 >> 4) & 0x0F0F0F0Fu), int(act_q8[a_off + 6u + wi]));
+    }
+    float d_sb = float(D[d_off_h + row * k_sb + sb]);
+    uint sc_idx = sc_off_b + row * k_groups + g;
+    if (p.fmt == FMT_IQ2_XS || p.fmt == FMT_IQ2_S) {
+        uint scp = uint(SC[sc_idx]);
+        int s_lo = int(1u + 2u * (scp & 0xFu));
+        int s_hi = int(1u + 2u * (scp >> 4));
+        return float(dot_lo * s_lo + dot_hi * s_hi) * (da * d_sb);
+    }
+    if (p.fmt == FMT_IQ2_XXS) {
+        return float(dot_lo + dot_hi) * (da * d_sb * float(uint(SC[sc_idx])));
+    }
+    /* IQ3_S, IQ3_XXS, IQ4_XS: signed int8 scale. */
+    return float(dot_lo + dot_hi) * (da * d_sb * float(int(int8_t(SC[sc_idx]))));
+}
+
+#ifdef TLLM_USE_COOP_MAT
+/*
+ * `VK_KHR_cooperative_matrix` INT8 `16x16x16` MMA (Intel Arc/Xe2 XMX & AMD RDNA3/4 WMMA).
+ * Reads `ActQ8` directly with zero FP16 activation cast and applies exact per-32 (or per-16
+ * for `IQ2_XS`/`IQ2_S`) scale in `f32` after `int32` cooperative MMA.
+ */
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+shared int8_t shA_i8[16 * 16];
+shared int8_t shB_i8[16 * 16];
+shared int    shC_i32[16 * 16];
+shared float  shAcc_f32[16 * 16];
+shared float  shDa[16];
+shared int    shSa[16];
+shared float  shSw[16];
+shared float  shMn[16];
+
+void main() {
+    uint m0 = gl_WorkGroupID.y * 16u;
+    uint n0 = gl_WorkGroupID.x * 16u;
+    uint tid = gl_LocalInvocationID.x;
+    uint k_groups = p.K >> 5;
+    uint k_sb     = p.K >> 8;
+
+    for (uint i = tid; i < 256u; i += 32u) shAcc_f32[i] = 0.0;
+    barrier();
+
+    for (uint g = 0u; g < k_groups; ++g) {
+        uint sb = g >> 3;
+        uint ib = g & 7u;
+        if (tid < 16u) {
+            uint row = n0 + tid;
+            if (m0 + tid < p.M) {
+                uint a_off = ((m0 + tid) * k_groups + g) * 10u;
+                shDa[tid] = uintBitsToFloat(act_q8[a_off]);
+                shSa[tid] = int(act_q8[a_off + 1u]);
+            } else {
+                shDa[tid] = 0.0;
+                shSa[tid] = 0;
+            }
+            if (row < p.N) {
+                if (p.fmt == FMT_Q8_0) {
+                    shSw[tid] = ld_q8_scale((row * k_groups + g) * 34u);
+                    shMn[tid] = 0.0;
+                } else if (p.fmt == FMT_Q4_K) {
+                    uint dd_h = (row * k_sb + sb) * 2u;
+                    uint sm_b = (row * k_sb + sb) * 16u;
+                    shSw[tid] = float(D[dd_h])      * float(uint(SC[sm_b + ib]));
+                    shMn[tid] = float(D[dd_h + 1u]) * float(uint(SC[sm_b + 8u + ib]));
+                } else if (p.fmt == FMT_IQ2_XS || p.fmt == FMT_IQ2_S) {
+                    uint scp = uint(SC[row * k_groups + g]);
+                    float d_sb = float(D[row * k_sb + sb]);
+                    shSw[tid] = d_sb * float(1u + 2u * (scp & 0xFu));
+                    shMn[tid] = d_sb * float(1u + 2u * (scp >> 4));
+                } else if (p.fmt == FMT_IQ2_XXS) {
+                    shSw[tid] = float(D[row * k_sb + sb]) * float(uint(SC[row * k_groups + g]));
+                    shMn[tid] = shSw[tid];
+                } else {
+                    shSw[tid] = float(D[row * k_sb + sb]) * float(int(int8_t(SC[row * k_groups + g])));
+                    shMn[tid] = shSw[tid];
+                }
+            } else {
+                shSw[tid] = 0.0;
+                shMn[tid] = 0.0;
+            }
+        }
+        barrier();
+
+        /* Two k=16 INT8 cooperative-matrix tiles cover each 32-K group. */
+        for (uint half_k = 0u; half_k < 2u; ++half_k) {
+            for (uint i = tid; i < 256u; i += 32u) {
+                uint r = i >> 4, c = i & 15u;
+                int8_t av = int8_t(0);
+                if (m0 + r < p.M) {
+                    uint a_off = ((m0 + r) * k_groups + g) * 10u;
+                    uint word = act_q8[a_off + 2u + half_k * 4u + (c >> 2)];
+                    av = int8_t((word >> ((c & 3u) * 8u)) & 0xFFu);
+                }
+                shA_i8[i] = av;
+            }
+            for (uint i = tid; i < 256u; i += 32u) {
+                uint kk = i >> 4, n = i & 15u;
+                uint row = n0 + n;
+                int8_t bv = int8_t(0);
+                if (row < p.N) {
+                    if (p.fmt == FMT_Q8_0) {
+                        bv = int8_t(W8[(row * k_groups + g) * 34u + 2u + half_k * 16u + kk]);
+                    } else {
+                        uint w4 = Q[(row * k_groups + g) * 4u + (kk >> 2)];
+                        uint nib = (w4 >> ((kk & 3u) * 8u + half_k * 4u)) & 0xFu;
+                        bv = int8_t(dec_i8_code(nib));
+                    }
+                }
+                shB_i8[i] = bv;
+            }
+            barrier();
+
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+            coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+                coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+            coopMatLoad(matA, shA_i8, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matB, shB_i8, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(matA, matB, acc);
+            coopMatStore(acc, shC_i32, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+
+            for (uint i = tid; i < 256u; i += 32u) {
+                uint r = i >> 4, n = i & 15u;
+                float sw = ((p.fmt == FMT_IQ2_XS || p.fmt == FMT_IQ2_S) && half_k == 1u) ? shMn[n] : shSw[n];
+                float v = float(shC_i32[i]) * sw;
+                if (p.fmt == FMT_Q4_K && half_k == 0u) {
+                    v -= float(shSa[r]) * shMn[n];
+                }
+                shAcc_f32[i] += v * shDa[r];
+            }
+            barrier();
+        }
+    }
+
+    for (uint i = tid; i < 256u; i += 32u) {
+        uint r = i >> 4, n = i & 15u;
+        if (m0 + r < p.M && n0 + n < p.N) {
+            out_y[(m0 + r) * p.N + n0 + n] = shAcc_f32[i];
+        }
+    }
+}
+#else
+/*
+ * `GL_EXT_integer_dot_product` (`dotPacked4x8EXT`) direct `ActQ8` GEMV / zero-repack MoE.
+ */
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= p.N) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint k_groups = p.K >> 5;
+
+#ifdef TLLM_MOE_STREAM
+    uint pair = gl_WorkGroupID.y;
+    uint eid  = eids[pair];
+    uint tok  = pair / p.top_k;
+    float rw  = weights[pair];
+    uint q_off_u32 = eid * p.q_stride_u32;
+    uint w8_off_b  = eid * p.q_stride_u32; /* byte stride when fmt == FMT_Q8_0 */
+    uint sc_off_b  = eid * p.sc_stride_b;
+    uint d_off_h   = eid * p.d_stride_h;
+    float acc = 0.0;
+    for (uint g = lane; g < k_groups; g += 32u) {
+        uint a_off = (tok * k_groups + g) * 10u;
+        acc += eval_group_dot(row, g, a_off, q_off_u32, w8_off_b, sc_off_b, d_off_h);
+    }
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) out_y[pair * p.N + row] = sum * rw;
+#else
+    for (uint m = 0u; m < p.M; ++m) {
+        float acc = 0.0;
+        for (uint g = lane; g < k_groups; g += 32u) {
+            uint a_off = (m * k_groups + g) * 10u;
+            acc += eval_group_dot(row, g, a_off, 0u, 0u, 0u, 0u);
+        }
+        float sum = subgroupAdd(acc);
+        if (lane == 0u) out_y[m * p.N + row] = sum;
+    }
+#endif
+}
+#endif
+
+#else /* Legacy TLLM-W4A16 path (unchanged). */
 
 layout(set = 0, binding = 0) writeonly buffer OutBuf { float out_y[]; };
 layout(set = 0, binding = 1) readonly  buffer ABuf   { float16_t A[]; };
@@ -123,3 +435,5 @@ void main() {
     }
 }
 #endif
+
+#endif /* TLLM_INT8 */

@@ -606,6 +606,7 @@ pub struct LingBackend {
     s: Arc<CudaStream>,
     k: Kernels,
     lk: LingKernels,
+    canon: Option<crate::w4_marlin::CanonicalLinear>,
     layers: Vec<Layer>,
     token_embd: Option<QuantWeight>,
     out_norm: CudaSlice<f32>,
@@ -712,6 +713,10 @@ impl LingBackend {
         let mut k = Kernels::load(&ctx)?;
         k.set_stream(s.clone());
         let lk = LingKernels::load(&s, opts.cc)?;
+        let canon = crate::w4_marlin::CanonicalLinear::load(&ctx).unwrap_or_else(|e| {
+            tracing::warn!("Ling: CanonicalLinear PTX failed to load ({e}); using legacy kernels");
+            None
+        });
         let g = Gguf::open(path)?;
         let c = &cfg;
         let t0 = std::time::Instant::now();
@@ -786,7 +791,7 @@ impl LingBackend {
         }
         let token_embd = if first { Some(load_w(&g, &s, "token_embd.weight")?) } else { None };
         let out_norm = load_vec(&g, &s, "output_norm.weight")?;
-        let lm_head = if !last {
+        let mut lm_head = if !last {
             None
         } else if g.has_tensor("output.weight") {
             Some(load_w(&g, &s, "output.weight")?)
@@ -884,6 +889,119 @@ impl LingBackend {
         }
         let dense_scratch: DenseScratch =
             (Some(s.alloc_zeros::<u16>(max_w)?), Some(s.alloc_zeros::<u16>(max_rows * max_in)?));
+        // ---- canonical W4/W8/INT8 Tensor-Core repack (non-expert, skip embeddings & router) ----
+        if let Some(c) = &canon {
+            let mut extra = lm_head.as_ref().map_or(0u64, |w| w.w4_extra_bytes() as u64);
+            for l in &layers {
+                match &l.mix {
+                    Mix::Kda(w) => {
+                        for qw in [&w.q, &w.k, &w.v, &w.f_a, &w.g_a, &w.beta, &w.out] {
+                            extra = extra.saturating_add(qw.w4_extra_bytes() as u64);
+                        }
+                    }
+                    Mix::Mla(w) => {
+                        for qw in [&w.kv_a, &w.gate, &w.out] {
+                            extra = extra.saturating_add(qw.w4_extra_bytes() as u64);
+                        }
+                        match &w.q {
+                            QProj::Plain(q) => extra = extra.saturating_add(q.w4_extra_bytes() as u64),
+                            QProj::Lora { a, b, .. } => {
+                                extra = extra
+                                    .saturating_add(a.w4_extra_bytes() as u64)
+                                    .saturating_add(b.w4_extra_bytes() as u64);
+                            }
+                        }
+                    }
+                }
+                match &l.ffn {
+                    Ffn::Dense { gate, up, down } => {
+                        for qw in [gate, up, down] {
+                            extra = extra.saturating_add(qw.w4_extra_bytes() as u64);
+                        }
+                    }
+                    Ffn::Moe(m) => {
+                        for qw in [&m.sh_gate, &m.sh_up, &m.sh_down] {
+                            extra = extra.saturating_add(qw.w4_extra_bytes() as u64);
+                        }
+                    }
+                    Ffn::Pending => {}
+                }
+            }
+            let free = ctx.mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
+            if free > extra.saturating_add(3u64 << 30) {
+                let mut n_rep = 0usize;
+                let tr = std::time::Instant::now();
+                if let Some(w) = lm_head.as_mut() {
+                    if c.repack(&s, w)? {
+                        n_rep += 1;
+                    }
+                }
+                for l in &mut layers {
+                    match &mut l.mix {
+                        Mix::Kda(w) => {
+                            for qw in [&mut w.q, &mut w.k, &mut w.v, &mut w.f_a, &mut w.g_a, &mut w.beta, &mut w.out] {
+                                if c.repack(&s, qw)? {
+                                    n_rep += 1;
+                                }
+                            }
+                        }
+                        Mix::Mla(w) => {
+                            for qw in [&mut w.kv_a, &mut w.gate, &mut w.out] {
+                                if c.repack(&s, qw)? {
+                                    n_rep += 1;
+                                }
+                            }
+                            match &mut w.q {
+                                QProj::Plain(q) => {
+                                    if c.repack(&s, q)? {
+                                        n_rep += 1;
+                                    }
+                                }
+                                QProj::Lora { a, b, .. } => {
+                                    if c.repack(&s, a)? {
+                                        n_rep += 1;
+                                    }
+                                    if c.repack(&s, b)? {
+                                        n_rep += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    match &mut l.ffn {
+                        Ffn::Dense { gate, up, down } => {
+                            for qw in [gate, up, down] {
+                                if c.repack(&s, qw)? {
+                                    n_rep += 1;
+                                }
+                            }
+                        }
+                        Ffn::Moe(m) => {
+                            for qw in [&mut m.sh_gate, &mut m.sh_up, &mut m.sh_down] {
+                                if c.repack(&s, qw)? {
+                                    n_rep += 1;
+                                }
+                            }
+                        }
+                        Ffn::Pending => {}
+                    }
+                }
+                if n_rep > 0 {
+                    tracing::info!(
+                        repacked = n_rep,
+                        extra_mib = format_args!("{:.1}", extra as f64 / (1u64 << 20) as f64),
+                        ms = format_args!("{:.1}", tr.elapsed().as_secs_f64() * 1e3),
+                        "Ling: canonical TLLM-INT8/W4/Compact-U8/W8 dense repack complete"
+                    );
+                }
+            } else {
+                tracing::info!(
+                    free_mib = free >> 20,
+                    need_mib = extra.saturating_add(3u64 << 30) >> 20,
+                    "Ling: skipping canonical repack (insufficient VRAM headroom)"
+                );
+            }
+        }
         s.synchronize()?;
         tracing::info!("Ling: {n_res} MoE layers resident in VRAM ({:.1}s total)", t0.elapsed().as_secs_f32());
         Ok(Self {
@@ -892,6 +1010,7 @@ impl LingBackend {
             s,
             k,
             lk,
+            canon,
             layers,
             token_embd,
             out_norm,
@@ -999,10 +1118,15 @@ impl LingBackend {
         act: &CudaSlice<u8>,
         m: usize,
     ) -> Result<()> {
+        let a = if m == 1 && w.n_in.is_multiple_of(32) { Some(act) } else { None };
+        if let Some(c) = &self.canon {
+            if c.try_matmul(&self.k, w, y, x, a, m as u32)? {
+                return Ok(());
+            }
+        }
         if m > 1 && self.dense_prefill(w, y, x, m)? {
             return Ok(());
         }
-        let a = if m == 1 && w.n_in.is_multiple_of(32) { Some(act) } else { None };
         w.matmul(&self.k, y, x, a, m as u32)
     }
 

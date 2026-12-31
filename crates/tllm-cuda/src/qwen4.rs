@@ -811,54 +811,119 @@ impl Qwen4Backend {
             inject: false,
         };
         let mut lm_head = load_w(&g, &s, "output.weight")?;
+        let is_shared_q8 = |m: &MoeW| {
+            m.sh_gate.ty == GgmlType::Q8_0
+                && m.sh_up.ty == GgmlType::Q8_0
+                && m.sh_down.ty == GgmlType::Q8_0
+                && cfg.n_ff_shared.is_multiple_of(32)
+                && m.sh_gate.bytes.len() > 16
+                && m.sh_up.bytes.len() > 16
+                && m.sh_down.bytes.len() > 16
+        };
         if let Some(c) = &canon {
-            let mut n_rep = 0usize;
-            let t0 = std::time::Instant::now();
-            if c.repack(&s, &mut lm_head)? {
-                n_rep += 1;
-            }
-            if c.repack(&s, &mut head.down)? {
-                n_rep += 1;
-            }
-            if c.repack(&s, &mut head.up)? {
-                n_rep += 1;
-            }
-            for lw in &mut layers {
-                if c.repack(&s, &mut lw.hc_attn.down)? {
-                    n_rep += 1;
+            let mut extra = lm_head.w4_extra_bytes() as u64;
+            extra = extra.saturating_add(head.down.w4_extra_bytes() as u64);
+            extra = extra.saturating_add(head.up.w4_extra_bytes() as u64);
+            for lw in &layers {
+                for w in [&lw.hc_attn.down, &lw.hc_attn.up, &lw.hc_ffn.down, &lw.hc_ffn.up] {
+                    extra = extra.saturating_add(w.w4_extra_bytes() as u64);
                 }
-                if c.repack(&s, &mut lw.hc_attn.up)? {
-                    n_rep += 1;
-                }
-                if c.repack(&s, &mut lw.hc_ffn.down)? {
-                    n_rep += 1;
-                }
-                if c.repack(&s, &mut lw.hc_ffn.up)? {
-                    n_rep += 1;
-                }
-                match &mut lw.mixer {
+                match &lw.mixer {
                     Mixer::Gdn(gn) => {
-                        for w in [&mut gn.qkvz, &mut gn.ba, &mut gn.out] {
-                            if c.repack(&s, w)? {
-                                n_rep += 1;
-                            }
+                        for w in [&gn.qkvz, &gn.ba, &gn.out] {
+                            extra = extra.saturating_add(w.w4_extra_bytes() as u64);
                         }
                     }
                     Mixer::Attn(a) => {
-                        for w in [&mut a.q, &mut a.k, &mut a.v, &mut a.o, &mut a.iq, &mut a.ik] {
+                        for w in [&a.q, &a.k, &a.v, &a.o, &a.iq, &a.ik] {
+                            extra = extra.saturating_add(w.w4_extra_bytes() as u64);
+                        }
+                    }
+                }
+                // Keep Q8_0 shared experts raw so the m=1 dual-stream `q4_sh_gu` + `gemv_q8` path stays valid.
+                if !is_shared_q8(&lw.moe) {
+                    for w in [&lw.moe.sh_gate, &lw.moe.sh_up, &lw.moe.sh_down] {
+                        extra = extra.saturating_add(w.w4_extra_bytes() as u64);
+                    }
+                }
+                if let Some(ple) = &lw.ple {
+                    extra = extra.saturating_add(ple.key.w4_extra_bytes() as u64);
+                    extra = extra.saturating_add(ple.value.w4_extra_bytes() as u64);
+                }
+            }
+            let free = ctx.mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
+            if free > extra.saturating_add(2u64 << 30) {
+                let mut n_rep = 0usize;
+                let t0 = std::time::Instant::now();
+                if c.repack(&s, &mut lm_head)? {
+                    n_rep += 1;
+                }
+                if c.repack(&s, &mut head.down)? {
+                    n_rep += 1;
+                }
+                if c.repack(&s, &mut head.up)? {
+                    n_rep += 1;
+                }
+                for lw in &mut layers {
+                    if c.repack(&s, &mut lw.hc_attn.down)? {
+                        n_rep += 1;
+                    }
+                    if c.repack(&s, &mut lw.hc_attn.up)? {
+                        n_rep += 1;
+                    }
+                    if c.repack(&s, &mut lw.hc_ffn.down)? {
+                        n_rep += 1;
+                    }
+                    if c.repack(&s, &mut lw.hc_ffn.up)? {
+                        n_rep += 1;
+                    }
+                    match &mut lw.mixer {
+                        Mixer::Gdn(gn) => {
+                            for w in [&mut gn.qkvz, &mut gn.ba, &mut gn.out] {
+                                if c.repack(&s, w)? {
+                                    n_rep += 1;
+                                }
+                            }
+                        }
+                        Mixer::Attn(a) => {
+                            for w in [&mut a.q, &mut a.k, &mut a.v, &mut a.o, &mut a.iq, &mut a.ik] {
+                                if c.repack(&s, w)? {
+                                    n_rep += 1;
+                                }
+                            }
+                        }
+                    }
+                    if !is_shared_q8(&lw.moe) {
+                        for w in [&mut lw.moe.sh_gate, &mut lw.moe.sh_up, &mut lw.moe.sh_down] {
                             if c.repack(&s, w)? {
                                 n_rep += 1;
                             }
                         }
                     }
+                    if let Some(ple) = &mut lw.ple {
+                        if c.repack(&s, &mut ple.key)? {
+                            n_rep += 1;
+                        }
+                        if c.repack(&s, &mut ple.value)? {
+                            n_rep += 1;
+                        }
+                    }
                 }
-            }
-            s.synchronize()?;
-            if n_rep > 0 {
-                tracing::info!(
-                    repacked = n_rep,
-                    ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
-                    "Qwen4: canonical TLLM-W4/Compact-U8/W8 dense repack complete"
+                s.synchronize()?;
+                if n_rep > 0 {
+                    tracing::info!(
+                        repacked = n_rep,
+                        extra_mb = extra >> 20,
+                        free_mb = free >> 20,
+                        ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
+                        "Qwen4: canonical TLLM-W4/Compact-U8/W8/INT8 dense repack complete"
+                    );
+                }
+            } else {
+                tracing::warn!(
+                    extra_mb = extra >> 20,
+                    free_mb = free >> 20,
+                    "Qwen4: skipping canonical dense repack (insufficient VRAM headroom)"
                 );
             }
         }
@@ -1263,8 +1328,22 @@ impl Qwen4Backend {
 
     fn run_ple(&self, sc: &mut Scratch, w: &PleW, st: &mut SeqState, m: usize) -> Result<()> {
         let c = &self.cfg;
-        w.key.matmul(&self.k, &mut sc.ple_key, &sc.ple_emb, None, m as u32)?;
-        w.value.matmul(&self.k, &mut sc.ple_val, &sc.ple_emb, None, m as u32)?;
+        let ple_k_done = if let Some(c) = &self.canon {
+            c.try_matmul(&self.k, &w.key, &mut sc.ple_key, &sc.ple_emb, None, m as u32)?
+        } else {
+            false
+        };
+        if !ple_k_done {
+            w.key.matmul(&self.k, &mut sc.ple_key, &sc.ple_emb, None, m as u32)?;
+        }
+        let ple_v_done = if let Some(c) = &self.canon {
+            c.try_matmul(&self.k, &w.value, &mut sc.ple_val, &sc.ple_emb, None, m as u32)?
+        } else {
+            false
+        };
+        if !ple_v_done {
+            w.value.matmul(&self.k, &mut sc.ple_val, &sc.ple_emb, None, m as u32)?;
+        }
         let (d, hc, eps) = (c.hidden as u32, c.hc as u32, c.eps);
         {
             let mut lb = self.s.launch_builder(&self.qk.ple_pre);
@@ -1482,7 +1561,10 @@ impl Qwen4Backend {
         let shared_q8 = w.sh_gate.ty == GgmlType::Q8_0
             && w.sh_up.ty == GgmlType::Q8_0
             && w.sh_down.ty == GgmlType::Q8_0
-            && nsh.is_multiple_of(32);
+            && nsh.is_multiple_of(32)
+            && w.sh_gate.bytes.len() > 16
+            && w.sh_up.bytes.len() > 16
+            && w.sh_down.bytes.len() > 16;
         let fast_shared = m == 1 && shared_q8;
         let par = fast_shared && self.gprof.is_none() && std::env::var_os("TLLM_Q4_NO_PAR").is_none();
         let ss = if par { &self.s2 } else { &self.s };
