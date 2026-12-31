@@ -535,6 +535,14 @@ const MMVQ_TYPES: [(tllm_gguf::GgmlType, &str, u32); 24] = {
 
 /// First `MMVQ_TYPES` entry that already had a dedicated tuned kernel before the `mmvq` port.
 const MMVQ_LEGACY_FROM: usize = 19;
+/// Dynamic shared memory of `mmq_<type>_nt{1,2,4,8}`: two stages of 64 raw weight rows (`nch` 16-byte chunks covering a
+/// block plus its misalignment, 16 B bank pad) and two stages of `8 * NT` `ActQ8` token rows (336 B).
+fn mmq_smem_bytes(block_bytes: u32, nt: u32) -> u32 {
+    let nch = (block_bytes + 29) / 16;
+    2 * 64 * (16 * nch + 16) + 2 * 336 * 8 * nt
+}
+/// Upper bound passed to `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` for the mmq kernels (Q5_K, `NT = 8`: 69.6 KiB).
+const MMQ_SMEM_MAX: i32 = 96 * 1024;
 
 /// Routes the legacy types through `mmvq` regardless of the environment (unit tests; [`prefer_native_mmvq`]).
 pub(crate) static MMVQ_LEGACY_FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1078,12 +1086,16 @@ impl Kernels {
                         return None;
                     }
                     let m = m80.as_ref()?;
-                    Some([
-                        m.load_function(&format!("mmq_{n}_nt1")).ok()?,
-                        m.load_function(&format!("mmq_{n}_nt2")).ok()?,
-                        m.load_function(&format!("mmq_{n}_nt4")).ok()?,
-                        m.load_function(&format!("mmq_{n}_nt8")).ok()?,
-                    ])
+                    let load = |nt: u32| -> Option<CudaFunction> {
+                        let f = m.load_function(&format!("mmq_{n}_nt{nt}")).ok()?;
+                        f.set_attribute(
+                            cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            MMQ_SMEM_MAX,
+                        )
+                        .ok()?;
+                        Some(f)
+                    };
+                    Some([load(1)?, load(2)?, load(4)?, load(8)?])
                 })
                 .collect(),
         })
@@ -2979,7 +2991,9 @@ impl Kernels {
     ) -> Result<bool> {
         let Some(idx) = self.mmvq_index(ty, n_in) else { return Ok(false) };
         let mc = self.mmvq.as_ref().and_then(|q| q.mc[idx].as_ref());
-        let mmq = self.mmq_iq.get(idx).and_then(|f| f.as_ref()).filter(|_| n_in.is_multiple_of(256));
+        // The mmq kernels copy whole 16-byte chunks around each row block: the last row needs 16 bytes of slack.
+        let w_slack = w.len() >= n_out as usize * (n_in as usize / 256) * (ty.block().1 as usize) + 16;
+        let mmq = self.mmq_iq.get(idx).and_then(|f| f.as_ref()).filter(|_| n_in.is_multiple_of(256) && w_slack);
         static MMQ_MIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         let mmq_min =
             *MMQ_MIN.get_or_init(|| std::env::var("TLLM_MMQ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(17));
@@ -2993,6 +3007,10 @@ impl Kernels {
                 8
             }
         {
+            return Ok(false);
+        }
+        // `TLLM_MMQ_MIN` above 17 must not push m > 16 into the multi-column / m8 kernels (they stop at 16 / 8 columns).
+        if m > if mc.is_some() { 16 } else { 8 } && !(mmq.is_some() && m >= mmq_min) {
             return Ok(false);
         }
         // Types with older dedicated kernels (Q4_0/Q5_0/Q4_K/Q5_K/Q6_K): without a caller-provided int8 activation the
@@ -3038,9 +3056,17 @@ impl Kernels {
                 _ => 3,
             }];
             let cfg = LaunchConfig {
-                grid_dim: (n_out.div_ceil(16).max(1), 1, 1),
-                block_dim: (32, 4, 1),
-                shared_mem_bytes: 0,
+                grid_dim: (n_out.div_ceil(64).max(1), 1, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: mmq_smem_bytes(
+                    ty.block().1 as u32,
+                    match m {
+                        0..=8 => 1,
+                        9..=16 => 2,
+                        17..=32 => 4,
+                        _ => 8,
+                    },
+                ),
             };
             let mut lb = self.stream.launch_builder(func);
             lb.arg(y).arg(w).arg(act_ref).arg(&m).arg(&n_in).arg(&n_out);
