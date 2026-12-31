@@ -225,5 +225,5 @@ impl<'a> Q4Rec<'a> {
 pub(crate) fn skip_set(names: &HashMap<usize, String>) -> HashSet<usize> {
     let Ok(v) = std::env::var("TLLM_Q4_SKIP") else { return HashSet::new() };
     let want: Vec<&str> = v.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-    names.iter().filter(|(_, n)| want.iter().any(|w| n.as_str() == *w)).map(|(a, _)| *a).collect()
+    names.iter().filter(|(_, n)| want.contains(&n.as_str())).map(|(a, _)| *a).collect()
 }
