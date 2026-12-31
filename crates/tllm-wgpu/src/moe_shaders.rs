@@ -1682,6 +1682,11 @@ pub fn has_wgsl_mul_mat_id(ty: GgmlType) -> bool {
             | GgmlType::BF16
             | GgmlType::MXFP4
             | GgmlType::NVFP4
+            | GgmlType::Q8K
+            | GgmlType::TQ1_0
+            | GgmlType::TQ2_0
+            | GgmlType::Q1_0
+            | GgmlType::FP8E4M3
     )
 }
 
@@ -1714,6 +1719,9 @@ pub fn pack_grouped_moe_jobs(assignments: &[(usize, usize, usize)]) -> (Vec<u32>
 pub(crate) struct SubgroupMulMatId {
     pub(crate) q2_0: wgpu::ComputePipeline,
     pub(crate) q4_0: wgpu::ComputePipeline,
+    pub(crate) q4_1: wgpu::ComputePipeline,
+    pub(crate) q5_0: wgpu::ComputePipeline,
+    pub(crate) q5_1: wgpu::ComputePipeline,
     pub(crate) mxfp4: wgpu::ComputePipeline,
     pub(crate) q2_k: wgpu::ComputePipeline,
     pub(crate) q3_k: wgpu::ComputePipeline,
@@ -1768,6 +1776,8 @@ pub(crate) struct MoePipelines {
     pub(crate) mul_mat_id_nvfp4: wgpu::ComputePipeline,
     /// Subgroup-reduction variants (device opened with `Features::SUBGROUP`), preferred when present.
     pub(crate) sg: Option<SubgroupMulMatId>,
+    /// Grouped kernels for [`crate::shaders::XQ_TYPES`] (subgroup flavour iff `sg` is `Some`).
+    pub(crate) xq: Vec<(GgmlType, wgpu::ComputePipeline)>,
     /// `(uniform, ro, rw)` layout for `pack_jobs`.
     pub(crate) layout_ro_rw: wgpu::BindGroupLayout,
 }
@@ -1864,12 +1874,23 @@ impl MoePipelines {
                 &matvec_wgsl(QKind::NVFP4, Layout::Moe, Reduce::Tree),
                 layout_ro3_rw,
             ),
+            xq: crate::shaders::XQ_TYPES
+                .iter()
+                .map(|&t| {
+                    let k = QKind::from_ggml(t, 1 << 12).expect("XQ type has a generated kernel");
+                    let red = if use_subgroups { Reduce::Subgroup } else { Reduce::Tree };
+                    (t, make("mul_mat_id_xq", &matvec_wgsl(k, Layout::Moe, red), layout_ro3_rw))
+                })
+                .collect(),
             sg: use_subgroups.then(|| {
                 let sg = |k| make("mul_mat_id_sg", &matvec_wgsl(k, Layout::Moe, Reduce::Subgroup), layout_ro3_rw);
                 let iq_sg = |k| make("mul_mat_id_iq_sg", &crate::shaders::iq_kernel_sg_wgsl(k, true), layout_ro3_rw);
                 SubgroupMulMatId {
                     q2_0: sg(QKind::Q2_0),
                     q4_0: sg(QKind::Q4_0),
+                    q4_1: sg(QKind::Q4_1),
+                    q5_0: sg(QKind::Q5_0),
+                    q5_1: sg(QKind::Q5_1),
                     mxfp4: sg(QKind::MXFP4),
                     q2_k: sg(QKind::Q2K),
                     q3_k: sg(QKind::Q3K),
@@ -1908,6 +1929,9 @@ impl MoePipelines {
         match ty {
             GgmlType::Q2_0 => Some(&sg.q2_0),
             GgmlType::Q4_0 => Some(&sg.q4_0),
+            GgmlType::Q4_1 => Some(&sg.q4_1),
+            GgmlType::Q5_0 => Some(&sg.q5_0),
+            GgmlType::Q5_1 => Some(&sg.q5_1),
             GgmlType::MXFP4 => Some(&sg.mxfp4),
             GgmlType::Q2K => Some(&sg.q2_k),
             GgmlType::Q3K => Some(&sg.q3_k),
@@ -1925,8 +1949,14 @@ impl MoePipelines {
             GgmlType::IQ4NL => Some(&sg.iq4_nl),
             GgmlType::IQ4XS => Some(&sg.iq4_xs),
             GgmlType::NVFP4 => Some(&sg.nvfp4),
-            _ => None,
+            _ => self.xq_pipeline(ty),
         }
+    }
+
+    /// Generated grouped kernel (active reduction flavour) for the extra types in
+    /// [`crate::shaders::XQ_TYPES`].
+    fn xq_pipeline(&self, ty: GgmlType) -> Option<&wgpu::ComputePipeline> {
+        self.xq.iter().find(|(t, _)| *t == ty).map(|(_, p)| p)
     }
 
     fn sg_pipeline_for(&self, ty: GgmlType, n_in: usize) -> Option<&wgpu::ComputePipeline> {
@@ -1980,7 +2010,7 @@ impl MoePipelines {
             GgmlType::IQ4NL => Some(&self.mul_mat_id_iq4_nl),
             GgmlType::IQ4XS => Some(&self.mul_mat_id_iq4_xs),
             GgmlType::BF16 => Some(&self.mul_mat_id_bf16),
-            _ => None,
+            _ => self.xq_pipeline(ty),
         }
     }
 }

@@ -38,6 +38,16 @@ pub(crate) enum QKind {
     /// NVIDIA NVFP4 (ggml id 40): 64 weights / 36 B. Expert banks carry the per-expert F32 `.scale`
     /// multiplier in a 4-byte tail after each expert's rows (see [`QKind::has_expert_scale`]).
     NVFP4,
+    /// ggml `Q8_K` (`f32 d`, `qs[256]`, `bsums[16]`; 292 B / 256 weights).
+    Q8K,
+    /// ggml `TQ1_0` (ternary, base-3 packed: `qs[48]`, `qh[4]`, `f16 d`; 54 B / 256 weights).
+    TQ1_0,
+    /// ggml `TQ2_0` (ternary, 2-bit: `qs[64]`, `f16 d`; 66 B / 256 weights).
+    TQ2_0,
+    /// Repo `Q1_0` (`f16 d`, 128 sign bits; 18 B / 128 weights).
+    Q1_0,
+    /// OCP FP8 E4M3 (1 B / weight, no scale). Processed in 32-weight / 32-byte groups.
+    FP8,
 }
 
 /// Dense `matvec` (`x4, w, out`) or grouped `mul_mat_id` (`x4, w, jobs, out`) binding layout.
@@ -78,6 +88,11 @@ impl QKind {
             QKind::BF16 | QKind::F16 => (32, 64, 4),
             QKind::F32 => (32, 128, 4),
             QKind::NVFP4 => (64, 36, 4),
+            QKind::Q8K => (256, 292, 8),
+            QKind::TQ1_0 => (256, 54, 8),
+            QKind::TQ2_0 => (256, 66, 8),
+            QKind::Q1_0 => (128, 18, 4),
+            QKind::FP8 => (32, 32, 4),
         }
     }
 
@@ -100,6 +115,11 @@ impl QKind {
             QKind::F16 => F16_ITEM,
             QKind::F32 => F32_ITEM,
             QKind::NVFP4 => NVFP4_ITEM,
+            QKind::Q8K => Q8K_ITEM,
+            QKind::TQ1_0 => TQ1_0_ITEM,
+            QKind::TQ2_0 => TQ2_0_ITEM,
+            QKind::Q1_0 => Q1_0_ITEM,
+            QKind::FP8 => FP8_ITEM,
         }
     }
 
@@ -713,6 +733,163 @@ fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
 }
 "#;
 
+/// Q8_K (292 B: `f32 d`, `qs[256]` i8, `bsums[16]` unused here): 8 items per block, each 32 weights
+/// = 8 contiguous words. The block is 4-byte aligned (292 = 73 words).
+const Q8K_ITEM: &str = r#"
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let d = bitcast<f32>(w_u32[b >> 2u]);
+    let qo = (b >> 2u) + 1u + j * 8u;
+    let xo = j * 8u;
+    var s = vec4<f32>(0.0);
+    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
+        let q = sext4(w_u32[qo + i]);
+        s.x = s.x + dot(q, x4[xi.x + xo + i]);
+        if (nr > 1u) { s.y = s.y + dot(q, x4[xi.y + xo + i]); }
+        if (nr > 2u) { s.z = s.z + dot(q, x4[xi.z + xo + i]); }
+        if (nr > 3u) { s.w = s.w + dot(q, x4[xi.w + xo + i]); }
+    }
+    return d * s;
+}
+"#;
+
+/// TQ2_0 (66 B: `qs[64]`, `f16 d` at 64): item `j = half * 4 + m` covers weights `32 j .. 32 j + 32` =
+/// 2-bit field `m` of the 32 bytes `qs[half * 32 ..]`. 66 is only 2-byte aligned -> `load_u32_2b`.
+const TQ2_0_ITEM: &str = r#"
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let d = load_f16_2b(b + 64u);
+    let qo = b + (j >> 2u) * 32u;
+    let sh = (j & 3u) * 2u;
+    let xo = j * 8u;
+    var s = vec4<f32>(0.0);
+    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
+        let q = u8x4((load_u32_2b(qo + i * 4u) >> sh) & 0x03030303u) - vec4<f32>(1.0);
+        s.x = s.x + dot(q, x4[xi.x + xo + i]);
+        if (nr > 1u) { s.y = s.y + dot(q, x4[xi.y + xo + i]); }
+        if (nr > 2u) { s.z = s.z + dot(q, x4[xi.z + xo + i]); }
+        if (nr > 3u) { s.w = s.w + dot(q, x4[xi.w + xo + i]); }
+    }
+    return d * s;
+}
+"#;
+
+/// Base-3 digit extraction for TQ1_0: `trit = (((byte * 3^m) & 255) * 3) >> 8` in `{0,1,2}`, minus 1.
+const TQ1_HELPERS: &str = r#"
+fn pow3(m: u32) -> u32 {
+    return select(select(select(select(1u, 3u, m == 1u), 9u, m == 2u), 27u, m == 3u), 81u, m == 4u);
+}
+
+fn tq1_t4(w: u32, p: u32) -> vec4<f32> {
+    let a = vec4<u32>(w & 0xffu, (w >> 8u) & 0xffu, (w >> 16u) & 0xffu, w >> 24u);
+    let t = (((a * vec4<u32>(p)) & vec4<u32>(0xffu)) * vec4<u32>(3u)) >> vec4<u32>(8u);
+    return vec4<f32>(t) - vec4<f32>(1.0);
+}
+"#;
+
+/// TQ1_0 (54 B: `qs[48]`, `qh[4]`, `f16 d` at 52). Weights 0..160 = 5 trit planes of `qs[0..32]`;
+/// 160..240 = 5 planes of `qs[32..48]` (16 wide); 240..256 = 4 planes of `qh` (4 wide). Items 0..5 are
+/// the first 5 planes; item 5 = planes (0,1) of the 16-wide set, 6 = (2,3), 7 = plane 4 + the `qh` tail.
+const TQ1_0_ITEM: &str = r#"
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let d = load_f16_2b(b + 52u);
+    var s = vec4<f32>(0.0);
+    if (j < 5u) {
+        let p = pow3(j);
+        let xo = j * 8u;
+        for (var i: u32 = 0u; i < 8u; i = i + 1u) {
+            let q = tq1_t4(load_u32_2b(b + i * 4u), p);
+            s.x = s.x + dot(q, x4[xi.x + xo + i]);
+            if (nr > 1u) { s.y = s.y + dot(q, x4[xi.y + xo + i]); }
+            if (nr > 2u) { s.z = s.z + dot(q, x4[xi.z + xo + i]); }
+            if (nr > 3u) { s.w = s.w + dot(q, x4[xi.w + xo + i]); }
+        }
+    } else {
+        let m0 = (j - 5u) * 2u;
+        for (var g: u32 = 0u; g < 2u; g = g + 1u) {
+            let m = m0 + g;
+            if (m < 5u) {
+                let p = pow3(m);
+                let xo = 40u + m * 4u;
+                for (var i: u32 = 0u; i < 4u; i = i + 1u) {
+                    let q = tq1_t4(load_u32_2b(b + 32u + i * 4u), p);
+                    s.x = s.x + dot(q, x4[xi.x + xo + i]);
+                    if (nr > 1u) { s.y = s.y + dot(q, x4[xi.y + xo + i]); }
+                    if (nr > 2u) { s.z = s.z + dot(q, x4[xi.z + xo + i]); }
+                    if (nr > 3u) { s.w = s.w + dot(q, x4[xi.w + xo + i]); }
+                }
+            }
+        }
+        if (j == 7u) {
+            let w = load_u32_2b(b + 48u);
+            for (var m: u32 = 0u; m < 4u; m = m + 1u) {
+                let q = tq1_t4(w, pow3(m));
+                let xo = 60u + m;
+                s.x = s.x + dot(q, x4[xi.x + xo]);
+                if (nr > 1u) { s.y = s.y + dot(q, x4[xi.y + xo]); }
+                if (nr > 2u) { s.z = s.z + dot(q, x4[xi.z + xo]); }
+                if (nr > 3u) { s.w = s.w + dot(q, x4[xi.w + xo]); }
+            }
+        }
+    }
+    return d * s;
+}
+"#;
+
+/// Q1_0 (128 weights / 18 B: `f16 d`, 128 sign bits, bit set = `+d`): 4 items per block, each 32 weights
+/// = one 32-bit word of signs (weight `k` is bit `k` of the little-endian word).
+const Q1_0_ITEM: &str = r#"
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let d = load_f16_2b(b);
+    let word = load_u32_2b(b + 2u + j * 4u);
+    let xo = j * 8u;
+    var s = vec4<f32>(0.0);
+    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
+        let nib = (word >> (i * 4u)) & 15u;
+        let q = vec4<f32>(
+            f32(nib & 1u) * 2.0 - 1.0,
+            f32((nib >> 1u) & 1u) * 2.0 - 1.0,
+            f32((nib >> 2u) & 1u) * 2.0 - 1.0,
+            f32(nib >> 3u) * 2.0 - 1.0,
+        );
+        s.x = s.x + dot(q, x4[xi.x + xo + i]);
+        if (nr > 1u) { s.y = s.y + dot(q, x4[xi.y + xo + i]); }
+        if (nr > 2u) { s.z = s.z + dot(q, x4[xi.z + xo + i]); }
+        if (nr > 3u) { s.w = s.w + dot(q, x4[xi.w + xo + i]); }
+    }
+    return d * s;
+}
+"#;
+
+/// E4M3FN byte -> f32 (exp bias 7, subnormals `m / 512`). The NaN encoding (`0x7f` / `0xff`) is not
+/// produced by quantisers for weights and decodes to a finite +-480 here.
+const FP8_HELPERS: &str = r#"
+fn e4m3(b: u32) -> f32 {
+    let e = (b >> 3u) & 15u;
+    let m = b & 7u;
+    let mag = select(bitcast<f32>(((e + 120u) << 23u) | (m << 20u)), f32(m) * (1.0 / 512.0), e == 0u);
+    return select(mag, -mag, (b & 0x80u) != 0u);
+}
+
+fn e4m3x4(w: u32) -> vec4<f32> {
+    return vec4<f32>(e4m3(w & 0xffu), e4m3((w >> 8u) & 0xffu), e4m3((w >> 16u) & 0xffu), e4m3(w >> 24u));
+}
+"#;
+
+/// FP8 E4M3 (1 B per weight): 32-weight / 32-byte groups, 4 items each (8 weights = 2 words).
+const FP8_ITEM: &str = r#"
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let bw = (b >> 2u) + j * 2u;
+    let q0 = e4m3x4(w_u32[bw]);
+    let q1 = e4m3x4(w_u32[bw + 1u]);
+    let xo = j * 2u;
+    var s = vec4<f32>(0.0);
+    s.x = dot(q0, x4[xi.x + xo]) + dot(q1, x4[xi.x + xo + 1u]);
+    if (nr > 1u) { s.y = dot(q0, x4[xi.y + xo]) + dot(q1, x4[xi.y + xo + 1u]); }
+    if (nr > 2u) { s.z = dot(q0, x4[xi.z + xo]) + dot(q1, x4[xi.z + xo + 1u]); }
+    if (nr > 3u) { s.w = dot(q0, x4[xi.w + xo]) + dot(q1, x4[xi.w + xo + 1u]); }
+    return s;
+}
+"#;
+
 /// Q2_K (84-byte blocks: `scales[16]`, `qs[64]`, `f16 d`, `f16 dmin`): item `j = half * 4 + shift`
 /// covers 32 values = two 16-value groups, each with its own `(scale, min)` nibble pair.
 /// 84 is a multiple of 4, so every block is word aligned.
@@ -952,6 +1129,12 @@ pub(crate) fn matvec_wgsl(kind: QKind, layout: Layout, reduce: Reduce) -> String
     if matches!(kind, QKind::NVFP4 | QKind::MXFP4) {
         s.push_str(NVFP4_HELPERS);
     }
+    if kind == QKind::FP8 {
+        s.push_str(FP8_HELPERS);
+    }
+    if kind == QKind::TQ1_0 {
+        s.push_str(TQ1_HELPERS);
+    }
     if kind == QKind::IQ3S {
         crate::shaders::wgsl_u32_table(&mut s, "iq3s_grid", &tllm_core::iq_grids::IQ3S_GRID);
     }
@@ -1076,6 +1259,12 @@ pub(crate) fn small_matvec_wgsl(kind: QKind) -> String {
     if matches!(kind, QKind::NVFP4 | QKind::MXFP4) {
         s.push_str(NVFP4_HELPERS);
     }
+    if kind == QKind::FP8 {
+        s.push_str(FP8_HELPERS);
+    }
+    if kind == QKind::TQ1_0 {
+        s.push_str(TQ1_HELPERS);
+    }
     if kind == QKind::IQ3S {
         crate::shaders::wgsl_u32_table(&mut s, "iq3s_grid", &tllm_core::iq_grids::IQ3S_GRID);
     }
@@ -1110,6 +1299,11 @@ impl QKind {
             T::F16 => QKind::F16,
             T::F32 => QKind::F32,
             T::NVFP4 => QKind::NVFP4,
+            T::Q8K => QKind::Q8K,
+            T::TQ1_0 => QKind::TQ1_0,
+            T::TQ2_0 => QKind::TQ2_0,
+            T::Q1_0 => QKind::Q1_0,
+            T::FP8E4M3 => QKind::FP8,
             _ => return None,
         };
         let (be, _, _) = k.geom();
@@ -1313,6 +1507,12 @@ pub(crate) fn glu_matvec_wgsl(kind: QKind, reduce: Reduce) -> String {
     }
     if matches!(kind, QKind::NVFP4 | QKind::MXFP4) {
         s.push_str(NVFP4_HELPERS);
+    }
+    if kind == QKind::FP8 {
+        s.push_str(FP8_HELPERS);
+    }
+    if kind == QKind::TQ1_0 {
+        s.push_str(TQ1_HELPERS);
     }
     if kind == QKind::IQ3S {
         crate::shaders::wgsl_u32_table(&mut s, "iq3s_grid", &tllm_core::iq_grids::IQ3S_GRID);
