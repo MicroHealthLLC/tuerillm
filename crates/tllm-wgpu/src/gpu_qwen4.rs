@@ -31,6 +31,7 @@ use crate::gpu_inkling::{ink_route_fused_wgsl, INK_GROUP_JOBS_WGSL};
 use crate::gpu_qwen4_rec::{skip_set, BgCache, Q4Rec};
 use crate::gpu_qwen4_shaders::*;
 use crate::gpu_sample::{GpuSampler, SampleReq};
+use crate::kquant_shaders::{q4_moe_decode_wgsl, QKind};
 use crate::moe_shaders::{MoeCombineParams, MoeRouteParams, MulMatIdParams, MOE_JOB_STRIDE};
 use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, GEMM_BM, GEMM_BN};
 
@@ -70,6 +71,8 @@ struct Q4Pipes {
     attn: wgpu::ComputePipeline,
     /// Decode Q8_0 matvec, one pipeline per threads-per-row `16 << i`.
     q8mv: Vec<wgpu::ComputePipeline>,
+    /// Same with `silu(x * inv_hc)` applied to the input (hyper-connection up projection).
+    q8mv_act: Vec<wgpu::ComputePipeline>,
     route: wgpu::ComputePipeline,
     route_ser: wgpu::ComputePipeline,
     group_jobs: wgpu::ComputePipeline,
@@ -155,9 +158,11 @@ impl Q4Pipes {
         let l_attn = layout("q4-attn", &[t, t, t, t, f]);
         let l_route = layout("q4-route", &[t, t, f, f, f, f]);
         let l_group_jobs = layout("q4-group-jobs", &[t, f, f, f]);
-        let q8mv = (4..=8).map(|b| make("q4-q8mv", &q4_q8_matvec_wgsl(1 << b, 1), l_mv)).collect();
+        let q8mv = (4..=8).map(|b| make("q4-q8mv", &q4_q8_matvec_wgsl(1 << b, 1, false), l_mv)).collect();
+        let q8mv_act = (4..=8).map(|b| make("q4-q8mv-act", &q4_q8_matvec_wgsl(1 << b, 1, true), l_mv)).collect();
         Self {
             q8mv,
+            q8mv_act,
             expand: make("q4-expand", Q4_EXPAND_WGSL, &l_expand),
             hc_in: make("q4-hc-in", Q4_HC_IN_WGSL, &l_hc_in),
             hc_act: make("q4-hc-act", Q4_HC_ACT_WGSL, &l_hc_act),
@@ -327,6 +332,10 @@ pub(crate) struct Qwen4GpuDecoder {
     base: Pipes,
     ip: Q4Pipes,
     shared_gate_pipe: wgpu::ComputePipeline,
+    /// Decode routed-expert kernels by (gate kind, up kind or `None`, threads per row).
+    moe_pipes: HashMap<(tllm_gguf::GgmlType, Option<tllm_gguf::GgmlType>, u32), wgpu::ComputePipeline>,
+    l_moe1: wgpu::BindGroupLayout,
+    l_moe2: wgpu::BindGroupLayout,
     layers: Vec<LayerBufs>,
     head_hc: HcBuf,
     dummy: wgpu::Buffer,
@@ -474,6 +483,16 @@ fn rope_tables(half: usize, n_rot: usize, base: f64, cap: usize) -> (Vec<f32>, V
         }
     }
     (c, s)
+}
+
+/// Threads per output row of the decode expert kernels (measured on an RTX A5000: few for the wide gate/up rows,
+/// eight for the 512-wide down rows).
+fn moe_threads(n_in: usize) -> u32 {
+    if n_in >= 2048 {
+        4
+    } else {
+        8
+    }
 }
 
 /// Page the host-side tables (n-gram PLE table, token embeddings) in from a background thread at load: their rows are
@@ -793,8 +812,70 @@ impl Qwen4GpuDecoder {
                 cache: None,
             })
         };
+        let moe_layout = |two: bool| {
+            let n = if two { 5u32 } else { 4 };
+            let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..=n)
+                .map(|i| wgpu::BindGroupLayoutEntry {
+                    binding: i,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: if i == 0 {
+                            wgpu::BufferBindingType::Uniform
+                        } else {
+                            wgpu::BufferBindingType::Storage { read_only: i != n }
+                        },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                })
+                .collect();
+            device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("q4-moe"), entries: &entries })
+        };
+        let (l_moe1, l_moe2) = (moe_layout(false), moe_layout(true));
+        let mut moe_pipes = HashMap::new();
+        if std::env::var_os("TLLM_Q4_NO_MOE_DECODE").is_none() {
+            for l in &desc.layers {
+                let (Some(g), Some(u), Some(d)) = (
+                    accel.expert_banks.get(&l.moe.gate),
+                    accel.expert_banks.get(&l.moe.up),
+                    accel.expert_banks.get(&l.moe.down),
+                ) else {
+                    continue;
+                };
+                let kind = |b: &GpuExpertBank| QKind::from_ggml(b.ty, b.n_in).filter(|k| k.q4_moe_ok());
+                let (Some(kg), Some(ku), Some(kd)) = (kind(g), kind(u), kind(d)) else { continue };
+                for (a, b, bank, ka, kb) in [(g.ty, Some(u.ty), g, kg, Some(ku)), (d.ty, None, d, kd, None)] {
+                    let t = moe_threads(bank.n_in);
+                    moe_pipes.entry((a, b, t)).or_insert_with(|| {
+                        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some("q4-moe"),
+                            source: wgpu::ShaderSource::Wgsl(q4_moe_decode_wgsl(ka, kb, t).into()),
+                        });
+                        let lay = if kb.is_some() { &l_moe2 } else { &l_moe1 };
+                        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                            label: Some("q4-moe"),
+                            bind_group_layouts: &[lay],
+                            push_constant_ranges: &[],
+                        });
+                        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some("q4-moe"),
+                            layout: Some(&pl),
+                            module: &module,
+                            entry_point: Some("main"),
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
+                            cache: None,
+                        })
+                    });
+                }
+            }
+        }
         let (c0, s0) = rope_tables(half, desc.n_rot, desc.rope_base, 64);
         Some(Self {
+            moe_pipes,
+            l_moe1,
+            l_moe2,
             dims,
             base: Pipes::new(device),
             ip: Q4Pipes::new(device, &accel.pipelines.layout_ro_ro_rw),
@@ -1258,8 +1339,15 @@ impl Qwen4GpuDecoder {
         self.base.names(&mut out);
         crate::gpu_decode::base_kernel_names(&accel.pipelines, &mut out);
         let ip = &self.ip;
+        for (k, p) in &self.moe_pipes {
+            let n = if k.1.is_some() { "q4/moe_gu" } else { "q4/moe_dn" };
+            out.insert(p as *const wgpu::ComputePipeline as usize, n.to_owned());
+        }
         for p in &ip.q8mv {
             out.insert(p as *const wgpu::ComputePipeline as usize, "q4/q8mv".to_owned());
+        }
+        for p in &ip.q8mv_act {
+            out.insert(p as *const wgpu::ComputePipeline as usize, "q4/q8mv_act".to_owned());
         }
         for (p, n) in [
             (&ip.expand, "q4/expand"),
@@ -1319,7 +1407,7 @@ impl Qwen4GpuDecoder {
         if let Some(t) = timer.take() {
             r.timer = Some(t);
         }
-        let mut gb = Gb { d: self, accel, r, m: a.m, pos0: a.pos0 };
+        let mut gb = Gb { d: self, accel, r, inj_li: None, m: a.m, pos0: a.pos0 };
         let run = gb.run(gs, a);
         gb.r.write_params();
         let slot = gb.r.slot;
@@ -1348,6 +1436,8 @@ struct Gb<'a, 'r> {
     d: &'a Qwen4GpuDecoder,
     accel: &'a WgpuAccel,
     r: Q4Rec<'r>,
+    /// Where the previous hyper-connection's inject values live: `Some((row stride, offset))` in `li`, else `inj`.
+    inj_li: Option<(usize, usize)>,
     m: usize,
     pos0: usize,
 }
@@ -1402,30 +1492,8 @@ impl<'a, 'r> Gb<'a, 'r> {
                 );
             }
         }
-        if rows == 1 && gw.ty == tllm_gguf::GgmlType::Q8_0 && n_in.is_multiple_of(64) && !self.d.no_q8mv {
-            // Threads per row: the smallest power of two (16..=256) that gives >= 256 workgroups, never more than
-            // one thread per 8 weights.
-            let mut t = 16usize;
-            while t < 256 && (n_out * t).div_ceil(256) < 256 {
-                t *= 2;
-            }
-            t = t.min(((n_in / 32) * 4).max(16));
-            let pipe = &self.d.ip.q8mv[(t.trailing_zeros() - 4) as usize];
-            let (gx, gy) = tiled_workgroups((n_out as u32).div_ceil(256 / t as u32), max_wg);
-            let prm = MatvecParams {
-                n_in: n_in as u32,
-                n_out: n_out as u32,
-                n_rows: 1,
-                out_tile_x: gx,
-                w_off: gw.chunks[0].buf.w_off(),
-            };
-            return self.r.dispatch(
-                pipe,
-                &pl.layout_ro_ro_rw,
-                &[x, &gw.chunks[0].buf, out],
-                bytemuck::bytes_of(&prm),
-                (gx, gy, 1),
-            );
+        if rows == 1 && self.q8mv_ok(gw.ty, n_in) {
+            return self.q8mv(w, x, out, None);
         }
         let (pipe, rpw) = pl.matvec_pipeline_for(gw.ty, n_in).context("no matvec kernel")?;
         let (gx, gy) = pl.matvec_groups_for(gw.ty, n_out, n_in);
@@ -1443,6 +1511,36 @@ impl<'a, 'r> Gb<'a, 'r> {
             bytemuck::bytes_of(&prm),
             (gx, gy, (rows as u32).div_ceil(rpw)),
         )
+    }
+
+    fn q8mv_ok(&self, ty: tllm_gguf::GgmlType, n_in: usize) -> bool {
+        ty == tllm_gguf::GgmlType::Q8_0 && n_in.is_multiple_of(64) && !self.d.no_q8mv
+    }
+
+    /// Decode Q8_0 matvec (see `q4_q8_matvec_wgsl`); `act = Some(inv_hc bits)` applies `silu(x * inv_hc)` to the input.
+    fn q8mv(&mut self, w: &InkWRef, x: &wgpu::Buffer, out: &wgpu::Buffer, act: Option<u32>) -> Result<()> {
+        let pl = &self.accel.pipelines;
+        let max_wg = self.r.max_wg;
+        let gw = self.accel.weights.get(&w.name).context("resident weight missing")?;
+        let (n_in, n_out) = (w.n_in, w.n_out);
+        // Threads per row: the smallest power of two (16..=256) that gives >= 256 workgroups, never more than
+        // one thread per 8 weights.
+        let mut t = 16usize;
+        while t < 256 && (n_out * t).div_ceil(256) < 256 {
+            t *= 2;
+        }
+        t = t.min(((n_in / 32) * 4).max(16));
+        let ix = (t.trailing_zeros() - 4) as usize;
+        let pipe = if act.is_some() { &self.d.ip.q8mv_act[ix] } else { &self.d.ip.q8mv[ix] };
+        let (gx, gy) = tiled_workgroups((n_out as u32).div_ceil(256 / t as u32), max_wg);
+        let prm = MatvecParams {
+            n_in: n_in as u32,
+            n_out: n_out as u32,
+            n_rows: act.unwrap_or(1),
+            out_tile_x: gx,
+            w_off: gw.chunks[0].buf.w_off(),
+        };
+        self.r.dispatch(pipe, &pl.layout_ro_ro_rw, &[x, &gw.chunks[0].buf, out], bytemuck::bytes_of(&prm), (gx, gy, 1))
     }
 
     fn lm_head(&mut self, x: &wgpu::Buffer, out: &wgpu::Buffer) -> Result<()> {
@@ -1542,16 +1640,26 @@ impl<'a, 'r> Gb<'a, 'r> {
         let inv_hc = (1.0f32 / hcn as f32).to_bits();
         let eps = d.desc.eps.to_bits();
         let blk = pending.unwrap_or(&s.blk);
-        let prm = [n as u32, hcn as u32, eps, u32::from(pending.is_some()), row0 as u32, rows as u32, 0, 0];
+        let (inj_buf, ist, ioff, isc) = Self::inj_src(d, self.inj_li);
+        let prm = [n as u32, hcn as u32, eps, u32::from(pending.is_some()), row0 as u32, rows as u32, ist, ioff, isc];
         self.r.dispatch(
             &d.ip.hc_in,
             &d.ip.l_hc_in,
-            &[&s.res, &norm.norm, blk, &s.inj, &s.xn],
+            &[&s.res, &norm.norm, blk, inj_buf, &s.xn],
             bytemuck::bytes_of(&prm),
             ((rows * hcn) as u32, 1, 1),
         )?;
         self.matmul(&hc.down, &s.xn, &s.li, rows)?;
         let ni = hc.n_inject;
+        let up_ty = self.accel.weights.get(&hc.up.name).map(|g| g.ty);
+        if rows == 1 && up_ty.is_some_and(|ty| self.q8mv_ok(ty, hc.up.n_in)) && hc.up.n_in == hc.lr {
+            // Decode: skip the activation pass. The up matvec applies silu(li * inv_hc) to its input and the next
+            // hyper-connection input stage reads the inject values straight from `li`.
+            self.inj_li = Some((hc.lr + ni, hc.lr));
+            self.q8mv(&hc.up, &s.li, &s.gate, Some(inv_hc))?;
+            return self.hc_mix_tail(rows);
+        }
+        self.inj_li = None;
         let len = rows * (hc.lr + ni);
         let g = self.r.elem_groups(len);
         let prm = [rows as u32, hc.lr as u32, ni as u32, inv_hc, g.0, 0, 0, 0];
@@ -1563,6 +1671,23 @@ impl<'a, 'r> Gb<'a, 'r> {
             (g.0, g.1, 1),
         )?;
         self.matmul(&hc.up, &s.lo, &s.gate, rows)?;
+        self.hc_mix_tail(rows)
+    }
+
+    /// `(buffer, row stride, offset, scale bits)` of the previous hyper-connection's inject values.
+    fn inj_src(d: &'a Qwen4GpuDecoder, inj_li: Option<(usize, usize)>) -> (&'a wgpu::Buffer, u32, u32, u32) {
+        let s = &d.s;
+        match inj_li {
+            Some((stride, off)) => (&s.li, stride as u32, off as u32, (1.0f32 / d.dims.hc as f32).to_bits()),
+            None => (&s.inj, d.dims.hc as u32, 0, 1.0f32.to_bits()),
+        }
+    }
+
+    fn hc_mix_tail(&mut self, rows: usize) -> Result<()> {
+        let d = self.d;
+        let s = &d.s;
+        let (n, hcn) = (d.dims.n, d.dims.hc);
+        let inv_hc = (1.0f32 / hcn as f32).to_bits();
         let g = self.r.elem_groups(rows * n);
         let prm = [rows as u32, n as u32, hcn as u32, inv_hc, g.0, 0, 0, 0];
         self.r.dispatch(
@@ -1667,11 +1792,12 @@ impl<'a, 'r> Gb<'a, 'r> {
         let s = &d.s;
         let dm = &d.dims;
         let m = self.m;
-        let prm = [dm.n as u32, dm.hc as u32, d.desc.eps.to_bits(), 1, 0, m as u32, 0, 0];
+        let (inj_buf, ist, ioff, isc) = Self::inj_src(d, self.inj_li);
+        let prm = [dm.n as u32, dm.hc as u32, d.desc.eps.to_bits(), 1, 0, m as u32, ist, ioff, isc];
         self.r.dispatch(
             &d.ip.hc_in,
             &d.ip.l_hc_in,
-            &[&s.res, &norm.norm, blk, &s.inj, &s.xn],
+            &[&s.res, &norm.norm, blk, inj_buf, &s.xn],
             bytemuck::bytes_of(&prm),
             ((m * dm.hc) as u32, 1, 1),
         )
@@ -1945,10 +2071,58 @@ impl<'a, 'r> Gb<'a, 'r> {
                 (1, 1, 1),
             )?;
         }
-        self.mul_mat_id(gate, &s.mixed, &s.moe_jobs, &s.moe_g, n_slots, grouped.then_some(0))?;
-        self.mul_mat_id(up, &s.mixed, &s.moe_jobs, &s.moe_u, n_slots, grouped.then_some(0))?;
-        self.silu_mul(&s.moe_g, &s.moe_u, &s.moe_mid, n_slots * l.n_ff)?;
-        self.mul_mat_id(down, &s.moe_mid, &s.moe_jobs_dn, &s.moe_fd, n_slots, grouped.then_some(16))?;
+        let fused = if m == 1 {
+            d.moe_pipes.get(&(gate.ty, Some(up.ty), moe_threads(gate.n_in))).zip(d.moe_pipes.get(&(
+                down.ty,
+                None,
+                moe_threads(down.n_in),
+            )))
+        } else {
+            None
+        };
+        if let Some((p_gu, p_dn)) = fused {
+            let t_gu = moe_threads(gate.n_in);
+            let prm = [
+                gate.n_in as u32,
+                gate.n_out as u32,
+                n_slots as u32,
+                0,
+                gate.exp_stride_bytes as u32,
+                gate.chunks[0].w_off(),
+                up.chunks[0].w_off(),
+                up.exp_stride_bytes as u32,
+            ];
+            self.r.dispatch(
+                p_gu,
+                &d.l_moe2,
+                &[&s.mixed, &gate.chunks[0], &up.chunks[0], &s.moe_jobs, &s.moe_mid],
+                bytemuck::bytes_of(&prm),
+                ((gate.n_out as u32).div_ceil(256 / t_gu), 1, n_slots as u32),
+            )?;
+            let t_dn = moe_threads(down.n_in);
+            let prm = [
+                down.n_in as u32,
+                down.n_out as u32,
+                n_slots as u32,
+                0,
+                down.exp_stride_bytes as u32,
+                down.chunks[0].w_off(),
+                0,
+                0,
+            ];
+            self.r.dispatch(
+                p_dn,
+                &d.l_moe1,
+                &[&s.moe_mid, &down.chunks[0], &s.moe_jobs_dn, &s.moe_fd],
+                bytemuck::bytes_of(&prm),
+                ((down.n_out as u32).div_ceil(256 / t_dn), 1, n_slots as u32),
+            )?;
+        } else {
+            self.mul_mat_id(gate, &s.mixed, &s.moe_jobs, &s.moe_g, n_slots, grouped.then_some(0))?;
+            self.mul_mat_id(up, &s.mixed, &s.moe_jobs, &s.moe_u, n_slots, grouped.then_some(0))?;
+            self.silu_mul(&s.moe_g, &s.moe_u, &s.moe_mid, n_slots * l.n_ff)?;
+            self.mul_mat_id(down, &s.moe_mid, &s.moe_jobs_dn, &s.moe_fd, n_slots, grouped.then_some(16))?;
+        }
         {
             let pl = &accel.pipelines;
             let g = self.r.elem_groups(m * n);

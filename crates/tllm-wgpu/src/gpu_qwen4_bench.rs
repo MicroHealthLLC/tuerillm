@@ -181,7 +181,7 @@ fn q4_bench_q8_matvec() {
             if (t / 4) as usize > n_in / 32 * 2 {
                 continue;
             }
-            let pipe = dev.pipeline(&q4_q8_matvec_wgsl(t, unroll), &pl.layout_ro_ro_rw);
+            let pipe = dev.pipeline(&q4_q8_matvec_wgsl(t, unroll, false), &pl.layout_ro_ro_rw);
             let rows_per_wg = 256 / t;
             let groups = (n_out as u32).div_ceil(rows_per_wg);
             let (gx, gy) = crate::shaders::tiled_workgroups(groups, 65535);
@@ -206,4 +206,116 @@ fn q4_bench_q8_matvec() {
         total_best += best.min(results[0].1) * count as f64;
     }
     println!("per-token Q8_0 projections: engine {:.2} ms, best candidate {:.2} ms", total_old / 1e3, total_best / 1e3);
+}
+
+fn q_kind_bytes(ty: tllm_gguf::GgmlType, n_in: usize) -> usize {
+    ty.bytes_for(n_in as u64)
+}
+
+/// Routed-expert decode: eight experts of a 256-expert bank, engine `mul_mat_id` vs the Qwen4 decode kernel.
+#[test]
+#[ignore]
+fn q4_bench_moe() {
+    use crate::kquant_shaders::{q4_moe_decode_wgsl, QKind};
+    use crate::moe_shaders::MulMatIdParams;
+    use tllm_gguf::GgmlType as G;
+    let Some(dev) = open() else { return };
+    let sg = dev.device.features().contains(wgpu::Features::SUBGROUP);
+    let pl = WgpuComputePipelines::compile_with(&dev.device, sg);
+    let mut seed = 7u64;
+    let experts = [3u32, 77, 120, 9, 200, 41, 255, 18];
+    for (ty, kind, n_in, n_out, what) in [
+        (G::Q3K, QKind::Q3K, 2048usize, 512usize, "gate/up Q3K"),
+        (G::Q2K, QKind::Q2K, 2048, 512, "gate/up Q2K"),
+        (G::Q3K, QKind::Q3K, 512, 2048, "down Q3K"),
+        (G::Q2K, QKind::Q2K, 512, 2048, "down Q2K"),
+    ] {
+        let row = q_kind_bytes(ty, n_in);
+        let stride = row * n_out;
+        let n_exp = 256usize;
+        let bank = dev.buf(&rng_bytes(stride * n_exp, &mut seed), false);
+        let x: Vec<f32> = (0..n_in * 8).map(|i| ((i * 31 % 17) as f32 - 8.0) * 0.1).collect();
+        let xb = dev.buf(bytemuck::cast_slice(&x), false);
+        let mut jobs = vec![0u32; 80];
+        for (g, &e) in experts.iter().enumerate() {
+            jobs[g * 10] = e;
+            jobs[g * 10 + 1] = 1;
+            jobs[g * 10 + 2] = if n_in == 2048 { 0 } else { g as u32 };
+            jobs[g * 10 + 6] = g as u32;
+        }
+        let jb = dev.buf(bytemuck::cast_slice(&jobs), false);
+        let ob = dev.buf(&vec![0u8; 8 * n_out * 4], true);
+        let bytes = (row * n_out * 8) as f64;
+        let mk_bg = |layout: &wgpu::BindGroupLayout, prm: &wgpu::Buffer, with_w2: bool| {
+            let mut e = vec![
+                wgpu::BindGroupEntry { binding: 0, resource: prm.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: xb.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: bank.as_entire_binding() },
+            ];
+            let mut b = 3;
+            if with_w2 {
+                e.push(wgpu::BindGroupEntry { binding: b, resource: bank.as_entire_binding() });
+                b += 1;
+            }
+            e.push(wgpu::BindGroupEntry { binding: b, resource: jb.as_entire_binding() });
+            e.push(wgpu::BindGroupEntry { binding: b + 1, resource: ob.as_entire_binding() });
+            dev.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &e })
+        };
+        println!("== {what}: 8 experts x {n_out} x {n_in} ({:.2} MB read)", bytes / 1e6);
+        let base_out;
+        {
+            let pipe = pl.moe.mul_mat_id_pipeline_for(ty, n_in).unwrap();
+            let (gx, gy) = pl.moe.mul_mat_id_groups_for(ty, n_out, n_in, 65535);
+            let prm = MulMatIdParams {
+                n_in: n_in as u32,
+                n_out: n_out as u32,
+                n_groups: 8,
+                out_tile_x: gx,
+                exp_stride_bytes: stride as u32,
+                w_off: 0,
+                _p2: 0,
+                _p3: 0,
+            };
+            let pb = dev.buf(bytemuck::bytes_of(&prm), false);
+            let bg = mk_bg(&pl.layout_ro3_rw, &pb, false);
+            let us = time_dispatches(&dev, pipe, &[bg], (gx, gy, 8), 200);
+            base_out = dev.read(&ob, 8 * n_out);
+            println!("  engine   {us:>8.2} us  {:>6.1} GB/s", bytes / (us * 1e-6) / 1e9);
+        }
+        for t in [4u32, 8, 16, 32] {
+            if (t as usize) > n_in / 32 * 2 {
+                continue;
+            }
+            let pipe_src = q4_moe_decode_wgsl(kind, None, t);
+            let layout = dev.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &(0..5u32)
+                    .map(|i| wgpu::BindGroupLayoutEntry {
+                        binding: i,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: match i {
+                                0 => wgpu::BufferBindingType::Uniform,
+                                4 => wgpu::BufferBindingType::Storage { read_only: false },
+                                _ => wgpu::BufferBindingType::Storage { read_only: true },
+                            },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    })
+                    .collect::<Vec<_>>(),
+            });
+            let pipe = dev.pipeline(&pipe_src, &layout);
+            let rows = 256 / t;
+            let gx = (n_out as u32).div_ceil(rows);
+            let prm = [n_in as u32, n_out as u32, 8, gx, stride as u32, 0, 0, stride as u32];
+            let pb = dev.buf(bytemuck::cast_slice(&prm), false);
+            let bg = mk_bg(&layout, &pb, false);
+            let us = time_dispatches(&dev, &pipe, &[bg], (gx, 1, 8), 200);
+            let out = dev.read(&ob, 8 * n_out);
+            let err = out.iter().zip(&base_out).map(|(a, b)| (a - b).abs() / (b.abs() + 1.0)).fold(0.0f32, f32::max);
+            println!("  q4 T{t:<4} {us:>8.2} us  {:>6.1} GB/s  maxrel {err:.1e}", bytes / (us * 1e-6) / 1e9);
+        }
+    }
 }

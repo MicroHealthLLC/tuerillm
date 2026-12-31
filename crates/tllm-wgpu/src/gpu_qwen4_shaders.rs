@@ -25,7 +25,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 /// (`res[s] += blk * 2 * sigmoid(inj[s])`), then the per-stream RMS norm `xn = res * rsqrt(mean(res^2) + eps) * w`.
 /// One workgroup per `(row, stream)`; reads residual / block / inject row `row0 + row`, writes `xn` row `row`.
 pub const Q4_HC_IN_WGSL: &str = r#"
-struct P { n: u32, hc: u32, eps: u32, combine: u32, row0: u32, rows: u32, p6: u32, p7: u32 };
+struct P { n: u32, hc: u32, eps: u32, combine: u32, row0: u32, rows: u32, istride: u32, ioff: u32, iscale: u32 };
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read_write> res: array<f32>;
 @group(0) @binding(2) var<storage, read> nw: array<f32>;
@@ -45,7 +45,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     let xbase = (t * p.hc + s) * n;
     var w = 0.0;
     if (p.combine != 0u) {
-        w = 2.0 / (1.0 + exp(-inj[src_t * p.hc + s]));
+        w = 2.0 / (1.0 + exp(-inj[src_t * p.istride + p.ioff + s] * bitcast<f32>(p.iscale)));
     }
     var ss = 0.0;
     for (var d: u32 = lid.x; d < n; d = d + 256u) {
@@ -861,7 +861,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 /// consecutive bytes (coalesced) and a long row (`K = 8192`, only 260 outputs) is spread over up to 256 threads instead
 /// of one 32-lane subgroup walking 256 blocks serially. Bindings and `Params` match `MatvecParams`
 /// (`x4`, `w`, `out`; `w_off` in words).
-pub fn q4_q8_matvec_wgsl(t: u32, unroll: u32) -> String {
+pub fn q4_q8_matvec_wgsl(t: u32, unroll: u32, act: bool) -> String {
     let src = r#"
 struct P { n_in: u32, n_out: u32, n_rows: u32, out_tile_x: u32, w_off: u32 };
 @group(0) @binding(0) var<uniform> p: P;
@@ -877,6 +877,15 @@ fn sext4(u: u32) -> vec4<f32> {
         f32(bitcast<i32>(u << 8u) >> 24u),
         f32(bitcast<i32>(u) >> 24u),
     );
+}
+
+// `ACT`: the input is a hyper-connection `li` row, `silu(li * inv_hc)` (`inv_hc` bits travel in `n_rows`).
+fn xin(i: u32) -> vec4<f32> {
+    if (@ACT@) {
+        let v = x4[i] * bitcast<f32>(p.n_rows);
+        return v / (vec4<f32>(1.0) + exp(-v));
+    }
+    return x4[i];
 }
 
 const T: u32 = @T@u;
@@ -915,7 +924,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
                         q1 = (a1 >> 16u) | (a2 << 16u);
                     }
                     let xi = bb * 8u + part * 2u;
-                    acc = acc + d * (dot(sext4(q0), x4[xi]) + dot(sext4(q1), x4[xi + 1u]));
+                    acc = acc + d * (dot(sext4(q0), xin(xi)) + dot(sext4(q1), xin(xi + 1u)));
                 }
             }
         }
@@ -929,5 +938,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     if (t == 0u && o < p.n_out) { out[o] = red[lid.x]; }
 }
 "#;
-    src.replace("@T@", &t.to_string()).replace("@UNROLL@", &unroll.to_string())
+    src.replace("@T@", &t.to_string())
+        .replace("@UNROLL@", &unroll.to_string())
+        .replace("@ACT@", if act { "true" } else { "false" })
 }
