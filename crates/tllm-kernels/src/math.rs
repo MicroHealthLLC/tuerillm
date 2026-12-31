@@ -231,8 +231,7 @@ pub fn gguf_row_bytes(n_in: usize, ggml_type: u32) -> usize {
 }
 
 // ---- IQ-type grouped decode (shared by `gemm_pipe` bf16 dequant and the per-element reference) ----
-#[path = "../../tllm-core/src/iq_grids.rs"]
-mod iq_grids;
+use crate::iq_grids;
 
 static IQ2XXS_GRID: [u32; 512] = iq_grids::IQ2XXS_GRID;
 static IQ2XS_GRID: [u32; 1024] = iq_grids::IQ2XS_GRID;
@@ -463,9 +462,7 @@ pub unsafe fn dequant_gguf_elem(w: *const u8, e: usize, ggml_type: u32) -> f32 {
             let hb = (((qh >> j) & 1) as u8) << 4;
             d * ((ql | hb) as f32) + m
         }
-        16 | 17 | 18 | 19 | 21 | 22 | 29 => {
-            dequant_iq8(w, (e as u32) & !7, ggml_type)[e & 7]
-        }
+        16 | 17 | 18 | 19 | 21 | 22 | 29 => dequant_iq8(w, (e as u32) & !7, ggml_type)[e & 7],
         8 => {
             // Q8_0: 32 elems / 34 B
             let base = (e / 32) * 34;
@@ -662,138 +659,14 @@ pub unsafe fn dequant_gguf_elem(w: *const u8, e: usize, ggml_type: u32) -> f32 {
                 -d
             }
         }
-        16 | 17 | 22 | 18 | 21 | 19 | 29 => dequant_iq_elem(w, e, ggml_type),
         _ => 0.0,
-    }
-}
-
-static G_IQ2XXS: [u32; 512] = crate::iq_grids::IQ2XXS_GRID;
-static G_IQ2XS: [u32; 1024] = crate::iq_grids::IQ2XS_GRID;
-static G_IQ2S: [u32; 2048] = crate::iq_grids::IQ2S_GRID;
-static G_IQ3XXS: [u32; 256] = crate::iq_grids::IQ3XXS_GRID;
-static G_IQ3S: [u32; 512] = crate::iq_grids::IQ3S_GRID;
-static G_IQ1: [u32; 1024] = crate::iq_grids::IQ1_GRID;
-
-#[inline]
-unsafe fn ld_u16_le(w: *const u8) -> u32 {
-    (*w as u32) | ((*w.add(1) as u32) << 8)
-}
-
-#[inline]
-unsafe fn ld_u32_le(w: *const u8) -> u32 {
-    ld_u16_le(w) | (ld_u16_le(w.add(2)) << 16)
-}
-
-/// `ksigns_iq2xs[v]`: 7-bit sign field plus its parity bit.
-#[inline]
-fn ksign7(v: u32) -> u32 {
-    let v = v & 127;
-    v | ((v.count_ones() & 1) << 7)
-}
-
-#[inline]
-fn iq1_trit(idx: usize, j: usize) -> f32 {
-    let bit_pos = idx * 8 + j;
-    let g = (G_IQ1[bit_pos >> 4] >> ((bit_pos & 15) * 2)) & 3;
-    (((g << 30) as i32) >> 30) as f32
-}
-
-#[inline]
-fn grid_byte(word: u32, j: usize) -> f32 {
-    ((word >> ((j & 3) * 8)) & 0xff) as f32
-}
-
-/// Element dequant for the IQ1/IQ2/IQ3 families (same math as `tllm_core::ops::dequant_iq*`).
-#[inline]
-unsafe fn dequant_iq_elem(w: *const u8, e: usize, ty: u32) -> f32 {
-    let idx = e & 255;
-    let ib32 = idx >> 5;
-    let l = (idx >> 3) & 3;
-    let j = idx & 7;
-    let sgn = |signs: u32| if (signs >> j) & 1 != 0 { -1.0f32 } else { 1.0f32 };
-    match ty {
-        16 => {
-            let b = w.add((e / 256) * 66);
-            let d = f16_to_f32(*b, *b.add(1));
-            let off = 2 + ib32 * 8;
-            let aux1 = ld_u32_le(b.add(off + 4));
-            let db = d * (0.5 + (aux1 >> 28) as f32) * 0.25;
-            let gi = *b.add(off + l) as usize;
-            db * grid_byte(G_IQ2XXS[gi * 2 + (j >> 2)], j) * sgn(ksign7(aux1 >> (7 * l)))
-        }
-        17 => {
-            let b = w.add((e / 256) * 74);
-            let d = f16_to_f32(*b, *b.add(1));
-            let sc = *b.add(66 + ib32) as u32;
-            let dl = d * (0.5 + ((sc >> (4 * (l >> 1))) & 0xf) as f32) * 0.25;
-            let q = ld_u16_le(b.add(2 + (4 * ib32 + l) * 2));
-            let gi = (q & 511) as usize;
-            dl * grid_byte(G_IQ2XS[gi * 2 + (j >> 2)], j) * sgn(ksign7(q >> 9))
-        }
-        22 => {
-            let b = w.add((e / 256) * 82);
-            let d = f16_to_f32(*b, *b.add(1));
-            let sc = *b.add(74 + ib32) as u32;
-            let dl = d * (0.5 + ((sc >> (4 * (l >> 1))) & 0xf) as f32) * 0.25;
-            let qh = *b.add(66 + ib32) as usize;
-            let qs = *b.add(2 + ib32 * 4 + l) as usize;
-            let signs = *b.add(34 + ib32 * 4 + l) as u32;
-            let gi = qs | ((qh << (8 - 2 * l)) & 0x300);
-            dl * grid_byte(G_IQ2S[gi * 2 + (j >> 2)], j) * sgn(signs)
-        }
-        18 => {
-            let b = w.add((e / 256) * 98);
-            let d = f16_to_f32(*b, *b.add(1));
-            let aux32 = ld_u32_le(b.add(66 + 4 * ib32));
-            let db = d * (0.5 + (aux32 >> 28) as f32) * 0.5;
-            let gi = *b.add(2 + ib32 * 8 + 2 * l + (j >> 2)) as usize;
-            db * grid_byte(G_IQ3XXS[gi], j) * sgn(ksign7(aux32 >> (7 * l)))
-        }
-        21 => {
-            let b = w.add((e / 256) * 110);
-            let d = f16_to_f32(*b, *b.add(1));
-            let sc = *b.add(106 + (ib32 >> 1)) as u32;
-            let db = d * (1 + 2 * ((sc >> (4 * (ib32 & 1))) & 0xf)) as f32;
-            let qh = *b.add(66 + ib32) as usize;
-            let qs = *b.add(2 + ib32 * 8 + 2 * l + (j >> 2)) as usize;
-            let signs = *b.add(74 + ib32 * 4 + l) as u32;
-            let hb = if j < 4 { (qh << (8 - 2 * l)) & 256 } else { (qh << (7 - 2 * l)) & 256 };
-            db * grid_byte(G_IQ3S[qs | hb], j) * sgn(signs)
-        }
-        19 => {
-            let b = w.add((e / 256) * 50);
-            let d = f16_to_f32(*b, *b.add(1));
-            let qh = ld_u16_le(b.add(34 + ib32 * 2));
-            let dl = d * (2 * ((qh >> 12) & 7) + 1) as f32;
-            let delta = if qh & 0x8000 != 0 { -0.125 } else { 0.125 };
-            let gi = (*b.add(2 + ib32 * 4 + l) as usize) | ((((qh >> (3 * l)) & 7) as usize) << 8);
-            dl * (iq1_trit(gi, j) + delta)
-        }
-        _ => {
-            // IQ1_M (29)
-            let b = w.add((e / 256) * 56);
-            let sc0 = ld_u16_le(b.add(48));
-            let sc1 = ld_u16_le(b.add(50));
-            let sc2 = ld_u16_le(b.add(52));
-            let sc3 = ld_u16_le(b.add(54));
-            let scale_bits = (sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000);
-            let d = f16::from_bits(scale_bits as u16).to_f32();
-            let scw = ld_u16_le(b.add(48 + 2 * (ib32 >> 1)));
-            let sh = 6 * (ib32 & 1) + if l >= 2 { 3 } else { 0 };
-            let dl = d * (2 * ((scw >> sh) & 7) + 1) as f32;
-            let qh = *b.add(32 + ib32 * 2 + (l >> 1)) as usize;
-            let (hi, dbit) = if l & 1 == 0 { ((qh << 8) & 0x700, 0x08) } else { ((qh << 4) & 0x700, 0x80) };
-            let gi = (*b.add(ib32 * 4 + l) as usize) | hi;
-            let delta = if qh & dbit != 0 { -0.125 } else { 0.125 };
-            dl * (iq1_trit(gi, j) + delta)
-        }
     }
 }
 
 /// `ksigns_iq2xs[idx]` (7-bit sign pattern + parity bit), idx < 128.
 #[inline]
 pub fn iq_ksign(idx: usize) -> u8 {
-    ksign7(idx as u32) as u8
+    unsafe { ksign((idx as u32) & 127) as u8 }
 }
 
 /// UE4M3 NVFP4 sub-block scale, halved (matches the doubled E2M1 code points; `0` / `0x7f` -> 0).
