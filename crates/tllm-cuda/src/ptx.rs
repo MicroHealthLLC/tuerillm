@@ -578,9 +578,8 @@ fn mmvq_force_int8_act() -> bool {
 /// measured gain elsewhere yet). `TLLM_MMVQ_MAX_ROWS` overrides.
 fn mmvq_max_rows() -> u32 {
     static F: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    F.get_or_init(|| std::env::var("TLLM_MMVQ_MAX_ROWS").ok().and_then(|v| v.parse().ok())).unwrap_or(
-        if MMVQ_LEGACY_FORCE.load(std::sync::atomic::Ordering::Relaxed) { 32 } else { 8 },
-    )
+    F.get_or_init(|| std::env::var("TLLM_MMVQ_MAX_ROWS").ok().and_then(|v| v.parse().ok()))
+        .unwrap_or(if MMVQ_LEGACY_FORCE.load(std::sync::atomic::Ordering::Relaxed) { 32 } else { 8 })
 }
 
 /// Block width (elements) of `ty` when it has a native `mmvq` decode kernel.
