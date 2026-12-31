@@ -2065,7 +2065,7 @@ impl IqKind {
         }
     }
 
-    fn tables(self, dst: &mut String) {
+    pub(crate) fn tables(self, dst: &mut String) {
         use tllm_core::iq_grids as g;
         match self {
             IqKind::Iq2Xxs => wgsl_u32_table(dst, "iq2xxs_grid", &g::IQ2XXS_GRID),
@@ -3545,6 +3545,10 @@ pub struct WgpuComputePipelines {
     /// Decode matvec for the extra generated types in [`XQ_TYPES`] (subgroup flavour when the
     /// device has `SUBGROUP`, tree otherwise; only the active flavour is compiled).
     pub(crate) xq: Vec<(tllm_gguf::GgmlType, wgpu::ComputePipeline)>,
+    /// Device handle for the lazily compiled generated GEMMs ([`crate::gemm_shaders`]).
+    device: wgpu::Device,
+    /// Lazily compiled tiled GEMMs for [`crate::gemm_shaders::GEMM_TYPES`] (compiled on first prefill).
+    gemm_x: Vec<(tllm_gguf::GgmlType, std::sync::OnceLock<wgpu::ComputePipeline>)>,
     pub(crate) gemm_nvfp4: wgpu::ComputePipeline,
     pub(crate) gemm_q4_k: wgpu::ComputePipeline,
     pub(crate) gemm_q5_k: wgpu::ComputePipeline,
@@ -3750,7 +3754,35 @@ impl WgpuComputePipelines {
             layout_rw_ro_ro,
             layout_ro3_rw,
             max_workgroups_per_dim,
+            device: device.clone(),
+            gemm_x: crate::gemm_shaders::GEMM_TYPES.iter().map(|&t| (t, std::sync::OnceLock::new())).collect(),
         }
+    }
+
+    /// Generated tiled GEMM for `ty` (see [`crate::gemm_shaders`]), compiled on first use.
+    pub(crate) fn gemm_x_pipeline(&self, ty: tllm_gguf::GgmlType) -> Option<&wgpu::ComputePipeline> {
+        let (_, cell) = self.gemm_x.iter().find(|(t, _)| *t == ty)?;
+        Some(cell.get_or_init(|| {
+            let label = "gemm_x";
+            let src = crate::gemm_shaders::gemm_wgsl_for(ty);
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, &src).into_owned().into()),
+            });
+            let pl_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[&self.layout_ro_ro_rw],
+                push_constant_ranges: &[],
+            });
+            self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pl_layout),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3964,7 +3996,14 @@ impl WgpuComputePipelines {
             T::F16 if n_in.is_multiple_of(32) => Some(&self.gemm_f16),
             T::BF16 if n_in.is_multiple_of(32) => Some(&self.gemm_bf16),
             T::F32 if n_in.is_multiple_of(32) => Some(&self.gemm_f32),
-            _ => None,
+            _ => {
+                let be = crate::gemm_shaders::gemm_block_elems(ty)?;
+                if n_in.is_multiple_of(be) && n_in.is_multiple_of(32) {
+                    self.gemm_x_pipeline(ty)
+                } else {
+                    None
+                }
+            }
         }
     }
 
