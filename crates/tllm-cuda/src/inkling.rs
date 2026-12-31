@@ -353,6 +353,9 @@ pub struct InkKernels {
     moe_up_q: CudaFunction,
     moe_down_q: CudaFunction,
     moe_up_q8: CudaFunction,
+    /// `TLLM_INK_V1=1` selects the pre-round-4 kernels (attention merge, RMSNorm) for A/B runs.
+    v1: bool,
+    rms_norm2: CudaFunction,
     moe_down_q8: CudaFunction,
     moe_down_q_split: CudaFunction,
     moe_down_q8_split: CudaFunction,
@@ -448,6 +451,8 @@ impl InkKernels {
             moe_up_q: f("ink_moe_up_q_f32")?,
             moe_down_q: f("ink_moe_down_q_f32")?,
             moe_up_q8: f("ink_moe_up_q8_f32")?,
+            v1: std::env::var("TLLM_INK_V1").is_ok_and(|v| v == "1"),
+            rms_norm2: f("ink_rms_norm_f32")?,
             moe_down_q8: f("ink_moe_down_q8_f32")?,
             moe_down_q_split: f("ink_moe_down_q_split_f32")?,
             moe_down_q8_split: f("ink_moe_down_q8_split_f32")?,
@@ -461,7 +466,11 @@ impl InkKernels {
             moe_down_g: f("ink_moe_down_g_f32")?,
             moe_sum: f("ink_moe_sum_f32")?,
             attn_dec: f("ink_attn_dec_f32")?,
-            attn_merge: f("ink_attn_dec_merge_f32")?,
+            attn_merge: f(if std::env::var("TLLM_INK_V1").is_ok_and(|v| v == "1") {
+                "ink_attn_dec_merge_f32"
+            } else {
+                "ink_attn_dec_merge2_f32"
+            })?,
             attn_part: RefCell::new(s.alloc_zeros(1)?),
             no_dec: Cell::new(false),
             multi: (|| {
@@ -485,6 +494,27 @@ impl InkKernels {
                 y: s.alloc_zeros(1)?,
             }),
         })
+    }
+
+    /// RMSNorm over `n_rows` rows: single-barrier kernel, or the shared-memory-tree one under `TLLM_INK_V1=1`.
+    fn rms_norm(
+        &self,
+        out: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        eps: f32,
+        n_rows: u32,
+        dim: u32,
+        k: &Kernels,
+    ) -> Result<()> {
+        if self.v1 {
+            return k.rms_norm(out, x, w, eps, n_rows, dim);
+        }
+        let mut lb = self.s.launch_builder(&self.rms_norm2);
+        lb.arg(out).arg(x).arg(w).arg(&eps).arg(&n_rows).arg(&dim);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
+        unsafe { lb.launch(LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }?;
+        Ok(())
     }
 
     /// Depth-attention mix; `tab` = `n_q` output pointers then `n_blocks` block pointers.
@@ -1289,6 +1319,37 @@ fn qw_from_raw(ty: GgmlType, raw: &[u8], n_in: usize, n_out: usize, s: &Arc<Cuda
     QuantWeight::from_raw_slice(GgmlType::Q8_0, &packed, n_in, n_out, s, IsqMode::None)
 }
 
+/// Re-quantize a device `Q8_0` weight to `Q4_K` (opt-in `TLLM_INK_DENSE_ISQ`); `None` when not applicable.
+fn q4k_from_q8(w: &QuantWeight, s: &Arc<CudaStream>) -> Result<Option<QuantWeight>> {
+    if w.ty != GgmlType::Q8_0 || !w.n_in.is_multiple_of(256) {
+        return Ok(None);
+    }
+    let row = (w.n_in / 32) * 34;
+    let host = s.clone_dtoh(&w.bytes)?;
+    ensure!(host.len() >= row * w.n_out, "short Q8_0 weight for Q4_K ISQ");
+    let mut vals = vec![0.0f32; w.n_in];
+    let mut packed = Vec::with_capacity(GgmlType::Q4K.bytes_for((w.n_in * w.n_out) as u64));
+    for r in 0..w.n_out {
+        ops::dequant_gguf_row(GgmlType::Q8_0, &host[r * row..(r + 1) * row], &mut vals)?;
+        ops::quantize_q4_k(&vals, &mut packed);
+    }
+    QuantWeight::from_raw_slice(GgmlType::Q4K, &packed, w.n_in, w.n_out, s, IsqMode::None).map(Some)
+}
+
+/// Small BF16 projections (attention sink / conv taps) as `Q8_0`, so they join the multi-segment decode GEMV
+/// instead of costing a generic-GEMV launch each (the HF loader already stores them this way).
+fn load_w_q8(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<QuantWeight> {
+    let t = g.tensor(name)?;
+    let (n_in, n_out) = (t.dims[0] as usize, t.dims[1] as usize);
+    if t.ty == GgmlType::BF16 && n_in.is_multiple_of(32) && !std::env::var("TLLM_INK_SMALL_Q8").is_ok_and(|v| v == "0")
+    {
+        let packed = requant_to_q8_0(t.ty, g.tensor_bytes(t)?, n_in, n_out)?;
+        return QuantWeight::from_raw_slice(GgmlType::Q8_0, &packed, n_in, n_out, s, IsqMode::None)
+            .with_context(|| format!("uploading {name}"));
+    }
+    load_w(g, s, name)
+}
+
 fn load_w(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<QuantWeight> {
     let t = g.tensor(name)?;
     ensure!(t.dims.len() >= 2 && t.dims[2..].iter().all(|&d| d == 1), "{name}: expected 2-D, got {:?}", t.dims);
@@ -1332,8 +1393,20 @@ fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<ExpertSet> 
     if ty == t.ty {
         ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
     }
+    // Q5_K experts have no fast m=1 decode kernel (the grouped path is 2.5x slower than the direct Q8_0 one), and
+    // Q5_K -> Q8_0 is lossless in practice (finer grid): re-quantize them at load (`TLLM_INK_Q5K_Q8=0` keeps Q5_K).
+    let q5_to_q8 =
+        ty == GgmlType::Q5K && n_in.is_multiple_of(32) && !std::env::var("TLLM_INK_Q5K_Q8").is_ok_and(|v| v == "0");
     let w = (0..n_exp)
-        .map(|e| qw_from_raw(ty, &raw[e * per..(e + 1) * per], n_in, n_out, s))
+        .map(|e| {
+            let chunk = &raw[e * per..(e + 1) * per];
+            if q5_to_q8 {
+                let packed = requant_to_q8_0(ty, chunk, n_in, n_out)?;
+                QuantWeight::from_raw_slice(GgmlType::Q8_0, &packed, n_in, n_out, s, IsqMode::None)
+            } else {
+                qw_from_raw(ty, chunk, n_in, n_out, s)
+            }
+        })
         .collect::<Result<Vec<_>>>()
         .with_context(|| format!("uploading experts {name} ({ty:?})"))?;
     if let Some(sc) = &scale_host {
@@ -1885,10 +1958,14 @@ impl InklingBackend {
                 wv: w("attn_v.weight")?,
                 wo: w("attn_output.weight")?,
                 w_gate: w("attn_gate.weight")?,
-                sink_proj: w("attn_sink_proj.weight")?,
+                sink_proj: load_w_q8(&g, &s, &format!("{p}.attn_sink_proj.weight"))?,
                 rel: w("attn_rel.weight")?,
-                k_conv_proj: (!is_swa).then(|| w("attn_k_conv_proj.weight")).transpose()?,
-                v_conv_proj: (!is_swa).then(|| w("attn_v_conv_proj.weight")).transpose()?,
+                k_conv_proj: (!is_swa)
+                    .then(|| load_w_q8(&g, &s, &format!("{p}.attn_k_conv_proj.weight")))
+                    .transpose()?,
+                v_conv_proj: (!is_swa)
+                    .then(|| load_w_q8(&g, &s, &format!("{p}.attn_v_conv_proj.weight")))
+                    .transpose()?,
                 q_clip: v("attn_q_clip.weight")?,
                 rel_bias: v("attn_rel_bias.weight")?,
                 rel_clip: v("attn_rel_clip.weight")?,
@@ -2145,6 +2222,24 @@ impl InklingBackend {
         layers: Vec<InkLayer>,
         loops: Vec<InkLoop>,
     ) -> Result<Self> {
+        let (mut layers, mut lm_head) = (layers, lm_head);
+        // Opt-in lower-bit dense weights: `TLLM_INK_DENSE_ISQ=lm` -> lm_head as Q4_K, `all` -> also the attention
+        // projections (q/k/v/o/gate). Quality-affecting; off by default.
+        let isq = std::env::var("TLLM_INK_DENSE_ISQ").unwrap_or_default();
+        if isq == "lm" || isq == "all" {
+            if let Some(n) = lm_head.as_ref().map(|w| q4k_from_q8(w, &s)).transpose()?.flatten() {
+                lm_head = Some(n);
+            }
+        }
+        if isq == "all" {
+            for l in layers.iter_mut() {
+                for w in [&mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo, &mut l.w_gate] {
+                    if let Some(n) = q4k_from_q8(w, &s)? {
+                        *w = n;
+                    }
+                }
+            }
+        }
         let (state_off, state_floats) = cfg.state_layout();
         let n_slots = cfg.n_slots();
         let kv_dtype = KvDtype::resolve(&opts.kv_cache_dtype, opts.cc)?;
@@ -2559,7 +2654,7 @@ impl InklingBackend {
     fn norm(&self, b: &Batch, x: &CudaSlice<f32>, w: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let h = self.cfg.hidden;
         let mut out = self.buf(h)?;
-        self.k.rms_norm(&mut out, x, w, self.cfg.eps, b.m as u32, h as u32)?;
+        self.ik.rms_norm(&mut out, x, w, self.cfg.eps, b.m as u32, h as u32, &self.k)?;
         Ok(out)
     }
 

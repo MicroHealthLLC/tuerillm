@@ -2399,3 +2399,143 @@ pub unsafe extern "ptx-kernel" fn ink_route_w32_f32(
         k += 32;
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Round 4 Inkling-2 decode kernels (latency-bound small kernels of the CUDA-graph step):
+//   - `ink_attn_dec_merge2_f32`: split-KV merge with the split statistics reduced by one warp and the partial
+//     rows summed with independent loads (7.5 -> 3 us).
+//   - `ink_rms_norm_f32`: RMSNorm with one `__syncthreads` (warp shuffles + 8 partials) instead of a 9-step
+//     shared-memory tree.
+// ---------------------------------------------------------------------------------------------
+
+/// [`ink_attn_dec_merge_f32`] with the split statistics reduced by one warp and the partial rows summed with
+/// independent loads: grid `(n_tokens * n_q)`, block 128, `n_splits <= 32`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_attn_dec_merge2_f32(
+    out: *mut f32,
+    part: *const f32,
+    tok_pos: *const u32,
+    n_q: u32,
+    window: u32,
+    n_splits: u32,
+) {
+    let idx = _block_idx_x() as u32;
+    let tok = idx / n_q;
+    let t = _thread_idx_x() as u32;
+    let sm: *mut f32;
+    core::arch::asm!(
+        ".shared .align 8 .b8 ink_attm2_smem[256];",
+        "cvta.shared.u64 {0}, ink_attm2_smem;",
+        out(reg64) sm,
+    );
+    let pos = *tok_pos.add(tok as usize) as usize;
+    let win = window as usize;
+    let k_start = if win > 0 && pos + 1 > win { pos + 1 - win } else { 0 };
+    let len = pos + 1 - k_start;
+    let chunk = (len + n_splits as usize - 1) / n_splits as usize;
+    let nv = ((len + chunk - 1) / chunk) as u32;
+    let pp = part.add(idx as usize * n_splits as usize * AD_PART);
+    if t < 32 {
+        let live = t < nv;
+        let ms = if live { *pp.add(t as usize * AD_PART) } else { 0.0 };
+        let ls = if live { *pp.add(t as usize * AD_PART + 1) } else { 0.0 };
+        let mut m = if ms > 0.0 { ms } else { 0.0 }; // the implicit zero sink logit is part of the max
+        let mut off = 16;
+        while off > 0 {
+            let o = f32::from_bits(shfl_bfly_u(m.to_bits(), off));
+            if o > m {
+                m = o;
+            }
+            off >>= 1;
+        }
+        let w = if live { math::expf(ms - m) } else { 0.0 };
+        let lsum = warp_sum(w * ls);
+        *sm.add(t as usize) = w;
+        if t == 0 {
+            *sm.add(32) = lsum + math::expf(0.0 - m);
+        }
+    }
+    _syncthreads();
+    let l = *sm.add(32);
+    let mut a = 0.0f32;
+    let mut s0 = 0u32;
+    while s0 < nv {
+        let mut v = [0.0f32; 4];
+        un!(c < 4 => {
+            let s = s0 + c as u32;
+            if s < nv {
+                v[c] = *pp.add(s as usize * AD_PART + 4 + t as usize);
+            }
+        });
+        un!(c < 4 => {
+            let s = s0 + c as u32;
+            if s < nv {
+                a += *sm.add(s as usize) * v[c];
+            }
+        });
+        s0 += 4;
+    }
+    *out.add(idx as usize * 128 + t as usize) = a / if l > 1e-12 { l } else { 1e-12 };
+}
+
+/// RMSNorm `out = x / rms(x) * w`, one block (256 threads) per row; one `__syncthreads`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_rms_norm_f32(
+    out: *mut f32,
+    x: *const f32,
+    w: *const f32,
+    eps: f32,
+    n_rows: u32,
+    dim: u32,
+) {
+    let row = _block_idx_x() as u32;
+    if row >= n_rows {
+        return;
+    }
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let warp = t >> 5;
+    let sm: *mut f32;
+    core::arch::asm!(
+        ".shared .align 4 .b8 ink_rn_smem[32];",
+        "cvta.shared.u64 {0}, ink_rn_smem;",
+        out(reg64) sm,
+    );
+    let base = (row * dim) as usize;
+    let nv = dim / 4;
+    let xr = x.add(base) as *const [f32; 4];
+    let mut ss = 0.0f32;
+    let mut j = t;
+    while j < nv {
+        let v = *xr.add(j as usize);
+        ss += v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+        j += 256;
+    }
+    let mut jt = nv * 4 + t;
+    while jt < dim {
+        let v = *x.add(base + jt as usize);
+        ss += v * v;
+        jt += 256;
+    }
+    ss = warp_sum(ss);
+    if lane == 0 {
+        *sm.add(warp as usize) = ss;
+    }
+    _syncthreads();
+    let tot = *sm.add(0) + *sm.add(1) + *sm.add(2) + *sm.add(3) + *sm.add(4) + *sm.add(5) + *sm.add(6) + *sm.add(7);
+    let scale = math::rms_scale(tot, dim as f32, eps);
+    let wr = w as *const [f32; 4];
+    let or = out.add(base) as *mut [f32; 4];
+    j = t;
+    while j < nv {
+        let v = *xr.add(j as usize);
+        let ww = *wr.add(j as usize);
+        *or.add(j as usize) = [v[0] * scale * ww[0], v[1] * scale * ww[1], v[2] * scale * ww[2], v[3] * scale * ww[3]];
+        j += 256;
+    }
+    jt = nv * 4 + t;
+    while jt < dim {
+        *out.add(base + jt as usize) = *x.add(base + jt as usize) * scale * *w.add(jt as usize);
+        jt += 256;
+    }
+}
