@@ -1406,6 +1406,7 @@ impl WgpuBackend {
         let mut gpu_bytes = 0u64;
 
         // Fault the bytes this loop reads into the page cache on worker threads, a few GiB ahead of the uploads.
+        let staging = crate::host_import::staged::Guard::new(&device, &queue);
         let (populate, consumed) =
             populate_plan(&gguf, &plan, &cfg, effective_budget.vram_bytes, !views_on && !streaming);
         crate::host_tier::mark("populate started");
@@ -1547,6 +1548,7 @@ impl WgpuBackend {
             crate::shaders::UPLOAD_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9,
             crate::shaders::UPLOAD_BYTES.load(std::sync::atomic::Ordering::Relaxed) as f64 / (1u64 << 30) as f64
         ));
+        drop(staging);
         drop(populate);
         crate::host_tier::mark("weights uploaded");
         let model_bytes = gguf.total_tensor_bytes();
@@ -1618,17 +1620,6 @@ impl WgpuBackend {
         if g4_decoder.is_some() {
             tracing::info!("Gemma4 GPU-resident graph enabled (decode, prefill, verify)");
         }
-        if decoder.is_none()
-            && ink_decoder.is_none()
-            && q4_decoder.is_none()
-            && ds_decoder.is_none()
-            && nemo_decoder.is_none()
-            && ling_decoder.is_none()
-            && g4_decoder.is_none()
-        {
-            // No GPU graph: the CPU path keeps its RAM-tier experts after all.
-            inner.fill_ram_experts()?;
-        }
         let mut gpu_note = String::new();
         // The self-check runs a CPU reference forward, which would page a whole larger-than-RAM file in.
         if std::env::var_os("TLLM_WGPU_NO_SELFCHECK").is_none()
@@ -1641,6 +1632,18 @@ impl WgpuBackend {
             && g4_decoder.is_none()
         {
             gpu_note = self_check(&mut inner, &mut accel, &mut decoder, &mut ink_decoder);
+        }
+        // No GPU graph (or the self-check switched a failing one off): the CPU path keeps its RAM-tier experts.
+        if decoder.is_none()
+            && ink_decoder.is_none()
+            && q4_decoder.is_none()
+            && ds_decoder.is_none()
+            && nemo_decoder.is_none()
+            && ling_decoder.is_none()
+            && g4_decoder.is_none()
+        {
+            // No GPU graph: the CPU path keeps its RAM-tier experts after all.
+            inner.fill_ram_experts()?;
         }
         if decoder.is_none()
             && ink_decoder.is_none()
@@ -2436,10 +2439,23 @@ fn self_check(
     } else if let Some(dec) = decoder.as_mut() {
         // Check resident multi-token prefill AND single-token decode against CPU.
         let r_dec = run(inner, item(SEQ_REF, vec![next], toks.len()), &CpuOnlyAccel);
-        let g_pre =
-            dec.forward_tokens(inner, accel, SEQ_RES, &toks, 0, true, false, &[]).ok().and_then(|(mut v, _)| v.pop());
+        let dbg = std::env::var_os("TLLM_WGPU_DEBUG").is_some();
+        let g_pre = dec
+            .forward_tokens(inner, accel, SEQ_RES, &toks, 0, true, false, &[])
+            .inspect_err(|e| {
+                if dbg {
+                    eprintln!("[tllm-wgpu] resident self-check prefill failed: {e:#}");
+                }
+            })
+            .ok()
+            .and_then(|(mut v, _)| v.pop());
         let g_dec = dec
             .forward_tokens(inner, accel, SEQ_RES, &[next], toks.len(), true, false, &[])
+            .inspect_err(|e| {
+                if dbg {
+                    eprintln!("[tllm-wgpu] resident self-check decode failed: {e:#}");
+                }
+            })
             .ok()
             .and_then(|(mut v, _)| v.pop());
         let ok = match (g_pre, r_dec, g_dec) {

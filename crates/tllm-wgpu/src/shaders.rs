@@ -4845,6 +4845,9 @@ pub(crate) static UPLOAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 pub(crate) static UPLOAD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn upload_packed_weight_inner(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu::Buffer {
+    if let Some(b) = crate::host_import::staged::upload(device, label, bytes) {
+        return b;
+    }
     let padded_len = bytes.len().div_ceil(4) * 4;
     if padded_len == bytes.len() && !bytes.is_empty() {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
