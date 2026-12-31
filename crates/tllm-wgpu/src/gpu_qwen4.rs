@@ -73,8 +73,12 @@ struct Q4Pipes {
     q8mv: Vec<wgpu::ComputePipeline>,
     /// Same with `silu(x * inv_hc)` applied to the input (hyper-connection up projection).
     q8mv_act: Vec<wgpu::ComputePipeline>,
+    /// Fused `silu(gate) * up` Q8_0 matvec (shared expert).
+    q8glu: Vec<wgpu::ComputePipeline>,
     route: wgpu::ComputePipeline,
     route_ser: wgpu::ComputePipeline,
+    moe_final: wgpu::ComputePipeline,
+    l_moe_final: wgpu::BindGroupLayout,
     group_jobs: wgpu::ComputePipeline,
     l_expand: wgpu::BindGroupLayout,
     l_hc_in: wgpu::BindGroupLayout,
@@ -95,7 +99,7 @@ struct Q4Pipes {
 }
 
 impl Q4Pipes {
-    fn new(device: &wgpu::Device, l_mv: &wgpu::BindGroupLayout) -> Self {
+    fn new(device: &wgpu::Device, l_mv: &wgpu::BindGroupLayout, l_glu: &wgpu::BindGroupLayout) -> Self {
         // `spec`: one bool per storage binding (`true` = read-only); binding 0 is the uniform block.
         let layout = |label: &str, spec: &[bool]| {
             let mut entries = vec![wgpu::BindGroupLayoutEntry {
@@ -157,12 +161,15 @@ impl Q4Pipes {
         let l_select = layout("q4-select", &[t, t, t, t, t, f, f]);
         let l_attn = layout("q4-attn", &[t, t, t, t, f]);
         let l_route = layout("q4-route", &[t, t, f, f, f, f]);
+        let l_moe_final = layout("q4-moe-final", &[t, t, t, t, t, f]);
         let l_group_jobs = layout("q4-group-jobs", &[t, f, f, f]);
         let q8mv = (4..=8).map(|b| make("q4-q8mv", &q4_q8_matvec_wgsl(1 << b, 1, false), l_mv)).collect();
         let q8mv_act = (4..=8).map(|b| make("q4-q8mv-act", &q4_q8_matvec_wgsl(1 << b, 1, true), l_mv)).collect();
+        let q8glu = (4..=8).map(|b| make("q4-q8glu", &q4_q8_glu_wgsl(1 << b), l_glu)).collect();
         Self {
             q8mv,
             q8mv_act,
+            q8glu,
             expand: make("q4-expand", Q4_EXPAND_WGSL, &l_expand),
             hc_in: make("q4-hc-in", Q4_HC_IN_WGSL, &l_hc_in),
             hc_act: make("q4-hc-act", Q4_HC_ACT_WGSL, &l_hc_act),
@@ -178,6 +185,8 @@ impl Q4Pipes {
             select: make("q4-select", Q4_SELECT_WGSL, &l_select),
             attn: make("q4-attn", Q4_ATTN_WGSL, &l_attn),
             route: make("q4-route", Q4_ROUTE_WGSL, &l_route),
+            moe_final: make("q4-moe-final", Q4_MOE_FINAL_WGSL, &l_moe_final),
+            l_moe_final,
             route_ser: make("q4-route-ser", &ink_route_fused_wgsl(), &l_route),
             group_jobs: make("q4-group-jobs", INK_GROUP_JOBS_WGSL, &l_group_jobs),
             l_expand,
@@ -483,6 +492,16 @@ fn rope_tables(half: usize, n_rot: usize, base: f64, cap: usize) -> (Vec<f32>, V
         }
     }
     (c, s)
+}
+
+/// Threads per output row of the decode Q8_0 matvec: the smallest power of two (16..=256) that gives >= 256 workgroups,
+/// never more than one thread per 8 weights.
+fn q8_threads(n_in: usize, n_out: usize) -> usize {
+    let mut t = 16usize;
+    while t < 256 && (n_out * t).div_ceil(256) < 256 {
+        t *= 2;
+    }
+    t.min(((n_in / 32) * 4).max(16))
 }
 
 /// Threads per output row of the decode expert kernels (measured on an RTX A5000: few for the wide gate/up rows,
@@ -878,7 +897,7 @@ impl Qwen4GpuDecoder {
             l_moe2,
             dims,
             base: Pipes::new(device),
-            ip: Q4Pipes::new(device, &accel.pipelines.layout_ro_ro_rw),
+            ip: Q4Pipes::new(device, &accel.pipelines.layout_ro_ro_rw, &accel.pipelines.layout_ro3_rw),
             shared_gate_pipe,
             layers,
             head_hc,
@@ -1346,6 +1365,9 @@ impl Qwen4GpuDecoder {
         for p in &ip.q8mv {
             out.insert(p as *const wgpu::ComputePipeline as usize, "q4/q8mv".to_owned());
         }
+        for p in &ip.q8glu {
+            out.insert(p as *const wgpu::ComputePipeline as usize, "q4/q8glu".to_owned());
+        }
         for p in &ip.q8mv_act {
             out.insert(p as *const wgpu::ComputePipeline as usize, "q4/q8mv_act".to_owned());
         }
@@ -1366,6 +1388,7 @@ impl Qwen4GpuDecoder {
             (&ip.attn, "q4/attn"),
             (&ip.route, "q4/route"),
             (&ip.route_ser, "q4/route_ser"),
+            (&ip.moe_final, "q4/moe_final"),
             (&ip.group_jobs, "q4/group_jobs"),
             (&self.shared_gate_pipe, "q4/shared_gate"),
         ] {
@@ -1525,11 +1548,7 @@ impl<'a, 'r> Gb<'a, 'r> {
         let (n_in, n_out) = (w.n_in, w.n_out);
         // Threads per row: the smallest power of two (16..=256) that gives >= 256 workgroups, never more than
         // one thread per 8 weights.
-        let mut t = 16usize;
-        while t < 256 && (n_out * t).div_ceil(256) < 256 {
-            t *= 2;
-        }
-        t = t.min(((n_in / 32) * 4).max(16));
+        let t = q8_threads(n_in, n_out);
         let ix = (t.trailing_zeros() - 4) as usize;
         let pipe = if act.is_some() { &self.d.ip.q8mv_act[ix] } else { &self.d.ip.q8mv[ix] };
         let (gx, gy) = tiled_workgroups((n_out as u32).div_ceil(256 / t as u32), max_wg);
@@ -2123,7 +2142,7 @@ impl<'a, 'r> Gb<'a, 'r> {
             self.silu_mul(&s.moe_g, &s.moe_u, &s.moe_mid, n_slots * l.n_ff)?;
             self.mul_mat_id(down, &s.moe_mid, &s.moe_jobs_dn, &s.moe_fd, n_slots, grouped.then_some(16))?;
         }
-        {
+        if l.shared.is_none() {
             let pl = &accel.pipelines;
             let g = self.r.elem_groups(m * n);
             let prm = MoeCombineParams { n_tokens: m as u32, hidden: n as u32, top_k: top_k as u32, wg_x: g.0 };
@@ -2136,16 +2155,38 @@ impl<'a, 'r> Gb<'a, 'r> {
             )?;
         }
         if let Some((sg, su, sd, _)) = &l.shared {
-            self.matmul(sg, &s.mixed, &s.sh_g, m)?;
-            self.matmul(su, &s.mixed, &s.sh_u, m)?;
-            self.silu_mul(&s.sh_g, &s.sh_u, &s.sh_mid, m * sg.n_out)?;
+            let glu = (|| {
+                let a = accel.weights.get(&sg.name)?;
+                let b = accel.weights.get(&su.name)?;
+                (m == 1
+                    && self.q8mv_ok(a.ty, sg.n_in)
+                    && self.q8mv_ok(b.ty, su.n_in)
+                    && (sg.n_in, sg.n_out) == (su.n_in, su.n_out))
+                    .then_some((a, b))
+            })();
+            if let Some((a, b)) = glu {
+                let t = q8_threads(sg.n_in, sg.n_out);
+                let (gx, gy) = tiled_workgroups((sg.n_out as u32).div_ceil(256 / t as u32), self.r.max_wg);
+                let prm = [sg.n_in as u32, sg.n_out as u32, 1, gx, a.chunks[0].buf.w_off(), b.chunks[0].buf.w_off()];
+                self.r.dispatch(
+                    &d.ip.q8glu[(t.trailing_zeros() - 4) as usize],
+                    &accel.pipelines.layout_ro3_rw,
+                    &[&s.mixed, &a.chunks[0].buf, &b.chunks[0].buf, &s.sh_mid],
+                    bytemuck::bytes_of(&prm),
+                    (gx, gy, 1),
+                )?;
+            } else {
+                self.matmul(sg, &s.mixed, &s.sh_g, m)?;
+                self.matmul(su, &s.mixed, &s.sh_u, m)?;
+                self.silu_mul(&s.sh_g, &s.sh_u, &s.sh_mid, m * sg.n_out)?;
+            }
             self.matmul(sd, &s.sh_mid, &s.sh_out, m)?;
             let gw = lb.shared_gate.as_ref().context("missing shared-expert gate")?;
-            let prm = [n as u32, 0u32, 0u32, 0u32];
+            let prm = [n as u32, top_k as u32, 0u32, 0u32];
             self.r.dispatch(
-                &d.shared_gate_pipe,
-                &accel.pipelines.layout_ro3_rw,
-                &[&s.mixed, gw, &s.sh_out, &s.moe_out],
+                &d.ip.moe_final,
+                &d.ip.l_moe_final,
+                &[&s.mixed, gw, &s.sh_out, &s.moe_fd, &s.moe_route, &s.moe_out],
                 bytemuck::bytes_of(&prm),
                 (m as u32, 1, 1),
             )?;
