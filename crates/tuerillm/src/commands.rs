@@ -958,10 +958,15 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
                 } else {
                     None
                 };
-                let draft_path = if spec_mode_req == "off" || spec_mode_req == "ngram" {
-                    None
-                } else {
-                    explicit_draft.or_else(|| loc.draft.clone())
+                // Desktop `auto` loads only a drafter the user configured: a drafter GGUF that came with the
+                // repo (DFlash-2 / dspark) runs on the CPU today, which the GPU-only desktop rule forbids and
+                // which measured as a net loss (Glimmer Ora 3.1bpw: 0% acceptance, 1.9 tok/s). Opt in with
+                // `speculative = "dflash"` / `"draft"`. GPU-native self-speculation (Dory2 loop_draft) and
+                // n-gram lookup are unaffected.
+                let draft_path = match spec_mode_req.as_str() {
+                    "off" | "ngram" => None,
+                    "auto" => explicit_draft,
+                    _ => explicit_draft.or_else(|| loc.draft.clone()),
                 };
                 let backend = tllm_wgpu::load_desktop_backend_with_draft(path, budget, None, draft_path.as_deref())
                     .with_context(|| format!("loading {} with tllm-wgpu desktop backend", m.name))?;

@@ -258,9 +258,8 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 quality: 77,
                 files: &[
                     PackFile { name: "Inkling-2-Mini-Ora-2.4bpw.gguf", bytes: 7764270688, role: PackFileRole::Weights },
-                    PackFile { name: "dspark-Inkling-2-Mini-Q8_0.gguf", bytes: 404128384, role: PackFileRole::Drafter },
                 ],
-                drafter_gb: 0.38,
+                drafter_gb: 0.0,
                 ram_extra_gb: 0.0,
             },
             ModelPack {
@@ -273,9 +272,8 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 quality: 80,
                 files: &[
                     PackFile { name: "Inkling-2-Mini-Ora-2.6bpw.gguf", bytes: 8449059776, role: PackFileRole::Weights },
-                    PackFile { name: "dspark-Inkling-2-Mini-Q8_0.gguf", bytes: 404128384, role: PackFileRole::Drafter },
                 ],
-                drafter_gb: 0.38,
+                drafter_gb: 0.0,
                 ram_extra_gb: 0.0,
             },
             ModelPack {
@@ -520,9 +518,8 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 quality: 80,
                 files: &[
                     PackFile { name: "Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf", bytes: 8878616000, role: PackFileRole::Weights },
-                    PackFile { name: "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", bytes: 1883980192, role: PackFileRole::Drafter },
                 ],
-                drafter_gb: 1.76,
+                drafter_gb: 0.0,
                 ram_extra_gb: 0.0,
             },
             ModelPack {
@@ -535,9 +532,8 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 quality: 86,
                 files: &[
                     PackFile { name: "Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf", bytes: 10740545472, role: PackFileRole::Weights },
-                    PackFile { name: "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", bytes: 1883980192, role: PackFileRole::Drafter },
                 ],
-                drafter_gb: 1.76,
+                drafter_gb: 0.0,
                 ram_extra_gb: 0.0,
             },
             ModelPack {
@@ -3240,21 +3236,22 @@ mod tests {
         assert_eq!(p.download_bytes(), 15_487_172_896 + 11_520_258_240);
         assert!(p.ram_extra_gb > 10.0);
         let (_, g) = find_pack_by_ref("oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF:2.5bpw").unwrap();
-        assert_eq!(g.download_bytes(), 8_878_616_000 + 1_883_980_192);
-        assert_eq!(g.files[1].role, PackFileRole::Drafter);
-        assert!(g.download_lines().last().unwrap().contains("10.76 GB"));
+        // No drafter download: the DFlash-2 drafter runs on the CPU today (0% acceptance), so it is not shipped.
+        assert_eq!(g.download_bytes(), 8_878_616_000);
+        assert_eq!(g.files.len(), 1);
+        assert_eq!(g.drafter_gb, 0.0);
         let (_, i) = find_pack_by_ref("oracomputing/Inkling-2-Mini-Ora-GGUF:2.6bpw").unwrap();
-        assert_eq!(i.download_bytes(), 8_449_059_776 + 404_128_384);
-        assert!(i.download_summary().starts_with("2.6bpw  2 files  8.85 GB"));
+        assert_eq!(i.download_bytes(), 8_449_059_776);
+        assert!(i.download_summary().starts_with("2.6bpw  1 file"), "{}", i.download_summary());
     }
 
     #[test]
     fn ora_auto_pick_counts_drafter_vram_and_ram_table() {
         let glim = find_desktop_model("glimmer").unwrap();
         let ora: Vec<ModelPack> = glim.packs.iter().copied().filter(|p| p.repo.starts_with("oracomputing/")).collect();
-        // 12 GiB GPU: 3.1bpw (10.0) + drafter (1.76) + headroom does not fit, 2.5bpw (8.27 + 1.76) does.
+        // 10 GiB GPU: 3.1bpw (10.0) + headroom does not fit, 2.5bpw (8.27) does.
         let mut hw = hw_8gb_gpu_16gb_ram();
-        hw.gpus[0].vram_bytes = gib(12);
+        hw.gpus[0].vram_bytes = gib(10);
         assert_eq!(classify_pack(&hw, glim, &ora[0]).0, FitTier::OptimalVram);
         assert_eq!(pick_best_pack(&hw, glim, &ora).unwrap().name, "2.5bpw");
         // 24 GiB GPU: the larger variant fits.

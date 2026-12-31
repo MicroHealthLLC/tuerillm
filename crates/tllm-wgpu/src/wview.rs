@@ -139,7 +139,8 @@ pub(crate) fn hoist_tables(src: &str) -> Option<String> {
     let wg = src.find("@workgroup_size(")?;
     let wg_args = &src[wg + "@workgroup_size(".len()..];
     let wg_args = &wg_args[..wg_args.find(')')?];
-    let threads: u32 = wg_args.split(',').map(|v| v.trim().parse::<u32>().ok()).collect::<Option<Vec<_>>>()?.iter().product();
+    let threads: u32 =
+        wg_args.split(',').map(|v| v.trim().parse::<u32>().ok()).collect::<Option<Vec<_>>>()?.iter().product();
     if threads == 0 || threads > 1024 {
         return None;
     }
