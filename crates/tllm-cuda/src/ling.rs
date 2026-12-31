@@ -1750,6 +1750,45 @@ mod tests {
         eprintln!("GEN {gen:?}");
     }
 
+    /// `TLLM_LING_GGUF=<file> TLLM_LING_TOKENS=1,2,3 cargo test --release -p tllm-cuda --lib
+    /// ling::tests::kda_state_reuse -- --ignored --nocapture`: a recycled sequence state must behave like a fresh one.
+    /// Runs prompt A, releases it, runs a different prompt B on the recycled state (A's state would leak into B), then
+    /// runs A again on yet another recycled state: A's logits must be bit-identical both times.
+    #[test]
+    #[ignore = "needs a GPU and a Ling GGUF (TLLM_LING_GGUF)"]
+    fn kda_state_reuse() {
+        let Ok(path) = std::env::var("TLLM_LING_GGUF") else { return };
+        let a: Vec<u32> = std::env::var("TLLM_LING_TOKENS")
+            .expect("TLLM_LING_TOKENS")
+            .split(',')
+            .map(|t| t.trim().parse().unwrap())
+            .collect();
+        let b: Vec<u32> = a.iter().rev().map(|t| t.wrapping_add(7)).collect();
+        let g = Gguf::open(&path).unwrap();
+        let cfg = LingConfig::from_gguf(&g).unwrap();
+        let mut be = LingBackend::load(
+            &path,
+            cfg,
+            LingLoadOpts {
+                ordinal: 0,
+                cc: ComputeCap::new(8, 6),
+                kv_bytes_budget: 1 << 30,
+                kv_cache_dtype: "f16".into(),
+                kv_block_size: 16,
+                max_context: 4096,
+                max_rows: 512,
+            },
+        )
+        .unwrap();
+        let first = be.forward(&[item(1, a.clone(), 0)]).unwrap().remove(0);
+        be.release(1);
+        let _ = be.forward(&[item(2, b, 0)]).unwrap();
+        be.release(2);
+        assert!(!be.free_states.is_empty(), "released KDA states must be recycled");
+        let again = be.forward(&[item(3, a, 0)]).unwrap().remove(0);
+        assert_eq!(first, again, "logits differ after the KDA state was recycled");
+    }
+
     /// `TLLM_LING_GGUF=<file> TLLM_LING_TOKENS=<prompt> [TLLM_LING_BENCH_B=1] [TLLM_LING_GEN=64]
     /// [TLLM_LING_BENCH_PP=0]`: device-greedy throughput (the serving path): optional `PP`-token prefill, then `B`
     /// sequences decoded together for `GEN` steps.
