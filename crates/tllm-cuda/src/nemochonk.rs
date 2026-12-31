@@ -389,6 +389,125 @@ enum SplitSrc {
     Tmp,
 }
 
+/// Column-parallel projection: either a single fused weight (homogeneous quant)
+/// or an ordered list of separate shard weights (mixed-quant GGUFs like UD-IQ2_XXS).
+enum NcColProj {
+    Fused(NcWeight),
+    Split(Vec<NcWeight>),
+}
+
+impl NcColProj {
+    fn from_gguf_parts(
+        g: &Gguf,
+        s: &Arc<CudaStream>,
+        k: &Kernels,
+        parts: &[(&str, usize, usize)],
+        isq: IsqMode,
+    ) -> Result<Self> {
+        if parts.is_empty() {
+            bail!("NcColProj::from_gguf_parts: empty parts");
+        }
+        let first_t = g.tensor(parts[0].0)?;
+        let same_ty = first_t.dims.len() >= 2
+            && parts.iter().all(|&(name, _, _)| {
+                g.tensor(name).is_ok_and(|t| t.ty == first_t.ty && t.dims.len() >= 2 && t.dims[0] == first_t.dims[0])
+            });
+        if same_ty && !std::env::var("TLLM_FUSED_PROJ").is_ok_and(|v| v == "0") {
+            return Ok(Self::Fused(NcWeight::from_quant(QuantWeight::concat_2d_col_shards(g, s, parts, isq)?, k)?));
+        }
+        let mut ws = Vec::with_capacity(parts.len());
+        for &(name, r_start, r_cnt) in parts {
+            ws.push(NcWeight::from_quant(QuantWeight::load_2d_col_shard(g, s, name, isq, r_start, r_cnt)?, k)?);
+        }
+        Ok(Self::Split(ws))
+    }
+
+    #[inline]
+    fn uses_split_q8(&self, t_n: usize) -> bool {
+        match self {
+            Self::Fused(w) => w.uses_split_q8(t_n),
+            Self::Split(ws) => ws.iter().any(|w| w.uses_split_q8(t_n)),
+        }
+    }
+
+    #[inline]
+    fn for_each_weight(&self, mut f: impl FnMut(&NcWeight)) {
+        match self {
+            Self::Fused(w) => f(w),
+            Self::Split(ws) => ws.iter().for_each(f),
+        }
+    }
+
+    #[inline]
+    fn try_for_each_weight_mut(&mut self, mut f: impl FnMut(&mut NcWeight) -> Result<()>) -> Result<()> {
+        match self {
+            Self::Fused(w) => f(w),
+            Self::Split(ws) => {
+                for w in ws {
+                    f(w)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[inline]
+    fn n_out(&self) -> usize {
+        match self {
+            Self::Fused(w) => w.n_out(),
+            Self::Split(ws) => ws.iter().map(NcWeight::n_out).sum(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matmul(
+        &self,
+        repack: &mut NcRepackScratch,
+        k: &Kernels,
+        y: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        x_act: Option<&CudaSlice<u8>>,
+        split_src: SplitSrc,
+        act_tmp: &mut Option<CudaSlice<u8>>,
+        m: u32,
+        part_tmp: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        match self {
+            Self::Fused(w) => repack.matmul(k, w, y, x, x_act, split_src, act_tmp, m),
+            Self::Split(ws) => {
+                let s = k.stream();
+                let mut off = 0usize;
+                if m == 1 {
+                    for w in ws {
+                        let nw = w.n_out();
+                        with_device_subslice_mut(s, y, off, nw, |ys| {
+                            repack.matmul(k, w, ys, x, x_act, split_src, act_tmp, 1)
+                        })?;
+                        off += nw;
+                    }
+                    Ok(())
+                } else {
+                    let total_out = self.n_out();
+                    let max_nw = ws.iter().map(NcWeight::n_out).max().unwrap_or(0);
+                    let need = (m as usize) * max_nw;
+                    if part_tmp.len() < need {
+                        *part_tmp = s.alloc_zeros::<f32>(need.next_power_of_two())?;
+                    }
+                    for w in ws {
+                        let nw = w.n_out();
+                        with_device_subslice_mut(s, part_tmp, 0, (m as usize) * nw, |bs| {
+                            repack.matmul(k, w, bs, x, x_act, split_src, act_tmp, m)
+                        })?;
+                        k.strided_copy_rows(y, part_tmp, m, nw as u32, nw as u32, 0, total_out as u32, off as u32)?;
+                        off += nw;
+                    }
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
 /// Persistent per-GPU scratch for `RepackedQ8` dense GEMMs (`0` dynamic allocs on hot paths;
 /// fixed device addresses tracked in [`nc_graph_fingerprint`] for CUDA-graph safety).
 struct NcRepackScratch {
@@ -398,6 +517,11 @@ struct NcRepackScratch {
     tmp_sc: CudaSlice<f32>,
     sk_part: CudaSlice<f32>,
     canon: Option<crate::w4_marlin::CanonicalLinear>,
+    i8_moe: Option<crate::w4_marlin::I8MoeKernels>,
+    i8_perm: CudaSlice<u32>,
+    i8_tiles: CudaSlice<u32>,
+    i8_tmeta: CudaSlice<u32>,
+    i8_gate_tmp: CudaSlice<f32>,
 }
 
 const NC_SK_PART_FLOATS: usize = 4 << 20;
@@ -414,6 +538,14 @@ impl NcRepackScratch {
             tracing::warn!("NemoChonk: CanonicalLinear PTX failed to load ({e}); using legacy kernels");
             None
         });
+        let i8_moe = if crate::w4_marlin::W4MarlinKernels::i8tc_enabled() {
+            crate::w4_marlin::I8MoeKernels::load(s.context()).unwrap_or_else(|e| {
+                tracing::warn!("NemoChonk: I8MoeKernels PTX failed to load ({e}); using legacy MoE kernels");
+                None
+            })
+        } else {
+            None
+        };
         Ok(Self {
             norm_qs: s.alloc_zeros::<u8>(qs_len)?,
             norm_sc: s.alloc_zeros::<f32>(sc_len)?,
@@ -421,6 +553,11 @@ impl NcRepackScratch {
             tmp_sc: s.alloc_zeros::<f32>(sc_len)?,
             sk_part: s.alloc_zeros::<f32>(sk_len)?,
             canon,
+            i8_moe,
+            i8_perm: s.alloc_zeros::<u32>(1)?,
+            i8_tiles: s.alloc_zeros::<u32>(4)?,
+            i8_tmeta: s.alloc_zeros::<u32>(1)?,
+            i8_gate_tmp: s.alloc_zeros::<f32>(1)?,
         })
     }
 
@@ -548,8 +685,8 @@ enum NcMixer {
         num_hh: usize,
         head_k: usize,
         head_v: usize,
-        wqkv_gate: NcWeight, // `[nh_sh*hk + num_hh*nh_sh*hk + num_hh*nh_sh*hv + nh_sh*hv, hidden]`
-        w_ab: NcWeight,      // `[nh_sh + num_hh*nh_sh, hidden]`
+        wqkv_gate: NcColProj, // `[nh_sh*hk + num_hh*nh_sh*hk + num_hh*nh_sh*hv + nh_sh*hv, hidden]`
+        w_ab: NcColProj,      // `[nh_sh + num_hh*nh_sh, hidden]`
         conv_w: Option<CudaSlice<f32>>,
         conv_b: Option<CudaSlice<f32>>,
         a_neg_exp_dev: CudaSlice<f32>, // `[nh_sh]`, negative `-exp(A_log)` on GPU
@@ -584,6 +721,60 @@ enum NcMixer {
     },
 }
 
+/// Repacked `TLLM-INT8` grouped-by-expert (`BM=16`) tensor-core tables for `NcExperts::Sharded`.
+/// Device pointer tables are indexed by GLOBAL expert id `0..n_experts` with `0` for non-local /
+/// cold experts (`tllm_int8_moe.cu` skips `!p0 || !p1` cleanly).
+struct NcI8MoeExperts {
+    n_experts: usize,
+    #[allow(dead_code)]
+    gate: Option<Vec<crate::w4_marlin::I8tcWeight>>,
+    #[allow(dead_code)]
+    up: Vec<crate::w4_marlin::I8tcWeight>,
+    #[allow(dead_code)]
+    down: Vec<crate::w4_marlin::I8tcWeight>,
+    gate_kind: Option<crate::w4_marlin::I8tcKind>,
+    up_kind: crate::w4_marlin::I8tcKind,
+    down_kind: crate::w4_marlin::I8tcKind,
+    gate_p0_ptrs: Option<CudaSlice<u64>>,
+    gate_p1_ptrs: Option<CudaSlice<u64>>,
+    gate_p2_ptrs: Option<CudaSlice<u64>>,
+    up_p0_ptrs: CudaSlice<u64>,
+    up_p1_ptrs: CudaSlice<u64>,
+    up_p2_ptrs: Option<CudaSlice<u64>>,
+    down_p0_ptrs: CudaSlice<u64>,
+    down_p1_ptrs: CudaSlice<u64>,
+    down_p2_ptrs: Option<CudaSlice<u64>>,
+}
+
+#[allow(clippy::type_complexity)]
+fn build_i8_moe_ptr_tables(
+    s: &Arc<CudaStream>,
+    weights: &[crate::w4_marlin::I8tcWeight],
+    exp_start: usize,
+    n_experts: usize,
+) -> Result<(CudaSlice<u64>, CudaSlice<u64>, Option<CudaSlice<u64>>)> {
+    let mut p0 = vec![0u64; n_experts];
+    let mut p1 = vec![0u64; n_experts];
+    let has_p2 = weights.iter().any(|w| w.p2.is_some());
+    let mut p2 = has_p2.then(|| vec![0u64; n_experts]);
+    for (loc, w) in weights.iter().enumerate() {
+        let gid = exp_start + loc;
+        if gid >= n_experts {
+            continue;
+        }
+        p0[gid] = w.p0.device_ptr(s).0;
+        p1[gid] = w.p1.device_ptr(s).0;
+        if let (Some(ref mut p2v), Some(ref p2s)) = (&mut p2, &w.p2) {
+            p2v[gid] = p2s.device_ptr(s).0;
+        }
+    }
+    let p0_dev = s.clone_htod(&p0)?;
+    let p1_dev = s.clone_htod(&p1)?;
+    let p2_dev = p2.as_deref().map(|v| s.clone_htod(v)).transpose()?;
+    Ok((p0_dev, p1_dev, p2_dev))
+}
+
+#[allow(clippy::large_enum_variant)]
 enum NcExperts {
     /// Expert-parallel resident shard owning global experts `[exp_start .. exp_start + up.len())`,
     /// with pre-uploaded device pointer tables for zero-CPU on-GPU `dp4a` routing & execution.
@@ -601,6 +792,7 @@ enum NcExperts {
         gate_ty: tllm_gguf::GgmlType,
         up_ty: tllm_gguf::GgmlType,
         down_ty: tllm_gguf::GgmlType,
+        i8_moe: Option<NcI8MoeExperts>,
     },
     /// Single-GPU Strata VRAM + Pinned-Host tiered expert bank.
     Tiered(ExpertBank),
@@ -2942,18 +3134,14 @@ impl NemoChonkBackend {
                             qkvg_parts.push((&v_name, (r * cfg.ssm_heads + h0) * head_v, nh_sh * head_v));
                         }
                         qkvg_parts.push((&g_name, h0 * head_v, nh_sh * head_v));
-                        let wqkv_gate =
-                            NcWeight::from_quant(QuantWeight::concat_2d_col_shards(&g, s, &qkvg_parts, isq)?, k_g)?;
+                        let wqkv_gate = NcColProj::from_gguf_parts(&g, s, k_g, &qkvg_parts, isq)?;
 
                         let mut ab_parts: Vec<(&str, usize, usize)> = Vec::with_capacity(1 + num_hh);
                         ab_parts.push((&al_name, h0, nh_sh));
                         for r in 0..num_hh {
                             ab_parts.push((&be_name, r * cfg.ssm_heads + h0, nh_sh));
                         }
-                        let w_ab = NcWeight::from_quant(
-                            QuantWeight::concat_2d_col_shards(&g, s, &ab_parts, IsqMode::None)?,
-                            k_g,
-                        )?;
+                        let w_ab = NcColProj::from_gguf_parts(&g, s, k_g, &ab_parts, IsqMode::None)?;
 
                         let q_tot = cfg.ssm_heads * head_k;
                         let k_tot = num_hh * q_tot;
@@ -3323,8 +3511,8 @@ impl NemoChonkBackend {
             for lw in &layers[gi] {
                 match &lw.mixer {
                     NcMixer::Gdp { wqkv_gate, w_ab, wo, .. } => {
-                        account(wqkv_gate);
-                        account(w_ab);
+                        wqkv_gate.for_each_weight(&mut account);
+                        w_ab.for_each_weight(&mut account);
                         account(wo);
                     }
                     NcMixer::LinearFallback { in_proj, out_proj, .. } => {
@@ -3394,8 +3582,8 @@ impl NemoChonkBackend {
                 for lw in &mut layers[gi] {
                     match &mut lw.mixer {
                         NcMixer::Gdp { wqkv_gate, w_ab, wo, .. } => {
-                            try_rep(wqkv_gate)?;
-                            try_rep(w_ab)?;
+                            wqkv_gate.try_for_each_weight_mut(&mut try_rep)?;
+                            w_ab.try_for_each_weight_mut(&mut try_rep)?;
                             try_rep(wo)?;
                         }
                         NcMixer::LinearFallback { in_proj, out_proj, .. } => {
@@ -3449,6 +3637,142 @@ impl NemoChonkBackend {
                         repacked = n_rep,
                         ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
                         "NemoChonk: canonical TLLM-INT8/W4/Compact-U8/W8 dense repack complete"
+                    );
+                }
+            }
+
+            // Optional `TLLM-INT8` grouped-by-expert (`BM=16`) MoE repack when enabled, `n_experts <= 512`,
+            // all expert matrices satisfy `supports_i8tc(ty, n_in)`, and VRAM has >= 3 GiB headroom
+            // (retains raw `QuantWeight`s so legacy fallback stays completely intact).
+            if crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
+                && cfg.n_experts > 0
+                && cfg.n_experts <= 512
+                && ws[gi].repack.i8_moe.is_some()
+            {
+                let mut moe_extra = 0usize;
+                let mut moe_peak = 0usize;
+                let mut eligible = vec![false; layers[gi].len()];
+                for (li, lw) in layers[gi].iter().enumerate() {
+                    if let NcFfn::Moe {
+                        experts: NcExperts::Sharded { gate, up, down, gate_ty, up_ty, down_ty, .. },
+                        ..
+                    } = &lw.ffn
+                    {
+                        if let (Some(u0), Some(d0)) = (up.first(), down.first()) {
+                            let ok = !up.is_empty()
+                                && up.len() == down.len()
+                                && crate::w4_marlin::W4MarlinKernels::supports_i8tc(*up_ty, u0.n_in)
+                                && crate::w4_marlin::W4MarlinKernels::supports_i8tc(*down_ty, d0.n_in)
+                                && up.iter().all(|w| w.ty == *up_ty && w.n_in == u0.n_in && w.n_out == u0.n_out)
+                                && down.iter().all(|w| w.ty == *down_ty && w.n_in == d0.n_in && w.n_out == d0.n_out)
+                                && gate.as_ref().is_none_or(|gv| {
+                                    gv.len() == up.len()
+                                        && gv.first().is_some_and(|g0| {
+                                            crate::w4_marlin::W4MarlinKernels::supports_i8tc(*gate_ty, g0.n_in)
+                                                && gv.iter().all(|w| {
+                                                    w.ty == *gate_ty && w.n_in == g0.n_in && w.n_out == g0.n_out
+                                                })
+                                        })
+                                });
+                            if ok {
+                                eligible[li] = true;
+                                let ub = crate::w4_marlin::W4MarlinKernels::i8tc_bytes(*up_ty, u0.n_in, u0.n_out);
+                                let db = crate::w4_marlin::W4MarlinKernels::i8tc_bytes(*down_ty, d0.n_in, d0.n_out);
+                                let gb = gate.as_ref().and_then(|gv| gv.first()).map_or(0, |g0| {
+                                    crate::w4_marlin::W4MarlinKernels::i8tc_bytes(*gate_ty, g0.n_in, g0.n_out)
+                                });
+                                moe_extra = moe_extra.saturating_add(
+                                    ub * up.len() + db * down.len() + gb * gate.as_ref().map_or(0, Vec::len),
+                                );
+                                moe_peak = moe_peak.max(ub).max(db).max(gb);
+                            }
+                        }
+                    }
+                }
+                let ptr_overhead = cfg.n_experts * 8 * 9 * eligible.iter().filter(|&&b| b).count();
+                let need = moe_extra.saturating_add(moe_peak).saturating_add(ptr_overhead);
+                let fits_moe = moe_extra > 0
+                    && tp.ctxs[gi]
+                        .mem_get_info()
+                        .is_ok_and(|(free, _)| (free as u64) > (need as u64).saturating_add(3u64 << 30));
+                if fits_moe {
+                    let mut n_moe_rep = 0usize;
+                    let t0 = std::time::Instant::now();
+                    for (li, lw) in layers[gi].iter_mut().enumerate() {
+                        if !eligible[li] {
+                            continue;
+                        }
+                        if let NcFfn::Moe {
+                            experts: NcExperts::Sharded { exp_start, gate, up, down, i8_moe, .. },
+                            ..
+                        } = &mut lw.ffn
+                        {
+                            let mut up_i8 = Vec::with_capacity(up.len());
+                            for w in up.iter() {
+                                up_i8.push(c.k.repack_i8tc(s, &w.bytes, w.ty, w.n_in, w.n_out)?);
+                            }
+                            let mut down_i8 = Vec::with_capacity(down.len());
+                            for w in down.iter() {
+                                down_i8.push(c.k.repack_i8tc(s, &w.bytes, w.ty, w.n_in, w.n_out)?);
+                            }
+                            let gate_i8 = if let Some(gv) = gate.as_ref() {
+                                let mut out_g = Vec::with_capacity(gv.len());
+                                for w in gv.iter() {
+                                    out_g.push(c.k.repack_i8tc(s, &w.bytes, w.ty, w.n_in, w.n_out)?);
+                                }
+                                Some(out_g)
+                            } else {
+                                None
+                            };
+                            let up_kind = up_i8[0].kind;
+                            let down_kind = down_i8[0].kind;
+                            let gate_kind = gate_i8.as_ref().map(|gv| gv[0].kind);
+                            let (up_p0_ptrs, up_p1_ptrs, up_p2_ptrs) =
+                                build_i8_moe_ptr_tables(s, &up_i8, *exp_start, cfg.n_experts)?;
+                            let (down_p0_ptrs, down_p1_ptrs, down_p2_ptrs) =
+                                build_i8_moe_ptr_tables(s, &down_i8, *exp_start, cfg.n_experts)?;
+                            let (gate_p0_ptrs, gate_p1_ptrs, gate_p2_ptrs) = if let Some(gv) = gate_i8.as_ref() {
+                                let (p0, p1, p2) = build_i8_moe_ptr_tables(s, gv, *exp_start, cfg.n_experts)?;
+                                (Some(p0), Some(p1), p2)
+                            } else {
+                                (None, None, None)
+                            };
+                            *i8_moe = Some(NcI8MoeExperts {
+                                n_experts: cfg.n_experts,
+                                gate: gate_i8,
+                                up: up_i8,
+                                down: down_i8,
+                                gate_kind,
+                                up_kind,
+                                down_kind,
+                                gate_p0_ptrs,
+                                gate_p1_ptrs,
+                                gate_p2_ptrs,
+                                up_p0_ptrs,
+                                up_p1_ptrs,
+                                up_p2_ptrs,
+                                down_p0_ptrs,
+                                down_p1_ptrs,
+                                down_p2_ptrs,
+                            });
+                            n_moe_rep += 1;
+                        }
+                    }
+                    if n_moe_rep > 0 {
+                        s.synchronize()?;
+                        tracing::info!(
+                            rank = gi,
+                            moe_layers = n_moe_rep,
+                            extra_mib = need / (1 << 20),
+                            ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
+                            "NemoChonk: TLLM-INT8 grouped MoE repack complete"
+                        );
+                    }
+                } else if moe_extra > 0 {
+                    tracing::info!(
+                        rank = gi,
+                        need_mib = need / (1 << 20),
+                        "NemoChonk: skipping TLLM-INT8 grouped MoE repack (insufficient VRAM headroom); keeping legacy path"
                     );
                 }
             }
@@ -3630,6 +3954,7 @@ impl NemoChonkBackend {
                     gate_ty,
                     up_ty,
                     down_ty,
+                    i8_moe: None,
                 }
             };
 
@@ -4656,8 +4981,8 @@ fn exec_gdp_tokens(
     num_hh: usize,
     head_k: usize,
     head_v: usize,
-    wqkv_gate: &NcWeight,
-    w_ab: &NcWeight,
+    wqkv_gate: &NcColProj,
+    w_ab: &NcColProj,
     conv_w: Option<&CudaSlice<f32>>,
     conv_b: Option<&CudaSlice<f32>>,
     a_neg_exp_dev: &CudaSlice<f32>,
@@ -4694,8 +5019,8 @@ fn exec_gdp_tokens(
     };
     let t0 = now()?;
     let norm_src = if normed_split { SplitSrc::Norm } else { SplitSrc::None };
-    repack.matmul(k, wqkv_gate, qkvg_all, normed, normed_act, norm_src, act_scratch, m)?;
-    repack.matmul(k, w_ab, ab_all, normed, normed_act, norm_src, act_scratch, m)?;
+    wqkv_gate.matmul(repack, k, qkvg_all, normed, normed_act, norm_src, act_scratch, m, gdp_scratch)?;
+    w_ab.matmul(repack, k, ab_all, normed, normed_act, norm_src, act_scratch, m, gdp_scratch)?;
     let t1 = now()?;
 
     let fast_geom = nc_gdp_fast_enabled()
@@ -6003,6 +6328,132 @@ fn exec_dsa_attention_batched(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_i8_moe_tile(
+    k: &Kernels,
+    s: &Arc<CudaStream>,
+    i8m: &crate::w4_marlin::I8MoeKernels,
+    i8: &NcI8MoeExperts,
+    i8_perm: &mut CudaSlice<u32>,
+    i8_tiles: &mut CudaSlice<u32>,
+    i8_tmeta: &mut CudaSlice<u32>,
+    i8_gate_tmp: &mut CudaSlice<f32>,
+    out: &mut CudaSlice<f32>,
+    z_lat: &CudaSlice<f32>,
+    z_lat_act: &mut CudaSlice<u8>,
+    top_ids: &CudaSlice<u32>,
+    top_w: &CudaSlice<f32>,
+    inter: &mut CudaSlice<f32>,
+    inter_act: &mut CudaSlice<u8>,
+    cnt: usize,
+    top_k: usize,
+    exp_in_dim: usize,
+    exp_ff: usize,
+    act_kind: u32,
+    sqrelu_clamp: f32,
+) -> Result<()> {
+    let n_pairs = cnt * top_k;
+    let max_tiles_need = (i8.n_experts + n_pairs.div_ceil(16) + 1) * 4;
+    if i8_perm.len() < n_pairs.max(1) {
+        *i8_perm = s.alloc_zeros::<u32>(n_pairs.max(1))?;
+    }
+    if i8_tiles.len() < max_tiles_need {
+        *i8_tiles = s.alloc_zeros::<u32>(max_tiles_need)?;
+    }
+    if i8_tmeta.is_empty() {
+        *i8_tmeta = s.alloc_zeros::<u32>(1)?;
+    }
+    let z_act_need = cnt * (exp_in_dim / 32) * 40;
+    if z_lat_act.len() < z_act_need {
+        *z_lat_act = s.alloc_zeros::<u8>(z_act_need)?;
+    }
+    let n_inter = n_pairs * exp_ff;
+    if inter.len() < n_inter {
+        *inter = s.alloc_zeros::<f32>(n_inter)?;
+    }
+    let inter_act_need = n_pairs * (exp_ff / 32) * 40;
+    if inter_act.len() < inter_act_need {
+        *inter_act = s.alloc_zeros::<u8>(inter_act_need)?;
+    }
+    k.quantize_act_q8(z_lat_act, z_lat, (cnt * (exp_in_dim / 32)) as u32)?;
+    let max_tiles = i8m.sort_pairs(s, i8_perm, i8_tiles, i8_tmeta, top_ids, i8.n_experts, n_pairs)?;
+    i8m.launch_grouped(
+        s,
+        i8.up_kind,
+        inter,
+        z_lat_act,
+        i8_tiles,
+        i8_tmeta,
+        i8_perm,
+        &i8.up_p0_ptrs,
+        &i8.up_p1_ptrs,
+        i8.up_p2_ptrs.as_ref(),
+        None,
+        exp_in_dim,
+        exp_ff,
+        top_k,
+        max_tiles,
+        false,
+        false,
+    )?;
+    if let (Some(gk), Some(gp0), Some(gp1)) = (i8.gate_kind, i8.gate_p0_ptrs.as_ref(), i8.gate_p1_ptrs.as_ref()) {
+        if i8_gate_tmp.len() < n_inter {
+            *i8_gate_tmp = s.alloc_zeros::<f32>(n_inter)?;
+        }
+        i8m.launch_grouped(
+            s,
+            gk,
+            i8_gate_tmp,
+            z_lat_act,
+            i8_tiles,
+            i8_tmeta,
+            i8_perm,
+            gp0,
+            gp1,
+            i8.gate_p2_ptrs.as_ref(),
+            None,
+            exp_in_dim,
+            exp_ff,
+            top_k,
+            max_tiles,
+            false,
+            false,
+        )?;
+        if act_kind == 2 {
+            k.sqrelu_inplace(i8_gate_tmp, sqrelu_clamp, n_inter as u32)?;
+        } else {
+            k.silu_inplace(i8_gate_tmp, n_inter as u32)?;
+        }
+        k.mul_assign(inter, i8_gate_tmp, n_inter as u32)?;
+    } else if act_kind == 2 {
+        k.sqrelu_inplace(inter, sqrelu_clamp, n_inter as u32)?;
+    } else {
+        k.silu_inplace(inter, n_inter as u32)?;
+    }
+    k.quantize_act_q8(inter_act, inter, (n_pairs * (exp_ff / 32)) as u32)?;
+    // Caller zeroes `out[0 .. cnt * exp_in_dim]` before `accum_out = true`.
+    i8m.launch_grouped(
+        s,
+        i8.down_kind,
+        out,
+        inter_act,
+        i8_tiles,
+        i8_tmeta,
+        i8_perm,
+        &i8.down_p0_ptrs,
+        &i8.down_p1_ptrs,
+        i8.down_p2_ptrs.as_ref(),
+        Some(top_w),
+        exp_ff,
+        exp_in_dim,
+        top_k,
+        max_tiles,
+        true,
+        true,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn exec_ffn_shard(
     gi: usize,
     world: usize,
@@ -6299,6 +6750,7 @@ fn exec_ffn_shard(
                     gate_ty,
                     up_ty,
                     down_ty,
+                    i8_moe,
                     ..
                 } => {
                     // Pure on-GPU top-k routing + `vLLM` `fused_moe` grouped `dp4a` expert execution!
@@ -6333,7 +6785,51 @@ fn exec_ffn_shard(
                     };
                     let grouped_ok = crate::moe::grouped_enabled()
                         && crate::moe::GroupedMoe::supports(&gshape, gate_ptrs_dev.is_some(), t_n);
-                    if t_n <= MAX_MOE_MICRO_BATCH && (t_n <= moe_gemv_max() || !w8a8_ok()) {
+                    let use_i8_moe = i8_moe.is_some()
+                        && repack.i8_moe.is_some()
+                        && ((t_n > moe_gemv_max() && !w8a8_ok()) || (!grouped_ok && !use_grouped && !w8a8_ok()));
+                    if use_i8_moe && t_n <= MAX_MOE_MICRO_BATCH {
+                        let i8 = i8_moe.as_ref().unwrap();
+                        let i8m = repack.i8_moe.as_ref().unwrap();
+                        k.moe_route_topk(
+                            moe_top_ids,
+                            moe_top_w,
+                            moe_r_logits,
+                            router_bias_dev.as_ref(),
+                            m,
+                            n_exp as u32,
+                            top_k as u32,
+                            cfg.moe_sigmoid,
+                            cfg.moe_norm_weights,
+                            cfg.router_bias_on_logits,
+                            cfg.expert_weights_scale,
+                        )?;
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
+                        let lat_own = unsafe { &mut *lat_cells[gi].get() };
+                        run_i8_moe_tile(
+                            k,
+                            s,
+                            i8m,
+                            i8,
+                            &mut repack.i8_perm,
+                            &mut repack.i8_tiles,
+                            &mut repack.i8_tmeta,
+                            &mut repack.i8_gate_tmp,
+                            lat_own,
+                            moe_z_lat,
+                            moe_z_lat_act,
+                            moe_top_ids,
+                            moe_top_w,
+                            moe_inter,
+                            moe_inter_act,
+                            t_n,
+                            top_k,
+                            exp_in_dim,
+                            exp_ff,
+                            *act_kind,
+                            cfg.sqrelu_clamp,
+                        )?;
+                    } else if t_n <= MAX_MOE_MICRO_BATCH && (t_n <= moe_gemv_max() || !w8a8_ok()) {
                         k.moe_route_topk(
                             moe_top_ids,
                             moe_top_w,
@@ -6550,7 +7046,7 @@ fn exec_ffn_shard(
                                 cfg.sqrelu_clamp,
                             )?;
                         }
-                    } else if grouped_ok {
+                    } else if grouped_ok && !use_i8_moe {
                         // No int8 tensor-core path (pre-Ampere / `TLLM_MOE_W8A8=0`): grouped GEMV.
                         k.moe_route_topk(
                             moe_top_ids,
@@ -6615,7 +7111,33 @@ fn exec_ffn_shard(
                                 &mut sub_z.slice_mut(0..cnt * exp_in_dim),
                             )?;
                             zero_f32_async(s, &mut sub_out, cnt * exp_in_dim)?;
-                            if use_grouped {
+                            if use_i8_moe {
+                                let i8 = i8_moe.as_ref().unwrap();
+                                let i8m = repack.i8_moe.as_ref().unwrap();
+                                run_i8_moe_tile(
+                                    k,
+                                    s,
+                                    i8m,
+                                    i8,
+                                    &mut repack.i8_perm,
+                                    &mut repack.i8_tiles,
+                                    &mut repack.i8_tmeta,
+                                    &mut repack.i8_gate_tmp,
+                                    &mut sub_out,
+                                    &sub_z,
+                                    moe_z_lat_act,
+                                    &sub_ids,
+                                    &sub_w,
+                                    moe_inter,
+                                    moe_inter_act,
+                                    cnt,
+                                    top_k,
+                                    exp_in_dim,
+                                    exp_ff,
+                                    *act_kind,
+                                    cfg.sqrelu_clamp,
+                                )?;
+                            } else if use_grouped {
                                 k.quantize_act_q8(moe_z_lat_act, &sub_z, (cnt * exp_in_dim / 32) as u32)?;
                                 if active_on {
                                     k.nc_moe_group_active(
@@ -11933,6 +12455,7 @@ mod fold_gpu_tests {
                     gate_ty: GgmlType::Q8_0,
                     up_ty: GgmlType::Q8_0,
                     down_ty: GgmlType::Q8_0,
+                    i8_moe: None,
                 },
                 shared: Some((None, ncw(&sh_raw[gi].0, h, sh_ff / world), ncw(&sh_raw[gi].1, sh_ff / world, h))),
                 act_kind: 2,
@@ -12718,8 +13241,8 @@ mod fold_gpu_tests {
                 num_hh: nhh,
                 head_k: hk,
                 head_v: hv,
-                wqkv_gate: qw(&mut rng, h, total_qkvg, 0.05),
-                w_ab: qw(&mut rng, h, ab_dim, 0.05),
+                wqkv_gate: NcColProj::Fused(qw(&mut rng, h, total_qkvg, 0.05)),
+                w_ab: NcColProj::Fused(qw(&mut rng, h, ab_dim, 0.05)),
                 conv_w: Some(s.clone_htod(&rv(&mut rng, conv_dim * ks, 0.2)).unwrap()),
                 conv_b: Some(s.clone_htod(&rv(&mut rng, conv_dim, 0.05)).unwrap()),
                 a_neg_exp_dev: s.clone_htod(&[-1.2f32, -0.8]).unwrap(),

@@ -1337,7 +1337,7 @@ impl Dory2Backend {
     fn proj(&self, p: &Proj, x: &CudaSlice<f32>, m: usize) -> Result<CudaSlice<f32>> {
         if m <= 8
             && nvfp4_dp4a()
-            && p.parts.iter().all(|(w, _)| w.ty == GgmlType::NVFP4 && w.n_in == p.parts[0].0.n_in)
+            && p.parts.iter().all(|(w, _)| w.ty == GgmlType::NVFP4 && w.i8tc.is_none() && w.n_in == p.parts[0].0.n_in)
             && p.parts[0].0.n_in.is_multiple_of(64)
         {
             return self.proj_nvfp4(p, x, m);

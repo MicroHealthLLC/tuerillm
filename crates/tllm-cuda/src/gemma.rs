@@ -262,6 +262,35 @@ fn is_canon_repacked(w: &QuantWeight) -> bool {
     w.i8tc.is_some() || w.w4.is_some() || w.w8.is_some() || w.cu8.is_some()
 }
 
+/// True when `w` actually consumes a pre-quantized `ActQ8` activation buffer at batch size `m`
+/// (so callers may safely pass `out = None` to `rms_norm_quantize_q8` / `gated_mlp_split_quant_q8`
+/// and skip writing the f32 `normed` / `gate` buffer).
+///
+/// Raw legacy `Q4_K`/`Q5_K`/`Q6_K` weights only consume `ActQ8` at `m == 1` unless repacked into
+/// canonical `TLLM-INT8`/`W4`/`Compact-U8`: at `m >= 2`, `Kernels::gemm_gguf` falls through to
+/// `gemm_pipe`/`gemm_gguf_mma*` which ignore `x_act` and read `x` (`normed`/`gate`) directly!
+#[inline]
+fn quant_uses_act_q8_m(w: &QuantWeight, m: u32) -> bool {
+    use GgmlType::*;
+    if is_canon_repacked(w) {
+        return true;
+    }
+    if m <= 1 {
+        return w.uses_dp4a();
+    }
+    let n_in = w.n_in;
+    if matches!(w.ty, Q8_0 | MXFP4) && n_in.is_multiple_of(32) {
+        return true;
+    }
+    if m <= 16
+        && n_in <= 65536
+        && ((matches!(w.ty, Q4_0 | Q4_1) && n_in.is_multiple_of(32)) || (w.ty == NVFP4 && n_in.is_multiple_of(64)))
+    {
+        return true;
+    }
+    m <= 64 && n_in.is_multiple_of(256) && matches!(w.ty, IQ1S | IQ1M | IQ2XXS | IQ2XS | IQ2S | IQ3XXS | IQ3S | IQ4XS)
+}
+
 fn gemma_weight_extra(gw: &GemmaWeight) -> u64 {
     match gw {
         GemmaWeight::Raw(w) => w.w4_extra_bytes() as u64,
@@ -306,6 +335,14 @@ impl GemmaWeight {
         match self {
             Self::Raw(w) => w.uses_dp4a(),
             Self::Repacked(_) => true,
+        }
+    }
+
+    #[inline]
+    fn uses_act_q8_m(&self, m: u32) -> bool {
+        match self {
+            Self::Raw(w) => quant_uses_act_q8_m(w, m),
+            Self::Repacked(_) => m <= 64,
         }
     }
 
@@ -392,15 +429,21 @@ struct LayerWeights {
 
 impl LayerWeights {
     #[inline]
-    fn qkv_uses_act_q8(&self, own_kv: bool) -> bool {
+    fn qkv_uses_act_q8_m(&self, own_kv: bool, m: u32) -> bool {
         match &self.qkv {
-            GemmaQkv::Fused(wqkv) => wqkv.uses_dp4a(),
+            GemmaQkv::Fused(wqkv) => wqkv.uses_act_q8_m(m),
             GemmaQkv::Split { wq, wk, wv } => {
-                wq.uses_dp4a()
+                wq.uses_act_q8_m(m)
                     && (!own_kv
-                        || (wk.as_ref().is_some_and(|w| w.uses_dp4a()) && wv.as_ref().is_some_and(|w| w.uses_dp4a())))
+                        || (wk.as_ref().is_some_and(|w| w.uses_act_q8_m(m))
+                            && wv.as_ref().is_some_and(|w| w.uses_act_q8_m(m))))
             }
         }
+    }
+
+    #[inline]
+    fn qkv_uses_act_q8(&self, own_kv: bool) -> bool {
+        self.qkv_uses_act_q8_m(own_kv, 1)
     }
 
     #[inline]
@@ -417,11 +460,16 @@ impl LayerWeights {
     }
 
     #[inline]
-    fn ffn_uses_act_q8(&self) -> bool {
+    fn ffn_uses_act_q8_m(&self, m: u32) -> bool {
         match &self.ffn {
-            GemmaFfn::Fused(w_gu) => w_gu.uses_dp4a(),
-            GemmaFfn::Split { gate, up } => gate.uses_dp4a() && up.uses_dp4a(),
+            GemmaFfn::Fused(w_gu) => w_gu.uses_act_q8_m(m),
+            GemmaFfn::Split { gate, up } => gate.uses_act_q8_m(m) && up.uses_act_q8_m(m),
         }
+    }
+
+    #[inline]
+    fn ffn_uses_act_q8(&self) -> bool {
+        self.ffn_uses_act_q8_m(1)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -489,7 +537,7 @@ impl LayerWeights {
                     }
                 }
                 w_gu.matmul(k, gk, gate_up_tmp, normed, act_in, m)?;
-                if self.ffn_down.uses_dp4a() && inter.is_multiple_of(32) {
+                if self.ffn_down.uses_act_q8_m(m) && inter.is_multiple_of(32) {
                     k.gated_mlp_split_quant_q8(x_act, None, gate_up_tmp, m, iu, 1, 0.0)?;
                     return self.ffn_down.matmul(k, gk, down, gate, Some(&*x_act), m);
                 }
@@ -513,7 +561,7 @@ impl LayerWeights {
                 }
             }
         }
-        if self.ffn_down.uses_dp4a() && inter.is_multiple_of(32) {
+        if self.ffn_down.uses_act_q8_m(m) && inter.is_multiple_of(32) {
             k.quantize_act_q8(x_act, gate, m * (iu / 32))?;
             self.ffn_down.matmul(k, gk, down, gate, Some(&*x_act), m)
         } else {
@@ -3001,7 +3049,7 @@ impl GemmaBackend {
             prof.mark(s, 0);
 
             let lm_w = output_gpu.as_ref().unwrap_or(token_embd_gpu);
-            let lm_uses_q8 = lm_w.uses_dp4a() && h.is_multiple_of(32);
+            let lm_uses_q8 = quant_uses_act_q8_m(lm_w, m) && h.is_multiple_of(32);
             // Tracks whether the previous layer's residual add was deferred to fuse into the next RMSNorm+Q8.
             let mut fused_next_act = false;
 
@@ -3018,7 +3066,7 @@ impl GemmaBackend {
                 let act_h = if fused_next_act {
                     fused_next_act = false;
                     Some(&ws.x_act)
-                } else if lw.qkv_uses_act_q8(own_kv) && h.is_multiple_of(32) {
+                } else if lw.qkv_uses_act_q8_m(own_kv, m) && h.is_multiple_of(32) {
                     k.rms_norm_quantize_q8(&mut ws.x_act, None, &ws.x, &lw.attn_norm, c.eps, m, hu)?;
                     Some(&ws.x_act)
                 } else {
@@ -3119,7 +3167,7 @@ impl GemmaBackend {
                     lw.wo.matmul(k, gk.as_ref(), &mut ws.o, &ws.attn, None, m)?;
                 }
                 let inter = c.intermediate[il];
-                let ffn_q8 = lw.ffn_uses_act_q8() && h.is_multiple_of(32);
+                let ffn_q8 = lw.ffn_uses_act_q8_m(m) && h.is_multiple_of(32);
                 if m == 1 {
                     k.rms_norm_add(&mut ws.x, &ws.o, &lw.post_attn_norm, c.eps, hu)?;
                     prof.mark(s, 3);
@@ -3156,7 +3204,9 @@ impl GemmaBackend {
                 let unit_scale = (lw.out_scale - 1.0).abs() <= f32::EPSILON;
                 let next_norm_q8 = if m > 1 && unit_scale && h.is_multiple_of(32) {
                     if il + 1 < c.n_layers {
-                        layers[il + 1].qkv_uses_act_q8(il + 1 < c.own_kv_layers).then_some(&layers[il + 1].attn_norm)
+                        layers[il + 1]
+                            .qkv_uses_act_q8_m(il + 1 < c.own_kv_layers, m)
+                            .then_some(&layers[il + 1].attn_norm)
                     } else {
                         lm_uses_q8.then_some(&*output_norm)
                     }
@@ -3555,7 +3605,7 @@ impl GemmaBackend {
             let (src_swa, src_global) = c.shared_kv_sources();
             let max_blks = btable.len() as u32;
             let lm_w = output_gpu.as_ref().unwrap_or(token_embd_gpu);
-            let lm_uses_q8 = lm_w.uses_dp4a() && h.is_multiple_of(32);
+            let lm_uses_q8 = quant_uses_act_q8_m(lm_w, m) && h.is_multiple_of(32);
             let mut fused_next_act = false;
 
             for il in 0..c.n_layers {
@@ -3572,7 +3622,7 @@ impl GemmaBackend {
                 let act_h = if fused_next_act {
                     fused_next_act = false;
                     Some(&ws.x_act)
-                } else if lw.qkv_uses_act_q8(own_kv) && h.is_multiple_of(32) {
+                } else if lw.qkv_uses_act_q8_m(own_kv, m) && h.is_multiple_of(32) {
                     k.rms_norm_quantize_q8(&mut ws.x_act, None, &ws.x, &lw.attn_norm, c.eps, m, hu)?;
                     Some(&ws.x_act)
                 } else {
@@ -3691,7 +3741,7 @@ impl GemmaBackend {
                     lw.wo.matmul(k, gk.as_ref(), &mut ws.o, &ws.attn, None, m)?;
                 }
                 let inter = c.intermediate[il];
-                let ffn_q8 = lw.ffn_uses_act_q8() && h.is_multiple_of(32);
+                let ffn_q8 = lw.ffn_uses_act_q8_m(m) && h.is_multiple_of(32);
                 if m == 1 {
                     k.rms_norm_add(&mut ws.x, &ws.o, &lw.post_attn_norm, c.eps, hu)?;
                     if ffn_q8 {
@@ -3724,7 +3774,7 @@ impl GemmaBackend {
                 )?;
                 let unit_scale = (lw.out_scale - 1.0).abs() <= f32::EPSILON;
                 let next_norm_q8 = if m > 1 && unit_scale && h.is_multiple_of(32) && il + 1 < c.n_layers {
-                    layers[il + 1].qkv_uses_act_q8(il + 1 < c.own_kv_layers).then_some(&layers[il + 1].attn_norm)
+                    layers[il + 1].qkv_uses_act_q8_m(il + 1 < c.own_kv_layers, m).then_some(&layers[il + 1].attn_norm)
                 } else {
                     None
                 };
@@ -3949,7 +3999,7 @@ impl GemmaBackend {
             prof.mark(s, 0);
 
             let lm_w = output_gpu.as_ref().unwrap_or(token_embd_gpu);
-            let lm_uses_q8 = lm_w.uses_dp4a() && h.is_multiple_of(32);
+            let lm_uses_q8 = quant_uses_act_q8_m(lm_w, m) && h.is_multiple_of(32);
             let mut fused_next_act = false;
 
             for (il, lw) in layers.iter().enumerate().take(c.n_layers) {
@@ -4232,7 +4282,7 @@ impl GemmaBackend {
                 let act_h = if fused_next_act {
                     fused_next_act = false;
                     Some(&pws.x_act)
-                } else if lw.qkv_uses_act_q8(own_kv) && h.is_multiple_of(32) {
+                } else if lw.qkv_uses_act_q8_m(own_kv, m) && h.is_multiple_of(32) {
                     k.rms_norm_quantize_q8(&mut pws.x_act, None, &pws.x, &lw.attn_norm, c.eps, m, hu)?;
                     Some(&pws.x_act)
                 } else {
@@ -4404,7 +4454,7 @@ impl GemmaBackend {
                 }
                 k.rms_norm_inplace(&mut pws.o, &lw.post_attn_norm, c.eps, m, hu)?;
                 let inter = c.intermediate[il];
-                let ffn_q8 = lw.ffn_uses_act_q8() && h.is_multiple_of(32);
+                let ffn_q8 = lw.ffn_uses_act_q8_m(m) && h.is_multiple_of(32);
                 if ffn_q8 {
                     k.rms_norm_add_quantize_q8(&mut pws.x_act, None, &mut pws.x, &pws.o, &lw.ffn_norm, c.eps, m, hu)?;
                     prof.mark(s, if prof.detail { 10 } else { 3 });
@@ -4461,7 +4511,9 @@ impl GemmaBackend {
                 let unit_scale = (lw.out_scale - 1.0).abs() <= f32::EPSILON;
                 let next_norm_q8 = if unit_scale && h.is_multiple_of(32) {
                     if il + 1 < c.n_layers {
-                        layers[il + 1].qkv_uses_act_q8(il + 1 < c.own_kv_layers).then_some(&layers[il + 1].attn_norm)
+                        layers[il + 1]
+                            .qkv_uses_act_q8_m(il + 1 < c.own_kv_layers, m)
+                            .then_some(&layers[il + 1].attn_norm)
                     } else if all_logits {
                         lm_uses_q8.then_some(&*output_norm)
                     } else {

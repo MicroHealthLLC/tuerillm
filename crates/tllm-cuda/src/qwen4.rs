@@ -297,6 +297,20 @@ fn cfg1(grid: (u32, u32), block: u32) -> LaunchConfig {
 // Weights
 // ---------------------------------------------------------------------------------------------
 
+/// GPU-resident `TLLM-INT8` expert weights for one 3-D MoE tensor, sharing the exact `(p0, p1, p2)`
+/// layout of `I8tcWeight` so `I8MoeKernels::launch_grouped` executes with zero extra repack.
+struct I8Experts {
+    /// owns the per-expert device buffers referenced by `p0_ptrs`/`p1_ptrs`/`p2_ptrs`
+    #[allow(dead_code)]
+    w: Vec<crate::w4_marlin::I8tcWeight>,
+    kind: crate::w4_marlin::I8tcKind,
+    p0_ptrs: CudaSlice<u64>,
+    p1_ptrs: CudaSlice<u64>,
+    p2_ptrs: Option<CudaSlice<u64>>,
+    n_in: usize,
+    n_out: usize,
+}
+
 /// `[n_exp]` expert matrices of one GGUF `[n_exp, n_out, n_in]` tensor, one allocation per expert + pointer table.
 struct Experts {
     /// owns the per-expert device allocations `ptrs` points into
@@ -304,6 +318,7 @@ struct Experts {
     w: Vec<QuantWeight>,
     ptrs: CudaSlice<u64>,
     ty: GgmlType,
+    i8: Option<I8Experts>,
 }
 
 fn upload_native(raw: &[u8], ty: GgmlType, n_in: usize, n_out: usize, s: &Arc<CudaStream>) -> Result<QuantWeight> {
@@ -338,7 +353,58 @@ fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<Experts> {
         .collect::<Result<Vec<_>>>()
         .with_context(|| format!("uploading experts {name} ({:?})", t.ty))?;
     let host: Vec<u64> = w.iter().map(|q| q.bytes.device_ptr(s).0).collect();
-    Ok(Experts { ptrs: s.clone_htod(&host)?, w, ty: t.ty })
+    Ok(Experts { ptrs: s.clone_htod(&host)?, w, ty: t.ty, i8: None })
+}
+
+fn repack_experts_i8(w4k: &crate::w4_marlin::W4MarlinKernels, s: &Arc<CudaStream>, ex: &mut Experts) -> Result<bool> {
+    let Some(first) = ex.w.first() else { return Ok(false) };
+    if !crate::w4_marlin::W4MarlinKernels::supports_i8tc(first.ty, first.n_in) {
+        return Ok(false);
+    }
+    let mut i8w = Vec::with_capacity(ex.w.len());
+    let mut p0 = Vec::with_capacity(ex.w.len());
+    let mut p1 = Vec::with_capacity(ex.w.len());
+    let mut p2 = Vec::with_capacity(ex.w.len());
+    let mut has_p2 = false;
+    let mut kind = crate::w4_marlin::I8tcKind::Q8_0;
+    let (mut n_in, mut n_out) = (0usize, 0usize);
+    for qw in &mut ex.w {
+        if qw.bytes.len() <= 16 {
+            p0.push(0);
+            p1.push(0);
+            p2.push(0);
+            continue;
+        }
+        let rep = w4k.repack_i8tc(s, &qw.bytes, qw.ty, qw.n_in, qw.n_out)?;
+        if n_in == 0 && n_out == 0 {
+            kind = rep.kind;
+            n_in = rep.n_in;
+            n_out = rep.n_out;
+        }
+        p0.push(rep.p0.device_ptr(s).0);
+        p1.push(rep.p1.device_ptr(s).0);
+        if let Some(ref b2) = rep.p2 {
+            has_p2 = true;
+            p2.push(b2.device_ptr(s).0);
+        } else {
+            p2.push(0);
+        }
+        qw.bytes = s.alloc_zeros::<u8>(16)?;
+        i8w.push(rep);
+    }
+    if i8w.is_empty() {
+        return Ok(false);
+    }
+    ex.i8 = Some(I8Experts {
+        w: i8w,
+        kind,
+        p0_ptrs: s.clone_htod(&p0)?,
+        p1_ptrs: s.clone_htod(&p1)?,
+        p2_ptrs: has_p2.then(|| s.clone_htod(&p2)).transpose()?,
+        n_in,
+        n_out,
+    });
+    Ok(true)
 }
 
 fn load_w(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<QuantWeight> {
@@ -542,6 +608,8 @@ struct Scratch {
     ids: CudaSlice<u32>,
     wts: CudaSlice<f32>,
     mid: CudaSlice<f32>,
+    /// up-projection staging buffer for `I8MoeKernels` (allocated only when `i8_moe` repacks experts)
+    mid_up: CudaSlice<f32>,
     shg: CudaSlice<f32>,
     shu: CudaSlice<f32>,
     shm: CudaSlice<f32>,
@@ -588,7 +656,7 @@ const SEL_ROWS: usize = 256;
 const GROUP_NT: usize = 8;
 
 impl Scratch {
-    fn new(s: &Arc<CudaStream>, cfg: &Q4Config, rows: usize, max_context: usize) -> Result<Self> {
+    fn new(s: &Arc<CudaStream>, cfg: &Q4Config, rows: usize, max_context: usize, has_i8_experts: bool) -> Result<Self> {
         // pooled-group capacity of the indexer score rows
         let ng_cap = max_context.max(cfg.idx_budget) / cfg.idx_ratio + 2;
         let f = |n: usize| -> Result<CudaSlice<f32>> { Ok(s.alloc_zeros::<f32>(n.max(1))?) };
@@ -622,6 +690,7 @@ impl Scratch {
             ids: s.alloc_zeros::<u32>(rows * cfg.top_k)?,
             wts: f(rows * cfg.top_k)?,
             mid: f(rows * cfg.top_k * cfg.n_ff_exp)?,
+            mid_up: f(if has_i8_experts { rows * cfg.top_k * cfg.n_ff_exp } else { 1 })?,
             shg: f(rows * cfg.n_ff_shared)?,
             shu: f(rows * cfg.n_ff_shared)?,
             shm: f(rows * cfg.n_ff_shared)?,
@@ -651,7 +720,7 @@ impl Scratch {
             a_shm: act(rows * cfg.n_ff_shared)?,
             a_mid: act(rows * cfg.top_k * cfg.n_ff_exp)?,
             perm: s.alloc_zeros::<u32>(rows * cfg.top_k)?,
-            tiles: s.alloc_zeros::<u32>((cfg.n_experts + (rows * cfg.top_k).div_ceil(GROUP_NT) + 1) * 3)?,
+            tiles: s.alloc_zeros::<u32>((cfg.n_experts + (rows * cfg.top_k).div_ceil(GROUP_NT) + 1) * 4)?,
             tmeta: s.alloc_zeros::<u32>(1)?,
             pair_out: f(rows * cfg.top_k * d)?,
             counter: s.alloc_zeros::<u32>(rows.max(1))?,
@@ -684,6 +753,7 @@ pub struct Qwen4Backend {
     k: Kernels,
     qk: Q4Kernels,
     canon: Option<crate::w4_marlin::CanonicalLinear>,
+    i8_moe: Option<crate::w4_marlin::I8MoeKernels>,
     layers: Vec<Layer>,
     head: HcW,
     lm_head: QuantWeight,
@@ -787,6 +857,14 @@ impl Qwen4Backend {
             tracing::warn!("Qwen4: CanonicalLinear PTX failed to load ({e}); using legacy kernels");
             None
         });
+        let i8_moe = if canon.is_some() && crate::w4_marlin::W4MarlinKernels::i8tc_enabled() {
+            crate::w4_marlin::I8MoeKernels::load(&ctx).unwrap_or_else(|e| {
+                tracing::warn!("Qwen4: I8MoeKernels PTX failed to load ({e}); using legacy MoE kernels");
+                None
+            })
+        } else {
+            None
+        };
         let g = Arc::new(Gguf::open(path.as_ref())?);
         prefault_host_tables(&g);
         ensure!(
@@ -927,8 +1005,87 @@ impl Qwen4Backend {
                 );
             }
         }
+        if let (Some(c), Some(_)) = (&canon, &i8_moe) {
+            if cfg.n_experts <= 512 {
+                let exp_ok = |ex: &Experts| {
+                    ex.w.first().is_some_and(|w| crate::w4_marlin::W4MarlinKernels::supports_i8tc(w.ty, w.n_in))
+                        && ex.w.iter().all(|w| w.ty == ex.ty && w.n_in == ex.w[0].n_in && w.n_out == ex.w[0].n_out)
+                };
+                let exp_extra = |ex: &Experts| -> u64 {
+                    ex.w.iter().fold(0u64, |acc, w| {
+                        let need = crate::w4_marlin::W4MarlinKernels::i8tc_bytes(w.ty, w.n_in, w.n_out);
+                        acc.saturating_add(need.saturating_sub(w.bytes.len()) as u64)
+                    })
+                };
+                let mut extra_moe = 0u64;
+                let mut eligible = 0usize;
+                let mut first_skip: Option<(usize, GgmlType, GgmlType, GgmlType)> = None;
+                for (il, lw) in layers.iter().enumerate() {
+                    let m = &lw.moe;
+                    if exp_ok(&m.gate) && exp_ok(&m.up) && exp_ok(&m.down) {
+                        eligible += 1;
+                        extra_moe = extra_moe
+                            .saturating_add(exp_extra(&m.gate))
+                            .saturating_add(exp_extra(&m.up))
+                            .saturating_add(exp_extra(&m.down));
+                    } else if first_skip.is_none() {
+                        first_skip = Some((il, m.gate.ty, m.up.ty, m.down.ty));
+                    }
+                }
+                if eligible > 0 {
+                    let free = ctx.mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
+                    if free > extra_moe.saturating_add(2u64 << 30) {
+                        let t0 = std::time::Instant::now();
+                        let mut n_layers_rep = 0usize;
+                        for lw in &mut layers {
+                            let m = &mut lw.moe;
+                            if exp_ok(&m.gate) && exp_ok(&m.up) && exp_ok(&m.down) {
+                                let g = repack_experts_i8(&c.k, &s, &mut m.gate)?;
+                                let u = repack_experts_i8(&c.k, &s, &mut m.up)?;
+                                let d = repack_experts_i8(&c.k, &s, &mut m.down)?;
+                                if g && u && d {
+                                    n_layers_rep += 1;
+                                }
+                            }
+                        }
+                        s.synchronize()?;
+                        tracing::info!(
+                            layers = n_layers_rep,
+                            total = cfg.n_layers,
+                            extra_mb = extra_moe >> 20,
+                            free_mb = free >> 20,
+                            ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
+                            "Qwen4: TLLM-INT8 grouped MoE expert repack complete"
+                        );
+                    } else {
+                        tracing::warn!(
+                            eligible,
+                            extra_mb = extra_moe >> 20,
+                            free_mb = free >> 20,
+                            "Qwen4: skipping TLLM-INT8 MoE expert repack (insufficient VRAM headroom)"
+                        );
+                    }
+                }
+                if let Some((il, gt, ut, dt)) = first_skip {
+                    tracing::info!(
+                        layer = il,
+                        gate = ?gt,
+                        up = ?ut,
+                        down = ?dt,
+                        "Qwen4: falling back to legacy MoE kernels for unsupported expert quant types"
+                    );
+                }
+            } else {
+                tracing::warn!(
+                    n_experts = cfg.n_experts,
+                    "Qwen4: skipping TLLM-INT8 MoE (tllm_i8_moe_sort requires n_experts <= 512)"
+                );
+            }
+        }
+        let has_i8_experts = i8_moe.is_some()
+            && layers.iter().any(|lw| lw.moe.gate.i8.is_some() && lw.moe.up.i8.is_some() && lw.moe.down.i8.is_some());
         let max_rows = opts.max_rows.clamp(1, 2048);
-        let sc = Scratch::new(&s, &cfg, max_rows, opts.max_context)?;
+        let sc = Scratch::new(&s, &cfg, max_rows, opts.max_context, has_i8_experts)?;
         Ok(Self {
             cfg,
             ctx,
@@ -937,6 +1094,7 @@ impl Qwen4Backend {
             k,
             qk,
             canon,
+            i8_moe,
             layers,
             head,
             lm_head,
@@ -1611,7 +1769,78 @@ impl Qwen4Backend {
             && nff.is_multiple_of(256)
             && d.is_multiple_of(256)
             && ne <= 256;
-        if grouped {
+        if let (Some(i8m), Some(gi), Some(ui), Some(di)) =
+            (self.i8_moe.as_ref().filter(|_| c.n_experts <= 512), &w.gate.i8, &w.up.i8, &w.down.i8)
+        {
+            let n_pairs = m * c.top_k;
+            let max_tiles =
+                i8m.sort_pairs(&self.s, &mut sc.perm, &mut sc.tiles, &mut sc.tmeta, &sc.ids, c.n_experts, n_pairs)?;
+            self.mark("k_moe_sort");
+            i8m.launch_grouped(
+                &self.s,
+                gi.kind,
+                &mut sc.mid,
+                &sc.a_mixed,
+                &sc.tiles,
+                &sc.tmeta,
+                &sc.perm,
+                &gi.p0_ptrs,
+                &gi.p1_ptrs,
+                gi.p2_ptrs.as_ref(),
+                None,
+                gi.n_in,
+                gi.n_out,
+                c.top_k,
+                max_tiles,
+                false,
+                false,
+            )?;
+            i8m.launch_grouped(
+                &self.s,
+                ui.kind,
+                &mut sc.mid_up,
+                &sc.a_mixed,
+                &sc.tiles,
+                &sc.tmeta,
+                &sc.perm,
+                &ui.p0_ptrs,
+                &ui.p1_ptrs,
+                ui.p2_ptrs.as_ref(),
+                None,
+                ui.n_in,
+                ui.n_out,
+                c.top_k,
+                max_tiles,
+                false,
+                false,
+            )?;
+            let mid_n = n_pairs * c.n_ff_exp;
+            self.k.silu_inplace(&mut sc.mid, mid_n as u32)?;
+            self.k.mul_assign(&mut sc.mid, &sc.mid_up, mid_n as u32)?;
+            self.quant(&mut sc.a_mid, &sc.mid, mid_n)?;
+            self.mark("k_moe_up");
+            self.s.memset_zeros(&mut sc.blk.slice_mut(0..m * c.hidden))?;
+            i8m.launch_grouped(
+                &self.s,
+                di.kind,
+                &mut sc.blk,
+                &sc.a_mid,
+                &sc.tiles,
+                &sc.tmeta,
+                &sc.perm,
+                &di.p0_ptrs,
+                &di.p1_ptrs,
+                di.p2_ptrs.as_ref(),
+                Some(&sc.wts),
+                di.n_in,
+                di.n_out,
+                c.top_k,
+                max_tiles,
+                true,
+                true,
+            )?;
+            self.mark("moe_experts");
+        } else if grouped {
             let pairs = (m * c.top_k) as u32;
             // tensor-core tiles: 8 tokens, or 16 once experts see enough tokens to fill them
             let mma = self.qk.mma.as_ref().filter(|_| std::env::var_os("TLLM_Q4_NO_MMA").is_none());

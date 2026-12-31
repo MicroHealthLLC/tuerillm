@@ -1579,6 +1579,16 @@ fn load_w(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<QuantWeight> {
         .with_context(|| format!("uploading {name} ({:?})", t.ty))
 }
 
+/// Repacked `TLLM-INT8` per-expert weights for `I8MoeKernels` grouped MoE.
+struct I8ExpertSet {
+    kind: crate::w4_marlin::I8tcKind,
+    /// Kept alive so device pointers in `p0_ptrs`, `p1_ptrs`, `p2_ptrs` remain valid.
+    _weights: Vec<crate::w4_marlin::I8tcWeight>,
+    p0_ptrs: CudaSlice<u64>,
+    p1_ptrs: CudaSlice<u64>,
+    p2_ptrs: Option<CudaSlice<u64>>,
+}
+
 /// All experts of one `[n_exp, n_out, n_in]` tensor, one device allocation per expert, plus the device
 /// pointer table the on-device MoE kernels index and the optional per-expert tensor scales
 /// (NVFP4 `.scale` tensors).
@@ -1587,6 +1597,7 @@ struct ExpertSet {
     ptrs: CudaSlice<u64>,
     scale_dev: Option<CudaSlice<f32>>,
     scale_host: Option<Vec<f32>>,
+    i8: Option<I8ExpertSet>,
 }
 
 impl ExpertSet {
@@ -1640,6 +1651,7 @@ fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<ExpertSet> 
         scale_dev: scale_host.as_ref().map(|v| s.clone_htod(v)).transpose()?,
         scale_host,
         w,
+        i8: None,
     })
 }
 
@@ -1860,6 +1872,7 @@ fn hf_load_experts(
                 scale_dev: Some(s.clone_htod(&scale_host)?),
                 scale_host: Some(scale_host),
                 w,
+                i8: None,
             })
         }
         (StDtype::F8E4M3, StDtype::U8) => {
@@ -1880,7 +1893,7 @@ fn hf_load_experts(
                 })
                 .collect::<Result<Vec<_>>>()?;
             let host_ptrs: Vec<u64> = w.iter().map(|q| q.bytes.device_ptr(s).0).collect();
-            Ok(ExpertSet { ptrs: s.clone_htod(&host_ptrs)?, scale_dev: None, scale_host: None, w })
+            Ok(ExpertSet { ptrs: s.clone_htod(&host_ptrs)?, scale_dev: None, scale_host: None, w, i8: None })
         }
         (wd, sd) => bail!("{wn}: unsupported HF expert dtypes ({wd:?}, {sd:?})"),
     }
@@ -2137,12 +2150,22 @@ fn canon_repack_bytes(w: &QuantWeight) -> usize {
     0
 }
 
+struct I8MoeScratch {
+    act_x: CudaSlice<u8>,
+    act_mid: CudaSlice<u8>,
+    perm: CudaSlice<u32>,
+    tiles: CudaSlice<u32>,
+    tmeta: CudaSlice<u32>,
+    gu: CudaSlice<f32>,
+}
+
 pub struct InklingBackend {
     cfg: InkConfig,
     s: Arc<CudaStream>,
     k: Kernels,
     ik: InkKernels,
     canon: Option<crate::w4_marlin::CanonicalLinear>,
+    i8_moe: Option<crate::w4_marlin::I8MoeKernels>,
     token_embd: QuantWeight,
     tok_norm: CudaSlice<f32>,
     output_res_query: CudaSlice<f32>,
@@ -2168,6 +2191,7 @@ pub struct InklingBackend {
     moe_ids: RefCell<CudaSlice<u32>>,
     moe_wts: RefCell<CudaSlice<f32>>,
     moe_mid: RefCell<CudaSlice<f32>>,
+    i8_scr: RefCell<I8MoeScratch>,
     pf_scr: RefCell<Option<PfScratch>>,
 }
 
@@ -2574,6 +2598,89 @@ impl InklingBackend {
                 }
             }
         }
+        let i8_moe = if canon.is_some()
+            && crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
+            && cfg.n_experts <= 512
+            && std::env::var("TLLM_INK_HOST_MOE").is_err()
+        {
+            crate::w4_marlin::I8MoeKernels::load(&ctx).unwrap_or_else(|e| {
+                tracing::warn!("Inkling-2: I8MoeKernels PTX failed to load ({e}); using legacy MoE");
+                None
+            })
+        } else {
+            None
+        };
+        if let (Some(_), Some(c)) = (&i8_moe, &canon) {
+            let eligible = |set: &ExpertSet, n_in: usize, n_out: usize| -> bool {
+                set.scale_host.is_none()
+                    && set.w.len() == cfg.n_experts
+                    && cfg.n_experts > 0
+                    && set.w.iter().all(|w| w.ty == set.w[0].ty && w.n_in == n_in && w.n_out == n_out)
+                    && crate::w4_marlin::W4MarlinKernels::supports_i8tc(set.w[0].ty, n_in)
+            };
+            let mut net_extra = 0usize;
+            let mut peak_one = 0usize;
+            let mut any_elig = false;
+            for l in &layers {
+                if !eligible(&l.gate_up, cfg.hidden, 2 * l.n_ff) || !eligible(&l.down, l.n_ff, cfg.hidden) {
+                    continue;
+                }
+                any_elig = true;
+                let (gu_ty, dn_ty) = (l.gate_up.ty(), l.down.ty());
+                let raw_gu: usize = l.gate_up.w.iter().map(|w| w.bytes.len()).sum();
+                let raw_dn: usize = l.down.w.iter().map(|w| w.bytes.len()).sum();
+                let one_gu = crate::w4_marlin::W4MarlinKernels::i8tc_bytes(gu_ty, cfg.hidden, 2 * l.n_ff);
+                let one_dn = crate::w4_marlin::W4MarlinKernels::i8tc_bytes(dn_ty, l.n_ff, cfg.hidden);
+                let est_gu = one_gu.saturating_mul(cfg.n_experts);
+                let est_dn = one_dn.saturating_mul(cfg.n_experts);
+                net_extra = net_extra
+                    .saturating_add(est_gu.saturating_add(est_dn).saturating_sub(raw_gu.saturating_add(raw_dn)));
+                peak_one = peak_one.max(one_gu).max(one_dn);
+            }
+            let fits = any_elig
+                && ctx.mem_get_info().is_ok_and(|(free, _)| {
+                    (free as u64) > (net_extra.saturating_add(peak_one) as u64).saturating_add(3u64 << 30)
+                });
+            if fits {
+                let repack_set = |set: &mut ExpertSet| -> Result<()> {
+                    let mut weights = Vec::with_capacity(set.w.len());
+                    for w in &mut set.w {
+                        let rep = c.k.repack_i8tc(&s, &w.bytes, w.ty, w.n_in, w.n_out)?;
+                        w.bytes = s.alloc_zeros::<u8>(16)?;
+                        weights.push(rep);
+                    }
+                    let kind = weights[0].kind;
+                    let p0_host: Vec<u64> = weights.iter().map(|w| w.p0.device_ptr(&s).0).collect();
+                    let p1_host: Vec<u64> = weights.iter().map(|w| w.p1.device_ptr(&s).0).collect();
+                    let p2_host = weights[0].p2.is_some().then(|| {
+                        weights.iter().map(|w| w.p2.as_ref().map_or(0, |p| p.device_ptr(&s).0)).collect::<Vec<u64>>()
+                    });
+                    let p0_ptrs = s.clone_htod(&p0_host)?;
+                    let p1_ptrs = s.clone_htod(&p1_host)?;
+                    let p2_ptrs = p2_host.as_ref().map(|h| s.clone_htod(h)).transpose()?;
+                    set.i8 = Some(I8ExpertSet { kind, _weights: weights, p0_ptrs, p1_ptrs, p2_ptrs });
+                    Ok(())
+                };
+                let mut n_rep_layers = 0usize;
+                let t0 = std::time::Instant::now();
+                for l in &mut layers {
+                    if !eligible(&l.gate_up, cfg.hidden, 2 * l.n_ff) || !eligible(&l.down, l.n_ff, cfg.hidden) {
+                        continue;
+                    }
+                    repack_set(&mut l.gate_up)?;
+                    repack_set(&mut l.down)?;
+                    n_rep_layers += 1;
+                }
+                if n_rep_layers > 0 {
+                    s.synchronize()?;
+                    tracing::info!(
+                        layers = n_rep_layers,
+                        ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
+                        "Inkling-2: TLLM-INT8 grouped MoE expert repack complete"
+                    );
+                }
+            }
+        }
         let (state_off, state_floats) = cfg.state_layout();
         let n_slots = cfg.n_slots();
         let kv_dtype = KvDtype::resolve(&opts.kv_cache_dtype, opts.cc)?;
@@ -2625,17 +2732,18 @@ impl InklingBackend {
             && cfg.n_experts <= 512
             && std::env::var("TLLM_INK_HOST_MOE").is_err()
             && layers.iter().all(|l| {
-                [l.gate_up.ty(), l.down.ty()].iter().all(|t| {
-                    matches!(
-                        t,
-                        GgmlType::NVFP4
-                            | GgmlType::Q8_0
-                            | GgmlType::Q5K
-                            | GgmlType::Q4K
-                            | GgmlType::Q6K
-                            | GgmlType::MXFP4
-                    )
-                })
+                (l.gate_up.i8.is_some() && l.down.i8.is_some())
+                    || [l.gate_up.ty(), l.down.ty()].iter().all(|t| {
+                        matches!(
+                            t,
+                            GgmlType::NVFP4
+                                | GgmlType::Q8_0
+                                | GgmlType::Q5K
+                                | GgmlType::Q4K
+                                | GgmlType::Q6K
+                                | GgmlType::MXFP4
+                        )
+                    })
             });
         let dg = if device_moe
             && capturable
@@ -2679,6 +2787,27 @@ impl InklingBackend {
         let moe_ids = RefCell::new(s.alloc_zeros::<u32>(DEC_ROWS * max_top)?);
         let moe_wts = RefCell::new(s.alloc_zeros::<f32>(DEC_ROWS * max_top)?);
         let moe_mid = RefCell::new(s.alloc_zeros::<f32>(DEC_ROWS * max_top * max_ff)?);
+        let any_i8 = layers.iter().any(|l| l.gate_up.i8.is_some() && l.down.i8.is_some());
+        let i8_scr = if any_i8 {
+            let dec_pairs = DEC_ROWS * max_top;
+            RefCell::new(I8MoeScratch {
+                act_x: s.alloc_zeros::<u8>(DEC_ROWS * cfg.hidden.div_ceil(32) * 40)?,
+                act_mid: s.alloc_zeros::<u8>(dec_pairs * max_ff.div_ceil(32) * 40)?,
+                perm: s.alloc_zeros::<u32>(dec_pairs)?,
+                tiles: s.alloc_zeros::<u32>((cfg.n_experts + dec_pairs.div_ceil(16) + 1) * 4)?,
+                tmeta: s.alloc_zeros::<u32>(4)?,
+                gu: s.alloc_zeros::<f32>(dec_pairs * 2 * max_ff)?,
+            })
+        } else {
+            RefCell::new(I8MoeScratch {
+                act_x: s.alloc_zeros::<u8>(1)?,
+                act_mid: s.alloc_zeros::<u8>(1)?,
+                perm: s.alloc_zeros::<u32>(1)?,
+                tiles: s.alloc_zeros::<u32>(4)?,
+                tmeta: s.alloc_zeros::<u32>(4)?,
+                gu: s.alloc_zeros::<f32>(1)?,
+            })
+        };
         ik.reserve_q(DEC_ROWS * cfg.hidden, DEC_ROWS * max_top * max_ff)?;
         ik.reserve_g(DEC_ROWS * max_top, cfg.hidden)?;
         ik.reserve_attn(DEC_ROWS, 64)?;
@@ -2693,6 +2822,7 @@ impl InklingBackend {
             k,
             ik,
             canon,
+            i8_moe,
             token_embd,
             tok_norm,
             output_res_query,
@@ -2717,6 +2847,7 @@ impl InklingBackend {
             moe_ids,
             moe_wts,
             moe_mid,
+            i8_scr,
             pf_scr: RefCell::new(None),
         })
     }
@@ -2843,6 +2974,39 @@ impl InklingBackend {
             && !std::env::var("TLLM_INK_NO_MULTI").is_ok_and(|v| v == "1")
             && jobs.iter().filter(|(w, _)| fast(w)).count() >= 2;
         if !ok {
+            if let Some(c) = &self.canon {
+                let i8_count = jobs.iter().filter(|(w, _)| w.i8tc.is_some() && w.n_in == n_in).count();
+                if i8_count >= 2 && inputs.len() <= 3 && n_in.is_multiple_of(32) && m * (n_in / 32) * 40 <= ACT_CAP {
+                    let mut acts = self.ik.acts.borrow_mut();
+                    let mut used = [false; 3];
+                    for (w, i) in jobs {
+                        if w.i8tc.is_some() && w.n_in == n_in && !used[*i] {
+                            used[*i] = true;
+                            let nb = (m * n_in / 32) as u32;
+                            self.k.quantize_act_q8(&mut acts[*i], inputs[*i], nb)?;
+                        }
+                    }
+                    let mut outs: Vec<Option<CudaSlice<f32>>> = Vec::with_capacity(jobs.len());
+                    for (w, i) in jobs {
+                        if w.i8tc.is_some() && w.n_in == n_in {
+                            let mut o = self.buf(w.n_out)?;
+                            let _ = c.try_matmul(&self.k, w, &mut o, inputs[*i], Some(&acts[*i]), m as u32)?;
+                            outs.push(Some(o));
+                        } else {
+                            outs.push(None);
+                        }
+                    }
+                    drop(acts);
+                    return jobs
+                        .iter()
+                        .zip(outs)
+                        .map(|((w, i), o)| match o {
+                            Some(o) => Ok(o),
+                            None => self.proj(b, w, inputs[*i]),
+                        })
+                        .collect();
+                }
+            }
             return jobs.iter().map(|(w, i)| self.proj(b, w, inputs[*i])).collect();
         }
         let fast_jobs: Vec<(&QuantWeight, usize)> = jobs.iter().filter(|(w, _)| fast(w)).copied().collect();
@@ -3054,6 +3218,110 @@ impl InklingBackend {
             l.router.matmul(&self.k, &mut logits, ffn_normed, None, m as u32)?;
         }
         self.lap(b, "c3 router");
+        if let (true, Some(i8m), Some(gu_i8), Some(dn_i8)) = (n_exp <= 512, &self.i8_moe, &l.gate_up.i8, &l.down.i8) {
+            let top_k = l.top_k;
+            let n_pairs = m * top_k;
+            let mut ids = self.moe_ids.borrow_mut();
+            let mut wts = self.moe_wts.borrow_mut();
+            let mut mid = self.moe_mid.borrow_mut();
+            let mut sc = self.i8_scr.borrow_mut();
+            let sc = &mut *sc;
+            if ids.len() < n_pairs {
+                *ids = self.s.alloc_zeros::<u32>(n_pairs)?;
+            }
+            if wts.len() < n_pairs {
+                *wts = self.s.alloc_zeros::<f32>(n_pairs)?;
+            }
+            let need_mid = n_pairs * n_ff;
+            if mid.len() < need_mid {
+                *mid = self.s.alloc_zeros::<f32>(need_mid)?;
+            }
+            let need_act_x = m * (h / 32) * 40;
+            if sc.act_x.len() < need_act_x {
+                sc.act_x = self.s.alloc_zeros::<u8>(need_act_x)?;
+            }
+            let need_act_mid = n_pairs * (n_ff / 32) * 40;
+            if sc.act_mid.len() < need_act_mid {
+                sc.act_mid = self.s.alloc_zeros::<u8>(need_act_mid)?;
+            }
+            if sc.perm.len() < n_pairs {
+                sc.perm = self.s.alloc_zeros::<u32>(n_pairs)?;
+            }
+            let need_tiles = (n_exp + n_pairs.div_ceil(16) + 1) * 4;
+            if sc.tiles.len() < need_tiles {
+                sc.tiles = self.s.alloc_zeros::<u32>(need_tiles)?;
+            }
+            let need_gu = n_pairs * 2 * n_ff;
+            if sc.gu.len() < need_gu {
+                sc.gu = self.s.alloc_zeros::<f32>(need_gu)?;
+            }
+            self.ik.route(
+                &mut ids,
+                &mut wts,
+                &logits,
+                l.router_bias_dev.as_ref(),
+                m as u32,
+                n_exp as u32,
+                top_k as u32,
+                self.cfg.weights_scale,
+            )?;
+            self.give(logits);
+            self.lap(b, "c4 route");
+            self.k.quantize_act_q8(&mut sc.act_x, ffn_normed, (m * h / 32) as u32)?;
+            let max_tiles =
+                i8m.sort_pairs(&self.s, &mut sc.perm, &mut sc.tiles, &mut sc.tmeta, &ids, n_exp, n_pairs)?;
+            i8m.launch_grouped(
+                &self.s,
+                gu_i8.kind,
+                &mut sc.gu,
+                &sc.act_x,
+                &sc.tiles,
+                &sc.tmeta,
+                &sc.perm,
+                &gu_i8.p0_ptrs,
+                &gu_i8.p1_ptrs,
+                gu_i8.p2_ptrs.as_ref(),
+                None,
+                h,
+                2 * n_ff,
+                top_k,
+                max_tiles,
+                false,
+                false,
+            )?;
+            self.ik.situ(
+                &mut mid,
+                &sc.gu,
+                (n_pairs * n_ff) as u32,
+                n_ff as u32,
+                self.cfg.situ_beta,
+                self.cfg.situ_linear_beta,
+            )?;
+            self.k.quantize_act_q8(&mut sc.act_mid, &mid, (need_mid / 32) as u32)?;
+            let mut out = self.buf(h)?;
+            self.s.memset_zeros(&mut out.slice_mut(0..m * h))?;
+            i8m.launch_grouped(
+                &self.s,
+                dn_i8.kind,
+                &mut out,
+                &sc.act_mid,
+                &sc.tiles,
+                &sc.tmeta,
+                &sc.perm,
+                &dn_i8.p0_ptrs,
+                &dn_i8.p1_ptrs,
+                dn_i8.p2_ptrs.as_ref(),
+                Some(&*wts),
+                n_ff,
+                h,
+                top_k,
+                max_tiles,
+                true,
+                true,
+            )?;
+            self.lap(b, "c5 moe i8tc");
+            return Ok(out);
+        }
         if m <= DEC_ROWS && self.device_moe {
             let top_k = l.top_k;
             let mut out = self.buf(h)?;
@@ -4763,6 +5031,7 @@ mod tests {
                     scale_dev: Some(s.clone_htod(&scales).unwrap()),
                     scale_host: Some(scales.clone()),
                     w,
+                    i8: None,
                 }
             };
             let (gu, dn) = (set(gu_w), set(dn_w));
@@ -4882,7 +5151,7 @@ mod tests {
                 })
                 .collect();
             let hp: Vec<u64> = w.iter().map(|q| q.bytes.device_ptr(&s).0).collect();
-            ExpertSet { ptrs: s.clone_htod(&hp).unwrap(), scale_dev: None, scale_host: None, w }
+            ExpertSet { ptrs: s.clone_htod(&hp).unwrap(), scale_dev: None, scale_host: None, w, i8: None }
         };
         ik.reserve_q(32 * h, 32 * top_k * n_ff).unwrap();
         ik.reserve_g(32 * top_k, h).unwrap();

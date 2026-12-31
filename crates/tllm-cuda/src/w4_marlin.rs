@@ -19,6 +19,130 @@ pub const W4_REPACK_PTX: &str = include_str!("../ptx/tllm_w4_repack.sm_86.ptx");
 pub const W8_PTX: &str = include_str!("../ptx/tllm_w8.sm_86.ptx");
 pub const CQ4K_PTX: &str = include_str!("../ptx/tllm_compact_q4k.sm_86.ptx");
 pub const I8TC_PTX: &str = include_str!("../ptx/tllm_int8_marlin.sm_86.ptx");
+pub const I8MOE_PTX: &str = include_str!("../ptx/tllm_int8_moe.sm_86.ptx");
+
+/// Loaded `TLLM-INT8` Grouped-by-Expert (`BM=16`) Tensor-Core MoE kernel suite.
+/// Reuses the exact same `(p0, p1, p2)` weight layout as `I8tcWeight` for zero-repack
+/// desktop VRAM/RAM/NVMe expert streaming across all 10 MoE priority models.
+pub struct I8MoeKernels {
+    sort: CudaFunction,
+    grp: [CudaFunction; 9],
+    grp_acc: [CudaFunction; 9],
+}
+
+impl I8MoeKernels {
+    /// Returns `Ok(None)` on pre-Ampere GPUs (`cc < 8.0`).
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<Option<Self>> {
+        let (major, _) = ctx.compute_capability().unwrap_or((0, 0));
+        if major < 8 {
+            return Ok(None);
+        }
+        let m = ctx.load_module(cudarc::nvrtc::Ptx::from_src(I8MOE_PTX)).context("load tllm_int8_moe PTX")?;
+        Ok(Some(Self {
+            sort: m.load_function("tllm_i8_moe_sort")?,
+            grp: [
+                m.load_function("tllm_i8_moe_q8_0")?,
+                m.load_function("tllm_i8_moe_q4k")?,
+                m.load_function("tllm_i8_moe_iq3s")?,
+                m.load_function("tllm_i8_moe_iq3xxs")?,
+                m.load_function("tllm_i8_moe_iq4xs")?,
+                m.load_function("tllm_i8_moe_iq2xxs")?,
+                m.load_function("tllm_i8_moe_iq2")?,
+                m.load_function("tllm_i8_moe_q2k")?,
+                m.load_function("tllm_i8_moe_q3k")?,
+            ],
+            grp_acc: [
+                m.load_function("tllm_i8_moe_q8_0_acc")?,
+                m.load_function("tllm_i8_moe_q4k_acc")?,
+                m.load_function("tllm_i8_moe_iq3s_acc")?,
+                m.load_function("tllm_i8_moe_iq3xxs_acc")?,
+                m.load_function("tllm_i8_moe_iq4xs_acc")?,
+                m.load_function("tllm_i8_moe_iq2xxs_acc")?,
+                m.load_function("tllm_i8_moe_iq2_acc")?,
+                m.load_function("tllm_i8_moe_q2k_acc")?,
+                m.load_function("tllm_i8_moe_q3k_acc")?,
+            ],
+        }))
+    }
+
+    /// Sort `n_pairs = M * top_k` routed `(tok, slot)` pairs into `BM=16` expert tiles.
+    /// `tiles` must hold `(n_experts + n_pairs.div_ceil(16) + 1) * 4` `u32`s (`uint4` per tile).
+    pub fn sort_pairs(
+        &self,
+        s: &Arc<CudaStream>,
+        perm: &mut CudaSlice<u32>,
+        tiles: &mut CudaSlice<u32>,
+        tmeta: &mut CudaSlice<u32>,
+        eids: &CudaSlice<u32>,
+        n_experts: usize,
+        n_pairs: usize,
+    ) -> Result<usize> {
+        // Exact mathematical upper bound: at most min(n_experts, n_pairs) non-empty bins
+        // contribute a partial tile, plus at most floor(n_pairs / 16) full tiles total.
+        // Cuts empty CTAs by 32x-64x at m=1 (e.g. 514 -> 8 for NemoChonk-95B, 258 -> 8 for Qwen4-35B)!
+        let max_tiles = n_experts.min(n_pairs) + n_pairs / 16;
+        let (ne_i, np_i, tm_i) = (n_experts as i32, n_pairs as i32, 16i32);
+        let cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = s.launch_builder(&self.sort);
+        lb.arg(perm).arg(tiles).arg(tmeta).arg(eids).arg(&ne_i).arg(&np_i).arg(&tm_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(max_tiles)
+    }
+
+    /// Launch grouped `BM=16` INT8 Tensor-Core MoE directly on `ActQ8` activations.
+    /// When `accum_out = true`, atomically accumulates weighted outputs into `out[pair / top_k, n_out]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_grouped(
+        &self,
+        s: &Arc<CudaStream>,
+        kind: I8tcKind,
+        out: &mut CudaSlice<f32>,
+        act_q8: &CudaSlice<u8>,
+        tiles: &CudaSlice<u32>,
+        tmeta: &CudaSlice<u32>,
+        perm: &CudaSlice<u32>,
+        p0_ptrs: &CudaSlice<u64>,
+        p1_ptrs: &CudaSlice<u64>,
+        p2_ptrs: Option<&CudaSlice<u64>>,
+        weights: Option<&CudaSlice<f32>>,
+        k: usize,
+        n_out: usize,
+        top_k: usize,
+        max_tiles: usize,
+        x_per_pair: bool,
+        accum_out: bool,
+    ) -> Result<()> {
+        let idx = kind as usize;
+        if idx >= self.grp.len() {
+            bail!("tllm_int8_moe: unsupported kind {kind:?}");
+        }
+        let f = if accum_out { &self.grp_acc[idx] } else { &self.grp[idx] };
+        let cfg = LaunchConfig {
+            grid_dim: (n_out.div_ceil(64) as u32, max_tiles as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 3 * 1024 * 4,
+        };
+        let (k_i, n_i, tk_i, xpp_i) = (k as i32, n_out as i32, top_k as i32, x_per_pair as i32);
+        let null_ptr: u64 = 0;
+        let mut lb = s.launch_builder(f);
+        lb.arg(out).arg(act_q8).arg(tiles).arg(tmeta).arg(perm).arg(p0_ptrs).arg(p1_ptrs);
+        if let Some(p2) = p2_ptrs {
+            lb.arg(p2);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        if let Some(w) = weights {
+            lb.arg(w);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(&k_i).arg(&n_i).arg(&tk_i).arg(&xpp_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+}
 
 /// Format family inside the canonical `TLLM-INT8` Tensor-Core engine (`mma.m16n8k{32,16}.s8`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +154,9 @@ pub enum I8tcKind {
     Iq4Xs,
     Iq2XxsQ4,
     Iq2Q4,
+    Q2K,
+    Q3K,
+    Nvfp4,
 }
 
 /// GPU-resident `TLLM-INT8` weight matrix (`mma.m16n8k{32,16}.s8`, reads `ActQ8` directly!).
@@ -136,8 +263,12 @@ pub struct W4MarlinKernels {
     i8_rep_iq2xxs: CudaFunction,
     i8_rep_iq2xs: CudaFunction,
     i8_rep_iq2s: CudaFunction,
-    i8_m16: [CudaFunction; 7],
-    i8_m32: [CudaFunction; 7],
+    i8_rep_q2k: CudaFunction,
+    i8_rep_q3k: CudaFunction,
+    i8_rep_nvfp4: CudaFunction,
+    i8_m1: [CudaFunction; 10],
+    i8_m16: [CudaFunction; 10],
+    i8_m32: [CudaFunction; 10],
 }
 
 impl W4MarlinKernels {
@@ -200,6 +331,21 @@ impl W4MarlinKernels {
             i8_rep_iq2xxs: m_i8.load_function("tllm_repack_iq2xxs_q4_i8tc")?,
             i8_rep_iq2xs: m_i8.load_function("tllm_repack_iq2xs_q4_i8tc")?,
             i8_rep_iq2s: m_i8.load_function("tllm_repack_iq2s_q4_i8tc")?,
+            i8_rep_q2k: m_i8.load_function("tllm_repack_q2k_i8tc")?,
+            i8_rep_q3k: m_i8.load_function("tllm_repack_q3k_i8tc")?,
+            i8_rep_nvfp4: m_i8.load_function("tllm_repack_nvfp4_i8tc")?,
+            i8_m1: [
+                m_i8.load_function("tllm_i8_m1_q8_0")?,
+                m_i8.load_function("tllm_i8_m1_q4k")?,
+                m_i8.load_function("tllm_i8_m1_iq3s")?,
+                m_i8.load_function("tllm_i8_m1_iq3xxs")?,
+                m_i8.load_function("tllm_i8_m1_iq4xs")?,
+                m_i8.load_function("tllm_i8_m1_iq2xxs_q4")?,
+                m_i8.load_function("tllm_i8_m1_iq2q4")?,
+                m_i8.load_function("tllm_i8_m1_q2k")?,
+                m_i8.load_function("tllm_i8_m1_q3k")?,
+                m_i8.load_function("tllm_i8_m1_nvfp4")?,
+            ],
             i8_m16: [
                 m_i8.load_function("tllm_i8tc_q8_0_m16_at")?,
                 m_i8.load_function("tllm_i8tc_q4k_m16_at")?,
@@ -208,6 +354,9 @@ impl W4MarlinKernels {
                 m_i8.load_function("tllm_i8tc_iq4xs_m16_at")?,
                 m_i8.load_function("tllm_i8tc_iq2xxs_q4_m16_at")?,
                 m_i8.load_function("tllm_i8tc_iq2q4_m16_at")?,
+                m_i8.load_function("tllm_i8tc_q2k_m16_at")?,
+                m_i8.load_function("tllm_i8tc_q3k_m16_at")?,
+                m_i8.load_function("tllm_i8tc_nvfp4_m16_at")?,
             ],
             i8_m32: [
                 m_i8.load_function("tllm_i8tc_q8_0_m32_at")?,
@@ -217,6 +366,9 @@ impl W4MarlinKernels {
                 m_i8.load_function("tllm_i8tc_iq4xs_m32_at")?,
                 m_i8.load_function("tllm_i8tc_iq2xxs_q4_m32_at")?,
                 m_i8.load_function("tllm_i8tc_iq2q4_m32_at")?,
+                m_i8.load_function("tllm_i8tc_q2k_m16_at")?,
+                m_i8.load_function("tllm_i8tc_q3k_m16_at")?,
+                m_i8.load_function("tllm_i8tc_nvfp4_m32_at")?,
             ],
         }))
     }
@@ -246,7 +398,10 @@ impl W4MarlinKernels {
     pub fn supports_i8tc(ty: GgmlType, n_in: usize) -> bool {
         match ty {
             GgmlType::Q8_0 => n_in.is_multiple_of(32),
-            GgmlType::Q4K
+            GgmlType::NVFP4 => n_in.is_multiple_of(64) && std::env::var("TLLM_I8TC_NVFP4").is_ok_and(|v| v != "0"),
+            GgmlType::Q2K
+            | GgmlType::Q3K
+            | GgmlType::Q4K
             | GgmlType::IQ3S
             | GgmlType::IQ3XXS
             | GgmlType::IQ4XS
@@ -263,6 +418,9 @@ impl W4MarlinKernels {
         let (kg, sb, nb) = (n_in / 32, n_in / 256, np / 64);
         match ty {
             GgmlType::Q8_0 => kg * nb * (128 * 16 + 8 * 16),
+            GgmlType::NVFP4 => kg * nb * (64 * 16 + 8 * 16),
+            GgmlType::Q2K => kg * nb * (32 * 16 + 8 * 16) + sb * nb * (16 * 16),
+            GgmlType::Q3K => kg * nb * (32 * 16 + 32 * 8 + 8 * 16) + sb * nb * (8 * 16),
             GgmlType::Q4K => kg * nb * (64 * 16 + 8 * 16) + sb * nb * (16 * 16),
             _ => kg * nb * (64 * 16 + 8 * 8) + sb * nb * (8 * 16),
         }
@@ -312,6 +470,11 @@ impl W4MarlinKernels {
             GgmlType::IQ2S => {
                 (I8tcKind::Iq2Q4, &self.i8_rep_iq2s, kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16)
             }
+            GgmlType::Q2K => (I8tcKind::Q2K, &self.i8_rep_q2k, kg * nb * 32 * 16, kg * nb * 8 * 16, sb * nb * 16 * 16),
+            GgmlType::Q3K => {
+                (I8tcKind::Q3K, &self.i8_rep_q3k, kg * nb * 32 * 16, kg * nb * 32 * 8, (kg + sb) * nb * 8 * 16)
+            }
+            GgmlType::NVFP4 => (I8tcKind::Nvfp4, &self.i8_rep_nvfp4, kg * nb * 64 * 16, kg * nb * 8 * 16, 0),
             other => bail!("tllm_i8tc repack: unsupported {other:?}"),
         };
         let mut p0 = s.alloc_zeros::<u8>(b0)?;
@@ -332,7 +495,8 @@ impl W4MarlinKernels {
         Ok(I8tcWeight { kind, n_in, n_out, n_pad, p0, p1, p2 })
     }
 
-    /// Execute `y[m, n_out] = act_q8[m, n_in] * W^T` via `TLLM-INT8` Tensor Core (ZERO `cast_actq8_to_f16`!).
+    /// Execute `y[m, n_out] = act_q8[m, n_in] * W^T` via `TLLM-INT8` (ZERO `cast_actq8_to_f16`!).
+    /// Dispatches `m == 1` to zero-atomic, zero-`memset_zeros` `dp4a` GEMV kernels (`tllm_i8_m1_*`).
     pub fn gemm_i8tc_act(
         &self,
         s: &Arc<CudaStream>,
@@ -342,13 +506,32 @@ impl W4MarlinKernels {
         m: usize,
         split_k: usize,
     ) -> Result<()> {
+        if m == 1 && (w.n_pad / 64 >= 80 || std::env::var("TLLM_I8TC_M1_ALL").is_ok_and(|v| v != "0")) {
+            let f = &self.i8_m1[w.kind as usize];
+            let cfg = LaunchConfig {
+                grid_dim: ((w.n_pad / 64) as u32, 1, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 3 * 64 * 4,
+            };
+            let (k_i, n_i) = (w.n_in as i32, w.n_out as i32);
+            let mut lb = s.launch_builder(f);
+            lb.arg(y).arg(act_q8).arg(&w.p0).arg(&w.p1);
+            if let Some(ref p2) = w.p2 {
+                lb.arg(p2);
+            }
+            lb.arg(&k_i).arg(&n_i);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+            unsafe { lb.launch(cfg) }?;
+            return Ok(());
+        }
         let k_grps = w.n_in / 32;
         let sk = split_k.max(1);
         let kg_ps = k_grps.div_ceil(sk).div_ceil(4) * 4;
         let eff_sk = k_grps.div_ceil(kg_ps).max(1);
-        let f = if m <= 16 { &self.i8_m16[w.kind as usize] } else { &self.i8_m32[w.kind as usize] };
+        let use_m16 = m <= 16 || matches!(w.kind, I8tcKind::Q2K | I8tcKind::Q3K);
+        let f = if use_m16 { &self.i8_m16[w.kind as usize] } else { &self.i8_m32[w.kind as usize] };
         s.memset_zeros(&mut y.slice_mut(0..m * w.n_out))?;
-        let gz = m.div_ceil(if m <= 16 { 16 } else { 32 });
+        let gz = m.div_ceil(if use_m16 { 16 } else { 32 });
         let cfg = LaunchConfig {
             grid_dim: ((w.n_pad / 64) as u32, eff_sk as u32, gz as u32),
             block_dim: (128, 1, 1),

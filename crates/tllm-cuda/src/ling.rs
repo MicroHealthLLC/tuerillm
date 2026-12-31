@@ -257,6 +257,79 @@ struct Experts {
     ty: GgmlType,
 }
 
+/// Repacked `TLLM-INT8` grouped-MoE expert tensor; keeps `I8tcWeight` buffers alive behind the pointer tables.
+struct I8MoeExperts {
+    kind: crate::w4_marlin::I8tcKind,
+    #[allow(dead_code)]
+    weights: Vec<crate::w4_marlin::I8tcWeight>,
+    p0_ptrs: CudaSlice<u64>,
+    p1_ptrs: CudaSlice<u64>,
+    p2_ptrs: Option<CudaSlice<u64>>,
+}
+
+struct I8MoeLayer {
+    gate: I8MoeExperts,
+    up: I8MoeExperts,
+    down: I8MoeExperts,
+}
+
+fn i8_expert_bytes(ty: GgmlType, n_in: usize, n_out: usize, n_local: usize) -> usize {
+    if !crate::w4_marlin::W4MarlinKernels::i8tc_enabled() || !crate::w4_marlin::W4MarlinKernels::supports_i8tc(ty, n_in)
+    {
+        return 0;
+    }
+    crate::w4_marlin::W4MarlinKernels::i8tc_bytes(ty, n_in, n_out).saturating_mul(n_local)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn repack_i8_experts(
+    s: &Arc<CudaStream>,
+    w4k: &crate::w4_marlin::W4MarlinKernels,
+    dev: &CudaSlice<u8>,
+    ty: GgmlType,
+    n_in: usize,
+    n_out: usize,
+    n_exp: usize,
+    lo: usize,
+    hi: usize,
+) -> Result<Option<I8MoeExperts>> {
+    if n_exp > 512
+        || lo >= hi
+        || hi > n_exp
+        || !crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
+        || !crate::w4_marlin::W4MarlinKernels::supports_i8tc(ty, n_in)
+    {
+        return Ok(None);
+    }
+    let per = ty.bytes_for((n_in * n_out) as u64);
+    ensure!(dev.len() >= (hi - lo) * per, "repack_i8_experts: dev buffer {} < {}", dev.len(), (hi - lo) * per);
+    let mut p0_tbl = vec![0u64; n_exp];
+    let mut p1_tbl = vec![0u64; n_exp];
+    let mut p2_tbl = vec![0u64; n_exp];
+    let mut has_p2 = false;
+    let mut kind = crate::w4_marlin::I8tcKind::Q8_0;
+    let mut weights = Vec::with_capacity(hi - lo);
+    let mut tmp = s.alloc_zeros::<u8>(per + 64)?;
+    for e in lo..hi {
+        let local = e - lo;
+        s.memcpy_dtod(&dev.slice(local * per..(local + 1) * per), &mut tmp.slice_mut(0..per))?;
+        let w = w4k.repack_i8tc(s, &tmp, ty, n_in, n_out)?;
+        kind = w.kind;
+        p0_tbl[e] = w.p0.device_ptr(s).0;
+        p1_tbl[e] = w.p1.device_ptr(s).0;
+        if let Some(p2) = w.p2.as_ref() {
+            p2_tbl[e] = p2.device_ptr(s).0;
+            has_p2 = true;
+        }
+        weights.push(w);
+    }
+    s.synchronize()?;
+    let p0_ptrs = s.clone_htod(&p0_tbl)?;
+    let p1_ptrs = s.clone_htod(&p1_tbl)?;
+    let p2_ptrs = if has_p2 { Some(s.clone_htod(&p2_tbl)?) } else { None };
+    Ok(Some(I8MoeExperts { kind, weights, p0_ptrs, p1_ptrs, p2_ptrs }))
+}
+
 /// Contiguous layer ranges `(lo, hi)` per GPU, proportional to each GPU's free memory (embedding on the first stage,
 /// LM head on the last). `TLLM_LING_SPLIT=a,b,...` overrides the per-stage layer counts.
 fn split_layers(g: &Gguf, c: &LingConfig, ords: &[usize]) -> Result<Vec<(usize, usize)>> {
@@ -395,6 +468,7 @@ struct MoeW {
     gate: Experts,
     up: Experts,
     down: Experts,
+    i8: Option<I8MoeLayer>,
     sh_gate: QuantWeight,
     sh_up: QuantWeight,
     sh_down: QuantWeight,
@@ -485,6 +559,9 @@ struct Scratch {
     tiles: CudaSlice<u32>,
     ntiles: CudaSlice<u32>,
     pair_out: CudaSlice<f32>,
+    /// `TLLM-INT8` grouped-MoE scratch (`tiles` holds `uint4` per tile, `i8_up` holds `rows * top_k * n_ff_exp`)
+    i8_tiles: Option<CudaSlice<u32>>,
+    i8_up: Option<CudaSlice<f32>>,
     rope: CudaSlice<f32>,
     row_seg: CudaSlice<u32>,
     row_pos: CudaSlice<u32>,
@@ -561,6 +638,8 @@ impl Scratch {
             tiles: u(3 * (rows * c.top_k / 64 + c.n_experts + 1))?,
             ntiles: u(1)?,
             pair_out: f(rows * c.top_k * h)?,
+            i8_tiles: None,
+            i8_up: None,
             rope: f(rows * m.qk_rope)?,
             row_seg: u(rows)?,
             row_pos: u(rows)?,
@@ -607,6 +686,8 @@ pub struct LingBackend {
     k: Kernels,
     lk: LingKernels,
     canon: Option<crate::w4_marlin::CanonicalLinear>,
+    i8moe: Option<crate::w4_marlin::I8MoeKernels>,
+    i8moe_min: usize,
     layers: Vec<Layer>,
     token_embd: Option<QuantWeight>,
     out_norm: CudaSlice<f32>,
@@ -717,6 +798,14 @@ impl LingBackend {
             tracing::warn!("Ling: CanonicalLinear PTX failed to load ({e}); using legacy kernels");
             None
         });
+        let i8moe = if crate::w4_marlin::W4MarlinKernels::i8tc_enabled() && cfg.n_experts <= 512 {
+            crate::w4_marlin::I8MoeKernels::load(&ctx).unwrap_or_else(|e| {
+                tracing::warn!("Ling: I8MoeKernels PTX failed to load ({e}); using legacy MoE kernels");
+                None
+            })
+        } else {
+            None
+        };
         let g = Gguf::open(path)?;
         let c = &cfg;
         let t0 = std::time::Instant::now();
@@ -807,7 +896,7 @@ impl LingBackend {
         let max_segs: usize =
             std::env::var("TLLM_LING_MAX_SEGS").ok().and_then(|v| v.parse().ok()).unwrap_or(64).min(max_rows);
         let tstride = opts.max_context.div_ceil(BLOCK_SIZE).max(1);
-        let sc = Scratch::new(&s, c, max_rows, max_segs, tstride, c.vocab)?;
+        let mut sc = Scratch::new(&s, c, max_rows, max_segs, tstride, c.vocab)?;
         let row = c.mla.row();
         let per_block = c.n_mla_layers().max(1) * MlaPool::bytes_per_block(BLOCK_SIZE, row);
         let want_blocks = tstride * 2 + max_segs;
@@ -852,6 +941,7 @@ impl LingBackend {
                 gate: load_experts(&g, &s, &format!("{p}.ffn_gate_exps.weight"))?,
                 up: load_experts(&g, &s, &format!("{p}.ffn_up_exps.weight"))?,
                 down: load_experts(&g, &s, &format!("{p}.ffn_down_exps.weight"))?,
+                i8: None,
                 sh_gate: load_w(&g, &s, &format!("{p}.ffn_gate_shexp.weight"))?,
                 sh_up: load_w(&g, &s, &format!("{p}.ffn_up_shexp.weight"))?,
                 sh_down: load_w(&g, &s, &format!("{p}.ffn_down_shexp.weight"))?,
@@ -1002,6 +1092,106 @@ impl LingBackend {
                 );
             }
         }
+        // ---- TLLM-INT8 grouped-MoE repack (routed experts, keeps raw dev for decode fallback) ----
+        if let (Some(can), Some(_)) = (&canon, &i8moe) {
+            if crate::w4_marlin::W4MarlinKernels::i8tc_enabled() && c.n_experts <= 512 {
+                let mut extra_i8 = 0u64;
+                let mut peak_tmp = 0u64;
+                for l in &layers {
+                    if let Ffn::Moe(m) = &l.ffn {
+                        let bg = i8_expert_bytes(m.gate.ty, c.hidden, c.n_ff_exp, c.n_experts);
+                        let bu = i8_expert_bytes(m.up.ty, c.hidden, c.n_ff_exp, c.n_experts);
+                        let bd = i8_expert_bytes(m.down.ty, c.n_ff_exp, c.hidden, c.n_experts);
+                        if bg > 0 && bu > 0 && bd > 0 {
+                            extra_i8 = extra_i8
+                                .saturating_add(bg as u64)
+                                .saturating_add(bu as u64)
+                                .saturating_add(bd as u64)
+                                .saturating_add((3 * 3 * c.n_experts * 8) as u64);
+                            peak_tmp = peak_tmp
+                                .max(m.gate.ty.bytes_for((c.hidden * c.n_ff_exp) as u64) as u64 + 64)
+                                .max(m.up.ty.bytes_for((c.hidden * c.n_ff_exp) as u64) as u64 + 64)
+                                .max(m.down.ty.bytes_for((c.n_ff_exp * c.hidden) as u64) as u64 + 64);
+                        }
+                    }
+                }
+                let tiles_u32 = (c.n_experts + (max_rows * c.top_k).div_ceil(16) + 1) * 4;
+                let up_f32 = max_rows * c.top_k * c.n_ff_exp;
+                let scratch_extra = (tiles_u32 * 4 + up_f32 * 4) as u64;
+                let free = ctx.mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
+                if extra_i8 > 0
+                    && free > extra_i8.saturating_add(scratch_extra).saturating_add(peak_tmp).saturating_add(3u64 << 30)
+                {
+                    let tr = std::time::Instant::now();
+                    let mut n_rep = 0usize;
+                    for l in &mut layers {
+                        if let Ffn::Moe(m) = &mut l.ffn {
+                            if !crate::w4_marlin::W4MarlinKernels::supports_i8tc(m.gate.ty, c.hidden)
+                                || !crate::w4_marlin::W4MarlinKernels::supports_i8tc(m.up.ty, c.hidden)
+                                || !crate::w4_marlin::W4MarlinKernels::supports_i8tc(m.down.ty, c.n_ff_exp)
+                            {
+                                continue;
+                            }
+                            let g_i8 = repack_i8_experts(
+                                &s,
+                                &can.k,
+                                &m.gate.dev,
+                                m.gate.ty,
+                                c.hidden,
+                                c.n_ff_exp,
+                                c.n_experts,
+                                0,
+                                c.n_experts,
+                            )?;
+                            let u_i8 = repack_i8_experts(
+                                &s,
+                                &can.k,
+                                &m.up.dev,
+                                m.up.ty,
+                                c.hidden,
+                                c.n_ff_exp,
+                                c.n_experts,
+                                0,
+                                c.n_experts,
+                            )?;
+                            let dn_i8 = repack_i8_experts(
+                                &s,
+                                &can.k,
+                                &m.down.dev,
+                                m.down.ty,
+                                c.n_ff_exp,
+                                c.hidden,
+                                c.n_experts,
+                                0,
+                                c.n_experts,
+                            )?;
+                            if let (Some(gate), Some(up), Some(down)) = (g_i8, u_i8, dn_i8) {
+                                m.i8 = Some(I8MoeLayer { gate, up, down });
+                                n_rep += 1;
+                            }
+                        }
+                    }
+                    if n_rep > 0 {
+                        sc.i8_tiles = Some(s.alloc_zeros::<u32>(tiles_u32)?);
+                        sc.i8_up = Some(s.alloc_zeros::<f32>(up_f32)?);
+                        tracing::info!(
+                            layers = n_rep,
+                            extra_mib = format_args!("{:.1}", extra_i8 as f64 / (1u64 << 20) as f64),
+                            ms = format_args!("{:.1}", tr.elapsed().as_secs_f64() * 1e3),
+                            "Ling: TLLM-INT8 grouped MoE expert repack complete"
+                        );
+                    }
+                } else if extra_i8 > 0 {
+                    tracing::info!(
+                        free_mib = free >> 20,
+                        need_mib =
+                            extra_i8.saturating_add(scratch_extra).saturating_add(peak_tmp).saturating_add(3u64 << 30)
+                                >> 20,
+                        "Ling: skipping TLLM-INT8 grouped MoE repack (insufficient VRAM headroom)"
+                    );
+                }
+            }
+        }
         s.synchronize()?;
         tracing::info!("Ling: {n_res} MoE layers resident in VRAM ({:.1}s total)", t0.elapsed().as_secs_f32());
         Ok(Self {
@@ -1011,6 +1201,8 @@ impl LingBackend {
             k,
             lk,
             canon,
+            i8moe,
+            i8moe_min: std::env::var("TLLM_LING_I8MOE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16),
             layers,
             token_embd,
             out_norm,
@@ -1175,6 +1367,17 @@ impl LingBackend {
         let mut lb = self.s.launch_builder(&self.lk.swiglu);
         lb.arg(out).arg(gate).arg(up).arg(&n32).arg(&limit);
         // SAFETY: buffers hold `n` floats.
+        unsafe { lb.launch(cfg1((n32.div_ceil(256), 1), 256)) }?;
+        Ok(())
+    }
+
+    fn swiglu_inplace(&self, out_gate: &mut CudaSlice<f32>, up: &CudaSlice<f32>, n: usize, limit: f32) -> Result<()> {
+        let g_ptr = out_gate.device_ptr(&self.s).0;
+        let n32 = n as u32;
+        let mut lb = self.s.launch_builder(&self.lk.swiglu);
+        lb.arg(out_gate).arg(&g_ptr).arg(up).arg(&n32).arg(&limit);
+        // SAFETY: `ling_swiglu_f32` is strictly elementwise, so aliasing `out` and `gate` is race-free;
+        // buffers hold >= `n` floats.
         unsafe { lb.launch(cfg1((n32.div_ceil(256), 1), 256)) }?;
         Ok(())
     }
@@ -1383,7 +1586,92 @@ impl LingBackend {
                     unsafe { lb.launch(cfg1((rows as u32, 1), 32)) }?;
                 }
                 self.mark("route");
-                if self.skipped("moe") {
+                let i8_ran =
+                    if !self.skipped("moe") && !self.skipped("i8moe") && rows >= self.i8moe_min && c.n_experts <= 512 {
+                        if let (Some(i8m), Some(i8l), Some(i8_tiles), Some(i8_up)) =
+                            (self.i8moe.as_ref(), w.i8.as_ref(), sc.i8_tiles.as_mut(), sc.i8_up.as_mut())
+                        {
+                            let n_pairs = rows * c.top_k;
+                            if rows > 1 || self.prof || !self.skip.borrow().is_empty() {
+                                self.quant(&mut sc.a_xn, &sc.xn, rows * c.hidden)?;
+                            }
+                            let max_tiles = i8m.sort_pairs(
+                                &self.s,
+                                &mut sc.order,
+                                i8_tiles,
+                                &mut sc.ntiles,
+                                &sc.ids,
+                                c.n_experts,
+                                n_pairs,
+                            )?;
+                            i8m.launch_grouped(
+                                &self.s,
+                                i8l.gate.kind,
+                                &mut sc.mid,
+                                &sc.a_xn,
+                                i8_tiles,
+                                &sc.ntiles,
+                                &sc.order,
+                                &i8l.gate.p0_ptrs,
+                                &i8l.gate.p1_ptrs,
+                                i8l.gate.p2_ptrs.as_ref(),
+                                None,
+                                c.hidden,
+                                c.n_ff_exp,
+                                c.top_k,
+                                max_tiles,
+                                false,
+                                false,
+                            )?;
+                            i8m.launch_grouped(
+                                &self.s,
+                                i8l.up.kind,
+                                i8_up,
+                                &sc.a_xn,
+                                i8_tiles,
+                                &sc.ntiles,
+                                &sc.order,
+                                &i8l.up.p0_ptrs,
+                                &i8l.up.p1_ptrs,
+                                i8l.up.p2_ptrs.as_ref(),
+                                None,
+                                c.hidden,
+                                c.n_ff_exp,
+                                c.top_k,
+                                max_tiles,
+                                false,
+                                false,
+                            )?;
+                            self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * c.n_ff_exp, layer.clamp_exp)?;
+                            self.quant(&mut sc.a_mid, &sc.mid, n_pairs * c.n_ff_exp)?;
+                            self.s.memset_zeros(&mut sc.ffn_out.slice_mut(0..rows * c.hidden))?;
+                            i8m.launch_grouped(
+                                &self.s,
+                                i8l.down.kind,
+                                &mut sc.ffn_out,
+                                &sc.a_mid,
+                                i8_tiles,
+                                &sc.ntiles,
+                                &sc.order,
+                                &i8l.down.p0_ptrs,
+                                &i8l.down.p1_ptrs,
+                                i8l.down.p2_ptrs.as_ref(),
+                                Some(&sc.wts),
+                                c.n_ff_exp,
+                                c.hidden,
+                                c.top_k,
+                                max_tiles,
+                                true,
+                                true,
+                            )?;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                if self.skipped("moe") || i8_ran {
                 } else if rows >= self.grouped_min
                     && self.lk.moe_gemm.is_some()
                     && c.hidden.is_multiple_of(64)
