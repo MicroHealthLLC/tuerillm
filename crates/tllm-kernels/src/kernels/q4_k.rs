@@ -1813,3 +1813,104 @@ pub unsafe extern "ptx-kernel" fn q4_gdn_scan2_f32(
         *(p as *mut [f32; 4]) = s[r];
     });
 }
+
+/// [`q4_gdn_scan2_f32`] with a selectable key-head mapping (see `blocked`) and the Qwen3.5 `silu(z)` output gate
+/// (Qwen4 uses `sigmoid(z)`), for the Qwen3.5 / 3.6 / Next family.
+/// Gated delta rule for a chunk of `rows` tokens fused with the per-head RMS norm, `sigmoid(z)` gate and `ActQ8`
+/// quantization of its output. One block (16 warps) per value head; warp `w` owns the state rows `8 w .. 8 w + 8`,
+/// lane `l` the key columns `4 l .. 4 l + 4` of each (state row = `[128 (k)]` contiguous). Output rows `[rows, nv *
+/// 128]`. Launch: grid `(nv)`, block 512.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q35_gdn_scan_f32(
+    out: *mut f32,
+    oa: *mut u8,
+    qkv: *const f32,
+    ba: *const f32,
+    a_neg: *const f32,
+    dt: *const f32,
+    state: *mut f32,
+    z: *const f32,
+    zw: *const f32,
+    rows: u32,
+    nk: u32,
+    nv: u32,
+    qkv_stride: u32,
+    ba_stride: u32,
+    z_stride: u32,
+    z_off: u32,
+    eps: f32,
+    blocked: u32,
+) {
+    let sm = smem_f32();
+    let red = sm;
+    let qn = sm.add(32);
+    let kn = sm.add(160);
+    let ys = sm.add(288);
+    let hv = _block_idx_x() as usize;
+    let t = _thread_idx_x() as usize;
+    let lane = (t & 31) as u32;
+    let warp = t >> 5;
+    // Qwen3.5 / 3.6 GGUFs store the value heads tiled (`hv % nk`, llama.cpp broadcast), Qwen3-Next interleaved
+    // (`hv / (nv / nk)`, llama.cpp `repeat interleave`): `blocked != 0` selects the latter.
+    let kh = if blocked != 0 { hv / (nv / nk) as usize } else { hv % nk as usize };
+    let key_off = nk as usize * 128;
+    let val_off = 2 * key_off;
+    let mut s = [[0.0f32; 4]; 8];
+    un!(r < 8 => {
+        let p = state.add((hv * 128 + warp * 8 + r) * 128 + lane as usize * 4);
+        s[r] = *(p as *const [f32; 4]);
+    });
+    let mut tk = 0usize;
+    while tk < rows as usize {
+        let base = qkv.add(tk * qkv_stride as usize);
+        let qv = if t < 128 { *base.add(kh * 128 + t) } else { 0.0 };
+        let kv_ = if t < 128 { *base.add(key_off + kh * 128 + t) } else { 0.0 };
+        let sq = block_sum(qv * qv, red);
+        let sk = block_sum(kv_ * kv_, red);
+        let qs = inv_sqrt(sq + 1e-6) * inv_sqrt(128.0);
+        let ks = inv_sqrt(sk + 1e-6);
+        if t < 128 {
+            *qn.add(t) = qv * qs;
+            *kn.add(t) = kv_ * ks;
+        }
+        _syncthreads();
+        let bap = ba.add(tk * ba_stride as usize);
+        let beta = math::sigmoid_one(*bap.add(hv));
+        let g = *a_neg.add(hv) * math::softplus_one(*bap.add(nv as usize + hv) + *dt.add(hv));
+        let decay = math::expf(g);
+        let q4 = *(qn.add(lane as usize * 4) as *const [f32; 4]);
+        let k4 = *(kn.add(lane as usize * 4) as *const [f32; 4]);
+        un!(r < 8 => {
+            let vi = warp * 8 + r;
+            let kvd = warp_sum(s[r][0] * k4[0] + s[r][1] * k4[1] + s[r][2] * k4[2] + s[r][3] * k4[3]);
+            let delta = (*base.add(val_off + hv * 128 + vi) - decay * kvd) * beta;
+            let mut o = 0.0f32;
+            let mut j = 0;
+            while j < 4 {
+                s[r][j] = decay * s[r][j] + delta * k4[j];
+                o += s[r][j] * q4[j];
+                j += 1;
+            }
+            let o = warp_sum(o);
+            if lane == 0 {
+                *ys.add(vi) = o;
+            }
+        });
+        _syncthreads();
+        let yv = if t < 128 { *ys.add(t) } else { 0.0 };
+        let ss = block_sum(yv * yv, red);
+        if t < 128 {
+            let inv = inv_sqrt(ss / 128.0 + eps);
+            let zz = *z.add(tk * z_stride as usize + z_off as usize + hv * 128 + t);
+            let o = yv * inv * *zw.add(t) * math::silu_one(zz);
+            *out.add((tk * nv as usize + hv) * 128 + t) = o;
+            quant_warp(oa.add(((tk * nv as usize + hv) * 4 + warp) * 40), o, lane);
+        }
+        _syncthreads();
+        tk += 1;
+    }
+    un!(r < 8 => {
+        let p = state.add((hv * 128 + warp * 8 + r) * 128 + lane as usize * 4);
+        *(p as *mut [f32; 4]) = s[r];
+    });
+}

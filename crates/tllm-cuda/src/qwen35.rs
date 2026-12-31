@@ -1,0 +1,1443 @@
+//! Qwen3.5 / 3.6 / Next family (`qwen35moe`, `qwen3next`; Ornith-1.5 is a `qwen35moe` finetune) CUDA backend.
+//!
+//! Gated-DeltaNet : gated full-attention hybrid (3 : 1), every layer a softmax-routed top-k MoE with one gated shared
+//! expert, a plain residual stream and RMS pre-norms. It is the Qwen4 backend (`qwen4.rs`) without hyper-connections,
+//! PLE and the QSA indexer, so the kernels are shared (`q4_*`; the single-stream `hc = 1` forms of the hyper-connection
+//! norm / combine kernels are exactly "RMS norm + `ActQ8` quantize" and "residual add") plus one new kernel,
+//! `q35_gdn_scan_f32`, with a selectable value-head -> key-head mapping.
+//!
+//! Reference: llama.cpp `qwen35moe.cpp` / `qwen3next.cpp` and the desktop CPU path (`tllm-wgpu/src/cpu.rs`,
+//! `run_delta_net`). Per-sequence state is a contiguous f16 KV cache per attention layer plus the DeltaNet matrix state
+//! and conv history per linear layer; it cannot be rebuilt from a prefix-cache hit, so prefix caching is off.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::{bail, ensure, Context, Result};
+use cudarc::driver::{
+    sys, CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
+};
+use cudarc::nvrtc::Ptx;
+use tllm_core::device_sample::{DeviceSampling, SampleCandidates};
+use tllm_core::engine::{Backend, BackendInfo, ForwardItem, StepLogits, StepOutput};
+use tllm_core::gpu::ComputeCap;
+use tllm_core::kv::SeqId;
+use tllm_core::ops;
+use tllm_gguf::{GgmlType, Gguf, Value};
+
+use crate::ptx::{parse_sample_row, Kernels, KERNELS_PTX, SAMPLE_OUT_STRIDE};
+use crate::quant::{load_f32_vec, IsqMode, QuantWeight};
+
+// ---------------------------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct Q35Config {
+    pub hidden: usize,
+    pub n_layers: usize,
+    pub vocab: usize,
+    pub eps: f32,
+    pub n_heads: usize,
+    pub n_kv: usize,
+    pub head_dim: usize,
+    pub rot: usize,
+    pub rope_theta: f64,
+    pub n_experts: usize,
+    pub top_k: usize,
+    pub n_ff_exp: usize,
+    pub n_ff_shared: usize,
+    pub gdn_k_heads: usize,
+    pub gdn_v_heads: usize,
+    pub gdn_dim: usize,
+    pub conv_k: usize,
+    /// Per layer: true = Gated-DeltaNet, false = gated full attention.
+    pub recurrent: Vec<bool>,
+    /// Value heads are stored interleaved per key head (`hv / (nv / nk)`, Qwen3-Next) instead of tiled (`hv % nk`).
+    pub blocked_heads: bool,
+    /// The GGUF fuses `ssm_beta` / `ssm_alpha` into one per-key-head `ssm_ba` tensor (Qwen3-Next).
+    pub fused_ba: bool,
+    pub max_context: usize,
+}
+
+/// Layers `i` with `(i + 1) % interval == 0` are full attention, the rest Gated DeltaNet.
+pub fn recurrent_layers(n_layers: usize, interval: usize) -> Vec<bool> {
+    (0..n_layers).map(|i| !(i + 1).is_multiple_of(interval.max(1))).collect()
+}
+
+impl Q35Config {
+    pub fn from_gguf(g: &Gguf) -> Result<Self> {
+        let arch = g.architecture().unwrap_or("");
+        ensure!(matches!(arch, "qwen35moe" | "qwen3next"), "not a Qwen3.5-family MoE GGUF (architecture {arch:?})");
+        let u = |k: &str| g.arch_key(k).and_then(Value::as_u64);
+        let need = |k: &str| u(k).with_context(|| format!("missing {arch}.{k}"));
+        let block_count = need("block_count")? as usize;
+        let nextn = u("nextn_predict_layers").unwrap_or(0) as usize;
+        let n_layers = block_count - nextn;
+        let interval = u("full_attention_interval").unwrap_or(4) as usize;
+        let n_kv = match g.arch_key("attention.head_count_kv") {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).find(|&x| x > 0).unwrap_or(0),
+            Some(v) => v.as_u64().unwrap_or(0),
+            None => 0,
+        } as usize;
+        let n_ff_shared = match u("expert_shared_feed_forward_length") {
+            Some(v) => v as usize,
+            None => g.tensor("blk.0.ffn_up_shexp.weight").map(|t| t.dims[1] as usize).context("no shared expert")?,
+        };
+        let cfg = Self {
+            hidden: need("embedding_length")? as usize,
+            n_layers,
+            vocab: g.tensor("token_embd.weight").map(|t| t.dims[1] as usize).context("no token_embd")?,
+            eps: g.arch_key("attention.layer_norm_rms_epsilon").and_then(Value::as_f64).unwrap_or(1e-6) as f32,
+            n_heads: need("attention.head_count")? as usize,
+            n_kv,
+            head_dim: need("attention.key_length")? as usize,
+            rot: need("rope.dimension_count")? as usize,
+            rope_theta: g.arch_key("rope.freq_base").and_then(Value::as_f64).unwrap_or(1e7),
+            n_experts: need("expert_count")? as usize,
+            top_k: need("expert_used_count")? as usize,
+            n_ff_exp: need("expert_feed_forward_length")? as usize,
+            n_ff_shared,
+            gdn_k_heads: need("ssm.group_count")? as usize,
+            gdn_v_heads: need("ssm.time_step_rank")? as usize,
+            gdn_dim: need("ssm.state_size")? as usize,
+            conv_k: need("ssm.conv_kernel")? as usize,
+            recurrent: recurrent_layers(n_layers, interval),
+            // `TLLM_Q35_BLOCKED=0|1` overrides the head mapping (checkpoint bring-up).
+            blocked_heads: match std::env::var("TLLM_Q35_BLOCKED").ok().as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                _ => arch == "qwen3next",
+            },
+            fused_ba: g.has_tensor("blk.0.ssm_ba.weight"),
+            max_context: u("context_length").unwrap_or(262144) as usize,
+        };
+        ensure!(cfg.head_dim == 256 && cfg.gdn_dim == 128, "unsupported Qwen3.5 head dims");
+        ensure!(cfg.n_kv > 0 && cfg.n_heads.is_multiple_of(cfg.n_kv), "bad attention head counts");
+        ensure!(cfg.top_k <= 16 && cfg.n_experts <= 256, "unsupported routing dims ({} experts)", cfg.n_experts);
+        ensure!(
+            cfg.top_k.is_multiple_of(2)
+                && cfg.n_ff_exp.is_multiple_of(32)
+                && cfg.n_ff_shared.is_multiple_of(32)
+                && cfg.hidden.is_multiple_of(256)
+                && cfg.n_experts.is_multiple_of(4),
+            "unsupported Qwen3.5 MoE dims"
+        );
+        ensure!(cfg.gdn_v_heads.is_multiple_of(cfg.gdn_k_heads), "value heads must be a multiple of key heads");
+        ensure!(g.has_tensor("blk.0.ffn_gate_inp.weight"), "dense-FFN Qwen3.5 checkpoints are not supported yet");
+        Ok(cfg)
+    }
+
+    fn conv_dim(&self) -> usize {
+        2 * self.gdn_k_heads * self.gdn_dim + self.gdn_v_heads * self.gdn_dim
+    }
+    fn value_dim(&self) -> usize {
+        self.gdn_v_heads * self.gdn_dim
+    }
+    fn kv_row(&self) -> usize {
+        self.n_kv * self.head_dim
+    }
+    fn n_attn_layers(&self) -> usize {
+        self.recurrent.iter().filter(|r| !**r).count()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Kernels
+// ---------------------------------------------------------------------------------------------
+
+struct Q35Kernels {
+    norm: CudaFunction,
+    embed: CudaFunction,
+    combine: CudaFunction,
+    combine2: CudaFunction,
+    gdn_conv: CudaFunction,
+    gdn_conv_state: CudaFunction,
+    gdn_scan: CudaFunction,
+    route: CudaFunction,
+    router: CudaFunction,
+    moe_upq: CudaFunction,
+    moe_down_q: CudaFunction,
+    sh_gu: CudaFunction,
+    gemv_q8: CudaFunction,
+    silu_mul: CudaFunction,
+    attn_prep: CudaFunction,
+    attn: CudaFunction,
+}
+
+impl Q35Kernels {
+    fn load(s: &Arc<CudaStream>) -> Result<Self> {
+        // `TLLM_Q35_PTX=<file>` loads the kernels from a freshly built PTX (kernel development).
+        let src = match std::env::var("TLLM_Q35_PTX") {
+            Ok(p) => std::fs::read_to_string(&p).with_context(|| format!("TLLM_Q35_PTX {p}"))?,
+            Err(_) => KERNELS_PTX.to_string(),
+        };
+        let module = s.context().load_module(Ptx::from_src(src)).context("JIT-load Qwen3.5 PTX")?;
+        let f = |n: &str| {
+            module.load_function(n).with_context(|| {
+                format!(
+                    "kernel `{n}` missing from the embedded PTX: regenerate it with `crates/tllm-kernels/build-ptx.sh`"
+                )
+            })
+        };
+        Ok(Self {
+            norm: f("q4_hc_norm_f32")?,
+            embed: f("q4_embed_rep_f32")?,
+            combine: f("q4_hc_combine_f32")?,
+            combine2: f("q4_hc_combine2_f32")?,
+            gdn_conv: f("q4_gdn_conv_f32")?,
+            gdn_conv_state: f("q4_gdn_conv_state_f32")?,
+            gdn_scan: f("q35_gdn_scan_f32")?,
+            route: f("q4_route_f32")?,
+            router: f("q4_router_f32")?,
+            moe_upq: f("q4_moe_upq_f32")?,
+            moe_down_q: f("q4_moe_down_q_f32")?,
+            sh_gu: f("q4_sh_gu_f32")?,
+            gemv_q8: f("q4_gemv_q8_0_f32")?,
+            silu_mul: f("q4_silu_mul_f32")?,
+            attn_prep: f("q4_attn_prep_f32")?,
+            attn: f("q4_attn_f32")?,
+        })
+    }
+}
+
+fn cfg1(grid: (u32, u32), block: u32) -> LaunchConfig {
+    LaunchConfig { grid_dim: (grid.0, grid.1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0 }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Weights
+// ---------------------------------------------------------------------------------------------
+
+/// `[n_exp]` expert matrices of one GGUF `[n_exp, n_out, n_in]` tensor, one allocation per expert + pointer table.
+struct Experts {
+    /// owns the per-expert device allocations `ptrs` points into
+    #[allow(dead_code)]
+    w: Vec<QuantWeight>,
+    ptrs: CudaSlice<u64>,
+    ty: GgmlType,
+}
+
+fn upload_native(raw: &[u8], ty: GgmlType, n_in: usize, n_out: usize, s: &Arc<CudaStream>) -> Result<QuantWeight> {
+    if ty.has_gpu_kernel() {
+        return QuantWeight::from_raw_slice(ty, raw, n_in, n_out, s, IsqMode::None);
+    }
+    // Types the dense GEMM has no kernel for: keep the bytes, only the expert kernels read them (generic dequant).
+    let mut padded = raw.to_vec();
+    padded.extend_from_slice(&[0u8; 64]);
+    Ok(QuantWeight { bytes: s.clone_htod(&padded)?, ty, n_in, n_out })
+}
+
+fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<Experts> {
+    let t = g.tensor(name)?;
+    ensure!(t.dims.len() == 3, "{name}: expected a 3-D expert tensor, got {:?}", t.dims);
+    let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
+    let per = t.ty.bytes_for((n_in * n_out) as u64);
+    let raw = g.tensor_bytes(t)?;
+    ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
+    let w = (0..n_exp)
+        .map(|e| upload_native(&raw[e * per..(e + 1) * per], t.ty, n_in, n_out, s))
+        .collect::<Result<Vec<_>>>()
+        .with_context(|| format!("uploading experts {name} ({:?})", t.ty))?;
+    let host: Vec<u64> = w.iter().map(|q| q.bytes.device_ptr(s).0).collect();
+    Ok(Experts { ptrs: s.clone_htod(&host)?, w, ty: t.ty })
+}
+
+fn load_w(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<QuantWeight> {
+    let t = g.tensor(name).with_context(|| format!("tensor {name}"))?;
+    ensure!(t.dims.len() == 2 || t.dims[2..].iter().all(|&d| d == 1), "{name}: expected 2-D, got {:?}", t.dims);
+    let (n_in, n_out) = (t.dims[0] as usize, t.dims.get(1).copied().unwrap_or(1) as usize);
+    upload_native(g.tensor_bytes(t)?, t.ty, n_in, n_out, s).with_context(|| format!("uploading {name} ({:?})", t.ty))
+}
+
+/// Any tensor as host f32 (BF16 / F16 / F32 / quantized).
+fn host_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let t = g.tensor(name).with_context(|| format!("tensor {name}"))?;
+    let n = t.n_elements() as usize;
+    let row = t.dims[0] as usize;
+    let rb = t.ty.bytes_for(row as u64);
+    let raw = g.tensor_bytes(t)?;
+    let mut out = vec![0.0f32; n];
+    for r in 0..n / row {
+        ops::dequant_gguf_row(t.ty, &raw[r * rb..(r + 1) * rb], &mut out[r * row..(r + 1) * row])?;
+    }
+    Ok(out)
+}
+
+fn load_vec(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<CudaSlice<f32>> {
+    let t = g.tensor(name).with_context(|| format!("tensor {name}"))?;
+    if t.ty == GgmlType::F32 {
+        return Ok(load_f32_vec(g, s, name)?.0);
+    }
+    Ok(s.clone_htod(&host_f32(g, name)?)?)
+}
+
+/// Host `[2 * nv, n_in]` f32 matrix: the `nv` beta rows then the `nv` alpha rows, both in value-head order. Qwen3.5
+/// ships separate `ssm_beta` / `ssm_alpha`; Qwen3-Next one `ssm_ba` laid out per key head as `[beta(g) | alpha(g)]`
+/// with `g = nv / nk` (llama.cpp `qwen3next.cpp`).
+fn gather_ba(g: &Gguf, p: &str, cfg: &Q35Config) -> Result<(Vec<f32>, usize)> {
+    let nv = cfg.gdn_v_heads;
+    if cfg.fused_ba {
+        let name = format!("{p}.ssm_ba.weight");
+        let m = host_f32(g, &name)?;
+        let n_in = g.tensor(&name)?.dims[0] as usize;
+        ensure!(m.len() == 2 * nv * n_in, "{name}: unexpected size");
+        let (nk, grp) = (cfg.gdn_k_heads, nv / cfg.gdn_k_heads);
+        let mut out = vec![0.0f32; m.len()];
+        for kh in 0..nk {
+            for j in 0..grp {
+                let b = (kh * 2 * grp + j) * n_in;
+                let a = (kh * 2 * grp + grp + j) * n_in;
+                let v = kh * grp + j;
+                out[v * n_in..(v + 1) * n_in].copy_from_slice(&m[b..b + n_in]);
+                out[(nv + v) * n_in..(nv + v + 1) * n_in].copy_from_slice(&m[a..a + n_in]);
+            }
+        }
+        Ok((out, n_in))
+    } else {
+        let beta = host_f32(g, &format!("{p}.ssm_beta.weight"))?;
+        let alpha = host_f32(g, &format!("{p}.ssm_alpha.weight"))?;
+        let n_in = g.tensor(&format!("{p}.ssm_beta.weight"))?.dims[0] as usize;
+        ensure!(beta.len() == nv * n_in && alpha.len() == nv * n_in, "{p}: ssm_beta / ssm_alpha size mismatch");
+        let mut out = beta;
+        out.extend_from_slice(&alpha);
+        Ok((out, n_in))
+    }
+}
+
+struct GdnW {
+    qkv: QuantWeight,
+    z: QuantWeight,
+    /// `[beta | alpha]` as one f32 matrix `[2 * nv, hidden]`
+    ba: QuantWeight,
+    conv: CudaSlice<f32>,
+    a_neg: CudaSlice<f32>,
+    dt: CudaSlice<f32>,
+    norm: CudaSlice<f32>,
+    out: QuantWeight,
+}
+
+struct AttnW {
+    q: QuantWeight,
+    k: QuantWeight,
+    v: QuantWeight,
+    o: QuantWeight,
+    q_norm: CudaSlice<f32>,
+    k_norm: CudaSlice<f32>,
+}
+
+struct MoeW {
+    router: QuantWeight,
+    gate: Experts,
+    up: Experts,
+    down: Experts,
+    sh_gate: QuantWeight,
+    sh_up: QuantWeight,
+    sh_down: QuantWeight,
+    sh_gate_inp: CudaSlice<f32>,
+}
+
+enum Mixer {
+    Gdn(Box<GdnW>),
+    Attn(Box<AttnW>),
+}
+
+struct Layer {
+    attn_norm: CudaSlice<f32>,
+    ffn_norm: CudaSlice<f32>,
+    mixer: Mixer,
+    moe: MoeW,
+}
+
+fn load_layer(g: &Gguf, s: &Arc<CudaStream>, cfg: &Q35Config, i: usize) -> Result<Layer> {
+    let p = format!("blk.{i}");
+    let w = |n: &str| load_w(g, s, &format!("{p}.{n}"));
+    let v = |n: &str| load_vec(g, s, &format!("{p}.{n}"));
+    let mixer = if cfg.recurrent[i] {
+        let (ba, n_in) = gather_ba(g, &p, cfg)?;
+        let bytes: Vec<u8> = ba.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let dt = if g.has_tensor(&format!("{p}.ssm_dt.bias")) {
+            v("ssm_dt.bias")?
+        } else {
+            s.clone_htod(&vec![0.0f32; cfg.gdn_v_heads])?
+        };
+        Mixer::Gdn(Box::new(GdnW {
+            qkv: w("attn_qkv.weight")?,
+            z: w("attn_gate.weight")?,
+            ba: QuantWeight::from_raw_slice(GgmlType::F32, &bytes, n_in, 2 * cfg.gdn_v_heads, s, IsqMode::None)?,
+            conv: v("ssm_conv1d.weight")?,
+            a_neg: v("ssm_a")?,
+            dt,
+            norm: v("ssm_norm.weight")?,
+            out: w("ssm_out.weight")?,
+        }))
+    } else {
+        Mixer::Attn(Box::new(AttnW {
+            q: w("attn_q.weight")?,
+            k: w("attn_k.weight")?,
+            v: w("attn_v.weight")?,
+            o: w("attn_output.weight")?,
+            q_norm: v("attn_q_norm.weight")?,
+            k_norm: v("attn_k_norm.weight")?,
+        }))
+    };
+    let moe = MoeW {
+        router: w("ffn_gate_inp.weight")?,
+        gate: load_experts(g, s, &format!("{p}.ffn_gate_exps.weight"))?,
+        up: load_experts(g, s, &format!("{p}.ffn_up_exps.weight"))?,
+        down: load_experts(g, s, &format!("{p}.ffn_down_exps.weight"))?,
+        sh_gate: w("ffn_gate_shexp.weight")?,
+        sh_up: w("ffn_up_shexp.weight")?,
+        sh_down: w("ffn_down_shexp.weight")?,
+        sh_gate_inp: v("ffn_gate_inp_shexp.weight")?,
+    };
+    Ok(Layer { attn_norm: v("attn_norm.weight")?, ffn_norm: v("post_attention_norm.weight")?, mixer, moe })
+}
+
+// ---------------------------------------------------------------------------------------------
+// State and scratch
+// ---------------------------------------------------------------------------------------------
+
+struct GdnState {
+    s: CudaSlice<f32>,
+    conv: CudaSlice<f32>,
+}
+
+struct KvLayer {
+    k: CudaSlice<u16>,
+    v: CudaSlice<u16>,
+}
+
+struct SeqState {
+    len: usize,
+    gdn: Vec<GdnState>,
+    kv: Vec<KvLayer>,
+    cap: usize,
+}
+
+struct Scratch {
+    res: CudaSlice<f32>,
+    xn: CudaSlice<f32>,
+    blk: CudaSlice<f32>,
+    qkv: CudaSlice<f32>,
+    z: CudaSlice<f32>,
+    ba: CudaSlice<f32>,
+    conv_out: CudaSlice<f32>,
+    yn: CudaSlice<f32>,
+    qfull: CudaSlice<f32>,
+    kproj: CudaSlice<f32>,
+    vproj: CudaSlice<f32>,
+    qout: CudaSlice<f32>,
+    aout: CudaSlice<f32>,
+    logits_r: CudaSlice<f32>,
+    ids: CudaSlice<u32>,
+    wts: CudaSlice<f32>,
+    mid: CudaSlice<f32>,
+    shg: CudaSlice<f32>,
+    shu: CudaSlice<f32>,
+    shm: CudaSlice<f32>,
+    shout: CudaSlice<f32>,
+    sgl: CudaSlice<f32>,
+    ones: CudaSlice<f32>,
+    cs: CudaSlice<f32>,
+    logits: CudaSlice<f32>,
+    dpos: CudaSlice<u32>,
+    emb_in: CudaSlice<f32>,
+    arg_out: CudaSlice<u32>,
+    samp_out: CudaSlice<f32>,
+    samp_inv_t: CudaSlice<f32>,
+    samp_seed: CudaSlice<u64>,
+    // `ActQ8` int8 activations (40 bytes per 32 floats) feeding the dp4a GEMVs
+    a_xn: CudaSlice<u8>,
+    a_v: CudaSlice<u8>,
+    a_shm: CudaSlice<u8>,
+    a_mid: CudaSlice<u8>,
+    /// router last-block counters (one per row, zero between launches)
+    counter: CudaSlice<u32>,
+}
+
+impl Scratch {
+    fn new(s: &Arc<CudaStream>, cfg: &Q35Config, rows: usize) -> Result<Self> {
+        let f = |n: usize| -> Result<CudaSlice<f32>> { Ok(s.alloc_zeros::<f32>(n.max(1))?) };
+        let act = |n: usize| -> Result<CudaSlice<u8>> { Ok(s.alloc_zeros::<u8>((n / 32).max(1) * 40)?) };
+        let d = cfg.hidden;
+        let nh_hd = cfg.n_heads * cfg.head_dim;
+        Ok(Self {
+            res: f(rows * d)?,
+            xn: f(rows * d)?,
+            blk: f(rows * d)?,
+            qkv: f(rows * cfg.conv_dim())?,
+            z: f(rows * cfg.value_dim())?,
+            ba: f(rows * 2 * cfg.gdn_v_heads)?,
+            conv_out: f(rows * cfg.conv_dim())?,
+            yn: f(rows * cfg.value_dim())?,
+            qfull: f(rows * 2 * nh_hd)?,
+            kproj: f(rows * cfg.kv_row())?,
+            vproj: f(rows * cfg.kv_row())?,
+            qout: f(rows * nh_hd)?,
+            aout: f(rows * nh_hd)?,
+            logits_r: f(rows * cfg.n_experts)?,
+            ids: s.alloc_zeros::<u32>(rows * cfg.top_k)?,
+            wts: f(rows * cfg.top_k)?,
+            mid: f(rows * cfg.top_k * cfg.n_ff_exp)?,
+            shg: f(rows * cfg.n_ff_shared)?,
+            shu: f(rows * cfg.n_ff_shared)?,
+            shm: f(rows * cfg.n_ff_shared)?,
+            shout: f(rows * d)?,
+            sgl: f(rows)?,
+            ones: s.clone_htod(&vec![1.0f32; rows.max(1)])?,
+            cs: f(rows * cfg.rot)?,
+            logits: f(cfg.vocab)?,
+            dpos: s.alloc_zeros::<u32>(1)?,
+            emb_in: f(rows * d)?,
+            arg_out: s.alloc_zeros::<u32>(1)?,
+            samp_out: f(SAMPLE_OUT_STRIDE)?,
+            samp_inv_t: f(1)?,
+            samp_seed: s.alloc_zeros::<u64>(1)?,
+            a_xn: act(rows * d)?,
+            a_v: act(rows * cfg.value_dim().max(nh_hd))?,
+            a_shm: act(rows * cfg.n_ff_shared)?,
+            a_mid: act(rows * cfg.top_k * cfg.n_ff_exp)?,
+            counter: s.alloc_zeros::<u32>(rows.max(1))?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Backend
+// ---------------------------------------------------------------------------------------------
+
+pub struct Q35LoadOpts {
+    pub ordinal: usize,
+    pub cc: ComputeCap,
+    pub kv_bytes_budget: u64,
+    pub kv_cache_dtype: String,
+    pub kv_block_size: usize,
+    pub max_context: usize,
+    pub max_rows: usize,
+}
+
+pub struct Qwen35Backend {
+    cfg: Q35Config,
+    /// keeps the CUDA context alive for the buffers below
+    #[allow(dead_code)]
+    ctx: Arc<CudaContext>,
+    s: Arc<CudaStream>,
+    /// second stream (forked inside decode graphs: shared expert ‖ routed experts)
+    s2: Arc<CudaStream>,
+    k: Kernels,
+    qk: Q35Kernels,
+    layers: Vec<Layer>,
+    out_norm: CudaSlice<f32>,
+    lm_head: QuantWeight,
+    gguf: Arc<Gguf>,
+    seqs: HashMap<SeqId, SeqState>,
+    sc: std::cell::RefCell<Option<Scratch>>,
+    max_context: usize,
+    max_rows: usize,
+    prof: Option<std::cell::RefCell<Prof>>,
+    /// decode CUDA graphs keyed by `(seq, kv capacity)`
+    graphs: std::cell::RefCell<HashMap<(SeqId, usize), SendGraph>>,
+    capturing: std::cell::Cell<bool>,
+    graphs_broken: std::cell::Cell<bool>,
+    skip: Vec<String>,
+}
+
+struct SendGraph(CudaGraph);
+// SAFETY: a graph exec is only launched from the one thread that owns the backend at a time.
+unsafe impl Send for SendGraph {}
+
+/// `TLLM_Q35_PROF=1`: sync-after-every-stage wall-clock profile of the single-token decode step.
+#[derive(Default)]
+struct Prof {
+    last: Option<std::time::Instant>,
+    acc: Vec<(&'static str, f64, u32)>,
+}
+
+fn bf16_row(src: &[u8], out: &mut [f32]) {
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = f32::from_bits(((src[2 * i] as u32) | ((src[2 * i + 1] as u32) << 8)) << 16);
+    }
+}
+
+/// `[m, rot]` rows of `cos[0..rot/2] | sin[0..rot/2]` for positions `pos0 + i`.
+fn rope_table(pos0: usize, m: usize, rot: usize, theta: f64) -> Vec<f32> {
+    let half = rot / 2;
+    let mut out = vec![0.0f32; m * rot];
+    for r in 0..m {
+        let pos = (pos0 + r) as f64;
+        for i in 0..half {
+            let freq = theta.powf(-(2.0 * i as f64) / rot as f64);
+            let a = pos * freq;
+            out[r * rot + i] = a.cos() as f32;
+            out[r * rot + half + i] = a.sin() as f32;
+        }
+    }
+    out
+}
+
+impl Qwen35Backend {
+    pub fn load(path: impl AsRef<std::path::Path>, cfg: Q35Config, opts: Q35LoadOpts) -> Result<Self> {
+        let ctx = CudaContext::new(opts.ordinal).context("create CUDA context")?;
+        // SAFETY: single stream per backend (event tracking only adds overhead and breaks graph capture).
+        unsafe { ctx.disable_event_tracking() };
+        let s = match ctx.new_stream() {
+            Ok(ns) => ns,
+            Err(_) => ctx.default_stream(),
+        };
+        let s2 = ctx.new_stream()?;
+        let mut k = Kernels::load(&ctx)?;
+        k.set_stream(s.clone());
+        let qk = Q35Kernels::load(&s)?;
+        let g = Arc::new(Gguf::open(path.as_ref())?);
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        for i in 0..cfg.n_layers {
+            layers.push(load_layer(&g, &s, &cfg, i)?);
+            if (i + 1) % 8 == 0 {
+                tracing::info!("Qwen3.5: loaded {}/{} layers", i + 1, cfg.n_layers);
+            }
+        }
+        let out_norm = load_vec(&g, &s, "output_norm.weight")?;
+        let lm_head =
+            load_w(&g, &s, if g.has_tensor("output.weight") { "output.weight" } else { "token_embd.weight" })?;
+        let max_rows = opts.max_rows.clamp(1, 2048);
+        let sc = Scratch::new(&s, &cfg, max_rows)?;
+        Ok(Self {
+            cfg,
+            ctx,
+            s,
+            s2,
+            k,
+            qk,
+            layers,
+            out_norm,
+            lm_head,
+            gguf: g,
+            seqs: HashMap::new(),
+            sc: std::cell::RefCell::new(Some(sc)),
+            max_context: opts.max_context,
+            max_rows,
+            prof: std::env::var("TLLM_Q35_PROF").is_ok().then(Default::default),
+            graphs: Default::default(),
+            capturing: std::cell::Cell::new(false),
+            graphs_broken: std::cell::Cell::new(false),
+            skip: std::env::var("TLLM_Q35_SKIP").map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default(),
+        })
+    }
+
+    fn new_state(&self) -> Result<SeqState> {
+        let c = &self.cfg;
+        let mut gdn = Vec::new();
+        for r in &c.recurrent {
+            if *r {
+                gdn.push(GdnState {
+                    s: self.s.alloc_zeros::<f32>(c.gdn_v_heads * c.gdn_dim * c.gdn_dim)?,
+                    conv: self.s.alloc_zeros::<f32>(c.conv_dim() * (c.conv_k - 1))?,
+                });
+            }
+        }
+        Ok(SeqState { len: 0, gdn, kv: Vec::new(), cap: 0 })
+    }
+
+    fn reset_state(&self, st: &mut SeqState) -> Result<()> {
+        for g in &mut st.gdn {
+            self.s.memset_zeros(&mut g.s)?;
+            self.s.memset_zeros(&mut g.conv)?;
+        }
+        st.len = 0;
+        Ok(())
+    }
+
+    /// Make the per-layer KV buffers hold `need` tokens (copying the old contents).
+    fn ensure_cap(&self, st: &mut SeqState, need: usize) -> Result<()> {
+        if need <= st.cap {
+            return Ok(());
+        }
+        let c = &self.cfg;
+        let new_cap = need.next_multiple_of(1024).max(st.cap * 2).min(c.max_context.max(need));
+        let kvr = c.kv_row();
+        let mut kv = Vec::with_capacity(c.n_attn_layers());
+        for li in 0..c.n_attn_layers() {
+            let mut nl =
+                KvLayer { k: self.s.alloc_zeros::<u16>(new_cap * kvr)?, v: self.s.alloc_zeros::<u16>(new_cap * kvr)? };
+            if let Some(old) = st.kv.get(li) {
+                let n = st.cap;
+                self.s.memcpy_dtod(&old.k.slice(0..n * kvr), &mut nl.k.slice_mut(0..n * kvr))?;
+                self.s.memcpy_dtod(&old.v.slice(0..n * kvr), &mut nl.v.slice_mut(0..n * kvr))?;
+            }
+            kv.push(nl);
+        }
+        st.kv = kv;
+        st.cap = new_cap;
+        Ok(())
+    }
+
+    fn ensure_state(&mut self, seq: SeqId, start_pos: usize) -> Result<SeqState> {
+        let mut st = match self.seqs.remove(&seq) {
+            Some(st) => st,
+            None => self.new_state()?,
+        };
+        if st.len == start_pos {
+            return Ok(st);
+        }
+        if start_pos == 0 {
+            self.reset_state(&mut st)?;
+            return Ok(st);
+        }
+        bail!(
+            "Qwen3.5 recurrent state of seq {seq} is at position {} but the forward starts at {start_pos}: \
+             it cannot be rebuilt from a prefix-cache hit (run with prefix caching off)",
+            st.len
+        )
+    }
+
+    fn embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let t = self.gguf.tensor("token_embd.weight")?;
+        let raw = self.gguf.tensor_bytes(t)?;
+        let d = self.cfg.hidden;
+        let rb = t.ty.bytes_for(d as u64);
+        let mut out = vec![0.0f32; tokens.len() * d];
+        for (i, &tok) in tokens.iter().enumerate() {
+            ensure!((tok as usize) < self.cfg.vocab, "token {tok} out of range");
+            let src = &raw[tok as usize * rb..(tok as usize + 1) * rb];
+            if t.ty == GgmlType::BF16 {
+                bf16_row(src, &mut out[i * d..(i + 1) * d]);
+            } else {
+                ops::dequant_gguf_row(t.ty, src, &mut out[i * d..(i + 1) * d])?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn skip(&self, stage: &str) -> bool {
+        self.skip.iter().any(|s| s == stage)
+    }
+
+    /// Quantize `n` floats of `x` into `ActQ8` blocks (the int8 operand of the dp4a GEMVs).
+    fn quant(&self, a: &mut CudaSlice<u8>, x: &CudaSlice<f32>, n: usize) -> Result<()> {
+        self.k.quantize_act_q8(a, x, (n / 32) as u32)
+    }
+
+    /// `y = W x`; at `m == 1` the pre-quantized `act` of `x` feeds the dp4a GEMV paths.
+    fn mm(
+        &self,
+        w: &QuantWeight,
+        y: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        act: &CudaSlice<u8>,
+        m: usize,
+    ) -> Result<()> {
+        let a = if m == 1 && w.n_in.is_multiple_of(32) { Some(act) } else { None };
+        w.matmul(&self.k, y, x, a, m as u32)
+    }
+
+    /// Profile mark: attribute the time since the previous mark to `label` (only with `TLLM_Q35_PROF`).
+    fn mark(&self, label: &'static str) {
+        let Some(p) = self.prof.as_ref() else { return };
+        let _ = self.s.synchronize();
+        let now = std::time::Instant::now();
+        let mut p = p.borrow_mut();
+        if let Some(l) = p.last {
+            let dt = now.duration_since(l).as_secs_f64() * 1e3;
+            match p.acc.iter_mut().find(|e| e.0 == label) {
+                Some(e) => {
+                    e.1 += dt;
+                    e.2 += 1;
+                }
+                None => p.acc.push((label, dt, 1)),
+            }
+        }
+        p.last = Some(std::time::Instant::now());
+    }
+
+    fn prof_report(&self) {
+        if let Some(p) = self.prof.as_ref() {
+            let mut p = p.borrow_mut();
+            let tot: f64 = p.acc.iter().map(|e| e.1).sum();
+            eprintln!("PROF total {tot:.2} ms");
+            for (l, t, n) in &p.acc {
+                eprintln!(
+                    "PROF {l:>14} {t:8.2} ms  {n:5} calls  {:6.1} us/call  {:4.1}%",
+                    t * 1e3 / *n as f64,
+                    t / tot * 100.0
+                );
+            }
+            p.acc.clear();
+            p.last = None;
+        }
+    }
+
+    /// `xn = rms(res[row]) * gamma` and its `ActQ8` quantization (the `hc = 1` form of the hyper-connection norm).
+    fn norm(&self, sc: &mut Scratch, gamma: &CudaSlice<f32>, m: usize) -> Result<()> {
+        let (d, hc, eps) = (self.cfg.hidden as u32, 1u32, self.cfg.eps);
+        let mut lb = self.s.launch_builder(&self.qk.norm);
+        lb.arg(&mut sc.xn).arg(&mut sc.a_xn).arg(&sc.res).arg(gamma).arg(&d).arg(&hc).arg(&eps);
+        // SAFETY: the kernel reads/writes within [m, d] buffers sized for `rows >= m`.
+        unsafe { lb.launch(cfg1((m as u32, 1), 256)) }?;
+        Ok(())
+    }
+
+    fn run_gdn(&self, sc: &mut Scratch, w: &GdnW, gs: &mut GdnState, m: usize) -> Result<()> {
+        let c = &self.cfg;
+        let (cd, vd) = (c.conv_dim() as u32, c.value_dim());
+        self.mm(&w.qkv, &mut sc.qkv, &sc.xn, &sc.a_xn, m)?;
+        self.mm(&w.z, &mut sc.z, &sc.xn, &sc.a_xn, m)?;
+        self.mm(&w.ba, &mut sc.ba, &sc.xn, &sc.a_xn, m)?;
+        self.mark("gdn_proj");
+        let kk = c.conv_k as u32;
+        {
+            let mut lb = self.s.launch_builder(&self.qk.gdn_conv);
+            let upd = u32::from(m == 1);
+            lb.arg(&mut sc.conv_out).arg(&sc.qkv).arg(&w.conv).arg(&mut gs.conv).arg(&cd).arg(&kk).arg(&cd).arg(&upd);
+            // SAFETY: buffers sized for `rows >= m`.
+            unsafe { lb.launch(cfg1((cd.div_ceil(128), m as u32), 128)) }?;
+        }
+        if m > 1 {
+            // (a single-row step shifts the history inside the conv kernel)
+            let rows = m as u32;
+            let mut lb = self.s.launch_builder(&self.qk.gdn_conv_state);
+            lb.arg(&mut gs.conv).arg(&sc.qkv).arg(&rows).arg(&cd).arg(&kk).arg(&cd);
+            // SAFETY: as above.
+            unsafe { lb.launch(cfg1((cd.div_ceil(128), 1), 128)) }?;
+        }
+        self.mark("k_gdn_conv");
+        {
+            let (rows, nk, nv) = (m as u32, c.gdn_k_heads as u32, c.gdn_v_heads as u32);
+            let (qs, bs, zs, zo, eps) = (cd, 2 * nv, vd as u32, 0u32, c.eps);
+            let blocked = u32::from(c.blocked_heads);
+            let mut lb = self.s.launch_builder(&self.qk.gdn_scan);
+            lb.arg(&mut sc.yn).arg(&mut sc.a_v).arg(&sc.conv_out).arg(&sc.ba).arg(&w.a_neg).arg(&w.dt);
+            lb.arg(&mut gs.s).arg(&sc.z).arg(&w.norm);
+            lb.arg(&rows).arg(&nk).arg(&nv).arg(&qs).arg(&bs).arg(&zs).arg(&zo).arg(&eps).arg(&blocked);
+            // SAFETY: as above; one block (16 warps) per value head.
+            unsafe { lb.launch(cfg1((nv, 1), 512)) }?;
+        }
+        self.mark("k_gdn_scan");
+        self.mm(&w.out, &mut sc.blk, &sc.yn, &sc.a_v, m)?;
+        self.mark("gdn_out");
+        Ok(())
+    }
+
+    fn run_attn(&self, sc: &mut Scratch, w: &AttnW, kv: &mut KvLayer, m: usize) -> Result<()> {
+        let c = &self.cfg;
+        self.mm(&w.q, &mut sc.qfull, &sc.xn, &sc.a_xn, m)?;
+        self.mm(&w.k, &mut sc.kproj, &sc.xn, &sc.a_xn, m)?;
+        self.mm(&w.v, &mut sc.vproj, &sc.xn, &sc.a_xn, m)?;
+        let (nh, nkv, hd, rotu, eps) = (c.n_heads as u32, c.n_kv as u32, c.head_dim as u32, c.rot as u32, c.eps);
+        {
+            let mut lb = self.s.launch_builder(&self.qk.attn_prep);
+            lb.arg(&mut sc.qout).arg(&mut kv.k).arg(&mut kv.v).arg(&sc.qfull).arg(&sc.kproj).arg(&sc.vproj);
+            lb.arg(&w.q_norm).arg(&w.k_norm).arg(&sc.cs).arg(&sc.dpos).arg(&nh).arg(&nkv).arg(&hd).arg(&rotu).arg(&eps);
+            // SAFETY: the KV cache holds `pos0 + m` tokens (ensure_cap), scratch is sized for `rows >= m`.
+            unsafe { lb.launch(cfg1((m as u32, nh + 2 * nkv), 256)) }?;
+        }
+        let scale = 1.0 / (c.head_dim as f32).sqrt();
+        {
+            let null = 0u64;
+            let (n_sel, row0) = (0u32, 0u32);
+            let mut lb = self.s.launch_builder(&self.qk.attn);
+            lb.arg(&mut sc.aout).arg(&sc.qout).arg(&sc.qfull).arg(&kv.k).arg(&kv.v).arg(&null).arg(&n_sel);
+            lb.arg(&sc.dpos).arg(&row0).arg(&nh).arg(&nkv).arg(&scale);
+            // SAFETY: as above.
+            unsafe { lb.launch(cfg1((m as u32, nh), 128)) }?;
+        }
+        self.mark("attn_core");
+        if m == 1 {
+            self.quant(&mut sc.a_v, &sc.aout, c.n_heads * c.head_dim)?;
+        }
+        self.mm(&w.o, &mut sc.blk, &sc.aout, &sc.a_v, m)?;
+        Ok(())
+    }
+
+    fn run_moe(&self, sc: &mut Scratch, w: &MoeW, m: usize) -> Result<()> {
+        let c = &self.cfg;
+        let (d, nff, nsh) = (c.hidden as u32, c.n_ff_exp as u32, c.n_ff_shared as u32);
+        let (ne, tk) = (c.n_experts as u32, c.top_k as u32);
+        // single token: the shared expert runs on a second stream, concurrently with the routed experts
+        let shared_q8 =
+            w.sh_gate.ty == GgmlType::Q8_0 && w.sh_up.ty == GgmlType::Q8_0 && w.sh_down.ty == GgmlType::Q8_0;
+        let fast_shared = m == 1 && shared_q8;
+        let par = fast_shared && std::env::var_os("TLLM_Q35_NO_PAR").is_none();
+        let ss = if par { &self.s2 } else { &self.s };
+        if fast_shared {
+            if par {
+                self.s2.join(&self.s)?;
+            }
+            {
+                let mut lb = ss.launch_builder(&self.qk.sh_gu);
+                lb.arg(&mut sc.a_shm).arg(&w.sh_gate.bytes).arg(&w.sh_up.bytes).arg(&sc.a_xn).arg(&d);
+                // SAFETY: buffers sized for the shared expert; one block per 32 rows.
+                unsafe {
+                    lb.launch(LaunchConfig { grid_dim: (nsh / 32, 1, 1), block_dim: (512, 1, 1), shared_mem_bytes: 0 })
+                }?;
+            }
+            {
+                let mut lb = ss.launch_builder(&self.qk.gemv_q8);
+                lb.arg(&mut sc.shout).arg(&w.sh_down.bytes).arg(&sc.a_shm).arg(&nsh).arg(&d);
+                // SAFETY: as above.
+                unsafe { lb.launch(cfg1((d.div_ceil(4), 1), 128)) }?;
+            }
+        }
+        if m == 1 && w.router.ty == GgmlType::F32 {
+            let mut lb = self.s.launch_builder(&self.qk.router);
+            lb.arg(&mut sc.ids).arg(&mut sc.wts).arg(&mut sc.sgl).arg(&mut sc.logits_r).arg(&mut sc.counter);
+            lb.arg(&sc.xn).arg(&w.router.bytes).arg(&w.sh_gate_inp).arg(&ne).arg(&tk).arg(&d);
+            // SAFETY: `counter` is zero between launches (the last block resets it).
+            unsafe { lb.launch(cfg1((ne / 4, 1), 128)) }?;
+        } else {
+            w.router.matmul(&self.k, &mut sc.logits_r, &sc.xn, None, m as u32)?;
+            let mut lb = self.s.launch_builder(&self.qk.route);
+            lb.arg(&mut sc.ids).arg(&mut sc.wts).arg(&sc.logits_r).arg(&ne).arg(&tk);
+            lb.arg(&mut sc.sgl).arg(&sc.xn).arg(&w.sh_gate_inp).arg(&d);
+            // SAFETY: buffers sized for `rows >= m`.
+            unsafe { lb.launch(cfg1((m as u32, 1), 256)) }?;
+        }
+        self.mark("k_route");
+        {
+            let (tyg, tyu) = (w.gate.ty as u32, w.up.ty as u32);
+            let mut lb = self.s.launch_builder(&self.qk.moe_upq);
+            lb.arg(&mut sc.mid).arg(&mut sc.a_mid).arg(&sc.a_xn).arg(&sc.xn).arg(&sc.ids);
+            lb.arg(&w.gate.ptrs).arg(&w.up.ptrs).arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu);
+            // SAFETY: as above; expert pointer tables hold `n_experts` valid device pointers.
+            unsafe { lb.launch(cfg1((nff / 32, (m * c.top_k) as u32), 512)) }?;
+        }
+        self.mark("k_moe_up");
+        {
+            let ty = w.down.ty as u32;
+            let mut lb = self.s.launch_builder(&self.qk.moe_down_q);
+            lb.arg(&mut sc.blk).arg(&sc.a_mid).arg(&sc.mid).arg(&sc.ids).arg(&sc.wts).arg(&w.down.ptrs);
+            lb.arg(&nff).arg(&d).arg(&tk).arg(&ty);
+            // SAFETY: as above.
+            unsafe { lb.launch(cfg1((d / 4, m as u32), 256)) }?;
+        }
+        self.mark("moe_experts");
+        if !fast_shared {
+            self.mm(&w.sh_gate, &mut sc.shg, &sc.xn, &sc.a_xn, m)?;
+            self.mm(&w.sh_up, &mut sc.shu, &sc.xn, &sc.a_xn, m)?;
+            {
+                let mut lb = self.s.launch_builder(&self.qk.silu_mul);
+                lb.arg(&mut sc.shm).arg(&sc.shg).arg(&sc.shu).arg(&nsh);
+                // SAFETY: as above.
+                unsafe { lb.launch(cfg1((nsh.div_ceil(256), m as u32), 256)) }?;
+            }
+            if m == 1 {
+                self.quant(&mut sc.a_shm, &sc.shm, c.n_ff_shared)?;
+            }
+            self.mm(&w.sh_down, &mut sc.shout, &sc.shm, &sc.a_shm, m)?;
+        }
+        if par {
+            self.s.join(&self.s2)?;
+        }
+        self.mark("moe_shared");
+        Ok(())
+    }
+
+    /// `res += blk` (mixer output).
+    fn add_mixer(&self, sc: &mut Scratch, m: usize) -> Result<()> {
+        let (d, hc) = (self.cfg.hidden as u32, 1u32);
+        let mut lb = self.s.launch_builder(&self.qk.combine);
+        lb.arg(&mut sc.res).arg(&sc.blk).arg(&sc.ones).arg(&d).arg(&hc);
+        // SAFETY: buffers sized for `rows >= m`.
+        unsafe { lb.launch(cfg1((d.div_ceil(256), m as u32), 256)) }?;
+        Ok(())
+    }
+
+    /// `res += blk + sigmoid(sgl) * shout` (routed output plus the gated shared expert).
+    fn add_ffn(&self, sc: &mut Scratch, m: usize) -> Result<()> {
+        let (d, hc) = (self.cfg.hidden as u32, 1u32);
+        let mut lb = self.s.launch_builder(&self.qk.combine2);
+        lb.arg(&mut sc.res).arg(&sc.blk).arg(&sc.shout).arg(&sc.sgl).arg(&sc.ones).arg(&d).arg(&hc);
+        // SAFETY: buffers sized for `rows >= m`.
+        unsafe { lb.launch(cfg1((d.div_ceil(256), m as u32), 256)) }?;
+        Ok(())
+    }
+
+    /// Upload everything a step reads from the host: embeddings, rope table, the chunk start position. After this the
+    /// device step touches no host memory, so a decode step can be replayed as a CUDA graph.
+    fn upload_inputs(&self, sc: &mut Scratch, tokens: &[u32], start_pos: usize) -> Result<()> {
+        let c = &self.cfg;
+        let emb = self.embed_rows(tokens)?;
+        self.s.memcpy_htod(&emb, &mut sc.emb_in.slice_mut(0..emb.len()))?;
+        let cs = rope_table(start_pos, tokens.len(), c.rot, c.rope_theta);
+        self.s.memcpy_htod(&cs, &mut sc.cs.slice_mut(0..cs.len()))?;
+        self.s.memcpy_htod(&[start_pos as u32], &mut sc.dpos)?;
+        Ok(())
+    }
+
+    /// Every launch of one chunk (no host reads or allocations: capturable into a CUDA graph for `m == 1`).
+    fn device_step(&self, sc: &mut Scratch, st: &mut SeqState, m: usize, need_logits: bool) -> Result<()> {
+        let c = &self.cfg;
+        let (d, hc) = (c.hidden as u32, 1u32);
+        self.mark("start");
+        {
+            let mut lb = self.s.launch_builder(&self.qk.embed);
+            lb.arg(&mut sc.res).arg(&sc.emb_in).arg(&d).arg(&hc);
+            // SAFETY: buffers sized for `rows >= m`.
+            unsafe { lb.launch(cfg1((d.div_ceil(256), m as u32), 256)) }?;
+        }
+        self.mark("host_embed");
+        let (mut gi, mut ai) = (0usize, 0usize);
+        for layer in self.layers.iter() {
+            self.norm(sc, &layer.attn_norm, m)?;
+            self.mark("norm");
+            match &layer.mixer {
+                Mixer::Gdn(w) => {
+                    if !self.skip("gdn") {
+                        self.run_gdn(sc, w, &mut st.gdn[gi], m)?;
+                    }
+                    gi += 1;
+                }
+                Mixer::Attn(w) => {
+                    if !self.skip("attn") {
+                        self.run_attn(sc, w, &mut st.kv[ai], m)?;
+                    }
+                    ai += 1;
+                }
+            }
+            self.mark("mixer");
+            self.add_mixer(sc, m)?;
+            self.norm(sc, &layer.ffn_norm, m)?;
+            self.mark("norm");
+            if !self.skip("moe") {
+                self.run_moe(sc, &layer.moe, m)?;
+            }
+            self.add_ffn(sc, m)?;
+            self.mark("combine");
+        }
+        if !need_logits {
+            return Ok(());
+        }
+        // final norm on the last row, then the LM head
+        {
+            let (hcn, eps) = (1u32, c.eps);
+            let last = sc.res.slice((m - 1) * c.hidden..m * c.hidden);
+            let mut lb = self.s.launch_builder(&self.qk.norm);
+            lb.arg(&mut sc.xn).arg(&mut sc.a_xn).arg(&last).arg(&self.out_norm).arg(&d).arg(&hcn).arg(&eps);
+            // SAFETY: one row in, one row out.
+            unsafe { lb.launch(cfg1((1, 1), 256)) }?;
+        }
+        self.mark("head_norm");
+        self.mm(&self.lm_head, &mut sc.logits, &sc.xn, &sc.a_xn, 1)?;
+        self.mark("lm_head");
+        Ok(())
+    }
+
+    /// Replay (capturing first if needed) the decode graph of `seq` at the current KV capacity.
+    fn decode_graph(&self, sc: &mut Scratch, seq: SeqId, st: &mut SeqState) -> Result<bool> {
+        let key = (seq, st.cap);
+        if !self.graphs.borrow().contains_key(&key) {
+            self.capturing.set(true);
+            let begin = self.s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED);
+            let (rec, cap) = match begin {
+                Ok(()) => {
+                    let rec = self.device_step(sc, st, 1, true);
+                    (rec, self.s.end_capture(sys::CUgraphInstantiate_flags(0)))
+                }
+                Err(e) => (Err(e.into()), Ok(None)),
+            };
+            self.capturing.set(false);
+            let g = match (rec, cap) {
+                (Ok(()), Ok(Some(g))) => {
+                    g.upload()?;
+                    g
+                }
+                (rec, cap) => {
+                    tracing::warn!(
+                        "Qwen3.5 decode graph capture failed ({:?} / {:?}); running eagerly",
+                        rec.err(),
+                        cap.err()
+                    );
+                    self.graphs_broken.set(true);
+                    return Ok(false);
+                }
+            };
+            let mut gr = self.graphs.borrow_mut();
+            if gr.len() >= 16 {
+                if let Some(k) = gr.keys().next().copied() {
+                    gr.remove(&k);
+                }
+            }
+            tracing::info!("Qwen3.5 decode graph captured (seq {seq}, cap {})", st.cap);
+            gr.insert(key, SendGraph(g));
+        }
+        self.graphs.borrow().get(&key).context("graph vanished")?.0.launch()?;
+        Ok(true)
+    }
+
+    /// One chunk of one sequence through all layers.
+    fn run_chunk(&mut self, seq: SeqId, tokens: &[u32], start_pos: usize, want: &Want) -> Result<Out> {
+        let m = tokens.len();
+        ensure!(m >= 1 && m <= self.max_rows, "chunk of {m} rows (max {})", self.max_rows);
+        let mut st = self.ensure_state(seq, start_pos)?;
+        let r = self.run_chunk_inner(seq, &mut st, tokens, start_pos, want);
+        if r.is_ok() {
+            st.len = start_pos + m;
+        } else {
+            // the recurrent state is unusable after a failed pass
+            st.len = usize::MAX;
+        }
+        self.seqs.insert(seq, st);
+        r
+    }
+
+    fn run_chunk_inner(
+        &self,
+        seq: SeqId,
+        st: &mut SeqState,
+        tokens: &[u32],
+        start_pos: usize,
+        want: &Want,
+    ) -> Result<Out> {
+        self.ensure_cap(st, start_pos + tokens.len())?;
+        let mut sc = self.sc.borrow_mut().take().expect("scratch in use");
+        let out = self.run_chunk_scratch(&mut sc, seq, st, tokens, start_pos, want);
+        *self.sc.borrow_mut() = Some(sc);
+        out
+    }
+
+    fn run_chunk_scratch(
+        &self,
+        sc: &mut Scratch,
+        seq: SeqId,
+        st: &mut SeqState,
+        tokens: &[u32],
+        start_pos: usize,
+        want: &Want,
+    ) -> Result<Out> {
+        let c = &self.cfg;
+        let m = tokens.len();
+        let need_logits = !matches!(want, Want::None);
+        self.upload_inputs(sc, tokens, start_pos)?;
+        let graphed = m == 1
+            && need_logits
+            && self.prof.is_none()
+            && !self.graphs_broken.get()
+            && std::env::var_os("TLLM_Q35_NO_GRAPH").is_none();
+        let replayed = graphed && self.decode_graph(sc, seq, st)?;
+        if !replayed {
+            self.device_step(sc, st, m, need_logits)?;
+        }
+        if !need_logits {
+            self.s.synchronize()?;
+            return Ok(Out::None);
+        }
+        let v = c.vocab;
+        let full = |sc: &Scratch| -> Result<Out> {
+            let mut out = vec![0.0f32; v];
+            self.s.memcpy_dtoh(&sc.logits, &mut out)?;
+            self.s.synchronize()?;
+            Ok(Out::Logits(out))
+        };
+        let out = match want {
+            Want::Greedy => {
+                self.k.argmax_rows(&mut sc.arg_out, &sc.logits, 1, v as u32)?;
+                let mut id = [0u32; 1];
+                self.s.memcpy_dtoh(&sc.arg_out, &mut id)?;
+                self.s.synchronize()?;
+                Out::Greedy(id[0])
+            }
+            Want::Sample(rs) if self.k.has_sample_candidates() => {
+                let inv_t = [rs.inv_temperature()];
+                let seed = [rs.seed];
+                self.s.memcpy_htod(&inv_t, &mut sc.samp_inv_t)?;
+                self.s.memcpy_htod(&seed, &mut sc.samp_seed)?;
+                self.k.sample_candidates(
+                    &mut sc.samp_out,
+                    &sc.logits,
+                    &sc.samp_inv_t,
+                    &sc.samp_seed,
+                    1,
+                    v as u32,
+                    v as u32,
+                    128,
+                )?;
+                let mut row = vec![0.0f32; SAMPLE_OUT_STRIDE];
+                self.s.memcpy_dtoh(&sc.samp_out.slice(0..SAMPLE_OUT_STRIDE), &mut row)?;
+                self.s.synchronize()?;
+                let cand = parse_sample_row(&row, v);
+                if tllm_core::device_sample::plan(&cand, rs).is_some() {
+                    Out::Cand(Box::new(cand))
+                } else {
+                    full(sc)?
+                }
+            }
+            _ => full(sc)?,
+        };
+        self.mark("logits_dtoh");
+        Ok(out)
+    }
+
+    fn forward_wanted(&mut self, items: &[ForwardItem], wants: &[Want]) -> Result<Vec<Out>> {
+        let mut out = Vec::new();
+        for (it, want) in items.iter().zip(wants) {
+            let mut done = 0usize;
+            while done < it.tokens.len() {
+                let n = (it.tokens.len() - done).min(self.max_rows);
+                let last = done + n == it.tokens.len();
+                let w = if last && it.need_logits { want } else { &Want::None };
+                let r = self.run_chunk(it.seq, &it.tokens[done..done + n], it.start_pos + done, w)?;
+                if !matches!(r, Out::None) {
+                    out.push(r);
+                }
+                done += n;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// What a chunk should hand back.
+enum Want {
+    /// prefill chunk: nothing (no head, no logits)
+    None,
+    Logits,
+    Greedy,
+    Sample(DeviceSampling),
+}
+
+enum Out {
+    None,
+    Logits(Vec<f32>),
+    Greedy(u32),
+    Cand(Box<SampleCandidates>),
+}
+
+impl Backend for Qwen35Backend {
+    fn info(&self) -> BackendInfo {
+        BackendInfo { num_kv_blocks: 1 << 20, block_size: 16, vocab: self.cfg.vocab, max_context: self.max_context }
+    }
+
+    fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let wants: Vec<Want> = items.iter().map(|_| Want::Logits).collect();
+        Ok(self
+            .forward_wanted(items, &wants)?
+            .into_iter()
+            .map(|o| match o {
+                Out::Logits(l) => l,
+                _ => unreachable!("full logits requested"),
+            })
+            .collect())
+    }
+
+    fn forward_step(&mut self, items: &[ForwardItem], fast_greedy: &[bool]) -> Result<Vec<StepLogits>> {
+        let wants: Vec<Want> = items
+            .iter()
+            .enumerate()
+            .map(|(i, _)| if fast_greedy.get(i).copied().unwrap_or(false) { Want::Greedy } else { Want::Logits })
+            .collect();
+        Ok(self
+            .forward_wanted(items, &wants)?
+            .into_iter()
+            .map(|o| match o {
+                Out::Logits(l) => StepLogits::Full(l),
+                Out::Greedy(t) => StepLogits::GreedyToken(t),
+                _ => unreachable!(),
+            })
+            .collect())
+    }
+
+    fn device_sampling(&self) -> bool {
+        self.k.has_sample_candidates() && std::env::var_os("TLLM_DEVICE_SAMPLE").is_none_or(|v| v != "0")
+    }
+
+    fn forward_step_sampled(
+        &mut self,
+        items: &[ForwardItem],
+        fast_greedy: &[bool],
+        sampling: &[Option<DeviceSampling>],
+    ) -> Result<Vec<StepOutput>> {
+        let dev = self.device_sampling();
+        let wants: Vec<Want> = items
+            .iter()
+            .enumerate()
+            .map(|(i, _)| match (fast_greedy.get(i).copied().unwrap_or(false), sampling.get(i).copied().flatten()) {
+                (true, _) => Want::Greedy,
+                (false, Some(rs)) if dev => Want::Sample(rs),
+                _ => Want::Logits,
+            })
+            .collect();
+        Ok(self
+            .forward_wanted(items, &wants)?
+            .into_iter()
+            .map(|o| match o {
+                Out::Logits(l) => StepOutput::Logits(StepLogits::Full(l)),
+                Out::Greedy(t) => StepOutput::Logits(StepLogits::GreedyToken(t)),
+                Out::Cand(c) => StepOutput::Candidates(c),
+                Out::None => unreachable!(),
+            })
+            .collect())
+    }
+
+    fn embed(&mut self, _inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+        bail!("Qwen3.5 is a chat/completion model; use /v1/chat/completions")
+    }
+
+    fn release(&mut self, seq: SeqId) {
+        self.prof_report();
+        self.seqs.remove(&seq);
+        self.graphs.borrow_mut().retain(|k, _| k.0 != seq);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_pattern_is_three_to_one() {
+        let r = recurrent_layers(8, 4);
+        assert_eq!(r, vec![true, true, true, false, true, true, true, false]);
+        assert_eq!(recurrent_layers(40, 4).iter().filter(|x| !**x).count(), 10);
+        // an interval of 0 must not divide by zero
+        assert!(recurrent_layers(2, 0).iter().all(|x| !x));
+    }
+
+    #[test]
+    fn rope_table_matches_neox_pairs() {
+        let t = rope_table(3, 2, 8, 10000.0);
+        assert_eq!(t.len(), 16);
+        assert!((t[0] - 3.0f64.cos() as f32).abs() < 1e-6);
+        assert!((t[4] - 3.0f64.sin() as f32).abs() < 1e-6);
+        // row 1 is position 4
+        assert!((t[8] - 4.0f64.cos() as f32).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bf16_rows_widen() {
+        let mut o = [0.0f32; 2];
+        bf16_row(&[0x80, 0x3f, 0x00, 0xc0], &mut o);
+        assert_eq!(o, [1.0, -2.0]);
+    }
+
+    /// `TLLM_Q35_MODEL=<gguf>`: decode (`tg`) and prefill throughput, llama-bench style.
+    #[test]
+    #[ignore]
+    fn speed_bench() {
+        let Ok(path) = std::env::var("TLLM_Q35_MODEL") else { return };
+        let g = Gguf::open(&path).unwrap();
+        let cfg = Q35Config::from_gguf(&g).unwrap();
+        drop(g);
+        let max_rows: usize = std::env::var("TLLM_Q35_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+        let mut be = Qwen35Backend::load(
+            &path,
+            cfg,
+            Q35LoadOpts {
+                ordinal: 0,
+                cc: ComputeCap::new(8, 6),
+                kv_bytes_budget: 0,
+                kv_cache_dtype: "f16".into(),
+                kv_block_size: 16,
+                max_context: 16384,
+                max_rows,
+            },
+        )
+        .unwrap();
+        let mk = |seq: u64, tokens: Vec<u32>, pos: usize, logits: bool| ForwardItem {
+            seq,
+            tokens,
+            start_pos: pos,
+            block_table: vec![],
+            need_logits: logits,
+            embed_overrides: vec![],
+        };
+        let toks = |n: usize| -> Vec<u32> { (0..n).map(|i| 1000 + ((i * 7919 + i * i * 31) % 50000) as u32).collect() };
+        let pp: Vec<usize> = std::env::var("TLLM_Q35_PP")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+            .unwrap_or(vec![512, 2048]);
+        for (i, &n) in pp.iter().enumerate() {
+            let seq = 10 + i as u64;
+            be.forward(&[mk(seq, toks(64), 0, true)]).unwrap();
+            let t0 = std::time::Instant::now();
+            be.forward(&[mk(seq, toks(n), 0, true)]).unwrap();
+            eprintln!("BENCH pp{n} {:.1} tok/s", n as f64 / t0.elapsed().as_secs_f64());
+            be.release(seq);
+        }
+        let seq = 50;
+        let l = be.forward(&[mk(seq, toks(32), 0, true)]).unwrap().remove(0);
+        let mut next = l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+        let mut pos = 32;
+        let mut t_start = std::time::Instant::now();
+        for step in 0..136 {
+            if step == 8 {
+                t_start = std::time::Instant::now();
+            }
+            next = match be.forward_step(&[mk(seq, vec![next], pos, true)], &[true]).unwrap().remove(0) {
+                StepLogits::GreedyToken(t) => t,
+                StepLogits::Full(_) => 0,
+            };
+            pos += 1;
+        }
+        eprintln!("BENCH tg128 {:.1} tok/s", 128.0 / t_start.elapsed().as_secs_f64());
+        be.prof_report();
+    }
+
+    /// `TLLM_Q35_MODEL=<gguf>` + `TLLM_Q35_PROMPT=<comma ids>`: prints the prefill top-8 logits (id:logit) and 16
+    /// greedy ids, for comparison with llama.cpp (`/completion` with `n_probs`) and the desktop CPU path.
+    #[test]
+    #[ignore]
+    fn dump_logits() {
+        let (Ok(path), Ok(prompt)) = (std::env::var("TLLM_Q35_MODEL"), std::env::var("TLLM_Q35_PROMPT")) else {
+            return;
+        };
+        let prompts: Vec<Vec<u32>> =
+            prompt.split(';').map(|p| p.split(',').filter_map(|x| x.trim().parse().ok()).collect()).collect();
+        let g = Gguf::open(&path).unwrap();
+        let cfg = Q35Config::from_gguf(&g).unwrap();
+        drop(g);
+        let mut be = Qwen35Backend::load(
+            &path,
+            cfg,
+            Q35LoadOpts {
+                ordinal: 0,
+                cc: ComputeCap::new(8, 6),
+                kv_bytes_budget: 0,
+                kv_cache_dtype: "f16".into(),
+                kv_block_size: 16,
+                max_context: 4096,
+                max_rows: 512,
+            },
+        )
+        .unwrap();
+        let mk = |seq: u64, tokens: Vec<u32>, pos: usize| ForwardItem {
+            seq,
+            tokens,
+            start_pos: pos,
+            block_table: vec![],
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        for (pi, prompt) in prompts.iter().enumerate() {
+            let seq = 7 + pi as u64;
+            let mut l = be.forward(&[mk(seq, prompt.clone(), 0)]).unwrap().remove(0);
+            let top = |l: &[f32]| {
+                let mut ix: Vec<usize> = (0..l.len()).collect();
+                ix.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
+                ix.truncate(8);
+                ix.iter().map(|&i| format!("{i}:{:.3}", l[i])).collect::<Vec<_>>().join(" ")
+            };
+            eprintln!("TOP {pi} {}", top(&l));
+            if std::env::var_os("TLLM_Q35_DECODE_CHECK").is_some() {
+                // the same prompt token by token (decode kernels, `ActQ8` dp4a GEMVs, CUDA graph)
+                be.release(seq);
+                let mut ld = Vec::new();
+                for (i, &t) in prompt.iter().enumerate() {
+                    ld = be.forward(&[mk(seq, vec![t], i)]).unwrap().remove(0);
+                }
+                eprintln!("TOPDEC {pi} {}", top(&ld));
+                be.release(seq);
+                be.forward(&[mk(seq, prompt.clone(), 0)]).unwrap();
+            }
+            let mut got = Vec::new();
+            let mut pos = prompt.len();
+            for _ in 0..16 {
+                let next = l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+                got.push(next);
+                l = be.forward(&[mk(seq, vec![next], pos)]).unwrap().remove(0);
+                pos += 1;
+            }
+            eprintln!("GREEDY {pi} {got:?}");
+            be.release(seq);
+        }
+    }
+}
