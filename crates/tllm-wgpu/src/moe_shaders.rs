@@ -1511,7 +1511,7 @@ pub fn mul_mat_id_iq4_xs_wgsl() -> String {
 /// Build WGSL source for single-dispatch grouped `MUL_MAT_ID` on `IQ3_S`.
 pub fn mul_mat_id_iq3_s_wgsl() -> String {
     let mut grid = String::with_capacity(6200);
-    grid.push_str("const iq3s_grid = array<u32, 512>(\n");
+    grid.push_str("var<private> iq3s_grid: array<u32, 512> = array<u32, 512>(\n");
     for (i, &v) in tllm_core::iq_grids::IQ3S_GRID.iter().enumerate() {
         if i % 8 == 0 {
             grid.push_str("    ");
