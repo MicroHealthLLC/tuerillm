@@ -13,6 +13,9 @@
 
 use tllm_gguf::GgmlType;
 
+/// Minimum batch (tokens) that takes the tiled expert GEMM instead of the 4-token kernels.
+pub(crate) const TILE_MIN_TOKENS: usize = 16;
+
 /// `[expert, start, count, 0]` records of the tile table (u32 words per tile).
 pub(crate) const TILE_REC: usize = 4;
 
@@ -332,14 +335,7 @@ fn main(
 
     // A (activation) loader: one thread owns 4 slot rows (`m4`) x one k-quad.
     let a_m4 = tid % @BM4@u;
-    var a_off: array<u32, 4>;
-    for (var c: u32 = 0u; c < 4u; c = c + 1u) {
-        let m = a_m4 * 4u + c;
-        a_off[c] = 0xffffffffu;
-        if (m < cnt) {
-            a_off[c] = (jobs[params.sorted_off + start + m] / params.x_div) * xs4;
-        }
-    }
+@A_OFFS@
     // B (weight) loader: one thread owns 4 output rows (`n4`) x one 8-wide k-group.
     let b_n4 = tid % @BN4@u;
     var b_row: array<u32, 4>;
@@ -354,22 +350,11 @@ fn main(
     let tx = tid % @TXN@u;
     let ty = tid / @TXN@u;
 @ACC_DECL@
+    var sink = 0u;
+@A_DECL@
+@A_LOAD_0@
     for (var kb: u32 = 0u; kb < params.n_in; kb = kb + 64u) {
-        for (var p: u32 = 0u; p < @A_ITERS@u; p = p + 1u) {
-            let kq = tid / @BM4@u + p * (@WG@u / @BM4@u);
-            var v: array<vec4<f32>, 4>;
-            for (var c: u32 = 0u; c < 4u; c = c + 1u) {
-                v[c] = vec4<f32>(0.0);
-                if (a_off[c] != 0xffffffffu) {
-                    v[c] = x4[a_off[c] + (kb >> 2u) + kq];
-                }
-            }
-            let k = kq * 4u;
-            sa[(k + 0u) * @BM4@u + a_m4] = vec4<f32>(v[0].x, v[1].x, v[2].x, v[3].x);
-            sa[(k + 1u) * @BM4@u + a_m4] = vec4<f32>(v[0].y, v[1].y, v[2].y, v[3].y);
-            sa[(k + 2u) * @BM4@u + a_m4] = vec4<f32>(v[0].z, v[1].z, v[2].z, v[3].z);
-            sa[(k + 3u) * @BM4@u + a_m4] = vec4<f32>(v[0].w, v[1].w, v[2].w, v[3].w);
-        }
+@A_STORE@
         for (var p: u32 = 0u; p < @B_ITERS@u; p = p + 1u) {
             let kl = tid / @BN4@u + p * (@WG@u / @BN4@u);
             let k0 = kb + (kl >> 2u) * 32u;
@@ -387,10 +372,22 @@ fn main(
             }
         }
         workgroupBarrier();
+        let kn = kb + 64u;
+        if (kn < params.n_in) {
+@A_LOAD_N@
+            for (var r: u32 = 0u; r < 4u; r = r + 1u) {
+                if (b_row[r] != 0xffffffffu) {
+                    sink = sink ^ w_u32[(b_row[r] + (kn * row_bytes) / params.n_in) >> 2u];
+                }
+            }
+        }
         for (var k: u32 = 0u; k < 64u; k = k + 1u) {
 @COMPUTE@
         }
         workgroupBarrier();
+    }
+    if (sink == 0x9e3779b9u && tid == 0x7fffffffu) {
+        out[0] = 0.0;
     }
 
 @EPILOGUE@
@@ -446,9 +443,56 @@ pub(crate) fn moe_tile_gemm_wgsl(ty: GgmlType, cfg: TileCfg) -> Option<String> {
         }
         epi.push_str("    }\n");
     }
+    let dbg = std::env::var("TLLM_WGPU_TILE_DEBUG").unwrap_or_default();
+    let src_fix = |t: String| -> String {
+        let t = if dbg.contains("nodq") {
+            t.replace(
+                "tt[r] = dq8(b_row[r], k0, lane);",
+                "tt[r] = array<f32, 8>(1.0, 0.5, 0.25, 1.0, 1.0, 0.5, 0.25, 1.0);",
+            )
+        } else {
+            t
+        };
+        if dbg.contains("noa") {
+            t.replace("v[c] = x4[a_off[c] + (kb >> 2u) + kq];", "v[c] = vec4<f32>(1.0, 0.5, 0.25, 1.0);")
+        } else {
+            t
+        }
+    };
     let a_items = bm / 4 * (bk / 4);
     let b_items = bn / 4 * (bk / 8);
+    let a_iters = a_items / wg;
+    let mut a_offs = String::new();
+    for c in 0..4 {
+        a_offs.push_str(&format!(
+            "    var a_off{c} = 0xffffffffu;\n    if (a_m4 * 4u + {c}u < cnt) {{\n        a_off{c} = (jobs[params.sorted_off + start + a_m4 * 4u + {c}u] / params.x_div) * xs4;\n    }}\n"
+        ));
+    }
+    let (mut a_decl, mut a_load0, mut a_loadn, mut a_store) =
+        (String::new(), String::new(), String::new(), String::new());
+    for p in 0..a_iters {
+        a_decl.push_str(&format!("    let a_kq{p} = tid / {}u + {}u;\n", bm / 4, p * (wg / (bm / 4))));
+        for c in 0..4 {
+            a_decl.push_str(&format!("    var va{p}_{c} = vec4<f32>(0.0);\n"));
+            for (dst, kb) in [(&mut a_load0, "0u"), (&mut a_loadn, "kn")] {
+                dst.push_str(&format!(
+                    "    if (a_off{c} != 0xffffffffu) {{ va{p}_{c} = x4[a_off{c} + ({kb} >> 2u) + a_kq{p}]; }}\n"
+                ));
+            }
+        }
+        for (i, comp) in ["x", "y", "z", "w"].iter().enumerate() {
+            a_store.push_str(&format!(
+                "        sa[(a_kq{p} * 4u + {i}u) * {}u + a_m4] = vec4<f32>(va{p}_0.{comp}, va{p}_1.{comp}, va{p}_2.{comp}, va{p}_3.{comp});\n",
+                bm / 4
+            ));
+        }
+    }
     let src = TILE_TEMPLATE
+        .replace("@A_OFFS@", &a_offs)
+        .replace("@A_DECL@", &a_decl)
+        .replace("@A_LOAD_0@", &a_load0)
+        .replace("@A_LOAD_N@", &a_loadn)
+        .replace("@A_STORE@", &a_store)
         .replace("@SA_LEN@", &(bk * bm / 4).to_string())
         .replace("@SB_LEN@", &(bk * bn / 4).to_string())
         .replace("@HELPERS@", &spec.helpers)
@@ -460,11 +504,10 @@ pub(crate) fn moe_tile_gemm_wgsl(ty: GgmlType, cfg: TileCfg) -> Option<String> {
         .replace("@ROW_BYTES@", &spec.row_bytes)
         .replace("@TXN@", &(bn / tn).to_string())
         .replace("@ACC_DECL@", &acc_decl)
-        .replace("@A_ITERS@", &(a_items / wg).to_string())
         .replace("@B_ITERS@", &(b_items / wg).to_string())
         .replace("@COMPUTE@", &compute)
         .replace("@EPILOGUE@", &epi);
-    Some(src)
+    Some(src_fix(src))
 }
 
 /// Sorts routed `(token, expert)` slots by expert and emits the tile table + indirect dispatch records. One
@@ -557,3 +600,6 @@ pub(crate) fn tile_jobs_words(n_slots: usize, n_exp: usize, bm: u32) -> usize {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bench;
