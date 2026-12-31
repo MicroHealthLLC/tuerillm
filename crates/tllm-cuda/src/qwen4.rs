@@ -209,6 +209,10 @@ struct Q4Kernels {
     router: CudaFunction,
     moe_upq: CudaFunction,
     moe_down_q: CudaFunction,
+    moe_sort: CudaFunction,
+    moe_upq_grp: CudaFunction,
+    moe_down_grp: CudaFunction,
+    moe_sum: CudaFunction,
     sh_gu: CudaFunction,
     gemv_q8: CudaFunction,
     silu_mul: CudaFunction,
@@ -252,6 +256,10 @@ impl Q4Kernels {
             router: f("q4_router_f32")?,
             moe_upq: f("q4_moe_upq_f32")?,
             moe_down_q: f("q4_moe_down_q_f32")?,
+            moe_sort: f("q4_moe_sort_f32")?,
+            moe_upq_grp: f("q4_moe_upq_grp_f32")?,
+            moe_down_grp: f("q4_moe_down_grp_f32")?,
+            moe_sum: f("q4_moe_sum_f32")?,
             sh_gu: f("q4_sh_gu_f32")?,
             gemv_q8: f("q4_gemv_q8_0_f32")?,
             silu_mul: f("q4_silu_mul_f32")?,
@@ -537,11 +545,18 @@ struct Scratch {
     a_v: CudaSlice<u8>,
     a_shm: CudaSlice<u8>,
     a_mid: CudaSlice<u8>,
+    /// expert-grouped prefill MoE: pairs sorted by expert, the tile table, the tile count and per-pair down outputs
+    perm: CudaSlice<u32>,
+    tiles: CudaSlice<u32>,
+    tmeta: CudaSlice<u32>,
+    pair_out: CudaSlice<f32>,
     /// router last-block counters (one per row, zero between launches)
     counter: CudaSlice<u32>,
 }
 
 const SEL_ROWS: usize = 32;
+/// tokens per expert-grouped MoE tile (`GNT` in the kernels)
+const GROUP_NT: usize = 8;
 
 impl Scratch {
     fn new(s: &Arc<CudaStream>, cfg: &Q4Config, rows: usize, max_context: usize) -> Result<Self> {
@@ -604,6 +619,10 @@ impl Scratch {
             a_v: act(rows * cfg.value_dim().max(cfg.n_heads * cfg.head_dim))?,
             a_shm: act(rows * cfg.n_ff_shared)?,
             a_mid: act(rows * cfg.top_k * cfg.n_ff_exp)?,
+            perm: s.alloc_zeros::<u32>(rows * cfg.top_k)?,
+            tiles: s.alloc_zeros::<u32>((cfg.n_experts + (rows * cfg.top_k).div_ceil(GROUP_NT) + 1) * 3)?,
+            tmeta: s.alloc_zeros::<u32>(1)?,
+            pair_out: f(rows * cfg.top_k * d)?,
             counter: s.alloc_zeros::<u32>(rows.max(1))?,
         })
     }
@@ -641,6 +660,8 @@ pub struct Qwen4Backend {
     sc: std::cell::RefCell<Option<Scratch>>,
     max_context: usize,
     max_rows: usize,
+    /// smallest chunk that takes the expert-grouped MoE (`TLLM_Q4_GROUP_MIN`, `0` = never)
+    group_min: usize,
     trace: std::cell::Cell<bool>,
     prof: Option<std::cell::RefCell<Prof>>,
     /// `TLLM_Q4_GPROF=1`: GPU-time profile of the decode graph (events recorded inside the captured graph)
@@ -737,6 +758,10 @@ impl Qwen4Backend {
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
             layers.push(load_layer(&g, &s, &cfg, i)?);
+            if std::env::var_os("TLLM_Q4_TYPES").is_some() {
+                let m = &layers[i].moe;
+                eprintln!("layer {i}: gate {:?} up {:?} down {:?}", m.gate.ty, m.up.ty, m.down.ty);
+            }
             if (i + 1) % 8 == 0 {
                 tracing::info!("Qwen4: loaded {}/{} layers", i + 1, cfg.n_layers);
             }
@@ -765,6 +790,11 @@ impl Qwen4Backend {
             sc: std::cell::RefCell::new(Some(sc)),
             max_context: opts.max_context,
             max_rows,
+            group_min: match std::env::var("TLLM_Q4_GROUP_MIN").ok().and_then(|v| v.parse::<usize>().ok()) {
+                Some(0) => usize::MAX,
+                Some(v) => v,
+                None => 16,
+            },
             trace: std::cell::Cell::new(false),
             prof: std::env::var("TLLM_Q4_PROF").is_ok().then(Default::default),
             gprof: std::env::var("TLLM_Q4_GPROF").is_ok().then(Default::default),
@@ -1369,6 +1399,50 @@ impl Qwen4Backend {
             unsafe { lb.launch(cfg1((m as u32, 1), 256)) }?;
         }
         self.mark("k_route");
+        let k_ty = |t: GgmlType| matches!(t, GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q2_0);
+        let grouped = m >= self.group_min
+            && k_ty(w.gate.ty)
+            && k_ty(w.up.ty)
+            && k_ty(w.down.ty)
+            && nff.is_multiple_of(256)
+            && d.is_multiple_of(256)
+            && ne <= 256;
+        if grouped {
+            let pairs = (m * c.top_k) as u32;
+            let bound = ne as usize + (pairs as usize).div_ceil(GROUP_NT) + 1;
+            let nt = GROUP_NT as u32;
+            {
+                let mut lb = self.s.launch_builder(&self.qk.moe_sort);
+                lb.arg(&mut sc.perm).arg(&mut sc.tiles).arg(&mut sc.tmeta).arg(&sc.ids).arg(&ne).arg(&pairs).arg(&nt);
+                // SAFETY: `ne <= 256`; tile table sized for `ne + pairs / nt + 1` tiles.
+                unsafe { lb.launch(cfg1((1, 1), 1024)) }?;
+            }
+            self.mark("k_moe_sort");
+            {
+                let (tyg, tyu) = (w.gate.ty as u32, w.up.ty as u32);
+                let mut lb = self.s.launch_builder(&self.qk.moe_upq_grp);
+                lb.arg(&mut sc.a_mid).arg(&sc.a_mixed).arg(&sc.perm).arg(&sc.tiles).arg(&sc.tmeta);
+                lb.arg(&w.gate.ptrs).arg(&w.up.ptrs).arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu);
+                // SAFETY: tiles past `tmeta[0]` exit; activation / pointer tables sized as in the per-pair path.
+                unsafe { lb.launch(cfg1((nff / 32, bound as u32), 256)) }?;
+            }
+            self.mark("k_moe_up");
+            {
+                let ty = w.down.ty as u32;
+                let mut lb = self.s.launch_builder(&self.qk.moe_down_grp);
+                lb.arg(&mut sc.pair_out).arg(&sc.a_mid).arg(&sc.perm).arg(&sc.tiles).arg(&sc.tmeta);
+                lb.arg(&w.down.ptrs).arg(&nff).arg(&d).arg(&ty);
+                // SAFETY: as above.
+                unsafe { lb.launch(cfg1((d / 16, bound as u32), 256)) }?;
+            }
+            {
+                let mut lb = self.s.launch_builder(&self.qk.moe_sum);
+                lb.arg(&mut sc.blk).arg(&sc.pair_out).arg(&sc.wts).arg(&d).arg(&tk);
+                // SAFETY: `pair_out` holds `m * top_k` rows of `d`.
+                unsafe { lb.launch(cfg1((d.div_ceil(256), m as u32), 256)) }?;
+            }
+            self.mark("moe_experts");
+        } else {
         {
             let (tyg, tyu) = (w.gate.ty as u32, w.up.ty as u32);
             let mut lb = self.s.launch_builder(&self.qk.moe_upq);
@@ -1377,7 +1451,7 @@ impl Qwen4Backend {
             // SAFETY: as above; expert pointer tables hold `n_experts` valid device pointers.
             unsafe { lb.launch(cfg1((nff / 32, (m * c.top_k) as u32), 512)) }?;
         }
-        self.mark("k_moe_up");
+        self.mark("k_moe_up_gen");
         {
             let ty = w.down.ty as u32;
             let mut lb = self.s.launch_builder(&self.qk.moe_down_q);
@@ -1386,7 +1460,8 @@ impl Qwen4Backend {
             // SAFETY: as above.
             unsafe { lb.launch(cfg1((d / 4, m as u32), 256)) }?;
         }
-        self.mark("moe_experts");
+        }
+        self.mark("moe_experts_gen");
         self.dbg("moe_logits", &sc.logits_r, m * c.n_experts);
         self.dbg("moe_mid", &sc.mid, m * c.top_k * c.n_ff_exp);
         self.dbg("moe_out", &sc.blk, m * c.hidden);

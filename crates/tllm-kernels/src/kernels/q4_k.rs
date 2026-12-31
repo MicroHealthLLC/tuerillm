@@ -1813,3 +1813,339 @@ pub unsafe extern "ptx-kernel" fn q4_gdn_scan2_f32(
         *(p as *mut [f32; 4]) = s[r];
     });
 }
+
+// ------------------------------------------------------------------------------------------------
+// Expert-grouped prefill MoE: pairs sorted by expert, one weight pass per (expert, tile of <= 8 tokens)
+// ------------------------------------------------------------------------------------------------
+
+/// Tokens per grouped tile.
+const GNT: usize = 8;
+
+#[inline(always)]
+unsafe fn atomic_add_gen(p: *mut u32, v: u32) -> u32 {
+    let o: u32;
+    core::arch::asm!("atom.add.u32 {o}, [{p}], {v};", o = out(reg32) o, p = in(reg64) p, v = in(reg32) v);
+    o
+}
+
+/// Sort the `(token, k)` pairs by expert and cut every expert's run into tiles of at most `nt` pairs.
+/// `perm[i]` is the pair index at sorted position `i`; tile `t` is `tiles[3t..3t+3] = [expert, start, count]` and
+/// `meta[0]` the tile count. One block of up to 1024 threads, `n_exp <= 256`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q4_moe_sort_f32(
+    perm: *mut u32,
+    tiles: *mut u32,
+    meta: *mut u32,
+    ids: *const u32,
+    n_exp: u32,
+    pairs: u32,
+    nt: u32,
+) {
+    let sm = smem_f32() as *mut u32;
+    let cnt = sm;
+    let cur = sm.add(256);
+    let t = _thread_idx_x() as u32;
+    let nth = _block_dim_x() as u32;
+    if t < n_exp {
+        *cnt.add(t as usize) = 0;
+    }
+    _syncthreads();
+    let mut p = t;
+    while p < pairs {
+        atomic_add_gen(cnt.add(*ids.add(p as usize) as usize), 1);
+        p += nth;
+    }
+    _syncthreads();
+    if t == 0 {
+        let mut run = 0u32;
+        let mut nti = 0u32;
+        let mut e = 0u32;
+        while e < n_exp {
+            let c = *cnt.add(e as usize);
+            *cur.add(e as usize) = run;
+            let mut s = 0u32;
+            while s < c {
+                let rem = c - s;
+                *tiles.add(nti as usize * 3) = e;
+                *tiles.add(nti as usize * 3 + 1) = run + s;
+                *tiles.add(nti as usize * 3 + 2) = if rem < nt { rem } else { nt };
+                nti += 1;
+                s += nt;
+            }
+            run += c;
+            e += 1;
+        }
+        *meta = nti;
+    }
+    _syncthreads();
+    let mut p = t;
+    while p < pairs {
+        let pos = atomic_add_gen(cur.add(*ids.add(p as usize) as usize), 1);
+        *perm.add(pos as usize) = p;
+        p += nth;
+    }
+}
+
+/// Per-lane decode of one Q2_K / Q3_K super-block (lane layout of [`q2k_blk`] / [`q3k_blk`]): the four 4-byte weight
+/// words and the factors so that `dot += dx * (fs * dp4a(w, x) - fm * sum(x))` per act block `k`.
+#[inline(always)]
+unsafe fn wdec(ty: u32, blk: *const u8, h: u32, part: u32) -> ([u32; 4], [f32; 4], [f32; 4]) {
+    let mut w4 = [0u32; 4];
+    let mut fs = [0.0f32; 4];
+    let mut fm = [0.0f32; 4];
+    if ty == 10 {
+        let d = h2f(*(blk.add(80) as *const u16));
+        let dmin = h2f(*(blk.add(82) as *const u16));
+        let qw = *(blk.add(16 + (h * 32 + part * 4) as usize) as *const u32);
+        un!(k < 4 => {
+            w4[k] = (qw >> (2 * k as u32)) & 0x0303_0303;
+            let sc = *blk.add((h * 8 + k as u32 * 2 + (part >> 2)) as usize) as u32;
+            fs[k] = d * (sc & 15) as f32;
+            fm[k] = dmin * (sc >> 4) as f32;
+        });
+    } else if ty == 12 || ty == 13 {
+        // Q4_K / Q5_K: eight 32-blocks, block `kb` = nibble `kb & 1` of qs group `kb / 2`, 6-bit scale / min each
+        let d = h2f(*(blk as *const u16));
+        let dmin = h2f(*(blk.add(2) as *const u16));
+        let qh = if ty == 13 { ld_u32_a2(blk.add(16 + (part * 4) as usize)) } else { 0 };
+        let qs_base = if ty == 13 { 48 } else { 16 };
+        un!(k < 4 => {
+            let kb = h * 4 + k as u32;
+            let qs = ld_u32_a2(blk.add(qs_base + ((kb >> 1) * 32 + part * 4) as usize));
+            let mut w = (qs >> (4 * (kb & 1))) & 0x0f0f_0f0f;
+            if ty == 13 {
+                w |= ((qh >> kb) & ONES4) << 4;
+            }
+            w4[k] = w;
+            let sp = blk.add(4);
+            let (sc, mn) = if kb < 4 {
+                (*sp.add(kb as usize) as u32 & 63, *sp.add(kb as usize + 4) as u32 & 63)
+            } else {
+                (
+                    (*sp.add(kb as usize + 4) as u32 & 15) | ((*sp.add(kb as usize - 4) as u32 >> 6) << 4),
+                    (*sp.add(kb as usize + 4) as u32 >> 4) | ((*sp.add(kb as usize) as u32 >> 6) << 4),
+                )
+            };
+            fs[k] = d * sc as f32;
+            fm[k] = dmin * mn as f32;
+        });
+    } else if ty == 42 {
+        // Q2_0: four 64-element blocks (f16 d, qs[16]) per 256; value `(q - 1) * d`, q = 2-bit field `j % 4` of byte `j / 4`
+        un!(k < 4 => {
+            let kb = h * 4 + k as u32;
+            let bp = blk.add((kb >> 1) as usize * 18);
+            let d = h2f(*(bp as *const u16));
+            let by = *bp.add(2 + ((kb & 1) * 8 + part) as usize) as u32;
+            w4[k] = (by | (by << 6) | (by << 12) | (by << 18)) & 0x0303_0303;
+            fs[k] = d;
+            fm[k] = d;
+        });
+    } else {
+        let d = h2f(*(blk.add(108) as *const u16));
+        let hw = ld_u32_a2(blk.add((part * 4) as usize));
+        let qw = ld_u32_a2(blk.add(32 + (h * 32 + part * 4) as usize));
+        let s0 = ld_u32_a2(blk.add(96));
+        let s1 = ld_u32_a2(blk.add(100));
+        let s2 = ld_u32_a2(blk.add(104));
+        let a0 = (s0 & 0x0f0f_0f0f) | ((s2 & 0x0303_0303) << 4);
+        let a1 = (s1 & 0x0f0f_0f0f) | (((s2 >> 2) & 0x0303_0303) << 4);
+        let a2 = ((s0 >> 4) & 0x0f0f_0f0f) | (((s2 >> 4) & 0x0303_0303) << 4);
+        let a3 = ((s1 >> 4) & 0x0f0f_0f0f) | (((s2 >> 6) & 0x0303_0303) << 4);
+        let (wa, wb) = if h == 0 { (a0, a1) } else { (a2, a3) };
+        un!(k < 4 => {
+            let low = (qw >> (2 * k as u32)) & 0x0303_0303;
+            let hb = (hw >> (h * 4 + k as u32)) & ONES4;
+            w4[k] = low | (hb << 2);
+            let word = if k < 2 { wa } else { wb };
+            let sc = ((word >> (8 * (((k as u32 & 1) << 1) | (part >> 2)))) & 0xff) as i32 - 32;
+            fs[k] = d * sc as f32;
+            fm[k] = 4.0 * d * sc as f32;
+        });
+    }
+    (w4, fs, fm)
+}
+
+/// `NR` weight rows against up to [`GNT`] activations (`xs[j]` = byte offset of token `j`'s `ActQ8` row in `xa`):
+/// every weight word is decoded once and reused for all tokens. Returns the warp-summed dots `[row][token]`.
+#[inline(always)]
+unsafe fn dot_rows_grouped<const NR: usize>(
+    rows: [*const u8; NR],
+    ty: [u32; NR],
+    xa: *const u8,
+    xs: [usize; GNT],
+    cnt: usize,
+    n_in: u32,
+    lane: u32,
+) -> [[f32; GNT]; NR] {
+    let nsb = n_in >> 8;
+    let h = (lane >> 3) & 1;
+    let part = lane & 7;
+    let mut acc = [[0.0f32; GNT]; NR];
+    let mut b = lane >> 4;
+    while b < nsb {
+        let mut w4 = [[0u32; 4]; NR];
+        let mut fs = [[0.0f32; 4]; NR];
+        let mut fm = [[0.0f32; 4]; NR];
+        un!(r < NR => {
+            let rb = match ty[r] {
+                10 => 84,
+                11 => 110,
+                12 => 144,
+                13 => 176,
+                _ => 72,
+            };
+            let (a, bb, c) = wdec(ty[r], rows[r].add(b as usize * rb), h, part);
+            w4[r] = a;
+            fs[r] = bb;
+            fm[r] = c;
+        });
+        un!(k < 4 => {
+            un!(j < cnt => {
+                let xk = xa.add(xs[j] + b as usize * 8 * 40 + (h * 4 + k as u32) as usize * 40);
+                let x4 = *(xk.add(8 + (part * 4) as usize) as *const u32);
+                let dx = *(xk as *const f32);
+                let sx = dp4a(x4, ONES4, 0) as f32;
+                un!(r < NR => {
+                    let dp = dp4a(w4[r][k], x4, 0) as f32;
+                    acc[r][j] += dx * (fs[r][k] * dp - fm[r][k] * sx);
+                });
+            });
+        });
+        b += 2;
+    }
+    un!(r < NR => {
+        un!(j < GNT => {
+            acc[r][j] = warp_sum(acc[r][j]);
+        });
+    });
+    acc
+}
+
+/// Grouped gate + up: `ma[pair] = ActQ8(silu(gate_e . x) * up_e . x)` for the pairs of one `(expert, tile)`. Launch: grid
+/// `(n_ff / 32, tile_bound)`, block 256 (8 warps x 4 rows, two passes of 2 rows). Tiles past `meta[0]` exit.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q4_moe_upq_grp_f32(
+    ma: *mut u8,
+    xa: *const u8,
+    perm: *const u32,
+    tiles: *const u32,
+    meta: *const u32,
+    gptrs: *const u64,
+    uptrs: *const u64,
+    n_in: u32,
+    n_ff: u32,
+    top_k: u32,
+    tyg: u32,
+    tyu: u32,
+) {
+    let tile = _block_idx_y() as u32;
+    if tile >= *meta {
+        return;
+    }
+    let sm = smem_f32();
+    let e = *tiles.add(tile as usize * 3) as usize;
+    let start = *tiles.add(tile as usize * 3 + 1) as usize;
+    let cnt = *tiles.add(tile as usize * 3 + 2) as usize;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let warp = (t >> 5) as usize;
+    let arow = (n_in as usize / 32) * 40;
+    let mut xs = [0usize; GNT];
+    un!(j < cnt => {
+        let pr = *perm.add(start + j) as usize;
+        xs[j] = (pr / top_k as usize) * arow;
+    });
+    let gb = *gptrs.add(e) as *const u8;
+    let ub = *uptrs.add(e) as *const u8;
+    let rbg = math::gguf_row_bytes(n_in as usize, tyg);
+    let rbu = math::gguf_row_bytes(n_in as usize, tyu);
+    let mut pass = 0usize;
+    while pass < 2 {
+        let i0 = _block_idx_x() as usize * 32 + warp * 4 + pass * 2;
+        let r = dot_rows_grouped::<4>(
+            [gb.add(i0 * rbg), ub.add(i0 * rbu), gb.add((i0 + 1) * rbg), ub.add((i0 + 1) * rbu)],
+            [tyg, tyu, tyg, tyu],
+            xa,
+            xs,
+            cnt,
+            n_in,
+            lane,
+        );
+        if lane == 0 {
+            un!(j < cnt => {
+                *sm.add(j * 32 + warp * 4 + pass * 2) = math::silu_one(r[0][j]) * r[1][j];
+                *sm.add(j * 32 + warp * 4 + pass * 2 + 1) = math::silu_one(r[2][j]) * r[3][j];
+            });
+        }
+        pass += 1;
+    }
+    _syncthreads();
+    // warp `j` quantizes token `j`'s 32 results (one act block)
+    if warp < cnt {
+        let v = *sm.add(warp * 32 + lane as usize);
+        let pr = *perm.add(start + warp) as usize;
+        quant_warp(ma.add((pr * (n_ff as usize / 32) + _block_idx_x() as usize) * 40), v, lane);
+    }
+}
+
+/// Grouped down projection: `po[pair, r] = down_e[r] . mid[pair]` (unweighted, one row per pair). Launch: grid
+/// `(h / 16, tile_bound)`, block 256 (8 warps x 2 rows).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q4_moe_down_grp_f32(
+    po: *mut f32,
+    ma: *const u8,
+    perm: *const u32,
+    tiles: *const u32,
+    meta: *const u32,
+    dptrs: *const u64,
+    n_in: u32,
+    h: u32,
+    ty: u32,
+) {
+    let tile = _block_idx_y() as u32;
+    if tile >= *meta {
+        return;
+    }
+    let e = *tiles.add(tile as usize * 3) as usize;
+    let start = *tiles.add(tile as usize * 3 + 1) as usize;
+    let cnt = *tiles.add(tile as usize * 3 + 2) as usize;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let warp = (t >> 5) as usize;
+    let arow = (n_in as usize / 32) * 40;
+    let mut xs = [0usize; GNT];
+    let mut pairs = [0usize; GNT];
+    un!(j < cnt => {
+        let pr = *perm.add(start + j) as usize;
+        pairs[j] = pr;
+        xs[j] = pr * arow;
+    });
+    let db = *dptrs.add(e) as *const u8;
+    let rb = math::gguf_row_bytes(n_in as usize, ty);
+    let r0 = _block_idx_x() as usize * 16 + warp * 2;
+    let r = dot_rows_grouped::<2>([db.add(r0 * rb), db.add((r0 + 1) * rb)], [ty, ty], ma, xs, cnt, n_in, lane);
+    if lane == 0 {
+        un!(j < cnt => {
+            *po.add(pairs[j] * h as usize + r0) = r[0][j];
+            *po.add(pairs[j] * h as usize + r0 + 1) = r[1][j];
+        });
+    }
+}
+
+/// `out[tok, i] = sum_k wts[tok * top_k + k] * po[(tok * top_k + k) * h + i]`. Launch: grid `(ceil(h / 256), rows)`, block 256.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q4_moe_sum_f32(out: *mut f32, po: *const f32, wts: *const f32, h: u32, top_k: u32) {
+    let tok = _block_idx_y() as usize;
+    let i = _block_idx_x() as usize * 256 + _thread_idx_x() as usize;
+    if i >= h as usize {
+        return;
+    }
+    let mut s = 0.0f32;
+    let mut k = 0usize;
+    while k < top_k as usize {
+        let pr = tok * top_k as usize + k;
+        s += *wts.add(pr) * *po.add(pr * h as usize + i);
+        k += 1;
+    }
+    *out.add(tok * h as usize + i) = s;
+}
