@@ -32,8 +32,9 @@ use super::{
 };
 use crate::backend::WgpuAccel;
 use crate::cpu::{CpuGgufBackend, InkWRef, NemoDesc, NemoFfnDesc, NemoMixDesc, HC_FLOATS};
+use crate::expert_arena::{arena_route, arena_wave_load, read_seg, ExpertArenaStats, MoeCache};
 use crate::gpu_sample::{GpuSampler, SampleReq};
-use crate::moe_shaders::{MoeRouteParams, MulMatIdParams};
+use crate::moe_shaders::{MoePackJobsParams, MoeRouteParams, MulMatIdParams};
 use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, RmsNormParams, GEMM_BM, GEMM_BN, GEMM_MIN_ROWS};
 
 const N_STREAM: usize = 3;
@@ -678,6 +679,8 @@ struct Scratch {
     moe_fd: wgpu::Buffer,
     sh_fm: wgpu::Buffer,
     sh_out: wgpu::Buffer,
+    lat_acc: wgpu::Buffer,
+    staging_seg: wgpu::Buffer,
     logits_one: wgpu::Buffer,
     logits: wgpu::Buffer,
     staging_logits: wgpu::Buffer,
@@ -756,6 +759,8 @@ impl Scratch {
             moe_fd: b("nemo_moe_fd", slots * dm.max_latent),
             sh_fm: b("nemo_sh_fm", m * dm.max_sh_inter),
             sh_out: b("nemo_sh_out", m * h),
+            lat_acc: b("nemo_lat_acc", m * dm.max_latent),
+            staging_seg: staging_buf(device, "nemo_staging_seg", (slots * 2).max(4)),
             logits_one: b("nemo_logits_one", d.vocab),
             logits: b("nemo_logits", logit_rows * d.vocab),
             staging_logits: staging_buf(device, "nemo_staging_logits", logit_rows * d.vocab),
@@ -799,6 +804,9 @@ pub(crate) struct NemoGpuDecoder {
     chunk_cap: usize,
     logit_cap: usize,
     use_fused_gdp: bool,
+    /// Per layer: VRAM-resident expert slots when the layer splits (`usize::MAX`: every expert resident).
+    moe_hot: Vec<usize>,
+    moe_cache: std::sync::Mutex<MoeCache>,
     /// Indexer score scratch `[tokens][stride]` and its stride (grown on demand for long contexts).
     scores: wgpu::Buffer,
     score_stride: usize,
@@ -843,6 +851,7 @@ impl NemoGpuDecoder {
             true
         };
         let mut dm = Dims::default();
+        let mut moe_hot = vec![usize::MAX; desc.layers.len()];
         let mut gdp_dims = Vec::with_capacity(desc.layers.len());
         for (il, l) in desc.layers.iter().enumerate() {
             match &l.mix {
@@ -912,21 +921,29 @@ impl NemoGpuDecoder {
                         && mx.top_k > 0
                         && mx.top_k <= mx.n_experts
                         && mx.n_experts <= 1024;
+                    let mut hot = mx.n_experts;
                     for name in [&mx.up_exps, &mx.down_exps] {
                         match accel.expert_banks.get(name) {
                             Some(b)
                                 if b.chunks.len() == 1
-                                    && b.n_vram_experts >= mx.n_experts
+                                    && b.n_vram_experts >= 1
                                     && accel.pipelines.moe.mul_mat_id_pipeline_for(b.ty, b.n_in).is_some()
-                                    && check_kquant_align(b.ty, b.n_in) => {}
+                                    && check_kquant_align(b.ty, b.n_in) =>
+                            {
+                                hot = hot.min(b.n_vram_experts);
+                            }
                             _ => {
                                 ok = false;
-                                reject(&format!("expert bank {name} is not fully resident"));
+                                reject(&format!("expert bank {name} has no resident slots"));
                             }
                         }
                     }
                     if !ok {
                         return None;
+                    }
+                    if hot < mx.n_experts {
+                        tracing::info!(layer = il, resident = hot, total = mx.n_experts, "NemoChonk MoE layer split");
+                        moe_hot[il] = hot;
                     }
                     dm.max_top_k = dm.max_top_k.max(mx.top_k);
                     dm.max_experts = dm.max_experts.max(mx.n_experts);
@@ -1014,6 +1031,11 @@ impl NemoGpuDecoder {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let moe_cache =
+            std::sync::Mutex::new(MoeCache::new(desc.layers.iter().zip(&moe_hot).map(|(l, &hot)| match &l.ffn {
+                NemoFfnDesc::Moe(mx) if hot != usize::MAX => Some((mx.n_experts, hot, mx.top_k)),
+                _ => None,
+            })));
         let base = Pipes::new(device);
         let dory = DoryPipes::new(device, &base);
         let s = Scratch::allocate(device, &desc, &dm, 1, 1);
@@ -1039,6 +1061,8 @@ impl NemoGpuDecoder {
             max_tokens,
             chunk_cap,
             logit_cap,
+            moe_hot,
+            moe_cache,
             use_fused_gdp: std::env::var_os("TLLM_WGPU_NO_GDP_FUSE").is_none(),
             scores: scratch_buf(device, "nemo_scores", 4),
             score_stride: 0,
@@ -1053,6 +1077,17 @@ impl NemoGpuDecoder {
     #[cfg(test)]
     pub(crate) fn set_fused_gdp(&mut self, on: bool) {
         self.use_fused_gdp = on;
+    }
+
+    /// Expert arena counters of the split MoE layers since load.
+    pub(crate) fn expert_arena_stats(&self) -> ExpertArenaStats {
+        self.moe_cache.lock().map(|g| g.stats).unwrap_or_default()
+    }
+
+    /// `(split MoE layers, smallest resident expert count among them)`.
+    pub(crate) fn moe_split_stats(&self) -> (usize, usize) {
+        let split: Vec<usize> = self.moe_hot.iter().copied().filter(|&h| h != usize::MAX).collect();
+        (split.len(), split.iter().copied().min().unwrap_or(usize::MAX))
     }
 
     pub(crate) fn can_sample(&self) -> bool {

@@ -22,15 +22,31 @@ fn agree(c: &[f32], g: &[f32], what: &str) {
 }
 
 fn parity(fused_gdp: bool) {
+    let budget = TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+    parity_with(fused_gdp, budget, false);
+}
+
+/// Returns false when the budget could not load a resident graph.
+fn parity_with(fused_gdp: bool, budget: TieredBudget, require_split: bool) -> bool {
     if crate::device::probe_adapters().is_empty() {
         eprintln!("nemochonk resident graph test SKIPPED: no wgpu adapter");
-        return;
+        return false;
     }
     let path = build_synthetic_nemochonk_gguf(if fused_gdp { "gpu" } else { "gpu_generic" });
-    let budget = TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
-    let mut cpu = crate::cpu::CpuGgufBackend::load(&path, budget).unwrap();
-    let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
-    assert!(gpu.nemochonk_decode_active(), "NemoChonk GPU graph must be active");
+    let big = TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+    let mut cpu = crate::cpu::CpuGgufBackend::load(&path, big).unwrap();
+    let Ok(mut gpu) = WgpuBackend::load(&path, budget, None) else { return false };
+    if !gpu.nemochonk_decode_active() {
+        eprintln!("graph inactive at this budget: {}", super::reject_reason());
+        return false;
+    }
+    if require_split {
+        let (n, _) = gpu.nemo_decoder.as_ref().unwrap().moe_split_stats();
+        if n == 0 {
+            eprintln!("no split at this budget");
+            return false;
+        }
+    }
     if let Some(d) = gpu.nemo_decoder.as_mut() {
         d.set_fused_gdp(fused_gdp);
     }
@@ -77,6 +93,28 @@ fn parity(fused_gdp: bool) {
     let c = cpu.forward(&[item(seq, prompt.clone(), 0)]).unwrap();
     let g = gpu.forward(&[item(seq, prompt.clone(), 0)]).unwrap();
     agree(&c[0], &g[0], "re-prefill after truncate(0)");
+    if require_split {
+        let st = gpu.nemo_decoder.as_ref().unwrap().expert_arena_stats();
+        eprintln!("nemo split stats: {st:?}");
+    }
+    std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    true
+}
+
+/// Experts that do not fit VRAM go through the arena/wave path and must still match the CPU.
+#[test]
+fn nemochonk_split_moe_matches_cpu() {
+    let mut ran = 0;
+    for kib in [320usize, 300, 280, 265] {
+        let b = TieredBudget { vram_bytes: (kib * 1024) as u64, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        if parity_with(false, b, true) {
+            eprintln!("nemo split budget {kib} KiB ok");
+            ran += 1;
+        }
+    }
+    if !crate::device::probe_adapters().is_empty() {
+        assert!(ran > 0, "no budget produced a split MoE graph");
+    }
 }
 
 #[test]

@@ -1000,6 +1000,12 @@ impl WgpuBackend {
                 (d.expert_arena_stats(), split, if split == 0 { 0 } else { min_hot })
             })
         });
+        let dec = dec.or_else(|| {
+            self.nemo_decoder.as_ref().map(|d| {
+                let (split, min_hot) = d.moe_split_stats();
+                (d.expert_arena_stats(), split, if split == 0 { 0 } else { min_hot })
+            })
+        });
         let (a, split, slots) = dec.unwrap_or_default();
         let ring_layers = self.accel.stream.as_ref().map_or(0, |r| r.len());
         let st = self.accel.stream.as_ref().map(|r| r.stats()).unwrap_or_default();
@@ -1176,6 +1182,7 @@ impl WgpuBackend {
                     .as_ref()
                     .map(|d| d.expert_arena_stats())
                     .or_else(|| self.decoder.as_ref().map(|d| d.expert_arena_stats()))
+                    .or_else(|| self.nemo_decoder.as_ref().map(|d| d.expert_arena_stats()))
                     .map(|a| {
                     serde_json::json!({
                         "hits": a.hits, "loads": a.loads, "cpu": a.cpu, "bytes_loaded": a.bytes_loaded,
