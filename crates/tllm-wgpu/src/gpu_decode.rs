@@ -35,7 +35,7 @@ use fused::{FusedPipes, GluAct};
 use tllm_core::device_sample::SampleCandidates;
 
 mod dory;
-mod fused;
+pub(crate) mod fused;
 mod mimo;
 mod nemh;
 mod nemo;
