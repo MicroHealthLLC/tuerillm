@@ -1745,7 +1745,15 @@ impl Qwen4GpuDecoder {
                 let mut enc = accel
                     .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("q4_mtp_carry") });
-                enc.copy_buffer_to_buffer(&ms.hrows, (row * hcn * 4) as u64, &ms.hrows, 0, (hcn * 4) as u64);
+                // wgpu forbids a same-buffer copy: bounce through a temporary.
+                let tmp = accel.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("q4_mtp_carry_tmp"),
+                    size: (hcn * 4) as u64,
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                enc.copy_buffer_to_buffer(&ms.hrows, (row * hcn * 4) as u64, &tmp, 0, (hcn * 4) as u64);
+                enc.copy_buffer_to_buffer(&tmp, 0, &ms.hrows, 0, (hcn * 4) as u64);
                 crate::profile::submit(&accel.queue, enc.finish());
                 ms.carry_ok = true;
             }

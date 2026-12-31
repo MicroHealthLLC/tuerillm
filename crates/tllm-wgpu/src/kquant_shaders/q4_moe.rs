@@ -45,12 +45,12 @@ pub(crate) fn q4_moe_decode_wgsl(kg: QKind, ku: Option<QKind>, t: u32) -> String
     if ku.is_some() {
         s.push_str("var<workgroup> red_u: array<f32, 256>;\n");
     }
-    let wdep = format!("{HELPERS}{}", kg.item_src());
+    let wdep = format!("{HELPERS}{}", kg.item_src_u32());
     s.push_str(&patch_weight_index(&wdep, "w_u32", "w_u32", "params.w_off_g"));
     let (bu, ipbu) = match ku {
         Some(k) => {
             let (beu, bbu, ipbu) = k.geom();
-            let wdep_u = format!("{HELPERS}{}", k.item_src());
+            let wdep_u = format!("{HELPERS}{}", k.item_src_u32());
             // The up bank's own routines (`item_dot_b`, ...) reading `w2_u32`.
             s.push_str(&patch_weight_index(&rename_fns(&wdep_u), "w_u32", "w2_u32", "params.w_off_u"));
             assert_eq!(beu, be, "gate / up kinds must share the activation block width");
