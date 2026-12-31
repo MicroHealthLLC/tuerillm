@@ -609,7 +609,7 @@ pub fn mask_window_row_bytes(
 pub const WEIGHT_PAD_BYTES: usize = 16;
 
 /// Upload `bytes` followed by [`WEIGHT_PAD_BYTES`] zero bytes.
-pub(crate) fn upload_padded(stream: &Arc<CudaStream>, bytes: &[u8]) -> Result<CudaSlice<u8>> {
+pub fn upload_padded(stream: &Arc<CudaStream>, bytes: &[u8]) -> Result<CudaSlice<u8>> {
     let mut dev = stream.alloc_zeros::<u8>(bytes.len() + WEIGHT_PAD_BYTES)?;
     stream.memcpy_htod(bytes, &mut dev.slice_mut(0..bytes.len()))?;
     Ok(dev)
