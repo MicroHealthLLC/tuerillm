@@ -28,6 +28,7 @@ use crate::gpu_decode::{
     PARAM_SLOTS, SHARED_GATE_ADD_WGSL,
 };
 use crate::gpu_inkling::{ink_route_fused_wgsl, INK_GROUP_JOBS_WGSL};
+use crate::gpu_qwen4_rec::{skip_set, BgCache, Q4Rec};
 use crate::gpu_qwen4_shaders::*;
 use crate::gpu_sample::{GpuSampler, SampleReq};
 use crate::moe_shaders::{MoeCombineParams, MoeRouteParams, MulMatIdParams, MOE_JOB_STRIDE};
@@ -68,6 +69,7 @@ struct Q4Pipes {
     select: wgpu::ComputePipeline,
     attn: wgpu::ComputePipeline,
     route: wgpu::ComputePipeline,
+    route_ser: wgpu::ComputePipeline,
     group_jobs: wgpu::ComputePipeline,
     l_expand: wgpu::BindGroupLayout,
     l_hc_in: wgpu::BindGroupLayout,
@@ -166,7 +168,8 @@ impl Q4Pipes {
             pool: make("q4-pool", Q4_POOL_WGSL, &l_pool),
             select: make("q4-select", Q4_SELECT_WGSL, &l_select),
             attn: make("q4-attn", Q4_ATTN_WGSL, &l_attn),
-            route: make("q4-route", &ink_route_fused_wgsl(), &l_route),
+            route: make("q4-route", Q4_ROUTE_WGSL, &l_route),
+            route_ser: make("q4-route-ser", &ink_route_fused_wgsl(), &l_route),
             group_jobs: make("q4-group-jobs", INK_GROUP_JOBS_WGSL, &l_group_jobs),
             l_expand,
             l_hc_in,
@@ -334,6 +337,11 @@ pub(crate) struct Qwen4GpuDecoder {
     sampler: Option<GpuSampler>,
     sample_req: Option<SampleReq>,
     sample_out: Option<SampleCandidates>,
+    /// Bind groups of the recorded graph, reused across tokens (cleared whenever a buffer is (re)allocated).
+    bg_cache: std::cell::RefCell<BgCache>,
+    skip: std::cell::OnceCell<std::collections::HashSet<usize>>,
+    /// Submit the graph every this many layers (`TLLM_Q4_FLUSH`, `0` = one submit per graph).
+    flush_every: usize,
 }
 
 fn rd_buf(device: &wgpu::Device, label: &str, floats: usize) -> wgpu::Buffer {
@@ -772,6 +780,15 @@ impl Qwen4GpuDecoder {
                 .then(|| GpuSampler::new(device, desc.vocab_unpadded)),
             sample_req: None,
             sample_out: None,
+            bg_cache: std::cell::RefCell::new(HashMap::new()),
+            skip: std::cell::OnceCell::new(),
+            flush_every: std::env::var("TLLM_Q4_FLUSH").ok().and_then(|v| v.parse::<usize>().ok()).map_or(8, |v| {
+                if v == 0 {
+                    usize::MAX
+                } else {
+                    v
+                }
+            }),
             desc,
         })
     }
@@ -800,6 +817,7 @@ impl Qwen4GpuDecoder {
     }
 
     pub(crate) fn free_seq(&mut self, seq: SeqId) {
+        self.bg_cache.get_mut().clear();
         self.seqs.remove(&seq);
     }
 
@@ -855,6 +873,7 @@ impl Qwen4GpuDecoder {
         check_buf_limit(new_m * dm.hc * dm.n * 4, lim, "residual streams")?;
         check_buf_limit(new_m * d.n_used * dm.n * 4, lim, "moe down")?;
         self.s = Scratch::allocate(&accel.device, &self.desc, &self.dims, new_m, self.wave_cap);
+        self.bg_cache.get_mut().clear();
         Ok(())
     }
 
@@ -929,6 +948,7 @@ impl Qwen4GpuDecoder {
             crate::profile::submit(&accel.queue, enc.finish());
         }
         entry.cap = new_cap;
+        self.bg_cache.get_mut().clear();
         // RoPE tables cover every position (and block start) up to the capacity.
         if self.rope_cap < new_cap {
             let (c, s) = rope_tables(dm.half, desc.n_rot, desc.rope_base, new_cap);
@@ -1162,6 +1182,10 @@ impl Qwen4GpuDecoder {
             reads.push((&s.staging_logits, n_rows * vocab));
         }
         let logits = if reads.is_empty() {
+            if sample_req.is_some() {
+                // Nothing else polls the device: complete the submitted graph so the sample record's map fires.
+                crate::profile::wait(device);
+            }
             None
         } else {
             let r = read_staging(device, &reads);
@@ -1215,6 +1239,7 @@ impl Qwen4GpuDecoder {
             (&ip.select, "q4/select"),
             (&ip.attn, "q4/attn"),
             (&ip.route, "q4/route"),
+            (&ip.route_ser, "q4/route_ser"),
             (&ip.group_jobs, "q4/group_jobs"),
             (&self.shared_gate_pipe, "q4/shared_gate"),
         ] {
@@ -1237,23 +1262,28 @@ impl Qwen4GpuDecoder {
         let pass = enc
             .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("q4_graph"), timestamp_writes: None })
             .forget_lifetime();
-        let mut r = Rec {
-            device: &accel.device,
-            queue: &accel.queue,
-            params: &self.params,
-            pass: Some(pass),
-            slot: slot_start,
-            max_wg: accel.pipelines.max_workgroups_per_dim,
-            enc: None,
-            timer: None,
-        };
+        let skip = self.skip.get_or_init(|| skip_set(&self.kernel_names(accel)));
+        let mut cache = self.bg_cache.borrow_mut();
+        let mut r = Q4Rec::new(
+            &accel.device,
+            &accel.queue,
+            &self.params,
+            pass,
+            slot_start,
+            accel.pipelines.max_workgroups_per_dim,
+            &mut cache,
+            skip,
+        );
+        // The recorder owns the encoder while the graph is recorded: kernel profiling opens one pass per dispatch,
+        // and the graph submits itself in segments (see `Gb::flush`) so the GPU starts before the host is done.
+        let fresh = accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("q4_idle") });
+        r.enc = Some(std::mem::replace(enc, fresh));
         if let Some(t) = timer.take() {
-            let fresh = accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("q4_idle") });
-            r.enc = Some(std::mem::replace(enc, fresh));
             r.timer = Some(t);
         }
         let mut gb = Gb { d: self, accel, r, m: a.m, pos0: a.pos0 };
         let run = gb.run(gs, a);
+        gb.r.write_params();
         let slot = gb.r.slot;
         gb.r.pass = None;
         let back = gb.r.enc.take();
@@ -1279,7 +1309,7 @@ struct GraphArgs {
 struct Gb<'a, 'r> {
     d: &'a Qwen4GpuDecoder,
     accel: &'a WgpuAccel,
-    r: Rec<'r>,
+    r: Q4Rec<'r>,
     m: usize,
     pos0: usize,
 }
@@ -1472,6 +1502,24 @@ impl<'a, 'r> Gb<'a, 'r> {
         )
     }
 
+    /// Submit what has been recorded so far and continue in a fresh pass. Overlaps host recording with GPU
+    /// execution (a 40-layer decode graph costs ~8 ms to record). A no-op while kernels are profiled.
+    fn flush(&mut self) {
+        if self.r.timer.is_some() || self.d.flush_every == usize::MAX {
+            return;
+        }
+        self.r.write_params();
+        let Some(enc) = self.r.enc.as_mut() else { return };
+        self.r.pass = None;
+        let fresh = self.accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("q4_seg") });
+        let done = std::mem::replace(enc, fresh);
+        crate::profile::submit(&self.accel.queue, done.finish());
+        self.r.pass = Some(
+            enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("q4_graph"), timestamp_writes: None })
+                .forget_lifetime(),
+        );
+    }
+
     fn run(&mut self, gs: &GpuSeq, a: &GraphArgs) -> Result<()> {
         let d = self.d;
         let s = &d.s;
@@ -1522,6 +1570,9 @@ impl<'a, 'r> Gb<'a, 'r> {
             self.hc_mix(&l.ffn_hc, &lb.ffn_hc, Some(&s.blk), 0, m)?;
             self.moe(il, lb)?;
             pending = Some(&s.moe_out);
+            if il + 1 < desc.layers.len() && (il == 1 || (il + 1) % d.flush_every == 0) {
+                self.flush();
+            }
         }
 
         if let Some(row) = a.logits_row {
@@ -1792,8 +1843,9 @@ impl<'a, 'r> Gb<'a, 'r> {
             weights_scale: desc.weights_scale,
             _p: (il * top_k) as u32,
         };
+        let route = if desc.n_experts <= 256 && top_k <= 16 { &d.ip.route } else { &d.ip.route_ser };
         self.r.dispatch(
-            &d.ip.route,
+            route,
             &d.ip.l_route,
             &[&s.moe_logits, &d.dummy, &s.moe_route, &s.moe_jobs, &s.moe_jobs_dn, &s.route_hist],
             bytemuck::bytes_of(&prm),
