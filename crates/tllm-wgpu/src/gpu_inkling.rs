@@ -57,17 +57,17 @@ const ARENA_BUDGET_BYTES: u64 = 96 << 20;
 /// Upper bound on tokens recorded into one verify submission.
 /// Most KV splits of the decode attention.
 const ATTN_MAX_SPLITS: usize = 16;
-/// Shortest attended range that is worth splitting (`TLLM_WGPU_INK_ATTN_SPLIT_MIN` overrides; tests force `1`).
 /// Layers recorded between intermediate submits of a decode graph (`TLLM_WGPU_INK_SUBMIT_EVERY`, 0 = one submit).
 fn submit_every() -> usize {
     static E: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *E.get_or_init(|| std::env::var("TLLM_WGPU_INK_SUBMIT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
 }
 
+/// Shortest attended range that is worth splitting (`TLLM_WGPU_INK_ATTN_SPLIT_MIN` overrides; tests force `1`).
 fn attn_split_min_len() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("TLLM_WGPU_INK_ATTN_SPLIT_MIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(512)
+        std::env::var("TLLM_WGPU_INK_ATTN_SPLIT_MIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(129)
     })
 }
 const MAX_WAVE_TOKENS: usize = 16;
@@ -136,13 +136,22 @@ fn main(
         var a2: f32 = 0.0;
         var a3: f32 = 0.0;
         if (s < ns) {
-            for (var d: u32 = lane; d < h; d = d + 32u) {
-                let x = load_state(s, row, d);
-                ss = ss + x * x;
-                a0 = a0 + x * query[d];
-                if (nq > 1u) { a1 = a1 + x * query[h + d]; }
-                if (nq > 2u) { a2 = a2 + x * query[2u * h + d]; }
-                if (nq > 3u) { a3 = a3 + x * query[3u * h + d]; }
+            // Four independent loads in flight per lane (the loop is latency bound, not bandwidth bound).
+            for (var d0: u32 = lane; d0 < h; d0 = d0 + 128u) {
+                var xv: array<f32, 4>;
+                for (var u: u32 = 0u; u < 4u; u = u + 1u) {
+                    let d = d0 + u * 32u;
+                    xv[u] = select(0.0, load_state(s, row, min(d, h - 1u)), d < h);
+                }
+                for (var u: u32 = 0u; u < 4u; u = u + 1u) {
+                    let d = min(d0 + u * 32u, h - 1u);
+                    let x = xv[u];
+                    ss = ss + x * x;
+                    a0 = a0 + x * query[d];
+                    if (nq > 1u) { a1 = a1 + x * query[h + d]; }
+                    if (nq > 2u) { a2 = a2 + x * query[2u * h + d]; }
+                    if (nq > 3u) { a3 = a3 + x * query[3u * h + d]; }
+                }
             }
         }
         red[tid] = ss;
@@ -200,12 +209,20 @@ fn main(
         var o1: f32 = 0.0;
         var o2: f32 = 0.0;
         var o3: f32 = 0.0;
-        for (var s: u32 = 0u; s < ns; s = s + 1u) {
-            let x = load_state(s, row, d) * invs[s];
-            o0 = o0 + sc[s] * x;
-            if (nq > 1u) { o1 = o1 + sc[128u + s] * x; }
-            if (nq > 2u) { o2 = o2 + sc[256u + s] * x; }
-            if (nq > 3u) { o3 = o3 + sc[384u + s] * x; }
+        for (var s0: u32 = 0u; s0 < ns; s0 = s0 + 8u) {
+            var xv: array<f32, 8>;
+            for (var u: u32 = 0u; u < 8u; u = u + 1u) {
+                let s = min(s0 + u, ns - 1u);
+                xv[u] = select(0.0, load_state(s, row, d) * invs[s], s0 + u < ns);
+            }
+            for (var u: u32 = 0u; u < 8u; u = u + 1u) {
+                let s = min(s0 + u, ns - 1u);
+                let x = xv[u];
+                o0 = o0 + sc[s] * x;
+                if (nq > 1u) { o1 = o1 + sc[128u + s] * x; }
+                if (nq > 2u) { o2 = o2 + sc[256u + s] * x; }
+                if (nq > 3u) { o3 = o3 + sc[384u + s] * x; }
+            }
         }
         out0[r * h + d] = o0;
         if (nq > 1u) { out1[r * h + d] = o1; }
@@ -451,7 +468,7 @@ struct Params {
 @group(0) @binding(1) var<storage, read> q: array<f32>;
 @group(0) @binding(2) var<storage, read> rr: array<f32>;
 @group(0) @binding(3) var<storage, read> sinks: array<f32>;
-@group(0) @binding(4) var<storage, read> kc: array<f32>;
+@group(0) @binding(4) var<storage, read> kc: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> vc: array<f32>;
 @group(0) @binding(6) var<storage, read> relb: array<f32>;
 @group(0) @binding(7) var<storage, read> gate: array<f32>;
@@ -508,8 +525,24 @@ fn main(
             let kp = start + tid;
             let base = kp * kvd + kvh * hd;
             var dot_acc: f32 = 0.0;
-            for (var d: u32 = 0u; d < hd; d = d + 1u) {
-                dot_acc = dot_acc + qs[d] * kc[base + d];
+            if ((hd & 15u) == 0u && (base & 3u) == 0u) {
+                // 128-bit loads, four in flight per thread.
+                let b4 = base >> 2u;
+                for (var d4: u32 = 0u; d4 < (hd >> 2u); d4 = d4 + 4u) {
+                    let k0 = kc[b4 + d4];
+                    let k1 = kc[b4 + d4 + 1u];
+                    let k2 = kc[b4 + d4 + 2u];
+                    let k3 = kc[b4 + d4 + 3u];
+                    let d = d4 * 4u;
+                    dot_acc = dot_acc + dot(vec4<f32>(qs[d], qs[d + 1u], qs[d + 2u], qs[d + 3u]), k0)
+                        + dot(vec4<f32>(qs[d + 4u], qs[d + 5u], qs[d + 6u], qs[d + 7u]), k1)
+                        + dot(vec4<f32>(qs[d + 8u], qs[d + 9u], qs[d + 10u], qs[d + 11u]), k2)
+                        + dot(vec4<f32>(qs[d + 12u], qs[d + 13u], qs[d + 14u], qs[d + 15u]), k3);
+                }
+            } else {
+                for (var d: u32 = 0u; d < hd; d = d + 1u) {
+                    dot_acc = dot_acc + qs[d] * kc[(base + d) >> 2u][(base + d) & 3u];
+                }
             }
             let dist = abs_pos - kp;
             var rb: f32 = 0.0;
@@ -529,18 +562,32 @@ fn main(
             bm = max(bm, sc[j]);
         }
         let corr = exp(m - bm);
+        workgroupBarrier();
+        if (tid < n) {
+            sc[tid] = exp(sc[tid] - bm);
+        }
+        workgroupBarrier();
         l = l * corr;
         acc0 = acc0 * corr;
         acc1 = acc1 * corr;
-        for (var j: u32 = 0u; j < n; j = j + 1u) {
-            let pr = exp(sc[j] - bm);
-            l = l + pr;
-            let vb = (start + j) * kvd + kvh * hd;
-            if (tid < hd) {
-                acc0 = acc0 + pr * vc[vb + tid];
+        let t0 = min(tid, hd - 1u);
+        let t1 = min(tid + 128u, hd - 1u);
+        for (var j0: u32 = 0u; j0 < n; j0 = j0 + 4u) {
+            // Four independent V loads in flight; `exp` was evaluated once per key above.
+            var pr: array<f32, 4>;
+            var va: array<f32, 4>;
+            var vbv: array<f32, 4>;
+            for (var u: u32 = 0u; u < 4u; u = u + 1u) {
+                let j = min(j0 + u, n - 1u);
+                let vb = (start + j) * kvd + kvh * hd;
+                pr[u] = select(0.0, sc[j], j0 + u < n);
+                va[u] = vc[vb + t0];
+                vbv[u] = vc[vb + t1];
             }
-            if (tid + 128u < hd) {
-                acc1 = acc1 + pr * vc[vb + tid + 128u];
+            for (var u: u32 = 0u; u < 4u; u = u + 1u) {
+                l = l + pr[u];
+                acc0 = acc0 + pr[u] * va[u];
+                acc1 = acc1 + pr[u] * vbv[u];
             }
         }
         m = bm;
@@ -582,7 +629,7 @@ struct Params {
 @group(0) @binding(1) var<storage, read> q: array<f32>;
 @group(0) @binding(2) var<storage, read> rr: array<f32>;
 @group(0) @binding(3) var<storage, read> sinks: array<f32>;
-@group(0) @binding(4) var<storage, read> kc: array<f32>;
+@group(0) @binding(4) var<storage, read> kc: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> vc: array<f32>;
 @group(0) @binding(6) var<storage, read> relb: array<f32>;
 @group(0) @binding(7) var<storage, read_write> part: array<f32>;
@@ -639,8 +686,24 @@ fn main(
             let kp = start + tid;
             let base = kp * kvd + kvh * hd;
             var dot_acc: f32 = 0.0;
-            for (var d: u32 = 0u; d < hd; d = d + 1u) {
-                dot_acc = dot_acc + qs[d] * kc[base + d];
+            if ((hd & 15u) == 0u && (base & 3u) == 0u) {
+                // 128-bit loads, four in flight per thread.
+                let b4 = base >> 2u;
+                for (var d4: u32 = 0u; d4 < (hd >> 2u); d4 = d4 + 4u) {
+                    let k0 = kc[b4 + d4];
+                    let k1 = kc[b4 + d4 + 1u];
+                    let k2 = kc[b4 + d4 + 2u];
+                    let k3 = kc[b4 + d4 + 3u];
+                    let d = d4 * 4u;
+                    dot_acc = dot_acc + dot(vec4<f32>(qs[d], qs[d + 1u], qs[d + 2u], qs[d + 3u]), k0)
+                        + dot(vec4<f32>(qs[d + 4u], qs[d + 5u], qs[d + 6u], qs[d + 7u]), k1)
+                        + dot(vec4<f32>(qs[d + 8u], qs[d + 9u], qs[d + 10u], qs[d + 11u]), k2)
+                        + dot(vec4<f32>(qs[d + 12u], qs[d + 13u], qs[d + 14u], qs[d + 15u]), k3);
+                }
+            } else {
+                for (var d: u32 = 0u; d < hd; d = d + 1u) {
+                    dot_acc = dot_acc + qs[d] * kc[(base + d) >> 2u][(base + d) & 3u];
+                }
             }
             let dist = abs_pos - kp;
             var rb: f32 = 0.0;
@@ -660,18 +723,32 @@ fn main(
             bm = max(bm, sc[j]);
         }
         let corr = exp(m - bm);
+        workgroupBarrier();
+        if (tid < n) {
+            sc[tid] = exp(sc[tid] - bm);
+        }
+        workgroupBarrier();
         l = l * corr;
         acc0 = acc0 * corr;
         acc1 = acc1 * corr;
-        for (var j: u32 = 0u; j < n; j = j + 1u) {
-            let pr = exp(sc[j] - bm);
-            l = l + pr;
-            let vb = (start + j) * kvd + kvh * hd;
-            if (tid < hd) {
-                acc0 = acc0 + pr * vc[vb + tid];
+        let t0 = min(tid, hd - 1u);
+        let t1 = min(tid + 128u, hd - 1u);
+        for (var j0: u32 = 0u; j0 < n; j0 = j0 + 4u) {
+            // Four independent V loads in flight; `exp` was evaluated once per key above.
+            var pr: array<f32, 4>;
+            var va: array<f32, 4>;
+            var vbv: array<f32, 4>;
+            for (var u: u32 = 0u; u < 4u; u = u + 1u) {
+                let j = min(j0 + u, n - 1u);
+                let vb = (start + j) * kvd + kvh * hd;
+                pr[u] = select(0.0, sc[j], j0 + u < n);
+                va[u] = vc[vb + t0];
+                vbv[u] = vc[vb + t1];
             }
-            if (tid + 128u < hd) {
-                acc1 = acc1 + pr * vc[vb + tid + 128u];
+            for (var u: u32 = 0u; u < 4u; u = u + 1u) {
+                l = l + pr[u];
+                acc0 = acc0 + pr[u] * va[u];
+                acc1 = acc1 + pr[u] * vbv[u];
             }
         }
         m = bm;
@@ -3007,7 +3084,7 @@ impl<'a, 'r> Gb<'a, 'r> {
                 if swa { self.pos0 - self.pos0.min(desc.sliding_window - desc.sliding_window.min(1)) } else { 0 };
             let len = k_end - k_start;
             if m == 1 && len >= attn_split_min_len() {
-                let chunk = len.div_ceil(ATTN_MAX_SPLITS).div_ceil(128).max(2) * 128;
+                let chunk = len.div_ceil(ATTN_MAX_SPLITS).div_ceil(128).max(1) * 128;
                 let nsplit = len.div_ceil(chunk);
                 let prm = AttnParams { chunk: chunk as u32, nsplit: nsplit as u32, ..prm };
                 self.r.dispatch(
