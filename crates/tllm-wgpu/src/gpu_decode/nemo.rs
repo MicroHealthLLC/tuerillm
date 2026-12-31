@@ -551,10 +551,7 @@ impl NemoGpuDecoder {
                     dm.dn_v = dm.dn_v.max(vd);
                     dm.dn_nv3 = dm.dn_nv3.max(r * g.nv);
                     dm.dn_gram = dm.dn_gram.max(g.nk * 16);
-                    gdp_dims.push(Some(GdpDims {
-                        conv_floats: (g.d_conv - 1) * cd,
-                        state_floats: g.nv * g.dk * g.dv,
-                    }));
+                    gdp_dims.push(Some(GdpDims { conv_floats: (g.d_conv - 1) * cd, state_floats: g.nv * g.dk * g.dv }));
                 }
                 NemoMixDesc::Attn { wq, wk, wv, wo } => {
                     if !([wq, wk, wv, wo].iter().all(|w| check_w(w, true)))
@@ -615,7 +612,8 @@ impl NemoGpuDecoder {
             return None;
         }
         let kv_row = hd;
-        let max_tokens = (accel.max_single_buf as usize / (kv_row * 4).max(1)).min(desc.max_context.max(1)).min(1 << 20);
+        let max_tokens =
+            (accel.max_single_buf as usize / (kv_row * 4).max(1)).min(desc.max_context.max(1)).min(1 << 20);
         let lim = accel.max_single_buf as usize;
         if desc.vocab * 4 > lim || max_tokens < 64 {
             reject("buffer limits");

@@ -39,7 +39,7 @@ pub(crate) use dory2::Dory2Model;
 #[doc(hidden)]
 pub use inkling2::{build_synthetic_inkling2_loop_gguf, build_synthetic_inkling2_nvfp4_gguf};
 pub(crate) use inkling2::{InkDesc, InkLayerDesc, InkLoopDesc, InkWRef};
-pub(crate) use nemo_desc::{NemoDesc, NemoFfnDesc, NemoMixDesc, HC_FLOATS};
+pub(crate) use nemo_desc::{NemoDesc, NemoFfnDesc, NemoGdpDesc, NemoMixDesc, HC_FLOATS};
 pub(crate) use qwen4::{Q4Desc, Q4Hc, Q4Mix, Q4Ple};
 
 pub use crate::config::{

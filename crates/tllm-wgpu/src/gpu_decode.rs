@@ -39,10 +39,12 @@ mod fused;
 mod mimo;
 mod nemh;
 mod nemo;
-pub(crate) use nemo::NemoGpuDecoder;
 pub(crate) use mimo::upload_split_qkv;
+pub(crate) use nemo::NemoGpuDecoder;
 #[cfg(test)]
 mod mimo_test;
+#[cfg(test)]
+mod nemo_test;
 mod ssm;
 
 pub(crate) const PARAM_SLOT: u64 = 256;

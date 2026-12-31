@@ -19,8 +19,8 @@ use crate::cpu::{
 use crate::device::{open_device, WgpuAdapterInfo};
 use crate::file_views::FileViews;
 use crate::gpu_decode::GpuDecoder;
-use crate::gpu_inkling::InklingGpuDecoder;
 use crate::gpu_decode::NemoGpuDecoder;
+use crate::gpu_inkling::InklingGpuDecoder;
 use crate::gpu_qwen4::Qwen4GpuDecoder;
 use crate::gpu_sample::SampleReq;
 use crate::metal_mem::{upload_weight, Backing};
@@ -1646,10 +1646,7 @@ impl WgpuBackend {
 
     /// Whether the single-command-buffer GPU-resident graph is active.
     pub fn resident_decode_active(&self) -> bool {
-        self.decoder.is_some()
-            || self.ink_decoder.is_some()
-            || self.q4_decoder.is_some()
-            || self.nemo_decoder.is_some()
+        self.decoder.is_some() || self.ink_decoder.is_some() || self.q4_decoder.is_some() || self.nemo_decoder.is_some()
     }
 
     /// Whether decode steps may reduce the logits on the GPU (`TLLM_WGPU_GPU_SAMPLE=0` disables).
