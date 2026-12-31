@@ -334,6 +334,12 @@ pub struct UniversalBackend {
     dws_failed: bool,
     /// The decode body below can run this model (separate QKV, dense FFN, no MLA).
     graph_eligible: bool,
+    /// Split-K W8A8 GEMM + `head_dim` 128/256/512 decode attention from the Gemma kernel set.
+    gk: Option<crate::gemma::gk::GemmaK>,
+    /// Smallest batch routed to the split-K GEMM (`TLLM_UNIVERSAL_SK_MIN`, default 12).
+    sk_min: u32,
+    /// Smallest batch routed to the W4A8 split-K GEMM (`TLLM_UNIVERSAL_W4SK_MIN`, default 2).
+    w4_sk_min: u32,
     cuda_graphs: bool,
     graph_max_bs: usize,
     graph_sizes: Vec<usize>,
@@ -381,7 +387,8 @@ struct DecodeWs {
     mid: CudaSlice<f32>,
     up_buf: CudaSlice<f32>,
     logits: CudaSlice<f32>,
-    x_act: Option<CudaSlice<u8>>,
+    /// `ActQ8` activation scratch shared by every quantized matmul of a decode step.
+    act: CudaSlice<u8>,
     argmax: CudaSlice<u32>,
     pinned: PinnedHostArena,
     ids_h: Vec<u32>,
@@ -635,6 +642,12 @@ impl UniversalBackend {
             k.reserve_gemm_pipe(max_w, 4096 * max_in)?;
         }
 
+        // The BF16 / F16 LM head (large vocab x hidden) is streamed by the bf16 tensor-core GEMM at batch >= 12; it only
+        // needs the activation scratch (a no-op when the 4-bit path above already reserved a larger one).
+        if matches!(output.as_ref().unwrap_or(&token_embd).ty, GgmlType::BF16 | GgmlType::F16) {
+            k.reserve_gemm_pipe(8, 128 * cfg.hidden)?;
+        }
+
         let kv_dtype = KvDtype::resolve(&opts.kv_cache_dtype, opts.cc)?;
         let block_size = opts.kv_block_size.max(8);
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
@@ -665,6 +678,14 @@ impl UniversalBackend {
                 matches!(l.qkv, QkvProj::Separate { .. })
                     && matches!(l.ffn, FfnProj::Dense { fused_gate_up: false, .. })
             });
+        let gk = if graph_eligible && !std::env::var("TLLM_UNIVERSAL_GK").is_ok_and(|v| v == "0") {
+            crate::gemma::gk::GemmaK::load_with(&ctx, &s, true).unwrap_or_else(|e| {
+                tracing::warn!("split-K / decode-attention kernels unavailable ({e:#}); using the shared kernels");
+                None
+            })
+        } else {
+            None
+        };
         let half = cfg.rope_dim / 2;
         let inv = |swa: bool| -> Vec<f64> {
             let base = if swa { cfg.rope_base_swa } else { cfg.rope_base };
@@ -703,6 +724,9 @@ impl UniversalBackend {
             dws: None,
             dws_failed: false,
             graph_eligible,
+            gk,
+            sk_min: std::env::var("TLLM_UNIVERSAL_SK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(12),
+            w4_sk_min: std::env::var("TLLM_UNIVERSAL_W4SK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(2),
             cuda_graphs: !std::env::var("TLLM_UNIVERSAL_GRAPH").is_ok_and(|v| v == "0"),
             graph_max_bs: 64,
             graph_sizes: Vec::new(),
@@ -1155,7 +1179,7 @@ impl UniversalBackend {
             mid: rows(inter)?,
             up_buf: rows(inter)?,
             logits: rows(c.vocab)?,
-            x_act: h.is_multiple_of(32).then(|| s.alloc_zeros::<u8>((h / 32) * 40)).transpose()?,
+            act: s.alloc_zeros::<u8>(cap_b * (h.max(q_dim).max(inter) / 32 + 1) * 40)?,
             argmax: s.alloc_zeros::<u32>(cap_b)?,
             pinned: PinnedHostArena::with_capacity(s.context(), 8 << 20),
             ids_h: vec![0; cap_b],
@@ -1337,6 +1361,66 @@ impl UniversalBackend {
         Ok((0..b_actual).map(|bi| StepLogits::Full(all[bi * v..(bi + 1) * v].to_vec())).collect())
     }
 
+    /// `y = x . W^T` for the decode body: `Q8_0` weights at `sk_min <= m <= 64` with a pre-quantized activation go
+    /// through the split-K tensor-core W8A8 GEMM (fills every SM at small batch); everything else through
+    /// [`QuantWeight::matmul`].
+    fn mm_ws(
+        &self,
+        w: &QuantWeight,
+        y: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        act: Option<&CudaSlice<u8>>,
+        m: u32,
+    ) -> Result<()> {
+        if let (Some(g), Some(a)) = (&self.gk, act) {
+            if w.ty == GgmlType::Q8_0
+                && m >= self.sk_min
+                && m <= 64
+                && g.w8a8_sk(y, &w.bytes, a, m, w.n_in as u32, w.n_out as u32)?
+            {
+                if w.has_out_scale() {
+                    self.k.scale(y, w.out_scale, m * w.n_out as u32)?;
+                }
+                return Ok(());
+            }
+        }
+        if matches!(w.ty, GgmlType::BF16 | GgmlType::F16)
+            && m >= self.sk_min
+            && !w.has_out_scale()
+            && self.k.gemm_half_pipe(y, &w.bytes, x, m, w.n_in as u32, w.n_out as u32, w.ty == GgmlType::F16)?
+        {
+            return Ok(());
+        }
+        if let (Some(g), Some(a)) = (&self.gk, act) {
+            if matches!(w.ty, GgmlType::Q4_0 | GgmlType::Q4_1)
+                && m >= self.w4_sk_min
+                && m <= 64
+                && g.w4_sk(y, &w.bytes, a, m, w.n_in as u32, w.n_out as u32, w.ty == GgmlType::Q4_1)?
+            {
+                if w.has_out_scale() {
+                    self.k.scale(y, w.out_scale, m * w.n_out as u32)?;
+                }
+                return Ok(());
+            }
+        }
+        w.matmul(&self.k, y, x, act, m)
+    }
+
+    /// Quantize `rows x n_in` activations into `act` (`ActQ8`) when `n_in` allows it.
+    fn quant_ws<'a>(
+        &self,
+        act: &'a mut CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        rows: usize,
+        n_in: usize,
+    ) -> Result<Option<&'a CudaSlice<u8>>> {
+        if !n_in.is_multiple_of(32) {
+            return Ok(None);
+        }
+        self.k.quantize_act_q8(act, x, (rows * n_in / 32) as u32)?;
+        Ok(Some(act))
+    }
+
     /// The captured/eager decode kernels for `b` rows. No allocation, no host copy, no host sync.
     fn decode_body(&mut self, ws: &mut DecodeWs, b: usize, bt_stride: usize, greedy: bool) -> Result<()> {
         let m = b as u32;
@@ -1344,6 +1428,8 @@ impl UniversalBackend {
         let hu = h as u32;
         let vocab = self.cfg.vocab;
         let bh = (b * h) as u32;
+        let q_dim = self.cfg.n_q_heads * self.cfg.head_dim;
+        let kv_dim = self.cfg.n_kv_heads * self.cfg.head_dim;
 
         self.token_embd.gather(&self.k, &mut ws.x, &ws.ids, m)?;
         if self.cfg.scale_embd_sqrt {
@@ -1353,20 +1439,44 @@ impl UniversalBackend {
             self.apply_norm(&mut ws.tmp, &ws.x, en_w, self.embd_norm_b.as_ref(), m, hu)?;
             self.s.memcpy_dtod(&ws.tmp.slice(0..b * h), &mut ws.x.slice_mut(0..b * h))?;
         }
-        let use_act = b == 1 && ws.x_act.is_some();
 
         for il in 0..self.cfg.n_layers {
             let swa = self.cfg.is_swa[il];
             let window = if swa { self.cfg.sliding_window } else { 0 };
             let (cos, sin) = if swa { (&ws.cos_s, &ws.sin_s) } else { (&ws.cos_g, &ws.sin_g) };
             let lw = &self.layers[il];
+            let QkvProj::Separate { wq, wk, wv, bq, bk, bv } = &lw.qkv else {
+                bail!("decode graph path needs separate QKV projections");
+            };
 
             self.apply_norm(&mut ws.normed, &ws.x, &lw.attn_norm_w, lw.attn_norm_b.as_ref(), m, hu)?;
-            if use_act {
-                self.k.quantize_act_q8(ws.x_act.as_mut().unwrap(), &ws.normed, (h / 32) as u32)?;
+            let act = self.quant_ws(&mut ws.act, &ws.normed, b, h)?;
+            self.mm_ws(wq, &mut ws.q, &ws.normed, act, m)?;
+            self.mm_ws(wk, &mut ws.kbuf, &ws.normed, act, m)?;
+            self.mm_ws(wv, &mut ws.vbuf, &ws.normed, act, m)?;
+            for (buf, bias, dim) in [(&mut ws.q, bq, q_dim), (&mut ws.kbuf, bk, kv_dim), (&mut ws.vbuf, bv, kv_dim)] {
+                if let Some(bias) = bias {
+                    self.k.bias_add_rows(buf, bias, m, dim as u32)?;
+                }
             }
-            let x_act = if use_act { ws.x_act.as_ref() } else { None };
-            self.project_qkv(lw, &ws.normed, x_act, &mut ws.q, &mut ws.kbuf, &mut ws.vbuf, b)?;
+            if let Some(qn) = &lw.q_norm {
+                self.k.rms_norm_inplace(
+                    &mut ws.q,
+                    qn,
+                    self.cfg.eps,
+                    (b * self.cfg.n_q_heads) as u32,
+                    self.cfg.head_dim as u32,
+                )?;
+            }
+            if let Some(kn) = &lw.k_norm {
+                self.k.rms_norm_inplace(
+                    &mut ws.kbuf,
+                    kn,
+                    self.cfg.eps,
+                    (b * self.cfg.n_kv_heads) as u32,
+                    self.cfg.head_dim as u32,
+                )?;
+            }
 
             if self.cfg.rope_dim > 0 {
                 for (buf, nh) in [(&mut ws.q, self.cfg.n_q_heads), (&mut ws.kbuf, self.cfg.n_kv_heads)] {
@@ -1384,26 +1494,49 @@ impl UniversalBackend {
             }
 
             self.kv_pool.write_layer(&self.k, il, &ws.kbuf, &ws.vbuf, &ws.slots, m)?;
-            self.k.paged_attn_decode(
-                &mut ws.attn,
-                &ws.q,
-                &self.kv_pool.k_pools[il],
-                &self.kv_pool.v_pools[il],
-                &ws.btable,
-                &ws.seq_lens,
-                m,
-                bt_stride as u32,
-                self.kv_pool.block_size as u32,
-                self.cfg.n_q_heads as u32,
-                self.cfg.n_kv_heads as u32,
-                self.cfg.head_dim as u32,
-                self.cfg.attn_scale,
-                window,
-                self.cfg.attn_softcap,
-                self.kv_pool.dtype.code(),
-            )?;
+            let (nq, nkv, hd) = (self.cfg.n_q_heads as u32, self.cfg.n_kv_heads as u32, self.cfg.head_dim as u32);
+            if let Some(g) = self.gk.as_ref().filter(|g| g.decode_attn_ok(nq, nkv, hd)) {
+                g.decode_attn(
+                    &mut ws.attn,
+                    &ws.q,
+                    &self.kv_pool.k_pools[il],
+                    &self.kv_pool.v_pools[il],
+                    &ws.btable,
+                    &ws.seq_lens,
+                    m,
+                    bt_stride as u32,
+                    self.kv_pool.block_size as u32,
+                    nq,
+                    nkv,
+                    hd,
+                    self.cfg.attn_scale,
+                    window,
+                    self.cfg.attn_softcap,
+                    self.kv_pool.dtype.code(),
+                )?;
+            } else {
+                self.k.paged_attn_decode(
+                    &mut ws.attn,
+                    &ws.q,
+                    &self.kv_pool.k_pools[il],
+                    &self.kv_pool.v_pools[il],
+                    &ws.btable,
+                    &ws.seq_lens,
+                    m,
+                    bt_stride as u32,
+                    self.kv_pool.block_size as u32,
+                    nq,
+                    nkv,
+                    hd,
+                    self.cfg.attn_scale,
+                    window,
+                    self.cfg.attn_softcap,
+                    self.kv_pool.dtype.code(),
+                )?;
+            }
 
-            lw.wo.matmul(&self.k, &mut ws.o, &ws.attn, None, m)?;
+            let act = self.quant_ws(&mut ws.act, &ws.attn, b, q_dim)?;
+            self.mm_ws(&lw.wo, &mut ws.o, &ws.attn, act, m)?;
             if let Some(bo) = &lw.bo {
                 self.k.bias_add_rows(&mut ws.o, bo, m, hu)?;
             }
@@ -1427,7 +1560,13 @@ impl UniversalBackend {
             let iu = inter as u32;
             let mu = (b * inter) as u32;
             if let Some(wg) = gate {
-                if b == 1 && b_up.is_none() && !wg.has_out_scale() && !up.has_out_scale() {
+                if b == 1
+                    && b_up.is_none()
+                    && !wg.has_out_scale()
+                    && !up.has_out_scale()
+                    && matches!(wg.ty, GgmlType::Q8_0 | GgmlType::MXFP4)
+                    && matches!(up.ty, GgmlType::Q8_0 | GgmlType::MXFP4)
+                {
                     self.k.ffn_gate_up_gguf(
                         &mut ws.mid,
                         &wg.bytes,
@@ -1440,8 +1579,9 @@ impl UniversalBackend {
                         self.cfg.act_kind as u32,
                     )?;
                 } else {
-                    wg.matmul(&self.k, &mut ws.mid, ffn_in, None, m)?;
-                    up.matmul(&self.k, &mut ws.up_buf, ffn_in, None, m)?;
+                    let act = self.quant_ws(&mut ws.act, ffn_in, b, h)?;
+                    self.mm_ws(wg, &mut ws.mid, ffn_in, act, m)?;
+                    self.mm_ws(up, &mut ws.up_buf, ffn_in, act, m)?;
                     if let Some(bu) = b_up {
                         self.k.bias_add_rows(&mut ws.up_buf, bu, m, iu)?;
                     }
@@ -1449,13 +1589,15 @@ impl UniversalBackend {
                     self.k.mul_assign(&mut ws.mid, &ws.up_buf, mu)?;
                 }
             } else {
-                up.matmul(&self.k, &mut ws.mid, ffn_in, None, m)?;
+                let act = self.quant_ws(&mut ws.act, ffn_in, b, h)?;
+                self.mm_ws(up, &mut ws.mid, ffn_in, act, m)?;
                 if let Some(bu) = b_up {
                     self.k.bias_add_rows(&mut ws.mid, bu, m, iu)?;
                 }
                 self.apply_act_inplace(&mut ws.mid, mu)?;
             }
-            down.matmul(&self.k, &mut ws.ffn_out, &ws.mid, None, m)?;
+            let act = self.quant_ws(&mut ws.act, &ws.mid, b, inter)?;
+            self.mm_ws(down, &mut ws.ffn_out, &ws.mid, act, m)?;
             if let Some(bd) = b_down {
                 self.k.bias_add_rows(&mut ws.ffn_out, bd, m, hu)?;
             }
@@ -1472,11 +1614,9 @@ impl UniversalBackend {
         } else {
             self.s.memcpy_dtod(&ws.x.slice(0..b * h), &mut ws.normed.slice_mut(0..b * h))?;
         }
-        if use_act {
-            self.k.quantize_act_q8(ws.x_act.as_mut().unwrap(), &ws.normed, (h / 32) as u32)?;
-        }
-        let x_act = if use_act { ws.x_act.as_ref() } else { None };
-        self.output.as_ref().unwrap_or(&self.token_embd).matmul(&self.k, &mut ws.logits, &ws.normed, x_act, m)?;
+        let act = self.quant_ws(&mut ws.act, &ws.normed, b, h)?;
+        let lm = self.output.as_ref().unwrap_or(&self.token_embd);
+        self.mm_ws(lm, &mut ws.logits, &ws.normed, act, m)?;
         let nl = (b * vocab) as u32;
         if (self.cfg.logit_scale - 1.0).abs() > f32::EPSILON {
             self.k.scale(&mut ws.logits, self.cfg.logit_scale, nl)?;

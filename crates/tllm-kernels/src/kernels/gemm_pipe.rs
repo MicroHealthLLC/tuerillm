@@ -88,6 +88,20 @@ unsafe fn mma_bf16(c: [u32; 4], a: [u32; 4], b: [u32; 2]) -> [u32; 4] {
     [c0, c1, c2, c3]
 }
 
+/// `c += a · b` (`mma.m16n8k16` f16 -> f32): same fragments as [`mma_bf16`], for FP16 weights / activations.
+#[inline(always)]
+unsafe fn mma_f16(c: [u32; 4], a: [u32; 4], b: [u32; 2]) -> [u32; 4] {
+    let (mut c0, mut c1, mut c2, mut c3) = (c[0], c[1], c[2], c[3]);
+    core::arch::asm!(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{{c0},{c1},{c2},{c3}}}, {{{a0},{a1},{a2},{a3}}}, {{{b0},{b1}}}, {{{c0},{c1},{c2},{c3}}};",
+        c0 = inout(reg32) c0, c1 = inout(reg32) c1, c2 = inout(reg32) c2, c3 = inout(reg32) c3,
+        a0 = in(reg32) a[0], a1 = in(reg32) a[1], a2 = in(reg32) a[2], a3 = in(reg32) a[3],
+        b0 = in(reg32) b[0], b1 = in(reg32) b[1],
+        options(pure, nomem, nostack),
+    );
+    [c0, c1, c2, c3]
+}
+
 #[inline(always)]
 unsafe fn st_v2_f32(p: *mut f32, a: u32, b: u32) {
     core::arch::asm!(
@@ -527,6 +541,40 @@ pub unsafe extern "ptx-kernel" fn gemm_bf16_pipe256_f32(
     k: u32,
     n_out: u32,
 ) {
+    gemm_pipe256_core::<false>(y, a, w, m, k, n_out);
+}
+
+/// FP16 twin of `gemm_bf16_pipe256_f32` (`a` = f16 activations from `cvt_f32_f16_f32`, `w` = raw f16 weights).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn gemm_f16_pipe256_f32(
+    y: *mut f32,
+    a: *const u16,
+    w: *const u16,
+    m: u32,
+    k: u32,
+    n_out: u32,
+) {
+    gemm_pipe256_core::<true>(y, a, w, m, k, n_out);
+}
+
+/// `dst[i] = f16(src[i])`, one thread per element (round-to-nearest-even, saturating to +-65504 is NOT applied).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn cvt_f32_f16_f32(dst: *mut u16, src: *const f32, n: u32) {
+    let i = _block_idx_x() as u32 * _block_dim_x() as u32 + _thread_idx_x() as u32;
+    if i < n {
+        let bits: u32;
+        core::arch::asm!(
+            "{{ .reg .b16 %h; cvt.rn.f16.f32 %h, {x}; cvt.u32.u16 {o}, %h; }}",
+            x = in(reg32) (*src.add(i as usize)).to_bits(),
+            o = out(reg32) bits,
+            options(pure, nomem, nostack),
+        );
+        *dst.add(i as usize) = bits as u16;
+    }
+}
+
+#[inline(always)]
+unsafe fn gemm_pipe256_core<const F16: bool>(y: *mut f32, a: *const u16, w: *const u16, m: u32, k: u32, n_out: u32) {
     let tid = _thread_idx_x() as u32;
     let wid = tid >> 5;
     let lane = tid & 31;
@@ -577,7 +625,8 @@ pub unsafe extern "ptx-kernel" fn gemm_bf16_pipe256_f32(
             unr!(im < 4 => {
                 let af = ldsm_x4(st + a_off + im as u32 * 16 * ROW_B as u32 + koff);
                 unr!(jn < 8 => {
-                    acc[im][jn] = mma_bf16(acc[im][jn], af, bf[jn]);
+                    acc[im][jn] =
+                        if F16 { mma_f16(acc[im][jn], af, bf[jn]) } else { mma_bf16(acc[im][jn], af, bf[jn]) };
                 });
             });
         });

@@ -5417,6 +5417,16 @@ pub mod gk {
     /// Dynamic smem of the split-K GEMM tiles `[t16, t32, t64]` (mirrors `gemma_k.rs`).
     const SK_SMEM: [u32; 3] = [91_136, 84_480, 77_824];
     const SK_NAMES: [&str; 3] = ["gemma_k_w8a8_sk_t16", "gemma_k_w8a8_sk_t32", "gemma_k_w8a8_sk_t64"];
+    /// Split-K small-batch W4A8 GEMMs `[q40 t16, t32, t64, q41 t16, t32, t64]` (Q4_0 / Q4_1 weights, `ActQ8` activations).
+    const W4SK_NAMES: [&str; 6] = [
+        "gemma_k_w4_sk_q40_t16",
+        "gemma_k_w4_sk_q40_t32",
+        "gemma_k_w4_sk_q40_t64",
+        "gemma_k_w4_sk_q41_t16",
+        "gemma_k_w4_sk_q41_t32",
+        "gemma_k_w4_sk_q41_t64",
+    ];
+    const W4SK_SMEM: [u32; 6] = [58_368, 79_872, 92_160, 66_560, 88_064, 98_304];
     /// Fused GeGLU `gate_up` prefill GEMM (`kernels/gemma_mm.rs`): 4 stages × 256 rows × 88 B.
     const GATED_NAME: &str = "gemma_mm_gated_128x128";
     const GATED_SMEM: u32 = 4 * 256 * 88;
@@ -5527,10 +5537,14 @@ pub mod gk {
         stream: Arc<CudaStream>,
         /// Decode attention `[head_dim 256, head_dim 512]` + split reduce (`TLLM_GEMMA_ATTN=0` off).
         decode_attn: Option<([CudaFunction; 2], CudaFunction)>,
+        /// `head_dim = 128` variant of the plain decode attention (Llama / Qwen / Mistral; shares the reduce).
+        attn_d128: Option<CudaFunction>,
         partials: CudaSlice<f32>,
         /// Split-K small-batch W8A8 GEMM `[t16, t32, t64]` + reduce (sm_80+, `TLLM_GEMMA_SK=0` off).
         sk: Option<([CudaFunction; 3], CudaFunction)>,
         sk_part: Option<CudaSlice<f32>>,
+        /// Split-K W4A8 GEMMs (Q4_0 / Q4_1); share `sk_part` and the split-K reduce (`TLLM_UNIVERSAL_W4SK=0` off).
+        w4sk: Option<[CudaFunction; 6]>,
         /// Fused decode QKV epilogue `[hd 256, hd 512]` (`TLLM_GEMMA_QKV_FUSE=0` off).
         qkv_post: Option<[CudaFunction; 2]>,
         /// Prefill FFN `gate_up` GEMM with fused GeGLU + `ActQ8` epilogue (`TLLM_GEMMA_FFN_FUSE=0` off).
@@ -5547,6 +5561,12 @@ pub mod gk {
     impl GemmaK {
         /// `None` when the embedded PTX predates these kernels or every path is switched off.
         pub fn load(ctx: &Arc<CudaContext>, stream: &Arc<CudaStream>) -> Result<Option<Self>> {
+            Self::load_with(ctx, stream, false)
+        }
+
+        /// `generic_only = true` loads just what `UniversalBackend` uses (the `head_dim` 128 / 256 / 512 decode
+        /// attention and the split-K W8A8 GEMM) and skips the Gemma-only prefill / fused-epilogue modules.
+        pub fn load_with(ctx: &Arc<CudaContext>, stream: &Arc<CudaStream>, generic_only: bool) -> Result<Option<Self>> {
             let env_is = |k: &str, v: &str| std::env::var(k).is_ok_and(|x| x == v);
             let (major, _) = ctx.compute_capability().unwrap_or((0, 0));
             let src = if major >= 8 { crate::ptx::KERNELS_PTX_SM80 } else { crate::ptx::KERNELS_PTX };
@@ -5564,22 +5584,38 @@ pub mod gk {
                 }
             }
             let has_attn = !names.is_empty();
+            let d128_name = "gemma_k_decode_attn_d128";
+            let has_d128 = has_attn && extract_entries(src, &[d128_name]).is_some();
+            if has_d128 {
+                names.push(d128_name);
+            }
             let sk_all = [SK_NAMES[0], SK_NAMES[1], SK_NAMES[2], "gemma_k_splitk_reduce"];
             let has_sk = major >= 8 && !env_is("TLLM_GEMMA_SK", "0") && extract_entries(src, &sk_all).is_some();
             if has_sk {
                 names.extend(sk_all);
             }
+            let has_w4sk = has_sk
+                && !env_is("TLLM_UNIVERSAL_W4SK", "0")
+                && extract_entries(src, &W4SK_NAMES).is_some()
+                && generic_only;
+            if has_w4sk {
+                names.extend(W4SK_NAMES);
+            }
             let qp_names = ["gemma_k_qkv_post_d256", "gemma_k_qkv_post_d512"];
-            let has_qp = !env_is("TLLM_GEMMA_QKV_FUSE", "0") && extract_entries(src, &qp_names).is_some();
+            let has_qp =
+                !generic_only && !env_is("TLLM_GEMMA_QKV_FUSE", "0") && extract_entries(src, &qp_names).is_some();
             if has_qp {
                 names.extend(qp_names);
             }
-            let has_gated =
-                major >= 8 && !env_is("TLLM_GEMMA_FFN_FUSE", "0") && extract_entries(src, &[GATED_NAME]).is_some();
+            let has_gated = major >= 8
+                && !generic_only
+                && !env_is("TLLM_GEMMA_FFN_FUSE", "0")
+                && extract_entries(src, &[GATED_NAME]).is_some();
             if has_gated {
                 names.push(GATED_NAME);
             }
             let has_repack = major >= 8
+                && !generic_only
                 && !env_is("TLLM_GEMMA_REPACK", "0")
                 && extract_entries(src, &REPACK_NAMES).is_some()
                 && extract_entries(src, &["gemma_k_splitk_reduce"]).is_some();
@@ -5589,8 +5625,10 @@ pub mod gk {
                     names.push("gemma_k_splitk_reduce");
                 }
             }
-            let has_fa512 =
-                major >= 8 && !env_is("TLLM_GEMMA_FA512", "0") && extract_entries(src, &FA512_NAMES).is_some();
+            let has_fa512 = major >= 8
+                && !generic_only
+                && !env_is("TLLM_GEMMA_FA512", "0")
+                && extract_entries(src, &FA512_NAMES).is_some();
             if has_fa512 {
                 names.extend(FA512_NAMES);
             }
@@ -5617,6 +5655,7 @@ pub mod gk {
                 .map(|v| v as u32)
                 .unwrap_or(128);
             let decode_attn = if has_attn { Some(([f(names[0])?, f(names[1])?], f(names[2])?)) } else { None };
+            let attn_d128 = if has_d128 { Some(f(d128_name)?) } else { None };
             let sk = if has_sk {
                 let fs = [f(SK_NAMES[0])?, f(SK_NAMES[1])?, f(SK_NAMES[2])?];
                 for (fun, &bytes) in fs.iter().zip(&SK_SMEM) {
@@ -5627,6 +5666,26 @@ pub mod gk {
                     .context("gemma_k split-K smem opt-in")?;
                 }
                 Some((fs, f("gemma_k_splitk_reduce")?))
+            } else {
+                None
+            };
+            let w4sk = if has_w4sk {
+                let fs = [
+                    f(W4SK_NAMES[0])?,
+                    f(W4SK_NAMES[1])?,
+                    f(W4SK_NAMES[2])?,
+                    f(W4SK_NAMES[3])?,
+                    f(W4SK_NAMES[4])?,
+                    f(W4SK_NAMES[5])?,
+                ];
+                for (fun, &bytes) in fs.iter().zip(&W4SK_SMEM) {
+                    fun.set_attribute(
+                        cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        bytes as i32,
+                    )
+                    .context("w4 split-K smem opt-in")?;
+                }
+                Some(fs)
             } else {
                 None
             };
@@ -5700,7 +5759,9 @@ pub mod gk {
                 repack,
                 fa512,
                 decode_attn,
+                attn_d128,
                 partials: stream.alloc_zeros::<f32>(if has_attn { PARTIALS_FLOATS } else { 1 })?,
+                w4sk,
                 sk_part: if has_sk || has_repack { Some(stream.alloc_zeros::<f32>(SK_PART_FLOATS)?) } else { None },
                 sk,
                 num_sms,
@@ -6246,6 +6307,64 @@ pub mod gk {
             Ok(true)
         }
 
+        /// `y[m, n_out] = x_act[m, n_in] . W^T` for `Q4_0` / `Q4_1` weights (`ActQ8` activations) through the split-K
+        /// W4A8 tensor-core GEMM. `Ok(false)` = not applicable (caller falls back).
+        pub fn w4_sk(
+            &self,
+            y: &mut CudaSlice<f32>,
+            w: &CudaSlice<u8>,
+            x_act: &CudaSlice<u8>,
+            m: u32,
+            n_in: u32,
+            n_out: u32,
+            q1: bool,
+        ) -> Result<bool> {
+            let (Some(fs), Some((_, red)), Some(part)) = (&self.w4sk, &self.sk, &self.sk_part) else {
+                return Ok(false);
+            };
+            if m == 0 || m > 64 || !n_in.is_multiple_of(256) {
+                return Ok(false);
+            }
+            let blk = if q1 { 20 } else { 18 };
+            let need_w = n_out as usize * (n_in as usize / 32) * blk;
+            let need_a = m as usize * (n_in as usize / 32) * 40;
+            let aligned = {
+                let (p, _g) = cudarc::driver::DevicePtr::device_ptr(w, &self.stream);
+                p % 16 == 0
+            };
+            if !aligned || w.len() < need_w || x_act.len() < need_a || y.len() < (m * n_out) as usize {
+                return Ok(false);
+            }
+            let vi = if m <= 16 {
+                0
+            } else if m <= 32 {
+                1
+            } else {
+                2
+            };
+            let vi = vi + if q1 { 3 } else { 0 };
+            let n_splits = self.sk_splits(m, n_in, n_out);
+            let cfg = LaunchConfig {
+                grid_dim: (n_out.div_ceil(64), n_splits, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: W4SK_SMEM[vi],
+            };
+            let mut lb = self.stream.launch_builder(&fs[vi]);
+            lb.arg(&mut *y).arg(part).arg(w).arg(x_act).arg(&m).arg(&n_in).arg(&n_out).arg(&n_splits);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
+            unsafe { lb.launch(cfg) }?;
+            if n_splits > 1 {
+                let n = m * n_out;
+                let cfg =
+                    LaunchConfig { grid_dim: (n.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let mut lb = self.stream.launch_builder(red);
+                lb.arg(y).arg(part).arg(&n).arg(&n_splits);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
+                unsafe { lb.launch(cfg) }?;
+            }
+            Ok(true)
+        }
+
         /// `(kernel, registers/thread, local bytes/thread, resident CTAs/SM)` (bench diagnostics).
         pub fn jit_info(&self) -> Vec<(&'static str, i32, i32, u32)> {
             let mut v: Vec<(&'static str, &CudaFunction, u32, u32)> = Vec::new();
@@ -6286,7 +6405,7 @@ pub mod gk {
             self.decode_attn.is_some()
                 && n_kv_heads > 0
                 && n_q_heads.is_multiple_of(n_kv_heads)
-                && (head_dim == 256 || head_dim == 512)
+                && (head_dim == 256 || head_dim == 512 || (head_dim == 128 && self.attn_d128.is_some()))
         }
 
         /// Split-KV count for a launch: ~3 CTAs per SM (the resident limit), a floor of keys per
@@ -6305,7 +6424,7 @@ pub mod gk {
             let ctas = (batch * n_kv_heads * n_sub).max(1);
             let eff = if window > 0 { max_seq_len.min(window) } else { max_seq_len };
             // Keys per CTA floor: one ring's worth per warp (pipelined: 2 x (S * KC) per warp).
-            let min_keys = match (self.pipelined, head_dim == 512) {
+            let min_keys = match (self.pipelined && head_dim != 128, head_dim == 512) {
                 (true, false) => 64,
                 (true, true) => 32,
                 (false, false) => 32,
@@ -6356,7 +6475,11 @@ pub mod gk {
                 window,
             );
             let n_sub = (n_q_heads / n_kv_heads).div_ceil(GH).max(1);
-            let f = &attn_fs[usize::from(head_dim == 512)];
+            let f = match (head_dim, &self.attn_d128) {
+                (128, Some(f128)) => f128,
+                (512, _) => &attn_fs[1],
+                _ => &attn_fs[0],
+            };
             let cfg = LaunchConfig {
                 grid_dim: (batch * n_kv_heads * n_sub, n_splits, 1),
                 block_dim: (128, 1, 1),
