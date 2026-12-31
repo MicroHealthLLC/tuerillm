@@ -1390,12 +1390,14 @@ mod tests {
             }
             let mut next = argmax(&l);
             let mut pos = prompt.len();
+            let t0 = std::time::Instant::now();
             for _ in 0..want.len() {
                 got.push(next);
                 let l = be.forward(&[mk(seq, vec![next], pos)]).unwrap().remove(0);
                 pos += 1;
                 next = argmax(&l);
             }
+            eprintln!("decode {:.1} tok/s", want.len() as f64 / t0.elapsed().as_secs_f64());
             let n = got.iter().zip(want.iter()).take_while(|(a, b)| a == b).count();
             eprintln!("case {ci}: {n}/{} leading tokens match\n got  {got:?}\n want {want:?}", want.len());
             worst = worst.min(n);
