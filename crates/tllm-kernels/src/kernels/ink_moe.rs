@@ -2929,3 +2929,65 @@ pub unsafe extern "ptx-kernel" fn ink_rms_norm_f32(
         jt += 256;
     }
 }
+
+/// Greedy argmax over the first `n` columns of each `[stride]`-wide logits row (the padded vocab tail is
+/// excluded); one block (256 threads) per row, ties -> lowest index. Keeps greedy decode off the host:
+/// 4 bytes per row come back instead of ~800 KB.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_argmax_f32(out: *mut u32, logits: *const f32, n_rows: u32, stride: u32, n: u32) {
+    let row = _block_idx_x() as u32;
+    if row >= n_rows {
+        return;
+    }
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let warp = t >> 5;
+    let sm: *mut u32;
+    core::arch::asm!(
+        ".shared .align 4 .b8 ink_am_smem[64];",
+        "cvta.shared.u64 {0}, ink_am_smem;",
+        out(reg64) sm,
+    );
+    let r = logits.add(row as usize * stride as usize);
+    let mut bv = f32::NEG_INFINITY;
+    let mut bi = u32::MAX;
+    let mut j = t;
+    while j < n {
+        let v = *r.add(j as usize);
+        if v > bv || (v == bv && j < bi) {
+            bv = v;
+            bi = j;
+        }
+        j += 256;
+    }
+    let mut off = 16;
+    while off > 0 {
+        let ov = f32::from_bits(shfl_bfly_u(bv.to_bits(), off));
+        let oi = shfl_bfly_u(bi, off);
+        if ov > bv || (ov == bv && oi < bi) {
+            bv = ov;
+            bi = oi;
+        }
+        off >>= 1;
+    }
+    if lane == 0 {
+        *sm.add(warp as usize) = bv.to_bits();
+        *sm.add(8 + warp as usize) = bi;
+    }
+    _syncthreads();
+    if t == 0 {
+        let mut fv = f32::from_bits(*sm);
+        let mut fi = *sm.add(8);
+        let mut w = 1;
+        while w < 8 {
+            let v = f32::from_bits(*sm.add(w));
+            let i = *sm.add(8 + w);
+            if v > fv || (v == fv && i < fi) {
+                fv = v;
+                fi = i;
+            }
+            w += 1;
+        }
+        *out.add(row as usize) = if fi == u32::MAX { 0 } else { fi };
+    }
+}
