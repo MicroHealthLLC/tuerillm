@@ -477,6 +477,59 @@ pub struct Kernels {
     moe_grouped_down_accum: CudaFunction,
     moe_grouped_up_v4: CudaFunction,
     moe_grouped_down_v4: CudaFunction,
+    mmvq: Option<MmvqFns>,
+}
+
+/// Native `dp4a` decode-GEMV types (`tllm-kernels` `mmvq.rs`): (type, entry-name stem, block elements `QK`).
+const MMVQ_TYPES: [(tllm_gguf::GgmlType, &str, u32); 18] = {
+    use tllm_gguf::GgmlType::*;
+    [
+        (Q4_1, "q4_1", 32),
+        (Q5_1, "q5_1", 32),
+        (IQ4NL, "iq4_nl", 32),
+        (IQ4XS, "iq4_xs", 256),
+        (Q2K, "q2_k", 256),
+        (Q3K, "q3_k", 256),
+        (TQ1_0, "tq1_0", 256),
+        (TQ2_0, "tq2_0", 256),
+        (NVFP4, "nvfp4", 64),
+        (IQ2XXS, "iq2_xxs", 256),
+        (IQ2XS, "iq2_xs", 256),
+        (IQ2S, "iq2_s", 256),
+        (IQ3XXS, "iq3_xxs", 256),
+        (IQ3S, "iq3_s", 256),
+        (IQ1S, "iq1_s", 256),
+        (IQ1M, "iq1_m", 256),
+        (Q1_0, "q1_0", 128),
+        (Q2_0, "q2_0", 64),
+    ]
+};
+
+/// Resolved `mmvq_<type>_m{1,2,4,8}` / `mmvq_ids_<type>` entry points.
+struct MmvqFns {
+    dense: Vec<[CudaFunction; 4]>,
+    ids: Vec<CudaFunction>,
+    fp8: Option<CudaFunction>,
+}
+
+impl MmvqFns {
+    fn load(module: &Arc<CudaModule>) -> Option<Self> {
+        if std::env::var("TLLM_MMVQ").is_ok_and(|v| v == "0" || v == "off") {
+            return None;
+        }
+        let mut dense = Vec::new();
+        let mut ids = Vec::new();
+        for (_, n, _) in MMVQ_TYPES {
+            dense.push([
+                module.load_function(&format!("mmvq_{n}_m1")).ok()?,
+                module.load_function(&format!("mmvq_{n}_m2")).ok()?,
+                module.load_function(&format!("mmvq_{n}_m4")).ok()?,
+                module.load_function(&format!("mmvq_{n}_m8")).ok()?,
+            ]);
+            ids.push(module.load_function(&format!("mmvq_ids_{n}")).ok()?);
+        }
+        Some(Self { dense, ids, fp8: module.load_function("gemv_fp8_e4m3_f32").ok() })
+    }
 }
 
 impl Kernels {
@@ -902,6 +955,7 @@ impl Kernels {
             moe_grouped_down_accum: f("moe_grouped_down_accum_f32")?,
             moe_grouped_up_v4: f("moe_grouped_up_v4_f32")?,
             moe_grouped_down_v4: f("moe_grouped_down_v4_f32")?,
+            mmvq: MmvqFns::load(&module),
         })
     }
 
@@ -2738,6 +2792,108 @@ impl Kernels {
         Ok(())
     }
 
+    /// Index of `ty` in the native `mmvq` table when a kernel exists, `n_in` is a whole number of
+    /// blocks and `w` is 4-byte aligned.
+    fn mmvq_index(&self, ty: tllm_gguf::GgmlType, n_in: u32) -> Option<usize> {
+        self.mmvq.as_ref()?;
+        let i = MMVQ_TYPES.iter().position(|(t, _, _)| *t == ty)?;
+        n_in.is_multiple_of(MMVQ_TYPES[i].2).then_some(i)
+    }
+
+    /// True when [`Self::gemv_mmvq`] handles `(ty, n_in)`.
+    pub fn mmvq_supports(&self, ty: tllm_gguf::GgmlType, n_in: u32) -> bool {
+        self.mmvq_index(ty, n_in).is_some()
+    }
+
+    /// `y[m, n_out] = x_act[m, n_in] . W^T` for `1 <= m <= 8` on native-format weights `w` with the
+    /// `mmvq` `dp4a` kernels. `x_act` holds `m` rows of `n_in / 32` `ActQ8` blocks; when `None` the
+    /// f32 `x` is quantized into the shared scratch first. Returns `Ok(false)` when ineligible.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_mmvq(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        x_act: Option<&CudaSlice<u8>>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+        ty: tllm_gguf::GgmlType,
+    ) -> Result<bool> {
+        let Some(idx) = self.mmvq_index(ty, n_in) else { return Ok(false) };
+        if m == 0 || m > 8 {
+            return Ok(false);
+        }
+        let aligned = {
+            let (p, _g) = cudarc::driver::DevicePtr::device_ptr(w, &self.stream);
+            p % 4 == 0
+        };
+        if !aligned {
+            return Ok(false);
+        }
+        let need_act = (m as usize) * (n_in as usize / 32) * 40;
+        let act_ref = if let Some(act) = x_act.filter(|a| a.len() >= need_act) {
+            act
+        } else {
+            if need_act > self.act_b8.len() {
+                return Ok(false);
+            }
+            let n_blocks = m * (n_in / 32);
+            let q_cfg = LaunchConfig {
+                grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
+            lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+            unsafe { lb_q.launch(q_cfg) }?;
+            &self.act_b8
+        };
+        let fns = &self.mmvq.as_ref().expect("checked").dense[idx];
+        let func = &fns[match m {
+            1 => 0,
+            2 => 1,
+            3 | 4 => 2,
+            _ => 3,
+        }];
+        let cfg = LaunchConfig { grid_dim: (n_out.max(1), 1, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(func);
+        lb.arg(y).arg(w).arg(act_ref).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+        unsafe { lb.launch(cfg) }?;
+        Ok(true)
+    }
+
+    /// FP8 E4M3 GEMV for `1 <= m <= 4` f32 activation rows; `Ok(false)` when ineligible.
+    pub fn gemv_fp8(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<bool> {
+        let Some(f) = self.mmvq.as_ref().and_then(|q| q.fp8.as_ref()) else { return Ok(false) };
+        if m == 0 || m > 4 || !n_in.is_multiple_of(16) {
+            return Ok(false);
+        }
+        let aligned = {
+            let (p, _g) = cudarc::driver::DevicePtr::device_ptr(w, &self.stream);
+            p % 16 == 0
+        };
+        if !aligned {
+            return Ok(false);
+        }
+        let cfg = LaunchConfig { grid_dim: (n_out.max(1), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(f);
+        lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+        unsafe { lb.launch(cfg) }?;
+        Ok(true)
+    }
+
     /// Universal multi-bit GGUF matmul `y[m, n_out] = x[m, n_in] · Wᵀ` for ANY `GgmlType`.
     /// Automatically dispatches to:
     /// - `dp4a` warp GEMV when `m == 1` and `x_act` (`ActQ8`) is provided (`Q8_0`/`Q6_K`/`Q5_K`/`Q5_0`/`Q4_K`/`Q4_0`/`MXFP4`),
@@ -2779,6 +2935,12 @@ impl Kernels {
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb_q.launch(q_cfg) }?;
             return self.gemv_w4_b8(y, w, &self.act_b8, m, n_in, n_out, ty);
+        }
+        if (1..=8).contains(&m) && self.gemv_mmvq(y, w, x, x_act, m, n_in, n_out, ty)? {
+            return Ok(());
+        }
+        if ty == FP8E4M3 && self.gemv_fp8(y, w, x, m, n_in, n_out)? {
+            return Ok(());
         }
         if m == 1 {
             if let Some(act) = x_act {
