@@ -3570,7 +3570,7 @@ impl GpuDecoder {
                                 n_tok: m as u32,
                                 qkv_stride: qkv_dim as u32,
                                 // bit 0: write checkpoints; bit 1: tiled value-head order (Qwen3.5/3.6 GGUF), else grouped (Dory2.0).
-                                ck_on: u32::from(ck_s.is_some()) | if dp.is_none() { 2 } else { 0 },
+                                ck_on: u32::from(ck_s.is_some()) | if dp.is_none() && d.dn_tiled { 2 } else { 0 },
                                 m: mh as u32,
                                 q_off: q_off as u32,
                                 k_off: k_off as u32,

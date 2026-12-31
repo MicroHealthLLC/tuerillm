@@ -2484,9 +2484,10 @@ impl CpuGgufBackend {
             let y_row = &mut y_all[ti * v_dim..(ti + 1) * v_dim];
 
             for vh in 0..nv {
-                // llama.cpp GGUF layout: value heads are stored *tiled* (the converter reorders them), so value head
+                // llama.cpp GGUF layout (qwen35/qwen35moe; `qwen3next` repeat-interleaves, i.e. grouped): value heads are stored *tiled* (the converter reorders them), so value head
                 // `vh` pairs with key head `vh % nk` (`ggml_gated_delta_net`: `ik1 = iv1 % nek1`), not `vh / (nv / nk)`.
-                let kh = vh % nk;
+                let kh =
+                    if self.cfg.arch_raw == "qwen3next" { (vh / (nv / nk.max(1)).max(1)).min(nk - 1) } else { vh % nk };
                 let q_h = &q_norm_buf[kh * hk..(kh + 1) * hk];
                 let k_h = &k_norm_buf[kh * hk..(kh + 1) * hk];
                 let v_h = &v_raw[vh * hv..(vh + 1) * hv];
@@ -4204,6 +4205,18 @@ pub(crate) mod tests {
     /// model must produce exactly the logits of the `nk = 2 < nv = 4` model iff key heads are paired with value heads
     /// in llama.cpp's *tiled* order (`k_head = v_head % nk`).
     pub(crate) fn build_synthetic_qwen35_gguf_ex(dn_head: usize, tag: &str, expand_k: bool) -> std::path::PathBuf {
+        build_synthetic_qwen35_gguf_arch(dn_head, tag, expand_k, "qwen35moe")
+    }
+
+    /// Like [`build_synthetic_qwen35_gguf_ex`] for GGUF architecture `arch` (`qwen35moe` expands key heads tiled,
+    /// `qwen3next` grouped, matching each architecture's llama.cpp head order).
+    pub(crate) fn build_synthetic_qwen35_gguf_arch(
+        dn_head: usize,
+        tag: &str,
+        expand_k: bool,
+        arch: &str,
+    ) -> std::path::PathBuf {
+        let tiled = arch != "qwen3next";
         let hidden = 16usize;
         let n_ff = 16usize;
         let n_experts = 4usize;
@@ -4230,7 +4243,10 @@ pub(crate) mod tests {
             .map(|c| {
                 if c < 2 * k_dim {
                     let (blk, w) = (c / k_dim, c % k_dim);
-                    blk * orig_k_dim + ((w / d_state) % n_k_orig) * d_state + w % d_state
+                    blk * orig_k_dim
+                        + (if tiled { (w / d_state) % n_k_orig } else { (w / d_state) / (n_k_heads / n_k_orig) })
+                            * d_state
+                        + w % d_state
                 } else {
                     2 * orig_k_dim + (c - 2 * k_dim)
                 }
@@ -4249,25 +4265,25 @@ pub(crate) mod tests {
         let ones_h = vec![1.0f32; hidden];
 
         let bytes = Builder::new()
-            .kv("general.architecture", Value::String("qwen35moe".into()))
-            .kv("qwen35moe.block_count", Value::U32(2))
-            .kv("qwen35moe.full_attention_interval", Value::U32(2))
-            .kv("qwen35moe.embedding_length", Value::U32(hidden as u32))
-            .kv("qwen35moe.attention.head_count", Value::U32(n_q_heads as u32))
-            .kv("qwen35moe.attention.head_count_kv", Value::U32(n_kv_heads as u32))
-            .kv("qwen35moe.attention.key_length", Value::U32(head_dim as u32))
-            .kv("qwen35moe.rope.dimension_count", Value::U32(4))
-            .kv("qwen35moe.feed_forward_length", Value::U32(n_ff as u32))
-            .kv("qwen35moe.expert_count", Value::U32(n_experts as u32))
-            .kv("qwen35moe.expert_used_count", Value::U32(2))
-            .kv("qwen35moe.ssm.conv_kernel", Value::U32(d_conv as u32))
-            .kv("qwen35moe.ssm.state_size", Value::U32(d_state as u32))
-            .kv("qwen35moe.ssm.group_count", Value::U32(n_k_heads as u32))
-            .kv("qwen35moe.ssm.time_step_rank", Value::U32(n_v_heads as u32))
-            .kv("qwen35moe.ssm.inner_size", Value::U32(d_inner as u32))
-            .kv("qwen35moe.vocab_size", Value::U32(vocab as u32))
-            .kv("qwen35moe.context_length", Value::U32(64))
-            .kv("qwen35moe.attention.layer_norm_rms_epsilon", Value::F32(1e-6))
+            .kv("general.architecture", Value::String(arch.into()))
+            .kv(&format!("{arch}.block_count"), Value::U32(2))
+            .kv(&format!("{arch}.full_attention_interval"), Value::U32(2))
+            .kv(&format!("{arch}.embedding_length"), Value::U32(hidden as u32))
+            .kv(&format!("{arch}.attention.head_count"), Value::U32(n_q_heads as u32))
+            .kv(&format!("{arch}.attention.head_count_kv"), Value::U32(n_kv_heads as u32))
+            .kv(&format!("{arch}.attention.key_length"), Value::U32(head_dim as u32))
+            .kv(&format!("{arch}.rope.dimension_count"), Value::U32(4))
+            .kv(&format!("{arch}.feed_forward_length"), Value::U32(n_ff as u32))
+            .kv(&format!("{arch}.expert_count"), Value::U32(n_experts as u32))
+            .kv(&format!("{arch}.expert_used_count"), Value::U32(2))
+            .kv(&format!("{arch}.ssm.conv_kernel"), Value::U32(d_conv as u32))
+            .kv(&format!("{arch}.ssm.state_size"), Value::U32(d_state as u32))
+            .kv(&format!("{arch}.ssm.group_count"), Value::U32(n_k_heads as u32))
+            .kv(&format!("{arch}.ssm.time_step_rank"), Value::U32(n_v_heads as u32))
+            .kv(&format!("{arch}.ssm.inner_size"), Value::U32(d_inner as u32))
+            .kv(&format!("{arch}.vocab_size"), Value::U32(vocab as u32))
+            .kv(&format!("{arch}.context_length"), Value::U32(64))
+            .kv(&format!("{arch}.attention.layer_norm_rms_epsilon"), Value::F32(1e-6))
             .tensor(
                 "token_embd.weight",
                 &[hidden as u64, vocab as u64],
@@ -4512,6 +4528,13 @@ pub(crate) mod tests {
     /// has no mapping to get wrong and must give identical logits.
     #[test]
     fn qwen35_value_heads_pair_with_key_heads_tiled() {
+        // `qwen3next` is the exception: its graph repeat-interleaves key heads (grouped, `v / (nv / nk)`).
+        for arch in ["qwen35moe", "qwen3next"] {
+            value_heads_pair_with_key_heads(arch);
+        }
+    }
+
+    fn value_heads_pair_with_key_heads(arch: &str) {
         let item = |tokens: Vec<u32>, start_pos| ForwardItem {
             seq: 1,
             tokens,
@@ -4521,7 +4544,8 @@ pub(crate) mod tests {
             embed_overrides: vec![],
         };
         let logits = |expand: bool| {
-            let path = build_synthetic_qwen35_gguf_ex(4, if expand { "tiled-ref" } else { "tiled" }, expand);
+            let tag = format!("{arch}-{}", if expand { "tiled-ref" } else { "tiled" });
+            let path = build_synthetic_qwen35_gguf_arch(4, &tag, expand, arch);
             let mut b = CpuGgufBackend::load(&path, TieredBudget::default()).unwrap();
             let mut out = b.forward(&[item(vec![1, 3, 5, 7], 0)]).unwrap().remove(0);
             for (pos, tok) in (4usize..).zip([2u32, 9]) {
@@ -4533,7 +4557,7 @@ pub(crate) mod tests {
         let (a, b) = (logits(false), logits(true));
         assert_eq!(a.len(), b.len());
         for (x, y) in a.iter().zip(&b) {
-            assert!((x - y).abs() < 1e-4, "grouped/tiled key-head mismatch: {x} vs {y}");
+            assert!((x - y).abs() < 1e-4, "{arch}: key-head order mismatch: {x} vs {y}");
         }
     }
 
