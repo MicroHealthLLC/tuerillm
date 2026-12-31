@@ -1049,6 +1049,21 @@ impl NemoGpuDecoder {
                 NemoFfnDesc::Moe(mx) if hot != usize::MAX => Some((mx.n_experts, hot, mx.top_k)),
                 _ => None,
             })));
+        let mirror: Vec<(usize, Vec<String>)> = desc
+            .layers
+            .iter()
+            .zip(&moe_hot)
+            .filter_map(|(l, &hot)| match &l.ffn {
+                NemoFfnDesc::Moe(mx) if hot != usize::MAX => {
+                    Some((mx.n_experts, vec![mx.up_exps.clone(), mx.down_exps.clone()]))
+                }
+                _ => None,
+            })
+            .collect();
+        let n_mirrored = crate::host_tier::mirror_banks(inner, accel, &mirror);
+        if n_mirrored > 0 {
+            tracing::info!(banks = n_mirrored, "NemoChonk split layers: demand copies read host RAM mirrors (GPU DMA)");
+        }
         let base = Pipes::new(device);
         let dory = DoryPipes::new(device, &base);
         let s = Scratch::allocate(device, &desc, &dm, 1, 1);

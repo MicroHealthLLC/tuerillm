@@ -68,6 +68,20 @@ pub fn cpu_overlap() -> bool {
     *ENV.get_or_init(|| std::env::var("TLLM_EXPERT_CPU_OVERLAP").is_ok_and(|v| v != "0" && !v.is_empty()))
 }
 
+/// Admission rule of host-tier promotions `(hyst, margin)` (`TLLM_TIER_HYST` / `TLLM_TIER_MARGIN`, default 1.0 / 0.5;
+/// `TLLM_TIER_HYST=0 TLLM_TIER_MARGIN=0` promotes every miss). A miss is already served in place over PCIe, so a promotion
+/// is a second transfer of the same bytes. Offline replay of 768 real-text decode tokens (`tier_replay`, 225 of 512
+/// slots): the default cuts promotions from 23.2 to 13.1 per token for 1.6 more misses (hit 0.9517 -> 0.9483), i.e. about
+/// 50 MB less PCIe traffic per token.
+fn tier_admission() -> Option<(f32, f32)> {
+    static V: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let f = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<f32>().ok());
+        let (h, m) = (f("TLLM_TIER_HYST").unwrap_or(1.0), f("TLLM_TIER_MARGIN").unwrap_or(0.5));
+        (h > 0.0 || m > 0.0).then_some((h, m))
+    })
+}
+
 /// Weight of the predicted reuse probability against the decayed use rate in the eviction score.
 const REUSE_WEIGHT: f32 = 2.0;
 /// Rows of a step the GPU predicts from: decode and speculative-verify steps use every row, a
@@ -273,6 +287,24 @@ impl ExpertSlots {
     /// afterwards every needed expert that got a slot maps through `slot_of`, the rest is left to
     /// the CPU.
     pub fn plan(&mut self, picks: &[usize], n_tokens: usize, tick: u64) -> Vec<(usize, usize)> {
+        self.plan_with(picks, n_tokens, tick, self.policy.gpu_only, self.policy.hyst, self.policy.margin)
+    }
+
+    /// Host-tier decode step: a miss is already served in place over PCIe, so promoting it into a slot only pays when
+    /// the expert is used again. A newcomer takes a slot only if `count > victim * hyst + margin` (admission control).
+    pub(crate) fn plan_tier(&mut self, picks: &[usize], tick: u64, hyst: f32, margin: f32) -> Vec<(usize, usize)> {
+        self.plan_with(picks, 1, tick, false, hyst, margin)
+    }
+
+    fn plan_with(
+        &mut self,
+        picks: &[usize],
+        n_tokens: usize,
+        tick: u64,
+        gpu_only: bool,
+        hyst: f32,
+        margin: f32,
+    ) -> Vec<(usize, usize)> {
         let decay = self.policy.decay.powi(n_tokens.min(i32::MAX as usize) as i32);
         for c in &mut self.counts {
             *c *= decay;
@@ -292,7 +324,7 @@ impl ExpertSlots {
         let mut missing: Vec<usize> = needed.into_iter().filter(|&e| self.slot_of[e] == u32::MAX).collect();
         missing.sort_by(|&a, &b| self.counts[b].total_cmp(&self.counts[a]).then(a.cmp(&b)));
         let mut loads = Vec::new();
-        if self.policy.gpu_only {
+        if gpu_only {
             // Every needed expert gets a slot the step does not use (no hysteresis: the GPU waits
             // for the copy rather than the CPU computing). What finds no slot runs in waves.
             for e in missing {
@@ -304,7 +336,7 @@ impl ExpertSlots {
         }
         for e in missing {
             let Some(v) = self.victim(|s| self.last_use[s] < tick) else { break };
-            if self.counts[e] <= self.counts[self.owner[v] as usize] * self.policy.hyst + self.policy.margin {
+            if self.counts[e] <= self.counts[self.owner[v] as usize] * hyst + margin {
                 continue;
             }
             self.assign(e, v, tick);
@@ -507,7 +539,10 @@ impl MoeCache {
         let hits = picks.iter().filter(|&&e| arena.is_resident(e)).count() as u64;
         self.stats.tier_hits += hits;
         self.stats.tier_misses += picks.len() as u64 - hits;
-        let loads = arena.plan(picks, 1, tick);
+        let loads = match tier_admission() {
+            Some((h, m)) => arena.plan_tier(picks, tick, h, m),
+            None => arena.plan(picks, 1, tick),
+        };
         self.stats.tier_promoted += loads.len() as u64;
         loads
     }
@@ -654,6 +689,7 @@ pub(crate) fn arena_route(
                 stats.bytes_loaded += load_expert_slot(inner, accel, name, e, slot)?;
             }
         }
+        flush_slot_copies(accel);
     }
     out.copy_ns = t_copy.elapsed().as_nanos() as u64;
     if out.copies > 0 {
@@ -737,6 +773,7 @@ pub(crate) fn arena_wave_load(
             bytes += load_expert_slot(inner, accel, name, e, slot)?;
         }
     }
+    flush_slot_copies(accel);
     let mut mc = cache.lock().unwrap_or_else(|p| p.into_inner());
     mc.stats.bytes_loaded += bytes;
     mc.stats.stalls += 1;
@@ -857,11 +894,15 @@ pub(crate) fn arena_ahead_copy(
             mc.stats.pred_loads += 1;
         }
     }
+    flush_slot_copies(accel);
     Ok(())
 }
 
 /// Start reading routed expert `e` of bank `name` from disk.
 fn prefetch_expert(inner: &CpuGgufBackend, accel: &WgpuAccel, name: &str, e: usize) {
+    if has_host_src(accel, name) {
+        return;
+    }
     let t0 = std::time::Instant::now();
     prefetch_expert_inner(inner, accel, name, e);
     phase_add(5, t0);
@@ -947,12 +988,99 @@ fn prefetch_expert_inner(inner: &CpuGgufBackend, accel: &WgpuAccel, name: &str, 
     }
 }
 
-/// Copy routed expert `e` of bank `name` into VRAM slot `slot`.
+/// `TLLM_TIER_PICKS=<file>`: append every host-tier decode token's routing as text, one line per token:
+/// `n_tiered top_k` then the picks of each layer in order. Input of the `tier_replay` example (offline policy tuning).
+pub(crate) fn dump_tier_picks(n_tiered: usize, stride: usize, words: &[u32], top_k_of: &dyn Fn(usize) -> usize) {
+    static F: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let Some(f) = F.get_or_init(|| {
+        let p = std::env::var("TLLM_TIER_PICKS").ok()?;
+        std::fs::OpenOptions::new().create(true).append(true).open(p).ok().map(std::sync::Mutex::new)
+    }) else {
+        return;
+    };
+    use std::io::Write;
+    let mut line = format!("{n_tiered}");
+    for o in 0..n_tiered {
+        let k = top_k_of(o);
+        line.push_str(&format!(" |{k}"));
+        for e in &words[o * stride..o * stride + k] {
+            line.push_str(&format!(" {e}"));
+        }
+    }
+    let _ = writeln!(f.lock().unwrap_or_else(|p| p.into_inner()), "{line}");
+}
+
+/// One recorded expert -> slot copy from a host mirror (see [`WgpuAccel::host_src`]).
+pub(crate) struct SlotCopy {
+    /// Hash of the bank name (groups the copies of one bank).
+    key: u64,
+    src: wgpu::Buffer,
+    src_off: u64,
+    dst: wgpu::Buffer,
+    dst_off: u64,
+    size: u64,
+}
+
+/// Submit the slot copies recorded since the last flush as one command buffer (queue order keeps them ahead of any
+/// later dispatch). Call after a batch of [`load_expert_slot`]s and before the compute that reads the slots.
+pub(crate) fn flush_slot_copies(accel: &WgpuAccel) {
+    let mut copies = std::mem::take(&mut *accel.pending_copies.lock().unwrap_or_else(|p| p.into_inner()));
+    // Group per destination bank, ascending slot (stable: a repeated slot keeps its order).
+    copies.sort_by_key(|c| (c.key, c.dst_off));
+    if copies.is_empty() {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let mut enc = accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("slot_copies") });
+    // Merge neighbours (same buffers, consecutive offsets) into one copy: gate/up/down of adjacent slots.
+    let mut i = 0;
+    while i < copies.len() {
+        let c = &copies[i];
+        let mut size = c.size;
+        let mut j = i + 1;
+        while j < copies.len()
+            && copies[j].src == c.src
+            && copies[j].dst == c.dst
+            && copies[j].src_off == c.src_off + size
+            && copies[j].dst_off == c.dst_off + size
+        {
+            size += copies[j].size;
+            j += 1;
+        }
+        enc.copy_buffer_to_buffer(&c.src, c.src_off, &c.dst, c.dst_off, size);
+        i = j;
+    }
+    accel.queue.submit(Some(enc.finish()));
+    phase_add(6, t0);
+}
+
+/// Whether routed bank `name` has a host-RAM mirror (copies then run as GPU DMA, no disk read-ahead needed).
+fn has_host_src(accel: &WgpuAccel, name: &str) -> bool {
+    accel.host_src.read().unwrap_or_else(|p| p.into_inner()).contains_key(name)
+}
+
+/// Copy routed expert `e` of bank `name` into VRAM slot `slot`. From a host mirror the copy is only recorded
+/// ([`flush_slot_copies`] submits it); otherwise it is a `write_buffer` from the mapped file.
 fn load_expert_slot(inner: &CpuGgufBackend, accel: &WgpuAccel, name: &str, e: usize, slot: usize) -> Result<u64> {
     let bank = accel.expert_banks.get(name).with_context(|| format!("no expert bank {name}"))?;
+    let eb = bank.ty.bytes_for(bank.n_in as u64) * bank.n_out;
+    if let Some((src, stride)) = accel.host_src.read().unwrap_or_else(|p| p.into_inner()).get(name) {
+        let stride = *stride as u64;
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut h);
+        accel.pending_copies.lock().unwrap_or_else(|p| p.into_inner()).push(SlotCopy {
+            key: h.finish(),
+            src: src.clone(),
+            src_off: e as u64 * stride,
+            dst: bank.chunks[0].buf.clone(),
+            dst_off: bank.chunks[0].off + slot as u64 * stride,
+            size: stride,
+        });
+        return Ok(eb as u64);
+    }
     let t = inner.gguf.tensor(name)?;
     let full = inner.gguf.tensor_bytes(t)?;
-    let eb = bank.ty.bytes_for(bank.n_in as u64) * bank.n_out;
     let src = full.get(e * eb..(e + 1) * eb).with_context(|| format!("expert {e} out of range in {name}"))?;
     let off = (slot * bank.exp_stride_bytes) as u64;
     // Pads to the bank stride and appends the NVFP4 expert's scale tail.

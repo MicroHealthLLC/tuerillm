@@ -140,6 +140,11 @@ pub(crate) struct WgpuAccel {
     pub(crate) stream: Option<crate::stream::StreamRing>,
     /// The GGUF as a few GPU buffers (see [`crate::file_views`]); weights above are offset views into these.
     pub(crate) file_views: Option<FileViews>,
+    /// Host-RAM mirrors of split expert banks (name -> buffer, stride), registered by the host tier. Demand and
+    /// early copies of the per-layer path read them with GPU DMA instead of `write_buffer` from the mmap.
+    pub(crate) host_src: std::sync::RwLock<HashMap<String, (wgpu::Buffer, usize)>>,
+    /// Slot copies recorded by `load_expert_slot`, submitted together by `flush_slot_copies`.
+    pub(crate) pending_copies: std::sync::Mutex<Vec<crate::expert_arena::SlotCopy>>,
 }
 
 impl WgpuAccel {
@@ -1577,6 +1582,8 @@ impl WgpuBackend {
             streamed: HashMap::new(),
             stream: None,
             file_views,
+            host_src: Default::default(),
+            pending_copies: Default::default(),
         };
         crate::stream::build(&mut accel, &inner);
         crate::host_tier::mark("stream built");
@@ -3544,6 +3551,8 @@ mod tests {
             streamed: HashMap::new(),
             stream: None,
             file_views: None,
+            host_src: Default::default(),
+            pending_copies: Default::default(),
         };
         let (n_in, n_out, n_rows) = (8usize, 600usize, 3usize);
         let w: Vec<f32> = (0..n_in * n_out).map(|i| ((i as f32) * 0.37).sin()).collect();
