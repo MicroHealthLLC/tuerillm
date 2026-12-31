@@ -4752,7 +4752,7 @@ pub(crate) mod tests {
         add_t("blk.0.ffn_gate_inp.weight", &[hidden, n_experts], GgmlType::F32);
         add_t("blk.0.ffn_gate_exps.weight", &[hidden, n_ff, n_experts], GgmlType::Q4K);
         add_t("blk.0.ffn_up_exps.weight", &[hidden, n_ff, n_experts], GgmlType::Q5K);
-        add_t("blk.0.ffn_down_exps.weight", &[n_ff, hidden, n_experts], GgmlType::TQ1_0); // unsupported exotic quant!
+        add_t("blk.0.ffn_down_exps.weight", &[n_ff, hidden, n_experts], GgmlType::Q8_1); // unsupported exotic quant!
         while o.len() % 32 != 0 {
             o.push(0);
         }

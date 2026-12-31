@@ -1043,6 +1043,10 @@ mod tests {
             let pl = WgpuComputePipelines::compile_with(&device, use_sg);
             let fused = FusedPipes::new(&device, &pl);
             for ty in KQUANT_TYPES {
+                // i-quant / IQ4 types have no fused GLU kernel (they take two separate matvecs).
+                if crate::kquant_shaders::QKind::from_ggml(ty, n_in).is_none() {
+                    continue;
+                }
                 let row_bytes = ty.bytes_for(n_in as u64);
                 let mut ws = vec![];
                 for _ in 0..2 {
