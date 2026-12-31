@@ -313,7 +313,7 @@ fn upload_native(raw: &[u8], ty: GgmlType, n_in: usize, n_out: usize, s: &Arc<Cu
     // Types the dense GEMM has no kernel for (Q2_0): keep the bytes, only the expert kernels read them.
     let mut padded = raw.to_vec();
     padded.extend_from_slice(&[0u8; 64]);
-    Ok(QuantWeight { bytes: s.clone_htod(&padded)?, ty, n_in, n_out })
+    Ok(QuantWeight { bytes: s.clone_htod(&padded)?, ty, n_in, n_out, out_scale: 1.0 })
 }
 
 fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<Experts> {

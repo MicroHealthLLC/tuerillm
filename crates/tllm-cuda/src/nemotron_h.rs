@@ -969,6 +969,13 @@ impl Src {
                 })
             }
             Src::Hf(b) => {
+                // Quantized HF checkpoints (FP8 / INT8 / GPTQ / AWQ / compressed-tensors / NVFP4 / MXFP4): shared loader.
+                if let Some(prefix) = name.strip_suffix(".weight") {
+                    if let Some(hw) = tllm_core::hfquant::HfQuant::default().load_linear(b, prefix)? {
+                        let hw = hw.without_out_scale()?;
+                        return Ok(Raw2D { ty: hw.ty, bytes: Cow::Owned(hw.bytes), n_in: hw.n_in, n_out: hw.n_out });
+                    }
+                }
                 let tv = b.tensor(name)?;
                 ensure!(tv.shape.len() == 2, "{name}: expected 2-D, got {:?}", tv.shape);
                 let ty = match tv.dtype {
@@ -1107,6 +1114,7 @@ pub(crate) fn upload_weight(s: &Arc<CudaStream>, raw: &Raw2D<'_>, keep_native: b
                     ty: GgmlType::Q8_0,
                     n_in: raw.n_in,
                     n_out: raw.n_out,
+                    out_scale: 1.0,
                 });
             }
             // No GPU kernel and a width Q8_0 cannot take: expand to F32.
@@ -1121,11 +1129,17 @@ pub(crate) fn upload_weight(s: &Arc<CudaStream>, raw: &Raw2D<'_>, keep_native: b
             }
             (GgmlType::F32, Cow::Owned(f.iter().flat_map(|v| v.to_le_bytes()).collect()))
         };
-        return Ok(QuantWeight { bytes: upload_bytes(s, &bytes)?, ty, n_in: raw.n_in, n_out: raw.n_out });
+        return Ok(QuantWeight {
+            bytes: upload_bytes(s, &bytes)?,
+            ty,
+            n_in: raw.n_in,
+            n_out: raw.n_out,
+            out_scale: 1.0,
+        });
     }
     let q = to_q8_0(raw, mx)?;
     let ty = if mx { GgmlType::MXFP4 } else { GgmlType::Q8_0 };
-    Ok(QuantWeight { bytes: upload_bytes(s, &q)?, ty, n_in: raw.n_in, n_out: raw.n_out })
+    Ok(QuantWeight { bytes: upload_bytes(s, &q)?, ty, n_in: raw.n_in, n_out: raw.n_out, out_scale: 1.0 })
 }
 
 /// Widest dense projection input the fragment kernels take (sizes the shared activation scratch).

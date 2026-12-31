@@ -232,6 +232,116 @@ pub unsafe extern "ptx-kernel" fn dequant_q8_0_bf16_f32(dst: *mut u16, w: *const
     st_v4_b32((dst as *mut u8).add(g as usize * 16), out);
 }
 
+/// Doubled E2M1 magnitude of a 4-bit code, signed (`0 1 2 3 4 6 8 12`).
+#[inline(always)]
+fn fp4_doubled(n: u32) -> f32 {
+    let mag = (0xC864_3210u32 >> ((n & 7) * 4)) & 0xF;
+    let v = mag as f32;
+    if n & 8 != 0 {
+        -v
+    } else {
+        v
+    }
+}
+
+#[inline(always)]
+unsafe fn ld_u32_bytes(p: *const u8) -> u32 {
+    (*p as u32) | ((*p.add(1) as u32) << 8) | ((*p.add(2) as u32) << 16) | ((*p.add(3) as u32) << 24)
+}
+
+#[inline(always)]
+unsafe fn store8(dst: *mut u16, g: u64, v: [f32; 8]) {
+    let out = [pack_bf16(v[0], v[1]), pack_bf16(v[2], v[3]), pack_bf16(v[4], v[5]), pack_bf16(v[6], v[7])];
+    st_v4_b32((dst as *mut u8).add(g as usize * 16), out);
+}
+
+/// `Q4_0` -> bf16 (`n_in % 32 == 0`).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn dequant_q4_0_bf16_f32(dst: *mut u16, w: *const u8, n_in: u32, n_out: u32) {
+    let g = gid8() as u64;
+    let per_row = (n_in >> 3) as u64;
+    if g >= per_row * n_out as u64 {
+        return;
+    }
+    let row = g / per_row;
+    let e = ((g % per_row) as u32) << 3;
+    let blk = (e >> 5) as usize;
+    let off = (e & 31) as usize;
+    let wblk = w.add(row as usize * (n_in as usize >> 5) * 18 + blk * 18);
+    let d = ld_nc_f16_as_f32(wblk);
+    let (b0, sh) = if off < 16 { (off, 0u32) } else { (off - 16, 4u32) };
+    let q0 = ld_u32_b2_nc(wblk.add(2 + b0)) >> sh;
+    let q1 = ld_u32_b2_nc(wblk.add(6 + b0)) >> sh;
+    let v = |q: u32, i: u32| -> f32 { d * ((((q >> (8 * i)) & 0x0f) as i32 - 8) as f32) };
+    store8(dst, g, [v(q0, 0), v(q0, 1), v(q0, 2), v(q0, 3), v(q1, 0), v(q1, 1), v(q1, 2), v(q1, 3)]);
+}
+
+/// `Q4_1` -> bf16 (`n_in % 32 == 0`).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn dequant_q4_1_bf16_f32(dst: *mut u16, w: *const u8, n_in: u32, n_out: u32) {
+    let g = gid8() as u64;
+    let per_row = (n_in >> 3) as u64;
+    if g >= per_row * n_out as u64 {
+        return;
+    }
+    let row = g / per_row;
+    let e = ((g % per_row) as u32) << 3;
+    let blk = (e >> 5) as usize;
+    let off = (e & 31) as usize;
+    let wblk = w.add(row as usize * (n_in as usize >> 5) * 20 + blk * 20);
+    let d = ld_nc_f16_as_f32(wblk);
+    let mn = ld_nc_f16_as_f32(wblk.add(2));
+    let (b0, sh) = if off < 16 { (off, 0u32) } else { (off - 16, 4u32) };
+    let q0 = ld_nc_u32(wblk.add(4 + b0)) >> sh;
+    let q1 = ld_nc_u32(wblk.add(8 + b0)) >> sh;
+    let v = |q: u32, i: u32| -> f32 { d * (((q >> (8 * i)) & 0x0f) as f32) + mn };
+    store8(dst, g, [v(q0, 0), v(q0, 1), v(q0, 2), v(q0, 3), v(q1, 0), v(q1, 1), v(q1, 2), v(q1, 3)]);
+}
+
+/// `MXFP4` -> bf16 (`n_in % 32 == 0`).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn dequant_mxfp4_bf16_f32(dst: *mut u16, w: *const u8, n_in: u32, n_out: u32) {
+    let g = gid8() as u64;
+    let per_row = (n_in >> 3) as u64;
+    if g >= per_row * n_out as u64 {
+        return;
+    }
+    let row = g / per_row;
+    let e = ((g % per_row) as u32) << 3;
+    let blk = (e >> 5) as usize;
+    let off = (e & 31) as usize;
+    let wblk = w.add(row as usize * (n_in as usize >> 5) * 17 + blk * 17);
+    let d = math::e8m0_to_f32(*wblk) * 0.5;
+    let (b0, sh) = if off < 16 { (off, 0u32) } else { (off - 16, 4u32) };
+    let q0 = ld_u32_bytes(wblk.add(1 + b0)) >> sh;
+    let q1 = ld_u32_bytes(wblk.add(5 + b0)) >> sh;
+    let v = |q: u32, i: u32| -> f32 { d * fp4_doubled((q >> (8 * i)) & 0x0f) };
+    store8(dst, g, [v(q0, 0), v(q0, 1), v(q0, 2), v(q0, 3), v(q1, 0), v(q1, 1), v(q1, 2), v(q1, 3)]);
+}
+
+/// `NVFP4` -> bf16 (`n_in % 64 == 0`; the tensor-level scale is applied by the caller on the GEMM output).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn dequant_nvfp4_bf16_f32(dst: *mut u16, w: *const u8, n_in: u32, n_out: u32) {
+    let g = gid8() as u64;
+    let per_row = (n_in >> 3) as u64;
+    if g >= per_row * n_out as u64 {
+        return;
+    }
+    let row = g / per_row;
+    let e = ((g % per_row) as u32) << 3;
+    let nb = (e >> 6) as usize;
+    let r = (e & 63) as usize;
+    let ssb = r >> 4;
+    let p = r & 15;
+    let wb = w.add(row as usize * (n_in as usize >> 6) * 36 + nb * 36);
+    let d = math::ue4m3_half(*wb.add(ssb));
+    let sh = if p >= 8 { 4u32 } else { 0u32 };
+    let q0 = ld_nc_u32(wb.add(4 + ssb * 8)) >> sh;
+    let q1 = ld_nc_u32(wb.add(8 + ssb * 8)) >> sh;
+    let v = |q: u32, i: u32| -> f32 { d * fp4_doubled((q >> (8 * i)) & 0x0f) };
+    store8(dst, g, [v(q0, 0), v(q0, 1), v(q0, 2), v(q0, 3), v(q1, 0), v(q1, 1), v(q1, 2), v(q1, 3)]);
+}
+
 #[inline(always)]
 unsafe fn f16_lo(pair: u32) -> f32 {
     super::f16x2_to_f32x2(pair).0

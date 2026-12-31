@@ -1569,6 +1569,11 @@ fn hf_fvec(st: &SafeTensorsBundle, s: &Arc<CudaStream>, name: &str) -> Result<Cu
 }
 
 fn hf_load_w(st: &SafeTensorsBundle, s: &Arc<CudaStream>, name: &str, force_f32: bool) -> Result<QuantWeight> {
+    if let Some(prefix) = name.strip_suffix(".weight") {
+        if let Some(hw) = tllm_core::hfquant::HfQuant::default().load_linear(st, prefix).ok().flatten() {
+            return QuantWeight::from_host_weight(&hw.without_out_scale()?, s);
+        }
+    }
     let tv = st.tensor(name)?;
     ensure!(tv.shape.len() == 2, "{name}: expected 2-D, got {:?}", tv.shape);
     let (n_out, n_in) = (tv.shape[0], tv.shape[1]);
@@ -4300,7 +4305,13 @@ mod tests {
                         ops::dequant_gguf_row(ty, rr, dd).unwrap();
                     }
                     deq.extend(d);
-                    ws.push(QuantWeight { bytes: crate::quant::upload_padded(&s, &raw).unwrap(), ty, n_in, n_out });
+                    ws.push(QuantWeight {
+                        bytes: crate::quant::upload_padded(&s, &raw).unwrap(),
+                        ty,
+                        n_in,
+                        n_out,
+                        out_scale: 1.0,
+                    });
                 }
                 (ws, deq)
             };
@@ -4425,6 +4436,7 @@ mod tests {
                     ty: GgmlType::NVFP4,
                     n_in,
                     n_out,
+                    out_scale: 1.0,
                 })
                 .collect();
             let hp: Vec<u64> = w.iter().map(|q| q.bytes.device_ptr(&s).0).collect();

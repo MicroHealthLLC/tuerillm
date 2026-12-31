@@ -14,6 +14,8 @@ pub mod dory2_ref;
 pub mod engine;
 pub mod gpu;
 pub mod grammar;
+pub mod hf_gguf;
+pub mod hfquant;
 pub mod iq_grids;
 pub mod jwt;
 pub mod kv;

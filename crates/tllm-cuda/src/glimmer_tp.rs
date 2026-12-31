@@ -7452,12 +7452,14 @@ mod tests {
                 n_in: h,
                 n_out: vocab_full,
                 ty: GgmlType::Q8_0,
+                out_scale: 1.0,
             };
             let lm_w = QuantWeight {
                 bytes: s.alloc_zeros::<u8>(vocab_sh * (h / 32) * 34 + 16)?,
                 n_in: h,
                 n_out: vocab_sh,
                 ty: GgmlType::Q8_0,
+                out_scale: 1.0,
             };
             let spec_k = SpecK::load(&ctx).expect("SpecK");
             let top_k = dc.selector_top_k;

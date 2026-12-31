@@ -20,7 +20,7 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use tllm_core::arch::{Arch, ModelKind};
 use tllm_core::engine::{Backend, BackendInfo, ForwardItem};
 use tllm_core::gpu::ComputeCap;
-use tllm_gguf::{Gguf, Value};
+use tllm_gguf::{GgmlType, Gguf, Value};
 
 use crate::expert_cache::ExpertBank;
 use crate::paged_kv::{KvDtype, PagedKvPool};
@@ -329,23 +329,47 @@ pub struct UniversalBackend {
 
 impl UniversalBackend {
     pub fn load(path: impl AsRef<std::path::Path>, cfg: UniversalConfig, opts: UniversalLoadOpts) -> Result<Self> {
+        let g = Gguf::open(&path)?;
+        Self::load_gguf(&g, cfg, opts)
+    }
+
+    /// Load a llama / mistral / qwen2 / qwen3 Hugging Face safetensors directory (BF16, FP8, INT8, GPTQ, AWQ,
+    /// compressed-tensors, NVFP4, MXFP4) through the shared HF quant loader.
+    pub fn load_hf(dir: impl AsRef<std::path::Path>, opts: UniversalLoadOpts) -> Result<Self> {
+        let dir = dir.as_ref();
+        let t0 = std::time::Instant::now();
+        let hg = tllm_core::hf_gguf::hf_dir_as_gguf(dir, tllm_core::hf_gguf::HfGgufOpts { fold_out_scale: false })
+            .with_context(|| format!("open HF checkpoint {}", dir.display()))?;
+        tracing::info!(
+            "HF checkpoint {}: {} ({:?}); repacked in {:.1}s",
+            dir.display(),
+            hg.quant.cfg.as_ref().map_or_else(|| "unquantized".to_string(), |c| c.describe()),
+            hg.kinds,
+            t0.elapsed().as_secs_f32()
+        );
+        let mut cfg = UniversalConfig::from_gguf(&hg.gguf)?;
+        // HF weights are not row-permuted for interleaved RoPE (the GGUF converter does that for llama).
+        cfg.rope_neox = true;
+        Self::load_gguf(&hg.gguf, cfg, opts)
+    }
+
+    pub fn load_gguf(g: &Gguf, cfg: UniversalConfig, opts: UniversalLoadOpts) -> Result<Self> {
         let ctx = CudaContext::new(opts.ordinal).context("create CUDA context")?;
         let k = Kernels::load(&ctx)?;
         let s = ctx.default_stream();
-        let g = Gguf::open(&path)?;
         let isq = opts.isq;
 
-        let token_embd = QuantWeight::load_2d(&g, &s, "token_embd.weight", IsqMode::None)?;
+        let token_embd = QuantWeight::load_2d(g, &s, "token_embd.weight", IsqMode::None)?;
         let pos_embd = g
             .has_tensor("position_embd.weight")
-            .then(|| QuantWeight::load_2d(&g, &s, "position_embd.weight", IsqMode::None))
+            .then(|| QuantWeight::load_2d(g, &s, "position_embd.weight", IsqMode::None))
             .transpose()?;
-        let embd_norm_w = load_opt_f32_vec(&g, &s, "token_embd_norm.weight")?;
-        let embd_norm_b = load_opt_f32_vec(&g, &s, "token_embd_norm.bias")?;
+        let embd_norm_w = load_opt_f32_vec(g, &s, "token_embd_norm.weight")?;
+        let embd_norm_b = load_opt_f32_vec(g, &s, "token_embd_norm.bias")?;
 
         let rope_freqs = g
             .has_tensor("rope_freqs.weight")
-            .then(|| load_f32_vec(&g, &s, "rope_freqs.weight").map(|(_, h)| h))
+            .then(|| load_f32_vec(g, &s, "rope_freqs.weight").map(|(_, h)| h))
             .transpose()?;
 
         let n_moe_layers = (0..cfg.n_layers).filter(|&i| g.has_tensor(&format!("blk.{i}.ffn_up_exps.weight"))).count();
@@ -369,62 +393,62 @@ impl UniversalBackend {
         for i in 0..cfg.n_layers {
             let p = format!("blk.{i}");
             let has_pre_attn_norm = g.has_tensor(&format!("{p}.attn_norm.weight"));
-            let attn_norm_w = load_opt_f32_vec(&g, &s, &format!("{p}.attn_norm.weight"))?
-                .or(load_opt_f32_vec(&g, &s, &format!("{p}.attn_output_norm.weight"))?)
+            let attn_norm_w = load_opt_f32_vec(g, &s, &format!("{p}.attn_norm.weight"))?
+                .or(load_opt_f32_vec(g, &s, &format!("{p}.attn_output_norm.weight"))?)
                 .with_context(|| format!("missing norm weight on layer {i}"))?;
-            let attn_norm_b = load_opt_f32_vec(&g, &s, &format!("{p}.attn_norm.bias"))?;
+            let attn_norm_b = load_opt_f32_vec(g, &s, &format!("{p}.attn_norm.bias"))?;
 
             let qkv = if g.has_tensor(&format!("{p}.attn_kv_a_mqa.weight")) {
-                let wkv_a_mqa = QuantWeight::load_2d(&g, &s, &format!("{p}.attn_kv_a_mqa.weight"), isq)?;
-                let kv_a_norm = load_f32_vec(&g, &s, &format!("{p}.attn_kv_a_norm.weight"))?.0;
-                let wkv_b = QuantWeight::load_2d(&g, &s, &format!("{p}.attn_kv_b.weight"), isq)?;
+                let wkv_a_mqa = QuantWeight::load_2d(g, &s, &format!("{p}.attn_kv_a_mqa.weight"), isq)?;
+                let kv_a_norm = load_f32_vec(g, &s, &format!("{p}.attn_kv_a_norm.weight"))?.0;
+                let wkv_b = QuantWeight::load_2d(g, &s, &format!("{p}.attn_kv_b.weight"), isq)?;
                 let kv_lora_rank = wkv_b.n_in;
                 let qk_nope_dim = cfg.head_dim.saturating_sub(cfg.rope_dim);
                 let (q_direct, q_lora) = if g.has_tensor(&format!("{p}.attn_q_a.weight")) {
-                    let qa = QuantWeight::load_2d(&g, &s, &format!("{p}.attn_q_a.weight"), isq)?;
-                    let qan = load_f32_vec(&g, &s, &format!("{p}.attn_q_a_norm.weight"))?.0;
-                    let qb = QuantWeight::load_2d(&g, &s, &format!("{p}.attn_q_b.weight"), isq)?;
+                    let qa = QuantWeight::load_2d(g, &s, &format!("{p}.attn_q_a.weight"), isq)?;
+                    let qan = load_f32_vec(g, &s, &format!("{p}.attn_q_a_norm.weight"))?.0;
+                    let qb = QuantWeight::load_2d(g, &s, &format!("{p}.attn_q_b.weight"), isq)?;
                     (None, Some((qa, qan, qb)))
                 } else {
-                    (Some(QuantWeight::load_2d(&g, &s, &format!("{p}.attn_q.weight"), isq)?), None)
+                    (Some(QuantWeight::load_2d(g, &s, &format!("{p}.attn_q.weight"), isq)?), None)
                 };
                 QkvProj::Mla { q_direct, q_lora, wkv_a_mqa, kv_a_norm, wkv_b, kv_lora_rank, qk_nope_dim }
             } else if g.has_tensor(&format!("{p}.attn_qkv.weight")) {
                 QkvProj::Fused {
-                    wqkv: QuantWeight::load_2d(&g, &s, &format!("{p}.attn_qkv.weight"), isq)?,
-                    bqkv: load_opt_f32_vec(&g, &s, &format!("{p}.attn_qkv.bias"))?,
+                    wqkv: QuantWeight::load_2d(g, &s, &format!("{p}.attn_qkv.weight"), isq)?,
+                    bqkv: load_opt_f32_vec(g, &s, &format!("{p}.attn_qkv.bias"))?,
                 }
             } else {
                 QkvProj::Separate {
-                    wq: QuantWeight::load_2d(&g, &s, &format!("{p}.attn_q.weight"), isq)?,
-                    wk: QuantWeight::load_2d(&g, &s, &format!("{p}.attn_k.weight"), isq)?,
-                    wv: QuantWeight::load_2d(&g, &s, &format!("{p}.attn_v.weight"), isq)?,
-                    bq: load_opt_f32_vec(&g, &s, &format!("{p}.attn_q.bias"))?,
-                    bk: load_opt_f32_vec(&g, &s, &format!("{p}.attn_k.bias"))?,
-                    bv: load_opt_f32_vec(&g, &s, &format!("{p}.attn_v.bias"))?,
+                    wq: QuantWeight::load_2d(g, &s, &format!("{p}.attn_q.weight"), isq)?,
+                    wk: QuantWeight::load_2d(g, &s, &format!("{p}.attn_k.weight"), isq)?,
+                    wv: QuantWeight::load_2d(g, &s, &format!("{p}.attn_v.weight"), isq)?,
+                    bq: load_opt_f32_vec(g, &s, &format!("{p}.attn_q.bias"))?,
+                    bk: load_opt_f32_vec(g, &s, &format!("{p}.attn_k.bias"))?,
+                    bv: load_opt_f32_vec(g, &s, &format!("{p}.attn_v.bias"))?,
                 }
             };
 
-            let q_norm = load_opt_f32_vec(&g, &s, &format!("{p}.attn_q_norm.weight"))?;
-            let k_norm = load_opt_f32_vec(&g, &s, &format!("{p}.attn_k_norm.weight"))?;
-            let wo = QuantWeight::load_2d(&g, &s, &format!("{p}.attn_output.weight"), isq)?;
-            let bo = load_opt_f32_vec(&g, &s, &format!("{p}.attn_output.bias"))?;
+            let q_norm = load_opt_f32_vec(g, &s, &format!("{p}.attn_q_norm.weight"))?;
+            let k_norm = load_opt_f32_vec(g, &s, &format!("{p}.attn_k_norm.weight"))?;
+            let wo = QuantWeight::load_2d(g, &s, &format!("{p}.attn_output.weight"), isq)?;
+            let bo = load_opt_f32_vec(g, &s, &format!("{p}.attn_output.bias"))?;
 
-            let post_attn_norm_w = load_opt_f32_vec(&g, &s, &format!("{p}.post_attention_norm.weight"))?
-                .or(load_opt_f32_vec(&g, &s, &format!("{p}.attn_post_norm.weight"))?)
-                .or(load_opt_f32_vec(&g, &s, &format!("{p}.attn_output_norm.weight"))?);
-            let post_attn_norm_b = load_opt_f32_vec(&g, &s, &format!("{p}.attn_output_norm.bias"))?;
+            let post_attn_norm_w = load_opt_f32_vec(g, &s, &format!("{p}.post_attention_norm.weight"))?
+                .or(load_opt_f32_vec(g, &s, &format!("{p}.attn_post_norm.weight"))?)
+                .or(load_opt_f32_vec(g, &s, &format!("{p}.attn_output_norm.weight"))?);
+            let post_attn_norm_b = load_opt_f32_vec(g, &s, &format!("{p}.attn_output_norm.bias"))?;
 
-            let ffn_norm_w = load_opt_f32_vec(&g, &s, &format!("{p}.ffn_norm.weight"))?;
-            let ffn_norm_b = load_opt_f32_vec(&g, &s, &format!("{p}.ffn_norm.bias"))?;
+            let ffn_norm_w = load_opt_f32_vec(g, &s, &format!("{p}.ffn_norm.weight"))?;
+            let ffn_norm_b = load_opt_f32_vec(g, &s, &format!("{p}.ffn_norm.bias"))?;
 
             let ffn = if g.has_tensor(&format!("{p}.ffn_gate_inp.weight"))
                 && g.has_tensor(&format!("{p}.ffn_up_exps.weight"))
             {
-                let router = QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_gate_inp.weight"), IsqMode::None)?;
+                let router = QuantWeight::load_2d(g, &s, &format!("{p}.ffn_gate_inp.weight"), IsqMode::None)?;
                 let router_bias = g
                     .has_tensor(&format!("{p}.exp_probs_b.bias"))
-                    .then(|| load_f32_vec(&g, &s, &format!("{p}.exp_probs_b.bias")).map(|(_, h)| h))
+                    .then(|| load_f32_vec(g, &s, &format!("{p}.exp_probs_b.bias")).map(|(_, h)| h))
                     .transpose()?;
                 let n_exp = g.tensor(&format!("{p}.ffn_up_exps.weight"))?.dims.get(2).copied().unwrap_or(0) as usize;
                 let gate_exp_name = format!("{p}.ffn_gate_exps.weight");
@@ -432,7 +456,7 @@ impl UniversalBackend {
                 let experts = ExpertBank::load(
                     &ctx,
                     &s,
-                    &g,
+                    g,
                     has_gate.then_some(gate_exp_name.as_str()),
                     &format!("{p}.ffn_up_exps.weight"),
                     &format!("{p}.ffn_down_exps.weight"),
@@ -441,12 +465,12 @@ impl UniversalBackend {
                     cfg.n_experts_used,
                 )?;
                 let shared = if g.has_tensor(&format!("{p}.ffn_up_shexp.weight")) {
-                    let sg = QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_gate_shexp.weight"), isq)?;
-                    let su = QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_up_shexp.weight"), isq)?;
-                    let sd = QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_down_shexp.weight"), isq)?;
+                    let sg = QuantWeight::load_2d(g, &s, &format!("{p}.ffn_gate_shexp.weight"), isq)?;
+                    let su = QuantWeight::load_2d(g, &s, &format!("{p}.ffn_up_shexp.weight"), isq)?;
+                    let sd = QuantWeight::load_2d(g, &s, &format!("{p}.ffn_down_shexp.weight"), isq)?;
                     let s_inp = g
                         .has_tensor(&format!("{p}.ffn_gate_inp_shexp.weight"))
-                        .then(|| QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_gate_inp_shexp.weight"), IsqMode::None))
+                        .then(|| QuantWeight::load_2d(g, &s, &format!("{p}.ffn_gate_inp_shexp.weight"), IsqMode::None))
                         .transpose()?;
                     Some((sg, su, sd, s_inp))
                 } else {
@@ -456,20 +480,20 @@ impl UniversalBackend {
             } else {
                 let gate = g
                     .has_tensor(&format!("{p}.ffn_gate.weight"))
-                    .then(|| QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_gate.weight"), isq))
+                    .then(|| QuantWeight::load_2d(g, &s, &format!("{p}.ffn_gate.weight"), isq))
                     .transpose()?;
-                let up = QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_up.weight"), isq)?;
-                let down = QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_down.weight"), isq)?;
+                let up = QuantWeight::load_2d(g, &s, &format!("{p}.ffn_up.weight"), isq)?;
+                let down = QuantWeight::load_2d(g, &s, &format!("{p}.ffn_down.weight"), isq)?;
                 let fused_gate_up = gate.is_none() && up.n_out == down.n_in * 2;
-                let b_up = load_opt_f32_vec(&g, &s, &format!("{p}.ffn_up.bias"))?;
-                let b_down = load_opt_f32_vec(&g, &s, &format!("{p}.ffn_down.bias"))?;
+                let b_up = load_opt_f32_vec(g, &s, &format!("{p}.ffn_up.bias"))?;
+                let b_down = load_opt_f32_vec(g, &s, &format!("{p}.ffn_down.bias"))?;
                 FfnProj::Dense { gate, up, down, b_up, b_down, fused_gate_up }
             };
 
-            let post_ffn_norm_w = load_opt_f32_vec(&g, &s, &format!("{p}.post_ffw_norm.weight"))?
-                .or(load_opt_f32_vec(&g, &s, &format!("{p}.ffn_post_norm.weight"))?)
-                .or(load_opt_f32_vec(&g, &s, &format!("{p}.layer_output_norm.weight"))?);
-            let post_ffn_norm_b = load_opt_f32_vec(&g, &s, &format!("{p}.layer_output_norm.bias"))?;
+            let post_ffn_norm_w = load_opt_f32_vec(g, &s, &format!("{p}.post_ffw_norm.weight"))?
+                .or(load_opt_f32_vec(g, &s, &format!("{p}.ffn_post_norm.weight"))?)
+                .or(load_opt_f32_vec(g, &s, &format!("{p}.layer_output_norm.weight"))?);
+            let post_ffn_norm_b = load_opt_f32_vec(g, &s, &format!("{p}.layer_output_norm.bias"))?;
 
             layers.push(UniversalLayer {
                 has_pre_attn_norm,
@@ -490,15 +514,31 @@ impl UniversalBackend {
             });
         }
 
-        let output_norm_w = load_opt_f32_vec(&g, &s, "output_norm.weight")?;
-        let output_norm_b = load_opt_f32_vec(&g, &s, "output_norm.bias")?;
+        let output_norm_w = load_opt_f32_vec(g, &s, "output_norm.weight")?;
+        let output_norm_b = load_opt_f32_vec(g, &s, "output_norm.bias")?;
         let output = if g.has_tensor("output.weight") {
-            Some(QuantWeight::load_2d(&g, &s, "output.weight", isq)?)
+            Some(QuantWeight::load_2d(g, &s, "output.weight", isq)?)
         } else if g.has_tensor("text_projection.weight") {
-            Some(QuantWeight::load_2d(&g, &s, "text_projection.weight", isq)?)
+            Some(QuantWeight::load_2d(g, &s, "text_projection.weight", isq)?)
         } else {
             None
         };
+
+        // 4-bit / K-quant prefill: dequantize-to-bf16 + pipelined tensor-core GEMM needs a per-GPU scratch
+        // (largest projection and a 4096-token activation tile). Reserve it before sizing the KV pool.
+        let pipe_types = |w: &QuantWeight| {
+            matches!(w.ty, GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::NVFP4 | GgmlType::Q4K | GgmlType::Q6K)
+        };
+        if layers.first().is_some_and(|l| match &l.ffn {
+            FfnProj::Dense { up, .. } => pipe_types(up),
+            _ => false,
+        }) {
+            let q_dim = cfg.n_q_heads * cfg.head_dim;
+            let kv_d = cfg.n_kv_heads * cfg.head_dim;
+            let max_w = (cfg.hidden * cfg.n_ff).max(cfg.hidden * (q_dim + 2 * kv_d)).max(cfg.hidden * q_dim);
+            let max_in = cfg.n_ff.max(cfg.hidden).max(q_dim);
+            k.reserve_gemm_pipe(max_w, 4096 * max_in)?;
+        }
 
         let kv_dtype = KvDtype::resolve(&opts.kv_cache_dtype, opts.cc)?;
         let block_size = opts.kv_block_size.max(8);
@@ -722,7 +762,13 @@ impl UniversalBackend {
                 let iu = inter as u32;
                 let mut mid = self.s.alloc_zeros::<f32>(m * inter)?;
                 if let Some(wg) = gate {
-                    if m == 1 && b_up.is_none() {
+                    if m == 1
+                        && b_up.is_none()
+                        && !wg.has_out_scale()
+                        && !up.has_out_scale()
+                        && matches!(wg.ty, GgmlType::Q8_0 | GgmlType::MXFP4)
+                        && matches!(up.ty, GgmlType::Q8_0 | GgmlType::MXFP4)
+                    {
                         self.k.ffn_gate_up_gguf(
                             &mut mid,
                             &wg.bytes,

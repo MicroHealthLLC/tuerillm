@@ -270,6 +270,11 @@ struct GemmPipeFns {
     cvt: CudaFunction,
     deq_q4k: CudaFunction,
     deq_q6k: CudaFunction,
+    /// `Q4_0` / `Q4_1` / `MXFP4` / `NVFP4` -> bf16 (HF int4 / FP4 checkpoints), absent in older PTX.
+    deq_q4_0: Option<CudaFunction>,
+    deq_q4_1: Option<CudaFunction>,
+    deq_mxfp4: Option<CudaFunction>,
+    deq_nvfp4: Option<CudaFunction>,
     min_m: u32,
 }
 
@@ -353,6 +358,8 @@ pub struct Kernels {
     /// Coalesced `MXFP4` GEMV for `m <= {1, 2, 4, 8, 16}` (`None` if absent or `TLLM_GEMV_V4=0`).
     gemv_mxfp4_v4: Option<[CudaFunction; 5]>,
     gemv_q4_0_dp4a: CudaFunction,
+    /// Multi-row (`m <= 8`) `Q4_0` / `Q4_1` / `NVFP4` x `ActQ8` `dp4a` GEMV (`None` on older PTX or `TLLM_W4_B8=0`).
+    gemv_w4_b8: Option<CudaFunction>,
     gemv_q5_0_dp4a: CudaFunction,
     gemv_mxfp4_dp4a: CudaFunction,
     gemv_q4_k_dp4a: CudaFunction,
@@ -534,6 +541,10 @@ impl Kernels {
                     cvt: m.load_function("cvt_f32_bf16_f32").ok()?,
                     deq_q4k: m.load_function("dequant_q4_k_bf16_f32").ok()?,
                     deq_q6k: m.load_function("dequant_q6_k_bf16_f32").ok()?,
+                    deq_q4_0: m.load_function("dequant_q4_0_bf16_f32").ok(),
+                    deq_q4_1: m.load_function("dequant_q4_1_bf16_f32").ok(),
+                    deq_mxfp4: m.load_function("dequant_mxfp4_bf16_f32").ok(),
+                    deq_nvfp4: m.load_function("dequant_nvfp4_bf16_f32").ok(),
                     min_m: std::env::var("TLLM_GEMM_PIPE_MIN_M").ok().and_then(|v| v.parse().ok()).unwrap_or(33),
                 })
             })
@@ -781,6 +792,11 @@ impl Kernels {
                 })()
             },
             gemv_q4_0_dp4a: f("gemv_q4_0_dp4a_f32")?,
+            gemv_w4_b8: if std::env::var("TLLM_W4_B8").is_ok_and(|v| v == "0") {
+                None
+            } else {
+                f("gemv_w4_b8_f32").ok()
+            },
             gemv_q5_0_dp4a: f("gemv_q5_0_dp4a_f32")?,
             gemv_mxfp4_dp4a: f("gemv_mxfp4_dp4a_f32")?,
             gemv_q4_k_dp4a: f("gemv_q4_k_dp4a_f32")?,
@@ -2604,6 +2620,48 @@ impl Kernels {
         Ok(())
     }
 
+    /// True when [`Self::gemv_w4_b8`] serves `(ty, n_in)` (`Q4_0` / `Q4_1` / `NVFP4`).
+    pub fn w4_b8_supports(&self, ty: tllm_gguf::GgmlType, n_in: u32) -> bool {
+        use tllm_gguf::GgmlType::*;
+        self.gemv_w4_b8.is_some()
+            && n_in <= 65536
+            && match ty {
+                Q4_0 | Q4_1 => n_in.is_multiple_of(32),
+                NVFP4 => n_in.is_multiple_of(64),
+                _ => false,
+            }
+    }
+
+    /// Multi-row `dp4a` GEMV for 4-bit HF-repacked weights: `y[m, n_out] = x_act[m, n_in] . W^T`, `m` rows in
+    /// chunks of 8 (one weight read per chunk). `x_act` holds `m * n_in / 32` `ActQ8` blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_w4_b8(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x_act: &CudaSlice<u8>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+        ty: tllm_gguf::GgmlType,
+    ) -> Result<()> {
+        let f = self.gemv_w4_b8.as_ref().context("gemv_w4_b8 unavailable")?;
+        let tid = ty as u32;
+        let nblk = n_in as usize / 32;
+        let mut r0 = 0u32;
+        while r0 < m {
+            let rows = (m - r0).min(8);
+            let act_v = x_act.slice(r0 as usize * nblk * 40..);
+            let mut y_v = y.slice_mut(r0 as usize * n_out as usize..);
+            let mut lb = self.stream.launch_builder(f);
+            lb.arg(&mut y_v).arg(w).arg(&act_v).arg(&rows).arg(&n_in).arg(&n_out).arg(&tid);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+            unsafe { lb.launch(grid_dp4a_rows(n_out)) }?;
+            r0 += rows;
+        }
+        Ok(())
+    }
+
     /// Hardware `dp4a` GEMV for Q4_K (`w`) against `ActQ8`-quantized `x_act`.
     pub fn gemv_q4_k_dp4a(
         &self,
@@ -2703,6 +2761,24 @@ impl Kernels {
         use tllm_gguf::GgmlType::*;
         if m == 0 {
             return Ok(());
+        }
+        // 4-bit HF-repacked weights (Q4_0 / Q4_1 / NVFP4): multi-row dp4a GEMV for the whole decode / verify range.
+        if m <= 16 && self.w4_b8_supports(ty, n_in) && !(m == 1 && ty == Q4_0 && x_act.is_some()) {
+            let need_act = (m as usize) * (n_in as usize / 32) * 40;
+            if let Some(act) = x_act.filter(|a| a.len() >= need_act) {
+                return self.gemv_w4_b8(y, w, act, m, n_in, n_out, ty);
+            }
+            let n_blocks = m * (n_in / 32);
+            let q_cfg = LaunchConfig {
+                grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
+            lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+            unsafe { lb_q.launch(q_cfg) }?;
+            return self.gemv_w4_b8(y, w, &self.act_b8, m, n_in, n_out, ty);
         }
         if m == 1 {
             if let Some(act) = x_act {
@@ -2913,9 +2989,14 @@ impl Kernels {
     pub fn gemm_pipe_ok(&self, ty: tllm_gguf::GgmlType, m: u32, n_in: u32, n_out: u32) -> bool {
         use tllm_gguf::GgmlType::*;
         let (Some(p), Some((ws, xs))) = (&self.gemm_pipe, self.gemm_pipe_scratch.get()) else { return false };
-        m >= p.min_m
-            && matches!(ty, Q4K | Q6K)
-            && n_in.is_multiple_of(256)
+        m >= (if matches!(ty, Q4_0 | Q4_1 | NVFP4) { p.min_m.min(17) } else { p.min_m })
+            && match ty {
+                Q4K | Q6K => n_in.is_multiple_of(256),
+                Q4_0 | Q4_1 => p.deq_q4_0.is_some() && p.deq_q4_1.is_some() && n_in.is_multiple_of(32),
+                MXFP4 => p.deq_mxfp4.is_some() && n_in.is_multiple_of(32),
+                NVFP4 => p.deq_nvfp4.is_some() && n_in.is_multiple_of(64),
+                _ => false,
+            }
             && n_out.is_multiple_of(8)
             && (n_in as usize) * (n_out as usize) <= ws.len()
             && (m as usize) * (n_in as usize) <= xs.len()
@@ -2938,7 +3019,16 @@ impl Kernels {
             anyhow::bail!("gemm_pipe: not available")
         };
         let n_w8 = (n_in as u64 * n_out as u64 / 8).div_ceil(256) as u32;
-        let deq = if ty == tllm_gguf::GgmlType::Q4K { &p.deq_q4k } else { &p.deq_q6k };
+        use tllm_gguf::GgmlType as G;
+        let deq = match ty {
+            G::Q4K => &p.deq_q4k,
+            G::Q6K => &p.deq_q6k,
+            G::Q4_0 => p.deq_q4_0.as_ref().context("deq_q4_0")?,
+            G::Q4_1 => p.deq_q4_1.as_ref().context("deq_q4_1")?,
+            G::MXFP4 => p.deq_mxfp4.as_ref().context("deq_mxfp4")?,
+            G::NVFP4 => p.deq_nvfp4.as_ref().context("deq_nvfp4")?,
+            o => anyhow::bail!("gemm_pipe: unsupported type {o:?}"),
+        };
         let mut lb = self.stream.launch_builder(deq);
         lb.arg(ws).arg(w).arg(&n_in).arg(&n_out);
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)

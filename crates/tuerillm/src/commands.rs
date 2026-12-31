@@ -1065,7 +1065,10 @@ fn hf_chat_model_dir(m: &ModelEntry) -> Option<PathBuf> {
         return None;
     }
     let cfg: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
-    matches!(cfg.get("model_type")?.as_str()?, "nemotron_h" | "dory2" | "inkling2" | "inkling2_loop").then_some(dir)
+    let mt = cfg.get("model_type")?.as_str()?;
+    (matches!(mt, "nemotron_h" | "dory2" | "inkling2" | "inkling2_loop")
+        || tllm_core::hf_gguf::supported_model_type(mt))
+    .then_some(dir)
 }
 
 /// Runtime for a Hugging Face Nemotron-H safetensors directory (see [`hf_chat_model_dir`]).
@@ -1075,6 +1078,8 @@ fn hf_chat_runtime(c: &Config, m: &ModelEntry, dir: &Path, gpus_all: &[GpuInfo])
     let spec = ModelSpec::from_hf_dir(dir, None)?;
     let cfg_json: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
     let is_dory2 = spec.arch == tllm_core::arch::Arch::Dory2;
+    let is_universal =
+        cfg_json.get("model_type").and_then(Value::as_str).is_some_and(tllm_core::hf_gguf::supported_model_type);
     let is_inkling = matches!(cfg_json.get("model_type").and_then(Value::as_str), Some("inkling2" | "inkling2_loop"));
     let tok = tllm_core::tokenizer::Tokenizer::from_hf_dir(dir)?;
     let grammar_pieces = Arc::new(tok.grammar_pieces());
@@ -1114,7 +1119,25 @@ fn hf_chat_runtime(c: &Config, m: &ModelEntry, dir: &Path, gpus_all: &[GpuInfo])
     } else {
         tllm_core::config::normalize_speculative_mode(&c.engine.speculative)
     };
-    let (be, model_spec_tokens): (Box<dyn Backend>, usize) = if is_dory2 {
+    let (be, model_spec_tokens): (Box<dyn Backend>, usize) = if is_universal {
+        let eff_isq = if m.isq.is_empty() { c.engine.isq.as_str() } else { m.isq.as_str() };
+        let be = tllm_cuda::universal::UniversalBackend::load_hf(
+            dir,
+            tllm_cuda::universal::UniversalLoadOpts {
+                ordinal,
+                cc,
+                kv_bytes_budget: 0,
+                vram_expert_budget: None,
+                kv_cache_dtype,
+                kv_block_size: c.engine.kv_block_size as usize,
+                max_context: context,
+                isq: tllm_cuda::quant::IsqMode::parse(eff_isq)?,
+            },
+        )
+        .with_context(|| format!("load HF safetensors model {}", m.name))?;
+        tracing::info!("{}: loaded from safetensors {} (shared HF quant loader)", m.name, dir.display());
+        (Box::new(be), 0)
+    } else if is_dory2 {
         let cfg = tllm_cuda::dory2::Dory2Config::from_hf_json(&cfg_json)?;
         let draft_loops = tllm_cuda::dory2::draft_loops_for(&spec_mode);
         let be = tllm_cuda::dory2::Dory2Backend::load_hf(

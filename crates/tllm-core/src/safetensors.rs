@@ -33,6 +33,11 @@ pub enum Dtype {
     I8,
     U8,
     F8E4M3,
+    F8E5M2,
+    F8E8M0,
+    U16,
+    U32,
+    U64,
     Bool,
 }
 
@@ -49,6 +54,11 @@ impl Dtype {
             "I8" => Dtype::I8,
             "U8" => Dtype::U8,
             "F8_E4M3" => Dtype::F8E4M3,
+            "F8_E5M2" => Dtype::F8E5M2,
+            "F8_E8M0" => Dtype::F8E8M0,
+            "U16" => Dtype::U16,
+            "U32" => Dtype::U32,
+            "U64" => Dtype::U64,
             "BOOL" => Dtype::Bool,
             o => bail!("unsupported safetensors dtype {o}"),
         })
@@ -57,10 +67,10 @@ impl Dtype {
     /// Bytes per element.
     pub fn size(self) -> usize {
         match self {
-            Dtype::F64 | Dtype::I64 => 8,
-            Dtype::F32 | Dtype::I32 => 4,
-            Dtype::F16 | Dtype::BF16 | Dtype::I16 => 2,
-            Dtype::I8 | Dtype::U8 | Dtype::F8E4M3 | Dtype::Bool => 1,
+            Dtype::F64 | Dtype::I64 | Dtype::U64 => 8,
+            Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
+            Dtype::F16 | Dtype::BF16 | Dtype::I16 | Dtype::U16 => 2,
+            Dtype::I8 | Dtype::U8 | Dtype::F8E4M3 | Dtype::F8E5M2 | Dtype::F8E8M0 | Dtype::Bool => 1,
         }
     }
 }
