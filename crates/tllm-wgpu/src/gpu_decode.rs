@@ -3712,18 +3712,34 @@ impl GpuDecoder {
                                     mul_mat_id(r, up_exps, &s.xn, &s.moe_jobs, &s.moe_fm, n_slots)?;
                                     self.ssm.relu2(r, p, &s.moe_fm, act_len)?;
                                 } else {
-                                    mul_mat_id(r, gate_exps, &s.xn, &s.moe_jobs, &s.moe_fg, n_slots)?;
-                                    mul_mat_id(r, up_exps, &s.xn, &s.moe_jobs, &s.moe_fu, n_slots)?;
-                                    // 4. Fused gated activation over all n_slots * expert_inter elements
-                                    let g = r.elem_groups(act_len);
-                                    let aprm = ElemParams { len: act_len as u32, wg_x: g.0, _p1: 0, _p2: 0 };
-                                    r.dispatch(
-                                        pipe,
-                                        &pl.layout_ro_ro_rw,
-                                        &[&s.moe_fg, &s.moe_fu, &s.moe_fm],
-                                        bytemuck::bytes_of(&aprm),
-                                        (g.0, g.1, 1),
-                                    )?;
+                                    let (gb, ub) = (accel.expert_banks.get(gate_exps), accel.expert_banks.get(up_exps));
+                                    let fused = match (gb, ub) {
+                                        (Some(gb), Some(ub)) => self.fused.glu_moe(
+                                            r,
+                                            pl,
+                                            (gb, ub),
+                                            &s.xn,
+                                            &s.moe_jobs,
+                                            &s.moe_fm,
+                                            n_slots,
+                                            if d.gelu { GluAct::Gelu } else { GluAct::Silu },
+                                        )?,
+                                        _ => false,
+                                    };
+                                    if !fused {
+                                        mul_mat_id(r, gate_exps, &s.xn, &s.moe_jobs, &s.moe_fg, n_slots)?;
+                                        mul_mat_id(r, up_exps, &s.xn, &s.moe_jobs, &s.moe_fu, n_slots)?;
+                                        // 4. Fused gated activation over all n_slots * expert_inter elements
+                                        let g = r.elem_groups(act_len);
+                                        let aprm = ElemParams { len: act_len as u32, wg_x: g.0, _p1: 0, _p2: 0 };
+                                        r.dispatch(
+                                            pipe,
+                                            &pl.layout_ro_ro_rw,
+                                            &[&s.moe_fg, &s.moe_fu, &s.moe_fm],
+                                            bytemuck::bytes_of(&aprm),
+                                            (g.0, g.1, 1),
+                                        )?;
+                                    }
                                 }
                                 // 5. Pack down job table & run single-dispatch MUL_MAT_ID for down
                                 let pj1 =
