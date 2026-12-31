@@ -178,6 +178,10 @@ impl GgmlType {
                 | Q4_1
                 | IQ4NL
                 | IQ4XS
+                | IQ2XXS
+                | IQ2S
+                | IQ3XXS
+                | IQ3S
                 | MXFP4
                 | NVFP4
         )
@@ -209,6 +213,15 @@ impl GgmlType {
                 | TQ2_0
                 | MXFP4
                 | NVFP4
+                | IQ1S
+                | IQ1M
+                | IQ2XXS
+                | IQ2XS
+                | IQ2S
+                | IQ3XXS
+                | IQ3S
+                | Q1_0
+                | Q2_0
         )
     }
 

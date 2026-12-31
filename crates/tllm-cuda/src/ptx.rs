@@ -268,6 +268,9 @@ struct GemmPipeFns {
     /// 128x256 CTA tile variant (`TLLM_GEMM_PIPE256=0` disables).
     gemm256: Option<CudaFunction>,
     cvt: CudaFunction,
+    /// FP16 twins of `gemm256` / `cvt` (F16 weights read in place), absent in older PTX.
+    gemm256_f16: Option<CudaFunction>,
+    cvt_f16: Option<CudaFunction>,
     deq_q4k: CudaFunction,
     deq_q6k: CudaFunction,
     /// `Q4_0` / `Q4_1` / `MXFP4` / `NVFP4` -> bf16 (HF int4 / FP4 checkpoints), absent in older PTX.
@@ -388,6 +391,9 @@ pub struct Kernels {
     /// Growable `ActQ8` scratch for [`Self::gemm_w8a8`] (pre-sized for `m <= 64` decode so the
     /// hot path never reallocates; grows only for prefill chunks).
     act_w8a8: std::sync::Mutex<CudaSlice<u8>>,
+    /// Bumped whenever a lazily grown internal scratch buffer (`act_w8a8`, `up_w8a8`) is reallocated.
+    /// CUDA graphs that captured the old pointers must be dropped when it changes.
+    scratch_epoch: std::sync::atomic::AtomicU64,
     /// `up` projection scratch for the W8A8 route of [`Self::ffn_gate_up_dp4a_b8`] (`8 × 65536`).
     up_w8a8: std::sync::Mutex<CudaSlice<f32>>,
     gated_act_mul: CudaFunction,
@@ -477,6 +483,98 @@ pub struct Kernels {
     moe_grouped_down_accum: CudaFunction,
     moe_grouped_up_v4: CudaFunction,
     moe_grouped_down_v4: CudaFunction,
+    mmvq: Option<MmvqFns>,
+}
+
+/// Native `dp4a` decode-GEMV types (`tllm-kernels` `mmvq.rs`): (type, entry-name stem, block elements `QK`).
+const MMVQ_TYPES: [(tllm_gguf::GgmlType, &str, u32); 24] = {
+    use tllm_gguf::GgmlType::*;
+    [
+        (Q4_1, "q4_1", 32),
+        (Q5_1, "q5_1", 32),
+        (IQ4NL, "iq4_nl", 32),
+        (IQ4XS, "iq4_xs", 256),
+        (Q2K, "q2_k", 256),
+        (Q3K, "q3_k", 256),
+        (TQ1_0, "tq1_0", 256),
+        (TQ2_0, "tq2_0", 256),
+        (NVFP4, "nvfp4", 64),
+        (IQ2XXS, "iq2_xxs", 256),
+        (IQ2XS, "iq2_xs", 256),
+        (IQ2S, "iq2_s", 256),
+        (IQ3XXS, "iq3_xxs", 256),
+        (IQ3S, "iq3_s", 256),
+        (IQ1S, "iq1_s", 256),
+        (IQ1M, "iq1_m", 256),
+        (Q1_0, "q1_0", 128),
+        (Q2_0, "q2_0", 64),
+        (Q4_0, "q4_0", 32),
+        (Q5_0, "q5_0", 32),
+        (Q8_0, "q8_0", 32),
+        (Q4K, "q4_k", 256),
+        (Q5K, "q5_k", 256),
+        (Q6K, "q6_k", 256),
+    ]
+};
+
+/// First `MMVQ_TYPES` entry that already had a dedicated tuned kernel before the `mmvq` port.
+const MMVQ_LEGACY_FROM: usize = 18;
+
+/// Routes the legacy types through `mmvq` regardless of the environment (unit tests; [`prefer_native_mmvq`]).
+pub(crate) static MMVQ_LEGACY_FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Also quantise the activations to int8 for the legacy types when the caller supplies none (llama.cpp's mmvq).
+static MMVQ_INT8_ACT_FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Backends whose reference is llama.cpp (Ling) call this at load: the K-quant / legacy-quant dense projections then
+/// run the `mmvq` dp4a kernels with int8 activations at every decode batch size 1..=8 (1.15x single decode, 1.7x at
+/// 5 sequences on a 4090D versus the older f32-activation kernels). `TLLM_MMVQ_LEGACY=0` opts out.
+pub fn prefer_native_mmvq() {
+    if std::env::var("TLLM_MMVQ_LEGACY").is_ok_and(|v| v == "0") {
+        return;
+    }
+    MMVQ_LEGACY_FORCE.store(true, std::sync::atomic::Ordering::Relaxed);
+    MMVQ_INT8_ACT_FORCE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `TLLM_MMVQ_LEGACY=2`: route the legacy types through `mmvq` even when the caller supplies no int8 activation.
+fn mmvq_force_int8_act() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("TLLM_MMVQ_LEGACY").is_ok_and(|v| v == "2"))
+        || MMVQ_INT8_ACT_FORCE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Block width (elements) of `ty` when it has a native `mmvq` decode kernel.
+pub fn mmvq_block_elems(ty: tllm_gguf::GgmlType) -> Option<u32> {
+    MMVQ_TYPES.iter().find(|(t, _, _)| *t == ty).map(|(_, _, qk)| *qk)
+}
+
+/// Resolved `mmvq_<type>_m{1,2,4,8}` / `mmvq_ids_<type>` entry points.
+struct MmvqFns {
+    dense: Vec<[CudaFunction; 4]>,
+    #[allow(dead_code)]
+    ids: Vec<CudaFunction>,
+    fp8: Option<CudaFunction>,
+}
+
+impl MmvqFns {
+    fn load(module: &Arc<CudaModule>) -> Option<Self> {
+        if std::env::var("TLLM_MMVQ").is_ok_and(|v| v == "0" || v == "off") {
+            return None;
+        }
+        let mut dense = Vec::new();
+        let mut ids = Vec::new();
+        for (_, n, _) in MMVQ_TYPES {
+            dense.push([
+                module.load_function(&format!("mmvq_{n}_m1")).ok()?,
+                module.load_function(&format!("mmvq_{n}_m2")).ok()?,
+                module.load_function(&format!("mmvq_{n}_m4")).ok()?,
+                module.load_function(&format!("mmvq_{n}_m8")).ok()?,
+            ]);
+            ids.push(module.load_function(&format!("mmvq_ids_{n}")).ok()?);
+        }
+        Some(Self { dense, ids, fp8: module.load_function("gemv_fp8_e4m3_f32").ok() })
+    }
 }
 
 impl Kernels {
@@ -539,9 +637,20 @@ impl Kernels {
                         .is_ok()
                     })
                 };
+                let gemm256_f16 = gemm256.as_ref().and_then(|_| {
+                    m.load_function("gemm_f16_pipe256_f32").ok().filter(|f| {
+                        f.set_attribute(
+                            cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            GEMM_PIPE256_SMEM as i32,
+                        )
+                        .is_ok()
+                    })
+                });
                 Some(GemmPipeFns {
                     gemm,
                     gemm256,
+                    gemm256_f16,
+                    cvt_f16: m.load_function("cvt_f32_f16_f32").ok(),
                     cvt: m.load_function("cvt_f32_bf16_f32").ok()?,
                     deq_q4k: m.load_function("dequant_q4_k_bf16_f32").ok()?,
                     deq_q6k: m.load_function("dequant_q6_k_bf16_f32").ok()?,
@@ -820,6 +929,7 @@ impl Kernels {
             repack_q8,
             num_sms,
             act_w8a8,
+            scratch_epoch: std::sync::atomic::AtomicU64::new(0),
             up_w8a8,
             gated_act_mul: f("gated_act_mul_f32")?,
             moe_w8a8,
@@ -906,6 +1016,7 @@ impl Kernels {
             moe_grouped_down_accum: f("moe_grouped_down_accum_f32")?,
             moe_grouped_up_v4: f("moe_grouped_up_v4_f32")?,
             moe_grouped_down_v4: f("moe_grouped_down_v4_f32")?,
+            mmvq: MmvqFns::load(&module),
         })
     }
 
@@ -918,6 +1029,12 @@ impl Kernels {
     /// captured).
     pub fn set_stream(&mut self, s: Arc<CudaStream>) {
         self.stream = s;
+    }
+
+    /// Generation counter of the internal scratch buffers: changes when one is reallocated, which
+    /// invalidates any CUDA graph captured while it had the previous value.
+    pub fn scratch_epoch(&self) -> u64 {
+        self.scratch_epoch.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `out = a + b`, elementwise.
@@ -1425,6 +1542,7 @@ impl Kernels {
         let mut act = self.act_w8a8.lock().unwrap();
         if act.len() < need {
             *act = self.stream.alloc_zeros::<u8>(need.next_power_of_two())?;
+            self.scratch_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let q_cfg =
             LaunchConfig { grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
@@ -2742,6 +2860,130 @@ impl Kernels {
         Ok(())
     }
 
+    /// Index of `ty` in the native `mmvq` table when a kernel exists, `n_in` is a whole number of
+    /// blocks and `w` is 4-byte aligned.
+    fn mmvq_index(&self, ty: tllm_gguf::GgmlType, n_in: u32) -> Option<usize> {
+        self.mmvq.as_ref()?;
+        let i = MMVQ_TYPES.iter().position(|(t, _, _)| *t == ty)?;
+        // Entries >= `MMVQ_LEGACY_FROM` also have older tuned kernels. The mmvq ports measured faster on a 4090D
+        // (Q4_0 739 -> 957 GB/s, Q5_0 748 -> 959, Q4_K 655 -> 958, Q5_K 713 -> 959, Q6_K 787 -> 959 at m=1, and
+        // 3-5x at m=8), so they are OPT-IN (`TLLM_MMVQ_LEGACY=1`): greedy A/B on Qwen3-Coder-30B-A3B UD-Q4_K_XL diverged from
+        // the older kernels after 32-44 tokens on 2 of 4 prompts (Gemma-4 Q4_K_M identical), so production keeps the older kernels
+        // by default until that is explained. Q8_0 keeps its kernel (faster at m=8).
+        static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if i >= MMVQ_LEGACY_FROM
+            && (ty == tllm_gguf::GgmlType::Q8_0
+                || !*LEGACY.get_or_init(|| std::env::var("TLLM_MMVQ_LEGACY").is_ok_and(|v| v != "0"))
+                    && !MMVQ_LEGACY_FORCE.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return None;
+        }
+        n_in.is_multiple_of(MMVQ_TYPES[i].2).then_some(i)
+    }
+
+    /// True when [`Self::gemv_mmvq`] handles `(ty, n_in)`.
+    pub fn mmvq_supports(&self, ty: tllm_gguf::GgmlType, n_in: u32) -> bool {
+        self.mmvq_index(ty, n_in).is_some()
+    }
+
+    /// `y[m, n_out] = x_act[m, n_in] . W^T` for `1 <= m <= 8` on native-format weights `w` with the
+    /// `mmvq` `dp4a` kernels. `x_act` holds `m` rows of `n_in / 32` `ActQ8` blocks; when `None` the
+    /// f32 `x` is quantized into the shared scratch first. Returns `Ok(false)` when ineligible.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_mmvq(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        x_act: Option<&CudaSlice<u8>>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+        ty: tllm_gguf::GgmlType,
+    ) -> Result<bool> {
+        let Some(idx) = self.mmvq_index(ty, n_in) else { return Ok(false) };
+        if m == 0 || m > 8 {
+            return Ok(false);
+        }
+        // Types with older dedicated kernels (Q4_0/Q5_0/Q4_K/Q5_K/Q6_K): without a caller-provided int8 activation the
+        // old path read the f32 activation directly. Keep that (numerics unchanged for those callers) unless
+        // `TLLM_MMVQ_LEGACY=2` forces int8 activations everywhere (what llama.cpp does).
+        if idx >= MMVQ_LEGACY_FROM
+            && x_act.is_none()
+            && !(mmvq_force_int8_act() && (m >= 2 || !MMVQ_INT8_ACT_FORCE.load(std::sync::atomic::Ordering::Relaxed)))
+        {
+            return Ok(false);
+        }
+        let aligned = {
+            let (p, _g) = cudarc::driver::DevicePtr::device_ptr(w, &self.stream);
+            p % 4 == 0
+        };
+        if !aligned {
+            return Ok(false);
+        }
+        let need_act = (m as usize) * (n_in as usize / 32) * 40;
+        let act_ref = if let Some(act) = x_act.filter(|a| a.len() >= need_act) {
+            act
+        } else {
+            if need_act > self.act_b8.len() {
+                return Ok(false);
+            }
+            let n_blocks = m * (n_in / 32);
+            let q_cfg = LaunchConfig {
+                grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut lb_q = self.stream.launch_builder(&self.quantize_act_q8);
+            lb_q.arg(&self.act_b8).arg(x).arg(&n_blocks);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+            unsafe { lb_q.launch(q_cfg) }?;
+            &self.act_b8
+        };
+        let fns = &self.mmvq.as_ref().expect("checked").dense[idx];
+        let func = &fns[match m {
+            1 => 0,
+            2 => 1,
+            3 | 4 => 2,
+            _ => 3,
+        }];
+        let cfg = LaunchConfig { grid_dim: (n_out.max(1), 1, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(func);
+        lb.arg(y).arg(w).arg(act_ref).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+        unsafe { lb.launch(cfg) }?;
+        Ok(true)
+    }
+
+    /// FP8 E4M3 GEMV for `1 <= m <= 4` f32 activation rows; `Ok(false)` when ineligible.
+    pub fn gemv_fp8(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<bool> {
+        let Some(f) = self.mmvq.as_ref().and_then(|q| q.fp8.as_ref()) else { return Ok(false) };
+        if m == 0 || m > 4 || !n_in.is_multiple_of(16) {
+            return Ok(false);
+        }
+        let aligned = {
+            let (p, _g) = cudarc::driver::DevicePtr::device_ptr(w, &self.stream);
+            p % 16 == 0
+        };
+        if !aligned {
+            return Ok(false);
+        }
+        let cfg = LaunchConfig { grid_dim: (n_out.max(1), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = self.stream.launch_builder(f);
+        lb.arg(y).arg(w).arg(x).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+        unsafe { lb.launch(cfg) }?;
+        Ok(true)
+    }
+
     /// Universal multi-bit GGUF matmul `y[m, n_out] = x[m, n_in] · Wᵀ` for ANY `GgmlType`.
     /// Automatically dispatches to:
     /// - `dp4a` warp GEMV when `m == 1` and `x_act` (`ActQ8`) is provided (`Q8_0`/`Q6_K`/`Q5_K`/`Q5_0`/`Q4_K`/`Q4_0`/`MXFP4`),
@@ -2783,6 +3025,12 @@ impl Kernels {
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
             unsafe { lb_q.launch(q_cfg) }?;
             return self.gemv_w4_b8(y, w, &self.act_b8, m, n_in, n_out, ty);
+        }
+        if (1..=8).contains(&m) && self.gemv_mmvq(y, w, x, x_act, m, n_in, n_out, ty)? {
+            return Ok(());
+        }
+        if ty == FP8E4M3 && self.gemv_fp8(y, w, x, m, n_in, n_out)? {
+            return Ok(());
         }
         if m == 1 {
             if let Some(act) = x_act {
@@ -3070,6 +3318,106 @@ impl Kernels {
         Ok(())
     }
 
+    /// Smallest batch the pipelined bf16 GEMM serves (`None`: unavailable on this GPU / disabled).
+    pub fn gemm_pipe_min_m(&self) -> Option<u32> {
+        self.gemm_pipe.as_ref().map(|p| p.min_m)
+    }
+
+    /// `y[m, n_out] = x[m, n_in] . ws[n_out, n_in]^T` with an already dequantised bf16 weight `ws`: converts `x` to the
+    /// bf16 scratch `xs` (`>= m * n_in`) and runs the 3-stage `cp.async` tensor-core GEMM. Returns `false` when the
+    /// pipelined GEMM is unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_dense_bf16_pipe(
+        &self,
+        y: &mut CudaSlice<f32>,
+        ws: &CudaSlice<u16>,
+        xs: &mut CudaSlice<u16>,
+        x: &CudaSlice<f32>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<bool> {
+        let Some(p) = &self.gemm_pipe else { return Ok(false) };
+        let n_x = m * n_in;
+        let mut lb = self.stream.launch_builder(&p.cvt);
+        lb.arg(&mut *xs).arg(x).arg(&n_x);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+        unsafe {
+            lb.launch(LaunchConfig { grid_dim: (n_x.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        }?;
+        if let Some(g256) = p.gemm256.as_ref().filter(|_| n_out >= 256) {
+            let mut lb = self.stream.launch_builder(g256);
+            lb.arg(y).arg(&*xs).arg(ws).arg(&m).arg(&n_in).arg(&n_out);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+            unsafe {
+                lb.launch(LaunchConfig {
+                    grid_dim: (m.div_ceil(128), n_out.div_ceil(256), 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: GEMM_PIPE256_SMEM,
+                })
+            }?;
+            return Ok(true);
+        }
+        let mut lb = self.stream.launch_builder(&p.gemm);
+        lb.arg(y).arg(&*xs).arg(ws).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+        unsafe {
+            lb.launch(LaunchConfig {
+                grid_dim: (m.div_ceil(128), n_out.div_ceil(128), 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: GEMM_PIPE_SMEM,
+            })
+        }?;
+        Ok(true)
+    }
+
+    /// `y[m, n_out] = x[m, n_in] . W^T` for an unquantized `BF16` (or `F16` with `f16 = true`) weight read in place
+    /// (no dequantize pass): `x` is converted to the weight's 16-bit float type and the 3-stage `cp.async` tensor-core
+    /// GEMM streams the weight once. `Ok(false)` when the kernel / activation scratch ([`Self::reserve_gemm_pipe`])
+    /// is unavailable or the shape is unsupported.
+    pub fn gemm_half_pipe(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+        f16: bool,
+    ) -> Result<bool> {
+        let (Some(p), Some((_, xs))) = (&self.gemm_pipe, self.gemm_pipe_scratch.get()) else { return Ok(false) };
+        if m == 0
+            || !n_in.is_multiple_of(32)
+            || !n_out.is_multiple_of(8)
+            || (m as usize) * (n_in as usize) > xs.len()
+            || w.len() < n_in as usize * n_out as usize * 2
+        {
+            return Ok(false);
+        }
+        let (cvt, g256) =
+            if f16 { (p.cvt_f16.as_ref(), p.gemm256_f16.as_ref()) } else { (Some(&p.cvt), p.gemm256.as_ref()) };
+        let (Some(cvt), true) = (cvt, n_out >= 256) else { return Ok(false) };
+        let n_x = m * n_in;
+        let mut lb = self.stream.launch_builder(cvt);
+        lb.arg(xs).arg(x).arg(&n_x);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+        unsafe {
+            lb.launch(LaunchConfig { grid_dim: (n_x.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        }?;
+        let Some(g256) = g256 else { return Ok(false) };
+        let mut lb = self.stream.launch_builder(g256);
+        lb.arg(y).arg(xs).arg(w).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+        unsafe {
+            lb.launch(LaunchConfig {
+                grid_dim: (m.div_ceil(128), n_out.div_ceil(256), 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: GEMM_PIPE256_SMEM,
+            })
+        }?;
+        Ok(true)
+    }
+
     /// Direct launcher for the `64×64×32` shared-memory tiled BF16 Tensor-Core GGUF GEMM (`sm_80+`).
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_gguf_mma_tiled(
@@ -3144,6 +3492,7 @@ impl Kernels {
                 let need = n_blocks as usize * 40;
                 if act_guard.len() < need {
                     *act_guard = self.stream.alloc_zeros::<u8>(need.next_power_of_two())?;
+                    self.scratch_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 let q_cfg = LaunchConfig {
                     grid_dim: (n_blocks.div_ceil(8).max(1), 1, 1),
@@ -3160,6 +3509,7 @@ impl Kernels {
             let n_el = rows as usize * n_out as usize;
             if up.len() < n_el {
                 *up = self.stream.alloc_zeros::<f32>(n_el.next_power_of_two())?;
+                self.scratch_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             self.gemm_w8a8_auto(out, wgate, act_ref, rows, n_in, n_out, gate_ty)?;
             self.gemm_w8a8_auto(&mut up, wup, act_ref, rows, n_in, n_out, up_ty)?;

@@ -18,6 +18,10 @@ pub mod expert_predict;
 pub(crate) mod file_views;
 pub(crate) mod gemm_shaders;
 pub(crate) mod gpu_decode;
+pub(crate) mod gpu_dsv4;
+mod gpu_dsv4_shaders;
+pub(crate) mod gpu_gemma4;
+mod gpu_gemma4_shaders;
 pub(crate) mod gpu_inkling;
 pub(crate) mod gpu_ling;
 mod gpu_ling_shaders;
@@ -80,12 +84,50 @@ pub fn load_desktop_backend_with_draft(
     prefer_gpu_idx: Option<usize>,
     draft_path: Option<&Path>,
 ) -> Result<Box<dyn Backend>> {
+    load_desktop_backend_with_spec(path, budget, prefer_gpu_idx, draft_path, "auto")
+}
+
+/// Whether the Qwen4 in-file MTP head drafts by default in speculative mode `auto` (see `docs/ORA_MODELS.md` for the
+/// measurements behind the value). `speculative = "mtp"` always enables it; `TLLM_WGPU_MTP=0|1` overrides both.
+pub const QWEN4_MTP_AUTO: bool = false;
+
+/// Whether speculative `mode` (`auto`, `on`, `mtp`, `off`, ...) arms the Qwen4 MTP head.
+pub fn qwen4_mtp_wanted(mode: &str) -> bool {
+    match std::env::var("TLLM_WGPU_MTP").ok().as_deref() {
+        Some("1") => return true,
+        Some("0") => return false,
+        _ => {}
+    }
+    match mode {
+        "mtp" => true,
+        "auto" | "on" => QWEN4_MTP_AUTO,
+        _ => false,
+    }
+}
+
+/// [`load_desktop_backend_with_draft`] that also takes the speculative mode (`auto`, `mtp`, `off`, `ngram`, ...):
+/// on a Qwen4 GGUF whose MTP head is resident on the GPU graph, `mtp` (and `auto` when [`QWEN4_MTP_AUTO`]) arms it.
+pub fn load_desktop_backend_with_spec(
+    path: &Path,
+    budget: TieredBudget,
+    prefer_gpu_idx: Option<usize>,
+    draft_path: Option<&Path>,
+    spec_mode: &str,
+) -> Result<Box<dyn Backend>> {
     let mut gpu_error = String::new();
     if budget.vram_bytes > 0 {
         let adapters = probe_adapters();
         if let Some(chosen) = select_best_adapter(&adapters, prefer_gpu_idx) {
             match WgpuBackend::load(path, budget, Some(chosen)) {
                 Ok(mut wgpu_backend) => {
+                    if qwen4_mtp_wanted(spec_mode) && wgpu_backend.qwen4_mtp_available() {
+                        let on = wgpu_backend.set_qwen4_mtp(true);
+                        tracing::info!(armed = on, mode = spec_mode, "Qwen4 MTP drafting");
+                    } else if spec_mode == "mtp" {
+                        tracing::warn!(
+                            "speculative = \"mtp\" but this model has no resident MTP head; falling back to n-gram"
+                        );
+                    }
                     if let Some(dp) = draft_path {
                         if let Err(err) = wgpu_backend.attach_drafter(dp, budget) {
                             tracing::warn!(

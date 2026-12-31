@@ -40,6 +40,8 @@ pub enum RopeKind {
 pub enum MoeGating {
     Softmax,
     Sigmoid,
+    /// `sqrt(softplus(logit))` (DeepSeek-V4, `expert_gating_func = 4`).
+    SqrtSoftplus,
 }
 
 /// Architecture families with a dedicated, reference-checked layer program.
@@ -71,6 +73,10 @@ pub enum Family {
     /// Qwen4-35B-A3B (`qwen4exp`): 4-stream hyper-connections around every mixer / MoE, Gated DeltaNet (3 of 4 layers)
     /// and sparse (QSA, indexer-selected) gated attention, 256-expert MoE + shared expert, and one n-gram PLE layer.
     Qwen4,
+    /// DeepSeek-V4.1-Flash (`deepseek41`): 4-stream hyper-connections with Sinkhorn mixing, MQA attention with a 128-token
+    /// window plus ratio-2 compressed KV rows picked by a lightning indexer (sinks, grouped low-rank output projection),
+    /// sqrt-softplus routed MoE with a shared expert, and two Engram n-gram layers.
+    DeepSeek41,
     /// Xiaomi MiMo-V2.x (`mimo2`: MiMo-V2.6-Flash / -Pro): GQA attention with fused QKV, `head_dim_k != head_dim_v`
     /// (partial NEOX RoPE), per-head attention sinks, sliding-window (RoPE base `freq_base_swa`) / global layer mix,
     /// attention-output value scale, dense layer 0 and sigmoid-routed (biased, normalized) SwiGLU MoE.
@@ -159,6 +165,7 @@ impl Family {
             "nemotron_h" | "nemotron_h_moe" => Self::NemotronH,
             "dory2" => Self::Dory2,
             "qwen4exp" => Self::Qwen4,
+            "deepseek41" => Self::DeepSeek41,
             "mimo2" => Self::Mimo2,
             "nemochonk" => Self::NemoChonk,
             "bailingmoe3" => Self::Ling,
@@ -194,11 +201,30 @@ pub fn is_supported_architecture(arch: &str) -> bool {
             | "nemotron_h_moe"
             | "dory2"
             | "qwen4exp"
+            | "deepseek41"
             | "mimo2"
             | "nemochonk"
             | "bailingmoe3"
             | "gemma4"
     )
+}
+
+/// Catalog architectures that are recognised but have no verified forward pass yet; the note names what the port needs
+/// (llama.cpp `src/models/deepseek41.cpp`, `kimi-k3.cpp`, `kimi-k31.cpp`) so a load failure is actionable.
+pub fn pending_port_note(arch: &str) -> Option<&'static str> {
+    match arch {
+        "deepseek4" => Some(
+            "DeepSeek-V4 (not V4.1) needs 4-stream hyper-connections, shared-KV compressed attention (CSA/HCA) with a lightning \
+             indexer and attention sinks, a grouped low-rank output projection, hash/sqrt-softplus MoE routing with a shared \
+             expert, and Engram n-gram tables; the routed experts (>= 97 GB) must be expert-streamed",
+        ),
+        "kimi-k3" | "kimi-k31" => Some(
+            "Kimi-K3 needs MLA attention interleaved with KDA (Kimi Delta Attention) layers, block attention residuals, \
+             SiTU-GLU latent-space MoE with shared experts, and (K3.1) an indexer; >= 550 GB of weights, of which ~45 GB are \
+             non-expert and exceed a 24 GB GPU",
+        ),
+        _ => None,
+    }
 }
 
 /// Architecture metadata extracted from GGUF headers.
@@ -431,7 +457,7 @@ impl DesktopModelConfig {
         let rope_kind = match family {
             Family::Lfm2 | Family::Qwen35 | Family::Qwen4 | Family::Mimo2 => RopeKind::Neox,
             Family::Ling => RopeKind::Norm,
-            Family::MuseGlimmer => RopeKind::Norm,
+            Family::MuseGlimmer | Family::DeepSeek41 => RopeKind::Norm,
             Family::Ripple => RopeKind::Neox,
             Family::Inkling2 | Family::NemotronH | Family::Dory2 | Family::NemoChonk => RopeKind::None,
             Family::Gemma4 => RopeKind::Neox,
@@ -515,7 +541,11 @@ impl DesktopModelConfig {
         let swiglu_clamp = match g.arch_key("swiglu_clamp") {
             Some(Value::Array(a)) => a.first().and_then(Value::as_f64).unwrap_or(0.0),
             Some(v) => v.as_f64().unwrap_or(0.0),
-            None => f("ffn_clamp_threshold").unwrap_or(0.0),
+            None => match g.arch_key("swiglu_clamp_exp") {
+                Some(Value::Array(a)) => a.first().and_then(Value::as_f64).unwrap_or(0.0),
+                Some(v) => v.as_f64().unwrap_or(0.0),
+                None => f("ffn_clamp_threshold").unwrap_or(0.0),
+            },
         } as f32;
         let vres_blend: Vec<f32> = match g.arch_key("attention.value_residual_blend") {
             Some(Value::Array(a)) => a.iter().map(|v| v.as_f64().unwrap_or(-1.0) as f32).collect(),
@@ -562,12 +592,13 @@ impl DesktopModelConfig {
         let n_experts_used = g.arch_key("expert_used_count").and_then(u64_or_first_nonzero).unwrap_or(0) as usize;
         let gating_raw = u("expert_gating_func").unwrap_or(1);
         // llama.cpp hard-codes sigmoid gating for Nemotron-H (the GGUF carries no `expert_gating_func`).
-        let moe_gating =
-            if gating_raw == 2 || arch == Arch::NemoChonk || matches!(family, Family::Inkling2 | Family::NemotronH) {
-                MoeGating::Sigmoid
-            } else {
-                MoeGating::Softmax
-            };
+        let moe_gating = if gating_raw == 4 && family == Family::DeepSeek41 {
+            MoeGating::SqrtSoftplus
+        } else if gating_raw == 2 || arch == Arch::NemoChonk || matches!(family, Family::Inkling2 | Family::NemotronH) {
+            MoeGating::Sigmoid
+        } else {
+            MoeGating::Softmax
+        };
         // `norm_w` is chosen per architecture in llama.cpp's graph builders.
         let moe_norm_weights = match arch_str {
             "qwen2moe" => false,
@@ -686,9 +717,16 @@ impl DesktopModelConfig {
     /// Fail fast when loading a GGUF architecture without a verified Desktop Mode forward pass.
     pub fn ensure_supported(&self) -> Result<()> {
         if !is_supported_architecture(&self.arch_raw) {
+            if let Some(why) = pending_port_note(&self.arch_raw) {
+                anyhow::bail!(
+                    "GGUF architecture '{}' is a catalog model whose Desktop Mode port is not implemented yet \
+                     (rejected by tllm_wgpu::config::is_supported_architecture): {why}",
+                    self.arch_raw
+                );
+            }
             anyhow::bail!(
                 "unsupported Desktop Mode GGUF architecture '{}' (rejected by tllm_wgpu::config::is_supported_architecture). \
-                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen3next, qwen4exp, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2, mimo2, nemochonk, bailingmoe3, gemma4.",
+                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen3next, qwen4exp, deepseek41, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2, mimo2, nemochonk, bailingmoe3, gemma4.",
                 self.arch_raw
             );
         }
@@ -698,5 +736,20 @@ impl DesktopModelConfig {
     /// Maximum KV width (`n_kv_heads * head_dim`) over all attention layers.
     pub fn kv_dim(&self) -> usize {
         self.n_kv_heads * self.head_dim
+    }
+}
+
+#[cfg(test)]
+mod pending_port_tests {
+    use super::*;
+
+    #[test]
+    fn deepseek_and_kimi_archs_are_recognised_but_not_claimed_supported() {
+        for arch in ["deepseek4", "kimi-k3", "kimi-k31"] {
+            assert!(!is_supported_architecture(arch), "{arch} must stay refused until its forward is verified");
+            assert!(pending_port_note(arch).is_some(), "{arch} needs an actionable note");
+        }
+        assert!(pending_port_note("llama").is_none());
+        assert!(pending_port_note("mystery_arch").is_none());
     }
 }

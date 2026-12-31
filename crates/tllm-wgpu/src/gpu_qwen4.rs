@@ -22,7 +22,7 @@ use tllm_core::device_sample::SampleCandidates;
 use tllm_core::kv::SeqId;
 
 use crate::backend::{GpuExpertBank, WgpuAccel};
-use crate::cpu::{CpuGgufBackend, InkWRef, Q4Desc, Q4Hc, Q4Mix};
+use crate::cpu::{CpuGgufBackend, InkWRef, Q4Desc, Q4Hc, Q4Layer, Q4Mix, Q4Moe};
 use crate::gpu_decode::{
     check_kquant_align, f32_buf, scratch_buf, staging_buf, CopyParams, Pipes, Rec, ScaleParams, PARAM_SLOT,
     PARAM_SLOTS, SHARED_GATE_ADD_WGSL,
@@ -57,6 +57,8 @@ fn snap_slots() -> usize {
 
 struct Q4Pipes {
     expand: wgpu::ComputePipeline,
+    mtp_in: wgpu::ComputePipeline,
+    l_mtp_in: wgpu::BindGroupLayout,
     hc_in: wgpu::ComputePipeline,
     hc_act: wgpu::ComputePipeline,
     hc_mix: wgpu::ComputePipeline,
@@ -148,6 +150,7 @@ impl Q4Pipes {
         };
         let (t, f) = (true, false);
         let l_expand = layout("q4-expand", &[t, f]);
+        let l_mtp_in = layout("q4-mtp-in", &[t, t, t, t, f]);
         let l_hc_in = layout("q4-hc-in", &[f, t, t, t, f]);
         let l_hc_act = layout("q4-hc-act", &[t, f, f]);
         let l_hc_mix = layout("q4-hc-mix", &[t, t, f]);
@@ -172,6 +175,8 @@ impl Q4Pipes {
             q8mv_act,
             q8glu,
             expand: make("q4-expand", Q4_EXPAND_WGSL, &l_expand),
+            mtp_in: make("q4-mtp-in", Q4_MTP_IN_WGSL, &l_mtp_in),
+            l_mtp_in,
             hc_in: make("q4-hc-in", Q4_HC_IN_WGSL, &l_hc_in),
             hc_act: make("q4-hc-act", Q4_HC_ACT_WGSL, &l_hc_act),
             hc_mix: make("q4-hc-mix", Q4_HC_MIX_WGSL, &l_hc_mix),
@@ -261,9 +266,41 @@ struct GpuSeq {
     lost: Option<usize>,
 }
 
+/// GPU side of the in-file MTP head: its norms and constants (the weights live in `accel.weights`).
+struct MtpGpu {
+    layer: LayerBufs,
+    head: HcBuf,
+    enorm: wgpu::Buffer,
+    hnorm: wgpu::Buffer,
+}
+
+/// Per-sequence MTP state. The MTP layer has its own KV cache (and pooled indexer keys) that holds, for every
+/// position `< mtp_len`, the entry computed from the target's *real* hidden row. Target hidden rows (`h_nextn`, the
+/// hc-wide residual before the output mixer) are exported by the target graph into `hrows`: row 0 is the carry
+/// (`h` of position `wstart - 1`), row `1 + p - wstart` is the row of position `p` for `wstart <= p < wend`.
+struct MtpSeq {
+    kv: wgpu::Buffer,
+    pool: wgpu::Buffer,
+    cap: usize,
+    hrows: wgpu::Buffer,
+    /// The MTP layer's own previous output (`h` of the next draft step).
+    hdraft: wgpu::Buffer,
+    /// Token of every position the target has run (the catch-up feeds them again).
+    toks: Vec<u32>,
+    mtp_len: usize,
+    wstart: usize,
+    wend: usize,
+    /// Row 0 of `hrows` holds `h(wstart - 1)` (or zeros for `wstart == 0`).
+    carry_ok: bool,
+    /// The hidden rows needed to catch the MTP KV up are gone: no more drafts for this sequence until position 0.
+    broken: bool,
+}
+
 /// Activation scratch sized for `m_cap` tokens.
 struct Scratch {
     m_cap: usize,
+    /// MTP `eh_proj` input rows `[m * hc][2n]`.
+    eh: wgpu::Buffer,
     emb: wgpu::Buffer,
     emb1: wgpu::Buffer,
     ple_emb: wgpu::Buffer,
@@ -363,6 +400,13 @@ pub(crate) struct Qwen4GpuDecoder {
     /// Bind groups of the recorded graph, reused across tokens (cleared whenever a buffer is (re)allocated).
     bg_cache: std::cell::RefCell<BgCache>,
     skip: std::cell::OnceCell<std::collections::HashSet<usize>>,
+    /// The in-file MTP head, when its weights are fully resident.
+    mtp: Option<MtpGpu>,
+    mtp_seqs: HashMap<SeqId, MtpSeq>,
+    /// MTP drafting is armed: the target graph exports its hidden rows and `mtp_draft` may run.
+    mtp_on: bool,
+    /// Most tokens one MTP round drafts (`TLLM_WGPU_MTP_DRAFT`, llama.cpp default 3).
+    mtp_k: usize,
     /// Submit the graph every this many layers (`TLLM_Q4_FLUSH`, `0` = one submit per graph).
     flush_every: usize,
     no_q8mv: bool,
@@ -388,6 +432,7 @@ impl Scratch {
         let ni = d.layers[0].attn_hc.n_inject;
         Self {
             m_cap: m,
+            eh: b("q4_mtp_eh", if d.mtp.is_some() { m * dm.hc * 2 * n } else { 4 }),
             emb: b("q4_emb", m * n),
             emb1: b("q4_emb1", n),
             ple_emb: b("q4_ple_emb", m * dm.ple_dim),
@@ -433,7 +478,7 @@ impl Scratch {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            route_hist: b("q4_route_hist", d.layers.len() * topk),
+            route_hist: b("q4_route_hist", (d.layers.len() + 1) * topk),
             moe_g: b("q4_moe_g", m * topk * dm.max_ff),
             moe_u: b("q4_moe_u", m * topk * dm.max_ff),
             moe_mid: b("q4_moe_mid", m * topk * dm.max_ff),
@@ -635,7 +680,19 @@ impl Qwen4GpuDecoder {
         }
         let mut max_ff = 1usize;
         let mut max_sff = 1usize;
-        for (il, l) in desc.layers.iter().enumerate() {
+        // The MTP layer (checked last) disables only MTP when it fails; any other layer disables the graph.
+        let mut mtp_ok = desc.mtp.is_some();
+        let all_layers: Vec<(usize, &Q4Layer, bool)> = desc
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (i, l, false))
+            .chain(desc.mtp.iter().map(|m| (desc.layers.len(), &m.layer, true)))
+            .collect();
+        for (il, l, is_mtp) in all_layers {
+            if is_mtp && !mtp_ok {
+                break;
+            }
             let mut ok = check_hc(&l.attn_hc, false) && check_hc(&l.ffn_hc, false);
             match &l.mix {
                 Q4Mix::Lin { qkv_z, ba, conv_w, adt, norm, out } => {
@@ -653,6 +710,10 @@ impl Qwen4GpuDecoder {
                 }
                 Q4Mix::Att { wq, wk, wv, wo, q_norm, k_norm, idx } => {
                     let Some((iqp, ikp, iqn, ikn)) = idx else {
+                        if is_mtp {
+                            mtp_ok = false;
+                            break;
+                        }
                         reject("attention layer without an indexer");
                         return None;
                     };
@@ -684,6 +745,7 @@ impl Qwen4GpuDecoder {
             }
             let m = &l.moe;
             ok &= m.router.n_out == desc.n_experts && m.router.n_in == n && check_w(&m.router, false);
+            let mut banks_ok = true;
             for name in [&m.gate, &m.up, &m.down] {
                 match accel.expert_banks.get(name) {
                     Some(b)
@@ -692,14 +754,22 @@ impl Qwen4GpuDecoder {
                             && accel.pipelines.moe.mul_mat_id_pipeline_for(b.ty, b.n_in).is_some()
                             && check_kquant_align(b.ty, b.n_in) => {}
                     _ => {
+                        if is_mtp {
+                            qdbg!(bank = %name, "Qwen4 MTP disabled: expert bank not fully resident");
+                            banks_ok = false;
+                            break;
+                        }
                         qdbg!(layer = il, bank = %name, "Qwen4 GPU graph disabled: expert bank not fully resident");
                         return None;
                     }
                 }
             }
+            if !banks_ok {
+                mtp_ok = false;
+                break;
+            }
             let (g, u, dn) = (&accel.expert_banks[&m.gate], &accel.expert_banks[&m.up], &accel.expert_banks[&m.down]);
             ok &= g.n_out == m.n_ff && u.n_out == m.n_ff && g.n_in == n && dn.n_in == m.n_ff && dn.n_out == n;
-            max_ff = max_ff.max(m.n_ff);
             if let Some((sg, su, sd, gw)) = &m.shared {
                 ok &= gw.len() >= n
                     && sg.n_in == n
@@ -708,16 +778,41 @@ impl Qwen4GpuDecoder {
                     && sd.n_in == sg.n_out
                     && sd.n_out == n
                     && [sg, su, sd].iter().all(|w| check_w(w, false));
-                max_sff = max_sff.max(sg.n_out);
             }
-            if !ok {
-                qdbg!(layer = il, "Qwen4 GPU graph disabled: layer checks failed");
+            if is_mtp {
+                if !ok || desc.n_used == 0 || desc.n_used > desc.n_experts {
+                    qdbg!("Qwen4 MTP disabled: layer checks failed");
+                    mtp_ok = false;
+                }
+            } else {
+                if !ok {
+                    qdbg!(layer = il, "Qwen4 GPU graph disabled: layer checks failed");
+                }
+                if !ok || desc.n_used == 0 || desc.n_used > desc.n_experts || desc.n_experts > 1024 {
+                    qdbg!(layer = il, "Qwen4 GPU graph disabled: unexpected tensor shapes");
+                    return None;
+                }
             }
-            if !ok || desc.n_used == 0 || desc.n_used > desc.n_experts || desc.n_experts > 1024 {
-                qdbg!(layer = il, "Qwen4 GPU graph disabled: unexpected tensor shapes");
-                return None;
+            if !is_mtp || mtp_ok {
+                max_ff = max_ff.max(m.n_ff);
+                if let Some((sg, ..)) = &m.shared {
+                    max_sff = max_sff.max(sg.n_out);
+                }
             }
         }
+        if let Some(mt) = desc.mtp.as_ref().filter(|_| mtp_ok) {
+            let eh_ok = mt.eh_proj.n_in == 2 * n
+                && mt.eh_proj.n_out == n
+                && mt.enorm.len() == n
+                && mt.hnorm.len() == hc * n
+                && check_w(&mt.eh_proj, false)
+                && check_hc(&mt.head, true);
+            if !eh_ok {
+                qdbg!("Qwen4 MTP disabled: eh_proj / output mixer checks failed");
+                mtp_ok = false;
+            }
+        }
+        let mtp_ok = mtp_ok && desc.mtp.is_some() && !std::env::var_os("TLLM_WGPU_NO_MTP").is_some_and(|v| v == "1");
 
         let kv_part = desc.n_kv * hd;
         let kv_row = 2 * kv_part + desc.idx_dim;
@@ -773,37 +868,40 @@ impl Qwen4GpuDecoder {
 
         let fb = |label: &str, v: &[f32]| f32_buf(device, label, v);
         let hcb = |h: &Q4Hc| HcBuf { norm: fb("q4_hc_norm", &h.norm) };
-        let layers: Vec<LayerBufs> = desc
-            .layers
-            .iter()
-            .map(|l| LayerBufs {
-                attn_hc: hcb(&l.attn_hc),
-                ffn_hc: hcb(&l.ffn_hc),
-                mix: match &l.mix {
-                    Q4Mix::Lin { conv_w, adt, norm, .. } => MixBuf::Lin {
-                        conv_w: fb("q4_conv_w", conv_w),
-                        adt: fb("q4_adt", adt),
-                        norm: fb("q4_dn_norm", norm),
-                    },
-                    Q4Mix::Att { q_norm, k_norm, idx, .. } => {
-                        let (_, _, iq, ik) = idx.as_ref().expect("checked above");
-                        MixBuf::Att {
-                            q_norm: fb("q4_q_norm", q_norm),
-                            k_norm: fb("q4_k_norm", k_norm),
-                            idx_q_norm: fb("q4_idx_q_norm", iq),
-                            idx_k_norm: fb("q4_idx_k_norm", ik),
-                        }
-                    }
+        let mk_lb = |l: &Q4Layer| LayerBufs {
+            attn_hc: hcb(&l.attn_hc),
+            ffn_hc: hcb(&l.ffn_hc),
+            mix: match &l.mix {
+                Q4Mix::Lin { conv_w, adt, norm, .. } => MixBuf::Lin {
+                    conv_w: fb("q4_conv_w", conv_w),
+                    adt: fb("q4_adt", adt),
+                    norm: fb("q4_dn_norm", norm),
                 },
-                ple: l.ple.as_ref().map(|p| PleBuf {
-                    nk: fb("q4_ple_nk", &p.norm_key),
-                    nq: fb("q4_ple_nq", &p.norm_query),
-                    nc: fb("q4_ple_nc", &p.norm_conv),
-                    conv_w: fb("q4_ple_conv_w", &p.conv_w),
-                }),
-                shared_gate: l.moe.shared.as_ref().map(|(_, _, _, g)| fb("q4_shared_gate", g)),
-            })
-            .collect();
+                Q4Mix::Att { q_norm, k_norm, idx, .. } => {
+                    let (_, _, iq, ik) = idx.as_ref().expect("checked above");
+                    MixBuf::Att {
+                        q_norm: fb("q4_q_norm", q_norm),
+                        k_norm: fb("q4_k_norm", k_norm),
+                        idx_q_norm: fb("q4_idx_q_norm", iq),
+                        idx_k_norm: fb("q4_idx_k_norm", ik),
+                    }
+                }
+            },
+            ple: l.ple.as_ref().map(|p| PleBuf {
+                nk: fb("q4_ple_nk", &p.norm_key),
+                nq: fb("q4_ple_nq", &p.norm_query),
+                nc: fb("q4_ple_nc", &p.norm_conv),
+                conv_w: fb("q4_ple_conv_w", &p.conv_w),
+            }),
+            shared_gate: l.moe.shared.as_ref().map(|(_, _, _, g)| fb("q4_shared_gate", g)),
+        };
+        let layers: Vec<LayerBufs> = desc.layers.iter().map(mk_lb).collect();
+        let mtp = desc.mtp.as_ref().filter(|_| mtp_ok).map(|m| MtpGpu {
+            layer: mk_lb(&m.layer),
+            head: hcb(&m.head),
+            enorm: fb("q4_mtp_enorm", &m.enorm),
+            hnorm: fb("q4_mtp_hnorm", &m.hnorm),
+        });
         let head_hc = hcb(&desc.head);
         let dummy = fb("q4_dummy", &[0.0; 4]);
         let s = Scratch::allocate(device, &desc, &dims, 1, 1);
@@ -856,7 +954,7 @@ impl Qwen4GpuDecoder {
         let (l_moe1, l_moe2) = (moe_layout(false), moe_layout(true));
         let mut moe_pipes = HashMap::new();
         if std::env::var_os("TLLM_Q4_NO_MOE_DECODE").is_none() {
-            for l in &desc.layers {
+            for l in desc.layers.iter().chain(desc.mtp.iter().filter(|_| mtp.is_some()).map(|m| &m.layer)) {
                 let (Some(g), Some(u), Some(d)) = (
                     accel.expert_banks.get(&l.moe.gate),
                     accel.expert_banks.get(&l.moe.up),
@@ -901,6 +999,14 @@ impl Qwen4GpuDecoder {
             ip: Q4Pipes::new(device, &accel.pipelines.layout_ro_ro_rw, &accel.pipelines.layout_ro3_rw),
             shared_gate_pipe,
             layers,
+            mtp,
+            mtp_seqs: HashMap::new(),
+            mtp_on: false,
+            mtp_k: std::env::var("TLLM_WGPU_MTP_DRAFT")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(3)
+                .clamp(1, wave_cap.saturating_sub(1).max(1)),
             head_hc,
             dummy,
             s,
@@ -955,6 +1061,32 @@ impl Qwen4GpuDecoder {
     pub(crate) fn free_seq(&mut self, seq: SeqId) {
         self.bg_cache.get_mut().clear();
         self.seqs.remove(&seq);
+        self.mtp_seqs.remove(&seq);
+    }
+
+    /// The MTP state follows a target rollback: hidden rows and KV past `new_len` are stale.
+    fn mtp_truncate(&mut self, seq: SeqId, new_len: usize) {
+        let Some(ms) = self.mtp_seqs.get_mut(&seq) else { return };
+        if new_len == 0 {
+            // Back to a fresh sequence (the carry row is zeros again).
+            ms.toks.clear();
+            ms.mtp_len = 0;
+            ms.wstart = 0;
+            ms.wend = 0;
+            ms.carry_ok = true;
+            ms.broken = false;
+            return;
+        }
+        ms.toks.truncate(new_len);
+        ms.mtp_len = ms.mtp_len.min(new_len);
+        if new_len < ms.wstart {
+            // The window (and its carry row) lies beyond the rollback point.
+            ms.wstart = new_len;
+            ms.wend = new_len;
+            ms.carry_ok = false;
+        } else {
+            ms.wend = ms.wend.min(new_len);
+        }
     }
 
     /// Roll the GPU state back to `new_len`: attention caches only need the length, the recurrent state comes from
@@ -995,6 +1127,7 @@ impl Qwen4GpuDecoder {
         }
         crate::profile::submit(&accel.queue, enc.finish());
         gs.len = new_len;
+        self.mtp_truncate(seq, new_len);
     }
 
     fn ensure_scratch(&mut self, accel: &WgpuAccel, m: usize) -> Result<()> {
@@ -1183,6 +1316,15 @@ impl Qwen4GpuDecoder {
         let n = tokens.len();
         let sample_req =
             if need_logits && !per_token && n == 1 && self.sampler.is_some() { self.sample_req.take() } else { None };
+        // MTP: keep the exported hidden-row window contiguous (this may run catch-up passes of its own).
+        if self.mtp_on && self.mtp.is_some() {
+            self.mtp_before_chunk(inner, accel, seq, tokens, start_pos)?;
+        }
+        let mtp_export: Option<(wgpu::Buffer, usize)> = if self.mtp_on {
+            self.mtp_seqs.get(&seq).filter(|m| !m.broken).map(|m| (m.hrows.clone(), m.wstart))
+        } else {
+            None
+        };
         let book = crate::profile::scope(crate::profile::Bucket::Bookkeep);
         let (emb, ple_emb) = inner.q4_prepare(seq, tokens, start_pos, overrides)?;
         self.ensure_scratch(accel, n)?;
@@ -1230,6 +1372,7 @@ impl Qwen4GpuDecoder {
                         pos0: start_pos + j,
                         logits_row: need_logits.then_some(j),
                         from_row: true,
+                        h_dst: mtp_export.as_ref().map(|(b, ws)| (b, 1 + start_pos + j - ws)),
                     };
                     slot_used = self.record_graph(accel, &mut enc, slot_used, &gs, &args, &mut timer)?;
                     graph_slots = slot_used - before;
@@ -1243,6 +1386,7 @@ impl Qwen4GpuDecoder {
                     pos0: start_pos,
                     logits_row: need_logits.then_some(0),
                     from_row: false,
+                    h_dst: mtp_export.as_ref().map(|(b, ws)| (b, 1 + start_pos - ws)),
                 };
                 slot_used = self.record_graph(accel, &mut enc, 0, &gs, &args, &mut timer)?;
             }
@@ -1344,10 +1488,464 @@ impl Qwen4GpuDecoder {
         }
         gs.len = start_pos + consumed;
         self.seqs.insert(seq, gs);
+        if mtp_export.is_some() {
+            self.mtp_after_chunk(seq, start_pos + consumed);
+        }
         let rows = logits
             .map(|raw| raw.chunks_exact(vocab).map(|c| c[..self.desc.vocab_unpadded].to_vec()).collect())
             .unwrap_or_default();
         Ok((rows, consumed))
+    }
+
+    // -----------------------------------------------------------------------------------------------------------
+    // MTP (NextN) speculative drafting. Port of llama.cpp's `graph_mtp` + `common_speculative_impl_draft_mtp`:
+    // the head embeds the last token, norms it with the target's trunk hidden row of the previous position
+    // (`eh_proj` per hyper-connection stream), runs one attention + MoE layer on its own KV cache and scores the LM
+    // head. KV entries are always written from *real* target hidden rows (catch-up); the draft chain after the first
+    // step feeds the head its own previous output and its entries are rewritten by the next catch-up.
+    // -----------------------------------------------------------------------------------------------------------
+
+    /// Whether the GGUF's MTP head is resident and usable.
+    pub(crate) fn mtp_available(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// Arm / disarm MTP drafting. Armed, the target graph exports its hidden rows (one extra residual fold and a copy
+    /// per forward).
+    pub(crate) fn set_mtp(&mut self, on: bool) {
+        let on = on && self.mtp.is_some();
+        if !on {
+            self.mtp_seqs.clear();
+        }
+        self.mtp_on = on;
+    }
+
+    pub(crate) fn mtp_armed(&self) -> bool {
+        self.mtp_on
+    }
+
+    /// Drafts per MTP round (llama.cpp `--spec-draft-n-max`, default 3).
+    pub(crate) fn set_mtp_draft_tokens(&mut self, k: usize) {
+        self.mtp_k = k.clamp(1, self.wave_cap.saturating_sub(1).max(1));
+    }
+
+    fn ensure_rope(&mut self, accel: &WgpuAccel, cap: usize) {
+        if self.rope_cap < cap {
+            let (c, s) = rope_tables(self.dims.half, self.desc.n_rot, self.desc.rope_base, cap);
+            self.cos_tbl = f32_buf(&accel.device, "q4_cos", &c);
+            self.sin_tbl = f32_buf(&accel.device, "q4_sin", &s);
+            self.rope_cap = cap;
+            self.bg_cache.get_mut().clear();
+        }
+    }
+
+    fn new_mtp_seq(&mut self, accel: &WgpuAccel, start_pos: usize) -> MtpSeq {
+        let device = &accel.device;
+        let hcn = self.dims.hc * self.dims.n;
+        let cap = 512usize.min(self.dims.max_tokens);
+        let kp = self.desc.kpool.max(1);
+        let mk = |floats: usize| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("q4_mtp"),
+                size: ((floats * 4).max(16)) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        };
+        let hrows = mk((1 + self.chunk_cap) * hcn);
+        // Row 0 is the carry (zeros for position -1).
+        accel.queue.write_buffer(&hrows, 0, bytemuck::cast_slice(&vec![0.0f32; hcn]));
+        self.ensure_rope(accel, cap);
+        self.bg_cache.get_mut().clear();
+        MtpSeq {
+            kv: mk(cap * self.dims.kv_row),
+            pool: mk((cap / kp + 2) * self.desc.idx_dim),
+            cap,
+            hrows,
+            hdraft: mk(hcn),
+            toks: Vec::new(),
+            mtp_len: 0,
+            wstart: 0,
+            wend: 0,
+            carry_ok: true,
+            // A sequence whose first forward does not start at 0 has no hidden rows for the prefix.
+            broken: start_pos != 0,
+        }
+    }
+
+    fn ensure_mtp_kv(&mut self, accel: &WgpuAccel, ms: &mut MtpSeq, need: usize) -> Result<()> {
+        if need > self.dims.max_tokens {
+            bail!("context {need} exceeds the GPU KV buffer limit ({} tokens)", self.dims.max_tokens);
+        }
+        if ms.cap >= need {
+            return Ok(());
+        }
+        let device = &accel.device;
+        let kp = self.desc.kpool.max(1);
+        let new_cap = need.next_power_of_two().max(512).min(self.dims.max_tokens.max(need));
+        let mk = |floats: usize| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("q4_mtp_kv"),
+                size: ((floats * 4).max(16)) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        };
+        let nk = mk(new_cap * self.dims.kv_row);
+        let np = mk((new_cap / kp + 2) * self.desc.idx_dim);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("q4_mtp_grow") });
+        enc.copy_buffer_to_buffer(&ms.kv, 0, &nk, 0, ms.kv.size().min(nk.size()));
+        enc.copy_buffer_to_buffer(&ms.pool, 0, &np, 0, ms.pool.size().min(np.size()));
+        crate::profile::submit(&accel.queue, enc.finish());
+        ms.kv = nk;
+        ms.pool = np;
+        ms.cap = new_cap;
+        self.bg_cache.get_mut().clear();
+        self.ensure_rope(accel, new_cap);
+        Ok(())
+    }
+
+    /// Row of `ms.hrows` holding `h(p0 - 1)`, such that rows `base + t` hold `h(p0 - 1 + t)` while the window lasts.
+    fn mtp_h_base(ms: &MtpSeq, p0: usize) -> Option<usize> {
+        if p0 == 0 {
+            return (ms.wstart == 0 && ms.carry_ok).then_some(0);
+        }
+        let q = p0 - 1;
+        if q >= ms.wstart && q < ms.wend {
+            Some(1 + q - ms.wstart)
+        } else if q + 1 == ms.wstart && ms.carry_ok {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// Record one MTP layer pass (`Gb::run_mtp`) into `enc`; returns the next parameter slot.
+    fn record_mtp(
+        &self,
+        accel: &WgpuAccel,
+        enc: &mut wgpu::CommandEncoder,
+        slot_start: usize,
+        ms: &MtpSeq,
+        a: &MtpArgs<'_>,
+    ) -> Result<usize> {
+        let pass = enc
+            .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("q4_mtp_graph"), timestamp_writes: None })
+            .forget_lifetime();
+        let skip = self.skip.get_or_init(|| skip_set(&self.kernel_names(accel)));
+        let mut cache = self.bg_cache.borrow_mut();
+        let mut r = Q4Rec::new(
+            &accel.device,
+            &accel.queue,
+            &self.params,
+            pass,
+            slot_start,
+            accel.pipelines.max_workgroups_per_dim,
+            &mut cache,
+            skip,
+        );
+        let fresh = accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("q4_idle") });
+        r.enc = Some(std::mem::replace(enc, fresh));
+        let mut gb = Gb { d: self, accel, r, inj_li: None, m: a.m, pos0: a.pos0 };
+        let run = gb.run_mtp(ms, a);
+        gb.r.write_params();
+        let slot = gb.r.slot;
+        gb.r.pass = None;
+        let back = gb.r.enc.take();
+        if let Some(e) = back {
+            *enc = e;
+        }
+        run?;
+        Ok(slot)
+    }
+
+    /// Catch the MTP KV up over positions `p0..p1` (their tokens are in `ms.toks`, the hidden rows in `ms.hrows`).
+    fn mtp_feed(&mut self, accel: &WgpuAccel, inner: &CpuGgufBackend, ms: &mut MtpSeq, p1: usize) -> Result<()> {
+        while ms.mtp_len < p1 {
+            let p0 = ms.mtp_len;
+            let b = (p1 - p0).min(self.chunk_cap);
+            let Some(base) = Self::mtp_h_base(ms, p0) else {
+                ms.broken = true;
+                bail!("MTP: the hidden rows of position {} are gone", p0.saturating_sub(1));
+            };
+            // The rows `base .. base + b` must all be inside the window.
+            if p0 + b - 1 > ms.wend || (base == 0 && p0 != ms.wstart) {
+                ms.broken = true;
+                bail!("MTP: the hidden rows {}..{} are not exported", p0, p0 + b);
+            }
+            self.ensure_scratch(accel, b)?;
+            self.ensure_mtp_kv(accel, ms, p0 + b)?;
+            let emb = inner.q4_embed_rows(&ms.toks[p0..p0 + b])?;
+            accel.queue.write_buffer(&self.s.emb, 0, bytemuck::cast_slice(&emb));
+            let mut enc =
+                accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("q4_mtp_feed") });
+            let args = MtpArgs { m: b, pos0: p0, emb_row0: 0, h_src: &ms.hrows, h_row0: base, kv_only: true };
+            self.record_mtp(accel, &mut enc, 0, ms, &args)?;
+            crate::profile::submit(&accel.queue, enc.finish());
+            ms.mtp_len = p0 + b;
+        }
+        Ok(())
+    }
+
+    /// Bookkeeping before a target forward of `tokens` at `start_pos`: record the tokens, keep the hidden-row window
+    /// contiguous and flush it into the MTP KV when it would overflow.
+    fn mtp_before_chunk(
+        &mut self,
+        inner: &CpuGgufBackend,
+        accel: &WgpuAccel,
+        seq: SeqId,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<()> {
+        let mut ms = match self.mtp_seqs.remove(&seq) {
+            Some(ms) => ms,
+            None => self.new_mtp_seq(accel, start_pos),
+        };
+        let r = self.mtp_before_chunk_inner(inner, accel, &mut ms, tokens, start_pos);
+        if r.is_err() {
+            ms.broken = true;
+        }
+        self.mtp_seqs.insert(seq, ms);
+        Ok(())
+    }
+
+    fn mtp_before_chunk_inner(
+        &mut self,
+        inner: &CpuGgufBackend,
+        accel: &WgpuAccel,
+        ms: &mut MtpSeq,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<()> {
+        ms.toks.truncate(start_pos);
+        if ms.toks.len() < start_pos {
+            ms.broken = true;
+            ms.toks.resize(start_pos, 0);
+        }
+        ms.toks.extend_from_slice(tokens);
+        if ms.broken {
+            return Ok(());
+        }
+        if start_pos != ms.wend {
+            // Rows of positions `wend..start_pos` were never exported.
+            ms.broken = true;
+            return Ok(());
+        }
+        let n = tokens.len();
+        if ms.wend - ms.wstart + n > self.chunk_cap {
+            // The window cannot take this forward: feed what is pending, then restart it at `start_pos` with the
+            // carry row `h(start_pos - 1)`.
+            if ms.mtp_len < ms.wend {
+                let end = ms.wend;
+                self.mtp_feed(accel, inner, ms, end)?;
+            }
+            if ms.wend > ms.wstart {
+                let row = 1 + (ms.wend - 1 - ms.wstart);
+                let hcn = self.dims.hc * self.dims.n;
+                let mut enc = accel
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("q4_mtp_carry") });
+                // wgpu forbids a same-buffer copy: bounce through a temporary.
+                let tmp = accel.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("q4_mtp_carry_tmp"),
+                    size: (hcn * 4) as u64,
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                enc.copy_buffer_to_buffer(&ms.hrows, (row * hcn * 4) as u64, &tmp, 0, (hcn * 4) as u64);
+                enc.copy_buffer_to_buffer(&tmp, 0, &ms.hrows, 0, (hcn * 4) as u64);
+                crate::profile::submit(&accel.queue, enc.finish());
+                ms.carry_ok = true;
+            }
+            ms.wstart = ms.wend;
+        }
+        Ok(())
+    }
+
+    /// After a target forward: the window now ends at `end`.
+    fn mtp_after_chunk(&mut self, seq: SeqId, end: usize) {
+        if let Some(ms) = self.mtp_seqs.get_mut(&seq) {
+            if !ms.broken {
+                ms.wend = end;
+            }
+        }
+    }
+
+    /// Greedy token of `s.logits` row 0 (and the row itself for tests), from the graph recorded in `enc`.
+    fn mtp_sample(
+        &self,
+        accel: &WgpuAccel,
+        mut enc: wgpu::CommandEncoder,
+        slot_used: usize,
+        want_logits: bool,
+    ) -> Result<(u32, Option<Vec<f32>>)> {
+        let device = &accel.device;
+        let queue = &accel.queue;
+        let s = &self.s;
+        let vocab = self.desc.vocab;
+        if (self.desc.logit_scale - 1.0).abs() > f32::EPSILON || self.desc.final_softcap > 0.0 {
+            let pass = enc
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("q4_mtp_logit_fix"),
+                    timestamp_writes: None,
+                })
+                .forget_lifetime();
+            let mut r = Rec {
+                device,
+                queue,
+                params: &self.params,
+                pass: Some(pass),
+                slot: slot_used,
+                max_wg: accel.pipelines.max_workgroups_per_dim,
+                enc: None,
+                timer: None,
+            };
+            let g = r.elem_groups(vocab);
+            let prm = ScaleParams {
+                len: vocab as u32,
+                wg_x: g.0,
+                scale: self.desc.logit_scale,
+                cap: self.desc.final_softcap,
+            };
+            r.dispatch(
+                &self.base.scale_softcap,
+                &self.base.l_rw,
+                &[&s.logits],
+                bytemuck::bytes_of(&prm),
+                (g.0, g.1, 1),
+            )?;
+        }
+        let mut token = None;
+        if let Some(sampler) = &self.sampler {
+            let mut pass = enc
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("q4_mtp_sample"),
+                    timestamp_writes: None,
+                })
+                .forget_lifetime();
+            sampler.encode(device, queue, &mut pass, &s.logits, &SampleReq::greedy());
+            drop(pass);
+            sampler.copy_out(&mut enc);
+            if want_logits {
+                enc.copy_buffer_to_buffer(&s.logits, 0, &s.staging_logits, 0, (vocab * 4) as u64);
+            }
+            crate::profile::submit(queue, enc.finish());
+            let (tx, rx) = std::sync::mpsc::channel();
+            sampler.map_async(move |res| {
+                let _ = tx.send(res);
+            });
+            crate::profile::wait(device);
+            rx.recv().context("wgpu map channel closed")?.context("mapping sample record")?;
+            token = sampler.finish_read().ids.first().copied();
+        } else {
+            enc.copy_buffer_to_buffer(&s.logits, 0, &s.staging_logits, 0, (vocab * 4) as u64);
+            crate::profile::submit(queue, enc.finish());
+        }
+        let row = if want_logits || token.is_none() {
+            let raw = read_staging(device, &[(&s.staging_logits, vocab)])?.remove(0);
+            let row = raw[..self.desc.vocab_unpadded].to_vec();
+            if token.is_none() {
+                token = row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32);
+            }
+            Some(row)
+        } else {
+            None
+        };
+        Ok((token.context("MTP: no draft token")?, row.filter(|_| want_logits)))
+    }
+
+    /// Draft up to `max_draft` tokens for `seq` (`tokens` = the whole history, the last token not yet run by the
+    /// target). Empty when MTP is off, unavailable for this sequence, or the target state does not match.
+    pub(crate) fn mtp_draft(
+        &mut self,
+        inner: &CpuGgufBackend,
+        accel: &WgpuAccel,
+        seq: SeqId,
+        tokens: &[u32],
+        max_draft: usize,
+        want_logits: bool,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
+        let none = (Vec::new(), Vec::new());
+        let k = max_draft.min(self.mtp_k);
+        let len = tokens.len();
+        if !self.mtp_on || self.mtp.is_none() || k == 0 || len == 0 {
+            return Ok(none);
+        }
+        if self.seqs.get(&seq).is_none_or(|g| g.len != len - 1 || g.lost.is_some()) {
+            return Ok(none);
+        }
+        let Some(mut ms) = self.mtp_seqs.remove(&seq) else { return Ok(none) };
+        let r = self.mtp_draft_inner(inner, accel, &mut ms, tokens, k, want_logits);
+        if r.is_err() {
+            ms.broken = true;
+        }
+        self.mtp_seqs.insert(seq, ms);
+        match r {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                tracing::warn!(error = %e, "Qwen4 MTP drafting stopped for this sequence");
+                Ok(none)
+            }
+        }
+    }
+
+    fn mtp_draft_inner(
+        &mut self,
+        inner: &CpuGgufBackend,
+        accel: &WgpuAccel,
+        ms: &mut MtpSeq,
+        tokens: &[u32],
+        k: usize,
+        want_logits: bool,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
+        let none = (Vec::new(), Vec::new());
+        let len = tokens.len();
+        if ms.broken || ms.wend < len - 1 {
+            return Ok(none);
+        }
+        // The engine's history is the truth for the positions the target has run.
+        ms.toks.clear();
+        ms.toks.extend_from_slice(tokens);
+        let p0 = ms.mtp_len.min(len - 1);
+        ms.mtp_len = p0;
+        // Catch up positions `p0 .. len - 1` from the real hidden rows (KV only), then run position `len - 1`
+        // fully: its logits are the first draft.
+        self.ensure_mtp_kv(accel, ms, len + k)?;
+        self.mtp_feed(accel, inner, ms, len - 1)?;
+        let base = Self::mtp_h_base(ms, len - 1).context("MTP: hidden row of the previous position is gone")?;
+        if (len - 1 > ms.wend) || (base == 0 && len - 1 != ms.wstart) {
+            bail!("MTP: the hidden rows are not exported");
+        }
+        self.ensure_scratch(accel, 1)?;
+        let emb = inner.q4_embed_rows(&tokens[len - 1..])?;
+        accel.queue.write_buffer(&self.s.emb, 0, bytemuck::cast_slice(&emb));
+        let mut enc =
+            accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("q4_mtp_draft") });
+        let args = MtpArgs { m: 1, pos0: len - 1, emb_row0: 0, h_src: &ms.hrows, h_row0: base, kv_only: false };
+        let slot = self.record_mtp(accel, &mut enc, 0, ms, &args)?;
+        let (mut tok, mut row) = self.mtp_sample(accel, enc, slot, want_logits)?;
+        ms.mtp_len = len;
+        let mut drafts = vec![tok];
+        let mut rows: Vec<Vec<f32>> = row.take().into_iter().collect();
+        while drafts.len() < k {
+            let emb = inner.q4_embed_rows(&[tok])?;
+            accel.queue.write_buffer(&self.s.emb, 0, bytemuck::cast_slice(&emb));
+            let mut enc =
+                accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("q4_mtp_draft") });
+            let args = MtpArgs {
+                m: 1,
+                pos0: len - 1 + drafts.len(),
+                emb_row0: 0,
+                h_src: &ms.hdraft,
+                h_row0: 0,
+                kv_only: false,
+            };
+            let slot = self.record_mtp(accel, &mut enc, 0, ms, &args)?;
+            (tok, row) = self.mtp_sample(accel, enc, slot, want_logits)?;
+            drafts.push(tok);
+            rows.extend(row.take());
+        }
+        Ok((drafts, rows))
     }
 
     fn kernel_names(&self, accel: &WgpuAccel) -> HashMap<usize, String> {
@@ -1401,7 +1999,7 @@ impl Qwen4GpuDecoder {
         enc: &mut wgpu::CommandEncoder,
         slot_start: usize,
         gs: &GpuSeq,
-        a: &GraphArgs,
+        a: &GraphArgs<'_>,
         timer: &mut Option<crate::profile::GpuTimer>,
     ) -> Result<usize> {
         let _rec = crate::profile::scope(crate::profile::Bucket::Record);
@@ -1443,12 +2041,27 @@ impl Qwen4GpuDecoder {
     }
 }
 
-struct GraphArgs {
+struct GraphArgs<'a> {
     m: usize,
     tok_off: usize,
     pos0: usize,
     logits_row: Option<usize>,
     from_row: bool,
+    /// Export the hidden rows (the hc-wide residual after the last layer) of this graph's `m` tokens into the
+    /// buffer, starting at row `.1` (MTP).
+    h_dst: Option<(&'a wgpu::Buffer, usize)>,
+}
+
+/// One MTP layer pass (`Gb::run_mtp`).
+struct MtpArgs<'a> {
+    m: usize,
+    pos0: usize,
+    /// Row of `Scratch::emb` / of `h_src` that feeds graph row 0.
+    emb_row0: usize,
+    h_src: &'a wgpu::Buffer,
+    h_row0: usize,
+    /// Only write the K / V / pooled indexer keys (catch-up rows).
+    kv_only: bool,
 }
 
 /// Graph builder: owns the dispatch recorder and the per-graph token count.
@@ -1733,7 +2346,7 @@ impl<'a, 'r> Gb<'a, 'r> {
         );
     }
 
-    fn run(&mut self, gs: &GpuSeq, a: &GraphArgs) -> Result<()> {
+    fn run(&mut self, gs: &GpuSeq, a: &GraphArgs<'_>) -> Result<()> {
         let d = self.d;
         let s = &d.s;
         let desc = &d.desc;
@@ -1777,17 +2390,26 @@ impl<'a, 'r> Gb<'a, 'r> {
             match &l.mix {
                 Q4Mix::Lin { qkv_z, ba, out, .. } => self.deltanet(gs, il, lb, qkv_z, ba, out)?,
                 Q4Mix::Att { wq, wk, wv, wo, idx, .. } => {
-                    self.attention(gs, il, lb, wq, wk, wv, wo, idx.as_ref().unwrap())?
+                    let kv = gs.kv[il].as_ref().context("missing KV cache")?;
+                    let pool = gs.pool[il].as_ref().context("missing pooled keys")?;
+                    self.attention(kv, pool, lb, wq, wk, wv, wo, idx.as_ref().unwrap(), false)?
                 }
             }
             self.hc_mix(&l.ffn_hc, &lb.ffn_hc, Some(&s.blk), 0, m)?;
-            self.moe(il, lb)?;
+            self.moe(il, &l.moe, lb)?;
             pending = Some(&s.moe_out);
             if il + 1 < desc.layers.len() && (il == 1 || (il + 1) % d.flush_every == 0) {
                 self.flush();
             }
         }
 
+        if let Some((hbuf, row)) = a.h_dst {
+            // MTP: the hidden row of every token of this graph (the residual before the output mixer).
+            if let Some(p) = pending.take() {
+                self.hc_fold(&desc.head, &d.head_hc, p)?;
+            }
+            self.copy(&s.res, hbuf, m * hcn, 0, row * hcn)?;
+        }
         if let Some(row) = a.logits_row {
             let (row0, rows) = (m - 1, 1);
             self.hc_mix(&desc.head, &d.head_hc, pending.take(), row0, rows)?;
@@ -1800,6 +2422,44 @@ impl<'a, 'r> Gb<'a, 'r> {
             }
         }
         Ok(())
+    }
+
+    /// One pass of the MTP layer over `m` rows (llama.cpp `graph_mtp`): `eh_proj` of the normed embedding and trunk
+    /// hidden row per stream, the hyper-connected attention + MoE block on the MTP KV cache, and (unless `kv_only`)
+    /// the output mixer + LM head into `s.logits` row 0. The last row's final residual is kept in `ms.hdraft`.
+    fn run_mtp(&mut self, ms: &MtpSeq, a: &MtpArgs<'_>) -> Result<()> {
+        let d = self.d;
+        let (Some(mt), Some(md)) = (d.mtp.as_ref(), d.desc.mtp.as_ref()) else { bail!("no MTP head") };
+        let s = &d.s;
+        let dm = &d.dims;
+        let desc = &d.desc;
+        let (n, hc, m) = (dm.n, dm.hc, self.m);
+        let hcn = hc * n;
+        if m * hc > 65535 {
+            bail!("too many rows for one MTP graph");
+        }
+        let prm = [n as u32, hc as u32, desc.eps.to_bits(), a.emb_row0 as u32, a.h_row0 as u32, 0, 0, 0];
+        self.r.dispatch(
+            &d.ip.mtp_in,
+            &d.ip.l_mtp_in,
+            &[&s.emb, a.h_src, &mt.enorm, &mt.hnorm, &s.eh],
+            bytemuck::bytes_of(&prm),
+            (m as u32, 1, 1),
+        )?;
+        self.matmul(&md.eh_proj, &s.eh, &s.res, m * hc)?;
+        let l = &md.layer;
+        self.hc_mix(&l.attn_hc, &mt.layer.attn_hc, None, 0, m)?;
+        let Q4Mix::Att { wq, wk, wv, wo, idx, .. } = &l.mix else { bail!("the MTP layer is not attention") };
+        self.attention(&ms.kv, &ms.pool, &mt.layer, wq, wk, wv, wo, idx.as_ref().context("MTP indexer")?, a.kv_only)?;
+        if a.kv_only {
+            return Ok(());
+        }
+        self.hc_mix(&l.ffn_hc, &mt.layer.ffn_hc, Some(&s.blk), 0, m)?;
+        self.moe(desc.layers.len(), &l.moe, &mt.layer)?;
+        // The output mixer folds the last row's MoE block into the stream; that residual is the next draft's `h`.
+        self.hc_mix(&md.head, &mt.head, Some(&s.moe_out), m - 1, 1)?;
+        self.lm_head(&s.mixed, &s.logits)?;
+        self.copy(&s.res, &ms.hdraft, hcn, (m - 1) * hcn, 0)
     }
 
     /// Fold `blk` into the residual streams (the `hc_in` kernel with its normed output ignored).
@@ -1912,41 +2572,44 @@ impl<'a, 'r> Gb<'a, 'r> {
     #[allow(clippy::too_many_arguments)]
     fn attention(
         &mut self,
-        gs: &GpuSeq,
-        il: usize,
+        kv: &wgpu::Buffer,
+        pool: &wgpu::Buffer,
         lb: &LayerBufs,
         wq: &InkWRef,
         wk: &InkWRef,
         wv: &InkWRef,
         wo: &InkWRef,
         idx: &(InkWRef, InkWRef, Vec<f32>, Vec<f32>),
+        kv_only: bool,
     ) -> Result<()> {
         let d = self.d;
         let s = &d.s;
         let dm = &d.dims;
         let desc = &d.desc;
         let m = self.m;
-        let MixBuf::Att { q_norm, k_norm, idx_q_norm, idx_k_norm } = &lb.mix else {
-            bail!("layer {il} is not attention")
-        };
-        let kv = gs.kv[il].as_ref().context("missing KV cache")?;
-        let pool = gs.pool[il].as_ref().context("missing pooled keys")?;
+        let MixBuf::Att { q_norm, k_norm, idx_q_norm, idx_k_norm } = &lb.mix else { bail!("not an attention layer") };
         let (iq_w, ik_w, _, _) = idx;
         let (hd, kp) = (desc.head_dim, desc.kpool);
-        self.matmul(wq, &s.mixed, &s.qfull, m)?;
+        if !kv_only {
+            self.matmul(wq, &s.mixed, &s.qfull, m)?;
+        }
         self.matmul(wk, &s.mixed, &s.kall, m)?;
         self.matmul(wv, &s.mixed, &s.vall, m)?;
         self.matmul(ik_w, &s.mixed, &s.ik, m)?;
-        self.matmul(iq_w, &s.mixed, &s.iq, m)?;
+        if !kv_only {
+            self.matmul(iq_w, &s.mixed, &s.iq, m)?;
+        }
         let eps = desc.eps.to_bits();
-        let prm = [desc.n_q as u32, hd as u32, desc.n_rot as u32, eps, self.pos0 as u32, 0, 0, 0];
-        self.r.dispatch(
-            &d.ip.q_prep,
-            &d.ip.l_q_prep,
-            &[&s.qfull, q_norm, &d.cos_tbl, &d.sin_tbl, &s.q],
-            bytemuck::bytes_of(&prm),
-            ((m * desc.n_q) as u32, 1, 1),
-        )?;
+        if !kv_only {
+            let prm = [desc.n_q as u32, hd as u32, desc.n_rot as u32, eps, self.pos0 as u32, 0, 0, 0];
+            self.r.dispatch(
+                &d.ip.q_prep,
+                &d.ip.l_q_prep,
+                &[&s.qfull, q_norm, &d.cos_tbl, &d.sin_tbl, &s.q],
+                bytemuck::bytes_of(&prm),
+                ((m * desc.n_q) as u32, 1, 1),
+            )?;
+        }
         let prm = [
             desc.n_kv as u32,
             hd as u32,
@@ -1984,6 +2647,9 @@ impl<'a, 'r> Gb<'a, 'r> {
                 bytemuck::bytes_of(&prm),
                 ((b1 - b0) as u32, 1, 1),
             )?;
+        }
+        if kv_only {
+            return Ok(());
         }
         // Indexer top-k over the pooled blocks (only needed once some token sees more than `n_top` blocks).
         let max_nb = (self.pos0 + m) / kp;
@@ -2035,11 +2701,10 @@ impl<'a, 'r> Gb<'a, 'r> {
         self.matmul(wo, &s.ao, &s.blk, m)
     }
 
-    fn moe(&mut self, il: usize, lb: &LayerBufs) -> Result<()> {
+    fn moe(&mut self, il: usize, l: &Q4Moe, lb: &LayerBufs) -> Result<()> {
         let d = self.d;
         let s = &d.s;
         let desc = &d.desc;
-        let l = &desc.layers[il].moe;
         let (n, m) = (d.dims.n, self.m);
         let top_k = desc.n_used;
         let n_slots = m * top_k;
@@ -2209,7 +2874,7 @@ impl<'a, 'r> Gb<'a, 'r> {
 #[cfg(test)]
 mod tests {
     use crate::backend::WgpuBackend;
-    use crate::cpu::qwen4_test::{build_synthetic_qwen4_gguf, item};
+    use crate::cpu::qwen4_test::{build_synthetic_qwen4_gguf, build_synthetic_qwen4_gguf_opts, item};
     use crate::cpu::TieredBudget;
     use tllm_core::engine::Backend;
 
@@ -2287,6 +2952,184 @@ mod tests {
         let g = gpu.forward(&[item(seq, prompt.clone(), 0)]).unwrap();
         agree(&c[0], &g[0], "re-prefill after truncate(0)");
         assert!(gpu.qwen4_decode_active());
+    }
+
+    fn am(v: &[f32]) -> u32 {
+        v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap()
+    }
+
+    /// The GPU MTP head (catch-up KV passes, hidden-row window, draft chain, rollback) reproduces the CPU oracle
+    /// across prefill chunks -> propose -> verify -> partial accept -> truncate -> propose ...
+    fn qwen4_mtp_parity(bf16: bool) {
+        if crate::device::probe_adapters().is_empty() {
+            eprintln!("qwen4 mtp test SKIPPED: no wgpu adapter");
+            return;
+        }
+        let path = build_synthetic_qwen4_gguf_opts(if bf16 { "mtp-gpu-bf16" } else { "mtp-gpu" }, bf16, true);
+        let budget =
+            TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        let mut cpu = crate::cpu::CpuGgufBackend::load(&path, budget).unwrap();
+        cpu.q4_capture_hidden();
+        let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+        assert!(gpu.qwen4_decode_active() && gpu.qwen4_mtp_available(), "the MTP head must be resident");
+        assert!(gpu.set_qwen4_mtp(true));
+        let seq = 1u64;
+        let prompt = vec![0u32, 3, 5, 7, 9, 4, 8, 23, 6, 2, 11, 13, 1, 5];
+        // Prefill in two chunks (the second starts mid-window).
+        cpu.forward(&[item(seq, prompt[..9].to_vec(), 0)]).unwrap();
+        gpu.forward(&[item(seq, prompt[..9].to_vec(), 0)]).unwrap();
+        let c = cpu.forward(&[item(seq, prompt[9..].to_vec(), 9)]).unwrap();
+        let g = gpu.forward(&[item(seq, prompt[9..].to_vec(), 9)]).unwrap();
+        agree(&c[0], &g[0], "prefill");
+        let mut hist = prompt.clone();
+        hist.push(am(&c[0]));
+        let k = 3usize;
+        let mut drafted = 0usize;
+        for round in 0..6 {
+            let (cd, crow) = cpu.q4_mtp_propose(seq, &hist, k).unwrap();
+            let (gd, grow) = gpu.qwen4_mtp_draft_debug(seq, &hist, k).unwrap();
+            assert_eq!(gd.len(), k, "round {round}: GPU drafted {}", gd.len());
+            for i in 0..k {
+                agree(&crow[i], &grow[i], &format!("round {round} draft logits {i}"));
+            }
+            assert_eq!(cd, gd, "round {round}: draft tokens");
+            drafted += gd.len();
+            // Verify [last, drafts...] on both targets, accept the leading run that matches the CPU target.
+            let base = hist.len() - 1;
+            let mut vin = vec![*hist.last().unwrap()];
+            vin.extend_from_slice(&cd);
+            let cv = cpu.verify_draft(seq, base, &vin, &[0]).unwrap();
+            let gv = gpu.verify_draft(seq, base, &vin, &[0]).unwrap();
+            for i in 0..vin.len() {
+                agree(&cv[i], &gv[i], &format!("round {round} verify row {i}"));
+            }
+            let mut emitted = Vec::new();
+            for (i, &d) in cd.iter().enumerate() {
+                let t = am(&cv[i]);
+                emitted.push(t);
+                if t != d {
+                    break;
+                }
+            }
+            if emitted.len() == cd.len() && *emitted.last().unwrap() == *cd.last().unwrap() {
+                emitted.push(am(&cv[cd.len()]));
+            }
+            // Force variety: in some rounds accept nothing beyond the first target token.
+            if round % 3 == 2 {
+                emitted.truncate(1);
+            }
+            hist.extend_from_slice(&emitted);
+            cpu.truncate_seq(seq, hist.len() - 1);
+            gpu.truncate_seq(seq, hist.len() - 1);
+            if round == 3 {
+                // A plain decode step between rounds (no propose) keeps the window contiguous.
+                let t = *hist.last().unwrap();
+                let c = cpu.forward(&[item(seq, vec![t], hist.len() - 1)]).unwrap();
+                let g = gpu.forward(&[item(seq, vec![t], hist.len() - 1)]).unwrap();
+                agree(&c[0], &g[0], "plain step");
+                hist.push(am(&c[0]));
+            }
+        }
+        assert!(drafted > 0);
+        // Rolling all the way back to 0 and starting over resets the MTP state.
+        cpu.truncate_seq(seq, 0);
+        gpu.truncate_seq(seq, 0);
+        let c = cpu.forward(&[item(seq, prompt.clone(), 0)]).unwrap();
+        gpu.forward(&[item(seq, prompt.clone(), 0)]).unwrap();
+        let mut h2 = prompt.clone();
+        h2.push(am(&c[0]));
+        cpu.q4_drop_mtp_kv(seq);
+        let (cd, crow) = cpu.q4_mtp_propose(seq, &h2, 2).unwrap();
+        let (gd, grow) = gpu.qwen4_mtp_draft_debug(seq, &h2, 2).unwrap();
+        assert_eq!(cd, gd);
+        agree(&crow[1], &grow[1], "after reset");
+    }
+
+    #[test]
+    fn qwen4_mtp_gpu_matches_cpu_oracle() {
+        qwen4_mtp_parity(false);
+    }
+
+    #[test]
+    fn qwen4_mtp_bf16_gpu_matches_cpu_oracle() {
+        qwen4_mtp_parity(true);
+    }
+
+    /// Greedy decoding with MTP speculation (the engine's draft / verify / truncate loop) produces exactly the
+    /// tokens of plain greedy decoding.
+    #[test]
+    fn qwen4_mtp_speculation_is_lossless() {
+        if crate::device::probe_adapters().is_empty() {
+            return;
+        }
+        let path = build_synthetic_qwen4_gguf_opts("mtp-lossless", false, true);
+        let budget =
+            TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        let mut plain = WgpuBackend::load(&path, budget, None).unwrap();
+        let mut spec = WgpuBackend::load(&path, budget, None).unwrap();
+        assert!(plain.qwen4_decode_active() && !plain.qwen4_mtp_active());
+        assert!(spec.set_qwen4_mtp(true));
+        let prompt = vec![1u32, 3, 5, 7, 2, 4, 8, 6, 9, 11];
+        let n_new = 50usize;
+        let logits = plain.forward(&[item(1, prompt.clone(), 0)]).unwrap();
+        let mut want = prompt.clone();
+        want.push(am(&logits[0]));
+        while want.len() < prompt.len() + n_new {
+            let pos = want.len() - 1;
+            let l = plain.forward(&[item(1, vec![want[pos]], pos)]).unwrap();
+            want.push(am(&l[0]));
+        }
+        let logits = spec.forward(&[item(1, prompt.clone(), 0)]).unwrap();
+        let mut got = prompt.clone();
+        got.push(am(&logits[0]));
+        let (mut drafted, mut accepted, mut rounds) = (0usize, 0usize, 0usize);
+        while got.len() < prompt.len() + n_new {
+            let mut draft = spec.propose_draft(1, &got, 3).unwrap();
+            let base = got.len() - 1;
+            // The synthetic head accepts almost nothing: substitute the true continuation in some rounds (the MTP
+            // state is advanced by `propose_draft` either way) so full / partial acceptance and the bonus token are
+            // exercised too.
+            let nd = draft.len();
+            if nd > 0 && base + 1 + nd <= want.len() {
+                match rounds % 3 {
+                    1 => draft.copy_from_slice(&want[base + 1..base + 1 + nd]),
+                    2 => {
+                        draft.copy_from_slice(&want[base + 1..base + 1 + nd]);
+                        let last = nd - 1;
+                        draft[last] = (draft[last] + 1) % 20;
+                    }
+                    _ => {}
+                }
+            }
+            if draft.is_empty() {
+                let l = spec.forward(&[item(1, vec![got[base]], base)]).unwrap();
+                got.push(am(&l[0]));
+                continue;
+            }
+            let mut vin = vec![got[base]];
+            vin.extend_from_slice(&draft);
+            let rows = spec.verify_draft(1, base, &vin, &[0]).unwrap();
+            drafted += draft.len();
+            rounds += 1;
+            let mut all = true;
+            for (i, &d) in draft.iter().enumerate() {
+                let t = am(&rows[i]);
+                got.push(t);
+                if t != d {
+                    all = false;
+                    break;
+                }
+                accepted += 1;
+            }
+            if all {
+                got.push(am(&rows[draft.len()]));
+            }
+            spec.truncate_seq(1, got.len() - 1);
+        }
+        got.truncate(want.len());
+        assert_eq!(got, want, "MTP speculation changed the greedy output");
+        eprintln!("mtp lossless: {rounds} rounds, drafted {drafted}, accepted {accepted}");
+        assert!(drafted > 0, "MTP never drafted");
     }
 
     #[test]

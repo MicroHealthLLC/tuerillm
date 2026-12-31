@@ -21,6 +21,60 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 }
 "#;
 
+/// MTP (NextN) input stage: row `t` of the `eh_proj` input, once per hyper-connection stream `s`:
+/// `eh[t][s] = [ rms(emb[emb_row0 + t]) * enorm | h[h_row0 + t][s] * rsqrt(mean_{hc*n}(h^2) + eps) * hnorm[s] ]`
+/// (the trunk residual is normed as one `hc * n` vector, the embedding per `n`). One workgroup per row.
+pub const Q4_MTP_IN_WGSL: &str = r#"
+struct P { n: u32, hc: u32, eps: u32, emb_row0: u32, h_row0: u32, p5: u32, p6: u32, p7: u32 };
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> emb: array<f32>;
+@group(0) @binding(2) var<storage, read> hh: array<f32>;
+@group(0) @binding(3) var<storage, read> enorm: array<f32>;
+@group(0) @binding(4) var<storage, read> hnorm: array<f32>;
+@group(0) @binding(5) var<storage, read_write> eh: array<f32>;
+var<workgroup> red_e: array<f32, 256>;
+var<workgroup> red_h: array<f32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = wg.x;
+    let n = p.n;
+    let hcn = p.hc * n;
+    let ebase = (p.emb_row0 + t) * n;
+    let hbase = (p.h_row0 + t) * hcn;
+    var se = 0.0;
+    for (var d: u32 = lid.x; d < n; d = d + 256u) {
+        let v = emb[ebase + d];
+        se = se + v * v;
+    }
+    var sh = 0.0;
+    for (var d: u32 = lid.x; d < hcn; d = d + 256u) {
+        let v = hh[hbase + d];
+        sh = sh + v * v;
+    }
+    red_e[lid.x] = se;
+    red_h[lid.x] = sh;
+    workgroupBarrier();
+    for (var st: u32 = 128u; st > 0u; st = st >> 1u) {
+        if (lid.x < st) {
+            red_e[lid.x] = red_e[lid.x] + red_e[lid.x + st];
+            red_h[lid.x] = red_h[lid.x] + red_h[lid.x + st];
+        }
+        workgroupBarrier();
+    }
+    let eps = bitcast<f32>(p.eps);
+    let inv_e = 1.0 / sqrt(red_e[0] / f32(n) + eps);
+    let inv_h = 1.0 / sqrt(red_h[0] / f32(hcn) + eps);
+    for (var s: u32 = 0u; s < p.hc; s = s + 1u) {
+        let ob = (t * p.hc + s) * 2u * n;
+        for (var d: u32 = lid.x; d < n; d = d + 256u) {
+            eh[ob + d] = emb[ebase + d] * inv_e * enorm[d];
+            eh[ob + n + d] = hh[hbase + s * n + d] * inv_h * hnorm[s * n + d];
+        }
+    }
+}
+"#;
+
 /// Hyper-connection input stage: optionally folds the previous block into the streams
 /// (`res[s] += blk * 2 * sigmoid(inj[s])`), then the per-stream RMS norm `xn = res * rsqrt(mean(res^2) + eps) * w`.
 /// One workgroup per `(row, stream)`; reads residual / block / inject row `row0 + row`, writes `xn` row `row`.

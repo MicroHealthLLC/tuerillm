@@ -968,8 +968,14 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
                     "auto" => explicit_draft,
                     _ => explicit_draft.or_else(|| loc.draft.clone()),
                 };
-                let backend = tllm_wgpu::load_desktop_backend_with_draft(path, budget, None, draft_path.as_deref())
-                    .with_context(|| format!("loading {} with tllm-wgpu desktop backend", m.name))?;
+                let backend = tllm_wgpu::load_desktop_backend_with_spec(
+                    path,
+                    budget,
+                    None,
+                    draft_path.as_deref(),
+                    &spec_mode_req,
+                )
+                .with_context(|| format!("loading {} with tllm-wgpu desktop backend", m.name))?;
                 // `tllm-wgpu` uses per-sequence contiguous KV storage, so disable block-level prefix sharing.
                 runtimes.push(runtime_from(&c, m, &g, &spec, vec![backend], chat_template_override.as_deref(), false)?);
             }
@@ -1121,7 +1127,7 @@ fn hf_chat_runtime(c: &Config, m: &ModelEntry, dir: &Path, gpus_all: &[GpuInfo])
     };
     let (be, model_spec_tokens): (Box<dyn Backend>, usize) = if is_universal {
         let eff_isq = if m.isq.is_empty() { c.engine.isq.as_str() } else { m.isq.as_str() };
-        let be = tllm_cuda::universal::UniversalBackend::load_hf(
+        let mut be = tllm_cuda::universal::UniversalBackend::load_hf(
             dir,
             tllm_cuda::universal::UniversalLoadOpts {
                 ordinal,
@@ -1135,6 +1141,12 @@ fn hf_chat_runtime(c: &Config, m: &ModelEntry, dir: &Path, gpus_all: &[GpuInfo])
             },
         )
         .with_context(|| format!("load HF safetensors model {}", m.name))?;
+        let graph_sizes = tllm_core::config::parse_batch_sizes(&c.engine.cuda_graph_batch_sizes)?;
+        be.configure_runtime(
+            c.engine.cuda_graphs,
+            graph_sizes.iter().max().map_or(c.engine.cuda_graph_max_bs as usize, |&m| m as usize),
+            &graph_sizes.iter().map(|&b| b as usize).collect::<Vec<_>>(),
+        );
         tracing::info!("{}: loaded from safetensors {} (shared HF quant loader)", m.name, dir.display());
         (Box::new(be), 0)
     } else if is_dory2 {
@@ -1363,7 +1375,7 @@ fn runtime_from(
     stop_ids.dedup();
     // `UniversalBackend`, `GemmaBackend` (`enable_paged_kv`), and `MuseGlimmerTpBackend` (`enable_paged_kv`)
     // honor `block_table` through `PagedKvPool`, so automatic prefix caching works end-to-end!
-    // Only recurrent-state `NemoChonk` / `Inkling2` (causal-conv state; and single-GPU contiguous `MuseGlimmer` fallback) disable it.
+    // Only recurrent-state `NemoChonk` / `Inkling2` / `Ling` (KDA state; causal-conv state; and single-GPU contiguous `MuseGlimmer` fallback) disable it.
     let single_gpu_glimmer = spec.arch == tllm_core::arch::Arch::MuseGlimmer && c.engine.parallel == "dp1";
     // Qwen3-MoE GGUFs run on the per-sequence contiguous-KV hybrid backend (`tllm-cuda::qwen35`), which cannot adopt
     // shared prefix blocks.
@@ -1381,6 +1393,7 @@ fn runtime_from(
                 | tllm_core::arch::Arch::Qwen4
                 | tllm_core::arch::Arch::Qwen35
                 | tllm_core::arch::Arch::Lfm2
+                | tllm_core::arch::Arch::Ling
         )
         && !single_gpu_glimmer
         && !contiguous_kv_qwen3moe;
