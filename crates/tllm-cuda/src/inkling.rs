@@ -2413,21 +2413,27 @@ impl InklingBackend {
         let bytes_per_block: usize =
             kv_dims.iter().map(|d| 2 * block_size * d * kv_dtype.bytes_per_elem()).sum::<usize>().max(1);
         // Reserve room for the activation workspace; never trust the planner budget beyond free VRAM.
-        // Sizing from the real free VRAM (weights are resident): the conservative 72% share always applies; when
-        // that cannot hold one full-context sequence (HF NVFP4: ~3.9 GiB free -> ~30k tokens) the pool grows up
-        // to what one `max_model_len` sequence needs, capped at `TLLM_INK_KV_FRAC` (default 0.95) of the free VRAM.
-        let kv_cap = std::env::var("TLLM_INK_KV_FRAC").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.95);
-        let one_seq = ((opts.max_context.max(1).div_ceil(block_size) + 2) * bytes_per_block) as u64;
-        let free_budget = ctx.mem_get_info().ok().map(|(f, _)| {
-            let base = (f as f64 * 0.72) as u64;
-            base.max(one_seq.min((f as f64 * kv_cap.clamp(0.1, 0.97)) as u64))
-        });
+        // KV sizing: the conservative legacy share of the free VRAM always applies; when it cannot hold one
+        // full-context sequence (HF NVFP4 at `--max-model-len 32k+` got ~30k tokens) the pool grows to one
+        // `max_model_len` sequence, but never below `TLLM_INK_KV_RESERVE_MIB` (default 2048) of free VRAM left
+        // for prefill workspaces / graph scratch (GGUF prefill OOMs below ~1.5 GiB).
+        let free = ctx.mem_get_info().ok().map(|(f, _)| f as u64);
+        let free_budget = free.map(|f| (f as f64 * 0.8) as u64);
         let budget = match (opts.kv_bytes_budget, free_budget) {
             (0, Some(f)) => f / 2,
             // The planner sizes weights from the nominal GGUF types (NVFP4 experts read as 8-bit), so its KV
             // budget is far too small; the weights are resident by now, so size KV from the real free VRAM.
-            (_, Some(f)) => f,
+            (b, Some(f)) => b.max(f * 9 / 10).min(f),
             (b, None) => b,
+        };
+        let budget = match free {
+            Some(f) if budget > 0 => {
+                let reserve = std::env::var("TLLM_INK_KV_RESERVE_MIB").ok().and_then(|v| v.parse::<u64>().ok());
+                let reserve = reserve.unwrap_or(2048) << 20;
+                let one_seq = ((opts.max_context.max(1).div_ceil(block_size) + 2) * bytes_per_block) as u64;
+                budget.max(one_seq.min(f.saturating_sub(reserve)))
+            }
+            _ => budget,
         };
         let num_blocks = if budget == 0 {
             ((opts.max_context / block_size + 1) * 16).clamp(64, 32768)
