@@ -520,16 +520,28 @@ const MMVQ_TYPES: [(tllm_gguf::GgmlType, &str, u32); 24] = {
 /// First `MMVQ_TYPES` entry that already had a dedicated tuned kernel before the `mmvq` port.
 const MMVQ_LEGACY_FROM: usize = 18;
 
-/// Set by unit tests to route the legacy types through `mmvq` regardless of the environment.
-#[cfg(test)]
+/// Routes the legacy types through `mmvq` regardless of the environment (unit tests; [`prefer_native_mmvq`]).
 pub(crate) static MMVQ_LEGACY_FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-#[cfg(not(test))]
-static MMVQ_LEGACY_FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Also quantise the activations to int8 for the legacy types when the caller supplies none (llama.cpp's mmvq).
+static MMVQ_INT8_ACT_FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Backends whose reference is llama.cpp (Ling) call this at load: the K-quant / legacy-quant dense projections then
+/// run the `mmvq` dp4a kernels with int8 activations at every decode batch size 1..=8 (1.15x single decode, 1.7x at
+/// 5 sequences on a 4090D versus the older f32-activation kernels). `TLLM_MMVQ_LEGACY=0` opts out.
+pub fn prefer_native_mmvq() {
+    if std::env::var("TLLM_MMVQ_LEGACY").is_ok_and(|v| v == "0") {
+        return;
+    }
+    MMVQ_LEGACY_FORCE.store(true, std::sync::atomic::Ordering::Relaxed);
+    MMVQ_INT8_ACT_FORCE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// `TLLM_MMVQ_LEGACY=2`: route the legacy types through `mmvq` even when the caller supplies no int8 activation.
 fn mmvq_force_int8_act() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| std::env::var("TLLM_MMVQ_LEGACY").is_ok_and(|v| v == "2"))
+        || MMVQ_INT8_ACT_FORCE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Block width (elements) of `ty` when it has a native `mmvq` decode kernel.
@@ -2896,7 +2908,10 @@ impl Kernels {
         // Types with older dedicated kernels (Q4_0/Q5_0/Q4_K/Q5_K/Q6_K): without a caller-provided int8 activation the
         // old path read the f32 activation directly. Keep that (numerics unchanged for those callers) unless
         // `TLLM_MMVQ_LEGACY=2` forces int8 activations everywhere (what llama.cpp does).
-        if idx >= MMVQ_LEGACY_FROM && x_act.is_none() && !mmvq_force_int8_act() {
+        if idx >= MMVQ_LEGACY_FROM
+            && x_act.is_none()
+            && !(mmvq_force_int8_act() && (m >= 2 || !MMVQ_INT8_ACT_FORCE.load(std::sync::atomic::Ordering::Relaxed)))
+        {
             return Ok(false);
         }
         let aligned = {
