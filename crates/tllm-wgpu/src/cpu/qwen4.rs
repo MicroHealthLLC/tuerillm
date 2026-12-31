@@ -23,6 +23,9 @@
 
 use super::*;
 
+mod desc;
+pub(crate) use desc::*;
+
 /// n-gram PLE hyper-parameters (`qwen4exp.ple.*`).
 #[derive(Debug, Clone)]
 pub(crate) struct PleCfg {
