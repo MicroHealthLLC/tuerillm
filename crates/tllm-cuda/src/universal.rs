@@ -18,13 +18,14 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use cudarc::driver::{sys, CudaContext, CudaGraph, CudaSlice, CudaStream};
 use tllm_core::arch::{Arch, ModelKind};
-use tllm_core::engine::{Backend, BackendInfo, ForwardItem, StepLogits};
+use tllm_core::device_sample::DeviceSampling;
+use tllm_core::engine::{Backend, BackendInfo, ForwardItem, StepLogits, StepOutput};
 use tllm_core::gpu::ComputeCap;
 use tllm_gguf::{GgmlType, Gguf, Value};
 
 use crate::expert_cache::ExpertBank;
 use crate::paged_kv::{KvDtype, PagedKvPool};
-use crate::ptx::Kernels;
+use crate::ptx::{parse_sample_row, Kernels, SAMPLE_OUT_STRIDE};
 use crate::quant::{load_f32_vec, load_opt_f32_vec, IsqMode, QuantWeight};
 use crate::tp::PinnedHostArena;
 
@@ -338,7 +339,7 @@ pub struct UniversalBackend {
     gk: Option<crate::gemma::gk::GemmaK>,
     /// Smallest batch routed to the split-K GEMM (`TLLM_UNIVERSAL_SK_MIN`, default 12).
     sk_min: u32,
-    /// Smallest batch routed to the W4A8 split-K GEMM (`TLLM_UNIVERSAL_W4SK_MIN`, default 2).
+    /// Smallest batch routed to the W4A8 split-K GEMM (`TLLM_UNIVERSAL_W4SK_MIN`, default 1).
     w4_sk_min: u32,
     cuda_graphs: bool,
     graph_max_bs: usize,
@@ -400,6 +401,29 @@ struct DecodeWs {
     cos_s_h: Vec<f32>,
     sin_s_h: Vec<f32>,
     argmax_h: Vec<u32>,
+    samp: Option<SampleBufs>,
+}
+
+/// Device sampling reduction buffers (`sample_candidates`): per-row candidate prefix + Gumbel winner.
+struct SampleBufs {
+    out: CudaSlice<f32>,
+    inv_t: CudaSlice<f32>,
+    seed: CudaSlice<u64>,
+    out_h: Vec<f32>,
+}
+
+/// `TLLM_DEVICE_SAMPLE=0` keeps sampled decode on the full-logits host path.
+fn device_sample_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("TLLM_DEVICE_SAMPLE").is_ok_and(|v| v == "0"))
+}
+
+/// Minimum candidate prefix the device sampler gathers (`TLLM_DEVICE_SAMPLE_K`, default 128).
+fn device_sample_kwant() -> u32 {
+    static K: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("TLLM_DEVICE_SAMPLE_K").ok().and_then(|v| v.parse().ok()).unwrap_or(128).clamp(1, 256)
+    })
 }
 
 /// Default decode graph buckets (rows are padded up to the next one; padded rows write the KV sink block).
@@ -726,7 +750,7 @@ impl UniversalBackend {
             graph_eligible,
             gk,
             sk_min: std::env::var("TLLM_UNIVERSAL_SK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(12),
-            w4_sk_min: std::env::var("TLLM_UNIVERSAL_W4SK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(2),
+            w4_sk_min: std::env::var("TLLM_UNIVERSAL_W4SK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
             cuda_graphs: !std::env::var("TLLM_UNIVERSAL_GRAPH").is_ok_and(|v| v == "0"),
             graph_max_bs: 64,
             graph_sizes: Vec::new(),
@@ -1191,6 +1215,7 @@ impl UniversalBackend {
             cos_s_h: vec![0.0; cap_b * half],
             sin_s_h: vec![0.0; cap_b * half],
             argmax_h: vec![0; cap_b],
+            samp: None,
         };
         s.synchronize()?;
         Ok(ws)
@@ -1198,7 +1223,12 @@ impl UniversalBackend {
 
     /// One decode step through the persistent workspace and (when enabled) a per-bucket CUDA graph.
     /// Returns `Ok(None)` when this batch cannot use the workspace path (caller runs the legacy path).
-    fn decode_step_ws(&mut self, items: &[ForwardItem], fast_greedy: &[bool]) -> Result<Option<Vec<StepLogits>>> {
+    fn decode_step_ws(
+        &mut self,
+        items: &[ForwardItem],
+        fast_greedy: &[bool],
+        sampling: &[Option<DeviceSampling>],
+    ) -> Result<Option<Vec<StepOutput>>> {
         if !self.graph_eligible || self.dws_failed || items.is_empty() {
             return Ok(None);
         }
@@ -1228,9 +1258,8 @@ impl UniversalBackend {
                 bail!("token {} >= vocab {}", it.tokens[0], self.cfg.vocab);
             }
         }
-        let all_greedy = fast_greedy.len() == b_actual && fast_greedy.iter().all(|&g| g);
         let mut ws = self.dws.take().unwrap();
-        let r = self.decode_run(&mut ws, items, b_actual, b_run, bt_stride, all_greedy);
+        let r = self.decode_run(&mut ws, items, b_actual, b_run, bt_stride, fast_greedy, sampling);
         self.dws = Some(ws);
         r.map(Some)
     }
@@ -1242,8 +1271,10 @@ impl UniversalBackend {
         b_actual: usize,
         b_run: usize,
         bt_stride: usize,
-        all_greedy: bool,
-    ) -> Result<Vec<StepLogits>> {
+        fast_greedy: &[bool],
+        sampling: &[Option<DeviceSampling>],
+    ) -> Result<Vec<StepOutput>> {
+        let all_greedy = fast_greedy.len() == b_actual && fast_greedy.iter().all(|&g| g);
         let sink_blk = self.kv_pool.sink_block();
         let sink_slot = self.kv_pool.sink_slot();
         let half = ws.half;
@@ -1354,11 +1385,81 @@ impl UniversalBackend {
 
         if all_greedy {
             s.memcpy_dtoh(&ws.argmax.slice(0..b_actual), &mut ws.argmax_h[..b_actual])?;
-            return Ok(ws.argmax_h[..b_actual].iter().map(|&t| StepLogits::GreedyToken(t)).collect());
+            return Ok(ws.argmax_h[..b_actual]
+                .iter()
+                .map(|&t| StepOutput::Logits(StepLogits::GreedyToken(t)))
+                .collect());
         }
         let v = self.cfg.vocab;
-        let all = s.clone_dtoh(&ws.logits.slice(0..b_actual * v))?;
-        Ok((0..b_actual).map(|bi| StepLogits::Full(all[bi * v..(bi + 1) * v].to_vec())).collect())
+        let mut out: Vec<Option<StepOutput>> = vec![None; b_actual];
+        let use_dev = sampling.iter().take(b_actual).any(Option::is_some)
+            && self.k.has_sample_candidates()
+            && device_sample_enabled();
+        if use_dev {
+            if ws.samp.is_none() {
+                ws.samp = Some(SampleBufs {
+                    out: s.alloc_zeros::<f32>(ws.cap_b * SAMPLE_OUT_STRIDE)?,
+                    inv_t: s.alloc_zeros::<f32>(ws.cap_b)?,
+                    seed: s.alloc_zeros::<u64>(ws.cap_b)?,
+                    out_h: vec![0.0; ws.cap_b * SAMPLE_OUT_STRIDE],
+                });
+            }
+            let mut inv_t = vec![1.0f32; b_actual];
+            let mut seeds = vec![0u64; b_actual];
+            for bi in 0..b_actual {
+                if let Some(Some(rs)) = sampling.get(bi) {
+                    inv_t[bi] = rs.inv_temperature();
+                    seeds[bi] = rs.seed;
+                }
+            }
+            let DecodeWs { pinned, samp, logits, .. } = &mut *ws;
+            let sb = samp.as_mut().unwrap();
+            pinned.upload_async(&s, &inv_t, &mut sb.inv_t.slice_mut(0..b_actual))?;
+            pinned.upload_async(&s, &seeds, &mut sb.seed.slice_mut(0..b_actual))?;
+            self.k.sample_candidates(
+                &mut sb.out,
+                logits,
+                &sb.inv_t,
+                &sb.seed,
+                b_actual as u32,
+                v as u32,
+                v as u32,
+                device_sample_kwant(),
+            )?;
+            let words = b_actual * SAMPLE_OUT_STRIDE;
+            s.memcpy_dtoh(&sb.out.slice(0..words), &mut sb.out_h[..words])?;
+            s.synchronize()?;
+            for (bi, slot) in out.iter_mut().enumerate() {
+                let cand = parse_sample_row(&sb.out_h[bi * SAMPLE_OUT_STRIDE..(bi + 1) * SAMPLE_OUT_STRIDE], v);
+                if fast_greedy.get(bi).copied().unwrap_or(false) {
+                    if let Some(&t) = cand.ids.first() {
+                        *slot = Some(StepOutput::Logits(StepLogits::GreedyToken(t)));
+                    }
+                } else if let Some(Some(rs)) = sampling.get(bi) {
+                    if tllm_core::device_sample::plan(&cand, rs).is_some() {
+                        *slot = Some(StepOutput::Candidates(Box::new(cand)));
+                    }
+                }
+            }
+        }
+        for bi in 0..b_actual {
+            if out[bi].is_none() {
+                let row = s.clone_dtoh(&ws.logits.slice(bi * v..(bi + 1) * v))?;
+                out[bi] = Some(StepOutput::Logits(if fast_greedy.get(bi).copied().unwrap_or(false) {
+                    let (mut bi_best, mut best) = (0u32, f32::NEG_INFINITY);
+                    for (i, &x) in row.iter().enumerate() {
+                        if x > best {
+                            best = x;
+                            bi_best = i as u32;
+                        }
+                    }
+                    StepLogits::GreedyToken(bi_best)
+                } else {
+                    StepLogits::Full(row)
+                }));
+            }
+        }
+        Ok(out.into_iter().map(|o| o.expect("every row filled")).collect())
     }
 
     /// `y = x . W^T` for the decode body: `Q8_0` weights at `sk_min <= m <= 64` with a pre-quantized activation go
@@ -2273,12 +2374,12 @@ impl Backend for UniversalBackend {
         // amortizing every weight read across all active users!
         let all_decode = items.iter().all(|it| it.tokens.len() == 1 && it.need_logits && it.embed_overrides.is_empty());
         if all_decode {
-            if let Some(rows) = self.decode_step_ws(items, &[])? {
+            if let Some(rows) = self.decode_step_ws(items, &[], &[])? {
                 return Ok(rows
                     .into_iter()
                     .map(|r| match r {
-                        StepLogits::Full(v) => v,
-                        StepLogits::GreedyToken(_) => unreachable!("greedy rows are only produced on request"),
+                        StepOutput::Logits(StepLogits::Full(v)) => v,
+                        _ => unreachable!("full logits are the only output requested"),
                     })
                     .collect());
             }
@@ -2293,15 +2394,35 @@ impl Backend for UniversalBackend {
     }
 
     fn forward_step(&mut self, items: &[ForwardItem], fast_greedy: &[bool]) -> Result<Vec<StepLogits>> {
+        let rows = self.forward_step_sampled(items, fast_greedy, &[])?;
+        Ok(rows
+            .into_iter()
+            .map(|r| match r {
+                StepOutput::Logits(l) => l,
+                StepOutput::Candidates(_) => unreachable!("no sampling requested"),
+            })
+            .collect())
+    }
+
+    fn device_sampling(&self) -> bool {
+        self.graph_eligible && self.k.has_sample_candidates() && device_sample_enabled()
+    }
+
+    fn forward_step_sampled(
+        &mut self,
+        items: &[ForwardItem],
+        fast_greedy: &[bool],
+        sampling: &[Option<DeviceSampling>],
+    ) -> Result<Vec<StepOutput>> {
         let all_decode = !items.is_empty()
             && !self.cfg.kind.is_bert_family()
             && items.iter().all(|it| it.tokens.len() == 1 && it.need_logits && it.embed_overrides.is_empty());
         if all_decode {
-            if let Some(rows) = self.decode_step_ws(items, fast_greedy)? {
+            if let Some(rows) = self.decode_step_ws(items, fast_greedy, sampling)? {
                 return Ok(rows);
             }
         }
-        Ok(self.forward(items)?.into_iter().map(StepLogits::Full).collect())
+        Ok(self.forward(items)?.into_iter().map(|r| StepOutput::Logits(StepLogits::Full(r))).collect())
     }
 
     fn verify_draft(

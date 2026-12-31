@@ -2,7 +2,7 @@
 //! through the shared HF quant loader on the universal backend; report load time, greedy text, teacher-forced
 //! NLL on a fixed passage, prefill tok/s and decode tok/s (single stream and batched).
 //!
-//!   hf_run <model-dir> [--isq q8_0] [--prompt TEXT] [--new N] [--prefill-len N] [--no-nll]
+//!   hf_run <model-dir | model.gguf> [--isq q8_0] [--prompt TEXT] [--new N] [--prefill-len N] [--no-nll]
 //!
 //! Pin the GPU with CUDA_VISIBLE_DEVICES (on llmnode1: `~/gpu-4090d.sh 1 ...`).
 
@@ -48,21 +48,26 @@ fn main() -> Result<()> {
     let prefill_len: usize = arg(&args, "--prefill-len").and_then(|s| s.parse().ok()).unwrap_or(1024);
     let prompt = arg(&args, "--prompt").unwrap_or_else(|| "Explain in two sentences why the sky is blue.".into());
 
-    let tok = Tokenizer::from_hf_dir(&dir)?;
+    let is_gguf = dir.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    let opts = UniversalLoadOpts {
+        ordinal: 0,
+        cc: ComputeCap::new(8, 9),
+        kv_bytes_budget: 4 << 30,
+        vram_expert_budget: None,
+        kv_cache_dtype: "f16".into(),
+        kv_block_size: 16,
+        max_context: 4096,
+        isq,
+    };
     let t0 = Instant::now();
-    let mut be = UniversalBackend::load_hf(
-        &dir,
-        UniversalLoadOpts {
-            ordinal: 0,
-            cc: ComputeCap::new(8, 9),
-            kv_bytes_budget: 4 << 30,
-            vram_expert_budget: None,
-            kv_cache_dtype: "f16".into(),
-            kv_block_size: 16,
-            max_context: 4096,
-            isq,
-        },
-    )?;
+    let (tok, mut be) = if is_gguf {
+        let g = tllm_gguf::Gguf::open(&dir)?;
+        let tok = Tokenizer::from_gguf(&g)?;
+        let cfg = tllm_cuda::universal::UniversalConfig::from_gguf(&g)?;
+        (tok, UniversalBackend::load(&dir, cfg, opts)?)
+    } else {
+        (Tokenizer::from_hf_dir(&dir)?, UniversalBackend::load_hf(&dir, opts)?)
+    };
     let info = be.info();
     println!("load: {:.1}s ({} KV blocks of {})", t0.elapsed().as_secs_f32(), info.num_kv_blocks, info.block_size);
     let bs = info.block_size;
