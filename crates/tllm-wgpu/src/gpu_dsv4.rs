@@ -361,7 +361,7 @@ impl DsGpuDecoder {
             reject("unsupported geometry");
             return None;
         }
-        if c.window + c.idx_top_k > MAX_KEYS || c.idx_heads * c.idx_dim > 1024 || c.idx_dim < c.rope_dim {
+        if c.window + c.idx_top_k > MAX_KEYS || c.idx_heads * c.idx_dim > 4096 || c.idx_dim < c.rope_dim {
             reject("unsupported attention budget");
             return None;
         }

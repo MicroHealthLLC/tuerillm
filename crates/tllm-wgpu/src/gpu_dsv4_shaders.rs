@@ -296,7 +296,7 @@ struct P { top_k: u32, heads: u32, dim: u32, pos0: u32, max_vis: u32, wscale: u3
 @group(0) @binding(3) var<storage, read> ik: array<f32>;
 @group(0) @binding(4) var<storage, read_write> scores: array<f32>;
 @group(0) @binding(5) var<storage, read_write> sel: array<u32>;
-var<workgroup> iqs: array<f32, 1024>;
+var<workgroup> iqs: array<f32, 4096>;
 var<workgroup> cnt_a: array<u32, 256>;
 var<workgroup> cnt_b: array<u32, 256>;
 var<workgroup> bc: array<u32, 2>;
