@@ -512,6 +512,10 @@ fn all_multibit_gguf_dequant_elem_match_ops_bit_exact() {
         (GgmlType::Q8K, 15),
         (GgmlType::IQ4NL, 20),
         (GgmlType::IQ4XS, 23),
+        (GgmlType::IQ2XXS, 16),
+        (GgmlType::IQ3XXS, 18),
+        (GgmlType::IQ3S, 21),
+        (GgmlType::IQ2S, 22),
         (GgmlType::TQ1_0, 34),
         (GgmlType::TQ2_0, 35),
         (GgmlType::MXFP4, 39),
@@ -804,4 +808,15 @@ fn warp_split_kv_online_softmax_merge_matches_single_pass() {
         got[d] /= g_l;
     }
     approx(&got, &want, 1e-4, "split_kv_paged_attn");
+}
+
+#[test]
+fn iq_grids_mirror_tllm_core() {
+    use tllm_core::iq_grids as c;
+    use tllm_kernels::iq_grids as k;
+    assert_eq!(k::KSIGNS_IQ2XS[..], c::KSIGNS_IQ2XS[..]);
+    assert_eq!(k::IQ2XXS_GRID[..], c::IQ2XXS_GRID[..]);
+    assert_eq!(k::IQ2S_GRID[..], c::IQ2S_GRID[..]);
+    assert_eq!(k::IQ3XXS_GRID[..], c::IQ3XXS_GRID[..]);
+    assert_eq!(k::IQ3S_GRID[..], c::IQ3S_GRID[..]);
 }

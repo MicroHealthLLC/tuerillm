@@ -15,6 +15,7 @@
 #![cfg_attr(target_arch = "nvptx64", feature(abi_ptx, stdarch_nvptx, asm_experimental_arch))]
 
 pub mod ink;
+pub mod iq_grids;
 pub mod math;
 
 // ----------------------------------------------------------------------------
@@ -1410,7 +1411,7 @@ mod kernels {
 
     /// Marlin-style in-register weight-only dequantization Tensor-Core GEMM (`sm_80+`):
     /// dequantizes ANY compressed GGUF weight format (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`,
-    /// `MXFP4`, `IQ4_NL`, `IQ4_XS`, `FP8`, `F16`, `TQ1_0`, `TQ2_0`, etc.) directly in registers
+    /// `MXFP4`, `IQ4_NL`, `IQ4_XS`, `IQ2_XXS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `FP8`, `F16`, `TQ1_0`, `TQ2_0`, etc.) directly in registers
     /// into BF16 operands and issues `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`!
     /// Launch: `block = (32, 1, 1)`, `grid = (ceil(n_out / 8), ceil(m / 16), 1)`.
     #[cfg(feature = "mma")]
