@@ -1669,6 +1669,7 @@ pub fn has_wgsl_mul_mat_id(ty: GgmlType) -> bool {
         ty,
         GgmlType::F32
             | GgmlType::F16
+            | GgmlType::Q1_0
             | GgmlType::Q2_0
             | GgmlType::Q4_0
             | GgmlType::Q4_1
@@ -1722,6 +1723,7 @@ pub fn pack_grouped_moe_jobs(assignments: &[(usize, usize, usize)]) -> (Vec<u32>
 
 /// Subgroup grouped `MUL_MAT_ID` pipelines (see [`crate::kquant_shaders`] and `iq_kernel_sg_wgsl`).
 pub(crate) struct SubgroupMulMatId {
+    pub(crate) q1_0: wgpu::ComputePipeline,
     pub(crate) q2_0: wgpu::ComputePipeline,
     pub(crate) q4_0: wgpu::ComputePipeline,
     pub(crate) mxfp4: wgpu::ComputePipeline,
@@ -1775,6 +1777,7 @@ pub(crate) struct MoePipelines {
     pub(crate) mul_mat_id_bf16: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_q2_k: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_q3_k: wgpu::ComputePipeline,
+    pub(crate) mul_mat_id_q1_0: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_nvfp4: wgpu::ComputePipeline,
     /// Subgroup-reduction variants (device opened with `Features::SUBGROUP`), preferred when present.
     pub(crate) sg: Option<SubgroupMulMatId>,
@@ -1864,6 +1867,11 @@ impl MoePipelines {
                 &matvec_wgsl(QKind::Q2K, Layout::Moe, Reduce::Tree),
                 layout_ro3_rw,
             ),
+            mul_mat_id_q1_0: make(
+                "mul_mat_id_q1_0",
+                &matvec_wgsl(QKind::Q1_0, Layout::Moe, Reduce::Tree),
+                layout_ro3_rw,
+            ),
             mul_mat_id_q3_k: make(
                 "mul_mat_id_q3_k",
                 &matvec_wgsl(QKind::Q3K, Layout::Moe, Reduce::Tree),
@@ -1878,6 +1886,7 @@ impl MoePipelines {
                 let sg = |k| make("mul_mat_id_sg", &matvec_wgsl(k, Layout::Moe, Reduce::Subgroup), layout_ro3_rw);
                 let iq_sg = |k| make("mul_mat_id_iq_sg", &crate::shaders::iq_kernel_sg_wgsl(k, true), layout_ro3_rw);
                 SubgroupMulMatId {
+                    q1_0: sg(QKind::Q1_0),
                     q2_0: sg(QKind::Q2_0),
                     q4_0: sg(QKind::Q4_0),
                     mxfp4: sg(QKind::MXFP4),
@@ -1916,6 +1925,7 @@ impl MoePipelines {
     fn sg_pipeline(&self, ty: GgmlType) -> Option<&wgpu::ComputePipeline> {
         let sg = self.sg.as_ref()?;
         match ty {
+            GgmlType::Q1_0 => Some(&sg.q1_0),
             GgmlType::Q2_0 => Some(&sg.q2_0),
             GgmlType::Q4_0 => Some(&sg.q4_0),
             GgmlType::MXFP4 => Some(&sg.mxfp4),
@@ -1967,6 +1977,7 @@ impl MoePipelines {
         match ty {
             GgmlType::Q2K => Some(&self.mul_mat_id_q2_k),
             GgmlType::Q3K => Some(&self.mul_mat_id_q3_k),
+            GgmlType::Q1_0 => Some(&self.mul_mat_id_q1_0),
             GgmlType::NVFP4 => Some(&self.mul_mat_id_nvfp4),
             GgmlType::Q4K => Some(&self.mul_mat_id_q4_k),
             GgmlType::Q5K => Some(&self.mul_mat_id_q5_k),

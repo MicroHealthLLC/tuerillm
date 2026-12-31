@@ -3466,6 +3466,7 @@ pub(crate) struct PrefillAttnParams {
 
 /// Subgroup-reduction decode matvec pipelines (see [`crate::kquant_shaders`]).
 pub(crate) struct SubgroupMatvecPipelines {
+    pub(crate) q1_0: wgpu::ComputePipeline,
     pub(crate) q2_k: wgpu::ComputePipeline,
     pub(crate) q3_k: wgpu::ComputePipeline,
     pub(crate) q2_0: wgpu::ComputePipeline,
@@ -3508,6 +3509,7 @@ pub struct WgpuComputePipelines {
     pub(crate) matvec_f16_4r: wgpu::ComputePipeline,
     pub(crate) matvec_bf16: wgpu::ComputePipeline,
     pub(crate) matvec_bf16_4r: wgpu::ComputePipeline,
+    pub(crate) matvec_q1_0: wgpu::ComputePipeline,
     pub(crate) matvec_q2_0: wgpu::ComputePipeline,
     pub(crate) matvec_q4_0: wgpu::ComputePipeline,
     pub(crate) matvec_q4_1: wgpu::ComputePipeline,
@@ -3645,6 +3647,7 @@ impl WgpuComputePipelines {
                 &matvec_wgsl(QKind::BF16, Layout::Dense, Reduce::Tree),
                 &layout_ro_ro_rw,
             ),
+            matvec_q1_0: make("matvec_q1_0", &matvec_wgsl(QKind::Q1_0, Layout::Dense, Reduce::Tree), &layout_ro_ro_rw),
             matvec_q2_0: make("matvec_q2_0", MATVEC_Q2_0_WGSL, &layout_ro_ro_rw),
             // Generated multi-row (4 activation rows per workgroup) tree kernels; the subgroup flavours live in `sg`.
             matvec_q4_0: make("matvec_q4_0", &matvec_wgsl(QKind::Q4_0, Layout::Dense, Reduce::Tree), &layout_ro_ro_rw),
@@ -3696,6 +3699,7 @@ impl WgpuComputePipelines {
                 let sg = |k| make("matvec_sg", &matvec_wgsl(k, Layout::Dense, Reduce::Subgroup), &layout_ro_ro_rw);
                 let iq_sg = |k| make("matvec_iq_sg", &iq_kernel_sg_wgsl(k, false), &layout_ro_ro_rw);
                 SubgroupMatvecPipelines {
+                    q1_0: sg(QKind::Q1_0),
                     q2_0: sg(QKind::Q2_0),
                     q4_0: sg(QKind::Q4_0),
                     q4_1: sg(QKind::Q4_1),
@@ -3796,6 +3800,7 @@ impl WgpuComputePipelines {
         use tllm_gguf::GgmlType as T;
         if let Some(sg) = &self.sg {
             let p = match ty {
+                T::Q1_0 => Some(&sg.q1_0),
                 T::Q2_0 => Some(&sg.q2_0),
                 T::Q4_0 => Some(&sg.q4_0),
                 T::Q4_1 => Some(&sg.q4_1),
@@ -3828,6 +3833,7 @@ impl WgpuComputePipelines {
             T::F32 => &self.matvec_f32,
             T::F16 => &self.matvec_f16,
             T::BF16 => &self.matvec_bf16,
+            T::Q1_0 => return Some((&self.matvec_q1_0, 4)),
             T::Q2_0 => return Some((&self.matvec_q2_0, Q2_0_ROWS_PER_WG)),
             T::Q4_0 => return Some((&self.matvec_q4_0, 4)),
             T::Q4_1 => return Some((&self.matvec_q4_1, 4)),
@@ -3888,7 +3894,8 @@ impl WgpuComputePipelines {
         let per_wg = if self.sg.is_some()
             && (matches!(
                 ty,
-                T::Q2_0
+                T::Q1_0
+                    | T::Q2_0
                     | T::Q4_0
                     | T::Q4_1
                     | T::Q5_0
@@ -4422,6 +4429,7 @@ pub fn has_wgsl_matvec(ty: tllm_gguf::GgmlType) -> bool {
         tllm_gguf::GgmlType::F32
             | tllm_gguf::GgmlType::F16
             | tllm_gguf::GgmlType::BF16
+            | tllm_gguf::GgmlType::Q1_0
             | tllm_gguf::GgmlType::Q2_0
             | tllm_gguf::GgmlType::Q4_0
             | tllm_gguf::GgmlType::Q4_1
@@ -4506,6 +4514,7 @@ mod tests {
             GgmlType::F32,
             GgmlType::F16,
             GgmlType::BF16,
+            GgmlType::Q1_0,
             GgmlType::Q2_0,
             GgmlType::Q4_0,
             GgmlType::Q4_1,
@@ -5126,7 +5135,8 @@ pub(crate) mod iq_test_util {
     ];
 
     /// K-quant / Q8_0 / BF16 / F16 types with generated decode matvec / `MUL_MAT_ID` kernels.
-    pub(crate) const KQUANT_TYPES: [GgmlType; 17] = [
+    pub(crate) const KQUANT_TYPES: [GgmlType; 18] = [
+        GgmlType::Q1_0,
         GgmlType::Q2_0,
         GgmlType::Q4_0,
         GgmlType::Q4_1,

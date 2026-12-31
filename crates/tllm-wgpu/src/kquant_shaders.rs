@@ -19,6 +19,7 @@
 /// Quant types with generated kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum QKind {
+    Q1_0,
     Q2_0,
     Q4_0,
     Q4_1,
@@ -62,6 +63,7 @@ impl QKind {
     /// `(elements per block, bytes per block, work items per block)`.
     fn geom(self) -> (u32, u32, u32) {
         match self {
+            QKind::Q1_0 => (128, 18, 4),
             QKind::Q2_0 => (64, 18, 4),
             QKind::Q4_0 => (32, 18, 2),
             QKind::Q4_1 => (32, 20, 2),
@@ -83,6 +85,7 @@ impl QKind {
 
     fn item_src(self) -> &'static str {
         match self {
+            QKind::Q1_0 => Q1_0_ITEM,
             QKind::Q2_0 => Q2_0_ITEM,
             QKind::Q4_0 => Q4_0_ITEM,
             QKind::Q4_1 => Q4_1_ITEM,
@@ -165,6 +168,31 @@ fn sc_byte(k: u32, s0: u32, s1: u32, s2: u32) -> u32 {
 // `item_dot(b, j, xi, nr)`: contribution of work item `j` of the block at byte offset `b` to the
 // dot products against `nr` activation rows. `xi[k]` is the `vec4` index of the block's first
 // activation for row `k`. Returns one partial sum per activation row.
+
+/// Q1_0 (128 weights / 18 B: `f16 d`, `bits[16]`; bit set = `+d`, clear = `-d`): 4 items per block
+/// (32 weights = one `load_u32_2b` of sign bits per lane).
+const Q1_0_ITEM: &str = r#"
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let d = load_f16_2b(b);
+    let word = load_u32_2b(b + 2u + j * 4u);
+    let xo = j * 8u;
+    var s = vec4<f32>(0.0);
+    for (var bi: u32 = 0u; bi < 8u; bi = bi + 1u) {
+        let nb = (word >> (bi * 4u)) & 0xfu;
+        let qv = vec4<f32>(
+            select(-1.0, 1.0, (nb & 1u) != 0u),
+            select(-1.0, 1.0, (nb & 2u) != 0u),
+            select(-1.0, 1.0, (nb & 4u) != 0u),
+            select(-1.0, 1.0, (nb & 8u) != 0u),
+        );
+        s.x = s.x + dot(qv, x4[xi.x + xo + bi]);
+        if (nr > 1u) { s.y = s.y + dot(qv, x4[xi.y + xo + bi]); }
+        if (nr > 2u) { s.z = s.z + dot(qv, x4[xi.z + xo + bi]); }
+        if (nr > 3u) { s.w = s.w + dot(qv, x4[xi.w + xo + bi]); }
+    }
+    return d * s;
+}
+"#;
 
 /// Q2_0 (64 weights / 18 B: `f16 d`, `qs[16]`): 4 items per block (16 weights = one `load_u32_2b`
 /// per lane, keeping all 32 SIMD lanes busy even at hidden=1536).
@@ -1093,6 +1121,7 @@ impl QKind {
     pub(crate) fn from_ggml(ty: tllm_gguf::GgmlType, n_in: usize) -> Option<Self> {
         use tllm_gguf::GgmlType as T;
         let k = match ty {
+            T::Q1_0 => QKind::Q1_0,
             T::Q2_0 => QKind::Q2_0,
             T::Q4_0 => QKind::Q4_0,
             T::Q4_1 => QKind::Q4_1,
@@ -1459,7 +1488,8 @@ mod tests {
     use crate::shaders::{has_wgsl_matvec_for, upload_packed_weight, WgpuComputePipelines, GEMM_MIN_ROWS};
     use tllm_gguf::GgmlType;
 
-    const ALL: [QKind; 17] = [
+    const ALL: [QKind; 18] = [
+        QKind::Q1_0,
         QKind::Q2_0,
         QKind::Q4_0,
         QKind::Q4_1,

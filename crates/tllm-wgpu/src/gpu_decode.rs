@@ -1359,6 +1359,7 @@ pub(crate) fn base_kernel_names(pl: &crate::shaders::WgpuComputePipelines, out: 
             T::F32,
             T::F16,
             T::BF16,
+            T::Q1_0,
             T::Q2_0,
             T::Q4_0,
             T::Q4_1,
@@ -1527,6 +1528,7 @@ pub(crate) fn check_kquant_align(ty: GgmlType, n_in: usize) -> bool {
         | GgmlType::IQ1M
         | GgmlType::IQ4XS => n_in.is_multiple_of(256),
         GgmlType::IQ4NL => n_in.is_multiple_of(32),
+        GgmlType::Q1_0 => n_in.is_multiple_of(128),
         GgmlType::Q2_0 | GgmlType::NVFP4 => n_in.is_multiple_of(64),
         GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::MXFP4 => {
             n_in.is_multiple_of(32)
