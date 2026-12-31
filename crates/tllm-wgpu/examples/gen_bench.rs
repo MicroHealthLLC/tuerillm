@@ -31,8 +31,18 @@ fn main() -> anyhow::Result<()> {
         be.placement().vram_used >> 20,
         t0.elapsed().as_secs_f32()
     );
-    let toks =
-        |n: usize, off: usize| -> Vec<u32> { (0..n).map(|i| 1000 + ((i + off) * 7919 % 20000) as u32).collect() };
+    // `TLLM_BENCH_TEXT=<file>`: prefill real text (routing statistics of synthetic ids are not representative).
+    let text_ids: Option<Vec<u32>> = std::env::var("TLLM_BENCH_TEXT").ok().and_then(|p| {
+        let text = std::fs::read_to_string(p).ok()?;
+        let tok = tllm_core::tokenizer::Tokenizer::from_gguf(&tllm_gguf::Gguf::open(&path).ok()?).ok()?;
+        tok.encode(&text, true, true).ok().filter(|v| v.len() > 16)
+    });
+    let toks = |n: usize, off: usize| -> Vec<u32> {
+        match &text_ids {
+            Some(ids) => (0..n).map(|i| ids[(i + off * 257) % ids.len()]).collect(),
+            None => (0..n).map(|i| 1000 + ((i + off) * 7919 % 20000) as u32).collect(),
+        }
+    };
     let item = |seq: u64, tokens: Vec<u32>, start_pos: usize| ForwardItem {
         seq,
         tokens,
@@ -62,6 +72,7 @@ fn main() -> anyhow::Result<()> {
             pos += chunk.len();
         }
         let pp_rate = pp as f64 / t.elapsed().as_secs_f64();
+        eprintln!("residency_pre: {}", be.residency_snapshot());
         let t = Instant::now();
         for _ in 0..tg {
             if let StepLogits::GreedyToken(tk) = be.forward_step(&[item(seq, vec![last], pos)], &[true])?[0] {
