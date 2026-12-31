@@ -396,6 +396,29 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
             )?;
             Ok(Box::new(be))
         }
+        Arch::Mimo2 => {
+            let cfg = tllm_core::mimo2::Mimo2Config::from_gguf(req.gguf)?;
+            if req.gpus.len() > 1 {
+                tracing::warn!(
+                    "MiMo-V2: tensor/expert parallelism is not implemented; using GPU {ordinal} only ({} GPUs visible)",
+                    req.gpus.len()
+                );
+            }
+            let be = crate::mimo::MimoBackend::load(
+                req.path,
+                cfg,
+                crate::mimo::MimoLoadOpts {
+                    ordinal,
+                    cc,
+                    kv_bytes_budget: req.plan.kv_bytes,
+                    kv_cache_dtype: req.kv_cache_dtype.to_string(),
+                    kv_block_size: req.kv_block_size,
+                    max_context: req.plan.context as usize,
+                    max_rows: if req.chunked_prefill_size > 0 { req.chunked_prefill_size } else { 2048 },
+                },
+            )?;
+            Ok(Box::new(be))
+        }
         a if a.uses_universal_backend() => {
             let cfg = crate::universal::UniversalConfig::from_gguf(req.gguf)?;
             let be = crate::universal::UniversalBackend::load(
