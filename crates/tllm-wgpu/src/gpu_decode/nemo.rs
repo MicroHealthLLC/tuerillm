@@ -208,6 +208,276 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 }
 "#;
 
+/// LayerNorm with weight and bias, one workgroup per row.
+pub const NEMO_LN_WGSL: &str = r#"
+struct Params {
+    dim: u32,
+    eps: f32,
+    n_rows: u32,
+    _p: u32,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read> b: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+var<workgroup> red: array<f32, 128>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wg.x;
+    if (row >= p.n_rows) {
+        return;
+    }
+    let tid = lid.x;
+    let base = row * p.dim;
+    var s: f32 = 0.0;
+    for (var i: u32 = tid; i < p.dim; i = i + 128u) {
+        s = s + x[base + i];
+    }
+    red[tid] = s;
+    workgroupBarrier();
+    for (var off: u32 = 64u; off > 0u; off = off >> 1u) {
+        if (tid < off) {
+            red[tid] = red[tid] + red[tid + off];
+        }
+        workgroupBarrier();
+    }
+    let mean = red[0] / f32(p.dim);
+    workgroupBarrier();
+    var v: f32 = 0.0;
+    for (var i: u32 = tid; i < p.dim; i = i + 128u) {
+        let d = x[base + i] - mean;
+        v = v + d * d;
+    }
+    red[tid] = v;
+    workgroupBarrier();
+    for (var off: u32 = 64u; off > 0u; off = off >> 1u) {
+        if (tid < off) {
+            red[tid] = red[tid] + red[tid + off];
+        }
+        workgroupBarrier();
+    }
+    let inv = inverseSqrt(red[0] / f32(p.dim) + p.eps);
+    for (var i: u32 = tid; i < p.dim; i = i + 128u) {
+        out[base + i] = (x[base + i] - mean) * inv * w[i] + b[i];
+    }
+}
+"#;
+
+/// Lightning indexer scores `s[t][j] = sum_h w[t][h] * relu(q[t][h] . key[j])` for `j <= pos0 + t` (the `w` row is
+/// pre-scaled). One workgroup per (128 keys, token); the token's queries are staged in shared memory.
+pub const NEMO_IDX_SCORE_WGSL: &str = r#"
+struct Params {
+    heads: u32,
+    dim: u32,
+    pos0: u32,
+    stride: u32,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> iq: array<f32>;
+@group(0) @binding(2) var<storage, read> keys: array<f32>;
+@group(0) @binding(3) var<storage, read> iw: array<f32>;
+@group(0) @binding(4) var<storage, read_write> scores: array<f32>;
+var<workgroup> qs: array<f32, 4096>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let tok = wg.y;
+    let tid = lid.x;
+    let hd = p.heads * p.dim;
+    for (var i: u32 = tid; i < hd; i = i + 128u) {
+        qs[i] = iq[tok * hd + i];
+    }
+    workgroupBarrier();
+    let j = wg.x * 128u + tid;
+    let len = p.pos0 + tok + 1u;
+    if (j >= len) {
+        return;
+    }
+    let kb = j * p.dim;
+    var sc: f32 = 0.0;
+    for (var h: u32 = 0u; h < p.heads; h = h + 1u) {
+        var dot: f32 = 0.0;
+        for (var d: u32 = 0u; d < p.dim; d = d + 1u) {
+            dot = dot + qs[h * p.dim + d] * keys[kb + d];
+        }
+        sc = sc + max(dot, 0.0) * iw[tok * p.heads + h];
+    }
+    scores[tok * p.stride + j] = sc;
+}
+"#;
+
+/// Top-k selection per token by bisection on the order-preserving integer image of the scores (exact K-th value),
+/// then a gather of the strictly larger entries plus enough ties. Tokens with `len <= k` select every position.
+pub const NEMO_IDX_SELECT_WGSL: &str = r#"
+struct Params {
+    k: u32,
+    stride: u32,
+    pos0: u32,
+    _p: u32,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> scores: array<f32>;
+@group(0) @binding(2) var<storage, read_write> sel: array<u32>;
+var<workgroup> red: array<u32, 256>;
+var<workgroup> cnt_gt: atomic<u32>;
+var<workgroup> cnt_eq: atomic<u32>;
+
+fn okey(f: f32) -> u32 {
+    let b = bitcast<u32>(f);
+    return select(b ^ 0x80000000u, ~b, (b & 0x80000000u) != 0u);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let tok = wg.x;
+    let tid = lid.x;
+    let len = p.pos0 + tok + 1u;
+    let sb = tok * p.stride;
+    let ob = tok * p.k;
+    if (len <= p.k) {
+        for (var j: u32 = tid; j < len; j = j + 256u) {
+            sel[ob + j] = j;
+        }
+        return;
+    }
+    var t: u32 = 0u;
+    for (var bit: i32 = 31; bit >= 0; bit = bit - 1) {
+        let cand = t | (1u << u32(bit));
+        var c: u32 = 0u;
+        for (var j: u32 = tid; j < len; j = j + 256u) {
+            if (okey(scores[sb + j]) >= cand) {
+                c = c + 1u;
+            }
+        }
+        red[tid] = c;
+        workgroupBarrier();
+        for (var off: u32 = 128u; off > 0u; off = off >> 1u) {
+            if (tid < off) {
+                red[tid] = red[tid] + red[tid + off];
+            }
+            workgroupBarrier();
+        }
+        if (red[0] >= p.k) {
+            t = cand;
+        }
+        workgroupBarrier();
+    }
+    if (tid == 0u) {
+        atomicStore(&cnt_gt, 0u);
+        atomicStore(&cnt_eq, 0u);
+    }
+    workgroupBarrier();
+    for (var j: u32 = tid; j < len; j = j + 256u) {
+        if (okey(scores[sb + j]) > t) {
+            let at = atomicAdd(&cnt_gt, 1u);
+            sel[ob + at] = j;
+        }
+    }
+    workgroupBarrier();
+    let n_gt = atomicLoad(&cnt_gt);
+    for (var j: u32 = tid; j < len; j = j + 256u) {
+        if (okey(scores[sb + j]) == t) {
+            let at = n_gt + atomicAdd(&cnt_eq, 1u);
+            if (at < p.k) {
+                sel[ob + at] = j;
+            }
+        }
+    }
+}
+"#;
+
+/// MQA attention over the positions selected by the indexer (`sel[tok][0..min(len, k)]`), NoPE, one KV head.
+pub const NEMO_SPARSE_ATTN_WGSL: &str = r#"
+struct Params {
+    n_qh: u32,
+    hd: u32,
+    pos0: u32,
+    k_sel: u32,
+    scale: f32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> q: array<f32>;
+@group(0) @binding(2) var<storage, read> kc: array<f32>;
+@group(0) @binding(3) var<storage, read> vc: array<f32>;
+@group(0) @binding(4) var<storage, read> sel: array<u32>;
+@group(0) @binding(5) var<storage, read_write> out: array<f32>;
+var<workgroup> qs: array<f32, 256>;
+var<workgroup> sc: array<f32, 128>;
+var<workgroup> sp: array<u32, 128>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let h = wg.x;
+    let tok = wg.y;
+    let t = lid.x;
+    let hd = p.hd;
+    let len = p.pos0 + tok + 1u;
+    let n_sel = min(len, p.k_sel);
+    for (var d: u32 = t; d < hd; d = d + 128u) {
+        qs[d] = q[(tok * p.n_qh + h) * hd + d];
+    }
+    workgroupBarrier();
+    var m: f32 = -3.0e38;
+    var l: f32 = 0.0;
+    var acc0: f32 = 0.0;
+    var acc1: f32 = 0.0;
+    var start: u32 = 0u;
+    loop {
+        if (start >= n_sel) {
+            break;
+        }
+        let n = min(128u, n_sel - start);
+        var s: f32 = -3.0e38;
+        if (t < n) {
+            let pos = sel[tok * p.k_sel + start + t];
+            sp[t] = pos;
+            var dot_acc: f32 = 0.0;
+            for (var d: u32 = 0u; d < hd; d = d + 1u) {
+                dot_acc = dot_acc + qs[d] * kc[pos * hd + d];
+            }
+            s = dot_acc * p.scale;
+        }
+        sc[t] = s;
+        workgroupBarrier();
+        var bm: f32 = m;
+        for (var j: u32 = 0u; j < n; j = j + 1u) {
+            bm = max(bm, sc[j]);
+        }
+        let corr = exp(m - bm);
+        l = l * corr;
+        acc0 = acc0 * corr;
+        acc1 = acc1 * corr;
+        for (var j: u32 = 0u; j < n; j = j + 1u) {
+            let pw = exp(sc[j] - bm);
+            l = l + pw;
+            let vb = sp[j] * hd;
+            if (t < hd) {
+                acc0 = acc0 + pw * vc[vb + t];
+            }
+            if (t + 128u < hd) {
+                acc1 = acc1 + pw * vc[vb + t + 128u];
+            }
+        }
+        m = bm;
+        workgroupBarrier();
+        start = start + 128u;
+    }
+    let inv = 1.0 / max(l, 1.0e-30);
+    let ob = (tok * p.n_qh + h) * hd;
+    if (t < hd) {
+        out[ob + t] = acc0 * inv;
+    }
+    if (t + 128u < hd) {
+        out[ob + t + 128u] = acc1 * inv;
+    }
+}
+"#;
+
 fn layout(device: &wgpu::Device, label: &str, spec: &str) -> wgpu::BindGroupLayout {
     let mut entries = vec![wgpu::BindGroupLayoutEntry {
         binding: 0,
@@ -258,6 +528,14 @@ struct NemoPipes {
     expand: wgpu::ComputePipeline,
     hc: wgpu::ComputePipeline,
     relu2c: wgpu::ComputePipeline,
+    ln: wgpu::ComputePipeline,
+    idx_score: wgpu::ComputePipeline,
+    idx_select: wgpu::ComputePipeline,
+    sparse: wgpu::ComputePipeline,
+    l_ln: wgpu::BindGroupLayout,
+    l_idx_score: wgpu::BindGroupLayout,
+    l_idx_select: wgpu::BindGroupLayout,
+    l_sparse: wgpu::BindGroupLayout,
     l_expand: wgpu::BindGroupLayout,
     l_hc: wgpu::BindGroupLayout,
     l_relu2c: wgpu::BindGroupLayout,
@@ -268,7 +546,19 @@ impl NemoPipes {
         let l_expand = layout(device, "nemo-expand", "rw");
         let l_hc = layout(device, "nemo-hc", "wrrrwrw");
         let l_relu2c = layout(device, "nemo-relu2c", "ww");
+        let l_ln = layout(device, "nemo-ln", "rrrw");
+        let l_idx_score = layout(device, "nemo-idx-score", "rrrw");
+        let l_idx_select = layout(device, "nemo-idx-select", "rw");
+        let l_sparse = layout(device, "nemo-sparse", "rrrrw");
         Self {
+            ln: make_pipe(device, "nemo-ln", NEMO_LN_WGSL, &l_ln),
+            idx_score: make_pipe(device, "nemo-idx-score", NEMO_IDX_SCORE_WGSL, &l_idx_score),
+            idx_select: make_pipe(device, "nemo-idx-select", NEMO_IDX_SELECT_WGSL, &l_idx_select),
+            sparse: make_pipe(device, "nemo-sparse", NEMO_SPARSE_ATTN_WGSL, &l_sparse),
+            l_ln,
+            l_idx_score,
+            l_idx_select,
+            l_sparse,
             expand: make_pipe(device, "nemo-expand", NEMO_EXPAND_WGSL, &l_expand),
             hc: make_pipe(device, "nemo-hc", NEMO_HC_WGSL, &l_hc),
             relu2c: make_pipe(device, "nemo-relu2c", NEMO_RELU2C_WGSL, &l_relu2c),
@@ -286,6 +576,10 @@ pub(super) fn all_sources() -> Vec<(&'static str, String)> {
         ("NEMO_EXPAND_WGSL", NEMO_EXPAND_WGSL.to_owned()),
         ("NEMO_HC_WGSL", NEMO_HC_WGSL.to_owned()),
         ("NEMO_RELU2C_WGSL", NEMO_RELU2C_WGSL.to_owned()),
+        ("NEMO_LN_WGSL", NEMO_LN_WGSL.to_owned()),
+        ("NEMO_IDX_SCORE_WGSL", NEMO_IDX_SCORE_WGSL.to_owned()),
+        ("NEMO_IDX_SELECT_WGSL", NEMO_IDX_SELECT_WGSL.to_owned()),
+        ("NEMO_SPARSE_ATTN_WGSL", NEMO_SPARSE_ATTN_WGSL.to_owned()),
     ]
 }
 
@@ -298,6 +592,8 @@ struct LayerBufs {
     conv_w: Option<wgpu::Buffer>,
     adt: Option<wgpu::Buffer>,
     gdp_norm: Option<wgpu::Buffer>,
+    /// Indexer LayerNorm weights / biases: `[q_w, q_b, k_w, k_b]`.
+    idx_norms: Option<[wgpu::Buffer; 4]>,
 }
 
 /// Recurrent-state geometry of a Gated DeltaProduct layer.
@@ -310,6 +606,8 @@ struct GdpDims {
 struct GpuSeq {
     k: Vec<Option<wgpu::Buffer>>,
     v: Vec<Option<wgpu::Buffer>>,
+    /// Indexer keys `[cap][idx_dim]` of the attention layers.
+    ik: Vec<Option<wgpu::Buffer>>,
     conv: Vec<Option<wgpu::Buffer>>,
     s: Vec<Option<wgpu::Buffer>>,
     ck_s: Vec<Option<wgpu::Buffer>>,
@@ -347,6 +645,13 @@ struct Scratch {
     kn: wgpu::Buffer,
     vn: wgpu::Buffer,
     ao: wgpu::Buffer,
+    // indexer
+    iq_in: wgpu::Buffer,
+    ik_ln: wgpu::Buffer,
+    iq: wgpu::Buffer,
+    iw: wgpu::Buffer,
+    ik_new: wgpu::Buffer,
+    sel: wgpu::Buffer,
     // Gated DeltaProduct
     dp_v: wgpu::Buffer,
     dp_k: wgpu::Buffer,
@@ -416,6 +721,12 @@ impl Scratch {
             kn: b("nemo_kn", m * d.head_dim),
             vn: b("nemo_vn", m * d.head_dim),
             ao: b("nemo_ao", m * d.n_q * d.head_dim),
+            iq_in: b("nemo_iq_in", m * h),
+            ik_ln: b("nemo_ik_ln", m * d.idx_dim),
+            iq: b("nemo_iq", m * d.idx_heads * d.idx_dim),
+            iw: b("nemo_iw", m * d.idx_heads),
+            ik_new: b("nemo_ik_new", m * d.idx_dim),
+            sel: b("nemo_sel", m * d.idx_top_k),
             dp_v: b("nemo_dp_v", m * dm.dp_v),
             dp_k: b("nemo_dp_k", m * dm.dp_k),
             dp_q: b("nemo_dp_q", m * dm.dp_q),
@@ -488,6 +799,9 @@ pub(crate) struct NemoGpuDecoder {
     chunk_cap: usize,
     logit_cap: usize,
     use_fused_gdp: bool,
+    /// Indexer score scratch `[tokens][stride]` and its stride (grown on demand for long contexts).
+    scores: wgpu::Buffer,
+    score_stride: usize,
     sampler: Option<GpuSampler>,
     sample_req: Option<SampleReq>,
     sample_out: Option<SampleCandidates>,
@@ -553,7 +867,21 @@ impl NemoGpuDecoder {
                     dm.dn_gram = dm.dn_gram.max(g.nk * 16);
                     gdp_dims.push(Some(GdpDims { conv_floats: (g.d_conv - 1) * cd, state_floats: g.nv * g.dk * g.dv }));
                 }
-                NemoMixDesc::Attn { wq, wk, wv, wo } => {
+                NemoMixDesc::Attn { wq, wk, wv, wo, idx } => {
+                    let idx_ok = match idx {
+                        Some(i) => {
+                            [&i.q_b, &i.attn_k, &i.proj].iter().all(|w| check_w(w, true))
+                                && i.q_b.n_out == desc.idx_heads * desc.idx_dim
+                                && i.attn_k.n_out == desc.idx_dim
+                                && i.proj.n_out == desc.idx_heads
+                                && desc.idx_heads * desc.idx_dim <= 4096
+                        }
+                        None => desc.idx_top_k == 0,
+                    };
+                    if !idx_ok {
+                        reject(&format!("layer {il}: missing or unsupported lightning indexer"));
+                        return None;
+                    }
                     if !([wq, wk, wv, wo].iter().all(|w| check_w(w, true)))
                         || wq.n_out != desc.n_q * hd
                         || wk.n_out != hd
@@ -668,6 +996,15 @@ impl NemoGpuDecoder {
                     conv_w: gdp.map(|g| fb("nemo_conv_w", &g.conv_w)),
                     adt: gdp.map(|g| fb("nemo_adt", &g.adt)),
                     gdp_norm: gdp.map(|g| fb("nemo_gdp_norm", &g.norm_w)),
+                    idx_norms: match &l.mix {
+                        NemoMixDesc::Attn { idx: Some(i), .. } => Some([
+                            fb("nemo_idx_qw", &i.q_norm_w),
+                            fb("nemo_idx_qb", &i.q_norm_b),
+                            fb("nemo_idx_kw", &i.k_norm_w),
+                            fb("nemo_idx_kb", &i.k_norm_b),
+                        ]),
+                        _ => None,
+                    },
                 }
             })
             .collect();
@@ -703,6 +1040,8 @@ impl NemoGpuDecoder {
             chunk_cap,
             logit_cap,
             use_fused_gdp: std::env::var_os("TLLM_WGPU_NO_GDP_FUSE").is_none(),
+            scores: scratch_buf(device, "nemo_scores", 4),
+            score_stride: 0,
             sampler: GpuSampler::supports(vocab, accel.max_single_buf).then(|| GpuSampler::new(device, vocab)),
             sample_req: None,
             sample_out: None,
@@ -807,9 +1146,11 @@ impl NemoGpuDecoder {
         let device = &accel.device;
         let gdp = &self.gdp_dims;
         let hd = self.desc.head_dim;
+        let idx_dim = if self.desc.idx_top_k > 0 { self.desc.idx_dim } else { 0 };
         let entry = self.seqs.entry(seq).or_insert_with(|| GpuSeq {
             k: vec![None; gdp.len()],
             v: vec![None; gdp.len()],
+            ik: vec![None; gdp.len()],
             conv: gdp.iter().map(|d| d.map(|d| scratch_buf(device, "nemo_conv", d.conv_floats))).collect(),
             s: gdp.iter().map(|d| d.map(|d| scratch_buf(device, "nemo_state", d.state_floats))).collect(),
             ck_s: vec![],
@@ -849,6 +1190,14 @@ impl NemoGpuDecoder {
                         copied = true;
                     }
                 }
+            }
+            if idx_dim > 0 {
+                let ni = mkbuf(new_cap * idx_dim);
+                if let (true, Some(old)) = (entry.len > 0, &entry.ik[il]) {
+                    enc.copy_buffer_to_buffer(old, 0, &ni, 0, (entry.len * idx_dim * 4) as u64);
+                    copied = true;
+                }
+                entry.ik[il] = Some(ni);
             }
             entry.k[il] = Some(nk);
             entry.v[il] = Some(nv);
@@ -906,6 +1255,13 @@ impl NemoGpuDecoder {
         let mut off = 0usize;
         while off < tokens.len() {
             let cap = if per_token { self.logit_cap } else { self.chunk_cap };
+            // The indexer score scratch is `n * (start + n)` floats: shrink chunks on long contexts.
+            let score_budget = (accel.max_single_buf as usize / 4).clamp(1, 1 << 26);
+            let cap = if self.desc.idx_top_k > 0 {
+                cap.min((score_budget / (start_pos + off + cap).max(1)).max(1))
+            } else {
+                cap
+            };
             let n = (tokens.len() - off).min(cap);
             let is_last = off + n == tokens.len();
             let mut ov: Vec<(usize, std::sync::Arc<Vec<f32>>)> = Vec::new();
