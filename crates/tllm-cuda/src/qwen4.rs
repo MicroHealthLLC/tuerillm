@@ -19,15 +19,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{
+    sys, CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
+};
 use cudarc::nvrtc::Ptx;
-use tllm_core::engine::{Backend, BackendInfo, ForwardItem, StepLogits};
+use tllm_core::device_sample::{DeviceSampling, SampleCandidates};
+use tllm_core::engine::{Backend, BackendInfo, ForwardItem, StepLogits, StepOutput};
 use tllm_core::gpu::ComputeCap;
 use tllm_core::kv::SeqId;
 use tllm_core::ops;
 use tllm_gguf::{GgmlType, Gguf, Value};
 
-use crate::ptx::{Kernels, KERNELS_PTX};
+use crate::ptx::{parse_sample_row, Kernels, KERNELS_PTX, SAMPLE_OUT_STRIDE};
 use crate::quant::{load_f32_vec, IsqMode, QuantWeight};
 
 // ---------------------------------------------------------------------------------------------
@@ -150,6 +153,13 @@ impl Q4Config {
         }
         ensure!(cfg.head_dim == 256 && cfg.idx_dim == 128 && cfg.gdn_dim == 128, "unsupported Qwen4 head dims");
         ensure!(cfg.hc <= 8 && cfg.top_k <= 16 && cfg.n_experts <= 256, "unsupported Qwen4 routing dims");
+        ensure!(
+            cfg.top_k.is_multiple_of(2)
+                && cfg.n_ff_exp.is_multiple_of(32)
+                && cfg.hidden.is_multiple_of(256)
+                && cfg.n_experts.is_multiple_of(4),
+            "unsupported Qwen4 MoE dims"
+        );
         ensure!(cfg.gdn_v_heads.is_multiple_of(cfg.gdn_k_heads), "value heads must be a multiple of key heads");
         ensure!(
             cfg.idx_budget.is_multiple_of(cfg.idx_ratio),
@@ -187,6 +197,7 @@ struct Q4Kernels {
     hc_act: CudaFunction,
     hc_mix: CudaFunction,
     hc_combine: CudaFunction,
+    hc_combine2: CudaFunction,
     embed_rep: CudaFunction,
     ple_pre: CudaFunction,
     ple_conv: CudaFunction,
@@ -194,13 +205,13 @@ struct Q4Kernels {
     gdn_conv: CudaFunction,
     gdn_conv_state: CudaFunction,
     gdn_scan: CudaFunction,
-    gdn_norm: CudaFunction,
     route: CudaFunction,
-    moe_up: CudaFunction,
-    moe_down: CudaFunction,
-    shared_add: CudaFunction,
+    router: CudaFunction,
+    moe_upq: CudaFunction,
+    moe_down_q: CudaFunction,
+    sh_gu: CudaFunction,
+    gemv_q8: CudaFunction,
     silu_mul: CudaFunction,
-    rowdot: CudaFunction,
     attn_prep: CudaFunction,
     attn: CudaFunction,
     idx_q: CudaFunction,
@@ -229,20 +240,21 @@ impl Q4Kernels {
             hc_act: f("q4_hc_act_f32")?,
             hc_mix: f("q4_hc_mix_f32")?,
             hc_combine: f("q4_hc_combine_f32")?,
+            hc_combine2: f("q4_hc_combine2_f32")?,
             embed_rep: f("q4_embed_rep_f32")?,
             ple_pre: f("q4_ple_pre_f32")?,
             ple_conv: f("q4_ple_conv_f32")?,
             ple_hist: f("q4_ple_hist_f32")?,
             gdn_conv: f("q4_gdn_conv_f32")?,
             gdn_conv_state: f("q4_gdn_conv_state_f32")?,
-            gdn_scan: f("q4_gdn_scan_f32")?,
-            gdn_norm: f("q4_gdn_norm_f32")?,
+            gdn_scan: f("q4_gdn_scan2_f32")?,
             route: f("q4_route_f32")?,
-            moe_up: f("q4_moe_up_f32")?,
-            moe_down: f("q4_moe_down_f32")?,
-            shared_add: f("q4_shared_add_f32")?,
+            router: f("q4_router_f32")?,
+            moe_upq: f("q4_moe_upq_f32")?,
+            moe_down_q: f("q4_moe_down_q_f32")?,
+            sh_gu: f("q4_sh_gu_f32")?,
+            gemv_q8: f("q4_gemv_q8_0_f32")?,
             silu_mul: f("q4_silu_mul_f32")?,
-            rowdot: f("q4_rowdot_f32")?,
             attn_prep: f("q4_attn_prep_f32")?,
             attn: f("q4_attn_f32")?,
             idx_q: f("q4_idx_q_f32")?,
@@ -481,7 +493,6 @@ struct Scratch {
     blk: CudaSlice<f32>,
     big: CudaSlice<f32>,
     conv_out: CudaSlice<f32>,
-    y: CudaSlice<f32>,
     yn: CudaSlice<f32>,
     ba: CudaSlice<f32>,
     qfull: CudaSlice<f32>,
@@ -512,13 +523,32 @@ struct Scratch {
     sel: CudaSlice<i32>,
     score: CudaSlice<f32>,
     score_cap: usize,
+    /// chunk start position (device copy, read by the position-dependent kernels)
+    dpos: CudaSlice<u32>,
+    emb_in: CudaSlice<f32>,
+    arg_out: CudaSlice<u32>,
+    samp_out: CudaSlice<f32>,
+    samp_inv_t: CudaSlice<f32>,
+    samp_seed: CudaSlice<u64>,
+    // `ActQ8` int8 activations (40 bytes per 32 floats) feeding the dp4a GEMVs
+    a_xn: CudaSlice<u8>,
+    a_mixed: CudaSlice<u8>,
+    a_lo: CudaSlice<u8>,
+    a_v: CudaSlice<u8>,
+    a_shm: CudaSlice<u8>,
+    a_mid: CudaSlice<u8>,
+    /// router last-block counters (one per row, zero between launches)
+    counter: CudaSlice<u32>,
 }
 
 const SEL_ROWS: usize = 32;
 
 impl Scratch {
-    fn new(s: &Arc<CudaStream>, cfg: &Q4Config, rows: usize) -> Result<Self> {
+    fn new(s: &Arc<CudaStream>, cfg: &Q4Config, rows: usize, max_context: usize) -> Result<Self> {
+        // pooled-group capacity of the indexer score rows
+        let ng_cap = max_context.max(cfg.idx_budget) / cfg.idx_ratio + 2;
         let f = |n: usize| -> Result<CudaSlice<f32>> { Ok(s.alloc_zeros::<f32>(n.max(1))?) };
+        let act = |n: usize| -> Result<CudaSlice<u8>> { Ok(s.alloc_zeros::<u8>((n / 32).max(1) * 40)?) };
         let (d, hcd) = (cfg.hidden, cfg.hc_dim());
         let kv = cfg.kv_row();
         Ok(Self {
@@ -532,7 +562,6 @@ impl Scratch {
             blk: f(rows * d)?,
             big: f(rows * (cfg.conv_dim() + cfg.value_dim()))?,
             conv_out: f(rows * cfg.conv_dim())?,
-            y: f(rows * cfg.value_dim())?,
             yn: f(rows * cfg.value_dim())?,
             ba: f(rows * 2 * cfg.gdn_v_heads)?,
             qfull: f(rows * cfg.n_heads * 2 * cfg.head_dim)?,
@@ -561,8 +590,21 @@ impl Scratch {
             head_res: f(hcd)?,
             logits: f(cfg.vocab)?,
             sel: s.alloc_zeros::<i32>(SEL_ROWS * cfg.n_sel())?,
-            score: f(1)?,
-            score_cap: 1,
+            score: f(SEL_ROWS * ng_cap)?,
+            score_cap: SEL_ROWS * ng_cap,
+            dpos: s.alloc_zeros::<u32>(1)?,
+            emb_in: f(rows * d)?,
+            arg_out: s.alloc_zeros::<u32>(1)?,
+            samp_out: f(SAMPLE_OUT_STRIDE)?,
+            samp_inv_t: f(1)?,
+            samp_seed: s.alloc_zeros::<u64>(1)?,
+            a_xn: act(rows * hcd)?,
+            a_mixed: act(rows * d)?,
+            a_lo: act(rows * cfg.hc_lr)?,
+            a_v: act(rows * cfg.value_dim().max(cfg.n_heads * cfg.head_dim))?,
+            a_shm: act(rows * cfg.n_ff_shared)?,
+            a_mid: act(rows * cfg.top_k * cfg.n_ff_exp)?,
+            counter: s.alloc_zeros::<u32>(rows.max(1))?,
         })
     }
 }
@@ -587,6 +629,8 @@ pub struct Qwen4Backend {
     #[allow(dead_code)]
     ctx: Arc<CudaContext>,
     s: Arc<CudaStream>,
+    /// second stream (forked inside decode graphs: shared expert ‖ routed experts)
+    s2: Arc<CudaStream>,
     k: Kernels,
     qk: Q4Kernels,
     layers: Vec<Layer>,
@@ -598,6 +642,55 @@ pub struct Qwen4Backend {
     max_context: usize,
     max_rows: usize,
     trace: std::cell::Cell<bool>,
+    prof: Option<std::cell::RefCell<Prof>>,
+    /// `TLLM_Q4_GPROF=1`: GPU-time profile of the decode graph (events recorded inside the captured graph)
+    gprof: Option<std::cell::RefCell<GProf>>,
+    /// decode CUDA graphs keyed by `(seq, kv capacity, sparse attention regime)`
+    graphs: std::cell::RefCell<HashMap<(SeqId, usize, bool), SendGraph>>,
+    capturing: std::cell::Cell<bool>,
+    graphs_broken: std::cell::Cell<bool>,
+    skip: Vec<String>,
+}
+
+struct SendGraph(CudaGraph);
+// SAFETY: a graph exec is only launched from the one thread that owns the backend at a time.
+unsafe impl Send for SendGraph {}
+
+/// Stage-segmented decode graphs: every `mark` ends one captured graph; replaying the segments back to back with
+/// events in between gives the GPU time of each stage (events inside a graph do not time).
+#[derive(Default)]
+struct GProf {
+    segs: Vec<(&'static str, SendGraph)>,
+    key: Option<(SeqId, usize)>,
+    acc: Vec<(&'static str, f64)>,
+    replays: u32,
+}
+
+/// `TLLM_Q4_PROF=1`: sync-after-every-stage wall-clock profile of the single-token decode step.
+#[derive(Default)]
+struct Prof {
+    last: Option<std::time::Instant>,
+    acc: Vec<(&'static str, f64, u32)>,
+}
+
+/// Touch every page of the two host-side tables (the 160M-row n-gram table and `token_embd`) on a background thread, so
+/// the per-token random row gathers hit the page cache instead of the disk. Disable with `TLLM_Q4_NO_PREFAULT=1`.
+fn prefault_host_tables(g: &Arc<Gguf>) {
+    if std::env::var_os("TLLM_Q4_NO_PREFAULT").is_some() {
+        return;
+    }
+    let g = g.clone();
+    std::thread::spawn(move || {
+        let mut sink = 0u8;
+        for name in ["token_embd.weight", "per_layer_token_embd.weight"] {
+            let Ok(t) = g.tensor(name) else { continue };
+            let Ok(raw) = g.tensor_bytes(t) else { continue };
+            for i in (0..raw.len()).step_by(4096) {
+                sink = sink.wrapping_add(raw[i]);
+            }
+        }
+        std::hint::black_box(sink);
+    });
 }
 
 fn bf16_row(src: &[u8], out: &mut [f32]) {
@@ -631,10 +724,12 @@ impl Qwen4Backend {
             Ok(ns) => ns,
             Err(_) => ctx.default_stream(),
         };
+        let s2 = ctx.new_stream()?;
         let mut k = Kernels::load(&ctx)?;
         k.set_stream(s.clone());
         let qk = Q4Kernels::load(&s)?;
-        let g = Gguf::open(path.as_ref())?;
+        let g = Arc::new(Gguf::open(path.as_ref())?);
+        prefault_host_tables(&g);
         ensure!(
             g.has_tensor("per_layer_token_embd.weight") || cfg.ple_layer.is_none(),
             "n-gram table (file 2 of 2) missing"
@@ -654,22 +749,29 @@ impl Qwen4Backend {
         };
         let lm_head = load_w(&g, &s, "output.weight")?;
         let max_rows = opts.max_rows.clamp(1, 2048);
-        let sc = Scratch::new(&s, &cfg, max_rows)?;
+        let sc = Scratch::new(&s, &cfg, max_rows, opts.max_context)?;
         Ok(Self {
             cfg,
             ctx,
             s,
+            s2,
             k,
             qk,
             layers,
             head,
             lm_head,
-            gguf: Arc::new(g),
+            gguf: g,
             seqs: HashMap::new(),
             sc: std::cell::RefCell::new(Some(sc)),
             max_context: opts.max_context,
             max_rows,
             trace: std::cell::Cell::new(false),
+            prof: std::env::var("TLLM_Q4_PROF").is_ok().then(Default::default),
+            gprof: std::env::var("TLLM_Q4_GPROF").is_ok().then(Default::default),
+            graphs: Default::default(),
+            capturing: std::cell::Cell::new(false),
+            graphs_broken: std::cell::Cell::new(false),
+            skip: std::env::var("TLLM_Q4_SKIP").map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default(),
         })
     }
 
@@ -826,7 +928,7 @@ impl Qwen4Backend {
 
     /// Debug aid (`TLLM_Q4_TRACE=<layer>`): print the sum of the first `n` floats of `buf`.
     fn dbg(&self, label: &str, buf: &CudaSlice<f32>, n: usize) {
-        if !self.trace.get() {
+        if !self.trace.get() || self.capturing.get() {
             return;
         }
         let _ = self.s.synchronize();
@@ -837,6 +939,131 @@ impl Qwen4Backend {
         }
     }
 
+    /// Ablation profile (`TLLM_Q4_SKIP=gdn,moe,...`): stages named there are not launched (garbage output, but the
+    /// decode time without them is the time they cost).
+    fn skip(&self, stage: &str) -> bool {
+        self.skip.iter().any(|s| s == stage)
+    }
+
+    /// Quantize `n` floats of `x` into `ActQ8` blocks (the int8 operand of the dp4a GEMVs).
+    fn quant(&self, a: &mut CudaSlice<u8>, x: &CudaSlice<f32>, n: usize) -> Result<()> {
+        self.k.quantize_act_q8(a, x, (n / 32) as u32)
+    }
+
+    /// `y = W x`; at `m == 1` the pre-quantized `act` of `x` feeds the dp4a GEMV paths.
+    fn mm(
+        &self,
+        w: &QuantWeight,
+        y: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        act: &CudaSlice<u8>,
+        m: usize,
+    ) -> Result<()> {
+        let a = if m == 1 && w.n_in.is_multiple_of(32) { Some(act) } else { None };
+        w.matmul(&self.k, y, x, a, m as u32)
+    }
+
+    /// Profile mark: attribute the time since the previous mark to `label` (only with `TLLM_Q4_PROF`).
+    fn mark(&self, label: &'static str) {
+        if let Some(g) = self.gprof.as_ref() {
+            if self.capturing.get() {
+                if let Ok(Some(gr)) = self.s.end_capture(sys::CUgraphInstantiate_flags(0)) {
+                    g.borrow_mut().segs.push((label, SendGraph(gr)));
+                }
+                let _ = self.s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED);
+            }
+            return;
+        }
+        let Some(p) = self.prof.as_ref() else { return };
+        let _ = self.s.synchronize();
+        let now = std::time::Instant::now();
+        let mut p = p.borrow_mut();
+        if let Some(l) = p.last {
+            let dt = now.duration_since(l).as_secs_f64() * 1e3;
+            match p.acc.iter_mut().find(|e| e.0 == label) {
+                Some(e) => {
+                    e.1 += dt;
+                    e.2 += 1;
+                }
+                None => p.acc.push((label, dt, 1)),
+            }
+        }
+        p.last = Some(std::time::Instant::now());
+    }
+
+    /// `TLLM_Q4_GPROF`: capture (once per sequence / capacity) the stage-segmented decode graphs, then replay them
+    /// back to back with events in between.
+    fn gprof_step(&self, sc: &mut Scratch, seq: SeqId, st: &mut SeqState, start_pos: usize) -> Result<()> {
+        let Some(g) = self.gprof.as_ref() else { return Ok(()) };
+        let key = (seq, st.cap);
+        if g.borrow().key != Some(key) {
+            g.borrow_mut().segs.clear();
+            self.capturing.set(true);
+            self.s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+            let r = self.device_step(sc, st, start_pos, 1, true);
+            let last = self.s.end_capture(sys::CUgraphInstantiate_flags(0));
+            self.capturing.set(false);
+            r?;
+            if let Some(gr) = last? {
+                g.borrow_mut().segs.push(("tail", SendGraph(gr)));
+            }
+            g.borrow_mut().key = Some(key);
+        }
+        let mut gm = g.borrow_mut();
+        let gm = &mut *gm;
+        let n = gm.segs.len();
+        let flags = Some(sys::CUevent_flags::CU_EVENT_DEFAULT);
+        let evs: Vec<_> = (0..=n).map(|_| self.ctx.new_event(flags)).collect::<Result<_, _>>()?;
+        evs[0].record(&self.s)?;
+        for (i, (_, gr)) in gm.segs.iter().enumerate() {
+            gr.0.launch()?;
+            evs[i + 1].record(&self.s)?;
+        }
+        self.s.synchronize()?;
+        gm.replays += 1;
+        for (i, (label, _)) in gm.segs.iter().enumerate() {
+            let ms = evs[i].elapsed_ms(&evs[i + 1])? as f64;
+            match gm.acc.iter_mut().find(|e| e.0 == *label) {
+                Some(e) => e.1 += ms,
+                None => gm.acc.push((label, ms)),
+            }
+        }
+        Ok(())
+    }
+
+    fn prof_report(&self) {
+        if let Some(g) = self.gprof.as_ref() {
+            let mut g = g.borrow_mut();
+            if g.replays > 0 {
+                let tot: f64 = g.acc.iter().map(|e| e.1).sum::<f64>() / g.replays as f64;
+                eprintln!("GPROF {} replays, {tot:.3} ms/step on the GPU", g.replays);
+                for (l, t) in &g.acc {
+                    eprintln!(
+                        "GPROF {l:>14} {:8.1} us/step  {:4.1}%",
+                        t / g.replays as f64 * 1e3,
+                        t / g.replays as f64 / tot * 100.0
+                    );
+                }
+                g.acc.clear();
+                g.replays = 0;
+            }
+        }
+        if let Some(p) = self.prof.as_ref() {
+            let mut p = p.borrow_mut();
+            let tot: f64 = p.acc.iter().map(|e| e.1).sum();
+            eprintln!("PROF total {tot:.2} ms");
+            for (l, t, n) in &p.acc {
+                eprintln!(
+                    "PROF {l:>14} {t:8.2} ms  {n:5} calls  {:6.1} us/call  {:4.1}%",
+                    t * 1e3 / *n as f64,
+                    t / tot * 100.0
+                );
+            }
+            p.acc.clear();
+            p.last = None;
+        }
+    }
+
     fn hc_mix(&self, sc: &mut Scratch, w: &HcW, m: usize) -> Result<()> {
         let c = &self.cfg;
         let (d, hc) = (c.hidden as u32, c.hc as u32);
@@ -844,34 +1071,57 @@ impl Qwen4Backend {
         let eps = c.eps;
         {
             let mut lb = s.launch_builder(&self.qk.hc_norm);
-            lb.arg(&mut sc.xn).arg(&sc.res).arg(&w.norm).arg(&d).arg(&hc).arg(&eps);
+            lb.arg(&mut sc.xn).arg(&mut sc.a_xn).arg(&sc.res).arg(&w.norm).arg(&d).arg(&hc).arg(&eps);
             // SAFETY: the kernel reads/writes within [m, hc, d] buffers sized for `rows >= m`.
             unsafe { lb.launch(cfg1(((m * c.hc) as u32, 1), 256)) }?;
         }
+        self.mark("k_hc_norm");
         self.dbg("hc_norm", &sc.xn, m * c.hc_dim());
-        w.down.matmul(&self.k, &mut sc.lo_inj, &sc.xn, None, m as u32)?;
+        self.mm(&w.down, &mut sc.lo_inj, &sc.xn, &sc.a_xn, m)?;
+        self.mark("k_hc_down");
         {
             let lo_dim = c.hc_lr as u32;
             let hc_arg = if w.inject { hc } else { 0 };
             let stride = w.down.n_out as u32;
             let inv_hc = 1.0 / c.hc as f32;
             let mut lb = s.launch_builder(&self.qk.hc_act);
-            lb.arg(&mut sc.lo).arg(&mut sc.injw).arg(&sc.lo_inj).arg(&lo_dim).arg(&hc_arg).arg(&stride).arg(&inv_hc);
+            lb.arg(&mut sc.lo)
+                .arg(&mut sc.a_lo)
+                .arg(&mut sc.injw)
+                .arg(&sc.lo_inj)
+                .arg(&lo_dim)
+                .arg(&hc_arg)
+                .arg(&stride)
+                .arg(&inv_hc);
             // SAFETY: as above.
             unsafe { lb.launch(cfg1((m as u32, 1), 256)) }?;
         }
-        w.up.matmul(&self.k, &mut sc.gate, &sc.lo, None, m as u32)?;
+        self.mark("k_hc_act");
+        self.mm(&w.up, &mut sc.gate, &sc.lo, &sc.a_lo, m)?;
+        self.mark("k_hc_up");
         self.dbg("hc_gate", &sc.gate, m * c.hc_dim());
         {
             let mut lb = s.launch_builder(&self.qk.hc_mix);
-            lb.arg(&mut sc.mixed).arg(&sc.xn).arg(&sc.gate).arg(&d).arg(&hc);
+            lb.arg(&mut sc.mixed).arg(&mut sc.a_mixed).arg(&sc.xn).arg(&sc.gate).arg(&d).arg(&hc);
             // SAFETY: as above.
             unsafe { lb.launch(cfg1(((c.hidden as u32).div_ceil(256), m as u32), 256)) }?;
         }
+        self.mark("k_hc_mix");
         self.dbg("hc_mixed", &sc.mixed, m * c.hidden);
         if w.inject {
             self.dbg("hc_inject_w", &sc.injw, m * c.hc);
         }
+        Ok(())
+    }
+
+    /// FFN-branch combine: the routed output plus the gated shared expert, scattered into the hc streams.
+    fn hc_combine_ffn(&self, sc: &mut Scratch, m: usize) -> Result<()> {
+        let c = &self.cfg;
+        let (d, hc) = (c.hidden as u32, c.hc as u32);
+        let mut lb = self.s.launch_builder(&self.qk.hc_combine2);
+        lb.arg(&mut sc.res).arg(&sc.blk).arg(&sc.shout).arg(&sc.sgl).arg(&sc.injw).arg(&d).arg(&hc);
+        // SAFETY: buffers sized for `rows >= m`.
+        unsafe { lb.launch(cfg1(((c.hidden as u32).div_ceil(256), m as u32), 256)) }?;
         Ok(())
     }
 
@@ -885,13 +1135,8 @@ impl Qwen4Backend {
         Ok(())
     }
 
-    fn run_ple(&self, sc: &mut Scratch, w: &PleW, st: &mut SeqState, emb: &[f32], m: usize) -> Result<()> {
+    fn run_ple(&self, sc: &mut Scratch, w: &PleW, st: &mut SeqState, m: usize) -> Result<()> {
         let c = &self.cfg;
-        let n = emb.len();
-        {
-            let mut v = sc.ple_emb.slice_mut(0..n);
-            self.s.memcpy_htod(emb, &mut v)?;
-        }
         w.key.matmul(&self.k, &mut sc.ple_key, &sc.ple_emb, None, m as u32)?;
         w.value.matmul(&self.k, &mut sc.ple_val, &sc.ple_emb, None, m as u32)?;
         let (d, hc, eps) = (c.hidden as u32, c.hc as u32, c.eps);
@@ -932,44 +1177,50 @@ impl Qwen4Backend {
         let c = &self.cfg;
         let (cd, vd) = (c.conv_dim() as u32, c.value_dim());
         let stride = (c.conv_dim() + vd) as u32;
-        w.qkvz.matmul(&self.k, &mut sc.big, &sc.mixed, None, m as u32)?;
-        w.ba.matmul(&self.k, &mut sc.ba, &sc.mixed, None, m as u32)?;
+        self.mm(&w.qkvz, &mut sc.big, &sc.mixed, &sc.a_mixed, m)?;
+        self.mm(&w.ba, &mut sc.ba, &sc.mixed, &sc.a_mixed, m)?;
+        self.mark("gdn_proj");
         self.dbg("qkvz", &sc.big, m * stride as usize);
         self.dbg("ba", &sc.ba, m * 2 * c.gdn_v_heads);
         let kk = c.conv_k as u32;
         {
             let mut lb = self.s.launch_builder(&self.qk.gdn_conv);
-            lb.arg(&mut sc.conv_out).arg(&sc.big).arg(&w.conv).arg(&gs.conv).arg(&cd).arg(&kk).arg(&stride);
+            let upd = u32::from(m == 1);
+            lb.arg(&mut sc.conv_out)
+                .arg(&sc.big)
+                .arg(&w.conv)
+                .arg(&mut gs.conv)
+                .arg(&cd)
+                .arg(&kk)
+                .arg(&stride)
+                .arg(&upd);
             // SAFETY: buffers sized for `rows >= m`.
             unsafe { lb.launch(cfg1((cd.div_ceil(128), m as u32), 128)) }?;
         }
-        {
+        if m > 1 {
+            // (a single-row step shifts the history inside the conv kernel)
             let rows = m as u32;
             let mut lb = self.s.launch_builder(&self.qk.gdn_conv_state);
             lb.arg(&mut gs.conv).arg(&sc.big).arg(&rows).arg(&cd).arg(&kk).arg(&stride);
             // SAFETY: as above.
             unsafe { lb.launch(cfg1((cd.div_ceil(128), 1), 128)) }?;
         }
+        self.mark("k_gdn_conv");
         {
             let (rows, nk, nv) = (m as u32, c.gdn_k_heads as u32, c.gdn_v_heads as u32);
-            let (qs, bs) = (cd, (2 * c.gdn_v_heads) as u32);
+            let (qs, bs, zs, zo, eps) = (cd, (2 * c.gdn_v_heads) as u32, stride, cd, c.eps);
             let mut lb = self.s.launch_builder(&self.qk.gdn_scan);
-            lb.arg(&mut sc.y).arg(&sc.conv_out).arg(&sc.ba).arg(&w.a_neg).arg(&w.dt).arg(&mut gs.s);
-            lb.arg(&rows).arg(&nk).arg(&nv).arg(&qs).arg(&bs);
-            // SAFETY: as above.
-            unsafe { lb.launch(cfg1((nv, 4), 32)) }?;
+            lb.arg(&mut sc.yn).arg(&mut sc.a_v).arg(&sc.conv_out).arg(&sc.ba).arg(&w.a_neg).arg(&w.dt);
+            lb.arg(&mut gs.s).arg(&sc.big).arg(&w.norm);
+            lb.arg(&rows).arg(&nk).arg(&nv).arg(&qs).arg(&bs).arg(&zs).arg(&zo).arg(&eps);
+            // SAFETY: as above; one block (16 warps) per value head.
+            unsafe { lb.launch(cfg1((nv, 1), 512)) }?;
         }
+        self.mark("k_gdn_scan");
         self.dbg("conv_silu", &sc.conv_out, m * cd as usize);
-        self.dbg("gdn_y", &sc.y, m * vd);
-        {
-            let (heads, zs, zo, eps) = (c.gdn_v_heads as u32, stride, cd, c.eps);
-            let mut lb = self.s.launch_builder(&self.qk.gdn_norm);
-            lb.arg(&mut sc.yn).arg(&sc.y).arg(&sc.big).arg(&w.norm).arg(&heads).arg(&zs).arg(&zo).arg(&eps);
-            // SAFETY: as above.
-            unsafe { lb.launch(cfg1(((m * c.gdn_v_heads) as u32, 1), 128)) }?;
-        }
         self.dbg("gdn_norm", &sc.yn, m * vd);
-        w.out.matmul(&self.k, &mut sc.blk, &sc.yn, None, m as u32)?;
+        self.mm(&w.out, &mut sc.blk, &sc.yn, &sc.a_v, m)?;
+        self.mark("gdn_out");
         self.dbg("linear_attn_out", &sc.blk, m * c.hidden);
         Ok(())
     }
@@ -978,53 +1229,48 @@ impl Qwen4Backend {
     fn run_attn(&self, sc: &mut Scratch, w: &AttnW, kv: &mut KvLayer, pos0: usize, m: usize) -> Result<()> {
         let c = &self.cfg;
         let rot = c.rot;
-        w.q.matmul(&self.k, &mut sc.qfull, &sc.mixed, None, m as u32)?;
-        w.k.matmul(&self.k, &mut sc.kproj, &sc.mixed, None, m as u32)?;
-        w.v.matmul(&self.k, &mut sc.vproj, &sc.mixed, None, m as u32)?;
-        let cs = rope_table(pos0, m, 1, rot, c.rope_theta);
-        self.s.memcpy_htod(&cs, &mut sc.cs.slice_mut(0..cs.len()))?;
-        let (p0, nh, nkv, hd, rotu, eps) =
-            (pos0 as u32, c.n_heads as u32, c.n_kv as u32, c.head_dim as u32, rot as u32, c.eps);
+        self.mm(&w.q, &mut sc.qfull, &sc.mixed, &sc.a_mixed, m)?;
+        self.mm(&w.k, &mut sc.kproj, &sc.mixed, &sc.a_mixed, m)?;
+        self.mm(&w.v, &mut sc.vproj, &sc.mixed, &sc.a_mixed, m)?;
+        let (nh, nkv, hd, rotu, eps) = (c.n_heads as u32, c.n_kv as u32, c.head_dim as u32, rot as u32, c.eps);
         {
             let mut lb = self.s.launch_builder(&self.qk.attn_prep);
             lb.arg(&mut sc.qout).arg(&mut kv.k).arg(&mut kv.v).arg(&sc.qfull).arg(&sc.kproj).arg(&sc.vproj);
-            lb.arg(&w.q_norm).arg(&w.k_norm).arg(&sc.cs).arg(&p0).arg(&nh).arg(&nkv).arg(&hd).arg(&rotu).arg(&eps);
+            lb.arg(&w.q_norm).arg(&w.k_norm).arg(&sc.cs).arg(&sc.dpos).arg(&nh).arg(&nkv).arg(&hd).arg(&rotu).arg(&eps);
             // SAFETY: the KV cache holds `pos0 + m` tokens (ensure_cap), scratch is sized for `rows >= m`.
             unsafe { lb.launch(cfg1((m as u32, nh + 2 * nkv), 256)) }?;
         }
         // indexer: raw keys, pooled keys of the groups completed by this chunk, queries
         let ratio = c.idx_ratio;
-        w.ik.matmul(&self.k, &mut sc.kraw, &sc.mixed, None, m as u32)?;
+        self.mm(&w.ik, &mut sc.kraw, &sc.mixed, &sc.a_mixed, m)?;
         {
             let mut lb = self.s.launch_builder(&self.qk.idx_store);
-            lb.arg(&mut kv.raw).arg(&sc.kraw).arg(&p0);
+            lb.arg(&mut kv.raw).arg(&sc.kraw).arg(&sc.dpos);
             // SAFETY: as above.
             unsafe { lb.launch(cfg1((m as u32, 1), 128)) }?;
         }
-        let g_before = pos0 / ratio;
-        let g_after = (pos0 + m) / ratio;
-        if g_after > g_before {
-            let ng = g_after - g_before;
-            let pt = rope_table(g_before * ratio, ng, ratio, rot, c.rope_theta);
-            self.s.memcpy_htod(&pt, &mut sc.cs_pool.slice_mut(0..pt.len()))?;
-            let (g0, ru, rotu) = (g_before as u32, ratio as u32, rot as u32);
+        {
+            // surplus blocks (no group completed at this position) exit in the kernel, so the launch is static
+            let ng_max = m.div_ceil(ratio).max(1) as u32;
+            let (mu, ru) = (m as u32, ratio as u32);
             let mut lb = self.s.launch_builder(&self.qk.idx_pool);
-            lb.arg(&mut kv.pooled).arg(&kv.raw).arg(&w.ik_norm).arg(&sc.cs_pool).arg(&g0).arg(&ru).arg(&rotu).arg(&eps);
+            lb.arg(&mut kv.pooled).arg(&kv.raw).arg(&w.ik_norm).arg(&sc.cs_pool).arg(&sc.dpos).arg(&mu).arg(&ru);
+            lb.arg(&rotu).arg(&eps);
             // SAFETY: as above.
-            unsafe { lb.launch(cfg1((ng as u32, 1), 128)) }?;
+            unsafe { lb.launch(cfg1((ng_max, 1), 128)) }?;
         }
         let sparse = (pos0 + m) / ratio > c.idx_budget / ratio;
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         if !sparse {
             let null = 0u64;
-            let n_sel = 0u32;
+            let (n_sel, row0) = (0u32, 0u32);
             let mut lb = self.s.launch_builder(&self.qk.attn);
             lb.arg(&mut sc.aout).arg(&sc.qout).arg(&sc.qfull).arg(&kv.k).arg(&kv.v).arg(&null).arg(&n_sel);
-            lb.arg(&p0).arg(&nh).arg(&nkv).arg(&scale);
+            lb.arg(&sc.dpos).arg(&row0).arg(&nh).arg(&nkv).arg(&scale);
             // SAFETY: as above.
             unsafe { lb.launch(cfg1((m as u32, nh), 128)) }?;
         } else {
-            w.iq.matmul(&self.k, &mut sc.iq, &sc.mixed, None, m as u32)?;
+            self.mm(&w.iq, &mut sc.iq, &sc.mixed, &sc.a_mixed, m)?;
             {
                 let ih = c.idx_heads as u32;
                 let mut lb = self.s.launch_builder(&self.qk.idx_q);
@@ -1032,21 +1278,24 @@ impl Qwen4Backend {
                 // SAFETY: as above.
                 unsafe { lb.launch(cfg1((m as u32, ih), 128)) }?;
             }
-            let ng_max = (pos0 + m) / ratio + 1;
-            if sc.score_cap < SEL_ROWS * ng_max {
-                sc.score = self.s.alloc_zeros::<f32>(SEL_ROWS * ng_max)?;
-                sc.score_cap = SEL_ROWS * ng_max;
-            }
+            let ng_max = sc.score_cap / SEL_ROWS;
             let n_sel = c.n_sel() as u32;
             let mut r0 = 0usize;
             while r0 < m {
                 let rn = SEL_ROWS.min(m - r0);
-                let pr = (pos0 + r0) as u32;
+                let row0 = r0 as u32;
                 {
                     let iq_v = sc.iq.slice(r0 * c.idx_heads * c.idx_dim..(r0 + rn) * c.idx_heads * c.idx_dim);
                     let (ih, ru, bud, ngm) = (c.idx_heads as u32, ratio as u32, c.idx_budget as u32, ng_max as u32);
                     let mut lb = self.s.launch_builder(&self.qk.idx_select);
-                    lb.arg(&mut sc.sel).arg(&mut sc.score).arg(&iq_v).arg(&kv.pooled).arg(&pr).arg(&ih).arg(&ru);
+                    lb.arg(&mut sc.sel)
+                        .arg(&mut sc.score)
+                        .arg(&iq_v)
+                        .arg(&kv.pooled)
+                        .arg(&sc.dpos)
+                        .arg(&row0)
+                        .arg(&ih)
+                        .arg(&ru);
                     lb.arg(&bud).arg(&ngm);
                     // SAFETY: `sel` holds SEL_ROWS rows of n_sel entries, `score` SEL_ROWS * ng_max floats.
                     unsafe { lb.launch(cfg1((rn as u32, 1), 256)) }?;
@@ -1057,15 +1306,19 @@ impl Qwen4Backend {
                     let mut o_v = sc.aout.slice_mut(r0 * c.n_heads * c.head_dim..(r0 + rn) * c.n_heads * c.head_dim);
                     let mut lb = self.s.launch_builder(&self.qk.attn);
                     lb.arg(&mut o_v).arg(&q_v).arg(&qf_v).arg(&kv.k).arg(&kv.v).arg(&sc.sel).arg(&n_sel);
-                    lb.arg(&pr).arg(&nh).arg(&nkv).arg(&scale);
+                    lb.arg(&sc.dpos).arg(&row0).arg(&nh).arg(&nkv).arg(&scale);
                     // SAFETY: as above.
                     unsafe { lb.launch(cfg1((rn as u32, nh), 128)) }?;
                 }
                 r0 += rn;
             }
         }
+        self.mark("attn_core");
         self.dbg("attn_gated", &sc.aout, m * c.n_heads * c.head_dim);
-        w.o.matmul(&self.k, &mut sc.blk, &sc.aout, None, m as u32)?;
+        if m == 1 {
+            self.quant(&mut sc.a_v, &sc.aout, c.n_heads * c.head_dim)?;
+        }
+        self.mm(&w.o, &mut sc.blk, &sc.aout, &sc.a_v, m)?;
         self.dbg("attn_output", &sc.blk, m * c.hidden);
         Ok(())
     }
@@ -1074,70 +1327,262 @@ impl Qwen4Backend {
         let c = &self.cfg;
         let (d, nff, nsh) = (c.hidden as u32, c.n_ff_exp as u32, c.n_ff_shared as u32);
         let (ne, tk) = (c.n_experts as u32, c.top_k as u32);
-        w.router.matmul(&self.k, &mut sc.logits_r, &sc.mixed, None, m as u32)?;
-        {
+        // single token: the shared expert runs on a second stream, concurrently with the routed experts
+        let shared_q8 = w.sh_gate.ty == GgmlType::Q8_0
+            && w.sh_up.ty == GgmlType::Q8_0
+            && w.sh_down.ty == GgmlType::Q8_0
+            && nsh.is_multiple_of(32);
+        let fast_shared = m == 1 && shared_q8;
+        let par = fast_shared && self.gprof.is_none() && std::env::var_os("TLLM_Q4_NO_PAR").is_none();
+        let ss = if par { &self.s2 } else { &self.s };
+        if fast_shared {
+            if par {
+                self.s2.join(&self.s)?;
+            }
+            {
+                let mut lb = ss.launch_builder(&self.qk.sh_gu);
+                lb.arg(&mut sc.a_shm).arg(&w.sh_gate.bytes).arg(&w.sh_up.bytes).arg(&sc.a_mixed).arg(&d);
+                // SAFETY: buffers sized for the shared expert; one block per 32 rows.
+                unsafe {
+                    lb.launch(LaunchConfig { grid_dim: (nsh / 32, 1, 1), block_dim: (512, 1, 1), shared_mem_bytes: 0 })
+                }?;
+            }
+            {
+                let mut lb = ss.launch_builder(&self.qk.gemv_q8);
+                lb.arg(&mut sc.shout).arg(&w.sh_down.bytes).arg(&sc.a_shm).arg(&nsh).arg(&d);
+                // SAFETY: as above.
+                unsafe { lb.launch(cfg1((d.div_ceil(4), 1), 128)) }?;
+            }
+        }
+        if m == 1 && w.router.ty == GgmlType::F32 {
+            let mut lb = self.s.launch_builder(&self.qk.router);
+            lb.arg(&mut sc.ids).arg(&mut sc.wts).arg(&mut sc.sgl).arg(&mut sc.logits_r).arg(&mut sc.counter);
+            lb.arg(&sc.mixed).arg(&w.router.bytes).arg(&w.sh_gate_inp).arg(&ne).arg(&tk).arg(&d);
+            // SAFETY: `counter` is zero between launches (the last block resets it).
+            unsafe { lb.launch(cfg1((ne / 4, 1), 128)) }?;
+        } else {
+            w.router.matmul(&self.k, &mut sc.logits_r, &sc.mixed, None, m as u32)?;
             let mut lb = self.s.launch_builder(&self.qk.route);
             lb.arg(&mut sc.ids).arg(&mut sc.wts).arg(&sc.logits_r).arg(&ne).arg(&tk);
+            lb.arg(&mut sc.sgl).arg(&sc.mixed).arg(&w.sh_gate_inp).arg(&d);
             // SAFETY: buffers sized for `rows >= m`.
             unsafe { lb.launch(cfg1((m as u32, 1), 256)) }?;
         }
+        self.mark("k_route");
         {
             let (tyg, tyu) = (w.gate.ty as u32, w.up.ty as u32);
-            let mut lb = self.s.launch_builder(&self.qk.moe_up);
-            lb.arg(&mut sc.mid).arg(&sc.mixed).arg(&sc.ids).arg(&w.gate.ptrs).arg(&w.up.ptrs);
-            lb.arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu);
+            let mut lb = self.s.launch_builder(&self.qk.moe_upq);
+            lb.arg(&mut sc.mid).arg(&mut sc.a_mid).arg(&sc.a_mixed).arg(&sc.mixed).arg(&sc.ids);
+            lb.arg(&w.gate.ptrs).arg(&w.up.ptrs).arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu);
             // SAFETY: as above; expert pointer tables hold `n_experts` valid device pointers.
-            unsafe { lb.launch(cfg1((nff.div_ceil(8), (m * c.top_k) as u32), 256)) }?;
+            unsafe { lb.launch(cfg1((nff / 32, (m * c.top_k) as u32), 512)) }?;
         }
+        self.mark("k_moe_up");
         {
             let ty = w.down.ty as u32;
-            let mut lb = self.s.launch_builder(&self.qk.moe_down);
-            lb.arg(&mut sc.blk).arg(&sc.mid).arg(&sc.ids).arg(&sc.wts).arg(&w.down.ptrs);
+            let mut lb = self.s.launch_builder(&self.qk.moe_down_q);
+            lb.arg(&mut sc.blk).arg(&sc.a_mid).arg(&sc.mid).arg(&sc.ids).arg(&sc.wts).arg(&w.down.ptrs);
             lb.arg(&nff).arg(&d).arg(&tk).arg(&ty);
             // SAFETY: as above.
-            unsafe { lb.launch(cfg1((d.div_ceil(8), m as u32), 256)) }?;
+            unsafe { lb.launch(cfg1((d / 4, m as u32), 256)) }?;
         }
+        self.mark("moe_experts");
         self.dbg("moe_logits", &sc.logits_r, m * c.n_experts);
         self.dbg("moe_mid", &sc.mid, m * c.top_k * c.n_ff_exp);
         self.dbg("moe_out", &sc.blk, m * c.hidden);
-        w.sh_gate.matmul(&self.k, &mut sc.shg, &sc.mixed, None, m as u32)?;
-        w.sh_up.matmul(&self.k, &mut sc.shu, &sc.mixed, None, m as u32)?;
-        {
-            let mut lb = self.s.launch_builder(&self.qk.silu_mul);
-            lb.arg(&mut sc.shm).arg(&sc.shg).arg(&sc.shu).arg(&nsh);
-            // SAFETY: as above.
-            unsafe { lb.launch(cfg1((nsh.div_ceil(256), m as u32), 256)) }?;
+        if !fast_shared {
+            self.mm(&w.sh_gate, &mut sc.shg, &sc.mixed, &sc.a_mixed, m)?;
+            self.mm(&w.sh_up, &mut sc.shu, &sc.mixed, &sc.a_mixed, m)?;
+            {
+                let mut lb = self.s.launch_builder(&self.qk.silu_mul);
+                lb.arg(&mut sc.shm).arg(&sc.shg).arg(&sc.shu).arg(&nsh);
+                // SAFETY: as above.
+                unsafe { lb.launch(cfg1((nsh.div_ceil(256), m as u32), 256)) }?;
+            }
+            if m == 1 {
+                self.quant(&mut sc.a_shm, &sc.shm, c.n_ff_shared)?;
+            }
+            self.mm(&w.sh_down, &mut sc.shout, &sc.shm, &sc.a_shm, m)?;
         }
-        w.sh_down.matmul(&self.k, &mut sc.shout, &sc.shm, None, m as u32)?;
+        if par {
+            self.s.join(&self.s2)?;
+        }
+        self.mark("moe_shared");
         self.dbg("shexp", &sc.shout, m * c.hidden);
         self.dbg("shexp_gate", &sc.sgl, m);
-        {
-            let mut lb = self.s.launch_builder(&self.qk.rowdot);
-            lb.arg(&mut sc.sgl).arg(&sc.mixed).arg(&w.sh_gate_inp).arg(&d);
-            // SAFETY: as above.
-            unsafe { lb.launch(cfg1((m as u32, 1), 256)) }?;
-        }
-        {
-            let mut lb = self.s.launch_builder(&self.qk.shared_add);
-            lb.arg(&mut sc.blk).arg(&sc.shout).arg(&sc.sgl).arg(&d);
-            // SAFETY: as above.
-            unsafe { lb.launch(cfg1((d.div_ceil(256), m as u32), 256)) }?;
-        }
         Ok(())
     }
 
-    /// One chunk of one sequence through all layers; returns the final logits row when `need_logits`.
-    fn run_chunk(
-        &mut self,
-        seq: SeqId,
-        tokens: &[u32],
+    /// Upload everything a step reads from the host: embeddings, PLE rows, rope tables, the chunk start position.
+    /// After this the device step touches no host memory, so a decode step can be replayed as a CUDA graph.
+    fn upload_inputs(&self, sc: &mut Scratch, st: &mut SeqState, tokens: &[u32], start_pos: usize) -> Result<()> {
+        let c = &self.cfg;
+        let m = tokens.len();
+        let emb = self.embed_rows(tokens)?;
+        self.s.memcpy_htod(&emb, &mut sc.emb_in.slice_mut(0..emb.len()))?;
+        if c.ple_layer.is_some() {
+            let ple = self.ple_rows(st, tokens)?;
+            self.s.memcpy_htod(&ple, &mut sc.ple_emb.slice_mut(0..ple.len()))?;
+        }
+        let cs = rope_table(start_pos, m, 1, c.rot, c.rope_theta);
+        self.s.memcpy_htod(&cs, &mut sc.cs.slice_mut(0..cs.len()))?;
+        let ratio = c.idx_ratio;
+        let pt = rope_table(start_pos / ratio * ratio, m.div_ceil(ratio).max(1), ratio, c.rot, c.rope_theta);
+        self.s.memcpy_htod(&pt, &mut sc.cs_pool.slice_mut(0..pt.len()))?;
+        self.s.memcpy_htod(&[start_pos as u32], &mut sc.dpos)?;
+        Ok(())
+    }
+
+    /// Every launch of one chunk (no host reads or allocations: capturable into a CUDA graph for `m == 1`).
+    fn device_step(
+        &self,
+        sc: &mut Scratch,
+        st: &mut SeqState,
         start_pos: usize,
+        m: usize,
         need_logits: bool,
-    ) -> Result<Option<Vec<f32>>> {
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let (d, hc) = (c.hidden as u32, c.hc as u32);
+        self.mark("start");
+        {
+            let mut lb = self.s.launch_builder(&self.qk.embed_rep);
+            lb.arg(&mut sc.res).arg(&sc.emb_in).arg(&d).arg(&hc);
+            // SAFETY: buffers sized for `rows >= m`.
+            unsafe { lb.launch(cfg1(((c.hidden as u32).div_ceil(256), m as u32), 256)) }?;
+        }
+        self.mark("host_embed");
+        let (mut gi, mut ai) = (0usize, 0usize);
+        let trace_layer: Option<usize> =
+            if self.capturing.get() { None } else { std::env::var("TLLM_Q4_TRACE").ok().and_then(|v| v.parse().ok()) };
+        if trace_layer.is_some() {
+            self.trace.set(false);
+            self.dbg("hc_init", &sc.res, 0);
+        }
+        for (il, layer) in self.layers.iter().enumerate() {
+            self.trace.set(trace_layer == Some(il));
+            if self.trace.get() {
+                eprintln!("TRACE layer {il} (m={m}, pos0={start_pos})");
+            }
+            if let Some(pw) = layer.ple.as_ref().filter(|_| !self.skip("ple")) {
+                self.run_ple(sc, pw, st, m)?;
+            }
+            self.mark("ple");
+            if !self.skip("hc") {
+                self.hc_mix(sc, &layer.hc_attn, m)?;
+            }
+            self.mark("hc_mix");
+            match &layer.mixer {
+                Mixer::Gdn(w) => {
+                    if !self.skip("gdn") {
+                        self.run_gdn(sc, w, &mut st.gdn[gi], m)?;
+                    }
+                    gi += 1;
+                }
+                Mixer::Attn(w) => {
+                    if !self.skip("attn") {
+                        self.run_attn(sc, w, &mut st.kv[ai], start_pos, m)?;
+                    }
+                    ai += 1;
+                }
+            }
+            self.mark("mixer");
+            if !self.skip("combine") {
+                self.hc_combine(sc, m)?;
+            }
+            self.mark("hc_combine");
+            if !self.skip("hc") {
+                self.hc_mix(sc, &layer.hc_ffn, m)?;
+            }
+            self.mark("hc_mix");
+            if !self.skip("moe") {
+                self.run_moe(sc, &layer.moe, m)?;
+            }
+            if !self.skip("combine") {
+                self.hc_combine_ffn(sc, m)?;
+            }
+            self.mark("hc_combine");
+            if trace_layer.is_some() {
+                self.s.synchronize()?;
+                let n = m * c.hc_dim();
+                let mut h = vec![0.0f32; n];
+                self.s.memcpy_dtoh(&sc.res.slice(0..n), &mut h)?;
+                let sum: f64 = h.iter().map(|&x| x as f64).sum();
+                tracing::info!("layer {il} l_last sum={sum:.4} first={:?}", &h[..3]);
+                eprintln!("TRACE layer {il} l_last sum={sum:.4} first={:?}", &h[..3]);
+            }
+        }
+        if !need_logits {
+            return Ok(());
+        }
+        // final hyper-connection mixer on the last row, then the LM head
+        let hcd = c.hc_dim();
+        self.s.memcpy_dtod(&sc.res.slice((m - 1) * hcd..m * hcd), &mut sc.head_res.slice_mut(0..hcd))?;
+        std::mem::swap(&mut sc.res, &mut sc.head_res);
+        let r = self.hc_mix(sc, &self.head, 1);
+        std::mem::swap(&mut sc.res, &mut sc.head_res);
+        r?;
+        self.mark("head_mix");
+        self.mm(&self.lm_head, &mut sc.logits, &sc.mixed, &sc.a_mixed, 1)?;
+        self.mark("lm_head");
+        Ok(())
+    }
+
+    /// Replay (capturing first if needed) the decode graph of `seq` at the current KV capacity / attention regime.
+    fn decode_graph(&self, sc: &mut Scratch, seq: SeqId, st: &mut SeqState, start_pos: usize) -> Result<bool> {
+        let c = &self.cfg;
+        let sparse = (start_pos + 1) / c.idx_ratio > c.idx_budget / c.idx_ratio;
+        if self.gprof.is_some() {
+            self.gprof_step(sc, seq, st, start_pos)?;
+            return Ok(true);
+        }
+        let key = (seq, st.cap, sparse);
+        if !self.graphs.borrow().contains_key(&key) {
+            self.capturing.set(true);
+            let begin = self.s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED);
+            let (rec, cap) = match begin {
+                Ok(()) => {
+                    let rec = self.device_step(sc, st, start_pos, 1, true);
+                    (rec, self.s.end_capture(sys::CUgraphInstantiate_flags(0)))
+                }
+                Err(e) => (Err(e.into()), Ok(None)),
+            };
+            self.capturing.set(false);
+            let g = match (rec, cap) {
+                (Ok(()), Ok(Some(g))) => {
+                    g.upload()?;
+                    g
+                }
+                (rec, cap) => {
+                    tracing::warn!(
+                        "Qwen4 decode graph capture failed ({:?} / {:?}); running eagerly",
+                        rec.err(),
+                        cap.err()
+                    );
+                    self.graphs_broken.set(true);
+                    // a failed capture leaves the stream usable but the step unexecuted
+                    return Ok(false);
+                }
+            };
+            let mut gr = self.graphs.borrow_mut();
+            if gr.len() >= 16 {
+                if let Some(k) = gr.keys().next().copied() {
+                    gr.remove(&k);
+                }
+            }
+            tracing::info!("Qwen4 decode graph captured (seq {seq}, cap {}, sparse {sparse})", st.cap);
+            gr.insert(key, SendGraph(g));
+        }
+        self.graphs.borrow().get(&key).context("graph vanished")?.0.launch()?;
+        Ok(true)
+    }
+
+    /// One chunk of one sequence through all layers.
+    fn run_chunk(&mut self, seq: SeqId, tokens: &[u32], start_pos: usize, want: &Want) -> Result<Out> {
         let m = tokens.len();
         ensure!(m >= 1 && m <= self.max_rows, "chunk of {m} rows (max {})", self.max_rows);
         let mut st = self.ensure_state(seq, start_pos)?;
-        let r = self.run_chunk_inner(&mut st, tokens, start_pos, need_logits);
+        let r = self.run_chunk_inner(seq, &mut st, tokens, start_pos, want);
         if r.is_ok() {
             st.len = start_pos + m;
         } else {
@@ -1150,18 +1595,17 @@ impl Qwen4Backend {
 
     fn run_chunk_inner(
         &self,
+        seq: SeqId,
         st: &mut SeqState,
         tokens: &[u32],
         start_pos: usize,
-        need_logits: bool,
-    ) -> Result<Option<Vec<f32>>> {
-        let c = &self.cfg;
+        want: &Want,
+    ) -> Result<Out> {
         let m = tokens.len();
         self.ensure_cap(st, start_pos + m)?;
         let mut sc = self.sc_take();
-        let out = self.run_chunk_scratch(&mut sc, st, tokens, start_pos, need_logits);
+        let out = self.run_chunk_scratch(&mut sc, seq, st, tokens, start_pos, want);
         self.sc_put(sc);
-        let _ = c;
         out
     }
 
@@ -1176,80 +1620,115 @@ impl Qwen4Backend {
     fn run_chunk_scratch(
         &self,
         sc: &mut Scratch,
+        seq: SeqId,
         st: &mut SeqState,
         tokens: &[u32],
         start_pos: usize,
-        need_logits: bool,
-    ) -> Result<Option<Vec<f32>>> {
+        want: &Want,
+    ) -> Result<Out> {
         let c = &self.cfg;
         let m = tokens.len();
-        let (d, hc) = (c.hidden as u32, c.hc as u32);
-        // embeddings -> hc identical streams
-        let emb = self.embed_rows(tokens)?;
-        {
-            let mut v = sc.blk.slice_mut(0..emb.len());
-            self.s.memcpy_htod(&emb, &mut v)?;
-            let mut lb = self.s.launch_builder(&self.qk.embed_rep);
-            lb.arg(&mut sc.res).arg(&sc.blk).arg(&d).arg(&hc);
-            // SAFETY: buffers sized for `rows >= m`.
-            unsafe { lb.launch(cfg1(((c.hidden as u32).div_ceil(256), m as u32), 256)) }?;
-        }
-        let ple_emb = if c.ple_layer.is_some() { Some(self.ple_rows(st, tokens)?) } else { None };
-        let (mut gi, mut ai) = (0usize, 0usize);
-        let trace_layer: Option<usize> = std::env::var("TLLM_Q4_TRACE").ok().and_then(|v| v.parse().ok());
-        if trace_layer.is_some() {
-            self.trace.set(false);
-            self.dbg("hc_init", &sc.res, 0);
-        }
-        for (il, layer) in self.layers.iter().enumerate() {
-            self.trace.set(trace_layer == Some(il));
-            if self.trace.get() {
-                eprintln!("TRACE layer {il} (m={m}, pos0={start_pos})");
-            }
-            if let (Some(pw), Some(emb)) = (layer.ple.as_ref(), ple_emb.as_ref()) {
-                self.run_ple(sc, pw, st, emb, m)?;
-            }
-            self.hc_mix(sc, &layer.hc_attn, m)?;
-            match &layer.mixer {
-                Mixer::Gdn(w) => {
-                    self.run_gdn(sc, w, &mut st.gdn[gi], m)?;
-                    gi += 1;
-                }
-                Mixer::Attn(w) => {
-                    self.run_attn(sc, w, &mut st.kv[ai], start_pos, m)?;
-                    ai += 1;
-                }
-            }
-            self.hc_combine(sc, m)?;
-            self.hc_mix(sc, &layer.hc_ffn, m)?;
-            self.run_moe(sc, &layer.moe, m)?;
-            self.hc_combine(sc, m)?;
-            if trace_layer.is_some() {
-                self.s.synchronize()?;
-                let n = m * c.hc_dim();
-                let mut h = vec![0.0f32; n];
-                self.s.memcpy_dtoh(&sc.res.slice(0..n), &mut h)?;
-                let sum: f64 = h.iter().map(|&x| x as f64).sum();
-                tracing::info!("layer {il} l_last sum={sum:.4} first={:?}", &h[..3]);
-                eprintln!("TRACE layer {il} l_last sum={sum:.4} first={:?}", &h[..3]);
-            }
+        let need_logits = !matches!(want, Want::None);
+        ensure!(
+            start_pos + m + 2 * c.idx_ratio <= (sc.score_cap / SEL_ROWS) * c.idx_ratio,
+            "sequence of {} tokens exceeds the context the indexer buffers were sized for",
+            start_pos + m
+        );
+        self.upload_inputs(sc, st, tokens, start_pos)?;
+        let graphed = m == 1
+            && need_logits
+            && self.prof.is_none()
+            && !self.graphs_broken.get()
+            && std::env::var_os("TLLM_Q4_NO_GRAPH").is_none()
+            && std::env::var_os("TLLM_Q4_TRACE").is_none();
+        let replayed = graphed && self.decode_graph(sc, seq, st, start_pos)?;
+        if !replayed {
+            self.device_step(sc, st, start_pos, m, need_logits)?;
         }
         if !need_logits {
             self.s.synchronize()?;
-            return Ok(None);
+            return Ok(Out::None);
         }
-        // final hyper-connection mixer on the last row, then the LM head
-        let hcd = c.hc_dim();
-        self.s.memcpy_dtod(&sc.res.slice((m - 1) * hcd..m * hcd), &mut sc.head_res.slice_mut(0..hcd))?;
-        std::mem::swap(&mut sc.res, &mut sc.head_res);
-        let r = self.hc_mix(sc, &self.head, 1);
-        std::mem::swap(&mut sc.res, &mut sc.head_res);
-        r?;
-        self.lm_head.matmul(&self.k, &mut sc.logits, &sc.mixed, None, 1)?;
-        let mut out = vec![0.0f32; c.vocab];
-        self.s.memcpy_dtoh(&sc.logits, &mut out)?;
-        self.s.synchronize()?;
-        Ok(Some(out))
+        let v = c.vocab;
+        let full = |sc: &Scratch| -> Result<Out> {
+            let mut out = vec![0.0f32; v];
+            self.s.memcpy_dtoh(&sc.logits, &mut out)?;
+            self.s.synchronize()?;
+            Ok(Out::Logits(out))
+        };
+        let out = match want {
+            Want::Greedy => {
+                self.k.argmax_rows(&mut sc.arg_out, &sc.logits, 1, v as u32)?;
+                let mut id = [0u32; 1];
+                self.s.memcpy_dtoh(&sc.arg_out, &mut id)?;
+                self.s.synchronize()?;
+                Out::Greedy(id[0])
+            }
+            Want::Sample(rs) if self.k.has_sample_candidates() => {
+                let inv_t = [rs.inv_temperature()];
+                let seed = [rs.seed];
+                self.s.memcpy_htod(&inv_t, &mut sc.samp_inv_t)?;
+                self.s.memcpy_htod(&seed, &mut sc.samp_seed)?;
+                self.k.sample_candidates(
+                    &mut sc.samp_out,
+                    &sc.logits,
+                    &sc.samp_inv_t,
+                    &sc.samp_seed,
+                    1,
+                    v as u32,
+                    v as u32,
+                    128,
+                )?;
+                let mut row = vec![0.0f32; SAMPLE_OUT_STRIDE];
+                self.s.memcpy_dtoh(&sc.samp_out.slice(0..SAMPLE_OUT_STRIDE), &mut row)?;
+                self.s.synchronize()?;
+                let cand = parse_sample_row(&row, v);
+                if tllm_core::device_sample::plan(&cand, rs).is_some() {
+                    Out::Cand(Box::new(cand))
+                } else {
+                    full(sc)?
+                }
+            }
+            _ => full(sc)?,
+        };
+        self.mark("logits_dtoh");
+        Ok(out)
+    }
+}
+
+/// What a chunk should hand back.
+enum Want {
+    /// prefill chunk: nothing (no head, no logits)
+    None,
+    Logits,
+    Greedy,
+    Sample(DeviceSampling),
+}
+
+enum Out {
+    None,
+    Logits(Vec<f32>),
+    Greedy(u32),
+    Cand(Box<SampleCandidates>),
+}
+
+impl Qwen4Backend {
+    fn forward_wanted(&mut self, items: &[ForwardItem], wants: &[Want]) -> Result<Vec<Out>> {
+        let mut out = Vec::new();
+        for (it, want) in items.iter().zip(wants) {
+            let mut done = 0usize;
+            while done < it.tokens.len() {
+                let n = (it.tokens.len() - done).min(self.max_rows);
+                let last = done + n == it.tokens.len();
+                let w = if last && it.need_logits { want } else { &Want::None };
+                let r = self.run_chunk(it.seq, &it.tokens[done..done + n], it.start_pos + done, w)?;
+                if !matches!(r, Out::None) {
+                    out.push(r);
+                }
+                done += n;
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -1259,25 +1738,64 @@ impl Backend for Qwen4Backend {
     }
 
     fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
-        let mut out = Vec::new();
-        for it in items {
-            let mut done = 0usize;
-            while done < it.tokens.len() {
-                let n = (it.tokens.len() - done).min(self.max_rows);
-                let last = done + n == it.tokens.len();
-                let r =
-                    self.run_chunk(it.seq, &it.tokens[done..done + n], it.start_pos + done, last && it.need_logits)?;
-                if let Some(l) = r {
-                    out.push(l);
-                }
-                done += n;
-            }
-        }
-        Ok(out)
+        let wants: Vec<Want> = items.iter().map(|_| Want::Logits).collect();
+        Ok(self
+            .forward_wanted(items, &wants)?
+            .into_iter()
+            .map(|o| match o {
+                Out::Logits(l) => l,
+                _ => unreachable!("full logits requested"),
+            })
+            .collect())
     }
 
-    fn forward_step(&mut self, items: &[ForwardItem], _fast_greedy: &[bool]) -> Result<Vec<StepLogits>> {
-        Ok(self.forward(items)?.into_iter().map(StepLogits::Full).collect())
+    fn forward_step(&mut self, items: &[ForwardItem], fast_greedy: &[bool]) -> Result<Vec<StepLogits>> {
+        let wants: Vec<Want> = items
+            .iter()
+            .enumerate()
+            .map(|(i, _)| if fast_greedy.get(i).copied().unwrap_or(false) { Want::Greedy } else { Want::Logits })
+            .collect();
+        Ok(self
+            .forward_wanted(items, &wants)?
+            .into_iter()
+            .map(|o| match o {
+                Out::Logits(l) => StepLogits::Full(l),
+                Out::Greedy(t) => StepLogits::GreedyToken(t),
+                _ => unreachable!(),
+            })
+            .collect())
+    }
+
+    fn device_sampling(&self) -> bool {
+        self.k.has_sample_candidates() && std::env::var_os("TLLM_DEVICE_SAMPLE").is_none_or(|v| v != "0")
+    }
+
+    fn forward_step_sampled(
+        &mut self,
+        items: &[ForwardItem],
+        fast_greedy: &[bool],
+        sampling: &[Option<DeviceSampling>],
+    ) -> Result<Vec<StepOutput>> {
+        let dev = self.device_sampling();
+        let wants: Vec<Want> = items
+            .iter()
+            .enumerate()
+            .map(|(i, _)| match (fast_greedy.get(i).copied().unwrap_or(false), sampling.get(i).copied().flatten()) {
+                (true, _) => Want::Greedy,
+                (false, Some(rs)) if dev => Want::Sample(rs),
+                _ => Want::Logits,
+            })
+            .collect();
+        Ok(self
+            .forward_wanted(items, &wants)?
+            .into_iter()
+            .map(|o| match o {
+                Out::Logits(l) => StepOutput::Logits(StepLogits::Full(l)),
+                Out::Greedy(t) => StepOutput::Logits(StepLogits::GreedyToken(t)),
+                Out::Cand(c) => StepOutput::Candidates(c),
+                Out::None => unreachable!(),
+            })
+            .collect())
     }
 
     fn embed(&mut self, _inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
@@ -1285,7 +1803,9 @@ impl Backend for Qwen4Backend {
     }
 
     fn release(&mut self, seq: SeqId) {
+        self.prof_report();
         self.seqs.remove(&seq);
+        self.graphs.borrow_mut().retain(|k, _| k.0 != seq);
     }
 }
 
@@ -1309,6 +1829,71 @@ mod tests {
         let mut o = [0.0f32; 2];
         bf16_row(&[0x80, 0x3f, 0x00, 0xc0], &mut o);
         assert_eq!(o, [1.0, -2.0]);
+    }
+
+    /// `TLLM_Q4_MODEL=<gguf>`: decode (`tg`) and prefill (`pp512` / `pp2048`) throughput, llama-bench style.
+    #[test]
+    #[ignore]
+    fn speed_bench() {
+        let Ok(path) = std::env::var("TLLM_Q4_MODEL") else { return };
+        let g = Gguf::open(&path).unwrap();
+        let cfg = Q4Config::from_gguf(&g).unwrap();
+        drop(g);
+        let max_rows: usize = std::env::var("TLLM_Q4_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+        let mut be = Qwen4Backend::load(
+            &path,
+            cfg,
+            Q4LoadOpts {
+                ordinal: 0,
+                cc: ComputeCap::new(8, 6),
+                kv_bytes_budget: 0,
+                kv_cache_dtype: "f16".into(),
+                kv_block_size: 16,
+                max_context: 16384,
+                max_rows,
+            },
+        )
+        .unwrap();
+        let mk = |seq: u64, tokens: Vec<u32>, pos: usize, logits: bool| ForwardItem {
+            seq,
+            tokens,
+            start_pos: pos,
+            block_table: vec![],
+            need_logits: logits,
+            embed_overrides: vec![],
+        };
+        // pseudo-text: varied ids from the low vocabulary
+        let toks = |n: usize| -> Vec<u32> { (0..n).map(|i| 1000 + ((i * 7919 + i * i * 31) % 50000) as u32).collect() };
+        let pp: Vec<usize> = std::env::var("TLLM_Q4_PP")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+            .unwrap_or(vec![512, 2048]);
+        for (i, &n) in pp.iter().enumerate() {
+            let seq = 10 + i as u64;
+            // warm-up
+            be.forward(&[mk(seq, toks(64), 0, true)]).unwrap();
+            let t0 = std::time::Instant::now();
+            be.forward(&[mk(seq, toks(n), 0, true)]).unwrap();
+            eprintln!("BENCH pp{n} {:.1} tok/s", n as f64 / t0.elapsed().as_secs_f64());
+            be.release(seq);
+        }
+        let seq = 50;
+        let l = be.forward(&[mk(seq, toks(32), 0, true)]).unwrap().remove(0);
+        let mut next = l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+        let mut pos = 32;
+        let mut t_start = std::time::Instant::now();
+        for step in 0..136 {
+            if step == 8 {
+                t_start = std::time::Instant::now();
+            }
+            next = match be.forward_step(&[mk(seq, vec![next], pos, true)], &[true]).unwrap().remove(0) {
+                StepLogits::GreedyToken(t) => t,
+                StepLogits::Full(_) => 0,
+            };
+            pos += 1;
+        }
+        eprintln!("BENCH tg128 {:.1} tok/s", 128.0 / t_start.elapsed().as_secs_f64());
+        be.prof_report();
     }
 
     /// Needs a GPU and `TLLM_Q4_MODEL=<...-00001-of-00002.gguf>` (+ `TLLM_Q4_PTX` for a fresh PTX): greedy decode of a
@@ -1390,14 +1975,19 @@ mod tests {
             }
             let mut next = argmax(&l);
             let mut pos = prompt.len();
+            be.prof_report();
             let t0 = std::time::Instant::now();
             for _ in 0..want.len() {
                 got.push(next);
-                let l = be.forward(&[mk(seq, vec![next], pos)]).unwrap().remove(0);
+                // the server's fast-greedy path: argmax on the GPU, one token id back
+                next = match be.forward_step(&[mk(seq, vec![next], pos)], &[true]).unwrap().remove(0) {
+                    StepLogits::GreedyToken(t) => t,
+                    StepLogits::Full(l) => argmax(&l),
+                };
                 pos += 1;
-                next = argmax(&l);
             }
             eprintln!("decode {:.1} tok/s", want.len() as f64 / t0.elapsed().as_secs_f64());
+            be.prof_report();
             let n = got.iter().zip(want.iter()).take_while(|(a, b)| a == b).count();
             eprintln!("case {ci}: {n}/{} leading tokens match\n got  {got:?}\n want {want:?}", want.len());
             worst = worst.min(n);
