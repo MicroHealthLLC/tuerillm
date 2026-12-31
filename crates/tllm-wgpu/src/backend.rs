@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use tllm_core::device_sample::{plan, DeviceSampling};
 use tllm_core::engine::{Backend, BackendInfo, ForwardItem, StepLogits, StepOutput};
 use tllm_core::kv::SeqId;
-use tllm_gguf::{GgmlType, Gguf};
+use tllm_gguf::GgmlType;
 use wgpu::util::DeviceExt;
 
 use crate::cpu::{

@@ -26,7 +26,7 @@ pub(crate) fn split_fused_ssm_ba(g: &mut Gguf) -> Result<()> {
     let n_v = g.get_u64(&format!("{arch}.ssm.time_step_rank")).unwrap_or(0) as usize;
     let fused: Vec<String> =
         g.tensors.iter().filter(|t| t.name.ends_with(".ssm_ba.weight")).map(|t| t.name.clone()).collect();
-    if fused.is_empty() || n_k == 0 || n_v == 0 || n_v % n_k != 0 {
+    if fused.is_empty() || n_k == 0 || n_v == 0 || !n_v.is_multiple_of(n_k) {
         return Ok(());
     }
     let grp = n_v / n_k;
@@ -51,4 +51,42 @@ pub(crate) fn split_fused_ssm_ba(g: &mut Gguf) -> Result<()> {
         g.add_owned_tensor(&format!("{base}.ssm_alpha.weight"), vec![n_in, n_v as u64], t.ty, &alpha)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tllm_gguf::write::Builder;
+    use tllm_gguf::{GgmlType, Value};
+
+    /// `ssm_ba` rows `[beta(g) | alpha(g)]` per key head split into value-head-ordered beta / alpha weights.
+    #[test]
+    fn fused_ssm_ba_splits_per_key_head() {
+        let (n_in, n_k, n_v) = (3usize, 2usize, 4usize);
+        // Row r holds [r, r, r] so a row's origin is readable from its value.
+        let data: Vec<u8> = (0..2 * n_v).flat_map(|r| (0..n_in).flat_map(move |_| (r as f32).to_le_bytes())).collect();
+        let bytes = Builder::new()
+            .kv("general.architecture", Value::String("qwen3next".into()))
+            .kv("qwen3next.ssm.group_count", Value::U32(n_k as u32))
+            .kv("qwen3next.ssm.time_step_rank", Value::U32(n_v as u32))
+            .tensor("blk.0.ssm_ba.weight", &[n_in as u64, (2 * n_v) as u64], GgmlType::F32, data)
+            .build();
+        let dir = std::env::temp_dir().join(format!("tllm-wgpu-ssmba-{}", crate::test_uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.gguf");
+        std::fs::write(&path, bytes).unwrap();
+        let g = super::open_gguf(&path).unwrap();
+        let rows = |name: &str| -> Vec<f32> {
+            let t = g.tensor(name).unwrap();
+            assert_eq!(t.dims, vec![n_in as u64, n_v as u64]);
+            g.tensor_bytes(t)
+                .unwrap()
+                .chunks_exact(4 * n_in)
+                .map(|r| f32::from_le_bytes(r[..4].try_into().unwrap()))
+                .collect()
+        };
+        // Key head 0: beta rows 0,1 / alpha rows 2,3; key head 1: beta rows 4,5 / alpha rows 6,7.
+        assert_eq!(rows("blk.0.ssm_beta.weight"), vec![0.0, 1.0, 4.0, 5.0]);
+        assert_eq!(rows("blk.0.ssm_alpha.weight"), vec![2.0, 3.0, 6.0, 7.0]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

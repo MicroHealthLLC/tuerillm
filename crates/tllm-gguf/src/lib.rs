@@ -249,8 +249,7 @@ impl Gguf {
         let mut m = memmap2::MmapMut::map_anon(data.len().max(1))
             .map_err(|source| GgufError::Io { path: PathBuf::from("<in-memory>"), source })?;
         m[..data.len()].copy_from_slice(data);
-        let mmap = m.make_read_only()
-            .map_err(|source| GgufError::Io { path: PathBuf::from("<in-memory>"), source })?;
+        let mmap = m.make_read_only().map_err(|source| GgufError::Io { path: PathBuf::from("<in-memory>"), source })?;
         self.shards.push(Shard {
             path: PathBuf::from("<in-memory>"),
             mmap: Some(mmap),

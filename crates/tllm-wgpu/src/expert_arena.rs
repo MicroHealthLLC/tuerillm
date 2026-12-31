@@ -436,8 +436,8 @@ pub(crate) struct ExpertArenaStats {
 }
 
 /// Host-turn phase timers (ns, process-wide): 0 = wait for the segment readback, 1 = routing + demand copies,
-/// 2 = prediction planning, 3 = early (ahead) copies, 4 = waves.
-pub(crate) static PHASE_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// 2 = prediction planning, 3 = early (ahead) copies, 4 = waves, 5 = `madvise` read-ahead calls, 6 = `write_buffer` copy calls.
+pub(crate) static PHASE_NS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// Add the time since `t0` to phase `i` of [`PHASE_NS`].
 pub(crate) fn phase_add(i: usize, t0: std::time::Instant) {
@@ -794,6 +794,76 @@ pub(crate) fn arena_ahead_copy(
 
 /// Start reading routed expert `e` of bank `name` from disk.
 fn prefetch_expert(inner: &CpuGgufBackend, accel: &WgpuAccel, name: &str, e: usize) {
+    let t0 = std::time::Instant::now();
+    prefetch_expert_inner(inner, accel, name, e);
+    phase_add(5, t0);
+}
+
+/// Experts whose bytes are already known to be in the OS page cache: `(hash of bank name, expert)`.
+static WARM: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(u64, usize)>>> =
+    std::sync::OnceLock::new();
+
+/// Whether `madvise(WILLNEED)` can be skipped for experts that were already read ahead once. True when the whole
+/// model fits comfortably in RAM (the page cache then keeps it); the call walks every page of a ~2 MiB expert and
+/// cost more host time than the copies themselves (`TLLM_EXPERT_READAHEAD_ALWAYS=1` restores it).
+fn readahead_once(gguf: &tllm_gguf::Gguf) -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        if std::env::var("TLLM_EXPERT_READAHEAD_ALWAYS").is_ok_and(|v| v == "1") {
+            return false;
+        }
+        let total = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|m| {
+                m.lines()
+                    .find_map(|l| l.strip_prefix("MemTotal:")?.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+            })
+            .map_or(0, |kb| kb * 1024);
+        gguf.total_tensor_bytes().saturating_mul(3) / 2 < total
+    })
+}
+
+/// Set once the background whole-bank read-ahead finished (every expert is then in the page cache).
+static ALL_WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// SSD -> RAM tier for models that fit in RAM: stream every routed-expert bank into the page cache on a background
+/// thread in large slices (one big sequential read per slice instead of ~100 us of `madvise` per first-touch expert
+/// on the decode path).
+fn warm_all_banks(gguf: &std::sync::Arc<tllm_gguf::Gguf>) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let g = gguf.clone();
+        let _ = std::thread::Builder::new().name("tllm-warm".into()).spawn(move || {
+            const SLICE: usize = 128 << 20;
+            for t in g.tensors.iter().filter(|t| t.name.contains("_exps")) {
+                let n = t.n_bytes();
+                let mut off = 0;
+                while off < n {
+                    let len = SLICE.min(n - off);
+                    g.prefetch(t, off, len);
+                    off += len;
+                }
+            }
+            ALL_WARM.store(true, std::sync::atomic::Ordering::Release);
+        });
+    });
+}
+
+fn prefetch_expert_inner(inner: &CpuGgufBackend, accel: &WgpuAccel, name: &str, e: usize) {
+    if readahead_once(&inner.gguf) {
+        warm_all_banks(&inner.gguf);
+        if ALL_WARM.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut h);
+        let key = (h.finish(), e);
+        let mut warm = WARM.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+        if !warm.insert(key) {
+            return;
+        }
+    }
     if let (Some(bank), Ok(t)) = (accel.expert_banks.get(name), inner.gguf.tensor(name)) {
         let eb = bank.ty.bytes_for(bank.n_in as u64) * bank.n_out;
         inner.gguf.prefetch(t, e * eb, eb);
@@ -809,7 +879,9 @@ fn load_expert_slot(inner: &CpuGgufBackend, accel: &WgpuAccel, name: &str, e: us
     let src = full.get(e * eb..(e + 1) * eb).with_context(|| format!("expert {e} out of range in {name}"))?;
     let off = (slot * bank.exp_stride_bytes) as u64;
     // Pads to the bank stride and appends the NVFP4 expert's scale tail.
+    let t0 = std::time::Instant::now();
     accel.queue.write_buffer(&bank.chunks[0].buf, bank.chunks[0].off + off, &bank.pack_expert(e, src));
+    phase_add(6, t0);
     Ok(eb as u64)
 }
 
