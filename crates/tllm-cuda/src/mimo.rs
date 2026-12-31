@@ -82,63 +82,92 @@ fn cfg1(grid: (u32, u32), block: u32) -> LaunchConfig {
 // Host-mapped (zero-copy) memory for the routed experts
 // ---------------------------------------------------------------------------------------------
 
-/// Device-mapped registrations of GGUF shard mmaps. Dropping unregisters them (declare before the `Gguf`).
+/// Device-mapped host memory holding the routed experts. File-backed mmaps are registered in place when the
+/// driver allows it; otherwise the range is copied into driver-pinned allocations. Dropping releases both
+/// (declare before the `Gguf`).
 struct HostRegistry {
-    /// `(host start, len)` of every registered chunk.
-    chunks: Vec<(usize, usize)>,
+    chunks: Vec<HostChunk>,
+}
+
+struct HostChunk {
+    /// Source address inside the GGUF mmap.
+    src: usize,
+    len: usize,
+    /// Pinned copy (`cuMemHostAlloc`) when in-place registration was unsupported.
+    pinned: Option<usize>,
 }
 
 impl HostRegistry {
     const CHUNK: usize = 1 << 30;
+    const OVERLAP: usize = 64 << 20;
 
     fn register(&mut self, bytes: &[u8]) -> Result<()> {
         let page = 4096usize;
         let start = bytes.as_ptr() as usize;
         ensure!(start % page == 0, "mmap base is not page aligned");
-        let total = bytes.len().next_multiple_of(page);
         let mut off = 0usize;
-        while off < total {
-            let len = Self::CHUNK.min(total - off);
+        while off < bytes.len() {
+            let len = Self::CHUNK.min(bytes.len() - off);
+            let rlen = len.next_multiple_of(page);
             let p = (start + off) as *mut std::ffi::c_void;
-            // SAFETY: `p..p+len` lies inside the (page-rounded) file mapping; read-only registration.
+            // SAFETY: `p..p+rlen` lies inside the (page-rounded) file mapping; read-only registration.
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host registration of the GGUF mmap
             let r = unsafe {
                 cu::cuMemHostRegister_v2(
                     p,
-                    len,
+                    rlen,
                     cu::CU_MEMHOSTREGISTER_DEVICEMAP | cu::CU_MEMHOSTREGISTER_PORTABLE | cu::CU_MEMHOSTREGISTER_READ_ONLY,
                 )
             };
-            if r != cu::CUresult::CUDA_SUCCESS {
-                bail!("cuMemHostRegister({len} bytes at +{off}) failed: {r:?} (raise `ulimit -l`, or run as a user with CAP_IPC_LOCK)");
+            if r == cu::CUresult::CUDA_SUCCESS {
+                self.chunks.push(HostChunk { src: start + off, len: rlen, pinned: None });
+            } else {
+                // Pinned copies carry an overlap so an expert straddling a chunk boundary stays contiguous.
+                let alen = (len + Self::OVERLAP).min(bytes.len() - off);
+                let mut q: *mut std::ffi::c_void = std::ptr::null_mut();
+                // SAFETY: plain pinned allocation; freed in `Drop`.
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host allocation for the routed experts
+                let r2 = unsafe { cu::cuMemHostAlloc(&mut q, alen, cu::CU_MEMHOSTALLOC_DEVICEMAP | cu::CU_MEMHOSTALLOC_PORTABLE) };
+                if r2 != cu::CUresult::CUDA_SUCCESS {
+                    bail!("cuMemHostRegister({len} bytes at +{off}) failed: {r:?}; cuMemHostAlloc fallback failed: {r2:?}");
+                }
+                // SAFETY: `q` holds `len` bytes; the source range is inside the mapping.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr().add(off), q.cast::<u8>(), alen) };
+                self.chunks.push(HostChunk { src: start + off, len, pinned: Some(q as usize) });
             }
-            self.chunks.push((start + off, len));
             off += len;
         }
         Ok(())
     }
 
-    /// Device address of host address `p` (unified addressing: identical, verified once per chunk at registration).
+    /// Device address of mmap address `p`.
     fn dev_ptr(&self, p: *const u8) -> Result<u64> {
         let a = p as usize;
-        let (start, _) =
-            *self.chunks.iter().find(|(s, l)| a >= *s && a < s + l).context("pointer outside registered host memory")?;
+        let c = self.chunks.iter().find(|c| a >= c.src && a < c.src + c.len).context("pointer outside registered host memory")?;
+        let host = c.pinned.unwrap_or(c.src);
         let mut d: cu::CUdeviceptr = 0;
-        // SAFETY: `start` is a registered host pointer.
+        // SAFETY: `host` is a registered/pinned host pointer.
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host registration of the GGUF mmap
-        let r = unsafe { cu::cuMemHostGetDevicePointer_v2(&mut d, start as *mut std::ffi::c_void, 0) };
+        let r = unsafe { cu::cuMemHostGetDevicePointer_v2(&mut d, host as *mut std::ffi::c_void, 0) };
         ensure!(r == cu::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer failed: {r:?}");
-        Ok(d + (a - start) as u64)
+        Ok(d + (a - c.src) as u64)
     }
 }
 
 impl Drop for HostRegistry {
     fn drop(&mut self) {
-        for &(s, _) in &self.chunks {
-            // SAFETY: each chunk start was registered by `register`.
+        for c in &self.chunks {
+            // SAFETY: each chunk was registered / allocated by `register`.
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host registration of the GGUF mmap
             unsafe {
-                let _ = cu::cuMemHostUnregister(s as *mut std::ffi::c_void);
+                match c.pinned {
+                    Some(q) => {
+                        let _ = cu::cuMemFreeHost(q as *mut std::ffi::c_void);
+                    }
+                    None => {
+                        let _ = cu::cuMemHostUnregister(c.src as *mut std::ffi::c_void);
+                    }
+                }
             }
         }
     }
