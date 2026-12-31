@@ -59,7 +59,7 @@ unsafe fn warp_max(mut v: f32) -> f32 {
 }
 
 #[inline(always)]
-unsafe fn smem_f32() -> *mut f32 {
+pub(super) unsafe fn smem_f32() -> *mut f32 {
     let p: u64;
     core::arch::asm!(
         ".shared .align 8 .b8 tllm_smem[8192];",
@@ -112,7 +112,7 @@ unsafe fn block_max(v: f32, red: *mut f32) -> f32 {
 }
 
 #[inline(always)]
-unsafe fn h2f(h: u16) -> f32 {
+pub(super) unsafe fn h2f(h: u16) -> f32 {
     let r: f32;
     core::arch::asm!("cvt.f32.f16 {r}, {h};", r = out(reg32) r, h = in(reg16) h);
     r
@@ -133,7 +133,7 @@ fn inv_sqrt(x: f32) -> f32 {
 /// Quantize the 32 values held one per lane into the 40-byte `ActQ8` block `dst` (same layout and rounding as
 /// `quantize_act_q8_f32`: `[d: f32, sum_q: i32, qs: [i8; 32]]`).
 #[inline(always)]
-unsafe fn quant_warp(dst: *mut u8, v: f32, lane: u32) {
+pub(super) unsafe fn quant_warp(dst: *mut u8, v: f32, lane: u32) {
     let av = if v < 0.0 { -v } else { v };
     let amax = warp_max(av);
     let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
@@ -1269,11 +1269,11 @@ unsafe fn dp4a(a: u32, b: u32, c: i32) -> i32 {
 
 /// Aligned 32-bit read of a 2-byte-aligned address (K-quant blocks are 84 / 110 bytes).
 #[inline(always)]
-unsafe fn ld_u32_a2(p: *const u8) -> u32 {
+pub(super) unsafe fn ld_u32_a2(p: *const u8) -> u32 {
     (*(p as *const u16) as u32) | ((*(p.add(2) as *const u16) as u32) << 16)
 }
 
-const ONES4: u32 = 0x0101_0101;
+pub(super) const ONES4: u32 = 0x0101_0101;
 
 /// One lane's contribution of `Q2_K` super-block `blk` (lane layout of [`dot_q2k_lane`]); `xb` is the `ActQ8` run of the
 /// super-block's 8 act blocks.
@@ -1889,7 +1889,7 @@ pub unsafe extern "ptx-kernel" fn q4_moe_sort_f32(
 /// Per-lane decode of one Q2_K / Q3_K super-block (lane layout of [`q2k_blk`] / [`q3k_blk`]): the four 4-byte weight
 /// words and the factors so that `dot += dx * (fs * dp4a(w, x) - fm * sum(x))` per act block `k`.
 #[inline(always)]
-unsafe fn wdec(ty: u32, blk: *const u8, h: u32, part: u32) -> ([u32; 4], [f32; 4], [f32; 4]) {
+pub(super) unsafe fn wdec(ty: u32, blk: *const u8, h: u32, part: u32) -> ([u32; 4], [f32; 4], [f32; 4]) {
     let mut w4 = [0u32; 4];
     let mut fs = [0.0f32; 4];
     let mut fm = [0.0f32; 4];

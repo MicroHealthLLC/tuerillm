@@ -213,6 +213,8 @@ struct Q4Kernels {
     moe_upq_grp: CudaFunction,
     moe_down_grp: CudaFunction,
     moe_sum: CudaFunction,
+    /// int8 tensor-core grouped MoE (sm_80+): `[tile of 8 tokens, tile of 16]` x (gate/up, down)
+    mma: Option<[CudaFunction; 4]>,
     sh_gu: CudaFunction,
     gemv_q8: CudaFunction,
     silu_mul: CudaFunction,
@@ -227,8 +229,11 @@ struct Q4Kernels {
 impl Q4Kernels {
     fn load(s: &Arc<CudaStream>) -> Result<Self> {
         // `TLLM_Q4_PTX=<file>` loads the Qwen4 kernels from a freshly built PTX (kernel development).
+        let ampere = s.context().compute_capability().map(|(major, _)| major >= 8).unwrap_or(false);
         let src = match std::env::var("TLLM_Q4_PTX") {
             Ok(p) => std::fs::read_to_string(&p).with_context(|| format!("TLLM_Q4_PTX {p}"))?,
+            // the sm_80 module is a superset of the common one and also carries the tensor-core MoE
+            Err(_) if ampere => crate::ptx::KERNELS_PTX_SM80.to_string(),
             Err(_) => KERNELS_PTX.to_string(),
         };
         let module = s.context().load_module(Ptx::from_src(src)).context("JIT-load Qwen4 PTX")?;
@@ -239,7 +244,16 @@ impl Q4Kernels {
                 )
             })
         };
+        let mma = (|| -> Option<[CudaFunction; 4]> {
+            Some([
+                module.load_function("q4_moe_upq_mma8_f32").ok()?,
+                module.load_function("q4_moe_upq_mma16_f32").ok()?,
+                module.load_function("q4_moe_down_mma8_f32").ok()?,
+                module.load_function("q4_moe_down_mma16_f32").ok()?,
+            ])
+        })();
         Ok(Self {
+            mma,
             hc_norm: f("q4_hc_norm_f32")?,
             hc_act: f("q4_hc_act_f32")?,
             hc_mix: f("q4_hc_mix_f32")?,
@@ -662,6 +676,8 @@ pub struct Qwen4Backend {
     max_rows: usize,
     /// smallest chunk that takes the expert-grouped MoE (`TLLM_Q4_GROUP_MIN`, `0` = never)
     group_min: usize,
+    /// smallest chunk that uses 16-token tensor-core MoE tiles (`TLLM_Q4_MMA16_MIN`)
+    mma16_min: usize,
     trace: std::cell::Cell<bool>,
     prof: Option<std::cell::RefCell<Prof>>,
     /// `TLLM_Q4_GPROF=1`: GPU-time profile of the decode graph (events recorded inside the captured graph)
@@ -795,6 +811,7 @@ impl Qwen4Backend {
                 Some(v) => v,
                 None => 16,
             },
+            mma16_min: std::env::var("TLLM_Q4_MMA16_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1024),
             trace: std::cell::Cell::new(false),
             prof: std::env::var("TLLM_Q4_PROF").is_ok().then(Default::default),
             gprof: std::env::var("TLLM_Q4_GPROF").is_ok().then(Default::default),
@@ -1410,8 +1427,11 @@ impl Qwen4Backend {
             && ne <= 256;
         if grouped {
             let pairs = (m * c.top_k) as u32;
-            let bound = ne as usize + (pairs as usize).div_ceil(GROUP_NT) + 1;
-            let nt = GROUP_NT as u32;
+            // tensor-core tiles: 8 tokens, or 16 once experts see enough tokens to fill them
+            let mma = self.qk.mma.as_ref().filter(|_| std::env::var_os("TLLM_Q4_NO_MMA").is_none());
+            let wide = mma.is_some() && m >= self.mma16_min;
+            let nt: u32 = if wide { 2 * GROUP_NT as u32 } else { GROUP_NT as u32 };
+            let bound = ne as usize + (pairs as usize).div_ceil(nt as usize) + 1;
             {
                 let mut lb = self.s.launch_builder(&self.qk.moe_sort);
                 lb.arg(&mut sc.perm).arg(&mut sc.tiles).arg(&mut sc.tmeta).arg(&sc.ids).arg(&ne).arg(&pairs).arg(&nt);
@@ -1421,20 +1441,28 @@ impl Qwen4Backend {
             self.mark("k_moe_sort");
             {
                 let (tyg, tyu) = (w.gate.ty as u32, w.up.ty as u32);
-                let mut lb = self.s.launch_builder(&self.qk.moe_upq_grp);
+                let (f, block, rows) = match mma {
+                    Some(f) => (&f[wide as usize], 64, 32),
+                    None => (&self.qk.moe_upq_grp, 256, 32),
+                };
+                let mut lb = self.s.launch_builder(f);
                 lb.arg(&mut sc.a_mid).arg(&sc.a_mixed).arg(&sc.perm).arg(&sc.tiles).arg(&sc.tmeta);
                 lb.arg(&w.gate.ptrs).arg(&w.up.ptrs).arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu);
                 // SAFETY: tiles past `tmeta[0]` exit; activation / pointer tables sized as in the per-pair path.
-                unsafe { lb.launch(cfg1((nff / 32, bound as u32), 256)) }?;
+                unsafe { lb.launch(cfg1((nff / rows, bound as u32), block)) }?;
             }
             self.mark("k_moe_up");
             {
                 let ty = w.down.ty as u32;
-                let mut lb = self.s.launch_builder(&self.qk.moe_down_grp);
+                let (f, block, rows) = match mma {
+                    Some(f) => (&f[2 + wide as usize], 128, 64),
+                    None => (&self.qk.moe_down_grp, 256, 16),
+                };
+                let mut lb = self.s.launch_builder(f);
                 lb.arg(&mut sc.pair_out).arg(&sc.a_mid).arg(&sc.perm).arg(&sc.tiles).arg(&sc.tmeta);
                 lb.arg(&w.down.ptrs).arg(&nff).arg(&d).arg(&ty);
                 // SAFETY: as above.
-                unsafe { lb.launch(cfg1((d / 16, bound as u32), 256)) }?;
+                unsafe { lb.launch(cfg1((d / rows, bound as u32), block)) }?;
             }
             {
                 let mut lb = self.s.launch_builder(&self.qk.moe_sum);
@@ -1970,6 +1998,88 @@ mod tests {
         }
         eprintln!("BENCH tg128 {:.1} tok/s", 128.0 / t_start.elapsed().as_secs_f64());
         be.prof_report();
+    }
+
+    /// Needs a GPU and `TLLM_Q4_MODEL`: on identical random inputs, the expert-grouped MoE (dp4a tiles, tensor-core tiles
+    /// of 8 and 16 tokens) must reproduce the per-pair path for every layer (the layers with `Q2_0` / `Q5_K` experts read
+    /// f32 activations in the per-pair path, so those get a looser bound).
+    #[test]
+    #[ignore]
+    fn grouped_moe_matches_per_pair() {
+        let Ok(path) = std::env::var("TLLM_Q4_MODEL") else { return };
+        let g = Gguf::open(&path).unwrap();
+        let cfg = Q4Config::from_gguf(&g).unwrap();
+        drop(g);
+        let mut be = Qwen4Backend::load(
+            &path,
+            cfg,
+            Q4LoadOpts {
+                ordinal: 0,
+                cc: ComputeCap::new(8, 6),
+                kv_bytes_budget: 0,
+                kv_cache_dtype: "f16".into(),
+                kv_block_size: 16,
+                max_context: 2048,
+                max_rows: 512,
+            },
+        )
+        .unwrap();
+        let d = be.cfg.hidden;
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            // sum of 4 uniforms: a cheap bell shape
+            (0..4).map(|i| ((seed >> (11 + 9 * i)) & 0x1ff) as f32 / 511.0 - 0.5).sum::<f32>()
+        };
+        let rel = |a: &[f32], b: &[f32]| -> f64 {
+            let num: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+            let den: f64 = b.iter().map(|y| (*y as f64).powi(2)).sum();
+            (num / den).sqrt()
+        };
+        for m in [37usize, 512] {
+            let x: Vec<f32> = (0..m * d).map(|_| rnd()).collect();
+            for il in 0..be.cfg.n_layers {
+                let mut outs: Vec<(&str, Vec<f32>)> = Vec::new();
+                for (label, group_min, no_mma, mma16_min) in [
+                    ("per-pair", usize::MAX, true, usize::MAX),
+                    ("dp4a grouped", 1, true, usize::MAX),
+                    ("mma8", 1, false, usize::MAX),
+                    ("mma16", 1, false, 1),
+                ] {
+                    be.group_min = group_min;
+                    be.mma16_min = mma16_min;
+                    if no_mma {
+                        std::env::set_var("TLLM_Q4_NO_MMA", "1");
+                    } else {
+                        std::env::remove_var("TLLM_Q4_NO_MMA");
+                    }
+                    let mut sc = be.sc_take();
+                    be.s.memcpy_htod(&x, &mut sc.mixed).unwrap();
+                    be.quant(&mut sc.a_mixed, &sc.mixed, m * d).unwrap();
+                    be.run_moe(&mut sc, &be.layers[il].moe, m).unwrap();
+                    let mut out = vec![0.0f32; m * d];
+                    be.s.memcpy_dtoh(&sc.blk.slice(0..m * d), &mut out).unwrap();
+                    be.s.synchronize().unwrap();
+                    be.sc_put(sc);
+                    outs.push((label, out));
+                }
+                let k_only = matches!(
+                    (be.layers[il].moe.gate.ty, be.layers[il].moe.down.ty),
+                    (GgmlType::Q2K | GgmlType::Q3K, GgmlType::Q2K | GgmlType::Q3K)
+                );
+                let bound: f64 = if k_only { 5e-4 } else { 3e-2 };
+                let r_dp = rel(&outs[1].1, &outs[0].1);
+                let r_mma8 = rel(&outs[2].1, &outs[1].1);
+                let r_mma16 = rel(&outs[3].1, &outs[1].1);
+                eprintln!(
+                    "m={m} layer {il} ({:?}/{:?}): dp4a vs per-pair {r_dp:.2e}, mma8 vs dp4a {r_mma8:.2e}, mma16 vs dp4a {r_mma16:.2e}",
+                    be.layers[il].moe.gate.ty, be.layers[il].moe.down.ty
+                );
+                assert!(r_dp < bound, "layer {il}: grouped dp4a drifts from per-pair ({r_dp})");
+                assert!(r_mma8 < 5e-4, "layer {il}: mma8 drifts from dp4a grouped ({r_mma8})");
+                assert!(r_mma16 < 5e-4, "layer {il}: mma16 drifts from dp4a grouped ({r_mma16})");
+            }
+        }
     }
 
     /// Needs a GPU and `TLLM_Q4_MODEL=<...-00001-of-00002.gguf>` (+ `TLLM_Q4_PTX` for a fresh PTX): greedy decode of a
