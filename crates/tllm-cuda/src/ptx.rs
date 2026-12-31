@@ -2947,7 +2947,10 @@ impl Kernels {
         let Some(idx) = self.mmvq_index(ty, n_in) else { return Ok(false) };
         let mc = self.mmvq.as_ref().and_then(|q| q.mc[idx].as_ref());
         let mmq = self.mmq_iq.get(idx).and_then(|f| f.as_ref()).filter(|_| n_in.is_multiple_of(256));
-        let mmq_min = if mc.is_some() { 17 } else { 9 };
+        static MMQ_MIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let mmq_min =
+            *MMQ_MIN.get_or_init(|| std::env::var("TLLM_MMQ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(17));
+        let mmq_min = if mc.is_some() { mmq_min } else { mmq_min.min(9) };
         if m == 0
             || m > if mmq.is_some() {
                 64
@@ -2993,7 +2996,7 @@ impl Kernels {
         };
         if let Some(f) = mmq.filter(|_| m >= mmq_min) {
             let func = &f[match m {
-                ..=8 => 0,
+                0..=8 => 0,
                 9..=16 => 1,
                 17..=32 => 2,
                 _ => 3,
