@@ -51,7 +51,8 @@ fn main() -> anyhow::Result<()> {
             .collect();
         let buf = upload_packed_weight(&device, "bench_w", &w);
         let t_tree = tree.bench_matvec(&device, &queue, ty, &buf, n_in, n_out, rows, reps)?;
-        let t_sg = sg.as_ref().map(|p| p.bench_matvec(&device, &queue, ty, &buf, n_in, n_out, rows, reps)).transpose()?;
+        let t_sg =
+            sg.as_ref().map(|p| p.bench_matvec(&device, &queue, ty, &buf, n_in, n_out, rows, reps)).transpose()?;
         let best = t_sg.unwrap_or(t_tree).min(t_tree);
         let gbs = (n_out * row_bytes) as f64 / (best * 1e-3) / 1e9;
         match t_sg {

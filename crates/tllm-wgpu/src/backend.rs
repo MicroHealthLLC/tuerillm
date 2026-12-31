@@ -1687,6 +1687,11 @@ impl WgpuBackend {
         &self.adapter
     }
 
+    /// Why the GPU path is smaller than it could be (empty when everything is resident).
+    pub fn gpu_note(&self) -> &str {
+        &self.gpu_note
+    }
+
     pub fn placement(&self) -> &TieredPlan {
         self.inner.placement()
     }

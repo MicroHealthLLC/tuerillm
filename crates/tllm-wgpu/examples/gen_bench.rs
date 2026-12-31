@@ -31,6 +31,9 @@ fn main() -> anyhow::Result<()> {
         be.placement().vram_used >> 20,
         t0.elapsed().as_secs_f32()
     );
+    if !be.gpu_note().is_empty() {
+        eprintln!("gpu note: {}", be.gpu_note());
+    }
     // `TLLM_BENCH_TEXT=<file>`: prefill real text (routing statistics of synthetic ids are not representative).
     let text_ids: Option<Vec<u32>> = std::env::var("TLLM_BENCH_TEXT").ok().and_then(|p| {
         let text = std::fs::read_to_string(p).ok()?;
