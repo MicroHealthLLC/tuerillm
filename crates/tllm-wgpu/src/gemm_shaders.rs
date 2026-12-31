@@ -59,16 +59,9 @@ fn load_u16(byte_off: u32) -> u32 {
 }
 
 fn unpack_g4(g: u32, signs: u32, sh: u32) -> vec4<f32> {
-    let s0 = select(1.0, -1.0, ((signs >> sh) & 1u) != 0u);
-    let s1 = select(1.0, -1.0, ((signs >> (sh + 1u)) & 1u) != 0u);
-    let s2 = select(1.0, -1.0, ((signs >> (sh + 2u)) & 1u) != 0u);
-    let s3 = select(1.0, -1.0, ((signs >> (sh + 3u)) & 1u) != 0u);
-    return vec4<f32>(
-        f32(g & 0xffu) * s0,
-        f32((g >> 8u) & 0xffu) * s1,
-        f32((g >> 16u) & 0xffu) * s2,
-        f32(g >> 24u) * s3,
-    );
+    let v = vec4<f32>(f32(g & 0xffu), f32((g >> 8u) & 0xffu), f32((g >> 16u) & 0xffu), f32(g >> 24u));
+    let sg = ((vec4<u32>(signs >> sh) >> vec4<u32>(0u, 1u, 2u, 3u)) & vec4<u32>(1u)) << vec4<u32>(31u);
+    return bitcast<vec4<f32>>(bitcast<vec4<u32>>(v) ^ sg);
 }
 
 // Referenced by the shared i-quant table snippets (`iq1_part` / `iq4_group`); unused by the GEMM.
@@ -439,6 +432,12 @@ fn iq_kind(ty: GgmlType) -> Option<IqKind> {
         GgmlType::IQ4XS => IqKind::Iq4Xs,
         _ => return None,
     })
+}
+
+/// `dq8(row_b, k0, lane)` WGSL for `ty` (8 weights at `k0 + lane * 8` of the row starting at byte `row_b`), for kernels
+/// that already define the shared i-quant helpers (`load_*`, `unpack_g4`, `ksign`, grids) and `pair`.
+pub(crate) fn dq8_fn(ty: GgmlType) -> String {
+    format!("\nfn dq8(row_b: u32, k0: u32, lane: u32) -> array<vec4<f32>, 2> {{{}}}\n", spec(ty).1)
 }
 
 /// WGSL of the tiled GEMM for `ty` (one of [`GEMM_TYPES`]).

@@ -1886,6 +1886,41 @@ pub(crate) fn inject_table_init(src: String) -> String {
     format!("{}{}{}", &src[..open], ins, &src[open..])
 }
 
+/// Two output rows' 8-weight entry against up to four activation rows, loading each activation vector once.
+const ENTRY_XDOT_PAIR: &str = r#"
+fn pair(a: vec4<f32>, b: vec4<f32>) -> array<vec4<f32>, 2> {
+    return array<vec4<f32>, 2>(a, b);
+}
+
+fn xdot_pair(q0a: vec4<f32>, q0b: vec4<f32>, q1a: vec4<f32>, q1b: vec4<f32>, xi: u32) -> array<vec4<f32>, 2> {
+    var r0 = vec4<f32>(0.0);
+    var r1 = vec4<f32>(0.0);
+    let xa = x4[g_xb.x + xi];
+    let xb = x4[g_xb.x + xi + 1u];
+    r0.x = dot(q0a, xa) + dot(q0b, xb);
+    r1.x = dot(q1a, xa) + dot(q1b, xb);
+    if (g_nr > 1u) {
+        let ya = x4[g_xb.y + xi];
+        let yb = x4[g_xb.y + xi + 1u];
+        r0.y = dot(q0a, ya) + dot(q0b, yb);
+        r1.y = dot(q1a, ya) + dot(q1b, yb);
+    }
+    if (g_nr > 2u) {
+        let za = x4[g_xb.z + xi];
+        let zb = x4[g_xb.z + xi + 1u];
+        r0.z = dot(q0a, za) + dot(q0b, zb);
+        r1.z = dot(q1a, za) + dot(q1b, zb);
+    }
+    if (g_nr > 3u) {
+        let wa = x4[g_xb.w + xi];
+        let wb = x4[g_xb.w + xi + 1u];
+        r0.w = dot(q0a, wa) + dot(q0b, wb);
+        r1.w = dot(q1a, wa) + dot(q1b, wb);
+    }
+    return array<vec4<f32>, 2>(r0, r1);
+}
+"#;
+
 const IQ_COMMON_WGSL: &str = r#"
 var<private> g_xb: vec4<u32>;
 var<private> g_nr: u32;
@@ -2154,6 +2189,21 @@ impl IqKind {
         }
     }
 
+    /// Lane-per-8-weights decode (consecutive lanes -> consecutive 8-weight grid entries, so a subgroup's weight and
+    /// activation loads are contiguous). Uses the same `dq8(row_b, k0, lane)` decoders as the tiled GEMM
+    /// ([`crate::gemm_shaders`]); `None` -> the 32-weight item kernel is used.
+    fn entry_type(self) -> Option<tllm_gguf::GgmlType> {
+        use tllm_gguf::GgmlType as T;
+        match self {
+            IqKind::Iq2Xxs => Some(T::IQ2XXS),
+            IqKind::Iq2Xs => Some(T::IQ2XS),
+            IqKind::Iq2S => Some(T::IQ2S),
+            IqKind::Iq3Xxs => Some(T::IQ3XXS),
+            IqKind::Iq1S => Some(T::IQ1S),
+            _ => None,
+        }
+    }
+
     pub(crate) fn tables(self, dst: &mut String) {
         use tllm_core::iq_grids as g;
         match self {
@@ -2240,7 +2290,11 @@ struct Params {
     }
     s.push_str(IQ_COMMON_WGSL);
     kind.tables(&mut s);
-    if subgroup {
+    let entry = if subgroup { kind.entry_type() } else { None };
+    if let Some(ty) = entry {
+        s.push_str(&crate::gemm_shaders::dq8_fn(ty));
+        s.push_str(ENTRY_XDOT_PAIR);
+    } else if subgroup {
         s.push_str(&format!(
             "\nfn iq_item_dot(b_off: u32, it: u32, xi0: u32) -> vec4<f32> {{\n    var acc = vec4<f32>(0.0);\n{body}\n    return acc;\n}}\n"
         ));
@@ -2318,6 +2372,36 @@ fn main(
     };
     if subgroup {
         let pairs = crate::kquant_shaders::SG_OUT_PER_WG / crate::kquant_shaders::SG_ROWS;
+        let lp = if entry.is_some() {
+            r#"            // One 8-weight grid entry per lane: consecutive lanes touch consecutive weights and activations.
+            var ent = lane;
+            let total_e = params.n_in / 8u;
+            while (ent < total_e) {
+                let k0 = (ent >> 2u) * 32u;
+                let l = ent & 3u;
+                let xi = ent * 2u;
+                let q0 = dq8(rb0, k0, l);
+                let q1 = dq8(rb1, k0, l);
+                let r = xdot_pair(q0[0], q0[1], q1[0], q1[1], xi);
+                a0 = a0 + r[0];
+                a1 = a1 + r[1];
+                ent = ent + lanes;
+            }
+"#
+        } else {
+            r#"            var item = lane;
+            while (item < total) {
+                let sb = item / @ITEMS@u;
+                let it = item % @ITEMS@u;
+                let xi0 = (sb * @BW@u + it * 32u) / 4u;
+                let sb_off = sb * @BB@u;
+                a0 = a0 + iq_item_dot(rb0 + sb_off, it, xi0);
+                a1 = a1 + iq_item_dot(rb1 + sb_off, it, xi0);
+                item = item + lanes;
+            }
+"#
+        };
+
         let sgr = crate::kquant_shaders::SG_ROWS;
         s.push_str(&format!(
             r#"
@@ -2334,17 +2418,7 @@ fn main(
             let rb1 = base_off + o1 * row_bytes;
             var a0 = vec4<f32>(0.0);
             var a1 = vec4<f32>(0.0);
-            var item = lane;
-            while (item < total) {{
-                let sb = item / @ITEMS@u;
-                let it = item % @ITEMS@u;
-                let xi0 = (sb * @BW@u + it * 32u) / 4u;
-                let sb_off = sb * @BB@u;
-                a0 = a0 + iq_item_dot(rb0 + sb_off, it, xi0);
-                a1 = a1 + iq_item_dot(rb1 + sb_off, it, xi0);
-                item = item + lanes;
-            }}
-            let s0 = subgroupAdd(a0);
+{lp}            let s0 = subgroupAdd(a0);
             let s1 = subgroupAdd(a1);
             if (lane == 0u) {{
                 {st0}
@@ -2358,6 +2432,7 @@ fn main(
 "#,
             st0 = store_stmt("o", "s0"),
             st1 = store_stmt("o + 1u", "s1"),
+            lp = lp,
         ));
     } else {
         s.push_str(&format!(
