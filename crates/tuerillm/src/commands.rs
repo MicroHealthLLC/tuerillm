@@ -1292,6 +1292,8 @@ fn runtime_from(
                 | tllm_core::arch::Arch::NemotronH
                 | tllm_core::arch::Arch::Dory2
                 | tllm_core::arch::Arch::Qwen4
+                | tllm_core::arch::Arch::Qwen35
+                | tllm_core::arch::Arch::Lfm2
         )
         && !single_gpu_glimmer;
     let spec_mode_str = if m.draft.eq_ignore_ascii_case("off") || m.draft.eq_ignore_ascii_case("none") {

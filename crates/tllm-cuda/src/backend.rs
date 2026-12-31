@@ -414,6 +414,12 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
             )?;
             Ok(Box::new(be))
         }
+        Arch::Qwen35 | Arch::Lfm2 => bail!(
+            "{} ({}): recognized hybrid linear-attention / conv family; the CUDA backend for it is in progress \
+             (desktop mode runs it today)",
+            req.spec.name,
+            req.spec.arch.name()
+        ),
         _ => bail!("{}: no backend constructor for {:?}", req.spec.name, req.spec.arch),
     }
 }
