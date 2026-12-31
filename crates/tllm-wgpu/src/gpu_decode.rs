@@ -57,10 +57,10 @@ fn submit_every() -> usize {
 }
 
 /// Maximum prompt tokens executed in one GPU command buffer (caps scratch VRAM to ~32 MiB).
-const DEFAULT_PREFILL_CHUNK: usize = 128;
+const DEFAULT_PREFILL_CHUNK: usize = 512;
 
 /// Prompt tokens per GPU command buffer: `TLLM_WGPU_PREFILL_CHUNK` (Strata's microbatch is 256 on 16 GB Macs),
-/// default 128. Scratch grows with it; the Inkling graph additionally caps it by its block-arena budget.
+/// default 512 (Qwen3.6-35B-A3B pp1024 on a 4090D: 693 t/s at 128, 836 at 512: MoE experts see 4x more rows per weight read). Scratch grows with it; the Inkling graph additionally caps it by its block-arena budget.
 pub(crate) fn prefill_chunk() -> usize {
     static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *C.get_or_init(|| {
