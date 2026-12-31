@@ -16,6 +16,7 @@
 
 pub mod ink;
 pub mod math;
+pub mod mimo;
 
 // ----------------------------------------------------------------------------
 // Host face: nothing but `math` (tested in tests/golden.rs). Everything below is
@@ -75,6 +76,9 @@ mod kernels {
     /// Inkling-2 on-device MoE: sigmoid top-k routing + warp-per-row grouped expert GEMVs (`ink_route_f32`,
     /// `ink_moe_up_f32` with fused SiTU-GLU, `ink_moe_down_f32` with fused routed-weight sum).
     mod ink_moe;
+
+    /// MiMo-V2 kernels (`mimo_*`): fused QKV split + RoPE + KV write, sink / sliding-window attention, sigmoid router.
+    mod mimo_k;
 
     /// Nemotron-H Mamba-2 kernels (`nemh_*`): conv + SiLU with state, SSD recurrence, gated group RMSNorm.
     mod nemh_k;
