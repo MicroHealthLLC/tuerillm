@@ -337,6 +337,7 @@ pub struct InkKernels {
     convolve: CudaFunction,
     conv_hist: CudaFunction,
     l2_clip: CudaFunction,
+    argmax: CudaFunction,
     attn: CudaFunction,
     /// Tensor-core FA2 prefill with relative bias + sink (sm_80 module, `head_dim == 128`, `d_rel == 16`).
     fa: Option<CudaFunction>,
@@ -443,6 +444,7 @@ impl InkKernels {
             convolve: f("ink_convolve_f32")?,
             conv_hist: f("ink_conv_hist_f32")?,
             l2_clip: f("ink_l2_clip_f32")?,
+            argmax: f("ink_argmax_f32")?,
             attn: f("ink_attn_f32")?,
             route: f("ink_route_f32")?,
             route_w32: f("ink_route_w32_f32")?,
@@ -1074,6 +1076,23 @@ impl InkKernels {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Greedy argmax of the first `n` columns of each `[stride]`-wide logits row.
+    fn argmax_rows(
+        &self,
+        out: &mut CudaSlice<u32>,
+        logits: &CudaSlice<f32>,
+        n_rows: u32,
+        stride: u32,
+        n: u32,
+    ) -> Result<()> {
+        let mut lb = self.s.launch_builder(&self.argmax);
+        lb.arg(out).arg(logits).arg(&n_rows).arg(&stride).arg(&n);
+        let cfg = LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
     fn l2_clip(
         &self,
         data: &mut CudaSlice<f32>,
@@ -1885,6 +1904,13 @@ struct SendGraph(cudarc::driver::CudaGraph);
 unsafe impl Send for SendGraph {}
 
 /// Kernel-development override: load the PTX from the file named by `var` instead of the embedded artifact.
+fn full(r: StepLogits) -> Vec<f32> {
+    match r {
+        StepLogits::Full(v) => v,
+        StepLogits::GreedyToken(_) => Vec::new(),
+    }
+}
+
 fn dev_ptx(var: &str, embedded: &str) -> String {
     match std::env::var(var).ok().and_then(|p| std::fs::read_to_string(p).ok()) {
         Some(src) => src,
@@ -1904,6 +1930,8 @@ struct DecGraphs {
     /// Buckets whose first (eager) run populated the scratch pools / lazily-grown kernel scratch.
     warmed: RefCell<std::collections::HashSet<usize>>,
     logits: RefCell<CudaSlice<f32>>,
+    /// Greedy token of every persistent-batch row (written inside the graph).
+    ids_out: RefCell<CudaSlice<u32>>,
     normed: RefCell<CudaSlice<f32>>,
     dummy_state: CudaSlice<f32>,
     dummy_block: u32,
@@ -2299,12 +2327,15 @@ impl InklingBackend {
         let bytes_per_block: usize =
             kv_dims.iter().map(|d| 2 * block_size * d * kv_dtype.bytes_per_elem()).sum::<usize>().max(1);
         // Reserve room for the activation workspace; never trust the planner budget beyond free VRAM.
-        let free_budget = ctx.mem_get_info().ok().map(|(f, _)| (f as f64 * 0.8) as u64);
+        // `TLLM_INK_KV_FRAC` (default 0.85): share of the free VRAM (after the weights) given to the KV pool; the
+        // rest covers graph scratch, prefill workspaces and the CUDA context.
+        let kv_frac = std::env::var("TLLM_INK_KV_FRAC").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.85);
+        let free_budget = ctx.mem_get_info().ok().map(|(f, _)| (f as f64 * kv_frac.clamp(0.1, 0.95)) as u64);
         let budget = match (opts.kv_bytes_budget, free_budget) {
             (0, Some(f)) => f / 2,
             // The planner sizes weights from the nominal GGUF types (NVFP4 experts read as 8-bit), so its KV
             // budget is far too small; the weights are resident by now, so size KV from the real free VRAM.
-            (b, Some(f)) => b.max(f * 9 / 10).min(f),
+            (_, Some(f)) => f,
             (b, None) => b,
         };
         let num_blocks = if budget == 0 {
@@ -2367,6 +2398,7 @@ impl InklingBackend {
                 graphs: RefCell::new(HashMap::new()),
                 warmed: RefCell::new(Default::default()),
                 logits: RefCell::new(s.alloc_zeros(DEC_ROWS * cfg.vocab)?),
+                ids_out: RefCell::new(s.alloc_zeros(DEC_ROWS)?),
                 normed: RefCell::new(s.alloc_zeros(DEC_ROWS * cfg.hidden)?),
                 dummy_state: s.alloc_zeros(state_floats)?,
                 dummy_block: (n_blocks - 1) as u32,
@@ -3302,7 +3334,7 @@ impl InklingBackend {
     }
 
     /// Output norm + LM head (+ scale / softcap) for the selected hidden rows -> host logits (unpadded vocab).
-    fn lm_rows(&self, mixed: &CudaSlice<f32>, rows: &[usize]) -> Result<Vec<Vec<f32>>> {
+    fn lm_rows(&self, mixed: &CudaSlice<f32>, rows: &[usize], greedy: &[bool]) -> Result<Vec<StepLogits>> {
         let (h, v) = (self.cfg.hidden, self.cfg.vocab);
         let n = rows.len();
         let mut sel = self.s.alloc_zeros::<f32>(n * h)?;
@@ -3319,9 +3351,28 @@ impl InklingBackend {
         if self.cfg.final_softcap > 0.0 {
             self.k.softcap(&mut logits, self.cfg.final_softcap, (n * v) as u32)?;
         }
+        let any_greedy = greedy.iter().any(|&g| g);
+        let mut ids_dev = self.s.alloc_zeros::<u32>(n)?;
+        if any_greedy {
+            self.ik.argmax_rows(&mut ids_dev, &logits, n as u32, v as u32, self.cfg.vocab_unpadded as u32)?;
+        }
         self.s.synchronize()?;
+        let ids = if any_greedy { self.s.clone_dtoh(&ids_dev)? } else { vec![] };
+        if greedy.len() == n && greedy.iter().all(|&g| g) {
+            return Ok(ids.into_iter().map(StepLogits::GreedyToken).collect());
+        }
         let all = self.s.clone_dtoh(&logits)?;
-        Ok(all.chunks_exact(v).map(|r| r[..self.cfg.vocab_unpadded].to_vec()).collect())
+        Ok(all
+            .chunks_exact(v)
+            .enumerate()
+            .map(|(i, r)| {
+                if greedy.get(i).copied().unwrap_or(false) {
+                    StepLogits::GreedyToken(ids[i])
+                } else {
+                    StepLogits::Full(r[..self.cfg.vocab_unpadded].to_vec())
+                }
+            })
+            .collect())
     }
 
     // ---- sequence state --------------------------------------------------------------------
@@ -3367,7 +3418,8 @@ impl InklingBackend {
         items: &[ForwardItem],
         all_rows: bool,
         record_pending: bool,
-    ) -> Result<Vec<Vec<Vec<f32>>>> {
+        greedy: &[bool],
+    ) -> Result<Vec<Vec<StepLogits>>> {
         if items.is_empty() {
             return Ok(vec![]);
         }
@@ -3401,9 +3453,9 @@ impl InklingBackend {
             }
         }
         let res = if self.graph_eligible(items) {
-            self.run_group_graph(items, all_rows)
+            self.run_group_graph(items, all_rows, greedy)
         } else {
-            self.run_group(items, all_rows)
+            self.run_group(items, all_rows, greedy)
         };
         if res.is_err() {
             for it in items {
@@ -3430,7 +3482,7 @@ impl InklingBackend {
 
     /// Decode / verify forwards of up to [`DEC_ROWS`] rows: the whole layer stack + LM head replayed from a
     /// CUDA graph captured per row bucket (the second time a bucket is seen; the first run is eager).
-    fn run_group_graph(&self, items: &[ForwardItem], all_rows: bool) -> Result<Vec<Vec<Vec<f32>>>> {
+    fn run_group_graph(&self, items: &[ForwardItem], all_rows: bool, greedy: &[bool]) -> Result<Vec<Vec<StepLogits>>> {
         let d = self.dg.as_ref().context("graph state")?;
         let cfg = &self.cfg;
         let (s, h, v) = (&self.s, cfg.hidden, cfg.vocab);
@@ -3556,8 +3608,10 @@ impl InklingBackend {
         let mut out = Vec::with_capacity(items.len());
         let lg = d.logits.borrow();
         s.synchronize()?;
+        let ids_host =
+            if greedy.iter().any(|&g| g) { s.clone_dtoh(&d.ids_out.borrow().slice(0..bucket))? } else { vec![] };
         let mut row0 = 0usize;
-        for it in items {
+        for (ii, it) in items.iter().enumerate() {
             let n = it.tokens.len();
             let rows: Vec<usize> = if !it.need_logits {
                 vec![]
@@ -3567,10 +3621,15 @@ impl InklingBackend {
                 vec![row0 + n - 1]
             };
             let mut vecs = Vec::with_capacity(rows.len());
+            let g = greedy.get(ii).copied().unwrap_or(false);
             for r in rows {
+                if g {
+                    vecs.push(StepLogits::GreedyToken(ids_host[r]));
+                    continue;
+                }
                 let mut host = vec![0.0f32; cfg.vocab_unpadded];
                 s.memcpy_dtoh(&lg.slice(r * v..r * v + cfg.vocab_unpadded), &mut host)?;
-                vecs.push(host);
+                vecs.push(StepLogits::Full(host));
             }
             out.push(vecs);
             row0 += n;
@@ -3595,11 +3654,13 @@ impl InklingBackend {
         if self.cfg.final_softcap > 0.0 {
             self.k.softcap(&mut logits, self.cfg.final_softcap, (bucket * v) as u32)?;
         }
+        let mut ids_out = d.ids_out.borrow_mut();
+        self.ik.argmax_rows(&mut ids_out, &logits, bucket as u32, v as u32, self.cfg.vocab_unpadded as u32)?;
         self.give(mixed);
         Ok(())
     }
 
-    fn run_group(&self, items: &[ForwardItem], all_rows: bool) -> Result<Vec<Vec<Vec<f32>>>> {
+    fn run_group(&self, items: &[ForwardItem], all_rows: bool, greedy: &[bool]) -> Result<Vec<Vec<StepLogits>>> {
         let cfg = &self.cfg;
         let m: usize = items.iter().map(|it| it.tokens.len()).sum();
         let max_blocks = items.iter().map(|it| it.block_table.len()).max().unwrap_or(1).max(1);
@@ -3661,6 +3722,7 @@ impl InklingBackend {
         let mixed = self.run_layers(&b, items)?;
         self.lap(&b, "9 output mix");
         let mut sel = Vec::new();
+        let mut sel_greedy = Vec::new();
         let mut row0 = 0usize;
         let mut counts = Vec::with_capacity(items.len());
         for it in items {
@@ -3674,6 +3736,8 @@ impl InklingBackend {
                     sel.push(row0 + n - 1);
                     c = 1;
                 }
+                let g = greedy.get(counts.len()).copied().unwrap_or(false);
+                sel_greedy.extend(std::iter::repeat_n(g, c));
             }
             counts.push(c);
             row0 += n;
@@ -3683,7 +3747,7 @@ impl InklingBackend {
             s.synchronize()?;
             out.resize(items.len(), vec![]);
         } else {
-            let mut rows = self.lm_rows(&mixed, &sel)?.into_iter();
+            let mut rows = self.lm_rows(&mixed, &sel, &sel_greedy)?.into_iter();
             for c in counts {
                 out.push(rows.by_ref().take(c).collect());
             }
@@ -3779,9 +3843,9 @@ impl Backend for InklingBackend {
         let mut per_item: Vec<Option<Vec<f32>>> = vec![None; items.len()];
         let mut piece = 0usize;
         for g in &groups {
-            let res = self.forward_group(g, false, false)?;
+            let res = self.forward_group(g, false, false, &[])?;
             for r in res {
-                if let Some(row) = r.into_iter().next() {
+                if let Some(StepLogits::Full(row)) = r.into_iter().next() {
                     per_item[owner[piece]] = Some(row);
                 }
                 piece += 1;
@@ -3813,7 +3877,7 @@ impl Backend for InklingBackend {
             need_logits: true,
             embed_overrides: vec![],
         };
-        Ok(self.forward_group(&[it], true, true)?.pop().unwrap_or_default())
+        Ok(self.forward_group(&[it], true, true, &[])?.pop().unwrap_or_default().into_iter().map(full).collect())
     }
 
     fn verify_batch(&mut self, items: &[ForwardItem], _greedy: bool) -> Result<Vec<Vec<StepLogits>>> {
@@ -3825,8 +3889,7 @@ impl Backend for InklingBackend {
                 it
             })
             .collect();
-        let rows = self.forward_group(&items, true, true)?;
-        Ok(rows.into_iter().map(|r| r.into_iter().map(StepLogits::Full).collect()).collect())
+        self.forward_group(&items, true, true, &[])
     }
 
     /// Roll the recurrent state back after speculative rejection: restore the pre-verify snapshot and
@@ -3864,10 +3927,52 @@ impl Backend for InklingBackend {
                 need_logits: false,
                 embed_overrides: vec![],
             };
-            if let Err(e) = self.forward_group(&[it], false, false) {
+            if let Err(e) = self.forward_group(&[it], false, false, &[]) {
                 tracing::warn!(seq, "Inkling-2 rollback replay failed: {e:#}");
             }
         }
+    }
+
+    fn forward_step(&mut self, items: &[ForwardItem], fast_greedy: &[bool]) -> Result<Vec<StepLogits>> {
+        // Same packing as `forward`, but greedy rows come back as a device argmax token (no 800 KB logits row).
+        let mut out: Vec<Option<StepLogits>> = vec![None; items.len()];
+        let mut start = 0usize;
+        while start < items.len() {
+            let mut end = start;
+            let mut rows = 0usize;
+            while end < items.len() && (end == start || rows + items[end].tokens.len() <= self.max_rows) {
+                rows += items[end].tokens.len();
+                end += 1;
+            }
+            let group = &items[start..end];
+            if group.len() == 1 && group[0].tokens.len() > self.max_rows {
+                // Oversized prefill: split sequentially; only the last piece can need logits.
+                let pieces = self.split_item(&group[0]);
+                let np = pieces.len();
+                for (pi, p) in pieces.iter().enumerate() {
+                    let g = [pi + 1 == np && fast_greedy.get(start).copied().unwrap_or(false)];
+                    let r = self.forward_group(std::slice::from_ref(p), false, false, &g)?;
+                    if let Some(row) = r.into_iter().next().and_then(|v| v.into_iter().next()) {
+                        out[start] = Some(row);
+                    }
+                }
+            } else {
+                let g = &fast_greedy[start.min(fast_greedy.len())..end.min(fast_greedy.len())];
+                let r = self.forward_group(group, false, false, g)?;
+                for (i, row) in r.into_iter().enumerate() {
+                    if let Some(row) = row.into_iter().next() {
+                        out[start + i] = Some(row);
+                    }
+                }
+            }
+            start = end;
+        }
+        Ok(items
+            .iter()
+            .zip(out)
+            .filter(|(it, _)| it.need_logits)
+            .map(|(_, r)| r.unwrap_or(StepLogits::Full(vec![])))
+            .collect())
     }
 
     fn embed(&mut self, _inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
@@ -4028,6 +4133,18 @@ mod tests {
         let o = gpu.forward(&[item(seq, vec![2], pos), item(2, vec![1, 2, 3, 4], 0)]).unwrap();
         agree(&c[0], &o[0], "mixed batch decode row");
         agree(&c[1], &o[1], "mixed batch prefill row");
+        // Device greedy: `forward_step` returns the argmax token for greedy rows and full logits otherwise.
+        let amax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap();
+        let (a_it, b_it) = (item(seq, vec![5], pos + 1), item(2, vec![6], 4));
+        let c = cpu.forward(&[a_it.clone(), b_it.clone()]).unwrap();
+        let o = gpu.forward_step(&[a_it, b_it], &[true, false]).unwrap();
+        match (&o[0], &o[1]) {
+            (StepLogits::GreedyToken(t), StepLogits::Full(l)) => {
+                assert_eq!(*t, amax(&c[0][..gpu.cfg.vocab_unpadded]), "greedy token of the decode row");
+                agree(&c[1], l, "non-greedy row of a mixed forward_step");
+            }
+            _ => panic!("forward_step row kinds: {o:?}"),
+        }
         gpu.release(seq);
         gpu.release(2);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
