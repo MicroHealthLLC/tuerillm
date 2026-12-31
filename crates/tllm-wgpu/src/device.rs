@@ -431,6 +431,19 @@ pub(crate) fn coopmat_adapter_supported(adapter: &wgpu::Adapter) -> bool {
     })
 }
 
+/// Allocator block sizes for the device. wgpu-hal 29 sub-allocates Vulkan/DX12 buffers from 128-256 MiB blocks
+/// (`MemoryHints::Performance`), and a ~150 MiB weight chunk that does not fit the rest of a block starts a new one,
+/// wasting up to 40% of VRAM (Qwen3-Coder-Next on a 24 GB card ran out at ~15 GiB of weights). Weight buffers are
+/// large and long-lived, so blocks of 4-16 MiB make everything above 16 MiB a dedicated, exactly sized allocation.
+/// `TLLM_WGPU_MEMHINT=performance|usage` restores the stock hints.
+fn device_memory_hints() -> wgpu::MemoryHints {
+    match std::env::var("TLLM_WGPU_MEMHINT").as_deref() {
+        Ok("performance") => wgpu::MemoryHints::Performance,
+        Ok("usage") => wgpu::MemoryHints::MemoryUsage,
+        _ => wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: (4 << 20)..(16 << 20) },
+    }
+}
+
 /// True when `device` was opened with cooperative-matrix + f16 support (see [`open_device`]).
 pub(crate) fn coopmat_enabled(device: &wgpu::Device) -> bool {
     let f = device.features();
@@ -602,7 +615,7 @@ pub fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterInfo, wg
         label: Some("tllm-wgpu-compute"),
         required_features,
         required_limits: limits,
-        memory_hints: wgpu::MemoryHints::Performance,
+        memory_hints: device_memory_hints(),
         experimental_features: experimental,
         trace: wgpu::Trace::Off,
     };
