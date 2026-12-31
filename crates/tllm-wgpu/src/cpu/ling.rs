@@ -54,6 +54,7 @@ struct MlaW {
     out: HostWeight,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Mix {
     Kda(KdaW),
     Mla(MlaW),
@@ -593,11 +594,7 @@ impl CpuGgufBackend {
         for &r in &rows {
             sel.extend_from_slice(&x[r * n..(r + 1) * n]);
         }
-        if let Some(onw) = &self.output_norm_w {
-            for t in 0..rows.len() {
-                rms_norm(&mut sel[t * n..(t + 1) * n], onw, eps);
-            }
-        }
+        // `score_lm_head` applies the output norm.
         let flat = self.score_lm_head(accel, &sel, rows.len())?;
         let vocab = self.cfg.vocab;
         Ok((flat.chunks_exact(vocab).map(<[f32]>::to_vec).collect(), None))

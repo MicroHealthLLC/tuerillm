@@ -89,6 +89,7 @@ pub(crate) fn build_synthetic_ling_gguf(tag: &str, q_lora: bool) -> std::path::P
         GgmlType::F32,
         f32_bytes(&pat(HIDDEN, 5.0).iter().map(|v| 1.0 + v).collect::<Vec<_>>()),
     );
+    #[allow(clippy::needless_range_loop)]
     for l in 0..N_LAYERS {
         let p = format!("blk.{l}");
         b = b.tensor(&format!("{p}.attn_norm.weight"), &[HIDDEN as u64], GgmlType::F32, ones(HIDDEN));
