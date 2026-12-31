@@ -1419,8 +1419,10 @@ pub(crate) fn base_kernel_names(pl: &crate::shaders::WgpuComputePipelines, out: 
             if let Some(p) = pl.moe.mul_mat_id_pipeline_for(ty, 3072) {
                 add(p, format!("moe/mul_mat_id_{ty:?}"));
             }
-            if let Some(p) = pl.moe.tiled_pipeline(ty, 3072) {
-                add(p, format!("moe/tile_{ty:?}"));
+            for v in 0..2 {
+                if let Some(p) = pl.moe.tiled_pipeline(ty, 3072, v) {
+                    add(p, format!("moe/tile_{ty:?}"));
+                }
             }
         }
         add(&pl.matvec_bf16_4r, "matvec/BF16".into());

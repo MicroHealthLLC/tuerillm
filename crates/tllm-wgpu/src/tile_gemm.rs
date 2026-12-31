@@ -38,17 +38,20 @@ impl TileCfg {
         (self.bm / self.tm) * (self.bn / self.tn)
     }
 
-    /// Default tile, overridable for tuning with `TLLM_WGPU_MOE_TILE=BMxBNxTMxTN`.
-    pub(crate) fn default_cfg() -> Self {
-        let mut c = Self { bm: 32, bn: 64, tm: 4, tn: 4 };
+    /// The two MoE tile variants: small-`BM` (few slots per expert) and large-`BM` (long prompts). Variant 0 is
+    /// overridable for tuning with `TLLM_WGPU_MOE_TILE=BMxBNxTMxTN`.
+    pub(crate) fn variants() -> [Self; 2] {
+        let mut v0 = Self { bm: 32, bn: 64, tm: 4, tn: 4 };
         if let Ok(v) = std::env::var("TLLM_WGPU_MOE_TILE") {
             let p: Vec<u32> = v.split('x').filter_map(|s| s.parse().ok()).collect();
             if let [bm, bn, tm, tn] = p[..] {
-                c = Self { bm, bn, tm, tn };
+                v0 = Self { bm, bn, tm, tn };
             }
         }
-        c.check();
-        c
+        let v1 = Self { bm: 64, bn: 64, tm: 8, tn: 4 };
+        v0.check();
+        v1.check();
+        [v0, v1]
     }
 
     fn check(&self) {
@@ -56,8 +59,6 @@ impl TileCfg {
         assert!(self.tm.is_multiple_of(4) && self.tn.is_multiple_of(4), "TM/TN must be multiples of 4");
         assert!(self.bm.is_multiple_of(self.tm) && self.bn.is_multiple_of(self.tn));
         assert!(wg.is_multiple_of(self.bm / 4) && wg.is_multiple_of(self.bn / 4), "workgroup must cover a tile row");
-        assert!((self.bm / 4 * (Self::BK / 4)).is_multiple_of(wg), "A tile items must be a multiple of the workgroup");
-        assert!((self.bn / 4 * (Self::BK / 8)).is_multiple_of(wg), "B tile items must be a multiple of the workgroup");
         assert!(wg <= 256);
     }
 
@@ -531,6 +532,7 @@ fn main(
 @A_STORE@
         for (var p: u32 = 0u; p < @B_ITERS@u; p = p + 1u) {
             let kl = tid / @BN4@u + p * (@WG@u / @BN4@u);
+            if (kl < 8u) {
             let k0 = kb + (kl >> 2u) * 32u;
             let lane = kl & 3u;
             var tt: array<array<f32, 8>, 4>;
@@ -543,6 +545,7 @@ fn main(
             }
             for (var i: u32 = 0u; i < 8u; i = i + 1u) {
                 sb[(kl * 8u + i) * @BN4@u + b_n4] = vec4<f32>(tt[0][i], tt[1][i], tt[2][i], tt[3][i]);
+            }
             }
         }
         workgroupBarrier();
@@ -650,8 +653,9 @@ fn gen_tile_gemm(ty: GgmlType, cfg: TileCfg, dense: bool) -> Option<String> {
         }
     };
     let a_items = bm / 4 * (bk / 4);
-    let b_items = bn / 4 * (bk / 8);
-    let a_iters = a_items / wg;
+    let _ = a_items;
+    let a_iters = (bk / 4).div_ceil(wg / (bm / 4));
+    let b_iters = (bk / 8).div_ceil(wg / (bn / 4));
     let mut a_offs = String::new();
     for c in 0..4 {
         a_offs.push_str(&format!(
@@ -671,13 +675,13 @@ fn gen_tile_gemm(ty: GgmlType, cfg: TileCfg, dense: bool) -> Option<String> {
             a_decl.push_str(&format!("    var va{p}_{c} = vec4<f32>(0.0);\n"));
             for (dst, kb) in [(&mut a_load0, "0u"), (&mut a_loadn, "kn")] {
                 dst.push_str(&format!(
-                    "    if (a_off{c} != 0xffffffffu) {{ va{p}_{c} = x4[a_off{c} + ({kb} >> 2u) + a_kq{p}]; }}\n"
+                    "    if (a_off{c} != 0xffffffffu && a_kq{p} < 16u) {{ va{p}_{c} = x4[a_off{c} + ({kb} >> 2u) + a_kq{p}]; }}\n"
                 ));
             }
         }
         for (i, comp) in ["x", "y", "z", "w"].iter().enumerate() {
             a_store.push_str(&format!(
-                "        sa[(a_kq{p} * 4u + {i}u) * {}u + a_m4] = vec4<f32>(va{p}_0.{comp}, va{p}_1.{comp}, va{p}_2.{comp}, va{p}_3.{comp});\n",
+                "        if (a_kq{p} < 16u) {{ sa[(a_kq{p} * 4u + {i}u) * {}u + a_m4] = vec4<f32>(va{p}_0.{comp}, va{p}_1.{comp}, va{p}_2.{comp}, va{p}_3.{comp}); }}\n",
                 bm / 4
             ));
         }
@@ -706,7 +710,7 @@ fn gen_tile_gemm(ty: GgmlType, cfg: TileCfg, dense: bool) -> Option<String> {
         .replace("@ROW_BYTES@", &spec.row_bytes)
         .replace("@TXN@", &(bn / tn).to_string())
         .replace("@ACC_DECL@", &acc_decl)
-        .replace("@B_ITERS@", &(b_items / wg).to_string())
+        .replace("@B_ITERS@", &b_iters.to_string())
         .replace("@COMPUTE@", &compute)
         .replace("@EPILOGUE@", &epi);
     Some(src_fix(src))
@@ -807,8 +811,8 @@ pub(crate) fn tiled_usable(
 ) -> bool {
     m >= tile_min_tokens()
         && n_exp <= 1024
-        && banks.iter().all(|b| moe.tiled_pipeline(b.ty, b.n_in).is_some())
-        && tile_jobs_words(n_slots, n_exp, moe.tile_bm()) <= n_slots * MOE_JOB_STRIDE
+        && banks.iter().all(|b| moe.tiled_pipeline(b.ty, b.n_in, 0).is_some())
+        && tile_jobs_words(n_slots, n_exp, moe.tile_bm(moe.tile_variant(n_slots, n_exp))) <= n_slots * MOE_JOB_STRIDE
 }
 
 impl Rec<'_> {
@@ -826,9 +830,10 @@ impl Rec<'_> {
         n_slots: usize,
         n_exp: usize,
     ) -> Result<()> {
-        let (gx_gu, gy_gu) = moe.tile_groups(gu.n_out, self.max_wg);
-        let (gx_dn, gy_dn) = moe.tile_groups(dn.n_out, self.max_wg);
-        let bm = moe.tile_bm();
+        let v = moe.tile_variant(n_slots, n_exp);
+        let (gx_gu, gy_gu) = moe.tile_groups(gu.n_out, self.max_wg, v);
+        let (gx_dn, gy_dn) = moe.tile_groups(dn.n_out, self.max_wg, v);
+        let bm = moe.tile_bm(v);
         let mt = max_tiles(n_slots, n_exp, bm) as u32;
         let prm = [n_slots as u32, n_exp as u32, bm, mt, gx_gu, gy_gu, gx_dn, gy_dn];
         self.dispatch(&moe.tile_jobs, &moe.layout_tile_jobs, &[route, jobs, args], bytemuck::bytes_of(&prm), (1, 1, 1))
@@ -851,8 +856,9 @@ impl Rec<'_> {
         n_exp: usize,
         indirect: u64,
     ) -> Result<()> {
-        let pipe = moe.tiled_pipeline(bank.ty, bank.n_in).context("no tiled mul_mat_id pipeline")?;
-        let (gx, _) = moe.tile_groups(bank.n_out, self.max_wg);
+        let v = moe.tile_variant(n_slots, n_exp);
+        let pipe = moe.tiled_pipeline(bank.ty, bank.n_in, v).context("no tiled mul_mat_id pipeline")?;
+        let (gx, _) = moe.tile_groups(bank.n_out, self.max_wg, v);
         let prm = MulMatIdParams {
             n_in: bank.n_in as u32,
             n_out: bank.n_out as u32,
@@ -861,7 +867,7 @@ impl Rec<'_> {
             exp_stride_bytes: bank.exp_stride_bytes as u32,
             w_off: bank.chunks[0].w_off(),
             _p2: x_div as u32,
-            _p3: (max_tiles(n_slots, n_exp, moe.tile_bm()) * TILE_REC) as u32,
+            _p3: (max_tiles(n_slots, n_exp, moe.tile_bm(v)) * TILE_REC) as u32,
         };
         self.dispatch_indirect(pipe, layout, &[x, &bank.chunks[0], jobs, out], bytemuck::bytes_of(&prm), args, indirect)
     }
