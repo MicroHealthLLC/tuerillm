@@ -1746,6 +1746,48 @@ impl WgpuBackend {
         self.q4_decoder.is_some()
     }
 
+    /// Whether the Qwen4 in-file MTP (NextN) head is resident on the GPU graph and can draft.
+    pub fn qwen4_mtp_available(&self) -> bool {
+        self.q4_decoder.as_ref().is_some_and(|d| d.mtp_available())
+    }
+
+    /// Whether Qwen4 MTP drafting is armed (see [`Self::set_qwen4_mtp`]).
+    pub fn qwen4_mtp_active(&self) -> bool {
+        self.q4_decoder.as_ref().is_some_and(|d| d.mtp_armed())
+    }
+
+    /// Arm or disarm Qwen4 MTP drafting (`propose_draft` then runs the in-file MTP head on the GPU). Returns whether
+    /// it is armed afterwards (`false` when the model has no usable MTP head). Armed, the target graph exports its
+    /// hidden rows, so it costs a little on plain decode steps.
+    pub fn set_qwen4_mtp(&mut self, on: bool) -> bool {
+        match self.q4_decoder.as_mut() {
+            Some(d) => {
+                d.set_mtp(on);
+                d.mtp_armed()
+            }
+            None => false,
+        }
+    }
+
+    /// Test hook: the MTP draft chain with the logits row of every step.
+    #[cfg(test)]
+    pub(crate) fn qwen4_mtp_draft_debug(
+        &mut self,
+        seq: SeqId,
+        tokens: &[u32],
+        k: usize,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
+        let d = self.q4_decoder.as_mut().context("no Qwen4 graph")?;
+        d.mtp_draft(&self.inner, &self.accel, seq, tokens, k, true)
+    }
+
+    /// Tokens one Qwen4 MTP round drafts (llama.cpp `--spec-draft-n-max`, default 3).
+    pub fn set_qwen4_mtp_draft_tokens(&mut self, k: usize) {
+        if let Some(d) = self.q4_decoder.as_mut() {
+            d.set_mtp_draft_tokens(k);
+        }
+    }
+
     /// Whether the NemoChonk GPU-resident graph is active.
     pub fn nemochonk_decode_active(&self) -> bool {
         self.nemo_decoder.is_some()
@@ -2029,6 +2071,12 @@ impl Backend for WgpuBackend {
     }
 
     fn propose_draft(&mut self, seq: SeqId, tokens: &[u32], max_draft: usize) -> Result<Vec<u32>> {
+        if self.drafter.is_none() {
+            if let Some(d) = self.q4_decoder.as_mut().filter(|d| d.mtp_armed()) {
+                // Qwen4 in-file MTP head: drafted entirely on the GPU graph.
+                return Ok(d.mtp_draft(&self.inner, &self.accel, seq, tokens, max_draft, false)?.0);
+            }
+        }
         if self.drafter.is_none() && self.loop_draft.is_some() {
             return self.loop_draft_propose(seq, tokens, max_draft);
         }

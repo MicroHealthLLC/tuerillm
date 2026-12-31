@@ -129,11 +129,13 @@ pub(crate) struct MtpW {
     /// One RMS over the whole `hc * n_embd` trunk residual (not per stream).
     hnorm: Vec<f32>,
     head: Hc,
+    #[allow(dead_code)]
     kv_dim: usize,
 }
 
 /// Host KV cache of the MTP layer of one sequence (the CPU oracle only).
 #[derive(Default)]
+#[allow(dead_code)]
 pub(crate) struct MtpKv {
     k: Vec<f32>,
     v: Vec<f32>,
@@ -1318,6 +1320,7 @@ impl CpuGgufBackend {
 // MTP (NextN) head: CPU reference (test oracle only; desktop drafting runs on the GPU graph).
 // ---------------------------------------------------------------------------------------------------------------
 
+#[allow(dead_code)]
 impl CpuGgufBackend {
     /// Whether the GGUF carries the in-file MTP head.
     pub(crate) fn q4_has_mtp(&self) -> bool {
@@ -1328,6 +1331,14 @@ impl CpuGgufBackend {
     pub(crate) fn q4_capture_hidden(&mut self) {
         if let Some(q) = self.qwen4.as_mut() {
             q.keep_h = true;
+        }
+    }
+
+    /// Test hook: forget the oracle's MTP KV of `seq` (after the target restarted from position 0).
+    #[cfg(test)]
+    pub(crate) fn q4_drop_mtp_kv(&mut self, seq: SeqId) {
+        if let Some(q) = self.qwen4.as_mut() {
+            q.mtp_kv.remove(&seq);
         }
     }
 
@@ -1411,12 +1422,7 @@ impl CpuGgufBackend {
     /// (the last token is not yet in the target), the target has run `tokens.len() - 1` positions with
     /// [`Self::q4_capture_hidden`] on. Catches the MTP KV up with the real hidden rows, then drafts `k` tokens
     /// greedily, each step feeding the MTP layer its own previous output. Returns the drafts and the logits rows.
-    pub(crate) fn q4_mtp_propose(
-        &mut self,
-        seq: SeqId,
-        tokens: &[u32],
-        k: usize,
-    ) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
+    pub(crate) fn q4_mtp_propose(&mut self, seq: SeqId, tokens: &[u32], k: usize) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
         let mut q = self.qwen4.take().context("missing Qwen4Model")?;
         let r = self.q4_mtp_propose_inner(&mut q, seq, tokens, k);
         self.qwen4 = Some(q);

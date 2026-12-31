@@ -968,8 +968,14 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
                     "auto" => explicit_draft,
                     _ => explicit_draft.or_else(|| loc.draft.clone()),
                 };
-                let backend = tllm_wgpu::load_desktop_backend_with_draft(path, budget, None, draft_path.as_deref())
-                    .with_context(|| format!("loading {} with tllm-wgpu desktop backend", m.name))?;
+                let backend = tllm_wgpu::load_desktop_backend_with_spec(
+                    path,
+                    budget,
+                    None,
+                    draft_path.as_deref(),
+                    &spec_mode_req,
+                )
+                .with_context(|| format!("loading {} with tllm-wgpu desktop backend", m.name))?;
                 // `tllm-wgpu` uses per-sequence contiguous KV storage, so disable block-level prefix sharing.
                 runtimes.push(runtime_from(&c, m, &g, &spec, vec![backend], chat_template_override.as_deref(), false)?);
             }
