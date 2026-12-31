@@ -58,13 +58,16 @@ pub struct Q35Config {
     /// The GGUF fuses `ssm_beta` / `ssm_alpha` into one per-key-head `ssm_ba` tensor (Qwen3-Next).
     pub fused_ba: bool,
     pub max_context: usize,
-    /// LFM2 (`lfm2` / `lfm2moe`): `recurrent` layers are gated short convs, attention is ungated with `head_dim` 64
+    /// Plain-attention families (`lfm2` / `lfm2moe` / `qwen3moe`): attention is ungated (any `head_dim` 64 / 128),
+    /// LFM2's `recurrent` layers are gated short convs, the router is sigmoid (LFM2) or softmax (Qwen3-MoE), no shared
+    /// expert. LFM2 details: `head_dim` 64
     /// (not 256), the FFN is dense for the first `n_dense_lead` layers and a sigmoid-routed MoE after (no shared expert).
-    pub lfm2: bool,
+    pub plain: bool,
     pub l_cache: usize,
     pub n_ff_dense: usize,
     pub n_dense_lead: usize,
     pub route_norm: bool,
+    pub route_sigmoid: bool,
     pub route_scale: f32,
 }
 
@@ -74,13 +77,14 @@ pub fn recurrent_layers(n_layers: usize, interval: usize) -> Vec<bool> {
 }
 
 impl Q35Config {
-    fn from_gguf_lfm2(g: &Gguf) -> Result<Self> {
+    fn from_gguf_plain(g: &Gguf) -> Result<Self> {
         let arch = g.architecture().unwrap_or("");
         let u = |k: &str| g.arch_key(k).and_then(Value::as_u64);
         let need = |k: &str| u(k).with_context(|| format!("missing {arch}.{k}"));
         let n_layers = need("block_count")? as usize;
         let hidden = need("embedding_length")? as usize;
         let n_heads = need("attention.head_count")? as usize;
+        let is_lfm = arch.starts_with("lfm2");
         let kv: Vec<u64> = match g.arch_key("attention.head_count_kv") {
             Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).collect(),
             Some(v) => vec![v.as_u64().unwrap_or(0); n_layers],
@@ -108,28 +112,45 @@ impl Q35Config {
             gdn_v_heads: 0,
             gdn_dim: 0,
             conv_k: 0,
-            recurrent: kv.iter().map(|&x| x == 0).collect(),
+            recurrent: if is_lfm { kv.iter().map(|&x| x == 0).collect() } else { vec![false; n_layers] },
             blocked_heads: false,
             fused_ba: false,
             max_context: u("context_length").unwrap_or(128000) as usize,
-            lfm2: true,
-            l_cache: need("shortconv.l_cache")? as usize,
-            n_ff_dense: need("feed_forward_length")? as usize,
-            n_dense_lead: if n_experts > 0 { u("leading_dense_block_count").unwrap_or(0) as usize } else { n_layers },
+            plain: true,
+            l_cache: if is_lfm { need("shortconv.l_cache")? as usize } else { 0 },
+            n_ff_dense: if is_lfm { need("feed_forward_length")? as usize } else { 0 },
+            n_dense_lead: if n_experts == 0 {
+                n_layers
+            } else if is_lfm {
+                u("leading_dense_block_count").unwrap_or(0) as usize
+            } else {
+                0
+            },
             route_norm: true,
+            route_sigmoid: is_lfm,
             route_scale: g.arch_key("expert_weights_scale").and_then(Value::as_f64).unwrap_or(0.0) as f32,
         };
         ensure!(cfg.n_kv > 0 && cfg.n_heads.is_multiple_of(cfg.n_kv), "bad attention head counts");
-        ensure!(cfg.head_dim == 64 && cfg.rot <= cfg.head_dim, "unsupported LFM2 head dim {}", cfg.head_dim);
-        ensure!(cfg.l_cache >= 2, "unsupported short-conv length {}", cfg.l_cache);
-        ensure!(cfg.hidden.is_multiple_of(256) && cfg.n_ff_dense.is_multiple_of(32), "unsupported LFM2 dims");
+        ensure!(
+            matches!(cfg.head_dim, 64 | 128) && cfg.rot <= cfg.head_dim && cfg.rot.is_multiple_of(2),
+            "unsupported head dim {}",
+            cfg.head_dim
+        );
+        ensure!(!is_lfm || cfg.l_cache >= 2, "unsupported short-conv length {}", cfg.l_cache);
+        ensure!(cfg.hidden.is_multiple_of(256) && cfg.n_ff_dense.is_multiple_of(32), "unsupported dims");
+        ensure!(is_lfm || n_experts > 0, "dense {arch} checkpoints are not supported by this backend");
+        ensure!(!is_lfm || cfg.head_dim == 64, "unsupported LFM2 head dim {}", cfg.head_dim);
+        ensure!(
+            is_lfm || (!g.has_tensor("blk.0.attn_q.bias") && u("expert_shared_feed_forward_length").unwrap_or(0) == 0),
+            "{arch} with attention biases or a shared expert is not supported by this backend"
+        );
         if cfg.n_experts > 0 {
             ensure!(
                 cfg.top_k <= 16 && cfg.n_experts <= 256 && cfg.n_ff_exp.is_multiple_of(32),
                 "unsupported LFM2 MoE dims"
             );
             ensure!(
-                u("expert_gating_func").unwrap_or(2) == 2,
+                !is_lfm || u("expert_gating_func").unwrap_or(2) == 2,
                 "LFM2 MoE with softmax gating is not supported (expected sigmoid)"
             );
         }
@@ -138,8 +159,8 @@ impl Q35Config {
 
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         let arch = g.architecture().unwrap_or("");
-        if matches!(arch, "lfm2" | "lfm2moe") {
-            return Self::from_gguf_lfm2(g);
+        if matches!(arch, "lfm2" | "lfm2moe" | "qwen3moe") {
+            return Self::from_gguf_plain(g);
         }
         ensure!(matches!(arch, "qwen35moe" | "qwen3next"), "not a Qwen3.5-family MoE GGUF (architecture {arch:?})");
         let u = |k: &str| g.arch_key(k).and_then(Value::as_u64);
@@ -184,11 +205,12 @@ impl Q35Config {
             },
             fused_ba: g.has_tensor("blk.0.ssm_ba.weight"),
             max_context: u("context_length").unwrap_or(262144) as usize,
-            lfm2: false,
+            plain: false,
             l_cache: 0,
             n_ff_dense: 0,
             n_dense_lead: 0,
             route_norm: true,
+            route_sigmoid: false,
             route_scale: 0.0,
         };
         ensure!(cfg.head_dim == 256 && cfg.gdn_dim == 128, "unsupported Qwen3.5 head dims");
@@ -214,7 +236,7 @@ impl Q35Config {
         self.gdn_v_heads * self.gdn_dim
     }
     fn layer_is_dense(&self, i: usize) -> bool {
-        self.lfm2 && i < self.n_dense_lead
+        self.plain && i < self.n_dense_lead
     }
     fn kv_row(&self) -> usize {
         self.n_kv * self.head_dim
@@ -249,11 +271,13 @@ struct Q35Kernels {
     attn_prep: CudaFunction,
     attn: CudaFunction,
     kq_to_q8: CudaFunction,
+    kq_to_q8_sb: CudaFunction,
     attn_gate: CudaFunction,
     l2_conv: CudaFunction,
     l2_conv_state: CudaFunction,
     l2_attn_prep: CudaFunction,
     l2_route: CudaFunction,
+    l2_attn: CudaFunction,
 }
 
 impl Q35Kernels {
@@ -292,11 +316,13 @@ impl Q35Kernels {
             attn_prep: f("q4_attn_prep_f32")?,
             attn: f("q4_attn_f32")?,
             kq_to_q8: f("q35_kq_to_q8_0")?,
+            kq_to_q8_sb: f("q35_kq_to_q8_0_sb")?,
             attn_gate: f("q35_attn_gate_f32")?,
             l2_conv: f("l2_shortconv_f32")?,
             l2_conv_state: f("l2_shortconv_state_f32")?,
             l2_attn_prep: f("l2_attn_prep_f32")?,
             l2_route: f("l2_route_f32")?,
+            l2_attn: f("l2_attn_f32")?,
         })
     }
 }
@@ -490,7 +516,7 @@ fn load_layer(g: &Gguf, s: &Arc<CudaStream>, cfg: &Q35Config, i: usize) -> Resul
             k_norm: v("attn_k_norm.weight")?,
         })))
     };
-    let mixer = if cfg.lfm2 {
+    let mixer = if cfg.plain {
         if cfg.recurrent[i] {
             let hb = format!("{p}.shortconv.conv.bias");
             Mixer::Conv(Box::new(ConvW {
@@ -590,6 +616,8 @@ struct KvLayer {
 }
 
 struct SeqState {
+    /// execution lane (stream + scratch) of this sequence's decode steps
+    lane: usize,
     len: usize,
     gdn: Vec<GdnState>,
     kv: Vec<KvLayer>,
@@ -597,6 +625,7 @@ struct SeqState {
 }
 
 struct Scratch {
+    rows: usize,
     res: CudaSlice<f32>,
     xn: CudaSlice<f32>,
     blk: CudaSlice<f32>,
@@ -656,10 +685,11 @@ impl Scratch {
         let d = cfg.hidden;
         let nh_hd = cfg.n_heads * cfg.head_dim;
         Ok(Self {
+            rows,
             res: f(rows * d)?,
             xn: f(rows * d)?,
             blk: f(rows * d)?,
-            qkv: f(rows * cfg.conv_dim().max(if cfg.lfm2 { 3 * d } else { 0 }))?,
+            qkv: f(rows * cfg.conv_dim().max(if cfg.plain { 3 * d } else { 0 }))?,
             z: f(rows * cfg.value_dim())?,
             ba: f(rows * 2 * cfg.gdn_v_heads)?,
             conv_out: f(rows * cfg.conv_dim())?,
@@ -667,7 +697,7 @@ impl Scratch {
             kn: f(rows * cfg.gdn_k_heads * 128)?,
             bd: f(rows * 2 * cfg.gdn_v_heads)?,
             y_raw: f(rows * cfg.value_dim())?,
-            yn: f(rows * cfg.value_dim().max(if cfg.lfm2 { d } else { 0 }))?,
+            yn: f(rows * cfg.value_dim().max(if cfg.plain { d } else { 0 }))?,
             qfull: f(rows * 2 * nh_hd)?,
             kproj: f(rows * cfg.kv_row())?,
             vproj: f(rows * cfg.kv_row())?,
@@ -693,7 +723,7 @@ impl Scratch {
             samp_inv_t: f(1)?,
             samp_seed: s.alloc_zeros::<u64>(1)?,
             a_xn: act(rows * d)?,
-            a_v: act(rows * cfg.value_dim().max(nh_hd).max(if cfg.lfm2 { d } else { 0 }))?,
+            a_v: act(rows * cfg.value_dim().max(nh_hd).max(if cfg.plain { d } else { 0 }))?,
             a_shm: act(rows * cfg.n_ff_shared)?,
             a_mid: act(rows * cfg.top_k * cfg.n_ff_exp)?,
             dg: f(rows * cfg.n_ff_dense)?,
@@ -719,6 +749,14 @@ pub struct Q35LoadOpts {
     pub kv_block_size: usize,
     pub max_context: usize,
     pub max_rows: usize,
+}
+
+/// A parked execution lane: its own stream pair and (decode-sized) scratch, so decode steps of different sequences can
+/// run concurrently on the GPU. The active lane's parts live in the backend's `s` / `s2` / `sc` fields.
+struct Lane {
+    s: Arc<CudaStream>,
+    s2: Arc<CudaStream>,
+    sc: Option<Scratch>,
 }
 
 pub struct Qwen35Backend {
@@ -747,6 +785,10 @@ pub struct Qwen35Backend {
     skip: Vec<String>,
     pf_moe: std::cell::RefCell<PfCache>,
     pf_min: usize,
+    n_lanes: usize,
+    active: usize,
+    lanes: Vec<Option<Lane>>,
+    next_lane: usize,
 }
 
 struct SendGraph(CudaGraph);
@@ -832,6 +874,10 @@ impl Qwen35Backend {
             capturing: std::cell::Cell::new(false),
             graphs_broken: std::cell::Cell::new(false),
             pf_moe: Default::default(),
+            n_lanes: std::env::var("TLLM_Q35_LANES").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize).max(1),
+            active: 0,
+            lanes: Vec::new(),
+            next_lane: 0,
             pf_min: std::env::var("TLLM_Q35_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(48),
             skip: std::env::var("TLLM_Q35_SKIP").map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default(),
         })
@@ -841,7 +887,7 @@ impl Qwen35Backend {
         let c = &self.cfg;
         let mut gdn = Vec::new();
         for r in &c.recurrent {
-            if *r && c.lfm2 {
+            if *r && c.plain {
                 gdn.push(GdnState {
                     s: self.s.alloc_zeros::<f32>(1)?,
                     conv: self.s.alloc_zeros::<f32>(c.hidden * (c.l_cache - 1))?,
@@ -853,7 +899,7 @@ impl Qwen35Backend {
                 });
             }
         }
-        Ok(SeqState { len: 0, gdn, kv: Vec::new(), cap: 0 })
+        Ok(SeqState { lane: 0, len: 0, gdn, kv: Vec::new(), cap: 0 })
     }
 
     fn reset_state(&self, st: &mut SeqState) -> Result<()> {
@@ -888,13 +934,51 @@ impl Qwen35Backend {
         }
         st.kv = kv;
         st.cap = new_cap;
+        // the new buffers were zero-filled / copied on this stream; the sequence's lane stream must see them
+        self.s.synchronize()?;
+        Ok(())
+    }
+
+    /// Make `lane` the active execution lane (`s` / `s2` / scratch / kernel stream).
+    fn activate(&mut self, lane: usize) -> Result<()> {
+        if lane == self.active {
+            return Ok(());
+        }
+        while self.lanes.len() <= lane.max(self.active) {
+            self.lanes.push(None);
+        }
+        let target = match self.lanes[lane].take() {
+            Some(l) => l,
+            None => {
+                let (s, s2) = (self.ctx.new_stream()?, self.ctx.new_stream()?);
+                let sc = Scratch::new(&s, &self.cfg, 1)?;
+                s.synchronize()?;
+                Lane { s, s2, sc: Some(sc) }
+            }
+        };
+        let cur = Lane {
+            s: std::mem::replace(&mut self.s, target.s),
+            s2: std::mem::replace(&mut self.s2, target.s2),
+            sc: self.sc.borrow_mut().take(),
+        };
+        *self.sc.borrow_mut() = target.sc;
+        self.lanes[self.active] = Some(cur);
+        self.active = lane;
+        self.k.set_stream(self.s.clone());
         Ok(())
     }
 
     fn ensure_state(&mut self, seq: SeqId, start_pos: usize) -> Result<SeqState> {
         let mut st = match self.seqs.remove(&seq) {
             Some(st) => st,
-            None => self.new_state()?,
+            None => {
+                let mut st = self.new_state()?;
+                st.lane = self.next_lane % self.n_lanes;
+                self.next_lane += 1;
+                // the zero-fill ran on the active stream; other lanes' streams must see it
+                self.s.synchronize()?;
+                st
+            }
         };
         if st.len == start_pos {
             return Ok(st);
@@ -1114,24 +1198,18 @@ impl Qwen35Backend {
         }
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         if m == 1 {
-            let max_blocks = (kv.k.len() / (c.kv_row() * 2)).div_ceil(16) as u32;
-            self.k.paged_attn_decode_graph(
-                &mut sc.aout,
-                &sc.qout,
-                &kv.k,
-                &kv.v,
-                &sc.tbl,
-                &sc.dlen,
-                max_blocks,
-                16,
-                nh,
-                nkv,
-                hd,
-                scale,
-                0,
-                0.0,
-                0,
-            )?;
+            let mut lb = self.s.launch_builder(&self.qk.l2_attn);
+            lb.arg(&mut sc.aout)
+                .arg(&sc.qout)
+                .arg(&kv.k)
+                .arg(&kv.v)
+                .arg(&sc.dpos)
+                .arg(&nh)
+                .arg(&nkv)
+                .arg(&hd)
+                .arg(&scale);
+            // SAFETY: the cache holds `pos0 + 1` tokens; one block per head.
+            unsafe { lb.launch(cfg1((1, nh), 128)) }?;
             self.quant(&mut sc.a_v, &sc.aout, c.n_heads * c.head_dim)?;
         } else {
             self.k.paged_attn_prefill(
@@ -1257,17 +1335,17 @@ impl Qwen35Backend {
                 unsafe { lb.launch(cfg1((d.div_ceil(4), 1), 128)) }?;
             }
         }
-        if c.lfm2 {
+        if c.plain {
             w.router.matmul(&self.k, &mut sc.logits_r, &sc.xn, None, m as u32)?;
             let null = 0u64;
-            let (norm, scale) = (u32::from(c.route_norm), c.route_scale);
+            let (norm, scale, sig) = (u32::from(c.route_norm), c.route_scale, u32::from(c.route_sigmoid));
             let mut lb = self.s.launch_builder(&self.qk.l2_route);
             lb.arg(&mut sc.ids).arg(&mut sc.wts).arg(&sc.logits_r);
             match &w.bias {
                 Some(b) => lb.arg(b),
                 None => lb.arg(&null),
             };
-            lb.arg(&ne).arg(&tk).arg(&norm).arg(&scale);
+            lb.arg(&ne).arg(&tk).arg(&norm).arg(&scale).arg(&sig);
             // SAFETY: buffers sized for `rows >= m`, `n_experts <= 256`.
             unsafe { lb.launch(cfg1((m as u32, 1), 32)) }?;
         } else if let (1, true, Some(sh)) = (m, w.router.ty == GgmlType::F32, sh) {
@@ -1372,9 +1450,10 @@ impl Qwen35Backend {
         let pf = st.map.get(&key).or(st.shared.as_ref()).context("prefill buffers")?;
         let conv = |dst: &CudaSlice<u64>, e: &Experts, n_in: usize, rows: usize| -> Result<()> {
             let (ni, nr, ty) = (n_in as u32, rows as u32, e.ty as u32);
-            let mut lb = self.s.launch_builder(&self.qk.kq_to_q8);
+            let sb = matches!(e.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K) && n_in.is_multiple_of(256);
+            let mut lb = self.s.launch_builder(if sb { &self.qk.kq_to_q8_sb } else { &self.qk.kq_to_q8 });
             lb.arg(dst).arg(&e.ptrs).arg(&ni).arg(&nr).arg(&ty);
-            let gx = ((rows * (n_in / 32)).div_ceil(8)) as u32;
+            let gx = ((rows * (n_in / if sb { 256 } else { 32 })).div_ceil(8)) as u32;
             // SAFETY: every expert matrix of both tables holds `rows * n_in` elements of its type.
             unsafe { lb.launch(cfg1((gx, ne as u32), 256)) }?;
             Ok(())
@@ -1477,7 +1556,7 @@ impl Qwen35Backend {
                 }
                 Mixer::Attn(w) => {
                     if !self.skip("attn") {
-                        if c.lfm2 {
+                        if c.plain {
                             self.run_attn_l2(sc, w, &mut st.kv[ai], m, st.len)?;
                         } else {
                             self.run_attn(sc, w, &mut st.kv[ai], m, st.len)?;
@@ -1579,6 +1658,8 @@ impl Qwen35Backend {
         let m = tokens.len();
         ensure!(m >= 1 && m <= self.max_rows, "chunk of {m} rows (max {})", self.max_rows);
         let mut st = self.ensure_state(seq, start_pos)?;
+        // chunks of several rows need the full-size scratch of lane 0; single-row decode steps use the sequence's lane
+        self.activate(if m == 1 { st.lane } else { 0 })?;
         let r = self.run_chunk_inner(seq, &mut st, tokens, start_pos, want);
         if r.is_ok() {
             st.len = start_pos + m;
@@ -1614,9 +1695,25 @@ impl Qwen35Backend {
         start_pos: usize,
         want: &Want,
     ) -> Result<Out> {
+        self.launch_chunk(sc, seq, st, tokens, start_pos, want)?;
+        self.collect_chunk(sc, want, tokens.len())
+    }
+
+    /// Enqueue everything of one chunk (inputs, the device step / decode graph, argmax / sampling kernels) without
+    /// waiting for the GPU.
+    fn launch_chunk(
+        &self,
+        sc: &mut Scratch,
+        seq: SeqId,
+        st: &mut SeqState,
+        tokens: &[u32],
+        start_pos: usize,
+        want: &Want,
+    ) -> Result<()> {
         let c = &self.cfg;
         let m = tokens.len();
         let need_logits = !matches!(want, Want::None);
+        ensure!(m <= sc.rows, "chunk of {m} rows on a lane with {} rows of scratch", sc.rows);
         self.upload_inputs(sc, tokens, start_pos)?;
         let graphed = m == 1
             && need_logits
@@ -1628,24 +1725,11 @@ impl Qwen35Backend {
             self.device_step(sc, st, m, need_logits)?;
         }
         if !need_logits {
-            self.s.synchronize()?;
-            return Ok(Out::None);
+            return Ok(());
         }
         let v = c.vocab;
-        let full = |sc: &Scratch| -> Result<Out> {
-            let mut out = vec![0.0f32; v];
-            self.s.memcpy_dtoh(&sc.logits, &mut out)?;
-            self.s.synchronize()?;
-            Ok(Out::Logits(out))
-        };
-        let out = match want {
-            Want::Greedy => {
-                self.k.argmax_rows(&mut sc.arg_out, &sc.logits, 1, v as u32)?;
-                let mut id = [0u32; 1];
-                self.s.memcpy_dtoh(&sc.arg_out, &mut id)?;
-                self.s.synchronize()?;
-                Out::Greedy(id[0])
-            }
+        match want {
+            Want::Greedy => self.k.argmax_rows(&mut sc.arg_out, &sc.logits, 1, v as u32)?,
             Want::Sample(rs) if self.k.has_sample_candidates() => {
                 let inv_t = [rs.inv_temperature()];
                 let seed = [rs.seed];
@@ -1661,6 +1745,33 @@ impl Qwen35Backend {
                     v as u32,
                     128,
                 )?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Wait for the chunk launched by [`Self::launch_chunk`] and read its result back.
+    fn collect_chunk(&self, sc: &mut Scratch, want: &Want, _m: usize) -> Result<Out> {
+        if matches!(want, Want::None) {
+            self.s.synchronize()?;
+            return Ok(Out::None);
+        }
+        let v = self.cfg.vocab;
+        let full = |sc: &Scratch| -> Result<Out> {
+            let mut out = vec![0.0f32; v];
+            self.s.memcpy_dtoh(&sc.logits, &mut out)?;
+            self.s.synchronize()?;
+            Ok(Out::Logits(out))
+        };
+        let out = match want {
+            Want::Greedy => {
+                let mut id = [0u32; 1];
+                self.s.memcpy_dtoh(&sc.arg_out, &mut id)?;
+                self.s.synchronize()?;
+                Out::Greedy(id[0])
+            }
+            Want::Sample(rs) if self.k.has_sample_candidates() => {
                 let mut row = vec![0.0f32; SAMPLE_OUT_STRIDE];
                 self.s.memcpy_dtoh(&sc.samp_out.slice(0..SAMPLE_OUT_STRIDE), &mut row)?;
                 self.s.synchronize()?;
@@ -1677,7 +1788,85 @@ impl Qwen35Backend {
         Ok(out)
     }
 
+    /// One decode step (a single row) for every item, the sequences spread over the execution lanes so their kernels
+    /// overlap on the GPU. Items that share a lane run in later rounds.
+    fn forward_decode_batch(&mut self, items: &[ForwardItem], wants: &[Want]) -> Result<Vec<Out>> {
+        let n = items.len();
+        let mut res: Vec<Option<Out>> = (0..n).map(|_| None).collect();
+        let mut pending: Vec<usize> = (0..n).collect();
+        while !pending.is_empty() {
+            let mut used = std::collections::HashSet::new();
+            let (mut round, mut rest) = (Vec::new(), Vec::new());
+            for &i in &pending {
+                let lane = match self.seqs.get(&items[i].seq) {
+                    Some(st) => st.lane,
+                    None => self.next_lane % self.n_lanes,
+                };
+                if used.insert(lane) {
+                    round.push(i);
+                } else {
+                    rest.push(i);
+                }
+            }
+            let mut flight: Vec<(usize, SeqState)> = Vec::new();
+            let mut failed: Option<anyhow::Error> = None;
+            for &i in &round {
+                let it = &items[i];
+                let go = (|| -> Result<SeqState> {
+                    let mut st = self.ensure_state(it.seq, it.start_pos)?;
+                    self.activate(st.lane)?;
+                    self.ensure_cap(&mut st, it.start_pos + 1)?;
+                    let mut sc = self.sc.borrow_mut().take().expect("scratch in use");
+                    let r = self.launch_chunk(&mut sc, it.seq, &mut st, &it.tokens, it.start_pos, &wants[i]);
+                    *self.sc.borrow_mut() = Some(sc);
+                    if let Err(e) = r {
+                        st.len = usize::MAX;
+                        self.seqs.insert(it.seq, st);
+                        return Err(e);
+                    }
+                    Ok(st)
+                })();
+                match go {
+                    Ok(st) => flight.push((i, st)),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            for (i, mut st) in flight {
+                let it = &items[i];
+                self.activate(st.lane)?;
+                let mut sc = self.sc.borrow_mut().take().expect("scratch in use");
+                let r = self.collect_chunk(&mut sc, &wants[i], 1);
+                *self.sc.borrow_mut() = Some(sc);
+                match r {
+                    Ok(o) => {
+                        st.len = it.start_pos + 1;
+                        res[i] = Some(o);
+                    }
+                    Err(e) => {
+                        st.len = usize::MAX;
+                        failed.get_or_insert(e);
+                    }
+                }
+                self.seqs.insert(it.seq, st);
+            }
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            pending = rest;
+        }
+        Ok(res.into_iter().map(|o| o.expect("decode result")).collect())
+    }
+
     fn forward_wanted(&mut self, items: &[ForwardItem], wants: &[Want]) -> Result<Vec<Out>> {
+        if items.len() > 1
+            && self.n_lanes > 1
+            && items.iter().zip(wants).all(|(it, w)| it.tokens.len() == 1 && it.need_logits && !matches!(w, Want::None))
+        {
+            return self.forward_decode_batch(items, wants);
+        }
         let mut out = Vec::new();
         for (it, want) in items.iter().zip(wants) {
             let mut done = 0usize;
@@ -1931,6 +2120,7 @@ mod tests {
         let mut next = l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
         let mut pos = 32;
         let mut t_start = std::time::Instant::now();
+        let mut single_toks = vec![];
         for step in 0..136 {
             if step == 8 {
                 t_start = std::time::Instant::now();
@@ -1939,10 +2129,50 @@ mod tests {
                 StepLogits::GreedyToken(t) => t,
                 StepLogits::Full(_) => 0,
             };
+            single_toks.push(next);
             pos += 1;
         }
         eprintln!("BENCH tg128 {:.1} tok/s", 128.0 / t_start.elapsed().as_secs_f64());
         be.prof_report();
+        // concurrent decode: N sequences, one greedy step each per forward (continuous-batching shape)
+        for n in std::env::var("TLLM_Q35_USERS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.parse::<usize>().ok()).collect::<Vec<_>>())
+            .unwrap_or_default()
+        {
+            let seqs: Vec<u64> = (0..n as u64).map(|i| 100 + i).collect();
+            let mut nexts = vec![0u32; n];
+            for (i, &sq) in seqs.iter().enumerate() {
+                let p: Vec<u32> = toks(32).into_iter().map(|t| t + i as u32).collect();
+                let l = be.forward(&[mk(sq, p, 0, true)]).unwrap().remove(0);
+                nexts[i] = l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+            }
+            let mut pos = 32;
+            let mut t0 = std::time::Instant::now();
+            let mut user0 = vec![];
+            for step in 0..72 {
+                if step == 8 {
+                    t0 = std::time::Instant::now();
+                }
+                let items: Vec<ForwardItem> =
+                    seqs.iter().enumerate().map(|(i, &sq)| mk(sq, vec![nexts[i]], pos, true)).collect();
+                let fg = vec![true; n];
+                for (i, r) in be.forward_step(&items, &fg).unwrap().into_iter().enumerate() {
+                    if let StepLogits::GreedyToken(t) = r {
+                        nexts[i] = t;
+                    }
+                }
+                user0.push(nexts[0]);
+                pos += 1;
+            }
+            // user 0 runs the same prompt as the single-stream pass above: its greedy tokens must be identical
+            assert_eq!(&user0[..], &single_toks[..user0.len()], "concurrent decode diverged from single-stream decode");
+            let el = t0.elapsed().as_secs_f64();
+            eprintln!("BENCH {n}u aggregate {:.1} tok/s ({:.1} per user)", 64.0 * n as f64 / el, 64.0 / el);
+            for sq in seqs {
+                be.release(sq);
+            }
+        }
     }
 
     /// `TLLM_Q35_MODEL=<gguf>` + `TLLM_Q35_PROMPT=<comma ids>`: prints the prefill top-8 logits (id:logit) and 16

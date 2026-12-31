@@ -1170,6 +1170,106 @@ pub unsafe extern "ptx-kernel" fn l2_attn_prep_f32(
     }
 }
 
+/// Ungated GQA decode attention over the contiguous f16 cache for `hd` in {64, 128}: one block (4 warps, lane owns
+/// `hd / 32` dims) per `(row, head)`; row `r` attends to positions `0..=*dpos + r`. No shared scratch buffers, so
+/// several sequences can run it concurrently. `out[row, h, :] = softmax(q k^T * scale) v`.
+/// Launch: grid `(rows, n_head)`, block 128.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn l2_attn_f32(
+    out: *mut f32,
+    q: *const f32,
+    kc: *const u16,
+    vc: *const u16,
+    dpos: *const u32,
+    n_head: u32,
+    n_kv: u32,
+    hd: u32,
+    scale: f32,
+) {
+    let sm = smem_f32();
+    let row = _block_idx_x() as usize;
+    let h = _block_idx_y() as usize;
+    let tid = _thread_idx_x() as usize;
+    let warp = tid >> 5;
+    let lane = tid & 31;
+    let hdu = hd as usize;
+    let dpl = hdu / 32;
+    let j = h / (n_head / n_kv) as usize;
+    let kv_stride = n_kv as usize * hdu;
+    let qp = q.add(row * n_head as usize * hdu + h * hdu + lane * dpl);
+    let mut qv = [0.0f32; 4];
+    let mut i = 0;
+    while i < dpl {
+        qv[i] = *qp.add(i) * scale;
+        i += 1;
+    }
+    let pos = *dpos as usize + row;
+    let mut m = f32::NEG_INFINITY;
+    let mut l = 0.0f32;
+    let mut acc = [0.0f32; 4];
+    let mut idx = warp;
+    while idx <= pos {
+        let kb = kc.add(idx * kv_stride + j * hdu + lane * dpl);
+        let mut d = 0.0f32;
+        i = 0;
+        while i < dpl {
+            d += qv[i] * h2f(*kb.add(i));
+            i += 1;
+        }
+        let s = warp_sum(d);
+        let mn = if s > m { s } else { m };
+        let corr = math::expf(m - mn);
+        let p = math::expf(s - mn);
+        l = l * corr + p;
+        let vb = vc.add(idx * kv_stride + j * hdu + lane * dpl);
+        i = 0;
+        while i < dpl {
+            acc[i] = acc[i] * corr + p * h2f(*vb.add(i));
+            i += 1;
+        }
+        m = mn;
+        idx += 4;
+    }
+    let base = sm.add(warp * (hdu + 2));
+    if lane == 0 {
+        *base = m;
+        *base.add(1) = l;
+    }
+    i = 0;
+    while i < dpl {
+        *base.add(2 + lane * dpl + i) = acc[i];
+        i += 1;
+    }
+    _syncthreads();
+    let mut mm = f32::NEG_INFINITY;
+    let mut w = 0;
+    while w < 4 {
+        let x = *sm.add(w * (hdu + 2));
+        if x > mm {
+            mm = x;
+        }
+        w += 1;
+    }
+    let mut dd = tid;
+    while dd < hdu {
+        let mut num = 0.0f32;
+        let mut den = 0.0f32;
+        w = 0;
+        while w < 4 {
+            let b = sm.add(w * (hdu + 2));
+            let wm = *b;
+            if wm > f32::NEG_INFINITY {
+                let c = math::expf(wm - mm);
+                den += *b.add(1) * c;
+                num += *b.add(2 + dd) * c;
+            }
+            w += 1;
+        }
+        *out.add(row * n_head as usize * hdu + h * hdu + dd) = num / den;
+        dd += 128;
+    }
+}
+
 /// Sigmoid router: `p = sigmoid(logit)`, experts are picked by `p + bias`, the weights are the unbiased `p`
 /// (optionally normalised over the selected set, then multiplied by `scale` when non-zero). `bias` may be null,
 /// `n_exp <= 256`. Launch: grid `(rows, 1)`, block 32.
@@ -1183,6 +1283,7 @@ pub unsafe extern "ptx-kernel" fn l2_route_f32(
     top_k: u32,
     norm: u32,
     scale: f32,
+    sigmoid: u32,
 ) {
     let row = _block_idx_x() as usize;
     let lane = _thread_idx_x() as usize;
@@ -1190,13 +1291,43 @@ pub unsafe extern "ptx-kernel" fn l2_route_f32(
     let mut p = [0.0f32; 8];
     let mut rk = [f32::NEG_INFINITY; 8];
     let mut i = 0usize;
+    let mut mx = f32::NEG_INFINITY;
+    if sigmoid == 0 {
+        while i < 8 {
+            let e = lane + 32 * i;
+            if e < n_exp as usize {
+                let l = *lg.add(e);
+                if l > mx {
+                    mx = l;
+                }
+            }
+            i += 1;
+        }
+        mx = warp_max(mx);
+        i = 0;
+    }
+    let mut den = 0.0f32;
     while i < 8 {
         let e = lane + 32 * i;
         if e < n_exp as usize {
-            p[i] = math::sigmoid_one(*lg.add(e));
+            if sigmoid != 0 {
+                p[i] = math::sigmoid_one(*lg.add(e));
+            } else {
+                p[i] = math::expf(*lg.add(e) - mx);
+                den += p[i];
+            }
             rk[i] = p[i] + if bias.is_null() { 0.0 } else { *bias.add(e) };
         }
         i += 1;
+    }
+    if sigmoid == 0 {
+        let inv = 1.0 / warp_sum(den);
+        i = 0;
+        while i < 8 {
+            p[i] *= inv;
+            rk[i] *= inv;
+            i += 1;
+        }
     }
     let mut total = 0.0f32;
     let mut k = 0u32;
@@ -2353,6 +2484,100 @@ pub unsafe extern "ptx-kernel" fn q35_kq_to_q8_0(
         *(dst as *mut u16) = f2h(d);
     }
     *dst.add(2 + lane as usize) = (qi as i8) as u8;
+}
+
+/// Superblock-per-warp variant of [`q35_kq_to_q8_0`] for Q4_K / Q5_K / Q6_K rows with `n_in % 256 == 0`: a warp decodes
+/// one 256-element super-block (8 sub-blocks, lane `l` owns element `l` of every sub-block) with one set of header
+/// loads, then re-quantizes the 8 sub-blocks to `Q8_0` with 8 independent warp reductions (ILP).
+/// Launch: grid `(ceil(n_rows * n_in / 256 / 8), n_exp)`, block 256.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q35_kq_to_q8_0_sb(
+    dst_ptrs: *const u64,
+    src_ptrs: *const u64,
+    n_in: u32,
+    n_rows: u32,
+    ty: u32,
+) {
+    let e = _block_idx_y() as usize;
+    let t = _thread_idx_x() as usize;
+    let lane = t & 31;
+    let nsb = n_in as usize / 256;
+    let sbi = _block_idx_x() as usize * 8 + (t >> 5);
+    if sbi >= n_rows as usize * nsb {
+        return;
+    }
+    let (row, sb) = (sbi / nsb, sbi % nsb);
+    let sz = if ty == 12 {
+        144
+    } else if ty == 13 {
+        176
+    } else {
+        210
+    };
+    let sbp = (*src_ptrs.add(e) as *const u8).add(row * math::gguf_row_bytes(n_in as usize, ty) + sb * sz);
+    let mut v = [0.0f32; 8];
+    if ty == 12 || ty == 13 {
+        let d = h2f(*(sbp as *const u16));
+        let dmin = h2f(*(sbp.add(2) as *const u16));
+        let qs = sbp.add(if ty == 12 { 16 } else { 48 });
+        let mut b = [0u8; 4];
+        let mut p = 0usize;
+        while p < 4 {
+            b[p] = *qs.add(32 * p + lane);
+            p += 1;
+        }
+        let qh = if ty == 13 { *sbp.add(16 + lane) } else { 0u8 };
+        let mut j = 0usize;
+        while j < 8 {
+            let (sc, mn) = k4_scale_min(sbp.add(4), j as u32);
+            let byte = b[j >> 1];
+            let nib = if j & 1 != 0 { byte >> 4 } else { byte & 15 };
+            let hi = (qh >> j) & 1;
+            let q = (nib | (hi << 4)) as f32;
+            v[j] = d * sc as f32 * q - dmin * mn as f32;
+            j += 1;
+        }
+    } else {
+        let d = h2f(ld_u16_a2(sbp.add(208)));
+        let mut hf = 0usize;
+        while hf < 2 {
+            let l0 = *sbp.add(64 * hf + lane);
+            let l1 = *sbp.add(64 * hf + 32 + lane);
+            let h = *sbp.add(128 + 32 * hf + lane);
+            let mut k = 0usize;
+            while k < 4 {
+                let lb = if k & 1 != 0 { l1 } else { l0 };
+                let nib = if k >= 2 { lb >> 4 } else { lb & 15 };
+                let hb = (h >> (2 * k)) & 3;
+                let q = ((nib | (hb << 4)) as i32 - 32) as f32;
+                let sc = *(sbp.add(192 + 8 * hf + (lane >> 4) + 2 * k) as *const i8) as f32;
+                v[4 * hf + k] = d * sc * q;
+                k += 1;
+            }
+            hf += 1;
+        }
+    }
+    let dst = (*dst_ptrs.add(e) as *mut u8).add((row * (n_in as usize / 32) + sb * 8) * 34);
+    let mut j = 0usize;
+    while j < 8 {
+        let x = v[j];
+        let av = if x < 0.0 { -x } else { x };
+        let amax = warp_max(av);
+        let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        let sc = x * id;
+        let mut qi = if sc >= 0.0 { (sc + 0.5) as i32 } else { (sc - 0.5) as i32 };
+        if qi > 127 {
+            qi = 127;
+        } else if qi < -127 {
+            qi = -127;
+        }
+        let o = dst.add(j * 34);
+        if lane == 0 {
+            *(o as *mut u16) = f2h(amax / 127.0);
+        }
+        *o.add(2 + lane) = (qi as i8) as u8;
+        j += 1;
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
