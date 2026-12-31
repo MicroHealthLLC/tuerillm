@@ -164,6 +164,8 @@ struct LingKernels {
     moe_down: CudaFunction,
     dequant: CudaFunction,
     gemv_f32: CudaFunction,
+    moe_up_q8: CudaFunction,
+    moe_down_q8: CudaFunction,
     moe_sched: CudaFunction,
     moe_combine: CudaFunction,
     /// grouped tensor-core expert GEMM (`sm_80+` PTX only)
@@ -206,6 +208,8 @@ impl LingKernels {
             moe_down: f("ling_moe_down_f32")?,
             dequant: f("ling_dequant_bf16_f32")?,
             gemv_f32: f("ling_gemv_f32_rows")?,
+            moe_up_q8: f("ling_moe_up_q8_f32")?,
+            moe_down_q8: f("ling_moe_down_q8_f32")?,
             moe_sched: f("ling_moe_sched_f32")?,
             moe_combine: f("ling_moe_combine_f32")?,
             moe_gemm: module.load_function("ling_moe_gemm_f32").ok(),
@@ -230,10 +234,10 @@ fn with_maxnreg(src: String, name: &str, n: u32) -> String {
 }
 
 /// Rows from which the MoE uses the grouped tensor-core GEMM instead of the per-pair GEMVs.
-const GROUPED_MIN_ROWS: usize = 4;
+const GROUPED_MIN_ROWS: usize = 12;
 
 /// Rows from which the dense (attention / shared-expert / dense-FFN) projections use dequant-to-bf16 + tensor cores.
-const DENSE_MIN_ROWS: usize = 8;
+const DENSE_MIN_ROWS: usize = 12;
 
 fn cfg1(grid: (u32, u32), block: u32) -> LaunchConfig {
     LaunchConfig { grid_dim: (grid.0, grid.1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0 }
@@ -414,6 +418,8 @@ struct Scratch {
     a_qa: CudaSlice<u8>,
     // per-step metadata
     ids_in: CudaSlice<u32>,
+    /// `ActQ8` of the routed experts' mid activations (decode path)
+    a_mid: CudaSlice<u8>,
     // grouped MoE prefill
     order: CudaSlice<u32>,
     tiles: CudaSlice<u32>,
@@ -490,6 +496,7 @@ impl Scratch {
             a_dn: act(rows * c.n_ff_dense)?,
             a_qa: act(rows * c.q_lora.max(32))?,
             ids_in: u(rows)?,
+            a_mid: act(rows * c.top_k * c.n_ff_exp)?,
             order: u(rows * c.top_k)?,
             tiles: u(3 * (rows * c.top_k / 64 + c.n_experts + 1))?,
             ntiles: u(1)?,
@@ -559,6 +566,7 @@ pub struct LingBackend {
     /// `TLLM_LING_SKIP=kda,mla,moe,shared` (timing experiments only: the output is garbage)
     skip: std::cell::RefCell<String>,
     grouped_min: usize,
+    dense_min: usize,
     gemm_dbg: u32,
     /// bf16 dequantisation scratch (weight, activation) of the dense prefill GEMM, grown on demand
     dense_scratch: std::cell::RefCell<DenseScratch>,
@@ -804,6 +812,7 @@ impl LingBackend {
             skip: std::cell::RefCell::new(std::env::var("TLLM_LING_SKIP").unwrap_or_default()),
             dense_scratch: std::cell::RefCell::new(dense_scratch),
             gemm_dbg: std::env::var("TLLM_LING_GEMM_DBG").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            dense_min: std::env::var("TLLM_LING_DENSE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(DENSE_MIN_ROWS),
             grouped_min: std::env::var("TLLM_LING_GROUPED_MIN")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -897,7 +906,7 @@ impl LingBackend {
         if self.k.gemm_pipe_min_m().is_none() {
             return Ok(false);
         }
-        if m < DENSE_MIN_ROWS
+        if m < self.dense_min
             || !w.n_in.is_multiple_of(32)
             || !w.n_out.is_multiple_of(8)
             || matches!(w.ty, Q8_0 | MXFP4)
@@ -1094,6 +1103,17 @@ impl LingBackend {
         Ok(())
     }
 
+    /// True when the integer-dot decode kernels apply to this layer's experts (IQ types, 256-aligned widths).
+    fn q8_experts(&self, w: &MoeW) -> bool {
+        let c = &self.cfg;
+        !self.skipped("noq8")
+            && c.hidden.is_multiple_of(256)
+            && c.n_ff_exp.is_multiple_of(256)
+            && [w.gate.ty, w.up.ty, w.down.ty]
+                .iter()
+                .all(|t| matches!(t, GgmlType::IQ2XXS | GgmlType::IQ3XXS | GgmlType::IQ2S | GgmlType::IQ3S))
+    }
+
     fn run_ffn(&self, sc: &mut Scratch, layer: &Layer, rows: usize) -> Result<()> {
         let c = &self.cfg;
         match &layer.ffn {
@@ -1139,6 +1159,32 @@ impl LingBackend {
                     && c.n_ff_exp.is_multiple_of(64)
                 {
                     self.moe_grouped(sc, layer, w, rows)?;
+                } else if self.q8_experts(w) {
+                    // decode: integer dot products against the Q8-quantised activations (as llama.cpp's mmvq)
+                    if rows > 1 {
+                        self.quant(&mut sc.a_xn, &sc.xn, rows * c.hidden)?;
+                    }
+                    {
+                        let (tyg, tyu) = (w.gate.ty as u32, w.up.ty as u32);
+                        let mut lb = self.s.launch_builder(&self.lk.moe_up_q8);
+                        lb.arg(&mut sc.mid).arg(&sc.a_xn).arg(&sc.ids).arg(&w.gate.ptrs).arg(&w.up.ptrs);
+                        lb.arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&layer.clamp_exp);
+                        // SAFETY: `a_xn` holds the quantised `xn` rows; expert tables hold `n_experts` device pointers.
+                        unsafe { lb.launch(cfg1((nff.div_ceil(8), rows as u32 * tk), 256)) }?;
+                    }
+                    self.quant(&mut sc.a_mid, &sc.mid, rows * c.top_k * c.n_ff_exp)?;
+                    {
+                        let ty = w.down.ty as u32;
+                        let mut lb = self.s.launch_builder(&self.lk.moe_down_q8);
+                        lb.arg(&mut sc.pair_out).arg(&sc.a_mid).arg(&sc.ids).arg(&w.down.ptrs);
+                        lb.arg(&nff).arg(&d).arg(&ty);
+                        // SAFETY: as above; `pair_out` holds `rows * top_k * hidden`.
+                        unsafe { lb.launch(cfg1((d.div_ceil(8), rows as u32 * tk), 256)) }?;
+                    }
+                    let mut lb = self.s.launch_builder(&self.lk.moe_combine);
+                    lb.arg(&mut sc.ffn_out).arg(&sc.pair_out).arg(&sc.wts).arg(&d).arg(&tk);
+                    // SAFETY: one thread per (row, channel).
+                    unsafe { lb.launch(cfg1((d.div_ceil(256), rows as u32), 256)) }?;
                 } else {
                     if !self.skipped("p_up") {
                         let (tyg, tyu) = (w.gate.ty as u32, w.up.ty as u32);

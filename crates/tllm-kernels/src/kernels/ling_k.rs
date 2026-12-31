@@ -1096,9 +1096,10 @@ fn h2f32(bits: u32) -> f32 {
     math::f16_to_f32(bits as u8, (bits >> 8) as u8)
 }
 
-/// Decode a [`Raw`] group (`g` selects the sub-block / lane, as in [`raw_load`]).
+/// `(grid word 0, grid word 1, sign byte, scale)` of a [`Raw`] group: the 8 weights are
+/// `scale * grid_byte[j] * (+1 | -1 by sign bit j)`.
 #[inline(always)]
-fn raw_w(r: Raw, g: usize, ty: u32) -> [f32; 8] {
+fn raw_parts(r: Raw, g: usize, ty: u32) -> (u32, u32, u32, f32) {
     let (ib32, l) = ((g >> 2) & 7, g & 3);
     let d = h2f32(r.a);
     // SAFETY: table reads are in range by construction (index <= 255 / 511 / 1023).
@@ -1108,14 +1109,14 @@ fn raw_w(r: Raw, g: usize, ty: u32) -> [f32; 8] {
                 let db = d * (0.5 + (r.b >> 28) as f32) * 0.25;
                 let gi = r.c as usize;
                 let sg = math::iq_ksign(((r.b >> (7 * l)) & 127) as usize) as u32;
-                unpack8(crate::iq_grids::IQ2XXS_GRID[gi * 2], crate::iq_grids::IQ2XXS_GRID[gi * 2 + 1], sg, db)
+                (crate::iq_grids::IQ2XXS_GRID[gi * 2], crate::iq_grids::IQ2XXS_GRID[gi * 2 + 1], sg, db)
             }
             18 => {
                 let db = d * (0.5 + (r.b >> 28) as f32) * 0.5;
                 let g0 = crate::iq_grids::IQ3XXS_GRID[(r.c & 0xff) as usize];
                 let g1 = crate::iq_grids::IQ3XXS_GRID[(r.c >> 8) as usize];
                 let sg = math::iq_ksign(((r.b >> (7 * l)) & 127) as usize) as u32;
-                unpack8(g0, g1, sg, db)
+                (g0, g1, sg, db)
             }
             22 => {
                 let sc = r.b & 0xff;
@@ -1123,7 +1124,7 @@ fn raw_w(r: Raw, g: usize, ty: u32) -> [f32; 8] {
                 let dl = d * (0.5 + nib as f32) * 0.25;
                 let (qh, qs, sg) = (((r.b >> 8) & 0xff) as usize, ((r.b >> 16) & 0xff) as usize, r.b >> 24);
                 let gi = qs | ((qh << (8 - 2 * l)) & 0x300);
-                unpack8(crate::iq_grids::IQ2S_GRID[gi * 2], crate::iq_grids::IQ2S_GRID[gi * 2 + 1], sg, dl)
+                (crate::iq_grids::IQ2S_GRID[gi * 2], crate::iq_grids::IQ2S_GRID[gi * 2 + 1], sg, dl)
             }
             _ => {
                 let sc = r.b & 0xff;
@@ -1132,10 +1133,63 @@ fn raw_w(r: Raw, g: usize, ty: u32) -> [f32; 8] {
                 let qh = ((r.b >> 8) & 0xff) as usize;
                 let gi0 = ((r.b >> 16) & 0xff) as usize | ((qh << (8 - 2 * l)) & 256);
                 let gi1 = (r.b >> 24) as usize | ((qh << (7 - 2 * l)) & 256);
-                unpack8(crate::iq_grids::IQ3S_GRID[gi0], crate::iq_grids::IQ3S_GRID[gi1], r.c, db)
+                (crate::iq_grids::IQ3S_GRID[gi0], crate::iq_grids::IQ3S_GRID[gi1], r.c, db)
             }
         }
     }
+}
+
+/// Decode a [`Raw`] group (`g` selects the sub-block / lane, as in [`raw_load`]).
+#[inline(always)]
+fn raw_w(r: Raw, g: usize, ty: u32) -> [f32; 8] {
+    let (g0, g1, sg, sc) = raw_parts(r, g, ty);
+    unpack8(g0, g1, sg, sc)
+}
+
+/// `dp4a.u32.s32`: four unsigned bytes of `a` times four signed bytes of `b`, summed into `c`.
+#[inline(always)]
+fn dp4a_us(a: u32, b: u32, c: i32) -> i32 {
+    let out: i32;
+    // SAFETY: pure register arithmetic (`sm_61+`).
+    unsafe {
+        core::arch::asm!("dp4a.u32.s32 {d}, {a}, {b}, {c};", d = out(reg32) out, a = in(reg32) a, b = in(reg32) b, c = in(reg32) c);
+    }
+    out
+}
+
+/// Spread the low 4 bits of `b` to the four bytes of a word (`0xFF` where the bit is set).
+#[inline(always)]
+fn spread_mask4(b: u32) -> u32 {
+    (((b & 0xf).wrapping_mul(0x0020_4081)) & 0x0101_0101).wrapping_mul(0xff)
+}
+
+/// Dot product of one decoded group with 8 `ActQ8` quantised activations (`act_blk` = the 40-byte block holding them,
+/// `l` = the group's lane inside the 32-element block): integer `dp4a` over the unsigned grid bytes, with the sign
+/// handled as `sum(g q) - 2 sum(g q | negative)`.
+#[inline(always)]
+unsafe fn dot_q8(parts: (u32, u32, u32, f32), act_blk: *const u8, l: usize) -> f32 {
+    let (g0, g1, sg, sc) = parts;
+    let q0 = *(act_blk.add(8 + l * 8) as *const u32);
+    let q1 = *(act_blk.add(12 + l * 8) as *const u32);
+    let (n0, n1) = (spread_mask4(sg), spread_mask4(sg >> 4));
+    let mut i = dp4a_us(g0, q0, 0);
+    i -= 2 * dp4a_us(g0 & n0, q0, 0);
+    i += dp4a_us(g1, q1, 0);
+    i -= 2 * dp4a_us(g1 & n1, q1, 0);
+    *(act_blk as *const f32) * sc * i as f32
+}
+
+/// `row . act` for an IQ-type expert row (`n_in % 256 == 0`) against `ActQ8` activations `act` (`[n_in / 32]` blocks).
+#[inline(always)]
+unsafe fn row_dot_q8(row: *const u8, act: *const u8, n_in: u32, ty: u32, lane: u32) -> f32 {
+    let ng = (n_in / 8) as usize;
+    let mut g = lane as usize;
+    let mut acc = 0.0f32;
+    while g < ng {
+        acc += dot_q8(raw_parts(raw_load(row, g, ty), g, ty), act.add((g >> 2) * 40), g & 3);
+        g += 32;
+    }
+    warp_sum(acc)
 }
 
 /// The 8 consecutive weights of group `g` of a row (block `g / 32`, sub-block `(g >> 2) & 7`, lane `g & 3`), decoded
@@ -1667,5 +1721,67 @@ pub unsafe extern "ptx-kernel" fn ling_gemv_f32_rows(y: *mut f32, w: *const f32,
     let s = warp_sum(acc[0] + acc[1]);
     if lane == 0 {
         *y.add(row * n_out as usize + o) = s;
+    }
+}
+
+/// Decode-time `mid[pair, i] = swiglu(gate_e[i] . x, up_e[i] . x)` against the `ActQ8` quantised `x` (IQ-type experts,
+/// llama.cpp-style integer dot products). Launch: grid `(ceil(n_ff / 8), rows * top_k)`, block 256.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ling_moe_up_q8_f32(
+    mid: *mut f32,
+    act: *const u8,
+    ids: *const u32,
+    gptrs: *const u64,
+    uptrs: *const u64,
+    n_in: u32,
+    n_ff: u32,
+    top_k: u32,
+    tyg: u32,
+    tyu: u32,
+    limit: f32,
+) {
+    let pair = _block_idx_y() as usize;
+    let tok = pair / top_k as usize;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let i = _block_idx_x() as usize * 8 + (t >> 5) as usize;
+    if i >= n_ff as usize {
+        return;
+    }
+    let e = *ids.add(pair) as usize;
+    let a = act.add(tok * (n_in as usize / 32) * 40);
+    let g =
+        row_dot_q8((*gptrs.add(e) as *const u8).add(i * math::gguf_row_bytes(n_in as usize, tyg)), a, n_in, tyg, lane);
+    let u =
+        row_dot_q8((*uptrs.add(e) as *const u8).add(i * math::gguf_row_bytes(n_in as usize, tyu)), a, n_in, tyu, lane);
+    if lane == 0 {
+        *mid.add(pair * n_ff as usize + i) = swiglu(g, u, limit);
+    }
+}
+
+/// Decode-time `pair_out[pair, r] = down_e[r] . mid[pair]` against the `ActQ8` quantised `mid` (one 40-byte block per
+/// 32 elements, `n_in / 32` blocks per pair). Launch: grid `(ceil(h / 8), rows * top_k)`, block 256.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ling_moe_down_q8_f32(
+    pair_out: *mut f32,
+    act: *const u8,
+    ids: *const u32,
+    dptrs: *const u64,
+    n_in: u32,
+    h: u32,
+    ty: u32,
+) {
+    let pair = _block_idx_y() as usize;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let r = _block_idx_x() as usize * 8 + (t >> 5) as usize;
+    if r >= h as usize {
+        return;
+    }
+    let e = *ids.add(pair) as usize;
+    let row = (*dptrs.add(e) as *const u8).add(r * math::gguf_row_bytes(n_in as usize, ty));
+    let v = row_dot_q8(row, act.add(pair * (n_in as usize / 32) * 40), n_in, ty, lane);
+    if lane == 0 {
+        *pair_out.add(pair * h as usize + r) = v;
     }
 }
