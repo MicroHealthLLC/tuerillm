@@ -259,7 +259,7 @@ impl MQ for MIQ1S {
             let w = t + 4 * j;
             let l = w >> 1;
             let gi = s8(p + 2 + 4 * ib + l) | (((qh >> (3 * l)) & 7) << 8);
-            let x = (lds(tb + 4 * (gi))>> (4 * (w & 1))) & 0x0f0f_0f0f;
+            let x = (lds(tb + 4 * (gi)) >> (4 * (w & 1))) & 0x0f0f_0f0f;
             a[j as usize] = iq1_bytes(x, c);
             j += 1;
         }
@@ -292,7 +292,7 @@ impl MQ for MIQ1M {
             let l = w >> 1;
             let qhl = s8(p + 32 + 2 * ib + (l >> 1)) >> (4 * (l & 1));
             let gi = s8(p + 4 * ib + l) | ((qhl & 7) << 8);
-            let x = (lds(tb + 4 * (gi))>> (4 * (w & 1))) & 0x0f0f_0f0f;
+            let x = (lds(tb + 4 * (gi)) >> (4 * (w & 1))) & 0x0f0f_0f0f;
             a[j as usize] = iq1_bytes(x, if qhl & 8 != 0 { 9 } else { 7 });
             j += 1;
         }

@@ -3036,10 +3036,6 @@ impl Kernels {
         {
             return Ok(false);
         }
-        // `TLLM_MMQ_MIN` above 17 must not push m > 16 into the multi-column / m8 kernels (they stop at 16 / 8 columns).
-        if m > if mc.is_some() { 16 } else { 8 } && !(mmq.is_some() && m >= mmq_min) {
-            return Ok(false);
-        }
         // Types with older dedicated kernels (Q4_0/Q5_0/Q4_K/Q5_K/Q6_K): without a caller-provided int8 activation the
         // old path read the f32 activation directly. Keep that (numerics unchanged for those callers) unless
         // `TLLM_MMVQ_LEGACY=2` forces int8 activations everywhere (what llama.cpp does).
