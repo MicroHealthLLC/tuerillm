@@ -1058,6 +1058,8 @@ impl LingGpuDecoder {
             t.collect(device, &buf);
         }
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
+            // Nothing else read back this step: drive the map callback.
+            device.poll(wgpu::Maintain::Wait);
             srx.recv().context("wgpu map channel closed")?.context("mapping sample record")?;
             self.sample_out = Some(sampler.finish_read());
         }
@@ -1821,6 +1823,13 @@ mod tests {
         let g = gpu.forward(&[item(seq, prompt.clone(), 0)]).unwrap();
         agree(&c[0], &g[0], "re-prefill after truncate(0)");
         assert!(gpu.ling_decode_active());
+        // GPU argmax through `forward_step` (what `desktop serve` and gen_bench use).
+        let want = gpu.forward(&[item(seq, vec![6], 14)]).unwrap().remove(0);
+        gpu.truncate_seq(seq, 14);
+        let top = want.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let out = gpu.forward_step(&[item(seq, vec![6], 14)], &[true]).unwrap();
+        let tllm_core::engine::StepLogits::GreedyToken(t) = &out[0] else { panic!("greedy: {out:?}") };
+        assert!(want[*t as usize] >= top - 1e-4, "GPU argmax {t} is not the full-logits argmax");
         gpu
     }
 
