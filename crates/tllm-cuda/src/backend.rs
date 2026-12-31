@@ -419,6 +419,19 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
             )?;
             Ok(Box::new(be))
         }
+        Arch::DeepSeek41 => {
+            let ordinals: Vec<usize> = req.gpus.iter().map(|g| g.ordinal as usize).collect();
+            let be = crate::dsv4::Dsv4Backend::load(
+                req.path,
+                crate::dsv4::DsLoadOpts {
+                    ordinals,
+                    cc,
+                    max_context: req.plan.context as usize,
+                    max_rows: if req.chunked_prefill_size > 0 { req.chunked_prefill_size } else { 512 },
+                },
+            )?;
+            Ok(Box::new(be))
+        }
         Arch::Mimo2 => {
             let cfg = tllm_core::mimo2::Mimo2Config::from_gguf(req.gguf)?;
             let ordinals: Vec<usize> = req.gpus.iter().map(|g| g.ordinal as usize).collect();
