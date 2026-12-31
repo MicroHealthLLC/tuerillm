@@ -3720,7 +3720,7 @@ pub(crate) mod tests {
         assert!(msg.contains("is_supported_architecture"), "error should mention is_supported_architecture: {msg}");
         assert!(msg.contains("mystery_arch"), "error should name offending arch: {msg}");
         assert!(!is_supported_architecture("mystery_arch"));
-        assert!(!is_supported_architecture("nemochonk"));
+        assert!(!is_supported_architecture("bert"));
 
         std::fs::remove_dir_all(dir).ok();
     }
