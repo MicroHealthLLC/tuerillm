@@ -23,8 +23,10 @@ pub mod glimmer_tp;
 #[cfg(test)]
 mod hf_quant_gpu_tests;
 pub mod inkling;
+pub mod ling;
 pub mod media_st;
 pub mod mimo;
+pub mod mla;
 #[cfg(test)]
 mod mmvq_bench;
 #[cfg(test)]

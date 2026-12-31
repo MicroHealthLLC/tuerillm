@@ -618,6 +618,12 @@ unsafe fn dequant_iq_elem(w: *const u8, e: usize, ty: u32) -> f32 {
     }
 }
 
+/// `ksigns_iq2xs[idx]` (7-bit sign pattern + parity bit), idx < 128.
+#[inline]
+pub fn iq_ksign(idx: usize) -> u8 {
+    ksign7(idx as u32) as u8
+}
+
 /// UE4M3 NVFP4 sub-block scale, halved (matches the doubled E2M1 code points; `0` / `0x7f` -> 0).
 #[inline]
 pub fn ue4m3_half(x: u8) -> f32 {

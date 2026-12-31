@@ -695,7 +695,7 @@ mod tests {
             }
             assert!(checked > 0, "{ty:?}: no finite blocks sampled");
         }
-        assert!(requant_to_q8_0(IQ2XXS, &[0u8; 66], 100, 1).is_err());
+        assert!(requant_to_q8_0(IQ2XS, &[0u8; 66], 100, 1).is_err());
     }
 
     /// For every rank `g` of a `world`-way row split, the masked window shard dequantizes to the

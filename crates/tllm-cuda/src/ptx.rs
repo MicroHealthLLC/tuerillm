@@ -3303,6 +3303,59 @@ impl Kernels {
         Ok(())
     }
 
+    /// Smallest batch the pipelined bf16 GEMM serves (`None`: unavailable on this GPU / disabled).
+    pub fn gemm_pipe_min_m(&self) -> Option<u32> {
+        self.gemm_pipe.as_ref().map(|p| p.min_m)
+    }
+
+    /// `y[m, n_out] = x[m, n_in] . ws[n_out, n_in]^T` with an already dequantised bf16 weight `ws`: converts `x` to the
+    /// bf16 scratch `xs` (`>= m * n_in`) and runs the 3-stage `cp.async` tensor-core GEMM. Returns `false` when the
+    /// pipelined GEMM is unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_dense_bf16_pipe(
+        &self,
+        y: &mut CudaSlice<f32>,
+        ws: &CudaSlice<u16>,
+        xs: &mut CudaSlice<u16>,
+        x: &CudaSlice<f32>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<bool> {
+        let Some(p) = &self.gemm_pipe else { return Ok(false) };
+        let n_x = m * n_in;
+        let mut lb = self.stream.launch_builder(&p.cvt);
+        lb.arg(&mut *xs).arg(x).arg(&n_x);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+        unsafe {
+            lb.launch(LaunchConfig { grid_dim: (n_x.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        }?;
+        if let Some(g256) = p.gemm256.as_ref().filter(|_| n_out >= 256) {
+            let mut lb = self.stream.launch_builder(g256);
+            lb.arg(y).arg(&*xs).arg(ws).arg(&m).arg(&n_in).arg(&n_out);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+            unsafe {
+                lb.launch(LaunchConfig {
+                    grid_dim: (m.div_ceil(128), n_out.div_ceil(256), 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: GEMM_PIPE256_SMEM,
+                })
+            }?;
+            return Ok(true);
+        }
+        let mut lb = self.stream.launch_builder(&p.gemm);
+        lb.arg(y).arg(&*xs).arg(ws).arg(&m).arg(&n_in).arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+        unsafe {
+            lb.launch(LaunchConfig {
+                grid_dim: (m.div_ceil(128), n_out.div_ceil(128), 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: GEMM_PIPE_SMEM,
+            })
+        }?;
+        Ok(true)
+    }
+
     /// `y[m, n_out] = x[m, n_in] . W^T` for an unquantized `BF16` (or `F16` with `f16 = true`) weight read in place
     /// (no dequantize pass): `x` is converted to the weight's 16-bit float type and the 3-stage `cp.async` tensor-core
     /// GEMM streams the weight once. `Ok(false)` when the kernel / activation scratch ([`Self::reserve_gemm_pipe`])

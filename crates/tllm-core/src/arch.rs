@@ -118,7 +118,7 @@ impl Arch {
             "nemotron_h" | "nemotron_h_moe" | "nemotron-h" | "nemotronh" => Arch::NemotronH,
             "dory2" | "dory-2" => Arch::Dory2,
             "qwen4exp" | "qwen4" | "qwen4_moe" | "qwen4moe" | "qwen4_exp" => Arch::Qwen4,
-            "bailingmoe3" => Arch::Ling,
+            "bailingmoe3" | "bailing_moe_v3" | "bailing_moe_v3_vl" | "bailingmoe3_vl" => Arch::Ling,
             "glm5-next" | "glm5_next" => Arch::Glm5,
             "hy_v4_flash" | "hy-v4-flash" => Arch::Hy4,
             "mimo2" | "mimo_v2" | "mimov2" | "mimo-v2" => Arch::Mimo2,
@@ -482,6 +482,22 @@ impl ModelSpec {
                 Mixer::Linear { state_bytes: if ff[i] == 0 { mamba_state } else { 0 } }
             } else if arch == Arch::NemoChonk && kv_heads[i] == 0 {
                 Mixer::Linear { state_bytes: linear_state }
+            } else if arch == Arch::Ling && kv_heads[i] == 0 {
+                // Kimi-Delta-Attention: per-head `[dk, dv]` f32 state plus the q/k/v causal-conv windows.
+                let kd = u("kda.head_dim").unwrap_or(128);
+                let ks = u("ssm.conv_kernel").unwrap_or(4).saturating_sub(1);
+                Mixer::Linear { state_bytes: n_heads as u64 * kd * kd * 4 + 3 * ks * n_heads as u64 * kd * 4 }
+            } else if arch == Arch::Ling {
+                // Absorbed MLA: one `[latent | rope]` row (576 values) per token shared by all heads.
+                let row = u("attention.kv_lora_rank").unwrap_or(512) + u("rope.dimension_count").unwrap_or(64);
+                Mixer::Attention {
+                    kv_heads: 1,
+                    head_dim: (row / 2) as u32,
+                    window: None,
+                    sparse_topk: None,
+                    indexer_dim: 0,
+                    shares_kv: false,
+                }
             } else {
                 Mixer::Attention {
                     kv_heads: kv_heads[i]
