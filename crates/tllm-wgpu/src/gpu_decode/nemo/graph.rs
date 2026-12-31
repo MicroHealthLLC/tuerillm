@@ -873,6 +873,9 @@ impl NemoGpuDecoder {
         let logits =
             if n_rows > 0 { Some(read_staging(device, &self.s.staging_logits, n_rows * vocab)?) } else { None };
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
+            // With on-GPU sampling there is no logits readback to drive the device, so poll here or the map
+            // callback never fires and this blocks forever.
+            crate::profile::wait(device);
             srx.recv().context("wgpu map channel closed")?.context("mapping sample record")?;
             self.sample_out = Some(sampler.finish_read());
         }

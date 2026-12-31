@@ -137,3 +137,55 @@ fn nemo_kernels_parse_and_validate_with_naga() {
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
     }
 }
+
+/// `forward_step` with on-GPU greedy sampling (the path `desktop serve` and `gen_bench` use) must return the CPU
+/// argmax, resident and with experts split through the arena. It once hung forever waiting for a map callback.
+#[test]
+fn nemochonk_forward_step_greedy_matches_cpu_resident_and_split() {
+    use tllm_core::engine::StepLogits;
+    if crate::device::probe_adapters().is_empty() {
+        return;
+    }
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d2 = done.clone();
+    std::thread::spawn(move || {
+        for _ in 0..1500 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if d2.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+        }
+        eprintln!("forward_step greedy hung (>300 s)");
+        std::process::abort();
+    });
+    let path = build_synthetic_nemochonk_gguf("greedy_step");
+    let big = TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+    let small = TieredBudget { vram_bytes: 320 * 1024, ..big };
+    let am = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap();
+    for (name, budget, want_split) in [("resident", big, false), ("split", small, true)] {
+        let mut cpu = crate::cpu::CpuGgufBackend::load(&path, big).unwrap();
+        let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+        assert!(gpu.nemochonk_decode_active(), "{name}: graph active");
+        let split = gpu.nemo_decoder.as_ref().unwrap().moe_split_stats().0 > 0;
+        assert_eq!(split, want_split, "{name}: split layers");
+        let prompt = vec![0u32, 3, 5, 7, 9, 4, 8, 21, 6, 2, 11, 13, 1, 5];
+        let c = cpu.forward(&[item(1, prompt.clone(), 0)]).unwrap();
+        let mut want = am(&c[0]);
+        // Prefill is multi-token, so it returns full logits; decode steps return the GPU argmax.
+        let StepLogits::Full(row) = &gpu.forward_step(&[item(1, prompt.clone(), 0)], &[true]).unwrap()[0] else {
+            panic!("{name}: prefill returns full logits")
+        };
+        let mut got = am(row);
+        assert_eq!(got, want, "{name}: prefill token");
+        for (i, pos) in (prompt.len()..).take(5).enumerate() {
+            let c = cpu.forward(&[item(1, vec![want], pos)]).unwrap();
+            want = am(&c[0]);
+            let StepLogits::GreedyToken(t) = gpu.forward_step(&[item(1, vec![got], pos)], &[true]).unwrap()[0] else {
+                panic!("{name}: expected a greedy token")
+            };
+            got = t;
+            assert_eq!(got, want, "{name}: decode step {i}");
+        }
+    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+}
