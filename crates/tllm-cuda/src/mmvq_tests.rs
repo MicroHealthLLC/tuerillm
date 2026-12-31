@@ -43,6 +43,12 @@ pub(crate) fn random_blocks(ty: GgmlType, n_in: usize, n_out: usize, seed: u64) 
     let (blk, blk_b) = (blk as usize, blk_b as usize);
     let mut rng = Lcg(seed);
     let mut raw: Vec<u8> = (0..n_out * (n_in / blk) * blk_b).map(|_| (rng.next() >> 3) as u8).collect();
+    if ty == GgmlType::FP8E4M3 {
+        for b in raw.iter_mut() {
+            *b &= 0xbf; // keep e4m3 finite (0x7f / 0xff are NaN)
+        }
+        return raw;
+    }
     for b in raw.chunks_mut(blk_b) {
         for &o in f16_fields(ty) {
             let v = half::f16::from_f32(0.004 + (rng.next() % 100) as f32 * 1e-4);
@@ -89,6 +95,12 @@ fn act_roundtrip(x: &[f32]) -> Vec<f32> {
 /// Run `gemm_gguf` for `ty` at several `m` and compare with the f64 CPU reference.
 /// `tol` is the allowed rms error relative to the rms of the reference output.
 fn check_type(ty: GgmlType, tol: f64) -> Result<()> {
+    check_type_with(ty, tol, true, true)
+}
+
+/// `via_mmvq`: assert the type is routed to `mmvq`. `act_q`: the kernel consumes int8-quantized activations
+/// (passed as `x_act`); otherwise it reads f32 activations and the reference uses them unrounded.
+fn check_type_with(ty: GgmlType, tol: f64, via_mmvq: bool, act_q: bool) -> Result<()> {
     if !crate::driver_present() {
         eprintln!("skip mmvq {ty:?}: no NVIDIA driver on this host");
         return Ok(());
@@ -97,7 +109,9 @@ fn check_type(ty: GgmlType, tol: f64) -> Result<()> {
     let k = Kernels::load(&ctx)?;
     let s = k.stream().clone();
     for &(n_in, n_out) in &[(1024usize, 70usize), (2304, 33)] {
-        assert!(k.mmvq_supports(ty, n_in as u32), "{ty:?}: no native mmvq kernel for n_in {n_in}");
+        if via_mmvq {
+            assert!(k.mmvq_supports(ty, n_in as u32), "{ty:?}: no native mmvq kernel for n_in {n_in}");
+        }
         let raw = random_blocks(ty, n_in, n_out, 0x5eed + ty as u64);
         let rb = ty.bytes_for(n_in as u64);
         let mut wdq = vec![0f32; n_in * n_out];
@@ -111,11 +125,18 @@ fn check_type(ty: GgmlType, tol: f64) -> Result<()> {
             let x: Vec<f32> = (0..m * n_in).map(|_| rng.f()).collect();
             let x_d = s.clone_htod(&x)?;
             let mut y_d = s.alloc_zeros::<f32>(m * n_out)?;
-            k.gemm_gguf(&mut y_d, &w_d, &x_d, None, m as u32, n_in as u32, n_out as u32, ty)?;
+            let mut act = s.alloc_zeros::<u8>(m * n_in / 32 * 40)?;
+            k.quantize_act_q8(&mut act, &x_d, (m * (n_in / 32)) as u32)?;
+            let x_act = (act_q && ty == GgmlType::Q8_0).then_some(&act);
+            k.gemm_gguf(&mut y_d, &w_d, &x_d, x_act, m as u32, n_in as u32, n_out as u32, ty)?;
             let y = s.clone_dtoh(&y_d)?;
             let (mut e2, mut r2) = (0f64, 0f64);
             for c in 0..m {
-                let xq = act_roundtrip(&x[c * n_in..(c + 1) * n_in]);
+                let xq = if act_q {
+                    act_roundtrip(&x[c * n_in..(c + 1) * n_in])
+                } else {
+                    x[c * n_in..(c + 1) * n_in].to_vec()
+                };
                 for o in 0..n_out {
                     let want: f64 =
                         wdq[o * n_in..(o + 1) * n_in].iter().zip(&xq).map(|(a, b)| *a as f64 * *b as f64).sum();
@@ -170,3 +191,14 @@ mmvq_test!(mmvq_q5_0, Q5_0, 2e-4);
 mmvq_test!(mmvq_q4_k, Q4K, 2e-4);
 mmvq_test!(mmvq_q5_k, Q5K, 2e-4);
 mmvq_test!(mmvq_q6_k, Q6K, 2e-4);
+
+// Types that keep their older dedicated kernels (Q8_0 dp4a with ActQ8) or read f32 activations (FP8).
+#[test]
+fn mmvq_q8_0_dedicated_kernel() -> Result<()> {
+    check_type_with(GgmlType::Q8_0, 2e-4, false, true)
+}
+
+#[test]
+fn gemv_fp8_e4m3() -> Result<()> {
+    check_type_with(GgmlType::FP8E4M3, 2e-4, false, false)
+}
