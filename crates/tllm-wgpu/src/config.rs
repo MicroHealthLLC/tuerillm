@@ -179,6 +179,24 @@ pub fn is_supported_architecture(arch: &str) -> bool {
     )
 }
 
+/// Catalog architectures that are recognised but have no verified forward pass yet; the note names what the port needs
+/// (llama.cpp `src/models/deepseek41.cpp`, `kimi-k3.cpp`, `kimi-k31.cpp`) so a load failure is actionable.
+pub fn pending_port_note(arch: &str) -> Option<&'static str> {
+    match arch {
+        "deepseek4" | "deepseek41" => Some(
+            "DeepSeek-V4.x needs 4-stream hyper-connections, shared-KV compressed attention (CSA/HCA) with a lightning \
+             indexer and attention sinks, a grouped low-rank output projection, hash/sqrt-softplus MoE routing with a shared \
+             expert, and Engram n-gram tables; the routed experts (>= 97 GB) must be expert-streamed",
+        ),
+        "kimi-k3" | "kimi-k31" => Some(
+            "Kimi-K3 needs MLA attention interleaved with KDA (Kimi Delta Attention) layers, block attention residuals, \
+             SiTU-GLU latent-space MoE with shared experts, and (K3.1) an indexer; >= 550 GB of weights, of which ~45 GB are \
+             non-expert and exceed a 24 GB GPU",
+        ),
+        _ => None,
+    }
+}
+
 /// Architecture metadata extracted from GGUF headers.
 #[derive(Debug, Clone)]
 pub struct DesktopModelConfig {
@@ -645,6 +663,13 @@ impl DesktopModelConfig {
     /// Fail fast when loading a GGUF architecture without a verified Desktop Mode forward pass.
     pub fn ensure_supported(&self) -> Result<()> {
         if !is_supported_architecture(&self.arch_raw) {
+            if let Some(why) = pending_port_note(&self.arch_raw) {
+                anyhow::bail!(
+                    "GGUF architecture '{}' is a catalog model whose Desktop Mode port is not implemented yet \
+                     (rejected by tllm_wgpu::config::is_supported_architecture): {why}",
+                    self.arch_raw
+                );
+            }
             anyhow::bail!(
                 "unsupported Desktop Mode GGUF architecture '{}' (rejected by tllm_wgpu::config::is_supported_architecture). \
                  Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen4exp, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2.",
@@ -657,5 +682,20 @@ impl DesktopModelConfig {
     /// Maximum KV width (`n_kv_heads * head_dim`) over all attention layers.
     pub fn kv_dim(&self) -> usize {
         self.n_kv_heads * self.head_dim
+    }
+}
+
+#[cfg(test)]
+mod pending_port_tests {
+    use super::*;
+
+    #[test]
+    fn deepseek_and_kimi_archs_are_recognised_but_not_claimed_supported() {
+        for arch in ["deepseek4", "deepseek41", "kimi-k3", "kimi-k31"] {
+            assert!(!is_supported_architecture(arch), "{arch} must stay refused until its forward is verified");
+            assert!(pending_port_note(arch).is_some(), "{arch} needs an actionable note");
+        }
+        assert!(pending_port_note("llama").is_none());
+        assert!(pending_port_note("mystery_arch").is_none());
     }
 }
