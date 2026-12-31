@@ -106,7 +106,7 @@ fn main() -> anyhow::Result<()> {
         let mut generated = vec![last];
         // `TLLM_BENCH_FORCE=1` (with `TLLM_BENCH_TEXT`): teacher-force real text during tg so greedy repetition loops
         // do not inflate the expert-cache hit rate.
-        let forced = std::env::var_os("TLLM_BENCH_FORCE").is_some().then(|| toks(tg + 1, 40 + rep));
+        let forced = std::env::var_os("TLLM_BENCH_FORCE").is_some().then(|| toks(tg + 1, 40 + rep, cur_text));
         for i in 0..tg {
             if let Some(f) = &forced {
                 last = f[i];
