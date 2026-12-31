@@ -30,6 +30,7 @@ use crate::moe_shaders::{MoeCombineParams, MoePackJobsParams, MoeRouteParams, Mu
 use crate::shaders::{
     tiled_workgroups, ElemParams, MatvecParams, PrefillAttnParams, RmsNormParams, RopeParams, GEMM_BM, GEMM_MIN_ROWS,
 };
+use crate::tile_gemm::TileRec;
 use fused::{FusedPipes, GluAct};
 use tllm_core::device_sample::SampleCandidates;
 

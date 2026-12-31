@@ -816,11 +816,33 @@ pub(crate) fn tiled_usable(
         && tile_jobs_words(n_slots, n_exp, moe.tile_bm(moe.tile_variant(n_slots, n_exp))) <= n_slots * MOE_JOB_STRIDE
 }
 
-impl Rec<'_> {
+/// The dispatch surface the tiled expert GEMM needs; implemented by the shared graph recorder ([`Rec`]) and the
+/// Qwen4 recorder ([`crate::gpu_qwen4_rec::Q4Rec`]) so both record the same tile table and GEMM dispatches.
+pub(crate) trait TileRec {
+    fn tile_max_wg(&self) -> u32;
+    fn tile_dispatch(
+        &mut self,
+        pipeline: &wgpu::ComputePipeline,
+        layout: &wgpu::BindGroupLayout,
+        bufs: &[&dyn crate::wview::AsWeight],
+        param: &[u8],
+        groups: (u32, u32, u32),
+    ) -> Result<()>;
+    #[allow(clippy::too_many_arguments)]
+    fn tile_dispatch_indirect(
+        &mut self,
+        pipeline: &wgpu::ComputePipeline,
+        layout: &wgpu::BindGroupLayout,
+        bufs: &[&dyn crate::wview::AsWeight],
+        param: &[u8],
+        args: &wgpu::Buffer,
+        offset: u64,
+    ) -> Result<()>;
+
     /// Sort the routed slots by expert and write the tile table into `jobs` and the indirect records (byte 0:
     /// gate/up bank `gu`, byte 16: down bank `dn`) into `args`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn tile_jobs(
+    fn tile_jobs(
         &mut self,
         moe: &MoePipelines,
         route: &wgpu::Buffer,
@@ -832,18 +854,24 @@ impl Rec<'_> {
         n_exp: usize,
     ) -> Result<()> {
         let v = moe.tile_variant(n_slots, n_exp);
-        let (gx_gu, gy_gu) = moe.tile_groups(gu.n_out, self.max_wg, v);
-        let (gx_dn, gy_dn) = moe.tile_groups(dn.n_out, self.max_wg, v);
+        let (gx_gu, gy_gu) = moe.tile_groups(gu.n_out, self.tile_max_wg(), v);
+        let (gx_dn, gy_dn) = moe.tile_groups(dn.n_out, self.tile_max_wg(), v);
         let bm = moe.tile_bm(v);
         let mt = max_tiles(n_slots, n_exp, bm) as u32;
         let prm = [n_slots as u32, n_exp as u32, bm, mt, gx_gu, gy_gu, gx_dn, gy_dn];
-        self.dispatch(&moe.tile_jobs, &moe.layout_tile_jobs, &[route, jobs, args], bytemuck::bytes_of(&prm), (1, 1, 1))
+        self.tile_dispatch(
+            &moe.tile_jobs,
+            &moe.layout_tile_jobs,
+            &[route, jobs, args],
+            bytemuck::bytes_of(&prm),
+            (1, 1, 1),
+        )
     }
 
     /// Tiled `mul_mat_id` of `bank` over the table made by [`Self::tile_jobs`]; the tile count comes from `args`
     /// at byte `indirect`. `x_div` maps a slot to its activation row (`top_k` for gate/up, 1 for down).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn tiled_mul_mat_id(
+    fn tiled_mul_mat_id(
         &mut self,
         moe: &MoePipelines,
         layout: &wgpu::BindGroupLayout,
@@ -859,7 +887,7 @@ impl Rec<'_> {
     ) -> Result<()> {
         let v = moe.tile_variant(n_slots, n_exp);
         let pipe = moe.tiled_pipeline(bank.ty, bank.n_in, v).context("no tiled mul_mat_id pipeline")?;
-        let (gx, _) = moe.tile_groups(bank.n_out, self.max_wg, v);
+        let (gx, _) = moe.tile_groups(bank.n_out, self.tile_max_wg(), v);
         let prm = MulMatIdParams {
             n_in: bank.n_in as u32,
             n_out: bank.n_out as u32,
@@ -870,9 +898,49 @@ impl Rec<'_> {
             _p2: x_div as u32,
             _p3: (max_tiles(n_slots, n_exp, moe.tile_bm(v)) * TILE_REC) as u32,
         };
-        self.dispatch_indirect(pipe, layout, &[x, &bank.chunks[0], jobs, out], bytemuck::bytes_of(&prm), args, indirect)
+        self.tile_dispatch_indirect(
+            pipe,
+            layout,
+            &[x, &bank.chunks[0], jobs, out],
+            bytemuck::bytes_of(&prm),
+            args,
+            indirect,
+        )
     }
 }
+
+macro_rules! impl_tile_rec {
+    ($t:ty) => {
+        impl TileRec for $t {
+            fn tile_max_wg(&self) -> u32 {
+                self.max_wg
+            }
+            fn tile_dispatch(
+                &mut self,
+                pipeline: &wgpu::ComputePipeline,
+                layout: &wgpu::BindGroupLayout,
+                bufs: &[&dyn crate::wview::AsWeight],
+                param: &[u8],
+                groups: (u32, u32, u32),
+            ) -> Result<()> {
+                self.dispatch(pipeline, layout, bufs, param, groups)
+            }
+            fn tile_dispatch_indirect(
+                &mut self,
+                pipeline: &wgpu::ComputePipeline,
+                layout: &wgpu::BindGroupLayout,
+                bufs: &[&dyn crate::wview::AsWeight],
+                param: &[u8],
+                args: &wgpu::Buffer,
+                offset: u64,
+            ) -> Result<()> {
+                self.dispatch_indirect(pipeline, layout, bufs, param, args, offset)
+            }
+        }
+    };
+}
+impl_tile_rec!(Rec<'_>);
+impl_tile_rec!(crate::gpu_qwen4_rec::Q4Rec<'_>);
 
 /// Upper bound on the tile count for `n_slots` slots over `n_exp` experts.
 pub(crate) fn max_tiles(n_slots: usize, n_exp: usize, bm: u32) -> usize {

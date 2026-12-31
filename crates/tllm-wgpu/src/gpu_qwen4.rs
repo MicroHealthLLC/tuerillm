@@ -34,6 +34,7 @@ use crate::gpu_sample::{GpuSampler, SampleReq};
 use crate::kquant_shaders::{q4_moe_decode_wgsl, QKind};
 use crate::moe_shaders::{MoeCombineParams, MoeRouteParams, MulMatIdParams, MOE_JOB_STRIDE};
 use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, GEMM_BM};
+use crate::tile_gemm::TileRec;
 
 /// Most positions one attention row may touch (`top_k + kpool`), bounded by the attention kernel's shared scores.
 macro_rules! qdbg {
