@@ -124,6 +124,62 @@ pub unsafe extern "ptx-kernel" fn ink_convolve_f32(
     )
 }
 
+/// Two [`ink_convolve_f32`] jobs of identical shape in one launch (`blockIdx.z` selects the job): the
+/// K and V short convolutions of a layer. Decode / short chunks only (`t_chunk = 0`).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_convolve2_f32(
+    out0: *mut f32,
+    cur0: *const f32,
+    weight0: *const f32,
+    dyn0: *const f32,
+    hist_off0: u32,
+    out1: *mut f32,
+    cur1: *const f32,
+    weight1: *const f32,
+    dyn1: *const f32,
+    hist_off1: u32,
+    state_ptrs: *const u64,
+    item_start: *const u32,
+    item_len: *const u32,
+    n_ch: u32,
+    n_conv: u32,
+    n_heads_dyn: u32,
+) {
+    if _block_idx_z() == 0 {
+        ink::k_convolve(
+            out0,
+            cur0,
+            weight0,
+            dyn0,
+            state_ptrs,
+            hist_off0,
+            item_start,
+            item_len,
+            n_ch,
+            n_conv,
+            n_heads_dyn,
+            0,
+            1,
+        )
+    } else {
+        ink::k_convolve(
+            out1,
+            cur1,
+            weight1,
+            dyn1,
+            state_ptrs,
+            hist_off1,
+            item_start,
+            item_len,
+            n_ch,
+            n_conv,
+            n_heads_dyn,
+            0,
+            1,
+        )
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn ink_conv_hist_f32(
     cur: *const f32,
