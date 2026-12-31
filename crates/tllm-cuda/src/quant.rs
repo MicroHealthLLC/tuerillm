@@ -506,6 +506,7 @@ impl QuantWeight {
             || (self.n_in.is_multiple_of(64) && self.ty == GgmlType::NVFP4)
             || (self.n_in.is_multiple_of(32) && self.ty == GgmlType::Q4_1)
             || (self.n_in.is_multiple_of(256) && matches!(self.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K))
+            || crate::ptx::mmvq_block_elems(self.ty).is_some_and(|qk| self.n_in.is_multiple_of(qk as usize))
     }
 }
 

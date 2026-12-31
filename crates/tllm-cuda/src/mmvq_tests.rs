@@ -163,3 +163,10 @@ mmvq_test!(mmvq_iq2_xs, IQ2XS, 6e-3);
 mmvq_test!(mmvq_iq2_s, IQ2S, 6e-3);
 mmvq_test!(mmvq_iq3_xxs, IQ3XXS, 6e-3);
 mmvq_test!(mmvq_iq3_s, IQ3S, 6e-3);
+
+// Ports of the older dedicated kernels (now the default route, see `Kernels::mmvq_index`).
+mmvq_test!(mmvq_q4_0, Q4_0, 2e-4);
+mmvq_test!(mmvq_q5_0, Q5_0, 2e-4);
+mmvq_test!(mmvq_q4_k, Q4K, 2e-4);
+mmvq_test!(mmvq_q5_k, Q5K, 2e-4);
+mmvq_test!(mmvq_q6_k, Q6K, 2e-4);
